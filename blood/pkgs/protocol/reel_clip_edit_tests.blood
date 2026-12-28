@@ -28,9 +28,9 @@ test "clip identity: messages without IDs keep their exact bytes, and IDs are op
 
 test "clip identity: clip edits and recorded ranges are checked before they are sent" {
     let clip = ReelClip { event: 1, angle: WireInputId { value: 2 }, trim_in_frames: 0, trim_out_frames: 0, speed_percent: 100, reverse: false, dissolve_frames: 9 }
-    assert rce_edit(.Id { id: 4 }, .Move { to: 63 }) && rce_edit(.Position { position: 0, fingerprint: 0 }, .Remove) && rce_edit(.Id { id: 4 }, .Replace { clip })
-    assert !rce_edit(.Id { id: 0 }, .Remove) && !rce_edit(.Id { id: MAX_REEL_CLIP_ID + 1 }, .Remove) && !rce_edit(.Id { id: 4 }, .Move { to: 64 })
-    assert !rce_edit(.Position { position: 64, fingerprint: 0 }, .Remove) && !rce_edit(.Id { id: 4 }, .Replace { clip: ReelClip { speed_percent: 33, ..clip } })
+    assert rce_edit(.Id { id: 4 }, .Move { to: 255 }) && rce_edit(.Position { position: 0, fingerprint: 0 }, .Remove) && rce_edit(.Id { id: 4 }, .Replace { clip })
+    assert !rce_edit(.Id { id: 0 }, .Remove) && !rce_edit(.Id { id: MAX_REEL_CLIP_ID + 1 }, .Remove) && !rce_edit(.Id { id: 4 }, .Move { to: 256 })
+    assert !rce_edit(.Position { position: 256, fingerprint: 0 }, .Remove) && !rce_edit(.Id { id: 4 }, .Replace { clip: ReelClip { speed_percent: 33, ..clip } })
     let range = RecordedRange { session: "20261224-100000-1-1", in_timecode: "10:00:00;00", out_timecode: "10:00:05;00" }
     let one = WireInputId { value: 1 }
     assert rce_capture(range, []) && rce_capture(range, [one]) && !rce_capture(range, [one, one]) && !rce_capture(range, [WireInputId { value: 0 }])

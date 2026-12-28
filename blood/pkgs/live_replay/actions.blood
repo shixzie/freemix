@@ -202,10 +202,15 @@ priv fn put_reel(
 }
 
 /// Without a wanted job ID the next free one is used.
-priv fn export_reel(mut w: Worker, id: freemix.replay.ReelId, path: str, wanted: Option<freemix.replay.ExportJobId>) -> ReplayDone
+priv fn export_reel(mut w: Worker, id: freemix.replay.ReelId, path: str, wanted: Option<freemix.replay.ExportJobId>,
+    meant: Option<u64> = .None) -> ReplayDone
     needs { std.sys.Fs } fails { LiveReplayError } {
     let .Some(reel) = freemix.replay.ReplayState.reel(w.store.state, id) else {
         fail LiveReplayError.Refused { code: "unknown_reel", detail: "there is no reel ${id.value}" }
+    }
+    if meant is .Some(fingerprint) {
+        let same = if reel_spec(w.rate, reel) is .Some(spec) { spec.fingerprint() == fingerprint } else { false }
+        if !same { refuse("reel_changed", "reel ${id.value} was changed; read it again")? }
     }
     if wanted is .Some(job) {
         if job.value == 0 { refuse("invalid_value", "the export job must not be zero")? }
@@ -214,6 +219,7 @@ priv fn export_reel(mut w: Worker, id: freemix.replay.ReelId, path: str, wanted:
         }
     }
     check_export_path(w.config.export_dir, path)?
+    check_reel_sound(w, reel.timeline)?
     let most = if wanted is .Some(_) { REPLAY_CLIENT_EXPORTS } else { freemix.replay.MAX_RECORD_EXPORT_JOBS }
     let next: u64 = 1
     let ended: Option<freemix.replay.ExportJobId> = .None
@@ -492,17 +498,18 @@ priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
             put_reel(mut w, .Some(id), name, timeline, .Put(.Some(music)))?
         }
         .ReelMusic { edit } => edit_music(mut w, edit)?,
+        .ReelSound { edit } => edit_sound(mut w, edit)?,
         .BuildReel { build } => build_from_filter(mut w, build)?,
         .Library { change } => change_library(mut w, change)?,
         // Compared and replaced here, so nothing queued before this can be lost.
-        .EditReel { id, base, name, timeline } => {
-            let next = edited_reel(w.store.state.reels, w.rate, id, base, name, timeline)?
+        .EditReel { id, base, name, timeline, said } => {
+            let next = edited_reel(w.store.state.reels, w.rate, id, base, name, timeline, said)?
             protect_reel(mut w, .Some(id), next.name, next.timeline)?
         }
         .EditClip { edit } => edit_clip(mut w, edit)?,
         .ReelHistory { forward } => step_library(mut w, forward)?,
         .CaptureRecorded { event } => capture_recorded(mut w, event)?,
-        .ExportAs { job, reel, path } => export_reel(mut w, reel, path, .Some(job))?,
+        .ExportAs { job, reel, path, fingerprint } => export_reel(mut w, reel, path, .Some(job), fingerprint)?,
         .ForgetExport { job } => {
             match (try freemix.replay.RecordExportQueue.forget(mut w.store.state.exports, job)) {
                 .Ok(_) => (),

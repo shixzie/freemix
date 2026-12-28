@@ -39,6 +39,7 @@ priv const HB_ABOVE: i64 = 2621
 priv const HB_BELOW: i64 = 2622
 priv const HB_REPEAT: i64 = 2623
 priv const HB_DISMISS: i64 = 2624
+priv const HB_SOUND: i64 = 2625
 priv const HB_DECK: i64 = 2631
 priv const HB_CUE: i64 = 2632
 priv const HB_PLAY: i64 = 2633
@@ -54,9 +55,9 @@ priv const HB_ROW: i64 = 2651
 priv const HB_ROWS: u64 = 8
 priv const HB_LAST: i64 = 2699
 
-priv const HB_TAGS: [i64; 35] = [HB_REFRESH, HB_SAVE, HB_UNDO, HB_REDO, HB_DISCARD, HB_KEEP, HB_EARLIER, HB_LATER, HB_ANGLE, HB_SLOWER, HB_FASTER, HB_REVERSE,
+priv const HB_TAGS: [i64; 36] = [HB_REFRESH, HB_SAVE, HB_UNDO, HB_REDO, HB_DISCARD, HB_KEEP, HB_EARLIER, HB_LATER, HB_ANGLE, HB_SLOWER, HB_FASTER, HB_REVERSE,
     HB_START_LESS, HB_START_MORE, HB_END_LESS, HB_END_MORE, HB_MIX_LESS, HB_MIX_MORE, HB_BACK, HB_NEXT, HB_ABOVE, HB_BELOW, HB_REPEAT, HB_DISMISS,
-    HB_DECK, HB_CUE, HB_PLAY, HB_PAUSE, HB_STEP_BACK_TEN, HB_STEP_BACK, HB_STEP, HB_STEP_TEN, HB_DECK_ANGLE, HB_LIVE, HB_LINK]
+    HB_DECK, HB_CUE, HB_PLAY, HB_PAUSE, HB_STEP_BACK_TEN, HB_STEP_BACK, HB_STEP, HB_STEP_TEN, HB_DECK_ANGLE, HB_LIVE, HB_LINK, HB_SOUND]
 
 /// Longer than the session's own limits, so that the page hears it from there.
 priv const HB_WAIT_MS: u64 = 16_000
@@ -172,7 +173,7 @@ priv fn hb_plays(role: Option<freemix.protocol.Role>) -> bool { if role is .Some
 
 /// The guarded edit of a save. It has no place for a backing track.
 priv fn hb_reel_edit(base: freemix.protocol.ReelSpec, spec: freemix.protocol.ReelSpec) -> freemix.protocol.ReelOperation {
-    .Edit { edit: freemix.protocol.ReelEdit { reel: base.id, base: .Read { fingerprint: base.fingerprint() }, name: spec.name.clone(), clips: spec.clips.clone() } }
+    .Edit { edit: base.changed_to(spec.name, spec.clips) }
 }
 
 // ---- What is chosen ------------------------------------------------------
@@ -385,6 +386,8 @@ priv fn hb_plan(s: HbState, tag: i64) -> Result<Vec<freemix.protocol.ReelClip>, 
             clips[s.clip].speed_percent = speed
         }
         HB_REVERSE => { clips[s.clip].reverse = !clip.reverse }
+        // As a status says it, so that switching back is no change.
+        HB_SOUND => { clips[s.clip].sound = if clip.sound == .Some(false) { .None } else { .Some(false) } }
         HB_START_LESS | HB_START_MORE | HB_END_LESS | HB_END_MORE | HB_MIX_LESS | HB_MIX_MORE => {
             let field = ((tag - HB_START_LESS) / 2).to_u64()
             let more = (tag - HB_START_LESS) % 2 == 1
@@ -662,7 +665,7 @@ priv fn hb_press(mut s: HbState, data: HbData, tag: i64, seen: HbSeen) -> Option
         return .None
     }
     if hb_local(mut s, data, tag, seen) { return .None }
-    if tag >= HB_EARLIER && tag <= HB_MIX_MORE {
+    if (tag >= HB_EARLIER && tag <= HB_MIX_MORE) || tag == HB_SOUND {
         match hb_plan(s, tag) {
             .Ok(clips) => {
                 hb_calm(mut s)

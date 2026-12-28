@@ -328,6 +328,39 @@ priv fn edit_music(mut w: Worker, edit: freemix.protocol.ReelMusicEdit) -> Repla
     put_reel(mut w, .Some(id), reel.name, reel.timeline, .Put(edit.music.clone()))?
 }
 
+priv fn edit_sound(mut w: Worker, edit: freemix.protocol.ReelSoundEdit) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
+    if edit.reel == 0 || !edit.sound.is_valid() { refuse("invalid_value", "the reel's sound is not valid")? }
+    let id = freemix.replay.ReelId { value: edit.reel }
+    let .Some(reel) = freemix.replay.ReplayState.reel(w.store.state, id) else {
+        fail LiveReplayError.Refused { code: "unknown_reel", detail: "there is no reel ${edit.reel}" }
+    }
+    let same = if reel_spec(w.rate, reel) is .Some(spec) { spec.fingerprint() == edit.fingerprint } else { false }
+    if !same { refuse("reel_changed", "reel ${edit.reel} was changed; read it again")? }
+    let next = reel.timeline.clone()
+    next.sound = model_sound(edit.sound)
+    protect_reel(mut w, .Some(id), reel.name, next)?
+}
+
+/// Refuses an export whose clips would be silent where the reel says that they are not: their event has lost the
+/// input that the sound comes from, or that input's sound has a hole.
+priv fn check_reel_sound(w: Worker, timeline: freemix.replay.ReelTimeline) fails { LiveReplayError } {
+    let .Some(.Input { input }) = timeline.sound else { return }
+    let reel = match (try freemix.replay.ReelTimeline.compile(timeline, w.store.state.events)) {
+        .Ok(r) => r,
+        .Err(e) => {
+            if e is .SoundNotInEvent { .. } { refuse(reel_code(e), reel_text(e))? }
+            // Anything else is told as for every reel.
+            return
+        }
+    }
+    for clip in reel.clips {
+        if !clip.program_audio || clip.sound_camera() == clip.angle { continue }
+        if freemix.replay.RollingSegmentCatalog.coverage(w.store.state.catalog, clip.sound_camera(), clip.source).gaps.len() > 0 {
+            refuse("sound_missing", no_sound_text(clip.event_id, input))?
+        }
+    }
+}
+
 priv fn build_events(w: Worker, b: freemix.protocol.ReelBuild) -> Vec<freemix.protocol.ReplayEventStatus> fails { LiveReplayError } {
     if b.filter.bin is .Some(bin) { let _ = need_bin(w.store.state, bin)? }
     let rows: Vec<freemix.protocol.ReplayEventStatus> = []

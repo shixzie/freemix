@@ -14,6 +14,8 @@ pub enum RecordExportFailure {
     Unresolved { output_frame: u64, detail: str }
     /// The host's encoder or writer failed.
     Sink { detail: str }
+    /// The sound that the reel takes from `input` cannot be read for this event.
+    SoundUnreadable { event: EventId, input: u64 }
 }
 
 @derive(Eq, Show, std.Json)
@@ -121,6 +123,7 @@ pub enum RecordExportError {
     TooManyJobs { maximum: u64 }
     TooManySegments { maximum: u64 }
     CoverageGap { clip: HighlightId, gap: TimelineRange }
+    SoundGap { event: EventId, input: u64 }
     SegmentNotFinalized { clip: HighlightId, segment: SegmentId }
     Unresolved { clip: HighlightId, error: ReplayError }
     InvalidChunk { requested: u64, maximum: u64 }
@@ -177,6 +180,17 @@ priv fn capture_anchor(clip: CompiledClip, timeline: SourceTimeline) -> ExportCl
     }
 }
 
+/// The finished segments with the sound that a clip takes from another camera, without a gap.
+priv fn sound_segments(clip: CompiledClip, catalog: RollingSegmentCatalog) -> Vec<SegmentId> fails { RecordExportError } {
+    let coverage = RollingSegmentCatalog.coverage(catalog, CompiledClip.sound_camera(clip), clip.source)
+    if coverage.gaps.len() > 0 { fail RecordExportError.SoundGap { event: clip.event_id, input: CompiledClip.sound_camera(clip).input() } }
+    for id in coverage.segments {
+        let closed = if RollingSegmentCatalog.segment(catalog, id) is .Some(segment) { segment.state == SegmentState.Closed } else { false }
+        if !closed { fail RecordExportError.SegmentNotFinalized { clip: clip.id, segment: id } }
+    }
+    coverage.segments
+}
+
 /// Plans an export of `reel` and protects its media, or changes nothing. Every
 /// clip needs gap-free coverage by finalized segments and observed frames.
 pub fn RecordExportQueue.submit(
@@ -223,6 +237,10 @@ pub fn RecordExportQueue.submit(
             }
             if !closed { fail RecordExportError.SegmentNotFinalized { clip: clip.id, segment: segment_id } }
             segments.push(segment_id)
+        }
+        // Another camera's sound is kept like the pictures, or it could be gone before its turn.
+        if clip.program_audio && CompiledClip.sound_camera(clip) != clip.angle {
+            for segment_id in sound_segments(clip, catalog)? { if planned.insert(segment_id.value) { segments.push(segment_id) } }
         }
         if segments.len() > MAX_SEGMENTS_PER_EXPORT {
             fail RecordExportError.TooManySegments { maximum: MAX_SEGMENTS_PER_EXPORT }
@@ -406,6 +424,18 @@ pub fn RecordExportQueue.fail_sink(
         "export sink failed (${detail.len()} byte detail omitted)"
     } else { detail.clone() }
     finish_job(mut queue, index, RecordExportState.Failed(RecordExportFailure.Sink { detail: bounded }), mut catalog)
+}
+
+/// Fails an active job because a clip would have been silent without anybody having asked for it.
+pub fn RecordExportQueue.fail_sound(
+    mut queue: RecordExportQueue,
+    id: ExportJobId,
+    event: EventId,
+    input: u64,
+    mut catalog: RollingSegmentCatalog,
+) -> () fails { RecordExportError } {
+    let index = active_job_index(queue, id)?
+    finish_job(mut queue, index, RecordExportState.Failed(RecordExportFailure.SoundUnreadable { event, input }), mut catalog)
 }
 
 /// Fails every active job whose media disappeared, for example after a disk was

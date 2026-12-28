@@ -14,11 +14,15 @@ priv fn clip_named(t: freemix.replay.ReelTimeline, id: freemix.replay.HighlightI
     .None
 }
 
-/// Carries over what a status does not show of each clip that is named.
-priv fn keep_named(old: freemix.replay.ReelTimeline, mut next: freemix.replay.ReelTimeline, rate: TickRate) {
+/// Carries over what a status does not show of each clip that is named, and its sound where the edit says
+/// nothing about it.
+priv fn keep_named(old: freemix.replay.ReelTimeline, mut next: freemix.replay.ReelTimeline, rate: TickRate, said: Vec<bool>) {
+    let at: u64 = 0
     for c in mut next.clips {
+        let told = said.get_cloned(at) ?? false
+        at += 1
         let .Some(from) = clip_named(old, c.id) else { continue }
-        c.program_audio = from.program_audio
+        if !told { c.program_audio = from.program_audio }
         // Another event or angle has other frames, so its trims are what was asked for.
         if !same_shot(from, c) { continue }
         let trims = single_trims(from, c, rate)
@@ -74,11 +78,14 @@ priv fn clip_edited(reel: freemix.replay.NamedReel, edit: freemix.protocol.ReelC
             next.clips[at] = freemix.replay.ReelClipSpec {
                 id: old.clips[at].id, event_id: wire_event(clip.event), angle: freemix.replay.CameraId { value: clip.angle.value }
                 trim_in_nanos: tick_ns(rate, clip.trim_in_frames.to_u64()), trim_out_nanos: tick_ns(rate, clip.trim_out_frames.to_u64())
-                speed, reverse: clip.reverse, program_audio: true
+                speed, reverse: clip.reverse, program_audio: clip.sound ?? old.clips[at].program_audio
                 transition_in: if clip.dissolve_frames == 0 { .Cut } else { .Dissolve { frames: clip.dissolve_frames.to_u64() } }
             }
-            keep_named(old, mut next, rate)
+            // Every sound in `next` is meant now.
+            let said = next.clips.map { _ => true }
+            keep_named(old, mut next, rate, said)
         }
+        .Sound { on } => { next.clips[at].program_audio = on }
     }
     // Whatever is first now has nothing to dissolve from.
     next.clips[0].transition_in = .Cut

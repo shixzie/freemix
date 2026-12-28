@@ -96,6 +96,8 @@ pub enum ReplayIoError {
     NotReady { camera: freemix.replay.CameraId, at_ns: i64 }
     /// A frame failed its checksum when it was read back.
     Corrupt { segment: freemix.replay.SegmentId, at_ns: i64 }
+    /// The input that a reel takes an event's sound from cannot be read there.
+    NoSound { event: freemix.replay.EventId, input: u64 }
 }
 
 @derive(Copy, Eq, Show)

@@ -730,7 +730,8 @@ pub fn payload_required_action(
             _ => freemix.auth.Action.ReplayLive,
         },
         .Reel { operation } => match operation {
-            .Set { .. } | .Edit { .. } | .Clip { .. } | .Music { .. } | .Build { .. } | .Undo | .Redo | .Delete { .. } => freemix.auth.Action.EditProject,
+            .Set { .. } | .Edit { .. } | .Clip { .. } | .Music { .. } | .Build { .. } | .Undo | .Redo | .Delete { .. } | .Sound { .. } =>
+                freemix.auth.Action.EditProject,
             .Export { .. } | .CancelExport { .. } | .ForgetExport { .. } => freemix.auth.Action.ReplayLive,
         },
         .SetScript { .. } | .RemoveScript { .. } => freemix.auth.Action.EditProject,

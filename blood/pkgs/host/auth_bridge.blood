@@ -183,7 +183,7 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
             _ => .ReplayLive,
         },
         .Reel { operation } => match operation {
-            .Set { .. } | .Edit { .. } | .Clip { .. } | .Music { .. } | .Build { .. } | .Undo | .Redo | .Delete { .. } => .EditProject,
+            .Set { .. } | .Edit { .. } | .Clip { .. } | .Music { .. } | .Build { .. } | .Undo | .Redo | .Delete { .. } | .Sound { .. } => .EditProject,
             _ => .ReplayLive,
         },
         .SetScript { .. } => .EditProject,

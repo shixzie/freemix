@@ -1,0 +1,69 @@
+namespace freemix.replay_io
+
+// Sound that begins or ends in the middle of a wave clicks. So a clip's sound comes up in its first 20 ms and
+// goes down in its last 20 ms, inside the clip's own time: nothing moves and no length changes. It does neither
+// where the next clip goes on with the same samples, nor where a pitch-corrected voice blends into the next one.
+
+/// Samples in which sound comes up or goes down: 20 ms.
+pub const SOUND_EDGE: u64 = 960
+
+/// A stretch of `total` samples, and which of its ends stand against something else.
+@derive(Copy, Eq, Show)
+pub struct SoundEdges {
+    pub total: u64
+    pub comes_up: bool
+    pub goes_down: bool
+}
+
+priv fn edge_level(n: u64, size: u64) -> f64 {
+    let s = std.f64.sin(std.f64.HALF_PI * (n.to_f64() + 0.5) / size.to_f64())
+    s * s
+}
+
+/// How loud sample `n` is, from 0 to 1. A short stretch shares its time between both ends.
+pub fn SoundEdges.level(e: SoundEdges, n: u64) -> f64 {
+    let size = std.num.min<u64>(SOUND_EDGE, if e.comes_up && e.goes_down { e.total / 2 } else { e.total })
+    if e.comes_up && n < size { return edge_level(n, size) }
+    if e.goes_down && n < e.total && e.total - 1 - n < size { return edge_level(e.total - 1 - n, size) }
+    1.0
+}
+
+/// Shapes interleaved sound that starts at sample `first` of the stretch. Samples between the edges stay as they are.
+pub fn SoundEdges.shape(e: SoundEdges, first: u64, mut sound: Vec<f32>, channels: u64) {
+    if !e.comes_up && !e.goes_down { return }
+    for k in 0..sound.len() / channels {
+        let level = e.level(first + k)
+        if level == 1.0 { continue }
+        for c in 0..channels { sound[k * channels + c] = (sound[k * channels + c].to_f64() * level).to_f32() }
+    }
+}
+
+/// The camera that a clip sounds from in this mode, if it is to be heard at all.
+priv fn heard_camera(clip: freemix.replay.CompiledClip, policy: freemix.replay.AudioPolicy) -> Option<freemix.replay.CameraId> {
+    if policy.variable_speed == .Mute && (!clip.speed.is_real_time() || clip.reverse) { return .None }
+    clip_camera(clip, policy)
+}
+
+/// The sound of clip `index` follows that of the clip before it without an edge.
+priv fn sound_goes_on(reel: freemix.replay.CompiledReel, index: u64, policy: freemix.replay.AudioPolicy) -> bool {
+    if index == 0 || index >= reel.clips.len() { return false }
+    let clip = reel.clips[index]
+    let before = reel.clips[index - 1]
+    if clip.transition_in_frames != 0 { return false }
+    let .Some(old) = heard_camera(before, policy) else { return false }
+    let .Some(new) = heard_camera(clip, policy) else { return false }
+    // `mix_begin` joins these itself.
+    if policy.variable_speed == .PitchCorrect { return true }
+    if old != new || before.speed != clip.speed || before.reverse || clip.reverse { return false }
+    let out = clip_output(reel, before)
+    let speed = clip.speed
+    let played = out / speed.denominator * speed.numerator + out % speed.denominator * speed.numerator / speed.denominator
+    sample_at(before.source.start_ns) + played.to_i64() == sample_at(clip.source.start_ns)
+}
+
+priv fn clip_edges(reel: freemix.replay.CompiledReel, index: u64, policy: freemix.replay.AudioPolicy) -> SoundEdges {
+    SoundEdges {
+        total: clip_output(reel, reel.clips[index])
+        comes_up: !sound_goes_on(reel, index, policy), goes_down: !sound_goes_on(reel, index + 1, policy)
+    }
+}

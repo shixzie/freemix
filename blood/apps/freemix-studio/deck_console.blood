@@ -29,12 +29,13 @@ pub enum DeckCommand {
     /// Its ID is chosen from what the daemon lists.
     Build(freemix.protocol.ReelBuild)
     Music { reel: u64, music: Option<freemix.protocol.ReelMusic> }
+    Sound { reel: u64, sound: freemix.protocol.ReelSound }
     /// A deletion typed without `confirm`.
     Unconfirmed(str)
     Usage(str)
 }
 
-pub const DECK_USAGE: str = "  replay                             storage, marks, players and events (needs --control)\n  replay in | out                    mark in or out at the live point\n  replay capture [name]              save the marked range as an event\n  replay last <5|10|20>              save the last seconds as an event\n  replay cue <input> <event> [angle] | angle <input> <angle>\n  replay play <input> [25|50|75|100] | pause <input> | step <input> <-600..600>\n  replay live <input> <on|off>       show live video, or go back to the cued event\n  replay return <input> <to>         take Program from a Replay input to another input\n  replay playlist <input> <EVENT[:ANGLE][@SPEED] ...|clear|list ID|bin ID>\n  replay playlist-speed <event> <25|50|75|100>  speed in named bins\n  replay next <input> | prev <input> | link <input> <other> | unlink <input>\n  replay rename <event> <name> | delete <event> confirm\n  replay find [FILTER ...]           FILTER: text=, tag=, bin=, angle=, rating=, colour=, keeper=on|off,\n                                     from= and to= (frames)\n  replay tag <event,...> <+TAG|-TAG> ...\n  replay mark <event,...> [rating=0-5] [colour=NAME|none] [keeper=on|off]\n  replay main-angle <event> <input>\n  replay bin add <name> | rename <bin> <name> | delete <bin>\n  replay bin place <bin> [events=1,2] [reels=1] [from=<bin>] | take <bin> [events=1,2] [reels=1]\n  replay settings [sources=<1,2|none>] [retention=<10-3600 s>] [return=<off|0-300 frames>]\n                  [transition=<cut|fade:FRAMES>]\n  reel                               reels and export progress\n  reel create <EVENT:ANGLE[,OPTION]> ... name=<rest of the line>\n                                     options: speed=<25|50|75|100>, trim-in=F, trim-out=F,\n                                     dissolve=F, reverse (F in frames)\n  reel replace <reel> <clips> name=<name> | delete <reel> confirm\n  reel build [FILTER ...] [play=<input>] [speed=P] [dissolve=F] name=<name>\n  reel build bin=ID playlist name=<name>   preserve event order, main angles and speeds\n  reel music <reel> off | <file> [level=80] [duck=25] [in-ms=N] [out-ms=N] [fade-in-ms=N]\n                                 [fade-out-ms=N] [repeat]\n  reel undo | redo                   take back the last change of reels, tags, marks, bins or events\n  reel export <reel> <file.mp4|file.mkv> | cancel <job> | forget <job>\n"
+pub const DECK_USAGE: str = "  replay                             storage, marks, players and events (needs --control)\n  replay in | out                    mark in or out at the live point\n  replay capture [name]              save the marked range as an event\n  replay last <5|10|20>              save the last seconds as an event\n  replay cue <input> <event> [angle] | angle <input> <angle>\n  replay play <input> [25|50|75|100] | pause <input> | step <input> <-600..600>\n  replay live <input> <on|off>       show live video, or go back to the cued event\n  replay return <input> <to>         take Program from a Replay input to another input\n  replay playlist <input> <EVENT[:ANGLE][@SPEED] ...|clear|list ID|bin ID>\n  replay playlist-speed <event> <25|50|75|100>  speed in named bins\n  replay next <input> | prev <input> | link <input> <other> | unlink <input>\n  replay rename <event> <name> | delete <event> confirm\n  replay find [FILTER ...]           FILTER: text=, tag=, bin=, angle=, rating=, colour=, keeper=on|off,\n                                     from= and to= (frames)\n  replay tag <event,...> <+TAG|-TAG> ...\n  replay mark <event,...> [rating=0-5] [colour=NAME|none] [keeper=on|off]\n  replay main-angle <event> <input>\n  replay bin add <name> | rename <bin> <name> | delete <bin>\n  replay bin place <bin> [events=1,2] [reels=1] [from=<bin>] | take <bin> [events=1,2] [reels=1]\n  replay settings [sources=<1,2|none>] [retention=<10-3600 s>] [return=<off|0-300 frames>]\n                  [transition=<cut|fade:FRAMES>]\n  reel                               reels and export progress\n  reel create <EVENT:ANGLE[,OPTION]> ... name=<rest of the line>\n                                     options: speed=<25|50|75|100>, trim-in=F, trim-out=F,\n                                     dissolve=F, reverse, sound=<on|off> (F in frames)\n  reel replace <reel> <clips> name=<name> | delete <reel> confirm\n  reel build [FILTER ...] [play=<input>] [speed=P] [dissolve=F] name=<name>\n  reel build bin=ID playlist name=<name>   preserve event order, main angles and speeds\n  reel music <reel> off | <file> [level=80] [duck=25] [in-ms=N] [out-ms=N] [fade-in-ms=N]\n                                 [fade-out-ms=N] [repeat]\n  reel sound <reel> angle | off | <input>  whose sound the clips play: each angle's, none, or one input's\n  reel undo | redo                   take back the last change of reels, tags, marks, bins or events\n  reel export <reel> <file.mp4|file.mkv> | cancel <job> | forget <job>\n"
 
 priv const DECK_SEE_HELP: str = "see `replay help`"
 
@@ -81,7 +82,7 @@ priv fn deck_entry(text: str) -> Option<freemix.protocol.ReplayPlaylistEntry> {
     .Some(freemix.protocol.ReplayPlaylistEntry { event: event.to_u32(), angle, speed })
 }
 
-/// `EVENT:ANGLE[,speed=P][,trim-in=F][,trim-out=F][,dissolve=F][,reverse]`
+/// `EVENT:ANGLE[,speed=P][,trim-in=F][,trim-out=F][,dissolve=F][,reverse][,sound=on|off]`
 priv fn deck_reel_clip(text: str) -> Option<freemix.protocol.ReelClip> {
     let parts = text.split(",")
     let ids = parts[0].split(":")
@@ -102,6 +103,11 @@ priv fn deck_reel_clip(text: str) -> Option<freemix.protocol.ReelClip> {
         if pair[0] == "speed" {
             let .Some(speed) = deck_speed_of(pair[1]) else { return .None }
             clip.speed_percent = speed.percent()
+            continue
+        }
+        if pair[0] == "sound" {
+            clip.sound = freemix.protocol.reel_sound_switch(pair[1])
+            if clip.sound.is_none() { return .None }
             continue
         }
         let frames = std.num.parse_u64(pair[1]) catch { _ => return .None }
@@ -317,7 +323,7 @@ priv fn parse_reel_line(line: str, words: Vec<str>) -> DeckCommand {
                 clips.push(clip)
             }
             let spec = freemix.protocol.ReelSpec { id: 1, name: name.clone(), clips: clips.clone(), music: .None }
-            if (try spec.validate()).is_err() { return .Usage("a reel needs 1 to 64 clips, no dissolve on the first one, and name=<1 to 64 bytes>") }
+            if (try spec.validate()).is_err() { return .Usage("a reel needs 1 to ${freemix.protocol.MAX_REEL_CLIPS} clips, no dissolve on the first one, and name=<1 to 64 bytes>") }
             .SaveReel { reel: if at == 3 { id } else { 0 }, name, clips }
         }
         "build" => {
@@ -336,6 +342,11 @@ priv fn parse_reel_line(line: str, words: Vec<str>) -> DeckCommand {
             let rest: Vec<str> = []
             for i in 3..count { rest.push(words[i].clone()) }
             match freemix.protocol.reel_music_words(rest) { .Ok(music) => .Music { reel: id, music: music.clone() }, .Err(how) => .Usage(how) }
+        }
+        "sound" => {
+            if id == 0 || count != 4 { return usage }
+            let .Some(sound) = freemix.protocol.reel_sound_word(words[3]) else { return usage }
+            .Sound { reel: id, sound }
         }
         "undo" => if count == 2 { .DoReel(.Undo) } else { usage },
         "redo" => if count == 2 { .DoReel(.Redo) } else { usage },
@@ -502,12 +513,18 @@ priv fn deck_reel_text(view: DeckView, reel: freemix.protocol.ReelStatus) -> str
         if c.trim_out_frames > 0 { text.push(",trim-out=${c.trim_out_frames}") }
         if c.dissolve_frames > 0 { text.push(",dissolve=${c.dissolve_frames}") }
         if c.reverse { text.push(",reverse") }
+        if c.sound == .Some(false) { text.push(",sound=off") }
         text
     }
     let length = match reel.total_frames { .Some(frames) => deck_span(view.rate, frames), .None => "unknown length" }
     let problem = match reel.error { .Some(why) => ", CANNOT EXPORT: ${why}", .None => "" }
     let music = match reel.spec.music { .Some(m) => ", music ${m.path} at ${m.level_percent}%", .None => "" }
-    "Reel ${reel.id}: ${reel.spec.name}, ${length}, ${std.text.join(clips, " ")}${music}${problem}"
+    let sound = match reel.spec.sound {
+        .Some(.Input { input }) => ", sound of ${deck_input_name(view, input.value)}",
+        .Some(.Off) => ", clip sound off",
+        _ => "",
+    }
+    "Reel ${reel.id}: ${reel.spec.name}, ${length}, ${std.text.join(clips, " ")}${music}${sound}${problem}"
 }
 
 pub fn deck_reels_text(view: DeckView, reels: freemix.protocol.ReelStatusMessage) -> str {
@@ -531,6 +548,11 @@ priv fn deck_new_reel(reels: freemix.protocol.ReelStatusMessage) -> u64 {
     let used = reels.reels.map { r => r.id }
     if reels.library is .Some(l) { used.push(l.newest) }
     deck_free_id(used)
+}
+
+/// Makes a reel under an ID that was free a moment ago. If another client took it since, the daemon refuses.
+priv fn deck_make_reel(spec: freemix.protocol.ReelSpec) -> DeckAction {
+    .Reel(.Edit { edit: freemix.protocol.ReelEdit { reel: spec.id, base: .New, name: spec.name.clone(), clips: spec.clips.clone() } })
 }
 
 /// The reel, asked for by its ID if the status had no room for it.
@@ -627,18 +649,21 @@ pub fn run_deck_command(command: DeckCommand, control: Option<DeckTarget>) -> St
             let .Some(reels) = view.reels else { return failed(1, "the daemon did not report its reels") }
             match command {
                 .SaveReel { reel, name, clips } => {
-                    let music: Option<freemix.protocol.ReelMusic> = .None
-                    if reel != 0 {
+                    if reel == 0 {
+                        deck_make_reel(freemix.protocol.ReelSpec { id: deck_new_reel(reels), name: name.clone(), clips: clips.clone(), music: .None })
+                    } else {
                         let .Some(old) = deck_one_reel(mut s, target, reel) else { return failed(1, "there is no reel ${reel}; nothing was changed") }
-                        music = old.music.clone()
+                        .Reel(.Edit { edit: old.changed_to(name, clips) })
                     }
-                    let id = if reel == 0 { deck_new_reel(reels) } else { reel }
-                    .Reel(.Set { spec: freemix.protocol.ReelSpec { id, name: name.clone(), clips: clips.clone(), music } })
                 }
                 .Build(build) => .Reel(.Build { build: freemix.protocol.ReelBuild { reel: deck_new_reel(reels), ..build.clone() } }),
                 .Music { reel, music } => {
                     let .Some(old) = deck_one_reel(mut s, target, reel) else { return failed(1, "there is no reel ${reel}; nothing was changed") }
                     .Reel(.Music { edit: freemix.protocol.ReelMusicEdit { reel, fingerprint: old.fingerprint(), music: music.clone() } })
+                }
+                .Sound { reel, sound } => {
+                    let .Some(old) = deck_one_reel(mut s, target, reel) else { return failed(1, "there is no reel ${reel}; nothing was changed") }
+                    .Reel(.Sound { edit: freemix.protocol.ReelSoundEdit { reel, fingerprint: old.fingerprint(), sound } })
                 }
                 .Export { reel, destination } => .Reel(.Export { job: deck_new_job(reels), reel, destination: destination.clone() }),
                 _ => return StudioRunResult { exit_code: 0, stdout: deck_reels_text(view, reels), stderr: "" },

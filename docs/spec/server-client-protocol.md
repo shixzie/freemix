@@ -5760,6 +5760,34 @@ implementation). Each part adds its sentence here when it lands.
   input ID in decimal at capture time (the requested ID for an input
   still), alongside `X-FreeMix-Frame` and `X-FreeMix-Revision`. A
   transition can swap inputs without advancing the revision.
+- A highlight reel holds up to 256 clips (64 before); the longest fits one
+  line. `ReelClip.sound` is `false` when the clip's own sound is off, and
+  absent in a status otherwise. In `Edit` and in the clip change `Replace`,
+  absence keeps what a known clip has; a new clip, and every clip of `Set`,
+  is on without it. The clip change `Sound { on }` switches one clip.
+- `ReelSpec.sound` says where the clips' sound comes from: `Angle` (each
+  clip's own, and what absence means), `Input { input }` or `Off`.
+  `ReelOperation.Sound { edit: { reel, fingerprint, sound } }` changes it
+  alone; `Edit` keeps it and `Set` replaces it. Both choices are part of the
+  reel's fingerprint. The input must be an angle of the event of every clip
+  whose sound is on. Otherwise the change is refused with `sound_missing`,
+  which names the event. An export is refused with the same code when an
+  event has lost that input since or its sound has a gap. No clip is made
+  silent instead: a running export whose chosen sound cannot be read, because
+  its file is gone or its decoder fails, ends as failed and names the event.
+  Not noticed are damaged packets that the decoder passes over and a file
+  whose sound ends before its pictures: there the movie is silent.
+- In exports and on replay decks a clip's sound comes up and goes down in
+  20 ms, or in one tick on a deck where a tick is shorter, wherever it starts
+  or stops against silence or another sound. This lies inside the clip's own
+  time. Exports with pitch-corrected sound blend one sound into the next in
+  20 ms instead. A deck that is paused, stopped or cued by hand cuts at once.
+- `ReelOperation.Export.fingerprint` (optional) is `ReelSpec.fingerprint` of
+  the reel that is meant. With one, an export of any other content is refused
+  with `reel_changed`. A client that makes a reel sends `Edit` with base `New`,
+  which is refused with `reel_exists` if another client took the ID. Changes
+  of reels do not move the project's revision, so `expected_revision` does not
+  protect a `Set`.
 - HTTP `/api/status` carries `top_input`, the highest input ID that the show
   ever used, also of an input that was removed or whose creation was undone. A
   new input takes a higher one, since the show refuses a used ID; 0 comes from

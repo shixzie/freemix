@@ -111,6 +111,7 @@ priv fn agent_example_fields(path: str) -> str {
         "replay.tagEvents" => r#"{"events":["1"],"add":["goal"]}"#,
         "replay.markEvents" => r#"{"events":["1"],"rating":5}"#,
         "replay.placeInBin" | "replay.takeFromBin" => r#"{"events":["1"]}"#,
+        "reels.setSound" => r#"{"sound":"2"}"#,
         "reels.setMusic" => r#"{"file":"/music/theme.wav"}"#,
         "grades.importLut" => r#"{"name":"Film","asset":"asset://looks/film.cube"}"#,
         "sip.dial" => r#"{"target":"200"}"#,

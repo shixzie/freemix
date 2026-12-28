@@ -177,6 +177,8 @@ priv struct AgentReelClip {
     speed: u8
     reverse: bool
     dissolve: u32
+    /// Only `false`, when the clip's own sound is off.
+    @std.Json(omit_empty: true) sound: Option<bool> = .None
 }
 
 @derive(std.Json)
@@ -191,6 +193,8 @@ priv struct AgentReelDetail {
     @std.Json(omit_empty: true) bins: Vec<str> = []
     /// The cue's own numbers; `path` starts with /music/.
     @std.Json(omit_empty: true) music_cue: Option<freemix.protocol.ReelMusic> = .None
+    /// `angle`, `off` or an input ID, as `reels.setSound` takes it.
+    sound: str
 }
 
 priv fn agent_replay_deck_param() -> AgentParam {
@@ -284,13 +288,13 @@ priv fn agent_replay_specs(mut out: Vec<AgentSpec>) {
         [agent_param("after", .Counter, "Return reels with a higher ID. Pass 'next' from the last page.", true)]))
     let reel = agent_param("reel", .Id, "Reel ID from reels.list.")
     out.push(agent_spec("reels.get", "One reel with its clips and fingerprint, in the form reels.set takes.", .Viewer, "inspect", false, [reel]))
-    out.push(agent_spec("reels.set", "Create a reel, or give one a new name and clips. Refused if the reel changed since it was read. Its music, fades and clip sound stay. After an edit or a refusal, read the reel again.",
+    out.push(agent_spec("reels.set", "Create a reel, or give one a new name and clips. Refused if the reel changed since it was read. Its music, fades and the choice of its sound stay. After an edit or a refusal, read the reel again.",
         .Graphics, "replay", true, [
             agent_param("reel", .Id, "An existing reel's ID, or 'next_id' from reels.list to create one."),
             agent_param("fingerprint", .Text { bytes: 20 }, "The reel's fingerprint from the reels.get that this edit is based on, or 'new' to create a reel."),
             agent_param("name", .Text { bytes: freemix.protocol.MAX_REEL_NAME_BYTES }, "Reel name."),
             agent_param("clips", .Array { limit: freemix.protocol.MAX_REEL_CLIPS },
-                "Objects with 'event' and 'angle' IDs, and optional 'trim_in', 'trim_out' and 'dissolve' (frames), 'speed' (25, 50, 75 or 100), 'reverse' and 'clip', the ID that reels.get gave. Clips that keep their ID stay the same clip. The first clip cannot dissolve."),
+                "Objects with 'event' and 'angle' IDs, and optional 'trim_in', 'trim_out' and 'dissolve' (frames), 'speed' (25, 50, 75 or 100), 'reverse', 'sound' (false turns the clip's own sound off; without it a clip keeps what it has) and 'clip', the ID that reels.get gave. Clips that keep their ID stay the same clip. The first clip cannot dissolve."),
         ]))
     agent_reel_clip_specs(mut out)
     agent_replay_library_specs(mut out)
@@ -352,7 +356,7 @@ priv fn agent_replay_entry(row: std.json.Value) -> freemix.protocol.ReplayPlayli
 }
 
 priv fn agent_reel_clip(row: std.json.Value) -> freemix.protocol.ReelClip fails { AgentError } {
-    agent_replay_fields(row, ["event", "angle", "trim_in", "trim_out", "speed", "reverse", "dissolve", "clip"])?
+    agent_replay_fields(row, ["event", "angle", "trim_in", "trim_out", "speed", "reverse", "dissolve", "sound", "clip"])?
     let trim = freemix.protocol.MAX_REEL_TRIM_FRAMES.to_i64()
     freemix.protocol.ReelClip {
         event: agent_replay_u32(row, "event")?
@@ -363,6 +367,7 @@ priv fn agent_reel_clip(row: std.json.Value) -> freemix.protocol.ReelClip fails 
         reverse: if agent_has(row, "reverse") { agent_bool(row, "reverse")? } else { false }
         dissolve_frames: agent_replay_number(row, "dissolve", 0, freemix.protocol.MAX_REEL_DISSOLVE_FRAMES.to_i64(), 0)?.to_u32()
         id: if agent_has(row, "clip") { .Some(agent_clip_id(row)?) } else { .None }
+        sound: if agent_has(row, "sound") { .Some(agent_bool(row, "sound")?) } else { .None }
     }
 }
 
@@ -702,14 +707,14 @@ priv fn agent_reel_data(s: freemix.protocol.ReelStatusMessage, args: std.json.Va
             clips.push(AgentReelClip {
                 clip: agent_replay_text(c.id)
                 event: "${c.event}", angle: "${c.angle.value}", trim_in: c.trim_in_frames, trim_out: c.trim_out_frames
-                speed: c.speed_percent, reverse: c.reverse, dissolve: c.dissolve_frames
+                speed: c.speed_percent, reverse: c.reverse, dissolve: c.dissolve_frames, sound: c.sound
             })
         }
         return agent_value(AgentReelDetail {
             reel: "${r.id}", name: remote_clean(r.spec.name), clips, music: r.spec.music.is_some()
             fingerprint: "${r.spec.fingerprint()}"
             total_frames: agent_replay_text(r.total_frames), error: agent_reel_error(r.error), bins: r.bins.map { b => "${b}" }
-            music_cue: deck_music(r.spec.music)
+            music_cue: deck_music(r.spec.music), sound: if r.spec.sound is .Some(s) { s.word() } else { "angle" }
         })?
     }
     fail agent_replay_missing("reel")

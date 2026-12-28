@@ -584,7 +584,7 @@ pub fn ReplayStatusRequest.validate(req: ReplayStatusRequest) -> () fails { Wire
 /// Most reels that one status or page lists.
 pub const MAX_REELS: u64 = 8
 /// Most clips one reel holds.
-pub const MAX_REEL_CLIPS: u64 = 64
+pub const MAX_REEL_CLIPS: u64 = 256
 /// Longest reel name, in UTF-8 bytes.
 pub const MAX_REEL_NAME_BYTES: u64 = 64
 /// Longest reel export path, in UTF-8 bytes.
@@ -615,7 +615,41 @@ pub struct ReelClip {
     /// Given by the daemon. A new clip has none, and an edit that names none
     /// at all is matched by position and content.
     @std.Json(omit_empty: true) pub id: Option<u64> = .None,
+    /// `false` turns the clip's own sound off, and a status says nothing else. An edit
+    /// without it keeps what the clip has; a new clip has its sound on.
+    @std.Json(omit_empty: true) pub sound: Option<bool> = .None,
 }
+
+/// Where the sound of a reel's clips comes from.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum ReelSound {
+    /// Each clip's own angle.
+    Angle
+    /// One input for all clips, such as the camera with the commentary. It has to
+    /// be an angle of the event of every clip whose sound is on.
+    Input { input: WireInputId }
+    Off
+}
+
+pub fn ReelSound.is_valid(s: ReelSound) -> bool { if s is .Input { input } { input.value > 0 } else { true } }
+
+/// `angle`, `off` or an input's number: how people and agents write it.
+pub fn ReelSound.word(s: ReelSound) -> str {
+    match s { .Angle => "angle", .Input { input } => "${input.value}", .Off => "off" }
+}
+
+pub fn reel_sound_word(text: str) -> Option<ReelSound> {
+    match text {
+        "angle" => .Some(.Angle),
+        "off" => .Some(.Off),
+        _ => {
+            let n = std.num.parse_u64(text) ?? 0
+            if n > 0 { .Some(.Input { input: WireInputId { value: n } }) } else { .None }
+        }
+    }
+}
+
+pub fn reel_sound_switch(text: str) -> Option<bool> { match text { "on" => .Some(true), "off" => .Some(false), _ => .None } }
 
 /// A highlight reel's music bed.
 @derive(Eq, Hash, Show, std.Json)
@@ -655,6 +689,8 @@ pub struct ReelSpec {
     pub name: str,
     pub clips: Vec<ReelClip>,
     pub music: Option<ReelMusic>,
+    /// Absent is the clips' own angles. An edit of the clips leaves it as it is.
+    @std.Json(omit_empty: true) pub sound: Option<ReelSound> = .None,
 }
 
 pub fn clip_dissolve_is_valid(index: u64, frames: u32) -> bool {
@@ -706,6 +742,8 @@ pub fn ReelSpec.validate(spec: ReelSpec) -> () fails { WireError } {
             fail WireError.InvalidField { field: "music", value: music.path.clone() }
         },
     }
+    if spec.sound is .Some(sound) { if !sound.is_valid() { fail WireError.InvalidField { field: "sound", value: "0" } } }
+    let ids = Set.new<u64>()
     for i in 0..spec.clips.len() {
         let clip = spec.clips[i]
         if !clip_dissolve_is_valid(i, clip.dissolve_frames) {
@@ -713,7 +751,7 @@ pub fn ReelSpec.validate(spec: ReelSpec) -> () fails { WireError } {
         }
         if clip.id is .Some(id) {
             if id == 0 || id > MAX_REEL_CLIP_ID { fail WireError.InvalidField { field: "clips", value: "${i}" } }
-            for j in 0..i { if spec.clips[j].id == clip.id { fail WireError.InvalidField { field: "clips", value: "${i}" } } }
+            if !ids.insert(id) { fail WireError.InvalidField { field: "clips", value: "${i}" } }
         }
         if ReplaySpeed.from_percent(clip.speed_percent) is .None {
             fail WireError.InvalidField { field: "speed_percent", value: "${clip.speed_percent}" }
@@ -730,8 +768,12 @@ pub fn ReelSpec.validate(spec: ReelSpec) -> () fails { WireError } {
 
 /// Changes with anything a status shows of the reel, music included. Clip IDs
 /// are left out, so that clients which do not know them find the same value.
+/// Sound that is said to be as it is without a word counts as unsaid.
 pub fn ReelSpec.fingerprint(spec: ReelSpec) -> u64 {
-    let text = std.json.encode(spec.without_ids())
+    let plain = spec.without_ids()
+    if plain.sound == .Some(.Angle) { plain.sound = .None }
+    for c in mut plain.clips { if c.sound == .Some(true) { c.sound = .None } }
+    let text = std.json.encode(plain)
     let bytes: Vec<u8> = []
     for i in 0..text.len() { bytes.push(std.text.byte(text, i)) }
     std.hash.xxh64(bytes, 0)
@@ -746,13 +788,30 @@ pub enum ReelEditBase {
     Read { fingerprint: u64 }
 }
 
-/// A new name and clips for a reel. Music is not part of it, and stays.
+/// Another source for the sound of a reel's clips. The clips and the music stay.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ReelSoundEdit {
+    pub reel: u64,
+    /// Of the reel that was read, which must still be the same.
+    pub fingerprint: u64,
+    pub sound: ReelSound,
+}
+
+/// A new name and clips for a reel. Music and the reel's sound are not part of it, and stay.
 @derive(Eq, Show, std.Json)
 pub struct ReelEdit {
     pub reel: u64,
     pub base: ReelEditBase,
     pub name: str,
     pub clips: Vec<ReelClip>,
+}
+
+/// The edit that gives a reel this name and exactly these clips, if it is still the one that was read. Where
+/// one of its clips has the sound off, the sound of every clip is said: a clip without a word keeps what it has.
+pub fn ReelSpec.changed_to(read: ReelSpec, name: str, clips: Vec<ReelClip>) -> ReelEdit {
+    let next = clips.clone()
+    if read.clips.any({ c => c.sound == .Some(false) }) { for c in mut next { c.sound = .Some(c.sound ?? true) } }
+    ReelEdit { reel: read.id, base: .Read { fingerprint: read.fingerprint() }, name: name.clone(), clips: next }
 }
 
 /// The edited part as a definition without music.
@@ -777,9 +836,11 @@ pub enum ReelOperation {
     Undo
     Redo
     Delete { reel: u64 }
-    Export { job: u64, reel: u64, destination: str }
+    /// `fingerprint` is `ReelSpec.fingerprint` of the reel that is meant. With one, no other reel is ever exported.
+    Export { job: u64, reel: u64, destination: str, @std.Json(omit_empty: true) fingerprint: Option<u64> = .None }
     CancelExport { job: u64 }
     ForgetExport { job: u64 }
+    Sound { edit: ReelSoundEdit }
 }
 
 pub fn ReelOperation.token(op: ReelOperation) -> str {
@@ -795,6 +856,7 @@ pub fn ReelOperation.token(op: ReelOperation) -> str {
         .Export { .. } => "reel_export",
         .CancelExport { .. } => "reel_export_cancel",
         .ForgetExport { .. } => "reel_export_forget",
+        .Sound { .. } => "reel_sound",
     }
 }
 
@@ -813,8 +875,9 @@ pub fn ReelOperation.is_valid(op: ReelOperation) -> bool {
         .Build { build } => build.is_valid(),
         .Undo | .Redo => true,
         .Delete { reel } => reel != 0,
-        .Export { job, reel, destination } => job != 0 && reel != 0 && reel_export_path_is_valid(destination),
+        .Export { job, reel, destination, .. } => job != 0 && reel != 0 && reel_export_path_is_valid(destination),
         .CancelExport { job } | .ForgetExport { job } => job != 0,
+        .Sound { edit } => edit.reel != 0 && edit.sound.is_valid(),
     }
 }
 
