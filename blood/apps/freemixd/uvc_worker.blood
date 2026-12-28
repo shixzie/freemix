@@ -1,7 +1,9 @@
 namespace freemixd_main
 
 // Fixed cadence, without catch-up. At most one finite move per axis is
-// outstanding, and only an independent reading releases another step.
+// outstanding, and only a later reading releases another step. Many
+// drivers answer a reading with the last value written: it is a commanded
+// position, not a measured one.
 priv const UVC_STEP_MS: u64 = 40
 priv const UVC_READ_MS: u64 = 100
 priv const UVC_RESPONSE_MS: u64 = 400
@@ -13,8 +15,12 @@ priv struct UvcRun {
     driving: bool = false
     pending: Option<UvcSample> = .None
     sent: u64 = 0
+    // The latest reading after the last write, in the driver's numbers.
+    last: Option<UvcSample> = .None
     still: Option<UvcSample> = .None
     since: u64 = 0
+    // Where the camera was sent when it came to rest one step beside it.
+    asked: Option<UvcSample> = .None
     // Distance already advanced by rounding up the first small nudge.
     advance: [i32; 4] = [0; 4]
 }
@@ -71,8 +77,8 @@ priv fn uvc_goal(mut run: UvcRun, device: UvcDevice, here: UvcSample, motion: fr
     goal
 }
 
-/// Stop cancels an outstanding finite step by asking for the camera's
-/// freshly observed position on just those axes. It never changes mode.
+/// Stop cancels an outstanding finite step by asking for the position just
+/// read on those axes. It never changes mode.
 priv fn uvc_send(
     device: UvcDevice, order: freemix.ptz.UvcOrder, mut sent: UvcSample, goal: UvcSample, before: u64,
 ) needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock } fails { freemix.ptz.UvcLoss } {
@@ -102,6 +108,31 @@ priv fn uvc_arrived(here: UvcSample, wanted: UvcSample) -> bool {
     here.at == wanted.at && here.auto == wanted.auto && (wanted.focus.is_none() || here.focus == wanted.focus)
 }
 
+/// The driver's numbers are the very ones of the steps in `here`.
+priv fn uvc_exact(device: UvcDevice, look: UvcLook) -> bool {
+    if look.raw.at.pan != look.here.at.pan * device.pan.step || look.raw.at.tilt != look.here.at.tilt * device.tilt.step { return false }
+    if device.zoom is .Some(r) && look.here.at.zoom is .Some(z) && look.raw.at.zoom != .Some(z * r.step) { return false }
+    !(device.focus is .Some(r) && look.here.focus is .Some(f) && look.raw.focus != .Some(f * r.step))
+}
+
+priv fn uvc_beside(here: i32, wanted: i32) -> bool { here - wanted <= 1 && wanted - here <= 1 }
+
+/// Within one step on every axis, as a motor that rounds comes to rest.
+priv fn uvc_near(here: UvcSample, wanted: UvcSample) -> bool {
+    if here.auto != wanted.auto || !uvc_beside(here.at.pan, wanted.at.pan) || !uvc_beside(here.at.tilt, wanted.at.tilt) { return false }
+    if here.at.zoom is .Some(z) && wanted.at.zoom is .Some(w) && !uvc_beside(z, w) { return false }
+    if here.focus is .Some(f) && wanted.focus is .Some(w) && !uvc_beside(f, w) { return false }
+    true
+}
+
+/// A step that was not written has not used up any distance.
+priv fn uvc_unsent(mut run: UvcRun, was: [i32; 4], sent: UvcSample, goal: UvcSample) {
+    if sent.at.pan != goal.at.pan { run.advance[0] = was[0] }
+    if sent.at.tilt != goal.at.tilt { run.advance[1] = was[1] }
+    if sent.at.zoom != goal.at.zoom { run.advance[2] = was[2] }
+    if sent.focus != goal.focus { run.advance[3] = was[3] }
+}
+
 priv fn uvc_still(mut run: UvcRun, sample: UvcSample, now: u64) -> bool {
     if run.still != .Some(sample) {
         run.still = .Some(sample)
@@ -112,8 +143,12 @@ priv fn uvc_still(mut run: UvcRun, sample: UvcSample, now: u64) -> bool {
 }
 
 priv fn uvc_move(
-    mut run: UvcRun, device: UvcDevice, order: freemix.ptz.UvcOrder, here: UvcSample, now: u64,
+    mut run: UvcRun, device: UvcDevice, order: freemix.ptz.UvcOrder, look: UvcLook, now: u64,
 ) -> bool needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock } fails { freemix.ptz.UvcLoss } {
+    let here = look.here
+    let steady = run.last == .Some(look.raw)
+    run.last = .Some(look.raw)
+    let stopping = order.motion == .Stop
     let first = run.ticket != order.ticket
     if first {
         run.ticket = order.ticket
@@ -123,26 +158,54 @@ priv fn uvc_move(
     }
     let from = here
     if run.pending is .Some(waiting) {
-        if first && order.motion == .Stop {
+        if first && stopping {
             from = waiting
             from.auto = here.auto
             if waiting.auto != here.auto { from.focus = here.focus }
-        } else if !uvc_arrived(here, waiting) {
-            if now.saturating_sub(run.sent) >= UVC_RESPONSE_MS { fail .Unknown }
-            return false
+        } else if !stopping && !(uvc_arrived(here, waiting) && (steady || uvc_exact(device, look))) {
+            // Only the exact number or two readings that agree show that a
+            // motor has arrived. One that still travels has answered: the
+            // limit of its order ends it. One at rest may stand a step
+            // beside the place. After a stop only rest counts, wherever
+            // the brakes left it.
+            if now.saturating_sub(run.sent) < UVC_RESPONSE_MS || !steady { return false }
+            if !uvc_near(here, waiting) { fail .Unknown }
+            run.asked = .Some(waiting)
         }
         run.pending = .None
     }
-    let goal = uvc_goal(mut run, device, here, order.motion)?
+    // Count on from the place asked for, or a motor that rests beside it
+    // would be sent to the same place for ever.
+    let base = here
+    let travels = order.motion is .Drive { .. } | .Place(_)
+    if run.asked is .Some(wanted) {
+        if travels && uvc_near(here, wanted) {
+            base = wanted
+            from = wanted
+        } else { run.asked = .None }
+    }
+    let was = run.advance
+    let goal = uvc_goal(mut run, device, base, order.motion)?
     if from != goal {
         // Keep only the issued steps if Stop arrives between axes.
         run.still = .None
         let sent = from
         uvc_send(device, order, mut sent, goal, now.saturating_add(UVC_STEP_MS))?
-        if sent != from { run.pending = .Some(sent); run.sent = now }
+        uvc_unsent(mut run, was, sent, goal)
+        if sent != from {
+            run.pending = .Some(sent)
+            run.sent = now
+            run.last = .None
+        }
+        if stopping && sent != goal {
+            // Too late for some axis. Cancel it on the next turn, from a
+            // fresh reading.
+            run.pending = .Some(sent)
+            run.ticket = 0
+        }
         return false
     }
-    !(order.motion is .Drive { .. }) && uvc_still(mut run, here, ptz_now())
+    !(order.motion is .Drive { .. }) && uvc_still(mut run, look.raw, ptz_now())
 }
 
 priv fn uvc_tick(mut run: UvcRun, device: UvcDevice, now: u64) -> bool
@@ -152,9 +215,9 @@ priv fn uvc_tick(mut run: UvcRun, device: UvcDevice, now: u64) -> bool
     if now < run.due && (order.ticket == run.ticket || (run.driving && order.motion is .Drive { .. })) { return false }
     run.due = now.saturating_add(if order.motion == .Idle { UVC_READ_MS } else { UVC_STEP_MS })
     uvc_check_input(device.fd)?
-    let here = uvc_sample(device)?
-    let stable = uvc_move(mut run, device, order, here, now)?
-    freemix.ptz.PtzDesk.observed(device.input, order.ticket, .Ok(uvc_result(device, here, stable)), ptz_now())
+    let look = uvc_look(device)?
+    let stable = uvc_move(mut run, device, order, look, now)?
+    freemix.ptz.PtzDesk.observed(device.input, order.ticket, .Ok(uvc_result(device, look.here, stable)), ptz_now())
     stable
 }
 

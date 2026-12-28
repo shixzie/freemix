@@ -22,7 +22,7 @@ test "UVC PTZ: control IDs, native signed steps and independent reads" {
     v4l2_put(mut info, 56, 0x1000)
     let .Some(axis) = v4l2_control_range(.Pan, info) else { assert false; return }
     assert axis.min == -100 && axis.max == 100 && axis.read(set) == .Some(-1)
-    assert axis.read(v4l2_control(.Pan, 123)).is_none() && axis.read(v4l2_control(.Pan, 363600)).is_none()
+    assert axis.read(v4l2_control(.Pan, 123)) == .Some(0) && axis.read(v4l2_control(.Pan, 363600)).is_none()
     v4l2_put(mut info, 48, 0)
     assert v4l2_control_range(.Pan, info).is_none()
 }

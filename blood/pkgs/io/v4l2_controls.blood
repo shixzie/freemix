@@ -34,8 +34,8 @@ pub fn v4l2_control_reply(c: V4l2Control, b: [u8]) -> Option<i32> {
     io_i32_le(b, 4)
 }
 
-/// Coordinates are exact whole steps from zero. Keep the driver step for
-/// the round trip to native units. An unaligned range has no such mapping.
+/// Coordinates are whole steps from zero. Keep the driver step for the
+/// round trip to native units. An unaligned range has no such mapping.
 @derive(Copy, Eq, Show)
 pub struct V4l2Range {
     pub control: V4l2Control
@@ -45,10 +45,14 @@ pub struct V4l2Range {
     pub inactive: bool
 }
 
+/// The step nearest to the reading. A motor on its way, or one with a
+/// finer count of its own, stands between two steps.
 pub fn V4l2Range.read(r: V4l2Range, b: [u8]) -> Option<i32> {
     let raw = v4l2_control_reply(r.control, b)?
-    if r.step <= 0 || raw % r.step != 0 { return .None }
-    let here = raw / r.step
+    if r.step <= 0 { return .None }
+    let half = (r.step / 2).to_i64()
+    let away = if raw < 0 { -half } else { half }
+    let here = ((raw.to_i64() + away) / r.step.to_i64()).to_i32()
     if here < r.min || here > r.max { .None } else { .Some(here) }
 }
 

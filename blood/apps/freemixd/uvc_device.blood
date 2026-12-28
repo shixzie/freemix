@@ -20,6 +20,11 @@ priv struct UvcSample {
     auto: Option<bool> = .None
 }
 
+/// One look at the camera: `here` in whole steps, `raw` in the numbers
+/// that the driver gave. Only `raw` shows a motor creeping within a step.
+@derive(Copy)
+priv struct UvcLook { here: UvcSample, raw: UvcSample }
+
 priv fn uvc_check_input(fd: i32) needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
     let active = freemix.io.v4l2_body(freemix.io.V4L2_G_INPUT)
     freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_G_INPUT, mut active) catch { _ => fail freemix.ptz.UvcLoss.Unknown }
@@ -65,20 +70,36 @@ priv fn open_uvc(permit: UvcPermit) -> UvcDevice needs { freemix.devices.V4l2Doo
     }
 }
 
-priv fn uvc_read(fd: i32, axis: freemix.io.V4l2Range) -> i32 needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
+/// The nearest step, and the driver's own number.
+priv fn uvc_read(fd: i32, axis: freemix.io.V4l2Range) -> (i32, i32)
+    needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
     let body = freemix.io.v4l2_control(axis.control)
     freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_G_CTRL, mut body) catch { _ => fail freemix.ptz.UvcLoss.Unknown }
-    axis.read(body) ?? fail freemix.ptz.UvcLoss.Unknown
+    let .Some(step) = axis.read(body) else { fail .Unknown }
+    let .Some(raw) = freemix.io.v4l2_control_reply(axis.control, body) else { fail .Unknown }
+    (step, raw)
 }
 
-priv fn uvc_sample(device: UvcDevice) -> UvcSample needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
-    let sample = UvcSample { at: freemix.ptz.CameraStand {
-        pan: uvc_read(device.fd, device.pan)?, tilt: uvc_read(device.fd, device.tilt)?,
-    } }
-    if device.zoom is .Some(axis) { sample.at.zoom = .Some(uvc_read(device.fd, axis)?) }
-    if device.mode is .Some(axis) { sample.auto = .Some(uvc_read(device.fd, axis)? == 1) }
-    if sample.auto != .Some(true) && device.focus is .Some(axis) { sample.focus = .Some(uvc_read(device.fd, axis)?) }
-    sample
+priv fn uvc_look(device: UvcDevice) -> UvcLook needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
+    let pan = uvc_read(device.fd, device.pan)?
+    let tilt = uvc_read(device.fd, device.tilt)?
+    let here = UvcSample { at: freemix.ptz.CameraStand { pan: pan.0, tilt: tilt.0 } }
+    let raw = UvcSample { at: freemix.ptz.CameraStand { pan: pan.1, tilt: tilt.1 } }
+    if device.zoom is .Some(axis) {
+        let zoom = uvc_read(device.fd, axis)?
+        here.at.zoom = .Some(zoom.0)
+        raw.at.zoom = .Some(zoom.1)
+    }
+    if device.mode is .Some(axis) {
+        here.auto = .Some(uvc_read(device.fd, axis)?.0 == 1)
+        raw.auto = here.auto
+    }
+    if here.auto != .Some(true) && device.focus is .Some(axis) {
+        let focus = uvc_read(device.fd, axis)?
+        here.focus = .Some(focus.0)
+        raw.focus = .Some(focus.1)
+    }
+    UvcLook { here, raw }
 }
 
 priv fn uvc_bounds(axis: freemix.io.V4l2Range) -> freemix.ptz.AxisLimits {
@@ -94,15 +115,15 @@ priv fn uvc_result(device: UvcDevice, sample: UvcSample, stable: bool) -> freemi
 }
 
 /// Values are in driver steps. The write reply checks the request echo
-/// only. Evidence of position always comes from later G_CTRLs.
+/// only. The position always comes from later G_CTRLs. False: nothing was
+/// written, since the order has changed or its reading is too old by now.
 priv fn uvc_write(device: UvcDevice, order: freemix.ptz.UvcOrder, axis: freemix.io.V4l2Range, step: i32, before: u64)
     -> bool needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock } fails { freemix.ptz.UvcLoss } {
     if step < axis.min || step > axis.max { fail .Controls }
     let body = freemix.io.v4l2_control(axis.control, step * axis.step)
     let now = ptz_now()
-    if freemix.ptz.PtzDesk.uvc(device.input, now) != .Some(order) { return false }
-    if now >= before { fail .Unknown }
+    if freemix.ptz.PtzDesk.uvc(device.input, now) != .Some(order) || now >= before { return false }
     freemix.devices.V4l2Door.ask(device.fd, freemix.io.V4L2_S_CTRL, mut body) catch { _ => fail freemix.ptz.UvcLoss.Unknown }
-    if axis.read(body) != .Some(step) { fail .Unknown }
+    if freemix.io.v4l2_control_reply(axis.control, body) != .Some(step * axis.step) { fail .Unknown }
     true
 }

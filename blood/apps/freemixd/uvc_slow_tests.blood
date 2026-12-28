@@ -1,0 +1,119 @@
+namespace freemixd_main
+
+// Awkward readings that are no unplug: late, between two steps, beside
+// the place. With `.Stuck` the test itself moves the motor.
+priv fn uv_order(core: freemix.control.ControlCore, now: u64, command: freemix.protocol.PtzCommand) -> bool
+    needs { freemix.auth.AuthGate, freemix.ptz.PtzDesk } {
+    ptz_control_show(core, ph_caller(.Operator), ph_call(command), now) is .Accepted { .. }
+}
+
+priv fn uv_nudge(target: freemix.protocol.PtzTarget, pan: i32) -> freemix.protocol.PtzCommand {
+    .Drive { target, serial: 1, pan, tilt: 0, zoom: 0, focus: 0, hold_ms: 1000 }
+}
+
+test "UVC PTZ: a reading that takes a whole turn writes nothing and the next turn moves, stop included" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        let run = UvcRun {}
+        let device = uv_ready(mut run, core, input)?
+        defer freemix.devices.V4l2Door.close(device.fd)
+        let .Some(c) = ph_look(core, 200) else { assert false; return }
+        // One percent of the speed: its single step must not count as made.
+        assert uv_order(core, 210, uv_nudge(c.target(5), 10))
+        UvcLab.fault(.Slow)
+        assert !uv_test_tick(mut run, device, 211)?
+        assert UvcLab.writes().is_empty() && ph_look(core, 272) is .Some(m) && m.state == .Ready && m.held
+        UvcLab.fault(.Stuck)
+        assert !uv_test_tick(mut run, device, 275)?
+        assert UvcLab.writes() == [(0x009a0908u32, 3600i32)].to_vec()
+        UvcLab.place(0, 1234)
+        assert uv_order(core, 280, .Stop { input: c.input })
+        UvcLab.fault(.Slow)
+        assert !uv_test_tick(mut run, device, 281)?
+        assert UvcLab.writes().len() == 1
+        // The step is still under way, so the stop is still owed.
+        UvcLab.fault(.Stuck)
+        UvcLab.place(0, 5400)
+        assert !uv_test_tick(mut run, device, 345)?
+        assert UvcLab.writes() == [(0x009a0908u32, 3600i32), (0x009a0908, 7200)].to_vec()
+        assert !uv_test_tick(mut run, device, 390)? && uv_test_tick(mut run, device, 590)?
+        assert UvcLab.writes().len() == 2 && ph_look(core, 591) is .Some(end) && end.resting && end.state == .Ready
+        freemix.ptz.PtzDesk.close(592)
+    } }
+}
+
+test "UVC PTZ: a reading between two steps is a moving camera, and one that creeps within a step does not rest" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        let run = UvcRun {}
+        let device = uv_ready(mut run, core, input)?
+        defer freemix.devices.V4l2Door.close(device.fd)
+        let .Some(c) = ph_look(core, 200) else { assert false; return }
+        UvcLab.fault(.Stuck)
+        assert uv_order(core, 210, uv_nudge(c.target(5), 1000))
+        assert !uv_test_tick(mut run, device, 211)?
+        UvcLab.place(0, 1234)
+        assert !uv_test_tick(mut run, device, 255)?
+        assert UvcLab.writes().len() == 1 && ph_look(core, 256) is .Some(m) && m.state == .Ready && m.position.is_none()
+        assert uv_order(core, 260, .Stop { input: c.input })
+        for n in 0..8u64 {
+            UvcLab.place(0, 1300 + n.to_i32() * 50)
+            assert !uv_test_tick(mut run, device, 261 + n * 45)?
+        }
+        // At rest since the last of these turns.
+        assert !uv_test_tick(mut run, device, 700)?
+        assert uv_test_tick(mut run, device, 900)?
+        assert ph_look(core, 901) is .Some(end) && end.settled == .Some(true) && end.position is .Some(p) && p.pan == 0
+        freemix.ptz.PtzDesk.close(902)
+    } }
+}
+
+test "UVC PTZ: a motor that rests one step beside its place has arrived and is not sent there again" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        let run = UvcRun {}
+        let device = uv_ready(mut run, core, input)?
+        defer freemix.devices.V4l2Door.close(device.fd)
+        let .Some(c) = ph_look(core, 200) else { assert false; return }
+        UvcLab.fault(.Stuck)
+        assert uv_order(core, 210, .Place { target: c.target(5), pan: 2, tilt: 0, zoom: .None })
+        assert !uv_test_tick(mut run, device, 211)?
+        UvcLab.place(0, 3600)
+        assert !uv_test_tick(mut run, device, 255)?
+        let asked = [(0x009a0908u32, 3600i32), (0x009a0908, 7200)].to_vec()
+        assert UvcLab.writes() == asked
+        // Still travelling after the usual time, then at rest at 4,000.
+        UvcLab.place(0, 3700)
+        assert !uv_test_tick(mut run, device, 500)?
+        UvcLab.place(0, 4000)
+        assert !uv_test_tick(mut run, device, 700)? && !uv_test_tick(mut run, device, 745)?
+        assert uv_test_tick(mut run, device, 950)?
+        assert ph_look(core, 951) is .Some(end) && end.state == .Ready && end.settled == .Some(true) && end.position is .Some(p) && p.pan == 1
+        assert uv_test_tick(mut run, device, 1100)? && UvcLab.writes() == asked
+        freemix.ptz.PtzDesk.close(1101)
+    } }
+}
+
+test "UVC PTZ: a motor that obeys no order is still reported as lost" {
+    let core = ph_core()
+    let input = freemix.engine.authority_show_view(core.engine).inputs[0].id.value
+    provide { UvcMemory, TestViscaNetwork, freemix.auth.AuthGate.Memory } { provide { freemix.ptz.PtzDesk.Live(uv_test_config(input)) } {
+        let run = UvcRun {}
+        let device = uv_ready(mut run, core, input)?
+        defer freemix.devices.V4l2Door.close(device.fd)
+        let .Some(c) = ph_look(core, 200) else { assert false; return }
+        UvcLab.fault(.Stuck)
+        assert uv_order(core, 210, .Place { target: c.target(5), pan: 5, tilt: 0, zoom: .None })
+        assert !uv_test_tick(mut run, device, 211)? && !uv_test_tick(mut run, device, 400)?
+        // One step away counts as arrived once. The next order tells.
+        assert !uv_test_tick(mut run, device, 620)?
+        assert UvcLab.writes() == [(0x009a0908u32, 3600i32), (0x009a0908, 7200)].to_vec()
+        assert !uv_test_tick(mut run, device, 820)?
+        assert (try uv_test_tick(mut run, device, 1030)) is .Err(.Unknown)
+        assert UvcLab.writes().len() == 2
+        freemix.ptz.PtzDesk.close(1031)
+    } }
+}
