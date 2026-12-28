@@ -6,6 +6,8 @@ within PATIENCE.
 from web_cdp import wait
 
 PATIENCE = 18
+# A press that does not wait for the disk has its answer before the page would send it a second time.
+PROMPT = 2.5
 SAID = "(t=>t.startsWith('Waiting for the project disk:')?'':t)(document.getElementById('say').textContent)"
 # The page marks the control whose press waits.
 IDLE = "!document.querySelector('#room [aria-busy]')"
@@ -28,6 +30,12 @@ def idle(page):
 def arm(page):
     """Before a press: forgets the last receipt, and notes from now on whether the page had to wait."""
     page.run(ARM)
+
+
+def fader(page, key):
+    """What the page knows of a fader that did not get its way."""
+    return page.run("""(()=>{const f=document.querySelector("[data-fader='%s']");
+        return 'the page says "'+document.getElementById('say').textContent+'", its link is '+document.getElementById('room').dataset.link+', the fader stands at '+(f&&f.value)})()""" % key)
 
 
 def waited(page):

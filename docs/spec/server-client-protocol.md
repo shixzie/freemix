@@ -6022,9 +6022,13 @@ implementation). Each part adds its sentence here when it lands.
   of a network source refuses the login, or shows a certificate that nobody this
   station trusts vouches for (IN-015).
 - `TakeInput { input, kind, duration_frames }` (`take_input`) puts a named source
+- `TakeInput { input, kind, duration_frames, keep_preview }` (`take_input`) puts a named source
   on Program in one revision, whatever stands on Preview: `kind` null is a cut
   with `duration_frames` 0, otherwise it is an automatic transition of 1 to 3600
-  frames. The old Program goes to Preview, as with a cut. It needs both
+  frames. The old Program goes to Preview, as with a cut. With `keep_preview`,
+  for a cut only, Preview keeps the source that stands there when the command is
+  carried out, in the same revision; if that is `input` itself, the old Program
+  takes its place. Left out it is false. It needs both
   `select_preview` and `transition`, is refused while a transition or T-bar runs,
   and changes no picture if Program names the source already.
 
