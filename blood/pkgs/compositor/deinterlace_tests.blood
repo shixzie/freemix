@@ -187,9 +187,10 @@ test "deinterlace: the known limit of the adaptive mode on a test card with hard
     // looks like still detail, so slow moves up and down keep their combs. Only
     // the picture before could tell. Mode 1 is the choice for a roll of credits.
     // A still hairline on a slant looks like a comb and is broken, which is why
-    // the card reaches only 22.29 dB where nothing moves. The one case that is
-    // worse than doing nothing has the same cause: a small box moves slowly, and
-    // the hairlines that stand still around it lose more than the box gains.
+    // the card reaches only 22.29 dB where nothing moves. The one moving case
+    // that is worse than doing nothing has the same cause: a small box moves
+    // slowly, and the hairlines that stand still around it lose more than the
+    // box gains.
     let moves: Vec<FieldMove> = [
         FieldMove { hard: true, ahead: 3.62 }, FieldMove { dx: 1, hard: true, ahead: 0.61 }, FieldMove { dx: 3, hard: true, ahead: -0.01 },
         FieldMove { dx: 13, hard: true, ahead: 0.01 }, FieldMove { dy: 1, hard: true, ahead: -2.63 }, FieldMove { dy: 2, hard: true, ahead: -1.87 },
