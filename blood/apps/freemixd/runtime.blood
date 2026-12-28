@@ -954,8 +954,9 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn observe_health(first: u64, last: u64, now_ms: u64, timing: Option<FrameTiming>) {
         let (fenced, left) = state.with { mut core => (core.append_uncertain(), core.bars_left(now_ms).len()) }
+        health.with { mut watch => watch.bars_left = left }
         let wall = StatisticsDesk.wall_ms()
-        watch_health(media, health, first, last, now_ms, fenced, wall, timing, left)
+        watch_health(media, health, first, last, now_ms, fenced, wall, timing)
     }
 
     fn health_sample(now_ms: u64) -> Option<freemix.protocol.ServerMessage> {
