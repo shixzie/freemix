@@ -105,3 +105,22 @@ test "replay deck: its clock keeps the show's rate forwards, backwards and at ha
         assert show.replay.position_ms == end
     }
 }
+
+test "replay deck: frames that a late host skips count, as they do for titles" {
+    for rate in [freemix.types.FPS_60, freemix.types.FPS_2997] {
+        for (permille, from) in [(1000i64, 0u64), (-1000, 60_000), (500, 0)] {
+            let show = ttm_show(rate)
+            show.replay = ShowReplay { mode: .ReplayOutput, position_ms: from, duration_ms: 100_000, speed_permille: permille, playing: true }
+            let late = show.clone()
+            ttm_run(mut show, 600)
+            // Two stalls, of 60 frames and of one.
+            ttm_run(mut late, 200)
+            let runtime = EngineRuntime.new()
+            for frame in [261u64, 262, 264] { let _ = tick_show(mut late, mut runtime, frame, 0) }
+            ttm_run(mut late, 336)
+            assert late.current_frame == 600 && show.current_frame == 600
+            assert late.replay.position_ms == show.replay.position_ms && show.replay.position_ms != from
+            assert ttm_ms(late) == ttm_ms(show)
+        }
+    }
+}

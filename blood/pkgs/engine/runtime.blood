@@ -407,7 +407,7 @@ pub fn tick_show(
     }
 
     // 2. Title playback (in/out phase elapsed, animation scene time).
-    // A late host skips frames; titles and clocks still count them.
+    // A late host skips frames; titles, the replay clock and the clocks count them.
     let passed = if frame > last_frame { frame - last_frame } else { 1 }
     let rate = draft.frame_rate
     let i = 0
@@ -584,7 +584,8 @@ pub fn tick_show(
     if draft.replay.playing && draft.replay.mode != .LivePassthrough && draft.replay.speed_permille != 0 {
         // From the frame number, so that what rounding drops comes back later.
         let speed = std.i64.unsigned_abs(draft.replay.speed_permille)
-        let ms = (draft.frames_as_ms(frame.saturating_add(1), speed) - draft.frames_as_ms(frame, speed)).to_i64()
+        let end = frame.saturating_add(1)
+        let ms = (draft.frames_as_ms(end, speed) - draft.frames_as_ms(end - passed, speed)).to_i64()
         let step = if draft.replay.speed_permille < 0 { -ms } else { ms }
         let next = draft.replay.position_ms.to_i64() + step
         if next >= draft.replay.duration_ms.to_i64() {
