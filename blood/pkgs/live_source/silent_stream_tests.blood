@@ -59,8 +59,11 @@ test "silent stream: one without sound is opened once more for its pictures, and
     // A playlist's filter is asked for no stream that is not there.
     let list = heard_spec("http://h/a.m3u8")
     assert (url_script(list, false) ?? "").ends_with("[out0][out1]")
-    let alone = url_script(list, false, true) ?? ""
+    let alone = url_script(list, false, false, true) ?? ""
     assert alone.ends_with("[out0]") && !alone.contains("[out1]") && !alone.contains("+a")
+    // Nor is it where the first picture is described.
+    let told = url_script(list, false, true, true) ?? ""
+    assert told.contains("[all];[all]split[out0][first]") && told.ends_with("[out1]") && !told.contains("+a")
     // It says which one is missing only as a warning.
     assert decode_args(list, 0, whole_span(list, 0, 0), true, true)?.contains("warning")
 }

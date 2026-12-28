@@ -62,44 +62,46 @@ priv fn helper(word: str, attempt: str, target: str) -> u8
     0
 }
 
-priv fn call(number: i64, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0) -> i64 needs { ProbeSys } fails { std.os.Errno } { ProbeSys.ps_call(number, a, b, c, d, e, 0)? }
+/// x86-64 first, AArch64 second, as in `freemix.confine`.
+priv fn numbered(number: (i64, i64)) -> i64 { if std.os.host_cpu() is .Aarch64 { number.1 } else { number.0 } }
 
-priv fn path_call(number: i64, a: u64, path: str, c: u64 = 0, d: u64 = 0, e: u64 = 0) -> i64 needs { ProbeSys } fails { std.os.Errno } {
+priv fn call(number: (i64, i64), a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0) -> i64 needs { ProbeSys } fails { std.os.Errno } { ProbeSys.ps_call(numbered(number), a, b, c, d, e, 0)? }
+
+priv fn path_call(number: (i64, i64), a: u64, path: str, c: u64 = 0, d: u64 = 0, e: u64 = 0) -> i64 needs { ProbeSys } fails { std.os.Errno } {
     provide { std.mem.Arena } {
         let name = std.ffi.CStr.from_str(path) catch { _ => fail std.os.Errno { code: 22 } }
-        ProbeSys.ps_text(number, a, name, c, d, e, 0)?
+        ProbeSys.ps_text(numbered(number), a, name, c, d, e, 0)?
     }
 }
 
-/// Numbers are those of x86-64: the machines that run this script are.
 priv fn tried(attempt: str, target: str) -> i64 needs { std.sys.Process, std.sys.Clock, ProbeSys } fails { std.os.Errno } {
     let here: u64 = 0xffff_ffff_ffff_ff9c
     let mother = std.num.parse_u64(target) ?? 0
     match attempt {
         "nothing" => 0,
         "read" => {
-            let fd = path_call(257, here, target)?
+            let fd = path_call((257, 56), here, target)?
             let into: Vec<u8> = Vec.filled(16, 0u8)
-            ProbeSys.ps_bytes(0, fd.to_u64(), mut into, 16, 0, 0, 0)?
+            ProbeSys.ps_bytes(numbered((0, 63)), fd.to_u64(), mut into, 16, 0, 0, 0)?
         }
-        "list" => path_call(257, here, target, 0x1_0000)?,
+        "list" => path_call((257, 56), here, target, std.os.o_directory().to_u64())?,
         // O_WRONLY, O_CREAT, O_TRUNC
-        "write" => path_call(257, here, target, 0x241, 0x180)?,
-        "delete" => path_call(263, here, target)?,
-        "chmod" => path_call(268, here, target, 0x1ff)?,
+        "write" => path_call((257, 56), here, target, 0x241, 0x180)?,
+        "delete" => path_call((263, 35), here, target)?,
+        "chmod" => path_call((268, 53), here, target, 0x1ff)?,
         "execve" => provide { std.mem.Arena } {
             let name = std.ffi.CStr.from_str(target) catch { _ => fail std.os.Errno { code: 22 } }
-            ProbeSys.ps_first(59, name, 0, 0, 0, 0, 0)?
+            ProbeSys.ps_first(numbered((59, 221)), name, 0, 0, 0, 0, 0)?
         }
-        "exec" => path_call(322, here, target)?,
-        "socket" => call(41, 2, 1, 0)?,
-        "socket_local" => call(41, 1, 1, 0)?,
-        "io_uring" => call(425, 1, 0)?,
+        "exec" => path_call((322, 281), here, target)?,
+        "socket" => call((41, 198), 2, 1, 0)?,
+        "socket_local" => call((41, 198), 1, 1, 0)?,
+        "io_uring" => call((425, 425), 1, 0)?,
         // clone with SIGCHLD alone is a fork.
         "fork" => {
             let made: i64 = 0
             for _ in 0..64 {
-                let child = call(56, 17)?
+                let child = call((56, 220), 17)?
                 if child == 0 {
                     std.sys.Clock.sleep(std.time.nanos(300_000_000))
                     std.sys.Process.exit(0)
@@ -108,22 +110,22 @@ priv fn tried(attempt: str, target: str) -> i64 needs { std.sys.Process, std.sys
             }
             made
         }
-        "clone3" => call(435, 0, 88)?,
+        "clone3" => call((435, 435), 0, 88)?,
         // PTRACE_SEIZE, which does not stop the other.
-        "ptrace" => call(101, 0x4206, mother)?,
-        "read_memory" => call(310, mother, 0, 0, 0, 0)?,
-        "signal" => call(62, mother, 0)?,
-        "slow_down" => call(141, 0, mother, 19)?,
+        "ptrace" => call((101, 117), 0x4206, mother)?,
+        "read_memory" => call((310, 270), mother, 0, 0, 0, 0)?,
+        "signal" => call((62, 129), mother, 0)?,
+        "slow_down" => call((141, 140), 0, mother, 19)?,
         // The file size of the other process: asked with prlimit64, as a change would be.
-        "limits" => call(302, mother, 1, 0, 0)?,
-        "shared_memory" => call(29, 0, 4_096, 0x380)?,
-        "descriptor" => call(8, mother, 0, 1)?,
+        "limits" => call((302, 261), mother, 1, 0, 0)?,
+        "shared_memory" => call((29, 194), 0, 4_096, 0x380)?,
+        "descriptor" => call((8, 62), mother, 0, 1)?,
         // PROT_WRITE and PROT_EXEC; MAP_PRIVATE and MAP_ANONYMOUS.
-        "run_memory" => call(9, 0, 4_096, 7, 0x22, 0xffff_ffff_ffff_ffff)?,
-        "namespace" => call(272, 0x1000_0000)?,
-        "new_call" => call(500)?,
-        // getpid by its x32 number.
-        "x32" => call(0x4000_0027)?,
+        "run_memory" => call((9, 222), 0, 4_096, 7, 0x22, 0xffff_ffff_ffff_ffff)?,
+        "namespace" => call((272, 97), 0x1000_0000)?,
+        "new_call" => call((500, 500))?,
+        // getpid by its x32 number. AArch64 has one set of numbers for programs of 64 bits, so there is nothing to try.
+        "x32" => if std.os.host_cpu() is .Aarch64 { fail std.os.Errno { code: std.os.ENOSYS } } else { call((0x4000_0027, -1))? },
         "memory" => {
             let kept: Vec<Vec<u8>> = []
             for _ in 0..mother { kept.push(Vec.filled(1_048_576, 7u8)) }
@@ -135,10 +137,10 @@ priv fn tried(attempt: str, target: str) -> i64 needs { std.sys.Process, std.sys
             0
         }
         "big_file" => {
-            let fd = path_call(257, here, target, 0x241, 0x180)?
+            let fd = path_call((257, 56), here, target, 0x241, 0x180)?
             let block: Vec<u8> = Vec.filled(1_048_576, 7u8)
             let sent: i64 = 0
-            for _ in 0..64 { sent += ProbeSys.ps_bytes(1, fd.to_u64(), mut block, 1_048_576, 0, 0, 0)? }
+            for _ in 0..64 { sent += ProbeSys.ps_bytes(numbered((1, 64)), fd.to_u64(), mut block, 1_048_576, 0, 0, 0)? }
             sent
         }
         _ => fail std.os.Errno { code: 22 },

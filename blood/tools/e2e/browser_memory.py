@@ -76,8 +76,8 @@ def storm(name, greedy, *words):
         note(name + "_starts_again", ",".join(map(str, starts.values())))
         check("%s: every greedy page was ended, and says page_memory" % name, all("page_memory" in f for f in faults.values()) and min(starts.values()) >= 1, (faults, starts))
         check("%s: nothing else is given as the reason" % name, all(f <= {"page_memory"} for f in faults.values()), faults)
-        # The kernel may go over memory.max for a moment: each processor charges up to 64 pages of 4 KiB at once.
-        spare = (os.cpu_count() or 1) * 64 * 4096
+        # The kernel may go over memory.max for a moment: each processor charges up to 64 pages at once.
+        spare = (os.cpu_count() or 1) * 64 * os.sysconf("SC_PAGE_SIZE")
         over = max(most_one - each * MIB, most - together * MIB, 0)
         note(name + "_most_over_kib", over // 1024)
         check("%s: no page got past its limit, nor all of them past theirs" % name, over <= spare, "%d KiB over, %d allowed; %s MiB" % (over // 1024, spare // 1024, (most_one // MIB, each, most // MIB, together)))

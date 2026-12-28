@@ -28,11 +28,11 @@ impl std.Show for SinkSecret {
 }
 
 @derive(Copy, Eq, Show)
-pub enum SinkEncoder { X264, VideoToolbox, X265, HevcVideoToolbox, Ffv1, Ffv1Yuv422, DnxhrHq, Mpeg2Yuv422 }
+pub enum SinkEncoder { X264, VideoToolbox, X265, HevcVideoToolbox, Ffv1, Ffv1Yuv422, DnxhrHq, Mpeg2Yuv422, ProresLt, Prores, ProresHq, DnxhrHqx }
 
-/// Mp4 is fragmented, so either container stays playable up to its last fragment or cluster after a crash.
+/// Mp4 and Mov are fragmented, so every container stays playable up to its last fragment or cluster after a crash.
 @derive(Copy, Eq, Show)
-pub enum SinkContainer { Mp4, Mkv }
+pub enum SinkContainer { Mp4, Mkv, Mov }
 
 @derive(Copy, Eq, Show)
 pub enum SrtMode { Caller, Listener, Rendezvous }
@@ -262,6 +262,9 @@ pub struct SinkStatus {
     /// because it was `RECORD_BEHIND_S` behind.
     pub unsynced_frames: u64 = 0
     pub lost_frames: u64 = 0
+    /// What the pipe of a recording for editing should hold at least, and what the system gave, if it says so.
+    pub pipe_wanted: u64 = 0
+    pub pipe_bytes: u64 = 0
 }
 
 /// Seconds of ticks missed by a stalled show that an output makes up for with silent repeats of its
@@ -312,6 +315,10 @@ pub struct SinkCaps {
     pub ffv1_422: bool = false
     pub dnxhr_hq: bool = false
     pub mpeg2_422: bool = false
+    /// ProRes 422 LT, 422 and 422 HQ, and DNxHR HQX, all with 10 bits.
+    pub prores: bool = false
+    pub dnxhr_hqx: bool = false
+    pub mov: bool = false
     pub pcm24: bool = false
     pub pcm_rechunk: bool = false
     pub setts: bool = false
@@ -449,12 +456,13 @@ priv fn check_period(seconds: u64, spec: SinkSpec) fails { SinkError } {
 /// Refuses anything the pipes, the encoder or the target could not honour.
 pub fn check_sink_spec(spec: SinkSpec) fails { SinkError } {
     if spec.recording is .Some(plan) {
-        let .File { path, container: .Mp4, wav } = spec.target else {
-            fail SinkError.InvalidSpec { detail: "managed recording requires fragmented MP4" }
+        let .File { path, container, wav } = spec.target else {
+            fail SinkError.InvalidSpec { detail: "managed recording requires fragmented MP4 or MOV" }
         }
+        if !container.managed() { bad("managed recording requires fragmented MP4 or MOV")? }
         let name = std.path.file_name_in(.Posix, path) ?? ""
-        if !valid_movie_leaf(name) || spec.keyframe_s > 2 {
-            bad("managed MP4 requires a filename and at most two seconds between keyframes")?
+        if !valid_movie_leaf(name) || !name.ends_with(container.ending()) || spec.keyframe_s > 2 {
+            bad("a managed recording requires a filename and at most two seconds between keyframes")?
         }
         if wav is .Some(sidecar) && sidecar != wav_path(path) { bad("WAV must use the movie stem")? }
         if plan.fallback is .Some(folder) {

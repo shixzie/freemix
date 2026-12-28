@@ -4,6 +4,9 @@ priv struct ScreenKid {
     spec: freemix.process.ProcSpec
     out: Vec<u8> = []
     log: str = ""
+    /// What came through the pipe that `ProcSpec.note` asks for, and whether that was closed.
+    note: Vec<u8> = []
+    noted: bool = false
     exit: Option<u8> = .None
     gone: bool = false
 }
@@ -27,6 +30,8 @@ priv service ScreenScript {
     /// The newest live child of a program, or zero.
     fn running(program: str) -> u64
     fn args(id: u64) -> Vec<str>
+    /// The text on the child's second input, once that has ended. None before, and for a child without one.
+    fn note(id: u64) -> Option<str>
     fn live() -> u64
 }
 
@@ -53,6 +58,12 @@ priv layer ScreenKids: freemix.process.Processes, ScreenScript {
         }
     }
     fn args(id: u64) -> Vec<str> { stage.with { mut s => s.kids[id - 1].spec.args.clone() } }
+    fn note(id: u64) -> Option<str> {
+        stage.with { mut s =>
+            let k = s.kids[id - 1]
+            if k.spec.note && k.noted { .Some(std.text.from_utf8_lossy(k.note.view_of())) } else { .None }
+        }
+    }
     fn live() -> u64 {
         stage.with { mut s =>
             let n = 0u64
@@ -98,12 +109,17 @@ priv layer ScreenKids: freemix.process.Processes, ScreenScript {
         }
         freemix.process.StderrTail { bytes: std.bytes.of_str(log), dropped: 0 }
     }
-    fn close(id: u64, port: freemix.process.ProcPort) {}
+    fn close(id: u64, port: freemix.process.ProcPort) { if port == .Note { stage.with { mut s => s.kids[id - 1].noted = true } } }
     fn stop(id: u64, policy: freemix.process.StopPolicy) {}
     fn release(id: u64) { stage.with { mut s => s.kids[id - 1].gone = true } }
     fn abort(id: u64) { stage.with { mut s => s.kids[id - 1].gone = true } }
     fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
-    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer { .Closed }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer {
+        if port != .Note { return .Closed }
+        let data = bytes.to_vec()
+        stage.with { mut s => s.kids[id - 1].note.push_bytes(data) }
+        .Moved { bytes: bytes.len() }
+    }
 }
 
 priv fn screen_process(pid: u64, parent: u64, started: u64) needs { std.sys.Fs } fails { std.sys.IoError } {

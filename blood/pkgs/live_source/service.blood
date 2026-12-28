@@ -6,6 +6,11 @@ priv struct Table {
     stinger_bytes: u64 = 0
     /// Killed children the system had not ended yet.
     dead: Vec<u64> = []
+    /// One address found that this FFmpeg cannot read its filters late. See `feed_late`.
+    early_text: bool = false
+    /// The same of the filters that convert HDR. See `hdr_failed`.
+    hdr_off: bool = false
+    shelf: HdrShelf = HdrShelf {}
 }
 
 priv fn index_of(t: Table, id: u64) -> u64 fails { SourceError } {
@@ -222,7 +227,7 @@ priv fn status_of(s: Source) -> SourceStatus {
         video_decoder: s.decoder, hardware_failed: s.hardware_failed,
         id: s.id, state, paused: s.paused, generation: s.generation, clip: at.clip, position_ms: at.base_ms,
         duration_ms: duration, growth: growth_status(s), ready, buffered_frames: s.frames.len(), picture_bytes: picture_bytes(s), buffered_samples: held(s), dropped: s.dropped, lost: s.burst.lost, lost_most: s.burst.most, giving: s.burst.give.debt,
-        underruns: s.underruns, reconnects: s.reconnects, last_error: s.last_error, message_bytes: s.messages,
+        underruns: s.underruns, hdr: s.hdr, reconnects: s.reconnects, last_error: s.last_error, message_bytes: s.messages,
         channels, device_latency: s.device_latency, device_priority: s.device_priority, device_sync: device_sync(s),
         tls_unchecked: s.spec.input is .Url(url) && (tls_unchecked(url) || (s.listed && url.starts_with("https://")))
         parked: s.parked
@@ -244,9 +249,16 @@ priv fn pump_all(mut t: Table, now: u64, short: bool) -> Pass needs { freemix.pr
     let pass = Pass {}
     bury(mut t.dead)
     share_burst(mut t.sources)
+    if tend_tables(mut t.shelf, mut t.dead, now, mut t.hdr_off) { pass.moved = true }
     for i in 0..t.sources.len() {
         t.sources[i].short = short
+        if t.early_text { t.sources[i].early_text = true }
+        if t.hdr_off { t.sources[i].hdr_off = true }
         if pump(mut t.sources[i], mut t.dead, now) { pass.moved = true }
+        // With the table at hand the source goes on in the same pass.
+        if answer_wish(mut t.shelf, mut t.sources[i], now) && pump(mut t.sources[i], mut t.dead, now) { pass.moved = true }
+        if t.sources[i].early_text { t.early_text = true }
+        if t.sources[i].hdr_off { t.hdr_off = true }
         // Nobody waits for a relief.
         if hungry(t.sources[i]) && !is_relief(t.sources[i]) {
             pass.hungry = true
@@ -318,12 +330,13 @@ priv fn drop_relief(mut t: Table, of: u64) needs { freemix.process.Processes } {
     }
 }
 
-priv fn close_all(state: std.sync.Mutex<Table>) needs { freemix.process.Processes } {
+priv fn close_all(state: std.sync.Mutex<Table>) needs { freemix.process.Processes, std.sys.Fs } {
     state.with { mut t =>
         for i in 0..t.sources.len() {
             drop_child(mut t.sources[i], mut t.dead)
             drop_watch(mut t.sources[i], mut t.dead)
         }
+        clear_shelf(mut t.shelf, mut t.dead)
         t.sources = []
     }
 }

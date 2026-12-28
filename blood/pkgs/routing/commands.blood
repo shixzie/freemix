@@ -17,6 +17,8 @@ pub enum Action {
     Bank(freemix.protocol.BankCommand)
     Display { slot: freemix.protocol.DisplayOutputSlot, config: Option<freemix.protocol.DisplayOutputConfig> }
     Route { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig> }
+    FadeSettings
+    FadeSetting(freemix.protocol.FadeToBlackSettingsCommand)
 }
 
 @derive(Eq, Show)
@@ -32,13 +34,14 @@ pub fn Action.payload(action: Action) -> Option<freemix.protocol.CommandPayload>
         .Inputs(operation) => .Some(.Inputs { operation: operation.clone() }),
         .Shortcut(operation) => .Some(.Shortcut { operation: operation.clone() }),
         .Playlist(operation) => .Some(.Playlist { operation: operation.clone() }),
-        .Displays | .Inventory | .Routes | .Mixes | .PlaylistStatus | .Catalogue | .Shortcuts => .None,
+        .FadeSetting(operation) => .Some(.FadeToBlackSettings { operation: operation.clone() }),
+        .Displays | .Inventory | .Routes | .Mixes | .PlaylistStatus | .Catalogue | .Shortcuts | .FadeSettings => .None,
     }
 }
 
 pub fn Action.role(action: Action) -> freemix.protocol.Role {
     match action {
-        .Displays | .Routes | .Mixes | .PlaylistStatus | .Catalogue | .Shortcuts => .Viewer,
+        .Displays | .Routes | .Mixes | .PlaylistStatus | .Catalogue | .Shortcuts | .FadeSettings => .Viewer,
         .Shortcut(.Invoke { .. }) => .Operator,
         .Playlist(.Set { .. } | .Times { .. }) => .Graphics,
         .Playlist(_) => .Operator,
@@ -61,6 +64,7 @@ pub fn parse(words: [str]) -> Action fails { Usage } {
     if !words.is_empty() && words[0] == "input" { return parse_input(words)? }
     if !words.is_empty() && words[0] == "shortcut" { return parse_shortcut(words)? }
     if !words.is_empty() && words[0] == "playlist" { return parse_playlist(words)? }
+    if !words.is_empty() && words[0] == "black" { return parse_fade_settings(words)? }
     if !words.is_empty() && (words[0] == "mix" || words[0] == "stinger") { return parse_bank(words)? }
     if words.len() < 2 {
         if words.len() == 1 && words[0] == "display" { fail problem(DISPLAY_USAGE) }

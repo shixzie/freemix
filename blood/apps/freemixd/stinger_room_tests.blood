@@ -1,0 +1,440 @@
+namespace freemixd_main
+
+// Stingers and pads that want the same places and bytes, through the real loader. Long clips are the 1080p reels of
+// stinger_paging_tests.blood; where only places and sums matter, a reader has three pictures of 16x16, and the one of
+// the ninth movie six.
+
+/// Pictures and sound of one small clip at 30 fps.
+priv const SMALL_CLIP: u64 = 3 * (16 * 16 * 4 + 1600 * 8)
+
+priv layer SmallReels: freemix.live_source.Sources needs { freemix.live_source.Sources } {
+    let seen: std.sync.Mutex<Map<u64, u64>> = std.sync.Mutex.new(Map.new())
+    let long: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    fn open(spec: freemix.live_source.SourceSpec) -> u64 fails { freemix.live_source.SourceError } {
+        let id = freemix.live_source.Sources.open(spec)?
+        if reel_number(spec) == 99 { long.with { mut l => l.push(id) } }
+        id
+    }
+    fn read(id: u64, frames: u64) -> freemix.live_source.Block {
+        let n = seen.with { mut s =>
+            let at = (s.lookup(id) ?? 0) + 1
+            s.insert(id, at)
+            at
+        }
+        if n > (if long.with({ l => l.contains(id) }) { 6 } else { 3 }) { return freemix.live_source.Block { state: .Ended } }
+        freemix.live_source.Block { state: .Playing, image: .Some(iso_picture(16, (10 * n).to_u8())),
+            audio: .Some(Vec.filled(frames * 2, 0.0f32)) }
+    }
+    ..
+}
+
+/// Binds one pad to each input: 0 to 3 on layers 1 to 4 of column 1, 4 to 7 in column 2.
+priv fn room_pads(mut show: freemix.engine.ShowState, inputs: [u64]) needs { std.test.Asserts } {
+    let .Some(grid) = camera_grid().clip_grid else { assert false; return }
+    grid.setup.pads = []
+    for n in inputs {
+        grid.setup.pads.push(freemix.types.ClipPad { layer: n % 4 + 1, column: n / 4 + 1, input: reel_input(n).value })
+    }
+    show.clip_grid = .Some(move grid)
+}
+
+priv fn room_unslot(mut show: freemix.engine.ShowState) {
+    for slot in mut show.switcher.stingers { slot.descriptor = .None }
+}
+
+priv fn room_slot(mut show: freemix.engine.ShowState, slot: u64, n: u64) {
+    show.switcher.stingers[slot].descriptor = .Some(freemix.switcher.StingerDescriptor { media_input: reel_input(n)
+        cut_point_frames: 20, audio_policy: .StingerOnly, preload: true, missing_media_fallback: .KeepProgram })
+}
+
+priv fn room_pad(r: ReelRig, n: u64) -> Result<u64, freemix.types.ClipReason> {
+    let .Some(i) = r.show.input_index(reel_input(n)) else { return .Err(.Unavailable) }
+    grid_movie_ready(r.live, r.show.inputs[i], r.show.frame_rate)
+}
+
+/// Every one of these pads can start, but for `short`, which says that there is no room.
+priv fn room_all_but(r: ReelRig, inputs: [u64], short: Option<u64>) -> bool {
+    for n in inputs {
+        let good = if short == .Some(n) { room_pad(r, n) is .Err(.Capacity) } else { room_pad(r, n) is .Ok(3) }
+        if !good { return false }
+    }
+    true
+}
+
+priv fn room_ticks(mut r: ReelRig, count: u64) needs { StingerPasses, freemix.live_source.Sources, std.sys.Fs } {
+    for _ in 0..count { reel_tick(mut r, 1) }
+}
+
+priv fn room_control(mut r: ReelRig, action: freemix.types.ClipAction) needs { std.test.Asserts } {
+    let events: Vec<freemix.engine.EngineEvent> = []
+    grid_availability(mut r.show, r.live)
+    assert freemix.engine.control_grid(mut r.show, action, mut events).is_ok()
+}
+
+test "stinger room: a long clip on a slot and on a pad is a ready Stinger whichever was set first, and after a restart" {
+    // 0: both at once, as after a restart. 1: the slot first. 2: the pad first. 3: the pad first, and the slot asks by command.
+    for order in 0..4u64 {
+        provide { InputTestHost, ReelDecoder } { provide { StingerPasses.Live } {
+            let r = reel_rig(1)?
+            // Room for the eight pictures of a head and more, not for all sixty.
+            let others = freemix.live_video.STINGER_PICTURE_LIMIT - 20 * PAGED_BYTES
+            r.live.stingers.bytes = others
+            if order >= 2 { room_unslot(mut r.show) }
+            if order != 1 { room_pads(mut r.show, [0]) }
+            if order == 1 { assert reel_settle(mut r, 1); room_pads(mut r.show, [0]) }
+            if order >= 2 {
+                room_ticks(mut r, 30)
+                assert room_pad(r, 0) is .Err(.Capacity) && r.live.stingers.bytes == others
+                let opened = ReelBench.opened()
+                room_ticks(mut r, 30)
+                assert ReelBench.opened() == opened
+                room_slot(mut r.show, 0, 0)
+                if order == 3 { retry_stinger(mut r.live.stingers, reel_input(0).value) }
+            }
+            assert reel_settle(mut r, 1)
+            room_ticks(mut r, 5)
+            let load = r.live.stingers.loads[0]
+            assert r.live.stingers.loads.len() == 1 && load.head == 8 && load.report.state == "ready" && load.report.frames == PAGED_FRAMES
+            assert room_pad(r, 0) is .Err(.Capacity)
+            reel_fire(mut r, 1, 1)
+            for n in 0..60u64 {
+                reel_tick(mut r, 1)
+                assert reel_shown(r, 0, n) == (n, 1u8, 0u8)
+            }
+            assert reel_late(r, 0) == 0
+            close_stingers(mut r.live.stingers, mut r.live.video)
+            assert r.live.stingers.bytes == others
+        } }
+    }
+}
+
+test "stinger room: a ninth movie on a slot takes the place of the last idle pad, which returns when the slot is cleared" {
+    provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } {
+        let r = reel_rig(9)?
+        room_unslot(mut r.show)
+        let all = [0u64, 1, 2, 3, 4, 5, 6, 7]
+        room_pads(mut r.show, all)
+        room_ticks(mut r, 20)
+        assert room_all_but(r, all, .None)
+        // The last pad plays, so the one before it goes.
+        room_control(mut r, .Press { column: 2, layer: .Some(4) })
+        r.live.stingers.recalled = false
+        let opened = ReelBench.opened()
+        room_slot(mut r.show, 0, 8)
+        assert reel_settle(mut r, 1)
+        room_ticks(mut r, 20)
+        assert r.live.stingers.recalled && ReelBench.opened() == opened + 1
+        assert room_all_but(r, all, .Some(6))
+        assert r.live.video.stinger_count() == 8 && r.live.stingers.loads.len() == 8
+        // The operator reads it, and the pad refuses a press before the next frame.
+        grid_availability(mut r.show, r.live)
+        assert freemix.engine.clip_status(r.show) is .Some(status) &&
+            status.issues == [freemix.types.ClipIssue { input: reel_input(6).value, reason: .Capacity }].to_vec()
+        let events: Vec<freemix.engine.EngineEvent> = []
+        assert freemix.engine.control_grid(mut r.show, .Press { column: 2, layer: .Some(3) }, mut events).is_err()
+        room_unslot(mut r.show)
+        room_ticks(mut r, 20)
+        assert room_all_but(r, all, .None)
+        assert ReelBench.opened() == opened + 2 && r.live.stingers.loads.len() == 8
+        close_stingers(mut r.live.stingers, mut r.live.video)
+        assert r.live.stingers.bytes == 0
+    } }
+}
+
+test "stinger room: a pad that was refused loads by itself once another is unbound, and is not read meanwhile" {
+    provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } {
+        let r = reel_rig(5)?
+        room_unslot(mut r.show)
+        // Three clips fit beside what other shows of this limit hold.
+        let others = freemix.live_video.STINGER_PICTURE_LIMIT - 3 * SMALL_CLIP
+        r.live.stingers.bytes = others
+        room_pads(mut r.show, [0, 1, 2, 3])
+        room_ticks(mut r, 20)
+        assert room_all_but(r, [0, 1, 2, 3], .Some(3))
+        let opened = ReelBench.opened()
+        room_ticks(mut r, 50)
+        assert ReelBench.opened() == opened
+        room_pads(mut r.show, [0, 2, 3])
+        room_ticks(mut r, 10)
+        assert room_all_but(r, [0, 2, 3], .None)
+        assert ReelBench.opened() == opened + 1 && r.live.stingers.bytes == others + 3 * SMALL_CLIP
+
+        // A slot takes the bytes of the last pad, and gives them back.
+        room_slot(mut r.show, 0, 4)
+        assert reel_settle(mut r, 1)
+        room_ticks(mut r, 50)
+        assert room_all_but(r, [0, 2, 3], .Some(3))
+        let settled = ReelBench.opened()
+        room_ticks(mut r, 50)
+        assert ReelBench.opened() == settled
+        room_unslot(mut r.show)
+        room_ticks(mut r, 10)
+        assert room_all_but(r, [0, 2, 3], .None)
+        assert ReelBench.opened() == settled + 1
+
+        // While every pad plays, none of them is touched. The Stinger is ready soon after one stops.
+        for n in [0u64, 2, 3] { room_control(mut r, .Press { column: 1, layer: .Some(n + 1) }) }
+        room_slot(mut r.show, 0, 4)
+        room_ticks(mut r, 30)
+        let waiting = ReelBench.opened()
+        room_ticks(mut r, 30)
+        assert ReelBench.opened() == waiting && r.show.switcher.stingers[0].preload_state == .Missing
+        assert room_all_but(r, [0, 2, 3], .None)
+        room_control(mut r, .Stop { layer: .Some(1) })
+        assert reel_settle(mut r, 1)
+        room_ticks(mut r, 20)
+        assert room_all_but(r, [0, 2, 3], .Some(0))
+        close_stingers(mut r.live.stingers, mut r.live.video)
+        assert r.live.stingers.bytes == others
+    } }
+}
+
+test "stinger room: a Stinger completed for a pad gives the copy back to a second Stinger, or with its last pad" {
+    for unbind in [false, true] {
+        provide { InputTestHost, ReelDecoder } { provide { StingerPasses.Live } {
+            let r = reel_rig(2)?
+            r.show.switcher.stingers[1].descriptor = .None
+            room_pads(mut r.show, [0])
+            assert reel_settle(mut r, 1)
+            room_ticks(mut r, 40)
+            assert room_pad(r, 0) is .Ok(60) && r.live.stingers.loads[0].head == 0
+            if unbind {
+                r.show.clip_grid = .None
+                room_ticks(mut r, 2)
+                assert r.live.stingers.bytes < 9 * PAGED_BYTES
+            } else {
+                // No room for the head of the second.
+                let others = freemix.live_video.STINGER_PICTURE_LIMIT - r.live.stingers.bytes - 4 * PAGED_BYTES
+                r.live.stingers.bytes += others
+                room_slot(mut r.show, 1, 1)
+                assert reel_settle(mut r, 2)
+                room_ticks(mut r, 10)
+                assert room_pad(r, 0) is .Err(.Capacity)
+            }
+            assert r.live.stingers.loads[0].head == 8 && r.live.stingers.loads[0].report.state == "ready"
+            assert r.show.switcher.stingers[0].preload_state == .Ready
+            reel_fire(mut r, 1, 1)
+            for n in 0..60u64 {
+                reel_tick(mut r, 1)
+                assert reel_shown(r, 0, n) == (n, 1u8, 0u8)
+            }
+            close_stingers(mut r.live.stingers, mut r.live.video)
+        } }
+    }
+}
+
+test "stinger room: the pictures of an image sequence on a slot take the last pad's bytes, or nothing if that is not enough" {
+    for (needs, enough) in [(5_000u64, true), (std.u64.MAX, false)] {
+        provide { InputTestHost, ReelDecoder } { provide { StingerPasses.Live } {
+            let show = camera_grid()
+            let live = new_media()
+            live.stingers.bytes = freemix.live_video.STINGER_PICTURE_LIMIT
+            for id in [5u64, 6] {
+                live.stingers.loads.push(StingerLoad { input: freemix.types.InputId { value: id }, uri: "asset://pad.mov", whole: true, rate: show.frame_rate
+                    settings: freemix.model.MediaPlaybackSettings {}, frame_bytes: 1024
+                    report: StingerBuffer { input: id, generation: 1, state: "ready", frames: 8, samples: 100, bytes: 8_992 } })
+            }
+            live.sting_images.loads.push(StingImageLoad { ticket: InputTicket { input: freemix.types.InputId { value: 7 }, generation: 0 }, kind: .Color
+                rate: show.frame_rate, needs, report: StingerBuffer { input: 7, generation: 2, state: "failed", fault: .Some("Capacity") } })
+            make_stinger_room(mut live, show)
+            assert live.stingers.loads[0].report.state == "ready" && live.stingers.recalled == enough
+            assert live.sting_images.loads[0].report.state == (if enough { "queued" } else { "failed" })
+            assert refused_for_room(live.stingers.loads[1]) == enough
+            if enough { assert live.stingers.loads[1].needs == 8_992 && live.stingers.bytes == freemix.live_video.STINGER_PICTURE_LIMIT - 8_992 }
+        } }
+    }
+}
+
+test "stinger room: a Stinger whose file is missing takes no pad's place, whichever was set first" {
+    for late in [true, false] {
+        provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } {
+            let r = reel_rig(9)?
+            room_unslot(mut r.show)
+            std.sys.Fs.remove("show/assets/s8.mov")?
+            let all = [0u64, 1, 2, 3, 4, 5, 6, 7]
+            if !late { room_slot(mut r.show, 0, 8) }
+            room_pads(mut r.show, all)
+            room_ticks(mut r, 30)
+            assert room_all_but(r, all, .None)
+            let opened = ReelBench.opened()
+            if late { room_slot(mut r.show, 0, 8) }
+            for _ in 0..20 {
+                room_ticks(mut r, 1)
+                assert room_all_but(r, all, .None)
+            }
+            assert ReelBench.opened() == opened && !r.live.stingers.recalled && r.live.stingers.loads.len() == 9
+            assert r.live.stingers.loads.any { clip => clip.input == reel_input(8) && clip.report.state == "failed" && clip.needs == 0 }
+            close_stingers(mut r.live.stingers, mut r.live.video)
+        } }
+    }
+}
+
+test "stinger room: the last pad by column and layer gives way, however the pads were bound, and after a restart too" {
+    for restart in [false, true] {
+        provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } {
+            let r = reel_rig(9)?
+            room_unslot(mut r.show)
+            let all = [3u64, 7, 0, 5, 1, 6, 2, 4]
+            room_pads(mut r.show, all)
+            if !restart {
+                room_ticks(mut r, 20)
+                assert room_all_but(r, all, .None)
+            }
+            room_slot(mut r.show, 0, 8)
+            assert reel_settle(mut r, 1)
+            room_ticks(mut r, 20)
+            assert room_all_but(r, all, .Some(7))
+            close_stingers(mut r.live.stingers, mut r.live.video)
+        } }
+    }
+}
+
+test "stinger room: nothing is taken from the pads for a Stinger that would not fit even then" {
+    provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live } {
+        let r = reel_rig(9)?
+        room_unslot(mut r.show)
+        let others = freemix.live_video.STINGER_PICTURE_LIMIT - 3 * SMALL_CLIP
+        r.live.stingers.bytes = others
+        let pads = [0u64, 1, 2]
+        room_pads(mut r.show, pads)
+        room_ticks(mut r, 20)
+        assert room_all_but(r, pads, .None)
+        // Only the last pad is idle, and the Stinger needs the bytes of two.
+        for layer in 1..=2u64 { room_control(mut r, .Press { column: 1, layer: .Some(layer) }) }
+        let opened = ReelBench.opened()
+        room_slot(mut r.show, 0, 8)
+        for _ in 0..40 {
+            room_ticks(mut r, 1)
+            assert room_all_but(r, pads, .None)
+        }
+        assert ReelBench.opened() == opened + 1 && !r.live.stingers.recalled
+        assert r.live.stingers.loads.any { clip => clip.input == reel_input(8) && clip.needs == 2 * SMALL_CLIP }
+        room_control(mut r, .Stop { layer: .Some(2) })
+        assert reel_settle(mut r, 1)
+        assert room_pad(r, 0) is .Ok(3) && room_pad(r, 1) is .Err(.Capacity) && room_pad(r, 2) is .Err(.Capacity)
+        assert ReelBench.opened() == opened + 2
+        close_stingers(mut r.live.stingers, mut r.live.video)
+        assert r.live.stingers.bytes == others
+    } }
+}
+
+priv service RoomInputs {
+    /// What the queues of the inputs' readers take from now on.
+    fn hold(bytes: u64)
+    fn held() -> u64
+    /// Counts one more call of `open`, refused or not. The answer is how many there were before.
+    fn asked(more: u64) -> u64
+}
+
+priv layer HeldInputs: RoomInputs {
+    let bytes_held: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    let asks: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn hold(bytes: u64) { bytes_held.with { mut held => held = bytes } }
+    fn held() -> u64 { bytes_held.with { held => held } }
+    fn asked(more: u64) -> u64 {
+        asks.with { mut n =>
+            let before = n
+            n += more
+            before
+        }
+    }
+}
+
+@derive(Copy)
+priv struct SharedUse { clips: u64 = 0, reader: u64 = 0 }
+
+/// The second limit as the real service has it: clips, the inputs' queues and the queue of the clips' own reader.
+priv layer SharedLimit: freemix.live_source.Sources needs { freemix.live_source.Sources, RoomInputs } {
+    let used: std.sync.Mutex<SharedUse> = std.sync.Mutex.new(SharedUse {})
+    fn open(spec: freemix.live_source.SourceSpec) -> u64 fails { freemix.live_source.SourceError } {
+        let queue = freemix.live_source.reader_bytes(spec)
+        let sum = RoomInputs.held() + used.with { u => u.clips + queue }
+        if sum > freemix.live_source.MAX_VIDEO_BYTES { fail freemix.live_source.SourceError.Capacity }
+        used.with { mut u => u.reader = queue }
+        freemix.live_source.Sources.open(spec)?
+    }
+    fn close(id: u64) fails { freemix.live_source.SourceError } {
+        used.with { mut u => u.reader = 0 }
+        freemix.live_source.Sources.close(id)?
+    }
+    fn reserve_stinger_bytes(bytes: u64) fails { freemix.live_source.SourceError } {
+        let sum = RoomInputs.held() + used.with { u => u.reader + bytes }
+        if sum > freemix.live_source.MAX_VIDEO_BYTES { fail freemix.live_source.SourceError.Capacity }
+        used.with { mut u => u.clips = bytes }
+        freemix.live_source.Sources.reserve_stinger_bytes(bytes)?
+    }
+    ..
+}
+
+test "stinger room: clips refused beside the inputs' readers load once an input has closed, and are not read meanwhile" {
+    provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live, HeldInputs } { provide { SharedLimit } {
+        let r = reel_rig(3)?
+        room_unslot(mut r.show)
+        let pads = [0u64, 1, 2]
+        room_pads(mut r.show, pads)
+        let opened = ReelBench.opened()
+        // Not even a reader fits.
+        RoomInputs.hold(freemix.live_source.MAX_VIDEO_BYTES)
+        room_ticks(mut r, 20)
+        for n in pads { assert room_pad(r, n) is .Err(.Capacity) }
+        assert ReelBench.opened() == opened && r.live.stingers.bytes == 0
+        // Now a reader does, with two clips and a half.
+        let .Some(spec) = r.live.stingers.loads[0].spec else { assert false; return }
+        RoomInputs.hold(freemix.live_source.MAX_VIDEO_BYTES - freemix.live_source.reader_bytes(spec) - 2 * SMALL_CLIP - SMALL_CLIP / 2)
+        room_ticks(mut r, 20)
+        assert room_all_but(r, pads, .Some(2))
+        let settled = ReelBench.opened()
+        room_ticks(mut r, 30)
+        assert ReelBench.opened() == settled && r.live.stingers.bytes == 2 * SMALL_CLIP
+        RoomInputs.hold(0)
+        room_ticks(mut r, 10)
+        assert room_all_but(r, pads, .None) && ReelBench.opened() == settled + 1
+        close_stingers(mut r.live.stingers, mut r.live.video)
+        assert r.live.stingers.bytes == 0
+    } } }
+}
+
+/// All readers but those of the test belong to `RoomInputs.held()` other inputs.
+priv layer ReaderPlaces: freemix.live_source.Sources needs { freemix.live_source.Sources, RoomInputs } {
+    fn list() -> Vec<u64> {
+        let ids = freemix.live_source.Sources.list()
+        for n in 0..RoomInputs.held() { ids.push(1_000_000 + n) }
+        move ids
+    }
+    fn open(spec: freemix.live_source.SourceSpec) -> u64 fails { freemix.live_source.SourceError } {
+        let _ = RoomInputs.asked(1)
+        if freemix.live_source.Sources.list().len() + RoomInputs.held() >= freemix.live_source.MAX_SOURCES {
+            fail freemix.live_source.SourceError.Capacity
+        }
+        freemix.live_source.Sources.open(spec)?
+    }
+    ..
+}
+
+test "stinger room: clips that found every reader taken load once one is free" {
+    provide { InputTestHost, ReelDecoder } { provide { SmallReels, StingerPasses.Live, HeldInputs } { provide { ReaderPlaces } {
+        let r = reel_rig(3)?
+        room_unslot(mut r.show)
+        room_pads(mut r.show, [0, 1])
+        room_slot(mut r.show, 0, 2)
+        let opened = ReelBench.opened()
+        // The inputs' own readers came first.
+        let before = RoomInputs.asked(0)
+        RoomInputs.hold(freemix.live_source.MAX_SOURCES)
+        room_ticks(mut r, 10)
+        // Each asked once. Nobody asks again while every reader is taken.
+        let asked = RoomInputs.asked(0)
+        room_ticks(mut r, 10)
+        assert asked == before + 3 && RoomInputs.asked(0) == asked
+        assert room_pad(r, 0) is .Err(.Capacity) && room_pad(r, 1) is .Err(.Capacity)
+        assert r.show.switcher.stingers[0].preload_state == .Missing && ReelBench.opened() == opened
+        // One is enough: the clips are read one after the other.
+        RoomInputs.hold(0)
+        let own = freemix.live_source.Sources.list().len()
+        RoomInputs.hold(freemix.live_source.MAX_SOURCES - 1 - own)
+        assert reel_settle(mut r, 1)
+        room_ticks(mut r, 10)
+        assert room_all_but(r, [0, 1], .None) && ReelBench.opened() == opened + 3
+        close_stingers(mut r.live.stingers, mut r.live.video)
+    } } }
+}

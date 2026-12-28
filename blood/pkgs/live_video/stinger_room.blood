@@ -1,0 +1,22 @@
+namespace freemix.live_video
+
+/// Clips in memory at once: one for each Stinger slot. Clip-grid pads use the places that no slot needs.
+pub const STINGER_PLACES: u64 = 8
+
+pub fn Cache.stinger_count(cache: Cache) -> u64 { cache.stingers.len() }
+
+/// Keeps only the first `head` pictures of a clip that is here whole. The clip has the same length as before,
+/// and decoder passes bring the rest again, as for `install_stinger_paged`. False changes nothing.
+pub fn Cache.trim_stinger(mut cache: Cache, input: freemix.types.InputId, head: u64) -> bool {
+    for clip in mut cache.stingers {
+        if clip.input != input { continue }
+        let total = clip.frames.len()
+        if clip.total != 0 || !clip.order.is_empty() || head == 0 || head >= total { return false }
+        // Every picture of a clip has the same size.
+        clip.bytes = clip.bytes / total * head
+        clip.frames.truncate(head)
+        clip.total = total
+        return true
+    }
+    false
+}

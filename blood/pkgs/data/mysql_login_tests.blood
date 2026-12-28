@@ -1,0 +1,100 @@
+namespace freemix.data
+
+// What of a password reaches an open connection to MySQL: nothing, unless the launch file says `plain_login`.
+
+priv fn mlt_salt() -> Vec<u8> { b"abcdefghijklmnopqrst".to_vec() }
+
+priv fn mlt_query(allowed: bool) -> SqlQuery {
+    let q = my_query()
+    q.plain_login = allowed
+    q
+}
+
+/// The greeting of a server whose first offer is this way to log in.
+priv fn mlt_greeting(plugin: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_bytes(b"\x0a8.4.0\0\x01\0\0\012345678\0\xff\xff\xff\x02\0\xff\xdf\x15\0\0\0\0\0\0\0\0\0\0901234567890\0")
+    body.push_bytes(std.bytes.of_str(plugin).view_of())
+    body.push(0)
+    my_frame(0, body.view_of())
+}
+
+/// The server's wish for another way to log in.
+priv fn mlt_change(plugin: str) -> Vec<u8> {
+    let body: Vec<u8> = [0xfe]
+    body.push_bytes(std.bytes.of_str(plugin).view_of())
+    body.push(0)
+    body.push_bytes(mlt_salt().view_of())
+    body.push(0)
+    body
+}
+
+test "mysql login: without TLS and without the grant's word not one byte answers the server's first offer" {
+    for plugin in ["mysql_native_password", "caching_sha2_password", "client_ed25519"] {
+        let s = MySession.new(mlt_query(false), false)
+        assert (try s.feed(mlt_greeting(plugin).view_of())) is .Err(.LoginUnsafe)
+        assert s.take().is_empty()
+    }
+    assert my_fault(.LoginUnsafe).code() == "login_needs_tls"
+}
+
+test "mysql login: without TLS and without the grant's word not one byte answers a request to switch" {
+    for plugin in ["mysql_native_password", "caching_sha2_password"] {
+        let s = MySession.new(mlt_query(false), false)
+        let change = mlt_change(plugin)
+        assert (try my_login(mut s, change.view_of())) is .Err(.LoginUnsafe)
+        assert s.take().is_empty()
+    }
+}
+
+test "mysql login: the grant's word lets both digests out, and TLS needs no word" {
+    let proof = my_proof(.Native, "relay-Password-1", b"12345678901234567890")
+    let open = MySession.new(mlt_query(true), false)
+    open.feed(mlt_greeting("mysql_native_password").view_of())?
+    let hello = open.take()
+    assert std.enc.hex_str(hello.view_of()).contains(std.enc.hex_str(proof.view_of()))
+    let change = mlt_change("caching_sha2_password")
+    open.feed(my_frame(2, change.view_of()).view_of())?
+    assert open.take() == my_frame(3, my_proof(.CachingSha2, "relay-Password-1", mlt_salt().view_of()).view_of())
+    let sealed = MySession.new(mlt_query(false), true)
+    sealed.feed(mlt_greeting("mysql_native_password").view_of())?
+    let _ = sealed.take()
+    sealed.sealed()?
+    assert std.enc.hex_str(sealed.take().view_of()).contains(std.enc.hex_str(proof.view_of()))
+}
+
+priv struct PlainWordSeen { calls: u64 = 0 }
+
+priv service PlainWordLook { fn calls() -> u64 }
+
+/// Counts the connections and answers with whether the word of the grant came along.
+priv layer PlainWordPeers: ProviderPeers, PlainWordLook {
+    let seen: std.sync.Mutex<PlainWordSeen> = std.sync.Mutex.new(PlainWordSeen {})
+
+    fn query(ask: PeerQuery) -> Vec<u8> fails { ProviderFault } {
+        seen.with { mut s => { s.calls += 1 } }
+        [if ask.query.plain_login { 1u8 } else { 0u8 }].to_vec()
+    }
+    fn calls() -> u64 { seen.with { s => s.calls } }
+}
+
+priv layer PlainWordSecrets: ProviderSecrets {
+    fn bearer(id: SecretRefId) -> Option<str> { .Some("relay-Password-1") }
+}
+
+test "mysql login: without TLS only the grant's word opens a connection, and it reaches the session" {
+    provide { PlainWordPeers, PlainWordSecrets } {
+        let secret = SecretRefId.parse("FREEMIXD_FEED_DB")?
+        let quiet = ProviderPeer { host: "10.0.0.5", port: 3306, tls: false, private: true }
+        for _ in 0..3 { assert (try peer_ask_for(65_536, .MySql, quiet, "feed", "show", secret, "SELECT 1", 5)) is .Err(.LoginUnsafe) }
+        assert PlainWordLook.calls() == 0
+        let told = ProviderPeer { plain_login: true, ..quiet.clone() }
+        assert peer_ask_for(65_536, .MySql, told, "feed", "show", secret, "SELECT 1", 5)? == [1u8].to_vec()
+        assert PlainWordLook.calls() == 1
+        // TLS needs no word, and PostgreSQL has another way to log in.
+        let sealed = ProviderPeer { tls: true, ..quiet.clone() }
+        assert peer_ask_for(65_536, .MySql, sealed, "feed", "show", secret, "SELECT 1", 5)? == [0u8].to_vec()
+        assert peer_ask_for(65_536, .Postgres, quiet, "feed", "show", secret, "SELECT 1", 5)? == [0u8].to_vec()
+        assert PlainWordLook.calls() == 3
+    }
+}

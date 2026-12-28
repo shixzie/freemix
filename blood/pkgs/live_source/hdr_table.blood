@@ -1,0 +1,136 @@
+namespace freemix.live_source
+
+// The tables of `hdr.blood`, one for each kind of HDR that a show has met. FFmpeg makes one in a process of its own,
+// in about a second of processor time, and writes it to a private folder; the sources that need it wait for that, and
+// the show does not. Every later clip and stream finds it there, and reads it in a few milliseconds.
+
+/// Longer than this is not waited for.
+priv const TABLE_NS: u64 = 20_000_000_000
+/// When a failure is forgotten: a full disk may have room again.
+priv const TABLE_AGAIN_NS: u64 = 10_000_000_000
+
+@derive(Copy, Eq, Show)
+priv enum TableStage {
+    Making { child: u64, until: u64 }
+    Ready
+    Failed { again: u64 }
+}
+
+priv struct HdrTable {
+    curve: freemix.types.TransferFunction
+    primaries: freemix.types.ColorPrimaries
+    path: str
+    stage: TableStage
+}
+
+priv struct HdrShelf {
+    /// Made with the first table, for this user alone.
+    folder: str = ""
+    tables: Vec<HdrTable> = []
+    made: u64 = 0
+}
+
+/// What a source hears when it asks for a table: its file, or an empty name when there is none to be had.
+priv struct HdrAnswer {
+    signal: HdrSignal
+    path: str
+}
+
+/// The answer that the source got to an earlier call, once. Without one it asks, and None says to come back.
+priv fn ask_table(mut s: Source, signal: HdrSignal) -> Option<str> {
+    if std.mem.take(mut s.hdr_answer) is .Some(answer) && answer.signal == signal { return .Some(answer.path.clone()) }
+    s.hdr_wish = .Some(signal)
+    .None
+}
+
+priv fn table_args(signal: HdrSignal, path: str) -> Vec<str> {
+    ["-nostdin", "-hide_banner", "-loglevel", "error", "-n", "-filter_threads", "1", "-f", "lavfi", "-i", hdr_source(signal),
+        "-frames:v", "1", "-pix_fmt", HDR_PIXEL.clone(), "-f", "rawvideo", "file:${path}"]
+}
+
+priv fn table_whole(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) { st.kind == .File && st.len == HDR_BYTES } else { false }
+}
+
+/// Starts to make the table at `path`.
+priv fn make_table(mut shelf: HdrShelf, signal: HdrSignal, now: u64) -> TableStage
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } {
+    if shelf.folder.is_empty() || !(std.sys.Fs.exists(shelf.folder) catch { _ => false }) {
+        // The name need not be a secret: nobody else's folder is ever taken, because this fails if there is one.
+        let folder = "${std.sys.temp_dir()}/freemix-hdr-${now}-${shelf.made}"
+        shelf.made += 1
+        if (try std.sys.Fs.create_dir_mode(folder, 0o700)) is .Err(_) { return .Failed { again: now + TABLE_AGAIN_NS } }
+        shelf.folder = folder
+    }
+    match (try spawn("ffmpeg", table_args(signal, table_path(shelf, shelf.made)), false, false)) {
+        .Ok(child) => .Making { child, until: now + TABLE_NS },
+        .Err(_) => .Failed { again: now + TABLE_AGAIN_NS },
+    }
+}
+
+priv fn table_path(shelf: HdrShelf, number: u64) -> str { "${shelf.folder}/${number}.rgb" }
+
+/// Looks after the tables that are being made. True when one is finished. `lacks` is set when FFmpeg has no filter
+/// for it.
+priv fn tend_tables(mut shelf: HdrShelf, mut dead: Vec<u64>, now: u64, mut lacks: bool) -> bool
+    needs { freemix.process.Processes, std.sys.Fs } {
+    let moved = false
+    for i in 0..shelf.tables.len() {
+        let .Making { child, until } = shelf.tables[i].stage else { continue }
+        let status = check_child(child) catch { _ => {
+            shelf.tables[i].stage = .Failed { again: now + TABLE_AGAIN_NS }
+            continue
+        } }
+        if !(status.phase is .Exited { .. }) && now < until { continue }
+        if status.phase is .Exited { .. } && table_whole(shelf.tables[i].path) { shelf.tables[i].stage = .Ready }
+        else {
+            let said = last_said(child) catch { _ => "" }
+            if lacks_hdr_filter(said) { lacks = true }
+            let _ = try std.sys.Fs.remove(shelf.tables[i].path)
+            shelf.tables[i].stage = .Failed { again: now + TABLE_AGAIN_NS }
+        }
+        retire_child(child, mut dead)
+        moved = true
+    }
+    moved
+}
+
+/// The file of the table for `signal`, an empty name if there is none to be had, or None while it is being made.
+priv fn find_table(mut shelf: HdrShelf, signal: HdrSignal, now: u64) -> Option<str>
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } {
+    for i in 0..shelf.tables.len() {
+        if shelf.tables[i].curve != signal.curve || shelf.tables[i].primaries != signal.primaries { continue }
+        match shelf.tables[i].stage {
+            .Making { .. } => return .None,
+            .Failed { again } => if now < again { return .Some("".clone()) },
+            // Somebody may have tidied the folder for temporary files.
+            .Ready => if table_whole(shelf.tables[i].path) { return .Some(shelf.tables[i].path.clone()) },
+        }
+        let _ = shelf.tables.try_remove(i)
+        break
+    }
+    shelf.made += 1
+    let stage = make_table(mut shelf, signal, now)
+    let path = table_path(shelf, shelf.made)
+    shelf.tables.push(HdrTable { curve: signal.curve, primaries: signal.primaries, path, stage })
+    if stage is .Failed { .. } { return .Some("".clone()) }
+    .None
+}
+
+/// Answers a source that asked. True when it need not wait any longer.
+priv fn answer_wish(mut shelf: HdrShelf, mut s: Source, now: u64) -> bool
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } {
+    let .Some(signal) = s.hdr_wish else { return false }
+    let .Some(path) = find_table(mut shelf, signal, now) else { return false }
+    s.hdr_wish = .None
+    s.hdr_answer = .Some(HdrAnswer { signal, path })
+    if s.stage is .Waiting { .. } { s.stage = .Waiting { until: now } }
+    true
+}
+
+priv fn clear_shelf(mut shelf: HdrShelf, mut dead: Vec<u64>) needs { freemix.process.Processes, std.sys.Fs } {
+    for table in shelf.tables { if table.stage is .Making { child, .. } { retire_child(child, mut dead) } }
+    shelf.tables = []
+    if !shelf.folder.is_empty() { let _ = try std.sys.Fs.remove_tree(shelf.folder) }
+    shelf.folder = "".clone()
+}

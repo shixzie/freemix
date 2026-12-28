@@ -53,6 +53,18 @@ priv struct Source {
     device_clock: Option<DeviceClock> = .None
     /// What the child has yet to read on standard input. None once that is closed.
     script: Option<Vec<u8>> = .None
+    /// The filters that the child has yet to be told, whether this run is told them that way, and whether this
+    /// FFmpeg cannot be. See `feed_late`.
+    late: Option<LateText> = .None
+    late_run: bool = false
+    early_text: bool = false
+    /// What becomes of the pictures of this run, or of the last one, if they are HDR. See `hdr_view`.
+    hdr: Option<HdrView> = .None
+    /// This FFmpeg lacks a filter that converting takes.
+    hdr_off: bool = false
+    /// The table that this source waits for, and what it heard of it. See `ask_table`.
+    hdr_wish: Option<HdrSignal> = .None
+    hdr_answer: Option<HdrAnswer> = .None
     generation: u64 = 1
     clip: u64 = 0
     base_ms: u64 = 0
@@ -282,6 +294,10 @@ priv fn drop_child(mut s: Source, mut dead: Vec<u64>) needs { freemix.process.Pr
     }
     s.child = .None
     s.script = .None
+    s.late = .None
+    s.late_run = false
+    s.hdr_wish = .None
+    s.hdr_answer = .None
 }
 
 priv fn bury(mut dead: Vec<u64>) needs { freemix.process.Processes } {
@@ -387,11 +403,13 @@ pub fn picture_pipe(live: bool, picture: u64) -> u64 {
     if live { std.num.max<u64>(65_536, std.num.min<u64>(picture / 4, PICTURE_PIPE)) } else { PICTURE_PIPE }
 }
 
-priv fn spawn(program: str, args: Vec<str>, stdout: bool, extra: bool, stdin: bool = false, pipe: u64 = 0) -> u64
+priv fn spawn(program: str, args: Vec<str>, stdout: bool, extra: bool, stdin: bool = false, pipe: u64 = 0, note: bool = false, more: Vec<str> = []) -> u64
     needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
+    let env = child_env()
+    for line in more { env.push(line.clone()) }
     let spec = freemix.process.ProcSpec {
-        program: program.clone(), args: args.clone(), env: .Some(child_env()), stdin, stdout,
-        stdout_bytes: pipe, extra: if extra { .FromChild } else { .Off }
+        program: program.clone(), args: args.clone(), env: .Some(env), stdin, stdout,
+        stdout_bytes: pipe, extra: if extra { .FromChild } else { .Off }, note
     }
     try { freemix.process.Processes.start(spec)? } catch {
         freemix.process.ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => fail SourceError.MissingTool,
@@ -436,6 +454,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     let span = whole_span(s.spec, s.clip, s.base_ms)
     s.partway = false
     let look = Picture {}
+    let table = "".clone()
     s.decoder = .Software
     if s.spec.input is .Clips { clips, .. } {
         let .Some(found) = s.probes.lookup(s.clip) else {
@@ -455,7 +474,21 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
         if video && s.spec.video is .Some(canvas) {
             if found.fields != .Whole && s.deinterlacer.is_none() { return ask_filters(mut s)? }
             let tool = s.deinterlacer ?? Deinterlacer.Missing
-            look = picture_of(found, canvas, tool)
+            look = picture_of(found, canvas, tool, s.hdr_off)
+            let view: Option<HdrView> = if canvas.deep { .None } else { hdr_view(found.hdr, s.hdr_off) }
+            if look.hdr is .Some(hdr) {
+                let .Some(path) = ask_table(mut s, hdr) else {
+                    // `answer_wish` ends the wait.
+                    s.stage = .Waiting { until: now + EDGE_POLL_NS }
+                    return
+                }
+                if path.is_empty() {
+                    look = picture_of(found, canvas, tool, true)
+                    view = if s.hdr_off { .Some(.FilterMissing) } else { .Some(.TableFailed) }
+                }
+                table = path
+            }
+            s.hdr = view
             s.decoder = clip_decoder(s.spec, found, s.hardware_failed)?
         }
         if s.spec.growth is .Some(g) {
@@ -514,7 +547,9 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
         }
     }
     if s.spec.input is .Url(_) && video && s.spec.video is .Some(c) && c.deep { look.deep = .Some(url_signal(c.height, url_form(s, c))) }
-    let script = url_script(s.spec, s.listed, s.silent)
+    s.late = .None
+    s.late_run = is_late(s, video, look)
+    let script = url_script(s.spec, s.listed, s.late_run, s.silent)
     s.straight = false
     s.device_latency = .None
     s.device_priority = .None
@@ -531,7 +566,8 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     else if s.spec.input is .Device(d) && d.backend == .Pulse && s.spec.audio_channels is .Discrete { .. } {
         s.child = .Some(spawn("/bin/sh", pulse_args(d, channels), false, true)?)
     } else {
-        let args = decode_args(s.spec, s.clip, span, video, audio, channels, look, s.listed, s.decoder)?
+        let args = decode_args(s.spec, s.clip, span, video, audio, channels, look, s.listed, s.decoder, table)?
+        args = hold_filters(mut s, move args, now)
         s.child = .Some(start_decoder(s, args, video, audio, script.is_some())?)
         if is_camera(s.spec.input) { note_camera(mut s) }
         s.next_loop = plan_loop(s, video, move args)
@@ -902,6 +938,12 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
         }
         let .Some(child) = s.child else { fail SourceError.Process }
         feed_script(mut s, child)?
+        if feed_late(mut s, child, now)? || hdr_failed(mut s, child)? {
+            // Nothing has come of this run, so the next one takes its place at once.
+            drop_child(mut s, mut dead)
+            s.stage = .Waiting { until: now }
+            return true
+        }
         let again = s.stage == .Running && learn_signal(mut s, child)
         if s.stage == .Running && learn_fields(mut s, child, now)? { again = true }
         if again {

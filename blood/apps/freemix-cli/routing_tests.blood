@@ -55,3 +55,39 @@ test "routing options distinguish a public list, editor inventory and guarded ed
     assert remote_refused("127.0.0.1:9 route set 1 1 preview --wait")
     assert (try parse_cli(["display-inventory", "a.freemix"])).is_err()
 }
+
+test "local fade settings: each output is set, listed and kept in the project, and bad words change nothing" {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
+        let path = "fades.freemix"
+        assert run_cli(["new", path.clone()]).exit_code == 0
+        assert run_cli(["fade-to-black-output", path.clone(), "2", "off", "--expect", "0"]).stdout.contains("revision=1")
+        assert run_cli(["fade-to-black-length", path.clone(), "3", "90"]).exit_code == 0
+        assert run_cli(["fade-to-black-curve", path.clone(), "smooth"]).exit_code == 0
+        // Another edit takes nothing away.
+        assert run_cli(["preview", path.clone(), "4"]).exit_code == 0
+        let saved = load_session(path)?
+        assert saved.revision == 4 && saved.project.fade_to_black_curve == .Smoothstep
+        assert saved.project.fade_to_black_excluded_outputs == [freemix.types.OutputId { value: 2 }]
+        assert saved.project.fade_to_black_output_durations == [freemix.model.FadeToBlackDuration { output: freemix.types.OutputId { value: 3 }, frames: 90 }]
+        let text = run_cli(["fade-to-black-list", path.clone()]).stdout
+        assert text.contains("curve=smooth\n") && text.contains("output 1 on length=follow picture=program ")
+        // Only the first output of a new show has a route.
+        assert text.contains("output 2 off length=follow picture=none ") && text.contains("output 3 on length=90 picture=none ")
+        let list = std.json.decode<FadeList>(run_cli(["fade-to-black-list", path.clone(), "--json"]).stdout)?
+        assert list.revision == 4 && list.outputs.len() == 4 && list.fade_to_black_settings.curve == .Smoothstep
+        for words in [["fade-to-black-output", path.clone(), "99", "off"].to_vec(), ["fade-to-black-length", path.clone(), "2", "3601"].to_vec(),
+            ["fade-to-black-curve", path.clone(), "bounce"].to_vec(), ["fade-to-black-length", path.clone(), "2", "5", "--expect", "3"].to_vec()] {
+            assert run_cli(words).exit_code != 0
+        }
+        assert load_session(path)?.revision == 4
+        assert run_cli(["fade-to-black-length", path.clone(), "3", "follow"]).exit_code == 0
+        assert load_session(path)?.project.fade_to_black_output_durations.is_empty()
+    }
+}
+
+test "remote fade settings: the list is public and a change needs an editor" {
+    assert remote_role(remote_parsed("127.0.0.1:9 black list --json")?.action) == .Viewer
+    let q = remote_parsed("127.0.0.1:9 black length 2 follow --expect-revision 5")?
+    assert remote_role(q.action) == .Graphics && q.expect_revision == .Some(5)
+    assert remote_refused("127.0.0.1:9 black length 2 0") && remote_refused("127.0.0.1:9 black list --expect-revision 3")
+}

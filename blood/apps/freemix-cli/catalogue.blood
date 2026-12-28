@@ -17,7 +17,7 @@ priv fn input_list(s: freemix.protocol.SnapshotMessage, json: bool) -> str {
             video_delays: s.input_video_delays.clone() }
         return "${std.json.encode(list)}\n"
     }
-    "revision=${s.revision}\n${freemix.routing.catalogue_text(s.inputs, s.input_categories, s.frozen_inputs, s.freeze_states, s.input_video_delays)}"
+    "revision=${s.revision}\n${freemix.routing.catalogue_text(s.inputs, s.input_categories, s.frozen_inputs, s.freeze_states, s.input_video_delays)}${hdr_sentences(s.inputs)}"
 }
 
 /// Keep project settings the offline engine cannot realize byte-for-byte.

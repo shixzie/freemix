@@ -40,7 +40,7 @@ pub fn parse_output_line(line: str) -> Option<OutputCommand> {
     if words[0] == "shortcut" || words[0] == "shortcuts" { return .Some(parse_shortcut_line(line)) }
     let count = words.len()
     match words[0] {
-        "route" | "display" | "mix" | "stinger" | "playlist" | "input" => .Some(parse_routing_line(line, words)),
+        "route" | "display" | "black" | "mix" | "stinger" | "playlist" | "input" => .Some(parse_routing_line(line, words)),
         "outputs" => .Some(if count == 1 { .List } else { .Usage("usage: outputs") }),
         "undo" => .Some(if count == 1 { .Undo } else { .Usage("usage: undo") }),
         "redo" => .Some(if count == 1 { .Redo } else { .Usage("usage: redo") }),
@@ -129,14 +129,7 @@ pub fn lan_source_text(view: freemix.studio_admin.OutputView, source: freemix.pr
 }
 
 priv fn recorder_issue(f: freemix.protocol.OutputFailure, lang: freemix.ui.GuideLanguage) -> str {
-    let why = match f.code {
-        .FellBehind => freemix.ui.guide_text("encoder fell behind", "el codificador se retrasó"),
-        .FfmpegExited => freemix.ui.guide_text("encoder stopped", "se detuvo el codificador"),
-        .DiskFull => freemix.ui.guide_text("disk full", "disco lleno"),
-        .WriteError => freemix.ui.guide_text("write error", "error de escritura"),
-        .FolderNotWritable => freemix.ui.guide_text("folder is read-only", "carpeta de solo lectura"),
-        _ => return f.token(),
-    }
+    let .Some(why) = freemix.ui.recording_failure_words(f.code) else { return f.token() }
     let text = why.pick(lang)
     if f.exit_status is .Some(code) { text.push(" (${code})") }
     text
@@ -157,10 +150,8 @@ priv fn recorder_losses(sample: freemix.protocol.RecorderStatusSample, lang: fre
         }
         return out
     }
-    // Repeated and omitted input ticks share the pre-finalization counter.
-    // Only the balance can belong to a failed file.
-    let skipped = sample.dropped_frames.saturating_sub(g.repeated)
-    let unconfirmed = g.missing.saturating_sub(skipped)
+    let skipped = sample.skipped_frames()
+    let unconfirmed = sample.unconfirmed_frames()
     if skipped > 0 {
         out.push(", ")
         out.push(freemix.ui.guide_count(skipped, "{n} tick skipped", "{n} ticks skipped",
@@ -349,6 +340,11 @@ pub fn run_output_command(command: OutputCommand, control: Option<freemix.studio
         }
         .Routing(.Bank(operation)) => .Bank { operation: operation.clone(), revision: view.revision },
         .Routing(.Display { slot, config }) => .Display { slot, config: config.clone(), revision: view.revision },
+        .Routing(.FadeSettings) => {
+            let text = freemix.routing.fade_settings_text(view.outputs.map { row => (row.id, row.name.clone()) }, view.routes, view.fade_settings)
+            return StudioRunResult { exit_code: 0, stdout: "Revision ${view.revision}\n${text}", stderr: "" }
+        }
+        .Routing(.FadeSetting(operation)) => .FadeSetting { operation: operation.clone(), revision: view.revision },
         .Routing(.Route { slot, config }) => .Route { slot, config: config.clone(), revision: view.revision },
         .Record { slot, on } => .Record { slot, on },
         .Stream { target: id, on } => .Stream { target: id, on },

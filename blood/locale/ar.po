@@ -2009,9 +2009,9 @@ msgctxt "cli.431e01657ca1"
 msgid "--font needs --newsroom"
 msgstr "يتطلب الخيار --font استخدام --newsroom"
 
-msgctxt "cli.f7bf90191d4a"
-msgid "--video needs WIDTHxHEIGHT@NUM/DEN, for example 1080x1920@60000/1001"
-msgstr "يتطلب الخيار --video العرض والارتفاع ومعدل الإطارات بالصيغة WIDTHxHEIGHT@NUM/DEN، مثل 1080x1920@60000/1001"
+msgctxt "cli.e8e8c3d451fc"
+msgid "--video needs WIDTHxHEIGHT@NUM/DEN at 12 to 240 frames per second, for example 1080x1920@60000/1001"
+msgstr "يتطلب الخيار --video العرض والارتفاع ومعدل الإطارات بالصيغة WIDTHxHEIGHT@NUM/DEN، من 12 إلى 240 إطارًا في الثانية، مثل 1080x1920@60000/1001"
 
 msgctxt "cli.97633b44617d"
 msgid "--newsroom has a fixed layout and cannot use --video"
@@ -2108,6 +2108,10 @@ msgstr "ينصت learn أثناء تحريك عنصر تحكم واحد ويطب
 msgctxt "cli.ee9d7491d1ba"
 msgid "brightness is that of a Stream Deck, whose program freemix-surface-streamdeck stands beside freemixd."
 msgstr "brightness هو سطوع Stream Deck، وبرنامجه freemix-surface-streamdeck موجود بجانب freemixd."
+
+msgctxt "cli.d81a752d8465"
+msgid "A fader is a T-bar with the target tbar.EFFECT, or tbar.EFFECT.MIX for mix 2 to 16, on a device with the operator role. EFFECT is fade, alpha_fade, wipe, vertical_wipe, slide, vertical_slide, zoom, fly, fly_rotate, cube, cube_zoom, cross_zoom or merge."
+msgstr "يعمل المنزلق ذراعَ T-bar مع الهدف tbar.EFFECT، أو tbar.EFFECT.MIX للمزيج من 2 إلى 16، على جهاز دوره operator. قيمة EFFECT هي fade أو alpha_fade أو wipe أو vertical_wipe أو slide أو vertical_slide أو zoom أو fly أو fly_rotate أو cube أو cube_zoom أو cross_zoom أو merge."
 
 msgctxt "cli.3e48f9defacb"
 msgid "KIND is fader, button, lamp, encoder, wheel, pad or screen. A profile replaces the device with this ID."
@@ -4241,6 +4245,22 @@ msgctxt "web.dc380888c4e2"
 msgid "Loading"
 msgstr "جارٍ التحميل"
 
+msgctxt "web.bd39fcf6ce8d"
+msgid "No memory free"
+msgstr "لا ذاكرة متاحة"
+
+msgctxt "web.9b41ba20b8a3"
+msgid "Not loaded"
+msgstr "غير محمَّل"
+
+msgctxt "web.44c6277bb469"
+msgid "source unavailable"
+msgstr "المصدر غير متاح"
+
+msgctxt "web.8812185eb97c"
+msgid "Cannot be loaded"
+msgstr "يتعذّر تحميله"
+
 msgctxt "web.80e8dd1a5a05.f277c8"
 msgid "Recording"
 msgstr "جارٍ التسجيل"
@@ -4248,6 +4268,42 @@ msgstr "جارٍ التسجيل"
 msgctxt "web.1a4f630ac1b6"
 msgid "Stopped"
 msgstr "متوقف"
+
+msgctxt "web.6c17002577b2"
+msgid "Skipped ticks"
+msgstr "دورات متخطاة"
+
+msgctxt "web.778484b2afe8"
+msgid "Unconfirmed frames"
+msgstr "إطارات غير مؤكدة"
+
+msgctxt "web.64967f483f02"
+msgid "Frames lost to the slow disk"
+msgstr "إطارات فُقدت بسبب بطء القرص"
+
+msgctxt "web.de7a3200941b"
+msgid "Repeated pictures"
+msgstr "صور مكررة"
+
+msgctxt "web.40f7483b6bce"
+msgid "encoder fell behind"
+msgstr "تأخر المرمّز"
+
+msgctxt "web.15b729873ab8"
+msgid "encoder stopped"
+msgstr "توقف المرمّز"
+
+msgctxt "web.8c96d76f6202"
+msgid "disk full"
+msgstr "القرص ممتلئ"
+
+msgctxt "web.6f9449a17ff5"
+msgid "write error"
+msgstr "خطأ في الكتابة"
+
+msgctxt "web.87c0eabd921e"
+msgid "folder is read-only"
+msgstr "المجلد للقراءة فقط"
 
 msgctxt "web.947a207b9868"
 msgid "Lost or repeated pictures"
@@ -6445,6 +6501,18 @@ msgctxt "web.1a7763262bfa"
 msgid "This Stinger is still loading, or its file is missing."
 msgstr "ما زال هذا الستينغر قيد التحميل، أو ملفه مفقود."
 
+msgctxt "web.5bc376a61438"
+msgid "This Stinger is still loading."
+msgstr "ما زال هذا الستينغر قيد التحميل."
+
+msgctxt "web.0d28abe74095"
+msgid "There is no memory free for this Stinger."
+msgstr "لا توجد ذاكرة متاحة لهذا الستينغر."
+
+msgctxt "web.c94b64c2d1b7"
+msgid "This Stinger’s clip could not be loaded."
+msgstr "تعذّر تحميل مقطع هذا الستينغر."
+
 msgctxt "web.19f4f1afec90"
 msgid "The duration is shorter than this Stinger’s cut point."
 msgstr "المدة أقصر من نقطة القطع في هذا الستينغر."
@@ -6504,6 +6572,66 @@ msgstr "ما زالت قائمة التشغيل قيد التحميل."
 msgctxt "web.c9280f319c48"
 msgid "That mix needs a free Preview for this Stinger."
 msgstr "يحتاج ذلك المزيج إلى معاينة شاغرة لهذا الستينغر."
+
+msgctxt "web.eda671fbae9d"
+msgid "source missing"
+msgstr "المصدر مفقود"
+
+msgctxt "web.43ad51e7db43"
+msgid "source changed"
+msgstr "تغيّر المصدر"
+
+msgctxt "web.77bb6be15ce7"
+msgid "unsupported format"
+msgstr "تنسيق غير مدعوم"
+
+msgctxt "web.6722d8524fa8"
+msgid "cannot decode"
+msgstr "يتعذّر فك الترميز"
+
+msgctxt "web.a3b1e6959f2d"
+msgid "media tool missing"
+msgstr "أداة الوسائط مفقودة"
+
+msgctxt "web.93b11aa8f202"
+msgid "device unavailable"
+msgstr "الجهاز غير متاح"
+
+msgctxt "web.aad5249be2c8"
+msgid "network unavailable"
+msgstr "الشبكة غير متاحة"
+
+msgctxt "web.f492db0242ff"
+msgid "title file not read; start the server with --native-media"
+msgstr "لم يُقرأ ملف العنوان. شغّل الخادم مع --native-media"
+
+msgctxt "web.3dfce12e914a"
+msgid "Clip too long"
+msgstr "المقطع أطول من اللازم"
+
+msgctxt "web.f52edea4c267"
+msgid "File missing"
+msgstr "الملف مفقود"
+
+msgctxt "web.1c50fcfb6367"
+msgid "Input refused"
+msgstr "رُفض المدخل"
+
+msgctxt "web.03e133879837"
+msgid "Format not supported"
+msgstr "التنسيق غير مدعوم"
+
+msgctxt "web.a57d8f3977f1"
+msgid "No pictures in the clip"
+msgstr "لا صور في المقطع"
+
+msgctxt "web.4267cfdeb239"
+msgid "File damaged"
+msgstr "الملف تالف"
+
+msgctxt "web.7bb841888f37"
+msgid "File changed"
+msgstr "تغيّر الملف"
 
 msgctxt "web.6e293a8c009e"
 msgid "Waiting"
@@ -7301,6 +7429,10 @@ msgctxt "cli.0e0ba47411eb"
 msgid "this file took the checker too long; it was not loaded"
 msgstr "استغرق فحص هذا الملف وقتًا طويلًا؛ لم يُحمَّل"
 
+msgctxt "cli.9bb1a2d23e2d"
+msgid "the checker did not get enough processor time, so the file was not loaded; try again"
+msgstr "لم يحصل الفاحص على وقت كافٍ من المعالج، فلم يُحمَّل الملف؛ حاول مرة أخرى"
+
 msgctxt "cli.55bc08f78fd7"
 msgid "too many files are being checked; try again shortly"
 msgstr "يجري فحص ملفات كثيرة؛ حاول مرة أخرى بعد قليل"
@@ -7308,6 +7440,10 @@ msgstr "يجري فحص ملفات كثيرة؛ حاول مرة أخرى بعد 
 msgctxt "cli.da178f2de180"
 msgid "the checker could not be started; the file was not loaded"
 msgstr "تعذّر تشغيل الفاحص؛ لم يُحمَّل الملف"
+
+msgctxt "cli.c53c81baa347"
+msgid "the project could not be read; it was not loaded"
+msgstr "تعذّرت قراءة المشروع؛ لم يُحمَّل"
 
 msgctxt "cli.3eec288ad147"
 msgid "LUTs of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):"
@@ -8448,6 +8584,14 @@ msgstr "مداخل HTTPS"
 msgctxt "cli.8e05bebdb839"
 msgid "{a} {b} is too old; FreeMix needs {c} or newer"
 msgstr "{a} {b} قديم جدًا؛ يحتاج FreeMix إلى {c} أو أحدث"
+
+msgctxt "cli.e237730692e8"
+msgid "FFmpeg {a} shows HD network streams that name no color matrix in the colors of SD; {b} or newer does not"
+msgstr "يعرض FFmpeg {a} بألوان SD بثوث الشبكة عالية الدقة التي لا تذكر مصفوفة ألوانها؛ أما {b} أو أحدث فلا"
+
+msgctxt "cli.87221fc423d4"
+msgid "Update FFmpeg if greens and reds of such a stream look wrong. Everything else is unaffected."
+msgstr "حدِّث FFmpeg إذا بدت درجات الأخضر والأحمر في مثل هذا البث خاطئة. لا يتأثر أي شيء آخر."
 
 msgctxt "cli.9bf034df2a1a"
 msgid "FFmpeg encodes picture and sound"
@@ -9993,6 +10137,22 @@ msgctxt "cli.8101c1f03d7f"
 msgid "expected limited-range BT.709 SDR; no HDR conversion is performed ({details})"
 msgstr "يلزم فيديو SDR بنطاق محدود وفق BT.709؛ لا يتم تحويل فيديو HDR ({details})"
 
+msgctxt "cli.59921f32a893"
+msgid "Input {id} is HDR; it is converted for this show."
+msgstr "المدخل {id} بصيغة HDR، ويجري تحويله لهذا العرض."
+
+msgctxt "cli.88187de2465e"
+msgid "Input {id} is HDR and is shown without conversion, so it looks flat and pale: the server's FFmpeg lacks a filter for it."
+msgstr "المدخل {id} بصيغة HDR ويُعرض دون تحويل، فيبدو باهتًا وقليل التباين: ينقص FFmpeg على الخادم مرشح لازم لذلك."
+
+msgctxt "cli.ca139a0a0131"
+msgid "Input {id} is HDR and is shown without conversion, so it looks flat and pale: the server could not write the table for it."
+msgstr "المدخل {id} بصيغة HDR ويُعرض دون تحويل، فيبدو باهتًا وقليل التباين: لم يتمكن الخادم من كتابة جدول التحويل."
+
+msgctxt "cli.801dd068089c"
+msgid "Input {id} is HDR and is shown without conversion, so it looks flat and pale: its color coding is not supported."
+msgstr "المدخل {id} بصيغة HDR ويُعرض دون تحويل، فيبدو باهتًا وقليل التباين: ترميز ألوانه غير مدعوم."
+
 msgctxt "cli.9bb205e469a1"
 msgid "expected 48 kHz stereo audio"
 msgstr "يلزم صوت ستيريو بتردد 48 كيلوهرتز"
@@ -10140,6 +10300,10 @@ msgstr "لم يُفتح هذا المشروع ولم يتغيّر: يتضمن re
 msgctxt "web.7c904dd1c62d"
 msgid "Sound does not get through"
 msgstr "الصوت لا يصل"
+
+msgctxt "web.e02950b399c4"
+msgid "The show's frame rate is below 12 frames per second. The mixer needs at least 12."
+msgstr "معدل إطارات العرض أقل من 12 إطارًا في الثانية. يحتاج المازج إلى 12 على الأقل."
 
 msgctxt "web.239ec795fe6c"
 msgid "Pictures are in time"
@@ -10605,6 +10769,10 @@ msgctxt "studio.7c904dd1c62d"
 msgid "Sound does not get through"
 msgstr "الصوت لا يصل"
 
+msgctxt "studio.e02950b399c4"
+msgid "The show's frame rate is below 12 frames per second. The mixer needs at least 12."
+msgstr "معدل إطارات العرض أقل من 12 إطارًا في الثانية. يحتاج المازج إلى 12 على الأقل."
+
 msgctxt "web.455d949ba9eb"
 msgid "Busiest reporting GPU"
 msgstr "معالج الرسومات الذي أبلغ عن أعلى حمل"
@@ -10668,6 +10836,26 @@ msgstr "تأخر البرنامج عن إرسال الصوت إلى المخرج
 msgctxt "web.e616caf1d33b"
 msgid "Sound device got nothing from its player"
 msgstr "لم يتلقَّ جهاز الصوت أي بيانات من المشغّل"
+
+msgctxt "web.2e1316870066"
+msgid "HDR, converted for this show"
+msgstr "HDR، محوَّل لهذا العرض"
+
+msgctxt "web.d53093bcf732"
+msgid "HDR, shown without conversion"
+msgstr "HDR، يُعرض دون تحويل"
+
+msgctxt "web.b7c09a2e2309"
+msgid "the server's FFmpeg lacks a filter for it"
+msgstr "ينقص FFmpeg على الخادم مرشح لازم لذلك"
+
+msgctxt "web.271d21610382"
+msgid "the server could not write the table for it"
+msgstr "لم يتمكن الخادم من كتابة جدول التحويل"
+
+msgctxt "web.b879c308d4db"
+msgid "its color coding is not supported"
+msgstr "ترميز ألوانه غير مدعوم"
 
 msgctxt "web.b9143b195431"
 msgid "Audio read speed (+ faster), input"
@@ -16285,9 +16473,9 @@ msgctxt "studio.85f01309f38b"
 msgid "it refused the login"
 msgstr "رفض تسجيل الدخول"
 
-msgctxt "studio.465627e945e5"
-msgid "it wants the password itself, which is never sent without TLS: turn TLS on for this source, or sign in to the server once over TLS with the same login"
-msgstr "يطلب كلمة المرور نفسها، ولا تُرسل أبدًا دون TLS. فعّل TLS لهذا المصدر، أو سجّل الدخول إلى الخادم مرة واحدة عبر TLS ببيانات الدخول نفسها"
+msgctxt "studio.4fafcf3293cb"
+msgid "its login needs TLS: turn TLS on for this source. Without TLS the password is never sent, and MySQL's digest of it only if the launch file says plain_login. MySQL may then want one sign-in over TLS after each restart"
+msgstr "يحتاج تسجيل الدخول إلى TLS. فعّل TLS لهذا المصدر. دون TLS لا تُرسل كلمة المرور أبدًا، ولا يُرسل ملخصها الذي يطلبه MySQL إلا إذا ذكر ملف التشغيل plain_login. وقد يطلب MySQL عندئذ تسجيل دخول واحدًا عبر TLS بعد كل إعادة تشغيل"
 
 msgctxt "studio.4f0e6bba0416"
 msgid "its data made the checker fail and was not read"
@@ -19329,6 +19517,22 @@ msgctxt "studio.80b509b55f80"
 msgid "Fades this mix back from black."
 msgstr "يعيد هذا المزيج تدريجيًا من الأسود."
 
+msgctxt "studio.66cccf8c7aad"
+msgid "T-bar of mix {value}: {label}"
+msgstr "ذراع T-bar للمزيج {value}: {label}"
+
+msgctxt "studio.074e2599db8c"
+msgid "T-bar: {label}"
+msgstr "ذراع T-bar: {label}"
+
+msgctxt "studio.efad7d2b80eb"
+msgid "Set access to ‘{access}’ first."
+msgstr "اختر أولًا صلاحية «{access}»."
+
+msgctxt "studio.e5c9bd6d8a39"
+msgid "Use shortcut.3, bus.2, tbar.wipe, tbar.fade.2 for mix 2, or visual.scene.layer.key.index.millionths. Leave blank to use the menu."
+msgstr "استخدم shortcut.3 أو bus.2 أو tbar.wipe أو tbar.fade.2 للمزيج 2 أو visual.scene.layer.key.index.millionths. اتركه فارغًا لاستخدام القائمة."
+
 msgctxt "studio.742afd36a988"
 msgid "Start T-bar"
 msgstr "بدء الانتقال بذراع T-bar"
@@ -21960,6 +22164,22 @@ msgstr "تعطيل HDR"
 msgctxt "studio.a87ca882b1be"
 msgid "HDR auto"
 msgstr "HDR تلقائي"
+
+msgctxt "studio.47e65213ef4d"
+msgid "HDR, converted"
+msgstr "HDR محوَّل"
+
+msgctxt "studio.89e7ce660d6e"
+msgid "HDR not converted: the server's FFmpeg lacks a filter"
+msgstr "HDR دون تحويل: ينقص FFmpeg على الخادم مرشح"
+
+msgctxt "studio.fff44ea57e2c"
+msgid "HDR not converted: the server could not write the table for it"
+msgstr "HDR دون تحويل: لم يتمكن الخادم من كتابة جدول التحويل"
+
+msgctxt "studio.6e95b76093b3"
+msgid "HDR not converted: its color coding is not supported"
+msgstr "HDR دون تحويل: ترميز ألوانه غير مدعوم"
 
 msgctxt "studio.3c3f6b3e010b"
 msgid "All overlays"
@@ -32585,9 +32805,85 @@ msgctxt "studio.81d5dd6dd2de"
 msgid "No media is missing."
 msgstr "لا توجد وسائط مفقودة."
 
-msgctxt "studio.0956a96e9825"
-msgid "Use width x height and an exact rate, e.g. 1080x1920@60000/1001."
-msgstr "استخدم العرض x الارتفاع ومعدلًا دقيقًا، مثل 1080x1920@60000/1001."
+msgctxt "studio.b3eb37acb66b"
+msgid "Quit"
+msgstr "إنهاء"
+
+msgctxt "studio.4a12fdf4d96b"
+msgid "The show did not start"
+msgstr "لم يبدأ العرض"
+
+msgctxt "studio.e7b77e80c2df"
+msgid "freemixd was ready, but ended before a window could open."
+msgstr "كان freemixd جاهزًا، لكنه انتهى قبل أن تُفتح أي نافذة."
+
+msgctxt "studio.c164d63581ba"
+msgid "freemixd could not be started."
+msgstr "تعذّر بدء freemixd."
+
+msgctxt "studio.11ddcb4c4c3a"
+msgid "freemixd could not be started: {path} is missing."
+msgstr "تعذّر بدء freemixd: الملف {path} غير موجود."
+
+msgctxt "studio.e81150f26d27"
+msgid "freemixd could not be started: this user may not run {path}."
+msgstr "تعذّر بدء freemixd: لا يحق لهذا المستخدم تشغيل {path}."
+
+msgctxt "studio.e0c25a5fbcb2"
+msgid "freemixd could not be started: the system refused {path} with error {code}."
+msgstr "تعذّر بدء freemixd: رفض النظام تشغيل {path} بالخطأ {code}."
+
+msgctxt "studio.04a0ef74b70d"
+msgid "Studio could not start the show: {message}"
+msgstr "تعذّر على Studio بدء العرض: {message}"
+
+msgctxt "studio.47a814c653f3"
+msgid "freemixd ended with exit code {code}."
+msgstr "انتهى freemixd برمز الخروج {code}."
+
+msgctxt "studio.4410f1380786"
+msgid "freemixd was ended by signal {number}."
+msgstr "أنهت إشارة النظام {number} برنامج freemixd."
+
+msgctxt "studio.85f38ef9437d"
+msgid "freemixd ended, and nothing says how."
+msgstr "انتهى freemixd، ولا شيء يبيّن كيف."
+
+msgctxt "studio.c58ebdaeaad1"
+msgid "freemixd was not ready after {seconds} seconds and was ended."
+msgstr "لم يصبح freemixd جاهزًا بعد {seconds} ثوانٍ، فأُنهي."
+
+msgctxt "studio.25788296ef0d"
+msgid "freemixd was not ready after {seconds} seconds and has not ended yet."
+msgstr "لم يصبح freemixd جاهزًا بعد {seconds} ثوانٍ، ولم ينتهِ بعد."
+
+msgctxt "studio.43a34fcfc98f"
+msgid "The last freemixd has not ended, so no other was started."
+msgstr "لم ينتهِ freemixd السابق، لذلك لم يبدأ غيره."
+
+msgctxt "studio.c158e178a289"
+msgid "The running freemixd ended while Studio joined it, but its project is still held, so no other was started."
+msgstr "انتهى freemixd العامل أثناء اتصال Studio به، لكن مشروعه ما زال محجوزًا، لذلك لم يبدأ غيره."
+
+msgctxt "studio.1a6cfccf7596"
+msgid "Studio joined the running freemixd, but its control address does not answer. The show was left running."
+msgstr "اتصل Studio ببرنامج freemixd العامل، لكن عنوان التحكم فيه لا يستجيب. تُرك العرض مستمرًا."
+
+msgctxt "studio.65c18944d626"
+msgid "The launch was cancelled."
+msgstr "أُلغي البدء."
+
+msgctxt "studio.d66b82bd9273"
+msgid "Studio lost sight of freemixd."
+msgstr "فقد Studio متابعة freemixd."
+
+msgctxt "studio.8f341105d573"
+msgid "The last that it wrote:"
+msgstr "آخر ما كتبه:"
+
+msgctxt "studio.76df4a08fe56"
+msgid "Use width x height and an exact rate from 12 to 240 frames per second, e.g. 1080x1920@60000/1001."
+msgstr "استخدم العرض x الارتفاع ومعدلًا دقيقًا من 12 إلى 240 إطارًا في الثانية، مثل 1080x1920@60000/1001."
 
 msgctxt "studio.5570b2c6184b"
 msgid "The file panel gave no usable path."
@@ -32649,9 +32945,9 @@ msgctxt "studio.845daad003ab"
 msgid "Canvas and rate for a new show"
 msgstr "لوحة الرسم ومعدل الإطارات للعرض الجديد"
 
-msgctxt "studio.d446d2f5f3cf"
-msgid "Leave blank for 1920x1080@30/1 or enter a size and exact frame rate. Templates keep their settings."
-msgstr "اتركه فارغًا لاستخدام 1920x1080@30/1 أو أدخل الأبعاد ومعدل الإطارات الدقيق. تحتفظ القوالب بإعداداتها."
+msgctxt "studio.418481c1c232"
+msgid "Leave blank for 1920x1080@30/1 or enter a size and an exact rate from 12 to 240 frames per second. Templates keep their settings."
+msgstr "اتركه فارغًا لاستخدام 1920x1080@30/1 أو أدخل الأبعاد ومعدلًا دقيقًا من 12 إلى 240 إطارًا في الثانية. تحتفظ القوالب بإعداداتها."
 
 msgctxt "studio.167792a4f045"
 msgid "Projects opened before, newest first."
@@ -35121,6 +35417,22 @@ msgctxt "studio.404027f10e4e"
 msgid "New zip file for the support bundle."
 msgstr "ملف zip جديد لحزمة الدعم."
 
+msgctxt "studio.0122367632f6"
+msgid "It cannot start. Reading: {why}."
+msgstr "لا يمكن أن يبدأ. القراءة: {why}."
+
+msgctxt "studio.1f6829a01db4"
+msgid "unavailable: this machine does not offer it"
+msgstr "غير متاحة: هذا الجهاز لا يوفرها"
+
+msgctxt "studio.12a0659fe5f7"
+msgid "unavailable: the system's answer cannot be read"
+msgstr "غير متاحة: تتعذر قراءة إجابة النظام"
+
+msgctxt "studio.a0c089081c5c"
+msgid "unavailable: FreeMix cannot measure this"
+msgstr "غير متاحة: لا يستطيع FreeMix قياسها"
+
 msgctxt "studio.5b7c6822527b"
 msgid "Starts at, ends at ({unit}), after seconds. This alert is {value}."
 msgstr "قيمة البدء وقيمة الانتهاء ({unit}) ومهلة الانتظار بالثواني. هذا التنبيه {value}."
@@ -36388,3 +36700,103 @@ msgstr "X %"
 msgctxt "studio.bd78df28ec7e"
 msgid "Y %"
 msgstr "Y %"
+
+msgctxt "studio.0a83786a657e"
+msgid "Own length"
+msgstr "مدة خاصة"
+
+msgctxt "studio.28f9e001596c"
+msgid "Output {n} fades in {frames} frames of its own. {why}."
+msgstr "يتلاشى المخرج {n} خلال مدته الخاصة: {frames} إطار. {why}."
+
+msgctxt "studio.4b3be9a4efe0"
+msgid "This Fade to Black setting is unchanged."
+msgstr "لم يتغير إعداد التلاشي إلى الأسود هذا."
+
+msgctxt "studio.59cb406b58c6"
+msgid "Output {n} fades in the length of each fade. {why}."
+msgstr "يتلاشى المخرج {n} خلال مدة كل تلاشٍ. {why}."
+
+msgctxt "studio.59ea571eb796"
+msgid "Ease curve"
+msgstr "منحنى متدرّج"
+
+msgctxt "studio.6605f2ac840e"
+msgid "A running fade keeps its length and curve."
+msgstr "يحتفظ التلاشي الجاري بمدته ومنحناه."
+
+msgctxt "studio.6797e33d40f6"
+msgid "Length of each fade"
+msgstr "مدة كل تلاشٍ"
+
+msgctxt "studio.6960d3bafd2e"
+msgid "Fade to Black frames"
+msgstr "إطارات التلاشي إلى الأسود"
+
+msgctxt "studio.72d3a1922858"
+msgid "Applies the chosen change at once. A running fade keeps its length and curve."
+msgstr "يطبّق التغيير المختار فورًا. يحتفظ التلاشي الجاري بمدته ومنحناه."
+
+msgctxt "studio.9a8b26ab5288"
+msgid "Set Fade to Black"
+msgstr "ضبط التلاشي إلى الأسود"
+
+msgctxt "studio.d2ac416a1e39"
+msgid "Linear curve"
+msgstr "منحنى خطي"
+
+msgctxt "studio.d340e1a53489"
+msgid "Smooth curve"
+msgstr "منحنى ناعم"
+
+msgctxt "studio.d9287c9fc2d4"
+msgid "Left out"
+msgstr "مستثنى"
+
+msgctxt "studio.de16907ec727"
+msgid "Fade to Black output"
+msgstr "مخرج التلاشي إلى الأسود"
+
+msgctxt "studio.e2f27f47e07d"
+msgid "Fade to Black change"
+msgstr "تغيير التلاشي إلى الأسود"
+
+msgctxt "studio.eabfd6499f5c"
+msgid "Fades with Program"
+msgstr "يتلاشى مع البرنامج"
+
+msgctxt "studio.ef0bb3591a1e"
+msgid "1 to 3600, for Own length."
+msgstr "من 1 إلى 3600، للمدة الخاصة."
+
+msgctxt "studio.b71f63dc1110.021707"
+msgid "Fade to Black"
+msgstr "التلاشي إلى الأسود"
+
+msgctxt "studio.db527038aad2"
+msgid "The output to set, picture and sound."
+msgstr "المخرج المراد ضبطه، صورةً وصوتًا."
+
+msgctxt "studio.a0f5a20da620"
+msgid "The output to set, picture and sound. The line below tells its state."
+msgstr "المخرج المراد ضبطه، صورةً وصوتًا. يوضّح السطر أدناه حالته."
+
+msgctxt "studio.2b2d89573fe5"
+msgid "An output left out keeps its picture and its sound. A curve is for all outputs."
+msgstr "المخرج المستثنى يحتفظ بصورته وصوته. المنحنى لكل المخارج."
+
+msgctxt "studio.7923ccda335b"
+msgid "Output {n} is left out, picture and sound. {why}."
+msgstr "المخرج {n} مستثنى، صورةً وصوتًا. {why}."
+
+msgctxt "studio.74b95ae3d052"
+msgid "Sound only: no Program picture. {why}"
+msgstr "الصوت فقط: لا يعرض البرنامج. {why}"
+
+msgctxt "studio.fd3e27c47f8f"
+msgid "Sound only: picture on mix {n}. {why}"
+msgstr "الصوت فقط: الصورة على المزيج {n}. {why}"
+
+msgctxt "studio.3ad297a427a7"
+msgid "Sound and Program cells. {why}"
+msgstr "الصوت وخلايا البرنامج. {why}"

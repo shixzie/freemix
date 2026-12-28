@@ -92,6 +92,51 @@ matrix and a known range. FFmpeg expands the input to full-range RGBA.
 The playlist tests cover limited-range linear and full-range sRGB bars
 in FFV1/Matroska and H.264/MP4.
 
+A video file may not say which matrix its color was coded with. FreeMix then
+uses the one of its size, as other players do: BT.709 from 720 lines or 1280
+columns up, BT.601 below. A file marked as PQ, HLG or BT.2020 gets BT.2020. A
+matrix that the file names is always used. Some HD files without a mark were
+coded with BT.601, for example by `ffmpeg` from pictures or a screen, and look
+wrong in every player that follows this rule. To mark such an H.264 file
+without encoding it again:
+`ffmpeg -i in.mp4 -map 0 -c copy -bsf:v h264_metadata=matrix_coefficients=6 out.mp4`.
+
+Network streams follow the same rule. FreeMix learns what a stream is from the
+connection that plays it, so this takes no second connection. It needs FFmpeg
+7.0 or newer, which can read its filters after it has opened the stream.
+Versions 7.1.5 and 9.1 were tried. An older FFmpeg shows HD streams that name
+no matrix in the colors of BT.601; `freemix-cli doctor` says so. The same is
+true, with any FFmpeg, of senders that publish to FreeMix's own RTMP and SRT
+listeners. Have such a sender name its matrix.
+
+An ordinary show works in 8-bit BT.709. A clip or stream that is marked as
+PQ or HLG is converted for it, with the curves that a linear show uses, so it
+looks the same in both. White of 203 cd/m2 becomes 211 of 255 from PQ and 241
+from HLG. Light above 1000 cd/m2 is lost in PQ. Before, HDR was shown without
+conversion, flat and pale; a show that had been corrected by hand for that is
+now too bright and too colorful, and needs its correction taken out. SDR is
+not touched.
+
+FFmpeg converts with a table of 64 steps for each of red, green and blue. The
+first input of each kind of HDR has it made, which takes one to two seconds of
+processor time in a process beside the show; the input appears that much
+later. The table is a file of 1.5 MB in a private folder under `TMPDIR`, which
+goes when the daemon ends. Saturated PQ colors are up to 5 codes of 255 off
+the exact curve, HLG up to 1.
+
+Studio, the web pages and `freemix-cli remote ... input list` say `HDR,
+converted` beside such an input, or why it is not converted:
+
+| `hdr_reason` | What to do |
+|---|---|
+| `filter_missing` | Install a full FFmpeg. It needs the filters `nullsrc`, `geq`, `movie` and `haldclut` |
+| `table_failed` | Make room in the folder for temporary files. FreeMix tries again with the next input that needs it, or when this one is reopened |
+| `coding_unsupported` | Convert the file first. ICtCp and BT.2020 with constant luminance are not converted |
+
+These are shown as before and named nowhere: still pictures, BT.2020 without
+an HDR curve, Dolby Vision files that carry no PQ or HLG mark (profile 5), and
+HDR streams on an FFmpeg older than 7.0.
+
 Color is read where the file places it. FreeMix takes the chroma location from
 ffprobe: left for most H.264, HEVC and MPEG-2, center for Motion JPEG, top
 left for many HDR masters. A file that names none is read as left-sited, or as
@@ -198,7 +243,11 @@ a directory or extension. The reply confirms the queue accepted the request.
 Check the daemon's folder for the saved PNG: a collision adds a number,
 and a disk error can prevent the write. `--stills-dir` grants no vMix file
 access. A station already using `--vmix-files` saves stills in that folder;
-choose one of the two options.
+choose one of the two options. Each start of the daemon writes 10,000 stills
+and 32 GiB there at most, files for vMix clients have the same limits of their
+own, and nothing is written while the disk has less than 512 MiB free. The
+request is then refused with the reason. How full the disk is comes from the
+last request, so the first one after room was made can still be refused.
 
 If an ISO camera encoder falls behind or exits during a take, the recorder
 tries to continue that camera in a numbered file. It skips up to seven

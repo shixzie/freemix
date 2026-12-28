@@ -136,6 +136,28 @@ reach a device or a window is refused. Two rules follow in `freemixd`:
 - Most other workers start from one `fork` (`workers.blood`). More forks in the function
   that runs the show stop the build.
 
+### 2.6 Linux on x86-64 and on arm64
+
+The code calls the kernel with numbers. Those below differ between the two processors; the
+choice is made while the program runs, by the processor that it runs on.
+
+| What | x86-64 | arm64 | Where the tree chooses |
+|---|---|---|---|
+| `O_NOFOLLOW` | `0x20000` | `0x8000` | `std.os.o_nofollow()`: `linux_node_open` in `pkgs/devices` (cameras, GPIO chips), `pin_selected` in `apps/freemix-fx-host` |
+| `O_DIRECTORY` | `0x10000` | `0x4000` | `std.os.o_directory()`: `apps/freemix-confine-probe` |
+| `O_DIRECT` | `0x4000` | `0x10000` | Not used |
+| Numbers of system calls | `openat` 257 | `openat` 56 | Pairs, x86-64 first, chosen by `std.os.host_cpu()`: `pkgs/confine`, `pkgs/devices/pipewire_sys.blood`, `apps/freemix-confine-probe` |
+| Processor word of a seccomp filter | `0xc000003e` | `0xc00000b7` | `pkgs/confine/calls.blood` |
+| `struct stat` | 144 bytes, mode at 24 | 128 bytes, mode at 16 | Nowhere: by hand only the size is read, at 48 on both (`pkgs/picture_ring`, `pkgs/devices/pipewire_sys.blood`) |
+| `struct epoll_event` | 12 bytes | 16 bytes | Not used by hand |
+| Memory page | 4 KiB | 4, 16 or 64 KiB | Nowhere: `freemix-browser` weighs pages in KiB, from `/proc/ID/status` |
+| Structures of FFmpeg | read | not checked | `pkgs/av/ffi.blood` refuses the direct encoder on Linux arm64 |
+
+The `ioctl` requests of V4L2, GPIO, raw MIDI and hidraw, the structures that go with them,
+`struct statvfs`, the limits, the signals and the seals are the same on both. The values come from
+the headers `asm/fcntl.h`, `asm/unistd.h`, `linux/audit.h` and `bits/struct_stat.h` of both processors.
+Linux packages are built for x86-64 only; Linux arm64 is still untested as a release target.
+
 ---
 
 ## 3. Programs and processes
@@ -167,7 +189,9 @@ decode and encode, LibreOffice and a PDF tool to draw slides, `freemix-browser` 
 Chromium for pages, and the hosts and adapters above. Each gets a fixed environment without
 access tokens, and all run under the account of the daemon. FFmpeg has no sandbox. Section 6
 of the [security review](../blood/SECURITY_REVIEW.md) says what each program may reach.
-`freemix.confine` has Landlock profiles for Linux, but only a probe uses it.
+`freemix.confine` takes rights away from a process on Linux, with Landlock and a filter of system
+calls. The effects host, the scripts of Code Mode and, where the system forbids namespaces, the
+slide converters run behind it.
 
 Native plugins are trusted code. The process around them protects the show from a crash and
 not from a hostile plugin.
@@ -249,7 +273,7 @@ Four exceptions are named in that file. The gateway may use `ui` and `webui`,
 use the code of Studio.
 
 No program uses `capabilities`, `daemon_journal`, `frame`, `gpu`, `graph`, `host` or
-`scheduler`. Only probes use `confine`, `sound_port` and `vulkan`. `integration` holds
+`scheduler`. Only probes use `sound_port` and `vulkan`. `integration` holds
 tests. Having such a package is no evidence for a feature.
 
 Rules that hold the control part together:
@@ -311,10 +335,11 @@ drawn (section 2.5), mixes the sound and hands both to the outputs. One tick may
 64 script actions and 32 automation actions.
 
 Slow work has workers of its own: images, titles, LUTs, grade previews, imports, replay
-files, and the files of recordings. For recordings the show thread cuts FFmpeg's output
-into whole fragments and hands them to four disk workers (`record_desk.blood`). A disk that
-falls more than 10 seconds or 128 MiB behind loses whole fragments, and the manifest says
-so.
+files, and the files of recordings. For recordings one worker reads the pipes of all their
+encoders (`record_pipe.blood`), cuts FFmpeg's output into whole fragments and hands them to
+four disk workers (`record_desk.blood`). The show thread only asks how far they are. A disk
+that falls more than 10 seconds or 128 MiB behind (up to 512 MiB for the codecs of a `.mov`)
+loses whole fragments, and the manifest says so.
 
 One journal worker handles normal appends and checkpoints. The show can keep
 rendering the last committed state while a draft awaits its receipt. A writer
@@ -400,8 +425,8 @@ direction has since been corrected.
   [slow-disk runs](../blood/TEST-RUNS.md#live-behavior) had no late or skipped
   frames. Confirm control latency and the fallback after a writer exits on a
   production system. See OR-003 and RC-012 in the [coverage matrix](../blood/coverage.md).
-- Every local command that opens a project takes 17.5 ms where it took 3.4 ms, with four
-  inputs. `status` on an unchanged project is fast again.
+- A local command that opens a project for the first time, or after someone else has changed it,
+  starts a child that reads it first. That takes several times as long as the reading itself.
 - The smallest show falls behind when other work loads the machine.
 
 ### 7.2 Security
