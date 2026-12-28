@@ -420,13 +420,18 @@ test "source sync drift: long posts at 60 dry the queue out a few times and neve
     }
 }
 
-test "source sync drift: posts of 60 ms find their room at every show rate, 25 ms at most" {
-    // The contract of the talk path: ms held for them, with clocks up to 500
-    // ppm apart and with equal ones. CERTIFICATION.md 5.3 has the table.
-    for (show, apart, equal) in [
+/// The contract of the talk path: at each show rate the ms held for posts of
+/// 2880 frames, with clocks up to 500 ppm apart and with equal ones.
+/// CERTIFICATION.md 5.3 has the table.
+priv fn post_bounds() -> Vec<((u64, u64), u64, u64)> {
+    [
         ((800u64, 1u64), 17u64, 17u64), ((4_004, 5), 17, 17), ((960, 1), 23, 11), ((1_600, 1), 20, 17),
         ((8_008, 5), 20, 17), ((1_920, 1), 25, 11), ((2_000, 1), 22, 12),
-    ] {
+    ]
+}
+
+test "source sync drift: posts of 60 ms find their room at every show rate, 25 ms at most" {
+    for (show, apart, equal) in post_bounds() {
         let d = talk_setup(2_880, show)
         for ppm in [-500i64, -200, 0, 500] {
             let s = SourceSyncState.new(d.config, 1)?
@@ -435,6 +440,36 @@ test "source sync drift: posts of 60 ms find their room at every show rate, 25 m
             assert hour.first.0 <= 8 && hour.held <= most * 48
             assert hour.second.0 == 0 && hour.second.1 == 0
         }
+    }
+}
+
+test "source sync drift: posts of 60 ms hold no more from the places that need the most" {
+    for (show, apart, equal) in post_bounds() {
+        let d = talk_setup(2_880, show)
+        for place in [1_440u64, 2_100] {
+            for ppm in [-500i64, 0] {
+                let s = SourceSyncState.new(d.config, 1)?
+                let hour = post_hour(mut s, d, place, ppm)
+                let most = if ppm == 0 { equal } else { apart }
+                assert hour.first.0 <= 8 && hour.held <= most * 48
+                assert hour.second.0 == 0 && hour.second.1 == 0
+            }
+        }
+    }
+}
+
+test "source sync drift: a queue that wants more than a quarter block stops there" {
+    // Without the bound the first would climb to 561 frames, the second to 1120.
+    let talk = talk_setup(1_920, (960, 1))
+    let omt = drift_setup("omt 3840 in 25", 48_000, (3_840, 1), (1_920, 1), (3_840, 13_440), true, (0.0, 0, 0))
+    for d in [talk, omt] {
+        let s = SourceSyncState.new(d.config, 1)?
+        let hour = post_hour(mut s, d, d.push / 4, -500)
+        // Two frames more than half a block it asks for from the start; one a
+        // minute goes back and is learned again.
+        assert hour.held == d.push / 4 + 2 && s.room.extra + 2 >= d.push / 4
+        // It pays with pulls that are read slower, and none breaks off.
+        assert hour.second.0 == 0 && hour.second.1 > 0 && hour.second.1 <= 60
     }
 }
 
