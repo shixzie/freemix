@@ -1,0 +1,319 @@
+namespace freemixd_main
+
+// What the lighting worker reads. A packet counts only if a grant names its address. Strangers are sorted out by address
+// before anything is parsed, so that they cost little of the time that the desks have.
+
+/// One turn reads no longer than this, plus one round of one socket.
+priv const LIGHTING_READ_NS: u64 = 2_000_000
+/// One socket reads so many datagrams before the next one has its turn.
+priv const LIGHTING_ROUND: u64 = 8
+/// What may wait in the system while the worker stands still. The system may give less.
+priv const LIGHTING_ROOM_BYTES: i32 = 1_048_576
+priv const LIGHTING_TALLY_MS: u64 = 10_000
+priv const LIGHTING_SAY_MS: u64 = 1_000
+/// Fewer in ten seconds are the ordinary noise of a network.
+priv const LIGHTING_STRANGERS: u64 = 1_000
+priv const LIGHTING_UNUSABLE: u64 = 10
+/// Turns of the two thousand in ten seconds. A few are a busy machine, and nothing is lost by them.
+priv const LIGHTING_CUT: u64 = 100
+/// Art-Net 4 asks for a random delay of up to one second. It is also the least time between two answers to a desk.
+priv const LIGHTING_ANSWER_MS: u64 = 1_000
+
+priv struct LightingShown {
+    live: Option<u64> = .None
+    rival: Option<u64> = .None
+    at_ms: Option<u64> = .None
+}
+
+/// Since the last line about it.
+priv struct LightingCount {
+    since_ms: Option<u64> = .None
+    strangers: u64 = 0
+    /// From a granted desk, and no packet of the protocol that can be used.
+    unusable: u64 = 0
+    /// How many turns ended before everything was read.
+    cut: u64 = 0
+}
+
+/// A desk that has asked who is there.
+priv struct LightingCaller {
+    ip: std.sys.Ipv4Addr
+    poll: freemix.network.ArtPoll
+    due_ms: Option<u64>
+    told_ms: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct LightingIntake {
+    socket: i32
+    port: u64
+    /// The one universe that a group feeds.
+    desk: Option<u64> = .None
+    polls: bool = false
+}
+
+/// Best effort: a smaller queue is only full sooner.
+priv fn lighting_room(raw: i32) needs { std.sys.Net, std.os.Libc } {
+    let fd = std.os.from_raw(raw)
+    let _ = try std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, LIGHTING_ROOM_BYTES)
+    let _ = std.os.into_raw(move fd)
+}
+
+/// A socket that hears one group, on the interface of `home` only.
+priv fn lighting_join(group: std.sys.SocketAddr, home: std.sys.SocketAddr) -> Option<i32> needs { std.sys.Net, std.os.Libc } {
+    let .V4 { ip: to, .. } = group else { return .None }
+    let .V4 { ip: from, .. } = home else { return .None }
+    let opened = try surface_socket(group, false)
+    let .Ok(raw) = opened else { return .None }
+    let fd = std.os.from_raw(raw)
+    let ok = true
+    if std.os.target() is .Linux {
+        // IP_MULTICAST_ALL of IPPROTO_IP. When on, as it is by default, Linux also delivers what comes through another
+        // interface on which some program has joined the same group.
+        ok = (try std.os.set_option(fd, 0, 49, 0)).is_ok()
+    }
+    if ok { ok = (try std.sys.Net.join_multicast_v4(fd, to, from)).is_ok() }
+    if !ok {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    .Some(std.os.into_raw(move fd))
+}
+
+priv fn lighting_intakes(ports: [LightingPort]) -> Vec<LightingIntake> {
+    let out: Vec<LightingIntake> = []
+    for i in 0..ports.len() {
+        if ports[i].desks.is_empty() { continue }
+        if ports[i].socket is .Some(socket) { out.push(LightingIntake { socket, port: i }) }
+        for n in 0..ports[i].desks.len() {
+            if ports[i].desks[n].group_socket is .Some(socket) { out.push(LightingIntake { socket, port: i, desk: .Some(n) }) }
+        }
+        if ports[i].poll_socket is .Some(socket) { out.push(LightingIntake { socket, port: i, polls: true }) }
+    }
+    move out
+}
+
+/// The rank of the desk with this address in a row of the grant, or none for a stranger.
+priv fn lighting_rank(peer: std.sys.SocketAddr, desk: LightingDesk, from: std.sys.SocketAddr) -> Option<u64> {
+    if desk.peers.is_empty() {
+        if from == peer { return .Some(0) }
+        return .None
+    }
+    let .V4 { ip, .. } = from else { return .None }
+    for i in 0..desk.peers.len() { if desk.peers[i] == ip { return .Some(i) } }
+    .None
+}
+
+priv fn lighting_stranger(port: LightingPort, from: std.sys.SocketAddr, group: Option<u64>) -> bool {
+    for i in 0..port.desks.len() {
+        if (group.is_none() || group == .Some(i)) && lighting_rank(port.peer, port.desks[i], from).is_some() { return false }
+    }
+    true
+}
+
+/// `group` is the universe whose group it came by. It feeds no other, whatever the packet says.
+priv fn lighting_datagram(mut port: LightingPort, from: std.sys.SocketAddr, bytes: [u8], now_ms: u64, group: Option<u64> = .None) -> bool {
+    if lighting_stranger(port, from, group) {
+        port.count.strangers += 1
+        return false
+    }
+    if group.is_none() && lighting_asked(mut port, from, bytes, now_ms) { return false }
+    let parsed = if bytes.len >= LIGHTING_BUFFER { Option<freemix.network.LightingPacket>.None } else { (try port.protocol.parse(bytes)).ok() }
+    let .Some(packet) = parsed else {
+        if !port.protocol.is_other(bytes) { port.count.unusable += 1 }
+        return false
+    }
+    if packet is .Sacn(p) {
+        if p.cid == port.cid || !p.cid.any({ b => b != 0 }) { return false }
+    }
+    for i in 0..port.desks.len() {
+        if port.desks[i].receiver.universe != packet.universe() { continue }
+        if group is .Some(only) && only != i { return false }
+        let .Some(rank) = lighting_rank(port.peer, port.desks[i], from) else { return false }
+        return port.desks[i].receiver.offer(packet, now_ms, rank)
+    }
+    false
+}
+
+/// A poll of a desk that `polls` and `peers` name. The answer waits for `lighting_answer`.
+priv fn lighting_asked(mut port: LightingPort, from: std.sys.SocketAddr, bytes: [u8], now_ms: u64) -> bool {
+    if port.polls.is_none() { return false }
+    let .V4 { ip, .. } = from else { return false }
+    if !(port.desks.any({ desk => desk.peers.contains(ip) })) { return false }
+    let read = (try freemix.network.ArtPoll.parse(bytes)).ok()
+    let .Some(poll) = read else { return false }
+    let delay = (port.seed % LIGHTING_ANSWER_MS + port.answered * 389) % LIGHTING_ANSWER_MS
+    for caller in mut port.callers {
+        if caller.ip != ip { continue }
+        if caller.due_ms.is_some() {
+            // Still to be answered: one answer for all, and for everything if one asks for everything.
+            if !poll.targeted { caller.poll = poll }
+            return true
+        }
+        let due = now_ms.saturating_add(delay)
+        if caller.told_ms is .Some(told) { due = std.num.max(due, told.saturating_add(LIGHTING_ANSWER_MS)) }
+        caller.poll = poll
+        caller.due_ms = .Some(due)
+        return true
+    }
+    port.callers.push(LightingCaller { ip, poll, due_ms: .Some(now_ms.saturating_add(delay)) })
+    true
+}
+
+/// The universes that name this desk, one packet each, to its granted address and the port of the protocol. The port
+/// that the poll came from is never used.
+priv fn lighting_replies(port: LightingPort, caller: LightingCaller) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let .V4 { ip: home, .. } = port.bind else { return [] }
+    let index: u8 = 0
+    for desk in port.desks {
+        if !desk.peers.contains(caller.ip) { continue }
+        index += 1
+        if !caller.poll.asks_for(desk.receiver.universe) { continue }
+        let reply = freemix.network.ArtPollReply { address: home.bits(), universe: desk.receiver.universe, index,
+            live: desk.receiver.live().is_some(), sent: port.answered + out.len() }
+        let bytes = (try reply.encode()).ok()
+        if bytes is .Some(one) { out.push(one.clone()) }
+    }
+    move out
+}
+
+priv fn lighting_answer(mut port: LightingPort, now_ms: u64) needs { std.sys.Net } {
+    let .Some(raw) = port.socket else { return }
+    for i in 0..port.callers.len() {
+        let .Some(due) = port.callers[i].due_ms else { continue }
+        if now_ms < due { continue }
+        port.callers[i].due_ms = .None
+        port.callers[i].told_ms = .Some(now_ms)
+        let to = std.sys.SocketAddr.V4 { ip: port.callers[i].ip, port: port.bind.port() }
+        let replies = lighting_replies(port, port.callers[i])
+        let fd = std.os.from_raw(raw)
+        for bytes in replies {
+            let _ = try std.sys.Net.send_to(fd, to, bytes.view_of())
+            port.answered += 1
+        }
+        let _ = std.os.into_raw(move fd)
+    }
+}
+
+/// Reads at most one round. True when more may be waiting.
+priv fn lighting_round(mut port: LightingPort, intake: LightingIntake, now_ms: u64) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(intake.socket)
+    let read: u64 = 0
+    for _ in 0..LIGHTING_ROUND {
+        let buffer = std.bytes.Bytes.with_capacity(LIGHTING_BUFFER)
+        match (try std.sys.Net.recv_from(fd, mut buffer, LIGHTING_BUFFER)) {
+            .Ok(from) => {
+                if !intake.polls {
+                    let _ = lighting_datagram(mut port, from.addr, buffer.view_of(), now_ms, intake.desk)
+                } else if !lighting_asked(mut port, from.addr, buffer.view_of(), now_ms) { port.count.strangers += 1 }
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock { break }
+                // Too long for the buffer, from whomever. It is gone, and the next one may be good.
+                port.count.strangers += 1
+            }
+        }
+        read += 1
+    }
+    let _ = std.os.into_raw(move fd)
+    read == LIGHTING_ROUND
+}
+
+/// All sockets take turns until nothing waits or the time is over. `first` moves on from turn to turn, so that a socket
+/// that never runs dry cannot keep the same others from their round.
+priv fn lighting_drain(mut ports: Vec<LightingPort>, intakes: [LightingIntake], first: u64, now_ms: u64) needs { std.sys.Net, std.sys.Clock } {
+    let until = std.sys.Clock.now().saturating_add(LIGHTING_READ_NS)
+    let open = Vec.filled(intakes.len(), true)
+    let left = intakes.len()
+    let at = first
+    while left > 0 {
+        let i = at % intakes.len()
+        at += 1
+        if !open[i] { continue }
+        if !lighting_round(mut ports[intakes[i].port], intakes[i], now_ms) {
+            open[i] = false
+            left -= 1
+        }
+        if left > 0 && std.sys.Clock.now() >= until {
+            for n in 0..intakes.len() { if open[n] { ports[intakes[n].port].count.cut += 1 } }
+            return
+        }
+    }
+}
+
+priv fn lighting_desk_name(desk: LightingDesk, peer: std.sys.SocketAddr, rank: u64) -> str {
+    if rank < desk.peers.len() { return desk.peers[rank].text() }
+    peer.text()
+}
+
+/// Tells who is live and who takes over, at most one change a second for each universe.
+priv fn lighting_watch(mut desk: LightingDesk, peer: std.sys.SocketAddr, now_ms: u64) needs { std.sys.Stdio } {
+    let live = desk.receiver.live()
+    let rival = desk.receiver.rival()
+    if live is .Some(now) {
+        if desk.last is .Some(before) && before != now { desk.takeovers += 1 }
+        desk.last = live
+    }
+    if live == desk.shown.live && rival == desk.shown.rival { return }
+    if desk.shown.at_ms is .Some(at) && now_ms.saturating_sub(at) < LIGHTING_SAY_MS { return }
+    let start = "freemixd: lighting universe ${desk.receiver.universe}:"
+    let why = match desk.receiver.handover() {
+        .First => "the other one had left",
+        .Ended => "stream ended",
+        .Silent => "silent for 2.5 s",
+        .Outranked { priority, over } => "priority ${priority} over ${over}",
+        .Rank => "named first",
+    }
+    if live != desk.shown.live {
+        if live is .Some(now) {
+            let name = lighting_desk_name(desk, peer, now)
+            if desk.shown.live is .Some(before) {
+                std.sys.Stdio.eprintln("${start} ${name} takes over from ${lighting_desk_name(desk, peer, before)} (${why})")
+            } else { std.sys.Stdio.eprintln("${start} ${name} is live") }
+        } else { std.sys.Stdio.eprintln("${start} no desk (${why})") }
+    }
+    if live is .Some(now) && rival is .Some(other) {
+        std.sys.Stdio.eprintln("${start} ${lighting_desk_name(desk, peer, now)} and ${lighting_desk_name(desk, peer, other)} send at the same priority, the one named first counts")
+    }
+    desk.shown = LightingShown { live, rival, at_ms: .Some(now_ms) }
+}
+
+/// Tells of packets that were thrown away, at most once in ten seconds for each port.
+priv fn lighting_tally(mut port: LightingPort, now_ms: u64) needs { std.sys.Stdio } {
+    let .Some(since) = port.count.since_ms else {
+        port.count.since_ms = .Some(now_ms)
+        return
+    }
+    if now_ms.saturating_sub(since) < LIGHTING_TALLY_MS { return }
+    let start = "freemixd: lighting port ${port.bind.text()}:"
+    if port.count.strangers >= LIGHTING_STRANGERS {
+        std.sys.Stdio.eprintln("${start} ${port.count.strangers} packets from ungranted senders in 10 s")
+    }
+    if port.count.cut >= LIGHTING_CUT {
+        std.sys.Stdio.eprintln("${start} more packets than can be read, ${port.count.cut} times in 10 s, so a desk's packets may be lost")
+    }
+    if port.count.unusable >= LIGHTING_UNUSABLE {
+        std.sys.Stdio.eprintln("${start} ${port.count.unusable} packets of granted desks in 10 s cannot be used (damaged, preview data or an unknown start code)")
+    }
+    port.refused += port.count.strangers
+    port.cuts += port.count.cut
+    port.count = LightingCount { since_ms: .Some(now_ms) }
+}
+
+/// For `stats`. By number: desks by their place in the file, because `stats` names nothing of the network.
+priv fn lighting_rows(ports: [LightingPort]) -> Vec<freemix.protocol.StatisticsRow> {
+    let out: Vec<freemix.protocol.StatisticsRow> = []
+    for i in 0..ports.len() {
+        if ports[i].desks.is_empty() { continue }
+        for desk in ports[i].desks {
+            let place = "${i + 1}.${desk.receiver.universe}"
+            let live: u64 = if desk.receiver.live() is .Some(rank) { rank + 1 } else { 0 }
+            out.push(stat_row("lighting.live_desk", "count", .Value(live), place))
+            out.push(stat_row("lighting.takeovers", "count", .Value(desk.takeovers), place))
+        }
+        out.push(stat_row("lighting.packets_refused", "count", .Value(ports[i].refused + ports[i].count.strangers), "${i + 1}"))
+        out.push(stat_row("lighting.reads_cut", "count", .Value(ports[i].cuts + ports[i].count.cut), "${i + 1}"))
+    }
+    move out
+}

@@ -156,6 +156,9 @@ pub shareable service LightingQueue default LightingQueue.Off {
     /// Nobody stands behind these orders any more. One that the show already took cannot be called back.
     fn withdraw(device: u64)
     fn troubles() -> Vec<str>
+    /// What the worker tells `stats`, whole each time.
+    fn report(move rows: Vec<freemix.protocol.StatisticsRow>)
+    fn rows() -> Vec<freemix.protocol.StatisticsRow>
     fn take() -> Option<LightingImage>
     fn closed() -> bool
     fn close()
@@ -174,6 +177,8 @@ pub layer LightingQueue.Off: LightingQueue {
     fn offer(move _orders: Vec<freemix.automation.SurfaceOrder>, now_ms: u64) {}
     fn withdraw(device: u64) {}
     fn troubles() -> Vec<str> { [] }
+    fn report(move _rows: Vec<freemix.protocol.StatisticsRow>) {}
+    fn rows() -> Vec<freemix.protocol.StatisticsRow> { [] }
     fn take() -> Option<LightingImage> { .None }
     fn closed() -> bool { true }
     fn close() {}
@@ -214,6 +219,7 @@ priv struct LightingMailbox {
     /// Refused levels the operator was told of, and what is still to be told.
     told: Vec<(bool, freemix.automation.SurfaceFader)> = []
     troubles: Vec<str> = []
+    rows: Vec<freemix.protocol.StatisticsRow> = []
 }
 
 priv const LIGHTING_GESTURE_MS: u64 = 150
@@ -453,6 +459,8 @@ pub layer LightingQueue.Live: LightingQueue {
     }
 
     fn troubles() -> Vec<str> { state.with { mut s => std.mem.take(mut s.troubles) } }
+    fn report(move rows: Vec<freemix.protocol.StatisticsRow>) { state.with { mut s => s.rows = move rows } }
+    fn rows() -> Vec<freemix.protocol.StatisticsRow> { state.with { s => s.rows.clone() } }
     fn take() -> Option<LightingImage> { state.with { mut s => s.image.take() } }
     fn closed() -> bool { state.with { s => s.closed } }
     fn close() {

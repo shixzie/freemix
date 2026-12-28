@@ -1,0 +1,108 @@
+namespace freemix.network
+
+/// Art-Net 4 ArtPoll: a desk asks who is there, in targeted mode only for the Port-Addresses of a range.
+@derive(Copy, Eq, Show)
+pub struct ArtPoll {
+    pub targeted: bool = false
+    pub bottom: u64 = 0
+    pub top: u64 = 0
+}
+
+pub fn ArtPoll.parse(b: [u8]) -> ArtPoll fails { DmxError } {
+    if b.len < 14 || !art_header(b) || std.bytes.load_u16_le(b, 8) != 0x2000 || std.bytes.load_u16_be(b, 10) < 14 {
+        fail DmxError.Header
+    }
+    if (b[12] & 0x20) == 0 { return ArtPoll {} }
+    // Fields that an older desk does not send count as zero.
+    let top: u64 = if b.len >= 16 { std.bytes.load_u16_be(b, 14).to_u64() } else { 0 }
+    let bottom: u64 = if b.len >= 18 { std.bytes.load_u16_be(b, 16).to_u64() } else { 0 }
+    ArtPoll { targeted: true, bottom, top }
+}
+
+pub fn ArtPoll.asks_for(p: ArtPoll, universe: u64) -> bool {
+    universe > 0 && (!p.targeted || (universe - 1 >= p.bottom && universe - 1 <= p.top))
+}
+
+/// One received universe as one port of a media server. It names the product and nothing of the show or the machine.
+@derive(Copy, Eq, Show)
+pub struct ArtPollReply {
+    /// IPv4, first octet in the most significant byte.
+    pub address: u32
+    pub universe: u64
+    /// From one on.
+    pub index: u8
+    pub live: bool
+    /// How many replies went out before this one.
+    pub sent: u64
+}
+
+// "OemUnknown" of the published list of codes. FreeMix has no code of its own, and none of an ESTA manufacturer.
+priv const ART_OEM_UNKNOWN: u16 = 0x00ff
+priv const ART_STYLE_MEDIA: u8 = 0x02
+
+priv fn art_header(b: [u8]) -> bool {
+    b.len >= 12 && dmx_matches(b[0..7], b"Art-Net") && b[7] == 0
+}
+
+/// Text in a field of fixed size, always with a zero at its end.
+priv fn art_text(mut out: std.bytes.Bytes, text: str, size: u64) {
+    out.push_str(text)
+    art_zeros(mut out, size - text.len())
+}
+
+priv fn art_zeros(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0..count { out.push_byte(0) }
+}
+
+pub fn ArtPollReply.encode(r: ArtPollReply) -> Vec<u8> fails { DmxError } {
+    dmx_bounds(r.universe, 2, true)?
+    let port = r.universe - 1
+    let out = std.bytes.Bytes.with_capacity(239)
+    out.push_str("Art-Net")
+    out.push_byte(0)
+    out.push_u16_le(0x2100)
+    out.push_u32_be(r.address)
+    out.push_u16_le(0x1936)
+    // Firmware version: not told.
+    out.push_u16_be(0)
+    out.push_byte((port >> 8).to_u8())
+    out.push_byte(((port >> 4) & 15).to_u8())
+    out.push_u16_be(ART_OEM_UNKNOWN)
+    // Ubea, Status1, the ESTA code.
+    art_zeros(mut out, 4)
+    art_text(mut out, "FreeMix", 18)
+    art_text(mut out, "FreeMix lighting input", 64)
+    let count = r.sent % 10_000
+    let digits = "${10_000 + count}"
+    art_text(mut out, "#0001 [${digits[1..5]}] FreeMix", 64)
+    out.push_u16_be(1)
+    // One port that takes DMX512 levels from the network.
+    out.push_u32_be(0x8000_0000)
+    out.push_u32_be(0)
+    out.push_u32_be(if r.live { 0x8000_0000 } else { 0 })
+    out.push_u32_be(0)
+    out.push_byte((port & 15).to_u8())
+    // The rest of SwOut, AcnPriority, SwMacro, SwRemote and three spares.
+    art_zeros(mut out, 9)
+    out.push_byte(ART_STYLE_MEDIA)
+    // MAC address: not told.
+    art_zeros(mut out, 6)
+    out.push_u32_be(r.address)
+    out.push_byte(r.index)
+    // 15-bit Port-Address.
+    out.push_byte(0x08)
+    // No RDM and no discovery.
+    out.push_u32_be(0xb000_0000)
+    // Status3, the RDMnet responder, user data, 44 Hz, the queue policy and the filler.
+    art_zeros(mut out, 22)
+    out.into_vec()
+}
+
+/// A sound packet of the protocol that carries no live levels, such as a poll or a synchronization. A desk sends these
+/// without any fault.
+pub fn LightingProtocol.is_other(p: LightingProtocol, b: [u8]) -> bool {
+    match p {
+        .ArtNet => art_header(b) && std.bytes.load_u16_le(b, 8) != 0x5000
+        .Sacn => b.len >= 22 && dmx_matches(b[4..13], b"ASC-E1.17") && std.bytes.load_u32_be(b, 18) != 4
+    }
+}

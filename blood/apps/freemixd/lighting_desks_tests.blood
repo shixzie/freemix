@@ -1,0 +1,279 @@
+namespace freemixd_main
+
+priv const DK_FILE: str = "{\"version\":1,\"ports\":[{\"protocol\":\"Sacn\",\"bind\":\"127.0.0.1:5568\",\"receive\":[{\"universe\":42,\"peers\":[\"127.0.0.2\",\"127.0.0.3\"],\"multicast\":true,\"controls\":[{\"channel\":{\"coarse\":1},\"target\":\"blackout\"},{\"channel\":{\"coarse\":2},\"target\":\"gain.master\"}]},{\"universe\":43,\"peers\":[\"127.0.0.4\"],\"controls\":[{\"channel\":{\"coarse\":1},\"target\":\"mute.master\"}]}]},{\"protocol\":\"ArtNet\",\"bind\":\"127.0.0.1:6454\",\"polls\":\"127.255.255.255\",\"receive\":[{\"universe\":20,\"peers\":[\"127.0.0.2\"],\"controls\":[{\"channel\":{\"coarse\":1},\"target\":\"mute.aux.1\"}]},{\"universe\":21,\"peers\":[\"127.0.0.3\",\"127.0.0.2\"],\"controls\":[{\"channel\":{\"coarse\":1},\"target\":\"gain.aux.1\"}]}]}]}"
+
+priv fn dk_file() -> LightingFile fails { std.json.Bad } { std.json.decode<LightingFile>(DK_FILE)? }
+
+priv fn dk_at(last: u8, port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, last]), port) }
+
+priv fn dk_sacn(universe: u64, cid: u8, sequence: u8, priority: u8, slots: [u8], ended: bool = false) -> Vec<u8> fails { freemix.network.DmxError } {
+    let p = freemix.network.SacnData { cid: Vec.filled(16, cid), source: "Desk", priority, sequence, ended,
+        levels: freemix.network.DmxLevels { universe, slots: slots.to_vec() } }
+    p.encode()?
+}
+
+priv fn dk_refused(doc: LightingFile, p: freemix.model.Project) -> bool { (try lighting_plan(doc, p, [], .None)).is_err() }
+
+test "lighting desks: peers are a list of addresses for one universe, and groups and polls open only where the file says so" {
+    let p = rend_project()?
+    let doc = dk_file()?
+    let plan = lighting_plan(doc, p, [], .None)?
+    assert plan.ports[0].peer.port() == 0 && plan.ports[0].desks[0].peers.len() == 2
+    assert plan.ports[0].desks[0].group is .Some(group) && group.text() == "239.255.0.42:5568"
+    assert plan.ports[0].desks[1].group.is_none() && plan.ports[0].polls.is_none()
+    assert plan.ports[1].polls is .Some(polls) && polls.text() == "127.255.255.255:6454"
+    // Today's file asks for nothing new.
+    let old = lighting_plan(lighting_fixture(), p, [], .None)?
+    assert old.ports[0].polls.is_none() && old.ports[0].desks[0].group.is_none() && old.ports[0].desks[0].peers.is_empty()
+    for peer in ["127.0.0.2:5568", "127.0.0.2", "239.255.0.42", "127.0.0.255", "192.0.2.1", "desk", ""] {
+        let bad = doc.clone()
+        bad.ports[0].receive[0].peers = ["127.0.0.2", peer.clone()]
+        assert dk_refused(bad, p)
+    }
+    let many = doc.clone()
+    many.ports[0].receive[0].peers = ["127.0.0.2", "127.0.0.3", "127.0.0.4", "127.0.0.5"]
+    assert !dk_refused(many, p)
+    many.ports[0].receive[0].peers.push("127.0.0.6")
+    assert dk_refused(many, p)
+    // A `peer` that nothing uses, and one that is missing.
+    let extra = doc.clone()
+    extra.ports[0].peer = "127.0.0.2:5570"
+    assert dk_refused(extra, p)
+    extra.ports[0].peer = ""
+    extra.ports[0].receive[1].peers = []
+    assert dk_refused(extra, p)
+    extra.ports[0].peer = "127.0.0.2:5570"
+    let mixed = lighting_plan(extra, p, [], .None)?
+    assert mixed.ports[0].desks[1].peers.is_empty() && mixed.ports[0].desks[0].peers.len() == 2
+    // A group needs named desks and sACN, a poll named desks and Art-Net.
+    extra.ports[0].receive[1].multicast = true
+    assert dk_refused(extra, p)
+    let art = doc.clone()
+    art.ports[1].receive[0].multicast = true
+    assert dk_refused(art, p)
+    let poll = doc.clone()
+    poll.ports[0].polls = .Some("127.255.255.255")
+    assert dk_refused(poll, p)
+    for at in ["192.0.2.255", "239.255.0.1", "127.255.255.255:6454", "127.0.0.1", ""] {
+        let bad = doc.clone()
+        bad.ports[1].polls = .Some(at.clone())
+        assert dk_refused(bad, p)
+    }
+}
+
+test "lighting desks: a granted address counts from any port, for its own universes only" {
+    let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
+    let first = dk_sacn(42, 1, 1, 100, [0, 9])?
+    assert lighting_datagram(mut plan.ports[0], dk_at(2, 40_001), first, 1)
+    assert lighting_datagram(mut plan.ports[0], dk_at(2, 40_002), dk_sacn(42, 1, 2, 100, [0, 9])?, 2)
+    assert lighting_datagram(mut plan.ports[0], dk_at(3, 5_568), dk_sacn(42, 2, 1, 100, [0, 9])?, 3)
+    assert plan.ports[0].desks[0].receiver.live() == .Some(0) && plan.ports[0].count.strangers == 0
+    // Somebody else, and a desk of another universe.
+    assert !lighting_datagram(mut plan.ports[0], dk_at(9, 5_568), dk_sacn(42, 3, 1, 200, [255, 9])?, 4)
+    assert plan.ports[0].count.strangers == 1
+    assert !lighting_datagram(mut plan.ports[0], dk_at(4, 5_568), dk_sacn(42, 3, 1, 200, [255, 9])?, 5)
+    assert !lighting_datagram(mut plan.ports[0], dk_at(2, 5_568), dk_sacn(43, 1, 3, 200, [255])?, 6)
+    assert plan.ports[0].desks[1].receiver.live().is_none()
+    // What comes through the group of 42 is for 42 and from its desks.
+    assert !lighting_datagram(mut plan.ports[0], dk_at(4, 5_568), dk_sacn(43, 4, 1, 100, [0])?, 7, .Some(0))
+    assert lighting_datagram(mut plan.ports[0], dk_at(4, 5_568), dk_sacn(43, 4, 1, 100, [0])?, 8)
+    assert lighting_datagram(mut plan.ports[0], dk_at(3, 5_568), dk_sacn(42, 2, 2, 100, [0, 9])?, 9, .Some(0))
+    assert !lighting_datagram(mut plan.ports[0], dk_at(2, 5_568), dk_sacn(43, 1, 4, 200, [255])?, 10, .Some(0))
+}
+
+test "lighting desks: the gate stays open and nothing moves when the second desk takes over, and the log names both" {
+    let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
+    provide { std.sys.Stdio.Capture, LightingQueue.Live } {
+        assert lighting_controls(mut plan.ports, 0)
+        assert lighting_datagram(mut plan.ports[0], dk_at(2, 40_001), dk_sacn(42, 1, 1, 100, [0, 9])?, 1_000)
+        assert lighting_datagram(mut plan.ports[0], dk_at(3, 40_001), dk_sacn(42, 2, 1, 90, [0, 77])?, 1_001)
+        assert !lighting_controls(mut plan.ports, 1_050)
+        assert lighting_datagram(mut plan.ports[0], dk_at(2, 40_001), dk_sacn(42, 1, 2, 100, [255, 9], true)?, 2_100)
+        assert !lighting_controls(mut plan.ports, 2_101)
+        assert LightingQueue.looks(1).is_none()
+        assert lighting_datagram(mut plan.ports[0], dk_at(3, 40_001), dk_sacn(42, 2, 2, 90, [0, 78])?, 2_150)
+        assert !lighting_controls(mut plan.ports, 2_151)
+        assert LightingQueue.looks(1) is .Some(look) && look.faders == [freemix.automation.SurfaceFader.Master].to_vec()
+        // Both gone: dark.
+        assert lighting_controls(mut plan.ports, 2_151 + freemix.network.DMX_SOURCE_LOSS_MS)
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text == "freemixd: lighting universe 42: 127.0.0.2 is live\nfreemixd: lighting universe 42: 127.0.0.3 takes over from 127.0.0.2 (stream ended)\nfreemixd: lighting universe 42: no desk (silent for 2.5 s)\n"
+    }
+}
+
+test "lighting desks: a backup desk at other levels moves nothing until it moves a control, and then only that one" {
+    for art in [false, true] {
+        let doc = dk_file()?
+        let port: u64 = if art { 1 } else { 0 }
+        let row: u64 = if art { 1 } else { 0 }
+        let controls: Vec<LightingControl> = []
+        for (channel, target) in [(1u64, "gain.master"), (2, "gain.aux.1"), (3, "mute.master"), (4, "mute.aux.1")] {
+            controls.push(LightingControl { channel: freemix.network.LightingChannel { coarse: .Some(channel) }, target: target.clone() })
+        }
+        doc.ports[port].receive[row].controls = move controls
+        let plan = lighting_plan(doc, rend_project()?, [], .None)?
+        // The first desk of each universe: 127.0.0.2 for sACN, 127.0.0.3 for Art-Net.
+        let first = dk_at(if art { 3 } else { 2 }, 40_001)
+        let backup = dk_at(if art { 2 } else { 3 }, 40_001)
+        provide { std.sys.Stdio.Capture, LightingQueue.Live } {
+            assert lighting_datagram(mut plan.ports[port], first, dk_levels(art, 1, 1, [200, 200, 0, 0])?, 1_000)
+            let _ = lighting_controls(mut plan.ports, 1_000)
+            assert lighting_datagram(mut plan.ports[port], backup, dk_levels(art, 2, 1, [10, 20, 255, 255])?, 1_001)
+            let _ = lighting_controls(mut plan.ports, 1_050)
+            assert lighting_datagram(mut plan.ports[port], backup, dk_levels(art, 2, 2, [10, 20, 255, 255])?, 3_000)
+            // The first desk is silent for 2.5 s.
+            let _ = lighting_controls(mut plan.ports, 3_499)
+            assert plan.ports[port].desks[row].receiver.live() == .Some(0)
+            let _ = lighting_controls(mut plan.ports, 3_500)
+            assert plan.ports[port].desks[row].receiver.live() == .Some(1) && LightingQueue.looks(1).is_none()
+            assert lighting_datagram(mut plan.ports[port], backup, dk_levels(art, 2, 3, [10, 21, 255, 255])?, 3_510)
+            let _ = lighting_controls(mut plan.ports, 3_550)
+            assert LightingQueue.exchange(3_551, 1, .None, false) is .Some(item) && item.order.command is .Gain { target: .Aux(1), .. }
+            LightingQueue.answer(1, .Some(2))
+            assert LightingQueue.exchange(3_552, 2, .None, false).is_none()
+        }
+    }
+}
+
+priv fn dk_levels(art: bool, cid: u8, sequence: u8, slots: [u8]) -> Vec<u8> fails { freemix.network.DmxError } {
+    if !art { return dk_sacn(42, cid, sequence, 100, slots)? }
+    let packet = freemix.network.ArtDmx { sequence, physical: 0, levels: freemix.network.DmxLevels { universe: 21, slots: slots.to_vec() } }
+    packet.encode()?
+}
+
+test "lighting desks: stats name the live desk and the packets of strangers by number" {
+    let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
+    provide { std.sys.Stdio.Capture, LightingQueue.Off } {
+        assert lighting_datagram(mut plan.ports[0], dk_at(2, 40_001), dk_sacn(42, 1, 1, 100, [0, 9])?, 1)
+        assert lighting_datagram(mut plan.ports[0], dk_at(3, 40_001), dk_sacn(42, 2, 1, 100, [0, 9])?, 1)
+        let _ = lighting_controls(mut plan.ports, 1)
+        assert lighting_datagram(mut plan.ports[0], dk_at(3, 40_001), dk_sacn(42, 2, 2, 120, [0, 9])?, 20)
+        for at in [30u64, 10_050] {
+            for _ in 0..5 { assert !lighting_datagram(mut plan.ports[0], dk_at(9, 1), [1], at) }
+            let _ = lighting_controls(mut plan.ports, at)
+        }
+        let rows = lighting_rows(plan.ports).map { row => "${row.metric} ${row.subject} ${row.value ?? 99}" }
+        // The packets before the last line about strangers count as well, and the takeover at 30 although nobody was told of it.
+        assert rows == ["lighting.live_desk 1.42 0", "lighting.takeovers 1.42 1", "lighting.live_desk 1.43 0", "lighting.takeovers 1.43 0",
+            "lighting.packets_refused 1 10", "lighting.reads_cut 1 0", "lighting.live_desk 2.20 0", "lighting.takeovers 2.20 0",
+            "lighting.live_desk 2.21 0", "lighting.takeovers 2.21 0", "lighting.packets_refused 2 0", "lighting.reads_cut 2 0"].to_vec()
+    }
+    provide { LightingQueue.Live } {
+        LightingQueue.report(lighting_rows(plan.ports))
+        assert LightingQueue.rows().len() == 12
+        let facts = ShowFacts { lighting: LightingQueue.rows() }
+        assert facts.lighting[1].metric == "lighting.takeovers"
+    }
+}
+
+test "lighting desks: two desks at one priority are told once, and the line about strangers comes once in ten seconds" {
+    let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
+    provide { std.sys.Stdio.Capture, LightingQueue.Off } {
+        let junk: Vec<u8> = [1, 2, 3]
+        for n in 0..12 {
+            let at = 1 + n * 1_000
+            let sequence = (n + 1).to_u8()
+            assert lighting_datagram(mut plan.ports[0], dk_at(3, 40_001), dk_sacn(42, 2, sequence, 100, [0, 1])?, at)
+            assert lighting_datagram(mut plan.ports[0], dk_at(2, 40_001), dk_sacn(42, 1, sequence, 100, [0, 1])?, at)
+            for _ in 0..200 { assert !lighting_datagram(mut plan.ports[0], dk_at(9, 1), junk, at) }
+            let _ = lighting_controls(mut plan.ports, at)
+        }
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text == "freemixd: lighting universe 42: 127.0.0.2 is live\nfreemixd: lighting universe 42: 127.0.0.2 and 127.0.0.3 send at the same priority, the one named first counts\nfreemixd: lighting port 127.0.0.1:5568: 2200 packets from ungranted senders in 10 s\n"
+        assert plan.ports[0].count.strangers == 200
+    }
+}
+
+/// Socket 800 is a flood that never ends, every other one holds the mail of the OSC tests.
+priv layer DkNet: std.sys.Net needs { std.sys.Net, OscWire } {
+    fn recv_from(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        if fd.borrow().raw_fd() == 800 {
+            into.push_byte(1)
+            return std.sys.DatagramInfo { addr: dk_at(9, 9), len: 1 }
+        }
+        let .Some(mail) = OscWire.next() else { fail osc_io(.WouldBlock) }
+        if mail.bytes.len() > max { fail osc_io(.Other { code: 90 }) }
+        into.push_bytes(mail.bytes.view_of())
+        std.sys.DatagramInfo { addr: mail.from, len: mail.bytes.len() }
+    }
+    ..
+}
+
+/// Half a millisecond passes whenever somebody looks.
+priv layer DkClock: std.sys.Clock {
+    let time: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn now() -> u64 {
+        time.with { mut t =>
+            t += 500_000
+            t
+        }
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "lighting desks: a flood on one socket costs no more than its share of a turn, and an oversized packet does not stop a desk" {
+    let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
+    let intakes: Vec<LightingIntake> = [LightingIntake { socket: 800, port: 1 }, LightingIntake { socket: 900, port: 0 }]
+    provide { DkWire, DkClock } { provide { DkNet } {
+        OscWire.deliver(dk_at(9, 9), Vec.filled(1_400, 0u8))
+        for n in 1..6 { OscWire.deliver(dk_at(2, 40_001), dk_sacn(42, 1, n.to_u8(), 100, [0, 1])?) }
+        for first in 0..2 {
+            lighting_drain(mut plan.ports, intakes, first, 5)
+            assert OscWire.view().4 == 0
+        }
+        assert plan.ports[0].desks[0].receiver.live() == .Some(0)
+        // Four looks at the clock end a turn. The desk's socket had one of the four rounds each time.
+        assert plan.ports[1].count.strangers == 2 * 3 * LIGHTING_ROUND && plan.ports[1].count.cut == 2 && plan.ports[0].count.cut == 0
+    } }
+}
+
+/// As the one of the OSC tests, with the mail handed out.
+priv layer DkWire: OscWire {
+    let state: std.sync.Mutex<OscWireState> = std.sync.Mutex.new(OscWireState {})
+    fn deliver(from: std.sys.SocketAddr, bytes: [u8]) { state.with { mut s => s.mail.push(OscMail { from, bytes: bytes.to_vec() }) } }
+    fn bound(addr: std.sys.SocketAddr) { state.with { mut s => s.bound = .Some(addr) } }
+    fn polling(on: bool) { state.with { mut s => s.polling = on } }
+    fn ended() { state.with { mut s => s.closed += 1 } }
+    fn answered() { state.with { mut s => s.sent += 1 } }
+    fn next() -> Option<OscMail> { state.with { mut s => if s.mail.is_empty() { Option<OscMail>.None } else { s.mail.try_remove(0) } } }
+    fn view() -> (Option<std.sys.SocketAddr>, bool, u64, u64, u64) { state.with { s => (s.bound, s.polling, s.closed, s.sent, s.mail.len()) } }
+}
+
+test "lighting desks: a poll is answered to the granted address only, late and at most once a second" {
+    let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
+    let poll: Vec<u8> = [65, 114, 116, 45, 78, 101, 116, 0, 0, 0x20, 0, 14, 0, 0]
+    plan.ports[1].socket = .Some(900)
+    plan.ports[1].seed = 7_250
+    provide { SuPostBox } { provide { SuNet } {
+        assert !lighting_asked(mut plan.ports[1], dk_at(9, 6_454), poll, 1_000)
+        // The port that sends sACN has no `polls`.
+        assert !lighting_asked(mut plan.ports[0], dk_at(2, 6_454), poll, 1_000)
+        for _ in 0..50 { assert lighting_asked(mut plan.ports[1], dk_at(2, 50_123), poll, 1_000) }
+        lighting_answer(mut plan.ports[1], 1_249)
+        assert SuPost.take().is_empty()
+        lighting_answer(mut plan.ports[1], 1_250)
+        let sent = SuPost.take()
+        // Its two universes, 20 and 21, to the port of the protocol.
+        assert sent.len() == 2
+        let index: u8 = 0
+        for (to, bytes) in sent {
+            assert to == dk_at(2, 6_454) && bytes.len() == 239 && bytes[190] == 3 + index && bytes[211] == 1 + index
+            index += 1
+        }
+        assert lighting_asked(mut plan.ports[1], dk_at(2, 6_454), poll, 1_251)
+        lighting_answer(mut plan.ports[1], 2_249)
+        assert SuPost.take().is_empty()
+        lighting_answer(mut plan.ports[1], 2_300)
+        assert SuPost.take().len() == 2
+        // The other desk has one universe of the port.
+        assert lighting_asked(mut plan.ports[1], dk_at(3, 6_454), poll, 5_000)
+        lighting_answer(mut plan.ports[1], 6_000)
+        let other = SuPost.take()
+        assert other.len() == 1
+        for (to, bytes) in other { assert to == dk_at(3, 6_454) && bytes[190] == 4 && bytes[211] == 1 }
+        lighting_answer(mut plan.ports[1], 60_000)
+        assert SuPost.take().is_empty()
+    } }
+}
