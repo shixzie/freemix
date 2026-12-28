@@ -7,7 +7,7 @@ if [ "${1:-}" != inside ]; then
     for name in freemixd freemix-cli; do [ -x "$FM_BIN/$name" ] || omt_fail "$name is not built"; done
     for pair in "chromium chromium" "certutil libnss3-tools" "ffmpeg ffmpeg"; do
         set -- $pair
-        command -v "$1" >/dev/null || { apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$2"; } >"$FM_WORK/apt.log" 2>&1 || omt_fail "installing $2"
+        command -v "$1" >/dev/null || lacks_packages "$2"
     done
     omt_tools
     omt_build

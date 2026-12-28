@@ -4,7 +4,7 @@
 LAN_ADDR=10.77.0.1
 export LAN_ADDR
 lan_up() {
-    command -v ip >/dev/null 2>&1 || apt-get install -y --no-install-recommends iproute2 >/dev/null 2>&1 || fail "iproute2 could not be installed"
+    command -v ip >/dev/null 2>&1 || lacks_packages iproute2
     ip address add "$LAN_ADDR/32" dev lo 2>/dev/null || ip address show dev lo | grep -q "$LAN_ADDR" || fail "the loopback interface takes no second address"
 }
 lan_down() { ip address del "$LAN_ADDR/32" dev lo 2>/dev/null || true; }
@@ -32,8 +32,7 @@ sql_fetch() { # NAME SHA256 PATH
 }
 sql_install() {
     need_x86 "Oracle has MySQL for Debian on amd64 only"
-    [ -x /usr/sbin/mariadbd ] || DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends mariadb-server-core mariadb-client-core >"$FM_WORK/apt-sql.log" 2>&1 || fail "MariaDB could not be installed"
-    apt-get install -y --no-install-recommends libaio1t64 libmecab2 libnuma1 libtirpc3t64 >>"$FM_WORK/apt-sql.log" 2>&1 || fail "the libraries of MySQL could not be installed"
+    want_packages mariadb-server-core mariadb-client-core libaio1t64 libmecab2 libnuma1 libtirpc3t64
     v=mysql-8.4-lts/m/mysql-community/mysql-community
     sql_fetch mysql84 f38975e7215abcb49af49492edbb0d93c054884510f88de9e52ce590cda21e92 "${v}-server-core_8.4.13.1-1debian13_amd64.deb" &&
         sql_fetch mysql84 15c27f8b10927b35c183230bfd2627e263f7217904f5349ac32603f5e9a0a85b "${v}-client-core_8.4.13.1-1debian13_amd64.deb" &&

@@ -4,7 +4,7 @@
 . tools/e2e/lib.sh
 need python3
 need_binary freemix-journal-probe
-command -v strace >/dev/null 2>&1 || { apt-get update && apt-get install -y strace; } >"$FM_WORK/apt.log" 2>&1 || fail "cannot install strace"
+command -v strace >/dev/null 2>&1 || lacks_packages strace
 started=$(date +%s)
 bad=0
 for mode in errors; do

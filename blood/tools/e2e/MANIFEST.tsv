@@ -1,10 +1,10 @@
 # Every end-to-end script, in the order run_all.sh runs them. Cells are separated by one tab; "-" is none.
 # executables: what must be in $FM_BIN. A script without any builds its own from this tree, or needs none.
-# packages: beyond blood, python3, curl and ffmpeg. The scripts install or fetch them, as root on Debian.
+# packages: beyond blood, python3, curl and ffmpeg. The scripts install none: they name what is missing and end with 77 (present.sh).
 # seconds: the median where TIMES.tsv has one; 900 for a script nobody has timed. The limit is three times as much.
 # features: the ids in roadmap.toml whose behaviour the script shows. It is evidence for a part, never acceptance.
 # kind: check judges the product, bench prints timings, survey tells what a machine or another program does.
-#library lib.sh browser_lib.sh data_lib.sh deep_speed_lib.sh mem_lib.sh omt_lib.sh pipewire_lib.sh relay_run.sh url_server.sh vmix_lib.sh web_lib.sh forky_root.sh portal_lib.sh soak_poll.sh wasm_tools.sh box_lib.sh otio.sh tls_lab.sh uvc_guest.sh mtc_tools.sh stream_receivers_install.sh
+#library lib.sh present.sh browser_lib.sh data_lib.sh deep_speed_lib.sh mem_lib.sh omt_lib.sh pipewire_lib.sh relay_run.sh url_server.sh vmix_lib.sh web_lib.sh forky_root.sh portal_lib.sh soak_poll.sh wasm_tools.sh box_lib.sh otio.sh tls_lab.sh uvc_guest.sh mtc_tools.sh stream_receivers_install.sh
 #mac hui_reference.sh mac_sitting.sh browser_mac.sh
 # needs: what the machine must offer: quiet (nothing beside it, its numbers judge), kernel (modules or block devices), desktop (a
 #   graphical session), cores32 (32 cores; with fewer the script may say "NO VERDICT: why" and end with 75, which is no pass),

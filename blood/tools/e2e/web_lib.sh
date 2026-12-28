@@ -24,12 +24,11 @@ web_story() {
     return "$story_code"
 }
 
-# web_install PROGRAM PACKAGE...: only what the machine lacks.
+. tools/e2e/present.sh
+# web_install PROGRAM PACKAGE...: the machine must have the program. It installs nothing any more.
 web_install() {
     program=$1; shift
-    command -v "$program" >/dev/null 2>&1 && return 0
-    { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@"; } >"$FM_WORK/apt.log" 2>&1 ||
-        { tail -5 "$FM_WORK/apt.log"; echo "FAIL cannot install $*"; exit 1; }
+    command -v "$program" >/dev/null 2>&1 || lacks_packages "$@"
 }
 
 # web_runs RUNS STORY...: every story RUNS times in a row.

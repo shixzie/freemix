@@ -1,17 +1,15 @@
 #!/bin/sh
 # Installs the release that package_linux.sh made into fresh Debian systems and uses it there:
 # a booted one with its own systemd, for the package, and a plain folder, for the archive.
-# Needs root and the network, for debootstrap and the packages that FreeMix depends on.
+# Installs only inside those. Needs root and, with FM_NETWORK=1, the network, for debootstrap and the packages that FreeMix depends on.
 . tools/e2e/lib.sh
 OUT="${FM_RELEASE:-$FM_BIN/../release}"
 [ -s "$OUT/freemix.deb" ] && [ -s "$OUT/freemix-linux.tar.xz" ] || fail "run package_linux.sh first"
 [ "$(id -u)" = 0 ] || fail "needs root"
 umask 022
-if ! command -v debootstrap >/dev/null || ! command -v systemd-nspawn >/dev/null; then
-    apt-get update -qq >/dev/null 2>&1 || true
-    apt-get install -y -qq debootstrap systemd-container >/dev/null 2>&1 || fail "cannot install debootstrap and systemd-container"
-fi
-need debootstrap systemd-nspawn nsenter dpkg-deb python3
+asks_network "a fresh Debian and the packages that FreeMix depends on"
+want_packages debootstrap systemd-container
+need systemd-nspawn nsenter dpkg-deb python3
 RUNS="${FM_RUNS:-1}"
 BASE="$FM_WORK/base"
 . tools/e2e/box_lib.sh
