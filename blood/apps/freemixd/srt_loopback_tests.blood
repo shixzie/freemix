@@ -169,7 +169,7 @@ test "multichannel: 5.1, 7.1 and discrete tracks leave a real SRT listener with 
                     if sent > start + 90 { break }
                 }
                 freemix.live_sink.Sinks.stop(handle)?
-                for _ in 0..2_000 {
+                for _ in 0..60_000 {
                     freemix.live_sink.Sinks.pump(2_000)?
                     let gone = freemix.process.Processes.poll_once(receiver)?.phase is .Exited { .. }
                     if gone && freemix.live_sink.Sinks.status(handle)?.ended { break }
@@ -288,6 +288,9 @@ priv struct SlNet {
     lost: u64 = 0
     /// 1: the next packets of media begin a hole. Above: the first number of the hole.
     hole: u64 = 0
+    /// When the last turn was, and the longest time between two: more than the latency is a loss of the machine's making.
+    turned_ns: u64 = 0
+    stood_ms: u64 = 0
 }
 
 priv fn sl_socket(port: u64) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
@@ -327,6 +330,9 @@ priv fn sl_net_pump(mut n: SlNet) needs { std.sys.Net } {
 /// One turn of sender, network and show.
 priv fn sl_net_turn(mut net: SlNet, id: u64, handle: freemix.live_sink.SinkHandle, picture: [u8], mut sent: u64)
     needs { SrtFeeds, freemix.live_sink.Sinks, std.sys.Net, std.sys.Clock } fails { freemix.live_sink.SinkError } {
+    let now = std.sys.Clock.now()
+    if net.turned_ns > 0 { net.stood_ms = std.num.max<u64>(net.stood_ms, now.saturating_sub(net.turned_ns) / 1_000_000) }
+    net.turned_ns = now
     for _ in 0..4 {
         sl_net_pump(mut net)
         std.sys.Clock.sleep(std.time.millis(2))
@@ -374,7 +380,7 @@ test "srt live: loss that SRT repairs is not damage, and loss longer than its la
                 assert net.lost > before + 5
                 let goal = sent + 30
                 assert sl_until(mut net, id, handle, picture, mut sent, goal, false)?
-                std.test.assert_eq("damaged after loss ${lose}", SrtFeeds.health(id, direct_now()).damaged, 0)
+                std.test.assert_eq("damaged after loss ${lose}; the test stood still for ${net.stood_ms} ms at most", SrtFeeds.health(id, direct_now()).damaged, 0)
             }
             // Packets that nobody can repair.
             net.hole = 1

@@ -52,7 +52,7 @@ priv fn tls_serve(certificate: str, dir: str) -> TlsServer needs { freemix.proce
         program: "openssl", cwd: .Some(dir.clone()), stdin: true, stdout: true,
         args: ["s_server", "-quiet", "-accept", "127.0.0.1:${port}", "-cert", "${certificate}.pem", "-key", "${certificate}.key"].to_vec(),
     })?
-    for _ in 0..200 {
+    for _ in 0..6_000 {
         if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) {
             std.sys.Net.close_quiet(move fd)
             break

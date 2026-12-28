@@ -50,7 +50,7 @@ priv fn cks_replay(mut frame: u64, id: str, op: freemix.protocol.ReplayOperation
     let caller = freemix.ingress.CallerContext { principal_id: 1, session_id: 12, role: .Operator }
     let sent = freemix.server.ShowHost.execute(caller, replay_call(id, op), std.sys.Clock.now() / 1_000_000)
     if sent is .Answer(answer) { return answer is .Accepted { .. } }
-    for _ in 0..150 {
+    for _ in 0..3_000 {
         cks_run(mut frame, 1)
         for reply in freemix.server.ShowHost.completed(std.sys.Clock.now() / 1_000_000) {
             return reply.result is .Accepted { .. }
@@ -145,6 +145,10 @@ test "deck clocks: a real deck, recorder and ISO take drive the daemon's clocks 
 
                         // Stopped: both keep the length they reached.
                         assert cks_record("rec-2", false) && cks_iso("iso-2", .Stop { run: 77, take: 1 })
+                        for _ in 0..3_000 {
+                            if cks_read(3).0 == .Stopped && cks_read(4).0 == .Stopped { break }
+                            cks_run(mut frame, 1)
+                        }
                         cks_run(mut frame, 5)
                         let (held_state, held) = cks_read(3)
                         let (kept_state, kept) = cks_read(4)
@@ -155,7 +159,10 @@ test "deck clocks: a real deck, recorder and ISO take drive the daemon's clocks 
                         // The clip of about a second and a half plays to its end.
                         assert cks_replay(mut frame, "capture", .CaptureMarks { name: .Some("Goal") })
                         assert cks_replay(mut frame, "cue", .Cue { input: deck, event: 1, angle: .None })
-                        cks_run(mut frame, 8)
+                        for _ in 0..3_000 {
+                            if cks_read(1).0 == .Paused && cks_read(2).1 >= 1_000 { break }
+                            cks_run(mut frame, 1)
+                        }
                         let (cued, start) = cks_read(1)
                         let length = cks_read(2).1
                         assert cued == .Paused && start == 0 && length >= 1_000
@@ -163,7 +170,7 @@ test "deck clocks: a real deck, recorder and ISO take drive the daemon's clocks 
                         let last: i64 = 0
                         let (moves, turns) = (0u64, 0u64)
                         let ended = false
-                        for _ in 0..150 {
+                        for _ in 0..3_000 {
                             cks_run(mut frame, 1)
                             let (state, at) = cks_read(1)
                             let left = cks_read(2).1
@@ -189,7 +196,7 @@ test "deck clocks: a real deck, recorder and ISO take drive the daemon's clocks 
                         // A new take starts again from nothing.
                         assert cks_record("rec-3", true)
                         // The encoder may take a moment to open; the old length must not count on meanwhile.
-                        for _ in 0..150 {
+                        for _ in 0..3_000 {
                             if cks_read(3).0 == .Running { break }
                             assert cks_read(3).1 <= held
                             cks_run(mut frame, 1)

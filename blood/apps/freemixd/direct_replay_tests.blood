@@ -79,7 +79,7 @@ priv fn dr_record(mut s: DrShow, count: u64) -> bool
             let queued = begun && g.offer(c.lane.camera, rgba, .Some(c.lane.camera), sound, 2) == .Queued
             g.end_tick()
             c.ticks += 1
-            for _ in 0..4000 {
+            for _ in 0..60_000 {
                 let _ = try freemix.live_sink.Sinks.pump(1000)
                 g.poll()
                 let rows = g.status()
@@ -109,7 +109,7 @@ priv fn dr_finish(mut s: DrShow) -> bool needs { freemix.live_sink.Sinks, std.sy
     for c in mut s.cameras {
         let .Some(g) = c.group.take() else { return false }
         g.stop()
-        for _ in 0..10_000 {
+        for _ in 0..60_000 {
             let _ = try freemix.live_sink.Sinks.pump(1000)
             g.poll()
             if g.finished() { break }
@@ -145,7 +145,7 @@ priv fn dr_config(dir: str, iso: str) -> freemix.live_replay.LiveReplayConfig {
 
 priv fn dr_wait(ticket: u64) -> freemix.live_replay.ReplayAnswer
     needs { freemix.live_replay.ReplayDesk, freemix.live_sink.Sinks, std.sys.Clock } {
-    for _ in 0..6000 {
+    for _ in 0..60_000 {
         // The recorder goes on in this thread, as it does on the media tick.
         let _ = try freemix.live_sink.Sinks.pump(1000)
         let a = freemix.live_replay.ReplayDesk.answer(ticket)
@@ -166,7 +166,7 @@ priv fn dr_seen(event: u64, input: u64, first: u64, frame: u64) -> Option<u8>
     let id = freemix.replay.EventId { value: event }
     if dr_ask(.CueAngle { deck: .A, event: id, angle: .Some(replay_camera(input)) }) != .Done(.Done) { return .None }
     if frame > first && dr_ask(.Jog { deck: .A, frames: (frame - first).to_i64() }) != .Done(.Done) { return .None }
-    for _ in 0..4000 {
+    for _ in 0..60_000 {
         if freemix.live_replay.ReplayDesk.take(.A) is .Some(o) && o.picture is .Some(p) {
             if p.frame.observation.source_frame == frame {
                 if p.frame.camera.input() != input || p.rgba.len() != 96 * 64 * 4 { return .None }
@@ -226,10 +226,20 @@ test "direct replay: files that are still recorded play the same timecode from c
                 assert dr_ask(.Play { deck: .A, permille: 1000 }) == .Done(.Done)
                 // How many of the pictures a slow machine lets through is no question here, only that they are the right ones.
                 let (shown, last, loud) = (0u64, 0u64, 0u64)
+                let level = 0.0f64
                 for _ in 0..60_000 {
                     if freemix.live_replay.ReplayDesk.take(.A) is .Some(o) {
                         // This camera's tone is a square wave of 0.5, the other's one of 0.1.
-                        if o.moving { for x in o.audio { if x > 0.4 || x < -0.4 { loud += 1 } } }
+                        // Single values overshoot in the coded sound, so the average of the loud ones is judged.
+                        if o.moving {
+                            for x in o.audio {
+                                let size = if x < 0.0 { -x } else { x }
+                                if size > 0.25 {
+                                    loud += 1
+                                    level += size.to_f64()
+                                }
+                            }
+                        }
                         if o.picture is .Some(p) {
                             let at = p.frame.observation.source_frame
                             assert at >= last && dr_is(.Some(p.rgba[96 * 32 * 4 + 1]), 3, at)
@@ -241,6 +251,8 @@ test "direct replay: files that are still recorded play the same timecode from c
                     std.sys.Clock.sleep(std.time.millis(2))
                 }
                 assert last == 49 && shown > 1 && loud > 1_000
+                let mean = level / loud.to_f64()
+                std.test.assert_msg(mean > 0.42 && mean < 0.58, "the camera's tone of 0.5 is heard at ${mean}")
 
                 // An event before the later camera began has only the other one; asking for both is refused.
                 assert dr_ask(dr_capture(s, 5, 15, [])) == .Done(.Event(freemix.replay.EventId { value: 2 }))
@@ -301,7 +313,7 @@ priv fn dr_round_trip(dir: str, encoder: freemix.live_sink.SinkEncoder, entry: s
             assert dr_ask(.SetReel { id, name: "best", timeline: reel }) == .Done(.Reel(id))
             assert dr_ask(.Export { reel: id, path: out.clone() }) is .Done(.Export(_))
             let state: Option<freemix.replay.RecordExportState> = .None
-            for _ in 0..8000 {
+            for _ in 0..60_000 {
                 let l = freemix.live_replay.ReplayDesk.library()
                 if l.exports.len() == 1 && l.exports[0].state.is_terminal() {
                     state = .Some(l.exports[0].state.clone())

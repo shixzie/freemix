@@ -75,10 +75,16 @@ test "adapter pipes: a full pipe yields promptly, drains for a bounded interval 
         let first = a.peer.outbox.next().to_vec()
         flush_pipe(mut a, pair.write)?
         assert a.peer.outbox.next() == first.view_of()
-        let since = std.sys.Clock.now()
-        drain_pipe(mut a, pair.write)
-        let elapsed = std.sys.Clock.now().saturating_sub(since)
-        assert elapsed >= 100_000_000 && elapsed < 2_000_000_000
+        // The shortest of three tries, as a busy machine can hold up one of them.
+        let least = std.u64.MAX
+        for _ in 0..3 {
+            let since = std.sys.Clock.now()
+            drain_pipe(mut a, pair.write)
+            let elapsed = std.sys.Clock.now().saturating_sub(since)
+            assert elapsed >= 100_000_000
+            least = std.num.min<u64>(least, elapsed)
+        }
+        assert least < 2_000_000_000
         assert a.peer.outbox.next() == first.view_of()
         while bytes > 0 {
             let n = std.os.Libc.read(pair.read, mut block)?
