@@ -29,6 +29,9 @@ MACHINE = [
     ("cgroup", re.compile(r""">\s*["']?/sys/fs/cgroup/|\bmkdir\s+["']?/sys/fs/cgroup/""")),
 ]
 LENDER = "present.sh"
+STARTS = re.compile(r"(?m)^\s*(?:\( )?\. tools/e2e/(\w+\.sh)|\bsh tools/e2e/(\w+\.sh)")
+# In a trap under `set -e` this ends the shell at once when the code is not 0, and what follows never runs.
+GIVES_UP = re.compile(r"""(?:^|;|&&|\|\||')\s*\(exit "?\$""", re.M)
 HEAD = "# Outside its work folder it changes "
 OWN_MOUNTS = re.compile(r"\bunshare\b[^\n]*\s(?:-m\b|--mount\b)")
 GUESTS = ("uvc_guest.sh",)  # runs in a virtual machine of its own
@@ -128,6 +131,29 @@ def outside(tree):
         return found
 
     return {name: found for name in sorted(texts) if name.endswith(".sh") and (found := judged(name))}
+
+
+def unfinished(tree):
+    """The scripts whose clean-up does not run when they fail, or when they change the machine and are stopped. Not every shell runs a trap for EXIT then."""
+    out, texts = [], {}
+    for path in sorted(glob.glob(os.path.join(tree, "tools/e2e/*.sh"))):
+        with open(path, encoding="utf-8", errors="replace") as file:
+            texts[os.path.basename(path)] = file.read()
+    for name, text in texts.items():
+        for hit in GIVES_UP.finditer(text):
+            if not re.search(r"\bset \+e\b", "\n".join(text[:hit.end()].split("\n")[-3:])):
+                out.append("%s: after a failure `(exit $code)` ends its clean-up there; `set +e` belongs before it" % name)
+    for name in outside(tree):
+        seen, todo = set(), [name]
+        while todo:
+            one = todo.pop()
+            if one in seen or one not in texts:
+                continue
+            seen.add(one)
+            todo += [a or b for a, b in STARTS.findall(texts[one])]
+        if name not in GUESTS and not any(re.search(r"(?m)^\s*trap\b[^\n]*\bTERM\b", re.sub(r"trap - [^\n]*", "", texts[one])) for one in seen):
+            out.append("%s: SIGTERM ends it without giving back: trap 'exit 143' TERM" % name)
+    return out
 
 
 def wrong_rows(tree):

@@ -27,6 +27,7 @@ leave() {
         echo -memory >"$TOP/cgroup.subtree_control" 2>/dev/null || true
         [ ! -d "$REST" ] || { move "$REST" "$TOP"; rmdir "$REST" 2>/dev/null || true; }
     fi
+    set +e # or a code other than 0 ends the shell on the next line, before cleanup
     (exit "$code")
     cleanup
 }
