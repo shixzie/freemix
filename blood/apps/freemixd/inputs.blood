@@ -69,9 +69,8 @@ priv fn native_canvas(p: freemix.model.Project) -> freemix.live_source.Canvas fa
     let d = format.dims
     let rate = p.settings.frame_rate
     if d.width < 2 || d.height < 2 || d.width > 8192 || d.height > 8192 || d.width * d.height > 4096 * 2160 ||
-        format.scan != .Progressive || format.pixel != .Rgba8 || rate.den == 0 || rate.den > 100_000 ||
-        rate.num < rate.den * 12 || rate.num > rate.den * 240 {
-        fail MediaError { message: "native media requires progressive RGBA8 up to 4096x2160 at 12..240 fps" }
+        format.scan != .Progressive || format.pixel != .Rgba8 || !rate.runs_a_show() {
+        fail MediaError { message: "native media requires progressive RGBA8 up to 4096x2160 at ${freemix.types.MIN_SHOW_FPS}..${freemix.types.MAX_SHOW_FPS} fps" }
     }
     freemix.live_source.Canvas { width: d.width, height: d.height, rate }
 }

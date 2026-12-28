@@ -1,7 +1,7 @@
 namespace freemix.live_audio
 
-pub const RATE: u64 = 48_000
-pub const MAX_FRAMES: u64 = 4096
+pub const RATE: u64 = freemix.types.SHOW_SOUND_RATE
+pub const MAX_FRAMES: u64 = freemix.types.SHOW_SOUND_BLOCK
 
 @derive(Copy, Eq, Show)
 pub enum RenderError {
