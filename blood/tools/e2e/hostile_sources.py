@@ -137,6 +137,7 @@ print("NOTE httpproxy: lines that reached the other address: %d" % len(reached[s
 # With sound: the daemon ends a network stream that has none.
 subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25", "-f", "lavfi", "-i", "sine=r=48000", "-t", "60", "-c:v", "mpeg2video", "-g", "5", "-pix_fmt", "yuv420p", "-c:a", "mp2", "-f", "mpegts", WORK + "/film.ts"], check=True)
 FILM = open(WORK + "/film.ts", "rb").read()
+RATE = len(FILM) / 60
 
 
 def rtp(kind, n, ticks, body, last=False): return bytes([128, kind | (128 if last else 0)]) + (n & 65535).to_bytes(2, "big") + (int(ticks) & 0xffffffff).to_bytes(4, "big") + b"\0\0\0\7" + body
