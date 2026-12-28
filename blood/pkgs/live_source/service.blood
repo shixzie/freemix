@@ -148,7 +148,12 @@ priv fn seek_source(mut s: Source, mut dead: Vec<u64>, clip: u64, at_ms: u64)
 
 priv fn restart_source(mut s: Source, mut dead: Vec<u64>)
     needs { freemix.process.Processes, std.sys.Fs, FileBirths } fails { SourceError } {
-    if s.spec.input is .Device(_) { fail SourceError.NotSupported }
+    if s.spec.input is .Device(d) {
+        // A screen or a numbered device may be another one by now. These two are found by name.
+        if d.backend != .Pulse && d.backend != .V4l2 { fail SourceError.NotSupported }
+        if d.backend == .V4l2 { s.search = .Some(Search {}) }
+        s.direct = true
+    }
     if is_live(s) {
         move_to(mut s, mut dead, 0, 0)
         return

@@ -18,7 +18,8 @@ pub enum SourceError {
     UnknownSource { id: u64 }
     /// The sample count is zero, above MAX_READ, or more than one away from the video frame's length.
     InvalidRead
-    /// Seeking needs clips, and `restart` cannot reopen a device: probe it and open it again.
+    /// Seeking needs clips, and `restart` can reopen no device but a sound device and a camera of Linux, which
+    /// have a name that stays theirs: probe any other and open it again.
     NotSupported
     Device(freemix.devices.DeviceError)
     MissingTool

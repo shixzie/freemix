@@ -17,6 +17,8 @@ priv enum Stage {
     Probing
     /// Asking FFmpeg which deinterlacers it has, before the first interlaced clip.
     Listing
+    /// Asking where a lost camera is now.
+    Finding
     Running
 }
 
@@ -109,6 +111,8 @@ priv struct Source {
     attempts: u64 = 0
     /// Media has come with this login, so a refusal now is the server's trouble.
     proven: bool = false
+    /// The camera was lost, and is opened again only where this finds it.
+    search: Option<Search> = .None
     fault: Option<SourceError> = .None
     last_error: Option<SourceError> = .None
     dropped: u64 = 0
@@ -333,6 +337,12 @@ priv fn give_up(mut s: Source, mut dead: Vec<u64>, e: SourceError, now: u64) nee
         s.attempts += 1
         s.reconnects += 1
         s.stage = .Waiting { until: now + DEVICE_BACK_MS * NS_PER_MS }
+    } else if is_camera(s.spec.input) && camera_returns(s, e) {
+        flush(mut s)
+        s.search = .Some(Search {})
+        s.stage = .Waiting { until: now + camera_wait(s.attempts) * NS_PER_MS }
+        s.attempts += 1
+        s.reconnects += 1
     }
 }
 
@@ -394,6 +404,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     s.moved_at = now
     s.closed_at = 0
     s.messages = 0
+    if s.search is .Some(search) { return begin_search(mut s, search)? }
     let video = has_video(s)
     let audio = s.spec.audio
     let channels = bus_width(s.spec)
@@ -846,7 +857,8 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
             return true
         }
         let moved = if s.stage == .Probing { pump_probe(mut s, child, now)? }
-            else if s.stage == .Listing { pump_filters(mut s, child, now)? } else { pump_run(mut s, child, now)? }
+            else if s.stage == .Listing { pump_filters(mut s, child, now)? }
+            else if s.stage == .Finding { pump_search(mut s, child, now)? } else { pump_run(mut s, child, now)? }
         if moved && s.stage == .Running { prepare_loop(mut s, mut dead) }
         // Only a starved reader is a stall; a full buffer or a paused source is not.
         if moved || (s.stage == .Running && tick_ready(s)) { s.moved_at = now }
@@ -865,7 +877,7 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
 
 /// Whether waiting inside this poll would serve the reader.
 priv fn hungry(s: Source) -> bool {
-    if s.stage == .Probing || s.stage == .Listing { return true }
+    if s.stage is .Probing | .Listing | .Finding { return true }
     if s.watch.child is .Some(_) && s.stage is .Waiting { .. } && !tick_ready(s) { return true }
     if s.stage != .Running { return false }
     if !tick_ready(s) { return true }
