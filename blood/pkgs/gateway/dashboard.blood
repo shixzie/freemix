@@ -48,6 +48,12 @@ priv fn source(state: freemix.api.ApiStatusView, id: u64) -> str {
     "#${id}"
 }
 
+/// Whose source a virtual input shows. Empty for any other.
+priv fn virtual_note(es: bool, state: freemix.api.ApiStatusView, item: freemix.api.ApiInputView) -> str {
+    let .Some(id) = item.shows else { return "" }
+    "<p>${tr(es, "Virtual input with the source of", "Entrada virtual con la fuente de")} <bdi>${source(state, id)}</bdi></p>"
+}
+
 priv fn project_guide_switch(es: bool) -> str {
     let label = tr(es, "Project guides", "Guías del proyecto")
     "<input type='checkbox' id='project-guides' data-guide='monitors.guides' aria-label='${label}'> <label for='project-guides'>${label}</label>"
@@ -164,6 +170,7 @@ priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, opera
         }
         if ctx.path == "/inputs" {
             out.push("<p>${named(item.category)} · ${named(item.color_label)}</p>")
+            out.push(virtual_note(es, state, item))
             if edit {
                 out.push(begin)
                 let stay = order_off(state, position)

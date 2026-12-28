@@ -187,6 +187,7 @@ priv fn web_guides() -> Vec<freemix.catalog.PageGuide> {
     guide_slides_texts(mut out)
     guide_desk_texts(mut out)
     guide_input_texts(mut out)
+    guide_look_texts(mut out)
     guide_reason_texts(mut out)
     for row in freemix.catalog.page_guides() { out.push(row.clone()) }
     let shared = freemix.catalog.shared_guides()
