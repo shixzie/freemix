@@ -3,7 +3,7 @@ import atexit, json, os, signal, subprocess, sys, time
 import web_daemon
 from web_cdp import BIN, WORK, Failed
 
-PRESSES = int(os.environ.get("FM_PRESSES", "200"))
+ROUNDS = max(5, int(os.environ.get("FM_PRESSES", "200")) // 20)     # rows of the file; at least twenty presses go with each
 WRONG = os.environ.get("FM_BOARD_WRONG", "")    # a red run on purpose: "count" makes a press that is not told, "hold" resumes too early
 DESK, FILE = WORK + "/desk", WORK + "/desk/score.csv"
 HOME, HOME_SCORE, AWAY, AWAY_SCORE = "1", "2", "3", "4"         # the fields of the score bug
@@ -114,6 +114,16 @@ class Board(web_daemon.Daemon):
             raise Failed("remote %s: %s%s" % (" ".join(words), r.stdout[-400:], r.stderr[-400:]))
         return r.stdout + r.stderr if ok else (r.returncode, r.stdout + r.stderr)
 
+    def refused(self, what, why, revision, key="admin"):
+        """Refused for this reason. Any other failure says nothing, so it is asked again."""
+        end = time.monotonic() + 30
+        while True:
+            code, said = self.remote("feed", "resume", "board", revision, key=key, ok=False)
+            if code == 0 or why in said or time.monotonic() > end:
+                break
+            time.sleep(0.2)
+        check("%s is refused: %s" % (what, why), code != 0 and why in said, (code, said))
+
     def feeds(self):
         return self.remote("feeds", "--details")    # without it the answer does not say how to go on
 
@@ -170,29 +180,34 @@ def run():
     board.shows(("Hawks", 1000, "Owls", 0), "the row of the file is on the title")
     board.edit("titles.take", {"title": str(board.title), "titleRevision": board.revision, "channel": 1}, "switch", "take-1")
 
-    # ---- 200 presses on the free score, and a new row for the fed fields after every twenty
-    seen, twice, began = set(), 0, time.monotonic()
-    for n in range(1, PRESSES + 1):
-        if n % 20 == 1:
-            put("Hawks", 1000 + n, "Owls")
-        again = n % 40 == 0
-        board.press(FREE, twice=again)
-        twice += again
-        if n % 10 == 0:
-            now = board.score()
-            seen.add(now[1])
-            check("%d presses count %d" % (n, n), now[3] == n, now)
+    # ---- presses on the free score. After every new row they go on until it is on the title, so rows land among them at any speed.
+    n, twice, began = 0, 0, time.monotonic()
+    for row in range(1, ROUNDS + 1):
+        put("Hawks", 1000 + row, "Owls")
+        least, end, landed = n + 20, time.monotonic() + 60, False
+        while n < least or not landed:
+            if time.monotonic() > end:
+                check("row %d comes onto the title while the presses go on" % row, False, (board.score(), board.feeds()))
+            n += 1
+            again = n % 40 == 0
+            board.press(FREE, twice=again)
+            twice += again
+            if n % 5 == 0:
+                now = board.score()
+                if now[3] != n:
+                    check("%d presses count %d" % (n, n), False, now)
+                landed = now[1] == 1000 + row
+        check("row %d came onto the title among the presses, and %d presses count %d" % (row, n, n), True)
     if WRONG == "count":
         board.press(FREE)
-    last = 1000 + (PRESSES - 1) // 20 * 20 + 1
-    board.shows(("Hawks", last, "Owls", PRESSES), "%d presses count %d beside the last row of the file" % (PRESSES, PRESSES))
-    check("the feed wrote rows while the presses counted", len(seen) >= min(5, PRESSES // 20), sorted(seen))
-    print("  info %d presses in %.0f s; %d sent again without an answer, %d met a new row first, %d sent twice on purpose; the feed's scores in between: %s"
-          % (Board.sent, time.monotonic() - began, Board.again, Board.late, twice, sorted(seen)), flush=True)
+    last = 1000 + ROUNDS
+    board.shows(("Hawks", last, "Owls", n), "%d presses count %d beside the last row of the file" % (n, n))
+    print("  info %d presses in %.0f s; %d sent again without an answer, %d met a new row first, %d sent twice on purpose; %d rows of the feed in between"
+          % (Board.sent, time.monotonic() - began, Board.again, Board.late, twice, ROUNDS), flush=True)
     board.feed_is("current")
 
     # ---- after a press on the fed score the feed holds its next row back
-    count = PRESSES
+    count = n
     board.press(FED)
     board.shows(("Hawks", last + 1, "Owls", count), "a press on the fed score counts too")
     put("Eagles", 2000, "Crows")    # the feed looks at the title when it has something to write
@@ -222,10 +237,9 @@ def run():
     check("after a restart the counts are there, the feed is still held and the free score counts on", board.score() == ("Hawks", last + 1, "Owls", count), board.score())
 
     # ---- resume
-    code, said = board.remote("feed", "resume", "board", "revision:%d" % (int(board.revision) - 1), ok=False)
-    check("a resume for an older title is refused", code != 0 and board.score()[1] == last + 1, (code, said))
-    code, said = board.remote("feed", "resume", "board", "revision:" + board.revision, key="operator", ok=False)
-    check("an operator's token does not resume it", code != 0 and board.score()[1] == last + 1, (code, said))
+    board.refused("a resume for an older title", "the title has changed since that revision", "revision:%d" % (int(board.revision) - 1))
+    board.refused("a resume with an operator's token", "this command needs graphics access; the token grants only", "revision:" + board.revision, key="operator")
+    check("neither moved the title", board.score() == ("Hawks", last + 1, "Owls", count), board.score())
     board.remote("feed", "resume", "board", "revision:" + board.revision)
     board.shows(("Eagles", 2002, "Crows", count), "a resume brings the feed back and leaves the free score")
     board.feed_is("current")

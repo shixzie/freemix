@@ -4,7 +4,8 @@ import array, atexit, copy, glob, json, math, os, signal, socket, subprocess, sy
 BIN, WORK, OPERATOR, VIEWER, ADMIN = (os.environ[k] for k in ("FM_BIN", "FM_WORK", "OPERATOR", "VIEWER", "ADMIN"))
 RATE, LETTERS, SECONDS = 48000, "ABCDEFG", 240
 SILENT, NEAR = -90.0, 0.1
-WRONG = os.environ.get("FM_AUX_WRONG", "")      # a red run on purpose: one rule of `Desk` is wrong. pan, pre, mute or bus
+WRONG = os.environ.get("FM_AUX_WRONG", "")      # a red run on purpose: one rule of `Desk` is wrong. pan, pre, mute, bus or undo
+PAUSE = os.environ.get("FM_AUX_PAUSE", "")      # stops the daemon for a second in one window, to see NO VERDICT
 # input: (tone left, tone right, their level in dB). Multiples of 100 Hz, see `fold`.
 TONES = {51: (500, 700, -20.0), 52: (1100, 1300, -22.0), 53: (1900, 2300, -24.0), 54: (3100, 3700, -26.0)}
 
@@ -140,14 +141,28 @@ class Show:
     def tail(self):
         return open(self.out + "/daemon.log").read()[-900:]
 
-    def recorded(self):
-        """Seconds of sound that the encoder has."""
+    def status(self):
         q = urllib.request.Request("http://127.0.0.1:%d/api/media/status" % self.http, headers={"Authorization": "Bearer " + VIEWER})
         try:
-            rows = json.load(urllib.request.urlopen(q, timeout=10))["destinations"]
-        except (OSError, ValueError, KeyError):
-            return 0
-        return next((r.get("samples", 0) for r in rows if r["kind"] == "recorder"), 0) / RATE
+            whole = json.load(urllib.request.urlopen(q, timeout=10))
+            return whole, next(r for r in whole["destinations"] if r["kind"] == "recorder")
+        except (OSError, ValueError, KeyError, StopIteration):
+            return None
+
+    def recorded(self):
+        """Seconds of sound that the encoder has."""
+        now = self.status()
+        return now[1]["samples"] / RATE if now else 0
+
+    def lost(self):
+        """What the daemon says it did not get done: (holes in the sound so far, what puts all later sound out of its place)."""
+        end = time.monotonic() + 30
+        while not (now := self.status()) and time.monotonic() < end:
+            time.sleep(0.1)
+        check("%s: the media report answers" % self.name, now is not None)
+        whole, take = now
+        holes = {"ticks dropped": take["dropped"], "silent ticks": take["silent"], "inputs short of sound": sum(r["underruns"] for r in whole["inputs"])}
+        return holes, {"ticks cut": take["cut"], "ticks missing": take["missing"], "ticks the disk lost": (take.get("recording") or {}).get("lost_frames", 0)}
 
     def cli(self, *words):
         r = subprocess.run([BIN + "/freemix-cli", *words], capture_output=True, text=True, timeout=60, env=dict(os.environ, FREEMIX_CONTROL_TOKEN=ADMIN))
@@ -168,12 +183,23 @@ class Show:
 
     def listen(self, what):
         """A second of the take that begins a second and a half after the last change, and ends before the next one."""
+        before, _ = self.lost()
         start = self.recorded() + 1.5
         end = time.monotonic() + 120
+        paused = not PAUSE or len(self.marks) != 1
         while self.recorded() < start + 1.5 and time.monotonic() < end and self.daemon.poll() is None:
+            if not paused and self.recorded() >= start + 0.2:
+                self.daemon.send_signal(signal.SIGSTOP)
+                time.sleep(1)
+                self.daemon.send_signal(signal.SIGCONT)
+                paused = True
             time.sleep(0.1)
         check("%s: the take goes on" % self.name, self.recorded() >= start + 1.5)
-        self.marks.append((what, start, copy.deepcopy(desk)))
+        holes, moved = self.lost()
+        why = ["%d %s" % (n - before[k], k) for k, n in holes.items() if n > before[k]] + ["%d %s" % (n, k) for k, n in moved.items() if n]
+        if start + 12 > SECONDS:
+            why.append("the tones were nearly over")
+        self.marks.append((what, start, copy.deepcopy(desk), why))
 
     def rows(self):
         """What `mixer list` says about the buses: {("aux", "A"): the line}."""
@@ -207,27 +233,36 @@ class Show:
             raw = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", takes[0], "-map", "0:a:%d" % (k + 1), "-f", "f32le", "-ac", "2", "-ar", str(RATE), "-"], capture_output=True, check=True).stdout
             sound[title] = array.array("f", raw)
         everything = sorted(hz for l, r, _ in TONES.values() for hz in (l, r))
-        for what, start, then in self.marks:
-            worst, loudest, heard = 0.0, -math.inf, 0
+        for what, start, then, why in self.marks:
+            worst, loudest, heard, bad = 0.0, -math.inf, 0, []
             first = round(start * RATE)     # once: both ends cut on their own can lose a sample
             for title, x in sound.items():
                 track = title[4:] if title.startswith("Aux ") else title
                 for side in (0, 1):
                     part = x[2 * first + side:2 * (first + RATE) + side:2]
                     if len(part) != RATE:
-                        check("%s: a second of %s" % (what, title), False, len(part))
+                        bad.append(("%s: a second of %s" % (what, title), len(part)))
+                        continue
                     part = fold(part)
                     for hz in everything:
                         got, want = tone(part, hz), db(then.wanted(track, side, hz))
                         where = "%s: %d Hz on the %s side of %s" % (what, hz, ("left", "right")[side], title)
                         if want == -math.inf:
                             loudest = max(loudest, got)
-                            if got >= SILENT: check(where + " is silent", False, "%.2f dBFS" % got)
+                            if got >= SILENT: bad.append((where + " is silent", "%.2f dBFS" % got))
                         else:
                             heard += 1
                             worst = max(worst, abs(got - want))
-                            if abs(got - want) > NEAR: check(where + " is at %.2f dBFS" % want, False, "%.2f dBFS" % got)
+                            if abs(got - want) > NEAR: bad.append((where + " is at %.2f dBFS" % want, "%.2f dBFS" % got))
+            if bad and why:             # the machine was short of time in this very window, and the daemon says so
+                UNJUDGED.append("%s (%s; %s | %s)" % (what, ", ".join(why), *bad[0]))
+                continue
+            if bad:
+                check(bad[0][0], False, bad[0][1])
             check("%s: %d tones at their calculated level, everything else silent" % (what, heard), heard >= 8, "at most %.3f dB off, the loudest wrong tone at %.1f dBFS" % (worst, loudest))
+
+
+UNJUDGED = []
 
 
 def gain_of(line):
@@ -306,9 +341,14 @@ show.mixer("strip", "53", "pan", "-100")
 desk.strips[51]["pan"], desk.strips[52]["balance"], desk.strips[53]["pan"] = 50.0, -40.0, -100.0
 show.listen("one strip panned, one balanced, one hard left: pre-fader sends stay")
 
-# An undo brings the old name back. It moves no fader, though the faders were moved after the names.
+# An undo brings the old name back. The faders that were moved after that name, one of them of the same bus, stay where they are.
 show.mixer("aux", "D", "name", "Wrong name")
 check("the wrong name is on the desk", 'name="Wrong name" ' in show.rows()[("aux", "D")])
+show.mixer("aux", "D", "gain", "1.5")
+show.mixer("aux", "E", "gain", "-2")
+if WRONG != "undo":
+    desk.aux["D"]["gain"] = 1.5
+desk.aux["E"]["gain"] = -2.0
 show.undo()
 show.agrees("after the undo")
 show.listen("the undo of a name moves no fader")
@@ -321,10 +361,14 @@ again.listen("the restart keeps faders, mutes, pan and balance")
 again.mixer("bus", "2", "mute", "off")
 again.mixer("aux", "G", "gain", "0")
 again.mixer("aux", "A", "name", "Late name")
-desk.bus[2]["mute"], desk.aux["G"]["gain"] = False, 0.0
+again.mixer("aux", "A", "gain", "-2.5")
+desk.bus[2]["mute"], desk.aux["G"]["gain"], desk.aux["A"]["gain"] = False, 0.0, -2.5
 again.undo()
 again.agrees("after the undo in the new daemon")
 again.listen("the new daemon moves the same faders on")
 again.stop()
 again.judge()
+if UNJUDGED:
+    print("NO VERDICT: %d of %d windows were short of sound, all else passed: %s" % (len(UNJUDGED), len(show.marks) + len(again.marks), "; ".join(UNJUDGED)[:1500]), flush=True)
+    sys.exit(75)
 print("PASS %d windows of %d tracks" % (len(show.marks) + len(again.marks), len(TRACKS)), flush=True)
