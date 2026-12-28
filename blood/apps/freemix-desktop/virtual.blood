@@ -174,7 +174,7 @@ priv fn Camera.cycle(mut c: Camera, i: u64, now: u64) needs { freemix.devices.Pi
 }
 
 /// Discard any pending picture made for the old layout, in either direction.
-priv fn Camera.video_format(mut c: Camera, port: u64, format: Option<Vec<u8>>) fails { Ending } {
+fn Camera.video_format(mut c: Camera, port: u64, format: Option<Vec<u8>>) fails { Ending } {
     c.format = .None
     if c.newest.take().is_some() || c.input.pacer.held { c.dropped += 1 }
     c.input.pacer.held = false
@@ -214,7 +214,7 @@ priv fn Camera.link(mut c: Camera, i: u64) {
     }
 }
 
-priv fn Camera.event(mut c: Camera, i: u64, event: freemix.io.PipewireEvent) fails { Ending } {
+fn Camera.event(mut c: Camera, i: u64, event: freemix.io.PipewireEvent) fails { Ending } {
     if (i == 1 || c.receiving) && c.links.broken(event) { fail Ending.Gone }
     if c.texture is .Some(name) {
         if texture_watch(c.streams[0].client, event, name, c.receiving, c.links.peer)? { c.ready = true }

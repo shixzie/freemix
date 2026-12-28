@@ -71,7 +71,7 @@ test "texture sharing: a new format after a long silence gets the whole wait for
         c.video_format(0, .None)?
         assert (try send_texture(mut peer, mut c, late + PICTURE_FIRST_NS)).is_ok()
         assert (try send_texture(mut peer, mut c, late + PICTURE_FIRST_NS + 1)) is .Err(.TimedOut)
-        c.close()
+        for stream in mut c.streams { stream.close() }
         freemix.devices.pipewire_close(other)
     }
 }
