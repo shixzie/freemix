@@ -57,11 +57,14 @@ test "library grade: one that the program, an input or a layer follows is not re
     assert ok(free, remove).show.grading.grades.is_empty()
 }
 
-/// What gets past the padlock of `input`: the edit, its undo or its redo.
+/// What gets past the padlock of `input`: the edit, its undo or its redo. An
+/// edit that is refused without a padlock too would prove nothing.
 priv fn plh_passes(show: ShowState, edit: EngineCommand, input: freemix.types.InputId) -> str {
+    let free = step(show, edit)
+    if !free.accepted() { return "refused without a padlock" }
+    let made = free.show.clone()
+    if made.history.undo.len() != show.history.undo.len() + 1 { return "no step to undo" }
     let out = ""
-    let made = ok(show, edit).show
-    assert made.history.undo.len() == show.history.undo.len() + 1
     if !cm_locked(step(plh_lock(show, input), edit)) { out.push("edit ") }
     if !cm_locked(step(plh_lock(made, input), .Undo { expected_edit: .None })) { out.push("undo ") }
     if !cm_locked(step(plh_lock(ld_undo(made), input), .Redo { expected_edit: .None })) { out.push("redo ") }
@@ -74,6 +77,7 @@ test "input padlock: no family of edits gets past it by undo or redo" {
     let demo = ShowState.demo()
     let titled = ok(demo, amt_create()).show
     let aired = ok(demo, .TakeOverlay { channel: 1, source: input3() }).show
+    let virtual = ok(demo, .Catalogue { edit: .Create { input: input5(), name: "Close-up", source: .Alias { target: input1() } } }).show
     let slides: freemix.model.InputSourceSpec = .Slideshow { config: freemix.model.SlideshowConfig { source: .Folder { folder: "asset://slides" } } }
     let slideshow = ok(demo, .Catalogue { edit: .Create { input: input5(), name: "Slides", source: slides } }).show
     let sorted = ok(demo, .SetInputLifecycle { edit: .SetCategories { categories: [freemix.model.InputCategory { id: 1, name: "Studio" }] } }).show
@@ -93,7 +97,7 @@ test "input padlock: no family of edits gets past it by undo or redo" {
         ("plugins", pd_show(), .SetInputPlugins { edit: pd_edit(pd_show(), "a", .Bypass { bypassed: true }) }, input1()),
         ("delay", demo.clone(), .SetInputVideoDelay { input: input3(), frames: 5 }, input3()),
         ("channels", demo.clone(), .SetInputChannelMap { input: input3(), map: cm_pair(16, 2, 3) }, input3()),
-        ("look", demo.clone(), .Catalogue { edit: .Look { input: input3(), look: InputLook { opacity: .Some(128) } } }, input3()),
+        ("look", virtual, .Catalogue { edit: .Look { input: input5(), look: InputLook { opacity: .Some(128) } } }, input5()),
         ("sound", demo.clone(), am_strip(demo, .Polarity { inverted: true }), input1()),
         ("microphones", demo.clone(), ma_set([md_group([1, 3])]), input1()),
         ("drawing", demo.clone(), .SetDrawBoard { board: freemix.model.DrawBoard { input: input3(), laser_ms: 2_000 } }, input3()),
@@ -118,5 +122,7 @@ test "input padlock: no family of edits gets past it by undo or redo" {
         let how = plh_passes(show, edit, input)
         if !how.is_empty() { passed.push("${name}: ${how}") }
     }
-    assert std.text.join(passed, "; ") == ""
+    // The assertion alone would not say which.
+    if !passed.is_empty() { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(std.text.join(passed, "; ")) } }
+    assert passed.is_empty()
 }
