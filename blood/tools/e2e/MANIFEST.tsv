@@ -128,6 +128,7 @@ grade_daemon_linear.sh	freemixd,freemix-cli	python3-pyopencolorio	90	SW-019	colo
 grade_show_bench.sh	-	-	50	SW-019	color	bench	quiet
 hostile_access.sh	freemixd,freemix-cli	-	900	RC-008	hostile	check	-
 hostile_ports.sh	freemixd,freemix-cli	-	390	RC-008	hostile	check	-
+plain_places.sh	freemixd	-	900	RC-008	hostile	check	-
 hostile_sources.sh	freemixd,freemix-cli	-	100	IN-015	hostile	check	-
 hostile_text.sh	freemixd,freemix-cli	-	40	-	hostile	check	-
 keymap_daemon.sh	freemixd,freemix-cli	-	30	RC-004	surfaces	check	-
@@ -261,6 +262,8 @@ vmix_clients.sh	freemixd,freemix-cli	nodejs	900	RC-009	vmix	check	-
 vmix_desks.sh	freemixd,freemix-cli,freemix-browser	mediamtx,chromium	900	IN-028,RC-009	vmix	check	chromium
 wasm_hostile.sh	freemixd,freemix-cli	-	900	RC-011	scripts	check	quiet
 wasm_storage.sh	freemixd,freemix-cli	-	900	RC-011	scripts	check	-
+web_clocks.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-007	web	check	chromium
+web_clocks_cost.sh	freemixd,freemix-cli	-	900	RC-007	web	check	-
 web_engines.sh	freemixd,freemix-cli,freemix-web-probe,freemix-verify	firefox,webkitgtk	900	RC-016,RC-018	web	check	-
 web_guests.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-003	web	check	chromium
 web_guidance_daemon.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-018	web	check	chromium
@@ -268,7 +271,7 @@ web_guidance_more.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-018	
 web_inputs.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-007	web	check	chromium
 web_presenter.sh	freemixd,freemix-cli,freemix-web-probe	chromium,libreoffice-impress	900	IN-014	web	check	chromium
 web_room_camera.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	IN-028,RC-007	web	check	chromium
-zoom_chat.sh	freemixd,freemix-cli	-	900	GX-004,GX-010	data-feeds	check	-
+zoom_chat.sh	freemixd,freemix-cli,freemix-web-probe	-	900	GX-004,GX-010	data-feeds	check	-
 relay_lossy.sh	-	-	900	IN-012	capture-node	check	-
 # stream_blocked.sh asks for less than 1 ms a frame for a blocked receiver. It cost 3.1 ms at p50 on 24 December 2026, before a stalled pipe lost its extra time; no run since then is recorded.
 stream_blocked.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	OR-005,OR-006	outputs	check	quiet

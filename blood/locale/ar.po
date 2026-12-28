@@ -7537,6 +7537,30 @@ msgctxt "web.5ce90261899a"
 msgid "Lost packets"
 msgstr "الحزم المفقودة"
 
+msgctxt "web.8335e4c92c40"
+msgid "Echo"
+msgstr "الصدى"
+
+msgctxt "web.85eb7eda282f"
+msgid "little echo"
+msgstr "صدى قليل"
+
+msgctxt "web.f423bd8dbfff"
+msgid "some echo"
+msgstr "بعض الصدى"
+
+msgctxt "web.78cc6d4adb39"
+msgid "strong echo, headphones would help"
+msgstr "صدى قوي، قد تفيد سماعات الرأس"
+
+msgctxt "web.99a23f1b0276"
+msgid "The more dB, the less comes back of what this guest hears. The guest's browser measures it."
+msgstr "كلما زادت قيمة dB قلّ ما يعود مما يسمعه هذا الضيف. يقيسها متصفح الضيف."
+
+msgctxt "web.cdd921428564"
+msgid "Shows or hides what the echo figure means. It is a warning and keeps nobody out."
+msgstr "يعرض معنى قيمة الصدى أو يخفيه. هذا تنبيه ولا يمنع قبول أحد."
+
 msgctxt "web.91fbe4c855fb"
 msgid "Jitter"
 msgstr "تذبذب التأخير"
@@ -7740,6 +7764,314 @@ msgstr "هذه غرفة انتظار أخرى الآن. لم يتم فعل شي�
 msgctxt "web.22372d89fee2"
 msgid "There is no free place."
 msgstr "لا يوجد مكان شاغر."
+
+msgctxt "web.67a926f7008e"
+msgid "Not available"
+msgstr "غير متاح"
+
+msgctxt "web.c6566cb1297a"
+msgid "Only shows a time"
+msgstr "يعرض وقتًا فقط"
+
+msgctxt "web.3b05ed8c7f0c"
+msgid "Running past its end"
+msgstr "يعمل بعد انتهائه"
+
+msgctxt "web.97ef6be1205d"
+msgid "At its start"
+msgstr "عند بدايته"
+
+msgctxt "web.f4ccae29e1bb"
+msgid "Running"
+msgstr "يعمل"
+
+msgctxt "web.a9b16bbe5637"
+msgid "Has run out"
+msgstr "انتهى"
+
+msgctxt "web.daee7606b339"
+msgid "Reset"
+msgstr "إعادة ضبط"
+
+msgctxt "web.e0e39c441a8c"
+msgid "Set the time"
+msgstr "ضبط الوقت"
+
+msgctxt "web.33b93476cf59"
+msgid "Time"
+msgstr "الوقت"
+
+msgctxt "web.dad19d55495c"
+msgid "The clocks cannot be read now."
+msgstr "تتعذر قراءة الساعات الآن."
+
+msgctxt "web.ab6ae57b0b7f"
+msgid "This show has no clocks. They are made in Studio, on the Clocks page."
+msgstr "لا توجد ساعات في هذا العرض. تُنشأ في Studio، في صفحة الساعات."
+
+msgctxt "web.3530d1806b6a"
+msgid "Basketball"
+msgstr "كرة السلة"
+
+msgctxt "web.2eb3ff0fb926"
+msgid "American football"
+msgstr "كرة القدم الأمريكية"
+
+msgctxt "web.841ff4420c8d"
+msgid "Ice hockey"
+msgstr "هوكي الجليد"
+
+msgctxt "web.863e3defeef2"
+msgid "Soccer"
+msgstr "كرة القدم"
+
+msgctxt "web.3af6009c238c"
+msgid "Type a number"
+msgstr "كتابة رقم"
+
+msgctxt "web.f48570f44b23"
+msgid "Scoreboard"
+msgstr "لوحة النتائج"
+
+msgctxt "web.83d2f577072b"
+msgid "This title is not a scoreboard. Its template needs one field \"Home score\" and one \"Away score\", and browsers must be allowed to see both."
+msgstr "هذا العنوان ليس لوحة نتائج. يحتاج قالبه إلى حقل \"Home score\" وحقل \"Away score\"، ويجب السماح للمتصفح برؤيتهما."
+
+msgctxt "web.3a78695388b3"
+msgid "Home"
+msgstr "المضيف"
+
+msgctxt "web.af16c830c510"
+msgid "Away"
+msgstr "الضيف"
+
+msgctxt "web.6e795d4d3cc2"
+msgid "Period"
+msgstr "الفترة"
+
+msgctxt "web.9a085dd854f0"
+msgid "Sport"
+msgstr "الرياضة"
+
+msgctxt "web.946ed70539f0"
+msgid "New game"
+msgstr "مباراة جديدة"
+
+msgctxt "web.e7d9cd26b66d"
+msgid "Set both scores to 0"
+msgstr "جعل النتيجتين 0"
+
+msgctxt "web.8abfe7dead40"
+msgid "Names and other fields"
+msgstr "الأسماء والحقول الأخرى"
+
+msgctxt "web.f58f7ee4f0bb"
+msgid "Your role cannot see scoreboards here."
+msgstr "لا يتيح لك دورك رؤية لوحات النتائج هنا."
+
+msgctxt "web.29557fa2ff0c"
+msgid "The titles cannot be read now."
+msgstr "تتعذر قراءة العناوين الآن."
+
+msgctxt "web.c7cdde962050"
+msgid "Choose the title that shows the score."
+msgstr "اختر العنوان الذي يعرض النتيجة."
+
+msgctxt "web.e474152478bb"
+msgid "Choose another title"
+msgstr "اختيار عنوان آخر"
+
+msgctxt "web.43cab7199ad6"
+msgid "Clocks and scores"
+msgstr "الساعات والنتائج"
+
+msgctxt "web.c27ebe6d005a"
+msgid "Opens the clocks of the show and the scoreboard of a title."
+msgstr "يفتح ساعات العرض ولوحة النتائج في أحد العناوين."
+
+msgctxt "web.a512824451cd"
+msgid "Starts this clock, or lets it go on after a pause."
+msgstr "يبدأ هذه الساعة أو يتابعها بعد التوقف المؤقت."
+
+msgctxt "web.5b7353cb0104"
+msgid "Holds this clock where it is."
+msgstr "يوقف هذه الساعة حيث هي."
+
+msgctxt "web.25ef6708fc1e"
+msgid "Puts this clock back to its start."
+msgstr "يعيد هذه الساعة إلى بدايتها."
+
+msgctxt "web.db516acf3dd1"
+msgid "Moves this clock by the time on the button, also while it runs."
+msgstr "يحرك هذه الساعة بالمقدار المكتوب على الزر، حتى أثناء عملها."
+
+msgctxt "web.167048412154"
+msgid "Shows or hides the field for another time."
+msgstr "يعرض حقل الوقت الآخر أو يخفيه."
+
+msgctxt "web.68f0befcdf76"
+msgid "A time such as 90, 12:30 or 0:09.5."
+msgstr "وقت مثل 90 أو 12:30 أو 0:09.5."
+
+msgctxt "web.5843fb5a5e69"
+msgid "Puts this clock to the typed time. Enter does the same."
+msgstr "يضبط هذه الساعة على الوقت المكتوب. ومفتاح Enter يفعل الشيء نفسه."
+
+msgctxt "web.4401757e2142"
+msgid "Changes the home score by the number on the button."
+msgstr "يغيّر نتيجة المضيف بالرقم المكتوب على الزر."
+
+msgctxt "web.bb38e93a799d"
+msgid "Changes the away score by the number on the button."
+msgstr "يغيّر نتيجة الضيف بالرقم المكتوب على الزر."
+
+msgctxt "web.1fcf7e8df7b2"
+msgid "Sets the home score to the typed number."
+msgstr "يجعل نتيجة المضيف الرقم المكتوب."
+
+msgctxt "web.3c43fee30f2a"
+msgid "Sets the away score to the typed number."
+msgstr "يجعل نتيجة الضيف الرقم المكتوب."
+
+msgctxt "web.292baf867054"
+msgid "Shows or hides the field for a typed number."
+msgstr "يعرض حقل كتابة الرقم أو يخفيه."
+
+msgctxt "web.db13469ba23b"
+msgid "A whole number. The chosen sport sets the highest one."
+msgstr "رقم صحيح. تحدد الرياضة المختارة أعلى قيمة."
+
+msgctxt "web.a895a86ecefd"
+msgid "Goes one period back or on."
+msgstr "يرجع فترة واحدة أو يتقدم فترة."
+
+msgctxt "web.779b686a1f21"
+msgid "Sets the period to the typed number."
+msgstr "يجعل الفترة الرقم المكتوب."
+
+msgctxt "web.a680c35b2c3f"
+msgid "The sport whose highest score and last period apply on this page."
+msgstr "الرياضة التي تسري في هذه الصفحة أعلى نتيجة وآخر فترة فيها."
+
+msgctxt "web.74b683767135"
+msgid "Shows or hides the button for a new game."
+msgstr "يعرض زر المباراة الجديدة أو يخفيه."
+
+msgctxt "web.06dfa28b5854"
+msgid "Sets both scores to 0 at once. Period and clock stay."
+msgstr "يجعل النتيجتين 0 معًا. تبقى الفترة والساعة كما هما."
+
+msgctxt "web.8aae541a5ffa"
+msgid "Shows the scores of this title here."
+msgstr "يعرض نتائج هذا العنوان هنا."
+
+msgctxt "web.4057c03d3af8"
+msgid "Goes back to the list of titles."
+msgstr "يعود إلى قائمة العناوين."
+
+msgctxt "web.faf71cda6942"
+msgid "only an operator or an administrator runs the clocks"
+msgstr "لا يشغّل الساعات إلا مشغّل أو مدير"
+
+msgctxt "web.ab910df50a9d"
+msgid "this clock is running already"
+msgstr "هذه الساعة تعمل بالفعل"
+
+msgctxt "web.c82c98c8e40d"
+msgid "this clock has run out; reset or set it first"
+msgstr "انتهت هذه الساعة؛ أعد ضبطها أو اضبط وقتها أولًا"
+
+msgctxt "web.5900d02332ab"
+msgid "this clock is not running"
+msgstr "هذه الساعة لا تعمل"
+
+msgctxt "web.9835546bccc9"
+msgid "this clock is at its start already"
+msgstr "هذه الساعة عند بدايتها بالفعل"
+
+msgctxt "web.c7b93e38422c"
+msgid "only graphics or an administrator changes the score"
+msgstr "لا يغيّر النتيجة إلا مسؤول الرسومات أو مدير"
+
+msgctxt "web.8a1d1bc0e168"
+msgid "this title is on several overlays; turn the extra ones off"
+msgstr "هذا العنوان على عدة طبقات؛ أوقف الزائد منها"
+
+msgctxt "web.a47e6a0efa30"
+msgid "The show did not answer. Nothing was sent."
+msgstr "لم يرد العرض. لم يُرسل شيء."
+
+msgctxt "web.97cb9c3265e0"
+msgid "This clock is gone."
+msgstr "لم تعد هذه الساعة موجودة."
+
+msgctxt "web.1bca885635d7"
+msgid "This clock was changed. Look, then press again."
+msgstr "تغيّرت هذه الساعة. انظر ثم اضغط مرة أخرى."
+
+msgctxt "web.6072e059e6f2"
+msgid "Enter a time such as 90, 12:30 or 0:09.5."
+msgstr "اكتب وقتًا مثل 90 أو 12:30 أو 0:09.5."
+
+msgctxt "web.980f3fb05992"
+msgid "The clock is running already."
+msgstr "الساعة تعمل بالفعل."
+
+msgctxt "web.d9645502377a"
+msgid "The clock has run out. Reset or set it first."
+msgstr "انتهت الساعة. أعد ضبطها أو اضبط وقتها أولًا."
+
+msgctxt "web.bd816f4a0e58"
+msgid "The clock is not running."
+msgstr "الساعة لا تعمل."
+
+msgctxt "web.382648c7f9c8"
+msgid "The clock is at its start already."
+msgstr "الساعة عند بدايتها بالفعل."
+
+msgctxt "web.db6b59752344"
+msgid "That is past the end of this clock."
+msgstr "هذا يتجاوز نهاية هذه الساعة."
+
+msgctxt "web.a8d94ae89a9b"
+msgid "A clock holds at most 100 hours."
+msgstr "تتسع الساعة لما لا يزيد على 100 ساعة."
+
+msgctxt "web.a1d98f6296c4"
+msgid "This title is gone or its template is not loaded."
+msgstr "لم يعد هذا العنوان موجودًا أو لم يُحمّل قالبه."
+
+msgctxt "web.bf002ac65f80"
+msgid "Somebody changed this number meanwhile. Look, then press again."
+msgstr "غيّر شخص هذا الرقم في هذه الأثناء. انظر ثم اضغط مرة أخرى."
+
+msgctxt "web.0534983eb39c"
+msgid "This is the limit for the chosen sport."
+msgstr "هذا هو حد الرياضة المختارة."
+
+msgctxt "web.159843f93274"
+msgid "The title shows this already."
+msgstr "يعرض العنوان هذا بالفعل."
+
+msgctxt "web.0f84b211a30b"
+msgid "The title is on the Program bus. Show it on an overlay instead."
+msgstr "العنوان على البرنامج. اعرضه على طبقة بدلًا من ذلك."
+
+msgctxt "web.6edf0f6c537b"
+msgid "The title is on several overlays. Turn the extra ones off."
+msgstr "العنوان على عدة طبقات. أوقف الزائد منها."
+
+msgctxt "web.6f213b97e329"
+msgid "This title or the whole project is locked against edits."
+msgstr "هذا العنوان أو المشروع كله مقفل ضد التعديل."
+
+msgctxt "web.65323ed9b004"
+msgid "This is not a number now. Type a new one and press Set."
+msgstr "هذا ليس رقمًا الآن. اكتب رقمًا جديدًا واضغط «ضبط»."
+
+msgctxt "web.03c0b461548f"
+msgid "This clock only shows a time. Choose a timer."
+msgstr "هذه الساعة تعرض وقتًا فقط. اختر مؤقتًا."
 
 msgctxt "web.054b79ba0855"
 msgid "Admit the guest first."
@@ -18680,10 +19012,6 @@ msgstr "مشكلة في الكاميرا"
 msgctxt "studio.5a2ece736868"
 msgid "connection too slow"
 msgstr "الاتصال بطيء جدًا"
-
-msgctxt "studio.99c6df3fbd7b"
-msgid "echo; needs headphones"
-msgstr "يوجد صدى، يلزم استخدام سماعات رأس"
 
 msgctxt "studio.9b09b6af0924.fe61db"
 msgid "Choose a guest first."

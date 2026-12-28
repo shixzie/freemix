@@ -19,6 +19,7 @@ priv layer SocialDeskWhen(on: bool): SocialDesk needs { SocialDesk } {
     fn zoom(source: str, stamp: str, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> ZoomPushAnswer {
         if on { SocialDesk.zoom(source, stamp, signature, body, now_ms, wall_ms) } else { .Refused(.Unauthorized) }
     }
+    fn push_keys() -> Vec<PushKey> { if on { SocialDesk.push_keys() } else { [] } }
     fn connected(source: u64) { if on { SocialDesk.connected(source) } }
     fn take(source: u64, read: freemix.social.SocialRead, now_ms: u64) { if on { SocialDesk.take(source, read, now_ms) } }
     fn finish(source: u64, result: Result<freemix.social.SocialRead, freemix.social.SocialFault>, now_ms: u64) {

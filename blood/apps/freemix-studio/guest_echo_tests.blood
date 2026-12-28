@@ -1,0 +1,23 @@
+namespace freemix_studio_main
+
+// The echo figure on the Guests page: a warning, and no reason to keep
+// anybody out. `gdt_*` come from the tests beside this file.
+
+test "guest studio: a strong echo is told in capitals and leaves Admit on" {
+    let p = gdt_person(3, .None)
+    let r = p.report ?? freemix.protocol.GuestDeviceReport { camera: .Unknown, microphone: .Unknown, speaker: .Unknown, audio_on: false, video_on: false }
+    assert !guest_desk_stats(p).1.contains("cho")
+    for (tenths, words) in [(364u32, "Echo removed 36.4 dB"), (350u32, "Echo removed 35.0 dB"), (349u32, "Some echo, removed 34.9 dB"), (199u32, "ECHO, NEEDS HEADPHONES, removed 19.9 dB")] {
+        r.echo_loss_db10 = .Some(tenths)
+        p.report = .Some(r)
+        assert guest_desk_unready(p).is_empty()
+        assert guest_desk_stats(p).1.contains(words)
+    }
+    let data = gdt_data(.Operator)
+    let s = gdt_open(data)
+    let status = gdt_status(9)
+    status.people[1].report = p.report
+    gdt_read(mut s, data, 10_100, status)
+    guest_desk_choose(mut s, 3)
+    assert gdt_why(s, data, GD_ADMIT).is_empty()
+}

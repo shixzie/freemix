@@ -106,6 +106,13 @@ priv fn ink_cookie(req: http.Request) -> str {
     if value.starts_with(freemix.web_access.DEVICE_TOKEN_PREFIX) { value } else { "" }
 }
 
+/// Whether the headers alone show a paired device that is still allowed in: for a server that decides
+/// before it reads the body. [[ink_web]] asks again, and it checks the key and the role.
+pub fn ink_device(req: http.Request) -> bool needs { freemix.api.TokenAuthenticator } {
+    let token = ink_cookie(req)
+    !token.is_empty() && freemix.api.TokenAuthenticator.authenticate(token).is_some()
+}
+
 priv fn ink_field(req: http.Request, name: str) -> str { freemix.api.form_field(std.bytes.to_str(req.query()) ?? "", name) ?? "" }
 
 priv fn ink_number(req: http.Request, name: str) -> u64 { std.num.parse_u64(ink_field(req, name)) ?? 0 }

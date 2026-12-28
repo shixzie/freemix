@@ -188,6 +188,8 @@ priv layer DataFeedsWhen(on: bool): DataFeeds needs { DataFeeds } {
     }
     fn resume(mapping: str, revision: u64) -> bool { on && DataFeeds.resume(mapping, revision) }
     fn open_pushes(wall_ms: u64) { if on { DataFeeds.open_pushes(wall_ms) } }
+    fn push_keys() -> Vec<PushKey> { if on { DataFeeds.push_keys() } else { [] } }
+    fn refused_at_door(at: u64, count: u64) { if on { DataFeeds.refused_at_door(at, count) } }
     fn push(source: str, stamp: u64, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> FeedPushAnswer {
         if on { DataFeeds.push(source, stamp, signature, body, now_ms, wall_ms) } else { .Unauthorized }
     }

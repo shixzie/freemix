@@ -1,0 +1,21 @@
+namespace freemix.types
+
+/// Echo in dB: how much of the sound that a guest hears is gone from their microphone, by the room
+/// and by the browser's canceller together. Measured with Chromium 159 over sound paths in software:
+/// a constant path settled at 35 to 50 dB, one that kept changing let echo through at 28 to 30, and an
+/// overloaded one stayed below 11. An echo later than the canceller looks for gives no figure at all.
+/// No real room was measured, so this is a warning and keeps nobody out.
+pub const ECHO_LITTLE_DB: f32 = 35.0
+pub const ECHO_STRONG_DB: f32 = 20.0
+
+@derive(Copy, Eq, Show)
+pub enum EchoGrade { Little, Audible, Strong }
+
+pub fn echo_grade(db: f32) -> EchoGrade {
+    if db >= ECHO_LITTLE_DB { return .Little }
+    if db >= ECHO_STRONG_DB { return .Audible }
+    .Strong
+}
+
+/// The same for the tenths of a dB in which a guest's report carries the figure.
+pub fn echo_grade_db10(tenths: u32) -> EchoGrade { echo_grade(tenths.to_f32() / 10.0) }

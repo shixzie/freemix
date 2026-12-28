@@ -15,7 +15,13 @@ def check(name, ok, seen=""):
     if not ok: bad.append(name)
 
 
-show = ports.Show()
+# Data feeds and the social desk take signed pushes, one source each. Their doors read larger bodies than any other.
+pushed, desk = WORK + "/feeds.json", WORK + "/social.json"
+for path, what in ((pushed, {"version": 1, "sources": [{"id": "live", "push": {"token_env": "FREEMIXD_FEED_LIVE"}, "format": "csv"}],
+                             "titles": [{"id": "t", "source": "live", "input": 2, "row": 0, "fields": [{"field": 1, "column": "name", "kind": "text"}]}]}),
+                   (desk, {"version": 1, "sources": [{"id": "hook", "zoom": {}, "secret_env": "FREEMIXD_SOCIAL_ZOOM"}]})):
+    with open(os.open(path, os.O_CREAT | os.O_WRONLY, 0o600), "w") as f: json.dump(what, f)
+show = ports.Show(["--data-feeds", pushed, "--social", desk], {"FREEMIXD_FEED_LIVE": secrets.token_hex(32), "FREEMIXD_SOCIAL_ZOOM": secrets.token_hex(32)})
 WEB, HOST = show.port["web"], "127.0.0.1:%d" % show.port["web"]
 loose = ssl.create_default_context()
 loose.check_hostname, loose.verify_mode = False, ssl.CERT_NONE
@@ -110,7 +116,7 @@ check("and nothing changed", all(now[k] == before[k] for k in ("revision", "desi
 # ---------------------------------------------------------------- roles over HTTP and the whole agent catalogue
 wrong = []
 for path, body in (("/api/switch/cut", {}), ("/api/switch/preview", {"input": 2}), ("/api/switch/transition", {"kind": "fade", "frames": 10}), ("/api/record/stop", {}), ("/api/record/start", {}), ("/api/stream/start", {"target": 1}),
-                   ("/api/stream/stop", {"target": 1}), ("/api/media/control", {"input": 1, "operation": "play"}), ("/api/media/settings", {"input": 1, "speed_basis_points": 5000}), ("/api/overlays", {"channel": 1, "source": 2}), ("/v1/social/action", {})):
+                   ("/api/stream/stop", {"target": 1}), ("/api/media/control", {"input": 1, "operation": "play"}), ("/api/media/settings", {"input": 1, "speed_basis_points": 5000}), ("/api/overlays", {"channel": 1, "source": 2}), ("/v1/social/action", {"op": "clear"})):
     for who, headers in (("nobody", {}), ("viewer", bearer("VIEWER")), ("wrong", {"Authorization": "Bearer " + "0" * 64})):
         got = ask("POST", path, json.dumps(body), dict(headers, **{"Content-Type": "application/json"}))[0]
         if got not in (401, 403, 404, 405): wrong.append((path, who, got))
@@ -301,14 +307,27 @@ for k in range(6): ways["a bearer"]("%041d" % k, where)
 check("a stale token asked again and again is one guess, and who already works there goes on", first == 200 and set(stale) == {401} and ways["a bearer"](show.keys["OPERATOR"], where) == 200, (first, stale))
 
 
-def unread(path, extra=b"", size=900000):
-    """The first answer to a request whose body never comes."""
-    return (codes(raw(b"POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n%sContent-Length: %d\r\n\r\n" % (path.encode(), HOST.encode(), extra, size), "127.0.33.1", 2)) or [0])[0]
+def unread(path, extra=b"", size=900000, method="POST"):
+    """The first answer to a request whose body never comes. Without a size it is announced in chunks."""
+    length = b"Transfer-Encoding: chunked" if size is None else b"Content-Length: %d" % size
+    return (codes(raw(b"%s %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n%s%s\r\n\r\n" % (method.encode(), path.encode(), HOST.encode(), extra, length), "127.0.33.1", 2)) or [0])[0]
 
 
 paths = ["/api/switch/cut", "/api/overlays", "/login", "/logout", "/action", "/titles/action", "/mixer/action", "/titles/preview", "/v1/pair", "/v1/data/x", "/v1/telestrator", "/draw/ink", "/no-such-path"]
 seen = {p: unread(p) for p in paths}
 check("a stranger's large body is refused by its header on every path", all(s in (401, 403, 404, 413) for s in seen.values()), seen)
+# Just below the limit of each route, where no length refuses it. No answer (0) means that the daemon waits for the body.
+within = {"/titles/action": 90000, "/titles/preview": 90000, "/desk/do": 8000, "/draw/ink": 8000, "/v1/data/x": 200000, "/v1/social/zoom/x": 60000}
+for name, extra in (("no cookie", b""), ("made-up cookies", b"Cookie: __Host-freemix=" + b"a" * 64 + b"; __Host-freemix-device=fmd1_" + b"b" * 43 + b"\r\n")):
+    seen = {p: unread(p, extra, size) for p, size in within.items()}
+    check("a stranger's body within a route's limit is refused by its header, with " + name, all(s in (401, 403, 404) for s in seen.values()), seen)
+# Headers that anybody can make up open the route of a push, up to its own limit, and nothing beside it.
+now = time.time()
+for door, name, size, made_up in (("/v1/data/", "live", 200000, b"X-FreeMix-Timestamp: %d\r\nX-FreeMix-Signature: %s\r\n" % (now * 1000, b"0" * 64)),
+                                  ("/v1/social/zoom/", "hook", 60000, b"x-zm-request-timestamp: %d\r\nx-zm-signature: v0=%s\r\n" % (now, b"0" * 64))):
+    beside = {(method, path, n or "chunks"): unread(path, made_up, n, method) for method, path in (("PUT", door + name), ("POST", door + name + "/x"), ("POST", door)) for n in (size, None)}
+    check("made-up push headers at %s open no body for another method or path" % door, all(s in (401, 403, 404, 405, 413) for s in beside.values()), beside)
+    check("the same headers at the route of %s are read, so the check above is one" % door, unread(door + name, made_up, size) == 0)
 
 # ---------------------------------------------------------------- places at the web port
 

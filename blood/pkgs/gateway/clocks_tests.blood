@@ -1,0 +1,285 @@
+namespace freemix.gateway
+
+// The Clocks page against the real control core and engine, all in memory. Input
+// 2 is a scoreboard on overlay 1 with 8 to 6 in Q1, clock 1 a countdown of a
+// minute and clock 2 a time of day.
+
+/// How often the clocks were read, which each build of the page does once.
+priv shareable service ClockReads {
+    fn add()
+    fn total() -> u64
+}
+
+priv layer CountedReads: ClockReads {
+    let reads: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn add() { reads.with { mut n => n += 1 } }
+    fn total() -> u64 { reads.with { n => n } }
+}
+
+/// Reads the core that `MixerFixture` keeps, as the daemon's desks would.
+priv layer ClocksShow: freemix.ingress.Editors needs { freemix.ingress.Editors, MixerProbe, ClockReads } {
+    fn title_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDeskRequest) -> Option<freemix.protocol.TitleDeskMessage> {
+        if !caller.role.allows_edit() && !caller.role.allows_transition() { return .None }
+        match freemix.control.title_query_reply(MixerProbe.show(), freemix.control.ControlConfig.default_server(), MixerProbe.revision(), request, caller.web) {
+            .Ok(reply) => .Some(reply.clone()),
+            .Err(_) => .None,
+        }
+    }
+    fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer {
+        let .ClockDeskRequest(request) = message else { return .Missing }
+        ClockReads.add()
+        match freemix.control.clock_desk_response(request, MixerProbe.show(), MixerProbe.revision(), .Some(1_800_000_000_000)) {
+            .Ok(page) => .Page(.ClockDesk(page.clone())),
+            .Err(_) => .Missing,
+        }
+    }
+    ..
+}
+
+priv fn ck_input(value: u64) -> freemix.types.InputId { freemix.types.InputId { value } }
+
+priv fn ck_show(period: str = "Q1") -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Score", 200, 40, freemix.titles.COLOR_BLACK)
+    let rows: [(str, freemix.titles.FieldValue); 4] = [("Home score", .Number(8)), ("Away score", .Text("6")), ("Home name", .Text("<b>Hawks")), ("Period", .Text(period.clone()))]
+    let style = freemix.titles.TextStyle { size_px: 14, color: freemix.titles.COLOR_WHITE, ..freemix.titles.TextStyle.default() }
+    for i in 0..rows.len() {
+        template.fields.push(freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(i + 1), rows[i].0, rows[i].1))
+        template.elements.push(freemix.titles.Element.new_text(freemix.titles.ElementId.new(i + 1), "Text ${i}", freemix.titles.Bounds.new(4, 0, 90, 18), freemix.titles.FieldId.new(i + 1), style))
+    }
+    let .Ok(runtime) = (try freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(2))) else { return show }
+    show.inputs[1].source = .Title
+    show.inputs[1].name = "Board <i>"
+    show.inputs[1].saved_kind = .Some(.Title { title: freemix.model.TitleInput { template_uri: "asset://titles/score.fmtitle" } })
+    show.titles.push(freemix.engine.ShowTitle { input: ck_input(2), runtime, template_id: 1, on_air_channel: .None })
+    let steps: Vec<freemix.engine.EngineCommand> = [.SelectPreview { input: ck_input(3) }, .TitleTake { input: ck_input(2), channel: 1 },
+        .EditProductionClock { edit: .Put { clock: freemix.model.ProductionClock { id: 1, name: "Game <u>", kind: .ShowElapsed },
+            setup: freemix.model.ProductionClockSetup { clock: 1, direction: .Down, preset_ms: 60_000 } } },
+        .EditProductionClock { edit: .Put { clock: freemix.model.ProductionClock { id: 2, name: "Wall", kind: .TimeOfDay }, setup: freemix.model.ProductionClockSetup { clock: 2 } } }]
+    for step in steps { show = freemix.engine.step(show, step).show }
+    show
+}
+
+priv fn ck_config(period: str = "Q1") -> freemix.control.ControlConfig { freemix.control.ControlConfig.demo().with_initial_show(ck_show(period)) }
+
+/// A press as the page's script sends it: with what stands on that very button. Every refusal must be in the
+/// script's table, or another language shows it in English. Two name a sport's highest number and are not.
+priv fn ck_press(server: http.TestServer, jar: str, html: str, op: str, on: str, more: str, n: u64) -> RoomReply needs { http.Exchange, std.test.Asserts } {
+    let tag = ""
+    for c in wg_controls(html) {
+        if tag.is_empty() && (tag_value(c.tag, "data-op") ?? "") == op && (on.is_empty() || (tag_value(c.tag, "data-on") ?? "") == on) { tag = c.tag.clone() }
+    }
+    let form = "csrf=${rm_key(html)}&page=%2Fclocks&op=${op}&on=${on}&once=${std.enc.hex_32(std.crypto.sha256("${n}"))[0..32]}&seen=${tag_value(tag, "data-seen") ?? ""}"
+    form.push("&clock=1&print=${tag_value(html, "data-print") ?? ""}&title=${tag_value(html, "data-title") ?? ""}&${more}")
+    let res = server.call(post("/desk/do", jar, form))
+    let reply = std.json.decode<RoomReply>(res.body_text() ?? "") catch { _ => RoomReply { ok: false, why: "unreadable" } }
+    if !reply.ok && !reply.why.starts_with("The chosen sport ") { wg_say(op, "not in the script's table: ${reply.why}", DESK_SCRIPT.contains("t('${reply.why.split("|")[0]}',")) }
+    reply
+}
+
+priv fn ck_value(id: u64) -> str needs { MixerProbe } { MixerProbe.show().titles[0].runtime.scene.fields.value_text(freemix.titles.FieldId.new(id)) ?? "?" }
+
+/// The clock commands that reached the show.
+priv fn ck_clocks() -> Vec<freemix.protocol.ClockDeskOperation> needs { MixerProbe } {
+    let out: Vec<freemix.protocol.ClockDeskOperation> = []
+    for cmd in MixerProbe.sent() { if cmd.payload is .ProductionClock { operation: .Operate { operation, .. } } { out.push(operation) } }
+    out
+}
+
+test "web clocks: the page shows clocks and the scoreboard in both languages, and markup stays text" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, CountedReads, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(ck_config(), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, ClocksShow } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            assert !server.get("/clocks").body_text()?.contains("Hawks")
+            let jar = extract(authenticate(server, "boss"), COOKIE)
+            for lang in ["en", "es"] {
+                // The only title is shown without a choice, and by its number alike.
+                for path in ["/clocks?", "/clocks?input=2&"] {
+                    let html = page_text(server, "${path}lang=${lang}", jar)
+                    wg_say(path, "controls", wg_check("clocks ${lang}", html) >= 30)
+                    wg_help("clocks ${lang}", html)
+                    assert html.contains("&lt;b&gt;Hawks") && html.contains("Game &lt;u&gt;") && html.contains("Board &lt;i&gt;")
+                    assert !html.contains("<b>Hawks") && !html.contains("<u>") && !html.contains("<i>")
+                    assert html.contains("id='now-home' dir='auto'>8</b>") && html.contains("id='now-away' dir='auto'>6</b>") && html.contains("id='now-period' dir='auto'>Q1</b>")
+                    assert html.contains("data-every='500'") && html.contains("value='basketball' selected")
+                    // A time of day has no buttons.
+                    assert std.text.count(html, "data-op='clock-start'") == 1 && std.text.count(html, "role='timer'") == 2
+                    assert html.contains(if lang == "en" { ">Clocks and scores</a>" } else { ">Relojes y marcador</a>" })
+                }
+            }
+            let page = server.call(get("/clocks", jar))
+            wg_policy("clocks", page, page.body_text()?)
+            assert page_text(server, "/clocks?input=3", jar).contains("This input is no longer a title.")
+        } } }
+    }
+}
+
+test "web clocks: each press on a clock sends exactly one command, and a refused one none" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, CountedReads, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(ck_config(), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, ClocksShow } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let first = page_text(server, "/clocks", jar)
+            assert wg_off(first, "Pause") == "Not available: this clock is not running." && wg_off(first, "Reset") == "Not available: this clock is at its start already."
+            let steps: Vec<(str, str, str, freemix.protocol.ClockDeskOperation)> = [
+                ("clock-start", "", "", .Start), ("clock-adjust", "-1000", "", .Adjust { delta_ms: -1_000 }), ("clock-adjust", "60000", "", .Adjust { delta_ms: 60_000 }),
+                ("clock-pause", "", "", .Pause), ("clock-set", "", "time=12%3A30", .Set { value_ms: 750_000 }), ("clock-reset", "", "", .Reset),
+            ]
+            let expect: Vec<freemix.protocol.ClockDeskOperation> = []
+            for i in 0..steps.len() {
+                let html = page_text(server, "/clocks", jar)
+                assert ck_press(server, jar, html, steps[i].0, steps[i].1, steps[i].2, i).ok
+                expect.push(steps[i].3)
+                assert ck_clocks() == expect && MixerProbe.sent().len() == expect.len()
+                std.sys.Clock.Test.advance(std.time.millis(2_000))
+            }
+            assert MixerProbe.all_web()
+            // The browser repeats a request by itself: one id, one effect.
+            let html = page_text(server, "/clocks", jar)
+            for _ in 0..2 { assert ck_press(server, jar, html, "clock-adjust", "1000", "", 50).ok }
+            let last = MixerProbe.sent()
+            assert last[last.len() - 1].id == last[last.len() - 2].id && MixerProbe.show().clocks[0].value_ms == 61_000
+            let before = last.len()
+            for (op, on, more, why) in [("clock-pause", "", "", "The clock is not running."), ("clock-set", "", "time=soon", "Enter a time such as"), ("clock-set", "", "time=-1", "Enter a time such as"),
+                ("clock-adjust", "7", "", "Reload this page."), ("clock-remove", "", "", "Reload this page.")] {
+                assert ck_press(server, jar, html, op, on, more, 60).why.starts_with(why)
+            }
+            // Another clock under the same number, and one that is not there.
+            let base = "csrf=${rm_key(html)}&page=%2Fclocks&op=clock-start&once=${"ab".repeat(16)}"
+            assert server.call(post("/desk/do", jar, "${base}&clock=1&print=1")).body_text()?.contains("This clock was changed.")
+            assert server.call(post("/desk/do", jar, "${base}&clock=9&print=1")).body_text()?.contains("This clock is gone.")
+            assert server.call(post("/desk/do", jar, "csrf=0&page=%2Fclocks&op=clock-start&clock=1")).status == 403
+            assert MixerProbe.sent().len() == before
+        } } }
+    }
+}
+
+test "web clocks: each press on the board changes one number once, and an old page changes none" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, CountedReads, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(ck_config(), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, ClocksShow } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "boss"), COOKIE)
+            let old = page_text(server, "/clocks", jar)
+            let steps: [(str, str, str, str); 7] = [
+                ("score-home", "2", "sport=basketball", "10|6|Q1"), ("score-away", "-1", "sport=basketball", "10|5|Q1"), ("period-step", "1", "sport=basketball", "10|5|Q2"),
+                ("score-home-set", "", "sport=basketball&home=21", "21|5|Q2"), ("score-away-set", "", "sport=basketball&away=+19+", "21|19|Q2"),
+                ("period-set", "", "sport=basketball&period=4", "21|19|Q4"), ("score-zero", "", "sport=basketball", "0|0|Q4"),
+            ]
+            for i in 0..steps.len() {
+                let html = page_text(server, "/clocks", jar)
+                assert ck_press(server, jar, html, steps[i].0, steps[i].1, steps[i].2, i).ok
+                assert "${ck_value(1)}|${ck_value(2)}|${ck_value(4)}" == steps[i].3 && MixerProbe.sent().len() == i + 1
+                std.sys.Clock.Test.advance(std.time.millis(2_000))
+            }
+            // The number on an old page is not what the show holds: the goal is counted by the other tablet already.
+            assert ck_press(server, jar, old, "score-home", "2", "sport=basketball", 20).why.starts_with("Somebody changed this number meanwhile.")
+            let html = page_text(server, "/clocks", jar)
+            for (op, on, more, why) in [("score-home", "-1", "sport=basketball", "This is the limit for the chosen sport."), ("period-step", "1", "sport=basketball", "This is the limit for the chosen sport."),
+                ("score-home-set", "", "sport=soccer&home=100", "The chosen sport allows at most 99 points."), ("score-home-set", "", "sport=soccer&home=x", "Enter a whole number."),
+                ("score-home", "50", "", "Reload this page."), ("score-name", "", "", "Reload this page.")] {
+                let reply = ck_press(server, jar, html, op, on, more, 30)
+                assert !reply.ok && reply.why.starts_with(why) && reply.why.contains("|")
+            }
+            assert MixerProbe.sent().len() == steps.len()
+            // Home and away at the same moment are two numbers, so both count.
+            assert ck_press(server, jar, html, "score-home", "3", "sport=basketball", 31).ok && ck_press(server, jar, html, "score-away", "2", "sport=basketball", 32).ok
+            assert "${ck_value(1)}|${ck_value(2)}" == "3|2"
+            html = page_text(server, "/clocks", jar)
+            // The show itself refuses: said in the page's words, not in the show's.
+            MixerProbe.refuse("conflict")
+            let refused = ck_press(server, jar, html, "score-home", "1", "sport=basketball", 40).why
+            assert refused.starts_with("The show changed or does not allow this now.") && !refused.contains("private")
+        } } }
+    }
+}
+
+test "web clocks: a viewer sees why every button is off, and an operator why the score is" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, CountedReads, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(ck_config("overtime"), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, ClocksShow } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let boss = extract(authenticate(server, "boss"), COOKIE)
+            let whole = page_text(server, "/clocks", boss)
+            // A period without a number cannot be counted from, but a new one can be typed.
+            assert ck_press(server, boss, whole, "period-step", "1", "", 1).why.starts_with("This is not a number now. Type a new one and press Set.")
+            assert ck_press(server, boss, whole, "period-set", "", "sport=basketball&period=2", 5).ok && MixerProbe.sent().len() == 1
+            let viewer = extract(authenticate(server, "watch"), COOKIE)
+            let html = page_text(server, "/clocks", viewer)
+            assert wg_check("clocks viewer", html) > 10
+            for label in ["Start", "Pause", "Reset", "−1 min", "+1 s"] { assert wg_off(html, label) == "Not available: only an operator or an administrator runs the clocks." }
+            assert html.contains("<p class='note'>Not available: only an operator or an administrator runs the clocks.</p>") && html.contains("Your role cannot see scoreboards here.") && !html.contains("Hawks")
+            assert wg_off(page_text(server, "/clocks?lang=es", viewer), "Iniciar") == "No disponible: solo un operador o un administrador maneja los relojes."
+            // The same request as an operator's page sends, with the viewer's own key.
+            assert ck_press(server, viewer, html, "clock-start", "", "", 2).why.starts_with("Your role may not do this.")
+            let operator = extract(authenticate(server, "switch"), COOKIE)
+            let seen = page_text(server, "/clocks", operator)
+            assert seen.contains("Hawks") && wg_off(seen, "+1") == "Not available: only graphics or an administrator changes the score." && wg_off(seen, "Start") == ""
+            assert !seen.contains("data-op='score-zero'") && !seen.contains("name='home'")
+            assert ck_press(server, operator, seen, "score-home", "1", "", 3).why.starts_with("Your role may not do this.")
+            assert MixerProbe.sent().len() == 1
+        } } }
+    }
+}
+
+test "web clocks: a title behind a padlock shows its numbers, and every button says why it is off" {
+    let locked = freemix.engine.step(ck_show(), .SetEditLock { scope: .Input(ck_input(2)), locked: true }).show
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, CountedReads, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(freemix.control.ControlConfig.demo().with_initial_show(locked), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, ClocksShow } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "boss"), COOKIE)
+            let html = page_text(server, "/clocks", jar)
+            assert wg_check("clocks locked", html) > 10 && html.contains("id='now-home' dir='auto'>8</b>")
+            for label in ["+1", "−1", "Next", "Previous"] { assert wg_off(html, label) == "Not available: this input is locked against edits." }
+            assert html.contains("<p class='note'>Not available: this input is locked against edits.</p>") && !html.contains("data-op='score-zero'")
+            // The clock is not part of the title. An old page that still has the buttons gets the same reason.
+            assert wg_off(html, "Start") == ""
+            assert ck_press(server, jar, html, "score-home", "1", "sport=basketball", 1).why.starts_with("This title or the whole project is locked against edits.")
+            assert MixerProbe.sent().is_empty() && ck_value(1) == "8"
+        } } }
+    }
+}
+
+test "web clocks: tablets that ask together share one build, each with its own key, until something changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, CountedReads, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(ck_config(), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, ClocksShow } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let one = extract(authenticate(server, "boss"), COOKIE)
+            let two = extract(authenticate(server, "boss"), COOKIE)
+            let first = page_text(server, "/clocks", one)
+            assert ClockReads.total() == 1
+            let second = page_text(server, "/clocks", two)
+            assert ClockReads.total() == 1 && rm_key(second) != rm_key(first) && !second.contains(rm_key(first))
+            assert second.replace(rm_key(second), rm_key(first)) == first
+            wg_policy("clocks shared", server.call(get("/clocks", two)), second)
+            // Another role, another language and another address see their own page.
+            let operator = extract(authenticate(server, "switch"), COOKIE)
+            assert wg_off(page_text(server, "/clocks", operator), "+1") == "Not available: only graphics or an administrator changes the score."
+            assert !page_text(server, "/clocks", extract(authenticate(server, "watch"), COOKIE)).contains("Hawks")
+            assert page_text(server, "/clocks?lang=es", two).contains(">Relojes y marcador</a>") && page_text(server, "/clocks?input=3", two).contains("no longer a title")
+            assert ClockReads.total() == 5
+            // The other tablet's press is on the next answer, without a wait.
+            assert ck_press(server, two, second, "score-home", "2", "sport=basketball", 1).ok
+            assert page_text(server, "/clocks", one).contains("id='now-home' dir='auto'>10</b>") && ClockReads.total() == 6
+            // Clocks move without a change: a copy ends after 250 ms.
+            std.sys.Clock.Test.advance(std.time.millis(249))
+            let _ = page_text(server, "/clocks", two)
+            assert ClockReads.total() == 6
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            let _ = page_text(server, "/clocks", two)
+            assert ClockReads.total() == 7
+            // Without a sign-in there is no copy either.
+            assert !server.get("/clocks").body_text()?.contains("Hawks") && ClockReads.total() == 7
+        } } }
+    }
+}

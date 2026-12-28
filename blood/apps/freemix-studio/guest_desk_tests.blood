@@ -148,13 +148,13 @@ test "guest studio: admission needs a ready guest and sends the prepared switche
     gdt_read(mut s, data, 10_100, next)
     assert gdt_why(s, data, GD_ADMIT).contains("Already") && gdt_why(s, data, GD_MIC).is_empty()
 
-    for (part, word) in [(0u64, "microphone"), (1u64, "speaker"), (2u64, "slow"), (3u64, "echo"), (4u64, "lost"), (5u64, "device check")] {
+    for (part, word) in [(0u64, "microphone"), (1u64, "speaker"), (2u64, "slow"), (3u64, "camera"), (4u64, "lost"), (5u64, "device check")] {
         let p = gdt_person(3, .None)
         let r = p.report ?? freemix.protocol.GuestDeviceReport { camera: .Unknown, microphone: .Unknown, speaker: .Unknown, audio_on: false, video_on: false }
         if part == 0 { r.microphone = .Disabled }
         if part == 1 { r.speaker = .Unknown }
         if part == 2 { r.round_trip_ms = .Some(301) }
-        if part == 3 { r.echo_loss_db10 = .Some(199) }
+        if part == 3 { r.camera = .Unavailable }
         p.report = if part == 5 { .None } else { .Some(r) }
         if part == 4 { p.connected = false }
         assert guest_desk_unready(p).contains(word)

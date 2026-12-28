@@ -207,7 +207,7 @@ test "native media pages: every guest control says why it is off, and no reason 
         }
         for id in GUIDE_GUEST_FIELDS { mpt_known(id, guide_guest_reason(pair.0, pair.1, 0, id)) }
     }
-    for why in ["Not ready: no device check yet / sin comprobar", "Not ready: echo; needs headphones / eco; usar auriculares"] { mpt_known("admit", guide_guest_sentence(why)) }
+    for why in ["Not ready: no device check yet / sin comprobar", "Not ready: connection too slow / conexión lenta"] { mpt_known("admit", guide_guest_sentence(why)) }
 }
 
 test "native media pages: every angle control says why it is off, in both languages" {

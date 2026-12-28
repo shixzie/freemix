@@ -31,11 +31,13 @@ priv fn german() -> Vec<freemix.catalog.Catalog> {
 }
 
 test "catalogs: served pages are right to left in the pseudo-locale and keep their language" {
+    let sessions = session_table()
+    defer end_sessions(move sessions)
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable,
         freemix.catalog.Catalogs.Loaded(german()) } {
-        provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser } { provide { http.Exchange.FromApp } {
+        provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser(sessions) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
             for path in ["/operator", "/inputs", "/status", "/whoami", "/tally", "/titles", "/mixer"] {
@@ -107,11 +109,13 @@ priv fn arabic() -> Vec<freemix.catalog.Catalog> {
 }
 
 test "catalogs: a browser without a chosen language is sent to its own, once" {
+    let sessions = session_table()
+    defer end_sessions(move sessions)
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable,
         freemix.catalog.Catalogs.Loaded(arabic()) } {
-        provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser } { provide { http.Exchange.FromApp } {
+        provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser(sessions) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             for row in [("ar-EG,ar;q=0.9", "/operator", "/operator?lang=ar"), ("es-MX,es", "/inputs?live=1", "/inputs?lang=es-MX&live=1"), ("ar", "/tally/1", "/tally/1?lang=ar")] {
                 let sent = server.call(http.TestReq.get(row.1).header("Accept-Language", row.0))
@@ -129,11 +133,13 @@ test "catalogs: a browser without a chosen language is sent to its own, once" {
 }
 
 test "catalogs: the light gets its words beside a script that keeps its hash" {
+    let sessions = session_table()
+    defer end_sessions(move sessions)
     provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
         freemix.api.TokenAuthenticator.Memory(bindings()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
         freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable,
         freemix.catalog.Catalogs.Loaded(arabic()) } {
-        provide { TallyDesk.Live, WebPreviews.Off, LocalizedBrowser } { provide { http.Exchange.FromApp } {
+        provide { TallyDesk.Live, WebPreviews.Off, LocalizedBrowser(sessions) } { provide { http.Exchange.FromApp } {
             let server = http.TestServer.new()?
             let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
             let scripts: Vec<str> = []
