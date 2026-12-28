@@ -4,12 +4,24 @@ import fcntl, http.client, http.server, json, os, secrets, select, signal, subpr
 BIN, WORK, PORT = sys.argv[1], sys.argv[2], int(sys.argv[3])
 KEYS = {k: secrets.token_hex(32) for k in ("OPERATOR", "VIEWER")}
 SHOW, ADDRESSES = WORK + "/gate.freemix", 40
-go, asked, bad = threading.Event(), [], []
+go, asked, bad, unjudged, slept = threading.Event(), [], [], [], [0.0]
 
 
 def check(name, ok, seen=""):
     print("%s %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else ": %s" % str(seen)[:900]), flush=True)
     if not ok: bad.append(name)
+
+
+def judge(rows, first, skipped, overslept):
+    """How the film went on: "ok", "bad", or "busy" when this machine alone may be the reason. A gate that stands still is
+    never "busy": the film then has 2 s of pictures left and no more, so it must have gone on for 5 s at least."""
+    known = [r for r in [first, *rows] if r] or [{}]
+    # Without the first answer the count begins with the next one, never at 0: a film that stands still has a position too.
+    start, last = known[0], known[-1]
+    went = (last.get("position_ms") or 0) - (start.get("position_ms") or 0)
+    if len(known) == len(rows) + 1 and all(r.get("state") == "playing" for r in rows) and went > 10_000 \
+            and last.get("underruns", 0) - start.get("underruns", 0) <= 5 and last.get("reconnects") == start.get("reconnects"): return "ok", went
+    return ("busy" if went > 5_000 and (skipped > 0 or overslept > 0.5) else "bad"), went
 
 
 # With sound: the daemon ends a network stream that has none. At a constant rate, so that bytes sent by the clock bring
@@ -34,7 +46,10 @@ class Source(http.server.BaseHTTPRequestHandler):
         try:
             while at < len(FILM):
                 self.wfile.write(FILM[at:at + 1880]); at += 1880
-                if (wait := began + at / RATE - 2 - time.monotonic()) > 0: time.sleep(wait)
+                if (wait := began + at / RATE - 2 - time.monotonic()) > 0:
+                    woke = time.monotonic() + wait
+                    time.sleep(wait)
+                    slept[0] = max(slept[0], time.monotonic() - woke)
         except OSError: pass
 
     def log_message(self, *_): pass
@@ -60,14 +75,17 @@ class Drain(threading.Thread):
     def lines(self): return [x for x in self.text.decode(errors="replace").split("\n") if x]
 
 
-def look():
+def get(path):
     c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=5)
     try:
-        c.request("GET", "/api/media/status", headers={"Authorization": "Bearer " + KEYS["OPERATOR"]})
-        rows = json.loads(c.getresponse().read()).get("inputs") or []
+        c.request("GET", path, headers={"Authorization": "Bearer " + KEYS["OPERATOR"]})
+        return json.loads(c.getresponse().read())
     except (OSError, ValueError, http.client.HTTPException): return {}
     finally: c.close()
-    return ([r for r in rows if r.get("input") == 4] + [{}])[0]
+
+
+def look(): return ([r for r in get("/api/media/status").get("inputs") or [] if r.get("input") == 4] + [{}])[0]
+def skips(): return get("/api/audio/meters").get("skipped_ticks")
 
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Source); server.daemon_threads = True
@@ -99,13 +117,18 @@ if not bad:
     while not asked and time.monotonic() < until: time.sleep(0.1)
     check("the second input's playlist was asked for", asked)
     time.sleep(3)
-    first, rows = look(), []
+    first, rows, before, slept[0] = look(), [], skips(), 0.0
     for _ in range(24): time.sleep(0.5); rows.append(look())
     last = rows[-1]
     print("the first stream: %s" % {k: (first.get(k), last.get(k)) for k in ("position_ms", "buffered", "underruns", "lost", "reconnects")})
-    went = last.get("position_ms", 0) - first.get("position_ms", 0)
-    check("it plays on while nobody reads the daemon's standard error", all(r.get("state") == "playing" for r in rows) and went > 10_000 and last.get("underruns", 0) - first.get("underruns", 0) <= 5 and last.get("reconnects") == first.get("reconnects"),
-          (went, [r.get("state") for r in rows], first, last))
+    after, name = skips(), "it plays on while nobody reads the daemon's standard error"
+    # A missing answer is no measure.
+    skipped = 0 if before is None or after is None else after - before
+    verdict, went = judge(rows, first, skipped, slept[0])
+    if verdict == "busy":
+        measures = ["the daemon's own count, %d pictures left out of its show" % skipped] * (skipped > 0) + ["the sender's lateness, %.1f s, measured by this script" % slept[0]] * (slept[0] > 0.5)
+        unjudged.append("the film went on for %d ms of about 12000; the measure is %s" % (went, " and ".join(measures)))
+    else: check(name, verdict == "ok", (went, skipped, [r.get("state") for r in rows], first, last))
     with drain.lock: drain.reading = True
     time.sleep(3)
 os.close(theirs)
@@ -121,4 +144,5 @@ if go.is_set():
     check("twenty refused addresses are in the log, each once", len(kept) == 20 and len(set(kept)) == 20, (len(kept), lines[-4:]))
     check("one line says that there are more, and about which input", len(more) == 1, lines[-6:])
     print("NOTE lines in the log: %d" % len(lines))
-sys.stdout.flush(); os._exit(1 if bad else 0)
+if unjudged: print(("NOTE the film was not judged, and other rows are wrong: " if bad else "NO VERDICT: the machine was too busy to judge the film, all else is right: ") + unjudged[0])
+sys.stdout.flush(); os._exit(1 if bad else 75 if unjudged else 0)

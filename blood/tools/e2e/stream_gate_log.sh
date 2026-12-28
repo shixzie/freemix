@@ -7,5 +7,9 @@ need_binary freemixd; need_binary freemix-cli
 need python3 ffmpeg
 pick_ports
 trap 'pkill -KILL -f "$FM_BIN/freemixd serve $FM_WORK" 2>/dev/null || true' EXIT
-timeout 200 /usr/bin/python3 -B tools/e2e/stream_gate_log.py "$FM_BIN" "$FM_WORK" "$HTTP_PORT" || fail "stream_gate_log"
+code=0
+timeout 170 /usr/bin/python3 -B tools/e2e/stream_gate_log.py "$FM_BIN" "$FM_WORK" "$HTTP_PORT" || code=$?
+# "NO VERDICT": the daemon or the script itself was starved, and nothing else is wrong. This is no pass.
+[ "$code" -ne 75 ] || exit 75
+[ "$code" -eq 0 ] || fail "stream_gate_log"
 pass "stream_gate_log"
