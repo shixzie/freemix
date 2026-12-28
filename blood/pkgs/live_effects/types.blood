@@ -76,9 +76,13 @@ pub enum State { Starting, Warming, On, Slow, Waiting, Disabled, Closed }
 
 /// A refused edit leaves the previous renderer live. Waiting means that the
 /// edit compiled and takes over once the effect is drawn long enough.
-/// Unavailable means the active helper failed or missed its warm-up budget.
+/// Unavailable means that the active helper failed or is too slow. Recovered
+/// means that a slow one keeps up again.
 @derive(Eq, Show)
-pub enum Edit { Applied, Refused { detail: str }, Unavailable { detail: str }, Waiting }
+pub enum Edit { Applied, Refused { detail: str }, Unavailable { detail: str }, Waiting, Recovered }
+
+/// The words of Unavailable that Recovered takes back.
+pub const TOO_SLOW: str = "The effect is too slow: its layer is plain until it keeps up"
 
 /// One complete show moment. Pixel arrays are straight RGBA8, top row first.
 pub struct Request {

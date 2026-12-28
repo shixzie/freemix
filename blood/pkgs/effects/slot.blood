@@ -8,10 +8,6 @@ namespace freemix.effects
 priv const START_MS: u64 = 15_000
 /// A picture that takes this long hangs.
 priv const HANG_MS: u64 = 2_000
-/// This many pictures in time, one after the other, end the warm-up.
-pub const WARM_PICTURES: u64 = 5
-/// A plug-in that never gets there is too slow for the show.
-priv const WARM_MS: u64 = 10_000
 priv const PIPE_BYTES: u64 = 16_384
 /// The helper's exit codes that say why.
 pub const EXIT_MEMORY: u8 = 23
@@ -38,7 +34,7 @@ pub enum FxState {
     /// It draws, and its pictures are not shown yet.
     Warming
     On
-    /// Warm-up did not end: too slow for this show.
+    /// Too slow for this show, in the warm-up or later. It still draws, and its pictures are not shown until it keeps up.
     Slow
     /// It failed and starts again by itself.
     Waiting
@@ -100,9 +96,7 @@ pub struct FxSlot {
     priv buffer: Vec<u8>
     priv done: Option<FxPicture> = .None
     priv calling: Option<u64> = .None
-    priv warm: u64 = 0
-    priv warm_ms: u64 = 0
-    priv slow: bool = false
+    priv pace: Pace = Pace {}
     priv fault: Option<FxFault> = .None
     priv guilty: Option<u64> = .None
     priv starts: u64 = 0
@@ -121,9 +115,7 @@ pub fn FxSlot.new(move program: str, move plug: FxPlug, layer: u64, width: u64, 
 }
 
 priv fn FxSlot.cool(mut s: FxSlot) {
-    s.warm = 0
-    s.warm_ms = 0
-    s.slow = false
+    s.pace = Pace {}
 }
 
 /// One fresh, confined software process per file. This slot never draws.
@@ -156,8 +148,8 @@ pub fn FxSlot.state(s: FxSlot) -> FxState {
     if s.cleanup.is_some() || s.refused || s.gate.is_quarantined() { return .Disabled }
     if s.child is .None { return if s.starts == 0 { .Starting } else { .Waiting } }
     if !s.ready { return .Starting }
-    if s.slow { return .Slow }
-    if s.warm >= WARM_PICTURES { .On } else { .Warming }
+    if s.pace.slow { return .Slow }
+    if s.pace.on() { .On } else { .Warming }
 }
 
 pub fn FxSlot.report(s: FxSlot) -> FxReport {
@@ -346,7 +338,6 @@ priv fn FxSlot.drive(mut s: FxSlot, now_us: u64) -> bool needs { freemix.process
     busy = s.flush(child)? || busy
     if !s.ready && now_ms.saturating_sub(s.started_ms) >= START_MS { fail FxFault.Hung }
     if s.asked is .Some((_, _, _, at)) && now_us.saturating_sub(at) >= HANG_MS * 1_000 { fail FxFault.Hung }
-    if s.ready && s.warm < WARM_PICTURES && !s.slow && s.warm_ms != 0 && now_ms.saturating_sub(s.warm_ms) >= WARM_MS { s.slow = true }
     busy
 }
 
@@ -453,10 +444,7 @@ priv fn FxSlot.hear(mut s: FxSlot, head: FxHead, pid: i32, now_us: u64) needs { 
             s.showable = s.state() == .On
             s.drawn += 1
             s.last_us = now_us.saturating_sub(at)
-            if s.warm < WARM_PICTURES {
-                if s.warm_ms == 0 { s.warm_ms = std.num.max(1, at / 1_000) }
-                s.warm = if s.last_us <= s.budget_us { s.warm + 1 } else { 0 }
-            }
+            s.pace.count(s.last_us, s.budget_us, now_us)
             s.done = .Some(FxPicture { number: head.number, width: head.width, height: head.height, pixels: move pixels })
         }
     }

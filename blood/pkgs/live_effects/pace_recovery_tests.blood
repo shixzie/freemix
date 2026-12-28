@@ -1,0 +1,23 @@
+namespace freemix.live_effects
+
+test "slow effects: one that keeps up again is shown again, and the notice is taken back" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wash.fs"])?
+        let ports = ports_for(1)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0])
+        rt_save("wash.fs", "one that tires")?
+        rt_run(ports, mut workers, mut survey, 2_500, [0])
+        assert edit_result(ports[0]) == .Some(.Unavailable { detail: TOO_SLOW }) && status(ports[0]) == .Slow
+        rt_run(ports, mut workers, mut survey, 8_000, [0])
+        assert edit_result(ports[0]) == .Some(.Recovered) && status(ports[0]) == .On
+        assert workers[0].log.len() == 2 && workers[0].log[0].contains("too slow, its layer is plain: the last picture took 1")
+        assert workers[0].log[1] == "visual effect wash.fs: keeps up again and is shown"
+        // The same helper all the time, and no second change of mind.
+        rt_run(ports, mut workers, mut survey, 5_000, [0])
+        assert edit_result(ports[0]) == .None && status(ports[0]) == .On && RtScript.starts() == 2
+        assert drain(mut workers)
+    } } }
+}

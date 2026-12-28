@@ -207,6 +207,21 @@ switch the effect off, apply the correction, then switch it back on.
 The worker warms up again. Unrelated show edits leave it disabled.
 A grant change needs a daemon restart.
 
+An effect is shown after five pictures in time, one after the other. The
+time counts only while its layer is drawn, so an effect that waits off
+the air or between two fades does not become slow. It is slow if it has
+not got there after ten seconds of drawing, or if later more than one
+picture in five is late for a while: five late ones in a row, or fourteen
+pictures of which every other one is late. One late picture now and then
+changes nothing. A slow effect keeps getting the pictures, but its layer
+stays plain, so the picture does not flicker between the two. The slot's
+`show.visual_notice` says "The effect is too slow: its layer is plain
+until it keeps up", and the daemon's log says how long the last picture
+took. After fifty pictures in time it is shown again and the notice goes.
+Each time that it turns slow again it needs twice as many, up to 3,200.
+With `follow` a lighter shader that is saved meanwhile takes over as
+usual.
+
 ### Recalling a single control
 
 In Studio's Cue Editor choose **Visual control** and enter

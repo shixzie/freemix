@@ -1,0 +1,77 @@
+namespace freemix.effects
+
+priv const PACE_BUDGET: u64 = 20_000
+
+/// Counts one answer for each letter: `t` in time, `l` late, one every 20 ms.
+priv fn pace_run(mut p: Pace, mut now_us: u64, answers: str, times: u64 = 1) {
+    for _ in 0..times {
+        for i in 0..answers.len() {
+            now_us += 20_000
+            p.count(if answers.byte(i) == 't' { 5_000 } else { PACE_BUDGET + 1 }, PACE_BUDGET, now_us)
+        }
+    }
+}
+
+test "effect pace: five in time in a row end the warm-up, and a late one starts it again" {
+    let p = Pace {}
+    let now = 1_000_000u64
+    pace_run(mut p, mut now, "ttttlttt")
+    assert !p.on() && !p.slow
+    pace_run(mut p, mut now, "tt")
+    assert p.on()
+}
+
+test "effect pace: the warm-up is judged by its time of drawing and not by the time between" {
+    let p = Pace {}
+    let now = 1_000_000u64
+    // Two pictures an hour, each time one of them late, for a day.
+    for _ in 0..24 {
+        pace_run(mut p, mut now, "tl")
+        now += 3_600_000_000
+    }
+    assert !p.slow && !p.on() && p.tried_us < 2_000_000
+    // Ten seconds of pictures that never come in time are the end of it.
+    pace_run(mut p, mut now, "l", 450)
+    assert !p.slow
+    pace_run(mut p, mut now, "l", 100)
+    assert p.slow && !p.on()
+}
+
+test "effect pace: every other picture late ends it, five in a row at once, and one in six never" {
+    let p = Pace {}
+    let now = 1_000_000u64
+    pace_run(mut p, mut now, "ttttt")
+    pace_run(mut p, mut now, "tttttl", 10_000)
+    assert p.on() && !p.slow
+    let even = p
+    let row = p
+    pace_run(mut even, mut now, "tl", 5)
+    assert even.on()
+    pace_run(mut even, mut now, "tl", 3)
+    assert even.slow && !even.on()
+    pace_run(mut row, mut now, "ttttllll")
+    assert row.on()
+    pace_run(mut row, mut now, "l")
+    assert row.slow
+}
+
+test "effect pace: a slow effect comes back after fifty in time, then after a hundred, and starts afresh when it was steady" {
+    let p = Pace {}
+    let now = 1_000_000u64
+    pace_run(mut p, mut now, "ttttt")
+    for need in [50u64, 100, 200, 400, 800, 1_600, 3_200, 3_200] {
+        pace_run(mut p, mut now, "lllllll")
+        assert p.slow
+        // Still alternating, it stays away.
+        pace_run(mut p, mut now, "tl", 200)
+        assert p.slow
+        pace_run(mut p, mut now, "t", need - 1)
+        assert p.slow
+        pace_run(mut p, mut now, "t")
+        assert p.on()
+    }
+    pace_run(mut p, mut now, "t", STEADY_PICTURES)
+    pace_run(mut p, mut now, "lllllll")
+    pace_run(mut p, mut now, "t", AGAIN_PICTURES)
+    assert p.on()
+}

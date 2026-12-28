@@ -25,6 +25,8 @@ priv struct RtChild {
     heavy: bool
     renamed: bool
     unused: bool
+    tires: bool
+    drawn: u64 = 0
     stopped: bool = false
 }
 
@@ -66,7 +68,9 @@ priv fn rt_answer(mut c: RtChild, now: u64) -> bool {
     let answer = freemix.picture_ring.Answer { request: order.tag.request, slot: order.slot, sum: .Some(sum) }
     let said: Vec<u8> = []
     rt_say(mut said, head, answer.encode())
-    if c.heavy {
+    c.drawn += 1
+    // After ten good pictures every other one is late, for fifty of them.
+    if c.heavy || (c.tires && c.drawn > 10 && c.drawn <= 60 && c.drawn % 2 == 0) {
         c.later = move said
         c.due = now + 100_000_000
     } else { c.says.push_bytes(said) }
@@ -90,7 +94,7 @@ priv layer RtHelpers: freemix.process.Processes, RtScript needs { std.sys.Fs, st
         rt_say(mut hello, freemix.effects.FxHead { kind: .Hello }, std.bytes.of_str(report.line()))
         children.with { mut list =>
             list.push(RtChild { says: hello.clone(), broken: shader.contains("missingInk"), heavy: shader.contains("heavy"),
-                renamed: shader.contains("renamed"), unused: shader.contains("more fields") })
+                renamed: shader.contains("renamed"), unused: shader.contains("more fields"), tires: shader.contains("tires") })
             list.len()
         }
     }

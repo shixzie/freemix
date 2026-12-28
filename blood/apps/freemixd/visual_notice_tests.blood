@@ -11,6 +11,15 @@ test "visual edits: the statistics have the whole words of a compile error" {
         let _ = visual_result(mut rack.slots[0], 0, 1)
         assert vw_notices(rack) == [told] && rack.slots[0].refused == 1
     }
+    provide { VwEdits([freemix.live_effects.Edit.Recovered, .Unavailable { detail: freemix.live_effects.TOO_SLOW }, .Recovered]) } {
+        // It takes back its own words only.
+        let _ = visual_result(mut rack.slots[0], 0, 2)
+        assert vw_notices(rack) == [told]
+        let _ = visual_result(mut rack.slots[0], 0, 3)
+        assert vw_notices(rack) == ["The effect is too slow: its layer is plain until it keeps up"]
+        let _ = visual_result(mut rack.slots[0], 0, 4)
+        assert vw_notices(rack).is_empty() && rack.slots[0].reloads == 0
+    }
     // The names in other rows stay short.
     assert plain_subject("0123456789012345678901234567890123456789").len() == 32
 }

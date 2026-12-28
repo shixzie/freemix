@@ -135,11 +135,18 @@ priv fn report_state(p: Port, mut a: Approval) {
         let unused = a.slot.ignored()
         log_ignored(mut a, unused)
     }
+    if previous == .Slow && next == .On {
+        log_line(mut a, "keeps up again and is shown")
+        // An edit that was just applied or refused is the newer word.
+        let _ = p.edits.try_send(Edit.Recovered)
+        return
+    }
     if next != .Disabled && next != .Waiting && next != .Slow { return }
     let r = a.slot.report()
     if r.starts == 0 { return }
     if next == .Slow {
-        notify_edit(p, .Unavailable { detail: "The effect missed the picture budget" })
+        log_line(mut a, "too slow, its layer is plain: the last picture took ${r.last_us} us of ${a.config.budget_us}")
+        notify_edit(p, .Unavailable { detail: TOO_SLOW })
     } else if r.fault.is_some() {
         log_fault(mut a, r.fault)
         notify_edit(p, .Unavailable { detail: failure_message(r.fault) })

@@ -1,0 +1,74 @@
+namespace freemix.effects
+
+// Whether an effect keeps up, judged by its answers alone. Time in which nobody asks for a picture says nothing: a layer
+// can be off the air for an hour, and a transition effect draws for a second at a time.
+//
+//   Warm    after WARM_PICTURES in time, one after the other. From then on its pictures are shown.
+//   Slow    when the warm-up has taken WARM_US of drawing, or on the air when more than one picture in five is late for
+//           a while: a late one counts LATE_COST, one in time takes one off, and LATE_LIMIT ends it. So five late ones
+//           end it at once, every other one late after 14 pictures, and one late picture now and then never does.
+//           The layer then shows its plain picture all the time instead of changing between the two.
+//   Again   a slow effect still gets the pictures. It is shown again after AGAIN_PICTURES in time, where a late one
+//           takes five back. That number doubles each time that it turns slow again, up to AGAIN_MOST, so an effect at
+//           the edge does not come and go. After STEADY_PICTURES on the air it starts from the beginning.
+
+/// This many pictures in time, one after the other, end the warm-up.
+pub const WARM_PICTURES: u64 = 5
+/// A plug-in that never gets there is too slow for the show.
+priv const WARM_US: u64 = 10_000_000
+/// A longer pause between two pictures is no time in which it draws.
+priv const PAUSE_US: u64 = 1_000_000
+priv const LATE_COST: u64 = 4
+priv const LATE_LIMIT: u64 = 20
+priv const AGAIN_PICTURES: u64 = 50
+priv const AGAIN_MOST: u64 = 3_200
+priv const STEADY_PICTURES: u64 = 3_000
+
+@derive(Copy, Eq, Show)
+priv struct Pace {
+    /// Pictures in time towards the number that it needs.
+    warm: u64 = 0
+    need: u64 = WARM_PICTURES
+    slow: bool = false
+    late: u64 = 0
+    /// On the air since it was shown last.
+    steady: u64 = 0
+    /// What it needs the next time that it turns slow.
+    again: u64 = AGAIN_PICTURES
+    /// The time that the warm-up took so far, and its last answer.
+    tried_us: u64 = 0
+    answered_us: u64 = 0
+}
+
+priv fn Pace.on(p: Pace) -> bool { !p.slow && p.warm >= p.need }
+
+priv fn Pace.fall(mut p: Pace) {
+    p.slow = true
+    p.warm = 0
+    p.late = 0
+    p.steady = 0
+    p.need = p.again
+    p.again = std.num.min(p.again * 2, AGAIN_MOST)
+}
+
+/// One answer that took `took_us` and came at `now_us`.
+priv fn Pace.count(mut p: Pace, took_us: u64, budget_us: u64, now_us: u64) {
+    let timely = took_us <= budget_us
+    if p.on() {
+        p.late = if timely { p.late.saturating_sub(1) } else { p.late + LATE_COST }
+        p.steady = p.steady.saturating_add(1)
+        if p.steady >= STEADY_PICTURES { p.again = AGAIN_PICTURES }
+        if p.late >= LATE_LIMIT { p.fall() }
+        return
+    }
+    if p.slow {
+        p.warm = if timely { p.warm + 1 } else { p.warm.saturating_sub(5) }
+        if p.warm >= p.need { p.slow = false }
+        return
+    }
+    let since = now_us.saturating_sub(p.answered_us)
+    p.tried_us += if p.answered_us != 0 && since < PAUSE_US { since } else { took_us }
+    p.answered_us = now_us
+    p.warm = if timely { p.warm + 1 } else { 0 }
+    if p.warm < p.need && p.tried_us >= WARM_US { p.fall() }
+}
