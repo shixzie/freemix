@@ -320,6 +320,7 @@ pub layer PairedBrowser: http.App needs {
 } {
     let store: std.sync.Shared<std.sync.Mutex<Vec<Session>>> = session_table()
     defer end_sessions(move store)
+    // bandage-ignore-next-line code-duplication -- a layer holds its own state and routes; `LocalizedBrowser` has the same ones
     let room: std.sync.Mutex<RoomDesk> = room_desk()
     let copies: std.sync.Mutex<DeskCopies> = desk_copies()
 
