@@ -2,9 +2,9 @@ namespace freemix.api
 
 // AllOff on an authority whose disk is slow: every answer comes later, and it takes no command behind another one.
 
-priv struct VltDesk { stuck: u8, sent: Vec<freemix.protocol.CommandPayload>, asked: Vec<str> }
+priv struct VltDesk { stuck: u8, sent: Vec<freemix.protocol.CommandPayload>, asked: Vec<str>, waits: Vec<u64> }
 
-priv fn vlt_desk(stuck: u8) -> std.sync.Mutex<VltDesk> { std.sync.Mutex.new(VltDesk { stuck, sent: [], asked: [] }) }
+priv fn vlt_desk(stuck: u8) -> std.sync.Mutex<VltDesk> { std.sync.Mutex.new(VltDesk { stuck, sent: [], asked: [], waits: [] }) }
 
 /// None: ask again.
 priv fn vlt_answer(mut desk: VltDesk, command: freemix.protocol.CommandMessage) -> Option<freemix.protocol.CommandResult> {
@@ -31,6 +31,12 @@ priv layer LateAuthority(stuck: u8): freemix.ingress.Authority, VotDesk {
         state.with { mut desk => desk.sent.push(cmd.payload.clone()) }
         fail freemix.ingress.AuthorityError.Pending
     }
+    fn linger(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        let _ = caller
+        let _ = cmd
+        state.with { mut desk => desk.waits.push(desk.sent.len()) }
+        fail freemix.ingress.AuthorityError.Pending
+    }
     fn outcome(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, last: bool) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
         let _ = caller
         let _ = last
@@ -44,6 +50,7 @@ priv layer LateAuthority(stuck: u8): freemix.ingress.Authority, VotDesk {
         freemix.ingress.EventPage { batches: [], latest_revision: 7, available_from_revision: 1, caught_up: true }
     }
     fn sent() -> Vec<freemix.protocol.CommandPayload> { state.with { desk => desk.sent.clone() } }
+    fn waits() -> Vec<u64> { state.with { desk => desk.waits.clone() } }
 }
 
 test "vmix overlay: AllOff sends every off at once to a slow show, goes on past a channel that refuses and names it" {
@@ -64,10 +71,11 @@ test "vmix overlay: AllOff sends every off at once to a slow show, goes on past 
     }
 }
 
-test "vmix overlay: AllOff over HTTP, which gives one answer, sends every off also when none of them is answered in time" {
+test "vmix overlay: AllOff over HTTP, which gives one answer, sends every off first and waits one time, also when none of them is answered then" {
     provide { std.sys.Random.Live, LateAuthority(0), ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
         let answer = http.call(http.Method.Get, "/api?Function=OverlayInputAllOff", "Authorization: Bearer test-token")
         assert VotDesk.sent() == vot_offs([2, 5, 7])
-        assert response_body(answer) != "OK" && response_body(answer).contains("overlay 2: ")
+        assert VotDesk.waits() == [6]
+        assert response_body(answer).contains("overlay 2: outcome unknown: ")
     }
 }

@@ -76,6 +76,8 @@ priv struct VotMoved { snapshot: freemix.protocol.SnapshotMessage, revision: u64
 
 priv service VotDesk {
     fn sent() -> Vec<freemix.protocol.CommandPayload>
+    /// How many commands had been sent each time that a caller waited for an answer.
+    fn waits() -> Vec<u64> { [] }
 }
 
 priv fn vot_moved(gone: u8, stuck: u8) -> std.sync.Mutex<VotMoved> {

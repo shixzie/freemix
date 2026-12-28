@@ -110,9 +110,23 @@ fn VmixRow.finish(mut row: VmixRow, mut presets: VmixPresets) needs { VmixHost }
 
 fn VmixRow.stands_apart(row: VmixRow, at: u64) -> bool { at < row.apart.len() && row.apart[at].is_some() }
 
-/// Like `finish`, for the commands that stand apart: each is sent, also if nobody knows yet what became of the one before.
+/// Like `finish`, for the commands that stand apart. All are sent before the first answer is waited for, and the caller waits
+/// one time for all of them: what has no answer then is told as unknown, and may still be carried out.
 fn VmixRow.finish_apart(mut row: VmixRow) needs { freemix.ingress.Authority } fails { ApiError } {
-    while row.stands_apart(row.done) { row.take(try freemix.ingress.submit_now(row.sender(row.done), row.commands[row.done]))? }
+    let answers: Vec<Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>> = []
+    while row.stands_apart(answers.len()) {
+        let at = answers.len()
+        answers.push(try freemix.ingress.Authority.submit(row.sender(at), row.commands[at]))
+    }
+    let waited = false
+    for at in 0..answers.len() {
+        if answers[at] is .Err(.Pending) {
+            answers[at] = if waited { try freemix.ingress.Authority.outcome(row.caller, row.commands[at], true) }
+                else { try freemix.ingress.Authority.linger(row.sender(at), row.commands[at]) }
+            waited = true
+        }
+        row.take(answers[at])?
+    }
 }
 
 /// The first is on its way. What stands apart enters the authority's queue by itself.
