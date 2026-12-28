@@ -221,8 +221,8 @@ def judge(name, caller, listener, start):
           % (FPS, name, len(judged), len(rows) / 50, len(faults) - len(judged), len(caller.lates), max([l for _, l in caller.lates], default=0) * 1000, caller.waited, caller.left * PIECE / 48))
     for at, what in judged[:6]:
         print("    after %.1f s: %s" % (at - start, what))
-    print("    microphone to listener %.0f ms at the start, %.0f at the end, %.0f to %.0f between; the daemon counts %s ticks without enough sound"
-          % (statistics.median(waits[:10]), statistics.median(waits[-10:]), min(waits), max(waits), "no" if told is None else told), flush=True)
+    print("    microphone to listener %.0f ms at the start, %.0f at the end, %.0f to %.0f between; %s"
+          % (statistics.median(waits[:10]), statistics.median(waits[-10:]), min(waits), max(waits), "this daemon has no count of ticks without enough sound" if told is None else "the daemon counts %d ticks without enough sound" % told), flush=True)
     out = []
     if judged:
         out.append("%s has %d faults" % (name, len(judged)))
