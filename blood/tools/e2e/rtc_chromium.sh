@@ -29,15 +29,14 @@ run() {
     PROBE_PID=$!
     i=0
     until grep -q '^probe: http' "$FM_WORK/$name.err"; do i=$((i + 1)); [ $i -lt 100 ] || { echo "FAIL $name: probe did not start"; cat "$FM_WORK/$name.err"; return 1; }; sleep 0.1; done
-    HOME="$FM_WORK" chromium --headless=new --no-sandbox --disable-gpu --no-first-run --disable-extensions \
+    python3 -B tools/e2e/chromium_start.py "$name" --headless=new --no-sandbox --disable-gpu --no-first-run --disable-extensions \
         --use-fake-device-for-media-stream --use-fake-ui-for-media-stream --autoplay-policy=no-user-gesture-required \
-        --user-data-dir="$FM_WORK/$name.profile" --remote-debugging-port=0 \
         "http://127.0.0.1:$port/?seconds=$seconds&$query" >"$FM_WORK/$name.chrome" 2>&1 &
     CHROME_PID=$!
     code=0; wait "$PROBE_PID" || code=$?
     PROBE_PID=""
     stop
-    rm -rf "$FM_WORK/$name.profile"
+    rm -rf "$FM_WORK/$name.profile" "$FM_WORK/$name.home"
     [ "$code" -eq 0 ] || { echo "FAIL $name: probe exit $code"; tail -5 "$FM_WORK/$name.out"; head -c 20000 "$FM_WORK/$name.err"; tail -15 "$FM_WORK/$name.chrome"; return 1; }
 }
 judge() { python3 -I tools/e2e/rtc_judge.py "$FM_WORK/$1.out" "$1" "$2" || { grep "^probe:" "$FM_WORK/$1.err"; return 1; }; }

@@ -38,8 +38,8 @@ web_runs() {
     for tool in python3; do command -v "$tool" >/dev/null || { echo "FAIL $tool is missing"; exit 1; }; done
     [ "$FM_WEB_BROWSER" != chromium ] || web_install chromium chromium
     # Ubuntu's Chromium is a snap with a /tmp of its own: this script would never see its profile there.
-    if [ "$FM_WEB_BROWSER" = chromium ] && [ "$(readlink -f "$(command -v chromium)")" = /usr/bin/snap ]; then
-        case "$FM_WORK/" in "$HOME"/[!.]*) ;; *) echo "NEEDS FM_WORK in a folder of $HOME, or a Chromium that is no snap"; exit 77 ;; esac
+    if [ "$FM_WEB_BROWSER" = chromium ]; then
+        python3 -B tools/e2e/chromium_start.py --place || exit 77
     fi
     needs="freemix-web-probe"
     [ "$FM_WEB_SERVER" = probe ] || needs="$needs freemixd freemix-cli"

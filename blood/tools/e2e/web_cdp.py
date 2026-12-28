@@ -3,6 +3,7 @@
 Standard library only. Shared by the web_*_chromium.py scripts.
 """
 import base64, json, os, queue, re, shutil, signal, socket, struct, subprocess, sys, threading, time, urllib.request
+import chromium_start
 
 WORK = os.environ["FM_WORK"]
 BIN = os.environ["FM_BIN"]
@@ -160,28 +161,12 @@ class Socket:
 
 class Browser:
     def __init__(self, name="chromium", trust=None, relay=None):
-        self.profile = os.path.join(WORK, name + ".profile")
-        shutil.rmtree(self.profile, ignore_errors=True)
-        home = os.path.join(WORK, name + ".home")
-        shutil.rmtree(home, ignore_errors=True)
-        store = os.path.join(home, ".pki", "nssdb")
-        os.makedirs(store)
-        if trust:
-            # As if the operator had installed it: a trusted root for web sites, in this home only.
-            for step in (["-N", "--empty-password"], ["-A", "-t", "C,,", "-n", "FreeMix", "-i", trust]):
-                subprocess.run(["certutil", "-d", "sql:" + store] + step, check=True, capture_output=True)
-        env = dict(os.environ, HOME=home)
-        start = ["chromium"]
-        if trust and os.path.realpath(shutil.which("chromium") or "") == "/usr/bin/snap":
-            # Snap gives its programs the account's own home, where this root must not go. So HOME is set inside the snap.
-            start = ["snap", "run", "--shell", "chromium", "-c", 'HOME=$1; export HOME; shift; exec "$SNAP/bin/chromium.launcher" "$@"', "sh", home]
-        self.child = subprocess.Popen(
-            start + ["--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--disable-extensions",
-             "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-dev-shm-usage",
-             "--host-resolver-rules=" + ("MAP 127.0.0.1:%d %s:%d, MAP * ~NOTFOUND" % (relay.port, relay.address, relay.port) if relay
-                                         else "MAP mixer.local 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"),
-             "--user-data-dir=" + self.profile, "--remote-debugging-port=0", "about:blank"],
-            env=env, stdout=subprocess.DEVNULL, stderr=open(os.path.join(WORK, name + ".log"), "ab"), start_new_session=True)
+        self.begin(name, ["--host-resolver-rules=" + ("MAP 127.0.0.1:%d %s:%d, MAP * ~NOTFOUND" % (relay.port, relay.address, relay.port) if relay
+                                                      else "MAP mixer.local 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1")], trust)
+
+    def begin(self, name, words, trust):
+        """Starts it with `words` and the root `trust`, if any, and speaks to it."""
+        self.child, self.profile = chromium_start.start(WORK, name, words, trust)
         ports = os.path.join(self.profile, "DevToolsActivePort")
         wait("Chromium starts", 40, lambda: os.path.exists(ports) and open(ports).read().count("\n") >= 1)
         port = open(ports).read().split()[0]
