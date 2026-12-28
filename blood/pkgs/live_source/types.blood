@@ -136,6 +136,8 @@ pub struct SourceSpec {
     /// Wait for the sender on the URL's address instead of calling it.
     pub srt_listener: bool = false
     pub device_mode: Option<freemix.devices.VideoMode> = .None
+    /// How a camera stores its pictures; interlaced ones are made whole. A clip and an address say it themselves.
+    pub scan: freemix.types.ScanMode = .Progressive
     /// Decoded frames held ahead (2..=MAX_BUFFER_FRAMES), fewer where they would take more than 64 MiB: a
     /// 2160p30 source holds four. For live inputs this bounds latency, but a URL
     /// whose media keeps coming in bursts holds up to two seconds for as long as it does.

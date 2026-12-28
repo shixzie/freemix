@@ -69,6 +69,8 @@ priv struct Source {
     rgba: Option<freemix.types.ColorMetadata> = .None
     /// FFmpeg has yet to describe the first picture, and so to say what the 16-bit codes of this URL mean.
     unread_line: bool = false
+    /// The stream sends interlaced pictures. See `learn_fields`.
+    woven: bool = false
     /// What the last description of a URL's first picture asked for, and how often that was not what the
     /// pipe carried. See `url_form`.
     form: Option<freemix.types.PixelFormat> = .None
@@ -399,6 +401,12 @@ priv fn release_child(child: u64) needs { freemix.process.Processes } fails { So
 /// How often a parked source looks whether its file is still the same.
 priv const PARK_LOOK_NS: u64 = 200_000_000
 
+priv fn ask_filters(mut s: Source) needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
+    s.probe = []
+    s.child = .Some(spawn("ffmpeg", ["-hide_banner", "-filters"], true, false)?)
+    s.stage = .Listing
+}
+
 /// Starts decoding the current clip or live input, or probing a clip not seen before.
 priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sys.Env, std.sys.Fs, FileBirths } fails { SourceError } {
     s.moved_at = now
@@ -428,15 +436,8 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
         audio = audio && found.audio
         if s.spec.require_video && !video { fail SourceError.MissingStream }
         if video && s.spec.video is .Some(canvas) {
-            let tool: Deinterlacer = if s.deinterlacer is .Some(t) { t } else {
-                if found.fields != .Whole {
-                    s.probe = []
-                    s.child = .Some(spawn("ffmpeg", ["-hide_banner", "-filters"], true, false)?)
-                    s.stage = .Listing
-                    return
-                }
-                .Missing
-            }
+            if found.fields != .Whole && s.deinterlacer.is_none() { return ask_filters(mut s)? }
+            let tool = s.deinterlacer ?? Deinterlacer.Missing
             look = picture_of(found, canvas, tool)
             s.decoder = clip_decoder(s.spec, found, s.hardware_failed)?
         }
@@ -484,6 +485,14 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
         if s.parked {
             s.stage = .Waiting { until: now + PARK_LOOK_NS }
             return
+        }
+    }
+    if is_live(s) && video && s.spec.video is .Some(c) {
+        look.fields = live_fields(s)
+        if look.fields != .Whole {
+            if s.deinterlacer.is_none() { return ask_filters(mut s)? }
+            look.deinterlacer = s.deinterlacer ?? .Missing
+            look.both = live_doubled(s.spec, c)
         }
     }
     if s.spec.input is .Url(_) && video && s.spec.video is .Some(c) && c.deep { look.deep = .Some(url_signal(c.height, url_form(s, c))) }
@@ -849,7 +858,9 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
         }
         let .Some(child) = s.child else { fail SourceError.Process }
         feed_script(mut s, child)?
-        if s.stage == .Running && learn_signal(mut s, child) {
+        let again = s.stage == .Running && learn_signal(mut s, child)
+        if s.stage == .Running && learn_fields(mut s, child)? { again = true }
+        if again {
             // Nothing was shown yet. A server gets a moment to see that the first caller left.
             drop_child(mut s, mut dead)
             flush(mut s)
