@@ -1,0 +1,80 @@
+namespace freemix.live_video
+
+// A show's 8-bit recording played again as an input, both ends as the daemon runs them.
+
+priv const SIT_W: u64 = 256
+priv const SIT_H: u64 = 64
+
+priv fn sit_red(x: u64) -> bool { x % 25 < 12 }
+
+/// Red less blue on the middle line.
+priv fn sit_value(p: [u8], x: u64) -> f64 {
+    let at = (SIT_H / 2 * SIT_W + x) * 4
+    p[at].to_f64() - p[at + 2].to_f64()
+}
+
+test "chroma siting: a recording played again as an input keeps its colour edges" {
+    provide { DeepIoHost } { provide { freemix.process.Processes.Posix } { provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+        let must = std.sys.Env.var("FM_REQUIRE_FFMPEG") == .Some("1")
+        let caps = freemix.live_sink.Sinks.probe() catch { _ => {
+            assert !must
+            std.sys.Stdio.eprintln("skipped: no usable FFmpeg")
+            return
+        } }
+        let tmp = std.test.TempDir.with_prefix("fmsited")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let shown: Vec<u8> = []
+        for _ in 0..SIT_H { for x in 0..SIT_W { if sit_red(x) { shown.push_bytes([255u8, 0, 0, 255]) } else { shown.push_bytes([0u8, 0, 255, 255]) } } }
+        let sound: Vec<f32> = Vec.filled(1920 * 2, 0.0f32)
+        for encoder in [freemix.live_sink.SinkEncoder.X264, .X265] {
+            if !caps.has_encoder(encoder) { continue }
+            let path = "${std.test.TempDir.path(tmp)}/${encoder.name()}.mp4"
+            let into = freemix.live_sink.Sinks.open(freemix.live_sink.SinkSpec {
+                target: .File { path: path.clone(), container: .Mp4, wav: .None }
+                width: SIT_W, height: SIT_H, fps_num: 25, fps_den: 1, encoder, video_kbps: 20_000
+            })?
+            for _ in 0..6u64 {
+                for _ in 0..4000 {
+                    if freemix.live_sink.Sinks.status(into)?.queued_frames < 4 { break }
+                    freemix.live_sink.Sinks.pump(5000)?
+                }
+                assert freemix.live_sink.Sinks.push(into, shown, sound)? == .Queued
+            }
+            freemix.live_sink.Sinks.stop(into)?
+            for _ in 0..8000 {
+                freemix.live_sink.Sinks.pump(5000)?
+                if freemix.live_sink.Sinks.status(into)?.ended { break }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            assert freemix.live_sink.Sinks.reap(into)?.status.phase == .Finished
+            let from = freemix.live_source.Sources.open(freemix.live_source.SourceSpec {
+                input: .Clips { clips: [freemix.live_source.Clip { path }], repeat: false }
+                video: .Some(freemix.live_source.Canvas { width: SIT_W, height: SIT_H, rate: freemix.types.FPS_25 })
+            })?
+            let seen: Vec<u8> = []
+            for _ in 0..5000 {
+                freemix.live_source.Sources.poll(20)
+                let block = freemix.live_source.Sources.read(from, 0)?
+                if block.image is .Some(f) { seen = f.data.clone(); break }
+                if block.state is .Ended | .Failed { .. } { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+            freemix.live_source.Sources.close(from)?
+            assert seen.len() == shown.len()
+            // An edge that lies late by s leaves s times its step too little.
+            let (total, edges, far) = (0.0f64, 0.0f64, 0.0f64)
+            for x in 8..SIT_W - 8 {
+                let step = sit_value(shown, x) - sit_value(shown, x - 1)
+                if step == 0.0 { continue }
+                let missing = 0.0f64
+                for i in x - 5..x + 5 { missing += sit_value(shown, i) - sit_value(seen, i) }
+                total += missing / step
+                edges += 1.0
+                // Two pixels from an edge the colour is whole again.
+                far = std.f64.max(far, std.f64.max((sit_value(shown, x + 3) - sit_value(seen, x + 3)).abs(), (sit_value(shown, x - 4) - sit_value(seen, x - 4)).abs()))
+            }
+            std.sys.Stdio.eprintln("chroma siting round trip ${encoder.name()}: edges ${total / edges} pixels late, ${far} codes off beside them")
+            assert (total / edges).abs() < 0.1 && far <= 16.0
+        }
+    } } }
+}

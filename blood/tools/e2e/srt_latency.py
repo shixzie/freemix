@@ -32,7 +32,15 @@ def middle(x):
 
 def child_alone(latency):
     p = port(socket.SOCK_DGRAM)
-    vf = "fps=30/1:start_time=0,scale=iw*sar:ih,setsar=1,scale=%d:%d:force_original_aspect_ratio=decrease,format=rgba,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black@0" % (W, H, W, H)
+    # As `stream_picture` of pkgs/live_source writes it.
+    keeps = "eq(sar,1)*eq(min(%d/w,%d/h),1)*(eq(w,%d)+eq(mod(w,2),0))" % (W, H, W)
+    fit = ("setsar='if(%s,1,sar*1000)':max=1000000,scale=w='if(eq(sar,1),iw,min(%d,2*round(%d*dar/2000)))':h='if(eq(sar,1),ih,min(%d,round(%d*1000/dar)))'"
+           ":in_h_chr_pos=0:out_h_chr_pos=128,") % (keeps, W, H, H, W)
+    moved = "gt(hsub,1)*eq(sar,1)"
+    k = "if(%s,2*floor(iw/2)-2,2)" % moved
+    seat = ("split=3[ca][cb][cc];[ca]crop='{k}':ih:0:0:exact=1[cd];[cb]crop='{k}':ih:'2*{m}':0:exact=1[ce];[cc]crop='iw-{k}':ih:'{k}':0:exact=1[cf];"
+            "[cd][ce]blend=c1_opacity=0.75:c2_opacity=0.75[cg];[cg][cf]hstack,setsar=1,scale=in_h_chr_pos=128,").format(k=k, m=moved)
+    vf = "fps=30/1:start_time=0," + fit + seat + "format=rgba,pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black@0" % (W, H)
     r = subprocess.Popen(["ffmpeg", "-nostdin", "-hide_banner", "-nostats", "-v", "error", "-filter_threads", "2", "-threads", "2", "-protocol_whitelist", "pipe,srt", "-format_whitelist", "concat,mpegts", "-safe", "0",
                           "-f", "concat", "-i", "pipe:0", "-map", "0:V:0", "-vf", vf, "-fps_mode", "passthrough", "-c:v", "rawvideo", "-f", "rawvideo", "pipe:1",
                           "-map", "0:a:0", "-af", "aresample=48000:async=1:first_pts=0", "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le", "-f", "f32le", "-y", "/dev/null"],
