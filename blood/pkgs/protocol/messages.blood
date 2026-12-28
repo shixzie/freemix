@@ -600,6 +600,8 @@ pub struct InputLifecycleStatus {
     pub closed: bool,
     pub offline: Option<str>,
     pub preparing: bool = false,
+    /// Plays a network stream that has no sound. Never beside `offline`, `preparing` or `closed`.
+    pub silent: bool = false,
 }
 
 @derive(Eq, Show, std.Json)

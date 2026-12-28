@@ -156,6 +156,7 @@ priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.pro
     else if s.offline is .Some(reason) {
         parts.push("${freemix.ui.guide_text("OFFLINE", "SIN CONEXIÓN").pick(lang)}: ${offline_text(reason).pick(lang)}")
     } else if s.preparing { parts.push(freemix.ui.guide_text("Preparing", "Preparando").pick(lang)) }
+    if s.silent { parts.push(freemix.ui.guide_text("No sound in the stream", "La señal no tiene sonido").pick(lang)) }
     if s.paused { parts.push(freemix.ui.guide_text("Paused", "En pausa").pick(lang)) }
     let freeze = freeze_state_text(input_freeze_state(view, row.input.value))
     if !freeze.is_empty() { parts.push(freeze) }

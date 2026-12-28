@@ -1037,6 +1037,16 @@ import, besides the existing add, remove, rename, and reorder):
   network URL retries=N` in `freemix-cli`): then every one of these reasons
   stays until the input is closed and opened. Offline
   is runtime state and never persisted.
+  The same report has a list `silent` of the inputs that play a network stream
+  without sound; it is left out when there is none, and each row's lifecycle
+  has `silent` for a client that joins. Such an input is on air: its pictures
+  move, silence takes the place of the sound, and nothing is tried again. So it
+  is not `network_unavailable`, not a stall, not `preparing`, and never in the
+  list beside one of these. A stream that has a sound track in which nobody
+  speaks is not `silent` either. The daemon asks for sound at each new
+  connection, and never during one: sound that a sender adds later is heard once
+  the input was closed and opened, or lost and found again. A client that does
+  not know the word shows an input that plays, and nothing of its sound.
 - Realization: a paused input holds its last frame (its media transport
   stops moving while it keeps its play state); a closed input releases its
   source (the engine drops the media transport and reports one `media`

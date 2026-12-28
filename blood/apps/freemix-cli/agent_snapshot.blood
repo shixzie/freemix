@@ -64,6 +64,7 @@ priv struct AgentInputView {
     offline: bool
     offlineReason: Option<str>
     preparing: bool
+    silent: bool
     frozen: bool
     freeze: str
     freezeReason: Option<str>
@@ -87,7 +88,7 @@ priv fn agent_input_view(s: freemix.protocol.SnapshotMessage, row: freemix.proto
         color: agent_display_name(row.lifecycle.color_label), movie: row.movie, live: row.input == s.realized_program,
         preview: row.input == s.realized_preview, locked: s.edit_locks.project || s.edit_locks.is_input_locked(row.input),
         paused: row.lifecycle.paused, closed: row.lifecycle.closed, offline: row.lifecycle.offline.is_some(), offlineReason,
-        preparing: row.lifecycle.preparing, frozen,
+        preparing: row.lifecycle.preparing, silent: row.lifecycle.silent, frozen,
         freeze: if freeze is .Declined(_) { "declined" } else { freeze.token() }, freezeReason, look, reload: s.media_reload.contains(row.input), delayFrames,
     }
 }

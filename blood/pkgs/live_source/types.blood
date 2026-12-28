@@ -103,7 +103,8 @@ pub struct Growth {
 }
 
 /// Request video, audio or both. A clip lacking one of two requested streams supplies
-/// transparent frames or silence for it; a URL lacking one fails with MissingStream.
+/// transparent frames or silence for it. A URL lacking sound supplies silence too, and one lacking pictures fails
+/// with MissingStream.
 pub struct SourceSpec {
     pub input: Input
     pub video: Option<Canvas> = .None
@@ -246,6 +247,8 @@ pub struct SourceStatus {
     pub parked: bool = false
     /// The mode that a camera was opened in, when it was asked for a format.
     pub camera: Option<CameraOpen> = .None
+    /// The network stream has no sound, so silence goes with its pictures.
+    pub silent: bool = false
 }
 
 /// Media ingestion through FFmpeg children. Clips advance only as they are read, so neither

@@ -1,0 +1,11 @@
+namespace freemix_studio_main
+
+test "inputs board: an input that plays without sound says so in both languages" {
+    let view = input_check_view()
+    let row = view.catalogue[0].clone()
+    row.lifecycle.silent = true
+    assert input_state_text(view, row).contains("No sound in the stream") && !input_state_text(view, row).contains("OFFLINE")
+    assert input_state_text(view, row, .Es).contains("La señal no tiene sonido")
+    row.lifecycle.silent = false
+    assert !input_state_text(view, row).contains("sound")
+}

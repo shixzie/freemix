@@ -1,0 +1,17 @@
+namespace freemix.gateway
+
+test "web inputs: a stream without sound says so in both languages" {
+    let row = "{\"id\":3,\"name\":\"Gate\",\"category\":\"\",\"color_label\":\"\",\"paused\":false,\"closed\":false,\"offline\":null,\"preparing\":false,\"movie\":false}"
+    let text = "{\"revision\":3,\"show_name\":\"Gala\",\"desired_program\":1,\"desired_preview\":2,\"realized_program\":1,\"realized_preview\":2,\"fade_to_black_active\":false,\"fade_to_black_numerator\":0,\"recording_active\":true,\"streaming_active\":false,\"undo_depth\":0,\"redo_depth\":0,\"frame_rate_num\":30,\"frame_rate_den\":1,\"inputs\":[${row}],\"overlays\":[]}"
+    let state = std.json.decode<freemix.api.ApiStatusView>(text)?
+    let who = freemix.api.ApiWhoAmI { kind: "session", principal_id: 2, session_id: 2, role: "viewer" }
+    // An older server says nothing of it.
+    assert !state.inputs[0].silent
+    for (es, words) in [(false, "No sound in the stream"), (true, "La señal no tiene sonido")] {
+        let ctx = Context { path: "/inputs", es, live: false, csrf: "c", paired: true, deck: false, focus: 0, offset: 0, done: false }
+        state.inputs[0].silent = false
+        assert !mix_read(dashboard(ctx, state, who, .None), es).contains("<p>${words}</p>")
+        state.inputs[0].silent = true
+        assert mix_read(dashboard(ctx, state, who, .None), es).contains("<p>${words}</p>")
+    }
+}

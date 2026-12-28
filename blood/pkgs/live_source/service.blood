@@ -51,6 +51,7 @@ priv fn move_to(mut s: Source, mut dead: Vec<u64>, clip: u64, at_ms: u64) needs 
     s.base_ms = at_ms
     s.fault = .None
     s.attempts = 0
+    s.silent = false
     s.stage = .Waiting { until: 0 }
 }
 
@@ -226,6 +227,7 @@ priv fn status_of(s: Source) -> SourceStatus {
         tls_unchecked: s.spec.input is .Url(url) && (tls_unchecked(url) || (s.listed && url.starts_with("https://")))
         parked: s.parked
         camera: camera_mode(s)
+        silent: s.silent
     }
 }
 
@@ -268,7 +270,7 @@ priv fn relieve(mut t: Table, now: u64) needs { freemix.process.Processes } {
         let spec = s.spec.clone()
         spec.retries = 0
         spec.paused = false
-        let fresh = Source { id: t.next, spec, repeat: false, paused: false, probes: Map.new(), woven: true, listed: s.listed,
+        let fresh = Source { id: t.next, spec, repeat: false, paused: false, probes: Map.new(), woven: true, listed: s.listed, silent: s.silent,
             proven: s.proven, deinterlacer: s.deinterlacer, form: s.form, form_known: s.form_known,
             relief: .For { id: s.id, was: s.generation, since: 0, until: now + RELIEF_NS } }
         t.next += 1

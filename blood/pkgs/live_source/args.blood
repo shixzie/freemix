@@ -242,8 +242,9 @@ priv fn decode_options(mut args: Vec<str>, spec: SourceSpec, video: bool, hardwa
 /// FFmpeg options for one run. `video` and `audio` say which streams this run decodes, and
 /// `channels` how many of a discrete source's channels.
 priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio: bool, channels: u64 = 2, look: Picture = Picture {}, listed: bool = false, decoder: VideoDecoder = .Software) -> Vec<str> fails { SourceError } {
-    // SRT says why it refused a caller only as a warning.
-    let level = if spec.input is .Url(url) && url.starts_with("srt://") && !spec.srt_listener { "warning" } else { "error" }
+    // SRT says why it refused a caller only as a warning, and a playlist's filter which stream is not there.
+    let level = if spec.input is .Url(url) && (url.starts_with("srt://") && !spec.srt_listener ||
+        video && audio && (listed || is_playlist(url))) { "warning" } else { "error" }
     let described = spec.input is .Url(_) && video && look.deep.is_some()
     let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", if described { "info" } else { level.clone() }, "-filter_threads", "2"]
     // The description of the first picture is wanted, not a line twice a second.
