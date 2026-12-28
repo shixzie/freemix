@@ -32561,6 +32561,62 @@ msgctxt "studio.4a12fdf4d96b"
 msgid "The show did not start"
 msgstr "لم يبدأ العرض"
 
+msgctxt "studio.e7b77e80c2df"
+msgid "freemixd was ready, but ended before a window could open."
+msgstr "كان freemixd جاهزًا، لكنه انتهى قبل أن تُفتح أي نافذة."
+
+msgctxt "studio.c164d63581ba"
+msgid "freemixd could not be started."
+msgstr "تعذّر بدء freemixd."
+
+msgctxt "studio.04a0ef74b70d"
+msgid "Studio could not start the show: {message}"
+msgstr "تعذّر على Studio بدء العرض: {message}"
+
+msgctxt "studio.47a814c653f3"
+msgid "freemixd ended with exit code {code}."
+msgstr "انتهى freemixd برمز الخروج {code}."
+
+msgctxt "studio.4410f1380786"
+msgid "freemixd was ended by signal {number}."
+msgstr "أنهت إشارة النظام {number} برنامج freemixd."
+
+msgctxt "studio.85f38ef9437d"
+msgid "freemixd ended, and nothing says how."
+msgstr "انتهى freemixd، ولا شيء يبيّن كيف."
+
+msgctxt "studio.c58ebdaeaad1"
+msgid "freemixd was not ready after {seconds} seconds and was ended."
+msgstr "لم يصبح freemixd جاهزًا بعد {seconds} ثوانٍ، فأُنهي."
+
+msgctxt "studio.25788296ef0d"
+msgid "freemixd was not ready after {seconds} seconds and has not ended yet."
+msgstr "لم يصبح freemixd جاهزًا بعد {seconds} ثوانٍ، ولم ينتهِ بعد."
+
+msgctxt "studio.43a34fcfc98f"
+msgid "The last freemixd has not ended, so no other was started."
+msgstr "لم ينتهِ freemixd السابق، لذلك لم يبدأ غيره."
+
+msgctxt "studio.c158e178a289"
+msgid "The running freemixd ended while Studio joined it, but its project is still held, so no other was started."
+msgstr "انتهى freemixd العامل أثناء اتصال Studio به، لكن مشروعه ما زال محجوزًا، لذلك لم يبدأ غيره."
+
+msgctxt "studio.1a6cfccf7596"
+msgid "Studio joined the running freemixd, but its control address does not answer. The show was left running."
+msgstr "اتصل Studio ببرنامج freemixd العامل، لكن عنوان التحكم فيه لا يستجيب. تُرك العرض مستمرًا."
+
+msgctxt "studio.65c18944d626"
+msgid "The launch was cancelled."
+msgstr "أُلغي البدء."
+
+msgctxt "studio.d66b82bd9273"
+msgid "Studio lost sight of freemixd."
+msgstr "فقد Studio متابعة freemixd."
+
+msgctxt "studio.8f341105d573"
+msgid "The last that it wrote:"
+msgstr "آخر ما كتبه:"
+
 msgctxt "studio.76df4a08fe56"
 msgid "Use width x height and an exact rate from 12 to 240 frames per second, e.g. 1080x1920@60000/1001."
 msgstr "استخدم العرض x الارتفاع ومعدلًا دقيقًا من 12 إلى 240 إطارًا في الثانية، مثل 1080x1920@60000/1001."

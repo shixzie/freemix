@@ -243,7 +243,7 @@ test "supervisor stop: cancellation of a stuck daemon ends within the grace peri
 test "supervisor stop: cancellation before readiness stops the child and leaves a report" {
     let r = sst_run(SstScript { cancel_at: 5, ready: false })
     assert r.outcome == .Clean && r.seen.stops == 1 && r.seen.alive() == 0 && r.seen.children.len() == 1
-    assert r.reports == [LaunchReport.Failed("supervision was cancelled")].to_vec()
+    assert r.reports == [LaunchReport.Failed(launch_cancelled())].to_vec()
 }
 
 test "supervisor stop: a signal stops cleanly and is reported" {

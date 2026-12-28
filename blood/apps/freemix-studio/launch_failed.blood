@@ -17,16 +17,73 @@ priv fn stage_over(mut stage: LaunchStage) -> bool {
 }
 
 /// The first report came. Why nothing opens, or None: the window opens, or a signal ended the launch.
-priv fn stage_first(mut stage: LaunchStage, first: LaunchReport) -> Option<str> {
+priv fn stage_first(mut stage: LaunchStage, first: LaunchReport) -> Option<LaunchFailure> {
     match first {
         .Interrupted => .None,
         .Failed(why) => .Some(why.clone()),
         .Ready => {
-            if stage is .Over { return .Some("freemixd became ready, but ended before anything could open") }
+            if stage is .Over { return .Some(launch_too_short()) }
             stage = .Open
             .None
         }
     }
+}
+
+// ---- What happened ---------------------------------------------------------
+
+/// Why no window or prompt opened, for an alert. Standard error has its own lines, in English.
+@derive(Eq, Show)
+pub struct LaunchFailure {
+    pub what: freemix.ui.GuideText
+    /// The last that the daemon of this start wrote. English, and not always the reason.
+    pub words: str = ""
+}
+
+priv fn launch_not_started() -> LaunchFailure { LaunchFailure { what: freemix.ui.guide_text("freemixd could not be started.", "No se pudo iniciar freemixd.") } }
+
+/// `message` names the fault, in English.
+priv fn launch_refused(message: str) -> LaunchFailure {
+    LaunchFailure { what: freemix.ui.guide_text("Studio could not start the show: ${message}", "Studio no pudo iniciar el programa: ${message}") }
+}
+
+priv fn launch_ended_alone(exit: freemix.process.ProcExit) -> freemix.ui.GuideText {
+    match exit {
+        .Code { code } => freemix.ui.guide_text("freemixd ended with exit code ${code}.", "freemixd terminó con el código de salida ${code}."),
+        .Signal { number } => freemix.ui.guide_text("freemixd was ended by signal ${number}.", "La señal ${number} terminó freemixd."),
+        .Unknown => freemix.ui.guide_text("freemixd ended, and nothing says how.", "freemixd terminó y nada indica cómo."),
+    }
+}
+
+priv fn launch_silent(gone: bool) -> freemix.ui.GuideText {
+    let seconds = freemix.studio.STUDIO_STARTUP_TIMEOUT_MS / 1_000
+    if gone { freemix.ui.guide_text("freemixd was not ready after ${seconds} seconds and was ended.", "freemixd no estaba listo después de ${seconds} segundos y se terminó.") }
+    else { freemix.ui.guide_text("freemixd was not ready after ${seconds} seconds and has not ended yet.", "freemixd no estaba listo después de ${seconds} segundos y aún no ha terminado.") }
+}
+
+priv fn launch_still_there() -> LaunchFailure {
+    LaunchFailure { what: freemix.ui.guide_text("The last freemixd has not ended, so no other was started.", "El último freemixd no ha terminado, así que no se inició otro.") }
+}
+
+priv fn launch_joined_ended() -> LaunchFailure {
+    LaunchFailure { what: freemix.ui.guide_text("The running freemixd ended while Studio joined it, but its project is still held, so no other was started.",
+        "El freemixd en marcha terminó mientras Studio se unía a él, pero su proyecto sigue ocupado, así que no se inició otro.") }
+}
+
+priv fn launch_joined_silent() -> LaunchFailure {
+    LaunchFailure { what: freemix.ui.guide_text("Studio joined the running freemixd, but its control address does not answer. The show was left running.",
+        "Studio se unió al freemixd en marcha, pero su dirección de control no responde. El programa sigue en marcha.") }
+}
+
+priv fn launch_too_short() -> LaunchFailure {
+    LaunchFailure { what: freemix.ui.guide_text("freemixd was ready, but ended before a window could open.",
+        "freemixd estaba listo, pero terminó antes de que se pudiera abrir una ventana.") }
+}
+
+priv fn launch_cancelled() -> LaunchFailure { LaunchFailure { what: freemix.ui.guide_text("The launch was cancelled.", "Se canceló el inicio.") } }
+
+/// For a supervision that ended without a report.
+pub fn launch_lost() -> LaunchReport {
+    .Failed(LaunchFailure { what: freemix.ui.guide_text("Studio lost sight of freemixd.", "Studio perdió de vista freemixd.") })
 }
 
 // ---- What is told ----------------------------------------------------------
@@ -34,11 +91,6 @@ priv fn stage_first(mut stage: LaunchStage, first: LaunchReport) -> Option<str> 
 /// How many of the daemon's lines are told, and how much of each.
 priv const LAUNCH_LAST_LINES: u64 = 3
 priv const LAUNCH_LAST_WIDTH: u64 = 400
-
-priv fn launch_silent(gone: bool) -> str {
-    let what = "freemixd was not ready after ${freemix.studio.STUDIO_STARTUP_TIMEOUT_MS / 1_000} seconds"
-    if gone { "${what} and was ended" } else { "${what} and has not ended yet" }
-}
 
 /// What `freemixd` writes when a start goes well. It explains no failure.
 priv fn launch_notice(line: str) -> bool {
@@ -72,15 +124,16 @@ priv fn launch_last_words(words: str) -> str {
 
 priv fn launch_failed_title() -> freemix.ui.GuideText { freemix.ui.guide_text("The show did not start", "El programa no se inició") }
 
-/// `why` is a report of the supervision, in English: what happened, then the words of the daemon that this start ran.
-/// They are given as its words, for they need not be the reason.
-priv fn launch_failed_text(why: str) -> str {
-    let .Ok(end) = (try std.text.find(why, "\n")) else { return "${why}." }
-    "${why[0..end]}.\n\nThe last that it wrote:\n${why[end + 1..]}"
+/// What happened in the operator's language, then the daemon's words as it wrote them.
+priv fn launch_failed_text(why: LaunchFailure, lang: freemix.ui.GuideLanguage = .En) -> str needs { StudioWords } {
+    let what = StudioWords.say(why.what.pick(lang))
+    if why.words.is_empty() { return what }
+    let head = StudioWords.say(freemix.ui.guide_text("The last that it wrote:", "Lo último que escribió:").pick(lang))
+    "${what}\n\n${head}\n${why.words}"
 }
 
 /// Main thread only. Does nothing elsewhere than on a Mac.
-priv fn launch_failed_alert(why: str, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords, RejoinAlertKit } {
+priv fn launch_failed_alert(why: LaunchFailure, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords, RejoinAlertKit } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { return }
         let pool = OutputKit.pool()
@@ -89,6 +142,6 @@ priv fn launch_failed_alert(why: str, lang: freemix.ui.GuideLanguage) needs { Ou
         let _ = OutputKit.policy(app, 0)
         OutputKit.activate(app, true)
         let quit = freemix.ui.guide_text("Quit", "Salir")
-        let _ = rejoin_alert(launch_failed_title().pick(lang), launch_failed_text(why), [quit.pick(lang)].to_vec())
+        let _ = rejoin_alert(launch_failed_title().pick(lang), launch_failed_text(why, lang), [quit.pick(lang)].to_vec(), true)
     }
 }

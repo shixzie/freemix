@@ -143,7 +143,7 @@ priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
         .Ok(.None) => return 1u8,
         .Err(error) => {
             let code = refuse(error.message)
-            tell_launch_failed(opts, error.message)
+            tell_launch_failed(opts, launch_refused(error.message))
             return code
         }
     }
@@ -153,25 +153,25 @@ priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
 }
 
 /// Whoever started a window from Finder never sees standard error.
-priv fn tell_launch_failed(opts: StudioCliOptions, why: str) needs { std.sys.Host, OutputKit, StudioWords, RejoinAlertKit } {
+priv fn tell_launch_failed(opts: StudioCliOptions, why: LaunchFailure) needs { std.sys.Host, OutputKit, StudioWords, RejoinAlertKit } {
     if rejoin_asker(opts, std.sys.Stdio.is_tty(0)) == .Alert { launch_failed_alert(why, guidance_start(opts.language).language) }
 }
 
 /// The exit code, and why neither window nor prompt opened if none did.
-priv fn run_planned(opts: StudioCliOptions, plan: LaunchPlan) -> (u8, Option<str>)
+priv fn run_planned(opts: StudioCliOptions, plan: LaunchPlan) -> (u8, Option<LaunchFailure>)
     needs { freemix.vetting.FileTrial, DaemonDoor, std.Unsafe, GuestBoardKit, freemix.devices.KitSys, freemix.devices.ProducerSys, std.sys.Host, std.os.Libc, OutputKit, StudioWords, ProjectPanelKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
-    let control = plan.target() catch { error => return (refuse(error.message), .Some(error.message.clone())) }
-    let deck = plan.deck() catch { error => return (refuse(error.message), .Some(error.message.clone())) }
+    let control = plan.target() catch { error => return (refuse(error.message), .Some(launch_refused(error.message))) }
+    let deck = plan.deck() catch { error => return (refuse(error.message), .Some(launch_refused(error.message))) }
     // Only a supervised launch pairs the HTTP monitor and control socket.
     // Use the operator key even when the devices panel also has admin access.
     let graphics: Option<DeckTarget> = if opts.window && opts.snapshot.is_none() {
-        .Some(DeckTarget.open("127.0.0.1:${plan.control_port}", plan.operator_key()) catch { error => return (refuse(error.message), .Some(error.message.clone())) })
+        .Some(DeckTarget.open("127.0.0.1:${plan.control_port}", plan.operator_key()) catch { error => return (refuse(error.message), .Some(launch_refused(error.message))) })
     } else { .None }
     // Before `scope` starts a thread: see `hold_launch_signals`.
     let held = hold_launch_signals() catch {
         _ => {
             std.sys.Stdio.eprintln("freemix-studio: signals are unavailable")
-            return (1u8, .Some("signals are unavailable"))
+            return (1u8, .Some(launch_refused("signals are unavailable")))
         }
     }
     defer { std.sys.Signals.close(move held) ?? () }
@@ -188,7 +188,7 @@ priv fn run_planned(opts: StudioCliOptions, plan: LaunchPlan) -> (u8, Option<str
             if opened && !stop.is_closed() { std.sys.Process.exit(1) }
             outcome
         }
-        let first = reports.recv() catch { _ => LaunchReport.Failed("supervision ended") }
+        let first = reports.recv() catch { _ => launch_lost() }
         let result = 1u8
         let failed = stage.with { mut s => stage_first(mut s, first) }
         if first is .Ready && failed.is_none() {

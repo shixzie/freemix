@@ -1,21 +1,22 @@
 namespace freemix_studio_main
 
 /// What the operator reads when the first report of this run came, with the supervision over already.
-priv fn lft_alert(run: SstRun) -> str {
+priv fn lft_alert(run: SstRun, lang: freemix.ui.GuideLanguage = .En) -> str needs { StudioWords } {
     let stage = LaunchStage.Waiting
     assert !stage_over(mut stage) && run.reports.len() == 1
-    match stage_first(mut stage, run.reports[0]) { .Some(why) => launch_failed_text(why), .None => "" }
+    match stage_first(mut stage, run.reports[0]) { .Some(why) => launch_failed_text(why, lang), .None => "" }
 }
 
 test "launch failed: a wrong argument is told with the daemon's error, not with its hint about usage" {
     let run = sst_run(SstScript { crashes: 1_000, crash: .Code { code: 2 }, ready: false, words: .Usage })
     assert run.outcome == .GaveUp && run.outcome.exit_code(0) == 1
-    std.test.assert_eq("alert", lft_alert(run), "freemixd ended (exit code 2).\n\nThe last that it wrote:\nunknown option `--rejoin`")
+    std.test.assert_eq("alert", lft_alert(run), "freemixd ended with exit code 2.\n\nThe last that it wrote:\nunknown option `--rejoin`")
+    std.test.assert_eq("Spanish", lft_alert(run, .Es), "freemixd terminó con el código de salida 2.\n\nLo último que escribió:\nunknown option `--rejoin`")
 }
 
 test "launch failed: a crash is told as one, and what the daemon wrote before is not given as the reason" {
     let run = sst_run(SstScript { crashes: 1_000, crash: .Signal { number: 11 }, ready: false, words: .Opened })
-    std.test.assert_eq("alert", lft_alert(run), "freemixd ended (signal 11).\n\nThe last that it wrote:\nloaded existing bundle `/s/a.freemix` (schema 119)")
+    std.test.assert_eq("alert", lft_alert(run), "freemixd was ended by signal 11.\n\nThe last that it wrote:\nloaded existing bundle `/s/a.freemix` (schema 119)")
 }
 
 test "launch failed: a daemon that never answers is told as that, without the words of an earlier start" {
@@ -35,8 +36,8 @@ test "launch failed: the alert holds no key" {
 test "launch failed: a daemon that cannot be ended is told too, although the outcome has another name" {
     let run = sst_run(SstScript { ready: false, tough: 1_000 })
     assert run.outcome == .Stranded
-    assert lft_alert(run) == "the last freemixd has not ended, so no other was started."
-    for (script, words, told) in [(RjsScript { finds: [.Open], deaf: true, close_at: 1_000_000 }, "the show was left running.", "left running"),
+    assert lft_alert(run) == "The last freemixd has not ended, so no other was started."
+    for (script, words, told) in [(RjsScript { finds: [.Open], deaf: true, close_at: 1_000_000 }, "The show was left running.", "left running"),
         (RjsScript { finds: [.Open], deaf: true, close_at: 1_000_000, dies_after: 12, frees_after: 1_000_000 }, "so no other was started.", "still held")] {
         let (end, seen, reports) = rjs_run(script)
         assert end is .Ran(.Stranded) && reports.len() == 1 && seen.starts == 0
@@ -54,7 +55,7 @@ test "launch failed: the supervision ends the program only when a window or prom
     let late = LaunchStage.Waiting
     assert !stage_over(mut late) && stage_first(mut late, .Ready) is .Some(_)
     let failed = LaunchStage.Waiting
-    assert stage_first(mut failed, .Failed("why")) == .Some("why") && !stage_over(mut failed)
+    assert stage_first(mut failed, .Failed(launch_cancelled())) == .Some(launch_cancelled()) && !stage_over(mut failed)
     // The operator ended the launch and needs no explanation.
     let signal = LaunchStage.Waiting
     assert stage_first(mut signal, .Interrupted) is .None && !stage_over(mut signal)
@@ -70,5 +71,25 @@ test "launch failed: the daemon's last words are its error, or a few bounded lin
     assert launch_last_words("${start}panic: index out of range\n") == "panic: index out of range"
     assert launch_last_words("a\nb\nc\nd\ne") == "c\nd\ne" && launch_last_words("") == "" && launch_last_words("\n \n") == ""
     assert launch_last_words("x".repeat(1_000)).len() == LAUNCH_LAST_WIDTH + 3
-    assert launch_failed_text("signals are unavailable") == "signals are unavailable."
+}
+
+test "launch failed: the alert is in Spanish and Arabic too, but the daemon's words stay as they are" {
+    let all = [launch_not_started(), launch_refused("no FreeMix project at /s/a: b.freemix"), LaunchFailure { what: launch_ended_alone(.Code { code: 1 }) },
+        LaunchFailure { what: launch_ended_alone(.Signal { number: 9 }) }, LaunchFailure { what: launch_ended_alone(.Unknown) },
+        LaunchFailure { what: launch_silent(true) }, LaunchFailure { what: launch_silent(false) }, launch_still_there(), launch_joined_ended(),
+        launch_joined_silent(), launch_cancelled(), launch_too_short(), LaunchFailure { what: launch_failed_title() }].to_vec()
+    for f in all { assert launch_failed_text(f, .Es) != launch_failed_text(f) }
+    provide { WordsDisk } {
+        let .Some(root) = wt_root() else { assert false; return }
+        let (loaded, bad) = freemix.catalog.catalog_from_po("ar.po", "ar", std.sys.Fs.read_text("${root}/locale/ar.po")?)
+        assert bad.is_empty()
+        let .Some(c) = loaded else { assert false; return }
+        provide { StudioWords.Loaded(freemix.catalog.catalog_speech(c, "studio")) } {
+            for f in all { std.test.assert_msg(launch_failed_text(f) != f.what.en, "not translated: ${f.what.en}") }
+            assert launch_failed_text(all[1]).contains("no FreeMix project at /s/a: b.freemix")
+            // A word of the daemon that the catalogue has too is not translated.
+            let said = launch_failed_text(LaunchFailure { what: launch_silent(true), words: "Quit" })
+            assert !said.contains("The last that it wrote") && said.ends_with("\nQuit")
+        }
+    }
 }
