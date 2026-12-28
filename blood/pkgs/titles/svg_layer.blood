@@ -23,9 +23,9 @@ const MAX_SVG_DASHES: u64 = 64
 /// Something in the file that the drawing does without.
 @derive(Eq, Show, std.Json)
 pub enum SvgWarning {
-    /// An element of this name was left out, such as `text` or `image`.
+    /// An element of this name was left out: one that a title cannot draw, or an `image` whose picture is not in the file.
     Element { name: str }
-    /// A property was ignored, such as `filter`, `mask` or `clip-path`.
+    /// A property was ignored, such as `marker` or `mix-blend-mode`, or a `filter` with a step that a title does not have.
     Property { name: str }
     /// A reference to an id that the file does not have.
     MissingReference { id: str }

@@ -1630,7 +1630,7 @@ Where a limit names something that is still engineering work, the row cannot pas
 | IN-027 | Per-input triggers | exercised | 1.1 page 24 | S: each of the 12 triggers fires exactly once, within 1 frame of its moment |
 | IN-028 | PTZ cameras | adapter | 3.5; Studio mouse and arrow nudges and Preview positions have simulated coverage. Joystick, UVC PTZ and camera preset slots as inputs remain open. Native and physical checks pending. | P: stops within 200 ms of the stop request; preset within 0.5 degrees in 10 of 10; `unknown` after a lost answer |
 | IN-029 | Open meeting guests | adapter | 2.4, 7.1 | S: each way of joining, 5 of 5; P: back within 15 s after a change of network |
-| IN-030 | Archived-format inputs | exercised | needs no sitting: engineering work left (SWF and FLV are only reported) | S: 0 silent losses: every part left out is in the report |
+| IN-030 | Archived-format inputs | exercised | needs no sitting: engineering work left (only the first picture of a Flash movie is imported; never run on Windows) | S: 0 silent losses: every part left out is in the report |
 | SW-001 | Main preview/program switcher | exercised | 1.3, 4 | S: every cut on one frame, 100 of 100; four surfaces show the same state within 200 ms |
 | SW-002 | Transition family | exercised | 12.2; favourites are engineering work | S: length exact to the frame; 0 skipped pictures at 1080p60; judge Operator for the look |
 | SW-003 | Stingers | exercised | 12.2 | S: cut point exact to the frame in 20 of 20; 0 skipped with eight armed |
