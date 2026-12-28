@@ -201,6 +201,11 @@ An administrator may run `doctor` as root, so it starts nothing that a stranger 
 A browser that a running `freemixd` names with `--browser-engine` is REPORTED with its path, and started only if it is one of
 the seven. Its file is not opened. Any local account may call a process `freemixd` and give it any command line.
 
+A running daemon is REPORTED by the text of its link `/proc/N/exe` alone: this installation, from before the last one, or
+elsewhere. Until 28 December `doctor` started that link with `--version`, to learn the release, and so ran the program of any local
+account whose process had this name, as root when root called it. A LibreOffice that only `FREEMIX_SOFFICE` names is REPORTED too, and
+started only if it is the one that `PATH` or a usual place gives. `pdftoppm` and `mutool` are never started.
+
 ## 7. What was attacked, for how long, and the result
 
 Everything in this table ran on 24 December on the shared tree of 18:10Z, development builds, Debian 13 on kernel 7.0, unless

@@ -263,7 +263,13 @@ priv fn doctor_engine(named: Option<str>, mut out: Vec<DoctorRow>) needs { std.s
 priv fn doctor_slides(mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let path = std.sys.Env.var("PATH")
     let office = freemix.presentations.OfficeConverter.locate_in(std.sys.Env.var(freemix.presentations.CONVERTER_ENV), path.clone(), |p| p.starts_with("/") && doctor_runs(p))
-    if office is .Some(found) {
+    // Where it is without the setting. One that only the setting names is not started.
+    let usual = freemix.presentations.OfficeConverter.locate_in(.None, path.clone(), |p| p.starts_with("/") && doctor_runs(p))
+    let known = false
+    if office is .Some(found) && usual is .Some(place) { known = found.program() == place.program() }
+    if office is .Some(found) && !known {
+        out.push(doctor_untried("slides.office", found.program()))
+    } else if office is .Some(found) {
         let said = doctor_try(found.program(), ["--version"])
         let words = said.out.trim().split(" ")
         if said.code == .Some(0) && words.len() >= 2 { out.push(doctor_fine("slides.office", "LibreOffice ${words[1]}")) }
@@ -379,7 +385,7 @@ priv fn doctor_kernel(release: str) -> DoctorRow {
 
 /// A freemixd that runs now. `path` is where its program lies, None if this user may not see it,
 /// and `answer` is what that very program says of itself.
-priv struct DoctorDaemon { process: str, path: Option<str>, answer: Option<str> }
+priv struct DoctorDaemon { process: str, path: Option<str> }
 
 priv fn doctor_running(own: str, daemons: Vec<DoctorDaemon>) -> Vec<DoctorRow> {
     let rows: Vec<DoctorRow> = []
@@ -390,20 +396,16 @@ priv fn doctor_running(own: str, daemons: Vec<DoctorDaemon>) -> Vec<DoctorRow> {
             rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "hidden", text: "freemixd runs as another user, process ${d.process}; its release cannot be seen", fix: "Run doctor as the user that runs freemixd, or as root." })
             continue
         }
-        let release = ""
-        if d.answer is .Some(text) && freemix.install.read_version(text) is .Some(said) { release = said.release.clone() }
-        if !release.is_empty() && release != freemix.install.RELEASE {
-            rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "stale", text: "the running freemixd, process ${d.process}, is still release ${release}, and ${freemix.install.RELEASE} is installed", fix: restart.clone() })
-        } else if path.ends_with(" (deleted)") {
+        if path.ends_with(" (deleted)") {
             rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "stale", text: "the running freemixd, process ${d.process}, is from before the last installation", fix: restart.clone() })
         } else if path != freemix.install.beside(own, "freemixd") {
-            rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "elsewhere", text: "another freemixd runs, process ${d.process}: ${path}", fix: "Stop it if this installation is to run: both use the same ports." })
+            rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "elsewhere", text: "another freemixd runs, process ${d.process}: ${remote_clean(path)}", fix: "Stop it if this installation is to run: both use the same ports." })
         } else { rows.push(doctor_fine(id, "freemixd runs from this installation, process ${d.process}")) }
     }
     rows
 }
 
-priv fn doctor_system(own: str, mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process } {
+priv fn doctor_system(own: str, mut out: Vec<DoctorRow>) needs { std.sys.Fs } {
     if !std.os.linux() { return }
     let release = doctor_small_file("/proc/sys/kernel/osrelease")
     if !release.is_empty() { out.push(doctor_kernel(release)) }
@@ -412,11 +414,10 @@ priv fn doctor_system(own: str, mut out: Vec<DoctorRow>) needs { std.sys.Fs, std
     for entry in entries {
         let number: Option<u64> = try std.num.parse_u64(entry.name)
         if number.is_none() || daemons.len() >= 8 || doctor_small_file("/proc/${entry.name}/comm") != "freemixd" { continue }
-        let exe = "/proc/${entry.name}/exe"
-        let path: Option<str> = try std.sys.Fs.read_link(exe)
-        // This link leads to the program itself, even after an upgrade has replaced its file.
-        let answer: Option<str> = if path.is_some() { doctor_run(exe, ["--version"]) } else { .None }
-        daemons.push(DoctorDaemon { process: entry.name.clone(), path, answer })
+        // Only what the link says is used. To start it, for its release, would start a stranger's program: any account may call
+        // its process `freemixd`, and in a mount namespace of its own it may even have it at our path.
+        let path: Option<str> = try std.sys.Fs.read_link("/proc/${entry.name}/exe")
+        daemons.push(DoctorDaemon { process: entry.name.clone(), path })
     }
     for row in doctor_running(own, daemons) { out.push(row.clone()) }
 }

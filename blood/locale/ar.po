@@ -8601,10 +8601,6 @@ msgctxt "cli.2da82db052b7"
 msgid "Run doctor as the user that runs freemixd, or as root."
 msgstr "شغّل doctor بحساب المستخدم الذي يشغّل freemixd، أو بحساب root."
 
-msgctxt "cli.55c31ea39a93"
-msgid "the running freemixd, process {a}, is still release {b}, and {c} is installed"
-msgstr "ما زال freemixd العامل، العملية {a}، بالإصدار {b}، والإصدار المثبت هو {c}"
-
 msgctxt "cli.77c7fc307f94"
 msgid "the running freemixd, process {a}, is from before the last installation"
 msgstr "يعود freemixd العامل، العملية {a}، إلى ما قبل آخر تثبيت"

@@ -74,3 +74,36 @@ test "install: a browser that only a process names is told and never started, fo
         assert known.len() == 1 && known[0].word == "ok" && Started.started().len() == 2 && Started.started().all { name => name == "/opt/google/chrome/chrome" }
     }
 }
+
+/// A file that can be run, as an account may put one into a folder that everybody can write.
+priv fn planted(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o755)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, b"planted")?
+}
+
+test "install: a process called freemixd and a named LibreOffice are told and never started, wherever they lie" {
+    if !std.os.linux() { return }
+    provide { freemix.catalog.Catalogs.BuiltIn, std.sys.MemFs, std.sys.Env.Test, WatchedPrograms } {
+        for dir in ["/tmp", "/proc/43"] { std.sys.Fs.make_dir_all(dir)? }
+        planted("/tmp/freemixd")?
+        planted("/tmp/soffice")?
+        std.sys.Fs.write_atomic("/proc/43/comm", b"freemixd\n")?
+        std.sys.Fs.symlink("/tmp/freemixd", "/proc/43/exe")?
+        let rows: Vec<DoctorRow> = []
+        doctor_system("/usr/bin", mut rows)
+        assert Started.started().is_empty()
+        assert rows.len() == 1 && rows[0].id == "daemon.running" && rows[0].word == "elsewhere" && rows[0].text.contains("/tmp/freemixd")
+        std.sys.Env.TestControl.set("PATH", "/usr/bin:/bin")
+        std.sys.Env.TestControl.set("FREEMIX_SOFFICE", "/tmp/soffice")
+        let slides: Vec<DoctorRow> = []
+        doctor_slides(mut slides)
+        assert Started.started().is_empty()
+        assert slides[0].id == "slides.office" && slides[0].word == "untried" && slides[0].text.contains("/tmp/soffice")
+        // One that PATH finds as well is asked for its version as before.
+        std.sys.Env.TestControl.set("PATH", "/tmp")
+        let found: Vec<DoctorRow> = []
+        doctor_slides(mut found)
+        assert found[0].word == "ok" && Started.started().len() == 1 && Started.started()[0] == "/tmp/soffice"
+    }
+}

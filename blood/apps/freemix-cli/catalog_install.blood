@@ -303,8 +303,6 @@ priv fn cli_install_phrases() -> Vec<(str, str)> {
             "freemixd se ejecuta con otro usuario, proceso {a}; no se puede ver su versión"),
         ("Run doctor as the user that runs freemixd, or as root.",
             "Ejecute doctor con el usuario que ejecuta freemixd, o como root."),
-        ("the running freemixd, process {a}, is still release {b}, and {c} is installed",
-            "el freemixd en marcha, proceso {a}, sigue siendo la versión {b}, y está instalada la {c}"),
         ("the running freemixd, process {a}, is from before the last installation",
             "el freemixd en marcha, proceso {a}, es anterior a la última instalación"),
         ("The show goes on with the old programs. When no show is on, restart it: systemctl restart freemix",

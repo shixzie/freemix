@@ -239,18 +239,16 @@ test "install: PipeWire, portals and fonts are told apart by stable words" {
     assert !std.os.linux() || (fonts.len() == 1 && fonts[0].id == "fonts.ar" && fonts[0].word == "lacks")
 }
 
-priv fn running_row(path: Option<str>, answer: Option<str>) -> DoctorRow {
-    doctor_running("/usr/bin", [DoctorDaemon { process: "42", path: path.clone(), answer: answer.clone() }])[0].clone()
+priv fn running_row(path: Option<str>) -> DoctorRow {
+    doctor_running("/usr/bin", [DoctorDaemon { process: "42", path: path.clone() }])[0].clone()
 }
 
 test "install: a running daemon from before the upgrade is told, and why the show goes on" {
-    let mine = "freemixd ${freemix.install.RELEASE}\nprotocol 1\n"
-    assert running_row(.Some("/usr/bin/freemixd"), .Some(mine.clone())).state == .Fine
-    let old = running_row(.Some("/usr/bin/freemixd (deleted)"), .Some("freemixd 0.0.9\n"))
-    assert old.word == "stale" && old.state == .Warning && old.text.contains("still release 0.0.9") && old.fix.contains("old programs")
-    assert running_row(.Some("/usr/bin/freemixd (deleted)"), .Some(mine.clone())).word == "stale"
-    assert running_row(.Some("/opt/freemix/bin/freemixd"), .Some(mine.clone())).word == "elsewhere"
-    assert running_row(.None, .None).word == "hidden"
+    assert running_row(.Some("/usr/bin/freemixd")).state == .Fine
+    let old = running_row(.Some("/usr/bin/freemixd (deleted)"))
+    assert old.word == "stale" && old.state == .Warning && old.text.contains("before the last installation") && old.fix.contains("old programs")
+    assert running_row(.Some("/opt/freemix/bin/freemixd")).word == "elsewhere"
+    assert running_row(.None).word == "hidden"
     assert doctor_running("/usr/bin", []).is_empty()
 }
 
@@ -280,8 +278,8 @@ test "install: every warning of the outside programs has a word and Spanish" {
         }
         provide { std.sys.Process.Test } { doctor_fonts(mut rows) }
         rows.push(doctor_kernel("4.1.0"))
-        for (path, answer) in [(Option.Some("/x/freemixd"), Option.Some("freemixd 9\n")), (Option.Some("/x/freemixd (deleted)"), Option.None), (Option.Some("/y/freemixd"), Option.None), (Option.None, Option.None), (Option.Some("/x/freemixd"), Option.None)] {
-            rows.push(doctor_running("/x", [DoctorDaemon { process: "1", path: path.clone(), answer: answer.clone() }])[0].clone())
+        for path in [Option.Some("/x/freemixd (deleted)"), Option.Some("/y/freemixd"), Option.None, Option.Some("/x/freemixd")] {
+            rows.push(doctor_running("/x", [DoctorDaemon { process: "1", path: path.clone() }])[0].clone())
         }
         assert rows.len() > 90
         for row in rows {
