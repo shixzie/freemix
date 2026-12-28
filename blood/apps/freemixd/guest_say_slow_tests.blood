@@ -123,3 +123,50 @@ test "web guests: a message whose reservation the disk loses while it waits is n
         } } } }
     } }
 }
+
+test "web guests: when the disk refuses the record of how a message ended, the page still hears what the lobby said" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, GuestDice, freemix.persistence.JournalLane.Live, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off,
+        Admissions.Off, freemix.ptz.PtzDesk.Off, freemix.playback.LiveClips.Off } { provide { freemix.persistence.ProjectPersistence.Behind } {
+        provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let s = gs_stage()?
+            let core = freemix.control.ControlCore.demo(freemix.control.ControlConfig.demo().with_bundle("kept.freemix").with_checkpoint_cadence(0, 0))
+            let _ = freemix.control.save_control_project(mut core)?
+            let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move s.live)
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let desk = action_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
+            let receipts = media.with { live => delay_receipts(live) }
+            defer { let _ = std.sync.Mutex.into_inner(move receipts) }
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let (ana, _) = gm_join(lobby, "Ana")?
+            let operator = td_caller(5, .Operator)
+            operator.web = true
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+
+            // The lobby takes the message, or refuses it because there is no such guest.
+            for (id, at, sent, stop) in [("sent", 1_000u64, true, false), ("refused", 101_000, false, false), ("stop", 201_000, true, true)] {
+                let before = wdh_heard(ana)?.len()
+                let heard = if sent { before + 1 } else { before }
+                let who: u64 = if sent { ana.guest.value } else { 9_999 }
+                let message = wdh_say(lobby, id, .Guest { guest: who }, "Stand by")
+                assert web_desk_read(mut core, media, desk, receipts, operator, message, at) is .Result(.Rejected { code: "unavailable", retryable: true, .. })
+                assert disk.turn()
+                core.land_journal(0)
+                assert turn_actions(media, mut core, desk, receipts, at + 100, false).is_empty() && wdh_heard(ana)?.len() == heard
+                gsl_lose_record()
+                core.land_journal(0)
+                for later in [200u64, 1_700, 3_200, 4_700, 6_200, 7_700, 9_200, 10_700] {
+                    assert turn_actions(media, mut core, desk, receipts, at + later, false).is_empty()
+                    assert web_desk_read(mut core, media, desk, receipts, operator, message, at + later) is .Page(.GuestLobby(m)) && (m.reply == .Done) == sent && (m.reply is .Refused { .. }) == !sent
+                }
+                let end = if stop { at + 10_900 } else { at + 12_300 }
+                assert turn_actions(media, mut core, desk, receipts, end, stop).is_empty() && desk.with({ d => d.rows.is_empty() })
+                // Now only the journal is left, and it has no more than the reservation. Still no second message.
+                assert web_desk_read(mut core, media, desk, receipts, operator, message, at + 30_000) is .Result(.Rejected { code: "unavailable", retryable: false, .. })
+                assert wdh_heard(ana)?.len() == heard
+            }
+            freemix.persistence.JournalLane.close()
+        } } } }
+    } }
+}
