@@ -210,11 +210,15 @@ test "cli ptz: a stop waits for a slow motor of a camera that does not tell its 
             let done = dt_run("ptz stop 2")?
             assert done.exit_code == 0 && done.stdout.contains("does not tell where it is")
             assert DtDaemon.ptz().reads == 16 && DtDaemon.ptz().requests.len() == 1
+            // Told once, and not on standard output, which may be read by a program.
+            let wait = "stop accepted; waiting until the camera rests, up to 75 s"
+            assert std.sys.Stdio.Capture.stderr_text()?.split(wait).len() == 2 && !done.stdout.contains(wait)
             // A network camera that does not confirm gets the second and no more.
             DtDaemon.set(.Ptz(.Repeats(false)))
             DtDaemon.set(.Ptz(.Deaf(true)))
             assert dt_run("ptz stop 2")?.exit_code == 3
             assert DtDaemon.ptz().reads <= 16 + 11 && DtDaemon.ptz().requests.len() == 2
+            assert std.sys.Stdio.Capture.stderr_text()?.split(wait).len() == 2
         }
     }
 }

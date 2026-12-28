@@ -2445,9 +2445,17 @@ msgctxt "cli.f13c837f3c69"
 msgid "Status needs viewer access, everything else operator. stop goes out at once, whatever the camera's state,"
 msgstr "تحتاج الحالة إلى صلاحية المشاهد، والباقي إلى المشغّل. يُرسل stop فورًا مهما كانت حالة الكاميرا،"
 
-msgctxt "cli.c3168fe8169a"
-msgid "and succeeds only when the camera confirms that it rests. Repeating it is always safe."
-msgstr "ولا ينجح إلا عندما تؤكد الكاميرا أنها ساكنة. وتكراره آمن دائمًا."
+msgctxt "cli.a5bd6b47813b"
+msgid "and succeeds when the camera confirms that it rests. A USB camera that does not tell its own place cannot:"
+msgstr "وينجح عندما تؤكد الكاميرا أنها ساكنة. أما كاميرا USB التي لا تخبر بموضعها فلا تستطيع ذلك:"
+
+msgctxt "cli.623733360421"
+msgid "there it succeeds once a slow motor has had the time for everything that was sent. That takes about as long"
+msgstr "فينجح معها بعد أن يكون محرك بطيء قد نال الوقت الكافي لكل ما أُرسل. ويستغرق ذلك تقريبًا مدة"
+
+msgctxt "cli.0941e35aab1f"
+msgid "as the move took, 75 s at most. The stop itself is not delayed. Repeating it is always safe."
+msgstr "الحركة نفسها، و75 ثانية على الأكثر. أما الإيقاف نفسه فلا يتأخر. وتكراره آمن دائمًا."
 
 msgctxt "cli.cf6d789ce4d6"
 msgid "Other commands apply only if the camera has not stopped or changed since the status read just before."

@@ -90,10 +90,12 @@ priv fn ptz_may_travel(c: freemix.protocol.PtzDeskCamera) -> bool {
 }
 
 /// Whether the camera has confirmed that it rests. None: something may
-/// still move it, or a slow motor may still be on its way. Only looks.
+/// still move it, or a slow motor may still be on its way. Only looks. A wait
+/// of more than the usual second is told once, beside the answer.
 priv fn ptz_rests(fd: std.os.Fd, mut w: RemoteWire, input: u64) -> Option<bool>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
     let start = remote_now()
+    let told = false
     while remote_now() < start + PTZ_SLOW_MS {
         let status = ptz_ask(fd, mut w, remote_now() + PTZ_REST_MS) catch { _ => return .None }
         let slow = false
@@ -102,14 +104,18 @@ priv fn ptz_rests(fd: std.os.Fd, mut w: RemoteWire, input: u64) -> Option<bool>
             if c.idle() { return .Some(c.resting) }
             slow = ptz_may_travel(c)
         }
-        if !slow && remote_now() >= start + PTZ_REST_MS { return .None }
+        if remote_now() >= start + PTZ_REST_MS {
+            if !slow { return .None }
+            if !told { std.sys.Stdio.eprintln("stop accepted; waiting until the camera rests, up to ${PTZ_SLOW_MS / 1_000} s") }
+            told = true
+        }
         std.tasks.sleep(std.time.millis(PTZ_LOOK_MS)) catch { _ => return .None }
     }
     .None
 }
 
 priv fn ptz_stop(fd: std.os.Fd, mut w: RemoteWire, cmd: freemix.protocol.PtzCommand, json: bool, until: u64) -> str
-    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { CliFailure } {
     let input = cmd.input().value
     let revision = ptz_send(fd, mut w, cmd, .None, until) catch {
         error => {
@@ -128,7 +134,7 @@ priv fn ptz_stop(fd: std.os.Fd, mut w: RemoteWire, cmd: freemix.protocol.PtzComm
 
 priv fn ptz_session(
     fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: freemix.routing.PtzBoardAction, until: u64,
-) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { CliFailure } {
     if freemix.routing.ptz_stop_now(action) is .Some(cmd) { return ptz_stop(fd, mut w, cmd, call.json, until)? }
     let status = ptz_ask(fd, mut w, until)?
     if action is .Status {
