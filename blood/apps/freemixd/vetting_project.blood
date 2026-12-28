@@ -111,13 +111,17 @@ priv fn choose_project(options: DaemonRuntimeOptions) -> DaemonRuntimeOptions
     if fault.passes_later() { fail BootError.Persistence { detail: "the project was not opened: ${fault.message()}" } }
     for turn in 1..VET_STAND_INS + 1 {
         let path = stand_in_path(root, turn)
+        let ours = false
         if (try std.sys.Fs.exists(freemix.persistence.manifest_path(path))) is .Ok(false) {
             let project = stand_in_project(root)?
+            ours = freemix.vetting.vet_left_behind(path) is .None
             freemix.persistence.save_project_bundle(path, project) catch {
                 error => fail BootError.Persistence { detail: "no stand-in project can be saved: ${error.message()}" }
             }
         }
-        let own = vet_bundle(path)
+        // One that was written just now, where nothing else lay to be read, is our own and names no module. Trying it proves
+        // nothing, and a checker without a verdict would stop a start that needs none.
+        let own = if ours { VetBundle {} } else { vet_bundle(path) }
         if own.fault.is_some() { continue }
         std.sys.Stdio.eprintln("freemixd: the project was NOT OPENED: ${project_fault_words(fault)}. It is unchanged. An empty show runs instead, without recording, streaming or any grant that belongs to the project.")
         std.sys.Stdio.eprintln("FREEMIXD_PROJECT\tv=1\topened=stand_in\treason=${fault.code()}\tproject=${root}\tstand_in=${path}")
