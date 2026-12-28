@@ -5463,6 +5463,15 @@ implementation).
 Protocol 2.201 is open: it collects the parts that missed 2.200 (Blood
 implementation). Each part adds its sentence here when it lands.
 
+- CHANGED: of a USB camera (`--ptz-uvc`) a row of the PTZ desk says `resting`
+  only while nothing was sent to it yet, or if its readings were seen to
+  follow its motor on every axis that was sent anywhere. Any other one may
+  just repeat the last order. For it `settled` means that no order waits and
+  that a motor of 5 degrees a second (or one that crosses the range of a lens
+  in 12 seconds) has had the time to carry out what was sent, and `position`
+  is the last order. Until then both are absent. Such a camera is driven at
+  10 degrees a second at most and takes orders without `resting`. Network
+  cameras are unchanged, except that `settled` never comes without `resting`.
 - A virtual input may include `WireInputSource.Virtual.camera` with
   `WireCameraPlace.At` on creation to save its position in one edit with an
   expected revision, without moving the camera or writing a hardware preset.

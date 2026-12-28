@@ -32,7 +32,7 @@ test "UVC PTZ: a leased four-axis drive ends without a client and only observed 
         assert ptz_control_show(core, other, ph_drive(c.target(5), 2), 212) is .Rejected { .. }
         assert !uv_test_tick(mut run, device, 215)?
         let issued = UvcLab.writes()
-        assert issued == [(0x009a0908u32, 3600i32), (0x009a0909, -3600), (0x009a090d, 152), (0x009a090a, 67)].to_vec()
+        assert issued == [(0x009a0908u32, 3600i32), (0x009a0909, -3600), (0x009a090d, 151), (0x009a090a, 68)].to_vec()
         assert ph_look(core, 216) is .Some(m) && m.held && !m.resting && m.position.is_none()
         // No release or heartbeat. The worker expires the lease itself,
         // before any new step, even if the media thread never polled.
@@ -40,8 +40,10 @@ test "UVC PTZ: a leased four-axis drive ends without a client and only observed 
         assert UvcLab.writes() == issued
         assert uv_test_tick(mut run, device, 611)?
         let .Some(end) = ph_look(core, 611) else { assert false; return }
-        assert end.epoch != c.epoch && !end.held && end.resting && end.settled == .Some(true)
-        assert end.position is .Some(p) && p.pan == 1 && p.tilt == -1 && p.zoom == .Some(152)
+        assert end.epoch != c.epoch && !end.held && end.settled == .Some(true)
+        // This camera had every order for its place at once.
+        assert !end.resting
+        assert end.position is .Some(p) && p.pan == 1 && p.tilt == -1 && p.zoom == .Some(151)
         assert ptz_control_show(core, op, drive, 612) is .Rejected { .. }
         freemix.ptz.PtzDesk.close(613)
         assert PhWire.view() == (0, 0)
@@ -73,9 +75,12 @@ test "UVC PTZ: a stop invalidates queued motion and cancels a finite step still 
         assert ptz_control_show(core, op, stop, 456) is .Accepted { .. }
         assert !uv_test_tick(mut run, device, 457)?
         assert UvcLab.writes() == [(0x009a0908u32, 3600i32), (0x009a0908, 0)].to_vec()
-        assert !uv_test_tick(mut run, device, 500)? && uv_test_tick(mut run, device, 700)?
-        assert ph_look(core, 700) is .Some(done) && done.position is .Some(place) && place.pan == 0
-        freemix.ptz.PtzDesk.close(701)
+        assert !uv_test_tick(mut run, device, 500)? && !uv_test_tick(mut run, device, 700)?
+        // A slow motor may need 400 ms for a degree forth and back.
+        assert ph_look(core, 701) is .Some(m) && m.state == .Ready && !m.resting && m.settled.is_none()
+        assert uv_test_tick(mut run, device, 820)?
+        assert ph_look(core, 820) is .Some(done) && done.position is .Some(place) && place.pan == 0
+        freemix.ptz.PtzDesk.close(821)
     } }
 }
 
@@ -122,9 +127,10 @@ test "UVC PTZ: small nudges survive coarse steps, fast renewals cannot accelerat
             assert ptz_control_show(core, op, d, now) is .Accepted { .. }
             assert !uv_test_tick(mut run, device, now)?
         }
-        // Four turns, one half-speed axis and one 1% nudge.
+        // Four turns in 120 ms: a degree at once for each axis, and none
+        // before a motor of 10 degrees a second has made it.
         let writes = UvcLab.writes()
-        assert writes == [(0x009a0908u32, -3600i32), (0x009a0909, 3600), (0x009a0908, -7200)].to_vec()
+        assert writes == [(0x009a0908u32, -3600i32), (0x009a0909, 3600)].to_vec()
         freemix.ptz.PtzDesk.halt(340)
         assert !freemix.ptz.PtzDesk.settled()
         assert !uv_test_tick(mut run, device, 341)? && uv_test_tick(mut run, device, 541)?

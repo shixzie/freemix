@@ -15,6 +15,8 @@ pub struct KeymapPressCli {
     pub page: Option<str> = .None
     pub selected: Option<u64> = .None
     pub pointed: Option<u64> = .None
+    /// How long the keys that move a camera are held. 0: they have no release.
+    pub hold_ms: u64 = 0
 }
 
 priv fn is_keymap_press(args: [str]) -> bool { args.len() >= 3 && args[0] == KEYMAP_WORD && args[2] == "press" }
@@ -37,6 +39,7 @@ pub fn parse_keymap_press(args: [str]) -> KeymapPressCli fails { CliUsageError }
         }
         else if word.starts_with("selected=") { out.selected = .Some(remote_number(word[9..], "selected", 1, MAX_ID)?) }
         else if word.starts_with("pointed=") { out.pointed = .Some(remote_number(word[8..], "pointed", 1, MAX_ID)?) }
+        else if word.starts_with("hold=") { out.hold_ms = remote_number(word[5..], "hold", 1, freemix.automation.CAMERA_HOLD_MAX_MS)? }
         else if freemix.automation.keymap_chord(word) is .Some(keys) && out.keys.len() < 16 { out.keys.push(keys) }
         else { fail keymap_usage(keymap_field(.Keys)) }
     }
@@ -76,6 +79,24 @@ pub fn run_keymap_press(args: Vec<str>) -> CliOutcome needs { freemix.vetting.Fi
     }
 }
 
+/// Gives every key to the session. Returns how many do nothing.
+priv fn keymap_give(mut s: freemix.studio_admin.OutputSession, call: KeymapPressCli, asked: Vec<(str, Option<freemix.automation.KeymapAction>)>,
+    mut held: Vec<(u64, freemix.automation.KeymapAction)>, mut out: str, now: u64) -> u64 needs { freemix.client.ClientTransport } {
+    let idle = 0u64
+    for i in 0..asked.len() {
+        let .Some(action) = asked[i].1.clone() else {
+            out.push("${asked[i].0}\tnothing\n")
+            idle += 1
+            continue
+        }
+        out.push("${asked[i].0}\t${freemix.automation.keymap_action_text(action)}\n")
+        let down = call.hold_ms > 0 && freemix.automation.keymap_holds(action)
+        if down { held.push((i, action.clone())) }
+        let _ = s.act(.Keymap(freemix.studio_admin.KeymapAsk { action, selected: call.selected, pointed: call.pointed, hold: if down { .Down(i) } else { .Once } }), now)
+    }
+    idle
+}
+
 /// `warned` is what went wrong last. The newest line of the session can be about a later key that went well.
 priv fn keymap_told(out: str, refused: u64, failed: u64, warned: str) -> CliOutcome {
     let why = if refused > 0 { warned.clone() } else if failed > 0 { "a key stands for nothing here" } else { "" }
@@ -94,6 +115,9 @@ priv fn keymap_send(mut s: freemix.studio_admin.OutputSession, target: freemix.s
     if levels { s.show_mixer(true) }
     let start = remote_now()
     let end = start + KEYMAP_PRESS_MS
+    // Keys that move a camera and are down, and when they go up.
+    let held: Vec<(u64, freemix.automation.KeymapAction)> = []
+    let release = 0u64
     let given = false
     let out = ""
     let failed = 0u64
@@ -102,18 +126,13 @@ priv fn keymap_send(mut s: freemix.studio_admin.OutputSession, target: freemix.s
         s.step(target, now)
         let view = s.view()
         if !given && view.online && !view.busy && (!levels || s.keymap_show(call.selected, call.pointed, now).levels.is_some()) {
-            for row in asked {
-                let .Some(action) = row.1.clone() else {
-                    out.push("${row.0}\tnothing\n")
-                    failed += 1
-                    continue
-                }
-                out.push("${row.0}\t${freemix.automation.keymap_action_text(action)}\n")
-                let _ = s.act(.Keymap(freemix.studio_admin.KeymapAsk { action, selected: call.selected, pointed: call.pointed }), now)
-            }
+            failed = keymap_give(mut s, call, asked, mut held, mut out, now)
+            release = now + call.hold_ms
             given = true
-            end = now + KEYMAP_PRESS_MS * asked.len()
-        } else if given && !view.busy {
+            end = now + KEYMAP_PRESS_MS * asked.len() + call.hold_ms
+        } else if !held.is_empty() {
+            if now < release { listen_still(mut s, held, now) } else { listen_release(mut s, mut held, .None, now) }
+        } else if given && !view.busy && !s.camera_keys_busy(now) {
             let refused = s.change_progress().refused
             let level = s.keymap_show(call.selected, call.pointed, now)
             out.push("program=${view.program} preview=${view.preview} black=${level.black} refused=${refused}\n")

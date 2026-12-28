@@ -132,7 +132,7 @@ priv fn show_snapshot_of(state: std.sync.Mutex<freemix.control.ControlCore>, med
 
 pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: MediaState):
     freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.ShowHost,
-    freemix.server.TitlePreviewHost, freemix.server.ProductionHost, SurfaceShow, SurfaceReplay, TimecodeLine,
+    freemix.server.TitlePreviewHost, freemix.server.ProductionHost, SurfaceShow, SurfaceReplay, SurfaceCamera, TimecodeLine,
     freemix.gateway.TallySource
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, freemix.live_replay.ReplayDesk,
         TitlePreviewQueue, GradePreviewQueue, LutQueue, DeckQueue, DataFeeds, SocialDesk, DiscFeeds, GuestStudio, freemix.ptz.PtzDesk, freemix.playback.LiveClips, ZoneFiles, StatisticsDesk, TelestratorDesk, SurfaceBook, Admissions, Vetting, LightingQueue } {
@@ -155,6 +155,17 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         state.with { core => surface_view(core, media, targets) }
     }
     fn surface_counts(counts: Option<SurfaceCounts>) { media.with { mut live => live.surface = counts } }
+
+    fn camera_of(input: u64) -> Option<(u64, Option<freemix.protocol.WireCameraPlace>)> {
+        state.with { core => surface_camera_of(core, input) }
+    }
+    fn camera_status(caller: freemix.ingress.CallerContext, now_ms: u64) -> Option<freemix.protocol.PtzDeskStatus> {
+        state.with { core => (ptz_read_show(core, caller, freemix.protocol.PtzDeskRequest { request_id: "surface" }, now_ms)).ok() }
+    }
+    fn camera_order(caller: freemix.ingress.CallerContext, id: str, command: freemix.protocol.PtzCommand, now_ms: u64) -> bool {
+        let request = freemix.protocol.PtzControlRequest { request_id: id.clone(), expected_revision: .None, deadline_ms: .None, command }
+        state.with { core => ptz_control_show(core, caller, request, now_ms) is .Accepted { .. } }
+    }
 
     fn timecode_line(here: bool, events: [MidiEvent], now_ms: u64) -> Vec<Vec<u8>> {
         media.with { mut live => timecode_midi_turn(mut live.timecode, here, events, now_ms) }

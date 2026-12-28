@@ -1,0 +1,518 @@
+namespace freemix.automation
+
+// Cameras from the keys of a console and the buttons of a control surface
+// (IN-028). This decides what is asked of a camera and when, from which keys
+// are held; it knows no window, no clock and no protocol.
+//
+// The camera must stop when nobody holds the key any more, whatever fails: a
+// push has a short lease that is renewed, and a renewal repeats the epoch of
+// the press. So another operator's stop ends it, and it stays ended until the
+// key is released and pressed again.
+
+/// Full speed on any axis.
+pub const CAMERA_FULL_SPEED: u64 = 1_000
+/// The highest preset a grant can allow is one below 255.
+pub const CAMERA_MAX_SLOT: u64 = 254
+/// How long a push lasts if nothing renews it.
+pub const CAMERA_LEASE_MS: u64 = 500
+pub const CAMERA_RENEW_MS: u64 = 150
+/// The push of a key that was released before the camera could be asked.
+pub const CAMERA_TAP_MS: u64 = 100
+/// The push of what cannot be held, such as a notch of the wheel.
+pub const CAMERA_NUDGE_MS: u64 = 300
+/// No camera needs to turn this long. A lost release ends here at the latest.
+pub const CAMERA_HOLD_MAX_MS: u64 = 60_000
+/// How long a press waits for the state of its camera.
+pub const CAMERA_PATIENCE_MS: u64 = 1_500
+/// A USB camera rests for a moment after a stop. Look again after this time.
+priv const CAMERA_AGAIN_MS: u64 = 80
+/// A lease this near its end may end before the next order arrives.
+priv const CAMERA_EDGE_MS: u64 = 50
+/// How much later than here a lease may end at the daemon.
+priv const CAMERA_LATE_MS: u64 = 200
+priv const CAMERA_MAX_HOLDS: u64 = 8
+priv const CAMERA_MAX_SHOTS: u64 = 4
+priv const CAMERA_MAX_HANDS: u64 = 32
+
+@derive(Copy, Eq, Show)
+pub enum CameraAct {
+    /// Speeds up to 1000 while the key is held: right, up and tele are positive.
+    Move { pan: i32, tilt: i32, zoom: i32 }
+    Stop
+    Home
+    /// A preset in the camera, counted from 0 as on the PTZ page.
+    Recall(u16)
+    /// To the place that a virtual input keeps for its camera.
+    Go
+    /// Keeps where the camera is now in that virtual input.
+    Store
+}
+
+/// Whether a key does it for as long as it is held.
+pub fn CameraAct.moves(a: CameraAct) -> bool { a is .Move { .. } }
+
+priv const CAMERA_WAYS: [(str, i32, i32, i32); 10] = [
+    ("left", -1, 0, 0), ("right", 1, 0, 0), ("up", 0, 1, 0), ("down", 0, -1, 0),
+    ("up-left", -1, 1, 0), ("up-right", 1, 1, 0), ("down-left", -1, -1, 0), ("down-right", 1, -1, 0),
+    ("zoom-in", 0, 0, 1), ("zoom-out", 0, 0, -1),
+]
+
+/// Whether a number follows this word: a speed or a preset.
+priv fn camera_takes_number(word: str) -> bool {
+    if word == "recall" { return true }
+    for way in CAMERA_WAYS { if way.0 == word { return true } }
+    false
+}
+
+/// `left` and `300`, `recall` and `3`, or `stop` and nothing.
+priv fn camera_act(word: str, number: str) -> Option<CameraAct> {
+    for way in CAMERA_WAYS {
+        if way.0 != word { continue }
+        let .Some(n) = surface_number(number, 1, CAMERA_FULL_SPEED) else { return .None }
+        let speed = n.to_i32()
+        return .Some(.Move { pan: way.1 * speed, tilt: way.2 * speed, zoom: way.3 * speed })
+    }
+    if word == "recall" {
+        return match surface_number(number, 0, CAMERA_MAX_SLOT) { .Some(slot) => .Some(.Recall(slot.to_u16())), .None => .None }
+    }
+    if !number.is_empty() { return .None }
+    match word { "stop" => .Some(.Stop), "home" => .Some(.Home), "go" => .Some(.Go), "store" => .Some(.Store), _ => .None }
+}
+
+priv fn camera_sign(v: i32) -> i32 { if v > 0 { 1 } else if v < 0 { -1 } else { 0 } }
+
+priv fn camera_size(v: i32) -> i32 { if v < 0 { -v } else { v } }
+
+/// The words of an act, as in the file of a console: `left 300`.
+pub fn camera_act_text(a: CameraAct) -> str {
+    match a {
+        .Move { pan, tilt, zoom } => {
+            let speed = std.num.max(camera_size(pan), std.num.max(camera_size(tilt), camera_size(zoom)))
+            for way in CAMERA_WAYS {
+                if way.1 == camera_sign(pan) && way.2 == camera_sign(tilt) && way.3 == camera_sign(zoom) { return "${way.0} ${speed}" }
+            }
+            "move"
+        }
+        .Stop => "stop"
+        .Home => "home"
+        .Recall(slot) => "recall ${slot}"
+        .Go => "go"
+        .Store => "store"
+    }
+}
+
+/// `camera left 300 INPUT`, `camera recall 3 INPUT` or `camera stop INPUT`,
+/// without its first word. The input comes last: a name may have spaces.
+priv fn keymap_camera(rest: str) -> Option<KeymapAction> {
+    let (word, tail) = keymap_split(rest)
+    let number: str = ""
+    let input: str = tail.clone()
+    if camera_takes_number(word) {
+        let (first, after) = keymap_split(tail)
+        number = first.clone()
+        input = after.clone()
+    }
+    let .Some(act) = camera_act(word, number) else { return .None }
+    match keymap_input(input) { .Some(found) => .Some(.Camera { act, input: found }), .None => .None }
+}
+
+/// `left.300.INPUT` or `stop.INPUT`, for a button of a control surface, which
+/// names its input by id.
+priv fn surface_camera(words: [str]) -> Option<SurfaceAction> {
+    if words.is_empty() { return .None }
+    let counted = camera_takes_number(words[0])
+    if words.len() != (if counted { 3u64 } else { 2u64 }) { return .None }
+    let number: str = if counted { words[1].clone() } else { "" }
+    let .Some(act) = camera_act(words[0], number) else { return .None }
+    let .Some(value) = surface_number(words[words.len() - 1], 1, std.u64.MAX) else { return .None }
+    .Some(.Camera { act, input: freemix.types.InputId { value } })
+}
+
+/// What an act does, for a test that sends nothing.
+priv fn camera_act_says(a: CameraAct, name: str) -> str {
+    match a {
+        .Move { .. } => "Move the camera of ${name} (${camera_act_text(a)}) while the key is held"
+        .Stop => "Stop the camera of ${name}"
+        .Home => "Move the camera of ${name} to its middle"
+        .Recall(slot) => "Recall preset ${slot} of the camera of ${name}"
+        .Go => "Move the camera to the position kept in ${name}"
+        .Store => "Keep the position of the camera in ${name}"
+    }
+}
+
+// ------------------------------------------------------------- held keys
+
+/// What the state of a camera said, which an order must repeat. `serial` is
+/// that of the last push in this epoch.
+@derive(Copy, Eq, Show)
+pub struct CameraAim { pub run: u64, pub generation: u64, pub epoch: u64, pub serial: u64 }
+
+/// One camera as its state was read. `aim` is absent if it is not ready to
+/// take an order; `rests` if nothing is known to move it. `taken`: somebody
+/// else moves it. `blocked`: it is still on a way that this console sent it,
+/// and takes no other order before a stop, as USB cameras do.
+@derive(Copy, Eq, Show)
+pub struct CameraNews { pub input: u64, pub aim: Option<CameraAim>, pub rests: bool, pub taken: bool = false, pub blocked: bool = false }
+
+/// Why a camera gets no order at all.
+@derive(Copy, Eq, Show)
+pub enum CameraLack { NoCamera, Taken }
+
+@derive(Copy, Eq, Show)
+pub enum CameraEnd {
+    Released
+    /// Nothing said for a while that the key is still held.
+    Silent
+    TooLong
+}
+
+@derive(Copy, Eq, Show)
+pub enum CameraStep {
+    /// Read the state of all cameras and give it to `told` with this number.
+    Read(u64)
+    /// Always send it, at once.
+    Stop { input: u64, why: CameraEnd }
+    /// `turn` goes back to `refused`.
+    Drive { input: u64, turn: u64, aim: CameraAim, pan: i32, tilt: i32, zoom: i32, hold_ms: u64 }
+    /// Home, Recall, Go or Store. `kept` is the virtual input of Go and Store.
+    Once { input: u64, aim: CameraAim, act: CameraAct, kept: u64 }
+    /// The camera was not ready in time, or, if `moving`, not at rest for
+    /// Store. Nothing was sent.
+    Late { input: u64, moving: bool }
+}
+
+priv struct CameraHold {
+    key: u64
+    pan: i32
+    tilt: i32
+    zoom: i32
+    since_ms: u64
+    seen_ms: u64
+    /// Refused, stopped by somebody or held too long. Its key must go up first.
+    dead: bool = false
+}
+
+@derive(Copy)
+priv struct CameraPulse { pan: i32, tilt: i32, zoom: i32, hold_ms: u64 }
+
+/// Everything that is wanted of one camera. `input` is the one it was granted
+/// to: a caller finds it first, so that two virtual inputs of one camera meet.
+priv struct CameraHand {
+    input: u64
+    holds: Vec<CameraHold> = []
+    shots: Vec<(CameraAct, u64)> = []
+    pulse: Option<CameraPulse> = .None
+    aim: Option<CameraAim> = .None
+    /// Counts the times a push began.
+    turn: u64 = 0
+    /// A push was sent for `aim`, and may be renewed.
+    driven: bool = false
+    /// That push was a pulse, which nothing renews.
+    pulsed: bool = false
+    sent: (i32, i32, i32) = (0, 0, 0)
+    renew_ms: u64 = 0
+    /// When the last push ends by itself; 0 after a stop.
+    until_ms: u64 = 0
+    stop: Option<CameraEnd> = .None
+    /// Since when the state of the camera is awaited.
+    since_ms: Option<u64> = .None
+    again_ms: u64 = 0
+    /// Only that the camera still moves holds back a Store.
+    moving: bool = false
+}
+
+/// The held keys of one console or of all control surfaces.
+pub struct CameraHands {
+    priv hands: Vec<CameraHand> = []
+    /// A hold that `still` did not confirm for this long is over.
+    priv silence_ms: Option<u64> = .None
+    priv reads: u64 = 0
+    priv awaiting: Option<(u64, u64)> = .None
+}
+
+/// `silence_ms` is for a caller that must keep saying that a key is held.
+pub fn CameraHands.new(silence_ms: Option<u64>) -> CameraHands { CameraHands { silence_ms } }
+
+priv fn camera_held(c: CameraHand) -> bool { c.holds.any { row => !row.dead } }
+
+priv fn camera_wants(c: CameraHand) -> bool { camera_held(c) || c.pulse.is_some() || !c.shots.is_empty() }
+
+/// The state of the camera is needed before anything can be sent.
+priv fn camera_asks(c: CameraHand) -> bool { c.stop.is_none() && c.aim.is_none() && camera_wants(c) }
+
+priv fn camera_kill(mut c: CameraHand) { for row in mut c.holds { row.dead = true } }
+
+/// Nothing more is wanted, and held keys must go up first.
+priv fn camera_forget(mut c: CameraHand) {
+    camera_kill(mut c)
+    c.shots.clear()
+    c.pulse = .None
+    c.aim = .None
+    c.driven = false
+    c.since_ms = .None
+}
+
+/// Ends a push that was sent. One that was not needs no stop.
+priv fn camera_halt(mut c: CameraHand, why: CameraEnd) {
+    if c.driven || c.until_ms != 0 { c.stop = .Some(why) }
+    c.driven = false
+    c.aim = .None
+}
+
+priv fn camera_hand(mut h: CameraHands, input: u64) -> u64 {
+    for i in 0..h.hands.len() { if h.hands[i].input == input { return i } }
+    if h.hands.len() >= CAMERA_MAX_HANDS { h.hands.retain { c => camera_wants(c) || c.driven || c.stop.is_some() } }
+    h.hands.push(CameraHand { input })
+    h.hands.len() - 1
+}
+
+/// `key` names the key or button. False if too many are held already.
+pub fn CameraHands.down(mut h: CameraHands, input: u64, key: u64, act: CameraAct, now_ms: u64) -> bool {
+    let .Move { pan, tilt, zoom } = act else { return false }
+    // Its release was lost.
+    h.up(key, false)
+    let i = camera_hand(mut h, input)
+    if h.hands[i].holds.len() >= CAMERA_MAX_HOLDS { return false }
+    h.hands[i].holds.push(CameraHold { key, pan, tilt, zoom, since_ms: now_ms, seen_ms: now_ms })
+    true
+}
+
+/// The key is still held. It never starts anything again.
+pub fn CameraHands.still(mut h: CameraHands, key: u64, now_ms: u64) {
+    for i in 0..h.hands.len() {
+        for row in mut h.hands[i].holds { if row.key == key { row.seen_ms = now_ms } }
+    }
+}
+
+/// The key went up. With `tap`, one that was too quick for its camera still
+/// gives it a short push.
+pub fn CameraHands.up(mut h: CameraHands, key: u64, tap: bool) {
+    for i in 0..h.hands.len() {
+        let .Some(at) = h.hands[i].holds.find_index({ row => row.key == key }) else { continue }
+        let was = CameraPulse { pan: h.hands[i].holds[at].pan, tilt: h.hands[i].holds[at].tilt, zoom: h.hands[i].holds[at].zoom, hold_ms: CAMERA_TAP_MS }
+        let alive = !h.hands[i].holds[at].dead
+        let _ = h.hands[i].holds.try_remove(at)
+        // Another key goes on with what it wants.
+        if !alive || camera_held(h.hands[i]) { continue }
+        if h.hands[i].driven && !h.hands[i].pulsed { camera_halt(mut h.hands[i], .Released) }
+        else if tap { h.hands[i].pulse = .Some(was) }
+    }
+}
+
+/// One short push, for what has no release.
+pub fn CameraHands.nudge(mut h: CameraHands, input: u64, act: CameraAct) {
+    let .Move { pan, tilt, zoom } = act else { return }
+    let i = camera_hand(mut h, input)
+    h.hands[i].pulse = .Some(CameraPulse { pan, tilt, zoom, hold_ms: CAMERA_NUDGE_MS })
+}
+
+/// Home, Recall, Go, Store or Stop. Each ends what keys hold. False if too
+/// many wait. `kept` is the input that the key names, if the camera is another.
+pub fn CameraHands.once(mut h: CameraHands, input: u64, act: CameraAct, kept: u64) -> bool {
+    if act is .Move { .. } { return false }
+    let i = camera_hand(mut h, input)
+    if act is .Stop {
+        camera_forget(mut h.hands[i])
+        h.hands[i].stop = .Some(.Released)
+        return true
+    }
+    if h.hands[i].shots.len() >= CAMERA_MAX_SHOTS { return false }
+    camera_kill(mut h.hands[i])
+    h.hands[i].pulse = .None
+    if h.hands[i].driven { camera_halt(mut h.hands[i], .Released) }
+    h.hands[i].shots.push((act, kept))
+    true
+}
+
+/// Holds that nothing confirms, or that last too long.
+priv fn camera_expire(mut c: CameraHand, silence_ms: Option<u64>, now_ms: u64) {
+    let ended: Option<CameraEnd> = .None
+    if silence_ms is .Some(most) {
+        for row in c.holds { if !row.dead && now_ms.saturating_sub(row.seen_ms) > most { ended = .Some(.Silent) } }
+        c.holds.retain { row => now_ms.saturating_sub(row.seen_ms) <= most }
+    }
+    for row in mut c.holds {
+        if row.dead || now_ms.saturating_sub(row.since_ms) < CAMERA_HOLD_MAX_MS { continue }
+        row.dead = true
+        ended = .Some(.TooLong)
+    }
+    if ended is .Some(why) && !camera_held(c) && c.driven && !c.pulsed { camera_halt(mut c, why) }
+}
+
+/// The speeds of all keys that are held, together.
+priv fn camera_sum(c: CameraHand) -> (i32, i32, i32) {
+    let pan: i32 = 0
+    let tilt: i32 = 0
+    let zoom: i32 = 0
+    for row in c.holds {
+        if row.dead { continue }
+        pan += row.pan
+        tilt += row.tilt
+        zoom += row.zoom
+    }
+    let most = CAMERA_FULL_SPEED.to_i32()
+    (std.num.max(-most, std.num.min(most, pan)), std.num.max(-most, std.num.min(most, tilt)), std.num.max(-most, std.num.min(most, zoom)))
+}
+
+@derive(Copy)
+priv enum CameraWant { Nothing, Status, Send(CameraStep) }
+
+/// What one camera needs now.
+priv fn camera_turn(mut c: CameraHand, silence_ms: Option<u64>, now_ms: u64) -> CameraWant {
+    camera_expire(mut c, silence_ms, now_ms)
+    // Over long ago. A stop now could only meet somebody else's move.
+    if !c.driven && now_ms >= c.until_ms.saturating_add(CAMERA_LATE_MS) { c.until_ms = 0 }
+    if c.stop is .Some(why) {
+        c.stop = .None
+        c.until_ms = 0
+        return .Send(.Stop { input: c.input, why })
+    }
+    if !camera_wants(c) {
+        c.since_ms = .None
+        // A pulse ends by itself.
+        if now_ms >= c.until_ms {
+            c.driven = false
+            c.aim = .None
+        }
+        return .Nothing
+    }
+    // The next order may find the lease of the last pulse just ended, and with
+    // it the epoch. A stop first makes the order of things certain.
+    if c.driven && c.pulsed && now_ms.saturating_add(CAMERA_EDGE_MS) >= c.until_ms {
+        c.driven = false
+        c.aim = .None
+    }
+    let .Some(aim) = c.aim else {
+        if c.until_ms != 0 && now_ms < c.until_ms.saturating_add(CAMERA_LATE_MS) {
+            c.until_ms = 0
+            return .Send(.Stop { input: c.input, why: .Released })
+        }
+        let since = c.since_ms ?? now_ms
+        c.since_ms = .Some(since)
+        if now_ms.saturating_sub(since) >= CAMERA_PATIENCE_MS {
+            camera_forget(mut c)
+            return .Send(.Late { input: c.input, moving: c.moving })
+        }
+        return if now_ms < c.again_ms { .Nothing } else { .Status }
+    }
+    c.since_ms = .None
+    if !c.shots.is_empty() {
+        let (act, kept) = c.shots[0]
+        c.shots.drop_front(1)
+        // Each of them begins another epoch.
+        c.aim = .None
+        return .Send(.Once { input: c.input, aim, act, kept })
+    }
+    let held = camera_held(c)
+    let speeds = camera_sum(c)
+    let hold_ms = CAMERA_LEASE_MS
+    if !held && c.pulse is .Some(p) {
+        speeds = (p.pan, p.tilt, p.zoom)
+        hold_ms = p.hold_ms
+    }
+    c.pulse = .None
+    if held && c.driven && !c.pulsed && speeds == c.sent && now_ms < c.renew_ms { return .Nothing }
+    if !c.driven { c.turn += 1 }
+    c.driven = true
+    c.pulsed = !held
+    c.sent = speeds
+    c.renew_ms = now_ms.saturating_add(CAMERA_RENEW_MS)
+    c.until_ms = now_ms.saturating_add(hold_ms)
+    let next = CameraAim { serial: aim.serial.saturating_add(1), ..aim }
+    c.aim = .Some(next)
+    .Send(.Drive { input: c.input, turn: c.turn, aim: next, pan: speeds.0, tilt: speeds.1, zoom: speeds.2, hold_ms })
+}
+
+/// The next thing to send, until there is none. Call it often.
+pub fn CameraHands.next(mut h: CameraHands, now_ms: u64) -> Option<CameraStep> {
+    let status = false
+    for i in 0..h.hands.len() {
+        match camera_turn(mut h.hands[i], h.silence_ms, now_ms) {
+            .Nothing => ()
+            .Status => status = true
+            .Send(step) => {
+                // What is being read may be from before this order.
+                if step is .Stop { .. } | .Once { .. } { h.awaiting = .None }
+                return .Some(step)
+            }
+        }
+    }
+    if !status { return .None }
+    if h.awaiting is .Some((_, at)) && now_ms.saturating_sub(at) < CAMERA_PATIENCE_MS { return .None }
+    h.reads += 1
+    h.awaiting = .Some((h.reads, now_ms))
+    .Some(.Read(h.reads))
+}
+
+/// The state of the cameras. Returns the inputs whose keys now do nothing.
+/// Nothing is sent to a camera that somebody else moves: the stop of a quick
+/// release would overtake the refusal, and a stop counts from anyone.
+pub fn CameraHands.told(mut h: CameraHands, read: u64, rows: Vec<CameraNews>, now_ms: u64) -> Vec<(u64, CameraLack)> {
+    let out: Vec<(u64, CameraLack)> = []
+    let .Some((number, _)) = h.awaiting else { return out }
+    if number != read { return out }
+    h.awaiting = .None
+    for i in 0..h.hands.len() {
+        if !camera_asks(h.hands[i]) { continue }
+        let input = h.hands[i].input
+        let .Some(at) = rows.find_index({ row => row.input == input }) else {
+            camera_forget(mut h.hands[i])
+            out.push((input, .NoCamera))
+            continue
+        }
+        if rows[at].taken {
+            camera_forget(mut h.hands[i])
+            out.push((input, .Taken))
+            continue
+        }
+        let store = !h.hands[i].shots.is_empty() && h.hands[i].shots[0].0 == .Store
+        if rows[at].blocked && !store {
+            h.hands[i].stop = .Some(.Released)
+            continue
+        }
+        // Where a camera is counts only once it is there.
+        let early = store && !rows[at].rests
+        h.hands[i].moving = early && rows[at].aim.is_some()
+        h.hands[i].aim = if early { .None } else { rows[at].aim }
+        if h.hands[i].aim.is_none() { h.hands[i].again_ms = now_ms.saturating_add(CAMERA_AGAIN_MS) }
+    }
+    out
+}
+
+/// The state could not be read. Returns the inputs whose keys now do nothing.
+pub fn CameraHands.unread(mut h: CameraHands, read: u64) -> Vec<u64> {
+    let gone: Vec<u64> = []
+    let .Some((number, _)) = h.awaiting else { return gone }
+    if number != read { return gone }
+    h.awaiting = .None
+    for i in 0..h.hands.len() {
+        if !camera_asks(h.hands[i]) { continue }
+        camera_forget(mut h.hands[i])
+        gone.push(h.hands[i].input)
+    }
+    gone
+}
+
+/// A push was refused: somebody stopped the camera or moves it. The keys stay
+/// without effect until they go up. False for an answer to an earlier push.
+pub fn CameraHands.refused(mut h: CameraHands, input: u64, turn: u64) -> bool {
+    for i in 0..h.hands.len() {
+        if h.hands[i].input != input || h.hands[i].turn != turn || !h.hands[i].driven { continue }
+        camera_forget(mut h.hands[i])
+        h.hands[i].until_ms = 0
+        return true
+    }
+    false
+}
+
+/// The cameras that a push may still move, to stop them before leaving.
+pub fn CameraHands.moving(h: CameraHands, now_ms: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in h.hands { if c.stop.is_some() || c.driven || now_ms < c.until_ms { out.push(c.input) } }
+    out
+}
+
+/// Something is held, or waits, or still runs.
+pub fn CameraHands.busy(h: CameraHands, now_ms: u64) -> bool {
+    h.hands.any { c => camera_wants(c) || c.stop.is_some() || now_ms < c.until_ms }
+}

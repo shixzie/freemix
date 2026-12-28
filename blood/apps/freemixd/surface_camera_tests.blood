@@ -1,0 +1,371 @@
+namespace freemixd_main
+
+// Camera buttons from MIDI bytes to the real PTZ desk and a simulated camera.
+// Input 1 is the camera and input 2 a virtual input of it.
+
+priv const SUC_FILE: str = "{\"version\":1,\"devices\":[{\"id\":\"desk\",\"midi\":\"Desk\",\"role\":\"ROLE\"}],\"buttons\":[{\"device\":\"desk\",\"control\":\"note.1.1\",\"action\":\"camera.left.1000.1\"},{\"device\":\"desk\",\"control\":\"note.1.2\",\"action\":\"camera.stop.2\"},{\"device\":\"desk\",\"control\":\"note.1.3\",\"action\":\"camera.recall.3.2\"},{\"device\":\"desk\",\"control\":\"note.1.4\",\"action\":\"camera.go.2\"},{\"device\":\"desk\",\"control\":\"note.1.5\",\"action\":\"camera.left.1000.3\"},{\"device\":\"desk\",\"control\":\"note.1.6\",\"action\":\"camera.right.1000.2\"}]}"
+
+priv fn suc_config() -> SurfaceConfig fails { freemix.automation.SurfacePlanError } {
+    SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(std.text.replace(SUC_FILE, "ROLE", "operator"))?), run: 79 }
+}
+
+/// The part of the daemon's own layer that reads and moves cameras. Its show
+/// never changes, so a copy will do.
+priv layer SucEyes(core: freemix.control.ControlCore): SurfaceCamera needs { freemix.auth.AuthGate, freemix.ptz.PtzDesk } {
+    let state: std.sync.Mutex<freemix.control.ControlCore> = freemix.control.control_mutex_from(core)
+    fn camera_of(input: u64) -> Option<(u64, Option<freemix.protocol.WireCameraPlace>)> {
+        if input == 2 { return .Some((1, .Some(.At { pan: 400, tilt: -50, zoom: .None }))) }
+        state.with { core => surface_camera_of(core, input) }
+    }
+    fn camera_status(caller: freemix.ingress.CallerContext, now_ms: u64) -> Option<freemix.protocol.PtzDeskStatus> {
+        state.with { core => (ptz_read_show(core, caller, freemix.protocol.PtzDeskRequest { request_id: "surface" }, now_ms)).ok() }
+    }
+    fn camera_order(caller: freemix.ingress.CallerContext, id: str, command: freemix.protocol.PtzCommand, now_ms: u64) -> bool {
+        state.with { core => ptz_control_show(core, caller, freemix.protocol.PtzControlRequest { request_id: id.clone(), expected_revision: .None, deadline_ms: .None, command }, now_ms) is .Accepted { .. } }
+    }
+}
+
+/// One turn of the reactor and one of the camera's worker.
+priv fn suc_turn(now: u64) needs { ControlSurface, freemix.ptz.PtzDesk } {
+    ControlSurface.poll_once(now)
+    freemix.ptz.PtzDesk.poll_once(now)
+}
+
+/// Turns every 10 ms.
+priv fn suc_until(from: u64, to: u64) needs { ControlSurface, freemix.ptz.PtzDesk } {
+    let now = from
+    while now <= to { suc_turn(now); now += 10 }
+}
+
+test "surface cameras: a button moves the real desk's camera while it is held, and the next turn after its release stops it" {
+    let core = su_core()
+    let config = suc_config()?
+    provide { SuCables, PhWire.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { PhNet } {
+            provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
+                provide { SurfaceBook.Off, SucEyes(core) } {
+                    provide { ControlSurface.Live(config) } {
+                        assert freemix.ptz.PtzDesk.open()? == 1 && ControlSurface.open()? == 1
+                        let _ = ph_look(core, 0)
+                        suc_until(0, 100)
+                        assert ph_look(core, 100) is .Some(c) && c.state == .Ready
+                        SuMidi.play([0x90u8, 1, 100])
+                        // The show makes no frame in all this time.
+                        suc_turn(110)
+                        assert PhWire.pan() == -24
+                        // Well past one lease: it is renewed.
+                        suc_until(120, 1_400)
+                        assert PhWire.pan() == -24 && ph_look(core, 1_400) is .Some(c) && c.held
+                        SuMidi.play([0x80u8, 1, 0])
+                        suc_turn(1_410)
+                        assert PhWire.pan() == 0
+                        let cameras = ControlSurface.report().cameras
+                        assert cameras.stops == 1 && cameras.refused == 0 && cameras.sent >= 9
+                        suc_until(1_420, 2_500)
+                        assert PhWire.pan() == 0 && ControlSurface.report().cameras.sent == cameras.sent
+                        // Nothing of it is in the show.
+                        assert SuStage.view().revision == core.revision()
+                        ControlSurface.close()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "surface cameras: a stop of another operator and a camera in other hands end what a button holds" {
+    let core = su_core()
+    let config = suc_config()?
+    provide { SuCables, PhWire.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { PhNet } {
+            provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
+                provide { SurfaceBook.Off, SucEyes(core) } {
+                    provide { ControlSurface.Live(config) } {
+                        assert freemix.ptz.PtzDesk.open()? == 1 && ControlSurface.open()? == 1
+                        let _ = ph_look(core, 0)
+                        suc_until(0, 100)
+                        SuMidi.play([0x90u8, 1, 100])
+                        suc_until(110, 300)
+                        assert PhWire.pan() == -24
+                        let stop = ph_call(.Stop { input: freemix.protocol.WireInputId { value: 1 } })
+                        assert ptz_control_show(core, ph_caller(.Operator), stop, 305) is .Accepted { .. } && PhWire.pan() == 0
+                        suc_until(310, 1_500)
+                        assert PhWire.pan() == 0 && ControlSurface.report().cameras.refused == 1
+                        // It moves again only after it was released.
+                        SuMidi.play([0x80u8, 1, 0, 0x90, 1, 100])
+                        suc_until(1_510, 1_600)
+                        assert PhWire.pan() == -24
+                        SuMidi.play([0x80u8, 1, 0])
+                        suc_until(1_610, 1_800)
+                        // Somebody else drives: a press takes nothing from them, and its release does not stop them.
+                        let .Some(camera) = ph_look(core, 1_800) else { assert false; return }
+                        let drive = freemix.protocol.PtzControlRequest { command: .Drive { target: camera.target(5), serial: 1, pan: 1_000, tilt: 0, zoom: 0, focus: 0, hold_ms: 900 }, ..ph_call(stop.command) }
+                        assert ptz_control_show(core, ph_caller(.Operator), drive, 1_800) is .Accepted { .. } && PhWire.pan() == 24
+                        let refused = ControlSurface.report().cameras.refused
+                        SuMidi.play([0x90u8, 1, 100])
+                        suc_until(1_810, 1_900)
+                        SuMidi.play([0x80u8, 1, 0])
+                        suc_until(1_910, 2_000)
+                        assert PhWire.pan() == 24 && ControlSurface.report().cameras.refused == refused + 1
+                        // The button for Stop stops anyone, as the page does.
+                        SuMidi.play([0x90u8, 2, 100, 0x80, 2, 0])
+                        suc_turn(2_010)
+                        assert PhWire.pan() == 0
+                        // A preset above the grant, and an input that is no camera.
+                        let before = ControlSurface.report().cameras
+                        SuMidi.play([0x90u8, 3, 100, 0x80, 3, 0, 0x90, 5, 100, 0x80, 5, 0])
+                        suc_until(2_020, 2_200)
+                        let after = ControlSurface.report().cameras
+                        assert after.refused == before.refused + 1 && after.unknown == before.unknown + 1 && PhWire.pan() == 0
+                        ControlSurface.close()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Gives the surfaces an edited file.
+priv service SucEdit { fn edit(text: str) }
+
+priv layer SucBook: SucEdit, SurfaceBook {
+    let next: std.sync.Mutex<str> = std.sync.Mutex.new("")
+    fn edit(text: str) { next.with { mut n => n = text.clone() } }
+    fn next_plan(now_ms: u64) -> Option<freemix.automation.SurfacePlan> {
+        let text = next.with { mut n => std.mem.replace(mut n, "") }
+        if text.is_empty() { .None } else { (try freemix.automation.parse_surface_plan(text)).ok() }
+    }
+    fn enabled() -> bool { true }
+    fn begin(document: freemix.automation.SurfaceDocument, text: str, own: [u16]) {}
+    fn ask(action: freemix.protocol.SurfaceDeskAction, show: SurfaceBookShow, now_ms: u64) -> Result<freemix.protocol.SurfaceDeskMessage, SurfaceBookRefusal> {
+        .Err(surface_book_absent())
+    }
+    fn learning() -> Option<str> { .None }
+    fn refresh() -> bool { false }
+    fn heard(bytes: [u8], now_ms: u64) {}
+    fn asked(now_ms: u64) -> bool { false }
+    fn tell(ports: Option<Vec<str>>, connected: Vec<bool>, running: bool) {}
+    fn store() -> bool { false }
+    fn close() {}
+    fn closed() -> bool { true }
+}
+
+test "surface cameras: an unplugged controller, a new file and the end of the daemon stop the motor at once" {
+    for way in 0..3u64 {
+        let core = su_core()
+        let config = suc_config()?
+        provide { SuCables, PhWire.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            provide { PhNet } {
+                provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
+                    provide { SucBook, SucEyes(core) } {
+                        provide { ControlSurface.Live(config) } {
+                            assert freemix.ptz.PtzDesk.open()? == 1 && ControlSurface.open()? == 1
+                            let _ = ph_look(core, 0)
+                            suc_until(0, 100)
+                            // Through the virtual input, which shows the same camera.
+                            SuMidi.play([0x90u8, 6, 100])
+                            suc_until(110, 200)
+                            assert PhWire.pan() == 24
+                            if way == 0 {
+                                SuMidi.plug(.None)
+                                suc_turn(210)
+                                assert PhWire.pan() == 0
+                                SuMidi.plug(.Some(2))
+                                suc_until(220, 900)
+                                assert PhWire.pan() == 0 && ControlSurface.report().connected == 1
+                                ControlSurface.close()
+                            } else if way == 1 {
+                                // The button is still held, but was never pressed under this file.
+                                SucEdit.edit(std.text.replace(std.text.replace(SUC_FILE, "ROLE", "operator"), "camera.recall.3.2", "camera.home.2"))
+                                suc_turn(210)
+                                assert PhWire.pan() == 0
+                                suc_until(220, 900)
+                                assert PhWire.pan() == 0 && ControlSurface.report().connected == 1
+                                SuMidi.play([0x80u8, 6, 0, 0x90, 6, 100])
+                                suc_until(910, 1_000)
+                                assert PhWire.pan() == 24
+                                ControlSurface.close()
+                                assert PhWire.pan() == 0
+                            } else {
+                                ControlSurface.close()
+                                assert PhWire.pan() == 0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "surface cameras: the camera and the kept position of an input come from the show" {
+    let show = freemix.engine.ShowState.demo()
+    let ids = show.inputs.map { row => row.id }
+    let nothing: Option<freemix.protocol.WireCameraPlace> = .None
+    assert surface_camera_shown(show, ids[0].value) == .Some((ids[0].value, nothing)) && surface_camera_shown(show, 4_000).is_none()
+    show.inputs[1].saved_kind = .Some(.Alias { target: ids[3] })
+    assert surface_camera_shown(show, ids[1].value) == .Some((ids[3].value, nothing))
+    let place = freemix.model.CameraPlace { pan: 5, tilt: -6, zoom: .Some(7) }
+    show.inputs[1].saved_kind = .Some(.Alias { target: ids[3], camera: .Some(place) })
+    assert surface_camera_shown(show, ids[1].value) == .Some((ids[3].value, .Some(.At { pan: 5, tilt: -6, zoom: .Some(7) })))
+}
+
+/// A turn of the server up to the surfaces: 10 ms of work, but `steps` times
+/// that in turn `at`, in which `bytes` arrive. The camera's worker has its own thread
+/// and runs on.
+priv layer SucStall(at: u64, steps: u64, bytes: Vec<u8>): http.Ticker needs { SuMidi, SuStage, freemix.ptz.PtzDesk, std.sys.Clock, std.sys.Clock.TestControl } {
+    let turns: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let turn = turns.with { mut t =>
+            t += 1
+            t
+        }
+        if turn == at { SuMidi.play(bytes.view_of()) }
+        for _ in 0..(if turn == at { steps } else { 1 }) {
+            std.sys.Clock.Test.advance(std.time.millis(10))
+            freemix.ptz.PtzDesk.poll_once(ptz_now())
+        }
+        SuStage.tick(turn)
+        .Continue
+    }
+}
+
+/// The server reads the time once, before its turn.
+priv fn suc_serve(turns: u64) needs { http.Ticker, std.sys.Clock } {
+    for _ in 0..turns { let _ = http.Ticker.on_tick(ptz_now()) }
+}
+
+test "surface cameras: a press during a stalled turn of the server moves nothing, and a release in it still sends its stop" {
+    // Without and with a button held before: up, then the other way, still held.
+    for (before, during, stops) in [([0x80u8, 1, 0].to_vec(), [0x90u8, 6, 100].to_vec(), 0u64), ([0x90u8, 1, 100].to_vec(), [0x80u8, 1, 0, 0x90, 6, 100].to_vec(), 1)] {
+        let core = su_core()
+        let config = suc_config()?
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Test, SuCables, PhWire.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            provide { PhNet } {
+                provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
+                    provide { SurfaceBook.Off, SucEyes(core) } {
+                        provide { ControlSurface.Live(config), SucStall(41, 300, during.clone()) } {
+                            provide { SurfaceTicker } {
+                                assert freemix.ptz.PtzDesk.open()? == 1 && ControlSurface.open()? == 1
+                                let _ = ph_look(core, ptz_now())
+                                suc_serve(20)
+                                SuMidi.play(before.view_of())
+                                suc_serve(20)
+                                assert PhWire.pan() == (if stops == 0 { 0 } else { -24 })
+                                suc_serve(1)
+                                assert PhWire.pan() == 0
+                                suc_serve(40)
+                                let cameras = ControlSurface.report().cameras
+                                assert PhWire.pan() == 0 && cameras.late == 1 && cameras.stops == stops
+                                // The same button counts again once it was released.
+                                SuMidi.play([0x80u8, 6, 0, 0x90, 6, 100])
+                                suc_serve(10)
+                                assert PhWire.pan() == 24 && ControlSurface.report().cameras.late == 1
+                                ControlSurface.close()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "control surface: a cut that was pressed during a stalled turn of the server never goes on air" {
+    let config = su_config()?
+    let core = su_core()
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuAuthority(core), freemix.ptz.PtzDesk.Off } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config), SucStall(6, 300, b"\x90\x3D\x7F\x90\x3D\x00".to_vec()) } {
+                provide { SurfaceTicker } {
+                    let _ = ControlSurface.open()?
+                    suc_serve(3)
+                    assert osc_save(1, "cut-to", .Input(freemix.protocol.WireInputId { value: 2 }), true)? > 0
+                    suc_serve(2)
+                    let program = SuStage.view().program
+                    assert program != .Some(freemix.types.InputId { value: 2 })
+                    let before = ControlSurface.report()
+                    suc_serve(10)
+                    let after = ControlSurface.report()
+                    assert SuStage.view().program == program && after.accepted == before.accepted && after.input.dropped_presses == before.input.dropped_presses + 1
+                    // Pressed now, it cuts.
+                    SuMidi.play(b"\x90\x3D\x7F\x90\x3D\x00")
+                    suc_serve(3)
+                    assert SuStage.view().program == .Some(freemix.types.InputId { value: 2 })
+                }
+            }
+        }
+    }
+}
+
+// A mute button and a camera button whose lamps both show the mute, and a motor fader that feels no touch.
+priv const SUC_ECHOES: str = "{\"version\":1,\"devices\":[{\"id\":\"desk\",\"midi\":\"Desk\",\"role\":\"operator\"}],\"faders\":[{\"device\":\"desk\",\"control\":\"bend.2\",\"target\":\"master\",\"motor\":true}],\"buttons\":[{\"device\":\"desk\",\"control\":\"note.1.60\",\"action\":\"mute.master\"},{\"device\":\"desk\",\"control\":\"note.1.1\",\"action\":\"camera.left.1000.1\"}],\"lamps\":[{\"device\":\"desk\",\"output\":\"note.1.60\",\"shows\":\"mute.master\"},{\"device\":\"desk\",\"output\":\"note.1.1\",\"shows\":\"mute.master\"}]}"
+
+test "control surface: a lamp's echo and a motor's report during a slow turn of the server change nothing" {
+    let config = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(SUC_ECHOES)?), run: 80 }
+    // More than one read takes.
+    let travel: Vec<u8> = []
+    for _ in 0..120 { for b in [0xE1u8, 0, 40] { travel.push(b) } }
+    // Each comes back alone, so that the test names every one that counts.
+    let wrong = ""
+    for (name, back) in [("mute", [0x90u8, 60, 127].to_vec()), ("level", [0xE1u8, 0, 40].to_vec()), ("travel", travel.clone()), ("camera", [0x90u8, 1, 127].to_vec())] {
+        let core = su_core()
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Test, SuCables, PhWire.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            provide { PhNet } {
+                provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
+                    provide { SurfaceBook.Off, SucEyes(core) } {
+                        provide { ControlSurface.Live(config), SucStall(22, 50, back.clone()) } {
+                            provide { SurfaceTicker } {
+                                assert freemix.ptz.PtzDesk.open()? == 1 && ControlSurface.open()? == 1
+                                let _ = ph_look(core, ptz_now())
+                                suc_serve(20)
+                                let _ = SuMidi.take()
+                                // The mute is pressed, and somebody else pulls the master down.
+                                SuMidi.play([0x90u8, 60, 127, 0x90, 60, 0])
+                                assert su_admin(.Mixer { operation: .Master { change: .Gain { gain_millidb: -60_000 } } }, "other")
+                                suc_serve(1)
+                                let sent = SuMidi.take()
+                                assert su_master().muted && sent.contains([0x90u8, 60, 127].to_vec()) && sent.contains([0x90u8, 1, 127].to_vec()) && sent.contains([0xE1u8, 0, 0].to_vec())
+                                // Half a second, in which the device answers one of them.
+                                suc_serve(11)
+                                if !su_master().muted || su_master().gain_millidb != -60_000 || PhWire.pan() != 0 { wrong = "${wrong}${name} " }
+                                ControlSurface.close()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    std.test.assert_eq("counted as the operator's", wrong, "")
+}
+
+test "control surface: after a slow turn of the server the same controls are the operator's again" {
+    let config = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(SUC_ECHOES)?), run: 81 }
+    let core = su_core()
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, SuCables, PhWire.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { PhNet } {
+            provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
+                provide { SurfaceBook.Off, SucEyes(core) } {
+                    provide { ControlSurface.Live(config), SucStall(22, 50, [0x90u8, 60, 127, 0xE1, 0, 40, 0x90, 1, 127].to_vec()) } {
+                        provide { SurfaceTicker } {
+                            assert freemix.ptz.PtzDesk.open()? == 1 && ControlSurface.open()? == 1
+                            let _ = ph_look(core, ptz_now())
+                            suc_serve(20)
+                            SuMidi.play([0x90u8, 60, 127, 0x90, 60, 0])
+                            assert su_admin(.Mixer { operation: .Master { change: .Gain { gain_millidb: -60_000 } } }, "other")
+                            suc_serve(11)
+                            let report = ControlSurface.report()
+                            assert report.input.suppressed == 2 && report.cameras.suppressed == 1
+                            SuMidi.play([0x90u8, 60, 127, 0x90, 60, 0, 0xE1, 0, 64, 0x90, 1, 100])
+                            suc_serve(10)
+                            assert !su_master().muted && su_master().gain_millidb == freemix.automation.surface_gain(64 * 128, 16_383, -60_000, 12_000)
+                            assert PhWire.pan() == -24
+                            ControlSurface.close()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

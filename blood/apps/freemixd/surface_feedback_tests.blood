@@ -60,6 +60,8 @@ test "surface feedback: a fader and an encoder in one frame both count" {
             provide { SurfaceBook.Off, ControlSurface.Live(config) } {
                 let _ = ControlSurface.open()?
                 su_turn(1)
+                // The motor has come to rest.
+                su_turn(29)
                 SuMidi.play(b"\xE0\x00\x40\xB0\x11\x02\x12\x41")
                 su_turn(30)
                 let ridden = freemix.automation.surface_gain(64 * 128, 16_383, -60_000, 12_000)

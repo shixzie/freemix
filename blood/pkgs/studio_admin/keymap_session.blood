@@ -18,6 +18,8 @@ pub struct KeymapAsk {
     pub action: freemix.automation.KeymapAction
     pub selected: Option<u64> = .None
     pub pointed: Option<u64> = .None
+    /// Only a camera that moves needs to know more than that a key was pressed.
+    pub hold: KeymapHold = .Once
 }
 
 priv struct KeymapSent { level: freemix.automation.KeymapDeskLevel, until: u64 }
@@ -25,6 +27,7 @@ priv struct KeymapSent { level: freemix.automation.KeymapDeskLevel, until: u64 }
 priv struct KeymapDesk {
     waiting: Vec<(KeymapAsk, u64)> = []
     levels: Vec<KeymapSent> = []
+    cameras: KeymapCameras = KeymapCameras {}
 }
 
 priv fn keymap_busy(k: KeymapDesk) -> bool { !k.waiting.is_empty() }
@@ -77,6 +80,8 @@ priv fn keymap_warn(mut s: OutputSession, action: freemix.automation.KeymapActio
 
 /// Takes a key. False: it cannot even wait, and the note says why.
 priv fn ask_keymap(mut s: OutputSession, ask: KeymapAsk, now_ms: u64) -> bool needs { freemix.client.ClientTransport } {
+    if ask.action is .Camera { act, .. } { return ask_camera(mut s, ask, act, now_ms) }
+    if ask.hold is .Still(_) | .Up(_) { return true }
     if s.phase != .Live {
         keymap_warn(mut s, ask.action, "the show is refreshing; try again")
         return false

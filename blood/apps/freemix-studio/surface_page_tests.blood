@@ -227,6 +227,11 @@ test "surface profiles: Studio binds a fader as a T-bar only with operator acces
     }
     let none: Vec<(u64, str)> = []
     assert surface_target_word("fader", "tbar.fly_rotate.2", none).es == "Palanca de la mezcla 2: Vuelo y giro"
+    assert surface_target_word("button", "camera.up-left.300.4", [(4, "Wide")]).en == "While held, camera of Wide up and left, speed 300"
+    for act in ["left.1", "right.2", "up.3", "down.4", "up-right.5", "down-left.6", "down-right.7", "zoom-in.8", "zoom-out.9", "recall.0", "stop", "home", "go", "store"] {
+        let text = surface_target_word("button", "camera.${act}.4", [(4, "Wide")])
+        assert text.en.contains("Wide") && text.es.contains("Wide") && text.en != text.es && !text.en.contains("camera.")
+    }
     for effect in freemix.automation.SURFACE_EFFECTS { assert surface_target_word("fader", "tbar.${effect}", none).en.starts_with("T-bar: ") }
     // A knob turns without an end, so it is no T-bar.
     assert !surface_page_uses(SurfacePick { heard: true, kind: "encoder", control: "x" }, none).any({ u => u.target.starts_with("tbar.") })

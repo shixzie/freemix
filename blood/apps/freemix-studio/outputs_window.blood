@@ -921,6 +921,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
             }
             OutputKit.send(app, event)
         }
+        board_held(mut native.console, b.win, draining, mut asks)
         // The system can swallow a release, for example during an app switch.
         // Wait for two quiet passes so a queued release is not overtaken.
         let held = b.mixes.hand.dragging || native_held(panes, native)

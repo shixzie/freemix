@@ -117,7 +117,7 @@ priv fn lighting_target(name: str) -> Option<LightingTarget> {
     match freemix.automation.surface_action(name)? {
         .Mute(fader) => .Some(.Mute(fader)),
         .Shortcut(id) => .Some(.Shortcut(id)),
-        .Replay(_) | .Visual(_) => .None,
+        .Replay(_) | .Visual(_) | .Camera { .. } => .None,
     }
 }
 
