@@ -5740,6 +5740,12 @@ persistent TCP/tally model to FreeMix commands/events. It:
 - passes exact-current contract coverage for the persistent TCP command/response
   and subscription semantics.
 
+Subscription lines follow the show, which changes once the change is saved. No
+order is promised between them and the answer to a function; after `ER`, tally
+says what is on air. After an `ER` with `outcome unknown` the change may still
+come, with its tally, and a function of several commands can end in `ER` after
+its first command took effect.
+
 This adapter is isolated from the native protocol and is not the basis of new
 features. FreeMix-only capabilities use a separate namespace and do not alter
 the compatibility surface.
