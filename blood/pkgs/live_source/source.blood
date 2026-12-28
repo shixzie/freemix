@@ -457,7 +457,6 @@ priv fn weave_live(mut s: Source, video: bool, mut look: Picture) -> bool
     false
 }
 
-/// Starts decoding the current clip or live input, or probing a clip not seen before.
 /// The part of a file that a run plays, with what has to be read before it: up to a picture that can be decoded alone,
 /// or to the one that is on screen where the part begins.
 priv fn led_span(s: Source, found: Streams, clip: Clip, part: Span, video: bool) -> Span {
@@ -488,6 +487,7 @@ priv fn mark_run(mut s: Source) {
     s.marks.push(Mark { at, clip: s.clip, base_ms: s.base_ms, deep: s.deep, rgba: s.rgba })
 }
 
+/// Starts decoding the current clip or live input, or probing a clip not seen before.
 priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sys.Env, std.sys.Fs, FileBirths } fails { SourceError } {
     s.moved_at = now
     s.closed_at = 0
