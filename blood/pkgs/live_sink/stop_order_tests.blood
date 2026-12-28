@@ -61,7 +61,13 @@ priv layer EndingKids(deaf: u64): EndingRoom {
         }
     }
     fn close(id: u64, port: freemix.process.ProcPort) {
-        kids.with { mut k => { for c in mut k { if c.id == id { c.open = c.open.filter { p => p != port } } } } }
+        kids.with { mut k =>
+            for c in mut k {
+                if c.id != id { continue }
+                let open = std.mem.replace(mut c.open, [])
+                c.open = open.filter { p => p != port }
+            }
+        }
     }
     fn stop(id: u64, until: u64) {
         kids.with { mut k =>
