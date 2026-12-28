@@ -68,9 +68,10 @@ priv fn nearest(got: Vec<u8>, want: Vec<Vec<u8>>) -> (u64, u64) {
     best
 }
 
-/// Fifteen seconds of the bar without a seam: FFmpeg's `-stream_loop` damages the pictures after each turn.
+/// Fifteen seconds of the bar. It is back at its place after 20 pictures, so these can be repeated without a seam:
+/// drawing them all takes too long on a busy machine.
 priv fn make_long_bar(path: str, more: Vec<str>) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
-    let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", std.text.replace(BAR, ":d=1,", ":d=15,")]
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "${BAR},loop=loop=35:size=20:start=0"]
     for a in more { args.push(a.clone()) }
     for a in ["-c:v", "mpeg2video", "-q:v", "1", "-g", "10", path.clone()] { args.push(a.clone()) }
     run("ffmpeg", args)?
