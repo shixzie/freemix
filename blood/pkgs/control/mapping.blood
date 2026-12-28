@@ -367,7 +367,7 @@ pub fn command_payload_to_engine_plan(
             }),
             .Err(error) => .Err(error),
         },
-        .TakeInput { input, kind, duration_frames } => take_input_plan(input, kind, duration_frames, show),
+        .TakeInput { input, kind, duration_frames, keep_preview } => take_input_plan(input, kind, duration_frames, keep_preview, show),
         .Cut => .Ok(ControlCommandPlan {
             commands: [freemix.engine.EngineCommand.Cut].to_vec(),
         }),

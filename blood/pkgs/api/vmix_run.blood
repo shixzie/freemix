@@ -470,8 +470,8 @@ priv fn vmix_preview(mut job: VmixJob, mix: u8, input: freemix.protocol.WireInpu
     }
 }
 
-/// `kind` None is a cut. With an Input, that input goes on air.
-priv fn vmix_take(mut job: VmixJob, kind: Option<freemix.protocol.AutoTransitionKind>, millis: u32)
+/// `kind` None is a cut. With an Input, that input goes on air. `keep`, for a cut: Preview of the main mix stays as it is.
+priv fn vmix_take(mut job: VmixJob, kind: Option<freemix.protocol.AutoTransitionKind>, millis: u32, keep: bool = false)
     needs { freemix.ingress.Authority } fails { ApiError } {
     let target = job.target()?
     let duration_frames = if kind.is_some() { api_ms_to_frames(millis, job.snapshot.frame_rate)? } else { 1u32 }
@@ -497,7 +497,7 @@ priv fn vmix_take(mut job: VmixJob, kind: Option<freemix.protocol.AutoTransition
         if target is .Some(input) {
             // One command, so that it either happens or does not, whatever stands on Preview.
             if job.snapshot.desired_program != input {
-                job.send(.TakeInput { input, kind, duration_frames: if kind.is_some() { duration_frames } else { 0 } })?
+                job.send(.TakeInput { input, kind, duration_frames: if kind.is_some() { duration_frames } else { 0 }, keep_preview: keep })?
             }
             continue
         }
@@ -514,29 +514,25 @@ priv fn vmix_button(mut job: VmixJob, presets: VmixPresets, slot: u64) needs { f
     vmix_take(mut job, .Some(presets.effects[slot]), presets.millis[slot])?
 }
 
-/// The input goes on air and Preview stays as it is.
+/// The input goes on air and Preview stays as it is. On the main mix that is one command. On another one a
+/// second puts Preview back.
 priv fn vmix_direct(mut job: VmixJob) needs { freemix.ingress.Authority } fails { ApiError } {
     let input = job.input()?
     let on: freemix.protocol.WireSecondaryMixSource = .Input(input)
     let mixes = job.mixes()?
     let seen: Vec<Option<freemix.protocol.WireSecondaryMixSource>> = []
     for mix in mixes { seen.push(job.saw(mix)) }
-    vmix_take(mut job, .None, 0)?
+    vmix_take(mut job, .None, 0, true)?
     for i in 0..mixes.len() {
         let mix = mixes[i]
-        let program: Option<freemix.protocol.WireSecondaryMixSource> = .Some(.Input(job.snapshot.desired_program))
-        let before: Option<freemix.protocol.WireSecondaryMixSource> = .Some(.Input(job.snapshot.desired_preview))
-        if mix > 1 {
-            let bank = job.bank(mix)?
-            program = bank.program
-            before = bank.preview
-        }
-        if program == .Some(on) { continue }
-        if before is .Some(source) && source != on {
-            job.send(if mix > 1 { .Bank { operation: .SecondaryMixSelectPreview { number: vmix_wire_mix(mix), source } } } else { .SelectPreview { input: job.snapshot.desired_preview } })?
+        if mix == 1 { continue }
+        let bank = job.bank(mix)?
+        if bank.program == .Some(on) { continue }
+        if bank.preview is .Some(source) && source != on {
+            job.send(.Bank { operation: .SecondaryMixSelectPreview { number: vmix_wire_mix(mix), source } })?
         }
         // Preview stays as the caller saw it, and not as somebody else left it while this waited.
-        if seen[i] is .Some(kept) && before != .Some(kept) { job.stands(mix, if kept == on { program ?? on } else { kept }) }
+        if seen[i] is .Some(kept) && bank.preview != .Some(kept) { job.stands(mix, if kept == on { bank.program ?? on } else { kept }) }
     }
 }
 

@@ -19,13 +19,14 @@ priv layer SlowAuthority: freemix.ingress.Authority, SlowProbe {
     }
 }
 
-test "vmix take: a function whose first answer is unknown has not stopped half way between Preview and Program" {
+test "vmix take: a function whose first answer is unknown has not stopped half way, and only a direct cut keeps Preview" {
     provide { std.sys.Random.Live, SlowAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
         for query in ["Cut&Input=3", "ActiveInput&Input=3"] {
             let said = http.call(http.Method.Get, "/api?Function=${query}", "Authorization: Bearer test-token")
             assert response_body(said) != "OK"
         }
-        let take = freemix.protocol.CommandPayload.TakeInput { input: api_id(3), kind: .None, duration_frames: 0 }
-        assert SlowProbe.payloads() == [take.clone(), take].to_vec()
+        let cut = freemix.protocol.CommandPayload.TakeInput { input: api_id(3), kind: .None, duration_frames: 0 }
+        let direct = freemix.protocol.CommandPayload.TakeInput { input: api_id(3), kind: .None, duration_frames: 0, keep_preview: true }
+        assert SlowProbe.payloads() == [cut, direct].to_vec()
     }
 }

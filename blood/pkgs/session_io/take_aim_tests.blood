@@ -53,7 +53,7 @@ test "keymap: a take that waited goes on air when its Preview is still there, al
                 assert PtDisk.land(2) == 0 && result_of(console, 3)? is .Some(.Accepted { id: "k1", .. })
                 assert result_of(console, 4)?.is_none() && PtDisk.land(1) == 0 && pt_show()? == (4u64, 1u64)
                 // The second function names its input, so it is for that one, whatever stood on Preview.
-                assert result_of(console, 5)?.is_none() && PtDisk.waits() == 2 && PtDisk.land(2) == 0
+                assert result_of(console, 5)?.is_none() && PtDisk.waits() == 1 && PtDisk.land(1) == 0
                 assert result_of(console, 6)? is .Some(.Accepted { id: "k2", .. }) && pt_show()? == (3u64, 4u64)
             }
         }

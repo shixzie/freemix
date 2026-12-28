@@ -27,12 +27,16 @@ test "peer desk: a vMix function of several steps waits outside, goes through to
                 // On a good disk every step has its answer at once.
                 let first = pdt_begin("Function=Cut&Input=2", "good", mut presets)?
                 assert first.go_on(mut presets) is .Some(.Ok(_)) && freemix.ingress.Authority.snapshot()?.desired_program == inputs[1].input
+                // A second mix, so that one function has a command for each.
+                let number = freemix.protocol.WireMixNumber { number: 2 }
+                let feed = freemix.protocol.WireSecondaryMixConfig { number, name: "Feed", mode: .OutputOnly, program: .Input(fourth), preview: .None }
+                assert freemix.ingress.Authority.submit(pdt_admin(), bun_command("mix", "mix", .Bank { operation: .SetSecondaryMix { number, config: feed } }))? is .Accepted { .. }
                 let from = DaemonMaintenance.revision()
 
                 freemix.persistence.JournalLane.begin()
                 freemix.persistence.ProjectPersistence.frame(1_000_000)
                 let start = std.sys.Clock.now()
-                let row = pdt_begin("Function=Cut&Input=3", "steps", mut presets)?
+                let row = pdt_begin("Function=Cut&Input=3&Mix=0,1", "steps", mut presets)?
                 assert row.go_on(mut presets) is .None
                 // Somebody else wants another Preview at this moment. It must not go on air.
                 assert (try freemix.ingress.Authority.submit(pdt_admin(), bun_command("else", "else", .SelectPreview { input: fourth }))) is .Err(.Pending)
@@ -52,6 +56,7 @@ test "peer desk: a vMix function of several steps waits outside, goes through to
                 }
                 let shown = freemix.ingress.Authority.snapshot()?
                 assert shown.desired_program == third && shown.desired_preview == fourth && DaemonMaintenance.revision() == from + 3
+                assert shown.secondary_mix_states[0].program == .Some(.Input(third))
                 // Nobody held the show: all of it had no more than what one frame has for the disk.
                 assert std.sys.Clock.now() - start <= 1_000_000
 

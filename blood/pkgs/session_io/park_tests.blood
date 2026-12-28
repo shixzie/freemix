@@ -138,6 +138,18 @@ priv fn pt_show() -> (u64, u64) needs { freemix.ingress.Authority } fails { free
     (show.desired_program.value, show.desired_preview.value)
 }
 
+/// Mix 2 (`Mix=1` in vMix), which has no Preview. It shows input 4.
+priv fn pt_feed_mix() -> freemix.protocol.CommandPayload {
+    let number = freemix.protocol.WireMixNumber { number: 2 }
+    .Bank { operation: .SetSecondaryMix { number, config: freemix.protocol.WireSecondaryMixConfig { number, name: "Feed", mode: .OutputOnly,
+        program: .Input(pt_input(4)), preview: .None } } }
+}
+
+/// What mix 2 shows.
+priv fn pt_feed() -> Option<freemix.protocol.WireSecondaryMixSource> needs { freemix.ingress.Authority } fails { freemix.ingress.AuthorityError } {
+    freemix.ingress.Authority.snapshot()?.secondary_mix_states[0].program
+}
+
 /// A client that has read its greeting.
 priv fn pt_meet() -> i32 needs { VwWire, SessionIo } {
     let raw = vw_meet(VW_LISTENER)
@@ -220,8 +232,10 @@ test "vmix park: the steps of one function stay together, and end with the first
             provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_config(.Operator)) } {
                 let _ = SessionIo.open()?
                 let desk = pt_meet()
+                // One command for each mix.
+                assert PtDisk.at_once("mix", pt_feed_mix())
                 PtDisk.slow(true)
-                VwWire.say(desk, "FUNCTION ActiveInput Input=3\r\n")
+                VwWire.say(desk, "FUNCTION Cut Input=3&Mix=0,1\r\n")
                 let _ = SessionIo.poll_once(1)
                 // Somebody else wants another Preview at this moment. It must not go on air.
                 PtDisk.other("elsewhere", .SelectPreview { input: pt_input(4) })
@@ -230,13 +244,13 @@ test "vmix park: the steps of one function stay together, and end with the first
                 // Half of it is no answer.
                 assert vw_text(desk) == "" && PtDisk.land(2) == 0
                 let _ = SessionIo.poll_once(3)
-                assert vw_text(desk) == PT_OK && pt_show()? == (3u64, 4u64)
-                // Input 2 is gone when the function's turn comes, so nothing goes on air and Preview is left alone.
-                VwWire.say(desk, "FUNCTION ActiveInput Input=2\r\n")
+                assert vw_text(desk) == PT_OK && pt_show()? == (3u64, 4u64) && pt_feed()? == .Some(.Input(pt_input(3)))
+                // Input 2 is gone when the function's turn comes, so it goes on air nowhere and Preview is left alone.
+                VwWire.say(desk, "FUNCTION Cut Input=2&Mix=0,1\r\n")
                 let _ = SessionIo.poll_once(4)
                 assert PtDisk.waits() == 2 && PtDisk.at_once("gone", .RemoveInput { input: pt_input(2) }) && PtDisk.land(1) == 0
                 let _ = SessionIo.poll_once(5)
-                assert vw_text(desk).starts_with("FUNCTION ER ") && pt_show()? == (3u64, 4u64)
+                assert vw_text(desk).starts_with("FUNCTION ER ") && pt_show()? == (3u64, 4u64) && pt_feed()? == .Some(.Input(pt_input(3)))
                 SessionIo.close()
             }
         }
