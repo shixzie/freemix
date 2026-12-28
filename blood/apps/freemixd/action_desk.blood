@@ -29,7 +29,19 @@ priv struct ActionRow {
     action: DeskAction
 }
 
-priv struct ActionDesk { rows: Vec<ActionRow> = [] }
+/// Answers that wait for a vMix caller. One that never asks loses its answer to a newer one.
+priv const ACTION_ENDED: u64 = 64
+
+priv struct EndedOrder {
+    key: str
+    result: freemix.protocol.CommandResult
+}
+
+priv struct ActionDesk {
+    rows: Vec<ActionRow> = []
+    /// For those who ask by the key: see `collect_order`.
+    ended: Vec<EndedOrder> = []
+}
 
 priv enum ActionEnd {
     Result(freemix.protocol.CommandResult)
@@ -166,11 +178,34 @@ priv fn turn_actions(media: std.sync.Mutex<MediaState>, mut core: freemix.contro
         if last && fresh { continue }
         let ended = if fresh { run_action(media, mut core, receipts, mut row, now_ms, true) } else { end_action(mut core, receipts, row, now_ms) }
         match ended {
-            .Some(.Result(result)) => replies.push(freemix.server.ReplayReply { caller: row.caller, result }),
+            .Some(.Result(result)) => if row.caller.via is .Some(.Vmix) {
+                desk.with { mut d => keep_order_end(mut d, row.key, result) }
+            } else { replies.push(freemix.server.ReplayReply { caller: row.caller, result }) },
             // A page has its answer already and asks again by the same key.
             .Some(_) => (),
             .None => desk.with { mut d => d.rows.push(move row) },
         }
     }
     move replies
+}
+
+priv fn keep_order_end(mut desk: ActionDesk, key: str, result: freemix.protocol.CommandResult) {
+    if desk.ended.len() >= ACTION_ENDED { let _ = desk.ended.try_remove(0) }
+    desk.ended.push(EndedOrder { key: key.clone(), result: result.clone() })
+}
+
+/// What became of a waiting ISO or live delay order of this caller. It never starts one.
+priv fn collect_order(mut desk: ActionDesk, caller: freemix.ingress.CallerContext, idempotency_key: str) -> freemix.server.ReplaySubmission {
+    let own = caller.scoped_key(idempotency_key)
+    for kind in ["iso", "delay"] {
+        let key = "${kind} ${own}"
+        if desk.find(key).is_some() { return .Pending }
+        for i in 0..desk.ended.len() {
+            if desk.ended[i].key != key { continue }
+            let result = desk.ended[i].result.clone()
+            let _ = desk.ended.try_remove(i)
+            return .Answer(result)
+        }
+    }
+    .Unavailable
 }

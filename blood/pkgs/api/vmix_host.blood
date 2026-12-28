@@ -48,6 +48,8 @@ pub struct VmixPresets {
     pub pull: Option<VmixPull> = .None
     /// Work that goes on after its function was answered; see `vmix_tick`.
     pub timed: Vec<VmixTimed> = []
+    /// Orders of functions that ended by themselves, whose answer is still out.
+    pub orders: Vec<VmixRow> = []
     /// Deck orders whose answer is still out.
     pub tickets: Vec<u64> = []
     /// False where nothing outlives one request, so that setting is refused.

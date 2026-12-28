@@ -16,6 +16,9 @@ pub fn vmix_show_now(op: VmixOp) -> Option<freemix.protocol.SnapshotMessage> nee
     .Some(authority_snapshot()?)
 }
 
+/// What a client is told whose change may still come. The web server has one request under way, so it does not wait.
+const LOOK_FIRST_WORDS: str = "look at the show before you repeat it"
+
 pub fn submit_api_command(
     caller: freemix.ingress.CallerContext,
     payload: freemix.protocol.CommandPayload,
@@ -24,8 +27,11 @@ pub fn submit_api_command(
 ) -> ApiCommandAck needs { freemix.ingress.Authority } fails { ApiError } {
     let said = try freemix.ingress.submit_now(caller, api_command(payload, cmd_id, expected_revision))
     // With a key of the client's own the same request has the answer later, and acts once.
-    if said is .Err(.OutcomeUnknown { detail }) && cmd_id.starts_with("retry-") {
-        fail ApiError.Unavailable { detail: "outcome unknown: ${detail}; repeat the request with the same idempotency_key for its answer" }
+    if said is .Err(.OutcomeUnknown { detail }) {
+        let way = if cmd_id.starts_with("retry-") { "repeat the request with the same idempotency_key for its answer" }
+            else if cmd_id.starts_with("web-") { LOOK_FIRST_WORDS.clone() }
+            else { "${LOOK_FIRST_WORDS}; a request with an idempotency_key can be repeated and acts once" }
+        fail ApiError.Unavailable { detail: "outcome unknown: ${detail}; ${way}" }
     }
     api_command_ack(said)?
 }

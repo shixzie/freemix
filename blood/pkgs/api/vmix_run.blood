@@ -36,6 +36,8 @@ struct VmixJob {
     sender: Option<freemix.ingress.CallerContext> = .None
     /// What has to be done here once all of them were accepted.
     after: Vec<VmixAfter> = []
+    /// The order for a recorder or a live delay whose answer is still out.
+    order: Option<VmixOrder> = .None
 }
 
 priv fn vmix_bad(detail: str) -> ApiError { ApiError.BadRequest { detail: detail.clone() } }
