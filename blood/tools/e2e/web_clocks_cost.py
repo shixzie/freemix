@@ -87,7 +87,8 @@ try:
     base = (idle + again) / 2
     print("  a page asked for by one tablet: %.0f us; by %d: %.0f us" % (1000 * (one - base) / few, CROWD, 1000 * (many - base) / all_of_them), flush=True)
     if all_of_them < CROWD * 1.5: raise Failed("only %.1f pages a second reached %d tablets" % (all_of_them, CROWD))
-    # Two roles at most four times a second are 8 builds; without the sharing it would be 40, like 20 times one tablet's.
+    # Nobody changes the show here, so two roles at most four times a second are 8 builds; without the sharing it would be 40.
+    # Every change of the show ends the copies: while one follows another, as when a fader moves, it is up to 40 again.
     if many - base > 0.6 * CROWD * (one - base): raise Failed("%d tablets cost %.1f ms a second, one costs %.1f: they do not share" % (CROWD, many - base, one - base))
     print("PASS %d tablets cost the show thread %.1f ms a second, one costs %.1f" % (CROWD, many - base, one - base), flush=True)
 finally:

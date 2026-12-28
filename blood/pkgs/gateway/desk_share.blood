@@ -1,20 +1,22 @@
 namespace freemix.gateway
 
-// Many tablets with the same page cost the show thread one build of it, not one
-// each. What a role sees of a page in one language differs between its readers
-// only in the key of their forms. So a page that was just built goes to the next
-// reader as it is, with that reader's own key in it.
+// Between two changes of the show, many tablets with the same page cost the show
+// thread one build of it, not one each. What a role sees of a page in one language
+// differs between its readers only in the key of their forms. So a page that was
+// just built goes to the next reader as it is, with that reader's own key in it.
+// Every change ends all copies: while a fader moves, each request is a build again.
 
 /// A copy counts while nothing was changed in the show, and this long at most, since clocks and
 /// transitions move without a change. A page asks every 500 ms, so one tablet alone always gets a new one.
 priv const DESK_COPY_MS: u64 = 250
 priv const DESK_COPIES: u64 = 16
-/// Longer addresses are not the page's own, and get no copy.
-priv const DESK_COPY_QUERY: u64 = 96
+/// What else an address may name that changes a page. The Clocks page itself never sends it, so it gets no copy.
+priv const DESK_OTHERS: [str; 3] = ["offset", "done", "plain"]
 
 // Holds the form keys of sessions. No Show or JSON derives.
 priv struct DeskCopy {
-    /// All that the page depends on beside the show: role, language and address.
+    /// All that the page depends on beside the show: role, language and the title's number. The show is
+    /// always the same one: a server has the project that it was started with, and copies end with it.
     who: str
     /// The form key of the reader it was built for.
     key: str
@@ -34,12 +36,15 @@ priv fn desk_reader(req: http.Request, path: str, tag: str, store: std.sync.Shar
     if path != CLOCKS || req.method() != .Get { return .None }
     let query = std.bytes.to_str(req.query()) ?? ""
     let cookie_key = cookie(req, COOKIE)
-    if query.len() > DESK_COPY_QUERY || cookie_key.is_empty() { return .None }
+    if cookie_key.is_empty() { return .None }
+    for name in DESK_OTHERS { if !field(query, name).is_empty() { return .None } }
+    let es = freemix.catalog.catalog_language(field(query, "lang")) == "es"
+    let title = std.num.parse_u64(field(query, "input")) ?? 0
     let .Some(session) = held_session(store, cookie_key, req.header("Host") ?? "", seconds()) else { return .None }
     let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(session.token) else { return .None }
     // No batches: only the number of the last change.
     let .Ok(events) = (try freemix.ingress.Authority.events_page(0, 0)) else { return .None }
-    .Some(DeskCopy { who: "${std.text.show(caller.role)} ${tag} ${query}", key: session.csrf.clone(), revision: events.latest_revision, at_ms: std.sys.Clock.now() / 1_000_000 })
+    .Some(DeskCopy { who: "${std.text.show(caller.role)} ${tag} ${es} ${title}", key: session.csrf.clone(), revision: events.latest_revision, at_ms: std.sys.Clock.now() / 1_000_000 })
 }
 
 priv fn desk_fresh(row: DeskCopy, reader: DeskCopy) -> bool {

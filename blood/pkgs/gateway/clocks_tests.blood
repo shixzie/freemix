@@ -261,25 +261,29 @@ test "web clocks: tablets that ask together share one build, each with its own k
             let second = page_text(server, "/clocks", two)
             assert ClockReads.total() == 1 && rm_key(second) != rm_key(first) && !second.contains(rm_key(first))
             assert second.replace(rm_key(second), rm_key(first)) == first
+            // Another way to write the same address is the same page. One that would change the page is built alone.
+            assert page_text(server, "/clocks?lang=en&live=0&more=1", two) == second && ClockReads.total() == 1
+            let _ = page_text(server, "/clocks?offset=7", two)
+            assert ClockReads.total() == 2
             wg_policy("clocks shared", server.call(get("/clocks", two)), second)
             // Another role, another language and another address see their own page.
             let operator = extract(authenticate(server, "switch"), COOKIE)
             assert wg_off(page_text(server, "/clocks", operator), "+1") == "Not available: only graphics or an administrator changes the score."
             assert !page_text(server, "/clocks", extract(authenticate(server, "watch"), COOKIE)).contains("Hawks")
             assert page_text(server, "/clocks?lang=es", two).contains(">Relojes y marcador</a>") && page_text(server, "/clocks?input=3", two).contains("no longer a title")
-            assert ClockReads.total() == 5
+            assert ClockReads.total() == 6
             // The other tablet's press is on the next answer, without a wait.
             assert ck_press(server, two, second, "score-home", "2", "sport=basketball", 1).ok
-            assert page_text(server, "/clocks", one).contains("id='now-home' dir='auto'>10</b>") && ClockReads.total() == 6
+            assert page_text(server, "/clocks", one).contains("id='now-home' dir='auto'>10</b>") && ClockReads.total() == 7
             // Clocks move without a change: a copy ends after 250 ms.
             std.sys.Clock.Test.advance(std.time.millis(249))
             let _ = page_text(server, "/clocks", two)
-            assert ClockReads.total() == 6
+            assert ClockReads.total() == 7
             std.sys.Clock.Test.advance(std.time.millis(1))
             let _ = page_text(server, "/clocks", two)
-            assert ClockReads.total() == 7
+            assert ClockReads.total() == 8
             // Without a sign-in there is no copy either.
-            assert !server.get("/clocks").body_text()?.contains("Hawks") && ClockReads.total() == 7
+            assert !server.get("/clocks").body_text()?.contains("Hawks") && ClockReads.total() == 8
         } } }
     }
 }
