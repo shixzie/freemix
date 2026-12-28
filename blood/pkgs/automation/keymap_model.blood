@@ -82,6 +82,8 @@ pub enum KeymapAction {
     Shortcut(u64)
     /// Functions of vMix, which the daemon runs in order. See `keymap_functions`.
     Vmix(str)
+    /// The camera of this input. See camera_keys.
+    Camera { act: CameraAct, input: KeymapInput }
 }
 
 @derive(Eq, Show)
@@ -337,6 +339,7 @@ pub fn keymap_action(text: str) -> Option<KeymapAction> {
         "replay" => match keymap_replay(rest) { .Some(action) => .Some(.Replay(action)), .None => .None }
         "shortcut" => match surface_number(rest, 1, std.u64.MAX) { .Some(id) => .Some(.Shortcut(id)), .None => .None }
         "vmix" => if keymap_functions(rest).is_some() { .Some(.Vmix(rest)) } else { .None }
+        "camera" => keymap_camera(rest)
         _ => .None
     }
 }
@@ -357,6 +360,7 @@ pub fn keymap_action_text(a: KeymapAction) -> str {
         .Replay(action) => "replay ${keymap_replay_text(action)}"
         .Shortcut(id) => "shortcut ${id}"
         .Vmix(list) => "vmix ${list}"
+        .Camera { act, input } => "camera ${camera_act_text(act)} ${keymap_input_text(input)}"
     }
 }
 
@@ -364,7 +368,7 @@ pub fn keymap_action_text(a: KeymapAction) -> str {
 priv fn keymap_action_input(a: KeymapAction) -> Option<KeymapInput> {
     match a {
         .Preview(i) | .Take(i) => .Some(i.clone())
-        .Fade { input, .. } | .Overlay { input, .. } | .Media { input, .. } => .Some(input.clone())
+        .Fade { input, .. } | .Overlay { input, .. } | .Media { input, .. } | .Camera { input, .. } => .Some(input.clone())
         .Level { fader: .Strip(i), .. } | .Mute(.Strip(i)) => .Some(i.clone())
         _ => .None
     }

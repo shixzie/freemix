@@ -1,0 +1,141 @@
+namespace freemix.automation
+
+// Camera buttons of a control surface (IN-028). They are read here and not
+// with the other buttons: a release must reach the camera at once, also while
+// the show is late or waits for its journal, and it is never taken for an echo.
+
+/// How long a device may repeat what its lamp was sent.
+priv const CAMERA_ECHO_MS: u64 = 100
+
+/// A press or release, in the order in which it came. `row` goes back to
+/// `press` or `release`.
+@derive(Copy, Eq, Show)
+pub struct SurfaceCameraEdge { pub row: u64, pub input: u64, pub act: CameraAct, pub pressed: bool }
+
+@derive(Copy, Eq, Show)
+pub struct SurfaceCameraStats {
+    pub events: u64 = 0
+    pub suppressed: u64 = 0
+    /// The show has no such input, or no camera was granted to it.
+    pub unknown: u64 = 0
+    pub refused: u64 = 0
+    /// Orders that reached a camera's desk, and the stops among them.
+    pub sent: u64 = 0
+    pub stops: u64 = 0
+}
+
+@derive(Copy)
+priv struct SurfaceCameraRow { device: u64, control: SurfaceCameraControl, act: CameraAct, input: u64, graphics: bool }
+
+/// Only these two kinds of button exist.
+@derive(Copy, Eq)
+priv struct SurfaceCameraControl { note: bool, channel: u8, number: u8 }
+
+@derive(Copy)
+priv struct SurfaceCameraState { down: bool = false, echo_ms: u64 = 0 }
+
+priv struct SurfaceCameraDevice { generation: Option<u64> = .None, parser: MidiParser }
+
+pub struct SurfaceCameras {
+    pub hands: CameraHands
+    pub stats: SurfaceCameraStats = SurfaceCameraStats {}
+    priv rows: Vec<SurfaceCameraRow>
+    priv states: Vec<SurfaceCameraState>
+    priv devices: Vec<SurfaceCameraDevice>
+}
+
+/// Motion needs what a take needs, as the camera can be on air. Keeping a
+/// position edits the show, which is the right of graphics.
+priv fn surface_camera_allowed(device: SurfaceDevice, act: CameraAct) -> bool {
+    if act is .Store { device.graphics } else { device.operator }
+}
+
+/// `layout` must come from `parse_surface`.
+pub fn SurfaceCameras.new(layout: SurfaceLayout) -> SurfaceCameras {
+    let rows: Vec<SurfaceCameraRow> = []
+    for row in layout.buttons {
+        let .Camera { act, input } = row.action else { continue }
+        let control: SurfaceCameraControl = match row.control {
+            .MidiNote { channel, note } => SurfaceCameraControl { note: true, channel: channel.index, number: note }
+            .MidiCc { channel, controller } => SurfaceCameraControl { note: false, channel: channel.index, number: controller }
+            _ => continue
+        }
+        rows.push(SurfaceCameraRow { device: row.device, control, act, input: input.value, graphics: layout.devices[row.device].graphics })
+    }
+    let devices: Vec<SurfaceCameraDevice> = []
+    for _ in 0..layout.devices.len() { devices.push(SurfaceCameraDevice { parser: MidiParser.default_parser() }) }
+    let states: Vec<SurfaceCameraState> = Vec.filled(rows.len(), SurfaceCameraState {})
+    SurfaceCameras { hands: CameraHands.new(.None), rows, states, devices }
+}
+
+/// Whether the file has a camera button at all.
+pub fn SurfaceCameras.used(c: SurfaceCameras) -> bool { !c.rows.is_empty() }
+
+/// Everything that is held on this device ends now.
+pub fn SurfaceCameras.let_go(mut c: SurfaceCameras, device: u64) {
+    for i in 0..c.rows.len() {
+        if c.rows[i].device != device || !c.states[i].down { continue }
+        c.states[i].down = false
+        c.hands.up(i, false)
+    }
+}
+
+/// Call before every read. What was held on an earlier connection is over: its
+/// release can no longer come.
+pub fn SurfaceCameras.connection(mut c: SurfaceCameras, device: u64, generation: Option<u64>) {
+    if device >= c.devices.len() || c.devices[device].generation == generation { return }
+    c.devices[device].generation = generation
+    c.devices[device].parser.reset()
+    c.let_go(device)
+}
+
+/// A lamp on the same note may come back as a press, which must move nothing.
+pub fn SurfaceCameras.sent(mut c: SurfaceCameras, message: SurfaceMessage, now_ms: u64) {
+    if c.rows.is_empty() || message.bytes.len() != 3 { return }
+    let kind = message.bytes[0] & 0xF0
+    let on = (kind == 0x90 && message.bytes[2] > 0) || (kind == 0xB0 && message.bytes[2] >= 64)
+    if !on { return }
+    let control = SurfaceCameraControl { note: kind == 0x90, channel: message.bytes[0] & 0x0F, number: message.bytes[1] }
+    for i in 0..c.rows.len() {
+        if c.rows[i].device == message.device && c.rows[i].control == control { c.states[i].echo_ms = now_ms.saturating_add(CAMERA_ECHO_MS) }
+    }
+}
+
+/// Takes the same bytes as `SurfaceDesk.receive`. Answer each edge with
+/// `press` or `release`, in order.
+pub fn SurfaceCameras.receive(mut c: SurfaceCameras, device: u64, generation: u64, bytes: [u8], now_ms: u64) -> Vec<SurfaceCameraEdge> {
+    let out: Vec<SurfaceCameraEdge> = []
+    if c.rows.is_empty() || device >= c.devices.len() || c.devices[device].generation != .Some(generation) { return out }
+    for item in c.devices[device].parser.feed(bytes) {
+        let .Ok(message) = item else { continue }
+        let (control, pressed) = match message {
+            .NoteOn { channel, note, velocity } => (SurfaceCameraControl { note: true, channel: channel.index, number: note }, velocity != 0)
+            .NoteOff { channel, note, .. } => (SurfaceCameraControl { note: true, channel: channel.index, number: note }, false)
+            .ControlChange { channel, controller, value } => (SurfaceCameraControl { note: false, channel: channel.index, number: controller }, value >= 64)
+            _ => continue
+        }
+        for i in 0..c.rows.len() {
+            if c.rows[i].device != device || c.rows[i].control != control { continue }
+            c.stats.events += 1
+            if pressed && now_ms < c.states[i].echo_ms {
+                c.states[i].echo_ms = 0
+                c.stats.suppressed += 1
+                break
+            }
+            // Some buttons send their pressure again and again.
+            if pressed == c.states[i].down { break }
+            c.states[i].down = pressed
+            out.push(SurfaceCameraEdge { row: i, input: c.rows[i].input, act: c.rows[i].act, pressed })
+            break
+        }
+    }
+    out
+}
+
+/// `camera` is the input whose camera the button's input shows.
+pub fn SurfaceCameras.press(mut c: SurfaceCameras, edge: SurfaceCameraEdge, camera: u64, now_ms: u64) {
+    let taken = if edge.act.moves() { c.hands.down(camera, edge.row, edge.act, now_ms) } else { c.hands.once(camera, edge.act, edge.input) }
+    if !taken { c.stats.refused += 1 }
+}
+
+pub fn SurfaceCameras.release(mut c: SurfaceCameras, edge: SurfaceCameraEdge) { c.hands.up(edge.row, true) }

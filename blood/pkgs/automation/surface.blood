@@ -355,6 +355,8 @@ priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, now_
     if !wanted {
         for i in 0..d.layout.buttons.len() {
             if d.layout.buttons[i].device != device || d.layout.buttons[i].control != event.control { continue }
+            // `SurfaceCameras` takes it from the same bytes, without a frame's wait.
+            if d.layout.buttons[i].action is .Camera { .. } { return }
             d.stats.events += 1
             if d.buttons[i].echo is .Some((on, until_ms)) {
                 if now_ms >= until_ms { d.buttons[i].echo = .None }
@@ -459,6 +461,7 @@ pub fn SurfaceDesk.orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, la
             let command: SurfaceCommand = match row.action {
                 .Visual(_) => .Visual { button: i }
                 .Shortcut(shortcut) => .Shortcut { shortcut }
+                .Camera { .. } => continue
                 .Replay(action) => match surface_replay_press(mut d.decks, d.layout.devices[row.device].deck, action, view.replay, now_ms) {
                     .Order(command) => .Replay(command)
                     .Done => {
