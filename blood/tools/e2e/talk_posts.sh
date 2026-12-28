@@ -3,6 +3,8 @@
 # listener of the channel, although each post comes up to 7 ms late, and how long after the microphone it begins.
 # Studio's 20 ms beside them, every third post 9 ms late. FM_WORDS (25) words of each length, in a show at 60 and in one
 # at 25; FM_RATES="60 25".
+# It cannot see a loss of less than 12 ms that leaves no silence, nor what is lost only in words that it does not judge
+# because this client itself was late, 40 per cent of them at most.
 # No browser and no sound server: the listener takes the packets that the listen-only page takes.
 # Needs freemixd and freemix-cli in $FM_BIN, and python3. It measures times: a quiet machine.
 . tools/e2e/web_lib.sh

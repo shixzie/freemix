@@ -6,13 +6,13 @@ namespace freemixd_main
 
 priv const LEAD_POSTS: u64 = 30
 
-/// How many frames after its last sample post `k` arrives, 480 at most. The
+/// How many frames after its last sample post `k` arrives, `most` at most. The
 /// first pattern delays every second post, the next one every third, and the
 /// last one each post for itself.
-priv fn lead_late(pattern: u64, k: u64, phase: u64) -> u64 {
-    if pattern == 0 { return k % 2 * 480 }
-    if pattern == 1 { return if k % 3 == 2 { 480 } else { 0 } }
-    (k * 48_271 + phase * 7_919) % 481
+priv fn lead_late(pattern: u64, k: u64, phase: u64, most: u64) -> u64 {
+    if pattern == 0 { return k % 2 * most }
+    if pattern == 1 { return if k % 3 == 2 { most } else { 0 } }
+    (k * 48_271 + phase * 7_919) % (most + 1)
 }
 
 /// What a listener has of one word: the place of its first sample in the
@@ -21,14 +21,14 @@ priv struct LeadWord { begins: Option<u64> = .None, wrong: u64 = 0, short: u64 =
 
 /// The microphone begins `phase` frames after a tick; `show` is the length of a
 /// tick as a fraction.
-priv fn lead_word(rate: freemix.types.FrameRate, show: (u64, u64), phase: u64, pattern: u64) -> LeadWord
+priv fn lead_word(rate: freemix.types.FrameRate, show: (u64, u64), phase: u64, pattern: u64, most: u64) -> LeadWord
     fails { MediaError, freemix.guest.LobbyRefusal, freemix.daemon_arguments.ArgError } {
     let b = mic_bench(rate)?
     let word = LeadWord {}
     let sent = 0u64
     let tick = 0u64
     while true {
-        while sent < LEAD_POSTS && phase + b.frame + 960 + lead_late(pattern, sent, phase) <= b.passed {
+        while sent < LEAD_POSTS && phase + b.frame + 960 + lead_late(pattern, sent, phase, most) <= b.passed {
             assert mic_post(mut b, 960).is_none()
             sent += 1
         }
@@ -49,19 +49,22 @@ priv fn lead_word(rate: freemix.types.FrameRate, show: (u64, u64), phase: u64, p
     word
 }
 
-test "talk lead: words in posts of 20 ms that come up to 10 ms late are whole at every show rate" {
+test "talk lead: words in posts of 20 ms that come up to 10 ms late, 15 in slow shows, are whole at every show rate" {
     // Each word begins at another place of a tick, in steps of 3 ms. Without
-    // the silence before the first post 4 of these words break by a model
-    // outside the tests: one at 60, two at 59.94 and one at 29.97.
+    // the silence before the first post 10 of these words break by a model
+    // outside the tests: 1 at 60, 2 at 59.94, 3 at 30 and 4 at 29.97. With 10
+    // ms of silence everywhere 5 do, at 30, 29.97 and 23.98.
     for (rate, frames, parts) in [(freemix.types.FPS_60, 800u64, 1u64), (freemix.types.FPS_5994, 4_004, 5), (freemix.types.FPS_50, 960, 1), (freemix.types.FPS_30, 1_600, 1),
         (freemix.types.FPS_2997, 8_008, 5), (freemix.types.FPS_25, 1_920, 1), (freemix.types.FPS_2398, 2_002, 1)] {
         let pull = (frames + parts - 1) / parts
+        // 15 ms in shows whose tick is longer than a post.
+        let most: u64 = if pull > 960 { 720 } else { 480 }
         let broken = 0u64
         let latest = 0u64
         for pattern in 0..3u64 {
             let phase = 0u64
             while phase < pull {
-                let word = lead_word(rate, (frames, parts), phase, pattern)?
+                let word = lead_word(rate, (frames, parts), phase, pattern, most)?
                 let whole = word.begins.is_some() && word.wrong == 0 && word.short == 0
                 if !whole { broken += 1 }
                 latest = std.num.max<u64>(latest, (word.begins ?? 0).saturating_sub(phase))
@@ -69,8 +72,8 @@ test "talk lead: words in posts of 20 ms that come up to 10 ms late are whole at
             }
         }
         assert broken == 0
-        // The first post itself, 10 ms late and a tick too late, then a tick,
-        // 10 ms and 2 frames of silence. The rise begins at zero.
-        assert latest > 0 && latest <= 2 * pull + 960 + 480 + 482 + 1
+        // The first post itself, as late as can be and a tick too late, then a
+        // tick, the same again and 2 frames of silence. The rise begins at zero.
+        assert latest > 0 && latest <= 2 * pull + 960 + 2 * most + 3
     }
 }

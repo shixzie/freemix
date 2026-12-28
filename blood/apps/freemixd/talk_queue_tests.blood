@@ -109,8 +109,8 @@ test "talk queue: posts of 20 ms go through the queue they always had, at every 
     // one block, and the first post waited there for a second one. A second
     // post 10 ms late then left a hole, so silence goes first now, and the
     // samples are no longer those of the older build. `q` is that older queue
-    // with the same silence put in by hand: a tick, a post, 10 ms and 2 frames
-    // less what came. All that follows the rise of the first sound has to be
+    // with the same silence put in by hand: a tick, a post, 2 frames and 10 ms,
+    // or 15 where the tick is longer than the post, less what came. All that follows the rise of the first sound has to be
     // equal. The microphone is 300 ppm fast.
     for (rate, frames, parts) in [(freemix.types.FPS_60, 800u64, 1u64), (freemix.types.FPS_5994, 4_004, 5), (freemix.types.FPS_50, 960, 1), (freemix.types.FPS_30, 1_600, 1),
         (freemix.types.FPS_2997, 8_008, 5), (freemix.types.FPS_25, 1_920, 1), (freemix.types.FPS_2398, 2_002, 1)] {
@@ -130,7 +130,7 @@ test "talk queue: posts of 20 ms go through the queue they always had, at every 
             }
             if !b.d.hold.waiting.is_empty() {
                 if silent == 0 {
-                    silent = plain.target_fill_frames + 482 - b.d.hold.waiting.len()
+                    silent = plain.target_fill_frames + (if frames / parts > 960 { 722 } else { 482 }) - b.d.hold.waiting.len()
                     let _ = q.push_block(Vec.filled(silent, 0.0f32))
                 }
                 assert push_talk_in(mut q, b.d.hold.waiting)
