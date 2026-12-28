@@ -270,12 +270,15 @@ priv fn command_edits_scene(show: ShowState, command: EngineCommand, scene: free
         | .RemoveSceneLayer { scene: id, .. } | .SetSceneFlatten { scene: id, .. }
         | .SetSceneReference { scene: id, .. }
         | .SetSceneAnimation { scene: id, .. } | .SetVirtualSet { scene: id, .. } => id == scene,
-        .Grade { edit: .SetLibrary { grade }, .. } => show.grading.layers.any { row =>
-            row.target.scene == scene && row.source == .Library { id: grade.id }
-        },
+        .Grade { edit: .SetLibrary { grade }, .. } => scene_follows_grade(show, scene, grade.id),
+        .Grade { edit: .RemoveLibrary { id }, .. } => scene_follows_grade(show, scene, id),
         .Grade { target: .Layer { scene: id, .. }, .. } => id == scene,
         _ => false,
     }
+}
+
+priv fn scene_follows_grade(show: ShowState, scene: freemix.types.SceneId, id: u64) -> bool {
+    show.grading.layers.any { row => row.target.scene == scene && row.source == .Library { id } }
 }
 
 // ---------------------------------------------------------------------------

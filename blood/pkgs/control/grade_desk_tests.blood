@@ -180,7 +180,7 @@ test "grade desk: padlocks hold targets and the library grades that they follow"
     shown.inputs[2].locked = true
     assert gdc_issue(shown, .Clear { target: .Layer { scene: 5, layer: 1 } }) == "input_locked" && gdc_issue(shown, edit) == "input_locked"
     assert gdc_issue(shown, .Clear { target: .Program }) == ""
-    // The engine does not look at inputs that follow the grade.
+    // An input that follows the grade holds it too, as the engine also says.
     let camera = gdc_show()
     camera.inputs[0].locked = true
     camera.grading.inputs[0].source = .Library { id: 7 }

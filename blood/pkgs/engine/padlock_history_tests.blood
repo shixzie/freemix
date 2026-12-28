@@ -40,6 +40,21 @@ test "input padlock: it holds the library grade its input follows, in an edit, i
     assert ld_undo(spare).grading == held.grading
 }
 
+test "input padlock: a forgotten input leaves no undo that takes a held scene's library grade away" {
+    // Removing input 4 forgets every step that counts on the layers of scene 1, also the one that
+    // gave layer 1 its grade. The step that made the grade is then the next to be undone.
+    let show = ok(ld_show(), plh_library(500)).show
+    show = ok(show, .Grade { target: .Layer { scene: ld_scene(1), layer: ld_id(1) }, edit: .Assign { source: .Some(.Library { id: 7 }) } }).show
+    show = ok(ok(show, ld_add(.Input { id: input4() })).show, ld_edit(9, .Remove)).show
+    show = ok(show, .RemoveInput { input: input4() }).show
+    assert show.history.undo.len() == 1 && show.grading.layers.len() == 1
+    let held = plh_lock(show, input2())
+    for command in [EngineCommand.Undo { expected_edit: .None }, .Grade { target: .Program, edit: .RemoveLibrary { id: 7 } }] {
+        let out = refused(held, command)
+        assert cm_locked(out) && out.show == held
+    }
+}
+
 /// What gets past the padlock of `input`: the edit, its undo or its redo.
 priv fn plh_passes(show: ShowState, edit: EngineCommand, input: freemix.types.InputId) -> str {
     let out = ""
@@ -51,15 +66,29 @@ priv fn plh_passes(show: ShowState, edit: EngineCommand, input: freemix.types.In
     out
 }
 
+// One edit of each family that changes an input or the scene it shows. Making
+// or copying an input changes none that is there.
 test "input padlock: no family of edits gets past it by undo or redo" {
     let demo = ShowState.demo()
     let titled = ok(demo, amt_create()).show
     let aired = ok(demo, .TakeOverlay { channel: 1, source: input3() }).show
+    let slides: freemix.model.InputSourceSpec = .Slideshow { config: freemix.model.SlideshowConfig { source: .Folder { folder: "asset://slides" } } }
+    let slideshow = ok(demo, .Catalogue { edit: .Create { input: input5(), name: "Slides", source: slides } }).show
+    let sorted = ok(demo, .SetInputLifecycle { edit: .SetCategories { categories: [freemix.model.InputCategory { id: 1, name: "Studio" }] } }).show
+    let tall = freemix.types.SceneReference { width: 1080, height: 1920, fit: .Fit }
     let cases: Vec<(str, ShowState, EngineCommand, freemix.types.InputId)> = [
         ("name", demo.clone(), .RenameInput { input: input3(), name: "New" }, input3()),
         ("order", demo.clone(), .ReorderInputs { inputs: [input2(), input1(), input3(), input4()] }, input1()),
         ("colour", demo.clone(), .SetInputLifecycle { edit: .SetColor { input: input3(), color: .Some(.Blue) } }, input3()),
         ("pause", demo.clone(), .SetInputLifecycle { edit: .SetPaused { input: input3(), paused: true } }, input3()),
+        ("category", sorted, .SetInputLifecycle { edit: .SetCategory { input: input3(), category: .Some(1) } }, input3()),
+        ("close", demo.clone(), .SetInputLifecycle { edit: .SetClosed { input: input3(), closed: true } }, input3()),
+        ("reopen", ok(demo, close_row(input3())).show, .SetInputLifecycle { edit: .SetClosed { input: input3(), closed: false } }, input3()),
+        ("source", feed_add(demo, input5(), .Program), swap_source(input5(), .MixFeed { feed: .Preview }), input5()),
+        ("slides", slideshow, .Catalogue { edit: .Slides { input: input5(), pace: SlidePace { slide_frames: .Some(77) } } }, input5()),
+        ("media list", am_show(), am_list(.Remove { items: [9] }), input5()),
+        ("triggers", tee_show(), at_set(3, [tee_rule(1, 3)]), input3()),
+        ("plugins", pd_show(), .SetInputPlugins { edit: pd_edit(pd_show(), "a", .Bypass { bypassed: true }) }, input1()),
         ("delay", demo.clone(), .SetInputVideoDelay { input: input3(), frames: 5 }, input3()),
         ("channels", demo.clone(), .SetInputChannelMap { input: input3(), map: cm_pair(16, 2, 3) }, input3()),
         ("look", demo.clone(), .Catalogue { edit: .Look { input: input3(), look: InputLook { opacity: .Some(128) } } }, input3()),
@@ -70,6 +99,12 @@ test "input padlock: no family of edits gets past it by undo or redo" {
         ("title motion", sa_show(), sa_put(.Some(sa_motion(5, []))), input6()),
         ("title design", titled.clone(), amt_put(amt_next()?), input6()),
         ("overlay", aired.clone(), .ConfigureOverlayTransition { channel: 1, transition: .Fade, duration_frames: 9 }, input3()),
+        ("scene name", ld_show(), am_scene(.Rename { scene: ld_scene(1), name: "Side" }), input2()),
+        ("scene flatten", ld_show(), .SetSceneFlatten { scene: ld_scene(1), mode: .Precompose }, input2()),
+        ("scene reference", ld_show(), .SetSceneReference { scene: ld_scene(1), reference: .Some(tall) }, input2()),
+        ("virtual set", ld_show(), ve_put(.Some(ve_set())), input2()),
+        ("scene layer", ld_show(), ld_edit(1, ld_at(5)), input2()),
+        ("new scene layer", ld_show(), ld_add(.Input { id: input4() }), input2()),
         ("scene motion", ld_show(), sa_move(sa_scene([(1, "x", 40)])), input2()),
         ("layer grade", ld_show(), .Grade { target: .Layer { scene: ld_scene(1), layer: ld_id(1) }, edit: .ApplyPreset { preset: "warm" } }, input2()),
         ("input grade", demo.clone(), .Grade { target: .Input(input3()), edit: .ApplyPreset { preset: "warm" } }, input3()),
