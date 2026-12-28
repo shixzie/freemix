@@ -1,7 +1,7 @@
 namespace freemix.record
 
 priv fn sdr_log() -> SessionLog {
-    let .Some(log) = SessionLog.begin("20261228T140000Z-1-1", 100, 0, 0, 30, 1) else { panic("a session at 30 fps") }
+    let log = SessionLog.begin("20261228T140000Z-1-1", 100, 0, 0, 30, 1) ?? { assert false; return sdr_log() }
     log
 }
 
