@@ -13,10 +13,10 @@ test "codemode: a remainder has the same bits in a program as in the machine" {
         // Two numbers, an object that becomes one, an assignment.
         for y in edges { for _ in 0..3 { want.push(seen_bits(x % y)) } }
         // A whole number in the program's text.
-        for y in [3.0, -7.0, 1000000.0] { want.push(seen_bits(x % y)) }
+        for y in [3.0f64, -7.0f64, 1000000.0f64] { want.push(seen_bits(x % y)) }
     }
     // Two numbers in the text, which the compiler works out.
-    for (x, y) in [(5.5, 2.25), (0.3, 0.1), (1e300, 3.0), (1.0, 0.0), (7.0, 3.0)] { want.push(seen_bits(x % y)) }
+    for (x, y) in [(5.5f64, 2.25f64), (0.3f64, 0.1f64), (1e300f64, 3.0f64), (1.0f64, 0.0f64), (7.0f64, 3.0f64)] { want.push(seen_bits(x % y)) }
     let code = """
 const view = new DataView(new ArrayBuffer(8));
 const number = (bits) => { view.setBigUint64(0, bits); return view.getFloat64(0) };
