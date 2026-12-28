@@ -216,10 +216,17 @@ test "vetting open: the social desk reads no saved messages that its checker fai
 
 test "hostile: 3000 damaged files of saved messages are read or refused by the child" {
     let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
-    let text = freemix.social.SocialArchive { desk: launch.desk.clone(), pictures: [], title: .None }.to_document()
+    // With a blocked author, so that the rows of authors and of their names are damaged as well.
+    let desk = launch.desk.clone()
+    let one = pic_message("m1", "", "")
+    let _ = desk.ingest(one, freemix.social.Timestamp.new(20))?
+    desk.execute_as(freemix.social.OperatorId.new("test"), .Moderator, .Block(one.key()), freemix.social.Timestamp.new(30))?
+    let text = freemix.social.SocialArchive { desk, pictures: [], title: .None }.to_document()
+    assert text.contains("\nauthor ") && text.contains("\nblocked-author ")
     let good = std.bytes.of_str(text).view_of().to_vec()
     let state: u64 = 88_172_645_463_325_252
     provide { std.sys.MemFs } {
+        assert try_input(.Social, good.view_of()).taken
         for _ in 0..3000u64 {
             let bad = good.clone()
             for _ in 0..3u64 {
