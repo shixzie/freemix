@@ -184,14 +184,7 @@ pub fn lan_source_text(view: freemix.studio_admin.OutputView, source: freemix.pr
 }
 
 priv fn recorder_issue(f: freemix.protocol.OutputFailure, lang: freemix.ui.GuideLanguage) -> str {
-    let why = match f.code {
-        .FellBehind => freemix.ui.guide_text("encoder fell behind", "el codificador se retrasó"),
-        .FfmpegExited => freemix.ui.guide_text("encoder stopped", "se detuvo el codificador"),
-        .DiskFull => freemix.ui.guide_text("disk full", "disco lleno"),
-        .WriteError => freemix.ui.guide_text("write error", "error de escritura"),
-        .FolderNotWritable => freemix.ui.guide_text("folder is read-only", "carpeta de solo lectura"),
-        _ => return f.token(),
-    }
+    let .Some(why) = freemix.ui.recording_failure_words(f.code) else { return f.token() }
     let text = why.pick(lang)
     if f.exit_status is .Some(code) { text.push(" (${code})") }
     text
@@ -212,10 +205,8 @@ priv fn recorder_losses(sample: freemix.protocol.RecorderStatusSample, lang: fre
         }
         return out
     }
-    // Repeated and omitted input ticks share the pre-finalization counter.
-    // Only the balance can belong to a failed file.
-    let skipped = sample.dropped_frames.saturating_sub(g.repeated)
-    let unconfirmed = g.missing.saturating_sub(skipped)
+    let skipped = sample.skipped_frames()
+    let unconfirmed = sample.unconfirmed_frames()
     if skipped > 0 {
         out.push(", ")
         out.push(freemix.ui.guide_count(skipped, "{n} tick skipped", "{n} ticks skipped",
