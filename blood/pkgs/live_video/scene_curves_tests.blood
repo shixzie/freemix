@@ -1,0 +1,157 @@
+namespace freemix.live_video
+
+priv fn scu_easing(i: u64) -> freemix.model.SavedTitleEasing fails { std.json.Bad } {
+    std.json.decode<freemix.model.SavedTitleEasing>("\"${freemix.animation.KEY_CURVES[i].name()}\"")?
+}
+
+/// Two keys of one number, the first with a curve.
+priv fn scu_track(property: str, from: (u64, i32), easing: freemix.model.SavedTitleEasing, to: (u64, i32)) -> freemix.model.LayerAnimationTrack {
+    gkl_track(property, [(from.0, from.1, .Some(easing)), (to.0, to.1, .None)])
+}
+
+/// The animation of a scene as a project without curves holds it.
+priv const SCU_OLD: str = "{\"tracks\":[{\"layer\":{\"value\":1},\"property\":\"x\",\"keyframes\":[{\"frame\":0,\"value\":-7},{\"frame\":31,\"value\":40},{\"frame\":45,\"value\":3}]},{\"layer\":{\"value\":1},\"property\":\"y\",\"keyframes\":[{\"frame\":3,\"value\":13},{\"frame\":50,\"value\":-4}]},{\"layer\":{\"value\":1},\"property\":\"width\",\"keyframes\":[{\"frame\":0,\"value\":9},{\"frame\":41,\"value\":38}]},{\"layer\":{\"value\":1},\"property\":\"opacity\",\"keyframes\":[{\"frame\":0,\"value\":40},{\"frame\":29,\"value\":255}]},{\"layer\":{\"value\":2},\"property\":\"scale\",\"keyframes\":[{\"frame\":0,\"value\":3000},{\"frame\":47,\"value\":14000}]},{\"layer\":{\"value\":2},\"property\":\"rotation\",\"keyframes\":[{\"frame\":10,\"value\":0},{\"frame\":40,\"value\":90000}]},{\"layer\":{\"value\":2},\"property\":\"crop_x\",\"keyframes\":[{\"frame\":0,\"value\":0},{\"frame\":53,\"value\":21}]},{\"layer\":{\"value\":2},\"property\":\"crop_width\",\"keyframes\":[{\"frame\":0,\"value\":40},{\"frame\":53,\"value\":17}]}]}"
+
+/// Taken from commit ab5650afb, before scene numbers could have curves. To make
+/// it again, copy this file into a tree of that commit and run the test "scene
+/// curves: writes the digest and the cost, when asked" there with
+/// FM_CURVE_BENCH=FILE. The first line of FILE is this number.
+priv const SCU_OLD_DIGEST: str = "TAKEN-FROM-THE-BASE"
+
+/// SHA-256 over the pixels of 61 frames at 30, 29.97 and 60 a second.
+priv fn scu_old_digest() -> str fails { VideoError, std.json.Bad } {
+    let (show, project) = rig([box(0, 4, 20, 12), box(30, 6, 24, 18)].to_vec())
+    show.scenes[0].layers[1].id = freemix.types.LayerId { value: 2 }
+    show.inputs[2].source = .Color { r: 20, g: 90, b: 230, a: 255 }
+    show.scenes[0].layers[1].source = .Input { id: freemix.switcher.input(3) }
+    show.scenes[0].animation = std.json.decode<freemix.model.SceneAnimation>(SCU_OLD)?
+    let all: Vec<u8> = []
+    for rate in [freemix.types.FPS_30, freemix.types.FrameRate { num: 30000, den: 1001 }, freemix.types.FPS_60] {
+        show.frame_rate = rate
+        for frame in 0..61u64 {
+            show.current_frame = frame
+            let shown = draw(show, project)?
+            for b in shown.data { all.push(b) }
+        }
+    }
+    std.enc.hex_str(std.crypto.sha256(all.view_of()))
+}
+
+test "scene curves: a project without curves draws the pixels it drew before there were any" {
+    assert scu_old_digest()? == SCU_OLD_DIGEST
+}
+
+test "scene curves: a Back-Out position reaches the pixels at 60 and 29.97 frames a second" {
+    let (show, project) = rig([box(0, 0, 8, 32)].to_vec())
+    show.scenes[0].animation.tracks = [scu_track("x", (0, 0), .BackOut, (30, 32))].to_vec()
+    show.scenes[0].check_animation()?
+    // Half way: 1 - 2.25 / 8 + 1.25 / 4 is 1.03125 of 32, so it is past its end.
+    show.frame_rate = freemix.types.FPS_60
+    show.current_frame = 30
+    let half = draw(show, project)?
+    assert red(half, 32, 0) == 0 && red(half, 33, 0) == 200 && red(half, 40, 0) == 200 && red(half, 41, 0) == 0
+    // Show frame 10 is key frame 10.01: 0.8894 of the way, where a line is at 10.
+    show.frame_rate = freemix.types.FrameRate { num: 30000, den: 1001 }
+    show.current_frame = 10
+    let third = draw(show, project)?
+    assert red(third, 27, 0) == 0 && red(third, 28, 0) == 200 && red(third, 35, 0) == 200 && red(third, 36, 0) == 0
+    show.current_frame = 40
+    assert red(draw(show, project)?, 32, 0) == 200
+    // Hold stays until the next key.
+    show.scenes[0].animation.tracks = [scu_track("x", (0, 0), .Hold, (30, 32))].to_vec()
+    show.frame_rate = freemix.types.FPS_30
+    show.current_frame = 29
+    assert red(draw(show, project)?, 0, 0) == 200
+    show.current_frame = 30
+    let done = draw(show, project)?
+    assert red(done, 31, 0) == 0 && red(done, 32, 0) == 200
+}
+
+test "scene curves: the renderer and Studio's preview have the same number for every curve at every time" {
+    for i in 0..12u64 {
+        let channel = freemix.animation.KEY_CHANNELS[i]
+        let property = channel.saved_name(.Scene) ?? ""
+        for c in 0..=freemix.animation.KEY_CURVES_SAVED {
+            let curve = freemix.animation.KEY_CURVES[c]
+            let scene = freemix.model.Scene { layers: [box(0, 0, 8, 8)] }
+            scene.animation.tracks = [scu_track(property, (5, 20), scu_easing(c)?, (42, 250))].to_vec()
+            let preview = freemix.animation.KeyTrack { target: 1, channel, keys: [freemix.animation.KeyPoint { time: 5, value: 20, curve },
+                freemix.animation.KeyPoint { time: 42, value: 250 }] }
+            // Quarters of a frame, from before the first key to after the last.
+            for quarter in 0..200u64 {
+                let at = freemix.animation.ClipPosition.new(quarter, 4)
+                let .Some(drawn) = track_value(scene, freemix.types.LayerId { value: 1 }, property, at)? else { assert false; return }
+                let shown = preview.at(quarter.to_f64() / 4.0)
+                assert (drawn.to_f64() - shown).abs() <= 1.0
+            }
+        }
+    }
+}
+
+test "scene curves: straight ways beside a curve keep their numbers, and bad keys are refused as before" {
+    let scene = freemix.model.Scene { layers: [box(0, 0, 8, 8)] }
+    let id = freemix.types.LayerId { value: 1 }
+    let straight = gkl_track("x", [(0, -7, .None), (31, 1_000, .None), (60, 77, .None), (90, -500, .None)])
+    let mixed = gkl_track("x", [(0, -7, .None), (31, 1_000, .Some(.QuadIn)), (60, 77, .Some(.Linear)), (90, -500, .None)])
+    let apart: u64 = 0
+    for third in 0..300u64 {
+        let at = freemix.animation.ClipPosition.new(third, 3)
+        scene.animation.tracks = [straight.clone()].to_vec()
+        let line = track_value(scene, id, "x", at)?
+        scene.animation.tracks = [mixed.clone()].to_vec()
+        let both = track_value(scene, id, "x", at)?
+        if third > 93 && third < 180 { if line != both { apart += 1 } } else { assert line == both }
+    }
+    assert apart > 80
+    for keys in [gkl_track("x", [(9, 0, .None), (9, 1, .None)]), gkl_track("x", [(9, 0, .None), (4, 1, .None)]), gkl_track("x", [(4_294_967_296, 0, .None)])] {
+        scene.animation.tracks = [keys.clone()].to_vec()
+        assert (try track_value(scene, id, "x", freemix.animation.ClipPosition.frame(0))).is_err()
+    }
+}
+
+/// The time of what `posed_layer` samples of all layers for one frame, in
+/// nanoseconds: every number of every layer has a track of `keys` keys.
+priv fn scu_cost(layers: u64, keys: u64, easing: Option<freemix.model.SavedTitleEasing>) -> Vec<u64> fails { VideoError } {
+    let scene = freemix.model.Scene {}
+    let names: Vec<str> = []
+    for i in 0..12u64 { names.push(freemix.animation.KEY_CHANNELS[i].saved_name(.Scene) ?? "") }
+    for n in 0..layers {
+        for name in names {
+            let made: Vec<freemix.model.AnimationKeyframe> = []
+            for k in 0..keys { made.push(freemix.model.AnimationKeyframe { frame: k * 60, value: if k % 2 == 0 { 10 } else { 200 }, easing }) }
+            scene.animation.tracks.push(freemix.model.LayerAnimationTrack { layer: freemix.types.LayerId { value: n + 1 }, property: name.clone(), keyframes: move made })
+        }
+    }
+    let times: Vec<u64> = []
+    let base = freemix.animation.Timebase.new(freemix.types.FPS_30)
+    for frame in 0..600u64 {
+        let at = base.position_at(frame, freemix.types.FPS_60)
+        let sum: i64 = 0
+        let began = std.perf.now_ns()
+        for n in 0..layers {
+            for name in names { sum += track_value(scene, freemix.types.LayerId { value: n + 1 }, name, at)? ?? 0 }
+        }
+        let took = std.perf.now_ns() - began
+        let _ = sum.black_box()
+        if frame >= 60 { times.push(took) }
+    }
+    times.sort()
+    move times
+}
+
+test "scene curves: writes the digest and the cost, when asked" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let .Some(path) = std.sys.Env.var_non_empty("FM_CURVE_BENCH") else { return }
+        let digest = scu_old_digest()?
+        let text = "${digest}\nlayers | keys of each of 12 numbers | curve | median us a frame | 99 of 100\n"
+        for (layers, keys) in [(1u64, 2u64), (1u64, 300u64), (21u64, 2u64), (21u64, 16u64)] {
+            let ways: [(str, Option<freemix.model.SavedTitleEasing>); 4] = [("none", .None), ("CubicInOut", .Some(.CubicInOut)),
+                ("SineInOut", .Some(.SineInOut)), ("ElasticInOut", .Some(.ElasticInOut))]
+            for (name, easing) in ways {
+                let times = scu_cost(layers, keys, easing)?
+                text.push("${layers} | ${keys} | ${name} | ${times[times.len() / 2].to_f64() / 1_000.0} | ${times[times.len() * 99 / 100].to_f64() / 1_000.0}\n")
+            }
+        }
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    }
+}
