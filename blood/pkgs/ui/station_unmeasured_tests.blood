@@ -1,0 +1,58 @@
+namespace freemix.ui
+
+priv fn sun_row(metric: str, value: Option<u64>, missing: str, subject: str = "") -> freemix.protocol.StatisticsRow {
+    let why: Option<str> = if missing.is_empty() { .None } else { .Some(missing.clone()) }
+    freemix.protocol.StatisticsRow { metric: metric.clone(), unit: "permille", subject: subject.clone(), value, missing: why }
+}
+
+priv fn sun_data(rows: Vec<freemix.protocol.StatisticsRow>) -> StationData {
+    let page = freemix.protocol.StatisticsPage { at_ms: 1, cost_us: 2, rows: rows.clone(),
+        extra: freemix.protocol.ExtraEncodeRow { answer: "unknown", reason: "no_encoder" } }
+    StationData { online: true, epoch: 1, role: .Some(.Operator), page: .Some(page), alerts: .Some(sdt_alerts()) }
+}
+
+priv fn sun_said(rule: freemix.protocol.HealthAlertRule, rows: Vec<freemix.protocol.StatisticsRow>) -> GuideText {
+    let s = StationState {}
+    station_choose(mut s, rule)
+    station_unmeasured(s, sun_data(rows))
+}
+
+test "unmeasured alert: Studio says why a rule without a reading cannot start, and leaves it editable" {
+    let gap = [sun_row("gpu.busy", .None, "not_exposed")].to_vec()
+    let said = sun_said(.GpuSaturated, gap)
+    assert said.en == "It cannot start. Reading: unavailable: this machine does not offer it."
+    assert said.es == "No puede empezar. Medida: no disponible: este equipo no lo ofrece."
+    let rules: [(freemix.protocol.HealthAlertRule, str); 3] = [(.CpuSaturated, "cpu.system"), (.MemoryHigh, "memory.used"), (.DiskFilling, "disk.full_in")]
+    for (rule, metric) in rules {
+        for reason in ["not_exposed", "garbled", "no_reader"] {
+            let line = sun_said(rule, [sun_row(metric, .None, reason)].to_vec())
+            let why = station_missing(reason)
+            assert line.en == "It cannot start. Reading: ${why.en}." && line.es == "No puede empezar. Medida: ${why.es}."
+        }
+    }
+    let s = StationState {}
+    station_choose(mut s, .GpuSaturated)
+    let data = sun_data(gap)
+    station_sync(mut s, data, 1)
+    assert !station_unmeasured(s, data).en.is_empty() && station_off(s, data, .Toggle).en.is_empty()
+}
+
+test "unmeasured alert: Studio says nothing while a reading is there, comes soon or is not known" {
+    assert sun_said(.GpuSaturated, [sun_row("gpu.busy", .Some(0), "")].to_vec()).en.is_empty()
+    assert sun_said(.GpuSaturated, [sun_row("gpu.busy", .None, "first_sample")].to_vec()).en.is_empty()
+    // A disk that is not filling up has been measured.
+    assert sun_said(.DiskFilling, [sun_row("disk.full_in", .None, "steady", "1")].to_vec()).en.is_empty()
+    // One disk with a reading is enough, wherever it stands.
+    let good = sun_row("disk.full_in", .Some(90), "", "1")
+    let gap = sun_row("disk.full_in", .None, "not_exposed", "2")
+    assert sun_said(.DiskFilling, [good.clone(), gap.clone()].to_vec()).en.is_empty()
+    assert sun_said(.DiskFilling, [gap.clone(), good.clone()].to_vec()).en.is_empty()
+    assert !sun_said(.DiskFilling, [gap.clone(), gap.clone()].to_vec()).en.is_empty()
+    // Another counter's gap, a rule of the show itself, a page without the counter, and no page yet.
+    let other = [sun_row("gpu.busy", .None, "not_exposed")].to_vec()
+    assert sun_said(.CpuSaturated, other).en.is_empty() && sun_said(.OutputFailed, other).en.is_empty()
+    assert sun_said(.GpuSaturated, [gap.clone()].to_vec()).en.is_empty()
+    let s = StationState {}
+    station_choose(mut s, .GpuSaturated)
+    assert station_unmeasured(s, StationData { online: true, alerts: .Some(sdt_alerts()) }).en.is_empty()
+}

@@ -631,8 +631,8 @@ priv fn check_spec(spec: SourceSpec) fails { SourceError } {
             fail SourceError.InvalidSpec
         }
         let r = c.rate
-        // Each frame must fit one read, so the slowest rate is 12 frames per second.
-        if r.den == 0 || r.den > 100_000 || r.num < r.den * 12 || r.num > r.den * 240 { fail SourceError.InvalidSpec }
+        // The sound of each frame must fit one read.
+        if !r.runs_a_show() { fail SourceError.InvalidSpec }
     }
     if spec.growth is .Some(g) {
         let .Clips { clips, repeat } = spec.input else { fail SourceError.InvalidSpec }

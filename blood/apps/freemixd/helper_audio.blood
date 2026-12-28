@@ -19,8 +19,7 @@ priv struct HelperMic {
 priv fn mic_clock(format: freemix.io.MacAudioFormat, show_rate: freemix.types.FrameRate, generation: u64)
     -> MicClock fails { HelperFault } {
     let hz = format.sample_rate
-    if hz < 8000 || hz > 192_000 || format.channels < 1 || format.channels > 2 || show_rate.den == 0 ||
-        show_rate.den > 100_000 || show_rate.num < show_rate.den * 12 || show_rate.num > show_rate.den * 240 {
+    if hz < 8000 || hz > 192_000 || format.channels < 1 || format.channels > 2 || !show_rate.runs_a_show() {
         fail HelperFault.Format
     }
     let config = freemix.audio.source_sync_default_config(hz, 48_000)

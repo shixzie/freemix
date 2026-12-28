@@ -1,0 +1,21 @@
+namespace freemixd_main
+
+test "show rate: native media refuses a show of ten frames a second before the mixer does, and names the range" {
+    provide { NativeTestHost } {
+        provide { freemix.process.Processes.Posix } {
+            provide { freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.RecordDesk.Off,
+                freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+                for num in [1u64, 10, 11] {
+                    let p = default_demo_project()?
+                    p.settings.frame_rate = freemix.types.FrameRate { num, den: 1 }
+                    p.settings.video.rate = p.settings.frame_rate
+                    let options = opt_serve(["serve", "/tmp/none.freemix", "--native-media", "--port", "8139"])?
+                    let core = freemix.control.ControlCore.from_project(control_config_for(options, p), p)?
+                    let .Err(error) = (try prepare_media(mut core, options)) else { return assert false }
+                    let (low, high) = (freemix.types.MIN_SHOW_FPS, freemix.types.MAX_SHOW_FPS)
+                    assert error.message.contains("${low}..${high} fps") && !error.message.contains("RenderError")
+                }
+            }
+        }
+    }
+}

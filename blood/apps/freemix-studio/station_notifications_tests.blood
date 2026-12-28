@@ -1,7 +1,6 @@
 namespace freemix_studio_main
 
-// All turns, including the "permission" callback, run against an in-memory
-// service. These tests never present an alert or contact a system service.
+// All turns, including the "permission" callback, run against an in-memory service. These tests never present an alert or contact a system service.
 priv service NoticeLog {
     fn calls() -> Vec<str>
     fn answer(status: freemix.devices.NotificationStatus)
@@ -47,6 +46,7 @@ priv fn stn_mount() -> StationMount {
 test "station notifications: no prompt on launch or snapshots, cancel ignores late permission, denial stays off" {
     provide { NoticeFixture, StudioWords.BuiltIn } {
         let jobs = std.sync.Channel.new<StationJob>(1)
+        defer std.sync.Channel.release(move jobs)
         let m = stn_mount()
         station_notice_turn(mut m, .En, 1_000)
         m.offscreen = true

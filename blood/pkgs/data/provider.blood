@@ -137,6 +137,9 @@ pub struct ProviderPeer {
     pub port: u16
     pub tls: bool = true
     pub private: bool = false
+    /// Without TLS, whether MySQL's digest of the password may be sent all the same. Whoever listens can try passwords
+    /// against it at leisure, so only the operator's own word allows it.
+    pub plain_login: bool = false
 }
 
 /// What a stream speaks. Its newest row is always row 0.

@@ -285,8 +285,8 @@ priv fn picker_new_show(move state: ProjectPicker) -> (ProjectPicker, Vec<Projec
     if !state.form.video.trim().is_empty() {
         video = freemix.model.parse_starter_video(state.form.video)
         if video.is_none() {
-            state.note = .Some(freemix.ui.guide_text("Use width x height and an exact rate, e.g. 1080x1920@60000/1001.",
-                "Usa ancho x alto y una frecuencia exacta, por ejemplo 1080x1920@60000/1001."))
+            state.note = .Some(freemix.ui.guide_text("Use width x height and an exact rate from 12 to 240 frames per second, e.g. 1080x1920@60000/1001.",
+                "Usa ancho x alto y una frecuencia exacta de 12 a 240 fotogramas por segundo, por ejemplo 1080x1920@60000/1001."))
             return (state, [])
         }
     }

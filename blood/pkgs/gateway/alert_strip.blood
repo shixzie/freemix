@@ -13,11 +13,13 @@ pub struct WebAlert {
     pub rule: freemix.protocol.HealthAlertRule
     pub severity: freemix.protocol.HealthSeverity
     pub seen: bool
+    /// Sound stopped because the show's own frame rate is too low for it.
+    pub slow_show: bool = false
 }
 
 pub fn web_alerts(alerts: Vec<freemix.protocol.HealthAlert>) -> Vec<WebAlert> {
     let out: Vec<WebAlert> = []
-    for a in alerts { out.push(WebAlert { rule: a.rule, severity: a.severity, seen: a.acknowledged_until_ms.is_some() }) }
+    for a in alerts { out.push(WebAlert { rule: a.rule, severity: a.severity, seen: a.acknowledged_until_ms.is_some(), slow_show: a.slow_show() }) }
     out
 }
 
@@ -30,6 +32,10 @@ priv fn alert_strip(es: bool, alerts: Vec<WebAlert>) -> str {
             if a.severity != wanted { continue }
             out.push("<li><strong>${alert_severity(es, a.severity)}</strong> · ${alert_name(es, a.rule)}")
             if a.seen { out.push(" · ${tr(es, "Seen", "Vista")}") }
+            if a.slow_show {
+                out.push("<br>${tr(es, "The show's frame rate is below 12 frames per second. The mixer needs at least 12.",
+                    "El programa va a menos de 12 fotogramas por segundo. El mezclador necesita al menos 12.")}")
+            }
             out.push("</li>")
         }
     }
