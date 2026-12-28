@@ -100,15 +100,13 @@ pub fn KeyChannel.is_color(c: KeyChannel) -> bool {
     match c { .KeyColor | .Fill | .Stroke | .Shadow | .Background => true, _ => false }
 }
 
-/// Whether scene files keep the curve of this channel's keys by name, as titles
-/// do, and `Hold` too.
-pub fn KeyChannel.keeps_curves(c: KeyChannel) -> bool { c.is_color() || c is .Grade(_) }
-
 /// Between the values of two keys, `part` of the way by the first one's curve.
 pub fn KeyChannel.between(c: KeyChannel, from: i64, to: i64, part: f64) -> f64 {
     if c is .Grade(n) { return freemix.color.grade_key_between(n.to_u64(), from, to, part) }
-    from.to_f64() + (to - from).to_f64() * part
+    number_between(from, to, part)
 }
+
+priv fn number_between(from: i64, to: i64, part: f64) -> f64 { from.to_f64() + (to - from).to_f64() * part }
 
 /// A key's number at an exact position, held within what the channel allows.
 /// Ends hold. Times must rise.
@@ -284,8 +282,8 @@ pub fn KeyDoc.plain(d: KeyDoc) -> KeyDoc {
 @derive(Copy, Eq, Show, std.Json)
 pub struct SavedKeyId { pub value: u64 }
 
-/// Field for field the `animation` of a saved scene. A color key has `color`
-/// as `#RRGGBBAA`, a `value` of zero, and a curve unless that is linear.
+/// Field for field the `animation` of a saved scene. A key has a curve unless
+/// that is linear. A color key has `color` as `#RRGGBBAA` and a `value` of zero.
 @derive(Eq, Show, std.Json)
 pub struct SavedSceneKey {
     pub frame: u64
@@ -345,8 +343,8 @@ priv fn saved_value(channel: KeyChannel, value: i64, color: Option<str>) -> i64 
     own
 }
 
-priv fn saved_curve(channel: KeyChannel, name: str) -> KeyCurve fails { KeyDeskError } {
-    if channel.keeps_curves() && name == "Hold" { return KeyCurve.Hold }
+priv fn saved_curve(channel: KeyChannel, kind: KeyKind, name: str) -> KeyCurve fails { KeyDeskError } {
+    if name == "Hold" && channel.saves_curve(.Hold, kind) { return KeyCurve.Hold }
     let .Some(curve) = key_curve_saved(name) else { fail KeyDeskError.UnknownName }
     curve
 }
@@ -365,10 +363,7 @@ pub fn KeyDoc.read(saved: SavedKeys) -> KeyDoc fails { KeyDeskError } {
                 let keys: Vec<KeyPoint> = Vec.with_capacity(t.keyframes.len())
                 for k in t.keyframes {
                     let curve = KeyCurve.Linear
-                    if k.easing is .Some(name) {
-                        if !channel.keeps_curves() { fail KeyDeskError.UnknownName }
-                        curve = saved_curve(channel, name)?
-                    }
+                    if k.easing is .Some(name) { curve = saved_curve(channel, .Scene, name)? }
                     keys.push(KeyPoint { time: saved_time(k.frame, last)?, value: saved_value(channel, k.value.to_i64(), k.color)?, curve })
                 }
                 doc.join(t.layer.value, channel, keys)?
@@ -383,7 +378,7 @@ pub fn KeyDoc.read(saved: SavedKeys) -> KeyDoc fails { KeyDeskError } {
                 let .Some(channel) = key_channel_saved(t.property, .Title) else { fail KeyDeskError.UnknownName }
                 let keys: Vec<KeyPoint> = Vec.with_capacity(t.keyframes.len())
                 for k in t.keyframes {
-                    let curve = saved_curve(channel, k.easing)?
+                    let curve = saved_curve(channel, .Title, k.easing)?
                     // Keeps every later sum and product exact.
                     if k.value > 2_147_483_647 || k.value < -2_147_483_648 { fail KeyDeskError.BadValue }
                     keys.push(KeyPoint { time: saved_time(k.time_ms, last)?, value: saved_value(channel, k.value, k.color)?, curve })
@@ -411,7 +406,7 @@ pub fn KeyDoc.write(d: KeyDoc) -> SavedKeys fails { KeyDeskError } {
             let .Some(property) = t.channel.saved_name(.Scene) else { fail KeyDeskError.NotSaved }
             let keyframes: Vec<SavedSceneKey> = Vec.with_capacity(t.keys.len())
             for k in t.keys {
-                let easing: Option<str> = if k.curve == .Linear || !t.channel.keeps_curves() { Option.None } else { Option.Some(k.curve.name()) }
+                let easing: Option<str> = if k.curve == .Linear { Option.None } else { Option.Some(k.curve.name()) }
                 if t.channel.is_color() {
                     keyframes.push(SavedSceneKey { frame: k.time.to_u64(), value: 0, color: Option.Some(key_color(k.value).text()), easing })
                     continue
@@ -717,7 +712,8 @@ pub fn KeyTarget.rest(t: KeyTarget, kind: KeyKind, channel: KeyChannel, canvas: 
 pub struct KeyPose { pub x: f64, pub y: f64, pub width: f64, pub height: f64, pub turn: f64, pub opacity: f64 }
 
 /// The pose for a preview outline. It scales and turns about the centre, so a
-/// layer with another anchor is drawn a little elsewhere on air.
+/// layer with another anchor is drawn a little elsewhere on air. Curves that
+/// overshoot stop at the sizes a layer can be drawn in, as on air.
 pub fn KeyDoc.pose(d: KeyDoc, t: KeyTarget, canvas: (u32, u32), time: f64) -> KeyPose {
     let v: Vec<f64> = []
     for i in 0..8u64 {
@@ -727,9 +723,9 @@ pub fn KeyDoc.pose(d: KeyDoc, t: KeyTarget, canvas: (u32, u32), time: f64) -> Ke
     let title = d.kind == .Title
     let x = if title { t.x.to_f64() + v[0] } else { v[0] }
     let y = if title { t.y.to_f64() + v[1] } else { v[1] }
-    let width = if title { t.width.to_f64() } else { v[2] }
-    let height = if title { t.height.to_f64() } else { v[3] }
-    let factor = v[4] / 10_000.0
+    let width = if title { t.width.to_f64() } else { std.f64.clamp(v[2], 0.0, 16_384.0) }
+    let height = if title { t.height.to_f64() } else { std.f64.clamp(v[3], 0.0, 16_384.0) }
+    let factor = (if title { v[4] } else { std.f64.clamp(v[4], 0.0, MAX_SCALE_BP.to_f64()) }) / 10_000.0
     KeyPose { x: x + width / 2.0, y: y + height / 2.0, width: width * factor, height: height * factor,
         turn: if title { t.rotation.to_f64() + v[5] } else { v[5] + v[6] }, opacity: std.f64.clamp(v[7], 0.0, 255.0) }
 }

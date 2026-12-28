@@ -89,9 +89,10 @@ priv fn script_log_gather(core: ControlCore) -> u64 {
 
 /// What there is to write after this frame. It copies the memory of at most
 /// one run, so eight at once do not add up on one frame. `last` takes the
-/// lines of the log however few they are.
+/// lines of the log however few they are, and is for the daemon's end.
 pub fn ControlCore.script_disk_work(mut core: ControlCore, last: bool = false) -> Option<ScriptDiskWork> {
     if core.bundle_root.is_none() { return .None }
+    if last { core.tell_last_failures() }
     save_module_runs(mut core)
     let out = ScriptDiskWork { log: core.script_log.unsaved(mut core.script_saves, core.now_frame, script_log_gather(core), last), runs: .None }
     if core.script_saves.changed {
@@ -163,5 +164,12 @@ pub fn ControlCore.open_script_files(mut core: ControlCore, runs: Vec<u8>, log: 
     for lost in project.script_run.runs {
         let held = core.script_held.index(lost.script).is_some()
         core.script_log.note(lost.run, lost.script, core.now_frame, if held { "held" } else { "interrupted" }, "the daemon ended")
+    }
+    // The project does not say which run of a text was waiting. The log does, unless it was lost.
+    for run in core.script_held.rows {
+        if run.module.is_some() { continue }
+        if core.script_log.latest_run(run.row.script) is .Some(id) {
+            core.script_log.note(id, run.row.script, core.now_frame, "held", "the daemon ended")
+        }
     }
 }

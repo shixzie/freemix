@@ -1,0 +1,28 @@
+namespace freemix.model
+
+test "file names: every type that plays is sound or picture, never both, in any case of letters" {
+    for ending in AUDIO_FILE_ENDINGS {
+        for name in ["asset://show/a.${ending}", "a.${std.text.ascii_upper_str(ending)}"] {
+            assert is_audio_file_name(name) && !is_video_file_name(name) && !is_image_file_name(name)
+            assert is_media_file_name(name) && is_media_list_file_name(name)
+        }
+    }
+    for ending in VIDEO_FILE_ENDINGS {
+        for name in ["asset://show/a.${ending}", "a.${std.text.ascii_upper_str(ending)}"] {
+            assert is_video_file_name(name) && !is_audio_file_name(name) && !is_image_file_name(name)
+            assert is_media_file_name(name) && is_media_list_file_name(name)
+        }
+    }
+}
+
+test "file names: files of other programs are taken as what they are" {
+    for name in ["Mac.aiff", "a.AIF", "a.caf", "a.wma", "a.ac3"] { assert is_audio_file_name(name) && is_media_list_file_name(name) }
+    for name in ["Windows.wmv", "VTS_01_1.VOB", "tape.dv", "phone.3gp"] { assert is_video_file_name(name) && is_media_list_file_name(name) }
+}
+
+test "file names: raw pictures, lists, patterns and other files stay out" {
+    for name in ["a.h264", "a.h265", "a.m2v", "a.obu", "a.ivf", "a.y4m", "a.mjpeg", "a.dnxhd", "a.m3u", "a.m3u8", "a.mpd", "a.sdp", "a.txt", "a.wmv.txt",
+        "aiff", "show.wma/a", ".wmv"] {
+        assert !is_media_file_name(name) && !is_media_list_file_name(name)
+    }
+}

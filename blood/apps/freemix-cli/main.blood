@@ -3,6 +3,9 @@ namespace freemix_cli_main
 // Process entrypoint: pass argv[1..] to `run_cli`, emit captured stdout and
 // stderr, and return the exit status (0 ok, 1 domain/IO error, 2 usage).
 pub fn main() -> u8 needs { std.sys.Host } {
+    // Before any thread. `doctor` tries with it whether slide converters can be kept off the network.
+    let confined = provide { freemix.confine.Kernel, std.sys.ProcSys } { freemix.confine.confined_command(std.os.args(), std.sys.inherited_env()) }
+    if confined is .Some(code) { return code }
     if provide { freemix.vetting.VetSys } { try_input_command(std.os.args()) } is .Some(code) { return code }
     if provide { freemix.confine.Kernel } { freemix.program_child.program_command(std.os.args()) } is .Some(code) { return code }
     provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } { provide { freemix.vetting.FileTrial.Live(freemix.vetting.vet_launch_brief()) } {
@@ -58,7 +61,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
                 } else if remote_command_line(args) is .Some(remote) {
                     provide { std.tasks.PoolTasks } { run_remote_files(remote) }
                 } else { run_cli(args) }
-                print_outcome(cli_localized(args.view_of(), outcome, tag))
+                let code = print_outcome(cli_localized(args.view_of(), outcome, tag))
+                // The answer is out: a script that calls us again need not wait for a child to read what we have written.
+                freemix.vetting.note_own_projects(|bytes| trial_project(bytes).is_some())
+                code
             }
     } }
 }

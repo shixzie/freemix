@@ -1,0 +1,138 @@
+namespace freemix_studio_main
+
+// The project's safe-area guides in the Multiview window (SW-014), right below
+// the pictures that show them. The controls follow the show until the operator
+// changes one. Set then replaces the whole selection.
+
+priv const WALL_GUIDES_SET: i64 = 108
+priv const WALL_GUIDES_LOAD: i64 = 109
+
+priv struct GuidePanel {
+    // Action, title, 4:3, 16:9 and 9:16.
+    checks: Vec<Ref>
+    boxes: Ref
+    set: Ref
+    revert: Ref
+    state: TextLine
+    // The guides that the controls were loaded from.
+    base: Option<freemix.protocol.ProjectGuides> = .None
+}
+
+/// The boxes as the field shows them: four numbers each, with a space between.
+priv fn guide_boxes_text(guides: freemix.protocol.ProjectGuides) -> str {
+    let only = freemix.protocol.ProjectGuides { custom: guides.custom.clone() }
+    std.text.join(only.words(), " ").replace("box:", "")
+}
+
+/// The selection that the controls describe, or why there is none.
+priv fn guides_typed(on: [bool], text: str) -> Result<freemix.protocol.ProjectGuides, freemix.ui.GuideText> {
+    let guides = freemix.protocol.ProjectGuides { action: on[0], title: on[1], center_4_3: on[2], center_16_9: on[3], center_9_16: on[4] }
+    for word in std.text.split_whitespace(text) {
+        let .Ok(row) = (try freemix.routing.read_guide_box(word)) else {
+            return .Err(freemix.ui.guide_text("A box is X,Y,WIDTH,HEIGHT in percent, inside the picture", "Un recuadro es X,Y,ANCHO,ALTO en porcentaje, dentro de la imagen"))
+        }
+        if guides.custom.contains(row) { return .Err(freemix.ui.guide_text("One box is there twice", "Hay un recuadro repetido")) }
+        guides.custom.push(row)
+    }
+    if guides.custom.len() > freemix.protocol.MAX_GUIDE_BOXES { return .Err(freemix.ui.guide_text("At most 8 boxes", "Ocho recuadros como máximo")) }
+    .Ok(guides)
+}
+
+/// Whether the controls take the guides of the show: they never had any, they
+/// still show the old ones, or they already say the same.
+priv fn guides_reload(base: Option<freemix.protocol.ProjectGuides>, draft: Option<freemix.protocol.ProjectGuides>,
+    saved: freemix.protocol.ProjectGuides) -> bool {
+    if base == .Some(saved.clone()) { return false }
+    base.is_none() || draft == base || draft == .Some(saved.clone())
+}
+
+priv fn guides_hint(base: Option<freemix.protocol.ProjectGuides>, draft: Result<freemix.protocol.ProjectGuides, freemix.ui.GuideText>,
+    saved: freemix.protocol.ProjectGuides) -> freemix.ui.GuideText {
+    if base != .Some(saved.clone()) {
+        return freemix.ui.guide_text("Changed in another session. Set replaces that.", "Otra sesión las cambió. Aplicar lo sustituye.")
+    }
+    match draft {
+        .Err(why) => why.clone(),
+        .Ok(guides) => if guides == saved { freemix.ui.guide_text("Clean outputs never show them.", "Las salidas limpias nunca las muestran.") }
+            else { freemix.ui.guide_text("Not set yet.", "Sin aplicar.") },
+    }
+}
+
+priv fn build_guide_panel(root: Ref, picks: Ref, lang: freemix.ui.GuideLanguage) -> GuidePanel needs { OutputKit, StudioWords } {
+    let _ = wall_text(root, 680.0, 308.0, 320.0, wall_say(lang, "Project guides", "Guías del proyecto"), true)
+    let checks: Vec<Ref> = [
+        check_box(root, picks, wall_say(lang, "Action safe", "Acción segura"), spot(680.0, 330.0, 150.0, 22.0, WALL_H)),
+        check_box(root, picks, wall_say(lang, "Title safe", "Títulos seguros"), spot(840.0, 330.0, 160.0, 22.0, WALL_H)),
+        check_box(root, picks, "4:3", spot(680.0, 354.0, 100.0, 22.0, WALL_H)),
+        check_box(root, picks, "16:9", spot(785.0, 354.0, 100.0, 22.0, WALL_H)),
+        check_box(root, picks, "9:16", spot(890.0, 354.0, 100.0, 22.0, WALL_H)),
+    ]
+    let _ = wall_text(root, 680.0, 384.0, 76.0, wall_say(lang, "Boxes", "Recuadros"))
+    let boxes = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.field_class()), spot(760.0, 382.0, 240.0, 22.0, WALL_H)))
+    studio_control_font(boxes, .Field)
+    OutputKit.speak(boxes, words(wall_say(lang, "Guide boxes in percent", "Recuadros de guía en porcentaje")))
+    OutputKit.tip(boxes, words(wall_say(lang, "X,Y,WIDTH,HEIGHT in percent, up to 8 with a space between, such as 25,20,50,60.5.",
+        "X,Y,ANCHO,ALTO en porcentaje, hasta 8 separados por un espacio, p. ej. 25,20,50,60.5.")))
+    OutputKit.add(root, boxes)
+    let state = wall_text(root, 680.0, 410.0, 320.0)
+    let set = push_button(root, picks, wall_say(lang, "Set Guides", "Aplicar guías"), WALL_GUIDES_SET, spot(674.0, 430.0, 140.0, 28.0, WALL_H))
+    let revert = push_button(root, picks, wall_say(lang, "Revert Guides", "Revertir guías"), WALL_GUIDES_LOAD, spot(816.0, 430.0, 140.0, 28.0, WALL_H))
+    GuidePanel { checks, boxes, set, revert, state }
+}
+
+priv fn guides_draft(p: GuidePanel) -> Result<freemix.protocol.ProjectGuides, freemix.ui.GuideText> needs { OutputKit } {
+    let on: Vec<bool> = []
+    for view in p.checks { on.push(OutputKit.state(view) == 1) }
+    // Text that does not fit the buffer is no list of boxes either.
+    guides_typed(on, deck_typed(p.boxes) ?? "?")
+}
+
+priv fn load_guides(mut p: GuidePanel, saved: freemix.protocol.ProjectGuides) needs { OutputKit } {
+    let on = [saved.action, saved.title, saved.center_4_3, saved.center_16_9, saved.center_9_16]
+    for i in 0..p.checks.len() { OutputKit.set_state(p.checks[i], if on[i] { 1 } else { 0 }) }
+    OutputKit.set_text(p.boxes, given(guide_boxes_text(saved)))
+    p.base = .Some(saved.clone())
+}
+
+priv fn paint_guides(mut p: GuidePanel, view: freemix.studio_admin.OutputView, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
+    let saved = view.project_guides.clone()
+    if view.online {
+        let mine: Option<freemix.protocol.ProjectGuides> = if guides_draft(p) is .Ok(guides) { .Some(guides.clone()) } else { .None }
+        if guides_reload(p.base, mine, saved) { load_guides(mut p, saved) }
+    }
+    let draft = guides_draft(p)
+    let editable = view.online && view.edit_refusal is .None
+    let changed = draft != .Ok(saved.clone())
+    for control in p.checks { OutputKit.enable(control, editable) }
+    OutputKit.enable(p.boxes, editable)
+    OutputKit.enable(p.set, editable && !view.busy && changed && draft.is_ok())
+    OutputKit.enable(p.revert, view.online && (changed || p.base != .Some(saved.clone())))
+    put(mut p.state, if view.online { guides_hint(p.base, draft, saved).pick(lang) } else { "" })
+}
+
+priv fn guides_action(p: GuidePanel, view: freemix.studio_admin.OutputView) -> Option<freemix.studio_admin.OutputAction> needs { OutputKit } {
+    if view.busy || view.edit_refusal.is_some() { return .None }
+    let .Ok(guides) = guides_draft(p) else { return .None }
+    if guides == view.project_guides { return .None }
+    .Some(.ProjectGuides { guides, revision: view.revision })
+}
+
+/// Uses the real controls of an offscreen window.
+priv fn check_guide_panel(mut b: WallBoard, view: freemix.studio_admin.OutputView, now: u64) -> bool needs { OutputKit, StudioWords } {
+    let shown = view.clone()
+    shown.project_guides = freemix.protocol.ProjectGuides { title: true, custom: [freemix.protocol.ProjectGuideBox { x: 2_500, y: 2_000, width: 5_000, height: 6_050 }] }
+    paint_wall(mut b, shown, now)
+    if OutputKit.state(b.guides.checks[1]) != 1 || deck_typed(b.guides.boxes) != .Some("25,20,50,60.5") || OutputKit.enabled(b.guides.set) { return false }
+    OutputKit.click(b.guides.checks[4], .None)
+    paint_wall(mut b, shown, now)
+    if !OutputKit.enabled(b.guides.set) { return false }
+    OutputKit.click(b.guides.set, .None)
+    let taken = take_wall(mut b, shown, now)
+    let want = shown.project_guides.clone()
+    want.center_9_16 = true
+    if taken.actions.len() != 1 || taken.actions[0] != (.ProjectGuides { guides: want, revision: shown.revision }) { return false }
+    OutputKit.click(b.guides.revert, .None)
+    let _ = take_wall(mut b, shown, now)
+    paint_wall(mut b, shown, now)
+    OutputKit.state(b.guides.checks[4]) == 0 && !OutputKit.enabled(b.guides.set)
+}

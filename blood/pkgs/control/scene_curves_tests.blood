@@ -1,0 +1,41 @@
+namespace freemix.control
+
+test "scene curves: every number of a layer takes the 21 curves and no other" {
+    let show = kfd_show(1)
+    for property in ["x", "y", "width", "height", "scale", "rotation", "tilt", "opacity", "crop_x", "crop_y", "crop_width", "crop_height"] {
+        for curve in 0..21u64 {
+            let change = kfd_change(kfd_scene_owner(), [kfd_track(1, property, "0,5,${curve};30,90,0")])
+            assert kfd_refusal(show, change) == ""
+            let .Ok(.Scene { scene }) = animation_plan(show, kfd_caller(.Graphics, false), 7, .Some(7), change) else { assert false; return }
+            let keys = scene.animation.tracks[0].keyframes.clone()
+            assert keys.len() == 2 && scene_curve(keys[0].easing) == curve.to_u32() && keys[1].easing.is_none()
+        }
+        assert kfd_refusal(show, kfd_change(kfd_scene_owner(), [kfd_track(1, property, "0,5,21;30,90,0")])) == "invalid_animation_change"
+    }
+}
+
+test "scene curves: a curved move is saved as two keys, reads back the same, survives recovery, and undo and redo restore it" {
+    let sent = [kfd_track(1, "x", "0,0,15;30,400,0"), kfd_track(1, "opacity", "0,0,7;20,255,20;40,10,0")]
+    assert kfd_refusal(kfd_show(2), kfd_change(kfd_scene_owner(), sent.to_vec())) == ""
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = aia_core()?
+        let peer = pc_caller(.Graphics)
+        let start = aia_state(core)
+        let cmd = aia_cmd("curves", 0, kfd_change(kfd_scene_owner(), sent.to_vec()))?
+        assert pc_accepted_revision(recovery_submit(mut core, peer, cmd)?) == 1
+        let saved = aia_state(core)
+        let .Ok(page) = kfd_ask(core.show(), 1, freemix.protocol.AnimationQuery { owner: kfd_scene_owner(), part: .Tracks, offset: 0 }) else { assert false; return }
+        page.validate()?
+        assert page.reply is .Tracks { tracks, .. } && tracks == sent.to_vec()
+        let back = recover_control_core(aia_config(), AIA_ROOT)?
+        assert back.revision() == 1 && back.show().scenes == core.show().scenes && saved != start
+        let (_, history) = aia_event(core)?
+        let .Some(edit) = history.next_undo else { assert false; return }
+        assert pc_accepted_revision(recovery_submit(mut core, pc_caller(.Admin), pc_cmd("undo", "undo", .Undo { expected_edit: edit }))?) == 2
+        assert aia_state(core) == start
+        let (_, undone) = aia_event(core)?
+        let .Some(again) = undone.next_redo else { assert false; return }
+        assert pc_accepted_revision(recovery_submit(mut core, pc_caller(.Admin), pc_cmd("redo", "redo", .Redo { expected_edit: again }))?) == 3
+        assert aia_state(core) == saved
+    }
+}

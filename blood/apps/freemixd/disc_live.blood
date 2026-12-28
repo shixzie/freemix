@@ -168,7 +168,7 @@ priv fn disc_decode_args(c: freemix.live_source.Canvas, fit: freemix.playback.Di
     let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-filter_threads", "2", "-copyts",
         "-protocol_whitelist", "pipe", "-format_whitelist", "mpeg", "-probesize", "4000000", "-f", "mpeg", "-i", "pipe:0",
         "-map", "0:v:0", "-vf",
-        "bwdif=mode=send_frame:deint=interlaced,fps=${c.rate.num}/${c.rate.den}:start_time=${start},scale=${fit.width}:${fit.height},setsar=1,format=rgba,pad=${c.width}:${c.height}:${fit.x}:${fit.y}:color=black@0",
+        "bwdif=mode=send_frame:deint=interlaced,fps=${c.rate.num}/${c.rate.den}:start_time=${start},scale=${fit.width}:${fit.height}:in_h_chr_pos=0:in_v_chr_pos=128,setsar=1,format=rgba,pad=${c.width}:${c.height}:${fit.x}:${fit.y}:color=black@0",
         "-fps_mode", "passthrough", "-c:v", "rawvideo", "-f", "rawvideo", "pipe:1"]
     if sounding {
         for a in ["-map", "0:a:0", "-af", "aresample=48000:async=1:first_pts=${start * DISC_RATE}", "-ar", "48000", "-ac", "2",

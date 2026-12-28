@@ -140,8 +140,9 @@ Unless a section says otherwise: no question is asked before an action, the gate
 - **Commands:** `Transition { kind, duration_frames }` for wipe, vertical wipe, slide,
   vertical slide, zoom, cross zoom, fly, fly with turn, cube, cube zoom, merge and
   alpha fade; `Bank` commands to fire, set up and remove a Stinger.
-- **Shows:** each of the eight Stinger slots as ready, missing, not set up or unknown.
-  A slot fires only when it is ready.
+- **Shows:** each of the eight Stinger slots as ready, loading and how far, refused with
+  its reason, missing, not set up or unknown. A slot whose input is offline has the
+  reason that the list of inputs has. A slot fires only when it is ready.
 - **Refuses:** a slot that is not set up; setup under the project's padlock.
 - **Favourites:** four keys that hold a cut, a transition with its length, or a
   Stinger. *Not evidenced:* the ledger (SW-002) says they are not offered yet.
@@ -272,6 +273,28 @@ Unless a section says otherwise: no question is asked before an action, the gate
 - **Permission:** `transition` for take, update, off, next and the queue. In the tree,
   the transition, position, border and choice of outputs need `edit_project`.
 - **Commands:** `SetOverlay` and `OverlayDesk`. There are eight channels.
+- **Rules:** on and off with `SetOverlay` play the transition that the channel is set up
+  with, as take and off of `OverlayDesk` do, whoever sends it: keys, the console, HTTP or a
+  vMix function. A take with a length of more than one frame (`duration_ms` in HTTP) gives
+  the channel that length first and keeps its kind; only a channel set to cut becomes a
+  fade. Off ignores the length. Off again while it goes off ends that at once. A title on a
+  channel that cuts plays in and out by itself.
+- **Turning round:** taking the same input while it goes off, or off while it comes on,
+  goes on from the picture that is seen. A wipe or another motion goes back over its own
+  steps, a fade starts at the opacity of now, and a title goes back over its own poses
+  while its credit rolls run on. A title that is at rest, as one without a way out, stays whole.
+  Another input comes in from the beginning, and a channel that is set to cut meanwhile cuts.
+- **What cuts:** scripts, cues, saved shortcuts and triggers, and the title desk's take and
+  off, whatever the channel is set up with. An overlay of several mixes at once
+  (`SetMixOverlay`) with Main among them fades there over its own length: it ends a wipe or
+  another motion where it is, and plays no title.
+- **vMix functions:** `OverlayInputN`, `In` and `Last` bring back a channel that is going
+  off, and `Out` leaves it to end. `Off` and `AllOff` cut, also in the middle of a
+  transition; `AllOff` tries every channel and then reports the first that was refused. On
+  the web server's address one request waits about 100 ms: when the disk is slower, `AllOff`
+  names the first channel without an answer "and those after it". They may still go off, so
+  look at the show before you repeat it. vMix's own listeners wait for the answers. On the
+  mixes 2 to 16 all of them cut.
 - **Controls:** take, update, off (with or without a transition), next; add, move and
   remove in the queue; transition and length; position; border; outputs.
 - **Shows:** wanted and confirmed state for each channel. Confirmed means the state of
@@ -304,6 +327,19 @@ Unless a section says otherwise: no question is asked before an action, the gate
 - **Evidence:** `freemix.ui#shortcut control: Studio names conflicts before sending and
   keeps its own keys first`.
 
+### 3.14 Project guides
+
+- **Permission:** `edit_project`.
+- **Command:** `SetProjectGuides { guides }`: action safe, title safe, the centres of 4:3,
+  16:9 and 9:16, and up to 8 boxes in percent of the picture. It is in the Multiview
+  window, below the pictures that show the guides.
+- **Shows:** the guides of the show until the operator changes a control, then whether the
+  change is set, or that another session changed them.
+- **Refuses:** a selection that is already so, a box that is empty, outside the picture or
+  there twice, a ninth box, and any change under the project's padlock.
+- **Evidence:** `freemix.ui#studio: project guides need an editor and an unlocked project,
+  and follow the event`.
+
 ## 4. Keys, MIDI, HID and OSC
 
 ### 4.1 Keys of the console
@@ -317,6 +353,9 @@ console (`freemix-keymap`, version 1).
   Preview, Shift with `1` to `9` takes, Space cuts, Enter fades and `B` fades to black.
 - vMix shortcut templates can be imported, with a reason for each shortcut left out.
 - Conflicts are shown before saving. `freemix-cli keymap` edits the same file.
+- A key can move a PTZ camera while it is held (`camera left 300 2`), stop it, send it
+  to its middle or to a preset, and keep a position in a virtual input (`camera store`,
+  `camera go`). See 4.3.
 - System-wide keys work on Linux with X11 and GNOME 48. On macOS they are only
   type-checked.
 
@@ -337,8 +376,37 @@ The daemon reads controllers, so they work without Studio.
 `/freemix/cue/...`, `/freemix/page/...`), MIDI and HID inside Studio. No program uses
 them. Reading controllers in Studio itself is therefore *not evidenced*.
 
+A button can do what a camera key does, with the input's id: `camera.left.300.2`,
+`camera.recall.3.2`, `camera.stop.2`.
+
 A controller goes through the same gates as a key, and shall never be able to do more
 than a session of its role.
+
+### 4.3 Camera keys and buttons
+
+They use the PTZ desk of the daemon (`PtzControlRequest`) and add nothing to the wire.
+
+- Motion, presets and stop need the Operator role, as on the PTZ page. `store` is an edit
+  of the show and needs what edits need; on a controller, a device with the Graphics role.
+- A move is a lease of 500 ms, renewed every 150 ms with the epoch of the press. The
+  release sends a stop at once. Two held keys add up to a diagonal.
+- If anyone stops the camera, or another operator holds it, the key has no effect until
+  it is released and pressed again.
+- A release that never comes ends the move: at once when the session closes or the
+  controller is unplugged, after 400 ms when Studio or `keymap listen` no longer says
+  that the key is held, and after 60 s in every case.
+- What has no release, such as a notch of the wheel, moves the camera for 300 ms.
+- A press that waited for more than a second because the daemon stood still moves
+  nothing. A stop and a release always count.
+- Nothing is sent to a camera that another operator moves, except a stop key.
+- A button of a controller must be momentary. One that latches moves the camera until it
+  is pressed again. Where a desktop portal does not tell when a key goes up, a second
+  press stops the camera. In both cases 60 s are the limit.
+- `home` and `recall` are for network cameras; a USB camera refuses them. While a USB
+  camera is on its way to a kept position, a new key stops it first.
+- `store` needs a camera at rest and waits 1.5 s for it. A USB camera that does not tell
+  its position can need up to 75 s before it counts as resting.
+- There is no focus key.
 
 ## 5. Languages
 

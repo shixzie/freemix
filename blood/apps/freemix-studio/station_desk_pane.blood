@@ -15,6 +15,8 @@ priv struct StationPane {
     hold: Ref
     severity: Picker<freemix.protocol.HealthSeverity>
     unit: TextLine
+    /// Why the chosen alert cannot start on this machine.
+    unmeasured: TextLine
     delivery: TextLine
     rows: Vec<TextLine>
     path: Ref
@@ -40,7 +42,8 @@ priv fn build_station_pane(root: Ref, picks: Ref) -> StationPane needs { OutputK
     let severity = picker<freemix.protocol.HealthSeverity>(root, "Severity", "How serious the alert is. / Gravedad de la alerta.", 288.0, 204.0, 130.0)
     plugin_desk_button(mut b, root, picks, ST_SAVE, 420.0, 203.0, 120.0)
     plugin_desk_button(mut b, root, picks, ST_RESET, 536.0, 203.0, 128.0)
-    let unit = text_line(root, 20.0, 234.0, 640.0)
+    let unit = text_line(root, 20.0, 229.0, 640.0)
+    let unmeasured = text_line(root, 20.0, 244.0, 490.0)
     let delivery = text_line(root, 20.0, 260.0, 490.0)
     plugin_desk_button(mut b, root, picks, ST_TEST, 514.0, 256.0, 150.0)
     let rows: Vec<TextLine> = []
@@ -52,7 +55,7 @@ priv fn build_station_pane(root: Ref, picks: Ref) -> StationPane needs { OutputK
     plugin_desk_button(mut b, root, picks, ST_BUNDLE, 446.0, 527.0, 218.0)
     plugin_desk_button(mut b, root, picks, ST_ADDRESSES, 446.0, 556.0, 218.0)
     let bundle = text_line(root, 20.0, 560.0, 420.0)
-    StationPane { capacity, alerts: move alerts, rules, trigger, clear, hold, severity, unit, delivery, rows: move rows, path, bundle, buttons: move b,
+    StationPane { capacity, alerts: move alerts, rules, trigger, clear, hold, severity, unit, unmeasured, delivery, rows: move rows, path, bundle, buttons: move b,
         note: text_line(root, 20.0, 598.0, 640.0) }
 }
 
@@ -101,6 +104,7 @@ priv fn paint_station(mut p: StationPane, m: StationMount) needs { OutputKit, St
     let told = freemix.ui.guide_text("Starts at, ends at (${unit.en}), after seconds. This alert is ${if on { "on" } else { "off" }}.",
         "Empieza en, termina en (${unit.es}), tras segundos. Esta alerta está ${if on { "activada" } else { "desactivada" }}.")
     tool_line(mut p.unit, told.pick(p.lang))
+    tool_line(mut p.unmeasured, freemix.ui.station_unmeasured(m.state, m.data).pick(p.lang))
     tool_line(mut p.delivery, freemix.ui.station_delivery(m.data).pick(p.lang))
     let rows = freemix.ui.station_rows(m.state, m.data)
     for i in 0..p.rows.len() { tool_line(mut p.rows[i], if i < rows.len() { rows[i].pick(p.lang) } else { "" }) }

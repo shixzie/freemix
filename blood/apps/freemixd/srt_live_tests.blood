@@ -130,7 +130,10 @@ test "srt live: a project alone opens nothing and must match its approval" {
     let id = p.inputs[2].id.value
     let l = srt_args(["--srt-input", "${id}=caller:10.0.0.4:9000"])?
     assert plan_srt_inputs(SrtLaunch {}, .None, p)?.is_empty()
-    assert plan_srt_inputs(l, .Some(srt_native(p)), p)?.len() == 1
+    let plans = plan_srt_inputs(l, .Some(srt_native(p)), p)?
+    assert plans.len() == 1
+    let c = plans[0].canvas
+    assert srt_decode_args(plans[0]).any { a => a.contains(":start_time=0,${freemix.live_source.stream_picture(c.width, c.height)}format=rgba,pad=") }
     assert (try plan_srt_inputs(l, .None, p)).is_err() && (try plan_srt_inputs(l, .Some(iso_config(p)), p)).is_err()
     for other in ["caller:10.0.0.4:9001", "caller:10.0.0.5:9000", "listener:10.0.0.4:9000"] {
         assert (try plan_srt_inputs(srt_args(["--srt-input", "${id}=${other}"])?, .Some(srt_native(p)), p)).is_err()
@@ -195,15 +198,37 @@ test "srt live: secrets reach the child only through its input, and media follow
         SrtFeeds.pump_once(300)
         assert SrtStage.count() == 2
         // Silence is a stall, and the attempts run out.
-        SrtFeeds.pump_once(10_301)
-        SrtFeeds.pump_once(10_501)
+        SrtFeeds.pump_once(13_301)
+        SrtFeeds.pump_once(13_501)
         assert SrtStage.count() == 3
-        SrtFeeds.pump_once(20_502)
-        assert SrtFeeds.health(id.value, 20_502).state == "failed" && SrtStage.child(3).gone
+        SrtFeeds.pump_once(26_502)
+        assert SrtFeeds.health(id.value, 26_502).state == "failed" && SrtStage.child(3).gone
 
         show.inputs[2].generation += 1
-        srt_receive_tick(mut desk, show, 1_600, 20_600, mut frames, mut blocks)
-        assert desk.feeds.is_empty() && SrtFeeds.health(id.value, 20_600).state == "off"
+        srt_receive_tick(mut desk, show, 1_600, 26_600, mut frames, mut blocks)
+        assert desk.feeds.is_empty() && SrtFeeds.health(id.value, 26_600).state == "off"
+    } }
+}
+
+test "srt live: a caller gets its connect limit on top of the wait for its first media, and not after that" {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
+        let p = srt_project(.Caller)?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[2].id.value
+        let desk = prepare_srt(srt_args(["--srt-input", "${id}=caller:10.0.0.4:9000"])?, show, p, .Some(srt_native(p)), 0)?
+        assert !desk.feeds.is_empty()
+        for n in 0..100 { SrtFeeds.pump_once(n) }
+        // Three seconds of calling and ten of looking at the stream are no stall yet.
+        SrtFeeds.pump_once(13_000)
+        assert SrtStage.count() == 1 && !SrtStage.child(1).gone && SrtFeeds.health(id, 13_000).state == "connecting"
+        srt_opened(id, 1, 13_000)
+        for _ in 0..12 { let _ = SrtFeeds.take(id, 1_600) }
+        assert SrtFeeds.health(id, 13_000).state == "connected"
+        // From the first media on silence is called a stall after the ten seconds alone.
+        SrtFeeds.pump_once(23_000)
+        assert !SrtStage.child(1).gone
+        SrtFeeds.pump_once(23_001)
+        assert SrtStage.child(1).gone && SrtFeeds.health(id, 23_001).fault == .Some("stalled")
     } }
 }
 

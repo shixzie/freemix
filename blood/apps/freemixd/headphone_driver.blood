@@ -26,6 +26,8 @@ priv fn install_headphones(mut live: MediaState, project: freemix.model.Project,
     let listener = freemix.live_audio.Headphones.new(settings.from_project(project)) catch {
         _ => fail MediaError { message: "invalid headphone controls" }
     }
+    // The device's own limiter holds the peaks: see `push_headphones`.
+    listener.leave_peaks()
     live.headphone_allowed = headphones_granted(out, project)
     live.listeners = [move listener]
     live.headphone_output = .Some(move out)
@@ -69,6 +71,10 @@ priv fn sync_headphones(mut live: MediaState, project: freemix.model.Project, ra
 /// What the operator chose while the show runs, over the launch and the
 /// project. Call it after `sync_headphones`.
 priv fn follow_monitor(mut live: MediaState, show: freemix.engine.ShowState) {
+    if live.headphone_output.take() is .Some(out) {
+        limit_output(mut out, freemix.model.ceiling_of(show.output_ceilings, .Headphones, 0))
+        live.headphone_output = .Some(move out)
+    }
     if live.listeners.is_empty() { return }
     let want = show.monitor
     let c = live.listeners[0].controls()

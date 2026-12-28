@@ -6,6 +6,8 @@ Package {
         Dep { name: "freemix.ingress" }
         Dep { name: "freemix.protocol" }
         Dep { name: "freemix.server" }
+        // The parts of a scoreboard and the sports, for `clocks.blood`.
+        Dep { name: "freemix.titles" }
         Dep { name: "freemix.types" }
         // Only as the state that `freemix.webui` draws the control room from.
         Dep { name: "freemix.ui" }

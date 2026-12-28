@@ -116,6 +116,22 @@ pub fn load_session(path: str, heal: bool = false, retry: Option<str> = .None) -
     open_session(path, heal, retry)?
 }
 
+/// The number and name of a title that is made from the file `source`, for a show that is still at the expected revision.
+priv fn new_title_place(session: CliSession, expected: Option<u64>, input: Option<u64>, name: Option<str>, source: str) -> (freemix.types.InputId, str)
+    fails { CliFailure } {
+    if expected is .Some(n) && session.revision != n {
+        fail CliFailure.domain("expected revision ${n}, found ${session.revision}; nothing was changed")
+    }
+    // The show refuses the number of an input that was removed.
+    let last = freemix.engine.top_input_number(session.show)
+    if input.is_none() && last == 0xffffffffffffffff { fail CliFailure.domain("no input number follows the last one; choose one with --id") }
+    let id = freemix.types.InputId { value: input ?? (last.saturating_add(1)) }
+    let chosen = name.clone() ?? freemix.model.unique_input_name(
+        freemix.model.media_input_name(source), session.show.inputs.map { row => row.name.clone() })
+    freemix.model.validate_input_name(chosen) catch { _ => fail CliFailure.domain("the file name cannot name an input; use --name") }
+    (id, chosen)
+}
+
 priv fn open_session(path: str, heal: bool, retry: Option<str>) -> CliSession needs { std.sys.Fs } fails { CliFailure } {
     let recovered = try {
         freemix.persistence.recover_bundle(path, heal)?
@@ -223,7 +239,7 @@ pub fn apply_engine_command(
     payload: str,
     retry: Option<str> = .None,
     fingerprint: Option<str> = .None,
-) -> CliSession needs { std.sys.Fs } fails { CliFailure } {
+) -> CliSession needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let base_revision = session.revision
     if session.head_sequence == 0xffffffffffffffffu64 || base_revision == 0xffffffffffffffffu64 {
         fail CliFailure.domain("journal sequence or revision exhausted")
@@ -343,6 +359,11 @@ pub fn apply_engine_command(
                             next.fade_to_black_curve = staged_show.switcher.fade_to_black_curve_kind()
                             move next
                         }
+                        .SetProjectGuides { .. } => {
+                            let next = session.project.clone()
+                            next.safe_area_guides = staged_show.safe_area_guides.clone()
+                            move next
+                        }
                         _ => project_with_switcher(session.project, staged_show)?,
                     }
                     // The marker belongs only to the restored show until the
@@ -386,6 +407,7 @@ pub fn apply_engine_command(
                     } catch {
                         e => fail CliFailure.domain("revision ${new_revision} committed in the journal; manifest save failed: ${e.message()}")
                     }
+                    freemix.vetting.vet_wrote(path)
                     try {
                         let _ = freemix.engine.commit(mut authority, prepared)?
                     } catch {
@@ -419,6 +441,7 @@ pub fn apply_engine_command(
                     } catch {
                         e => fail CliFailure.domain(freemix.persistence.PersistenceError.message(e))
                     }
+                    freemix.vetting.vet_wrote(path)
                     prepared.abort()
                     fail CliFailure.domain("${code}: ${message}")
                 }

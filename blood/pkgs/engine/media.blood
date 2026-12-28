@@ -15,6 +15,8 @@ fn apply_media_control(
         return .Err(reject_conflict("input", "input_paused", "input ${input.value} is paused; resume the input first"))
     }
     if show.media_list_index(input) is .Some(i) {
+        // The list has done this step itself.
+        if show.list_moved == .Some(input) && operation is .Next | .Previous | .Restart { return .Ok(()) }
         return apply_list_control(mut show, i, operation, mut events)
     }
     let index = match show.media_index(input) {
@@ -81,7 +83,10 @@ fn apply_list_control(
             slot.list.active = next.item
             slot.list.cycle = next.cycle
             slot.ended = false
-            if automatic { slot.playing = next.playing }
+            if automatic {
+                slot.playing = next.playing
+                slot.gave_way = .Some(slot.cue_generation)
+            }
             slot.cue_generation = slot.cue_generation.wrapping_add(1)
             events.push(EngineEvent.MediaListItemChanged { input: slot.input, item: slot.list.active })
             if automatic && !next.playing {

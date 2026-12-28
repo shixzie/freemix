@@ -35,11 +35,24 @@ fn MsPart.add(mut p: MsPart, num: u64, den: u64) -> u64 {
     num / den + sum / den
 }
 
+/// How long the credit rolls of a title have run. They wait at their start
+/// until the title shows on Program, whatever the title's own time says.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RollTime {
+    pub time_ms: u64 = 0
+    pub part: MsPart = MsPart {}
+    pub running: bool = false
+    pub paused: bool = false
+}
+
 /// The parts that belong to `scene_time_ms` and to `phase_elapsed_ms`.
 @derive(Copy, Eq, Show, std.Json)
 pub struct TitleParts {
     pub scene: MsPart = MsPart {}
     pub phase: MsPart = MsPart {}
+    /// `None` where credit rolls go by the title's own time, as in a preview
+    /// of a design and in a Stinger.
+    pub roll: Option<RollTime> = .None
 }
 
 /// Playback controller for one title instance.
@@ -53,7 +66,8 @@ pub struct TitleParts {
 /// * `OnAir`/`In` + off_air -> `Out` (or `OffAir` when the outro is
 ///   zero-length).
 /// * `Out` finishes -> `OffAir`; in `Loop` mode it restarts `In` instead.
-/// * Re-taking while `Out` restarts `In` from the first frame.
+/// * Re-taking while `Out` restarts `In` from the first frame. `take_back`, for a title that is still seen, runs `Out`
+///   backwards instead, and off_air during `In` runs that backwards, also in a title without an outro.
 @derive(Copy, Eq, Show, std.Json)
 pub struct TitlePlayback {
     pub state: RuntimeState
@@ -65,6 +79,8 @@ pub struct TitlePlayback {
     pub phase_elapsed_ms: u64
     pub scene_time_ms: u64
     pub parts: TitleParts = TitleParts {}
+    /// `In` plays the way out backwards, or `Out` the way in: the phase's time counts down to zero.
+    pub turned: bool = false
 }
 
 pub fn TitlePlayback.new(in_duration_ms: u64, out_duration_ms: u64) -> TitlePlayback {
@@ -91,8 +107,8 @@ pub fn TitlePlayback.out_duration_ms(p: TitlePlayback) -> u64 { p.out_duration_m
 
 pub fn TitlePlayback.animation_phase(p: TitlePlayback) -> AnimationPhase {
     match p.state {
-        .In => .In
-        .Out => .Out
+        .In => if p.turned { .Out } else { .In }
+        .Out => if p.turned { .In } else { .Out }
         _ => .Hold
     }
 }
@@ -111,6 +127,7 @@ pub fn TitlePlayback.set_durations(mut p: TitlePlayback, in_duration_ms: u64, ou
 }
 
 fn enter_in(mut p: TitlePlayback) {
+    p.turned = false
     p.phase_elapsed_ms = 0
     p.scene_time_ms = 0
     p.parts = TitleParts {}
@@ -131,24 +148,77 @@ pub fn TitlePlayback.take_air(mut p: TitlePlayback) {
     }
 }
 
+/// Takes a title back whose channel is going off and still shows it, so that nothing of it jumps. On its way out it goes
+/// back the way it came, from the pose it has; when that is the way out itself, no more than `longest_ms` of it are left.
+/// On its way in it goes on. At rest, as without a way out, it is on air as it is seen. Its time and credit rolls run on.
+pub fn TitlePlayback.take_back(mut p: TitlePlayback, longest_ms: u64) {
+    match p.state {
+        .Out => {
+            p.state = .In
+            p.turned = !p.turned
+            if p.turned && p.phase_elapsed_ms >= longest_ms {
+                p.phase_elapsed_ms = longest_ms
+                p.parts.phase = MsPart {}
+            }
+        }
+        .In => {}
+        .Loaded | .Idle | .OnAir | .OffAir => {
+            p.state = .OnAir
+            p.phase_elapsed_ms = 0
+            p.parts.phase = MsPart {}
+        }
+    }
+    p.playing = true
+    p.hold_rolls(false)
+}
+
 /// Alias for `take_air`, the usual transport command.
 pub fn TitlePlayback.play(mut p: TitlePlayback) {
     match p.state {
         .In | .OnAir | .Out => {
             p.playing = true
+            p.hold_rolls(false)
         }
-        .Loaded | .Idle | .OffAir => enter_in(mut p)
+        .Loaded | .Idle | .OffAir => {
+            // Its rolls may be on Program although it was never taken.
+            let roll = p.parts.roll
+            enter_in(mut p)
+            if roll is .Some(r) && r.running { p.parts.roll = roll }
+            p.hold_rolls(false)
+        }
     }
 }
 
 /// Pauses advancement without changing state.
 pub fn TitlePlayback.pause(mut p: TitlePlayback) {
     p.playing = false
+    p.hold_rolls(true)
+}
+
+fn TitlePlayback.hold_rolls(mut p: TitlePlayback, paused: bool) {
+    if p.parts.roll is .Some(r) && r.running { p.parts.roll = .Some(RollTime { paused, ..r }) }
+}
+
+/// For a title in a show, once a frame: its credit rolls start with the first
+/// frame that shows it on Program, run while it is there, and go back to
+/// their start when it is not. Returns whether they are at their start.
+pub fn TitlePlayback.advance_rolls(mut p: TitlePlayback, on_program: bool, frames: u64, rate: freemix.types.FrameRate) -> bool {
+    let roll = p.parts.roll ?? RollTime {}
+    if !on_program || !roll.running {
+        p.parts.roll = .Some(RollTime { running: on_program })
+        return true
+    }
+    if roll.paused || rate.num == 0 { return false }
+    let more = roll.part.add(frames.saturating_mul(rate.den.saturating_mul(p.speed_permille)), rate.num)
+    roll.time_ms = roll.time_ms.saturating_add(more)
+    p.parts.roll = .Some(roll)
+    false
 }
 
 /// Returns to the idle state without playing an outro.
 pub fn TitlePlayback.idle(mut p: TitlePlayback) {
     p.state = .Idle
+    p.turned = false
     p.playing = false
     p.phase_elapsed_ms = 0
     p.scene_time_ms = 0
@@ -156,20 +226,19 @@ pub fn TitlePlayback.idle(mut p: TitlePlayback) {
 }
 
 /// Takes the title off air: starts `Out`, or becomes `OffAir` when the outro
-/// is zero length.
+/// is zero length. One that is still coming in goes back from the pose it has.
 pub fn TitlePlayback.off_air(mut p: TitlePlayback) {
     match p.state {
-        .In | .OnAir => {
+        .In => {
+            p.turned = !p.turned
+            p.state = .Out
+            p.playing = true
+        }
+        .OnAir => {
+            p.phase_elapsed_ms = 0
             p.parts.phase = MsPart {}
-            if p.out_duration_ms > 0 {
-                p.state = .Out
-                p.phase_elapsed_ms = 0
-                p.playing = true
-            } else {
-                p.state = .OffAir
-                p.playing = false
-                p.phase_elapsed_ms = 0
-            }
+            p.playing = p.out_duration_ms > 0
+            p.state = if p.playing { .Out } else { .OffAir }
         }
         .Out | .Loaded | .Idle | .OffAir => {}
     }
@@ -177,9 +246,12 @@ pub fn TitlePlayback.off_air(mut p: TitlePlayback) {
 
 /// Positions the current phase at `time_ms` (also sets scene time).
 pub fn TitlePlayback.seek(mut p: TitlePlayback, time_ms: u64) {
+    let roll = p.parts.roll
     p.phase_elapsed_ms = time_ms
     p.scene_time_ms = time_ms
     p.parts = TitleParts {}
+    p.turned = false
+    if roll is .Some(r) { p.parts.roll = .Some(RollTime { time_ms: if r.running { time_ms } else { 0 }, part: MsPart {}, ..r }) }
     match p.state {
         .In => {
             if p.in_duration_ms == 0 || time_ms >= p.in_duration_ms {
@@ -197,6 +269,34 @@ pub fn TitlePlayback.seek(mut p: TitlePlayback, time_ms: u64) {
     }
 }
 
+/// Moves the time of the phase by `num / den` milliseconds: on, or down to zero when it was turned round.
+fn TitlePlayback.move_phase(mut p: TitlePlayback, num: u64, den: u64) {
+    if !p.turned {
+        let more = p.parts.phase.add(num, den)
+        p.phase_elapsed_ms = p.phase_elapsed_ms.saturating_add(more)
+        return
+    }
+    let part = p.parts.phase
+    let kept = if part.whole == den { part.part } else { part.part.saturating_mul(den) / part.whole }
+    let less = num % den
+    let gone = num / den + (if less > kept { 1u64 } else { 0u64 })
+    if gone > p.phase_elapsed_ms {
+        p.phase_elapsed_ms = 0
+        p.parts.phase = MsPart {}
+        return
+    }
+    p.phase_elapsed_ms -= gone
+    let left = if less > kept { kept + den - less } else { kept - less }
+    p.parts.phase = MsPart { part: left, whole: if left == 0 { 1 } else { den } }
+}
+
+/// Whether the phase has played out. Turned round, the way out is what comes in again, and the other way about.
+fn TitlePlayback.phase_ended(p: TitlePlayback) -> bool {
+    if p.turned { return p.phase_elapsed_ms == 0 && p.parts.phase.part == 0 }
+    let length = if p.state == .In { p.in_duration_ms } else { p.out_duration_ms }
+    p.phase_elapsed_ms >= length
+}
+
 /// Advances playback by whole frames of a show at `rate`, without losing the
 /// part of a millisecond that a frame takes: an hour of frames is an hour.
 /// Scaled by `speed_permille`. Returns the whole milliseconds applied, which
@@ -210,23 +310,23 @@ pub fn TitlePlayback.advance_frames(mut p: TitlePlayback, frames: u64, rate: fre
     p.scene_time_ms = p.scene_time_ms.saturating_add(effective)
     match p.state {
         .In => {
-            let more = p.parts.phase.add(num, den)
-            p.phase_elapsed_ms = p.phase_elapsed_ms.saturating_add(more)
-            if p.phase_elapsed_ms >= p.in_duration_ms {
+            p.move_phase(num, den)
+            if p.phase_ended() {
                 p.state = .OnAir
+                p.turned = false
                 p.phase_elapsed_ms = 0
                 p.parts.phase = MsPart {}
             }
         }
         .OnAir => {}
         .Out => {
-            let more = p.parts.phase.add(num, den)
-            p.phase_elapsed_ms = p.phase_elapsed_ms.saturating_add(more)
-            if p.phase_elapsed_ms >= p.out_duration_ms {
+            p.move_phase(num, den)
+            if p.phase_ended() {
                 if p.mode == .Loop {
                     enter_in(mut p)
                 } else {
                     p.state = .OffAir
+                    p.turned = false
                     p.playing = false
                     p.phase_elapsed_ms = p.out_duration_ms
                     p.parts.phase = MsPart {}
@@ -245,18 +345,19 @@ pub fn TitlePlayback.pass_frames(mut p: TitlePlayback, frames: u64, rate: freemi
     if rate.num == 0 { return }
     let num = frames.saturating_mul(rate.den.saturating_mul(p.speed_permille))
     let scene = p.parts.scene.add(num, rate.num)
-    let phase = p.parts.phase.add(num, rate.num)
     p.scene_time_ms = p.scene_time_ms.saturating_add(scene)
-    p.phase_elapsed_ms = p.phase_elapsed_ms.saturating_add(phase)
+    p.move_phase(num, rate.num)
 }
 
 /// How many frames of `advance_frames` the phase needs to reach `phase_ms`.
-/// Zero when it is there, and at speed zero, which never gets there.
+/// Zero when it is there, and at speed zero, which never gets there. One that
+/// was turned round goes to zero, whatever `phase_ms`.
 pub fn TitlePlayback.frames_until(p: TitlePlayback, phase_ms: u64, rate: freemix.types.FrameRate) -> u64 {
     let step = rate.den.saturating_mul(p.speed_permille)
-    if step == 0 || rate.num == 0 || p.phase_elapsed_ms >= phase_ms { return 0 }
+    if step == 0 || rate.num == 0 || (!p.turned && p.phase_elapsed_ms >= phase_ms) { return 0 }
     let part = p.parts.phase
     let done = if part.whole == rate.num { part.part } else { part.part.saturating_mul(rate.num) / part.whole }
-    let left = (phase_ms - p.phase_elapsed_ms).saturating_mul(rate.num) - done
+    let left = if p.turned { p.phase_elapsed_ms.saturating_mul(rate.num) + done }
+        else { (phase_ms - p.phase_elapsed_ms).saturating_mul(rate.num) - done }
     left / step + (if left % step == 0 { 0u64 } else { 1u64 })
 }

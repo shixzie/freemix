@@ -92,6 +92,7 @@ priv struct Sink {
     storage_backup: bool = false
     storage_switches: u64 = 0
     committed_frames: u64 = 0
+    pipe_wanted: u64 = 0
 }
 
 /// The limiter and what it gave for the present tick.
@@ -185,6 +186,7 @@ priv fn status_of(s: Sink, now: u64) -> SinkStatus {
         audio_room: s.audio.len() - s.audio_at <= audio_second(s.channels) * 4,
         repeated_frames: s.repeated, waiting_frames: s.waiting, room: has_room(s),
         opened: s.opened, unmet: s.unmet, unsynced_frames: s.unsynced, lost_frames: s.lost,
+        pipe_wanted: s.pipe_wanted, pipe_bytes: if s.feed is .Some(f) { f.pipe } else { 0 },
     }
 }
 
@@ -247,10 +249,10 @@ priv fn working_dir(target: SinkTarget) -> Option<str> {
 }
 
 priv fn start_ffmpeg(config: SinkConfig, spec: SinkSpec, preset: Option<str>) -> u64
-    needs { freemix.process.Processes, std.sys.Env } fails { SinkError } {
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } fails { SinkError } {
     let proc_spec = freemix.process.ProcSpec {
         program: config.ffmpeg.clone(), args: sink_args(spec, preset, config.vaapi_render_node)?, cwd: working_dir(spec.target),
-        env: .Some(child_env()), stdin: true, stdin_bytes: WRITE_CHUNK, stdout: true, extra: .ToChild
+        env: .Some(child_env()), stdin: true, stdin_bytes: WRITE_CHUNK, stdout: true, stdout_bytes: movie_pipe_bytes(spec), extra: .ToChild
     }
     match (try freemix.process.Processes.start(proc_spec)) {
         .Ok(id) => id,
@@ -267,9 +269,12 @@ priv fn start_recording(config: SinkConfig, spec: SinkSpec, plan: RecordPlan, pr
     }
     let f = record_feed(RecordDesk.begin(spec, plan), spec)
     let child = try start_ffmpeg(config, spec, preset)
-    if child.is_err() {
-        close_feed(mut f)
-        RecordDesk.leave(f.id)
+    match child {
+        .Ok(id) => { let _ = hand_over(mut f, spec, id) }
+        .Err(_) => {
+            close_feed(mut f)
+            RecordDesk.leave(f.id)
+        }
     }
     feed = .Some(move f)
     child
@@ -335,7 +340,7 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, request: SinkSpec)
                 drain_ns: spec.drain_ms * NS_PER_MS, progress_ns: std.sys.Clock.now(), preset,
                 hidden: hidden.values.clone(), outputs: made, opened: writer.is_some(), storage_backup: writer is .Some(w) && w.backup, writer: move writer, feed: move feed,
                 follow: move follow, ceiling_for: spec.ceiling_for, guard: move guard,
-                listener: is_listener(spec.target),
+                listener: is_listener(spec.target), pipe_wanted: movie_pipe_least(spec),
             })
             SinkHandle { id, directory_id }
         }
@@ -365,7 +370,7 @@ priv fn head_audio(mut s: Sink) {
     s.audio.push_bytes(audio_header(s.channels).view_of())
 }
 
-priv fn push_tick(mut s: Sink, rgba: [u8], master: [f32], now: u64) -> PushOutcome fails { SinkError } {
+priv fn push_tick(mut s: Sink, rgba: [u8], master: [f32], now: u64) -> PushOutcome needs { RecordDesk } fails { SinkError } {
     if s.stopping || s.ended || s.failure is .Some(_) { return .Ended }
     let blank = rgba.is_empty()
     if blank && s.accepted == 0 { fail SinkError.BadFrame { detail: "there is no picture to repeat yet" } }
@@ -385,7 +390,7 @@ priv fn has_room(s: Sink) -> bool {
 }
 
 /// Checks the block's length, then queues the tick. An empty `rgba` repeats the last picture.
-priv fn queue_tick(mut s: Sink, rgba: [u8], master: [f32], now: u64) -> PushOutcome fails { SinkError } {
+priv fn queue_tick(mut s: Sink, rgba: [u8], master: [f32], now: u64) -> PushOutcome needs { RecordDesk } fails { SinkError } {
     let .Some(samples) = block_samples(master.len(), s.channels) else {
         fail SinkError.BadFrame { detail: "audio block has ${master.len()} values for ${s.channels} channels" }
     }
@@ -412,11 +417,11 @@ priv fn queue_tick(mut s: Sink, rgba: [u8], master: [f32], now: u64) -> PushOutc
 }
 
 /// The writer first, which refuses what it has no room for.
-priv fn write_pcm(mut s: Sink, sound: [f32]) -> bool {
+priv fn write_pcm(mut s: Sink, sound: [f32]) -> bool needs { RecordDesk } {
     if s.feed.take() is .Some(f) {
-        let ok = if !f.wav { true } else if s.channels == 2 { hold_sound(mut f.pcm, mut f.held, sound) } else {
+        let ok = if !f.wav { true } else if s.channels == 2 { keep_sound(mut f, sound) } else {
             main_pair(sound, s.channels, mut s.pair)
-            hold_sound(mut f.pcm, mut f.held, s.pair)
+            keep_sound(mut f, s.pair)
         }
         s.feed = .Some(move f)
         return ok
@@ -446,7 +451,7 @@ priv fn push_pcm(mut s: Sink, sound: [f32]) {
 }
 
 /// What the limiter still holds belongs to the last picture.
-priv fn end_sound(mut s: Sink) {
+priv fn end_sound(mut s: Sink) needs { RecordDesk } {
     if s.accepted == 0 { return }
     if s.guard.take() is .Some(g) {
         let tail = g.limiter.tail()
@@ -459,9 +464,9 @@ priv fn end_sound(mut s: Sink) {
         }
         if s.feed.take() is .Some(f) {
             if f.wav {
-                if s.channels == 2 { extend_sound(mut f.pcm, mut f.held, tail) } else {
+                if s.channels == 2 { keep_tail_sound(mut f, tail) } else {
                     main_pair(tail, s.channels, mut s.pair)
-                    extend_sound(mut f.pcm, mut f.held, s.pair)
+                    keep_tail_sound(mut f, s.pair)
                 }
             }
             s.feed = .Some(move f)
@@ -472,7 +477,7 @@ priv fn end_sound(mut s: Sink) {
 }
 
 /// Queues one tick whose sound is ready. `samples` is how long the tick is.
-priv fn queue_sound(mut s: Sink, rgba: [u8], sound: [f32], samples: u64, now: u64) -> PushOutcome fails { SinkError } {
+priv fn queue_sound(mut s: Sink, rgba: [u8], sound: [f32], samples: u64, now: u64) -> PushOutcome needs { RecordDesk } fails { SinkError } {
     if !write_pcm(mut s, sound) {
         s.dropped += 1
         return .Dropped
@@ -632,6 +637,23 @@ priv fn read_movie(mut s: Sink, now: u64) -> bool
     false
 }
 
+/// Whether the recording's pipe has ended. The reader has the bytes, and this only asks for its news.
+priv fn ask_reader(mut s: Sink, id: u64) -> bool needs { freemix.process.Processes, RecordDesk } fails { freemix.process.ProcError } {
+    let seen = RecordDesk.pipe(id)
+    s.progress_ns = std.num.max<u64>(s.progress_ns, seen.moved_ns)
+    if seen.bad && s.failure is .None { end_child(mut s, .Storage)? }
+    seen.over
+}
+
+/// The recording whose pipe the reader has.
+priv fn away(s: Sink) -> Option<u64> { if s.feed is .Some(f) && f.half == .Show { .Some(f.id) } else { .None } }
+
+/// Takes what the encoder's pipe has of the movie. True once it has ended.
+priv fn take_movie(mut s: Sink, now: u64) -> bool
+    needs { freemix.process.Processes, std.sys.Fs, Volume, RecordDesk } fails { freemix.process.ProcError } {
+    if away(s) is .Some(id) { ask_reader(mut s, id)? } else { read_movie(mut s, now)? }
+}
+
 /// What the workers have done. Answers why they cannot go on.
 priv fn read_desk(mut s: Sink) -> Option<SinkFailure> needs { RecordDesk } {
     let .Some(f) = s.feed.take() else { return .None }
@@ -642,7 +664,7 @@ priv fn read_desk(mut s: Sink) -> Option<SinkFailure> needs { RecordDesk } {
     s.committed_frames = view.frames
     s.output_bytes = view.bytes
     s.unsynced = view.waiting_frames
-    s.lost = f.lost_total
+    s.lost = if f.half == .Show { RecordDesk.pipe(f.id).lost } else { f.lost_total }
     s.feed = .Some(move f)
     let .Some(trouble) = view.trouble else { return .None }
     let why: SinkFailure = match trouble {
@@ -656,9 +678,10 @@ priv fn read_desk(mut s: Sink) -> Option<SinkFailure> needs { RecordDesk } {
 
 /// The child is gone. Its recording is over once the writer has it all, or the wait for it has been long enough.
 priv fn settle_record(mut s: Sink, now: u64) needs { RecordDesk } {
+    // Looked at first: once it says that the writer has ended, the numbers read after it are the last ones.
+    let view = if s.feed is .Some(f) { RecordDesk.look(f.id) } else { return }
     let failed = read_desk(mut s)
     let .Some(f) = s.feed.take() else { return }
-    let view = RecordDesk.look(f.id)
     let late = s.settling is .Some(until) && now >= until
     if !view.ended && !late {
         s.feed = .Some(move f)
@@ -817,12 +840,14 @@ priv fn finish_exited(mut s: Sink, exit: freemix.process.ProcExit, movie: bool, 
     s.pid = 0
     s.hardware = .None
     if !movie { let _ = read_progress(mut s, now)? }
-    else if !read_movie(mut s, now)? {
+    else if !take_movie(mut s, now)? {
         if !s.stopping {
             s.stopping = true
             s.deadline = now.saturating_add(s.drain_ns)
             drop_queue(mut s)
         }
+        // The reader is a moment behind an encoder that has just ended, whatever it ended of.
+        if away(s) is .Some(_) && now < s.deadline { return }
         if s.failure.is_none() {
             if now < s.deadline { return }
             s.failure = .Some(if s.closing { .DrainTimeout } else { .Exited { exit } })
@@ -838,7 +863,7 @@ priv fn advance(mut s: Sink) needs { freemix.process.Processes, std.sys.Fs, std.
     let now = std.sys.Clock.now()
     if ask_desk(mut s, now)? { return }
     let movie = is_movie(s)
-    if movie { let _ = read_movie(mut s, now)? } else { let _ = read_progress(mut s, now)? }
+    if movie { let _ = take_movie(mut s, now)? } else { let _ = read_progress(mut s, now)? }
     let child = freemix.process.Processes.poll_once(s.proc)?
     s.pid = std.num.max<i32>(0, child.pid).to_u64()
     observe_idle_stop(mut s, child.phase, child.stderr_bytes)
@@ -859,7 +884,8 @@ priv fn advance(mut s: Sink) needs { freemix.process.Processes, std.sys.Fs, std.
     }
     if s.stopping {
         drain_child(mut s, now)?
-    } else if queued_bytes(s) > 0 && now - s.progress_ns >= s.stall_ns {
+    } else if queued_bytes(s) > 0 && now.saturating_sub(s.progress_ns) >= s.stall_ns {
+        // The reader of the pipe has its own look at the clock, which can be later than `now`.
         end_child(mut s, .Stalled)?
     }
 }
@@ -966,6 +992,8 @@ pub layer Sinks.Live(move config: SinkConfig): Sinks
     fn probe() -> SinkCaps fails { SinkError } {
         state.with { mut t => caps_of(mut t, config, dir)? }
     }
+
+    fn avformat() -> u64 { avformat_of(config.ffmpeg) }
 
     fn collect() { freemix.process.Processes.collect() }
 

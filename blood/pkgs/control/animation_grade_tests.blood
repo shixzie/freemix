@@ -21,7 +21,7 @@ test "grade keys: a graded layer names its numbers, and other keys are refused" 
         (1, "grade_exposure", "0,-500,2;30,700,20", ""), (1, "grade_lut_mix", "0,0,0;30,1000,0", ""),
         (2, "grade_exposure", "0,0,0", "no_such_grade"), (1, "grade_exposure", "0,10001,0", "out_of_range"),
         (1, "grade_power", "0,0,0", "out_of_range"), (1, "grade_curves", "0,0,0", "invalid_animation_change"),
-        (1, "x", "0,5,2", "invalid_animation_change"),
+        (1, "x", "0,5,21", "invalid_animation_change"),
     ]
     for c in cases { assert kfd_refusal(show, kfd_change(kfd_scene_owner(), [kfd_track(c.0, c.1, c.2)])) == c.3 }
     show.grading.layers = [agk_grading(false)]

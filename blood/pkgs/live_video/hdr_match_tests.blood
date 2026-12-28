@@ -1,0 +1,105 @@
+namespace freemix.live_video
+
+// One HDR clip in both kinds of show. In an ordinary one the reader's FFmpeg converts it, in a linear one the show
+// does. Every picture of the clip is one plain colour, so the scaler has no part in what is compared.
+
+/// Which colour, its Y', Cb and Cr in 10 bits, and by how much one of red, green and blue may be off, in codes of 255.
+///
+/// What is off is what lies between the table's 64 steps, where a colour leaves BT.709: red of the green patch comes out
+/// 5 codes too low there. The last row is the worst that 400,000 colours at random found, a light cyan with 25 too much
+/// red. The table's own entries are exact, see `MARK_ERROR` in `freemix.live_source`.
+priv const HM_PQ: [(str, i64, i64, i64, i64); 12] = [
+    ("black", 64, 512, 512, 2), ("dark grey, 1 cd/m2", 195, 512, 512, 2), ("grey", 424, 512, 512, 2), ("white, 203 cd/m2", 573, 512, 512, 2),
+    ("white, 400 cd/m2", 636, 512, 512, 2), ("white, 1000 cd/m2", 723, 512, 512, 2), ("skin", 466, 495, 526, 2), ("red", 370, 473, 582, 2),
+    ("green", 472, 444, 478, 6), ("blue", 313, 614, 517, 2), ("bright yellow", 649, 426, 523, 5),
+    ("light cyan", 680, 511, 467, 27),
+]
+priv const HM_HLG: [(str, i64, i64, i64, i64); 12] = [
+    ("black", 64, 512, 512, 2), ("dark grey, 1 cd/m2", 149, 512, 512, 2), ("grey", 446, 512, 512, 2), ("white, 203 cd/m2", 721, 512, 512, 2),
+    ("white, 400 cd/m2", 816, 512, 512, 2), ("white, 1000 cd/m2", 940, 512, 512, 2), ("skin", 533, 471, 544, 2), ("red", 359, 443, 663, 2),
+    ("green", 542, 371, 430, 2), ("blue", 271, 724, 514, 2), ("bright yellow", 832, 343, 532, 2),
+    ("light green", 747, 307, 265, 10),
+]
+
+/// One value for each picture, as an expression of FFmpeg's.
+priv fn hm_steps(values: Vec<i64>) -> str {
+    let out = "0".clone()
+    for i in 0..values.len() {
+        let at = values.len() - 1 - i
+        out = "if(eq(N,${at}),${values[at]},${out})"
+    }
+    out
+}
+
+/// The middle pixel of each picture of a clip, as a show with this canvas has it on Program, and what the reader says of
+/// the clip.
+priv fn hm_shown(path: str, linear: bool, count: u64) -> (Vec<[u8; 4]>, Option<freemix.live_source.HdrView>)
+    needs { freemix.live_source.Sources, std.sys.Clock }
+    fails { freemix.live_source.SourceError, VideoError } {
+    let (show, project) = fl_rig(box(0, 0, 64, 32))
+    let cache = Cache.new()
+    cache.linear.enabled = linear
+    let id = freemix.live_source.Sources.open(freemix.live_source.SourceSpec {
+        input: .Clips { clips: [freemix.live_source.Clip { path: path.clone() }], repeat: false }
+        video: .Some(freemix.live_source.Canvas { width: W, height: H, rate: freemix.types.FPS_25, deep: linear })
+    })?
+    let out: Vec<[u8; 4]> = []
+    let until = std.sys.Clock.now() + 30_000_000_000
+    while out.len() < count && std.sys.Clock.now() < until {
+        freemix.live_source.Sources.poll(5)
+        let block = freemix.live_source.Sources.read(id, 0)?
+        if block.state is .Failed { error } { fail error }
+        if block.image is .Some(image) {
+            let picture = render(mut cache, show, project, [freemix.render.SourceFrame.new(2, image)], .Preview, W, H)?
+            out.push(fl_px(picture, 32, 16))
+        } else { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    let view = freemix.live_source.Sources.status(id)?.hdr
+    freemix.live_source.Sources.close(id)?
+    if cache.linear.fallbacks != 0 || out.len() != count { fail freemix.live_source.SourceError.Empty }
+    (out, view)
+}
+
+/// A clock that goes at a thirtieth of the pace. The limits of a source are there for the air; here only a hang may reach
+/// them, whatever else the machine does.
+priv layer HmSlowClock: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() / 30 }
+    ..
+}
+
+test "hdr match: a PQ and an HLG clip have the same colours in an ordinary show and in a linear one" {
+    provide { DeepIoHost } { provide { freemix.process.Processes.Posix } { provide { HmSlowClock } { provide { freemix.live_source.Sources.Ffmpeg } {
+        let tmp = std.test.TempDir.with_prefix("fmhdr")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let wrong: Vec<str> = []
+        // Each bound is what was measured and one or two more, for the rounding of both shows.
+        for (name, curve, primaries) in [("pq", "smpte2084", "bt2020"), ("hlg", "arib-std-b67", "bt2020"), ("pq of a phone", "smpte2084", "smpte432")] {
+            let table: Vec<(str, i64, i64, i64, i64)> = []
+            for row in HM_PQ { if name != "hlg" { table.push((row.0.clone(), row.1, row.2, row.3, row.4)) } }
+            for row in HM_HLG { if name == "hlg" { table.push((row.0.clone(), row.1, row.2, row.3, row.4)) } }
+            let path = std.path.join(std.test.TempDir.path(tmp), "${name}.mkv")
+            let luma = hm_steps(table.map { row => row.1 })
+            let blue = hm_steps(table.map { row => row.2 })
+            let red = hm_steps(table.map { row => row.3 })
+            let look = "nullsrc=s=${W}x${H}:r=25,trim=end_frame=${table.len()},format=yuv420p10le,geq=lum='${luma}':cb='${blue}':cr='${red}',setparams=range=tv:color_primaries=${primaries}:color_trc=${curve}:colorspace=bt2020nc"
+            if dio_tool(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", look, "-c:v", "ffv1", path.clone()])?.is_none() {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+                std.sys.Stdio.eprintln("skipped: no usable FFmpeg")
+                return
+            }
+            let (plain, view) = hm_shown(path, false, table.len())?
+            let (linear, own) = hm_shown(path, true, table.len())?
+            assert view == .Some(.Mapped) && own.is_none()
+            for i in 0..table.len() {
+                let worst = 0i64
+                for k in 0..3 { worst = std.num.max<i64>(worst, (plain[i][k].to_i64() - linear[i][k].to_i64()).abs()) }
+                std.sys.Stdio.eprintln("hdr match ${name}, ${table[i].0}: ordinary ${plain[i][0]},${plain[i][1]},${plain[i][2]} linear ${linear[i][0]},${linear[i][1]},${linear[i][2]}")
+                let most = table[i].4
+                if worst > most { wrong.push("${name}, ${table[i].0}: ${worst}") }
+            }
+            // White at 203 cd/m2, which was 146 and 189 before.
+            if primaries == "bt2020" { assert (plain[3][0].to_i64() - (if name == "hlg" { 241i64 } else { 211 })).abs() <= 2 }
+        }
+        assert wrong == Vec.new<str>()
+    } } } }
+}

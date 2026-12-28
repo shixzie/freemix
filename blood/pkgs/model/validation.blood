@@ -218,6 +218,7 @@ priv fn validate_input_kind(
                 errors.push(ValidationError { entity, field: "kind.title.template_uri", kind: ValidationErrorKind.Empty })
             }
             try { validate_title_fields(title.field_revision, title.fields.clone())? } catch { e => errors.push(map_title_fields_error(entity, e)) }
+            try { validate_title_hidden(title)? } catch { e => errors.push(map_model_error(entity, e, "kind.title.hidden")) }
             if title.animation is .Some(animation) {
                 try { animation.validate()? } catch { e => errors.push(map_model_error(entity, e, "kind.title.animation")) }
             }

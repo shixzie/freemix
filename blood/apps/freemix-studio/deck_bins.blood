@@ -107,7 +107,7 @@ priv fn playlist_press(view: DeckView, p: freemix.protocol.ReplayPlayerStatus, n
         } }))
     }
     match playlist_reel(view, p, name) {
-        .Ok(spec) => .Act(.Reel(.Set { spec })),
+        .Ok(spec) => .Act(deck_make_reel(spec)),
         .Err(why) => .Not(why),
     }
 }

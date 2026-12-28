@@ -1,0 +1,49 @@
+namespace freemix.protocol
+
+test "input hdr: a report names each HDR input once, and one without any is what it was" {
+    let plain = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 100, issues: [] }
+    let before = encode_server_line(.InputAvailability(plain.clone()))?
+    assert !before.contains("hdr") && decode_server_line(before)? == .InputAvailability(plain.clone())
+    let message = plain.clone()
+    message.hdr = [InputHdrStatus { input: id1(), hdr: .Mapped }, InputHdrStatus { input: id2(), hdr: .CodingUnsupported }]
+    let line = encode_server_line(.InputAvailability(message.clone()))?
+    assert line.contains("\"hdr\":[{\"input\":1,\"hdr\":\"Mapped\"},{\"input\":2,\"hdr\":\"CodingUnsupported\"}]")
+    assert decode_server_line(line)? == .InputAvailability(message.clone())
+    assert (try decode_server_line(std.text.replace(line, "\"CodingUnsupported\"", "\"Other\""))).is_err()
+    assert message.matches(9, 99, [id1(), id2()]) && !message.matches(9, 99, [id1()])
+    message.hdr[1].input = id1()
+    assert (try message.validate()).is_err()
+    message.hdr[1].input = WireInputId { value: 0 }
+    assert (try message.validate()).is_err()
+}
+
+test "input hdr: a row says it in two words that fit each other, and an open input alone" {
+    let message = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 100, issues: [] }
+    for (hdr, word, reason) in [
+        (InputHdr.Mapped, "hdr_mapped", ""), (InputHdr.FilterMissing, "hdr_unmapped", "filter_missing"),
+        (InputHdr.TableFailed, "hdr_unmapped", "table_failed"), (InputHdr.CodingUnsupported, "hdr_unmapped", "coding_unsupported"),
+    ] {
+        let row = catalogue_row(1).row
+        assert !std.json.encode(row).contains("hdr")
+        message.hdr = [InputHdrStatus { input: id1(), hdr }]
+        message.apply_row(id1(), mut row.lifecycle)
+        assert row.lifecycle.hdr == .Some(word.clone()) && (row.lifecycle.hdr_reason ?? "") == reason
+        assert row.lifecycle.hdr_view() == .Some(hdr)
+        validate_catalogue([row.clone()], [])?
+        assert std.json.decode<InputStatus>(std.json.encode(row))? == row
+        // Another pair of words is refused, and so is any on a closed row. A command carries none.
+        let odd = row.clone()
+        odd.lifecycle.hdr_reason = .Some("because")
+        assert (try validate_catalogue([odd], [])).is_err()
+        let shut = row.clone()
+        shut.lifecycle.closed = true
+        assert (try validate_catalogue([shut.clone()], [])).is_err()
+        assert (try InputChange.Added { rows: [InputUpdate { row: row.clone() }], refused: [] }.validate()).is_err()
+        message.apply_row(id1(), mut shut.lifecycle)
+        assert shut.lifecycle.hdr.is_none() && shut.lifecycle.hdr_reason.is_none()
+        // The next report without it takes both away.
+        message.hdr = []
+        message.apply_row(id1(), mut row.lifecycle)
+        assert row == catalogue_row(1).row
+    }
+}

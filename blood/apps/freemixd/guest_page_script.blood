@@ -320,7 +320,7 @@ async function measure(){
   if(remote&&remote.session&&remote.session.stats){
     try{
       const got=await remote.session.stats();
-      for(const [key,top] of [['round_trip_ms',600000],['jitter_ms',600000],['loss_permille',1000],['send_kbps',10000000]]){
+      for(const [key,top] of [['round_trip_ms',600000],['jitter_ms',600000],['loss_permille',1000],['echo_loss_db10',2000],['send_kbps',10000000]]){
         if(Number.isFinite(got[key]))out[key]=Math.min(top,Math.max(0,Math.round(got[key])));
       }
     }catch(e){}
@@ -335,6 +335,11 @@ async function measure(){
         if(s.jitter!==undefined)out.jitter_ms=Math.min(600000,Math.round(s.jitter*1000));
         const all=(s.packetsReceived||0)+Math.max(0,s.packetsLost||0);
         if(all>0)out.loss_permille=Math.round(1000*Math.max(0,s.packetsLost||0)/all);
+      }
+      // What the room takes away of the return and what the browser's canceller does on top. -30: no echo heard yet.
+      if(s.type==='media-source'&&s.kind==='audio'){
+        const left=s.echoReturnLoss+s.echoReturnLossEnhancement;
+        if(s.echoReturnLoss>-30&&left>=0&&Number.isFinite(left))out.echo_loss_db10=Math.min(2000,Math.round(left*10));
       }
     }
   }catch(e){}

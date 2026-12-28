@@ -1,0 +1,16 @@
+namespace freemix_cli_main
+
+test "mixes.list: an agent reads how far a Stinger is, or the reason it was refused" {
+    let row = freemix.protocol.StingerStatus { slot: freemix.protocol.WireStingerSlotId { number: 3 }, media_input: freemix.protocol.WireInputId { value: 2 }
+        preload: true, audio_policy: .Muted, cut_point_frames: 4, missing_media_fallback: .Cut, readiness: .Missing }
+    let missing = agent_stinger(row)
+    assert missing.readiness == "missing" && missing.percent.is_none() && missing.fault.is_none()
+    row.clip = .Some(.Loading { frames: 30, of: 60 })
+    let loading = agent_stinger(row)
+    assert loading.readiness == "loading" && loading.percent == .Some(50) && loading.fault.is_none()
+    row.clip = .Some(.Refused { fault: .Capacity })
+    let refused = agent_stinger(row)
+    assert refused.readiness == "refused" && refused.percent.is_none() && refused.fault == .Some("capacity")
+    row.clip = .Some(.Refused { fault: .Offline { reason: .Unsupported } })
+    assert agent_stinger(row).fault == .Some("unsupported")
+}

@@ -1,0 +1,23 @@
+namespace freemix_cli_main
+
+test "input sound: the listing and the agents tell a live camera that is without its microphone" {
+    let server = freemix.control.ControlConfig.default_server()
+    let s = freemix.control.snapshot_from_show(dt_show(), 5, server.engine_identity())
+    s.inputs[1].lifecycle.without_sound = .Some(true)
+    let lines = input_list(s, false).split("\n")
+    assert (lines.filter { l => l.contains(" without_sound=true") }).len() == 1
+    let p = freemix.protocol.PlaylistStatus {}
+    let items = agent_snapshot_data("inputs.list", asw_json("{}")?, s, p)?.get("items")?
+    for i in 0..2u64 {
+        let one = agent_snapshot_data("inputs.get", asw_json("{\"input\":\"${s.inputs[i].input.value}\"}")?, s, p)?
+        for row in [items.at(i)?, one] { assert agent_bool(row, "withoutSound")? == (i == 1) }
+    }
+}
+
+test "input sound: the list of capture nodes says which one has another version" {
+    let node = freemix.protocol.RelayDeskNode { node: "edit", code: "c", sources: [.Camera], paired_at_ms: 9, online: false }
+    let page = freemix.protocol.RelayDeskMessage { server: freemix.control.ControlConfig.default_server(), request_id: "q", code: "s", nodes: [node.clone()] }
+    assert relay_page_text(page).contains("camera offline\n") && !std.json.encode(page).contains("other_version")
+    page.nodes[0].other_version = .Some(true)
+    assert relay_page_text(page).contains("camera offline other_version=true\n")
+}

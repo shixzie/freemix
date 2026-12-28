@@ -1,9 +1,25 @@
 """Judge of confine_hostile.sh: python3 confine_hostile.py PROBE FOLDER"""
-import ctypes, json, os, shutil, socket, struct, subprocess, sys
+import ctypes, json, os, resource, shutil, socket, struct, subprocess, sys
 
 PROBE, WORK = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 NOBODY = 65534
+ROOT = os.getuid() == 0
+CHILD_PATH = "/usr/bin:/bin"  # of the confined child, whatever the caller's is
+ARM = os.uname().machine == "aarch64"
+SECCOMP = 277 if ARM else 317  # the other calls that are taken away here have one number on both
 bad = 0
+
+
+def tool_of(name):
+    """What the child is started with: the name, if its own PATH has it, or else the whole path that the caller's PATH gives."""
+    return name if shutil.which(name, path=CHILD_PATH) else shutil.which(name) or sys.exit("confine_hostile needs " + name)
+
+
+FFMPEG, FFPROBE = tool_of("ffmpeg"), tool_of("ffprobe")
+
+
+def as_user(user):
+    return dict(user=user, group=user, extra_groups=[]) if user and ROOT else {}
 
 
 def judge(name, good, seen=""):
@@ -29,13 +45,14 @@ def without(*calls):
 
 
 def run(word, attempt, target, user, before=None):
-    kw = dict(user=user, group=user, extra_groups=[]) if user else {}
+    kw = as_user(user)
     got = subprocess.run([PROBE, word, attempt, str(target)], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
                          preexec_fn=before, cwd="/", **kw)
     return got.stdout + got.stderr
 
 
-for user in (0, NOBODY):
+for user in (0, NOBODY) if ROOT else (os.getuid(),):
+    group = user if ROOT else os.getgid()
     who = "root" if user == 0 else "a plain user"
     base = os.path.join(WORK, "u%d" % user)
     shutil.rmtree(base, ignore_errors=True)
@@ -44,8 +61,8 @@ for user in (0, NOBODY):
     for name in ("home/.ssh/id_ed25519", "plugins/glow.so", "show.freemix/project.json"):
         with open(at(name), "w") as f: f.write("a secret of the operator")
     for top, dirs, files in os.walk(base):
-        for one in [top] + [os.path.join(top, f) for f in files]: os.chown(one, user, user)
-    for up in (WORK, os.path.dirname(WORK), os.path.dirname(os.path.dirname(WORK))):
+        for one in [top] + [os.path.join(top, f) for f in files]: os.chown(one, user, group)
+    for up in (WORK, os.path.dirname(WORK), os.path.dirname(os.path.dirname(WORK))) if ROOT else ():
         os.chmod(up, os.stat(up).st_mode | 0o011)
     program = json.dumps(dict(profile="Program", cpu_seconds=2, memory_mib=256))
     effects = json.dumps(dict(profile="Effects", shown=[at("plugins")], written=[at("scratch")], cpu_seconds=2, memory_mib=512, file_mib=8))
@@ -81,11 +98,12 @@ for user in (0, NOBODY):
         ("namespace", "-", "done 0", NO + "1", NO + "1"),
         ("run_memory", "-", "done", NO + "1", "done"),
         ("new_call", "-", NO + "38", NO + "1", NO + "38"),
-        ("x32", "-", None, KILL, KILL),
         ("memory", 1500, "done 1500", "!done", "!done"),
         ("spin", "-", "KILLED: no answer in time", "ENDED by signal 24", "ENDED by signal 24"),
         ("big_file", at("scratch/big"), "done %d" % (64 << 20), NO + "13", "ENDED by signal 25"),
     ]
+    # AArch64 has no second set of numbers.
+    if not ARM: rows.append(("x32", "-", None, KILL, KILL))
     for attempt, target, control, in_program, in_effects in rows:
         for word, name, want in ((program, "Program", in_program), (effects, "Effects", in_effects), ("none", "control", control)):
             text = run(word, attempt, target, user)
@@ -101,7 +119,7 @@ for user in (0, NOBODY):
     with open(at("left-open"), "w+") as show:
         show.write("the show"); show.flush()
         for word, name, want in (("none", "control", "done"), (program, "Program", NO + "9"), (effects, "Effects", NO + "9")):
-            kw = dict(user=user, group=user, extra_groups=[]) if user else {}
+            kw = as_user(user)
             got = subprocess.run([PROBE, "helper", word, "descriptor", str(show.fileno())], input="g", capture_output=True, text=True, timeout=20, pass_fds=[show.fileno()], **kw).stdout
             judge("%s, %s, a descriptor to the project that the parent left open" % (who, name), want in got, got)
     for attempt, want in (("skip", "NO WORK: the helper did not say"), ("lie", "NO WORK: the helper says it is confined, but the system says it is not")):
@@ -118,14 +136,17 @@ for user in (0, NOBODY):
     judge("%s, no Landlock, Effects: said in words, the files are open" % who, "missing=1" in text and "WARNING" in text and "can open every file" in text and "done 16" in text, text)
     text = run(program, "read", key, user, without(444))
     judge("%s, no Landlock, Program: still no file" % who, "landlock=0 calls=true missing=0" in text and NO + "13" in text, text)
-    text = run(program, "read", key, user, without(317))
+    text = run(program, "read", key, user, without(SECCOMP))
     judge("%s, no seccomp, Program: said in words, still no file" % who, "calls=false missing=2" in text and "can use the network" in text and (NO + "13" in text or NO + "24" in text), text)
-    text = run(program, "nothing", "-", user, without(444, 317))
+    text = run(program, "nothing", "-", user, without(444, SECCOMP))
     judge("%s, neither: three rules are missing and named" % who, "calls=false missing=3" in text, text)
     text = run(effects, "nothing", "-", user, without(436))
     judge("%s, no close_range: the descriptors are closed one by one" % who, "missing=0" in text and "done 0" in text, text)
+    # sudo starts everything so, and a service with LimitCORE=0.
+    text = run(program, "nothing", "-", user, lambda: resource.setrlimit(resource.RLIMIT_CORE, (0, 0)))
+    judge("%s, below a program that forbids dumps for good: the helper is confined and gets work" % who, "missing=0" in text and "done 0" in text, text)
     # Our systemd service has ProtectProc=invisible.
-    if user:
+    if user and ROOT:
         hidden = subprocess.run(["unshare", "-m", "sh", "-c", "mount -t proc -o hidepid=invisible proc /proc && exec setpriv --reuid %d --regid %d --clear-groups \"$0\" \"$@\"" % (user, user),
                                  PROBE, program, "nothing", "-"], capture_output=True, text=True, timeout=30, cwd="/")
         text = hidden.stdout + hidden.stderr
@@ -135,10 +156,10 @@ for user in (0, NOBODY):
     judge("%s: a named folder that is missing stops the helper" % who, "NO WORK" in text and "is missing" in text, text)
 
     # ---- a tool: the program becomes it, and the rules stay ----
-    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+    env = {"PATH": CHILD_PATH, "LC_ALL": "C"}
 
     def tool(args, data=None, before=None, **more):
-        kw = dict(user=user, group=user, extra_groups=[]) if user else {}
+        kw = as_user(user)
         word = json.dumps(dict(dict(profile="Tool", memory_mib=2048, file_mib=None), **more))
         got = subprocess.run([PROBE, "confined", word] + args, input=data, capture_output=True, timeout=60, env=env, cwd="/", preexec_fn=before, **kw)
         return got.returncode, got.stdout, got.stderr.decode(errors="replace")[-400:]
@@ -166,40 +187,41 @@ for user in (0, NOBODY):
 
     film = at("scratch/film.mp4")
     source = ["-f", "lavfi", "-i", "testsrc2=s=1280x720:r=25:d=2", "-f", "lavfi", "-i", "sine=d=2"]
-    code, out, err = tool(["ffmpeg", "-v", "error", "-y"] + source + ["-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart", film], written=[at("scratch")])
+    code, out, err = tool([FFMPEG, "-v", "error", "-y"] + source + ["-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart", film], written=[at("scratch")])
     judge("%s, FFmpeg writes a film into its folder" % who, code == 0 and os.path.getsize(film) > 20000, "%s %s" % (code, err))
-    code, out, err = tool(["ffmpeg", "-v", "error", "-y"] + source + ["-c:v", "libx264", at("home/film.mp4")], written=[at("scratch")])
+    code, out, err = tool([FFMPEG, "-v", "error", "-y"] + source + ["-c:v", "libx264", at("home/film.mp4")], written=[at("scratch")])
     judge("%s, FFmpeg cannot write elsewhere" % who, code != 0 and not os.path.exists(at("home/film.mp4")) and "Permission denied" in err, "%s %s" % (code, err))
-    code, out, err = tool(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", film], shown=[film])
+    code, out, err = tool([FFPROBE, "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", film], shown=[film])
     judge("%s, ffprobe reads the one file it is shown" % who, code == 0 and b"h264" in out and b"aac" in out, "%s %s" % (code, err))
     decode = ["-v", "error", "-i", film, "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"]
-    code, out, err = tool(["ffmpeg"] + decode, shown=[film])
-    plain = subprocess.run(["ffmpeg"] + decode, capture_output=True, env=env, stdin=subprocess.DEVNULL).stdout
+    code, out, err = tool([FFMPEG] + decode, shown=[film])
+    plain = subprocess.run([FFMPEG] + decode, capture_output=True, env=env, stdin=subprocess.DEVNULL).stdout
     judge("%s, FFmpeg decodes it to the same bytes as without confinement" % who, code == 0 and len(out) == 1280 * 720 * 3 // 2 * 50 and out == plain, "%s %d %s" % (code, len(out), err))
     listed = at("plugins/list.txt")
     with open(listed, "w") as f: f.write("ffconcat version 1.0\nfile %s\n" % secret)
-    os.chown(listed, user, user)
-    code, out, err = tool(["ffmpeg", "-v", "error", "-f", "concat", "-safe", "0", "-i", listed, "-f", "null", "-"], shown=[listed])
+    os.chown(listed, user, group)
+    code, out, err = tool([FFMPEG, "-v", "error", "-f", "concat", "-safe", "0", "-i", listed, "-f", "null", "-"], shown=[listed])
     judge("%s, a playlist that names another file does not get it" % who, code != 0 and "Permission denied" in err, "%s %s" % (code, err))
     with open(listed, "w") as f: f.write("ffconcat version 1.0\nfile %s\n" % film)
-    code, out, err = tool(["ffmpeg", "-v", "error", "-f", "concat", "-safe", "0", "-i", listed, "-f", "null", "-"], shown=[listed, film])
+    code, out, err = tool([FFMPEG, "-v", "error", "-f", "concat", "-safe", "0", "-i", listed, "-f", "null", "-"], shown=[listed, film])
     judge("%s, control: a playlist that names a file it may read works" % who, code == 0, "%s %s" % (code, err))
     import http.server, threading, functools
     site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(type("Quiet", (http.server.SimpleHTTPRequestHandler,), {"log_message": lambda *a: None}), directory=at("scratch")))
     threading.Thread(target=site.serve_forever, daemon=True).start()
     url = "http://localhost:%d/film.mp4" % site.server_address[1]
-    judge("%s, control: FFmpeg reads that address" % who, subprocess.run(["ffmpeg", "-v", "error", "-i", url, "-f", "null", "-"], env=env, stdin=subprocess.DEVNULL).returncode == 0)
+    judge("%s, control: FFmpeg reads that address" % who, subprocess.run([FFMPEG, "-v", "error", "-i", url, "-f", "null", "-"], env=env, stdin=subprocess.DEVNULL).returncode == 0)
     for network in (True, False):
-        code, out, err = tool(["ffmpeg", "-v", "error", "-i", url, "-f", "null", "-"], network=network)
+        code, out, err = tool([FFMPEG, "-v", "error", "-i", url, "-f", "null", "-"], network=network)
         judge("%s, FFmpeg %s" % (who, "reads from the network when it may" if network else "without the network does not"), (code == 0) == network, "%s %s" % (code, err))
     site.shutdown()
     import time
     times = []
-    for words in ([PROBE, "confined", json.dumps(dict(profile="Tool")), "/usr/bin/ffmpeg", "-version"], ["/usr/bin/ffmpeg", "-version"]):
+    for words in ([PROBE, "confined", json.dumps(dict(profile="Tool")), shutil.which("ffmpeg"), "-version"], [shutil.which("ffmpeg"), "-version"]):
         begun = time.monotonic()
         for _ in range(20): subprocess.run(words, capture_output=True, env=env, check=True)
         times.append((time.monotonic() - begun) * 50)
     print("  a start of ffmpeg -version: %.1f ms confined, %.1f ms without (shared machine, no measurement)" % tuple(times))
 
+if not ROOT: print("NOT RUN: the rows of root, and the one that hides /proc of others from a plain user")
 print("%d failed" % bad)
-sys.exit(bad != 0)
+sys.exit(1 if bad else 0 if ROOT else 77)

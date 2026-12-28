@@ -6,6 +6,7 @@ BIN, WORK, DAEMON, RUNS, JOBS = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.a
 S = signal
 ASKING = (S.SIGINT, S.SIGTERM, S.SIGHUP)
 HANG_S = int(os.environ.get("STOP_HANG_S", "30"))
+FOLLOW_S = int(os.environ.get("STOP_FOLLOW_S", "30"))
 CPUS = sorted(os.sched_getaffinity(0))
 number = itertools.count(1)
 random.seed(7)
@@ -56,21 +57,45 @@ def below(root):
 
 
 def left_over(children, directory):
-    """Children still running after two seconds, and any process naming the run's directory."""
-    end = time.time() + 2
+    """Children still running two seconds after the daemon, with any process naming the run's directory, and those still
+    there after FOLLOW_S. Prints when each of them ended: one that ends by itself was slow, one that stays is a fault
+    however busy the computer is."""
+    began, late = time.time(), {}
     while True:
-        t = table()
-        left = [p for p, start in children.items() if p in t and t[p][1] == start and t[p][2] != "Z"]
+        t, now = table(), time.time() - began
+        here = {p: start for p, start in children.items() if p in t and t[p][1] == start and t[p][2] != "Z"}
         for path in glob.glob("/proc/[0-9]*/cmdline"):
+            pid = int(path.split("/")[2])
             try:
                 with open(path, "rb") as f:
-                    if directory.encode() + b"/" in f.read():
-                        left.append(int(path.split("/")[2]))
+                    if pid in t and directory.encode() + b"/" in f.read():
+                        here[pid] = t[pid][1]
             except OSError:
                 pass
-        if not left or time.time() > end:
-            return len(set(left))
-        time.sleep(0.05)
+        if now >= 2:
+            for pid, start in here.items():
+                if (pid, start) not in late:
+                    late[pid, start] = [name_of(pid), None]
+        for (pid, start), row in late.items():
+            if row[1] is None and here.get(pid) != start:
+                row[1] = now
+                print("  a child was slow: %s ended %.1f s after the daemon" % (row[0], now), flush=True)
+        if not here:
+            return len(late), 0
+        if now >= FOLLOW_S:
+            for pid in here:
+                print("  A CHILD STAYS: %s is still there %.0f s after the daemon, state %s" % (name_of(pid), now, t[pid][2]), flush=True)
+            return len(late), len(here)
+        time.sleep(0.05 if now < 2 else 0.2)
+
+
+def name_of(pid):
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as f:
+            words = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
+    except OSError:
+        words = ""
+    return "%d (%s)" % (pid, words[:90] or "?")
 
 
 def judge(directory):
@@ -97,6 +122,9 @@ MODES = {
                            d + "/rec/b.mp4", "--record-wav", "--record-on-start"],
 }
 CASES = ["INT", "TERM", "HUP", "ignored by parent", "double", "during startup"]
+ONLY = [c.strip() for c in os.environ.get("STOP_CASES", ",".join(CASES)).split(",")]
+if set(ONLY) - set(CASES):
+    sys.exit("STOP_CASES: %s; there is %s" % (", ".join(sorted(set(ONLY) - set(CASES))), ", ".join(CASES)))
 
 
 def run(mode, case):
@@ -159,7 +187,7 @@ def run(mode, case):
         p.wait()
     took = time.time() - begin
     log.close()
-    left = left_over(children, d)
+    left, stays = left_over(children, d)
     made, bad = judge(d) if case != "double" else (0, 0)
     text = open(d + "/log").read()
     early = case == "during startup" and code in [-s for s in ASKING] and not text
@@ -168,9 +196,9 @@ def run(mode, case):
         note = "no recording"
     ok = expected and not left and not bad and not note
     if not ok:
-        print("  FAILED", mode, case, code, note, "left", left, "bad", bad, "|", text[-420:].replace("\n", " / "), flush=True)
+        print("  FAILED", mode, case, code, note, "left", left, "for good", stays, "bad", bad, "|", text[-420:].replace("\n", " / "), flush=True)
     shutil.rmtree(d, ignore_errors=True)
-    return code, took, left, made, bad, ok
+    return code, took, left, made, bad, ok, stays
 
 
 def small(name, args, first):
@@ -184,7 +212,7 @@ def small(name, args, first):
     time.sleep(0.15)
     children, begin = below(p.pid), time.time()
     if p.poll() is not None:
-        return "ended early %s" % p.returncode, 0, 1
+        return "ended early %s" % p.returncode, 0, 1, 0
     p.send_signal(first)
     try:
         code = p.wait(HANG_S)
@@ -192,14 +220,14 @@ def small(name, args, first):
         code = "HUNG"
         p.kill()
         p.wait()
-    return code, time.time() - begin, left_over(children, "/nonexistent-run")
+    return (code, time.time() - begin) + left_over(children, "/nonexistent-run")
 
 
 good = True
-print("| mode | signal | runs | exit codes | hung | median s | worst s | recordings | bad | children left |\n|---|---|---|---|---|---|---|---|---|---|")
+print("| mode | signal | runs | exit codes | hung | median s | worst s | recordings | bad | children after 2 s | after %d s |\n|---|---|---|---|---|---|---|---|---|---|---|" % FOLLOW_S)
 with pool.ThreadPoolExecutor(JOBS) as workers, pool.ThreadPoolExecutor(max(1, min(3, len(CPUS) // 8))) as heavy:
     for mode in os.environ.get("STOP_MODES", " ".join(MODES)).split():
-        for case in CASES:
+        for case in (c for c in CASES if c in ONLY):
             # More real-time encoders at once than the machine can feed end their
             # recordings early, which is a different fault.
             some = heavy if mode in ("recording", "children") else workers
@@ -207,9 +235,9 @@ with pool.ThreadPoolExecutor(JOBS) as workers, pool.ThreadPoolExecutor(max(1, mi
             codes = collections.Counter(str(g[0]) for g in got)
             times = [g[1] for g in got]
             good &= all(g[5] for g in got)
-            print("| %s | %s | %d | %s | %d | %.2f | %.2f | %d | %d | %d |" % (
+            print("| %s | %s | %d | %s | %d | %.2f | %.2f | %d | %d | %d | %d |" % (
                 mode, case, RUNS, " ".join("%s:%d" % c for c in sorted(codes.items())), codes["HUNG"],
-                statistics.median(times), max(times), sum(g[3] for g in got), sum(g[4] for g in got), sum(g[2] for g in got)), flush=True)
+                statistics.median(times), max(times), sum(g[3] for g in got), sum(g[4] for g in got), sum(g[2] for g in got), sum(g[6] for g in got)), flush=True)
     token = WORK + "/node-token"
     with open(token, "w") as f:
         f.write(secrets.token_hex(32))
@@ -221,6 +249,8 @@ with pool.ThreadPoolExecutor(JOBS) as workers, pool.ThreadPoolExecutor(max(1, mi
               "freemix-capture-node": ["relay", "--studio", "127.0.0.1:%d" % free_port(), "--trust-loopback",
                                        "--token-file", token, "--node-id", "edit",
                                        "--camera-helper", camera, "--camera", "av:video:uid:Synthetic-1"]}
+    if "STOP_CASES" in os.environ:
+        others = {}   # those are cases of the daemon
     for name, args in others.items():
         if not os.access(BIN + "/" + name, os.X_OK):
             print("SKIP %s is not built" % name)
@@ -230,7 +260,7 @@ with pool.ThreadPoolExecutor(JOBS) as workers, pool.ThreadPoolExecutor(max(1, mi
             codes = collections.Counter(str(g[0]) for g in got)
             wanted = "0" if name == "freemix-capture-node" else str(-s)
             good &= set(codes) == {wanted} and not any(g[2] for g in got)
-            print("| %s | %s | %d | %s | %d | %.2f | %.2f | - | - | %d |" % (
+            print("| %s | %s | %d | %s | %d | %.2f | %.2f | - | - | %d | %d |" % (
                 name, s.name, RUNS, " ".join("%s:%d" % c for c in sorted(codes.items())), codes["HUNG"],
-                statistics.median(g[1] for g in got), max(g[1] for g in got), sum(g[2] for g in got)), flush=True)
+                statistics.median(g[1] for g in got), max(g[1] for g in got), sum(g[2] for g in got), sum(g[3] for g in got)), flush=True)
 sys.exit(0 if good else 1)

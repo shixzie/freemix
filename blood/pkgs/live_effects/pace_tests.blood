@@ -1,0 +1,61 @@
+namespace freemix.live_effects
+
+test "slow effects: one that is drawn for a moment and again much later is not slow" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wipe.fs"])?
+        let ports = ports_for(1)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 100, [])
+        rt_run(ports, mut workers, mut survey, 40, [0])
+        assert status(ports[0]) == .Warming
+        rt_run(ports, mut workers, mut survey, 15_000, [])
+        assert status(ports[0]) == .Warming && edit_result(ports[0]) == .None
+        rt_run(ports, mut workers, mut survey, 1_000, [0])
+        assert status(ports[0]) == .On
+        assert drain(mut workers)
+    } } }
+}
+
+test "slow effects: one whose every other picture is late on the air stays plain, and the operator is told" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wash.fs"])?
+        let ports = ports_for(1)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0])
+        rt_save("wash.fs", "one that tires")?
+        rt_run(ports, mut workers, mut survey, 500, [0])
+        assert edit_result(ports[0]) == .Some(.Applied) && status(ports[0]) == .On
+        rt_run(ports, mut workers, mut survey, 2_000, [0])
+        assert edit_result(ports[0]) is .Some(.Unavailable { detail }) && detail.contains("slow")
+        // It does not come and go while it goes on like that.
+        for _ in 0..3 {
+            assert status(ports[0]) == .Slow
+            rt_run(ports, mut workers, mut survey, 400, [0])
+        }
+        assert drain(mut workers)
+    } } }
+}
+
+test "slow effects: a lighter shader that is saved helps one that never got warm" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers([])?
+        rt_save("wash.fs", "heavy")?
+        workers.push(approve(rt_config("wash.fs"))?)
+        let ports = ports_for(1)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 12_000, [0])
+        assert status(ports[0]) == .Slow && edit_result(ports[0]) is .Some(.Unavailable { .. })
+        rt_save("wash.fs", "light")?
+        rt_run(ports, mut workers, mut survey, 3_000, [0])
+        assert edit_result(ports[0]) == .Some(.Applied) && status(ports[0]) == .On && rt_current(workers[0])
+        // The edit is the news, and nothing comes after it.
+        assert edit_result(ports[0]) == .None
+        assert drain(mut workers)
+    } } }
+}

@@ -24,8 +24,9 @@ test "keyframe editor: wire keys have one spelling and stay in order" {
     for bad in ["0,0", "0,0,20", "-1,0,0", "00,0,0", "+1,0,0", "0,-0,0", "0, 0,0", "0,0,0;", ";", "5,0,0;5,1,0", "3600001,0,0", "0,2147483648,0"] {
         assert (try adt_track("Scale", bad).points(title)).is_err()
     }
-    // Scenes hold straight lines only.
-    assert (try adt_track("x", "0,0,1").points(.Scene { scene: 1 })).is_err()
+    // Keys of a scene may hold until the next one; there is no curve after that.
+    assert adt_track("x", "0,0,20").points(.Scene { scene: 1 })?[0].curve == ANIMATION_HOLD_CURVE
+    assert (try adt_track("x", "0,0,21").points(.Scene { scene: 1 })).is_err()
 }
 
 test "keyframe editor: wire changes are bounded and name known properties" {

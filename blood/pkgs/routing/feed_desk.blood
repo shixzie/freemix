@@ -120,8 +120,11 @@ priv fn feed_mapping_text(row: freemix.protocol.FeedDeskMapping) -> str {
     if d.waiting { out.push(" change=${d.serial}:waiting") }
     else if d.last is .Some(last) { out.push(" change=${last.serial}:${last.result.token()}") }
     out.push("\n")
-    for p in d.problems { out.push("    field ${p.field} ${p.status}\n") }
-    if d.more_problems > 0 { out.push("    and ${d.more_problems} more fields\n") }
+    for p in d.problems {
+        if p.element is .Some(id) { out.push("    element ${id} ${p.status}: the title has no such element\n") }
+        else { out.push("    field ${p.field} ${p.status}\n") }
+    }
+    if d.more_problems > 0 { out.push("    and ${d.more_problems} more\n") }
     out.push(feed_hint(row, d))
     out
 }
@@ -166,6 +169,19 @@ pub fn feed_preview_text(p: freemix.protocol.FeedDeskPreview) -> str {
         out.push("\n")
     }
     if p.more_fields > 0 { out.push("    and ${p.more_fields} more fields\n") }
+    for e in p.elements {
+        out.push("    element ${e.element}")
+        if !e.name.is_empty() { out.push(" ${feed_quoted(e.name)}") }
+        out.push(" ${e.status}")
+        if e.status == "missing" {
+            out.push(": the title has no such element\n")
+            continue
+        }
+        out.push(match e.hides { .Some(true) => " hide", .Some(false) => " show", .None => " unchanged" })
+        out.push(if e.hidden { " now hidden" } else { " now shown" })
+        // It counts as an empty cell, so a wrong name would look like a value.
+        out.push(if e.status == "fallback" { ": the source has no such column\n" } else { "\n" })
+    }
     out
 }
 

@@ -11,6 +11,9 @@ web_install ffmpeg ffmpeg
 web_install pulseaudio pulseaudio
 web_install parec pulseaudio-utils
 export PYTHONPATH=tools/e2e
+# The stand-in for the operator's Studio, which three other scripts use too, is tried by itself first.
+python3 -B tools/e2e/intercom_operator_tests.py >"$FM_WORK/operator.log" 2>&1 || { tail -30 "$FM_WORK/operator.log"; echo "FAIL the operator of these scripts does not behave as Studio does"; exit 1; }
+echo "PASS the operator of these scripts leaves out late sound, measures from the microphone and tells whose stall it was"
 # The listening page has a loudspeaker of its own. Everything else plays into another one.
 export XDG_RUNTIME_DIR="$FM_WORK/run" PULSE_SERVER="unix:$FM_WORK/run/pulse/native"; mkdir -p -m 700 "$XDG_RUNTIME_DIR/pulse"
 HOME="$FM_WORK/run" pulseaudio -n --daemonize=no --exit-idle-time=-1 --disable-shm=yes --log-target=file:"$FM_WORK/pulse.log" \

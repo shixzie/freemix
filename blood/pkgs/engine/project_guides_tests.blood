@@ -1,0 +1,69 @@
+namespace freemix.engine
+
+priv fn pg_box(x: u32, y: u32, width: u32, height: u32) -> freemix.model.CustomGuide { freemix.model.CustomGuide { x, y, width, height } }
+
+priv fn pg_why(show: ShowState, guides: freemix.model.SafeAreaGuideSelection) -> (str, str) {
+    let out = refused(show, .SetProjectGuides { guides: guides.clone() })
+    let .Some(why) = out.rejection else { return ("", "") }
+    (why.fields[0].code.clone(), why.message.clone())
+}
+
+test "project guides: a selection is replaced as a whole, and undo and redo bring each one back exactly" {
+    let show = ShowState.demo()
+    show.safe_area_guides.outputs = true
+    let first = show.safe_area_guides.clone()
+    let tall = freemix.model.SafeAreaGuideSelection { title: false, center_9_16: true, outputs: true,
+        custom: [pg_box(2_500, 2_000, 5_000, 6_000), pg_box(9_999, 9_999, 1, 1)] }
+    let bare = freemix.model.SafeAreaGuideSelection { title: false, outputs: true }
+    let out = ok(show, .SetProjectGuides { guides: tall.clone() })
+    assert out.events == [EngineEvent.ProjectGuidesChanged] && out.show.safe_area_guides == tall
+    out = ok(out.show, .SetProjectGuides { guides: bare.clone() })
+    assert out.show.safe_area_guides == bare && out.show.safe_area_guides.is_empty()
+
+    out = ok(out.show, .Undo { expected_edit: .None })
+    assert out.events.contains(.ProjectGuidesChanged) && out.show.safe_area_guides == tall
+    out = ok(out.show, .Undo { expected_edit: .None })
+    assert out.show.safe_area_guides == first && out.show.history.undo.is_empty()
+    out = ok(out.show, .Redo { expected_edit: .None })
+    assert out.show.safe_area_guides == tall
+    out = ok(out.show, .Redo { expected_edit: .None })
+    assert out.show.safe_area_guides == bare && out.show.history.redo.is_empty()
+}
+
+test "project guides: an edit leaves the saved output bit alone, and what is already so keeps the redo steps" {
+    let show = ShowState.demo()
+    show.safe_area_guides.outputs = true
+    let edit = freemix.model.SafeAreaGuideSelection { action: true, outputs: false }
+    let out = ok(show, .SetProjectGuides { guides: edit.clone() })
+    assert out.show.safe_area_guides.action && out.show.safe_area_guides.outputs
+    let again = ok(out.show, .SetProjectGuides { guides: edit })
+    assert again.events.is_empty() && again.show.history.undo.len() == 1
+    let back = ok(out.show, .Undo { expected_edit: .None }).show
+    let same = ok(back, .SetProjectGuides { guides: show.safe_area_guides.clone() })
+    assert same.events.is_empty() && same.show.history.redo.len() == 1 && same.show.history.undo.is_empty()
+}
+
+test "project guides: bad boxes and the project padlock are refused in words and change nothing" {
+    let show = ShowState.demo()
+    let row = pg_box(1_000, 1_000, 2_000, 2_000)
+    let (code, words) = pg_why(show, freemix.model.SafeAreaGuideSelection { custom: [row, row] })
+    assert code == "invalid_guides" && words == "guide box 2 is the same as box 1"
+    for bad in [pg_box(0, 0, 0, 5), pg_box(0, 0, 5, 0), pg_box(9_999, 0, 2, 5), pg_box(0, 5_001, 5, 5_000), pg_box(4_294_967_295, 0, 2, 5)] {
+        let (other, text) = pg_why(show, freemix.model.SafeAreaGuideSelection { custom: [row, bad] })
+        assert other == "invalid_guides" && text == "guide box 2 is empty or reaches past the edge of the picture"
+    }
+    let full = freemix.model.SafeAreaGuideSelection { title: false }
+    for i in 0u32..8 { full.custom.push(pg_box(i, 0, 100, 100)) }
+    assert full.custom.len() == freemix.model.MAX_CUSTOM_GUIDES
+    let held = ok(show, .SetProjectGuides { guides: full.clone() }).show
+    assert held.safe_area_guides.custom == full.custom
+    let over = full.clone()
+    over.custom.push(pg_box(9, 9, 100, 100))
+    let (_, many) = pg_why(show, over)
+    assert many == "a project has at most 8 guide boxes of its own"
+
+    held.project_locked = true
+    for command in [EngineCommand.SetProjectGuides { guides: show.safe_area_guides.clone() }, .Undo { expected_edit: .None }] {
+        assert refused(held, command.clone()).show.safe_area_guides == full
+    }
+}

@@ -1,0 +1,53 @@
+namespace freemix.data
+
+// Whether an element of a title is hidden, decided by one cell. The answer is
+// a word and never the cell, so nothing of it can reach a screen or a log.
+
+pub const TITLE_HIDE: str = "hide"
+pub const TITLE_SHOW: str = "show"
+
+/// Off is an empty cell, `false`, 0, an empty list, or the word given here.
+@derive(Eq, Show)
+pub struct TitleHideRule {
+    /// Such as `no`. ASCII letter case and spaces around it do not count.
+    pub off_word: Option<str> = .None
+    /// Hides while the cell is on, instead of while it is off.
+    pub when_on: bool = false
+}
+
+/// The answer for a cell that is off, or not.
+pub fn TitleHideRule.word(rule: TitleHideRule, off: bool) -> str { if off != rule.when_on { TITLE_HIDE.clone() } else { TITLE_SHOW.clone() } }
+
+priv fn hide_word_ok(rule: TitleHideRule) -> bool {
+    let .Some(word) = rule.off_word else { return true }
+    std.text.trim(word).len() > 0 && word.len() <= TITLE_RULE_MAX_AFFIX_BYTES && !text_has_control(word)
+}
+
+priv fn cell_is_off(rule: TitleHideRule, value: DataValue) -> bool {
+    let plain = match value {
+        .Null => true
+        .Bool(on) => !on
+        .Integer(n) => n == 0
+        .Float(n) => n == 0.0
+        .Decimal(n) => n.coefficient == 0
+        .Timestamp(_) => false
+        .List(items) => items.is_empty()
+        .Object(members) => members.len() == 0
+        .String(text) => {
+            let word = std.text.ascii_lower_str(std.text.trim(text))
+            word.is_empty() || word == "false" || ((try title_text_decimal(word)) is .Ok(n) && n.coefficient == 0)
+        }
+    }
+    if plain { return true }
+    let .Some(word) = rule.off_word else { return false }
+    let .Some(text) = DataValue.scalar_text(value) else { return false }
+    std.text.ascii_lower_str(std.text.trim(text)) == std.text.ascii_lower_str(std.text.trim(word))
+}
+
+priv fn hide_answer(rule: TitleHideRule, source: DataPath, row: DataValue) -> (Option<TitleFieldValue>, TitleFieldStatus) {
+    match (try DataPath.extract(source, row)) {
+        .Ok(cell) => (.Some(.Text(rule.word(cell_is_off(rule, cell)))), .Mapped)
+        // Sources leave out what is empty, so a column that is not there does not block the title. The status tells it.
+        .Err(_) => (.Some(.Text(rule.word(true))), .Fallback)
+    }
+}

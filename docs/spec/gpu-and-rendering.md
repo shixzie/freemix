@@ -30,7 +30,8 @@ FreeMix is GPU-first: every picture that goes on air shall be drawn on the GPU.
 
 The one timing of the helper is of a small scene: on the M5 a two-layer 1080p picture took
 11.8 ms through `freemix-gpu`, copies included, and 1.2 ms on the CPU. Heavy scenes, for which
-the GPU is meant, are not measured. The steps are in
+the GPU is meant, are not measured. The timing predates the inset being sent at half its
+former width and height, so it must be taken again. The steps are in
 [CERTIFICATION.md](../../blood/CERTIFICATION.md#isolated-vulkan-helper).
 
 Browser WebGPU may be used for client-side previews. It is never the renderer of
@@ -125,7 +126,10 @@ Today two paths exist, both on the CPU:
   to ask for it. Pictures that this path cannot handle fall back to 8 bits and are
   counted. Capture devices, ISO files and saved delay clips stay at 8 bits.
 
-Known fault of the present pictures: 4:2:0 chroma is sited about half a pixel off.
+Recordings, streams, played files and device bridges keep the siting that their
+standards name. Known fault of the present pictures: chroma of OMT, guests, FFmpeg input
+devices, RTSP cameras with H.264 and same-size 8-bit 4:2:2 files is sited about half a
+pixel off.
 
 Picture tests compare within a stated numerical tolerance, and check the colour
 description too. Scopes shall be computed from the full signal at the chosen

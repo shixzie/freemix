@@ -268,6 +268,12 @@ async function start(host){
         if(s.jitter!==undefined)out.jitter_ms=s.jitter*1000;
         if(s.fractionLost!==undefined)out.loss_permille=s.fractionLost*1000;
       }
+      // How much of the return is gone from the microphone: what the room takes away and what the browser's canceller
+      // does on top. The first is -30 until the canceller has heard an echo.
+      if(s.type==='media-source'&&s.kind==='audio'){
+        const left=s.echoReturnLoss+s.echoReturnLossEnhancement;
+        if(s.echoReturnLoss>-30&&left>=0&&Number.isFinite(left))out.echo_loss_db10=left*10;
+      }
       if(s.type==='transport')sent=s.bytesSent;
     }
     const now=performance.now();

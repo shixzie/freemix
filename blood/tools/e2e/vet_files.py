@@ -2,7 +2,18 @@
 import json, os, shutil, struct, subprocess, sys, time
 
 CLI, PROBE, WORK, MARK = os.environ["FM_BIN"] + "/freemix-cli", os.environ["FM_BIN"] + "/freemix-rejoin-probe", os.environ["FM_WORK"], "vet-files-word"
+# The notes of a run belong to it alone, whatever the caller has set.
+os.environ["XDG_STATE_HOME"] = WORK + "/.local/state"
 CRASHED, SLOW = "this file made the checker fail; it was not loaded", "this file took the checker too long; it was not loaded"
+# On a full machine the deadline comes before the child has used up its processor time. Then the file is not to blame.
+STARVED = "the checker did not get enough processor time, so the file was not loaded; try again"
+
+
+def told(says, text):
+    """Whether a refusal says it, in the words of the command line or with the capital letter of Studio."""
+    return any(one in text or one[0].upper() + one[1:] in text for one in ((says, STARVED) if says == SLOW else (says,)))
+
+
 faults = []
 
 
@@ -161,18 +172,18 @@ def crashes(samples):
                 kept = before == (tree(target), tree(path) if os.path.isdir(path) else open(path, "rb").read())
                 # A language that cannot be used is left out, with a warning; the command itself goes on.
                 wanted = (0,) if word == "catalogue" else (1, 2)
-                check(code in wanted and says in err, "%s %s, %s: status %d, %r" % (word, end, call[1:3], code, (out + err)[-300:]))
+                check(code in wanted and told(says, err), "%s %s, %s: status %d, %r" % (word, end, call[1:3], code, (out + err)[-300:]))
                 check(kept, "%s %s, %s: something changed" % (word, end, call[1:3]))
                 if call is calls[0]: print("   cli    %-10s %s: status %d after %.2f s: %s" % (word, end, code, took, err.strip().split("\n")[-1 if word != "catalogue" else 0][:110]))
             plain = run(calls[0])
-            check(says not in plain[2] and plain[0] >= 0, "%s: without the variable it is an ordinary file: %s" % (word, plain[2][-200:]))
+            check(not told(says, plain[2]) and plain[0] >= 0, "%s: without the variable it is an ordinary file: %s" % (word, plain[2][-200:]))
     for word in STUDIO_WORDS:
         for end, says in (("trap", CRASHED), ("slow", SLOW)):
             path = {"project": WORK + "/foreign-%s.freemix" % end, "catalogue": WORK + "/words-" + end}.get(word) or write("studio-%s.%s" % (end, word), marked(word, samples[word][0], end))
             before = tree(path) if os.path.isdir(path) else open(path, "rb").read()
             code, out, err = run([PROBE, "opens", word, path], marked=True)
             text = out + err
-            check(code == 0 and "opened" not in out and (says in text or says[0].upper() + says[1:] in text), "studio %s %s: status %d, %r" % (word, end, code, text[-300:]))
+            check(code == 0 and "opened" not in out and told(says, text), "studio %s %s: status %d, %r" % (word, end, code, text[-300:]))
             check(before == (tree(path) if os.path.isdir(path) else open(path, "rb").read()), "studio %s %s: something changed" % (word, end))
             print("   studio %-10s %s: %s" % (word, end, (err if word == "catalogue" else out).strip().split("\n")[0][:110]))
         if word in ("project", "catalogue", "keys", "settings", "surface"): continue
@@ -181,6 +192,64 @@ def crashes(samples):
         check(out.strip() == "opened", "studio opens a good %s: %s" % (word, out + err))
     code, out, err = run([PROBE, "opens", "project", target])
     check(out.strip() == "opened", "studio opens a good project: %s" % (out + err))
+
+
+def hidden():
+    """Nothing in or around a project keeps one of its files from the child."""
+    print("== the child gets every file that the program will read")
+    # What lies beside the journal cannot keep the journal from the child, which would then find nothing wrong.
+    def many(folder):
+        for i in range(300): open(folder + "/a%d" % i, "w").close()
+
+    def closed(folder):
+        open(folder + "/a", "w").close()
+        os.chmod(folder + "/a", 0)
+
+    def long(folder):
+        with open(folder + "/a", "wb") as f: f.truncate(161 << 20)
+
+    for name, beside in (("300 files", many), ("a file that cannot be read", closed), ("a file of 161 MiB", long), ("a folder that cannot be listed", lambda folder: os.chmod(folder, 0o300))):
+        path = show("beside-" + beside.__name__.strip("<>"))
+        check(run([CLI, "cut", path])[0] == 0, "a project with a journal")
+        with open(path + "/journal/journal.log", "ab") as f: f.write(MARK.encode() + b"-trap")
+        beside(path + "/journal")
+        code, _, err = run([CLI, "status", path], marked=True)
+        check(code == 1 and CRASHED in err, "%s: the child gets the journal all the same: %d %s" % (name, code, err[-200:]))
+        if beside is many:
+            code, out, err = run([PROBE, "project", "append", show("gets-inputs"), path], marked=True)
+            check(code == 1 and CRASHED in out + err, "%s: nor are its inputs appended to another project: %d %s" % (name, code, (out + err)[-200:]))
+        os.chmod(path + "/journal", 0o700)
+    # The other way round: the reader comes to the closed journal only after it has read the manifest.
+    path = show("closed-journal")
+    check(run([CLI, "cut", path])[0] == 0, "a project with a journal")
+    body = json.load(open(path + "/project.json"))
+    body.get("project", body)["name"] = MARK + "-trap"
+    json.dump(body, open(path + "/project.json", "w"))
+    os.chmod(path + "/journal/journal.log", 0)
+    code, _, err = run([CLI, "status", path], marked=True)
+    check(code == 1 and CRASHED in err, "a journal that cannot be read: the child gets the manifest all the same: %d %s" % (code, err[-200:]))
+    # A pipe that nobody writes to: whoever opens it like a file waits for ever.
+    for name in ("journal.log", "journal_progress", "journal_timers", "script_runs", "script_log.1.jsonl", "script_log.jsonl"):
+        pipe = show("pipe-" + name)
+        os.makedirs(pipe + "/journal", exist_ok=True)
+        if os.path.exists(pipe + "/journal/" + name): os.remove(pipe + "/journal/" + name)
+        os.mkfifo(pipe + "/journal/" + name)
+        began = time.time()
+        run([CLI, "status", pipe], slow=20)
+        check(time.time() - began < 15, "a pipe in place of %s: the command ends" % name)
+    # A journal that comes after a good verdict: that was one on a project without it. The journal is another project's,
+    # because one that has had edits does not open without its own.
+    gives, gets = show("gives-journal"), show("gets-journal")
+    check(run([CLI, "cut", gives])[0] == 0, "a project with a journal")
+    with open(gives + "/journal/journal.log", "ab") as f: f.write(MARK.encode() + b"-trap")
+    check(not os.path.exists(gets + "/journal"), "a new project has no journal")
+    time.sleep(2.5)
+    for word in (False, True):
+        code, _, err = run([CLI, "status", gets], marked=word)
+        check(code == 0, "without a journal it opens: %d %s" % (code, err[-200:]))
+    os.rename(gives + "/journal", gets + "/journal")
+    code, _, err = run([CLI, "status", gets], marked=True)
+    check(code == 1 and CRASHED in err, "with the journal there a child reads it: %d %s" % (code, err[-200:]))
 
 
 def notes():
@@ -195,12 +264,11 @@ def notes():
     opens = lambda **more: run(call, **more)[0] == 0
     names = lambda: set(os.listdir(kept)) if os.path.isdir(kept) else set()
     before = names()
-    check(opens(), "a project that has just changed opens")
-    check(names() == before and not opens(marked=True), "one that has just changed is not remembered")
-    time.sleep(2.5)
     check(not opens(marked=True) and not opens(marked=True) and names() == before, "a refusal leaves no note, and is made again")
-    check(opens() and len(names() - before) == 1, "a good reading leaves one note")
-    check(opens(marked=True), "the note answers: no child was started")
+    if not check(opens() and len(names() - before) == 1, "a good reading leaves one note, though the file has only just changed"): return
+    check(opens(marked=True), "the note answers for the bytes at once, though the file has only just changed: no child was started")
+    time.sleep(2.5)
+    check(opens(marked=True) and opens(marked=True), "and it still does when the file has settled")
     note = kept + "/" + (names() - before).pop()
     check(os.stat(kept).st_mode & 0o777 == 0o700 and os.stat(note).st_mode & 0o777 == 0o600, "folder and note are private")
 
@@ -216,17 +284,21 @@ def notes():
     check(os.stat(file).st_size == st.st_size and os.stat(file).st_mtime_ns == st.st_mtime_ns, "the file looks as old and as long as before")
     again("a file changed under its old time and length")
     os.makedirs(path + "/journal", exist_ok=True)
-    extra = path + "/journal/.other"
+    # One that no program reads changes nothing.
+    open(path + "/journal/.other", "w").close()
+    check(opens(marked=True), "a file in the journal that nobody reads does not count")
+    extra = path + "/journal/script_runs"
     open(extra, "w").close()
     again("a new file in the journal")
     os.remove(extra)
     check(not opens(marked=True), "a file gone from the journal: a child read it again")
     time.sleep(2.5)
     check(opens() and opens(marked=True), "remembered once more")
-    os.symlink(file, path + "/journal/.link")
+    link = path + "/journal/script_log.jsonl"
+    os.symlink(file, link)
     time.sleep(2.5)
     check(opens() and not opens(marked=True), "with a link among the files nothing is remembered")
-    os.remove(path + "/journal/.link")
+    os.remove(link)
     check(opens(marked=True) or (opens() and opens(marked=True)), "without it the note counts again")
     # Another build of the program: same readers here, but nobody can know that.
     other = WORK + "/other-cli"
@@ -236,7 +308,7 @@ def notes():
     # The note of now: each fault below must be the only reason to refuse it.
     good = open(note, "rb").read()
     check(opens(marked=True), "the note counts before it is damaged")
-    for what, bad in (("cut short", good[:-9]), ("empty", b""), ("of another version", good.replace(b".1\n", b".0\n", 1))):
+    for what, bad in (("cut short", good[:-9]), ("empty", b""), ("of another version", good.replace(b".3\n", b".2\n", 1))):
         with open(note, "wb") as f: f.write(bad)
         check(not opens(marked=True), "a note that is %s does not count" % what)
     with open(note, "wb") as f: f.write(good)
@@ -249,6 +321,12 @@ def notes():
     check(not opens(marked=True) and opens(), "without a usable folder every call tries the file, and still works")
     os.remove(kept)
     os.rename(kept + "-real", kept)
+    # Our own changes: the command itself reads back what it wrote, so the next one needs no child.
+    cut = [CLI, "cut", path]
+    check(run(cut)[0] == 0 and run(cut, marked=True)[0] == 0 and run(cut, marked=True)[0] == 0, "a command after a command starts no child")
+    log = path + "/journal/journal.log"
+    with open(log, "ab") as f: f.write(b"{")
+    check(run(cut, marked=True)[0] != 0, "one byte from elsewhere in between, and a child read it again")
 
 
 def bench():
@@ -270,11 +348,13 @@ def bench():
     data = pack(path)
     small = show("small")
 
-    def times(call, n=100, stdin=None, touch=None):
+    def times(call, n=100, stdin=None, touch=None, first=None):
+        """`first` is a command that runs before each measured one, at once and unmeasured."""
         run(call, stdin=stdin)
         out = []
         for _ in range(n):
             if touch: os.utime(touch)
+            if first: assert run(first)[0] == 0
             t = time.perf_counter()
             code, _, err = run(call, stdin=stdin)
             out.append((time.perf_counter() - t) * 1000)
@@ -286,6 +366,9 @@ def bench():
     time.sleep(2.5)
     for name, folder in (("4 inputs", small), ("256 inputs", path)):
         rows = [("status, nothing changed", times([CLI, "status", folder])), ("status, just changed", times([CLI, "status", folder], touch=folder + "/project.json"))]
+        # Each cut changes the manifest and the journal, so the next command finds files that nobody has checked but us.
+        cut, status = [CLI, "cut", folder], [CLI, "status", folder]
+        rows += [("cut right after a cut", times(cut, first=cut)), ("status right after a cut", times(status, first=cut))]
         # The program of before has no checker.
         if run([CLI, "try-input", "project"], stdin=pack(folder))[0] == 0: rows.append(("of that, the checker's child", times([CLI, "try-input", "project"], stdin=pack(folder))))
         for what, (mid, worst) in rows: print("   %-11s %-30s median %6.2f ms, worst %6.2f ms" % (name, what, mid, worst))
@@ -298,6 +381,7 @@ try:
         found = make_samples()
         whole(found)
         crashes(found)
+        hidden()
         notes()
 except Exception as e:
     import traceback

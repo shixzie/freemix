@@ -42,16 +42,19 @@ elif len(sys.argv) == 7 and sys.argv[1] == "capture" and sys.argv[2].encode() in
         block = bytes(255 if i % 4 == 3 else (i * 7 + (i >> 8) * 13) & 255 for i in range(65536))
         pattern, step = memoryview(block * ((size + 1024) // 65536 + 1)), 4
     out.write(b"FMCAMF3\0")
-    n = int(time.monotonic() * 30) + 1
+    n, sent, left_out = int(time.monotonic() * 30) + 1, 0, 0
     while True:
-        # A late camera leaves pictures out, as a real one does.
-        n = max(n, int(time.monotonic() * 30))
+        # A late camera leaves pictures out and counts them, as the real helper does: what it sends is numbered without a hole.
+        newest = max(n, int(time.monotonic() * 30))
+        left_out += newest - n
+        n = newest
         time.sleep(max(0, n / 30 - time.monotonic()))
-        head = struct.pack("<QQqiqiIIIIBB", n, 0, n, 30, 1, 30, w, h, w * 4, size, 1, 2)
+        head = struct.pack("<QQqiqiIIIIBB", sent, left_out, n, 30, 1, 30, w, h, w * 4, size, 1, 2)
         out.write(struct.pack("<I", len(head) + size) + head)
         at = n % 256 * step
         out.write(pattern[at:at + size])
         out.flush()
         n += 1
+        sent += 1
 else:
     sys.exit(2)

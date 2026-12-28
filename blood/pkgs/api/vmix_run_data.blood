@@ -179,7 +179,11 @@ priv fn vmix_next_data(mut job: VmixJob, data: VmixRows) -> Option<VmixRows>
     needs { freemix.server.ProductionHost } fails { ApiError } {
     vmix_data_editor(job)?
     let found = vmix_mapping(job, data.order.mapping)?
-    if data.source != found.row.source || vmix_bound_next(job, found)? != data.order { return .None }
+    if data.source != found.row.source { return .None }
+    // A row that the source just sent is on its way into the title. What the
+    // bound checks compare moves meanwhile, so ask them at the next dwell.
+    if found.row.state == .Pending { return .Some(data.clone()) }
+    if vmix_bound_next(job, found)? != data.order { return .None }
     if found.row.state == .Held { return .Some(data.clone()) }
     let .Some(detail) = found.row.detail else { return .None }
     if found.row.state != .Current || detail.row == data.previous { return .None }

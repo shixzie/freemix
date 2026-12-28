@@ -1,0 +1,102 @@
+namespace freemix.live_video
+
+/// A title of input 3 on overlay 1 whose roll of two pixels a frame passes a
+/// box of 20 pixels, one line of 18.
+priv fn roll_show(once: bool) -> freemix.engine.ShowState fails { freemix.titles.InstantiateError } {
+    let show = test_show()
+    show.frame_rate = freemix.types.FPS_60
+    show.inputs[2].source = .Title
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Credits", 320, 20, freemix.titles.COLOR_TRANSPARENT)
+    let field = freemix.titles.FieldId.new(1)
+    template.fields.push(freemix.titles.FieldDefinition.new(field, "Credits", freemix.titles.FieldValue.Text("HHHH")))
+    template.elements.push(freemix.titles.Element.new_ticker(freemix.titles.ElementId.new(1), "Credits",
+        freemix.titles.Bounds.new(0, 0, 320, 20), freemix.titles.TickerSpec {
+            field, direction: if once { .UpOnce } else { .Up }, pixels_per_second: 120, gap_px: 4, starts_at_ms: 0,
+        }, freemix.titles.TextStyle.new("Sans", 14, freemix.titles.COLOR_WHITE)))
+    let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(1))?
+    runtime.take_air()
+    show.titles.push(freemix.engine.ShowTitle { input: freemix.switcher.input(3), runtime, template_id: 1, on_air_channel: .Some(1) })
+    show.switcher.overlays[0].take(freemix.switcher.input(3))
+    move show
+}
+
+/// One frame of the show, drawn as its title. Returns whether it has ink.
+priv fn roll_frame(mut show: freemix.engine.ShowState, mut cache: Cache) -> bool fails { VideoError } {
+    let engine = freemix.engine.EngineRuntime.new()
+    let frame = show.current_frame + 1
+    let _ = freemix.engine.tick_show(mut show, mut engine, frame, 0)
+    let picture = live_title_picture(mut cache, owned_canvas(320, 20), show, 0, show.titles[0].runtime.playback)?
+    picture.data.any({ b => b != 0 })
+}
+
+priv fn roll_named(cache: Cache, show: freemix.engine.ShowState) -> bool {
+    let ended = cache.ended_rolls(show)
+    assert ended.is_empty() || ended == [freemix.switcher.input(3)]
+    !ended.is_empty()
+}
+
+test "roll end: the input is named from the frame on which the roll is over, and the empty picture is drawn once" {
+    let show = roll_show(true)?
+    let cache = Cache.new()
+    // The first frame shows the start. 20 + 18 pixels at two a frame: over on
+    // the nineteenth after it.
+    for n in 0..60u64 {
+        let inked = roll_frame(mut show, mut cache)?
+        assert inked == (n > 0 && n < 17)
+        assert roll_named(cache, show) == (n >= 19)
+    }
+    assert cache.titles.renders == 20 && cache.titles.hits == 40
+    // Another take runs it again.
+    show.titles[0].runtime.take_air()
+    let _ = roll_frame(mut show, mut cache)?
+    assert !roll_named(cache, show) && cache.rolls.is_empty()
+    for n in 1..30u64 {
+        let _ = roll_frame(mut show, mut cache)?
+        assert roll_named(cache, show) == (n >= 19)
+    }
+}
+
+test "roll end: only a title on Program is named, however it got there" {
+    let show = roll_show(true)?
+    let cache = Cache.new()
+    for _ in 0..30 { let _ = roll_frame(mut show, mut cache)? }
+    assert roll_named(cache, show)
+    // Off the overlay it is not named, and in Preview it stands at its start.
+    show.switcher.overlays[0].source = .None
+    show.switcher.overlays[0].active = false
+    assert !roll_named(cache, show)
+    show.switcher.mixes[0].preview = .Some(.Input(freemix.switcher.input(3)))
+    for _ in 0..200 {
+        assert !roll_frame(mut show, mut cache)?
+        assert !roll_named(cache, show)
+    }
+    // On the bus it is named although nobody ever took it as a title.
+    show.titles[0].runtime.idle()
+    show.switcher.mixes[0].preview = .Some(.Input(freemix.switcher.input(1)))
+    show.switcher.mixes[0].program = .Input(freemix.switcher.input(3))
+    for n in 0..40u64 {
+        assert roll_frame(mut show, mut cache)? == (n > 0 && n < 17)
+        assert show.titles[0].runtime.playback.state == .Idle && roll_named(cache, show) == (n >= 19)
+    }
+}
+
+test "roll end: a roll that starts again on the bus is drawn although its title's own time goes on" {
+    let show = roll_show(true)?
+    let cache = Cache.new()
+    for _ in 0..30 { let _ = roll_frame(mut show, mut cache)? }
+    show.switcher.overlays[0].active = false
+    let _ = roll_frame(mut show, mut cache)?
+    let before = show.titles[0].runtime.playback.scene_time_ms
+    show.switcher.mixes[0].program = .Input(freemix.switcher.input(3))
+    for n in 0..30u64 { assert roll_frame(mut show, mut cache)? == (n > 0 && n < 17) }
+    assert show.titles[0].runtime.playback.scene_time_ms > before && roll_named(cache, show)
+}
+
+test "roll end: a repeating roll is never named" {
+    let show = roll_show(false)?
+    let cache = Cache.new()
+    for _ in 0..200 {
+        let _ = roll_frame(mut show, mut cache)?
+        assert !roll_named(cache, show)
+    }
+}

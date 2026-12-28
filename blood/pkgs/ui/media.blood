@@ -298,7 +298,8 @@ pub fn reel_new_from_event(
         total_frames: .None,
         error: .None,
     }
-    Option.Some((status, freemix.protocol.ReelOperation.Set { spec }))
+    // The ID is a guess when the list is not whole or not new, so the edit must not replace a reel.
+    Option.Some((status, freemix.protocol.ReelOperation.Edit { edit: freemix.protocol.ReelEdit { reel: id, base: .New, name: spec.name.clone(), clips: spec.clips.clone() } }))
 }
 
 pub fn reel_add_event_clip(

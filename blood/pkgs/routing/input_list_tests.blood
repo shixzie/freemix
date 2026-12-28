@@ -27,3 +27,12 @@ test "batch import: a wrong row is named and never quoted" {
     let twins = parse_input_list("id,name,source\n5,A,bars\n5,B,bars")?
     assert (try place_input_list(twins, [], [])).is_err()
 }
+
+test "batch import: when the highest input number is used, only rows with an id of their own are placed" {
+    let rows = parse_input_list("id,name,source\n5,A,bars\n,B,bars")?
+    assert (try place_input_list(rows, [], [], std.u64.MAX)) is .Err(e) && e.message.starts_with("row 2: no input number is free")
+    let .Batch { items } = place_input_list(rows, [], [], std.u64.MAX - 1)? else { assert false; return }
+    assert items[0].input.value == 5 && items[1].input.value == std.u64.MAX
+    let own = parse_input_list("id,name,source\n5,A,bars")?
+    assert place_input_list(own, [], [], std.u64.MAX)? is .Batch { .. }
+}

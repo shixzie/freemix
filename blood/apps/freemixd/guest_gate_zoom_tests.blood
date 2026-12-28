@@ -1,0 +1,60 @@
+namespace freemixd_main
+
+// The gate before the social desk's Zoom door: a long signed message gets in,
+// and nothing else that is long. `zlt_*`, `social_*` and `ggp_*` come from the
+// tests beside this file.
+
+test "guest gate: a long signed Zoom message reaches the social desk, and no other long request there does" {
+    let sessions = freemix.gateway.session_table()
+    defer freemix.gateway.end_sessions(move sessions)
+    let source = "{\"id\":\"hook\",\"zoom\":{},\"secret_env\":\"FREEMIXD_SOCIAL_ZOOM\"}"
+    let launch: SocialLaunch = provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("FREEMIXD_SOCIAL_ZOOM", ZLT_SECRET)
+        plan_social(std.bytes.of_str(social_text(source, SOCIAL_TITLE)).view_of(), feed_logins(), [])?
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialDesk.Live(launch), DataFeeds.Off, SocialInnerApp, freemix.guest.MediaLinks.Off,
+        freemix.api.TokenAuthenticator.DenyAll, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let (now_ms, wall_ms) = zoom_clock()
+        SocialDesk.open(wall_ms, now_ms)
+        provide { SocialRoutes(true) } { provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443, sessions, push_doors()) } {
+            let server = http.TestServer.new()?
+            let path = "/v1/social/zoom/hook"
+            let stamp = "${wall_ms / 1_000}"
+            // White space after the object makes it long.
+            let body = "${zlt_body("m1", "everyone", "a long one")}${std.text.repeat(" ", 6_000)}"
+            let sign = zlt_sign(stamp, body)
+            let signed = http.TestReq.post(path).header("Host", "localhost").header("x-zm-request-timestamp", stamp).header("x-zm-signature", sign)
+                .header("Content-Type", "application/json").body_text(body)
+            let taken = server.call(signed.clone().expect_continue())
+            assert taken.status == 200 && taken.saw_continue
+            assert SocialDesk.view(social_caller(.Operator), 0, now_ms)?.waiting == 1
+
+            let zeros = "v0=${std.text.repeat("0", 64)}"
+            assert ggp_refused(server.call(ggp_push(path, [], 60_000)), 401)
+            assert ggp_refused(server.call(ggp_push(path, [("x-zm-request-timestamp", stamp.clone()), ("x-zm-signature", "v0=")], 60_000)), 401)
+            // Another door's signature is none here.
+            assert ggp_refused(server.call(ggp_push(path, [("X-FreeMix-Timestamp", "${wall_ms}"), ("X-FreeMix-Signature", std.text.repeat("0", 64))], 60_000)), 401)
+            assert ggp_refused(server.call(ggp_push(path, [("x-zm-request-timestamp", "${wall_ms / 1_000 - 3_600}"), ("x-zm-signature", zeros.clone())], 60_000)), 409)
+            assert ggp_refused(server.call(signed.clone().header("Origin", "https://evil.example").expect_continue()), 403)
+            let forged = server.call(ggp_push(path, [("x-zm-request-timestamp", stamp.clone()), ("x-zm-signature", zeros.clone())], 60_000))
+            assert forged.saw_continue && forged.status == 401
+            // Data feeds are off, so their door takes nothing long, however it is signed.
+            assert ggp_refused(server.call(ggp_push("/v1/data/hook", [("x-zm-request-timestamp", stamp.clone()), ("x-zm-signature", zeros.clone())])), 401)
+            assert SocialDesk.view(social_caller(.Operator), 0, now_ms)?.waiting == 1
+        } }
+    }
+}
+
+test "guest gate: without a social desk its Zoom door takes nothing long" {
+    let sessions = freemix.gateway.session_table()
+    defer freemix.gateway.end_sessions(move sessions)
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, SocialDesk.Off, DataFeeds.Off, SocialInnerApp, freemix.guest.MediaLinks.Off,
+        freemix.api.TokenAuthenticator.DenyAll, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared } {
+        provide { SocialRoutes(true) } { provide { http.Exchange.FromApp, GuestGate(true, gg_hosts(), 8443, sessions, push_doors()) } {
+            let server = http.TestServer.new()?
+            let answer = server.call(ggp_push("/v1/social/zoom/hook", [("x-zm-request-timestamp", "0"), ("x-zm-signature", "v0=${std.text.repeat("0", 64)}")], 60_000))
+            assert ggp_refused(answer, 401)
+        } }
+    }
+}

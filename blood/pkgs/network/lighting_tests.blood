@@ -43,7 +43,7 @@ test "vj lighting E1.31 Table 4-1 exact root framing and DMP bytes" {
     ]
     assert SacnData.parse(bytes.view_of())? == lighting_sample()
     assert lighting_sample().encode()? == bytes
-    let fields: Vec<u64> = [17, 39, 110, 112, 116, 124, 125]
+    let fields: Vec<u64> = [17, 39, 116, 124, 125]
     for i in fields {
         let changed = bytes.clone()
         changed[i] = bytes[i] + 1

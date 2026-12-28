@@ -158,6 +158,11 @@ pub fn Replica.track_command(
             replica.optimistic_preview = Option.Some(input)
             replica.optimistic_command_id = Option.Some(command_id.clone())
         }
+        // The source goes past Preview to Program, and an older choice for Preview is over.
+        .TakeInput { .. } => {
+            replica.optimistic_preview = Option.None
+            replica.optimistic_command_id = Option.None
+        }
         _ => (),
     }
 }
@@ -533,6 +538,10 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
                 fail ClientError.InvalidEvent { reason: "invalid fade to black settings" }
             }
         }
+        .ProjectGuidesChanged { guides } => {
+            if (try guides.validate()).is_err() { fail ClientError.InvalidEvent { reason: "invalid project guides" } }
+            snapshot.project_guides = guides.clone()
+        }
         .SecondaryMixChanged { number, config, states } => {
             let .Ok(next) = (try freemix.protocol.edited_secondary_mixes(snapshot.secondary_mixes, number, config)) else {
                 fail ClientError.InvalidEvent { reason: "invalid secondary mix edit" }
@@ -545,7 +554,7 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
             }
         }
         .SecondaryMixLive { states } | .StingerSlotsChanged { states, .. } => {
-            if payload is .StingerSlotsChanged { stingers, .. } { snapshot.stingers = stingers.clone() }
+            if payload is .StingerSlotsChanged { stingers, .. } { snapshot.stingers = freemix.protocol.stingers_after_edit(stingers, snapshot.stingers) }
             snapshot.secondary_mix_states = states.clone()
             if (try snapshot.validate_banks()).is_err() {
                 fail ClientError.InvalidEvent { reason: "invalid live bank graph" }
@@ -612,7 +621,7 @@ priv fn is_projection(kind: str) -> bool {
         | "display_output_changed" | "logical_output_changed" | "replay_changed" | "reel_changed" | "reel_removed"
         | "secondary_mix_changed" | "secondary_mix_live" | "stinger_slots_changed" | "playlist_changed"
         | "paged_changed" | "media_changed" | "script_changed" | "script_removed" | "script_run_changed" | "edit_lock_changed"
-        | "fade_to_black_settings_changed" => true,
+        | "fade_to_black_settings_changed" | "project_guides_changed" => true,
         _ => false,
     }
 }

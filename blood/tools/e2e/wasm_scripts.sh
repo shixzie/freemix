@@ -1,5 +1,5 @@
 #!/bin/sh
-# Compiles the C scripts in tools/e2e/wasm with the clang named in wasm_tools.sh, which it installs, and compares
+# Compiles the C scripts in tools/e2e/wasm with the clang named in wasm_tools.sh and compares
 # each module with the one beside its source and with the one that the "wasm scripts:" tests of pkgs/control run.
 # every.c calls each function of freemix_v1.h; the test of pkgs/script that holds it finds what the header lacks.
 # It fails if a module differs or a reference is missing. After a change of a source it prints the new module.

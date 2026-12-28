@@ -101,7 +101,7 @@ priv struct ReelRig { live: MediaState, show: freemix.engine.ShowState, project:
 
 priv fn reel_input(n: u64) -> freemix.types.InputId { aid(101 + n) }
 
-/// `count` movies in as many slots, admitted by the roster like any other, cut at 20 + slot.
+/// `count` movies, the first eight in as many slots, admitted by the roster like any other, cut at 20 + slot.
 priv fn reel_rig(count: u64) -> ReelRig needs { InputQueue, TimedImageQueue, freemix.live_source.Sources, freemix.process.Processes,
     freemix.live_source.ScreenFeeds, std.sys.Fs, std.test.Asserts } fails { BootError, MediaError, std.sys.IoError, freemix.codec.ProbeError, freemix.engine.EngineLoadError } {
     let p = default_demo_project()?
@@ -143,7 +143,7 @@ priv fn reel_rig(count: u64) -> ReelRig needs { InputQueue, TimedImageQueue, fre
         assert InputQueue.finish(InputResult { ticket: job.ticket, result: .Ok(.Movie { binding, info: info.clone() }) })
     }
     assert live.feeds.len() == count
-    for n in 0..count {
+    for n in 0..std.num.min(count, 8u64) {
         show.switcher.stingers[n].descriptor = .Some(freemix.switcher.StingerDescriptor { media_input: reel_input(n)
             cut_point_frames: 20 + n.to_u32(), audio_policy: .StingerOnly, preload: true, missing_media_fallback: .KeepProgram })
     }

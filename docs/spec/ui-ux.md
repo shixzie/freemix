@@ -157,6 +157,9 @@ settings.
 4. Assign return video and audio bus; mix-minus is default.
 5. Admit guest; their input retains identity across reconnect.
 6. Use private talkback/chat; remove or expire invitation after show.
+7. Removing or muting a guest silences them in the same tick. With a delay of
+   N ms on a bus, the guest is heard for N ms more
+   ([guest isolation](security-reliability.md#4-guest-and-browser-isolation)).
 
 ### 4.7 Replay
 

@@ -445,7 +445,8 @@ pub fn relink_media(path: str, from: str, source: RelinkSource, max_bytes: u64, 
         if state != .Present { fail WorkflowFailure { fault: if state == .Linked { .Linked } else { .NotFound } } }
         StagedImports.empty()
     }
-    let revision = commit_staged_edit(held, recovered, key, "project-relink", move delta, move batch)?
+    let files: u64 = if source is .File { .. } { 1 } else { 0 }
+    let revision = commit_staged_edit(held, recovered, key, "project-relink", files, move delta, move batch)?
     RelinkedProject { root: held.root.clone(), uri, replaced, revision }
 }
 
@@ -457,13 +458,20 @@ priv fn held_intact(held: HeldBundle) -> bool needs { std.sys.Fs } {
     named.kind == .File && open.file_id().is_some() && open.file_id() == named.file_id()
 }
 
-/// One publication rule for every offline edit that stages assets. A copy
-/// may have taken minutes. Check even a same-revision manifest replacement
+/// Whether the batch is all of the `files` that its edit copies, and each is as it was staged. An empty batch alone never
+/// counts as intact: it may be one that nobody filled. Here it is right for an edit that copies nothing, and only there.
+priv fn batch_whole(batch: StagedImports, files: u64) -> bool needs { std.sys.Fs } {
+    let found = batch.witness()
+    found.items.len() == files && (files == 0 || batch.intact())
+}
+
+/// One publication rule for every offline edit. It copies `files` files into the
+/// bundle, or none. A copy may have taken minutes. Check even a same-revision manifest replacement
 /// and a change of the progress that the draft incorporated.
-priv fn commit_staged_edit(held: HeldBundle, head: RecoveredState, key: str, operation: str,
+priv fn commit_staged_edit(held: HeldBundle, head: RecoveredState, key: str, operation: str, files: u64,
     move delta: ProjectDelta, move batch: StagedImports) -> u64 needs { std.sys.Fs } fails { WorkflowFailure } {
     let same = held_intact(held) && (try recover_bundle(held.root, false)) is .Ok(now) && now == head
-    if !same || !batch.intact() {
+    if !same || !batch_whole(batch, files) {
         let clean = StagedImports.discard(move batch)
         fail WorkflowFailure { fault: .Changed, clean }
     }

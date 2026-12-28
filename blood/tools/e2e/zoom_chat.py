@@ -145,11 +145,18 @@ def run():
 
         if show.post("/v1/social/zoom/pushed", said("d1", "for the desk"), DESK)[0] != 200: raise Failed("the desk's door")
         if show.post("/v1/social/zoom/pushed", said("d2", "psst", "guest"), DESK)[0] != 200: raise Failed("the desk's door, private")
+        # More than the gate before the body lets a stranger send.
+        long = json.dumps(said("d4", "a long one for the desk")).encode() + b" " * 6000
+        code, text = show.post("/v1/social/zoom/pushed", long, DESK)
+        if code != 200: raise Failed("a signed message of %d bytes at the desk's door was answered %d %r" % (len(long), code, text))
+        show.row("a long one for the desk")
+        code, _ = show.post("/v1/social/zoom/pushed", long, FEED)
+        if code != 401: raise Failed("a long message with the feed's secret at the desk's door was answered %d" % code)
         if show.post("/v1/social/zoom/pushed", said("d3", "forged"), FEED)[0] != 401: raise Failed("the feed's secret opened the desk's door")
         row = show.row("for the desk")
         if "psst" in json.dumps(show.desk()): raise Failed("a private message is at the desk")
         show.act("approve", row); show.act("feature", show.row("for the desk", "approved")); show.shows(5, ("Zoë Webhook", "for the desk"), "the pushed message on the desk's title")
-        passed("webhook, desk: a signed message waits for a moderator and is featured; a private one is dropped. The slowest answer took %.0f ms of Zoom's 3000" % (1000 * show.slowest))
+        passed("webhook, desk: a signed message waits for a moderator and is featured, one of more than 6,000 bytes waits too; a private one is dropped. The slowest answer took %.0f ms of Zoom's 3000" % (1000 * show.slowest))
         for name in (FEED, DESK):
             for path in (show.log.name, show.bundle + "/project.json"):
                 if name in open(path, errors="replace").read(): raise Failed("a secret is in " + path)

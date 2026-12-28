@@ -188,14 +188,18 @@ priv fn stamp_matches(feed: Feed, desk: Desk, program: bool, stamp: Option<Monit
     let .Some(s) = desk.status else { return false }
     let .Some(frame) = stamp else { return false }
     if feed.buses != monitor_buses(desk, program) { return false }
-    if feed.buses.inspect is .Input(id) { return frame.input == .Some(id) && frame.revision == s.revision }
-    if feed.buses.inspect == .Choose { return false }
-    let expected = if program { feed.buses.program } else { feed.buses.preview }
-    // Newer data updates need not stall the monitors. A tick can swap
-    // the inputs with no new revision, so check the actual tally too.
+    let expected = match feed.buses.inspect {
+        .Input(id) => id,
+        .Choose => return false,
+        .Off => if program { feed.buses.program } else { feed.buses.preview },
+    }
+    // One rule for all three monitors: the picture is of the expected input and
+    // not older than the status. Newer data updates need not stall it. A tick can
+    // swap the inputs with no new revision, so check the actual tally too.
     match frame.input {
         .Some(input) => input == expected && frame.revision >= s.revision,
-        .None => frame.revision == s.revision,
+        // Only a bus picture may come without its input's ID.
+        .None => feed.buses.inspect == .Off && frame.revision == s.revision,
     }
 }
 
@@ -326,7 +330,10 @@ priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: La
     while lanes.replies.try_recv() is .Ok(reply) {
         match move reply {
             .Status(probe) => {
-                if receive_status(mut desk, mut traffic, move probe, now) { dirty = true }
+                if receive_status(mut desk, mut traffic, move probe, now) {
+                    settle_layer(mut desk, canvas, now)
+                    dirty = true
+                }
             },
             .Done(outcome) => {
                 conclude(mut desk, outcome)
@@ -343,8 +350,8 @@ priv fn receive(mut desk: Desk, mut traffic: Traffic, canvas: Surface, lanes: La
                 if publish_monitor(mut desk, mut traffic, canvas, program, move png, now) { dirty = true }
                 if kept && adopt(mut desk, mut traffic, canvas, reference, program, move study) { dirty = true }
             },
-            .Guides(stamp, png) => {
-                accept_layer(mut desk, canvas, stamp, move png, now)
+            .Guides { stamp, guides, png } => {
+                accept_layer(mut desk, canvas, stamp, move png, now, guides)
                 dirty = true
             },
             .Audio(levels) => {

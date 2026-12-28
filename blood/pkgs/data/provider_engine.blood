@@ -520,6 +520,7 @@ priv fn provider_status_code(status: TitleFieldStatus) -> str {
         .Transform(_) => "transform"
         .Coercion(_) => "coercion"
         .Rule(error) => error.code()
+        .Replaced(error) => error.replaced_code()
         plain => plain.message()
     }
 }
@@ -880,7 +881,7 @@ pub fn DataProvider.summary(p: DataProvider, now_ms: u64) -> ProviderSummary {
         let state = match link.held {
             .Some(reason) => reason.clone()
             .None => if link.pending is .Some(_) { "pending" }
-                else if !link.spec.allow_partial && (link.problems.any { p => !p.status.starts_with("picture_") }) { "blocked" }
+                else if !link.spec.allow_partial && (link.problems.any { p => !p.status.starts_with("picture_") && !p.status.starts_with("fallback_") }) { "blocked" }
                 else if !link.spec.live || link.spec.selection is .Unselected || link.applied.len() == 0 { "idle" }
                 else { "current" }
         }

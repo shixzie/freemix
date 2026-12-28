@@ -142,7 +142,7 @@ priv fn tb_run_text(data: TbData, row: freemix.protocol.TriggerEditRow) -> freem
     let name = tb_shortcut_name(data, row.rule.shortcut)
     let state = tb_state_text(row.state)
     let out = tb_text("${state.en}   ·   ${name.en}", "${state.es}   ·   ${name.es}")
-    if row.issue.is_some() && !(row.state is .Disabled) { tb_text("${out.en}   ·   CANNOT BE ARMED", "${out.es}   ·   NO SE PUEDE ARMAR") } else { out }
+    if row.issue.is_some() && !(row.state is .Disabled) { tb_text("${out.en}   ·   CANNOT BE ARMED", "${out.es}   ·   NO SE PUEDE ARMAR") } else { tb_skips_text(data, row, out) }
 }
 
 /// Whether the row needs a look. Red on screen, and said in words too.

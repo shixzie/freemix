@@ -1,0 +1,49 @@
+namespace freemix_studio_main
+
+test "reel sound: the console chooses the sound of a reel and of one clip" {
+    assert parse_deck_line("reel sound 3 angle") == .Some(.Sound { reel: 3, sound: .Angle }) && parse_deck_line("reel sound 3 off") == .Some(.Sound { reel: 3, sound: .Off })
+    assert parse_deck_line("reel sound 3 7") == .Some(.Sound { reel: 3, sound: .Input { input: input_wire(7) } })
+    let .Some(.SaveReel { clips, .. }) = parse_deck_line("reel create 1:2,sound=off 3:1,sound=on 3:1 name=Best") else { assert false; return }
+    assert clips[0].sound == .Some(false) && clips[1].sound == .Some(true) && clips[2].sound.is_none()
+    for bad in ["reel sound 3", "reel sound 0 off", "reel sound 3 loud", "reel sound 3 off off", "reel create 1:2,sound=2 name=A"] {
+        assert parse_deck_line(bad) is .Some(.Usage(_))
+    }
+}
+
+test "reel sound: the highlights page silences one clip and says so, and taking it back is no change" {
+    let data = hbt_data(.Graphics, hbt_spec())
+    let s = hbt_state(data)
+    assert hb_title(s, HB_SOUND).en == "Clip sound off" && hb_enabled(s, data, HB_SOUND)
+    let _ = hbt_press(mut s, data, HB_SOUND)
+    assert hbt_clips(s)[0].sound == .Some(false) && hbt_clips(s)[1].sound.is_none() && highlights_unsaved(s)
+    assert hb_title(s, HB_SOUND).en == "Clip sound on" && hb_title(s, HB_SOUND).es == "Activar audio"
+    let _ = hbt_press(mut s, data, HB_SOUND)
+    assert !highlights_unsaved(s) && hbt_clips(s) == hbt_spec().clips
+}
+
+test "reel sound: a save turns a silent clip on again only by saying so" {
+    let silent = hbt_spec()
+    silent.sound = .Some(.Off)
+    silent.clips[1].sound = .Some(false)
+    let on = silent.clone()
+    on.clips[1].sound = .None
+    let .Edit { edit } = hb_reel_edit(silent, on) else { assert false; return }
+    assert edit.clips[0].sound == .Some(true) && edit.clips[1].sound == .Some(true) && edit.base == .Read { fingerprint: silent.fingerprint() }
+    // Where nothing was silent, nothing needs to be said.
+    let .Edit { edit: plain } = hb_reel_edit(hbt_spec(), hbt_spec()) else { assert false; return }
+    assert plain.clips == hbt_spec().clips
+}
+
+test "reel sound: the header of the highlights page says whose sound the whole reel has" {
+    for (sound, en, es) in [
+        (Option<freemix.protocol.ReelSound>.Some(.Input { input: input_wire(7) }), "Sound of input 7", "Audio de la entrada 7"), (.Some(.Off), "Reel sound off", "Resumen sin audio")
+    ] {
+        let spec = hbt_spec()
+        spec.sound = sound
+        let data = hbt_data(.Graphics, spec)
+        let head = hb_header(hbt_state(data), data)
+        assert head.en.contains(en) && head.es.contains(es) && head.en.contains("Saved")
+    }
+    let data = hbt_data(.Graphics, hbt_spec())
+    assert !hb_header(hbt_state(data), data).en.contains("ound")
+}

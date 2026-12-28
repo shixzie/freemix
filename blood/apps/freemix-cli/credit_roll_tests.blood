@@ -1,0 +1,29 @@
+namespace freemix_cli_main
+
+test "agent definition: a credit roll is read as one word and can be sent back" {
+    for (once, word) in [(false, "repeat"), (true, "once")] {
+        let row = adt_element(1, .Ticker { field: 2, right: false, speed: 90, gap: 4, at_ms: 0, roll: .Some(freemix.protocol.WireDesignRoll { once }) })
+        let page = adt_json(adt_read("designs.elements", "{'title':'3','at':'7'}", adt_design(.Elements { offset: 0, rows: [row.clone()] })))
+        let text = page.get("rows")?.at(0)?.encode()
+        assert text.contains("\"roll\":\"${word}\"")
+        let .Some(.TitleDesign { operation: .Edit { edits, .. } }) = adt_change("designs.putElement", "{'title':'3','definition':${text}}") else {
+            assert false
+            return
+        }
+        assert edits.len() == 1 && edits[0] == (.PutElement { element: row.clone() })
+        for wrong in [text.replace("\"${word}\"", "\"twice\""), text.replace("\"right\":false", "\"right\":true")] {
+            assert wrong != text && adt_refusal("designs.putElement", "{'title':'3','definition':${wrong}}") == "invalid_argument"
+        }
+    }
+}
+
+test "agent titles: a text over the limit is refused with the limit in the sentence" {
+    let long = ""
+    for _ in 0..4_096 { long.push("a") }
+    assert gxt_refusal("titles.setFields", "{'title':'3','titleRevision':'1','fields':[{'field':'1','text':'${long}'}]}").is_empty()
+    let .Err(why) = (try agent_graphics_plan("titles.setFields", gxt_args("{'title':'3','titleRevision':'1','fields':[{'field':'1','text':'${long}a'}]}"), "r1")) else {
+        assert false
+        return
+    }
+    assert why.code == "invalid_argument" && why.message.contains("at most 4096 characters")
+}

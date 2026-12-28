@@ -273,6 +273,7 @@ struct FrameNotes {
     drawings: Vec<TitleDrawingWarning>
     /// Drawings read by this frame and those before it.
     art: DrawingCache
+    rolls: RollNotes = RollNotes {}
 }
 
 const MAX_TITLE_DIAGNOSTICS: u64 = 1_024

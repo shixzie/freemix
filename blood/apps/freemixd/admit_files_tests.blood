@@ -1,0 +1,23 @@
+namespace freemixd_main
+
+test "admission: its file is no other file of the launch, the visual plug-in grants included" {
+    let base = opt_strings(["serve", "a.freemix", "--port", "8123", "--native-media", "--control-listen", "127.0.0.1:9123"])
+    let options = opt_serve(base)?
+    options.keys.admin = .Some(freemix.auth.TokenDigest.from_token("admin-0123456789-0123456789-abcdef"))
+    check_admission_launch(at_launch(), options)?
+    let same: Option<str> = .Some(AT_FILE.clone())
+    for n in 0..5u64 {
+        let clash = options.clone()
+        match n {
+            0 => clash.visual_file = same.clone(),
+            1 => clash.plugins.file = same.clone(),
+            2 => clash.publishers.file = same.clone(),
+            3 => clash.alert_file = same.clone(),
+            _ => clash.data_feeds = same.clone(),
+        }
+        let refusal = try check_admission_launch(at_launch(), clash)
+        assert refusal is .Err(e) && e.message.contains("separate file") && !e.message.contains("/etc")
+    }
+    options.visual_file = .Some("/etc/fm/visuals.json")
+    check_admission_launch(at_launch(), options)?
+}

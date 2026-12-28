@@ -2,7 +2,7 @@
 # Why FreeMix refuses SRT rendezvous, and the change FFmpeg needs. libsrt.c binds the peer's address
 # as if it were its own (7.1, 8.0 and master of 2026-12). This builds FFmpeg 7.1.1 twice, as released
 # and with the change below, and connects each to srt-live-transmit in both directions.
-# FreeMix does not depend on it. Linux x86-64, as root for apt.
+# FreeMix does not depend on it. Linux x86-64.
 set -eu
 W="${FM_WORK:?set FM_WORK to an empty scratch directory}"
 PIDS=""
@@ -10,12 +10,9 @@ stop() { for p in $PIDS; do kill -9 "$p" 2>/dev/null || true; done; PIDS=""; }
 trap stop EXIT
 trap 'exit 130' INT TERM
 fail() { echo "FAIL $1"; exit 1; }
+. tools/e2e/present.sh
 need=ffmpeg; command -v $need >/dev/null || fail "this script needs $need"
-n=0
-until { apt-get update -qq && apt-get install -y -qq srt-tools libsrt-openssl-dev gcc make pkg-config xz-utils; } >"$W/apt.log" 2>&1; do
-    n=$((n + 1)); [ "$n" -lt 10 ] || fail "apt: $(tail -n 2 "$W/apt.log")"
-    sleep 6
-done
+want_packages srt-tools libsrt-openssl-dev gcc make pkg-config xz-utils
 curl -sSfL -m 300 -o "$W/ffmpeg.txz" https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz || fail "download of FFmpeg"
 echo "733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1  $W/ffmpeg.txz" | sha256sum -c - >/dev/null 2>&1 || fail "checksum of FFmpeg"
 mkdir "$W/src"; tar -xJf "$W/ffmpeg.txz" -C "$W/src" --strip-components=1

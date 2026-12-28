@@ -109,6 +109,16 @@ priv fn guest_desk_health(name: str, device: freemix.protocol.GuestDevice) -> st
     "${name} ${state}"
 }
 
+/// How much of the guest's return is gone from their microphone. In capitals when they need headphones.
+priv fn guest_desk_echo(tenths: u32) -> str {
+    let db = "${tenths / 10}.${tenths % 10} dB"
+    match freemix.types.echo_grade_db10(tenths) {
+        .Little => "Echo removed ${db}",
+        .Audible => "Some echo, removed ${db}",
+        .Strong => "ECHO, NEEDS HEADPHONES, removed ${db}",
+    }
+}
+
 /// What the guest's browser reported, and what the server measured.
 priv fn guest_desk_stats(p: freemix.protocol.GuestPerson) -> (str, str) {
     let parts: Vec<str> = []
@@ -120,6 +130,7 @@ priv fn guest_desk_stats(p: freemix.protocol.GuestPerson) -> (str, str) {
     if r.round_trip_ms is .Some(ms) { parts.push("Round trip ${ms} ms") }
     if r.jitter_ms is .Some(ms) { parts.push("Jitter ${ms} ms") }
     if r.loss_permille is .Some(n) { parts.push("Loss ${n / 10}.${n % 10}%") }
+    if r.echo_loss_db10 is .Some(n) { parts.push(guest_desk_echo(n)) }
     if r.send_kbps is .Some(n) { parts.push("Sends ${n} kbit/s") }
     if (p.report_age_ms ?? 0) >= 10_000 { parts.push("REPORT ${(p.report_age_ms ?? 0) / 1_000} s OLD") }
     (std.text.join(devices, "   ·   "), std.text.join(parts, "   ·   "))

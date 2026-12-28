@@ -1,0 +1,44 @@
+namespace freemix_studio_main
+
+test "keyframe library: a busy or full file keeps the saved presets and the next attempt works at once" {
+    let m = kfl_motion(false)?
+    let book = kf_empty_library()
+    book.entries.push(m.clone())
+    let form = KeyframesForm { stored: .Some(kf_motion_id(m)), name: m.name.clone() }
+    for problem in [KfStoreError.Locked, .Full] {
+        let port = mpt_keys()
+        keyframes_press(mut port.state, KeyframesForm {}, KF_LIBRARY)
+        kf_library_answer(mut port, .Ok(book.clone()))
+        keyframes_press(mut port.state, KeyframesForm {}, KF_TRACK)
+        let version = port.state.library.version
+        port.state.library.pending = .Some(.Add(m.clone()))
+        kf_library_answer(mut port, .Err(problem))
+        assert port.state.library.book == book && port.state.library.problem.is_none()
+        // The menu is not rebuilt, so the chosen preset stays chosen.
+        assert port.state.library.version == version && port.state.library.pending.is_none()
+        assert port.state.edit.note == kf_store_problem(problem) && port.tally.refused == 1
+        assert keyframes_enabled(port.state, KF_STORE) && keyframes_enabled(port.state, KF_ERASE)
+        keyframes_press(mut port.state, form, KF_ERASE)
+        assert port.state.library.pending == .Some(.Remove(m.clone())) && port.state.edit.note.is_empty()
+        kf_library_answer(mut port, .Ok(kf_empty_library()))
+        assert port.state.library.book.entries.is_empty() && port.tally.refused == 1
+    }
+}
+
+test "keyframe library: a file that cannot be read still closes the library" {
+    let m = kfl_motion(false)?
+    for problem in [KfStoreError.Invalid, .Read, .Write, .NoPath] {
+        let port = mpt_keys()
+        port.state.library.book.entries.push(m.clone())
+        port.state.library.shown = true
+        port.state.library.pending = .Some(.Remove(m.clone()))
+        kf_library_answer(mut port, .Err(problem))
+        assert port.state.library.problem == .Some(problem) && port.state.library.book.entries.is_empty()
+        assert !keyframes_enabled(port.state, KF_ERASE)
+    }
+    // A reading that finds too many presets has no list to show.
+    let port = mpt_keys()
+    keyframes_press(mut port.state, KeyframesForm {}, KF_LIBRARY)
+    kf_library_answer(mut port, .Err(.Full))
+    assert port.state.library.problem == .Some(.Full) && port.tally.refused == 0
+}

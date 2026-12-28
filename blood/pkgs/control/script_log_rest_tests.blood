@@ -1,0 +1,72 @@
+namespace freemix.control
+
+// Two ends that the log of a script told late or not at all (RC-010): a run that the show ends as a slow save lands, and
+// a run of a text that comes back held.
+
+test "script log: a run that the show ends as its save lands is told as failed on that frame, once, and never as done" {
+    for source in ["wait 2\nwait 5\n", "wait 2\n"] {
+        for command in [false, true] {
+            provide { SoundDisk } {
+                let core = ControlCore.from_project(jf_config(), pc_new_project()?)?
+                let _ = save_control_project(mut core)?
+                sp_start(mut core, 1, source)?
+                let _ = sp_tick(mut core, 1)
+                let before = sw_log(mut core, 1)?
+                provide { freemix.persistence.ProjectPersistence.Behind } {
+                    let disk = freemix.persistence.JournalWriter.new()
+                    freemix.persistence.JournalLane.begin()
+                    let _ = sp_tick(mut core, 3)
+                    assert core.append_under_way() && core.script_grants.rows.len() == 1
+                    // What the show does to the row when it refuses a part as it lands.
+                    let refused = freemix.engine.ScriptPart { run: core.script_grants.rows[0].run, script: 1, frame: 3, actions: [],
+                        next: .Fault { detail: "script_failed:refused:1:1" } }
+                    core.engine.runtime_update { mut s => freemix.engine.settle_script_run(mut s, refused) }
+                    jf_disk(mut disk, 1)
+                    if command {
+                        // Accepted before the frame on which the script's part is settled. It tells the failure first.
+                        core.land_journal(0)
+                        assert jf_send(mut core, "other", .RenameInput { input: pc_id(1), name: "Other" }) is .Err(.Pending)
+                        jf_disk(mut disk, 1)
+                    }
+                    let _ = sp_tick(mut core, 4)
+                    let log = sw_log(mut core, 1)?
+                    assert log.len() == before.len() + 1 && log[log.len() - 1] == "failed script_failed:refused:1:1"
+                    assert core.script_grants.rows.is_empty() && core.script_step.is_none()
+                    assert script_playout_status(core.show(), 1, 4) is .Faulted { failure: .Refused, .. }
+                    let _ = sp_tick(mut core, 5)
+                    assert sw_log(mut core, 1)? == log
+                    freemix.persistence.JournalLane.close()
+                }
+            }
+        }
+    }
+}
+
+test "script log: a run of a text that comes back held says so, also after a failure that was never saved" {
+    for fails_first in [false, true] {
+        provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let core = sw_core()?
+            sp_start(mut core, 1, "wait 2\npreview 99\n")?
+            // Script 2 is over before the daemon ends.
+            sp_start(mut core, 2, "cut 3\n")?
+            let _ = sp_tick(mut core, 1)
+            let runs: Vec<u8> = []
+            let log: Vec<str> = []
+            if fails_first {
+                provide { NoReturnWrites } { let _ = sp_tick(mut core, 3) }
+            }
+            sw_flush(mut core, mut runs, mut log)
+            let told = sw_log(mut core, 1)?
+            assert se_count(told, "failed") == if fails_first { 1u64 } else { 0u64 }
+            let back = recover_control_core(sw_config(), SW_ROOT)?
+            back.open_script_files(runs, log)
+            assert back.script_held.rows.len() == 1 && back.script_held.rows[0].module.is_none()
+            let said = sw_log(mut back, 1)?
+            assert said.len() == told.len() + 1 && said[said.len() - 1] == "held the daemon ended"
+            // The line belongs to the run that was started, not to a new one.
+            let request = freemix.protocol.ScriptDeskRequest { request_id: "log", script: .Some(1), log: .Some(0) }
+            assert sw_ask(mut back, .Operator, request)? is .Some(.Log { log }) && log.lines[log.lines.len() - 1].run == log.lines[0].run
+            assert se_count(sw_log(mut back, 2)?, "done") == 1 && se_count(sw_log(mut back, 2)?, "held") == 0
+        }
+    }
+}

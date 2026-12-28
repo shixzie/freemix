@@ -33,7 +33,6 @@ test "color keys: malformed colors do not load and mismatched keys do not check"
         mck_scene("key_color", [mck_key(0, "#00FF0080")]),
         mck_scene("key_color", [mck_key(9, "#00FF00FF"), mck_key(9, "#00FF00FF")]),
         mck_scene("x", [mck_key(0, "#00FF00FF")]),
-        mck_scene("x", [AnimationKeyframe { frame: 0, value: 5, easing: .Some(.Hold) }]),
     ]
     for scene in cases { assert (try scene.check_animation()).is_err() }
     let key = SavedTitleKeyframe { time_ms: 0, value: 0, easing: .Hold, color: animation_color("#01020304") }

@@ -17,6 +17,11 @@ priv fn visual_result(mut b: VisualBinding, slot: u64, tick: u64) -> Option<free
                 b.notice = .Some(detail.clone())
             },
             .Unavailable { detail } => b.notice = .Some(detail.clone()),
+            .Waiting => b.notice = .Some("shader edit waits for airtime"),
+            .Recovered => {
+                let over = b.notice is .Some(text) && text == freemix.live_effects.TOO_SLOW
+                if over { b.notice = .None }
+            },
         }
     }
     let .Some(done) = freemix.live_effects.Effects.take(slot) else { return .None }

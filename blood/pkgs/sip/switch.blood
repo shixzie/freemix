@@ -327,6 +327,9 @@ pub fn SipSwitch.give_frame(mut s: SipSwitch, id: u64, samples: u64, payload: [u
 /// What the caller hears next: interleaved stereo at 48 kHz.
 pub fn SipSwitch.speak(mut s: SipSwitch, id: u64, stereo: [f32]) { if leg_of(s, id) is .Some(i) { s.legs[i].line.speak(stereo) } }
 
+/// What the caller said and nobody took yet is dropped.
+pub fn SipSwitch.drop_sound(mut s: SipSwitch, id: u64) { if leg_of(s, id) is .Some(i) { s.legs[i].line.drop_sound() } }
+
 /// What waits to be heard is dropped.
 pub fn SipSwitch.hush(mut s: SipSwitch, id: u64) { if leg_of(s, id) is .Some(i) { s.legs[i].line.hush() } }
 

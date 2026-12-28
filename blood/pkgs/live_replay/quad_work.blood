@@ -413,9 +413,9 @@ priv fn quad_done(mut q: QuadWork, job: QuadJob, move got: Result<freemix.live_v
 /// Uses the time `take_turn` would rest for at most one frame, and returns what
 /// is left of it.
 priv fn quad_turn(mut q: QuadWork, mut w: Worker, rest_ns: u64) -> u64
-    needs { ReplayFeed, QuadFeed, std.sys.Fs, std.sys.Clock } {
+    needs { ReplayFeed, CameraLanes, QuadFeed, std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.now()
-    if !quad_may_run(mut q, rest_ns, ReplayFeed.relaxed(), now) { return rest_ns }
+    if !quad_may_run(mut q, rest_ns, lanes_calm(), now) { return rest_ns }
     for _ in 0..2 {
         let deck = quad_alternate(mut q)
         let .Some(wish) = QuadFeed.wanted(deck, now) else {

@@ -17,6 +17,8 @@ priv service RmDisk {
     fn slow(on: bool)
     /// The disk finishes all that waits.
     fn land()
+    /// It finishes only the one that waits longest.
+    fn land_first()
     fn held() -> u64
     fn given_up() -> u64
 }
@@ -59,6 +61,14 @@ priv layer RmSlow: freemix.ingress.Authority, RmDisk needs { freemix.ingress.Aut
             for (caller, cmd) in s.held { s.results.push((cmd.idempotency_key.clone(), try freemix.ingress.Authority.submit(caller, cmd))) }
             s.held = []
             s.ended = s.taken
+        }
+    }
+    fn land_first() {
+        state.with { mut s =>
+            if s.held.try_remove(0) is .Some((caller, cmd)) {
+                s.results.push((cmd.idempotency_key.clone(), try freemix.ingress.Authority.submit(caller, cmd)))
+                s.ended += 1
+            }
         }
     }
     fn held() -> u64 { state.with { s => s.held.len() } }

@@ -34,11 +34,13 @@ pub struct ReplayStoreConfig {
     pub cameras: Vec<freemix.replay.CameraId>
     /// These cameras can supply only verified compressed pictures.
     pub vmx: Vec<ReplayVmxSource> = []
-    /// Existing dedicated directories. Other cameras stay in dir/media.
+    /// Existing directories, best on disks of their own. Other cameras stay in dir/media. All must be there at a
+    /// start. One that fails or goes away later costs only its own camera. It is known by its filesystem, so one
+    /// that was unplugged is taken again only by the next start.
     pub camera_dirs: Vec<ReplayCameraDir> = []
     /// Interleaved 48 kHz channels captured per camera and delivered to a deck.
     pub audio_channels: u64 = 2
-    /// Every media file together never exceeds this.
+    /// Every media file together never exceeds this, but for those on a camera's disk that is gone.
     pub max_bytes: u64
     /// Unprotected media older than this is deleted even when there is room.
     pub max_age_ns: u64 = 3_600_000_000_000
@@ -94,6 +96,8 @@ pub enum ReplayIoError {
     NotReady { camera: freemix.replay.CameraId, at_ns: i64 }
     /// A frame failed its checksum when it was read back.
     Corrupt { segment: freemix.replay.SegmentId, at_ns: i64 }
+    /// The input that a reel takes an event's sound from cannot be read there.
+    NoSound { event: freemix.replay.EventId, input: u64 }
 }
 
 @derive(Copy, Eq, Show)
@@ -116,6 +120,8 @@ pub struct ReplayMountReport {
     pub recovered_frames: u64
     /// Recordings that events refer to but that are not there now. They are looked for at every mount.
     pub missing_recordings: u64 = 0
+    /// For each camera directory, the names of what is not the store's. It is left alone.
+    pub strays: Vec<str> = []
 }
 
 @derive(Copy, Eq, Show)
@@ -133,6 +139,16 @@ pub struct ReplayStoreStatus {
     pub undeleted_files: u64
     /// Finished segments whose end mark or flush failed. They play, but may not survive a power cut.
     pub unsynced_segments: u64
+}
+
+/// The call did not come back in time.
+pub fn ReplayIoError.is_late(e: ReplayIoError) -> bool { e is .Io { kind, .. } && kind == .TimedOut }
+
+/// The file system, or this user's part of it, has no room.
+pub fn ReplayIoError.is_full(e: ReplayIoError) -> bool {
+    let .Io { kind: .Other { code }, .. } = e else { return false }
+    // ENOSPC, and EDQUOT of Linux and macOS.
+    code == 28 || code == (if std.os.target() is .MacOs { 69 } else { 122 })
 }
 
 priv fn io_error(operation: str, e: std.sys.IoError) -> ReplayIoError {

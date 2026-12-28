@@ -1,0 +1,60 @@
+namespace freemix.live_video
+
+/// The same numbers on every run, below 2^31.
+priv fn lnt_next(mut seed: u64) -> u64 {
+    seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+    seed
+}
+
+/// Rising frames and any values. `wide` takes them from all a key can hold.
+priv fn lnt_keys(mut seed: u64, count: u64, wide: bool) -> Vec<freemix.model.AnimationKeyframe> {
+    let out: Vec<freemix.model.AnimationKeyframe> = []
+    let frame = lnt_next(mut seed) / 16 % 50
+    for i in 0..count {
+        let drawn = lnt_next(mut seed)
+        let value = if wide { drawn.to_i64() * 2 - 2_147_483_648 } else { (drawn / 16 % 4_001).to_i64() - 2_000 }
+        // A key may say that its way is straight, or say nothing.
+        let easing: Option<freemix.model.SavedTitleEasing> = if i % 3 == 1 { .Some(.Linear) } else { .None }
+        out.push(freemix.model.AnimationKeyframe { frame, value: value.to_i32(), easing })
+        frame += 1 + lnt_next(mut seed) / 16 % 400
+    }
+    move out
+}
+
+/// How scenes were sampled before a number could have a curve: all keys at once, in whole numbers.
+priv fn lnt_before(keys: [freemix.model.AnimationKeyframe], at: freemix.animation.ClipPosition) -> Option<i64> {
+    let out: Vec<freemix.animation.Keyframe<i64>> = []
+    for k in keys { out.push(freemix.animation.Keyframe.new<i64>(k.frame.to_u32(), k.value.to_i64(), .Linear)) }
+    freemix.animation.sample<i64>(out, at)
+}
+
+test "layer numbers: a straight track of every property has the value it had before there were curves" {
+    let id = freemix.types.LayerId { value: 1 }
+    let seed: u64 = 11
+    let moved: u64 = 0
+    // What a frame of the keys is cut into at 29.97, 60, 25 and 24 frames a second.
+    let rates: [u64; 4] = [1_000, 2, 5, 4]
+    for i in 0..12u64 {
+        let property = freemix.animation.KEY_CHANNELS[i].saved_name(.Scene) ?? ""
+        for (count, wide) in [(1u64, false), (2u64, true), (9u64, false), (40u64, true)] {
+            let keys = lnt_keys(mut seed, count, wide)
+            let scene = freemix.model.Scene { layers: [box(0, 0, 8, 8)] }
+            scene.animation.tracks = [freemix.model.LayerAnimationTrack { property: property.clone(), keyframes: keys.clone() }].to_vec()
+            let places: Vec<freemix.animation.ClipPosition> = []
+            for k in keys { places.push(freemix.animation.ClipPosition.frame(k.frame.to_u32())) }
+            // Parts of a frame, to a little past the last key.
+            let end = keys[count - 1].frame + 20
+            for n in 0..60u64 {
+                let parts = rates[n % 4]
+                places.push(freemix.animation.ClipPosition.new(lnt_next(mut seed) % (end * parts), parts))
+            }
+            for at in places {
+                let now = track_value(scene, id, property, at)?
+                assert now.is_some() && now == lnt_before(keys, at)
+                if now != .Some(keys[0].value.to_i64()) && now != .Some(keys[count - 1].value.to_i64()) { moved += 1 }
+            }
+        }
+    }
+    // Most places lie between two keys, so the arithmetic was used and not only the ends.
+    assert moved > 1_000
+}

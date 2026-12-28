@@ -103,7 +103,11 @@ pub layer SessionIo.Live(config: Config): SessionIo needs {
     }
 
     fn poll_once(now_ms: u64) -> u64 {
-        state.with { mut s => poll_all(mut s, config, now_ms) }
+        state.with { mut s =>
+            let open = poll_all(mut s, config, now_ms)
+            freemix.ingress.Authority.kept_back(oldest_place(s))
+            open
+        }
     }
 
     fn publish_status(message: freemix.protocol.ServerMessage, now_ms: u64) {
@@ -179,6 +183,7 @@ pub layer SessionIo.Live(config: Config): SessionIo needs {
             close_listeners(mut s)
             s.stopped = true
             end_parked(mut s)
+            freemix.ingress.Authority.kept_back(0)
             while s.peers.try_remove(0) is .Some(peer) {
                 release(peer, .ServerShutdown)
             }
@@ -297,6 +302,12 @@ priv fn release(peer: Peer, reason: freemix.server.CloseReason)
     close_socket(peer.raw)
 }
 
+/// `release` for a client that may still wait for its function.
+priv fn release_waiting(mut peer: Peer, mut desk: VmixDesk) needs { std.sys.Net, freemix.server.SessionServer } {
+    if peer.parked.take() is .Some(function) { leave_function(mut desk, move function) }
+    release(peer, peer.reason)
+}
+
 priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
     std.sys.Net, freemix.server.SessionServer, freemix.api.VmixHost,
     freemix.api.TokenAuthenticator,
@@ -350,8 +361,7 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
         if !peer.drop_now && publish(mut peer, now, config, mut cache, mut s.vmix, mut shared) && flush(mut peer, now) {
             kept.push(peer)
         } else {
-            if peer.parked.take() is .Some(function) { leave_function(mut s.vmix, move function) }
-            release(peer, peer.reason)
+            release_waiting(mut peer, mut s.vmix)
         }
     }
     s.peers = kept

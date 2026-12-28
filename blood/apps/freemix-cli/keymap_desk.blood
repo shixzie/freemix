@@ -99,11 +99,16 @@ priv fn keymap_help() -> str {
     out.push("  freemix-cli keymap FILE import-vmix TEMPLATE.xml [--replace] [on=mac|linux|windows]\n")
     out.push("  import-vmix takes the keyboard shortcuts of a template exported from vMix and names each one it cannot take, with the reason.\n")
     out.push("  A key that the file has already stays as it is, unless --replace. Controllers and the number pad are left out.\n")
-    out.push("  freemix-cli keymap FILE press KEYS... --control 127.0.0.1:PORT [page=PAGE] [selected=ID] [pointed=ID]\n")
+    out.push("  freemix-cli keymap FILE press KEYS... --control 127.0.0.1:PORT [page=PAGE] [selected=ID] [pointed=ID] [hold=MS]\n")
     out.push("  press sends one key after the other. A key that waits over 1.5 s behind a slow one is not sent, and press says so.\n")
+    out.push("  A take that names an input waits as long as the take before it, unless a later key changes Program. Only the last one is sent.\n")
     out.push("  freemix-cli keymap FILE listen --control 127.0.0.1:PORT [--display :N | --portal]\n")
     out.push("  On Linux, listen runs the page=system keys while any program is in front. It needs freemix-desktop.\n")
     out.push("  Keys, clicks and wheel of one console. Studio reads keymap.json beside its preferences and follows a change.\n")
+    out.push("  camera left|right|up|down|up-left|up-right|down-left|down-right|zoom-in|zoom-out SPEED INPUT moves a PTZ camera while the key is held. SPEED is 1 to 1000.\n")
+    out.push("  camera recall PRESET INPUT, camera stop INPUT and camera home INPUT act at once. camera store and camera go keep a position in a virtual input and return to it.\n")
+    out.push("  A USB camera has no home and no presets. camera store waits until the camera rests, for 1.5 seconds at most.\n")
+    out.push("  press taps a camera key. With hold=MS it is held for that long, up to 60000.\n")
     out.push("  Primary is Cmd on a Mac and Ctrl elsewhere. A change that leaves two keys in each other's way is refused.\n")
     out
 }
@@ -217,7 +222,7 @@ priv fn agent_keys_specs(mut out: Vec<AgentSpec>) {
     let keys = agent_param("keys", .Text { bytes: 128 }, "Such as F9, Primary+Shift+K, WheelUp, or G 2 for a sequence.")
     let page = agent_param("page", .Text { bytes: 16 }, AGENT_KEYS_WHERE, true)
     let tile = agent_param("tile", .Flag, "Only with the pointer on an input of the multiview.", true)
-    let does = agent_param("does", .Text { bytes: freemix.automation.KEYMAP_MAX_ACTION_BYTES }, "Such as cut, take 3, fade 30 preview, overlay 1 selected, level -1 master, mute strip 2 or shortcut 5.")
+    let does = agent_param("does", .Text { bytes: freemix.automation.KEYMAP_MAX_ACTION_BYTES }, "Such as cut, take 3, fade 30 preview, overlay 1 selected, level -1 master, mute strip 2, camera left 300 2 or shortcut 5.")
     out.push(agent_spec("keys.list", "Keys, clicks and wheel turns of this one console, with what they do and any conflict. The show's own shortcuts are in shortcuts.list. Needs --keymap at launch.", .Viewer, "inspect", false))
     out.push(agent_console_spec("keys.set", "Binds keys of this console, or changes what they do. A conflict is refused and named. It sends nothing to the show.",
         [version.clone(), keys.clone(), does.clone(), page.clone(), tile.clone(), agent_param("name", .Text { bytes: freemix.automation.KEYMAP_MAX_NAME_BYTES }, "Shown in the list.", true),

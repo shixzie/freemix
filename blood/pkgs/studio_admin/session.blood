@@ -37,6 +37,7 @@ pub enum OutputAction {
     Display { slot: freemix.protocol.DisplayOutputSlot, config: Option<freemix.protocol.DisplayOutputConfig>, revision: u64 }
     Route { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig>, revision: u64 }
     FadeSetting { operation: freemix.protocol.FadeToBlackSettingsCommand, revision: u64 }
+    ProjectGuides { guides: freemix.protocol.ProjectGuides, revision: u64 }
     Bank { operation: freemix.protocol.BankCommand, revision: u64 }
     Inputs { operation: freemix.protocol.InputCommand, revision: u64 }
     SetEditLock { scope: freemix.protocol.EditLockScope, locked: bool, revision: u64 }
@@ -53,8 +54,8 @@ pub enum OutputAction {
     Shortcut { operation: freemix.protocol.ShortcutCommand, revision: u64 }
     /// A key of this console, looked up in the show when its turn comes.
     Keymap(KeymapAsk)
-    /// One order of such a key. `guarded`: only for the show as it is now.
-    Live { order: freemix.automation.KeymapOrder, guarded: bool }
+    /// One order of such a key.
+    Live { order: freemix.automation.KeymapOrder }
     Undo
     Redo
 }
@@ -187,6 +188,7 @@ pub struct OutputView {
     pub can_preview_mix: bool = false
     pub routes: Vec<freemix.protocol.WireLogicalOutputConfig> = []
     pub fade_settings: freemix.protocol.FadeToBlackSettings = freemix.protocol.FadeToBlackSettings {}
+    pub project_guides: freemix.protocol.ProjectGuides = freemix.protocol.ProjectGuides {}
     pub displays: Vec<freemix.protocol.DisplayRoute> = []
     pub signals: Vec<freemix.protocol.DisplaySignalStatus> = []
     pub can_inspect: bool = false
@@ -200,6 +202,8 @@ pub struct OutputView {
     pub input_delays: Vec<(u64, u32)> = []
     /// What became of those freezes; no row until the daemon reports one.
     pub freezes: Vec<freemix.protocol.InputFreezeStatus> = []
+    /// Titles on air whose credit rolls have run through.
+    pub ended_rolls: Vec<u64> = []
     pub input_categories: Vec<freemix.protocol.InputCategoryStatus> = []
     /// The highest input number the show ever used.
     pub top_input: u64 = 0
@@ -271,6 +275,12 @@ pub fn OutputSession.project(s: OutputSession) -> Option<u64> {
 /// Whether the daemon refused this credential or Studio version.
 pub fn OutputSession.refused(s: OutputSession) -> bool { s.phase == .Idle && s.denied }
 
+priv fn ended_rolls(rows: [freemix.ui.UiInputEntry]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for row in rows { if row.roll_over { out.push(row.input.value) } }
+    out
+}
+
 pub fn OutputSession.view(s: OutputSession) -> OutputView {
     let m = s.model
     let online = s.phase == .Live && m.connection == .Ready && m.has_view
@@ -327,7 +337,7 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         live_lan: m.live_lan.clone(), live_lan_status: m.live_lan_status.clone(),
         outputs: m.outputs.map { row => OutputChoice { id: row.output.value, name: row.name.clone() } },
         audio_buses: m.audio_buses.map { row => OutputChoice { id: row.id.value, name: row.name.clone() } },
-        mix_numbers: m.mix_numbers.clone(), routes: m.logical_outputs.clone(), fade_settings: m.fade_settings.clone(),
+        mix_numbers: m.mix_numbers.clone(), routes: m.logical_outputs.clone(), fade_settings: m.fade_settings.clone(), project_guides: m.project_guides.clone(),
         secondary_mixes: m.secondary_mixes.clone(), secondary_mix_states: m.secondary_mix_states.clone(),
         stingers: m.stingers.clone(), mix_frame: m.mix_frame,
         show_rate: m.show_rate, playlist: m.playlist_status.clone(),
@@ -337,7 +347,7 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         inputs: m.inputs.map { row => OutputChoice { id: row.input.value, name: row.name.clone(), movie: row.movie,
             source_revision: row.source_revision } },
         catalogue: m.inputs.map { row => row.status() }, catalogue_server: s.server_identity(),
-        frozen_inputs, input_delays, freezes, input_categories: m.input_categories.clone(), top_input: m.top_input, import_refusals: m.import_refusals.clone(),
+        frozen_inputs, input_delays, freezes, ended_rolls: ended_rolls(m.inputs), input_categories: m.input_categories.clone(), top_input: m.top_input, import_refusals: m.import_refusals.clone(),
         catalogue_revision: s.catalogue_revision, accepted_revision: s.accepted,
         locked_inputs: m.edit_locks_inputs.map { id => id.value }, program: m.program.value, preview: m.preview.value,
         project_locked: toggle.locked, can_set_locks: toggle.enabled,
@@ -374,6 +384,12 @@ priv fn offline(mut s: OutputSession, reason: str, now_ms: u64, slow: bool = fal
         s.lost_changes = s.lost_changes.saturating_add(1)
         if sent.still { finish_still(mut s, .Unknown) }
         let text = "${sent.label} UNCONFIRMED: ${reason}. Check the state before repeating it."
+        // The picture still shows what was on air before. The daemon may have the take all the same.
+        if s.keys.taking is .Some(out) && out.id == sent.id { text.push(" Input ${out.input} may still go on air.") }
+        if keymap_last_take(s.keys) is .Some(action) {
+            s.refused_changes = s.refused_changes.saturating_add(1)
+            text.push(" ${freemix.automation.keymap_action_text(action)}: not sent, press it again if you still want it.")
+        }
         say(mut s, .Bad, text)
         file_receipt(mut s, sent.tag, .Unconfirmed)
     }
@@ -467,8 +483,9 @@ pub fn OutputSession.step(mut s: OutputSession, target: AdminTarget, now_ms: u64
     if now_ms >= s.heard_at + SILENCE_MS || (s.phase == .Greeting && now_ms >= s.began_at + ANSWER_MS) {
         return offline(mut s, "the daemon stopped responding", now_ms)
     }
-    if s.resync && s.phase == .Live && s.sent is .None && now_ms >= s.synced_at + RESYNC_GAP_MS {
+    if s.resync && s.phase == .Live && s.sent is .None && now_ms >= s.synced_at + RESYNC_GAP_MS && !camera_holds_line(s, now_ms) {
         // Batches carry no edit history. A new handshake returns a snapshot.
+        camera_leave(mut s, now_ms)
         freemix.client.ClientTransport.close()
         greet(mut s, target, now_ms)
         return
@@ -490,12 +507,15 @@ pub fn OutputSession.step(mut s: OutputSession, target: AdminTarget, now_ms: u64
         }
     }
     drive_keymap(mut s, now_ms)
+    drive_cameras(mut s, now_ms)
     drive_bar(mut s, now_ms)
     ask_picture(mut s, now_ms)
     ask_editors(mut s, now_ms)
 }
 
 pub fn OutputSession.close(mut s: OutputSession) needs { freemix.client.ClientTransport } {
+    // Without a clock here, every camera that was ever pushed is asked.
+    camera_leave(mut s, 0)
     freemix.client.ClientTransport.close()
     reset_screens(mut s.screens)
     s.meters = .None
@@ -514,6 +534,7 @@ priv fn session_error(mut s: OutputSession, error: freemix.protocol.ErrorMessage
         "permission_denied" => "This role is not permitted.", "resource_exhausted" => "The daemon is limiting requests.",
         _ => "The daemon cannot read this now.",
     }
+    if camera_refused(mut s, id, why) { return }
     if refuse_title_preview(mut s, id, error.error.code, error.error.retryable, now_ms) { return }
     if refuse_editor(mut s, id, why, error.error.retryable, now_ms) { return }
     if s.sent is .Some(sent) && sent.id == id {
@@ -538,7 +559,7 @@ priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.cli
         return offline(mut s, "Missing playlist snapshot", now_ms)
     }
     match move frame {
-        .CommandResult(result) => session_receipt(mut s, result),
+        .CommandResult(result) => keymap_result(mut s, result),
         .Server(message) => match move message {
             .HandshakeResponse(response) => {
                 if response.outcome is .Rejected { .. } {
@@ -588,6 +609,7 @@ priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.cli
             .TitleDesk(reply) => { let _ = s.editors.titles.receive(reply, now_ms) }
             .MixerDesk(reply) => { if !s.editors.patch.receive(reply, now_ms) { let _ = s.editors.mixer.receive(reply, now_ms) } }
             .CueDesk(reply) => { let _ = s.editors.cues.receive(reply, now_ms) }
+            .PtzDesk(reply) => camera_news(mut s, reply, now_ms),
             .TitlePreviewPart(part) => { let _ = s.editors.preview.receive(part, now_ms) }
             .AudioMeters(sample) => take_meters(mut s, sample, now_ms),
             .MultiviewResponse(answer) => pointed(mut s, answer),
@@ -655,6 +677,8 @@ priv fn catalogue_differs(a: freemix.ui.StudioModel, b: freemix.ui.StudioModel) 
         let old = a.inputs[i].lifecycle.clone()
         old.offline = b.inputs[i].lifecycle.offline.clone()
         old.preparing = b.inputs[i].lifecycle.preparing
+        old.without_sound = b.inputs[i].lifecycle.without_sound
+        old.set_hdr(b.inputs[i].lifecycle.hdr_view())
         if a.inputs[i].input != b.inputs[i].input || a.inputs[i].name != b.inputs[i].name ||
             a.inputs[i].movie != b.inputs[i].movie || old != b.inputs[i].lifecycle || a.inputs[i].look != b.inputs[i].look ||
             a.inputs[i].shows != b.inputs[i].shows || a.inputs[i].source_revision != b.inputs[i].source_revision { return true }
@@ -737,6 +761,10 @@ priv fn commit(mut s: OutputSession, batch: freemix.protocol.DurableEventBatch, 
     commit_editors(mut s, work, batch.cursor.server, revision, now_ms)
 }
 
+priv fn refusal_words(label: str, code: str, why: str) -> str {
+    if code == "outcome_unknown" { "${label} UNCONFIRMED: ${why}. Check the state before repeating it." } else { "${label}: refused, ${why}" }
+}
+
 priv fn receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
     let .Some(sent) = s.sent.clone() else { return }
     if freemix.client.command_result_id(result) != sent.id { return }
@@ -779,8 +807,7 @@ priv fn receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
             let why = if code == "revision_conflict" { "the show changed; check it and try again" }
                 else if sent.title { title_refusal_text(issue) } else { message.clone() }
             // A drag that is overtaken is retried by its page.
-            let words = if code == "outcome_unknown" { "${label} UNCONFIRMED: ${why}. Check the state before repeating it." } else { "${label}: refused, ${why}" }
-            if !sent.quiet || code != "revision_conflict" { say(mut s, .Warn, words) }
+            if !sent.quiet || code != "revision_conflict" { say(mut s, .Warn, refusal_words(label, code, why)) }
             file_receipt(mut s, sent.tag, if code == "revision_conflict" { .Stale } else { .Refused { issue, reason: why } })
         }
     }
@@ -798,6 +825,7 @@ priv fn label_of(action: OutputAction) -> str {
         .Display { slot, config, .. } => if config is .Some(_) { "Save display ${slot.number()}" } else { "Clear display ${slot.number()}" },
         .Route { slot, config, .. } => if config is .Some(_) { "Save route ${slot.number}" } else { "Clear route ${slot.number}" },
         .FadeSetting { .. } => "Fade to Black setting",
+        .ProjectGuides { .. } => "Project guides",
         .Bank { operation, .. } => operation.token().replace("_", " "),
         .Inputs { operation, .. } => operation.token().replace("_", " "),
         .SetEditLock { scope, locked, .. } => match scope {
@@ -878,7 +906,7 @@ priv fn send_action(mut s: OutputSession, action: OutputAction, tag: Option<Edit
     if action is .Grid { slot, definition, base } { return send_grid(mut s, label, slot, definition, base, now_ms) }
     if action is .Point { target, x, y, grid } { return send_point(mut s, label, target, x, y, grid, now_ms) }
     let base_revision: Option<u64> = match action {
-        .Display { revision, .. } | .Route { revision, .. } | .FadeSetting { revision, .. } | .Bank { revision, .. } |
+        .Display { revision, .. } | .Route { revision, .. } | .FadeSetting { revision, .. } | .ProjectGuides { revision, .. } | .Bank { revision, .. } |
         .Playlist { revision, .. } | .Inputs { revision, .. } | .Shortcut { revision, .. } | .SetEditLock { revision, .. } => .Some(revision),
         _ => .None,
     }
@@ -944,10 +972,7 @@ priv fn send_action(mut s: OutputSession, action: OutputAction, tag: Option<Edit
             guarded = true
             .ConfigureLiveLan(settings.clone())
         }
-        .Live { order, guarded: strict } => {
-            guarded = strict
-            live_message(order) ?? .Tick { now_ms }
-        }
+        .Live { order } => live_message(order) ?? .Tick { now_ms },
         .Undo => .History(.Undo),
         .Redo => .History(.Redo),
         .Display { slot, config, .. } => {
@@ -961,6 +986,10 @@ priv fn send_action(mut s: OutputSession, action: OutputAction, tag: Option<Edit
         .FadeSetting { operation, .. } => {
             guarded = true
             .ConfigureFadeToBlack(operation.clone())
+        }
+        .ProjectGuides { guides, .. } => {
+            guarded = true
+            .ConfigureProjectGuides(guides.clone())
         }
         .Bank { operation, .. } => {
             guarded = true

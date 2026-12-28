@@ -125,6 +125,7 @@ priv layer PresenterWhen(on: bool): freemix.presenter.Presenter needs { freemix.
 }
 
 priv layer WebAccessWhen(on: bool): freemix.web_access.WebAccess needs { freemix.web_access.WebAccess } {
+    fn note(line: str) { freemix.web_access.WebAccess.note(line) }
     fn enabled() -> bool { on && freemix.web_access.WebAccess.enabled() }
     fn publish(reach: Option<freemix.web_access.WebReach>) fails { freemix.web_access.InvalidReach } {
         if on { freemix.web_access.WebAccess.publish(reach)? }
@@ -182,12 +183,15 @@ priv layer DataFeedsWhen(on: bool): DataFeeds needs { DataFeeds } {
     fn bind(targets: [FeedTarget]) { if on { DataFeeds.bind(targets) } }
     fn tick(now_ms: u64) { if on { DataFeeds.tick(now_ms) } }
     fn ready() -> Option<FeedBatch> { if on { DataFeeds.ready() } else { .None } }
+    fn hides() -> Vec<(freemix.types.InputId, Vec<u64>)> { if on { DataFeeds.hides() } else { [] } }
     fn settle(batch: u64, outcome: FeedOutcome) -> bool { on && DataFeeds.settle(batch, outcome) }
     fn zoom(source: str, stamp: str, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> ZoomPushAnswer {
         if on { DataFeeds.zoom(source, stamp, signature, body, now_ms, wall_ms) } else { .Refused(.Unauthorized) }
     }
     fn resume(mapping: str, revision: u64) -> bool { on && DataFeeds.resume(mapping, revision) }
     fn open_pushes(wall_ms: u64) { if on { DataFeeds.open_pushes(wall_ms) } }
+    fn push_keys() -> Vec<PushKey> { if on { DataFeeds.push_keys() } else { [] } }
+    fn refused_at_door(at: u64, count: u64) { if on { DataFeeds.refused_at_door(at, count) } }
     fn push(source: str, stamp: u64, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> FeedPushAnswer {
         if on { DataFeeds.push(source, stamp, signature, body, now_ms, wall_ms) } else { .Unauthorized }
     }
@@ -322,6 +326,7 @@ priv layer ReplayDeskWhen(on: bool): freemix.live_replay.ReplayDesk needs { free
         if on { freemix.live_replay.ReplayDesk.page(ask) } else { freemix.live_replay.ReplayLibrary {} }
     }
     fn shutdown() { if on { freemix.live_replay.ReplayDesk.shutdown() } }
+    fn take_faults() -> Vec<str> { if on { freemix.live_replay.ReplayDesk.take_faults() } else { [] } }
 }
 
 priv layer QuadDeskWhen(on: bool): freemix.live_replay.QuadDesk needs { freemix.live_replay.QuadDesk } {

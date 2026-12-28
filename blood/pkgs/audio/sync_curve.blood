@@ -1,0 +1,33 @@
+namespace freemix.audio
+
+// Reading between two samples. The straight line that the synchroniser draws
+// takes up to 2 dB at 10 kHz and 6 dB at 16 kHz, more and less as the reading
+// place moves. A curve through four samples takes 0.5 and 3.3. It needs one
+// sample before the two and one behind them, and leaves the queue, its clock
+// and every sample that is read exactly in place as they are.
+
+@derive(Copy)
+priv struct CurveReader {
+    on: bool = false
+    /// The sample before the oldest one in the ring.
+    before: Option<f32> = .None
+}
+
+/// From now on this queue is read along curves. For sound within full scale:
+/// a curve can go past its samples, and is held there.
+pub fn SourceSyncState.read_curved(mut s: SourceSyncState) { s.reader.on = true }
+
+/// At `t` between `b` and `c`, on the cubic that also has the slopes which `a`
+/// and `d` tell (Catmull and Rom).
+priv fn curve_between(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+    let v = b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+    if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { v }
+}
+
+/// `b` and `c` are the samples at `at` and after it. A neighbour that is not
+/// there counts as equal to the nearer of them.
+priv fn curve_read(ring: AudioRing, r: CurveReader, at: u64, b: f32, c: f32, t: f32) -> f32 {
+    let a = if at > 0 { ring.sample_at(at - 1, 0) } else { r.before ?? b }
+    let d = if at + 2 < ring.len_frames() { ring.sample_at(at + 2, 0) } else { c }
+    curve_between(a, b, c, d, t)
+}

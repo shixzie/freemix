@@ -29,7 +29,7 @@ priv layer DoorClock: http.Ticker needs { DoorSeen } {
 }
 
 test "page door: the show thread answers pages between ticks, with the request's own body, and stops the server" {
-    provide { std.sys.Clock.Live, std.sys.Signals.Test, std.tasks.PoolTasks, DoorSeen.Live, PageDoor.Live } { provide { DoorSite, DoorClock } {
+    provide { std.sys.Clock.Live, std.sys.Signals.Test, std.tasks.PoolTasks, DoorSeen.Live, DataFeeds.Off, PageDoor.Live } { provide { DoorSite, DoorClock } {
         let routes = http.RouterBuilder.new()
         http.App.routes(mut routes)?
         let watcher = std.sys.Signals.open([std.sys.Signal.Term])?
@@ -58,7 +58,7 @@ test "page door: the show thread answers pages between ticks, with the request's
 }
 
 priv fn door_client(routes: http.RouterBuilder, said: std.sync.Mutex<str>) needs { PageDoor } {
-    provide { PagesBehindDoor(routes) } { provide { http.Exchange.FromApp } {
+    provide { PagesBehindDoor(routes, PushDoors {}) } { provide { http.Exchange.FromApp } {
         let .Ok(server) = (try http.TestServer.new()) else { return }
         let first = server.call(http.TestReq.post("/a").body_text("first"))
         let second = server.call(http.TestReq.post("/a").body_text("second"))
@@ -73,7 +73,7 @@ test "page door: a closed door answers 503 and nobody waits" {
         assert PageDoor.left() && PageDoor.next(1) is .None
         let routes = http.RouterBuilder.new()
         routes.add(.Post, "/a", 7)?
-        provide { PagesBehindDoor(routes) } { provide { http.Exchange.FromApp } {
+        provide { PagesBehindDoor(routes, PushDoors {}) } { provide { http.Exchange.FromApp } {
             assert http.TestServer.new()?.call(http.TestReq.post("/a").body_text("late")).status == 503
         } }
     }
@@ -83,7 +83,7 @@ test "page door: a closed door answers 503 and nobody waits" {
 priv layer DoorIdle: http.Ticker { fn on_tick(now_ms: u64) -> http.TickAction { .Continue } }
 
 test "page door: a signal stops the server, and ticks go on until it has ended" {
-    provide { std.sys.Clock.Live, std.sys.Signals.Test, std.tasks.PoolTasks, DoorSeen.Live, PageDoor.Live } { provide { DoorSite, DoorIdle } {
+    provide { std.sys.Clock.Live, std.sys.Signals.Test, std.tasks.PoolTasks, DoorSeen.Live, DataFeeds.Off, PageDoor.Live } { provide { DoorSite, DoorIdle } {
         let watcher = std.sys.Signals.open([std.sys.Signal.Term])?
         std.sys.Signals.Test.inject(std.sys.Signal.Term)
         scope {

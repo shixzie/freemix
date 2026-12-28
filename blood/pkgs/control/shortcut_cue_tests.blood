@@ -57,7 +57,7 @@ test "shortcut control: a cue that cannot run refuses the shortcut without namin
         (sq_steps([sq_text(), .Cue { list: 2, cue: 1 }]), "shortcut:script_unsupported"), (sq_go(2), "shortcut:script_unsupported"),
         (sq_go(3), "shortcut:cue_loop"), (sq_go(4, .Some(9)), "shortcut:unknown_cue"), (sq_go(9), "shortcut:unknown_cue_list"),
         (.Cue { list: 9, operation: .Stop }, "shortcut:unknown_cue_list"), (.Cue { list: 1, operation: .Reset }, "shortcut:script_unsupported"),
-        (sq_steps([.Cut, .Script { script: 1 }]), "shortcut:script_unsupported"),
+        (sq_steps([.Cut, .Wait { frames: 2 }]), "shortcut:action_unsupported"),
     ]
     for row in rows { sq_add(mut show, row.0) }
     for i in 0..rows.len() {

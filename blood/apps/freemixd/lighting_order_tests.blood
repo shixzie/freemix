@@ -3,7 +3,7 @@ namespace freemixd_main
 // Two hands on one control while the project's disk is slow. Whoever reached the daemon last has it.
 
 test "lighting order: the desk's mute stands that came after a console's unmute, though the disk lets that through later" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, LaneByHand } {
         let ready = ensure_daemon_bundle("first.freemix")?
         let config = control_config_for(daemon_options("first.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
         provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
@@ -48,7 +48,7 @@ test "lighting order: the desk's mute stands that came after a console's unmute,
 }
 
 test "lighting order: a new source's value stands that came after the last order of the old one" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, LaneByHand } {
         let ready = ensure_daemon_bundle("taken.freemix")?
         let config = control_config_for(daemon_options("taken.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
         provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
@@ -86,7 +86,7 @@ test "lighting order: a new source's value stands that came after the last order
 }
 
 test "lighting order: a console's mute stands that came last, though it equals the desk's own earlier one" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, LaneByHand } {
         let ready = ensure_daemon_bundle("same.freemix")?
         let config = control_config_for(daemon_options("same.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
         provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
@@ -101,6 +101,8 @@ test "lighting order: a console's mute stands that came last, though it equals t
                 LightingQueue.offer([ll_order(1, true, 1)], now)
                 now += 5
                 ControlSurface.poll_once(now)
+                // The desk's mute is on its way, so the queue is served.
+                assert freemix.ingress.Authority.waiting().is_some()
                 LightingQueue.offer([ll_order(1, false, 1)], now)
                 now += 5
                 ControlSurface.poll_once(now)
@@ -123,7 +125,7 @@ test "lighting order: a console's mute stands that came last, though it equals t
 }
 
 test "lighting order: a console's unmute that waits keeps its place, however many commands the full queue refuses after it" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, LaneByHand } {
         let ready = ensure_daemon_bundle("full.freemix")?
         let config = control_config_for(daemon_options("full.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
         provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {

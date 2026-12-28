@@ -70,7 +70,7 @@ priv fn store_stinger(mut cache: Cache, input: freemix.types.InputId,
     for clip in cache.stingers {
         if clip.input != input { occupied += clip.bytes; count += 1 }
     }
-    if count >= 8 || bytes + occupied > STINGER_PICTURE_LIMIT { return false }
+    if count >= STINGER_PLACES || bytes + occupied > STINGER_PICTURE_LIMIT { return false }
     for f in frames { if f.format != format || f.data.len() != one { return false } }
     cache.drop_stinger(input)
     cache.stingers.push(StingerPictures { input, frames: move frames, bytes, order: move order })

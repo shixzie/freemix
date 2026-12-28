@@ -1,0 +1,26 @@
+namespace freemix_studio_main
+
+test "scene curves: the page opens a curved position, keeps its curve and sends a new one as one key" {
+    let l = KeyframesLink {}
+    let s = new_keyframes_state(1)
+    klt_connect(mut l, mut s, .Some(klt_server(1)))
+    link_open(mut l, .Scene, 7)
+    klt_read(mut l, mut s, 1, 5, "0,0,7;30,300,0")
+    assert keyframes_ready(s) && s.edit.doc.tracks[0].keys[0].curve == .CubicInOut
+    let .Some(out) = klt_save(mut l, mut s, 400) else { assert false; return }
+    assert out.change.tracks == [klt_track("x", "0,0,7;30,400,0")].to_vec()
+    klt_receipt(mut l, mut s, out.token, .Accepted { revision: 6 })
+    klt_read(mut l, mut s, 1, 6, "0,0,7;30,400,0")
+    assert !s.edit.is_dirty()
+    s.edit.select([freemix.animation.KeyMark { target: 1, channel: .X, time: 0 }])
+    // Back-Out is number 15, and Hold is 20.
+    keyframes_curve(mut s, 15)
+    let .Some(second) = klt_save(mut l, mut s, 400) else { assert false; return }
+    assert second.change.tracks == [klt_track("x", "0,0,15;30,400,0")].to_vec()
+    klt_receipt(mut l, mut s, second.token, .Accepted { revision: 7 })
+    klt_read(mut l, mut s, 1, 7, "0,0,15;30,400,0")
+    s.edit.select([freemix.animation.KeyMark { target: 1, channel: .X, time: 0 }])
+    keyframes_curve(mut s, 20)
+    let .Some(third) = klt_save(mut l, mut s, 400) else { assert false; return }
+    assert third.change.tracks == [klt_track("x", "0,0,20;30,400,0")].to_vec()
+}

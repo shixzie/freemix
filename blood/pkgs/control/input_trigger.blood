@@ -39,7 +39,8 @@ pub enum InputTriggerOutcome {
     /// Refused for good, with the authority's code.
     Refused { code: str }
     /// The input was closed, replaced or removed, left the air, or the
-    /// project changed.
+    /// project changed. Or the rule would only have moved a media list on
+    /// from an item that the list has left.
     Cancelled
     Cooldown
     ChainLimit
@@ -67,6 +68,8 @@ priv struct InputTriggerPending {
     next_frame: u64
     depth: u64
     refusals: u64
+    /// The item of a media list that it was fired for.
+    cue: Option<u64> = .None
 }
 
 @derive(Eq, Show)
@@ -83,6 +86,7 @@ pub struct InputTriggers {
     priv pending: Vec<InputTriggerPending>
     priv reports: Vec<InputTriggerReport>
     priv next_seq: u64
+    /// Attempts in a row that the disk failed. The first is reported. Zero again as soon as no action waits.
     priv journal_failures: u64
     priv journal_next: u64
     priv echo: TriggerEcho = TriggerEcho {}
@@ -136,25 +140,64 @@ pub fn ControlCore.observe_media_delivery(mut core: ControlCore) {
 /// submission go back to the scheduler as children, even when their rule
 /// has no delay. This keeps cycles bounded across frames.
 /// The action whose append was under way when the last frame ended.
-priv fn settle_sent_trigger(mut core: ControlCore, mut triggers: InputTriggers) {
+priv fn settle_sent_trigger(mut core: ControlCore, mut triggers: InputTriggers, mut tick: freemix.engine.FrameTick) {
     let .Some(sent) = triggers.sent.clone() else { return }
     let .Some(landing) = core.take_landing(sent.key) else { return }
-    let frame = core.now_frame
     triggers.sent = .None
-    if landing.result is .Ok(.Accepted { revision, .. }) {
-        triggers.journal_failures = 0
-        if trigger_speaker_controls(core) != sent.controls { note_trigger_echo(mut triggers.echo, core, sent.item.depth + 1, frame) }
-        triggers.note(sent.item.rule, frame, .Fired { revision })
-        // The watch stamped just this commit's matches at publication.
-        // Other signals collected while the disk was busy are independent.
-    } else { triggers.pending.push(sent.item) }
+    let at = triggers.pending.len()
+    triggers.pending.push(sent.item)
+    // The watch stamped just this commit's matches at publication.
+    // Other signals collected while the disk was busy are independent.
+    let _ = take_trigger_answer(mut core, mut triggers, mut tick, at, sent.controls, landing.result, true)
+}
+
+/// What becomes of the waiting action `at` now that it has its answer. False if the disk failed: then the
+/// action waits, at growing intervals, and nothing overtakes it. `landed` if the answer came later than the
+/// frame that sent the command.
+priv fn take_trigger_answer(mut core: ControlCore, mut triggers: InputTriggers, mut tick: freemix.engine.FrameTick, at: u64,
+    controls: freemix.engine.SpeakerControls, result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>, landed: bool) -> bool {
+    let frame = core.now_frame
+    let item = triggers.pending[at]
+    match result {
+        .Ok(.Accepted { revision, .. }) => {
+            triggers.journal_failures = 0
+            if trigger_speaker_controls(core) != controls { note_trigger_echo(mut triggers.echo, core, item.depth + 1, frame) }
+            let _ = triggers.pending.try_remove(at)
+            triggers.note(item.rule, frame, .Fired { revision })
+            true
+        },
+        .Ok(.Rejected { code, retryable, .. }) => {
+            triggers.journal_failures = 0
+            // A landing that is no error has its record on the disk. Sent again, the action would be there twice.
+            let again = !landed && (retryable || code == "conflict" || code == "resource_exhausted") &&
+                item.refusals + 1 < INPUT_TRIGGER_MAX_REFUSALS
+            if again {
+                triggers.pending[at].refusals += 1
+                triggers.pending[at].next_frame = frame.saturating_add(1)
+            } else {
+                let _ = triggers.pending.try_remove(at)
+                triggers.note(item.rule, frame, .Refused { code: code.clone() })
+                tick.diagnostics.push(.RefusedWork { frame, detail: "input trigger ${item.rule}: ${code}" })
+            }
+            true
+        },
+        .Err(_) => {
+            if triggers.journal_failures == 0 {
+                tick.diagnostics.push(.RefusedWork { frame, detail: "input trigger journal append failed" })
+            }
+            triggers.journal_failures = triggers.journal_failures.saturating_add(1)
+            let wait = if triggers.journal_failures <= INPUT_TRIGGER_QUICK_RETRIES { 1u64 } else { INPUT_TRIGGER_SLOW_RETRY_FRAMES }
+            triggers.journal_next = frame.saturating_add(wait)
+            false
+        },
+    }
 }
 
 priv fn commit_input_triggers(mut core: ControlCore, mut tick: freemix.engine.FrameTick)
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     if core.input_watch.is_off() { return }
     let triggers = std.mem.replace(mut core.input_triggers, InputTriggers.off())
-    settle_sent_trigger(mut core, mut triggers)
+    settle_sent_trigger(mut core, mut triggers, mut tick)
     triggers.ingest(core.input_watch.drain(), core.now_frame)
     if core.journal_busy() || triggers.sent.is_some() {
         core.input_triggers = move triggers
@@ -194,7 +237,7 @@ pub fn InputTriggers.cancel(mut triggers: InputTriggers, rule: Option<u64>, fram
 }
 
 priv fn InputTriggers.accept(mut triggers: InputTriggers, at: u64, input: freemix.types.InputId, generation: u64, hit: u64,
-    now: u64, from: u64) -> Option<InputTriggerOutcome> {
+    now: u64, from: u64, cue: Option<u64> = .None) -> Option<InputTriggerOutcome> {
     if triggers.rows[at].stopped { return .None }
     let rule = triggers.rows[at].rule.clone()
     let depth = if rule.event.is_speech() { std.num.max(from, trigger_echo_depth(triggers.echo, hit)) } else { from }
@@ -218,7 +261,7 @@ priv fn InputTriggers.accept(mut triggers: InputTriggers, at: u64, input: freemi
     let seq = triggers.next_seq
     triggers.next_seq += 1
     triggers.pending.push(InputTriggerPending {
-        seq, rule: rule.id, shortcut: rule.shortcut, input, generation, due_frame: due, next_frame: due, depth, refusals: 0,
+        seq, rule: rule.id, shortcut: rule.shortcut, input, generation, due_frame: due, next_frame: due, depth, refusals: 0, cue,
     })
     .None
 }
@@ -228,9 +271,9 @@ priv fn InputTriggers.take_signals(mut triggers: InputTriggers, signals: Vec<fre
         match signal {
             .Reset => { let _ = triggers.cancel(.None, now) },
             .Ended { rule } => { let _ = triggers.cancel(.Some(rule), now) },
-            .Hit { rule, input, generation, frame, depth: cause } => for at in 0..triggers.rows.len() {
+            .Hit { rule, input, generation, frame, depth: cause, cue } => for at in 0..triggers.rows.len() {
                 if triggers.rows[at].rule.id != rule { continue }
-                if triggers.accept(at, input, generation, frame, now, std.num.max(depth, cause)) is .Some(outcome) { triggers.note(rule, now, outcome) }
+                if triggers.accept(at, input, generation, frame, now, std.num.max(depth, cause), cue) is .Some(outcome) { triggers.note(rule, now, outcome) }
                 break
             },
         }
@@ -294,57 +337,49 @@ priv fn input_trigger_command(item: InputTriggerPending, frame: u64, revision: u
 /// accepted. After a failed append nothing overtakes the unsaved action.
 pub fn run_input_triggers(mut core: ControlCore, mut triggers: InputTriggers, mut tick: freemix.engine.FrameTick,
     submit: (mut ControlCore, freemix.protocol.CommandMessage) -> InputTriggerReply) {
-    if triggers.pending.is_empty() { return }
+    if triggers.pending.is_empty() {
+        triggers.journal_failures = 0
+        return
+    }
     let frame = core.now_frame
     let tried: u64 = 0
     while tried < MAX_INPUT_TRIGGER_FIRES_PER_FRAME {
         // An earlier action may have closed the input of a later one.
         input_trigger_prune(mut triggers, freemix.engine.authority_show_view(core.engine), frame)
+        if triggers.pending.is_empty() {
+            // What the disk failed is given up. The next failure is a new one.
+            triggers.journal_failures = 0
+            return
+        }
         if triggers.journal_failures > 0 && frame < triggers.journal_next { return }
         let .Some(at) = triggers.next_due(frame) else { return }
         tried += 1
         let item = triggers.pending[at]
+        let place: Option<(freemix.types.InputId, u64)> = if item.cue is .Some(cue) { .Some((item.input, cue)) } else { .None }
+        if freemix.engine.shortcut_left_to_list(freemix.engine.authority_show_view(core.engine), item.shortcut, place) {
+            let _ = triggers.pending.try_remove(at)
+            triggers.note(item.rule, frame, .Cancelled)
+            continue
+        }
         let revision = core.revision()
         let armed = !core.trigger_grants.rows.is_empty()
         let controls = trigger_speaker_controls(core)
         let command = input_trigger_command(item, frame, revision)
+        core.trigger_timers.item = place
         core.trigger_timers.sending = item.depth + 1
         let reply = submit(mut core, command)
         core.trigger_timers.sending = 0
+        core.trigger_timers.item = .None
         let signals = reply.signals.clone()
-        match reply.result {
-            .Ok(.Accepted { revision: saved, .. }) => {
-                triggers.journal_failures = 0
-                if trigger_speaker_controls(core) != controls { note_trigger_echo(mut triggers.echo, core, item.depth + 1, frame) }
-                let _ = triggers.pending.try_remove(at)
-                triggers.note(item.rule, frame, .Fired { revision: saved })
-            },
-            .Ok(.Rejected { code, retryable, .. }) => {
-                triggers.journal_failures = 0
-                let again = (retryable || code == "conflict" || code == "resource_exhausted") &&
-                    item.refusals + 1 < INPUT_TRIGGER_MAX_REFUSALS
-                if again {
-                    triggers.pending[at].refusals += 1
-                    triggers.pending[at].next_frame = frame.saturating_add(1)
-                } else {
-                    let _ = triggers.pending.try_remove(at)
-                    triggers.note(item.rule, frame, .Refused { code: code.clone() })
-                    tick.diagnostics.push(.RefusedWork { frame, detail: "input trigger ${item.rule}: ${code}" })
-                }
-            },
-            .Err(.Pending) => {
+        if reply.result is .Err(.Pending) {
+            // The disk may have to be checked first. Then the command was not taken and no landing will come: it stays due.
+            if core.in_flight(command.idempotency_key) {
                 let _ = triggers.pending.try_remove(at)
                 triggers.sent = .Some(InputTriggerSent { item, key: command.idempotency_key.clone(), controls })
-                return
-            },
-            .Err(_) => {
-                triggers.journal_failures = triggers.journal_failures.saturating_add(1)
-                let wait = if triggers.journal_failures <= INPUT_TRIGGER_QUICK_RETRIES { 1u64 } else { INPUT_TRIGGER_SLOW_RETRY_FRAMES }
-                triggers.journal_next = frame.saturating_add(wait)
-                tick.diagnostics.push(.RefusedWork { frame, detail: "input trigger journal append failed" })
-                return
-            },
+            }
+            return
         }
+        if !take_trigger_answer(mut core, mut triggers, mut tick, at, controls, reply.result, false) { return }
         // A shortcut may have invalidated another pending rule while this
         // queue was outside the core. Retire it before the next fire.
         if armed { sync_running_triggers(mut triggers, core.input_watch, frame) }

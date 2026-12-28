@@ -5,24 +5,20 @@ DESK="$FM_BIN/freemix-desktop"
 PIDS=""
 stop_all() {
     code=$?; trap - EXIT INT TERM
+    # A command that failed under `set -e` prints no verdict of its own. 75 is no verdict, 77 a missing need.
+    case "$code" in 0|75|77) ;; *) [ -n "${FAILED:-}" ] || echo "FAIL $(basename "$0") ended with exit $code outside its checks" >&2 ;; esac
     exec 8>&- 9>&- 2>/dev/null || true
     for p in $PIDS; do kill "$p" 2>/dev/null || true; done
     sleep 0.3
     for p in $PIDS; do kill -KILL "$p" 2>/dev/null || true; done
     exit "$code"
 }
-trap stop_all EXIT INT TERM
+trap stop_all EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-install_desktop() { # PACKAGES...
-    export DEBIAN_FRONTEND=noninteractive
-    missing=""
-    for p in "$@"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'ok installed' || missing="$missing $p"; done
-    if [ -n "$missing" ]; then
-        apt-get -o DPkg::Lock::Timeout=180 update -qq >"$FM_WORK/apt.log" 2>&1 || true
-        # shellcheck disable=SC2086
-        apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends $missing >>"$FM_WORK/apt.log" 2>&1 ||
-            { tail -n 5 "$FM_WORK/apt.log" >&2; fail "these packages could not be installed:$missing"; }
-    fi
+install_desktop() { # PACKAGES...: must be here; prints their versions. It installs nothing any more.
+    want_packages "$@"
     echo "VERSIONS$(for p in "$@"; do printf ' %s %s,' "$p" "$(dpkg-query -W -f='${Version}' "$p")"; done) $(ffmpeg -version | head -1 | cut -d' ' -f1-3)"
 }
 
@@ -46,6 +42,13 @@ start_pipewire() {
     pipewire >"$FM_WORK/pipewire.log" 2>&1 & PW=$!; PIDS="$PIDS $PW"
     until_ok 100 "PipeWire socket" test -S "$XDG_RUNTIME_DIR/pipewire-0"
     wireplumber >"$FM_WORK/wireplumber.log" 2>&1 & WP=$!; PIDS="$PIDS $WP"
+    # The session manager keeps the default output in this object. Before it exists, `pactl set-default-sink` is "Not supported".
+    # Ten seconds by the clock: one pw-cli can take half a second.
+    end=$(($(date +%s) + 10))
+    until timeout 5 pw-cli ls Metadata 2>/dev/null | grep -q 'metadata.name = "default"'; do
+        [ "$(date +%s)" -lt "$end" ] || until_ok 1 "session manager that keeps a default output" false
+        sleep 0.1
+    done
     # NO_PULSE=1: PipeWire without its PulseAudio server.
     [ -z "${NO_PULSE:-}" ] || { until_ok 100 "session manager" sh -c "pw-cli ls Client | grep -q WirePlumber"; return 0; }
     pipewire-pulse >"$FM_WORK/pulse.log" 2>&1 & PP=$!; PIDS="$PIDS $PP"
