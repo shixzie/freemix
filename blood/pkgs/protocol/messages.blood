@@ -750,6 +750,7 @@ pub struct SnapshotMessage {
     /// More than the rows above when they did not fit in this record.
     pub shortcut_count: u16 = 0,
     pub receipts: ReceiptMark = ReceiptMark {},
+    pub fade_to_black_settings: FadeToBlackSettings = FadeToBlackSettings {},
 }
 
 pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } {
@@ -760,6 +761,7 @@ pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } 
     msg.validate_routes()?
     msg.validate_banks()?
     msg.validate_displays()?
+    msg.validate_fade_settings()?
     if msg.transition_elapsed_frames > msg.transition_duration_frames {
         fail WireError.InvalidField { field: "transition_elapsed_frames", value: "past end" }
     }
@@ -1154,6 +1156,7 @@ pub enum CommandPayload {
     Undo { expected_edit: u64 }
     Redo { expected_edit: u64 }
     SetEditLock { scope: EditLockScope, locked: bool }
+    FadeToBlackSettings { operation: FadeToBlackSettingsCommand }
 }
 
 pub fn CommandPayload.token(payload: CommandPayload) -> str {
@@ -1218,6 +1221,7 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .Undo { .. } => "undo",
         .Redo { .. } => "redo",
         .SetEditLock { .. } => "set_edit_lock",
+        .FadeToBlackSettings { operation } => operation.token(),
     }
 }
 
@@ -1327,6 +1331,7 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
         .ClearLogicalOutput { slot } => if WireLogicalOutputSlot.new(slot.number).is_none() {
             fail WireError.InvalidField { field: "slot", value: "${slot.number}" }
         },
+        .FadeToBlackSettings { operation } => operation.validate()?,
         .MultiviewSet { slot, definition } => {
             if slot < 1 || slot > 2 || (definition is .Some(d) && !d.is_valid()) {
                 fail WireError.InvalidField { field: "multiview", value: "invalid slot or definition" }
@@ -1499,6 +1504,8 @@ pub enum EventPayload {
     ScriptRemoved { script: u64 }
     ScriptRunChanged { script: u64, frame: u64, run: ScriptRunStatus }
     EditLockChanged { edit_locks: EditLockStatus, history: EditHistoryStatus }
+    /// All of them, as in a snapshot.
+    FadeToBlackSettingsChanged { settings: FadeToBlackSettings }
 }
 
 pub fn EventPayload.kind(payload: EventPayload) -> str {
@@ -1546,6 +1553,7 @@ pub fn EventPayload.kind(payload: EventPayload) -> str {
         .ScriptRemoved { .. } => "script_removed",
         .ScriptRunChanged { .. } => "script_run_changed",
         .EditLockChanged { .. } => "edit_lock_changed",
+        .FadeToBlackSettingsChanged { .. } => "fade_to_black_settings_changed",
     }
 }
 
@@ -1652,6 +1660,12 @@ pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireEr
                 fail invalid_display()
             }
             validate_display_routes(slots)?
+        }
+        if kind == "fade_to_black_settings_changed" {
+            let .Ok(.FadeToBlackSettingsChanged { settings }) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else {
+                fail bad_fade_settings("event")
+            }
+            settings.validate()?
         }
     }
 }

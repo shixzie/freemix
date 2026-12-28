@@ -1,0 +1,62 @@
+namespace freemix.protocol
+
+test "fade settings: the exact words of the commands on the wire" {
+    let rows: Vec<(FadeToBlackSettingsCommand, str, str)> = [
+        (.Output { output: WireOutputId { value: 5_000_000_000 }, affected: false }, "fade_to_black_output",
+            "{\"FadeToBlackSettings\":{\"operation\":{\"Output\":{\"output\":5000000000,\"affected\":false}}}}"),
+        (.OutputDuration { output: WireOutputId { value: 2 }, duration_frames: .Some(45) }, "fade_to_black_output_duration",
+            "{\"FadeToBlackSettings\":{\"operation\":{\"OutputDuration\":{\"output\":2,\"duration_frames\":45}}}}"),
+        (.OutputDuration { output: WireOutputId { value: 2 }, duration_frames: .None }, "fade_to_black_output_duration",
+            "{\"FadeToBlackSettings\":{\"operation\":{\"OutputDuration\":{\"output\":2,\"duration_frames\":null}}}}"),
+        (.Curve { curve: .EaseInOut }, "fade_to_black_curve", "{\"FadeToBlackSettings\":{\"operation\":{\"Curve\":{\"curve\":\"EaseInOut\"}}}}"),
+    ]
+    for (operation, token, text) in rows {
+        let payload = CommandPayload.FadeToBlackSettings { operation }
+        assert std.json.encode(payload) == text
+        assert std.json.decode<CommandPayload>(text)? == payload && payload.token() == token
+        let request = ClientMessage.Command(media_command(payload))
+        assert decode_client_line(encode_client_line(request)?)? == request
+    }
+}
+
+test "fade settings: an unknown curve, no output and a length out of range are refused" {
+    assert (try std.json.decode<CommandPayload>("{\"FadeToBlackSettings\":{\"operation\":{\"Curve\":{\"curve\":\"Bounce\"}}}}")).is_err()
+    let two = WireOutputId { value: 2 }
+    let none = WireOutputId { value: 0 }
+    let bad: Vec<FadeToBlackSettingsCommand> = [.Output { output: none, affected: true }, .OutputDuration { output: none, duration_frames: .None },
+        .OutputDuration { output: two, duration_frames: .Some(0) }, .OutputDuration { output: two, duration_frames: .Some(3_601) }]
+    for operation in bad { assert (try media_command(.FadeToBlackSettings { operation }).validate()).is_err() }
+    for frames in [1u32, 3_600] { media_command(.FadeToBlackSettings { operation: .OutputDuration { output: two, duration_frames: .Some(frames) } }).validate()? }
+    for word in ["linear", "ease", "smooth"] { assert fade_curve_of(word) is .Some(c) && fade_curve_word(c) == word }
+    assert fade_curve_of("bounce").is_none()
+}
+
+test "fade settings: a snapshot and an event carry them, and only outputs of the show" {
+    let one = out1()
+    let settings = FadeToBlackSettings { excluded_outputs: [one], output_durations: [FadeToBlackOutputDuration { output: one, duration_frames: 90 }], curve: .Smoothstep }
+    let text = "{\"excluded_outputs\":[${one.value}],\"output_durations\":[{\"output\":${one.value},\"duration_frames\":90}],\"curve\":\"Smoothstep\"}"
+    assert std.json.encode(settings) == text
+    let event = EventPayload.FadeToBlackSettingsChanged { settings: settings.clone() }
+    assert std.json.encode(event) == "{\"FadeToBlackSettingsChanged\":{\"settings\":${text}}}"
+    assert std.json.decode<EventPayload>(std.json.encode(event))? == event && event.kind() == "fade_to_black_settings_changed"
+
+    let snapshot = test_snapshot()
+    snapshot.fade_to_black_settings = settings.clone()
+    let line = encode_server_line(.Snapshot(snapshot.clone()))?
+    assert decode_server_line(line)? == .Snapshot(snapshot.clone())
+    // One that does not tell them has none.
+    let plain = std.json.encode(test_snapshot())
+    let cut = plain.replace(",\"fade_to_black_settings\":{\"excluded_outputs\":[],\"output_durations\":[],\"curve\":\"Linear\"}", "")
+    assert cut.len() < plain.len() && std.json.decode<SnapshotMessage>(cut)? == test_snapshot()
+
+    assert settings.duration(one) == .Some(90) && !settings.affects(one)
+    let far = WireOutputId { value: 900 }
+    assert settings.duration(far).is_none() && settings.affects(far)
+    snapshot.fade_to_black_settings.excluded_outputs = [far]
+    assert (try snapshot.validate()).is_err()
+    let twice = settings.clone()
+    twice.excluded_outputs = [one, one]
+    let zero = settings.clone()
+    zero.output_durations[0].duration_frames = 0
+    assert (try twice.validate()).is_err() && (try zero.validate()).is_err()
+}

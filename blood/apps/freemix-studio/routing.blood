@@ -3,6 +3,7 @@ namespace freemix_studio_main
 priv fn routing_help() -> str {
     let out = "  ${freemix.routing.DISPLAY_USAGE}\n"
     out.push("  ${freemix.routing.ROUTE_USAGE}\n")
+    out.push("  ${freemix.routing.FADE_SETTINGS_USAGE}\n")
     out.push("    Grid cells: program, preview, input:ID, mix:N, output:SLOT. Use --control or --project.\n")
     out.push("    Graphics and admin can edit and inspect hardware. Display list shows public signals only.\n")
     out.push("  ${freemix.routing.MIX_USAGE}\n")

@@ -435,6 +435,7 @@ pub fn command_payload_to_engine_plan(
             }] })
         },
         .ClearLogicalOutput { slot } => .Ok(ControlCommandPlan { commands: [.DisableLogicalOutput { slot: slot.number }] }),
+        .FadeToBlackSettings { operation } => fade_settings_plan(operation),
         .SetDisplayOutput { slot, config } => {
             if !config.is_valid() {
                 return .Err(ControlRefusal.invalid("display", "invalid_display", "invalid display configuration"))
@@ -705,7 +706,7 @@ pub fn payload_required_action(
         .Disc { .. } | .PageNavigate { .. } | .Media { .. } => freemix.auth.Action.MediaTransport,
         .ConfigureMedia { .. } | .LiveLanSet { .. } | .MultiviewSet { .. } | .SetLogicalOutput { .. }
         | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } | .ClearDisplayOutput { .. }
-        | .Undo { .. } | .Redo { .. } => freemix.auth.Action.EditProject,
+        | .Undo { .. } | .Redo { .. } | .FadeToBlackSettings { .. } => freemix.auth.Action.EditProject,
         .SetEditLock { .. } => .SetEditLock,
         .Playlist { operation: .Set { .. } | .Times { .. } } => .EditProject,
         .Playlist { .. } => freemix.auth.Action.PlaylistControl,

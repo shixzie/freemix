@@ -53,7 +53,8 @@ pub fn scheduled_domains(command: EngineCommand) -> Vec<EngineDomain> {
     match command {
         .SetSecondaryMix { .. } | .SecondaryMix { .. } | .ApplyMixEffect { .. }
         | .SetLogicalOutput { .. } | .DisableLogicalOutput { .. } | .SetLogicalOutputSource { .. }
-        | .SetLogicalOutputAudio { .. } => [EngineDomain.Switcher, EngineDomain.Audio].to_vec(),
+        | .SetLogicalOutputAudio { .. } | .SetFadeToBlackCurve { .. } | .SetFadeToBlackOutput { .. }
+        | .SetFadeToBlackOutputDuration { .. } => [EngineDomain.Switcher, EngineDomain.Audio].to_vec(),
         .StreamStart { .. } | .StreamStop { .. } | .StreamRestart { .. } | .SetLiveLan { .. }
         | .SetStreamArmed { .. } | .AddStream { .. } | .RemoveStream { .. } => [EngineDomain.Stream].to_vec(),
         .RecordStart { .. } | .RecordStop { .. } | .ArmRecorder { .. } => [EngineDomain.Record].to_vec(),
