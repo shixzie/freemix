@@ -89,7 +89,10 @@ priv fn build_trigger_board_pane(root: Ref, picks: Ref) -> TriggerBoardPane need
     plugin_desk_button(mut b, root, picks, TB_ARM, 15.0, 370.0, 150.0)
     plugin_desk_button(mut b, root, picks, TB_DISARM, 163.0, 370.0, 170.0)
     plugin_desk_button(mut b, root, picks, TB_DISARM_ALL, 331.0, 370.0, 150.0)
-    let arming = text_line(root, 20.0, 404.0, 640.0)
+    // Two lines of text.
+    let arming = text_line(root, 20.0, 402.0, 640.0)
+    OutputKit.frame(arming.view, spot(20.0, 402.0, 640.0, 32.0))
+    OutputKit.truncate(arming.view, 0)
 
     let editor = text_line(root, 20.0, 436.0, 640.0, true)
     tb_caption(mut t, root, "When", "Cuándo", 20.0, 464.0, 66.0)

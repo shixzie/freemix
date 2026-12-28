@@ -3723,7 +3723,9 @@ schema 77).
   cue it starts at once, is left out, and the other steps are done. So "10
   frames before the end: Next" plays every item once. A shortcut with
   nothing else in it is not fired then and makes no revision. A script and
-  the steps of a cue after a wait act as they are written.
+  the steps of a cue after a wait act as they are written. A Restart so
+  cannot repeat an item from inside its transition. A Pause is not left
+  out: at the hand-over it stops the item that has just begun.
 - The native daemon composites the outgoing and incoming decoders on the
   CPU into the list input's picture and mixes their sound with the
   transition's gains; the next item's file is opened ahead (prefetched) so

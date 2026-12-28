@@ -192,6 +192,7 @@ test "input trigger list: an item that gives way fires nothing that it had passe
 /// Shortcut 2 with these steps, on a list that has just left the item of the returned cue.
 priv fn tli_late(actions: Vec<freemix.model.CueAction>) -> (ShowState, u64) {
     let show = tli_show()
+    show.media_lists[0].list.options.loop_list = true
     show.shortcuts.push(freemix.model.Shortcut { id: 2, name: "Late", action: .Actions { actions: actions.clone() } })
     let cue = show.media_lists[0].cue_generation
     let events: Vec<EngineEvent> = []

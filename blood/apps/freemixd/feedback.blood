@@ -2,7 +2,7 @@ namespace freemixd_main
 
 priv enum AdvanceTurn {
     Taken
-    /// The journal is at another append and did not take this one.
+    /// The journal is at another append, or commands wait for it. They were pressed first.
     Busy
     Failed
 }
@@ -11,6 +11,8 @@ priv enum AdvanceTurn {
 /// between the decoder reaching a mark and the command's revision check.
 priv fn auto_advance(mut core: freemix.control.ControlCore, input: freemix.types.InputId, from: u32) -> AdvanceTurn
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    // Also when the disk has just finished: a Pause must stop this item and not the next one.
+    if core.commands_wait() { return .Busy }
     let caller = freemix.ingress.CallerContext { principal_id: 5, session_id: 5, role: .Operator, via: .Some(.Playout) }
     let id = caller.scoped_key("advance-${core.server.log_id}-${input.value}-${core.now_frame}")
     let cmd = freemix.protocol.CommandMessage {
@@ -25,8 +27,6 @@ priv fn auto_advance(mut core: freemix.control.ControlCore, input: freemix.types
     if result is .Err(.Pending) {
         // Under way: the item has changed long before the reader asks again.
         if core.in_flight(cmd.idempotency_key) { return .Taken }
-        // Nobody keeps it. The host's queue must not take the next free place from it.
-        core.want_journal_turn()
         return .Busy
     }
     if result is .Ok(.Accepted { .. }) && core.revision() > before { .Taken } else { .Failed }
@@ -82,6 +82,13 @@ priv fn commit_media_steps(
         }
     }
     core.observe_media_delivery()
+    advance_lists(mut core, media, steps)
+}
+
+/// The items that reached their end. Returns how many could not be changed.
+priv fn advance_lists(
+    mut core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, steps: [MediaStep],
+) -> u64 needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     let failures = 0u64
     for step in steps {
         let .Advance { input, from } = step else { continue }

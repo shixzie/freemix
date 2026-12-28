@@ -394,7 +394,12 @@ priv fn tbl_touch(mut s: TbLink, event: freemix.protocol.DurableEvent) -> TblTou
             | "live_lan_changed" | "multiview_changed" | "secondary_mix_changed" | "secondary_mix_live" | "stinger_slots_changed" | "playlist_changed"
             | "logical_output_changed" | "display_output_changed" | "replay_changed" | "reel_changed" | "reel_removed" | "paged_changed" | "media_changed"
             | "script_run_changed" => .Nothing,
-        "trigger_edit_changed" | "cue_changed" | "script_changed" | "script_removed" | "title_changed" | "input_lifecycle_changed" => .Read,
+        "trigger_edit_changed" | "cue_changed" | "script_changed" | "script_removed" | "title_changed" => .Read,
+        // Also an edit of a list. Its sums can be the same after it.
+        "input_lifecycle_changed" => {
+            tbl_list_unread(mut s.list)
+            .Read
+        }
         "shortcut_changed" => {
             let .Ok(.ShortcutChanged { change, total, .. }) = (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) else { return .Names }
             // Every fire is an event, also those of an armed rule.
@@ -489,7 +494,7 @@ priv fn tbl_accept(mut s: TbLink, line: str, now_ms: u64) needs { freemix.client
                 // Another show, or the same one opened again, has revisions and
                 // rules of its own.
                 // An event that is not known here can have changed a list.
-                s.list.desk = .None
+                tbl_list_unread(mut s.list)
                 if s.known.is_some() && s.known != s.server {
                     s.epoch += 1
                     s.list = TblList {}
@@ -686,8 +691,7 @@ priv fn trigger_board_link_job(mut s: TbLink, job: TbJob, now_ms: u64) needs { f
 
 priv fn trigger_board_link_frame(s: TbLink) -> TbFrame {
     let live = s.phase == .Live || s.synced_at != 0
-    let shortcuts: Vec<TbShortcut> = s.entries.map { row => TbShortcut { id: row.id, name: row.name.clone(), enabled: row.enabled, own: row.needs_selection,
-        media: row.run is .Actions { steps } && steps.contains(.Media) } }
+    let shortcuts: Vec<TbShortcut> = s.entries.map { row => TbShortcut { id: row.id, name: row.name.clone(), enabled: row.enabled, own: row.needs_selection } }
     let view = s.view.clone()
     // The next request must name the newest revision, which changed nothing here.
     if !s.stale && view is .Some(read) { view = .Some(freemix.ui.TriggerDeskView { revision: s.revision, ..read.clone() }) }

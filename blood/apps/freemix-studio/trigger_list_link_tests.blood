@@ -172,10 +172,15 @@ test "trigger board: a rule at the start of the transition or before it is not e
     let data = tbt_data(.Admin, tbt_sheet(rules, true))
     data.blends = tbl_list_blends(desk)
     let s = tbt_state(data)
-    assert tb_arming_text(s, data).en == "2 ARMED. Rule 2 fires early in 3 items, when the transition to the next one starts."
+    assert tb_arming_text(s, data).en == "2 ARMED. Rule 2 fires when the transition starts in 3 items. A Next, Previous or Restart of this list is left out there."
     for (frames, early) in [(14u32, 3u64), (15, 0), (30, 0)] {
         rules[1].event = .PlaybackRemaining { frames }
         assert tb_early(data, tbt_sheet(rules).rows[1]) == early
+    }
+    // On the frame on which the list goes on the rule is not early, but a Next of the list is left out as well.
+    for (frames, count) in [(14u32, 3u64), (15, 3), (16, 0)] {
+        rules[1].event = .PlaybackRemaining { frames }
+        assert tb_early(data, tbt_sheet(rules).rows[1], true) == count
     }
     sheet.options.auto_next = false
     desk.sheet = .Some(sheet.clone())
@@ -184,30 +189,31 @@ test "trigger board: a rule at the start of the transition or before it is not e
     assert tb_arming_text(s, data) == tb_arm_text(s)
 }
 
-test "trigger board: a rule with a media step is told that the list goes first" {
-    let sheet = tllt_fading(true)
-    sheet.rows[3].played_ms = .Some(20_000)
-    let desk = freemix.ui.ListEditDesk { input: 2, revision: .Some(5), sheet: .Some(sheet.clone()), rows: sheet.rows.clone() }
-    let rules = tllt_rules()
-    let data = tbt_data(.Admin, tbt_sheet(rules, true))
-    data.blends = tbl_list_blends(desk)
-    data.shortcuts[0].media = true
-    let line = tb_arming_text(tbt_state(data), data)
-    assert line.en == "2 ARMED. Rule 2: the list goes on first in 3 items, so a Next of this list is left out."
-    assert line.es == "2 ARMADAS. Regla 2: la lista pasa antes en 3 elementos y se omite un Siguiente de ella."
-    // On the frame of the hand-over the list is first as well. An item that is followed by a cut is not counted.
-    for (frames, count) in [(15u32, 3u64), (16, 0)] {
-        rules[1].event = .PlaybackRemaining { frames }
-        assert tb_early(data, tbt_sheet(rules).rows[1]) == count
-    }
-}
-
-test "trigger board: a shortcut's media step is known from the show" {
+test "trigger board: after an edit of the list its rows are read again, though its sums are the same" {
     provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
         let r = tblt_new(tllt_rules())
-        r.link.entries = [freemix.protocol.ShortcutEntry { id: 3, name: "On", run: .Actions { steps: [.Take, .Media] } },
-            freemix.protocol.ShortcutEntry { id: 4, name: "Take", run: .Actions { steps: [.Take] } },
-            freemix.protocol.ShortcutEntry { id: 5, name: "Script", run: .Script { script: 1 } }]
-        assert (trigger_board_link_frame(r.link).data.shortcuts.map { row => row.media }) == [true, false, false]
+        tblt_pass(mut r)?
+        td_hello(.Operator)?
+        let _ = tblt_serve(mut r)?
+        let sheet = tllt_fading(false)
+        for row in mut sheet.rows { row.uri = .None }
+        tllt_reply(r.link.list.id, .Items { sheet: sheet.clone() })?
+        tblt_pass(mut r)?
+        assert r.port.data.blends == [15, 0, 15]
+        r.now += TBL_LIST_MS
+        tblt_pass(mut r)?
+        let sums = tllt_asked()
+        assert sums.len() == 1 && sums[0].part is .Items { search, .. } && search == LBL_NO_ROWS
+        // Item 3 now comes in with the fade of the list. The answer on its way is older than that.
+        td_inject(td_batch(r.link.revision + 1, .InputLifecycleChanged {
+            change: .Renamed { input: freemix.protocol.WireInputId { value: 2 }, name: "List" }, history: freemix.protocol.EditHistoryStatus.empty() }))?
+        tllt_reply(sums[0].request_id, .Items { sheet: sheet.clone() })?
+        tblt_pass(mut r)?
+        let rows = tllt_asked()
+        assert rows.len() == 1 && rows[0].part is .Items { search, .. } && search.is_empty()
+        sheet.rows[2].transition = .None
+        tllt_reply(rows[0].request_id, .Items { sheet })?
+        tblt_pass(mut r)?
+        assert r.port.data.blends == [15, 15, 15]
     }
 }

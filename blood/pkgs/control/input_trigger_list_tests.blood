@@ -186,6 +186,7 @@ test "trigger authority list: Next inside the fade leaves every item of a loop i
     }
 }
 
+/// A guard: this was so before a late Next was left out.
 test "trigger authority list: with a cut Next comes at its own frame" {
     provide { CueClockTestHost } {
         let core = itl_five(.Cut, 10, [itl_next()])?
