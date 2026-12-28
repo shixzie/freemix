@@ -427,6 +427,7 @@ priv fn tps_reason(code: str, issue: str) -> str {
         "field_in_use" => "An element still shows this field. Change that first. / Un elemento aún muestra este campo. Cámbialo antes.",
         "no_picture_slot" => "This preset has no place for a logo. / Este modelo no tiene lugar para un logotipo.",
         "out_of_range" => "A size or position is out of range. / Un tamaño o una posición está fuera de rango.",
+        "text_too_long" => "The text is too long: a field holds at most 4096 characters. / El texto es demasiado largo: un campo admite 4096 caracteres como máximo.",
         "design_too_large" | "content_too_large" => "The title would be too large. / El título sería demasiado grande.",
         "duplicate_input" => "Another input has this number. Type a free one. / Otra entrada tiene este número. Escribe uno libre.",
         "invalid_design" | "invalid_design_command" => "The title would not be valid like this. / El título no sería válido así.",

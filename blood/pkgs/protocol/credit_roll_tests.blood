@@ -4,7 +4,7 @@ priv fn crp_ticker(right: bool, roll: Option<WireDesignRoll>) -> WireDesignEleme
     WireDesignElement { kind: .Ticker { field: 1, right, speed: 90, gap: 7, at_ms: 3, roll }, ..tdp_element(1) }
 }
 
-priv fn crp_text(chars: u64, last: str) -> str fails { std.bytes.Malformed } {
+priv fn crp_text(chars: u64, last: str) -> str fails { std.Malformed } {
     let out = std.bytes.Bytes.new()
     for _ in 0..chars { out.push_byte('a') }
     out.push_str(last)

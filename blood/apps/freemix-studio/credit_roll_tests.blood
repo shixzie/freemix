@@ -36,17 +36,41 @@ test "studio credit roll: a speed with uneven steps names an even one, and the p
     for row in cases { assert tpl_uneven_steps(row.0, row.1) == row.2 }
     let (s, data) = crs_page()
     let hint = template_board_hint(s, data, .En)
-    assert hint.contains("steps of 4 and 5 pixels") && hint.contains("125 px/s")
+    assert hint.contains("steps of 4 and 5 pixels of the title") && hint.contains("125 px/s")
     assert template_board_hint(s, data, .Es).contains("pasos de 4 y 5")
     assert tpl_type(mut s, .Speed, "125") && !template_board_hint(s, data, .En).contains("steps of")
+    // A roll names what an even speed does not cure.
+    assert !template_board_hint(s, data, .En).contains("shimmer")
+    tpl_turn(mut s, .Toward)
+    tpl_turn(mut s, .Toward)
+    assert tpl_slot_text(s, .Toward).starts_with("Up, again") && template_board_hint(s, data, .En).contains("as large as the show")
+    assert template_board_hint(s, data, .Es).contains("pueden temblar")
+}
+
+test "studio credit roll: the size of a title with a roll says what another size does" {
+    let (s, data) = crs_page()
+    let _ = tpl_choose(mut s, .Sheet)
+    assert !template_board_hint(s, data, .En).contains("shimmer")
+    let sheet = tplt_sheet(5)
+    sheet.elements.push(tplt_element(4, 0, 0, 2, .Ticker { field: 1, right: false, speed: 120, gap: 80, at_ms: 0, roll: .Some(freemix.protocol.WireDesignRoll { once: true }) }))
+    tplt_recount(mut sheet)
+    let rolling = tplt_data(2, sheet)
+    tpl_sync(mut s, rolling)
+    assert template_board_hint(s, rolling, .En).contains("as large as the show")
 }
 
 test "studio title desk: a credit roll that has ended is said beside the channel that is still on" {
     let data = tt_data()
     data.view.ended_rolls = [2]
-    assert !title_desk_air_text(data, 2).contains("ROLL")
+    // On air inside a scene: no channel shows it by itself.
+    assert title_desk_air_text(data, 2) == "ROLL HAS ENDED"
     tt_air(mut data, 3, 2)
     assert title_desk_air_text(data, 2) == "ON AIR 3, ROLL HAS ENDED" && title_desk_air_text(data, 2, .Es) == "AL AIRE 3, CRÉDITOS TERMINADOS"
     data.view.ended_rolls.clear()
     assert title_desk_air_text(data, 2) == "ON AIR 3"
+}
+
+test "studio credit roll: a text that is too long is refused with the limit" {
+    let said = tps_reason("conflict", "text_too_long")
+    assert tplt_both(said) && said.contains("${freemix.titles.MAX_TITLE_TEXT_CHARS}") && said != tps_reason("conflict", "other")
 }
