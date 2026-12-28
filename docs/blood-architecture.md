@@ -311,10 +311,11 @@ drawn (section 2.5), mixes the sound and hands both to the outputs. One tick may
 64 script actions and 32 automation actions.
 
 Slow work has workers of its own: images, titles, LUTs, grade previews, imports, replay
-files, and the files of recordings. For recordings the show thread cuts FFmpeg's output
-into whole fragments and hands them to four disk workers (`record_desk.blood`). A disk that
-falls more than 10 seconds or 128 MiB behind loses whole fragments, and the manifest says
-so.
+files, and the files of recordings. For recordings one worker reads the pipes of all their
+encoders (`record_pipe.blood`), cuts FFmpeg's output into whole fragments and hands them to
+four disk workers (`record_desk.blood`). The show thread only asks how far they are. A disk
+that falls more than 10 seconds or 128 MiB behind (up to 512 MiB for the codecs of a `.mov`)
+loses whole fragments, and the manifest says so.
 
 One journal worker handles normal appends and checkpoints. The show can keep
 rendering the last committed state while a draft awaits its receipt. A writer
