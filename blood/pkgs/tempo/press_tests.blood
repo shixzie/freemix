@@ -1,0 +1,86 @@
+namespace freemix.tempo
+
+// A gesture reaches the clock when its record is on the disk. The beat belongs
+// under the finger all the same, however long that took.
+
+priv fn press_grid() -> freemix.clock.FrameCadence {
+    freemix.clock.FrameCadence.new(freemix.types.FrameRate { num: 50, den: 1 }, freemix.clock.ClockTime.from_nanos(0))
+}
+
+priv fn press_close(a: i64, b: i64) -> bool { (a - b).abs() <= 2 }
+
+test "beat press: a tap that the disk held for three pictures still puts the beat under the finger" {
+    let t = Transport.new(freemix.types.TempoSetup { milli_bpm: 90_000 })?
+    let frames = press_grid()
+    t.sample(0, frames, 0)?
+    for n in 0..3u64 {
+        // Pressed at n * 500 ms, applied 60 ms later.
+        t.sample(n * 25 + 3, frames, n * 500 + 60)?
+        t.control(.Tap, 1, n * 500)?
+    }
+    assert t.frame.now.milli_bpm == 120_000
+    // 60 ms are 0.12 of a beat at 120 BPM.
+    assert press_close(t.frame.now.beat_phase, 120_000)
+}
+
+test "beat press: a tap held for more than half a beat keeps its own beat and not the next" {
+    // 400 ms are 0.8 of a beat at 120 BPM: the nearest beat at the landing is the wrong one.
+    let t = Transport.new(freemix.types.TempoSetup { milli_bpm: 120_000 })?
+    let frames = press_grid()
+    t.sample(0, frames, 0)?
+    for n in 0..4u64 {
+        t.sample(n * 25 + 20, frames, n * 500 + 400)?
+        t.control(.Tap, 1, n * 500)?
+        assert t.frame.now.milli_bpm == 120_000 && press_close(t.frame.position, n.to_i64() * BEAT + 800_000)
+    }
+}
+
+test "beat press: the old tempo says which beat was tapped, and the new one counts from there" {
+    // The third beat of 90 BPM is at 2 s. A second later the music is at 4.5.
+    let c = Clock.new(90_000, Meter {}, 0)?
+    c.tapped(Tapped { milli_bpm: 180_000, on_beat: true }, 3_000_000_000, 1_000_000_000)?
+    assert c.position(3_000_000_000) == 6 * BEAT
+}
+
+test "beat press: start, resync, continue and position count from the press, and a stopped clock stays where it is put" {
+    let frames = press_grid()
+    let t = Transport.new(freemix.types.TempoSetup { milli_bpm: 120_000 })?
+    // Pressed at 1000 ms, shown at 1300 ms: 0.6 of a beat.
+    t.sample(65, frames, 1_300)?
+    t.control(.Start, 1, 1_000)?
+    assert press_close(t.frame.position, 600_000)
+    // The music is at 1.1 beats at 1550 ms. The nearest beat then is 1, though it is 1.7 when the record lands.
+    t.sample(93, frames, 1_860)?
+    t.control(.Resync, 1, 1_550)?
+    assert press_close(t.frame.position, 1_620_000)
+    t.control(.Position { sixteenths: 16 }, 1, 1_610)?
+    assert press_close(t.frame.position, 4_500_000)
+    t.control(.Stop, 1, 1_860)?
+    t.control(.Position { sixteenths: 8 }, 1, 1_000)?
+    assert !t.frame.running && t.frame.position == 2 * BEAT
+    t.sample(100, frames, 2_000)?
+    t.control(.Continue, 1, 1_900)?
+    assert t.frame.running && press_close(t.frame.position, 2_200_000)
+    t.sample(110, frames, 2_200)?
+    assert press_close(t.frame.position, 2_600_000)
+}
+
+test "beat press: a press since the last picture lies ahead of it, and a stamp of another clock is bounded" {
+    let frames = press_grid()
+    let t = Transport.new(freemix.types.TempoSetup { milli_bpm: 120_000 })?
+    t.sample(50, frames, 1_000)?
+    t.control(.Start, 1, 1_010)?
+    // Nothing reads a place before the first beat.
+    assert t.frame.position == 0 && t.frame.now.phrase == 1 && t.frame.now.beat == 1
+    t.sample(51, frames, 1_020)?
+    assert press_close(t.frame.position, 20_000)
+    t.control(.Resync, 1, 1_030)?
+    t.sample(52, frames, 1_040)?
+    assert press_close(t.frame.position, 20_000)
+    // 2 s at 120 BPM are four beats; 100 ms are a fifth of one.
+    t.sample(5_000, frames, 100_000)?
+    t.control(.Start, 1, 0)?
+    assert press_close(t.frame.position, 4 * BEAT)
+    t.control(.Position { sixteenths: 4 }, 1, 9_000_000)?
+    assert press_close(t.frame.position, 800_000)
+}

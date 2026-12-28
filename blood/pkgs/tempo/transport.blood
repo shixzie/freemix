@@ -15,6 +15,9 @@ pub struct BeatFrame {
     pub lost: bool = false
 }
 
+priv const MAX_GESTURE_LATE_MS: u64 = 2_000
+priv const MAX_GESTURE_EARLY_MS: u64 = 100
+
 @derive(Copy, Eq)
 priv struct TimedPulse { pulse: MidiPulse, received_ms: u64 }
 
@@ -80,7 +83,8 @@ pub fn Transport.status(t: Transport) -> freemix.types.TempoStatus {
 }
 
 priv fn refresh_beat(mut f: BeatFrame) {
-    if f.running { f.position = f.clock.position(f.at_ns) }
+    // A start pressed since the picture has its first beat just ahead.
+    if f.running { f.position = std.num.max<i64>(f.clock.position(f.at_ns), 0) }
     f.now = beat_at(f.clock, f.position)
 }
 
@@ -107,6 +111,16 @@ pub fn Transport.connected(mut t: Transport, here: bool) {
     if t.connected == here { return }
     t.connected = here
     if !here { interrupt_transport(mut t) }
+}
+
+/// How long before the sampled picture a gesture was made, in nanoseconds of
+/// the show. The journal holds a command until the disk has it, so this is
+/// mostly the time of the disk. Below zero, it came after the picture. The
+/// bounds keep a stamp of another clock from throwing the music about.
+priv fn Transport.gesture_age(t: Transport, received_ms: u64) -> i64 {
+    let late = std.num.min<u64>(t.last_ms.saturating_sub(received_ms), MAX_GESTURE_LATE_MS)
+    let early = std.num.min<u64>(received_ms.saturating_sub(t.last_ms), MAX_GESTURE_EARLY_MS)
+    (late.to_i64() - early.to_i64()) * 1_000_000
 }
 
 priv fn place_beat(mut f: BeatFrame, value: i64, at: u64, run: bool) fails { Error } {
@@ -177,23 +191,31 @@ pub fn Transport.sample(mut t: Transport, frame: u64, frames: freemix.clock.Fram
     refresh_beat(mut t.frame)
 }
 
-/// Live performance gestures leave the durable setup untouched.
+/// Live performance gestures leave the durable setup untouched. What puts the
+/// beat somewhere puts it at the press, not at the picture that shows it.
 pub fn Transport.control(mut t: Transport, action: freemix.types.BeatAction, principal: u64, received_ms: u64) fails { Error } {
     if t.setup.follow_midi || !action.is_valid() { fail Error.Tempo }
     let at = t.frame.at_ns
     let bpm = t.frame.clock.tempo()
+    let age = t.gesture_age(received_ms)
+    let since = beats_of(age, bpm)
     match action {
         .Arm { .. } | .Cancel => fail Error.Tempo,
-        .Start => place_beat(mut t.frame, 0, at, true)?,
+        .Start => place_beat(mut t.frame, since, at, true)?,
         .Stop => if t.frame.running { place_beat(mut t.frame, t.frame.position, at, false)? },
-        .Continue => if !t.frame.running { place_beat(mut t.frame, t.frame.position, at, true)? },
-        .Position { sixteenths } => place_beat(mut t.frame, sixteenths.to_i64() * (BEAT / 4), at, t.frame.running)?,
+        .Continue => if !t.frame.running { place_beat(mut t.frame, t.frame.position + since, at, true)? },
+        .Position { sixteenths } => {
+            // A stopped clock stays exactly where it is put.
+            let to = sixteenths.to_i64() * (BEAT / 4)
+            let run = t.frame.running
+            place_beat(mut t.frame, if run { to + since } else { to }, at, run)?
+        }
         .Halve => t.frame.clock.set_tempo(bpm / 2, at)?,
         .Double => t.frame.clock.set_tempo(bpm * 2, at)?,
         .Nudge { milli_bpm } => t.frame.clock.set_tempo(bpm + milli_bpm, at)?,
         .Resync => {
             if !t.frame.running { fail Error.Time }
-            t.frame.clock.beat_is_now(at)?
+            t.frame.clock.beat_is_now(at, age)?
             t.frame.epoch += 1
         }
         .Tap => {
@@ -202,7 +224,7 @@ pub fn Transport.control(mut t: Transport, action: freemix.types.BeatAction, pri
                 t.taps = TapTempo.new()
                 t.tapper = .Some(principal)
             }
-            if t.taps.tap(received_ms * 1_000_000) is .Some(tap) { t.frame.clock.tapped(tap, at)? }
+            if t.taps.tap(received_ms * 1_000_000) is .Some(tap) { t.frame.clock.tapped(tap, at, age)? }
         }
     }
     refresh_beat(mut t.frame)
