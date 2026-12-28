@@ -1,11 +1,13 @@
 #!/bin/sh
 # IN-028, RC-004: system-wide keys of a real X server hold and stop a PTZ camera through freemix-desktop, keymap listen and the
-# real daemon. xdotool presses them; the camera is a model on the network, judged by its motors. Without
-# one of its packages it ends with NEEDS and 77, which is no pass.
+# real daemon. xdotool presses them; the camera is a model on the network, judged by its motors. Needs no root
+# and installs nothing: a missing package ends it with NEEDS and 77, which is no pass.
 . tools/e2e/lib.sh
 need_binary freemixd; need_binary freemix-cli; need_binary freemix-desktop
 need python3
-for tool in Xvfb xdotool xprop setxkbmap; do command -v $tool >/dev/null 2>&1 || lacks_packages xvfb xdotool x11-utils x11-xkb-utils; done
+missing=""
+for pair in Xvfb:xvfb xdotool:xdotool xprop:x11-utils setxkbmap:x11-xkb-utils; do command -v "${pair%%:*}" >/dev/null 2>&1 || missing="$missing ${pair#*:}"; done
+[ -z "$missing" ] || lacks "the packages$missing; nothing was tested"
 echo "VERSIONS xvfb $(dpkg-query -W -f='${Version}' xvfb), xdotool $(dpkg-query -W -f='${Version}' xdotool)"
 unset WAYLAND_DISPLAY
 Xvfb :74 -screen 0 800x600x24 -nolisten tcp >"$FM_WORK/xvfb.log" 2>&1 & X=$!
