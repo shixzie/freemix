@@ -192,7 +192,7 @@ test "reel sound: two clients that both found the same free ID make one reel, an
             let first = wire_spec(6, [wire_clip(1, 1, 100, 0)])
             let second = wire_spec(6, [wire_clip(1, 2, 100, 0)])
             second.name = "other"
-            for (spec, made) in [(first, true), (second, false)] {
+            for (spec, made) in [(first.clone(), true), (second.clone(), false)] {
                 let edit = freemix.protocol.ReelEdit { reel: spec.id, base: .New, name: spec.name.clone(), clips: spec.clips.clone() }
                 let answer = tell_reel(mut w, "/t", .Edit { edit })
                 if made { assert answer == ci_reel(6) } else { assert rs_why(answer).starts_with("reel_exists") }
