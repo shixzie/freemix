@@ -151,11 +151,17 @@ pub fn script_action_to_command(
             }
             .Ok(.MediaControl { input: id, operation: mapped })
         }
-        .Page { .. } => .Err(reject_unavailable(
-            "page",
-            "paged_unsupported",
-            "paged input navigation is not supported by this engine",
-        )),
+        .Page { input, operation } => {
+            let id = resolve_script_input(show, input)?
+            let turn: PageTurn = match operation {
+                .Next => .Next
+                .Previous => .Previous
+                .First => .First
+                .Last => .Last
+                .Goto(page) => .Goto { page }
+            }
+            .Ok(.TurnPage { input: id, turn })
+        }
         // Scripts count clocks in nanoseconds, the engine in milliseconds.
         .Clock { name, operation } => match operation {
             .Start => .Ok(.ControlClock { name: name.clone(), operation: .Start }),

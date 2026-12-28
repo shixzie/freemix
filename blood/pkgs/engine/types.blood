@@ -781,6 +781,8 @@ pub enum EngineCommand {
     SetZoneRules { clocks: Vec<freemix.model.ProductionClockZone>, starts: Vec<freemix.clock.ZoneRules> }
     MediaConfigure { input: freemix.types.InputId, config: freemix.playback.MediaSourceConfig }
     MediaControl { input: freemix.types.InputId, operation: MediaTransportOperation }
+    /// Asks the host for a page turn. See `page_orders.blood`.
+    TurnPage { input: freemix.types.InputId, turn: PageTurn }
     SetMediaPlayback { input: freemix.types.InputId, settings: freemix.model.MediaPlaybackSettings }
     /// `Select` is a live operation; the rest are project edits.
     EditMediaList { edit: MediaListEdit }
@@ -1003,6 +1005,8 @@ pub struct ShowState {
     pub titles: Vec<ShowTitle>
     pub media: Vec<ShowMedia>
     pub media_lists: Vec<ShowMediaList> = []
+    /// Page turns for the host to carry out. Never saved.
+    pub page_orders: PageOrders = PageOrders {}
     pub playlist: freemix.model.Playlist
     /// Decoder end signal, tagged with the airing that received it.
     pub playlist_end: Option<u64> = .None

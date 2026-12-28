@@ -41,7 +41,7 @@ priv fn ca_reason(issue: str) -> freemix.ui.GuideText {
         "not_a_title" => ca_text("A title step needs a title input.", "Un paso de título necesita una entrada de título."),
         "not_media" => ca_text("A media step needs a media file.", "Un paso de medio necesita un archivo de medios."),
         "script_unsupported" => ca_text("A cue cannot run a script.", "Un cue no puede ejecutar un script."),
-        "page_unsupported" => ca_text("A cue cannot turn pages.", "Un cue no puede pasar páginas."),
+        "not_a_slideshow" => ca_text("A page step needs a slideshow.", "Un paso de página necesita una presentación."),
         "invalid_delay" => ca_text("The pause does not fit the show's frame rate.", "La pausa no encaja con la velocidad del proyecto."),
         "too_many" => ca_text("No more fit here.", "Aquí no caben más."),
         "invalid_name" => ca_text("The server does not take this name.", "El servidor no admite este nombre."),

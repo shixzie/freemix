@@ -2677,9 +2677,20 @@ generic paged-input step.
   `action=goto` with a zero-based `page`, steps a paged input; it is a live
   operation (switcher authority) realized on the next frame, and answered by
   the durable event `page_navigated` (`input`, `frame`, `action`[, `page`]).
-  Next and Previous wrap when the slideshow loops. A cue action
-  `page.<input>.<next|previous|first|last>` or `page.<input>.goto.<page>`
-  steps it from a cue list.
+  Next and Previous stop at the first and the last page, also when the
+  slideshow loops. A script turns pages with `page_next`, `page_previous`,
+  `page_first`, `page_last` and `page_goto`; a cue step (`page` with a
+  zero-based page) and a shortcut step (`goto` or `first`) go to one page.
+  Scripts, cues and shortcuts need the right of the media transport. Accepted
+  means that the turn is ordered: the picture reader carries it out before
+  its next picture, in the given order, and two orders on one frame are two
+  turns. An order waits up to 300 frames for a slideshow that still loads.
+  It is not saved, so no restart turns a page again. Any other input is
+  refused `invalid_command` (field `input`, `not_a_slideshow`), a closed one
+  as `conflict`. A shortcut step with `next`, `previous` or `last` is refused
+  `unsupported_command` when it is saved: let the shortcut run a script. An
+  input that a cue's page step names cannot be replaced by anything but a
+  slideshow (`conflict`, `cue_reference`).
 - A snapshot's `still_states` (0 to 256) announces one `still_state` per
   image and slideshow input, in input order, after the `shortcut_state`
   records: `revision`, `input`, the source fields as above, and the page
@@ -2894,9 +2905,8 @@ shows a PDF or a presentation one page at a time, stepped with the generic
   `invalid_command` (field `input`, `not_paged`); a document whose count is
   not known yet is refused retryable `unavailable` (field `input`,
   `pages_unknown`). Pages are counted from 1 to 10,000. The page is saved
-  with the project and restored on restart. A cue action
-  `page.<input>.<action>` steps a document the same way when its cue fires,
-  and an input a cue steps must stay a slideshow or a document.
+  with the project and restored on restart. Scripts,
+  cues and shortcuts turn the pages of slideshows only.
 - The page count, title, and notes come from the asset's bytes only (a PDF
   is parsed; a presentation package's XML is
   read, counting hidden slides), so journal replay resolves every page step

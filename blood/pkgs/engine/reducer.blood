@@ -438,6 +438,8 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.titles = source.titles.clone()
     target.media = source.media.clone()
     target.media_lists = source.media_lists.clone()
+    // The count goes on, or the host would take new orders for old ones.
+    target.page_orders.rows.clear()
     target.playlist = source.playlist.clone()
     target.playlist_end = source.playlist_end
     target.cues = source.cues.clone()
@@ -1460,6 +1462,10 @@ fn apply_command_body(
             apply_media_control(mut show, input, operation, mut events)?
             .Ok(.None)
         }
+        .TurnPage { input, turn } => {
+            order_page_turn(mut show, input, turn)?
+            .Ok(.None)
+        }
         .SetMediaPlayback { input, settings } => {
             apply_media_settings(mut show, input, settings, mut events)?
             .Ok(.None)
@@ -2433,11 +2439,10 @@ pub fn cue_action_to_command(
                 .Previous => .Ok(.MediaControl { input: id, operation: .Previous }),
             }
         }
-        .Page { .. } => .Err(reject_unavailable(
-            "page",
-            "paged_unsupported",
-            "paged input navigation is not supported by this engine",
-        )),
+        .Page { input, page } => {
+            let id = resolve_input_target(show, input, selected)?
+            .Ok(.TurnPage { input: id, turn: .Goto { page } })
+        }
         .Stream { target, on } => if on {
             .Ok(.StreamStart { target })
         } else {

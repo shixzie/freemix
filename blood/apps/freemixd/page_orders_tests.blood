@@ -1,0 +1,109 @@
+namespace freemixd_main
+
+// Memory-backed files, inert queues and in-process fibers only.
+
+priv fn po_order(mut show: freemix.engine.ShowState, input: freemix.types.InputId, turn: freemix.engine.PageTurn) {
+    let out = freemix.engine.step(show, .TurnPage { input, turn })
+    assert out.accepted()
+    show = out.show
+}
+
+/// Three pages, 10, 20 and 30 red, as the first input.
+priv fn po_deck() -> freemix.model.Project needs { std.sys.Fs } fails { image.Error, std.sys.IoError, BootError } {
+    put_timed("a.png", 10, 0)?
+    put_timed("b.png", 20, 0)?
+    put_timed("c.png", 30, 0)?
+    timed_project([.Slideshow { config: deck_settings(["asset://pics/a.png", "asset://pics/b.png", "asset://pics/c.png"]) }])?
+}
+
+test "page orders: the reel turns once for each order, in their order, and both ends hold" {
+    provide { std.sys.MemFs, TimedImageQueue.Live } {
+        let p = po_deck()?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[0].id
+        let timed = mount_timed(show, p, 1)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let order: Vec<u64> = []
+        settle_timed(mut timed, mut order)?
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed_red(frames, id.value) == .Some(10)
+
+        po_order(mut show, id, .Next)
+        timed_turn(mut timed, mut show, mut frames)
+        assert page_position(timed, id) == .Some(PagePosition { page: 1, count: 3 })
+        // The order stays in the show for a while and is not carried out again.
+        for _ in 0..10 { timed_turn(mut timed, mut show, mut frames) }
+        assert show.page_orders.rows.len() == 1 && timed_red(frames, id.value) == .Some(20)
+
+        po_order(mut show, id, .First)
+        po_order(mut show, id, .Previous)
+        timed_turn(mut timed, mut show, mut frames)
+        assert page_position(timed, id) == .Some(PagePosition { page: 0, count: 3 })
+        // Two on one frame are two pages, and a third finds the end.
+        for _ in 0..3 { po_order(mut show, id, .Next) }
+        timed_turn(mut timed, mut show, mut frames)
+        assert page_position(timed, id) == .Some(PagePosition { page: 2, count: 3 })
+        po_order(mut show, id, .Goto { page: 1 })
+        timed_turn(mut timed, mut show, mut frames)
+        assert page_position(timed, id) == .Some(PagePosition { page: 1, count: 3 })
+        po_order(mut show, id, .Goto { page: 99 })
+        timed_turn(mut timed, mut show, mut frames)
+        assert page_position(timed, id) == .Some(PagePosition { page: 2, count: 3 }) && timed.turner.waiting.is_empty()
+        close_timed_images(mut timed)
+
+        // The same show read again starts on its first page and turns nothing.
+        let again = freemix.engine.from_project(p)?
+        let fresh = mount_timed(again, p, 1)?
+        settle_timed(mut fresh, mut order)?
+        for _ in 0..3 { timed_turn(mut fresh, mut again, mut frames) }
+        assert page_position(fresh, id) == .Some(PagePosition { page: 0, count: 3 })
+        // A count that went back is a new show, whose first order counts.
+        fresh.turner.seen = 9
+        po_order(mut again, id, .Last)
+        timed_turn(mut fresh, mut again, mut frames)
+        assert page_position(fresh, id) == .Some(PagePosition { page: 2, count: 3 })
+        close_timed_images(mut fresh)
+    }
+}
+
+test "page orders: an order waits while the pages load, and not for ever or for a closed show" {
+    provide { std.sys.MemFs, TimedImageQueue.Live } {
+        let p = po_deck()?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[0].id
+        let timed = mount_timed(show, p, 1)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let order: Vec<u64> = []
+        // A show handed over to a new reader belongs to nobody for a moment.
+        let generation = show.inputs[0].generation
+        settle_timed(mut timed, mut order)?
+        timed_turn(mut timed, mut show, mut frames)
+        show.inputs[0].generation = generation + 1
+        po_order(mut show, id, .Next)
+        po_order(mut show, id, .Next)
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed.turner.waiting.len() == 2 && page_position(timed, id) == .Some(PagePosition { page: 0, count: 3 })
+        show.inputs[0].generation = generation
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed.turner.waiting.is_empty() && page_position(timed, id) == .Some(PagePosition { page: 2, count: 3 })
+
+        // One that never finds its reader is given up.
+        show.inputs[0].generation = generation + 1
+        po_order(mut show, id, .First)
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed.turner.waiting.len() == 1
+        show.current_frame += freemix.engine.PAGE_ORDER_FRAMES
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed.turner.waiting.is_empty()
+        show.inputs[0].generation = generation
+        timed_turn(mut timed, mut show, mut frames)
+        assert page_position(timed, id) == .Some(PagePosition { page: 2, count: 3 })
+
+        // Closed before its turn: the order goes with the reader.
+        po_order(mut show, id, .First)
+        show.inputs[0].lifecycle.closed = true
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed.turner.waiting.is_empty() && page_position(timed, id).is_none()
+        close_timed_images(mut timed)
+    }
+}

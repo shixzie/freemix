@@ -1,0 +1,48 @@
+namespace freemixd_main
+
+// Carries out the page turns that scripts, cues and shortcuts ordered in the
+// show (RC-010, RC-017), by the same `turn_page` as an operator's command.
+
+pub struct PageTurner {
+    /// Serial of the newest order that was read.
+    seen: u64 = 0
+    waiting: Vec<freemix.engine.PageOrder> = []
+}
+
+priv fn page_order_navigation(turn: freemix.engine.PageTurn) -> freemix.protocol.PagedNavigation {
+    match turn {
+        .Next => .Next,
+        .Previous => .Previous,
+        .First => .First,
+        .Last => .Last,
+        .Goto { page } => .Goto(page),
+    }
+}
+
+/// Whether the order may still be carried out. It waits for a slideshow that
+/// still loads or changes hands, but a turn that comes much too late would
+/// surprise.
+priv fn page_order_stands(show: freemix.engine.ShowState, order: freemix.engine.PageOrder) -> bool {
+    let .Some(i) = show.input_index(order.input) else { return false }
+    !show.inputs[i].lifecycle.closed && show.inputs[i].saved_kind is .Some(.Slideshow { .. }) &&
+        show.current_frame >= order.frame && show.current_frame - order.frame <= freemix.engine.PAGE_ORDER_FRAMES
+}
+
+/// Call it before the pictures of a frame are drawn. Each order acts once, in
+/// the order given; one that waits holds back the later ones of its input.
+priv fn carry_page_orders(mut timed: TimedImages, show: freemix.engine.ShowState) {
+    // A count that went back belongs to a show that was opened anew.
+    if show.page_orders.last < timed.turner.seen { timed.turner.seen = 0 }
+    let due = timed.turner.waiting.clone()
+    for order in show.page_orders.rows { if order.serial > timed.turner.seen { due.push(order) } }
+    timed.turner.seen = show.page_orders.last
+    let left: Vec<freemix.engine.PageOrder> = []
+    for order in due {
+        if !page_order_stands(show, order) { continue }
+        let input = order.input
+        let turned = !(left.any { row => row.input == input }) && owned_page_reel(timed, show, input).is_some() &&
+            turn_page(mut timed, input, page_order_navigation(order.turn)).is_some()
+        if !turned { left.push(order) }
+    }
+    timed.turner.waiting = move left
+}

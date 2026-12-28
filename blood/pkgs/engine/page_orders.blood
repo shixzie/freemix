@@ -1,0 +1,79 @@
+namespace freemix.engine
+
+// Page turns that a script, a cue or a shortcut asks for (RC-010, RC-017).
+// Where a slideshow stands is known to its picture reader alone, so the show
+// only holds the order, and the host turns the page before its next picture.
+// Accepted means ordered: a turn past either end leaves the page as it is,
+// as it does for an operator. Nothing of this is saved, so no restart turns
+// a page again.
+
+/// The moves of an operator's page step.
+@derive(Copy, Eq, Show)
+pub enum PageTurn {
+    Next
+    Previous
+    First
+    Last
+    /// Counted from 0.
+    Goto { page: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct PageOrder {
+    /// Counts the orders of all inputs from 1, so that two turns on one frame
+    /// are two and none is carried out twice.
+    pub serial: u64
+    pub input: freemix.types.InputId
+    pub turn: PageTurn
+    /// The frame of the show when it was ordered.
+    pub frame: u64
+}
+
+@derive(Eq, Show)
+pub struct PageOrders {
+    /// Serial of the newest order.
+    pub last: u64 = 0
+    /// The newest orders, oldest first.
+    pub rows: Vec<PageOrder> = []
+}
+
+pub const MAX_PAGE_ORDERS: u64 = 1_024
+/// The host reads the orders on every picture and lets one wait this long for
+/// a slideshow that still loads. Older ones are done.
+pub const PAGE_ORDER_FRAMES: u64 = 300
+
+/// Only a slideshow has pages that the host can turn. A disc has chapters,
+/// which its own commands choose, and no project may name it in a page step.
+priv fn has_pages(row: ShowInput) -> bool { row.saved_kind is .Some(.Slideshow { .. }) }
+
+priv fn reject_no_pages(input: freemix.types.InputId) -> freemix.command.Rejection {
+    reject_invalid("input", "not_a_slideshow", "input ${input.value} is not a slideshow")
+}
+
+/// Like the transport of a movie it is a live action: no padlock holds it and
+/// undo does not know it.
+priv fn order_page_turn(mut show: ShowState, input: freemix.types.InputId, turn: PageTurn) -> Result<(), freemix.command.Rejection> {
+    let at = require_input_index(show, input)?
+    if !has_pages(show.inputs[at]) { return .Err(reject_no_pages(input)) }
+    check_input_open(show, input)?
+    let now = show.current_frame
+    show.page_orders.rows.retain { row => row.frame + PAGE_ORDER_FRAMES >= now }
+    if show.page_orders.rows.len() >= MAX_PAGE_ORDERS {
+        return .Err(reject_unavailable("input", "too_many_page_turns", "too many page turns at once"))
+    }
+    show.page_orders.last += 1
+    show.page_orders.rows.push(PageOrder { serial: show.page_orders.last, input, turn, frame: now })
+    .Ok(())
+}
+
+/// The cue list that turns pages of `input`. The project would not open
+/// again if the input became anything else.
+priv fn cue_turning_pages(show: ShowState, input: freemix.types.InputId) -> Option<u64> {
+    for row in show.cues {
+        let .Some(saved) = row.saved.clone() else { continue }
+        for cue in saved.cues {
+            for action in cue.actions { if action.is_page() && action.input() == .Some(input) { return .Some(row.list) } }
+        }
+    }
+    .None
+}

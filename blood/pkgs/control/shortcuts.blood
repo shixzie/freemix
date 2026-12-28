@@ -62,7 +62,13 @@ priv fn shortcut_saved_step(action: freemix.protocol.WireCueAction) -> Result<fr
         .Preview { .. } => .Err(no_shortcut_action("a Preview selection")),
         .OverlayOff { .. } => .Err(no_shortcut_action("an overlay off")),
         .FadeToBlack { .. } => .Err(no_shortcut_action("a fade to black")),
-        .Page { .. } => .Err(no_shortcut_action("page navigation")),
+        .Page { input, navigation } => match navigation {
+            .Goto(page) => .Ok(.Page { input: shortcut_saved_target(input), page }),
+            .First => .Ok(.Page { input: shortcut_saved_target(input), page: 0 }),
+            // The project's step holds a page number and no direction.
+            .Next | .Previous | .Last => .Err(ControlRefusal.unsupported("action", "action_unsupported",
+                "a shortcut can go to a page by its number; for the next, previous or last page let it run a script")),
+        },
         .Wait { .. } | .Delay { .. } => .Err(no_shortcut_action("a wait")),
     }
 }
