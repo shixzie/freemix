@@ -149,7 +149,7 @@ pub fn FxSlot.state(s: FxSlot) -> FxState {
     if s.child is .None { return if s.starts == 0 { .Starting } else { .Waiting } }
     if !s.ready { return .Starting }
     if s.pace.slow { return .Slow }
-    if s.pace.on() { .On } else { .Warming }
+    if pace_on(s.pace) { .On } else { .Warming }
 }
 
 pub fn FxSlot.report(s: FxSlot) -> FxReport {
@@ -444,7 +444,7 @@ priv fn FxSlot.hear(mut s: FxSlot, head: FxHead, pid: i32, now_us: u64) needs { 
             s.showable = s.state() == .On
             s.drawn += 1
             s.last_us = now_us.saturating_sub(at)
-            s.pace.count(s.last_us, s.budget_us, now_us)
+            pace_count(mut s.pace, s.last_us, s.budget_us, now_us)
             s.done = .Some(FxPicture { number: head.number, width: head.width, height: head.height, pixels: move pixels })
         }
     }

@@ -7,14 +7,15 @@ test "visual edits: the statistics have the whole words of a compile error" {
     rack.slots.push(VisualBinding { key: "wash", inputs: 1, source: VisualInput { id, owner: 0 },
         link: freemix.live_video.VisualLink { target, input: id, width: 64, height: 32, generation: 1 } })
     let told = "ISF compile error at 0:31: no function with name 'missingInk'"
-    provide { VwEdits([freemix.live_effects.Edit.Refused { detail: told.clone() }]) } {
+    let refused: Vec<freemix.live_effects.Edit> = [.Refused { detail: told.clone() }]
+    provide { VwEdits(refused) } {
         let _ = visual_result(mut rack.slots[0], 0, 1)
-        assert vw_notices(rack) == [told] && rack.slots[0].refused == 1
+        assert vw_notices(rack) == [told.clone()] && rack.slots[0].refused == 1
     }
     provide { VwEdits([freemix.live_effects.Edit.Recovered, .Unavailable { detail: freemix.live_effects.TOO_SLOW }, .Recovered]) } {
         // It takes back its own words only.
         let _ = visual_result(mut rack.slots[0], 0, 2)
-        assert vw_notices(rack) == [told]
+        assert vw_notices(rack) == [told.clone()]
         let _ = visual_result(mut rack.slots[0], 0, 3)
         assert vw_notices(rack) == ["The effect is too slow: its layer is plain until it keeps up"]
         let _ = visual_result(mut rack.slots[0], 0, 4)

@@ -58,6 +58,6 @@ test "fx look: the order names a folder, a file, its inputs and a picture that c
     let .Some(order) = look_order(["/host", "--look", "/fx", "wash.fs", "1", "6", "card.png"]) else { return assert false }
     assert order.leaf == "wash.fs" && order.inputs == 1 && order.frames == 6 && order.images == ["card.png"]
     for (inputs, frames) in [("3", "6"), ("x", "6"), ("1", "0"), ("1", "101"), ("1", "")] {
-        assert look_order(["/host", "--look", "/fx", "wash.fs", inputs, frames]).is_none()
+        assert look_order(["/host", "--look", "/fx", "wash.fs", inputs.clone(), frames.clone()]).is_none()
     }
 }

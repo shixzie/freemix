@@ -40,9 +40,10 @@ priv struct Pace {
     answered_us: u64 = 0
 }
 
-priv fn Pace.on(p: Pace) -> bool { !p.slow && p.warm >= p.need }
+/// Its pictures are shown.
+priv fn pace_on(p: Pace) -> bool { !p.slow && p.warm >= p.need }
 
-priv fn Pace.fall(mut p: Pace) {
+priv fn pace_fall(mut p: Pace) {
     p.slow = true
     p.warm = 0
     p.late = 0
@@ -52,13 +53,13 @@ priv fn Pace.fall(mut p: Pace) {
 }
 
 /// One answer that took `took_us` and came at `now_us`.
-priv fn Pace.count(mut p: Pace, took_us: u64, budget_us: u64, now_us: u64) {
+priv fn pace_count(mut p: Pace, took_us: u64, budget_us: u64, now_us: u64) {
     let timely = took_us <= budget_us
-    if p.on() {
+    if pace_on(p) {
         p.late = if timely { p.late.saturating_sub(1) } else { p.late + LATE_COST }
         p.steady = p.steady.saturating_add(1)
         if p.steady >= STEADY_PICTURES { p.again = AGAIN_PICTURES }
-        if p.late >= LATE_LIMIT { p.fall() }
+        if p.late >= LATE_LIMIT { pace_fall(mut p) }
         return
     }
     if p.slow {
@@ -70,5 +71,5 @@ priv fn Pace.count(mut p: Pace, took_us: u64, budget_us: u64, now_us: u64) {
     p.tried_us += if p.answered_us != 0 && since < PAUSE_US { since } else { took_us }
     p.answered_us = now_us
     p.warm = if timely { p.warm + 1 } else { 0 }
-    if p.warm < p.need && p.tried_us >= WARM_US { p.fall() }
+    if p.warm < p.need && p.tried_us >= WARM_US { pace_fall(mut p) }
 }

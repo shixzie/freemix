@@ -7,7 +7,7 @@ priv fn pace_run(mut p: Pace, mut now_us: u64, answers: str, times: u64 = 1) {
     for _ in 0..times {
         for i in 0..answers.len() {
             now_us += 20_000
-            p.count(if answers.byte(i) == 't' { 5_000 } else { PACE_BUDGET + 1 }, PACE_BUDGET, now_us)
+            pace_count(mut p, if answers.byte(i) == 't' { 5_000 } else { PACE_BUDGET + 1 }, PACE_BUDGET, now_us)
         }
     }
 }
@@ -16,9 +16,9 @@ test "effect pace: five in time in a row end the warm-up, and a late one starts 
     let p = Pace {}
     let now = 1_000_000u64
     pace_run(mut p, mut now, "ttttlttt")
-    assert !p.on() && !p.slow
+    assert !pace_on(p) && !p.slow
     pace_run(mut p, mut now, "tt")
-    assert p.on()
+    assert pace_on(p)
 }
 
 test "effect pace: the warm-up is judged by its time of drawing and not by the time between" {
@@ -29,12 +29,12 @@ test "effect pace: the warm-up is judged by its time of drawing and not by the t
         pace_run(mut p, mut now, "tl")
         now += 3_600_000_000
     }
-    assert !p.slow && !p.on() && p.tried_us < 2_000_000
+    assert !p.slow && !pace_on(p) && p.tried_us < 2_000_000
     // Ten seconds of pictures that never come in time are the end of it.
     pace_run(mut p, mut now, "l", 450)
     assert !p.slow
     pace_run(mut p, mut now, "l", 100)
-    assert p.slow && !p.on()
+    assert p.slow && !pace_on(p)
 }
 
 test "effect pace: every other picture late ends it, five in a row at once, and one in six never" {
@@ -42,15 +42,15 @@ test "effect pace: every other picture late ends it, five in a row at once, and 
     let now = 1_000_000u64
     pace_run(mut p, mut now, "ttttt")
     pace_run(mut p, mut now, "tttttl", 10_000)
-    assert p.on() && !p.slow
+    assert pace_on(p) && !p.slow
     let even = p
     let row = p
     pace_run(mut even, mut now, "tl", 5)
-    assert even.on()
+    assert pace_on(even)
     pace_run(mut even, mut now, "tl", 3)
-    assert even.slow && !even.on()
+    assert even.slow && !pace_on(even)
     pace_run(mut row, mut now, "ttttllll")
-    assert row.on()
+    assert pace_on(row)
     pace_run(mut row, mut now, "l")
     assert row.slow
 }
@@ -68,10 +68,10 @@ test "effect pace: a slow effect comes back after fifty in time, then after a hu
         pace_run(mut p, mut now, "t", need - 1)
         assert p.slow
         pace_run(mut p, mut now, "t")
-        assert p.on()
+        assert pace_on(p)
     }
     pace_run(mut p, mut now, "t", STEADY_PICTURES)
     pace_run(mut p, mut now, "lllllll")
     pace_run(mut p, mut now, "t", AGAIN_PICTURES)
-    assert p.on()
+    assert pace_on(p)
 }
