@@ -72,6 +72,7 @@ pub layer LocalizedBrowser(store: std.sync.Shared<std.sync.Mutex<Vec<Session>>>)
     freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ShowHost, TallyDesk, WebPreviews
 } {
     let room: std.sync.Mutex<RoomDesk> = room_desk()
+    let copies: std.sync.Mutex<DeskCopies> = desk_copies()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
@@ -83,6 +84,10 @@ pub layer LocalizedBrowser(store: std.sync.Shared<std.sync.Mutex<Vec<Session>>>)
         if !paired_path(path) { return http.App.handle(mut req) }
         if spoken_page(path) && language_wanted(req) is .Some(first) { return first }
         let tag = freemix.catalog.Catalogs.resolve(page_wanted(req)) ?? "en"
-        protect(localized(serve(req, path, store, room, true), tag, "web"), freemix.web_access.WebAccess.enabled(), path)
+        let reader = desk_reader(req, path, tag, store)
+        if desk_copy(copies, reader) is .Some(copy) { return protect(copy.clone(), freemix.web_access.WebAccess.enabled(), path) }
+        let page = localized(serve(req, path, store, room, true), tag, "web")
+        desk_keep(copies, reader, page)
+        protect(move page, freemix.web_access.WebAccess.enabled(), path)
     }
 }

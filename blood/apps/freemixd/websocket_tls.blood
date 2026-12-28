@@ -48,6 +48,8 @@ priv shareable service SecureSockets {
     /// What a session reads meanwhile does not count.
     fn reader() -> PeerAddress
     fn write(raw: i32, tx: std.bytes.Bytes, from: u64) -> SecureIo
+    /// After `Pass`: the socket itself took bytes.
+    fn wrote(raw: i32)
     /// Both answer false for a descriptor that is not one of ours.
     fn shut(raw: i32) -> bool
     fn close(raw: i32) -> bool
@@ -637,12 +639,14 @@ priv layer TlsSockets(table: std.sync.Shared<std.sync.Mutex<SecureState>>): Secu
                     }
                     sent
                 }
-                .None => {
-                    plain_write(mut st.plain, raw, now)
-                    SecureIo.Pass
-                }
+                .None => plain_write(st.plain, raw),
             }
         }
+    }
+
+    fn wrote(raw: i32) {
+        let now = secure_now()
+        table.with_mutex { mut st => plain_wrote(mut st.plain, raw, now) }
     }
 
     fn shut(raw: i32) -> bool {
@@ -674,7 +678,7 @@ priv layer TlsSockets(table: std.sync.Shared<std.sync.Mutex<SecureState>>): Secu
                 st.slots[i].base = interest
                 st.slots[i].asked = interest
             } else {
-                plain_watch(mut st.plain, raw, token, interest.contains(.Readable))
+                plain_watch(mut st.plain, raw, token)
             }
         }
     }
@@ -731,7 +735,11 @@ priv layer SecureNet: std.sys.Net needs { std.sys.Net, SecureSockets, SocketClos
 
     fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
         match SecureSockets.write(fd.borrow().raw_fd(), tx, from) {
-            .Pass => std.sys.Net.send_from(fd, tx, from)?,
+            .Pass => {
+                let n = std.sys.Net.send_from(fd, tx, from)?
+                if n > 0 { SecureSockets.wrote(fd.borrow().raw_fd()) }
+                n
+            }
             .Sent(n) => n,
             .Blocked => fail secure_error(.WouldBlock),
             .Data(_) | .Ended | .Failed => fail secure_error(.BrokenPipe),

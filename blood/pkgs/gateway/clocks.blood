@@ -11,6 +11,7 @@ priv const CLOCKS_REQUEST: str = "web-clocks"
 priv const BOARD_TITLE_PAGES: u64 = 8
 
 /// What a button sends, what that means and what stands on it. Nothing else is taken.
+/// The sign stands before the number in every language, so such a button has `dir='ltr'`.
 priv const CLOCK_STEPS: [(str, i64, str); 4] = [("-60000", -60_000, "−1 min"), ("-1000", -1_000, "−1 s"), ("1000", 1_000, "+1 s"), ("60000", 60_000, "+1 min")]
 priv const SCORE_STEPS: [(str, i64, str); 4] = [("-1", -1, "−1"), ("1", 1, "+1"), ("2", 2, "+2"), ("3", 3, "+3")]
 
@@ -76,7 +77,7 @@ priv fn clock_card(es: bool, caller: freemix.ingress.CallerContext, row: freemix
         out.push("<div class='row'>${desk_button("clock-start", tr(es, "Start", "Iniciar"), "class='main'", clock_off(caller, row, .Start))}")
         out.push(desk_button("clock-pause", tr(es, "Pause", "Pausar"), "", clock_off(caller, row, .Pause)))
         out.push("${desk_button("clock-reset", tr(es, "Reset", "Reiniciar"), "", clock_off(caller, row, .Reset))}</div><div class='row'>")
-        for step in CLOCK_STEPS { out.push(desk_button("clock-adjust", step.2, "data-on='${step.0}'", clock_off(caller, row, .Adjust { delta_ms: step.1 }))) }
+        for step in CLOCK_STEPS { out.push(desk_button("clock-adjust", step.2, "data-on='${step.0}' dir='ltr'", clock_off(caller, row, .Adjust { delta_ms: step.1 }))) }
         out.push("</div>")
         if caller.role.allows_transition() {
             out.push("<details><summary data-guide='desk.clock-times'>${tr(es, "Set the time", "Poner una hora")}</summary><label>${tr(es, "Time", "Tiempo")} ")
@@ -110,7 +111,8 @@ priv fn board_air(state: freemix.api.ApiStatusView, input: u64) -> freemix.ui.Sc
 /// Why the scores cannot be changed now, as the end of a `why.` key, or "".
 priv fn board_off(caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView, input: u64) -> str {
     if !caller.role.allows_edit() { return "score-role" }
-    if state.edit_locks.project { return "project" }
+    let held = rename_off(state, input)
+    if !held.is_empty() { return held }
     let air = board_air(state, input)
     if freemix.ui.scoreboard_air_refusal(air) is .None { return "" }
     if air.program { "program" } else { "score-channels" }
@@ -128,6 +130,23 @@ priv fn board_seen(desk: TitleDesk, fields: freemix.titles.TitleFieldSet, op: st
         _ => "${home}|${away}",
     }
     title_seal("s", "${desk.server}\n${desk.state.input.value}\n${text}")
+}
+
+/// Whether a step can count from what stands there. A new number can be typed over anything.
+priv fn board_counts(fields: freemix.titles.TitleFieldSet, op: str) -> bool {
+    let part: freemix.titles.ScoreboardPart = match op {
+        "score-home" => .HomeScore,
+        "score-away" => .AwayScore,
+        "period-step" => .Period,
+        _ => return true,
+    }
+    let .Some(id) = freemix.titles.scoreboard_desk_field(fields, part) else { return true }
+    for i in 0..fields.definitions.len() {
+        if fields.definitions[i].id != id { continue }
+        if op == "period-step" { return freemix.titles.scoreboard_desk_period(fields.values[i]).is_some() }
+        return freemix.titles.scoreboard_desk_score(fields.values[i]).is_some()
+    }
+    true
 }
 
 priv fn board_sport_word(preset: freemix.titles.ScoreboardPreset) -> str {
@@ -159,7 +178,7 @@ priv fn board_count(es: bool, desk: TitleDesk, fields: freemix.titles.TitleField
         out.push(desk_button(op, tr(es, "Previous", "Anterior"), "data-on='-1' ${seen}", off))
         out.push(desk_button(op, tr(es, "Next", "Siguiente"), "data-on='1' ${seen}", off))
     } else {
-        for step in SCORE_STEPS { out.push(desk_button(op, step.2, "data-on='${step.0}' ${seen}", off)) }
+        for step in SCORE_STEPS { out.push(desk_button(op, step.2, "data-on='${step.0}' dir='ltr' ${seen}", off)) }
     }
     out.push("</div>")
     if off.is_empty() {
@@ -340,6 +359,12 @@ priv fn board_press(token: str, caller: freemix.ingress.CallerContext, form: str
     let .Some(fields) = freemix.ui.scoreboard_desk_fields(desk.state) else { return .Err(clocks_unread()) }
     if field(form, "seen") != board_seen(desk, fields, op) {
         return .Err(room_no("Somebody changed this number meanwhile. Look, then press again.", "Alguien cambió este número mientras tanto. Mira y pulsa de nuevo."))
+    }
+    if !rename_off(state, desk.state.input.value).is_empty() {
+        return .Err(room_no("This title or the whole project is locked against edits.", "Este título o todo el proyecto está bloqueado contra cambios."))
+    }
+    if !board_counts(fields, op) {
+        return .Err(room_no("This is not a number now. Type a new one and press Set.", "Esto no es un número ahora. Escribe uno nuevo y pulsa Fijar."))
     }
     let sport = board_sport(field(form, "sport")) ?? freemix.titles.scoreboard_desk_preset(fields)
     match freemix.ui.scoreboard_desk_command(desk.state, board_air(state, desk.state.input.value), sport, [action]) {

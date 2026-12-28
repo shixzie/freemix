@@ -260,6 +260,7 @@ vmix_desks.sh	freemixd,freemix-cli,freemix-browser	mediamtx,chromium	900	IN-028,
 wasm_hostile.sh	freemixd,freemix-cli	-	900	RC-011	scripts	check	quiet
 wasm_storage.sh	freemixd,freemix-cli	-	900	RC-011	scripts	check	-
 web_clocks.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-007	web	check	chromium
+web_clocks_cost.sh	freemixd,freemix-cli	-	900	RC-007	web	check	-
 web_engines.sh	freemixd,freemix-cli,freemix-web-probe,freemix-verify	firefox,webkitgtk	900	RC-016,RC-018	web	check	-
 web_guests.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-003	web	check	chromium
 web_guidance_daemon.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-018	web	check	chromium

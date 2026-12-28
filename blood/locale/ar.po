@@ -8061,6 +8061,18 @@ msgctxt "web.6edf0f6c537b"
 msgid "The title is on several overlays. Turn the extra ones off."
 msgstr "العنوان على عدة طبقات. أوقف الزائد منها."
 
+msgctxt "web.6f213b97e329"
+msgid "This title or the whole project is locked against edits."
+msgstr "هذا العنوان أو المشروع كله مقفل ضد التعديل."
+
+msgctxt "web.65323ed9b004"
+msgid "This is not a number now. Type a new one and press Set."
+msgstr "هذا ليس رقمًا الآن. اكتب رقمًا جديدًا واضغط «ضبط»."
+
+msgctxt "web.03c0b461548f"
+msgid "This clock only shows a time. Choose a timer."
+msgstr "هذه الساعة تعرض وقتًا فقط. اختر مؤقتًا."
+
 msgctxt "web.054b79ba0855"
 msgid "Admit the guest first."
 msgstr "اسمح للضيف بالدخول أولاً."

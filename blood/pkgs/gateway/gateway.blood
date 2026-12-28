@@ -309,6 +309,7 @@ pub layer PairedBrowser: http.App needs {
     let store: std.sync.Shared<std.sync.Mutex<Vec<Session>>> = session_table()
     defer end_sessions(move store)
     let room: std.sync.Mutex<RoomDesk> = room_desk()
+    let copies: std.sync.Mutex<DeskCopies> = desk_copies()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
@@ -318,7 +319,11 @@ pub layer PairedBrowser: http.App needs {
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
         if paired_path(path) {
-            return protect(spoken(serve(req, path, store, room, true), page_spanish(req)), freemix.web_access.WebAccess.enabled(), path)
+            let reader = desk_reader(req, path, if page_spanish(req) { "es" } else { "en" }, store)
+            if desk_copy(copies, reader) is .Some(copy) { return protect(copy.clone(), freemix.web_access.WebAccess.enabled(), path) }
+            let page = spoken(serve(req, path, store, room, true), page_spanish(req))
+            desk_keep(copies, reader, page)
+            return protect(move page, freemix.web_access.WebAccess.enabled(), path)
         }
         http.App.handle(mut req)
     }

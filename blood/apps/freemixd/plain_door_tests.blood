@@ -4,7 +4,7 @@ namespace freemixd_main
 // `wt_*` come from websocket_tests.blood, `sa_*` from tls_identity_tests.blood.
 
 priv fn pdr_row(raw: i32, spoke: bool, answered: u64) -> PlainSeat {
-    PlainSeat { raw, token: .Some(std.sys.Token { raw: raw.to_u64() }), reads: true, spoke, answered }
+    PlainSeat { raw, token: .Some(std.sys.Token { raw: raw.to_u64() }), spoke, answered }
 }
 
 /// The socket that gives way to a newcomer at `now`, or 0.
@@ -22,9 +22,18 @@ test "plain door: the oldest silent connection gives way, then the one that wait
     assert pdr_leaves([pdr_row(1, true, 5_000), pdr_row(2, false, 9_000)].to_vec(), 9_900) == 0
     assert pdr_leaves([pdr_row(1, true, 5_000), pdr_row(2, false, 9_000)].to_vec(), 10_000) == 2
     assert pdr_leaves([pdr_row(1, true, 5_000), pdr_row(2, true, 6_000)].to_vec(), 10_000) == 1
-    // One whose answer is still being written would not notice its end.
-    let writing = PlainSeat { reads: false, ..pdr_row(1, true, 0) }
-    assert pdr_leaves([writing.clone(), pdr_row(2, true, 90_000)].to_vec(), 90_100) == 0
+}
+
+test "plain door: one that asks and does not read its answers gives way, and one that reads slowly stays" {
+    let p = PlainSeats { listener: 9, places: 2, rows: [pdr_row(1, true, 0), pdr_row(2, true, 0)].to_vec() }
+    // The second still takes a part of its answer now and then.
+    assert plain_write(p, 1) is .Pass && plain_write(p, 2) is .Pass
+    plain_wrote(mut p, 2, 4_000)
+    assert !plain_take(mut p, 3, 4_999) && plain_ready(p).is_empty()
+    assert plain_take(mut p, 3, 5_000)
+    // The server is told to turn to it, and finds its end where it wants to write.
+    let ready = plain_ready(p)
+    assert ready.len() == 1 && ready[0].raw == 1 && plain_write(p, 1) is .Failed && plain_write(p, 2) is .Pass
 }
 
 test "plain door: a place is free again when its connection closes or goes to a session" {
@@ -32,9 +41,9 @@ test "plain door: a place is free again when its connection closes or goes to a 
     assert plain_take(mut p, 1, 0) && plain_take(mut p, 2, 0) && !plain_take(mut p, 3, 0)
     plain_leave(mut p, 1)
     assert plain_take(mut p, 3, 0)
-    plain_watch(mut p, 2, .Some(std.sys.Token { raw: 2 }), true)
+    plain_watch(mut p, 2, .Some(std.sys.Token { raw: 2 }))
     assert !plain_take(mut p, 4, 0)
-    plain_watch(mut p, 2, .None, false)
+    plain_watch(mut p, 2, .None)
     // What a session reads later is not this table's.
     assert plain_take(mut p, 4, 0) && plain_read(mut p, 2) is .Pass && p.rows.len() == 2
 }
@@ -135,6 +144,72 @@ test "hostile: a full plain door still answers a new page, and a body that never
                         handle.release()
                         server.run()?
                         assert Story.notes() == ["", "", "hello false", "hello false", "0 false false false", "", "hello 0 false"].to_vec()
+                    }
+                }
+            } } }
+        }
+    }
+}
+
+/// Three pages at a door with three places ask, and their sockets take nothing of the answers.
+priv layer UnreadStory: http.Ticker needs { Story, Browsers, Pipes } {
+    let since: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        Browsers.pump()
+        if Story.ticks() > 20_000 { return .Stop }
+        let hello = std.bytes.of_str("GET /hello HTTP/1.1\r\nHost: example.test:8443\r\n\r\n")
+        let start = since.with { s => s }
+        match Story.step() {
+            0 => {
+                Pipes.block(true)
+                for _ in 0..3 { Browsers.say(Browsers.open(false), hello.view_of()) }
+                since.with { mut s => s = now_ms }
+                Story.advance(1, "")
+            }
+            1 => if now_ms - start > 4_000 {
+                let _ = Browsers.open(false)
+                Story.advance(2, "")
+            }
+            2 => {
+                if !Browsers.server_closed(3) { return .Continue }
+                Story.advance(3, "${Browsers.server_closed(0)}")
+            }
+            3 => if now_ms - start > 5_200 {
+                Browsers.say(Browsers.open(false), hello.view_of())
+                Story.advance(4, "")
+            }
+            4 => {
+                // It ends although its socket is still full.
+                if !Browsers.server_closed(0) { return .Continue }
+                Story.advance(5, "${Browsers.server_closed(1)} ${Browsers.server_closed(4)}")
+                Pipes.block(false)
+            }
+            _ => {
+                let .Some((_, body, _)) = wt_response(Browsers.heard(4)) else { return .Continue }
+                let .Some((_, late, _)) = wt_response(Browsers.heard(1)) else { return .Continue }
+                Story.advance(6, "${std.text.from_utf8_lossy(body.view_of())} ${std.text.from_utf8_lossy(late.view_of())} ${Browsers.heard(0).len()}")
+                return .Stop
+            }
+        }
+        .Continue
+    }
+}
+
+test "hostile: a page gets in at a plain door full of connections that ask and never read" {
+    provide { MemPipes, StoryBook, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        provide { PipeNet, PipePoll } {
+            let callers = std.sync.Shared.new_mutex<Vec<Caller>>(Vec.new_linear<Caller>())
+            defer hang_up(move callers)
+            let table = secure_table()
+            defer close_secure(move table)
+            table.with_mutex { mut st => { st.plain.places = 3 } }
+            provide { WebBrowsers(callers), RealCloser } { provide { KeepOpen } { provide { TlsSockets(table) } {
+                provide { SecureNet, SecurePoll } {
+                    provide { WtApp, http.Exchange.FromApp, UnreadStory, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+                        let (server, handle) = bind_plain(http.ServerConfig { port: 8443, tick_ms: .Some(1), drain_ms: 50 })?
+                        handle.release()
+                        server.run()?
+                        assert Story.notes() == ["", "", "false", "", "false false", "hello hello 0"].to_vec()
                     }
                 }
             } } }

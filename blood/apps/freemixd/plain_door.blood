@@ -20,14 +20,13 @@ priv const PLAIN_QUIET_MS: u64 = 5_000
 
 priv struct PlainSeat {
     raw: i32
-    /// The server's name for it, and whether the server waits to read. None until the server watches it.
+    /// The server's name for it. None until the server watches it.
     token: Option<std.sys.Token> = .None
-    reads: bool = false
     /// The client has sent something.
     spoke: bool = false
-    /// When it was last answered, or opened.
+    /// When it last took a part of an answer, or opened.
     answered: u64
-    /// It gave its place away. The server reads its end next and closes it.
+    /// It gave its place away. The server finds its end next, reading or writing, and closes it.
     leaving: bool = false
 }
 
@@ -43,12 +42,12 @@ priv fn plain_place(p: PlainSeats, raw: i32) -> Option<u64> {
 }
 
 /// Who gives way: one that has said nothing before one that has, and of each the one that waited longest. One
-/// that is being written to does not read its end, so it stays; the server ends it by itself.
+/// that asks and does not read its answers waits as well: nothing more of them can be sent to it.
 priv fn plain_yields(p: PlainSeats, now: u64) -> Option<u64> {
     let best: Option<u64> = .None
     for i in 0..p.rows.len() {
         let waited = now.saturating_sub(p.rows[i].answered)
-        if p.rows[i].leaving || !p.rows[i].reads || waited < (if p.rows[i].spoke { PLAIN_QUIET_MS } else { PLAIN_SILENT_MS }) { continue }
+        if p.rows[i].leaving || waited < (if p.rows[i].spoke { PLAIN_QUIET_MS } else { PLAIN_SILENT_MS }) { continue }
         let better = match best {
             .None => true,
             .Some(j) => if p.rows[i].spoke == p.rows[j].spoke { p.rows[i].answered < p.rows[j].answered } else { !p.rows[i].spoke },
@@ -72,14 +71,13 @@ priv fn plain_take(mut p: PlainSeats, raw: i32, now: u64) -> bool {
 
 /// The server watches it for `interest` under `token`. Without one it has let go of it: it closes it, or it
 /// went to a session.
-priv fn plain_watch(mut p: PlainSeats, raw: i32, token: Option<std.sys.Token>, reads: bool) {
+priv fn plain_watch(mut p: PlainSeats, raw: i32, token: Option<std.sys.Token>) {
     let .Some(i) = plain_place(p, raw) else { return }
     if token is .None {
         plain_leave(mut p, raw)
         return
     }
     p.rows[i].token = token
-    p.rows[i].reads = reads
 }
 
 priv fn plain_leave(mut p: PlainSeats, raw: i32) {
@@ -94,15 +92,21 @@ priv fn plain_read(mut p: PlainSeats, raw: i32) -> SecureIo {
     .Pass
 }
 
-priv fn plain_write(mut p: PlainSeats, raw: i32, now: u64) {
+/// Before a write: `Failed` for one that gave its place away, `Pass` to write to the socket.
+priv fn plain_write(p: PlainSeats, raw: i32) -> SecureIo {
+    if plain_place(p, raw) is .Some(i) && p.rows[i].leaving { .Failed } else { .Pass }
+}
+
+/// The socket took bytes. One that is full takes none, and its connection waits on.
+priv fn plain_wrote(mut p: PlainSeats, raw: i32, now: u64) {
     if plain_place(p, raw) is .Some(i) { p.rows[i].answered = now }
 }
 
-/// Those that the server must read once more, to find their end.
+/// Those that the server must turn to once more, to find their end.
 priv fn plain_ready(p: PlainSeats) -> Vec<std.sys.Token> {
     let out: Vec<std.sys.Token> = []
     for i in 0..p.rows.len() {
-        if p.rows[i].leaving && p.rows[i].reads && p.rows[i].token is .Some(token) { out.push(token) }
+        if p.rows[i].leaving && p.rows[i].token is .Some(token) { out.push(token) }
     }
     out
 }

@@ -1,5 +1,5 @@
 """The Clocks page as an operator on a tablet and an administrator use it. Every step is checked at the show itself."""
-import json, time
+import json, os, re, time
 import web_axe, web_daemon
 from web_cdp import check, story, wait
 
@@ -30,11 +30,10 @@ class Show(web_daemon.Daemon):
 
 
 def run(browser, held):
-    show = Show()
+    show = Show(media=("--sim", "--locale-dir", os.path.abspath("locale")))
     held.append(show.stop)
     status, _ = show.api("GET", "/clocks")
     check("the server has the page", status == 200, status)
-    at = show.url + "/clocks?lang=en"
 
     def enter(role, wide, high, phone, lang="en"):
         page = browser.page(browser.context(), wide, high, phone)
@@ -115,6 +114,26 @@ def run(browser, held):
         sport:'basketball',once:n.repeat(32)})}).then(a=>a.json());return (await Promise.all([send('a'),send('b')])).map(a=>[a.ok,a.why])})()""")
     check("one goal pressed on two pages counts once", sorted(a[0] for a in twice) == [False, True] and show.score() == "3-2 Q2", [twice, show.score()])
     wait("both pages agree", 5, lambda: board(desk) == board(tablet) == "3-2 Q2")
+
+    # In Arabic the page runs from right to left. A sign still stands before its number, and every refusal is in Arabic.
+    arabic = enter("admin", 1280, 900, False, "ar")
+    signs = """(bare=>[...document.querySelectorAll('[data-op=clock-adjust],[data-op=score-home]')].map(b=>{if(bare)b.removeAttribute('dir');
+        const at=i=>{const r=document.createRange();r.setStart(b.firstChild,i);r.setEnd(b.firstChild,i+1);return r.getBoundingClientRect().left};return [b.textContent,at(0)<at(1)]}))"""
+    drawn = arabic.run(signs + "(false)")
+    check("signs stand before their numbers in Arabic", arabic.run("document.documentElement.dir") == "rtl" and len(drawn) == 8 and all(ok for _, ok in drawn), drawn)
+    bare = arabic.run(signs + "(true)")
+    check("which they would not by themselves", not all(ok for _, ok in bare), bare)
+    got = show.agent("titles.get", {"title": str(show.title)}, "graphics-read")
+    show.agent("titles.setFields", {"title": str(show.title), "titleRevision": got["titleRevision"], "fields": [{"field": "90", "text": "Overtime"}]}, "edit")
+    wait("the period is a word", 10, lambda: board(arabic) == "3-2 Overtime")
+    press(arabic, button("period-step", "1"))
+    wait("a period that is no number is refused", 5, lambda: said(arabic))
+    check("in Arabic", not re.search("[A-Za-z]", said(arabic)), said(arabic))
+    arabic.run("(b=>{const d=b.closest('details');d.open=true;d.querySelector('input').focus();return 1})(document.querySelector(%s))" % json.dumps(button("period-set")))
+    arabic.type("2")
+    arabic.key("Enter")
+    wait("a typed number mends it", 10, lambda: show.score() == "3-2 Q2" and board(desk) == "3-2 Q2")
+    arabic.clean("Arabic")
 
     # On air on an overlay the score still changes; on Program it cannot, and the page says why.
     got = show.agent("titles.get", {"title": str(show.title)}, "graphics-read")
