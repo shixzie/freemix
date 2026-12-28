@@ -1,0 +1,6 @@
+namespace freemix.network
+
+test "srt live: counting the pictures' bytes needs no picture size, which a stream without a key frame does not give" {
+    assert srt_receive_count_args(true) == ["-map", "0:V:0", "-c", "copy", "-f", "image2pipe", "/dev/null"]
+    assert srt_receive_count_args(false) == ["-map", "0:a:0", "-c", "copy", "-f", "data", "/dev/null"]
+}

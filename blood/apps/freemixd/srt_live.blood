@@ -46,6 +46,9 @@ pub struct SrtInputHealth {
     pub damaged: u64 = 0
     pub latency_ms: u32 = 0
     pub pace: PaceView = PaceView {}
+    /// Connected, but nothing of it plays now; and it plays without the pictures it should have.
+    pub waits: bool = false
+    pub blind: bool = false
 }
 
 @derive(Eq, Show)
@@ -93,6 +96,10 @@ priv struct SrtReader {
     sound: Vec<u8> = []
     /// Sound still to arrive that belongs to ticks already played or dropped.
     debt: u64 = 0
+    /// Pictures still to arrive whose ticks were dropped with their sound.
+    skip_frames: u64 = 0
+    /// The pictures did not come for so long that the sound goes on without them.
+    blind: bool = false
     primed: bool = false
     /// Most pictures held, and how many a start waits for. What was learned outlives a connection.
     room: u64 = SRT_BUFFER_FRAMES
@@ -126,10 +133,7 @@ priv fn srt_stride(p: SrtInputPlan) -> u64 { p.grant.channels * 4 }
 
 /// FFmpeg's complete arguments. The address, passphrase and stream ID are not among them.
 priv fn srt_decode_args(p: SrtInputPlan) -> Vec<str> {
-    // Decoding by pictures side by side holds back one for each thread but the first, and FFmpeg takes a thread
-    // for every processor: half a second on a large machine. A UHD stream needs a few, others two.
-    let threads = if p.canvas.width * p.canvas.height > 1920 * 1200 { "4" } else { "2" }
-    let args: Vec<str> = ["-nostdin", "-hide_banner", "-nostats", "-filter_threads", "2", "-threads", threads]
+    let args: Vec<str> = ["-nostdin", "-hide_banner", "-nostats", "-filter_threads", "2", "-threads", listener_threads(p.canvas)]
     for a in freemix.network.srt_receive_stats_args() { args.push(a.clone()) }
     let more = freemix.network.srt_live_receive_args()
     for a in freemix.network.srt_receive_count_args(p.grant.video) { more.push(a.clone()) }
@@ -174,6 +178,8 @@ priv fn srt_flush(mut r: SrtReader) {
     r.frames = []
     r.sound = []
     r.debt = 0
+    r.skip_frames = 0
+    r.blind = false
     r.primed = false
     pace_renew(mut r.pace)
     r.frames_out = 0
@@ -249,14 +255,25 @@ priv fn srt_skip_sound(mut r: SrtReader, n: u64) {
     r.samples_out += n
 }
 
-/// Drops the oldest picture together with its sound, so the two stay in step.
+/// Drops the oldest picture together with its sound, so the two stay in step. Whichever is not here yet goes when it comes.
 priv fn srt_drop_tick(mut r: SrtReader) {
     r.dropped += 1
     pace_lose(mut r.pace)
-    let _ = r.frames.try_remove(0)
+    if r.frames.try_remove(0) is .None { r.skip_frames += 1 }
     r.frames_out += 1
     let until = srt_tick_at(r.plan, r.frames_out)
     if r.plan.grant.audio && until > r.samples_out { srt_skip_sound(mut r, until - r.samples_out) }
+}
+
+/// All waiting sound but the newest `reserve` ticks goes in one step, for it is seconds long. Its pictures go when they come.
+priv fn srt_drop_old_sound(mut r: SrtReader) {
+    let n = (r.sound.len() / (srt_stride(r.plan) * srt_tick(r))).saturating_sub(r.reserve)
+    r.dropped += n
+    pace_lose(mut r.pace, n)
+    r.frames_out += n
+    r.skip_frames += n
+    let until = srt_tick_at(r.plan, r.frames_out)
+    if until > r.samples_out { srt_skip_sound(mut r, until - r.samples_out) }
 }
 
 /// Samples of the next tick, and how far the sound is ahead of the pictures.
@@ -330,6 +347,15 @@ priv fn srt_read_video(mut r: SrtReader, id: u64, now_ms: u64) needs { freemix.p
         r.pictures += 1
         let done: Vec<u8> = []
         std.mem.swap(mut done, mut r.partial)
+        // The sound waits again once the pictures have nearly caught up. Those that stay far behind never would.
+        if r.blind && srt_tick_at(r.plan, r.skip_frames) <= SRT_RATE * LISTENER_SOUND_S / 2 {
+            r.blind = false
+            r.primed = false
+        }
+        if r.skip_frames > 0 {
+            r.skip_frames -= 1
+            continue
+        }
         r.frames.push(move done)
         if r.frames.len() > r.room { srt_drop_tick(mut r) }
     }
@@ -346,8 +372,13 @@ priv fn srt_read_audio(mut r: SrtReader, id: u64, now_ms: u64) needs { freemix.p
         r.debt -= owed
         r.sound.push_bytes(buf[owed..bytes])
         r.sound_bytes = r.sound_bytes.saturating_add(bytes)
-        // With pictures their queue sets the pace; half a second more covers uneven muxing.
-        let cap = (srt_tick_at(r.plan, r.room) + SRT_RATE / 2) * stride
+        // With pictures their queue sets the pace, and sound only waits for them. Alone, half a second covers uneven muxing.
+        let more = if r.plan.grant.video && !r.blind { SRT_RATE * LISTENER_SOUND_S } else { SRT_RATE / 2 }
+        let cap = (srt_tick_at(r.plan, r.room) + more) * stride
+        if r.plan.grant.video && r.sound.len() > cap && r.frames.is_empty() {
+            r.blind = true
+            srt_drop_old_sound(mut r)
+        }
         while r.sound.len() > cap {
             if r.plan.grant.video { srt_drop_tick(mut r) } else {
                 r.dropped += 1
@@ -440,7 +471,7 @@ priv fn srt_take_sound(mut r: SrtReader, n: u64, cut: Option<freemix.live_source
 
 priv fn srt_take(mut r: SrtReader, samples: u64) -> Option<SrtTick> {
     if !r.life.is_connected() || samples > SRT_RATE / 2 { return .None }
-    let video = r.plan.grant.video
+    let video = r.plan.grant.video && !r.blind
     let need = if video && !r.primed && r.pace.begun { r.reserve } else { 1u64 }
     // Sound that stopped while pictures pile up must not hold them back.
     let heard = !r.plan.grant.audio || r.sound.len() >= samples * srt_stride(r.plan) ||
@@ -460,6 +491,11 @@ priv fn srt_take(mut r: SrtReader, samples: u64) -> Option<SrtTick> {
     let tick = SrtTick {}
     let cut: Option<freemix.live_source.Cut> = if video { srt_give(mut r, samples) } else { .None }
     if r.plan.grant.audio { tick.sound = .Some(srt_take_sound(mut r, samples, cut)) }
+    if r.blind {
+        // The picture of this tick is late.
+        r.frames_out += 1
+        r.skip_frames += 1
+    }
     if video && r.frames.try_remove(0) is .Some(data) {
         let c = r.plan.canvas
         let pts = c.rate.pts_ns(r.frames_out)
@@ -491,6 +527,7 @@ priv fn srt_health(r: SrtReader, now_ms: u64) -> SrtInputHealth {
         pictures: r.pictures, samples: r.sound_bytes / srt_stride(r.plan), dropped: r.dropped, underruns: r.underruns, buffered: r.frames.len(),
         pace: pace_view(r.pace),
         media_bytes: r.stats.media_bytes, bitrate_kbps: r.stats.bitrate_kbps, damaged: r.stats.damaged, latency_ms: r.plan.link.latency_ms,
+        waits: r.life.is_connected() && !r.primed, blind: r.blind,
     }
 }
 
@@ -623,7 +660,7 @@ priv fn srt_feed_tick(
     // Taken even while unused, so the stream stays live and in step.
     let tick = SrtFeeds.take(id.value, samples)
     feed.health = SrtFeeds.health(id.value, now_ms)
-    feed.fault = feed.health.fault.clone()
+    feed.fault = if feed.health.blind { .Some(NO_PICTURES.clone()) } else { feed.health.fault.clone() }
     if feed.health.generation != feed.generation {
         feed.generation = feed.health.generation
         feed.queue.pending.clear()
