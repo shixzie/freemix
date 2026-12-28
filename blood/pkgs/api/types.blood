@@ -208,6 +208,7 @@ pub struct ApiOverlaySetRequest {
     pub channel: u8
     pub source: Option<u64> = .None
     pub active: bool = true
+    /// The channel's new length, for a take. Its kind stays, but a channel that cuts becomes a fade.
     pub duration_ms: Option<u32> = .None
 }
 

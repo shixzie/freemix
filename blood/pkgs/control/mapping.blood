@@ -224,6 +224,17 @@ fn replay_operation_to_engine(
     }
 }
 
+/// What the overlay desk does with this change, which plays the channel's own transition. None where it refuses: a
+/// plain command to a channel does what it can and is not refused for what the desk asks of an operator.
+priv fn overlay_played(show: freemix.engine.ShowState, channel: u8, change: freemix.engine.OverlayDeskChange) -> Option<freemix.engine.EngineCommand> {
+    let edit = freemix.engine.OverlayDeskEdit { channel, change }
+    if freemix.engine.check_overlay_desk(show, edit).is_err() { return .None }
+    .Some(.OverlayDesk { edit })
+}
+
+/// On and off with the transition that the channel is set up with. A take of more than one frame first gives the channel that
+/// length and leaves it its kind; one that cuts has no length, so it becomes a fade. Off again while the channel is still going
+/// off ends that at once.
 fn set_overlay_plan(
     channel_wire: freemix.protocol.WireOverlayChannelId,
     source: Option<freemix.protocol.WireInputId>,
@@ -240,7 +251,7 @@ fn set_overlay_plan(
     }
     let commands: Vec<freemix.engine.EngineCommand> = Vec.new()
     if !active {
-        commands.push(freemix.engine.EngineCommand.OverlayOff { channel })
+        commands.push(overlay_played(show, channel, .Off { cut: false }) ?? freemix.engine.EngineCommand.OverlayOff { channel })
         return .Ok(ControlCommandPlan { commands })
     }
     let source_id = match source {
@@ -257,21 +268,21 @@ fn set_overlay_plan(
     if duration_frames < 1 {
         return .Err(ControlRefusal.invalid("duration_frames", "out_of_range", "fade duration must be at least 1 frame"))
     }
-    let already_showing = match show.switcher.overlay_channel(channel) {
-        .Some(current) => current.active && current.source == .Some(source_id),
-        .None => false,
-    }
-    if duration_frames > 1 {
-        commands.push(freemix.engine.EngineCommand.ConfigureOverlayTransition {
-            channel
-            transition: .Fade
-            duration_frames
-        })
+    let already_showing = false
+    if show.switcher.overlay_channel(channel) is .Some(current) {
+        // One that is going off is taken again.
+        already_showing = freemix.engine.overlay_desk_wanted(current) && current.source == .Some(source_id)
+        let transition: freemix.switcher.OverlayTransitionKind = if current.transition == .Cut { .Fade } else { current.transition }
+        if duration_frames > 1 && (transition != current.transition || duration_frames != current.duration_frames) {
+            commands.push(freemix.engine.EngineCommand.ConfigureOverlayTransition { channel, transition, duration_frames })
+        }
     }
     if already_showing {
         commands.push(freemix.engine.EngineCommand.UpdateOverlay { channel, source: source_id })
     } else {
-        commands.push(freemix.engine.EngineCommand.TakeOverlay { channel, source: source_id })
+        let generation: u64 = if show.input_by_id(source_id) is .Some(row) { row.generation } else { 0 }
+        let taken = overlay_played(show, channel, .Take { source: freemix.engine.OverlayDeskSource { input: source_id, generation }, cut: false })
+        commands.push(taken ?? freemix.engine.EngineCommand.TakeOverlay { channel, source: source_id })
     }
     .Ok(ControlCommandPlan { commands })
 }
