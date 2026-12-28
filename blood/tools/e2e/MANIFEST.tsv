@@ -127,6 +127,7 @@ grade_daemon_linear.sh	freemixd,freemix-cli	python3-pyopencolorio	90	SW-019	colo
 grade_show_bench.sh	-	-	50	SW-019	color	bench	quiet
 hostile_access.sh	freemixd,freemix-cli	-	900	RC-008	hostile	check	-
 hostile_ports.sh	freemixd,freemix-cli	-	390	RC-008	hostile	check	-
+plain_places.sh	freemixd	-	900	RC-008	hostile	check	-
 hostile_sources.sh	freemixd,freemix-cli	-	100	IN-015	hostile	check	-
 hostile_text.sh	freemixd,freemix-cli	-	40	-	hostile	check	-
 keymap_daemon.sh	freemixd,freemix-cli	-	30	RC-004	surfaces	check	-

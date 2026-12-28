@@ -1,0 +1,125 @@
+namespace freemixd_main
+
+// The places of the web door without TLS. Only this computer reaches it, but a
+// proxy or a tunnel in front of it brings callers from outside, and every one
+// of them then looks like a local program. So their number is bounded, and when
+// every place is taken the oldest connection without use gives way, as at the
+// TLS door. There is one address here, so none can have a share of its own.
+
+/// Of the server's connections; an upgraded one leaves the table and counts at its own desk (24 control
+/// sessions, 32 tally pages, 24 drawing pages). The 64 sign-ins there can be have at most three requests under
+/// way each (the state, the picture and a press of the control room), which is 192. The rest is for pushes,
+/// programs that use the API and browsers' spare connections, and those give way first.
+priv const PLAIN_PLACES: u64 = 256
+/// What `http` holds at most: those that were just told to go still count until its next turn.
+priv const PLAIN_SOCKETS: u64 = 2 * PLAIN_PLACES
+/// A connection that has said nothing keeps its place this long, any other this long after its last answer. A
+/// request that has not arrived whole by then counts as unanswered. Only a newcomer ends them.
+priv const PLAIN_SILENT_MS: u64 = 1_000
+priv const PLAIN_QUIET_MS: u64 = 5_000
+
+priv struct PlainSeat {
+    raw: i32
+    /// The server's name for it, and whether the server waits to read. None until the server watches it.
+    token: Option<std.sys.Token> = .None
+    reads: bool = false
+    /// The client has sent something.
+    spoke: bool = false
+    /// When it was last answered, or opened.
+    answered: u64
+    /// It gave its place away. The server reads its end next and closes it.
+    leaving: bool = false
+}
+
+priv struct PlainSeats {
+    listener: i32 = -1
+    places: u64 = PLAIN_PLACES
+    rows: Vec<PlainSeat> = []
+}
+
+priv fn plain_place(p: PlainSeats, raw: i32) -> Option<u64> {
+    for i in 0..p.rows.len() { if p.rows[i].raw == raw { return .Some(i) } }
+    .None
+}
+
+/// Who gives way: one that has said nothing before one that has, and of each the one that waited longest. One
+/// that is being written to does not read its end, so it stays; the server ends it by itself.
+priv fn plain_yields(p: PlainSeats, now: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..p.rows.len() {
+        let waited = now.saturating_sub(p.rows[i].answered)
+        if p.rows[i].leaving || !p.rows[i].reads || waited < (if p.rows[i].spoke { PLAIN_QUIET_MS } else { PLAIN_SILENT_MS }) { continue }
+        let better = match best {
+            .None => true,
+            .Some(j) => if p.rows[i].spoke == p.rows[j].spoke { p.rows[i].answered < p.rows[j].answered } else { !p.rows[i].spoke },
+        }
+        if better { best = .Some(i) }
+    }
+    best
+}
+
+/// A place for a connection that was just accepted, or false to close it unanswered.
+priv fn plain_take(mut p: PlainSeats, raw: i32, now: u64) -> bool {
+    let taken: u64 = 0
+    for i in 0..p.rows.len() { if !p.rows[i].leaving { taken += 1 } }
+    if taken >= p.places {
+        let .Some(i) = plain_yields(p, now) else { return false }
+        p.rows[i].leaving = true
+    }
+    p.rows.push(PlainSeat { raw, answered: now })
+    true
+}
+
+/// The server watches it for `interest` under `token`. Without one it has let go of it: it closes it, or it
+/// went to a session.
+priv fn plain_watch(mut p: PlainSeats, raw: i32, token: Option<std.sys.Token>, reads: bool) {
+    let .Some(i) = plain_place(p, raw) else { return }
+    if token is .None {
+        plain_leave(mut p, raw)
+        return
+    }
+    p.rows[i].token = token
+    p.rows[i].reads = reads
+}
+
+priv fn plain_leave(mut p: PlainSeats, raw: i32) {
+    if plain_place(p, raw) is .Some(i) { let _ = p.rows.try_remove(i) }
+}
+
+/// Before a read: `Ended` for one that gave its place away, `Pass` to read the socket.
+priv fn plain_read(mut p: PlainSeats, raw: i32) -> SecureIo {
+    let .Some(i) = plain_place(p, raw) else { return .Pass }
+    if p.rows[i].leaving { return .Ended }
+    p.rows[i].spoke = true
+    .Pass
+}
+
+priv fn plain_write(mut p: PlainSeats, raw: i32, now: u64) {
+    if plain_place(p, raw) is .Some(i) { p.rows[i].answered = now }
+}
+
+/// Those that the server must read once more, to find their end.
+priv fn plain_ready(p: PlainSeats) -> Vec<std.sys.Token> {
+    let out: Vec<std.sys.Token> = []
+    for i in 0..p.rows.len() {
+        if p.rows[i].leaving && p.rows[i].reads && p.rows[i].token is .Some(token) { out.push(token) }
+    }
+    out
+}
+
+/// Binds the gateway without TLS and gives its connections places. Serve the result as that of `bind_secure`.
+priv fn bind_plain(move config: http.ServerConfig) -> (http.BoundServer, http.ServerHandle)
+    needs { std.sys.Net, SecureSockets } fails { std.sys.IoError } {
+    let listener = http.listen_on(config.addr, config.port)?
+    SecureSockets.mount_plain(listener.borrow().raw_fd())
+    let port = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        if config.port == 0 { std.sys.Net.local_port(listener)? } else { config.port }
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+    http.BoundServer.from_listener(move listener, http.BoundAddr.Tcp { addr: config.addr, port }, move config)
+}

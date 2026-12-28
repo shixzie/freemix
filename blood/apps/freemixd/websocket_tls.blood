@@ -22,6 +22,8 @@ priv shareable service SecureSockets {
     /// had. Forgets the identity and stops waiting for their last bytes.
     /// Session sockets stay with SessionIo, so it may close before or after.
     fn unmount()
+    /// From now on the connections of `listener`, which speaks no TLS, have a place each, see plain_door.blood.
+    fn mount_plain(listener: i32)
     /// Serves another identity from the next connection on, and answers false
     /// if no listener is mounted. Handshakes under way finish with the one
     /// they began with, whose keys are wiped after the last of them. Open
@@ -37,6 +39,8 @@ priv shareable service SecureSockets {
     fn guards(listener: i32) -> bool
     fn holds(raw: i32) -> bool
     fn admit(raw: i32) -> bool
+    /// Whether a connection of `listener` may stay: true for every listener that is not the plain one.
+    fn seat(listener: i32, raw: i32) -> bool
     fn read(raw: i32, max: u64) -> SecureIo
     /// Where the connection that the HTTP server read last comes from. The
     /// server reads nothing else until that request is answered, also when the
@@ -96,6 +100,7 @@ priv struct SecureState {
     by_fd: Map<i32, u64>
     free: Vec<u64>
     limits: SecureLimits = SecureLimits {}
+    plain: PlainSeats = PlainSeats {}
     budgets: Vec<AddressBudget> = []
     until_ms: Option<u64> = .None
     /// Whose bytes the HTTP server read last.
@@ -559,6 +564,8 @@ priv layer TlsSockets(table: std.sync.Shared<std.sync.Mutex<SecureState>>): Secu
         if move old is .Some(previous) { previous.close() }
     }
 
+    fn mount_plain(listener: i32) { table.with_mutex { mut st => { st.plain.listener = listener } } }
+
     fn expires(until_ms: Option<u64>) { table.with_mutex { mut st => { st.until_ms = until_ms } } }
 
     fn rotate(move server: tls.TlsServer, until_ms: Option<u64>) -> bool {
@@ -594,6 +601,11 @@ priv layer TlsSockets(table: std.sync.Shared<std.sync.Mutex<SecureState>>): Secu
         admitted
     }
 
+    fn seat(listener: i32, raw: i32) -> bool {
+        let now = secure_now()
+        table.with_mutex { mut st => st.plain.listener != listener || plain_take(mut st.plain, raw, now) }
+    }
+
     fn read(raw: i32, max: u64) -> SecureIo {
         let now = secure_now()
         table.with_mutex { mut st =>
@@ -604,7 +616,7 @@ priv layer TlsSockets(table: std.sync.Shared<std.sync.Mutex<SecureState>>): Secu
                     if st.slots[i].token.is_some() { st.reader = st.slots[i].peer_address }
                     secure_read_or_retire(mut st.slots[i], max, limits, now)
                 }
-                .None => SecureIo.Pass,
+                .None => plain_read(mut st.plain, raw),
             }
         }
     }
@@ -625,7 +637,10 @@ priv layer TlsSockets(table: std.sync.Shared<std.sync.Mutex<SecureState>>): Secu
                     }
                     sent
                 }
-                .None => SecureIo.Pass,
+                .None => {
+                    plain_write(mut st.plain, raw, now)
+                    SecureIo.Pass
+                }
             }
         }
     }
@@ -642,6 +657,8 @@ priv layer TlsSockets(table: std.sync.Shared<std.sync.Mutex<SecureState>>): Secu
         let now = secure_now()
         table.with_mutex { mut st =>
             if st.listener == raw { st.listener = -1 }
+            if st.plain.listener == raw { st.plain.listener = -1 }
+            plain_leave(mut st.plain, raw)
             let .Some(i) = st.by_fd.get_cloned(raw) else { return false }
             let done = secure_release(mut st.slots[i], now)
             if done { reap(mut st, i) }
@@ -656,13 +673,19 @@ priv layer TlsSockets(table: std.sync.Shared<std.sync.Mutex<SecureState>>): Secu
                 if token.is_some() { st.slots[i].handed = false }
                 st.slots[i].base = interest
                 st.slots[i].asked = interest
+            } else {
+                plain_watch(mut st.plain, raw, token, interest.contains(.Readable))
             }
         }
     }
 
     fn plan() -> SecurePlan {
         let now = secure_now()
-        table.with_mutex { mut st => plan_wait(mut st, now) }
+        table.with_mutex { mut st =>
+            let plan = plan_wait(mut st, now)
+            for token in plain_ready(st.plain) { plan.ready.push(token) }
+            plan
+        }
     }
 
     fn asked(raw: i32, interest: std.sys.Interest) {
@@ -677,12 +700,15 @@ priv layer SecureNet: std.sys.Net needs { std.sys.Net, SecureSockets, SocketClos
     }
 
     fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
-        let guarded = SecureSockets.guards(listener.borrow().raw_fd())
+        let door = listener.borrow().raw_fd()
+        let guarded = SecureSockets.guards(door)
         // Step over refused clients, so that they do not hold up the others
-        // behind them. Without a seed or an identity, all of them are refused.
+        // behind them. Without a seed or an identity, all of them are refused,
+        // and without TLS those for whom there is no place.
         for _ in 0..REFUSALS_PER_TURN {
             let fd = std.sys.Net.accept_nonblocking(listener)?
-            if !guarded || SecureSockets.admit(fd.borrow().raw_fd()) { return fd }
+            let raw = fd.borrow().raw_fd()
+            if if guarded { SecureSockets.admit(raw) } else { SecureSockets.seat(door, raw) } { return fd }
             SocketCloser.close_now(std.os.into_raw(move fd))
         }
         // The listener stays ready, so the rest have their turn next.

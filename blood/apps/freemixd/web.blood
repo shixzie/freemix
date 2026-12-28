@@ -146,7 +146,7 @@ priv fn serve_web(options: DaemonRuntimeOptions, gateway: Gateway, watcher: std.
         let identity = read_identity(gateway.chain.view_of(), gateway.key_path, gateway.covered)?
         bind_secure(serve_options_for(options), move identity)?
     } else {
-        http.BoundServer.bind(serve_options_for(options))?
+        bind_plain(serve_options_for(options))?
     }
     defer { handle.release() }
     defer { if gateway.reach.tls() { SecureSockets.unmount() } }
