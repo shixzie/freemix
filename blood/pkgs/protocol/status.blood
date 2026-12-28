@@ -349,6 +349,28 @@ pub struct RecordingTake {
     pub lost_frames: u64 = 0
 }
 
+/// Counts from this take. Repeats may also be in a file that failed.
+/// Disk writer losses are reported separately by `RecordingTake`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RecordingGaps {
+    pub repeated: u64
+    /// Repeats for skipped show ticks, with no sound to mix.
+    pub silent: u64
+    /// Show ticks omitted or unconfirmed after a recording file failed.
+    pub missing: u64
+    /// Latest file failure while the take continues or drains.
+    @std.Json(omit_empty: true) pub cut_by: Option<OutputFailure> = .None
+}
+
+priv fn RecordingGaps.valid(g: RecordingGaps, dropped: u64) -> bool {
+    if g.repeated == 0 && g.missing == 0 { return false }
+    if g.silent > g.repeated || g.repeated > dropped || dropped - g.repeated > g.missing { return false }
+    if g.cut_by is .Some(f) {
+        if g.missing == 0 || (f.exit_status.is_some() && f.code != .FfmpegExited) { return false }
+    }
+    true
+}
+
 /// One recorder slot's realized state.
 @derive(Eq, Show, std.Json)
 pub struct RecorderStatusSample {
@@ -358,12 +380,14 @@ pub struct RecorderStatusSample {
     pub failure: Option<OutputFailure>,
     pub free_bytes: Option<u64>,
     pub remaining_seconds: Option<u64>,
-    /// Pictures this take has lost so far. The file repeats the one before, so its length is right.
+    /// Repeats and omitted input ticks in this take, before file finalization.
     pub dropped_frames: u64 = 0,
     @std.Json(omit_empty: true) pub take: Option<RecordingTake> = .None,
+    @std.Json(omit_empty: true) pub gaps: Option<RecordingGaps> = .None,
 }
 
 pub fn RecorderStatusSample.is_valid(sample: RecorderStatusSample) -> bool {
+    if sample.gaps is .Some(g) && !g.valid(sample.dropped_frames) { return false }
     let elapsed = sample.elapsed_ms == 0 || sample.realized is .Recording
     let failure = match sample.failure {
         .None => !(sample.realized is .Failed),

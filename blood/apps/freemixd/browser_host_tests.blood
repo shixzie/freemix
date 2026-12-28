@@ -378,11 +378,15 @@ test "browser host: a page that failed leaves the screen while it starts again, 
             page_turns(mut desk, 20)
             browser_tick(mut desk, show, [], 1_600, 33, mut frames, mut blocks)
             assert frames.len() == 1
+            // With no changes the helper omits the picture.
+            browser_tick(mut desk, show, [], 1_600, 34, mut frames, mut blocks)
+            assert desk.feeds[0].pace.without == 0
             // Bytes that are no record end the helper.
             PageStage.say(1, Vec.filled(64, 9u8))
             page_turns(mut desk, 40)
             browser_tick(mut desk, show, [], 1_600, 66, mut frames, mut blocks)
             assert describe_browser(desk)[0].state == "recovering" && frames.is_empty() == slate
+            assert desk.feeds[0].pace.without == 1
             // The next page takes its place again.
             page_turns(mut desk, 5_000)
             PageStage.say(2, freemix.browser.browser_record(freemix.browser.BROWSER_IN_READY, 0, page_words([1, 31])))
@@ -391,7 +395,10 @@ test "browser host: a page that failed leaves the screen while it starts again, 
             assert PageStage.count() == 2 && describe_browser(desk)[0].state == "buffering" && frames.is_empty() == slate
             // Statistics still say so once it runs again.
             assert page_restarts(desk) == [(desk.feeds[0].id.value, 1u64, Option<str>.Some("protocol"))].to_vec()
-            assert close_browser(mut desk)
+            let live = new_media()
+            live.browser = move desk
+            assert input_looks(live) == [freemix.daemon_statistics.InputLook { input: p.inputs[2].id.value, without: 2 }]
+            assert close_browser(mut live.browser)
         } }
     }
 }

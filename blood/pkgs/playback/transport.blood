@@ -1246,7 +1246,9 @@ priv fn MediaPlayback.end_frame(m: MediaPlayback) -> u64 {
     }
 }
 
-priv fn MediaPlayback.end_is_final(m: MediaPlayback) -> bool {
+/// The playable end is settled once the source is complete or a growing
+/// recording has fully delivered the chosen out point.
+pub fn MediaPlayback.end_is_final(m: MediaPlayback) -> bool {
     if m.complete { return true }
     match m.trim_out {
         .Some(out) => out <= m.live_edge(),

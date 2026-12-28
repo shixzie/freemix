@@ -69,6 +69,32 @@ test "agent extra: a T-bar, a screen and LiveLAN say exactly what was meant" {
     }
 }
 
+test "display guides: the command line opts into one display and refuses a multiview" {
+    let args = "{'slot':'secondary','display':'d1','source':'output:1','scaling':'fit','show_guides':true}"
+    let .Change(.SetDisplayOutput { config, .. }) = agent_extra_plan("outputs.setDisplay", adt_args(args), "q")? else {
+        assert false
+        return
+    }
+    assert config.show_guides == .Some(true) && config.display == .Id("d1")
+    assert aet_sent("outputs.setDisplay", args.replace("output:1", "multiview:1")).starts_with("invalid_argument")
+    assert aet_sent("outputs.setDisplay", args.replace("true", "7")).starts_with("invalid_argument")
+}
+
+test "projection: display edit validates the exact mapped pixels before sending" {
+    let projection = freemix.types.DisplayProjection.full(12, 8)
+    projection.test_grid = true
+    let raw = std.json.encode(projection)
+    let args = "{'slot':'secondary','display':'d1','source':'program','scaling':'fit','projection':${raw}}"
+    assert aet_sent("outputs.setDisplay", args) == "set_display_output"
+    let .Change(.SetDisplayOutput { config, .. }) = agent_extra_plan("outputs.setDisplay", adt_args(args), "q")? else {
+        assert false
+        return
+    }
+    assert config.projection == .Some(projection)
+    assert aet_sent("outputs.setDisplay", args.replace("\"width\":12", "\"width\":11")).starts_with("invalid_argument")
+    assert aet_sent("outputs.setDisplay", args.replace(raw, "{}")).starts_with("invalid_argument")
+}
+
 test "agent extra: a playlist and a route are sent as they were read" {
     let .Change(.Playlist { operation: .Set { entries, loop_mode } }) = agent_extra_plan("playlist.set", adt_args("{'loopMode':'all','entries':[{'id':'5000000000','input':'2','frames':'50','effect':'stinger:8','transitionFrames':9,'enabled':false,'followMedia':true}]}"), "q")? else {
         assert false

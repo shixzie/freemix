@@ -1,5 +1,43 @@
 namespace freemix.live_video
 
+/// A transparent operator layer, never a video source. The Studio and browser
+/// monitors use their PNG size. The control room uses a fixed cell with bars.
+pub fn monitor_guide_png(selection: freemix.model.SafeAreaGuideSelection, canvas: freemix.types.VideoDimensions,
+    cell: Option<freemix.types.VideoDimensions> = .None) -> Vec<u8> fails { VideoError } {
+    let monitor = monitor_png_size(canvas)?
+    let target = cell ?? monitor
+    let (width, height) = (target.width, target.height)
+    if width == 0 || height == 0 || width > MONITOR_PNG_SIDE || height > MONITOR_PNG_SIDE ||
+        width * height > MONITOR_PNG_PIXELS { fail VideoError.InvalidCanvas }
+    let (w, h) = if cell.is_some() { fit_picture(width, height, canvas) } else { (width, height) }
+    let pixels = Vec.filled(width * height * 4, 0u8)
+    if monitor_guides(selection, w, h) is .Some(lines) {
+        lines.width = width
+        lines.height = height
+        for area in mut lines.safe_areas {
+            area.x += (width - w) / 2
+            area.y += (height - h) / 2
+        }
+        freemix.compositor.draw_guide_outlines_band(lines, mut pixels, 0, height)
+    }
+    let layer = image.Image { w: width.to_u32(), h: height.to_u32(), pixels: move pixels }
+    try { image.png_encode(layer)? } catch { _ => fail VideoError.Encode }
+}
+
+/// A separate raster for a display that explicitly requested it. The
+/// shared render can still be encoded or sent to a clean display.
+pub fn guided_display(selection: freemix.model.SafeAreaGuideSelection, picture: freemix.types.RawVideo)
+    -> Option<freemix.types.RawVideo> {
+    let d = picture.format.dims
+    if picture.format.pixel != .Rgba8 || d.width == 0 || d.height == 0 ||
+        picture.data.len() != d.width.saturating_mul(d.height).saturating_mul(4) { return .None }
+    let lines = monitor_guides(selection, d.width, d.height)?
+    if lines.safe_areas.is_empty() { return .None }
+    let marked = picture.clone()
+    freemix.compositor.draw_guide_outlines_band(lines, mut marked.data, 0, d.height)
+    .Some(move marked)
+}
+
 // One plan for every Program and Preview cell. Its coordinates belong to
 // the fitted picture, before paint_cell adds the cell origin and black bars.
 // The saved outputs bit identifies no destination and grants no routing.

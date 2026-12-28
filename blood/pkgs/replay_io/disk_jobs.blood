@@ -4,8 +4,10 @@ namespace freemix.replay_io
 // hands its jobs to a writer, because a disk can take longer than a playing deck has in reserve.
 
 pub enum DiskStep {
+    /// The mount can change between queuing the job and writing it.
+    CheckDir { path: str, identity: std.sys.FileId }
     /// Waits until the data of a file is written.
-    Flush { path: str }
+    Flush { path: str, evictable: bool }
     FlushDir { path: str }
     /// Writes the end mark of a segment behind its frames, never before them.
     Mark { path: str, at: u64, mark: Vec<u8> }
@@ -71,9 +73,13 @@ priv fn name_step(partial: str, output: str) needs { std.sys.Fs } fails { Replay
 
 priv fn run_step(s: DiskStep) needs { std.sys.Fs } fails { ReplayIoError } {
     match s {
-        .Flush { path } => {
-            // A segment that made room meanwhile needs nothing.
-            if (try write_blocks(path, 0, [], true)) is .Err(e) { if e.kind != .NotFound { fail io_error("flush segment", e) } }
+        .CheckDir { path, identity } => check_media_dir(path, identity)?,
+        .Flush { path, evictable } => {
+            // An unprotected segment may have made room while the job
+            // waited. A protected one must reach disk before its event.
+            if (try sync_file(path)) is .Err(e) {
+                if !evictable || e.kind != .NotFound { fail io_error("flush segment", e) }
+            }
         }
         .FlushDir { path } => {
             if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))) is .Err(e) { fail io_error("flush directory", e) }
@@ -108,6 +114,8 @@ priv struct Saving {
     job: u64
     upto: u64
     made: freemix.replay.LibraryMade
+    /// Prefix of pending sidecar replacements included in this save.
+    before: u64
     /// The library counts as written after so many steps, whatever became of the document behind it.
     library: u64
     whole: bool
@@ -155,11 +163,17 @@ priv fn seal_later(mut s: ReplayStore, i: u64) {
     let at = if s.media[i].marked { s.media[i].bytes - BLOCK } else { s.media[i].bytes }
     let end_ns = s.media[i].end_ns
     let mark = encode_end_mark(EndMark { end_ns, frames: s.media[i].entries.len() })
-    let path = media_path(s.config, media_name(s.media[i]))
+    let path = media_path(s, s.media[i])
+    let slot = s.media[i].folder
     s.media[i].due = !s.media[i].marked
     let id = s.next_job()
     s.disk.sealing.push(Sealing { job: id, segment: s.media[i].id, end_ns })
-    s.disk.ready.push(DiskJob { id, steps: [.Mark { path, at, mark: std.bytes.Bytes.into_vec(move mark) }, .FlushDir { path: media_dir(s.config) }] })
+    let root = s.roots[slot]
+    let steps: Vec<DiskStep> = []
+    if s.roots.len() > 1 { steps.push(.CheckDir { path: root.path.clone(), identity: root.identity }) }
+    steps.push(.Mark { path, at, mark: std.bytes.Bytes.into_vec(move mark) })
+    steps.push(.FlushDir { path: root.path.clone() })
+    s.disk.ready.push(DiskJob { id, steps })
 }
 
 /// Hands a job over, or does it here.
@@ -216,40 +230,60 @@ pub fn ReplayStore.withdraw_export(mut s: ReplayStore, job: freemix.replay.Expor
     let _ = freemix.replay.RecordExportQueue.forget(mut s.state.exports, job)?
 }
 
+priv fn evictable(s: ReplayStore, id: u64) -> bool {
+    if !s.disk.away { return false }
+    let index = s.state.catalog.segments.len()
+    while index > 0 {
+        index -= 1
+        let segment = s.state.catalog.segments[index]
+        if segment.id.value == id { return !segment.is_protected() }
+    }
+    false
+}
+
+priv fn flush_media_steps(s: ReplayStore) -> Vec<DiskStep> {
+    let steps: Vec<DiskStep> = []
+    if s.roots.len() > 1 {
+        for root in s.roots { steps.push(.CheckDir { path: root.path.clone(), identity: root.identity }) }
+    }
+    for m in s.media {
+        if m.marked { continue }
+        let optional = evictable(s, m.id)
+        if m.open || !optional { steps.push(.Flush { path: media_path(s, m), evictable: optional }) }
+    }
+    for root in s.roots { steps.push(.FlushDir { path: root.path.clone() }) }
+    move steps
+}
+
+/// Prepare the whole document before taking any of the pending sidecar
+/// writes. If serialization fails they still belong to the next save.
+priv fn queue_save(mut s: ReplayStore) fails { ReplayIoError } {
+    let (write, made) = s.library.prepare(s.state)
+    let whole = s.disk.whole
+    let document: Option<DiskStep> = if whole { .Some(document_step(s, s.library.mark_after(made))?) } else { .None }
+    let steps = flush_media_steps(s)
+    let before = s.disk.before.len()
+    for x in s.disk.before { steps.push(x.clone()) }
+    steps.push(.Append { write: move write })
+    let library = steps.len()
+    let after: Vec<DiskStep> = []
+    if document.take() is .Some(x) {
+        steps.push(move x)
+        after = std.mem.take(mut s.disk.after)
+        for later in after { steps.push(later.clone()) }
+        s.disk.whole = false
+    }
+    let id = s.next_job()
+    s.disk.saving = .Some(Saving { job: id, upto: s.disk.wanted, made, before, library, whole, after: move after })
+    s.disk.ready.push(DiskJob { id, steps: move steps })
+}
+
 /// Everything that is to be written now, in order. One save of the library is on its way at a time; what
 /// changes meanwhile goes with the next.
 pub fn ReplayStore.take_jobs(mut s: ReplayStore) -> Vec<DiskJob> {
     if s.disk.saving is .None && s.disk.wanted > std.num.max<u64>(s.disk.saved, s.disk.failed) {
-        let steps: Vec<DiskStep> = []
-        for i in 0..s.media.len() {
-            if s.media[i].open { steps.push(.Flush { path: media_path(s.config, media_name(s.media[i])) }) }
-        }
-        steps.push(.FlushDir { path: media_dir(s.config) })
-        for x in move std.mem.take(mut s.disk.before) { steps.push(move x) }
-        let (write, made) = s.library.prepare(s.state)
-        steps.push(.Append { write: move write })
-        let library = steps.len()
-        let whole = s.disk.whole
-        let after: Vec<DiskStep> = []
-        let bad: Option<ReplayIoError> = .None
-        if whole {
-            match (try document_step(s, s.library.mark_after(made))) {
-                .Ok(x) => {
-                    steps.push(move x)
-                    after = std.mem.take(mut s.disk.after)
-                    for x in after { steps.push(x.clone()) }
-                    s.disk.whole = false
-                }
-                .Err(e) => { bad = .Some(e) }
-            }
-        }
-        if bad is .Some(e) {
-            s.disk.failed = s.disk.wanted
-            s.disk.error = .Some(e.clone())
-        } else {
-            let id = s.next_job()
-            s.disk.saving = .Some(Saving { job: id, upto: s.disk.wanted, made, library, whole, after: move after })
-            s.disk.ready.push(DiskJob { id, steps: move steps })
+        if (try queue_save(mut s)) is .Err(e) {
+            saved_through(mut s, s.disk.wanted, .Some(e.clone()))
         }
     }
     std.mem.take(mut s.disk.ready)
@@ -274,18 +308,28 @@ pub fn ReplayStore.job_done(mut s: ReplayStore, d: DiskDone) -> bool {
     seal_done(mut s, d)
 }
 
+/// Only a completed save advances the sequence seen by callers.
+priv fn saved_through(mut s: ReplayStore, upto: u64, error: Option<ReplayIoError>) {
+    if error is .Some(e) {
+        s.disk.failed = upto
+        s.disk.error = .Some(e.clone())
+    } else {
+        s.disk.saved = upto
+        s.disk.submitted = s.disk.submitted.filter { y => y.1 > upto }
+    }
+}
+
 priv fn save_done(mut s: ReplayStore, d: DiskDone) {
     let .Some(x) = s.disk.saving.take() else { return }
+    if x.before > 0 && (d.error.is_none() || d.steps >= x.library - 1) {
+        s.disk.before = s.disk.before[x.before..].to_vec()
+    }
     s.library.made(mut s.state, x.made, d.error.is_none() || d.steps >= x.library)
-    if d.error is .Some(e) {
-        s.disk.failed = x.upto
-        s.disk.error = .Some(e.clone())
+    saved_through(mut s, x.upto, d.error)
+    if d.error.is_some() {
         if x.whole { s.disk.whole = true }
         for y in s.disk.after { x.after.push(y.clone()) }
         s.disk.after = x.after.clone()
-    } else {
-        s.disk.saved = x.upto
-        s.disk.submitted = s.disk.submitted.filter { y => y.1 > x.upto }
     }
 }
 

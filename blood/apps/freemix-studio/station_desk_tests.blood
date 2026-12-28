@@ -58,7 +58,7 @@ priv fn stt_open(role: freemix.protocol.Role) -> SttRig needs { freemix.client.C
     fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
     let r = SttRig { link: new_station_link("run1") }
     r.link.scrub = false
-    station_link_job(mut r.link, .Show { visible: true }, r.now)
+    station_link_job(mut r.link, .Show(.Full), r.now)
     stt_pass(mut r)?
     td_hello(role)?
     let _ = stt_serve(mut r)?

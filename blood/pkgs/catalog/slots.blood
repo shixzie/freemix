@@ -185,7 +185,8 @@ pub fn catalog_fill(parts: [CatalogPart], values: [(str, str)], rtl: bool) -> st
         }
         for row in values {
             if row.0 != part.text { continue }
-            out.push(if !row.1.is_empty() && (rtl || catalog_has_rtl(row.1)) { catalog_isolate(row.1) } else { row.1.clone() })
+            if !row.1.is_empty() && (rtl || catalog_has_rtl(row.1)) { out.push(catalog_isolate(row.1)) }
+            else { out.push(row.1) }
             break
         }
     }

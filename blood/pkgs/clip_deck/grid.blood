@@ -1,7 +1,7 @@
 namespace freemix.clip_deck
 
-pub const LAYERS: u64 = 4
-pub const COLUMNS: u64 = 8
+pub const LAYERS: u64 = freemix.types.GRID_LAYERS
+pub const COLUMNS: u64 = freemix.types.GRID_COLUMNS
 
 /// Zero-based stable address, independent of content or insertion order.
 @derive(Copy, Eq, Show)
@@ -27,8 +27,10 @@ pub enum DeckError {
     Missing { pad: Pad, clip: freemix.playback.ClipId }
 }
 
+@derive(Eq, Show)
 priv struct Slot { cue: Cue, ready: bool }
 
+@derive(Eq, Show)
 pub struct Deck {
     output: freemix.types.FrameRate
     slots: Vec<Option<Slot>>
@@ -56,12 +58,22 @@ priv fn address(pad: Pad) -> u64 fails { DeckError } {
 
 /// The caller owns decoded frames. Replacing a slot never edits a running voice.
 pub fn Deck.bind(mut deck: Deck, pad: Pad, cue: Cue, media: freemix.playback.PlaybackClip, ready: bool) fails { DeckError } {
+    if media.clip_id() != cue.clip { fail DeckError.InvalidClip }
+    deck.bind_frames(pad, cue, media.frame_count(), ready)?
+}
+
+/// A prepared movie has a verified count. For a live input this is its
+/// selected duration, so hold, toggle and one-shot share one transport.
+pub fn Deck.bind_frames(mut deck: Deck, pad: Pad, cue: Cue, count: u64, ready: bool) fails { DeckError } {
     let i = address(pad)?
     if !valid_clock(cue.source) { fail DeckError.InvalidClock }
     let lo = cue.marks.mark_in.value
     let hi = cue.marks.mark_out.value
-    if media.clip_id() != cue.clip || lo > hi || hi >= media.frame_count() || hi - lo >= 1_000_000_000 {
+    if lo > hi || hi >= count || hi - lo >= 1_000_000_000 {
         fail DeckError.InvalidClip
+    }
+    if cue.fit is .Some(f) && (f.beats < 1 || f.beats > 64 || f.milli_bpm < 20_000 || f.milli_bpm > 300_000 || hi - lo >= 3600) {
+        fail DeckError.InvalidClock
     }
     let normalized = cue
     normalized.speed = checked_speed(cue.speed)?
@@ -92,7 +104,7 @@ priv fn launch_voice(deck: Deck, pad: Pad, slot: Slot, press: Press, at: u64) ->
         }
     }
     let first = if cue.direction == .Reverse { cue.marks.mark_out } else { cue.marks.mark_in }
-    .Some(Voice { cue, pad, press, anchor: at, first })
+    .Some(Voice { cue, pad, press, anchor: at, first, leg: cue.direction })
 }
 
 priv fn staged(deck: Deck, target: Target, press: Press, at: u64) -> Vec<Option<Voice>> fails { DeckError } {
@@ -146,10 +158,23 @@ pub fn Deck.release(mut deck: Deck, press: Press, at: freemix.playback.ScheduleC
     stopped
 }
 
+pub fn Press.id(p: Press) -> u64 { p.serial }
+
+pub fn Deck.stop(mut deck: Deck, layer: Option<u64>, at: freemix.playback.ScheduleCoordinate) fails { DeckError } {
+    if at.value < deck.last { fail DeckError.StaleFrame }
+    if layer is .Some(i) && i >= LAYERS { fail DeckError.OutsideGrid }
+    for i in 0..LAYERS {
+        if layer.is_none() || layer == .Some(i) { deck.voices[i] = .None }
+    }
+    deck.pending = .None
+    deck.last = at.value
+}
+
 /// A seek or speed change takes effect at the displayed source frame and
 /// begins a new frame interval there. Keep the current leg through a bounce.
 pub fn Deck.adjust(mut deck: Deck, layer: u64, at: freemix.playback.ScheduleCoordinate,
-    seek: Option<freemix.playback.FrameIndex>, speed: Option<freemix.playback.PlaybackRate>) fails { DeckError } {
+    seek: Option<freemix.playback.FrameIndex>, speed: Option<freemix.playback.PlaybackRate>,
+    mode: SeekMode = .Immediate) fails { DeckError } {
     if layer >= LAYERS { fail DeckError.OutsideGrid }
     if at.value < deck.last { fail DeckError.StaleFrame }
     let .Some(old) = deck.voices[layer] else { fail DeckError.Empty }
@@ -157,12 +182,15 @@ pub fn Deck.adjust(mut deck: Deck, layer: u64, at: freemix.playback.ScheduleCoor
     let first = seek ?? now.frame
     if first < old.cue.marks.mark_in || first > old.cue.marks.mark_out { fail DeckError.InvalidSeek }
     let rate = checked_speed(speed ?? old.cue.speed)?
+    if seek is .None && mode != .Immediate { fail DeckError.InvalidSeek }
     if seek is .None && rate == old.cue.speed { return }
     let next = old.clone()
     next.first = first
+    next.seek = mode
     next.anchor = at.value
     next.cue.speed = rate
-    next.cue.direction = now.direction
+    if speed.is_some() { next.cue.fit = .None }
+    next.leg = now.direction
     deck.voices[layer] = .Some(next)
     deck.last = at.value
 }

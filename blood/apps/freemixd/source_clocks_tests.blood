@@ -1,0 +1,44 @@
+namespace freemixd_main
+
+test "source correction: device diagnostics, station counters and recovery share the same fresh measurement" {
+    let live = new_media()
+    live.feeds.push(dgd_feed(7, false, 0))
+    let block = freemix.live_source.Block { state: .Playing, generation: 2, clip: 0, position_ms: 0 }
+    let status = freemix.live_source.SourceStatus {
+        id: 7, state: .Playing, paused: false, generation: 2, clip: 0, position_ms: 0,
+        duration_ms: .None, growth: .None, buffered_frames: 0, buffered_samples: 480, dropped: 4, underruns: 2,
+        reconnects: 1, last_error: .None, message_bytes: 0, device_latency: .Some(240),
+    }
+    let clock = freemix.live_source.DeviceSync { kind: .SystemAudio, primed: true, correction_ppm: -205,
+        buffered_frames: 480, underruns: 2, overruns: 1 }
+    status.device_sync = .Some(clock)
+    update_feed_status(mut live.feeds[0], block, status)
+    let sync = sync_readings(live)
+    assert sync.len() == 1
+    let first = sync[0].sample
+    assert first.input.value == 7 && first.kind == .SystemAudio && first.state == .Running && first.is_valid()
+    assert first.buffer_us == 10_000 && first.target_us == 15_000 && first.correction_mppm == -205_000
+    assert first.picture_drops == 0 && first.underruns == 2 && first.overruns == 1 && first.restarts == 1
+    let rows = correction_rows(sync)
+    assert rows.len() == 1 && rows[0].correction_text() == .Some("-205 ppm") && rows[0].subject == "7"
+    let watch = new_diagnostics()
+    measure_health(mut watch, [], .None, sync, 0)
+    clock.primed = false
+    clock.underruns += 1
+    clock.correction_ppm = 0
+    status.device_sync = .Some(clock)
+    update_feed_status(mut live.feeds[0], block, status)
+    let dry = sync_readings(live)
+    assert sync_samples(watch.marks, dry)[0].state == .Recovering && correction_rows(dry).is_empty()
+    // The child restarted between the read and its status. The old
+    // block cannot claim either the new clock or the previous latency.
+    status.generation += 1
+    update_feed_status(mut live.feeds[0], block, status)
+    assert sync_readings(live).is_empty() && live.feeds[0].status.device_latency_frames.is_none()
+    block.generation = status.generation
+    clock.kind = .Microphone
+    status.device_sync = .Some(clock)
+    update_feed_status(mut live.feeds[0], block, status)
+    let next = sync_samples(watch.marks, sync_readings(live))
+    assert next[0].kind == .Capture && next[0].state == .Priming
+}

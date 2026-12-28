@@ -27,7 +27,7 @@ priv fn mic_clock(format: freemix.io.MacAudioFormat, show_rate: freemix.types.Fr
     // A pull needs a complete show frame plus lookahead. Allow 15 ms of
     // device jitter and a full maximum-sized helper block before trimming.
     let frame = (hz * show_rate.den + show_rate.num - 1) / show_rate.num
-    config.target_fill_frames = frame + hz * 15 / 1_000
+    config.target_fill_frames = frame + hz * freemix.types.CAPTURE_RESERVE_MS / 1_000
     config.min_fill_frames = frame
     config.max_fill_frames = config.target_fill_frames + freemix.io.MAC_MAX_AUDIO_SAMPLES_PER_BLOCK
     config.capacity_frames = config.max_fill_frames + freemix.io.MAC_MAX_AUDIO_SAMPLES_PER_BLOCK + hz / 100

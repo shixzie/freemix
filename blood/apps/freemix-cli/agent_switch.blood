@@ -49,7 +49,7 @@ priv fn agent_switch_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("media.seek", "Seek a movie to a zero-based source frame.", .Operator, "media", true, [
         input.clone(), agent_param("frame", .Int { low: 0, high: 4_294_967_295 }, "Frame from the start of the movie."),
     ]))
-    out.push(agent_spec("media.configure", "Change saved trim, speed and end behaviour. Supply at least one setting. Active media can require a reload.", .Graphics, "edit", true, [
+    out.push(agent_spec("media.configure", "Change saved trim, speed, end behaviour or recording mode. Changing recording mode reopens an off-air file at its first cue.", .Graphics, "edit", true, [
         input,
         agent_param("trimIn", .Int { low: 0, high: 4_294_967_295 }, "First source frame.", true),
         agent_param("trimOut", .Int { low: 0, high: 4_294_967_295 }, "Out point. Cannot combine with clearOut.", true),
@@ -57,6 +57,8 @@ priv fn agent_switch_specs(mut out: Vec<AgentSpec>) {
         agent_param("start", .Int { low: 0, high: 4_294_967_295 }, "Starting source frame.", true),
         agent_param("speed", .Int { low: 2_500, high: 40_000 }, "Speed in basis points. 10000 is normal.", true),
         agent_param("end", .Choice(["stop", "hold", "loop"]), "End action.", true),
+        agent_param("liveEdge", .Int { low: 0, high: 600 }, "Delay in source frames for a growing recording. Supply idleChecks too. Use 0 alone for a fixed file.", true),
+        agent_param("idleChecks", .Int { low: 0, high: 100_000 }, "Finish after this many checks without new data. 0 waits indefinitely.", true),
     ]))
     out.push(agent_spec("playlist.run", "Start or change the live playlist. It can take inputs to air and fire triggers.", .Operator, "automation", true, [
         agent_param("action", .Choice(["start", "stop", "pause", "resume", "next", "previous"]), "Playback control."),
@@ -116,8 +118,21 @@ priv fn agent_switch_bus(path: str, args: std.json.Value) -> freemix.protocol.Co
     fail agent_unsupported()
 }
 
+priv fn agent_media_growth(args: std.json.Value) -> Option<freemix.protocol.WireMediaGrowth> fails { AgentError } {
+    let checks = agent_has(args, "idleChecks")
+    if !agent_has(args, "liveEdge") {
+        if checks { fail agent_bad("liveEdge") }
+        return .None
+    }
+    let edge = agent_int(args, "liveEdge")?.to_u64()
+    if edge == 0 && !checks { return .Some(.Fixed) }
+    if edge == 0 || !checks { fail agent_bad("idleChecks") }
+    let n = agent_int(args, "idleChecks")?.to_u64()
+    .Some(freemix.protocol.WireMediaGrowth.follow(edge, n) catch { _ => fail agent_bad("liveEdge") })
+}
+
 priv fn agent_switch_media(args: std.json.Value) -> freemix.protocol.MediaSettingsPatch fails { AgentError } {
-    let patch = freemix.protocol.MediaSettingsPatch {}
+    let patch = freemix.protocol.MediaSettingsPatch { growth: agent_media_growth(args)? }
     if agent_has(args, "trimIn") { patch.trim_in = .Some(agent_int(args, "trimIn")?.to_u64()) }
     if agent_has(args, "trimOut") { patch.trim_out = .Some(agent_int(args, "trimOut")?.to_u64()) }
     if agent_has(args, "clearOut") { patch.clear_trim_out = agent_bool(args, "clearOut")? }

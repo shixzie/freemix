@@ -5,20 +5,22 @@ namespace freemix.replay
 // near the place where playback should be, chosen within 10 ms so that the two waveforms line up.
 // The place itself is computed from the output position, so it never drifts, whatever the block sizes.
 
-/// Stereo samples made at a time.
+/// Sample frames made at a time.
 pub const PITCH_HOP: u64 = 960
 /// How far a piece may lie from its exact place, to either side.
 pub const PITCH_SEEK: u64 = 480
-/// Most stereo samples one step reads.
+/// Most sample frames one step reads.
 pub const PITCH_MAX_READ: u64 = 2 * PITCH_SEEK + 2 * PITCH_HOP
 
-/// Part of a clip in stereo samples, counted in playing direction from where the voice's clip begins.
+/// Part of a clip in sample frames, counted in playing direction from where the voice's clip begins.
 @derive(Copy, Eq, Show)
 pub struct PitchRead { pub first: u64, pub count: u64 }
 
-/// One continuous 48 kHz stereo voice. While `ready` is less than what is wanted, read what `request`
+/// One continuous 48 kHz voice. Both pairs use the same alignment and fade.
+/// While `ready` is less than what is wanted, read what `request`
 /// names and `feed` it; then `take`. It holds less than a hop besides what the next `take` returns.
 pub struct PitchVoice {
+    width: u64
     num: u64
     den: u64
     /// Samples of the clip that may be used at other than real time.
@@ -33,10 +35,11 @@ pub struct PitchVoice {
     tail: Vec<f32>
 }
 
-pub fn PitchVoice.new() -> PitchVoice {
-    PitchVoice { num: 1, den: 1, length: 0, at: 0, fresh: true, playing: false, done: [], tail: [] }
+pub fn PitchVoice.new(channels: u64 = 2) -> PitchVoice requires channels == 2 || channels == 4 {
+    PitchVoice { width: channels, num: 1, den: 1, length: 0, at: 0, fresh: true, playing: false, done: [], tail: [] }
 }
 
+pub fn PitchVoice.channels(v: PitchVoice) -> u64 { v.width }
 pub fn PitchVoice.is_playing(v: PitchVoice) -> bool { v.playing }
 
 /// Forgets all sound, so that the next `start` does not blend with it.
@@ -51,8 +54,8 @@ pub fn PitchVoice.stop(mut v: PitchVoice) {
 pub fn PitchVoice.start(mut v: PitchVoice, num: u64, den: u64, length: u64, at: u64)
     requires num > 0 && den > 0 {
     if v.playing && !v.tail.is_empty() {
-        let next: Vec<f32> = Vec.with_capacity(2 * PITCH_HOP)
-        for i in 0..2 * PITCH_HOP {
+        let next: Vec<f32> = Vec.with_capacity(v.width * PITCH_HOP)
+        for i in 0..v.width * PITCH_HOP {
             next.push(if i < v.done.len() { v.done[i] } else { v.tail[i - v.done.len()] })
         }
         v.tail = move next
@@ -66,8 +69,8 @@ pub fn PitchVoice.start(mut v: PitchVoice, num: u64, den: u64, length: u64, at: 
     v.playing = true
 }
 
-/// Stereo samples `take` can return now.
-pub fn PitchVoice.ready(v: PitchVoice) -> u64 { v.done.len() / 2 }
+/// Sample frames `take` can return now.
+pub fn PitchVoice.ready(v: PitchVoice) -> u64 { v.done.len() / v.width }
 
 /// The exact source position of an output position.
 priv fn pitch_place(v: PitchVoice, out: u64) -> u64 { out / v.den * v.num + out % v.den * v.num / v.den }
@@ -97,7 +100,7 @@ pub fn PitchVoice.request(v: PitchVoice) -> PitchRead {
 /// Makes one hop out of the interleaved samples that `request` asked for.
 pub fn PitchVoice.feed(mut v: PitchVoice, sound: [f32]) {
     let read = v.request()
-    assert sound.len() == 2 * read.count
+    assert sound.len() == v.width * read.count
     let start: u64 = 0
     if pitch_follows(v) {
         for x in v.tail { v.done.push(x) }
@@ -105,7 +108,7 @@ pub fn PitchVoice.feed(mut v: PitchVoice, sound: [f32]) {
         let (low, goal, high) = pitch_span(v)
         let like = 1.0f64
         if !v.tail.is_empty() {
-            let (offset, found) = pitch_match(v.tail.view_of(), sound, goal - low, high - low)
+            let (offset, found) = pitch_match(v.tail.view_of(), sound, goal - low, high - low, v.width)
             start = offset
             like = found
         }
@@ -121,40 +124,41 @@ pub fn PitchVoice.feed(mut v: PitchVoice, sound: [f32]) {
                 old = old * even
                 new = new * even
             }
-            for c in 0..2 {
-                let x = sound[2 * (start + i) + c].to_f64() * new
-                if !v.tail.is_empty() { x = x + v.tail[2 * i + c].to_f64() * old }
+            for c in 0..v.width {
+                let x = sound[v.width * (start + i) + c].to_f64() * new
+                if !v.tail.is_empty() { x = x + v.tail[v.width * i + c].to_f64() * old }
                 v.done.push(x.to_f32())
             }
         }
         start += PITCH_HOP
     }
     v.tail.clear()
-    for i in 2 * start..2 * (start + PITCH_HOP) { v.tail.push(sound[i]) }
+    for i in v.width * start..v.width * (start + PITCH_HOP) { v.tail.push(sound[i]) }
     v.at += PITCH_HOP
     v.fresh = false
 }
 
-/// Moves exactly `count` finished stereo samples into `out`.
+/// Moves exactly `count` finished sample frames into `out`.
 pub fn PitchVoice.take(mut v: PitchVoice, count: u64, mut out: Vec<f32>) {
     assert count <= v.ready()
     out.clear()
-    for i in 0..2 * count { out.push(v.done[i]) }
-    let left = v.done.len() - 2 * count
-    for i in 0..left { v.done[i] = v.done[2 * count + i] }
+    let values = v.width * count
+    for i in 0..values { out.push(v.done[i]) }
+    let left = v.done.len() - values
+    for i in 0..left { v.done[i] = v.done[values + i] }
     v.done.truncate(left)
 }
 
-/// Normalised correlation of both channels, from every `step`th sample. Zero for silence.
-priv fn pitch_likeness(tail: [f32], sound: [f32], offset: u64, step: u64) -> f64 {
+/// Normalised correlation of all channels, from every `step`th sample. Zero for silence.
+priv fn pitch_likeness(tail: [f32], sound: [f32], offset: u64, step: u64, channels: u64) -> f64 {
     let cross = 0.0f64
     let power_a = 0.0f64
     let power_b = 0.0f64
     let i: u64 = 0
     while i < PITCH_HOP {
-        for c in 0..2 {
-            let a = tail[2 * i + c].to_f64()
-            let b = sound[2 * (offset + i) + c].to_f64()
+        for c in 0..channels {
+            let a = tail[channels * i + c].to_f64()
+            let b = sound[channels * (offset + i) + c].to_f64()
             cross = cross + a * b
             power_a = power_a + a * a
             power_b = power_b + b * b
@@ -167,12 +171,12 @@ priv fn pitch_likeness(tail: [f32], sound: [f32], offset: u64, step: u64) -> f64
 
 /// Finds where `sound` continues `tail` best, and how alike they are there from 0 to 1. Every fourth
 /// offset is compared coarsely, then the ones around the best completely.
-priv fn pitch_match(tail: [f32], sound: [f32], goal: u64, span: u64) -> (u64, f64) {
+priv fn pitch_match(tail: [f32], sound: [f32], goal: u64, span: u64, channels: u64) -> (u64, f64) {
     let best = goal
-    let score = pitch_score(pitch_likeness(tail, sound, goal, 4), goal, goal)
+    let score = pitch_score(pitch_likeness(tail, sound, goal, 4, channels), goal, goal)
     let at: u64 = 0
     while at <= span {
-        let s = pitch_score(pitch_likeness(tail, sound, at, 4), at, goal)
+        let s = pitch_score(pitch_likeness(tail, sound, at, 4, channels), at, goal)
         if s > score {
             best = at
             score = s
@@ -181,10 +185,10 @@ priv fn pitch_match(tail: [f32], sound: [f32], goal: u64, span: u64) -> (u64, f6
     }
     let first = best.saturating_sub(3)
     let last = std.num.min<u64>(best + 3, span)
-    let like = pitch_likeness(tail, sound, best, 1)
+    let like = pitch_likeness(tail, sound, best, 1, channels)
     score = pitch_score(like, best, goal)
     for n in first..last + 1 {
-        let l = pitch_likeness(tail, sound, n, 1)
+        let l = pitch_likeness(tail, sound, n, 1, channels)
         let s = pitch_score(l, n, goal)
         if s > score {
             best = n

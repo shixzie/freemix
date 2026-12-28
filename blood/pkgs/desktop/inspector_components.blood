@@ -45,13 +45,14 @@ priv fn inspector_slider(mut tiles: Vec<Tile>, frame: Rect, amount: f64, actions
     }
 }
 
-priv fn inspector_toggle(mut tiles: Vec<Tile>, frame: Rect, title: str, on: bool, action: Action) {
+priv fn inspector_toggle(mut tiles: Vec<Tile>, frame: Rect, title: str, on: bool, action: Action, spanish: bool = false) {
     if frame.w <= 0.0 || frame.h <= 0.0 { return }
     let h = std.f64.min(12.0, std.f64.min(frame.h, frame.w / 2.0))
     let x = frame.x + frame.w - 2.0 * h
     let label = studio_tile(box_at(frame.x, frame.y, x - frame.x, frame.h), action, title, .Label)
     label.left = true
-    label.spoken = "${title}, ${if on { "on" } else { "off" }}"
+    let state = switcher_text(if on { "on / activado" } else { "off / desactivado" }, spanish)
+    label.spoken = "${title}, ${state}"
     tiles.push(label)
     let track = box_at(x, frame.y, 2.0 * h, frame.h)
     tiles.push(studio_tile(track, action, "", .Panel))
@@ -62,7 +63,7 @@ priv fn inspector_toggle(mut tiles: Vec<Tile>, frame: Rect, title: str, on: bool
 
 // Figure spaces reserve digit columns as the value crosses a power of ten.
 // Click the value to advance, or use the explicit minus and plus buttons.
-priv fn inspector_stepper(mut tiles: Vec<Tile>, frame: Rect, value: u64, decrease: Action, increase: Action) {
+priv fn inspector_stepper(mut tiles: Vec<Tile>, frame: Rect, value: u64, decrease: Action, increase: Action, spanish: bool = false) {
     if frame.w <= 0.0 || frame.h <= 0.0 { return }
     let side = std.f64.min(20.0, frame.w / 4.0)
     let right = frame.x + frame.w - side
@@ -71,12 +72,12 @@ priv fn inspector_stepper(mut tiles: Vec<Tile>, frame: Rect, value: u64, decreas
     for _ in 0..(std.num.max(4u64, digits.len) - digits.len) { text.push(" ") }
     text.push(digits)
     let minus = studio_tile(box_at(frame.x, frame.y, side, frame.h), decrease, "−", .Button)
-    minus.spoken = "Decrease, ${value}"
+    minus.spoken = if spanish { "Reducir, ${value}" } else { "Decrease, ${value}" }
     tiles.push(minus)
     let field = studio_tile(box_at(frame.x + side, frame.y, right - (frame.x + side), frame.h), increase, text, .Field)
-    field.spoken = "${value}, increase"
+    field.spoken = if spanish { "${value}, aumentar" } else { "${value}, increase" }
     tiles.push(field)
     let plus = studio_tile(box_at(right, frame.y, side, frame.h), increase, "+", .Button)
-    plus.spoken = "Increase, ${value}"
+    plus.spoken = if spanish { "Aumentar, ${value}" } else { "Increase, ${value}" }
     tiles.push(plus)
 }

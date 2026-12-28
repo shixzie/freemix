@@ -7,7 +7,24 @@ priv const PICTURE_MAX_SAMPLES: u64 = 35_651_584
 priv const PICTURE_MAX_SHRINK: u64 = 16
 
 @derive(Copy, Eq, Show)
-pub enum SinkCodec { H264, Hevc, Ffv1 }
+pub enum SinkCodec { H264, Hevc, Ffv1, Ffv1Yuv422, DnxhrHq, Mpeg2Yuv422 }
+
+pub fn SinkCodec.token(c: SinkCodec) -> str {
+    match c {
+        .H264 => "h264", .Hevc => "hevc", .Ffv1 => "ffv1", .Ffv1Yuv422 => "ffv1-422", .DnxhrHq => "dnxhr-hq", .Mpeg2Yuv422 => "mpeg2-422",
+    }
+}
+
+pub fn SinkCodec.from_token(text: str) -> Option<SinkCodec> {
+    for c in [SinkCodec.H264, .Hevc, .Ffv1, .Ffv1Yuv422, .DnxhrHq, .Mpeg2Yuv422] { if c.token() == text { return .Some(c) } }
+    .None
+}
+
+/// Intra-frame 4:2:2 with PCM, made directly from the mixer's RGB.
+pub fn SinkCodec.editing(c: SinkCodec) -> bool { c is .Ffv1Yuv422 | .DnxhrHq | .Mpeg2Yuv422 }
+
+/// Each picture stands alone and the codec sets the rate.
+pub fn SinkCodec.intra(c: SinkCodec) -> bool { c == .Ffv1 || c.editing() }
 
 /// How a picture of another shape is placed in the encoded one.
 @derive(Copy, Eq, Show)
@@ -43,7 +60,10 @@ pub struct SinkPlacement {
 }
 
 pub fn SinkEncoder.codec(e: SinkEncoder) -> SinkCodec {
-    match e { .X264 | .VideoToolbox => .H264, .X265 | .HevcVideoToolbox => .Hevc, .Ffv1 => .Ffv1 }
+    match e {
+        .X264 | .VideoToolbox => .H264, .X265 | .HevcVideoToolbox => .Hevc, .Ffv1 => .Ffv1,
+        .Ffv1Yuv422 => .Ffv1Yuv422, .DnxhrHq => .DnxhrHq, .Mpeg2Yuv422 => .Mpeg2Yuv422,
+    }
 }
 
 /// FFmpeg's name for it.
@@ -53,7 +73,9 @@ pub fn SinkEncoder.name(e: SinkEncoder) -> str {
         .VideoToolbox => "h264_videotoolbox"
         .X265 => "libx265"
         .HevcVideoToolbox => "hevc_videotoolbox"
-        .Ffv1 => "ffv1"
+        .Ffv1 | .Ffv1Yuv422 => "ffv1"
+        .DnxhrHq => "dnxhd"
+        .Mpeg2Yuv422 => "mpeg2video"
     }
 }
 
@@ -64,6 +86,9 @@ pub fn sink_encoder(codec: SinkCodec, video_toolbox: bool) -> SinkEncoder {
         .H264 => if video_toolbox { .VideoToolbox } else { .X264 }
         .Hevc => if video_toolbox { .HevcVideoToolbox } else { .X265 }
         .Ffv1 => .Ffv1
+        .Ffv1Yuv422 => .Ffv1Yuv422
+        .DnxhrHq => .DnxhrHq
+        .Mpeg2Yuv422 => .Mpeg2Yuv422
     }
 }
 
@@ -74,6 +99,9 @@ pub fn SinkCaps.has_encoder(caps: SinkCaps, e: SinkEncoder) -> bool {
         .X265 => caps.x265
         .HevcVideoToolbox => caps.hevc_videotoolbox
         .Ffv1 => caps.ffv1
+        .Ffv1Yuv422 => caps.ffv1_422
+        .DnxhrHq => caps.dnxhr_hq
+        .Mpeg2Yuv422 => caps.mpeg2_422
     }
 }
 
@@ -120,14 +148,38 @@ pub fn SinkSpec.placement(spec: SinkSpec) -> SinkPlacement {
 
 priv fn resized(spec: SinkSpec) -> bool { spec.encoded_size() != (spec.width, spec.height) }
 
+// Only the eight native MPEG-2 frame clocks. The show rate has already
+// been bounded, so equivalent fractions are safe to compare exactly.
+// FFmpeg can otherwise round the requested clock and retime the recording.
+priv fn check_mpeg2(spec: SinkSpec) fails { SinkError } {
+    let fast = spec.fps_num > 30 * spec.fps_den
+    let (width, height) = if fast { (1280u64, 720u64) } else { (1920u64, 1080u64) }
+    if spec.width > width || spec.height > height {
+        bad("mpeg2-422 supports up to 1920x1080 at 30 fps or 1280x720 above 30 fps")?
+    }
+    for (num, den) in [(24000u64, 1001u64), (24, 1), (25, 1), (30000, 1001), (30, 1), (50, 1), (60000, 1001), (60, 1)] {
+        if spec.fps_num * den == spec.fps_den * num { return }
+    }
+    bad("mpeg2-422 requires 24, 25, 30, 50, 60, 24000/1001, 30000/1001 or 60000/1001 fps")?
+}
+
+priv fn check_editing(spec: SinkSpec) fails { SinkError } {
+    let codec = spec.encoder.codec()
+    if !(spec.target is .File { container: .Mkv, .. } | .Segments { container: .Mkv, .. }) {
+        bad("${codec.token()} is offered only for .mkv recordings")?
+    }
+    if resized(spec) || spec.deep.is_some() { bad("${codec.token()} requires 8 bits at the size of the show")? }
+    if !codec.editing() { return }
+    if spec.tracks is .Some(t) && t.codec != .Pcm24 { bad("4:2:2 recordings require PCM audio tracks")? }
+    if codec == .Mpeg2Yuv422 { check_mpeg2(spec)? }
+    if codec == .DnxhrHq && (spec.width < 256 || spec.height < 120) { bad("DNxHR HQ requires at least 256x120")? }
+}
+
 priv fn check_picture(spec: SinkSpec) fails { SinkError } {
     if spec.encoder.codec() == .Hevc && !(spec.target is .File { .. } | .Segments { .. }) {
         bad("HEVC is offered only for recordings")?
     }
-    if spec.encoder == .Ffv1 {
-        if !(spec.target is .File { container: .Mkv, .. } | .Segments { container: .Mkv, .. }) { bad("FFV1 is offered only for .mkv recordings")? }
-        if resized(spec) || spec.deep.is_some() { bad("FFV1 keeps the pictures as they are: in the size of the show and in 8 bits")? }
-    }
+    if spec.encoder.codec().intra() { check_editing(spec)? }
     let .Some(p) = spec.picture else { return }
     between(p.width, 64, 8192, "encoded width")?
     between(p.height, 64, 8192, "encoded height")?
@@ -142,7 +194,7 @@ priv fn check_picture(spec: SinkSpec) fails { SinkError } {
 priv const PICTURE_COLOR: str = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
 
 /// Cropping comes first and happens in RGB, where every pixel can be a border.
-/// One scaler then makes the size and the 4:2:0 chroma in a single step from
+/// One scaler then makes the size and the chosen chroma in a single step from
 /// full-resolution colour; its filter widens with the reduction, so fine
 /// detail is averaged instead of skipped. Bars are added last, sharp and black.
 priv fn picture_filter(spec: SinkSpec) -> str {
@@ -168,7 +220,7 @@ priv fn picture_filter(spec: SinkSpec) -> str {
 /// 32 cores, during which FFmpeg reads no sound. Four threads encode 1920x1080 at 150 to 190 pictures per
 /// second (veryfast, 19 ms of processor time each), so there is one per 20 such pictures a second, which
 /// is twice what is needed, and the mixer keeps the other cores.
-priv fn x264_threads(spec: SinkSpec) -> u64 {
+priv fn software_threads(spec: SinkSpec) -> u64 {
     let (width, height) = spec.encoded_size()
     let load = width * height * spec.fps_num / spec.fps_den / 41_472_000 + 1
     if spec.deep.is_some() { load *= 2 }
@@ -179,17 +231,28 @@ priv fn add_encoder(mut args: Vec<str>, spec: SinkSpec) {
     add(mut args, ["-c:v", spec.encoder.name()])
     let preset = if spec.quick { "ultrafast" } else { "veryfast" }
     match spec.encoder {
-        .X264 => add(mut args, ["-preset", preset, "-sc_threshold", "0", "-threads:v", "${x264_threads(spec)}"])
+        .X264 => add(mut args, ["-preset", preset, "-sc_threshold", "0", "-threads:v", "${software_threads(spec)}"])
         // Its own log goes to stderr, where a managed recording reads progress.
         .X265 => add(mut args, [
             "-preset", preset, "-forced-idr", "1", "-x265-params", "log-level=error:scenecut=0:open-gop=0",
         ])
         .VideoToolbox | .HevcVideoToolbox => add(mut args, ["-realtime", "1"])
         // Every picture stands alone and has checksums, so a damaged file loses only what is damaged.
-        .Ffv1 => {
-            add(mut args, ["-level", "3", "-coder", "1", "-context", "0", "-slices", "16", "-slicecrc", "1", "-threads:v", "${x264_threads(spec)}"])
-            // The encoder's word for the matrix that the filter calls gbr.
-            add(mut args, ["-color_range", "pc", "-colorspace", "rgb", "-color_primaries", "bt709", "-color_trc", "iec61966-2-1"])
+        .Ffv1 | .Ffv1Yuv422 => {
+            add(mut args, ["-level", "3", "-coder", "1", "-context", "0", "-slices", "16", "-slicecrc", "1", "-threads:v", "${software_threads(spec)}"])
+            if spec.encoder == .Ffv1 {
+                // The encoder's word for the matrix that the filter calls gbr.
+                add(mut args, ["-color_range", "pc", "-colorspace", "rgb", "-color_primaries", "bt709", "-color_trc", "iec61966-2-1"])
+            }
+            return
+        }
+        .Mpeg2Yuv422 => {
+            // MPEG-2 profile 0 is 4:2:2. Fixed quantizer, all I pictures.
+            add(mut args, ["-profile:v", "0", "-q:v", "2", "-bf", "0", "-threads:v", "${software_threads(spec)}"])
+            return
+        }
+        .DnxhrHq => {
+            add(mut args, ["-profile:v", "dnxhr_hq", "-threads:v", "${software_threads(spec)}"])
             return
         }
     }
@@ -201,7 +264,7 @@ priv fn add_encoder(mut args: Vec<str>, spec: SinkSpec) {
             // Pictures leave after these and one for each further thread.
             .X264 => add(mut args, ["-bf", "0", "-rc-lookahead", "2", "-x264-params", "sync-lookahead=0"])
             .X265 => add(mut args, ["-bf", "0", "-rc-lookahead", "2"])
-            .VideoToolbox | .HevcVideoToolbox | .Ffv1 => ()
+            _ => ()
         }
     }
     // No picture waits for a later one or for another thread.

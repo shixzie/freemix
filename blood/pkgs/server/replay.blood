@@ -25,6 +25,8 @@ pub enum ReplayDeckOrder {
     /// Marks in at the picture that the deck shows, not at the live one.
     MarkIn { input: freemix.protocol.WireInputId }
     ClearMarks
+    /// Both channels take sound from this recording camera or follow their own angle.
+    Sound { camera: Option<freemix.protocol.WireInputId> }
 }
 
 @derive(Copy, Eq, Show)

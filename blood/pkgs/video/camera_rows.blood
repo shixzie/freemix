@@ -163,6 +163,7 @@ pub fn camera_to_rgba(data: [u8], layout: CameraLayout, width: u64, height: u64,
 /// In place: red and blue change places if `swap`, and every pixel becomes opaque if `opaque`.
 @budget(max_heap_allocs: 0)
 pub fn camera_pixels_inplace(mut pixels: [u8], swap: bool, opaque: bool) {
+    if !swap && !opaque { return }
     let order = std.simd.u8x32.from_array(if swap {
         [2u8, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15]
     } else {
@@ -186,4 +187,24 @@ pub fn camera_pixels_inplace(mut pixels: [u8], swap: bool, opaque: bool) {
         if opaque { pixels[at + 3] = 255 }
         at += 4
     }
+}
+
+/// The packed frame shared by local texture adapters. A matching size
+/// never needs a second image. Resampling is channel independent, so for
+/// a reduction swap red and blue on the smaller image. Padding alpha on
+/// an opaque source must be discarded before the alpha-aware filter.
+pub fn fit_texture_rgba8(move pixels: Vec<u8>, width: u64, height: u64, w: u64, h: u64, swap: bool, opaque: bool)
+    -> Option<Vec<u8>> {
+    if width < 2 || height < 2 || width > 8192 || height > 8192 || width * height > 4096 * 2160 ||
+        w < 2 || h < 2 || w > 8192 || h > 8192 || w * h > 4096 * 2160 || pixels.len() != width * height * 4 { return .None }
+    if width == w && height == h {
+        camera_pixels_inplace(mut pixels, swap, opaque)
+        return .Some(move pixels)
+    }
+    let after = swap && !opaque && w * h < width * height
+    camera_pixels_inplace(mut pixels, swap && !after, opaque)
+    let fitted = fit_rgba8(pixels, width.to_u32(), height.to_u32(), width * 4, w.to_u32(), h.to_u32(), .Fit) ?? return .None
+    // Fit adds transparent black around a changed aspect ratio.
+    camera_pixels_inplace(mut fitted, after, opaque && width * h != height * w)
+    .Some(move fitted)
 }

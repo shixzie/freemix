@@ -1,17 +1,49 @@
 #!/bin/sh
 set -eu
-# Trusted offline prepare diagnostic. Require FFmpeg's HAP encoder and decoder.
-python3 -I -B - "$FM_BIN/freemix-vj-probe" "$FM_WORK" <<'PY'
+# Exercise the operator's sidecar importer and check its result independently.
+python3 -I -B - "$FM_BIN/freemix-vj-probe" "$FM_WORK" "$FM_BIN/freemix-cli" <<'PY'
 import json, sys
 from pathlib import Path
 from subprocess import run
 
-binary, work = sys.argv[1], Path(sys.argv[2])
+binary, work, cli = sys.argv[1], Path(sys.argv[2]).resolve(), sys.argv[3]
 size = 320 * 180 * 4
 ffmpeg = ['ffmpeg', '-nostdin', '-v', 'error', '-xerror']
 
-def fixture(codec, tag, count, tint):
-    path = work / (tag + '.mov')
+def import_movie(source, tag, count):
+    path = Path(str(source) + '.hap.mov')
+    before = source.read_bytes()
+    profile, label = {'Hap1': ('hap', 'Hap'), 'Hap5': ('auto', 'Alpha'), 'HapY': ('q', 'Q')}[tag]
+    def invoke(*options, ok=True):
+        result = run([cli, '--lang', 'en', 'import-hap', source, *options],
+                     text=True, capture_output=True, timeout=20)
+        assert result.returncode == (0 if ok else 1), (result.stdout, result.stderr)
+        assert source.read_bytes() == before and not list(work.glob('.freemix-hap-*.part'))
+        if not ok:
+            assert not result.stdout and result.stderr
+            return
+        report = dict(line.split('=', 1) for line in result.stdout.splitlines())
+        assert Path(report['path']) == path and int(report['frames']) == count, report
+        assert report['format'].endswith(label), report
+        return report, result.stderr
+    if tag == 'Hap5':
+        invoke('--format', 'q', ok=False)
+        assert not path.exists()
+    plan, _ = invoke('--format', profile, '--plan')
+    assert not path.exists() and int(plan['bytes']) == 0
+    report, progress = invoke('--format', profile)
+    assert plan['max_bytes'] == report['max_bytes']
+    assert 0 < path.stat().st_size == int(report['bytes']) <= int(plan['max_bytes'])
+    assert all(phase in progress for phase in ('Inspect', 'Encode', 'Verify', 'Publish')), progress
+    assert f'frame={count} total={count}' in progress, progress
+    saved = path.read_bytes()
+    invoke('--format', profile, ok=False)
+    assert path.read_bytes() == saved
+    print('PASS HAP import', tag, count, 'frames, plan, progress, source and collision')
+    return path
+
+def fixture(tag, count, tint):
+    source = work / (tag + ' clip.mov')
     raw = bytearray()
     for n in range(count):
         # Five binary digits, each 64 pixels wide. Three rotating bands
@@ -23,9 +55,13 @@ def fixture(codec, tag, count, tint):
                 level = 200 if n & (1 << bit) else 40
                 row.extend(bytes((level, level+tint, level-tint, alpha))*64)
             raw.extend(row*60)
+    # Lossless input. Opaque sources have no alpha plane. Let the CLI
+    # pick HAP Alpha from the fourth channel of the transparent source.
+    pix = 'rgba' if tag == 'Hap5' else 'rgb24'
     run([*ffmpeg, '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', '320x180',
          '-framerate', '30000/1001', '-i', 'pipe:0', '-threads', '1',
-         '-c:v', 'hap', '-format', codec, str(path)], input=raw, check=True, timeout=15)
+         '-c:v', 'png', '-pix_fmt', pix, str(source)], input=raw, check=True, timeout=15)
+    path = import_movie(source, tag, count)
     meta = run(['ffprobe', '-v', 'error', '-show_entries', 'stream=codec_name,codec_tag_string',
                 '-of', 'json', str(path)], capture_output=True, check=True, timeout=5)
     stream, = json.loads(meta.stdout)['streams']
@@ -88,9 +124,9 @@ def compare(left, right):
             print('PASS', a.name, b.name, 'output=16 reverse=', j, 'alpha=', sorted(set(alpha)))
     print('PASS 60 RGBA frames: seek=12:3 reverse loop crossfade release=48')
 
-hap = fixture('hap', 'Hap1', 19, 0)
-q = fixture('hap_q', 'HapY', 21, 24)
-alpha = fixture('hap_alpha', 'Hap5', 22, -32)
+hap = fixture('Hap1', 19, 0)
+q = fixture('HapY', 21, 24)
+alpha = fixture('Hap5', 22, -32)
 compare(hap, q)
 compare(q, alpha)
 compare(alpha, hap)

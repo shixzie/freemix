@@ -71,8 +71,9 @@ priv fn bank_tile(desk: Desk, slot: u64, rect: Rect) -> Tile {
             let color = if disabled || !desk.online { DIM } else if pgm { RED } else if pvw { GREEN } else { WHITE }
             let bg = if pgm { 0x482129u64 } else if pvw { 0x15392fu64 } else { PANEL }
             let card = tile(rect, .Select(slot), "${wall_pair(channel)}  ${item.name}", "", bg, color, 11.0)
-            card.spoken = "${channel}, ${item.name}, ${detail}"
+            card.spoken = "${channel}, ${item.name}, ${switcher_text(detail, desk.spanish)}"
             card.hint = card.spoken.clone()
+            input_card(mut card, desk.look.inspect, item.id, desk.spanish)
             card.left = true
             return card
         }
@@ -118,10 +119,31 @@ priv fn mix_title(desk: Desk) -> str {
         if desk.status is .Some(status) {
             let total = status.transition_duration_frames.to_u64()
             let done = status.transition_elapsed_frames.to_u64()
-            if total > 0 && done < total { return "MIXING   ${done * 100 / total}%" }
+            if total > 0 && done < total { return "${done * 100 / total}%" }
         }
     }
     "AUTO"
+}
+
+priv fn auto_tile(desk: Desk, r: Rect) -> Tile {
+    let item = studio_tile(r, .Mix, mix_title(desk), .Button)
+    let spanish = desk.spanish
+    let name = favorite_name(current_favorite(desk), spanish)
+    item.spoken = "AUTO, ${name}"
+    item.hint = switcher_text("Transition to Preview · ${name} · F / Transición al previo · ${name} · F", spanish)
+    if item.title != "AUTO" {
+        item.subtitle = switcher_text("Mixing / Mezclando", spanish)
+        item.spoken = "${item.subtitle}, ${item.title}"
+    } else if !(STYLES[desk.style] is .Mix(_)) {
+        item.subtitle = style_label(desk.style, true)
+    }
+    if stinger_problem(desk, true) is .Some(reason) {
+        item.title = switcher_text("WAIT / ESPERA", spanish)
+        item.ink = GOLD
+        item.hint = reason.clone()
+        item.spoken = if spanish { "AUTO, ${name}, no disponible" } else { "AUTO, ${name}, unavailable" }
+    }
+    item
 }
 
 priv fn transport_output(desk: Desk, rect: Rect, record: bool) -> Tile {
@@ -134,13 +156,9 @@ priv fn transport_output(desk: Desk, rect: Rect, record: bool) -> Tile {
     let title = if confirm { "Confirm" }
         else if record { if on { "● REC" } else { "Record" } }
         else if on { "● LIVE" } else { "Stream" }
-    let item = studio_tile(rect, action, title, if on || confirm { .Danger } else { .Button })
+    let item = studio_tile(rect, action, switcher_text(title, desk.spanish), if on || confirm { .Danger } else { .Button })
     if confirm { item.ink = GOLD }
     item
-}
-
-priv fn transport_style_index(style: u64) -> u64 {
-    match style { 0 => 0, 1 => 1, 5 => 2, _ => 3 }
 }
 
 priv fn transport_strip(mut tiles: Vec<Tile>, desk: Desk, r: Rect, editor: bool) {
@@ -148,22 +166,22 @@ priv fn transport_strip(mut tiles: Vec<Tile>, desk: Desk, r: Rect, editor: bool)
     let unit = r.w / 14.0
     let y = r.y
     if !editor {
-        let cut = studio_tile(box_at(r.x, y, unit - 4.0, r.h), .Cut, "CUT", .Button)
-        cut.hint = "Take Preview immediately   ·   Space"
-        let mix = studio_tile(box_at(r.x + unit, y, unit * 1.4 - 4.0, r.h), .Mix, mix_title(desk), .Button)
-        mix.hint = "Transition to Preview   ·   F"
+        let cut = studio_tile(box_at(r.x, y, unit * 0.9 - 4.0, r.h), .Cut, "CUT", .Button)
+        cut.hint = switcher_text("Take Preview immediately   ·   Space / Pasar el previo al aire de inmediato   ·   Espacio", desk.spanish)
+        let mix = auto_tile(desk, box_at(r.x + unit * 0.9, y, unit * 1.25 - 4.0, r.h))
         if !can_control(desk) { cut.ink = DIM; mix.ink = DIM }
+        protect_preview(mut cut, desk)
+        protect_preview(mut mix, desk)
         tiles.push(move cut)
         tiles.push(move mix)
-        inspector_segments(mut tiles, box_at(r.x + unit * 2.5, y, unit * 3.1, r.h),
-            transport_style_index(desk.style),
-            ["Fade", "Wipe", "Merge"], [.TransitionStyle(0), .TransitionStyle(1), .TransitionStyle(5)])
-        tiles.push(studio_tile(box_at(r.x + unit * 5.65, y, unit * 1.1, r.h), .Style, "${STYLE_NAMES[desk.style]} ⌄", .Field))
-        tiles.push(studio_tile(box_at(r.x + unit * 6.8, y, unit * 1.32, r.h), .Speed, "${desk.speed} ms", .Field))
-        let amount = match desk.speed { 250 => 0.125, 500 => 0.375, 1000 => 0.625, 2000 => 0.875, _ => desk.speed.to_f64() / 2000.0 }
-        inspector_slider(mut tiles, box_at(r.x + unit * 8.2, y, unit * 2.4, r.h), amount,
-            [.SetDuration(250), .SetDuration(500), .SetDuration(1000), .SetDuration(2000)],
-            ["250 ms", "500 ms", "1000 ms", "2000 ms"])
+        transition_tools(mut tiles, desk, r, unit)
+        if STYLES[desk.style] != .Cut {
+            let amount = match desk.speed { 250 => 0.125, 500 => 0.375, 1000 => 0.625, 2000 => 0.875, _ => desk.speed.to_f64() / 2000.0 }
+            inspector_slider(mut tiles, box_at(r.x + unit * 9.48, y, unit * 1.12, r.h), amount,
+                [.SetDuration(250), .SetDuration(500), .SetDuration(1000), .SetDuration(2000)],
+                ["250 ms", "500 ms", "1000 ms", "2000 ms"])
+        }
+        while tiles.len() < first + 25 { tiles.push(blank()) }
         let black = desk.online && desk.status is .Some(s) && s.fade_to_black_active
         tiles.push(studio_tile(box_at(r.x + unit * 10.7, y, unit, r.h), .Black, if black { "BLACK" } else { "FTB" }, .Danger))
         for i in 0..2 {
@@ -171,12 +189,32 @@ priv fn transport_strip(mut tiles: Vec<Tile>, desk: Desk, r: Rect, editor: bool)
             tiles.push(transport_output(desk, rect, i == 0))
         }
     }
-    while tiles.len() < first + 26 { tiles.push(blank()) }
+    while tiles.len() < first + 28 { tiles.push(blank()) }
 }
 
 priv fn monitor_placeholder(desk: Desk, program: bool) -> str {
+    if !program && desk.look.inspect == .Choose { return switcher_text("Choose an input below / Elige una entrada abajo", desk.spanish) }
     let available = if program { desk.program_image } else { desk.preview_image }
-    if available { "" } else if desk.online { "Monitor unavailable" } else { "No signal" }
+    if available { "" } else if desk.online { switcher_text("Monitor unavailable / Monitor no disponible", desk.spanish) } else { switcher_text("No signal / Sin señal", desk.spanish) }
+}
+
+priv fn monitor_header(desk: Desk, rect: Rect, program: bool, accent: u64) -> Tile {
+    let caption = std.text.ascii_upper_str(monitor_name(desk.look, program, false, desk.spanish))
+    let name = monitor_detail(desk, program)
+    let header = studio_caption(rect, "  ●  ${caption}   ·   ${name}", accent, true)
+    header.hint = header.title.clone()
+    if rect.w < 220.0 {
+        header.spoken = header.title.clone()
+        header.left = false
+        header.size = 11.0
+        header.title = "●  ${caption}"
+        header.subtitle = name.clone()
+        if !program && desk.look.inspect is .Input(id) && caption.len > 16 {
+            header.title = switcher_text("●  INPUT / ●  ENTRADA", desk.spanish)
+            header.subtitle = "${id}"
+        }
+    }
+    header
 }
 
 priv fn monitor_tiles(mut tiles: Vec<Tile>, desk: Desk, scene: Rect, editor: bool, half: f64, base: f64, h: f64) {
@@ -184,7 +222,7 @@ priv fn monitor_tiles(mut tiles: Vec<Tile>, desk: Desk, scene: Rect, editor: boo
     for i in 0..2 {
         let program = i == 1
         let x = 8.0 + i.to_f64() * (half + 8.0)
-        let accent = if !live { DIM } else if program { RED } else { GREEN }
+        let accent = if !live { DIM } else if program { RED } else if desk.look.inspect == .Off { GREEN } else { GOLD }
         let placeholder = monitor_placeholder(desk, program)
         if editor {
             let stage = if program { no_box() } else { scene_stage(scene) }
@@ -195,9 +233,8 @@ priv fn monitor_tiles(mut tiles: Vec<Tile>, desk: Desk, scene: Rect, editor: boo
         }
         tiles.push(tile(box_at(x + 1.5, base + 1.5, half - 3.0, h - base - 33.0), .Idle, placeholder, "", 0x06080c, DIM, 13.0))
         tiles.push(tile(box_at(x, base, half, h - base), .Idle, "", "", accent, CANVAS, 13.0))
-        let caption = if program { "PROGRAM" } else { "PREVIEW" }
-        tiles.push(studio_caption(box_at(x + 1.5, h - 30.0, half - 3.0 - CAPTION_BUTTONS, 28.5),
-            "  ●  ${caption}   ·   ${bus_name(desk, program)}", accent, true))
+        let box = box_at(x + 1.5, h - 30.0, half - 3.0 - CAPTION_BUTTONS, 28.5)
+        tiles.push(monitor_header(desk, box, program, accent))
     }
 }
 
@@ -207,8 +244,7 @@ priv fn source_tiles(mut tiles: Vec<Tile>, desk: Desk, w: f64, source: f64, bank
     let more = last_page(desk) > 0
     tiles.push(tile(box_at(8.0, nav, 36.0, 26.0), .Previous, "←", "", PANEL,
         if more && desk.page > 0 { WHITE } else { 0x4b5768 }, 12.0))
-    tiles.push(studio_caption(box_at(86.0, nav, w - 84.0 - CHECK_BUTTONS, 26.0),
-        "  Sources    ${desk.page + 1} / ${last_page(desk) + 1}     ·     1–8 to preview", WHITE))
+    tiles.push(source_heading(desk, box_at(86.0, nav, w - 84.0 - CHECK_BUTTONS, 26.0)))
     tiles.push(tile(box_at(47.0, nav, 36.0, 26.0), .Next, "→", "", PANEL,
         if desk.page < last_page(desk) { WHITE } else { 0x4b5768 }, 12.0))
     for slot in 0..8 {
@@ -220,14 +256,14 @@ priv fn source_tiles(mut tiles: Vec<Tile>, desk: Desk, w: f64, source: f64, bank
     if framing_available(desk) { info.w -= 132.0 }
     tiles.push(tile(info, .Idle,
         if desk.work.arranging { "ARRANGE   ·   Select two tools below to swap them, then choose Done. Keyboard shortcuts stay the same." }
-        else if desk.work.adjusting { framing_text(desk.look) }
+        else if desk.work.adjusting { framing_text(desk.look, desk.spanish) }
         else if desk.look.sampler { sample_text(desk) } else if desk.look.check > 0 || desk.look.compare { check_text(desk) } else { work_caption(desk.work.active) },
         "", CANVAS, if desk.work.adjusting || desk.look.sampler || desk.look.check > 0 || desk.look.compare { WHITE } else { DIM }, 11.0))
 }
 
 priv fn monitor_readout(desk: Desk, rect: Rect) -> Tile {
     let look = desk.look
-    let bus = if (if look.sampler { look.sample_program } else { look.check_program }) { "PGM" } else { "PVW" }
+    let bus = monitor_name(look, if look.sampler { look.sample_program } else { look.check_program }, true)
     let text = if look.sampler {
         if desk.sample is .Some(s) && s.program == look.sample_program {
             "${bus}  R ${s.red}  G ${s.green}  B ${s.blue}  Y ${s.luma}%"
@@ -287,8 +323,8 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
     source_tiles(mut tiles, desk, w, source, bank, nav)
     footer_tiles(mut tiles, desk, w)
     if editor { for _ in 0..4 { tiles.push(blank()) } } else {
-        look_tiles(mut tiles, desk.look, false, 8.0 + half - 1.5, h - 30.0)
-        look_tiles(mut tiles, desk.look, true, 16.0 + half * 2.0 - 1.5, h - 30.0)
+        look_tiles(mut tiles, desk, false, 8.0 + half - 1.5, h - 30.0)
+        look_tiles(mut tiles, desk, true, 16.0 + half * 2.0 - 1.5, h - 30.0)
     }
     let checks = tiles.len()
     check_tiles(mut tiles, desk, w + 8.0, nav)
@@ -303,9 +339,9 @@ priv fn layout(desk: Desk, area: Rect) -> Vec<Tile> {
     else { for _ in 0..SCENE_TILES { tiles.push(blank()) } }
     if framing_available(desk) {
         let slot = tiles.len() - SCENE_TILES
-        let tool = studio_tile(box_at(w + 8.0 - 126.0, 68.0, 126.0, 22.0), .CropAdjust, "Adjust crop", .Button)
-        tool.spoken = "Adjust crop position and size"
-        tool.hint = "Move or resize the crop on the monitors. Outputs stay unchanged."
+        let tool = studio_tile(box_at(w + 8.0 - 126.0, 68.0, 126.0, 22.0), .CropAdjust, switcher_text("Adjust crop / Ajustar recorte", desk.spanish), .Button)
+        tool.spoken = switcher_text("Adjust crop position and size / Ajustar posición y tamaño del recorte", desk.spanish)
+        tool.hint = switcher_text("Move or resize the crop on the monitors. Outputs stay unchanged. / Mueve el recorte o cambia su tamaño en los monitores. Las salidas no cambian.", desk.spanish)
         tiles[slot] = move tool
     }
     panel_layout(mut tiles, desk, area)

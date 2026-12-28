@@ -50,6 +50,12 @@ pub fn MidiRealTime.from_status(status: u8) -> Option<MidiRealTime> {
     }
 }
 
+/// Song position, timing clock and the three transport messages. This
+/// predicate also runs on a native MIDI callback thread without a heap.
+pub fn midi_beat_status(status: u8) -> bool {
+    match status { 0xF2 | 0xF8 | 0xFA | 0xFB | 0xFC => true, _ => false }
+}
+
 /// A complete MIDI 1.0 message exactly as carried on the wire.
 /// NoteOn with velocity zero is preserved here so encoding round-trips.
 @derive(Eq, Show, std.Json)

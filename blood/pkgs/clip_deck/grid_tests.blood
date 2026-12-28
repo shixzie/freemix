@@ -6,7 +6,7 @@ priv fn tick(n: u64) -> freemix.playback.ScheduleCoordinate {
 
 priv fn frame(n: u64) -> freemix.playback.FrameIndex { freemix.playback.FrameIndex.new(n) }
 
-priv fn cue_for(id: u64, trigger: Trigger) -> Cue {
+priv fn cue_for(id: u64, trigger: freemix.types.ClipTrigger) -> Cue {
     Cue {
         clip: freemix.playback.ClipId.new(id),
         marks: freemix.playback.Marks { mark_in: frame(2), mark_out: frame(5) },
@@ -175,4 +175,56 @@ test "invalid clocks marks and unreduced speeds cannot corrupt a previously load
     assert (try d.adjust(1, tick(501), .Some(frame(5)), .Some(c.speed))).is_err()
     assert index_at(d, 1, 1000) == 1200
     assert index_at(d, 1, 1001) == 1202
+}
+
+test "live grid: beat fit counts a whole loop or both bounce legs without fractional frame drift" {
+    let d = Deck.new(freemix.types.FPS_2997)?
+    let fit = BeatFit { milli_bpm: 120_000, beats: 2 }
+    for i in 0..2 {
+        let cue = cue_for(i + 1, .Hold)
+        cue.fit = .Some(fit)
+        if i == 1 { cue.cycle = .PingPong }
+        d.bind_frames(Pad { layer: i, column: 1 }, cue, 6, true)?
+    }
+    let press = d.launch(.Column(1), tick(0))?
+    assert press.id() == 1
+    assert index_at(d, 0, 15) == 4 && index_at(d, 1, 15) == 5
+    assert index_at(d, 0, 29_999) == 5 && index_at(d, 1, 29_999) == 3
+    assert index_at(d, 0, 30_000) == 2 && index_at(d, 1, 30_000) == 2
+    d.stop(.Some(1), tick(30_001))?
+    assert d.sample(1, tick(30_001)).is_none() && d.sample(0, tick(30_001)).is_some()
+    assert d.release(press, tick(30_002))?
+    assert d.sample(0, tick(30_002)).is_none()
+}
+
+test "live grid: a scrub holds a frame and a reverse jump lands exactly on the next show tick" {
+    let deck = Deck.new(freemix.types.FPS_30)?
+    let pad = Pad { layer: 1, column: 2 }
+    let cue = cue_for(5, .Hold)
+    cue.direction = .Reverse
+    put(mut deck, pad, cue, true)?
+    let press = deck.launch(.Single(pad), tick(10))?
+    deck.adjust(1, tick(11), .Some(frame(2)), .None, .Hold)?
+    assert deck.sample(1, tick(9999)) is .Some(p) && p.held && p.frame == frame(2) && p.press == press
+    assert (try deck.adjust(1, tick(9999), .Some(frame(6)), .None, .NextFrame)).is_err()
+    assert deck.sample(1, tick(9999)) is .Some(still) && still.held && still.frame == frame(2)
+    deck.adjust(1, tick(9999), .Some(frame(4)), .None, .NextFrame)?
+    assert deck.sample(1, tick(10000)) is .Some(hit) && !hit.held && hit.frame == frame(4) && hit.direction == .Reverse
+    assert index_at(deck, 1, 10001) == 3 && index_at(deck, 1, 10002) == 2 && index_at(deck, 1, 10003) == 5
+    assert deck.release(press, tick(10003))?
+    assert deck.sample(1, tick(10003)).is_none()
+}
+
+test "live grid: scrubbing on the reverse leg leaves a toggle bound to its original pad" {
+    let deck = Deck.new(freemix.types.FPS_30)?
+    let pad = Pad { layer: 0, column: 1 }
+    let cue = cue_for(8, .Toggle)
+    cue.cycle = .PingPong
+    put(mut deck, pad, cue, true)?
+    let _ = deck.launch(.Single(pad), tick(10))?
+    assert deck.sample(0, tick(14)) is .Some(before) && before.direction == .Reverse
+    deck.adjust(0, tick(14), .Some(frame(4)), .None, .Hold)?
+    assert deck.sample(0, tick(15)) is .Some(after) && after.held && after.direction == .Reverse
+    let _ = deck.launch(.Single(pad), tick(16))?
+    assert deck.sample(0, tick(16)).is_none()
 }

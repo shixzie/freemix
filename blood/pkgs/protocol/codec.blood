@@ -207,7 +207,7 @@ pub fn EventPayload.history(payload: EventPayload) -> Option<EditHistoryStatus> 
         .PluginDeskChanged { history, .. } | .AnimationChanged { history, .. } |
         .VirtualSetChanged { history, .. } | .SceneLifecycleChanged { history, .. } |
         .GradeChanged { history, .. } | .DspChanged { history, .. } | .AudioRoutesChanged { history, .. } |
-        .TriggerEditChanged { history, .. } | .DrawDeskChanged { history, .. } => .Some(history),
+        .TriggerEditChanged { history, .. } | .DrawDeskChanged { history, .. } | .EditLockChanged { history, .. } => .Some(history),
         _ => .None,
     }
 }
@@ -228,6 +228,12 @@ priv fn validate_editor_event(payload: EventPayload, revision: u64) fails { Wire
         .TriggerEditChanged { change, .. } => change.validate()?,
         .DrawDeskChanged { change, .. } => change.validate()?,
         .CueChanged { status: .Some(row), .. } => row.validate()?,
+        .EditLockChanged { edit_locks, .. } => {
+            validate_edit_locks(edit_locks)?
+            if edit_locks.inputs.any({ input => input.value == 0 }) {
+                fail WireError.InvalidField { field: "locked_inputs", value: "0" }
+            }
+        },
         _ => return,
     }
     if payload.history() is .Some(history) { validate_edit_history(history, revision)? }

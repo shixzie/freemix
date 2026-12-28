@@ -6,7 +6,7 @@ namespace freemix.live_video
 pub struct OpacityBinding {
     pub id: u64
     pub target: freemix.model.SceneLayerRef
-    pub modulation: freemix.modulation.Modulation
+    pub modulation: freemix.types.Modulation
 }
 
 priv struct OpacitySlot {
@@ -52,7 +52,7 @@ priv fn approved_slot(b: OpacityBank, show: freemix.engine.ShowState, item: Opac
 /// including their tombstones, independent of ordering. Never infer identity
 /// from a layer's name, input, or position in a scene.
 pub fn OpacityBank.replace(mut b: OpacityBank, show: freemix.engine.ShowState, list: [OpacityBinding]) -> bool {
-    if list.len() > freemix.modulation.MAX_MODULATIONS { return false }
+    if list.len() > freemix.types.MAX_MODULATIONS { return false }
     let next: Vec<OpacitySlot> = []
     for item in list {
         if item.id == 0 || item.target.scene.value == 0 || item.target.layer.value == 0 || item.modulation.target != "opacity" { return false }
@@ -61,7 +61,7 @@ pub fn OpacityBank.replace(mut b: OpacityBank, show: freemix.engine.ShowState, l
             if prior.binding.id == item.id { return false }
             if prior.binding.target == item.target { count += 1 }
         }
-        if count >= freemix.modulation.MAX_ON_TARGET { return false }
+        if count >= freemix.types.MAX_ON_TARGET { return false }
         let .Some(slot) = approved_slot(b, show, item) else { return false }
         next.push(move slot)
     }
@@ -76,12 +76,26 @@ pub fn OpacityBank.retire(mut b: OpacityBank, target: freemix.model.SceneLayerRe
 }
 
 @derive(Copy)
-priv struct OpacityDelta { target: freemix.model.SceneLayerRef, amount: i64 }
+priv struct LayerAdjustment { field: freemix.types.LayerControl, amount: i64 }
+
+priv struct StackOffset { target: freemix.model.SceneLayerRef, amount: i64 }
+
+priv struct LayerDelta {
+    target: freemix.model.SceneLayerRef
+    values: LayerOffsets
+    first: u64 = 0
+    end: u64 = 0
+}
 
 /// One immutable snapshot for every consumer of this show tick.
 pub struct OpacityFrame {
     priv tick: u64 = 0
-    priv deltas: Vec<OpacityDelta> = []
+    priv deltas: Vec<LayerDelta> = []
+    /// Sparse additional controls. The live rack publishes one contiguous
+    /// range per layer. The legacy opacity bank contributes no extra controls.
+    priv adjustments: Vec<LayerAdjustment> = []
+    /// Ordering is resolved before posing or culling individual layers.
+    priv stack: Vec<StackOffset> = []
 }
 
 pub fn Cache.set_opacity_frame(mut cache: Cache, move frame: OpacityFrame) {
@@ -111,19 +125,69 @@ pub fn OpacityBank.frame(mut b: OpacityBank, show: freemix.engine.ShowState, clo
         if discontinuity { slot.bank.reset() }
         slot.bank.sample_position(beat, time.nanos, sound)
         let value = slot.bank.contribution(0)
-        if value != 0 { out.deltas.push(OpacityDelta { target, amount: value }) }
+        if value != 0 { out.deltas.push(LayerDelta { target, values: LayerOffsets { opacity: value } }) }
     }
     out
 }
 
-priv fn frame_layer(frame: OpacityFrame, c: Canvas, show: freemix.engine.ShowState, scene: freemix.model.Scene,
-    layer: freemix.model.Layer, at: Option<freemix.animation.ClipPosition>) -> Option<freemix.model.Layer> fails { VideoError } {
-    let sum = 0i64
-    if frame.tick == c.tick && c.tick == show.current_frame {
+priv fn current_motion(frame: OpacityFrame, c: Canvas, show: freemix.engine.ShowState) -> bool {
+    frame.tick == c.tick && c.tick == show.current_frame
+}
+
+priv fn frame_offsets(frame: OpacityFrame, c: Canvas, show: freemix.engine.ShowState,
+    scene: freemix.types.SceneId, layer: freemix.types.LayerId) -> (LayerOffsets, u64, u64) {
+    let sum = LayerOffsets {}
+    let first = 0u64
+    let end = 0u64
+    if !frame.deltas.is_empty() && current_motion(frame, c, show) {
         for d in frame.deltas {
-            if d.target.scene == scene.id && d.target.layer == layer.id { sum += d.amount }
+            if d.target.scene != scene || d.target.layer != layer || opacity_locked(show, scene) { continue }
+            sum.join(d.values)
+            if d.end > d.first { first = d.first; end = d.end }
         }
-        if sum != 0 && opacity_locked(show, scene.id) { sum = 0 }
     }
-    posed_layer(c, scene, layer, at, sum)?
+    (sum, first, end)
+}
+
+priv fn frame_layer(frame: OpacityFrame, c: Canvas, show: freemix.engine.ShowState, scene: freemix.model.Scene,
+    layer: freemix.model.Layer, at: Option<freemix.animation.ClipPosition>) -> Option<(freemix.model.Layer, Canvas)> fails { VideoError } {
+    let (sum, first, end) = frame_offsets(frame, c, show, scene.id, layer.id)
+    // A cropped alias changes only the source coordinates. The destination
+    // always uses the project canvas, including on the monitor and in a key.
+    let area = layer_area(c, show, layer)?
+    let .Some(pose) = posed_layer(area, scene, layer, at, sum, frame.adjustments[first..end])? else { return .None }
+    if scene.reference is .Some(r) {
+        if !place_on_canvas(mut pose.geometry, r, c.design)? { return .None }
+        if !safe_canvas_tilt(c, pose) { fail VideoError.InvalidLayer(pose.id.value) }
+    }
+    .Some((move pose, area))
+}
+
+/// Deltas are still millionths of the full range here. Rounding after the
+/// sum keeps small contributions and makes order immaterial.
+@derive(Copy, Eq)
+priv struct LayerOffsets {
+    opacity: i64 = 0
+    x: i64 = 0
+    y: i64 = 0
+    width: i64 = 0
+    height: i64 = 0
+    scale: i64 = 0
+    rotation: i64 = 0
+    tilt: i64 = 0
+}
+
+priv fn LayerOffsets.join(mut a: LayerOffsets, b: LayerOffsets) {
+    a.opacity += b.opacity
+    a.x += b.x
+    a.y += b.y
+    a.width += b.width
+    a.height += b.height
+    a.scale += b.scale
+    a.rotation += b.rotation
+    a.tilt += b.tilt
+}
+
+priv fn shifted(amount: i64, span: i64) -> i64 {
+    freemix.animation.round_half_up(amount * span, freemix.types.MOD_UNIT)
 }

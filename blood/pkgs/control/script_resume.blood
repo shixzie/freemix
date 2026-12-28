@@ -16,6 +16,45 @@ pub struct ScriptResumeOutcome {
     pub held: freemix.engine.ScriptHeld
 }
 
+/// A resume inserts a suspended run and its grant. A discard inserts a
+/// temporary row for StopScript without granting it any rights.
+priv struct ScriptRelease {
+    run: freemix.engine.ShowScriptRun
+    grant: Option<freemix.engine.ScriptGrant>
+}
+
+/// Only called from the submission inside run_script_resume. The last row
+/// is the one it just appended. On a write failure the flight is discarded
+/// and the original ticket, run number and held module remain untouched.
+priv fn stage_script_release(mut core: ControlCore) {
+    let .Some(taken) = core.flight.take() else { return }
+    let pending = move taken
+    let show = freemix.engine.authority_show_view(core.engine)
+    let run = show.script_runs[show.script_runs.len() - 1].clone()
+    let grant: Option<freemix.engine.ScriptGrant> = if core.script_grants.index(run.run) is .Some(i) {
+        .Some(core.script_grants.rows[i].clone())
+    } else { .None }
+    pending.release = .Some(ScriptRelease { run, grant })
+    core.flight = .Some(move pending)
+}
+
+/// No other command can have taken this run number while the disk was
+/// writing. Restore only the staged row so all intervening ticks survive.
+priv fn land_script_release(mut core: ControlCore, release: ScriptRelease) {
+    let script = release.run.script
+    core.engine.runtime_update { mut show =>
+        show.script_runs.push(release.run.clone())
+        show.next_run = release.run.run + 1
+    }
+    if release.grant is .Some(grant) {
+        core.script_grants.rows.push(grant.clone())
+        if core.script_held.index(script) is .Some(i) && core.script_held.rows[i].module is .Some(kept) {
+            core.script_modules.settle(grant.run, .Some(kept.state.clone()))
+        }
+    }
+    core.script_held = core.script_held.without(script)
+}
+
 /// What the operator should read before resuming. Not for browsers, which
 /// never get script text.
 @derive(Eq, Show, std.Json)

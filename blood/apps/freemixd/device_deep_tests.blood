@@ -1,0 +1,170 @@
+namespace freemixd_main
+
+// Only this test connector advertises native P010. The bytes are sensor
+// codes, independent of the project's encoder and matrix implementation.
+priv fn ten_ports() -> Vec<freemix.io.BridgeCaps> {
+    let mode = freemix.io.BridgeMode { width: 16, height: 16, rate: freemix.types.FPS_30 }
+    let caps = freemix.io.bridge_sim_port("SN-SECRET/in1", .Capture, [mode])
+    caps.pixels = [.P010]
+    caps.show_ready = true
+    [move caps]
+}
+
+priv fn ten_media(frame: u64) -> freemix.io.BridgeMedia {
+    let picture: Vec<u8> = []
+    // Legal black and white followed by a ramp in single 10-bit steps.
+    for _ in 0..16 {
+        for x in 0..16u64 {
+            let level = if x == 0 { 64u64 } else if x == 1 { 940u64 } else { 510 + x + frame }
+            picture.push((level % 4 * 64).to_u8())
+            picture.push((level / 4).to_u8())
+        }
+    }
+    // Neutral chroma except for a final Cb/Cr pair, so a plane swap,
+    // wrong stride or reduction to 8 bits cannot pass the byte check.
+    for _ in 0..63 { picture.push_bytes([0u8, 128, 0, 128]) }
+    picture.push_bytes([64u8, 127, 192, 128])
+    freemix.io.BridgeMedia { frame, picture: move picture, timecode: .Some(freemix.types.Timecode {
+        hours: 1, minutes: 2, seconds: 3, frames: frame.to_u8(), drop_frame: false,
+    }) }
+}
+
+priv fn ten_desk(p: freemix.model.Project, show: freemix.engine.ShowState) -> DevicePorts
+    needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes }
+    fails { freemix.daemon_arguments.ArgError, MediaError, std.sys.IoError } {
+    let g = port_args([("--device-input", "${p.inputs[0].id.value}=sim/SN-SECRET/in1,16x16@30:p010:timecode")])?
+    let desk = port_desk(g, show, p)?
+    pump_device_ports(mut desk, 0)
+    pump_device_ports(mut desk, 1)
+    move desk
+}
+
+priv fn ten_tick(mut desk: DevicePorts, mut show: freemix.engine.ShowState, p: freemix.model.Project,
+    mut frames: Vec<freemix.render.SourceFrame>, at: u64)
+    needs { std.sys.Fs, std.sys.Clock, freemix.process.Processes } {
+    pump_device_ports(mut desk, at)
+    show.current_frame += 1
+    let audio: Vec<freemix.live_audio.SourceBlock> = []
+    device_ports_tick(mut desk, show, p, mut frames, mut audio, 1600, at)
+}
+
+test "P010 bridge: a granted camera reaches the linear renderer, ordinary renderer and ISO without early rounding" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(ten_ports()) } {
+        let p = iso_project()?
+        p.settings.video.color = freemix.live_video.DEEP_HLG
+        let show = freemix.engine.from_project(p)?
+        let desk = ten_desk(p, show)?
+        let id = p.inputs[0].id
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let sent = ten_media(7)
+        assert BridgeRig.native(1, sent)
+        ten_tick(mut desk, mut show, p, mut frames, 33)
+        assert frames.len() == 1 && frames[0].input == id.value
+        let f = frames[0].frame
+        assert f.format.pixel == .P010 && f.format.color == freemix.types.BT709_LIMITED
+        assert f.format.rate == freemix.types.FPS_30 && f.pts_ns == f.format.rate.pts_ns(7)
+        assert f.capture_timecode == sent.timecode && f.data == sent.picture
+        let cache = freemix.live_video.Cache.new()
+        let rgba = freemix.live_video.render(mut cache, show, p, frames, .Input(id), 16, 16)?
+        assert rgba.format.pixel == .Rgba8 && rgba.data == freemix.live_video.frame_codes(f.clone())?.data
+        assert rgba.data[0] <= 1 && rgba.data[4] >= 254
+        for n in 0..256u64 { assert rgba.data[n * 4 + 3] == 255 }
+        cache.linear.enabled = true
+        let deep = freemix.live_video.render_deep(mut cache, show, p, frames, .Bus(.Input(id)), 16, 16,
+            freemix.live_video.deep_options(freemix.types.BT709_LIMITED))?
+        assert deep.format.pixel == .P010 && cache.linear.pictures == 1 && cache.linear.fallbacks == 0
+        for x in 2..16u64 {
+            let code = std.bytes.load_u16_le(deep.data, x * 2).to_u64() >> 6
+            assert code >= 516 + x && code <= 518 + x
+        }
+        let plan = plan_iso(p, iso_config(p), iso_two(p), [], IsoReserved {})?
+        let spec = plan[0].spec.clone()
+        spec.deep = .Some(.Sdr)
+        let codes = InputCodes {}
+        assert input_codes(mut codes, spec, f, true) == .Original && codes.data.is_empty()
+        assert frames[0].frame.data == sent.picture
+        device_picture_marks(mut desk, mut frames)
+        assert desk.inputs[0].delivered.is_some() && frames[0].frame.capture_timecode.is_none()
+        assert close_device_ports(mut desk)
+    }
+}
+
+test "P010 bridge: signal loss clears a delayed source and a restarted adapter negotiates native samples again" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(ten_ports()) } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let desk = ten_desk(p, show)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        show.inputs[0].video_delay_frames = 1
+        assert BridgeRig.native(1, ten_media(0))
+        ten_tick(mut desk, mut show, p, mut frames, 33)
+        assert frames.is_empty() && desk.inputs[0].pending.len() == 1
+        BridgeRig.signal(1, false)
+        BridgeRig.tick(1)
+        ten_tick(mut desk, mut show, p, mut frames, 66)
+        assert desk.inputs[0].pending.is_empty() && frames.len() == 1 && frames[0].frame.data.len() == 4
+        assert BridgeRig.native(1, ten_media(2))
+        ten_tick(mut desk, mut show, p, mut frames, 100)
+        assert frames[0].frame.data.len() == 4
+        ten_tick(mut desk, mut show, p, mut frames, 133)
+        assert frames[0].frame.data == ten_media(2).picture
+        BridgeRig.exit(1)
+        ten_tick(mut desk, mut show, p, mut frames, 166)
+        assert !desk.inputs[0].live && frames[0].frame.data.len() == 4
+        ten_tick(mut desk, mut show, p, mut frames, 665)
+        assert BridgeRig.count() == 1
+        ten_tick(mut desk, mut show, p, mut frames, 666)
+        pump_device_ports(mut desk, 667)
+        assert BridgeRig.count() == 2 && BridgeRig.native(2, ten_media(0))
+        ten_tick(mut desk, mut show, p, mut frames, 700)
+        ten_tick(mut desk, mut show, p, mut frames, 733)
+        assert frames[0].frame.data == ten_media(0).picture
+        assert desk.inputs[0].status.capture is .Some(r) && r.losses == 2 && r.recoveries == 2
+        assert close_device_ports(mut desk) && BridgeRig.live() == 0
+    }
+}
+
+test "P010 bridge: explicit input only, no wrong stride, disguised RGBA or unsupported pixel substitution" {
+    for row in [
+        ("--device-output", "1=sim/SN-SECRET/out1,16x16@30:p010,program"),
+        ("--device-input", "1=sim/SN-SECRET/in1,16x16@30:i420"),
+        ("--device-input", "1=sim/SN-SECRET/in1,16x16@30:p210"),
+        ("--device-input", "1=sim/SN-SECRET/in1,16x16@30:p010:alpha=straight"),
+    ] { assert (try port_args([row.clone()])) is .Err(e) && !e.message.contains("SECRET") }
+    let c = freemix.io.bridge_config("16x16@30:p010")?
+    assert lane_picture(c, LanePicture { frame: 0, data: Vec.zeroed_u8(800) }).is_none()
+    assert lane_picture(c, LanePicture { frame: 0, data: Vec.zeroed_u8(1024), ready: true }).is_none()
+    // A device that only names its existing 8-bit modes must be refused.
+    let rate = freemix.types.FPS_30
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(rig_ports(rate)) } {
+        let b = rig_open([], .Some("16x8@30:p010"), rate)?
+        pump_device_bridge(mut b, 0)
+        pump_device_bridge(mut b, 1)
+        assert rig_status(b, 0).fault == .Some("unsupported_pixel_format") && !pull_device_input(mut b, 42, 1600).live
+        let _ = stop_device_bridge(mut b)
+    }
+}
+
+test "P010 bridge: 8-bit RGB order, alpha, NV12 levels and ready pictures keep their existing bytes" {
+    for pixel in ["rgba", "bgra"] {
+        for alpha in ["straight", "opaque"] {
+            let c = freemix.io.bridge_config("16x8@30:${pixel}:alpha=${alpha}")?
+            let data: Vec<u8> = []
+            for _ in 0..128 { data.push_bytes([23u8, 52, 203, 97]) }
+            let .Some(f) = lane_picture(c, LanePicture { frame: 2, data: move data }) else { assert false; return }
+            assert f.format.pixel == .Rgba8 && f.format.color.range == .Full && f.format.color.transfer == .Rec709
+            let expected: [u8; 3] = if pixel == "rgba" { [23u8, 52, 203] } else { [203u8, 52, 23] }
+            for n in 0..128u64 {
+                for k in 0..3u64 { assert f.data[n * 4 + k] == expected[k] }
+                assert f.data[n * 4 + 3] == (if alpha == "straight" { 97u8 } else { 255 })
+            }
+        }
+    }
+    let c = freemix.io.bridge_config("16x8@30:nv12")?
+    let data = Vec.filled(192, 128u8)
+    for n in 0..128u64 { data[n] = if n % 2 == 0 { 16 } else { 235 } }
+    let .Some(f) = lane_picture(c, LanePicture { frame: 7, data: move data }) else { assert false; return }
+    assert f.format.pixel == .Rgba8 && f.data[0] == 0 && f.data[4] == 255
+    let ready = LanePicture { frame: 7, data: f.data.clone(), ready: true }
+    assert lane_picture(c, move ready) == .Some(f)
+}

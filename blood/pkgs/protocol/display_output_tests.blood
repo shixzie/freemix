@@ -1,5 +1,44 @@
 namespace freemix.protocol
 
+test "display guides: only a pinned picture can opt in at the expected revision" {
+    let config = DisplayOutputConfig { display: .Id("desk"), source: .Program, mode: .Current, scaling: .Fit, hdr: .Off }
+    assert !std.json.encode(config).contains("show_guides")
+    config.show_guides = .Some(true)
+    let payload = CommandPayload.SetDisplayOutput { slot: .Primary, config: config.clone() }
+    let message = ClientMessage.Command(awt_message(payload))
+    let line = encode_client_line(message)?
+    assert line.contains("\"show_guides\":true") && decode_client_line(line)? == message
+    assert (try media_command(payload).validate()) is .Err(.InvalidField { field: "expected_revision", .. })
+    assert (try decode_client_line(line.replace("\"show_guides\":true", "\"show_guides\":1"))).is_err()
+    for source in [DisplayOutputSource.Preview, .Output(WireOutputId { value: 3 }), .Multiview(1), .Confidence(1)] {
+        config.source = source
+        assert config.is_valid() == (source == .Preview || source is .Output(_))
+    }
+    config.source = .Program
+    config.display = .IdOrName { id: "desk", name: "Stage" }
+    assert !config.is_valid()
+}
+
+test "projection: exact wire requires a stable selector, valid mesh and revision" {
+    let p = freemix.types.DisplayProjection.full(3, 2)
+    p.test_grid = true
+    let raw = r#"{"width":3,"height":2,"slices":[{"columns":2,"rows":2,"points":[{"x":0,"y":0},{"x":3,"y":0},{"x":0,"y":2},{"x":3,"y":2}],"turns":0,"flip_x":false,"flip_y":false}],"test_grid":true}"#
+    assert std.json.encode(p) == raw
+    let config = DisplayOutputConfig { display: .Id("desk"), source: .Program, mode: .Current, scaling: .Fit, hdr: .Auto }
+    assert !std.json.encode(config).contains("projection")
+    config.projection = .Some(p)
+    let payload = CommandPayload.SetDisplayOutput { slot: .Secondary, config: config.clone() }
+    let message = ClientMessage.Command(awt_message(payload))
+    let line = encode_client_line(message)?
+    assert line.contains("\"projection\":${raw}") && decode_client_line(line)? == message
+    assert (try media_command(payload).validate()) is .Err(.InvalidField { field: "expected_revision", .. })
+    assert (try decode_client_line(line.replace("\"turns\":0", "\"turns\":4"))).is_err()
+    for selector in [DisplaySelector.Name("desk"), .Index(1), .IdOrName { id: "desk", name: "stage" }] {
+        config.display = selector.clone()
+        assert !config.is_valid()
+    }
+}
+
 test "display wire edits check selectors, source bounds, private inventory and status before dispatch" {
     let mode = DisplayMode { width: 1280, height: 720, refresh_millihertz: 59940 }
     let c = DisplayOutputConfig {

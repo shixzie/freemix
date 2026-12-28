@@ -680,16 +680,16 @@ pub fn validate_edit_history(
 ) -> () fails { WireError } {
     let undo_ok = history.undo_depth <= MAX_EDIT_HISTORY_DEPTH
         && match history.next_undo {
-            .None => history.undo_depth == 0,
-            .Some(edit) => history.undo_depth > 0 && edit >= 1 && edit <= revision,
+            .None => !history.can_undo(),
+            .Some(edit) => history.can_undo() && edit >= 1 && edit <= revision,
         }
     if !undo_ok {
         fail WireError.InvalidField { field: "undo_edit", value: "invalid" }
     }
     let redo_ok = history.redo_depth <= MAX_EDIT_HISTORY_DEPTH
         && match history.next_redo {
-            .None => history.redo_depth == 0,
-            .Some(edit) => history.redo_depth > 0 && edit >= 1 && edit <= revision,
+            .None => !history.can_redo(),
+            .Some(edit) => history.can_redo() && edit >= 1 && edit <= revision,
         }
     if !redo_ok {
         fail WireError.InvalidField { field: "redo_edit", value: "invalid" }
@@ -809,18 +809,7 @@ pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } 
             fail WireError.InvalidField { field: "streams", value: stream.name.clone() }
         }
     }
-    if msg.edit_locks.inputs.len() > MAX_LIST_ITEMS {
-        fail WireError.TooManyItems {
-            field: "edit_locks",
-            count: msg.edit_locks.inputs.len(),
-            maximum: MAX_LIST_ITEMS,
-        }
-    }
-    for i in 1..msg.edit_locks.inputs.len() {
-        if msg.edit_locks.inputs[i] <= msg.edit_locks.inputs[i - 1] {
-            fail WireError.InvalidField { field: "locked_inputs", value: "order" }
-        }
-    }
+    validate_edit_locks(msg.edit_locks)?
     validate_edit_history(msg.edit_history, msg.revision)?
     if msg.media_reload.len() > MAX_LIST_ITEMS {
         fail WireError.TooManyItems {
@@ -1164,6 +1153,7 @@ pub enum CommandPayload {
     ClearDisplayOutput { slot: DisplayOutputSlot }
     Undo { expected_edit: u64 }
     Redo { expected_edit: u64 }
+    SetEditLock { scope: EditLockScope, locked: bool }
 }
 
 pub fn CommandPayload.token(payload: CommandPayload) -> str {
@@ -1227,14 +1217,19 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .ClearDisplayOutput { .. } => "clear_display_output",
         .Undo { .. } => "undo",
         .Redo { .. } => "redo",
+        .SetEditLock { .. } => "set_edit_lock",
     }
 }
 
 /// Whether the command is refused unless it names an expected revision.
 pub fn CommandPayload.needs_revision(payload: CommandPayload) -> bool {
     payload is .Animation { .. } | .VirtualSet { .. } | .Plugins { .. } | .SceneLifecycle { .. } | .Grade { .. } | .Dsp { .. } |
-        .TriggerEdit { .. } | .CueEdit { .. } | .ListEdit { .. } | .TitleDesign { .. } | .OverlayDesk { .. } | .DrawDesk { .. } ||
-        (payload is .Inputs { operation } && operation.adds_scene()) || (payload is .AudioRoute { operation: route } && !route.is_live())
+        .TriggerEdit { .. } | .CueEdit { .. } | .ListEdit { .. } | .TitleDesign { .. } | .OverlayDesk { .. } | .DrawDesk { .. } | .SetEditLock { .. } ||
+        (payload is .Inputs { operation } && operation.needs_revision()) || (payload is .AudioRoute { operation: route } && !route.is_live()) ||
+        (payload is .ProductionClock { operation } && operation.needs_revision()) ||
+        (payload is .ConfigureMedia { patch } && patch.growth.is_some()) ||
+        (payload is .Scene { edit } && edit.operation is .Reference { .. }) ||
+        (payload is .SetDisplayOutput { config, .. } && (config.projection.is_some() || config.show_guides.is_some()))
 }
 
 /// A command envelope on the wire.
@@ -1377,6 +1372,7 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
             },
             _ => (),
         },
+        .SetEditLock { scope, .. } => validate_lock_scope(scope)?,
         _ => (),
     }
 }
@@ -1502,6 +1498,7 @@ pub enum EventPayload {
     ScriptChanged { script: u64, script_name: str, source: str }
     ScriptRemoved { script: u64 }
     ScriptRunChanged { script: u64, frame: u64, run: ScriptRunStatus }
+    EditLockChanged { edit_locks: EditLockStatus, history: EditHistoryStatus }
 }
 
 pub fn EventPayload.kind(payload: EventPayload) -> str {
@@ -1548,6 +1545,7 @@ pub fn EventPayload.kind(payload: EventPayload) -> str {
         .ScriptChanged { .. } => "script_changed",
         .ScriptRemoved { .. } => "script_removed",
         .ScriptRunChanged { .. } => "script_run_changed",
+        .EditLockChanged { .. } => "edit_lock_changed",
     }
 }
 
@@ -1592,7 +1590,7 @@ priv fn is_editor_event(kind: str) -> bool {
     match kind {
         "scene_layout_changed" | "title_changed" | "mixer_changed" | "mic_automix_changed" | "plugin_desk_changed" |
         "animation_changed" | "virtual_set_changed" | "cue_changed" | "scene_lifecycle_changed" | "grade_changed" |
-        "dsp_changed" | "audio_routes_changed" | "trigger_edit_changed" | "draw_desk_changed" => true,
+        "dsp_changed" | "audio_routes_changed" | "trigger_edit_changed" | "draw_desk_changed" | "edit_lock_changed" => true,
         _ => false,
     }
 }

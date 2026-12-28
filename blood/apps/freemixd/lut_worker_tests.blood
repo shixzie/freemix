@@ -82,6 +82,49 @@ test "grade depth: the show asks for each table once and hears of a damaged file
     }
 }
 
+test "grade depth: a LUT waiting on the journal leaves the show running and answers once" {
+    provide { Vetting.Off, LutRig, PeerClock, freemix.persistence.JournalLane.Live } {
+        std.sys.Fs.make_dir_all("${LUT_SHOW}/assets/looks")?
+        std.sys.Fs.write_atomic("${LUT_SHOW}/assets/looks/film.cube", std.bytes.of_str(LUT_TEXT))?
+        let p = default_demo_project()?
+        let cfg = control_config_for(bun_options(LUT_SHOW)?, p).with_checkpoint_cadence(0, 0)
+        let core = freemix.control.ControlCore.from_project(cfg, p)?
+        let _ = freemix.control.save_control_project(mut core)?
+        let admin = import_admin()
+        provide { DetachedWorkers } { provide { LutQueue.Live, freemix.persistence.ProjectPersistence.Behind } {
+            provide { DaemonControlLayer(core, new_media()) } { provide { ImportDesk([]) } {
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                let cmd = lut_import_command("first", 0)
+                // A definite refusal belongs to just this attempt. The
+                // same key must be free to submit a fresh import.
+                assert freemix.server.ImportHost.begin_import(admin, cmd, 0).is_none() && lut_step(LUT_SHOW)
+                assert freemix.server.ImportHost.finish_import(true, 0).is_none()
+                let _ = freemix.persistence.JournalLane.next()
+                freemix.persistence.JournalLane.done(freemix.persistence.JournalDone { kind: .Append,
+                    result: .Err(.InvalidRecord { detail: "not written" }) })
+                let _ = DaemonMaintenance.journal_turn(false)
+                assert freemix.server.ImportHost.finish_import(true, 0) is .Some(.Rejected { code: "unavailable", .. })
+                assert freemix.server.ImportHost.begin_import(admin, cmd, 0).is_none() && lut_step(LUT_SHOW)
+                let before = std.sys.Clock.now()
+                assert freemix.server.ImportHost.finish_import(true, 1).is_none()
+                assert freemix.server.ImportHost.import_owner() == .Some(admin)
+                assert freemix.server.ImportHost.begin_import(admin, lut_import_command("second", 0), 2) is .Some(.Rejected { retryable: true, .. })
+                assert DaemonMaintenance.tick(3, 99).revision == 0 && std.sys.Clock.now() == before
+                assert freemix.server.ImportHost.finish_import(true, 100).is_none()
+                assert disk.turn()
+                let _ = DaemonMaintenance.journal_turn(false)
+                let answer = freemix.server.ImportHost.finish_import(true, 101)
+                assert answer is .Some(.Accepted { revision: 1, .. }) && freemix.server.ImportHost.begin_import(admin, cmd, 102) == answer
+                assert freemix.server.ImportHost.import_owner().is_none() && freemix.server.ImportHost.finish_import(true, 103).is_none()
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            } }
+        } }
+        assert freemix.control.recover_control_core(cfg, LUT_SHOW)?.project_template.grading.luts.len() == 1
+    }
+}
+
 /// `tools/e2e/grade_daemon.py` refuses the same files on a real disk.
 priv fn lut_bad_files() -> Vec<(str, Vec<u8>, str)> {
     let short: str = "LUT_3D_SIZE 17\n"

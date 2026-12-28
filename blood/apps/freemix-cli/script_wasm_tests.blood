@@ -198,6 +198,7 @@ test "wat: the catalogue alone describes the host functions, the limits and a wh
         found = true
         let about = spec.params[2].about
         for call in freemix.script.WasmCall.all() { assert about.contains(call.name()) }
+        assert about.contains("try_ adds (result i32)") && about.contains("draft acceptance") && about.contains("Wait before retrying")
         assert about.contains("200000 instructions") && about.len() <= 2_400
     }
     assert found

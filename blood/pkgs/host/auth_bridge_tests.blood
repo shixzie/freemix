@@ -181,7 +181,8 @@ test "command payload authorization maps actions and enforces policy" {
         name: "Camera 1"
     }
     assert command_required_action(rename_payload.clone()) is freemix.auth.Action.EditProject
-    assert command_required_class(rename_payload.clone()) is freemix.auth.CommandClass.EditProject
+    let unlock = freemix.protocol.CommandPayload.SetEditLock { scope: .Project, locked: false }
+    assert command_required_action(unlock) is freemix.auth.Action.SetEditLock
     assert command_required_class(freemix.protocol.CommandPayload.Cut) is freemix.auth.CommandClass.Transition
     let overlay_channel = freemix.protocol.WireOverlayChannelId { number: 1u8 }
     let overlay_on = freemix.protocol.CommandPayload.SetOverlay {
@@ -217,11 +218,14 @@ test "command payload authorization maps actions and enforces policy" {
         assert authorize_payload(operator.clone(), fade.clone())
         assert !authorize_payload(audio.clone(), fade.clone())
 
-        assert authorize_payload(graphics.clone(), rename_payload.clone())
-        assert authorize_payload(admin.clone(), rename_payload.clone())
-        assert !authorize_payload(operator.clone(), rename_payload.clone())
-        assert !authorize_payload(viewer.clone(), rename_payload.clone())
-        assert !authorize_payload(audio.clone(), rename_payload.clone())
+        for payload in [rename_payload, unlock] {
+            assert command_required_class(payload) is freemix.auth.CommandClass.EditProject
+            assert authorize_payload(graphics, payload)
+            assert authorize_payload(admin, payload)
+            assert !authorize_payload(operator, payload)
+            assert !authorize_payload(viewer, payload)
+            assert !authorize_payload(audio, payload)
+        }
 
         let payload_action = command_required_action(fade.clone())
         assert payload_action is freemix.auth.Action.Fade

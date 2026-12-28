@@ -51,6 +51,18 @@ priv fn wide_factor(k: WideKey, r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8
     if k.invert { wide(1.0) - out } else { out }
 }
 
+@inline(always)
+priv fn wide_clip(k: WideKey, p: WidePixels, from_alpha: bool, black: f32, white: f32) -> simd<f32, 8> {
+    // Alpha is coverage even in linear light. Clamp it exactly as the
+    // signal conversion does, without transforming unused colour.
+    let v = if from_alpha {
+        let a = wide_unit(p.a)
+        wide_factor(k, a, a, a)
+    } else { wide_factor(k, p.r, p.g, p.b) }
+    std.simd.f32x8.select(v <= wide(black), wide(0.0),
+        std.simd.f32x8.select(v >= wide(white), wide(1.0), (v - wide(black)) / wide(white - black)))
+}
+
 /// The matte of one line of a straight signal, or of its alpha, with the
 /// refinement's black and white clips already applied.
 @budget(max_heap_allocs: 0)
@@ -64,9 +76,7 @@ pub fn float_matte_line(signal: [f32], key: KeySpec, from_alpha: bool, refinemen
         let whole = i + 8 <= out.len()
         if !whole { for n in 0..(out.len() - i) * 4 { last[n] = signal[i * 4 + n] } }
         let p = if whole { wide_load(signal, i * 4) } else { wide_load(last, 0) }
-        let v = if from_alpha { wide_factor(k, p.a, p.a, p.a) } else { wide_factor(k, p.r, p.g, p.b) }
-        let clipped = std.simd.f32x8.select(v <= wide(black), wide(0.0),
-            std.simd.f32x8.select(v >= wide(white), wide(1.0), (v - wide(black)) / wide(white - black)))
+        let clipped = wide_clip(k, p, from_alpha, black, white)
         if whole { clipped.store_slice(mut out, i) } else { for n in 0..out.len() - i { out[i + n] = clipped.lane(n) } }
         i += 8
     }
@@ -90,12 +100,12 @@ pub fn float_mask_line(mask: Option<RectMask>, y: u64, mut line: [f32]) {
 
 // Spill of the key's colour, then the despill, on eight pixels.
 @inline(always)
-priv fn wide_spill(p: WidePixels, a: simd<f32, 8>, spill: f32, side: u64, despill: f32, blue: bool) -> WidePixels {
+priv fn wide_spill(p: WidePixels, a: simd<f32, 8>, spill: f32, side: u8, despill: f32, blue: bool) -> WidePixels {
     let o = p
     if spill > 0.0 {
         let t = wide(spill) * (wide(1.0) - a)
-        if side == 0 { o.g = o.g + (freemix.types.f32x8_max(o.r, o.b) - o.g) * t }
-        else if side == 1 { o.b = o.b + (freemix.types.f32x8_max(o.r, o.g) - o.b) * t }
+        if side == 1 { o.g = o.g + (freemix.types.f32x8_max(o.r, o.b) - o.g) * t }
+        else if side == 2 { o.b = o.b + (freemix.types.f32x8_max(o.r, o.g) - o.b) * t }
         else { o.r = o.r + (freemix.types.f32x8_max(o.g, o.b) - o.r) * t }
     }
     if despill >= 0.0 {
@@ -111,15 +121,25 @@ priv fn wide_spill(p: WidePixels, a: simd<f32, 8>, spill: f32, side: u64, despil
 /// multiplies the finished `matte` and the mask into alpha.
 @budget(max_heap_allocs: 0)
 pub fn apply_float_matte_line(mut line: [f32], matte: [f32], key: Option<KeySpec>, refinement: MatteRefinement, mask: Option<RectMask>, y: u64) {
-    let (spill, side) = if key is .Some(.Chroma(k)) {
-        (code_unit(k.spill), if k.color.g >= k.color.r && k.color.g >= k.color.b { 0u64 } else if k.color.b >= k.color.r { 1u64 } else { 2u64 })
-    } else { (0.0f32, 0u64) }
-    let (despill, blue) = match refinement.despill {
-        .Off => (-1.0f32, false)
-        .Green(s) => (code_unit(s), false)
-        .Blue(s) => (code_unit(s), true)
-    }
-    let n = std.num.min(matte.len(), line.len() / 4)
+    cut_float_line(mut line, matte, .None, key, refinement, mask, y)
+}
+
+/// A point key uses each group of eight pixels once. No separate matte.
+@budget(max_heap_allocs: 0)
+pub fn apply_float_key_line(mut line: [f32], key: KeySpec, refinement: MatteRefinement, mask: Option<RectMask>, y: u64) {
+    cut_float_line(mut line, [], .Some(wide_key(key)), .Some(key), refinement, mask, y)
+}
+
+priv fn cut_float_line(
+    mut line: [f32], matte: [f32], own: Option<WideKey>, key: Option<KeySpec>,
+    refinement: MatteRefinement, mask: Option<RectMask>, y: u64,
+) {
+    let (side, amount, rest, strength) = spill_channels(key, refinement.despill)
+    let spill = code_unit(amount.to_u8())
+    let despill = if rest == 3 { -1.0f32 } else { code_unit(strength.to_u8()) }
+    let black = code_unit(refinement.clip_black)
+    let white = code_unit(refinement.clip_white)
+    let n = if own.is_some() { line.len() / 4 } else { std.num.min(matte.len(), line.len() / 4) }
     let last: [f32; 32] = [0.0f32; 32]
     let cover: [f32; 8] = [0.0f32; 8]
     let i: u64 = 0
@@ -127,10 +147,15 @@ pub fn apply_float_matte_line(mut line: [f32], matte: [f32], key: Option<KeySpec
         let whole = i + 8 <= n
         if !whole {
             for k in 0..(n - i) * 4 { last[k] = line[i * 4 + k] }
-            for k in 0..n - i { cover[k] = matte[i + k] }
         }
-        let a = wide_unit(if whole { std.simd.f32x8.load_slice(matte, i) } else { std.simd.f32x8.load_slice(cover, 0) })
-        let p = wide_spill(if whole { wide_load(line, i * 4) } else { wide_load(last, 0) }, a, spill, side, despill, blue)
+        let src = if whole { wide_load(line, i * 4) } else { wide_load(last, 0) }
+        let a = wide_unit(if own is .Some(plan) { wide_clip(plan, src, false, black, white) }
+            else if whole { std.simd.f32x8.load_slice(matte, i) }
+            else {
+                for k in 0..n - i { cover[k] = matte[i + k] }
+                std.simd.f32x8.load_slice(cover, 0)
+            })
+        let p = wide_spill(src, a, spill, side, despill, rest == 2)
         p.a = p.a * a
         if whole { wide_store(p, mut line, i * 4) } else {
             wide_store(p, mut last, 0)
@@ -439,36 +464,49 @@ pub fn float_cover_band(matte: GarbageMatte, width: u64, height: u64, feather: u
     true
 }
 
-/// Rows of `float_light_wrap`, for two pictures of one size.
+/// One straight edge in premultiplied light. Interior pixels do not
+/// need any background taps. The wrap changes colour, never coverage.
+@inline(always)
+priv fn edge_light(placed: FloatPicture, background: FloatPicture, rows: [u64; 5], offsets: [i64; 5],
+    x: u64, own: simd<f32, 4>, level: f32) -> simd<f32, 4> {
+    let a = own.lane(3)
+    if !(a > 0.0) || level == 0.0 { return own }
+    let columns: [u64; 5] = [0u64; 5]
+    for k in 0..5u64 { columns[k] = wrap_tap(x, offsets[k], placed.width) * 4 }
+    let alpha: f32 = 0.0
+    for from in rows { for dx in columns { alpha += placed.data[from + dx + 3] } }
+    if alpha >= 25.0 { return own }
+    let light = std.simd.f32x4.splat(0.0)
+    for from in rows { for dx in columns { light = light + std.simd.f32x4.load_slice(background.data, from + dx) } }
+    let cover = light.lane(3)
+    if !(cover > 0.0) { return own }
+    let weight = std.f32.clamp(1.0 - alpha / 25.0, 0.0, 1.0) * level * cover / 25.0
+    let v = mix_float(own, light * std.simd.f32x4.splat(a / cover), weight)
+    std.simd.f32x4.from_array([v.lane(0), v.lane(1), v.lane(2), a])
+}
+
+/// With a gain, draw directly over the unmodified background. The
+/// neighbourhood always reads the same frame, including across bands.
 @budget(max_heap_allocs: 0)
-pub fn float_light_wrap_band(placed: FloatPicture, background: FloatPicture, amount: f32, reach: u64, row: u64, mut band: [f32]) {
+pub fn float_light_wrap_band(placed: FloatPicture, background: FloatPicture, amount: f32, reach: u64, row: u64, mut band: [f32],
+    over: Option<f32> = .None) {
     let w = std.num.min(reach, MAX_SCENE_WIDTH).to_i64()
     let offsets: [i64; 5] = [0i64 - w, 0i64 - w / 2, 0i64, w / 2, w]
     let line = placed.width * 4
     let level = std.f32.clamp(amount, 0.0, 1.0)
+    let gain = std.simd.f32x4.splat(std.f32.clamp(over ?? 1.0f32, 0.0, 1.0))
     for n in 0..band.len() / line {
         let y = row + n
         let rows: [u64; 5] = [0u64; 5]
         for k in 0..5u64 { rows[k] = wrap_tap(y, offsets[k], placed.height) * line }
         for x in 0..placed.width {
             let i = y * line + x * 4
-            let own = std.simd.f32x4.load_slice(placed.data, i)
-            own.store_slice(mut band, n * line + x * 4)
-            let a = own.lane(3)
-            if !(a > 0.0) { continue }
-            let columns: [u64; 5] = [0u64; 5]
-            for k in 0..5u64 { columns[k] = wrap_tap(x, offsets[k], placed.width) * 4 }
-            let alpha: f32 = 0.0
-            for from in rows { for dx in columns { alpha += placed.data[from + dx + 3] } }
-            // Far from an edge nothing is mixed in.
-            if alpha >= 25.0 { continue }
-            let light = std.simd.f32x4.splat(0.0)
-            for from in rows { for dx in columns { light = light + std.simd.f32x4.load_slice(background.data, from + dx) } }
-            let cover = light.lane(3)
-            if !(cover > 0.0) { continue }
-            let weight = std.f32.clamp(1.0 - alpha / 25.0, 0.0, 1.0) * level * cover / 25.0
-            mix_float(own, light * std.simd.f32x4.splat(a / cover), weight).store_slice(mut band, n * line + x * 4)
-            band[n * line + x * 4 + 3] = a
+            let v = edge_light(placed, background, rows, offsets, x, std.simd.f32x4.load_slice(placed.data, i), level)
+            if over.is_some() {
+                v = v * gain
+                v = v + std.simd.f32x4.load_slice(background.data, i) * std.simd.f32x4.splat(1.0 - v.lane(3))
+            }
+            v.store_slice(mut band, n * line + x * 4)
         }
     }
 }

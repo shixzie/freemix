@@ -1,0 +1,66 @@
+namespace freemix.effects
+
+/// One inventory response fits in the helper's bounded control scratch.
+pub const MAX_INVENTORY: u64 = 60 * 1024
+
+@derive(Eq, Show, std.Json)
+pub struct FfglParameter {
+    pub name: str
+    pub type_code: u32
+    pub initial: Option<f32> = .None
+    pub fft_bins: Option<u64> = .None
+    pub range: Option<FfglRange> = .None
+    pub choices: Vec<FfglChoice> = []
+}
+
+pub fn FfglParameter.numeric(p: FfglParameter) -> bool {
+    let t = p.type_code
+    t <= 6 || t == 10 || t == 11 || t == 13 || (t >= 200 && t <= 203)
+}
+
+/// Informational only. Neither a filename nor an approval is read back
+/// from the helper, and no part of this inventory becomes a launch option.
+@derive(Eq, Show, std.Json)
+pub struct FxInfo {
+    pub format: str
+    pub name: str
+    pub id: str
+    pub version: str
+    pub role: str
+    pub parameters: Vec<FfglParameter> = []
+    pub uniforms: Vec<IsfInput> = []
+}
+
+pub fn FxInfo.valid(info: FxInfo) -> bool {
+    if info.name.len() > 255 || info.id.len() > 16 || info.version.len() > 32 { return false }
+    if info.role != "effect" && info.role != "source" && info.role != "mixer" { return false }
+    if info.format == "ISF" { return info.parameters.is_empty() && info.uniforms.len() <= 64 }
+    if info.format != "FFGL" || info.parameters.len() > MAX_VALUES || !info.uniforms.is_empty() { return false }
+    !(info.parameters.any { p => !p.valid() })
+}
+
+// A live edit may add comments, move lines and adjust labels. Changing an
+// existing control's name, range, type, default or index needs fresh approval.
+priv fn same_inputs(first: [IsfInput], next: [IsfInput]) -> bool {
+    if first.len() != next.len() { return false }
+    for i in 0..first.len() {
+        if first[i].name != next[i].name || first[i].kind != next[i].kind { return false }
+    }
+    true
+}
+
+pub fn FxSlot.same_controls(active: FxSlot, next: FxSlot) -> bool {
+    let .Some(a) = active.info else { return false }
+    let .Some(b) = next.info else { return false }
+    a.format == "ISF" && b.format == "ISF" && same_inputs(a.uniforms, b.uniforms)
+}
+
+test "ISF edits: the same control index must still mean the same input" {
+    let a = IsfInput { name: "alpha", label: "Alpha", line: 3, kind: .Bool { initial: .None } }
+    let b = IsfInput { name: "beta", label: "Beta", line: 4, kind: .Bool { initial: .None } }
+    let first = [a.clone(), b.clone()]
+    assert same_inputs(first, [IsfInput { label: "New label", line: 9, ..a.clone() }, b.clone()])
+    assert !same_inputs(first, [b.clone(), a.clone()])
+    assert !same_inputs(first, [IsfInput { kind: .Event, ..a.clone() }, b.clone()])
+    assert !same_inputs(first, [a.clone()])
+}

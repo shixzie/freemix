@@ -28,6 +28,8 @@ priv fn raw_key(bytes: [u8]) -> u64 {
 }
 
 priv fn raw_same_control(a: [u8], b: [u8]) -> bool {
+    // A pulse or a transport command has to be sent once, in order.
+    if freemix.automation.midi_beat_status(a[0]) { return false }
     let size = raw_key(a)
     if raw_key(b) != size || a.len != b.len { return false }
     for i in 0..size { if a[i] != b[i] { return false } }

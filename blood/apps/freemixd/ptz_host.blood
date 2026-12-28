@@ -38,9 +38,10 @@ pub fn ptz_boot(grants: Vec<freemix.ptz.PtzGrant>, show: freemix.engine.ShowStat
 /// Tells the desk which inputs are open. Call after every frame, and before
 /// anything that may act on a camera. It does not wait for a camera.
 priv fn ptz_bind_show(core: freemix.control.ControlCore, now_ms: u64) needs { freemix.ptz.PtzDesk } {
-    let roster = ptz_roster(freemix.engine.authority_show_view(core.engine))
-    freemix.ptz.PtzDesk.bind(roster.view_of(), now_ms)
-    freemix.ptz.PtzDesk.follow(ptz_cue(freemix.engine.authority_show_view(core.engine)), now_ms)
+    let show = freemix.engine.authority_show_view(core.engine)
+    let roster = ptz_roster(show)
+    let preview: Option<u64> = if show.current_preview() is .Some(id) { .Some(id.value) } else { .None }
+    freemix.ptz.PtzDesk.bind(roster.view_of(), preview, ptz_cue(show), now_ms)
 }
 
 /// What stands in Main's Preview, if it is a virtual input with a place for
@@ -49,7 +50,8 @@ priv fn ptz_bind_show(core: freemix.control.ControlCore, now_ms: u64) needs { fr
 /// both sides of a transition.
 pub fn ptz_cue(show: freemix.engine.ShowState) -> Option<freemix.ptz.CameraCue> {
     let id = show.current_preview()?
-    let .Some(.Alias { camera: .Some(place), .. }) = show.inputs[show.input_index(id)?].saved_kind else { return .None }
+    let i = show.input_index(id)?
+    let .Some(.Alias { camera: .Some(place), .. }) = show.inputs[i].saved_kind else { return .None }
     let source = freemix.live_video.open_source(show, id)?
     let seen: Vec<freemix.switcher.MixSource> = []
     for mix in show.switcher.mixes { for on in relay_mix_sources(show, mix) { seen.push(on) } }
@@ -62,7 +64,7 @@ pub fn ptz_cue(show: freemix.engine.ShowState) -> Option<freemix.ptz.CameraCue> 
         }
     }
     .Some(freemix.ptz.CameraCue {
-        input: id.value, camera: source.value, on_air: relay_reach(show, seen).contains(source.value),
+        input: id.value, generation: show.inputs[i].generation, camera: source.value, on_air: relay_reach(show, seen).contains(source.value),
         place: freemix.ptz.CameraStand { pan: place.pan, tilt: place.tilt, zoom: place.zoom },
     })
 }

@@ -84,11 +84,8 @@ priv fn delay_movie_queue(live: MediaState, mut spec: freemix.live_sink.SinkSpec
     if encoder_count(live) >= freemix.live_sink.SINK_MAX {
         fail MediaError { message: "live delay clips: encoder capacity exhausted" }
     }
-    let used = iso_other_bytes(live.destinations)
-    for lane in live.iso.plans { used += lane.spec.width * lane.spec.height * 4 * lane.spec.queue_frames }
-    if live.key_fill.plan is .Some(pair) { used += pair.fill.width * pair.fill.height * 8 * pair.fill.queue_frames }
-    let left = freemix.live_sink.SINK_MAX_QUEUE_BYTES.saturating_sub(used)
-    spec.queue_frames = std.num.min<u64>(spec.queue_frames, left / (spec.width * spec.height * 4))
+    let left = freemix.live_sink.SINK_MAX_QUEUE_BYTES.saturating_sub(encoder_queue_bytes(live))
+    spec.queue_frames = std.num.min<u64>(spec.queue_frames, left / spec.frame_bytes())
     if spec.queue_frames < 2 { fail MediaError { message: "live delay clips: encoder queue budget exceeded" } }
 }
 

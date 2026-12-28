@@ -4,7 +4,7 @@ namespace freemix.desktop
 priv enum Action {
     GraphicsOpen, GraphicsBack, GraphicsPage(bool), GraphicsPress(GraphicsPress),
     Wall(WallOp),
-    Scene(SceneOp), SetDuration(u32),
+    Scene(SceneOp), SetDuration(u32), Favorite(FavoriteOp),
     Workspace(Station), StoreView, RecallView, DefaultView, TransitionStyle(u64), Arrange, SwapTool(Station, u64),
     TapTempo, UseBeat,
     Idle, Quit, Minimize, FullScreen, Hide, Refresh, Clear, Previous, Next, Speed, Style,
@@ -12,8 +12,8 @@ priv enum Action {
     // Only what this window shows. See look_action.
     // CropAdjust only changes the Mapping tools. See workspace_action.
     CropAdjust, CropMove(i64, i64), CropSize(i64), CropReset,
-    Guides, GuideBus(bool), Crop(u64), CropNext, ActionSafe, TitleSafe, CenterMark, Fainter, Stronger,
-    Scope(u64), ScopeNext, ScopeBus(bool), ScopeCycle(bool),
+    Guides, ProjectGuides, GuideBus(bool), Crop(u64), CropNext, ActionSafe, TitleSafe, CenterMark, Fainter, Stronger,
+    Inspect, Scope(u64), ScopeNext, ScopeBus(bool), ScopeCycle(bool),
     Sampler, SampleBus(bool), SampleAt(bool, u64, u64), SampleMove(i64, i64),
     Check(u64), CheckNext, CheckBus(bool), Compare, SplitAt(u64), SplitMove(i64), Grab(bool), GrabChecked, DropReference,
     Devices, Pair(u64), CancelPair, Reveal, CopyLink, Trust, Revoke(u64), DevicesBack, DevicesMore
@@ -21,19 +21,31 @@ priv enum Action {
 
 @derive(Copy, Eq, Show)
 priv enum Command {
-    Preview(u64), Cut(u64), Mix(u64, u32), Black, Record(bool), Stream(bool), Overlay(u8, Option<u64>)
+    Preview(u64), Cut(u64), Mix(Favorite, u64),
+    Black, Record(bool), Stream(bool), Overlay(u8, Option<u64>)
 }
 
-// Effects understood by POST /api/switch/transition.
-priv const STYLES: [str; 6] = ["fade", "wipe", "slide", "zoom", "cube", "merge"]
-
-priv const STYLE_NAMES: [str; 6] = ["FADE", "WIPE", "SLIDE", "ZOOM", "CUBE", "MERGE"]
+// The first six also have dedicated VJ pads. Use the same protocol names
+// for POST /api/switch/transition and for the console's saved favorites.
+priv const STYLES: [freemix.protocol.TransitionFavoriteEffect; 22] = [
+    .Mix(.Fade), .Mix(.Wipe), .Mix(.Slide), .Mix(.Zoom), .Mix(.Cube), .Mix(.Merge),
+    .Mix(.VerticalWipe), .Mix(.VerticalSlide), .Mix(.Fly), .Mix(.FlyRotate), .Mix(.CubeZoom),
+    .Mix(.CrossZoom), .Mix(.AlphaFade), .Cut,
+    .Stinger(freemix.protocol.WireStingerSlotId { number: 1 }),
+    .Stinger(freemix.protocol.WireStingerSlotId { number: 2 }),
+    .Stinger(freemix.protocol.WireStingerSlotId { number: 3 }),
+    .Stinger(freemix.protocol.WireStingerSlotId { number: 4 }),
+    .Stinger(freemix.protocol.WireStingerSlotId { number: 5 }),
+    .Stinger(freemix.protocol.WireStingerSlotId { number: 6 }),
+    .Stinger(freemix.protocol.WireStingerSlotId { number: 7 }),
+    .Stinger(freemix.protocol.WireStingerSlotId { number: 8 }),
+]
 
 priv fn describe(command: Command) -> str {
     match command {
         .Preview(id) => "Preview ${id}",
         .Cut(_) => "Cut",
-        .Mix(style, ms) => "${STYLE_NAMES[style]} ${ms} ms",
+        .Mix(value, _) => favorite_name(value),
         .Black => "Fade to black",
         .Record(on) => if on { "Start recording" } else { "Stop recording" },
         .Stream(on) => if on { "Start stream" } else { "Stop stream" },
@@ -122,8 +134,8 @@ priv fn issue(endpoint: Endpoint, command: Command) -> Option<u64> needs { http.
         },
         .Preview(input) => ("/api/switch/preview", std.json.encode(freemix.api.ApiPreviewRequest { input })),
         .Cut(rev) => ("/api/switch/cut", std.json.encode(freemix.api.ApiCutRequest { expected_revision: .Some(rev) })),
-        .Mix(style, ms) => ("/api/switch/transition", std.json.encode(freemix.api.ApiTransitionRequest {
-            kind: STYLES[style], duration_ms: .Some(ms),
+        .Mix(value, rev) => ("/api/switch/transition", std.json.encode(freemix.api.ApiTransitionRequest {
+            kind: STYLES[value.style].token(), duration_ms: .Some(value.ms), expected_revision: .Some(rev),
         })),
         .Record(on) => (if on { "/api/record/start" } else { "/api/record/stop" },
             std.json.encode(freemix.api.ApiRecorderRequest {})),
@@ -138,6 +150,8 @@ priv fn issue(endpoint: Endpoint, command: Command) -> Option<u64> needs { http.
             if error.status != 409 { fail error }
             let message = match command {
                 .Cut(_) => "Show changed · check Preview and cut again",
+                .Mix(value, _) => if STYLES[value.style] is .Stinger(_) { "Check Preview, the Stinger slot and its cut point" }
+                    else { "Show changed · check Preview and press AUTO again" },
                 .Preview(_) => "Input is already on Program or not available",
                 .Record(on) => if on { "No recorder is available or it is already running" } else { "Recorder is not running" },
                 .Stream(on) => if on { "No stream target is available or it is already live" } else { "Stream is not running" },
@@ -231,12 +245,13 @@ priv fn levels(endpoint: Endpoint) -> Option<Levels> needs { http.Client } {
 }
 
 // `reference` travels once per grab; the worker keeps it.
-priv enum Job { Status(bool), Send(Command), Monitor { program: bool, ask: Inquiry, reference: Option<Vec<u8>> }, Audio }
+priv enum Job { Status(bool), Send(Command), Monitor { program: bool, ask: Inquiry, reference: Option<Vec<u8>> }, Guides, Audio }
 
 @derive(Copy, Eq)
 priv struct MonitorStamp { revision: u64, input: Option<u64> = .None }
 
-priv enum Reply { Status(Probe), Done(Outcome), Monitor { program: bool, stamp: Option<MonitorStamp>, png: Vec<u8>, study: Study }, Audio(Option<Levels>), Devices(AdminReply) }
+priv enum Reply { Status(Probe), Done(Outcome), Monitor { program: bool, stamp: Option<MonitorStamp>, png: Vec<u8>, study: Study },
+    Guides(Option<MonitorStamp>, Vec<u8>), Audio(Option<Levels>), Devices(AdminReply) }
 
 // Every lane has at most one job in flight, so a stalled monitor cannot delay a take.
 priv fn worker(endpoint: Endpoint, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>)
@@ -247,9 +262,13 @@ priv fn worker(endpoint: Endpoint, jobs: std.sync.Channel<Job>, replies: std.syn
             .Status(identify) => Reply.Status(poll(endpoint, identify)),
             .Send(command) => Reply.Done(perform(endpoint, command)),
             .Monitor { program, ask, reference } => {
-                let (stamp, png) = monitor(endpoint, if program { "/api/monitor/program" } else { "/api/monitor/preview" })
+                let (stamp, png) = monitor_picture(endpoint, program, ask.inspect)
                 let found = inspect(mut bench, png, program, ask, move reference)
                 Reply.Monitor { program, stamp, png: move png, study: move found }
+            },
+            .Guides => {
+                let (stamp, png) = monitor(endpoint, "/api/monitor/guides")
+                Reply.Guides(stamp, move png)
             },
             .Audio => Reply.Audio(levels(endpoint)),
         }
@@ -285,4 +304,14 @@ priv fn monitor(endpoint: Endpoint, path: str) -> (Option<MonitorStamp>, Vec<u8>
     let .Ok(reply) = (try execute(endpoint, path, .None)) else { return (.None, []) }
     if !valid_png(reply.bytes()) { return (.None, []) }
     (monitor_stamp(reply.headers), reply.bytes().to_vec())
+}
+
+// The Color inspector and the input bank read the same clean input PNGs.
+priv fn monitor_picture(endpoint: Endpoint, program: bool, inspect: Inspection) -> (Option<MonitorStamp>, Vec<u8>) needs { http.Client } {
+    if program { return monitor(endpoint, "/api/monitor/program") }
+    match inspect {
+        .Off => monitor(endpoint, "/api/monitor/preview"),
+        .Choose => (.None, []),
+        .Input(id) => monitor(endpoint, "/api/monitor/preview?input=${id}"),
+    }
 }

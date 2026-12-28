@@ -329,12 +329,29 @@ priv fn page_reel(timed: TimedImages, input: freemix.types.InputId) -> Option<u6
     .None
 }
 
+/// A replacement can be saved before its reel arrives. Never mix the new pages
+/// or notes with pictures and filenames left over from the previous owner.
+priv fn owned_page_reel(timed: TimedImages, show: freemix.engine.ShowState, input: freemix.types.InputId) -> Option<u64> {
+    let .Some(k) = page_reel(timed, input) else { return .None }
+    if owns_input(show, timed.inputs[k].ticket) { .Some(k) } else { .None }
+}
+
 /// The page on air, the incoming one during a transition. None while the show has no pages yet.
 priv fn page_position(timed: TimedImages, input: freemix.types.InputId) -> Option<PagePosition> {
     let .Some(k) = page_reel(timed, input) else { return .None }
-    let now = timed.inputs[k].reel.status()
+    reel_position(timed.inputs[k].reel)
+}
+
+priv fn reel_position(reel: freemix.live_source.ImageReel) -> Option<PagePosition> {
+    let now = reel.status()
     if now.slides == 0 { return .None }
     .Some(PagePosition { page: now.slide.to_u32(), count: now.slides.to_u32() })
+}
+
+priv fn readable_pages(core: freemix.control.ControlCore, timed: TimedImages, input: freemix.types.InputId) -> Option<(u64, PagePosition)> {
+    let .Some(k) = owned_page_reel(timed, freemix.engine.authority_show_view(core.engine), input) else { return .None }
+    let .Some(at) = reel_position(timed.inputs[k].reel) else { return .None }
+    .Some((k, at))
 }
 
 /// Moves in list order and stops at both ends. A single step forward plays the show's own
@@ -342,7 +359,7 @@ priv fn page_position(timed: TimedImages, input: freemix.types.InputId) -> Optio
 priv fn turn_page(mut timed: TimedImages, input: freemix.types.InputId, navigation: freemix.protocol.PagedNavigation)
     -> Option<PagePosition> {
     let .Some(k) = page_reel(timed, input) else { return .None }
-    let .Some(at) = page_position(timed, input) else { return .None }
+    let .Some(at) = reel_position(timed.inputs[k].reel) else { return .None }
     let page = navigation.target(at.page, at.count)
     if page == at.page { return .Some(at) }
     if navigation == .Next { let _ = timed.inputs[k].reel.next_slide() }
@@ -395,8 +412,7 @@ priv fn page_command(mut desk: PageDesk, mut timed: TimedImages, show: freemix.e
         return import_refusal(cmd.id, revision, .RevisionConflict, "the project changed", true)
     }
     let id = freemix.types.InputId { value: input.value }
-    let owned = if page_reel(timed, id) is .Some(k) { owns_input(show, timed.inputs[k].ticket) } else { false }
-    if !owned { return import_refusal(cmd.id, revision, .Unavailable, "the input has no pages") }
+    if owned_page_reel(timed, show, id).is_none() { return import_refusal(cmd.id, revision, .Unavailable, "the input has no pages") }
     if turn_page(mut timed, id, navigation).is_none() {
         return import_refusal(cmd.id, revision, .Unavailable, "the pages are still loading", true)
     }

@@ -1,0 +1,65 @@
+namespace freemix_studio_main
+
+test "visual layer: Studio saves the effect, shares its audio and preserves a modulated base" {
+    let data = dz_data([dz_layer(1)], 3)?
+    let s = dz_open(data)?
+    let _ = s.canvas.select([1])
+    dz_type(mut s, .Visual, 1, "lava")
+    dz_type(mut s, .Visual, 5, "7")
+    dz_type(mut s, .Visual, 6, "42.0534")
+    dz_type(mut s, .Visual, 3, "on")
+    dz_type(mut s, .Visual, 8, "aux3")
+    dz_type(mut s, .Visual, 9, "130.2301")
+    assert dz_why(s, data, DS_APPLY).is_empty()
+    designer_press(mut s, data, DS_APPLY, 1)
+    assert dz_drain(mut s, mut data)?.len() == 1 && s.drafts.is_empty()
+    let .Some(saved) = dz_layers(data)[0].modulation else { assert false; return }
+    assert saved.visual is .Some(fx) && fx.key == "lava" && fx.on && fx.sound && fx.values[0].millionths == 420_534
+    assert saved.signal() is .Some(a) && a.tap is .Aux { bus } && bus == 3 && a.trim == 1_302_301
+    assert motion_targets(s).any { row => row.0 == "fx.7" }
+    dz_type(mut s, .Motion, 2, "level")
+    dz_type(mut s, .Motion, 1, "fx.7")
+    designer_press(mut s, data, DS_APPLY, 2)
+    assert dz_drain(mut s, mut data)?.len() == 1
+    assert dz_layers(data)[0].modulation is .Some(p) && p.routes.len() == 1 && p.visual == saved.visual && p.audio == saved.audio
+    dz_type(mut s, .Visual, 7, "on")
+    assert !dz_why(s, data, DS_APPLY).is_empty()
+    designer_press(mut s, data, DS_RELOAD, 3)
+    dz_type(mut s, .Motion, 4, "on")
+    designer_press(mut s, data, DS_APPLY, 4)
+    assert dz_drain(mut s, mut data)?.len() == 1
+    assert dz_layers(data)[0].modulation == .Some(saved.clone())
+    dz_type(mut s, .Visual, 4, "on")
+    designer_press(mut s, data, DS_APPLY, 5)
+    assert dz_drain(mut s, mut data)?.len() == 1
+    assert dz_layers(data) == [dz_layer(1)].to_vec()
+}
+
+test "visual layer: Studio rejects duplicates, out-of-range numbers and a concurrent reorder" {
+    let l = dz_layer(1)
+    let one = freemix.types.VisualValue { index: 4, millionths: 700_000 }
+    let two = freemix.types.VisualValue { index: 255, millionths: 500_000 }
+    let fx = freemix.types.VisualEffect { key: "fx", values: [one, two] }
+    l.modulation = .Some(freemix.types.LayerModulation { routes: [], visual: .Some(fx.clone()) })
+    let v = visual_values(l.modulation, 2)
+    v[6] = "0.0001"
+    for index in ["4", "256", "-2"] {
+        v[5] = index.clone()
+        assert visual_change(l.modulation, v).is_err()
+    }
+    v[5] = "0"
+    assert visual_change(l.modulation, v) is .Ok(.Some(p)) && p.visual is .Some(next) && next.values[2].millionths == 1
+    let data = dz_data([l.clone()], 4)?
+    let s = dz_open(data)?
+    let _ = s.canvas.select([1])
+    dz_type(mut s, .Visual, 6, "17")
+    fx.values = [two, one]
+    l.modulation = .Some(freemix.types.LayerModulation { routes: [], visual: .Some(fx) })
+    data = dz_data([l.clone()], 5)?
+    designer_sync(mut s, data, 1)
+    assert dz_why(s, data, DS_APPLY) == MOTION_STALE
+    designer_press(mut s, data, DS_KEEP, 1)
+    assert dz_why(s, data, DS_APPLY) == MOTION_STALE
+    designer_press(mut s, data, DS_RELOAD, 1)
+    assert designer_shown(s, .Visual)[5] == "255"
+}

@@ -7,20 +7,22 @@ usage: slow_disk.py DAEMON SHIM WORK SECONDS CASE...     CASE = healthy|evenUS|s
 files. `recsync` and `recall` do the same to the folder of the recording instead of the project. Each run records Program.
 It fails if the show's thread writes, syncs, renames, creates or removes any file of the project during the show, or if the show skips a
 frame while only the project's disk is slow. On a healthy disk 50 edits a second are judged always: no command refused, and none
-waits 100 ms for its answer. More than 50 are only MEASURED and never decide how the script ends: at 100 the journal refused none in
-most runs and up to 246 of 2,020 in others, and the cause is not found. `calls` adds two callers who get one answer each time, one over the vMix HTTP
-API and one over vMix TCP: they may hold the show for HOLD_MS until the disk goes on, so with them the run fails if the daemon's own
-statistics tell of a longer hold, if they do not count the same unknown outcomes as the callers, or if a command that was
-accepted or left unknown is missing from the project at the end. `killed` kills the daemon at a random moment and opens the
-project again: every accepted command must be there, and no more than one queue of others. The lines about frames need a daemon that prints WAKE and TICK. What a preload cannot model: a kernel that stalls inside other calls (reads, stat,
+waits 100 ms for its answer. Above 50, journal_busy refusals are measured separately unless SLOW_STRICT_BUSY=1.
+Other faults, such as missing answers, fail at any rate. `calls` adds two callers who get one answer each time, one over the vMix HTTP
+API and one over vMix TCP. Their answer polls cannot buy a second wait on top of the shared frame budget. The run fails if
+one such poll costs more than a quarter frame, if the daemon skips a frame, if it counts different unknown outcomes, or if a command that was
+accepted or left unknown is missing when the project reopens. The shim must actually stall a project write in the
+sync, blink and all caller cases. `killed` kills the daemon at a random moment and opens the
+project again: every accepted command must be there, and no more than one queue of others. Frame counters come from
+StatisticsRequest on the release daemon. Detailed per-tick timings are optional for instrumented builds. What a preload cannot model: a kernel that stalls inside other calls (reads, stat,
 memory reclaim), a slow device under the recording, and the order in which a real disk loses what was not synced.
 """
 import collections, json, mmap, os, random, re, secrets, shutil, signal, socket, struct, subprocess, sys, threading, time, urllib.request
 
 DAEMON, SHIM, WORK, SECONDS, CASES = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), sys.argv[5:]
 FPS, STALL, EVERY = 30, 2.0, 5.0
-# PEER_LINGER_NS of the daemon, and what waking up may add on a busy machine.
-HOLD_MS, HOLD_MORE_MS = 100, 15
+# Polls should not sleep at all. Allow for scheduling on a busy test machine.
+HOLD_MS = 1000 / FPS / 4
 KEY, DESK_KEY = secrets.token_hex(32), secrets.token_hex(32)
 with open("pkgs/protocol/version.blood") as f:
     text = f.read()
@@ -98,6 +100,7 @@ class Caller(threading.Thread):
     def __init__(self, kind, port, each, stop):
         super().__init__(daemon=True)
         self.kind, self.port, self.each, self.stop, self.took, self.words, self.odd = kind, port, each, stop, [], collections.Counter(), []
+        self.failure = None
 
     def http(self, n):
         ask = urllib.request.Request("http://127.0.0.1:%d/api/?Function=SetVolume&Input=1&Value=%d" % (self.port, n), headers={"Authorization": "Bearer " + DESK_KEY})
@@ -111,6 +114,12 @@ class Caller(threading.Thread):
         return 200 if line.startswith("FUNCTION OK") else 503, line
 
     def run(self):
+        try:
+            self.calls()
+        except Exception as error:
+            self.failure = str(error)
+
+    def calls(self):
         if self.kind == "tcp":
             self.s = socket.create_connection(("127.0.0.1", self.port), 30)
             self.lines = self.s.makefile("rb"); self.lines.readline()
@@ -201,31 +210,47 @@ def run(case):
     finally:
         if p.poll() is None: p.kill(); p.wait()
     judge(case, d, c, kinds, started, whole, stalls, code, p.pid, 100 * (after[0] - before[0]) / (after[1] - before[1]))
-    if callers: judge_callers(case, d, c, callers)
+    if callers:
+        again = subprocess.run([DAEMON, "serve", root, "--port", str(http), "--control-listen", "127.0.0.1:%d" % control, "--once"],
+                               env=dict(env, LD_PRELOAD=""), timeout=60, capture_output=True, text=True)
+        opened = re.search(r"shutdown complete at revision (\d+)", again.stdout + again.stderr)
+        if again.returncode or not opened:
+            bad.append("%s: cannot reopen project: %s" % (case, (again.stdout + again.stderr)[-300:]))
+        judge_callers(case, d, c, callers, int(opened.group(1)) if opened else None)
 
 
-def judge_callers(case, d, c, callers):
-    page = json.loads(c[0].page) if c[0].page else {}
+def show_rows(client):
+    page = json.loads(client.page) if client.page else {}
     rows = {}
     def walk(v):
         if isinstance(v, dict):
-            if str(v.get("metric", "")).startswith("show.answer"): rows[v["metric"]] = v.get("value")
+            if str(v.get("metric", "")).startswith("show."): rows[v["metric"]] = v.get("value")
             for x in v.values(): walk(x)
         elif isinstance(v, list):
             for x in v: walk(x)
     walk(page)
+    return rows
+
+
+def judge_callers(case, d, c, callers, reopened):
+    rows = show_rows(c[0])
     for x in callers:
+        if x.is_alive() or x.failure is not None or not x.took:
+            bad.append("%s: unfinished %s caller: %s" % (case, x.kind, x.failure or "no complete run"))
+            continue
         print("   vMix %-4s caller %s, one answer after p50 %.1f p99 %.1f worst %.1f ms %s" % (x.kind, dict(x.words), rank(x.took, .5) / 1000, rank(x.took, .99) / 1000, max(x.took) / 1000, x.odd[:2]))
-    if not rows: bad.append("%s: the daemon counts no answers that held the show: %s" % (case, page and str(page)[:300])); return
+    required = ("show.answers_held", "show.answers_unknown", "show.answer_hold_max")
+    if any(rows.get(k) is None for k in required): bad.append("%s: missing journal counters: %s" % (case, rows)); return
     held, unknown, longest = rows["show.answers_held"], rows["show.answers_unknown"], rows["show.answer_hold_max"] / 1000
-    print("HOLDS %s: %d answers held the show, for %.1f ms at most; %d ended as outcome unknown" % (case, held, longest, unknown))
-    if longest > HOLD_MS + HOLD_MORE_MS: bad.append("%s: an answer held the show for %.1f ms" % (case, longest))
+    print("HOLDS %s: %d timed journal polls, longest %d us; %d answers with outcome unknown" % (case, held, rows["show.answer_hold_max"], unknown))
+    if longest > HOLD_MS: bad.append("%s: an answer held the show for %.1f ms" % (case, longest))
     if unknown != sum(x.words["unknown"] for x in callers): bad.append("%s: the daemon counts %d unknown outcomes, the callers were told %s" % (case, unknown, [dict(x.words) for x in callers]))
     if any(x.words["refused"] for x in callers): bad.append("%s: a call was refused: %s" % (case, [x.odd[:2] for x in callers]))
     end = re.search(r"shutdown complete at revision (\d+)", open(d + "/log").read())
     wanted = sum(x.words["accepted"] for x in c) + sum(x.words["accepted"] + x.words["unknown"] for x in callers)
-    print("   %d commands accepted or left unknown, the project ends at revision %s" % (wanted, end and end.group(1)))
-    if not end or int(end.group(1)) != wanted: bad.append("%s: %d commands accepted or left unknown, but the project ends at revision %s" % (case, wanted, end and end.group(1)))
+    print("   %d commands accepted or left unknown, shutdown revision %s, reopened at %s" % (wanted, end and end.group(1), reopened))
+    if not end or int(end.group(1)) != wanted or reopened != wanted:
+        bad.append("%s: %d commands accepted or left unknown, shutdown revision %s, reopened at %s" % (case, wanted, end and end.group(1), reopened))
 
 
 def judge(case, d, c, kinds, started, whole, stalls, code, pid, stolen):
@@ -238,9 +263,29 @@ def judge(case, d, c, kinds, started, whole, stalls, code, pid, stolen):
     ticks, wakes = [t for t in ticks if a <= t["at"] <= b], [t for t in wakes if a <= t["at"] <= b]
     calls = [l.split(" ", 4) for l in open(d + "/calls")]
     calls = [(o, int(t), int(f), int(u), path.strip()) for o, t, f, u, path in calls if a <= int(f) <= b]
-    print("== %s: exit %s, %d ticks, answers %s, gone %s" % (case, code, len(ticks), dict(sum((x.words for x in c), collections.Counter())), [x.gone for x in c if x.gone and "hung" not in x.gone]))
+    print("== %s: exit %s, answers %s, gone %s" % (case, code, dict(sum((x.words for x in c), collections.Counter())), [x.gone for x in c if x.gone and "hung" not in x.gone]))
+    if code: faults.append("%s: daemon exited %s" % (case, code))
+    rows = show_rows(c[0])
+    required = ("show.skipped", "show.late", "show.gap_max", "show.work_p99", "show.budget")
+    if any(rows.get(k) is None for k in required):
+        faults.append("%s: missing release frame counters: %s" % (case, rows))
+    else:
+        print("   frames skipped %d, late %d; longest gap in the last minute %.2f ms, work p99 %.2f ms, budget %.2f ms" %
+              (rows["show.skipped"], rows["show.late"], rows["show.gap_max"] / 1000, rows["show.work_p99"] / 1000, rows["show.budget"] / 1000))
+        if disk in ("sync", "blink", "all") and rows["show.skipped"]:
+            faults.append("%s: the daemon skipped %d frames" % (case, rows["show.skipped"]))
+    if disk in ("sync", "blink", "all") and len(case.split(":")) == 4 and float(case.split(":")[3]):
+        # Reject a missing shim or a run too short to reach the first stall.
+        # A call must have started in an injected window and waited at least
+        # half that window, allowing for the caller's phase within a frame.
+        hit = sum(any(path.startswith("/s.freemix") and (op == "sync" or disk == "all" and op != "open")
+                      and start <= at / 1e9 < end and us >= (end - start) * 500_000
+                      for op, _, at, us, path in calls) for start, end in stalls)
+        print("   project stalls observed %d of %d scheduled" % (hit, len(stalls)))
+        if not hit: faults.append("%s: no project write encountered an injected stall" % case)
     ms = lambda xs: "p50 %7.2f  p99 %7.2f  worst %8.2f ms" % tuple(v / 1000 for v in (rank(xs, .5), rank(xs, .99), max(xs, default=float("nan"))))
     if ticks:
+        print("   detailed trace: %d ticks" % len(ticks))
         print("   control stage   %s" % ms([t["control"] for t in ticks]))
         print("   wake work       %s   ticks skipped %d, wakes with more than one frame %d" % (ms([w["all"] for w in wakes]), sum(w["skipped"] for w in wakes), sum(w["frames"] > 1 for w in wakes)))
         gaps = [(y["at"] - x["at"]) // 1000 for x, y in zip(wakes, wakes[1:])]
@@ -266,22 +311,22 @@ def judge(case, d, c, kinds, started, whole, stalls, code, pid, stolen):
     own = collections.Counter("%s %s" % (o, re.sub(r"\.blood-tmp.*|[0-9a-f]{16,}", "*", path)) for o, t, f, u, path in calls if t == pid and o != "open" and path.startswith("/s.freemix"))
     if own: faults.append("%s: the show's thread did %s" % (case, dict(own)))
     late = re.findall(r"could not keep up: \d+ pictures repeated, (\d+) of them silent", said)
-    if case.split(":")[0] in ("sync", "blink", "all") and len(case.split(":")) < 4 and any(int(n) for n in late): faults.append("%s: the show skipped %s frames" % (case, "+".join(late)))
+    if case.split(":")[0] in ("sync", "blink", "all") and any(int(n) for n in late): faults.append("%s: the show skipped %s frames" % (case, "+".join(late)))
     # The daemon keeps 64 commands waiting and refuses the next one. A machine whose own disk stops now and then can fill that
     # for a moment; a queue that is emptied too slowly refuses far more than a few.
     sent, refused = sum(len(x.sent) for x in c), sum(x.words["journal_busy"] for x in c)
     slow = [(f, u, o, path) for o, t, f, u, path in calls if path.startswith("/s.freemix") and u > 100000]
     if refused: print("   refused %d of %d as journal_busy; calls on the project's files over 100 ms: %d" % (refused, sent, len(slow)))
     for f, u, o, path in sorted(slow)[:40] if refused else []: print("      at %7.3f s  %-6s %-40s %8.1f ms" % ((f - a) / 1e9, o, path, u / 1000))
-    if any(x.words.keys() - {"accepted", "journal_busy"} or len(x.took) != len(x.sent) for x in c) or refused > (sent * 0.05 if slow else 0):
-        faults.append("%s: not every command was accepted" % case)
+    if any(x.words.keys() - {"accepted", "journal_busy"} or len(x.took) != len(x.sent) for x in c):
+        faults.append("%s: missing or unexpected command answers" % case)
+    measure_busy = plain and edits > 50 and os.environ.get("SLOW_STRICT_BUSY") != "1"
+    if not measure_busy and refused > (sent * 0.05 if slow and not plain else 0):
+        faults.append("%s: %d commands were refused as journal_busy" % (case, refused))
     waits = [(x.took[k][0] - at) * 1000 for x in c for k, at in x.sent.items() if k in x.took]
     figures = "%d accepted, %d refused, waits p50 %.1f and at most %.1f ms, the provider took %.2f %% of the machine" % (
         sum(x.words["accepted"] for x in c), refused, rank(waits, .5), max(waits, default=float("nan")), stolen)
-    if plain and edits > 50:
-        print("MEASURED %s: %s%s" % (case, figures, "".join("; " + f for f in faults)))
-        return
-    print("   " + figures)
+    print(("MEASURED %s: " % case if measure_busy else "   ") + figures)
     if plain and edits == 50 and (refused or not waits or max(waits) >= 100): faults.append("%s: %s" % (case, figures))
     bad.extend(faults)
 

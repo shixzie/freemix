@@ -33,20 +33,37 @@ pub enum SurfaceProfile {
     /// Elgato Stream Deck, Linux only: a key for each input with its name and
     /// tally. The dials of a Plus are the levels of the first four inputs.
     StreamDeck
+    /// CDJ-3000 or CDJ-3000X, MIDI channel 1 on a dedicated input port.
+    /// Each player stays on its own replay deck as the selection changes.
+    Cdj3000A
+    Cdj3000B
 }
 
-pub const SURFACE_PROFILES: [SurfaceProfile; 9] = [SurfaceProfile.Mackie, .MackieExtender, .XTouch, .ApcMini, .Launchpad, .DjJog, .Shuttle, .Hui, .StreamDeck]
+pub const SURFACE_PROFILES: [SurfaceProfile; 11] = [SurfaceProfile.Mackie, .MackieExtender, .XTouch, .ApcMini, .Launchpad,
+    .DjJog, .Shuttle, .Hui, .StreamDeck, .Cdj3000A, .Cdj3000B]
 
 pub fn SurfaceProfile.token(p: SurfaceProfile) -> str {
     match p {
         .Mackie => "mackie-control", .MackieExtender => "mackie-extender", .XTouch => "x-touch",
         .ApcMini => "apc-mini", .Launchpad => "launchpad", .DjJog => "dj-jog", .Shuttle => "shuttle", .Hui => "hui", .StreamDeck => "stream-deck",
+        .Cdj3000A => "cdj-3000-a", .Cdj3000B => "cdj-3000-b",
     }
 }
 
 pub fn SurfaceProfile.from_token(word: str) -> Option<SurfaceProfile> {
     for p in SURFACE_PROFILES { if p.token() == word { return .Some(p) } }
     .None
+}
+
+priv fn SurfaceProfile.fixed_deck(p: SurfaceProfile) -> Option<str> {
+    match p { .Cdj3000A => .Some("a"), .Cdj3000B => .Some("b"), _ => .None }
+}
+
+/// The editor and the writer use the same access for a layout. Only an
+/// explicit operator choice gives a controller both kinds of access.
+pub fn SurfaceProfile.role(p: SurfaceProfile, operator: bool) -> str {
+    if operator { return "operator" }
+    if p.fixed_deck().is_some() || p is .DjJog | .Shuttle { "replay" } else { "audio" }
 }
 
 pub struct SurfaceProfileUse {
@@ -192,12 +209,36 @@ priv fn ProfileRows.hui(mut p: ProfileRows, u: SurfaceProfileUse) {
     p.lamp(hui_button(0x10, 3), "replay.mark-out")
 }
 
+/// The two players share these MIDI inputs. Neither table specifies lamp output.
+/// CDJ-3000, MIDI Message List pp. 3–4, MIDI-IN
+/// https://downloads.support.alphatheta.com/software_info/dj-players/CDJ-3000/CDJ3000_MIDI_Message_List_E108.pdf
+/// CDJ-3000X, MIDI Message List, Player, Browser and Performance (Hardware)
+/// https://www.pioneerdj.com/-/media/pioneerdj/software-info/player/cdj-3000x/cdj3000x_midi_message_list_en.pdf
+priv fn ProfileRows.cdj_3000(mut p: ProfileRows) {
+    // The selector reports signed clicks. Keep each click exactly one frame.
+    p.file.wheels.push(SurfaceFileWheel { device: p.id.clone(), control: "cc.1.79", does: "jog", style: "twos-complement", gain: .Some(1) })
+    // Both parts of the jog dial report speed, with 64 at rest and 4x at the ends.
+    for control in ["cc.1.16", "cc.1.48"] {
+        p.file.wheels.push(SurfaceFileWheel { device: p.id.clone(), control: control.clone(), does: "shuttle", style: "absolute", top_percent: .Some(400) })
+    }
+    p.button("note.1.0", "replay.play-pause")
+    p.button("note.1.1", "replay.pause") // Cue
+    p.button("note.1.4", "replay.next") // Track Search
+    p.button("note.1.5", "replay.previous")
+    p.button("note.1.9", "replay.speed.100") // Tempo Reset
+    p.button("note.1.13", "replay.create") // Memory
+    p.button("note.1.35", "replay.mark-in") // Loop In and Out
+    p.button("note.1.36", "replay.mark-out")
+    // Hot Cues A through D select quarter, half, three quarters and full speed.
+    for i in 0..4u64 { p.button("note.1.${27 + i}", "replay.speed.${25 * (i + 1)}") }
+}
+
 /// Writes a profile into the file. A device with this id is replaced with
 /// everything that was bound on it.
 pub fn SurfaceDocument.use_profile(mut d: SurfaceDocument, u: SurfaceProfileUse) fails { SurfacePlanError } {
     let p = ProfileRows { file: d.file.clone(), id: u.id.clone() }
-    let role: str = if u.operator { "operator" } else if u.profile is .DjJog | .Shuttle { "replay" } else { "audio" }
-    let made = SurfaceFileDevice { id: u.id.clone(), midi: .Some(u.midi.clone()), role: role.clone(), launchpad: u.profile is .Launchpad, hui: u.profile is .Hui,
+    let made = SurfaceFileDevice { id: u.id.clone(), midi: .Some(u.midi.clone()), role: u.profile.role(u.operator),
+        deck: u.profile.fixed_deck(), launchpad: u.profile is .Launchpad, hui: u.profile is .Hui,
         stream_deck: if u.profile is .StreamDeck { .Some(true) } else { .None }, brightness: p.kept_brightness(u) }
     saved_without(mut p.file, u.id)
     if p.file.devices.find_index({ r => r.id == u.id }) is .Some(i) { p.file.devices[i] = move made } else { p.file.devices.push(move made) }
@@ -230,6 +271,7 @@ pub fn SurfaceDocument.use_profile(mut d: SurfaceDocument, u: SurfaceProfileUse)
             p.lamp("note.1.12", "replay.mark-in")
         }
         .StreamDeck => p.stream_deck(u)
+        .Cdj3000A | .Cdj3000B => p.cdj_3000()
         .Shuttle => {
             p.file.wheels.push(SurfaceFileWheel { device: p.id.clone(), control: "cc.1.1", does: "jog", style: "twos-complement" })
             p.file.wheels.push(SurfaceFileWheel { device: p.id.clone(), control: "cc.1.2", does: "shuttle", style: "absolute" })

@@ -5,8 +5,12 @@ Package {
     entry: "freemix_fx_probe.main"
     ffi: Ffi {}
     deps: [
+        Dep { name: "image", source: .Blood, allow_ffi: true }
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.modulation" }
         Dep { name: "freemix.picture_ring", allow_ffi: true }
         Dep { name: "freemix.effects", allow_ffi: true }
+        Dep { name: "freemix.live_effects", allow_ffi: true }
         Dep { name: "freemix.process", allow_ffi: true }
     ]
 }

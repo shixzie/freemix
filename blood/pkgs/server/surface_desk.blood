@@ -14,6 +14,9 @@ priv fn dispatch_surface_desk(mut core: ServerCore, index: u64, session: u64,
     if caller.web || !(caller.role is .Admin | .Operator) {
         return media_refusal(mut core, index, session, id, "permission_denied", "control surfaces need an operator", now_ms)
     }
+    if request.action.needs_admin() && caller.role != .Admin {
+        return media_refusal(mut core, index, session, id, "permission_denied", "visual bindings require an administrator", now_ms)
+    }
     let change: Option<DeskChange> = if request.action is .List { .. } | .Learn { .. } | .LearnEnd | .Refresh { .None } else { desk_change(caller, request.retry_key, "surface:${std.json.encode(request.action)}") }
     if desk_repeated(mut core, index, session, id, change, now_ms) is .Some(report) { return report }
     let .Some(answer) = ProductionHost.surface_desk(caller, request, now_ms) else {

@@ -69,6 +69,7 @@ priv struct GxLayer {
     key: Option<GxKey> = .None
     matte: Option<freemix.protocol.WireLayerMatte>
     effects: Vec<freemix.protocol.WireLayerEffect>
+    @std.Json(omit_empty: true) modulation: Option<freemix.types.LayerModulation> = .None
 }
 
 @derive(std.Json)
@@ -82,6 +83,7 @@ priv struct GxLayers {
     total: u32
     next: Option<u32>
     layers: Vec<GxLayer>
+    @std.Json(omit_empty: true) reference: Option<freemix.types.SceneReference>
 }
 
 @derive(std.Json)
@@ -123,6 +125,13 @@ priv fn gx_scene_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("scenes.setFlatten", "Chooses how the scene is composed.", .Graphics, GX_EDIT, true, [
         gx_scene_param(), agent_param("mode", .Choice(["auto", "precompose"]), "precompose keeps the picture, in memory, while nothing in the scene changes; auto draws it every frame."),
     ]))
+    let limit = freemix.protocol.MAX_SCENE_SIDE.to_i64()
+    out.push(agent_spec("scenes.setReference", "Centers and scales layer positions and sizes from an authoring canvas.", .Graphics, GX_EDIT, true, [
+        gx_scene_param(), agent_param("width", .Int { low: 1, high: limit }, "Original canvas width in pixels."),
+        agent_param("height", .Int { low: 1, high: limit }, "Original canvas height in pixels."),
+        agent_param("fit", .Choice(["Fit", "Fill"]), "Fit keeps the whole design visible. Fill covers the output and can clip the edges."),
+    ]))
+    out.push(agent_spec("scenes.clearReference", "Uses absolute layer positions and sizes.", .Graphics, GX_EDIT, true, [gx_scene_param()]))
     out.push(gx_layer_spec("scenes.setGeometry", "Moves, sizes or turns a layer.", [geometry.clone()]))
     out.push(gx_layer_spec("scenes.setAppearance", "Shows or hides a layer and sets its opacity.", [
         agent_param("enabled", .Flag, "Whether it is shown."), agent_param("opacity", .Int { low: 0, high: 255 }, "255 is opaque."),
@@ -143,8 +152,11 @@ priv fn gx_scene_specs(mut out: Vec<AgentSpec>) {
         agent_param("effects", .Array { limit: freemix.protocol.MAX_SCENE_LAYER_EFFECTS },
             "Rows {name, parameters: [int]}: levels 2, brightness_contrast 2, saturation 1, sharpen 1, flip 2, deinterlace 1, blur 1. May be empty."),
     ]))
+    out.push(gx_layer_spec("scenes.setModulation", "Replaces the layer's routes, optional audio selection and visual plug-in controls. Read scenes.layers first to retain other settings.", [
+        agent_param("modulation", .Object, "Supply routes and optional audio and visual objects. Each route has a target, source (Wave, Steps, Envelope, Level, Band, Bin, Onset or Follower), amount and offset in millionths. Targets include opacity, z_order, x, y, width, height, scale, rotation, tilt, anchor_x/y, crop_ and mask_ with x, y, width or height, matte_feather, matte.0.x, key_red, key_low, key_edge_softness, grade_exposure and other grade key names. Effects use effect.SLOT.NAME.PARAMETER, e.g. effect.0.levels.1. Effects and matte points count from zero and must exist. A visual has a local key, on, sound and values with index 0 to 255 and millionths 0 to 1000000. Each fx.N needs a value at N."),
+    ]))
     out.push(gx_layer_spec("scenes.clearLayer", "Removes one property of a layer.", [
-        agent_param("property", .Choice(["crop", "mask", "key", "matte"]), "What to remove."),
+        agent_param("property", .Choice(["crop", "mask", "key", "matte", "modulation"]), "What to remove."),
     ]))
     out.push(gx_layer_spec("scenes.setOrder", "Sets a layer's stacking order.", [z.clone()]))
     out.push(gx_layer_spec("scenes.moveLayer", "Moves a layer in the scene's layer list.", [index.clone()]))
@@ -205,6 +217,16 @@ priv fn gx_scene_plan(path: str, args: std.json.Value, id: str) -> AgentPlan fai
             "precompose" => .Precompose,
             _ => fail agent_bad("mode"),
         } }
+    } else if path == "scenes.setReference" {
+        let limit = freemix.protocol.MAX_SCENE_SIDE.to_i64()
+        .Reference { reference: .Some(freemix.types.SceneReference {
+            width: gx_int(args, "width", 1, limit)?.to_u32(), height: gx_int(args, "height", 1, limit)?.to_u32(),
+            fit: match agent_text(args, "fit")? {
+                "Fit" => .Fit, "Fill" => .Fill, _ => fail agent_bad("fit"),
+            },
+        }) }
+    } else if path == "scenes.clearReference" {
+        .Reference { reference: .None }
     } else {
         // An unknown method is refused before its arguments are read.
         let change = gx_layer_change(path, args)?
@@ -236,11 +258,13 @@ priv fn gx_layer_change(path: str, args: std.json.Value) -> freemix.protocol.Wir
             if !list.is_array() || list.len() > freemix.protocol.MAX_SCENE_LAYER_EFFECTS { fail agent_bad("effects") }
             .Effects { effects: gx_record<Vec<freemix.protocol.WireLayerEffect>>(args, "effects")? }
         },
+        "scenes.setModulation" => .Modulation { settings: .Some(gx_record<freemix.types.LayerModulation>(args, "modulation")?) },
         "scenes.clearLayer" => match agent_text(args, "property")? {
             "crop" => .Crop { crop: .None },
             "mask" => .Mask { mask: .None },
             "key" => .Key { key: .None },
             "matte" => .Matte { matte: .None },
+            "modulation" => .Modulation { settings: .None },
             _ => fail agent_bad("property"),
         },
         "scenes.setOrder" => .ZOrder { z_order: gx_z(args)? },
@@ -382,6 +406,7 @@ priv fn gx_layer(l: freemix.protocol.WireSceneLayer, index: u64) -> GxLayer {
             tilt_millidegrees: g.tilt_millidegrees, anchor_x: g.anchor_x, anchor_y: g.anchor_y,
         },
         crop: l.crop, mask: l.mask, matte: l.matte.clone(), effects: l.effects.clone(),
+        modulation: l.modulation.clone(),
     }
     match l.source {
         .Input { input } => { row.input = .Some("${input.value}") },
@@ -416,7 +441,7 @@ priv fn gx_scene_data(asked: freemix.protocol.SceneQuery, args: std.json.Value, 
             agent_value(GxLayers {
                 scene: "${scene.value}", width: layout.width, height: layout.height, flatten: layout.flatten.token(),
                 offset: first.to_u32(), total: all.len().to_u32(), next: gx_next(first.to_u32(), count, all.len().to_u32()),
-                layers: move rows,
+                layers: move rows, reference: layout.reference,
             })?
         },
         (.Layout { scene }, .Unavailable { scene: other, fault }) => {

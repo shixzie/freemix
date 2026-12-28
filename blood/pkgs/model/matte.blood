@@ -1,7 +1,7 @@
 namespace freemix.model
 
 pub const MIN_LAYER_MATTE_POINTS: u64 = 3
-pub const MAX_LAYER_MATTE_POINTS: u64 = 8
+pub const MAX_LAYER_MATTE_POINTS: u64 = freemix.types.MAX_LAYER_MATTE_POINTS
 /// Matte coordinates run from 0 to this value across the layer's picture.
 pub const LAYER_MATTE_UNIT: u32 = 1_000
 /// Widest feather, in project pixels.

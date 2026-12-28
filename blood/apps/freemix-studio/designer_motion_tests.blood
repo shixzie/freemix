@@ -1,0 +1,111 @@
+namespace freemix_studio_main
+
+test "scene modulation: Studio reads every signal back without changing timing or rounding" {
+    let period = freemix.types.ModCycle.Beats { length: 1_000_003 }
+    let sources: Vec<freemix.types.ModSource> = [
+        .Wave { shape: .Random { seed: std.u64.MAX }, cycle: period, phase: 112_876 },
+        .Wave { shape: .Square { duty: 99_998 }, cycle: .Free { millis: 1999 }, phase: 18 },
+        .Steps { values: [2, 1_000_000, 123_001], each: period, glide: 100_001 },
+        .Envelope { cycle: period, attack: 200_000, hold: 234_432, release: 90_012 },
+        .Band { index: 7 }, .Bin { index: 512 }, .Level, .Onset, .Follower]
+    for src in sources {
+        let m = freemix.types.Modulation { source: src.clone(), target: "opacity",
+            amount: -900_002, offset: -23_451, low: 3, high: 980_987, curve: .Inverted, rise_ms: 990, fall_ms: 10_000 }
+        let layer = dz_layer(1)
+        let other = freemix.types.Modulation { target: "tilt", source: .Onset }
+        layer.modulation = .Some(freemix.types.LayerModulation { routes: [other.clone(), move m],
+            audio: .Some(freemix.types.AnalysisSettings { tap: .Aux { bus: 7 }, trim: 15_999_999, follow: true }) })
+        let v = motion_values(layer.modulation, 1)
+        assert v.len() == designer_slots(.Motion).len()
+        assert designer_changes(.Motion, v, layer, 1920, 1080) == .Ok([])
+        v[6] = "0,0001"
+        assert motion_change(layer.modulation, v) is .Ok(.Some(settings)) && settings.routes[0] == other && settings.routes[1].offset == 1
+        v[4] = "on"
+        assert motion_change(layer.modulation, v) is .Ok(.Some(settings)) && settings.routes == [other.clone()].to_vec()
+    }
+}
+
+test "scene modulation: Studio applies, mutes and deletes a route preserving the layer value" {
+    let data = dz_data([dz_layer(1)], 3)?
+    let s = dz_open(data)?
+    let _ = s.canvas.select([1])
+    dz_type(mut s, .Motion, 2, "level")
+    dz_type(mut s, .Motion, 5, "-25")
+    dz_type(mut s, .Motion, 16, "4")
+    assert dz_why(s, data, DS_APPLY).is_empty()
+    designer_press(mut s, data, DS_APPLY, 1)
+    assert dz_drain(mut s, mut data)?.len() == 1
+    let after = dz_layers(data)[0]
+    assert s.drafts.is_empty() && after.opacity == dz_layer(1).opacity
+    assert after.modulation is .Some(p) && p.routes[0].amount == -250_000 && p.strip() is .Some(i) && i.value == 4
+    dz_type(mut s, .Motion, 3, "off")
+    dz_type(mut s, .Motion, 0, "1")
+    assert designer_shown(s, .Motion)[0] == "0"
+    designer_press(mut s, data, DS_APPLY, 2)
+    assert dz_drain(mut s, mut data)?.len() == 1
+    assert dz_layers(data)[0].modulation is .Some(muted) && muted.signal().is_none()
+    dz_type(mut s, .Motion, 4, "on")
+    designer_press(mut s, data, DS_APPLY, 3)
+    assert dz_drain(mut s, mut data)?.len() == 1
+    assert dz_layers(data) == [dz_layer(1)].to_vec() && s.drafts.is_empty()
+}
+
+test "layer modulation: Studio offers controls on this layer, applies a named effect and prevents a dangling route" {
+    let l = dz_layer(1)
+    l.effects = [freemix.protocol.WireLayerEffect { name: "blur", parameters: [4] }]
+    let data = dz_data([l.clone()], 3)?
+    let s = dz_open(data)?
+    let _ = s.canvas.select([1])
+    let items = motion_targets(s)
+    assert (items.any { p => p.0 == "effect.0.blur.0" && p.1 == "Blur 1" })
+    assert (items.any { p => p.0 == "grade_exposure" && p.1 == "Grade exposure" })
+    assert !(items.any { p => p.0 == "mask_x" || p.0 == "matte.0.x" || p.0 == "key_despill" })
+    assert guide_label("Blur 1", .Es) == "Desenfoque 1" && guide_label("Grade exposure", .Es) == "Exposición"
+    dz_type(mut s, .Motion, 1, "effect.1.blur.0")
+    dz_type(mut s, .Motion, 2, "level")
+    assert dz_why(s, data, DS_APPLY) == MOTION_TARGET_GONE
+    dz_type(mut s, .Motion, 1, "effect.0.blur.0")
+    assert dz_why(s, data, DS_APPLY).is_empty()
+    designer_press(mut s, data, DS_APPLY, 1)
+    assert dz_drain(mut s, mut data)?.len() == 1
+    let after = dz_layers(data)[0]
+    assert after.effects == l.effects && after.modulation is .Some(p) && p.routes[0].target == "effect.0.blur.0"
+    assert !motion_targets_survive(after, [.Effects { effects: [] }])
+    assert motion_targets_survive(after, [.Modulation { settings: .None }, .Effects { effects: [] }])
+}
+
+test "scene modulation: a draft never moves onto another route when another operator changed the list" {
+    let l = dz_layer(1)
+    let first = freemix.types.Modulation { target: "x", source: .Level }
+    let second = freemix.types.Modulation { target: "opacity", source: .Onset }
+    l.modulation = .Some(freemix.types.LayerModulation { routes: [first.clone(), second.clone()] })
+    let data = dz_data([l.clone()], 4)?
+    let s = dz_open(data)?
+    let _ = s.canvas.select([1])
+    dz_type(mut s, .Motion, 0, "1")
+    assert s.drafts.is_empty() && designer_shown(s, .Motion)[1] == "opacity"
+    dz_type(mut s, .Motion, 5, "-10")
+    l.modulation = .Some(freemix.types.LayerModulation { routes: [second.clone(), first.clone()] })
+    data = dz_data([l.clone()], 5)?
+    designer_sync(mut s, data, 1)
+    assert dz_why(s, data, DS_APPLY) == MOTION_STALE
+    designer_press(mut s, data, DS_KEEP, 1)
+    assert dz_why(s, data, DS_APPLY) == MOTION_STALE
+    designer_press(mut s, data, DS_RELOAD, 1)
+    assert s.drafts.is_empty() && designer_shown(s, .Motion)[1] == "x"
+}
+
+test "scene modulation: Studio keeps project buses distinct from numbered inputs and aux" {
+    let data = dz_data([dz_layer(1)], 3)?
+    data.view.audio_buses = [freemix.studio_admin.OutputChoice { id: 4, name: "Stage" }]
+    let s = dz_open(data)?
+    let _ = s.canvas.select([1])
+    for entry in [(DesignerSection.Motion, 16u64), (.Visual, 8)] {
+        let items = designer_choices(s, data, entry.0, entry.1)
+        assert items.any { i => i.0 == "bus4" && i.1.contains("Stage") }
+        assert items.any { i => i.0 == "aux4" }
+    }
+    assert motion_tap("bus4") == .Ok(.Bus { bus: 4 })
+    assert motion_tap("4") == .Ok(.Strip { input: 4 })
+    assert motion_tap_name(.Bus { bus: 4 }) == "bus4" && motion_tap("bus0").is_err()
+}

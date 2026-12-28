@@ -213,6 +213,21 @@ test "catalogs: with a file in use, no page of Studio shows a text that the file
     }
 }
 
+test "catalogs: VoiceOver rows speak one language and keep the exact operator name" {
+    let name = "Outputs / Salidas"
+    let action = freemix.ui.guide_text("Open", "Abrir")
+    provide { StudioWords.Loaded(studio_speech(GuideFiles {}, .En)) } {
+        assert spoken_row(action, name, "", false, .En) == "Open Outputs / Salidas"
+        StudioWords.built_in("es")
+        assert spoken_row(action, name, "sin guardar", true, .Es) == "Abrir Outputs / Salidas, sin guardar, elegido"
+        assert spoken_row(freemix.ui.guide_text("Mute", "Silenciar"), "Outputs", "", false, .Es) == "Silenciar Outputs"
+        assert StudioWords.say("Frame 75   ·   30000/1001 fps") == "Fotograma 75   ·   30000/1001 fotogr./s"
+        assert StudioWords.say("Events") == "Eventos"
+        assert StudioWords.say("Keep") == "Conservar" && guide_label("Keep", .Es) == "El mío"
+        assert StudioWords.say("Still capture") == "Captura de imagen" && StudioWords.say("Capture PNG") == "Capturar PNG"
+    }
+}
+
 test "catalogs: Studio writes its numbers as the language does, and leaves what people typed" {
     provide { StudioWords.Loaded(freemix.catalog.catalog_numbers("es")) } {
         assert StudioWords.say("Gain -6.5 dB, 50%, 01:02:03, 1.2.3") == "Gain -6,5 dB, 50\u{A0}%, 01:02:03, 1.2.3"
@@ -243,5 +258,14 @@ test "catalogs: menus written in English only are in Spanish when Studio is" {
         assert StudioWords.say("Outputs") == "Salidas"
         StudioWords.built_in("en")
         assert StudioWords.say("Outputs") == "Outputs"
+    }
+}
+
+test "catalogs: fixed choices keep the stored token when the caption changes languages" {
+    for (id, en, es) in [("none", "Choose signal", "Elegir señal"), ("none", "No key", "Sin clave"),
+        ("follow", "Follow video", "Seguir vídeo"), ("selected", "Selected input", "Entrada elegida"),
+        ("none", "No color", "Sin color"), ("aux1", "Aux A", "Aux A")] {
+        let row = fixed_choice(id.clone(), en.clone())
+        assert row.0 == id && guide_label(row.1, .En) == en && guide_label(row.1, .Es) == es
     }
 }

@@ -1,0 +1,31 @@
+/// A named Metal texture on an explicitly granted macOS device bridge.
+/// Syphon is supplied by the operator in the application's Frameworks directory.
+Package {
+    name: "freemix-adapter-syphon"
+    src: "."
+    entry: "freemix_adapter_syphon.main"
+    deps: [
+        Dep { name: "freemix.io" }
+        Dep { name: "freemix.types" }
+        Dep { name: "freemix.video" }
+        Dep { name: "freemix.adapter", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "pthread_main_np", "dlopen", "dlsym", "memcpy", "objc_getClass", "sel_registerName",
+            "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_release", "CFRunLoopRunInMode",
+            "MTLCreateSystemDefaultDevice", "NSString", "alloc", "initWithBytes:length:encoding:",
+            "getCString:maxLength:encoding:", "lengthOfBytesUsingEncoding:", "isKindOfClass:",
+            "instancesRespondToSelector:", "NSBundle", "mainBundle", "privateFrameworksPath", "count", "objectAtIndex:",
+            "objectForKey:", "sharedDirectory", "servers", "serversMatchingName:appName:",
+            "initWithServerDescription:device:options:newFrameHandler:", "isValid", "hasNewFrame", "newFrameImage",
+            "initWithName:device:options:", "serverDescription", "hasClients",
+            "publishFrameTexture:onCommandBuffer:imageRegion:flipped:", "stop", "MTLTextureDescriptor",
+            "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", "setStorageMode:",
+            "newTextureWithDescriptor:", "width", "height", "pixelFormat", "storageMode",
+            "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
+            "newCommandQueue", "commandBuffer", "commit", "status",
+        ]
+        macos: Link { frameworks: ["Metal", "CoreFoundation", "Foundation"] }
+    }
+}

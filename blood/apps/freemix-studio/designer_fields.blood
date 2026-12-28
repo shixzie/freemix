@@ -5,9 +5,9 @@ namespace freemix_studio_main
 // edits between them. No refusal repeats what was typed.
 
 @derive(Copy, Eq, Show)
-priv enum DesignerSection { Position, Look, Crop, Key, Matte, Effects, Add, Snap }
+priv enum DesignerSection { Position, Look, Crop, Key, Matte, Effects, Add, Snap, Motion, Visual }
 
-priv const DESIGNER_SECTIONS: [DesignerSection; 8] = [.Position, .Look, .Crop, .Key, .Matte, .Effects, .Add, .Snap]
+priv const DESIGNER_SECTIONS: [DesignerSection; 10] = [.Position, .Look, .Crop, .Key, .Matte, .Effects, .Visual, .Motion, .Add, .Snap]
 
 @derive(Copy, Eq, Show)
 priv enum DesignerKind { Text, Check, Pick }
@@ -47,12 +47,14 @@ priv fn designer_slots(section: DesignerSection) -> Vec<DesignerSlot> {
             designer_slot("Wrap width", "0 to 8 pixels. Needs light wrap. / De 0 a 8.")].to_vec(),
         // Its points come and go, so it has controls and drafts of its own.
         .Matte => [],
+        .Visual => visual_slots(),
+        .Motion => motion_slots(),
         .Effects => {
             let out: Vec<DesignerSlot> = []
             for i in 1..=freemix.protocol.MAX_SCENE_LAYER_EFFECTS {
                 out.push(designer_slot("Effect ${i}", "Effects run in this order. / Se aplican en este orden.", .Pick))
-                out.push(designer_slot("Effect ${i} first value", "First value. / Primer valor."))
-                out.push(designer_slot("Effect ${i} second value", "Second value, for Levels, Brightness and Flip. / Segundo valor."))
+                out.push(designer_slot("Effect ${i} first value", "Black level, brightness or amount. The menu shows the range. / Nivel de negro, brillo o intensidad. El menú indica el intervalo."))
+                out.push(designer_slot("Effect ${i} second value", "White level above black, or contrast. / Nivel de blanco mayor que el negro o contraste."))
             }
             out
         }
@@ -68,7 +70,7 @@ priv fn designer_slots(section: DesignerSection) -> Vec<DesignerSlot> {
 
 priv fn designer_section_title(section: DesignerSection) -> str {
     match section {
-        .Position => "Position", .Look => "Appearance", .Crop => "Crop and Mask", .Key => "Key", .Matte => "Garbage Matte", .Effects => "Effects", .Add => "Add Layer",
+        .Position => "Position", .Look => "Appearance", .Crop => "Crop and Mask", .Key => "Key", .Matte => "Garbage Matte", .Effects => "Effects", .Motion => "Modulation", .Visual => "Visual plug-in", .Add => "Add Layer",
         .Snap => "Snapping",
     }
 }
@@ -182,22 +184,67 @@ priv fn designer_canvas_scene(layout: freemix.protocol.SceneLayout, layers: [fre
             },
         })
     }
-    freemix.desktop.CanvasScene { scene: layout.scene.value, revision, width: layout.width, height: layout.height, layers: move out }
+    let (width, height) = designer_size(layout)
+    freemix.desktop.CanvasScene { scene: layout.scene.value, revision, width, height, layers: move out,
+        source_size: if layout.reference.is_some() { .Some((layout.width, layout.height)) } else { .None } }
 }
 
 priv fn designer_effect_label(name: str) -> str {
     match name {
-        "levels" => "Levels", "brightness_contrast" => "Brightness/Contrast", "saturation" => "Saturation", "sharpen" => "Sharpen",
+        "levels" => "Levels", "brightness_contrast" => "Bright/Contrast", "saturation" => "Saturation", "sharpen" => "Sharpen",
         "flip" => "Flip", "deinterlace" => "Deinterlace", "blur" => "Blur", _ => "No effect",
     }
 }
 
-// Value count, minimum, maximum and the values a new effect starts with.
-priv fn designer_effect_shape(name: str) -> (u64, i64, i64, str, str) {
-    match name {
-        "levels" => (2, 0, 255, "0", "255"), "brightness_contrast" => (2, -100, 100, "0", "0"), "saturation" => (1, -100, 100, "0", ""),
-        "sharpen" => (1, 0, 1000, "0", ""), "flip" => (2, 0, 1, "0", "0"), "deinterlace" => (1, 0, 3, "0", ""),
-        "blur" => (1, 0, 16, "0", ""), _ => (0, 0, 0, "", ""),
+priv fn designer_effect_choices() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [fixed_choice("", "No effect")]
+    for name in freemix.model.layer_effect_kinds() {
+        let title = designer_effect_label(name)
+        if effect_modes(name).is_empty() && freemix.model.layer_effect_parameter_range(name, 0) is .Some((low, high)) {
+            title = if low == -high { "${title}  ±${high}" } else { "${title}  ${low}–${high}" }
+        }
+        out.push((name.clone(), title))
+    }
+    out
+}
+
+priv fn effect_modes(kind: str) -> Vec<freemix.ui.GuideText> {
+    match kind {
+        "flip" => [freemix.ui.guide_text("No flip", "Sin volteo"), freemix.ui.guide_text("Horizontal", "Horizontal"),
+            freemix.ui.guide_text("Vertical", "Vertical"), freemix.ui.guide_text("Both axes", "Ambos ejes")].to_vec(),
+        "deinterlace" => [freemix.ui.guide_text("Blend fields", "Mezclar campos"), freemix.ui.guide_text("Top field", "Campo superior"),
+            freemix.ui.guide_text("Bottom field", "Campo inferior"), freemix.ui.guide_text("Motion adaptive", "Adaptativo")].to_vec(),
+        _ => [],
+    }
+}
+
+/// Convert the inspector's numeric fields to one choice, without depending
+/// on the displayed language. A flip's first bit is horizontal.
+priv fn effect_mode(values: [str], at: u64) -> Option<i64> {
+    match values[at] {
+        "flip" => {
+            let x = designer_parse(values[at + 1], 0)?
+            let y = designer_parse(values[at + 2], 0)?
+            if x < 0 || x > 1 || y < 0 || y > 1 { return .None }
+            .Some(x + 2 * y)
+        }
+        "deinterlace" => {
+            let n = designer_parse(values[at + 1], 0)?
+            if n < 0 || n > 3 { .None } else { .Some(n) }
+        }
+        _ => .None,
+    }
+}
+
+priv fn select_effect_mode(mut values: Vec<str>, at: u64, choice: i64) {
+    if choice < 0 || choice > 3 { return }
+    match values[at] {
+        "flip" => {
+            values[at + 1] = "${choice % 2}"
+            values[at + 2] = "${choice / 2}"
+        }
+        "deinterlace" => { values[at + 1] = "${choice}" }
+        _ => {}
     }
 }
 
@@ -247,6 +294,21 @@ priv fn designer_key_values(key: Option<freemix.protocol.WireLayerKey>) -> Vec<s
         "${r.clip_black}", "${r.clip_white}", "${r.choke}", "${r.edge_softness}", despill, "${strength}", "${r.light_wrap}", "${r.light_wrap_width}"].to_vec()
 }
 
+/// Both layer and virtual input inspectors show the ordered stack, including
+/// repeated effects, followed by empty slots.
+priv fn designer_effect_values(effects: [freemix.protocol.WireLayerEffect]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..freemix.protocol.MAX_SCENE_LAYER_EFFECTS {
+        if i < effects.len() {
+            let e = effects[i]
+            out.push(e.name.clone())
+            out.push(if e.parameters.len() > 0 { "${e.parameters[0]}" } else { "" })
+            out.push(if e.parameters.len() > 1 { "${e.parameters[1]}" } else { "" })
+        } else { for _ in 0..3 { out.push("") } }
+    }
+    out
+}
+
 /// What a section shows for a layer as the server holds it.
 priv fn designer_values(section: DesignerSection, l: freemix.protocol.WireSceneLayer, width: u32, height: u32) -> Vec<str> {
     match section {
@@ -264,18 +326,9 @@ priv fn designer_values(section: DesignerSection, l: freemix.protocol.WireSceneL
                 designer_flag(l.mask.is_some()), "${m.x}", "${m.y}", "${m.width}", "${m.height}", designer_flag(m.invert)].to_vec()
         }
         .Key => designer_key_values(l.key),
-        .Effects => {
-            let out: Vec<str> = []
-            for i in 0..freemix.protocol.MAX_SCENE_LAYER_EFFECTS {
-                if i < l.effects.len() {
-                    let e = l.effects[i]
-                    out.push(e.name.clone())
-                    out.push(if e.parameters.len() > 0 { "${e.parameters[0]}" } else { "" })
-                    out.push(if e.parameters.len() > 1 { "${e.parameters[1]}" } else { "" })
-                } else { for _ in 0..3 { out.push("") } }
-            }
-            out
-        }
+        .Effects => designer_effect_values(l.effects),
+        .Visual => visual_values(l.modulation, 0),
+        .Motion => motion_values(l.modulation, 0),
         _ => [],
     }
 }
@@ -411,18 +464,21 @@ priv fn designer_key(values: [str]) -> Result<Option<freemix.protocol.WireLayerK
 }
 
 priv fn designer_effects(values: [str]) -> Result<Vec<freemix.protocol.WireLayerEffect>, str> {
+    if values.len() != freemix.protocol.MAX_SCENE_LAYER_EFFECTS * 3 { return .Err("Reload these effects. / Recarga los efectos.") }
     let out: Vec<freemix.protocol.WireLayerEffect> = []
     for i in 0..freemix.protocol.MAX_SCENE_LAYER_EFFECTS {
         let name = values[i * 3].clone()
         if name.is_empty() { continue }
-        let (count, low, high, _, _) = designer_effect_shape(name)
-        let parameters: Vec<i32> = []
+        let .Some(count) = freemix.model.layer_effect_parameter_count(name) else { return .Err("Choose a known effect. / Elige un efecto conocido.") }
+        if count > 2 { return .Err("Update Studio to edit this effect.") }
+        let effect = freemix.model.LayerEffect { name: name.clone() }
         for k in 0..count {
-            parameters.push(designer_whole(values[i * 3 + 1 + k], low, high,
+            let .Some((low, high)) = freemix.model.layer_effect_parameter_range(name, k) else { return .Err("Update Studio to edit this effect.") }
+            effect.parameters.push(designer_whole(values[i * 3 + 1 + k], low.to_i64(), high.to_i64(),
                 "${designer_effect_label(name)} takes whole numbers from ${low} to ${high}.")?.to_i32())
         }
-        if name == "levels" && parameters[0] >= parameters[1] { return .Err("Levels: black must be below white.") }
-        out.push(freemix.protocol.WireLayerEffect { name, parameters: move parameters })
+        if (try effect.validate()).is_err() { return .Err("Levels: black must be below white.") }
+        out.push(freemix.protocol.WireLayerEffect { name, parameters: effect.parameters.clone() })
     }
     .Ok(out)
 }
@@ -452,6 +508,10 @@ priv fn designer_changes(section: DesignerSection, values: [str], l: freemix.pro
             let key = designer_key(values)?
             if key != l.key { out.push(.Key { key }) }
         }
+        .Visual | .Motion => {
+            let settings = routed_change(section, l.modulation, values)?
+            if settings != l.modulation { out.push(.Modulation { settings: move settings }) }
+        }
         .Effects => {
             let effects = designer_effects(values)?
             if effects != l.effects { out.push(.Effects { effects: move effects }) }
@@ -474,7 +534,9 @@ priv fn designer_used(section: DesignerSection, values: [str], at: u64) -> bool 
             if at <= 9 { return kind != "chroma" }
             at != 16 || values[15] != "off"
         }
-        .Effects => at % 3 == 0 || at % 3 <= designer_effect_shape(values[at - at % 3]).0,
+        .Effects => at % 3 == 0 || at % 3 <= (freemix.model.layer_effect_parameter_count(values[at - at % 3]) ?? 0),
+        .Motion => motion_used(values, at),
+        .Visual => visual_used(values, at),
         .Snap => at == 0 || values[0] == "on",
         _ => true,
     }

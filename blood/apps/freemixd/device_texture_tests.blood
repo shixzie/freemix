@@ -1,0 +1,110 @@
+namespace freemixd_main
+
+test "texture sharing: only a negotiated named lane reports its transport and preserves embedded alpha" {
+    let rate = freemix.types.FPS_50
+    let caps = rig_ports(rate)
+    caps[0].key = "pipewire/Private.Desk"
+    caps[0].adapter = freemix.io.TextureBridge.Pipewire.adapter()
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(move caps) } {
+        let b = rig_open(["16x8@50:rgba:alpha=straight", "16x8@50:rgba:alpha=straight"], .None, rate)?
+        b.lanes[0].texture = .Some(.Pipewire)
+        b.lanes[0].key = "pipewire/Private.Desk"
+        b.lanes[0].remote = .Some("/session/pipewire-1")
+        assert !std.json.encode(rig_status(b, 0)).contains("transport")
+        pump_device_bridge(mut b, 0)
+        let report = rig_status(b, 0)
+        assert report.state == "running" && report.transport == .Some("pipewire_shm")
+        let text = std.json.encode(report)
+        assert text.contains("\"transport\":\"pipewire_shm\"")
+        assert !text.contains("Private") && !text.contains("session") && !text.contains("adapter")
+        assert !std.json.encode(rig_status(b, 1)).contains("transport")
+        assert BridgeRig.spec(1).env == .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "PIPEWIRE_REMOTE=/session/pipewire-1"].to_vec())
+        assert BridgeRig.spec(2).env == .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"].to_vec())
+        let fill = rig_picture(rate, 71, 1)
+        assert offer_device_output(mut b, 2, 1, fill, .None, [], 0) == .Refused
+        assert offer_device_output(mut b, 1, 1, fill, .None, [0.1f32], 0) == .Queued
+        assert b.lanes[0].carry.is_empty() && b.lanes[0].silent == 0
+        assert offer_device_output(mut b, 1, 1, fill, .None, [], 0) == .Refused
+        pump_device_bridge(mut b, 1)
+        BridgeRig.tick(1)
+        let shown = BridgeRig.shown(1)
+        assert shown.len() == 1 && shown[0].picture == fill.data && shown[0].sound.is_empty()
+        BridgeRig.exit(1)
+        pump_device_bridge(mut b, 2)
+        assert rig_status(b, 0).transport.is_none() && rig_status(b, 1).state == "running"
+    }
+}
+
+test "texture sharing: the named lane does not silently fall back to an unrelated adapter" {
+    let rate = freemix.types.FPS_50
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(rig_ports(rate)) } {
+        let b = rig_open(["16x8@50:rgba"], .None, rate)?
+        b.lanes[0].texture = .Some(.Pipewire)
+        pump_device_bridge(mut b, 0)
+        let state = rig_status(b, 0)
+        assert state.state != "running" && state.transport.is_none() && state.fault.is_some()
+    }
+}
+
+test "texture sharing: an RGBA grant may carry a routed picture directly while ordinary cards still require key and fill" {
+    let p = iso_project()?
+    let show = freemix.engine.from_project(p)?
+    let g = port_args([("--device-output", "1=sim/pipewire/Desk,320x180@30:rgba:alpha=straight,program")])?
+    let (desk, plain) = plan_device_ports(g, show, p, iso_config(p))?
+    assert desk.outputs.len() == 1 && desk.outputs[0].source == .Program
+    assert plain.grants[0].key() == "pipewire/Desk" && plain.grants[0].settings == "320x180@30:rgba:alpha=straight"
+    let syphon = port_args([("--device-output", "1=sim/syphon/Desk,320x180@30:rgba:alpha=straight,program")])?
+    let (metal, _) = plan_device_ports(syphon, show, p, iso_config(p))?
+    assert metal.outputs.len() == 1 && metal.outputs[0].source == .Program
+    for wrong in ["1=sim/syphon/Desk,320x180@30:rgba:alpha=premultiplied,program", "1=sim/board/Desk,320x180@30:rgba:alpha=straight,program",
+        "1=sim/pipewire/Desk,320x180@30:rgba:alpha=premultiplied,program"] {
+        let other = port_args([("--device-output", wrong.clone())])?
+        assert (try plan_device_ports(other, show, p, iso_config(p))).is_err()
+    }
+}
+
+test "texture sharing: the Syphon transport follows peer signal and receives no PipeWire environment" {
+    let rate = freemix.types.FPS_50
+    let caps = rig_ports(rate)
+    caps[0].key = "syphon/LocalName"
+    caps[0].adapter = freemix.io.TextureBridge.Syphon.adapter()
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(move caps) } {
+        let b = rig_open(["16x8@50:rgba:alpha=straight", "16x8@50:rgba"], .None, rate)?
+        b.lanes[0].texture = .Some(.Syphon)
+        b.lanes[0].key = "syphon/LocalName"
+        b.lanes[0].remote = .Some("/unrelated/socket")
+        pump_device_bridge(mut b, 0)
+        assert BridgeRig.spec(1).env == .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"].to_vec())
+        assert rig_status(b, 0).state == "running" && rig_status(b, 0).transport.is_none()
+        let fill = rig_picture(rate, 71, 1)
+        assert offer_device_output(mut b, 1, 1, fill, .None, [], 0) == .Queued
+        pump_device_bridge(mut b, 1)
+        BridgeRig.tick(1)
+        pump_device_bridge(mut b, 2)
+        let text = std.json.encode(rig_status(b, 0))
+        assert text.contains("\"transport\":\"syphon_metal\"") && !text.contains("LocalName") && !text.contains("socket")
+        assert BridgeRig.shown(1)[0].picture == fill.data
+        BridgeRig.signal(1, false)
+        BridgeRig.tick(1)
+        pump_device_bridge(mut b, 3)
+        assert rig_status(b, 0).transport.is_none() && rig_status(b, 1).state == "running"
+        BridgeRig.exit(1)
+        pump_device_bridge(mut b, 4)
+        assert rig_status(b, 0).transport.is_none() && rig_status(b, 1).state == "running"
+    }
+}
+
+test "texture sharing: a PipeWire adapter cannot answer for a Syphon name" {
+    let rate = freemix.types.FPS_50
+    let caps = rig_ports(rate)
+    caps[0].key = "syphon/LocalName"
+    caps[0].adapter = freemix.io.TextureBridge.Pipewire.adapter()
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(move caps) } {
+        let b = rig_open(["16x8@50:rgba"], .None, rate)?
+        b.lanes[0].texture = .Some(.Syphon)
+        b.lanes[0].key = "syphon/LocalName"
+        pump_device_bridge(mut b, 0)
+        let s = rig_status(b, 0)
+        assert s.state != "running" && s.transport.is_none() && s.fault.is_some()
+    }
+}

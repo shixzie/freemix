@@ -90,41 +90,13 @@ pub fn preview_value(show: freemix.engine.ShowState) -> u64 {
 /// Main Program starts on Input 1 and Preview on Input 3, so the canonical
 /// `preview 2` -> `cut` (Program 2) -> `preview 3` -> `fade 4` sequence has
 /// explicit distinct targets.
-pub fn default_project(name: str) -> freemix.model.Project fails { CliFailure } {
-    let project = try {
-        freemix.model.Project.new(freemix.types.ProjectId { value: 1u64 }, name.clone())?
-    } catch {
+pub fn default_project(name: str, video: Option<freemix.types.VideoMode> = .None) -> freemix.model.Project fails { CliFailure } {
+    let project = freemix.model.Project.starter(name, video) catch {
         e => fail CliFailure.domain("default project is invalid: ${std.text.show(e)}")
     }
-    let i: u64 = 1u64
-    while i <= 4u64 {
-        let input = freemix.model.Input {
-            id: freemix.types.InputId { value: i }
-            name: "Input ${i}"
-            kind: freemix.model.InputKind.Simulated {
-                video: freemix.model.SimulatedVideo.Bars
-                audio: freemix.model.SimulatedAudio.Silence
-                video_format: freemix.model.SimulatedVideoFormat {}
-            }
-            required_capabilities: []
-        }
-        try {
-            project.add_input(input)?
-        } catch {
-            e => fail CliFailure.domain("default project is invalid: ${std.text.show(e)}")
-        }
-        i += 1u64
-    }
-    project.main_mix = Option.Some(freemix.model.MainMix {
-        desired_program: freemix.types.InputId { value: DEFAULT_PROGRAM_INPUT }
-        desired_preview: freemix.types.InputId { value: DEFAULT_PREVIEW_INPUT }
-    })
-    project.add_starter_outputs()
     let report = freemix.model.validate_project(project)
-    if !report.is_valid() {
-        fail CliFailure.domain("default project is invalid: ${report.errors.len()} issue(s)")
-    }
-    project
+    if !report.is_valid() { fail CliFailure.domain("default project is invalid: ${report.errors.len()} issue(s)") }
+    move project
 }
 
 pub fn save_session_manifest(path: str, project: freemix.model.Project) needs { std.sys.Fs } fails { CliFailure } {
@@ -299,6 +271,8 @@ pub fn apply_engine_command(
                             next.production_clock_zones = freemix.engine.saved_production_clock_zones(staged_show)
                             next.production_clock_runs = freemix.engine.saved_production_clock_runs(staged_show)
                             next.house_timecode = staged_show.house.setup.clone()
+                            next.tempo = freemix.engine.saved_tempo(staged_show)
+                            next.clip_grid = freemix.engine.saved_clip_grid(staged_show)
                             move next
                         }
                         .SetPlaylist { .. } | .SetPlaylistTimes { .. } | .PlaylistControl { .. } => {

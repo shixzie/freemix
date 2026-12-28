@@ -257,7 +257,7 @@ priv fn production_bind(payload: freemix.protocol.CommandPayload) -> Option<u64>
         .ProductionClock { operation } => match operation {
             .Operate { fingerprint, .. } | .Replace { fingerprint, .. } | .Remove { fingerprint, .. } => .Some(fingerprint.to_u64()),
             .Create { definition } => .Some(definition.clock),
-            .RefreshZones { .. } | .Timecode { .. } => .None,
+            .RefreshZones { .. } | .Timecode { .. } | .Tempo { .. } | .Beat { .. } | .Grid { .. } | .PlayGrid { .. } => .None,
         },
         .MicAutomix { operation } => .Some(operation.fingerprint.to_u64()),
         _ => .None,
@@ -269,8 +269,8 @@ priv fn production_set_script(script: u64, name: str, source: str) -> freemix.pr
 }
 
 /// Rebuilds the clock command of the earlier attempt without reading anything.
-priv fn production_repeat_clock(action: freemix.routing.ClockDeskAction, bind: u64) -> freemix.protocol.ClockDeskCommand fails { CliFailure } {
-    match action {
+priv fn production_repeat_clock(request: freemix.routing.ClockDeskAction, bind: u64) -> freemix.protocol.ClockDeskCommand fails { CliFailure } {
+    match request {
         .Operate { clock, operation } => .Operate { clock, fingerprint: bind.to_u32(), operation },
         .Remove { clock } => .Remove { clock, fingerprint: bind.to_u32() },
         .Define { clock: .Some(clock), name, kind, format } => .Replace {
@@ -281,6 +281,10 @@ priv fn production_repeat_clock(action: freemix.routing.ClockDeskAction, bind: u
         },
         .RefreshZones { zones } => .RefreshZones { zones: zones.clone() },
         .Timecode { source } => .Timecode { source: source.clone() },
+        .Tempo { setup } => .Tempo { setup },
+        .Beat { action } => .Beat { action },
+        .Grid { edit } => .Grid { edit },
+        .PlayGrid { action } => .PlayGrid { action },
         .List | .Zones => fail CliFailure.domain("not a change"),
     }
 }
@@ -340,6 +344,9 @@ pub struct ProductionClocks {
     /// Zones whose rules changed since the show saved them.
     @std.Json(omit_empty: true) pub zone_changes: Vec<freemix.protocol.ClockZoneChange> = []
     @std.Json(omit_empty: true) pub timecode: Option<freemix.protocol.ClockDeskTimecodeStatus> = .None
+    @std.Json(omit_empty: true) pub tempo: Option<freemix.types.TempoStatus> = .None
+    @std.Json(omit_empty: true) pub launches: Option<freemix.types.BeatLaunches> = .None
+    @std.Json(omit_empty: true) pub clip_grid: Option<freemix.types.ClipStatus> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -392,6 +399,11 @@ priv fn production_remote_help() -> str {
     out.push("  R ${freemix.routing.SCRIPT_BOARD_USAGE}\n")
     out.push("  R ${freemix.routing.FEED_BOARD_USAGE}\n")
     out.push("  R ${freemix.routing.PRODUCTION_CLOCK_USAGE}\n  ${freemix.routing.PRODUCTION_CLOCK_OPTION_USAGE}\n  R ${freemix.routing.CLOCK_TIMECODE_USAGE}\n")
+    out.push("  R ${freemix.routing.TEMPO_USAGE}\n  R ${freemix.routing.BEAT_USAGE}\n")
+    out.push("  R ${freemix.routing.ARM_BEAT_USAGE}\n")
+    out.push("  R ${freemix.routing.CLIP_GRID_USAGE}\n  R ${freemix.routing.CLIP_MIX_USAGE}\n  R ${freemix.routing.CLIP_PLAY_USAGE}\n")
+    out.push("  Choose 20 to 300 BPM, up to three decimals. The default meter is 4 beats per bar and 4 bars per phrase.\n")
+    out.push("  MIDI in follows the device granted with --tempo-midi. MIDI out sends transport and 24 pulses per beat.\n")
     out.push("  clock timecode: input=ID follows the LTC in that input's sound; out= sends the show's timecode as sound on one side of an aux bus.\n")
     out.push("  midi=in follows MIDI timecode from the device of the daemon's --timecode-midi, midi=out sends the show's there, midi=both does both.\n")
     out.push("  zone= is whose time the labels show (else UTC). rate= is found out without it. hold= bridges a dropout (else 2000 ms). for= says what follows (else all).\n")

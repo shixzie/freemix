@@ -118,7 +118,8 @@ priv fn wall_command(core: freemix.control.ControlCore, op: freemix.protocol.Mul
     }
 }
 
-/// A click has one answer, so it may hold the show a short while for the disk. Asked again it gets the true one.
+/// A click shares the frame's journal budget. On a slow disk its reply says
+/// the click is pending. A retry gets the result with the same request id.
 priv fn wall_submit(mut core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
     -> Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, StatisticsDesk } {
@@ -126,8 +127,7 @@ priv fn wall_submit(mut core: freemix.control.ControlCore, caller: freemix.ingre
     let sent = try freemix.control.control_submit_at(mut core, caller, cmd, now)
     if !(sent is .Err(.Pending)) || !core.in_flight(cmd.idempotency_key) { return sent }
     let from = freemix.persistence.ProjectPersistence.waited_ns()
-    core.land_journal(if core.may_hold() { PEER_LINGER_NS } else { 0 })
-    if core.in_flight(cmd.idempotency_key) { core.spend_hold() }
+    core.land_journal(0)
     sent = try freemix.control.control_submit_at(mut core, caller, cmd, now)
     StatisticsDesk.answered((freemix.persistence.ProjectPersistence.waited_ns() - from).to_u64(), sent is .Err(.Pending))
     sent

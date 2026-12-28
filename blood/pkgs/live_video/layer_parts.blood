@@ -62,7 +62,7 @@ priv fn covers_all(spec: freemix.compositor.LayerSpec) -> bool {
 /// draws them. None if they are no fewer than `f` has.
 priv fn drawn_pixels(spec: freemix.compositor.LayerSpec, f: freemix.types.RawVideo, part: Part)
     -> Option<(freemix.compositor.LayerSpec, freemix.types.RawVideo)> needs { Bands } {
-    if !plain_spec(spec) || f.format.pixel != .Rgba8 { return .None }
+    if part_empty(part) || !plain_spec(spec) || f.format.pixel != .Rgba8 { return .None }
     let d = f.format.dims
     let area = spec.crop ?? freemix.compositor.CropRect.new(0, 0, d.width, d.height)
     let (x, y, w, h) = (0u64, 0u64, spec.scale_width, spec.scale_height)
@@ -80,8 +80,7 @@ priv fn drawn_pixels(spec: freemix.compositor.LayerSpec, f: freemix.types.RawVid
     own.scale_width = w
     own.scale_height = h
     if w * h >= d.width * d.height { return .None }
-    let cols: Vec<u64> = Vec.with_capacity(w)
-    for i in x..x + w { cols.push((area.x + std.num.min(i * area.width / spec.scale_width, area.width - 1)) * 4) }
+    let cols = pick_columns(area, spec.scale_width, x, w)
     let rows: Vec<u64> = Vec.with_capacity(h)
     for i in y..y + h { rows.push((area.y + std.num.min(i * area.height / spec.scale_height, area.height - 1)) * d.width * 4) }
     let data = Vec.zeroed_u8(w * h * 4)
@@ -89,6 +88,14 @@ priv fn drawn_pixels(spec: freemix.compositor.LayerSpec, f: freemix.types.RawVid
     let format = f.format
     format.dims = freemix.types.VideoDimensions { width: w, height: h }
     .Some((own, freemix.types.RawVideo { data: move data, format, pts_ns: f.pts_ns, duration_ns: f.duration_ns }))
+}
+
+/// Byte or component offsets for four-channel nearest samples. A frame's
+/// columns do not change from row to row.
+priv fn pick_columns(area: freemix.compositor.CropRect, scaled: u64, first: u64, count: u64) -> Vec<u64> {
+    let cols: Vec<u64> = Vec.with_capacity(count)
+    for x in first..first + count { cols.push((area.x + std.num.min(x * area.width / scaled, area.width - 1)) * 4) }
+    move cols
 }
 
 @budget(max_heap_allocs: 0)
@@ -150,4 +157,57 @@ priv fn settle_layers(mut cache: Cache, c: Canvas, grading: freemix.model.Projec
         }
         if gains && covers_all(spec) && frames[i].format.pixel == .Rgba8 && all_opaque(frames[i].data) { covers.push(whole) }
     }
+}
+
+/// A key that needs neighbouring pixels is cut at full resolution. Keep at
+/// most one such picture, only during this draw of this scene. Its source
+/// slot then identifies immutable bytes. Each use gets its own effects.
+priv struct KeyedInput {
+    slot: u64
+    key: freemix.model.LayerKey
+    crop: Option<freemix.compositor.CropRect>
+    picture: freemix.types.RawVideo
+}
+
+/// A nearest sample and a point operation commute. Do the smaller job first.
+/// Choke and softness need the original neighbourhood, before sampling.
+/// Anything that reads another picture, position or more pixels stays whole.
+priv fn picked_input(
+    mut cache: Cache, mut kept: Option<KeyedInput>, c: Canvas, show: freemix.engine.ShowState,
+    project: freemix.model.Project, sources: [freemix.render.SourceFrame], layer: freemix.model.Layer,
+    input: freemix.types.InputId, spec: freemix.compositor.LayerSpec, depth: u64,
+) -> Option<(freemix.compositor.LayerSpec, freemix.types.RawVideo)> needs { Raster, Bands } fails { VideoError } {
+    if layer.mask.is_some() || layer.matte.is_some() || layer.key is .Some(.Fill(_)) { return .None }
+    if spec.scale_width * spec.scale_height >= c.width * c.height { return .None }
+    let part = layer_part(c, spec)
+    if part_empty(part) { return .None }
+    let .Some(slot) = untouched(c, show, sources, input)? else { return .None }
+    let crop = crop_rect(c, layer)?
+    if crop is .Some(r) && spec.scale_width * spec.scale_height >= r.width * r.height { return .None }
+    let steps = layer_effects(c, layer)?
+    if !steps.all({ e => e.in_place() }) { return .None }
+    if layer.key is .Some(key) {
+        let ref = key.refinement()
+        if ref.light_wrap != 0 { return .None }
+        if ref.choke != 0 || ref.edge_softness != 0 {
+            visit(mut cache, depth + 1)?
+            let same = kept is .Some(old) && old.slot == slot && old.key == key && old.crop == crop
+            if !same {
+                let picture = keyed_pixels(mut cache, c, show, project, sources, layer, c, crop,
+                    cropped(sources[slot].frame, crop), depth)?
+                kept = .Some(KeyedInput { slot, key, crop, picture: move picture })
+            }
+            let .Some(cut) = kept else { fail VideoError.InvalidLayer(layer.id.value) }
+            let .Some((own, f)) = drawn_pixels(spec, cut.picture, part) else { fail VideoError.InvalidLayer(layer.id.value) }
+            return .Some((own, with_effects(move f, steps)))
+        }
+    }
+    let placed = spec
+    placed.crop = crop
+    let .Some((own, f)) = drawn_pixels(placed, sources[slot].frame, part) else { return .None }
+    visit(mut cache, depth + 1)?
+    if layer.key.is_some() {
+        return .Some((own, keyed_pixels(mut cache, c, show, project, sources, layer, c, .None, move f, depth, steps)?))
+    }
+    .Some((own, with_effects(move f, steps)))
 }

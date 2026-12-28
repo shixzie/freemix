@@ -71,6 +71,16 @@ test "agent switch: the bank number selects the intended mix and the method reje
     assert (try asw_plan("inputs.rename", r#"{"input":"1","name":"\n"}"#)).is_err()
 }
 
+test "agent switch: recording mode and idle checks form one guarded media edit" {
+    let .Change(.ConfigureMedia { patch, .. }) = asw_plan("media.configure", r#"{"input":"1","liveEdge":8,"idleChecks":0}"#)? else { return assert false }
+    assert patch.growth == .Some(.Growing { live_edge_offset_frames: 8, idle_completion_refreshes: 0 })
+    assert asw_plan("media.configure", r#"{"input":"1","liveEdge":0}"#)? is .Change(.ConfigureMedia { patch: fixed, .. }) && fixed.growth == .Some(.Fixed)
+    for bad in [r#"{"input":"1","liveEdge":6}"#, r#"{"input":"1","idleChecks":5}"#, r#"{"input":"1","liveEdge":0,"idleChecks":2}"#,
+        r#"{"input":"1","liveEdge":601,"idleChecks":1}"#, r#"{"input":"1","liveEdge":2,"idleChecks":100001}"#] {
+        assert (try asw_plan("media.configure", bad)).is_err()
+    }
+}
+
 test "agent switch: local search follows launch grants and advertises all mandatory change guards" {
     let specs = asw_specs()
     let empty = AgentAccess {}

@@ -124,6 +124,32 @@ test "audio patch: the priority that freemix-desktop tells is kept, and no other
     assert log.priority == .Some("realtime_kit") && log.latency.is_none() && !log.failed
 }
 
+test "sound output: a partial sink write leaves exactly the unsent frames on the way to the device" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("player", b"fixture")?
+        let player = HelperProgram { path: "player", stamp: std.sys.Fs.lstat("player")? }
+        for channels in [2u64, 16] {
+            let o = make_output("pulse:desk", player, freemix.types.FPS_25, channels)?
+            o.sink = .Some("desk")
+            o.stage = .Playing
+            pull_output(mut o, SINK_STEP)
+            assert describe_headphones(o).in_flight_frames == SINK_STEP + SINK_PIPE
+            output_line(mut o.log, "latency 2049")
+            let frame = channels * 4
+            o.sent = (SINK_STEP - 144) * frame
+            assert describe_headphones(o).in_flight_frames == 2049 + 144
+            o.sent += frame - 1
+            assert describe_headphones(o).in_flight_frames == 2049 + 144
+            o.sent += 1
+            assert describe_headphones(o).in_flight_frames == 2049 + 143
+            o.sent = o.pending.len()
+            assert describe_headphones(o).in_flight_frames == 2049
+            o.stage = .Waiting
+            assert describe_headphones(o).in_flight_frames == 0
+        }
+    }
+}
+
 priv fn pot_block(level: f32) -> Vec<f32> { Vec.filled(1920 * 2, level) }
 
 /// A playing two-channel output to a sink at 25 pictures a second, and the time.

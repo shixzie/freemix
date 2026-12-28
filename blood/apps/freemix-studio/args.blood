@@ -329,7 +329,7 @@ priv fn check_replay_grants(grants: freemix.studio.StudioDaemonGrants) fails { S
 // Names no path: it may say more about this computer than a log should.
 priv const PREFERENCES_USAGE: str = "--preferences requires an absolute path to a file outside project folders"
 
-priv fn check_window_language(tag_option: Option<str>, dir: Option<str>, built_in: bool, supported: bool)
+priv fn check_window_language(tag_option: Option<str>, dir: Option<str>, built_in: bool, supported: bool, native: bool)
     fails { StudioUsageError } {
     if tag_option is .Some(tag) && (dir.is_none() || freemix.catalog.catalog_tag(tag).is_empty()) {
         fail StudioUsageError { message: "unknown language `${tag}`: expected en or es, such as es-MX, or a file in --locale-dir" }
@@ -338,8 +338,8 @@ priv fn check_window_language(tag_option: Option<str>, dir: Option<str>, built_i
     if dir.is_some() {
         fail StudioUsageError { message: "--locale-dir requires an Outputs page, such as --outputs or --mixes" }
     }
-    if built_in || tag_option.is_some() {
-        fail StudioUsageError { message: "--lang requires an Outputs page, such as --outputs or --mixes" }
+    if (built_in && !native) || tag_option.is_some() {
+        fail StudioUsageError { message: "--lang requires --window, --window-snapshot or an operator page such as --outputs" }
     }
 }
 
@@ -542,7 +542,7 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
     if panels > 1 || (console && (native || demo || once is .Some(_))) {
         fail StudioUsageError { message: "choose one Studio window or snapshot without other modes" }
     }
-    check_window_language(language_tag, locale_dir, language.is_some(), outputs || ptz_window || outputs_snapshot.is_some())?
+    check_window_language(language_tag, locale_dir, language.is_some(), outputs || ptz_window || outputs_snapshot.is_some(), native)?
     if preferences.is_some() && !outputs && outputs_snapshot is .None {
         fail StudioUsageError { message: "--preferences requires an Outputs page, such as --outputs or --settings" }
     }
@@ -611,9 +611,11 @@ pub fn help_text() -> str {
     out.push("                     FREEMIX_ADMIN_TOKEN, FREEMIX_OPERATOR_TOKEN or\n")
     out.push("                     FREEMIX_VIEWER_TOKEN, in that order\n")
     out.push("  --outputs          Open the macOS Outputs window\n")
-    out.push("  --lang <en|es>     Language of the Outputs window, such as es-MX. Without it,\n")
+    out.push("                     Capture a lossless Program or input PNG on Recorders & Streams.\n")
+    out.push("                     The daemon needs a stills folder. A receipt confirms queuing.\n")
+    out.push("  --lang <en|es>     Language of switcher controls and Outputs, such as es-MX. Without it,\n")
     out.push("                     FREEMIX_STUDIO_LANG, LC_ALL, LC_MESSAGES or LANG decides. The\n")
-    out.push("                     window's Help menu changes it while running\n")
+    out.push("                     Outputs window's Help menu changes it while running\n")
     out.push("  --locale-dir <DIR> Explanations in more languages, from files such as de.po\n")
     out.push("  --preferences </absolute/path>\n")
     out.push("                     Settings of this console, for the Outputs window. The file must\n")
@@ -624,8 +626,10 @@ pub fn help_text() -> str {
     out.push("  --stingers         Inspect, configure and fire eight Stinger slots on selected mixes\n")
     out.push("  --playlist         Edit the running order, schedule a start and control playout\n")
     out.push("  --inputs           Add, import, group, rename, reorder, pause, close and remove inputs\n")
+    out.push("                     Add Program or Preview feeds, or reuse an input with its own\n")
+    out.push("                     crop, position, mask and effects in the virtual input panels\n")
     out.push("  --shortcuts        Edit and fire the show's keys and OSC names\n")
-    out.push("  --designer         Move, crop, key and mask the layers of a scene\n")
+    out.push("  --designer         Move, rotate, crop, key, mask and apply effects to scene layers\n")
     out.push("  --titles           Edit title fields, preview the draft and take titles\n")
     out.push("  --mixer            Ride faders, mutes and solos and set channel processing\n")
     out.push("  --cues             Run saved cue lists\n")
@@ -646,7 +650,7 @@ pub fn help_text() -> str {
     out.push("  --scoreboard       Update the score and period on a title and run the game clock\n")
     out.push("  --settings         Import and export console settings and shortcuts\n")
     out.push("  --grades           Grade the color of inputs and scenes, compare A and B and keep\n")
-    out.push("                     a library of grades\n")
+    out.push("                     a library of grades. Wheels include lift, gamma, power and gain\n")
     out.push("  --dsp              Set up the gate, equalizer and dynamics of input strips\n")
     out.push("  --triggers         Edit the rules that fire shortcuts from media, and arm them\n")
     out.push("  --overlays         Run overlay channels, their queues, transitions and looks\n")
@@ -719,6 +723,7 @@ pub fn help_text() -> str {
     out.push("    --record-keyframe-seconds <1 or 2>,\n")
     out.push("    --record-audio-bitrate-kbps[-2] <n>, --record-wav, --record-on-start,\n")
     out.push("    --record-fallback-dir <dir>, --allow-stream <id>, --allow-capture <id>,\n")
+    out.push("    --stills-dir <existing absolute folder outside project bundles>,\n")
     out.push("    --video-encoder <mode>, --video-decoder <mode>,\n")
     out.push("    --allow-network-input <id>, --videotoolbox, --web-state-dir <dir>,\n")
     out.push("    --display-presenter or --display-presenter-if-available (physical screens),\n")
@@ -736,6 +741,9 @@ pub fn help_text() -> str {
     out.push("                     D speed, B fade to black, Shift+1-8 overlays, Shift+R record,\n")
     out.push("                     Shift+S stream (press twice), arrows page, R refresh, Esc clear,\n")
     out.push("                     Command+D paired devices\n")
+    out.push("                     Assign stores the current style and duration on one of four\n")
+    out.push("                     buttons. Save view keeps those favorites for this tab.\n")
+    out.push("                     Select a favorite, then press F to take Preview to air.\n")
     out.push("  --window-size WxH  Initial window size [default: 1180x760, minimum: 800x560]\n")
     out.push("  --window-snapshot <png>\n")
     out.push("                     Connect without opening a window, write the live operator\n")

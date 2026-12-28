@@ -195,9 +195,15 @@ test "screenkit: sound is bounded, follows the picture's proof and is refused wh
             assert first.audio is .None
             KitScript.deliver(freemix.devices.KitDelivery { pcm: Vec.filled(1920, 0.25f32) })
             kit_later(1)
-            let sound = KitFeeds.read(id, 960)?.audio ?? []
+            let playing = KitFeeds.read(id, 960)?
+            let sound = playing.audio ?? []
             assert sound.len() == 1920 && sound[0] == 0.25
+            let .Some(clock) = playing.device_sync else { assert false; return }
+            assert clock.kind == .Screen && clock.primed && clock.buffered_frames == TAP_LEAD
             assert KitFeeds.status(id)?.sound == .Live
+            KitScript.deliver(freemix.devices.KitDelivery { bad_sound: true })
+            kit_later(1)
+            assert KitFeeds.read(id, 960)?.device_sync.is_none() && KitFeeds.status(id)?.sound == .Failed
         }
         provide { KitFeeds.Live } {
             KitScript.mute()

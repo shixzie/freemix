@@ -9,12 +9,15 @@ priv const STATIONS: [Station; 6] = [.Switcher, .Editor, .Wall, .Vj, .Mapping, .
 priv const TAB_HEIGHT: f64 = 42.0
 
 priv struct ViewPreset {
+    favorites: [Favorite; 4] = DEFAULT_FAVORITES
     wall: WallPrefs = WallPrefs {}
     look: Look
     order: [u64; 8] = [0,1,2,3,4,5,6,7]
 }
 
 priv struct Workspaces {
+    favorites: [Favorite; 4] = DEFAULT_FAVORITES
+    assigning: bool = false
     writes: ViewWrites = ViewWrites {}
     wall: WallPrefs = WallPrefs {}
     utc_seconds: u64 = 0
@@ -77,17 +80,29 @@ priv fn station_default(station: Station) -> Look {
     }
 }
 
+priv fn current_view(desk: Desk) -> ViewPreset {
+    let look = desk.look
+    look.inspect = .Off
+    ViewPreset { look, order: desk.work.order, wall: desk.work.wall, favorites: desk.work.favorites }
+}
+
 priv fn workspace_action(mut desk: Desk, action: Action) -> bool {
+    if action is .Favorite(op) {
+        favorite_action(mut desk, op)
+        return true
+    }
+    // Assignment is for the next deliberate slot click only.
+    if action != .Idle { desk.work.assigning = false }
     let index = station_index(desk.work.active)
     let preset = match action {
         .Workspace(next) => {
             if desk.work.active == next { return true }
-            desk.work.drafts[index] = .Some(ViewPreset { look: desk.look, order: desk.work.order, wall: desk.work.wall })
+            desk.work.drafts[index] = .Some(current_view(desk))
             desk.work.active = next
             desk.work.drafts[station_index(next)].take() ?? ViewPreset { look: station_default(next) }
         },
         .StoreView => {
-            desk.work.saved[index] = .Some(ViewPreset { look: desk.look, order: desk.work.order, wall: desk.work.wall })
+            desk.work.saved[index] = .Some(current_view(desk))
             desk.work.writes.pending[index] = desk.work.writes.enabled
             desk.work.picked = .None
             desk.work.arranging = false
@@ -142,7 +157,10 @@ priv fn workspace_action(mut desk: Desk, action: Action) -> bool {
     desk.work.picked = .None
     desk.work.order = preset.order
     desk.work.wall = preset.wall
+    desk.work.favorites = preset.favorites
+    let inspect = desk.look.inspect
     desk.look = preset.look
+    if desk.work.active == .Color { desk.look.inspect = inspect }
     // A reference can have been cleared from another tab.
     if desk.held.is_empty() { desk.look.compare = false }
     cancel_confirmation(mut desk)
@@ -171,11 +189,11 @@ priv fn workspace_transition(mut desk: Desk, action: Action) -> bool {
     match action {
         .TransitionStyle(style) => {
             if style < STYLES.len() && desk.follow != .Some(.Mix) {
-                desk.style = style
+                choose_style(mut desk, style)
             }
         },
         .SetDuration(ms) => {
-            if (ms == 250 || ms == 500 || ms == 1000 || ms == 2000) && desk.follow != .Some(.Mix) {
+            if (ms == 250 || ms == 500 || ms == 1000 || ms == 2000) && can_set_speed(desk) {
                 desk.speed = ms
             }
         },
@@ -183,7 +201,7 @@ priv fn workspace_transition(mut desk: Desk, action: Action) -> bool {
             if desk.work.active == .Vj { work_tap(mut desk.work.tempo, desk.now) }
         },
         .UseBeat => {
-            if desk.work.active == .Vj && desk.work.tempo.beat_ms > 0 && desk.follow != .Some(.Mix) {
+            if desk.work.active == .Vj && desk.work.tempo.beat_ms > 0 && can_set_speed(desk) {
                 desk.speed = desk.work.tempo.beat_ms
             }
         },
@@ -227,7 +245,7 @@ priv fn work_view_button(work: Workspaces, i: u64, rect: Rect) -> Tile {
     let saved = work.saved[station_index(work.active)].is_some()
     let (name, action, help) = match i {
         6 => (if work.arranging { "Done" } else { "Arrange" }, Action.Arrange, if work.active == .Wall { "Select two sources to exchange their positions on the wall." } else { "Swap two tools in the bottom row. Keyboard shortcuts stay the same." }),
-        7 => ("Save view", Action.StoreView, "Save this tab’s tools and monitor layout on this console."),
+        7 => ("Save view", Action.StoreView, "Save this tab’s tools, transition favorites and monitor layout on this console."),
         8 => ("Recall", if saved { Action.RecallView } else { Action.Idle }, "Restore this tab’s saved preset."),
         _ => ("Default", Action.DefaultView, "Reset this view without erasing its saved preset."),
     }
@@ -260,7 +278,7 @@ priv fn station_editor_tool(i: u64) -> (str, Action) {
 }
 
 priv fn station_vj_tool(i: u64, beat_ms: u32) -> (str, Action) {
-    if i < STYLES.len() { return (STYLE_NAMES[i].clone(), Action.TransitionStyle(i)) }
+    if i < 6 { return (style_label(i), Action.TransitionStyle(i)) }
     if i == 6 { return ("Tap tempo", Action.TapTempo) }
     if beat_ms == 0 { return ("– BPM", Action.Idle) }
     ("${(60000 + beat_ms / 2) / beat_ms} BPM", Action.UseBeat)
@@ -270,19 +288,22 @@ priv fn station_tool(desk: Desk, i: u64, rect: Rect) -> Tile {
     let station = desk.work.active
     if station == .Switcher { return overlay_tile(desk, (i + 1).to_u8(), rect) }
     let look = desk.look
-    if station == .Mapping && desk.work.adjusting { return framing_tool(look, i, rect) }
+    if station == .Mapping && desk.work.adjusting { return framing_tool(look, i, rect, desk.spanish) }
     let (title, action) = match station {
         .Editor => station_editor_tool(i),
         .Mapping => if i < CROPS.len() { (CROP_NAMES[i].clone(), Action.Crop(i)) }
             else { (if i == 6 { "Preview" } else { "Program" }, Action.GuideBus(i == 7)) },
-        .Color => if i < SCOPE_NAMES.len() { (SCOPE_NAMES[i].clone(), Action.Scope(i)) }
+        // Keep the existing eight saved tool positions. The RGB waveform is
+        // in the inspector and the monitor's full scope cycle.
+        .Color => if i < 5 { (SCOPE_NAMES[i].clone(), Action.Scope(i)) }
             else if i == 5 { ("Sampler", Action.Sampler) }
-            else { (if i == 6 { "Preview" } else { "Program" }, Action.ScopeBus(i == 7)) },
+            else { (if i == 6 && look.inspect != .Off { "Input" } else { monitor_name(look, i == 7) }, Action.ScopeBus(i == 7)) },
         .Vj => station_vj_tool(i, desk.work.tempo.beat_ms),
         .Switcher | .Wall => return blank(),
     }
-    let selected = if station == .Vj { i == desk.style || (i == 7 && desk.speed == desk.work.tempo.beat_ms) } else { checked(look, action) }
-    let tool = studio_tile(rect, action, title, if selected { .Selected } else { .Button })
+    let selected = if station == .Vj { action == .TransitionStyle(desk.style) ||
+        (i == 7 && STYLES[desk.style] != .Cut && desk.speed == desk.work.tempo.beat_ms) } else { checked(look, action) }
+    let tool = studio_tile(rect, action, switcher_text(title, desk.spanish), if selected { .Selected } else { .Button })
     if action == .UseBeat { tool.hint = "Set the next transition to ${desk.work.tempo.beat_ms} ms without taking it." }
     if action == .TapTempo { tool.hint = "Measure 30–240 BPM using the last four intervals. Pause over two seconds to restart." }
     tool

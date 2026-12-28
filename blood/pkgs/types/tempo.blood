@@ -1,0 +1,123 @@
+namespace freemix.types
+
+pub const MIN_MILLI_BPM: i64 = 20_000
+pub const MAX_MILLI_BPM: i64 = 300_000
+
+/// Only these choices persist. A device name is a station grant.
+@derive(Copy, Eq, Show, std.Json)
+pub struct TempoSetup {
+    pub milli_bpm: i64
+    pub beats: i64 = 4
+    pub bars: i64 = 4
+    pub follow_midi: bool = false
+    pub send_midi: bool = false
+}
+
+pub fn TempoSetup.is_valid(t: TempoSetup) -> bool {
+    t.milli_bpm >= MIN_MILLI_BPM && t.milli_bpm <= MAX_MILLI_BPM &&
+        t.beats >= 1 && t.beats <= 16 && t.bars >= 1 && t.bars <= 64 && !(t.follow_midi && t.send_midi)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BeatAction {
+    Tap
+    Nudge { milli_bpm: i64 }
+    Halve
+    Double
+    Resync
+    Start
+    Stop
+    Continue
+    Position { sixteenths: u32 }
+    Arm { quantum: BeatQuantum, target: BeatTarget }
+    Cancel
+}
+
+pub fn BeatAction.is_valid(action: BeatAction) -> bool {
+    match action {
+        .Arm { target, .. } => target.is_valid(),
+        .Nudge { milli_bpm } => milli_bpm != 0 && milli_bpm >= -10_000 && milli_bpm <= 10_000,
+        .Position { sixteenths } => sixteenths <= 16_383,
+        _ => true,
+    }
+}
+
+/// The place in the music, counted from one as musicians do.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BeatNow {
+    pub milli_bpm: i64
+    pub phrase: i64
+    pub bar: i64
+    pub beat: i64
+    /// Millionths of the beat, and of the bar, that have gone.
+    pub beat_phase: i64
+    pub bar_phase: i64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TempoStatus {
+    pub setup: TempoSetup
+    pub now: BeatNow
+    pub position: i64
+    pub running: bool
+    pub locked: bool
+    pub lost: bool
+    pub missed_pulses: u64
+    pub midi_connected: bool
+}
+
+pub fn TempoStatus.is_valid(s: TempoStatus) -> bool {
+    let n = s.now
+    s.setup.is_valid() && n.milli_bpm >= MIN_MILLI_BPM && n.milli_bpm <= MAX_MILLI_BPM &&
+        n.beat >= 1 && n.beat <= s.setup.beats && n.bar >= 1 && n.bar <= s.setup.bars &&
+        n.beat_phase >= 0 && n.beat_phase < 1_000_000 && n.bar_phase >= 0 && n.bar_phase < 1_000_000 &&
+        !(s.locked && (s.lost || !s.setup.follow_midi))
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BeatQuantum { Beat, Bar, Phrase }
+
+/// A cut or fade takes the current preview. Clips restart at their in point.
+@derive(Copy, Eq, Show, std.Json)
+pub enum BeatTarget {
+    Cut
+    Fade { duration_frames: u32 }
+    Cue { list: u64, cue: u64 }
+    Clip { input: u64 }
+    Pad { column: u64, layer: Option<u64> = .None }
+}
+
+pub fn BeatTarget.is_valid(target: BeatTarget) -> bool {
+    match target {
+        .Cut => true,
+        .Fade { duration_frames } => duration_frames >= 1 && duration_frames <= 3600,
+        .Clip { input } => input > 0,
+        .Pad { column, layer } => valid_grid_target(column, layer),
+        .Cue { list, cue } => list > 0 && cue > 0,
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum BeatResult { Armed, Fired, Cancelled, Missed, Changed, Stopped, SourceLost, Refused, Revoked }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct BeatNotice {
+    pub quantum: BeatQuantum
+    pub target: BeatTarget
+    pub scheduled_frame: u64
+    pub frame: u64
+    pub state: BeatResult
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BeatLaunches {
+    @std.Json(omit_empty: true) pub armed: Option<BeatNotice> = .None
+    @std.Json(omit_empty: true) pub last: Option<BeatNotice> = .None
+}
+
+pub fn BeatLaunches.is_valid(log: BeatLaunches) -> bool {
+    if log.armed is .Some(row) && (!row.target.is_valid() || row.state != .Armed || row.scheduled_frame <= row.frame) { return false }
+    if log.last is .Some(row) && (!row.target.is_valid() || row.state == .Armed ||
+        (row.state == .Fired && row.frame != row.scheduled_frame)) { return false }
+    log.armed.is_some() || log.last.is_some()
+}

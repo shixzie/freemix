@@ -141,6 +141,7 @@ pub struct HostSample {
     pub temperature: Gauge
     /// The slowest core's present clock against its own maximum.
     pub clock_permille: Gauge
+    /// Load of the busiest graphics card that actually reported a value.
     pub gpu_permille: Gauge
 }
 
@@ -155,7 +156,7 @@ pub struct HostSampler {
     priv cpu: Option<CpuTimes> = .None
     priv process: Option<u64> = .None
     priv threads: Vec<TaskTicks> = []
-    priv children: Vec<TaskTicks> = []
+    priv children: Vec<(TaskTicks, Gauge)> = []
     priv child_ids: Option<Vec<u64>> = .None
     priv scanned_ns: Option<u64> = .None
     priv volumes: Vec<VolumeMark> = []
@@ -342,7 +343,8 @@ priv fn process_family(own: u64) -> Option<Vec<ChildState>> needs { CounterFiles
     .Some(out)
 }
 
-/// Only for children that were there last time as well: a new one has no share.
+/// A new child makes the total unknown for one interval. A partial sum
+/// would attribute its work to the other processes at a fraction of the cost.
 priv fn read_children(mut s: HostSampler, now_ns: u64, elapsed: u64) -> (u64, Gauge) needs { CounterFiles } {
     let due = match s.scanned_ns { .Some(at) => now_ns.saturating_sub(at) >= CHILD_SCAN_NS, .None => true }
     if due {
@@ -354,24 +356,38 @@ priv fn read_children(mut s: HostSampler, now_ns: u64, elapsed: u64) -> (u64, Ga
         s.children = []
         return (0, .Unavailable(.NotExposed))
     }
-    let marks: Vec<TaskTicks> = []
+    let marks: Vec<(TaskTicks, Gauge)> = []
     let total: u64 = 0
-    let known = false
+    let known = true
     for id in ids {
         let .Some(text) = counter_text("/proc/${id}/stat", 4_096) else { continue }
         let .Some(task) = parse_task(text) else { continue }
         if task.id != id || task.name != "ffmpeg" { continue }
-        for old in s.children {
-            if old.id == id && core_share(old.ticks, task.ticks, elapsed) is .Value(n) {
-                total = total.saturating_add(n)
-                known = true
-            }
+        let share: Gauge = .Unavailable(.FirstSample)
+        for (old, _) in s.children {
+            if old.id == id && old.started == task.started { share = core_share(old.ticks, task.ticks, elapsed); break }
         }
-        marks.push(task)
+        if share is .Value(n) { total = total.saturating_add(n) } else { known = false }
+        marks.push((task, share))
     }
     let count = marks.len()
     s.children = marks
-    (count, if known || count == 0 { .Value(total) } else { .Unavailable(.FirstSample) })
+    (count, if known { .Value(total) } else { .Unavailable(.FirstSample) })
+}
+
+/// The FFmpeg total includes decoders, so use it as a conservative cost only
+/// when every active encoder actually contributed. The five-second process
+/// scan can predate a new encoder, even if other children have good readings.
+pub fn HostSampler.encoder_cpu(s: HostSampler, host: HostSample, pids: [u64], destinations: u64) -> Gauge {
+    let unknown: Gauge = .Unavailable(.FirstSample)
+    if pids.len() < destinations || pids.is_empty() || pids.len() > s.children.len() { return unknown }
+    for i in 0..pids.len() {
+        let id = pids[i]
+        if id == 0 { return unknown }
+        for j in 0..i { if pids[j] == id { return unknown } }
+        if !(s.children.any { pair => pair.0.id == id && pair.0.started.is_some() && (pair.1.get() ?? 0) > 0 }) { return unknown }
+    }
+    host.children_permille
 }
 
 priv fn read_volumes(mut s: HostSampler, dirs: [str], now_ns: u64, elapsed: u64) -> Vec<VolumeSample> needs { CounterFiles } {
@@ -495,6 +511,37 @@ priv fn read_temperature() -> Gauge needs { CounterFiles } {
     hottest
 }
 
+/// Only DRM card nodes expose this device gauge. A connector or render node
+/// may point to the same device. Skip sleeping cards before asking for load.
+priv fn card_busy(name: str) -> Gauge needs { CounterFiles } {
+    if !name.starts_with("card") { return .Unavailable(.NotExposed) }
+    let .Some(id) = parse_u64_opt(name[4..name.len()].clone()) else { return .Unavailable(.NotExposed) }
+    if name != "card${id}" { return .Unavailable(.NotExposed) }
+    let dir = "/sys/class/drm/${name}/device"
+    if counter_text("${dir}/power/runtime_status", 64) is .Some(status) {
+        let state = status.trim()
+        if state != "active" && state != "unsupported" { return .Unavailable(.NotExposed) }
+    }
+    match read_number("${dir}/gpu_busy_percent") {
+        .Value(n) if n <= 100 => .Value(n * 10),
+        .Value(_) => .Unavailable(.Garbled),
+        missing => missing,
+    }
+}
+
+priv fn read_gpu() -> Gauge needs { CounterFiles } {
+    let .Some(nodes) = CounterFiles.names("/sys/class/drm", 64) else { return .Unavailable(.NoReader) }
+    let busiest: Gauge = .Unavailable(.NotExposed)
+    for node in nodes {
+        match card_busy(node) {
+            .Value(n) => busiest = .Value(std.num.max<u64>(n, busiest.get() ?? 0)),
+            .Unavailable(.Garbled) if !busiest.is_known() => busiest = .Unavailable(.Garbled),
+            _ => (),
+        }
+    }
+    busiest
+}
+
 priv fn read_clock(cores: u64) -> Gauge needs { CounterFiles } {
     let slowest: Gauge = .Unavailable(.NotExposed)
     for core in 0..std.num.min<u64>(cores, 16) {
@@ -563,8 +610,7 @@ pub fn HostSampler.sample(mut s: HostSampler, now_ns: u64, volumes: [str]) -> Ho
         out_of_memory_kills: container.kills, cpu_pressure: read_pressure("cpu"), memory_pressure: read_pressure("memory"),
         io_pressure: read_pressure("io"), volumes: disks, interfaces, retransmits_per_second: retransmits, open_files: open,
         open_file_limit: limit, temperature: read_temperature(), clock_permille: read_clock(s.cores),
-        // No vendor interface is bound, and a proxy would not be the GPU's load.
-        gpu_permille: .Unavailable(.NoReader),
+        gpu_permille: read_gpu(),
     }
 }
 

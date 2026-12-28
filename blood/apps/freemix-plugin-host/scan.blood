@@ -1,0 +1,71 @@
+namespace freemix_plugin_host_main
+
+// Inventory is intentionally separate from the daemon's private approvals.
+// Only display fields and requested capabilities come from a manifest.
+@derive(std.Json)
+priv struct ScannedPlugin {
+    directory: str
+    id: str
+    name: str
+    state_version: u32
+    requested_capabilities: Vec<str>
+}
+
+@derive(std.Json)
+priv struct SkippedBundle { directory: str, reason: str }
+
+@derive(std.Json)
+priv struct PluginInventory {
+    api_major: u16 = HOST_API_MAJOR
+    api_minor: u16 = HOST_API_MINOR
+    plugins: Vec<ScannedPlugin> = []
+    skipped: Vec<SkippedBundle> = []
+}
+
+// Never print the rejected line, unknown field name or absolute root.
+priv fn scan_reason(issue: freemix.plugins.DiscoveryIssue) -> str {
+    match issue {
+        .SymlinkEscape | .ManifestSymlink => "symlink",
+        .InvalidDirectoryName { .. } => "invalid_directory_name",
+        .ManifestMissing => "missing_manifest",
+        .ManifestUnavailable { .. } => "unreadable_manifest",
+        .ManifestNotFile => "not_a_file",
+        .ManifestTooLarge { .. } | .Catalog(.TooLarge) => "manifest_too_large",
+        .UnsupportedApi { .. } => "incompatible_api",
+        .Catalog(.DuplicateId(_)) => "duplicate_id",
+        .Catalog(.DuplicateField(_)) => "duplicate_field",
+        .Catalog(.MissingField(_)) => "missing_field",
+        .Catalog(.TooManyCapabilities) => "too_many_capabilities",
+        .Catalog(.TooManyPlugins) => "catalog_full",
+        _ => "invalid_manifest",
+    }
+}
+
+priv fn run_scan(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 2 || args[1].starts_with("--") {
+        std.sys.Stdio.eprintln("freemix-plugin-host: --scan needs one folder")
+        return EXIT_USAGE
+    }
+    let report = freemix.plugins.scan_plugin_root(args[1], freemix.plugins.DiscoveryPolicy.default_policy())
+    let out = PluginInventory {}
+    for item in report.diagnostics {
+        if item.reason is .RootInvalid { .. } {
+            std.sys.Stdio.eprintln("freemix-plugin-host: invalid scan folder")
+            return EXIT_USAGE
+        }
+        if item.reason is .RootUnavailable { .. } {
+            std.sys.Stdio.eprintln("freemix-plugin-host: cannot read the scan folder")
+            return EXIT_IO
+        }
+        out.skipped.push(SkippedBundle { directory: item.directory.clone(), reason: scan_reason(item.reason) })
+    }
+    for plugin in report.catalog.plugins() {
+        out.plugins.push(ScannedPlugin {
+            directory: plugin.directory.clone(), id: plugin.manifest.id.text.clone(), name: plugin.name.clone(),
+            state_version: plugin.manifest.state_version.get(),
+            requested_capabilities: plugin.manifest.requested_capabilities.map { cap => cap.text.clone() },
+        })
+    }
+    write_line(std.json.encode(out))?
+    if out.skipped.is_empty() { EXIT_OK } else { EXIT_PROTOCOL }
+}

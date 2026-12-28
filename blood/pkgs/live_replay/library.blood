@@ -43,7 +43,15 @@ priv fn event_row(r: TickRate, e: freemix.replay.ReplayEvent, recordings: Vec<fr
         colour: if g.colour is .Some(c) { .Some(wire_colour(c)) } else { .None }, keeper: if g.keeper { .Some(true) } else { .None }
         bins: bin_ids(e.folders), more_angles: e.more_angles.map { a => wire_input(a) }
         angle_texts: e.angle_texts.map { n => freemix.protocol.ReplayAngleText { angle: wire_input(n.angle), text: n.text.clone() } }
+        playlist_speed: if e.playlist_percent is .Some(n) { freemix.protocol.ReplaySpeed.from_percent(n) } else { .None }
     }
+}
+
+priv fn marked_angle(db: freemix.replay.EventDatabase, e: freemix.replay.ReplayEvent, angle: freemix.protocol.WireInputId)
+    -> freemix.replay.CameraId fails { LiveReplayError } {
+    let camera = event_angle(db, e.id, angle.value)
+    if !e.has_angle(camera) { refuse("unknown_angle", "event ${e.id.value} has no angle ${angle.value}")? }
+    camera
 }
 
 priv fn mark_events(mut db: freemix.replay.EventDatabase, ids: Vec<u32>, change: freemix.protocol.ReplayLibraryChange) fails { LiveReplayError } {
@@ -65,24 +73,18 @@ priv fn mark_events(mut db: freemix.replay.EventDatabase, ids: Vec<u32>, change:
                 e.grade = if g.is_empty() { .None } else { .Some(g) }
             }
             .MainAngle { angle, .. } => {
-                let camera = event_angle(db, e.id, angle.value)
-                if !e.has_angle(camera) { refuse("unknown_angle", "event ${id} has no angle ${angle.value}")? }
-                e.preferred_angle = camera
+                e.preferred_angle = marked_angle(db, e, angle)?
                 e.more_angles = []
             }
+            .PlaylistSpeed { speed, .. } => e.playlist_percent = if speed == .Full { .None } else { .Some(speed.percent()) }
             .Angles { angles, .. } => {
                 let played: Vec<freemix.replay.CameraId> = []
-                for a in angles {
-                    let camera = event_angle(db, e.id, a.value)
-                    if !e.has_angle(camera) { refuse("unknown_angle", "event ${id} has no angle ${a.value}")? }
-                    played.push(camera)
-                }
+                for a in angles { played.push(marked_angle(db, e, a)?) }
                 e.preferred_angle = played[0]
                 e.more_angles = played[1..].to_vec()
             }
             .AngleText { angle, text, .. } => {
-                let camera = event_angle(db, e.id, angle.value)
-                if !e.has_angle(camera) { refuse("unknown_angle", "event ${id} has no angle ${angle.value}")? }
+                let camera = marked_angle(db, e, angle)?
                 e.angle_texts.retain { n => n.angle != camera }
                 if !text.is_empty() { e.angle_texts.push(freemix.replay.AngleText { angle: camera, text: text.clone() }) }
             }
@@ -136,7 +138,7 @@ priv fn move_in_bin(mut s: freemix.replay.ReplayState, bin: freemix.replay.Folde
 priv fn organise(mut s: freemix.replay.ReplayState, change: freemix.protocol.ReplayLibraryChange) fails { LiveReplayError } {
     match change {
         .Tag { events, .. } | .Mark { events, .. } => mark_events(mut s.events, events, change)?,
-        .MainAngle { event, .. } | .Angles { event, .. } | .AngleText { event, .. } => mark_events(mut s.events, [event], change)?,
+        .MainAngle { event, .. } | .Angles { event, .. } | .AngleText { event, .. } | .PlaylistSpeed { event, .. } => mark_events(mut s.events, [event], change)?,
         // `change_library` has made these already.
         .Copy { .. } | .Retime { .. } => (),
         .AddBin { name } => {
@@ -168,7 +170,8 @@ priv fn one_u32(x: u32) -> Vec<u32> { [x] }
 priv fn touched_by(change: freemix.protocol.ReplayLibraryChange) -> (Vec<freemix.replay.EventId>, Vec<freemix.replay.ReelId>, Vec<freemix.replay.FolderId>) {
     let (ids, reels, bins) = match change {
         .Tag { events, .. } | .Mark { events, .. } => (events.clone(), Vec<u64>.new(), Vec<u32>.new()),
-        .MainAngle { event, .. } | .Angles { event, .. } | .AngleText { event, .. } | .Copy { event, .. } | .Retime { event, .. } => (one_u32(event), Vec<u64>.new(), Vec<u32>.new()),
+        .MainAngle { event, .. } | .Angles { event, .. } | .AngleText { event, .. } | .Copy { event, .. } | .Retime { event, .. }
+        | .PlaylistSpeed { event, .. } => (one_u32(event), Vec<u64>.new(), Vec<u32>.new()),
         .RenameBin { bin, .. } => (Vec<u32>.new(), Vec<u64>.new(), one_u32(bin)),
         .Place { events, reels, .. } | .Take { events, reels, .. } => (events.clone(), reels.clone(), Vec<u32>.new()),
         .AddBin { .. } | .DeleteBin { .. } => (Vec<u32>.new(), Vec<u64>.new(), Vec<u32>.new()),
@@ -190,6 +193,9 @@ priv fn change_library(mut w: Worker, change: freemix.protocol.ReplayLibraryChan
         fail e
     }
     freemix.replay.ReplayState.remember(mut w.store.state, was)
+    if change is .MainAngle { .. } | .Angles { .. } | .PlaylistSpeed { .. } | .DeleteBin { .. } | .Place { .. } | .Take { .. } {
+        refresh_bin_players(mut w)
+    }
     save_done(mut w, .Done)?
 }
 
@@ -220,6 +226,7 @@ priv fn copy_event(mut w: Worker, from: freemix.replay.EventId, range: Option<fr
     w.last_event = id.value
     w.closing.push(id)
     freemix.replay.ReplayState.remember(mut w.store.state, was)
+    refresh_bin_players(mut w)
     save_done(mut w, .Event(id))?
 }
 
@@ -279,6 +286,7 @@ priv fn step_library(mut w: Worker, forward: bool) -> ReplayDone needs { std.sys
         }
     }
     w.store.describe_recordings()
+    refresh_bin_players(mut w)
     save_done(mut w, if reel is .Some(id) { .Reel(id) } else { .Done })?
 }
 
@@ -320,28 +328,36 @@ priv fn edit_music(mut w: Worker, edit: freemix.protocol.ReelMusicEdit) -> Repla
     put_reel(mut w, .Some(id), reel.name, reel.timeline, .Put(edit.music.clone()))?
 }
 
+priv fn build_events(w: Worker, b: freemix.protocol.ReelBuild) -> Vec<freemix.protocol.ReplayEventStatus> fails { LiveReplayError } {
+    if b.filter.bin is .Some(bin) { let _ = need_bin(w.store.state, bin)? }
+    let rows: Vec<freemix.protocol.ReplayEventStatus> = []
+    for e in w.store.state.events.events {
+        if b.filter.bin is .Some(bin) && !e.folders.contains(freemix.replay.FolderId { value: bin.to_u64() }) { continue }
+        // A filter asks nothing about recordings.
+        let row = event_row(w.rate, e, [], true)
+        if b.filter.matches(row) { rows.push(row) }
+        if rows.len() > freemix.protocol.MAX_REEL_CLIPS { refuse("limit_reached", "more than ${freemix.protocol.MAX_REEL_CLIPS} events match this reel")? }
+    }
+    if rows.is_empty() { refuse("no_match", "no event matches the filter")? }
+    if b.playlist_order == .Some(true) { return move rows }
+    b.filter.pick(rows)
+}
+
 priv fn build_from_filter(mut w: Worker, b: freemix.protocol.ReelBuild) -> ReplayDone needs { std.sys.Fs } fails { LiveReplayError } {
     if !b.is_valid() { refuse("invalid_value", "the reel's name, filter or speed is not valid")? }
     let id = freemix.replay.ReelId { value: b.reel }
     if freemix.replay.ReplayState.reel(w.store.state, id) is .Some(_) { refuse("reel_exists", "reel ${b.reel} already exists")? }
-    if b.filter.bin is .Some(bin) { let _ = need_bin(w.store.state, bin)? }
-    let rows: Vec<freemix.protocol.ReplayEventStatus> = []
-    for e in w.store.state.events.events {
-        // A filter asks nothing about recordings.
-        let row = event_row(w.rate, e, [], true)
-        if b.filter.matches(row) { rows.push(row) }
-    }
-    let picked = b.filter.pick(rows)
-    if picked.is_empty() { refuse("no_match", "no event matches the filter")? }
-    if picked.len() > freemix.protocol.MAX_REEL_CLIPS { refuse("limit_reached", "${picked.len()} events match; a reel holds ${freemix.protocol.MAX_REEL_CLIPS}")? }
-    let speed = freemix.replay.ReelSpeed.new(b.speed_percent.to_u64(), 100) catch { _ => fail LiveReplayError.Refused { code: "invalid_value", detail: "the speed is not valid" } }
+    let picked = build_events(w, b)?
     let rate = freemix.replay.ReelFrameRate.new(w.rate.num, w.rate.den) catch { _ => fail LiveReplayError.Refused { code: "invalid_value", detail: "the frame rate is not valid" } }
     let t = freemix.replay.ReelTimeline.new(rate)
     let at = 0u64
-    for i in 0..picked.len() {
-        let event = wire_event(picked[i].id)
+    for row in picked {
+        let event = wire_event(row.id)
         let .Some(e) = freemix.replay.EventDatabase.event(w.store.state.events, event) else { continue }
-        let angles = e.played()
+        let playlist = b.playlist_order == .Some(true)
+        let percent = if playlist { e.playlist_percent ?? 100 } else { b.speed_percent }
+        let speed = freemix.replay.ReelSpeed.new(percent.to_u64(), 100) catch { _ => fail LiveReplayError.Refused { code: "invalid_value", detail: "the speed is not valid" } }
+        let angles: Vec<freemix.replay.CameraId> = if playlist { [e.preferred_angle] } else { e.played() }
         if b.angle is .Some(wanted) {
             let camera = event_angle(w.store.state.events, event, wanted.value)
             if e.has_angle(camera) { angles = [camera] }

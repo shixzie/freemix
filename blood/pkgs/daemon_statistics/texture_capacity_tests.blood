@@ -1,0 +1,80 @@
+namespace freemix.daemon_statistics
+
+priv const TX_BUDGET: u64 = 16_666_666
+
+priv fn tx_run(mut m: TextureMeter, start: u64, mask: u64, cost: u64, readers: u64 = 6, frames: u64 = TEXTURE_WINDOW) {
+    for i in 0..frames { m.sample((start + i) * TX_BUDGET, cost, TX_BUDGET, mask, readers) }
+}
+
+test "texture capacity: a complete 120-frame rehearsal reports p99 and no guess" {
+    let m = TextureMeter.new()
+    assert m.reading() == TextureReading {}
+    tx_run(mut m, 0, 31, 9_000_000, 6, 118)
+    m.sample(118 * TX_BUDGET, 15_000_000, TX_BUDGET, 31, 6)
+    assert m.reading() == TextureReading { layers: 5, frames: 119 }
+    m.sample(119 * TX_BUDGET, 10_000_000, TX_BUDGET, 31, 6)
+    assert m.reading() == TextureReading { layers: 5, frames: 120, sustained: 5, work_p99_ns: 10_000_000 }
+    tx_run(mut m, 120, 31, 7_000_000)
+    assert m.reading().work_p99_ns == 7_000_000 && m.reading().estimate == 0
+}
+
+test "texture capacity: two nested draws can predict one ready layer and then confirm it" {
+    let m = TextureMeter.new()
+    tx_run(mut m, 0, 7, 5_999_999)
+    tx_run(mut m, 120, 31, 9_000_000)
+    let r = m.reading()
+    assert r.sustained == 5 && r.estimate == 6 && r.marginal_ns == 1_500_001
+    tx_run(mut m, 240, 0, 1_000_000)
+    assert m.reading().layers == 0 && m.reading().estimate == 6
+    tx_run(mut m, 360, 63, 11_000_000, 6, 1)
+    assert m.reading().estimate == 0 && m.reading().sustained == 5
+    tx_run(mut m, 361, 63, 11_000_000, 6, 119)
+    assert m.reading().sustained == 6 && m.reading().estimate == 0
+}
+
+test "texture capacity: no projection from disjoint sets, flat cost, low headroom or absent spare" {
+    for (low, high, first, second, n) in [
+        (7u64, 62u64, 6_000_000u64, 9_000_000u64, 6u64),
+        (7, 31, 8_000_000, 8_000_000, 6),
+        (7, 31, 8_000_000, 7_000_000, 6),
+        (7, 31, 10_000_000, 12_000_000, 6),
+        (15, 31, 2_000_000, 10_000_000, 6),
+        (7, 31, 6_000_000, 9_000_000, 5),
+    ] {
+        let m = TextureMeter.new()
+        tx_run(mut m, 0, low, first, n)
+        tx_run(mut m, 120, high, second, n)
+        assert m.reading().sustained == 5 && m.reading().estimate == 0 && m.reading().marginal_ns == 0
+    }
+}
+
+test "texture capacity: gaps, changed clocks, stalls and incomplete reader sets withdraw evidence" {
+    let m = TextureMeter.new()
+    tx_run(mut m, 0, 15, 7_000_000)
+    m.sample(123 * TX_BUDGET, 7_000_000, TX_BUDGET, 15, 6)
+    assert m.reading() == TextureReading { layers: 4, frames: 1 }
+    tx_run(mut m, 124, 15, 7_000_000)
+    m.sample(244 * TX_BUDGET, 7_000_000, TX_BUDGET + 1, 15, 6)
+    assert m.reading().sustained == 0
+    tx_run(mut m, 245, 15, 7_000_000)
+    tx_run(mut m, 365, 15, 7_000_000, 5, 1)
+    assert m.reading().sustained == 0
+    for cost in [0u64, TX_BUDGET + 1] {
+        tx_run(mut m, 0, 15, 7_000_000)
+        m.sample(120 * TX_BUDGET, cost, TX_BUDGET, 15, 6)
+        assert m.reading() == TextureReading {}
+    }
+    tx_run(mut m, 121, 16, 7_000_000, 4)
+    assert m.reading() == TextureReading {}
+}
+
+test "texture capacity: the older rehearsal expires even as the same layer count continues" {
+    let m = TextureMeter.new()
+    tx_run(mut m, 0, 31, 9_000_000)
+    tx_run(mut m, 120, 15, 7_000_000)
+    assert m.reading().estimate == 6 && m.reading().sustained == 5
+    tx_run(mut m, 240, 15, 7_000_000, 6, 1_800)
+    assert m.reading().estimate == 0 && m.reading().sustained == 4
+    tx_run(mut m, 2_040, 0, 1_000_000, 6, 1_801)
+    assert m.reading() == TextureReading {}
+}

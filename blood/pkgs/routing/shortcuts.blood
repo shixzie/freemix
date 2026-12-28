@@ -1,7 +1,7 @@
 namespace freemix.routing
 
 pub const SHORTCUT_USAGE: str = "shortcut list | add ID NAME [key=KEY] [osc=NAME] [off] do ACTION... | set ID [name=NAME] [key=KEY|-] [osc=NAME|-] [on|off] [do ACTION...] | remove ID | run ID [selected:INPUT]"
-pub const SHORTCUT_ACTION_USAGE: str = "ACTION = cut | take:TARGET | fade:TARGET:FRAMES | overlay:CHANNEL:TARGET | title:TARGET:FIELD:TEXT | media:TARGET:play|pause|restart|seek@FRAME | script:ID | cue:LIST:go[@CUE]|stop|back|skip|reset. TARGET = an input ID, preview, program or selected. A cue runs alone. KEY = [Ctrl+][Shift+][Alt+]KEY[@PANEL]"
+pub const SHORTCUT_ACTION_USAGE: str = "ACTION = cut | take:TARGET | fade:TARGET:FRAMES | overlay:CHANNEL:TARGET | title:TARGET:FIELD:TEXT | media:TARGET:play|pause|restart|seek@FRAME | visual:SCENE:LAYER:KEY:INDEX:MILLIONTHS | script:ID | cue:LIST:go[@CUE]|stop|back|skip|reset. TARGET = an input ID, preview, program or selected. A cue runs alone. KEY = [Ctrl+][Shift+][Alt+]KEY[@PANEL]"
 
 priv fn shortcut_target(text: str) -> freemix.protocol.WireInputTarget fails { Usage } {
     match freemix.protocol.WireInputTarget.from_token(text) {
@@ -45,6 +45,7 @@ pub fn shortcut_step(text: str) -> freemix.protocol.WireCueAction fails { Usage 
             }
         },
         "media" if f.len() == 3 => .Media { input: shortcut_target(f[1])?, operation: shortcut_media(f[2])? },
+        "visual" => .Visual { control: freemix.types.visual_shortcut(f.view_of()) ?? fail problem(SHORTCUT_ACTION_USAGE) },
         "script" if f.len() == 2 => .RunScript { script: positive(f[1], "script ID")? },
         _ => fail problem(SHORTCUT_ACTION_USAGE),
     }

@@ -287,6 +287,7 @@ priv fn deck_players_text(players: Vec<freemix.protocol.ReplayPlayerStatus>, inp
         let event: Option<u64> = .None
         if p.event is .Some(id) { event = .Some(id.to_u64()) }
         out.push("player input=${p.input.value} name=\"${deck_input_name(inputs, p.input)}\" state=${state} event=${deck_number(event)} angle=${deck_input_text(p.angle)} speed=${p.speed.percent()} frame=${deck_number(p.frame)} linked=${deck_input_text(p.linked)}")
+        if p.playlist_bin is .Some(bin) { out.push(" playlist_bin=${bin}") }
         if p.playlist.len() > 0 {
             let entries: Vec<str> = []
             for i in 0..p.playlist.len() {
@@ -313,6 +314,7 @@ priv fn deck_replay_brief(s: RemoteReplayStatus, inputs: Vec<freemix.protocol.In
 priv fn deck_event_text(e: freemix.protocol.ReplayEventStatus) -> str {
     let out = "event id=${e.id} name=\"${remote_clean(e.name)}\" in=${e.in_frame} out=${e.out_frame} angles=${deck_ids(e.angles)} complete=${if e.complete { "yes" } else { "no" }}"
     if e.main_angle is .Some(a) { out.push(" main_angle=${a.value}") }
+    if e.playlist_speed is .Some(s) { out.push(" playlist_speed=${s.percent()}") }
     if !e.more_angles.is_empty() { out.push(" then_angles=${deck_ids(e.more_angles)}") }
     for n in e.angle_texts { out.push(" text_${n.angle.value}=\"${remote_clean(n.text)}\"") }
     if !e.tags.is_empty() { out.push(" tags=\"${remote_clean(std.text.join(e.tags, ", "))}\"") }
@@ -423,7 +425,7 @@ priv fn deck_replay_inputs(op: freemix.protocol.ReplayOperation) -> Vec<freemix.
             for e in entries { if e.angle is .Some(a) { out.push(a) } }
             out
         }
-        .Play { input, .. } | .Pause { input } | .Step { input, .. } | .Live { input, .. } | .PlaylistFromList { input, .. }
+        .Play { input, .. } | .Pause { input } | .Step { input, .. } | .Live { input, .. } | .PlaylistFromList { input, .. } | .PlaylistFromBin { input, .. }
         | .PlaylistNext { input } | .PlaylistPrev { input } => [input].to_vec(),
         _ => [],
     }

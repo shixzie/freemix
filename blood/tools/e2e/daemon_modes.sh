@@ -33,6 +33,68 @@ ends() {
 
 serve plain; ends
 serve native --native-media; ends
+# Restart this show with two saved displays fed by the same Program frame.
+# The right panel's grid is inset, so its corner is black instead of white.
+python3 - "$BUNDLE/project.json" <<'P'
+import json, sys
+with open(sys.argv[1]) as f:
+    doc = json.load(f)
+show = doc["project"]
+show["settings"]["video"]["dims"] = dict(width=320, height=180)
+points = [dict(x=x, y=y) for y in (0, 180) for x in (16, 304)]
+mapping = dict(width=320, height=180, test_grid=True,
+               slices=[dict(columns=2, rows=2, points=points, turns=0, flip_x=False, flip_y=False)])
+show["display_outputs"] = [
+    dict(slot=1, config=dict(display={"Id": {"id": "left"}}, source="Program")),
+    dict(slot=2, config=dict(display={"Id": {"id": "right"}}, source="Program", projection=mapping)),
+]
+with open(sys.argv[1], "w") as f:
+    json.dump(doc, f)
+P
+printf 'id=left\tmode=320x180@60\nid=right\tmode=320x180@60\tx=320\n' >"$FM_WORK/screens.tsv"
+serve native --native-media --diagnostic-display-inventory "$FM_WORK/screens.tsv"
+panels_ready() {
+    [ "$(api "$VIEWER" GET /api/media/status)" = 200 ] && python3 - "$FM_WORK/body" "$1" <<'P'
+import json, sys
+with open(sys.argv[1]) as f:
+    rows = json.load(f).get("displays", [])
+samples = {r["slot"]: r.get("sample") for r in rows if r["health"] == "Live" and r["frames"] > 0}
+left, right = samples.get(1), samples.get(2)
+if not left or not right:
+    sys.exit(1)
+if sys.argv[2] == "grid":
+    ok = left["center_rgb"] != 0xff6020 and right["center_rgb"] == 0xff6020 and right["corner_rgb"] == 0
+else:
+    ok = left["center_rgb"] == right["center_rgb"] and left["corner_rgb"] != 0xffff00 and right["corner_rgb"] == 0xffff00
+sys.exit(0 if ok else 1)
+P
+}
+wait_panels() {
+    tries=0
+    until panels_ready "$1"; do
+        tries=$((tries + 1)); [ "$tries" -lt 50 ] || fail "display: $1 did not stay on the selected panel"
+        sleep 0.05
+    done
+}
+wait_panels grid
+pass "projection: two saved panels resume, only the selected one shows a warped grid"
+ends
+python3 - "$BUNDLE/project.json" <<'P'
+import json, sys
+with open(sys.argv[1]) as f:
+    doc = json.load(f)
+show = doc["project"]
+show["safe_area_guides"] = dict(title=False, custom=[dict(x=0, y=0, width=1000, height=1000)])
+right = next(d for d in show["display_outputs"] if d["slot"] == 2)["config"]
+del right["projection"]
+right["show_guides"] = True
+with open(sys.argv[1], "w") as f:
+    json.dump(doc, f)
+P
+serve native --native-media --diagnostic-display-inventory "$FM_WORK/screens.tsv"
+wait_panels guides
+pass "display guides: only the selected copy of Program shows the custom outline"
+ends
 printf 'id=left\tmode=1280x720@60\n' >"$FM_WORK/screens.tsv"
 serve screens --native-media --diagnostic-display-inventory "$FM_WORK/screens.tsv" --display-output 'display=id:left,source=program'; ends
 serve replay --native-media --allow-replay 1 --replay-dir "$FM_WORK/replay" --replay-export-dir "$FM_WORK/exports" --replay-max-mib 512; ends

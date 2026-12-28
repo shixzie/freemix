@@ -30,8 +30,9 @@ pub enum SurfaceFader {
 }
 
 /// What a press does. `Mute` switches the mute to the other state.
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum SurfaceAction {
+    Visual(freemix.types.VisualParameter)
     Mute(SurfaceFader)
     Shortcut(u64)
     Replay(SurfaceReplayAction)
@@ -62,10 +63,14 @@ pub fn SurfaceLink.is_midi(link: SurfaceLink) -> bool { link is .Midi { .. } }
 
 pub struct SurfaceDevice {
     pub link: SurfaceLink
-    /// May fire shortcuts. Otherwise it only reaches the mixer.
+    /// Repeat absolute feedback even after a datagram was lost.
+    pub refresh_ms: u64 = SURFACE_REFRESH_MS
+    /// May fire shortcuts.
     pub operator: bool
     /// Reaches only the replay desk.
     pub replay: bool = false
+    /// May recall only fixed visual controls from its own button rows.
+    pub graphics: bool = false
     /// The deck its controls drive.
     pub deck: SurfaceDeckRef = .Selected
     /// A Launchpad: put into programmer mode when it connects, and back.
@@ -80,7 +85,7 @@ pub struct SurfaceDevice {
 pub fn SurfaceDevice.may_replay(d: SurfaceDevice) -> bool { d.operator || d.replay }
 
 /// Whether it may move the mixer and be told its levels.
-pub fn SurfaceDevice.may_mix(d: SurfaceDevice) -> bool { !d.replay }
+pub fn SurfaceDevice.may_mix(d: SurfaceDevice) -> bool { !d.replay && !d.graphics }
 
 /// `device` is an index into the layout's devices.
 pub struct SurfaceFaderRow {
@@ -114,8 +119,14 @@ pub struct SurfaceLayout {
     pub lamps: Vec<SurfaceLampRow>
 }
 
+pub fn SurfaceLayout.visual_press(layout: SurfaceLayout, device: u64, button: u64) -> Option<freemix.types.VisualParameter> {
+    if device >= layout.devices.len() || !layout.devices[device].graphics || !layout.devices[device].link.is_midi() ||
+        button >= layout.buttons.len() || layout.buttons[button].device != device { return .None }
+    if layout.buttons[button].action is .Visual(p) { .Some(p.clone()) } else { .None }
+}
+
 @derive(Copy, Eq, Show)
-pub enum SurfaceProblem { Id, Link, Role, Device, Control, Taken, Target, Range, Output, Permission, Brightness }
+pub enum SurfaceProblem { Id, Link, Role, Device, Control, Taken, Target, Range, Output, Permission, Brightness, Refresh }
 
 /// Rows are numbered from 1. No message repeats anything from the file.
 @derive(Copy, Eq, Show)
@@ -135,7 +146,7 @@ pub fn SurfaceProblem.message(p: SurfaceProblem) -> str {
     match p {
         .Id => "the id is not valid or is repeated"
         .Link => "give one of a midi name, osc as 127.0.0.1:PORT, or send_to with numeric IPv4 addresses and ports, each used once; broadcast and multicast need group"
-        .Role => "the role must be audio, replay or operator, and the deck a, b or selected"
+        .Role => "the role must be audio, replay, operator or graphics, and the deck a, b or selected"
         .Device => "the device is not in this file or cannot do this"
         .Control => "the control is not valid"
         .Taken => "the control already has another use"
@@ -143,6 +154,7 @@ pub fn SurfaceProblem.message(p: SurfaceProblem) -> str {
         .Range => "the level range is not valid"
         .Output => "the output is not valid for this device"
         .Permission => "the role of the device does not allow this"
+        .Refresh => "refresh_ms needs a local OSC device and 500 to 5000 milliseconds"
         .Brightness => "the brightness must be 1 to 100, and only a Stream Deck has one"
     }
 }
@@ -169,6 +181,8 @@ priv struct SurfaceFileDevice {
     id: str
     midi: Option<str> = .None
     osc: Option<str> = .None
+    /// Only a local lamp receiver may request a shorter keepalive.
+    @std.Json(omit_empty: true) refresh_ms: Option<u64> = .None
     /// The only addresses this device's feedback may go to.
     send_to: Vec<str> = []
     group: bool = false
@@ -273,7 +287,7 @@ priv fn surface_control(text: str) -> Option<ControlId> {
 }
 
 /// `strip.INPUT`, `bus.BUS`, `aux.1` to `aux.7`, `group.1` to `group.4`, or `master`.
-priv fn surface_fader(words: [str]) -> Option<SurfaceFader> {
+pub fn surface_fader(words: [str]) -> Option<SurfaceFader> {
     if words.len() == 1 && words[0] == "master" { return .Some(.Master) }
     if words.len() != 2 { return .None }
     match words[0] {
@@ -297,8 +311,9 @@ priv fn surface_fader(words: [str]) -> Option<SurfaceFader> {
     }
 }
 
-priv fn surface_action(text: str) -> Option<SurfaceAction> {
+pub fn surface_action(text: str) -> Option<SurfaceAction> {
     let words = std.text.split(text, ".")
+    if words[0] == "visual" { return .Some(.Visual(freemix.types.visual_shortcut(words.view_of())?)) }
     if words[0] == "shortcut" && words.len() == 2 {
         return match surface_number(words[1], 1, std.u64.MAX) { .Some(id) => .Some(.Shortcut(id)), .None => .None }
     }
@@ -394,7 +409,9 @@ priv fn surface_one_link(row: SurfaceFileDevice) -> bool {
 
 priv fn surface_device(row: SurfaceFileDevice) -> Result<SurfaceDevice, SurfaceProblem> {
     if !surface_name(row.id, SURFACE_MAX_ADDRESS_BYTES) { return .Err(.Id) }
-    if row.role != "audio" && row.role != "replay" && row.role != "operator" { return .Err(.Role) }
+    let graphics = row.role == "graphics"
+    if !graphics && row.role != "audio" && row.role != "replay" && row.role != "operator" { return .Err(.Role) }
+    if graphics && row.midi.is_none() { return .Err(.Permission) }
     let operator = row.role == "operator"
     let replay = row.role == "replay"
     let deck: SurfaceDeckRef = .Selected
@@ -405,9 +422,12 @@ priv fn surface_device(row: SurfaceFileDevice) -> Result<SurfaceDevice, SurfaceP
     }
     let light = match surface_deck_light(row) { .Ok(light) => light, .Err(why) => return .Err(why) }
     if !surface_one_link(row) { return .Err(.Link) }
+    if row.refresh_ms is .Some(ms) && (row.osc.is_none() || ms < 500 || ms > SURFACE_REFRESH_MS) {
+        return .Err(.Refresh)
+    }
     if row.midi is .Some(name) {
         if !surface_name(name, SURFACE_MAX_NAME_BYTES) { return .Err(.Link) }
-        return .Ok(SurfaceDevice { link: .Midi { name: name.clone() }, operator, replay, deck, launchpad: row.launchpad, hui: row.hui,
+        return .Ok(SurfaceDevice { link: .Midi { name: name.clone() }, operator, replay, graphics, deck, launchpad: row.launchpad, hui: row.hui,
             stream_deck: light })
     }
     if row.osc is .Some(text) {
@@ -415,7 +435,8 @@ priv fn surface_device(row: SurfaceFileDevice) -> Result<SurfaceDevice, SurfaceP
         if !text.starts_with(host) { return .Err(.Link) }
         let port: str = text[host.len()..].clone()
         return match surface_number(port, 1, 65_535) {
-            .Some(value) => .Ok(SurfaceDevice { link: .Osc { port: value.to_u16() }, operator, replay, deck })
+            .Some(value) => .Ok(SurfaceDevice { link: .Osc { port: value.to_u16() }, operator, replay, deck,
+                refresh_ms: row.refresh_ms ?? SURFACE_REFRESH_MS })
             .None => .Err(.Link)
         }
     }
@@ -526,6 +547,7 @@ pub fn parse_surface(text: str) -> SurfaceLayout fails { SurfaceConfigError } {
         if surface_taken(uses, device, control) { fail SurfaceConfigError.Button { row, problem: .Taken } }
         uses.push(SurfaceUse { device, control: control.clone() })
         let .Some(action) = surface_action(saved.action) else { fail SurfaceConfigError.Button { row, problem: .Target } }
+        if action is .Visual(_) && !layout.devices[device].graphics { fail SurfaceConfigError.Button { row, problem: .Permission } }
         if action is .Shortcut(_) && !layout.devices[device].operator { fail SurfaceConfigError.Button { row, problem: .Permission } }
         if action is .Mute(_) && !layout.devices[device].may_mix() { fail SurfaceConfigError.Button { row, problem: .Permission } }
         if action is .Replay(replay) {

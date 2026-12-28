@@ -18,16 +18,16 @@ test "args: help aliases parse and reject extra arguments" {
 
 test "args: new parses path and optional name" {
     match parse_cli(["new", "studio.freemix"].to_vec())? {
-        .New { path, name, newsroom, font, font_bold } => {
-            assert !newsroom && font.is_none() && font_bold.is_none()
+        .New { path, name, newsroom, font, font_bold, video } => {
+            assert !newsroom && font.is_none() && font_bold.is_none() && video.is_none()
             assert path == "studio.freemix"
             assert name == "FreeMix Show"
         },
         _ => assert false,
     }
     match parse_cli(["new", "studio.freemix", "--name", "Studio Show"].to_vec())? {
-        .New { path, name, newsroom, font, font_bold } => {
-            assert !newsroom && font.is_none() && font_bold.is_none()
+        .New { path, name, newsroom, font, font_bold, video } => {
+            assert !newsroom && font.is_none() && font_bold.is_none() && video.is_none()
             assert path == "studio.freemix"
             assert name == "Studio Show"
         },
@@ -56,6 +56,23 @@ test "args: new takes font files for a newsroom, in any order" {
         CliInvocation.New { path: "a.freemix", name: DEFAULT_SHOW_NAME, newsroom: true, font: .Some("/f/News.ttf"), font_bold: .None }
     assert parse_cli(["new", "a.freemix", "--font-bold", "My Bold.otf", "--font", "-News.ttf", "--name", "News", "--newsroom"].to_vec())? ==
         CliInvocation.New { path: "a.freemix", name: "News", newsroom: true, font: .Some("-News.ttf"), font_bold: .Some("My Bold.otf") }
+}
+
+test "args: new saves a portrait show at its exact rate and refuses invalid video before creating files" {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
+        let path = "/portrait.freemix"
+        let created = run_cli(["new", path, "--video", "1080x1920@60000/1001", "--name", "Phone"].to_vec())
+        assert created.exit_code == 0
+        let p = load_session(path)?.project
+        assert p.name == "Phone" && p.settings.video.dims == freemix.types.VideoDimensions { width: 1080, height: 1920 }
+        assert p.settings.frame_rate == freemix.types.FPS_5994 && p.settings.video.rate == p.settings.frame_rate
+        let bad = run_cli(["new", "/bad.freemix", "--video", "1080x1920@60/0"].to_vec())
+        assert bad.exit_code == 2 && bad.stderr.contains("--video")
+        assert !(std.sys.Fs.exists("/bad.freemix")?)
+    }
+    assert new_refusal(["new", "x", "--video", "10x20@30/1", "--video", "30x40@25/1"]) == "--video is repeated"
+    assert new_refusal(["new", "x", "--video", "--newsroom"]) == "missing value for --video"
+    assert new_refusal(["new", "x", "--newsroom", "--video", "10x20@30/1"]) == NEWSROOM_VIDEO
 }
 
 test "args: new refuses font options that are repeated, empty or alone" {

@@ -5,7 +5,7 @@ from web_daemon import Daemon
 from frame_judge import Frames
 from wasm_daemon import Session, Show, expect, judge, module, pace, passed
 
-TEXT, CUTTER, SPIN, REFUSED, TITLE, ENDS = 1, 2, 3, 4, 5, 6
+TEXT, CUTTER, SPIN, REFUSED, TITLE, ENDS, GUARDED = 1, 2, 3, 4, 5, 6, 7
 
 # Cuts four times with waits, says what it does, then asks for an input that is not there.
 MODULE = """(module
@@ -65,17 +65,39 @@ def tried(show, script, *words, **more): return show.asked("script", "try", str(
 def commands(trial, verdict="accepted"): return [(r["at"], r["text"]) for r in trial["lines"] if r.get("verdict") == verdict]
 
 
+def play(show, script, trial):
+    """Compare the saved run with the frame numbers and messages of its trial."""
+    expect(not show.log_of(script), "the script ran before")
+    show.script("script", "run", str(script))
+    show.until("the run ends", lambda: show.run_state(script) in ("idle", "faulted"), 30)
+    rows = show.asked("script", "log", str(script), "after:0")["log"]["lines"]
+    acted = [r["frame"] for r in rows if r["kind"] == "acted"]
+    want = sorted({at for at, _ in commands(trial)})
+    offsets = [f - acted[0] for f in acted]
+    expect(offsets == want, "frames of the run %s, of the trial %s" % (offsets, want))
+    said = [r["text"] for r in rows if r["kind"] == "said"]
+    expect(said == [r["text"] for r in trial["lines"] if r["kind"] == "said"], "the run said %s" % said)
+    if trial["state"] == "failed":
+        expect(rows[-1]["kind"] == "failed" and trial["issue"] in rows[-1]["text"] and show.run_state(script) == "faulted",
+               "the run ended with %s, the trial with %s" % (rows[-1], trial["issue"]))
+    else:
+        expect(rows[-1]["kind"] == "done" and show.run_state(script) == "idle", "the run ended with %s" % rows[-1])
+    return rows
+
+
 def main():
     show = Show("try", media=("--native-media",))
     Daemon.make_title(show)
     path = os.path.join(WORK, "ends.wat")
     open(path, "w").write(MODULE)
-    make = lambda n, name, *source: show.script("script", "create", *source[:-1], str(n), name, *source[-1:], "--as-admin")
     show.script("script", "create", str(TEXT), "Text", "text:cut 2\nwait 12\ncut 3\nwait 200\ncut 1\n", "--as-admin")
     show.script("script", "create", str(REFUSED), "Refused", "text:cut 2\nwait 5\nmute 1\npreview 99\n", "--as-admin")
     for n, name in ((CUTTER, "cutter"), (SPIN, "spin")): show.script("script", "create", "--wasm", module(name), str(n), name, "--as-admin")
     show.script("script", "create", "--wat", path, str(ENDS), "Ends", "--as-admin")
     show.script("script", "create", str(TITLE), "Title", 'text:title_text 5, 1, "x"\n', "--as-admin")
+    # The first cut is refused by our own transition, independent of daemon timing.
+    guarded = "transition fade, 3, 3\nlet ok = try cut 4\nif not ok\nmute 1\nwait 4\ncut 4\nend\n"
+    show.script("script", "create", str(GUARDED), "Guarded", "text:" + guarded, "--as-admin")
     # A title on Program: a picture that moves by itself would show nothing.
     show.switch("preview", {"input": 5})
     show.switch("cut")
@@ -93,42 +115,38 @@ def main():
     cutter = tried(show, CUTTER)
     endless = tried(show, SPIN)
     refused = tried(show, REFUSED)
+    retry = tried(show, GUARDED)
     took = time.monotonic() - began
     seen, now = pictures.end(), show.status()
     expect(len(seen) == 1 and seen == start.seen, "the Program picture changed %d times" % (len(seen) - 1))
     expect("journal/journal.log" in before and "project.json" in before, "the files of the project: %s" % sorted(before))
     expect(files(show) == before, "files changed: %s" % sorted(k for k in set(before) | set(files(show)) if before.get(k) != files(show).get(k)))
     expect((now["revision"], now["realized_program"]) == (at["revision"], at["realized_program"]), "the show changed: %s" % now)
-    expect(all(show.run_state(n) == "idle" for n in range(1, 7)) and all(not show.log_of(n) for n in range(1, 7)), "a trial left a run or a log")
+    expect(all(show.run_state(n) == "idle" and not show.log_of(n) for n in range(1, GUARDED + 1)), "a trial left a run or a log")
     expect(text["state"] == "done" and commands(text) == [(0, "cut 2"), (12, "cut 3"), (212, "cut 1")] and text["waits"] == 2, "text: %s" % text)
     expect(cutter["state"] == "cut" and cutter["issue"] == "rows" and len(cutter["lines"]) == 128, "cutter: %s" % str(cutter)[:600])
     expect(endless["state"] == "failed" and endless["issue"].startswith("script_failed:instructions:") and endless["instructions"] > 10**6, "endless: %s" % endless)
     expect([at for at, _ in commands(module_ends)] == [0, 7, 15, 24] and commands(module_ends, "dropped") == [(34, "cut 1")], "the module: %s" % module_ends)
     expect(refused["state"] == "failed" and commands(refused, "dropped") == [(5, "mute 1")] and commands(refused, "refused") == [(5, "preview 99")], "refused: %s" % refused)
-    passed("five scripts were tried in %.1f s: revision %d, %d files and %d reads of the Program picture are the same" % (took, at["revision"], len(before), pictures.count))
+    expect(retry["state"] == "done" and commands(retry) == [(0, "transition fade, 3, 3"), (0, "mute 1"), (4, "cut 4")] and
+           commands(retry, "refused") == [(0, "cut 4")] and retry["lines"][1].get("code") == "conflict", "guarded trial: %s" % retry)
+    passed("six scripts were tried in %.1f s: revision %d, %d files and %d reads of the Program picture are the same" % (took, at["revision"], len(before), pictures.count))
 
     # The same scripts for real, on the same show.
     for script, trial in ((ENDS, module_ends), (TEXT, text)):
         watch = Session(show, show.keys["viewer"])
-        since = show.asked("script", "log", str(script), "after:0")["log"]["lines"]
-        expect(not since, "the script ran before")
-        show.script("script", "run", str(script))
-        show.until("the run ends", lambda: show.run_state(script) in ("idle", "faulted"), 30)
-        rows = show.asked("script", "log", str(script), "after:0")["log"]["lines"]
-        acted = [r["frame"] for r in rows if r["kind"] == "acted"]
-        want = sorted({at for at, _ in commands(trial)})
-        expect([f - acted[0] for f in acted] == want, "frames of the run %s, of the trial %s" % ([f - acted[0] for f in acted], want))
-        said = [r["text"] for r in rows if r["kind"] == "said"]
-        expect(said == [r["text"] for r in trial["lines"] if r["kind"] == "said"], "the run said %s" % said)
+        play(show, script, trial)
         end = show.status()["revision"]
         watch.read(lambda: '"revision": %d' % end in json.dumps(watch.batches))
         cuts = programs(watch.batches)
         expect(cuts == [int(t.split()[1]) for _, t in commands(trial)], "the run cut to %s, the trial listed %s" % (cuts, commands(trial)))
-        if trial["state"] == "failed":
-            expect(rows[-1]["kind"] == "failed" and trial["issue"] in rows[-1]["text"] and show.run_state(script) == "faulted", "the run ended with %s, the trial with %s" % (rows[-1], trial["issue"]))
         watch.close()
     expect(module_ends["state"] == "failed" and commands(module_ends, "refused")[0][1] == "cut 99", "module: %s" % module_ends)
     passed("run for real, a module and a text did what their trials listed: the same cuts on the same frames, the same words and the same end")
+    rows = play(show, GUARDED, retry)
+    expect([r["text"] for r in rows if r["kind"] == "acted"] == ["2 actions, 1 handled refusal (conflict)", "1 action"], "guarded log: %s" % rows)
+    show.until("the delayed retry reached Program", lambda: show.status()["realized_program"] == 4)
+    passed("a busy switcher refused one cut, the fallback ran and the retry reached Program four frames later")
 
     # Rights, and an agent.
     trial = tried(show, TITLE)

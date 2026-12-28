@@ -1,6 +1,7 @@
 """The control room in a real browser: pictures, switching, sound and outputs, each checked at the show itself."""
 import json, os, statistics, time
 from web_cdp import WORK, check, server, story, wait
+from web_guides import project_guides
 
 LIVE = "!!document.querySelector('#room[data-link=live]')"
 
@@ -17,14 +18,27 @@ def pictures(page):
     return page.run("Number(document.getElementById('picture').dataset.count||0)")
 
 
-# The colour in the middle of the upper half of a cell: Preview, Program or an input's tile.
-COLOUR = """(where=>{const k=document.createElement('canvas'),p=document.getElementById('picture');k.width=p.width;k.height=p.height;const c=k.getContext('2d',{willReadFrequently:true});c.drawImage(p,0,0);const t=[...document.querySelectorAll('#tiles .tile')].findIndex(b=>b.dataset.input==where);
-const [x,y]=where==='preview'?[130,60]:where==='program'?[450,60]:[t%%4*160+65,180+Math.floor(t/4)*90+30];return [...c.getImageData(x,y,1,1).data].slice(0,3)})(%s)"""
+# Compare every bus with its tile on the same decoded sheet. Two CDP reads
+# can straddle a new frame of the moving cameras.
+COLOURS = """(pairs=>{
+  const k=document.createElement('canvas'),p=document.getElementById('picture');
+  k.width=p.width;k.height=p.height;
+  const c=k.getContext('2d',{willReadFrequently:true});c.drawImage(p,0,0);
+  const tiles=[...document.querySelectorAll('#tiles .tile')];
+  const rgb=(x,y)=>[...c.getImageData(x,y,1,1).data].slice(0,3);
+  return pairs.map(([bus,id])=>{
+    const t=tiles.findIndex(b=>b.dataset.input===String(id));
+    return [bus,id,rgb(bus==='preview'?130:450,60),t<0?null:rgb(t%%4*160+65,180+Math.floor(t/4)*90+30)];
+  });
+})(%s)"""
+
+
+def matches(samples):
+    return all(b is not None and all(abs(x - y) < 40 for x, y in zip(a, b)) for _, _, a, b in samples)
 
 
 def alike(page, bus, tile):
-    a, b = page.run(COLOUR % json.dumps(bus)), page.run(COLOUR % json.dumps(str(tile)))
-    return all(abs(x - y) < 40 for x, y in zip(a, b))
+    return matches(page.run(COLOURS % json.dumps([[bus, tile]])))
 
 
 def run(browser, held):
@@ -37,6 +51,7 @@ def run(browser, held):
     ink = page.run("(()=>{const p=document.getElementById('picture'),c=document.createElement('canvas');c.width=p.width;c.height=p.height;const x=c.getContext('2d',{willReadFrequently:true});x.drawImage(p,0,0);const d=x.getImageData(0,0,c.width,c.height).data;"
                    "const s=new Set();for(let i=0;i<d.length;i+=404)s.add(d[i]>>5<<6|d[i+1]>>5<<3|d[i+2]>>5);return s.size})()")
     check("the multiview shows real pictures", ink > 4, "%d colours, first after %.2f s" % (ink, first))
+    project_guides(page, probe, room=True)
     was, start = pictures(page), time.monotonic()
     time.sleep(5)
     rate = (pictures(page) - was) / (time.monotonic() - start)
@@ -63,7 +78,8 @@ def run(browser, held):
 
     now = probe.ask("state")
     time.sleep(1)
-    check("both pictures are what their labels say", alike(page, "program", now["program"]) and alike(page, "preview", now["preview"]))
+    samples = page.run(COLOURS % json.dumps([[bus, now[bus]] for bus in ("program", "preview")]))
+    check("both pictures are what their labels say", matches(samples), samples)
     check("the picture follows a click", max(drawn) < 1500, "median %.0f ms, worst %.0f ms" % (statistics.median(drawn), max(drawn)))
 
     print("only the keyboard")

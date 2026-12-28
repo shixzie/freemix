@@ -9,6 +9,24 @@ namespace freemix_rejoin_probe
 pub fn main() -> u8 needs { std.sys.Host } {
     let args = std.os.args()
     if provide { freemix.vetting.VetSys } { freemix_studio_main.try_input_command(args) } is .Some(code) { return code }
+    // Exercise the real offline launcher, including its file-checking child.
+    // The interactive `project open` command belongs to Studio itself.
+    if !args.is_empty() && args[0] == "project" {
+        let command = freemix_studio_main.parse_project_command(args) catch {
+            fault => {
+                std.sys.Stdio.eprintln(fault.message)
+                return 2u8
+            }
+        }
+        let .Some(request) = command else { return 2u8 }
+        if request.action is .Launch { .. } { return 2u8 }
+        let result = provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } {
+            provide { freemix.vetting.FileTrial.Live(freemix.vetting.vet_launch_brief()) } { freemix_studio_main.run_project_disk(request) }
+        }
+        if !result.stderr.is_empty() { std.sys.Stdio.eprintln(result.stderr) }
+        if !freemix_studio_main.studio_write_stdout(result.stdout) { return 1u8 }
+        return result.exit_code
+    }
     // `opens WORD PATH`: how Studio opens a file that someone else made.
     if args.len() == 3 && args[0] == "opens" {
         let why = provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys } { provide { freemix.vetting.FileTrial.Live(freemix.vetting.vet_launch_brief()) } { freemix_studio_main.studio_opens(args[1], args[2]) } }

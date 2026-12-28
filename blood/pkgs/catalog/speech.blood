@@ -14,24 +14,14 @@ pub fn speech_name(slot: str) -> bool { SPEECH_NAMES.any({ n => n == slot }) }
 
 priv const SPEECH_KEPT: u64 = 8_192
 
-priv struct SpeechRule { source: Vec<CatalogPart>, text: Vec<CatalogPart>, forms: Vec<Vec<CatalogPart>>, weight: u64 }
-
 pub struct CatalogSpeech {
     pub tag: str = ""
     pub rtl: bool = false
     display: DisplayLocale = DisplayLocale {}
     whole: std.Map<str, str> = std.Map.new()
-    rules: Vec<SpeechRule> = []
-    /// Rules by the first two bytes of their text, and those that start with a value.
-    starts: std.Map<str, Vec<u64>> = std.Map.new()
-    open: Vec<u64> = []
+    patterns: CatalogPatterns = CatalogPatterns {}
     /// Texts that were asked for before. "" means that no message fits.
     known: std.Map<str, str> = std.Map.new()
-}
-
-priv fn speech_start(text: str) -> str {
-    if text.len() < 2 { return "" }
-    std.enc.hex_str_in(std.bytes.of_str(text).view_of()[0..2], .Lower)
 }
 
 /// The speech of a table in the program, `(English, translation)` with `{name}` for values.
@@ -50,25 +40,21 @@ pub fn catalog_pairs_speech(tag: str, surface: str, rows: [(str, str)]) -> Catal
 /// The texts of one surface of a loaded file, ready to be asked for often.
 pub fn catalog_speech(c: Catalog, surface: str) -> CatalogSpeech {
     let out = CatalogSpeech { tag: c.tag.clone(), rtl: c.rtl, display: display_locale(c.tag) }
-    for row in c.spoken { if row.0 == surface && !out.whole.contains(row.1) { let _ = out.whole.insert(row.1.clone(), row.2.clone()) } }
-    for rule in c.rules {
-        // A pattern of only marks fits everything and says nothing.
-        if rule.surface != surface || scan_wordless(rule.source.view_of()) { continue }
-        let at = out.rules.len()
-        let start = if rule.source.is_empty() || rule.source[0].slot { "" } else { speech_start(rule.source[0].text) }
-        if start.is_empty() { out.open.push(at) }
-        else {
-            let list = out.starts.get_cloned(start) ?? []
-            list.push(at)
-            let _ = out.starts.insert(start, list)
-        }
-        out.rules.push(SpeechRule { source: rule.source.clone(), text: rule.text.clone(), forms: rule.forms.clone(), weight: catalog_weight(rule.source.view_of()) })
+    for page in c.surfaces {
+        if page.name != surface { continue }
+        out.whole = page.whole.clone()
+        out.patterns = page.patterns.clone()
+        break
     }
     out
 }
 
 /// The text in the loaded language, or as it came.
-pub fn CatalogSpeech.say(mut s: CatalogSpeech, text: str) -> str { s.display.restyle_units(s.fit(text, 4) ?? text.clone()) }
+pub fn CatalogSpeech.say(mut s: CatalogSpeech, text: str) -> str {
+    if s.whole.len() == 0 && s.patterns.rules.is_empty() { return s.display.restyle_units(text) }
+    let .Some(translated) = s.fit(text, 4) else { return s.display.restyle_units(text) }
+    display_units(s.display, translated) ?? translated
+}
 
 /// No texts of its own, only the numbers as this language writes them.
 pub fn catalog_numbers(tag: str) -> CatalogSpeech { CatalogSpeech { display: display_locale(tag) } }
@@ -76,6 +62,7 @@ pub fn catalog_numbers(tag: str) -> CatalogSpeech { CatalogSpeech { display: dis
 /// None when no message fits, not even a part of the text.
 priv fn CatalogSpeech.fit(mut s: CatalogSpeech, text: str, depth: u64) -> Option<str> {
     if !speech_letters(text) { return .None }
+    if s.whole.get_cloned(text) is .Some(found) { return .Some(found) }
     if s.known.get_cloned(text) is .Some(kept) { return if kept.is_empty() { .None } else { .Some(kept) } }
     let out = s.fresh(text, depth)
     if s.known.len() >= SPEECH_KEPT { s.known = std.Map.new() }
@@ -99,7 +86,6 @@ priv fn speech_letters(text: str) -> bool {
 }
 
 priv fn CatalogSpeech.fresh(mut s: CatalogSpeech, text: str, depth: u64) -> Option<str> {
-    if s.whole.get_cloned(text) is .Some(found) { return .Some(found) }
     // No message has this mark inside, so it is never part of a value.
     let joined = text.contains(SCAN_JOIN)
     if !joined && s.ruled(text, depth) is .Some(found) { return .Some(found) }
@@ -107,8 +93,9 @@ priv fn CatalogSpeech.fresh(mut s: CatalogSpeech, text: str, depth: u64) -> Opti
     let at = speech_split(text)
     if joined && at > 0 && std.text.count(text[0..at], SCAN_JOIN) == std.text.count(text[at..text.len()], SCAN_JOIN) { return s.fit(text[0..at].clone(), depth) }
     if !joined && at > 0 {
-        if s.whole.get_cloned(text[0..at].clone()) is .Some(found) { return .Some(found) }
-        if s.ruled(text[0..at].clone(), depth) is .Some(found) { return .Some(found) }
+        let english = text[0..at].clone()
+        if s.whole.get_cloned(english) is .Some(found) { return .Some(found) }
+        if s.ruled(english, depth) is .Some(found) { return .Some(found) }
     }
     if depth == 0 { return .None }
     for mark in SPEECH_JOINS {
@@ -138,34 +125,38 @@ priv fn speech_split(text: str) -> u64 {
     at
 }
 
-priv fn CatalogSpeech.ruled(mut s: CatalogSpeech, text: str, depth: u64) -> Option<str> {
-    let list = s.starts.get_cloned(speech_start(text)) ?? []
-    for i in s.open { list.push(i) }
+priv fn speech_match(p: CatalogPatterns, text: str) -> Option<(u64, Vec<(str, str)>)> {
+    let cursor = candidates(p, text)
     let best: Option<u64> = .None
     let found: Vec<(str, str)> = []
     let tie = false
-    for i in list {
-        let weight = s.rules[i].weight
-        if weight < 2 || (best is .Some(b) && weight < s.rules[b].weight) { continue }
-        let .Some(values) = catalog_match(s.rules[i].source.view_of(), text) else { continue }
+    while next_candidate(p, mut cursor, true) is .Some(i) {
+        let weight = p.rules[i].weight
+        if !p.rules[i].spoken || weight > text.len() || (best is .Some(b) && weight < p.rules[b].weight) { continue }
+        let .Some(values) = catalog_match(p.rules[i].source.view_of(), text) else { continue }
         // What counts is a number, never "3 plugins, on 1".
-        if !s.rules[i].forms.is_empty() && !values.is_empty() && !speech_number(values[catalog_count_at(values.view_of())].1) { continue }
-        if best is .Some(b) && weight == s.rules[b].weight {
+        if p.rules[i].plural && !values.is_empty() && !speech_number(values[catalog_count_at(values.view_of())].1) { continue }
+        if best is .Some(b) && weight == p.rules[b].weight {
             // Two messages with the same words that say the same are no doubt.
-            if catalog_fill(s.rules[b].text.view_of(), found.view_of(), false) != catalog_fill(s.rules[i].text.view_of(), values.view_of(), false) { tie = true }
+            if catalog_fill(p.rules[b].forms[0].view_of(), found.view_of(), false) != catalog_fill(p.rules[i].forms[0].view_of(), values.view_of(), false) { tie = true }
             continue
         }
         tie = false
         best = .Some(i)
-        found = values.clone()
+        found = values
     }
     let .Some(at) = best else { return .None }
     if tie { return .None }
-    let values: Vec<(str, str)> = []
-    for row in found {
-        let value = s.display.restyle(row.1)
-        if depth > 0 && !speech_name(row.0) && s.fit(row.1, depth - 1) is .Some(said) { value = said }
-        values.push((row.0.clone(), value))
+    .Some((at, found))
+}
+
+priv fn CatalogSpeech.ruled(mut s: CatalogSpeech, text: str, depth: u64) -> Option<str> {
+    let .Some((at, found)) = speech_match(s.patterns, text) else { return .None }
+    let values = found
+    let form = catalog_form_at(s.patterns.rules[at], s.tag, values.view_of())
+    for row in mut values {
+        if depth > 0 && !speech_name(row.0) && s.fit(row.1, depth - 1) is .Some(said) { row.1 = said }
+        else if display_number(s.display, row.1) is .Some(number) { row.1 = number }
     }
-    .Some(catalog_fill(catalog_form(s.tag, s.rules[at].text, s.rules[at].forms, found.view_of()).view_of(), values.view_of(), s.rtl))
+    .Some(catalog_fill(s.patterns.rules[at].forms[form].view_of(), values.view_of(), s.rtl))
 }

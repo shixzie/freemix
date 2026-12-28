@@ -2,6 +2,7 @@ namespace freemix_cli_main
 
 priv struct RoutingArgs {
     action: freemix.routing.Action
+    as_admin: bool
     json: bool
     expected: Option<u64>
     key: Option<str>
@@ -39,6 +40,7 @@ priv fn routing_words(command: str) -> Option<Vec<str>> {
 
 priv fn routing_args(prefix: Vec<str>, rest: [str], remote: bool) -> RoutingArgs fails { CliUsageError } {
     let words = prefix.clone()
+    let as_admin = false
     let json = false
     let expected: Option<u64> = .None
     let timeout: Option<u64> = .None
@@ -49,6 +51,7 @@ priv fn routing_args(prefix: Vec<str>, rest: [str], remote: bool) -> RoutingArgs
         let option = rest[i]
         match option {
             "--json" if !json => json = true,
+            "--as-admin" if remote && !as_admin => as_admin = true,
             "--key" if key.is_none() && i + 1 < rest.len() => {
                 i += 1
                 if (try freemix.protocol.validate_request_id(rest[i])).is_err() || rest[i].starts_with("--") {
@@ -74,6 +77,9 @@ priv fn routing_args(prefix: Vec<str>, rest: [str], remote: bool) -> RoutingArgs
     }
     actions.push(freemix.routing.parse(words) catch { e => fail remote_usage(e.message) })
     let action = actions[0].clone()
+    if as_admin && !(action is .Shortcut(.Invoke { .. })) {
+        fail remote_usage("--as-admin applies only to shortcut run here")
+    }
     if (expected.is_some() || key.is_some()) && action.payload().is_none() { fail remote_usage("only changes take --expect or --key") }
     let following: Vec<freemix.protocol.BankCommand> = []
     if actions.len() > 1 {
@@ -83,7 +89,7 @@ priv fn routing_args(prefix: Vec<str>, rest: [str], remote: bool) -> RoutingArgs
             } else { fail remote_usage("--then chains up to 32 live mix actions in a local rehearsal") }
         }
     }
-    RoutingArgs { action, json, expected, key, following, timeout_ms: timeout ?? DEFAULT_REMOTE_TIMEOUT_MS }
+    RoutingArgs { action, as_admin, json, expected, key, following, timeout_ms: timeout ?? DEFAULT_REMOTE_TIMEOUT_MS }
 }
 
 @derive(std.Json)

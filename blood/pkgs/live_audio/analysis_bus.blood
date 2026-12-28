@@ -1,0 +1,63 @@
+namespace freemix.live_audio
+
+// A processed project bus already has a block in the rack stage. A flat
+// bus at unity is exactly Master. Only another gain needs private samples.
+priv enum BusReading { Pending, Master, Stage { from: u64 }, Scaled }
+
+priv struct BusSignal {
+    id: u64
+    node: u64
+    reading: BusReading = .Pending
+    level: Option<f32> = .None
+    samples: Vec<f32>
+}
+
+priv fn select_bus_signals(mut a: LiveAudio, signals: [freemix.types.AnalysisSettings]) {
+    let next: Vec<BusSignal> = []
+    for s in signals {
+        let .Bus { bus } = s.tap else { continue }
+        if next.any({ row => row.id == bus }) { continue }
+        let .Some(node) = a.project.index.lookup(bus) else { continue }
+        let kept = false
+        for i in 0..a.bus_signals.len() {
+            if a.bus_signals[i].id == bus && a.bus_signals.try_remove(i) is .Some(old) {
+                next.push(move old)
+                kept = true
+                break
+            }
+        }
+        if !kept { next.push(BusSignal { id: bus, node, samples: zeros(a.block.len()) }) }
+    }
+    a.bus_signals = move next
+}
+
+@budget(max_heap_allocs: 0)
+priv fn save_bus_signals(mut a: LiveAudio, n: u64) {
+    for s in mut a.bus_signals {
+        let gain = a.project.gain[s.node].to_f32()
+        let glide = Ramp { from: s.level ?? gain, to: gain }
+        s.level = .Some(gain)
+        if stage_sound(a.stage, s.node, 0, n) is .Some(from) {
+            s.reading = .Stage { from }
+        } else if is_unity(glide) {
+            s.reading = .Master
+        } else {
+            for i in 0..n { s.samples[i] = a.mixes[0].samples[i] }
+            apply_cut(mut s.samples[0..n], glide)
+            s.reading = .Scaled
+        }
+    }
+}
+
+priv fn bus_signal(a: LiveAudio, id: u64) -> Option<[f32]> {
+    for s in a.bus_signals {
+        if s.id != id { continue }
+        return match s.reading {
+            .Pending => .None
+            .Master => .Some(a.master())
+            .Stage { from } => .Some(a.stage.sound[from..from + a.length])
+            .Scaled => .Some(s.samples[0..a.length])
+        }
+    }
+    .None
+}

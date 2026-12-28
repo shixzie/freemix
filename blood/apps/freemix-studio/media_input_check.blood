@@ -1,0 +1,62 @@
+namespace freemix_studio_main
+
+/// Snapshot checks use a private window. No control on it has a session.
+priv fn check_output_page(page: OutputPage) -> bool needs { OutputKit, StudioWords, freemix.desktop.AppKit } fails { OutputsError } {
+    match page {
+        .Mixes | .Stingers => check_mix_pages()?,
+        .Playlist => check_playlist_page()?,
+        .Inputs => check_input_page()?,
+        .Designer | .Presenter | .MediaLists | .Triggers | .Sources => {
+            let b = build_board()?
+            defer {
+                OutputKit.close(b.win)
+                OutputKit.release(b.win)
+            }
+            set_page(mut b, window_page(page))
+            if page == .Designer { return check_designer(mut b) }
+            if page == .Triggers { return check_trigger_board(mut b) }
+            if page == .Sources { return check_sources_page(mut b) }
+            if page == .Presenter { check_presenter(mut b) } else { check_list_board(mut b) }
+        }
+        _ => true,
+    }
+}
+
+priv fn check_page_click(mut b: Board, buttons: Vec<PluginDeskButton>, tag: i64) -> bool needs { OutputKit, StudioWords } {
+    for row in buttons {
+        if row.tag != tag { continue }
+        if OutputKit.covered(row.view) || !OutputKit.enabled(row.view) { return false }
+        OutputKit.click(row.view, .None)
+        return take_input(mut b, freemix.studio_admin.OutputView {}, 1_000).natives == [tag]
+    }
+    false
+}
+
+priv fn check_presenter(mut b: Board) -> bool needs { OutputKit, StudioWords } {
+    let p = build_presenter_pane(author_root(b, .Presenter), b.picks)
+    let bitmap = image.bmp_encode(image.Image { w: 1, h: 1, pixels: [15, 60, 150, 255] }) ?? []
+    let m = PresenterMount { names: [(40u64, "Photos")], data: PresenterData {
+        online: true, role: .Some(.Operator), decks: [40], input: 40, stamp: 5,
+        slide: .Some(freemix.protocol.PagedSlide { current: 0, count: 3, title: "Tide", next: "Port", notes: "Welcome" }),
+        now: .Some(PresenterShot { page: 0, serial: 1, bitmap: bitmap.clone() }),
+        after: .Some(PresenterShot { page: 1, serial: 2, bitmap }),
+    } }
+    presenter_sync(mut m.state, m.data, 1_000)
+    paint_presenter(mut p, m, 1_000)
+    if !p.now.drawn || !p.after.drawn || OutputKit.covered(p.now.view) || OutputKit.covered(p.after.view) { return false }
+    if selected(p.decks) != .Some(40) || p.notes[0].text != "Welcome" { return false }
+
+    // Large sets have names instead of pictures. Old pixels must go.
+    m.data.now = .None
+    m.data.after = .None
+    presenter_pane_language(mut p, .Es)
+    paint_presenter(mut p, m, 1_010)
+    if !OutputKit.covered(p.now.view) || OutputKit.covered(p.now.label.view) || p.now.label.text != "Tide" { return false }
+    if OutputKit.covered(p.after.label.view) || p.after.label.text != "Port" || p.next.text != "Siguiente: Port" { return false }
+    if !check_page_click(mut b, p.buttons, SV_NEXT) { return false }
+    let jobs = std.sync.Channel.new<PresenterJob>(1)
+    defer std.sync.Channel.release(move jobs)
+    presenter_pane_pressed(p, mut m, SV_NEXT, 1_020, jobs)
+    let .Ok(.Send { order, .. }) = jobs.try_recv() else { return false }
+    order.input == 40 && order.navigation == .Next && order.stamp == m.data.stamp
+}

@@ -1,0 +1,93 @@
+namespace freemix_studio_main
+
+// A selection key travels with the scene. Local file approval, warm-up,
+// counters and the running instance are all owned by the daemon.
+priv fn visual_slots() -> Vec<DesignerSlot> {
+    let slots: Vec<DesignerSlot> = [
+        designer_slot("Control", "Save or reload before switching controls. / Guarda o recarga antes de cambiar de control.", .Pick),
+        designer_slot("Effect key", "Local selection key, never a path. / Clave de selección local, sin ruta.", .Text, 2),
+        designer_slot("Active", "Bypass without losing settings. / Omitir sin perder ajustes.", .Check),
+        designer_slot("Send audio", "The local grant must allow this source. / El permiso local debe admitir esta fuente.", .Check),
+        designer_slot("Remove effect", "Keep unrelated modulation routes. / Conserva las rutas independientes.", .Check),
+        designer_slot("Index", "0 to 255 from the plug-in inventory. / De 0 a 255 según el inventario."),
+        designer_slot("Base %", "0 to 100. Routes are added after this value. / De 0 a 100 antes de las rutas."),
+        designer_slot("Use default", "Remove this control override. / Restaurar este control.", .Check),
+    ]
+    for slot in motion_audio_slots() { slots.push(slot.clone()) }
+    slots
+}
+
+priv fn visual_values(settings: Option<freemix.types.LayerModulation>, selected: u64) -> Vec<str> {
+    let row = 0u64
+    let fx = freemix.types.VisualEffect { key: "" }
+    let a = freemix.types.AnalysisSettings {}
+    let index = ""
+    let value = ""
+    if settings is .Some(p) {
+        a = p.audio ?? a
+        if p.visual is .Some(effect) { fx = effect.clone() }
+        if selected <= fx.values.len() && selected < freemix.types.MAX_VISUAL_VALUES { row = selected }
+        if row < fx.values.len() {
+            index = "${fx.values[row].index}"
+            value = designer_decimal(fx.values[row].millionths, 4)
+        }
+    }
+    ["${row}", fx.key.clone(), designer_flag(fx.on), designer_flag(fx.sound), "off", index, value, "off",
+        motion_tap_name(a.tap), designer_decimal(a.trim, 4), designer_flag(a.follow)].to_vec()
+}
+
+priv fn visual_choices(s: DesignerState, inputs: [(str, str)], at: u64) -> Vec<(str, str)> {
+    if at == 8 { return motion_audio_choices(designer_shown(s, .Visual)[8], inputs) }
+    let out: Vec<(str, str)> = []
+    if at != 0 { return out }
+    if designer_layer(s) is .Some(l) && l.modulation is .Some(p) && p.visual is .Some(fx) {
+        for i in 0..fx.values.len() {
+            let v = fx.values[i]
+            out.push(("${i}", "${v.target()} · ${designer_decimal(v.millionths, 4)} %"))
+        }
+    }
+    if out.len() < freemix.types.MAX_VISUAL_VALUES { out.push(("${out.len()}", "New control")) }
+    out
+}
+
+priv fn visual_used(v: [str], at: u64) -> bool {
+    if at == 4 { return true }
+    if v[4] == "on" { return false }
+    if at >= 8 { return v[3] == "on" }
+    if at == 5 || at == 6 { return v[7] != "on" }
+    true
+}
+
+priv fn visual_parameter(mut fx: freemix.types.VisualEffect, v: [str]) -> Result<(), str> {
+    let row = std.num.parse_u64(v[0]) ?? freemix.types.MAX_VISUAL_VALUES
+    if row > fx.values.len() || row >= freemix.types.MAX_VISUAL_VALUES { return .Err(MOTION_STALE.clone()) }
+    if v[7] == "on" {
+        if fx.values.try_remove(row).is_none() { return .Err("Choose a saved control first.") }
+    } else if row < fx.values.len() || !v[5].is_empty() || !v[6].is_empty() {
+        let index = designer_whole(v[5], 0, 255, "Use a control index from 0 to 255.")?.to_u64()
+        let setting = freemix.types.VisualValue { index, millionths: motion_percent(v[6])? }
+        if row < fx.values.len() { fx.values[row] = setting } else { fx.values.push(setting) }
+    }
+    .Ok(())
+}
+
+priv fn visual_change(old: Option<freemix.types.LayerModulation>, v: [str]) -> Result<Option<freemix.types.LayerModulation>, str> {
+    if v.len() != 11 { return .Err(MOTION_STALE.clone()) }
+    let p = old.clone() ?? freemix.types.LayerModulation { routes: [] }
+    if v[4] == "on" {
+        p.visual = .None
+        if p.routes.is_empty() { return .Ok(.None) }
+    } else {
+        if !freemix.types.valid_visual_key(v[1]) { return .Err("Use a local effect key with letters, digits, hyphens or underscores.") }
+        let fx = p.visual.take() ?? freemix.types.VisualEffect { key: "" }
+        fx.key = v[1].clone()
+        fx.on = v[2] == "on"
+        fx.sound = v[3] == "on"
+        visual_parameter(mut fx, v)?
+        if !fx.is_valid() { return .Err("Each control index must be unique.") }
+        if fx.sound { motion_audio_edit(mut p, v[8], v[9], v[10])? }
+        p.visual = .Some(move fx)
+    }
+    if !p.is_valid() { return .Err("Remove routes to that control before deleting it.") }
+    .Ok(.Some(move p))
+}

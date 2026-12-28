@@ -140,8 +140,11 @@ priv layer PicTools(encoders: str, filters: str): freemix.process.Processes {
         let tool = !spec.stdin
         let reply = if args.contains("-encoders") { encoders.clone() }
             else if args.contains("-filters") { filters.clone() }
-            else if args.contains("-muxers") { " E mp4 x\n E matroska x\n E wav x\n" }
-            else if args.contains("-protocols") { "Output:\n  file\n" }
+            else if args.contains("-h encoder=ffv1") { "Supported pixel formats: bgr0 yuv422p10le\n" }
+            else if args.contains("-h encoder=dnxhd") { "Supported pixel formats: yuv422p\n dnxhr_hqx 4\n" }
+            else if args.contains("-h encoder=mpeg2video") { "Supported pixel formats: yuv420p yuv422p10le\n" }
+            else if args.contains("-muxers") { " E mp4 x\n E matroska x\n E wav x\n E mpegts x\n" }
+            else if args.contains("-protocols") { "Output:\n  file\n  srt\n" }
             else if args.contains("-c:v h264_qsv") && args.contains("-f framecrc") {
                 "#codec_id 0: h264\n0, 0, 0, 1, 234, 0x12345678\n0, 1, 1, 1, 60, 0x01234567\n"
             }

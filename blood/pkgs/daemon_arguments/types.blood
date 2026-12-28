@@ -180,6 +180,9 @@ pub struct DaemonConfig {
     pub stream_targets: Vec<u64> = []
     pub replay_inputs: Vec<u64> = []
     pub replay_dir: Option<str> = .None
+    /// Existing dedicated media directories, indexed by granted input.
+    pub replay_camera_dirs: Vec<(u64, str)> = []
+    pub replay_audio_channels: Option<u64> = .None
     pub replay_export_dir: Option<str> = .None
     pub replay_max_mib: Option<u64> = .None
     /// Files below it may play under exported reels.
@@ -418,8 +421,8 @@ priv fn DaemonConfig.validate_media(config: DaemonConfig) -> () fails { ArgError
 }
 
 priv fn DaemonConfig.validate_replay(config: DaemonConfig) -> () fails { ArgError } {
-    if !config.replay_inputs.is_empty() || config.replay_dir.is_some() || config.replay_export_dir.is_some() ||
-        config.replay_max_mib.is_some() || config.replay_music_dir.is_some() {
+    if !config.replay_inputs.is_empty() || !config.replay_camera_dirs.is_empty() || config.replay_dir.is_some() || config.replay_export_dir.is_some() ||
+        config.replay_max_mib.is_some() || config.replay_music_dir.is_some() || config.replay_audio_channels.is_some() {
         if !config.native_media { fail ArgError { message: "replay requires --native-media" } }
         if config.replay_dir.is_none() || config.replay_export_dir.is_none() {
             fail ArgError { message: "replay requires --replay-dir and --replay-export-dir" }
@@ -429,6 +432,14 @@ priv fn DaemonConfig.validate_replay(config: DaemonConfig) -> () fails { ArgErro
         }
         if config.replay_dir == config.replay_export_dir {
             fail ArgError { message: "replay storage and export directories must be distinct" }
+        }
+        for (input, dir) in config.replay_camera_dirs {
+            if !config.replay_inputs.contains(input) {
+                fail ArgError { message: "--replay-camera-dir needs --allow-replay for the same input" }
+            }
+            if config.replay_dir == .Some(dir.clone()) || config.replay_export_dir == .Some(dir.clone()) || config.replay_music_dir == .Some(dir.clone()) {
+                fail ArgError { message: "--replay-camera-dir needs a separate directory" }
+            }
         }
     }
 }

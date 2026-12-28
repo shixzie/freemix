@@ -139,6 +139,10 @@ test "agent production: methods have least grants and unique valid names" {
         }
         // Every method in the catalogue has a plan of the kind it declares.
         let args = "{\"list\":\"1\",\"cue\":\"2\",\"in_ms\":5,\"clock\":\"3\",\"fingerprint\":\"4\",\"value_ms\":1,\"delta_ms\":-1,\"name\":\"A\",\"kind\":\"count_up\",\"script\":\"5\",\"bytes\":3,\"data\":\"AAAA\",\"sha256\":\"${std.text.repeat("a", 64)}\",\"manifest\":\"# freemix-wasm 1\",\"zones\":[\"Europe/Madrid\"]}"
+        if spec.path == "clocks.setTempo" { args = r#"{"milli_bpm":125000}"# }
+        if spec.path == "clocks.beat" { args = r#"{"action":"halve"}"# }
+        if spec.path.starts_with("clocks.arm") { args = r#"{"quantum":"beat","input":"3","list":"1","cue":"2"}"# }
+        if spec.path is "clocks.editGrid" | "clocks.playGrid" | "clocks.armGrid" { args = agent_example_fields(spec.path) }
         if spec.path == "clocks.setTimecode" { args = "{\"zone\":\"UTC\",\"output_bus\":\"a\"}" }
         if spec.path == "scripts.put" { args = agent_wat_example() }
         if parts[0] == "data" { args = "{\"mapping\":\"lower\",\"run\":\"1\",\"input\":\"7\",\"generation\":\"1\",\"serial\":\"0\",\"row\":0,\"title_revision\":\"5\"}" }
@@ -388,4 +392,21 @@ test "data feeds: agents test, add, map, hold and take back, and a refusal says 
         let e = agent_feed_refused(fault)
         assert e.reason == .Some(fault.token()) && e.hint is .Some(hint) && !hint.is_empty()
     }
+}
+
+test "beat transport: CLI agent shares the exact grammar and a clock grant cannot arm a take" {
+    assert apt_change("clocks.setTempo", r#"{"milli_bpm":87500,"beats":3,"midi":"out"}"#) ==
+        .Some(.ProductionClock { operation: .Tempo { setup: .Some(freemix.types.TempoSetup { milli_bpm: 87_500, beats: 3, send_midi: true }) } })
+    assert apt_change("clocks.beat", r#"{"action":"nudge -0.125"}"#) ==
+        .Some(.ProductionClock { operation: .Beat { action: .Nudge { milli_bpm: -125 } } })
+    assert apt_change("clocks.beat", r#"{"action":"arm beat cut"}"#).is_none()
+    for (path, grant) in [("clocks.armCue", "automation"), ("clocks.armClip", "media"), ("clocks.armSwitch", "switch")] {
+        assert apt_specs().any({ s => s.path == path && s.grant == grant })
+    }
+    assert apt_change("clocks.armSwitch", r#"{"quantum":"phrase","duration_frames":12}"#) ==
+        .Some(.ProductionClock { operation: .Beat { action: .Arm { quantum: .Phrase, target: .Fade { duration_frames: 12 } } } })
+    assert apt_change("clocks.armClip", r#"{"quantum":"bar","input":"4"}"#) ==
+        .Some(.ProductionClock { operation: .Beat { action: .Arm { quantum: .Bar, target: .Clip { input: 4 } } } })
+    assert apt_change("clocks.armCue", r#"{"quantum":"beat","list":"2","cue":"3"}"#) ==
+        .Some(.ProductionClock { operation: .Beat { action: .Arm { quantum: .Beat, target: .Cue { list: 2, cue: 3 } } } })
 }

@@ -4,17 +4,6 @@ namespace freemix.devices
 // a service, so that a recorded conversation with a real driver can stand in
 // for the device.
 
-/// MT-safe calls on descriptors and memory that the caller owns.
-@target(os: "linux")
-pub shareable extern service V4l2Sys {
-    priv fn vls_open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } = "open";
-    priv fn vls_ask(fd: i32, request: u64, @ptr mut body: [u8]) -> i32 fails { std.os.Errno } = "ioctl";
-    priv fn vls_map(hint: u64, bytes: u64, access: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap";
-    priv fn vls_unmap(at: u64, bytes: u64) -> i32 = "munmap";
-    priv fn vls_copy(@ptr mut out: [u8], from: u64, count: u64) -> u64 = "memcpy";
-    priv fn vls_close(fd: i32) -> i32 = "close";
-}
-
 pub service V4l2Door {
     /// Read and write, never blocking.
     fn open(path: str) -> i32 fails { std.os.Errno }
@@ -26,37 +15,34 @@ pub service V4l2Door {
     fn close(fd: i32)
 }
 
-pub layer V4l2Door.Kernel: V4l2Door needs { V4l2Sys } {
+pub layer V4l2Door.Kernel: V4l2Door needs { LinuxDeviceSys } {
     fn open(path: str) -> i32 fails { std.os.Errno } {
-        // O_RDWR, O_NONBLOCK and O_CLOEXEC.
-        provide { std.mem.Arena } {
-            let name = std.ffi.CStr.from_str(path) catch { _ => fail std.os.Errno { code: 22 } }
-            V4l2Sys.vls_open(name, 0x0008_0802)?
-        }
+        // O_RDWR, O_NONBLOCK and O_CLOEXEC. Never follow a link in
+        // place of an explicitly numbered camera node.
+        linux_device_open(path, if path.starts_with("/dev/video") { 0x000a_0802 } else { 0x0008_0802 })?
     }
     fn ask(fd: i32, request: u64, mut body: [u8]) fails { std.os.Errno } {
-        for _ in 0..100 {
-            let answer = try V4l2Sys.vls_ask(fd, request, mut body)
-            match answer {
-                .Ok(_) => return,
-                .Err(std.os.Errno { code }) => if code != std.os.EINTR { fail std.os.Errno { code } },
-            }
+        // An interrupted motor write has an unknown outcome. Retrying
+        // would also bypass the owner's latest stop and expiry checks.
+        if request == freemix.io.V4L2_S_CTRL {
+            let _ = LinuxDeviceSys.vls_ask(fd, request, mut body)?
+            return
         }
-        fail std.os.Errno { code: std.os.EINTR }
+        linux_device_request(fd, request, mut body)?
     }
     fn map(fd: i32, offset: u64, bytes: u64) -> u64 fails { std.os.Errno } {
         // PROT_READ and MAP_SHARED: the driver writes, this process only looks.
-        let at = V4l2Sys.vls_map(0, bytes, 1, 1, fd, offset.to_i64())
+        let at = LinuxDeviceSys.vls_map(0, bytes, 1, 1, fd, offset.to_i64())
         if at == 0 || at > 0xffff_ffff_ffff_0000 { fail std.os.Errno { code: 12 } }
         at
     }
     fn take(at: u64, bytes: u64) -> Vec<u8> {
         let out: Vec<u8> = Vec.filled(bytes, 0u8)
-        if bytes > 0 { let _ = V4l2Sys.vls_copy(mut out, at, bytes) }
+        if bytes > 0 { let _ = LinuxDeviceSys.vls_copy(mut out, at, bytes) }
         out
     }
-    fn unmap(at: u64, bytes: u64) { let _ = V4l2Sys.vls_unmap(at, bytes) }
-    fn close(fd: i32) { if fd >= 0 { let _ = V4l2Sys.vls_close(fd) } }
+    fn unmap(at: u64, bytes: u64) { let _ = LinuxDeviceSys.vls_unmap(at, bytes) }
+    fn close(fd: i32) { if fd >= 0 { let _ = LinuxDeviceSys.vls_close(fd) } }
 }
 
 /// Writes every call to stderr as one line, `NAME ERRNO [REQUEST ASKED ANSWERED]` in hexadecimal: the

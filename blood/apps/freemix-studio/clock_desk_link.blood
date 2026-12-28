@@ -278,7 +278,7 @@ priv fn clock_link_take(mut s: ClockLink, page: freemix.protocol.ClockDeskRespon
         s.poll_at = now_ms
         return
     }
-    clock_link_finish(mut s, pages, now_ms)
+    clock_link_finish(mut s, pages, page, now_ms)
 }
 
 priv fn clock_link_unreadable(mut s: ClockLink, now_ms: u64) {
@@ -289,10 +289,10 @@ priv fn clock_link_unreadable(mut s: ClockLink, now_ms: u64) {
     s.changed = true
 }
 
-priv fn clock_link_finish(mut s: ClockLink, pages: ClockLinkPages, now_ms: u64) {
+priv fn clock_link_finish(mut s: ClockLink, pages: ClockLinkPages, page: freemix.protocol.ClockDeskResponse, now_ms: u64) {
     // The answer has no identity of its own: it is that of the connection.
     let .Some(server) = s.server.clone() else { return }
-    let next = ClockPagePicture { server, revision: std.num.max(pages.revision, s.revision), rows: pages.rows.clone(), zones: pages.zones.clone() }
+    let next = ClockPagePicture { server, tempo: page.tempo.clone(), launches: page.launches.clone(), clip_grid: page.clip_grid.clone(), revision: std.num.max(pages.revision, s.revision), rows: pages.rows.clone(), zones: pages.zones.clone() }
     let same = s.picture is .Some(old) && old == next
     if !same || s.stale || !s.problem.en.is_empty() { s.changed = true }
     s.picture = .Some(next)
@@ -448,9 +448,9 @@ priv fn clock_link_key(s: ClockLink, token: u64) -> str { "${s.nonce}-clock-${to
 priv fn clock_link_basis(s: ClockLink, command: freemix.protocol.ClockDeskCommand) -> Option<u64> {
     if s.stale { return .None }
     let .Some(picture) = s.picture else { return .None }
-    let clock = clock_page_named(command)
+    let clock = command.clock_number()
     let seen: Option<u32> = match command {
-        .Create { .. } | .RefreshZones { .. } | .Timecode { .. } => .None,
+        .Create { .. } | .RefreshZones { .. } | .Timecode { .. } | .Tempo { .. } | .Beat { .. } | .Grid { .. } | .PlayGrid { .. } => .None,
         .Operate { fingerprint, .. } | .Replace { fingerprint, .. } | .Remove { fingerprint, .. } => .Some(fingerprint),
     }
     let now: Option<u32> = .None
@@ -479,6 +479,7 @@ priv fn clock_link_send(mut s: ClockLink, epoch: u64, order: ClockPageOrder, now
     } else {
         // Other work may have moved the show since the page was painted.
         let .Some(now) = clock_link_basis(s, order.command) else { return clock_link_report(mut s, token, .Stale) }
+        if order.command.needs_revision() && now != order.revision { return clock_link_report(mut s, token, .Stale) }
         expected = now
         s.named = ClockLinkNamed { token, revision: now }
     }

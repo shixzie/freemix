@@ -443,6 +443,8 @@ span = 600 if long_run else state["seconds"] / 5
 samples = [s for s in samples if s["at"] >= start]
 windows = [[s for s in samples if start + w * span <= s["at"] < start + (w + 1) * span] for w in range(int(-(-state["seconds"] // span)))]
 print("== soak of %.0f min at %s, %s show, seed %d, daemon %s" % (state["seconds"] / 60, state.get("size"), state.get("show_kind", "mixed"), state["seed"], state.get("build", "?")))
+if "replay_limit_mib" in state:
+    print("   replay limit %d MiB for both cameras" % state["replay_limit_mib"])
 for part in (judge_end, judge_restarts, judge_resources, judge_stages, judge_clock, judge_operator, judge_whole, judge_parts, judge_received):
     print("-- " + part.__name__[6:])
     try:

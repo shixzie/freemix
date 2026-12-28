@@ -118,11 +118,11 @@ pub fn prepare_grade_preview(show: freemix.engine.ShowState, target: freemix.eng
 }
 
 /// The saved grade as the show draws it at its current frame.
-priv fn saved_grade_now(show: freemix.engine.ShowState, project: freemix.model.Project, job: GradePreviewJob, width: u64, height: u64)
+priv fn saved_grade_now(frame: OpacityFrame, show: freemix.engine.ShowState, project: freemix.model.Project, job: GradePreviewJob, width: u64, height: u64)
     -> Option<freemix.model.GradeSource> fails { VideoError } {
     let .Some(source) = job.saved else { return .None }
     let .Layer { scene, layer } = job.target else { return .Some(source) }
-    .Some(keyed_layer_grade(canvas_now(show, project, width, height)?, show, scene, layer, source)?)
+    .Some(keyed_layer_grade(frame, canvas_now(show, project, width, height)?, show, scene, layer, source)?)
 }
 
 /// Draws the target without its own grade, in the show's shape and within
@@ -137,7 +137,7 @@ pub fn snapshot_grade_preview(
     // The worker has no lock, so it gets copies of the tables. The saved grade
     // is drawn as the show draws it, which can be without its LUT.
     let before_lut: Option<freemix.color.LutTable> = .None
-    let now = saved_grade_now(show, project, job, size.0.to_u64(), size.1.to_u64()) catch { error => fail grade_preview_error(error) }
+    let now = saved_grade_now(cache.mixes.opacity, show, project, job, size.0.to_u64(), size.1.to_u64()) catch { error => fail grade_preview_error(error) }
     let before: Option<freemix.color.Grade> = .None
     let keyed: Option<freemix.model.GradeValues> = .None
     if now is .Some(source) {
@@ -236,12 +236,21 @@ priv fn ungraded_layer(
             .Input { id } => source_frame(mut cache, c, show, project, sources, id, 1)?
             .Scene { id } => scene_picture(mut cache, c, show, project, sources, id, 1)?
         }
-        if !raw { return prepared_owned(mut cache, c, show, project, sources, show.scenes[index].layers[n], move f, 1)? }
         let bare = show.scenes[index].layers[n].clone()
-        bare.mask = .None
-        bare.key = .None
-        bare.matte = .None
-        bare.effects = []
+        if raw {
+            bare.mask = .None
+            bare.key = .None
+            bare.matte = .None
+            bare.effects = []
+        } else {
+            let (_, first, end) = frame_offsets(cache.mixes.opacity, c, show, scene, wanted)
+            let at: Option<freemix.animation.ClipPosition> =
+                if show.scenes[index].animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
+            let area = layer_area(c, show, bare)?
+            if !pose_material(area, show.scenes[index], mut bare, at, cache.mixes.opacity.adjustments[first..end])? {
+                fail VideoError.InvalidLayer(wanted.value)
+            }
+        }
         return prepared_owned(mut cache, c, show, project, sources, bare, move f, 1)?
     }
     fail VideoError.InvalidLayer(wanted.value)

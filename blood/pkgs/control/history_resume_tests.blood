@@ -1,0 +1,281 @@
+namespace freemix.control
+
+// Studio misses the whole edit and the following live actions. Reconnect
+// from the actual client cursor, passing each batch through the wire codec.
+priv fn history_resume(core: ControlCore, mut replica: freemix.client.Replica, expired: bool = false)
+    fails { freemix.protocol.WireError, freemix.client.ClientError } {
+    let req = at_request(.Admin)
+    req.resume_cursor = replica.cursor()
+    let reply = control_handshake_core(core, pc_caller(.Admin), req)
+    if expired {
+        assert reply.response.outcome is .Snapshot { .. }
+        let .Some(.SnapshotData(snapshot)) = reply.initial else { assert false; return }
+        let line = freemix.protocol.encode_server_line(.Snapshot(snapshot))?
+        let .Snapshot(read) = freemix.protocol.decode_server_line(line)? else { assert false; return }
+        replica.install_snapshot(read)
+    } else {
+        assert reply.response.outcome is .Resume { .. }
+        let .Some(.ResumeBatches(batches)) = reply.initial else { assert false; return }
+        assert batches.len() == core.revision() - replica.revision
+        for batch in batches {
+            let line = freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))?
+            let .DurableEventBatch(read) = freemix.protocol.decode_server_line(line)? else { assert false; return }
+            replica.apply_durable_batch(read)?
+        }
+    }
+    let latest = core.snapshot()
+    assert replica.revision == latest.revision && replica.last_edit_history == .Some(latest.edit_history)
+    let .Some(seen) = replica.snapshot else { assert false; return }
+    assert seen.edit_history == latest.edit_history && seen.edit_locks == latest.edit_locks
+    assert seen.desired_program == latest.desired_program && seen.desired_preview == latest.desired_preview
+}
+
+// Compare saved settings separately from the moving buses and playlist
+// clock. Reserving a new ID is permanent, even after undo.
+priv fn history_settings(core: ControlCore) -> freemix.model.Project {
+    let settings = project_from_show(core.project_template, core.show())
+    settings.main_mix = .None
+    settings.playlist.observed_frame = 0
+    settings.id_marks = .None
+    settings
+}
+
+priv fn history_cycle(mut core: ControlCore, edit: freemix.protocol.CommandPayload)
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
+    fails { freemix.protocol.WireError, freemix.ingress.AuthorityError, freemix.client.ClientError } {
+    let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+    replica.install_snapshot(core.snapshot())
+    let before = history_settings(core)
+    let admin = pc_caller(.Admin)
+    let live = pc_caller(.Operator)
+    let _ = aat_commit(mut core, admin, "edit", edit)?
+    let after = history_settings(core)
+    assert before != after
+    let undo = core.snapshot().edit_history
+    assert undo.can_undo() && !undo.can_redo()
+    let _ = aat_commit(mut core, live, "select", .SelectPreview { input: pc_id(3) })?
+    let _ = aat_commit(mut core, live, "take", .Cut)?
+    let _ = core.tick_in_place(1, 33)
+    history_resume(core, mut replica)?
+    assert replica.last_edit_history == .Some(undo)
+    let .Some(known) = replica.last_edit_history else { assert false; return }
+    let _ = aat_commit(mut core, admin, "undo", .Undo { expected_edit: known.next_undo ?? 0 })?
+    assert history_settings(core) == before && core.snapshot().desired_program == pc_id(3)
+    let redo = core.snapshot().edit_history
+    assert redo.can_redo() && redo.next_redo == known.next_undo
+    let _ = aat_commit(mut core, live, "return", .Cut)?
+    let _ = core.tick_in_place(2, 66)
+    history_resume(core, mut replica)?
+    assert replica.last_edit_history == .Some(redo)
+    let .Some(ready) = replica.last_edit_history else { assert false; return }
+    let _ = aat_commit(mut core, admin, "redo", .Redo { expected_edit: ready.next_redo ?? 0 })?
+    assert history_settings(core) == after && core.snapshot().desired_program == pc_id(1)
+    let _ = aat_commit(mut core, live, "next", .SelectPreview { input: pc_id(4) })?
+    let _ = core.tick_in_place(3, 99)
+    history_resume(core, mut replica)?
+    assert replica.last_edit_history == .Some(undo)
+    assert core.snapshot().desired_preview == pc_id(4) && core.snapshot().frame == 3
+    assert core.show().playlist.observed_frame == 3
+}
+
+test "history reconnect: scene grade DSP cue list trigger title and overlay survive live switching" {
+    provide { AatHost } {
+        for desk in aat_desks() {
+            let core = aat_loose()?
+            history_cycle(mut core, aat_edit(desk, core.show()))?
+            assert aat_holds(desk, core.show())
+        }
+    }
+}
+
+// A repeatable draw from six editing desks. No edit allocates a resource.
+// The highest issued edit ID remains reserved even after all the undos.
+priv fn history_draw(show: freemix.engine.ShowState, step: u64, pick: u64) -> freemix.protocol.CommandPayload {
+    let name = "Take ${step}"
+    match pick % 6 {
+        0 => .RenameInput { input: pc_id(1 + pick / 6 % 4), name },
+        1 => .SceneLifecycle { request: .Rename { scene: freemix.protocol.WireSceneId { value: 5 }, name } },
+        2 => .CueEdit { operation: .Rename { list: 1, name } },
+        3 => .ListEdit { operation: lc_cmd(.Rename { item: 7, title: .Some(name) }) },
+        4 => .Grade { operation: freemix.protocol.GradeDeskCommand { operation:
+            .Set { target: .Program, values: gdc_values(step.to_i32() * 10) } } },
+        _ => .Dsp { operation: dspc_command(show, .Polarity { inverted: !freemix.engine.heard_strip_dsp(show.inputs[1]).invert_polarity }) },
+    }
+}
+
+test "history reconnect: one hundred random edits undo and redo every complete saved project" {
+    provide { AatHost } {
+        let core = aat_loose()?
+        let admin = pc_caller(.Admin)
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(core.snapshot())
+        let projects: Vec<freemix.model.Project> = [project_from_show(core.project_template, core.show())]
+        let seed: u64 = 17
+        for n in 1..=100u64 {
+            seed = (seed * 1_103_515_245 + 12_345) % 2_147_483_648
+            let edit = history_draw(core.show(), n, seed / 65_536)
+            let _ = aat_commit(mut core, admin, "edit-${n}", edit)?
+            assert core.snapshot().edit_history.undo_depth == n.to_u16()
+            projects.push(project_from_show(core.project_template, core.show()))
+            assert projects[n] != projects[n - 1]
+            if n % 10 == 0 { history_resume(core, mut replica)? }
+        }
+        for redo in [false, true] {
+            for n in 1..=100u64 {
+                let status = core.snapshot().edit_history
+                let edit: freemix.protocol.CommandPayload = if redo { .Redo { expected_edit: status.next_redo ?? 0 } }
+                    else { .Undo { expected_edit: status.next_undo ?? 0 } }
+                let _ = aat_commit(mut core, admin, "${edit.token()}-${n}", edit)?
+                let at = if redo { n } else { 100 - n }
+                let expected = projects[at].clone()
+                let marks = expected.id_marks ?? freemix.model.IdMarks {}
+                assert marks.edit == at
+                marks.edit = 100
+                expected.id_marks = .Some(marks)
+                assert project_from_show(core.project_template, core.show()) == expected
+                if n % 10 == 0 { history_resume(core, mut replica)? }
+            }
+        }
+        assert replica.revision == 300 && replica.last_edit_history is .Some(h) && h.undo_depth == 100 && !h.can_redo()
+    }
+}
+
+priv fn history_case(edit: freemix.protocol.CommandPayload, kind: RkShow = .Base)
+    needs { std.test.Asserts, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
+    fails { freemix.model.ModelError, freemix.engine.EngineLoadError, freemix.protocol.WireError,
+        freemix.ingress.AuthorityError, freemix.client.ClientError } {
+    let core = rk_core(kind, "history-${edit.token()}.freemix")?
+    history_cycle(mut core, edit)?
+}
+
+test "history reconnect: input catalogue lifecycle order and media settings survive live switching" {
+    provide { AatHost } {
+        history_case(rk_input_feed(9, "Return"))?
+        history_case(rk_input_scene(9, 5))?
+        history_case(rk_input_copy(2))?
+        history_case(rk_input_swap(4))?
+        history_case(rk_input_pause(4))?
+        history_case(rk_input(.Delay { input: pc_id(2), frames: 3 }))?
+        history_case(.RenameInput { input: pc_id(2), name: "South" })?
+        history_case(.ReorderInputs { inputs: [pc_id(2), pc_id(1), pc_id(3), pc_id(4)] })?
+        history_case(.AddInput { input: pc_id(9), name: "Bars two", source: .Bars })?
+        history_case(rk_scripts_speed(1), .Media)?
+    }
+}
+
+test "history reconnect: layers keyframes virtual sets and drawing controls survive live switching" {
+    provide { AatHost } {
+        history_case(rk_layer(8, 4), .Layers)?
+        history_case(.Scene { edit: freemix.protocol.SceneEdit { scene: freemix.protocol.WireSceneId { value: 1 },
+            operation: .Reference { reference: .Some(freemix.types.SceneReference { width: 1080, height: 1920, fit: .Fill }) } } }, .Layers)?
+        history_case(rk_virtual_keys(kfd_scene_owner(), 2), .Keys)?
+        let title = aia_core("title-animation.freemix")?
+        history_cycle(mut title, .Animation { change: aia_change(kfd_title_owner()) })?
+        history_case(.VirtualSet { operation: vdc_command(vdi_create()) }, .Keys)?
+        let draw = desk_core(it_show())?
+        history_cycle(mut draw, ddt_edit(.SetLaser { laser_ms: 900 }))?
+    }
+}
+
+test "history reconnect: intercom patch mixer and processing survive live switching" {
+    provide { AatHost } {
+        let route = freemix.protocol.AudioPatchRoute { bus: 0, side: .Right, channel: 7, gain_millidb: -3_000 }
+        history_case(arc_payload(.SetPatch { patch: .Some(freemix.protocol.AudioPatch { channels: 8, routes: [route] }) }))?
+        history_case(arc_payload(.PutChannel { channel: arc_channel(2) }))?
+        history_case(.Mixer { operation: .Aux { aux: 2, change: .Name { name: "Stage" } } })?
+        history_case(.Mixer { operation: .Group { group: 1, change: .Create { name: "Panel" } } })?
+        history_case(.Mixer { operation: oct_set(.Stream, .None, .Limit { millidb: -1_500 }) })?
+        history_case(.Mixer { operation: .Patch { command: cq_cmd(.Set { map: freemix.protocol.ChannelPatchMap.embedded(4)? }) } })?
+        history_case(rk_mixer_share(2))?
+        let plugins = rk_core(.Plugins, "")?
+        history_cycle(mut plugins, pluga_cmd(plugins, "p", 0, .Bypass { bypassed: true }).payload)?
+    }
+}
+
+test "history reconnect: banks stingers displays and routes survive live switching" {
+    provide { AatHost } {
+        history_case(rk_mixes_mix(3), .Outputs)?
+        history_case(rk_mixes_route(1), .Outputs)?
+        history_case(rk_mixes_screen(1), .Outputs)?
+        history_case(rk_mixes_lan(.Program))?
+        history_case(.MultiviewSet { slot: 2, definition: .Some(freemix.protocol.WireMultiviewDefinition {
+            name: "Confidence", columns: 3, rows: 1, sources: [.Program, .Preview, .Input(pc_id(2))],
+            confidence: .SingleInput(pc_id(2)), confidence_display: .Separate,
+            overlays: freemix.protocol.WireMultiviewOverlays { labels: true, tally: true, meters: true, clocks: true },
+            audio_meters: [.Program],
+        }) })?
+        history_case(.Bank { operation: .ConfigureStinger { slot: freemix.protocol.WireStingerSlotId { number: 2 },
+            media_input: pc_id(1), cut_point_frames: 3, preload: true, audio_policy: .Muted, missing_media_fallback: .Fade } })?
+        let core = aat_loose()?
+        let source = odc_source(3, core.show().inputs[2].generation)
+        history_cycle(mut core, oqc_queue(core, .Enqueue { source, at: .None }))?
+    }
+}
+
+test "history reconnect: shortcuts scripts clocks and replay settings survive live switching" {
+    provide { AatHost } {
+        history_case(rk_shortcuts_create(2, "F2"))?
+        history_case(rk_scripts_save("cut"))?
+        history_case(rk_production_create(.CountDown { preset_ms: 6_000 }))?
+        let settings = freemix.protocol.ReplaySettings.default()
+        settings.sources = [pc_id(1), pc_id(2)]
+        history_case(.Replay { operation: .Configure { settings } })?
+    }
+}
+
+test "history reconnect: timed starts, timecode and refreshed zone rules survive live switching" {
+    provide { AatHost } {
+        let config = ControlConfig.demo().with_server(pc_server())
+        let timed = ControlCore.from_project(config, pt_project()?)?
+        timed.engine.runtime_update { mut show => show.utc_ms = .Some(pt_ten() - 10 * PT_MINUTE) }
+        timed.offer_clock_zones([resolve_clock_zone(ZC_YORK, .Ok(zc_file()))])
+        history_cycle(mut timed, .Playlist { operation: .Times { starts: [pt_row(1, 10)] } })?
+        let timecode = ControlCore.from_project(config, pt_project()?)?
+        let source = freemix.protocol.ClockDeskTimecode { input: .Some(pc_id(2)), channel: 2, zone: "UTC+01:00" }
+        history_cycle(mut timecode, .ProductionClock { operation: .Timecode { source: .Some(source) } })?
+        let tempo = freemix.types.TempoSetup { milli_bpm: 118_500, beats: 3, bars: 8 }
+        history_case(.ProductionClock { operation: .Tempo { setup: .Some(tempo) } })?
+        let zones = aat_loose()?
+        let clock = clock_order("create", .Create { definition: pj_def(1, "NY", .ZoneTime { zone: ZC_YORK }) })?
+        assert zc_issue(zc_submit(mut zones, pc_caller(.Admin), clock, .Ok(zc_file()))?) == "ok"
+        zones.offer_clock_zones([resolve_clock_zone(ZC_YORK, .Ok(pt_file("EST5")))])
+        history_cycle(mut zones, .ProductionClock { operation: .RefreshZones { zones: [ZC_YORK] } })?
+    }
+}
+
+test "history reconnect: a stale undo, a lost receipt, a new playlist and removal leave only valid steps" {
+    provide { AatHost } {
+        let core = aat_loose()?
+        let admin = pc_caller(.Admin)
+        let original = core.show().inputs[1].name.clone()
+        let _ = aat_commit(mut core, admin, "night", rk_input_rename(2))?
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(core.snapshot())
+        let _ = aat_commit(mut core, admin, "wide", .RenameInput { input: pc_id(3), name: "South" })?
+        let _ = aat_commit(mut core, pc_caller(.Operator), "take", .Cut)?
+        let late = aat_cmd("late", .None, .Undo { expected_edit: 1 })?
+        assert zc_issue(control_submit_at(mut core, admin, late, 4)?) == "history_conflict"
+        assert core.revision() == 3 && !core.receipt_exists("late")
+        history_resume(core, mut replica)?
+        let .Some(known) = replica.last_edit_history else { assert false; return }
+        assert known.next_undo == .Some(2) && known.undo_depth == 2
+        let undo = freemix.protocol.CommandPayload.Undo { expected_edit: 2 }
+        let receipt = aat_commit(mut core, admin, "undo", undo)?
+        assert core.snapshot().edit_history.next_redo == .Some(2)
+        // Replacing the stopped sheet has no inverse. The previous step
+        // survives and the abandoned branch cannot be replayed.
+        let _ = aat_commit(mut core, admin, "sheet", rk_playlist_sheet(3))?
+        assert control_submit_at(mut core, admin, aat_cmd("undo", .Some(3), undo)?, 6)? == receipt
+        assert core.revision() == 5 && core.show().inputs[1].name == "Night"
+        history_resume(core, mut replica)?
+        assert replica.last_edit_history is .Some(sheet) && sheet.next_undo == .Some(1) && !sheet.can_redo()
+        let _ = aat_commit(mut core, admin, "four", .RenameInput { input: pc_id(4), name: "East" })?
+        let _ = aat_commit(mut core, admin, "remove", .RemoveInput { input: pc_id(4) })?
+        history_resume(core, mut replica)?
+        assert replica.last_edit_history is .Some(left) && left.next_undo == .Some(1) && left.undo_depth == 1
+        let _ = aat_commit(mut core, admin, "final", .Undo { expected_edit: 1 })?
+        history_resume(core, mut replica)?
+        assert core.show().inputs[1].name == original && core.show().inputs.len() == 3
+        assert core.snapshot().desired_program == pc_id(2) && core.show().playlist.entries.len() == 1
+    }
+}

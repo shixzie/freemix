@@ -1,0 +1,104 @@
+namespace freemix.live_effects
+
+priv fn worker_state(s: freemix.effects.FxState) -> State {
+    match s {
+        .Starting => .Starting
+        .Warming => .Warming
+        .On => .On
+        .Slow => .Slow
+        .Waiting => .Waiting
+        .Disabled => .Disabled
+    }
+}
+
+priv fn finish(p: Port, mut a: Approval, now_us: u64, move pixels: Option<Vec<u8>>, detail: str) {
+    let .Some(ticket) = a.pending.take() else { return }
+    let result = Reply { number: ticket.number, generation: ticket.generation, elapsed_us: now_us.saturating_sub(ticket.started_us),
+        state: worker_state(a.slot.state()), pixels: move pixels, detail: detail.clone() }
+    if p.done.try_send(move result).is_err() { close_port(p) }
+}
+
+priv fn send_picture(p: Port, mut a: Approval, now_us: u64, move request: Request) needs { freemix.picture_ring.Sealed } {
+    a.pending = .Some(Ticket { number: request.number, generation: request.generation, started_us: now_us })
+    let data = freemix.effects.FxControls {
+        moment: freemix.effects.FxMoment { seconds: request.seconds, bpm: request.bpm, bar: request.bar },
+        values: controls(request.values), audio: request.audio.take() }
+    if !a.slot.offer(request.number, request.pixels, data, now_us, request.other) {
+        finish(p, mut a, now_us, .None, "effect did not accept this picture")
+    } else if a.change.is_some() { preview_edit(mut a, request, data, now_us) }
+}
+
+priv fn turn(p: Port, mut a: Approval) -> bool needs { std.sys.Clock, std.sys.Fs, freemix.process.Processes, freemix.picture_ring.Sealed } {
+    let now = std.sys.Clock.now() / 1000
+    let worked = a.slot.turn(now)
+    if a.change.is_some() { worked = refresh(p, mut a, now) || worked }
+    if p.retry.load(.Acquire) {
+        a.slot.release()
+        if a.slot.state() != .Disabled { p.retry.store(false, .Release) }
+    }
+    report_state(p, a.slot)
+    if a.slot.take() is .Some((picture, show)) {
+        let pixels: Option<Vec<u8>> = .None
+        if show && a.pending is .Some(t) && t.number == picture.number { pixels = .Some(move picture.pixels) }
+        finish(p, mut a, now, move pixels, "")
+        return true
+    }
+    if a.pending.is_some() {
+        if a.slot.state() is .Disabled || a.slot.state() is .Waiting {
+            finish(p, mut a, now, .None, failure_message(a.slot.report().fault))
+            return true
+        }
+        return worked
+    }
+    let .Ok(request) = p.jobs.try_recv() else { return worked }
+    send_picture(p, mut a, now, move request)
+    true
+}
+
+priv fn drain(mut workers: Vec<Approval>) -> bool
+    needs { std.sys.Clock, freemix.process.Processes, freemix.picture_ring.Sealed } {
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    loop {
+        let finished = true
+        for w in mut workers {
+            if !w.slot.close() { finished = false }
+            if w.change.is_some() && !close_change(mut w) { finished = false }
+        }
+        if finished { return !(workers.any { w => w.cleanup_failed || w.slot.report().cleanup.is_some() }) }
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+priv fn assign(ports: [Port], count: u64) -> bool {
+    if count == 0 || count > ports.len() { return false }
+    for i in count..ports.len() { close_port(ports[i]) }
+    true
+}
+
+priv fn supervise(all: [Port], move workers: Vec<Approval>) -> bool
+    needs { std.sys.Clock, std.sys.Fs, freemix.process.Processes, freemix.picture_ring.Sealed } {
+    defer { for i in 0..all.len() { close_port(all[i]) } }
+    if !assign(all, workers.len()) { return false }
+    let ports = all[0..workers.len()]
+    let watching = workers.any { w => w.config.follow }
+    let survey = Survey {}
+    while !std.sync.Channel.is_closed(ports[0].jobs) {
+        let worked = false
+        for i in 0..ports.len() { worked = turn(ports[i], mut workers[i]) || worked }
+        if !worked {
+            if watching { poll_edits(mut survey, ports, mut workers, std.sys.Clock.now() / 1000) }
+            std.sys.Clock.sleep(std.time.nanos(200_000))
+        }
+    }
+    drain(mut workers)
+}
+
+test "live effects: only the approved prefix of a four-slot desk remains open" {
+    let ports = ports_for(MAX_SLOTS)
+    defer drop_ports(move ports)
+    assert !assign(ports, 0) && !assign(ports, MAX_SLOTS + 1)
+    assert assign(ports, 2)
+    assert status(ports[0]) == .Starting && status(ports[1]) == .Starting
+    assert status(ports[2]) == .Closed && status(ports[3]) == .Closed
+}

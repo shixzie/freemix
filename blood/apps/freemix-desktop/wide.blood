@@ -247,28 +247,51 @@ priv fn wide_event(mut s: freemix.devices.PipewireStream, mut links: WideLinks, 
     }
 }
 
-/// Tells the daemon how long sound takes between it and the device, when that has changed.
-priv struct Meter { told: u64 = 0, told_ns: u64 = 0, pace: Pace = .Normal, looked_ns: u64 = 0 }
+/// Sample the actual pipe and device once per second. Suppressing small
+/// changes independently at both ends can hide almost 4 ms indefinitely.
+priv struct Meter { next_ns: u64 = 0, pace: Pace = .Normal }
 
-priv fn Meter.tell(mut m: Meter, frames: u64, now: u64) needs { freemix.devices.PipewireSys, std.sys.Stdio } {
+priv fn latency_due(mut m: Meter, now: u64) -> bool {
+    if now < m.next_ns { return false }
+    m.next_ns = now + LATENCY_EVERY_NS
+    true
+}
+
+priv fn Meter.tell(mut m: Meter, frames: u64) needs { freemix.devices.PipewireSys, std.sys.Stdio } {
     // RealtimeKit may have said yes after this process had stopped waiting for it.
-    if m.pace is .High | .Normal && now > m.looked_ns + 1_000_000_000 {
-        m.looked_ns = now
+    if m.pace is .High | .Normal {
         if freemix.devices.pipewire_is_realtime() {
             m.pace = .RealTimeKit
             tell_pace(m.pace)
         }
     }
-    let apart = if frames > m.told { frames - m.told } else { m.told - frames }
-    if m.told_ns != 0 && (apart < 96 || now < m.told_ns + LATENCY_EVERY_NS) { return }
-    m.told = frames
-    m.told_ns = now
     std.sys.Stdio.eprintln("latency ${frames}")
+}
+
+/// The daemon counts the final frame until it has written the last
+/// byte. All whole frames in the pipe and player are ours to report.
+priv fn playback_delay(p: Player, queued_bytes: u64, fitted: u64, count: u64, rate: u64) -> u64 {
+    let piped = (p.rest.len() + queued_bytes) / (p.channels * 4)
+    piped + (p.frames() + fitted + count) * WIDE_RATE / rate
 }
 
 /// The device's own delay behind the clock, at 48 kHz.
 priv fn device_delay(s: freemix.devices.PipewireStream, rate: u64) -> u64 needs { freemix.devices.PipewireSys } {
     std.num.min<u64>(s.delay(), rate * 10) * WIDE_RATE / rate
+}
+
+priv fn Meter.capture(mut m: Meter, now: u64, s: freemix.devices.PipewireStream, pipe: Pipe, fit: Fitter)
+    needs { freemix.devices.PipewireSys, std.sys.Stdio } {
+    if !latency_due(mut m, now) { return }
+    let waiting = pipe.now.len() - pipe.at + freemix.devices.pipewire_waiting(pipe.fd)
+    m.tell(waiting / pipe.frame + fit.delay() + device_delay(s, fit.from))
+}
+
+priv fn Meter.playback(mut m: Meter, now: u64, s: freemix.devices.PipewireStream, p: Player, fit: Fitter, count: u64, ended: bool)
+    needs { freemix.devices.PipewireSys, std.sys.Stdio } {
+    if !latency_due(mut m, now) { return }
+    let queued = if ended { 0u64 } else { freemix.devices.pipewire_waiting(0) }
+    m.tell(playback_delay(p, queued, fit.delay(), count, fit.to) + device_delay(s, fit.to))
 }
 
 priv fn open_wide(name: str, channels: u64, output: bool, stereo: bool) -> (freemix.devices.PipewireStream, WideLinks)
@@ -310,7 +333,8 @@ priv fn capture_wide(name: str, channels: u64, stereo: bool) needs { freemix.dev
             for c in 0..channels { blocks.push(s.take(c)) }
             let (count, rate) = s.quantum()
             let position = s.position()
-            s.finish(std.sys.Clock.now())
+            let now = std.sys.Clock.now()
+            s.finish(now)
             // A device whose one channel has a number and not the name MONO.
             if stereo && !links.single && s.cycles == 20 && ports_of(s, links.peer, true, links.monitor).len() == 1 {
                 links.single = true
@@ -329,7 +353,7 @@ priv fn capture_wide(name: str, channels: u64, stereo: bool) needs { freemix.dev
                 for v in fit.fit(Vec.filled(lost * channels, 0.0f32)) { bytes.push_u32_le(v.to_bits()) }
                 for v in fit.fit(weave(blocks, count)) { bytes.push_u32_le(v.to_bits()) }
                 pipe.append(bytes, WIDE_RATE / 4 * pipe.frame)
-                meter.tell((pipe.now.len() - pipe.at + freemix.devices.pipewire_waiting(3)) / pipe.frame + fit.delay() + device_delay(s, rate), std.sys.Clock.now())
+                meter.capture(now, s, pipe, fit)
             }
         }
         loop {
@@ -376,11 +400,9 @@ priv fn play_wide(name: str, channels: u64, stereo: bool) needs { freemix.device
                 let blocks = player.take(count, lead, ended)
                 for c in 0..channels { let _ = s.put(c, blocks[c], 4) }
             }
-            s.finish(std.sys.Clock.now())
-            if count > 0 && rate > 0 {
-                let piped = if ended { 0u64 } else { freemix.devices.pipewire_waiting(0) / (channels * 4) }
-                meter.tell(piped + (player.frames() + fit.delay() + count) * WIDE_RATE / rate + device_delay(s, rate), std.sys.Clock.now())
-            }
+            let now = std.sys.Clock.now()
+            s.finish(now)
+            if count > 0 && rate > 0 { meter.playback(now, s, player, fit, count, ended) }
             player.tell()
             if ended && player.frames() == 0 { return }
         }

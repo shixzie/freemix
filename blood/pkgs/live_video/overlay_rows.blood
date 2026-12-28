@@ -74,6 +74,11 @@ priv fn geometric_rows(
     let .Some(plan) = freemix.video.GeometricPlan.new(shape, c.width.to_u32(), num, den) else {
         return geometric_frame(c, shape, move from, move to, num, den)?
     }
+    geometric_picture(c, plan, from, to)?
+}
+
+priv fn geometric_picture(c: Canvas, plan: freemix.video.GeometricPlan, from: Vec<u8>, to: Vec<u8>)
+    -> Vec<u8> needs { Raster } fails { VideoError } {
     let size = c.width * c.height * 4
     if from.len() != size || to.len() != size { fail VideoError.InvalidCanvas }
     let out = Vec.zeroed_u8(size)

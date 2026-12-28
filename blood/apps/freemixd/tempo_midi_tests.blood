@@ -1,0 +1,153 @@
+namespace freemixd_main
+
+test "beat transport: one granted MIDI endpoint carries controls, timecode and beat without crossing queues" {
+    provide { MidiSystem.Sim, std.sys.Clock.Test } { provide { SurfaceMidi.Live } {
+        TimecodeMidi.tempo_grant("Desk")
+        TimecodeMidi.timecode_grant("Desk")
+        MidiSim.plug(mt_desk())
+        assert SurfaceMidi.open([(0, "Desk")])
+        let .Some(now) = SurfaceMidi.connection(0) else { assert false; return }
+        assert MidiSim.links().len() == 1
+        MidiSim.play(1, [0xFAu8, 0xB0, 7, 1, 0xF1, 0x35, 0xF8, 0xF2, 5, 1, 0xFC, 0xFB])
+        let (input, output, heard) = TimecodeMidi.tempo_take()
+        assert input && output && heard.len() == 5
+        assert tempo_pulse(heard[0]) == .Some(.Start) && tempo_pulse(heard[1]) == .Some(.Clock)
+        assert tempo_pulse(heard[2]) == .Some(.Position { sixteenths: 133 })
+        assert tempo_pulse(heard[3]) == .Some(.Stop) && tempo_pulse(heard[4]) == .Some(.Continue)
+        assert TimecodeMidi.timecode_take() is .Some((_, events)) && events.len() == 1 && events[0] is .Short { first: 0xF1, .. }
+        assert SurfaceMidi.read(0, now, 64) == [0xB0u8, 7, 1].to_vec()
+        for row in heard {
+            let .Some(pulse) = tempo_pulse(row) else { assert false; return }
+            assert TimecodeMidi.tempo_send(tempo_bytes(pulse).view_of())
+        }
+        let sent = MidiSim.sent()
+        assert sent.len() == 5 && sent[1].1 == [0xF8u8].to_vec() && sent[2].1 == [0xF2u8, 5, 1].to_vec()
+        SurfaceMidi.close()
+        assert MidiSim.is_open()
+        MidiSim.plug([])
+        mt_wait()
+        let (reading, writing, left) = TimecodeMidi.tempo_take()
+        assert !reading && !writing && left.is_empty()
+        TimecodeMidi.timecode_end()
+        assert !MidiSim.is_open()
+    } }
+}
+
+test "beat transport: MIDI reaches the frame clock, loss holds its tempo and the clock can send instead" {
+    let show = td_show(freemix.types.FPS_50)
+    let runtime = freemix.engine.EngineRuntime.new()
+    let sender = freemix.tempo.MidiSender.new()
+    show.tempo = .Some(freemix.tempo.Transport.new(freemix.types.TempoSetup { milli_bpm: 90_000, follow_midi: true })?)
+    let start = MidiEvent.Short { tag: 1, first: 0xFA, count: 1, second: 0, third: 0 }
+    let pulse = MidiEvent.Short { tag: 1, first: 0xF8, count: 1, second: 0, third: 0 }
+    tempo_midi_input(mut show, true, true, [start], 0)
+    for n in 0..=50u64 {
+        tempo_midi_input(mut show, true, true, [pulse], 20 * n)
+        let _ = freemix.engine.tick_show(mut show, mut runtime, 1000 + n, n * 20)
+        assert tempo_midi_output(show, mut sender, true, 20 * n).is_empty()
+    }
+    let s = freemix.engine.tempo_status(show) ?? fail std.NotFound {}
+    assert s.now.milli_bpm == 125_000 && s.locked && s.running
+    assert freemix.engine.beat_position(show) == .Some(s.position)
+    let after = freemix.engine.tick_show(mut show, mut runtime, 1080, 1600)
+    assert freemix.engine.beat_frame(show) is .Some(f) && f.lost && f.now.milli_bpm == 125_000
+    assert !after.diagnostics.is_empty()
+    show.tempo = .Some(freemix.tempo.Transport.new(freemix.types.TempoSetup { milli_bpm: 125_000, send_midi: true })?)
+    tempo_midi_input(mut show, true, true, [], 1620)
+    let _ = freemix.engine.tick_show(mut show, mut runtime, 1081, 1620)
+    let sent = tempo_midi_output(show, mut sender, true, 1620)
+    assert sent.len() == 2 && sent[0] == [0xFAu8].to_vec() && sent[1] == [0xF8u8].to_vec()
+    show.tempo = .None
+    let stop = tempo_midi_output(show, mut sender, true, 1640)
+    assert stop.len() == 1 && stop[0] == [0xFCu8].to_vec()
+}
+
+test "beat transport: the same polling turn can retire a device and admit its replacement" {
+    provide { MidiSystem.Sim, std.sys.Clock.Test } { provide { SurfaceMidi.Live } {
+        TimecodeMidi.tempo_grant("Desk")
+        MidiSim.plug(mt_desk())
+        let (input, output, _) = TimecodeMidi.tempo_take()
+        assert input && output
+        let tag = MidiSim.links()[0].1
+        MidiSim.play(1, [0xFAu8])
+        MidiSim.changed(90)
+        mt_wait()
+        let (reading, writing, old) = TimecodeMidi.tempo_take()
+        assert !reading && !writing && old.is_empty()
+        assert MidiSim.links()[0].1 != tag
+        MidiSim.late(tag, [0xFBu8])
+        MidiSim.play(1, [0xFCu8])
+        let (fresh, resumed, events) = TimecodeMidi.tempo_take()
+        assert fresh && resumed && events.len() == 1 && tempo_pulse(events[0]) == .Some(.Stop)
+        TimecodeMidi.timecode_end()
+    } }
+}
+
+priv fn tempo_desk_reading() -> Option<freemix.types.TempoStatus> needs { freemix.server.ProductionHost } {
+    let request = freemix.protocol.ClockDeskRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "beat" }
+    freemix.server.ProductionHost.clock_desk(request)?.tempo
+}
+
+priv fn check_tempo_input_turn() needs { http.Ticker, MidiSim, freemix.server.ProductionHost } {
+    MidiSim.play(1, [0xFAu8])
+    for n in 1..=8u64 {
+        MidiSim.play(1, [0xF8u8])
+        assert http.Ticker.on_tick(5_000 + n * 20) is .Continue
+    }
+    assert tempo_desk_reading() is .Some(live) && live.locked && live.running && live.now.milli_bpm == 125_000
+    MidiSim.play(1, [0xFCu8, 0xF2, 5, 0])
+    assert http.Ticker.on_tick(5_180) is .Continue
+    assert tempo_desk_reading() is .Some(parked) && !parked.running && parked.position == 1_250_000
+    assert MidiSim.sent().is_empty()
+}
+
+priv fn check_tempo_output_turn() needs { http.Ticker, MidiSim, freemix.server.ProductionHost } {
+    // Five-millisecond reactor polls and twenty-millisecond video frames.
+    for n in 1..=44u64 {
+        assert http.Ticker.on_tick(5_000 + n * 5) is .Continue
+        let sent = MidiSim.sent()
+        if n == 4 { assert sent.len() == 2 && sent[0].1 == [0xFAu8].to_vec() && sent[1].1 == [0xF8u8].to_vec() }
+        else if n % 4 == 0 { assert sent.len() == 1 && sent[0].1 == [0xF8u8].to_vec() }
+        else { assert sent.is_empty() }
+    }
+    MidiSim.jam(true)
+    assert http.Ticker.on_tick(5_240) is .Continue && MidiSim.sent().is_empty()
+    MidiSim.jam(false)
+    assert http.Ticker.on_tick(5_245) is .Continue
+    assert MidiSim.sent() == [(2u32, [0xFCu8].to_vec())].to_vec()
+    assert http.Ticker.on_tick(5_250) is .Continue
+    let fresh = MidiSim.sent()
+    assert fresh.len() == 8 && fresh[0].1 == [0xF2u8, 1, 0].to_vec() && fresh[1].1 == [0xFBu8].to_vec()
+    for i in 2..8 { assert fresh[i].1 == [0xF8u8].to_vec() }
+    assert http.Ticker.on_tick(5_260) is .Continue
+    assert tempo_desk_reading() is .Some(lost) && lost.lost && lost.midi_connected
+    assert http.Ticker.on_tick(5_280) is .Continue
+    assert tempo_desk_reading() is .Some(back) && !back.lost
+    assert MidiSim.sent().len() == 2
+}
+
+test "beat transport: daemon ticker consumes Stop before rendering, recovers a jam and stops on shutdown" {
+    for send in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+            DetachedWorkers, freemix.live_replay.ReplayDesk.Off, SixPictureReader, MidiSystem.Sim } {
+            let project = default_demo_project()?
+            project.settings.frame_rate = freemix.types.FPS_50
+            project.settings.video.rate = project.settings.frame_rate
+            project.tempo = .Some(freemix.types.TempoSetup { milli_bpm: 125_000, follow_midi: !send, send_midi: send })
+            let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), project)?
+            provide { CatchUpDriver, SurfaceMidi.Live } {
+                provide { DaemonControlLayer(core, new_media()), ProgressQueue.Live, DaemonTicker(timeline.Timebase.new(50, 1)?, 5_000, 300, 0) } {
+                    provide { TimecodeTicker(true) } {
+                        TimecodeMidi.tempo_grant("Desk")
+                        MidiSim.plug(mt_desk())
+                        assert http.Ticker.on_tick(5_000) is .Continue
+                        if send { check_tempo_output_turn() } else { check_tempo_input_turn() }
+                        assert http.Ticker.on_tick(5_300) is .Stop && !MidiSim.is_open()
+                        if send { assert MidiSim.sent() == [(2u32, [0xFCu8].to_vec())].to_vec() }
+                        else { assert MidiSim.sent().is_empty() }
+                    }
+                }
+            }
+        }
+    }
+}

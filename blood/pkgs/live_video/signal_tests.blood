@@ -13,7 +13,7 @@ priv struct SignalRig {
     previous: Option<SignalReceipt> = .None
 }
 
-priv fn signal_rig(show: freemix.engine.ShowState, source: freemix.modulation.Source, fall: i64) -> SignalRig fails { freemix.modulation.AnalysisError } {
+priv fn signal_rig(show: freemix.engine.ShowState, source: freemix.types.ModSource, fall: i64) -> SignalRig fails { freemix.modulation.AnalysisError } {
     let rig = SignalRig { analyser: freemix.modulation.Analyser.new(freemix.modulation.AnalysisGain {})? }
     let item = op_binding(1, SR_SCENE, 1, 0)
     item.modulation.source = source.clone()

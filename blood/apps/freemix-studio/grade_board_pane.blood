@@ -165,11 +165,13 @@ priv fn build_grade_board_pane(root: Ref, picks: Ref) -> GradeBoardPane needs { 
     gb_button(root, picks, mut b, "Wheels, curves, LUT / Ruedas, curvas, LUT", "Show the wheels, curves and LUT of the draft, or the lists. / Ver las ruedas, curvas y LUT del borrador, o las listas.", GB_DEEP, 456.0, 336.0, 210.0)
     for i in 0..4u64 {
         vs_caption(root, mut deep, GB_CHANNEL_NAMES[i], 98.0 + i.to_f64() * 62.0, 152.0, 58.0)
-        vs_caption(root, mut deep, GB_WHEEL_NAMES[i], 20.0, 176.0 + i.to_f64() * 26.0, 74.0)
+        if i != 1 { vs_caption(root, mut deep, GB_WHEEL_NAMES[i], 20.0, 176.0 + i.to_f64() * 26.0, 74.0) }
         for k in 0..4u64 { gb_cell(root, mut c, .Wheel((i * 4 + k).to_u8()), 96.0 + k.to_f64() * 62.0, 174.0 + i.to_f64() * 26.0, 58.0) }
         vs_caption(root, mut curves, GB_CHANNEL_NAMES[i], 20.0, 430.0 + i.to_f64() * 26.0, 52.0)
         gb_cell(root, mut c, .Curve(i.to_u8()), 74.0, 428.0 + i.to_f64() * 26.0, 266.0)
     }
+    gb_button(root, picks, mut b, "Power ⇄ / Potencia ⇄", "Switch between power and gamma. / Cambia entre potencia y gamma.", GB_GAMMA, 12.0, 197.0, 86.0)
+    for i in 0..4u64 { gb_cell(root, mut c, .Gamma(i.to_u8()), 96.0 + i.to_f64() * 62.0, 200.0, 58.0) }
     for i in 0..3u64 {
         vs_caption(root, mut hues, GB_HUE_NAMES[i], 20.0, 430.0 + i.to_f64() * 26.0, 98.0)
         gb_cell(root, mut c, .Hue(i.to_u8()), 120.0, 428.0 + i.to_f64() * 26.0, 220.0)
@@ -261,7 +263,11 @@ priv fn grade_board_hint(s: GbState, data: GbData, lang: freemix.ui.GuideLanguag
 
 /// The values exactly as they would be sent.
 priv fn gb_draft_text(v: freemix.protocol.GradeDeskValues, lang: freemix.ui.GuideLanguage) -> str {
-    "${gb_value_text(.Exposure, v)} ${vs_say("stops / pasos", lang)} · ${vs_say("contrast / contraste", lang)} ${gb_value_text(.Contrast, v)} % · ${vs_say("saturation / saturación", lang)} ${gb_value_text(.Saturation, v)} % · ${gb_value_text(.Temperature, v)} K · ${vs_say("tint / tinte", lang)} ${gb_value_text(.Tint, v)} %${gb_deep_summary(v, lang)}"
+    let stops = vs_say("stops / pasos", lang)
+    let contrast = vs_say("contrast / contraste", lang)
+    let saturation = vs_say("saturation / saturación", lang)
+    let tint = vs_say("tint / tinte", lang)
+    "${gb_value_text(.Exposure, v)} ${stops} · ${contrast} ${gb_value_text(.Contrast, v)} % · ${saturation} ${gb_value_text(.Saturation, v)} % · ${gb_value_text(.Temperature, v)} K · ${tint} ${gb_value_text(.Tint, v)} %${gb_deep_summary(v, lang)}"
 }
 
 /// What a target has now.
@@ -299,6 +305,7 @@ priv fn gb_button_title(s: GbState, tag: i64, title: str) -> str {
     let stored: [bool; 2] = if s.editor is .Some(e) { [e.document.slots[0].is_some(), e.document.slots[1].is_some()] } else { [false, false] }
     match tag {
         GB_HUES => if s.hues { "By channel / Por canal" } else { title.clone() },
+        GB_GAMMA => if s.gamma { "Gamma ⇄" } else { title.clone() },
         GB_DEEP => if s.deep { "Lists / Listas" } else { title.clone() },
         GP_OPEN => if s.look.open { "Lists / Listas" } else { title.clone() },
         GP_SIDE => gp_side_title(s.look.side),
@@ -442,6 +449,24 @@ priv fn put_grade_picture(view: Ref, bitmap: [u8]) needs { OutputKit } {
     if made is .Some(one) { OutputKit.release(one) }
 }
 
+priv fn gb_field_hidden(s: GbState, field: GbField) -> bool {
+    if gb_midtone_unit(field) is .Some(gamma) { return !s.deep || gamma != s.gamma }
+    match field {
+        .Curve(_) => !s.deep || s.hues,
+        .Hue(_) => !s.deep || !s.hues,
+        .Wheel(_) | .WheelSaturation | .LutMix | .LutAsset | .LutName => !s.deep,
+        .Name => s.deep,
+        _ => false,
+    }
+}
+
+priv fn gb_captions(mut captions: Vec<VsCaption>, visible: bool, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
+    for item in mut captions {
+        let text = if visible { vs_say(item.text, lang) } else { "" }
+        put(mut item.line, text)
+    }
+}
+
 /// `shown` is false once the page is left: no picture stays behind it.
 priv fn paint_grade_picture(mut p: GradeBoardPane, s: GbState, shown: bool) needs { OutputKit, StudioWords } {
     let open = shown && s.look.open
@@ -465,33 +490,16 @@ priv fn paint_grade_picture(mut p: GradeBoardPane, s: GbState, shown: bool) need
     for row in p.buttons {
         match row.tag {
             GB_ROWS_BACK | GB_ROWS_NEXT | GB_GRADES_BACK | GB_GRADES_NEXT => OutputKit.hide(row.view, open || s.deep),
-            GB_DEEP_CLEAR | GB_HUES | GB_CDL_OPEN | GB_CDL_SAVE | GB_LUT_NONE | GB_LUT_USE | GB_LUT_IMPORT | GB_LUT_REMOVE => OutputKit.hide(row.view, !s.deep),
+            GB_DEEP_CLEAR | GB_HUES | GB_GAMMA | GB_CDL_OPEN | GB_CDL_SAVE | GB_LUT_NONE | GB_LUT_USE | GB_LUT_IMPORT | GB_LUT_REMOVE => OutputKit.hide(row.view, !s.deep),
             GB_ADD | GB_OVER | GB_RENAME | GB_FOLLOW | GB_LOAD | GB_REMOVE => OutputKit.hide(row.view, s.deep),
             GP_SIDE | GP_LESS | GP_MORE | GP_AGAIN | GP_METER => OutputKit.hide(row.view, !open),
             _ => {},
         }
     }
-    for cell in p.cells {
-        match cell.field {
-            .Curve(_) => OutputKit.hide(cell.view, !s.deep || s.hues),
-            .Hue(_) => OutputKit.hide(cell.view, !s.deep || !s.hues),
-            .Wheel(_) | .WheelSaturation | .LutMix | .LutAsset | .LutName => OutputKit.hide(cell.view, !s.deep),
-            .Name => OutputKit.hide(cell.view, s.deep),
-            _ => {},
-        }
-    }
-    for i in 0..p.deep_captions.len() {
-        let text = if s.deep { vs_say(p.deep_captions[i].text, p.lang) } else { "" }
-        put(mut p.deep_captions[i].line, text)
-    }
-    for i in 0..p.curve_captions.len() {
-        let text = if s.deep && !s.hues { vs_say(p.curve_captions[i].text, p.lang) } else { "" }
-        put(mut p.curve_captions[i].line, text)
-    }
-    for i in 0..p.hue_captions.len() {
-        let text = if s.deep && s.hues { vs_say(p.hue_captions[i].text, p.lang) } else { "" }
-        put(mut p.hue_captions[i].line, text)
-    }
+    for cell in p.cells { OutputKit.hide(cell.view, gb_field_hidden(s, cell.field)) }
+    gb_captions(mut p.deep_captions, s.deep, p.lang)
+    gb_captions(mut p.curve_captions, s.deep && !s.hues, p.lang)
+    gb_captions(mut p.hue_captions, s.deep && s.hues, p.lang)
     tool_line(mut p.numbers, gp_numbers(s, p.lang))
     tool_line(mut p.status, gp_status(s, p.lang))
 }
@@ -542,7 +550,7 @@ priv fn grade_board_turn(mut pane: GradeBoardPane, mut port: GradeBoardPort, sho
 
 /// The menu of the page, without key equivalents: the window owns those.
 priv fn grade_board_menu(lang: freemix.ui.GuideLanguage) -> Vec<MenuRow> {
-    let rows: [(str, i64); 34] = [("Apply Grade… / Aplicar color…", GB_APPLY), ("Reload Grade… / Recargar color…", GB_RELOAD), ("Keep My Grade / Conservar mi color", GB_KEEP),
+    let rows: [(str, i64); 35] = [("Apply Grade… / Aplicar color…", GB_APPLY), ("Reload Grade… / Recargar color…", GB_RELOAD), ("Keep My Grade / Conservar mi color", GB_KEEP),
         ("Undo in Draft / Deshacer en el borrador", GB_UNDO), ("Redo in Draft / Rehacer en el borrador", GB_REDO), ("Neutral Draft / Borrador neutro", GB_NEUTRAL),
         ("Copy Grade / Copiar color", GB_COPY), ("Paste Grade / Pegar color", GB_PASTE), ("Grade On or Off… / Poner o quitar color…", GB_BYPASS),
         ("Store Draft in A / Guardar borrador en A", GB_STORE_A), ("Store Draft in B / Guardar borrador en B", GB_STORE_B),
@@ -553,7 +561,8 @@ priv fn grade_board_menu(lang: freemix.ui.GuideLanguage) -> Vec<MenuRow> {
         ("Next Grade View / Vista siguiente del color", GP_SIDE), ("Split Left / División a la izquierda", GP_LESS), ("Split Right / División a la derecha", GP_MORE),
         ("Take Grade Picture Again / Tomar otra vez la imagen", GP_AGAIN), ("Other Grade Scopes / Otras medidas del color", GP_METER),
         ("Wheels, Curves and LUT / Ruedas, curvas y LUT", GB_DEEP), ("Clear Wheels, Curves and LUT / Vaciar ruedas, curvas y LUT", GB_DEEP_CLEAR),
-        ("Curves by Hue or Channel / Curvas por tono o por canal", GB_HUES), ("Open CDL File… / Abrir archivo CDL…", GB_CDL_OPEN), ("Save CDL File… / Guardar archivo CDL…", GB_CDL_SAVE),
+        ("Gamma or Power / Gamma o potencia", GB_GAMMA), ("Curves by Hue or Channel / Curvas por tono o por canal", GB_HUES),
+        ("Open CDL File… / Abrir archivo CDL…", GB_CDL_OPEN), ("Save CDL File… / Guardar archivo CDL…", GB_CDL_SAVE),
         ("LUT to Draft / LUT al borrador", GB_LUT_USE), ("Draft without LUT / Borrador sin LUT", GB_LUT_NONE), ("Import LUT / Importar LUT", GB_LUT_IMPORT), ("Remove LUT… / Quitar LUT…", GB_LUT_REMOVE)]
     let out: Vec<MenuRow> = []
     for row in rows { out.push(menu_row(vs_say(row.0, lang), row.1)) }

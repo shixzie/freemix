@@ -1,0 +1,81 @@
+namespace freemix.animation
+
+test "user motion: scene exit preserves the curve, tracks and surrounding keys in one undo step" {
+    let s = dt_open()
+    let custom = KeyCurve.Custom(CubicBezier.new(12000, -4000, 57000, 74500)?)
+    assert s.set_key(1, .X, dt_key(10, 100, custom))
+    assert s.set_key(1, .Width, dt_key(15, 200, .BounceOut))
+    assert s.set_key(1, .Width, dt_key(20, 400))
+    s.select([dt_mark(1, .X, 20), dt_mark(1, .X, 10), dt_mark(1, .Width, 15), dt_mark(1, .Width, 20)])
+    let saved = s.motion(1, true)?
+    assert saved.span == 10 && saved.leaving && !saved.title
+    let m = std.json.decode<KeyMotion>(std.json.encode(saved))?
+    assert m == saved
+    let dest = dt_open()
+    dest.targets[1].x = -20
+    dest.targets[1].width = 640
+    assert dest.set_key(2, .X, dt_key(2, 33))
+    assert dest.set_key(2, .X, dt_key(31, 44))
+    assert dest.set_key(2, .X, dt_key(55, 55))
+    let prior = dest.doc.clone()
+    let steps = dest.undo_depth()
+    assert dest.apply_motion(2, m, 10, 40)
+    assert dest.doc.point(dt_mark(2, .X, 10)) == .Some(dt_key(10, -20, custom))
+    assert dest.doc.point(dt_mark(2, .X, 50)) == .Some(dt_key(50, 80))
+    assert dest.doc.point(dt_mark(2, .Width, 30)) == .Some(dt_key(30, 320, .BounceOut))
+    assert dest.doc.point(dt_mark(2, .Width, 50)) == .Some(dt_key(50, 640))
+    assert dest.doc.point(dt_mark(2, .X, 2)) == .Some(dt_key(2, 33))
+    assert dest.doc.point(dt_mark(2, .X, 31)).is_none() && dest.doc.point(dt_mark(2, .X, 55)) == .Some(dt_key(55, 55))
+    assert dest.doc.track_of(2, .Opacity) == prior.track_of(2, .Opacity)
+    assert dest.marks.len() == 4 && dest.undo_depth() == steps + 1
+    assert dest.step_back() && dest.doc == prior && dest.step_forward()
+}
+
+test "user motion: title entrance keeps reverse exit and exact color on compatible elements" {
+    let s = KeySession.open(8)
+    let title = SavedTitleKeys { in_duration_ms: 100, out_duration_ms: 150, stagger_ms: 50, tracks: [] }
+    s.sync(dt_source(1, .Title(title)), "")
+    s.targets[0].fill = .Some(0xff00ff80)
+    assert s.set_key(1, .Fill, dt_key(25, 0x12345678, .ElasticIn))
+    assert s.set_key(1, .Fill, dt_key(100, 0xaabbccdd))
+    let marked = s.doc.marks()
+    s.select(marked)
+    assert (try s.motion(1, true)) is .Err(.LeavesBackwards)
+    let m = s.motion(1, false)?
+    assert m.title && !m.leaving && m.exit_ms == 150 && m.span == 75
+    assert s.set_times(100, 35, 20)
+    let before = s.doc.clone()
+    assert !s.apply_motion(2, m, 100, 250) && s.doc == before
+    s.targets[1].fill = .Some(255)
+    assert s.apply_motion(2, m, 100, 250)
+    assert s.doc.length == 350 && s.doc.leave == 150 && s.doc.stagger == 20
+    assert s.doc.point(dt_mark(2, .Fill, 100)) == .Some(dt_key(100, 0x12345678, .ElasticIn))
+    assert s.doc.point(dt_mark(2, .Fill, 350)) == .Some(dt_key(350, 0xaabbccdd))
+    assert s.step_back() && s.doc == before
+}
+
+test "user motion: mixed targets, collisions, overshoots and damaged curves fail atomically" {
+    let s = dt_open()
+    let mixed = s.doc.marks()
+    s.select(mixed)
+    assert (try s.motion(1, false)).is_err()
+    s.select([dt_mark(1, .X, 0), dt_mark(1, .X, 10), dt_mark(1, .X, 20)])
+    let m = s.motion(1, false)?
+    let before = s.doc.clone()
+    assert !s.apply_motion(2, m, 15, 1)
+    let last = s.doc.last_time()
+    assert !s.apply_motion(2, m, last, 1)
+    s.targets[1].x = 999999
+    assert !s.apply_motion(2, m, 15, 20)
+    let broken = m.clone()
+    broken.tracks[0].keys[0].handles = .Some(MotionHandles { x1: EASE_ONE + 1, y1: 0, x2: 0, y2: 0 })
+    broken.tracks[0].keys[0].curve = "Custom"
+    assert (try broken.check()) is .Err(.BadValue)
+    assert !s.apply_motion(1, broken, 0, 20)
+    let duplicate = m.clone()
+    duplicate.tracks.push(m.tracks[0].clone())
+    assert (try duplicate.check()) is .Err(.Repeated)
+    m.span += 1
+    assert (try m.check()) is .Err(.NoSpan)
+    assert s.doc == before && s.undo_depth() == 0
+}

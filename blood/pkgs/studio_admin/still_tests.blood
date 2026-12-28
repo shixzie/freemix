@@ -1,0 +1,127 @@
+namespace freemix.studio_admin
+
+priv fn last_still() -> freemix.protocol.StillRequest needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError } {
+    let .Some(line) = freemix.client.ClientTransport.outbound_take() else { fail AdminError { message: "nothing sent" } }
+    let .StillRequest(shot) = freemix.protocol.decode_client_line(line)? else { fail AdminError { message: "not a still" } }
+    shot.clone()
+}
+
+priv fn still_refusal(id: str, code: str) -> freemix.protocol.ServerMessage {
+    .Error(freemix.protocol.ErrorMessage {
+        request_id: .Some(id.clone()), current_revision: .None,
+        error: freemix.protocol.StructuredError.new(code, "Untrusted text /private/project", false),
+    })
+}
+
+test "Studio still: Program and input PNG queue replies match both ID and filename and never change the show" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Operator)?
+        let view = s.view()
+        let shot = StillShot { name: "Llegada ñ", server: view.catalogue_server.clone() }
+        let previous = ""
+        for input in [Option<freemix.protocol.WireInputId>.None, .Some(es_input(1).input)] {
+            shot.source = if input.is_some() { .Some(view.input_identity(view.catalogue[0])) } else { .None }
+            assert s.act(.Still(shot.clone()), 3)
+            let req = last_still()?
+            assert req.input == input && req.name == shot.name && req.retry_key == .Some(req.request_id.clone())
+            assert req.request_id != previous && !s.settled() && s.change_progress().pending
+            previous = req.request_id.clone()
+            assert !s.act(.Still(shot.clone()), 4) && freemix.client.ClientTransport.outbound_take().is_none()
+            let file = "${shot.name}.png"
+            inject(.Still(freemix.protocol.StillMessage { request_id: "old", file: file.clone() }))?
+            inject(.Still(freemix.protocol.StillMessage { request_id: req.request_id.clone(), file: "other.png" }))?
+            answer(.Accepted { id: req.request_id.clone(), revision: 9, scheduled_frame: .None })?
+            s.step(target()?, 5)
+            assert s.view().still == .Some(StillNotice { phase: .Sending, file: file.clone(), input })
+            assert !s.settled() && s.view().accepted_revision == 0
+            inject(.Still(freemix.protocol.StillMessage { request_id: req.request_id.clone(), file: file.clone() }))?
+            s.step(target()?, 6)
+            let after = s.view()
+            assert s.settled() && !s.change_progress().pending && after.tone == .Good
+            assert after.still == .Some(StillNotice { phase: .Queued, file: file.clone(), input })
+            assert after.note.contains("queued") && after.note.contains(file)
+            assert after.revision == view.revision && after.program == view.program && after.preview == view.preview
+            assert after.undo_refusal == view.undo_refusal && after.redo_refusal == view.redo_refusal
+        }
+    }
+}
+
+test "Studio still: access, names, source identity and availability are checked again on the worker" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Operator)?
+        let view = s.view()
+        let source = view.input_identity(view.catalogue[1])
+        let shot = StillShot { name: "Card", server: view.catalogue_server.clone(), source: .Some(source) }
+        assert still_issue(view, shot).is_none()
+        for name in ["", " bad ", "../Card", "x/y", "x\\y", "x:y", "a\n"] {
+            assert !s.act(.Still(StillShot { name: name.clone(), ..shot.clone() }), 3)
+        }
+        let other = identity()
+        other.state_epoch += 1
+        assert !s.act(.Still(StillShot { server: .Some(other), ..shot.clone() }), 4)
+        for stale in [InputIdentity { since: source.since + 1, ..source }, InputIdentity { id: 3, ..source }] {
+            assert !s.act(.Still(StillShot { source: .Some(stale), ..shot.clone() }), 4)
+        }
+        s.resync = true
+        assert still_issue(s.view(), shot) == .Some(.Busy) && !s.act(.Still(shot.clone()), 4)
+        s.resync = false
+        s.accepted = s.model.revision + 1
+        assert still_issue(s.view(), shot) == .Some(.Busy) && !s.act(.Still(shot.clone()), 4)
+        s.accepted = 0
+        view.catalogue[1].lifecycle.closed = true
+        assert still_issue(view, shot) == .Some(.Input)
+        view.catalogue[1].lifecycle.closed = false
+        view.catalogue[1].lifecycle.preparing = true
+        assert still_issue(view, shot) == .Some(.Input)
+        view.catalogue[1].lifecycle.preparing = false
+        view.catalogue[1].lifecycle.offline = .Some("missing")
+        assert still_issue(view, shot) == .Some(.Input)
+        assert freemix.client.ClientTransport.outbound_take().is_none() && s.settled()
+        s.close()
+        let viewer = es_start(.Viewer)?
+        assert !viewer.act(.Still(shot), 3) && freemix.client.ClientTransport.outbound_take().is_none()
+        assert viewer.view().still is .Some(n) && n.phase == .Refused(.Role)
+    }
+}
+
+test "Studio still: refused, unconfirmed and late replies do not repeat a capture" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Admin)?
+        let action = OutputAction.Still(StillShot { name: "Frame", server: .Some(identity()) })
+        for row in [("unsupported", StillIssue.Folder), ("unavailable", StillIssue.Unavailable),
+            ("permission_denied", StillIssue.Role), ("resource_exhausted", StillIssue.Limited)] {
+            assert s.act(action, 3)
+            let req = last_still()?
+            inject(still_refusal("wrong", row.0))?
+            s.step(target()?, 4)
+            assert !s.settled()
+            inject(still_refusal(req.request_id, row.0))?
+            s.step(target()?, 5)
+            assert s.settled() && s.view().still is .Some(n) && n.phase == .Refused(row.1)
+            assert s.view().note == row.1.words().en && !s.view().note.contains("private")
+        }
+        assert s.act(action, 6)
+        let late = last_still()?
+        answer(.Rejected { id: late.request_id.clone(), code: "outcome_unknown", message: "receipt gone",
+            fields: [], current_revision: 5, retryable: false, reason: .None })?
+        s.step(target()?, 7)
+        assert s.settled() && s.view().tone == .Bad && s.change_progress().lost == 1
+        inject(.Still(freemix.protocol.StillMessage { request_id: late.request_id, file: "Frame.png" }))?
+        s.step(target()?, 8)
+        assert s.view().still is .Some(n) && n.phase == .Unknown
+        assert s.act(action, 9)
+        let _ = last_still()?
+        s.step(target()?, 9 + ANSWER_MS)
+        assert !s.view().online && s.view().still is .Some(n) && n.phase == .Unknown
+        assert s.change_progress().lost == 2 && s.change_progress().refused == 4
+        s.step(target()?, ANSWER_MS + 1_000)
+        inject(hello(.Admin, 5))?
+        inject(es_snapshot(5))?
+        s.step(target()?, ANSWER_MS + 1_001)
+        assert s.view().online && s.view().still is .Some(n) && n.phase == .Unknown
+        while freemix.client.ClientTransport.outbound_take() is .Some(line) {
+            assert !line.contains("StillRequest")
+        }
+    }
+}

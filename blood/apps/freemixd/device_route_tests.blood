@@ -1,7 +1,8 @@
 namespace freemixd_main
 
 test "device routing: the same connector cannot be opened for both directions and details stay private" {
-    let args = opt_strings(["serve", "show.freemix", "--port", "8123", "--device-adapter=studio=/private/helper",
+    let args = opt_strings(["serve", "show.freemix", "--port", "8123", "--device-ffmpeg", "studio=/private/ffmpeg",
+        "--device-adapter=studio=/private/helper",
         "--device-input", "1=studio/SN-SECRET/in1,16x8@30:rgba", "--device-output", "2=studio/SN-SECRET/out2,16x8@30:rgba,program"])
     assert opt_error(args).contains("--native-media")
     args.push("--native-media")
@@ -9,8 +10,9 @@ test "device routing: the same connector cannot be opened for both directions an
     args.push("1")
     let options = opt_serve(args)?
     assert options.device_ports.grants.len() == 2 && options.device_ports.adapters.len() == 1
+    assert options.device_ports.ffmpeg_files.len() == 1 && options.device_ports.ffmpeg_files[0].path == "/private/ffmpeg"
     let printed = describe_runtime_options(options)
-    assert !printed.contains("SN-SECRET") && !printed.contains("/private/helper")
+    assert !printed.contains("SN-SECRET") && !printed.contains("/private/")
     args.push("--device-output=3=studio/SN-SECRET/in1,16x8@30:rgba,program")
     let fault = opt_error(args)
     assert !fault.is_empty() && !fault.contains("SN-SECRET")

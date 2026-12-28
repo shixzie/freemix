@@ -1,0 +1,43 @@
+namespace freemix.live_source
+
+test "device clock: screen taps mix once, correct independently and report the largest running correction" {
+    let a = ScreenAudio { held: Vec.filled((TAP_LEAD + 480) * 2, 0.25f32) }
+    let b = ScreenAudio { held: Vec.filled((TAP_LEAD + 480) * 2, 0.5f32) }
+    let initial = ScreenBlock { state: .Live }
+    screen_audio(mut a, 480, mut initial)
+    assert initial.audio == .Some(Vec.filled(960, 0.25f32))
+    screen_audio(mut b, 480, mut initial)
+    assert initial.audio == .Some(Vec.filled(960, 0.75f32))
+    // Only the first tap has another packet. Neither may move the other's
+    // phase. The second tap slows further than the first one speeds up.
+    for _ in 0..720u64 * 2 { a.held.push(0.25) }
+    let after = ScreenBlock { state: .Live }
+    screen_audio(mut a, 480, mut after)
+    screen_audio(mut b, 480, mut after)
+    assert a.clock.drift.ppm == 41 && b.clock.drift.ppm == -50
+    assert a.held.len() == 2 * 1200 && b.held.len() == 2 * 481
+    let .Some(clock) = after.device_sync else { assert false; return }
+    assert clock.correction_ppm == -50 && clock.buffered_frames == 481 && clock.target_frames == TAP_LEAD
+    assert after.audio == .Some(Vec.filled(960, 0.75f32))
+}
+
+test "device clock: screen audio preserves the partial tail once and never carries its phase over a gap" {
+    let q = ScreenAudio { held: Vec.filled((TAP_LEAD + 960) * 2, 0.25f32) }
+    let initial = ScreenBlock { state: .Live }
+    screen_audio(mut q, 960, mut initial)
+    let short = ScreenBlock { state: .Live }
+    screen_audio(mut q, 1200, mut short)
+    let .Some(pcm) = short.audio else { assert false; return }
+    assert pcm.len() == 2400 && pcm[1919] == 0.25 && pcm[1920] == 0.0 && pcm[2399] == 0.0
+    let quiet = ScreenBlock { state: .Live }
+    screen_audio(mut q, 1200, mut quiet)
+    assert quiet.audio.is_none() && q.held.is_empty() && q.clock.underruns == 1
+    q.held = Vec.filled((TAP_LEAD + 1200) * 2, -0.25f32)
+    let back = ScreenBlock { state: .Live }
+    screen_audio(mut q, 1200, mut back)
+    assert back.audio == .Some(Vec.filled(2400, -0.25f32))
+    assert q.clock.primed && q.clock.phase == 0 && q.clock.drift.ppm == 0
+    q.held = Vec.filled((TAP_LIMIT + 1) * 2, 0.5f32)
+    bound_screen_audio(mut q)
+    assert !q.clock.primed && q.clock.overruns == 1 && q.held.len() == TAP_LEAD * 2
+}

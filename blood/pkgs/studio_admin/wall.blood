@@ -121,7 +121,7 @@ priv fn drop_picture(mut s: OutputSession, now_ms: u64) {
 
 priv fn pointed(mut s: OutputSession, answer: freemix.protocol.MultiviewResponse) {
     let .Some(sent) = s.sent else { return }
-    if answer.request_id != sent.id { return }
+    if sent.still || answer.request_id != sent.id { return }
     let label = sent.label.clone()
     s.sent = .None
     if answer.error is .Some(why) {
@@ -165,7 +165,7 @@ priv fn transmit(mut s: OutputSession, label: str, id: str, message: freemix.pro
             return false
         }
     }
-    s.sent = .Some(Sent { id: id.clone(), label: label.clone(), at: now_ms })
+    s.sent = .Some(Sent { id: id.clone(), label: label.clone(), at: now_ms, still: message is .StillRequest(_) })
     say(mut s, .Quiet, "${label}: sending")
     if deliver(mut s, line) { return true }
     offline(mut s, "the control connection was lost", now_ms)

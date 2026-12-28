@@ -349,11 +349,8 @@ test "source sync primes pulls, underruns, trims overruns and bounds drift" {
     assert push_rep.trimmed_frames > 0
     assert SourceSyncState.telemetry(s).overruns >= 1
     // Fill above target drives positive correction, bounded by slew and limit.
-    let fill_now = SourceSyncState.fill_frames(s)
-    if fill_now < cfg.target_fill_frames {
-        let topup = dzeros(cfg.target_fill_frames - fill_now + 40)
-        let _ = SourceSyncState.push_block(mut s, topup)
-    }
+    assert s.fill_frames() == cfg.target_fill_frames && s.correction_ppm() == 0
+    let _ = SourceSyncState.push_block(mut s, dzeros(40))
     let one = dzeros(1)
     let p4 = SourceSyncState.pull_block(mut s, mut one)
     assert p4.correction_ppm > 0

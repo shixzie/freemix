@@ -1,0 +1,148 @@
+namespace freemixd_main
+
+priv fn tx_format() -> TextureFormat {
+    TextureFormat { codec: .Hap, canvas: freemix.live_source.Canvas { width: 16, height: 8, rate: freemix.types.FPS_60 } }
+}
+
+priv fn tx_reader(n: u64, generation: u64 = 1) -> Feed {
+    Feed { id: aid(n), owner: 1, handle: n, video: true, paused: false, texture: .Some(tx_format()), fresh_texture: true,
+        status: FeedStatus { input: n, kind: "media", generation } }
+}
+
+priv fn tx_scene(mut rack: TextureRack) -> freemix.model.Scene {
+    let scene = freemix.model.Scene { id: freemix.types.SceneId { value: 70 } }
+    for n in 2..=7 {
+        texture_reader(mut rack, tx_reader(n), tx_format())
+        scene.layers.push(freemix.model.Layer { id: freemix.types.LayerId { value: n }, source: .Input { id: aid(n) },
+            geometry: freemix.model.LayerGeometry { width: 16, height: 8 }, opacity: if n == 2 { 255u8 } else { 128u8 } })
+    }
+    move scene
+}
+
+priv fn tx_timing(n: u64, work: u64 = 9_000_000) -> FrameTiming {
+    FrameTiming { began_ns: n * 16_666_666, io_ns: 1_000, work_ns: work, frames: 1, skipped: 0, budget_ns: 16_666_666 }
+}
+
+test "texture capacity: only the selected full-canvas native-rate HAP or DXV picture track" {
+    let text = r#"{"format":{"format_name":"mov"},"streams":[{"index":0,"codec_type":"video","codec_name":"hap","width":16,"height":8,"avg_frame_rate":"60/1","disposition":{"default":1,"attached_pic":0}}]}"#
+    let info = freemix.codec.parse_probe(text, 4)?
+    let canvas = tx_format().canvas
+    assert texture_format(info, canvas) == .Some(tx_format())
+    info.streams[0].codec_name = .Some("dxv")
+    assert texture_format(info, canvas) == .Some(TextureFormat { codec: .Dxv, canvas })
+    assert texture_format(info, freemix.live_source.Canvas { rate: freemix.types.FPS_5994, ..canvas }).is_none()
+    assert texture_format(info, freemix.live_source.Canvas { width: 32, ..canvas }).is_none()
+    let other = info.streams[0].clone()
+    info.streams[0].codec_name = .Some("h264")
+    info.streams.push(move other)
+    assert texture_format(info, canvas).is_none()
+    info.streams[0].attached_picture = true
+    assert texture_format(info, canvas).is_some()
+}
+
+test "texture capacity: receiving a pause or freeze is not fresh playback" {
+    provide { CountedReader } {
+        let show = freemix.engine.ShowState.demo()
+        let feed = tx_reader(1)
+        feed.owner = show.inputs[0].generation
+        show.inputs[0].source = .Media { asset_uri: "asset://a.mov" }
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let steps: Vec<MediaStep> = []
+        for (hold, frozen, delay, expected) in [(false, false, 0u32, true), (true, false, 0, false),
+            (false, true, 0, false), (false, false, 1, false), (false, false, 0, true)] {
+            show.inputs[0].lifecycle.paused = hold
+            show.inputs[0].frozen = frozen
+            show.inputs[0].video_delay_frames = delay
+            let blocks: Vec<freemix.live_audio.SourceBlock> = []
+            receive(mut feed, show, 4, mut frames, mut blocks, mut steps)?
+            assert feed.fresh_texture == expected
+        }
+    }
+}
+
+test "texture capacity: duplicate, covered, cropped and partial layer draws give no capacity" {
+    let r = TextureRack {}
+    let scene = tx_scene(mut r)
+    let canvas = tx_format().canvas
+    assert texture_mask(r, scene, canvas) == 63
+    scene.layers[5].opacity = 255
+    assert texture_mask(r, scene, canvas) == 0
+    scene.layers[5].opacity = 128
+    scene.layers[5].geometry.translation_x = 1
+    assert texture_mask(r, scene, canvas) == 0
+    scene.layers[5].geometry.translation_x = 0
+    scene.layers[5].crop = .Some(freemix.model.CropRect { width: 15, height: 8 })
+    assert texture_mask(r, scene, canvas) == 0
+    scene.layers[5].crop = .None
+    scene.layers[5].source = .Input { id: aid(3) }
+    assert texture_mask(r, scene, canvas) == 0
+    scene.layers[5].enabled = false
+    assert texture_mask(r, scene, canvas) == 31
+    scene.layers[1].z_order = -1
+    assert texture_mask(r, scene, canvas) == 0
+}
+
+test "texture capacity: a completed draw supplies a measured row and a different scene or held source cannot inherit it" {
+    let live = new_media()
+    live.native = true
+    let project = default_demo_project()?
+    let show = freemix.engine.ShowState.demo()
+    show.frame_rate = freemix.types.FPS_60
+    project.settings.frame_rate = show.frame_rate
+    project.settings.video = freemix.sim.sim_video_format(16, 8, show.frame_rate)
+    show.canvas = project.settings.video.dims
+    show.scenes = [tx_scene(mut live.texture)]
+    show.inputs.clear()
+    show.inputs.push(freemix.engine.ShowInput.initial(aid(1), "Rehearsal", .Scene { scene: show.scenes[0].id }))
+    show.switcher.mixes[0].program = .Input(aid(1))
+    show.switcher.mixes[0].preview = .Some(.Input(aid(1)))
+    show.switcher.overlays.clear()
+    for n in 2..=7 {
+        show.inputs.push(freemix.engine.ShowInput.initial(aid(n), "Movie", .Media { asset_uri: "asset://${n}.mov" }))
+        live.frames.push(freemix.render.SourceFrame { input: n, frame: rmp_frame(16, 8, n.to_u8(), 255) })
+    }
+    provide { freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local } {
+        // Only the last sample goes through the actual local draw.
+        for i in 0..119 { live.texture.meter.sample(i * 16_666_666, 9_000_000, 16_666_666, 63, 6) }
+        let picture = render_route(mut live, show, project, .Bus(.Program))?
+        texture_draw(mut live.texture, show, project, .Bus(.Program), 1, picture)
+        assert live.texture.visible == 63
+        let _ = frame_peaks(mut live, .Some(tx_timing(119)))
+        let rows = show_facts(live, describe_media(live)).texture
+        assert rows.len() == 2 && rows[0].metric == "texture.sustained" && rows[0].value == .Some(6)
+        assert rows[0].subject == "HAP 16x8 60/1" && rows[1].metric == "texture.work_p99" && rows[1].value == .Some(9_000)
+        assert live.texture.visible == 0
+        show.inputs[0].frozen = true
+        texture_draw(mut live.texture, show, project, .Bus(.Program), 1, picture)
+        assert live.texture.visible == 0
+        show.inputs[0].frozen = false
+        texture_draw(mut live.texture, show, project, .Bus(.Preview), 1, picture)
+        assert live.texture.visible == 63 && texture_rows(live.texture).is_empty()
+        show.current_frame += 1
+        live.texture.visible = 0
+        texture_draw(mut live.texture, show, project, .Bus(.Preview), 1, picture)
+        assert live.texture.failed && live.texture.visible == 0
+    }
+}
+
+test "texture capacity: rehearsal and forecast are separate, catch-up, shed, missing reader and replacement withdraw both" {
+    for fault in 0..5 {
+        let r = TextureRack {}
+        let _ = tx_scene(mut r)
+        for i in 0..120 { r.visible = 15; texture_finish(mut r, tx_timing(i, 7_000_000), true) }
+        for i in 120..240 { r.visible = 31; texture_finish(mut r, tx_timing(i), true) }
+        let rows = texture_rows(r)
+        assert rows.len() == 4 && rows[0].value == .Some(5)
+        assert rows[2].metric == "texture.marginal" && rows[2].value == .Some(2_000)
+        assert rows[3].metric == "texture.estimate" && rows[3].value == .Some(6)
+        let t = tx_timing(240)
+        if fault == 0 { t.frames = 2 }
+        if fault == 1 { t.skipped = 1 }
+        if fault >= 3 { texture_begin(mut r) }
+        if fault == 4 {
+            for n in 2..=7 { texture_reader(mut r, tx_reader(n, 2), tx_format()) }
+        }
+        texture_finish(mut r, t, fault != 2)
+        assert texture_rows(r).is_empty()
+    }
+}

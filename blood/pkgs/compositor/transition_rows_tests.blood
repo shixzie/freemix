@@ -1,0 +1,75 @@
+namespace freemix.compositor
+
+test "transition rows: slides, hard wipes, zoom and merge share exact geometry at every band boundary" {
+    let kinds: Vec<TransitionKind> = [.Zoom, .Merge]
+    for direction in [WipeDirection.LeftToRight, .RightToLeft, .TopToBottom, .BottomToTop] {
+        kinds.push(.Slide { direction })
+        kinds.push(.Wipe { direction, soft_edge: 0 })
+    }
+    for (w, h) in [(1u64, 1u64), (2, 3), (11, 7), (14, 8)] {
+        let a = perf_noise(w, h, 9)
+        let b = perf_noise(w, h, 71)
+        let from = fc_from(a.data, w, h)
+        let to = fc_from(b.data, w, h)
+        let line = w * 4
+        for kind in kinds {
+            for n in [1u64, 3, 5, 16] {
+                let plan = TransitionPlan.compile(kind, n, 17)?
+                let expected = execute_transition(plan, a, b)?
+                let out = from.data.clone()
+                let bytes = Vec.zeroed_u8(out.len())
+                for y in 0..h {
+                    let i = y * line
+                    transition_band(plan, a.data, b.data, w, h, y, mut bytes[i..i + line])
+                    if float_moves(plan) {
+                        for j in i..i + line { out[j] = -7.0 }
+                        float_slide_band(plan, from, to, mut out[i..i + line], y)
+                    } else { float_mix_band(plan, to, mut out[i..i + line], y) }
+                }
+                assert bytes == expected.data && out == fc_from(expected.data, w, h).data
+            }
+        }
+    }
+}
+
+test "transition rows: a clipped soft wipe keeps every original channel outside the edge" {
+    let (w, h) = (15u64, 9u64)
+    let a = fc_from(perf_noise(w, h, 2).data, w, h)
+    let b = fc_from(perf_noise(w, h, 71).data, w, h)
+    for direction in [WipeDirection.LeftToRight, .RightToLeft, .TopToBottom, .BottomToTop] {
+        let vertical = direction is .TopToBottom | .BottomToTop
+        let reverse = direction is .RightToLeft | .BottomToTop
+        let length = if vertical { h } else { w }
+        for soft_edge in [1u64, 2, 5, 19] {
+            for n in [1u64, 4, 9] {
+                let plan = TransitionPlan.compile(.Wipe { direction, soft_edge }, n, 10)?
+                let light = float_transition(plan, a.clone(), b)?
+                let middle = length.to_f64() * n.to_f64() / 10.0
+                let u = std.f64.max(0.0, middle - soft_edge.to_f64() / 2.0)
+                let v = middle + soft_edge.to_f64() / 2.0
+                for pixel in 0..w * h {
+                    let axis = if vertical { pixel / w } else { pixel % w }
+                    let at = if reverse { length - 1 - axis } else { axis }
+                    let weight = std.f64.clamp((v - at.to_f64() - 0.5) / (v - u), 0.0, 1.0).to_f32()
+                    for channel in 0..4 {
+                        let i = pixel * 4 + channel
+                        let expected = a.data[i] * (1.0 - weight) + b.data[i] * weight
+                        assert fc_near(light.data[i], expected, 0.00000012)
+                        if weight == 0.0 { assert light.data[i] == a.data[i] }
+                        if weight == 1.0 { assert light.data[i] == b.data[i] }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "transition rows: valid large fractions keep the exact last column" {
+    let last = 0xffff_ffff_ffff_ffffu64
+    let p = TransitionPlan.compile(.Merge, last - 1, last)?
+    assert transition_extent(0, p) == 0
+    assert transition_extent(3840, p) == 3839
+    assert transition_extent(4095, p) == 4094
+    let q = TransitionPlan.compile(.Zoom, last / 3, last)?
+    assert transition_extent(3840, q) == 1280 && transition_extent(4096, q) == 1365
+}

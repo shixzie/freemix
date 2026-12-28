@@ -1,0 +1,173 @@
+namespace freemix.types
+
+// Public addresses are counted from one, like input and mix numbers.
+pub const GRID_LAYERS: u64 = 4
+pub const GRID_COLUMNS: u64 = 8
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClipTrigger { Toggle, Hold, Retrigger, OneShot }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClipCycle { Loop, PingPong }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClipGroup { A, B }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClipBlend { Normal, Multiply, Screen, Overlay, Add, Darken, Lighten, Difference, Exclusion }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClipPad {
+    pub layer: u64
+    pub column: u64
+    pub input: u64
+    pub trigger: ClipTrigger = .Retrigger
+    pub cycle: ClipCycle = .Loop
+    /// In show frames, from the input's in point. Zero uses the whole
+    /// prepared movie, or one second of a still or live source.
+    pub length: u64 = 0
+    /// Negative plays backwards. With beats set, only the sign is used.
+    pub speed_milli: i64 = 1000
+    pub beats: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClipMix {
+    pub group: ClipGroup = .A
+    pub blend: ClipBlend = .Normal
+    pub opacity: u8 = 255
+    pub solo: bool = false
+    pub bypass: bool = false
+    pub brightness: i32 = 0
+    pub contrast: i32 = 0
+    pub saturation: i32 = 0
+    pub blur: i32 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClipGrid {
+    pub output: u64
+    pub pads: Vec<ClipPad> = []
+    pub layers: Vec<ClipMix>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClipEdit {
+    Output { output: u64 }
+    Clear
+    Bind { pad: ClipPad }
+    Unbind { layer: u64, column: u64 }
+    Mix { layer: u64, settings: ClipMix }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClipAction {
+    Press { column: u64, layer: Option<u64> = .None }
+    Release { press: u64 }
+    Seek { layer: u64, press: u64, frame: u64, hold: bool }
+    Stop { layer: Option<u64> = .None }
+    Crossfade { position: u8 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClipVoice {
+    pub layer: u64
+    pub column: u64
+    pub input: u64
+    pub press: u64
+    pub frame: u64
+    pub held: bool = false
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ClipReason { Loading, Closed, Unavailable, Capacity, Changed }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ClipIssue {
+    pub input: u64
+    pub reason: ClipReason
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ClipStatus {
+    pub grid: ClipGrid
+    pub position: u8
+    pub voices: Vec<ClipVoice> = []
+    pub issues: Vec<ClipIssue> = []
+}
+
+priv fn valid_grid_layer(layer: u64) -> bool { layer >= 1 && layer <= GRID_LAYERS }
+
+pub fn valid_grid_target(column: u64, layer: Option<u64>) -> bool {
+    column >= 1 && column <= GRID_COLUMNS && valid_grid_layer(layer ?? 1)
+}
+
+pub fn ClipPad.is_valid(p: ClipPad) -> bool {
+    valid_grid_target(p.column, .Some(p.layer)) && p.input > 0 && p.length <= 3600 && p.beats <= 64 &&
+        p.speed_milli >= -4000 && p.speed_milli <= 4000 && (p.speed_milli <= -250 || p.speed_milli >= 250) &&
+        (p.beats == 0 || p.speed_milli == 1000 || p.speed_milli == -1000)
+}
+
+pub fn ClipMix.is_valid(m: ClipMix) -> bool {
+    m.brightness >= -100 && m.brightness <= 100 && m.contrast >= -100 && m.contrast <= 100 &&
+        m.saturation >= -100 && m.saturation <= 100 && m.blur >= 0 && m.blur <= 16
+}
+
+pub fn ClipEdit.is_valid(e: ClipEdit) -> bool {
+    match e {
+        .Output { output } => output > 0,
+        .Clear => true,
+        .Bind { pad } => pad.is_valid(),
+        .Unbind { layer, column } => valid_grid_target(column, .Some(layer)),
+        .Mix { layer, settings } => valid_grid_layer(layer) && settings.is_valid(),
+    }
+}
+
+pub fn ClipAction.is_valid(a: ClipAction) -> bool {
+    match a {
+        .Press { column, layer } => valid_grid_target(column, layer),
+        .Release { press } => press > 0,
+        .Seek { layer, press, frame, .. } => valid_grid_layer(layer) && press > 0 && frame < 3600,
+        .Stop { layer } => valid_grid_layer(layer ?? 1),
+        .Crossfade { .. } => true,
+    }
+}
+
+pub fn ClipGrid.pad_index(g: ClipGrid, layer: u64, column: u64) -> Option<u64> {
+    for i in 0..g.pads.len() {
+        if g.pads[i].layer == layer && g.pads[i].column == column { return .Some(i) }
+    }
+    .None
+}
+
+pub fn ClipGrid.uses(g: ClipGrid, input: u64) -> bool {
+    g.pads.any { pad => pad.input == input }
+}
+
+pub fn ClipGrid.is_valid(g: ClipGrid) -> bool {
+    if g.output == 0 || g.layers.len() != GRID_LAYERS || g.pads.len() > GRID_LAYERS * GRID_COLUMNS { return false }
+    for m in g.layers { if !m.is_valid() { return false } }
+    for i in 0..g.pads.len() {
+        let p = g.pads[i]
+        if !p.is_valid() || p.input == g.output || g.pad_index(p.layer, p.column) != .Some(i) { return false }
+    }
+    true
+}
+
+pub fn ClipStatus.is_valid(s: ClipStatus) -> bool {
+    if !s.grid.is_valid() || s.voices.len() > GRID_LAYERS || s.issues.len() > s.grid.pads.len() { return false }
+    for i in 0..s.voices.len() {
+        let v = s.voices[i]
+        let .Some(j) = s.grid.pad_index(v.layer, v.column) else { return false }
+        let pad = s.grid.pads[j]
+        if pad.input != v.input || v.press == 0 || v.frame >= 3600 { return false }
+        if pad.length > 0 && v.frame >= pad.length { return false }
+        for k in 0..i { if s.voices[k].layer == v.layer { return false } }
+    }
+    for i in 0..s.issues.len() {
+        let id = s.issues[i].input
+        if !s.grid.uses(id) { return false }
+        for k in 0..i { if s.issues[k].input == id { return false } }
+    }
+    true
+}

@@ -22,7 +22,7 @@ priv fn performance_deck(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
             item.size = 14.0
             item.bold = true
             item.spoken = "${item.title}, set a one-beat transition"
-        } else if desk.work.order[slot] == desk.style {
+        } else if item.action == .TransitionStyle(desk.style) {
             item.spoken = "${item.title}, selected"
         }
         tiles.push(move item)
@@ -36,8 +36,8 @@ priv fn performance_deck(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
     performance_headings(mut tiles, desk, header, preview, mix, tempo)
     performance_preview(mut tiles, desk, preview)
     let queued = desk.follow == .Some(.Mix)
-    let style = STYLE_NAMES[desk.style]
-    let summary = tile(mix, .Idle, "${style}   ·   ${desk.speed} ms", "", PANEL,
+    let style = style_label(desk.style, mix.w < 235.0)
+    let summary = tile(mix, .Idle, "${style}   ·   ${favorite_time(current_favorite(desk))}", "", PANEL,
         if queued { GOLD } else { WHITE }, if mix.w < 210.0 { 13.0 } else { 15.0 })
     summary.bold = true
     tiles.push(move summary)

@@ -1,0 +1,174 @@
+namespace freemix.network
+
+/// One operator-selected action, on a fixed channel or a learn gesture.
+/// For a pair, the second channel is always named before learning starts.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LightingChannel {
+    @std.Json(omit_empty: true) pub coarse: Option<u64> = .None
+    @std.Json(omit_empty: true) pub fine: Option<u64> = .None
+    pub learn: bool = false
+}
+
+pub enum LightingPacket { Art(ArtDmx), Sacn(SacnData) }
+
+pub fn LightingProtocol.parse(p: LightingProtocol, bytes: [u8]) -> LightingPacket fails { DmxError } {
+    match p {
+        .ArtNet => .Art(ArtDmx.parse(bytes)?)
+        .Sacn => .Sacn(SacnData.parse(bytes)?)
+    }
+}
+
+pub fn LightingPacket.universe(p: LightingPacket) -> u64 {
+    match p { .Art(art) => art.levels.universe, .Sacn(sacn) => sacn.levels.universe }
+}
+
+/// A learn gesture never becomes a command. Only a subsequent movement of
+/// an admitted, continuously present source can produce a Change.
+@derive(Copy, Eq, Show)
+pub enum LightingEvent {
+    Learned { index: u64, coarse: u64 }
+    Ambiguous { index: u64 }
+    Change { index: u64, previous: u16, value: u16, top: u16 }
+}
+
+priv struct LightingWatch {
+    width: DmxWidth
+    binding: Option<DmxBinding> = .None
+    gesture: Option<DmxLearn> = .None
+    ambiguous: bool = false
+    previous: Option<u16> = .None
+}
+
+pub struct LightingReceiver {
+    pub universe: u64
+    priv protocol: LightingProtocol
+    priv sources: SacnSources
+    priv art: Option<ArtDmx> = .None
+    priv art_ms: u64 = 0
+    priv now_ms: u64 = 0
+    priv selected: Option<Vec<u8>> = .None
+    priv watches: Vec<LightingWatch>
+}
+
+pub fn LightingReceiver.new(protocol: LightingProtocol, universe: u64, channels: [LightingChannel])
+    -> LightingReceiver fails { DmxError } {
+    if !protocol.accepts(universe) { fail DmxError.Universe }
+    if channels.is_empty() || channels.len() > 512 { fail DmxError.Slots }
+    let watches: Vec<LightingWatch> = []
+    let used: Vec<u64> = []
+    for row in channels {
+        // A learn gesture occupies its universe until resolved. Do not
+        // silently bind an already-live action to the same channel.
+        if row.learn == row.coarse.is_some() || (row.learn && channels.len() != 1) { fail DmxError.Slots }
+        for slot in [row.coarse, row.fine] {
+            if slot is .Some(n) {
+                if n == 0 || n > 512 || used.contains(n) { fail DmxError.Slots }
+                used.push(n)
+            }
+        }
+        let width: DmxWidth = if row.fine is .Some(fine) { .Sixteen { fine } } else { .Eight }
+        let watch = LightingWatch { width }
+        if row.coarse is .Some(coarse) { watch.binding = .Some(DmxBinding { universe, coarse, width }) }
+        watches.push(move watch)
+    }
+    LightingReceiver { universe, protocol, sources: SacnSources.new(universe)?, watches }
+}
+
+priv fn select_lighting(mut r: LightingReceiver, source: Option<Vec<u8>>) {
+    if r.selected == source { return }
+    r.selected = source.clone()
+    for watch in mut r.watches {
+        watch.previous = .None
+        watch.gesture = .None
+    }
+}
+
+priv fn lighting_signal(mut r: LightingReceiver, now_ms: u64) -> Option<DmxLevels> {
+    r.now_ms = now_ms
+    if r.protocol == .ArtNet {
+        if now_ms.saturating_sub(r.art_ms) >= DMX_SOURCE_LOSS_MS { r.art = .None }
+        if r.art is .Some(art) {
+            let levels = art.levels.clone()
+            select_lighting(mut r, .Some([art.physical]))
+            return .Some(move levels)
+        }
+    } else if r.sources.current(now_ms) is .Some(packet) {
+        select_lighting(mut r, .Some(move packet.cid))
+        return .Some(move packet.levels)
+    }
+    select_lighting(mut r, .None)
+    .None
+}
+
+/// Packet acceptance and the slower command clock are independent. A
+/// burst can update at most one value per channel before the next poll.
+pub fn LightingReceiver.offer(mut r: LightingReceiver, packet: LightingPacket, now_ms: u64) -> bool {
+    if packet.universe() != r.universe || now_ms < r.now_ms { return false }
+    // Expire first, including when the same CID returns after a quiet gap.
+    let _ = lighting_signal(mut r, now_ms)
+    match packet {
+        .Art(p) if r.protocol == .ArtNet => {
+            if !r.protocol.accepts(r.universe, p.levels.slots.len()) { return false }
+            if r.art is .Some(old) {
+                if !art_dmx_follows(old.sequence, p.sequence) { return false }
+            }
+            r.art = .Some(p.clone())
+            r.art_ms = now_ms
+            true
+        }
+        .Sacn(p) if r.protocol == .Sacn => (try r.sources.offer(p, now_ms)).ok() ?? false
+        _ => false
+    }
+}
+
+priv fn lighting_learn(mut w: LightingWatch, frame: Option<DmxLevels>, index: u64) -> Option<LightingEvent> {
+    if w.ambiguous { return .None }
+    if w.gesture.take() is .Some(arm) {
+        match (try arm.observe(frame)) {
+            .Ok(.Some(binding)) => {
+                w.binding = .Some(binding)
+                w.previous = binding.read(frame)
+                return .Some(.Learned { index, coarse: binding.coarse })
+            }
+            .Ok(.None) => {
+                w.gesture = .Some(move arm)
+                return .None
+            }
+            .Err(_) => {
+                w.ambiguous = true
+                return .Some(.Ambiguous { index })
+            }
+        }
+    }
+    if frame is .Some(levels) { w.gesture = (try DmxLearn.arm(levels.universe, w.width, levels)).ok() }
+    .None
+}
+
+pub fn LightingReceiver.poll(mut r: LightingReceiver, now_ms: u64) -> Vec<LightingEvent> {
+    let out: Vec<LightingEvent> = []
+    if now_ms < r.now_ms { return [] }
+    let frame = lighting_signal(mut r, now_ms)
+    if frame.is_none() { return [] }
+    for index in 0..r.watches.len() {
+        let .Some(binding) = r.watches[index].binding else {
+            if lighting_learn(mut r.watches[index], frame, index) is .Some(event) { out.push(event) }
+            continue
+        }
+        let raw = binding.read(frame)
+        let old = r.watches[index].previous
+        r.watches[index].previous = raw
+        if raw is .Some(value) && old is .Some(previous) && previous != value {
+            let top: u16 = if binding.width == .Eight { 255 } else { 65_535 }
+            out.push(.Change { index, previous, value, top })
+        }
+    }
+    move out
+}
+
+/// A blackout interlock needs a sampled low level. A missing, unlearned
+/// or expired value, and a truncated 16-bit pair, leave the gate closed.
+pub fn LightingReceiver.released(r: LightingReceiver, index: u64) -> bool {
+    if index >= r.watches.len() { return false }
+    let .Some(raw) = r.watches[index].previous else { return false }
+    raw <= (if r.watches[index].width == .Eight { 127 } else { 32_767 })
+}

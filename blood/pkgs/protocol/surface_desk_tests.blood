@@ -25,3 +25,19 @@ test "surface profiles: the longest page of rows fits on one line" {
         file: "saved", running: true, rows: Vec.filled(MAX_SURFACE_DESK_ROWS, row), total: 96, ports: .Some(ports) }
     assert encode_server_line(.SurfaceDesk(message))?.len() <= MAX_LINE_BYTES
 }
+
+test "visual cue: graphics binding is admin-only and requires an exact address on a button" {
+    let row = SurfaceDeskRow { device: "desk", kind: "button", control: "note.1.60", target: "visual.1.3.wash.0.500000" }
+    let device = SurfaceDeskAction.Device { version: "a", id: "desk", midi: "Desk", role: "graphics" }
+    let action = SurfaceDeskAction.Bind { version: "a", row: row.clone() }
+    assert device.needs_admin() && action.needs_admin()
+    assert std.json.encode(device) == r#"{"Device":{"version":"a","id":"desk","midi":"Desk","role":"graphics"}}"#
+    row.validate()?
+    row.kind = "encoder"
+    assert (try row.validate()).is_err()
+    row.kind = "button"
+    row.target = "visual.1.3.wash.0.1000001"
+    assert (try row.validate()).is_err()
+    row.target = "shortcut.1"
+    assert !SurfaceDeskAction.Bind { version: "b", row }.needs_admin()
+}

@@ -406,8 +406,12 @@ fn Shaper.push_items(
     // What the rules added after the last glyph is part of its advance.
     let rest = (if rtl { 0 - pen } else { pen }) - reach
     if s.base is .Some(at) && rest != 0 {
-        s.out[at].advance = std.num.max(s.out[at].advance.to_i64() + rest, 0).to_u64()
+        adjust_advance(mut s.out[at], rest)
     }
+}
+
+priv fn adjust_advance(mut g: ShapedGlyph, by: i64) {
+    g.advance = std.num.max(g.advance.to_i64() + by, 0).to_u64()
 }
 
 /// A mark over the last base, at a place the face gave it.
@@ -443,7 +447,29 @@ fn Shaper.close_gaps(mut s: Shaper, assets: TitleAssets, from: u64) {
             if script == 0 { script = next }
             if next == 0 || next == script { end += 1 }
         }
-        if (start < first || end > at) && end - start <= MAX_RULE_GLYPHS && !(start < first && s.out[start].dots) { s.close_gap(assets, start, first, at, end, script) }
+        // A pair can touch either edge of a long run. MAX_RULE_GLYPHS
+        // bounds one rule, not the run (already bounded by MAX_LAYOUT_GLYPHS).
+        if (start < first || end > at) && !(start < first && s.out[start].dots) { s.close_gap(assets, start, first, at, end, script) }
+    }
+}
+
+/// The letters already have their ordinary placement. A space pair may
+/// also lift a letter, in which case its attached marks move with it.
+priv fn Shaper.apply_gap_moves(mut s: Shaper, start: u64, run: SubstRun, mut room: Vec<i64>) {
+    for i in 0..run.moves.len() {
+        let at = start + i
+        if s.out[at].mark { continue }
+        let m = run.moves[i]
+        let before = if run.rtl { m.advance - m.x } else { m.x }
+        room[i] += before
+        room[i + 1] += m.advance - before
+        if m.y == 0 || s.out[at].kind != .Ink { continue }
+        s.out[at].dy += m.y
+        let next = at + 1
+        while next < s.out.len() && s.out[next].mark {
+            s.out[next].dy += m.y
+            next += 1
+        }
     }
 }
 
@@ -474,12 +500,7 @@ fn Shaper.close_gap(mut s: Shaper, assets: TitleAssets, start: u64, first: u64, 
             s.report(TextShapeIssue.TooComplex)
             return
         }
-        for i in 0..run.moves.len() {
-            if s.out[start + i].mark { continue }
-            let m = run.moves[i]
-            room[i] += if rtl { m.advance - m.x } else { m.x }
-            room[i + 1] += if rtl { m.x } else { m.advance - m.x }
-        }
+        s.apply_gap_moves(start, run, mut room)
     }
     if old {
         let before: Option<u64> = .None
@@ -490,12 +511,13 @@ fn Shaper.close_gap(mut s: Shaper, assets: TitleAssets, start: u64, first: u64, 
             before = .Some(glyph)
         }
     }
-    // A rule may also open room before the letter that stands before the space.
+    // A pair can move ink on either side of the spaces. Keep the part
+    // after the last letter on that letter, not in front of its origin.
     if start < first { s.out[start].kern += room[0] }
-    // The letters on both sides were placed already: only the gap is new.
+    if end > last { adjust_advance(mut s.out[last], room[end - start]) }
     for i in first..last {
         let more = room[i - start] + (if i + 1 == last { room[i + 1 - start] } else { 0 }) + (if i == first && first > start { room_by_marks(room, first - start) } else { 0 })
-        s.out[i].advance = std.num.max(s.out[i].advance.to_i64() + more, 0).to_u64()
+        adjust_advance(mut s.out[i], more)
     }
 }
 

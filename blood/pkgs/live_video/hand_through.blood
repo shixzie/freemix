@@ -15,7 +15,7 @@ priv fn is_whole_canvas(
     if layer.key.is_some() || layer.matte.is_some() || layer.mask.is_some() || layer.crop.is_some() || !layer.effects.is_empty() { return false }
     // A title's picture goes back to its cache.
     if spec.content.is_some() { return false }
-    let plain = freemix.compositor.LayerSpec { source_slot: spec.source_slot, scale_width: c.width, scale_height: c.height }
+    let plain = freemix.compositor.LayerSpec { source_slot: spec.source_slot, scale_width: c.width, scale_height: c.height, pixels: spec.pixels }
     spec == plain && f.format == freemix.sim.sim_video_format(c.width, c.height, c.rate) &&
         f.data.len() == c.width * c.height * 4 && all_opaque(f.data)
 }

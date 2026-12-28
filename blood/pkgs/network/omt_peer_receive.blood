@@ -112,7 +112,8 @@ pub struct OmtIntake {
     priv approval: OmtApproval
     priv state: OmtReceiverState
     priv info: Option<OmtSenderInfo> = .None
-    priv video: Vec<OmtVideoFrame> = []
+    priv video: Vec<OmtReceipt> = []
+    priv vmx: VmxQueue = VmxQueue {}
     priv audio: Vec<OmtAudioFrame> = []
     priv texts: Vec<str> = []
     priv counts: OmtIntakeStatus
@@ -188,15 +189,16 @@ priv fn omt_intake_text(mut r: OmtIntake, move xml: str) {
     r.texts.push(move xml)
 }
 
-priv fn omt_intake_frame(mut r: OmtIntake, bytes: [u8], now_ms: u64) fails { OmtError } {
+priv fn omt_intake_frame(mut r: OmtIntake, move bytes: Vec<u8>, now_ms: u64) fails { OmtError } {
     // On a preview connection libomtnet cuts its texts down to nothing.
-    if bytes.len() == OMT_FRAME_HEADER_BYTES && OmtHeader.decode(bytes)?.kind == .Metadata { return }
-    let .Some(frame) = r.state.accept_encoded(bytes)? else { return }
+    if bytes.len() == OMT_FRAME_HEADER_BYTES && OmtHeader.decode(bytes.view_of())?.kind == .Metadata { return }
+    let .Some(frame) = r.state.accept_encoded(bytes.view_of())? else { return }
     match move frame {
         .Video(picture) => {
             r.counts.video_frames += 1
             if r.config.video {
-                r.video.push(move picture)
+                let original = retain_vmx(mut r, picture, move bytes)
+                r.video.push(OmtReceipt { frame: move picture, original })
                 omt_intake_media(mut r, now_ms)
             }
         }
@@ -204,6 +206,7 @@ priv fn omt_intake_frame(mut r: OmtIntake, bytes: [u8], now_ms: u64) fails { Omt
             r.counts.audio_frames += 1
             if sound.samples_per_channel() * sound.channels.len() > OMT_INTAKE_SAMPLES { r.counts.dropped += 1 }
             else if r.config.audio {
+                vmx_queue_hear(mut r.vmx, sound)
                 r.audio.push(move sound)
                 omt_intake_media(mut r, now_ms)
             }
@@ -219,13 +222,15 @@ pub fn OmtIntake.pump(mut r: OmtIntake, now_ms: u64) needs { OmtLink } {
     if event == .Opened {
         // Nothing from an earlier connection may follow this one's media.
         r.video.clear()
+        let channels = r.vmx.channels
+        vmx_queue_reset(mut r.vmx, channels)
         r.audio.clear()
         r.texts.clear()
         r.info = .None
         omt_intake_greet(mut r, now_ms)
     }
-    for bytes in frames {
-        if (try omt_intake_frame(mut r, bytes.view_of(), now_ms)).is_err() {
+    for bytes in move frames {
+        if (try omt_intake_frame(mut r, move bytes, now_ms)).is_err() {
             if r.wire.phase == .Connected { omt_wire_lost(mut r.wire, .Protocol, now_ms) }
             break
         }
@@ -252,7 +257,11 @@ pub fn OmtIntake.set_preview(mut r: OmtIntake, on: bool) {
 /// Sends one text, such as a camera control message. False when it was not queued.
 pub fn OmtIntake.say(mut r: OmtIntake, xml: str) -> bool { omt_wire_say(mut r.wire, xml) }
 
-pub fn OmtIntake.take_video(mut r: OmtIntake) -> Option<OmtVideoFrame> { r.video.try_remove(0) }
+pub fn OmtIntake.take_video(mut r: OmtIntake) -> Option<OmtVideoFrame> {
+    let .Some(v) = r.video.try_remove(0) else { return .None }
+    r.vmx.current = move v.original
+    .Some(move v.frame)
+}
 pub fn OmtIntake.take_audio(mut r: OmtIntake) -> Option<OmtAudioFrame> { r.audio.try_remove(0) }
 pub fn OmtIntake.take_text(mut r: OmtIntake) -> Option<str> { r.texts.try_remove(0) }
 pub fn OmtIntake.sender(r: OmtIntake) -> Option<OmtSenderInfo> { r.info.clone() }
@@ -264,11 +273,13 @@ pub fn OmtIntake.status(r: OmtIntake) -> OmtIntakeStatus {
     s.generation = r.wire.generation
     s.attempts = r.wire.attempts
     s.corrupt = r.state.corrupt_frames
+    s.dropped += r.vmx.dropped
     s
 }
 
 pub fn OmtIntake.close(mut r: OmtIntake) needs { OmtLink } {
     omt_wire_close(mut r.wire)
+    vmx_queue_reset(mut r.vmx, 0)
     r.video.clear()
     r.audio.clear()
     r.texts.clear()

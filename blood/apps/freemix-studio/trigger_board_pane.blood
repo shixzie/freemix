@@ -8,9 +8,6 @@ namespace freemix_studio_main
 // Only native controls, in reading order, so the Tab key and VoiceOver reach
 // each one. Every text is in the window's language.
 
-// `said` is the title and spoken text that the control has.
-priv struct TbButton { tag: i64, view: Ref, said: str = "" }
-
 priv struct TbLine { button: Ref, when: TextLine, run: TextLine, said: str = "", alarm: bool = false }
 
 // A fixed text beside a field. The field carries the name for VoiceOver.
@@ -37,7 +34,7 @@ priv struct TriggerBoardPane {
     unit: TextLine
     // Amount, clock, delay and pause, in the order of `tb_cell_text`.
     cells: Vec<TbCell>
-    buttons: Vec<TbButton>
+    buttons: Vec<PluginDeskButton>
     hint: TextLine
     // What the menus were last painted with. Only a difference from this is
     // the operator's doing.
@@ -48,14 +45,10 @@ priv struct TriggerBoardPane {
     seen: TbSeen = TbSeen {}
 }
 
-priv fn tb_button(mut out: Vec<TbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
-    out.push(TbButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
-}
-
-priv fn tb_check(mut out: Vec<TbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
+priv fn tb_check(mut out: Vec<PluginDeskButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     let view = check_box(root, picks, "", spot(x, top, w, 22.0))
     OutputKit.set_tag(view, tag)
-    out.push(TbButton { tag, view })
+    out.push(PluginDeskButton { tag, view })
 }
 
 priv fn tb_caption(mut out: Vec<TbCaption>, root: Ref, en: str, es: str, x: f64, top: f64, w: f64) needs { OutputKit } {
@@ -70,32 +63,32 @@ priv fn tb_cell(mut out: Vec<TbCell>, root: Ref, id: str, x: f64, top: f64, w: f
 
 /// Builds the page inside `root`, which must fill the window's content view.
 priv fn build_trigger_board_pane(root: Ref, picks: Ref) -> TriggerBoardPane needs { OutputKit, StudioWords } {
-    let b: Vec<TbButton> = []
+    let b: Vec<PluginDeskButton> = []
     let c: Vec<TbCell> = []
     let t: Vec<TbCaption> = []
     let summary = text_line(root, 20.0, 66.0, 640.0, true)
     let inputs = picker<u64>(root, "Input", "", 16.0, 88.0, 420.0)
-    tb_button(mut b, root, picks, TB_REFRESH, 564.0, 87.0, 100.0)
+    plugin_desk_button(mut b, root, picks, TB_REFRESH, 564.0, 87.0, 100.0)
 
     let list = text_line(root, 20.0, 124.0, 440.0)
-    tb_button(mut b, root, picks, TB_BACK, 484.0, 118.0, 46.0)
-    tb_button(mut b, root, picks, TB_NEXT, 528.0, 118.0, 46.0)
-    tb_button(mut b, root, picks, TB_ABOVE, 572.0, 118.0, 46.0)
-    tb_button(mut b, root, picks, TB_BELOW, 616.0, 118.0, 46.0)
+    plugin_desk_button(mut b, root, picks, TB_BACK, 484.0, 118.0, 46.0)
+    plugin_desk_button(mut b, root, picks, TB_NEXT, 528.0, 118.0, 46.0)
+    plugin_desk_button(mut b, root, picks, TB_ABOVE, 572.0, 118.0, 46.0)
+    plugin_desk_button(mut b, root, picks, TB_BELOW, 616.0, 118.0, 46.0)
     let lines: Vec<TbLine> = []
     for i in 0..TB_ROWS {
         let top = 152.0 + i.to_f64() * 22.0
         let button = push_button(root, picks, "", TB_ROW + i.to_i64(), spot(15.0, top - 2.0, 56.0, 22.0))
         lines.push(TbLine { button, when: text_line(root, 76.0, top, 270.0, true), run: text_line(root, 352.0, top, 308.0) })
     }
-    tb_button(mut b, root, picks, TB_NEW, 15.0, 334.0, 88.0)
-    tb_button(mut b, root, picks, TB_EARLIER, 101.0, 334.0, 88.0)
-    tb_button(mut b, root, picks, TB_LATER, 187.0, 334.0, 88.0)
-    tb_button(mut b, root, picks, TB_REMOVE, 273.0, 334.0, 104.0)
+    plugin_desk_button(mut b, root, picks, TB_NEW, 15.0, 334.0, 88.0)
+    plugin_desk_button(mut b, root, picks, TB_EARLIER, 101.0, 334.0, 88.0)
+    plugin_desk_button(mut b, root, picks, TB_LATER, 187.0, 334.0, 88.0)
+    plugin_desk_button(mut b, root, picks, TB_REMOVE, 273.0, 334.0, 104.0)
     // Apart from the buttons that edit: these act on the air.
-    tb_button(mut b, root, picks, TB_ARM, 15.0, 370.0, 150.0)
-    tb_button(mut b, root, picks, TB_DISARM, 163.0, 370.0, 170.0)
-    tb_button(mut b, root, picks, TB_DISARM_ALL, 331.0, 370.0, 150.0)
+    plugin_desk_button(mut b, root, picks, TB_ARM, 15.0, 370.0, 150.0)
+    plugin_desk_button(mut b, root, picks, TB_DISARM, 163.0, 370.0, 170.0)
+    plugin_desk_button(mut b, root, picks, TB_DISARM_ALL, 331.0, 370.0, 150.0)
     let arming = text_line(root, 20.0, 404.0, 640.0)
 
     let editor = text_line(root, 20.0, 436.0, 640.0, true)
@@ -114,11 +107,11 @@ priv fn build_trigger_board_pane(root: Ref, picks: Ref) -> TriggerBoardPane need
     tb_cell(mut c, root, "trigger.pause", 228.0, 522.0, 70.0)
     tb_check(mut b, root, picks, TB_ENABLED, 352.0, 522.0, 116.0)
     tb_check(mut b, root, picks, TB_ACTIVE, 470.0, 522.0, 194.0)
-    tb_button(mut b, root, picks, TB_SAVE, 15.0, 556.0, 96.0)
-    tb_button(mut b, root, picks, TB_DISCARD, 109.0, 556.0, 106.0)
-    tb_button(mut b, root, picks, TB_KEEP, 213.0, 556.0, 120.0)
-    tb_button(mut b, root, picks, TB_REPEAT, 345.0, 556.0, 160.0)
-    tb_button(mut b, root, picks, TB_DISMISS, 503.0, 556.0, 160.0)
+    plugin_desk_button(mut b, root, picks, TB_SAVE, 15.0, 556.0, 96.0)
+    plugin_desk_button(mut b, root, picks, TB_DISCARD, 109.0, 556.0, 106.0)
+    plugin_desk_button(mut b, root, picks, TB_KEEP, 213.0, 556.0, 120.0)
+    plugin_desk_button(mut b, root, picks, TB_REPEAT, 345.0, 556.0, 160.0)
+    plugin_desk_button(mut b, root, picks, TB_DISMISS, 503.0, 556.0, 160.0)
     let hint = text_line(root, 20.0, 594.0, 640.0)
     TriggerBoardPane { root, summary, inputs, list, lines: move lines, arming, editor, events, places, shortcuts, captions: move t, unit, cells: move c, buttons: move b, hint }
 }

@@ -1,0 +1,103 @@
+namespace freemix.effects
+
+/// Time and optional sound or parameter changes for this exact picture.
+/// Values are indexed like the setup controls. They are already evaluated
+/// by the caller, so no plug-in needs a show, route, device or clock handle.
+@derive(Eq, Show)
+pub struct FxControls {
+    pub moment: FxMoment = FxMoment {}
+    pub audio: Option<freemix.types.FxAudio> = .None
+    pub values: Vec<FxValue> = []
+}
+
+pub fn FxControls.valid(c: FxControls) -> bool {
+    if !c.moment.valid() || (!c.values.is_empty() && control_values(c.values).is_none()) { return false }
+    if c.audio is .Some(audio) { return audio.valid() }
+    true
+}
+
+/// Each destination column covers the corresponding interval in the
+/// source block. Use peak magnitude for FFT columns so narrow peaks survive.
+/// Waveforms are centred on 0.5. A single column gives mean absolute level.
+pub fn sound_column(sound: freemix.types.FxAudio, fft: bool, column: u64, width: u64) -> f32 {
+    let count = if fft { sound.spectrum.len() } else { sound.waveform.len() }
+    if count == 0 || width > 8192 || column >= width { return 0.0 }
+    let start = column * count / width
+    let stop = std.num.max(start + 1, (column + 1) * count / width)
+    let value: f32 = 0.0
+    for i in start..stop {
+        if fft { value = std.num.max(value, sound.spectrum[i]) }
+        else if width == 1 { value += std.f32.abs(sound.waveform[i]) }
+        else { value += sound.waveform[i] }
+    }
+    if fft { return value }
+    let average = value / (stop - start).to_f32()
+    if width == 1 { average } else { 0.5 + 0.5 * average }
+}
+
+priv const AUDIO_HEADER: u64 = 52
+priv const MAX_AUDIO_BYTES: u64 = AUDIO_HEADER + 2 * 1024 * 4
+pub const ORDER_START: u64 = freemix.picture_ring.ORDER_BYTES + MOMENT_BYTES
+pub const ORDER_LIMIT: u64 = ORDER_START + 4 + MAX_VALUES * 8 + MAX_AUDIO_BYTES
+
+pub fn order_size(length: u64) -> bool {
+    length == ORDER_START || (length >= ORDER_START + 4 && length <= ORDER_LIMIT && (length - ORDER_START) % 4 == 0)
+}
+
+priv fn write_floats(mut out: Vec<u8>, samples: [f32]) {
+    for x in samples { out.push_u32_le(std.f32.to_bits(x)) }
+}
+
+pub fn write_controls(c: FxControls) -> Vec<u8> {
+    let out = write_moment(c.moment)
+    if c.audio.is_none() && c.values.is_empty() { return out }
+    write_values(mut out, c.values)
+    if c.audio is .Some(sound) {
+        out.push_u32_le(sound.waveform.len().to_u32())
+        out.push_u32_le(sound.spectrum.len().to_u32())
+        out.push_u32_le(if sound.onset { 1 } else { 0 })
+        write_floats(mut out, [sound.level, sound.envelope])
+        write_floats(mut out, sound.bands)
+        write_floats(mut out, sound.waveform)
+        write_floats(mut out, sound.spectrum)
+    }
+    out
+}
+
+priv fn read_floats(bytes: [u8], mut at: u64, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for _ in 0..count {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, at)))
+        at += 4
+    }
+    out
+}
+
+priv fn read_sound(bytes: [u8]) -> Option<freemix.types.FxAudio> {
+    if bytes.len() < AUDIO_HEADER || bytes.len() > MAX_AUDIO_BYTES { return .None }
+    let wave = std.bytes.load_u32_le(bytes, 0).to_u64()
+    let bins = std.bytes.load_u32_le(bytes, 4).to_u64()
+    let onset = std.bytes.load_u32_le(bytes, 8)
+    if onset > 1 || bytes.len() != AUDIO_HEADER + 4 * (wave + bins) { return .None }
+    let bands: [f32; 8] = [0.0; 8]
+    for i in 0..8u64 { bands[i] = std.f32.from_bits(std.bytes.load_u32_le(bytes, 20 + i * 4)) }
+    let at = AUDIO_HEADER
+    let waveform = read_floats(bytes, mut at, wave)
+    let spectrum = read_floats(bytes, mut at, bins)
+    .Some(freemix.types.FxAudio { onset: onset == 1, bands, waveform, spectrum,
+        level: std.f32.from_bits(std.bytes.load_u32_le(bytes, 12)), envelope: std.f32.from_bits(std.bytes.load_u32_le(bytes, 16)) })
+}
+
+pub fn read_controls(bytes: [u8]) -> Option<FxControls> {
+    if !order_size(freemix.picture_ring.ORDER_BYTES + bytes.len()) { return .None }
+    let moment = FxMoment { seconds: std.f64.from_bits(std.bytes.load_u64_le(bytes, 0)),
+        bpm: std.f32.from_bits(std.bytes.load_u32_le(bytes, 8)), bar: std.f32.from_bits(std.bytes.load_u32_le(bytes, 12)) }
+    let c = FxControls { moment }
+    if bytes.len() > MOMENT_BYTES {
+        let at = MOMENT_BYTES
+        c.values = read_values(bytes, mut at)?
+        if at != bytes.len() { c.audio = .Some(read_sound(bytes[at..])?) }
+        if c.values.is_empty() && c.audio.is_none() { return .None }
+    }
+    if c.valid() { .Some(move c) } else { .None }
+}

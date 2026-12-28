@@ -435,6 +435,8 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.replay_settings = source.replay_settings.clone()
     target.clocks = source.clocks.clone()
     target.house = source.house.clone()
+    target.tempo = source.tempo.clone()
+    target.clip_grid = source.clip_grid.clone()
     target.recording_desired = source.recording_desired.clone()
     target.deferred_streams = source.deferred_streams.clone()
     target.output_retries = source.output_retries.clone()
@@ -452,6 +454,39 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.next_edit = source.next_edit
     target.id_marks = source.id_marks.clone()
     target.edits_before_start = source.edits_before_start
+}
+
+priv fn replay_back(mut show: ShowState, input: freemix.types.InputId, to: freemix.types.InputId, mut events: Vec<EngineEvent>)
+    -> Result<Option<u64>, freemix.command.Rejection> {
+    let deck = require_input_index(show, input)?
+    let destination = require_input_index(show, to)?
+    if !(show.inputs[deck].source is .Replay) || show.inputs[destination].source is .Replay {
+        return .Err(reject_invalid("input", "invalid_return", "return requires a Replay input and a live destination"))
+    }
+    if program_input(show) != .Some(input) || !(show.switcher.mix(1) is .Some(main) &&
+        main.transition.is_none() && main.t_bar.is_none()) {
+        return .Err(reject_conflict("input", "return_stale", "Replay input is no longer alone on Program"))
+    }
+    let duration = show.replay_settings.auto_return_frames ?? 0
+    if duration == 0 { take_to_program(mut show, to, mut events)? }
+    else { take_with_transition(mut show, to, .Fade, duration, mut events)? }
+    events.push(.ReplayReturned { input, to })
+    .Ok(.None)
+}
+
+priv fn apply_beat(mut show: ShowState, action: freemix.types.BeatAction, principal: u64, received_ms: u64, scheduled_frame: Option<u64>,
+    mut events: Vec<EngineEvent>) -> Result<Option<u64>, freemix.command.Rejection> {
+    if action is .Arm { .. } | .Cancel {
+        // Only the authority can reserve a launch and authorize its target.
+        // The receipt records its first estimate, even if the disk landed late.
+        if action is .Arm { .. } && scheduled_frame.is_none() {
+            return .Err(reject_invalid("beat", "beat_authority", "arm a launch in a live session"))
+        }
+        events.push(.ClockChanged { name: "tempo" })
+        return .Ok(scheduled_frame)
+    }
+    control_beat(mut show, action, principal, received_ms, mut events)?
+    .Ok(.None)
 }
 
 priv fn take_input_to_program(
@@ -1162,22 +1197,13 @@ fn apply_command_body(
             .Ok(.None)
         }
         .SetSceneFlatten { scene, mode } => {
-            if show.scene_index(scene) is .None {
-                return .Err(reject_not_found("scene", "unknown_scene", "scene ${scene.value} is not part of this show"))
-            }
-            let found = false
-            let i = 0
-            while i < show.scene_flatten.len() {
-                if show.scene_flatten[i].scene == scene {
-                    show.scene_flatten[i].mode = mode
-                    found = true
-                }
-                i += 1
-            }
-            if !found {
-                show.scene_flatten.push(freemix.model.SceneFlattenEntry { scene, mode })
-            }
+            set_scene_flatten(mut show, scene, mode)?
             events.push(EngineEvent.SceneFlattenChanged { scene })
+            .Ok(.None)
+        }
+        .SetSceneReference { scene, reference } => {
+            set_scene_reference(mut show, scene, reference)?
+            events.push(EngineEvent.SceneReferenceChanged { scene })
             .Ok(.None)
         }
         .SetSceneAnimation { scene, animation } => {
@@ -1477,28 +1503,22 @@ fn apply_command_body(
             .Ok(.None)
         }
         .ReplayReturn { input, to } => {
-            let deck = require_input_index(show, input)?
-            let destination = require_input_index(show, to)?
-            if !(show.inputs[deck].source is .Replay) || show.inputs[destination].source is .Replay {
-                return .Err(reject_invalid("input", "invalid_return", "return requires a Replay input and a live destination"))
-            }
-            if program_input(show) != .Some(input) || !(show.switcher.mix(1) is .Some(main) &&
-                main.transition.is_none() && main.t_bar.is_none()) {
-                return .Err(reject_conflict("input", "return_stale", "Replay input is no longer alone on Program"))
-            }
-            let duration = show.replay_settings.auto_return_frames ?? 0
-            if duration == 0 { take_to_program(mut show, to, mut events)? }
-            else { take_with_transition(mut show, to, .Fade, duration, mut events)? }
-            events.push(.ReplayReturned { input, to })
-            .Ok(.None)
+            return replay_back(mut show, input, to, mut events)
         }
         .ReplayControl { operation } => {
             apply_replay_operation(mut show, operation, mut events)?
             .Ok(.None)
         }
+        .ControlGrid { action } => {
+            control_grid(mut show, action, mut events)?
+            .Ok(.None)
+        }
         .ControlClock { name, operation } => {
             apply_clock_operation(mut show, name, operation, mut events)?
             .Ok(.None)
+        }
+        .ControlBeat { action, principal, received_ms, scheduled_frame } => {
+            return apply_beat(mut show, action, principal, received_ms, scheduled_frame, mut events)
         }
         .SetInputPlugins { edit } => {
             if apply_plugin_chain(mut show, edit)? { events.push(.InputPluginsChanged { input: edit.input }) }
@@ -2414,6 +2434,7 @@ pub fn cue_action_to_command(
             let id = resolve_input_target(show, input, selected)?
             .Ok(.SetStripGain { input: id, gain_millidb })
         }
+        .Visual { control: p } => visual_control_command(show, p),
         .Wait { .. } | .Delay { .. } => .Err(reject_unavailable(
             "action",
             "wait_is_not_an_action",
@@ -2691,18 +2712,22 @@ fn apply_shortcut_fire(
     }
     match definition.action {
         .Actions { actions } => {
-            let commands: Vec<EngineCommand> = []
+            // Bind input targets once at the press. Absolute visual
+            // edits must see the results of earlier steps on that layer.
+            let commands: Vec<Option<EngineCommand>> = []
             for action in actions {
-                match cue_action_to_command(show, action.clone(), frame, selected) {
-                    .Ok(command) => commands.push(command),
-                    .Err(rejection) => return .Err(rejection),
-                }
+                if action is .Visual { .. } { commands.push(.None) }
+                else { commands.push(.Some(cue_action_to_command(show, action.clone(), frame, selected)?)) }
             }
-            for command in commands {
+            for i in 0..commands.len() {
+                let command = match commands[i] {
+                    .Some(ready) => ready.clone(),
+                    .None => cue_action_to_command(show, actions[i].clone(), frame, selected)?,
+                }
                 // Guard in execution order. A field's existence must never
                 // change which earlier failing step a browser hears about.
                 let allowed = visible_cue_command(show, command, public_only)?
-                let _ = reduce_command(mut show, allowed, mut events, false)?
+                apply_cue_step(mut show, allowed, mut events)?
             }
         }
         .Cue { list, operation } => {

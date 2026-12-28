@@ -213,7 +213,7 @@ priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.A
     }
     if opts.ptz_window {
         let .Some(target) = deck else { return refuse("--ptz-window requires --control") }
-        provide { freemix.client.ClientTransport.Tcp } {
+        provide { freemix.client.ClientTransport.Tcp, freemix.devices.Gamepad.Mac } {
             return match (try run_ptz_window(target)) {
                 .Ok(()) => 0u8,
                 .Err(error) => refuse("PTZ window failed: ${error}"),
@@ -258,7 +258,7 @@ priv fn run_outputs(opts: StudioCliOptions, target: freemix.studio_admin.AdminTa
     if files.at is .Some(at) { locale = guide_file_locale(files, opts.language_tag ?? files.files[at].tag) ?? locale }
     provide { http.DnsLookup, http.ClientFetch(cfg) } {
         provide { GuestClipboard.Mac } {
-            provide { freemix.devices.ProducerAudio.Mac } {
+            provide { freemix.devices.ProducerAudio.Mac, freemix.devices.Notifications.Mac } {
                 match (try run_outputs_window(target, deck, quad, opts.outputs_snapshot, locale, opts.page,
                     opts.preferences, opts.language.is_some() || opts.language_tag.is_some(), move files,
                     studio_keys_file(opts.preferences, std.sys.Env.vars(), std.os.macos()))) {
@@ -283,14 +283,15 @@ priv fn run_live(opts: StudioCliOptions, control: Option<freemix.studio_admin.Ad
         StudioHttp.Live(opts.url.clone()),
     } {
         if opts.window || opts.snapshot is .Some(_) {
+            let spanish = guidance_start(opts.language).language == .Es
             let shown = match opts.snapshot {
-                .Some(path) => try freemix.desktop.snapshot(opts.url, opts.token, path, opts.width, opts.height, opts.devices),
+                .Some(path) => try freemix.desktop.snapshot(opts.url, opts.token, path, opts.width, opts.height, opts.devices, spanish),
                 .None => {
                     let file = studio_local_file(opts.preferences, std.sys.Env.vars(), std.os.macos(), "workspaces.json")
-                    if graphics is .Some(target) { run_graphics_window(opts, target, file) }
+                    if graphics is .Some(target) { run_graphics_window(opts, target, file, spanish) }
                     else {
                         provide { freemix.desktop.GraphicsLink.Off } {
-                            try freemix.desktop.run(opts.url, opts.token, opts.width, opts.height, opts.devices, file)
+                            try freemix.desktop.run(opts.url, opts.token, opts.width, opts.height, opts.devices, file, spanish)
                         }
                     }
                 },

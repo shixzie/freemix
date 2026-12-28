@@ -82,6 +82,8 @@ pub enum StatementKind {
         verb: Verb,
         effect: Option<Effect>,
         arguments: Vec<Expr>,
+        /// A guarded action stores a boolean. Plain actions still stop on refusal.
+        answer: Option<str> = .None,
     },
 }
 
@@ -354,6 +356,13 @@ priv fn let_statement(at: Span, rest: [Token]) -> Result<Statement, ScriptFailur
     } else {
         return Result.Err(syntax(first.at, "expected = after ${name}"))
     }
+    // "try" remains a legal variable. Only "try VERB" starts an action
+    // here, never inside an expression, condition or argument.
+    if rest.len() >= 4 && rest[2].tok is .Ident("try") && rest[3].tok is .Ident(word) {
+        if Verb.from_word(word) is .Some(verb) {
+            return action_statement(verb, at, rest[4..rest.len()], .Some(name))
+        }
+    }
     let value = whole_expression(eq_at, rest[2..rest.len()])?
     Result.Ok(Statement {
         kind: StatementKind.Let { name, value },
@@ -361,7 +370,7 @@ priv fn let_statement(at: Span, rest: [Token]) -> Result<Statement, ScriptFailur
     })
 }
 
-priv fn action_statement(verb: Verb, at: Span, rest: [Token]) -> Result<Statement, ScriptFailure> {
+priv fn action_statement(verb: Verb, at: Span, rest: [Token], answer: Option<str> = .None) -> Result<Statement, ScriptFailure> {
     let start: u64 = 0
     let effect: Option<Effect> = .None
     if verb is Verb.Transition {
@@ -454,6 +463,7 @@ priv fn action_statement(verb: Verb, at: Span, rest: [Token]) -> Result<Statemen
             verb,
             effect,
             arguments,
+            answer: answer.clone(),
         },
         at,
     })

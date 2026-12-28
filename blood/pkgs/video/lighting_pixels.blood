@@ -1,9 +1,9 @@
 namespace freemix.video
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub enum LightingOrder { Rgb, Grb, Rgbw }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct LightingPixel {
     pub rect: CropRect
     pub slot: u64
@@ -16,7 +16,10 @@ pub enum LightingError { InvalidFrame, InvalidRegion, InvalidSlot, SlotOverlap, 
 /// Enough for one UHD frame. Each visit counts, even for identical regions.
 pub const MAX_LIGHTING_SAMPLES: u64 = 8_388_608
 
-priv fn validate_lighting(width: u32, height: u32, patch: [LightingPixel]) fails { LightingError } {
+/// Also used at grant time. A shorter universe must cover every channel
+/// of each requested fixture. Count repeated visits even across patches.
+pub fn lighting_patch_samples(width: u32, height: u32, patch: [LightingPixel], slots: u64 = 512) -> u64 fails { LightingError } {
+    if slots == 0 || slots > 512 { fail LightingError.InvalidSlot }
     if patch.len() > 512 / 3 { fail LightingError.TooManyPixels }
     let used = Vec.filled(512, false)
     let remaining = MAX_LIGHTING_SAMPLES
@@ -27,13 +30,14 @@ priv fn validate_lighting(width: u32, height: u32, patch: [LightingPixel]) fails
         if count > remaining { fail LightingError.SampleLimit }
         remaining -= count
         let channels: u64 = if pixel.order == .Rgbw { 4 } else { 3 }
-        if pixel.slot == 0 || pixel.slot > 513 - channels { fail LightingError.InvalidSlot }
+        if pixel.slot == 0 || slots < channels || pixel.slot > slots + 1 - channels { fail LightingError.InvalidSlot }
         let start = pixel.slot - 1
         for i in start..(start + channels) {
             if used[i] { fail LightingError.SlotOverlap }
             used[i] = true
         }
     }
+    MAX_LIGHTING_SAMPLES - remaining
 }
 
 // Accumulate in byte space. Each sum is bounded by 255² * MAX_LIGHTING_SAMPLES.
@@ -65,7 +69,7 @@ pub fn lighting_pixels(frame: FrameBuffer, patch: [LightingPixel]) -> Vec<u8> fa
         || frame.pixels.len() != frame.byte_len() {
         fail LightingError.InvalidFrame
     }
-    validate_lighting(frame.width, frame.height, patch)?
+    let _ = lighting_patch_samples(frame.width, frame.height, patch)?
     let slots = Vec.filled(512, 0u8)
     for pixel in patch {
         let (r, g, b) = lighting_mean(frame, pixel.rect)

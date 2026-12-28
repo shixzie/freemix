@@ -59,7 +59,7 @@ priv struct SurfacePageState {
 
 priv struct SurfacePageOrder { token: u64, action: freemix.protocol.SurfaceDeskAction }
 
-priv const SURFACE_PAGE_ROLES: [str; 3] = ["audio", "replay", "operator"]
+priv const SURFACE_PAGE_ROLES: [str; 4] = ["audio", "replay", "operator", "graphics"]
 
 priv fn surface_page_none() -> freemix.ui.GuideText { freemix.ui.guide_text("", "") }
 
@@ -158,7 +158,8 @@ priv fn surface_page_choose(mut s: SurfacePageState, data: SurfacePageData, midi
     s.typed = ""
     s.again = 0
     s.note = surface_page_none()
-    if surface_page_device(s, data) is .Some(d) { s.role = d.role.clone() }
+    // A newly selected port must never inherit another controller's access.
+    s.role = if surface_page_device(s, data) is .Some(d) { d.role.clone() } else { "audio" }
 }
 
 priv fn surface_page_choose_pick(mut s: SurfacePageState, data: SurfacePageData, pick: SurfacePick) {
@@ -203,6 +204,23 @@ priv fn surface_page_blocked(s: SurfacePageState, data: SurfacePageData) -> free
     surface_page_none()
 }
 
+priv fn surface_profile_plan(s: SurfacePageState, id: str) -> Result<freemix.protocol.SurfaceDeskAction, freemix.ui.GuideText> {
+    let .Some(profile) = freemix.automation.SurfaceProfile.from_token(s.profile) else {
+        return .Err(freemix.ui.guide_text("Choose a layout.", "Elige una disposición."))
+    }
+    let operator = s.role == "operator"
+    let role = profile.role(operator)
+    if role != s.role {
+        let access = surface_role_word(role)
+        return .Err(freemix.ui.guide_text("Choose ‘${access.en}’ for this layout.", "Elige «${access.es}» para esta disposición."))
+    }
+    .Ok(.Profile { version: "", profile: s.profile.clone(), id: id.clone(), midi: s.midi.clone(), operator, skip: s.skip.to_u32() })
+}
+
+priv fn surface_visual_admin() -> freemix.ui.GuideText {
+    freemix.ui.guide_text("Only an administrator can assign visual controls.", "Solo un administrador puede asignar controles visuales.")
+}
+
 priv fn surface_page_plan(s: SurfacePageState, data: SurfacePageData, tag: i64) -> Result<freemix.protocol.SurfaceDeskAction, freemix.ui.GuideText> {
     let why = surface_page_blocked(s, data)
     if !why.en.is_empty() { return .Err(why) }
@@ -213,11 +231,9 @@ priv fn surface_page_plan(s: SurfacePageState, data: SurfacePageData, tag: i64) 
     let nothing = freemix.ui.guide_text("Press Learn and move a control, or choose a binding.", "Pulsa Aprender y mueve un control, o elige una asignación.")
     let id = surface_page_id(s, data)
     match tag {
-        SP_PROFILE => {
-            if s.profile.is_empty() { return .Err(freemix.ui.guide_text("Choose a layout.", "Elige una disposición.")) }
-            .Ok(.Profile { version, profile: s.profile.clone(), id, midi: s.midi.clone(), operator: s.role == "operator", skip: s.skip.to_u32() })
-        }
+        SP_PROFILE => surface_profile_plan(s, id),
         SP_ADD => {
+            if s.role == "graphics" && data.role != .Some(.Admin) { return .Err(surface_visual_admin()) }
             if device is .Some(d) && d.role == s.role { return .Err(freemix.ui.guide_text("It is set up with this access already.", "Ya está configurado con este acceso.")) }
             .Ok(.Device { version, id, midi: s.midi.clone(), role: s.role.clone() })
         }
@@ -254,7 +270,14 @@ priv fn surface_page_plan(s: SurfacePageState, data: SurfacePageData, tag: i64) 
                 row.style = if use.kind is "encoder" | "wheel" { h.style.clone() } else { "" }
             }
             if (try row.validate()).is_err() { return .Err(freemix.ui.guide_text("The typed target is not valid.", "El destino escrito no es válido.")) }
-            .Ok(.Bind { version, row })
+            let action = freemix.protocol.SurfaceDeskAction.Bind { version, row }
+            if action.needs_admin() {
+                if data.role != .Some(.Admin) { return .Err(surface_visual_admin()) }
+                if device is .Some(d) && d.role != "graphics" {
+                    return .Err(freemix.ui.guide_text("Set access to Visual controls first.", "Primero elige el acceso Controles visuales."))
+                }
+            }
+            .Ok(action)
         }
         _ => .Err(why)
     }
@@ -353,10 +376,10 @@ priv fn surface_page_fields(mut o: Vec<GuideEntry>) {
     guide_field(mut o, "surface.device", .Open, "Controller", "Controlador", "Controllers that are set up or plugged in.", "Controladores configurados o conectados.")
     guide_field(mut o, "surface.layout", .Open, "Ready-made layout", "Disposición preparada", "Made from public descriptions of each controller. Check it on yours.", "Hecha con descripciones públicas de cada controlador. Compruébala en el tuyo.")
     guide_field(mut o, "surface.first", .Open, "First input of the layout", "Primera entrada de la disposición", "A second controller can take the inputs after the first eight.", "Un segundo controlador puede usar las entradas después de las ocho primeras.")
-    guide_field(mut o, "surface.access", .Open, "What the controller may reach", "A qué puede acceder el controlador", "Mixer, replay, or both and shortcuts.", "Mezclador, repetición, o ambos y atajos.")
+    guide_field(mut o, "surface.access", .Open, "What the controller may reach", "A qué puede acceder el controlador", "Choose mixer, replay, both with shortcuts, or fixed visual controls.", "Elige mezclador, repetición, ambos con atajos o controles visuales fijos.")
     guide_field(mut o, "surface.control", .Open, "Control or binding", "Control o asignación", "Controls you just moved come first.", "Primero aparecen los controles que acabas de mover.")
     guide_field(mut o, "surface.use", .Open, "What the control does", "Qué hace el control", "Nothing changes until you press Bind control.", "Nada cambia hasta que pulses Asignar control.")
-    guide_field(mut o, "surface.typed", .Open, "Another target", "Otro destino", "Such as shortcut.3 or bus.2. Empty: the menu above counts.", "Como shortcut.3 o bus.2. Vacío: vale el menú de arriba.")
+    guide_field(mut o, "surface.typed", .Open, "Another target", "Otro destino", "Use shortcut.3, bus.2 or visual.scene.layer.key.index.millionths. Leave blank to use the menu.", "Usa shortcut.3, bus.2 o visual.escena.capa.clave.índice.millonésimas. Déjalo vacío para usar el menú.")
 }
 
 priv fn surface_page_menu() -> Vec<MenuRow> {
@@ -417,6 +440,7 @@ priv fn surface_pick_title(s: SurfacePageState, data: SurfacePageData, p: Surfac
 
 priv fn surface_role_word(role: str) -> freemix.ui.GuideText {
     match role {
+        "graphics" => freemix.ui.guide_text("Visual controls", "Controles visuales"),
         "audio" => freemix.ui.guide_text("Mixer only", "Solo mezclador"),
         "replay" => freemix.ui.guide_text("Replay only", "Solo repetición"),
         _ => freemix.ui.guide_text("Mixer, replay and shortcuts", "Mezclador, repetición y atajos"),
@@ -426,6 +450,7 @@ priv fn surface_role_word(role: str) -> freemix.ui.GuideText {
 priv fn surface_profile_word(name: str) -> str {
     match name {
         "mackie-control" => "Mackie Control Universal", "mackie-extender" => "Mackie Control XT", "x-touch" => "X-Touch (Mackie Control)",
+        "cdj-3000-a" => "CDJ-3000 / 3000X (MIDI 1, Replay A)", "cdj-3000-b" => "CDJ-3000 / 3000X (MIDI 1, Replay B)",
         "apc-mini" => "APC mini", "launchpad" => "Launchpad", "dj-jog" => "DJ jog wheel", "shuttle" => "ShuttlePRO, ShuttleXpress (Linux)", "hui" => "Mackie HUI", "stream-deck" => "Stream Deck (Linux)", _ => name.clone(),
     }
 }

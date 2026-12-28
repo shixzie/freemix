@@ -59,11 +59,48 @@ test "storage: only MP4 can fail over and a healthy reserve replaces a low initi
         defer std.test.TempDir.close_quiet(move tmp)
         let path = std.test.TempDir.path(tmp)
         std.sys.Fs.make_dir_all("${path}/second")?
+        let one = local_test_recorder(1, path, false)?
+        let two = local_test_recorder(2, "${path}/second", false)?
+        assert same_recording_volume(one, two)
         std.sys.Fs.symlink("${path}/second", "${path}/link")?
         check_roots(path, "${path}/second", 1)?
         assert (try check_roots(path, "${path}/.", 1)).is_err()
         assert (try check_roots(path, "${path}/link", 1)).is_err()
         assert (try check_roots(path, "${path}/missing", 1)).is_err()
+    }
+}
+
+test "storage: active Program recordings share a volume estimate including PCM and sidecars" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let slots = [local_test_recorder(1, "/safe", false)?, local_test_recorder(2, "/safe", true)?].to_vec()
+        for i in 0..2 {
+            slots[i].status.desired = true
+            slots[i].spec.target = file_target("/safe/take${i}.mkv", i == 1, 1)?
+            slots[i].spec.encoder = if i == 0 { .Ffv1Yuv422 } else { .DnxhrHq }
+            slots[i].spec.width = 320
+            slots[i].spec.height = 180
+            slots[i].spec.fps_num = 30
+            slots[i].spec.fps_den = 1
+        }
+        let rate = 2u64 * 320 * 180 * 24 * 30 + 3 * 2_304_000
+        let bytes = SPACE_FLOOR + rate * 90 / 8
+        share_recording_space(mut slots)
+        for slot in mut slots {
+            set_free(mut slot, bytes)
+            assert slot.status.remaining_seconds == .Some(90) && volume_bps(slot) == rate
+            report_remaining(mut slot, [1800, 600, 120], bytes)
+        }
+        let said = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert said.split("bitrate_bps=${rate}").len() == 3 && !said.contains("/safe")
+        slots[1].latched = true
+        share_recording_space(mut slots)
+        assert volume_bps(slots[0]) == recording_bps(slots[0])
+        set_free(mut slots[0], bytes)
+        assert (slots[0].status.remaining_seconds ?? 0) > 180
+        slots[1].latched = false
+        slots[1].spec.target = file_target("/unknown/take.mkv", true, 1)?
+        share_recording_space(mut slots)
+        assert slots[0].other_recorder_bps == 0 && slots[1].other_recorder_bps == 0
     }
 }
 

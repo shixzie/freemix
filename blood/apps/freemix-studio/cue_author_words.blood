@@ -77,6 +77,7 @@ priv fn ca_kind_text(kind: CaKind) -> freemix.ui.GuideText {
         .TitleText => ca_text("Title text", "Texto de título"), .TitleSet => ca_text("Title number, set", "Número de título, fijar"),
         .TitleAdd => ca_text("Title number, add", "Número de título, sumar"), .Media => ca_text("Media", "Medio"),
         .Stream => ca_text("Stream", "Emisión"), .Overlay => ca_text("Overlay", "Superposición"), .Mute => ca_text("Mute", "Silenciar"),
+        .Visual => ca_text("Visual control", "Control visual"),
         .Gain => ca_text("Gain", "Ganancia"), .Wait => ca_text("Wait, frames", "Esperar, fotogramas"), .Delay => ca_text("Pause, seconds", "Pausa, segundos"),
         .Cue => ca_text("Fire a cue", "Disparar un cue"), .Kept => ca_text("Cannot run from a cue", "No funciona en un cue"),
     }
@@ -124,6 +125,7 @@ priv fn ca_step_text(step: CaStep, names: [(u64, str)], lang: freemix.ui.GuideLa
     let out = ca_kind_text(step.kind).pick(lang)
     if step.kind == .Media { out.push(", ${ca_play_text(step.play).pick(lang)}") }
     if ca_switched(step.kind) { out.push(", ${(if step.on { ca_text("on", "sí") } else { ca_text("off", "no") }).pick(lang)}") }
+    if step.kind == .Visual { return "${out} ${step.first} = ${step.second}" }
     if ca_seconded(step.kind) && step.kind != .Cue { out.push(", ${ca_text("field", "campo").pick(lang)} ${step.second}") }
     if step.kind == .Cue { out.push(" ${step.first}.${step.second}") } else if ca_firsted(step) && step.kind != .TitleText { out.push(" ${step.first}") }
     if ca_targeted(step.kind) { out.push("  ·  ${ca_target_text(step.target, names, lang)}") }
@@ -365,14 +367,15 @@ priv fn ca_field_text(field: CaField) -> (freemix.ui.GuideText, freemix.ui.Guide
         .Kind => (ca_text("What the step does", "Qué hace el paso"), ca_text("Another kind drops the step's values.", "Otro tipo borra los valores del paso.")),
         .Target => (ca_text("Input of the step", "Entrada del paso"), ca_text("One input, or whatever is on Preview, on Program or selected when the cue fires.", "Una entrada, o la que esté en Previo, en Programa o seleccionada al dispararse el cue.")),
         .Play => (ca_text("What the media does", "Qué hace el medio"), ca_text("Go to frame needs the frame beside it.", "Ir al fotograma necesita el fotograma al lado.")),
-        .First => (ca_text("Value of the step", "Valor del paso"), ca_text("Frames, seconds, decibels, text or a number, as its label says.", "Fotogramas, segundos, decibelios, texto o un número, según su etiqueta.")),
-        .Second => (ca_text("Title field or cue number", "Campo del título o número de cue"), ca_text("The number of the title's field, or of the cue to fire.", "El número del campo del título o del cue que se dispara.")),
+        .First => (ca_text("Value of the step", "Valor del paso"), ca_text("For a visual control use scene/layer/key/index, for example 1/3/tint/0. Otherwise follow the label.", "Para un control visual usa escena/capa/clave/índice, por ejemplo 1/3/tint/0. En los demás casos sigue la etiqueta.")),
+        .Second => (ca_text("Title field, cue number or visual value", "Campo del título, número de cue o valor visual"), ca_text("For a visual control enter 0 to 1 with up to six decimals. Otherwise use a field or cue number.", "Para un control visual introduce de 0 a 1 con hasta seis decimales. En los demás casos usa el número de campo o de cue.")),
     }
 }
 
 /// The label before the value of a step.
 priv fn ca_first_text(kind: CaKind) -> freemix.ui.GuideText {
     match kind {
+        .Visual => ca_text("Control", "Control"),
         .Fade | .Wait => ca_text("Frames", "Fotogramas"), .Delay => ca_text("Seconds", "Segundos"), .Gain => ca_text("dB", "dB"),
         .TitleText => ca_text("Text", "Texto"), .TitleSet | .TitleAdd => ca_text("Number", "Número"), .Media => ca_text("Frame", "Fotograma"),
         .Stream => ca_text("Stream", "Emisión"), .Overlay => ca_text("Channel", "Canal"), .Cue => ca_text("List", "Lista"), _ => ca_fine(),

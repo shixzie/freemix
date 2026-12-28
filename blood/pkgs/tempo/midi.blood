@@ -25,6 +25,7 @@ priv const JUDGED: i64 = 4
 @derive(Copy, Eq, Show)
 priv struct Gap { at: u64, count: i64, seen: i64, off: i64 }
 
+@derive(Eq)
 pub struct MidiFollower {
     priv hits: Vec<Hit> = []
     /// Pulses since the song's beginning, of the next pulse to come.
@@ -49,6 +50,13 @@ pub fn MidiFollower.playing(m: MidiFollower) -> bool { m.playing }
 /// Whether pulses still come. When they do not, let the show hold its tempo and say so.
 pub fn MidiFollower.alive(m: MidiFollower, now_ns: u64) -> bool {
     m.hits.len() >= 2 && now_ns.saturating_sub(m.last) < 500_000_000
+}
+
+/// Keep the last transport position and missed-pulse count but never
+/// infer a tempo from hits collected on opposite sides of an outage.
+priv fn interrupt_midi(mut m: MidiFollower) {
+    m.hits.clear()
+    m.gap = .None
 }
 
 /// Where the line puts pulse `count`, in nanoseconds of its first pulse, times the number of pulses.
@@ -92,8 +100,7 @@ priv fn MidiFollower.place(mut m: MidiFollower, count: i64) {
 
 priv fn MidiFollower.clock(mut m: MidiFollower, at_ns: u64) -> Option<Reference> {
     if !m.hits.is_empty() && (at_ns < m.last || at_ns - m.last >= 500_000_000) {
-        m.hits.clear()
-        m.gap = .None
+        interrupt_midi(mut m)
     }
     let step = period(m.hits)
     let count = m.next

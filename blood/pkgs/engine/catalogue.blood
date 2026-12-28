@@ -145,9 +145,9 @@ priv fn checked_source(show: ShowState, spec: freemix.model.InputSourceSpec)
         .SystemAudio { config } => .SystemAudio { config: config.clone() },
         .Replay => .Replay,
         .MixFeed { feed } => .MixFeed(feed),
-        .Alias { target } => {
+        .Alias { target, camera } => {
             let _ = require_input_index(show, target)?
-            .Alias { target, crop: .None, effects: [], opacity: 255, mask: .None, place: .None, camera: .None }
+            .Alias { target, camera }
         },
         _ => return .Err(reject_unavailable("source", "runtime_unsupported", "this input type cannot be created live")),
     }
@@ -167,6 +167,7 @@ priv fn set_definition(mut row: ShowInput, definition: SourceDefinition) {
 priv fn replace_definition(mut show: ShowState, input: freemix.types.InputId, definition: SourceDefinition,
     mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
     let i = require_input_index(show, input)?
+    grid_detached(show, input)?
     // New pages for a slideshow may come on air: the running show takes them over with its picture up.
     // Any other source has to open first, which would leave a gap.
     let edits_show = show.inputs[i].saved_kind is .Some(.Slideshow { .. }) && definition.kind is .Some(.Slideshow { .. })

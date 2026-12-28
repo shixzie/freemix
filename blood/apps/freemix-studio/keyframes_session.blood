@@ -37,6 +37,7 @@ priv enum KeyframesJob {
     Open { kind: freemix.animation.KeyKind, owner: u64 }
     /// `epoch` is that of the frame the save was made on.
     Save { epoch: u64, save: freemix.animation.KeySave }
+    Library(KfStoreJob)
 }
 
 /// From the worker to the page. The answers belong to `epoch`.
@@ -44,6 +45,7 @@ priv struct KeyframesFrame {
     epoch: u64 = 0
     data: KeyframesData = KeyframesData {}
     answers: Vec<freemix.animation.KeySaveAnswer> = []
+    library: Option<Result<KfLibrary, KfStoreError>> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -90,6 +92,9 @@ priv struct KeyframesSession {
     titles: KsList = KsList { kind: .Title }
     read_id: str = ""
     sent: Option<KsSent> = .None
+    // Local jobs survive a reconnect and are never sent to the server.
+    library_job: Option<KfStoreJob> = .None
+    library_result: Option<Result<KfLibrary, KfStoreError>> = .None
     // The page has at most one save out, so one place is enough.
     held: Option<freemix.animation.KeySave> = .None
     answers: Vec<freemix.animation.KeySaveAnswer> = []
@@ -501,7 +506,7 @@ priv fn ks_touch(owner: Option<freemix.protocol.AnimationOwner>, event: freemix.
                 | "shortcut_fired" | "script_started" | "script_fault" | "script_budget_exhausted" | "script_stopped" | "outcome"
                 | "grade_changed" | "cue_list_set" | "media_configured" | "media_settings_changed" | "input_video_delay_changed"
                 | "lock_changed" | "show_renamed" => KsTouch {},
-            "scene_layer_changed" | "scene_flatten_changed" | "virtual_set_changed" => KsTouch { keys: true },
+            "scene_layer_changed" | "scene_flatten_changed" | "scene_reference_changed" | "virtual_set_changed" => KsTouch { keys: true },
             // Undo, another show, or an event newer than this Studio.
             _ => KsTouch { keys: true, scenes: true, titles: true },
         }
@@ -568,6 +573,7 @@ priv fn keyframes_session_job(mut s: KeyframesSession, job: KeyframesJob, now_ms
             if s.link.owner != .Some(link_owner(kind, owner)) { s.wait = "" }
             link_open(mut s.link, kind, owner)
         }
+        .Library(action) => s.library_job = .Some(action.clone())
         // A save of an older epoch: the page has given it up.
         .Save { epoch, save } => if epoch == s.epoch && s.phase != .Idle { s.held = .Some(save.clone()) }
     }
@@ -585,13 +591,30 @@ priv fn keyframes_session_frame(s: KeyframesSession) -> KeyframesFrame {
     let data = link_data(s.link, choices, if online && !s.role.allows_edit() { KS_ROLE } else { "" })
     if data.source.is_none() && data.refusal.is_empty() { data.refusal = s.wait.clone() }
     data.problem = s.problem.clone()
-    KeyframesFrame { epoch: s.epoch, data, answers: s.answers.clone() }
+    KeyframesFrame { epoch: s.epoch, data, answers: s.answers.clone(), library: s.library_result.clone() }
+}
+
+priv fn keyframes_store_step(mut s: KeyframesSession, path: Option<str>) needs { std.sys.Fs } {
+    let .Some(job) = s.library_job.take() else { return }
+    let done = try kf_store_work(path, job)
+    s.library_result = .Some(move done)
+}
+
+// One writer. A busy page keeps its receipts without repeatedly copying
+// the library or performing the operation again.
+priv fn keyframes_publish(mut s: KeyframesSession, frames: std.sync.Channel<KeyframesFrame>) {
+    if !s.changed || frames.len() >= KEYFRAMES_FRAME_ROOM { return }
+    if frames.try_send(keyframes_session_frame(s)) is .Ok(_) {
+        s.changed = false
+        s.answers = []
+        s.library_result = .None
+    }
 }
 
 /// Owns the session until `jobs` is closed. Run it beside `outputs_worker`.
 /// Nothing that still waits when the window closes is sent.
-priv fn keyframes_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<KeyframesJob>, frames: std.sync.Channel<KeyframesFrame>)
-    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+priv fn keyframes_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<KeyframesJob>, frames: std.sync.Channel<KeyframesFrame>, library: Option<str>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     provide { freemix.client.ClientTransport.Tcp } {
         let s = new_keyframes_session(nonce)
         defer s.close()
@@ -605,12 +628,9 @@ priv fn keyframes_worker(target: DeckTarget, nonce: str, jobs: std.sync.Channel<
                     .Err(.Empty) => break,
                 }
             }
+            keyframes_store_step(mut s, library)
             keyframes_session_step(mut s, target, now)
-            // A frame without room is made again, with its answers.
-            if s.changed && frames.try_send(keyframes_session_frame(s)) is .Ok(_) {
-                s.changed = false
-                s.answers = []
-            }
+            keyframes_publish(mut s, frames)
             let rest: i64 = if s.phase == .Idle { 40 } else { 4 }
             std.tasks.sleep(std.time.millis(rest)) catch { _ => return }
         }
@@ -672,6 +692,7 @@ priv fn keyframes_port_take(mut port: KeyframesPort, frame: KeyframesFrame) {
             .Refused { token, .. } => if media_settle(mut port.tally, token, true) { port.saving = .None },
         }
     }
+    if frame.library is .Some(result) { kf_library_answer(mut port, result) }
     port.data = frame.data.clone()
 }
 
@@ -701,6 +722,7 @@ priv fn keyframes_port_handed(mut port: KeyframesPort, job: KeyframesJob) {
 /// `keyframes_port_uncertain` then tells whether a save has none.
 priv fn keyframes_port_end(mut port: KeyframesPort, frames: std.sync.Channel<KeyframesFrame>) {
     while frames.try_recv() is .Ok(frame) { keyframes_port_take(mut port, frame) }
+    if port.state.library.pending.is_some() { kf_library_answer(mut port, .Err(.Write)) }
     // Asked for, but never handed over.
     if port.state.edit.is_saving() && port.saving.is_none() { media_refuse(mut port.tally) }
     port.saving = .None
@@ -720,6 +742,7 @@ priv fn keyframes_port_job(port: KeyframesPort, request: KeyframesRequest) -> Ke
 priv fn keyframes_port_unsent(mut port: KeyframesPort, job: KeyframesJob) {
     match job {
         .Show { .. } => {}
+        .Library(_) => port.state.library.sent = false
         .Open { .. } => { port.state.asked = false }
         .Save { save, .. } => {
             media_refuse(mut port.tally)
@@ -745,6 +768,7 @@ priv fn keyframes_turn(mut pane: KeyframesPane, mut port: KeyframesPort, shown: 
     keyframes_port_follow(mut port, run, busy)
     let visible = shown || port.state.edit.is_saving()
     if visible != port.told && jobs.try_send(.Show { visible }) is .Ok(_) { port.told = visible }
+    kf_library_turn(mut port.state, shown, jobs)
     let .Some(made) = request else { return }
     let job = keyframes_port_job(port, made)
     if jobs.try_send(job.clone()) is .Err(_) { keyframes_port_unsent(mut port, job) } else { keyframes_port_handed(mut port, job) }

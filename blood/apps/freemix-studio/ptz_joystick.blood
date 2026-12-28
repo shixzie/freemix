@@ -1,0 +1,121 @@
+namespace freemix_studio_main
+
+// Each nudge needs three separate observations: released at centre, a
+// deliberate shoulder press at centre, then a deflection. Never auto-repeat.
+@derive(Copy, Eq)
+priv enum StickPhase { Center, Ready, Armed }
+
+@derive(Copy)
+priv struct CameraStick {
+    target: Option<freemix.protocol.PtzTarget> = .None
+    phase: StickPhase = .Center
+    last_ms: u64 = 0
+    interrupted: bool = false
+}
+
+priv fn stick_target(s: DeckSession, input: u64, now: u64) -> Option<freemix.protocol.PtzTarget> {
+    if input == 0 || !camera_control(s) || !camera_current(s, now) { return .None }
+    let .Some(page) = s.ptz.page else { return .None }
+    if page.closing { return .None }
+    for row in page.cameras {
+        if row.input.value == input && row.state == .Ready && (!row.held || row.yours) { return .Some(row.target(page.run)) }
+    }
+    .None
+}
+
+priv fn stick_halt(mut s: DeckSession, now: u64) needs { freemix.client.ClientTransport } {
+    if s.ptz.motion is .Some(m) && m.gesture is .Joystick(_) { camera_stop(mut s, m.input, now) }
+}
+
+priv fn stick_forget(mut stick: CameraStick, interrupted: bool) needs { freemix.devices.Gamepad } {
+    if stick.target.is_some() { freemix.devices.Gamepad.clear() }
+    stick = CameraStick { interrupted }
+}
+
+priv fn stick_off(mut stick: CameraStick, mut s: DeckSession, now: u64, interrupted: bool = true)
+    needs { freemix.client.ClientTransport, freemix.devices.Gamepad } {
+    stick_halt(mut s, now)
+    stick_forget(mut stick, interrupted)
+}
+
+/// Escape and Stop also revoke a primed controller that has not moved yet.
+priv fn stick_cancel(mut stick: CameraStick, mut s: DeckSession, selected: u64, now: u64)
+    needs { freemix.client.ClientTransport, freemix.devices.Gamepad } {
+    camera_stop(mut s, selected, now)
+    stick_forget(mut stick, false)
+}
+
+priv fn stick_select(mut stick: CameraStick, s: DeckSession, input: u64, now: u64) needs { freemix.devices.Gamepad } {
+    if !s.ptz.fresh || s.sent.is_some() || s.ptz.motion.is_some() { return }
+    let .Some(target) = stick_target(s, input, now) else { return }
+    let .Some(c) = camera_row(s, input) else { return }
+    if !c.resting || c.held { return }
+    if !freemix.devices.Gamepad.select_one() { stick.interrupted = true; return }
+    stick = CameraStick { target: .Some(target), last_ms: now }
+}
+
+/// Keep the speed menu as a hard ceiling. The right stick's vertical axis
+/// controls zoom and its horizontal axis controls manual focus.
+priv fn stick_speeds(sample: freemix.devices.GamepadSample, speed: u64) -> [i32; 4] {
+    let .Some(map) = freemix.ptz.SpeedMapping.new(0.2, .Quadratic) else { return [0; 4] }
+    let cap = std.num.min(speed, freemix.protocol.PTZ_FULL_SPEED.to_u64()).to_i32()
+    [map.map_axis(sample.left_x, cap), map.map_axis(sample.left_y, cap),
+        map.map_axis(sample.right_y, cap), map.map_axis(sample.right_x, cap)]
+}
+
+/// A sign for each axis. Ignore analogue jitter within one direction, but a
+/// newly centred axis, an extra axis or a reversal ends the original nudge.
+priv fn stick_direction(axes: [i32; 4]) -> u16 {
+    let direction: u16 = 0
+    for v in axes { direction = direction * 3 + if v < 0 { 1 } else if v > 0 { 2 } else { 0 } }
+    direction
+}
+
+priv fn stick_gesture(mut stick: CameraStick, mut s: DeckSession, sample: freemix.devices.GamepadSample,
+    input: u64, speed: u64, now: u64) needs { freemix.client.ClientTransport } {
+    let axes = stick_speeds(sample, speed)
+    let direction = stick_direction(axes)
+    if s.ptz.motion is .Some(m) {
+        stick.phase = .Center
+        if m.gesture is .Joystick(held) && (!sample.shoulder || held != direction) { camera_stop(mut s, m.input, now) }
+        return
+    }
+    if s.sent.is_some() || !s.ptz.fresh { stick.phase = .Center; return }
+    if !sample.shoulder {
+        stick.phase = if direction == 0 { .Ready } else { .Center }
+        return
+    }
+    if direction == 0 {
+        if stick.phase == .Ready { stick.phase = .Armed }
+        return
+    }
+    let armed = stick.phase == .Armed
+    stick.phase = .Center
+    if !armed { return }
+    camera_press(mut s, .Nudge { input, pan: axes[0], tilt: axes[1], zoom: axes[2], focus: axes[3] }, .Joystick(direction), now)
+}
+
+priv fn stick_turn(mut stick: CameraStick, mut s: DeckSession, input: u64, speed: u64, focused: bool, toggle: bool, now: u64)
+    needs { freemix.client.ClientTransport, freemix.devices.Gamepad } {
+    let .Some(bound) = stick.target else {
+        if toggle && focused { stick_select(mut stick, s, input, now) }
+        return
+    }
+    if toggle || !focused || speed == 0 || now < stick.last_ms || now - stick.last_ms > 150 {
+        return stick_off(mut stick, mut s, now, !toggle)
+    }
+    let .Some(current) = stick_target(s, input, now) else { return stick_off(mut stick, mut s, now) }
+    if !camera_same_grant(bound, current) { return stick_off(mut stick, mut s, now) }
+    // A stop advances the camera epoch. Wait for a new neutral gesture.
+    if bound.epoch != current.epoch {
+        stick.target = .Some(current)
+        stick.phase = .Center
+        stick_halt(mut s, now)
+        return
+    }
+    if now - stick.last_ms < 10 { return }
+    stick.last_ms = now
+    let .Some(sample) = freemix.devices.Gamepad.sample() else { return stick_off(mut stick, mut s, now) }
+    if !sample.valid() { return stick_off(mut stick, mut s, now) }
+    stick_gesture(mut stick, mut s, sample, input, speed, now)
+}

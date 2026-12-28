@@ -33,13 +33,13 @@ priv enum BandWork {
     Bake { by: view freemix.color.DeepGrade, lut: view freemix.color.LutTable, plan: view freemix.color.GradeBake }
     Mix { plan: freemix.compositor.TransitionPlan, to: view freemix.compositor.FloatPicture }
     Slide { plan: freemix.compositor.TransitionPlan, from: view freemix.compositor.FloatPicture, to: view freemix.compositor.FloatPicture }
-    Move { kind: freemix.compositor.FloatMove, from: view freemix.compositor.FloatPicture, to: view freemix.compositor.FloatPicture, num: u32, den: u32 }
+    Move { plan: view freemix.compositor.FloatMovePlan, from: view freemix.compositor.FloatPicture, to: view freemix.compositor.FloatPicture }
     Set { plan: view freemix.virtualset.LightPlan, sources: view Vec<freemix.virtualset.LightSource> }
     /// See look.blood.
     Look { by: view LookPass, matte: view Vec<f32>, cover: view Vec<f32> }
     /// An effect that looks at other pixels.
     Neighbours { effect: freemix.compositor.VideoEffect, from: view freemix.compositor.FloatPicture }
-    Wrap { placed: view freemix.compositor.FloatPicture, background: view freemix.compositor.FloatPicture, amount: f32, reach: u64 }
+    Wrap { placed: view freemix.compositor.FloatPicture, background: view freemix.compositor.FloatPicture, amount: f32, reach: u64, gain: f32 }
     /// An alias's level and mask.
     Veil { level: u8, mask: Option<freemix.compositor.RectMask> }
     /// See key_fill_deep.blood.
@@ -97,6 +97,21 @@ pub layer Bands.Inline: Bands {
     fn pixels(mut out: [u8], width: u64, work: RgbaWork) -> bool { band_pixels(work, width, 0, mut out) }
     fn take_bytes(count: u64) -> Vec<u8> { Vec.zeroed_u8(count) }
     fn give_bytes(move bytes: Vec<u8>) {}
+}
+
+/// Offer complete frames before splitting them among workers. A refusal
+/// leaves the destination alone and reuses the same plan on the CPU.
+pub layer Bands.Accelerated: Bands needs { Bands, freemix.metal.MetalCompositor } {
+    fn rows(mut out: [f32], width: u64, work: BandWork) -> bool {
+        if work is .Wrap { placed, background, amount, reach, gain } && placed.width == width {
+            if (try freemix.metal.MetalCompositor.wrap_over(placed, background, amount, reach, gain, mut out)).is_ok() { return true }
+        }
+        if work is .Move { plan, from, to } && from.width == width && plan.scale_taps(from.width, from.height).is_some() {
+            if (try freemix.metal.MetalCompositor.scale_light(plan, from, to, mut out)).is_ok() { return true }
+        }
+        Bands.rows(mut out, width, work)
+    }
+    ..
 }
 
 /// The task pool. The caller works too.
@@ -211,12 +226,11 @@ priv fn band_rows(work: BandWork, width: u64, row: u64, mut band: [f32]) -> bool
         .DeepGrade { by, lut, signal } => for y in 0..band.len() / line { by.apply_working_row(lut, signal, mut band[y * line..(y + 1) * line]) }
         .Mix { plan, to } => freemix.compositor.float_mix_band(plan, to, mut band, row)
         .Slide { plan, from, to } => freemix.compositor.float_slide_band(plan, from, to, mut band, row)
-        .Move { kind, from, to, num, den } =>
-            return (try freemix.compositor.float_move_band(kind, from, to, num, den, mut band, row)).is_ok()
+        .Move { plan, from, to } => return (try plan.band(from, to, mut band, row)).is_ok()
         .Set { plan, sources } => plan.draw(sources.view_of(), row, mut band)
         .Look { by, matte, cover } => look_rows(by, matte, cover, width, row, mut band)
         .Neighbours { effect, from } => freemix.compositor.float_effect_band(effect, from.data, width, from.height, row, mut band)
-        .Wrap { placed, background, amount, reach } => freemix.compositor.float_light_wrap_band(placed, background, amount, reach, row, mut band)
+        .Wrap { placed, background, amount, reach, gain } => freemix.compositor.float_light_wrap_band(placed, background, amount, reach, row, mut band, .Some(gain))
         .Veil { level, mask } => freemix.compositor.float_veil_band(level, mask, width, row, mut band)
         .PairKey { by, from, matte } => key_rows(by, from, matte, row, mut band)
         .PairFill { by, matte } => fill_rows(by, width, matte, row, mut band)
@@ -249,6 +263,7 @@ priv struct ReadJob {
     /// Byte order and the light of each code, for packed 8-bit RGB.
     order: Option<[u64; 4]>
     table: Vec<f64>
+    columns: Vec<u64>
     deep: Option<freemix.color.DeepReader>
 }
 
@@ -258,8 +273,9 @@ priv fn read_rows(job: ReadJob, f: freemix.types.RawVideo, row: u64, mut band: [
     let format = f.format
     let (sw, r) = (format.dims.width, job.area)
     let stride = job.width * 4
-    let picked: Vec<u8> = if job.order is .Some(_) { Vec.filled(stride, 0u8) } else { [] }
-    let line: Vec<f32> = if job.order is .None && job.deep is .None { Vec.filled(sw * 4, 0.0f32) } else { [] }
+    let picked: Vec<u8> = if job.columns.is_empty() { [] } else { Vec.zeroed_u8(stride) }
+    let direct = r.width == sw && sw == job.width
+    let line: Vec<f32> = if !direct && job.order is .None && job.deep is .None { Vec.filled(sw * 4, 0.0f32) } else { [] }
     let last: Option<u64> = .None
     for n in 0..band.len() / stride {
         let sy = r.y + std.num.min((row + n) * r.height / job.height, r.height - 1)
@@ -272,16 +288,22 @@ priv fn read_rows(job: ReadJob, f: freemix.types.RawVideo, row: u64, mut band: [
         if job.deep is .Some(reader) {
             deep_line(reader, f, sy, true, r.x, r.width, mut band[at..at + stride])
         } else if job.order is .Some(bytes) {
-            for x in 0..job.width {
-                let from = (sy * sw + r.x + std.num.min(x * r.width / job.width, r.width - 1)) * 4
-                for k in 0..4 { picked[x * 4 + k] = f.data[from + k] }
+            let start = (sy * sw + r.x) * 4
+            if job.columns.is_empty() {
+                job.signal.decode_codes(job.table, f.data[start..start + stride], bytes, mut band[at..at + stride])
+            } else {
+                pick_rows(f.data, job.columns, [sy * sw * 4], 0, mut picked)
+                job.signal.decode_codes(job.table, picked, bytes, mut band[at..at + stride])
             }
-            job.signal.decode_codes(job.table, picked, bytes, mut band[at..at + stride])
         } else {
-            freemix.video.float_signal_row(f, sy, job.range, job.options.siting, mut line) catch { e => fail float_video_failure(e) }
-            for x in 0..job.width {
-                let from = (r.x + std.num.min(x * r.width / job.width, r.width - 1)) * 4
-                for k in 0..4 { band[at + x * 4 + k] = line[from + k] }
+            if direct {
+                freemix.video.float_signal_row(f, sy, job.range, job.options.siting, mut band[at..at + stride]) catch { e => fail float_video_failure(e) }
+            } else {
+                freemix.video.float_signal_row(f, sy, job.range, job.options.siting, mut line) catch { e => fail float_video_failure(e) }
+                for x in 0..job.width {
+                    let from = (r.x + std.num.min(x * r.width / job.width, r.width - 1)) * 4
+                    for k in 0..4 { band[at + x * 4 + k] = line[from + k] }
+                }
             }
             if freemix.video.float_is_ycbcr(format.pixel) {
                 freemix.color.ycbcr_row_to_rgb(mut band[at..at + stride], format.color.matrix)

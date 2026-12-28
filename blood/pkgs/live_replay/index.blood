@@ -69,6 +69,7 @@ priv fn event_size(e: freemix.replay.ReplayEvent) -> u64 {
     if !e.tags.is_empty() { size += 10 }
     if !e.folders.is_empty() { size += 10 + e.folders.len() * 11 }
     if e.grade is .Some(_) { size += 52 }
+    if e.playlist_percent.is_some() { size += 33 }
     if !e.angles.is_empty() && e.angles[0] != e.preferred_angle { size += 46 }
     size
 }

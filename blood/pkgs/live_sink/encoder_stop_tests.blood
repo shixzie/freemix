@@ -1,0 +1,299 @@
+namespace freemix.live_sink
+
+// PicTools answers capability probes in memory. Only its first encoder is
+// difficult: it can refuse bytes, then ignore EOF and TERM until KILL.
+@derive(Copy, Eq)
+priv enum SinkJam { Open, Blocked, BrokenWrite, BrokenRead, Gone, LingeringPipe }
+
+priv struct JamState {
+    id: u64 = 0
+    mode: SinkJam = .Blocked
+    partial: bool = false
+    probes: u64 = 0
+    peers: u64 = 0
+    video: Vec<u8> = []
+    audio: Vec<u8> = []
+    closed: Vec<freemix.process.ProcPort> = []
+    stops: Vec<freemix.process.StopPolicy> = []
+    released: u64 = 0
+    aborted: u64 = 0
+    phase: freemix.process.ProcPhase = .Running
+    deadline: u64 = 0
+}
+
+priv service JamScript {
+    fn look() -> JamState
+    fn set(mode: SinkJam)
+    fn partial()
+}
+
+/// An odd short write splits pixels and PCM samples. Tape only the slow
+/// child's inputs, in the exact order in which its two pipes accepted them.
+priv fn jam_write(mut j: JamState, id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> (SinkJam, u64) {
+    let mode = if id == j.id { j.mode } else { SinkJam.Open }
+    if !j.partial { return (mode, 0) }
+    let n = std.num.min<u64>(bytes.len(), 997)
+    if id == j.id {
+        j.probes += 1
+        if mode == .Open {
+            if port == .Stdin { j.video.push_bytes(bytes[0..n]) }
+            else { j.audio.push_bytes(bytes[0..n]) }
+        }
+    } else { j.peers += 1 }
+    (mode, n)
+}
+
+priv fn jam_phase(mut j: JamState, now: u64) -> freemix.process.ProcPhase {
+    if j.mode == .LingeringPipe { return .Exited { exit: .Code { code: 0 } } }
+    match j.phase {
+        .Draining if now >= j.deadline => {
+            j.phase = .Terminating
+            j.deadline = now + j.stops[0].terminate_ms * NS_PER_MS
+        }
+        .Terminating if now >= j.deadline => j.phase = .Killing,
+        .Killing => j.phase = .Exited { exit: .Signal { number: 9 } },
+        _ => (),
+    }
+    j.phase
+}
+
+priv layer JammedEncoder: freemix.process.Processes, JamScript needs { freemix.process.Processes, std.sys.Clock } {
+    let state: std.sync.Mutex<JamState> = std.sync.Mutex.new(JamState {})
+    fn look() -> JamState { state.with { j => j.clone() } }
+    fn set(mode: SinkJam) { state.with { mut j => j.mode = mode } }
+    fn partial() { state.with { mut j => j.partial = true } }
+
+    fn start(spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } {
+        let id = freemix.process.Processes.start(spec)?
+        if spec.stdin { state.with { mut j => if j.id == 0 { j.id = id } } }
+        id
+    }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer fails { freemix.process.ProcError } {
+        let (mode, n) = state.with { mut j => jam_write(mut j, id, port, bytes) }
+        if mode == .Blocked { return .Blocked }
+        if mode == .Gone { fail freemix.process.ProcError.UnknownChild { id } }
+        if mode == .BrokenWrite { fail freemix.process.ProcError.Io { operation: "write", code: 5 } }
+        if n > 0 { return .Moved { bytes: n } }
+        freemix.process.Processes.write(id, port, bytes)?
+    }
+    fn read(id: u64, port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer fails { freemix.process.ProcError } {
+        let (broken, closed) = state.with { j => (id == j.id && j.mode == .BrokenRead, j.closed.contains(port)) }
+        if broken {
+            if closed { return .Closed }
+            fail freemix.process.ProcError.Io { operation: "read", code: 5 }
+        }
+        freemix.process.Processes.read(id, port, mut into)?
+    }
+    fn close(id: u64, port: freemix.process.ProcPort) fails { freemix.process.ProcError } {
+        state.with { mut j => if id == j.id { j.closed.push(port) } }
+    }
+    fn stop(id: u64, policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } {
+        state.with { mut j =>
+            if id != j.id || j.mode == .Gone { fail freemix.process.ProcError.UnknownChild { id } }
+            j.stops.push(policy)
+            // An earlier stop owns both deadlines. Retrying it cannot
+            // shorten a second full drain or restart the grace period.
+            if j.phase == .Running {
+                j.phase = .Draining
+                j.deadline = std.sys.Clock.now() + policy.drain_ms * NS_PER_MS
+            }
+        }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } {
+        let status = freemix.process.Processes.poll_once(id)?
+        if status.phase == .Running {
+            status.phase = state.with { mut j => if j.id == id { jam_phase(mut j, std.sys.Clock.now()) } else { freemix.process.ProcPhase.Running } }
+        }
+        status
+    }
+    fn release(id: u64) fails { freemix.process.ProcError } {
+        state.with { mut j => if j.id == id { j.released += 1 } }
+        freemix.process.Processes.release(id)?
+    }
+    fn abort(id: u64) fails { freemix.process.ProcError } {
+        state.with { mut j => if j.id == id { j.aborted += 1 } }
+        freemix.process.Processes.abort(id)?
+    }
+    fn stderr(id: u64) -> freemix.process.StderrTail fails { freemix.process.ProcError } {
+        freemix.process.Processes.stderr(id)?
+    }
+    fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady fails { freemix.process.ProcError } {
+        freemix.process.Processes.wait(id, writes, timeout_ms)?
+    }
+}
+
+priv bundle JamRig = { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, Volume.Unavailable }
+priv const JAM_CODECS: str = " V....D libx264 x\n A....D aac x\n"
+
+priv fn jam_spec(port: u64) -> SinkSpec {
+    let spec = spec_for(.Srt { host: "192.0.2.1", port, mode: .Caller, latency_ms: 100, stream_id: .None, passphrase: .None })
+    spec.drain_ms = 1_000
+    spec
+}
+
+priv fn jam_tick(h: SinkHandle, n: u64) -> PushOutcome needs { Sinks } fails { SinkError } {
+    Sinks.push(h, frame_of(n).view_of(), audio_of(n).view_of())?
+}
+
+test "encoder stop: an unresponsive fifth stream gets one deadline and the four peers and recorder keep draining" {
+    provide { JamRig, PicTools(JAM_CODECS, "") } { provide { JammedEncoder, RecordDesk.Off } {
+        std.sys.Fs.make_dir_all("/rec")?
+        provide { Sinks.Live(SinkConfig { secret_dir: .Some("/rec") }) } {
+            let slow = Sinks.open(jam_spec(9_005))?
+            let peers: Vec<SinkHandle> = []
+            for port in 9_001..9_005 { peers.push(Sinks.open(jam_spec(port))?) }
+            peers.push(Sinks.open(spec_for(.File { path: "/rec/program.mp4", container: .Mp4, wav: .None }))?)
+            for n in 0..3 {
+                assert jam_tick(slow, n)? == .Queued
+                for h in peers { assert jam_tick(h, n)? == .Queued }
+                let start = std.sys.Clock.now()
+                Sinks.pump(6_000)?
+                assert std.sys.Clock.now() - start <= 50_000
+                for h in peers { assert Sinks.status(h)?.queued_bytes == 0 }
+            }
+            assert Sinks.status(slow)?.waiting_frames == 3
+            Sinks.stop(slow)?
+            std.sys.Clock.Test.advance(std.time.millis(950))
+            Sinks.stop(slow)?
+            JamScript.set(.Open)
+            Sinks.pump(6_000)?
+            let j = JamScript.look()
+            assert j.closed.contains(.Stdin) && j.closed.contains(.Extra) && j.stops.is_empty()
+            assert Sinks.status(slow)?.queued_bytes == 0 && Sinks.status(slow)?.phase == .Draining
+            std.sys.Clock.Test.advance(std.time.millis(50))
+            Sinks.pump(0)?
+            assert Sinks.status(slow)?.phase == .Failed { reason: .DrainTimeout } && !Sinks.status(slow)?.ended
+            assert (try Sinks.reap(slow)) is .Err(.StillActive { .. })
+            Sinks.pump(0)?
+            assert JamScript.look().phase == .Terminating
+            std.sys.Clock.Test.advance(std.time.millis(999))
+            Sinks.pump(0)?
+            assert JamScript.look().phase == .Terminating
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            Sinks.pump(0)?
+            assert JamScript.look().phase == .Killing
+            for h in peers { assert jam_tick(h, 3)? == .Queued }
+            Sinks.pump(0)?
+            let ended = Sinks.reap(slow)?
+            assert ended.status.phase == .Failed { reason: .DrainTimeout }
+            let done = JamScript.look()
+            assert done.released == 1 && done.aborted == 0 && done.stops == [freemix.process.StopPolicy { drain_ms: 0, terminate_ms: 1_000 }]
+            for h in peers {
+                let st = Sinks.status(h)?
+                assert st.waiting_frames == 0 && st.accepted_frames == 4 && !st.ended
+            }
+            let next = Sinks.open(jam_spec(9_005))?
+            assert next.id != slow.id && (try Sinks.stop(slow)) is .Err(.UnknownSink { .. })
+            assert jam_tick(next, 0)? == .Queued
+            Sinks.pump(0)?
+            assert Sinks.status(next)?.queued_bytes == 0 && JamScript.look().released == 1
+        }
+    } }
+}
+
+test "encoder stop: a broken reader, writer or vanished child cannot make a pump abort or stop another sink" {
+    for fault in [SinkJam.BrokenWrite, .BrokenRead, .Gone] {
+        provide { JamRig, PicTools(JAM_CODECS, "") } { provide { JammedEncoder, RecordDesk.Off } {
+            std.sys.Fs.make_dir_all("/rec")?
+            provide { Sinks.Live(SinkConfig { secret_dir: .Some("/rec") }) } {
+                let bad = Sinks.open(jam_spec(9_001))?
+                let good = Sinks.open(jam_spec(9_002))?
+                JamScript.set(fault)
+                assert jam_tick(bad, 0)? == .Queued && jam_tick(good, 0)? == .Queued
+                Sinks.pump(0)?
+                assert Sinks.status(bad)?.phase == .Failed { reason: .Pipe } && Sinks.status(bad)?.queued_bytes == 0
+                for n in 1..5 {
+                    std.sys.Clock.Test.advance(std.time.millis(500))
+                    assert jam_tick(good, n)? == .Queued
+                    Sinks.pump(0)?
+                    assert Sinks.status(good)?.waiting_frames == 0
+                }
+                assert Sinks.reap(bad)?.status.phase == .Failed { reason: .Pipe }
+                let done = JamScript.look()
+                assert done.aborted == 0 && done.released == if fault == .Gone { 0 } else { 1 }
+            }
+        } }
+    }
+}
+
+test "encoder stop: a reaped worker whose movie pipe stays open gets the original deadline and no signals" {
+    provide { JamRig, PicTools(JAM_CODECS, "") } { provide { JammedEncoder, RecordDesk.Live } {
+        std.sys.Fs.make_dir_all("/rec")?
+        provide { Sinks.Live(SinkConfig { secret_dir: .Some("/rec") }) } {
+            let spec = managed("/rec/movie.mp4", .None)
+            spec.drain_ms = 1_000
+            let h = Sinks.open(spec)?
+            JamScript.set(.Open)
+            assert jam_tick(h, 0)? == .Queued
+            Sinks.stop(h)?
+            Sinks.pump(0)?
+            assert JamScript.look().closed.contains(.Stdin)
+            JamScript.set(.LingeringPipe)
+            std.sys.Clock.Test.advance(std.time.millis(999))
+            Sinks.pump(0)?
+            assert JamScript.look().released == 0 && Sinks.status(h)?.phase == .Draining
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            Sinks.pump(0)?
+            let done = JamScript.look()
+            assert done.stops.is_empty() && done.aborted == 0 && done.released == 1 && done.closed.contains(.Stdout)
+            // The disk still has its own grace period. It cannot keep the
+            // process handle alive, even without a writer servicing the board.
+            assert !Sinks.status(h)?.ended
+            std.sys.Clock.Test.advance(std.time.millis(2_000))
+            Sinks.pump(0)?
+            assert Sinks.reap(h)?.status.phase == .Failed { reason: .DrainTimeout }
+            assert JamScript.look().released == 1 && JamScript.look().stops.is_empty()
+        }
+        RecordDesk.close()
+    } }
+}
+
+test "encoder flow: partial peer writes cannot spin on a frozen stream and it resumes in exact media order" {
+    provide { JamRig, PicTools(JAM_CODECS, "") } { provide { JammedEncoder, RecordDesk.Off } {
+        std.sys.Fs.make_dir_all("/rec")?
+        provide { Sinks.Live(SinkConfig { secret_dir: .Some("/rec") }) } {
+            JamScript.partial()
+            let slow = Sinks.open(jam_spec(9_001))?
+            let other = Sinks.open(jam_spec(9_002))?
+            let video: Vec<u8> = []
+            let audio = audio_header(2)
+            for n in 29u64..32 {
+                let picture = frame_of(n)
+                let sound = audio_of(n)
+                picture[0] = n.to_u8()
+                sound[0] = n.to_f64().to_f32() / 100.0
+                video.push_bytes(picture.view_of())
+                for x in sound { audio.push_u32_le(x.to_bits()) }
+                assert Sinks.push(slow, picture.view_of(), sound.view_of())? == .Queued
+            }
+            Sinks.pump(0)?
+            let held = Sinks.status(slow)?
+            assert held.catching_up && held.queued_frames == 3 && held.queued_bytes == video.len() + audio.len()
+            // More than one frame at 30000/1001. The child has taken no
+            // bytes yet. Its peer will require many passes of both pipes.
+            std.sys.Clock.Test.advance(std.time.millis(34))
+            assert !Sinks.status(slow)?.catching_up
+            for n in 29u64..32 { assert jam_tick(other, n)? == .Queued }
+            let start = std.sys.Clock.now()
+            Sinks.pump(6_000)?
+            let turn = JamScript.look()
+            assert turn.probes == 4 && turn.peers > 60
+            assert Sinks.status(other)?.queued_bytes == 0 && Sinks.status(slow)?.queued_bytes == held.queued_bytes
+            Sinks.pump(6_000)?
+            assert JamScript.look().probes == 6 && std.sys.Clock.now() == start
+            // One successful partial write restores both the retries and the
+            // catch-up allowance. No frame or audio sample may be skipped.
+            JamScript.set(.Open)
+            Sinks.pump(0)?
+            assert Sinks.status(slow)?.catching_up
+            Sinks.pump(6_000)?
+            let sent = JamScript.look()
+            assert sent.video == video && sent.audio == audio
+            for h in [slow, other] {
+                let done = Sinks.status(h)?
+                assert !done.catching_up && done.queued_bytes == 0 && done.accepted_frames == 3
+                assert done.repeated_frames == 0 && done.dropped_frames == 0
+            }
+        }
+    } }
+}

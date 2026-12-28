@@ -1,0 +1,59 @@
+namespace freemix.protocol
+
+test "live grid: exact binding, column press and beat target wire, guarded at the revision" {
+    let p = freemix.types.ClipPad { layer: 4, column: 8, input: 23, trigger: .Hold, cycle: .PingPong, speed_milli: -1000, beats: 3 }
+    let bind = ClockDeskCommand.Grid { edit: .Bind { pad: p } }
+    let press = ClockDeskCommand.PlayGrid { action: .Press { column: 8 } }
+    let arm = ClockDeskCommand.Beat { action: .Arm { quantum: .Bar, target: .Pad { layer: .Some(4), column: 8 } } }
+    assert bind.token() == "production_clock_grid" && press.token() == "production_clock_play_grid"
+    assert std.json.encode(bind) == r#"{"Grid":{"edit":{"Bind":{"pad":{"layer":4,"column":8,"input":23,"trigger":"Hold","cycle":"PingPong","length":0,"speed_milli":-1000,"beats":3}}}}}"#
+    assert std.json.encode(press) == r#"{"PlayGrid":{"action":{"Press":{"column":8,"layer":null}}}}"#
+    assert std.json.encode(arm) == r#"{"Beat":{"action":{"Arm":{"quantum":"Bar","target":{"Pad":{"column":8,"layer":4}}}}}}"#
+    for op in [bind, press, arm] {
+        op.validate()?
+        assert std.json.decode<ClockDeskCommand>(std.json.encode(op))? == op
+        assert CommandPayload.ProductionClock { operation: op.clone() }.needs_revision()
+    }
+}
+
+test "live grid: out-of-range cells, contradictory lengths and duplicate voices fail validation" {
+    let p = freemix.types.ClipPad { layer: 1, column: 1, input: 3 }
+    let m = freemix.types.ClipMix {}
+    for edit in [
+        freemix.types.ClipEdit.Bind { pad: freemix.types.ClipPad { input: 0, ..p } },
+        .Bind { pad: freemix.types.ClipPad { length: 3601, ..p } },
+        .Bind { pad: freemix.types.ClipPad { speed_milli: 249, ..p } },
+        .Bind { pad: freemix.types.ClipPad { beats: 2, speed_milli: -2000, ..p } },
+        .Unbind { layer: 5, column: 1 }, .Output { output: 0 }, .Mix { layer: 4, settings: freemix.types.ClipMix { blur: 17 } }
+    ] { assert (try ClockDeskCommand.Grid { edit }.validate()).is_err() }
+    for action in [freemix.types.ClipAction.Press { column: 9 }, .Stop { layer: .Some(0) }, .Release { press: 0 }] {
+        assert (try ClockDeskCommand.PlayGrid { action }.validate()).is_err()
+    }
+    let arm = ClockDeskCommand.Beat { action: .Arm { quantum: .Beat, target: .Pad { column: 0 } } }
+    assert (try arm.validate()).is_err()
+    let g = freemix.types.ClipGrid { output: 4, pads: [p], layers: [m, m, m, m] }
+    let v = freemix.types.ClipVoice { input: 3, layer: 1, column: 1, press: 1, frame: 0 }
+    let reading = freemix.types.ClipStatus { grid: g, position: 0, voices: [v] }
+    assert reading.is_valid()
+    reading.voices.push(v)
+    assert !reading.is_valid()
+    reading.voices.clear()
+    reading.grid.pads.push(p)
+    assert !reading.is_valid()
+}
+
+test "live grid: exact frame seek and held voice wire, rejecting invalid layer, press and frame" {
+    let seek = ClockDeskCommand.PlayGrid { action: .Seek { layer: 4, press: 7, frame: 3599, hold: true } }
+    let wire = r#"{"PlayGrid":{"action":{"Seek":{"layer":4,"press":7,"frame":3599,"hold":true}}}}"#
+    assert std.json.encode(seek) == wire && std.json.decode<ClockDeskCommand>(wire)? == seek
+    seek.validate()?
+    assert CommandPayload.ProductionClock { operation: seek }.needs_revision()
+    let voice = freemix.types.ClipVoice { layer: 4, column: 2, input: 5, press: 7, frame: 3599, held: true }
+    assert std.json.encode(voice) == r#"{"layer":4,"column":2,"input":5,"press":7,"frame":3599,"held":true}"#
+    for bad in [
+        freemix.types.ClipAction.Seek { layer: 0, press: 7, frame: 0, hold: false },
+        .Seek { layer: 5, press: 7, frame: 0, hold: true },
+        .Seek { layer: 1, press: 0, frame: 0, hold: true },
+        .Seek { layer: 1, press: 7, frame: 3600, hold: false },
+    ] { assert (try ClockDeskCommand.PlayGrid { action: bad }.validate()).is_err() }
+}

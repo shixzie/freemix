@@ -213,6 +213,7 @@ priv fn run_granted_triggers(mut core: ControlCore, before: Vec<freemix.model.In
     let frame = core.now_frame
     core.input_watch.replace_rules(rules, freemix.engine.authority_show_view(core.engine))
     core.input_triggers.replace_rules(rules, frame)
+    if rules.is_empty() { core.trigger_timers = TriggerTimers {} }
 }
 
 priv fn trigger_granted(grants: TriggerGrants) -> Vec<freemix.model.InputTriggerRule> { grants.rows.map { grant => grant.rule.clone() } }

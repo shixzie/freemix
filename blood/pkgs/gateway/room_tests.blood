@@ -51,6 +51,8 @@ test "web room: every control of the page is explained in both languages, and a 
             for lang in ["en", "es"] {
                 let html = page_text(server, "/room?lang=${lang}", jar)
                 assert wg_check("room ${lang}", html) > 60
+                assert html.contains(if lang == "es" { "aria-label='Guías del proyecto'" } else { "aria-label='Project guides'" })
+                assert html.contains("#room[data-link=live][data-picture=new]") && html.contains("url('/monitor/room-guides')")
                 wg_help("room ${lang}", html)
                 assert html.contains(if lang == "es" { "<h1>Sala de control</h1>" } else { "<h1>Control room</h1>" })
                 // Names of the show stay text, the picture has 16 places and the rest are buttons beside it.
@@ -139,7 +141,10 @@ test "web room: a camera goes to a preset only from where the page saw it, and s
                 }
             }
             for metric in ["show.gap_max", "input.ticks_without_picture", "input.ticks_without_picture_rate", "input.pictures_waiting", "input.picture_bytes", "input.pictures_dropped", "input.largest_drop", "input.giving_back", "timecode.running_free", "timecode.jumps", "input.page_starts_again",
-                "show.answers_held", "show.answer_hold_max", "show.answers_unknown"] {
+                "show.answers_held", "show.answer_hold_max", "show.answers_unknown", "gpu.busy",
+                "encoder.hardware_open", "encoder.hardware_active", "encoder.hardware_draining", "encoder.hardware_limit",
+                "sound.output_underruns", "sound.device_gaps", "sound.correction_ppm",
+                "texture.layers", "texture.frames", "texture.sustained", "texture.work_p99", "texture.marginal", "texture.estimate"] {
                 let (name, _) = freemix.ui.station_row_parts(freemix.protocol.StatisticsRow { metric: metric.clone(), unit: "count", value: .Some(1) })
                 assert named.contains((name.en.clone(), name.es.clone()))
             }

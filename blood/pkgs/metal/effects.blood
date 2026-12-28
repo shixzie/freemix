@@ -1,0 +1,151 @@
+namespace freemix.metal
+
+// A pass starts with at most one neighbourhood read. Round to bytes after
+// every operation, just as the CPU does. Negative halves round away from zero.
+priv const EFFECTS_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+static int3 rounded(int3 n, int d) {
+    int3 q = (int3(abs(n)) + d/2) / d;
+    return select(-q, q, n >= 0);
+}
+static int4 field_pixel(device const uchar4 *src, uint w, uint h, uint x, uint y, uint mode, int threshold) {
+    uint a = y & ~1u, b = min(a + 1, h - 1);
+    int4 even = int4(src[a*w+x]), odd = int4(src[b*w+x]);
+    if (mode == 1) return even;
+    if (mode == 2) return odd;
+    if (mode == 3) {
+        uint up = max(y, 2u) - 2, down = min(y+2, h-1);
+        int4 field = (int4(src[up*w+x]) + int4(src[down*w+x]) + 1) >> 1;
+        if (any(int4(abs(int4(src[y*w+x]) - field)) >= threshold)) return field;
+    }
+    return (even + odd + 1) >> 1;
+}
+kernel void layer_effects(device const uchar4 *src [[buffer(0)]], device uchar4 *dst [[buffer(1)]],
+                          constant uint *p [[buffer(2)]], uint thread_id [[thread_position_in_grid]]) {
+    uint w = p[0], h = p[1];
+    bool pair = p[28] != 0;
+    uint id = pair ? thread_id + (thread_id / w) * w : thread_id;
+    if (id >= w*h) return;
+    uint x = id % w, y = id / w;
+    bool flip_x = false, flip_y = false;
+    int4 v = int4(src[id]);
+    for (uint i = p[2]; i < p[3]; i += 3) {
+        int a = int(p[i+1]), b = int(p[i+2]);
+        switch (p[i]) {
+        case 1: v.rgb = ((v.rgb-a)*255 + b/2)/b; break;
+        case 2: v.rgb = rounded((v.rgb-128)*b, 100) + a; break;
+        case 3: {
+            int luma = (77*v.r + 150*v.g + 29*v.b + 128) >> 8;
+            v.rgb = rounded((v.rgb-luma)*a, 100) + luma;
+            break;
+        }
+        case 4: {
+            int3 sum = int3(src[y ? id-w : id].rgb) + int3(src[y+1<h ? id+w : id].rgb)
+                     + int3(src[x ? id-1 : id].rgb) + int3(src[x+1<w ? id+1 : id].rgb);
+            v.rgb += rounded(a*(v.rgb - ((4*v.rgb + sum) >> 3)), 1000);
+            break;
+        }
+        case 5: flip_x ^= (a != 0); flip_y ^= (b != 0); break;
+        case 6: v = field_pixel(src, w, h, x, y, uint(a), b); break;
+        }
+        v = clamp(v, 0, 255);
+    }
+    uint col = flip_x ? w-1-x : x;
+    dst[(flip_y ? h-1-y : y)*w + col] = uchar4(v);
+    if (pair && y+1 < h) dst[(flip_y ? h-2-y : y+1)*w + col] = uchar4(v);
+}
+"""
+
+priv fn effect_code(step: freemix.compositor.VideoEffect) -> [u32; 3] fails { MetalError } {
+    match step {
+        .Levels { black, white } if white > black => [1u32, black.to_u32(), (white - black).to_u32()]
+        .BrightnessContrast { brightness, contrast } if brightness >= -100 && brightness <= 100 && contrast >= -100 && contrast <= 100 =>
+            [2u32, (128 + brightness).to_u32(), (100 + contrast).to_u32()]
+        .Saturation { amount } if amount >= -100 && amount <= 100 => [3u32, (100 + amount).to_u32(), 0u32]
+        .Sharpen { amount } if amount >= 0 && amount <= 1000 => [4u32, amount.to_u32(), 0u32]
+        .Flip { horizontal, vertical } => [5u32, if horizontal { 1u32 } else { 0u32 }, if vertical { 1u32 } else { 0u32 }]
+        .Deinterlace { mode } if mode <= 3 => [6u32, mode.to_u32(), freemix.compositor.DEINTERLACE_MOTION_THRESHOLD.to_u32()]
+        _ => fail MetalError.UnsupportedPlan { detail: "blur or invalid layer effect" }
+    }
+}
+
+/// The only upload has no persistent key. Reuse its storage for alternate
+/// passes. Return the finished buffer to the pool after the host copy.
+priv fn run_effects(state: std.sync.Mutex<Engine>, size: MetalSize, steps: [freemix.compositor.VideoEffect], mut data: [u8],
+    key: Option<freemix.compositor.KeyPass> = .None)
+    needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
+    let bytes = frame_bytes(size)?
+    check_layout(bytes, data.len())?
+    if (steps.len() == 0 && key.is_none()) || steps.len() > 8 { fail MetalError.UnsupportedPlan { detail: "expected one to eight effects" } }
+    if key is .Some(k) && (k.refinement.choke < -128 || k.refinement.choke > 128 || k.refinement.edge_softness > 128) {
+        fail MetalError.UnsupportedPlan { detail: "key radius outside the 16-bit scratch range" }
+    }
+    let result = state.with { mut e => try filter_frame(mut e, size, steps, data, bytes, key) }
+    let slot = result?
+    let _ = MetalSys.copy_out(mut data, MetalSys.contents(slot.buffer), bytes)
+    state.with { mut e => keep_output(mut e, slot) }
+}
+
+priv fn filter_frame(mut e: Engine, size: MetalSize, steps: [freemix.compositor.VideoEffect], data: [u8], bytes: u64,
+    key: Option<freemix.compositor.KeyPass>)
+    -> Slot needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
+    let params = [0u32; 29]
+    params[0] = size.width
+    params[1] = size.height
+    for k in 0..steps.len() {
+        let words = effect_code(steps[k])?
+        for j in 0..3u64 { params[4 + k * 3 + j] = words[j] }
+    }
+    if !steps.is_empty() && e.effects.is_none() { fail MetalError.UnsupportedPlan { detail: "layer effects unavailable" } }
+    if key.is_some() && e.keyer.is_none() { fail MetalError.UnsupportedPlan { detail: "layer key unavailable" } }
+    if bytes > e.limit { fail MetalError.FrameTooLarge { bytes, limit: e.limit } }
+    let pool = MetalSys.pool()
+    defer MetalSys.drain(pool)
+    let i = resident(mut e, size, bytes, MetalFrame { pixels: data }, [])?
+    let slot = take_output(mut e, size, bytes)?
+    errdefer keep_output(mut e, slot)
+    let .Some(commands) = MetalSys.commands(e.queue) else { fail MetalError.CreationFailed { object: "command buffer" } }
+    let src = e.inputs[i].buffer
+    let dst = slot.buffer
+    if key is .Some(k) && e.keyer is .Some(keyer) {
+        encode_key(commands, keyer, std.num.min(e.group, MetalSys.max_threads(keyer)), size, src, dst, k)?
+    }
+    if e.effects is .Some(pipe) && !steps.is_empty() {
+        encode_effects(commands, pipe, std.num.min(e.group, MetalSys.max_threads(pipe)), size, steps, mut params, mut src, mut dst)?
+    }
+    e.stats.last_gpu_ns = finish(commands)?
+    if key.is_some() { e.stats.keyed_layers += 1 }
+    if !steps.is_empty() { e.stats.effect_stacks += 1 }
+    if src.raw == e.inputs[i].buffer.raw { std.mem.swap(mut slot, mut e.inputs[i]) }
+    slot
+}
+
+priv fn encode_effects(commands: Obj, pipe: Obj, group: u64, size: MetalSize, steps: [freemix.compositor.VideoEffect],
+    mut params: [u32; 29], mut src: Obj, mut dst: Obj) needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
+    let start = 0u64
+    while start < steps.len() {
+        let end = freemix.compositor.effect_pass_end(steps, start)
+        // Flip is a write address. It and any following point operations
+        // can travel with this pass, even when that pass reads neighbours.
+        while end < steps.len() && steps[end] is .Flip { .. } { end = freemix.compositor.effect_pass_end(steps, end) }
+        params[2] = (4 + start * 3).to_u32()
+        params[3] = (4 + end * 3).to_u32()
+        let .Some(encoder) = MetalSys.encoder(commands) else { fail MetalError.CreationFailed { object: "compute encoder" } }
+        MetalSys.set_pipeline(encoder, pipe)
+        MetalSys.set_buffer(encoder, src, 0, 0)
+        MetalSys.set_buffer(encoder, dst, 0, 1)
+        let paired = steps[start].pairs_rows()
+        params[28] = if paired { 1u32 } else { 0u32 }
+        MetalSys.set_bytes(encoder, params, 116, 2)
+        let pixels = if paired { size.width.to_u64() * ((size.height.to_u64() + 1) / 2) } else { size.width.to_u64() * size.height.to_u64() }
+        let groups = (pixels + group - 1) / group
+        MetalSys.dispatch(encoder, move Extent { width: groups, height: 1, depth: 1 }, move Extent { width: group, height: 1, depth: 1 })
+        MetalSys.end_encoding(encoder)
+        std.mem.swap(mut src, mut dst)
+        start = end
+    }
+}

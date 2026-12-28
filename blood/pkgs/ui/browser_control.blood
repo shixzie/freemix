@@ -124,11 +124,25 @@ priv fn browser_desk_way(row: freemix.protocol.BrowserPageRow) -> Result<freemix
     .Ok(.Display { way: match row.display_pin { .Auto => .Own, .Own => .Capture, .Capture => .Auto } })
 }
 
+priv fn browser_desk_restriction(row: freemix.protocol.BrowserPageRow, act: BrowserDeskAct) -> Option<GuideText> {
+    let mouse = act is .Click | .Up | .Down
+    let keyboard = act is .Top | .Bottom | .Type | .Enter | .Tab | .Escape
+    if (mouse || keyboard) && !row.interactive {
+        return .Some(guide_text("This page was approved without input.", "Esta página se aprobó sin interacción."))
+    }
+    if mouse && row.mouse_disabled {
+        return .Some(guide_text("The mouse is disabled on this page.", "El ratón está desactivado en esta página."))
+    }
+    if keyboard && row.keyboard_disabled {
+        return .Some(guide_text("The keyboard is disabled on this page.", "El teclado está desactivado en esta página."))
+    }
+    .None
+}
+
 priv fn browser_desk_order(s: BrowserDeskState, row: freemix.protocol.BrowserPageRow, act: BrowserDeskAct)
     -> Result<freemix.protocol.BrowserOrder, GuideText> {
     let address = guide_text("Type an address with http:// or https://, without a password, ? or #.", "Escribe una dirección con http:// o https://, sin contraseña, ? ni #.")
-    let interactive = act is .Click | .Up | .Down | .Top | .Bottom | .Type | .Enter | .Tab | .Escape
-    if interactive && !row.interactive { return .Err(guide_text("This page was approved without input.", "Esta página se aprobó sin interacción.")) }
+    if browser_desk_restriction(row, act) is .Some(reason) { return .Err(reason) }
     .Ok(match act {
         .Open => {
             if !freemix.protocol.browser_address_valid(s.address) { return .Err(address) }

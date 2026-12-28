@@ -236,3 +236,26 @@ test "output group: real FFmpeg records and publishes to four local playlists wh
         }
     } }
 }
+
+test "output group: a frozen queue remains visible without buying time in the show turn" {
+    provide { RtmHost, OgCalls, RtmSpace } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let p = og_project([og_target(1, .Srt, "srt://192.0.2.1:9001")])?
+        let show = og_show(p)
+        let live = og_live(mut show, p, "/rec/group.mp4")?
+        live.video.linear.enabled = false
+        let base = output_pump_us(live)
+        let st = og_answer(OgSink { name: "srt:9001" }, freemix.live_sink.SinkHandle { id: 1 })
+        st.queued_frames = 15
+        count_encoder(mut live.destinations[0], st)
+        assert live.destinations[0].status.queued == 15 && output_pump_us(live) == base
+        st.catching_up = true
+        st.queued_frames = 3
+        count_encoder(mut live.destinations[1], st)
+        assert output_pump_us(live) == base + 2000 && live.destinations[1].status.queued == 3
+        // The next status sweep removes all old allowances without
+        // waiting for any other destination to empty.
+        refresh_encoder(mut live.destinations[1], 42)
+        assert output_pump_us(live) == base && live.destinations[0].status.queued == 15
+    }
+}

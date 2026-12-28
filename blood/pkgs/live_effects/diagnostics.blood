@@ -1,0 +1,66 @@
+namespace freemix.live_effects
+
+// These messages can reach a show monitor. Never forward helper or driver
+// text, which can contain machine paths, shader text and control characters.
+priv fn line_after(text: str, prefix: str) -> Option<u64> {
+    if !text.starts_with(prefix) { return .None }
+    let b = std.bytes.of_str(text)
+    let n = 0u64
+    for i in prefix.len()..b.len() {
+        if b[i] < '0' || b[i] > '9' { break }
+        n = n * 10 + b[i].to_u64() - 48
+        if n > freemix.effects.ISF_SOURCE_BYTES { return .None }
+    }
+    if n == 0 { .None } else { .Some(n) }
+}
+
+priv fn refusal(why: str) -> str {
+    for marker in ["0:", "ERROR: 0:", "0("] {
+        if line_after(why, marker) is .Some(n) { return "ISF compile error at 0:${n}" }
+    }
+    if line_after(why, "ISF line ") is .Some(n) {
+        if why.contains("requires approval") { return "ISF line ${n}: image requires approval" }
+        if why.contains("invalid or oversized image") { return "ISF line ${n}: invalid or oversized image" }
+        return "ISF line ${n}: unsupported shader or control"
+    }
+    if why.contains("approval") || why.contains("approved") { return "The approved effect or helper changed" }
+    if why.contains("OpenGL") { return "Required OpenGL features are unavailable" }
+    if why.contains("FFGL") { return "FFGL refused the selected role, parameter or picture" }
+    if why.contains("audio") { return "The effect needs an audio feed" }
+    "The effects helper refused this effect"
+}
+
+priv fn failure_message(fault: Option<freemix.effects.FxFault>) -> str {
+    match fault {
+        .Some(.Refused { why }) => refusal(why)
+        .Some(.Crashed) => "The effects helper crashed"
+        .Some(.Hung) => "The effects helper timed out"
+        .Some(.Launch) => "The effects helper could not start"
+        .Some(.Memory) => "The effects helper exceeded its memory budget"
+        .Some(.Protocol) => "The effects helper sent an invalid response"
+        .None => "The effect is unavailable"
+    }
+}
+
+priv fn report_state(p: Port, s: freemix.effects.FxSlot) {
+    let next = worker_state(s.state())
+    let previous = status(p)
+    if previous == .Closed || next == previous { return }
+    publish(p, next)
+    if next != .Disabled && next != .Waiting && next != .Slow { return }
+    let r = s.report()
+    if r.starts == 0 { return }
+    if next == .Slow {
+        notify_edit(p, .Unavailable { detail: "The effect missed the picture budget" })
+    } else if r.fault.is_some() {
+        notify_edit(p, .Unavailable { detail: failure_message(r.fault) })
+    }
+}
+
+test "live effects: a fault names its line without forwarding helper text or file paths" {
+    assert refusal("0:12(20): error in /shows/demo/private.fs\n") == "ISF compile error at 0:12"
+    assert refusal("ISF line 9: image secret requires approval") == "ISF line 9: image requires approval"
+    assert refusal("0:99999999999999999999999 /private") == "The effects helper refused this effect"
+    assert !refusal("FFGL on /home/operator/stage").contains("/")
+    assert !refusal("missing file\n/opt/show").contains("\n")
+}

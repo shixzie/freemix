@@ -37,6 +37,17 @@ fn media_settings_plan(
         settings.audio_speed_policy = match policy { .Mute => .Mute, .Resample => .Resample }
     }
     if patch.audio_stream is .Some(_) || patch.default_audio { settings.audio_stream = patch.audio_stream }
+    match patch.growth {
+        .None => (),
+        .Some(.Fixed) => {
+            settings.live_edge_offset_frames = .None
+            settings.idle_completion_refreshes = 0
+        },
+        .Some(.Growing { live_edge_offset_frames, idle_completion_refreshes }) => {
+            settings.live_edge_offset_frames = .Some(live_edge_offset_frames)
+            settings.idle_completion_refreshes = idle_completion_refreshes
+        },
+    }
     .Ok(ControlCommandPlan {
         commands: [freemix.engine.EngineCommand.SetMediaPlayback { input: id, settings }].to_vec(),
     })

@@ -87,6 +87,48 @@ pub shareable extern service KitSys {
     @c_symbol("freemix_kit_on_barrier")
     priv fn kit_barrier_fn() -> std.ffi.CFn<fn(u64) -> ()>;
 
+    // UserNotifications shares the global block and autorelease pool helpers.
+    priv fn kit_main_thread() -> i32 = "pthread_main_np";
+    @c_symbol("freemix_kit_on_authorization")
+    priv fn kit_authorization_fn() -> std.ffi.CFn<fn(std.ffi.MutPtr<u64>, u8, u64) -> ()>;
+    @objc("bundlePath")
+    priv fn notification_path(app: KitObj) -> Option<KitObj>;
+    @objc("currentNotificationCenter")
+    priv fn notification_center(cls: KitObj) -> Option<KitObj>;
+    @objc("requestAuthorizationWithOptions:completionHandler:")
+    priv fn notification_ask(center: KitObj, options: u64, done: KitObj);
+    @objc("setTitle:")
+    priv fn notification_title(content: KitObj, text: KitObj);
+    @objc("setBody:")
+    priv fn notification_body(content: KitObj, text: KitObj);
+    @objc("requestWithIdentifier:content:trigger:")
+    priv fn notification_request(cls: KitObj, key: KitObj, content: KitObj, trigger: u64) -> Option<KitObj>;
+    @objc("addNotificationRequest:withCompletionHandler:")
+    priv fn notification_add(center: KitObj, request: KitObj, done: KitObj);
+
+    @objc("controllers")
+    priv fn gc_controllers(cls: KitObj) -> Option<KitObj>;
+    @objc("capture")
+    priv fn gc_snapshot(controller: KitObj) -> Option<KitObj>;
+    @objc("isSnapshot")
+    priv fn gc_virtual(controller: KitObj) -> bool;
+    @objc("extendedGamepad")
+    priv fn gc_profile(controller: KitObj) -> Option<KitObj>;
+    @objc("leftThumbstick")
+    priv fn gc_left(profile: KitObj) -> KitObj;
+    @objc("rightThumbstick")
+    priv fn gc_right(profile: KitObj) -> KitObj;
+    @objc("leftShoulder")
+    priv fn gc_shoulder(profile: KitObj) -> KitObj;
+    @objc("xAxis")
+    priv fn gc_x(stick: KitObj) -> KitObj;
+    @objc("yAxis")
+    priv fn gc_y(stick: KitObj) -> KitObj;
+    @objc("value")
+    priv fn gc_value(axis: KitObj) -> f32;
+    @objc("isPressed")
+    priv fn gc_pressed(button: KitObj) -> bool;
+
     @objc("alloc")
     priv fn alloc(cls: KitObj) -> KitObj;
     @objc("init")
@@ -110,6 +152,25 @@ pub shareable extern service KitSys {
 
     @objc("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:")
     priv fn content(cls: KitObj, no_desktop: bool, on_screen: bool, done: KitObj);
+    priv fn own_pid() -> i32 = "getpid";
+    @objc("sharedApplication")
+    priv fn own_app(cls: KitObj) -> Option<KitObj>;
+    @objc("windowWithWindowNumber:")
+    priv fn own_window(app: KitObj, number: i64) -> Option<KitObj>;
+    @objc("windowNumber")
+    priv fn own_number(window: KitObj) -> i64;
+    @objc("defaultCenter")
+    priv fn own_center(cls: KitObj) -> Option<KitObj>;
+    @objc("addObserver:selector:name:object:")
+    priv fn own_watch(center: KitObj, observer: KitObj, selector: u64, name: KitObj, window: KitObj);
+    @objc("removeObserver:")
+    priv fn own_unwatch(center: KitObj, observer: KitObj);
+    @c_symbol("freemix_kit_on_window_close")
+    priv fn own_closed_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+    @objc("respondsToSelector:")
+    priv fn answers(cls: KitObj, selector: u64) -> bool;
+    @objc("getCurrentProcessShareableContentWithCompletionHandler:")
+    priv fn own_content(cls: KitObj, done: KitObj);
     @objc("displays")
     priv fn displays(content: KitObj) -> KitObj;
     @objc("applications")
@@ -304,6 +365,7 @@ priv enum KitPhase { Free, Running, Closing, Stopping }
 priv struct KitSlot {
     id: u64 = 0
     phase: KitPhase = .Free
+    own: Option<KitOwnGrant> = .None
     memory: u64
     queue: u64
     delegate: u64
@@ -318,6 +380,7 @@ priv struct KitSlot {
 
 priv struct KitHost {
     loaded: bool = false
+    watch: Option<KitWindowLife> = .None
     sound: bool = false
     memory: u64 = 0
     sink: u64 = 0
@@ -397,9 +460,14 @@ priv fn kit_constant(image: u64, name: std.ffi.CStr) -> u64 needs { std.Unsafe, 
 
 priv fn kit_ready(mut h: KitHost) needs { std.Unsafe, KitSys } fails { DeviceError } {
     if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
-    // Asking ScreenCaptureKit anything without permission would show the
-    // system's prompt. The operator grants it in System Settings.
+    // Desktop surveys and capture must never show a permission prompt.
+    // The operator grants access in System Settings.
     if !KitSys.kit_allowed() { fail DeviceError.Denied }
+    kit_install(mut h)?
+}
+
+priv fn kit_install(mut h: KitHost) needs { std.Unsafe, KitSys } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     if h.loaded { return }
     let pool = KitSys.kit_pool()
     defer KitSys.kit_pool_end(pool)
@@ -434,13 +502,22 @@ priv fn kit_ready(mut h: KitHost) needs { std.Unsafe, KitSys } fails { DeviceErr
 priv fn kit_refresh(mut h: KitHost) -> u64 needs { std.Unsafe, KitSys } fails { DeviceError } {
     if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     kit_ready(mut h)?
-    if h.asking { return h.serial }
-    let pool = KitSys.kit_pool()
-    defer KitSys.kit_pool_end(pool)
+    if kit_request(mut h) {
+        let pool = KitSys.kit_pool()
+        defer KitSys.kit_pool_end(pool)
+        KitSys.content(KitObj { raw: KitSys.kit_class(c"SCShareableContent") }, true, false, KitObj { raw: h.memory })
+    }
+    h.serial
+}
+
+priv fn kit_request(mut h: KitHost) -> bool needs { std.Unsafe, KitSys } {
+    if h.asking { return false }
+    // A hidden last window no longer calls take. Give its asynchronous
+    // stop the same completion check before asking for the next list.
+    kit_sweep(mut h)
     h.serial += 1
     h.asking = true
-    KitSys.content(KitObj { raw: KitSys.kit_class(c"SCShareableContent") }, true, false, KitObj { raw: h.memory })
-    h.serial
+    true
 }
 
 priv fn kit_text(value: Option<KitObj>) -> str needs { KitSys } {
@@ -493,10 +570,18 @@ priv fn kit_list(content: KitObj, serial: u64) -> KitInventory needs { KitSys, D
     for i in 0..KitSys.count(apps) {
         if kit_app(KitSys.object(apps, i)) is .Some(app) { out.apps.push(app) }
     }
+    kit_windows(mut out, windows, .None)
+    out
+}
+
+priv fn kit_windows(mut out: KitInventory, windows: KitObj, only: Option<u64>) needs { KitSys } {
+    if !(std.os.target() is .MacOs) { return }
     for i in 0..KitSys.count(windows) {
         let w = KitSys.object(windows, i)
+        if only is .Some(number) && KitSys.window_id(w).to_u64() != number { continue }
         let .Some(owner) = KitSys.owner(w) else { continue }
         let pid = KitSys.process_id(owner)
+        if only.is_some() && pid != KitSys.own_pid() { continue }
         let app: Option<KitApp> = .None
         for a in out.apps { if a.pid.to_i64() == pid.to_i64() { app = .Some(a.clone()) } }
         if app.is_none() { app = kit_app(owner) }
@@ -505,14 +590,13 @@ priv fn kit_list(content: KitObj, serial: u64) -> KitInventory needs { KitSys, D
         let (width, height) = (kit_points(area.w), kit_points(area.h))
         if width < 2 || height < 2 { continue }
         out.windows.push(KitWindow {
-            id: KitSys.window_id(w).to_u64(), app: known, title: kit_text(KitSys.title(w)), width, height,
+            id: KitSys.window_id(w).to_u64(), app: known, title: if only.is_some() { "" } else { kit_text(KitSys.title(w)) }, width, height,
             visible: KitSys.on_screen(w), normal: KitSys.window_layer(w) == 0,
         })
     }
-    out
 }
 
-priv fn kit_inventory(mut h: KitHost) -> Option<KitInventory> needs { std.Unsafe, KitSys, Displays } fails { DeviceError } {
+priv fn kit_inventory(mut h: KitHost, only: Option<u64> = .None) -> Option<KitInventory> needs { std.Unsafe, KitSys, Displays } fails { DeviceError } {
     if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     if !h.asking { return .None }
     let answer = kit_load(h.memory, HOST_ANSWER)
@@ -529,7 +613,12 @@ priv fn kit_inventory(mut h: KitHost) -> Option<KitInventory> needs { std.Unsafe
     h.content = found
     let pool = KitSys.kit_pool()
     defer KitSys.kit_pool_end(pool)
-    .Some(kit_list(KitObj { raw: found }, h.serial)?)
+    let content = KitObj { raw: found }
+    if only is .Some(number) {
+        if !kit_own_alive(h.watch, number) { fail DeviceError.Lost }
+        return .Some(kit_own_list(content, h.serial, number)?)
+    }
+    .Some(kit_list(content, h.serial)?)
 }
 
 priv fn kit_find_display(content: KitObj, key: str) -> KitObj needs { KitSys, Displays } fails { DeviceError } {
@@ -576,6 +665,7 @@ priv fn kit_filter(content: KitObj, target: KitTarget) -> KitObj needs { KitSys,
                 let w = KitSys.object(list, i)
                 if KitSys.window_id(w).to_u64() != window.id { continue }
                 let .Some(owner) = KitSys.owner(w) else { fail DeviceError.Lost }
+                if KitSys.process_id(owner).to_i64() != window.app.pid.to_i64() { fail DeviceError.Lost }
                 let .Some(now) = kit_app(owner) else { fail DeviceError.Lost }
                 if !window.app.same(now) { fail DeviceError.Lost }
                 made = KitSys.filter_window(KitSys.alloc(cls), w)
@@ -652,6 +742,12 @@ priv fn kit_slot(mut h: KitHost) -> u64 needs { std.Unsafe, KitSys } fails { Dev
 priv fn kit_start(mut h: KitHost, spec: KitStart) -> u64 needs { std.Unsafe, KitSys, Displays } fails { DeviceError } {
     if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     kit_ready(mut h)?
+    kit_stream(mut h, spec)?
+}
+
+priv fn kit_stream(mut h: KitHost, spec: KitStart, own: Option<KitOwnGrant> = .None) -> u64
+    needs { std.Unsafe, KitSys, Displays } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     if h.content == 0 { fail DeviceError.Lost }
     if spec.sound && !h.sound { fail DeviceError.Unsupported }
     if spec.width < 2 || spec.height < 2 || spec.width > spec.canvas_width || spec.height > spec.canvas_height ||
@@ -688,7 +784,7 @@ priv fn kit_start(mut h: KitHost, spec: KitStart) -> u64 needs { std.Unsafe, Kit
     let id = h.next
     h.next += 1
     h.slots[at] = KitSlot {
-        id, phase: .Running, memory, queue: queue.raw, delegate: delegate.raw, stream: stream.raw, canvas: canvas.raw(),
+        id, phase: .Running, own, memory, queue: queue.raw, delegate: delegate.raw, stream: stream.raw, canvas: canvas.raw(),
         canvas_width: spec.canvas_width, canvas_height: spec.canvas_height, width: spec.width, height: spec.height,
     }
     KitSys.begin(stream, KitObj { raw: kit_words(memory).add(SLOT_START_BLOCK).raw() })
@@ -818,7 +914,21 @@ priv fn kit_sound(h: KitHost, sample: u64, mut out: Vec<f32>) -> bool needs { st
     true
 }
 
-priv fn kit_take(mut h: KitHost, id: u64) -> KitDelivery needs { std.Unsafe, KitSys } fails { DeviceError } {
+/// A desktop stream still requires the system preflight on every read.
+priv fn kit_read_refusal(h: KitHost, grant: Option<KitOwnGrant>, only: Option<u64>) -> Option<DeviceError> needs { KitSys } {
+    if !(std.os.target() is .MacOs) { return .Some(.Unsupported) }
+    let .Some(number) = only else {
+        if grant.is_some() || !KitSys.kit_allowed() { return .Some(.Denied) }
+        return .None
+    }
+    let .Some(own) = grant else { return .Some(.Denied) }
+    let pid = KitSys.own_pid()
+    if !kit_own_matches(own, number, pid, kit_born(pid)) { return .Some(.Denied) }
+    if !kit_own_alive(h.watch, number) { return .Some(.Lost) }
+    .None
+}
+
+priv fn kit_take(mut h: KitHost, id: u64, only: Option<u64> = .None) -> KitDelivery needs { std.Unsafe, KitSys } fails { DeviceError } {
     if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
     kit_sweep(mut h)
     let found: Option<KitSlot> = .None
@@ -831,9 +941,8 @@ priv fn kit_take(mut h: KitHost, id: u64) -> KitDelivery needs { std.Unsafe, Kit
         out.ended = .Some(kit_error(if ended != 0 { ended } else { started }))
         return out
     }
-    // Permission taken away in System Settings.
-    if !KitSys.kit_allowed() {
-        out.ended = .Some(.Denied)
+    if kit_read_refusal(h, s.own, only) is .Some(reason) {
+        out.ended = .Some(reason)
         return out
     }
     let pool = KitSys.kit_pool()
@@ -915,10 +1024,12 @@ pub layer ScreenKit.Mac: ScreenKit needs { std.Unsafe, KitSys, Displays } {
     }
     fn start(spec: KitStart) -> u64 fails { DeviceError } { state.with { mut h => kit_start(mut h, spec)? } }
     fn take(id: u64) -> KitDelivery fails { DeviceError } { state.with { mut h => kit_take(mut h, id)? } }
-    fn stop(id: u64) {
-        state.with { mut h =>
-            for i in 0..h.slots.len() { if h.slots[i].id == id { kit_close(mut h.slots[i]) } }
-            kit_sweep(mut h)
-        }
+    fn stop(id: u64) { kit_stop(state, id) }
+}
+
+priv fn kit_stop(state: std.sync.Mutex<KitHost>, id: u64) needs { std.Unsafe, KitSys } {
+    state.with { mut h =>
+        for i in 0..h.slots.len() { if h.slots[i].id == id { kit_close(mut h.slots[i]) } }
+        kit_sweep(mut h)
     }
 }

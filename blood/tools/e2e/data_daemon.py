@@ -43,10 +43,45 @@ def new_show(path):
     with open(path + "/project.json", "w") as f: json.dump(whole, f)
 
 
+class Run:
+    def __init__(self, root):
+        self.RUN = str(root)
+        self.daemons, self.said = [], []
+        self.keys = {k: secrets.token_hex(24) for k in ("operator", "viewer", "admin")}
+
+    def fail(self, why):
+        raise RuntimeError(why)
+
+    def close(self):
+        for d in self.daemons:
+            if d.child.poll() is None:
+                d.child.kill()
+                d.child.wait()
+
+
+def need(ok, why):
+    if not ok:
+        raise RuntimeError(why)
+
+
+def recorder(d):
+    status, raw = d.http("GET", "/api/media/status")
+    need(status == 200, (status, raw[:300]))
+    m = json.loads(raw)
+    row = next(r for r in m["destinations"] if r["kind"] == "recorder" and r["id"] == 1)
+    need(row["accepted"] and not row.get("dropped") and not row.get("repeated"), row)
+    # The current frame has already been handed to the recorder.
+    return m["frame"] - row["accepted"] + 1
+
+
+def read(*args):
+    return subprocess.check_output(args, stdin=subprocess.DEVNULL, timeout=25)
+
+
 class Daemon:
     count = 0
 
-    def __init__(self, p, bundle, *more, feeds=None, extra=(), wait=60):
+    def __init__(self, p, bundle, *more, feeds=None, extra=(), wait=60, pin_cores=4):
         Daemon.count += 1
         self.p, self.log = p, "%s/daemon%d.log" % (p.RUN, Daemon.count)
         self.port, self.control = free_ports(2)
@@ -59,9 +94,14 @@ class Daemon:
             env.update({"FREEMIXD_FEED_" + k: v for k, v in p.SECRETS.items()})
         os.makedirs(env["HOME"], exist_ok=True)
         env.update(extra)
-        self.child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=open(self.log, "w"), stderr=subprocess.STDOUT, env=env,
-            # Four cores. With 16 or more, x264 holds back so many pictures that a recorder can fall behind.
-            preexec_fn=lambda: os.sched_setaffinity(0, sorted(os.sched_getaffinity(0))[-4:]))
+        # With 16 or more cores x264 can hold back too many pictures.
+        # Tests that do not use it can request the whole host.
+        pin = None
+        if pin_cores and hasattr(os, "sched_setaffinity"):
+            allowed = sorted(os.sched_getaffinity(0))[-pin_cores:]
+            pin = lambda: os.sched_setaffinity(0, allowed)
+        self.child = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=open(self.log, "w"), stderr=subprocess.STDOUT,
+                                     env=env, preexec_fn=pin)
         p.daemons.append(self)
         end = time.monotonic() + wait
         while True:

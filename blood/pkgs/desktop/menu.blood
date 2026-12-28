@@ -12,80 +12,99 @@ priv struct Entry {
     priv action: Action
 }
 
-priv fn entries() -> Vec<Entry> {
+priv fn entries(spanish: bool = false) -> Vec<Entry> {
     let list: Vec<Entry> = []
     let cmd = 0x100000u64
     let shift = 0x20000u64
-    add_entry(mut list, "FreeMix Studio", "Hide FreeMix Studio", "h", cmd, .Hide)
-    add_entry(mut list, "FreeMix Studio", "Quit FreeMix Studio", "q", cmd, .Quit)
-    add_entry(mut list, "Switcher", "Cut", " ", 0, .Cut)
-    add_entry(mut list, "Switcher", "Transition", "f", 0, .Mix)
-    add_entry(mut list, "Switcher", "Next Transition Style", "t", 0, .Style)
-    add_entry(mut list, "Switcher", "Next Transition Speed", "d", 0, .Speed)
-    add_entry(mut list, "Switcher", "Fade to Black", "b", 0, .Black)
-    for i in 0..8 { add_entry(mut list, "Preview", "Preview Input ${i + 1}", "${i + 1}", 0, .Select(i)) }
-    add_entry(mut list, "Preview", "Previous Page", "", 0, .Previous)
-    add_entry(mut list, "Preview", "Next Page", "", 0, .Next)
-    for i in 1..=8 { add_entry(mut list, "Overlays", "Toggle Overlay ${i}", "${i}", shift, .Overlay(i.to_u8())) }
-    add_entry(mut list, "Output", "Record (press twice)", "r", shift, .Record)
-    add_entry(mut list, "Output", "Stream (press twice)", "s", shift, .Stream)
-    add_entry(mut list, "Guides", "Show Guides", "g", 0, .Guides)
-    add_entry(mut list, "Guides", "On Preview", "", 0, .GuideBus(false))
-    add_entry(mut list, "Guides", "On Program", "", 0, .GuideBus(true))
-    add_entry(mut list, "Guides", "Action Safe Area", "a", shift, .ActionSafe)
-    add_entry(mut list, "Guides", "Title Safe Area", "t", shift, .TitleSafe)
-    add_entry(mut list, "Guides", "Center Mark", "c", shift, .CenterMark)
-    add_entry(mut list, "Guides", "Full Frame", "", 0, .Crop(0))
-    for i in 1..6 { add_entry(mut list, "Guides", "${CROP_NAMES[i]} Crop", "", 0, .Crop(i)) }
-    add_entry(mut list, "Guides", "Next Crop", "g", shift, .CropNext)
-    add_entry(mut list, "Guides", "Fainter Guides", "[", 0, .Fainter)
-    add_entry(mut list, "Guides", "Stronger Guides", "]", 0, .Stronger)
-    add_entry(mut list, "Scopes", "Scope Off", "", 0, .Scope(0))
-    add_entry(mut list, "Scopes", "Luma Waveform", "", 0, .Scope(1))
-    add_entry(mut list, "Scopes", "RGB Parade", "", 0, .Scope(2))
-    add_entry(mut list, "Scopes", "Vectorscope", "", 0, .Scope(3))
-    add_entry(mut list, "Scopes", "Histogram", "", 0, .Scope(4))
-    add_entry(mut list, "Scopes", "Next Scope", "w", 0, .ScopeNext)
-    add_entry(mut list, "Scopes", "Measure Preview", "", 0, .ScopeBus(false))
-    add_entry(mut list, "Scopes", "Measure Program", "", 0, .ScopeBus(true))
-    add_entry(mut list, "Scopes", "Pixel Sampler", "i", 0, .Sampler)
-    add_entry(mut list, "Scopes", "Sample Preview", "", 0, .SampleBus(false))
-    add_entry(mut list, "Scopes", "Sample Program", "", 0, .SampleBus(true))
-    add_entry(mut list, "Scopes", "Move Sampler Left   ⌥←", "", 0, .SampleMove(-100, 0))
-    add_entry(mut list, "Scopes", "Move Sampler Right   ⌥→", "", 0, .SampleMove(100, 0))
-    add_entry(mut list, "Scopes", "Move Sampler Up   ⌥↑", "", 0, .SampleMove(0, -100))
-    add_entry(mut list, "Scopes", "Move Sampler Down   ⌥↓", "", 0, .SampleMove(0, 100))
-    add_entry(mut list, "Compare", "Compare with Reference", "c", 0, .Compare)
-    add_entry(mut list, "Compare", "Grab Checked Monitor", "k", 0, .GrabChecked)
-    add_entry(mut list, "Compare", "Grab Preview", "", 0, .Grab(false))
-    add_entry(mut list, "Compare", "Grab Program", "", 0, .Grab(true))
-    add_entry(mut list, "Compare", "Forget Reference", "", 0, .DropReference)
-    add_entry(mut list, "Compare", "Move Split Left", ",", 0, .SplitMove(-200))
-    add_entry(mut list, "Compare", "Move Split Right", ".", 0, .SplitMove(200))
-    add_entry(mut list, "Compare", "No Picture Check", "", 0, .Check(0))
-    add_entry(mut list, "Compare", "Monochrome", "", 0, .Check(1))
-    add_entry(mut list, "Compare", "Exposure Colors", "", 0, .Check(2))
-    add_entry(mut list, "Compare", "Clipping", "", 0, .Check(3))
-    add_entry(mut list, "Compare", "Next Picture Check", "m", 0, .CheckNext)
-    add_entry(mut list, "Compare", "On Preview", "", 0, .CheckBus(false))
-    add_entry(mut list, "Compare", "On Program", "", 0, .CheckBus(true))
-    add_entry(mut list, "Devices", "Show or Hide Paired Devices", "d", cmd, .Devices)
-    for i in 0..5 { add_entry(mut list, "Devices", "New ${ROLE_NAMES[i]} Code", "", 0, .Pair(i)) }
-    add_entry(mut list, "Devices", "Show or Hide Code", "", 0, .Reveal)
-    add_entry(mut list, "Devices", "Copy Pairing Link", "", 0, .CopyLink)
-    add_entry(mut list, "Devices", "Cancel Code", "", 0, .CancelPair)
-    add_entry(mut list, "Window", "Minimize", "m", cmd, .Minimize)
-    add_entry(mut list, "Window", "Enter or Leave Full Screen", "f", cmd | 0x40000, .FullScreen)
-    add_entry(mut list, "Window", "Refresh", "r", 0, .Refresh)
+    add_entry(mut list, "FreeMix Studio", "Hide FreeMix Studio / Ocultar FreeMix Studio", "h", cmd, .Hide)
+    add_entry(mut list, "FreeMix Studio", "Quit FreeMix Studio / Salir de FreeMix Studio", "q", cmd, .Quit)
+    add_entry(mut list, "Switcher", "Cut / Corte", " ", 0, .Cut)
+    add_entry(mut list, "Switcher", "Transition / Transición", "f", 0, .Mix)
+    add_entry(mut list, "Switcher", "Next Transition Style / Siguiente estilo de transición", "t", 0, .Style)
+    add_entry(mut list, "Switcher", "Next Transition Speed / Siguiente velocidad de transición", "d", 0, .Speed)
+    add_entry(mut list, "Switcher", "Fade to Black / Fundido a negro", "b", 0, .Black)
+    for i in 0..4 {
+        add_entry(mut list, "Switcher", "Select Transition Favorite ${i + 1} / Elegir transición favorita ${i + 1}", "", 0, .Favorite(.Menu { slot: i, store: false }))
+    }
+    for i in 0..4 {
+        add_entry(mut list, "Switcher", "Assign Current Transition to Favorite ${i + 1} / Asignar transición actual al favorito ${i + 1}", "", 0, .Favorite(.Menu { slot: i, store: true }))
+    }
+    for i in 0..STYLES.len() {
+        add_entry(mut list, "Switcher", "Select ${style_label(i)} / Elegir ${style_label(i)}", "", 0, .TransitionStyle(i))
+    }
+    for i in 0..8 { add_entry(mut list, "Preview", "Preview Input ${i + 1} / Entrada ${i + 1} al previo", "${i + 1}", 0, .Select(i)) }
+    add_entry(mut list, "Preview", "Previous Page / Página anterior", "", 0, .Previous)
+    add_entry(mut list, "Preview", "Next Page / Página siguiente", "", 0, .Next)
+    for i in 1..=8 { add_entry(mut list, "Overlays", "Toggle Overlay ${i} / Alternar superposición ${i}", "${i}", shift, .Overlay(i.to_u8())) }
+    add_entry(mut list, "Output", "Record (press twice) / Grabar (pulsar dos veces)", "r", shift, .Record)
+    add_entry(mut list, "Output", "Stream (press twice) / Emitir (pulsar dos veces)", "s", shift, .Stream)
+    add_entry(mut list, "Guides", "Show Guides / Mostrar guías", "g", 0, .Guides)
+    add_entry(mut list, "Guides", "Use Project Guides / Usar guías del proyecto", "j", 0, .ProjectGuides)
+    add_entry(mut list, "Guides", "On Preview / En Previo", "", 0, .GuideBus(false))
+    add_entry(mut list, "Guides", "On Program / En Programa", "", 0, .GuideBus(true))
+    add_entry(mut list, "Guides", "Action Safe Area / Zona segura de acción", "a", shift, .ActionSafe)
+    add_entry(mut list, "Guides", "Title Safe Area / Zona segura de títulos", "t", shift, .TitleSafe)
+    add_entry(mut list, "Guides", "Center Mark / Marca central", "c", shift, .CenterMark)
+    add_entry(mut list, "Guides", "Full Frame / Fotograma completo", "", 0, .Crop(0))
+    for i in 1..6 { add_entry(mut list, "Guides", "${CROP_NAMES[i]} Crop / Recorte ${CROP_NAMES[i]}", "", 0, .Crop(i)) }
+    add_entry(mut list, "Guides", "Next Crop / Siguiente recorte", "g", shift, .CropNext)
+    add_entry(mut list, "Guides", "Fainter Guides / Atenuar guías", "[", 0, .Fainter)
+    add_entry(mut list, "Guides", "Stronger Guides / Resaltar guías", "]", 0, .Stronger)
+    add_entry(mut list, "Scopes", "Scope Off / Desactivar medidor", "", 0, .Scope(0))
+    add_entry(mut list, "Scopes", "Luma Waveform / Forma de onda de luminancia", "", 0, .Scope(1))
+    add_entry(mut list, "Scopes", "RGB Waveform / Forma de onda RGB", "", 0, .Scope(5))
+    add_entry(mut list, "Scopes", "RGB Parade / Desfile RGB", "", 0, .Scope(2))
+    add_entry(mut list, "Scopes", "Vectorscope / Vectorscopio", "", 0, .Scope(3))
+    add_entry(mut list, "Scopes", "Histogram / Histograma", "", 0, .Scope(4))
+    add_entry(mut list, "Scopes", "Next Scope / Siguiente medidor", "w", 0, .ScopeNext)
+    add_entry(mut list, "Scopes", "Inspect Inputs in Color / Inspeccionar entradas en Color", "n", 0, .Inspect)
+    add_entry(mut list, "Scopes", "Measure Preview / Medir Previo", "", 0, .ScopeBus(false))
+    add_entry(mut list, "Scopes", "Measure Program / Medir Programa", "", 0, .ScopeBus(true))
+    add_entry(mut list, "Scopes", "Pixel Sampler / Muestreador de píxeles", "i", 0, .Sampler)
+    add_entry(mut list, "Scopes", "Sample Preview / Muestrear Previo", "", 0, .SampleBus(false))
+    add_entry(mut list, "Scopes", "Sample Program / Muestrear Programa", "", 0, .SampleBus(true))
+    add_entry(mut list, "Scopes", "Move Sampler Left   ⌥← / Mover muestra a la izquierda   ⌥←", "", 0, .SampleMove(-100, 0))
+    add_entry(mut list, "Scopes", "Move Sampler Right   ⌥→ / Mover muestra a la derecha   ⌥→", "", 0, .SampleMove(100, 0))
+    add_entry(mut list, "Scopes", "Move Sampler Up   ⌥↑ / Mover muestra hacia arriba   ⌥↑", "", 0, .SampleMove(0, -100))
+    add_entry(mut list, "Scopes", "Move Sampler Down   ⌥↓ / Mover muestra hacia abajo   ⌥↓", "", 0, .SampleMove(0, 100))
+    add_entry(mut list, "Compare", "Compare with Reference / Comparar con la referencia", "c", 0, .Compare)
+    add_entry(mut list, "Compare", "Grab Checked Monitor / Capturar monitor seleccionado", "k", 0, .GrabChecked)
+    add_entry(mut list, "Compare", "Grab Preview / Capturar Previo", "", 0, .Grab(false))
+    add_entry(mut list, "Compare", "Grab Program / Capturar Programa", "", 0, .Grab(true))
+    add_entry(mut list, "Compare", "Forget Reference / Olvidar referencia", "", 0, .DropReference)
+    add_entry(mut list, "Compare", "Move Split Left / Mover división a la izquierda", ",", 0, .SplitMove(-200))
+    add_entry(mut list, "Compare", "Move Split Right / Mover división a la derecha", ".", 0, .SplitMove(200))
+    add_entry(mut list, "Compare", "No Picture Check / Sin comprobación de imagen", "", 0, .Check(0))
+    add_entry(mut list, "Compare", "Monochrome / Monocromo", "", 0, .Check(1))
+    add_entry(mut list, "Compare", "Exposure Colors / Colores de exposición", "", 0, .Check(2))
+    add_entry(mut list, "Compare", "Clipping / Recorte de niveles", "", 0, .Check(3))
+    add_entry(mut list, "Compare", "Next Picture Check / Siguiente comprobación de imagen", "m", 0, .CheckNext)
+    add_entry(mut list, "Compare", "On Preview / En Previo", "", 0, .CheckBus(false))
+    add_entry(mut list, "Compare", "On Program / En Programa", "", 0, .CheckBus(true))
+    add_entry(mut list, "Devices", "Show or Hide Paired Devices / Mostrar u ocultar dispositivos vinculados", "d", cmd, .Devices)
+    for i in 0..5 {
+        let role = if spanish { switcher_caption(ROLE_NAMES[i]) } else { ROLE_NAMES[i].clone() }
+        add_entry(mut list, "Devices", "New ${role} Code / Nuevo código de ${role}", "", 0, .Pair(i))
+    }
+    add_entry(mut list, "Devices", "Show or Hide Code / Ver u ocultar código", "", 0, .Reveal)
+    add_entry(mut list, "Devices", "Copy Pairing Link / Copiar enlace de vinculación", "", 0, .CopyLink)
+    add_entry(mut list, "Devices", "Cancel Code / Anular código", "", 0, .CancelPair)
+    add_entry(mut list, "Window", "Minimize / Minimizar", "m", cmd, .Minimize)
+    add_entry(mut list, "Window", "Enter or Leave Full Screen / Entrar o salir de pantalla completa", "f", cmd | 0x40000, .FullScreen)
+    add_entry(mut list, "Window", "Refresh / Actualizar", "r", 0, .Refresh)
     for station in STATIONS {
         add_entry(mut list, "Workspace", station_name(station), "", 0, .Workspace(station))
     }
-    add_entry(mut list, "Workspace", "Arrange Tools", "", 0, .Arrange)
-    add_entry(mut list, "Workspace", "Save View", "", 0, .StoreView)
-    add_entry(mut list, "Workspace", "Recall View", "", 0, .RecallView)
-    add_entry(mut list, "Workspace", "Restore Default View", "", 0, .DefaultView)
-    add_entry(mut list, "Workspace", "VJ: Tap Tempo", "", 0, .TapTempo)
-    add_entry(mut list, "Workspace", "VJ: Set One-Beat Transition", "", 0, .UseBeat)
+    add_entry(mut list, "Workspace", "Arrange Tools / Ordenar herramientas", "", 0, .Arrange)
+    add_entry(mut list, "Workspace", "Save View / Guardar vista", "", 0, .StoreView)
+    add_entry(mut list, "Workspace", "Recall View / Recuperar vista", "", 0, .RecallView)
+    add_entry(mut list, "Workspace", "Restore Default View / Restaurar vista inicial", "", 0, .DefaultView)
+    add_entry(mut list, "Workspace", "VJ: Tap Tempo / VJ: Marcar tempo", "", 0, .TapTempo)
+    add_entry(mut list, "Workspace", "VJ: Set One-Beat Transition / VJ: Transición de un pulso", "", 0, .UseBeat)
+    for i in 0..list.len() {
+        if spanish { list[i].menu = switcher_caption(list[i].menu) }
+        list[i].title = switcher_text(list[i].title, spanish)
+    }
     list
 }
 
@@ -93,7 +112,12 @@ priv fn add_entry(mut list: Vec<Entry>, menu: str, title: str, key: str, flags: 
     list.push(Entry { menu: menu.clone(), title: title.clone(), key: key.clone(), flags, action })
 }
 
-priv struct Menu { priv bar: Obj, priv chosen: Obj, priv entries: Vec<Entry>, priv items: Vec<Obj>, priv ticks: Vec<bool> }
+priv struct Menu {
+    priv bar: Obj, priv chosen: Obj, priv entries: Vec<Entry>, priv items: Vec<Obj>, priv ticks: Vec<bool>
+    priv selected: Option<Favorite> = .None
+    priv online: bool = false
+    priv slots: Vec<freemix.protocol.StingerStatus> = []
+}
 
 priv fn selector(name: str) -> Obj needs { AppKit } {
     let bytes = std.bytes.of_str(name)
@@ -103,8 +127,8 @@ priv fn selector(name: str) -> Obj needs { AppKit } {
 
 // Items send addObject: to a mutable array, so a choice becomes data that the
 // event loop reads. No Objective-C class or callback is needed.
-priv fn build_menu() -> Menu needs { AppKit } {
-    let list = entries()
+priv fn build_menu(spanish: bool = false) -> Menu needs { AppKit } {
+    let list = entries(spanish)
     let chosen = AppKit.array(AppKit.array_class())
     let add = selector("addObject:")
     let bar = AppKit.autorelease(AppKit.menu(AppKit.alloc(AppKit.menu_class()), ns("")))
@@ -124,7 +148,7 @@ priv fn build_menu() -> Menu needs { AppKit } {
         AppKit.key_mask(item, entry.flags)
         AppKit.set_tag(item, i.to_i64())
         AppKit.target(item, chosen)
-        let hint = action_hint(entry.action)
+        let hint = switcher_text(action_hint(entry.action), spanish)
         if hint.len > 0 { AppKit.tip(item, .Some(ns(hint))) }
         AppKit.add_item(current, item)
         // The menu keeps the item alive.
@@ -135,13 +159,70 @@ priv fn build_menu() -> Menu needs { AppKit } {
     Menu { bar, chosen, entries: move list, items: move items, ticks: move ticks }
 }
 
+priv fn menu_needs_update(menu: Menu, desk: Desk, ticked: bool) -> bool {
+    if !ticked || menu.selected != .Some(current_favorite(desk)) || menu.online != desk.online { return true }
+    if desk.online && desk.status is .Some(status) { return menu.slots != status.stingers }
+    false
+}
+
+priv fn transition_menu_title(desk: Desk, action: Action) -> Option<str> {
+    match action {
+        .Favorite(.Menu { slot, store: false }) => {
+            let saved = desk.work.favorites[slot]
+            let number = slot + 1
+            let name = favorite_name(saved, desk.spanish)
+            let label = switcher_text("Select Favorite ${number} · ${name} / Elegir favorito ${number} · ${name}", desk.spanish)
+            if STYLES[saved.style] is .Stinger(key) { return .Some("${label} · ${slot_state(desk, key)}") }
+            .Some(label)
+        },
+        .TransitionStyle(style) => {
+            if STYLES[style] is .Stinger(key) {
+                let select = switcher_text("Select / Elegir", desk.spanish)
+                return .Some("${select} ${style_label(style)} · ${slot_state(desk, key)}")
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn live_menu_title(desk: Desk, action: Action) -> Option<str> {
+    let look = desk.look
+    let es = desk.spanish
+    match action {
+        .Inspect => .Some(switcher_text(if look.inspect == .Off { "Inspect Inputs in Color / Inspeccionar entradas en Color" } else { "Return to Preview / Volver al previo" }, es)),
+        .Select(slot) => .Some(switcher_text(if look.inspect == .Off { "Preview Input ${slot + 1} / Entrada ${slot + 1} al previo" } else { "Inspect Input ${slot + 1} / Inspeccionar entrada ${slot + 1}" }, es)),
+        .ScopeBus(false) | .SampleBus(false) | .Grab(false) | .CheckBus(false) | .GuideBus(false) => {
+            let bus = monitor_name(look, false, false, es)
+            let label = match action {
+                .ScopeBus(_) => "Measure ${bus} / Medir ${bus}",
+                .SampleBus(_) => "Sample ${bus} / Muestrear ${bus}",
+                .Grab(_) => "Grab ${bus} / Capturar ${bus}",
+                _ => "On ${bus} / En ${bus}",
+            }
+            .Some(switcher_text(label, es))
+        },
+        _ => transition_menu_title(desk, action),
+    }
+}
+
 // Check marks follow the state however it was changed.
-priv fn tick_menu(mut menu: Menu, look: Look, work: Workspaces) needs { AppKit } {
+priv fn tick_menu(mut menu: Menu, desk: Desk) needs { AppKit } {
+    menu.online = desk.online
+    menu.selected = .Some(current_favorite(desk))
+    if desk.status is .Some(status) { menu.slots = status.stingers.clone() }
     for i in 0..menu.entries.len() {
-        let on = match menu.entries[i].action {
-            .Workspace(station) => station == work.active
-            .Arrange => work.arranging
-            other => checked(look, other)
+        let action = menu.entries[i].action
+        if live_menu_title(desk, action) is .Some(title) && menu.entries[i].title != title {
+            AppKit.title(menu.items[i], ns(title))
+            menu.entries[i].title = title.clone()
+        }
+        let on = match action {
+            .Workspace(station) => station == desk.work.active
+            .Arrange => desk.work.arranging
+            .TransitionStyle(style) => desk.style == style
+            .Favorite(.Menu { slot, store: false }) => menu.selected == .Some(desk.work.favorites[slot])
+            other => checked(desk.look, other)
         }
         if on == menu.ticks[i] { continue }
         menu.ticks[i] = on

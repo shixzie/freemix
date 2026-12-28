@@ -128,6 +128,55 @@ priv fn blend_premultiplied(mut dst: [u8], src: [u8], alpha: u8) {
     }
 }
 
+/// Both sources are premultiplied. Flattening over black only changes coverage.
+@budget(max_heap_allocs: 0)
+priv fn opaque_transition(mut data: [u8]) {
+    let alpha = std.simd.u8x16.from_array([0u8,0,0,255, 0,0,0,255, 0,0,0,255, 0,0,0,255])
+    let i: u64 = 0
+    while i + 16 <= data.len() {
+        let pixels = std.simd.u8x16.load(data, i) | alpha
+        pixels.store(mut data, i)
+        i += 16
+    }
+    while i + 4 <= data.len() {
+        data[i + 3] = 255
+        i += 4
+    }
+}
+
+/// Both backends read the same pair of premultiplied bus pictures, whether
+/// borrowed from the provider or drawn for the two sides of the move.
+priv enum TransitionDraw {
+    Flat(freemix.compositor.TransitionPlan)
+    Projected(freemix.video.GeometricPlan)
+}
+
+priv fn transition_draw(c: Canvas, kind: freemix.switcher.TransitionKind, num: u32, den: u32)
+    -> TransitionDraw fails { VideoError } {
+    if geometric(kind) is .Some(shape) {
+        let .Some(plan) = freemix.video.GeometricPlan.new(shape, c.width.to_u32(), num, den) else { fail VideoError.InvalidTime }
+        return .Projected(move plan)
+    }
+    let effect = transition(kind)?
+    let plan = try { freemix.compositor.TransitionPlan.compile(effect, num.to_u64(), den.to_u64())? }
+        catch { e => fail VideoError.Transition(e) }
+    .Flat(plan)
+}
+
+priv fn draw_transition(c: Canvas, work: TransitionDraw, left: freemix.types.RawVideo, right: freemix.types.RawVideo)
+    -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    match work {
+        .Flat(plan) => try { Raster.transition(plan, left, right)? } catch { e => fail VideoError.Transition(e) }
+        .Projected(plan) => {
+            let data = geometric_picture(c, plan, left.data, right.data)?
+            // Only a cube can expose black. A fly always covers an opaque
+            // backdrop and a cross zoom samples inside both pictures.
+            if plan.projection() == .Cube { opaque_transition(mut data) }
+            freemix.types.RawVideo { data: move data, ..left }
+        }
+    }
+}
+
 priv fn switched(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState, depth: u64,
@@ -160,24 +209,14 @@ priv fn switched(
         return move base
     }
     if num == 0 { return bus_source(mut cache, c, show, project, sources, from, depth + 1)? }
-    if geometric(kind) is .Some(shape) {
-        let left = bus_source(mut cache, c, show, project, sources, from, depth + 1)?
-        let right = bus_source(mut cache, c, show, project, sources, to, depth + 1)?
-        left.data = geometric_rows(c, shape, std.mem.take(mut left.data), move right.data, num, den)?
-        // Premultiplied over black: only coverage changes.
-        let i: u64 = 3
-        while i < left.data.len() {
-            left.data[i] = 255
-            i += 4
-        }
-        return move left
+    let work = transition_draw(c, kind, num, den)?
+    if kind == .Fade && !cache.visuals.is_empty() && fade_slot(cache, c, mix.number, from, to) is .Some(slot) {
+        return visual_fade(mut cache, c, show, project, sources, from, to, depth, slot, work, num, den)?
     }
-    let effect = transition(kind)?
-    let plan = try { freemix.compositor.TransitionPlan.compile(effect, num.to_u64(), den.to_u64())? } catch { e => fail VideoError.Transition(e) }
-    if borrowed_transition(mut cache, c, show, sources, from, to, plan, depth + 1)? is .Some(done) { return move done }
+    if borrowed_transition(mut cache, c, show, sources, from, to, work, depth + 1)? is .Some(done) { return move done }
     let left = bus_source(mut cache, c, show, project, sources, from, depth + 1)?
     let right = bus_source(mut cache, c, show, project, sources, to, depth + 1)?
-    try { Raster.transition(plan, left, right)? } catch { e => fail VideoError.Transition(e) }
+    draw_transition(c, work, left, right)?
 }
 
 priv fn overlay_motion(

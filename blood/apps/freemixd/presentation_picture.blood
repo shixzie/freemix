@@ -41,7 +41,8 @@ priv fn page_thumbnail(images: TimedImages, input: freemix.types.InputId, page: 
 priv fn answer_page_desk(mut live: MediaState, core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
     request: freemix.protocol.PagedPageRequest) -> Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
     let input = freemix.types.InputId { value: request.input.value }
-    if request.thumbnail && request.slide.is_none() && freemix.control.allows_media_transport(caller) && page_reel(live.images, input) is .Some(k) {
+    if request.thumbnail && request.slide.is_none() && freemix.control.allows_media_transport(caller) &&
+        owned_page_reel(live.images, freemix.engine.authority_show_view(core.engine), input) is .Some(k) {
         let page = request.page.to_u64()
         if request.picture.is_some() { live.images.inputs[k].reel.want_large(page) }
         let small = match request.picture { .Some(part) => part == 0 && live.images.inputs[k].reel.large(page, 0, 0).is_none(), .None => true }

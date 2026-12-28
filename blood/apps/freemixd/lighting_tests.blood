@@ -1,0 +1,146 @@
+namespace freemixd_main
+
+priv fn lighting_fixture() -> LightingFile {
+    let row = LightingControl { channel: freemix.network.LightingChannel { coarse: .Some(1) }, target: "blackout" }
+    let pixel = freemix.video.LightingPixel { rect: freemix.video.CropRect.new(0, 0, 1, 1), slot: 2, order: .Grb }
+    LightingFile { version: 1, picture: .Some("program"), ports: [LightingGrant {
+        protocol: .ArtNet, bind: "127.0.0.1:6454", peer: "127.0.0.1:6455",
+        receive: [LightingInput { universe: 1, controls: [row] }],
+        send: [LightingOutput { universe: 2, slots: 4, pixels: [pixel] }],
+    }] }
+}
+
+test "lighting: off by default, one local grant outside projects and only with native media" {
+    let args = opt_strings(["serve", "show.freemix", "--port", "8123"])
+    assert opt_serve(args)?.lighting_file.is_none()
+    args.push("--lighting")
+    args.push("/desk.json")
+    assert opt_error(args).contains("--native-media")
+    args.push("--native-media")
+    assert opt_serve(args)?.lighting_file == .Some("/desk.json")
+    args.push("--lighting=/other.json")
+    assert opt_error(args).contains("--lighting")
+    assert (try checked_lighting_file(.Some("/show.freemix/desk.json"), true)).is_err()
+    assert daemon_help_text().contains("--lighting")
+}
+
+test "lighting: refuse wrong interfaces, loopback crossings, overlaps, unknown routes and excess slots" {
+    let p = rend_project()?
+    let f = lighting_fixture()
+    let plan = lighting_plan(f, p, [], .None)?
+    assert plan.route == .Some(.Bus(.Program)) && plan.interval_ms == 40
+    assert (try lighting_plan(f, p, [6454], .None)).is_err()
+    assert (try lighting_plan(f, p, [6455], .None)).is_err()
+    for address in ["0.0.0.0:6455", "239.255.0.1:6455", "127.0.0.1:6454", "192.0.2.1:6455", "127.0.0.255:6455"] {
+        let bad = f.clone()
+        bad.ports[0].peer = address.clone()
+        assert (try lighting_plan(bad, p, [], .None)).is_err()
+    }
+    assert lighting_route("input:1", p).is_some() && lighting_route("output:1", p).is_some()
+    for source in ["input:0", "input:01", "input:999999", "mix:0", "output:999999", "scene:-1", "ddp"] {
+        assert lighting_route(source, p).is_none()
+    }
+    for slots in [0u64, 2, 3, 513, 514] {
+        let bad = f.clone()
+        bad.ports[0].send[0].slots = slots
+        assert (try lighting_plan(bad, p, [], .None)).is_err()
+    }
+    f.rate = 41
+    assert (try lighting_plan(f, p, [], .None)).is_err()
+    f.rate = 40
+    f.ports[0].send[0].universe = 1
+    assert (try lighting_plan(f, p, [], .None)).is_err()
+    f.ports[0].send[0].universe = 2
+    f.ports[0].protocol = .Sacn
+    assert (try lighting_plan(f, p, [], .None)).is_err()
+    f.ports[0].cid = Vec.filled(16, 42u8)
+    assert lighting_plan(f, p, [], .None)?.interval_ms == 25
+}
+
+test "lighting: the gate requires a live low signal from the granted peer, never from malformed or reflected packets" {
+    let plan = lighting_plan(lighting_fixture(), rend_project()?, [], .None)?
+    let peer = plan.ports[0].peer
+    let levels = freemix.network.DmxLevels { universe: 1, slots: [0, 0] }
+    let packet = freemix.network.ArtDmx { sequence: 1, physical: 0, levels }
+    let bytes = packet.encode()?
+    provide { std.sys.Stdio.Capture, LightingQueue.Off } {
+        assert lighting_controls(mut plan.ports, 0)
+        assert !lighting_datagram(mut plan.ports[0], std.sys.SocketAddr.localhost(6454), bytes, 1)
+        assert !lighting_datagram(mut plan.ports[0], peer, [], 1)
+        assert lighting_controls(mut plan.ports, 2)
+        assert lighting_datagram(mut plan.ports[0], peer, bytes, 3)
+        assert !lighting_controls(mut plan.ports, 4)
+        assert !lighting_datagram(mut plan.ports[0], peer, bytes, 5)
+        assert lighting_controls(mut plan.ports, 3 + freemix.network.DMX_SOURCE_LOSS_MS)
+    }
+}
+
+test "lighting: actions use the normal Audio and Operator orders, shortcuts on the rising edge only" {
+    let .Some(gain) = lighting_target("gain.master") else { assert false; return }
+    let .Some(mute) = lighting_target("mute.master") else { assert false; return }
+    let .Some(button) = lighting_target("shortcut.1") else { assert false; return }
+    assert lighting_target("gain.strip.1").is_some() && lighting_target("shortcut.0").is_none()
+    assert lighting_order(button, 1, 127, 128, 255) is .Some(o) && o.operator && o.command == .Shortcut { shortcut: 1 }
+    assert lighting_order(button, 1, 128, 255, 255).is_none() && lighting_order(button, 1, 255, 0, 255).is_none()
+    assert lighting_order(mute, 1, 255, 0, 255) is .Some(o) && !o.operator && o.command == .Mute { target: .Master, muted: false }
+    assert lighting_order(gain, 1, 0, 32_768, 65_535) is .Some(o) && !o.operator && o.command == .Gain { target: .Master, gain_millidb: -30_000 }
+    assert lighting_order(.Blackout, 1, 0, 255, 255).is_none()
+}
+
+test "lighting: stale gestures expire without retry and only the newest image leaves the mailbox" {
+    let .Some(order) = lighting_order(.Shortcut(1), 1, 0, 255, 255) else { assert false; return }
+    provide { LightingQueue.Live } {
+        LightingQueue.offer([order], 0)
+        assert LightingQueue.exchange(1, 10, .Some(LightingImage { at_ms: 1, picture: .None })).is_none()
+        LightingQueue.offer([order], 2)
+        assert LightingQueue.exchange(3, 11, .Some(LightingImage { at_ms: 3, picture: .None })).is_none()
+        assert LightingQueue.take() is .Some(image) && image.at_ms == 3
+        assert LightingQueue.take().is_none()
+        LightingQueue.offer([order], 4)
+        assert LightingQueue.exchange(200, 11, .None).is_none()
+        LightingQueue.offer([order], 201)
+        LightingQueue.offer([order], 202)
+        assert LightingQueue.exchange(203, 11, .None) is .Some(item) && item.at_ms == 201 && item.revision == 11
+        assert LightingQueue.exchange(204, 11, .None).is_none()
+        LightingQueue.close()
+        LightingQueue.offer([order], 205)
+        assert LightingQueue.closed() && LightingQueue.exchange(206, 11, .None).is_none()
+    }
+}
+
+test "lighting: simultaneous changes only follow this desk's acknowledged revision" {
+    let .Some(first) = lighting_order(.Mute(.Master), 1, 0, 255, 255) else { assert false; return }
+    let .Some(second) = lighting_order(.Shortcut(1), 1, 0, 255, 255) else { assert false; return }
+    provide { LightingQueue.Live } {
+        assert LightingQueue.exchange(0, 1, .None).is_none()
+        LightingQueue.offer([first, second], 1)
+        assert LightingQueue.exchange(2, 1, .None) is .Some(item) && item.order == first
+        LightingQueue.answer(1, .Some(2))
+        assert LightingQueue.exchange(3, 2, .None) is .Some(item) && item.order == second && item.serial == 2
+        LightingQueue.answer(2, .Some(3))
+        LightingQueue.offer([first, second], 4)
+        assert LightingQueue.exchange(5, 3, .None).is_some()
+        LightingQueue.answer(3, .None)
+        assert LightingQueue.exchange(6, 3, .None).is_none()
+        LightingQueue.offer([first, second], 7)
+        assert LightingQueue.exchange(8, 3, .None).is_some()
+        LightingQueue.answer(3, .Some(4))
+        assert LightingQueue.exchange(9, 5, .None).is_none()
+    }
+}
+
+test "lighting: pixel grants produce only the selected slots and missing pictures clear the previous levels" {
+    let plan = lighting_plan(lighting_fixture(), rend_project()?, [], .None)?
+    let frame = owned_omt_picture(1, 1, 0)
+    frame.data = [51, 102, 153, 255]
+    assert lighting_sample(mut plan, LightingImage { at_ms: 10, picture: .Some(move frame) }) == 510
+    let packet = lighting_bytes(plan.ports[0], 0, false)?
+    assert freemix.network.ArtDmx.parse(packet)?.levels == freemix.network.DmxLevels { universe: 2, slots: [0, 102, 51, 153] }
+    plan.ports[0].lost = true
+    let black = lighting_bytes(plan.ports[0], 0, false)?
+    assert freemix.network.ArtDmx.parse(black)?.levels.slots == Vec.filled(4, 0u8)
+    plan.ports[0].lost = false
+    assert lighting_bytes(plan.ports[0], 0, true)? == black
+    assert lighting_sample(mut plan, LightingImage { at_ms: 11, picture: .None }) == 0
+    assert lighting_bytes(plan.ports[0], 0, false)? == black
+}

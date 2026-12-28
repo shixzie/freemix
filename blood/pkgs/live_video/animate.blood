@@ -114,7 +114,7 @@ priv fn anchor_shift(
 /// anchor, the anchor back at the centre. `None` when nothing is visible.
 priv fn posed_layer(
     c: Canvas, scene: freemix.model.Scene, source: freemix.model.Layer,
-    at: Option<freemix.animation.ClipPosition>, delta: i64 = 0,
+    at: Option<freemix.animation.ClipPosition>, delta: LayerOffsets, adjustments: [LayerAdjustment],
 ) -> Option<freemix.model.Layer> fails { VideoError } {
     let layer = source.clone()
     let g = layer.geometry
@@ -137,15 +137,21 @@ priv fn posed_layer(
         let tilt = track_value(scene, id, "tilt", now)? ?? turn
         turn = (track_value(scene, id, "rotation", now)? ?? static_quarter) - static_quarter + tilt
         layer.opacity = clamped(track_value(scene, id, "opacity", now)? ?? layer.opacity.to_i64(), 0, 255).to_u8()
-        if layer.key is .Some(.Chroma(chroma)) && track_color(scene, id, now)? is .Some(color) {
-            layer.key = .Some(.Chroma(freemix.model.ChromaLayerKey { red: color.r, green: color.g, blue: color.b, ..chroma }))
-        }
-        if !pose_crop(c, scene, mut layer, now)? { return .None }
+    }
+    if at.is_some() || !adjustments.is_empty() {
+        if !pose_material(c, scene, mut layer, at, adjustments)? { return .None }
+        g.anchor = layer.geometry.anchor
     }
     // Compose all contributions against the animated base before culling.
-    if delta != 0 {
-        let total = layer.opacity.to_i64() * 1_000_000 + delta * 255
-        layer.opacity = ((clamped(total, 0, 255_000_000) + 500_000) / 1_000_000).to_u8()
+    if delta != (LayerOffsets {}) {
+        let (w, h) = freemix.types.scene_design_size(scene.reference, c.design.width.to_u32(), c.design.height.to_u32())
+        x += shifted(delta.x, w.to_i64())
+        y += shifted(delta.y, h.to_i64())
+        width = clamped(width + shifted(delta.width, w.to_i64()), 0, 16_384)
+        height = clamped(height + shifted(delta.height, h.to_i64()), 0, 16_384)
+        scale = clamped(scale + shifted(delta.scale, 10_000), 0, 100_000)
+        turn += shifted(delta.rotation, 360_000) + shifted(delta.tilt, 45_000)
+        layer.opacity = clamped(layer.opacity.to_i64() + shifted(delta.opacity, 255), 0, 255).to_u8()
     }
     let sw = freemix.animation.round_half_up(width * scale, 10_000)
     let sh = freemix.animation.round_half_up(height * scale, 10_000)
@@ -174,35 +180,61 @@ priv fn posed_layer(
     .Some(layer)
 }
 
-priv fn pose_crop(c: Canvas, scene: freemix.model.Scene, mut layer: freemix.model.Layer,
-    now: freemix.animation.ClipPosition) -> bool fails { VideoError } {
-    let id = layer.id
-    let cx = track_value(scene, id, "crop_x", now)?
-    let cy = track_value(scene, id, "crop_y", now)?
-    let cw = track_value(scene, id, "crop_width", now)?
-    let ch = track_value(scene, id, "crop_height", now)?
-    if cx is .Some(_) || cy is .Some(_) || cw is .Some(_) || ch is .Some(_) {
-        let dw = c.design.width.to_i64()
-        let dh = c.design.height.to_i64()
-        let r = layer.crop ?? freemix.model.CropRect { x: 0, y: 0, width: dw.to_u32(), height: dh.to_u32() }
-        let left = clamped(cx ?? r.x.to_i64(), 0, dw)
-        let top = clamped(cy ?? r.y.to_i64(), 0, dh)
-        let w = clamped(cw ?? r.width.to_i64(), 0, dw - left)
-        let h = clamped(ch ?? r.height.to_i64(), 0, dh - top)
-        if w == 0 || h == 0 { return false }
-        layer.crop = .Some(freemix.model.CropRect { x: left.to_u32(), y: top.to_u32(), width: w.to_u32(), height: h.to_u32() })
-        // Masks are relative to the crop; keep the part still inside it.
-        if layer.mask is .Some(set) {
-            let m = set
-            if m.x.to_i64() >= w || m.y.to_i64() >= h {
-                if !m.invert { return false }
-                layer.mask = .None
-            } else {
-                m.width = std.num.min(m.width.to_i64(), w - m.x.to_i64()).to_u32()
-                m.height = std.num.min(m.height.to_i64(), h - m.y.to_i64()).to_u32()
-                layer.mask = .Some(m)
-            }
-        }
+/// Grade preview and Program see the same material. A preview can inspect
+/// a hidden layer independently of its position, enable state or opacity.
+priv fn pose_material(c: Canvas, scene: freemix.model.Scene, mut layer: freemix.model.Layer,
+    at: Option<freemix.animation.ClipPosition>, changes: [LayerAdjustment]) -> bool fails { VideoError } {
+    if at is .Some(now) && layer.key is .Some(.Chroma(chroma)) && track_color(scene, layer.id, now)? is .Some(color) {
+        layer.key = .Some(.Chroma(freemix.model.ChromaLayerKey { red: color.r, green: color.g, blue: color.b, ..chroma }))
     }
+    let crop = !changes.is_empty() && pose_controls(mut layer, changes)
+    if at.is_some() || crop { return pose_crop(c, scene, mut layer, at, changes)? }
+    true
+}
+
+/// Apply movement to the animated source range before clipping it. The mask
+/// moves relative to the resulting crop, including over a cropped alias.
+priv fn pose_crop(c: Canvas, scene: freemix.model.Scene, mut layer: freemix.model.Layer,
+    at: Option<freemix.animation.ClipPosition>, changes: [LayerAdjustment]) -> bool fails { VideoError } {
+    let id = layer.id
+    let cx: Option<i64> = .None
+    let cy: Option<i64> = .None
+    let cw: Option<i64> = .None
+    let ch: Option<i64> = .None
+    if at is .Some(now) {
+        cx = track_value(scene, id, "crop_x", now)?
+        cy = track_value(scene, id, "crop_y", now)?
+        cw = track_value(scene, id, "crop_width", now)?
+        ch = track_value(scene, id, "crop_height", now)?
+    }
+    let moving = changes.any { a => a.field is .CropX | .CropY | .CropWidth | .CropHeight }
+    let dw = c.design.width.to_i64()
+    let dh = c.design.height.to_i64()
+    let r = layer.crop ?? freemix.model.CropRect { width: dw.to_u32(), height: dh.to_u32() }
+    if moving || cx.is_some() || cy.is_some() || cw.is_some() || ch.is_some() {
+        let left = varied(cx ?? r.x.to_i64(), adjustment(changes, .CropX), 0, dw)
+        let top = varied(cy ?? r.y.to_i64(), adjustment(changes, .CropY), 0, dh)
+        let w = clamped((cw ?? r.width.to_i64()) + shifted(adjustment(changes, .CropWidth), dw), 0, dw - left)
+        let h = clamped((ch ?? r.height.to_i64()) + shifted(adjustment(changes, .CropHeight), dh), 0, dh - top)
+        if w == 0 || h == 0 { return false }
+        r = freemix.model.CropRect { x: left.to_u32(), y: top.to_u32(), width: w.to_u32(), height: h.to_u32() }
+        layer.crop = .Some(r)
+    } else if !(changes.any { a => a.field is .MaskX | .MaskY | .MaskWidth | .MaskHeight }) {
+        return true
+    }
+    pose_mask(mut layer, r.width.to_i64(), r.height.to_i64(), changes)
+}
+
+priv fn pose_mask(mut layer: freemix.model.Layer, width: i64, height: i64, changes: [LayerAdjustment]) -> bool {
+    let .Some(base) = layer.mask else { return true }
+    let x = varied(base.x.to_i64(), adjustment(changes, .MaskX), 0, width)
+    let y = varied(base.y.to_i64(), adjustment(changes, .MaskY), 0, height)
+    let w = std.num.min(width - x, varied(base.width.to_i64(), adjustment(changes, .MaskWidth), 0, width))
+    let h = std.num.min(height - y, varied(base.height.to_i64(), adjustment(changes, .MaskHeight), 0, height))
+    if w == 0 || h == 0 {
+        layer.mask = .None
+        return base.invert
+    }
+    layer.mask = .Some(freemix.model.RectMask { x: x.to_u32(), y: y.to_u32(), width: w.to_u32(), height: h.to_u32(), invert: base.invert })
     true
 }

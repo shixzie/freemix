@@ -156,8 +156,10 @@ requested profile must never be changed in silence to fit a session limit.
 
 A software codec shall take over at loads it can carry. Capacity shown to the
 operator shall come from measurements, not from a fixed number for each vendor.
-Today there is no reader for GPU counters and no inventory of hardware encoder
-sessions.
+On Linux the daemon reads the busiest DRM card exposing
+`gpu_busy_percent`. The sink's inventory counts its own hardware encoder
+jobs, including children that are draining. Device-wide session limits and
+other programs' encoders remain unknown.
 
 ## 8. Device loss and fallback
 

@@ -3,8 +3,26 @@ set -eu
 : "${FM_BIN:?}" "${FM_WORK:?}"
 umask 077
 export FM_WEB_SERVER="${FM_WEB_SERVER:-probe}" FM_WEB_BROWSER="${FM_WEB_BROWSER:-chromium}"
-trap 'pkill -KILL -f "$FM_BIN/freemix(d|-web-probe)" 2>/dev/null || true; pkill -KILL -f "$FM_WORK/.*\.profile" 2>/dev/null || true' EXIT
+# A runner and several shows may use the same binaries. Only this story
+# owns processes launched with its state or browser profile directory.
+story_dir=
+web_cleanup() {
+    [ -n "$story_dir" ] || return 0
+    path=$(python3 -c 'import re,sys; print(re.escape(sys.argv[1]))' "$story_dir/") || return 0
+    pkill -KILL -f -- "(--(web-)?state-dir |--user-data-dir=|--profile |--log-target=file:)$path" 2>/dev/null || true
+    story_dir=
+}
+trap web_cleanup EXIT
 trap 'exit 1' INT TERM
+
+# The story owns its daemon, browser profiles and optional sound server.
+# Stop only those processes, even when the Python driver stops responding.
+web_story() {
+    story_dir=$FM_WORK
+    timeout -k 5 "$@" && story_code=0 || story_code=$?
+    web_cleanup
+    return "$story_code"
+}
 
 # web_install PROGRAM PACKAGE...: only what the machine lacks.
 web_install() {
@@ -33,7 +51,9 @@ web_runs() {
             dir="$FM_WORK/$story-$FM_WEB_SERVER-$FM_WEB_BROWSER-$n"
             mkdir -p "$dir"
             # The first run shows every check, the others only their verdict and what failed.
-            if FM_WORK="$dir" timeout 400 ${FM_WEB_WRAP:-} python3 -B "tools/e2e/$story.py" >"$dir.out" 2>&1; then
+            story_dir=$dir
+            if FM_WORK="$dir" timeout -k 5 400 ${FM_WEB_WRAP:-} python3 -B "tools/e2e/$story.py" >"$dir.out" 2>&1; then
+                web_cleanup
                 if [ "$n" -eq 1 ]; then cat "$dir.out"; else grep '^PASS\|NOTE' "$dir.out"; fi
             else
                 cat "$dir.out"

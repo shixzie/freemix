@@ -1,0 +1,192 @@
+namespace freemix_adapter_syphon
+
+// A grant owns exactly one process, one client or server, and at most
+// one upload texture. A lost identity ends the session. The daemon owns
+// the common retry schedule, status deadline and process watchdog.
+priv struct Link {
+    peer: Obj
+    uuid: str
+    upload: Option<(Obj, Obj)> = .None
+}
+
+priv fn open_link(d: Directory, device: Obj, name: Obj, capture: bool, c: freemix.io.BridgeConfig)
+    -> Link needs { SyphonSys, std.sys.Clock } fails { freemix.adapter.AdapterEnd } {
+    if !(std.os.target() is .MacOs) { fail .Refused(.Driver) }
+    discover(d)
+    let found = single_server(d, name)?
+    if capture {
+        let .Some(desc) = found else { fail .Refused(.Missing) }
+        let uuid = server_uuid(d, desc)?
+        let .Some(peer) = SyphonSys.subscribe(SyphonSys.alloc(d.client_class), desc, device, .None, .None)
+            else { fail .Refused(.Missing) }
+        if !SyphonSys.valid(peer) {
+            SyphonSys.stop(peer)
+            SyphonSys.release(peer)
+            fail .Refused(.Missing)
+        }
+        return Link { peer, uuid }
+    }
+    if found.is_some() { fail .Refused(.Busy) }
+    let .Some(queue) = SyphonSys.queue(device) else { fail .Refused(.Device) }
+    errdefer SyphonSys.release(queue)
+    let texture = new_texture(device, c.mode.width, c.mode.height)?
+    errdefer SyphonSys.release(texture)
+    let .Some(server) = SyphonSys.start(SyphonSys.alloc(d.server_class), name, device, .None) else { fail .Refused(.Device) }
+    errdefer SyphonSys.release(server)
+    errdefer SyphonSys.stop(server)
+    let .Some(desc) = SyphonSys.identity(server) else { fail .Refused(.Identity) }
+    let uuid = server_uuid(d, desc)?
+    discover(d)
+    known_server(d, name, uuid)?
+    Link { peer: server, uuid, upload: .Some((queue, texture)) }
+}
+
+priv fn close_link(link: Link) needs { SyphonSys } {
+    if !(std.os.target() is .MacOs) { return }
+    SyphonSys.stop(link.peer)
+    SyphonSys.release(link.peer)
+    if link.upload is .Some((queue, tex)) { SyphonSys.release(tex); SyphonSys.release(queue) }
+}
+
+priv fn output_texture(mut core: freemix.adapter.AdapterCore, link: Link, move m: freemix.io.BridgeMedia, opaque: bool)
+    needs { SyphonSys, std.sys.Clock } fails { freemix.adapter.AdapterEnd } {
+    if !(std.os.target() is .MacOs) { fail .Refused(.Driver) }
+    let .Some((queue, tex)) = link.upload else { fail .Protocol }
+    let listening = SyphonSys.clients(link.peer)
+    if listening {
+        write_texture(tex, move m.picture, opaque)?
+        publish_texture(link.peer, queue, tex)?
+    }
+    core.status.signal = listening
+    core.finished(m.frame, listening)
+}
+
+/// Never download a frame that would have to wait in another queue.
+/// A late poll selects the latest frame and skips missed deadlines.
+priv struct SampleClock {
+    due: u64
+    seen: u64
+    frame: u64 = 0
+}
+
+priv fn next_sample(mut s: SampleClock, now: u64, period: u64) -> u64 {
+    let skipped = now.saturating_sub(s.due) / period
+    let frame = s.frame + skipped
+    s.frame = frame + 1
+    s.due += (skipped + 1) * period
+    s.seen = now
+    frame
+}
+
+priv fn input_texture(mut core: freemix.adapter.AdapterCore, link: Link, c: freemix.io.BridgeConfig,
+    mut pace: SampleClock, now: u64) needs { SyphonSys } fails { freemix.adapter.AdapterEnd } {
+    if !(std.os.target() is .MacOs) { fail .Refused(.Driver) }
+    if !SyphonSys.valid(link.peer) { fail .Refused(.Missing) }
+    if now.saturating_sub(pace.seen) >= 3_000_000_000 { fail .Refused(.Signal) }
+    if now < pace.due || !core.peer.outbox.is_empty() || !SyphonSys.fresh(link.peer) { return }
+    let .Some(tex) = SyphonSys.image(link.peer) else { return }
+    defer SyphonSys.release(tex)
+    let picture = read_texture(tex, c.mode.width, c.mode.height, c.alpha == .Opaque)?
+    let frame = next_sample(mut pace, now, c.mode.rate.frame_ns())
+    core.status.signal = true
+    let _ = core.capture(freemix.io.BridgeMedia { frame, picture: move picture }, true)?
+}
+
+priv fn connected(mut core: freemix.adapter.AdapterCore, d: Directory, name: Obj, capture: bool, c: freemix.io.BridgeConfig)
+    needs { SyphonSys, std.sys.Clock, std.os.Libc } fails { freemix.adapter.AdapterEnd } {
+    if !(std.os.target() is .MacOs) { fail .Refused(.Driver) }
+    let .Some(device) = SyphonSys.device() else { fail .Refused(.Driver) }
+    defer SyphonSys.release(device)
+    let link = open_link(d, device, name, capture, c)?
+    defer close_link(link)
+    let start = std.sys.Clock.now()
+    let pace = SampleClock { due: start, seen: start }
+    core.opened(start)?
+    let check_at = start
+    while true {
+        core.flush()?
+        core.wait(if capture { 4 } else { 50 })?
+        let pool = SyphonSys.pool()
+        defer SyphonSys.drain(pool)
+        let now = std.sys.Clock.now()
+        if now >= check_at {
+            poll_directory(d)
+            known_server(d, name, link.uuid)?
+            check_at = now + 100_000_000
+            if !capture && !SyphonSys.clients(link.peer) { core.status.signal = false }
+        }
+        let tasks = core.tasks(now)?
+        while tasks.try_remove(0) is .Some(task) {
+            match move task {
+                .Close => { core.stopped()?; fail .Done },
+                .Show(m) => output_texture(mut core, link, move m, c.alpha == .Opaque)?,
+                _ => fail .Protocol,
+            }
+        }
+        if capture { input_texture(mut core, link, c, mut pace, now)? }
+        core.report(now)?
+    }
+}
+
+priv fn run(mut core: freemix.adapter.AdapterCore) needs { SyphonSys, std.sys.Clock, std.os.Libc }
+    fails { freemix.adapter.AdapterEnd } {
+    if !(std.os.target() is .MacOs) { fail .Refused(.Driver) }
+    let chosen = ""
+    let capture = false
+    while true {
+        core.flush()?
+        core.wait(100)?
+        for task in core.tasks(std.sys.Clock.now())? {
+            match task {
+                .Look { direction, key } => {
+                    let kind = freemix.io.TextureBridge.Syphon
+                    let .Some(name) = kind.name(key) else { fail .Refused(.Identity) }
+                    chosen = move name
+                    capture = direction == .Capture
+                    core.describe(kind.caps(direction, key))?
+                },
+                .Open(c) => {
+                    if chosen.is_empty() { fail .Protocol }
+                    let d = open_directory()?
+                    defer SyphonSys.release(d.mode)
+                    let name = make_text(chosen)?
+                    defer SyphonSys.release(name)
+                    connected(mut core, d, name, capture, c)?
+                    return
+                },
+                .Close => { core.stopped()?; fail .Done },
+                .Show(_) => fail .Protocol,
+            }
+        }
+    }
+}
+
+priv fn execute(list: bool) -> u8 needs { SyphonSys, std.os.Libc, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } {
+    if !(std.os.target() is .MacOs) { return 6 }
+    let pool = SyphonSys.pool()
+    defer SyphonSys.drain(pool)
+    if list {
+        if (try list_servers()) is .Err(e) { std.sys.Stdio.eprintln("adapter: ${e.word()}"); return e.code() }
+        return 0
+    }
+    if !freemix.adapter.adapter_start() { return freemix.adapter.AdapterEnd.Refused(.Device).code() }
+    let core = freemix.adapter.AdapterCore {}
+    let result = try run(mut core)
+    core.leave(if result is .Err(e) { e } else { .Done })
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let program = "freemix-adapter-syphon"
+    if args.len() == 1 && args[0] == "--version" { return freemix.adapter.adapter_version(program) }
+    let list = args.len() == 1 && args[0] == "list"
+    if !list {
+        if args.len() != 2 || args[0] != "freemix-device-bridge" {
+            std.sys.Stdio.eprintln("usage: ${program} list | freemix-device-bridge ${freemix.io.BRIDGE_VERSION}")
+            return 2
+        }
+        if args[1] != "${freemix.io.BRIDGE_VERSION}" { return 7 }
+    }
+    if !(std.os.target() is .MacOs) { std.sys.Stdio.eprintln("adapter: driver"); return 6 }
+    provide { std.os.Libc, std.sys.ProcSys, SyphonSys } { execute(list) }
+}

@@ -183,6 +183,9 @@ priv fn hear_guests(mut live: MediaState, show: freemix.engine.ShowState, projec
 priv fn guest_render(mut live: MediaState, mut mixer: freemix.live_audio.LiveAudio, show: freemix.engine.ShowState,
     project: freemix.model.Project, sources: [freemix.live_audio.SourceBlock]) -> freemix.live_audio.RenderReport
     fails { freemix.live_audio.RenderError } {
+    // This also runs after a topology rebuild. Missing taps drop their
+    // analysis, never audio from the show.
+    if !mixer.select_signals(live.motion.signals()) { let _ = mixer.select_signals([]) }
     let nodes = relay_plans(live.relay, show)
     let .Some(g) = live.guests.take() else {
         let report = render_booth(mut live, mut mixer, show, project, sources, nodes)?

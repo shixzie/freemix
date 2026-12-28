@@ -1,0 +1,12 @@
+namespace freemix.ui
+
+test "source correction: Statistics shows the input, sign and rate on the English and Spanish desks" {
+    let row = freemix.protocol.StatisticsRow { metric: "sound.correction_ppm", subject: "12", unit: "ppm_slower", value: .Some(150) }
+    let slower = station_row_text(row)
+    assert slower.en == "Audio read speed (+ faster), input 12: -150 ppm"
+    assert slower.es == "Velocidad de lectura del audio (+ acelera), entrada 12: -150 ppm"
+    row.unit = "ppm_faster"
+    assert station_row_text(row).es.ends_with("12: +150 ppm")
+    row.value = .Some(0)
+    assert station_row_text(row).en.ends_with("12: 0 ppm")
+}

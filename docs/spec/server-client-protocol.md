@@ -5447,6 +5447,101 @@ implementation).
 Protocol 2.201 is open: it collects the parts that missed 2.200 (Blood
 implementation). Each part adds its sentence here when it lands.
 
+- A virtual input may include `WireInputSource.Virtual.camera` with
+  `WireCameraPlace.At` on creation to save its position in one edit with an
+  expected revision, without moving the camera or writing a hardware preset.
+- `BrowserOrder.Controls { device, enabled }` names a live page by run, input,
+  source generation and nonzero page number. An operator or administrator
+  outside the web interface may disable or restore `Keyboard` or `Mouse` only
+  within an existing interaction grant. `BrowserPageRow` reports
+  `keyboard_disabled` and `mouse_disabled` (both default false). A blocked
+  gesture returns `ControlsDisabled`. The restrictions survive a reload of
+  this input and end with its launch grant.
+- Optional HAP or DXV station rows name the codec, full canvas and rational
+  show rate in `subject`. Rehearse a plain Program or Preview scene with
+  distinct full-size readers and translucent upper layers. `texture.layers`
+  and `texture.frames` count the draw in progress. `texture.sustained` and
+  `texture.work_p99` report a completed 120-frame run and its p99 whole-tick
+  work in microseconds. Two runs on the same readers with nested layer sets
+  can add `texture.marginal` (positive additional microseconds per layer)
+  and `texture.estimate` (one more layer) only when a spare reader kept
+  pace and the larger of average and marginal cost leaves 20% of the frame
+  free. Clean runs expire after 30 seconds. A stall, catch-up, skipped frame
+  or changed reader invalidates the evidence. Absence means unmeasured.
+- Station statistics can give one `sound.correction_ppm` row per running
+  input clock. `subject` is the nonzero decimal input number and `value`
+  is a whole number of parts per million, at most 1,000,000.
+  `ppm_faster` consumes source samples faster (also used for zero),
+  `ppm_slower` slower (only nonzero). Diagnostics retain the signed
+  `correction_mppm` for every reported source, including priming clocks.
+- Station statistics report FreeMix hardware encoder jobs as `count` rows
+  `encoder.hardware_open` (through child exit), `encoder.hardware_active`
+  (advanced between samples and still accepting work) and
+  `encoder.hardware_draining` (stopping), with `encoder.hardware_limit`
+  unavailable when the device session limit cannot be measured.
+- On a running local `pipewire/NAME` video bridge the optional daemon
+  report field `device_ports[].device.transport` is `pipewire_shm` for a
+  negotiated PipeWire shared memory connection. A `syphon/NAME` bridge
+  reports `syphon_metal` while the negotiated adapter has a live signal
+  from or to a Metal peer. This is the peer transport. The daemon pipe
+  carries RGBA bytes in both cases. Local names and peer identifiers
+  stay off the control wire.
+- A delivered camera picture can report `device_ports[].source_timecode`
+  with `label`, `fps_num` and `fps_den`, and ISO session files can list
+  `source_timecodes` with the same `timecode` for the first of consecutive
+  camera labels from session offset `start` to `end` exclusive, preserving
+  the shared recording and EDL clock.
+- A running bridge reports `device_ports[].device.reference` as `unknown`
+  after three seconds without device status, even if pictures continue.
+  For an external reference, missing or expired status or an explicit
+  unknown reading gives `fault: "reference_unknown"`. A current unlocked
+  or free-running reading gives `fault: "reference_unlocked"`.
+- Recorder status can include `gaps` for the current take. Of `repeated`
+  pictures, `silent` followed skipped show ticks. The rest repeated while
+  the encoder was behind. `missing` counts omitted or unconfirmed frames
+  and optional `cut_by` identifies the latest file failure. A repeated
+  frame can also belong to an interrupted file. Disk writer losses stay
+  in `take.lost_frames`. Program format tokens `ffv1-422`, `dnxhr-hq` and
+  `mpeg2-422` request 8-bit 4:2:2 video and 24-bit PCM in Matroska. The
+  MPEG-2 profile uses independent progressive pictures.
+- A `graphics` MIDI surface button uses the fixed target
+  `visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS`. Only a native Admin session
+  may assign that device role or bind such a target through SurfaceDesk.
+  A press submits only that layer edit at the observed revision.
+- `CueEditStep.Visual` and `WireCueAction.Visual` take a `control` object with a scene ID, a 32-bit
+  layer ID, the exact selection key and one existing control as
+  `{scene, layer, key, index, millionths}`. Recall requires EditProject,
+  respects edit locks and fails if the selection or control changed.
+  Shortcut summaries use `visual`. Cue sheet agent steps use `kind=visual`
+  and the same fields, with decimal strings for the two IDs.
+- A saved or wire scene layer can carry `modulation`, edited with
+  `WireLayerChange.Modulation { settings }` (null clears it) and returned
+  in scene order as optional `modulations` entries with `layer` and
+  `settings` alongside the packed layout. A layer shares one optional
+  audio selection across its routes. `AnalysisTap.Bus { bus }` selects a project bus by nonzero ID, after its processing and fader, before any output fade or mix-minus. An optional `visual` carries a local
+  selection `key` (1–30 ASCII letters, digits, hyphens or underscores),
+  `on`, `sound` and up to 256 distinct `values` with
+  zero-based `index` and normalized `millionths` (0–1000000). Targets
+  `fx.0` through `fx.255` require an explicit value for that index.
+  File grants, render clocks, meter state and offsets stay local to the daemon.
+- `SetEditLock { scope, locked }` requires EditProject and the current revision,
+  sets an absolute `Project` or `Input` padlock without changing live transport
+  or undo history, and publishes `EditLockChanged { edit_locks, history }` with
+  the same ordered input IDs and project lock as a snapshot.
+- On an exact display ID, `SetDisplayOutput` and editor inventory carry
+  optional `config.projection` with `width`, `height`, one to eight `slices`
+  and `test_grid`. A mapped edit requires the current revision. Each slice
+  maps its source pixel crop through quarter turns and flips to a row-major
+  2–9 by 2–9 mesh of destination pixel edges. Mask points use thousandths of
+  the source frame. Blend widths use destination pixels and curve, gamma and
+  black level use thousandths. The grid and map apply only to that display.
+- A display edit at the current revision can set optional `config.show_guides`
+  on an exact display ID for Program, Preview or a logical output, adding
+  the project's guides to that display alone and leaving them off if omitted.
+- The revision-guarded scene edit `Reference` sets or clears the saved and
+  reported `reference` canvas (`width` and `height` from 1 to 8192, `fit`
+  either `Fit` or `Fill`) for centered scaling of layer positions and sizes,
+  leaving source crops alone and keeping absolute placement when omitted.
 - HTTP Program and Preview PNGs carry `X-FreeMix-Input`, the realized
   input ID in decimal at capture time (the requested ID for an input
   still), alongside `X-FreeMix-Frame` and `X-FreeMix-Revision`. A
@@ -5463,6 +5558,55 @@ implementation). Each part adds its sentence here when it lands.
   restart or eviction makes the outcome uncertain, the daemon returns
   `outcome_unknown` without taking another still. A fresh session without
   a retry mark can take another still after the key has been evicted.
+- At the expected revision, `ConfigureMedia` can set `patch.growth` to
+  `Fixed` or `Growing` with `live_edge_offset_frames` (1–600) and
+  `idle_completion_refreshes` (0–100000, zero waits indefinitely).
+  Changing this policy reopens an off-air reader at its saved cue.
+  Omit `growth` to retain the policy.
+- `Replay.PlaylistFromBin` follows a named `bin` on one replay `input` in
+  ascending event ID order. When `playlist_bin` is present, `playlist` and
+  `playlist_index` describe the current window of up to 16 entries. Next,
+  previous and automatic advance cross window boundaries. Read all members
+  with the replay page's `bin` filter. Each new cue takes the event's current
+  marks, main angle and `playlist_speed` (full speed if absent).
+  `Library.PlaylistSpeed` sets that speed for the event in every bin.
+  A `ReelBuild` with a `bin` filter and `playlist_order` set to true takes
+  the same order, angle and speed from the library. A selection over the
+  reel limit is refused in full.
+- `ProductionClock.Tempo` sets the optional project `tempo` in thousandths
+  of a BPM, with beats per bar, bars per phrase and MIDI direction.
+  `ProductionClock.Beat` operates the live transport. The clock desk's
+  optional `tempo` reports the beat, bar, phrase, phases and position
+  on its frame, along with MIDI lock and loss. Positions and phases use
+  millionths. The server dates taps from the authenticated sender.
+  `Beat.Arm` requires the current revision and the direct target's
+  permissions. A cut or fade takes the current preview. A clip restarts
+  an open media input. A cue GO can contain immediate switcher and media
+  steps, without timers, follow or nested steps. The daemon records the
+  arm before it can fire. Its receipt gives the initial estimate. The
+  optional `launches` reading gives the current frame estimate and the last
+  outcome. Firing is a live frame update. The next normal save or commit
+  captures the resulting project state. No launch resumes on restart.
+  `Beat.Cancel` withdraws the pending launch. A changed binding, loss of
+  sync or permission, a competing commit or a skipped frame can also
+  disarm it. A missed launch cannot run late.
+- `ProductionClock.Grid` edits the project's optional `clip_grid` and
+  `PlayGrid` controls its live video deck. Both require an expected
+  revision. The clock desk reports the saved grid, crossfade position,
+  active voices with press IDs, and reasons for missing inputs. The
+  output is a colour input. Layers 1–4 and columns 1–8 refer to existing
+  inputs. `Beat.Arm` with target `Pad` and no layer launches a column
+  atomically. A movie must be completely prepared in the shared preload
+  budget before a press. Beat length uses the tempo at launch. A release
+  addresses a single press. `PlayGrid.Seek` requires its layer and current
+  press ID, a zero-based prepared movie frame (0–3599) within the pad and
+  a `hold` flag. The next show frame displays that picture. With `hold`
+  true the voice reports `held` and stays there until another jump or
+  transport command. A jump continues in the current direction. Voices
+  and fader position reset on restart.
+  Agents read this state with `clocks.list`, edit it with `clocks.editGrid`
+  and use the media grant for `clocks.playGrid` and `clocks.armGrid`.
+  Input, output and press IDs are decimal strings in agent replies.
 - Project and preset files are at schema 119. A file of another schema is
   refused with both numbers named, also when it holds a word that this version
   does not know.

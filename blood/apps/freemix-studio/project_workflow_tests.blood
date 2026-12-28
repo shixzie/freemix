@@ -7,6 +7,8 @@ priv layer PcDesk(missing: u64, clean: bool): freemix.studio.ProjectDesk {
         match task {
             .Open { .. } => .Checked { project: show },
             .SaveAs { .. } => .Created { project: show, copy: freemix.studio.LauncherCopy { files: 2, bytes: 9, private_settings: 1 } },
+            .AppendInputs { .. } => .Appended { project: show, counts: freemix.studio.LauncherAppend { inputs: 3, scenes: 2, renamed: 1, reused: 4,
+                copy: freemix.studio.LauncherCopy { files: 5, bytes: 91, private_settings: 2 } } },
             _ => fail freemix.studio.LauncherFault { kind: .Failed, message: "disk\nfull", clean },
         }
     }
@@ -67,6 +69,16 @@ test "project workflow: open hands a checked project to the usual launch" {
     }
 }
 
+test "project workflow: exact video is only a new starter option" {
+    let made = pc_parse("project new /s/live.freemix --video 1080x1920@60000/1001 --name Live")?
+    let mode = freemix.types.VideoMode { dims: freemix.types.VideoDimensions { width: 1080, height: 1920 }, rate: freemix.types.FPS_5994 }
+    assert made.action is .Run { task } && task == .New { destination: "/s/live.freemix", name: "Live", video: .Some(mode) }
+    assert pc_error("project new /s/a.freemix --name Live --video 10x20@1/0").contains("--video")
+    assert pc_error("project new /s/a.freemix --template /s/b.freemix --video 10x20@30/1").contains("--video")
+    assert pc_error("project open /s/a.freemix --video 10x20@30/1").contains("--video")
+    assert pc_error("project new /s/a.freemix --name Test --video 1x1@1/1 --video 3x3@1/1").contains("more than once")
+}
+
 test "project workflow: outcomes state copied credentials and leftover files" {
     provide { PcDesk(0, false) } {
         let copy = run_project_command(pc_parse("project save-as /s/a.freemix /s/b.freemix")?)
@@ -75,6 +87,21 @@ test "project workflow: outcomes state copied credentials and leftover files" {
         let failed = run_project_command(pc_parse("project new /s/b.freemix --name B")?)
         assert failed.exit_code == 1 && failed.stdout.is_empty()
         assert failed.stderr == "error: disk full; files of the failed operation may remain"
+    }
+}
+
+test "project workflow: append names the target first, refuses the same project and reports what changed" {
+    provide { PcDesk(0, true) } {
+        let command = pc_parse("project append /s/a.freemix /s/b.freemix --max-mib 7")?
+        assert command.max_mib == 7 && command.action is .Run { task: .AppendInputs { project: "/s/a.freemix", source: "/s/b.freemix", expected_revision: .None } }
+        assert pc_error("project append /s/a.freemix").contains("needs 2 paths")
+        assert pc_error("project append /s/a.freemix /s/b.freemix --allow-missing").contains("require project open")
+        let same = run_project_command(pc_parse("project append /s/a.freemix/ /s/a.freemix")?)
+        assert same.exit_code == 1 && same.stderr.contains("itself")
+        let done = run_project_command(command)
+        assert done.exit_code == 0 && done.launch.is_none()
+        assert done.stdout.contains("appended\tinputs=3\tscenes=2\trenamed=1\treused=4")
+        assert done.stdout.contains("files=5\tbytes=91") && done.stdout.contains("addresses must be entered again")
     }
 }
 

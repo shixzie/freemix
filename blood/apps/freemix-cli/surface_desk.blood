@@ -15,7 +15,7 @@ pub enum SurfaceCall {
     Edit(freemix.protocol.SurfaceDeskAction)
 }
 
-pub const SURFACE_USAGE: str = "surface [list] | surface learn MIDI-NAME [SECONDS] | surface refresh | surface profile NAME ID MIDI-NAME [operator] [skip=N] | surface device ID MIDI-NAME audio|replay|operator | surface brightness ID 1-100 | surface remove ID | surface bind ID KIND CONTROL TARGET [touch=C] [motor] [style=S] [on=N] [preview=N] [off=N] | surface unbind ID KIND CONTROL"
+pub const SURFACE_USAGE: str = "surface [list] | surface learn MIDI-NAME [SECONDS] | surface refresh | surface profile NAME ID MIDI-NAME [operator] [skip=N] | surface device ID MIDI-NAME audio|replay|operator|graphics | surface brightness ID 1-100 | surface remove ID | surface bind ID KIND CONTROL TARGET [touch=C] [motor] [style=S] [on=N] [preview=N] [off=N] | surface unbind ID KIND CONTROL"
 
 priv const SURFACE_LEARN_SECONDS: u64 = 5
 
@@ -208,7 +208,7 @@ priv fn surface_session(fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation
 priv fn surface_remote_help() -> str {
     let out: str = "\nControl surfaces of a running daemon, after freemix-cli remote <127.0.0.1:PORT>:\n"
     out.push("  ${SURFACE_USAGE}\n")
-    out.push("  All need operator access and a daemon started with --control-surface FILE, where edits are kept.\n")
+    out.push("  Use operator access and start the daemon with --control-surface FILE. Graphics devices and visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS buttons require admin.\n")
     out.push("  refresh sends every lamp, display and motor its state again.\n")
     out.push("  learn listens while you move one control and prints its name; meanwhile that device moves nothing.\n")
     out.push("  brightness is that of a Stream Deck, whose program freemix-surface-streamdeck stands beside freemixd.\n")

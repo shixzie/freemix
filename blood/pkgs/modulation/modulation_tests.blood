@@ -9,15 +9,15 @@ priv fn tempo(milli_bpm: i64) -> freemix.tempo.Clock fails { freemix.tempo.Error
     freemix.tempo.Clock.new(milli_bpm, freemix.tempo.Meter {}, 0)?
 }
 
-priv fn on_wave(shape: Shape, cycle: Cycle) -> Modulation {
-    Modulation { target: "x", source: .Wave { shape, cycle, phase: 0 } }
+priv fn on_wave(shape: freemix.types.ModShape, cycle: freemix.types.ModCycle) -> freemix.types.Modulation {
+    freemix.types.Modulation { target: "x", source: .Wave { shape, cycle, phase: 0 } }
 }
 
 test "modulation: waves on the beat have their exact values and stay on it for an hour" {
     let clock = tempo(120_000)?
-    let beat = Cycle.Beats { length: 1_000_000 }
-    let list = [on_wave(.Sine, beat), on_wave(.Triangle, beat), on_wave(.Rise, beat), on_wave(.Fall, beat), Modulation { target: "y", ..on_wave(.Square { duty: 250_000 }, beat) }]
-    check_modulations(list)?
+    let beat = freemix.types.ModCycle.Beats { length: 1_000_000 }
+    let list = [on_wave(.Sine, beat), on_wave(.Triangle, beat), on_wave(.Rise, beat), on_wave(.Fall, beat), freemix.types.Modulation { target: "y", ..on_wave(.Square { duty: 250_000 }, beat) }]
+    freemix.types.check_modulations(list)?
     // A beat is half a second.
     for hour in [0u64, 3_600_000_000_000] {
         let m = Modulator.new(list)?
@@ -33,7 +33,7 @@ test "modulation: a free wave keeps its own time, a phase moves it, and chance r
     let fast = tempo(180_000)?
     let list = [
         on_wave(.Rise, .Free { millis: 1_000 }),
-        Modulation { target: "x", source: .Wave { shape: .Rise, cycle: .Free { millis: 1_000 }, phase: 500_000 } },
+        freemix.types.Modulation { target: "x", source: .Wave { shape: .Rise, cycle: .Free { millis: 1_000 }, phase: 500_000 } },
         on_wave(.Random { seed: 7 }, .Free { millis: 1_000 }),
     ]
     let a = Modulator.new(list)?
@@ -55,10 +55,10 @@ test "modulation: a free wave keeps its own time, a phase moves it, and chance r
 test "modulation: steps play in order, glide at their end, and an envelope rises, holds, falls and rests" {
     let clock = tempo(120_000)?
     let list = [
-        Modulation { target: "a", source: .Steps { values: [0, 1_000_000, 500_000], each: .Beats { length: 500_000 }, glide: 500_000 } },
-        Modulation { target: "b", source: .Envelope { cycle: .Beats { length: 4_000_000 }, attack: 250_000, hold: 250_000, release: 250_000 } },
+        freemix.types.Modulation { target: "a", source: .Steps { values: [0, 1_000_000, 500_000], each: .Beats { length: 500_000 }, glide: 500_000 } },
+        freemix.types.Modulation { target: "b", source: .Envelope { cycle: .Beats { length: 4_000_000 }, attack: 250_000, hold: 250_000, release: 250_000 } },
     ]
-    check_modulations(list)?
+    freemix.types.check_modulations(list)?
     let m = Modulator.new(list)?
     let steps: Vec<i64> = []
     let shape: Vec<i64> = []
@@ -75,10 +75,10 @@ test "modulation: sound drives a value at once or smoothly, nearly alike at 25 a
     let clock = tempo(120_000)?
     let loud = Sound { level: 1_000_000, bands: [200_000, 5_000_000] }
     let list = [
-        Modulation { target: "a", source: .Level },
-        Modulation { target: "a", source: .Band { index: 1 } },
-        Modulation { target: "a", source: .Band { index: 9 } },
-        Modulation { target: "b", source: .Level, rise_ms: 100, fall_ms: 1_000 },
+        freemix.types.Modulation { target: "a", source: .Level },
+        freemix.types.Modulation { target: "a", source: .Band { index: 1 } },
+        freemix.types.Modulation { target: "a", source: .Band { index: 9 } },
+        freemix.types.Modulation { target: "b", source: .Level, rise_ms: 100, fall_ms: 1_000 },
     ]
     let ends: Vec<i64> = []
     for rate in [25u64, 60] {
@@ -103,10 +103,10 @@ test "modulation: sound drives a value at once or smoothly, nearly alike at 25 a
 test "modulation: the operator's value is moved within its range and comes back when the modulation is off" {
     let clock = tempo(120_000)?
     let list = [
-        Modulation { target: "blur", source: .Wave { shape: .Rise, cycle: .Beats { length: 1_000_000 }, phase: 0 }, amount: 500_000 },
-        Modulation { target: "blur", source: .Level, amount: 0, offset: -100_000 },
-        Modulation { target: "tint", source: .Wave { shape: .Rise, cycle: .Beats { length: 1_000_000 }, phase: 0 }, amount: -1_000_000, curve: .Slow },
-        Modulation { target: "gone", source: .Level, offset: 1_000_000, on: false },
+        freemix.types.Modulation { target: "blur", source: .Wave { shape: .Rise, cycle: .Beats { length: 1_000_000 }, phase: 0 }, amount: 500_000 },
+        freemix.types.Modulation { target: "blur", source: .Level, amount: 0, offset: -100_000 },
+        freemix.types.Modulation { target: "tint", source: .Wave { shape: .Rise, cycle: .Beats { length: 1_000_000 }, phase: 0 }, amount: -1_000_000, curve: .Slow },
+        freemix.types.Modulation { target: "gone", source: .Level, offset: 1_000_000, on: false },
     ]
     let m = Modulator.new(list)?
     let added = m.step(clock, 250_000_000, Sound {})
@@ -118,52 +118,52 @@ test "modulation: the operator's value is moved within its range and comes back 
 }
 
 /// The field for which the second of two modulations is refused.
-priv fn why(good: Modulation, m: Modulation) -> str {
-    try { check_modulations([good.clone(), m.clone()])?; "" } catch {
-        BindingError.Field { index, field } => if index == 1 { field } else { "another place" }
-        BindingError.TooMany => "too many"
-        BindingError.Crowded { .. } => "crowded"
+priv fn why(good: freemix.types.Modulation, m: freemix.types.Modulation) -> str {
+    try { freemix.types.check_modulations([good.clone(), m.clone()])?; "" } catch {
+        freemix.types.BindingError.Field { index, field } => if index == 1 { field } else { "another place" }
+        freemix.types.BindingError.TooMany => "too many"
+        freemix.types.BindingError.Crowded { .. } => "crowded"
     }
 }
 
 test "modulation: a list with anything out of bounds is refused by place and field" {
     let good = on_wave(.Sine, .Beats { length: 1_000_000 })
-    assert why(good, Modulation { target: "", ..good.clone() }) == "target"
-    assert why(good, Modulation { amount: 1_000_001, ..good.clone() }) == "amount"
-    assert why(good, Modulation { offset: -1_000_001, ..good.clone() }) == "offset"
-    assert why(good, Modulation { rise_ms: -1, ..good.clone() }) == "rise"
-    assert why(good, Modulation { fall_ms: 10_001, ..good.clone() }) == "fall"
+    assert why(good, freemix.types.Modulation { target: "", ..good.clone() }) == "target"
+    assert why(good, freemix.types.Modulation { amount: 1_000_001, ..good.clone() }) == "amount"
+    assert why(good, freemix.types.Modulation { offset: -1_000_001, ..good.clone() }) == "offset"
+    assert why(good, freemix.types.Modulation { rise_ms: -1, ..good.clone() }) == "rise"
+    assert why(good, freemix.types.Modulation { fall_ms: 10_001, ..good.clone() }) == "fall"
     assert why(good, on_wave(.Sine, .Beats { length: 0 })) == "cycle"
     assert why(good, on_wave(.Sine, .Free { millis: 9 })) == "cycle"
     assert why(good, on_wave(.Square { duty: -1 }, .Free { millis: 10 })) == "duty"
-    assert why(good, Modulation { target: "x", source: .Wave { shape: .Sine, cycle: .Free { millis: 10 }, phase: 1_000_001 } }) == "phase"
-    assert why(good, Modulation { target: "x", source: .Steps { values: [], each: .Free { millis: 10 }, glide: 0 } }) == "steps"
-    assert why(good, Modulation { target: "x", source: .Steps { values: [1_000_001], each: .Free { millis: 10 }, glide: 0 } }) == "steps"
-    assert why(good, Modulation { target: "x", source: .Envelope { cycle: .Free { millis: 10 }, attack: 500_000, hold: 500_000, release: 1 } }) == "envelope"
-    assert why(good, Modulation { target: "x", source: .Band { index: 32 } }) == "band"
+    assert why(good, freemix.types.Modulation { target: "x", source: .Wave { shape: .Sine, cycle: .Free { millis: 10 }, phase: 1_000_001 } }) == "phase"
+    assert why(good, freemix.types.Modulation { target: "x", source: .Steps { values: [], each: .Free { millis: 10 }, glide: 0 } }) == "steps"
+    assert why(good, freemix.types.Modulation { target: "x", source: .Steps { values: [1_000_001], each: .Free { millis: 10 }, glide: 0 } }) == "steps"
+    assert why(good, freemix.types.Modulation { target: "x", source: .Envelope { cycle: .Free { millis: 10 }, attack: 500_000, hold: 500_000, release: 1 } }) == "envelope"
+    assert why(good, freemix.types.Modulation { target: "x", source: .Band { index: 32 } }) == "band"
     let five = [good.clone(), good.clone(), good.clone(), good.clone(), good.clone()]
-    assert (try check_modulations(five)) is .Err(e) && e == BindingError.Crowded { index: 4 }
-    let many: Vec<Modulation> = []
-    for i in 0..65u64 { many.push(Modulation { target: "t${i}", ..good.clone() }) }
-    assert (try check_modulations(many)) is .Err(e2) && e2 == BindingError.TooMany
+    assert (try freemix.types.check_modulations(five)) is .Err(e) && e == freemix.types.BindingError.Crowded { index: 4 }
+    let many: Vec<freemix.types.Modulation> = []
+    for i in 0..65u64 { many.push(freemix.types.Modulation { target: "t${i}", ..good.clone() }) }
+    assert (try freemix.types.check_modulations(many)) is .Err(e2) && e2 == freemix.types.BindingError.TooMany
 }
 
 test "modulation: any list that passes the check gives values in bounds at any time, tempo and sound" {
     verify.property(.{ seed: 91, trials: 500 }) { mut t =>
-        let cycle = if t.uint_span(0, 1) == 0 { Cycle.Beats { length: t.uint_span(10_000, 256_000_000).to_i64() } } else { Cycle.Free { millis: t.uint_span(10, 600_000).to_i64() } }
+        let cycle = if t.uint_span(0, 1) == 0 { freemix.types.ModCycle.Beats { length: t.uint_span(10_000, 256_000_000).to_i64() } } else { freemix.types.ModCycle.Free { millis: t.uint_span(10, 600_000).to_i64() } }
         let a = t.uint_span(0, 1_000_000).to_i64()
         let b = t.uint_span(0, 1_000_000).to_i64()
         let source = match t.uint_span(0, 5) {
-            0 => Source.Wave { shape: .Sine, cycle, phase: a }
-            1 => Source.Wave { shape: .Random { seed: t.uint_span(0, 1_000_000_000_000) }, cycle, phase: a }
-            2 => Source.Wave { shape: .Square { duty: b }, cycle, phase: a }
-            3 => Source.Steps { values: [a, b], each: cycle, glide: t.uint_span(0, 1_000_000).to_i64() }
-            4 => Source.Envelope { cycle, attack: a / 3, hold: b / 3, release: a / 3 }
-            _ => Source.Level
+            0 => freemix.types.ModSource.Wave { shape: .Sine, cycle, phase: a }
+            1 => freemix.types.ModSource.Wave { shape: .Random { seed: t.uint_span(0, 1_000_000_000_000) }, cycle, phase: a }
+            2 => freemix.types.ModSource.Wave { shape: .Square { duty: b }, cycle, phase: a }
+            3 => freemix.types.ModSource.Steps { values: [a, b], each: cycle, glide: t.uint_span(0, 1_000_000).to_i64() }
+            4 => freemix.types.ModSource.Envelope { cycle, attack: a / 3, hold: b / 3, release: a / 3 }
+            _ => freemix.types.ModSource.Level
         }
-        let curve = [Curve.Straight, Curve.Slow, Curve.Fast, Curve.Inverted][t.uint_span(0, 3)]
-        let list = [Modulation { target: "x", source, curve, rise_ms: t.uint_span(0, 10_000).to_i64(), fall_ms: t.uint_span(0, 10_000).to_i64() }]
-        check_modulations(list)?
+        let curve = [freemix.types.ModCurve.Straight, freemix.types.ModCurve.Slow, freemix.types.ModCurve.Fast, freemix.types.ModCurve.Inverted][t.uint_span(0, 3)]
+        let list = [freemix.types.Modulation { target: "x", source, curve, rise_ms: t.uint_span(0, 10_000).to_i64(), fall_ms: t.uint_span(0, 10_000).to_i64() }]
+        freemix.types.check_modulations(list)?
         let clock = tempo(t.uint_span(20_000, 300_000).to_i64())?
         let m = Modulator.new(list)?
         let good = true
@@ -194,7 +194,7 @@ test "modulation: rational frame deadlines project directly at an hour, after sk
 
 test "modulation: skip once by elapsed time, repeat frame, rewind and explicit forward seek" {
     let clock = tempo(120_000)?
-    let list = [Modulation { target: "level", source: .Level, rise_ms: 100, fall_ms: 200 }]
+    let list = [freemix.types.Modulation { target: "level", source: .Level, rise_ms: 100, fall_ms: 200 }]
     let m = Modulator.new(list)?
     let loud = Sound { level: WHOLE }
     assert m.step(clock, 0, Sound {})[0] == 0
@@ -204,7 +204,7 @@ test "modulation: skip once by elapsed time, repeat frame, rewind and explicit f
     assert m.step(clock, 100_000_000, loud)[0] == WHOLE
     m.reset()
     assert m.step(clock, 900_000_000, Sound {})[0] == 0
-    let replacement = Modulator.new([Modulation { target: "other", source: .Level, rise_ms: 100 }])?
+    let replacement = Modulator.new([freemix.types.Modulation { target: "other", source: .Level, rise_ms: 100 }])?
     assert replacement.step(clock, 910_000_000, loud)[0] == WHOLE
 }
 
@@ -212,10 +212,10 @@ test "modulation: validate before sampling, restore current operator base on rem
     let clock = tempo(120_000)?
     let bad = on_wave(.Rise, .Free { millis: 0 })
     assert (try Modulator.new([bad])).is_err()
-    let list: Vec<Modulation> = []
-    for i in 0..MAX_MODULATIONS { list.push(Modulation { target: "${i / MAX_ON_TARGET}", source: .Level, offset: WHOLE }) }
+    let list: Vec<freemix.types.Modulation> = []
+    for i in 0..freemix.types.MAX_MODULATIONS { list.push(freemix.types.Modulation { target: "${i / freemix.types.MAX_ON_TARGET}", source: .Level, offset: WHOLE }) }
     let m = Modulator.new(list)?
-    assert m.count() == MAX_MODULATIONS
+    assert m.count() == freemix.types.MAX_MODULATIONS
     let own = NumericControl { low: 0.0, high: 255.0, own: 80.0 }
     assert m.effective("0", own) == .Some(80.0)
     m.sample(clock, 0, Sound { level: WHOLE })

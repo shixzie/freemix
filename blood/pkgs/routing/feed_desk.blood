@@ -82,16 +82,7 @@ pub fn parse_feed_board(words: [str]) -> FeedBoardAction fails { Usage } {
 /// daemon took it.
 pub fn bind_feed_board(run: u64, row: freemix.protocol.FeedDeskMapping, change: freemix.protocol.FeedDeskChange)
     -> Result<freemix.protocol.FeedDeskOrder, freemix.protocol.FeedDeskFault> {
-    if row.state is .Detached { return .Err(.Detached) }
-    let .Some(d) = row.detail else { return .Err(.Denied) }
-    let .Some(generation) = d.generation else { return .Err(.NotReady) }
-    if run == 0 { return .Err(.NotReady) }
-    if d.waiting { return .Err(.Busy) }
-    if change is .Resume { title_revision } {
-        if !row.state.held() { return .Err(.NotHeld) }
-        if d.title_revision != .Some(title_revision) { return .Err(.TitleMoved) }
-    }
-    .Ok(freemix.protocol.FeedDeskOrder { run, mapping: row.id.clone(), input: row.input, generation, serial: d.serial, change: change.clone() })
+    row.bind_order(run, change)
 }
 
 /// The mapping with this id, if it is in this page.

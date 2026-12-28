@@ -70,6 +70,7 @@ pub struct ScreenBlock {
     pub image: Option<freemix.types.RawVideo> = .None
     /// Interleaved stereo at 48 kHz, exactly the requested count.
     pub audio: Option<Vec<f32>> = .None
+    pub device_sync: Option<DeviceSync> = .None
     pub generation: u64 = 0
 }
 
@@ -130,8 +131,7 @@ priv struct ScreenTap {
     tool: freemix.devices.ScreenTool
     child: u64
     carry: Vec<u8> = []
-    held: Vec<f32> = []
-    primed: bool = false
+    audio: ScreenAudio = ScreenAudio {}
 }
 
 priv struct ScreenFeed {
@@ -175,17 +175,13 @@ priv struct ScreenTable {
     dead: Vec<u64> = []
 }
 
-priv fn screen_kill(child: u64, mut dead: Vec<u64>) needs { freemix.process.Processes } {
-    try { freemix.process.Processes.abort(child)? } catch { _ => dead.push(child) }
-}
-
 priv fn drop_check(mut slot: Option<ScreenCheck>, mut dead: Vec<u64>) needs { freemix.process.Processes } {
-    if slot.take() is .Some(check) { for task in check.tasks { screen_kill(task.child, mut dead) } }
+    if slot.take() is .Some(check) { for task in check.tasks { retire_child(task.child, mut dead) } }
 }
 
 priv fn stop_taps(mut f: ScreenFeed, mut dead: Vec<u64>) needs { freemix.process.Processes } {
     drop_check(mut f.query, mut dead)
-    for t in f.taps { screen_kill(t.child, mut dead) }
+    for t in f.taps { retire_child(t.child, mut dead) }
     f.taps = []
     f.next_query = 0
     f.sound = if f.spec.sound == .Off { .Off } else { .Opening }
@@ -196,7 +192,7 @@ priv fn stop_taps(mut f: ScreenFeed, mut dead: Vec<u64>) needs { freemix.process
 priv fn stop_screen(mut f: ScreenFeed, mut dead: Vec<u64>) needs { freemix.process.Processes } {
     drop_check(mut f.check, mut dead)
     stop_taps(mut f, mut dead)
-    if f.child.take() is .Some(child) { screen_kill(child, mut dead) }
+    if f.child.take() is .Some(child) { retire_child(child, mut dead) }
     f.input = .None
     f.area = .None
     f.partial = []
@@ -236,7 +232,7 @@ priv fn screen_tasks(tools: Vec<freemix.devices.ScreenTool>, mut dead: Vec<u64>)
         match (try spawn(tool.program, tool.args, true, false)) {
             .Ok(child) => tasks.push(ScreenTask { child }),
             .Err(error) => {
-                for t in tasks { screen_kill(t.child, mut dead) }
+                for t in tasks { retire_child(t.child, mut dead) }
                 fail error
             }
         }
@@ -280,7 +276,7 @@ priv fn finish_tasks(check: ScreenCheck, mut dead: Vec<u64>) -> Vec<str> needs {
             error = .Some(.Device(if freemix.devices.screen_query_lost(log) { .Lost } else { .ProbeFailed }))
         }
         outputs.push(std.text.from_utf8_lossy(task.out.view_of()))
-        if (try freemix.process.Processes.release(task.child)).is_err() { screen_kill(task.child, mut dead) }
+        if (try freemix.process.Processes.release(task.child)).is_err() { retire_child(task.child, mut dead) }
     }
     if error is .Some(e) { fail e }
     outputs
@@ -439,7 +435,7 @@ priv fn sync_taps(mut f: ScreenFeed, mut dead: Vec<u64>, tools: Vec<freemix.devi
     let i = 0u64
     while i < f.taps.len() {
         if tools.contains(f.taps[i].tool) { i += 1 } else {
-            screen_kill(f.taps[i].child, mut dead)
+            retire_child(f.taps[i].child, mut dead)
             let _ = f.taps.try_remove(i)
         }
     }
@@ -474,13 +470,9 @@ priv fn pump_query(mut f: ScreenFeed, mut dead: Vec<u64>, now: u64)
 priv fn tap_pcm(mut t: ScreenTap, data: [u8]) {
     t.carry.push_bytes(data)
     let whole = t.carry.len() / 8 * 2
-    for i in 0..whole {
-        let bits = std.bytes.load_u32_le(t.carry, i * 4)
-        t.held.push(if bits & 0x7f80_0000 == 0x7f80_0000 { 0.0 } else { std.f32.from_bits(bits) })
-    }
+    for i in 0..whole { t.audio.held.push(queued_sample(t.carry, i)) }
     t.carry.consume(whole * 4)
-    // Old sound goes first, so a stalled reader does not add delay.
-    if t.held.len() > TAP_LIMIT * 2 { t.held = t.held[t.held.len() - TAP_LEAD * 2..].to_vec() }
+    bound_screen_audio(mut t.audio)
 }
 
 priv fn pump_taps(mut f: ScreenFeed, mut dead: Vec<u64>) needs { freemix.process.Processes } {
@@ -501,7 +493,7 @@ priv fn pump_taps(mut f: ScreenFeed, mut dead: Vec<u64>) needs { freemix.process
         if open && (try check_child(f.taps[i].child)).is_err() { open = false }
         if open { i += 1 } else {
             // The stream ended. The next query finds a new one.
-            screen_kill(f.taps[i].child, mut dead)
+            retire_child(f.taps[i].child, mut dead)
             let _ = f.taps.try_remove(i)
             if f.taps.is_empty() { f.sound = .NoStream }
         }
@@ -560,21 +552,6 @@ priv fn pump_screen(mut f: ScreenFeed, mut dead: Vec<u64>, now: u64)
     if result { pump_sound(mut f, mut dead, now) }
 }
 
-priv fn mix_taps(mut f: ScreenFeed, n: u64) -> Option<Vec<f32>> {
-    let out: Option<Vec<f32>> = .None
-    for t in mut f.taps {
-        if !t.primed && t.held.len() < (n + TAP_LEAD) * 2 { continue }
-        t.primed = t.held.len() >= n * 2
-        let mixed = out.take() ?? Vec.filled(n * 2, 0.0f32)
-        let count = std.num.min<u64>(n * 2, t.held.len())
-        for i in 0..count { mixed[i] = mixed[i] + t.held[i] }
-        t.held = t.held[count..].to_vec()
-        out = .Some(move mixed)
-    }
-    if out.is_some() { f.sound = .Live }
-    out
-}
-
 priv fn read_screen(mut f: ScreenFeed, n: u64) -> ScreenBlock fails { SourceError } {
     if f.spec.sound != .Off && (n == 0 || n > MAX_READ) { fail SourceError.InvalidRead }
     let block = ScreenBlock { state: if f.paused { .Paused } else { f.state }, generation: f.generation }
@@ -593,7 +570,10 @@ priv fn read_screen(mut f: ScreenFeed, n: u64) -> ScreenBlock fails { SourceErro
         })
     }
     f.frames_out += 1
-    if f.spec.sound != .Off { block.audio = mix_taps(mut f, n) }
+    if f.spec.sound != .Off && !f.taps.is_empty() {
+        for t in mut f.taps { screen_audio(mut t.audio, n, mut block) }
+        f.sound = if block.audio.is_some() { .Live } else { .Opening }
+    }
     block
 }
 

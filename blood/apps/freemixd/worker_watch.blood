@@ -7,12 +7,12 @@ namespace freemixd_main
 @derive(Copy, Eq, Show)
 priv enum DaemonWorker {
     Certificate, FeedDesk, FeedReader, Social, Replay, Monitor, Camera, Direct,
-    Publisher, Progress, Input, Image, Preview, Guest, Import, Relay, ReplayDisk, Recording
+    Publisher, Progress, Input, Image, Preview, Guest, Import, Relay, ReplayDisk, Recording, Lighting, Visuals
 }
 
-priv const DAEMON_WORKERS: [DaemonWorker; 18] = [
+priv const DAEMON_WORKERS: [DaemonWorker; 20] = [
     .Certificate, .FeedDesk, .FeedReader, .Social, .Replay, .Monitor, .Camera, .Direct,
-    .Publisher, .Progress, .Input, .Image, .Preview, .Guest, .Import, .Relay, .ReplayDisk, .Recording
+    .Publisher, .Progress, .Input, .Image, .Preview, .Guest, .Import, .Relay, .ReplayDisk, .Recording, .Lighting, .Visuals
 ]
 
 @derive(Copy, Eq)

@@ -94,6 +94,12 @@ pub fn parse_proc_stat(text: str) -> ProcStatSnapshot {
 /// field 2 is parenthesized and may itself hold spaces or parentheses, so
 /// fields are counted after its last `)`.
 pub fn proc_stat_cpu_ticks(stat: str) -> Option<u64> {
+    proc_task_ticks(stat).map { move row => row.0 }
+}
+
+/// Field 22 identifies a process lifetime even when a PID is reused. Short
+/// samples that still contain both CPU counters cannot establish identity.
+priv fn proc_task_ticks(stat: str) -> Option<(u64, Option<u64>)> {
     let close = try {
         std.text.rfind(stat, ")")?
     } catch {
@@ -115,7 +121,8 @@ pub fn proc_stat_cpu_ticks(stat: str) -> Option<u64> {
         .Some(value) => value,
         .None => return .None,
     }
-    .Some(utime.saturating_add(stime))
+    let started: Option<u64> = if fields.len() > 19 { parse_u64_opt(fields[19].clone()) } else { .None }
+    .Some((utime.saturating_add(stime), started))
 }
 
 /// Converts `/proc` clock ticks to milliseconds (`USER_HZ` = 100).

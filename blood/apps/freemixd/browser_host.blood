@@ -15,6 +15,7 @@ priv struct BrowserFeed {
     kind: freemix.model.InputKind
     url: str
     queue: PictureDelay = PictureDelay {}
+    pace: PicturePace = PicturePace {}
     delay_fault: bool = false
     cleared: bool = false
     /// Whether a lost page leaves the screen while it starts again, like any other source.
@@ -313,7 +314,8 @@ priv fn browser_feed_tick(
     host.update(id.value, needed, on_air, now_ms)?
     let block = host.pull(id.value, samples)?
     // The page starts again, and its last picture is no longer true.
-    let gone = feed.slate && host.status(id.value)?.state is .Restarting
+    let status = host.status(id.value)?
+    let gone = feed.slate && status.state is .Restarting
     let clear = block.clear || (gone && !feed.lost)
     feed.lost = gone
     feed.cleared = clear && block.image.is_none()
@@ -327,6 +329,8 @@ priv fn browser_feed_tick(
         feed.queue.pending.clear()
         return
     }
+    // A healthy helper deliberately suppresses unchanged pictures.
+    picture_tick(mut feed.pace, show.frame_rate, block.image, status.state == .Live && !status.load_failed)
     if clear {
         feed.queue.pending.clear()
         clear_picture(mut frames, id.value)
@@ -402,6 +406,7 @@ pub enum BrowserAction {
     Mute(bool)
     /// How an opaque page is seen.
     Display(freemix.browser.DisplayPin)
+    Controls { device: freemix.types.BrowserDevice, enabled: bool }
 }
 
 @derive(Copy, Eq, Show)
@@ -410,6 +415,7 @@ pub enum BrowserRefusal { Forbidden, NotOurs, Refused(freemix.protocol.BrowserFa
 priv fn browser_fault(e: freemix.browser.BrowserIsolateError) -> freemix.protocol.BrowserFault {
     match e {
         .InteractionDisabled => .NotInteractive,
+        .ControlsDisabled => .ControlsDisabled,
         .OutOfBounds => .OutsidePage,
         .NotReady => .NotRunning,
         .Busy => .Busy,
@@ -453,6 +459,10 @@ priv fn act_on_page(mut host: freemix.browser.BrowserIsolates, input: u64, actio
                 .Ok(true)
             }
             .Step { forward } => .Ok(host.step(input, forward, now_ms)?),
+            .Controls { device, enabled } => {
+                host.controls(input, device, enabled)?
+                .Ok(true)
+            }
             .Mute(on) => .Ok(host.mute(input, on)?),
             .Display(pin) => .Ok(host.pin_display(input, pin, now_ms)?),
         }

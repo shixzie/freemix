@@ -18,7 +18,12 @@ priv struct KeyframesPane {
     targets: Picker<u64>
     channels: Picker<u64>
     curves: Picker<u64>
-    presets: Picker<u64>
+    presets: Picker<KfPresetPick>
+    menu: Option<(u64, bool, bool)> = .None
+    cleared: u64 = 0
+    name: KfCell
+    name_caption: Ref
+    span_caption: Ref
     phases: Picker<bool>
     rows: Vec<TextLine>
     timeline: Ref
@@ -101,17 +106,19 @@ priv fn build_keyframes_pane(root: Ref, picks: Ref) -> KeyframesPane needs { Out
     let curves = picker<u64>(root, "Curve", "How the value gets to the next key. / Curva hasta la clave siguiente.", 260.0, 495.0, 146.0)
     let points = kf_cell(root, "Curve points", "x, y, x, y of the two handles. Choose Custom first. / Puntos de la curva.", 410.0, 496.0, 172.0)
     kf_button(root, picks, mut buttons, "Set", "Give the chosen key these values. / Aplicar a la clave.", KF_SET, 584.0, 493.0, 78.0)
-    let presets = picker<u64>(root, "Preset", "A ready-made entrance or exit. / Animación preparada.", 16.0, 525.0, 160.0)
-    let names: Vec<(u64, str)> = []
-    for i in 0..8u64 { names.push((i, kf_preset_title(freemix.animation.AnimationPreset.ALL[i]))) }
-    fill_picker(mut presets, names)
+    let presets = picker<KfPresetPick>(root, "Preset", "A ready-made entrance or exit. / Animación preparada.", 16.0, 525.0, 160.0)
     let phases = picker<bool>(root, "Direction", "In arrives at rest, Out leaves it. / Entrada o salida.", 174.0, 525.0, 84.0)
     fill_picker(mut phases, [(false, "In"), (true, "Out")].to_vec())
     let _ = kf_caption(root, "Length", 262.0, 528.0, 46.0)
     let duration = kf_cell(root, "Preset length", "Frames for a scene, milliseconds for a title. / Duración.", 310.0, 526.0, 62.0)
     kf_button(root, picks, mut buttons, "Apply preset", "Write its keys from the playhead. / Aplicar desde el cursor.", KF_PRESET, 374.0, 523.0, 116.0)
     kf_button(root, picks, mut buttons, "All keys", "Choose every key. / Elegir todas las claves.", KF_EVERY, 488.0, 523.0, 90.0)
-    let _ = kf_caption(root, "New length", 20.0, 560.0, 76.0)
+    kf_button(root, picks, mut buttons, "Library", "Show or hide saved presets. / Mostrar u ocultar las animaciones guardadas.", KF_LIBRARY, 576.0, 523.0, 88.0)
+    let name_caption = kf_caption(root, "Name", 20.0, 560.0, 68.0)
+    let name = kf_cell(root, "Preset name", "Use the exact name for deletion. / Para eliminar, escribe el nombre exacto.", 88.0, 558.0, 246.0)
+    kf_button(root, picks, mut buttons, "Save preset", "Save selected keys on this computer. / Guardar las claves elegidas en este equipo.", KF_STORE, 338.0, 555.0, 160.0)
+    kf_button(root, picks, mut buttons, "Delete preset", "Type the selected name to delete. / Para eliminar, escribe el nombre elegido.", KF_ERASE, 498.0, 555.0, 162.0)
+    let span_caption = kf_caption(root, "New length", 20.0, 560.0, 76.0)
     let span = kf_cell(root, "New length", "Length of the chosen keys, or of everything with fewer than two chosen. / Nueva duración.", 98.0, 558.0, 62.0)
     kf_button(root, picks, mut buttons, "Retime", "Scale the time between keys in proportion. / Cambiar la duración en proporción.", KF_RETIME, 162.0, 555.0, 82.0)
     let titled: Vec<Ref> = []
@@ -124,7 +131,7 @@ priv fn build_keyframes_pane(root: Ref, picks: Ref) -> KeyframesPane needs { Out
     kf_button(root, picks, mut buttons, "Set times", "Change the title times without moving keys. / Cambiar los tiempos.", KF_TIMES, 546.0, 555.0, 110.0)
     let hint = text_line(root, 20.0, 594.0, 640.0)
     KeyframesPane { summary, choices, targets, channels, curves, presets, phases, rows: move rows, timeline, graph, stage, detail, unit, hint, time, value,
-        points, duration, span, length, leave, stagger, titled: move titled, buttons: move buttons }
+        points, duration, span, length, leave, stagger, name, name_caption, span_caption, titled: move titled, buttons: move buttons }
 }
 
 priv fn kf_button(root: Ref, picks: Ref, mut buttons: Vec<(i64, Ref)>, title: str, help: str, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
@@ -149,12 +156,17 @@ priv fn kf_follow(mut cell: KfCell, text: str) needs { OutputKit } {
 }
 
 priv fn read_keyframes(p: KeyframesPane) -> KeyframesForm needs { OutputKit } {
-    KeyframesForm {
+    let form = KeyframesForm {
         time: exact_text(p.time.view), value: exact_text(p.value.view), points: exact_text(p.points.view),
-        preset: freemix.animation.AnimationPreset.ALL[std.num.min(selected(p.presets) ?? 0, 7)], leaving: selected(p.phases) ?? false,
+        name: exact_text(p.name.view), leaving: selected(p.phases) ?? false,
         duration: exact_text(p.duration.view), span: exact_text(p.span.view), length: exact_text(p.length.view),
         leave: exact_text(p.leave.view), stagger: exact_text(p.stagger.view),
     }
+    match (selected(p.presets) ?? KfPresetPick.BuiltIn(0)) {
+        .BuiltIn(i) => form.preset = freemix.animation.AnimationPreset.ALL[std.num.min(i, 7)]
+        .Saved(id) => form.stored = .Some(id.clone())
+    }
+    form
 }
 
 // Takes what was chosen from the menus since the last paint.
@@ -240,20 +252,16 @@ priv fn paint_keyframes_fields(mut p: KeyframesPane, s: KeyframesState) needs { 
     OutputKit.enable(p.points.view, open && part.is_some() && kf_curve(s) == KF_CUSTOM)
     let (first, last) = freemix.animation.key_reach(s.edit.marks)
     kf_follow(mut p.span, if !ready { "" } else if first != last { "${last - first}" } else { "${s.edit.doc.span()}" })
-    kf_follow(mut p.duration, if title { "500" } else { "15" })
+    kf_preset_fields(mut p, s, open, title)
     kf_follow(mut p.length, if title { "${s.edit.doc.length}" } else { "" })
     kf_follow(mut p.leave, if title { "${s.edit.doc.leave}" } else { "" })
     kf_follow(mut p.stagger, if title { "${s.edit.doc.stagger}" } else { "" })
     for view in [p.duration.view, p.span.view] { OutputKit.enable(view, open) }
     for view in [p.length.view, p.leave.view, p.stagger.view] {
-        OutputKit.hide(view, !title)
+        OutputKit.hide(view, !title || s.library.shown)
         OutputKit.enable(view, open)
     }
-    for view in p.titled { OutputKit.hide(view, !title) }
-    // Titles have no exit of their own.
-    if title { pick_value(p.phases, false) }
-    OutputKit.enable(p.phases.view, open && !title)
-    OutputKit.enable(p.presets.view, open)
+    for view in p.titled { OutputKit.hide(view, !title || s.library.shown) }
 }
 
 priv fn paint_keyframes(mut p: KeyframesPane, s: KeyframesState, data: KeyframesData) needs { OutputKit, StudioWords } {
@@ -262,7 +270,9 @@ priv fn paint_keyframes(mut p: KeyframesPane, s: KeyframesState, data: Keyframes
     paint_keyframes_fields(mut p, s)
     for row in p.buttons {
         OutputKit.enable(row.1, keyframes_enabled(s, row.0))
-        if row.0 == KF_TIMES { OutputKit.hide(row.1, !(keyframes_ready(s) && s.kind == .Title)) }
+        if row.0 == KF_TIMES { OutputKit.hide(row.1, s.library.shown || !(keyframes_ready(s) && s.kind == .Title)) }
+        if row.0 == KF_RETIME { OutputKit.hide(row.1, s.library.shown) }
+        if row.0 == KF_STORE || row.0 == KF_ERASE { OutputKit.hide(row.1, !s.library.shown) }
     }
     let ready = keyframes_ready(s)
     let rows: Vec<(u64, freemix.animation.KeyChannel)> = if ready { kf_rows(s) } else { [] }
@@ -338,4 +348,44 @@ priv fn keyframes_event(mut p: KeyframesPane, mut s: KeyframesState, win: Ref, a
     OutputKit.show(win, .None)
     OutputKit.activate(app, true)
     true
+}
+
+priv fn kf_preset_items(book: KfLibrary, title: bool, leaving: bool) -> Vec<(KfPresetPick, str)> {
+    let names: Vec<(KfPresetPick, str)> = []
+    for i in 0..8u64 {
+        names.push((KfPresetPick.BuiltIn(i), kf_preset_title(freemix.animation.AnimationPreset.ALL[i])))
+    }
+    for e in book.entries {
+        if e.motion.title == title && e.motion.leaving == leaving {
+            names.push((KfPresetPick.Saved(kf_motion_id(e)), "★ ${e.name}"))
+        }
+    }
+    names
+}
+
+priv fn kf_preset_fields(mut p: KeyframesPane, s: KeyframesState, open: bool, title: bool) needs { OutputKit, StudioWords } {
+    // Titles always leave by reversing the entrance.
+    if title { pick_value(p.phases, false) }
+    let leaving = selected(p.phases) ?? false
+    let current = (s.library.version, title, leaving)
+    if p.menu != .Some(current) {
+        fill_picker(mut p.presets, kf_preset_items(s.library.book, title, leaving))
+        p.menu = .Some(current)
+    }
+    if p.cleared != s.library.clear {
+        put_field(p.name.view, "")
+        p.cleared = s.library.clear
+        if s.library.select is .Some(id) { pick_value(p.presets, .Saved(id.clone())) }
+    }
+    let span = if title { 500u32 } else { 15u32 }
+    let chosen = OutputKit.chosen(p.presets.view)
+    if chosen >= 0 && chosen.to_u64() < p.presets.values.len() && p.presets.values[chosen.to_u64()] is .Saved(id) { span = id.span }
+    kf_follow(mut p.duration, "${span}")
+    OutputKit.enable(p.phases.view, open && !title)
+    OutputKit.enable(p.presets.view, open)
+    OutputKit.hide(p.span.view, s.library.shown)
+    OutputKit.hide(p.span_caption, s.library.shown)
+    OutputKit.hide(p.name.view, !s.library.shown)
+    OutputKit.hide(p.name_caption, !s.library.shown)
+    OutputKit.enable(p.name.view, open && s.library.problem.is_none() && s.library.pending.is_none())
 }

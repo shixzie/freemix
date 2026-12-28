@@ -135,6 +135,16 @@ pub enum ClockDeskCommand {
     RefreshZones { zones: Vec<str> }
     /// What the show's time of day goes by. Without a source the server's clock.
     Timecode { source: Option<ClockDeskTimecode> }
+    /// A saved setup. Without one, the musical clock is off.
+    Tempo { setup: Option<freemix.types.TempoSetup> }
+    /// Operate the live musical transport as an operator.
+    Beat { action: freemix.types.BeatAction }
+    Grid { edit: freemix.types.ClipEdit }
+    PlayGrid { action: freemix.types.ClipAction }
+}
+
+pub fn ClockDeskCommand.needs_revision(cmd: ClockDeskCommand) -> bool {
+    cmd is .Grid { .. } | .PlayGrid { .. } | .Beat { action: .Arm { .. } | .Cancel }
 }
 
 pub fn ClockDeskCommand.token(cmd: ClockDeskCommand) -> str {
@@ -142,31 +152,49 @@ pub fn ClockDeskCommand.token(cmd: ClockDeskCommand) -> str {
         .Operate { .. } => "production_clock_operate", .Create { .. } => "production_clock_create",
         .Replace { .. } => "production_clock_replace", .Remove { .. } => "production_clock_remove",
         .RefreshZones { .. } => "production_clock_refresh_zones", .Timecode { .. } => "production_clock_timecode",
+        .Tempo { .. } => "production_clock_tempo", .Beat { .. } => "production_clock_beat",
+        .Grid { .. } => "production_clock_grid", .PlayGrid { .. } => "production_clock_play_grid",
+    }
+}
+
+pub fn ClockDeskCommand.clock_number(cmd: ClockDeskCommand) -> u64 {
+    match cmd {
+        .Operate { clock, .. } | .Remove { clock, .. } => clock,
+        .Create { definition } | .Replace { definition, .. } => definition.clock,
+        _ => 0,
+    }
+}
+
+priv fn validate_clock_op(clock: u64, operation: ClockDeskOperation) fails { WireError } {
+    if clock == 0 { fail bad_clock_desk("clock") }
+    match operation {
+        .Set { value_ms } => if value_ms < -MAX_CLOCK_DESK_MS || value_ms > MAX_CLOCK_DESK_MS { fail bad_clock_desk("value_ms") },
+        .Adjust { delta_ms } => if delta_ms < -2 * MAX_CLOCK_DESK_MS || delta_ms > 2 * MAX_CLOCK_DESK_MS {
+            fail bad_clock_desk("delta_ms")
+        },
+        _ => {},
+    }
+}
+
+priv fn validate_clock_zones(zones: [str]) fails { WireError } {
+    if zones.is_empty() || zones.len() > MAX_CLOCK_DESK_ZONES { fail bad_clock_desk("zones") }
+    for i in 0..zones.len() {
+        if !clock_zone_fits(zones[i]) { fail bad_clock_desk("zones") }
+        for j in 0..i { if zones[j] == zones[i] { fail bad_clock_desk("zones") } }
     }
 }
 
 pub fn ClockDeskCommand.validate(cmd: ClockDeskCommand) fails { WireError } {
     match cmd {
-        .Operate { clock, operation, .. } => {
-            if clock == 0 { fail bad_clock_desk("clock") }
-            match operation {
-                .Set { value_ms } => if value_ms < -MAX_CLOCK_DESK_MS || value_ms > MAX_CLOCK_DESK_MS { fail bad_clock_desk("value_ms") },
-                .Adjust { delta_ms } => if delta_ms < -2 * MAX_CLOCK_DESK_MS || delta_ms > 2 * MAX_CLOCK_DESK_MS {
-                    fail bad_clock_desk("delta_ms")
-                },
-                _ => {},
-            }
-        },
+        .Operate { clock, operation, .. } => validate_clock_op(clock, operation)?,
         .Create { definition } | .Replace { definition, .. } => definition.validate()?,
         .Remove { clock, .. } => if clock == 0 { fail bad_clock_desk("clock") },
         .Timecode { source } => if source is .Some(t) { t.validate()? },
-        .RefreshZones { zones } => {
-            if zones.is_empty() || zones.len() > MAX_CLOCK_DESK_ZONES { fail bad_clock_desk("zones") }
-            for i in 0..zones.len() {
-                if !clock_zone_fits(zones[i]) { fail bad_clock_desk("zones") }
-                for j in 0..i { if zones[j] == zones[i] { fail bad_clock_desk("zones") } }
-            }
-        },
+        .Tempo { setup } => if setup is .Some(t) && !t.is_valid() { fail bad_clock_desk("tempo") },
+        .Beat { action } => if !action.is_valid() { fail bad_clock_desk("beat") },
+        .Grid { edit } => if !edit.is_valid() { fail bad_clock_desk("grid") },
+        .PlayGrid { action } => if !action.is_valid() { fail bad_clock_desk("play_grid") },
+        .RefreshZones { zones } => validate_clock_zones(zones)?,
     }
 }
 
@@ -224,6 +252,9 @@ pub struct ClockDeskResponse {
     @std.Json(omit_empty: true) pub zone_changes: Vec<ClockZoneChange> = []
     /// Only with a timecode source.
     @std.Json(omit_empty: true) pub timecode: Option<ClockDeskTimecodeStatus> = .None
+    @std.Json(omit_empty: true) pub tempo: Option<freemix.types.TempoStatus> = .None
+    @std.Json(omit_empty: true) pub launches: Option<freemix.types.BeatLaunches> = .None
+    @std.Json(omit_empty: true) pub clip_grid: Option<freemix.types.ClipStatus> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -250,6 +281,9 @@ pub fn ClockDeskResponse.validate(resp: ClockDeskResponse) fails { WireError } {
     if !resp.clocks.is_empty() && resp.offset + resp.clocks.len() > resp.total { fail bad_clock_desk("total") }
     if resp.zone_changes.len() > MAX_CLOCK_DESK_ZONES { fail bad_clock_desk("zone_changes") }
     if resp.timecode is .Some(t) { t.validate()? }
+    if resp.tempo is .Some(t) && !t.is_valid() { fail bad_clock_desk("tempo") }
+    if resp.clip_grid is .Some(g) && !g.is_valid() { fail bad_clock_desk("clip_grid") }
+    if resp.launches is .Some(log) && (!log.is_valid() || (log.armed.is_some() && resp.tempo.is_none())) { fail bad_clock_desk("launches") }
     for row in resp.zone_changes { if !clock_zone_fits(row.zone) || row.clocks + row.starts == 0 { fail bad_clock_desk("zone_changes") } }
     for i in 0..resp.clocks.len() {
         resp.clocks[i].validate()?

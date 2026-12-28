@@ -263,7 +263,9 @@ priv fn paint_ca_entries(mut p: CaPane, s: CaState, data: CaData) needs { Output
         if field == .First || field == .Second {
             let step = ca_step(s) ?? CaStep {}
             shown = if field == .First { ca_firsted(step) } else { ca_seconded(step.kind) }
-            caption = if field == .First { ca_first_text(step.kind) } else if step.kind == .Cue { ca_text("Cue", "Cue") } else { ca_text("Field", "Campo") }
+            caption = if field == .First { ca_first_text(step.kind) } else { match step.kind {
+                .Cue => ca_text("Cue", "Cue"), .Visual => ca_text("0–1", "0–1"), _ => ca_text("Field", "Campo"),
+            } }
         }
         let view = p.entries[i].view
         OutputKit.hide(view, !shown)

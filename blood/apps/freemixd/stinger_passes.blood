@@ -273,8 +273,8 @@ priv fn stinger_turn(mut hands: Vec<StingerHand>) needs { StingerPasses, freemix
             .Err(error) => StingerPasses.finish(order.ticket, .Some(error)),
         }
     }
-    if hands.is_empty() { return }
-    freemix.live_source.Sources.poll(2)
+    // The last decoder's cleanup can finish after we closed its handle.
+    freemix.live_source.Sources.poll(if hands.is_empty() { 0 } else { 2 })
     let i = 0u64
     while i < hands.len() {
         let more = match (try work_stinger(mut hands[i])) {

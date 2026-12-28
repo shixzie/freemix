@@ -48,6 +48,7 @@ pub service OmtPeers {
     fn pump_once(now_ms: u64)
     fn picture(input: u64) -> Option<freemix.types.RawVideo>
     fn sound(input: u64) -> Option<freemix.types.RawAudio>
+    fn replay(_input: u64, _channels: u64) -> Option<freemix.network.OmtReplayFrame> { .None }
     fn tally(input: u64, preview: bool, program: bool)
     /// Connects one more input while the show runs. False when it cannot.
     fn admit(_grant: OmtInputGrant) -> bool { false }
@@ -220,7 +221,9 @@ priv fn omt_pick(mut held: Vec<freemix.types.RawVideo>, heard_ns: Option<i64>, t
 // ---------------------------------------------------------------- the desk
 
 priv struct OmtFeed {
+    replay_vmx: bool = false
     id: freemix.types.InputId
+    pace: PicturePace = PicturePace {}
     /// The input row this approval was given for.
     owner: u64
     generation: u64 = 0
@@ -277,7 +280,7 @@ pub fn prepare_omt(
     for g in launch.inputs {
         let id = freemix.types.InputId { value: g.input }
         let .Some(i) = show.input_index(id) else { fail input_error(id, "unknown OMT grant") }
-        desk.feeds.push(OmtFeed { id, owner: show.inputs[i].generation })
+        desk.feeds.push(OmtFeed { id, owner: show.inputs[i].generation, replay_vmx: g.replay_vmx })
     }
     for g in launch.outputs {
         let route = omt_source_route(omt_source(g.output), project)?
@@ -345,6 +348,7 @@ priv fn omt_feed_tick(
     }
     if sound.take() is .Some(pcm) { blocks.push(freemix.live_audio.SourceBlock { input: id, samples: move pcm, channels: width }) }
     if freezes_slot(show, input) { return }
+    picture_tick(mut feed.pace, show.frame_rate, picture, !feed.held.is_empty())
     if picture.take() is .Some(p) {
         if (try deliver_picture(mut feed.queue, mut frames, input, move p)).is_err() {
             feed.fault = .Some("delay_capacity")

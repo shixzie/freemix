@@ -4,7 +4,7 @@ namespace freemix.modulation
 pub const ANALYSIS_RATE: u64 = 48_000
 pub const MAX_ANALYSIS_FRAMES: u64 = 4096
 priv const FFT_SIZE: u64 = 1024
-pub const SPECTRUM_SIZE: u64 = 513
+pub const SPECTRUM_SIZE: u64 = freemix.types.MOD_SPECTRUM_SIZE
 priv const RISE_SAMPLES: u64 = 48
 
 /// Linear multiplier in millionths. With follow enabled this is the ceiling:
@@ -87,6 +87,8 @@ pub fn Analyser.reset(mut a: Analyser) {
     a.frame.end = 0
     a.frame.onset = .None
     a.frame.envelope = 0
+    a.frame.sound.onset = false
+    a.frame.sound.envelope = 0
     a.frame.sound.level = 0
     a.frame.gain = 0
     for v in mut a.frame.sound.bands { v = 0 }
@@ -200,6 +202,8 @@ priv fn Analyser.attacks(mut a: Analyser, pcm: [f32]) {
         if p > a.peak { a.peak = p }
     }
     a.frame.envelope = amplitude(a.peak * a.applied)
+    a.frame.sound.onset = a.frame.onset.is_some()
+    a.frame.sound.envelope = a.frame.envelope
 }
 
 /// Exactly one picture's interleaved L,R float PCM, nominal ±1. Invalid

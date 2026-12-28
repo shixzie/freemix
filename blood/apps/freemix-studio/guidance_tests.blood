@@ -39,7 +39,7 @@ test "operator guidance: every action and field has one complete entry in both l
 
 test "operator guidance: every list of page fields names real entries" {
     let fields = guide_fields()
-    let lists: Vec<Vec<str>> = [GUIDE_WINDOW_FIELDS.to_vec(), GUIDE_LAN_FIELDS.to_vec(), GUIDE_ROUTE_FIELDS.to_vec(), GUIDE_SCREEN_FIELDS.to_vec(),
+    let lists: Vec<Vec<str>> = [GUIDE_WINDOW_FIELDS.to_vec(), GUIDE_LAN_FIELDS.to_vec(), GUIDE_STILL_FIELDS.to_vec(), GUIDE_ROUTE_FIELDS.to_vec(), GUIDE_SCREEN_FIELDS.to_vec(),
         GUIDE_MIX_FIELDS.to_vec(), GUIDE_STINGER_FIELDS.to_vec(), GUIDE_PLAYLIST_FIELDS.to_vec(), GUIDE_INPUT_FIELDS.to_vec(), GUIDE_IMAGE_FIELDS.to_vec(), GUIDE_CLIP_FIELDS.to_vec(),
         GUIDE_KEYMAP_FIELDS.to_vec(), GUIDE_KEYFRAME_FIELDS.to_vec(), GUIDE_GUEST_FIELDS.to_vec(), GUIDE_PRODUCER_FIELDS.to_vec(), GUIDE_SET_MENUS.to_vec(), GUIDE_PLUGIN_FIELDS.to_vec(), GUIDE_BROWSER_FIELDS.to_vec(), GUIDE_SCRIPTS_FIELDS.to_vec(), GUIDE_INTERCOM_FIELDS.to_vec(), GUIDE_MONITOR_FIELDS.to_vec(), GUIDE_KEYS_FIELDS.to_vec(), GUIDE_SURFACE_FIELDS.to_vec(), GUIDE_SOURCES_FIELDS.to_vec(), GUIDE_STATION_FIELDS.to_vec(), GUIDE_FEED_FIELDS.to_vec(), GUIDE_RELAY_FIELDS.to_vec(), GUIDE_PRESENTER_FIELDS.to_vec(), CHANNEL_PATCH_FIELDS.to_vec(),
         GUIDE_MIC_FIELDS.to_vec(), GUIDE_SCORE_FIELDS.to_vec(), GUIDE_SCORE_CELLS.to_vec(), SETTINGS_GUIDE_FIELDS.to_vec(), guide_author_field_ids()]
@@ -227,7 +227,7 @@ test "operator guidance: the launch option wins, then the first variable that is
     assert guide_first_locale(.None, ["C", "es_ES"]).language == .En && guide_first_locale(.None, []).language == .En
 }
 
-test "operator guidance: the language is a launch option of the Outputs window only" {
+test "operator guidance: the language is a launch option of the Outputs window" {
     let open = t_options(["--project", "a.freemix", "--mixes", "--lang", "es-MX"].to_vec())?
     assert open.language == freemix.ui.guide_locale_from_tag("es-MX") && open.language.is_some()
     assert t_options(["--control", "127.0.0.1:9100", "--outputs-snapshot", "a.png", "--lang", "en"].to_vec())?.language == .Some(freemix.ui.guide_locale(.En))
@@ -239,6 +239,16 @@ test "operator guidance: the language is a launch option of the Outputs window o
     }
     assert t_parse_fails(["--demo", "--lang", "es"].to_vec())
     assert help_text().contains("--lang <en|es>") && help_text().contains(GUIDE_VARIABLES[0])
+}
+
+test "catalogs: the switcher and its snapshot accept built-in language choices only" {
+    let live = t_options(["--window", "--lang", "es-MX"].to_vec())?
+    assert live.window && live.language == freemix.ui.guide_locale_from_tag("es-MX")
+    assert guide_first_locale(live.language, ["en"]).language == .Es
+    let image = t_options(["--window-snapshot", "desk.png", "--lang", "en"].to_vec())?
+    assert image.snapshot == .Some("desk.png") && guide_first_locale(image.language, ["es"]).language == .En
+    assert t_parse_fails(["--window", "--lang", "ar", "--locale-dir", "locale"].to_vec())
+    assert t_parse_fails(["--window", "--locale-dir", "locale"].to_vec())
 }
 
 test "operator guidance: page tags have a range of their own" {

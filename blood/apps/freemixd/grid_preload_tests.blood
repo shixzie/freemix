@@ -1,0 +1,83 @@
+namespace freemixd_main
+
+// Use only 16x16 tagged frames. The script owns the storage for the
+// original, the ordinary input and the readers, with no external process.
+priv layer GridPictures(count: u64): freemix.live_source.Sources needs { freemix.live_source.Sources } {
+    let next: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn read(id: u64, frames: u64) -> freemix.live_source.Block {
+        let n = next.with { mut at => at += 1; at }
+        if n > count { return freemix.live_source.Block { state: .Ended } }
+        freemix.live_source.Block { state: .Playing, image: .Some(iso_picture(16, (10 * n).to_u8())),
+            audio: .Some(Vec.filled(frames * 2, 0.0f32)) }
+    }
+    ..
+}
+
+priv fn grid_paged(mut r: ReelRig) needs { std.test.Asserts } {
+    let input = reel_input(0)
+    stage_preload(mut r.live.stingers, r.show, input)
+    assert r.live.video.install_stinger_paged(input, [iso_picture(16, 10), iso_picture(16, 20)], 4)
+    r.live.stingers.loads[0].head = 2
+    r.live.stingers.loads[0].frame_bytes = 1024
+    r.live.stingers.loads[0].report = StingerBuffer { input: input.value, generation: 1, state: "ready", frames: 4, bytes: 2056 }
+    r.live.stingers.bytes = 2056
+    r.live.stingers.tracks.push(freemix.live_audio.StingerSound { input, samples: [0.5f32, -0.5f32] })
+    let .Some(g) = camera_grid().clip_grid else { assert false; return }
+    g.setup.pads[0].input = input.value
+    r.show.clip_grid = .Some(move g)
+}
+
+test "live grid: a paged stinger stays on air until an exact resident copy is available" {
+    for count in [3u64, 4, 5] {
+        provide { InputTestHost, ReelDecoder } {
+            let r = reel_rig(1)?
+            grid_paged(mut r)
+            let before = ReelBench.opened()
+            reconcile_stingers(mut r.live, r.show)
+            assert ReelBench.opened() == before + 1 && r.live.stingers.loads.len() == 1
+            assert r.live.stingers.bytes == 2056 + 4096 && r.live.stingers.loads[0].reader.is_some()
+            assert reel_shown(r, 0, 3).0 == 20
+            provide { GridPictures(count) } {
+                pump_stingers(mut r.live.stingers, mut r.live.video, r.live.feeds)
+                assert reel_shown(r, 0, 3).0 == 20
+                pump_stingers(mut r.live.stingers, mut r.live.video, r.live.feeds)
+            }
+            assert r.live.stingers.loads[0].reader.is_none() && r.live.stingers.loads[0].report.state == "ready"
+            assert r.live.stingers.tracks.len() == 1 && r.live.stingers.tracks[0].samples[0] == 0.5f32
+            if count == 4 {
+                assert r.live.stingers.bytes == 4104 && r.live.stingers.loads[0].head == 0
+                assert reel_shown(r, 0, 3).0 == 40 && r.live.stingers.loads[0].grid_blocked.is_none()
+            } else {
+                assert r.live.stingers.bytes == 2056 && r.live.stingers.loads[0].head == 2
+                assert reel_shown(r, 0, 3).0 == 20 && r.live.stingers.loads[0].grid_blocked == .Some(.Unavailable)
+            }
+            reconcile_stingers(mut r.live, r.show)
+            assert ReelBench.opened() == before + 1
+            close_stingers(mut r.live.stingers, mut r.live.video)
+            assert r.live.stingers.bytes == 0
+        }
+    }
+}
+
+test "live grid: an active take or full budget defers the extra pass and unbinding returns all of its bytes" {
+    provide { InputTestHost, ReelDecoder } {
+        let r = reel_rig(1)?
+        grid_paged(mut r)
+        let before = ReelBench.opened()
+        r.live.stingers.bytes = freemix.live_video.STINGER_PICTURE_LIMIT - 4095
+        reconcile_stingers(mut r.live, r.show)
+        assert ReelBench.opened() == before
+        r.live.stingers.bytes = 2056
+        r.live.stingers.loads[0].runs = [StingerRun { mix: 1, ordinal: 0 }]
+        reconcile_stingers(mut r.live, r.show)
+        assert ReelBench.opened() == before
+        r.live.stingers.loads[0].runs = []
+        reconcile_stingers(mut r.live, r.show)
+        assert ReelBench.opened() == before + 1 && r.live.stingers.loads[0].reader.is_some()
+        r.show.clip_grid = .None
+        reconcile_stingers(mut r.live, r.show)
+        assert r.live.stingers.bytes == 2056 && r.live.stingers.loads[0].reader.is_none()
+        assert r.live.stingers.loads[0].report.state == "ready" && reel_shown(r, 0, 3).0 == 20
+        close_stingers(mut r.live.stingers, mut r.live.video)
+    }
+}

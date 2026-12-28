@@ -1,0 +1,28 @@
+namespace freemix.io
+
+test "UVC PTZ: control IDs, native signed steps and independent reads" {
+    assert V4L2_QUERYCTRL == 0xC044_5624 && V4L2_G_CTRL == 0xC008_561B && V4L2_S_CTRL == 0xC008_561C
+    for (kind, id) in [(V4l2Control.Pan, 8u8), (.Tilt, 9), (.Focus, 10), (.AutoFocus, 12), (.Zoom, 13)] {
+        let request = v4l2_query_control(kind)
+        assert request.len() == 68 && request[0] == id && request[1] == 9 && request[2] == 154 && request[3] == 0
+        for n in 4..request.len() { assert request[n] == 0 }
+    }
+    let set = v4l2_control(.Pan, -3600)
+    assert set == [8u8, 9, 154, 0, 240, 241, 255, 255].to_vec()
+    assert v4l2_control_reply(.Tilt, set).is_none() && v4l2_control_reply(.Pan, set[0..7]).is_none()
+    let info = v4l2_query_control(.Pan)
+    v4l2_put(mut info, 4, 1)
+    v4l2_put(mut info, 40, (-360000i32).to_u32())
+    v4l2_put(mut info, 44, 360000)
+    v4l2_put(mut info, 48, 3600)
+    for flags in [0u32, 0x81, 0x82, 0x84, 0x90, 0xc0] {
+        v4l2_put(mut info, 56, flags)
+        assert v4l2_control_range(.Pan, info).is_none()
+    }
+    v4l2_put(mut info, 56, 128)
+    let .Some(axis) = v4l2_control_range(.Pan, info) else { assert false; return }
+    assert axis.min == -100 && axis.max == 100 && axis.read(set) == .Some(-1)
+    assert axis.read(v4l2_control(.Pan, 123)).is_none() && axis.read(v4l2_control(.Pan, 363600)).is_none()
+    v4l2_put(mut info, 48, 0)
+    assert v4l2_control_range(.Pan, info).is_none()
+}

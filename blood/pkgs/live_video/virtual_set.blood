@@ -175,7 +175,7 @@ priv fn virtual_set_frame(
     push_picture(mut pictures, one, 1, 1, [bg.red, bg.green, bg.blue, bg.alpha].to_vec())?
     let at: Option<freemix.animation.ClipPosition> =
         if show.scenes[index].animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
-    for n in draw_order(show.scenes[index].layers) {
+    for n in draw_order(cache.mixes.opacity, c, show, show.scenes[index]) {
         let .Some((layer, row, corners)) = set_layer(cache.mixes.opacity, c, show, show.scenes[index], n, at, set, parts.len())? else { continue }
         let drawn = try set_picture(mut cache, c, show, project, sources, set.scene, layer, corners, depth)
         match move drawn {
@@ -270,7 +270,7 @@ priv fn float_virtual_set(
     push_light(mut pictures, one, float_solid(run, pixel, bg.red, bg.green, bg.blue, bg.alpha)?)?
     let at: Option<freemix.animation.ClipPosition> =
         if show.scenes[index].animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
-    for n in draw_order(show.scenes[index].layers) {
+    for n in draw_order(cache.mixes.opacity, c, show, show.scenes[index]) {
         let .Some((layer, row, corners)) = set_layer(cache.mixes.opacity, c, show, show.scenes[index], n, at, set, parts.len())? else { continue }
         run.held += 1
         if set_whole(c, layer, corners) is .Some(plane) {
@@ -352,8 +352,7 @@ priv fn set_layer(opacity: OpacityFrame, c: Canvas, show: freemix.engine.ShowSta
     n: u64, at: Option<freemix.animation.ClipPosition>, set: freemix.model.VirtualSet, count: u64)
     -> Option<(freemix.model.Layer, Option<freemix.model.VirtualSetLayer>, Option<freemix.model.VirtualSetCorners>)> fails { VideoError } {
     if !scene.layers[n].enabled { return .None }
-    let area = layer_area(c, show, scene.layers[n])?
-    let .Some(layer) = frame_layer(opacity, area, show, scene, scene.layers[n], at)? else { return .None }
+    let .Some((layer, _)) = frame_layer(opacity, c, show, scene, scene.layers[n], at)? else { return .None }
     if count > SET_LAYERS { fail VideoError.GraphLimit }
     let row = set.layer(layer.id)
     let corners: Option<freemix.model.VirtualSetCorners> = if row is .Some(r) { r.corners } else { .None }

@@ -28,12 +28,7 @@ priv fn provided_codes(c: Canvas, f: freemix.types.RawVideo) -> freemix.types.Ra
 pub fn frame_codes(move f: freemix.types.RawVideo) -> freemix.types.RawVideo fails { VideoError } {
     if f.format.pixel == .Rgba8 { return move f }
     let d = f.format.dims
-    if !valid_size(d.width, d.height) || f.format.rate.num == 0 || f.format.rate.den == 0 { fail VideoError.InvalidCanvas }
-    let c = Canvas { width: d.width, height: d.height, design: d, rate: f.format.rate, frame: 0 }
-    let out = provide { Bands.Inline } { provided_codes(c, f)? }
-    out.pts_ns = f.pts_ns
-    out.duration_ns = f.duration_ns
-    move out
+    encoder_frame(f, d.width, d.height, .None)?
 }
 
 /// The provider frame that a hold can keep as it is: its own 16-bit codes are

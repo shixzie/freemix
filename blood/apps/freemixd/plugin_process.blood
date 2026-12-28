@@ -232,9 +232,21 @@ priv fn take_setup_answer(mut w: PluginWorker, id: u64, ok: bool, text: str) fai
     }
 }
 
+// A setup changes the latency of subsequent blocks. The worker must
+// acknowledge every preceding block before that new latency takes effect.
+priv fn expected_plugin_reply(w: PluginWorker, id: u64) -> bool {
+    if !w.greeted { return w.next_id > 1 && id == w.next_id - 1 }
+    if w.trying is .Some((setup, _, _)) && (w.jobs.is_empty() || setup < w.jobs[0].id) { return id == setup }
+    !w.jobs.is_empty() && id == w.jobs[0].id
+}
+
 priv fn take_plugin_message(mut w: PluginWorker, message: freemix.plugins.IpcMessage, mut replies: Vec<PluginReply>)
     fails { PluginFault } {
-    match freemix.plugins.decode_child_signal(message.payload) {
+    let signal = freemix.plugins.decode_child_signal(message.payload)
+    if (signal is .Ready || signal is .Reply { .. } || signal is .RackSamples { .. }) && !expected_plugin_reply(w, message.id) {
+        fail PluginFault.Protocol
+    }
+    match signal {
         .Ready => {
             if w.greeted { fail PluginFault.Protocol }
             w.greeted = true
@@ -244,9 +256,9 @@ priv fn take_plugin_message(mut w: PluginWorker, message: freemix.plugins.IpcMes
             take_setup_answer(mut w, message.id, ok, text)?
         }
         .RackSamples { samples } => {
-            let .Some(job) = w.jobs.try_remove(0) else { fail PluginFault.Protocol }
-            if job.id != message.id || samples.len() != job.frames * 2 { fail PluginFault.Protocol }
+            if w.jobs.is_empty() || w.jobs[0].id != message.id || samples.len() != w.jobs[0].frames * 2 { fail PluginFault.Protocol }
             for v in samples { if !std.f32.is_finite(v) { fail PluginFault.Protocol } }
+            let .Some(job) = w.jobs.try_remove(0) else { fail PluginFault.Protocol }
             replies.push(PluginReply {
                 revision: job.revision, position: job.position.saturating_sub(w.latency), samples: samples.clone(),
             })

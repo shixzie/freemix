@@ -180,3 +180,68 @@ priv fn key_by_rows(
     }
     cut_band(mut data, matte, width, 0, spill, refinement.despill, mask)
 }
+
+test "point key: local scratch and alpha-only spans match separate full planes at odd band boundaries" {
+    let w = 353u64
+    let h = 11u64
+    let input = perf_picture(w, h, 36)
+    let other = perf_picture(w, h, 17)
+    let keys: Vec<KeySpec> = [.Chroma(ChromaKey.new(Rgba8.new(38, 194, 38, 255), 35, 12, 191)),
+        .Luma(LumaKey.new(31, 25, true).with_high(229))]
+    let look = MatteRefinement { clip_black: 17, clip_white: 228, despill: .Blue(157) }
+    for invert in [true, false] {
+        let m = RectMask { x: 3, y: 2, width: 229, height: 5, invert }
+        let masked = input.clone()
+        mask_band(mut masked, w, 0, m)
+        let control = input.clone()
+        apply_refined_matte(mut control, w, h, Vec.filled(w * h, 255u8), .None, MatteRefinement {}, .Some(m))
+        assert masked == control
+        for key in keys {
+            for source in 0..3u64 {
+                let table = MatteTable.new(key, source == 2, look)
+                let spill: Option<KeySpec> = if source == 0 { .Some(key) } else { .None }
+                let matte = if source == 0 { key_matte(input, key, false) } else { key_matte(other, key, source == 2) }
+                let slow = input.clone()
+                apply_refined_matte(mut slow, w, h, move matte, spill, look, .Some(m))
+                let fast = input.clone()
+                for row in [0u64, 4, 8] {
+                    let a = row * w * 4
+                    let b = std.num.min(row + 4, h) * w * 4
+                    if source == 0 { table.cut_local(mut fast[a..b], [], w, row, spill, .Some(m)) }
+                    else { table.cut_local(mut fast[a..b], other[a..b], w, row, spill, .Some(m)) }
+                }
+                assert fast == slow
+            }
+        }
+    }
+}
+
+test "matte windows: sparse min and max and banded box sums match exhaustive clipped neighbourhoods" {
+    assert choke_step(0, 8) == 1 && choke_step(1, 8) == 3 && choke_step(4, 8) == 4 && choke_step(8, 8) == 0
+    for (w, h) in [(1u64, 1u64), (3, 15), (37, 19), (79, 67)] {
+        let src = Vec.zeroed_u8(w * h)
+        for i in 0..src.len() { src[i] = ((i * i * 31 + i * 83 + 17 * (i / w)) % 251).to_u8() }
+        for r in [0u64, 1, 2, 3, 4, 7, 8, 9, 13, 25, 32, 80] {
+            for erode in [true, false] {
+                let across = Vec.zeroed_u8(src.len())
+                let matte = src.clone()
+                let covered = 0u64
+                while covered < r {
+                    let step = choke_step(covered, r)
+                    assert step > 0 && step <= r - covered
+                    choke_across(matte, w, erode, mut across, step)
+                    for y in 0..h { choke_down(across, w, h, erode, y, mut matte[y * w..(y + 1) * w], step) }
+                    covered += step
+                }
+                let direct = choke_axis(src, h, w, w, 1, r, erode)
+                assert matte == choke_axis(direct, w, h, 1, w, r, erode)
+            }
+            let soft = Vec.zeroed_u8(src.len())
+            for k in 0..(h + 4) / 5 {
+                let start = k * 5
+                soften_band(src, w, h, r, start, mut soft[start * w..std.num.min(start + 5, h) * w])
+            }
+            assert soft == soften_matte(src, w, h, r)
+        }
+    }
+}

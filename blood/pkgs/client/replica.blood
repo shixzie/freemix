@@ -270,6 +270,16 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
         // CueSync owns these pages. The replica advances its cursor with
         // the rest of this revision, even when the desk is closed.
         .CueChanged { .. } => (),
+        .EditLockChanged { edit_locks, history } => {
+            for id in edit_locks.inputs {
+                if !(snapshot.inputs.any { row => row.input == id }) {
+                    fail ClientError.InvalidEvent { reason: "padlock names an unknown input" }
+                }
+            }
+            snapshot.edit_locks = edit_locks
+            snapshot.edit_history = history
+            replica.last_edit_history = .Some(history)
+        }
         .InputLifecycleChanged { change, history } => {
             apply_catalogue(mut replica, mut snapshot, change)?
             snapshot.edit_history = history
@@ -384,28 +394,10 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
                 fail ClientError.InvalidEvent { reason: "remove names an unknown input" }
             }
             snapshot.inputs = remaining
-            let frozen: Vec<freemix.protocol.WireInputId> = Vec.new()
-            for item in snapshot.frozen_inputs {
-                if item != input {
-                    frozen.push(item)
-                }
-            }
-            snapshot.frozen_inputs = frozen
+            snapshot.frozen_inputs.retain { id => id != input }
             snapshot.freeze_states.retain { row => row.input != input }
-            let locked: Vec<freemix.protocol.WireInputId> = Vec.new()
-            for item in snapshot.edit_locks.inputs {
-                if item != input {
-                    locked.push(item)
-                }
-            }
-            snapshot.edit_locks.inputs = locked
-            let delays: Vec<freemix.protocol.WireInputVideoDelay> = Vec.new()
-            for item in snapshot.input_video_delays {
-                if item.input != input {
-                    delays.push(item)
-                }
-            }
-            snapshot.input_video_delays = delays
+            snapshot.edit_locks.inputs.retain { id => id != input }
+            snapshot.input_video_delays.retain { row => row.input != input }
             if (try snapshot.validate_routes()).is_err() || (try snapshot.validate_banks()).is_err() {
                 fail ClientError.InvalidEvent { reason: "input still in use by an output" }
             }
@@ -613,7 +605,7 @@ priv fn is_projection(kind: str) -> bool {
         | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed"
         | "display_output_changed" | "logical_output_changed" | "replay_changed" | "reel_changed" | "reel_removed"
         | "secondary_mix_changed" | "secondary_mix_live" | "stinger_slots_changed" | "playlist_changed"
-        | "paged_changed" | "media_changed" | "script_changed" | "script_removed" | "script_run_changed" => true,
+        | "paged_changed" | "media_changed" | "script_changed" | "script_removed" | "script_run_changed" | "edit_lock_changed" => true,
         _ => false,
     }
 }

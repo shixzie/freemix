@@ -16,6 +16,7 @@ priv struct Machine {
     variables: Vec<(str, ScriptValue)>,
     instructions: u32,
     actions: u32,
+    part: PartActions = PartActions {},
     waits: u32,
     wait_frames: u32,
     /// The path to a `wait` being unwound, innermost first.
@@ -460,7 +461,7 @@ priv fn Machine.statement(mut m: Machine, statement: Statement) -> Result<Flow, 
             m.permit(.Pause, statement.at)?
             return m.wait(frames, statement.at)
         }
-        .Action { verb, effect, arguments } => {
+        .Action { verb, effect, arguments, answer } => {
             m.permit(.Act(verb), statement.at)?
             let values: Vec<(ScriptValue, Span)> = []
             for argument in arguments {
@@ -475,17 +476,9 @@ priv fn Machine.statement(mut m: Machine, statement: Statement) -> Result<Flow, 
                     "the script ran more than ${m.limits.actions} actions",
                 ))
             }
-            match try_host_act(action) {
-                .Some(message) => {
-                    return Result.Err(ScriptFailure.new(
-                        FailureKind.Refused,
-                        statement.at,
-                        message,
-                    ))
-                }
-                .None => {}
-            }
+            let taken = submit_action(mut m.part, action, answer.is_some(), statement.at)?
             m.actions += 1u32
+            if answer is .Some(name) { m.assign(name, .Bool(taken), statement.at)? }
         }
     }
     Result.Ok(Flow.Next)

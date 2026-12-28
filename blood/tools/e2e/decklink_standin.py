@@ -38,6 +38,8 @@ if "-list_formats" in args:
         sys.exit(1)
     err("[decklink @ 0x1] Supported formats for '%s':\n\tformat_code\tdescription" % args[-1])
     for code, size, rate, field in FORMATS:
+        if code == "test" and os.path.exists(f"{HERE}/{args[-1]}.no-test-mode"):
+            continue
         err("\n\t%s\t\t%s at %s fps%s" % (code, size, rate, field))
     err("\n")
     sys.exit(1)

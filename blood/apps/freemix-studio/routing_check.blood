@@ -83,4 +83,42 @@ priv fn check_routes() -> bool needs { OutputKit, StudioWords } fails { OutputsE
     paint_board(mut b, view, 14)
     selected(b.panel.screens.mode).is_none() && selected(b.panel.screens.source).is_none()
         && selected(b.panel.screens.scaling).is_none() && selected(b.panel.screens.hdr).is_none()
+        && check_projection_controls(mut b, screen)
+}
+
+priv fn check_projection_controls(mut b: Board, panel: freemix.protocol.DisplayInventoryEntry)
+    -> bool needs { OutputKit, StudioWords } {
+    let view = freemix.studio_admin.OutputView { online: true, can_inspect: true, revision: 7, role: "graphics" }
+    let info = freemix.protocol.DisplayInventory {
+        presenter: true, error: .None, displays: [panel.clone()],
+        settings: .Some(freemix.protocol.DisplaySettings { revision: 7, saved: [], overridden: false }),
+    }
+    paint_board(mut b, view, 20, .Some(info.clone()))
+    if !OutputKit.enabled(b.panel.screens.projection.view) || !OutputKit.enabled(b.panel.screens.guides.view) { return false }
+    pick_value(b.panel.screens.guides, true)
+    pick_value(b.panel.screens.projection, DisplayPicture.Grid)
+    paint_board(mut b, view, 21, .Some(info.clone()))
+    OutputKit.click(b.panel.screens.edit.save, .None)
+    let save = take_input(mut b, view, 22)
+    if save.actions.len() != 1 { return false }
+    let .Display { slot: .Primary, config: .Some(config), revision: 7 } = save.actions[0] else { return false }
+    if config.display != .Id(panel.id.clone()) || config.show_guides != .Some(true) || !(config.projection is .Some(p) && p.test_grid) { return false }
+    view.revision = 8
+    info.settings = .Some(freemix.protocol.DisplaySettings { revision: 8, saved: [
+        freemix.protocol.DisplayBinding { slot: .Primary, config: config.clone() },
+    ], overridden: false })
+    paint_board(mut b, view, 23, .Some(info.clone()))
+    if selected(b.panel.screens.projection) != .Some(.Grid) || OutputKit.enabled(b.panel.screens.edit.save) { return false }
+    pick_value(b.panel.screens.projection, DisplayPicture.Mapped)
+    paint_board(mut b, view, 24, .Some(info.clone()))
+    if !(draft_display(b.panel.screens) is .Some(next) && next.show_guides == .Some(true) && next.projection is .Some(p) && !p.test_grid) { return false }
+    info.displays[0].id = "replacement"
+    paint_board(mut b, view, 25, .Some(info.clone()))
+    OutputKit.choose(b.panel.screens.screen.view, 0)
+    if draft_display(b.panel.screens).is_some() { return false }
+    paint_board(mut b, view, 26, .Some(info.clone()))
+    if selected(b.panel.screens.projection) != .Some(.Direct) || selected(b.panel.screens.guides) != .Some(false) { return false }
+    view.can_inspect = false
+    paint_board(mut b, view, 27, .Some(info))
+    !OutputKit.enabled(b.panel.screens.projection.view) && !OutputKit.enabled(b.panel.screens.guides.view) && b.panel.screens.saved.is_none()
 }

@@ -9,7 +9,7 @@ pub const MAX_DECLICK_FRAMES: u64 = 4_800
 /// Largest drift correction bound in ppm.
 pub const MAX_DRIFT_CORRECTION_PPM: i64 = 50_000
 /// Fixed-point phase unit (Q24).
-pub const PHASE_ONE: u64 = 16_777_216
+pub const PHASE_ONE: u64 = freemix.types.AUDIO_PHASE_ONE
 /// Maximum block frames for the preallocated stereo resampler scratch.
 pub const MAX_STEREO_RESAMPLE_IN_FRAMES: u64 = 1_024
 /// Maximum output frames for the stereo resampler scratch (24x upsample worst case).
@@ -170,8 +170,8 @@ pub fn source_sync_default_config(input_hz: u64, output_hz: u64) -> SourceSyncCo
         min_fill_frames: 512,
         max_fill_frames: 4_096,
         capacity_frames: 8_192,
-        drift_limit_ppm: 5_000,
-        drift_slew_ppm: 50,
+        drift_limit_ppm: freemix.types.AUDIO_DRIFT_PPM,
+        drift_slew_ppm: freemix.types.AUDIO_SLEW_PPM,
         declick_frames: 240,
         max_gap_fill_frames: 480,
         max_overlap_trim_frames: 480,
@@ -234,7 +234,7 @@ pub struct SyncTelemetry {
     pub trimmed_frames: u64
 }
 
-/// Async-source synchronizer: rational phase tracking, buffer-fill PI drift
+/// Async-source synchronizer: rational phase tracking, buffer-fill drift
 /// correction bounded to `drift_limit_ppm`, bounded latency window, and
 /// declick ramps around primed playback.
 pub struct SourceSyncState {
@@ -242,8 +242,7 @@ pub struct SourceSyncState {
     ring: AudioRing
     cursor: u64
     phase_q24: u64
-    correction_ppm: i64
-    smoothed_fill: f64
+    drift: freemix.types.AudioDrift
     primed: bool
     fade_remaining: u64
     next_source_index: u64
@@ -265,8 +264,7 @@ pub fn SourceSyncState.new(config: SourceSyncConfig, instance_id: u64) -> Source
         ring: ring,
         cursor: 0,
         phase_q24: 0,
-        correction_ppm: 0,
-        smoothed_fill: config.target_fill_frames.to_f64(),
+        drift: freemix.types.AudioDrift.new(),
         primed: false,
         fade_remaining: 0,
         next_source_index: 0,
@@ -283,7 +281,7 @@ pub fn SourceSyncState.new(config: SourceSyncConfig, instance_id: u64) -> Source
 
 pub fn SourceSyncState.fill_frames(s: SourceSyncState) -> u64 { s.ring.len_frames() }
 
-pub fn SourceSyncState.correction_ppm(s: SourceSyncState) -> i64 { s.correction_ppm }
+pub fn SourceSyncState.correction_ppm(s: SourceSyncState) -> i64 { s.drift.ppm }
 
 pub fn SourceSyncState.is_primed(s: SourceSyncState) -> bool { s.primed }
 
@@ -304,100 +302,62 @@ pub fn SourceSyncState.telemetry(s: SourceSyncState) -> SyncTelemetry {
     }
 }
 
-priv fn enforce_latency_window(mut s: SourceSyncState) -> (u64, u64) {
-    let fill = s.ring.len_frames()
-    if fill > s.config.max_fill_frames {
-        let drop = fill - s.config.target_fill_frames
-        let dropped = s.ring.discard_frames(drop)
-        s.overruns += 1
-        s.trimmed_frames += dropped
-        return (dropped, 0)
-    }
-    (0, 0)
+/// The next read starts a new interval. A latency trim keeps the recent
+/// samples while a clock jump or starvation leaves nothing to replay.
+priv fn lose_clock(mut s: SourceSyncState, clear: bool = true) {
+    if clear { s.ring.clear() }
+    s.cursor = 0
+    s.phase_q24 = 0
+    s.primed = false
+    s.fade_remaining = 0
+    s.drift = freemix.types.AudioDrift.new()
 }
 
-/// Append contiguous input samples, trimming oldest audio if the latency
-/// window's upper bound is exceeded.
 pub fn SourceSyncState.push_block(mut s: SourceSyncState, samples: [f32]) -> SyncPushReport {
-    let pushed = s.ring.push_frames(samples)
-    s.pushes += 1
-    if !s.has_index {
-        s.next_source_index = pushed
-        s.has_index = true
-    } else {
-        s.next_source_index = s.next_source_index.saturating_add(pushed)
-    }
-    let (trimmed, concealed) = enforce_latency_window(mut s)
-    SyncPushReport {
-        pushed_frames: pushed,
-        trimmed_frames: trimmed,
-        concealed_frames: concealed,
-        spliced: false,
-        fill_frames: s.ring.len_frames(),
-    }
+    let index = s.next_source_index
+    s.push_stamped(samples, index)
 }
 
-/// Push a block stamped with its source-clock start index, handling forward
-/// gaps (concealed with silence), backward overlaps (trimmed), and large
-/// jumps (flush and resync).
+/// In order the stream consists of the queue, a possible gap, then new
+/// samples. Select the suffix to keep before copying anything. A burst
+/// can exceed the whole ring, but its newest sample must still be heard.
 pub fn SourceSyncState.push_stamped(mut s: SourceSyncState, samples: [f32], source_index: u64) -> SyncPushReport {
-    let trimmed: u64 = 0
-    let concealed: u64 = 0
-    let spliced = false
-    let start: u64 = 0
-    if s.has_index {
-        if source_index == s.next_source_index {
-            // Contiguous.
-        } else if source_index > s.next_source_index {
-            let gap = source_index - s.next_source_index
-            if gap <= s.config.max_gap_fill_frames {
-                let w = s.ring.push_silence(gap)
-                concealed += w
-                s.concealed_frames += w
-                s.next_source_index += w
-            } else {
-                s.ring.clear()
-                s.cursor = 0
-                s.phase_q24 = 0
-                s.primed = false
-                s.resyncs += 1
-                s.next_source_index = source_index
-                spliced = true
-            }
-        } else {
-            let overlap = s.next_source_index - source_index
-            if overlap <= s.config.max_overlap_trim_frames && overlap <= samples.len() {
-                start = overlap
-                trimmed += overlap
-                s.trimmed_frames += overlap
-                s.next_source_index = source_index + overlap
-            } else {
-                s.ring.clear()
-                s.cursor = 0
-                s.phase_q24 = 0
-                s.primed = false
-                s.resyncs += 1
-                s.next_source_index = source_index
-                spliced = true
-            }
-        }
-    } else {
-        s.has_index = true
-        s.next_source_index = source_index
+    let expected = if s.has_index { s.next_source_index } else { source_index }
+    let gap = source_index.saturating_sub(expected)
+    let overlap = expected.saturating_sub(source_index)
+    let spliced = gap > s.config.max_gap_fill_frames || overlap > s.config.max_overlap_trim_frames
+    if spliced {
+        lose_clock(mut s)
+        s.resyncs += 1
+        gap = 0
+        overlap = 0
     }
-    let body = samples[start..samples.len()]
-    let pushed = s.ring.push_frames(body)
-    s.next_source_index = s.next_source_index.saturating_add(pushed)
+    let end = source_index.saturating_add(samples.len())
+    s.next_source_index = if spliced { end } else { std.num.max(expected, end) }
+    s.has_index = true
+    let start = min_u64(samples.len(), overlap)
+    let trimmed = start
+    let total = s.ring.len_frames().saturating_add(gap).saturating_add(samples.len() - start)
+    if total > s.config.max_fill_frames {
+        let keep = s.config.target_fill_frames
+        start = std.num.max(start, samples.len().saturating_sub(keep))
+        keep -= samples.len() - start
+        gap = min_u64(gap, keep)
+        keep -= gap
+        let drop = s.ring.len_frames() - keep
+        let _ = s.ring.discard_frames(drop)
+        trimmed = trimmed.saturating_add(total - s.config.target_fill_frames)
+        s.overruns += 1
+        lose_clock(mut s, false)
+    }
+    let concealed = s.ring.push_silence(gap)
+    let pushed = s.ring.push_frames(samples[start..samples.len()])
     s.pushes += 1
-    let (win_trim, win_conceal) = enforce_latency_window(mut s)
-    trimmed += win_trim
-    concealed += win_conceal
+    s.trimmed_frames = s.trimmed_frames.saturating_add(trimmed)
+    s.concealed_frames = s.concealed_frames.saturating_add(concealed)
     SyncPushReport {
-        pushed_frames: pushed,
-        trimmed_frames: trimmed,
-        concealed_frames: concealed,
-        spliced: spliced,
-        fill_frames: s.ring.len_frames(),
+        pushed_frames: pushed, trimmed_frames: trimmed, concealed_frames: concealed,
+        spliced, fill_frames: s.ring.len_frames(),
     }
 }
 
@@ -411,31 +371,6 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
         while f < requested { out[f] = 0.0; f += 1 }
     }
     let render_n = min_u64(requested, MAX_SOURCE_SYNC_PULL_FRAMES)
-    let fill_before = s.ring.len_frames()
-    // PI-style fill controller: positive ppm speeds up consumption when the
-    // buffer is above target.
-    let alpha: f64 = 0.05
-    s.smoothed_fill = s.smoothed_fill + (fill_before.to_f64() - s.smoothed_fill) * alpha
-    let err = s.smoothed_fill - s.config.target_fill_frames.to_f64()
-    let target_fill = if s.config.target_fill_frames == 0 { 1.0 } else { s.config.target_fill_frames.to_f64() }
-    let limit = s.config.drift_limit_ppm.to_f64()
-    let desired = err * limit / target_fill
-    if desired > limit { desired = limit }
-    if desired < -limit { desired = -limit }
-    let desired_i = desired.to_i64()
-    let slew = if s.config.drift_slew_ppm < 1 { 1 } else { s.config.drift_slew_ppm }
-    let delta = desired_i - s.correction_ppm
-    if delta > slew { delta = slew }
-    if delta < -slew { delta = -slew }
-    s.correction_ppm += delta
-    if s.correction_ppm > s.config.drift_limit_ppm { s.correction_ppm = s.config.drift_limit_ppm }
-    if s.correction_ppm < -s.config.drift_limit_ppm { s.correction_ppm = -s.config.drift_limit_ppm }
-    // Q24 step = base * (1 + ppm / 1e6)
-    let base_q24 = s.config.input_rate_hz * PHASE_ONE / s.config.output_rate_hz
-    let adj_num = base_q24.to_i64() * s.correction_ppm / 1_000_000
-    let step = base_q24.to_i64() + adj_num
-    if step < 1 { step = 1 }
-    let step_q24 = step.to_u64()
 
     let underrun = false
     let rendered = render_n
@@ -456,11 +391,14 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
                 underrun: false,
                 fade_frames_applied: 0,
                 fill_frames: s.ring.len_frames(),
-                correction_ppm: s.correction_ppm,
+                correction_ppm: s.drift.ppm,
                 within_window: true,
             }
         }
     }
+    let base = s.config.input_rate_hz * PHASE_ONE / s.config.output_rate_hz
+    let step_q24 = s.drift.step(base, s.ring.len_frames(), s.config.target_fill_frames,
+        s.config.drift_limit_ppm, s.config.drift_slew_ppm)
     while f < render_n {
         let avail = s.ring.len_frames()
         if avail < s.cursor + 2 {
@@ -476,11 +414,7 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
                 out[index] *= (fade - 1 - j).to_f32() / fade.to_f32()
             }
             fade_applied = min_u64(f, fade_applied + fade)
-            s.ring.clear()
-            s.primed = false
-            s.cursor = 0
-            s.phase_q24 = 0
-            s.fade_remaining = 0
+            lose_clock(mut s)
             while f < requested { out[f] = 0.0; f += 1 }
             break
         }
@@ -515,7 +449,7 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
         underrun: underrun,
         fade_frames_applied: fade_applied,
         fill_frames: fill_after,
-        correction_ppm: s.correction_ppm,
+        correction_ppm: s.drift.ppm,
         within_window: fill_after <= s.config.max_fill_frames,
     }
 }

@@ -66,8 +66,10 @@ test "replay surface: motion needs a replay role and a deck of this show, and le
             for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio] { assert session.move_deck(core, session_caller(role), 12, one) == .Refused }
             // Camera 1 is no deck.
             assert session.move_deck(core, session_caller(.Replay), 1, one) == .Refused
+            // A controller's late release cannot move a different deck.
+            assert session.move_deck(core, session_caller(.Replay), 12, .Shuttle { permille: 0 }, .Some(.A)) == .Refused
             assert ReplayDesk.health().queued_actions == 0
-            let .Started(ticket) = session.move_deck(core, session_caller(.Replay), 12, one) else { assert false; return }
+            let .Started(ticket) = session.move_deck(core, session_caller(.Replay), 12, one, .Some(.B)) else { assert false; return }
             assert motion_result(ticket) == .Pending
             consume_queue(mut w)
             assert motion_result(ticket) == .Applied && motion_result(ticket) == .Refused
@@ -114,6 +116,46 @@ test "replay surface: orders of a deck need a replay role and leave no receipt" 
                 assert brief.mark_in == marked && brief.decks[0].moving == moving
             }
             assert core.journal_sequence == journal && core.revision() == 0
+        }
+    }
+}
+
+test "replay surface: one sound choice survives reopen with both deck policies intact" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let config = session_config("/audio")
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), session_project()?)?
+        provide { ReplayDesk.Live(config.clone()) } {
+            let w = mount_worker(config)?
+            let session = ReplaySession.attach(mut core, config)?
+            let caller = session_caller(.Replay)
+            let order = freemix.server.ReplayDeckOrder.Sound { camera: .Some(wid(2)) }
+            let web = freemix.ingress.CallerContext { web: true, ..caller }
+            for denied in [session_caller(.Viewer), session_caller(.Audio), session_caller(.Graphics), web] {
+                assert session.order_deck(core, denied, order) == .Refused
+            }
+            assert session.order_deck(core, caller, .Sound { camera: .Some(wid(3)) }) == .Refused
+            assert ReplayDesk.health().queued_actions == 0
+            w.decks.a.audio.variable_speed = .PitchCorrect
+            w.decks.b.audio.gain_milli_db = -6_000
+            let .Started(ticket) = session.order_deck(core, caller, order) else { assert false; return }
+            consume_queue(mut w)
+            assert deck_order_result(ticket) == .Applied
+            assert w.decks.a.audio.source == .Camera(cam(2)) && w.decks.b.audio.source == .Camera(cam(2))
+            assert w.decks.a.audio.variable_speed == .PitchCorrect && w.decks.b.audio.gain_milli_db == -6_000
+            let again = mount_worker(config)?
+            assert again.decks.a.audio == w.decks.a.audio && again.decks.b.audio == w.decks.b.audio
+            let .Started(follow) = session.order_deck(core, caller, .Sound { camera: .None }) else { assert false; return }
+            consume_queue(mut w)
+            assert deck_order_result(follow) == .Applied
+            // A previously approved camera can be removed before a ticket
+            // reaches the worker. Refuse it on both channels.
+            let change = ReplayDesk.submit(.SetRecording { cameras: [cam(1)], retention_seconds: 600 })?
+            let .Started(late) = session.order_deck(core, caller, order) else { assert false; return }
+            consume_queue(mut w)
+            assert ReplayDesk.answer(change) == .Done(.Done) && deck_order_result(late) == .Refused
+            assert w.decks.a.audio.source == .FollowAngle && w.decks.b.audio.source == .FollowAngle
+            assert core.revision() == 0 && core.journal_sequence == 0
         }
     }
 }

@@ -3,16 +3,41 @@ namespace freemix.replay_io
 pub const REPLAY_AUDIO_RATE: u64 = 48_000
 /// Timestamps beyond this (95 years in nanoseconds) are refused, which keeps sample arithmetic exact.
 pub const REPLAY_MAX_PTS_NS: i64 = 3_000_000_000_000_000_000
-/// One second of stereo audio in one frame, the most a 1 fps source delivers.
+/// One second of audio in one frame, the most a 1 fps source delivers.
 pub const REPLAY_MAX_FRAME_SAMPLES: u64 = 48_000
+priv const MAX_SEGMENT_NS: u64 = 60_000_000_000
+priv const MAX_SEGMENT_BYTES: u64 = 68_719_476_736
 
-/// Sizes are of raw RGBA8: 1080p is 8.3 MB a frame, so about 500 MB/s per camera at 60 fps.
+/// An explicit station grant. The catalog records an opaque identity for
+/// the directory. No persisted value can grant access to a host path.
+@derive(Eq, Show)
+pub struct ReplayCameraDir {
+    pub camera: freemix.replay.CameraId
+    pub dir: str
+}
+
+/// An opaque equality check on the station's approved source. This never
+/// authorizes a connection. The all-zero identity denotes ordinary RGBA.
+@derive(Copy, Eq, Show)
+pub struct ReplayVmxSource {
+    pub camera: freemix.replay.CameraId
+    pub identity: [u64; 2]
+}
+
+/// Sizes count stored bytes. Ordinary RGBA8 at 1080p is 8.3 MB a frame,
+/// about 500 MB/s per camera at 60 fps. VMX uses the original packet size.
 @derive(Eq, Show)
 pub struct ReplayStoreConfig {
     /// Absolute directory owned by one store. It is created when missing.
     pub dir: str
     /// Up to `freemix.replay.MAX_REPLAY_SOURCES` cameras.
     pub cameras: Vec<freemix.replay.CameraId>
+    /// These cameras can supply only verified compressed pictures.
+    pub vmx: Vec<ReplayVmxSource> = []
+    /// Existing dedicated directories. Other cameras stay in dir/media.
+    pub camera_dirs: Vec<ReplayCameraDir> = []
+    /// Interleaved 48 kHz channels captured per camera and delivered to a deck.
+    pub audio_channels: u64 = 2
     /// Every media file together never exceeds this.
     pub max_bytes: u64
     /// Unprotected media older than this is deleted even when there is room.
@@ -36,8 +61,8 @@ pub const REPLAY_HOLD_NS: i64 = 500_000_000
 pub struct ReplayFrameInfo {
     pub camera: freemix.replay.CameraId
     pub at_ns: i64
-    /// Nominal length of the frame. A next frame joins without a gap if it is at most `REPLAY_HOLD_NS` or twice
-    /// this later.
+    /// Nominal length of the frame. Ordinary pictures hold up to `REPLAY_HOLD_NS`
+    /// or twice this duration. Direct VMX never holds across a missing packet.
     pub duration_ns: u64
     pub width: u64
     pub height: u64
@@ -122,7 +147,7 @@ priv fn bad_frame(detail: str) fails { ReplayIoError } {
     fail ReplayIoError.InvalidFrame { detail: detail.clone() }
 }
 
-pub fn check_replay_config(c: ReplayStoreConfig) fails { ReplayIoError } {
+priv fn check_media_grants(c: ReplayStoreConfig) fails { ReplayIoError } {
     if !c.dir.starts_with("/") || c.dir.ends_with("/") || c.dir.len() > 800 { bad_config("dir must be absolute")? }
     if c.cameras.len() == 0 || c.cameras.len() > freemix.replay.MAX_REPLAY_SOURCES {
         bad_config("cameras must be 1 to ${freemix.replay.MAX_REPLAY_SOURCES}")?
@@ -133,13 +158,20 @@ pub fn check_replay_config(c: ReplayStoreConfig) fails { ReplayIoError } {
             if c.cameras[i] == c.cameras[j] { bad_config("camera is listed twice")? }
         }
     }
+    check_camera_dirs(c)?
+    check_vmx_sources(c)?
     if c.recordings.len() > 64 { bad_config("too many recording directories")? }
     for dir in c.recordings {
         if !dir.starts_with("/") || dir.len() > 800 { bad_config("a recording directory must be absolute")? }
     }
     if c.music is .Some(dir) { if !dir.starts_with("/") || dir.ends_with("/") || dir.len() > 800 { bad_config("the music directory must be absolute")? } }
-    if c.segment_ns < 100_000_000 || c.segment_ns > 60_000_000_000 { bad_config("segment_ns must be 0.1 s to 60 s")? }
-    if c.segment_bytes < 4096 || c.segment_bytes > 68_719_476_736 { bad_config("segment_bytes must be 4 KiB to 64 GiB")? }
+}
+
+pub fn check_replay_config(c: ReplayStoreConfig) fails { ReplayIoError } {
+    if c.audio_channels != 2 && c.audio_channels != 4 { bad_config("replay audio needs two or four channels")? }
+    check_media_grants(c)?
+    if c.segment_ns < 100_000_000 || c.segment_ns > MAX_SEGMENT_NS { bad_config("segment_ns must be 0.1 s to 60 s")? }
+    if c.segment_bytes < 4096 || c.segment_bytes > MAX_SEGMENT_BYTES { bad_config("segment_bytes must be 4 KiB to 64 GiB")? }
     if c.max_age_ns < c.segment_ns || c.max_age_ns > 2_592_000_000_000_000 { bad_config("max_age_ns must be segment_ns to 30 days")? }
     // Files being written cannot be evicted, so each camera needs room for one of those and one more.
     if c.max_bytes > 1_125_899_906_842_624 || c.max_bytes < 2 * c.cameras.len() * c.segment_bytes {

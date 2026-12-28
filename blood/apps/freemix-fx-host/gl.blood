@@ -14,17 +14,18 @@ pub struct Gl {
     gen_frames: u64, bind_frame: u64, is_frame: u64, attach: u64, status: u64,
     view: u64, colour: u64, clear: u64, read: u64, text: u64, error: u64,
     enable: u64, disable: u64, mask: u64, depth_mask: u64, blend: u64, program: u64, vertices: u64, buffer: u64, active: u64, store: u64, sampler: u64
-    copy: u64
+    copy: u64, update: u64
 }
 
 /// Opens OpenGL 4.1 core without a window, and starts the GLEW that plug-ins on Linux share.
-priv fn open_gl() -> Gl needs { FxSys, freemix.dynlib.Loader } fails { Stuck } {
-    try { open_gl_here(true)? } catch { Stuck { what, .. } => fail Stuck { what: "no OpenGL 4.1: ${what}", code: 25 } }
+priv fn open_gl(for_ffgl: bool) -> Gl needs { FxSys, freemix.dynlib.Loader } fails { Stuck } {
+    try { open_gl_here(for_ffgl)? } catch { Stuck { what, .. } => fail Stuck { what: "no OpenGL 4.1: ${what}", code: 25 } }
 }
 
 priv fn open_gl_here(for_ffgl: bool) -> Gl needs { FxSys, freemix.dynlib.Loader } fails { Stuck } {
     let egl = load("libEGL.so.1")?
     let s = Scratch { at: memory(SCRATCH_BYTES)? }
+    defer FxSys.fx_free(s.at)
     // EGL_PLATFORM_SURFACELESS_MESA.
     let display = FxSys.egl_display(symbol(egl, "eglGetPlatformDisplay")?, 0x31dd, 0, 0)
     if display == 0 { fail Stuck { what: "no display without a window" } }
@@ -43,7 +44,7 @@ priv fn open_gl_here(for_ffgl: bool) -> Gl needs { FxSys, freemix.dynlib.Loader 
     for name in ["glGenTextures", "glBindTexture", "glIsTexture", "glTexImage2D", "glTexParameteri", "glGenFramebuffers", "glBindFramebuffer",
         "glIsFramebuffer", "glFramebufferTexture2D", "glCheckFramebufferStatus", "glViewport", "glClearColor", "glClear", "glReadPixels",
         "glGetString", "glGetError", "glEnable", "glDisable", "glColorMask", "glDepthMask", "glBlendFunc", "glUseProgram", "glBindVertexArray",
-        "glBindBuffer", "glActiveTexture", "glPixelStorei", "glBindSampler"] {
+        "glBindBuffer", "glActiveTexture", "glPixelStorei", "glBindSampler", "glTexSubImage2D"] {
         s.used = 0
         let at = FxSys.egl_find(finder, s.text(name)?)
         if at == 0 { fail Stuck { what: "no ${name}" } }
@@ -57,7 +58,7 @@ priv fn open_gl_here(for_ffgl: bool) -> Gl needs { FxSys, freemix.dynlib.Loader 
     let gl = Gl { finder, display, context, current, gen_textures: f[0], bind_texture: f[1], is_texture: f[2], image: f[3], set_texture: f[4], gen_frames: f[5],
         bind_frame: f[6], is_frame: f[7], attach: f[8], status: f[9], view: f[10], colour: f[11], clear: f[12], read: f[13], text: f[14], error: f[15],
         enable: f[16], disable: f[17], mask: f[18], depth_mask: f[19], blend: f[20], program: f[21], vertices: f[22], buffer: f[23], active: f[24],
-        store: f[25], sampler: f[26], copy: symbol(load("libc.so.6")?, "memcpy")? }
+        store: f[25], sampler: f[26], update: f[27], copy: symbol(load("libc.so.6")?, "memcpy")? }
     gl.settle()
     gl
 }
@@ -93,6 +94,7 @@ pub fn Gl.settle(gl: Gl) needs { FxSys } {
 
 pub fn Gl.fresh(gl: Gl, code: u64) -> u32 needs { FxSys } fails { Stuck } {
     let s = Scratch { at: memory(16)? }
+    defer FxSys.fx_free(s.at)
     FxSys.gl_names(code, 1, s.at)
     let out: [u8; 4] = [0u8; 4]
     let _ = FxSys.fx_get(mut out, s.at, 4)
@@ -101,30 +103,36 @@ pub fn Gl.fresh(gl: Gl, code: u64) -> u32 needs { FxSys } fails { Stuck } {
 
 /// A texture and the framebuffer that draws into it.
 @derive(Copy)
-pub struct Sheet { texture: u32 = 0, frame: u32 = 0, width: u64 = 0, height: u64 = 0 }
+pub struct Sheet { texture: u32 = 0, frame: u32 = 0, width: u64 = 0, height: u64 = 0, floating: bool = false }
 
 /// The same sheet when it still exists at this size, or a new one: a plug-in may have deleted it.
-pub fn Gl.sheet(gl: Gl, old: Sheet, width: u64, height: u64) -> Sheet needs { FxSys } fails { Stuck } {
-    if old.width == width && old.height == height && FxSys.gl_is(gl.is_texture, old.texture) & 255 != 0 && FxSys.gl_is(gl.is_frame, old.frame) & 255 != 0 {
+pub fn Gl.sheet(gl: Gl, old: Sheet, width: u64, height: u64, floating: bool = false) -> Sheet needs { FxSys } fails { Stuck } {
+    if old.width == width && old.height == height && old.floating == floating && FxSys.gl_is(gl.is_texture, old.texture) & 255 != 0 && FxSys.gl_is(gl.is_frame, old.frame) & 255 != 0 {
         FxSys.gl_two(gl.bind_frame, FRAME, old.frame)
         FxSys.gl_attach(gl.attach, FRAME, 0x8ce0, TEXTURE, old.texture, 0)
         if FxSys.gl_is(gl.status, FRAME) == 0x8cd5 { return old }
     }
-    let sheet = Sheet { texture: gl.fresh(gl.gen_textures)?, frame: gl.fresh(gl.gen_frames)?, width, height }
-    gl.fill(sheet.texture, width, height, 0)
+    let sheet = Sheet { texture: gl.fresh(gl.gen_textures)?, frame: gl.fresh(gl.gen_frames)?, width, height, floating }
+    gl.allocate(sheet)
     FxSys.gl_two(gl.bind_frame, FRAME, sheet.frame)
     FxSys.gl_attach(gl.attach, FRAME, 0x8ce0, TEXTURE, sheet.texture, 0)
     if FxSys.gl_is(gl.status, FRAME) != 0x8cd5 { fail Stuck { what: "no framebuffer of ${width}x${height}", code: 25 } }
     sheet
 }
 
-pub fn Gl.fill(gl: Gl, texture: u32, width: u64, height: u64, pixels: u64) needs { FxSys } {
-    FxSys.gl_two(gl.bind_texture, TEXTURE, texture)
-    FxSys.gl_image(gl.image, TEXTURE, 0, 0x8058, width.to_i32(), height.to_i32(), 0, RGBA, BYTES, pixels)
+pub fn Gl.allocate(gl: Gl, sheet: Sheet) needs { FxSys } {
+    FxSys.gl_two(gl.bind_texture, TEXTURE, sheet.texture)
+    FxSys.gl_image(gl.image, TEXTURE, 0, if sheet.floating { 0x8814 } else { 0x8058 }, sheet.width.to_i32(), sheet.height.to_i32(), 0, RGBA, BYTES, 0)
     // Linear, and held at the edges; no smaller copies.
     for (key, value) in [(0x2801u32, 0x2601i32), (0x2800, 0x2601), (0x2802, 0x812f), (0x2803, 0x812f), (0x813d, 0)] {
         FxSys.gl_set(gl.set_texture, TEXTURE, key, value)
     }
+    FxSys.gl_two(gl.bind_texture, TEXTURE, 0)
+}
+
+pub fn Gl.upload(gl: Gl, sheet: Sheet, pixels: u64) needs { FxSys } {
+    FxSys.gl_two(gl.bind_texture, TEXTURE, sheet.texture)
+    FxSys.gl_update(gl.update, TEXTURE, 0, 0, 0, sheet.width.to_i32(), sheet.height.to_i32(), RGBA, BYTES, pixels)
     FxSys.gl_two(gl.bind_texture, TEXTURE, 0)
 }
 

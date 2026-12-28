@@ -8,7 +8,7 @@ namespace freemix.desktop
 // Aspect crops. Each starts as the largest centered cut of the picture.
 priv const CROPS: [(u64, u64); 6] = [(0, 0), (9, 16), (4, 5), (1, 1), (4, 3), (16, 9)]
 priv const CROP_NAMES: [str; 6] = ["Full Frame", "9:16", "4:5", "1:1", "4:3", "16:9"]
-priv const SCOPE_NAMES: [str; 5] = ["Off", "Waveform", "Parade", "Vector", "Histogram"]
+priv const SCOPE_NAMES: [str; 6] = ["Off", "Waveform", "Parade", "Vector", "Histogram", "RGB"]
 priv const SCOPE_VECTOR: u64 = 3
 // Fractions by strength. The strongest shade leaves only the crop visible.
 priv const SHADE_ALPHA: [f64; 4] = [0.35, 0.55, 0.75, 1.0]
@@ -22,8 +22,10 @@ priv const CAPTION_BUTTONS: f64 = 148.0
 
 @derive(Copy, Eq)
 priv struct Look {
+    priv inspect: Inspection = .Off
     priv preview: bool = false
     priv program: bool = false
+    priv project_guides: bool = false
     priv action_safe: bool = true
     priv title_safe: bool = true
     priv center: bool = false
@@ -76,14 +78,32 @@ priv fn reveal_crop(mut look: Look) {
     let _ = reveal_guides(mut look)
 }
 
-/// Returns true when `action` changed only what this window shows.
-priv fn look_action(mut look: Look, action: Action) -> bool {
+// Project outlines replace the two local safe areas. The operator can still
+// frame a crop, mark the centre or take a reading over those outlines.
+priv fn guide_action(mut look: Look, action: Action) -> bool {
     match action {
         .Guides => if !reveal_guides(mut look) {
             look.preview = false
             look.program = false
         },
         .GuideBus(program) => if program { look.program = !look.program } else { look.preview = !look.preview },
+        .ProjectGuides => look.project_guides = reveal_guides(mut look) || !look.project_guides,
+        .ActionSafe | .TitleSafe => {
+            let show = reveal_guides(mut look) || look.project_guides
+            look.project_guides = false
+            if action == .ActionSafe { look.action_safe = show || !look.action_safe }
+            else { look.title_safe = show || !look.title_safe }
+        },
+        .CenterMark => look.center = reveal_guides(mut look) || !look.center,
+        _ => return false,
+    }
+    true
+}
+
+/// Returns true when `action` changed only what this window shows.
+priv fn look_action(mut look: Look, action: Action) -> bool {
+    let scopes = SCOPE_NAMES.len()
+    match action {
         .Crop(index) if index < 6 => {
             look.crop = index
             if index > 0 { let _ = reveal_guides(mut look) }
@@ -106,19 +126,16 @@ priv fn look_action(mut look: Look, action: Action) -> bool {
             look.crop_y = 5_000
             look.crop_size = 10_000
         },
-        .ActionSafe => look.action_safe = reveal_guides(mut look) || !look.action_safe,
-        .TitleSafe => look.title_safe = reveal_guides(mut look) || !look.title_safe,
-        .CenterMark => look.center = reveal_guides(mut look) || !look.center,
         .Fainter => if look.strength > 0 { look.strength -= 1 },
         .Stronger => if look.strength < 3 { look.strength += 1 },
-        .Scope(kind) if kind < 5 => look.scope = kind,
-        .ScopeNext => look.scope = (look.scope + 1) % 5,
+        .Scope(kind) if kind < scopes => look.scope = kind,
+        .ScopeNext => look.scope = (look.scope + 1) % scopes,
         .ScopeBus(program) => look.scope_program = program,
         .ScopeCycle(program) => if look.scope == 0 || look.scope_program != program {
             // The scope moves to this monitor before it changes kind.
             look.scope_program = program
             if look.scope == 0 { look.scope = 1 }
-        } else { look.scope = (look.scope + 1) % 5 },
+        } else { look.scope = (look.scope + 1) % scopes },
         .Check(kind) if kind < 4 => look.check = kind,
         .CheckNext => look.check = (look.check + 1) % 4,
         .CheckBus(program) => look.check_program = program,
@@ -142,7 +159,7 @@ priv fn look_action(mut look: Look, action: Action) -> bool {
                 look.sample_y = moved(look.sample_y, y)
             }
         },
-        _ => return false,
+        _ => return guide_action(mut look, action),
     }
     true
 }
@@ -153,10 +170,12 @@ priv fn checked(look: Look, action: Action) -> bool {
         .Guides => look.preview || look.program,
         .GuideBus(program) => guided(look, program),
         .Crop(index) => look.crop == index,
-        .ActionSafe => look.action_safe,
-        .TitleSafe => look.title_safe,
+        .ProjectGuides => look.project_guides,
+        .ActionSafe => look.action_safe && !look.project_guides,
+        .TitleSafe => look.title_safe && !look.project_guides,
         .CenterMark => look.center,
         .Scope(kind) => look.scope == kind,
+        .Inspect => look.inspect != .Off,
         .ScopeBus(program) => look.scope_program == program,
         .Check(kind) => look.check == kind,
         .CheckBus(program) => look.check_program == program,
@@ -262,8 +281,8 @@ priv fn monitor_marks(mut out: Vec<Mark>, look: Look, program: bool, picture: Re
     }
     ring(mut out, on && look.crop > 0, cut, WHITE, line)
     // SMPTE ST 2046: 93% action safe and 90% title safe.
-    ring(mut out, on && look.action_safe, inset(cut, 0.035), GOLD, line)
-    ring(mut out, on && look.title_safe, inset(cut, 0.05), GREEN, line)
+    ring(mut out, on && checked(look, .ActionSafe), inset(cut, 0.035), GOLD, line)
+    ring(mut out, on && checked(look, .TitleSafe), inset(cut, 0.05), GREEN, line)
     if on && look.center && cut.w > 24.0 && cut.h > 24.0 {
         let x = cut.x + cut.w / 2.0
         let y = cut.y + cut.h / 2.0
@@ -306,76 +325,106 @@ priv fn pick(spots: Spots, p: Point) -> Action {
 
 // ---- Words -----------------------------------------------------------------
 
-priv fn monitor_label(look: Look, program: bool) -> str {
-    let text = if program { "Program monitor" } else { "Preview monitor" }
+priv fn monitor_label(look: Look, program: bool, spanish: bool = false) -> str {
+    let name = monitor_name(look, program, false, spanish)
+    let text = if spanish { "Monitor de ${name}" } else { "${name} monitor" }
     if guided(look, program) {
-        text.push(", guides on")
+        text.push(if spanish { ", guías activadas" } else { ", guides on" })
         if look.crop > 0 {
-            text.push(", ${CROP_NAMES[look.crop]} crop")
-            if framed(look) { text.push(" at ${look.crop_x / 100} % across, ${look.crop_y / 100} % down, ${look.crop_size / 100} % size") }
+            text.push(if spanish { ", recorte ${CROP_NAMES[look.crop]}" } else { ", ${CROP_NAMES[look.crop]} crop" })
+            if framed(look) { text.push(framing_position(look, spanish)) }
         }
-        if look.action_safe { text.push(", action safe") }
-        if look.title_safe { text.push(", title safe") }
-        if look.center { text.push(", center mark") }
+        if look.project_guides { text.push(if spanish { ", guías del proyecto" } else { ", project guides" }) }
+        if checked(look, .ActionSafe) { text.push(if spanish { ", zona segura de acción" } else { ", action safe" }) }
+        if checked(look, .TitleSafe) { text.push(if spanish { ", zona segura de títulos" } else { ", title safe" }) }
+        if look.center { text.push(if spanish { ", marca central" } else { ", center mark" }) }
     }
-    if look.sampler && look.sample_program == program { text.push(", pixel sampler") }
+    if look.sampler && look.sample_program == program { text.push(if spanish { ", muestreador de píxeles" } else { ", pixel sampler" }) }
     if checking(look, program) {
-        if look.compare { text.push(", reference on the left") }
-        if look.check > 0 { text.push(", ${CHECK_NAMES[look.check]} check") }
+        if look.compare { text.push(if spanish { ", referencia a la izquierda" } else { ", reference on the left" }) }
+        if look.check > 0 {
+            let mode = switcher_text(CHECK_NAMES[look.check], spanish)
+            text.push(if spanish { ", comprobación de ${mode}" } else { ", ${mode} check" })
+        }
     }
     text
+}
+
+priv fn framing_position(look: Look, spanish: bool) -> str {
+    if spanish { " a ${look.crop_x / 100} % horizontal, ${look.crop_y / 100} % vertical, ${look.crop_size / 100} % de tamaño" }
+    else { " at ${look.crop_x / 100} % across, ${look.crop_y / 100} % down, ${look.crop_size / 100} % size" }
 }
 
 priv fn framing_available(desk: Desk) -> bool {
     desk.work.active == .Mapping && !desk.work.adjusting && !desk.work.arranging && !desk.admin.open
 }
 
-priv fn framing_text(look: Look) -> str {
-    let help = if look.crop_size == 10_000 { "Shrink to move on a full axis" } else { "Monitor only" }
-    "FRAMING   ·   ${CROP_NAMES[look.crop]}   ·   across ${look.crop_x / 100} %   ·   down ${look.crop_y / 100} %   ·   size ${look.crop_size / 100} %   ·   ${help}   ·   Outputs stay unchanged"
+priv fn framing_text(look: Look, spanish: bool = false) -> str {
+    let help = switcher_text(if look.crop_size == 10_000 { "Shrink to move on a full axis / Reduce el recorte para moverlo" } else { "Monitor only / Solo en el monitor" }, spanish)
+    let position = framing_position(look, spanish)
+    if spanish { "ENCUADRE   ·   ${CROP_NAMES[look.crop]}${position}   ·   ${help}   ·   Salidas sin cambios" }
+    else { "FRAMING   ·   ${CROP_NAMES[look.crop]}${position}   ·   ${help}   ·   Outputs stay unchanged" }
 }
 
 // The Mapping tools while the crop is adjusted. One that can go no further is idle.
-priv fn framing_tool(look: Look, i: u64, rect: Rect) -> Tile {
-    let (title, spoken, action, ready) = match i {
-        0 => ("Left", "Move crop left", Action.CropMove(-CROP_STEP, 0), look.crop_x > 0),
-        1 => ("Right", "Move crop right", Action.CropMove(CROP_STEP, 0), look.crop_x < 10_000),
-        2 => ("Up", "Move crop up", Action.CropMove(0, -CROP_STEP), look.crop_y > 0),
-        3 => ("Down", "Move crop down", Action.CropMove(0, CROP_STEP), look.crop_y < 10_000),
-        4 => ("Smaller", "Make crop smaller", Action.CropSize(-CROP_SIZE_STEP), look.crop_size > CROP_SIZE_MIN),
-        5 => ("Larger", "Make crop larger", Action.CropSize(CROP_SIZE_STEP), look.crop_size < 10_000),
-        6 => ("Reset", "Reset crop position and size", Action.CropReset, framed(look)),
-        _ => ("Done", "Finish adjusting the crop", Action.CropAdjust, true),
+priv fn framing_tool(look: Look, i: u64, rect: Rect, spanish: bool) -> Tile {
+    let (title, label, action, ready) = match i {
+        0 => ("Left / Izquierda", "Move crop left / Mover recorte a la izquierda", Action.CropMove(-CROP_STEP, 0), look.crop_x > 0),
+        1 => ("Right / Derecha", "Move crop right / Mover recorte a la derecha", Action.CropMove(CROP_STEP, 0), look.crop_x < 10_000),
+        2 => ("Up / Arriba", "Move crop up / Subir recorte", Action.CropMove(0, -CROP_STEP), look.crop_y > 0),
+        3 => ("Down / Abajo", "Move crop down / Bajar recorte", Action.CropMove(0, CROP_STEP), look.crop_y < 10_000),
+        4 => ("Smaller / Reducir", "Make crop smaller / Reducir recorte", Action.CropSize(-CROP_SIZE_STEP), look.crop_size > CROP_SIZE_MIN),
+        5 => ("Larger / Ampliar", "Make crop larger / Ampliar recorte", Action.CropSize(CROP_SIZE_STEP), look.crop_size < 10_000),
+        6 => ("Reset / Restablecer", "Reset crop position and size / Restablecer posición y tamaño del recorte", Action.CropReset, framed(look)),
+        _ => ("Done / Listo", "Finish adjusting the crop / Terminar ajuste del recorte", Action.CropAdjust, true),
     }
-    let tool = studio_tile(rect, if ready { action } else { Action.Idle }, title, if i == 7 { .Selected } else { .Button })
+    let spoken = switcher_text(label, spanish)
+    let tool = studio_tile(rect, if ready { action } else { Action.Idle }, switcher_text(title, spanish), if i == 7 { .Selected } else { .Button })
     if !ready { tool.ink = 0x838a90 }
-    tool.spoken = if ready { spoken.clone() } else { "${spoken}, unavailable" }
-    tool.hint = if i == 7 { "Return to the crop shapes. The framing stays." } else { "${spoken}. Only the monitor guides change." }
+    tool.spoken = if ready { spoken.clone() } else { switcher_text("${spoken}, unavailable / ${spoken}, no disponible", spanish) }
+    tool.hint = switcher_text(if i == 7 { "Return to the crop shapes. The framing stays. / Volver a las formas de recorte. Se conserva el encuadre." }
+        else { "${spoken}. Only the monitor guides change. / ${spoken}. Solo cambian las guías del monitor." }, spanish)
     tool
 }
 
 // Two buttons at the right end of a monitor caption.
-priv fn look_tiles(mut tiles: Vec<Tile>, look: Look, program: bool, right: f64, y: f64) {
-    let bus = if program { "Program" } else { "Preview" }
+priv fn look_tiles(mut tiles: Vec<Tile>, desk: Desk, program: bool, right: f64, y: f64) {
+    let look = desk.look
+    let spanish = desk.spanish
+    let bus = monitor_name(look, program, false, spanish)
     let on = guided(look, program)
-    let guides = tile(box_at(right - 144.0, y, 66.0, 28.0), .GuideBus(program), if on { "Guides ✓" } else { "Guides" },
+    let title = switcher_text(if on { "Guides ✓ / Guías ✓" } else { "Guides" }, spanish)
+    let guides = tile(box_at(right - 144.0, y, 66.0, 28.0), .GuideBus(program), title,
         "", BUTTON, if on { GOLD } else { WHITE }, 11.0)
-    guides.spoken = "${bus} guides ${if on { "on" } else { "off" }}"
+    let state = switcher_text(if on { "on / activadas" } else { "off / desactivadas" }, spanish)
+    guides.spoken = if spanish { "Guías de ${bus} ${state}" } else { "${bus} guides ${state}" }
+    guides.hint = switcher_text("Toggle guides here. J uses the project's guides. / Mostrar guías aquí. J usa las guías del proyecto.", spanish)
+    if on && look.project_guides {
+        let ready = desk.layer.phase == .Ready
+        guides.title = switcher_text(if ready { "Project ✓ / Proyecto ✓" } else { "Project… / Proyecto…" }, spanish)
+        let phase = if ready { state.clone() } else { switcher_text("waiting for the current layer / en espera de la capa actual", spanish) }
+        guides.spoken = if spanish { "Guías del proyecto en ${bus}, ${phase}" } else { "${bus} project guides ${phase}" }
+    }
     tiles.push(move guides)
     let live = scoped(look, program)
-    let name = if live { SCOPE_NAMES[look.scope].clone() } else { "Scope" }
+    let name = switcher_text(if live { SCOPE_NAMES[look.scope].clone() } else { "Scope" }, spanish)
     let scope = tile(box_at(right - 74.0, y, 74.0, 28.0), .ScopeCycle(program), name,
         "", BUTTON, if live { GOLD } else { WHITE }, 11.0)
-    scope.hint = "Changes the measurement: waveform, RGB parade, vectorscope, histogram or off. / Cambia la medición: forma de onda, desfile RGB, vectorscopio, histograma o ninguna."
-    scope.spoken = "${bus} color scope ${if live { SCOPE_NAMES[look.scope] } else { "off" }}"
+    scope.hint = switcher_text("Choose a luma or RGB waveform, RGB parade, vectorscope or histogram. / Elige forma de onda de luminancia o RGB, desfile RGB, vectorscopio o histograma.", spanish)
+    let mode = if live { name.clone() } else { switcher_text("off / desactivado", spanish) }
+    scope.spoken = if spanish { "Medidor de color de ${bus}, ${mode}" } else { "${bus} color scope ${mode}" }
     tiles.push(move scope)
 }
 
 priv fn sample_text(desk: Desk) -> str {
-    let bus = if desk.look.sample_program { "PROGRAM" } else { "PREVIEW" }
-    let .Some(s) = desk.sample else { return "SAMPLE ${bus}   ·   no picture" }
-    if s.program != desk.look.sample_program { return "SAMPLE ${bus}   ·   reading…" }
-    "SAMPLE ${bus}   ·   ${s.x}, ${s.y} of ${s.width} × ${s.height}   ·   R ${s.red}  G ${s.green}  B ${s.blue}   ·   #${hex_byte(s.red)}${hex_byte(s.green)}${hex_byte(s.blue)}   ·   Y ${s.luma} %   ·   click or ⌥ arrows"
+    let spanish = desk.spanish
+    let bus = std.text.ascii_upper_str(monitor_name(desk.look, desk.look.sample_program, false, spanish))
+    let title = if spanish { "MUESTRA ${bus}" } else { "SAMPLE ${bus}" }
+    let .Some(s) = desk.sample else { return if spanish { "${title}   ·   sin imagen" } else { "${title}   ·   no picture" } }
+    if s.program != desk.look.sample_program { return if spanish { "${title}   ·   leyendo…" } else { "${title}   ·   reading…" } }
+    let at = if spanish { "${s.x}, ${s.y} de ${s.width} × ${s.height}" } else { "${s.x}, ${s.y} of ${s.width} × ${s.height}" }
+    let help = switcher_text("click or ⌥ arrows / clic o ⌥ flechas", spanish)
+    "${title}   ·   ${at}   ·   R ${s.red}  G ${s.green}  B ${s.blue}   ·   #${hex_byte(s.red)}${hex_byte(s.green)}${hex_byte(s.blue)}   ·   Y ${s.luma} %   ·   ${help}"
 }
 
 priv fn hex_byte(value: u8) -> str {

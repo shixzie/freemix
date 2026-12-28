@@ -46,7 +46,8 @@ priv fn index_of(items: Vec<ReplayPlaylistItem>, event: freemix.replay.EventId) 
 /// Notes that a deck now shows this event.
 priv fn note_cue(mut w: Worker, deck: freemix.replay.ReplayChannelId, event: freemix.replay.EventId) {
     let p = deck_player(w, deck)
-    p.playlist_index = index_of(p.playlist, event)
+    if p.playlist_bin.is_some() { refresh_bin(w.store.state.events, mut p, .Some(event)) }
+    else { p.playlist_index = index_of(p.playlist, event) }
     p.live = false
     p.recall = .None
     p.ended = false
@@ -157,6 +158,7 @@ priv fn set_playlist(mut w: Worker, deck: freemix.replay.ReplayChannelId, items:
     for x in items { if !is_replay_speed(x.permille) { refuse("invalid_value", "playlist speed must be 25, 50, 75 or 100 percent")? } }
     let p = deck_player(w, deck)
     p.playlist = items.clone()
+    p.playlist_bin = .None
     p.playlist_index = .None
     if cued(freemix.replay.ReplayDecks.channel(w.decks, deck)) is .Some((event, _)) { p.playlist_index = index_of(items, event) }
     set_player(mut w, deck, move p)
@@ -182,21 +184,15 @@ priv fn playlist_from_list(mut w: Worker, deck: freemix.replay.ReplayChannelId, 
 }
 
 /// The nearest entry whose event still exists, before or after the current one.
-priv fn next_entry(w: Worker, deck: freemix.replay.ReplayChannelId, forward: bool) -> Option<u64> {
-    let p = deck_player(w, deck)
-    let at: Option<u64> = p.playlist_index
-    let found: Option<u64> = .None
-    for i in 0..p.playlist.len() {
-        if freemix.replay.EventDatabase.event(w.store.state.events, p.playlist[i].event) is .None { continue }
-        if forward {
-            let after = if at is .Some(x) { i > x } else { true }
-            if after && found is .None { found = .Some(i) }
-        } else {
-            let before = if at is .Some(x) { i < x } else { true }
-            if before { found = .Some(i) }
-        }
+priv fn next_entry(db: freemix.replay.EventDatabase, p: ReplayPlayer, forward: bool) -> Option<u64> {
+    let i = p.playlist_index ?? (if forward { 0 } else { p.playlist.len() })
+    if forward && p.playlist_index.is_some() { i += 1 }
+    while (forward && i < p.playlist.len()) || (!forward && i > 0) {
+        if !forward { i -= 1 }
+        if freemix.replay.find_event_index(db, p.playlist[i].event).is_some() { return .Some(i) }
+        if forward { i += 1 }
     }
-    found
+    .None
 }
 
 /// Cues one deck, linked or not, on a playlist entry.
@@ -218,14 +214,24 @@ priv fn cue_entry(mut w: Worker, deck: freemix.replay.ReplayChannelId, index: u6
     note_cue(mut w, deck, item.event)
     let now = deck_player(w, deck)
     // An event may be listed more than once.
-    now.playlist_index = .Some(index)
+    if now.playlist_bin.is_none() { now.playlist_index = .Some(index) }
     now.permille = item.permille
     set_player(mut w, deck, move now)
 }
 
 priv fn step_playlist(mut w: Worker, deck: freemix.replay.ReplayChannelId, forward: bool) -> ReplayDone
     needs { ReplayFeed } fails { LiveReplayError } {
-    let .Some(index) = next_entry(w, deck, forward) else {
+    // Previous without a cue starts at the far end of a named bin.
+    if !forward {
+        let p = deck_player(w, deck)
+        if p.playlist_bin.is_some() && p.playlist_index.is_none() {
+            refresh_bin(w.store.state.events, mut p, .None, true)
+            set_player(mut w, deck, move p)
+        }
+    }
+    let next = if deck == .A { next_entry(w.store.state.events, w.player_a, forward) }
+        else { next_entry(w.store.state.events, w.player_b, forward) }
+    let .Some(index) = next else {
         fail LiveReplayError.Refused { code: "playlist_end", detail: "the playlist has no other event in that direction" }
     }
     cue_entry(mut w, deck, index, plays_on(freemix.replay.ReplayDecks.channel(w.decks, deck)))
@@ -241,8 +247,9 @@ priv fn plays_on(c: freemix.replay.ReplayChannel) -> bool {
 /// Moves decks that just reached the end of their event to the next playlist entry. Linked decks
 /// that end together move on only if both can.
 priv fn settle_ends(mut w: Worker, a: bool, b: bool) {
-    let next_a: Option<u64> = if a { next_entry_playing(w, .A) } else { .None }
-    let next_b: Option<u64> = if b { next_entry_playing(w, .B) } else { .None }
+    // An event cued from outside the playlist does not lead into it.
+    let next_a: Option<u64> = if a && w.player_a.playlist_index.is_some() { next_entry(w.store.state.events, w.player_a, true) } else { .None }
+    let next_b: Option<u64> = if b && w.player_b.playlist_index.is_some() { next_entry(w.store.state.events, w.player_b, true) } else { .None }
     if w.decks.linked && a && b && (next_a is .None || next_b is .None) {
         next_a = .None
         next_b = .None
@@ -253,10 +260,4 @@ priv fn settle_ends(mut w: Worker, a: bool, b: bool) {
     if b {
         if next_b is .Some(i) { cue_entry(mut w, .B, i, true) } else { w.player_b.ended = true }
     }
-}
-
-/// An event cued from outside the playlist does not lead into it.
-priv fn next_entry_playing(w: Worker, deck: freemix.replay.ReplayChannelId) -> Option<u64> {
-    if deck_player(w, deck).playlist_index is .None { return .None }
-    next_entry(w, deck, true)
 }

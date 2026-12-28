@@ -5,16 +5,17 @@ namespace freemix_studio_main
 
 priv const GUIDE_WINDOW_FIELDS: [str; 1] = ["pages"]
 priv const GUIDE_LAN_FIELDS: [str; 5] = ["lan.enable", "lan.source", "lan.viewers", "lan.pin", "lan.clear"]
+priv const GUIDE_STILL_FIELDS: [str; 2] = ["still.source", "still.name"]
 priv const GUIDE_ROUTE_FIELDS: [str; 7] = ["route.slot", "route.output", "route.source", "route.cells", "route.audio", "route.overlays", "route.channels"]
-priv const GUIDE_SCREEN_FIELDS: [str; 6] = ["screen.slot", "screen.display", "screen.source", "screen.mode", "screen.scaling", "screen.hdr"]
+priv const GUIDE_SCREEN_FIELDS: [str; 8] = ["screen.slot", "screen.display", "screen.source", "screen.guides", "screen.mode", "screen.scaling", "screen.hdr", "screen.projection"]
 priv const GUIDE_MIX_FIELDS: [str; 11] = ["mix.bank", "mix.source", "mix.style", "mix.frames", "key.channel", "key.source", "key.frames",
     "mix.name", "mix.mode", "mix.first", "mix.second"]
 priv const GUIDE_STINGER_FIELDS: [str; 7] = ["stinger.slot", "stinger.media", "stinger.preload", "stinger.cut", "stinger.sound", "stinger.missing", "stinger.frames"]
 priv const GUIDE_PLAYLIST_FIELDS: [str; 12] = ["list.when", "list.offset", "list.from", "list.entry", "list.mode", "list.id", "list.input", "list.length",
     "list.enabled", "list.effect", "list.fade", "list.follow"]
-priv const GUIDE_INPUT_FIELDS: [str; 13] = ["input.filter", "input.choice", "input.name", "input.group", "input.label", "input.groups", "input.group.name",
+priv const GUIDE_INPUT_FIELDS: [str; 14] = ["input.filter", "input.choice", "input.name", "input.group", "input.label", "input.groups", "input.group.name",
     "input.kind", "input.source", "input.new.name", "input.new.id", "input.files",
-    "input.late"]
+    "input.late", "input.origin"]
 priv const GUIDE_CLIP_FIELDS: [str; 11] = ["input.panel", "clip.in", "clip.out", "clip.frame", "clip.start", "clip.end",
     "clip.lead", "clip.speed", "clip.sound", "clip.track", "clip.stream"]
 priv const GUIDE_IMAGE_FIELDS: [str; 11] = ["image.fit", "image.rate", "image.gaps", "image.end", "image.hold", "image.change", "image.over", "image.order",
@@ -31,6 +32,12 @@ priv fn guide_output_fields(mut o: Vec<GuideEntry>) {
     guide_field(mut o, "lan.viewers", .Edit, "LiveLAN viewer limit", "Límite de espectadores", "How many browsers can watch together, 1 to 32.", "Cuántos navegadores pueden ver a la vez, de 1 a 32.")
     guide_field(mut o, "lan.pin", .Edit, "New LiveLAN PIN", "PIN nuevo de LiveLAN", "4 to 12 digits. Leave it empty to keep the current PIN.", "De 4 a 12 cifras. Déjalo vacío para conservar el PIN actual.")
     guide_field(mut o, "lan.clear", .Edit, "Remove the current PIN", "Quitar el PIN actual", "Lets anyone on this network watch once applied.", "Al aplicar, cualquiera en esta red podrá ver.")
+    guide_field(mut o, "still.source", .Open, "Still source", "Fuente de la captura",
+        "Choose Program or a specific input, even one off air. The show keeps running.",
+        "Elige Programa o una entrada, incluso si está fuera del aire. El programa sigue en marcha.")
+    guide_field(mut o, "still.name", .Open, "PNG name", "Nombre del PNG",
+        "Enter a plain name of 1 to 100 bytes. Omit the folder and the .png extension.",
+        "Escribe un nombre simple de 1 a 100 bytes. Omite la carpeta y la extensión .png.")
     guide_field(mut o, "route.slot", .Open, "Logical slot", "Ruta lógica", "Loads a saved route.", "Carga una ruta guardada.")
     guide_field(mut o, "route.output", .Edit, "Project output", "Salida del proyecto", "Destination for recorders and displays.", "Destino de grabadores y pantallas.")
     guide_field(mut o, "route.source", .Edit, "Picture source", "Fuente de imagen", "Video for this output.", "Vídeo de esta salida.")
@@ -44,6 +51,8 @@ priv fn guide_output_fields(mut o: Vec<GuideEntry>) {
     guide_field(mut o, "screen.mode", .Edit, "Display mode", "Modo de pantalla", "If the exact mode is missing, the current one stays.", "Si falta el modo exacto, se mantiene el actual.")
     guide_field(mut o, "screen.scaling", .Edit, "Display scaling", "Escalado", "Fit, crop to fill, stretch, or use actual pixels.", "Ajustar, rellenar, estirar o usar píxeles reales.")
     guide_field(mut o, "screen.hdr", .Edit, "HDR preference", "Preferencia de HDR", "Auto reports what the display can do. The picture is SDR.", "Auto informa de lo que admite la pantalla. La imagen es SDR.")
+    guide_field(mut o, "screen.guides", .Edit, "Display guides", "Guías de pantalla", "Add project guides only to this screen by ID. The alignment grid takes precedence. Multiview fits its own guides.", "Añade guías del proyecto solo a esta pantalla por ID. La cuadrícula de ajuste tiene prioridad. Multivista ajusta sus propias guías.")
+    guide_field(mut o, "screen.projection", .Edit, "Projection", "Proyección", "Use the saved map or start at full size. The grid replaces the picture on this display only. Direct picture removes the map on Save.", "Usa el mapa guardado o inicia a tamaño completo. La cuadrícula sustituye la imagen solo en esta pantalla. Imagen directa borra el mapa al guardar.")
 }
 
 priv fn guide_mix_fields(mut o: Vec<GuideEntry>) {
@@ -91,13 +100,14 @@ priv fn guide_input_fields(mut o: Vec<GuideEntry>) {
     guide_field(mut o, "input.label", .Edit, "Input color", "Color de la entrada", "A label in the lists. Set color saves it.", "Una etiqueta en las listas. Fijar color la guarda.")
     guide_field(mut o, "input.groups", .Edit, "Category to edit", "Categoría que se edita", "Choose one to rename, or a new one.", "Elige una para renombrarla, o una nueva.")
     guide_field(mut o, "input.group.name", .Edit, "Category name", "Nombre de la categoría", "Up to 48 bytes, once in this show.", "Hasta 48 bytes, único en este proyecto.")
-    guide_field(mut o, "input.kind", .Edit, "Source type", "Tipo de fuente", "What the source field below describes.", "Qué describe el campo de fuente de abajo.")
+    guide_field(mut o, "input.kind", .Edit, "Source type", "Tipo de fuente", "Program and Preview show the previous frame. A virtual input shares a source.", "Programa y Previo muestran el fotograma anterior. Una entrada virtual comparte una fuente.")
+    guide_field(mut o, "input.origin", .Edit, "Virtual source", "Fuente virtual", "Choose the input to reuse. The new input gets its own name, picture and effects.", "Elige la entrada que reutilizar. La nueva tendrá su propio nombre, imagen y efectos.")
     guide_field(mut o, "input.source", .Edit, "Source value", "Valor de la fuente", "File, folder, device key, stream address, color or tone.", "Archivo, carpeta, dispositivo, dirección, color o tono.")
     guide_field(mut o, "input.new.name", .Edit, "New input name", "Nombre de la entrada nueva", "Required to add. Optional for a duplicate.", "Obligatorio al añadir. Opcional al duplicar.")
     guide_field(mut o, "input.new.id", .Edit, "New input ID", "ID de la entrada nueva", "Capture and network permissions use this ID.", "Los permisos de captura y red usan este ID.")
     guide_field(mut o, "input.late", .Edit, "Input delay", "Retardo de la entrada", "Frames that this input is shown and heard late. 0 is no delay.", "Fotogramas de retardo de la imagen y el sonido de esta entrada. 0 es sin retardo.")
     guide_field(mut o, "input.files", .Edit, "Files to import", "Archivos que se importan", "One show file per line. Add a name after \" | \".", "Un archivo del proyecto por línea. Añade un nombre tras \" | \".")
-    guide_field(mut o, "input.panel", .Open, "Input panel", "Panel de entrada", "Shows sources and categories, or playback settings for a movie.", "Muestra fuentes y categorías o los ajustes de un vídeo.")
+    guide_field(mut o, "input.panel", .Open, "Input panel", "Panel de entrada", "Choose sources and categories, clip settings, virtual picture or virtual effects.", "Elige fuentes y categorías, ajustes de clip, imagen virtual o efectos virtuales.")
     guide_field(mut o, "clip.in", .Edit, "Trim in frame", "Fotograma de entrada", "First frame to play, counting from zero.", "Primer fotograma que se reproduce, contando desde cero.")
     guide_field(mut o, "clip.out", .Edit, "Trim out", "Salida", "Keep the current end, play to the end of the file or set a frame.", "Conserva la salida, reproduce hasta el final del archivo o fija un fotograma.")
     guide_field(mut o, "clip.frame", .Edit, "Trim out frame", "Fotograma de salida", "The clip stops before this frame.", "El clip se detiene antes de este fotograma.")

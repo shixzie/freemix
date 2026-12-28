@@ -67,6 +67,7 @@ pub enum RemoteAction {
 pub struct RemoteInvocation {
     pub endpoint: str
     pub action: RemoteAction
+    pub shortcut_admin: bool = false
     pub json: bool = false
     pub wait: bool = false
     pub timeout_ms: u64 = DEFAULT_REMOTE_TIMEOUT_MS
@@ -251,7 +252,7 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
         } else { routing_words(command) ?? [command.clone()] }
         let call = routing_args(words, args[2..], true)?
         return RemoteInvocation {
-            endpoint, action: .Routing(call.action.clone()), json: call.json,
+            endpoint, action: .Routing(call.action.clone()), shortcut_admin: call.as_admin, json: call.json,
             timeout_ms: call.timeout_ms, expect_revision: call.expected, retry_key: call.key.clone(),
         }
     }
@@ -392,7 +393,7 @@ pub fn remote_help() -> str {
     out.push("  Input edits need graphics or admin. Import takes up to 64 bundle URIs. Use - for automatic names.\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.SHORTCUT_USAGE}\n")
     out.push("  ${freemix.routing.SHORTCUT_ACTION_USAGE}\n")
-    out.push("  Shortcut edits need graphics or admin. A run needs operator, plus the rights of everything it does.\n")
+    out.push("  Shortcut edits need graphics or admin. Use --as-admin and an admin token to run a shortcut marked needs=edit.\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.PLAYLIST_USAGE}\n")
     out.push("  ${freemix.routing.PLAYLIST_ENTRY_USAGE}\n")
     out.push("  Set and clear replace a stopped or finished playlist. Use :media to wait for a movie to end.\n")

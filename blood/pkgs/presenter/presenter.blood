@@ -68,6 +68,8 @@ pub service Stage {
 }
 
 priv struct Slot {
+    projection: Option<freemix.types.DisplayProjection> = .None
+    guides: bool = false
     attached: bool = false
     frames: u64 = 0
     rejected: u64 = 0
@@ -90,7 +92,10 @@ priv fn new_core() -> Core {
     Core { tracker: freemix.io.DisplayOutputTracker.empty(false), slots: [Slot {}, Slot {}] }
 }
 
-pub layer Presenter.Live: Presenter needs { Stage } {
+/// Hosts without a projection worker refuse mapped slots.
+pub bundle DirectPresenter = { ProjectionQueue.Off, Presenter.Live }
+
+pub layer Presenter.Live: Presenter needs { Stage, ProjectionQueue } {
     let state: std.sync.Mutex<Core> = std.sync.Mutex.new(new_core())
     defer close_core(move state)
 
@@ -103,14 +108,10 @@ pub layer Presenter.Live: Presenter needs { Stage } {
     fn replace_slots(slots: DisplaySlots) fails { PresenterError } {
         state.with(|mut c: Core| -> () {
             if !c.started { fail PresenterError.NotStarted }
-            let all: Vec<freemix.io.DisplayOutputConfig> = []
-            for slot in slots.entries {
-                if slot is .Some(item) { all.push(item.clone()) }
-            }
-            if !all.is_empty() { let _ = check_outputs(all)? }
+            check_slots(slots)?
             // Validate the final pair once. Two successive project edits can
             // swap selectors between polls without an intermediate free slot.
-            for i in 0..2 { apply_slot(mut c, i, slots.entries[i]) }
+            for i in 0..2 { apply_slot(mut c, i, slots.entries[i], slots.projections[i], slots.guides[i]) }
         })
     }
     fn configure(output: u64, config: freemix.io.DisplayOutputConfig) fails { PresenterError } {
@@ -127,11 +128,8 @@ pub layer Presenter.Live: Presenter needs { Stage } {
     fn blank(output: u64, source: freemix.io.DisplayOutputSource) {
         state.with { mut c =>
             if c.started && output < c.slots.len() && c.slots[output].attached &&
-                c.slots[output].shown.is_some() && c.tracker.config(output) is .Some(config) && config.source == source {
-                Stage.blank(output)
-                c.slots[output].shown = .None
-                c.slots[output].pts = .None
-                c.slots[output].fault = .None
+                c.tracker.config(output) is .Some(config) && config.source == source {
+                clear_picture(mut c, output)
             }
         }
     }
@@ -141,7 +139,7 @@ pub layer Presenter.Live: Presenter needs { Stage } {
     fn shutdown() { state.with { mut c => core_stop(mut c) } }
 }
 
-priv fn close_core(move state: std.sync.Mutex<Core>) needs { Stage } {
+priv fn close_core(move state: std.sync.Mutex<Core>) needs { Stage, ProjectionQueue } {
     let core = std.sync.Mutex.into_inner(move state)
     core_stop(mut core)
 }
@@ -160,15 +158,18 @@ priv fn core_start(mut c: Core, outputs: Vec<freemix.io.DisplayOutputConfig>) ne
     c.tracker = freemix.io.DisplayOutputTracker.new(set, false)
 }
 
-priv fn core_stop(mut c: Core) needs { Stage } {
+priv fn core_stop(mut c: Core) needs { Stage, ProjectionQueue } {
     if !c.started { return }
-    for i in 0..c.slots.len() { Stage.detach(i) }
+    for i in 0..c.slots.len() {
+        if c.slots[i].projection.is_some() { ProjectionQueue.invalidate(i) }
+        Stage.detach(i)
+    }
     Stage.end()
     c = new_core()
 }
 
 priv fn core_configure(mut c: Core, output: u64, config: Option<freemix.io.DisplayOutputConfig>)
-    needs { Stage } fails { PresenterError } {
+    needs { Stage, ProjectionQueue } fails { PresenterError } {
     if !c.started { fail PresenterError.NotStarted }
     if output >= c.slots.len() { fail PresenterError.UnknownOutput }
     if config is .Some(next) {
@@ -176,32 +177,43 @@ priv fn core_configure(mut c: Core, output: u64, config: Option<freemix.io.Displ
         if c.tracker.config(1 - output) is .Some(other) { all.push(other) }
         let _ = check_outputs(all)?
     }
-    apply_slot(mut c, output, config)
+    apply_slot(mut c, output, config, .None)
 }
 
-priv fn apply_slot(mut c: Core, output: u64, config: Option<freemix.io.DisplayOutputConfig>) needs { Stage } {
+priv fn clear_picture(mut c: Core, output: u64) needs { Stage, ProjectionQueue } {
+    if c.slots[output].projection.is_some() { ProjectionQueue.invalidate(output) }
+    if c.slots[output].shown.is_none() { return }
+    if c.slots[output].attached { Stage.blank(output) }
+    c.slots[output].shown = .None
+    c.slots[output].pts = .None
+    c.slots[output].fault = .None
+}
+
+priv fn apply_slot(mut c: Core, output: u64, config: Option<freemix.io.DisplayOutputConfig>,
+    projection: Option<freemix.types.DisplayProjection>, guides: bool = false) needs { Stage, ProjectionQueue } {
     let before = c.tracker.config(output)
+    let changed = c.slots[output].projection != projection || c.slots[output].guides != guides
     match c.tracker.configure(output, config.clone()) {
-        .Unchanged => (),
+        .Unchanged => if changed { clear_picture(mut c, output) },
         .Retargeted => {
-            if before is .Some(old) && config is .Some(next) && old.source != next.source {
-                if c.slots[output].attached { Stage.blank(output) }
-                c.slots[output].shown = .None
-                c.slots[output].pts = .None
-                c.slots[output].fault = .None
+            if changed || projection.is_some() || (before is .Some(old) && config is .Some(next) && old.source != next.source) {
+                clear_picture(mut c, output)
             }
             // A new mode or HDR request is resolved on the next poll.
             c.due = 0
         },
         .Rebinding | .Cleared => {
+            if c.slots[output].projection.is_some() { ProjectionQueue.invalidate(output) }
             if c.slots[output].attached { Stage.detach(output) }
             c.slots[output] = Slot {}
             c.due = 0
         },
     }
+    c.slots[output].projection = projection.clone()
+    c.slots[output].guides = guides
 }
 
-priv fn core_poll(mut c: Core, now: u64) -> PollReport needs { Stage } {
+priv fn core_poll(mut c: Core, now: u64) -> PollReport needs { Stage, ProjectionQueue } {
     if !c.started { return PollReport {} }
     c.now = now
     let report = PollReport { stop_requested: Stage.pump() }
@@ -209,10 +221,13 @@ priv fn core_poll(mut c: Core, now: u64) -> PollReport needs { Stage } {
         c.due = now.saturating_add(RECONCILE_MS)
         report.changes = reconcile(mut c)
     }
+    for i in 0..c.slots.len() {
+        if c.slots[i].attached && c.slots[i].projection.is_some() { paint_projection(mut c, i) }
+    }
     report
 }
 
-priv fn reconcile(mut c: Core) -> Vec<freemix.io.DisplayOutputChange> needs { Stage } {
+priv fn reconcile(mut c: Core) -> Vec<freemix.io.DisplayOutputChange> needs { Stage, ProjectionQueue } {
     let changes = try {
         let found = Stage.displays()?
         c.error = .None
@@ -243,6 +258,7 @@ priv fn reconcile(mut c: Core) -> Vec<freemix.io.DisplayOutputChange> needs { St
         } else {
             c.slots[i].fault = .None
         }
+        if c.slots[i].projection.is_some() { ProjectionQueue.invalidate(i) }
         if c.slots[i].attached || target is .Some(_) { Stage.detach(i) }
         c.slots[i].attached = false
         c.slots[i].shown = .None
@@ -256,31 +272,66 @@ priv fn core_routes(c: Core) -> Vec<Route> {
     for i in 0..c.slots.len() {
         if !c.slots[i].attached { continue }
         if c.tracker.config(i) is .Some(config) && c.tracker.state(i) is .Some(.Active(active)) {
-            out.push(Route { output: i, source: config.source, width: active.mode.width, height: active.mode.height })
+            let grid = c.slots[i].projection is .Some(map) && map.test_grid
+            out.push(Route { output: i, source: config.source, width: active.mode.width, height: active.mode.height,
+                show_guides: c.slots[i].guides && !grid })
         }
     }
     out
 }
 
 priv fn core_present(mut c: Core, output: u64, source: freemix.io.DisplayOutputSource, frame: freemix.types.RawVideo)
-    needs { Stage } fails { PresenterError } {
+    needs { Stage, ProjectionQueue } fails { PresenterError } {
     if !c.started { fail PresenterError.NotStarted }
     let .Some(config) = c.tracker.config(output) else { fail PresenterError.UnknownOutput }
     if config.source != source { fail PresenterError.StaleRoute }
     if !c.slots[output].attached { fail PresenterError.NotAttached }
-    let fault: Option<PresenterError> = try {
+    let result = try {
         check_frame(frame)?
-        Stage.paint(output, frame, config.scaling)?
-        .None
-    } catch { e => .Some(e) }
-    c.slots[output].fault = fault
-    if fault is .Some(e) {
-        c.slots[output].rejected += 1
+        if c.slots[output].projection is .Some(map) {
+            let d = frame.format.dims
+            if d.width > freemix.types.PROJECTION_SIDE.to_u64() || d.height > freemix.types.PROJECTION_SIDE.to_u64() ||
+                d.pixels() > freemix.types.PROJECTION_PIXELS { fail PresenterError.InvalidFrame }
+            ProjectionQueue.offer(output, map, frame)?
+        } else {
+            paint_frame(mut c, output, frame, config.scaling)?
+        }
+    }
+    if result is .Err(e) {
+        picture_failed(mut c, output, e)
         fail e
     }
+}
+
+priv fn paint_frame(mut c: Core, output: u64, frame: freemix.types.RawVideo, scaling: freemix.types.OutputScaling)
+    needs { Stage } fails { PresenterError } {
+    Stage.paint(output, frame, scaling)?
+    c.slots[output].fault = .None
     c.slots[output].frames += 1
     c.slots[output].pts = .Some(frame.pts_ns)
     c.slots[output].shown = .Some(c.now)
+}
+
+priv fn picture_failed(mut c: Core, output: u64, error: PresenterError) needs { Stage, ProjectionQueue } {
+    if c.slots[output].projection.is_some() { clear_picture(mut c, output) }
+    c.slots[output].fault = .Some(error)
+    c.slots[output].rejected += 1
+}
+
+// Complete work only after reconciling hotplug. The main thread never
+// waits for the raster and never sends an unwarped substitute.
+priv fn paint_projection(mut c: Core, output: u64) needs { Stage, ProjectionQueue } {
+    let .Some(result) = ProjectionQueue.take(output) else { return }
+    let .Some(config) = c.tracker.config(output) else { return }
+    let .Some(map) = c.slots[output].projection else { return }
+    let shown = try {
+        let frame = result.image ?? fail PresenterError.InvalidFrame
+        check_frame(frame)?
+        let d = frame.format.dims
+        if d.width != map.width.to_u64() || d.height != map.height.to_u64() { fail PresenterError.InvalidFrame }
+        paint_frame(mut c, output, frame, config.scaling)?
+    }
+    if shown is .Err(e) { picture_failed(mut c, output, e) }
 }
 
 priv fn core_status(c: Core) -> PresenterStatus {

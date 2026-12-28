@@ -105,3 +105,26 @@ test "browser control: the desk saves an address only on a second press, at the 
     assert save.work == .Save { input: 2, url: "https://b.example/", revision: 5 } && browser_desk_saving(s)
     assert browser_desk_answer(mut s, save.token, .Refused { issue: "input_in_use" }) && s.note.en.contains("on air") && !browser_desk_saving(s)
 }
+
+test "browser control: Studio respects the live keyboard and mouse switches independently" {
+    let data = bdt_data(.Operator)
+    let s = BrowserDeskState {}
+    browser_desk_sync(mut s, data, 0)
+    s.x = "1"
+    s.y = "2"
+    let .Some(status) = data.status.take() else { assert false; return }
+    status.pages[0].keyboard_disabled = true
+    data.status = .Some(move status)
+    for action in [BrowserDeskAct.Top, .Bottom, .Type, .Enter, .Tab, .Escape] {
+        assert browser_desk_off(s, data, action).en.contains("keyboard")
+    }
+    assert browser_desk_off(s, data, .Click).en.is_empty()
+    let .Some(now) = data.status.take() else { assert false; return }
+    now.pages[0].keyboard_disabled = false
+    now.pages[0].mouse_disabled = true
+    data.status = .Some(move now)
+    for action in [BrowserDeskAct.Up, .Down, .Click] {
+        assert browser_desk_off(s, data, action).en.contains("mouse")
+    }
+    assert browser_desk_off(s, data, .Enter).en.is_empty() && browser_desk_off(s, data, .Reload).en.is_empty()
+}

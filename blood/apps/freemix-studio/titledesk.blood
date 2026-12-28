@@ -201,11 +201,11 @@ priv fn title_desk_on_air(data: TitleDeskData, input: u64) -> bool {
     data.view.program == input || !title_desk_channels(data, input).is_empty()
 }
 
-priv fn title_desk_air_text(data: TitleDeskData, input: u64) -> str {
+priv fn title_desk_air_text(data: TitleDeskData, input: u64, lang: freemix.ui.GuideLanguage = .En) -> str {
     let parts: Vec<str> = []
-    if data.view.program == input { parts.push("PROGRAM") }
-    for n in title_desk_channels(data, input) { parts.push("ON AIR ${n}") }
-    if parts.is_empty() { "Off air" } else { std.text.join(parts, ", ") }
+    if data.view.program == input { parts.push(vs_say("PROGRAM / PROGRAMA", lang)) }
+    for n in title_desk_channels(data, input) { parts.push(freemix.ui.guide_text("ON AIR ${n}", "AL AIRE ${n}").pick(lang)) }
+    if parts.is_empty() { vs_say("Off air / Fuera del aire", lang) } else { std.text.join(parts, ", ") }
 }
 
 /// Every title the filter lets through.

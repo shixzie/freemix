@@ -1,0 +1,47 @@
+namespace freemix.types
+
+test "projection: bounds reject collapsed and folded cells, unsafe crops and excess raster work" {
+    let map = DisplayProjection.full(640, 480)
+    assert map.is_valid() && map.slices[0].cell(1, 0).is_none()
+    let base = map.slices[0].clone()
+    let .Some(corners) = base.cell(0, 0) else {
+        assert false
+        return
+    }
+    assert projection_box(corners) == ProjectionCrop { x: 0, y: 0, width: 640, height: 480 }
+    for p in [ProjectionPoint { x: 0, y: 480 }, ProjectionPoint { x: 1, y: 1 }, ProjectionPoint { x: 641, y: 2 }] {
+        map.slices[0].points[3] = p
+        assert !map.is_valid()
+    }
+    map.slices[0] = base.clone()
+    map.slices[0].rows = 3
+    assert !map.is_valid()
+    map.slices[0] = base.clone()
+    map.slices[0].crop = .Some(ProjectionCrop { x: 4_294_967_295, y: 0, width: 1, height: 1 })
+    assert !map.is_valid()
+    map = DisplayProjection.full(8_192, 4_096)
+    assert map.is_valid()
+    map.slices.push(base)
+    assert !map.is_valid()
+    assert !DisplayProjection.full(8_193, 1).is_valid() && !DisplayProjection.full(1, 0).is_valid()
+}
+
+test "projection: mask and blend calibration stay in the shared pixel contract" {
+    let map = DisplayProjection.full(100, 60)
+    map.slices[0].blend = .Some(ProjectionBlend { left: 50, right: 25, black_milli: 10 })
+    map.slices[0].mask = .Some(ProjectionMask { points: [
+        ProjectionPoint { x: 0, y: 0 }, ProjectionPoint { x: 0, y: 1_000 }, ProjectionPoint { x: 1_000, y: 500 },
+    ] })
+    assert map.is_valid()
+    let slice = map.slices[0].clone()
+    for bad in [ProjectionBlend { curve_milli: 0 }, ProjectionBlend { bottom: 61 }, ProjectionBlend { gamma_milli: 5_001 },
+        ProjectionBlend { black_milli: 1_001 }] {
+        map.slices[0].blend = .Some(bad)
+        assert !map.is_valid()
+    }
+    map.slices[0] = slice
+    map.slices[0].mask = .Some(ProjectionMask { points: [
+        ProjectionPoint { x: 0, y: 0 }, ProjectionPoint { x: 1, y: 1 }, ProjectionPoint { x: 2, y: 2 },
+    ] })
+    assert !map.is_valid()
+}

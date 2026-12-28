@@ -1,0 +1,18 @@
+namespace freemix.ptz
+
+test "UVC PTZ: exact numbered nodes are grants, with one camera per input and eight overall" {
+    let (rest, grants) = take_ptz_options(["serve", "--ptz-uvc=1=/dev/video0", "--ptz", "3=192.0.2.4:1234",
+        "--ptz-uvc", "2=/dev/video63", "--port", "8090"].to_vec())?
+    assert rest == ["serve", "--port", "8090"].to_vec() && grants.len() == 3
+    assert grants[0].endpoint == .Uvc(0) && grants[0].presets == 0 && grants[2].endpoint == .Uvc(63)
+    for bad in ["1=/dev/video00", "1=/dev/video64", "1=/dev/video-1", "1=/dev/video", "1=/dev/video0,presets=1",
+        "1=/dev/../dev/video0", "1=192.0.2.4:123", "1=/private/secret", "0=/dev/video2", "01=/dev/video2"] {
+        let .Err(e) = (try take_ptz_options(["--ptz-uvc", bad.clone()])) else { assert false; return }
+        assert !e.message.contains("secret") && !e.message.contains("192.0.2")
+    }
+    assert (try take_ptz_options(["--ptz-uvc=1=/dev/video7", "--ptz=1=192.0.2.7:1"])).is_err()
+    assert (try take_ptz_options(["--ptz-uvc=1=/dev/video7", "--ptz-uvc=2=/dev/video7"])).is_err()
+    let many: Vec<str> = []
+    for n in 1..=9 { many.push("--ptz-uvc=${n}=/dev/video${n}") }
+    assert (try take_ptz_options(many)).is_err()
+}

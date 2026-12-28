@@ -1,0 +1,103 @@
+namespace freemix.engine
+
+priv fn motion_test_set(tap: freemix.types.AnalysisTap) -> freemix.types.LayerModulation {
+    freemix.types.LayerModulation { routes: [freemix.types.Modulation { target: "opacity", source: .Follower,
+        amount: -275_000, rise_ms: 30, fall_ms: 95, low: 250_000, high: 800_000 }],
+        audio: .Some(freemix.types.AnalysisSettings { tap, follow: true, trim: 2_000_000 }) }
+}
+
+priv fn motion_test_edit(id: u64, p: freemix.types.LayerModulation) -> EngineCommand {
+    ld_edit(id, .Modulation { settings: .Some(p.clone()) })
+}
+
+test "scene modulation: history, save, clear and strip removal keep even a muted assignment" {
+    let show = ld_show()
+    let settings = motion_test_set(.Strip { input: 4 })
+    settings.routes[0].on = false
+    let edited = ok(show, motion_test_edit(1, settings)).show
+    let scene = edited.scenes[0]
+    assert scene.layers[0].modulation == .Some(settings.clone())
+    let saved = std.json.encode(scene)
+    assert std.json.decode<freemix.model.Scene>(saved)? == scene
+    assert ld_undo(edited).scenes == show.scenes && ld_redo(ld_undo(edited)).scenes == edited.scenes
+    assert ld_issue(edited, .RemoveInput { input: input4() }) == "conflict input input_referenced"
+    let cleared = ok(edited, ld_edit(1, .Modulation { settings: .None })).show
+    assert cleared.scenes == show.scenes
+    assert ld_undo(cleared).scenes == edited.scenes
+    let removed = ok(cleared, .RemoveInput { input: input4() }).show
+    assert !removed.has_input(input4())
+}
+
+test "scene modulation: invalid assignment, missing strip and lock are atomic refusals" {
+    let show = ld_show()
+    assert ld_issue(show, motion_test_edit(1, motion_test_set(.Strip { input: 99 }))) == "not_found layer unknown_input"
+    let bad = "invalid_command modulation invalid_modulation"
+    let settings = motion_test_set(.Program)
+    settings.routes[0].target = "not a parameter"
+    assert ld_issue(show, motion_test_edit(1, settings)) == bad
+    settings.routes[0].target = "x"
+    settings.routes[0].source = .Band { index: 8 }
+    assert ld_issue(show, motion_test_edit(1, settings)) == bad
+    settings.routes[0].source = .Bin { index: 513 }
+    assert ld_issue(show, motion_test_edit(1, settings)) == bad
+    settings.routes[0].source = .Bin { index: 512 }
+    settings.routes[0].low = 900_000
+    assert ld_issue(show, motion_test_edit(1, settings)) == bad
+    show.inputs[1].locked = true
+    assert ld_issue(show, motion_test_edit(1, motion_test_set(.Master))) == "conflict input input_locked"
+}
+
+test "layer modulation: effect replacement, shape removal and stale targets fail before changing history" {
+    let show = ld_show()
+    let p = motion_test_set(.Master)
+    p.routes[0].target = "effect.0.levels.0"
+    p.routes[0].on = false
+    let why = "invalid_command modulation invalid_modulation"
+    assert ld_issue(show, motion_test_edit(1, p)) == why
+    let levels = freemix.model.LayerEffect { name: "levels", parameters: [12, 230] }
+    let before = ok(show, ld_edit(1, .Effects { effects: [levels.clone()] })).show
+    let on = ok(before, motion_test_edit(1, p)).show
+    let blur = freemix.model.LayerEffect { name: "blur", parameters: [1] }
+    assert ld_issue(on, ld_edit(1, .Effects { effects: [blur.clone()] })) == why
+    assert ld_issue(on, ld_edit(1, .Effects { effects: [] })) == why
+    assert ld_undo(on).scenes == before.scenes
+    let updated = ok(on, ld_edit(1, .Effects { effects: [freemix.model.LayerEffect { name: "levels", parameters: [3, 220] }] })).show
+    assert updated.scenes[0].layers[0].modulation == .Some(p.clone())
+    let masked = ok(updated, ld_edit(1, .Mask { mask: .Some(freemix.model.RectMask { width: 80, height: 40 }) })).show
+    p.routes[0].target = "mask_width"
+    let routed = ok(masked, motion_test_edit(1, p)).show
+    assert ld_issue(routed, ld_edit(1, .Mask { mask: .None })) == why
+}
+
+test "scene modulation: the four analyses are shared across scenes and freed on mute" {
+    let show = ld_show()
+    show.scenes[1].layers[0].modulation = .Some(motion_test_set(.Monitor))
+    let layer = ld_layer(9, .Input { id: input1() })
+    let s1 = ok(show, motion_test_edit(1, motion_test_set(.Program))).show
+    let s2 = ok(s1, motion_test_edit(2, motion_test_set(.Master))).show
+    let s3 = ok(s2, motion_test_edit(3, motion_test_set(.Aux { bus: 7 }))).show
+    layer.modulation = .Some(motion_test_set(.Strip { input: 4 }))
+    let add = ld_edit(9, .Add { index: 3, layer: layer.clone() })
+    assert ld_issue(s3, add) == "conflict layer too_many_modulations"
+    layer.modulation = .Some(motion_test_set(.Monitor))
+    let shared = ok(s3, ld_edit(9, .Add { index: 3, layer: layer.clone() })).show
+    let used = freemix.model.modulation_cost(shared.scenes)?
+    assert used.taps.len() == 4 && used.active == 5
+    let muted = motion_test_set(.Program)
+    muted.routes[0].on = false
+    let s4 = ok(s3, motion_test_edit(1, muted)).show
+    let with_new = ok(s4, add).show
+    assert freemix.model.modulation_cost(with_new.scenes)?.taps.len() == 4
+    assert ld_undo(ld_undo(with_new)).scenes == s3.scenes
+}
+
+test "scene modulation: a project audio bus must exist even on a muted route" {
+    let show = ld_show()
+    let p = motion_test_set(.Bus { bus: 2 })
+    p.routes[0].on = false
+    assert ld_issue(show, motion_test_edit(1, p.clone())) == "not_found bus unknown_bus"
+    show.buses.push(ShowBus { bus: freemix.types.BusId { value: 2 }, name: "Stage" })
+    let edited = ok(show, motion_test_edit(1, p)).show
+    assert edited.scenes[0].layers[0].analysis_bus() == .Some(freemix.types.BusId { value: 2 })
+    assert ld_undo(edited).scenes == show.scenes
+}

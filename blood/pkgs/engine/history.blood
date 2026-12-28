@@ -42,6 +42,7 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         | .UpdateSceneLayer { .. }
         | .RemoveSceneLayer { .. }
         | .SetSceneFlatten { .. }
+        | .SetSceneReference { .. }
         | .SetSceneAnimation { .. }
         | .SetVirtualSet { .. }
         | .SetTitleAnimation { .. }
@@ -110,11 +111,12 @@ pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId)
         .EditMediaList { edit } => edit.input == input,
         .EditCues { edit } => cue_edit_names_input(edit, input),
         .Catalogue { edit } => edit.names_input(input),
-        .AddSceneLayer { layer, .. } | .UpdateSceneLayer { layer, .. } => layer_names_input(layer, input),
+        .AddSceneLayer { layer, .. } | .UpdateSceneLayer { layer, .. } => layer.uses_input(input),
         .EditSceneLayer { edit } => match edit.change {
-            .Add { layer, .. } => layer_names_input(layer, input),
+            .Add { layer, .. } => layer.uses_input(input),
             .Source { source: .Input { id } } => id == input,
             .Key { key: .Some(key) } => key.key_input() == .Some(input),
+            .Modulation { settings: .Some(p) } => p.strip() == .Some(input),
             _ => false,
         },
         .SetShortcut { shortcut } => shortcut_names_input(shortcut, input),
@@ -334,12 +336,10 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
             },
             .None => .None,
         },
-        .SetSceneFlatten { scene, .. } => {
-            let old: freemix.model.SceneFlattenMode = freemix.model.SceneFlattenMode.Auto
-            for entry in show.scene_flatten {
-                if entry.scene == scene { old = entry.mode }
-            }
-            .Some(EngineCommand.SetSceneFlatten { scene, mode: old })
+        .SetSceneFlatten { scene, .. } => .Some(.SetSceneFlatten { scene, mode: scene_flatten_mode(show, scene) }),
+        .SetSceneReference { scene, .. } => {
+            let at = show.scene_index(scene)?
+            .Some(.SetSceneReference { scene, reference: show.scenes[at].reference })
         }
         .SetSceneAnimation { scene, .. } => match show.scene_by_id(scene) {
             .Some(existing) => .Some(.SetSceneAnimation { scene, animation: existing.animation.clone() }),

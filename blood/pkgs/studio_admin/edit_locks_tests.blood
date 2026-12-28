@@ -1,0 +1,63 @@
+namespace freemix.studio_admin
+
+priv fn padlock_batch(revision: u64, project: bool, inputs: Vec<freemix.protocol.WireInputId>) -> freemix.protocol.ServerMessage {
+    batch(revision, .EditLockChanged {
+        edit_locks: freemix.protocol.EditLockStatus { project, inputs: inputs.clone() },
+        history: freemix.protocol.EditHistoryStatus.empty(),
+    })
+}
+
+test "Studio padlocks: an authorized unlock waits for commit and never follows stale or missing targets" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Graphics)?
+        let id = freemix.protocol.WireInputId { value: 5000000000 }
+        assert s.view().can_set_locks
+        assert !s.act(.SetEditLock { scope: .Input(id), locked: true, revision: 5 }, 2)
+        let row = freemix.protocol.InputStatus { input: id, name: "Camera", lifecycle: freemix.protocol.InputLifecycleStatus {
+            category: "", color_label: "none", paused: false, closed: false, offline: .None,
+        } }
+        inject(batch(6, .InputLifecycleChanged {
+            change: .Added { rows: [freemix.protocol.InputUpdate { row }], refused: [] },
+            history: freemix.protocol.EditHistoryStatus.empty(),
+        }))?
+        s.step(target()?, 3)
+        assert !s.act(.SetEditLock { scope: .Input(id), locked: true, revision: 5 }, 4)
+        assert s.act(.SetEditLock { scope: .Input(id), locked: true, revision: 6 }, 5)
+        let cmd = last_command()?
+        assert cmd.expected_revision == .Some(6) && cmd.payload == .SetEditLock { scope: .Input(id), locked: true }
+        answer(.Accepted { id: cmd.id, revision: 7, scheduled_frame: .None })?
+        s.step(target()?, 6)
+        assert s.view().locked_inputs.is_empty() && !s.settled()
+        inject(padlock_batch(7, false, [id]))?
+        s.step(target()?, 7)
+        assert s.settled() && s.view().locked_inputs == [id.value] && s.view().catalogue_revision == 6
+        assert !s.act(.Inputs { operation: .Rename { input: id, name: "New" }, revision: 7 }, 8)
+        assert !s.act(.SetEditLock { scope: .Input(id), locked: true, revision: 7 }, 9)
+        inject(padlock_batch(8, true, [id]))?
+        s.step(target()?, 10)
+        assert s.view().project_locked && s.view().edit_refusal.is_some() && s.view().can_set_locks
+        assert s.view().undo_refusal == s.view().edit_refusal && s.view().redo_refusal == s.view().edit_refusal
+        assert s.act(.SetEditLock { scope: .Project, locked: false, revision: 8 }, 11)
+        let unlock = last_command()?
+        assert unlock.payload == .SetEditLock { scope: .Project, locked: false } && unlock.expected_revision == .Some(8)
+        answer(.Accepted { id: unlock.id, revision: 9, scheduled_frame: .None })?
+        inject(padlock_batch(9, false, [id]))?
+        s.step(target()?, 12)
+        assert !s.view().project_locked && s.view().edit_refusal.is_none() && s.view().locked_inputs == [id.value]
+        assert s.settled() && freemix.client.ClientTransport.outbound_len() == 0
+    }
+}
+
+test "Studio padlocks: viewers see lock state but cannot send changes and malformed batches require resync" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Viewer)?
+        inject(padlock_batch(6, true, []))?
+        s.step(target()?, 3)
+        assert s.settled() && s.view().project_locked && !s.view().can_set_locks
+        assert !s.act(.SetEditLock { scope: .Project, locked: false, revision: 6 }, 4)
+        assert freemix.client.ClientTransport.outbound_len() == 0
+        inject(padlock_batch(7, false, [freemix.protocol.WireInputId { value: 99 }]))?
+        s.step(target()?, 5)
+        assert !s.settled() && s.view().revision == 6 && s.view().project_locked
+    }
+}

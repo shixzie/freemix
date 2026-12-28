@@ -1,62 +1,123 @@
 namespace freemix.adapter
 
-// The pipes of an adapter program. They never block, so a daemon that reads
-// slowly costs pictures and not the device's timing.
+// One bounded, nonblocking transport for the device bridge on macOS and
+// Linux. The device owns its clock. A slow daemon costs pictures only.
+priv const ADAPTER_TRANSFERS: u64 = 64
+priv const ADAPTER_WAIT_MS: u64 = 100
+priv const ADAPTER_DRAIN_NS: u64 = 250_000_000
+priv const ADAPTER_POLLNVAL: i16 = 32
 
-priv const ADAPTER_READS: u64 = 64
-
-/// The answer to `--version`, as every program of a release gives it.
+/// The answer to --version, as every program of a release gives it.
 pub fn adapter_version(program: str) -> u8 needs { std.sys.Stdio } {
     freemix.install.tell_version(program, [("device-bridge", "${freemix.io.BRIDGE_VERSION}")])
 }
 
-/// Call once, before the first read.
-pub fn adapter_pipes() needs { freemix.devices.PipewireSys, std.os.Libc } {
-    for fd in [0i32, 1] {
-        let _ = try std.os.fcntl_nonblocking(fd, true)
-        freemix.devices.pipewire_widen(fd)
+priv fn adapter_pipes(input: i32, output: i32) -> bool needs { std.os.Libc } {
+    if !(std.os.target() is .Linux | .MacOs) { return false }
+    for fd in [input, output] {
+        if (try std.os.fcntl_nonblocking(fd, true)).is_err() { return false }
+        // Linux F_SETPIPE_SZ. If refused, each transfer needs more turns.
+        if std.os.target() is .Linux { let _ = try std.os.Libc.fcntl(fd, 1_031, 1_048_576) }
+    }
+    true
+}
+
+/// Call once in the adapter process before opening a device. An absent
+/// reader must result in EPIPE, including during the last flush. On false
+/// exit directly without touching either pipe again.
+pub fn adapter_start() -> bool needs { std.os.Libc, std.sys.ProcSys, std.sys.Stdio } {
+    if adapter_pipes(0, 1) && std.sys.ProcSys.signal(std.sys.SIGPIPE, std.sys.SIG_IGN) != std.u64.MAX { return true }
+    std.sys.Stdio.eprintln("adapter: device")
+    false
+}
+
+priv fn pipe_gone(events: i16) -> bool {
+    events & std.os.POLLHUP != 0 && events & std.os.POLLIN == 0
+}
+
+/// Drain a final readable input before reporting EOF. A peer closing
+/// its read end reports POLLERR on a Linux pipe, just as write gets EPIPE.
+priv fn pipe_events(input: i16, output: i16, source: i16) fails { AdapterEnd } {
+    if (input | output | source) & ADAPTER_POLLNVAL != 0 { fail .Refused(.Device) }
+    if (input | source) & std.os.POLLERR != 0 || pipe_gone(source) { fail .Refused(.Device) }
+    if pipe_gone(input) || output & (std.os.POLLERR | std.os.POLLHUP) != 0 { fail .Done }
+}
+
+priv fn wait_pipes(input: i32, output: i32, writes: bool, source: i32, timeout_ms: u64)
+    needs { std.os.Libc } fails { AdapterEnd } {
+    let set = std.os.poll_batch(input, std.os.POLLIN)
+    set.items[1] = std.os.PollFd { fd: output, events: if writes { std.os.POLLOUT } else { 0 }, revents: 0 }
+    set.items[2] = std.os.PollFd { fd: source, events: std.os.POLLIN, revents: 0 }
+    let timeout = std.num.min(timeout_ms, ADAPTER_WAIT_MS).to_i32()
+    let _ = std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(3), timeout) catch {
+        std.os.Errno { code } => if code == std.os.EINTR { return } else { fail AdapterEnd.Refused(.Device) }
+    }
+    pipe_events(set.items[0].revents, set.items[1].revents, set.items[2].revents)?
+}
+
+/// Wait for a request, room for pending output or a readable device.
+/// At most 100 ms. No write wakeups while the outbox is empty.
+pub fn AdapterCore.wait(a: AdapterCore, timeout_ms: u64, source: i32 = -1)
+    needs { std.os.Libc } fails { AdapterEnd } {
+    wait_pipes(0, 1, !a.peer.outbox.is_empty(), source, timeout_ms)?
+}
+
+/// None yields to the device loop. A zero write cannot make progress.
+priv fn pipe_count(result: Result<i64, std.os.Errno>) -> Option<u64> fails { AdapterEnd } {
+    match result {
+        .Ok(n) => if n > 0 { .Some(n.to_u64()) } else { fail AdapterEnd.Done }
+        .Err(std.os.Errno { code }) => {
+            if code == std.os.EINTR || code == std.os.EAGAIN { return .None }
+            if code == std.os.EPIPE || code == std.os.ECONNRESET { fail .Done }
+            fail .Refused(.Device)
+        }
     }
 }
 
-/// The two rows that `adapter_wait` puts before the device's own.
-pub fn adapter_rows(a: AdapterCore) -> Vec<freemix.devices.PipewireWait> {
-    [freemix.devices.PipewireWait { fd: 0 }, freemix.devices.PipewireWait { fd: 1, read: false, write: !a.peer.outbox.is_empty() }].to_vec()
-}
-
-/// Everything the daemon asks for now. An end of the pipe is `Done`.
-pub fn AdapterCore.tasks(mut a: AdapterCore, now_ns: u64) -> Vec<AdapterTask> needs { freemix.devices.PipewireSys } fails { AdapterEnd } {
+priv fn pipe_tasks(mut a: AdapterCore, fd: i32, now_ns: u64) -> Vec<AdapterTask>
+    needs { std.os.Libc } fails { AdapterEnd } {
     let out: Vec<AdapterTask> = []
-    for _ in 0..ADAPTER_READS {
+    for _ in 0..ADAPTER_TRANSFERS {
         let from = a.peer.reader.filled
-        let n = freemix.devices.pipewire_read(0, mut a.peer.reader.buffer[from..]) catch {
-            freemix.devices.PipewireSysError.Blocked => return out,
-            _ => fail AdapterEnd.Done,
-        }
-        if n == 0 { fail AdapterEnd.Done }
+        let .Some(n) = pipe_count(try std.os.Libc.read(fd, mut a.peer.reader.buffer[from..]))? else { break }
         // An answer may be needed before the next record makes sense.
-        if a.filled(n, now_ns)? is .Some(task) { out.push(move task); return out }
+        if a.filled(n, now_ns)? is .Some(task) { out.push(move task); break }
     }
-    out
+    move out
 }
 
-pub fn AdapterCore.flush(mut a: AdapterCore) needs { freemix.devices.PipewireSys } fails { AdapterEnd } {
-    while !a.peer.outbox.is_empty() {
-        let n = freemix.devices.pipewire_write(1, a.peer.outbox.next()) catch {
-            freemix.devices.PipewireSysError.Blocked => return,
-            _ => fail AdapterEnd.Done,
-        }
+pub fn AdapterCore.tasks(mut a: AdapterCore, now_ns: u64) -> Vec<AdapterTask>
+    needs { std.os.Libc } fails { AdapterEnd } {
+    pipe_tasks(mut a, 0, now_ns)?
+}
+
+priv fn flush_pipe(mut a: AdapterCore, fd: i32) needs { std.os.Libc } fails { AdapterEnd } {
+    for _ in 0..ADAPTER_TRANSFERS {
+        if a.peer.outbox.is_empty() { break }
+        let .Some(n) = pipe_count(try std.os.Libc.write(fd, a.peer.outbox.next()))? else { break }
         a.peer.outbox.sent(n)
     }
 }
 
-/// The last words to the daemon, at most a quarter of a second long, and the exit code.
-pub fn AdapterCore.leave(mut a: AdapterCore, end: AdapterEnd) -> u8 needs { freemix.devices.PipewireSys, std.sys.Stdio } {
-    if end is .Refused(why) { a.peer.refuse(why) }
+pub fn AdapterCore.flush(mut a: AdapterCore) needs { std.os.Libc } fails { AdapterEnd } {
+    flush_pipe(mut a, 1)?
+}
+
+/// Stop waiting at the earlier of 250 ms and 50 polls. The turn limit
+/// also bounds an interrupted wait or a clock which has stopped.
+priv fn drain_pipe(mut a: AdapterCore, fd: i32) needs { std.os.Libc, std.sys.Clock } {
+    let end = std.sys.Clock.now().saturating_add(ADAPTER_DRAIN_NS)
     for _ in 0..50 {
-        if (try a.flush()).is_err() || a.peer.outbox.is_empty() { break }
-        let rows = [freemix.devices.PipewireWait { fd: 1, read: false, write: true }].to_vec()
-        let _ = try freemix.devices.pipewire_wait(mut rows, 5)
+        if (try flush_pipe(mut a, fd)).is_err() || a.peer.outbox.is_empty() { return }
+        let left = end.saturating_sub(std.sys.Clock.now()) / 1_000_000
+        if left == 0 || (try wait_pipes(-1, fd, true, -1, std.num.min<u64>(left, 5))).is_err() { return }
     }
+}
+
+/// The last words to the daemon, then the exit code.
+pub fn AdapterCore.leave(mut a: AdapterCore, end: AdapterEnd) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Stdio } {
+    if end is .Refused(why) { a.peer.refuse(why) }
+    drain_pipe(mut a, 1)
     if end != .Done { std.sys.Stdio.eprintln("adapter: ${end.word()}") }
     end.code()
 }

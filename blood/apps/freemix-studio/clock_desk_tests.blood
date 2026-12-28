@@ -109,6 +109,8 @@ test "clock studio: tags are unique, in range, and everything has words in both 
         tags.push(CK_ROW + i)
         tags.push(CK_ROW_RUN + i)
     }
+    for first in CK_PAD_ROWS { for n in 0..8i64 { tags.push(first + n) } }
+    for n in 0..8i64 { tags.push(CK_GRID_COLUMN + n) }
     for i in 0..tags.len() {
         assert tags[i] >= CK_FIRST && tags[i] <= CK_LAST
         for j in i + 1..tags.len() { assert tags[i] != tags[j] }
@@ -386,4 +388,75 @@ test "zone clocks: the page says that zone rules changed, and one press by an ed
     assert clock_page_answer(mut s, order.token, .Unknown) && clock_page_verdict(s, changed) == .Untouched
     clock_page_sync(mut s, ckt_data(.Graphics, 6), 1_200)
     assert clock_page_verdict(s, ckt_data(.Graphics, 6)) == .Looks
+}
+
+priv fn ckt_tempo(role: freemix.protocol.Role, external: bool = false) -> ClockPageData {
+    let data = ckt_data(role)
+    let setup = freemix.types.TempoSetup { milli_bpm: 123_456, follow_midi: external }
+    let now = freemix.types.BeatNow { milli_bpm: 120_000, phrase: 2, bar: 3, beat: 4, beat_phase: 600_000, bar_phase: 900_000 }
+    let tempo = freemix.types.TempoStatus { setup, now, position: 30_600_000, running: true, locked: false, lost: external, missed_pulses: 0, midi_connected: false }
+    if data.picture is .Some(held) { data.picture = .Some(ClockPagePicture { tempo: .Some(tempo), ..held.clone() }) }
+    data
+}
+
+test "beat transport: Studio shares the clock receipt and authority and separates saved settings from live gestures" {
+    let data = ckt_tempo(.Operator)
+    let s = ckt_state(data)
+    assert ckt_press(mut s, data, CK_BEATS).is_none() && s.sheet == .Tempo
+    assert s.tempo_text == "123.456 beats=4 bars=4 midi=off"
+    assert clock_beat_readout(s).en.contains("120 BPM") && clock_beat_readout(s).es.contains("pulso 4")
+    assert !clock_page_enabled(s, data, CK_TEMPO) && !clock_page_enabled(s, data, CK_NO_TEMPO)
+    for tag in CK_TAP..CK_RESUME + 1 { assert clock_page_enabled(s, data, tag) }
+    let .Some(tap) = ckt_press(mut s, data, CK_TAP) else { assert false; return }
+    assert tap.command == .Beat { action: .Tap } && tap.revision == 5
+    assert clock_page_answer(mut s, tap.token, .Unknown) && clock_page_verdict(s, data) == .Unclear
+    assert ckt_press(mut s, data, CK_TAP).is_none()
+    let .Some(repeat) = ckt_press(mut s, data, CK_REPEAT) else { assert false; return }
+    assert repeat.again && repeat.token == tap.token && repeat.command == tap.command
+
+    let editor = ckt_tempo(.Graphics, true)
+    let e = ckt_state(editor)
+    assert ckt_press(mut e, editor, CK_BEATS).is_none() && e.sheet == .Tempo
+    assert clock_beat_source(e).en.contains("Holding tempo") && !clock_page_enabled(e, editor, CK_TAP)
+    assert clock_page_enabled(e, editor, CK_TEMPO)
+    e.tempo_text = "off"
+    assert !clock_page_enabled(e, editor, CK_TEMPO)
+    e.tempo_text = "99.5 beats=3 bars=8 midi=out"
+    let .Some(save) = ckt_press(mut e, editor, CK_TEMPO) else { assert false; return }
+    assert save.command == .Tempo { setup: .Some(freemix.types.TempoSetup { milli_bpm: 99_500, beats: 3, bars: 8, send_midi: true }) }
+}
+
+test "beat transport: Studio refuses stale tempo buttons and confirms disable twice" {
+    let data = ckt_tempo(.Admin)
+    let s = ckt_state(data)
+    assert ckt_press(mut s, data, CK_BEATS).is_none()
+    let seen = clock_page_seen(s)
+    let next = ckt_tempo(.Admin, true)
+    clock_page_sync(mut s, next, 2_000)
+    assert !clock_page_enabled(s, next, CK_TAP)
+    assert clock_page_press(mut s, next, CK_NO_TEMPO, seen).is_none() && s.again == 0
+    assert ckt_press(mut s, next, CK_NO_TEMPO).is_none() && s.again == CK_NO_TEMPO
+    assert ckt_press(mut s, next, CK_NO_TEMPO) is .Some(stop) && stop.command == .Tempo { setup: .None }
+}
+
+test "beat transport: Studio binds an arm to the displayed revision and waits for a fresh reading before cancellation" {
+    let data = ckt_tempo(.Operator)
+    let s = ckt_state(data)
+    assert ckt_press(mut s, data, CK_BEATS).is_none()
+    assert !clock_page_enabled(s, data, CK_ARM_BEAT)
+    s.launch_text = "bar fade 15"
+    assert !clock_page_enabled(s, data, CK_CANCEL_BEAT)
+    let .Some(job) = ckt_press(mut s, data, CK_ARM_BEAT) else { assert false; return }
+    assert job.command == .Beat { action: .Arm { quantum: .Bar, target: .Fade { duration_frames: 15 } } }
+    let old = clock_page_seen(s)
+    let armed = freemix.types.BeatNotice { quantum: .Bar, target: .Fade { duration_frames: 15 }, state: .Armed, frame: 101, scheduled_frame: 130 }
+    let next = ckt_tempo(.Operator)
+    if next.picture is .Some(p) {
+        next.picture = .Some(ClockPagePicture { revision: 6, launches: .Some(freemix.types.BeatLaunches { armed: .Some(armed) }), ..p.clone() })
+    }
+    let live = ckt_state(next)
+    assert ckt_press(mut live, next, CK_BEATS).is_none()
+    assert clock_launch_readout(live).en.contains("130") && !clock_page_enabled(live, next, CK_ARM_BEAT)
+    assert clock_page_press(mut live, next, CK_CANCEL_BEAT, old).is_none()
+    assert ckt_press(mut live, next, CK_CANCEL_BEAT) is .Some(cancel) && cancel.command == .Beat { action: .Cancel }
 }

@@ -306,49 +306,6 @@ pub fn float_dim(mut band: [f32], keep: f32) {
     }
 }
 
-// How far the incoming side has covered pixel `at`, 0 to 1.
-priv fn float_wipe(at: u64, size: u64, plan: TransitionPlan, soft_edge: u64) -> f32 {
-    if soft_edge == 0 { return if at < size * plan.numerator / plan.denominator { 1.0 } else { 0.0 } }
-    let boundary = size.to_f64() * plan.numerator.to_f64() / plan.denominator.to_f64()
-    let low = std.f64.max(boundary - soft_edge.to_f64() / 2.0, 0.0)
-    let high = boundary + soft_edge.to_f64() / 2.0
-    std.f64.clamp((high - at.to_f64() - 0.5) / (high - low), 0.0, 1.0).to_f32()
-}
-
-// Which side, and which of its pixels, a moving transition shows at `(x, y)`.
-priv fn float_moved(plan: TransitionPlan, x: u64, y: u64, w: u64, h: u64) -> (bool, u64, u64) {
-    let n = plan.numerator
-    let d = plan.denominator
-    match plan.kind {
-        .Slide { direction } => {
-            let dx = w * n / d
-            let dy = h * n / d
-            match direction {
-                .LeftToRight => if x + dx < w { (false, x + dx, y) } else { (true, x + dx - w, y) }
-                .RightToLeft => if x >= dx { (false, x - dx, y) } else { (true, w - dx + x, y) }
-                .TopToBottom => if y + dy < h { (false, x, y + dy) } else { (true, x, y + dy - h) }
-                .BottomToTop => if y >= dy { (false, x, y - dy) } else { (true, x, h - dy + y) }
-            }
-        }
-        .Zoom => {
-            let zw = w * n / d
-            let zh = h * n / d
-            let left = (w - zw) / 2
-            let top = (h - zh) / 2
-            if x >= left && x < left + zw && y >= top && y < top + zh { (true, (x - left) * w / zw, (y - top) * h / zh) }
-            else { (false, x, y) }
-        }
-        .Merge => {
-            let half = w / 2
-            let left = half * n / d
-            let right = (w - half) * n / d
-            if x < left { (true, half - left + x, y) } else if x >= w - right { (true, half + x - (w - right), y) }
-            else { (false, x, y) }
-        }
-        _ => (false, x, y)
-    }
-}
-
 /// Whether the transition moves pixels, and so needs a picture to draw into.
 pub fn float_moves(plan: TransitionPlan) -> bool { plan.kind is .Slide { .. } | .Zoom | .Merge }
 
@@ -365,32 +322,92 @@ pub fn float_transition_check(plan: TransitionPlan, from: FloatPicture, to: Floa
     if plan.kind is .DipThroughColor { .. } { fail FloatError.Unsupported { detail: "dip through an 8-bit colour" } }
 }
 
+/// Outgoing pixels of a hard wipe are already in place. For a slide,
+/// merge or zoom the destination may instead contain a recycled picture.
+priv fn move_float_rows(rows: TransitionRows, from: [f32], to: [f32], mut band: [f32], row: u64) {
+    let at = 0u64
+    for y in row..row + band.len() / (rows.width * 4) {
+        for piece in row_runs(rows, y) {
+            if piece.count == 0 { continue }
+            let end = at + piece.count
+            match piece.plane {
+                .Outgoing => if !from.is_empty() { copy_float_row(from[piece.at..piece.at + piece.count], mut band[at..end]) }
+                .Incoming => copy_float_row(to[piece.at..piece.at + piece.count], mut band[at..end])
+                .Zoom => {
+                    let i = at
+                    for col in rows.columns {
+                        std.simd.f32x4.load_slice(to, piece.at + col).store_slice(mut band, i)
+                        i += 4
+                    }
+                }
+            }
+            at = end
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn copy_float_row(src: [f32], mut out: [f32]) {
+    let i = 0u64
+    while i + 8 <= out.len() {
+        std.simd.f32x8.load_slice(src, i).store_slice(mut out, i)
+        i += 8
+    }
+    if i < out.len() { std.simd.f32x4.load_slice(src, i).store_slice(mut out, i) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mix_float_row(src: [f32], mut out: [f32], share: f32) {
+    if share == 0.0 { return }
+    if share == 1.0 { copy_float_row(src, mut out); return }
+    let keep = std.simd.f32x8.splat(1.0 - share)
+    let take = std.simd.f32x8.splat(share)
+    let i = 0u64
+    while i + 8 <= out.len() {
+        (std.simd.f32x8.load_slice(out, i) * keep + std.simd.f32x8.load_slice(src, i) * take).store_slice(mut out, i)
+        i += 8
+    }
+    if i < out.len() { mix_float(std.simd.f32x4.load_slice(out, i), std.simd.f32x4.load_slice(src, i), share).store_slice(mut out, i) }
+}
+
 /// Rows of a mix or a wipe from `row_start` on. `band` holds the outgoing side.
 pub fn float_mix_band(plan: TransitionPlan, to: FloatPicture, mut band: [f32], row_start: u64) {
     let (w, h) = (to.width, to.height)
-    let share = (plan.numerator.to_f64() / plan.denominator.to_f64()).to_f32()
     let base = row_start * w * 4
-    if !(plan.kind is .Wipe { .. }) {
-        let i: u64 = 0
-        while i + 4 <= band.len() {
-            mix_float(std.simd.f32x4.load_slice(band, i), std.simd.f32x4.load_slice(to.data, base + i), share).store_slice(mut band, i)
-            i += 4
-        }
+    let .Wipe { direction, soft_edge } = plan.kind else {
+        let share = (plan.numerator.to_f64() / plan.denominator.to_f64()).to_f32()
+        mix_float_row(to.data[base..base + band.len()], mut band, share)
         return
     }
-    for line in 0..band.len() / (w * 4) {
-        let y = row_start + line
-        for x in 0..w {
-            let t = match plan.kind {
-                .Wipe { direction, soft_edge } => match direction {
-                    .LeftToRight => float_wipe(x, w, plan, soft_edge)
-                    .RightToLeft => float_wipe(w - 1 - x, w, plan, soft_edge)
-                    .TopToBottom => float_wipe(y, h, plan, soft_edge)
-                    .BottomToTop => float_wipe(h - 1 - y, h, plan, soft_edge)
-                }
-                _ => share
-            }
-            let i = (line * w + x) * 4
+    if soft_edge == 0 {
+        move_float_rows(transition_rows(plan, w, h), [], to.data, mut band, row_start)
+        return
+    }
+    // Only the soft edge needs arithmetic. A vertical wipe uses one
+    // weight for a whole row. A horizontal one revisits just the edge.
+    let horizontal = direction is .LeftToRight | .RightToLeft
+    let reverse = direction is .RightToLeft | .BottomToTop
+    let length = if horizontal { w } else { h }
+    let boundary = length.to_f64() * plan.numerator.to_f64() / plan.denominator.to_f64()
+    let low = std.f64.max(boundary - soft_edge.to_f64() / 2.0, 0.0)
+    let high = boundary + soft_edge.to_f64() / 2.0
+    let solid = (low + 0.5).to_u64()
+    let limit = std.f64.min(high + 0.5, length.to_f64()).to_u64()
+    let line = w * 4
+    for k in 0..band.len() / line {
+        let at = k * line
+        if !horizontal {
+            let y = if reverse { h - 1 - (row_start + k) } else { row_start + k }
+            let share = std.f64.clamp((high - y.to_f64() - 0.5) / (high - low), 0.0, 1.0).to_f32()
+            mix_float_row(to.data[base + at..base + at + line], mut band[at..at + line], share)
+            continue
+        }
+        let start = at + (if reverse { w - solid } else { 0u64 }) * 4
+        let end = start + solid * 4
+        if solid > 0 { copy_float_row(to.data[base + start..base + end], mut band[start..end]) }
+        for x in solid..limit {
+            let t = std.f64.clamp((high - x.to_f64() - 0.5) / (high - low), 0.0, 1.0).to_f32()
+            let i = at + (if reverse { w - 1 - x } else { x }) * 4
             mix_float(std.simd.f32x4.load_slice(band, i), std.simd.f32x4.load_slice(to.data, base + i), t).store_slice(mut band, i)
         }
     }
@@ -398,15 +415,7 @@ pub fn float_mix_band(plan: TransitionPlan, to: FloatPicture, mut band: [f32], r
 
 /// Rows of a transition that moves pixels.
 pub fn float_slide_band(plan: TransitionPlan, from: FloatPicture, to: FloatPicture, mut band: [f32], row_start: u64) {
-    let (w, h) = (from.width, from.height)
-    for line in 0..band.len() / (w * 4) {
-        for x in 0..w {
-            let (incoming, sx, sy) = float_moved(plan, x, row_start + line, w, h)
-            let at = (sy * w + sx) * 4
-            let v = if incoming { std.simd.f32x4.load_slice(to.data, at) } else { std.simd.f32x4.load_slice(from.data, at) }
-            v.store_slice(mut band, (line * w + x) * 4)
-        }
-    }
+    move_float_rows(transition_rows(plan, from.width, from.height), from.data, to.data, mut band, row_start)
 }
 
 /// A transition in light, in place on the outgoing side for mixes. Geometry

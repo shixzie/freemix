@@ -1,0 +1,259 @@
+namespace freemix.types
+
+// A value here is a number of millionths. A source gives 0 to 1,000,000; the
+// amount says which part of the parameter's own range that is worth. Everything
+// but the smoothing follows from the saved data, the time and the tempo alone.
+
+pub const MOD_UNIT: i64 = 1_000_000
+pub const MAX_MODULATIONS: u64 = 64
+/// On one parameter.
+pub const MAX_ON_TARGET: u64 = 4
+pub const MAX_MOD_STEPS: u64 = 64
+pub const MAX_MOD_BANDS: u64 = 32
+pub const MOD_SPECTRUM_SIZE: u64 = 513
+pub const MAX_MOD_TARGET_BYTES: u64 = 256
+/// The longest cycle: 256 beats, or ten minutes.
+priv const MAX_CYCLE_BEATS: i64 = 256_000_000
+priv const MAX_CYCLE_MS: i64 = 600_000
+priv const MAX_SMOOTH_MS: i64 = 10_000
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ModShape {
+    Sine
+    Triangle
+    /// Rises through the cycle and falls at its end.
+    Rise
+    /// Is highest at the beginning, as a light that flashes on the beat.
+    Fall
+    /// High for the first `duty` millionths of the cycle.
+    Square { duty: i64 }
+    /// Another value in every cycle, the same ones for the same seed.
+    Random { seed: u64 }
+}
+
+/// How long a cycle lasts.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ModCycle {
+    /// In millionths of a beat, on the show's beat.
+    Beats { length: i64 }
+    /// In milliseconds of the show's clock.
+    Free { millis: i64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ModSource {
+    Wave { shape: ModShape, cycle: ModCycle, phase: i64 }
+    /// One value for each step of `each`. For the last `glide` millionths of a step it moves to the next value.
+    Steps { values: Vec<i64>, each: ModCycle, glide: i64 }
+    /// Rises for `attack`, stays for `hold`, falls for `release`, then rests, in millionths of the cycle.
+    Envelope { cycle: ModCycle, attack: i64, hold: i64, release: i64 }
+    /// The level of the chosen sound.
+    Level
+    /// One of its frequency bands, from the lowest.
+    Band { index: u64 }
+    Follower
+    Onset
+    Bin { index: u64 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ModCurve { Straight, Slow, Fast, Inverted }
+
+@derive(Eq, Show, std.Json)
+pub struct Modulation {
+    /// The parameter's address, as the show lists it. It has no meaning here.
+    pub target: str
+    pub source: ModSource
+    /// Part of the parameter's range that a full swing covers; negative turns it round.
+    pub amount: i64 = MOD_UNIT
+    /// Part of the range added always.
+    pub offset: i64 = 0
+    pub curve: ModCurve = ModCurve.Straight
+    /// Time to follow a rise and a fall, in milliseconds. 0 follows at once.
+    pub rise_ms: i64 = 0
+    pub fall_ms: i64 = 0
+    pub on: bool = true
+    /// ModSource range after curve and smoothing, before amount and offset.
+    pub low: i64 = 0
+    pub high: i64 = MOD_UNIT
+}
+
+@derive(Eq, Show)
+pub enum BindingError {
+    TooMany
+    /// The modulation at `index` has a `field` outside its bounds.
+    Field { index: u64, field: str }
+    /// More than four on the parameter of the one at `index`.
+    Crowded { index: u64 }
+}
+
+priv fn mod_cycle_ok(cycle: ModCycle) -> bool {
+    match cycle {
+        .Beats { length } => length >= 10_000 && length <= MAX_CYCLE_BEATS
+        .Free { millis } => millis >= 10 && millis <= MAX_CYCLE_MS
+    }
+}
+
+priv fn mod_part(value: i64) -> bool { value >= 0 && value <= MOD_UNIT }
+
+/// The name of the first part that is out of bounds.
+pub fn Modulation.invalid_field(m: Modulation) -> Option<str> {
+    if m.target.is_empty() || m.target.len() > MAX_MOD_TARGET_BYTES { return .Some("target") }
+    if m.amount < -MOD_UNIT || m.amount > MOD_UNIT { return .Some("amount") }
+    if m.offset < -MOD_UNIT || m.offset > MOD_UNIT { return .Some("offset") }
+    if m.rise_ms < 0 || m.rise_ms > MAX_SMOOTH_MS { return .Some("rise") }
+    if m.fall_ms < 0 || m.fall_ms > MAX_SMOOTH_MS { return .Some("fall") }
+    if !mod_part(m.low) || !mod_part(m.high) || m.low > m.high { return .Some("range") }
+    mod_wrong_source(m.source)
+}
+
+priv fn mod_envelope_ok(attack: i64, hold: i64, release: i64) -> bool {
+    mod_part(attack) && mod_part(hold) && mod_part(release) && attack + hold + release <= MOD_UNIT
+}
+
+priv fn mod_wrong_source(source: ModSource) -> Option<str> {
+    match source {
+        .Wave { shape, cycle, phase } => {
+            if !mod_cycle_ok(cycle) { return .Some("cycle") }
+            if !mod_part(phase) { return .Some("phase") }
+            if shape is .Square { duty } && !mod_part(duty) { return .Some("duty") }
+        }
+        .Steps { values, each, glide } => {
+            if values.is_empty() || values.len() > MAX_MOD_STEPS { return .Some("steps") }
+            if (values.any { value => !mod_part(value) }) { return .Some("steps") }
+            if !mod_cycle_ok(each) { return .Some("cycle") }
+            if !mod_part(glide) { return .Some("glide") }
+        }
+        .Envelope { cycle, attack, hold, release } => {
+            if !mod_cycle_ok(cycle) { return .Some("cycle") }
+            if !mod_envelope_ok(attack, hold, release) { return .Some("envelope") }
+        }
+        .Level | .Follower | .Onset => ()
+        .Bin { index } => if index >= MOD_SPECTRUM_SIZE { return .Some("bin") }
+        .Band { index } => if index >= MAX_MOD_BANDS { return .Some("band") }
+    }
+    .None
+}
+
+/// Whether a list may be saved and run.
+pub fn check_modulations(list: [Modulation]) fails { BindingError } {
+    if list.len() > MAX_MODULATIONS { fail BindingError.TooMany }
+    let on: Map<str, u64> = Map.new()
+    for i in 0..list.len() {
+        if list[i].invalid_field() is .Some(field) { fail BindingError.Field { index: i, field } }
+        let count = (on.lookup(list[i].target) ?? 0) + 1
+        if count > MAX_ON_TARGET { fail BindingError.Crowded { index: i } }
+        on.insert(list[i].target.clone(), count)
+    }
+}
+
+pub fn ModSource.needs_beat(source: ModSource) -> bool {
+    match source {
+        .Wave { cycle, .. } => cycle is .Beats { .. }
+        .Steps { each, .. } => each is .Beats { .. }
+        .Envelope { cycle, .. } => cycle is .Beats { .. }
+        .Level | .Band { .. } | .Follower | .Onset | .Bin { .. } => false
+    }
+}
+
+/// A strip is the input before the mix. A bus is the finished stereo pair.
+/// The first through seventh aux are A through G.
+@derive(Copy, Eq, Show, std.Json)
+pub enum AnalysisTap {
+    Program
+    Master
+    Monitor
+    Aux { bus: u64 }
+    Strip { input: u64 }
+    Bus { bus: u64 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct AnalysisSettings {
+    pub tap: AnalysisTap = AnalysisTap.Program
+    pub trim: i64 = MOD_UNIT
+    pub follow: bool = false
+}
+
+pub fn AnalysisSettings.is_valid(s: AnalysisSettings) -> bool {
+    if s.trim < 0 || s.trim > 16 * MOD_UNIT { return false }
+    match s.tap {
+        .Aux { bus } => bus >= 1 && bus <= 7
+        .Strip { input } => input > 0
+        .Bus { bus } => bus > 0
+        _ => true
+    }
+}
+
+pub fn ModSource.needs_audio(s: ModSource) -> bool {
+    s is .Level | .Band { .. } | .Follower | .Onset | .Bin { .. }
+}
+
+/// One layer's saved settings. The rendering clock, smoothing and readings
+/// are deliberately absent from the project and the wire.
+@derive(Eq, Show, std.Json)
+pub struct LayerModulation {
+    pub routes: Vec<Modulation>
+    @std.Json(omit_empty: true) pub audio: Option<AnalysisSettings> = .None
+    @std.Json(omit_empty: true) pub visual: Option<VisualEffect> = .None
+}
+
+pub fn LayerModulation.signal(p: LayerModulation) -> Option<AnalysisSettings> {
+    if p.visual is .Some(fx) && fx.on && fx.sound { return .Some(p.audio ?? AnalysisSettings {}) }
+    if p.routes.any({ r => r.on && r.source.needs_audio() }) { .Some(p.audio ?? AnalysisSettings {}) } else { .None }
+}
+
+pub fn LayerModulation.is_valid(p: LayerModulation, layer: Option<LayerControls> = .None) -> bool {
+    if p.routes.is_empty() && p.visual.is_none() { return false }
+    if p.visual is .Some(fx) && !fx.is_valid() { return false }
+    if (try check_modulations(p.routes)).is_err() { return false }
+    if p.audio is .Some(a) && !a.is_valid() { return false }
+    for r in p.routes {
+        if r.source is .Band { index } && index >= 8 { return false }
+        if !p.supports(r.target, layer) { return false }
+    }
+    true
+}
+
+/// One scene must fit a 64 KiB control reply. Reserve 306 base64
+/// characters per packed layer (229 bytes), a layer ID and punctuation
+/// per modulation, and room for the envelope, labels and server identity.
+pub fn motion_fits(layers: u64, extra: u64) -> bool {
+    layers <= 192 && extra <= 60_000 - layers * 306
+}
+
+pub fn LayerModulation.layout_bytes(p: LayerModulation) -> u64 {
+    std.json.encode(p).len() + 48
+}
+
+/// The show admits a bounded number of simultaneous FFTs. Layers sharing
+/// a selection and gain share all readings, including the onset clock.
+pub const MAX_ANALYSIS_TAPS: u64 = 4
+
+@derive(Eq, Show)
+pub struct ModulationCost {
+    pub routes: u64 = 0
+    pub active: u64 = 0
+    pub taps: Vec<AnalysisSettings> = []
+}
+
+pub fn ModulationCost.include(mut c: ModulationCost, p: LayerModulation) -> bool {
+    if c.routes > MAX_MODULATIONS || p.routes.len() > MAX_MODULATIONS - c.routes { return false }
+    if p.signal() is .Some(a) && !(c.taps.any { t => t == a }) {
+        if c.taps.len() >= MAX_ANALYSIS_TAPS { return false }
+        c.taps.push(a)
+    }
+    c.routes += p.routes.len()
+    for r in p.routes { if r.on { c.active += 1 } }
+    true
+}
+
+pub fn LayerModulation.bus(p: LayerModulation) -> Option<BusId> {
+    if p.audio is .Some(a) && a.tap is .Bus { bus } { return .Some(BusId { value: bus }) }
+    .None
+}
+
+pub fn LayerModulation.strip(p: LayerModulation) -> Option<InputId> {
+    if p.audio is .Some(a) && a.tap is .Strip { input } { return .Some(InputId { value: input }) }
+    .None
+}

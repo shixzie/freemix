@@ -1,0 +1,72 @@
+namespace freemix_studio_main
+
+priv const DS_ABSOLUTE: i64 = 617
+priv const DS_FIT_SCENE: i64 = 618
+priv const DS_FILL_SCENE: i64 = 619
+
+// Positions are editable in their original coordinate system. The output
+// resolution and source pixel counts still belong to the project.
+priv fn designer_size(layout: freemix.protocol.SceneLayout) -> (u32, u32) {
+    freemix.types.scene_design_size(layout.reference, layout.width, layout.height)
+}
+
+priv fn designer_reference(s: DesignerState) -> Option<freemix.types.SceneReference> {
+    let .Some(layout) = s.layout else { return .None }
+    layout.reference
+}
+
+priv fn designer_full_size(layout: freemix.protocol.SceneLayout) -> freemix.protocol.WireLayerGeometry {
+    let (width, height) = designer_size(layout)
+    freemix.protocol.WireLayerGeometry { x: 0, y: 0, width, height, quarter_turns: 0,
+        tilt_millidegrees: 0, anchor_x: 5_000, anchor_y: 5_000 }
+}
+
+priv fn designer_placed(layout: freemix.protocol.SceneLayout, g: freemix.protocol.WireLayerGeometry,
+    tag: i64) -> Result<freemix.protocol.WireLayerChange, str> {
+    let next = designer_full_size(layout)
+    if tag == DS_CENTER {
+        // The middle of the drawn box, which a tilt may have moved.
+        let c = designer_canvas_geometry(g).corners()
+        let dx = next.width.to_f64() / 2.0 - (c[0].x + c[2].x) / 2.0
+        let dy = next.height.to_f64() / 2.0 - (c[0].y + c[2].y) / 2.0
+        next = g
+        next.x = (g.x.to_f64() + (dx + 0.5).floor()).to_i32()
+        next.y = (g.y.to_f64() + (dy + 0.5).floor()).to_i32()
+    }
+    if next == g { return .Err("This layer is already there.") }
+    .Ok(.Geometry { geometry: next })
+}
+
+priv fn designer_scene_setting(s: DesignerState, layout: freemix.protocol.SceneLayout,
+    tag: i64) -> Result<freemix.protocol.SceneOperation, str> {
+    if tag == DS_FLATTEN {
+        let mode: freemix.protocol.WireSceneFlatten = if layout.flatten == .Auto { .Precompose } else { .Auto }
+        return .Ok(.Flatten { mode })
+    }
+    if s.drafts.any({ d => d.scene == s.scene && d.section == .Position }) {
+        return .Err("Save or reload the layer positions first. / Guarda o recarga antes las posiciones de las capas.")
+    }
+    let reference: Option<freemix.types.SceneReference> = .None
+    if tag != DS_ABSOLUTE {
+        let (width, height) = designer_size(layout)
+        reference = .Some(freemix.types.SceneReference { width, height, fit: if tag == DS_FIT_SCENE { .Fit } else { .Fill } })
+    }
+    if reference == layout.reference { return .Err("These settings are already saved.") }
+    .Ok(.Reference { reference })
+}
+
+priv fn designer_reference_text(s: DesignerState, lang: freemix.ui.GuideLanguage) -> str {
+    if !s.loaded || s.stale { return "" }
+    let .Some(layout) = s.layout else { return "" }
+    let (w, h) = designer_size(layout)
+    let size = "${w}×${h}"
+    let .Some(r) = layout.reference else {
+        return vs_say("Scene in absolute pixels · ${size} / Escena en píxeles absolutos · ${size}", lang)
+    }
+    let target = "${size} → ${layout.width}×${layout.height}"
+    if r.fit == .Fit {
+        vs_say("Fit scene · ${target} · Show the whole design / Ajustar escena · ${target} · Mostrar el diseño completo", lang)
+    } else {
+        vs_say("Fill canvas · ${target} · Edges may be cropped / Llenar lienzo · ${target} · Se pueden cortar los bordes", lang)
+    }
+}

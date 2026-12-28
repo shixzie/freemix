@@ -1,0 +1,49 @@
+namespace freemix_fx_host
+
+// One shader draw receives one immutable audio reading. GL sampler 0 is
+// the input picture, followed by the named passes, then these mono rows.
+@derive(Copy)
+priv struct AudioRow { unit: u64, texture: u32, fft: bool, maximum: Option<u64> }
+priv struct AudioInputs {
+    level: i32, envelope: i32, onset: i32, bands: Vec<i32>, rows: Vec<AudioRow> = []
+}
+
+priv fn audio_inputs(c: Compiler, program: u32, mut s: Scratch) -> AudioInputs needs { FxSys } fails { Stuck } {
+    let bands: Vec<i32> = []
+    for i in 0..8 { bands.push(FxSys.gl_location(c.location, program, s.text("freemix_Bands[${i}]")?)) }
+    AudioInputs { bands,
+        level: FxSys.gl_location(c.location, program, s.text("freemix_Level")?),
+        envelope: FxSys.gl_location(c.location, program, s.text("freemix_Envelope")?),
+        onset: FxSys.gl_location(c.location, program, s.text("freemix_Onset")?) }
+}
+
+priv fn set_sound_texture(gl: Gl, mut s: Scratch, row: AudioRow, sound: freemix.types.FxAudio)
+    needs { FxSys } fails { Stuck } {
+    let native = if row.fft { sound.spectrum.len() } else { sound.waveform.len() }
+    let width = row.maximum ?? native
+    let bytes: Vec<u8> = Vec.with_capacity(width * 4)
+    for i in 0..width { bytes.push_u32_le(std.f32.to_bits(freemix.effects.sound_column(sound, row.fft, i, width))) }
+    s.used = 0
+    bind_image(gl, row.unit, row.texture)
+    // R32F with RGB swizzled to red and alpha held at 1.
+    FxSys.gl_image(gl.image, TEXTURE, 0, 0x822e, width.to_i32(), 1, 0, 0x1903, 0x1406, s.put(bytes)?)
+    for (key, value) in [(0x8e43u32, 0x1903i32), (0x8e44, 0x1903), (0x2801, 0x2601), (0x2800, 0x2601),
+        (0x2802, 0x812f), (0x2803, 0x812f), (0x813d, 0)] {
+        FxSys.gl_set(gl.set_texture, TEXTURE, key, value)
+    }
+}
+
+priv fn shader_sound(gl: Gl, sh: Shader, mut s: Scratch, audio: Option<freemix.types.FxAudio>) needs { FxSys } fails { Stuck } {
+    let a = sh.audio
+    let .Some(sound) = audio else {
+        if !a.rows.is_empty() || a.level >= 0 || a.envelope >= 0 || a.onset >= 0 || (a.bands.any { loc => loc >= 0 }) {
+            fail Stuck { what: "ISF requires an audio feed" }
+        }
+        return
+    }
+    FxSys.gl_float(sh.c.uniform, a.level, sound.level)
+    FxSys.gl_float(sh.c.uniform, a.envelope, sound.envelope)
+    FxSys.gl_int(sh.c.integer, a.onset, if sound.onset { 1 } else { 0 })
+    for i in 0..a.bands.len() { FxSys.gl_float(sh.c.uniform, a.bands[i], sound.bands[i]) }
+    for row in a.rows { set_sound_texture(gl, mut s, row, sound)? }
+}

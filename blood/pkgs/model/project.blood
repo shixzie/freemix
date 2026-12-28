@@ -222,6 +222,9 @@ pub struct Project {
     @std.Json(omit_empty: true) pub production_clock_runs: Vec<ProductionClockRun> = []
     /// Timecode that the show's time of day goes by. See `house_timecode.blood`.
     @std.Json(omit_empty: true) pub house_timecode: Option<HouseTimecode> = .None
+    /// The musical frame clock is off without this setup.
+    @std.Json(omit_empty: true) pub tempo: Option<freemix.types.TempoSetup> = .None
+    @std.Json(omit_empty: true) pub clip_grid: Option<freemix.types.ClipGrid> = .None
     pub previews: Vec<TitleDocument> = []
     pub input_video_delays: Vec<InputVideoDelay> = []
     pub crawls: Vec<TitleDocument> = []
@@ -423,6 +426,7 @@ pub fn Project.needs_source(project: Project, id: freemix.types.InputId) -> bool
         if route.source is .MultiView { cells } && cells.contains(.Input { input: id }) { return true }
     }
     if project.replay.sources.contains(id) { return true }
+    if project.clip_grid is .Some(g) && (g.output == id.value || g.uses(id.value)) { return true }
     if project.scope_monitor.point is .Input { input } && input == id { return true }
     for clock in project.production_clocks {
         if clock.kind is .MediaRemaining { input } && input == .Some(id) { return true }
@@ -437,15 +441,7 @@ pub fn Project.needs_source(project: Project, id: freemix.types.InputId) -> bool
     }
     for scene in project.scenes {
         for layer in scene.layers {
-            match layer.source {
-                .Input { id: source } => if source == id { return true },
-                _ => {},
-            }
-            if layer.key is .Some(key) {
-                if key.key_input() is .Some(source) {
-                    if source == id { return true }
-                }
-            }
+            if layer.uses_input(id) { return true }
         }
     }
     for entry in project.playlist.entries {
@@ -679,6 +675,7 @@ pub fn Project.set_scene_layers(mut project: Project, scene_id: freemix.types.Sc
             if scene.layer_index(row.layer).is_none() { fail ModelError.Locked { what: "layer_in_virtual_set" } }
         }
     }
+    check_scene_motion(project, scene, project.scenes)?
     project.scenes[index] = scene
 }
 
@@ -719,6 +716,7 @@ pub fn Project.add_scene_layer(
     }
     let scene = candidate
     scene.layers.push(layer.clone())
+    check_scene_motion(project, scene, project.scenes)?
     project.scenes[index] = scene
 }
 
@@ -750,6 +748,7 @@ pub fn Project.apply_scene_layer_change(
         _ => {},
     }
     let previous = project.scenes[index].clone()
+    check_scene_motion(project, scene, project.scenes)?
     project.scenes[index] = scene
     if change is .Add { .. } | .Key { .. } && scene_reaches_itself(project, scene_id) {
         project.scenes[index] = previous

@@ -1,0 +1,71 @@
+namespace freemixd_main
+
+priv struct SrTickets {
+    calls: Vec<freemix.automation.SurfaceDeckMotion> = []
+    shows: Vec<str> = []
+    answers: Vec<u64> = []
+}
+
+/// The first answer arrives after the operator removes the controller. A
+/// release has to wait one more turn because the worker's queue is full.
+priv layer SrBehind(log: std.sync.Mutex<SrTickets>, refuse: bool): SurfaceReplay needs { SurfaceReplay } {
+    fn read_replay(events: bool) -> Option<freemix.automation.SurfaceReplayView> {
+        .Some(freemix.automation.SurfaceReplayView { a: .Some(freemix.automation.SurfaceDeckView { input: 11, event: .Some(1) }) })
+    }
+    fn move_deck(show: str, motion: freemix.automation.SurfaceDeckMotion) -> freemix.live_replay.ReplayMotionStart {
+        log.with { mut s =>
+            s.calls.push(motion)
+            s.shows.push(show.clone())
+            if s.calls.len() == 2 { return .Busy }
+            .Started(s.calls.len())
+        }
+    }
+    fn motion_result(ticket: u64) -> freemix.live_replay.ReplayMotionResult {
+        log.with { mut s =>
+            s.answers.push(ticket)
+            if s.answers.len() == 1 { return .Pending }
+            if refuse { .Refused } else { .Applied }
+        }
+    }
+    ..
+}
+
+test "replay surface: removing the only wheel drains its late ticket and releases only an applied shuttle" {
+    for refuse in [false, true] {
+        let log = std.sync.Mutex.new(SrTickets {})
+        defer { let _ = std.sync.Mutex.into_inner(move log) }
+        let document = freemix.automation.SurfaceDocument.read(SR_FILE)?
+        let config = SurfaceConfig { layout: .Some(document.plan()?), run: 9 }
+        let core = su_core()
+        let show = surface_show_id(core)
+        provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            provide { OscNet, SuAuthority(core), SurfaceBook.Live(.Some(SB_PATH)) } {
+                SurfaceBook.begin(document, SR_FILE, [])
+                provide { SrBehind(log, refuse), ControlSurface.Live(config) } {
+                    assert ControlSurface.open()? == 1
+                    SuMidi.play(b"\xB0\x0B\x7F")
+                    su_turn(1)
+                    assert ControlSurface.report().motions == 1
+                    let page = sb_ask(.List { from: 0 }, 34)?
+                    let _ = sb_ask(.Remove { version: page.version.clone(), id: "desk" }, 35)?
+                    su_turn(2)
+                    assert ControlSurface.report().devices == 0 && SuMidi.closed() == 1
+                    su_turn(3)
+                    ControlSurface.poll_once(100)
+                    assert log.with({ s => s.answers.len() == 2 && s.calls.len() == if refuse { 1 } else { 2 } })
+                    for frame in 4..10 { su_turn(frame) }
+                    ControlSurface.close()
+                }
+            }
+        }
+        let start = freemix.automation.SurfaceDeckMotion { device: 0, deck: .A, input: 11, operator: true, motion: .Shuttle { permille: 4_000 } }
+        let stop = freemix.automation.SurfaceDeckMotion { motion: .Shuttle { permille: 0 }, ..start }
+        let result = log.with { s => s.clone() }
+        if refuse {
+            assert result.calls == [start] && result.answers == [1u64, 1]
+        } else {
+            assert result.calls == [start, stop, stop] && result.answers == [1u64, 1, 3]
+        }
+        for id in result.shows { assert id == show }
+    }
+}

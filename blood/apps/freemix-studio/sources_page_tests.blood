@@ -131,6 +131,56 @@ test "admitted sources: what the server refuses is said in its own words, and th
     }
 }
 
+test "admitted sources: changing kind keeps the name but drops the old address and options" {
+    let state = SourcesPageState { name: "Bus", target: "srt://example.invalid:9000", extra: "login", second: "3", options: 1 }
+    sources_kind(mut state, "network")
+    assert state.target == "srt://example.invalid:9000"
+    sources_kind(mut state, "files")
+    assert state.name == "Bus" && state.target.is_empty()
+    assert state.extra.is_empty() && state.second.is_empty() && state.options == 0
+}
+
+test "admitted sources: revocation confirms the exact version and affected inputs even when their count is unchanged" {
+    let row = amt_row(4, "ready")
+    row.inputs = [8]
+    let list = freemix.protocol.AdmissionMessage { server: td_server(), request_id: "r", version: "v1", file: "saved", rows: [row] }
+    let data = SourcesPageData { online: true, epoch: 1, role: .Some(.Admin), current: true, status: .Some(list.clone()) }
+    let state = SourcesPageState {}
+    sources_sync(mut state, data, 1)
+    assert sources_press(mut state, data, AM_REVOKE, 2).is_none()
+    list.rows[0].inputs = [9]
+    data.status = .Some(list.clone())
+    assert sources_press(mut state, data, AM_REVOKE, 3).is_none()
+    list.version = "v2"
+    data.status = .Some(list)
+    assert sources_press(mut state, data, AM_REVOKE, 4).is_none()
+    data.epoch += 1
+    sources_sync(mut state, data, 5)
+    assert sources_press(mut state, data, AM_REVOKE, 6).is_none()
+    let .Some(order) = sources_press(mut state, data, AM_REVOKE, 7) else { assert false; return }
+    assert order.action == .Revoke { version: "v2", admission: 4 } && order.inputs == [9u64].to_vec()
+}
+
+test "admitted sources: a queued order never takes the version or users from a newer list" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = amt_open(.Admin)?
+        r.status.rows = [amt_row(1, "ready")]
+        r.status.version = "v2"
+        let _ = amt_serve(mut r)?
+        for change in [AM_CHECK, AM_REVOKE] {
+            if change == AM_REVOKE { assert !amt_press(mut r, change) }
+            let .Some(order) = sources_press(mut r.page.state, r.page.data, change, r.now) else { assert false; return }
+            let epoch = r.page.data.epoch
+            // A refresh overtakes the queued press on the connection worker.
+            if change == AM_CHECK { r.status.version = "v3" } else { r.status.rows[0].inputs = [12] }
+            let _ = amt_serve(mut r)?
+            sources_link_job(mut r.link, .Send { epoch, order }, r.now)
+            assert amt_serve(mut r)?.is_empty()
+            assert r.page.state.flight.is_none() && r.page.state.note.en.contains("admissions changed")
+        }
+    }
+}
+
 test "admitted sources: revoking takes two presses, names the list it was made on, and is never sent again" {
     provide { freemix.client.ClientTransport.Memory } {
         let r = amt_open(.Admin)?

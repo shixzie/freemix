@@ -22,6 +22,7 @@ pub enum BrowserIsolateError {
     /// The network policy refuses this URL or the custom CSS.
     Policy { input: u64 }
     InteractionDisabled
+    ControlsDisabled
     OutOfBounds
     InvalidEvent
     /// The page is not running.

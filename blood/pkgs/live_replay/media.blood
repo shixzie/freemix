@@ -128,11 +128,11 @@ priv fn black(mut deck: MonitorDeck, mut frames: Vec<freemix.render.SourceFrame>
 /// The worker and mixer clocks can start at different fractional phases. If
 /// one tick delivers two blocks, keep the second for the following tick. A
 /// slower consumer drops the oldest sound to stay near the latest picture.
-priv fn fit_block(mut deck: MonitorDeck, move sound: Vec<f32>, n: u64, mut lost: u64) -> Vec<f32> {
+priv fn fit_block(mut deck: MonitorDeck, move sound: Vec<f32>, n: u64, mut lost: u64, channels: u64 = 2) -> Vec<f32> {
     if deck.extra.is_empty() && sound.len() == n { return move sound }
     let total = deck.extra.len() + sound.len()
     let start = total.saturating_sub(n * 2)
-    lost = lost.saturating_add(start / 2)
+    lost = lost.saturating_add(start / channels)
     let block: Vec<f32> = Vec.with_capacity(n)
     let extra: Vec<f32> = []
     for i in start..total {
@@ -152,7 +152,7 @@ priv fn takes_picture(show: freemix.engine.ShowState, row: freemix.engine.ShowIn
 priv fn present_deck(
     mut deck: MonitorDeck, position: DeckPosition, move output: Option<ReplayOutput>, show: freemix.engine.ShowState,
     format: freemix.types.VideoFormat, samples: u64, mut frames: Vec<freemix.render.SourceFrame>,
-    mut blocks: Vec<freemix.live_audio.SourceBlock>, mut lost: u64,
+    mut blocks: Vec<freemix.live_audio.SourceBlock>, mut lost: u64, channels: u64 = 2,
 ) {
     let .Some(input) = deck.input else { return }
     let .Some(index) = show.input_index(input) else { return }
@@ -179,27 +179,52 @@ priv fn present_deck(
         }
     }
     if position.playing || (position.ended && (!audio.is_empty() || !deck.extra.is_empty())) {
-        let sound = fit_block(mut deck, move audio, 2 * samples, mut lost)
-        blocks.push(freemix.live_audio.SourceBlock { input, samples: move sound })
+        let sound = fit_block(mut deck, move audio, channels * samples, mut lost, channels)
+        blocks.push(freemix.live_audio.SourceBlock { input, samples: move sound, channels })
     } else { deck.extra.clear() }
 }
 
-priv fn mirror(
-    mut deck: MonitorDeck, frame: freemix.types.RawVideo, audio: Vec<f32>, show: freemix.engine.ShowState,
-    mut frames: Vec<freemix.render.SourceFrame>, mut blocks: Vec<freemix.live_audio.SourceBlock>,
-) -> bool {
-    let .Some(input) = deck.input else { return false }
-    let .Some(index) = show.input_index(input) else { return false }
+/// One frame only. The selected sound may arrive before or after the
+/// picture. Never substitute another camera when one is missing.
+priv struct LiveMirror {
+    input: Option<freemix.types.InputId> = .None
+    picture: bool = false
+    shown: bool = false
+    audio: Vec<f32> = []
+}
+
+priv fn live_mirror(mut deck: MonitorDeck, position: DeckPosition, show: freemix.engine.ShowState) -> LiveMirror {
+    if position.live.is_none() { return LiveMirror {} }
+    let .Some(input) = deck.input else { return LiveMirror {} }
+    let .Some(index) = show.input_index(input) else { return LiveMirror {} }
     let row = show.inputs[index]
-    if row.lifecycle.closed { return false }
-    if !freemix.live_video.acquisition_needed(show, input) { deck.extra.clear(); return true }
-    if takes_picture(show, row) {
-        replace_picture(mut frames, input.value, frame.clone())
-        deck.blank = false
-    }
+    if row.lifecycle.closed { return LiveMirror {} }
     deck.extra.clear()
-    blocks.push(freemix.live_audio.SourceBlock { input, samples: audio.clone() })
-    true
+    if !freemix.live_video.acquisition_needed(show, input) { return LiveMirror { shown: true } }
+    LiveMirror { input: .Some(input), picture: takes_picture(show, row) }
+}
+
+fn LiveMirror.take_camera(mut m: LiveMirror, mut deck: MonitorDeck, position: DeckPosition, camera: freemix.replay.CameraId,
+    frame: freemix.types.RawVideo, audio: Vec<f32>, mut frames: Vec<freemix.render.SourceFrame>) {
+    let .Some(input) = m.input else { return }
+    if position.live == .Some(camera) {
+        m.shown = true
+        if m.picture {
+            replace_picture(mut frames, input.value, frame.clone())
+            deck.blank = false
+        }
+    }
+    if position.live_audio == .Some(camera) {
+        m.audio = audio.clone()
+        deck_gain(mut m.audio, position.live_gain)
+    }
+}
+
+fn LiveMirror.finish(mut m: LiveMirror, mut blocks: Vec<freemix.live_audio.SourceBlock>, channels: u64) -> bool {
+    if m.shown && m.input is .Some(input) && !m.audio.is_empty() {
+        blocks.push(freemix.live_audio.SourceBlock { input, samples: std.mem.take(mut m.audio), channels })
+    }
+    m.shown
 }
 
 /// Anchor once to monotonic time. Repeatedly sampling wall time would record
@@ -230,42 +255,46 @@ pub fn ReplaySession.frame(
     clear_old(mut s.media.a, show, deck_id(s.wiring, 0), pair.generation_a, mut frames)
     clear_old(mut s.media.b, show, deck_id(s.wiring, 1), pair.generation_b, mut frames)
     let (at_ns, duration_ns) = capture_time(mut s.media, status_rate(s.wiring), show.current_frame, now_ms)
-    let live_a = false
-    let live_b = false
+    update_vmx(mut s, show, ready, at_ns)
+    let live_a = live_mirror(mut s.media.a, a, show)
+    let live_b = live_mirror(mut s.media.b, b, show)
     if ready {
         for camera in s.requested.cameras {
             let input = freemix.types.InputId { value: camera.value }
             let .Some(index) = show.input_index(input) else { continue }
             if show.inputs[index].lifecycle.closed { continue }
+            let direct = s.vmx.any { v => v.camera == camera }
+            if direct && (s.vmx_channels(camera.value) == 0 || (!mirror_needs(a, camera) && !mirror_needs(b, camera))) { continue }
             let image = freemix.live_video.render(mut cache, show, project, frames.view_of(), .Input(input), dims.width, dims.height) catch {
                 _ => {
                     s.media.unavailable = s.media.unavailable.saturating_add(1)
                     continue
                 }
             }
-            let audio = mixer.source_samples(show, input, blocks.view_of()) catch {
+            let audio = mixer.source_samples(show, input, blocks.view_of(), s.audio_channels) catch {
                 _ => {
                     s.media.unavailable = s.media.unavailable.saturating_add(1)
                     continue
                 }
             }
-            if a.live == .Some(camera) { live_a = mirror(mut s.media.a, image, audio, show, mut frames, mut blocks) }
-            if b.live == .Some(camera) { live_b = mirror(mut s.media.b, image, audio, show, mut frames, mut blocks) }
+            live_a.take_camera(mut s.media.a, a, camera, image, audio, mut frames)
+            live_b.take_camera(mut s.media.b, b, camera, image, audio, mut frames)
+            if direct { continue }
             let frame = ReplayInput {
                 camera, at_ns, duration_ns, width: dims.width, height: dims.height,
                 source_sequence: show.current_frame, source_frame: show.current_frame,
-                rgba: move image.data, audio: move audio,
+                rgba: move image.data, audio: move audio, channels: s.audio_channels,
             }
             let _ = ReplayDesk.offer(move frame)
         }
     }
-    if !live_a {
+    if !live_a.finish(mut blocks, s.audio_channels) {
         present_deck(mut s.media.a, a, pair.a.take(), show, format, samples,
-            mut frames, mut blocks, mut s.media.dropped_samples)
+            mut frames, mut blocks, mut s.media.dropped_samples, s.audio_channels)
     }
-    if !live_b {
+    if !live_b.finish(mut blocks, s.audio_channels) {
         present_deck(mut s.media.b, b, pair.b.take(), show, format, samples,
-            mut frames, mut blocks, mut s.media.dropped_samples)
+            mut frames, mut blocks, mut s.media.dropped_samples, s.audio_channels)
     }
 }
 

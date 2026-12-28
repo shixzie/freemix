@@ -18,7 +18,7 @@ priv fn port_desk(g: freemix.devices.BridgeGrants, show: freemix.engine.ShowStat
         let config = freemix.io.bridge_config(grant.settings) catch { _ => fail MediaError { message: "fixture" } }
         desk.bridge.lanes.push(BridgeLane {
             output, id, key: grant.key(), config, sync: lane_sync(config, show.frame_rate),
-            program: HelperProgram { path: "/adapter", stamp: std.sys.Fs.lstat("/adapter")? },
+            launch: rig_launch(grant.adapter)?,
         })
     }
     move desk
@@ -49,13 +49,16 @@ test "device ports: options need every identity and never repeat one in an error
         ("--device-output", "3=sim/SN-SECRET/out2,16x8@30:bgra,output:0"), ("--device-output", "5=sim/SN-SECRET/out2,16x8@30:bgra,program"),
         ("--device-output", "3=sim/SN-SECRET/out1,16x8@30:bgra,program"), ("--device-output", "3=sim/default/out2,16x8@30:bgra,program"),
         ("--device-input", "4=sim/SN-SECRET/in2,16x8@30:bgra,program"), ("--device-input", "1=sim/SN-SECRET/in2,16x8@30:bgra"),
-        ("--device-adapter", "two=/adapter"),
+        ("--device-adapter", "two=/adapter"), ("--device-ffmpeg", "sim=SECRET"),
     ] {
         let copy = g.clone()
         assert (try device_port_option(mut copy, row.0, row.1)) is .Err(e) && !e.message.contains("SECRET") &&
             !e.message.contains("/adapter") && e.message.starts_with(row.0)
     }
-    assert is_device_port_option("--device-input") && !is_device_port_option("--device")
+    assert is_device_port_option("--device-input") && is_device_port_option("--device-ffmpeg") && !is_device_port_option("--device")
+    let orphan = freemix.devices.BridgeGrants {}
+    device_port_option(mut orphan, "--device-ffmpeg", "sim=/SECRET")?
+    assert (try check_device_ports(orphan, true)) is .Err(f) && !f.message.contains("SECRET")
 }
 
 test "device ports: grants must match the project before anything opens" {
@@ -70,7 +73,7 @@ test "device ports: grants must match the project before anything opens" {
         ("--device-output", "1=sim/SN/out1,16x8@30:bgra:alpha=straight,graphic:${camera}"),
         ("--device-output", "1=sim/SN/out1,16x16@30:bgra:alpha=straight,graphic:99"),
     ] { assert (try plan_device_ports(port_args([row.clone()])?, show, p, iso_config(p))).is_err() }
-    let g = port_args([("--device-input", "${camera}=sim/SN/in1,16x8@30:bgra")])?
+    let g = port_args([("--device-input", "${camera}=sim/SN/in1,16x8@30:bgra"), ("--device-ffmpeg", "sim=/ffmpeg")])?
     let bare = iso_config(p)
     bare.capture_inputs = []
     assert (try plan_device_ports(g, show, p, bare)).is_err()
@@ -118,6 +121,11 @@ test "device ports: a capture feeds its input and aliases through delay, pause, 
             pump_device_ports(mut desk, n * 33)
             let blocks: Vec<freemix.live_audio.SourceBlock> = []
             device_ports_tick(mut desk, show, p, mut frames, mut blocks, 1600, n * 33)
+            if n == 15 {
+                let .Some(clock) = bridge_clock(desk.inputs[0], desk.bridge) else { assert false; return }
+                assert clock.sample.input.value == id.value && clock.sample.kind == .Capture
+                assert clock.sample.is_valid() && clock.sample.input_rate_hz == 48_000
+            }
             for b in blocks {
                 assert b.input == id && b.channels == 8 && b.samples.len() == 12_800 && n < 20
                 if n < 16 { mixer.check_block(b)? }
@@ -130,6 +138,7 @@ test "device ports: a capture feeds its input and aliases through delay, pause, 
         assert shown[9] == shown[8] + 1 && shown[10] == shown[9] && shown[11] == shown[9] && shown[12] == shown[9] + 1
         assert shown[19] == shown[12] + 7 && shown[23] == shown[19]
         assert device_port_inputs(desk)[0].state == "paused"
+        assert bridge_clock(desk.inputs[0], desk.bridge).is_none()
         show.inputs[0].lifecycle.paused = false
         show.inputs[0].video_delay_frames = 0
 
@@ -156,6 +165,7 @@ test "device ports: a capture feeds its input and aliases through delay, pause, 
         assert quiet.is_empty() && port_red(frames, id) == 0 && frames.len() == 1 && frames[0].frame.data.len() == 4
         let row = device_port_inputs(desk)[0].clone()
         assert row.state == "recovering" && row.fault == .Some("signal_lost")
+        assert bridge_clock(desk.inputs[0], desk.bridge).is_none()
         assert !std.json.encode(row).contains("SECRET") && !std.json.encode(describe_device_ports(desk)).contains("SECRET")
 
         // A successor under the same ID gets no picture, device or reader.

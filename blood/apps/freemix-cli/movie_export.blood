@@ -14,10 +14,7 @@ priv fn movie_path(path: str) -> bool {
 }
 
 priv fn movie_input(path: str, quicktime: bool) -> Vec<str> {
-    let args: Vec<str> = ["-v", "error", "-max_alloc", "134217728", "-threads", "2", "-max_pixels", "8847360",
-        "-protocol_whitelist", "file", "-probesize", "8388608", "-analyzeduration", "5000000", "-max_streams", "16"]
-    if quicktime { args.append_cloned(["-f", "mov", "-enable_drefs", "0", "-use_absolute_path", "0"]) }
-    else { args.append_cloned(["-f", "matroska"]) }
+    let args = freemix.live_source.fixed_movie_options(quicktime)
     args.append_cloned(["-i", "file:${path}"])
     args
 }

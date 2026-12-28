@@ -13,6 +13,8 @@ priv const HISTORY_MAX: u64 = 32
 @derive(Copy, Eq, Show)
 pub struct BrowserPageView {
     pub interactive: bool
+    pub keyboard_disabled: bool
+    pub mouse_disabled: bool
     pub audio: bool
     pub muted: bool
     pub zoom: u16
@@ -24,9 +26,35 @@ pub struct BrowserPageView {
     pub away: bool
 }
 
+/// Restrict future input only after already admitted gestures have left
+/// the outbox. Never opens, reloads or reauthorizes a page.
+pub fn BrowserIsolates.controls(mut b: BrowserIsolates, input: u64, device: freemix.types.BrowserDevice, enabled: bool)
+    fails { BrowserIsolateError } {
+    let i = isolate_index(b, input)?
+    if b.rows[i].grant.config.interaction != .Enabled { fail BrowserIsolateError.InteractionDisabled }
+    let status = isolate_status(b.rows[i])
+    if status.state != .Live || status.load_failed || b.rows[i].leaving { fail BrowserIsolateError.NotReady }
+    if !enabled && (!b.rows[i].outbox.is_empty() || b.rows[i].pointer.is_some() || b.rows[i].scroll.is_some()) {
+        fail BrowserIsolateError.Busy
+    }
+    match device {
+        .Keyboard => b.rows[i].keyboard_disabled = !enabled,
+        .Mouse => b.rows[i].mouse_disabled = !enabled,
+    }
+}
+
+priv fn device_disabled(s: Isolate, kind: InteractionKind) -> bool {
+    match kind {
+        .PointerMove { .. } | .PointerButton { .. } | .Scroll { .. } => s.mouse_disabled,
+        .Key { .. } | .Text(_) => s.keyboard_disabled,
+        .Focus(_) => false,
+    }
+}
+
 priv fn clamp_scroll(v: i64) -> i64 { if v > 10_000 { 10_000 } else if v < -10_000 { -10_000 } else { v } }
 
 priv fn event_body(s: Isolate, kind: InteractionKind, limits: BrowserLimits) -> Vec<u8> fails { BrowserIsolateError } {
+    if device_disabled(s, kind) { fail BrowserIsolateError.ControlsDisabled }
     let d = s.grant.config.dimensions
     let inside = match kind {
         .PointerMove { x, y } => x < d.width && y < d.height,
@@ -144,6 +172,7 @@ pub fn BrowserIsolates.page(b: BrowserIsolates, input: u64) -> BrowserPageView f
     let i = isolate_index(b, input)?
     let c = b.rows[i].grant.config
     BrowserPageView {
+        keyboard_disabled: b.rows[i].keyboard_disabled, mouse_disabled: b.rows[i].mouse_disabled,
         interactive: c.interaction == .Enabled, audio: b.rows[i].grant.audio, muted: b.rows[i].muted, zoom: c.zoom.percent(),
         width: c.dimensions.width, height: c.dimensions.height, back: b.rows[i].place > 0,
         forward: b.rows[i].place + 1 < b.rows[i].history.len(), away: b.rows[i].history[b.rows[i].place] != b.rows[i].history[0],

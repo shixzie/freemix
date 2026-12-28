@@ -1,0 +1,105 @@
+namespace freemixd_main
+
+test "input pace: fractional clocks allow only the holds a slower reader owes" {
+    let show = freemix.types.FPS_5994
+    for source in [freemix.types.FPS_2398, freemix.types.FPS_25, freemix.types.FPS_2997, freemix.types.FPS_60] {
+        let stride = source.num * show.den
+        let period = source.den * show.num
+        for phase in [0u64, period / 2, period - 1] {
+            let pace = PicturePace {}
+            let previous = std.u64.MAX
+            for n in 0..600u64 {
+                let current = (n * stride + phase) / period
+                if current != previous { got_picture(mut pace, show, source) }
+                else { missed_picture(mut pace) }
+                previous = current
+            }
+            assert pace.without == 0
+        }
+    }
+    let pace = PicturePace {}
+    // No picture was negotiated. This can be an audio-only sender.
+    for _ in 0..12 { missed_picture(mut pace) }
+    assert pace.without == 0
+    for _ in 0..8 { got_picture(mut pace, show, freemix.types.FPS_2997) }
+    for _ in 0..5 { missed_picture(mut pace) }
+    assert pace.without == 4
+    // A fresh clock phase after a loss must not invent an extra miss.
+    got_picture(mut pace, show, freemix.types.FPS_2398)
+    for _ in 0..4 { missed_picture(mut pace) }
+    got_picture(mut pace, show, freemix.types.FPS_2398)
+    for _ in 0..2 { missed_picture(mut pace) }
+    assert pace.without == 6
+    got_picture(mut pace, show, show)
+    picture_tick(mut pace, show, .None, true)
+    assert pace.without == 6
+    missed_picture(mut pace)
+    assert pace.without == 7
+    pace.without = std.u64.MAX
+    missed_picture(mut pace)
+    assert pace.without == std.u64.MAX
+}
+
+test "input pace: a camera slate cannot mask picture loss and closing the last reader resolves the alert" {
+    provide { std.sys.MemFs, StatisticsDesk.Off, MediaDriver.Generated } {
+        let project = test_camera_project(true)?
+        project.settings.frame_rate = freemix.types.FPS_2997
+        project.settings.video.rate = project.settings.frame_rate
+        let show = freemix.engine.from_project(project)?
+        let live = new_media()
+        write_camera("\trgba=FF0011FF")?
+        prepare_cameras(mut live, project, test_camera_config(), native_canvas(project)?)?
+        assert input_looks(live).is_empty()
+        let _ = test_camera_tick(mut live, show, 0)
+        live.cameras.tracks[0].status.underruns = 99
+        assert input_looks(live) == [freemix.daemon_statistics.InputLook { input: 1, without: 0 }]
+        let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move live)
+        defer { let _ = std.sync.Mutex.into_inner(move media) }
+        let health: std.sync.Mutex<DiagnosticWatch> = std.sync.Mutex.new(new_diagnostics())
+        defer { let _ = std.sync.Mutex.into_inner(move health) }
+        watch_health(media, health, 1, 1, 1_000)
+        write_camera("\tno_signal=1")?
+        for t in 2..=14u64 {
+            media.with { mut m => let _ = test_camera_tick(mut m, show, t * 1_000) }
+            watch_health(media, health, t, t, t * 1_000)
+            let alert = health.with { w => dgd_value(w, .InputStutter, t * 1_000) }
+            if t == 14 { assert alert == .Some(1_000) } else { assert alert.is_none() }
+        }
+        assert media.with { m => m.frames[0].frame.data[0] == 0 && input_looks(m)[0].without == 13 }
+        show.inputs[0].lifecycle.closed = true
+        media.with { mut m => let _ = test_camera_tick(mut m, show, 15_000) }
+        watch_health(media, health, 15, 15, 15_000)
+        assert health.with { w => w.inputs.paces().is_empty() && w.desk.health(15_000).alert(.InputStutter).is_none() }
+    }
+}
+
+test "input pace: screen cadence survives delay, freeze and pause without measuring sound" {
+    provide { FixtureScreens } {
+        let p = default_demo_project()?
+        p.settings.frame_rate = freemix.types.FPS_60
+        p.settings.video.rate = p.settings.frame_rate
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 16, height: 16 }
+        p.inputs[0].kind = .ScreenCapture { config: freemix.model.ScreenCaptureConfig { screen: 0, window: "Desk", fps: 30, audio: true } }
+        let show = freemix.engine.from_project(p)?
+        show.inputs[0].video_delay_frames = 1
+        let live = new_media()
+        let ticket = input_ticket(show.inputs[0])
+        live.screens.grants.push(ScreenGrant { ticket, source: p.inputs[0].kind.clone(), target: .Window(screen_window(5, "Desk")) })
+        register_screen(mut live.screens, show, p.inputs[0], ticket, native_canvas(p)?)?
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        let picture = iso_picture(16, 90)
+        picture.format.rate = show.frame_rate
+        ScreenReels.show(.Live, .Some(move picture))
+        for _ in 0..3 { screen_tick(mut live.screens, show, 800, mut live.frames, mut blocks) }
+        assert live.frames.is_empty() && blocks.len() == 3
+        let expected = freemix.daemon_statistics.InputLook { input: ticket.input.value, without: 1, waiting: 1, bytes: 16 * 16 * 4 }
+        assert input_looks(live) == [expected.clone()]
+        show.inputs[0].frozen = true
+        screen_tick(mut live.screens, show, 800, mut live.frames, mut blocks)
+        show.inputs[0].frozen = false
+        show.inputs[0].lifecycle.paused = true
+        screen_tick(mut live.screens, show, 800, mut live.frames, mut blocks)
+        assert input_looks(live) == [expected]
+        close_screen_live(mut live.screens)
+    }
+}

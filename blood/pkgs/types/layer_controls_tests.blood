@@ -1,0 +1,32 @@
+namespace freemix.types
+
+test "layer modulation: every grade, matte and effect address resolves once and round trips" {
+    let controls = LayerControls { mask: true, points: MAX_LAYER_MATTE_POINTS, key: .Chroma, despill: true }
+    let count = 0u64
+    for i in 0..LAYER_EFFECTS.len() {
+        assert layer_effect_kind(LAYER_EFFECTS[i].0) == .Some(i.to_u8())
+        controls.effects.push(i.to_u8())
+        count += LAYER_EFFECTS[i].1
+    }
+    let names: Map<str, u64> = Map.new()
+    let all = controls.targets()
+    // Chroma excludes the three luma-band fields.
+    assert all.len() == LAYER_FIELDS.len() - 3 + GRADE_KEY_ALL + 2 * MAX_LAYER_MATTE_POINTS + count
+    for (name, field) in all {
+        assert LayerControl.parse(name) == .Some(field) && controls.has(field)
+        assert names.lookup(name).is_none()
+        names.insert(name.clone(), 1)
+    }
+    assert LayerControl.parse("grade_luma_saturation_16") == .Some(.Grade(134))
+    assert !controls.has(.KeyLow) && controls.has(.KeyRed)
+    controls.key = .Band
+    assert !controls.has(.KeyRed) && controls.has(.KeyLow)
+}
+
+test "layer modulation: malformed, aliased or out of range addresses cannot bypass the target budget" {
+    for name in ["matte.0.z", "matte.00.x", "matte.8.y", "matte.-1.y", "effect.0.blurred.0", "effect.0.blur.1",
+        "effect.0.levels.2", "effect.0.levels.01", "effect.8.flip.0", "effect.18446744073709551616.flip.0",
+        "effect.1.saturation.0.", "grade_curve_blue_17", "grade_curve_master_01", "grade_curve_master_0"] {
+        assert LayerControl.parse(name).is_none()
+    }
+}

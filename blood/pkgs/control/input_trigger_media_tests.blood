@@ -1,0 +1,78 @@
+namespace freemix.control
+
+// A native reader reports delivery after the frame's control tick. The next
+// operator command can arrive before the next tick.
+priv fn it_reader(out: u64 = 0) -> ControlCore fails { freemix.model.ModelError, freemix.playback.MediaControlError } {
+    let input = it_in(5)
+    let show = it_step(it_show(), .AddInput { input, name: "Clip", source: .Media { asset_uri: "asset://clip" } })
+    show = it_step(show, .MediaConfigure { input, config: freemix.playback.MediaSourceConfig {
+        source_rate: freemix.types.FPS_30, output_rate: freemix.types.FPS_30, available_frames: if out == 0 { 4 } else { 6 },
+        complete: out == 0, audio_tracks: [], selected_audio: .None,
+    } })
+    if out > 0 {
+        show.media[0].playback.set_live_edge_offset(2)
+        show.media[0].playback.set_trim(freemix.playback.FrameIndex.new(0), .Some(freemix.playback.FrameIndex.new(out)))?
+    }
+    show.media[0].provider_clock = true
+    show = it_step(show, .MediaControl { input, operation: .Play })
+    let core = ControlCore.new(show, pc_new_project()?, ControlConfig.demo())
+    assert core.arm_input_triggers(freemix.model.InputTriggerConfig { rules: [
+        it_rule(1, 5, .PlaybackRemaining { frames: 1 }, 5, 1),
+        it_rule(2, 5, .Completed, 3),
+    ] }).is_ok()
+    move core
+}
+
+priv fn it_deliver(mut core: ControlCore, end: bool) {
+    core.engine.runtime_update { mut show =>
+        let _ = show.media[0].playback.delivered()
+        if end { let _ = show.media[0].playback.source_ended() }
+    }
+    core.observe_media_delivery()
+}
+
+test "trigger authority: remaining time starts on decoder delivery outside a playlist" {
+    // Finished file, settled out point, and an out point beyond the live edge.
+    for out in [0u64, 4, 5] {
+        provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let core = it_reader(out)?
+            for frame in 1..=3 {
+                let _ = tick_control_in_place(mut core, frame, frame * 33)
+                it_deliver(mut core, false)
+            }
+            assert core.input_triggers.reports().is_empty()
+            let shown = tick_control(mut core, 4, 132)
+            assert shown.show.inputs[0].strip.muted == (out != 5)
+            if out == 5 { assert core.input_triggers.reports().is_empty() } else {
+                assert core.input_triggers.reports() == [InputTriggerReport { rule: 1, frame: 4, outcome: .Fired { revision: 1 } }].to_vec()
+            }
+            let _ = tick_control_in_place(mut core, 5, 165)
+            assert core.revision() == (if out == 5 { 0 } else { 1 })
+        }
+    }
+}
+
+test "trigger authority: an immediate re-cue keeps a delivered end and never invents one on Stop" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = it_reader()?
+        let id = freemix.protocol.WireInputId { value: 5 }
+        let caller = pc_caller(.Operator)
+        let _ = tick_control_in_place(mut core, 1, 33)
+        let stop = pc_cmd("stop", "stop", .Media { input: id, operation: .Stop })
+        assert control_submit_at(mut core, caller, stop, 40)? is .Accepted { .. }
+        let restart = pc_cmd("start", "start", .Media { input: id, operation: .Restart })
+        assert control_submit_at(mut core, caller, restart, 50)? is .Accepted { .. }
+        let _ = tick_control_in_place(mut core, 2, 66)
+        assert core.input_triggers.reports().is_empty()
+        for frame in 3..=6 {
+            let _ = tick_control_in_place(mut core, frame, frame * 33)
+            it_deliver(mut core, frame == 6)
+        }
+        assert core.show().media[0].playback.state == .Ended
+        let again = pc_cmd("again", "again", .Media { input: id, operation: .Restart })
+        assert control_submit_at(mut core, caller, again, 208)? is .Accepted { .. }
+        assert tick_control(mut core, 7, 231).show.current_program() == .Some(it_in(3))
+        let _ = tick_control_in_place(mut core, 8, 264)
+        assert core.input_triggers.reports().map { row => row.rule } == [1, 2]
+    }
+}

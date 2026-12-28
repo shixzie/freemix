@@ -21,7 +21,12 @@ priv fn input_check_view() -> freemix.studio_admin.OutputView {
 
 priv fn input_press(mut b: Board, view: freemix.studio_admin.OutputView, tag: i64, now: u64) -> Vec<freemix.studio_admin.OutputAction> needs { OutputKit, StudioWords } {
     paint_board(mut b, view, now)
-    let button = if tag == IN_FREEZE { b.roster.freeze } else if tag == IN_DELAY { b.roster.set_delay } else { b.roster.buttons[(tag - IN_FIRST).to_u64()] }
+    let button = match tag {
+        IN_FREEZE => b.roster.freeze, IN_DELAY => b.roster.set_delay, IN_VIRTUAL => b.roster.alias.make,
+        IN_LOCK_INPUT => b.roster.lock_input, IN_LOCK_PROJECT => b.roster.lock_project,
+        IN_LOOK_SAVE => b.roster.alias.save, IN_LOOK_CLEAR => b.roster.alias.reset,
+        _ => b.roster.buttons[(tag - IN_FIRST).to_u64()],
+    }
     OutputKit.click(button, .None)
     let actions = take_input(mut b, view, now + 1).actions
     paint_board(mut b, view, now + 2)
@@ -37,13 +42,18 @@ priv fn clip_check_mark(edit: u64) -> freemix.studio_admin.ClipMark {
 
 priv fn check_clip_panel(mut b: Board, view: freemix.studio_admin.OutputView) -> bool needs { OutputKit, StudioWords } {
     pick_value(b.roster.selection, 5000000000)
-    pick_value(b.roster.views, true)
+    pick_value(b.roster.views, InputPanel.Clip)
     clip_heard(mut b.roster.clip, freemix.studio_admin.ClipDesk { mark: .Some(clip_check_mark(1)) })
     paint_board(mut b, view, 24)
     let save = b.roster.clip.save
     if b.roster.loaded != 5000000000 || OutputKit.covered(save) || !OutputKit.covered(b.roster.source) || OutputKit.enabled(save) { return false }
     OutputKit.set_text(b.roster.clip.trim_in, given("0"))
     OutputKit.set_text(b.roster.clip.speed, given("50"))
+    pick_value(b.roster.clip.file, ClipFile.Growing)
+    paint_board(mut b, view, 24)
+    if !OutputKit.enabled(b.roster.clip.edge) || !OutputKit.enabled(b.roster.clip.idle) || OutputKit.enabled(save) { return false }
+    OutputKit.set_text(b.roster.clip.edge, given("12"))
+    OutputKit.set_text(b.roster.clip.idle, given("0"))
     // An edit by someone else needs one more press before the save.
     clip_heard(mut b.roster.clip, freemix.studio_admin.ClipDesk { mark: .Some(clip_check_mark(2)) })
     paint_board(mut b, view, 24)
@@ -55,20 +65,82 @@ priv fn check_clip_panel(mut b: Board, view: freemix.studio_admin.OutputView) ->
     OutputKit.click(save, .None)
     if !take_input(mut b, view, 24).actions.is_empty() { return false }
     let .Some(request) = clip_request(mut b.roster.clip) else { return false }
-    if request.input != 5000000000 || request.patch != (freemix.protocol.MediaSettingsPatch { trim_in: .Some(0), speed_basis_points: .Some(5_000) }) { return false }
+    let expected = freemix.protocol.MediaSettingsPatch { trim_in: .Some(0), speed_basis_points: .Some(5_000),
+        growth: .Some(.Growing { live_edge_offset_frames: 12, idle_completion_refreshes: 0 }) }
+    if request.input != 5000000000 || request.patch != expected { return false }
     clip_heard(mut b.roster.clip, freemix.studio_admin.ClipDesk { mark: .Some(clip_check_mark(3)), answered: request.token, outcome: .Some(.Accepted { revision: 13 }) })
     paint_board(mut b, view, 24)
     !clip_dirty(b.roster.clip) && clip_request(mut b.roster.clip).is_none()
 }
 
-/// Presses the real controls of a private offscreen board with no session.
-priv fn check_input_page() -> bool needs { OutputKit, StudioWords } fails { OutputsError } {
-    let b = build_board()?
-    defer {
-        OutputKit.close(b.win)
-        OutputKit.release(b.win)
+priv fn input_checked(mut show: freemix.studio_admin.OutputView) {
+    show.revision += 1
+    show.catalogue_revision = show.revision
+    show.accepted_revision = show.revision
+    show.inputs = show.catalogue.map { row => freemix.studio_admin.OutputChoice { id: row.input.value, name: row.name.clone(), movie: row.movie } }
+}
+
+priv fn check_feed_controls(mut b: Board, mut show: freemix.studio_admin.OutputView) -> bool needs { OutputKit, StudioWords } {
+    pick_value(b.roster.views, InputPanel.Sources)
+    for kind in ["program-feed", "preview-feed"] {
+        pick_value(b.roster.kind, kind)
+        put_field(b.roster.new_name, kind)
+        let actions = input_press(mut b, show, IN_ADD, 30)
+        if !OutputKit.covered(b.roster.source) || OutputKit.covered(b.roster.feed.view) || actions.len() != 1 { return false }
+        let .Inputs { operation: .Create { input, source, .. }, revision } = actions[0] else { return false }
+        if revision != show.revision || composed_source(kind, "") != .Ok(source.clone()) { return false }
+        show.catalogue.push(input_check_row(input.value, kind))
+        input_checked(mut show)
+        paint_board(mut b, show, 33)
+        if b.roster.loaded != input.value { return false }
     }
-    let view = input_check_view()
+    true
+}
+
+priv fn check_alias_panel(mut b: Board, mut show: freemix.studio_admin.OutputView) -> bool needs { OutputKit, StudioWords } {
+    pick_value(b.roster.selection, 5000000000)
+    pick_value(b.roster.views, InputPanel.Picture)
+    if !input_press(mut b, show, IN_VIRTUAL, 34).is_empty() { return false }
+    if OutputKit.covered(b.roster.origin.view) || !OutputKit.covered(b.roster.source) || selected(b.roster.kind) != .Some("virtual") { return false }
+    put_field(b.roster.new_name, "Inset")
+    let added = input_press(mut b, show, IN_ADD, 37)
+    if added.len() != 1 { return false }
+    let .Inputs { operation: .Create { input, source: .Virtual { input: origin, camera: .None }, .. }, .. } = added[0] else { return false }
+    if origin.value != 5000000000 { return false }
+    let row = input_check_row(input.value, "Inset")
+    row.shows = .Some(origin)
+    row.look = .Some(freemix.protocol.WireInputLook { opacity: .Some(255) })
+    show.catalogue.push(row)
+    input_checked(mut show)
+    paint_board(mut b, show, 40)
+    if b.roster.loaded != input.value || selected(b.roster.views) != .Some(.Picture) || OutputKit.covered(b.roster.alias.fields[12]) { return false }
+    put_field(b.roster.alias.fields[12], "192")
+    pick_value(b.roster.views, InputPanel.Effects)
+    let .Menu(menu) = b.roster.alias.sheet.controls[0] else { return false }
+    let mode = b.roster.alias.sheet.modes[0].view
+    pick_value(menu, "deinterlace")
+    paint_board(mut b, show, 41)
+    if OutputKit.covered(mode) || !OutputKit.enabled(mode) || OutputKit.chosen(mode) != 0 { return false }
+    OutputKit.choose(mode, 3)
+    if !input_press(mut b, show, IN_LOOK_SAVE, 42).is_empty() || b.roster.confirm == 0 { return false }
+    // Another value after the first press withdraws that confirmation.
+    OutputKit.choose(mode, 2)
+    if !input_press(mut b, show, IN_LOOK_SAVE, 45).is_empty() { return false }
+    let saved = input_press(mut b, show, IN_LOOK_SAVE, 48)
+    if saved.len() != 1 { return false }
+    let .Inputs { operation: .Look { input: edited, look }, revision } = saved[0] else { return false }
+    let effect = freemix.protocol.WireLayerEffect { name: "deinterlace", parameters: [2] }
+    if edited != input || revision != show.revision || look != (freemix.protocol.WireInputLook { opacity: .Some(192), effects: .Some([effect]) }) { return false }
+    show.catalogue[show.catalogue.len() - 1].look = .Some(look.clone())
+    input_checked(mut show)
+    paint_board(mut b, show, 51)
+    if input_dirty(b.roster) || OutputKit.enabled(b.roster.alias.save) { return false }
+    if !input_press(mut b, show, IN_LOOK_CLEAR, 52).is_empty() || !input_dirty(b.roster) { return false }
+    let _ = input_press(mut b, show, IN_RELOAD, 55)
+    !input_dirty(b.roster) && OutputKit.chosen(mode) == 2
+}
+
+priv fn check_input_details(mut b: Board, mut view: freemix.studio_admin.OutputView) -> bool needs { OutputKit, StudioWords } {
     OutputKit.choose(b.pages, 5)
     let _ = take_input(mut b, view, 1)
     paint_board(mut b, view, 2)
@@ -107,14 +179,46 @@ priv fn check_input_page() -> bool needs { OutputKit, StudioWords } fails { Outp
     if batch.len() != 1 { return false }
     view.catalogue.push(input_check_row(5000000001, "a"))
     view.import_refusals = [freemix.protocol.WireImportRefusal { index: 1, issue: "unsupported_type" }]
-    view.revision = 12
-    view.catalogue_revision = 12
-    view.accepted_revision = 12
+    input_checked(mut view)
     paint_board(mut b, view, 23)
     if b.roster.loaded != 5000000001 || files_text(b.roster.files) != "b.txt | Notes" || b.roster.feedback.text.contains("Notes") { return false }
-    if !check_clip_panel(mut b, view) { return false }
+    true
+}
+
+priv fn check_padlocks(mut b: Board, view: freemix.studio_admin.OutputView) -> bool needs { OutputKit, StudioWords } {
+    let page = view.clone()
+    page.can_set_locks = true
+    let id = b.roster.loaded
+    let lock = input_press(mut b, page, IN_LOCK_INPUT, 26)
+    if id == 0 || lock.len() != 1 || lock[0] != (.SetEditLock { scope: .Input(input_wire(id)), locked: true, revision: page.revision }) {
+        return false
+    }
+    // An unseen remote change between paint and click cannot invert the action.
+    OutputKit.click(b.roster.lock_project, .None)
+    page.revision += 1
+    page.locked_inputs = [id]
+    page.project_locked = true
+    page.edit_refusal = .Some(freemix.ui.PROJECT_LOCKED_REASON.clone())
+    if !take_input(mut b, page, 29).actions.is_empty() { return false }
+    let unlock = input_press(mut b, page, IN_LOCK_PROJECT, 30)
+    if OutputKit.enabled(b.roster.name) || unlock.len() != 1 { return false }
+    unlock[0] == .SetEditLock { scope: .Project, locked: false, revision: page.revision }
+}
+
+/// Presses the real controls of a private offscreen board with no session.
+priv fn check_input_page() -> bool needs { OutputKit, StudioWords } fails { OutputsError } {
+    let b = build_board()?
+    defer {
+        OutputKit.close(b.win)
+        OutputKit.release(b.win)
+    }
+    let view = input_check_view()
+    if !check_input_details(mut b, mut view) || !check_clip_panel(mut b, view) || !check_padlocks(mut b, view) { return false }
     view.edit_refusal = .Some("viewer")
     paint_board(mut b, view, 24)
     for i in 2..b.roster.buttons.len() { if OutputKit.enabled(b.roster.buttons[i]) { return false } }
-    !OutputKit.enabled(b.roster.name) && OutputKit.enabled(b.roster.selection.view)
+    if OutputKit.enabled(b.roster.lock_input) || OutputKit.enabled(b.roster.lock_project) { return false }
+    if OutputKit.enabled(b.roster.name) || !OutputKit.enabled(b.roster.selection.view) { return false }
+    view.edit_refusal = .None
+    check_feed_controls(mut b, mut view) && check_alias_panel(mut b, mut view)
 }

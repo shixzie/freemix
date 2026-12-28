@@ -1,0 +1,222 @@
+namespace freemix.network
+
+// Retain the very bytes that went to the live decoder. A video receipt
+// follows its frame through intake eviction and the one outstanding job.
+// Nothing can reach replay until that job returns a full-sized picture.
+priv struct OmtReceipt {
+    frame: OmtVideoFrame
+    original: Option<VmxOriginal> = .None
+}
+
+@derive(Copy, Eq)
+priv struct VmxSize {
+    width: u64
+    height: u64
+    tick: u64
+    duration_ns: u64
+    first: u64
+    last: u64
+}
+
+@derive(Eq)
+priv struct VmxOriginal { size: VmxSize, wire: Vec<u8> }
+
+/// Exact VMX1 wire picture and the source's own interleaved FPA1 samples.
+/// Only the same 100 ns timestamp on the same connection can form a pair.
+@derive(Eq)
+pub struct OmtReplayFrame {
+    priv original: VmxOriginal
+    priv generation: u64
+    priv channels: u64
+    priv audio: Vec<f32>
+}
+
+pub fn OmtReplayFrame.wire(f: OmtReplayFrame) -> [u8] { f.original.wire.view_of() }
+pub fn OmtReplayFrame.audio(f: OmtReplayFrame) -> [f32] { f.audio.view_of() }
+pub fn OmtReplayFrame.channels(f: OmtReplayFrame) -> u64 { f.channels }
+pub fn OmtReplayFrame.generation(f: OmtReplayFrame) -> u64 { f.generation }
+pub fn OmtReplayFrame.tick(f: OmtReplayFrame) -> u64 { f.original.size.tick }
+pub fn OmtReplayFrame.width(f: OmtReplayFrame) -> u64 { f.original.size.width }
+pub fn OmtReplayFrame.height(f: OmtReplayFrame) -> u64 { f.original.size.height }
+pub fn OmtReplayFrame.duration_ns(f: OmtReplayFrame) -> u64 { f.original.size.duration_ns }
+
+priv fn vmx_replay_size(v: OmtVideoFrame) -> Option<VmxSize> {
+    let width = v.width.to_u64()
+    let height = v.height.to_u64()
+    let num = v.frame_rate_num.to_u64()
+    let den = v.frame_rate_den.to_u64()
+    let allowed = OmtVideoFlags.alpha().bits | OmtVideoFlags.pre_multiplied().bits | OmtVideoFlags.high_bit_depth().bits
+    if v.codec != .Vmx1 || v.timestamp < 0 || (v.flags.bits & ~allowed) != 0 || !omt_vmx_fits(width, height) { return .None }
+    if den == 0 || num < den || num > 240 * den { return .None }
+    // A sender can omit the preview or field flag. Inspect the slice table
+    // too, so a reduced decode cannot masquerade as the requested picture.
+    let .Some(parts) = vmx_open(v.data.view_of(), height) else { return .None }
+    if parts.ac.is_empty() || parts.interlaced { return .None }
+    .Some(VmxSize {
+        width, height, tick: v.timestamp.to_u64(), duration_ns: 1_000_000_000 * den / num,
+        first: 48_000 * den / num, last: (48_000 * den + num - 1) / num,
+    })
+}
+
+priv fn vmx_sound(a: OmtAudioFrame) -> Option<freemix.types.RawAudio> {
+    if a.timestamp < 0 || a.sample_rate != 48_000 || (a.channels.len() != 2 && a.channels.len() != 4) ||
+        a.samples_per_channel() > 48_000 || (try a.validate()).is_err() { return .None }
+    // The live path silences damaged samples. Recording must never do that.
+    for plane in a.channels {
+        for x in plane { if !(x >= -16.0 && x <= 16.0) { return .None } }
+    }
+    .Some(omt_to_sound(a))
+}
+
+priv fn vmx_pair(move original: VmxOriginal, move block: freemix.types.RawAudio, generation: u64) -> Option<OmtReplayFrame> {
+    let count = block.samples.len() / block.channels
+    if count < original.size.first || count > original.size.last { return .None }
+    .Some(OmtReplayFrame { original, generation, channels: block.channels, audio: move block.samples })
+}
+
+priv fn vmx_wire_picture(wire: [u8]) -> Option<(VmxSize, OmtVideoFrame)> {
+    let frame = OmtFrame.decode(wire) catch { _ => return .None }
+    let .Video(v) = frame else { return .None }
+    let .Some(size) = vmx_replay_size(v) else { return .None }
+    .Some((size, move v))
+}
+
+/// Read an independent pair outside a running hub. Check the compressed
+/// picture in full here. The live path reuses the receiver's decode.
+pub fn OmtReplayFrame.read(move wire: Vec<u8>, sound: OmtAudioFrame) -> Option<OmtReplayFrame> {
+    let .Some((size, v)) = vmx_wire_picture(wire.view_of()) else { return .None }
+    let .Some(block) = vmx_sound(sound) else { return .None }
+    if sound.timestamp.to_u64() != size.tick || omt_vmx_whole(v, false).is_none() { return .None }
+    vmx_pair(VmxOriginal { size, wire }, block, 0)
+}
+
+/// A replay reader may only show what the frame's own index describes.
+pub fn omt_replay_picture(wire: [u8], tick: u64, width: u64, height: u64, duration_ns: u64, samples: u64)
+    -> Option<freemix.types.RawVideo> {
+    let .Some((size, v)) = vmx_wire_picture(wire) else { return .None }
+    if tick != size.tick || width != size.width || height != size.height || duration_ns != size.duration_ns ||
+        samples < size.first || samples > size.last { return .None }
+    let .Some(data) = omt_vmx_whole(v, false) else { return .None }
+    .Some(omt_picture_of(v, move data))
+}
+
+priv struct VmxBlock { tick: u64, audio: freemix.types.RawAudio }
+
+priv struct VmxQueue {
+    channels: u64 = 0
+    current: Option<VmxOriginal> = .None
+    pictures: Vec<VmxOriginal> = []
+    blocks: Vec<VmxBlock> = []
+    bytes: u64 = 0
+    last_picture: Option<u64> = .None
+    last_block: Option<u64> = .None
+    dropped: u64 = 0
+}
+
+priv fn vmx_queue_reset(mut q: VmxQueue, channels: u64) {
+    q = VmxQueue { channels, dropped: q.dropped }
+}
+
+// One byte allowance covers the intake queue, the outstanding decoder
+// and all confirmed pictures waiting for audio. The live frame itself
+// still goes through when retaining its original would exceed this cap.
+priv fn retain_vmx(mut r: OmtIntake, v: OmtVideoFrame, move bytes: Vec<u8>) -> Option<VmxOriginal> {
+    if r.vmx.channels == 0 { return .None }
+    let pending = bytes.len() + r.vmx.bytes
+    if r.vmx.current is .Some(current) { pending += current.wire.len() }
+    for row in r.video { if row.original is .Some(old) { pending += old.wire.len() } }
+    if pending > 2 * OMT_MAX_WIRE_FRAME {
+        r.vmx.dropped += 1
+        return .None
+    }
+    vmx_queue_receive(mut r.vmx, v, move bytes)
+}
+
+priv fn vmx_queue_receive(mut q: VmxQueue, v: OmtVideoFrame, move bytes: Vec<u8>) -> Option<VmxOriginal> {
+    if q.channels == 0 { return .None }
+    if vmx_replay_size(v) is .Some(size) {
+        if q.last_picture.is_none() || size.tick > (q.last_picture ?? 0) {
+            q.last_picture = .Some(size.tick)
+            return .Some(VmxOriginal { size, wire: move bytes })
+        }
+    }
+    q.dropped += 1
+    .None
+}
+
+priv fn vmx_queue_hear(mut q: VmxQueue, a: OmtAudioFrame) {
+    if q.channels == 0 { return }
+    if a.channels.len() == q.channels && vmx_sound(a) is .Some(audio) {
+        let tick = a.timestamp.to_u64()
+        if q.last_block.is_none() || tick > (q.last_block ?? 0) {
+            q.last_block = .Some(tick)
+            if q.blocks.len() >= 16 {
+                let _ = q.blocks.try_remove(0)
+                q.dropped += 1
+            }
+            q.blocks.push(VmxBlock { tick, audio })
+            return
+        }
+    }
+    q.dropped += 1
+}
+
+priv fn VmxQueue.pop_picture(mut q: VmxQueue) -> Option<VmxOriginal> {
+    let .Some(v) = q.pictures.try_remove(0) else { return .None }
+    q.bytes -= v.wire.len()
+    .Some(move v)
+}
+
+priv fn vmx_queue_refuse_current(mut q: VmxQueue) {
+    if q.current.take().is_some() { q.dropped += 1 }
+}
+
+priv fn vmx_queue_accept(mut q: VmxQueue, p: freemix.types.RawVideo) {
+    let .Some(v) = q.current.take() else { return }
+    if p.format.dims.width != v.size.width || p.format.dims.height != v.size.height {
+        q.dropped += 1
+        return
+    }
+    if q.pictures.len() >= OMT_READY_PICTURES {
+        let _ = q.pop_picture()
+        q.dropped += 1
+    }
+    q.bytes += v.wire.len()
+    q.pictures.push(v)
+}
+
+priv fn vmx_queue_next(mut q: VmxQueue, generation: u64) -> Option<OmtReplayFrame> {
+    while !q.pictures.is_empty() && !q.blocks.is_empty() {
+        let picture = q.pictures[0].size.tick
+        let sound = q.blocks[0].tick
+        if picture < sound { let _ = q.pop_picture() }
+        else if picture > sound { let _ = q.blocks.try_remove(0) }
+        else {
+            let .Some(v) = q.pop_picture() else { return .None }
+            let .Some(a) = q.blocks.try_remove(0) else { return .None }
+            if vmx_pair(v, a.audio, generation) is .Some(pair) { return .Some(move pair) }
+        }
+        q.dropped += 1
+    }
+    .None
+}
+
+/// Arm only while this camera is actually recording. Zero disarms it and
+/// forgets pending packets, including an outstanding decoder's receipt.
+pub fn OmtHub.replay(mut h: OmtHub, id: u64, channels: u64) -> Option<OmtReplayFrame> {
+    for row in mut h.inputs {
+        if row.id == id { return row.intake.replay(channels) }
+    }
+    .None
+}
+
+priv fn OmtIntake.replay(mut r: OmtIntake, channels: u64) -> Option<OmtReplayFrame> {
+    let active = r.config.video && r.config.audio && !r.config.preview && (channels == 2 || channels == 4)
+    let width = if active { channels } else { 0u64 }
+    if r.vmx.channels != width || (width != 0 && r.wire.phase != .Connected) {
+        vmx_queue_reset(mut r.vmx, width)
+        for v in mut r.video { v.original = .None }
+        return .None
+    }
+    vmx_queue_next(mut r.vmx, r.wire.generation)
+}

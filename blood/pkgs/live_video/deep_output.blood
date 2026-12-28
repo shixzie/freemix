@@ -30,12 +30,39 @@ priv fn shows_wall(project: freemix.model.Project, id: freemix.types.OutputId) -
     false
 }
 
+priv fn provider_to_deep(c: Canvas, f: freemix.types.RawVideo, options: FloatOptions, own: bool)
+    -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
+    let run = float_run(options)
+    float_room(run, c)?
+    float_written(c, options, float_decode(run, f, .None, c.width, c.height, own)?)?
+}
+
+/// Convert a borrowed provider picture for an unmixed recording. Use the
+/// same light, matrix, range, chroma siting and rounding as the mix. Keep
+/// the source times and capture label. A single pixel may fill the canvas.
+pub fn encoder_frame(f: freemix.types.RawVideo, width: u64, height: u64, color: Option<freemix.types.ColorMetadata>)
+    -> freemix.types.RawVideo fails { VideoError } {
+    let d = f.format.dims
+    if !valid_size(width, height) || f.format.rate.num == 0 || f.format.rate.den == 0 { fail VideoError.InvalidCanvas }
+    if (d.width != width || d.height != height) && (d.width != 1 || d.height != 1) { fail VideoError.InvalidCanvas }
+    let c = Canvas { width, height, design: d, rate: f.format.rate, frame: 0 }
+    let out = provide { Bands.Inline } {
+        if color is .Some(target) { provider_to_deep(c, f, deep_options(target), false)? }
+        else { provided_codes(c, f)? }
+    }
+    out.pts_ns = f.pts_ns
+    out.duration_ns = f.duration_ns
+    out.keyframe = f.keyframe
+    out.capture_timecode = f.capture_timecode
+    move out
+}
+
 /// Finished full-range RGBA8 codes of this package as `options` asks.
 priv fn codes_to_deep(show: freemix.engine.ShowState, f: freemix.types.RawVideo, options: FloatOptions)
     -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
     let d = f.format.dims
     let c = Canvas { width: d.width, height: d.height, design: d, rate: show.frame_rate, frame: show.current_frame }
-    float_written(c, options, float_decode(float_run(options), f, .None, d.width, d.height, true)?)?
+    provider_to_deep(c, f, options, true)?
 }
 
 /// One route for a deep encoder. Only a `Cache` with `linear.enabled` belongs

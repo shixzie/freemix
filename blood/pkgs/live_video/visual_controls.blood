@@ -1,0 +1,36 @@
+namespace freemix.live_video
+
+/// Resolve names only when the show changes. Keep each contribution in
+/// millionths until all routes have been added, then clamp once.
+priv fn control_indices(p: freemix.types.LayerModulation) -> Vec<(u64, u64)> {
+    let pairs: Vec<(u64, u64)> = []
+    let .Some(fx) = p.visual else { return pairs }
+    for i in 0..p.routes.len() {
+        if !p.routes[i].on || !p.routes[i].target.starts_with("fx.") { continue }
+        for j in 0..fx.values.len() {
+            if p.routes[i].target == fx.values[j].target() { pairs.push((i, j)); break }
+        }
+    }
+    pairs
+}
+
+pub fn ModulationRack.visual_values(r: ModulationRack, target: freemix.model.SceneLayerRef, base: [freemix.types.VisualValue])
+    -> Vec<freemix.types.VisualValue> {
+    let result = base.to_vec()
+    for layer in r.layers {
+        if layer.target != target { continue }
+        for (i, j) in layer.controls {
+            if j < result.len() { result[j].millionths += layer.bank.contribution(i) }
+        }
+        for v in mut result { v.millionths = std.num.clamp(v.millionths, 0, freemix.types.MOD_UNIT) }
+        break
+    }
+    result
+}
+
+/// The waveform and spectrum come from the same successful block as
+/// the routes. A missing block can never repeat an onset.
+pub fn ModulationRack.visual_sound(r: ModulationRack, settings: freemix.types.AnalysisSettings, tick: u64) -> Option<freemix.types.FxAudio> {
+    for m in r.meters { if m.settings == settings && m.tick == .Some(tick) { return m.sound.clone() } }
+    .None
+}

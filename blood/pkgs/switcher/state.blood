@@ -64,6 +64,9 @@ pub struct SwitcherState {
     pub logical_outputs: Vec<Option<LogicalOutputConfig>>
     pub streams: Vec<StreamState>
     pub recorders: Vec<RecorderState>
+    /// Stop followed by Start can happen between pictures. As with
+    /// StreamState.starts, these counters stay in the running show only.
+    pub recorder_starts: [u64; 2] = [0, 0]
     pub fade_to_black_curve: u8
 }
 
@@ -239,6 +242,10 @@ pub fn SwitcherState.recorder_state(state: SwitcherState, slot: u8) -> Option<Re
         return .None
     }
     .Some(state.recorders[index])
+}
+
+pub fn SwitcherState.recording_starts(state: SwitcherState, slot: u64) -> u64 {
+    if slot > 0 && slot <= state.recorder_starts.len() { state.recorder_starts[slot - 1] } else { 0 }
 }
 
 pub fn SwitcherState.fade_to_black_curve_kind(state: SwitcherState) -> freemix.types.FadeToBlackCurve {

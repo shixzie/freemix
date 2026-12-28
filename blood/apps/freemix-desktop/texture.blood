@@ -1,0 +1,136 @@
+namespace freemix_desktop
+
+// One granted PipeWire node, in one direction. Reuse the device
+// bridge for the frame clock, bounded queue, loss and process lifetime.
+
+priv struct TextureInput {
+    picture: freemix.devices.PipewireChunk = freemix.devices.PipewireChunk { bytes: [], stride: 0 }
+    pacer: Pacer = Pacer {}
+    frame: u64 = 0
+    began: u64 = 0
+    seen: u64 = 0
+}
+
+/// After binding, both directions of the association must still hold.
+/// A new global may replace the properties attached to an existing id.
+priv fn texture_member(g: freemix.io.PipewireGlobal, name: str, receiving: bool, owner: u64) -> bool fails { Ending } {
+    let named = g.is_node() && g.prop("node.name") == name
+    if owner != freemix.io.PIPEWIRE_NONE && (g.id == owner) != named { fail Ending.Unsupported }
+    if !named { return false }
+    let kind = g.prop("media.class")
+    if kind == "Video/Source" || (receiving && (kind is "Video/Source/Virtual" | "Stream/Output/Video")) { return true }
+    fail Ending.Unsupported
+}
+
+/// Before creating a publisher the name must be unused. After Bound,
+/// wait for the registry to confirm that our own node holds it.
+priv fn texture_peer(globals: [freemix.io.PipewireGlobal], name: str, receiving: bool,
+    owner: u64 = freemix.io.PIPEWIRE_NONE) -> u64 fails { Ending } {
+    let found = freemix.io.PIPEWIRE_NONE
+    for g in globals {
+        if !texture_member(g, name, receiving, owner)? { continue }
+        if (!receiving && owner == freemix.io.PIPEWIRE_NONE) || found != freemix.io.PIPEWIRE_NONE { fail Ending.Unsupported }
+        found = g.id
+    }
+    if receiving && found == freemix.io.PIPEWIRE_NONE { fail Ending.Gone }
+    found
+}
+
+/// A named input must never accept a link from a different node.
+priv fn texture_link(g: freemix.io.PipewireGlobal, input: u64, peer: u64) fails { Ending } {
+    if input == freemix.io.PIPEWIRE_NONE || g.kind != "PipeWire:Interface:Link" { return }
+    if g.prop("link.input.node") == "${input}" && g.prop("link.output.node") != "${peer}" { fail Ending.Unsupported }
+}
+
+/// True only when the publisher is confirmed. The registry can announce
+/// a node before or after Bound. Scan previous announcements once at Bound,
+/// then check only changed objects. Input readiness still requires a link.
+priv fn texture_watch(client: freemix.io.PipewireClient, event: freemix.io.PipewireEvent, name: str,
+    receiving: bool, peer: u64) -> bool fails { Ending } {
+    let ours = client.node_id
+    if event is .Vanished { id } && id == ours { fail Ending.Gone }
+    if event is .Bound { id } {
+        if id != ours || ours == freemix.io.PIPEWIRE_NONE { fail Ending.Unsupported }
+        if !receiving { return texture_peer(client.globals, name, false, ours)? == ours }
+        for g in client.globals { texture_link(g, ours, peer)? }
+    }
+    let .Appeared(g) = event else { return false }
+    if receiving {
+        let _ = texture_member(g, name, true, peer)?
+        texture_link(g, ours, peer)?
+        return false
+    }
+    ours != freemix.io.PIPEWIRE_NONE && texture_member(g, name, false, ours)?
+}
+
+priv fn texture_node(name: str, c: freemix.io.BridgeConfig, receiving: bool) -> freemix.io.PipewireNodeSpec {
+    let m = c.mode
+    if receiving {
+        let job = PictureJob { width: m.width, height: m.height, fps: (m.rate.num + m.rate.den - 1) / m.rate.den, cursor: false }
+        return picture_node(job, name, false, .Some(c.alpha))
+    }
+    freemix.io.PipewireNodeSpec { output: true, props: [
+        ("node.name", name.clone()), ("node.description", name.clone()), ("media.type", "Video"),
+        ("media.category", "Capture"), ("media.role", "Production"), ("media.class", "Video/Source"),
+        ("node.want-driver", "true"), ("node.latency", "256/48000"), ("priority.session", "0"),
+    ], ports: [freemix.io.PipewirePortSpec { name: "capture", offers: [
+        freemix.io.pipewire_picture_offer(m.width, m.height, m.rate.num, m.rate.den, c.alpha == .Straight),
+    ] }] }
+}
+
+priv fn open_texture(mut c: Camera, config: freemix.io.BridgeConfig, name: str)
+    needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock } fails { Ending } {
+    // Register ownership before the first fallible operation on the socket.
+    c.streams.push(connect("Production")?)
+    let ignored = ""
+    settle(mut c.streams[0], 1, mut ignored)?
+    c.links.peer = texture_peer(c.streams[0].client.globals.view_of(), name, c.receiving)?
+    c.streams[0].client.create_node(texture_node(name, config, c.receiving)) catch { _ => fail Ending.Broken }
+    c.input.began = std.sys.Clock.now()
+}
+
+priv fn texture_format(c: freemix.io.BridgeConfig, receiving: bool, v: freemix.io.PipewireRawVideo) -> bool {
+    if v.width < 2 || v.height < 2 || v.width > 8192 || v.height > 8192 || v.width * v.height > 4096 * 2160 { return false }
+    if !receiving && (v.width != c.mode.width || v.height != c.mode.height) { return false }
+    v.format == freemix.io.PW_VIDEO_RGBA || v.format == freemix.io.PW_VIDEO_BGRA ||
+        (c.alpha == .Opaque && (v.format == freemix.io.PW_VIDEO_RGBX || v.format == freemix.io.PW_VIDEO_BGRX))
+}
+
+/// After releasing the graph, move an already packed texture straight to
+/// the bridge. Swizzle in place when necessary. Only a change of size
+/// needs the common alpha-aware resampler.
+priv fn texture_pixels(c: freemix.io.BridgeConfig, v: freemix.io.PipewireRawVideo, mut chunk: freemix.devices.PipewireChunk)
+    -> Option<Vec<u8>> {
+    if !texture_format(c, true, v) { return .None }
+    let (x, y, w, h) = chunk.crop ?? (0u64, 0u64, v.width, v.height)
+    if x >= v.width || y >= v.height || w < 2 || h < 2 || w > v.width - x || h > v.height - y { return .None }
+    let step = if chunk.stride == 0 { v.width * 4 } else { chunk.stride }
+    if step < v.width * 4 || step > 0x100_0000 || (v.height - 1) * step + v.width * 4 > chunk.bytes.len() { return .None }
+    let data: Vec<u8> = []
+    if x == 0 && y == 0 && step == w * 4 {
+        std.mem.swap(mut data, mut chunk.bytes)
+        data.truncate(w * h * 4)
+    } else {
+        data = Vec.zeroed_u8(w * h * 4)
+        for row in 0..h { data.copy_from_slice(row * w * 4, chunk.bytes, (y + row) * step + x * 4, w * 4) }
+    }
+    let (red, _, _) = freemix.io.pipewire_order(v.format)
+    freemix.video.fit_texture_rgba8(move data, w, h, c.mode.width, c.mode.height, red == 2, c.alpha == .Opaque)
+}
+
+/// A congested pipe holds only the newest complete picture. The source
+/// still gets its buffers back immediately.
+priv fn send_texture(mut peer: freemix.io.BridgePeer, mut c: Camera, now: u64) fails { Ending } {
+    let .Some(config) = c.config else { return }
+    if now.saturating_sub(std.num.max(c.input.began, c.input.seen)) > PICTURE_FIRST_NS { fail Ending.TimedOut }
+    if !peer.outbox.is_empty() || !c.input.pacer.take_due(config.mode.rate.frame_ns(), now) { return }
+    let .Some(v) = c.format else { return }
+    let .Some(picture) = texture_pixels(config, v, mut c.input.picture) else { fail Ending.Unsupported }
+    let tick = c.input.frame
+    c.input.frame += 1
+    let frame = freemix.io.BridgeMedia { frame: tick, picture: move picture }
+    match (peer.capture(move frame) catch { _ => fail Ending.Broken }) {
+        .Queued => c.presented += 1,
+        .Dropped => c.dropped += 1,
+    }
+}

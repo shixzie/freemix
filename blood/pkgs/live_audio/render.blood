@@ -16,46 +16,63 @@ priv fn synth(mut block: [f32], tone: u64, first: u64) {
     }
 }
 
-/// Pre-fader stereo for the upcoming video frame. A replay camera records
-/// its own decoder (or the exact generator phase the mixer will use), even
-/// if the director has muted that strip on the master bus. Always stereo:
-/// a multichannel block arrives through the strip's channel patch. A frozen
-/// strip is silent, as the camera then records its frozen picture.
+/// Pre-fader samples for the upcoming video frame. Stereo follows the strip
+/// patch. Four-channel camera capture keeps embedded channels 1–4 before
+/// that patch. Stereo sources keep their existing pair and a silent second
+/// pair. A frozen strip is silent, matching its frozen picture.
 pub fn LiveAudio.source_samples(a: LiveAudio, show: freemix.engine.ShowState, input: freemix.types.InputId,
-    sources: [SourceBlock]) -> Vec<f32>
+    sources: [SourceBlock], channels: u64 = 2) -> Vec<f32>
     fails { RenderError } {
-    let samples = running_samples(a, show, input, sources)?
-    if show.input_index(input) is .Some(i) && show.inputs[i].frozen { return zeros(samples.len()) }
+    if channels != 2 && channels != 4 { fail RenderError.Source { input } }
+    let samples = running_samples(a, show, input, sources, channels)?
+    if show.input_index(input) is .Some(i) && show.inputs[i].frozen { silence(mut samples[0..]) }
     move samples
+}
+
+priv fn four_channels(block: SourceBlock) -> Vec<f32> {
+    if block.channels == 4 { return block.samples.clone() }
+    let frames = block.samples.len() / block.channels
+    let out = zeros(frames * 4)
+    let width = std.num.min<u64>(block.channels, 4)
+    for f in 0..frames {
+        for c in 0..width { out[4 * f + c] = block.samples[block.channels * f + c] }
+    }
+    move out
 }
 
 /// `source_samples` for a reader with a delay line of its own, which has to
 /// run on through a freeze. It must silence the strip after that line.
 priv fn running_samples(a: LiveAudio, show: freemix.engine.ShowState, input: freemix.types.InputId,
-    sources: [SourceBlock]) -> Vec<f32>
+    sources: [SourceBlock], channels: u64 = 2) -> Vec<f32>
     fails { RenderError } {
     let n = a.next_frames() * 2
     let .Some(i) = show.input_index(input) else { fail RenderError.Source { input } }
     if i >= a.channels.len() || a.channels[i].id != input ||
         a.channels[i].generation != show.inputs[i].generation ||
         !same_source(a.channels[i], show, i) { fail RenderError.Topology }
-    if !sounding(show, i) { return zeros(n) }
+    if !sounding(show, i) { return zeros(a.next_frames() * channels) }
     let heard = a.channels[i].heard
-    let samples = zeros(n)
+    let samples: Vec<f32> = []
     if strip_feed(show, a.channels[i].source) is .Some(feed) {
+        samples = zeros(n)
         peek_bus(a.buses, show, feed, a.channels[i].patch, mut samples[0..n])
-        return move samples
-    }
-    for block in sources {
-        if block.input == heard {
+    } else {
+        for block in sources {
+            if block.input != heard { continue }
             if !well_formed(a, block, a.channels[i].source) { fail RenderError.Source { input } }
-            if a.channels[i].patch.channels == 0 && block.channels == 2 { return block.samples.clone() }
+            if channels == 4 && block.channels >= 3 { return four_channels(block) }
+            if channels == 2 && a.channels[i].patch.channels == 0 && block.channels == 2 { return block.samples.clone() }
+            samples = zeros(n)
             patch_block(block_gains(a.channels[i].patch, block), block.samples, block.channels, mut samples[0..n])
-            return move samples
+            break
+        }
+        if samples.is_empty() {
+            samples = zeros(n)
+            synth(mut samples[0..n], a.channels[i].tone, a.position)
         }
     }
-    synth(mut samples[0..n], a.channels[i].tone, a.position)
-    move samples
+    if channels == 2 { return move samples }
+    four_channels(SourceBlock { input, samples: move samples })
 }
 
 priv fn observe(m: freemix.audio.MeterState, block: [f32]) -> freemix.audio.MeterState {
@@ -185,7 +202,10 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
     apply_glide(mut scratch, auto.views[MASTER_VIEW].glide)
     let peaks = stereo_peaks(scratch)
     let audible = !solo || selected || !(mode is .InPlace)
-    if audible { ch.stereo = peaks }
+    if audible {
+        ch.stereo = peaks
+        save_signal(mut ch, scratch)
+    }
     ch.meter = if audible { observe(ch.meter, scratch) } else { ch.meter.observed(0.0, 0.0, 0.9, 15) }
     if strip.master_send && audible {
         send(mut mixes, ch.heard, ch.patch.reads, 0, scratch, main)
@@ -328,6 +348,7 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
     if a.afv && main is .Some(row) { resolve_mix(mut a.bank, show, row) }
     share_microphones(mut a, show, sources, indices, main, solo, n)?
     for k in 0..a.channels.len() {
+        a.channels[k].captured = false
         // Hold the delay and DSP cursors as well as the decoder. Neither
         // delayed audio nor pre-fader monitor sends escape a paused strip.
         if !sounding(show, k) {
@@ -372,6 +393,7 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
         apply_ramp(mut a.program[0..n], a.fade)
     }
     run_stage(mut a, n)?
+    if !a.bus_signals.is_empty() { save_bus_signals(mut a, n) }
     for d in mut a.destinations {
         let ramp = if d.excluded { Ramp {} } else if main is .Some(row) {
             fade_ramp(show.output_fade(d.id, show.switcher.mixes[row].fade_to_black))

@@ -54,7 +54,13 @@ pub fn BridgeGrant.key(g: BridgeGrant) -> str { "${g.device}/${g.connector}" }
 @derive(Eq)
 pub struct BridgeGrants {
     pub adapters: Vec<BridgeAdapter> = []
+    /// Optional absolute FFmpeg executable per adapter, in either option order.
+    pub ffmpeg_files: Vec<BridgeAdapter> = []
     pub grants: Vec<BridgeGrant> = []
+}
+
+pub fn BridgeGrants.is_empty(g: BridgeGrants) -> bool {
+    g.adapters.is_empty() && g.ffmpeg_files.is_empty() && g.grants.is_empty()
 }
 
 priv fn bridge_name(s: str, most: u64) -> bool {
@@ -67,16 +73,55 @@ priv fn bridge_name(s: str, most: u64) -> bool {
     true
 }
 
-pub fn BridgeGrants.add_adapter(mut g: BridgeGrants, value: str) fails { BridgeGrantError } {
+priv fn bridge_file(mut files: Vec<BridgeAdapter>, value: str, unique_path: bool) fails { BridgeGrantError } {
     let at = std.text.find(value, "=") ?? value.len()
     if at + 1 >= value.len() { fail BridgeGrantError.Malformed }
     let name = value[0..at].clone()
     let path = value[at + 1..].clone()
     if !bridge_name(name, 32) || !valid_text(path) || !path.starts_with("/") { fail BridgeGrantError.Malformed }
-    if g.adapters.len() >= BRIDGE_ADAPTERS { fail BridgeGrantError.TooMany }
+    if files.len() >= BRIDGE_ADAPTERS { fail BridgeGrantError.TooMany }
     // Two names for one file would hide that two grants share a connector.
-    for a in g.adapters { if a.name == name || a.path == path { fail BridgeGrantError.DuplicateAdapter } }
-    g.adapters.push(BridgeAdapter { name: move name, path: move path })
+    // Different adapters may use the same FFmpeg installation.
+    for a in files { if a.name == name || (unique_path && a.path == path) { fail BridgeGrantError.DuplicateAdapter } }
+    files.push(BridgeAdapter { name: move name, path: move path })
+}
+
+pub fn BridgeGrants.add_adapter(mut g: BridgeGrants, value: str) fails { BridgeGrantError } {
+    bridge_file(mut g.adapters, value, true)?
+}
+
+pub fn BridgeGrants.add_ffmpeg(mut g: BridgeGrants, value: str) fails { BridgeGrantError } {
+    bridge_file(mut g.ffmpeg_files, value, false)?
+}
+
+/// The output grant `FILL/key:KEY` needs both of the named `out` ports.
+pub fn bridge_key_partner(connector: str) -> Option<str> {
+    if !connector.starts_with("key:") || connector.len() <= 4 { return .None }
+    let name = connector[4..].clone()
+    if bridge_name(name, 96) { .Some(move name) } else { .None }
+}
+
+priv fn claimed_outputs(g: BridgeGrant) -> Vec<str> fails { BridgeGrantError } {
+    if g.target is .Input(_) { return [] }
+    if g.connector == "out" { return [g.device.clone()] }
+    if !g.connector.starts_with("key:") { return [] }
+    let .Some(key) = bridge_key_partner(g.connector) else { fail BridgeGrantError.Malformed }
+    if key == g.device { fail BridgeGrantError.ConnectorInUse }
+    [g.device.clone(), move key]
+}
+
+priv fn check_connector(grants: [BridgeGrant], grant: BridgeGrant) fails { BridgeGrantError } {
+    let outputs = claimed_outputs(grant)?
+    let inputs = 0u64
+    for old in grants {
+        if old.target == grant.target { fail BridgeGrantError.DuplicateTarget }
+        if old.target is .Input(_) { inputs += 1 }
+        if old.adapter != grant.adapter { continue }
+        if old.device == grant.device && old.connector == grant.connector { fail BridgeGrantError.ConnectorInUse }
+        if outputs.is_empty() { continue }
+        for device in claimed_outputs(old)? { if outputs.contains(device) { fail BridgeGrantError.ConnectorInUse } }
+    }
+    if grant.target is .Input(_) && inputs >= BRIDGE_INPUTS { fail BridgeGrantError.TooMany }
 }
 
 pub fn BridgeGrants.allow(mut g: BridgeGrants, output: bool, value: str) fails { BridgeGrantError } {
@@ -95,15 +140,7 @@ pub fn BridgeGrants.allow(mut g: BridgeGrants, output: bool, value: str) fails {
         target: if output { .Output(id) } else { .Input(id) },
         adapter: names[0].clone(), device: names[1].clone(), connector: names[2].clone(), settings: move settings,
     }
-    let inputs = 0u64
-    for old in g.grants {
-        if old.target == grant.target { fail BridgeGrantError.DuplicateTarget }
-        if old.adapter == grant.adapter && old.device == grant.device && old.connector == grant.connector {
-            fail BridgeGrantError.ConnectorInUse
-        }
-        if old.target is .Input(_) { inputs += 1 }
-    }
-    if !output && inputs >= BRIDGE_INPUTS { fail BridgeGrantError.TooMany }
+    check_connector(g.grants, grant)?
     g.grants.push(move grant)
 }
 
@@ -111,6 +148,7 @@ pub fn BridgeGrants.allow(mut g: BridgeGrants, output: bool, value: str) fails {
 /// would never run, so the operator meant something else.
 pub fn BridgeGrants.check(g: BridgeGrants) fails { BridgeGrantError } {
     for grant in g.grants { let _ = g.path(grant.adapter)? }
+    for file in g.ffmpeg_files { let _ = g.path(file.name)? }
     for a in g.adapters {
         let used = false
         for grant in g.grants { if grant.adapter == a.name { used = true } }

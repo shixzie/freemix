@@ -5,7 +5,7 @@ namespace freemix.persistence
 
 pub enum CreateOrigin {
     /// A new show with simulated inputs.
-    Starter
+    Starter { video: Option<freemix.types.VideoMode> = .None }
     /// Save-as: the committed show and its media, credentials included.
     Copy { source: str }
     /// The same without credentials, addresses and run state. This both makes
@@ -328,9 +328,9 @@ pub fn create_project(request: CreateRequest, proceed: |u64| -> bool from { proc
     needs { std.sys.Fs } fails { WorkflowFailure } {
     if request.name is .Some(name) { check_workflow_name(name) catch { fault => fail WorkflowFailure { fault } } }
     let (path, template) = match request.origin {
-        .Starter => {
+        .Starter { video } => {
             let .Some(name) = request.name else { fail WorkflowFailure { fault: .InvalidName } }
-            let project = starter_project(name) catch { fault => fail WorkflowFailure { fault } }
+            let project = starter_project(name, video) catch { fault => fail WorkflowFailure { fault } }
             let target = reserve_bundle(request.destination)?
             return copy_into(move target, .None, project, TemplateReport {}, 0, proceed)?
         },
@@ -421,52 +421,85 @@ pub fn relink_media(path: str, from: str, source: RelinkSource, max_bytes: u64, 
     let held = hold_bundle(path) catch { fault => fail WorkflowFailure { fault } }
     defer HeldBundle.release(move held)
     let recovered = recover_bundle(held.root, false) catch { error => fail WorkflowFailure { fault: .Project { error } } }
-    match source {
-        .Asset { uri } => {
-            let next = relink_project(recovered.realized_project(), from, uri) catch { fault => fail WorkflowFailure { fault } }
-            let state = media_state(held.root, MediaReference { uri: uri.clone(), used: .Media })
-            if state != .Present { fail WorkflowFailure { fault: if state == .Linked { .Linked } else { .NotFound } } }
-            commit_relink(held.root, recovered, from, uri, next) catch { fault => fail WorkflowFailure { fault } }
-        },
+    let chosen: (str, Option<ImportGrant>) = match source {
+        .Asset { uri } => (uri.clone(), .None),
         .File { path: file } => {
             let grant = grant_import(file, max_bytes) catch { fault => fail WorkflowFailure { fault: .Import { fault } } }
-            // Refuse before the copy, which may be long.
-            let next = relink_project(recovered.realized_project(), from, grant.uri()) catch { fault => fail WorkflowFailure { fault } }
-            // Nothing measures the free space here. A full disk fails the copy, which then removes its file.
-            let budget = ImportBudget { available: max_bytes, reserve: 0 }
-            let staged = copy_import(held.root, grant, budget, proceed) catch {
-                e => fail WorkflowFailure { fault: .Import { fault: e.fault }, clean: e.clean }
-            }
-            let uri = staged.uri()
-            let batch = StagedImports.empty()
-            batch.add(move staged)
-            if !batch.intact() {
-                let clean = StagedImports.discard(move batch)
-                fail WorkflowFailure { fault: .Changed, clean }
-            }
-            let result = try { commit_relink(held.root, recovered, from, uri, next)? }
-            // A failed append may still have reached the journal. An unused file is harmless, a missing one is not.
-            StagedImports.committed(move batch)
-            match result {
-                .Ok(done) => done,
-                .Err(fault) => fail WorkflowFailure { fault, clean: false },
-            }
+            (grant.uri(), .Some(move grant))
         },
     }
+    let (uri, grant) = move chosen
+    let (project, replaced) = relink_project(recovered.realized_project(), from, uri) catch { fault => fail WorkflowFailure { fault } }
+    let delta = project_delta(recovered.project, project) catch { error => fail WorkflowFailure { fault: .Project { error } } }
+    let key = relink_key(recovered.head_sequence, from, uri)
+    let batch = if grant is .Some(file) {
+        let budget = ImportBudget { available: max_bytes, reserve: 0 }
+        let staged = copy_import(held.root, file, budget, proceed) catch {
+            e => fail WorkflowFailure { fault: .Import { fault: e.fault }, clean: e.clean }
+        }
+        let batch = StagedImports.empty()
+        batch.add(move staged)
+        move batch
+    } else {
+        let state = media_state(held.root, MediaReference { uri: uri.clone(), used: .Media })
+        if state != .Present { fail WorkflowFailure { fault: if state == .Linked { .Linked } else { .NotFound } } }
+        StagedImports.empty()
+    }
+    let revision = commit_staged_edit(held, recovered, key, "project-relink", move delta, move batch)?
+    RelinkedProject { root: held.root.clone(), uri, replaced, revision }
 }
 
-priv fn commit_relink(root: str, recovered: RecoveredState, from: str, to: str, next: (freemix.model.Project, u64)) -> RelinkedProject
-    needs { std.sys.Fs } fails { WorkflowFault } {
-    let (project, replaced) = next
-    let key = relink_key(recovered.head_sequence, from, to)
-    let done = append_project(root, recovered.last_revision, key, key, "project-relink", 0, recovered.project, project) catch {
-        error => fail WorkflowFault.Project { error }
+/// Both the folder and its named lock must still be the ones we hold.
+priv fn held_intact(held: HeldBundle) -> bool needs { std.sys.Fs } {
+    if (try folder_id(held.root)) != .Ok(held.id) { return false }
+    let .Ok(open) = (try std.sys.Fs.stat_fd(held.lock)) else { return false }
+    let .Ok(named) = (try std.sys.Fs.lstat(join_path(held.root, ".writer.lock"))) else { return false }
+    named.kind == .File && open.file_id().is_some() && open.file_id() == named.file_id()
+}
+
+/// One publication rule for every offline edit that stages assets. A copy
+/// may have taken minutes. Check even a same-revision manifest replacement
+/// and a change of the progress that the draft incorporated.
+priv fn commit_staged_edit(held: HeldBundle, head: RecoveredState, key: str, operation: str,
+    move delta: ProjectDelta, move batch: StagedImports) -> u64 needs { std.sys.Fs } fails { WorkflowFailure } {
+    let same = held_intact(held) && (try recover_bundle(held.root, false)) is .Ok(now) && now == head
+    if !same || !batch.intact() {
+        let clean = StagedImports.discard(move batch)
+        fail WorkflowFailure { fault: .Changed, clean }
     }
-    RelinkedProject { root: root.clone(), uri: to.clone(), replaced, revision: done.revision }
+    match (try append_prepared_delta(held.root, head.last_revision, key, key, operation, 0, head.project, move delta, [])) {
+        .Ok(done) => {
+            StagedImports.committed(move batch)
+            done.revision
+        },
+        .Err(error) => {
+            // Failed I/O can mean the record is on disk. Never remove
+            // files a recovered record might name.
+            let clean = if error is .Io { .. } { StagedImports.committed(move batch); false }
+                else { StagedImports.discard(move batch) }
+            fail WorkflowFailure { fault: .Project { error }, clean }
+        },
+    }
 }
 
 /// Unique for each journal position, so relinking back later is accepted.
 priv fn relink_key(sequence: u64, from: str, to: str) -> str { "relink-${sha256_text("${sequence}\n${from}\n${to}")}" }
+
+/// Append to an offline bundle. Acquire both nonblocking writer locks
+/// before recovering either head and hold them through the commit.
+pub fn append_project_inputs(request: AppendRequest, proceed: |u64| -> bool from { proceed })
+    -> AppendedProject needs { std.sys.Fs } fails { WorkflowFailure } {
+    let target = hold_bundle(request.project) catch { fault => fail WorkflowFailure { fault } }
+    defer HeldBundle.release(move target)
+    let path = workflow_path(request.source) catch { fault => fail WorkflowFailure { fault } }
+    if path == target.root || path.starts_with("${target.root}/") || target.root.starts_with("${path}/") {
+        fail WorkflowFailure { fault: .Append { detail: "choose two separate project bundles" } }
+    }
+    let source = hold_bundle(path) catch { fault => fail WorkflowFailure { fault } }
+    defer HeldBundle.release(move source)
+    if target.id == source.id { fail WorkflowFailure { fault: .Append { detail: "choose two different projects" } } }
+    append_held_inputs(target, source, request, proceed)?
+}
 
 // ---- Recent projects -------------------------------------------------------
 

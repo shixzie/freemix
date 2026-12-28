@@ -19,6 +19,7 @@ pub struct Tapped {
     pub on_beat: bool
 }
 
+@derive(Eq)
 pub struct TapTempo {
     /// The taps that count, with the beat each one stands on.
     priv hits: Vec<Hit> = []

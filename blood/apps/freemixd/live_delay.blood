@@ -48,19 +48,37 @@ priv fn live_delay_fits(kind: freemix.model.InputKind) -> bool {
     kind is .Device { .. } | .SystemAudio { .. } | .ScreenCapture { .. } | .NetworkStream { .. } | .Media { .. }
 }
 
+// ISO lanes receive the delayed pictures. Their grant is just as strict
+// as the clip grant, but only when the input has a history.
+priv fn deep_delay_required(launch: LiveDelayLaunch, iso: [IsoPlan]) -> bool {
+    if launch.depth == .Some(10) { return true }
+    for lane in iso {
+        if lane.spec.deep.is_none() { continue }
+        for row in launch.grants { if row.input == lane.source.input.value { return true } }
+    }
+    false
+}
+
 /// Call after `validate_grants`. Checks inputs, sizes and the memory of all
 /// lanes together, and allocates no pictures. `run` is fresh and not 0. In a
 /// `linear` show the history keeps all the bits of its sources, unless that,
 /// which takes twice the memory, does not fit: `shallow` then says so.
-priv fn prepare_live_delays(p: freemix.model.Project, launch: LiveDelayLaunch, run: u64, linear: bool = false) -> LiveDelayDesk fails { MediaError } {
+priv fn prepare_live_delays(p: freemix.model.Project, launch: LiveDelayLaunch, run: u64, linear: bool, iso: [IsoPlan]) -> LiveDelayDesk fails { MediaError } {
     if launch.grants.is_empty() { return LiveDelayDesk {} }
     if run == 0 { fail MediaError { message: "cannot establish a live delay run identity" } }
     let limit = (launch.mib ?? LIVE_DELAY_MIB) * 1_048_576
     let desk = LiveDelayDesk { limit_bytes: limit, run, clips: launch.clips.is_some(), shallow: linear }
-    if linear && (try live_delay_rows(p, launch, limit, true)) is .Ok(rows) {
-        desk.rows = move rows
-        desk.shallow = false
-    } else { desk.rows = live_delay_rows(p, launch, limit, false)? }
+    if linear {
+        match (try live_delay_rows(p, launch, limit, true)) {
+            .Ok(rows) => {
+                desk.rows = move rows
+                desk.shallow = false
+                return move desk
+            }
+            .Err(e) => if deep_delay_required(launch, iso) { fail e }
+        }
+    } else if deep_delay_required(launch, iso) { fail MediaError { message: "10-bit input recordings require --linear-video" } }
+    desk.rows = live_delay_rows(p, launch, limit, false)?
     move desk
 }
 

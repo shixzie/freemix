@@ -1,0 +1,43 @@
+namespace freemix_fx_host
+
+// Resolve the header's names against descriptors already checked by the
+// parent and pinned before confinement. No shader path is opened here.
+priv fn imported_image(gl: Gl, entry: freemix.effects.IsfImport, files: [Pinned], mut left: u64) -> u32
+    needs { FxSys, std.sys.Fs } fails { Stuck } {
+    for file in files {
+        if (std.path.file_name(file.path) ?? "") != entry.leaf { continue }
+        let bytes = std.sys.Fs.read_regular_bounded(file.handle, freemix.effects.MAX_ISF_IMAGE_BYTES) catch {
+            _ => fail Stuck { what: "ISF line ${entry.line}: cannot read the approved image" }
+        }
+        if !pinned_ok(file) { fail Stuck { what: "the approved image changed" } }
+        let made = image.decode(bytes.view_of(), image.Caps { max_pixels: left }) catch {
+            _ => fail Stuck { what: "ISF line ${entry.line}: invalid or oversized image" }
+        }
+        let (w, h) = (made.w.to_u64(), made.h.to_u64())
+        if w == 0 || h == 0 || w > freemix.effects.MAX_SIDE || h > freemix.effects.MAX_SIDE || w * h > left || made.pixels.len() != w * h * 4 {
+            fail Stuck { what: "ISF line ${entry.line}: unsupported image size" }
+        }
+        left -= w * h
+        let texture = gl.fresh(gl.gen_textures)?
+        let sheet = Sheet { texture, width: w, height: h }
+        gl.allocate(sheet)
+        let data = memory(made.pixels.len())?
+        defer FxSys.fx_free(data)
+        let row = w * 4
+        for y in 0..h { let _ = FxSys.fx_put(data + (h - y - 1) * row, made.pixels[y * row..(y + 1) * row], row) }
+        gl.upload(sheet, data)
+        return texture
+    }
+    fail Stuck { what: "ISF line ${entry.line}: image ${entry.name} requires approval" }
+}
+
+priv fn shader_images(gl: Gl, mut sh: Shader, mut s: Scratch, files: [Pinned]) needs { FxSys, std.sys.Fs } fails { Stuck } {
+    let left = freemix.effects.MAX_ISF_IMAGE_PIXELS
+    for entry in sh.plan.imports {
+        let unit = sh.images + sh.plan.passes.len() - 1 + sh.imported.len()
+        if unit >= 16 { fail Stuck { what: "too many ISF samplers" } }
+        let loc = FxSys.gl_location(sh.c.location, sh.program, s.text(entry.name)?)
+        FxSys.gl_int(sh.c.integer, loc, unit.to_i32())
+        sh.imported.push(imported_image(gl, entry, files, mut left)?)
+    }
+}

@@ -1,0 +1,35 @@
+namespace freemix_studio_main
+
+// Send the state shown by the button at the last paint. A stale "Lock"
+// press must never become "Unlock" because another desk just acted.
+priv fn plan_padlock(view: freemix.studio_admin.OutputView, input: u64, tag: i64, painted: Option<u64>)
+    -> Result<freemix.studio_admin.OutputAction, str> {
+    if !view.online { return .Err("Waiting for the daemon.") }
+    if !view.can_set_locks { return .Err(view.edit_refusal.clone() ?? freemix.ui.ControlPermission.message(.EditProject)) }
+    if view.busy || view.settling { return .Err("Waiting for the last command.") }
+    if painted != .Some(view.revision) { return .Err("The inputs just changed. Check them and try again.") }
+    if tag == IN_LOCK_PROJECT {
+        return .Ok(.SetEditLock { scope: .Project, locked: !view.project_locked, revision: view.revision })
+    }
+    if tag != IN_LOCK_INPUT || input == 0 || catalogue_row(view, input).is_none() {
+        return .Err("Choose an input. If it was removed, reload.")
+    }
+    .Ok(.SetEditLock { scope: .Input(input_wire(input)), locked: !view.locked_inputs.contains(input), revision: view.revision })
+}
+
+priv fn paint_padlocks(mut p: InputPage, view: freemix.studio_admin.OutputView, current: bool) needs { OutputKit, StudioWords } {
+    p.lock_revision = if current { .Some(view.revision) } else { .None }
+    let input = if view.locked_inputs.contains(p.loaded) { "Unlock input" } else { "Lock input" }
+    let project = if view.project_locked { "Unlock project" } else { "Lock project" }
+    OutputKit.title(p.lock_input, words(guide_label(input, p.lang)))
+    OutputKit.title(p.lock_project, words(guide_label(project, p.lang)))
+    OutputKit.enable(p.lock_input, plan_padlock(view, p.loaded, IN_LOCK_INPUT, p.lock_revision).is_ok())
+    OutputKit.enable(p.lock_project, plan_padlock(view, p.loaded, IN_LOCK_PROJECT, p.lock_revision).is_ok())
+}
+
+priv fn press_padlock(mut p: InputPage, view: freemix.studio_admin.OutputView, tag: i64) -> Option<freemix.studio_admin.OutputAction> {
+    match plan_padlock(view, p.loaded, tag, p.lock_revision.take()) {
+        .Ok(action) => .Some(move action),
+        .Err(why) => { explain(mut p, why); .None },
+    }
+}

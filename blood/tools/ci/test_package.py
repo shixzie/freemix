@@ -22,6 +22,8 @@ class Inventory(unittest.TestCase):
         self.assertFalse(any(name.endswith("-probe") for name in linux + mac))
         self.assertNotIn("freemix-av-worker", linux)
         self.assertIn("freemix-av-worker", mac)
+        self.assertIn("freemix-adapter-syphon", mac)
+        self.assertNotIn("freemix-adapter-syphon", linux)
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             package.rights()

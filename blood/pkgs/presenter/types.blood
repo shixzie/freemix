@@ -50,6 +50,25 @@ pub struct PresenterStatus {
 @derive(Eq, Show)
 pub struct DisplaySlots {
     pub entries: [Option<freemix.io.DisplayOutputConfig>; 2] = [.None, .None]
+    pub projections: [Option<freemix.types.DisplayProjection>; 2] = [.None, .None]
+    pub guides: [bool; 2] = [false, false]
+}
+
+priv fn check_slots(slots: DisplaySlots) needs { ProjectionQueue } fails { PresenterError } {
+    let all: Vec<freemix.io.DisplayOutputConfig> = []
+    for i in 0..2 {
+        if slots.guides[i] || slots.projections[i].is_some() {
+            let .Some(config) = slots.entries[i] else { fail PresenterError.InvalidOutputs }
+            if !(config.display is .Id { .. }) { fail PresenterError.InvalidOutputs }
+            if slots.guides[i] && (config.source is .Multiview { .. } | .Confidence { .. }) { fail PresenterError.InvalidOutputs }
+        }
+        if slots.projections[i] is .Some(map) {
+            if !ProjectionQueue.enabled() { fail PresenterError.Unsupported }
+            if !map.is_valid() { fail PresenterError.InvalidOutputs }
+        }
+        if slots.entries[i] is .Some(item) { all.push(item.clone()) }
+    }
+    if !all.is_empty() { let _ = check_outputs(all)? }
 }
 
 /// One attached window that wants pictures. Sizes are backing pixels of the display.
@@ -59,6 +78,7 @@ pub struct Route {
     pub source: freemix.io.DisplayOutputSource
     pub width: u64
     pub height: u64
+    pub show_guides: bool = false
 }
 
 @derive(Eq, Show)

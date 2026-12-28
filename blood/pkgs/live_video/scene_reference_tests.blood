@@ -1,0 +1,105 @@
+namespace freemix.live_video
+
+priv fn check_portrait(show: freemix.engine.ShowState, project: freemix.model.Project, top: u64, bottom: u64)
+    needs { std.test.Asserts } fails { VideoError } {
+    for n in [1u64, 2] {
+        let w = 8u64 / n
+        let h = 16u64 / n
+        let pic = render(mut Cache.new(), show, project, [], fl_scene1(), w, h)?
+        let light = render_float(mut Cache.new(), show, project, [], fl_scene1(), w, h, FloatOptions {})?
+        assert fl_near(pic, light, 1)
+        for y in 0..h {
+            let want: u8 = if y * n >= top && y * n < bottom { 200 } else { 0 }
+            for x in 0..w { assert pic.data[(y * w + x) * 4] == want }
+        }
+    }
+}
+
+test "responsive scenes: absolute placement, centered Fit and clipped Fill in portrait Program and monitor sizes" {
+    let (show, project) = rig([box(0, 0, 16, 8)].to_vec())
+    project.settings.video.dims = dims(8, 16)
+    let layer = show.scenes[0].layers[0].clone()
+    check_portrait(show, project, 0, 8)?
+    show.scenes[0].reference = .Some(freemix.types.SceneReference { width: 16, height: 8, fit: .Fit })
+    check_portrait(show, project, 6, 10)?
+    show.scenes[0].reference = .Some(freemix.types.SceneReference { width: 16, height: 8, fit: .Fill })
+    check_portrait(show, project, 0, 16)?
+    assert show.scenes[0].layers[0] == layer
+}
+
+test "responsive scenes: shared edges stay joined at 1080 by 1920 and a negative origin clips on Fill" {
+    let r = freemix.types.SceneReference { width: 1920, height: 1080, fit: .Fit }
+    let canvas = dims(1080, 1920)
+    let a = box(0, 0, 927, 1080)
+    let b = box(927, 0, 993, 1080)
+    assert place_on_canvas(mut a.geometry, r, canvas)? && place_on_canvas(mut b.geometry, r, canvas)?
+    assert a.geometry.translation_x == 0 && a.geometry.translation_y == 656 && a.geometry.height == 607
+    assert a.geometry.width == b.geometry.translation_x.to_u32() && a.geometry.width + b.geometry.width == 1080
+    let fill = box(0, 0, 1920, 1080)
+    r.fit = .Fill
+    assert place_on_canvas(mut fill.geometry, r, canvas)?
+    assert fill.geometry == box(-1167, 0, 3414, 1920).geometry
+    let far = box(-1_000_000, 0, 32, 32)
+    assert !place_on_canvas(mut far.geometry, r, canvas)?
+}
+
+test "responsive scenes: the quarter turn, keys and modulation land together without resizing the source crop" {
+    let layer = box(8, 4, 12, 20)
+    layer.geometry.rotation = .Deg90
+    layer.crop = .Some(freemix.model.CropRect { x: 2, y: 6, width: 20, height: 16 })
+    let (show, project) = rig([layer.clone()].to_vec())
+    project.settings.video.dims = dims(32, 64)
+    let c = canvas_now(show, project, 32, 64)?
+    show.scenes[0].reference = .Some(freemix.types.SceneReference { width: 64, height: 32, fit: .Fit })
+    show.scenes[0].animation.tracks.push(track("x", [(0, 4), (10, 12)]))
+    let target = freemix.model.SceneLayerRef { scene: show.scenes[0].id, layer: layer.id }
+    let frame = OpacityFrame { tick: show.current_frame, deltas: [LayerDelta { target, values: LayerOffsets { x: 125_000 } }] }
+    let .Some((got, area)) = frame_layer(frame, c, show, show.scenes[0], layer, .Some(freemix.animation.ClipPosition.frame(10)))?
+        else { assert false; return }
+    // (key 12 + one eighth of 64) / 2. A quarter turn exchanges the footprint axes.
+    assert got.geometry.translation_x == 10 && got.geometry.translation_y == 26 && got.geometry.rotation == .Deg90
+    assert got.geometry.width == 6 && got.geometry.height == 10
+    assert got.crop == layer.crop && area.design == project.settings.video.dims
+}
+
+test "responsive scenes: extreme Fill and an opposite output aspect cannot overflow a tilted footprint" {
+    let layer = box(0, 0, 8192, 1)
+    layer.geometry.tilt_millidegrees = 19_000
+    let (show, project) = rig([layer.clone()].to_vec())
+    project.settings.video.dims = dims(1, 8192)
+    show.scenes[0].reference = .Some(freemix.types.SceneReference { width: 1, height: 1, fit: .Fill })
+    let tall = canvas_now(show, project, 1, 8192)?
+    assert frame_layer(OpacityFrame {}, tall, show, show.scenes[0], layer, .None)?.is_some()
+    let wide = canvas_now(show, project, 8192, 1)?
+    assert (try frame_layer(OpacityFrame {}, wide, show, show.scenes[0], layer, .None)) is .Err(.InvalidLayer(_))
+}
+
+test "responsive scenes: switching an inner reference invalidates the held parent on that frame" {
+    let child = box(0, 0, 8, 4)
+    let (show, project) = rig([freemix.model.Layer { source: .Scene { id: SR_CHILD }, ..child.clone() }].to_vec())
+    project.settings.video.dims = dims(8, 4)
+    show.scenes.push(freemix.model.Scene { id: SR_CHILD, layers: [child] })
+    show.scene_flatten = [freemix.model.SceneFlattenEntry { scene: SR_SCENE, mode: .Precompose }]
+    let cache = Cache.new()
+    let fit = freemix.types.SceneReference { width: 4, height: 8, fit: .Fit }
+    let states: Vec<Option<freemix.types.SceneReference>> = [.None, .Some(fit), .Some(freemix.types.SceneReference { fit: .Fill, ..fit }), .None]
+    for reference in states {
+        show.scenes[1].reference = reference
+        // The 4 by 8 design lands at (3,0) on Fit and at (0,-6) on Fill.
+        let start: u64 = if reference == .Some(fit) { 3 } else { 0 }
+        let end: u64 = if start == 3 { 7 } else { 8 }
+        let rows: u64 = if reference.is_some() { 2 } else { 4 }
+        let before = cache.scenes.reused
+        for n in 0..3 {
+            show.current_frame += 1
+            let frame = render(mut cache, show, project, [], .Scene(SR_SCENE), 8, 4)?
+            assert cache.scenes.reused == before + (if n == 2 { 1 } else { 0 })
+            for y in 0..4 {
+                for x in 0..8 {
+                    let want: u8 = if y < rows && x >= start && x < end { 200 } else { 0 }
+                    assert frame.data[(y * 8 + x) * 4] == want
+                }
+            }
+        }
+    }
+}

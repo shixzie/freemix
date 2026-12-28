@@ -74,6 +74,7 @@ priv fn page_action(order: freemix.protocol.BrowserOrder) -> BrowserAction {
         .Text { text } => .Gesture([.Focus(true), .Text(text.clone())]),
         .Zoom { percent } => .Zoom(percent),
         .Mute { muted } => .Mute(muted),
+        .Controls { device, enabled } => .Controls { device, enabled },
         .Display { way } => .Display(match way { .Auto => .Auto, .Own => .Own, .Capture => .Capture }),
         .Action { action } => match action {
             .Home => .Home,
@@ -128,6 +129,8 @@ priv fn page_rows(desk: BrowserDesk, show: freemix.engine.ShowState) -> Vec<free
             }
             row.load_failed = s.load_failed
             row.interactive = v.interactive
+            row.keyboard_disabled = v.keyboard_disabled
+            row.mouse_disabled = v.mouse_disabled
             row.audio = v.audio
             row.muted = v.muted
             row.zoom = v.zoom

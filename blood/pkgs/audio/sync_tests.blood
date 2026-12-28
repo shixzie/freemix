@@ -28,3 +28,58 @@ test "source sync tracks a discontinuity at the end of the source clock without 
     assert s.push_block([1.0f32]).pushed_frames == 1
     assert s.push_stamped([0.0f32], 3).spliced && s.fill_frames() == 1
 }
+
+test "source sync loses its correction on hard clock jumps and never learns drift while priming" {
+    let s = SourceSyncState.new(sync_cfg(), 3)?
+    let out = Vec.filled(8, 0.0f32)
+    for _ in 0..20 { assert s.pull_block(mut out).correction_ppm == 0 }
+    let _ = s.push_stamped(Vec.filled(128, 0.5f32), 100)
+    assert s.pull_block(mut out).correction_ppm == 100
+    for index in [5_000u64, 0] {
+        let jump = s.push_stamped(Vec.filled(64, 0.5f32), index)
+        assert jump.spliced && s.correction_ppm() == 0 && !s.is_primed()
+        assert s.pull_block(mut out).correction_ppm == 0
+        assert s.pull_block(mut out).correction_ppm < 0
+    }
+    assert s.telemetry().resyncs == 2
+    let long = Vec.filled(80, 0.0f32)
+    assert s.pull_block(mut long).underrun && s.correction_ppm() == 0
+}
+
+test "source sync trims before writing a burst larger than the ring and preserves its last timestamp" {
+    let cfg = sync_cfg()
+    let s = SourceSyncState.new(cfg, 6)?
+    let _ = s.push_stamped(Vec.filled(128, 1.0f32), 24)
+    let out = Vec.filled(16, 0.0f32)
+    assert s.pull_block(mut out).correction_ppm == cfg.drift_slew_ppm
+    let burst = Vec.filled(800, -1.0f32)
+    for i in 0..64 { burst[736 + i] = i.to_f32() / 64.0 }
+    let report = s.push_stamped(burst, 152)
+    assert report.pushed_frames == 64 && report.fill_frames == 64
+    assert report.trimmed_frames == 848 && report.concealed_frames == 0 && !report.spliced
+    assert s.correction_ppm() == 0 && !s.is_primed()
+    let fresh = s.pull_block(mut out)
+    assert fresh.correction_ppm == 0 && fresh.fade_frames_applied == 8
+    for i in 8..16 { assert out[i] == i.to_f32() / 64.0 }
+    let next = s.push_stamped([0.0f32], 952)
+    assert !next.spliced && next.fill_frames == 49 && next.concealed_frames == 0
+    assert s.telemetry().overruns == 1 && s.telemetry().resyncs == 0
+}
+
+test "source sync keeps the newest silence and audio on overrun and ignores a wholly repeated short block" {
+    let cfg = sync_cfg()
+    cfg.declick_frames = 0
+    cfg.max_fill_frames = 64
+    cfg.max_gap_fill_frames = 1024
+    let s = SourceSyncState.new(cfg, 8)?
+    let _ = s.push_stamped(Vec.filled(60, 0.5f32), 0)
+    let dup = s.push_stamped([1.0f32, 1.0], 55)
+    assert !dup.spliced && dup.pushed_frames == 0 && dup.trimmed_frames == 2 && dup.fill_frames == 60
+    let next = s.push_stamped([0.25f32, 0.75], 900)
+    assert !next.spliced && next.concealed_frames == 62 && next.trimmed_frames == 838
+    assert next.pushed_frames == 2 && next.fill_frames == 64
+    let out = Vec.filled(63, 1.0f32)
+    assert s.pull_block(mut out).rendered_frames == 63
+    for i in 0..62 { assert out[i] == 0.0 }
+    assert out[62] == 0.25 && s.fill_frames() == 1
+}

@@ -1,0 +1,45 @@
+namespace freemix.effects
+
+pub const MAX_ISF_IMAGES: u64 = 8
+pub const MAX_ISF_IMAGE_BYTES: u64 = 16 * 1024 * 1024
+pub const MAX_ISF_IMAGE_PIXELS: u64 = 16 * 1024 * 1024
+
+@derive(Eq, Show, std.Json)
+pub struct IsfImport { pub name: str, pub leaf: str, pub line: u64 }
+
+/// Resources are explicitly picked alongside the shader. Nested paths,
+/// URLs and traversal would give the shader control of more than a leaf.
+pub fn image_leaf(name: str) -> bool {
+    if name.len() > 255 || name.contains("/") || name.contains("\\") || name.contains("\0") { return false }
+    name.ends_with(".png") || name.ends_with(".jpg") || name.ends_with(".jpeg")
+}
+
+priv fn isf_imports(j: IsfIndex, root: u64, mut names: Map<str, bool>) -> Vec<IsfImport> fails { IsfIssue } {
+    let imports: Vec<IsfImport> = []
+    let .Some(list) = isf_member(j, root, "IMPORTED") else { return imports }
+    let rows = j.nodes[list]
+    if rows.raw != "{}" { fail issue(rows.line, "IMPORTED must be an object") }
+    if rows.children.len() > MAX_ISF_IMAGES { fail issue(rows.line, "too many imported images", .Limit) }
+    for id in rows.children {
+        let node = j.nodes[id]
+        check_isf_name(node.key, node.line, mut names)?
+        isf_fields(j, id, ["PATH"])?
+        let field = isf_required(j, id, "PATH")?
+        let path = isf_text(j, field, 257)?
+        let leaf = if path.starts_with("./") { path[2..].clone() } else { path.clone() }
+        if !image_leaf(leaf) { fail issue(j.nodes[field].line, "expected a local PNG or JPEG filename", .Unsupported) }
+        imports.push(IsfImport { name: node.key.clone(), line: node.line, leaf })
+    }
+    imports
+}
+
+test "ISF imports: image names share the shader namespace and paths stay in the approved folder" {
+    let src = "/*{\"ISFVSN\":\"2\",\"IMPORTED\":{\"sky\":{\"PATH\":\"./blue.png\"}}}*/\nvoid main(){}"
+    let plan = parse_isf(src, 64, 32)?
+    assert plan.imports.len() == 1 && plan.imports[0].name == "sky" && plan.imports[0].leaf == "blue.png"
+    for bad in ["/blue.png", "../blue.png", "art/blue.png", "./../blue.png", "http://test/blue.jpg", "file.so"] {
+        assert (try parse_isf(std.text.replace(src, "./blue.png", bad), 64, 32)) is .Err(IsfIssue { problem: .Unsupported, .. })
+    }
+    let conflict = std.text.replace(src, "\"IMPORTED\"", "\"INPUTS\":[{\"NAME\":\"sky\",\"TYPE\":\"image\"}],\"IMPORTED\"")
+    assert (try parse_isf(conflict, 64, 32)) is .Err(IsfIssue { problem: .Invalid, .. })
+}

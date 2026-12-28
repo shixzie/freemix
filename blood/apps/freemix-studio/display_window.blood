@@ -8,9 +8,12 @@ priv struct DisplayEditor {
     slot: Ref
     screen: Picker<freemix.protocol.DisplaySelector>
     source: Picker<freemix.protocol.DisplayOutputSource>
+    guides: Picker<bool>
     mode: Picker<freemix.protocol.ModeRequest>
     scaling: Picker<freemix.types.OutputScaling>
     hdr: Picker<freemix.protocol.HdrRequest>
+    projection: Picker<DisplayPicture>
+    connected_mode: Option<freemix.protocol.DisplayMode> = .None
     detail: TextLine
     edit: EditButtons
     slot_loaded: Option<freemix.protocol.DisplayOutputSlot> = .None
@@ -31,7 +34,10 @@ priv fn build_display_editor(root: Ref, picks: Ref, mut faces: Vec<Face>) -> Dis
         "Follow the display by ID, then unique name. / Seguir la pantalla por ID y después por nombre único.", 146.0, 407.0, 517.0)
     face_at(root, mut faces, 20.0, 444.0, 112.0, "Source")
     let source = picker<freemix.protocol.DisplayOutputSource>(root, "Fullscreen source",
-        "Choose the signal to send to this display. / Elegir la señal que se enviará a esta pantalla.", 146.0, 440.0, 517.0)
+        "Choose the signal to send to this display. / Elegir la señal que se enviará a esta pantalla.", 146.0, 440.0, 330.0)
+    let guides = picker<bool>(root, "Display guides",
+        "Draw project guides on this screen only. / Mostrar las guías del proyecto solo en esta pantalla.", 479.0, 440.0, 184.0)
+    fill_picker(mut guides, [(false, "Guides off"), (true, "Project guides")].to_vec())
     face_at(root, mut faces, 20.0, 477.0, 123.0, "Mode")
     let mode = picker<freemix.protocol.ModeRequest>(root, "Display mode",
         "An unavailable exact mode falls back to current. / Si el modo no está disponible, se usa el actual.",
@@ -43,10 +49,13 @@ priv fn build_display_editor(root: Ref, picks: Ref, mut faces: Vec<Face>) -> Dis
         "Auto reports the available capability. Presentation is SDR. / Auto informa de la capacidad. La salida es SDR.",
         528.0, 473.0, 135.0)
     fill_picker(mut hdr, [(freemix.protocol.HdrRequest.Off, "HDR off"), (.Auto, "HDR auto")].to_vec())
-    let detail = text_line(root, 20.0, 510.0, 640.0)
+    let detail = text_line(root, 20.0, 510.0, 392.0)
+    let projection = picker<DisplayPicture>(root, "Projection",
+        "Map or align this display by ID only. / Mapear o alinear solo esta pantalla por ID.", 417.0, 506.0, 246.0)
+    fill_picker(mut projection, [(DisplayPicture.Direct, "Direct picture"), (.Mapped, "Mapped picture"), (.Grid, "Alignment grid")].to_vec())
     let edit = edit_buttons(root, picks, "Display", SAVE_SCREEN, 539.0)
     face_at(root, mut faces, 20.0, 584.0, 640.0, "Saved assignments need a presenter grant. Launch overrides last until the daemon restarts.")
-    DisplayEditor { presenter, signals, slot, screen, source, mode, scaling, hdr, detail, edit }
+    DisplayEditor { presenter, signals, slot, screen, source, guides, mode, scaling, hdr, projection, detail, edit }
 }
 
 priv fn forget_screens(mut panel: RoutePanel) needs { OutputKit, StudioWords } { clear_private(mut panel.screens) }
@@ -56,6 +65,9 @@ priv fn clear_private(mut e: DisplayEditor) needs { OutputKit, StudioWords } {
     e.saved = .None
     e.slot_loaded = .None
     e.for_screen = .None
+    e.connected_mode = .None
+    pick_value(e.projection, DisplayPicture.Direct)
+    pick_value(e.guides, false)
     e.edit.reload_next = true
     e.edit.armed_until = 0
     e.edit.sent_at = .None
@@ -72,12 +84,16 @@ priv fn screen_slot(e: DisplayEditor) -> freemix.protocol.DisplayOutputSlot need
 }
 
 priv fn draft_display(e: DisplayEditor) -> Option<freemix.protocol.DisplayOutputConfig> needs { OutputKit } {
+    if e.slot_loaded != .Some(screen_slot(e)) { return .None }
     let .Some(display) = selected(e.screen) else { return .None }
+    if e.for_screen != .Some(display.clone()) { return .None }
     let .Some(source) = selected(e.source) else { return .None }
     let .Some(mode) = selected(e.mode) else { return .None }
     let .Some(scaling) = selected(e.scaling) else { return .None }
     let .Some(hdr) = selected(e.hdr) else { return .None }
-    .Some(freemix.protocol.DisplayOutputConfig { display, source, mode, scaling, hdr })
+    let choice = selected(e.projection)?
+    let config = freemix.protocol.DisplayOutputConfig { display, source, mode, scaling, hdr }
+    projected_draft(move config, choice, e.saved, e.connected_mode, selected(e.guides) == .Some(true))
 }
 
 priv fn screen_sources(view: freemix.studio_admin.OutputView) -> Vec<(freemix.protocol.DisplayOutputSource, str)> {
@@ -98,7 +114,9 @@ priv fn screen_choices(inventory: freemix.protocol.DisplayInventory, keep: Optio
     let items: Vec<(freemix.protocol.DisplaySelector, str)> = []
     for i in 0..inventory.displays.len() {
         let row = inventory.displays[i]
-        let selector = freemix.protocol.DisplaySelector.IdOrName { id: row.id.clone(), name: row.name.clone() }
+        let selector: freemix.protocol.DisplaySelector = if keep is .Some(.Id(id)) && id == row.id {
+            .Id(row.id.clone())
+        } else { .IdOrName { id: row.id.clone(), name: row.name.clone() } }
         items.push((selector, "${i + 1} · ${row.name}  (${freemix.routing.mode_text(row.current_mode)})  [${row.id}]"))
     }
     // Retain the operator's exact choice (including saved index/name-only
@@ -136,8 +154,10 @@ priv fn screen_modes(mut e: DisplayEditor, inventory: freemix.protocol.DisplayIn
         else if screen == e.for_screen { selected(e.mode) } else { .None }
     let modes: Vec<(freemix.protocol.ModeRequest, str)> = [(.Current, "Current mode")]
     let label = "No connected display selected"
+    e.connected_mode = .None
     if screen is .Some(key) && screen_row(inventory, key) is .Some(i) {
         let row = inventory.displays[i]
+        if projection_id(key) == .Some(row.id.clone()) { e.connected_mode = .Some(row.current_mode) }
         label = "${row.name}    ·    ${freemix.routing.mode_text(row.current_mode)}    ·    origin ${row.x},${row.y}    ·    ${row.hdr_capability.token()}"
         for mode in row.modes {
             if !(modes.any { pair => pair.0 == .Exact(mode) }) {
@@ -150,6 +170,12 @@ priv fn screen_modes(mut e: DisplayEditor, inventory: freemix.protocol.DisplayIn
     }
     fill_picker(mut e.mode, modes)
     if keep is .Some(value) { pick_value(e.mode, value) } else { pick_value(e.mode, freemix.protocol.ModeRequest.Current) }
+    if saved.is_some() || screen != e.for_screen {
+        pick_value(e.projection, display_picture(e.saved, screen))
+        pick_value(e.guides, display_guides(e.saved, screen) == .Some(true))
+    }
+    if !display_picture_source(e) { pick_value(e.guides, false) }
+    label = projection_detail(e.saved, screen, label, e.edit.lang)
     if e.detail.text != label { OutputKit.tip(e.detail.view, words(label)) }
     put(mut e.detail, label)
     e.for_screen = move screen
@@ -274,9 +300,22 @@ priv fn paint_physical(mut e: DisplayEditor, view: freemix.studio_admin.OutputVi
         if !live || inventory.is_none() { show_public_route(mut e, view, slot) }
     }
     put(mut e.presenter, state)
+    display_actions(mut e, view, now, live, enabled, issue, tip)
+}
+
+priv fn display_actions(mut e: DisplayEditor, view: freemix.studio_admin.OutputView, now: u64,
+    live: bool, enabled: bool, issue: str, tip: str) needs { OutputKit, StudioWords } {
     let editable = enabled && view.edit_refusal.is_none() && !view.busy
     for item in [e.screen.view, e.source.view, e.mode.view, e.scaling.view, e.hdr.view] { OutputKit.enable(item, editable) }
-    let changed = draft_display(e) != e.saved
-    paint_edit(mut e.edit, view, now, enabled && e.saved.is_some(), enabled && changed, issue, tip)
+    OutputKit.enable(e.projection.view, editable && can_choose_projection(e))
+    OutputKit.enable(e.guides.view, editable && can_choose_display_guides(e))
+    let draft = draft_display(e)
+    let problem = if draft.is_none() && (selected(e.projection) != .Some(.Direct) || selected(e.guides) == .Some(true)) {
+        "Choose a connected display and valid size"
+    } else { issue.clone() }
+    let hint = if e.saved is .Some(old) && old.projection.is_some() && draft is .Some(next) && next.projection.is_none() {
+        "Saving removes the mapping"
+    } else { tip.clone() }
+    paint_edit(mut e.edit, view, now, enabled && e.saved.is_some(), enabled && draft != e.saved, problem, hint)
     if !enabled { put(mut e.edit.hint, if live { "Refreshing display settings" } else { "Read-only" }) }
 }

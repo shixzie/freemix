@@ -6,6 +6,7 @@ namespace freemix_vmix_probe
 
 /// Reads and clocks of the one core that the other layers need.
 priv service Desk {
+    fn revision() -> u64
     fn title(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDeskRequest) -> Option<freemix.protocol.TitleDeskMessage>
     fn mixer(caller: freemix.ingress.CallerContext, request: freemix.protocol.MixerDeskRequest) -> Option<freemix.protocol.MixerDeskMessage>
     fn scene(caller: freemix.ingress.CallerContext, request: freemix.protocol.SceneLayoutRequest) -> Option<freemix.protocol.SceneLayoutMessage>
@@ -31,6 +32,8 @@ priv service Desk {
 priv layer ProbeShow(core: freemix.control.ControlCore): freemix.ingress.Authority, Desk
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = freemix.control.control_mutex_from(core)
+
+    fn revision() -> u64 { state.with { core => core.revision() } }
 
     fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
         fails { freemix.ingress.AuthorityError } { freemix.control.control_handshake(state, caller, req) }
@@ -70,7 +73,7 @@ priv layer ProbeShow(core: freemix.control.ControlCore): freemix.ingress.Authori
     fn clock(request: freemix.protocol.ClockDeskRequest) -> Option<freemix.protocol.ClockDeskResponse> {
         state.with { core =>
             let show = freemix.engine.authority_show_view(core.engine)
-            match freemix.control.clock_desk_response(request, show, core.revision(), show.utc_ms) {
+            match freemix.control.clock_desk_response(request, show, core.revision(), show.utc_ms, core.zones_now(), core.beat_launches()) {
                 .Ok(page) => .Some(move page),
                 .Err(_) => .None,
             }
@@ -132,6 +135,8 @@ priv layer ProbeEditors: freemix.ingress.Editors needs { freemix.ingress.Editors
 
 priv struct GearState {
     orders: Vec<str> = []
+    camera: Option<freemix.protocol.PtzControlRequest> = .None
+    feed: freemix.protocol.FeedDeskMapping = vp_feed_row()
     iso_take: u64 = 0
     iso_on: bool = false
     playing: bool = false
@@ -152,6 +157,10 @@ priv shareable service Gear {
     /// Everything ordered so far, oldest first.
     fn orders() -> Vec<str>
     fn note(order: str)
+    fn move_camera(request: freemix.protocol.PtzControlRequest)
+    fn camera_order() -> Option<freemix.protocol.PtzControlRequest>
+    fn feed() -> freemix.protocol.FeedDeskMapping
+    fn set_feed(row: freemix.protocol.FeedDeskMapping)
     fn iso() -> (u64, bool)
     fn record(on: bool)
     fn replay(operation: freemix.protocol.ReplayOperation)
@@ -252,6 +261,15 @@ priv layer NotedGear: Gear {
     let state: std.sync.Mutex<GearState> = std.sync.Mutex.new(vp_gear())
     fn orders() -> Vec<str> { state.with { s => s.orders.clone() } }
     fn note(order: str) { state.with { mut s => s.orders.push(order.clone()) } }
+    fn move_camera(request: freemix.protocol.PtzControlRequest) {
+        state.with { mut s =>
+            s.orders.push(request.command.token())
+            s.camera = .Some(request.clone())
+        }
+    }
+    fn camera_order() -> Option<freemix.protocol.PtzControlRequest> { state.with { s => s.camera.clone() } }
+    fn feed() -> freemix.protocol.FeedDeskMapping { state.with { s => s.feed.clone() } }
+    fn set_feed(row: freemix.protocol.FeedDeskMapping) { state.with { mut s => s.feed = row.clone() } }
     fn iso() -> (u64, bool) { state.with { s => (s.iso_take, s.iso_on) } }
     fn record(on: bool) {
         state.with { mut s =>
@@ -282,7 +300,7 @@ priv fn vp_done(id: str) -> freemix.protocol.CommandResult {
     freemix.protocol.CommandResult.Accepted { id: id.clone(), revision: 0, scheduled_frame: .None, outputs: [] }
 }
 
-priv layer GearShow: freemix.server.ShowHost needs { Gear } {
+priv layer GearShow: freemix.server.ShowHost needs { Gear, Desk } {
     fn execute(_caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, _now_ms: u64) -> freemix.server.ReplaySubmission {
         match cmd.payload {
             .Replay { operation } => Gear.replay(operation),
@@ -318,13 +336,13 @@ priv layer GearShow: freemix.server.ShowHost needs { Gear } {
         .Answer(vp_done(request.request_id))
     }
     fn ptz_control(_caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzControlRequest, _now_ms: u64) -> freemix.protocol.CommandResult {
-        Gear.note(request.command.token())
+        Gear.move_camera(request)
         vp_done(request.request_id)
     }
     fn ptz_read(_caller: freemix.ingress.CallerContext, request: freemix.protocol.PtzDeskRequest, _now_ms: u64)
         -> Result<freemix.protocol.PtzDeskStatus, freemix.protocol.CommandResult> {
         .Ok(freemix.protocol.PtzDeskStatus {
-            request_id: request.request_id.clone(), server: freemix.control.ControlConfig.default_server(), revision: 0, run: 1, closing: false,
+            request_id: request.request_id.clone(), server: freemix.control.ControlConfig.default_server(), revision: Desk.revision(), run: 1, closing: false,
             cameras: [freemix.protocol.PtzDeskCamera { input: vp_wire(1), generation: 1, epoch: 1, serial: 0, state: .Ready, resting: true,
                 held: false, yours: false, recalling: .None, presets: 8, last: .None,
                 position: .Some(freemix.protocol.PtzDeskPosition { pan: 7, tilt: 8, zoom: .Some(9) }), settled: .Some(true) }],
@@ -332,18 +350,34 @@ priv layer GearShow: freemix.server.ShowHost needs { Gear } {
     }
 }
 
-priv fn vp_feed(ask: freemix.protocol.FeedDeskAsk) -> freemix.protocol.FeedDeskReply needs { Gear } {
-    match ask {
-        .Change { order } => {
-            Gear.note("feed_order")
-            .Taken { mapping: order.mapping.clone(), serial: order.serial + 1 }
-        }
-        _ => .Mappings { start: 0, total: 1, rows: [freemix.protocol.FeedDeskMapping {
-            id: "scores", source: "sheet", input: vp_wire(TITLE), state: .Current,
-            detail: .Some(freemix.protocol.FeedDeskDetail { generation: .Some(1), serial: 0, waiting: false, last: .None, title_revision: .None,
-                mapped_revision: .None, by_key: false, row: .Some(0), problems: [], more_problems: 0 }),
-        }] },
+priv fn vp_feed_row() -> freemix.protocol.FeedDeskMapping {
+    freemix.protocol.FeedDeskMapping {
+        id: "scores", source: "sheet", input: vp_wire(TITLE), state: .Current,
+        detail: .Some(freemix.protocol.FeedDeskDetail { generation: .Some(1), serial: 0, waiting: false, last: .None, title_revision: .Some(7),
+            mapped_revision: .Some(7), by_key: false, row: .Some(0), problems: [], more_problems: 0 }),
     }
+}
+
+priv fn vp_feed(ask: freemix.protocol.FeedDeskAsk) -> freemix.protocol.FeedDeskReply needs { Gear } {
+    let row = Gear.feed()
+    let .Change { order } = ask else { return .Mappings { start: 0, total: 1, rows: [move row] } }
+    if row.bind_order(1, order.change) != .Ok(order.clone()) { return .Refused { fault: .Stale } }
+    let .Some(detail) = row.detail.take() else { return .Refused { fault: .Denied } }
+    match order.change {
+        .Hold => row.state = .Held,
+        .Resume { .. } => row.state = .Current,
+        .Move { to: .Next } => detail.row = .Some((detail.row ?? 0) + 1),
+        .Move { to: .Previous } => detail.row = .Some((detail.row ?? 0).saturating_sub(1)),
+        .Row { row: index } => detail.row = .Some(index),
+        _ => return .Refused { fault: .Unknown },
+    }
+    let serial = detail.serial + 1
+    detail.serial = serial
+    detail.last = .Some(freemix.protocol.FeedDeskOutcome { serial, result: .Done })
+    row.detail = .Some(move detail)
+    Gear.set_feed(row)
+    Gear.note("feed_order")
+    .Taken { mapping: order.mapping.clone(), serial }
 }
 
 /// One guest is in the show and hears Master.
@@ -435,7 +469,9 @@ priv layer ProbeProduction: freemix.server.ProductionHost needs { freemix.server
     }
     fn browser_control(_caller: freemix.ingress.CallerContext, request: freemix.protocol.BrowserControlRequest, _now_ms: u64)
         -> Option<freemix.protocol.CommandResult> {
-        Gear.note("browser_${request.control.order}")
+        let target = request.control
+        if target.run != 1 || target.input != vp_wire(PAGE) || target.generation != 1 || target.page != .Some(1) { return .None }
+        Gear.note("browser_${target.order.token()}")
         .Some(vp_done(request.request_id))
     }
     ..

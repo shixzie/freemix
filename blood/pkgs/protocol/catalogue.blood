@@ -124,6 +124,10 @@ pub fn InputCommand.is_live(cmd: InputCommand) -> bool { cmd is .Freeze { .. } }
 /// and only a native Graphics or Admin session may send it.
 pub fn InputCommand.adds_scene(cmd: InputCommand) -> bool { cmd is .Create { source: .Scene { .. }, .. } }
 
+pub fn InputCommand.needs_revision(cmd: InputCommand) -> bool {
+    cmd.adds_scene() || cmd is .Create { source: .Virtual { camera: .Some(_), .. }, .. }
+}
+
 priv fn catalogue_error(field: str) -> WireError {
     .InvalidField { field: field.clone(), value: "invalid input catalogue" }
 }
@@ -162,7 +166,8 @@ priv fn source_valid(source: WireInputSource) -> bool {
         .Generator { tone_hz: .Some(hz), .. } => hz >= 1 && hz <= 20_000,
         .Generator { .. } | .Replay | .ProgramFeed | .PreviewFeed => true,
         .Scene { scene } => scene.value != 0,
-        .Virtual { input } => input.value != 0,
+        .Virtual { input, camera } => input.value != 0 && (camera.is_none() ||
+            (camera is .Some(.At { pan, tilt, zoom }) && ptz_place_valid(pan, tilt, zoom))),
         .Admitted { admission } => admission != 0,
         .Image { uri } | .Media { uri } => uri.starts_with("asset://") && valid_label(uri, MAX_INPUT_SOURCE_BYTES),
         .Sequence { config } => config.is_valid(),
@@ -196,7 +201,7 @@ pub fn valid_import_path(uri: str) -> bool {
 
 pub fn InputCommand.validate(cmd: InputCommand) fails { WireError } {
     let valid = match cmd {
-        .Create { input, source: .Virtual { input: of }, .. } if input == of => false,
+        .Create { input, source: .Virtual { input: of, .. }, .. } if input == of => false,
         .Create { input, name, source } => input.value != 0 && valid_label(name, 128) && source_valid(source),
         .Rename { input, name } => input.value != 0 && valid_label(name, 128),
         .Duplicate { source, input, name } => source.value != 0 && input.value != 0 && source != input &&

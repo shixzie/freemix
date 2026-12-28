@@ -140,6 +140,7 @@ pub fn finish_script_step(mut core: ControlCore, mut grants: freemix.engine.Scri
     let again = match result {
         .Ok(.Accepted { .. }) => {
             grants.used += step.part.actions.len()
+            if step.part.handled.is_some() { grants.used += 1 }
             core.script_modules.settle(run, step.part.module)
             core.script_log.part(step.part)
             match step.part.next {

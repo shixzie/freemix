@@ -1,0 +1,46 @@
+namespace freemix.types
+
+// Scene animation and modulation use the same names and point numbering.
+pub const GRADE_KEY_COUNT: u64 = 23
+/// The one key that needs something else: a LUT in the grade.
+pub const GRADE_KEY_LUT_MIX: u64 = 22
+
+/// With the points of the curves, which follow the others, 16 to a curve.
+pub const GRADE_KEY_ALL: u64 = 135
+priv const GRADE_KEY_POINTS: u64 = 16
+priv const GRADE_KEY_CURVES: [str; 7] = ["grade_curve_master", "grade_curve_red", "grade_curve_green", "grade_curve_blue",
+    "grade_hue_hue", "grade_hue_saturation", "grade_luma_saturation"]
+
+/// The curve, 0 to 6 in the order of `GRADE_KEY_CURVES`, and the point from 0.
+pub fn grade_key_point(i: u64) -> Option<(u64, u64)> {
+    if i < GRADE_KEY_COUNT || i >= GRADE_KEY_ALL { return .None }
+    .Some(((i - GRADE_KEY_COUNT) / GRADE_KEY_POINTS, (i - GRADE_KEY_COUNT) % GRADE_KEY_POINTS))
+}
+
+priv const GRADE_KEY_NAMES: [str; 23] = [
+    "grade_exposure", "grade_contrast", "grade_saturation", "grade_temperature", "grade_tint",
+    "grade_lift", "grade_lift_red", "grade_lift_green", "grade_lift_blue",
+    "grade_power", "grade_power_red", "grade_power_green", "grade_power_blue",
+    "grade_gain", "grade_gain_red", "grade_gain_green", "grade_gain_blue",
+    "grade_offset", "grade_offset_red", "grade_offset_green", "grade_offset_blue",
+    "grade_wheel_saturation", "grade_lut_mix",
+]
+
+/// The name of key `i` below `GRADE_KEY_ALL`.
+pub fn grade_key_name(i: u64) -> str {
+    if grade_key_point(i) is .Some(at) { return "${GRADE_KEY_CURVES[at.0]}_${at.1 + 1}" }
+    GRADE_KEY_NAMES[i].clone()
+}
+
+pub fn grade_key_index(name: str) -> Option<u64> {
+    if !name.starts_with("grade_") { return .None }
+    for i in 0..GRADE_KEY_COUNT { if GRADE_KEY_NAMES[i] == name { return .Some(i) } }
+    for c in 0..7u64 {
+        if !name.starts_with(GRADE_KEY_CURVES[c]) { continue }
+        for p in 0..GRADE_KEY_POINTS {
+            let i = GRADE_KEY_COUNT + c * GRADE_KEY_POINTS + p
+            if grade_key_name(i) == name { return .Some(i) }
+        }
+    }
+    .None
+}

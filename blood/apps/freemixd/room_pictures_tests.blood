@@ -34,9 +34,9 @@ test "web room: a cell is centred on black, and a picture that does not fit is l
     assert cells.pixels[(90 * 640 + 430) * 4] == 100 && cells.pixels[(90 * 640 + 430) * 4 + 3] == 255
     room_place(mut cells, rmp_frame(400, 180, 200, 255), 320, 0, 320, 180)
     assert cells.pixels[(90 * 640 + 430) * 4] == 0
-    assert room_fit(freemix.types.VideoDimensions { width: 1_920, height: 1_080 }, 320, 180) == (320, 180)
-    assert room_fit(freemix.types.VideoDimensions { width: 1_080, height: 1_920 }, 320, 180) == (101, 180)
-    assert room_fit(freemix.types.VideoDimensions { width: 2_560, height: 1_080 }, 320, 180) == (320, 135)
+    assert freemix.live_video.fit_picture(320, 180, freemix.types.VideoDimensions { width: 1_920, height: 1_080 }) == (320, 180)
+    assert freemix.live_video.fit_picture(320, 180, freemix.types.VideoDimensions { width: 1_080, height: 1_920 }) == (101, 180)
+    assert freemix.live_video.fit_picture(320, 180, freemix.types.VideoDimensions { width: 2_560, height: 1_080 }) == (320, 135)
 }
 
 test "web room: a picture is due five times in a second at most, and one at a time" {

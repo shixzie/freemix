@@ -247,6 +247,10 @@ class Chromium(web_cdp.Browser):
                  "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
                  "--use-fake-device-for-media-stream",
                  "--host-resolver-rules=MAP %s %s, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE 198.51.100.10" % (HOST, studio)]
+        # Headless Chromium otherwise excludes the only ICE interface in
+        # an offline container. Keep the NAT and relay stories untouched.
+        if studio == "127.0.0.1":
+            words.append("--allow-loopback-in-peer-connection")
         # The fake permission window would also answer for the screen, with a test pattern.
         words.append("--auto-select-tab-capture-source-by-title=" + shows if shows else "--use-fake-ui-for-media-stream")
         self.asks = bool(shows)

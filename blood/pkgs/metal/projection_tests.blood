@@ -1,0 +1,18 @@
+namespace freemix.metal
+
+test "GPU projection refuses malformed coordinate tables and unsafe division before allocation" {
+    let size = MetalSize { width: 11, height: 7 }
+    for kind in [freemix.video.Projection.Fly, .FlyRotate, .Cube, .CrossZoom { numerator: 2, denominator: 3 }] {
+        let (header, stride) = kind.layout(11, 7)
+        let bytes = header + stride * 7
+        let coordinates = Vec.zeroed_u8(bytes + 1)
+        assert (try draw_parameters(size, .Project { kind, coordinates })) is .Err(.FrameLayout { .. })
+        assert (try draw_parameters(size, .Project { kind, coordinates: coordinates[0..bytes - 1] })) is .Err(.FrameLayout { .. })
+        assert (try draw_parameters(size, .Project { kind, coordinates: coordinates[0..bytes] })) is .Ok(_)
+    }
+    let map = Vec.zeroed_u8(18 * 8)
+    for d in [0u32, 1, METAL_MAX_MIX_DENOMINATOR + 1] {
+        let op = TwoSource.Project { kind: .CrossZoom { numerator: 2, denominator: d }, coordinates: map }
+        assert (try draw_parameters(size, op)) is .Err(.InvalidBlend { .. })
+    }
+}

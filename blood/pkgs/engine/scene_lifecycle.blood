@@ -292,20 +292,27 @@ priv fn copied_bundle(show: ShowState, at: u64, scene: freemix.types.SceneId, na
 
 priv fn reject_bundle(detail: str) -> freemix.command.Rejection { reject_invalid("scene", "invalid_scene", detail) }
 
+priv fn check_bundle_scene(show: ShowState, scene: freemix.model.Scene) -> Result<(), freemix.command.Rejection> {
+    check_motion_limit(show, scene)?
+    if scene.reference is .Some(r) && !r.is_valid() { return .Err(reject_bundle("the scene's reference is invalid")) }
+    for i in 0..scene.layers.len() {
+        let layer = scene.layers[i]
+        if layer.id.value == 0 { return .Err(reject_bundle("a layer id must be nonzero")) }
+        for j in 0..i {
+            if scene.layers[j].id == layer.id { return .Err(reject_bundle("the scene has layer ${layer.id.value} twice")) }
+        }
+        // The scene is not in the show yet, so naming itself is unknown too.
+        check_layer_references(show, scene.id, layer, "scene", "scene")?
+    }
+    if (try scene.check_animation()).is_err() { return .Err(reject_bundle("the scene's animation is invalid")) }
+    .Ok(())
+}
+
 /// Everything the scene names must exist now. Limits that a loaded project
 /// may exceed are not repeated, or an undo step could be stranded.
 priv fn check_bundle(show: ShowState, bundle: SceneBundle) -> Result<(), freemix.command.Rejection> {
+    check_bundle_scene(show, bundle.scene)?
     let scene = bundle.scene.id
-    for i in 0..bundle.scene.layers.len() {
-        let layer = bundle.scene.layers[i]
-        if layer.id.value == 0 { return .Err(reject_bundle("a layer id must be nonzero")) }
-        for j in 0..i {
-            if bundle.scene.layers[j].id == layer.id { return .Err(reject_bundle("the scene has layer ${layer.id.value} twice")) }
-        }
-        // The scene is not in the show yet, so naming itself is unknown too.
-        check_layer_references(show, scene, layer, "scene", "scene")?
-    }
-    if (try bundle.scene.check_animation()).is_err() { return .Err(reject_bundle("the scene's animation is invalid")) }
     for row in bundle.grades {
         if row.target.scene != scene || bundle.scene.layer_index(row.target.layer).is_none() {
             return .Err(reject_bundle("a grade names a layer the scene does not have"))
@@ -473,7 +480,7 @@ pub fn replay_scene_lifecycle(mut show: ShowState, edit: SceneLifecycleEdit, out
 
 pub fn SceneLifecycleEdit.names_input(edit: SceneLifecycleEdit, input: freemix.types.InputId) -> bool {
     let .Restore { bundle } = edit else { return false }
-    bundle.scene.layers.any { layer => layer_names_input(layer, input) }
+    bundle.scene.layers.any { layer => layer.uses_input(input) }
 }
 
 /// Every scene the edit names, also as the source of a layer.
@@ -502,7 +509,7 @@ priv fn command_scenes(command: EngineCommand) -> Vec<freemix.types.SceneId> {
     let out: Vec<freemix.types.SceneId> = []
     if layer_history_scene(command) is .Some(scene) { out.push(scene) }
     match command {
-        .SetSceneFlatten { scene, .. } => out.push(scene),
+        .SetSceneFlatten { scene, .. } | .SetSceneReference { scene, .. } => out.push(scene),
         .AddSceneLayer { layer, .. } | .UpdateSceneLayer { layer, .. } => note_layer_scene(mut out, layer),
         .EditSceneLayer { edit } => match edit.change {
             .Add { layer, .. } => note_layer_scene(mut out, layer),

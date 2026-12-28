@@ -652,6 +652,30 @@ priv fn live_group(pid: i32) -> i32 needs { std.sys.Fs } {
     0
 }
 
+test "posix live: polling a running peer collects a guard before the last picture is read" {
+    if !(std.os.target() is .Linux) { return }
+    provide { LiveRig, Processes.Posix } {
+        let peer = Processes.start(ProcSpec { program: "cat", stdin: true, stdout: true })?
+        let id = Processes.start(ProcSpec { program: "cat", stdin: true, stdout: true })?
+        let pid = Processes.poll_once(id)?.pid
+        let guard = live_group(pid)
+        assert guard > 1 && guard != pid
+        assert Processes.write(id, .Stdin, std.bytes.of_str("frame"))? == .Moved { bytes: 5 }
+        Processes.close(id, .Stdin)?
+        assert finish(id)? == .Some(.Code { code: 0 })
+        // No more spawns and no release. The other child keeps playing.
+        for _ in 0..200 {
+            assert Processes.poll_once(peer)?.phase == .Running
+            if !std.sys.Fs.exists("/proc/${guard}")? { break }
+            let _ = Processes.wait(peer, false, 5)?
+        }
+        assert live_reaped(guard)?
+        assert live_text(id)? == "frame"
+        Processes.release(id)?
+        Processes.abort(peer)?
+    }
+}
+
 test "posix live: a guard holds only its lifeline and is gone with its child" {
     if !(std.os.target() is .Linux) { return }
     provide { LiveRig } {

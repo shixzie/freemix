@@ -1,0 +1,125 @@
+namespace freemix_studio_main
+
+// Keep the daemon's bounded notification list as the only queue. During a
+// burst, look again at the current alert state when the next send is due.
+priv const ST_NOTICE_GAP_MS: u64 = 3_000
+priv const ST_NOTICE_FRESH_MS: u64 = 5_000
+
+@derive(Copy)
+priv struct NoticeWatch {
+    epoch: u64 = 0
+    uptime: u64 = 0
+    through: u64 = 0
+    next_ms: u64 = 0
+}
+
+@derive(Copy)
+priv struct StationNotices {
+    request: bool = false
+    phase: freemix.devices.NotificationStatus = .Off
+    watch: NoticeWatch = NoticeWatch {}
+}
+
+priv fn station_wanted(m: StationMount, read: StationRead) -> StationRead {
+    if m.data.bundle == .Gathering { return .Full }
+    if !(m.notices.phase is .Ready | .Sending) { return read }
+    if read == .Hidden { .Alerts } else { .Full }
+}
+
+priv fn station_notice_enabled(n: StationNotices) -> bool {
+    n.request || (n.phase is .Asking | .Ready | .Sending)
+}
+
+priv fn station_notice_blocked(m: StationMount) -> freemix.ui.GuideText {
+    if m.offscreen { return freemix.ui.guide_text("Open Studio to enable notifications.", "Abre Studio para activar los avisos.") }
+    // Turning off remains available even during an outage or a pending request.
+    if station_notice_enabled(m.notices) { return freemix.ui.guide_text("", "") }
+    freemix.ui.station_blocked(m.state, m.data)
+}
+
+priv fn station_notice_words(n: StationNotices) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
+    if !station_notice_enabled(n) { return (freemix.ui.guide_text("Enable Mac notifications", "Activar avisos del Mac"), station_words(ST_NOTIFY).1) }
+    if n.request || n.phase == .Asking {
+        return (freemix.ui.guide_text("Cancel Mac notifications", "Cancelar avisos del Mac"),
+            freemix.ui.guide_text("Waiting for permission. Cancel to ignore the answer.", "Esperando permiso. Cancela para ignorar la respuesta."))
+    }
+    (freemix.ui.guide_text("Disable Mac notifications", "Desactivar avisos del Mac"),
+        freemix.ui.guide_text("Stop showing new alerts on this Mac. Station alerts stay on.", "Deja de mostrar alertas nuevas en este Mac. Las alertas de la estación siguen activadas."))
+}
+
+priv fn station_notice_toggle(mut m: StationMount) {
+    if !station_notice_blocked(m).en.is_empty() { return }
+    let enable = !station_notice_enabled(m.notices)
+    m.notices = StationNotices { request: enable, watch: NoticeWatch { next_ms: m.notices.watch.next_ms } }
+    m.state.note = if enable { freemix.ui.guide_text("", "") } else { freemix.ui.guide_text("Mac notifications are off.", "Avisos del Mac desactivados.") }
+}
+
+priv fn station_notice_live(health: freemix.protocol.DaemonHealth, event: freemix.protocol.HealthNotification, transit: u64) -> bool {
+    if event.kind != .Firing || event.at_ms > health.uptime_ms { return false }
+    if (health.uptime_ms - event.at_ms).saturating_add(transit) > ST_NOTICE_FRESH_MS { return false }
+    // An acknowledgement may already have expired while a burst was held.
+    // A reminder or resolution for the same rule consumes the old firing.
+    if (health.notifications.any { later => later.rule == event.rule && later.sequence > event.sequence }) { return false }
+    let .Some(active) = health.alert(event.rule) else { return false }
+    active.since_ms <= event.at_ms && active.severity == event.severity &&
+        active.acknowledged_until_ms.is_none() && health.silence(event.rule).is_none()
+}
+
+/// Baseline on every new grant or connection. Never replay a daemon's history,
+/// repeat a reminder or send a late notice for a prior firing of the same rule.
+priv fn station_notice_next(mut w: NoticeWatch, data: freemix.ui.StationData, received: u64, now_ms: u64)
+    -> Option<freemix.protocol.HealthNotification> {
+    if !data.online || !data.problem.en.is_empty() {
+        w.epoch = 0
+        return .None
+    }
+    let .Some(page) = data.alerts else { w.epoch = 0; return .None }
+    let h = page.health
+    let tip = if h.notifications.is_empty() { 0 } else { h.notifications[h.notifications.len() - 1].sequence }
+    if w.epoch == 0 || w.epoch != data.epoch || h.uptime_ms < w.uptime {
+        w.epoch = data.epoch
+        w.through = tip
+    }
+    w.uptime = h.uptime_ms
+    // A cooldown expiring alone says nothing about a pending alert. Wait for
+    // a fresh observation before presenting it, even if the UI kept ticking.
+    if tip <= w.through || received < w.next_ms || now_ms < w.next_ms { return .None }
+    let best: Option<freemix.protocol.HealthNotification> = .None
+    for event in h.notifications {
+        if event.sequence <= w.through || !station_notice_live(h, event, now_ms.saturating_sub(received)) { continue }
+        if best is .Some(old) && old.severity > event.severity { continue }
+        best = .Some(event)
+    }
+    w.through = tip
+    if best.is_some() { w.next_ms = now_ms.saturating_add(ST_NOTICE_GAP_MS) }
+    best
+}
+
+priv fn station_notice_failure(phase: freemix.devices.NotificationStatus) -> freemix.ui.GuideText {
+    match phase {
+        .Denied => freemix.ui.guide_text("Mac notifications are off. Allow Studio in System Settings, then try again.", "Avisos del Mac desactivados. Permite Studio en Ajustes del Sistema y vuelve a intentarlo."),
+        .Unsupported => freemix.ui.guide_text("Open the FreeMix app on macOS to use notifications.", "Abre la app FreeMix en macOS para recibir avisos."),
+        _ => freemix.ui.guide_text("Mac notifications stopped. Check System Settings before trying again.", "Se detuvieron los avisos del Mac. Revisa Ajustes del Sistema antes de volver a intentarlo."),
+    }
+}
+
+/// UI thread only. All native calls return at once. Names and addresses from
+/// the production never appear in a notification, even on the lock screen.
+priv fn station_notice_turn(mut m: StationMount, lang: freemix.ui.GuideLanguage, now_ms: u64, closing: u64 = 0)
+    needs { freemix.devices.Notifications, StudioWords } {
+    if m.offscreen || closing != 0 || !station_notice_enabled(m.notices) { return }
+    if m.notices.request {
+        m.notices.request = false
+        m.notices.phase = freemix.devices.Notifications.ask()
+    } else if m.notices.phase is .Asking | .Sending {
+        m.notices.phase = freemix.devices.Notifications.poll()
+    }
+    if m.notices.phase == .Ready && freemix.ui.station_blocked(m.state, m.data).en.is_empty() {
+        if station_notice_next(mut m.notices.watch, m.data, m.alert_at, now_ms) is .Some(event) {
+            let grade = StudioWords.say(freemix.ui.station_severity_name(event.severity).pick(lang))
+            let rule = StudioWords.say(freemix.ui.station_rule_name(event.rule).pick(lang))
+            m.notices.phase = freemix.devices.Notifications.post("FreeMix · ${grade}", rule)
+        }
+    }
+    if !station_notice_enabled(m.notices) { m.state.note = station_notice_failure(m.notices.phase) }
+}

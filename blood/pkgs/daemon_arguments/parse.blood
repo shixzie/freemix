@@ -100,6 +100,18 @@ priv fn grant(mut ids: Vec<u64>, name: str, value: str) fails { ArgError } {
     ids.push(id)
 }
 
+priv fn replay_camera_directory(mut config: DaemonConfig, value: str) fails { ArgError } {
+    let invalid = ArgError { message: "--replay-camera-dir expects INPUT=/absolute/directory" }
+    let .Ok(parts) = (try std.text.split_once(value, "=")) else { fail invalid }
+    let input = std.num.parse_u64(parts.before) catch { _ => fail invalid }
+    let dir = parts.after.clone()
+    if input == 0 || !dir.starts_with("/") || dir.ends_with("/") || dir.len() > 599 { fail invalid }
+    if config.replay_camera_dirs.len() >= 8 || (config.replay_camera_dirs.any { row => row.0 == input || row.1 == dir }) {
+        fail ArgError { message: "--replay-camera-dir accepts up to eight distinct inputs and directories" }
+    }
+    config.replay_camera_dirs.push((input, dir))
+}
+
 priv fn parse_output_id(value: str, option: str) -> u64 fails { ArgError } {
     let n = parse_u64_text(value, option, "a positive integer output id")?
     if n == 0 {
@@ -534,12 +546,26 @@ priv fn ServeParser.handle_media(
             else { grant(mut parser.config.stream_targets, name, value)? }
             .Some(next)
         }
+        "--replay-camera-dir" => {
+            let (value, next) = next_value(args, at, inline, name, true)?
+            replay_camera_directory(mut parser.config, value)?
+            .Some(next)
+        }
         "--replay-dir" | "--replay-export-dir" | "--replay-music-dir" => {
             parser.seen_once(name)?
             let (value, next) = next_value(args, at, inline, name, true)?
             if name == "--replay-dir" { parser.config.replay_dir = .Some(value) }
             else if name == "--replay-music-dir" { parser.config.replay_music_dir = .Some(value) }
             else { parser.config.replay_export_dir = .Some(value) }
+            .Some(next)
+        }
+        "--replay-audio-channels" => {
+            parser.seen_once(name)?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            parser.config.replay_audio_channels = .Some(match value {
+                "2" => 2, "4" => 4,
+                _ => fail ArgError { message: "--replay-audio-channels expects 2 or 4" },
+            })
             .Some(next)
         }
         "--replay-max-mib" => {
@@ -865,10 +891,15 @@ pub fn help_text() -> str {
     out.push("  --allow-network-input INPUT    allow one project URL source to connect\n")
     out.push("  --allow-stream TARGET          arm one project streaming destination\n")
     out.push("  --allow-replay INPUT           allow this replay camera (repeat up to 8)\n")
-    out.push("  --replay-dir DIR               dedicated replay store; --native-media required\n")
+    out.push("  --replay-dir DIR               replay state and default media directory, requires --native-media\n")
+    out.push("  --replay-camera-dir INPUT=DIR  existing dedicated absolute folder for one granted camera\n")
+    out.push("  --replay-audio-channels 2|4    stereo patch (default) or embedded channels 1–4 for cameras and decks\n")
+    out.push("                                 set the input and deck channel maps to receive discrete channels\n")
+    out.push("                                 missing channels are silent, movie exports use 1–2\n")
+    out.push("                                Repeat for up to eight inputs. Keep the same paths on restart.\n")
     out.push("  --replay-export-dir DIR        existing separate export directory for /exports/\n")
     out.push("  --replay-music-dir DIR         let reels use the music files in it, as /music/FILE\n")
-    out.push("  --replay-max-mib N             replay media budget in MiB (default 4096)\n")
+    out.push("  --replay-max-mib N             total replay media budget across all folders in MiB (default 4096)\n")
     out.push("  --video-encoder MODE           software|auto|videotoolbox|nvenc|qsv|vaapi|amf\n")
     out.push("  --video-decoder MODE           software|auto|cuda|qsv|vaapi|videotoolbox|d3d11va\n")
     out.push("                                Both require --native-media and default to software.\n")
@@ -886,14 +917,14 @@ pub fn help_text() -> str {
     out.push("  --diagnostic-display-inventory FILE  headless display inventory probe (requires --native-media)\n")
     out.push("  --diagnostic-capture-inventory FILE  deterministic fake capture inventory (requires --native-media)\n")
     out.push("  --camera-helper PATH           trusted AVFoundation helper (absolute path; --native-media and --allow-capture)\n")
-    out.push("  --record-program PATH          record program MP4 (requires --native-media)\n")
+    out.push("  --record-program PATH          record Program to .mp4 or .mkv (requires --native-media)\n")
     out.push("  --record-output ID             project output recorded by slot 1\n")
     out.push("  --record-program-2 PATH        second recorder slot (requires --native-media)\n")
     out.push("  --record-output-2 ID           project output recorded by slot 2\n")
     out.push("  --record-wav                   write a PCM WAV sidecar per segment\n")
     out.push("  --record-segment-seconds N     slot 1 segment rotation (1..=86400)\n")
     out.push("  --record-segment-seconds-2 N   slot 2 segment rotation (1..=86400)\n")
-    out.push("  --record-keyframe-seconds N    keyframe interval of both recorders, 1 or 2 (default: 1); a crash loses at most this and about a second more\n")
+    out.push("  --record-keyframe-seconds N    H.264/HEVC keyframe interval of both recorders, 1 or 2 (default: 1)\n")
     out.push("  --record-bitrate-kbps N        slot 1 libx264 video bitrate (1000..=100000)\n")
     out.push("  --record-bitrate-kbps-2 N      slot 2 libx264 video bitrate (1000..=100000)\n")
     out.push("  --record-audio-bitrate-kbps N  slot 1 AAC audio bitrate (8..=1024)\n")

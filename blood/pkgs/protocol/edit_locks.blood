@@ -1,0 +1,22 @@
+namespace freemix.protocol
+
+/// Missing or malformed input IDs must never address the project lock.
+@derive(Copy, Eq, Show, std.Json)
+pub enum EditLockScope { Project, Input(WireInputId) }
+
+priv fn validate_lock_scope(scope: EditLockScope) fails { WireError } {
+    if scope is .Input(input) && input.value == 0 {
+        fail WireError.InvalidField { field: "input", value: "0" }
+    }
+}
+
+priv fn validate_edit_locks(locks: EditLockStatus) fails { WireError } {
+    if locks.inputs.len() > MAX_LIST_ITEMS {
+        fail WireError.TooManyItems { field: "edit_locks", count: locks.inputs.len(), maximum: MAX_LIST_ITEMS }
+    }
+    for i in 1..locks.inputs.len() {
+        if locks.inputs[i] <= locks.inputs[i - 1] {
+            fail WireError.InvalidField { field: "locked_inputs", value: "order" }
+        }
+    }
+}

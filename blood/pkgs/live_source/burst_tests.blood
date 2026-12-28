@@ -23,6 +23,46 @@ priv fn burst_feed(mut s: Source, n: u64) {
     while s.frames.len() > run_places(s) && !widen(mut s) { drop_tick(mut s) }
 }
 
+test "url transports: complete sound and pictures can play in a reconnect delay, never across it" {
+    provide { Synthetic } {
+        let s = burst_source(true)
+        let generation = s.generation
+        let dead: Vec<u64> = []
+        burst_feed(mut s, 7)
+        burst_feed(mut s, 8)
+        s.partial = [99, 100]
+        s.filled = 2
+        s.carry = [1, 2]
+        s.spec.retry_delay_ms = 250
+        give_up(mut s, mut dead, .Disconnected, 1000)
+        assert s.stage == .Draining { until: 250_001_000 } && s.reconnects == 1
+        let block = read_tick(mut s, 1920)?
+        assert block.state == .Playing && block.generation == generation
+        assert block.image is .Some(image) && image.data[0] == 7
+        assert block.audio is .Some(sound) && sound.len() == 3840
+        let _ = pump(mut s, mut dead, 250_000_999)
+        assert available(s, 1920) && ready_frames(s) == 1 && ScriptLog.launched().is_empty()
+        let _ = pump(mut s, mut dead, 250_001_000)
+        assert s.generation == generation + 1 && ScriptLog.launched().len() == 1
+        assert s.frames.is_empty() && s.sound.is_empty() && s.carry.is_empty() && s.filled == 0
+    }
+}
+
+test "url transports: no pending playback when paused or when a reconnect is immediate" {
+    provide { Synthetic } {
+        let dead: Vec<u64> = []
+        for paused in [true, false] {
+            let s = burst_source(false)
+            let generation = s.generation
+            s.paused = paused
+            s.spec.retry_delay_ms = if paused { 250 } else { 0 }
+            burst_feed(mut s, 4)
+            give_up(mut s, mut dead, .Disconnected, 500)
+            assert s.generation == generation + 1 && s.stage is .Waiting { .. } && s.frames.is_empty()
+        }
+    }
+}
+
 test "url transports: a queue grows for a burst within its bounds, and never for a file or a paused source" {
     let s = burst_source(true)
     s.sound = Vec.zeroed_u8(48_000 * 8)

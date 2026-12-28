@@ -1,0 +1,58 @@
+namespace freemix.ui
+
+test "virtual input: Studio keeps the source and look across snapshots, edits and reorder, and spots a same-name replacement" {
+    let snap = t_snapshot(4)
+    let wide = snap.inputs[0].input
+    let copy = snap.inputs[2].input
+    let look = freemix.protocol.WireInputLook {
+        mask: .Some(freemix.protocol.WireLayerMask { x: 1, y: 2, width: 3, height: 4, invert: true }),
+        effects: .Some([freemix.protocol.WireLayerEffect { name: "deinterlace", parameters: [3] }]), opacity: .Some(128),
+    }
+    snap.inputs[2].shows = .Some(wide)
+    snap.inputs[2].look = .Some(look.clone())
+    let m = apply_server_message(t_studio_ready(), .Snapshot(snap.clone()), 1).model
+    assert m.inputs[2].status() == snap.inputs[2] && m.inputs[2].source_revision == 4
+    let rotated = input_event(5, .Reordered { inputs: [copy, wide, snap.inputs[1].input] })
+    m = apply_server_message(m, rotated, 2).model
+    assert m.inputs[0].status() == snap.inputs[2] && m.inputs[1].source_revision == 4
+    let wide_update = freemix.protocol.InputUpdate { row: snap.inputs[0].clone() }
+    m = apply_server_message(m, input_event(6, .Updated { row: wide_update, replaced: true }), 3).model
+    assert m.inputs[0].shows == .Some(wide) && m.inputs[0].source_revision == 4 && m.inputs[1].source_revision == 6
+    look.opacity = .Some(255)
+    snap.inputs[2].look = .Some(look.clone())
+    let edited = freemix.protocol.InputUpdate { row: snap.inputs[2].clone() }
+    m = apply_server_message(m, input_event(7, .Updated { row: edited, replaced: false }), 4).model
+    assert m.inputs[0].look == .Some(look) && m.inputs[0].source_revision == 4
+    // At the same revision, a snapshot changes no source. A gap may hide a replacement.
+    snap.revision = 7
+    m = apply_server_message(m, .Snapshot(snap.clone()), 5).model
+    assert m.inputs[2].status() == snap.inputs[2] && m.inputs[2].source_revision == 4 && m.inputs[0].source_revision == 6
+    snap.revision = 12
+    m = apply_server_message(m, .Snapshot(snap), 6).model
+    assert m.inputs[2].source_revision == 12 && m.inputs[0].source_revision == 12
+}
+
+test "virtual input: Studio requires a real target, edits only the alias and honors its own padlock" {
+    let m = update(t_studio_ready(), .RoleGranted { role: .Graphics }).model
+    let target = wire_input(m.inputs[0].input)
+    let alias = t_input_status(10, "Crop")
+    let id = alias.input
+    let create = StudioMsg.Inputs(.Create { input: id, name: alias.name.clone(), source: .Virtual { input: target } })
+    let lost = wire_input(input_from_u64(8))
+    assert update(m, .Inputs(.Create { input: id, name: "Late", source: .Virtual { input: lost } })).refused
+    assert update(m, .Inputs(.Replace { input: target, source: .Virtual { input: target } })).refused
+    assert !update(m, create).refused
+    alias.shows = .Some(target)
+    alias.look = .Some(freemix.protocol.WireInputLook { opacity: .Some(255) })
+    let added = input_event(4, .Added { rows: [freemix.protocol.InputUpdate { row: alias }], refused: [] })
+    m = apply_server_message(m, added, 2).model
+    let look = freemix.protocol.WireInputLook { opacity: .Some(48) }
+    assert update(m, .Inputs(.Look { input: target, look: look.clone() })).refused
+    let op = freemix.protocol.InputCommand.Look { input: id, look }
+    m.edit_locks_inputs = [input_from_wire(target)]
+    let sent = update(m, .Inputs(op.clone()))
+    assert !sent.refused && sent.commands.len() == 1 && sent.commands[0].expected_revision == .Some(4)
+    assert sent.commands[0].payload == .Inputs { operation: op.clone() } && sent.model.inputs == m.inputs
+    m.edit_locks_inputs = [input_from_wire(id)]
+    assert update(m, .Inputs(op)).refused
+}

@@ -113,12 +113,17 @@ pub fn statistics_text(page: freemix.protocol.StatisticsPage) -> str {
     for row in page.rows {
         let subject = if row.subject.is_empty() { "" } else { "[${remote_clean(row.subject)}]" }
         // Never a zero for something nobody could measure.
-        let value = if row.value is .Some(n) { "${n} ${remote_clean(row.unit)}" } else { "unavailable (${remote_clean(row.missing ?? "unknown")})" }
+        let value = if row.correction_text() is .Some(text) { text }
+            else if row.value is .Some(n) { "${n} ${remote_clean(row.unit)}" } else { "unavailable (${remote_clean(row.missing ?? "unknown")})" }
         // Two blanks: a sentence of its own, for the translation too.
         let about = match row.metric {
             _ if row.value.is_none() => "",
             "sound.output_underruns" => "  the show was late, so silence was sent to the sound output",
+            "sound.correction_ppm" => "  positive means source samples are read faster",
             "sound.device_gaps" => "  times the sound device got nothing from its player; one hole can count twice",
+            "texture.frames" => "  on-time frames in this 120-frame rehearsal",
+            "texture.sustained" => "  layers that actually played together in rehearsal",
+            "texture.estimate" => "  projected with one more layer from an already running reader",
             _ => "",
         }
         out.push("${remote_clean(row.metric)}${subject} ${value}${about}\n")

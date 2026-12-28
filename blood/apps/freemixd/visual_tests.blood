@@ -1,0 +1,161 @@
+namespace freemixd_main
+
+priv fn visual_test_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    show.scenes.push(freemix.model.Scene { layers: [freemix.model.Layer {}] })
+    show
+}
+
+priv fn visual_test_entry() -> VisualEntry {
+    VisualEntry { key: "wash", folder: "/fx", leaf: "wash.fs", scene: 1, layer: 1, input: 1 }
+}
+
+priv fn visual_test_edit(mut show: freemix.engine.ShowState, on: bool, sound: bool, level: i64, tap: freemix.types.AnalysisTap) {
+    let control = freemix.types.VisualValue { index: 0, millionths: level }
+    let fx = freemix.types.VisualEffect { key: "wash", on, sound, values: [control] }
+    show.scenes[0].layers[0].modulation = .Some(freemix.types.LayerModulation {
+        routes: [], audio: .Some(freemix.types.AnalysisSettings { tap }), visual: .Some(fx) })
+}
+
+test "visual grants: absolute path outside projects, only on the native 8-bit path" {
+    let args = opt_strings(["serve", "show.freemix", "--port", "8123"])
+    assert opt_serve(args)?.visual_file.is_none()
+    args.push("--visual-plugins")
+    args.push("/desk.json")
+    assert opt_error(args).contains("--native-media")
+    args.push("--native-media")
+    assert opt_serve(args)?.visual_file == .Some("/desk.json")
+    args.push("--visual-plugins=/other.json")
+    assert opt_error(args).contains("--visual-plugins")
+    assert (try checked_visual_file(.Some("/show.freemix/desk.json"), true, false)).is_err()
+    assert (try checked_visual_file(.Some("/desk.json"), true, true)).is_err()
+    assert daemon_help_text().contains("--visual-plugins")
+}
+
+test "visual grants: reject mismatched sources, arity and picture budgets" {
+    let show = visual_test_show()
+    let dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+    let e = visual_test_entry()
+    e.input = 2
+    assert (try select_visual(show, e, dims)).is_err()
+    e.input = 1
+    e.other = .Some(2)
+    assert (try select_visual(show, e, dims)).is_err()
+    e.inputs = 2
+    assert select_visual(show, e, dims)?.other.is_some()
+    e.other = .Some(5)
+    assert (try select_visual(show, e, dims)).is_err()
+    e.other = .None
+    e.inputs = 0
+    assert select_visual(show, e, dims)?.inputs == 0
+    e.audio = .Some(.Strip { input: 5 })
+    assert (try select_visual(show, e, dims)).is_err()
+    assert visual_config(e, "/helper", dims, show.frame_rate)?.budget_us == 29_999
+    for n in [0u64, 33_334] {
+        e.budget_us = .Some(n)
+        assert (try visual_config(e, "/helper", dims, show.frame_rate)).is_err()
+    }
+}
+
+test "visual grants: only an explicit off and on retries, and a control edit preserves the dated input" {
+    let show = visual_test_show()
+    let dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+    let rack = VisualRack { slots: [select_visual(show, visual_test_entry(), dims)?] }
+    visual_test_edit(mut show, true, false, 0, .Program)
+    reconcile_visuals(mut rack, show, 1)
+    assert rack.active.len() == 1 && rack.slots[0].link.generation == 1
+    rack.slots[0].state = .Disabled
+    visual_test_edit(mut show, true, false, 500_000, .Program)
+    reconcile_visuals(mut rack, show, 2)
+    let .Some(cue) = rack.slots[0].cue else { assert false; return }
+    assert cue.values[0].millionths == 500_000
+    assert !rack.slots[0].rearm && rack.slots[0].link.generation == 1
+    visual_test_edit(mut show, false, false, 500_000, .Program)
+    reconcile_visuals(mut rack, show, 3)
+    assert rack.slots[0].rearm && rack.active.is_empty() && rack.missing.is_empty()
+    visual_test_edit(mut show, true, false, 500_000, .Program)
+    reconcile_visuals(mut rack, show, 4)
+    assert rack.slots[0].rearm && rack.slots[0].link.generation == 4
+    assert visual_rows(rack).any { row => row.metric == "show.visual_delay" && row.value == .Some(1) && row.subject == "1.wash" }
+    show.inputs[0].generation += 1
+    reconcile_visuals(mut rack, show, 5)
+    assert rack.active.is_empty() && rack.slots[0].cue.is_none()
+    assert visual_rows(rack).any { row => row.metric == "show.visual_missing" && row.subject == "wash" }
+}
+
+test "visual grants: pin the approved mixer and audio source even when an input number is reused" {
+    let show = visual_test_show()
+    let dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+    let e = visual_test_entry()
+    let tap = freemix.types.AnalysisTap.Strip { input: 3 }
+    e.inputs = 2
+    e.other = .Some(2)
+    e.audio = .Some(tap)
+    let rack = VisualRack { slots: [select_visual(show, e, dims)?] }
+    visual_test_edit(mut show, true, true, 0, .Program)
+    reconcile_visuals(mut rack, show, 1)
+    assert rack.active.is_empty() && rack.missing.len() == 1
+    visual_test_edit(mut show, true, true, 0, tap)
+    reconcile_visuals(mut rack, show, 2)
+    assert rack.active.len() == 1 && rack.missing.is_empty()
+    show.inputs[2].generation += 1
+    reconcile_visuals(mut rack, show, 3)
+    assert rack.active.is_empty() && rack.missing.len() == 1
+    visual_test_edit(mut show, true, false, 0, tap)
+    reconcile_visuals(mut rack, show, 4)
+    assert rack.active.len() == 1 && rack.slots[0].link.generation == 4
+    show.inputs[1].generation += 1
+    reconcile_visuals(mut rack, show, 5)
+    assert rack.active.is_empty() && rack.missing.len() == 1
+}
+
+test "visual grants: a generator publishes only into its color input and releases it immediately on a miss" {
+    let show = visual_test_show()
+    let dims = freemix.types.VideoDimensions { width: 2, height: 1 }
+    let e = visual_test_entry()
+    e.point = .Input
+    e.inputs = 0
+    assert (try select_visual(show, e, dims)).is_err()
+    show.inputs[0].source = .Color { r: 240, g: 0, b: 0, a: 255 }
+    let b = select_visual(show, e, dims)?
+    b.cue = .Some(VisualCue { values: [], audio: .None })
+    let frames: Vec<freemix.render.SourceFrame> = []
+    let pic = freemix.live_video.VisualPicture { generation: 0, number: 0, pixels: [1, 2, 3, 4, 5, 6, 7, 8] }
+    show.current_frame = 1
+    publish_generator(mut b, mut frames, show, .Some(move pic))
+    assert frames.len() == 1 && frames[0].input == 1 && frames[0].frame.data[3] == 4
+    assert b.running && b.published && b.frames == 1
+    show.current_frame = 2
+    publish_generator(mut b, mut frames, show, .None)
+    assert frames.is_empty() && b.running && !b.published && b.plain == 1
+    b.cue = .None
+    publish_generator(mut b, mut frames, show, .None)
+    assert !b.running && b.plain == 1
+    let other = b.link
+    other.target.layer.value = 2
+    assert visual_conflict(other, b.link)
+}
+
+test "visual grants: a fade claims only one ordered pair and the switcher owns the progress control" {
+    let show = visual_test_show()
+    let dims = freemix.types.VideoDimensions { width: 8, height: 4 }
+    let e = visual_test_entry()
+    e.point = .Transition { mix: 1, progress: 7 }
+    assert (try select_visual(show, e, dims)).is_err()
+    e.inputs = 2
+    e.other = .Some(2)
+    let b = select_visual(show, e, dims)?
+    let other = b.link
+    other.target.layer.value = 2
+    assert visual_conflict(other, b.link)
+    other.other = .Some(3)
+    assert !visual_conflict(other, b.link)
+    e.point = .Transition { mix: 1, progress: 256 }
+    assert (try select_visual(show, e, dims)).is_err()
+    e.point = .Transition { mix: 0, progress: 0 }
+    assert (try select_visual(show, e, dims)).is_err()
+    let values: Vec<freemix.live_effects.Value> = []
+    set_visual_progress(mut values, 7, 250_000)
+    set_visual_progress(mut values, 7, 500_000)
+    assert values.len() == 1 && values[0].index == 7 && values[0].value == 0.5
+}

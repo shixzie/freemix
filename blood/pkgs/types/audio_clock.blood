@@ -1,0 +1,36 @@
+namespace freemix.types
+
+/// One sample of the source on a Q24 read cursor.
+pub const AUDIO_PHASE_ONE: u64 = 16_777_216
+pub const AUDIO_DRIFT_PPM: i64 = 5_000
+pub const AUDIO_SLEW_PPM: i64 = 50
+/// A capture pull leaves room for 15 ms of callback jitter.
+pub const CAPTURE_RESERVE_MS: u64 = 15
+
+/// One clock per queue. Positive correction consumes the source faster.
+/// Track error rather than absolute fill so fractional block lengths do
+/// not look like a change of speed when the reserve stays constant.
+@derive(Copy)
+pub struct AudioDrift {
+    pub ppm: i64 = 0
+    error: f64 = 0.0
+}
+
+pub fn AudioDrift.new() -> AudioDrift { AudioDrift {} }
+
+/// The source and output rates give the nominal Q24 step. Sample fill
+/// once before a pull, then use the same step on every channel.
+pub fn AudioDrift.step(mut d: AudioDrift, base_q24: u64, fill: u64, target: u64,
+    limit: i64 = AUDIO_DRIFT_PPM, slew: i64 = AUDIO_SLEW_PPM) -> u64 {
+    if fill == target && d.error == 0.0 && d.ppm == 0 { return base_q24 }
+    let error = fill.to_f64() - target.to_f64()
+    d.error += (error - d.error) * 0.05
+    let bound = std.num.max<i64>(0, limit)
+    let speed = std.num.max<i64>(1, slew)
+    let desired = d.error * bound.to_f64() / std.num.max<u64>(1, target).to_f64()
+    let next = std.num.clamp<f64>(desired, -bound.to_f64(), bound.to_f64()).to_i64()
+    let change = std.num.clamp<i64>(next - d.ppm, -speed, speed)
+    d.ppm = std.num.clamp<i64>(d.ppm + change, -bound, bound)
+    let base = base_q24.to_i64()
+    std.num.max<i64>(1, base + base * d.ppm / 1_000_000).to_u64()
+}

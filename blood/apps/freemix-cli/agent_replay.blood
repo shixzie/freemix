@@ -63,6 +63,7 @@ priv struct AgentReplayDeck {
     linked: Option<str>
     playlist: Vec<AgentReplayEntry>
     playlist_index: Option<u32>
+    @std.Json(omit_empty: true) playlist_bin: Option<str> = .None
 }
 
 @derive(std.Json)
@@ -83,6 +84,7 @@ priv struct AgentReplayEvent {
     /// Session, in and out timecode of an event that plays ISO files.
     @std.Json(omit_empty: true) recorded: Option<AgentRecordedRange> = .None
     @std.Json(omit_empty: true) main_angle: Option<str> = .None
+    @std.Json(omit_empty: true) playlist_speed: Option<u8> = .None
     @std.Json(omit_empty: true) tags: Vec<str> = []
     @std.Json(omit_empty: true) rating: Option<u8> = .None
     @std.Json(omit_empty: true) colour: Option<str> = .None
@@ -206,7 +208,7 @@ priv fn agent_replay_specs(mut out: Vec<AgentSpec>) {
 
     out.push(agent_spec("replay.status", "Recording sources, marks, live frame, storage and counts. Frames count the show since 1970.",
         .Viewer, "inspect", false))
-    out.push(agent_spec("replay.decks", "Decks A and B: cued event, angle, position, link and playlist.", .Viewer, "inspect", false))
+    out.push(agent_spec("replay.decks", "Decks A and B, including the current playlist window. For a playlist_bin, page through replay.events with that bin for the whole list.", .Viewer, "inspect", false))
     let events: Vec<AgentParam> = []
     agent_replay_page_params(mut events, "Return events with a higher ID. Pass 'next' from the last page.")
     agent_filter_params(mut events)
@@ -269,6 +271,9 @@ priv fn agent_replay_specs(mut out: Vec<AgentSpec>) {
     ]))
     out.push(agent_spec("replay.loadList", "Fill a deck's playlist from an event list.", .Replay, "replay", true, [
         deck.clone(), agent_param("list", .Id, "List ID from replay.lists."),
+    ]))
+    out.push(agent_spec("replay.loadBin", "Use a bin as a playlist in event ID order. Edits affect upcoming cues. Use replay.next to cue.", .Replay, "replay", true, [
+        deck.clone(), agent_param("bin", .Id, "Bin ID from replay.bins."),
     ]))
     out.push(agent_spec("replay.next", "Go to the next playlist entry.", .Replay, "replay", true, [deck.clone()]))
     out.push(agent_spec("replay.previous", "Go to the previous playlist entry.", .Replay, "replay", true, [deck.clone()]))
@@ -413,6 +418,7 @@ priv fn agent_replay_operation(path: str, args: std.json.Value) -> freemix.proto
             .PlaylistSet { input: agent_replay_input(args, "deck")?, entries }
         }
         "replay.loadList" => .PlaylistFromList { input: agent_replay_input(args, "deck")?, list: agent_replay_u32(args, "list")? },
+        "replay.loadBin" => .PlaylistFromBin { input: agent_replay_input(args, "deck")?, bin: agent_replay_u32(args, "bin")? },
         "replay.next" => .PlaylistNext { input: agent_replay_input(args, "deck")? },
         "replay.previous" => .PlaylistPrev { input: agent_replay_input(args, "deck")? },
         "replay.returnTo" => .Return { input: agent_replay_input(args, "deck")?, to: agent_replay_input(args, "to")? },
@@ -582,7 +588,7 @@ priv fn agent_replay_decks_data(s: freemix.protocol.ReplayStatusMessage) -> std.
             deck: "${p.input.value}", name: if i == 0 { "A" } else { "B" }, event: agent_replay_id(p.event)
             angle: agent_replay_input_text(p.angle), speed: p.speed.percent(), rate_milli: p.rate_milli, shuttling: p.shuttling
             playing: p.playing, live: p.live, frame: agent_replay_text(p.frame), linked: agent_replay_input_text(p.linked)
-            playlist, playlist_index: p.playlist_index
+            playlist, playlist_index: p.playlist_index, playlist_bin: agent_replay_id(p.playlist_bin)
         })
     }
     agent_value(AgentReplayDecks { decks })?
@@ -621,6 +627,7 @@ priv fn agent_replay_events_data(s: freemix.protocol.ReplayStatusMessage, args: 
                 .Some(AgentRecordedRange { session: r.session.clone(), r#in: r.in_timecode.clone(), out: r.out_timecode.clone(), direct_delays: r.delays.map { d => "${d.input.value}=${d.ms}" } })
             } else { .None }
             main_angle: agent_replay_input_text(e.main_angle), tags: e.tags.map { t => remote_clean(t) }, rating: e.rating
+            playlist_speed: if e.playlist_speed is .Some(speed) { .Some(speed.percent()) } else { .None }
             colour: if e.colour is .Some(c) { .Some(c.token()) } else { .None }, keeper: e.keeper, bins: e.bins.map { b => "${b}" }
             approximate: e.loose.map { x => AgentLooseAngle { angle: "${x.angle.value}", frames: x.frames } }
             then_angles: agent_replay_inputs(e.more_angles), angle_texts: e.angle_texts.map { n => AgentAngleText { angle: "${n.angle.value}", text: remote_clean(n.text) } }

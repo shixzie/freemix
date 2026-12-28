@@ -313,12 +313,7 @@ priv fn deck_waits(mut w: Worker, c: freemix.replay.ReplayChannel, count: u64) -
         waits = w.store.undecoded(c.angle, c.cursor_ns, c.cursor_ns + 1).is_some()
     }
     let moving = rate != 0 && (c.transport == .Playing || c.transport == .Shuttle)
-    let sound: Option<freemix.replay.CameraId> = match c.audio.source {
-        .FollowAngle => .Some(c.angle),
-        .Camera(id) => .Some(id),
-        .Muted => .None,
-    }
-    let .Some(camera) = sound else { return waits }
+    let .Some(camera) = sound_camera(c) else { return waits }
     if !moving || !camera.is_recorded() || (rate != 1000 && c.audio.variable_speed == .Mute) { return waits }
     let speed = freemix.replay.abs_i64(rate).to_u64()
     let span = (count * 1_000_000 / freemix.replay_io.REPLAY_AUDIO_RATE * speed + 3_000_000).to_i64()

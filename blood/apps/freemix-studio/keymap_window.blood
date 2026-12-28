@@ -150,7 +150,8 @@ priv fn write_keymap(mut p: KeymapPage, s: KeymapSource) needs { OutputKit, Stud
     modes.push((.Script, "${verb} a script"))
     fill_picker(mut p.mode, modes)
     pick_value(p.mode, a.mode)
-    let targets: Vec<(str, str)> = [("preview", "Preview"), ("program", "Program"), ("selected", "Selected input")]
+    let targets: Vec<(str, str)> = [fixed_choice("preview", "Preview"), fixed_choice("program", "Program"),
+        fixed_choice("selected", "Selected input")]
     for row in s.inputs { targets.push(("${row.id}", "${row.name}  (${row.id})")) }
     if !(targets.any { row => row.0 == a.target }) { targets.push((a.target.clone(), "Removed input  (${a.target})")) }
     fill_picker(mut p.target, targets)

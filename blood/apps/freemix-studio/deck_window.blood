@@ -57,6 +57,7 @@ priv struct PlayerBox {
     priv cue: Ref
     priv live: Ref
     priv take_back: Ref
+    priv reel: Ref
     // The last live input the return menu was set to.
     priv followed: Option<u64> = .None
 }
@@ -83,6 +84,7 @@ priv struct DeckBoard {
     priv keep: Ref
     priv tag: Ref
     priv reel_of_tag: Ref
+    priv bins: DeckBins
     priv players: Vec<PlayerBox>
     priv join: Ref
     priv reels: IdMenu
@@ -133,8 +135,7 @@ priv fn build_player(root: Ref, picks: Ref, at: u64) -> PlayerBox needs { Output
     let state = deck_line(root, x, 256.0, 470.0)
     let playlist = deck_line(root, x, 276.0, 470.0)
     let angle = id_menu(root, "Angle for ${who}", x - 3.0, 298.0, 300.0)
-    let speed = pop_up(root, "Speed for ${who}", spot(x + 305.0, 298.0, 160.0, 26.0, DECK_H))
-    for title in ["Speed 100%", "Speed 75%", "Speed 50%", "Speed 25%"] { OutputKit.add_choice(speed, words(title)) }
+    let speed = speed_picker(root, "Speed for ${who}", x + 305.0, 298.0, 160.0)
     let left = x - 6.0
     let cue = deck_button(root, picks, "Cue Event", "Cue event on ${who}", base + OP_CUE, left, 328.0, 126.0)
     let buttons = [
@@ -156,8 +157,8 @@ priv fn build_player(root: Ref, picks: Ref, at: u64) -> PlayerBox needs { Output
     let back = id_menu(root, "Input that Program returns to from ${who}", x + 70.0, 422.0, 220.0)
     let take_back = deck_button(root, picks, "Return Program", "Return Program from ${who}", base + OP_RETURN, x + 292.0, 421.0, 176.0)
     // Last, because it saves a project reel and needs another role.
-    let _ = deck_button(root, picks, "Playlist to Reel", "Save playlist of ${who} as a reel", base + OP_REEL, left + 262.0, 388.0, 212.0)
-    PlayerBox { name, state, playlist, angle, speed, back, buttons, cue, live, take_back }
+    let reel = deck_button(root, picks, "Playlist to Reel", "Save playlist of ${who} as a reel", base + OP_REEL, left + 262.0, 388.0, 212.0)
+    PlayerBox { name, state, playlist, angle, speed, back, buttons, cue, live, take_back, reel }
 }
 
 priv fn build_deck() -> DeckBoard needs { OutputKit, StudioWords } fails { OutputsError } {
@@ -184,7 +185,7 @@ priv fn build_deck() -> DeckBoard needs { OutputKit, StudioWords } fails { Outpu
         deck_button(root, picks, "Last 20 s", "Capture last 20 seconds", TAG_LAST + 2, 226.0, 158.0, 150.0),
     ].to_vec()
     let _ = deck_line(root, 20.0, 198.0, 50.0, "Name")
-    let name = deck_field(root, "Name for a captured event, renamed event or new reel", 72.0, 196.0, 300.0)
+    let name = deck_field(root, "Name for an event, bin or reel", 72.0, 196.0, 300.0)
     let listed = deck_line(root, 510.0, 86.0, 230.0, "Events", true)
     let older = deck_button(root, picks, "Older", "Older events", TAG_OLDER, 738.0, 77.0, 84.0)
     let newer = deck_button(root, picks, "Newer", "Newer events", TAG_NEWER, 818.0, 77.0, 84.0)
@@ -211,12 +212,12 @@ priv fn build_deck() -> DeckBoard needs { OutputKit, StudioWords } fails { Outpu
         let top = 490.0 + 28.0 * i.to_f64()
         jobs.push(JobRow { text: deck_line(root, 510.0, top + 4.0, 370.0), button: deck_button(root, picks, "Cancel", "", TAG_JOB + i.to_i64(), 886.0, top, 98.0) })
     }
-    let _ = deck_line(root, 20.0, 612.0, 300.0, "Settings", true)
+    let _ = deck_line(root, 20.0, 612.0, 960.0, "Settings and bins    (use replay settings in the Studio console to change recording)", true)
     let settings = deck_line(root, 20.0, 632.0, 960.0)
-    let _ = deck_line(root, 20.0, 652.0, 960.0, "Change them with `replay settings` in the Studio console.")
+    let bins = build_deck_bins(root, picks)
     let note = deck_line(root, 20.0, 684.0, 960.0)
     DeckBoard { win, picks, header, link, storage, marks, capture, name, events, listed, older, newer, newest: newest_page, event, rename, drop_event, keep, tag, reel_of_tag, players, join, reels, reel,
-        file, export, drop_reel, jobs, settings, note }
+        file, export, drop_reel, jobs, settings, bins, note }
 }
 
 priv fn build_deck_menus(picks: Ref) -> Ref needs { OutputKit, StudioWords } {
@@ -373,15 +374,8 @@ priv fn paint_pages(mut b: DeckBoard, view: DeckView, ready: bool) needs { Outpu
     OutputKit.enable(b.newest, ready && turns[2])
 }
 
-priv fn paint_deck(mut b: DeckBoard, view: DeckView, now: u64) needs { OutputKit, StudioWords } {
-    put(mut b.header, if view.show.len() > 0 { view.show.clone() } else { "No show" })
-    put(mut b.link, deck_reason(view))
-    if view.status is .Some(status) { paint_menus(mut b, view, status) }
-    let ready = view.online && view.status is .Some(_)
-    let run = ready && view.replay_refusal is .None
-    let edit = ready && view.edit_refusal is .None
+priv fn paint_deck_header(mut b: DeckBoard, view: DeckView, ready: bool, run: bool, color: Ref) needs { OutputKit, StudioWords } {
     let missing = if !view.online { "Unknown while offline" } else if view.problem.len() > 0 { view.problem.clone() } else { "Waiting for the replay status" }
-    if now >= b.armed_until { b.armed = "" }
     if view.status is .Some(status) {
         let feed = if status.feed == .Synthetic { "SYNTHETIC FEED. " } else { "" }
         put(mut b.storage, "${feed}${deck_storage_text(status)}")
@@ -393,10 +387,11 @@ priv fn paint_deck(mut b: DeckBoard, view: DeckView, now: u64) needs { OutputKit
         put(mut b.settings, "")
     }
     let low = view.status is .Some(s) && (s.settings.sources.is_empty() || (s.storage is .Some(disk) && disk.level != .Ok))
-    let color = OutputKit.color_class()
     OutputKit.ink(b.storage.view, if !ready || low { OutputKit.orange(color) } else { OutputKit.plain_color(color) })
     for button in b.capture { OutputKit.enable(button, run) }
-    let event = menu_id(b.events)
+}
+
+priv fn paint_deck_event(mut b: DeckBoard, view: DeckView, event: u64, ready: bool, run: bool, edit: bool) needs { OutputKit, StudioWords } {
     let detail = if !ready { "" } else { "No events yet" }
     if view.status is .Some(status) && deck_event(view, event) is .Some(e) {
         let angles = e.angles.map { id => "${id.value}" }
@@ -404,6 +399,7 @@ priv fn paint_deck(mut b: DeckBoard, view: DeckView, now: u64) needs { OutputKit
         OutputKit.title(b.keep, words(if e.keeper == .Some(true) { "Do Not Keep" } else { "Keep" }))
     }
     put(mut b.event, detail)
+    paint_deck_bins(mut b.bins, view, event, run)
     paint_pages(mut b, view, ready)
     OutputKit.enable(b.rename, run && event > 0)
     OutputKit.enable(b.drop_event, run && event > 0)
@@ -411,6 +407,17 @@ priv fn paint_deck(mut b: DeckBoard, view: DeckView, now: u64) needs { OutputKit
     OutputKit.enable(b.tag, run && event > 0)
     OutputKit.enable(b.reel_of_tag, edit && event > 0)
     OutputKit.title(b.drop_event, words(if b.armed == "event ${event}" { "Confirm Delete" } else { "Delete Event" }))
+}
+
+priv fn deck_player_buttons(b: DeckBoard, view: DeckView, i: u64, run: bool, edit: bool, on_air: bool, event: u64) needs { OutputKit } {
+    for button in b.players[i].buttons { OutputKit.enable(button, run) }
+    OutputKit.enable(b.players[i].live, run)
+    OutputKit.enable(b.players[i].cue, run && event > 0)
+    OutputKit.enable(b.players[i].reel, edit)
+    OutputKit.enable(b.players[i].take_back, on_air && view.return_refusal is .None && menu_id(b.players[i].back) > 0)
+}
+
+priv fn paint_deck_players(mut b: DeckBoard, view: DeckView, event: u64, ready: bool, run: bool, edit: bool, color: Ref) needs { OutputKit, StudioWords } {
     let count: u64 = 0
     let linked = false
     if view.status is .Some(status) {
@@ -437,11 +444,11 @@ priv fn paint_deck(mut b: DeckBoard, view: DeckView, now: u64) needs { OutputKit
             put(mut b.players[i].playlist, "")
         }
         OutputKit.ink(b.players[i].state.view, if on_air { OutputKit.red(color) } else { OutputKit.plain_color(color) })
-        for button in b.players[i].buttons { OutputKit.enable(button, run && known) }
-        OutputKit.enable(b.players[i].live, run && known)
-        OutputKit.enable(b.players[i].cue, run && known && event > 0)
-        OutputKit.enable(b.players[i].take_back, on_air && view.return_refusal is .None && menu_id(b.players[i].back) > 0)
+        deck_player_buttons(b, view, i, run && known, edit && known, on_air, event)
     }
+}
+
+priv fn paint_deck_reel(mut b: DeckBoard, view: DeckView, ready: bool, run: bool, edit: bool) needs { OutputKit, StudioWords } {
     let reel = menu_id(b.reels)
     let reel_text = if ready { "No reels yet" } else { "" }
     if view.reels is .Some(reels) {
@@ -451,6 +458,9 @@ priv fn paint_deck(mut b: DeckBoard, view: DeckView, now: u64) needs { OutputKit
     OutputKit.enable(b.export, run && reel > 0)
     OutputKit.enable(b.drop_reel, edit && reel > 0)
     OutputKit.title(b.drop_reel, words(if b.armed == "reel ${reel}" { "Confirm Delete" } else { "Delete Reel" }))
+}
+
+priv fn paint_deck_exports(mut b: DeckBoard, view: DeckView, ready: bool, run: bool) needs { OutputKit, StudioWords } {
     for i in 0..JOB_ROWS {
         let text = ""
         let ended = false
@@ -464,6 +474,23 @@ priv fn paint_deck(mut b: DeckBoard, view: DeckView, now: u64) needs { OutputKit
         if i == 0 && view.reels is .Some(reels) && reels.unsafe_disk == .Some(true) { text = "${if text.is_empty() { "No exports" } else { text }}, WARNING: ${freemix.persistence.DISK_UNSAFE}" }
         put(mut b.jobs[i].text, if text.is_empty() && i == 0 && ready { "No exports" } else { text })
     }
+}
+
+priv fn paint_deck(mut b: DeckBoard, view: DeckView, now: u64) needs { OutputKit, StudioWords } {
+    put(mut b.header, if view.show.len() > 0 { view.show.clone() } else { "No show" })
+    put(mut b.link, deck_reason(view))
+    if view.status is .Some(status) { paint_menus(mut b, view, status) }
+    let ready = view.online && view.status is .Some(_)
+    let run = ready && view.replay_refusal is .None
+    let edit = ready && view.edit_refusal is .None
+    if now >= b.armed_until { b.armed = "" }
+    let color = OutputKit.color_class()
+    paint_deck_header(mut b, view, ready, run, color)
+    let event = menu_id(b.events)
+    paint_deck_event(mut b, view, event, ready, run, edit)
+    paint_deck_players(mut b, view, event, ready, run, edit, color)
+    paint_deck_reel(mut b, view, ready, run, edit)
+    paint_deck_exports(mut b, view, ready, run)
     if b.local.len() > 0 && b.local_for != view.note { b.local = "" }
     let tone = if b.local.len() > 0 { freemix.studio_admin.OutputTone.Warn } else { view.tone }
     put(mut b.note, if b.local.len() > 0 { b.local.clone() } else { view.note.clone() })
@@ -519,7 +546,7 @@ priv fn press_player(mut b: DeckBoard, view: DeckView, status: freemix.protocol.
     let event = menu_id(b.events)
     let chosen = menu_id(b.players[at].angle)
     let angle: Option<freemix.protocol.WireInputId> = if chosen > 0 { .Some(deck_wire(chosen)) } else { .None }
-    let speed: freemix.protocol.ReplaySpeed = match picked(b.players[at].speed) { 1 => .ThreeQuarters, 2 => .Half, 3 => .Quarter, _ => .Full }
+    let speed = chosen_speed(b.players[at].speed)
     if op >= OP_STEP {
         let i = (op - OP_STEP).to_u64()
         if i >= 4 { return .Armed }
@@ -539,16 +566,14 @@ priv fn press_player(mut b: DeckBoard, view: DeckView, status: freemix.protocol.
         OP_NEXT => .Act(.Replay(.PlaylistNext { input })),
         OP_PREV => .Act(.Replay(.PlaylistPrev { input })),
         OP_ADD => {
+            if p.playlist_bin.is_some() { return .Not("select the bin below and choose Add Event") }
             let entries = p.playlist.clone()
             if entries.len() >= freemix.protocol.MAX_REPLAY_PLAYLIST_ENTRIES { return .Not("the playlist is full") }
             entries.push(freemix.protocol.ReplayPlaylistEntry { event: event.to_u32(), angle, speed })
             .Act(.Replay(.PlaylistSet { input, entries }))
         }
         OP_CLEAR => .Act(.Replay(.PlaylistSet { input, entries: [] })),
-        OP_REEL => match playlist_reel(view, p, deck_typed(b.name) ?? "") {
-            .Ok(spec) => .Act(.Reel(.Set { spec })),
-            .Err(why) => .Not(why),
-        },
+        OP_REEL => playlist_press(view, p, deck_typed(b.name) ?? ""),
         OP_RETURN => {
             let to = menu_id(b.players[at].back)
             if view.program != input.value { .Not("player ${at + 1} is not on Program") }
@@ -559,6 +584,39 @@ priv fn press_player(mut b: DeckBoard, view: DeckView, status: freemix.protocol.
     }
 }
 
+priv fn press_reel(mut b: DeckBoard, view: DeckView, tag: i64, now: u64, status: freemix.protocol.ReplayStatusMessage) -> Press needs { OutputKit } {
+    let reel = menu_id(b.reels)
+    match tag {
+        TAG_OLDER => .Act(.Turn(.Older)),
+        TAG_NEWER => .Act(.Turn(.Newer)),
+        TAG_NEWEST => .Act(.Turn(.Newest)),
+        TAG_DECK_UNDO => .Act(.Reel(.Undo)),
+        TAG_DECK_REDO => .Act(.Reel(.Redo)),
+        TAG_LINK => {
+            if status.players.len() != 2 { return .Not("linking needs two Replay inputs") }
+            let first = status.players[0].clone()
+            let other: Option<freemix.protocol.WireInputId> = if first.linked is .Some(_) { .None } else { .Some(status.players[1].input) }
+            .Act(.Replay(.Link { input: first.input, linked: other }))
+        }
+        TAG_EXPORT => {
+            let .Some(reels) = view.reels else { return .Not("the reels are not known yet") }
+            if reel == 0 { return .Not("there is no reel to export") }
+            let .Some(destination) = deck_export_path(deck_typed(b.file) ?? "") else { return .Not("enter a file name ending in .mp4 or .mkv") }
+            .Act(.Reel(.Export { job: deck_new_job(reels), reel, destination }))
+        }
+        TAG_DROP_REEL => {
+            if reel == 0 || !deck_confirm(mut b, "reel ${reel}", now) { return .Armed }
+            .Act(.Reel(.Delete { reel }))
+        }
+        _ => {
+            let .Some(reels) = view.reels else { return .Armed }
+            if tag < TAG_JOB || (tag - TAG_JOB).to_u64() >= reels.exports.len() { return .Armed }
+            let x = reels.exports[(tag - TAG_JOB).to_u64()].clone()
+            .Act(.Reel(if deck_job_ended(x.state) { .ForgetExport { job: x.job } } else { .CancelExport { job: x.job } }))
+        }
+    }
+}
+
 priv fn press_deck(mut b: DeckBoard, view: DeckView, tag: i64, now: u64) -> Press needs { OutputKit } {
     let .Some(status) = view.status else { return .Not("there is no replay status") }
     if tag >= TAG_PLAYER {
@@ -566,8 +624,10 @@ priv fn press_deck(mut b: DeckBoard, view: DeckView, tag: i64, now: u64) -> Pres
         return press_player(mut b, view, status, at / 100, (at % 100).to_i64(), now)
     }
     let event = menu_id(b.events)
-    let reel = menu_id(b.reels)
     let typed = deck_typed(b.name) ?? ""
+    if tag >= BIN_NEW && tag <= BIN_SPEED {
+        return bin_press(status, tag, menu_id(b.bins.names).to_u32(), event.to_u32(), chosen_speed(b.bins.speed), typed)
+    }
     match tag {
         TAG_MARK_IN => .Act(.Replay(.MarkIn)),
         TAG_MARK_OUT => .Act(.Replay(.MarkOut)),
@@ -605,33 +665,7 @@ priv fn press_deck(mut b: DeckBoard, view: DeckView, tag: i64, now: u64) -> Pres
                 reel: deck_new_reel(reels), name: typed.clone(), filter: freemix.protocol.ReplayEventFilter { tags: [typed.clone()] }
             } }))
         }
-        TAG_OLDER => .Act(.Turn(.Older)),
-        TAG_NEWER => .Act(.Turn(.Newer)),
-        TAG_NEWEST => .Act(.Turn(.Newest)),
-        TAG_DECK_UNDO => .Act(.Reel(.Undo)),
-        TAG_DECK_REDO => .Act(.Reel(.Redo)),
-        TAG_LINK => {
-            if status.players.len() != 2 { return .Not("linking needs two Replay inputs") }
-            let first = status.players[0].clone()
-            let other: Option<freemix.protocol.WireInputId> = if first.linked is .Some(_) { .None } else { .Some(status.players[1].input) }
-            .Act(.Replay(.Link { input: first.input, linked: other }))
-        }
-        TAG_EXPORT => {
-            let .Some(reels) = view.reels else { return .Not("the reels are not known yet") }
-            if reel == 0 { return .Not("there is no reel to export") }
-            let .Some(destination) = deck_export_path(deck_typed(b.file) ?? "") else { return .Not("enter a file name ending in .mp4 or .mkv") }
-            .Act(.Reel(.Export { job: deck_new_job(reels), reel, destination }))
-        }
-        TAG_DROP_REEL => {
-            if reel == 0 || !deck_confirm(mut b, "reel ${reel}", now) { return .Armed }
-            .Act(.Reel(.Delete { reel }))
-        }
-        _ => {
-            let .Some(reels) = view.reels else { return .Armed }
-            if tag < TAG_JOB || (tag - TAG_JOB).to_u64() >= reels.exports.len() { return .Armed }
-            let x = reels.exports[(tag - TAG_JOB).to_u64()].clone()
-            .Act(.Reel(if deck_job_ended(x.state) { .ForgetExport { job: x.job } } else { .CancelExport { job: x.job } }))
-        }
+        _ => press_reel(mut b, view, tag, now, status),
     }
 }
 

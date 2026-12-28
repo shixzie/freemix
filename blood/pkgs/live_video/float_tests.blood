@@ -259,3 +259,30 @@ test "float pipeline: a fill key reads its other input and light wrap mixes ligh
     // Two of five tap columns fall outside the edge: 0.4 toward black.
     assert (wrapped.data[(16 * W + 16) * 4] - 0.6).abs() < 1.0e-6 && (wrapped.data[(16 * W + 32) * 4] - 1.0).abs() < 1.0e-6
 }
+
+
+test "GPU float wrap: the keyed scene uses the device on Mac and the same row fallback when disabled" {
+    let layer = box(4, 5, 55, 21)
+    layer.opacity = 201
+    layer.key = .Some(.Luma(freemix.model.LumaLayerKey { low: 0, high: 255, softness: 0,
+        refinement: freemix.model.KeyRefinement { light_wrap: 237, light_wrap_width: 3 } }))
+    let (show, project) = rig([layer.clone()].to_vec())
+    show.inputs[1].source = .Color { r: 242, g: 229, b: 203, a: 223 }
+    show.scenes[0].background = freemix.model.Rgba8 { red: 23, green: 120, blue: 255, alpha: 189 }
+    for geometry in [layer.geometry, box(0, 0, 64, 32).geometry] {
+        show.scenes[0].layers[0].geometry = geometry
+        let expected = render_light(mut Cache.new(), show, project, [], fl_scene1(), W, H, FloatOptions {})?
+        provide { freemix.metal.MetalCompositor.Unavailable, Bands.Inline, Bands.Accelerated } {
+            let fallback = render_light_on(mut Cache.new(), show, project, [], fl_scene1(), W, H, FloatOptions {})?
+            assert expected.data == fallback.data
+        }
+        if std.os.target() is .MacOs {
+            provide { freemix.metal.MetalSys, freemix.metal.MetalCompositor.Auto(true, freemix.metal.MetalConfig {}),
+                Bands.Inline, Bands.Accelerated } {
+                let live = render_light_on(mut Cache.new(), show, project, [], fl_scene1(), W, H, FloatOptions {})?
+                assert freemix.metal.MetalCompositor.stats().light_wraps == 1
+                for i in 0..expected.data.len() { assert (expected.data[i] - live.data[i]).abs() <= 0.000001 }
+            }
+        }
+    }
+}

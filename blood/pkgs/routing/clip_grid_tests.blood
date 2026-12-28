@@ -1,0 +1,28 @@
+namespace freemix.routing
+
+test "live grid: the operator and editor share one checked launch, pad and strip grammar" {
+    let .Some(bind) = pr_parse("clock grid bind 3 8 7 trigger=hold cycle=pingpong speed=-1 beats=4 frames=25") else { assert false; return }
+    assert bind.role() == .Graphics && bind.command([])? is .Some(.Grid { edit: .Bind { pad } }) &&
+        pad == freemix.types.ClipPad { layer: 3, column: 8, input: 7, trigger: .Hold, cycle: .PingPong, speed_milli: -1000, beats: 4, length: 25 }
+    let .Some(mix) = pr_parse("clock grid mix 4 b screen opacity=180 solo=on brightness=-20 blur=1") else { assert false; return }
+    assert mix.command([])? is .Some(.Grid { edit: .Mix { layer: 4, settings } }) &&
+        settings == freemix.types.ClipMix { group: .B, blend: .Screen, opacity: 180, solo: true, brightness: -20, blur: 1 }
+    let .Some(press) = pr_parse("clock grid column 8") else { assert false; return }
+    assert press.role() == .Operator && press.command([])? == .Some(.PlayGrid { action: .Press { column: 8 } })
+    assert pr_parse("clock beat arm beat pad 1 3") == .Some(.Beat { action: .Arm { quantum: .Beat, target: .Pad { column: 3, layer: .Some(1) } } })
+    assert pr_parse("clock beat arm phrase column 8") == .Some(.Beat { action: .Arm { quantum: .Phrase, target: .Pad { column: 8 } } })
+    for bad in ["output 0", "bind 1 1 0", "bind 2 3 8 speed=0", "bind 3 4 9 beats=2 speed=2", "bind 1 1 2 beats=2 beats=3",
+        "pad 5 1", "stop 0", "release 0", "mix 1 a screen opacity=256", "mix 1 a screen saturation=101", "crossfade 256"] {
+        assert pr_parse("clock grid ${bad}").is_none()
+    }
+}
+
+test "live grid: scrubbing and jumping address a specific layer, press and zero-based frame" {
+    let .Some(hold) = pr_parse("clock grid scrub 3 12 0") else { assert false; return }
+    let .Some(jump) = pr_parse("clock grid jump 4 12 3599") else { assert false; return }
+    assert hold.role() == .Operator && hold.command([])? == .Some(.PlayGrid { action: .Seek { layer: 3, press: 12, frame: 0, hold: true } })
+    assert jump.role() == .Operator && jump.command([])? == .Some(.PlayGrid { action: .Seek { layer: 4, press: 12, frame: 3599, hold: false } })
+    for bad in ["scrub 0 12 3", "scrub 1 0 3", "scrub 1 12 3600", "jump 1 12", "jump 1 12 -1"] {
+        assert pr_parse("clock grid ${bad}").is_none()
+    }
+}

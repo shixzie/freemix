@@ -34,8 +34,9 @@ priv layer RlSinks(room: u64, late: u64): freemix.live_sink.Sinks, RlStage {
         fails { freemix.live_sink.SinkError } {
         files.with { mut all =>
             let full = handle.id <= late && all[handle.id - 1].pushes >= room
-            if !full { all[handle.id - 1].pushes += 1 }
-            if full { .Dropped } else { .Queued }
+            if all[handle.id - 1].end.is_some() { .Ended }
+            else if full { .Dropped }
+            else { all[handle.id - 1].pushes += 1; .Queued }
         }
     }
     fn limited(handle: freemix.live_sink.SinkHandle, mut into: Vec<f32>) -> bool { false }
@@ -48,7 +49,8 @@ priv layer RlSinks(room: u64, late: u64): freemix.live_sink.Sinks, RlStage {
                 handle, phase: if f.end is .Some(reason) { .Failed { reason } } else if f.stopped { .Draining } else { .Running },
                 ended: f.end.is_some() && !f.closing, accepted_frames: f.pushes, accepted_samples: 0, dropped_frames: 0, repaired_values: 0,
                 queued_frames: 0, queued_bytes: 0, encoded_frames: f.kept, encoded_us: 0, output_bytes: 0,
-                committed_frames: f.kept, opened: true,
+                committed_frames: f.kept, opened: true, storage_backup: f.end == .Some(.DiskBehind),
+                unsynced_frames: if f.end == .Some(.DiskBehind) { f.pushes - f.kept } else { 0 },
             }
         }
     }
@@ -84,6 +86,33 @@ test "recorder late: a late file that never finishes is cut, and the recording g
         for t in 150..400 { rl_tick(mut d, t) }
         assert !d.latched && d.handle.is_some() && d.status.state == "recording" && d.status.fault is .None
         assert RlStage.opened() == 2 && d.status.accepted == 400 && d.finishing.is_empty()
+    }
+}
+
+test "recorder late: old files that finish after restart change only the lifetime totals and their own log" {
+    provide { RlSinks(100, 0), StorageReadings([]) } {
+        let d = rl_slot()?
+        for t in 0..5 { rl_tick(mut d, t) }
+        finish_segment(mut d, 200)
+        RlStage.fail(1, .DiskBehind, 3)
+        RlStage.closing(1)
+        fresh_take(mut d)
+        for t in 5..9 { rl_tick(mut d, t) }
+        assert d.status.committed_frames == 3
+        assert d.status.recording is .Some(row) && row.number == 2 && row.synced_ms == 0 && row.unsynced_ms == 0
+        d.status.desired = false
+        finish_segment(mut d, 360)
+        RlStage.fail(1, .DiskBehind, 3)
+        refresh_sink(mut d, 400)
+        assert d.news.len() == 1 && d.news[0].contains("take=1\tfile_synced_frames=3\tfile_unsynced_frames=2")
+        assert !d.latched && !d.unfinished && !d.status.backup && d.status.failure.is_none()
+        RlStage.fail(2, .DiskBehind, 1)
+        refresh_sink(mut d, 440)
+        refresh_sink(mut d, 480)
+        assert d.unfinished && d.latched && d.status.backup && d.status.committed_frames == 4
+        let ms = d.spec.fps_den * 1000
+        assert d.status.recording is .Some(last) && last.number == 2 && last.synced_ms == ms / d.spec.fps_num &&
+            last.unsynced_ms == 3 * ms / d.spec.fps_num && last.lost_frames == 0
     }
 }
 
@@ -132,9 +161,13 @@ test "recorder late: an encoder that ends in the middle of a take gets a new fil
         RlStage.fail(1, .Exited { exit: .Code { code: 137 } }, 4)
         rl_tick(mut d, 10)
         assert !d.latched && d.status.state == "failed" && d.status.failure is .Some(why) && why.token() == "ffmpeg_exited.137"
+        assert d.status.accepted == 10 && d.status.cut == 6 && d.status.dropped == 1 && d.status.missing == 7
         assert d.retry_at == 10 * 40 + 1_000
         for t in 11..60 { rl_tick(mut d, t) }
         assert RlStage.opened() == 2 && d.status.state == "recording" && d.status.accepted + d.status.missing - d.status.cut == 60
+        let sample = recorder_sample(d.status)
+        assert sample.is_valid() && sample.failure.is_none() && sample.gaps is .Some(g) && g.missing == d.status.missing &&
+            g.cut_by is .Some(reason) && reason.token() == "ffmpeg_exited.137"
         RlStage.fail(2, .Stalled, 1)
         rl_tick(mut d, 60)
         assert d.retry_at == 60 * 40 + 2_000 && d.spec.quick
@@ -155,6 +188,30 @@ test "recorder late: the disk still ends a recording, and a stop with a late fil
         RlStage.fail(2, .DrainTimeout, 4)
         refresh_sink(mut slow, 600)
         assert slow.latched && slow.status.failure is .Some(late) && late.code == .FellBehind && slow.status.missing == 6
+    }
+}
+
+test "recorder late: Stop then Start between pictures makes one new file, even with a retry" {
+    provide { RlSinks(100, 0), StorageReadings([]) } {
+        let show = freemix.engine.ShowState.demo()
+        show.switcher.recorders[0].armed = true
+        show = freemix.engine.step(show, .RecordStart { recorder: 1 }).show
+        let d = local_test_recorder(1, "/safe", false)?
+        set_desired(mut d, true, show, 0)
+        rl_tick(mut d, 0)
+        show = freemix.engine.step(show, .RecordStop { recorder: 1 }).show
+        show = freemix.engine.step(show, .RecordStart { recorder: 1 }).show
+        show = freemix.engine.step(show, .RecordStart { recorder: 1 }).show
+        set_desired(mut d, true, show, 40)
+        rl_tick(mut d, 1)
+        assert d.take == 2 && RlStage.opened() == 2 && d.finishing.len() == 1
+        assert d.finishing[0].1 == 1 && d.handle is .Some(h) && h.id == 2
+        RlStage.fail(1, .DrainTimeout, 0)
+        set_desired(mut d, true, show, 80)
+        rl_tick(mut d, 2)
+        assert d.take == 2 && d.status.missing == 0 && d.status.cut == 1 && d.status.failure.is_none()
+        assert d.status.recording is .Some(row) && row.number == 2 && row.opened
+        assert d.news.len() == 1 && d.news[0].contains("take=1") && d.news[0].contains("goes_on=false")
     }
 }
 
@@ -247,6 +304,14 @@ test "stream stop: a peer that left before the stop is a loss and no failed outp
     assert !d.latched && d.status.fault == .Some("connection_lost") && d.news[0].contains("10 pictures or more")
     st.phase = .Failed { reason: .DrainTimeout }
     assert !peer_was_gone(d, st, said)
+    // The first stream finishes late. Its timeout must not stop its replacement.
+    d.status.desired = true
+    d.status.state = "live"
+    d.status.fault = .None
+    d.status.failure = .None
+    report_segment_end(mut d, st, 1, said, 4000)
+    assert d.status.state == "live" && d.status.failure.is_none() && d.retry_at == 0 && !d.latched
+    d.status.desired = false
     d.recorder = true
     st.phase = .Failed { reason: .Exited { exit: .Code { code: 146 } } }
     assert !peer_was_gone(d, st, said)

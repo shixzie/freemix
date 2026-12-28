@@ -1,0 +1,74 @@
+namespace freemix_studio_main
+
+// The offscreen window and the Media Lists tests use the same four example rows.
+
+priv fn lbt_row(item: u32, index: u32, title: str = "") -> freemix.protocol.ListEditRow {
+    let name: Option<str> = if title.is_empty() { Option.None } else { Option.Some(title.clone()) }
+    freemix.protocol.ListEditRow { item, index, order: index, label: if title.is_empty() { "${item}.mp4" } else { title.clone() }, title: name,
+        uri: .Some("asset://clips/${item}.mp4"), mark_in: 0, mark_out: .None,
+        length: .Some(freemix.protocol.MediaListItemLength { frames: 500, rate: freemix.types.FPS_25 }), played_ms: .Some(20_000) }
+}
+
+priv fn lbt_rows(items: Vec<u32>) -> Vec<freemix.protocol.ListEditRow> {
+    let out: Vec<freemix.protocol.ListEditRow> = []
+    for i in 0..items.len() { out.push(lbt_row(items[i], i.to_u32())) }
+    out
+}
+
+priv fn lbt_sheet(rows: Vec<freemix.protocol.ListEditRow>) -> freemix.protocol.ListEditSheet {
+    let count = rows.len().to_u32()
+    freemix.protocol.ListEditSheet {
+        input: 5, name: "Clips", total: count, matches: count, offset: 0, rows: rows.clone(), active: 1, cycle: 0,
+        options: freemix.protocol.MediaListOptionsSpec { auto_next: true, auto_first: false, loop_list: false, shuffle_seed: .None,
+            transition: freemix.protocol.MediaListTransitionSpec { kind: .Cut, duration_frames: 15 } },
+        playing: true, ended: false, ready: true, on_air: false, locked: false,
+        clock: .Some(freemix.protocol.ListEditClock { position_ms: 5_000, duration_ms: .Some(20_000) }), known_ms: rows.len() * 20_000, unknown: 0,
+    }
+}
+
+priv fn check_list_data(role: freemix.protocol.Role, sheet: freemix.protocol.ListEditSheet, server: freemix.protocol.ServerIdentity, revision: u64 = 5) -> LbData {
+    let view = freemix.ui.ListEditDesk { input: 5, revision: .Some(revision), sheet: .Some(sheet.clone()), rows: sheet.rows.clone() }
+    LbData { online: true, epoch: 1, role: .Some(role), server: .Some(server.clone()), current: true, stamp: revision, focus: 5, view: .Some(view),
+        inputs: [(2u64, "Host"), (5u64, "Clips")].to_vec(),
+        lists: .Some([freemix.protocol.ListEditSummary { input: 5, name: "Clips", items: sheet.total, locked: false }].to_vec()) }
+}
+
+priv fn lbt_mixed() -> freemix.protocol.ListEditSheet {
+    let rows = lbt_rows([1, 7, 9, 4])
+    rows[1] = lbt_row(7, 1, "Opening music")
+    rows[1].uri = .Some("asset://private/theme.WAV")
+    rows[2] = lbt_row(9, 2, "Opening music")
+    rows[2].mark_in = 125
+    rows[2].mark_out = .Some(375)
+    rows[2].played_ms = .Some(10_000)
+    rows[2].transition = .Some(freemix.protocol.MediaListTransitionSpec { kind: .Wipe, duration_frames: 12 })
+    rows[3] = lbt_row(4, 3, "Closing")
+    rows[3].uri = .Some("asset://stings/outro.flac")
+    rows[3].length = .None
+    rows[3].played_ms = .None
+    let sheet = lbt_sheet(rows)
+    sheet.known_ms = 50_000
+    sheet.unknown = 1
+    sheet
+}
+
+priv fn check_list_board(mut b: Board) -> bool needs { OutputKit, StudioWords } {
+    let p = build_list_board_pane(author_root(b, .MediaLists), b.picks)
+    let port = ListBoardPort { data: check_list_data(.Admin, lbt_mixed(), clip_check_mark(1).server) }
+    lb_sync(mut port.state, port.data, 1_000)
+    paint_list_board(mut p, port.state, port.data)
+    if OutputKit.covered(p.filter.view) || OutputKit.covered(p.end.view) || p.end.text != "End 500" { return false }
+    if !p.playing.text.contains("0:50+") || !p.lines[2].times.text.contains("125–375 fr") { return false }
+    pick_value(p.filter, LbFilter.Audio)
+    for cell in p.cells { if cell.id == "list.search" { put_field(cell.view, "OPEN music") } }
+    list_board_collect(mut p, mut port.state)
+    list_board_language(mut p, .Es)
+    paint_list_board(mut p, port.state, port.data)
+    if p.seen.rows != [7] || !OutputKit.covered(p.lines[1].button) || lb_enabled(port.state, port.data, LB_CUE) { return false }
+    if !p.filter.titles.contains("Archivos de audio") || !check_page_click(mut b, p.buttons, LB_NEXT_ITEM) { return false }
+    let jobs = std.sync.Channel.new<LbJob>(1)
+    defer std.sync.Channel.release(move jobs)
+    list_board_pressed(mut p, mut port, LB_NEXT_ITEM, 1_010, jobs)
+    let .Ok(.Send { operation, .. }) = jobs.try_recv() else { return false }
+    operation.act == .Playback { input: 5, from: 1, operation: .Next }
+}

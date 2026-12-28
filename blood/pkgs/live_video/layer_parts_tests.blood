@@ -87,3 +87,80 @@ test "layer parts: what is left under others" {
     assert part_under(p, [Part { y0: 15, ..all }, Part { x0: 25, y1: 15, ..all }]) == Part { x0: 10, y0: 10, x1: 25, y1: 15 }
     assert part_under(p, [Part { x0: 12, y0: 12, x1: 20, y1: 15 }, Part { x0: 0, y0: 0, x1: 20, y1: 15 }]) == p
 }
+
+priv fn lp_key(choke: i32, softness: u8) -> freemix.model.LayerKey {
+    .Chroma(freemix.model.ChromaLayerKey { red: 16, green: 192, blue: 32, similarity: 70, smoothness: 40, spill: 80,
+        refinement: freemix.model.KeyRefinement { clip_black: 10, clip_white: 245, choke, edge_softness: softness,
+            despill: .Green { strength: 128 } } })
+}
+
+test "layer parts: selecting pixels before colour and sharing a spatial key match whole source layers" {
+    let c = owned_canvas(W, H)
+    let (show, project) = rig([])
+    let sources = [noise_frame(2, W, H, false), noise_frame(3, W, H, true)].to_vec()
+    let keys: Vec<Option<freemix.model.LayerKey>> = [
+        .None, .Some(lp_key(0, 0)), .Some(lp_key(1, 1)), .Some(lp_key(-2, 0)),
+        .Some(.Luma(freemix.model.LumaLayerKey { low: 41, high: 202, softness: 20, invert: true })) ]
+    let cache = Cache.new()
+    let _ = begin(mut cache, show, project, W, H)?
+    let kept: Option<KeyedInput> = .None
+    provide { Raster.Cpu, Bands.Inline } {
+        for i in 0..120u64 {
+            let slot = i / 60
+            let id = freemix.switcher.input(2 + slot)
+            let layer = box(-3, 6, 15, 11)
+            layer.source = .Input { id }
+            layer.opacity = 188
+            layer.key = keys[(i / 4) % keys.len()]
+            layer.geometry.rotation = ([freemix.model.Rotation.Deg0, .Deg90, .Deg180, .Deg270])[i % 4]
+            if i % 3 == 1 { layer.geometry.tilt_millidegrees = -16_300 }
+            if i / 20 % 3 == 1 { layer.crop = .Some(freemix.model.CropRect { x: 6, y: 5, width: 41, height: 24 }) }
+            if i % 3 != 2 {
+                layer.effects = [dbt_effect("brightness_contrast", [7, 14]), dbt_effect("saturation", [-65]), dbt_effect("levels", [20, 223])]
+            }
+            let spec = layer_spec(c, 0, layer)
+            let want = prepared_layer(mut cache, c, show, project, sources, layer, sources[slot].frame, 0)?
+            let before = cache.remaining
+            let .Some((draw, small)) = picked_input(mut cache, mut kept, c, show, project, sources, layer, id, spec, 0)?
+                else { fail VideoError.InvalidLayer(i) }
+            assert cache.remaining + 1 == before
+            assert small.data.len() <= 15 * 11 * 4 && draw.crop.is_none()
+            let scene = new_scene(c, freemix.compositor.Rgba8.new(80, 35, 157, 136))?
+            scene.push_layer(spec)
+            let expected = compose(scene, [move want])?
+            scene.layers[0] = draw
+            assert compose(scene, [move small])? == expected
+        }
+    }
+    assert kept is .Some(last) && last.slot == 1 && last.key == lp_key(-2, 0)
+}
+
+test "layer parts: masks, holds, neighbour effects, other pictures and light wrap stay before placement" {
+    let c = owned_canvas(W, H)
+    let (show, project) = rig([])
+    let sources = [noise_frame(2, W, H, false)].to_vec()
+    let cache = Cache.new()
+    let _ = begin(mut cache, show, project, W, H)?
+    let before = cache.remaining
+    let kept: Option<KeyedInput> = .None
+    provide { Raster.Cpu, Bands.Inline } {
+        for n in 0..10 {
+            let layer = box(0, 0, 15, 11)
+            match n {
+                0 => layer.mask = .Some(freemix.model.RectMask { x: 4, y: 3, width: 32, height: 11, invert: true })
+                1 => layer.matte = .Some(freemix.model.LayerMatte {})
+                2 => layer.effects = [dbt_effect("blur", [2])]
+                3 => layer.effects = [dbt_effect("flip", [1, 0])]
+                4 => layer.effects = [dbt_effect("deinterlace", [3])]
+                5 => layer.effects = [dbt_effect("sharpen", [200])]
+                6 => layer.key = .Some(.Fill(freemix.model.FillLayerKey { key_input: freemix.switcher.input(3) }))
+                7 => layer.key = .Some(.Chroma(freemix.model.ChromaLayerKey { refinement: freemix.model.KeyRefinement { light_wrap: 20, light_wrap_width: 2 } }))
+                8 => layer.geometry.translation_x = 70
+                _ => show.inputs[1].frozen = true
+            }
+            assert picked_input(mut cache, mut kept, c, show, project, sources, layer, freemix.switcher.input(2),
+                layer_spec(c, 0, layer), 0)?.is_none()
+        }
+    }
+    assert cache.remaining == before && kept.is_none()
+}

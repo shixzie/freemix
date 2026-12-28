@@ -97,7 +97,7 @@ priv fn it_last(rig: ItRig) -> Option<InputTriggerOutcome> {
 }
 
 priv fn it_hit(rule: u64, frame: u64) -> freemix.engine.InputTriggerSignal {
-    .Hit { rule, input: it_in(rule), generation: 0, frame }
+    .Hit { rule, input: it_in(rule), generation: 0, frame, depth: 0 }
 }
 
 priv fn it_hits(signals: Vec<freemix.engine.InputTriggerSignal>) -> Vec<u64> {
@@ -471,7 +471,7 @@ test "input trigger: an action too late for the picture expires and a new projec
         assert it_do(mut rig, "cut", .Cut)
         let _ = it_tick(mut rig, 3 + MAX_INPUT_TRIGGER_LATE_FRAMES + 1)
         assert rig.core.revision() == 1 && it_last(rig) == .Some(.Expired)
-        rig.triggers.ingest([.Hit { rule: 1, input: it_in(2), generation: 0, frame: 300 }], 300)
+        rig.triggers.ingest([.Hit { rule: 1, input: it_in(2), generation: 0, frame: 300, depth: 0 }], 300)
         assert rig.triggers.pending_len() == 1
         rig.watch.observe(rig.core.show(), [.ProjectReplaced { name: "Other" }], 300)
         rig.triggers.ingest(rig.watch.drain(), 300)

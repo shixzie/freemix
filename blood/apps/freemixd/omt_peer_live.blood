@@ -141,6 +141,9 @@ pub layer OmtPeers.Live(host: str, whole: bool): OmtPeers needs { freemix.networ
         }
     }
     fn sound(input: u64) -> Option<freemix.types.RawAudio> { state.with { mut hub => hub.sound(input) } }
+    fn replay(input: u64, channels: u64) -> Option<freemix.network.OmtReplayFrame> {
+        state.with { mut hub => hub.replay(input, channels) }
+    }
     fn tally(input: u64, preview: bool, program: bool) { state.with { mut hub => hub.tally(input, preview, program) } }
     fn admit(grant: OmtInputGrant) -> bool {
         state.with { mut hub =>

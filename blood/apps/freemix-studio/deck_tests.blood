@@ -44,6 +44,26 @@ test "replay bins: Studio reads tags, bins, filters and music as the command lin
     }
 }
 
+test "replay bin playlists: Studio loads either deck and builds a whole bin beyond the preview" {
+    assert td_op("replay playlist 5 bin 7") == .Some(.PlaylistFromBin { input: deck_wire(5), bin: 7 })
+    assert td_op("replay playlist-speed 3 50") == .Some(.Library { change: .PlaylistSpeed { event: 3, speed: .Half } })
+    assert parse_deck_line("reel build bin=7 playlist name=Goals") is .Some(.Build(b)) && b.filter.bin == .Some(7) && b.playlist_order == .Some(true)
+    for bad in ["replay playlist 5 bin 0", "replay playlist 5 bin", "replay playlist 5 bin 7 extra", "replay playlist-speed 3 0"] {
+        assert parse_deck_line(bad) is .Some(.Usage(_))
+    }
+    let status = check_status(td_server())
+    status.bins = [freemix.protocol.ReplayBin { id: 7, name: "Goals" }]
+    status.players[1].playlist_bin = .Some(7)
+    let view = DeckView { online: true, status: .Some(status.clone()),
+        reels: .Some(freemix.protocol.ReelStatusMessage { server: td_server(), sequence: 1, request_id: .None, reels: [], exports: [] }) }
+    assert bin_press(status, BIN_A, 7, 0, .Full, "") is .Act(.Replay(.PlaylistFromBin { input, bin: 7 })) && input == deck_wire(5)
+    assert bin_press(status, BIN_B, 7, 0, .Full, "") is .Act(.Replay(.PlaylistFromBin { input, bin: 7 })) && input == deck_wire(6)
+    assert bin_press(status, BIN_B, 8, 0, .Full, "") is .Not(_)
+    assert bin_press(status, BIN_SPEED, 0, 3, .Quarter, "") is .Act(.Replay(.Library { change: .PlaylistSpeed { event: 3, speed: .Quarter } }))
+    assert bin_press(status, BIN_REMOVE, 7, 0, .Full, "") is .Not(_)
+    assert playlist_press(view, status.players[1], "Best") is .Act(.Reel(.Build { build })) && build.filter.bin == .Some(7) && build.playlist_order == .Some(true)
+}
+
 test "replay: a settings line keeps what it omits and never sends a directory" {
     let base = freemix.protocol.ReplaySettings.default()
     base.sources = [deck_wire(1)]

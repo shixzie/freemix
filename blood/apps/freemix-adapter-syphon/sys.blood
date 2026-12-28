@@ -1,0 +1,111 @@
+namespace freemix_adapter_syphon
+
+// Objective-C ownership is confined to the adapter's main thread. One
+// pool per turn keeps autoreleased directory snapshots and commands local.
+@derive(Copy)
+@repr(transparent)
+priv struct Obj { priv raw: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Region { priv x: u64, priv y: u64, priv z: u64, priv width: u64, priv height: u64, priv depth: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct Rect { priv x: f64, priv y: f64, priv width: f64, priv height: f64 }
+
+@target(os: "macos")
+priv extern service SyphonSys {
+    priv fn main_thread() -> i32 = "pthread_main_np";
+    priv fn load(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    priv fn symbol(image: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    priv fn read_key(@ptr mut out: [u64], source: u64, bytes: u64) -> u64 = "memcpy";
+    priv fn get_class(name: std.ffi.CStr) -> Option<Obj> = "objc_getClass";
+    priv fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName";
+    priv fn pool() -> Obj = "objc_autoreleasePoolPush";
+    priv fn drain(pool: Obj) = "objc_autoreleasePoolPop";
+    priv fn release(obj: Obj) = "objc_release";
+    priv fn pump(mode: Obj, seconds: f64, single: u8) -> i32 = "CFRunLoopRunInMode";
+    priv fn device() -> Option<Obj> = "MTLCreateSystemDefaultDevice";
+
+    @objc_class("NSString")
+    priv fn strings() -> Obj;
+    @objc("alloc")
+    priv fn alloc(cls: Obj) -> Obj;
+    @objc("initWithBytes:length:encoding:")
+    priv fn text(obj: Obj, @ptr bytes: [u8], n: u64, encoding: u64) -> Option<Obj>;
+    @objc("getCString:maxLength:encoding:")
+    priv fn read_text(obj: Obj, @ptr mut bytes: [u8], n: u64, encoding: u64) -> bool;
+    @objc("lengthOfBytesUsingEncoding:")
+    priv fn byte_count(obj: Obj, encoding: u64) -> u64;
+    @objc("isKindOfClass:")
+    priv fn instance(obj: Obj, cls: Obj) -> bool;
+    @objc("instancesRespondToSelector:")
+    priv fn supports(cls: Obj, selector: u64) -> bool;
+    @objc_class("NSBundle")
+    priv fn bundles() -> Obj;
+    @objc("mainBundle")
+    priv fn bundle(cls: Obj) -> Option<Obj>;
+    @objc("privateFrameworksPath")
+    priv fn frameworks(bundle: Obj) -> Option<Obj>;
+    @objc("count")
+    priv fn count(array: Obj) -> u64;
+    @objc("objectAtIndex:")
+    priv fn at(array: Obj, index: u64) -> Option<Obj>;
+    @objc("objectForKey:")
+    priv fn get(dictionary: Obj, key: Obj) -> Option<Obj>;
+
+    @objc("sharedDirectory")
+    priv fn directory(cls: Obj) -> Option<Obj>;
+    @objc("servers")
+    priv fn servers(directory: Obj) -> Option<Obj>;
+    @objc("serversMatchingName:appName:")
+    priv fn matching(directory: Obj, name: Obj, app: Option<Obj>) -> Option<Obj>;
+    @objc("initWithServerDescription:device:options:newFrameHandler:")
+    priv fn subscribe(obj: Obj, description: Obj, device: Obj, options: Option<Obj>, callback: Option<Obj>) -> Option<Obj>;
+    @objc("isValid")
+    priv fn valid(client: Obj) -> bool;
+    @objc("hasNewFrame")
+    priv fn fresh(client: Obj) -> bool;
+    @objc("newFrameImage")
+    priv fn image(client: Obj) -> Option<Obj>;
+    @objc("initWithName:device:options:")
+    priv fn start(obj: Obj, name: Obj, device: Obj, options: Option<Obj>) -> Option<Obj>;
+    @objc("serverDescription")
+    priv fn identity(server: Obj) -> Option<Obj>;
+    @objc("hasClients")
+    priv fn clients(server: Obj) -> bool;
+    @objc("publishFrameTexture:onCommandBuffer:imageRegion:flipped:")
+    priv fn publish(server: Obj, texture: Obj, command: Obj, move rect: Rect, flipped: bool);
+    @objc("stop")
+    priv fn stop(peer: Obj);
+
+    @objc_class("MTLTextureDescriptor")
+    priv fn descriptors() -> Obj;
+    @objc("texture2DDescriptorWithPixelFormat:width:height:mipmapped:")
+    priv fn descriptor(cls: Obj, format: u64, w: u64, h: u64, mipmaps: bool) -> Option<Obj>;
+    @objc("setStorageMode:")
+    priv fn set_storage(descriptor: Obj, mode: u64);
+    @objc("newTextureWithDescriptor:")
+    priv fn texture(device: Obj, descriptor: Obj) -> Option<Obj>;
+    @objc("width")
+    priv fn width(texture: Obj) -> u64;
+    @objc("height")
+    priv fn height(texture: Obj) -> u64;
+    @objc("pixelFormat")
+    priv fn format(texture: Obj) -> u64;
+    @objc("storageMode")
+    priv fn storage(texture: Obj) -> u64;
+    @objc("replaceRegion:mipmapLevel:withBytes:bytesPerRow:")
+    priv fn upload(texture: Obj, move texture_region: Region, level: u64, @ptr data: [u8], stride: u64);
+    @objc("getBytes:bytesPerRow:fromRegion:mipmapLevel:")
+    priv fn download(texture: Obj, @ptr mut data: [u8], stride: u64, move texture_region: Region, level: u64);
+    @objc("newCommandQueue")
+    priv fn queue(device: Obj) -> Option<Obj>;
+    @objc("commandBuffer")
+    priv fn commands(queue: Obj) -> Option<Obj>;
+    @objc("commit")
+    priv fn commit(commands: Obj);
+    @objc("status")
+    priv fn status(commands: Obj) -> u64;
+}

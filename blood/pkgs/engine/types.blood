@@ -792,6 +792,8 @@ pub enum EngineCommand {
     ReplayControl { operation: ReplayOperation }
     ControlClock { name: str, operation: ClockOperation }
     EditProductionClock { edit: ProductionClockEdit }
+    ControlGrid { action: freemix.types.ClipAction }
+    ControlBeat { action: freemix.types.BeatAction, principal: u64, received_ms: u64, scheduled_frame: Option<u64> = .None }
 
     // --- cues, shortcuts, scripts ---
     SetCueList { list: u64, cues: Vec<freemix.automation.StackCue> }
@@ -818,6 +820,7 @@ pub enum EngineCommand {
     Redo { expected_edit: Option<u64> }
     ReplaceProject { project: freemix.model.Project }
     SetShowName { name: str }
+    SetSceneReference { scene: freemix.types.SceneId, reference: Option<freemix.types.SceneReference> }
 }
 
 /// Durable events emitted by accepted commands and ticks.
@@ -905,6 +908,7 @@ pub enum EngineEvent {
     Redo { edit: u64 }
     ProjectReplaced { name: str }
     ShowRenamed { name: str }
+    SceneReferenceChanged { scene: freemix.types.SceneId }
 }
 
 /// Accepted command summary stored in durable receipts.
@@ -1022,6 +1026,9 @@ pub struct ShowState {
     pub timed_watch: TimedWatch = TimedWatch {}
     /// Timecode as the time of day. Only its setup is saved.
     pub house: HouseClock = HouseClock {}
+    /// The musical clock and the reading shared by consumers of this frame.
+    pub tempo: Option<freemix.tempo.Transport> = .None
+    pub clip_grid: Option<LiveGrid> = .None
     /// See `cue_next_movies`. Never saved.
     pub movies_cued: Vec<CuedMovie> = []
     /// The airing that the list itself went on to from one that was joined late. Never saved.

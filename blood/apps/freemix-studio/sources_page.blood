@@ -44,12 +44,23 @@ priv struct SourcesPageState {
     flight: Option<u64> = .None
     tokens: u64 = 0
     epoch: u64 = 0
-    again: u64 = 0
+    again: Option<SourcesPageOrder> = .None
     again_until: u64 = 0
     note: freemix.ui.GuideText = freemix.ui.GuideText { en: "", es: "" }
 }
 
-priv struct SourcesPageOrder { token: u64, action: freemix.protocol.AdmissionAction }
+/// The exact edit the operator reviewed. Revocation also binds the inputs
+/// that would go dark, which can change without an admission edit.
+priv struct SourcesPageOrder { token: u64, action: freemix.protocol.AdmissionAction, inputs: Vec<u64> = [] }
+
+priv fn sources_same_order(order: SourcesPageOrder, status: freemix.protocol.AdmissionMessage) -> bool {
+    match order.action {
+        .Admit { version, .. } | .Check { version, .. } => version == status.version,
+        .Revoke { version, admission } =>
+            version == status.version && (status.rows.any { row => row.id == admission && row.inputs == order.inputs }),
+        _ => false,
+    }
+}
 
 priv const SOURCES_KINDS: [str; 9] = ["network", "login", "omt", "sender", "camera", "sound", "screen", "window", "files"]
 
@@ -81,12 +92,22 @@ priv fn sources_row(data: SourcesPageData, id: u64) -> Option<freemix.protocol.A
 }
 
 /// Follows the session. Call once per pass, before any press.
+priv fn sources_review_current(s: SourcesPageState, data: SourcesPageData, now_ms: u64) -> bool {
+    if s.epoch != data.epoch || now_ms >= s.again_until || !data.current || data.role != .Some(.Admin) { return false }
+    let .Some(order) = s.again else { return false }
+    let .Revoke { admission, .. } = order.action else { return false }
+    admission == s.chosen && data.status is .Some(status) && sources_same_order(order, status)
+}
+
 priv fn sources_sync(mut s: SourcesPageState, data: SourcesPageData, now_ms: u64) {
+    if s.again.is_some() && !sources_review_current(s, data, now_ms) {
+        s.again = .None
+        s.note = sources_none()
+    }
     if s.epoch != data.epoch {
         s.epoch = data.epoch
         if s.flight.is_some() { sources_unsure(mut s) }
     }
-    if now_ms >= s.again_until { s.again = 0 }
     if !data.current { return }
     let .Some(status) = data.status else { return }
     if s.watched != 0 {
@@ -110,8 +131,8 @@ priv fn sources_sync(mut s: SourcesPageState, data: SourcesPageData, now_ms: u64
 }
 
 /// The address or path leaves the window once it is saved.
-priv fn sources_clear(mut s: SourcesPageState) {
-    s.name = ""
+priv fn sources_clear(mut s: SourcesPageState, keep_name: bool = false) {
+    if !keep_name { s.name = "" }
     s.target = ""
     s.extra = ""
     s.second = ""
@@ -121,10 +142,8 @@ priv fn sources_clear(mut s: SourcesPageState) {
 priv fn sources_kind(mut s: SourcesPageState, kind: str) {
     if s.kind == kind { return }
     s.kind = kind.clone()
-    // They mean something else now.
-    s.extra = ""
-    s.second = ""
-    s.options = 0
+    // A device key, URL or login path must not become another kind's target.
+    sources_clear(mut s, true)
 }
 
 priv fn sources_unsure(mut s: SourcesPageState) {
@@ -198,8 +217,8 @@ priv fn sources_form(s: SourcesPageState) -> Result<freemix.protocol.AdmissionSo
 priv fn sources_plan(s: SourcesPageState, data: SourcesPageData, tag: i64) -> Result<freemix.protocol.AdmissionAction, freemix.ui.GuideText> {
     let why = sources_blocked(s, data)
     if !why.en.is_empty() { return .Err(why) }
-    // The link fills in the version of the list on the page.
-    let version: str = "check"
+    let .Some(status) = data.status else { return .Err(why) }
+    let version = status.version.clone()
     match tag {
         AM_ADMIT => {
             if s.watched != 0 { return .Err(freemix.ui.guide_text("The server still looks at the last source.", "El servidor aún revisa la última fuente.")) }
@@ -231,18 +250,20 @@ priv fn sources_press(mut s: SourcesPageState, data: SourcesPageData, tag: i64, 
         .Ok(value) => value,
         .Err(why) => { s.note = why; return .None }
     }
-    if tag == AM_REVOKE && (s.again != s.chosen || now_ms >= s.again_until) {
-        s.again = s.chosen
+    let order = SourcesPageOrder { token: s.tokens + 1, action }
+    if tag == AM_REVOKE && sources_row(data, s.chosen) is .Some(row) { order.inputs = row.inputs.clone() }
+    if tag == AM_REVOKE && !sources_review_current(s, data, now_ms) {
+        let used = order.inputs.len()
+        s.again = .Some(move order)
         s.again_until = now_ms.saturating_add(SOURCES_AGAIN_MS)
-        let used: u64 = if sources_row(data, s.chosen) is .Some(row) { row.inputs.len() } else { 0 }
         s.note = freemix.ui.guide_text("Press again to revoke number ${s.chosen}. ${used} inputs that use it go dark at once.", "Pulsa otra vez para revocar el número ${s.chosen}. Las entradas que lo usan (${used}) se quedan sin imagen al instante.")
         return .None
     }
-    s.again = 0
-    s.tokens += 1
+    s.again = .None
+    s.tokens = order.token
     s.flight = .Some(s.tokens)
     s.note = sources_none()
-    .Some(SourcesPageOrder { token: s.tokens, action })
+    .Some(move order)
 }
 
 /// False: nobody waits for this answer.

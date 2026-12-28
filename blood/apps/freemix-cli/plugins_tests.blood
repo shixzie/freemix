@@ -31,7 +31,7 @@ priv fn pn_show() -> freemix.engine.ShowState {
 priv fn pn_plan(show: freemix.engine.ShowState, role: freemix.protocol.Role, command: freemix.protocol.PluginDeskCommand)
     -> Result<freemix.control.ControlCommandPlan, freemix.control.ControlRefusal> {
     match freemix.control.plugin_desk_plan(command, show, pn_caller(role)) {
-        .Ok(edit) => .Ok(freemix.control.ControlCommandPlan { commands: [.SetInputPlugins { edit }] }),
+        .Ok(edit) => .Ok(freemix.control.ControlCommandPlan.one(.SetInputPlugins { edit })),
         .Err(why) => .Err(why),
     }
 }

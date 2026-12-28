@@ -1,0 +1,76 @@
+namespace freemix.plugins
+
+// An author's entire processor: one stereo frame of lookahead and a gain.
+// No reference processor, framing or host lifecycle code.
+priv struct ExampleAudio { gain: f32, l: f32 = 0.0, r: f32 = 0.0 }
+
+priv fn example_setup(setup: AudioPluginSetup) -> Option<(ExampleAudio, u32)> {
+    if setup.state.len() != 1 || setup.state[0] > 4 || !setup.parameters.is_empty() { return .None }
+    .Some((ExampleAudio { gain: setup.state[0].to_f32() }, 1u32))
+}
+
+priv fn example_block(mut p: ExampleAudio, mut samples: [f32]) {
+    for i in 0..samples.len() / 2 {
+        let (left, right) = (samples[i * 2], samples[i * 2 + 1])
+        samples[i * 2] = p.l
+        samples[i * 2 + 1] = p.r
+        p.l = left * p.gain
+        p.r = right * p.gain
+    }
+}
+
+priv layer AudioFragments: std.sys.Stdio needs { std.sys.Stdio } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Stdio.read_in_max(mut into, 3)? }
+    ..
+}
+
+priv fn example_send(mut bytes: Vec<u8>, id: u64, move data: Vec<u8>) fails { IpcError } {
+    let encoded = encode_frame(IpcMessage { id, payload: move data }, audio_ipc_limits())?
+    bytes.push_bytes(encoded.view_of())
+}
+
+test "plugin SDK: fragmented setup, stateful blocks and refused edits preserve exact latency and samples" {
+    provide { std.sys.Stdio.Capture } {
+        let input: Vec<u8> = []
+        let setting = AudioPluginSetup { plugin: "example.echo", state_version: 2, latency_limit: 1, state: [2u8] }
+        example_send(mut input, 10, encode_host_hello(AUDIO_API_MAJOR, AUDIO_API_MINOR))?
+        example_send(mut input, 11, encode_audio_setup(setting))?
+        example_send(mut input, 12, encode_audio_block([0.25f32, -0.5]))?
+        example_send(mut input, 13, encode_audio_setup(AudioPluginSetup { state: [3u8], latency_limit: 0, ..setting.clone() }))?
+        example_send(mut input, 14, encode_audio_setup(AudioPluginSetup { state: [5u8], ..setting.clone() }))?
+        example_send(mut input, 15, encode_audio_setup(AudioPluginSetup { state_version: 3, ..setting.clone() }))?
+        example_send(mut input, 16, encode_audio_setup(AudioPluginSetup { plugin: "different", ..setting.clone() }))?
+        example_send(mut input, 17, encode_audio_block([0.5f32, 0.25, 0.0, 0.0]))?
+        example_send(mut input, 18, encode_host_shutdown())?
+        std.sys.Stdio.Capture.feed(input.view_of())
+        provide { AudioFragments } {
+            assert serve_audio<ExampleAudio>("example.echo", 2, example_setup, example_block)?
+        }
+        let replies = decode_all(std.sys.Stdio.Capture.stdout_bytes().view_of(), audio_ipc_limits())?
+        assert replies.len() == 9
+        for i in 0..replies.len() { assert replies[i].id == i + 10 }
+        assert decode_child_signal(replies[0].payload) == .Ready
+        assert replies[1].payload == encode_child_reply(HOST_MSG_AUDIO_SETUP, true, "latency 1")
+        assert replies[2].payload == encode_child_rack([0.0f32, 0.0])
+        for i in 3..7u64 { assert decode_child_signal(replies[i].payload) is .Reply { ok: false, .. } }
+        assert replies[7].payload == encode_child_rack([0.5f32, -1.0, 1.0, 0.5])
+    }
+}
+
+test "plugin SDK: a bad hello, reused id or nonfinite audio ends the worker" {
+    for bad in 0..3u64 {
+        provide { std.sys.Stdio.Capture } {
+            let input: Vec<u8> = []
+            example_send(mut input, 9, encode_host_hello(AUDIO_API_MAJOR, if bad == 0 { 99 } else { AUDIO_API_MINOR }))?
+            if bad > 0 {
+                let setting = AudioPluginSetup { plugin: "example.echo", state_version: 2, latency_limit: 1, state: [2u8] }
+                example_send(mut input, if bad == 1 { 9 } else { 10 }, encode_audio_setup(setting))?
+            }
+            if bad == 2 { example_send(mut input, 11, encode_audio_block([std.f32.from_bits(0x7fc0_0000), 0.0]))? }
+            std.sys.Stdio.Capture.feed(input.view_of())
+            assert !serve_audio<ExampleAudio>("example.echo", 2, example_setup, example_block)?
+            let replies = decode_all(std.sys.Stdio.Capture.stdout_bytes().view_of(), audio_ipc_limits())?
+            assert replies.len() == bad + 1 && decode_child_signal(replies[bad].payload) is .Fatal { .. }
+        }
+    }
+}

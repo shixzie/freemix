@@ -62,12 +62,24 @@ priv fn open_movie_ahead(binding: MovieBinding, playback: freemix.playback.Media
     handle
 }
 
+priv fn movie_waiting(feed: Feed, frame: u64) -> bool {
+    feed.ahead.reader is .Some(r) && r.frame == frame && feed.status.settings == .Some(r.settings) && feed.sound.now == feed.sound.want
+}
+
+priv fn ahead_ready(live: MediaState, movie: freemix.engine.MovieAhead) -> bool needs { freemix.live_source.Sources } {
+    for feed in live.feeds {
+        if feed.id != movie.input || feed.closed || !movie_waiting(feed, movie.frame) { continue }
+        let .Some(reader) = feed.ahead.reader else { return false }
+        let .Ok(state) = (try freemix.live_source.Sources.status(reader.handle)) else { return false }
+        return state.ready && state.paused
+    }
+    false
+}
+
 /// Continues the feed at `frame`, with the reader that waits there if there is one.
 priv fn cue_movie(mut feed: Feed, show: freemix.engine.ShowState, playback: freemix.playback.MediaPlayback, frame: u64)
     needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
-    let ready = false
-    if feed.ahead.reader is .Some(r) { ready = r.frame == frame && feed.status.settings == Option.Some(r.settings) && feed.sound.now == feed.sound.want }
-    if ready && feed.ahead.reader.take() is .Some(next) {
+    if movie_waiting(feed, frame) && feed.ahead.reader.take() is .Some(next) {
         let _ = try freemix.live_source.Sources.close(feed.handle)
         feed.handle = next.handle
         feed.paused = true

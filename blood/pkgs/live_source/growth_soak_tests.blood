@@ -1,0 +1,113 @@
+namespace freemix.live_source
+
+// IN-003. The short pass uses the same writer, reader and checks as the
+// four-hour run. Set FM_GROW_SECONDS=14400, BLOOD_NO_VERDICT_CACHE=1 and
+// FM_REQUIRE_FFMPEG=1 for the latter, with --timeout 14700 --show-output.
+
+priv const NUMBERED_CANVAS: Canvas = Canvas { width: 160, height: 32, rate: freemix.types.FPS_25 }
+
+/// Each picture carries its own 20-bit frame number across the top, and
+/// the opposite bits below. A missing frame followed by a repeat would be
+/// invisible to a check of timestamps or counts alone.
+priv fn numbered_writer(path: str, duration: u64) -> u64 needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let source = "color=c=black:size=160x32:rate=25:duration=${duration},geq=lum='16+219*mod(floor(N/pow(2,floor(X/8)))+floor(Y/16),2)':cb=128:cr=128"
+    freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: "ffmpeg"
+        args: ["-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i", source,
+            "-c:v", "mpeg2video", "-threads", "1", "-g", "25", "-q:v", "2", "-flush_packets", "1", path.clone()]
+    })?
+}
+
+priv fn numbered_picture(b: Block, expected: u64) needs { std.sys.Stdio } {
+    let .Some(frame) = b.image else { return assert false }
+    assert frame.data.len() == 160 * 32 * 4
+    let number: u64 = 0
+    for bit in 0..20u64 {
+        let place = (160 * 8 + bit * 8 + 4) * 4
+        let high = frame.data[place] > 127
+        assert high != (frame.data[place + 160 * 16 * 4] > 127)
+        if high { number += 1u64 << bit.to_u32() }
+    }
+    if number != expected || b.position_ms != expected * 40 {
+        std.sys.Stdio.eprintln("growing recording expected=${expected} decoded=${number} position_ms=${b.position_ms}")
+        assert false
+    }
+}
+
+/// Poll between output ticks so the decoder can refill its bounded queue.
+/// A stalled writer or reader fails here without waiting out the full run.
+priv fn numbered_read(id: u64, due_ns: u64) -> Block needs { Sources, std.sys.Clock, std.sys.Stdio } fails { SourceError } {
+    let until = std.sys.Clock.now() + 15_000 * NS_PER_MS
+    while std.sys.Clock.now() < until {
+        Sources.poll(2)
+        if std.sys.Clock.now() >= due_ns {
+            let b = Sources.read(id, 0)?
+            if b.state == .Playing || b.state == .Ended { return move b }
+            if b.state is .Failed { error } { fail error }
+        }
+        std.sys.Clock.sleep(std.time.millis(8))
+    }
+    std.sys.Stdio.eprintln("growing recording stalled at ${Sources.status(id)?.position_ms} ms")
+    fail SourceError.Stalled
+}
+
+priv fn numbered_play(id: u64, total: u64, started: u64) needs { Sources, std.sys.Clock, std.sys.Stdio } fails { SourceError } {
+    let generation = Sources.status(id)?.generation
+    let last_size: u64 = 0
+    let changes: u64 = 0
+    for n in 0..total {
+        let b = numbered_read(id, started + (2_000 + n * 40) * NS_PER_MS)?
+        assert b.state == .Playing && b.generation == generation
+        numbered_picture(b, n)
+        let status = Sources.status(id)?
+        let .Some(g) = status.growth else { return assert false }
+        assert status.dropped == 0 && status.lost == 0 && status.last_error.is_none()
+        assert g.file_bytes >= last_size && (g.complete || b.position_ms * 1000 <= g.available_us)
+        if !g.complete && g.file_bytes > last_size { changes += 1 }
+        last_size = g.file_bytes
+        if n % 15_000 == 0 {
+            std.sys.Stdio.eprintln("growing recording frame=${n}/${total} bytes=${last_size} measurements=${g.refreshes} changes=${changes}")
+        }
+    }
+    assert numbered_read(id, 0)?.state == .Ended
+    assert changes > 1 && Sources.status(id)?.growth is .Some(g) && g.complete
+    let elapsed = (std.sys.Clock.now() - started) / NS_PER_MS
+    assert elapsed >= total * 40 && elapsed <= total * 40 + 30_000
+    std.sys.Stdio.eprintln("growing recording frames=${total} elapsed_ms=${elapsed} bytes=${last_size} changes=${changes}")
+}
+
+test "growing recording: every numbered frame arrives once during capture and twenty seeks return the exact picture" {
+    provide { Host, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let duration = std.num.parse_u64(std.sys.Env.var("FM_GROW_SECONDS") ?? "6")?
+        assert duration >= 6 && duration <= 14_400
+        if !run("ffmpeg", ["-version"])? || !run("ffprobe", ["-version"])? {
+            skip_without_ffmpeg()?
+            return
+        }
+        let dir = std.test.TempDir.with_prefix("fm-numbered")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.test.TempDir.path(dir), "live.ts")
+        let started = std.sys.Clock.now()
+        let writer = numbered_writer(path, duration)?
+        defer { let _ = try freemix.process.Processes.abort(writer) }
+        while std.sys.Clock.now() < started + 5_000 * NS_PER_MS {
+            if std.sys.Fs.exists(path)? && std.sys.Fs.lstat(path)?.len >= 8_000 { break }
+            let _ = freemix.process.Processes.wait(writer, false, 10)?
+            assert !(freemix.process.Processes.poll_once(writer)?.phase is .Exited { .. })
+        }
+        assert std.sys.Fs.lstat(path)?.len >= 8_000
+        let id = Sources.open(SourceSpec { input: clips([path.clone()], false), video: .Some(NUMBERED_CANVAS),
+            growth: .Some(Growth { refresh_ms: 500, idle_refreshes: 5, edge_offset_ms: 400 }) })?
+        defer { let _ = try Sources.close(id) }
+        let total = duration * 25
+        numbered_play(id, total, started)?
+        assert freemix.process.Processes.poll_once(writer)?.phase is .Exited { exit: .Code { code: 0 } }
+        assert Sources.status(id)?.growth is .Some(g) && g.file_bytes == std.sys.Fs.lstat(path)?.len
+        for i in 0..20u64 {
+            let target = (i * 17 % 20) * (total - 1) / 19
+            Sources.seek(id, 0, target * 40)?
+            numbered_picture(numbered_read(id, 0)?, target)
+        }
+        std.sys.Stdio.eprintln("growing recording verified 20/20 exact seeks")
+    } } }
+}

@@ -553,6 +553,7 @@ priv fn deck_label(action: DeckAction) -> str {
             .Live { input, live } => if live { "Live video on ${input.value}" } else { "Replay on ${input.value}" },
             .PlaylistSet { input, entries } => if entries.is_empty() { "Clear playlist of ${input.value}" } else { "Playlist of ${input.value}" },
             .PlaylistFromList { input, list } => "List ${list} on ${input.value}",
+            .PlaylistFromBin { input, bin } => "Bin ${bin} on ${input.value}",
             .PlaylistNext { input } => "Next on ${input.value}",
             .PlaylistPrev { input } => "Previous on ${input.value}",
             .Library { change } => match change {
@@ -561,6 +562,7 @@ priv fn deck_label(action: DeckAction) -> str {
                 .Copy { event, .. } => "Copy event ${event}", .Retime { event, .. } => "Move marks of event ${event}"
                 .AddBin { name } => "Add bin ${name}", .RenameBin { bin, .. } => "Rename bin ${bin}", .DeleteBin { bin } => "Delete bin ${bin}"
                 .Place { bin, .. } => "Put in bin ${bin}", .Take { bin, .. } => "Take out of bin ${bin}"
+                .PlaylistSpeed { event, speed } => "Play event ${event} at ${speed.percent()}% in bins"
             },
             .Return { input, to } => "Return Program from ${input.value} to ${to.value}",
         },

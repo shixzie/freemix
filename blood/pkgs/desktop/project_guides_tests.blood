@@ -1,0 +1,116 @@
+namespace freemix.desktop
+
+priv fn layer_test_png(width: u64, height: u64) -> Vec<u8> {
+    let rgba = Vec.filled(4 * width * height, 0u8)
+    for x in 0..width {
+        let i = 4 * (width * (height / 2) + x)
+        rgba[i] = 255
+        rgba[i + 1] = 255
+        rgba[i + 3] = 255
+    }
+    CanvasImage { width: width.to_u32(), height: height.to_u32(), rgba: move rgba }.to_png() ?? Vec.new()
+}
+
+test "monitor guides: viewers can follow the project on either monitor and save only their switch" {
+    let desk = color_desk()
+    desk.role = "viewer"
+    let before = buses(desk)
+    let action = shortcut(38, 0, false)
+    assert action == .ProjectGuides && entries().any { item => item.key == "j" && item.action == action }
+    let ticked = true
+    let reference = Reference {}
+    provide { std.sys.Clock.Live } {
+        assert consume_workspace(mut desk, mut reference, pictures_on(), action, 0, mut ticked)
+    }
+    assert desk.pending.is_none()
+    assert checked(desk.look, action) && desk.look.program && desk.look.preview
+    let area = box_at(0.0, 0.0, 800.0, 560.0)
+    assert visible_marks(desk.look, false, area) == 0 && !checked(desk.look, .ActionSafe)
+    assert monitor_label(desk.look, true).contains("project guides")
+    assert layout(desk, area).any { item => item.action == .GuideBus(false) && speak(item).contains("waiting") }
+    assert look_action(mut desk.look, .GuideBus(false)) && !desk.look.preview && desk.look.program
+    assert workspace_action(mut desk, .StoreView)
+    let .Ok(views) = workspaces_decode(std.bytes.of_str(workspaces_encode(desk.work.saved)).view_of()) else { return assert false }
+    let .Some(saved) = views[station_index(.Color)] else { return assert false }
+    assert saved.look.project_guides && saved.look.program && !saved.look.preview
+    assert look_action(mut desk.look, .TitleSafe) && !desk.look.project_guides && desk.look.title_safe
+    assert !checked(desk.look, .ProjectGuides) && visible_marks(desk.look, true, area) == 8 && buses(desk) == before
+}
+
+test "monitor guides: static scenes share one authenticated layer until the project changes" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Clock.Live } {
+        let desk = online(8)
+        let headers = http.ClientHeaders.new()
+        headers.append("X-FreeMix-Revision", "73")?
+        let payload = layer_test_png(8, 4)
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/api/monitor/guides" }, 200, headers, payload.clone()))
+        let jobs = std.sync.Channel.new<Job>(1)
+        let replies = std.sync.Channel.new<Reply>(1)
+        request_layer(mut desk, jobs, 0)
+        assert desk.layer.phase == .Needed && jobs.try_recv().is_err()
+        assert look_action(mut desk.look, .ProjectGuides)
+        request_layer(mut desk, jobs, 1)
+        assert desk.layer.phase == .Loading
+        jobs.close()
+        worker(test_endpoint(), jobs, replies)
+        let reply = replies.try_recv()
+        replies.close()
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move replies)
+        let .Ok(.Guides(stamp, layer)) = reply else { return assert false }
+        assert http.ClientStubCtrl.requests().len() == 1 && layer == payload
+        assert current_layer(mut desk, stamp, layer.view_of(), 2)
+        desk.layer.phase = .Ready
+        desk.layer.png = move layer
+        let status = fixture(8)
+        status.frame += 100
+        accept(mut desk, Probe { status: .Some(status.clone()) }, 3, false)
+        assert desk.layer.phase == .Ready
+        let traffic = pictures_on()
+        let picture = box_at(90.0, 50.0, 320.0, 160.0)
+        assert layer_box(desk, traffic.preview, false, picture) == picture && layer_box(desk, traffic.program, true, picture) == picture
+        traffic.preview.png = flat(16, 8, 0, 0, 0)
+        assert layer_box(desk, traffic.preview, false, picture) == no_box()
+        status.revision += 1
+        accept(mut desk, Probe { status: .Some(status) }, 4, false)
+        assert desk.layer.phase == .Needed && layer_box(desk, traffic.program, true, picture) == no_box()
+    }
+}
+
+test "monitor guides: a late layer cannot follow a reconnect or a different revision" {
+    let desk = online(8)
+    let mask = layer_test_png(8, 4)
+    let valid = MonitorStamp { revision: 73 }
+    desk.layer.phase = .Loading
+    accept(mut desk, Probe {}, 3, false)
+    accept(mut desk, Probe { status: .Some(fixture(8)) }, 4, false)
+    assert desk.layer.phase == .Draining
+    assert !current_layer(mut desk, .Some(valid), mask.view_of(), 5) && desk.layer.phase == .Needed
+    for stale in [Option.Some(MonitorStamp { revision: 72 }), .Some(MonitorStamp { revision: 74 }),
+        .Some(MonitorStamp { revision: 73, input: .Some(42) }), .None] {
+        desk.layer.phase = .Loading
+        assert !current_layer(mut desk, stale, mask.view_of(), 6) && desk.layer.due > 6
+    }
+    desk.layer.phase = .Loading
+    assert !current_layer(mut desk, .Some(valid), layer_test_png(321, 180).view_of(), 7)
+}
+
+// The yellow line crosses the sampled blue pixel. It must not get into the
+// worker's picture or its RGB scope, even at the minimum window size.
+priv fn layer_window_test(mut desk: Desk, traffic: Traffic, canvas: Surface, tiles: Vec<Tile>, area: Rect)
+    needs { AppKit } {
+    let before = desk.sample
+    let picture = picture_box(monitor_box(desk.look, tiles[0].rect, false), traffic.preview.png, true)
+    let spots = Spots { preview: picture, program: no_box() }
+    assert look_action(mut desk.look, .ProjectGuides)
+    desk.layer.phase = .Loading
+    accept_layer(mut desk, canvas, .Some(MonitorStamp { revision: 73 }), layer_test_png(256, 144), 10)
+    paint_layer(mut desk, traffic, canvas, spots)
+    assert desk.layer.phase == .Ready && desk.layer.painted == spots && AppKit.image_of(canvas.guides[0]).is_some()
+    assert AppKit.bounds(canvas.guides[0]).w == picture.w && AppKit.bounds(canvas.guides[0]).h == picture.h
+    assert desk.sample == before && rgba_at(traffic.preview.png, 128, 72) == [32u8, 120, 170, 255]
+    assert layout(desk, area).any { item => item.action == .GuideBus(false) && item.title == "Project ✓" }
+    assert look_action(mut desk.look, .GuideBus(false))
+    paint_layer(mut desk, traffic, canvas, spots)
+    assert AppKit.bounds(canvas.guides[0]).w == 0.0 && AppKit.image_of(canvas.scope).is_some()
+}

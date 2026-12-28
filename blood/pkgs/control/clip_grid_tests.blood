@@ -1,0 +1,131 @@
+namespace freemix.control
+
+priv fn cg_order(key: str, revision: u64, operation: freemix.protocol.ClockDeskCommand) -> freemix.protocol.CommandMessage
+    fails { freemix.protocol.WireError } {
+    aat_cmd(key, .Some(revision), .ProductionClock { operation: operation.clone() })?
+}
+
+priv fn cg_stage(mut core: ControlCore) needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
+    fails { freemix.protocol.WireError, freemix.ingress.AuthorityError } {
+    let editor = pc_caller(.Graphics)
+    let _ = aat_commit(mut core, editor, "output", .ProductionClock { operation: .Grid { edit: .Output { output: 4 } } })?
+    for (n, pad) in [
+        (1u64, freemix.types.ClipPad { layer: 1, column: 1, input: 3, trigger: .Hold }),
+        (2, freemix.types.ClipPad { layer: 1, column: 2, input: 3, trigger: .Toggle }),
+        (3, freemix.types.ClipPad { layer: 4, column: 2, input: 1, trigger: .OneShot, beats: 2 }),
+    ] {
+        let _ = aat_commit(mut core, editor, "bind${n}", .ProductionClock { operation: .Grid { edit: .Bind { pad } } })?
+    }
+    let settings = freemix.types.ClipMix { group: .B, opacity: 215, blend: .Exclusion, contrast: -32 }
+    let _ = aat_commit(mut core, editor, "mix", .ProductionClock { operation: .Grid { edit: .Mix { layer: 4, settings } } })?
+    cg_sources(mut core, .Some(.Unavailable))
+}
+
+priv fn cg_sources(mut core: ControlCore, issue: Option<freemix.types.ClipReason>) {
+    core.engine.runtime_update { mut show =>
+        if show.clip_grid.take() is .Some(grid) {
+            grid.sources = [
+                freemix.engine.ClipSource { input: 1, generation: show.inputs[0].generation, pictures: 20, issue },
+                freemix.engine.ClipSource { input: 3, generation: show.inputs[2].generation },
+            ]
+            show.clip_grid = .Some(move grid)
+        }
+    }
+}
+
+test "live grid: editor owns the saved grid, operator owns performance, reopen forgets live voices" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        let op = pc_caller(.Operator)
+        let editor = pc_caller(.Graphics)
+        let output = cg_order("output", 0, .Grid { edit: .Output { output: 4 } })?
+        assert recovery_submit(mut core, op, output)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+        let bad = cg_order("bad", 0, .Grid { edit: .Output { output: 1 } })?
+        assert recovery_submit(mut core, editor, bad)? is .Rejected { .. }
+        cg_stage(mut core)?
+        let .Some(g) = clock_page(core)?.clip_grid else { assert false; return }
+        assert g.grid.layers[3].contrast == -32 && g.issues == [freemix.types.ClipIssue { input: 1, reason: .Unavailable }].to_vec()
+        let press = cg_order("press", 5, .PlayGrid { action: .Press { column: 1 } })?
+        assert recovery_submit(mut core, pc_caller(.Viewer), press)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+        let first = recovery_submit(mut core, op, press)?
+        assert first is .Accepted { revision: 6, .. }
+        assert recovery_submit(mut core, op, press)? == first
+        let _ = aat_commit(mut core, op, "xf", .ProductionClock { operation: .PlayGrid { action: .Crossfade { position: 112 } } })?
+        let .Some(playing) = clock_page(core)?.clip_grid else { assert false; return }
+        assert playing.position == 112 && playing.voices.len() == 1 && playing.voices[0].press == 1
+        let clear = cg_order("clear", 7, .Grid { edit: .Clear })?
+        assert recovery_submit(mut core, editor, clear)? is .Rejected { .. }
+        let back = cc_recover()?
+        let .Some(saved) = clock_page(back)?.clip_grid else { assert false; return }
+        assert saved.position == 0 && saved.voices.is_empty() && saved.grid == g.grid
+        assert recovery_submit(mut back, op, press)? == first
+        assert clock_page(back)?.clip_grid is .Some(recovered) && recovered.voices.is_empty()
+    }
+}
+
+test "live grid: a missing last movie refuses a column intact and a stale release cannot stop its replacement" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        cg_stage(mut core)?
+        let op = pc_caller(.Operator)
+        let live = cg_order("live", 5, .PlayGrid { action: .Press { column: 1 } })?
+        assert recovery_submit(mut core, op, live)? is .Accepted { .. }
+        let blocked = cg_order("bad-column", 6, .PlayGrid { action: .Press { column: 2 } })?
+        assert recovery_submit(mut core, op, blocked)? is .Rejected { .. }
+        assert clock_page(core)?.clip_grid is .Some(read) && read.voices.len() == 1 && read.voices[0].column == 1
+        cg_sources(mut core, .None)
+        let arm = bt_order("next", 6, .Arm { quantum: .Beat, target: .Pad { column: 2 } })?
+        assert recovery_submit(mut core, op, arm)? is .Accepted { scheduled_frame: .Some(1015), .. }
+        bt_advance(mut core, 1014)
+        assert clock_page(core)?.clip_grid is .Some(prior) && prior.voices[0].column == 1
+        bt_advance(mut core, 1015)
+        let .Some(after) = clock_page(core)?.clip_grid else { assert false; return }
+        assert after.voices.len() == 2 && after.voices[0].press == after.voices[1].press && after.voices[1].frame == 0
+        let old = cg_order("old", 7, .PlayGrid { action: .Release { press: 1 } })?
+        assert recovery_submit(mut core, op, old)? is .Rejected { .. }
+        bt_advance(mut core, 1044)
+        assert clock_page(core)?.clip_grid is .Some(end) && end.voices[1].frame == 19
+        bt_advance(mut core, 1045)
+        assert clock_page(core)?.clip_grid is .Some(done) && done.voices.len() == 1 && done.voices[0].column == 2
+        let toggle = cg_order("toggle", 7, .PlayGrid { action: .Press { column: 2, layer: .Some(1) } })?
+        assert recovery_submit(mut core, op, toggle)? is .Accepted { .. }
+        assert clock_page(core)?.clip_grid is .Some(off) && off.voices.is_empty()
+    }
+}
+
+test "live grid: a seek checks the active press, prepared pictures and bounds before moving one layer" {
+    provide { CueClockTestHost } {
+        let core = bt_core()?
+        cg_stage(mut core)?
+        cg_sources(mut core, .None)
+        let op = pc_caller(.Operator)
+        let column = cg_order("play", 5, .PlayGrid { action: .Press { column: 2 } })?
+        assert recovery_submit(mut core, op, column)? is .Accepted { revision: 6, .. }
+        for (key, action) in [
+            ("stale", freemix.types.ClipAction.Seek { layer: 4, press: 2, frame: 0, hold: true }),
+            ("off-end", .Seek { layer: 4, press: 1, frame: 20, hold: true }),
+            ("no-voice", .Seek { layer: 2, press: 1, frame: 0, hold: true }),
+            ("live", .Seek { layer: 1, press: 1, frame: 0, hold: true }),
+        ] {
+            let bad = cg_order(key, 6, .PlayGrid { action })?
+            assert recovery_submit(mut core, op, bad)? is .Rejected { .. }
+        }
+        let seek = cg_order("scrub", 6, .PlayGrid { action: .Seek { layer: 4, press: 1, frame: 19, hold: true } })?
+        assert recovery_submit(mut core, pc_caller(.Viewer), seek)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+        let answer = recovery_submit(mut core, op, seek)?
+        assert answer is .Accepted { revision: 7, .. }
+        bt_advance(mut core, 1040)
+        let .Some(held) = clock_page(core)?.clip_grid else { assert false; return }
+        assert held.voices.len() == 2 && !held.voices[0].held
+        assert held.voices[1].frame == 19 && held.voices[1].held && held.voices[1].press == 1
+        let resume = cg_order("jump", 7, .PlayGrid { action: .Seek { layer: 4, press: 1, frame: 7, hold: false } })?
+        assert recovery_submit(mut core, op, resume)? is .Accepted { revision: 8, .. }
+        assert recovery_submit(mut core, op, seek)? == answer
+        bt_advance(mut core, 1041)
+        assert clock_page(core)?.clip_grid is .Some(jump) && !jump.voices[1].held && jump.voices[1].frame == 7
+        bt_advance(mut core, 1043)
+        assert clock_page(core)?.clip_grid is .Some(running) && running.voices[1].frame == 8
+        let back = cc_recover()?
+        assert clock_page(back)?.clip_grid is .Some(reopened) && reopened.voices.is_empty()
+    }
+}

@@ -178,6 +178,10 @@ priv struct Isolate {
     pointer: Option<Vec<u8>> = .None
     /// Wheel steps that wait for a busy helper.
     scroll: Option<(i64, i64)> = .None
+    // These can restrict an approved input, never expand its grant. Keep
+    // them through navigation and helper restarts, like the mute switch.
+    keyboard_disabled: bool = false
+    mouse_disabled: bool = false
     /// Events in the outbox, counted until it is empty.
     events: u64 = 0
     /// Addresses operators opened, the approved one first, and the one shown.

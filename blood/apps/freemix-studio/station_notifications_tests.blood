@@ -1,0 +1,185 @@
+namespace freemix_studio_main
+
+// All turns, including the "permission" callback, run against an in-memory
+// service. These tests never present an alert or contact a system service.
+priv service NoticeLog {
+    fn calls() -> Vec<str>
+    fn answer(status: freemix.devices.NotificationStatus)
+}
+
+priv layer NoticeFixture: freemix.devices.Notifications, NoticeLog {
+    let record: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    let reply: std.sync.Mutex<freemix.devices.NotificationStatus> = std.sync.Mutex.new(freemix.devices.NotificationStatus.Asking)
+    fn calls() -> Vec<str> { record.with { log => log.clone() } }
+    fn answer(status: freemix.devices.NotificationStatus) { reply.with { mut phase => phase = status } }
+    fn ask() -> freemix.devices.NotificationStatus {
+        record.with { mut log => log.push("ask") }
+        .Asking
+    }
+    fn poll() -> freemix.devices.NotificationStatus {
+        record.with { mut log => log.push("poll") }
+        reply.with { phase => phase }
+    }
+    fn post(title: str, detail: str) -> freemix.devices.NotificationStatus {
+        record.with { mut log => log.push("${title} / ${detail}") }
+        .Sending
+    }
+}
+
+priv fn stn_event(sequence: u64, at_ms: u64, rule: freemix.protocol.HealthAlertRule = .CpuSaturated,
+    severity: freemix.protocol.HealthSeverity = .Warning) -> freemix.protocol.HealthNotification {
+    freemix.protocol.HealthNotification { sequence, rule, severity, kind: .Firing, at_ms, value_milli: .Some(987) }
+}
+
+priv fn stn_page(event: freemix.protocol.HealthNotification) -> freemix.protocol.AlertPage {
+    let page = stt_alerts()
+    page.health.uptime_ms = event.at_ms
+    page.health.notifications = [event]
+    page.health.alerts = [freemix.protocol.HealthAlert { rule: event.rule, severity: event.severity, since_ms: event.at_ms,
+        value_milli: event.value_milli, acknowledged_until_ms: .None }]
+    move page
+}
+
+priv fn stn_mount() -> StationMount {
+    StationMount { alert_at: 1_000, data: freemix.ui.StationData { epoch: 1, online: true, alerts: .Some(stn_page(stn_event(1, 11))) } }
+}
+
+test "station notifications: no prompt on launch or snapshots, cancel ignores late permission, denial stays off" {
+    provide { NoticeFixture, StudioWords.BuiltIn } {
+        let jobs = std.sync.Channel.new<StationJob>(1)
+        let m = stn_mount()
+        station_notice_turn(mut m, .En, 1_000)
+        m.offscreen = true
+        station_mount_press(mut m, ST_NOTIFY, 1_005, jobs)
+        station_notice_turn(mut m, .En, 1_006)
+        assert !station_notice_enabled(m.notices) && NoticeLog.calls().is_empty()
+        m.offscreen = false
+        station_mount_press(mut m, ST_NOTIFY, 1_010, jobs)
+        station_notice_turn(mut m, .En, 1_012, 1_020)
+        assert NoticeLog.calls().is_empty()
+        station_notice_turn(mut m, .En, 1_020)
+        assert m.notices.phase == .Asking && station_notice_words(m.notices).0.es.contains("Cancelar")
+        m.data.online = false
+        station_mount_press(mut m, ST_NOTIFY, 1_030, jobs)
+        NoticeLog.answer(.Ready)
+        station_notice_turn(mut m, .En, 1_040)
+        assert !station_notice_enabled(m.notices) && NoticeLog.calls() == ["ask"].to_vec()
+        m.data.online = true
+        station_mount_press(mut m, ST_NOTIFY, 1_050, jobs)
+        station_notice_turn(mut m, .En, 1_050)
+        NoticeLog.answer(.Denied)
+        station_notice_turn(mut m, .En, 1_060)
+        station_notice_turn(mut m, .En, 1_070)
+        assert NoticeLog.calls() == ["ask", "ask", "poll"].to_vec() && jobs.try_recv() is .Err(.Empty)
+        assert m.notices.phase == .Denied && m.state.note.en.contains("System Settings") && m.state.note.es.contains("Ajustes del Sistema")
+    }
+}
+
+test "station notifications: permission establishes a baseline, one localised alert, a failed send never loops" {
+    provide { NoticeFixture, StudioWords.BuiltIn } {
+        let m = stn_mount()
+        assert station_wanted(m, .Hidden) == .Hidden && station_wanted(m, .Scenes) == .Scenes
+        station_notice_toggle(mut m)
+        station_notice_turn(mut m, .Es, 1_000)
+        // A firing that arrived while the user was deciding is history.
+        m.data.alerts = .Some(stn_page(stn_event(2, 100)))
+        NoticeLog.answer(.Ready)
+        station_notice_turn(mut m, .Es, 1_100)
+        assert station_wanted(m, .Hidden) == .Alerts && station_wanted(m, .Scenes) == .Full
+        assert station_notice_words(m.notices).0.es.contains("Desactivar")
+        m.data.alerts = .Some(stn_page(stn_event(3, 120, .InputLost, .Critical)))
+        m.alert_at = 1_120
+        station_notice_turn(mut m, .Es, 1_120)
+        assert m.notices.phase == .Sending && NoticeLog.calls() == ["ask", "poll", "FreeMix · Crítica / Entrada perdida"].to_vec()
+        NoticeLog.answer(.Failed)
+        station_notice_turn(mut m, .Es, 1_200)
+        station_notice_turn(mut m, .Es, 9_999)
+        assert m.notices.phase == .Failed && station_wanted(m, .Hidden) == .Hidden
+        assert NoticeLog.calls().len() == 4 && m.state.note.es.contains("detuvieron")
+    }
+}
+
+test "station notifications: coalesce bursts by severity, skip duplicates and rebase after reconnect" {
+    let w = NoticeWatch {}
+    let m = stn_mount()
+    assert station_notice_next(mut w, m.data, 1_000, 1_000).is_none()
+    let event = stn_event(2, 210)
+    m.data.alerts = .Some(stn_page(event))
+    assert station_notice_next(mut w, m.data, 1_100, 1_100) == .Some(event)
+    let best = stn_event(3, 220, .InputLost, .Critical)
+    let burst = stn_page(stn_event(4, 230))
+    burst.health.notifications = [best, stn_event(4, 230)]
+    burst.health.alerts.push(stn_page(best).health.alerts[0])
+    assert burst.health.is_valid()
+    m.data.alerts = .Some(move burst)
+    assert station_notice_next(mut w, m.data, 1_200, 1_200).is_none()
+    assert station_notice_next(mut w, m.data, 1_200, 4_100).is_none()
+    assert station_notice_next(mut w, m.data, 4_100, 4_100) == .Some(best)
+    assert station_notice_next(mut w, m.data, 7_100, 7_100).is_none()
+    m.data.epoch += 1
+    m.data.alerts = .Some(stn_page(stn_event(5, 300)))
+    assert station_notice_next(mut w, m.data, 7_200, 7_200).is_none()
+    m.data.alerts = .Some(stn_page(stn_event(1, 11)))
+    assert station_notice_next(mut w, m.data, 7_300, 7_300).is_none()
+    m.data.alerts = .Some(stn_page(stn_event(2, 13)))
+    assert station_notice_next(mut w, m.data, 7_400, 7_400) == .Some(stn_event(2, 13))
+}
+
+test "station notifications: skip resolved, acknowledged, silenced, stale and repeated announcements" {
+    let event = stn_event(2, 210)
+    let h = stn_page(event).health
+    assert station_notice_live(h, event, 0) && !station_notice_live(h, event, ST_NOTICE_FRESH_MS + 1)
+    for kind in [freemix.protocol.HealthNotificationKind.Reminder, .Resolved] {
+        let later = freemix.protocol.HealthNotification { kind, sequence: event.sequence + 1, ..event }
+        h.notifications = [event, later]
+        assert !station_notice_live(h, later, 0) && !station_notice_live(h, event, 0)
+    }
+    h.notifications = [event]
+    h.silences = [freemix.protocol.HealthSilence { rule: event.rule, until_ms: 500 }]
+    assert !station_notice_live(h, event, 0)
+    h.silences = []
+    h.alerts[0].acknowledged_until_ms = .Some(600)
+    assert !station_notice_live(h, event, 0)
+    h.alerts[0].acknowledged_until_ms = .None
+    h.uptime_ms += 1
+    h.alerts[0].since_ms = h.uptime_ms
+    assert !station_notice_live(h, event, 0)
+    h.alerts[0].since_ms = event.at_ms
+    h.uptime_ms += ST_NOTICE_FRESH_MS
+    assert !station_notice_live(h, event, 0)
+    h.alerts = []
+    h.uptime_ms = event.at_ms
+    assert !station_notice_live(h, event, 0)
+}
+
+test "station notifications: hidden Statistics receives matching pushes and only asks for alerts after a gap" {
+    provide { freemix.client.ClientTransport.Memory, std.sys.MemFs } {
+        let r = stt_open(.Viewer)?
+        // Finish the read already sent before the page hid.
+        let _ = td_sent()?
+        r.link.ask = .None
+        station_link_job(mut r.link, .Show(.Alerts), r.now)
+        let status = freemix.protocol.HealthStatusMessage { sequence: 5, server: td_server(), request_id: .None, health: stn_page(stn_event(8, 100)).health }
+        td_inject(.HealthStatus(status.clone()))?
+        stt_pass(mut r)?
+        assert r.page.data.alerts is .Some(page) && page.health == status.health && r.page.alert_at == r.now
+        assert td_sent()?.is_empty()
+        let wrong = status.clone()
+        wrong.sequence += 1
+        wrong.server.state_epoch += 1
+        wrong.health.uptime_ms += 1
+        td_inject(.HealthStatus(wrong.clone()))?
+        wrong.server = td_server()
+        wrong.request_id = .Some("not-ours")
+        td_inject(.HealthStatus(wrong.clone()))?
+        wrong.request_id = .None
+        wrong.sequence = 4
+        td_inject(.HealthStatus(move wrong))?
+        stt_pass(mut r)?
+        assert r.link.health_sequence == 5 && r.page.data.alerts is .Some(page) && page.health == status.health
+        r.now += ST_NOTICE_GAP_MS
+        stt_pass(mut r)?
+        let sent = td_sent()?
+        assert sent.len() == 1 && sent[0] is .StatisticsRequest(ask) && ask.action == .Alerts
+    }
+}

@@ -11,6 +11,7 @@ SECONDS = int(os.environ.get("STREAM_SECONDS", "40"))
 WIDE = os.environ.get("STREAM_SIZE", "1280x720")
 MOST_MS = float(os.environ.get("STREAM_BLOCKED_MS", "1"))
 FAILED = []
+TIMINGS = ("work_p50", "work_p99", "media_p99")
 
 
 def check(name, good, detail=""):
@@ -22,23 +23,35 @@ def check(name, good, detail=""):
 def stats(show):
     r = subprocess.run([BIN + "/freemix-cli", "remote", "127.0.0.1:%d" % show.control, "stats", "--json"], capture_output=True, text=True, timeout=60,
                        env=dict(show.env, FREEMIX_CONTROL_TOKEN=show.token), check=True)
-    return {row["metric"]: row["value"] for row in json.loads(r.stdout)["rows"] if row["metric"].startswith("show.")}
+    return timings(json.loads(r.stdout)["rows"])
+
+
+def timings(rows):
+    values = {row["metric"]: row.get("value") for row in rows if row["metric"].startswith("show.")}
+    for field in (*TIMINGS, "budget", "late", "skipped"):
+        value = values.get("show." + field)
+        if type(value) is not int or value < 0 or (field == "budget" and not value):
+            raise RuntimeError("missing or invalid show statistic " + field)
+    return values
 
 
 def measure(show, name, seconds):
     """The daemon's percentiles look back over its last frames, so the first ones of a phase are left out."""
-    begin, rows, states = time.time(), [], []
+    begin, rows, fifth = time.monotonic(), [], []
     first = stats(show)
-    while time.time() - begin < seconds:
+    while time.monotonic() - begin < seconds:
         time.sleep(2)
-        states.append(show.state(5)["state"])
-        if time.time() - begin >= min(12, seconds / 2):
+        fifth.append(show.state(5))
+        if time.monotonic() - begin >= min(12, seconds / 2):
             rows.append(stats(show))
     last = rows[-1]
-    out = {k: sorted(r["show." + k] or 0 for r in rows)[len(rows) // 2] / 1000 for k in ("work_p50", "work_p99", "media_p99")}
+    out = {k: sorted(r["show." + k] for r in rows)[len(rows) // 2] / 1000 for k in TIMINGS}
     out.update(late=last["show.late"] - first["show.late"], skipped=last["show.skipped"] - first["show.skipped"])
-    print("  %-24s work p50 %.2f p99 %.2f ms, media i/o p99 %.2f ms, of %.1f; late %d, skipped %d; the fifth was %s" % (
-        name, out["work_p50"], out["work_p99"], out["media_p99"], last["show.budget"] / 1000, out["late"], out["skipped"], ", ".join(dict.fromkeys(states))), flush=True)
+    out.update(peak=max(d["queued"] for d in fifth), reconnects=max(d["reconnects"] for d in fifth),
+               states=list(dict.fromkeys(d["state"] for d in fifth)))
+    print("  %-24s work p50 %.2f p99 %.2f ms, media i/o p99 %.2f ms, of %.1f, late %d, skipped %d, fifth queue peak %d, %s" % (
+        name, out["work_p50"], out["work_p99"], out["media_p99"], last["show.budget"] / 1000,
+        out["late"], out["skipped"], out["peak"], ", ".join(out["states"])), flush=True)
     return out
 
 
@@ -62,13 +75,19 @@ try:
     good.end()
     bad.end()
     program = show.program()
-    more = {k: held[k] - calm[k] for k in ("work_p50", "work_p99", "media_p99")}
+    more = {k: held[k] - calm[k] for k in TIMINGS}
+    check("the fifth receiver stayed live before the freeze", calm["states"] == ["live"] and calm["reconnects"] == 0)
+    check("the fifth receiver built a backlog and stalled or retried",
+          held["peak"] > 1 and ("congested" in held["states"] or held["reconnects"] > calm["reconnects"]))
     check("the show thread pays at most %.1f ms for the blocked receiver" % MOST_MS, max(more.values()) <= MOST_MS, ", ".join("%s %+.2f ms" % x for x in more.items()))
     check("no tick was late or skipped because of it", held["late"] <= calm["late"] and held["skipped"] <= calm["skipped"])
-    check("Program's own recording is whole", program.repeated == program.missing == 0, program.says())
-    check("the four others never noticed", all(d["state"] == "live" and d["reconnects"] == 0 and d["dropped"] == 0 for d in ends.values()))
+    frames = 2 * SECONDS * 30
+    check("Program covers both phases in order", program.count >= frames and program.repeated == program.missing == program.back == 0, program.says())
+    check("the four others never noticed", all(d["state"] == "live" and d["reconnects"] == d["dropped"] == d["repeated"] == 0 for d in ends.values()))
     takes = [lab.Take(f).beside(program) for f in good.takes()]
-    check("and their recordings are whole", len(takes) == 4 and all(t.whole() for t in takes), "; ".join(t.says() for t in takes))
+    check("and their recordings are whole and in sync across both phases",
+          len(takes) == 4 and all(t.whole() and t.count >= frames and t.in_sync() for t in takes),
+          "; ".join(t.says() for t in takes))
 finally:
     lab.end_all()
 if FAILED:

@@ -57,6 +57,7 @@ priv fn shortcut_saved_step(action: freemix.protocol.WireCueAction) -> Result<fr
         .Media { input, operation } => .Ok(.Media { input: shortcut_saved_target(input), operation: match operation {
             .Play => .Play, .Pause => .Pause, .Restart => .Restart, .Seek { frame } => .Seek { frame },
         } }),
+        .Visual { control: p } => .Ok(.Visual { control: p.clone() }),
         .RunScript { script } => .Ok(.Script { script }),
         .Preview { .. } => .Err(no_shortcut_action("a Preview selection")),
         .OverlayOff { .. } => .Err(no_shortcut_action("an overlay off")),
@@ -98,7 +99,7 @@ priv fn shortcut_public_step(action: freemix.model.CueAction) -> freemix.protoco
         .TitleOn { .. } => .TitleOn, .TitleOff { .. } => .TitleOff,
         .TitleText { .. } => .TitleText, .TitleNumber { .. } => .TitleNumber,
         .Media { .. } => .Media, .Page { .. } => .Page, .Stream { .. } => .Stream, .Overlay { .. } => .Overlay,
-        .AudioMute { .. } => .AudioMute, .AudioGain { .. } => .AudioGain,
+        .AudioMute { .. } => .AudioMute, .AudioGain { .. } => .AudioGain, .Visual { .. } => .Visual,
         .Script { .. } => .Script, .Cue { .. } => .Cue, .Wait { .. } | .Delay { .. } => .Wait,
     }
 }

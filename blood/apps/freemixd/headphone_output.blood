@@ -142,8 +142,9 @@ pub struct HeadphoneOutputStatus {
     fault: Option<str> = .None
     retries: u64 = 0
     buffered_frames: u64 = 0
-    /// Not yet accepted by the device. For a sink that is what
-    /// freemix-desktop measures, or the size of the pipe to pacat.
+    /// Already mixed and pulled, still on the way to the device. For a
+    /// sink count the unsent suffix plus the player's measurement (the
+    /// pipe size is our only estimate with pacat).
     in_flight_frames: u64 = 0
     /// How freemix-desktop's sound thread runs: realtime, realtime_kit, high or normal.
     @std.Json(omit_empty: true) priority: Option<str> = .None
@@ -429,7 +430,13 @@ priv fn describe_headphones(o: HeadphoneOutput) -> HeadphoneOutputStatus {
     status.trimmed_frames = holes.trimmed
     if o.stage != .Playing { return status }
     status.buffered_frames = o.queues[0].fill_frames()
-    status.in_flight_frames = if o.sink.is_some() { o.log.latency ?? SINK_PIPE } else { o.generated - o.packets * OUTPUT_PACKET }
+    if o.sink.is_some() {
+        // A write can stop anywhere in a frame. The player reports only
+        // whole frames, so the split frame belongs with its unsent tail.
+        let stride = o.channels * 4
+        let pending = (o.pending.len() - o.sent + stride - 1) / stride
+        status.in_flight_frames = pending + (o.log.latency ?? SINK_PIPE)
+    } else { status.in_flight_frames = o.generated - o.packets * OUTPUT_PACKET }
     status.priority = o.log.priority.clone()
     status.correction_ppm = o.queues[0].correction_ppm()
     status

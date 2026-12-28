@@ -184,8 +184,7 @@ priv fn mark_scenes(c: Canvas, show: freemix.engine.ShowState, mut feeds: Vec<fr
             if scene.animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
         for layer in scene.layers {
             if !layer.enabled { continue }
-            let .Ok(area) = (try layer_area(c, show, layer)) else { continue }
-            let .Ok(.Some(visible)) = (try frame_layer(opacity, area, show, scene, layer, at)) else { continue }
+            let .Ok(.Some((visible, _))) = (try frame_layer(opacity, c, show, scene, layer, at)) else { continue }
             match visible.source {
                 .Input { id: input } => mark_feed(.Input(input), mut feeds),
                 .Scene { id: child } => if !scenes.contains(child) { scenes.push(child) },
@@ -311,7 +310,9 @@ priv fn cell_picture_size(plan: freemix.compositor.MultiviewPlan, design: freemi
     fit_picture(w, h, design)
 }
 
-priv fn fit_picture(w: u64, h: u64, design: freemix.types.VideoDimensions) -> (u64, u64) {
+/// The picture inside a multiview cell, before centering and black bars.
+pub fn fit_picture(w: u64, h: u64, design: freemix.types.VideoDimensions) -> (u64, u64) {
+    if design.width == 0 || design.height == 0 { return (w, h) }
     if w * design.height <= h * design.width {
         (w, std.num.max(1u64, w * design.height / design.width))
     } else {

@@ -47,6 +47,35 @@ test "replay: saved intent cannot grant cameras, store access or an overlapping 
     }
 }
 
+test "replay roots: daemon grants require separate existing camera directories outside the project" {
+    provide { NativeTestHost } {
+        let tmp = std.test.TempDir.with_prefix("fmreplayfolders")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        let root = "${dir}/show.freemix"
+        let p = ensure_daemon_bundle(root)?.project
+        let first = "${dir}/first"
+        let second = "${dir}/second"
+        for folder in [first.clone(), second.clone(), "${dir}/out", "${dir}/first/nested", "${root}/private", "${dir}/music"] {
+            std.sys.Fs.make_dir_all(folder)?
+        }
+        std.sys.Fs.symlink(second, "${dir}/link")?
+        let opt = opt_serve(["serve", root.clone(), "--port", "8151", "--native-media", "--allow-replay", "1", "--allow-replay", "2",
+            "--replay-dir", "${dir}/master", "--replay-export-dir", "${dir}/out", "--replay-music-dir", "${dir}/music",
+            "--replay-camera-dir", "1=${first}", "--replay-camera-dir", "2=${second}", "--replay-audio-channels", "4"])?
+        let .Some(c) = replay_config(opt, p)? else { assert false; return }
+        assert c.store.camera_dirs.len() == 2 && c.store.camera_dirs[0].dir == first && c.store.camera_dirs[1].dir == second
+        assert c.store.audio_channels == 4
+        for other in [first.clone(), "${first}/nested", "${dir}/master", "${root}/private", "${dir}/out", "${dir}/music", "${dir}/link", "${dir}/missing"] {
+            let .Some(config) = opt.native.take() else { assert false; return }
+            config.replay_camera_dirs[1] = (2, other.clone())
+            opt.native = .Some(move config)
+            assert (try replay_config(opt, p)).is_err()
+        }
+        assert !std.sys.Fs.exists("${dir}/missing")?
+    }
+}
+
 priv fn replay_call(id: str, operation: freemix.protocol.ReplayOperation) -> freemix.protocol.CommandMessage {
     freemix.protocol.CommandMessage {
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(),
@@ -81,7 +110,7 @@ test "replay: the daemon drains a disconnected operator's disk command before ch
                 freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}) } {
                 let live = prepare_media(mut core, options)?
                 live.replay = .Some(move session)
-                provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
+                provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, TestMediaDriver, DaemonControlLayer(core, move live) } {
                     let end = scope {
                         let worker = fork { provide { std.sys.Env.Snapshot } { disk_worker()? } }
                         assert replay_ready()

@@ -1,0 +1,179 @@
+namespace freemix_studio_main
+
+// A pointer change goes into the same draft as typing in the percentage
+// fields. Only Save can turn the outline into a show edit.
+priv const MATTE_REACH: f64 = 8.0
+priv const MATTE_DRAG_HINT: str = "Drag points or use arrows. Shift-click an edge to add. Option-click a point to remove. / Arrastra puntos o usa flechas. Mayús-clic en un borde añade. Opción-clic en un punto quita."
+priv const MATTE_EMPTY_HINT: str = "Select a layer and press Rectangle to start a matte. / Elige una capa y pulsa Rectángulo para crear una máscara."
+
+// On release the point keeps keyboard focus. A replacement layer, another
+// operator's change or typing over the point ends the gesture.
+priv struct MatteGrip {
+    scene: u64
+    layer: freemix.protocol.WireSceneLayer
+    index: u64
+    before: MatteForm
+    current: MatteForm
+    from: freemix.desktop.CanvasPoint
+    vertex: freemix.desktop.CanvasPoint
+    held: bool = true
+}
+
+priv fn matte_holding(s: DesignerState) -> bool { s.grip is .Some(g) && g.held }
+
+priv fn matte_can_grab(s: DesignerState, c: MatteContext) -> bool {
+    if c.waiting || !matte_refusal(c).is_empty() { return false }
+    if matte_draft_at(s.mattes, c.scene, c.chosen) is .Some(i) {
+        let .Some(layer) = matte_layer(c, c.chosen) else { return false }
+        return matte_draft_issue(s.mattes.drafts[i], layer).is_none()
+    }
+    true
+}
+
+priv fn matte_grip_current(s: DesignerState, c: MatteContext, grip: MatteGrip) -> bool {
+    if s.section != .Matte || c.scene != grip.scene || c.chosen != grip.layer.id.value { return false }
+    if !matte_can_grab(s, c) || designer_layer(s) != .Some(grip.layer.clone()) { return false }
+    matte_shown(s.mattes, c, c.chosen) == grip.current
+}
+
+priv fn matte_refresh_grip(mut s: DesignerState, c: MatteContext) {
+    if s.grip is .Some(g) && !matte_grip_current(s, c, g) { s.grip = .None }
+}
+
+priv fn matte_polygon(form: MatteForm, layer: u32, active: Option<u64>) -> freemix.desktop.CanvasPolygon {
+    let points: Vec<freemix.desktop.CanvasPoint> = []
+    for pair in form.points {
+        let .Some(point) = matte_point(pair) else { return freemix.desktop.CanvasPolygon { layer } }
+        points.push(freemix.desktop.CanvasPoint { x: point.0.to_f64() / MATTE_UNIT.to_f64(), y: point.1.to_f64() / MATTE_UNIT.to_f64() })
+    }
+    freemix.desktop.CanvasPolygon { layer, points, active, invert: form.invert }
+}
+
+priv fn designer_matte_outline(s: DesignerState, c: MatteContext) -> Option<freemix.desktop.CanvasPolygon> {
+    if s.section != .Matte { return .None }
+    let active: Option<u64> = if s.grip is .Some(g) && matte_grip_current(s, c, g) { .Some(g.index) } else { .None }
+    .Some(matte_polygon(matte_shown(s.mattes, c, c.chosen), c.chosen, active))
+}
+
+priv fn matte_nearest_edge(a: freemix.desktop.CanvasPoint, b: freemix.desktop.CanvasPoint, at: freemix.desktop.CanvasPoint)
+    -> freemix.desktop.CanvasPoint {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let length2 = dx * dx + dy * dy
+    if length2 == 0.0 { return a }
+    let along = std.f64.clamp(((at.x - a.x) * dx + (at.y - a.y) * dy) / length2, 0.0, 1.0)
+    freemix.desktop.CanvasPoint { x: a.x + along * dx, y: a.y + along * dy }
+}
+
+// Hit radius is a constant number of view points at every zoom level.
+priv fn matte_hit(points: [freemix.desktop.CanvasPoint], at: freemix.desktop.CanvasPoint, edges: bool)
+    -> Option<(u64, freemix.desktop.CanvasPoint)> {
+    let best: Option<(u64, freemix.desktop.CanvasPoint)> = .None
+    let reach = MATTE_REACH
+    for i in 0..points.len() {
+        let target = if edges { matte_nearest_edge(points[i], points[(i + 1) % points.len()], at) } else { points[i] }
+        let distance = std.f64.hypot(target.x - at.x, target.y - at.y)
+        if distance < reach {
+            best = .Some((i, target))
+            reach = distance
+        }
+    }
+    best
+}
+
+priv fn matte_percent(unit: f64) -> str {
+    designer_decimal(std.f64.round(std.f64.clamp(unit, 0.0, 1.0) * MATTE_UNIT.to_f64()).to_i64(), 1)
+}
+
+priv fn matte_place(mut m: MatteState, c: MatteContext, mut g: MatteGrip, x: f64, y: f64) {
+    let pair = (matte_percent(x), matte_percent(y))
+    // A click without a drag preserves the exact spelling in both fields.
+    if matte_point(g.current.points[g.index]) == matte_point(pair) { return }
+    g.current.points[g.index] = move pair
+    matte_typed(mut m, c, c.scene, c.chosen, g.current)
+}
+
+// Shift inserts on the closest edge, including the closing edge. Escape
+// restores the pre-insertion form. Option removes only a hit vertex.
+priv fn matte_grab(mut s: DesignerState, c: MatteContext, at: freemix.desktop.CanvasPoint, mods: freemix.desktop.CanvasModifiers) -> bool {
+    let .Some(layer) = designer_layer(s) else { return false }
+    let .Some(from) = s.canvas.layer_fraction(c.chosen, at) else { return false }
+    let before = matte_shown(s.mattes, c, c.chosen)
+    let polygon = matte_polygon(before, c.chosen, .None)
+    let vertices = polygon.vertices(s.canvas)
+    let point = matte_hit(vertices, at, false)
+    let adding = mods.shift && !mods.option && point.is_none()
+    let .Some(hit) = if adding { matte_hit(vertices, at, true) } else { point } else { return false }
+    if !matte_can_grab(s, c) { return true }
+    if mods.option {
+        let _ = matte_press(mut s.mattes, c, MT_DROP + hit.0.to_i64())
+        return true
+    }
+    let .Some(vertex) = s.canvas.layer_fraction(c.chosen, hit.1) else { return true }
+    let index = hit.0
+    if adding {
+        let tag = MT_ADD + index.to_i64()
+        if !matte_enabled(s.mattes, c, tag) { return true }
+        let _ = matte_press(mut s.mattes, c, tag)
+        index += 1
+    }
+    let current = matte_shown(s.mattes, c, c.chosen)
+    if index >= current.points.len() { return true }
+    let grip = MatteGrip { scene: c.scene, layer, index, before, current, from, vertex }
+    if adding { matte_place(mut s.mattes, c, mut grip, vertex.x, vertex.y) }
+    s.grip = .Some(move grip)
+    true
+}
+
+priv fn matte_down(mut s: DesignerState, c: MatteContext, at: freemix.desktop.CanvasPoint, mods: freemix.desktop.CanvasModifiers) {
+    s.grip = .None
+    if matte_grab(mut s, c, at, mods) || mods.option || mods.shift { return }
+    let .Some(point) = s.canvas.viewport().to_canvas(at) else { return }
+    let hit = s.canvas.layer_at(point, 3.0 / s.canvas.viewport().scale())
+    if hit is .Some(id) { let _ = s.canvas.select([id]) } else { let _ = s.canvas.select([]) }
+}
+
+priv fn matte_move(mut s: DesignerState, c: MatteContext, at: freemix.desktop.CanvasPoint, release: bool) {
+    let .Some(grip) = s.grip else { return }
+    if !grip.held { return }
+    let g = grip.clone()
+    if s.canvas.layer_fraction(c.chosen, at) is .Some(to) {
+        // Preserve the offset from the centre of the handle.
+        matte_place(mut s.mattes, c, mut g, g.vertex.x + to.x - g.from.x, g.vertex.y + to.y - g.from.y)
+    }
+    g.held = !release
+    s.grip = .Some(move g)
+}
+
+priv fn matte_key(mut s: DesignerState, c: MatteContext, key: freemix.desktop.CanvasKey) {
+    if key == .Escape && s.grip is .Some(g) {
+        if g.held { matte_typed(mut s.mattes, c, c.scene, c.chosen, g.before) }
+        s.grip = .None
+        return
+    }
+    if matte_holding(s) { return }
+    if key is .Nudge { dx, dy, .. } {
+        let .Some(grip) = s.grip else { return }
+        let g = grip.clone()
+        let .Some(point) = matte_point(g.current.points[g.index]) else { return }
+        matte_place(mut s.mattes, c, mut g, (point.0 + dx.to_i64()).to_f64() / MATTE_UNIT.to_f64(),
+            (point.1 + dy.to_i64()).to_f64() / MATTE_UNIT.to_f64())
+        s.grip = .Some(move g)
+        return
+    }
+    s.grip = .None
+    let _ = s.canvas.key(key)
+}
+
+priv fn designer_matte_input(mut s: DesignerState, input: freemix.desktop.CanvasInput) {
+    let c = designer_matte_layers(s, s.lock)
+    matte_refresh_grip(mut s, c)
+    match input {
+        .Down { at, modifiers } => matte_down(mut s, c, at, modifiers),
+        .Drag { at, .. } => matte_move(mut s, c, at, false),
+        .Up { at, .. } => matte_move(mut s, c, at, true),
+        .Key(key) => matte_key(mut s, c, key),
+        .Ignored => return,
+    }
+    s.redraw = true
+}

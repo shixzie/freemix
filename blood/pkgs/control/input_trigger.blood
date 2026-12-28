@@ -10,10 +10,10 @@ namespace freemix.control
 pub const MAX_INPUT_TRIGGER_PENDING: u64 = 128
 /// Submissions in one frame, refused ones included. The rest stay due.
 pub const MAX_INPUT_TRIGGER_FIRES_PER_FRAME: u64 = 8
-/// Longest chain of rules that directly fire each other.
+/// Longest chain of rules, including a cue wait or script suspension.
 pub const MAX_INPUT_TRIGGER_DEPTH: u64 = 4
 /// A rule that matches more often than this is stopped until a new launch.
-/// It ends loops that hide behind a cue or script timer.
+/// A separate bound on bursts from independent events.
 pub const MAX_INPUT_TRIGGER_HITS_PER_WINDOW: u64 = 32
 pub const INPUT_TRIGGER_WINDOW_FRAMES: u64 = 300
 /// A match this late no longer belongs to what is on air.
@@ -118,6 +118,7 @@ pub fn ControlCore.arm_input_triggers(mut core: ControlCore, config: freemix.mod
     -> Result<(), freemix.engine.InputTriggerLaunchIssue> {
     let watch = freemix.engine.InputTriggerWatch.launch(config, freemix.engine.authority_show_view(core.engine))?
     core.trigger_grants = TriggerGrants {}
+    core.trigger_timers = TriggerTimers {}
     core.input_triggers = InputTriggers.new(watch)
     core.input_watch = move watch
     .Ok(())
@@ -125,6 +126,10 @@ pub fn ControlCore.arm_input_triggers(mut core: ControlCore, config: freemix.mod
 
 pub fn ControlCore.recorded_deck_ended(mut core: ControlCore, input: freemix.types.InputId, generation: u64) {
     core.input_watch.replay_ended(freemix.engine.authority_show_view(core.engine), input, generation, core.now_frame)
+}
+
+pub fn ControlCore.observe_media_delivery(mut core: ControlCore) {
+    core.input_watch.observe_media(freemix.engine.authority_show_view(core.engine), core.now_frame)
 }
 
 /// The authority owns the watch during submission. Actions caused by that
@@ -140,8 +145,8 @@ priv fn settle_sent_trigger(mut core: ControlCore, mut triggers: InputTriggers) 
         triggers.journal_failures = 0
         if trigger_speaker_controls(core) != sent.controls { note_trigger_echo(mut triggers.echo, core, sent.item.depth + 1, frame) }
         triggers.note(sent.item.rule, frame, .Fired { revision })
-        // What it made happen is one step further from what an operator did.
-        triggers.take_signals(core.input_watch.drain(), frame, sent.item.depth + 1)
+        // The watch stamped just this commit's matches at publication.
+        // Other signals collected while the disk was busy are independent.
     } else { triggers.pending.push(sent.item) }
 }
 
@@ -223,9 +228,9 @@ priv fn InputTriggers.take_signals(mut triggers: InputTriggers, signals: Vec<fre
         match signal {
             .Reset => { let _ = triggers.cancel(.None, now) },
             .Ended { rule } => { let _ = triggers.cancel(.Some(rule), now) },
-            .Hit { rule, input, generation, frame } => for at in 0..triggers.rows.len() {
+            .Hit { rule, input, generation, frame, depth: cause } => for at in 0..triggers.rows.len() {
                 if triggers.rows[at].rule.id != rule { continue }
-                if triggers.accept(at, input, generation, frame, now, depth) is .Some(outcome) { triggers.note(rule, now, outcome) }
+                if triggers.accept(at, input, generation, frame, now, std.num.max(depth, cause)) is .Some(outcome) { triggers.note(rule, now, outcome) }
                 break
             },
         }
@@ -303,7 +308,9 @@ pub fn run_input_triggers(mut core: ControlCore, mut triggers: InputTriggers, mu
         let armed = !core.trigger_grants.rows.is_empty()
         let controls = trigger_speaker_controls(core)
         let command = input_trigger_command(item, frame, revision)
+        core.trigger_timers.sending = item.depth + 1
         let reply = submit(mut core, command)
+        core.trigger_timers.sending = 0
         let signals = reply.signals.clone()
         match reply.result {
             .Ok(.Accepted { revision: saved, .. }) => {

@@ -1,0 +1,31 @@
+namespace freemixd_main
+
+priv fn visual_state(state: freemix.live_effects.State) -> u64 {
+    match state {
+        .Starting => 0, .Warming => 1, .On => 2, .Slow => 3, .Waiting => 4, .Disabled => 5, .Closed => 6,
+    }
+}
+
+/// Nothing in a statistic reveals a file name. A slot number distinguishes
+/// two layers using the same selection. A saved key with no grant has its
+/// own row even when the machine has no helper.
+priv fn visual_rows(rack: VisualRack) -> Vec<freemix.protocol.StatisticsRow> {
+    let rows: Vec<freemix.protocol.StatisticsRow> = []
+    for key in rack.missing { rows.push(stat_row("show.visual_missing", "count", .Value(1), plain_subject(key))) }
+    if rack.more > 0 { rows.push(stat_row("show.visual_missing", "count", .Value(rack.more))) }
+    for i in 0..rack.slots.len() {
+        let b = rack.slots[i]
+        let who = plain_subject("${i + 1}.${b.key}")
+        rows.push(stat_row("show.visual_delay", "frames", .Value(if b.cue.is_some() { 1 } else { 0 }), who))
+        rows.push(stat_row("show.visual_state", "state", .Value(visual_state(b.state)), who))
+        rows.push(stat_row("show.visual_processed", "frames", .Value(b.frames), who))
+        rows.push(stat_row("show.visual_plain", "frames", .Value(b.plain), who))
+        rows.push(stat_row("show.visual_stale", "count", .Value(b.stale), who))
+        rows.push(stat_row("show.visual_sent", "count", .Value(b.sent), who))
+        rows.push(stat_row("show.visual_us", "microseconds", .Value(b.elapsed), who))
+        rows.push(stat_row("show.visual_reloads", "count", .Value(b.reloads), who))
+        rows.push(stat_row("show.visual_refused", "count", .Value(b.refused), who))
+        if b.notice is .Some(detail) { rows.push(stat_row("show.visual_notice", "slot", .Value(i + 1), plain_subject(detail, true))) }
+    }
+    rows
+}

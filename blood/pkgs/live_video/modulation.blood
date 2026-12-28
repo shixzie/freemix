@@ -1,0 +1,221 @@
+namespace freemix.live_video
+
+// A revision chooses the routes. The audio pass fills each distinct meter,
+// then all render sizes and buses see one immutable set of frame offsets.
+priv struct MotionLayer {
+    target: freemix.model.SceneLayerRef
+    signal: Option<freemix.types.AnalysisSettings>
+    meter: Option<u64>
+    bank: freemix.modulation.Modulator
+    groups: Vec<MotionGroup>
+    controls: Vec<(u64, u64)> = []
+}
+
+priv struct MotionGroup {
+    field: freemix.types.LayerControl
+    routes: Vec<u64> = []
+}
+
+/// Resolve and group addresses on revision changes. A frame sums only the
+/// assigned routes. Contributions that cancel never reach a renderer.
+priv fn motion_groups(p: freemix.types.LayerModulation) -> Vec<MotionGroup> {
+    let groups: Vec<MotionGroup> = []
+    for i in 0..p.routes.len() {
+        if !p.routes[i].on { continue }
+        let .Some(field) = freemix.types.LayerControl.parse(p.routes[i].target) else { continue }
+        let at = groups.len()
+        for j in 0..groups.len() { if groups[j].field == field { at = j; break } }
+        if at == groups.len() { groups.push(MotionGroup { field }) }
+        groups[at].routes.push(i)
+    }
+    groups
+}
+
+priv struct MotionMeter {
+    settings: freemix.types.AnalysisSettings
+    analyser: freemix.modulation.Analyser
+    texture: bool = false
+    sound: Option<freemix.types.FxAudio> = .None
+    tick: Option<u64> = .None
+}
+
+pub struct ModulationRack {
+    priv revision: Option<u64> = .None
+    priv cost: freemix.types.ModulationCost = freemix.types.ModulationCost {}
+    priv layers: Vec<MotionLayer> = []
+    priv meters: Vec<MotionMeter> = []
+    priv epoch: Option<u64> = .None
+    priv counted: u64 = 0
+    priv faults: u64 = 0
+    priv last_ns: u64 = 0
+}
+
+pub fn ModulationRack.new() -> ModulationRack { ModulationRack {} }
+pub fn ModulationRack.signals(r: ModulationRack) -> [freemix.types.AnalysisSettings] { r.cost.taps.view_of() }
+pub fn ModulationRack.active(r: ModulationRack) -> u64 { r.cost.active }
+pub fn ModulationRack.analyses(r: ModulationRack) -> u64 { r.counted }
+pub fn ModulationRack.failures(r: ModulationRack) -> u64 { r.faults }
+pub fn ModulationRack.elapsed(r: ModulationRack) -> u64 { r.last_ns }
+
+priv fn keep_meter(mut old: Vec<MotionMeter>, settings: freemix.types.AnalysisSettings)
+    -> MotionMeter fails { freemix.modulation.AnalysisError } {
+    for i in 0..old.len() {
+        if old[i].settings == settings && old.try_remove(i) is .Some(saved) {
+            saved.texture = false
+            saved.sound = .None
+            return move saved
+        }
+    }
+    let gain = freemix.modulation.AnalysisGain { trim: settings.trim, follow: settings.follow }
+    MotionMeter { settings, analyser: freemix.modulation.Analyser.new(gain)? }
+}
+
+priv fn keep_routes(mut old: Vec<MotionLayer>, target: freemix.model.SceneLayerRef, p: freemix.types.LayerModulation)
+    -> freemix.modulation.Modulator fails { freemix.types.BindingError } {
+    for i in 0..old.len() {
+        if old[i].target != target || old[i].signal != p.signal() || old[i].bank.routes() != p.routes.view_of() { continue }
+        if old.try_remove(i) is .Some(saved) { return move saved.bank }
+    }
+    freemix.modulation.Modulator.new(p.routes)?
+}
+
+priv fn add_motion(mut r: ModulationRack, mut old: ModulationRack, target: freemix.model.SceneLayerRef, p: freemix.types.LayerModulation)
+    fails { freemix.model.ModelError, freemix.modulation.AnalysisError, freemix.types.BindingError } {
+    let active = r.cost.active
+    if !r.cost.include(p) { fail freemix.model.ModelError.OutOfRange { field: "layers.modulation" } }
+    let signal = p.signal()
+    let meter: Option<u64> = .None
+    if signal is .Some(tap) {
+        if r.cost.taps.len() > r.meters.len() { r.meters.push(keep_meter(mut old.meters, tap)?) }
+        for i in 0..r.meters.len() {
+            if r.meters[i].settings == tap {
+                meter = .Some(i)
+                if p.visual is .Some(fx) && fx.sound { r.meters[i].texture = true }
+                break
+            }
+        }
+    }
+    if r.cost.active == active { return }
+    let bank = keep_routes(mut old.layers, target, p)?
+    r.layers.push(MotionLayer { target, signal, meter, bank: move bank, groups: motion_groups(p), controls: control_indices(p) })
+}
+
+/// The project budget counts every possible route. The live plan builds only
+/// the meters and controls that have a consumer on this machine. A layer's
+/// ordinary routes still run when its plug-in is off or unavailable.
+priv fn prepare_motion(mut r: ModulationRack, show: freemix.engine.ShowState, visuals: [freemix.model.SceneLayerRef])
+    fails { freemix.model.ModelError, freemix.modulation.AnalysisError, freemix.types.BindingError } {
+    let next = ModulationRack {}
+    for scene in show.scenes {
+        for layer in scene.layers {
+            let .Some(p) = layer.modulation else { continue }
+            if !p.is_valid(.Some(layer.motion_controls())) { fail freemix.model.ModelError.OutOfRange { field: "layers.modulation" } }
+            let target = freemix.model.SceneLayerRef { scene: scene.id, layer: layer.id }
+            if p.visual is .Some(fx) && (!fx.on || !(visuals.any { v => v == target })) {
+                let plain = freemix.types.LayerModulation { routes: [], audio: p.audio }
+                for route in p.routes { if !route.target.starts_with("fx.") { plain.routes.push(route.clone()) } }
+                if !plain.routes.is_empty() { add_motion(mut next, mut r, target, plain)? }
+            } else {
+                add_motion(mut next, mut r, target, p)?
+            }
+        }
+    }
+    r.meters = move next.meters
+    r.layers = move next.layers
+    r.cost = move next.cost
+}
+
+/// A missing or invalid graph disarms the old one. A revision never
+/// inherits a reading intended for a different input or different gain.
+pub fn ModulationRack.reconcile(mut r: ModulationRack, show: freemix.engine.ShowState, revision: u64,
+    visuals: [freemix.model.SceneLayerRef]) {
+    r.last_ns = 0
+    if r.revision == .Some(revision) { return }
+    let ready: Option<()> = try prepare_motion(mut r, show, visuals)
+    if ready.is_none() {
+        r = ModulationRack { faults: r.faults.saturating_add(1), counted: r.counted }
+    }
+    r.revision = .Some(revision)
+}
+
+/// Each stereo block belongs to exactly one picture. A failed or missing
+/// block cannot make yesterday's onset recur.
+pub fn ModulationRack.observe(mut r: ModulationRack, slot: u64, tick: u64, first: u64, samples: [f32]) {
+    if slot >= r.meters.len() { r.faults = r.faults.saturating_add(1); return }
+    if r.meters[slot].tick == .Some(tick) { return }
+    let start = std.perf.now_ns()
+    r.meters[slot].sound = .None
+    if (try r.meters[slot].analyser.analyse(first, samples)).is_err() {
+        r.meters[slot].analyser.reset()
+        r.meters[slot].tick = .None
+        r.faults = r.faults.saturating_add(1)
+        return
+    }
+    if r.meters[slot].texture { r.meters[slot].sound = r.meters[slot].analyser.reading().fx_audio(samples) }
+    r.meters[slot].tick = .Some(tick)
+    r.counted = r.counted.saturating_add(1)
+    r.last_ns = r.last_ns.saturating_add(std.perf.now_ns().saturating_sub(start))
+}
+
+priv fn publish_offsets(mut frame: OpacityFrame, layer: MotionLayer) {
+    let first = frame.adjustments.len()
+    let delta = LayerOffsets {}
+    for group in layer.groups {
+        let value = 0i64
+        for i in group.routes { value += layer.bank.contribution(i) }
+        if value == 0 { continue }
+        match group.field {
+            .Opacity => delta.opacity = value,
+            .X => delta.x = value,
+            .Y => delta.y = value,
+            .Width => delta.width = value,
+            .Height => delta.height = value,
+            .Scale => delta.scale = value,
+            .Rotation => delta.rotation = value,
+            .Tilt => delta.tilt = value,
+            .ZOrder => frame.stack.push(StackOffset { target: layer.target, amount: value }),
+            _ => frame.adjustments.push(LayerAdjustment { field: group.field, amount: value }),
+        }
+    }
+    let end = frame.adjustments.len()
+    if first != end || delta != (LayerOffsets {}) {
+        frame.deltas.push(LayerDelta { target: layer.target, values: delta, first, end })
+    }
+}
+
+priv fn sample_motion(mut layer: MotionLayer, meters: [MotionMeter], beat: Option<i64>, tick: u64, now: u64) {
+    if layer.meter is .Some(i) && i < meters.len() && meters[i].tick == .Some(tick) {
+        let f = meters[i].analyser.reading()
+        layer.bank.sample_bins(beat, now, f.sound, f.spectrum)
+    } else {
+        layer.bank.sample_bins(beat, now, freemix.modulation.Sound {}, [], false)
+    }
+}
+
+/// Read the transport at the frame boundary. Free cycles use the same
+/// rational frame clock even with the beat clock stopped or absent.
+pub fn ModulationRack.publish(mut r: ModulationRack, show: freemix.engine.ShowState, mut cache: Cache) {
+    cache.mixes.opacity.deltas.clear()
+    cache.mixes.opacity.adjustments.clear()
+    cache.mixes.opacity.stack.clear()
+    cache.mixes.opacity.tick = show.current_frame
+    if r.layers.is_empty() { return }
+    let start = std.perf.now_ns()
+    let cadence = freemix.clock.FrameCadence.new(show.frame_rate, freemix.clock.ClockTime.from_nanos(0))
+    let .Ok(time) = (try cadence.time_of_frame(show.current_frame)) else {
+        r.faults = r.faults.saturating_add(1)
+        for layer in mut r.layers { layer.bank.reset() }
+        return
+    }
+    let beat = freemix.engine.beat_position(show)
+    let epoch: Option<u64> = .None
+    if show.tempo is .Some(t) { epoch = .Some(t.frame.epoch) }
+    for layer in mut r.layers {
+        if opacity_locked(show, layer.target.scene) { layer.bank.reset(); continue }
+        if r.epoch != epoch { layer.bank.reset() }
+        sample_motion(mut layer, r.meters, beat, show.current_frame, time.nanos)
+        publish_offsets(mut cache.mixes.opacity, layer)
+    }
+    r.epoch = epoch
+    r.last_ns = r.last_ns.saturating_add(std.perf.now_ns().saturating_sub(start))
+}

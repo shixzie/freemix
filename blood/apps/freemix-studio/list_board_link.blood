@@ -15,6 +15,8 @@ priv const LBL_SEND_MS: u64 = 8_000
 priv const LBL_ASK_MS: u64 = 2_000
 // Playing has no event, and neither has a file that was measured.
 priv const LBL_POLL_MS: u64 = 500
+// A live reader can report the same duration before the file probe finishes.
+priv const LBL_MEASURE_MS: u64 = 5_000
 /// After the server said that it has no media lists.
 priv const LBL_REST_MS: u64 = 5_000
 /// Connecting stops after this many failures, until Refresh.
@@ -86,8 +88,9 @@ priv struct LbLink {
     // What must be read before anything is current.
     lists_old: bool = true
     items_old: bool = true
-    // The rows still hold, but something in them can be told better.
-    refresh: bool = false
+    // An event can put the list on air or change its active item without
+    // changing any row. Wait for the matching clock before trusting it.
+    clock_due: u64 = 0
     focus: u64 = 0
     lists: Option<Vec<freemix.protocol.ListEditSummary>> = .None
     view: Option<freemix.ui.ListEditDesk> = .None
@@ -98,6 +101,7 @@ priv struct LbLink {
     ask: Option<LblAsk> = .None
     ask_at: u64 = 0
     poll_at: u64 = 0
+    measure_at: u64 = 0
     // Since when a whole reading waits for the events before it.
     ahead_at: Option<u64> = .None
 
@@ -137,6 +141,7 @@ priv fn lbl_stale(mut s: LbLink, revision: u64) {
     s.stamp += 1
     s.lists_old = true
     s.items_old = true
+    s.clock_due = 0
     lbl_restart(mut s)
     s.changed = true
 }
@@ -269,12 +274,22 @@ priv fn lbl_due(s: LbLink, id: str, now_ms: u64) -> Option<(LblWhat, freemix.pro
         return .Some((.Lists, freemix.protocol.ListEditRequest { request_id: id.clone(), part: .Lists, offset: s.index.rows.len().to_u32(), at: s.index.revision }))
     }
     if s.focus == 0 { return .None }
-    if s.items_old || s.refresh {
+    if s.items_old {
         let desk = s.desk.clone() ?? freemix.ui.ListEditDesk.open(s.focus)
         if desk.request(id) is .Some(request) { return .Some((.Items, request.clone())) }
         return .None
     }
     if s.view.is_none() || now_ms < s.poll_at { return .None }
+    // A reader's provisional duration can leave the total and unknown
+    // count unchanged. Occasionally include its row with the clock.
+    if now_ms >= s.measure_at && s.view is .Some(view) {
+        for row in view.rows {
+            if row.length.is_none() && row.played_ms.is_some() {
+                return .Some((.Clock, freemix.protocol.ListEditRequest { request_id: id.clone(), part: .Items { input: s.focus, search: "" },
+                    offset: row.index, at: .Some(s.revision) }))
+            }
+        }
+    }
     .Some((.Clock, freemix.protocol.ListEditRequest { request_id: id.clone(), part: .Items { input: s.focus, search: LBL_NO_ROWS } }))
 }
 
@@ -293,6 +308,7 @@ priv fn lbl_ask(mut s: LbLink, now_ms: u64) needs { freemix.client.ClientTranspo
     let id = "${s.nonce}-list-read-${s.serial + 1}"
     let .Some(next) = lbl_due(s, id, now_ms) else { return }
     let .Some(line) = lb_wire_ask(next.1) else { return }
+    if next.0 == .Clock && next.1.at.is_some() { s.measure_at = now_ms.saturating_add(LBL_MEASURE_MS) }
     s.serial += 1
     s.ask = .Some(LblAsk { id, what: next.0, at_ms: now_ms })
     if !lbl_write(s, line) { lbl_lost(mut s, now_ms) }
@@ -313,7 +329,11 @@ priv fn lbl_take(mut s: LbLink, msg: freemix.protocol.ListEditMessage, now_ms: u
     let good = s.server == .Some(msg.server.clone()) && msg.safe_for(role, false)
     let wanted = s.export is .Some(asked) && asked.id == msg.request_id
     if wanted {
-        let outcome: LbOutcome = match msg.reply { .M3u { text, .. } => .Text { text: text.clone() }, .NoList { .. } => .Refused { issue: "not_a_list" }, _ => .Unknown }
+        let outcome: LbOutcome = match msg.reply {
+            .M3u { text, input } if input == s.focus => .Text { text: text.clone() },
+            .NoList { input } if input == s.focus => .Refused { issue: "not_a_list" },
+            _ => .Unknown,
+        }
         return lbl_exported(mut s, if good { outcome } else { LbOutcome.Unknown })
     }
     let what: LblWhat = if s.ask is .Some(ask) && ask.id == msg.request_id { ask.what } else { return }
@@ -351,7 +371,7 @@ priv fn lbl_take_items(mut s: LbLink, msg: freemix.protocol.ListEditMessage, now
         s.plain = true
         s.view = .None
         s.items_old = false
-        s.refresh = false
+        s.clock_due = 0
         s.desk = .None
         return
     }
@@ -382,8 +402,7 @@ priv fn lbl_compose(mut s: LbLink, now_ms: u64) {
                 s.view = .Some(desk)
                 s.plain = false
                 s.items_old = false
-                s.refresh = false
-                s.poll_at = now_ms.saturating_add(LBL_POLL_MS)
+                if at >= s.clock_due { lbl_clock_read(mut s, now_ms) }
                 lbl_fresh(mut s)
             }
             s.desk = .None
@@ -397,21 +416,33 @@ priv fn lbl_fresh(mut s: LbLink) {
     s.changed = true
 }
 
-// Only what moves by itself is taken from here. Anything else that differs
-// means that the rows can be told better.
-priv fn lbl_take_clock(mut s: LbLink, msg: freemix.protocol.ListEditMessage, now_ms: u64) {
+priv fn lbl_clock_read(mut s: LbLink, now_ms: u64) {
+    if s.clock_due != 0 { s.changed = true }
+    s.clock_due = 0
     s.poll_at = now_ms.saturating_add(LBL_POLL_MS)
-    if s.items_old || msg.revision != s.revision { return }
-    let .Items { sheet } = msg.reply else {
-        s.refresh = true
+}
+
+priv fn lbl_rows_changed(view: freemix.ui.ListEditDesk, old: freemix.protocol.ListEditSheet, sheet: freemix.protocol.ListEditSheet) -> bool {
+    if sheet.total != old.total || sheet.options != old.options || sheet.known_ms != old.known_ms
+        || sheet.unknown != old.unknown || sheet.cycle != old.cycle || sheet.name != old.name { return true }
+    if old.active != sheet.active && (view.rows.any { row => row.length.is_none() && (row.item == old.active || row.item == sheet.active) }) { return true }
+    if sheet.rows.is_empty() { return false }
+    let row = sheet.rows[0]
+    view.rows.get_cloned(row.index.to_u64()) != .Some(row.clone())
+}
+
+// Only what moves by itself is taken from here. A measurement, shuffle
+// cycle or structural change needs all the rows of one revision again.
+priv fn lbl_take_clock(mut s: LbLink, msg: freemix.protocol.ListEditMessage, now_ms: u64) {
+    if s.items_old || msg.revision != s.revision {
+        s.poll_at = now_ms.saturating_add(LBL_POLL_MS)
         return
     }
+    let .Items { sheet } = msg.reply else { return lbl_stale(mut s, msg.revision) }
     let .Some(view) = s.view.clone() else { return }
     let .Some(old) = view.sheet.clone() else { return }
-    if sheet.input != view.input { return }
-    if sheet.total != old.total || sheet.options != old.options || sheet.known_ms != old.known_ms || sheet.unknown != old.unknown || sheet.cycle != old.cycle || sheet.name != old.name {
-        s.refresh = true
-    }
+    if sheet.input != s.focus || lbl_rows_changed(view, old, sheet) { return lbl_stale(mut s, msg.revision) }
+    lbl_clock_read(mut s, now_ms)
     let next = old.clone()
     next.active = sheet.active
     next.playing = sheet.playing
@@ -419,6 +450,8 @@ priv fn lbl_take_clock(mut s: LbLink, msg: freemix.protocol.ListEditMessage, now
     next.ready = sheet.ready
     next.on_air = sheet.on_air
     next.locked = sheet.locked
+    // Changing the playhead alone must not cancel a confirmation.
+    if next != old { s.stamp += 1 }
     next.clock = sheet.clock
     if next == old { return }
     view.sheet = .Some(next)
@@ -461,7 +494,12 @@ priv fn lbl_commit(mut s: LbLink, batch: freemix.protocol.DurableEventBatch, now
     for event in batch.events {
         match lbl_touch(event.event_type) {
             .Nothing => {}
-            .Clock => { s.poll_at = 0 }
+            .Clock => if s.focus != 0 && !s.plain {
+                s.clock_due = revision
+                s.poll_at = 0
+                s.stamp += 1
+                s.changed = true
+            },
             .Read => { touched = true }
             .Names => {
                 touched = true
@@ -485,6 +523,32 @@ priv fn lbl_commit(mut s: LbLink, batch: freemix.protocol.DurableEventBatch, now
 
 // ---- Messages ------------------------------------------------------------
 
+priv fn lbl_handshake(mut s: LbLink, response: freemix.protocol.HandshakeResponse, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if response.outcome is .Rejected { .. } {
+        return lbl_offline(mut s, lb_text("The server rejected this Studio version.", "El servidor rechazó esta versión de Studio."), now_ms, true)
+    }
+    if s.phase != .Greeting || s.server.is_some() || !(response.outcome is .Snapshot { .. }) {
+        return lbl_offline(mut s, lb_text("Unexpected handshake.", "Conexión inesperada."), now_ms)
+    }
+    let role = response.granted_role
+    if !lb_reader(.Some(role)) {
+        lbl_offline(mut s, lb_needs_reader(), now_ms, true)
+        s.role = .Some(role)
+        return
+    }
+    // Resynchronizing need not go offline. Never republish an editor's
+    // cached addresses or exported playlist under an operator's role.
+    if lb_editor(s.role) && !lb_editor(.Some(role)) {
+        s.epoch += 1
+        s.view = .None
+        s.answers = []
+        s.changed = true
+    }
+    s.role = .Some(role)
+    s.server = .Some(response.server.clone())
+    s.revision = response.current_revision
+}
+
 priv fn lbl_accept(mut s: LbLink, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
     if s.phase == .Live && lb_wire_answer(line) is .Some(msg) { return lbl_take(mut s, msg, now_ms) }
     let frame = freemix.client.decode_inbound_line(line) catch {
@@ -498,24 +562,7 @@ priv fn lbl_accept(mut s: LbLink, line: str, now_ms: u64) needs { freemix.client
     match move frame {
         .CommandResult(result) => lbl_result(mut s, result, now_ms),
         .Server(message) => match move message {
-            .HandshakeResponse(response) => {
-                if response.outcome is .Rejected { .. } {
-                    return lbl_offline(mut s, lb_text("The server rejected this Studio version.", "El servidor rechazó esta versión de Studio."), now_ms, true)
-                }
-                if s.phase != .Greeting || s.server.is_some() || !(response.outcome is .Snapshot { .. }) {
-                    return lbl_offline(mut s, lb_text("Unexpected handshake.", "Conexión inesperada."), now_ms)
-                }
-                let role = response.granted_role
-                if !lb_reader(.Some(role)) {
-                    lbl_offline(mut s, lb_needs_reader(), now_ms, true)
-                    // The page then drops what an earlier role let it show.
-                    s.role = .Some(role)
-                    return
-                }
-                s.role = .Some(role)
-                s.server = .Some(response.server.clone())
-                s.revision = response.current_revision
-            }
+            .HandshakeResponse(response) => lbl_handshake(mut s, response, now_ms),
             .Snapshot(snapshot) => {
                 // The show itself is the other session's business.
                 if s.phase == .Live { return }
@@ -628,7 +675,38 @@ priv fn lbl_read_error(mut s: LbLink, id: str, code: str, now_ms: u64) {
 
 // ---- Work ----------------------------------------------------------------
 
-priv fn lbl_current(s: LbLink) -> bool { s.phase == .Live && !s.resync && !s.lists_old && (s.focus == 0 || !s.items_old) }
+priv fn lbl_current(s: LbLink) -> bool {
+    s.phase == .Live && !s.resync && s.problem.en.is_empty() && !s.lists_old && (s.focus == 0 || (!s.items_old && s.clock_due == 0))
+}
+
+priv fn lbl_for_view(s: LbLink, operation: LbOperation) -> bool {
+    if !lbl_current(s) { return false }
+    let current = match operation.act {
+        .Export { input } => input == s.focus,
+        .Edit { command } => command.input == s.focus,
+        .Playback { input, from, .. } => input == s.focus && s.view is .Some(view) && view.sheet is .Some(sheet) && sheet.ready && sheet.active == from,
+    }
+    if !current { return false }
+    if operation.again { return lb_lost_kind(operation.act) == .Saved && operation.token == s.last_token }
+    operation.stamp == s.stamp
+}
+
+priv fn lbl_allowed(act: LbAct, role: freemix.protocol.Role) -> bool {
+    match act {
+        .Export { .. } => lb_editor(.Some(role)),
+        .Edit { command } => command.allowed(role, false),
+        .Playback { .. } => lb_operator(.Some(role)),
+    }
+}
+
+priv fn lbl_export(mut s: LbLink, input: u64, token: u64, now_ms: u64) needs { freemix.client.ClientTransport } {
+    s.last_token = token
+    s.serial += 1
+    let id = "${s.nonce}-list-text-${s.serial}"
+    let .Some(line) = lb_wire_ask(freemix.protocol.ListEditRequest { request_id: id.clone(), part: .M3u { input } }) else { return lbl_report(mut s, token, .Unsent) }
+    s.export = .Some(LblSent { token, id, until_ms: now_ms.saturating_add(LBL_SEND_MS) })
+    if !lbl_write(s, line) { lbl_lost(mut s, now_ms) }
+}
 
 priv fn lbl_send(mut s: LbLink, epoch: u64, operation: LbOperation, now_ms: u64) needs { freemix.client.ClientTransport } {
     // Made for a connection that broke. The page has given it up.
@@ -638,21 +716,10 @@ priv fn lbl_send(mut s: LbLink, epoch: u64, operation: LbOperation, now_ms: u64)
     if !operation.again && token <= s.last_token { return }
     if s.phase != .Live || s.sent.is_some() || s.export.is_some() { return lbl_report(mut s, token, .Unsent) }
     let .Some(role) = s.role else { return lbl_report(mut s, token, .Unsent) }
+    if !lbl_for_view(s, operation) { return lbl_report(mut s, token, if operation.again { .Unsent } else { .Stale }) }
+    if !lbl_allowed(operation.act, role) { return lbl_report(mut s, token, .Refused { issue: "permission_denied" }) }
+    if operation.act is .Export { input } { return lbl_export(mut s, input, token, now_ms) }
     let until_ms = now_ms.saturating_add(LBL_SEND_MS)
-    let command = match operation.act {
-        .Export { input } => {
-            if !lb_editor(s.role) { return lbl_report(mut s, token, .Refused { issue: "permission_denied" }) }
-            s.last_token = std.num.max(s.last_token, token)
-            s.serial += 1
-            let id = "${s.nonce}-list-text-${s.serial}"
-            let .Some(line) = lb_wire_ask(freemix.protocol.ListEditRequest { request_id: id.clone(), part: .M3u { input } }) else { return lbl_report(mut s, token, .Unsent) }
-            s.export = .Some(LblSent { token, id, until_ms })
-            if !lbl_write(s, line) { lbl_lost(mut s, now_ms) }
-            return
-        }
-        .Edit { command } => command.clone(),
-    }
-    if !command.allowed(role, false) { return lbl_report(mut s, token, .Refused { issue: "permission_denied" }) }
     // The page's picture may be a few revisions old, as long as none of them
     // touched a list. The server takes only the newest one.
     let revision = s.revision
@@ -661,12 +728,16 @@ priv fn lbl_send(mut s: LbLink, epoch: u64, operation: LbOperation, now_ms: u64)
     if operation.again {
         // The same command to the byte, except for its own ID: a late first
         // answer must not be taken for this one.
-        if token != s.last_token { return lbl_report(mut s, token, .Unsent) }
         revision = s.last_revision
         s.serial += 1
         id = "${key}-r${s.serial}"
-    } else if !lbl_current(s) || operation.stamp != s.stamp { return lbl_report(mut s, token, .Stale) }
-    let .Some(line) = lb_wire_edit(id, key, revision, command) else { return lbl_report(mut s, token, .Unsent) }
+    }
+    let record: Option<str> = match operation.act {
+        .Edit { command } => lb_wire_edit(id, key, revision, command),
+        .Playback { input, operation: step, .. } => author_order(id, key, revision, .Media { input: input_wire(input), operation: step }),
+        .Export { .. } => Option.None,
+    }
+    let .Some(line) = record else { return lbl_report(mut s, token, .Unsent) }
     s.last_token = token
     s.last_revision = revision
     s.sent = .Some(LblSent { token, id, until_ms })
@@ -694,7 +765,9 @@ priv fn list_board_link_job(mut s: LbLink, job: LbJob, now_ms: u64) needs { free
             s.view = .None
             s.plain = false
             s.items_old = true
-            s.refresh = false
+            s.stamp += 1
+            s.clock_due = 0
+            s.measure_at = 0
             s.desk = .None
             if s.ask is .Some(ask) && ask.what != .Lists { s.ask = .None }
         }

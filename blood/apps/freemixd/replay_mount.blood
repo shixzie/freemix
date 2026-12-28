@@ -23,10 +23,32 @@ priv fn recording_cameras(settings: freemix.protocol.ReplaySettings) -> Vec<free
     settings.sources.map { id => replay_camera(id.value) }
 }
 
+priv fn replay_camera_dirs(c: freemix.daemon_arguments.DaemonConfig, bundle: str, exports: str, store: str, music: Option<str>)
+    -> Vec<freemix.replay_io.ReplayCameraDir> needs { std.sys.Fs } fails { MediaError } {
+    if c.replay_camera_dirs.is_empty() { return [] }
+    let roots: Vec<freemix.replay_io.ReplayCameraDir> = []
+    let taken: Vec<str> = [bundle.clone(), exports.clone(), store.clone()]
+    if music is .Some(path) { taken.push(path.clone()) }
+    for (input, folder) in c.replay_camera_dirs {
+        let dir = replay_directory(folder, false)?
+        let stat = std.sys.Fs.stat(dir) catch { _ => fail MediaError { message: "cannot inspect the replay camera directory" } }
+        for path in taken {
+            let other = std.sys.Fs.stat(path) catch { _ => fail MediaError { message: "cannot inspect a reserved directory" } }
+            if overlapping_dirs(path, dir) || stat.file_id() == other.file_id() {
+                fail MediaError { message: "--replay-camera-dir requires separate directories outside the project, store, exports and music" }
+            }
+        }
+        taken.push(dir.clone())
+        roots.push(freemix.replay_io.ReplayCameraDir { camera: replay_camera(input), dir })
+    }
+    move roots
+}
+
 priv fn replay_config(options: DaemonRuntimeOptions, project: freemix.model.Project)
     -> Option<freemix.live_replay.LiveReplayConfig> needs { std.sys.Fs } fails { MediaError } {
     let .Some(c) = options.native else { return .None }
     let .Some(path) = c.replay_dir else { return .None }
+    let vmx = replay_vmx_sources(options, project)?
     let canvas = native_canvas(project)?
     if canvas.width % 2 != 0 || canvas.height % 2 != 0 || canvas.rate.den > 1001 {
         fail MediaError { message: "replay requires an even canvas and a frame rate denominator of at most 1001" }
@@ -51,7 +73,8 @@ priv fn replay_config(options: DaemonRuntimeOptions, project: freemix.model.Proj
     let max_bytes = (c.replay_max_mib ?? 4096) * 1_048_576
     let segment = std.num.min<u64>(536_870_912, max_bytes / (2 * cameras.len()))
     let audio = (48_000 * canvas.rate.den + canvas.rate.num - 1) / canvas.rate.num
-    if segment < canvas.width * canvas.height * 4 + audio * 8 + 256 {
+    let audio_channels = c.replay_audio_channels ?? 2
+    if vmx.len() < cameras.len() && segment < canvas.width * canvas.height * 4 + audio * audio_channels * 4 + 256 {
         fail MediaError { message: "increase --replay-max-mib to hold two frames per camera" }
     }
     let exports = replay_directory(c.replay_export_dir ?? "", false)?
@@ -66,10 +89,11 @@ priv fn replay_config(options: DaemonRuntimeOptions, project: freemix.model.Proj
         if overlapping_dirs(found, dir) { fail MediaError { message: "the replay store and the music need separate directories" } }
         music = .Some(found)
     }
+    let camera_dirs = replay_camera_dirs(c, bundle, exports, dir, music)?
     let settings = freemix.control.public_replay_settings(project.replay)
     let config = freemix.live_replay.LiveReplayConfig {
         store: freemix.replay_io.ReplayStoreConfig {
-            dir, cameras, max_bytes, segment_bytes: segment,
+            dir, cameras, camera_dirs, vmx, audio_channels, max_bytes, segment_bytes: segment,
             max_age_ns: settings.retention_seconds.to_u64() * 1_000_000_000, music,
         },
         export: freemix.replay_io.ReplayExportSettings {

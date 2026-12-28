@@ -266,3 +266,37 @@ test "portal: the part of a picture that holds the shared window is told with it
         s.close()
     }
 }
+
+test "texture sharing: a second active link on one input conflicts until its IO is removed" {
+    // No host calls. An empty IO map cannot deliver a buffer.
+    let s = PipewireStream { client: freemix.io.PipewireClient.open([]), port: PipewirePort { fd: -1, at: 0 } }
+    assert !s.multiple_inputs(0)
+    s.mixes.push(PwtMix { port: 0, mix: 1, io: PipewireMap { size: 8 } })
+    s.mixes.push(PwtMix { port: 1, mix: 1, io: PipewireMap { size: 8 } })
+    s.mixes.push(PwtMix { port: 0, mix: 2 })
+    assert !s.multiple_inputs(0)
+    s.mixes[2].io.size = 16
+    assert s.multiple_inputs(0) && !s.multiple_inputs(1)
+    s.mixes[0].io.size = 0
+    assert !s.multiple_inputs(0)
+}
+
+test "texture sharing: live port mappings in the scripted PipeWire server track an extra mix" {
+    if !std.os.linux() { return }
+    provide { PipewireSys, std.mem.Arena, std.sys.Unix.Live } {
+        let (s, server) = pws_pair(false)?
+        server.start(false, false)?
+        let _ = pws_serve(mut s)?
+        assert !s.multiple_inputs(0)
+        for memory in [0u64, freemix.io.PIPEWIRE_NONE] {
+            let area = pws_ints([0, 0, 1])
+            area.id(1)
+            for v in [memory, PWS_IO + 8, 8] { area.int(v) }
+            server.say(9, mut area, [])?
+            let _ = pws_serve(mut s)?
+            assert s.multiple_inputs(0) == (memory == 0)
+        }
+        server.close()
+        s.close()
+    }
+}

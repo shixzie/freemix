@@ -51,21 +51,22 @@ priv fn mention(mut desk: Desk, tone: Tone, text: str) {
 }
 
 priv fn grab(mut desk: Desk, mut reference: Reference, traffic: Traffic, program: bool) -> bool {
-    let bus = if program { "Program" } else { "Preview" }
-    let shown = if program { desk.program_image } else { desk.preview_image }
+    let spanish = desk.spanish
+    let bus = monitor_name(desk.look, program, false, spanish)
+    let shown = if program { desk.program_image } else { desk.preview_image && traffic.preview.shown.inspect == desk.look.inspect }
     let size = if program { traffic.program.png.len() } else { traffic.preview.png.len() }
     if !shown || size == 0 {
-        mention(mut desk, .Warn, "No ${bus} picture to grab")
+        mention(mut desk, .Warn, if spanish { "No hay imagen de ${bus} para capturar" } else { "No ${bus} picture to grab" })
         return false
     }
     reference.png = if program { traffic.program.png.clone() } else { traffic.preview.png.clone() }
     reference.serial += 1
-    let source = match desk.status {
+    let source = if !program && desk.look.inspect != .Off { monitor_detail(desk, false) } else { match desk.status {
         .Some(status) => input_name(status, if program { traffic.program.shown.program } else { traffic.preview.shown.preview }),
         .None => "",
-    }
+    } }
     desk.held = "${bus} ${source}"
-    mention(mut desk, .Good, "${bus} picture grabbed as reference")
+    mention(mut desk, .Good, if spanish { "Imagen de ${bus} capturada como referencia" } else { "${bus} picture grabbed as reference" })
     true
 }
 
@@ -128,26 +129,37 @@ priv fn slide(spot: Rect, p: Point) -> Action {
 
 priv fn check_text(desk: Desk) -> str {
     let look = desk.look
-    let text = if look.check_program { "CHECK PROGRAM" } else { "CHECK PREVIEW" }
-    if look.compare { text.push("   ·   left: reference ${desk.held}, right: live   ·   , . or drag moves the split") }
+    let spanish = desk.spanish
+    let bus = std.text.ascii_upper_str(monitor_name(look, look.check_program, false, spanish))
+    let text = if spanish { "COMPROBAR ${bus}" } else { "CHECK ${bus}" }
+    if look.compare {
+        text.push(if spanish { "   ·   izquierda: referencia ${desk.held}, derecha: en directo   ·   mueve la división con coma, punto o arrastrando" }
+            else { "   ·   left: reference ${desk.held}, right: live   ·   , . or drag moves the split" })
+    }
     match look.check {
-        1 => text.push("   ·   monochrome luma"),
-        2 => text.push("   ·   purple < 6 %, blue < 25, green < 50, yellow < 75, orange < 92, red above"),
-        3 => text.push("   ·   red stripes ≥ 95 %, blue ≤ 3 %"),
+        1 => text.push(if spanish { "   ·   luminancia monocroma" } else { "   ·   monochrome luma" }),
+        2 => text.push(if spanish { "   ·   violeta < 6 %, azul < 25, verde < 50, amarillo < 75, naranja < 92, rojo por encima" }
+            else { "   ·   purple < 6 %, blue < 25, green < 50, yellow < 75, orange < 92, red above" }),
+        3 => text.push(if spanish { "   ·   franjas rojas ≥ 95 %, azules ≤ 3 %" } else { "   ·   red stripes ≥ 95 %, blue ≤ 3 %" }),
         _ => (),
     }
     text
 }
 
-/// What a scope or comparison control does, in English and Spanish. Other
-/// actions explain themselves and return an empty text.
+/// Shared tooltip and menu help in English and Spanish.
 priv fn action_hint(action: Action) -> str {
     match action {
+        .Favorite(op) => favorite_hint(op),
+        .Inspect => "Inspect an input on the Color tab. Choose 1–8 without changing Preview. Press N to return. / Examina una entrada en Color. Usa 1–8 sin cambiar el previo. Pulsa N para volver.",
+        .Style => "T cycles through timed styles and ready Stingers. Select Cut in the Switcher menu. / T recorre los estilos con duración y los Stingers listos. Elige Corte en el menú Switcher.",
+        .TransitionStyle(_) => "Select a transition style before pressing AUTO. / Elige un estilo de transición antes de pulsar AUTO.",
+        .Speed => "D cycles through transition durations. / D recorre las duraciones de transición.",
         .Scope(4) => "Shows how many pixels have each brightness, for luma, red, green and blue. / Muestra cuántos píxeles tienen cada nivel de brillo: luma, rojo, verde y azul.",
+        .Scope(5) => "Superimposes the red, green and blue waveforms. / Superpone las formas de onda de rojo, verde y azul.",
         .Compare => "Shows the grabbed reference on the left and the live picture on the right, only in this window. / Muestra la referencia a la izquierda y la imagen en vivo a la derecha, solo en esta ventana.",
         .GrabChecked => "Keeps the checked monitor's picture in memory as the reference. / Guarda en memoria la imagen del monitor comprobado como referencia.",
         .Grab(true) => "Keeps the Program picture in memory as the reference. / Guarda en memoria la imagen de Programa como referencia.",
-        .Grab(false) => "Keeps the Preview picture in memory as the reference. / Guarda en memoria la imagen de Previo como referencia.",
+        .Grab(false) => "Keeps the left monitor as reference. / Guarda el monitor izquierdo como referencia.",
         .DropReference => "Forgets the reference and ends the comparison. / Olvida la referencia y termina la comparación.",
         .Check(0) => "Shows the picture without a check. / Muestra la imagen sin comprobación.",
         .Check(1) => "Shows only brightness, to compare exposure without color. / Muestra solo el brillo, para comparar la exposición sin color.",
@@ -155,7 +167,7 @@ priv fn action_hint(action: Action) -> str {
         .Check(3) => "Marks highlights near clipping and crushed shadows. / Marca las altas luces casi recortadas y las sombras sin detalle.",
         .CheckNext => "Changes the picture check: monochrome, exposure colors, clipping or off. The outputs do not change. / Cambia la comprobación: monocromo, colores de exposición, recorte o ninguna. Las salidas no cambian.",
         .CheckBus(true) => "Checks and compares on the Program monitor. / Comprueba y compara en el monitor de Programa.",
-        .CheckBus(false) => "Checks and compares on the Preview monitor. / Comprueba y compara en el monitor de Previo.",
+        .CheckBus(false) => "Checks and compares on the left monitor. / Comprueba y compara en el monitor izquierdo.",
         .SplitMove(_) => "Moves the line between the reference and the live picture. / Mueve la línea entre la referencia y la imagen en vivo.",
         _ => "",
     }
@@ -166,21 +178,26 @@ priv const CHECK_BUTTONS: f64 = 256.0
 
 priv fn check_tiles(mut tiles: Vec<Tile>, desk: Desk, right: f64, y: f64) {
     let look = desk.look
-    let short = if look.check_program { "PGM" } else { "PVW" }
-    let bus = if look.check_program { "Program" } else { "Preview" }
-    let grab = tile(box_at(right - 252.0, y, 60.0, 26.0), .GrabChecked, "Grab  K", "", BUTTON, WHITE, 11.0)
-    grab.spoken = if desk.held.len > 0 { "Grab ${bus} as reference, now ${desk.held}" } else { "Grab ${bus} as reference" }
-    grab.hint = action_hint(.GrabChecked)
+    let spanish = desk.spanish
+    let short = monitor_name(look, look.check_program, true)
+    let bus = monitor_name(look, look.check_program, false, spanish)
+    let grab = tile(box_at(right - 252.0, y, 60.0, 26.0), .GrabChecked, switcher_text("Grab  K / Fijar  K", spanish), "", BUTTON, WHITE, 11.0)
+    grab.spoken = if spanish { "Capturar ${bus} como referencia" } else { "Grab ${bus} as reference" }
+    if !desk.held.is_empty() { grab.spoken.push(if spanish { ", actual ${desk.held}" } else { ", now ${desk.held}" }) }
+    grab.hint = switcher_text(action_hint(.GrabChecked), spanish)
     tiles.push(move grab)
-    let compare = tile(box_at(right - 188.0, y, 92.0, 26.0), .Compare, if look.compare { "Compare ✓" } else { "Compare ${short}" },
+    let title = switcher_text(if look.compare { "Compare ✓ / Comparar ✓" } else { "Compare ${short} / Comparar ${short}" }, spanish)
+    let compare = tile(box_at(right - 188.0, y, 92.0, 26.0), .Compare, title,
         "", BUTTON, if look.compare { GOLD } else { WHITE }, 11.0)
-    compare.spoken = "Compare reference with live ${bus}, ${if look.compare { "on" } else { "off" }}"
-    compare.hint = action_hint(.Compare)
+    let state = switcher_text(if look.compare { "on / activado" } else { "off / desactivado" }, spanish)
+    compare.spoken = if spanish { "Comparar la referencia con ${bus} en directo, ${state}" } else { "Compare reference with live ${bus}, ${state}" }
+    compare.hint = switcher_text(action_hint(.Compare), spanish)
     tiles.push(move compare)
-    let check = tile(box_at(right - 92.0, y, 92.0, 26.0), .CheckNext, if look.check > 0 { CHECK_NAMES[look.check].clone() } else { "Check ${short}" },
+    let mode = switcher_text(CHECK_NAMES[look.check], spanish)
+    let check = tile(box_at(right - 92.0, y, 92.0, 26.0), .CheckNext, if look.check > 0 { mode.clone() } else { switcher_text("Check ${short} / Ver ${short}", spanish) },
         "", BUTTON, if look.check > 0 { GOLD } else { WHITE }, 11.0)
-    check.spoken = "${bus} picture check, ${CHECK_NAMES[look.check]}"
-    check.hint = action_hint(.CheckNext)
+    check.spoken = if spanish { "Comprobación de imagen de ${bus}, ${mode}" } else { "${bus} picture check, ${mode}" }
+    check.hint = switcher_text(action_hint(.CheckNext), spanish)
     tiles.push(move check)
 }
 
@@ -293,7 +310,7 @@ priv fn inspect(mut bench: Bench, png: Vec<u8>, program: bool, ask: Inquiry, mov
     }
     let before = bench.ask
     bench.png = png.clone()
-    bench.ask = out.asked
+    bench.ask = out.asked.clone()
     bench.serial += 1
     out.serial = bench.serial
     let live = open_picture(png.view_of())

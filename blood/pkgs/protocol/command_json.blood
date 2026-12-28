@@ -71,6 +71,7 @@ priv enum AuthorCommandJson {
     TitleDesign { operation: TitleDesignCommand }
     OverlayDesk { operation: OverlayDeskCommand }
     OutputGroup { operation: OutputGroupCommand }
+    SetEditLock { scope: EditLockScope, locked: bool }
 }
 
 priv fn author_command(move value: AuthorCommandJson) -> CommandPayload {
@@ -86,6 +87,7 @@ priv fn author_command(move value: AuthorCommandJson) -> CommandPayload {
         .TitleDesign { operation } => .TitleDesign { operation },
         .OverlayDesk { operation } => .OverlayDesk { operation },
         .OutputGroup { operation } => .OutputGroup { operation },
+        .SetEditLock { scope, locked } => .SetEditLock { scope, locked },
     }
 }
 
@@ -103,6 +105,7 @@ priv fn encode_author(value: CommandPayload, mut out: [u8], mut at: u64) {
         .TitleDesign { operation } => .TitleDesign { operation: operation.clone() },
         .OverlayDesk { operation } => .OverlayDesk { operation },
         .OutputGroup { operation } => .OutputGroup { operation: operation.clone() },
+        .SetEditLock { scope, locked } => .SetEditLock { scope, locked },
         _ => { assert false; return },
     }
     std.Json.to_json<AuthorCommandJson>(author, mut out, mut at)

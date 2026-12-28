@@ -127,6 +127,7 @@ test "shared routes: one drawing serves connectors, OMT, a window and a ladder, 
             live.native = true
             live.presenting = true
             live.renditions = rend_desk(p)?
+            live.lighting = LightingTap { route: .Some(.Output(id)), interval_ms: 33 }
             live.frames.push(freemix.render.SourceFrame { input: graphic, frame: iso_picture(128, 200) })
             live.omt = shared_omt(.Output(id))
             live.omt_status = describe_omt(live.omt)
@@ -144,6 +145,8 @@ test "shared routes: one drawing serves connectors, OMT, a window and a ladder, 
                 advance_media(mut live, show, p, [])
                 assert live.meters.error.is_none()
                 encode_shared_outputs(mut live, show, p, n * 33)
+                let .Some(image) = live.lighting.latest.take() else { assert false; return }
+                assert image.at_ms == n * 33 && image.picture.is_some() == (n != 4)
                 let rows = SharedBook.rows()
                 let draws = rows.filter { r => r.starts_with("draw") }
                 // Only the smaller connector has a drawing beside the shared one.

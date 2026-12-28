@@ -1,0 +1,65 @@
+namespace freemix.control
+
+test "script try: trial and playout agree on an in-flight refusal, fallback, wait and retry" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        let source = "transition fade, 3, 3\nlet ok = try cut 4\nif not ok\nmute 1\nwait 4\ncut 4\nend\n"
+        assert sw_do(mut core, .Admin, "set", sw_set(1, source))? == "accepted"
+        assert sw_do(mut core, .Audio, "limited", .RunScript { script: 1 })?.starts_with("forbidden")
+        let before = core.revision()
+        let trial = tr_whole(mut core, .Operator, 1, 0)?
+        trial.validate()?
+        assert trial.state == "done" && trial.waits == 1 && trial.frames == 4 && trial.lines.len() == 5
+        assert tr_done(trial) == ["+0 transition fade, 3, 3", "+0 mute 1", "+4 cut 4"]
+        let refusal = trial.lines[1]
+        assert refusal.verdict == .Some("refused") && refusal.code == .Some("conflict") && refusal.at == 0 && refusal.text == "cut 4"
+        assert trial.lines[3].kind == "waits" && trial.lines[3].text == "4"
+        assert core.revision() == before && sw_program(core) == 1 && sw_log(mut core, 1)?.is_empty()
+        assert sw_do(mut core, .Operator, "run", .RunScript { script: 1 })? == "accepted"
+        let _ = sp_tick(mut core, 1)
+        assert core.script_grants.used == 3 && core.show().script_runs[0].due_frame == 5
+        for frame in 2..=4u64 { let _ = sp_tick(mut core, frame) }
+        assert sw_program(core) == 3
+        let _ = sp_tick(mut core, 5)
+        assert sw_program(core) == 4 && core.show().script_runs.is_empty()
+        let log = sw_log(mut core, 1)?
+        assert log.contains("acted 2 actions, 1 handled refusal (conflict)") && log.contains("acted 1 action") && log.contains("done")
+    }
+}
+
+test "script try: trial keeps a handled refusal between dropped effects and reports the fatal command" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        let source = "preview 4\nlet ok = try stinger 1, 12, 3\ncut\npreview 99\n"
+        assert sw_do(mut core, .Admin, "set", sw_set(1, source))? == "accepted"
+        let trial = tr_whole(mut core, .Admin, 1, 0)?
+        trial.validate()?
+        assert trial.state == "failed" && trial.lines.len() == 4 && tr_done(trial).is_empty()
+        assert trial.lines[0].verdict == .Some("dropped") && trial.lines[1].code == .Some("conflict")
+        assert trial.lines[2].verdict == .Some("dropped") && trial.lines[3].code == .Some("unknown_input")
+        assert sw_do(mut core, .Admin, "run", .RunScript { script: 1 })? == "accepted"
+        let _ = sp_tick(mut core, 1)
+        assert sw_program(core) == 1 && core.show().current_preview() == .Some(tk_input(3))
+        assert sw_log(mut core, 1)?.contains("acted 0 actions, 1 handled refusal (conflict)")
+    }
+}
+
+test "script try: a hidden title field and a failed save never become a false answer" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        sp_start(mut core, 1, "cut 4\nlet ok = try title_text 2, 3, \"changed\"\nif not ok\ncut 3\nend\n", true)?
+        let _ = sp_tick(mut core, 1)
+        assert sw_program(core) == 1 && script_playout_status(core.show(), 1, 1) is .Faulted { failure: .Refused, line: 2, .. }
+        sp_start(mut core, 2, "let ok = try cut 4\nif not ok\ncut 3\nend\n")?
+        let before = core.revision()
+        provide { NoReturnWrites } {
+            let failed = sp_tick(mut core, 2)
+            assert failed.diagnostics.len() == 1 && core.revision() == before && sw_program(core) == 1
+        }
+        let _ = sp_tick(mut core, 3)
+        assert sw_program(core) == 4 && core.revision() == before + 1
+        let log = sw_log(mut core, 2)?
+        assert log.contains("retry the part could not be saved") && log.contains("acted 1 action")
+        assert !(log.any { line => line.contains("handled refusal") })
+    }
+}

@@ -63,7 +63,7 @@ priv fn sr_write_signal(path: str, rate: freemix.types.FrameRate) -> Vec<u8>
     let target = freemix.model.SceneLayerRef { scene: SR_SCENE, layer: freemix.types.LayerId { value: 7 } }
     let marker = ProgramMarker.new(rate, target)
     let bank = OpacityBank.new()
-    let binding = OpacityBinding { id: 1, target, modulation: freemix.modulation.Modulation { target: "opacity", source: .Level } }
+    let binding = OpacityBinding { id: 1, target, modulation: freemix.types.Modulation { target: "opacity", source: .Level } }
     assert marker.bind(mut bank, binding)
     let cache = Cache.new()
     let clock = freemix.tempo.Clock.new(120_000, freemix.tempo.Meter {}, 0)?

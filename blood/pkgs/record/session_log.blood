@@ -31,6 +31,7 @@ priv struct SessionTake {
     next: u64
     frames: u64 = 0
     gaps: Vec<SessionGap> = []
+    labels: Vec<SourceTimecodeRun> = []
     /// What the disk was too slow for: places on the recording's own time line, and frames.
     holes: Vec<(u64, u64)> = []
     /// Not in the manifest before its file is there.
@@ -58,6 +59,7 @@ pub struct SessionLog {
     zone: i64
     next: u64 = 0
     takes: Vec<SessionTake> = []
+    label_runs: u64 = 0
     switches: Vec<SessionSwitch> = []
     switches_full: Option<u64> = .None
     /// A transition on air, with the frame it began.
@@ -193,7 +195,7 @@ priv fn note_gap(mut t: SessionTake, kind: SessionGapKind, start: u64, end: u64)
 
 /// The recorder took show frame `frame`. Frames since its last one were never
 /// given to it. `lost` and `silent` say what the frame stands in for.
-pub fn SessionLog.note(mut log: SessionLog, take: u64, frame: u64, lost: bool, silent: bool) {
+pub fn SessionLog.note(mut log: SessionLog, take: u64, frame: u64, lost: bool, silent: bool, capture: Option<CaptureMark> = .None) {
     if take >= log.takes.len() || !log.takes[take].open { return }
     let at = frame.saturating_sub(log.first)
     if at < log.takes[take].next { return }
@@ -203,6 +205,9 @@ pub fn SessionLog.note(mut log: SessionLog, take: u64, frame: u64, lost: bool, s
     }
     if lost { note_gap(mut log.takes[take], .SourceLost, at, at + 1) }
     if silent { note_gap(mut log.takes[take], .SoundLost, at, at + 1) }
+    if !lost && capture is .Some(mark) && log.takes[take].opening.role is .Iso { .. } {
+        note_source_label(mut log.takes[take].labels, at, mark, mut log.label_runs)
+    }
     log.takes[take].next = at + 1
     log.takes[take].frames += 1
 }
@@ -314,11 +319,22 @@ priv struct TakeFacts {
     reel: str
     start: u64
     gaps: Vec<SessionGap>
+    labels: Vec<SourceTimecodeRun> = []
     /// Every gap before this offset is in `gaps`.
     known: u64
     /// Frames the file has before `known`.
     counted: u64
     reason: Option<str>
+}
+
+/// Even a still-growing piece may have a confirmed prefix. Never label an
+/// unconfirmed tail, a piece whose placement is unknown, or a missing frame.
+priv fn piece_labels(facts: TakeFacts, start: Option<u64>, begin: u64, frames: Option<u64>) -> Vec<SourceTimecodeRun> {
+    if facts.labels.is_empty() || begin >= facts.counted { return [] }
+    let .Some(at) = start else { return [] }
+    let .Some(n) = frames else { return [] }
+    let end = end_of(facts.start, facts.gaps, std.num.min<u64>(begin.saturating_add(n), facts.counted))
+    source_parts(facts.labels, at, std.num.min<u64>(end, facts.known), facts.gaps)
 }
 
 /// One entry per piece. `state` is for the take as a whole; its earlier
@@ -359,6 +375,7 @@ priv fn take_files(facts: TakeFacts, pieces: [SessionPiece], state: SessionFileS
             size: piece.size, sha256: piece.sha256.clone(),
             gaps: gaps_within(facts.gaps, start ?? facts.known, end ?? facts.known, i == 0),
             gaps_known_to: std.num.max<u64>(known, start ?? known),
+            source_timecodes: piece_labels(facts, start, begin, piece.frames),
         })
     }
     out
@@ -383,6 +400,7 @@ pub fn SessionLog.manifest(log: SessionLog, root: str, finished: bool) -> Sessio
             number: i + 1, opening: t.opening.clone(), reel: t.reel.clone(), start: t.start, gaps: move gaps, known,
             counted: if t.full_at is .Some(full) { full - t.start - session_missing(t.gaps, t.start, full) } else { t.frames },
             reason: t.reason.clone(),
+            labels: if t.holes.len() > MAX_SESSION_GAPS { [] } else { t.labels.clone() },
         }
         let state: SessionFileState = if !t.settled { .Recording } else if t.complete { .Complete } else { .Incomplete }
         for f in take_files(facts, pieces, state, log.number, log.fps_num, log.fps_den, root) { files.push(f.clone()) }
@@ -423,11 +441,13 @@ pub fn repair_session(m: SessionManifest, found: [SessionTakeFound], root: str) 
     while i < m.files.len() {
         let head = m.files[i]
         let gaps: Vec<SessionGap> = []
+        let labels: Vec<SourceTimecodeRun> = []
         let start = head.start ?? 0
         let known = start
         let last = i
         while last < m.files.len() && m.files[last].take == head.take {
             for g in m.files[last].gaps { gaps.push(g) }
+            for run in m.files[last].source_timecodes { labels.push(run.clone()) }
             known = std.num.max<u64>(known, m.files[last].gaps_known_to)
             last += 1
         }
@@ -441,6 +461,7 @@ pub fn repair_session(m: SessionManifest, found: [SessionTakeFound], root: str) 
                 opening: SessionOpening { role: head.role.clone(), path: "", video: head.video.clone(), audio: head.audio.clone() },
                 counted: known - start - session_missing(gaps, start, known), gaps: gaps.clone(),
                 reason: or_interrupted(m.files[last - 1].reason),
+                labels: if have.holes.len() > MAX_SESSION_GAPS { [] } else { move labels },
             }
             // An encoder that was stopped early also finalizes its file, but without every frame.
             let stored = 0u64

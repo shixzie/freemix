@@ -1,0 +1,105 @@
+namespace freemix_studio_main
+
+priv fn ds_statistics(used: u64) -> freemix.protocol.StatisticsPage {
+    let page = stt_stats()
+    page.rows.push(freemix.protocol.StatisticsRow { metric: "scenes.kept_bytes", unit: "bytes", value: .Some(used) })
+    page.rows.push(freemix.protocol.StatisticsRow { metric: "scenes.kept_limit", unit: "bytes", value: .Some(134_217_728) })
+    page
+}
+
+test "studio designer: one 8-bit picture and the total measured memory are separate costs" {
+    let data = dz_data([dz_layer(1)], 3)?
+    let s = dz_open(data)?
+    let total = scene_storage(ds_statistics(33_177_600), dz_server(1), 100)
+    let cost = designer_cost(s, data.view, total, .En, 200)
+    assert cost == "8-bit 7.9 MiB + sources  ·  Total 31.6 MiB / 128.0 MiB"
+    assert designer_cost(s, data.view, total, .Es, 200).contains("8 bits 7.9 MiB + fuentes")
+    let unknown = designer_cost(s, data.view, .None, .En, 200)
+    assert unknown.ends_with("Total —") && unknown.contains("7.9 MiB")
+    assert designer_cost(s, data.view, total, .En, 99) == unknown
+    assert designer_cost(s, data.view, total, .En, 3_101) == unknown
+    assert designer_cost(s, data.view, scene_storage(ds_statistics(1), dz_server(2), 100), .En, 200) == unknown
+    let empty = scene_storage(ds_statistics(0), dz_server(1), 300)
+    assert designer_cost(s, data.view, empty, .En, 310).contains("Total 0.0 KiB")
+    let .Some(layout) = s.layout.take() else { return assert false }
+    layout.width = 8_192
+    layout.height = 8_192
+    s.layout = .Some(layout)
+    assert designer_cost(s, data.view, total, .En, 200).contains("Over the 128.0 MiB limit")
+    data.view.catalogue_server = .Some(dz_server(2))
+    assert designer_cost(s, data.view, total, .En, 200).is_empty()
+    data.view.online = false
+    assert designer_cost(s, data.view, total, .En, 200).is_empty()
+}
+
+test "studio designer: partial, missing and malformed precompose counters never appear as zero" {
+    assert scene_storage(stt_stats(), dz_server(1), 1).is_none()
+    assert scene_storage(ds_statistics(134_217_729), dz_server(1), 1).is_none()
+    for i in 0..5 {
+        let page = ds_statistics(123)
+        match i {
+            0 => { let _ = page.rows.try_remove(2) },
+            1 => page.rows[1].unit = "count",
+            2 => page.rows[2].subject = "camera",
+            3 => page.rows[1].value = .None,
+            _ => page.rows.push(page.rows[1].clone()),
+        }
+        assert scene_storage(page, dz_server(1), 1).is_none()
+    }
+}
+
+test "studio designer: visible scene requests counters only and an old sample cannot renew itself" {
+    assert station_read(.Statistics, true, false) == .Full && station_read(.Designer, true, true) == .Scenes
+    assert station_read(.Designer, true, false) == .Hidden && station_read(.Designer, false, true) == .Hidden
+    assert station_read(.Inputs, true, true) == .Hidden
+    provide { freemix.client.ClientTransport.Memory, std.sys.MemFs } {
+        let r = SttRig { link: new_station_link("design") }
+        r.link.scrub = false
+        station_link_job(mut r.link, .Show(.Scenes), r.now)
+        stt_pass(mut r)?
+        let _ = td_sent()?
+        td_hello(.Viewer)?
+        let first = r.now + 1_200
+        for i in 0..3 {
+            stt_pass(mut r)?
+            let sent = td_sent()?
+            assert sent.len() == 1
+            let .StatisticsRequest(ask) = sent[0] else { return assert false }
+            assert ask.action == .Read
+            let page = ds_statistics(if i == 2 { 0 } else { 123 })
+            if i == 2 { page.at_ms = 2 }
+            stt_say(ask.request_id, .Page(page))?
+            stt_pass(mut r)?
+            assert td_sent()?.is_empty()
+            let .Some(sample) = r.page.scenes else { return assert false }
+            if i == 2 { assert sample.used == 0 && sample.received_ms == r.now }
+            else { assert sample.used == 123 && sample.received_ms == first }
+        }
+        station_link_job(mut r.link, .Show(.Hidden), r.now)
+        for _ in 0..4 { stt_pass(mut r)? }
+        assert td_sent()?.is_empty()
+        station_link_lost(mut r.link, r.now)
+        station_mount_take(mut r.page, station_link_frame(r.link))
+        assert r.page.scenes.is_none()
+    }
+}
+
+test "studio designer: Precompose is confirmed by the layout and never repeated over another desk" {
+    let data = dz_data([dz_layer(1)], 4)?
+    let s = dz_open(data)?
+    designer_press(mut s, data, DS_FLATTEN, 1)
+    assert s.layout is .Some(loaded) && loaded.flatten == .Auto
+    let edits = dz_drain(mut s, mut data)?
+    assert edits.len() == 1 && edits[0].operation is .Flatten { mode: .Precompose }
+    assert s.layout is .Some(kept) && kept.flatten == .Precompose
+    designer_press(mut s, data, DS_FLATTEN, 2)
+    let .Some(.Submit { token, edit, expected_revision: 5 }) = designer_next(mut s, data, 3) else { return assert false }
+    assert edit.operation is .Flatten { mode: .Auto }
+    assert designer_answer(mut s, .Stale { token })
+    dz_apply(mut data, edit)?
+    designer_sync(mut s, data, 4)
+    assert designer_next(mut s, data, 5).is_none() && designer_settled(s)
+    assert s.layout is .Some(back) && back.flatten == .Auto && s.note.contains("already changed")
+    data.view.locked_inputs = [4]
+    assert designer_plan(s, data, DS_FLATTEN).is_err()
+}

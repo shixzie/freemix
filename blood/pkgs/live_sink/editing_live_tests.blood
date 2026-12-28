@@ -1,0 +1,122 @@
+namespace freemix.live_sink
+
+priv fn edit_samples(spec: SinkSpec, frames: u64) -> u64 {
+    frames * SINK_AUDIO_RATE * spec.fps_den / spec.fps_num
+}
+
+/// Keep even the slowest test encoder supplied without triggering repeats.
+priv fn write_edit_clip(spec: SinkSpec, count: u64) needs { Sinks, std.sys.Clock, std.test.Asserts } fails { SinkError } {
+    let request = spec.clone()
+    request.queue_frames = count
+    let h = Sinks.open(request)?
+    for n in 0..count {
+        let level: u8 = if n % 2 == 0 { 32 } else { 208 }
+        let frame: Vec<u8> = Vec.filled(spec.frame_bytes(), level)
+        let samples = edit_samples(spec, n + 1) - edit_samples(spec, n)
+        let sound: Vec<f32> = Vec.filled(samples * 2, if n % 30 == 3 { 0.5f32 } else { 0.0f32 })
+        assert Sinks.push(h, frame, sound)? == .Queued
+        Sinks.pump(1000)?
+    }
+    Sinks.stop(h)?
+    let report = finish(h)?
+    assert report.status.phase == .Finished && report.status.encoded_frames == count
+    assert report.status.accepted_samples == edit_samples(spec, count) && report.status.repeated_frames == 0
+}
+
+priv fn check_edit_clip(path: str, spec: SinkSpec, count: u64)
+    needs { freemix.process.Processes, std.test.Asserts } fails { freemix.process.ProcError } {
+    let encoder = spec.encoder
+    let info = text_of(tool("ffprobe", ["-v", "error", "-show_entries",
+        "stream=codec_name,profile,level,field_order,width,height,pix_fmt,color_range,color_space,color_primaries,color_transfer,sample_rate,channels,bits_per_sample,time_base",
+        "-of", "default=nw=1", path.clone()])?)
+    for field in ["codec_name=${encoder.name()}", "width=320", "height=180", "pix_fmt=yuv422p", "color_range=tv",
+        "color_space=bt709", "color_primaries=bt709", "color_transfer=bt709", "codec_name=pcm_s24le", "sample_rate=48000",
+        "channels=2", "bits_per_sample=24", "time_base=1/1000"] { assert info.contains(field) }
+    if encoder == .DnxhrHq { assert info.contains("profile=DNXHR HQ") }
+    if encoder == .Mpeg2Yuv422 {
+        assert info.contains("profile=4:2:2\n") && info.contains("level=5\n") && info.contains("field_order=progressive\n")
+    }
+    let packets = text_of(tool("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts,flags",
+        "-of", "csv=p=0", path.clone()])?)
+    let rows = std.text.split(packets.trim(), "\n")
+    assert rows.len() == count
+    for n in 0..rows.len() { assert rows[n].starts_with("${(n * 1000 * spec.fps_den + spec.fps_num / 2) / spec.fps_num},K") }
+    let video = decoded_video(path)?
+    let stride: u64 = 320 * 180 * 3
+    assert video.len() == count * stride
+    for n in 0..count { assert close_to(video[n * stride + stride / 2].to_u64(), if n % 2 == 0 { 32 } else { 208 }, 8) }
+}
+
+/// The fixture contains constant greys and silence. Keep its completed first
+/// cluster only, whatever duration this FFmpeg chose for it.
+priv fn edit_prefix(data: [u8]) -> u64 {
+    let found = false
+    for i in 0..data.len().saturating_sub(3) {
+        if std.bytes.load_u32_be(data, i) != 0x1F43_B675 { continue }
+        if found { return i }
+        found = true
+    }
+    0
+}
+
+test "editing files: the selected 4:2:2 profile, keyframes, stamps and sound survive rotation and a readable first cluster" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let tmp = std.test.TempDir.with_prefix("fm422")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        let caps = Sinks.probe()?
+        for encoder in EDIT_ENCODERS {
+            let dir = "${root}/${encoder.name()}"
+            let path = "${dir}.mkv"
+            let spec = edit_mkv(encoder, path)
+            if !caps.has_encoder(encoder) {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                continue
+            }
+            spec.timecode = .Some(180)
+            write_edit_clip(spec, 18)?
+            check_edit_clip(path, spec, 18)?
+            assert tc_labels(path, "00:00:06:00")?
+            let stereo = decoded_audio(path)?
+            assert stereo.len() == 18 * 1600 * 4 && onset(stereo) == 4800
+            let data = std.sys.Fs.read(path)?
+            let end = edit_prefix(data)
+            assert end > 0 && end < data.len()
+            let prefix = "${dir}-cut.mkv"
+            std.sys.Fs.write_atomic(prefix, data[0..end])?
+            let partial = decoded_video(prefix)?
+            let full = decoded_video(path)?
+            assert partial.len() >= 320 * 180 * 3 && partial.len() <= full.len()
+            assert partial.view_of() == full[0..partial.len()]
+            spec.timecode = .None
+            spec.target = .Segments { dir: dir.clone(), container: .Mkv, seconds: 1, wav: false }
+            write_edit_clip(spec, 36)?
+            let first = "${dir}/seg-00000.mkv"
+            let next = "${dir}/seg-00001.mkv"
+            check_edit_clip(first, spec, 30)?
+            check_edit_clip(next, spec, 6)?
+            // Joining two unequal segments can conceal a packet crossing
+            // the cut. Each file must start at zero with its own click.
+            let a = decoded_audio(first)?
+            let b = decoded_audio(next)?
+            assert a.len() == 30 * 1600 * 4 && onset(a) == 4800
+            assert b.len() == 6 * 1600 * 4 && onset(b) == 4800
+            if encoder == .Mpeg2Yuv422 {
+                spec.fps_num = 30_000
+                spec.fps_den = 1001
+                let fractional = "${dir}-fractional"
+                spec.target = .Segments { dir: fractional.clone(), container: .Mkv, seconds: 1, wav: false }
+                write_edit_clip(spec, 36)?
+                let before = "${fractional}/seg-00000.mkv"
+                let after = "${fractional}/seg-00001.mkv"
+                check_edit_clip(before, spec, 30)?
+                check_edit_clip(after, spec, 6)?
+                let first_audio = decoded_audio(before)?
+                let last_audio = decoded_audio(after)?
+                assert first_audio.len() == 48_048 * 4 && onset(first_audio) == 4804
+                assert last_audio.len() == 9609 * 4 && onset(last_audio) == 4804
+            }
+        }
+    } } }
+}

@@ -26,7 +26,7 @@ priv fn picker_launcher_refusal(refusal: freemix.studio.LauncherRefusal) -> free
 priv fn picker_panel_words(ask: ProjectPickerAsk) -> (freemix.ui.GuideText, freemix.ui.GuideText) {
     let create = freemix.ui.guide_text("Create", "Crear")
     match ask {
-        .NewAt => (freemix.ui.guide_text("Where to create the new project", "Dónde crear el proyecto nuevo"), create),
+        .NewAt { .. } => (freemix.ui.guide_text("Where to create the new project", "Dónde crear el proyecto nuevo"), create),
         .TemplateFrom => (freemix.ui.guide_text("Choose the .freemix folder to use as a template", "Elige la carpeta .freemix que servirá de plantilla"),
             freemix.ui.guide_text("Use as Template", "Usar como plantilla")),
         .TemplateTo { .. } => (freemix.ui.guide_text("Where to create the project from this template", "Dónde crear el proyecto a partir de esta plantilla"), create),
@@ -35,6 +35,9 @@ priv fn picker_panel_words(ask: ProjectPickerAsk) -> (freemix.ui.GuideText, free
             freemix.ui.guide_text("Save Copy", "Guardar copia")),
         .SaveTemplateTo { .. } => (freemix.ui.guide_text("Copy the project without stream keys, addresses and run state", "Copia el proyecto sin claves de emisión, direcciones ni estado"),
             freemix.ui.guide_text("Save Template", "Guardar plantilla")),
+        .AppendFrom { .. } => (freemix.ui.guide_text("Choose a project to add its inputs, scenes and media. Outputs and automation stay unchanged. Added strips without active audio-follow-video start muted.",
+            "Elige un proyecto para añadir entradas, escenas y archivos. Se conservan las salidas y la automatización. El audio añadido que no siga al vídeo se silencia al inicio."),
+            freemix.ui.guide_text("Choose Source", "Elegir origen")),
         .RelinkWith { uri, .. } => (freemix.ui.guide_text("Choose the file that replaces ${project_plain(uri)}. It is copied into the project.",
             "Elige el archivo que sustituye a ${project_plain(uri)}. Se copia en el proyecto."), freemix.ui.guide_text("Relink", "Enlazar")),
     }
@@ -55,6 +58,9 @@ priv fn picker_press_words(press: ProjectPickerPress) -> (freemix.ui.GuideText, 
             freemix.ui.guide_text("Forget the selected entry. The project itself stays.", "Olvida la línea seleccionada. El proyecto se conserva.")),
         .Prune => (freemix.ui.guide_text("Remove Unavailable", "Quitar ausentes"),
             freemix.ui.guide_text("Forget projects that are gone, also those on a disk that is not connected.", "Olvida los proyectos que ya no están, también los de un disco no conectado.")),
+        .Append => (freemix.ui.guide_text("Append Inputs…", "Añadir entradas…"),
+            freemix.ui.guide_text("Add another project's inputs, scenes and media. Enter browser and network addresses again.",
+                "Añade entradas, escenas y archivos de otro proyecto. Vuelve a introducir las direcciones de navegador y red.")),
         .SaveAs => (freemix.ui.guide_text("Save As…", "Guardar como…"),
             freemix.ui.guide_text("Copy the project and its media, and go on with the copy.", "Copia el proyecto y sus archivos, y continúa con la copia.")),
         .SaveTemplate => (freemix.ui.guide_text("Save as Template…", "Guardar plantilla…"),
@@ -214,7 +220,22 @@ priv fn picker_fault_text(fault: freemix.studio.LauncherFault) -> freemix.ui.Gui
     freemix.ui.guide_text(en, es)
 }
 
+priv fn picker_append_text(counts: freemix.studio.LauncherAppend) -> freemix.ui.GuideText {
+    let en = "Added ${counts.inputs} inputs and ${counts.scenes} scenes. Renamed ${counts.renamed}, copied ${counts.copy.files} files and reused ${counts.reused}."
+    let es = "Se añadieron ${counts.inputs} entradas y ${counts.scenes} escenas. Se renombraron ${counts.renamed}, se copiaron ${counts.copy.files} archivos y se reutilizaron ${counts.reused}."
+    if counts.copy.private_settings > 0 {
+        en.push(" Re-enter the network or browser addresses.")
+        es.push(" Vuelve a introducir las direcciones de red o del navegador.")
+    }
+    freemix.ui.guide_text(en, es)
+}
+
 priv fn picker_notice_text(state: ProjectPicker) -> freemix.ui.GuideText {
+    if state.append_from is .Some(source) {
+        let chosen = project_plain(source)
+        return freemix.ui.guide_text("Confirm adding inputs and scenes from ${chosen} to the open project, or choose Cancel.",
+            "Confirma que deseas añadir las entradas y escenas de ${chosen} al proyecto abierto o pulsa Cancelar.")
+    }
     if state.note is .Some(note) { return note.clone() }
     let .Some(notice) = state.launcher.notice else { return freemix.ui.guide_text("", "") }
     match notice {
@@ -226,6 +247,7 @@ priv fn picker_notice_text(state: ProjectPicker) -> freemix.ui.GuideText {
         .Refused { refusal } => picker_launcher_refusal(refusal),
         .MediaMissing { .. } => freemix.ui.guide_text("The project opened, but media is missing. Review it below.", "El proyecto se abrió, pero faltan archivos. Revísalos abajo."),
         .Relinked { uri, replaced } => freemix.ui.guide_text("Relinked ${replaced} uses to ${project_plain(uri)}.", "${replaced} usos enlazados con ${project_plain(uri)}."),
+        .Appended { counts } => picker_append_text(counts),
         .TemplateSaved { path, copy } => {
             let size = picker_copy_text(copy)
             freemix.ui.guide_text("Template saved: ${project_plain(picker_leaf(path))}. ${size.en} ${copy.private_settings} private settings were left out.",
@@ -253,6 +275,7 @@ priv fn picker_activity_text(state: ProjectPicker) -> freemix.ui.GuideText {
         .Open { .. } => freemix.ui.guide_text("Checking the project…", "Comprobando el proyecto…"),
         .New { .. } | .NewFromTemplate { .. } => freemix.ui.guide_text("Creating the project…", "Creando el proyecto…"),
         .SaveAs { .. } | .SaveTemplate { .. } => freemix.ui.guide_text("Copying the project and its media…", "Copiando el proyecto y sus archivos…"),
+        .AppendInputs { .. } => freemix.ui.guide_text("Adding inputs, scenes and media…", "Añadiendo entradas, escenas y archivos…"),
         .RelinkFile { .. } | .RelinkAsset { .. } => freemix.ui.guide_text("Copying and relinking the file…", "Copiando y enlazando el archivo…"),
         .ListRecent | .Remember { .. } | .Forget { .. } | .PruneRecent => freemix.ui.guide_text("Updating the recent list…", "Actualizando la lista de recientes…"),
     }

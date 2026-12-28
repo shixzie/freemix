@@ -1,0 +1,143 @@
+namespace freemix.live_source
+
+// FM_HAP_NATIVE=1 BLOOD_NO_VERDICT_CACHE=1, --engine native.
+// Six 64x64 pictures. Only the PNG conversion needs an FFmpeg HAP encoder.
+priv fn hap_native_ready() -> bool needs { std.sys.Env, freemix.process.Processes, std.os.Libc, std.test.Asserts }
+    fails { freemix.process.ProcError } {
+    if std.sys.Env.var("FM_HAP_NATIVE") != .Some("1") {
+        let _ = try std.os.print("SKIPPED set FM_HAP_NATIVE=1 for the actual HAP import worker\n")
+        return false
+    }
+    assert format_tools()?
+    assert output_of(["-hide_banner", "-decoders"]).contains(" hap ")
+    true
+}
+
+priv fn hap_native_source(root: str, tag: str, png: bool = false) -> str
+    needs { std.sys.Fs, freemix.process.Processes, std.test.Asserts } fails { std.sys.IoError, freemix.process.ProcError } {
+    for n in 0..6 { std.sys.Fs.write("${root}/${n}.hap", texture_sample(tag, n))? }
+    let path = "${root}/${tag} source.mov"
+    assert run("ffmpeg", ["-nostdin", "-v", "error", "-threads", "1", "-f", "image2", "-framerate", "25",
+        "-video_size", "64x64", "-c:v", "hap", "-i", "${root}/%d.hap", "-c:v", "copy", "-tag:v", tag.clone(), path.clone()])?
+    if png {
+        // A HAP decoder needs the MOV sample description to choose its profile.
+        let stills = "${root}/numbered PNG.mov"
+        assert run("ffmpeg", ["-nostdin", "-v", "error", "-threads", "1", "-filter_threads", "1", "-i", path.clone(),
+            "-c:v", "png", "-threads:v", "1", "-pix_fmt", "rgba", stills.clone()])?
+        return std.sys.Fs.resolve(stills)?
+    }
+    std.sys.Fs.resolve(path)?
+}
+
+priv fn hap_packet_report(path: str) -> str needs { freemix.process.Processes, std.test.Asserts } {
+    let packets = output_of(["-v", "error", "-threads", "1", "-select_streams", "V:0", "-show_packets",
+        "-show_data_hash", "sha256", "-show_entries", "packet=pts,duration,size,data_hash:stream=codec_name,codec_tag_string,time_base",
+        "-of", "compact", "file:${path}"], "ffprobe")
+    assert std.text.count(packets, "SHA256:") == 6
+    packets
+}
+
+priv fn hap_native_play(path: str, tag: str) needs { Sources, std.sys.Clock, std.test.Asserts } fails { SourceError } {
+    let id = Sources.open(SourceSpec { input: clips([path.clone()], true), video: .Some(SMALL), audio: false })?
+    defer { let _ = try Sources.close(id) }
+    texture_frames(id, tag, [0, 1, 2, 3, 4, 5, 0, 1])?
+    Sources.seek(id, 0, 160)?
+    texture_frames(id, tag, [4, 5])?
+    Sources.seek(id, 0, 40)?
+    texture_frames(id, tag, [1, 2])?
+}
+
+priv fn hap_native_import(path: str, expected: HapFormat) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, std.test.Asserts }
+    fails { std.sys.IoError, HapFault } {
+    let source = std.sys.Fs.read(path)?
+    let plan = import_hap(path, .Auto, true, 0, |_| true)?
+    assert plan.format == expected && plan.frames == 6 && plan.bytes == 0
+    assert plan.path == "${path}.hap.mov" && !std.sys.Fs.exists(plan.path)?
+    let phases: Vec<HapPhase> = []
+    let encoded = 0u64
+    let result = import_hap(path, .Auto, false, plan.maximum_bytes, |row| {
+        if phases.is_empty() || phases[phases.len() - 1] != row.phase { phases.push(row.phase) }
+        if row.phase == .Encode { encoded = row.frames }
+        true
+    })?
+    assert phases == [HapPhase.Inspect, HapPhase.Encode, HapPhase.Verify, HapPhase.Publish].to_vec() && encoded == 6
+    assert result.bytes > 0 && result.bytes < plan.maximum_bytes && result.bytes == std.sys.Fs.lstat(plan.path)?.len
+    assert HapImport { bytes: 0, ..result } == plan
+    let published = std.sys.Fs.read(plan.path)?
+    assert (try import_hap(path, .Auto, false, plan.maximum_bytes, |_| true)).err() == .Some(.Collision)
+    assert std.sys.Fs.read(plan.path)? == published && std.sys.Fs.read(path)? == source
+    plan.path
+}
+
+test "HAP import native: matching profiles keep every packet, clock, frame number and alpha through a loop and two seeks" {
+    provide { Host } { provide { freemix.process.Processes.Posix, std.sys.SystemProcess } { provide { Sources.Ffmpeg } {
+        if !hap_native_ready()? { return }
+        let dir = std.test.TempDir.with_prefix("fmhapcopy")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        for (tag, expected) in [("Hap1", HapFormat.Hap), ("Hap5", HapFormat.Alpha), ("HapY", HapFormat.Q)] {
+            let path = hap_native_source(root, tag)?
+            let original = hap_packet_report(path)
+            assert original.contains("codec_tag_string=${tag}")
+            let count = std.sys.Fs.list(root)?.len()
+            let out = hap_native_import(path, expected)?
+            assert std.sys.Fs.list(root)?.len() == count + 1
+            assert hap_packet_report(out) == original
+            hap_native_play(out, tag)?
+        }
+    } } }
+}
+
+test "HAP import native: cancellation and a damaged fourth texture leave only the originals" {
+    provide { Host } { provide { freemix.process.Processes.Posix } {
+        if !hap_native_ready()? { return }
+        let dir = std.test.TempDir.with_prefix("fmhapstop")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let path = hap_native_source(root, "Hap5")?
+        let before = std.sys.Fs.list(root)?.len()
+        let bytes = std.sys.Fs.read(path)?
+        let stop = try import_hap(path, .Auto, false, HAP_MAX_BYTES, |row| row.phase != .Encode || row.frames == 0)
+        assert stop.err() == .Some(.Cancelled)
+        assert std.sys.Fs.list(root)?.len() == before && std.sys.Fs.read(path)? == bytes
+        // Keep the MOV tables intact. Only decoding can spot the broken block.
+        let sample = texture_sample("Hap5", 3)
+        let pos = std.bytes.find(bytes, 0, bytes.len(), sample)
+        assert pos + sample.len() <= bytes.len()
+        bytes[pos + 3] = 0
+        std.sys.Fs.write_atomic(path, bytes)?
+        assert import_hap(path, .Auto, true, 0, |_| true)?.frames == 6
+        let damaged = try import_hap(path, .Auto, false, HAP_MAX_BYTES, |_| true)
+        assert damaged.err() == .Some(.Encoder)
+        assert std.sys.Fs.list(root)?.len() == before && std.sys.Fs.read(path)? == bytes
+    } }
+}
+
+test "HAP import native: PNG transparency requires Alpha and a missing encoder leaves no sidecar" {
+    provide { Host } { provide { freemix.process.Processes.Posix, std.sys.SystemProcess } { provide { Sources.Ffmpeg } {
+        if !hap_native_ready()? { return }
+        let dir = std.test.TempDir.with_prefix("fmhapencode")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let path = hap_native_source(root, "Hap5", true)?
+        let before = std.sys.Fs.list(root)?.len()
+        let bytes = std.sys.Fs.read(path)?
+        for kind in [HapFormat.Hap, HapFormat.Q] {
+            assert (try import_hap(path, kind, false, HAP_MAX_BYTES, |_| true)).err() == .Some(.Alpha)
+        }
+        let encoders = output_of(["-hide_banner", "-encoders"])
+        assert !encoders.is_empty()
+        if encoders.contains(" hap ") {
+            let out = hap_native_import(path, .Alpha)?
+            assert hap_packet_report(out).contains("codec_tag_string=Hap5")
+            hap_native_play(out, "Hap5")?
+        } else {
+            assert (try import_hap(path, .Auto, false, HAP_MAX_BYTES, |_| true)).err() == .Some(.Encoder)
+            assert std.sys.Fs.list(root)?.len() == before
+            assert std.sys.Env.var("FM_REQUIRE_HAP_ENCODER") != .Some("1")
+            let _ = try std.os.print("Verified refusal without the FFmpeg HAP encoder\n")
+        }
+        assert std.sys.Fs.read(path)? == bytes
+    } } }
+}

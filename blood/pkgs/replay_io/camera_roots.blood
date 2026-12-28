@@ -1,0 +1,218 @@
+namespace freemix.replay_io
+
+// The station chooses each path. The saved catalog only records which
+// opaque root holds each camera and can never grant a path on its own.
+// Keep the original store for metadata and for cameras with no override.
+
+priv const CAMERA_OWNER: str = ".freemix-replay"
+
+priv fn overlap(a: str, b: str) -> bool {
+    a == b || a.starts_with("${b}/") || b.starts_with("${a}/")
+}
+
+priv fn check_camera_dirs(c: ReplayStoreConfig) fails { ReplayIoError } {
+    if c.camera_dirs.len() > c.cameras.len() { bad_config("more camera directories than cameras")? }
+    for i in 0..c.camera_dirs.len() {
+        let row = c.camera_dirs[i]
+        if row.camera.is_recorded() || !c.cameras.contains(row.camera) { bad_config("a camera directory needs a live camera grant")? }
+        if !row.dir.starts_with("/") || row.dir.len() > 800 || !freemix.persistence.is_safe_relative(row.dir[1..]) {
+            bad_config("a camera directory must be absolute")?
+        }
+        if overlap(row.dir, c.dir) || (c.music is .Some(music) && overlap(row.dir, music)) ||
+            (c.recordings.any { dir => overlap(row.dir, dir) }) {
+            bad_config("a camera needs a separate directory")?
+        }
+        for j in 0..i {
+            if row.camera == c.camera_dirs[j].camera || overlap(row.dir, c.camera_dirs[j].dir) {
+                bad_config("camera directories and camera grants must be distinct")?
+            }
+        }
+    }
+}
+
+/// Stable across reorderings and additions. Roots 1 and 2 belong to the
+/// default camera folder and to external recordings. Live camera IDs are
+/// bounded by RECORDED_CAMERA_BASE.
+priv fn camera_root_id(camera: freemix.replay.CameraId) -> freemix.replay.StorageRootId {
+    freemix.replay.StorageRootId { value: camera.value + 2 }
+}
+
+priv fn replay_dir_id(path: str) -> std.sys.FileId needs { std.sys.Fs } fails { ReplayIoError } {
+    let stat = std.sys.Fs.lstat(path) catch { e => fail io_error("inspect replay directory", e) }
+    let .Some(id) = stat.file_id() else { fail ReplayIoError.State { detail: "the replay directory has no filesystem identity" } }
+    if stat.kind != .Dir { bad_config("replay storage must be a real directory")? }
+    id
+}
+
+/// Check before creating even the lock file. If only the catalog disk
+/// vanished, creating an empty library would erase the remaining disks'
+/// protection. An interrupted first mount has no media to protect yet.
+priv fn camera_contents(dir: str, catalog: bool) needs { std.sys.Fs } fails { ReplayIoError } {
+    let contents = std.sys.Fs.list(dir) catch { e => fail io_error("list camera directory", e) }
+    for file in contents {
+        if file.name == "lock" && file.kind == .File { continue }
+        if file.name != "media" || file.kind != .Dir { bad_config("use a dedicated replay camera directory")? }
+        if !catalog {
+            let files = std.sys.Fs.list("${dir}/media") catch { e => fail io_error("list camera media", e) }
+            if (files.any { item => item.name != CAMERA_OWNER }) {
+                fail ReplayIoError.State { detail: "restore the replay catalog before opening the camera disks" }
+            }
+        }
+    }
+}
+
+/// Never create a camera root: a disconnected disk must not redirect a
+/// recording into the empty mount point on the system volume.
+priv fn prepare_replay_dirs(c: ReplayStoreConfig) needs { std.sys.Fs } fails { ReplayIoError } {
+    check_replay_config(c)?
+    let catalog = c.camera_dirs.is_empty() || (std.sys.Fs.exists(state_path(c)) catch { e => fail io_error("check replay catalog", e) })
+    let ids: Vec<std.sys.FileId> = []
+    for row in c.camera_dirs {
+        let id = replay_dir_id(row.dir)?
+        if ids.contains(id) || (try std.sys.Fs.resolve(row.dir)) != .Ok(row.dir.clone()) {
+            bad_config("camera storage directories must resolve to distinct local paths")?
+        }
+        camera_contents(row.dir, catalog)?
+        ids.push(id)
+    }
+    if (try std.sys.Fs.make_dir_all(c.dir)) is .Err(e) { fail io_error("create replay directory", e) }
+    let camera = std.sys.Fs.exists("${c.dir}/media/${CAMERA_OWNER}") catch { e => fail io_error("check replay directory", e) }
+    if camera || ids.contains(replay_dir_id(c.dir)?) { bad_config("a replay camera directory cannot hold a replay catalog")? }
+}
+
+/// One owner for the catalog and all its disks. Acquire without waiting
+/// in canonical order and release every lock on a partial failure.
+pub linear struct ReplayLocks { priv files: Vec<std.os.Fd> }
+
+pub fn ReplayLocks.release(move locks: ReplayLocks) needs { std.sys.Fs } {
+    let ReplayLocks { files } = move locks
+    std.Vec.drain_with(move files) { move fd => std.sys.Fs.close_quiet(move fd) }
+}
+
+pub fn lock_replay_store(c: ReplayStoreConfig) -> ReplayLocks needs { std.sys.Fs } fails { ReplayIoError } {
+    prepare_replay_dirs(c)?
+    let dirs = c.camera_dirs.map { row => row.dir.clone() }
+    dirs.push(c.dir.clone())
+    dirs.sort()
+    let locks = ReplayLocks { files: Vec.new_linear<std.os.Fd>() }
+    for dir in dirs {
+        match (try lock_replay_dir(dir, false)) {
+            .Ok(fd) => std.Vec.push_linear(mut locks.files, move fd),
+            .Err(error) => {
+                ReplayLocks.release(move locks)
+                fail error.clone()
+            },
+        }
+    }
+    move locks
+}
+
+priv struct MediaRoot {
+    id: freemix.replay.StorageRootId
+    /// Zero for the default root.
+    camera: u64
+    path: str
+    identity: std.sys.FileId
+}
+
+priv fn root_index(roots: Vec<MediaRoot>, camera: u64) -> u64 {
+    for i in 1..roots.len() { if roots[i].camera == camera { return i } }
+    0
+}
+
+priv fn check_media_dir(path: str, identity: std.sys.FileId) needs { std.sys.Fs } fails { ReplayIoError } {
+    if replay_dir_id(path)? != identity { fail ReplayIoError.State { detail: "replay storage changed while the show was open" } }
+}
+
+priv fn verify_folder(s: ReplayStore, folder: u64) needs { std.sys.Fs } fails { ReplayIoError } {
+    if s.roots.len() > 1 { check_media_dir(s.roots[folder].path, s.roots[folder].identity)? }
+}
+
+priv fn verify_folders(s: ReplayStore) needs { std.sys.Fs } fails { ReplayIoError } {
+    if s.roots.len() <= 1 { return }
+    for root in s.roots { check_media_dir(root.path, root.identity)? }
+}
+
+priv fn camera_key(row: ReplayCameraDir) -> str {
+    "camera-${row.camera.value}-${freemix.persistence.sha256_text(row.dir)}"
+}
+
+/// Require both halves of the association. A missing disk, a swapped pair,
+/// or a root granted to another show must fail before reconciliation can
+/// forget an event or mutate a file.
+priv fn check_root_grants(c: ReplayStoreConfig, catalog: freemix.replay.RollingSegmentCatalog) fails { ReplayIoError } {
+    for root in catalog.roots {
+        if root.id == ROOT_ID || root.id == freemix.replay.RECORDINGS_ROOT { continue }
+        if !(c.camera_dirs.any { row => camera_root_id(row.camera) == root.id && camera_key(row) == root.key }) {
+            bad_config("restore the original --replay-camera-dir grants before reopening this replay store")?
+        }
+    }
+    for row in c.camera_dirs {
+        let expected = camera_root_id(row.camera)
+        if (catalog.segments.any { segment => segment.camera_id == row.camera && segment.storage_root_id != expected }) {
+            bad_config("a camera with saved segments must keep its original replay directory")?
+        }
+    }
+}
+
+/// A crash during initialization can leave the empty media directory.
+/// Never claim a nonempty one or make a missing grant on the system disk.
+priv fn prepare_camera_media(dir: str, media: str) needs { std.sys.Fs } fails { ReplayIoError } {
+    camera_contents(dir, false)?
+    if (try std.sys.Fs.create_dir(media)) is .Err(e) && e.kind != .Exists { fail io_error("create camera media directory", e) }
+    if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))) is .Err(e) { fail io_error("flush camera directory", e) }
+}
+
+priv fn camera_media_root(c: ReplayStoreConfig, row: ReplayCameraDir, known: bool) -> MediaRoot needs { std.sys.Fs } fails { ReplayIoError } {
+    let path = "${row.dir}/media"
+    let marker = "${path}/${CAMERA_OWNER}"
+    let owner = freemix.persistence.sha256_text("freemix.replay.1\n${c.dir}\n${camera_key(row)}")
+    if !known { prepare_camera_media(row.dir, path)? }
+    let identity = replay_dir_id(path)?
+    let exists = std.sys.Fs.exists(marker) catch { e => fail io_error("inspect replay ownership", e) }
+    if !exists && !known {
+        let contents = std.sys.Fs.list(path) catch { e => fail io_error("list camera media", e) }
+        if !contents.is_empty() { bad_config("a new replay camera directory must be empty")? }
+        let _ = freemix.persistence.create_new_file(marker, std.bytes.of_str(owner)) catch {
+            _ => fail ReplayIoError.State { detail: "cannot mark the replay camera directory" }
+        }
+    }
+    let mark = std.sys.Fs.read_regular_bounded_nofollow(marker, 64) catch { e => fail io_error("check camera directory", e) }
+    if (mark.to_str() ?? "") != owner { bad_config("a camera directory belongs to another replay store")? }
+    MediaRoot { id: camera_root_id(row.camera), camera: row.camera.value, path, identity }
+}
+
+priv fn add_media_root(mut catalog: freemix.replay.RollingSegmentCatalog, root: MediaRoot, key: str, maximum: u64) fails { ReplayIoError } {
+    for old in mut catalog.roots {
+        if old.id != root.id { continue }
+        if old.key != key { bad_config("a replay storage identity changed")? }
+        old.capacity_bytes = maximum
+        return
+    }
+    let entry = freemix.replay.StorageRoot { id: root.id, key: key.clone(), capacity_bytes: maximum }
+    if (try freemix.replay.RollingSegmentCatalog.add_root(mut catalog, entry)) is .Err(error) { fail ReplayIoError.Replay { error } }
+}
+
+priv fn bind_roots(c: ReplayStoreConfig, mut catalog: freemix.replay.RollingSegmentCatalog)
+    -> Vec<MediaRoot> needs { std.sys.Fs } fails { ReplayIoError } {
+    check_root_grants(c, catalog)?
+    let path = "${c.dir}/media"
+    if (try std.sys.Fs.make_dir_all(path)) is .Err(e) { fail io_error("create media directory", e) }
+    let roots: Vec<MediaRoot> = [MediaRoot { id: ROOT_ID, camera: 0, identity: replay_dir_id(path)?, path }]
+    add_media_root(mut catalog, roots[0], "media", c.max_bytes)?
+    for row in c.camera_dirs {
+        let id = camera_root_id(row.camera)
+        let known = freemix.replay.RollingSegmentCatalog.root(catalog, id).is_some()
+        let root = camera_media_root(c, row, known)?
+        if (roots.any { old => old.identity == root.identity }) { bad_config("replay media directories overlap")? }
+        add_media_root(mut catalog, root, camera_key(row), c.max_bytes)?
+        roots.push(move root)
+    }
+    for camera in c.cameras {
+        let id = roots[root_index(roots, camera.value)].id
+        if (try freemix.replay.RollingSegmentCatalog.assign_camera(mut catalog, camera, id)) is .Err(error) {
+            fail ReplayIoError.Replay { error }
+        }
+    }
+    move roots
+}

@@ -1,0 +1,189 @@
+"""Independent ArtDmx and E1.31 sender and receiver. Never use a physical interface."""
+import json
+import os
+import select
+import socket
+import struct
+import subprocess
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+LOCAL = "127.0.0.1"
+CID = bytes(range(16))
+BLACK = b"\0" * 4
+RGB = b"\x30\x60\x90"
+PACK = struct.pack
+
+
+def art(universe, sequence, slots):
+    return (b"Art-Net\0\0P\0\x0e" + PACK("<BBH", sequence, 0, universe - 1)
+            + PACK(">H", len(slots)) + slots)
+
+
+def sacn(universe, sequence, slots, cid=CID, priority=100, name=b"FreeMix"):
+    dmp = PACK(">HBBHHHB", 0x7000 + 11 + len(slots), 2, 0xa1, 0, 1, 1 + len(slots), 0) + slots
+    frame = PACK(">HI64sBHBBH", 0x7000 + 77 + len(dmp), 2, name, priority, 0, sequence, 0, universe) + dmp
+    return PACK(">HH12sHI16s", 16, 0, b"ASC-E1.17", 0x7000 + 22 + len(frame), 4, cid) + frame
+
+
+def prepare(cli, bundle):
+    subprocess.run([cli, "new", bundle], check=True, stdout=subprocess.DEVNULL)
+    path = bundle / "project.json"
+    doc = json.loads(path.read_text())
+    project = doc["project"]
+    project["settings"]["video"]["dims"] = dict(width=320, height=180)
+    row = next(r for r in project["inputs"] if r["id"]["value"] == 1)
+    color = dict(zip(("red", "green", "blue", "alpha"), (*RGB, 255)))
+    row["kind"] = {"Simulated": dict(video={"Solid": color}, audio="Silence", video_format={})}
+    path.write_text(json.dumps(doc))
+
+
+def query(cli, *args):
+    env = dict(os.environ, FREEMIX_CONTROL_TOKEN=os.environ["FREEMIX_OPERATOR_TOKEN"])
+    return json.loads(subprocess.check_output([cli, *args], env=env, timeout=5))
+
+
+def master(cli):
+    return query(cli, "agent", "call", "mixer.get", "{}", "--control", os.environ["CONTROL"])["master"]
+
+
+def missed(cli):
+    rows = query(cli, "remote", os.environ["CONTROL"], "stats", "--json")["rows"]
+    counters = {r["metric"]: r.get("value") for r in rows}
+    return counters["show.late"], counters["show.skipped"]
+
+
+def endpoint(s):
+    return "%s:%d" % s.getsockname()
+
+
+def local_socket(stack):
+    s = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+    s.bind((LOCAL, 0))
+    return s
+
+
+def grant(art_peer, sacn_peer, art_bind, sacn_bind):
+    region = dict(x=8, y=8, width=4, height=4)
+    learn = dict(channel=dict(learn=True), target="mute.master")
+    gate = dict(channel=dict(coarse=1), target="blackout")
+    fader = dict(channel=dict(coarse=2, fine=3), target="gain.master")
+    return dict(version=1, rate=20, picture="input:1", ports=[
+        dict(protocol="ArtNet", bind=endpoint(art_bind), peer=endpoint(art_peer),
+             receive=[dict(universe=20, controls=[learn])],
+             send=[dict(universe=21, slots=4, pixels=[dict(slot=2, rect=region, order="Rgb")])]),
+        dict(protocol="Sacn", bind=endpoint(sacn_bind), peer=endpoint(sacn_peer), cid=list(CID),
+             receive=[dict(universe=42, controls=[gate, fader])],
+             send=[dict(universe=43, slots=4, pixels=[dict(slot=1, rect=region, order="Grb")])]),
+    ])
+
+
+def run():
+    root, work = (Path(os.environ[key]) for key in ("FM_BIN", "FM_WORK"))
+    cli, bundle, log = root / "freemix-cli", work / "show.freemix", work / "daemon.log"
+    home = work / "home"
+    home.mkdir(mode=0o700)
+    prepare(cli, bundle)
+    with ExitStack() as stack:
+        a, s, other, a_bind, s_bind = [local_socket(stack) for _ in range(5)]
+        targets = {a: a_bind.getsockname(), s: s_bind.getsockname()}
+        path = home / "lighting.json"
+        path.write_text(json.dumps(grant(a, s, a_bind, s_bind)))
+        a_bind.close()
+        s_bind.close()
+        output = stack.enter_context(log.open("w"))
+        daemon = subprocess.Popen([root / "freemixd", "serve", bundle, "--native-media", "--lighting", path,
+                                   "--port", os.environ["HTTP_PORT"], "--control-listen", os.environ["CONTROL"]],
+                                  stdin=subprocess.DEVNULL, stdout=output, stderr=output, env=dict(os.environ, HOME=str(home)))
+
+        def read(peer):
+            raw, sender = peer.recvfrom(2048)
+            assert sender == targets[peer], sender
+            slots = raw[-4:]
+            if peer is a:
+                assert raw == art(21, raw[12], slots) and raw[12] > 0, raw.hex()
+                assert slots in (BLACK, b"\0" + RGB), slots
+            else:
+                assert raw == sacn(43, raw[111], slots), raw.hex()
+                assert slots in (BLACK, bytes((RGB[1], RGB[0], RGB[2], 0))), slots
+            return slots != BLACK
+
+        def expect(on, timeout=2, strict=False):
+            until = time.monotonic() + timeout
+            counts = {a: 0, s: 0}
+            while min(counts.values()) < 3:
+                if daemon.poll() is not None or time.monotonic() >= until:
+                    raise AssertionError(f"missing {'picture' if on else 'blackout'} on both ports")
+                for peer in select.select([a, s], [], [], 0.1)[0]:
+                    matches = read(peer) == on
+                    if strict:
+                        assert matches, "unexpected output without a live gate"
+                    counts[peer] = counts[peer] + 1 if matches else 0
+
+        def console(seq, gate=0, gain=0, cid=1, priority=100):
+            return sacn(42, seq, PACK(">BH", gate, gain), bytes([cid]) * 16, priority, b"Test console")
+
+        try:
+            expect(False, 10, strict=True)
+            before = missed(cli)
+            other.sendto(console(1), targets[s])
+            for _ in range(100):
+                s.sendto(console(1)[:-1], targets[s])
+            s.sendto(sacn(41, 1, b"\0\0\0"), targets[s])
+            time.sleep(0.2)
+            expect(False, strict=True)
+            after = missed(cli)
+            assert before == after, (before, after)
+            print("PASS ungranted sender, wrong universe and truncated traffic leave both outputs dark with no late or skipped frames")
+            s.sendto(console(1), targets[s])
+            a.sendto(art(20, 1, b"\0\0"), targets[a])
+            expect(True)
+            a.sendto(art(20, 2, b"\0\xff"), targets[a])
+            expect(True)
+            assert "learned channel 2" in log.read_text()
+            assert not master(cli)["muted"]
+            a.sendto(art(20, 3, b"\0\0"), targets[a])
+            expect(True)
+            a.sendto(art(20, 4, b"\0\xff"), targets[a])
+            expect(True)
+            assert master(cli)["muted"]
+            s.sendto(console(2, gain=32768), targets[s])
+            expect(True)
+            assert master(cli)["gain_millidb"] == -30000
+            print("PASS learned ArtDmx mute and 16-bit sACN level reach the mixer through the running daemon")
+            s.sendto(console(1, gate=255, cid=2, priority=120), targets[s])
+            expect(False)
+            s.sendto(console(3), targets[s])
+            until = time.monotonic() + 0.5
+            counts = {a: 0, s: 0}
+            while time.monotonic() < until:
+                for peer in select.select([a, s], [], [], 0.02)[0]:
+                    assert not read(peer)
+                    counts[peer] += 1
+            assert all(3 <= n <= 12 for n in counts.values()), list(counts.values())
+            s.sendto(console(4), targets[s])
+            expect(True, 3)
+            expect(False, 3)
+            s.sendto(console(5), targets[s])
+            expect(True)
+            print("PASS both packet formats, bounded rate, sACN priority, failover, loss blackout and recovery")
+        finally:
+            daemon.terminate()
+            try:
+                daemon.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                daemon.kill()
+                daemon.wait()
+                raise
+        assert daemon.returncode == 0, daemon.returncode
+        for peer in (a, s):
+            last = None
+            while select.select([peer], [], [], 0.05)[0]:
+                last = read(peer)
+            assert last is False, "expected final blackout on shutdown"
+        print("PASS last datagram on each granted output is blackout")
+
+
+if __name__ == "__main__":
+    run()

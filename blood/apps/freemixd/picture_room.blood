@@ -138,7 +138,7 @@ priv const SPARE_WAIT_NS: u64 = 100_000
 
 /// Draws until the room is closed. This is all it and its workers can reach.
 priv fn picture_room() needs { PictureRoom, freemix.metal.MetalCompositor, std.tasks.Tasks } {
-    provide { freemix.live_video.Raster.Pooled, freemix.live_video.Bands.Pooled } {
+    provide { freemix.live_video.Raster.Pooled, freemix.live_video.Bands.Pooled, freemix.live_video.Bands.Accelerated } {
         while PictureRoom.next() is .Some(job) { PictureRoom.finish(draw_in_room(move job)) }
     }
 }
@@ -268,7 +268,7 @@ pub layer PictureRenderer.Room: PictureRenderer needs { freemix.metal.MetalCompo
         match ask_room(mut cache, show, project, mut frames, .Light { route, options, only }) {
             .Some(.Picture(picture)) => move picture
             .Some(.Refused(error)) => fail error
-            _ => provide { freemix.live_video.Bands.Inline } { draw_light(mut cache, show, project, frames, route, options, only)? }
+            _ => provide { freemix.live_video.Bands.Inline, freemix.live_video.Bands.Accelerated } { draw_light(mut cache, show, project, frames, route, options, only)? }
         }
     }
 }

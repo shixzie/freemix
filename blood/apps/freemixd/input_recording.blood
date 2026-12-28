@@ -1,0 +1,81 @@
+namespace freemixd_main
+
+// ISO files and delay clips take their pictures before the mix. A raw
+// picture already in the encoder's layout goes straight to its queue.
+// Conversion shares the mixer's writer and keeps no second copy of the input.
+@derive(Copy, Eq)
+priv struct InputFlat {
+    rgb: u32
+    color: freemix.types.ColorMetadata
+    width: u64
+    height: u64
+    deep: Option<freemix.live_sink.SinkDeep>
+}
+
+priv struct InputCodes {
+    data: Vec<u8> = []
+    flat: Option<InputFlat> = .None
+}
+
+@derive(Copy, Eq)
+priv enum InputDelivery { Original, Prepared, Missing }
+
+/// An explicit codec grant is never replaced. When the choice is ours,
+/// Apple hardware takes 10 bits with HEVC only, as in the key/fill writer.
+priv fn input_depth(mut spec: freemix.live_sink.SinkSpec, color: freemix.types.ColorMetadata, label: str, implicit: bool) fails { MediaError } {
+    let .Some(deep) = deep_sink(color) else {
+        fail MediaError { message: "${label}: 10 bits need a project in BT.709, or in BT.2020 with HLG or PQ" }
+    }
+    spec.deep = .Some(deep)
+    if !implicit { return }
+    if spec.encoder == .VideoToolbox { spec.encoder = .HevcVideoToolbox }
+    else if spec.acceleration == .VideoToolbox { spec.encoder = .X265 }
+}
+
+priv fn input_matches(spec: freemix.live_sink.SinkSpec, picture: freemix.types.RawVideo) -> bool {
+    if picture.data.len() != spec.frame_bytes() { return false }
+    if spec.deep is .Some(deep) { return picture.format.pixel == .P010 && picture.format.color == deep_color(deep) }
+    picture.format.pixel == .Rgba8
+}
+
+priv fn convert_input_codes(mut codes: InputCodes, spec: freemix.live_sink.SinkSpec, picture: freemix.types.RawVideo) -> InputDelivery {
+    let target: Option<freemix.types.ColorMetadata> = if spec.deep is .Some(d) { .Some(deep_color(d)) } else { .None }
+    let .Ok(out) = try freemix.live_video.encoder_frame(picture, spec.width, spec.height, target) else { return .Missing }
+    if out.data.len() != spec.frame_bytes() { return .Missing }
+    codes.data = move out.data
+    codes.flat = .None
+    .Prepared
+}
+
+// One pixel is the diagnostic camera's uniform picture. Black is a gap
+// on ISO lanes. A delay clip still needs a full black frame on its clock.
+priv fn flat_input_codes(mut codes: InputCodes, spec: freemix.live_sink.SinkSpec, format: freemix.types.VideoFormat,
+    rgb: u32, iso: bool) -> InputDelivery {
+    if iso && rgb == 0 { return .Missing }
+    let key = InputFlat { rgb, color: format.color, width: spec.width, height: spec.height, deep: spec.deep }
+    if codes.flat == .Some(key) { return .Prepared }
+    let pixel = camera_pixel(format, (rgb << 8) | 255)
+    if spec.deep.is_some() {
+        if convert_input_codes(mut codes, spec, pixel) != .Prepared { return .Missing }
+    } else {
+        codes.data.clear()
+        codes.data.reserve(spec.frame_bytes())
+        for _ in 0..spec.width * spec.height { codes.data.push_bytes(pixel.data) }
+    }
+    codes.flat = .Some(key)
+    .Prepared
+}
+
+priv fn input_codes(mut codes: InputCodes, spec: freemix.live_sink.SinkSpec, picture: freemix.types.RawVideo, iso: bool) -> InputDelivery {
+    let d = picture.format.dims
+    if d.width == spec.width && d.height == spec.height {
+        if input_matches(spec, picture) { return .Original }
+        return convert_input_codes(mut codes, spec, picture)
+    }
+    if !iso && d.width == 0 && d.height == 0 && picture.data.is_empty() {
+        return flat_input_codes(mut codes, spec, picture.format, 0, false)
+    }
+    if picture.format.pixel != .Rgba8 || d.width != 1 || d.height != 1 || picture.data.len() != 4 { return .Missing }
+    let rgb = (picture.data[0].to_u32() << 16) | (picture.data[1].to_u32() << 8) | picture.data[2].to_u32()
+    flat_input_codes(mut codes, spec, picture.format, rgb, iso)
+}

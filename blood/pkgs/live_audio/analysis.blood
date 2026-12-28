@@ -1,0 +1,57 @@
+namespace freemix.live_audio
+
+/// Keep a selected strip's samples as the mixer observes its meter. The
+/// strip is never mixed twice and the monitor's solo path stays separate.
+@budget(max_heap_allocs: 0)
+priv fn save_signal(mut ch: Channel, block: [f32]) {
+    if ch.signal.is_empty() { return }
+    for i in 0..block.len() { ch.signal[i] = block[i] }
+    ch.captured = true
+}
+
+/// Configure after a topology change and before rendering. Storage follows
+/// the selected strips. The existing mix buffers already serve every bus.
+pub fn LiveAudio.select_signals(mut a: LiveAudio, signals: [freemix.types.AnalysisSettings]) -> bool {
+    if signals.len() > freemix.types.MAX_ANALYSIS_TAPS { return false }
+    if a.analysis.view_of() == signals { return true }
+    for t in signals {
+        if !t.is_valid() { return false }
+        if t.tap is .Bus { bus } && !a.project.index.contains(bus) { return false }
+        if t.tap is .Strip { input } && !(a.channels.any { ch => ch.id.value == input }) { return false }
+    }
+    let n = a.block.len()
+    // One immutable silent block serves all selected, inaudible strips.
+    // A successful capture overwrites its whole block without clearing it.
+    if signals.any({ t => t.tap is .Strip { .. } }) {
+        if a.quiet_signal.is_empty() { a.quiet_signal = zeros(n) }
+    } else { a.quiet_signal = [] }
+    for ch in mut a.channels {
+        let keep = signals.any { t => t.tap is .Strip { input } && input == ch.id.value }
+        if !keep { ch.signal = [] }
+        else if ch.signal.is_empty() { ch.signal = zeros(n) }
+    }
+    select_bus_signals(mut a, signals)
+    a.analysis = signals.to_vec()
+    true
+}
+
+/// A view of this frame after a successful render. Unselected strips have
+/// no storage. Program follows fade to black, Master stays available.
+pub fn LiveAudio.signal(a: LiveAudio, tap: freemix.types.AnalysisTap) -> Option<[f32]> {
+    if a.length == 0 { return .None }
+    match tap {
+        .Program => .Some(a.program())
+        .Master => .Some(a.master())
+        .Monitor => .Some(a.monitor())
+        .Aux { bus } => a.aux(bus)
+        .Bus { bus } => bus_signal(a, bus)
+        .Strip { input } => {
+            for ch in a.channels {
+                if ch.id.value != input || ch.signal.len() < a.length { continue }
+                if ch.captured { return .Some(ch.signal[0..a.length]) }
+                if a.quiet_signal.len() >= a.length { return .Some(a.quiet_signal[0..a.length]) }
+            }
+            .None
+        }
+    }
+}

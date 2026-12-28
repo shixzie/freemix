@@ -1,5 +1,7 @@
 namespace freemix.network
 
+pub const DMX_SOURCE_LOSS_MS: u64 = 2_500
+
 priv struct SacnSample {
     packet: SacnData
     at_ms: u64
@@ -20,7 +22,7 @@ pub fn SacnSources.new(universe: u64) -> SacnSources fails { DmxError } {
 
 priv fn SacnSources.advance(mut s: SacnSources, now_ms: u64) {
     s.now_ms = now_ms
-    s.samples.retain { sample => now_ms - sample.at_ms < 2500 }
+    s.samples.retain { sample => now_ms - sample.at_ms < DMX_SOURCE_LOSS_MS }
 }
 
 /// True means buffered, including standby data. A duplicate or a packet

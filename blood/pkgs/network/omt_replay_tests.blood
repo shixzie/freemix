@@ -1,0 +1,143 @@
+namespace freemix.network
+
+priv fn replay_sound(channels: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for n in 0..800 {
+        for i in 0..channels { out.push((n * channels + i).to_f32() / 4_096.0) }
+    }
+    move out
+}
+
+test "omt replay: only a successful worker decode releases the exact full VMX wire and FPA1 channels" {
+    provide { SimulatedLink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (ours, theirs, now) = work_pair(6_805, 1, OmtIntakeConfig {})?
+        ours.compress(0)
+        ours.deepen(0)
+        theirs.set_aside()
+        theirs.keep_bits()
+        assert theirs.replay(0, 4).is_none()
+        let audio = replay_sound(4)
+        ours.play(0, audio.view_of(), 4, 500_123_400)?
+        ours.show(0, work_scene(64, 48, 500_123_400))?
+        publish_step(mut ours, mut theirs, mut now, 8)
+        assert theirs.inputs[0].intake.video.len() == 1
+        let expected = OmtFrame.Video(theirs.inputs[0].intake.video[0].frame.clone()).encode()?
+        let .Some(job) = theirs.next_job() else { assert false; return }
+        assert theirs.replay(0, 4).is_none()
+        theirs.finish_job(OmtJob.run(move job))
+        let .Some(pair) = theirs.replay(0, 4) else { assert false; return }
+        assert pair.wire().to_vec() == expected && pair.tick() == 5_001_234 && pair.channels() == 4
+        assert pair.audio().to_vec() == audio && pair.width() == 64 && pair.height() == 48
+        assert theirs.replay(0, 4).is_none()
+        assert theirs.picture(0) is .Some(p) && p.format.pixel == .Ayuv64
+        assert theirs.sound(0) is .Some(a) && a.samples == audio
+        ours.close()
+        theirs.close()
+    }
+}
+
+test "omt replay: clearing the grant with a job out prevents resurrection and stale audio after rearming" {
+    provide { SimulatedLink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (ours, theirs, now) = work_pair(6_806, 1, OmtIntakeConfig {})?
+        ours.compress(0)
+        theirs.set_aside()
+        assert theirs.replay(0, 2).is_none()
+        let audio = replay_sound(2)
+        ours.show(0, work_scene(32, 32, 5_000))?
+        ours.play(0, audio.view_of(), 2, 5_000)?
+        publish_step(mut ours, mut theirs, mut now, 6)
+        let .Some(job) = theirs.next_job() else { assert false; return }
+        assert theirs.replay(0, 0).is_none() && theirs.replay(0, 2).is_none()
+        theirs.finish_job(OmtJob.run(move job))
+        assert theirs.picture(0).is_some() && theirs.replay(0, 2).is_none()
+        for k in 1..=2 {
+            let pts = k.to_i64() * 16_666_700
+            ours.show(0, work_scene(32, 32, pts))?
+            ours.play(0, audio.view_of(), 2, if k == 1 { pts - 100 } else { pts })?
+            publish_step(mut ours, mut theirs, mut now, 6)
+            assert work_all(mut theirs) == 1
+            let pair = theirs.replay(0, 2)
+            if k == 1 { assert pair.is_none() }
+            else { assert pair is .Some(f) && f.tick() == 333_334 }
+        }
+        assert theirs.input_status(0) is .Some(s) && s.link.dropped >= 2
+        ours.close()
+        theirs.close()
+    }
+}
+
+test "omt replay: reject damaged packets, unsupported modes, changed timestamps and repaired or short audio" {
+    let v = omt_make(work_scene(32, 16, 500), .Vmx {
+        deep: false, alpha: true, quality: 90, profile: omt_vmx_profile(16, .Default),
+    })
+    let .Some(video) = v else { assert false; return }
+    let samples = replay_sound(2)
+    let a = omt_from_sound(samples.view_of(), 2, 48_000, 500)?
+    let wire = OmtFrame.Video(video.clone()).encode()?
+    assert OmtReplayFrame.read(wire.clone(), a).is_some()
+    let bad = wire.clone()
+    bad[16] = 0
+    assert OmtReplayFrame.read(move bad, a).is_none()
+    let tiny = video.clone()
+    tiny.data = [1, 2, 3]
+    assert OmtReplayFrame.read(OmtFrame.Video(tiny).encode()?, a).is_none()
+    for flag in [1u32, 8, 128] {
+        let altered = video.clone()
+        altered.flags.bits |= flag
+        assert OmtReplayFrame.read(OmtFrame.Video(altered).encode()?, a).is_none()
+    }
+    assert OmtReplayFrame.read(wire.clone(), a.at(6)).is_none()
+    a.channels[0][11] = 17.0
+    assert OmtReplayFrame.read(wire.clone(), a).is_none()
+    let short = omt_from_sound([0.0f32, 0.0], 2, 48_000, 500)?
+    assert OmtReplayFrame.read(move wire, short).is_none()
+}
+
+test "omt replay: mismatches cannot grow the picture or audio queues, a reset forgets both" {
+    let q = VmxQueue { channels: 2 }
+    let image = work_scene(32, 16, 0)
+    let .Some(v) = omt_make(image, .Vmx { deep: false, alpha: false, quality: 70, profile: omt_vmx_profile(16, .Default) })
+        else { assert false; return }
+    let pcm = replay_sound(2)
+    for n in 0..40 {
+        let video = v.at(n.to_i64())
+        let wire = OmtFrame.Video(video.clone()).encode()?
+        let incoming = vmx_queue_receive(mut q, video, move wire)
+        q.current = move incoming
+        vmx_queue_accept(mut q, image)
+        vmx_queue_hear(mut q, omt_from_sound(pcm.view_of(), 2, 48_000, (n + 100).to_i64() * 100)?)
+    }
+    assert q.pictures.len() == OMT_READY_PICTURES && q.blocks.len() == 16 && q.dropped == 56
+    assert q.bytes <= 2 * OMT_MAX_WIRE_FRAME
+    vmx_queue_reset(mut q, 2)
+    assert q.pictures.is_empty() && q.blocks.is_empty() && q.bytes == 0 && vmx_queue_next(mut q, 3).is_none()
+}
+
+test "omt replay: a worker returning across a reconnect cannot match the new connection's equal timestamp" {
+    provide { SimulatedLink, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (ours, theirs, now) = work_pair(6_807, 1, OmtIntakeConfig {})?
+        ours.compress(0)
+        theirs.set_aside()
+        assert theirs.replay(0, 2).is_none()
+        ours.show(0, work_plain(40))?
+        publish_step(mut ours, mut theirs, mut now, 5)
+        let .Some(old) = theirs.next_job() else { assert false; return }
+        ours.renew(0, true)
+        for _ in 0..80 {
+            now += 100
+            publish_step(mut ours, mut theirs, mut now, 1)
+        }
+        assert theirs.input_status(0) is .Some(st) && st.link.generation == 2
+        let samples = replay_sound(2)
+        ours.play(0, samples.view_of(), 2, 0)?
+        publish_step(mut ours, mut theirs, mut now, 5)
+        theirs.finish_job(OmtJob.run(move old))
+        assert theirs.replay(0, 2).is_none()
+        ours.show(0, work_plain(150))?
+        publish_step(mut ours, mut theirs, mut now, 5)
+        assert work_all(mut theirs) == 1
+        assert theirs.replay(0, 2) is .Some(new) && new.generation() == 2 && new.tick() == 0
+        ours.close()
+        theirs.close()
+    }
+}

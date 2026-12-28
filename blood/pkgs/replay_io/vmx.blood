@@ -1,0 +1,81 @@
+namespace freemix.replay_io
+
+priv const RAW_SOURCE: [u64; 2] = [0, 0]
+
+priv fn check_vmx_sources(c: ReplayStoreConfig) fails { ReplayIoError } {
+    if c.vmx.len() > c.cameras.len() { bad_config("more VMX sources than cameras")? }
+    for i in 0..c.vmx.len() {
+        let v = c.vmx[i]
+        if v.identity == RAW_SOURCE || v.camera.is_recorded() || !c.cameras.contains(v.camera) {
+            bad_config("a direct VMX source needs a live camera grant and an identity")?
+        }
+        for j in 0..i {
+            if c.vmx[j].camera == v.camera { bad_config("duplicate direct VMX source")? }
+        }
+    }
+}
+
+priv fn camera_origin(c: ReplayStoreConfig, camera: u64) -> [u64; 2] {
+    for v in c.vmx { if v.camera.value == camera { return v.identity } }
+    RAW_SOURCE
+}
+
+pub fn ReplayStoreConfig.requires_vmx(c: ReplayStoreConfig, camera: freemix.replay.CameraId) -> bool {
+    camera_origin(c, camera.value) != RAW_SOURCE
+}
+
+priv fn approved_segment(c: ReplayStoreConfig, h: FileHead) -> bool {
+    camera_origin(c, h.camera) == h.origin && (h.origin == RAW_SOURCE || h.channels == c.audio_channels)
+}
+
+/// Bounded before any allocation or offset arithmetic, including at mount.
+priv fn valid_packet(h: FileHead, f: FrameHead) -> bool {
+    if h.origin == RAW_SOURCE { return f.packet == 0 }
+    if f.packet <= freemix.network.OMT_FRAME_HEADER_BYTES + freemix.network.OMT_VIDEO_EXTENDED_HEADER_BYTES ||
+        f.packet > freemix.network.OMT_MAX_WIRE_FRAME || f.samples == 0 || f.samples > REPLAY_MAX_FRAME_SAMPLES ||
+        f.duration_ns < 1_000_000_000 / 240 || f.duration_ns > 1_000_000_000 { return false }
+    let difference = (f.samples * 1_000_000_000 / REPLAY_AUDIO_RATE).to_i64() - f.duration_ns.to_i64()
+    difference >= 0 - VMX_ROUNDING_NS && difference <= VMX_ROUNDING_NS
+}
+
+// A sample-clocked sender can alternate between floor and ceil blocks.
+// Allow one 48 kHz interval and 100 ns wire rounding. Never bridge a
+// missing picture by stretching the preceding one to the raw hold limit.
+priv const VMX_ROUNDING_NS: i64 = 21_000
+
+priv fn vmx_adjacent(p: FrameHead, at_ns: i64) -> bool {
+    let error = at_ns - p.at_ns - p.duration_ns.to_i64()
+    error >= 0 - VMX_ROUNDING_NS && error <= VMX_ROUNDING_NS
+}
+
+priv fn vmx_clock(p: FrameHead, at_ns: i64, tick: u64) -> bool {
+    tick > p.frame && at_ns > p.at_ns && at_ns + VMX_ROUNDING_NS >= p.at_ns + p.duration_ns.to_i64() &&
+        (tick - p.frame).saturating_mul(100) == (at_ns - p.at_ns).to_u64()
+}
+
+priv fn vmx_end(h: FrameHead, end_ns: i64) -> bool {
+    h.packet == 0 || vmx_adjacent(h, end_ns)
+}
+
+/// Check the exact same sender picture and sample count used at capture.
+/// The store can never receive a caller-supplied opaque compressed blob.
+priv fn decode_vmx(h: FileHead, f: FrameHead, packet: [u8], mut rgba: std.bytes.Bytes) -> bool {
+    let .Some(picture) = freemix.network.omt_replay_picture(packet, f.frame, h.width, h.height, f.duration_ns, f.samples)
+        else { return false }
+    rgba.clear()
+    rgba.push_bytes(picture.data.view_of())
+    true
+}
+
+pub fn ReplayFrameInfo.matches_vmx(info: ReplayFrameInfo, frame: freemix.network.OmtReplayFrame, channels: u64) -> bool {
+    frame.channels() == channels && frame.width() == info.width && frame.height() == info.height &&
+        frame.duration_ns() == info.duration_ns && frame.tick() == info.source_frame
+}
+
+pub fn ReplayStore.capture_vmx(mut s: ReplayStore, info: ReplayFrameInfo, frame: freemix.network.OmtReplayFrame) -> CaptureOutcome
+    needs { std.sys.Fs } fails { ReplayIoError } {
+    if !info.matches_vmx(frame, s.config.audio_channels) {
+        bad_frame("VMX picture or sound does not match its camera frame")?
+    }
+    capture_media(mut s, info, frame.wire(), frame.audio(), true)?
+}

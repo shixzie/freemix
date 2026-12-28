@@ -113,6 +113,8 @@ priv struct Answered { ticket: u64, answer: ReplayAnswer }
 @derive(Copy, Eq, Show)
 pub struct DeckPosition {
     pub live: Option<freemix.replay.CameraId> = .None
+    pub live_audio: Option<freemix.replay.CameraId> = .None
+    pub live_gain: i64 = 0
     pub event: Option<freemix.replay.EventId> = .None
     pub playing: bool = false
     pub ended: bool = false
@@ -194,7 +196,7 @@ priv fn DeckQueue.next(mut q: DeckQueue) -> (DeckPosition, Option<ReplayOutput>)
     if out.moving && out.audio.len() > tick.fresh {
         let extra = out.audio.len() - tick.fresh
         out.audio = out.audio[extra..].to_vec()
-        out.lost_samples += extra / 2
+        out.lost_samples += extra / out.channels
     }
     (position, .Some(move out))
 }
@@ -223,26 +225,39 @@ priv struct Reports {
     library: LibraryIndex
 }
 
-/// Half a second of interleaved stereo.
-priv const HELD_AUDIO: u64 = 48_000
+/// Half a second, in sample frames.
+priv const HELD_SAMPLES: u64 = freemix.replay_io.REPLAY_AUDIO_RATE / 2
 
-priv fn frame_bytes(f: ReplayInput) -> u64 { f.rgba.len() + f.audio.len() * 4 }
+priv fn frame_bytes(f: ReplayInput) -> u64 {
+    if f.vmx is .Some(packet) { return packet.wire().len() + packet.audio().len() * 4 }
+    f.rgba.len() + f.audio.len() * 4
+}
+
+priv fn replay_frame_info(f: ReplayInput, at_ns: i64) -> freemix.replay_io.ReplayFrameInfo {
+    freemix.replay_io.ReplayFrameInfo {
+        camera: f.camera, at_ns, duration_ns: f.duration_ns, width: f.width, height: f.height,
+        source_sequence: f.source_sequence, source_frame: f.source_frame,
+    }
+}
 
 priv fn camera_index(b: Inbox, camera: freemix.replay.CameraId) -> Option<u64> {
     for i in 0..b.cameras.len() { if b.cameras[i].camera == camera { return .Some(i) } }
     .None
 }
 
-priv fn well_formed(f: ReplayInput, limit: u64) -> bool {
+priv fn well_formed(f: ReplayInput, limit: u64, channels: u64) -> bool {
+    if f.at_ns > 4_000_000_000_000_000_000 || frame_bytes(f) > limit || f.channels != channels { return false }
+    if f.vmx is .Some(packet) { return f.rgba.is_empty() && f.audio.is_empty() && replay_frame_info(f, 0).matches_vmx(packet, channels) }
     f.width > 0 && f.height > 0 && f.width <= 8192 && f.height <= 8192 && f.rgba.len() == f.width * f.height * 4 &&
-        f.audio.len() % 2 == 0 && f.audio.len() / 2 <= freemix.replay_io.REPLAY_MAX_FRAME_SAMPLES &&
-        f.at_ns <= 4_000_000_000_000_000_000 && frame_bytes(f) <= limit
+        (channels == 2 || channels == 4) && f.audio.len() % channels == 0 &&
+        f.audio.len() / channels <= freemix.replay_io.REPLAY_MAX_FRAME_SAMPLES
 }
 
 priv fn admit(mut b: Inbox, c: LiveReplayConfig, move f: ReplayInput) -> ReplayOffer {
     let .Some(i) = camera_index(b, f.camera) else { return .UnknownCamera }
     b.cameras[i].offered += 1
-    if !well_formed(f, c.queue_bytes) {
+    if c.store.requires_vmx(f.camera) != f.vmx.is_some() || !well_formed(f, c.queue_bytes, c.store.audio_channels) ||
+        (f.vmx.is_some() && frame_bytes(f) + 192 > c.store.segment_bytes) {
         b.cameras[i].bad_shape += 1
         return .BadShape
     }
@@ -291,10 +306,11 @@ priv fn join_output(mut held: ReplayOutput, move out: ReplayOutput) {
     } else if out.moving {
         for x in out.audio { held.audio.push(x) }
     }
-    if held.audio.len() > HELD_AUDIO {
-        let extra = held.audio.len() - HELD_AUDIO
+    let limit = HELD_SAMPLES * held.channels
+    if held.audio.len() > limit {
+        let extra = held.audio.len() - limit
         held.audio = held.audio[extra..].to_vec()
-        held.lost_samples += extra / 2
+        held.lost_samples += extra / held.channels
     }
     held.lost_samples += out.lost_samples
     if out.picture is .Some(_) { held.picture = std.mem.take(mut out.picture) }
@@ -357,7 +373,7 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
         inbox.with { b =>
             ReplayHealth {
                 phase: b.phase, cameras: b.cameras.clone(), queued_bytes: b.bytes, queued_actions: b.actions
-                faults: b.faults, last_fault: b.last_fault.clone(), view: view.clone()
+                faults: b.faults, last_fault: b.last_fault.clone(), view: move view
             }
         }
     }

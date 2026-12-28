@@ -2,7 +2,7 @@ namespace freemix.live_video
 
 priv fn op_binding(id: u64, scene: freemix.types.SceneId, layer: u64, offset: i64) -> OpacityBinding {
     OpacityBinding { id, target: freemix.model.SceneLayerRef { scene, layer: freemix.types.LayerId { value: layer } },
-        modulation: freemix.modulation.Modulation { target: "opacity", source: .Level, amount: 0, offset } }
+        modulation: freemix.types.Modulation { target: "opacity", source: .Level, amount: 0, offset } }
 }
 
 priv fn op_picture(mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project) -> freemix.types.RawVideo fails { VideoError } {

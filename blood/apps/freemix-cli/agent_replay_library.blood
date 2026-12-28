@@ -38,6 +38,9 @@ priv fn agent_replay_library_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("replay.setMainAngle", "Choose the angle that an event plays unless another is asked for.", .Replay, "replay", true, [
         agent_param("event", .Id, "Event ID from replay.events."), agent_param("angle", .Id, "Input ID among the event's angles."),
     ]))
+    out.push(agent_spec("replay.setPlaylistSpeed", "Set an event's speed for every bin that contains it.", .Replay, "replay", true, [
+        agent_param("event", .Id, "Event ID from replay.events."), agent_param("speed", .Int { low: 25, high: 100 }, "25, 50, 75 or 100 percent."),
+    ]))
     out.push(agent_spec("replay.setAngles", "Choose the angles that an event plays one after the other. The first is its main angle.", .Replay, "replay", true, [
         agent_param("event", .Id, "Event ID from replay.events."), agent_param("angles", .Array { limit: freemix.protocol.MAX_REPLAY_ANGLES }, "Input IDs among the event's angles, in order."),
     ]))
@@ -65,6 +68,7 @@ priv fn agent_replay_library_specs(mut out: Vec<AgentSpec>) {
         agent_param("play", .Id, "Input ID of the angle to use for events that have it. Else their main angle.", true)
         agent_param("speed", .Int { low: 25, high: 100 }, "Percent: 25, 50, 75 or 100. 100 by default.", true)
         agent_param("dissolve", .Int { low: 0, high: freemix.protocol.MAX_REEL_DISSOLVE_FRAMES.to_i64() }, "Frames of every dissolve, 0 by default.", true)
+        agent_param("playlist_order", .Flag, "Use bin order, main angles and event speeds. Requires bin. Omit play and speed.", true)
     ]
     agent_filter_params(mut build)
     out.push(agent_spec("reels.build", "Make a new reel from every event that matches now, oldest first. Refused if none matches. Filters are those of replay.events.",
@@ -162,6 +166,10 @@ priv fn agent_library_change(path: str, args: std.json.Value) -> Option<freemix.
             }
         }
         "replay.setMainAngle" => .MainAngle { event: agent_replay_u32(args, "event")?, angle: agent_replay_input(args, "angle")? },
+        "replay.setPlaylistSpeed" => {
+            if !agent_has(args, "speed") { fail agent_bad("speed") }
+            .PlaylistSpeed { event: agent_replay_u32(args, "event")?, speed: agent_replay_speed(args)? }
+        },
         "replay.setAngles" => .Angles { event: agent_replay_u32(args, "event")?, angles: agent_ids(args, "angles", freemix.protocol.MAX_REPLAY_ANGLES)?.map { x => freemix.protocol.WireInputId { value: x } } },
         "replay.setAngleText" => .AngleText { event: agent_replay_u32(args, "event")?, angle: agent_replay_input(args, "angle")?, text: agent_text(args, "text")? },
         "replay.copyEvent" => .Copy { event: agent_replay_u32(args, "event")?, range: if agent_has(args, "in_frame") || agent_has(args, "out_frame") { .Some(agent_replay_frames(args)?) } else { .None } },
@@ -188,6 +196,7 @@ priv fn agent_reel_library(path: str, args: std.json.Value) -> Option<freemix.pr
         "reels.build" => .Build { build: freemix.protocol.ReelBuild {
             reel: agent_id(args, "reel")?, name: agent_text(args, "name")?, filter: agent_replay_filter(args)?, angle: agent_replay_input_option(args, "play")?
             speed_percent: agent_replay_speed(args)?.percent()
+            playlist_order: if agent_has(args, "playlist_order") { .Some(agent_bool(args, "playlist_order")?) } else { .None }
             dissolve_frames: agent_replay_number(args, "dissolve", 0, freemix.protocol.MAX_REEL_DISSOLVE_FRAMES.to_i64(), 0)?.to_u32()
         } },
         "reels.setMusic" => {

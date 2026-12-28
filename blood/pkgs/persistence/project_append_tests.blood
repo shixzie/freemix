@@ -1,0 +1,227 @@
+namespace freemix.persistence
+
+priv const APPEND_TO: str = "/target.freemix"
+priv const APPEND_FROM: str = "/source.freemix"
+
+priv fn append_request() -> AppendRequest { AppendRequest { project: APPEND_TO, source: APPEND_FROM, expected_revision: .Some(0) } }
+
+test "project append: forward references, scenes, strips and categories get fresh numbers above retired ones" {
+    let to = starter_project("Live")?
+    let from = starter_project("Stage")?
+    to.id_marks = .Some(freemix.model.IdMarks { scene: 42, inputs: [freemix.model.IdSpan { from: 1, to: 20 }] })
+    to.input_categories = [freemix.model.InputCategory { id: freemix.model.InputCategoryId(4), name: "News" }]
+    from.input_categories = [freemix.model.InputCategory { id: freemix.model.InputCategoryId(1), name: "B-roll" }]
+    let two = freemix.types.InputId { value: 2 }
+    let three = freemix.types.InputId { value: 3 }
+    let first = freemix.types.SceneId { value: 10 }
+    let second = freemix.types.SceneId { value: 15 }
+    from.inputs[0].kind = .Alias { target: two, crop: .None, effects: [], opacity: 207, mask: .None }
+    from.inputs[3].kind = .Scene { scene_id: first, audio_source: .Some(three) }
+    from.scenes = [
+        freemix.model.Scene { id: first, name: "Wide", layers: [freemix.model.Layer { source: .Scene { id: second } }] },
+        freemix.model.Scene { id: second, name: "Inset", layers: [freemix.model.Layer { source: .Input { id: two },
+            key: .Some(.Fill(freemix.model.FillLayerKey { key_input: three, invert: true })) }] },
+    ]
+    from.scene_flatten = [freemix.model.SceneFlattenEntry { scene: second, mode: .Precompose }]
+    from.input_lifecycle = [freemix.model.InputLifecycleEntry { input: two, lifecycle: freemix.model.InputLifecycle { category: .Some(1) } }]
+    from.locked_inputs = [two]
+    from.input_video_delays = [freemix.model.InputVideoDelay { input: three, frames: 2 }]
+    from.input_audio_strips[1].state.soloed = true
+    from.input_audio_strips[1].state.follow_video = false
+    from.grading.inputs = [freemix.model.InputGradeAssignment { input: three }]
+    let (result, renamed, private_settings) = append_catalogue(to, from)?
+    assert result.inputs.len() == 8 && renamed == 4 && private_settings == 0
+    assert result.scenes.len() == 3 && result.scenes[0] == to.scenes[0]
+    assert result.scenes[1].layers.len() == 1 && result.scenes[2].layers.len() == 1
+    assert result.scene_flatten.len() == 1 && result.locked_inputs.len() == 1
+    assert result.input_lifecycle.len() == 1 && result.input_audio_strips.len() == 8
+    assert result.input_video_delays.len() == 1 && result.grading.inputs.len() == 1
+    assert result.inputs[4].id.value == 21 && result.inputs[4].name == "Input 1 2"
+    assert result.inputs[4].kind is .Alias { target, opacity: 207, .. } && target.value == 22
+    assert result.inputs[7].kind is .Scene { scene_id, audio_source: .Some(audio) } && scene_id.value == 43 && audio.value == 23
+    assert result.scenes[1].layers[0].source is .Scene { id } && id.value == 44
+    assert result.scenes[2].layers[0].source is .Input { id } && id.value == 22
+    assert result.scenes[2].layers[0].key is .Some(.Fill(fill)) && fill.key_input.value == 23 && fill.invert
+    assert result.scene_flatten[0].scene.value == 44 && result.locked_inputs[0].value == 22
+    assert result.input_lifecycle[0].input.value == 22 && result.input_lifecycle[0].lifecycle.category == .Some(5)
+    assert result.input_audio_strips[5].input.value == 22 && !result.input_audio_strips[5].state.soloed && result.input_audio_strips[5].state.muted
+    assert result.input_audio_strips[4].state.muted
+    assert result.input_video_delays[0].input.value == 23 && result.grading.inputs[0].input.value == 23
+    assert result.main_mix == to.main_mix && result.outputs == to.outputs && result.id_marks == to.id_marks
+    assert decode_project_document(encode_project_document(result)?)? == result
+}
+
+test "project append: network credentials, automation and output settings remain in their original show" {
+    let target = starter_project("Target")?
+    let source = starter_project("Source")?
+    source.inputs[0].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig {
+        url: "srt://secret.example:9000", stream_id: .Some("secret-id"), passphrase: .Some("secret-passphrase"),
+        credential: .Some("secret-login"),
+    } }
+    source.inputs[1].kind = .Browser { browser: freemix.model.BrowserInput { url: "https://secret.example/widget" } }
+    source.live_lan.pin = .Some(freemix.model.LiveLanPin { digits: "918273" })
+    source.scripts.push(freemix.model.Script { id: 1, name: "secret-script", source: "cut 2\n" })
+    source.recording_desired = [true, true]
+    let (draft, _, hidden) = append_catalogue(target, source)?
+    assert hidden == 2 && !std.json.encode(draft).contains("secret") && draft.live_lan == target.live_lan
+    assert draft.recording_desired == target.recording_desired && draft.scripts == target.scripts
+    assert draft.inputs[5].kind is .Browser { browser } && browser.url == "about:blank"
+    assert draft.inputs[4].kind is .NetworkStream { config } && config.url == "srt://input-5.invalid/live"
+    source.inputs[1].kind = .Replay
+    assert (try append_catalogue(target, source)) is .Err(.Append { .. })
+    target.locked = true
+    assert (try append_catalogue(target, source)) is .Err(.ProjectLocked)
+}
+
+test "project append: embedded title fonts and images relocate once and never bind a live source" {
+    let source = starter_project("Titles")?
+    let target = starter_project("Target")?
+    let design = freemix.model.SavedTitleDesign {
+        id: 1, name: "Guest", width: 640, height: 360, background: freemix.model.SavedDesignColor { red: 0, green: 0, blue: 0 },
+        fields: [freemix.model.SavedDesignField { id: freemix.model.TitleFieldId { value: 1 }, name: "Logo", value: .Image { asset_uri: "asset://a.png" } }],
+        fonts: [freemix.model.SavedDesignFont { family: "House", weight: .Bold, asset_uri: "asset://house.ttf" }],
+        elements: [], animation: freemix.model.SavedTitleAnimation { in_duration_ms: 0, out_duration_ms: 0, stagger_ms: 0, tracks: [] },
+    }
+    let title = freemix.model.TitleInput { design: .Some(design.clone()), fields: [
+        freemix.model.TitleFieldEntry { value: .Image { asset_uri: "asset://b.png" } }], fed_revision: .Some(0) }
+    source.inputs[0].kind = .Title { title: title.clone() }
+    let paths: Map<str, str> = Map.new()
+    paths.insert("asset://a.png", "asset://b.png")
+    paths.insert("asset://b.png", "asset://c.png")
+    paths.insert("asset://house.ttf", "asset://imports/house.ttf")
+    replace_asset_uris(mut source, paths)
+    let (next, _, _) = append_catalogue(target, source)?
+    let refs = media_references(next)
+    assert refs.len() == 3 && refs[0].uri == "asset://b.png" && refs[2].uri == "asset://c.png"
+    assert refs[1].used == .Font && refs[1].uri == "asset://imports/house.ttf"
+    assert next.inputs[4].kind is .Title { title: kept } && kept.fed_revision.is_none()
+    design.fields[0].value = .Image { asset_uri: "asset://freemix-live/guest.png" }
+    title.design = .Some(move design)
+    source.inputs[0].kind = .Title { title }
+    assert (try append_catalogue(target, source)) is .Err(.Append { .. })
+}
+
+test "project append: exhausted scene and input numbers fail before a collision" {
+    let target = starter_project("Target")?
+    let source = starter_project("Source")?
+    target.id_marks = .Some(freemix.model.IdMarks { scene: std.u64.MAX })
+    assert (try append_catalogue(target, source)) is .Err(.Append { .. })
+    target.id_marks = .Some(freemix.model.IdMarks { inputs: [freemix.model.IdSpan { from: std.u64.MAX, to: std.u64.MAX }] })
+    assert (try append_catalogue(target, source)) is .Err(.Append { .. })
+}
+
+priv fn append_pair() needs { std.sys.Fs } fails { WorkflowFault, PersistenceError, std.sys.IoError } {
+    let target = starter_project("Target")?
+    let source = starter_project("Source")?
+    save_project_bundle(APPEND_TO, target)?
+    save_project_bundle(APPEND_FROM, source)?
+    std.sys.Fs.make_dir_all("${APPEND_FROM}/assets/clips")?
+    std.sys.Fs.write_atomic("${APPEND_FROM}/assets/clips/item.mov", b"movie")?
+    std.sys.Fs.write_atomic("${APPEND_FROM}/assets/deck.pdf", b"pdf")?
+    let edited = source.clone()
+    for i in 0..2 { edited.inputs[i].kind = .Media { asset_uri: "asset://clips/item.mov", playback: freemix.model.MediaPlaybackSettings {} } }
+    edited.inputs[2].kind = .Document { document: freemix.model.DocumentInput { asset_uri: "asset://deck.pdf", page: 0 } }
+    let _ = append_project(APPEND_FROM, 0, "source-edit", "source-edit", "prepare", 0, source, edited)?
+}
+
+test "project append: recover the live source head, copy shared files once and publish one durable target edit" {
+    provide { std.sys.MemFs } {
+        append_pair()?
+        let source = recover_bundle(APPEND_FROM)?
+        let request = append_request()
+        let first = append_project_inputs(request, |_| true)?
+        assert first.revision == 1 && first.inputs == 4 && first.scenes == 1 && first.renamed == 5
+        assert first.files == 2 && first.bytes == 8 && first.reused == 0
+        let back = recover_bundle(APPEND_TO)?
+        assert back.last_revision == 1 && back.head_sequence == 1 && back.project.inputs.len() == 8
+        assert check_project(APPEND_TO)?.missing.is_empty()
+        let refs = media_references(back.project)
+        assert refs.len() == 3 && refs[0].uri == refs[1].uri && refs[0].uri.starts_with("asset://imports/")
+        assert std.sys.Fs.read(join_path(assets_root(APPEND_TO), asset_uri_key(refs[0].uri)?))? == b"movie".to_vec()
+        assert std.sys.Fs.read(join_path(assets_root(APPEND_TO), asset_uri_key(refs[2].uri)?))? == b"pdf".to_vec()
+        assert (try grant_import("${APPEND_FROM}/assets/deck.pdf", 100)) is .Err(.UnsupportedType)
+        // A stale picker cannot apply another edit. An explicit second
+        // append gets fresh input numbers and reuses the verified files.
+        assert (try append_project_inputs(request, |_| true)) is .Err(WorkflowFailure { fault: .Changed, clean: true })
+        request.expected_revision = .Some(1)
+        let second = append_project_inputs(request, |_| true)?
+        assert second.revision == 2 && second.files == 0 && second.bytes == 0 && second.reused == 2
+        assert recover_bundle(APPEND_TO)?.project.inputs.len() == 12
+        let still = recover_bundle(APPEND_FROM)?
+        assert still.project == source.project && still.head_sequence == source.head_sequence
+        assert !std.json.encode(back.project).contains(APPEND_FROM)
+    }
+}
+
+test "project append: cancellation, limits, links and collisions leave the project and existing files untouched" {
+    provide { std.sys.MemFs } {
+        append_pair()?
+        let request = append_request()
+        let original = recover_bundle(APPEND_TO)?.project
+        let grant = grant_import("${APPEND_FROM}/assets/clips/item.mov", 100)?
+        let path = join_path(assets_root(APPEND_TO), grant.key)
+        request.max_bytes = 7
+        assert (try append_project_inputs(request, |_| true)) is .Err(WorkflowFailure { fault: .TooLarge { .. }, clean: true })
+        request.max_bytes = 8
+        assert (try append_project_inputs(request, |at| at < 6)) is .Err(WorkflowFailure { fault: .Import { fault: .Cancelled }, clean: true })
+        assert !std.sys.Fs.exists(path)?
+        std.sys.Fs.write_atomic(path, b"other")?
+        assert (try append_project_inputs(request, |_| true)) is .Err(WorkflowFailure { fault: .Import { fault: .Collision }, clean: true })
+        assert std.sys.Fs.read(path)? == b"other".to_vec()
+        std.sys.Fs.remove("${APPEND_FROM}/assets/deck.pdf")?
+        assert (try append_project_inputs(request, |_| true)) is .Err(WorkflowFailure { fault: .Append { .. }, clean: true })
+        std.sys.Fs.symlink(path, "${APPEND_FROM}/assets/deck.pdf")?
+        assert (try append_project_inputs(request, |_| true)) is .Err(WorkflowFailure { fault: .Linked, clean: true })
+        request.source = APPEND_TO
+        assert (try append_project_inputs(request, |_| true)) is .Err(WorkflowFailure { fault: .Append { .. }, clean: true })
+        let back = recover_bundle(APPEND_TO)?
+        assert back.last_revision == 0 && back.head_sequence == 0 && back.project == original
+    }
+}
+
+test "project append: a missing target file cannot be implicitly relinked by an append" {
+    provide { std.sys.MemFs } {
+        append_pair()?
+        let grant = grant_import("${APPEND_FROM}/assets/clips/item.mov", 100)?
+        let target = starter_project("Target")?
+        target.inputs[0].kind = .Media { asset_uri: grant.uri(), playback: freemix.model.MediaPlaybackSettings {} }
+        target.locked_inputs = [target.inputs[0].id]
+        save_project_bundle(APPEND_TO, target)?
+        assert (try append_project_inputs(append_request(), |_| true)) is .Err(WorkflowFailure { fault: .Append { .. }, clean: true })
+        assert recover_bundle(APPEND_TO)?.project == target && check_project(APPEND_TO)?.missing.len() == 1
+        assert !std.sys.Fs.exists(join_path(assets_root(APPEND_TO), grant.key))?
+    }
+}
+
+test "project append: a changed same-revision progress mark cancels publication and removes staged media" {
+    provide { std.sys.MemFs } {
+        append_pair()?
+        let head = recover_bundle(APPEND_TO)?
+        let mark = JournalProgress { sequence: 0, revision: 0, frame: 37, project_sha256: project_digest(head.project)? }
+        let grant = grant_import("${APPEND_FROM}/assets/clips/item.mov", 100)?
+        let result = try append_project_inputs(append_request(), |at| {
+            if at == 5 { let _ = try write_journal_progress(APPEND_TO, mark) }
+            true
+        })
+        assert result is .Err(WorkflowFailure { fault: .Changed, clean: true })
+        let back = recover_bundle(APPEND_TO)?
+        assert back.last_revision == 0 && back.head_sequence == 0 && back.progress == .Some(mark)
+        assert !std.sys.Fs.exists(join_path(assets_root(APPEND_TO), grant.key))?
+    }
+}
+
+test "project append: an analysis bus keeps its identity or refuses the append" {
+    let to = starter_project("Live")?
+    let from = starter_project("Stage")?
+    let settings = freemix.types.LayerModulation {
+        routes: [freemix.types.Modulation { target: "opacity", source: .Level }],
+        audio: .Some(freemix.types.AnalysisSettings { tap: .Bus { bus: 1 } }) }
+    from.scenes[0].layers = [freemix.model.Layer { modulation: .Some(settings) }]
+    let (next, _, _) = append_catalogue(to, from)?
+    assert next.scenes[1].layers[0].analysis_bus() == .Some(from.audio_buses[0].id)
+    to.audio_buses[0].name = "Foldback"
+    assert (try append_catalogue(to, from)).is_err() && to.scenes.len() == 1
+    to.audio_buses.clear()
+    assert to.analysis_bus_name(freemix.types.BusId { value: 1 }) == .Some("Master")
+    assert to.analysis_bus_name(freemix.types.BusId { value: 2 }).is_none()
+}

@@ -120,7 +120,7 @@ test "arguments become at most two distinct outputs" {
 }
 
 test "nothing opens before start and shutdown can be retried" {
-    provide { FakeDesk.Memory } { provide { Stage.Fake } { provide { Presenter.Live } {
+    provide { FakeDesk.Memory } { provide { Stage.Fake } { provide { DirectPresenter } {
         FakeDesk.edit(.Plug(screen("a", 0)))
         let frame = picture(1, 1, [1, 2, 3, 4])
         assert Presenter.poll(0) == (PollReport {}) && !Presenter.status().enabled
@@ -144,7 +144,7 @@ test "nothing opens before start and shutdown can be retried" {
 }
 
 test "sparse display changes and swaps retain unrelated windows and reject invalid plans before mutation" {
-    provide { FakeDesk.Memory, Stage.Fake, Presenter.Live } {
+    provide { FakeDesk.Memory, Stage.Fake, DirectPresenter } {
         let slots = DisplaySlots {}
         slots.entries[1] = .Some(program_on(1))
         assert error_of(try Presenter.replace_slots(slots)) == .Some(.NotStarted)
@@ -191,7 +191,7 @@ test "sparse display changes and swaps retain unrelated windows and reject inval
 }
 
 test "outputs follow hot plug, report health and never show a stale route" {
-    provide { FakeDesk.Memory } { provide { Stage.Fake } { provide { Presenter.Live } {
+    provide { FakeDesk.Memory } { provide { Stage.Fake } { provide { DirectPresenter } {
         let frame = picture(1, 1, [1, 2, 3, 4])
         Presenter.start([program_on(0)])?
         let _ = Presenter.poll(0)
@@ -240,7 +240,7 @@ test "outputs follow hot plug, report health and never show a stale route" {
 }
 
 test "revoking one output leaves the other running" {
-    provide { FakeDesk.Memory } { provide { Stage.Fake } { provide { Presenter.Live } {
+    provide { FakeDesk.Memory } { provide { Stage.Fake } { provide { DirectPresenter } {
         FakeDesk.edit(.Plug(screen("a", 0)))
         FakeDesk.edit(.Plug(screen("b", 1920)))
         Presenter.start([program_on(0), program_on(1)])?
@@ -270,4 +270,140 @@ test "unsupported pictures are refused rather than shown wrong" {
     frame.format.color.transfer = .Srgb
     frame.format.pixel = .Bgra8
     assert error_of(try check_frame(frame)) == .Some(.UnsupportedFrame)
+}
+
+priv fn projected_panel(id: str, grid: bool) -> DisplaySlots {
+    let slots = DisplaySlots {}
+    let map = freemix.types.DisplayProjection.full(1, 1)
+    map.test_grid = grid
+    slots.entries[1] = .Some(freemix.io.DisplayOutputConfig.program_on(.Id { id: freemix.io.DisplayId { value: id.clone() } }))
+    slots.projections[1] = .Some(map)
+    move slots
+}
+
+test "projection: refuse an unavailable worker or a nonpersistent display before detaching" {
+    provide { FakeDesk.Memory, Stage.Fake } {
+        provide { DirectPresenter } {
+            Presenter.enable()?
+            assert error_of(try Presenter.replace_slots(projected_panel("a", true))) == .Some(.Unsupported)
+        }
+        provide { ProjectionQueue.Live, Presenter.Live } {
+            FakeDesk.edit(.Plug(screen("a", 0)))
+            Presenter.enable()?
+            Presenter.replace_slots(projected_panel("a", true))?
+            let _ = Presenter.poll(1)
+            let _ = FakeDesk.log()
+            for target in [program_on(0), freemix.io.DisplayOutputConfig.program_on(.Name { name: "Wall a" })] {
+                let slots = projected_panel("a", false)
+                slots.entries[1] = .Some(target.clone())
+                assert error_of(try Presenter.replace_slots(slots)) == .Some(.InvalidOutputs)
+            }
+            let missing = projected_panel("a", false)
+            missing.entries[1] = .None
+            assert error_of(try Presenter.replace_slots(missing)) == .Some(.InvalidOutputs)
+            assert FakeDesk.log().is_empty() && Presenter.routes().len() == 1
+        }
+    }
+}
+
+test "display guides: opt-in belongs to one attached ID and disabling blanks a pending projection" {
+    provide { FakeDesk.Memory, Stage.Fake, ProjectionQueue.Live, Presenter.Live } {
+        FakeDesk.edit(.Plug(screen("a", 0)))
+        Presenter.enable()?
+        let slots = projected_panel("a", true)
+        slots.guides[1] = true
+        Presenter.replace_slots(slots)?
+        let _ = Presenter.poll(1)
+        assert !Presenter.routes()[0].show_guides
+        slots.projections[1] = .Some(freemix.types.DisplayProjection.full(1, 1))
+        Presenter.replace_slots(slots)?
+        assert Presenter.routes()[0].show_guides
+        Presenter.present(1, .Program, picture(1, 1, [255, 255, 0, 255]))?
+        assert ProjectionQueue.next().is_some()
+        slots.guides[1] = false
+        Presenter.replace_slots(slots)?
+        ProjectionQueue.finish(1, .Some(picture(1, 1, [255, 255, 0, 255])))
+        let _ = Presenter.poll(2)
+        assert !Presenter.routes()[0].show_guides && only_health() == .Blank
+        slots.guides[1] = true
+        slots.projections[1] = .None
+        slots.entries[1] = .Some(program_on(0))
+        assert error_of(try Presenter.replace_slots(slots)) == .Some(.InvalidOutputs)
+        assert !Presenter.routes()[0].show_guides
+    }
+}
+
+test "projection: grid reset blanks the window and a stale job cannot light another panel" {
+    provide { FakeDesk.Memory, Stage.Fake, ProjectionQueue.Live, Presenter.Live } {
+        FakeDesk.edit(.Plug(screen("a", 0)))
+        FakeDesk.edit(.Plug(screen("b", 1920)))
+        Presenter.enable()?
+        Presenter.replace_slots(projected_panel("a", true))?
+        let _ = Presenter.poll(1)
+        let source = picture(1, 1, [44, 55, 66, 255])
+        let grid = picture(1, 1, [255, 255, 255, 255])
+        for _ in 0..10 { Presenter.present(1, .Program, source)? }
+        assert only_health() == .Blank
+        assert ProjectionQueue.next() is .Some(job) && job.output == 1 && job.map.test_grid && job.frame == source
+        ProjectionQueue.finish(1, .Some(grid.clone()))
+        let _ = Presenter.poll(2)
+        assert only_health() == .Live && FakeDesk.log() == ["begin", "attach 1 a", "paint 1"].to_vec()
+        Presenter.present(1, .Program, source)?
+        assert ProjectionQueue.next() is .Some(pending) && pending.map.test_grid
+        Presenter.replace_slots(projected_panel("a", false))?
+        assert FakeDesk.log() == ["blank 1"].to_vec() && only_health() == .Blank
+        Presenter.replace_slots(projected_panel("b", false))?
+        let _ = Presenter.poll(3)
+        assert FakeDesk.log() == ["detach 1", "attach 1 b"].to_vec()
+        ProjectionQueue.finish(1, .Some(grid))
+        let _ = Presenter.poll(4)
+        assert FakeDesk.log().is_empty() && only_health() == .Blank
+        Presenter.present(1, .Program, source)?
+        assert ProjectionQueue.next() is .Some(fresh) && !fresh.map.test_grid
+        ProjectionQueue.finish(1, .Some(source.clone()))
+        let _ = Presenter.poll(5)
+        assert FakeDesk.log() == ["paint 1"].to_vec() && only_health() == .Live
+        assert Presenter.status().outputs[0].frames == 1
+        ProjectionQueue.close()
+        assert ProjectionQueue.next().is_none()
+    }
+}
+
+test "projection: hotplug source loss malformed answers and shutdown each retire pending work" {
+    provide { FakeDesk.Memory, Stage.Fake, ProjectionQueue.Live, Presenter.Live } {
+        FakeDesk.edit(.Plug(screen("a", 0)))
+        Presenter.enable()?
+        Presenter.replace_slots(projected_panel("a", true))?
+        let _ = Presenter.poll(1)
+        let frame = picture(1, 1, [1, 2, 3, 255])
+        assert error_of(try Presenter.present(1, .Preview, frame)) == .Some(.StaleRoute)
+        Presenter.present(1, .Program, frame)?
+        assert ProjectionQueue.next().is_some()
+        Presenter.blank(1, .Program)
+        ProjectionQueue.finish(1, .Some(frame.clone()))
+        let _ = Presenter.poll(2)
+        assert only_health() == .Blank
+        Presenter.present(1, .Program, frame)?
+        assert ProjectionQueue.next().is_some()
+        ProjectionQueue.finish(1, .Some(frame.clone()))
+        FakeDesk.edit(.Unplug)
+        let _ = Presenter.poll(600)
+        assert only_health() == .Waiting
+        FakeDesk.edit(.Plug(screen("a", 0)))
+        let _ = Presenter.poll(1_200)
+        assert only_health() == .Blank
+        Presenter.present(1, .Program, frame)?
+        assert ProjectionQueue.next().is_some()
+        ProjectionQueue.finish(1, .Some(picture(2, 1, [0, 0, 0, 255, 0, 0, 0, 255])))
+        let _ = Presenter.poll(1_201)
+        assert only_health() == .Faulted(.InvalidFrame)
+        Presenter.present(1, .Program, frame)?
+        assert ProjectionQueue.next().is_some()
+        Presenter.shutdown()
+        Presenter.enable()?
+        Presenter.replace_slots(projected_panel("a", true))?
+        ProjectionQueue.finish(1, .Some(frame))
+        let _ = Presenter.poll(1_202)
+        assert only_health() == .Blank && Presenter.status().outputs[0].frames == 0
+    }
 }

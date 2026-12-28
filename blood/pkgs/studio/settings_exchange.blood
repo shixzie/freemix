@@ -68,6 +68,7 @@ priv fn exchange_wire_step(token: str) -> Option<freemix.protocol.WireCueAction>
         "media_pause" if n == 2 => .Some(.Media { input: exchange_input(p[1])?, operation: .Pause }),
         "media_restart" if n == 2 => .Some(.Media { input: exchange_input(p[1])?, operation: .Restart }),
         "media_seek" if n == 3 => .Some(.Media { input: exchange_input(p[1])?, operation: .Seek { frame: exchange_number(p[2])? } }),
+        "visual" => .Some(.Visual { control: freemix.types.visual_shortcut(p.view_of())? }),
         "run_script" if n == 2 => .Some(.RunScript { script: exchange_number(p[1])? }),
         _ => .None,
     }
@@ -126,6 +127,7 @@ priv fn exchange_token(step: freemix.protocol.WireCueAction) -> Option<str> {
             .Play => "media_play.${input.token()}", .Pause => "media_pause.${input.token()}",
             .Restart => "media_restart.${input.token()}", .Seek { frame } => "media_seek.${input.token()}.${frame}",
         }),
+        .Visual { control: p } => .Some("visual.${p.scene}.${p.layer}.${p.key}.${p.index}.${p.millionths}"),
         .RunScript { script } => .Some("run_script.${script}"),
         _ => .None,
     }

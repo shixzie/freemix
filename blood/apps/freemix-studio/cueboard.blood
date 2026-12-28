@@ -534,15 +534,15 @@ priv fn cue_board_binding_hint(s: CueBoardState) -> str {
     if s.input == 0 { "NEEDED by cue ${cue.id} on standby" } else { "Used by cue ${cue.id} on standby" }
 }
 
-priv fn cue_board_mark(status: freemix.protocol.CueDeskStatus, cue: freemix.protocol.CueDeskCue) -> str {
+priv fn cue_board_mark(status: freemix.protocol.CueDeskStatus, cue: freemix.protocol.CueDeskCue, lang: freemix.ui.GuideLanguage = .En) -> str {
     let parts: Vec<str> = []
-    if status.standby == .Some(cue.id) { parts.push("STANDBY") }
-    if status.live == .Some(cue.id) { parts.push("LIVE") }
-    if status.fault is .Some(f) && f.cue == cue.id { parts.push("FAULT") }
-    if status.waiting is .Some(t) && t.cue == cue.id { parts.push("waiting") }
-    if status.armed is .Some(t) && t.cue == cue.id { parts.push("armed") }
-    if !cue.enabled { parts.push("off") } else if cue.needs.blocked.is_some() { parts.push("cannot run") }
-    if parts.is_empty() && status.played.contains(cue.id) { parts.push("played") }
+    if status.standby == .Some(cue.id) { parts.push(vs_say("STANDBY / LISTA", lang)) }
+    if status.live == .Some(cue.id) { parts.push(vs_say("LIVE / EN DIRECTO", lang)) }
+    if status.fault is .Some(f) && f.cue == cue.id { parts.push(vs_say("FAULT / FALLO", lang)) }
+    if status.waiting is .Some(t) && t.cue == cue.id { parts.push(vs_say("waiting / en espera", lang)) }
+    if status.armed is .Some(t) && t.cue == cue.id { parts.push(vs_say("armed / armada", lang)) }
+    if !cue.enabled { parts.push(vs_say("off / desactivada", lang)) } else if cue.needs.blocked.is_some() { parts.push(vs_say("cannot run / no se puede ejecutar", lang)) }
+    if parts.is_empty() && status.played.contains(cue.id) { parts.push(vs_say("played / ejecutada", lang)) }
     std.text.join(parts, ", ")
 }
 

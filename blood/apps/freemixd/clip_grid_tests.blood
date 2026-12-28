@@ -1,0 +1,68 @@
+namespace freemixd_main
+
+priv fn camera_grid() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[0].source = .Device { stable_key: "grid-camera" }
+    let mix = freemix.types.ClipMix {}
+    let grid = freemix.types.ClipGrid { output: 4, layers: [mix, mix, mix, mix], pads: [
+        freemix.types.ClipPad { layer: 2, column: 8, input: 1 },
+    ] }
+    freemix.engine.step(show, .EditProductionClock { edit: .Grid { grid: .Some(grid) } }).show
+}
+
+test "live grid: bad provider pictures prevent launch, live loss keeps the good picture and recovery clears the fault" {
+    let show = camera_grid()
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 16, height: 16 }
+    let live = new_media()
+    let output = show.inputs[3].id
+    let press = freemix.engine.EngineCommand.ControlGrid { action: .Press { column: 8 } }
+    let broken = kf_picture(1, 14, 255)
+    broken.frame.data = []
+    live.frames.push(move broken)
+    grid_availability(mut show, live)
+    assert freemix.engine.step(show, press).rejection.is_some()
+    live.frames = [kf_picture(1, 128, 255), kf_picture(1, 13, 255)]
+    grid_availability(mut show, live)
+    assert freemix.engine.step(show, press).rejection.is_some()
+    live.frames = [kf_picture(1, 128, 255)]
+    grid_availability(mut show, live)
+    show = freemix.engine.step(show, press).show
+    publish_grid(mut live, show, project)
+    assert port_red(live.frames, output) == 128 && live.grid_fault.is_none()
+    clear_picture(mut live.frames, 1)
+    show.current_frame += 1
+    publish_grid(mut live, show, project)
+    assert port_red(live.frames, output) == 128 && live.grid_fault == .Some(1)
+    grid_availability(mut show, live)
+    assert freemix.engine.clip_status(show) is .Some(status) && status.issues == [freemix.types.ClipIssue { input: 1, reason: .Unavailable }].to_vec()
+    live.frames.push(kf_picture(1, 73, 255))
+    show.current_frame += 1
+    publish_grid(mut live, show, project)
+    grid_availability(mut show, live)
+    assert port_red(live.frames, output) == 73 && live.grid_fault.is_none()
+    assert freemix.engine.clip_status(show) is .Some(restored) && restored.issues.is_empty()
+    show.clip_grid = .None
+    publish_grid(mut live, show, project)
+    assert port_red(live.frames, output) == -1
+}
+
+test "live grid: a paged, stale or failed stinger is never a random access movie" {
+    let live = new_media()
+    live.native = true
+    let row = freemix.engine.ShowInput.initial(freemix.types.InputId { value: 5 }, "Movie", .Media { asset_uri: "asset://clip.mov" })
+    let settings = freemix.model.MediaPlaybackSettings {}
+    row.playback = .Some(settings)
+    assert grid_movie_ready(live, row, freemix.types.FPS_30) is .Err(.Loading)
+    live.stingers.loads.push(StingerLoad { input: row.id, settings: freemix.engine.stinger_settings(settings), uri: "asset://clip.mov",
+        rate: freemix.types.FPS_30, report: StingerBuffer { generation: 1, input: 5, state: "ready", frames: 78 } })
+    assert grid_movie_ready(live, row, freemix.types.FPS_30) is .Ok(78)
+    assert grid_movie_ready(live, row, freemix.types.FPS_60) is .Err(.Changed)
+    live.stingers.loads[0].head = 4
+    assert grid_movie_ready(live, row, freemix.types.FPS_30) is .Err(.Capacity)
+    live.stingers.loads[0].head = 0
+    live.stingers.loads[0].report.state = "failed"
+    assert grid_movie_ready(live, row, freemix.types.FPS_30) is .Err(.Unavailable)
+    row.generation += 1
+    assert grid_movie_ready(live, row, freemix.types.FPS_30) is .Err(.Changed)
+}

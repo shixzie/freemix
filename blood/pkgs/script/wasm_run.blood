@@ -90,6 +90,7 @@ pub fn WasmScript.part(script: WasmScript, before: Option<WasmRun>, granted: Cap
 priv fn WasmScript.metered_part(script: WasmScript, before: Option<WasmRun>, granted: CapabilitySet, longest: u32,
     mut total: u64, mut memory: u64) -> WasmPart needs { ScriptHost } {
     let logs: Vec<str> = []
+    let actions = PartActions {}
     let p = script.program
     let run = match before {
         .Some(waiting) => waiting.clone(),
@@ -128,7 +129,7 @@ priv fn WasmScript.metered_part(script: WasmScript, before: Option<WasmRun>, gra
                 let cost = WASM_CALL_FUEL
                 let answer: Vec<u64> = []
                 let wait: Option<u32> = .None
-                match run.perform(call, granted, longest, mut logs, mut cost) {
+                match run.perform(call, granted, longest, mut logs, mut cost, mut actions) {
                     .Ok(.Value(value)) => answer.push(value),
                     .Ok(.Nothing) => {},
                     .Ok(.Wait(frames)) => wait = .Some(frames),
@@ -154,14 +155,9 @@ priv enum WasmAnswer { Nothing, Value(u64), Wait(u32) }
 
 priv fn wasm_refused(kind: FailureKind, message: str) -> ScriptFailure { ScriptFailure.new(kind, Span.new(1, 1), message) }
 
-/// Does what one import asks. Its arguments become the values the text
-/// language would have, and `build_action` applies the same rules to them.
-priv fn WasmRun.perform(mut run: WasmRun, call: WasmCall, granted: CapabilitySet, longest: u32, mut logs: Vec<str>,
-    mut cost: u64) -> Result<WasmAnswer, ScriptFailure> needs { ScriptHost } {
+/// Decode the same arguments for a guarded action and its ordinary form.
+priv fn WasmRun.arguments(run: WasmRun, call: WasmCall, mut cost: u64) -> Result<(Vec<(ScriptValue, Span)>, Option<Effect>), ScriptFailure> {
     let word = call.name()
-    if call is .Script(wanted) && !granted.contains(wanted.capability()) {
-        return .Err(wasm_refused(.Denied(wanted.capability()), "this run may not use ${word}, which needs ${wanted.capability().word()}"))
-    }
     let values: Vec<(ScriptValue, Span)> = []
     let effect: Option<Effect> = .None
     let at: u64 = 0
@@ -194,6 +190,18 @@ priv fn WasmRun.perform(mut run: WasmRun, call: WasmCall, granted: CapabilitySet
             if effect.is_none() { return .Err(wasm_refused(.Runtime, "${word} got an unknown effect")) }
         } else { values.push((ScriptValue.Str(text.clone()), place)) }
     }
+    .Ok((move values, effect))
+}
+
+/// Check the right before touching any arguments. `build_action` and
+/// `submit_action` apply the same rules as in the text interpreter.
+priv fn WasmRun.perform(run: WasmRun, call: WasmCall, granted: CapabilitySet, longest: u32, mut logs: Vec<str>,
+    mut cost: u64, mut actions: PartActions) -> Result<WasmAnswer, ScriptFailure> needs { ScriptHost } {
+    let word = call.name()
+    if call.request() is .Some(wanted) && !granted.contains(wanted.capability()) {
+        return .Err(wasm_refused(.Denied(wanted.capability()), "this run may not use ${word}, which needs ${wanted.capability().word()}"))
+    }
+    let (values, effect) = run.arguments(call, mut cost)?
     match call {
         .Log => {
             if logs.len() < MAX_WASM_LOG_LINES && values[0].0 is .Str(text) { logs.push(wasm_log_line(text)) }
@@ -207,12 +215,14 @@ priv fn WasmRun.perform(mut run: WasmRun, call: WasmCall, granted: CapabilitySet
             if frames > longest.to_i64() { return .Err(wasm_refused(.Budget(.WaitFrames), "wait got ${frames} frames; the most is ${longest}")) }
             .Ok(.Wait(frames.to_u32()))
         },
-        .Script(.Act(verb)) => {
+        .Script(.Act(verb)) | .Try(verb) => {
+            let place = Span.new(1, 1)
             // Only `set`, `adjust` and `preset` of a clock take the number.
             if verb is .Clock && values[1].0 is .Str(operation) && !(operation is "set" | "adjust" | "preset") { values.truncate(2) }
             let action = build_action(verb, effect, values, place)?
-            if try_host_act(action) is .Some(_) { return .Err(wasm_refused(.Refused, "the show refused ${word}")) }
-            .Ok(.Nothing)
+            let guarded = call is .Try(_)
+            let accepted = submit_action(mut actions, action, guarded, place, word)?
+            if guarded { .Ok(.Value(if accepted { 1 } else { 0 })) } else { .Ok(.Nothing) }
         },
     }
 }

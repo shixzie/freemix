@@ -10,7 +10,10 @@ pub service SurfaceReplay default SurfaceReplay.Off {
     fn read_replay(events: bool) -> Option<freemix.automation.SurfaceReplayView>
     /// Whether the desk took the command. How it ends is seen on the deck.
     fn press_replay(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64) -> bool
-    fn move_deck(caller: freemix.ingress.CallerContext, input: u64, motion: freemix.live_replay.ReplayMotion)
+    /// One guarded press. Only a granted operator may take a deck to air.
+    fn take_program(caller: freemix.ingress.CallerContext, id: str, input: freemix.types.InputId, expected: u64)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError }
+    fn move_deck(show: str, motion: freemix.automation.SurfaceDeckMotion)
         -> freemix.live_replay.ReplayMotionStart
     fn motion_result(ticket: u64) -> freemix.live_replay.ReplayMotionResult
 }
@@ -18,7 +21,11 @@ pub service SurfaceReplay default SurfaceReplay.Off {
 pub layer SurfaceReplay.Off: SurfaceReplay {
     fn read_replay(events: bool) -> Option<freemix.automation.SurfaceReplayView> { .None }
     fn press_replay(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64) -> bool { false }
-    fn move_deck(caller: freemix.ingress.CallerContext, input: u64, motion: freemix.live_replay.ReplayMotion)
+    fn take_program(caller: freemix.ingress.CallerContext, id: str, input: freemix.types.InputId, expected: u64)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        fail freemix.ingress.AuthorityError.Unavailable { detail: "no replay desk" }
+    }
+    fn move_deck(show: str, motion: freemix.automation.SurfaceDeckMotion)
         -> freemix.live_replay.ReplayMotionStart { .Refused }
     fn motion_result(ticket: u64) -> freemix.live_replay.ReplayMotionResult { .Refused }
 }
@@ -46,12 +53,18 @@ pub fn surface_replay_view(core: freemix.control.ControlCore, media: std.sync.Mu
     }
 }
 
-pub fn surface_move_deck(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, caller: freemix.ingress.CallerContext,
-    input: u64, motion: freemix.live_replay.ReplayMotion) -> freemix.live_replay.ReplayMotionStart
+pub fn surface_move_deck(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, show: str,
+    motion: freemix.automation.SurfaceDeckMotion) -> freemix.live_replay.ReplayMotionStart
     needs { freemix.live_replay.ReplayDesk } {
+    if show != surface_show_id(core) { return .Refused }
+    let wanted: freemix.live_replay.ReplayMotion = match motion.motion {
+        .Jog { frames } => .Turn { frames: frames.to_i64() }
+        .Shuttle { permille } => .Shuttle { permille }
+    }
+    let deck: freemix.replay.ReplayChannelId = if motion.deck == .A { .A } else { .B }
     media.with { live =>
         let .Some(session) = live.replay else { return freemix.live_replay.ReplayMotionStart.Refused }
-        session.move_deck(core, caller, input, motion)
+        session.move_deck(core, surface_deck_caller(motion.operator), motion.input, wanted, .Some(deck))
     }
 }
 
@@ -82,19 +95,11 @@ priv fn surface_deck_command(id: str, expected: Option<u64>, payload: freemix.pr
 
 priv fn surface_deck_input(value: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value } }
 
-/// Submits what must keep to `expected`. Returns the revision after it.
-priv fn surface_deck_step(order: freemix.automation.SurfaceOrder, id: str, expected: u64, payload: freemix.protocol.CommandPayload) -> Option<u64>
-    needs { freemix.ingress.Authority } {
-    match (try freemix.ingress.submit_now(surface_deck_caller(order.operator), surface_deck_command(id, .Some(expected), payload))) {
-        .Ok(.Accepted { revision, .. }) => .Some(revision)
-        _ => .None
-    }
-}
-
 /// Whether the desk took a replay press, and the revision after it.
 /// `expected` is the revision the operator saw, moved on by this desk only.
 priv fn surface_press_replay(order: freemix.automation.SurfaceOrder, command: freemix.automation.SurfaceReplayCommand, id: str,
-    expected: u64, now_ms: u64) -> (bool, u64) needs { SurfaceReplay, freemix.ingress.Authority } {
+    expected: u64, now_ms: u64) -> Result<u64, SurfaceMiss> needs { SurfaceReplay, freemix.ingress.Authority } {
+    let caller = surface_deck_caller(order.operator)
     let operation: freemix.protocol.ReplayOperation = match command {
         .Play { input, percent } => .Play { input: surface_deck_input(input), speed: match percent { 25 => .Quarter, 50 => .Half, 75 => .ThreeQuarters, _ => .Full } }
         .Pause { input } => .Pause { input: surface_deck_input(input) }
@@ -103,56 +108,98 @@ priv fn surface_press_replay(order: freemix.automation.SurfaceOrder, command: fr
         .Create => .CaptureMarks { name: .None }
         .Last { seconds } => .CaptureLast { seconds }
         .Cue { input, event } => .Cue { input: surface_deck_input(input), event, angle: .None }
-        .Program { input } => {
-            // The same two steps an operator takes: Preview, then cut.
-            let .Some(ready) = surface_deck_step(order, id, expected, .SelectPreview { input: surface_deck_input(input) }) else {
-                return (false, expected)
-            }
-            let .Some(after) = surface_deck_step(order, "${id}:cut", ready, .Cut) else { return (false, ready) }
-            return (true, after)
-        }
+        .Program { input } => return surface_result(try SurfaceReplay.take_program(caller, id, freemix.types.InputId { value: input }, expected))
         .Exit { input, to } => {
             let back: freemix.protocol.CommandPayload = .Replay { operation: .Return { input: surface_deck_input(input), to: surface_deck_input(to) } }
-            return match surface_deck_step(order, id, expected, back) { .Some(after) => (true, after), .None => (false, expected) }
+            return surface_result(try freemix.ingress.submit_now(caller, surface_deck_command(id, .Some(expected), back)))
         }
     }
     let command = surface_deck_command(id, .None, .Replay { operation })
-    (SurfaceReplay.press_replay(surface_deck_caller(order.operator), command, now_ms), expected)
+    if SurfaceReplay.press_replay(caller, command, now_ms) { .Ok(expected) } else { .Err(.Refused) }
 }
 
 /// A wheel's motion that the replay worker has not answered.
 @derive(Copy)
 priv struct SurfaceMoving { ticket: u64, motion: freemix.automation.SurfaceDeckMotion }
 
-/// Collects every answer, also late ones, because the desk keeps only so many.
-priv fn surface_settle(mut moving: Vec<SurfaceMoving>, mut wheels: freemix.automation.SurfaceWheels) needs { SurfaceReplay } {
-    let left: Vec<SurfaceMoving> = []
-    for row in moving {
-        match SurfaceReplay.motion_result(row.ticket) {
-            .Pending => left.push(row)
-            .Applied => wheels.settled(row.motion, .Applied)
-            .Refused => wheels.settled(row.motion, .Refused)
+/// One slot per deck. Tickets belong to the daemon even across file edits.
+/// Only a shuttle the worker actually applied needs a matching release.
+priv struct SurfaceDeckLink {
+    show: str = ""
+    pending: Option<SurfaceMoving> = .None
+    held: Option<freemix.automation.SurfaceDeckMotion> = .None
+    retiring: bool = false
+    retry_ms: u64 = 0
+}
+
+priv fn surface_reply(mut link: SurfaceDeckLink)
+    -> Option<(freemix.automation.SurfaceDeckMotion, freemix.automation.SurfaceMotionResult)> needs { SurfaceReplay } {
+    let .Some(row) = link.pending else { return .None }
+    let reply = SurfaceReplay.motion_result(row.ticket)
+    if reply == .Pending { return .None }
+    link.pending = .None
+    if reply == .Refused { return .Some((row.motion, .Refused)) }
+    link.held = if row.motion.motion is .Shuttle { permille } && permille != 0 { .Some(row.motion) } else { .None }
+    .Some((row.motion, .Applied))
+}
+
+/// A busy worker has taken nothing. A refusal is terminal, for example when
+/// another show or input now occupies the deck.
+priv fn surface_start(mut link: SurfaceDeckLink, motion: freemix.automation.SurfaceDeckMotion)
+    -> Option<freemix.automation.SurfaceMotionResult> needs { SurfaceReplay } {
+    let result = SurfaceReplay.move_deck(link.show, motion)
+    if result == .Busy { return .Some(.Busy) }
+    if motion.motion is .Shuttle { permille: 0 } { link.held = .None }
+    let .Started(ticket) = result else { return .Some(.Refused) }
+    link.pending = .Some(SurfaceMoving { ticket, motion })
+    .None
+}
+
+/// No dependency on the replacement file or on the MIDI device. Release each
+/// deck independently and consume the release ticket too, even if open failed.
+priv fn surface_retire(mut links: Vec<SurfaceDeckLink>, now_ms: u64) needs { SurfaceReplay } {
+    for link in mut links {
+        if !link.retiring || now_ms < link.retry_ms { continue }
+        link.retry_ms = now_ms.saturating_add(10)
+        let _ = surface_reply(mut link)
+        if link.pending.is_some() { continue }
+        if link.held is .Some(last) {
+            let stop = freemix.automation.SurfaceDeckMotion { motion: .Shuttle { permille: 0 }, ..last }
+            let _ = surface_start(mut link, stop)
         }
+        link.retiring = link.pending.is_some() || link.held.is_some()
     }
-    moving = move left
+}
+
+priv fn surface_settle(mut links: Vec<SurfaceDeckLink>, mut wheels: freemix.automation.SurfaceWheels) needs { SurfaceReplay } {
+    for link in mut links {
+        if !link.retiring && surface_reply(mut link) is .Some((motion, result)) { wheels.settled(motion, result) }
+    }
+}
+
+priv fn surface_request(mut link: SurfaceDeckLink, show: str, motion: freemix.automation.SurfaceDeckMotion)
+    -> Option<freemix.automation.SurfaceMotionResult> needs { SurfaceReplay } {
+    if link.retiring || link.pending.is_some() { return .Some(.Busy) }
+    if link.show != show {
+        link.show = show.clone()
+        link.held = .None
+    }
+    if motion.motion is .Shuttle { permille: 0 } {
+        let .Some(last) = link.held else { return .Some(.Applied) }
+        return surface_start(mut link, freemix.automation.SurfaceDeckMotion { motion: motion.motion, ..last })
+    }
+    surface_start(mut link, motion)
 }
 
 /// Starts what the wheels ask for in this frame: at most one for each deck.
-priv fn surface_turn_decks(mut moving: Vec<SurfaceMoving>, mut wheels: freemix.automation.SurfaceWheels, view: freemix.automation.SurfaceView,
+priv fn surface_turn_decks(mut links: Vec<SurfaceDeckLink>, mut wheels: freemix.automation.SurfaceWheels, view: freemix.automation.SurfaceView,
     now_ms: u64, late: bool) -> u64 needs { SurfaceReplay } {
     let started: u64 = 0
     for motion in wheels.motions(view, now_ms, late) {
-        let wanted: freemix.live_replay.ReplayMotion = match motion.motion {
-            .Jog { frames } => .Turn { frames: frames.to_i64() }
-            .Shuttle { permille } => .Shuttle { permille }
-        }
-        match SurfaceReplay.move_deck(surface_deck_caller(motion.operator), motion.input, wanted) {
-            .Started(ticket) => {
-                started += 1
-                moving.push(SurfaceMoving { ticket, motion })
-            }
-            .Refused => wheels.settled(motion, .Refused)
-            .Busy => wheels.settled(motion, .Busy)
+        let i: u64 = if motion.deck == .A { 0 } else { 1 }
+        match surface_request(mut links[i], view.show, motion) {
+            .None => started += 1
+            .Some(result) => wheels.settled(motion, result)
         }
     }
     started

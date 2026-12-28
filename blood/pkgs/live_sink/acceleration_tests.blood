@@ -10,6 +10,10 @@ test "hardware trial requires two packets of the right codec and a clean exit" {
     assert trial_packets(ToolRun { ok: true, text }, .Hevc)
 }
 
+priv fn trial_jobs() -> Option<HardwareJobs> needs { Sinks } {
+    Sinks.take_encoder_jobs().map { move jobs => jobs.hardware }
+}
+
 test "hardware mock: listings alone fail before reservation and Auto opens the tested encoder" {
     let encoders = " V....D h264_nvenc x\n V....D h264_qsv x\n V....D hevc_qsv x\n V....D libx265 x\n A....D aac x\n"
     provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, Volume.Unavailable, PicTools(encoders, "") } {
@@ -17,6 +21,7 @@ test "hardware mock: listings alone fail before reservation and Auto opens the t
         provide { RecordDesk.Off, Sinks.Live(SinkConfig { secret_dir: .Some("/rec") }) } {
             let caps = Sinks.probe()?
             assert caps.hardware == [SinkHardware { acceleration: .Qsv, codec: .H264, ten: false }]
+            assert trial_jobs() == .Some(HardwareJobs {})
             let spec = pic_spec(.None, .X264)
             spec.acceleration = .Nvenc
             assert (try Sinks.open(spec)) is .Err(.Missing { what: "the h264_nvenc encoder" })
@@ -24,6 +29,12 @@ test "hardware mock: listings alone fail before reservation and Auto opens the t
             spec.acceleration = .Auto
             let h = Sinks.open(spec)?
             assert Sinks.log(h)?.contains("-c:v h264_qsv")
+            assert trial_jobs() == .Some(HardwareJobs { opened: 1, active: .None })
+            assert trial_jobs() == .Some(HardwareJobs { opened: 1 })
+            Sinks.stop(h)?
+            assert trial_jobs() == .Some(HardwareJobs { opened: 1, draining: 1 })
+            Sinks.abort(h)?
+            assert trial_jobs() == .Some(HardwareJobs {})
             spec.encoder = .X265
             assert caps.resolve_acceleration(spec)? == .Software
             spec.deep = .Some(.Pq)
@@ -99,6 +110,9 @@ test "hardware HLS rungs and trials use the selected VAAPI render node" {
     check_sink_spec(spec)?
     let trial = trial_args(SinkHardware { acceleration: .Vaapi, codec: .H264, ten: false }, 129)
     let live = sink_args(spec, .None, 129)?
+    assert spec.uses_hardware()
+    spec.rung = .Some(SinkRung { parts: .Sound })
+    assert !spec.uses_hardware()
     for args in [trial, live] {
         assert pic_after(args, "-vaapi_device") == "/dev/dri/renderD129"
         assert pic_after(args, "-c:v") == "h264_vaapi"

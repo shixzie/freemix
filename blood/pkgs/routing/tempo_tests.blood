@@ -1,0 +1,29 @@
+namespace freemix.routing
+
+test "beat transport: clock grammar accepts thousandths and assigns setup and performance their own grants" {
+    let setup = freemix.types.TempoSetup { milli_bpm: 120_125, beats: 7, bars: 8, follow_midi: true }
+    let action = ClockDeskAction.Tempo { setup: .Some(setup) }
+    assert pr_parse("clock tempo 120.125 midi=in beats=7 bars=8") == .Some(action.clone())
+    assert action.role() == .Graphics && action.command([])? == .Some(.Tempo { setup: .Some(setup) })
+    assert pr_parse("clock tempo off") == .Some(.Tempo { setup: .None })
+    let tap = ClockDeskAction.Beat { action: .Tap }
+    assert pr_parse("clock beat tap") == .Some(tap.clone()) && tap.role() == .Operator && tap.command([])? == .Some(.Beat { action: .Tap })
+    assert pr_parse("clock beat nudge -0.25") == .Some(.Beat { action: .Nudge { milli_bpm: -250 } })
+    assert pr_parse("clock beat position 0") == .Some(.Beat { action: .Position { sixteenths: 0 } })
+    for verb in ["start", "stop", "continue", "halve", "double", "resync"] { assert pr_parse("clock beat ${verb}").is_some() }
+    for bad in ["clock tempo", "clock tempo 20.0001", "clock tempo 19", "clock tempo 300.001", "clock tempo 90 beats=1 beats=2",
+        "clock tempo 120 midi=both", "clock tempo 150 bars=0", "clock beat tap 0", "clock beat position 16384", "clock beat nudge 0"] {
+        assert pr_parse(bad).is_none()
+    }
+}
+
+test "beat transport: the same launch grammar covers beat, bar, phrase and cancellation" {
+    assert pr_parse("clock beat arm beat cut") == .Some(.Beat { action: .Arm { quantum: .Beat, target: .Cut } })
+    assert pr_parse("clock beat arm bar fade 20") == .Some(.Beat { action: .Arm { quantum: .Bar, target: .Fade { duration_frames: 20 } } })
+    assert pr_parse("clock beat arm phrase cue 7 12") == .Some(.Beat { action: .Arm { quantum: .Phrase, target: .Cue { list: 7, cue: 12 } } })
+    assert pr_parse("clock beat arm bar clip 14") == .Some(.Beat { action: .Arm { quantum: .Bar, target: .Clip { input: 14 } } })
+    assert pr_parse("clock beat cancel") == .Some(.Beat { action: .Cancel })
+    for text in ["arm", "arm beat", "arm beat fade 0", "arm beat cut extra", "arm phrase cue 1", "arm bar clip 0", "arm now cut", "cancel bar"] {
+        assert pr_parse("clock beat ${text}").is_none()
+    }
+}

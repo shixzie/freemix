@@ -1,0 +1,229 @@
+namespace freemix_studio_main
+
+priv fn alias_test_view() -> freemix.studio_admin.OutputView {
+    let view = input_check_view()
+    let portrait = input_check_row(7, "Portrait")
+    portrait.shows = .Some(input_wire(5000000000))
+    portrait.look = .Some(freemix.protocol.WireInputLook { opacity: .Some(255), effects: .Some([]) })
+    view.catalogue.push(portrait)
+    view.inputs = view.catalogue.map { row =>
+        freemix.studio_admin.OutputChoice { id: row.input.value, name: row.name.clone(), source_revision: 3 }
+    }
+    view.catalogue_server = .Some(clip_check_mark(2).server)
+    view
+}
+
+test "virtual input: Program and Preview add and replace with the previous frame without a locator" {
+    let view = input_check_view()
+    let form = t_form(4, view)
+    form.new_name = "Return"
+    form.source_stale = true
+    form.source = "private capture key"
+    for (kind, feed) in [("program-feed", freemix.protocol.WireInputSource.ProgramFeed), ("preview-feed", .PreviewFeed)] {
+        form.kind = kind.clone()
+        assert !source_uses_text(kind) && !source_help(kind).contains("private") && gt_known(source_help(kind))
+        assert plan_input(view, form, IN_ADD) == .Ok(.Create { input: input_wire(9), name: "Return", source: feed.clone() })
+        let change = freemix.protocol.InputCommand.Replace { input: input_wire(4), source: feed.clone() }
+        assert plan_input(view, form, IN_REPLACE) == .Ok(change.clone())
+        assert confirm_hint(.Some(change.clone())).contains("previous frame")
+        assert !confirm_hint(.Some(change)).contains("private")
+    }
+    form.chosen = view.program
+    assert plan_input(view, form, IN_REPLACE).is_err()
+    form.chosen = 4
+    view.locked_inputs = [4]
+    assert plan_input(view, form, IN_REPLACE).is_err() && plan_input(view, form, IN_ADD).is_ok()
+    view.edit_refusal = .Some("viewer")
+    assert plan_input(view, form, IN_ADD).is_err()
+}
+
+test "virtual input: named choices keep full IDs across moves and reject stale or missing sources" {
+    let view = alias_test_view()
+    let form = t_form(2, view)
+    form.kind = "virtual"
+    form.source = "1"
+    form.new_name = "Tight"
+    let rows = alias_choices(view)
+    assert rows.len() == view.catalogue.len() + 1 && rows[0].0.id == 0 && !source_uses_text(form.kind)
+    assert rows[3].1.contains("5000000000") && rows[3].1.contains("Intro")
+    assert plan_input(view, form, IN_ADD).is_err() && plan_input(view, form, IN_REPLACE).is_err()
+    form.origin = rows[3].0
+    view.locked_inputs = [5000000000]
+    view.catalogue.reverse()
+    view.catalogue[2].name = "Renamed"
+    assert plan_input(view, form, IN_ADD) == .Ok(.Create { input: input_wire(9), name: "Tight", source: .Virtual { input: input_wire(5000000000) } })
+    assert alias_choices(view)[3].0 == form.origin
+    view.inputs[2].source_revision = 7
+    assert plan_input(view, form, IN_ADD).is_err()
+    form.origin = rows[5].0
+    assert form.origin.shows == 5000000000 && plan_input(view, form, IN_ADD).is_err()
+    form.origin = alias_choices(view)[1].0
+    assert plan_input(view, form, IN_ADD) == .Ok(.Create { input: input_wire(9), name: "Tight", source: .Virtual { input: input_wire(7) } })
+    view.catalogue.truncate(2)
+    assert plan_input(view, form, IN_ADD).is_err()
+    view.catalogue.clear()
+    assert alias_choices(view).len() == 1 && plan_input(view, form, IN_ADD).is_err()
+}
+
+test "virtual input: editing one virtual picture leaves its source alone, and clearing sends explicit resets" {
+    let view = alias_test_view()
+    let .Some(start) = alias_base(view, 7) else { assert false; return }
+    let base = Option.Some(start.clone())
+    let draft = start.saved.clone()
+    assert !alias_plan(view, 7, base, draft).is_ok()
+    draft.crop = ["100", "20", "480", "300"]
+    draft.place = ["-10", "15", "960", "600"]
+    draft.mask = ["4", "8", "44", "32"]
+    draft.invert = true
+    draft.opacity = "128"
+    draft.camera = ["-32768", "32767", "65535"]
+    let .Ok(op) = alias_plan(view, 7, base, draft) else { assert false; return }
+    let .Look { input, look } = op else { assert false; return }
+    assert input == input_wire(7) && look.effects.is_none() && look.opacity == .Some(128)
+    assert look.crop == .Some(freemix.protocol.WireLayerCrop { x: 100, y: 20, width: 480, height: 300 })
+    assert look.place == .Some(freemix.protocol.WirePicturePlace { x: -10, y: 15, width: 960, height: 600 })
+    assert look.mask == .Some(freemix.protocol.WireLayerMask { x: 4, y: 8, width: 44, height: 32, invert: true })
+    assert look.camera == .Some(.At { pan: -32768, tilt: 32767, zoom: .Some(65535) })
+    assert alias_values(look) == draft
+    assert press_confirms(10, .Some(op.clone()), op, 9) && !press_confirms(10, .Some(op.clone()), op, 10)
+    assert confirm_hint(.Some(op.clone())).contains("Program")
+    draft.opacity = "127"
+    let .Ok(next) = alias_plan(view, 7, base, draft) else { assert false; return }
+    assert !press_confirms(10, .Some(op), next, 9)
+    let .Ok(reset) = alias_patch(draft, start.saved) else { assert false; return }
+    assert reset.opacity == .Some(255) && reset.camera == .Some(.None)
+    assert reset.crop is .Some(c) && c.width == 0 && c.height == 0
+    assert reset.place is .Some(p) && p.width == 0 && p.height == 0
+    assert reset.mask is .Some(m) && m.width == 0 && m.height == 0 && !m.invert
+    assert alias_values(reset) == start.saved
+}
+
+test "virtual input: the eight effect slots preserve order and duplicates, with independent sparsely saved settings" {
+    let view = alias_test_view()
+    let .Some(start) = alias_base(view, 7) else { assert false; return }
+    let draft = start.saved.clone()
+    draft.camera = ["-5", "6", ""]
+    draft.opacity = "75"
+    draft.place = ["-30", "0", "640", "360"]
+    let saved = draft.clone()
+    let .Ok(look) = alias_look(saved) else { assert false; return }
+    view.catalogue[4].look = .Some(look)
+    let choices = designer_effect_choices()
+    let stack: Vec<freemix.protocol.WireLayerEffect> = []
+    for (name, parameters) in [("levels", [12i32, 240].to_vec()), ("brightness_contrast", [-100i32, 100].to_vec()),
+        ("saturation", [-78i32].to_vec()), ("sharpen", [1000i32].to_vec()), ("flip", [1i32, 0].to_vec()),
+        ("deinterlace", [3i32].to_vec()), ("blur", [16i32].to_vec()), ("flip", [0i32, 1].to_vec())] {
+        assert choices.any({ pair => pair.0 == name && guide_label(pair.1, .Es) != pair.1 })
+        stack.push(freemix.protocol.WireLayerEffect { name: name.clone(), parameters: parameters.clone() })
+    }
+    assert stack.len() == freemix.protocol.MAX_SCENE_LAYER_EFFECTS && choices.len() == freemix.model.layer_effect_kinds().len() + 1
+    draft.effects = designer_effect_values(stack)
+    draft.opacity = "075"
+    let base = alias_base(view, 7)
+    let expected = freemix.protocol.WireInputLook { effects: .Some(stack.clone()) }
+    assert alias_plan(view, 7, base, draft) == .Ok(.Look { input: input_wire(7), look: expected })
+    assert alias_patch(draft, saved) == .Ok(freemix.protocol.WireInputLook { effects: .Some([]) })
+    let .Ok(changed) = alias_look(draft) else { assert false; return }
+    assert changed.camera == .Some(.At { pan: -5, tilt: 6, zoom: .None }) && changed.effects == .Some(stack)
+    view.catalogue[4].look = .Some(changed)
+    assert alias_synced(base, alias_base(view, 7), draft)
+    let later = draft.clone()
+    later.effects[0] = "blur"
+    later.effects[3] = ""
+    designer_effect_defaults(draft.effects, mut later.effects)
+    assert later.effects[1] == "0" && later.effects[2].is_empty() && later.effects[4].is_empty()
+    assert later.effects[7] == "-78"
+    let .Ok(edited) = alias_look(later) else { assert false; return }
+    assert edited.effects is .Some(rows) && rows.len() == 7 && rows[0].name == "blur" && rows[1].name == "saturation"
+}
+
+test "virtual input: named flip and deinterlace modes produce the same checked edits on layers and aliases" {
+    let layer = dz_layer(2)
+    let base = alias_values(freemix.protocol.WireInputLook {})
+    let draft = base.clone()
+    for kind in ["flip", "deinterlace"] {
+        let names = effect_modes(kind)
+        assert names.len() == 4
+        let at = 6u64
+        draft.effects[at] = kind.clone()
+        designer_effect_defaults(base.effects, mut draft.effects)
+        for i in 0..names.len() {
+            assert !names[i].en.is_empty() && !names[i].es.is_empty()
+            for j in 0..i { assert names[j].en != names[i].en && names[j].es != names[i].es }
+            select_effect_mode(mut draft.effects, at, i.to_i64())
+            assert effect_mode(draft.effects, at) == .Some(i.to_i64())
+            let .Ok(look) = alias_patch(base, draft) else { assert false; return }
+            let .Some(effects) = look.effects else { assert false; return }
+            assert effects.len() == 1 && effects[0].name == kind
+            let expected: Vec<i32> = if kind == "flip" { [(i % 2).to_i32(), (i / 2).to_i32()] } else { [i.to_i32()] }
+            assert effects[0].parameters == expected
+            assert designer_changes(.Effects, draft.effects, layer, 1920, 1080) == .Ok([.Effects { effects: effects.clone() }])
+        }
+        let last = draft.clone()
+        for invalid in [-1i64, 4] { select_effect_mode(mut draft.effects, at, invalid) }
+        assert draft == last
+        draft.effects[at + 1] = "9"
+        assert effect_mode(draft.effects, at).is_none() && alias_look(draft).is_err()
+    }
+    assert effect_modes("levels").is_empty()
+}
+
+test "virtual input: invalid rectangles, camera moves, levels and effects are refused before a command" {
+    let view = alias_test_view()
+    let .Some(start) = alias_base(view, 7) else { assert false; return }
+    let draft = start.saved.clone()
+    for bad in 0..14 {
+        let next = draft.clone()
+        match bad {
+            0 => next.crop = ["0", "0", "2", ""],
+            1 => next.crop = ["16384", "0", "8", "1"],
+            2 => { next.crop = ["0", "0", "64", "64"]; next.mask = ["33", "2", "32", "10"] },
+            3 => next.invert = true,
+            4 => next.place = ["-65537", "0", "1", "1"],
+            5 => next.place = ["0", "0", "1", "0"],
+            6 => next.opacity = "256",
+            7 => next.camera = ["1", "", "12"],
+            8 => next.camera = ["1", "32768", ""],
+            9 => next.camera = ["0", "0", "65536"],
+            10 => { next.effects[0] = "levels"; next.effects[1] = "5"; next.effects[2] = "5" },
+            11 => { next.effects[0] = "deinterlace"; next.effects[1] = "4" },
+            12 => { next.effects[0] = "flip"; next.effects[1] = "2"; next.effects[2] = "0" },
+            _ => next.effects.truncate(1),
+        }
+        assert alias_plan(view, 7, .Some(start.clone()), next).is_err()
+    }
+}
+
+test "virtual input: a conflicting operator, source replacement, new server or padlock cannot redirect a picture edit" {
+    let view = alias_test_view()
+    let .Some(start) = alias_base(view, 7) else { assert false; return }
+    let base = Option.Some(start.clone())
+    let draft = start.saved.clone()
+    draft.opacity = "0"
+    view.program = 7
+    view.locked_inputs = [5000000000]
+    view.catalogue[4].name = "Solo"
+    assert alias_plan(view, 7, base, draft) == .Ok(.Look { input: input_wire(7), look: freemix.protocol.WireInputLook { opacity: .Some(0) } })
+    assert alias_plan(view, 1, base, draft).is_err() && alias_plan(view, 1, .None, draft).is_err()
+    view.locked_inputs = []
+    assert t_why(view, t_form(5000000000, view), IN_REMOVE).contains("virtual")
+    view.program = 1
+    assert t_why(view, t_form(7, view), IN_REPLACE).contains("virtual")
+    for block in 0..10 {
+        let shut = view.clone()
+        match block {
+            0 => shut.online = false,
+            1 => shut.busy = true,
+            2 => shut.edit_refusal = .Some("viewer"),
+            3 => shut.locked_inputs = [7],
+            4 => shut.catalogue[4].look = .Some(freemix.protocol.WireInputLook { opacity: .Some(50) }),
+            5 => shut.inputs[2].source_revision = 9,
+            6 => shut.inputs[4].source_revision = 9,
+            7 => shut.catalogue_server = .Some(freemix.protocol.ServerIdentity { engine_id: "other", project_id: "1", state_epoch: 1, log_id: "log" }),
+            8 => shut.catalogue.truncate(4),
+            _ => shut.inputs.clear(),
+        }
+        assert alias_plan(shut, 7, base, draft).is_err()
+        assert !alias_synced(base, alias_base(shut, 7), draft)
+    }
+}

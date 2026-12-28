@@ -1,0 +1,102 @@
+namespace freemix_studio_main
+
+// One selected route. The analysis selection belongs to the layer, so
+// several responses to the same sound never ask for a second meter.
+priv const MOTION_SIGNED: str = "−100 to 100 percent of the parameter range. / De −100 a 100 por ciento del intervalo."
+priv const MOTION_SMOOTH: str = "0 to 10000 milliseconds. Zero follows at once. / De 0 a 10000 ms. Cero responde al instante."
+priv const MOTION_UNIT: str = "0 to 100 percent of the signal. / De 0 a 100 por ciento de la señal."
+
+priv fn motion_slots() -> Vec<DesignerSlot> {
+    let out: Vec<DesignerSlot> = [designer_slot("Route", "Save or reload before choosing another route. / Guarda o recarga antes de elegir otra ruta.", .Pick),
+        designer_slot("Parameter", "Edit the base in its own section. A grade route waits for a grade, LUT or curve point. / Edita la base en su sección. La ruta de color espera el ajuste, la LUT o el punto de curva.", .Pick),
+        designer_slot("Signal", "Choose a clock or an audio feature. / Elige un reloj o una medida de audio.", .Pick),
+        designer_slot("Active", "Turn off to keep the route without applying it. / Desactiva para conservar la ruta sin aplicarla.", .Check),
+        designer_slot("Delete route", "Save to remove only this route. / Guarda para eliminar solo esta ruta.", .Check),
+        designer_slot("Amount %", MOTION_SIGNED), designer_slot("Offset %", MOTION_SIGNED),
+        designer_slot("Minimum %", MOTION_UNIT), designer_slot("Maximum %", MOTION_UNIT),
+        designer_slot("Curve", "Change how this signal responds. / Cambia la respuesta de esta señal.", .Pick),
+        designer_slot("Rise ms", MOTION_SMOOTH), designer_slot("Fall ms", MOTION_SMOOTH),
+        designer_slot("Time base", "Beats follow the show tempo. Milliseconds run freely. / Pulsos al tempo del programa o milisegundos libres.", .Pick),
+        designer_slot("Period", "A cycle or one step, in beats or milliseconds. / Un ciclo o un paso en pulsos o milisegundos."),
+        designer_slot("Phase %", "Phase, step glide or attack, 0 to 100. / Fase, transición de paso o ataque de 0 a 100."),
+        designer_slot("Signal settings", "Band 1–8, bin 0–512, pulse width %, seed, steps % or hold and release %. / Banda 1–8, bin 0–512, ancho %, semilla, pasos % o sostén y caída %.", .Text, 2),
+    ]
+    for slot in motion_audio_slots() { out.push(slot.clone()) }
+    out
+}
+
+priv fn motion_audio_slots() -> Vec<DesignerSlot> {
+    [designer_slot("Listen to", "All audio routes on this layer use this source. / Todas las rutas de audio de la capa usan esta fuente.", .Pick),
+        designer_slot("Trim %", "0 to 1600 percent. The ceiling for auto gain. / De 0 a 1600 por ciento. Techo de ganancia automática."),
+        designer_slot("Auto gain", "Follow programme level up to Trim. / Sigue el nivel hasta el límite de ganancia.", .Check)].to_vec()
+}
+
+priv fn motion_shape_name(shape: freemix.types.ModShape) -> str {
+    match shape {
+        .Triangle => "triangle", .Sine => "sine", .Rise => "rise", .Fall => "fall",
+        .Random { .. } => "random", .Square { .. } => "square"
+    }
+}
+
+priv fn motion_source_name(source: freemix.types.ModSource) -> str {
+    match source {
+        .Level => "level", .Band { .. } => "band", .Bin { .. } => "bin", .Follower => "follower", .Onset => "onset",
+        .Wave { shape, .. } => motion_shape_name(shape), .Steps { .. } => "steps", .Envelope { .. } => "envelope"
+    }
+}
+
+priv fn motion_tap_name(tap: freemix.types.AnalysisTap) -> str {
+    match tap {
+        .Program => "program", .Master => "master", .Monitor => "monitor",
+        .Aux { bus } => "aux${bus}", .Strip { input } => "${input}", .Bus { bus } => "bus${bus}"
+    }
+}
+
+priv fn motion_curve_name(curve: freemix.types.ModCurve) -> str {
+    match curve { .Straight => "straight", .Slow => "slow", .Fast => "fast", .Inverted => "inverted" }
+}
+
+priv fn motion_cycle_values(source: freemix.types.ModSource) -> (str, str, str) {
+    let (period, first) = match source {
+        .Wave { cycle, phase, .. } => (cycle, phase),
+        .Steps { each, glide, .. } => (each, glide),
+        .Envelope { cycle, attack, .. } => (cycle, attack),
+        _ => return ("ms", "1000", "0"),
+    }
+    let phase = designer_decimal(first, 4)
+    match period {
+        .Free { millis } => ("ms", "${millis}", phase)
+        .Beats { length } => ("beats", designer_decimal(length, 6), phase)
+    }
+}
+
+priv fn motion_detail(source: freemix.types.ModSource) -> str {
+    match source {
+        .Band { index } => "${index + 1}", .Bin { index } => "${index}",
+        .Wave { shape: .Random { seed }, .. } => "${seed}",
+        .Wave { shape: .Square { duty }, .. } => designer_decimal(duty, 4),
+        .Steps { values, .. } => std.text.join(values.map { v => designer_decimal(v, 4) }, " "),
+        .Envelope { hold, release, .. } => "${designer_decimal(hold, 4)} ${designer_decimal(release, 4)}",
+        _ => "",
+    }
+}
+
+priv fn motion_values(settings: Option<freemix.types.LayerModulation>, selected: u64) -> Vec<str> {
+    let row = 0u64
+    let audio = freemix.types.AnalysisSettings {}
+    let m = freemix.types.Modulation { target: "opacity", source: .Level, amount: -500_000 }
+    let fresh = true
+    if settings is .Some(p) {
+        audio = p.audio ?? audio
+        row = if selected <= p.routes.len() && selected < freemix.types.MAX_MODULATIONS { selected } else { 0 }
+        if row < p.routes.len() {
+            m = p.routes[row].clone()
+            fresh = false
+        }
+    }
+    let (unit, length, phase) = motion_cycle_values(m.source)
+    ["${row}", m.target.clone(), if fresh { "none" } else { motion_source_name(m.source) }, designer_flag(m.on), "off",
+        designer_decimal(m.amount, 4), designer_decimal(m.offset, 4), designer_decimal(m.low, 4), designer_decimal(m.high, 4),
+        motion_curve_name(m.curve), "${m.rise_ms}", "${m.fall_ms}", unit, length, phase, motion_detail(m.source),
+        motion_tap_name(audio.tap), designer_decimal(audio.trim, 4), designer_flag(audio.follow)].to_vec()
+}

@@ -1,0 +1,192 @@
+namespace freemix_fx_host
+
+// Do not copy or search the source body. Header identifiers were checked
+// before insertion. #line restores the file's own lines in GL diagnostics.
+priv const SHADER_PRELUDE: str = r#"#version 410 core
+out vec4 freemix_FragColor;
+#define gl_FragColor freemix_FragColor
+uniform float TIME, TIMEDELTA;
+uniform int FRAMEINDEX, PASSINDEX;
+uniform vec4 DATE;
+uniform vec2 RENDERSIZE;
+uniform float freemix_Level, freemix_Envelope, freemix_Bands[8];
+uniform bool freemix_Onset;
+#define isf_FragNormCoord (gl_FragCoord.xy / RENDERSIZE)
+#define IMG_SIZE(img) vec2(textureSize(img, 0))
+#define IMG_NORM_PIXEL(img, pos) texture(img, pos)
+#define IMG_PIXEL(img, pos) texture(img, vec2(pos) / IMG_SIZE(img))
+#define IMG_THIS_PIXEL(img) IMG_PIXEL(img, gl_FragCoord.xy)
+#define IMG_THIS_NORM_PIXEL(img) IMG_NORM_PIXEL(img, isf_FragNormCoord)
+"#
+
+priv fn glsl_type(value: freemix.effects.IsfUniform) -> str {
+    match value {
+        .Image | .Audio { .. } => "sampler2D"
+        .Flag { .. } => "bool"
+        .Long { .. } => "int"
+        .Float { .. } => "float"
+        .Point { .. } => "vec2"
+        .Color { .. } => "vec4"
+    }
+}
+
+priv fn shader_body(text: str, plan: freemix.effects.IsfPlan, inputs: [freemix.effects.IsfUniform]) -> str {
+    let fragment = SHADER_PRELUDE
+    for i in 0..inputs.len() { fragment.push("uniform ${glsl_type(inputs[i])} ${plan.inputs[i].name};\n") }
+    for entry in plan.imports { fragment.push("uniform sampler2D ${entry.name};\n") }
+    for pass in plan.passes { if pass.target is .Some(name) { fragment.push("uniform sampler2D ${name};\n") } }
+    fragment.push("#line ${plan.body_line}\n")
+    fragment.push(text[plan.body_offset..text.len()])
+    fragment
+}
+
+priv struct Shader {
+    program: u32, vao: u32, c: Compiler
+    time: i32, delta: i32, date: i32, frame: i32, pass: i32, size: i32
+    plan: freemix.effects.IsfPlan
+    values: Vec<freemix.effects.FxValue>
+    defaults: Vec<freemix.effects.IsfUniform>
+    locations: Vec<i32> = []
+    images: u64
+    imported: Vec<u32> = []
+    audio: AudioInputs
+    targets: Vec<(Sheet, Sheet)> = []
+}
+
+priv fn shader_controls(gl: Gl, mut sh: Shader, mut s: Scratch)
+    needs { FxSys } fails { Stuck } {
+    let c = sh.c
+    let image = 0i32
+    for i in 0..sh.defaults.len() {
+        let loc = FxSys.gl_location(c.location, sh.program, s.text(sh.plan.inputs[i].name)?)
+        sh.locations.push(loc)
+        match sh.defaults[i] {
+            .Image => { FxSys.gl_int(c.integer, loc, image); image += 1 }
+            .Audio { fft, maximum } => {
+                let unit = sh.images + sh.plan.passes.len() - 1 + sh.imported.len() + sh.audio.rows.len()
+                if unit >= 16 { fail Stuck { what: "too many ISF image samplers" } }
+                FxSys.gl_int(c.integer, loc, unit.to_i32())
+                sh.audio.rows.push(AudioRow { unit, fft, maximum, texture: gl.fresh(gl.gen_textures)? })
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn set_uniforms(sh: Shader, inputs: [freemix.effects.IsfUniform], allow_pulses: bool) needs { FxSys } {
+    let c = sh.c
+    for i in 0..inputs.len() {
+        let loc = sh.locations[i]
+        match inputs[i] {
+            .Image | .Audio { .. } => ()
+            .Flag { value, pulse } => FxSys.gl_int(c.integer, loc, if value && (!pulse || allow_pulses) { 1 } else { 0 })
+            .Long { value } => FxSys.gl_int(c.integer, loc, value)
+            .Float { value } => FxSys.gl_float(c.uniform, loc, value)
+            .Point { x, y } => FxSys.gl_pair(c.pair, loc, x, y)
+            .Color { r, g, b, a } => FxSys.gl_four(c.four, loc, r, g, b, a)
+        }
+    }
+}
+
+priv fn blank_target(gl: Gl, pass: freemix.effects.IsfPass) -> Sheet needs { FxSys } fails { Stuck } {
+    let target = gl.sheet(Sheet {}, pass.width, pass.height, pass.floating)?
+    clear_target(gl)
+    target
+}
+
+priv fn clear_target(gl: Gl) needs { FxSys } {
+    FxSys.gl_colour(gl.colour, 0.0, 0.0, 0.0, 0.0)
+    FxSys.gl_one(gl.clear, 0x4000)
+}
+
+priv fn build_shader(gl: Gl, mut s: Scratch, text: str, values: [freemix.effects.FxValue], to: Sheet, role: Option<u64>, files: [Pinned]) -> Shader
+    needs { FxSys, std.sys.Fs } fails { Stuck } {
+    let plan = freemix.effects.parse_isf(text, to.width, to.height) catch { why => fail Stuck { what: "ISF line ${why.line}: ${why.detail}" } }
+    let inputs = plan.uniforms(values) catch { why => fail Stuck { what: "ISF line ${why.line}: ${why.detail}" } }
+    let images = 0u64
+    for input in inputs { if input == .Image { images += 1 } }
+    if role is .Some(expected) && expected != images { fail Stuck { what: "ISF image count does not match the selected role" } }
+    if images + plan.passes.len() > 17 { fail Stuck { what: "too many ISF image samplers" } }
+    let c = compiler(gl, mut s)?
+    let program = link_fragment(c, mut s, shader_body(text, plan, inputs))?
+    errdefer FxSys.gl_one(c.delete_program, program)
+    FxSys.gl_one(gl.program, program)
+    let sh = Shader { program, images, plan: move plan, defaults: move inputs, values: values.to_vec(), vao: gl.fresh(c.gen_arrays)?, c: c.clone(), audio: audio_inputs(c, program, mut s)?,
+        time: FxSys.gl_location(c.location, program, s.text("TIME")?),
+        delta: FxSys.gl_location(c.location, program, s.text("TIMEDELTA")?),
+        date: FxSys.gl_location(c.location, program, s.text("DATE")?),
+        frame: FxSys.gl_location(c.location, program, s.text("FRAMEINDEX")?),
+        pass: FxSys.gl_location(c.location, program, s.text("PASSINDEX")?),
+        size: FxSys.gl_location(c.location, program, s.text("RENDERSIZE")?) }
+    shader_images(gl, mut sh, mut s, files)?
+    shader_controls(gl, mut sh, mut s)?
+    for pass in sh.plan.passes {
+        if pass.target is .Some(name) {
+            let loc = FxSys.gl_location(c.location, program, s.text(name)?)
+            FxSys.gl_int(c.integer, loc, (images + sh.targets.len()).to_i32())
+            let target = blank_target(gl, pass)?
+            let other = if pass.persistent { blank_target(gl, pass)? } else { Sheet {} }
+            sh.targets.push((target, other))
+        } else { sh.targets.push((to, Sheet {})) }
+    }
+    if FxSys.gl_plain(gl.error) != 0 { fail Stuck { what: "OpenGL rejected ISF inputs or targets" } }
+    sh
+}
+
+@derive(Copy)
+priv struct ShaderTime { index: u64 = 0, seconds: f64, elapsed: f64 = 0.0 }
+
+priv fn shader_clock(sh: Shader, t: ShaderTime) needs { FxSys, std.sys.Clock } {
+    FxSys.gl_float(sh.c.uniform, sh.time, t.seconds.to_f32())
+    FxSys.gl_float(sh.c.uniform, sh.delta, t.elapsed.to_f32())
+    FxSys.gl_int(sh.c.integer, sh.frame, (t.index & 0x7fff_ffff).to_i32())
+    if sh.date >= 0 {
+        let now = std.sys.Clock.wall()
+        let utc = std.time.utc(now)
+        let seconds = (now.ns % 86_400_000_000_000).to_f64() / 1.0e9
+        FxSys.gl_four(sh.c.four, sh.date, utc.date.year.to_f32(), utc.date.month.to_f32(), utc.date.day.to_f32(), seconds.to_f32())
+    }
+}
+
+priv fn bind_image(gl: Gl, unit: u64, texture: u32) needs { FxSys } {
+    FxSys.gl_one(gl.active, 0x84c0 + unit.to_u32())
+    FxSys.gl_two(gl.bind_texture, TEXTURE, texture)
+}
+
+// Persistent samplers start with last frame's pixels (clear on the first).
+// Publish each target only after its draw, so a pass cannot sample its output.
+priv fn render_shader(gl: Gl, sh: Shader, sources: [Sheet], t: ShaderTime, mut sizes: Vec<(u64, u64)>, mut s: Scratch, controls: freemix.effects.FxControls)
+    needs { FxSys, std.sys.Clock } fails { Stuck } {
+    FxSys.gl_one(gl.program, sh.program)
+    FxSys.gl_one(gl.vertices, sh.vao)
+    FxSys.gl_one(gl.disable, 0x0bd0)
+    shader_clock(sh, t)
+    if controls.values.is_empty() {
+        set_uniforms(sh, sh.defaults, t.index == 0)
+        resize_passes(gl, sh, sh.defaults, mut sizes)?
+    } else {
+        let live = sh.plan.edited_uniforms(sh.values, controls.values) catch { why => fail Stuck { what: "ISF line ${why.line}: ${why.detail}" } }
+        set_uniforms(sh, live, true)
+        resize_passes(gl, sh, live, mut sizes)?
+    }
+    shader_sound(gl, sh, mut s, controls.audio)?
+    for i in 0..sources.len() { bind_image(gl, i, sources[i].texture) }
+    for i in 0..sh.imported.len() { bind_image(gl, sh.images + sh.targets.len() - 1 + i, sh.imported[i]) }
+    let even = t.index % 2 == 0
+    for i in 0..sh.targets.len() - 1 {
+        let (a, b) = sh.targets[i]
+        bind_image(gl, i + sh.images, if even || b.texture == 0 { b.texture } else { a.texture })
+    }
+    for i in 0..sh.targets.len() {
+        let (a, b) = sh.targets[i]
+        let to = if even || b.texture == 0 { a } else { b }
+        if !sizes.is_empty() { let (w, h) = sizes[i]; to.width = w; to.height = h }
+        FxSys.gl_two(gl.bind_frame, FRAME, to.frame)
+        FxSys.gl_view(gl.view, 0, 0, to.width.to_i32(), to.height.to_i32())
+        FxSys.gl_pair(sh.c.pair, sh.size, to.width.to_f32(), to.height.to_f32())
+        FxSys.gl_int(sh.c.integer, sh.pass, i.to_i32())
+        FxSys.gl_arrays(sh.c.draw, 4, 0, 3)
+        if i + 1 < sh.targets.len() { bind_image(gl, i + sh.images, to.texture) }
+    }
+    if FxSys.gl_plain(gl.error) != 0 { fail Stuck { what: "OpenGL rejected ISF drawing" } }
+}

@@ -23,11 +23,16 @@ pub fn catalog_id(surface: str, en: str, es: str = "") -> str {
 
 /// Whether the ID is one that the exporter gives this English text.
 pub fn catalog_id_fits(id: str, en: str) -> bool {
+    catalog_address(id, en).is_some()
+}
+
+priv fn catalog_address(id: str, en: str) -> Option<(str, bool)> {
     let parts = id.split(".")
-    if parts.len() < 2 || parts.len() > 3 { return false }
-    if !(CATALOG_SURFACES.any({ s => s == parts[0] })) { return false }
-    if parts.len() == 3 && parts[2].len() != 6 { return false }
-    "${parts[0]}.${parts[1]}" == catalog_id(parts[0], en)
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    if !(CATALOG_SURFACES.any({ s => s == parts[0] })) { return .None }
+    if parts.len() == 3 && parts[2].len() != 6 { return .None }
+    if "${parts[0]}.${parts[1]}" != catalog_id(parts[0], en) { return .None }
+    .Some((parts[0].clone(), parts.len() == 3))
 }
 
 /// A tag as this program writes it: `es-MX` for `es_MX.UTF-8`. "" when it is
@@ -79,33 +84,40 @@ pub fn CatalogProblem.message(p: CatalogProblem) -> str {
     if p.id.is_empty() { "${place}: ${p.detail}" } else { "${place}: ${p.id}: ${p.detail}" }
 }
 
-priv struct CatalogRule {
-    surface: str
-    id: str
-    source: Vec<CatalogPart>
-    text: Vec<CatalogPart>
-    /// The other texts of a counting message, one for each plural form. The
-    /// first slot of `source` is the count.
-    forms: Vec<Vec<CatalogPart>> = []
-}
-
-/// The words of a rule for these values.
-priv fn catalog_form(tag: str, text: Vec<CatalogPart>, forms: Vec<Vec<CatalogPart>>, values: [(str, str)]) -> Vec<CatalogPart> {
-    if forms.is_empty() || values.len == 0 { return text.clone() }
-    // A broken number such as 1.5 takes the form of the largest numbers.
-    let at = if catalog_count_of(values[catalog_count_at(values)].1) is .Some(n) { catalog_plural(tag, n) } else { forms.len() - 1 }
-    forms[if at < forms.len() { at } else { forms.len() - 1 }].clone()
+priv struct CatalogSurface {
+    name: str
+    /// Windows see the first entry for each English text.
+    whole: std.Map<str, str> = std.Map.new()
+    /// Only English texts with Spanish variants need a separate default.
+    defaults: std.Map<str, Option<str>> = std.Map.new()
+    patterns: CatalogPatterns = CatalogPatterns {}
 }
 
 pub struct Catalog {
     pub tag: str
     pub rtl: bool = false
     pub count: u64 = 0
-    /// ID to text, for messages without slots.
-    plain: std.Map<str, str> = std.Map.new()
-    /// Surface, English and text of the same messages, see `catalog_speech`.
-    spoken: Vec<(str, str, str)> = []
-    rules: Vec<CatalogRule> = []
+    surfaces: Vec<CatalogSurface> = []
+    variants: std.Map<str, str> = std.Map.new()
+}
+
+priv fn catalog_surface(mut c: Catalog, name: str) -> u64 {
+    for i in 0..c.surfaces.len() { if c.surfaces[i].name == name { return i } }
+    c.surfaces.push(CatalogSurface { name: name.clone() })
+    c.surfaces.len() - 1
+}
+
+priv fn catalog_literal(mut c: Catalog, i: u64, id: str, variant: bool, move en: str, move text: str) {
+    if variant {
+        if !c.surfaces[i].defaults.contains(en) {
+            let base = c.surfaces[i].whole.get_cloned(en)
+            let _ = c.surfaces[i].defaults.insert(en.clone(), base)
+        }
+        let _ = c.variants.insert(id.clone(), text.clone())
+    } else if c.surfaces[i].defaults.contains(en) {
+        let _ = c.surfaces[i].defaults.insert(en.clone(), .Some(text.clone()))
+    }
+    if !c.surfaces[i].whole.contains(en) { let _ = c.surfaces[i].whole.insert(en, text) }
 }
 
 /// What is wrong with a translation, or None. An empty text is allowed: it
@@ -144,7 +156,7 @@ pub fn catalog_from_po(name: str, tag: str, text: str) -> (Option<Catalog>, Vec<
     let out = Catalog { tag: tag.clone(), rtl: catalog_rtl(tag) }
     for e in file.entries {
         let problem = CatalogProblem { file: name.clone(), line: e.line, id: e.id.clone(), detail: "" }
-        if !catalog_id_fits(e.id, e.en) {
+        let .Some(address) = catalog_address(e.id, e.en) else {
             problem.detail = "unknown ID for this English text"
             bad.push(problem)
             continue
@@ -160,9 +172,9 @@ pub fn catalog_from_po(name: str, tag: str, text: str) -> (Option<Catalog>, Vec<
             out.count += 1
             let forms: Vec<Vec<CatalogPart>> = []
             for text in e.texts { forms.push(catalog_parts(text) ?? []) }
-            for source in [e.en.clone(), many.clone()] {
-                out.rules.push(CatalogRule { surface: e.id.split(".")[0].clone(), id: e.id.clone(), source: catalog_parts(source) ?? [], text: forms[0].clone(), forms: forms.clone() })
-            }
+            let i = catalog_surface(mut out, address.0)
+            out.surfaces[i].patterns.rules.push(catalog_rule(catalog_parts(e.en) ?? [], forms.clone(), true))
+            out.surfaces[i].patterns.rules.push(catalog_rule(catalog_parts(many) ?? [], move forms, true))
             continue
         }
         // A fuzzy text is a guess that a person has not confirmed.
@@ -175,36 +187,30 @@ pub fn catalog_from_po(name: str, tag: str, text: str) -> (Option<Catalog>, Vec<
         let source = catalog_parts(e.en) ?? []
         let parts = catalog_parts(e.texts[0]) ?? []
         out.count += 1
-        if catalog_slots(source.view_of()).is_empty() {
-            let words = catalog_fill(parts.view_of(), [], false)
-            out.spoken.push((e.id.split(".")[0].clone(), catalog_fill(source.view_of(), [], false), words.clone()))
-            let _ = out.plain.insert(e.id.clone(), words)
+        let i = catalog_surface(mut out, address.0)
+        if source.any({ p => p.slot }) {
+            let forms: Vec<Vec<CatalogPart>> = [parts]
+            out.surfaces[i].patterns.rules.push(catalog_rule(move source, move forms, false))
         } else {
-            out.rules.push(CatalogRule { surface: e.id.split(".")[0].clone(), id: e.id.clone(), source, text: parts })
+            catalog_literal(mut out, i, e.id, address.1, catalog_fill(source.view_of(), [], false), catalog_fill(parts.view_of(), [], false))
         }
     }
+    for page in mut out.surfaces { index_patterns(mut page.patterns) }
     (Option<Catalog>.Some(out), bad)
 }
 
 /// The text of a message, or None when this language does not have it. Both
 /// built-in texts are given with their values already in place.
 pub fn Catalog.find(c: Catalog, surface: str, en: str, es: str) -> Option<str> {
-    let plain = catalog_escape(en)
-    if c.plain.get_cloned(catalog_id(surface, plain, catalog_escape(es))) is .Some(text) { return .Some(text) }
-    if c.plain.get_cloned(catalog_id(surface, plain)) is .Some(text) { return .Some(text) }
-    let best: u64 = 0
-    let found: Option<str> = .None
-    for rule in c.rules {
-        if rule.surface != surface || catalog_weight(rule.source.view_of()) < best { continue }
-        let .Some(values) = catalog_match(rule.source.view_of(), en) else { continue }
-        let text = catalog_fill(catalog_form(c.tag, rule.text, rule.forms, values.view_of()).view_of(), values.view_of(), c.rtl)
-        let weight = catalog_weight(rule.source.view_of())
-        // Two patterns that fit equally well, and say different things: no guess.
-        if weight == best && found is .Some(first) && first != text { return .None }
-        best = weight
-        found = .Some(text)
+    for page in c.surfaces {
+        if page.name != surface { continue }
+        if page.defaults.get_cloned(en) is .Some(base) {
+            if !es.is_empty() && c.variants.get_cloned(catalog_id(surface, catalog_escape(en), catalog_escape(es))) is .Some(text) { return .Some(text) }
+            if base.is_some() { return base }
+        } else if page.whole.get_cloned(en) is .Some(text) { return .Some(text) }
+        return catalog_dynamic(page.patterns, en, c.tag, c.rtl)
     }
-    found
+    .None
 }
 
 // ---- The test language ---------------------------------------------------
@@ -256,8 +262,10 @@ priv fn catalog_choose(tags: [str], wanted: str) -> Option<str> {
 /// The text in `tag` from these files, or a built-in one.
 pub fn catalog_said(files: [Catalog], tag: str, surface: str, en: str, es: str) -> str {
     if en.is_empty() { return "" }
-    for name in [tag.clone(), catalog_language(tag)] {
-        for c in files { if c.tag == name && c.find(surface, en, es) is .Some(text) { return text } }
+    for c in files { if c.tag == tag && c.find(surface, en, es) is .Some(text) { return text } }
+    let language = catalog_language(tag)
+    if language != tag {
+        for c in files { if c.tag == language && c.find(surface, en, es) is .Some(text) { return text } }
     }
     catalog_built_in(tag, en, es)
 }

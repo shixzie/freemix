@@ -1,0 +1,143 @@
+namespace freemix.video
+
+// Metal has no f64. Keep the camera and the final floor on the host and
+// give the sampler signed Q8 coordinates, exactly as in Taps.set.
+@derive(Copy, Eq, Show)
+pub enum Projection {
+    /// X coordinates, then Y coordinates.
+    Fly
+    /// Two pairs of axes, first the outgoing, then the incoming frame.
+    CrossZoom { numerator: u32, denominator: u32 }
+    /// One pair per pixel.
+    FlyRotate
+    /// (X, face) per column followed by one Y per pixel. Bit 0 selects
+    /// the incoming frame and bit 1 extends its edge across the join.
+    Cube
+}
+
+/// Sizes in bytes of the common part and each independent line.
+pub fn Projection.layout(kind: Projection, width: u64, height: u64) -> (u64, u64) {
+    match kind {
+        .Fly => ((width + height) * 4, 0)
+        .CrossZoom { .. } => ((width + height) * 8, 0)
+        .FlyRotate => (0, width * 8)
+        .Cube => (width * 8, width * 4)
+    }
+}
+
+/// -2 pixels has all taps off screen. Reject a missing or extreme
+/// coordinate before conversion, including a ray parallel to a face.
+@inline
+priv fn project_q8(v: f64, limit: u64) -> u32 {
+    if !(v >= -1.0 && v < limit.to_f64()) { return (0i32 - 512).cast_unsigned() }
+    tap_floor(v * 256.0).to_i32().cast_unsigned()
+}
+
+/// Only derive what changes along an axis. The CPU uses these coordinates
+/// directly. Metal receives the same values serialized as little-endian words.
+@derive(Copy)
+struct ProjectionColumn {
+    u: u32
+    second: u32 = 0
+    depth: f64 = 0.0
+}
+
+@inline
+priv fn axis_q8(i: u64, count: u64, offset: f64, scale: f64) -> u32 {
+    project_q8(freemix.types.motion_axis(i, count, offset, scale), count)
+}
+
+/// One ray per column, even when a hundred workers share the same picture.
+priv fn projection_columns(kind: Projection, g: TransitionGeometry, width: u64) -> Vec<ProjectionColumn> {
+    if kind == .FlyRotate { return [] }
+    let columns = Vec.with_capacity<ProjectionColumn>(width)
+    if kind == .Cube {
+        let cube = freemix.types.CubeView.new(width, g.sin, g.cos, g.depth, g.camera)
+        for x in 0..width {
+            if cube.column(x) is .Some(c) {
+                let face: u32 = (if c.incoming { 1u32 } else { 0u32 }) | (if c.joined { 2u32 } else { 0u32 })
+                columns.push(ProjectionColumn { u: project_q8(c.u, width), second: face, depth: c.depth })
+            } else { columns.push(ProjectionColumn { u: (0i32 - 512).cast_unsigned() }) }
+        }
+    } else {
+        for x in 0..width {
+            let u = axis_q8(x, width, g.offset_x, g.scale)
+            let second = if kind is .CrossZoom { .. } { axis_q8(x, width, 0.0, g.second_scale) } else { 0u32 }
+            columns.push(ProjectionColumn { u, second })
+        }
+    }
+    move columns
+}
+
+@derive(Copy)
+struct ProjectionLine {
+    dy: f64
+    center: f64
+    v: u32
+    second: u32
+}
+
+@inline
+priv fn project_line(kind: Projection, g: TransitionGeometry, y: u64, height: u64) -> ProjectionLine {
+    ProjectionLine {
+        dy: y.to_f64() + 0.5 - height.to_f64() / 2.0,
+        center: (height - 1).to_f64() / 2.0,
+        v: if kind is .Fly | .CrossZoom { .. } { axis_q8(y, height, 0.0, g.scale) } else { 0u32 },
+        second: if kind is .CrossZoom { .. } { axis_q8(y, height, 0.0, g.second_scale) } else { 0u32 },
+    }
+}
+
+@inline
+priv fn rotate_point(g: TransitionGeometry, line: ProjectionLine, x: u64, width: u64, height: u64) -> (u32, u32) {
+    let dx = x.to_f64() + 0.5 - width.to_f64() / 2.0 - g.offset_x
+    let u = (g.cos * dx + g.sin * line.dy) / g.scale + (width - 1).to_f64() / 2.0
+    let v = (g.cos * line.dy - g.sin * dx) / g.scale + line.center
+    (project_q8(u, width), project_q8(v, height))
+}
+
+@inline
+priv fn cube_y(col: ProjectionColumn, line: ProjectionLine, height: u64) -> u32 {
+    project_q8(col.depth * line.dy + line.center, height)
+}
+
+priv fn projection_start(kind: Projection, g: TransitionGeometry, columns: [ProjectionColumn],
+    width: u64, height: u64, mut out: [u8]) {
+    if kind == .Cube {
+        for x in 0..width {
+            std.bytes.store_u32_le_slice(mut out, x * 8, columns[x].u)
+            std.bytes.store_u32_le_slice(mut out, x * 8 + 4, columns[x].second)
+        }
+    } else if kind == .Fly || kind is .CrossZoom { .. } {
+        let stride = (width + height) * 4
+        for x in 0..width {
+            std.bytes.store_u32_le_slice(mut out, x * 4, columns[x].u)
+            if kind is .CrossZoom { .. } { std.bytes.store_u32_le_slice(mut out, stride + x * 4, columns[x].second) }
+        }
+        for y in 0..height {
+            let line = project_line(kind, g, y, height)
+            std.bytes.store_u32_le_slice(mut out, (width + y) * 4, line.v)
+            if kind is .CrossZoom { .. } { std.bytes.store_u32_le_slice(mut out, stride + (width + y) * 4, line.second) }
+        }
+    }
+}
+
+priv fn projection_rows(kind: Projection, g: TransitionGeometry, columns: [ProjectionColumn],
+    width: u64, height: u64, row: u64, mut out: [u8]) {
+    let (_, stride) = kind.layout(width, height)
+    if stride == 0 || out.len() % stride != 0 || out.len() > (height - row) * stride { return }
+    for k in 0..out.len() / stride {
+        let line = project_line(kind, g, row + k, height)
+        if kind == .Cube {
+            for x in 0..width {
+                std.bytes.store_u32_le_slice(mut out, k * stride + x * 4, cube_y(columns[x], line, height))
+            }
+        } else {
+            for x in 0..width {
+                let (u, v) = rotate_point(g, line, x, width, height)
+                let at = k * stride + x * 8
+                std.bytes.store_u32_le_slice(mut out, at, u)
+                std.bytes.store_u32_le_slice(mut out, at + 4, v)
+            }
+        }
+    }
+}

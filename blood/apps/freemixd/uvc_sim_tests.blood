@@ -1,0 +1,129 @@
+namespace freemixd_main
+
+// A camera driver in memory. The public typed bytes must agree with
+// these independent ABI values. No device node or network is touched.
+@derive(Copy, Eq)
+priv enum UvcFault { None, Denied, Sibling, Bus, Label, Cached, BadId, Input, MissingLens, Stuck, Late, Unplug, Interrupted }
+
+priv struct UvcFixture {
+    now: u64 = 0
+    fault: UvcFault = .None
+    opened: u64 = 0
+    closed: u64 = 0
+    asked: u64 = 0
+    writes: Vec<(u32, i32)> = []
+    values: [i32; 5] = [0, 0, 150, 70, 0]
+}
+
+priv fn uvc_text(mut b: [u8], at: u64, text: str) {
+    for i in 0..text.len() { b[at + i] = text.byte(i) }
+}
+
+priv fn uvc_mock_control(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
+    let id = std.bytes.load_u32_le(b, 0)
+    let i: u64 = match id {
+        0x009a0908 => 0
+        0x009a0909 => 1
+        0x009a090d => 2
+        0x009a090a => 3
+        0x009a090c => 4
+        _ => return 22
+    }
+    if s.fault == .MissingLens && i >= 2 { return 22 }
+    if request == 0xc0445624 && b.len() == 68 {
+        let (low, high, step) = match i {
+            0 | 1 => (-360000i32, 360000i32, 3600i32)
+            2 => (100i32, 500i32, 1i32)
+            3 => (0i32, 300i32, 1i32)
+            _ => (0i32, 1i32, 1i32)
+        }
+        std.bytes.store_u32_le_slice(mut b, 4, if i == 4 { 2 } else { 1 })
+        std.bytes.store_u32_le_slice(mut b, 40, low.to_u32())
+        std.bytes.store_u32_le_slice(mut b, 44, high.to_u32())
+        std.bytes.store_u32_le_slice(mut b, 48, step.to_u32())
+        std.bytes.store_u32_le_slice(mut b, 56, if s.fault == .Cached { 0 } else { 128 })
+        if s.fault == .BadId { b[0] = 4 }
+        return 0
+    }
+    if b.len() != 8 { return 22 }
+    if request == 0xc008561b {
+        if s.fault == .Late && i == 0 { s.now += 250 }
+        std.bytes.store_u32_le_slice(mut b, 4, s.values[i].to_u32())
+        return 0
+    }
+    if request != 0xc008561c { return 22 }
+    let value = std.bytes.load_u32_le(b, 4).cast_signed()
+    s.writes.push((id, value))
+    if s.fault == .Interrupted { return 4 }
+    if s.fault != .Stuck { s.values[i] = value }
+    0
+}
+
+priv fn uvc_mock_reply(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
+    s.asked += 1
+    if s.fault == .Unplug { return 19 }
+    if request == 0x80685600 && b.len() == 104 {
+        uvc_text(mut b, 0, "uvcvideo")
+        uvc_text(mut b, 16, if s.fault == .Label { "Another camera" } else { "Test camera" })
+        uvc_text(mut b, 48, if s.fault == .Bus { "usb-17" } else { "usb-22" })
+        std.bytes.store_u32_le_slice(mut b, 84, 0x84000001)
+        std.bytes.store_u32_le_slice(mut b, 88, if s.fault == .Sibling { 0x04a00000 } else { 0x04000001 })
+        return 0
+    }
+    if request == 0x80045626 && b.len() == 4 {
+        if s.fault == .Input { b[0] = 1 }
+        return 0
+    }
+    uvc_mock_control(mut s, request, mut b)
+}
+
+priv service UvcLab {
+    fn fault(value: UvcFault)
+    fn at(ms: u64)
+    fn writes() -> Vec<(u32, i32)>
+    fn counts() -> (u64, u64, u64)
+}
+
+priv layer UvcMemory: freemix.devices.V4l2Door, UvcLab, std.sys.Clock {
+    let state: std.sync.Mutex<UvcFixture> = std.sync.Mutex.new(UvcFixture {})
+    fn fault(value: UvcFault) { state.with { mut s => s.fault = value } }
+    fn at(ms: u64) { state.with { mut s => s.now = ms } }
+    fn writes() -> Vec<(u32, i32)> { state.with { s => s.writes.clone() } }
+    fn counts() -> (u64, u64, u64) { state.with { s => (s.opened, s.closed, s.asked) } }
+    fn now() -> u64 { state.with { s => s.now * 1_000_000 } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+    fn open(path: str) -> i32 fails { std.os.Errno } {
+        if path != "/dev/video7" || (state.with { s => s.fault == .Denied }) { fail std.os.Errno { code: 13 } }
+        state.with { mut s => s.opened += 1 }
+        701
+    }
+    fn ask(fd: i32, request: u64, mut body: [u8]) fails { std.os.Errno } {
+        if fd != 701 { fail std.os.Errno { code: 9 } }
+        let copy = body.to_vec()
+        let (code, answer) = state.with { mut s =>
+            let b = copy.clone()
+            let code = uvc_mock_reply(mut s, request, mut b)
+            (code, b)
+        }
+        if code != 0 { fail std.os.Errno { code } }
+        for n in 0..body.len() { body[n] = answer[n] }
+    }
+    fn map(_fd: i32, _offset: u64, _bytes: u64) -> u64 fails { std.os.Errno } { fail std.os.Errno { code: 13 } }
+    fn unmap(_at: u64, _bytes: u64) {}
+    fn take(_at: u64, _bytes: u64) -> Vec<u8> { [] }
+    fn close(fd: i32) { if fd == 701 { state.with { mut s => s.closed += 1 } } }
+}
+
+priv fn uv_test_permit(input: u64) -> UvcPermit { UvcPermit { input, node: 7, bus: "usb-22", card: .Some("Test camera") } }
+
+priv fn uv_test_config(input: u64) -> freemix.ptz.PtzConfig {
+    freemix.ptz.PtzConfig { run: 5, grants: [freemix.ptz.PtzGrant { input, endpoint: .Uvc(7), presets: 0 }] }
+}
+
+priv fn uv_test_tick(mut run: UvcRun, device: UvcDevice, now: u64) -> bool
+    needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock, UvcLab } fails { freemix.ptz.UvcLoss } {
+    UvcLab.at(now)
+    uvc_tick(mut run, device, now)?
+}

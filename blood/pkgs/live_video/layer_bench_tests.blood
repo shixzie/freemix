@@ -176,3 +176,83 @@ test "layer bench: scenes of graded layers, when asked" {
         std.sys.Fs.write(path, std.bytes.of_str(text))?
     }
 }
+
+/// The production mix from tools/e2e/perf_scenes.py: ten layers over a
+/// background, with four chroma keys, one luma key, ten colour adjustments,
+/// three grades and two tilts. Camera bytes change between draws.
+priv fn lb_production() -> (freemix.engine.ShowState, freemix.model.Project) {
+    let (show, project) = lb_scene(11, false, 255)
+    show.scenes[0].layers[0].source = .Input { id: freemix.switcher.input(1) }
+    show.inputs[0].source = .Device { stable_key: "background" }
+    for n in 0..10u64 {
+        let l = box((320 * (n % 5)).to_i32(), (180 + 450 * (n / 5)).to_i32(), 640, 360)
+        l.id = freemix.types.LayerId { value: n + 2 }
+        l.z_order = (n + 1).to_i32()
+        if n % 3 == 0 { l.opacity = 230 }
+        if n % 5 == 0 || n % 5 == 2 {
+            l.source = .Input { id: freemix.switcher.input(3) }
+            l.key = .Some(lp_key(1, 1))
+        } else if n == 4 {
+            l.key = .Some(.Luma(freemix.model.LumaLayerKey { low: 30, high: 230, softness: 24, invert: false }))
+        }
+        if n % 2 == 1 { l.effects = [dbt_effect("brightness_contrast", [6, 12]), dbt_effect("saturation", [15])] }
+        if n == 3 || n == 8 { l.geometry.tilt_millidegrees = 4000 }
+        if n == 1 || n == 6 { l.crop = .Some(freemix.model.CropRect { x: 240, y: 135, width: 960, height: 540 }) }
+        if n == 1 || n == 3 || n == 7 {
+            let values = freemix.model.GradeValues { exposure_millistops: 150, contrast_milli: 1080, saturation_milli: 1100, temperature_kelvin: 5900 }
+            show.grading.layers.push(freemix.model.LayerGradeAssignment { source: .Inline { values },
+                target: freemix.model.SceneLayerRef { scene: freemix.types.SceneId { value: 1 }, layer: l.id } })
+        }
+        show.scenes[0].layers[n + 1] = move l
+    }
+    (move show, move project)
+}
+
+test "layer effects: the live 1080p six-effect stack takes one GPU trip and falls back as a whole" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.SystemStdio, std.tasks.PoolTasks, freemix.metal.MetalSys, Raster.Pooled,
+        freemix.metal.MetalCompositor.Live(freemix.metal.MetalConfig {}) } {
+        let clock = LayerClock {}
+        let picture = lb_picture(1920, 1080, 14)
+        let chain = effect_chain(1)
+        let steps = chain[1..7].to_vec()
+        let expected = with_effects(picture.clone(), steps)
+        let blur = chain[1..9].to_vec()
+        let blurred = with_effects(picture.clone(), blur)
+        while clock.more("CPU") { let _ = with_effects(picture.clone(), steps).data.len().black_box() }
+        provide { Raster.Accelerated } {
+            assert with_effects(picture.clone(), steps) == expected
+            assert freemix.metal.MetalCompositor.stats().effect_stacks == 1
+            assert with_effects(picture.clone(), blur) == blurred
+            assert freemix.metal.MetalCompositor.stats().effect_stacks == 1
+            while clock.more("Metal") { let _ = with_effects(picture.clone(), steps).data.len().black_box() }
+            assert freemix.metal.MetalCompositor.stats().effect_stacks == 44
+        }
+        std.sys.Stdio.eprintln("1080p six effects | best us | median us | worst us | allocations | MB allocated\n${clock.rows[0]}\n${clock.rows[1]}")
+    }
+}
+
+test "layer parts: ten moving foreground layers with keys and colour match on Metal at 1080p" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.SystemStdio, std.tasks.PoolTasks, freemix.metal.MetalSys,
+        freemix.metal.MetalCompositor.Live(freemix.metal.MetalConfig {}) } {
+        let (show, project) = lb_production()
+        let sources: Vec<freemix.render.SourceFrame> = []
+        for n in 1..4u64 { sources.push(freemix.render.SourceFrame.new(n, lb_picture(1920, 1080, n))) }
+        let bus = Bus.Scene(freemix.types.SceneId { value: 1 })
+        let cache = Cache.new()
+        let expected = render(mut cache, show, project, sources, bus, 1920, 1080)?
+        let actual = render_fast(mut cache, show, project, sources, bus, 1920, 1080)?
+        assert expected == actual
+        let clock = LayerClock {}
+        while clock.more("Metal, background and ten moving layers") {
+            show.current_frame += 1
+            for i in 0..3u64 { sources[i].frame.data[0] = show.current_frame.to_u8() }
+            let _ = render_fast(mut cache, show, project, sources, bus, 1920, 1080)?.data.len().black_box()
+        }
+        assert freemix.metal.MetalCompositor.stats().composites == 44
+        let last = render(mut cache, show, project, sources, bus, 1920, 1080)?
+        assert last != expected && last == render_fast(mut cache, show, project, sources, bus, 1920, 1080)?
+        std.sys.Stdio.eprintln("1080p | best us | median us | worst us | allocations | MB allocated\n${clock.rows[0]}")
+    }
+}

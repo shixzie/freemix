@@ -54,6 +54,8 @@ priv const GB_LUT_IMPORT: i64 = 2230
 /// The chosen LUT into the draft.
 priv const GB_LUT_USE: i64 = 2236
 priv const GB_LUT_REMOVE: i64 = 2237
+/// Display the power wheel as gamma, without changing the draft.
+priv const GB_GAMMA: i64 = 2238
 priv const GB_LUT_ROW: i64 = 2286
 /// The hue curves in place of the other curves.
 priv const GB_HUES: i64 = 2288
@@ -129,7 +131,7 @@ priv enum GbRequest {
 priv enum GbField {
     Exposure, Contrast, Saturation, Temperature, Tint, Name, Scene,
     /// Lift, power, gain and offset, each with master, red, green and blue.
-    Wheel(u8), WheelSaturation,
+    Wheel(u8), WheelSaturation, Gamma(u8),
     /// Master, red, green and blue.
     Curve(u8), LutMix, LutAsset, LutName,
     /// Hue by hue, saturation by hue and saturation by luma.
@@ -137,10 +139,11 @@ priv enum GbField {
 }
 
 /// The first `GB_PARAMS` have buttons beside them.
-priv const GB_FIELDS: [GbField; 34] = [.Exposure, .Contrast, .Saturation, .Temperature, .Tint, .Name, .Scene,
+priv const GB_FIELDS: [GbField; 38] = [.Exposure, .Contrast, .Saturation, .Temperature, .Tint, .Name, .Scene,
     .Wheel(0), .Wheel(1), .Wheel(2), .Wheel(3), .Wheel(4), .Wheel(5), .Wheel(6), .Wheel(7),
     .Wheel(8), .Wheel(9), .Wheel(10), .Wheel(11), .Wheel(12), .Wheel(13), .Wheel(14), .Wheel(15),
-    .WheelSaturation, .Curve(0), .Curve(1), .Curve(2), .Curve(3), .LutMix, .LutAsset, .LutName, .Hue(0), .Hue(1), .Hue(2)]
+    .WheelSaturation, .Curve(0), .Curve(1), .Curve(2), .Curve(3), .LutMix, .LutAsset, .LutName, .Hue(0), .Hue(1), .Hue(2),
+    .Gamma(0), .Gamma(1), .Gamma(2), .Gamma(3)]
 
 @derive(Copy, Eq, Show)
 priv struct GbFlight {
@@ -196,6 +199,7 @@ priv struct GbState {
     deep: bool = false
     /// Of the curves, the page shows those by hue.
     hues: bool = false
+    gamma: bool = false
     /// A CDL file that is asked for, read or saved.
     cdl: GbCdl = .Idle
     /// The chosen LUT.
@@ -379,7 +383,7 @@ priv fn gb_refusal(s: GbState, tag: i64) -> str {
         }
         GB_OVER | GB_RENAME | GB_REMOVE | GB_FOLLOW | GB_LOAD => gb_grade_refusal(s, tag),
         GB_DEEP => "",
-        GB_HUES => if s.deep { "" } else { "Show the wheels and curves first. / Muestra antes las ruedas y curvas." },
+        GB_HUES | GB_GAMMA => gb_display_refusal(s, tag),
         GB_CDL_OPEN | GB_CDL_SAVE => gb_cdl_refusal(s, tag),
         GB_DEEP_CLEAR | GB_LUT_NONE | GB_LUT_USE | GB_LUT_IMPORT | GB_LUT_REMOVE => gb_deep_refusal(s, tag),
         GB_SCENE => {
@@ -713,6 +717,7 @@ priv fn gb_press(mut s: GbState, tag: i64, now: u64) {
             if s.deep { s.look.open = false }
         }
         GB_HUES => { s.hues = !s.hues }
+        GB_GAMMA => { s.gamma = !s.gamma; s.typing = .None }
         GB_CDL_OPEN => { s.cdl = .AskOpen }
         GB_CDL_SAVE => { s.cdl = .AskSave }
         GP_OPEN => {

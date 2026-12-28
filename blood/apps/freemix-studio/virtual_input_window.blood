@@ -1,0 +1,180 @@
+namespace freemix_studio_main
+
+priv struct AliasPanel {
+    picture: Ref
+    effects: Ref
+    title: TextLine
+    fields: Vec<Ref>
+    invert: Ref
+    sheet: DesignerSheet
+    make: Ref
+    reset: Ref
+    save: Ref
+    note: TextLine
+    base: Option<AliasBase> = .None
+    // The last effect menu choices, to seed values only on a change of kind.
+    painted: Vec<str> = []
+}
+
+priv fn alias_panel(panel: InputPanel) -> bool { panel == .Picture || panel == .Effects }
+
+priv fn alias_field_entries() -> Vec<GuideEntry> {
+    let entries: Vec<GuideEntry> = []
+    for (name, nombre) in [("Crop", "Recorte"), ("Position", "Posición"), ("Mask", "Máscara")] {
+        for (field, campo) in [("X", "X"), ("Y", "Y"), ("width", "ancho"), ("height", "alto")] {
+            guide_field(mut entries, "input.alias.rectangle", .Edit, "${name} ${field}", "${nombre} ${campo}",
+                "Whole pixels. Clear all four fields to remove the rectangle.", "Píxeles enteros. Vacía los cuatro campos para quitar el rectángulo.")
+        }
+    }
+    guide_field(mut entries, "input.alias.opacity", .Edit, "Opacity", "Opacidad", "0 is transparent and 255 is opaque.", "0 es transparente y 255 es opaco.")
+    for (name, nombre) in [("Pan", "Giro"), ("Tilt", "Inclinación")] {
+        guide_field(mut entries, "input.alias.camera", .Edit, name, nombre, "From -32768 to 32767. Preview can move this camera.",
+            "De -32768 a 32767. Previo puede mover esta cámara.")
+    }
+    guide_field(mut entries, "input.alias.zoom", .Edit, "Zoom", "Zoom", "Optional, from 0 to 65535. Clear all camera fields to forget the shot.",
+        "Opcional, de 0 a 65535. Vacía todos los campos de cámara para borrar la posición.")
+    guide_field(mut entries, "input.alias.invert", .Edit, "Invert mask", "Invertir máscara", "Hide the inside of the rectangle.", "Oculta el interior del rectángulo.")
+    entries
+}
+
+priv fn build_alias_panel(root: Ref, picks: Ref, mut faces: Vec<Face>) -> AliasPanel needs { OutputKit, StudioWords } {
+    let picture = lower_page(root, 358.0)
+    let fields: Vec<Ref> = []
+    let entries = alias_field_entries()
+    let rows = ["Crop / Recorte", "Position / Posición", "Mask / Máscara"]
+    let columns = ["X", "Y", "Width / Ancho", "Height / Alto"]
+    for i in 0..columns.len() { face_at(picture, mut faces, 113.0 + i.to_f64() * 80.0, 383.0, 75.0, columns[i]) }
+    for i in 0..rows.len() {
+        let top = 404.0 + i.to_f64() * 28.0
+        face_at(picture, mut faces, 20.0, top + 2.0, 90.0, rows[i])
+        for j in 0..columns.len() {
+            let entry = entries[fields.len()]
+            fields.push(input_field(picture, entry.name.en, entry.what.en, 112.0 + j.to_f64() * 80.0, top, 74.0))
+        }
+    }
+    face_at(picture, mut faces, 448.0, 406.0, 133.0, "Opacity 0–255 / Opacidad 0–255")
+    fields.push(input_field(picture, entries[12].name.en, entries[12].what.en, 584.0, 404.0, 74.0))
+    let invert = check_box(picture, picks, "Invert mask", spot(446.0, 460.0, 205.0, 22.0))
+    faces.push(Face { view: invert, text: entries[16].name.clone(), button: true })
+    face_at(picture, mut faces, 20.0, 497.0, 91.0, "Camera / Cámara")
+    for i in 0..3 {
+        let entry = entries[13 + i]
+        let x = 112.0 + i.to_f64() * 182.0
+        face_at(picture, mut faces, x, 497.0, 98.0, "${entry.name.en} / ${entry.name.es}")
+        fields.push(input_field(picture, entry.name.en, entry.what.en, x + 100.0, 495.0, 80.0))
+    }
+    let effects = lower_page(root, 358.0)
+    let sheet = designer_sheet(effects, picks, .Effects, 369.0)
+    for i in 0..sheet.controls.len() {
+        if sheet.controls[i] is .Menu(menu) {
+            let next = Picker<str> { view: menu.view }
+            fill_picker(mut next, designer_effect_choices())
+            sheet.controls[i] = .Menu(move next)
+        }
+    }
+    let title = text_line(root, 20.0, 362.0, 410.0, true)
+    let make = push_button(root, picks, "Make virtual…", IN_VIRTUAL, spot(15.0, 531.0, 145.0, 28.0))
+    let note = text_line(root, 168.0, 536.0, 214.0)
+    let reset = push_button(root, picks, "Reset picture", IN_LOOK_CLEAR, spot(382.0, 531.0, 138.0, 28.0))
+    let save = push_button(root, picks, "Save both", IN_LOOK_SAVE, spot(520.0, 531.0, 144.0, 28.0))
+    for view in [picture, effects, title.view, make, note.view, reset, save] { OutputKit.hide(view, true) }
+    AliasPanel { picture, effects, title, fields, invert, sheet, make, note, reset, save }
+}
+
+priv fn alias_fields(fields: [Ref], start: u64, count: u64) -> Vec<str> needs { OutputKit } {
+    let values: Vec<str> = []
+    for i in 0..count { values.push(exact_text(fields[start + i])) }
+    values
+}
+
+priv fn read_alias(p: AliasPanel) -> AliasDraft needs { OutputKit } {
+    let effects = read_inspector(p.sheet)
+    if p.painted.len() == effects.len() { designer_effect_defaults(p.painted, mut effects) }
+    AliasDraft {
+        crop: alias_fields(p.fields, 0, 4), place: alias_fields(p.fields, 4, 4), mask: alias_fields(p.fields, 8, 4),
+        invert: OutputKit.state(p.invert) == 1, opacity: exact_text(p.fields[12]), camera: alias_fields(p.fields, 13, 3), effects,
+    }
+}
+
+priv fn put_alias(mut p: AliasPanel, draft: AliasDraft) needs { OutputKit } {
+    for i in 0..4 {
+        put_field(p.fields[i], draft.crop[i])
+        put_field(p.fields[4 + i], draft.place[i])
+        put_field(p.fields[8 + i], draft.mask[i])
+    }
+    OutputKit.set_state(p.invert, if draft.invert { 1 } else { 0 })
+    put_field(p.fields[12], draft.opacity)
+    for i in 0..3 { put_field(p.fields[13 + i], draft.camera[i]) }
+    put_inspector(p.sheet, draft.effects)
+    p.painted = draft.effects.clone()
+}
+
+priv fn alias_dirty(p: AliasPanel) -> Option<InputPanel> needs { OutputKit } {
+    let .Some(start) = p.base else { return .None }
+    let draft = read_alias(p)
+    if draft.effects != start.saved.effects { return .Some(.Effects) }
+    if draft != start.saved { return .Some(.Picture) }
+    .None
+}
+
+priv fn load_alias(mut p: AliasPanel, base: Option<AliasBase>) needs { OutputKit } {
+    p.base = base.clone()
+    if base is .Some(start) { put_alias(mut p, start.saved) }
+    else { put_alias(mut p, alias_values(freemix.protocol.WireInputLook {})) }
+}
+
+priv fn sync_alias(mut p: AliasPanel, view: freemix.studio_admin.OutputView, id: u64) needs { OutputKit } {
+    let latest = alias_base(view, id)
+    if p.base != latest && alias_synced(p.base, latest, read_alias(p)) { load_alias(mut p, latest) }
+}
+
+priv fn reset_alias(mut p: AliasPanel, panel: InputPanel) needs { OutputKit } {
+    let clean = alias_values(freemix.protocol.WireInputLook {})
+    let draft = read_alias(p)
+    if panel == .Effects {
+        draft.effects = clean.effects.clone()
+        put_alias(mut p, draft)
+    } else {
+        clean.effects = draft.effects.clone()
+        put_alias(mut p, clean)
+    }
+}
+
+priv fn alias_title(view: freemix.studio_admin.OutputView, id: u64, lang: freemix.ui.GuideLanguage) -> str {
+    if catalogue_row(view, id) is .Some(row) && row.shows is .Some(source) &&
+        catalogue_row(view, source.value) is .Some(origin) { return "${id}  ←  ${source.value}  ·  ${origin.name}" }
+    guide_label("Virtual input", lang)
+}
+
+priv fn paint_alias(mut p: AliasPanel, view: freemix.studio_admin.OutputView, id: u64, panel: InputPanel,
+    draft: AliasDraft, review: AliasReview, current: bool, confirming: bool, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords } {
+    let visible = alias_panel(panel)
+    OutputKit.hide(p.picture, panel != .Picture)
+    OutputKit.hide(p.effects, panel != .Effects)
+    for item in [p.title.view, p.make, p.note.view, p.save, p.reset] { OutputKit.hide(item, !visible) }
+    if !visible { return }
+    tool_line(mut p.title, alias_title(view, id, lang))
+    if draft.effects != p.painted {
+        put_inspector(p.sheet, draft.effects)
+        p.painted = draft.effects.clone()
+    }
+    let ready = current && review.editable
+    for item in p.fields { OutputKit.enable(item, ready) }
+    OutputKit.enable(p.invert, ready)
+    enable_inspector(mut p.sheet, draft.effects, ready, lang)
+    let changes = if review.changed {
+        "Picture + effects * / Imagen y efectos *"
+    } else { "Picture + effects / Imagen y efectos" }
+    tool_line(mut p.note, vs_say(changes, lang))
+    OutputKit.title(p.reset, words(guide_label(if panel == .Picture { "Reset picture" } else { "Clear effects" }, lang)))
+    OutputKit.title(p.save, words(guide_label(if confirming { "Confirm" } else { "Save both" }, lang)))
+    OutputKit.enable(p.reset, ready)
+    OutputKit.enable(p.save, current && review.save.is_ok())
+    OutputKit.enable(p.make, current && input_edit_refusal(view).is_none() && catalogue_row(view, id).is_some())
+}
+
+priv fn alias_hint(review: AliasReview, panel: InputPanel) -> str {
+    if (!review.editable || review.changed) && review.save is .Err(why) { return why.clone() }
+    if panel == .Effects { return EFFECT_HINT.clone() }
+    "Blank rows clear settings. Preview can move a camera to the saved position. / Vacía la fila para borrar. Previo puede mover la cámara a la posición guardada."
+}

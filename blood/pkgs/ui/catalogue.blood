@@ -1,10 +1,32 @@
 namespace freemix.ui
 
-priv fn ui_input(row: freemix.protocol.InputStatus, freeze: freemix.protocol.InputFreeze = .Live, delay: u32 = 0)
+priv fn ui_input(row: freemix.protocol.InputStatus, freeze: freemix.protocol.InputFreeze, delay: u32, source_revision: u64)
     -> UiInputEntry {
     UiInputEntry {
         input: input_from_wire(row.input), name: row.name.clone(), movie: row.movie, lifecycle: row.lifecycle.clone(),
-        frozen: freeze != .Live, freeze, delay,
+        frozen: freeze != .Live, freeze, delay, source_revision, look: row.look.clone(), shows: row.shows,
+    }
+}
+
+/// The public catalogue, for a desk or as the starting point of an event.
+pub fn UiInputEntry.status(row: UiInputEntry) -> freemix.protocol.InputStatus {
+    freemix.protocol.InputStatus {
+        input: wire_input(row.input), name: row.name.clone(), movie: row.movie, lifecycle: row.lifecycle.clone(),
+        look: row.look.clone(), shows: row.shows,
+    }
+}
+
+priv fn source_start(model: StudioModel, id: freemix.protocol.WireInputId, revision: u64) -> u64 {
+    for row in model.inputs { if wire_input(row.input) == id { return row.source_revision } }
+    revision
+}
+
+priv fn snapshot_inputs(model: StudioModel, snapshot: freemix.protocol.SnapshotMessage) -> Vec<UiInputEntry> {
+    let same = model.has_view && model.engine == .Some(snapshot.engine.clone()) && model.revision == snapshot.revision
+    snapshot.inputs.map { row =>
+        let since = if same { source_start(model, row.input, snapshot.revision) } else { snapshot.revision }
+        ui_input(row, freemix.protocol.input_freeze(snapshot.frozen_inputs.contains(row.input), snapshot.freeze_states,
+            row.input), snapshot_delay(snapshot, row.input), since)
     }
 }
 
@@ -52,15 +74,16 @@ priv fn input_closed(model: StudioModel, input: freemix.types.InputId) -> bool {
 }
 
 priv fn install_catalogue(mut model: StudioModel, change: freemix.protocol.InputChange) -> bool {
-    let rows = model.inputs.map { row => freemix.protocol.InputStatus {
-        input: wire_input(row.input), name: row.name.clone(), movie: row.movie, lifecycle: row.lifecycle.clone(),
-    } }
+    let rows = model.inputs.map { row => row.status() }
     if (try change.apply(mut rows, mut model.input_categories)).is_err() ||
         !model.playlist_status.references_exist(rows) { return false }
     let held = frozen_after(model, change)
     let inputs: Vec<UiInputEntry> = []
-    for row in rows { inputs.push(ui_input(row, freeze_after(model, change, row.input, held.contains(row.input)),
-        delay_after(model, change, row.input))) }
+    for row in rows {
+        let replaced = change is .Updated { row: item, replaced: true } && item.row.input == row.input
+        let since = if replaced { model.revision } else { source_start(model, row.input, model.revision) }
+        inputs.push(ui_input(row, freeze_after(model, change, row.input, held.contains(row.input)), delay_after(model, change, row.input), since))
+    }
     for row in inputs { model.top_input = std.num.max<u64>(model.top_input, row.input.value) }
     model.inputs = move inputs
     if !valid_bank_view(model, model.secondary_mix_states, model.stingers) ||
@@ -82,6 +105,25 @@ priv fn install_catalogue(mut model: StudioModel, change: freemix.protocol.Input
     true
 }
 
+priv fn blocked_input_target(model: StudioModel, operation: freemix.protocol.InputCommand,
+    target: freemix.protocol.WireInputId) -> Option<str> {
+    let id = input_from_wire(target)
+    if !operation.is_live() && model.edit_locks_inputs.contains(id) { return .Some(INPUT_LOCKED_REASON.clone()) }
+    let .Some(at) = model.inputs.find_index({ row => row.input == id }) else { return .Some("The input was removed.") }
+    let virtual = model.inputs[at].look.is_some()
+    if operation is .Look { .. } && !virtual { return .Some("Choose a virtual input to edit its picture.") }
+    if operation is .Replace { .. } && virtual { return .Some("Add a virtual input as a new input.") }
+    if operation is .Pause { .. } && input_closed(model, id) { return .Some("Reopen this input before changing its pause state.") }
+    if operation is .Freeze { frozen: true, .. } && input_closed(model, id) { return .Some("Reopen this input before freezing it.") }
+    if id == model.program && operation is .Replace { .. } | .Close { closed: true, .. } | .Remove { .. } {
+        return .Some("Take this input off Program first.")
+    }
+    if operation is .Remove { .. } && (id == model.preview || (model.playlist_status.entries.any { row => row.input == target })) {
+        return .Some("Clear this input from Preview and the playlist first.")
+    }
+    .None
+}
+
 /// Local checks are for the operator's benefit. Nested scenes, active
 /// transitions and resource admission remain the authority's responsibility.
 priv fn queue_input_edit(model: StudioModel, operation: freemix.protocol.InputCommand) -> UiStep {
@@ -95,6 +137,13 @@ priv fn queue_input_edit(model: StudioModel, operation: freemix.protocol.InputCo
     if operation is .Replace { source: .Scene { .. }, .. } {
         return studio_step_refused(model, ["A scene cannot replace an input. Add it as a new one."])
     }
+    if operation is .Replace { source: .Virtual { .. }, .. } {
+        return studio_step_refused(model, ["Add a virtual input as a new input."])
+    }
+    if operation is .Create { source: .Virtual { input: source, .. }, .. } &&
+        !(model.inputs.any { row => row.input.value == source.value }) {
+        return studio_step_refused(model, ["Choose an existing input as the source."])
+    }
     if (try operation.validate()).is_err() { return studio_step_refused(model, ["Check the input settings."]) }
     let targets: Vec<freemix.protocol.WireInputId> = match operation {
         .Duplicate { source, .. } => [source],
@@ -105,22 +154,7 @@ priv fn queue_input_edit(model: StudioModel, operation: freemix.protocol.InputCo
         _ => [],
     }
     for target in targets {
-        let id = input_from_wire(target)
-        if !live && model.edit_locks_inputs.contains(id) { return studio_step_refused(model, [INPUT_LOCKED_REASON]) }
-        if !(model.inputs.any { row => row.input == id }) { return studio_step_refused(model, ["The input was removed."]) }
-        if operation is .Pause { .. } && input_closed(model, id) {
-            return studio_step_refused(model, ["Reopen this input before changing its pause state."])
-        }
-        if operation is .Freeze { frozen: true, .. } && input_closed(model, id) {
-            return studio_step_refused(model, ["Reopen this input before freezing it."])
-        }
-        if id == model.program && operation is .Replace { .. } | .Close { closed: true, .. } | .Remove { .. } {
-            return studio_step_refused(model, ["Take this input off Program first."])
-        }
-        if operation is .Remove { .. } && (id == model.preview ||
-            (model.playlist_status.entries.any { row => row.input == target })) {
-            return studio_step_refused(model, ["Clear this input from Preview and the playlist first."])
-        }
+        if blocked_input_target(model, operation, target) is .Some(reason) { return studio_step_refused(model, [reason]) }
     }
     match operation {
         .Reorder { inputs } if inputs.len() != model.inputs.len() =>

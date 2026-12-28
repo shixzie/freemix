@@ -1,0 +1,120 @@
+namespace freemix.routing
+
+pub const CLIP_GRID_USAGE: str = "clock grid output COLOUR_INPUT | clear | bind LAYER COLUMN INPUT [trigger=toggle|hold|retrigger|once] [cycle=loop|pingpong] [speed=-4..4] [frames=N] [beats=N] | unbind LAYER COLUMN"
+pub const CLIP_MIX_USAGE: str = "clock grid mix LAYER a|b normal|multiply|screen|overlay|add|darken|lighten|difference|exclusion [opacity=0..255] [solo=on|off] [bypass=on|off] [brightness=N] [contrast=N] [saturation=N] [blur=0..16]"
+pub const CLIP_PLAY_USAGE: str = "clock grid pad LAYER COLUMN | column COLUMN | release PRESS | stop [LAYER] | crossfade 0..255 | jump LAYER PRESS FRAME | scrub LAYER PRESS FRAME"
+
+priv fn grid_layer(text: str) -> u64 fails { Usage } { bounded(text, "layer", 1, freemix.types.GRID_LAYERS)? }
+
+priv fn grid_column(text: str) -> u64 fails { Usage } { bounded(text, "column", 1, freemix.types.GRID_COLUMNS)? }
+
+priv fn grid_switch(text: str) -> bool fails { Usage } {
+    match text { "on" => true, "off" => false, _ => fail problem(CLIP_MIX_USAGE) }
+}
+
+priv fn grid_blend(text: str) -> freemix.types.ClipBlend fails { Usage } {
+    match text {
+        "normal" => .Normal, "multiply" => .Multiply, "screen" => .Screen, "overlay" => .Overlay,
+        "add" => .Add, "darken" => .Darken, "lighten" => .Lighten, "difference" => .Difference,
+        "exclusion" => .Exclusion, _ => fail problem(CLIP_MIX_USAGE),
+    }
+}
+
+priv fn grid_knob(text: str) -> i32 fails { Usage } {
+    let n = std.num.parse_i64(text) catch { _ => fail problem(CLIP_MIX_USAGE) }
+    if n < -100 || n > 100 { fail problem("brightness, contrast and saturation run from -100 to 100") }
+    n.to_i32()
+}
+
+priv fn grid_mix(words: [str]) -> freemix.types.ClipEdit fails { Usage } {
+    if words.len() < 3 || words.len() > 10 { fail problem(CLIP_MIX_USAGE) }
+    let layer = grid_layer(words[0])?
+    let group: freemix.types.ClipGroup = match words[1] { "a" => .A, "b" => .B, _ => fail problem(CLIP_MIX_USAGE) }
+    let mix = freemix.types.ClipMix { group, blend: grid_blend(words[2])? }
+    let seen: Vec<str> = []
+    for word in words[3..] {
+        let pair = std.text.split_once(word, "=") catch { _ => fail problem(CLIP_MIX_USAGE) }
+        if seen.contains(pair.before) { fail problem(CLIP_MIX_USAGE) }
+        seen.push(pair.before.clone())
+        match pair.before {
+            "opacity" => mix.opacity = bounded(pair.after, "opacity", 0, 255)?.to_u8(),
+            "solo" => mix.solo = grid_switch(pair.after)?,
+            "bypass" => mix.bypass = grid_switch(pair.after)?,
+            "brightness" => mix.brightness = grid_knob(pair.after)?,
+            "contrast" => mix.contrast = grid_knob(pair.after)?,
+            "saturation" => mix.saturation = grid_knob(pair.after)?,
+            "blur" => mix.blur = bounded(pair.after, "blur", 0, 16)?.to_i32(),
+            _ => fail problem(CLIP_MIX_USAGE),
+        }
+    }
+    .Mix { layer, settings: mix }
+}
+
+priv fn grid_trigger(text: str) -> freemix.types.ClipTrigger fails { Usage } {
+    match text {
+        "toggle" => .Toggle, "hold" => .Hold, "retrigger" => .Retrigger, "once" => .OneShot,
+        _ => fail problem(CLIP_GRID_USAGE),
+    }
+}
+
+priv fn grid_pad(words: [str]) -> freemix.types.ClipPad fails { Usage } {
+    if words.len() < 3 || words.len() > 8 { fail problem(CLIP_GRID_USAGE) }
+    let p = freemix.types.ClipPad { layer: grid_layer(words[0])?, column: grid_column(words[1])?, input: positive(words[2], "input ID")? }
+    let seen: Vec<str> = []
+    for word in words[3..] {
+        let pair = std.text.split_once(word, "=") catch { _ => fail problem(CLIP_GRID_USAGE) }
+        if seen.contains(pair.before) { fail problem(CLIP_GRID_USAGE) }
+        seen.push(pair.before.clone())
+        match pair.before {
+            "trigger" => p.trigger = grid_trigger(pair.after)?,
+            "cycle" => p.cycle = match pair.after { "loop" => .Loop, "pingpong" => .PingPong, _ => fail problem(CLIP_GRID_USAGE) },
+            "frames" => p.length = bounded(pair.after, "length", 0, 3600)?,
+            "beats" => p.beats = bounded(pair.after, "beats", 0, 64)?,
+            "speed" => p.speed_milli = thousandths(pair.after, "speed", -4, 4)?,
+            _ => fail problem(CLIP_GRID_USAGE),
+        }
+    }
+    if !p.is_valid() { fail problem("speed must be 0.25 to 4 or negative for reverse. With beats use 1 or -1.") }
+    p
+}
+
+pub fn parse_clip_grid(words: [str]) -> ClockDeskAction fails { Usage } {
+    let n = words.len()
+    if n == 0 { fail problem(CLIP_GRID_USAGE) }
+    match words[0] {
+        "output" if n == 2 => .Grid { edit: .Output { output: positive(words[1], "output input ID")? } },
+        "clear" if n == 1 => .Grid { edit: .Clear },
+        "bind" => .Grid { edit: .Bind { pad: grid_pad(words[1..])? } },
+        "unbind" if n == 3 => .Grid { edit: .Unbind { layer: grid_layer(words[1])?, column: grid_column(words[2])? } },
+        "mix" => .Grid { edit: grid_mix(words[1..])? },
+        "pad" if n == 3 => .PlayGrid { action: .Press { layer: .Some(grid_layer(words[1])?), column: grid_column(words[2])? } },
+        "column" if n == 2 => .PlayGrid { action: .Press { column: grid_column(words[1])? } },
+        "jump" | "scrub" if n == 4 => .PlayGrid { action: .Seek {
+            layer: grid_layer(words[1])?, press: positive(words[2], "press ID")?,
+            frame: bounded(words[3], "frame", 0, 3599)?, hold: words[0] == "scrub",
+        } },
+        "release" if n == 2 => .PlayGrid { action: .Release { press: positive(words[1], "press ID")? } },
+        "stop" if n == 1 => .PlayGrid { action: .Stop {} },
+        "stop" if n == 2 => .PlayGrid { action: .Stop { layer: .Some(grid_layer(words[1])?) } },
+        "crossfade" if n == 2 => .PlayGrid { action: .Crossfade { position: bounded(words[1], "crossfade", 0, 255)?.to_u8() } },
+        _ => fail problem(CLIP_PLAY_USAGE),
+    }
+}
+
+pub fn clip_grid_text(status: Option<freemix.types.ClipStatus>) -> str {
+    let .Some(s) = status else { return "" }
+    let out = "Clip grid on input ${s.grid.output}, crossfade ${s.position}/255\n"
+    for i in 0..s.grid.layers.len() {
+        let m = s.grid.layers[i]
+        out.push("  Layer ${i+1}  ${m.group}  ${m.blend}  opacity ${m.opacity}  solo ${m.solo}  bypass ${m.bypass}\n")
+        for p in s.grid.pads {
+            if p.layer == i + 1 { out.push("    ${p.column}  input ${p.input}  ${p.trigger}  ${p.cycle}  ${thousandths_text(p.speed_milli)}x  ${p.length} frames  ${p.beats} beats\n") }
+        }
+    }
+    for v in s.voices {
+        let label = if v.held { "Held" } else { "Playing" }
+        out.push("  ${label} ${v.layer}/${v.column}, press ${v.press}, frame ${v.frame}\n")
+    }
+    for issue in s.issues { out.push("  Input ${issue.input} is ${issue.reason}\n") }
+    move out
+}

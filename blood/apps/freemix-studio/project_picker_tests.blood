@@ -95,7 +95,7 @@ test "project picker: every control has its own tag" {
         assert !seen.contains(tag) && picker_tag_press(tag) == .Some(press)
         seen.push(tag)
     }
-    assert picker_tag_press(0).is_none() && picker_tag_press(PICK_FIRST + 16).is_none()
+    assert picker_tag_press(0).is_none() && picker_tag_press(PICK_FIRST + PICK_PRESSES.len().to_i64()).is_none()
 }
 
 test "project picker: the arguments are accepted and grant nothing by themselves" {
@@ -128,8 +128,25 @@ test "project picker: a new project takes its typed name or that of its file" {
     assert typed.state.form.name.is_empty() && picker_chosen_path(typed.state) == "/s/x.freemix"
 }
 
+test "project picker: the new canvas applies once and invalid rates never reach the file panel" {
+    let d = pick_drive()
+    d.state.form.video = "1080x1920@0/1"
+    assert pick_press(mut d, .New).is_empty()
+    assert d.order.is_none() && d.state.ask.is_none()
+    assert d.state.note is .Some(text) && text.en.contains("60000/1001") && text.es.contains("60000/1001")
+    d.state.form.video = "1080x1920@60/1"
+    let _ = pick_press(mut d, .New, [ProjectPanelAnswer.Cancelled].to_vec())
+    assert d.order.is_none() && d.state.form.video == "1080x1920@60/1"
+    let _ = pick_press(mut d, .New, [pick_panel("/s/Phone")].to_vec())
+    let video = freemix.types.VideoMode { dims: freemix.types.VideoDimensions { width: 1080, height: 1920 }, rate: freemix.types.FPS_60 }
+    assert pick_task_is(d, .New { destination: "/s/Phone.freemix", name: "Phone", video: .Some(video) })
+    pick_answer(mut d, .Ok(.Created { project: pick_project("/s/Phone.freemix", 0), copy: freemix.studio.LauncherCopy {} }))
+    assert d.state.form.video.is_empty()
+}
+
 test "project picker: a template asks for the source and then for the destination" {
     let d = pick_drive()
+    d.state.form.video = "1080x1920@60/1"
     let asked = pick_press(mut d, .FromTemplate, [pick_panel("/t/base.freemix"), pick_panel("/s/new")].to_vec())
     assert asked.len() == 2 && asked[0].kind == .OpenProject && asked[1].kind == .SaveProject
     assert pick_task_is(d, .NewFromTemplate { template: "/t/base.freemix", destination: "/s/new.freemix", name: .Some("new") })
@@ -158,6 +175,30 @@ test "project picker: copies and templates name the open project" {
     pick_answer(mut d, .Ok(.Created { project: pick_project("/t/b.freemix", 0), copy: freemix.studio.LauncherCopy { private_settings: 3 } }))
     // The operator stays with the show.
     assert picker_chosen_path(d.state) == "/s/b.freemix" && picker_notice_text(d.state).en.contains("left out")
+}
+
+test "project picker: appending waits for confirmation and carries the visible revision without carrying native consent" {
+    let d = pick_opened("/s/live.freemix", 0)
+    let _ = pick_press(mut d, .Native)
+    let same = pick_press(mut d, .Append, [pick_panel("/s/live.freemix")].to_vec())
+    assert same.len() == 1 && same[0].kind == .OpenProject
+    assert d.order.is_none() && d.state.append_from.is_none() && d.state.note.is_some()
+    let _ = pick_press(mut d, .Append, [pick_panel("/s/guest.freemix")].to_vec())
+    assert d.order.is_none() && picker_notice_text(d.state).en.contains("guest.freemix")
+    assert picker_refusal(d.state, .Launch).is_some() && picker_refusal(d.state, .Cancel).is_none()
+    let _ = pick_press(mut d, .Cancel)
+    assert d.order.is_none() && d.state.append_from.is_none() && d.state.native_media
+    let _ = pick_press(mut d, .Append, [pick_panel("/s/guest.freemix")].to_vec())
+    let _ = pick_press(mut d, .Append)
+    assert pick_task_is(d, .AppendInputs { project: "/s/live.freemix", source: "/s/guest.freemix", expected_revision: .Some(2) })
+    assert !d.state.native_media && !d.state.accept_missing && d.state.append_from.is_none()
+    let updated = pick_project("/s/live.freemix", 0)
+    updated.inputs = 8
+    updated.revision = 3
+    let counts = freemix.studio.LauncherAppend { inputs: 4, scenes: 1, reused: 2, renamed: 1, copy: freemix.studio.LauncherCopy { files: 3 } }
+    pick_answer(mut d, .Ok(.Appended { project: updated.clone(), counts }))
+    assert d.state.launcher.chosen == .Some(updated) && d.order.is_none()
+    assert picker_notice_text(d.state).en.contains("4 inputs") && picker_notice_text(d.state).es.contains("4 entradas")
 }
 
 test "project picker: missing media is reviewed by file and holds back the start" {

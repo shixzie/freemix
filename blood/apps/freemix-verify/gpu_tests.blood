@@ -12,6 +12,14 @@ test "GPU grants allow only the helper entries to link the worker and keep share
     assert granted("freemix-fx-host", "freemix.dynlib")
     assert !granted("freemix-fx-probe", "freemix.dynlib")
     assert !granted("freemix.effects", "freemix.dynlib")
+    assert granted("freemix.live_effects", "freemix.effects")
+    assert granted("freemix.live_effects", "freemix.picture_ring")
+    assert !granted("freemix.live_effects", "freemix.dynlib")
+    assert granted("freemixd", "freemix.live_effects")
+    assert granted("freemix-fx-probe", "freemix.live_effects")
+    for name in ["freemix.live_video", "freemix-fx-host", "freemix-cli", "freemix-studio"] {
+        assert !granted(name, "freemix.live_effects")
+    }
     for target in ["freemix.gpu_worker", "freemix.gpu_client", "freemix.dynlib", "freemix.picture_ring", "freemix.effects"] {
         for testing in [true, false] {
             let packages: Map<str, Vec<Edge>> = Map.new()

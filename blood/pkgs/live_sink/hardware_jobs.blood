@@ -1,0 +1,59 @@
+namespace freemix.live_sink
+
+/// This sink table's hardware FFmpeg children. The device may also serve
+/// other programs, and one job need not correspond to one device session.
+@derive(Copy, Eq, Show)
+pub struct HardwareJobs {
+    pub opened: u64 = 0
+    pub active: Option<u64> = .Some(0)
+    pub draining: u64 = 0
+}
+
+/// One cut of the sink table. Process IDs stay inside the statistics worker
+/// boundary. They identify the samples required for a software estimate.
+pub struct EncoderJobs {
+    pub hardware: HardwareJobs
+    pub processes: Vec<u64> = []
+}
+
+priv fn encoder_jobs(mut t: Table) -> EncoderJobs {
+    let jobs = EncoderJobs { hardware: hardware_jobs(mut t) }
+    // Any hardware job rules out an estimate from processor time.
+    if jobs.hardware.opened == 0 {
+        for s in t.sinks {
+            if !s.ended && !s.stopping && s.failure.is_none() { jobs.processes.push(s.pid) }
+        }
+    }
+    move jobs
+}
+
+/// Each mark belongs to the child, even when a destination restarts or
+/// overlaps two segments. Clear it on exit, before waiting for disk writes.
+@derive(Copy)
+priv enum HardwareMark { None, Starting, Reported(u64) }
+
+priv fn hardware_jobs(mut t: Table) -> HardwareJobs {
+    let jobs = HardwareJobs {}
+    for s in mut t.sinks {
+        if s.hardware is .None { continue }
+        jobs.opened += 1
+        if s.stopping || s.failure.is_some() {
+            jobs.draining += 1
+            continue
+        }
+        // With frames still in flight, silence from FFmpeg cannot establish
+        // a zero. A fully accounted queue needs no further progress report.
+        if !s.frame_reported && s.encoded != s.accepted {
+            s.hardware = .Starting
+            jobs.active = .None
+            continue
+        }
+        s.frame_reported = false
+        // A single unpaired counter makes the total activity unknown.
+        if s.hardware is .Reported(previous) && s.encoded >= previous {
+            if s.encoded > previous && jobs.active is .Some(n) { jobs.active = .Some(n + 1) }
+        } else { jobs.active = .None }
+        s.hardware = .Reported(s.encoded)
+    }
+    jobs
+}

@@ -114,20 +114,20 @@ priv fn encoder_capacity(before: Option<EncoderCounters>, now: EncoderCounters, 
     let out = EncoderCapacity { id: now.id, recorder: now.recorder, hardware: now.hardware, pace: .Measuring,
         speed_permille: .Unavailable(.FirstSample), encoded_centi_fps: .Unavailable(.FirstSample), queued: now.queued, queue_growth: 0, dropped: 0 }
     let .Some(old) = before else { return out }
-    if elapsed_ns == 0 || old.generation != now.generation || now.accepted < old.accepted || now.encoded < old.encoded || now.dropped < old.dropped { return out }
+    if elapsed_ns == 0 || old.generation != now.generation || old.hardware != now.hardware || old.pixels != now.pixels { return out }
+    if now.accepted < old.accepted || now.encoded < old.encoded || now.dropped < old.dropped { return out }
     let offered = now.accepted - old.accepted
     let encoded = now.encoded - old.encoded
     out.dropped = now.dropped - old.dropped
     out.queue_growth = if now.queued >= old.queued { std.num.min<u64>(now.queued - old.queued, 1_000_000).to_i64() }
         else { -std.num.min<u64>(old.queued - now.queued, 1_000_000).to_i64() }
-    out.encoded_centi_fps = match gauge_rate(.Value(old.encoded.saturating_mul(100)), .Value(now.encoded.saturating_mul(100)), elapsed_ns) {
-        .Value(n) => .Value(n), other => other,
-    }
-    if offered + out.dropped == 0 {
+    out.encoded_centi_fps = gauge_rate(.Value(0), .Value(encoded.saturating_mul(100)), elapsed_ns)
+    let due = offered.saturating_add(out.dropped)
+    if due == 0 {
         out.pace = .Idle
         return out
     }
-    let speed = std.f64.round(encoded.to_f64() * 1_000.0 / (offered + out.dropped).to_f64()).to_u64()
+    let speed = std.f64.round(encoded.to_f64() * 1_000.0 / due.to_f64()).to_u64()
     out.speed_permille = .Value(speed)
     // FFmpeg reports about twice a second, so a tenth is not yet a trend.
     out.pace = if out.dropped > 0 || (speed < 900 && out.queue_growth > 0) { .Behind }
@@ -135,16 +135,31 @@ priv fn encoder_capacity(before: Option<EncoderCounters>, now: EncoderCounters, 
     out
 }
 
+priv fn software_cost(mut extra: ExtraEncode, children: Gauge) {
+    let .Value(used) = children else { return }
+    let .Value(left) = extra.idle_permille else { return }
+    if used == 0 || extra.encoded_pixels_per_second == 0 { return }
+    let cost = std.f64.ceil(used.to_f64() * HD60_PIXELS.to_f64() / extra.encoded_pixels_per_second.to_f64())
+    if cost >= 1_000_000_000.0 { return }
+    extra.cost_permille = .Value(cost.to_u64())
+    let fits = cost * 1.25 <= left.to_f64()
+    extra.answer = if fits { .Yes } else { .Unknown }
+    extra.reason = if fits { .Fits } else { .Uncertain }
+}
+
 /// `children` is the processor time of all FFmpeg children and `idle` what the
-/// machine has left, both in thousandths of one core.
-pub fn CapacityMeter.measure(mut m: CapacityMeter, now_ns: u64, rows: [EncoderCounters], children: Gauge, idle: Gauge) -> CapacityReport {
+/// machine has left, both in thousandths of one core. Only a measured zero
+/// hardware job count allows a software-only estimate.
+pub fn CapacityMeter.measure(mut m: CapacityMeter, now_ns: u64, rows: [EncoderCounters], children: Gauge, idle: Gauge,
+    hardware_open: Option<u64> = .None) -> CapacityReport {
     let elapsed = if m.at_ns is .Some(at) { now_ns.saturating_sub(at) } else { 0 }
     let out: Vec<EncoderCapacity> = []
     let kept: Vec<EncoderCounters> = []
     let pixels: u64 = 0
     let behind = false
-    let hardware = false
-    let blind = false
+    // Some jobs, such as a finishing recording, have no active destination.
+    let hardware = (hardware_open ?? 0) > 0
+    let blind = hardware_open.is_none() || rows.len() > MAX_ENCODERS
     for row in rows {
         if out.len() >= MAX_ENCODERS { break }
         let before: Option<EncoderCounters> = .None
@@ -162,20 +177,12 @@ pub fn CapacityMeter.measure(mut m: CapacityMeter, now_ns: u64, rows: [EncoderCo
     m.last = kept
     m.at_ns = .Some(now_ns)
     let extra = ExtraEncode { answer: .Unknown, reason: .NotMeasured, cost_permille: .Unavailable(.FirstSample), idle_permille: idle, encoded_pixels_per_second: pixels }
-    if out.is_empty() { extra.reason = .NoEncoder }
-    else if behind {
+    if behind {
         extra.answer = .No
         extra.reason = .EncoderBehind
     } else if hardware { extra.reason = .HardwareEncoder }
-    else if !blind && pixels > 0 && children is .Value(used) && used > 0 && idle is .Value(left) {
-        let cost = std.f64.ceil(used.to_f64() * HD60_PIXELS.to_f64() / pixels.to_f64())
-        if cost < 1_000_000_000.0 {
-            extra.cost_permille = .Value(cost.to_u64())
-            let fits = cost * 1.25 <= left.to_f64()
-            extra.answer = if fits { .Yes } else { .Unknown }
-            extra.reason = if fits { .Fits } else { .Uncertain }
-        }
-    }
+    else if out.is_empty() && !blind { extra.reason = .NoEncoder }
+    else if !blind { software_cost(mut extra, children) }
     CapacityReport { encoders: out, extra }
 }
 

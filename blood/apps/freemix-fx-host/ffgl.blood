@@ -5,26 +5,32 @@ namespace freemix_fx_host
 
 priv const FAIL: u64 = 0xffff_ffff
 
-pub struct Plug { path: str, main: u64, instance: u64 = 0, kind: u32, id: str, name: str, version: str, parameters: u64 }
+pub struct Plug {
+    main: u64, instance: u64 = 0, kind: u32, id: str, name: str, version: str
+    count: u64, parameters: Vec<freemix.effects.FfglParameter> = [], fft: Vec<(u64, u64)> = []
+}
 
 pub fn Plug.ask(p: Plug, function: u32, value: u64) -> u64 needs { FxSys } { FxSys.ff_main(p.main, function, value, 0) }
 
 /// Loads the file and reads what it says about itself. Draws nothing.
-priv fn open_plug(path: str) -> Plug needs { FxSys, freemix.dynlib.Loader } fails { Stuck } {
+priv fn open_plug(path: str, role: Option<u64>) -> Plug needs { FxSys, freemix.dynlib.Loader } fails { Stuck } {
     let main = symbol(load(path)?, "plugMain")?
     let info = FxSys.ff_main(main, 0, 0, 0)
-    if info == 0 { fail Stuck { what: "it says nothing about itself" } }
+    if info == 0 || info == FAIL { fail Stuck { what: "it says nothing about itself" } }
     // PluginInfoStruct: two version numbers, the 4-byte ID, the 16-byte name, the type.
     let head: [u8; 32] = [0u8; 32]
     let _ = FxSys.fx_get(mut head, info, 32)
     let kind = std.bytes.load_u32_le(head, 28)
     let major = std.bytes.load_u32_le(head, 0)
-    if kind != 0 { fail Stuck { what: "only effects can draw this layer" } }
+    if kind > 2 { fail Stuck { what: "unknown FFGL type" } }
+    if role is .Some(inputs) && kind != (match inputs { 0 => 1u32, 1 => 0u32, _ => 2u32 }) { fail Stuck { what: "FFGL type does not match the selected role" } }
     if major != 2 { fail Stuck { what: "it is for FFGL ${major}, and only 2 is supported" } }
     // FF_INITIALISE_V2, once for each file.
     if FxSys.ff_main(main, 34, 0, 0) & FAIL == FAIL { fail Stuck { what: "it does not start" } }
-    Plug { path: path.clone(), main, kind, id: printed(head[8..12]), name: printed(head[12..28]), version: "2.${std.bytes.load_u32_le(head, 4)}",
-        parameters: std.num.min(FxSys.ff_main(main, 4, 0, 0) & FAIL, freemix.effects.MAX_VALUES) }
+    let parameters = FxSys.ff_main(main, 4, 0, 0) & FAIL
+    if parameters > freemix.effects.MAX_VALUES { fail Stuck { what: "invalid FFGL parameter count" } }
+    Plug { main, kind, id: printed(head[8..12]), name: printed(head[12..28]), version: "2.${std.bytes.load_u32_le(head, 4)}",
+        count: parameters }
 }
 
 /// A text of fixed length, without what could disturb a list of lines.
@@ -48,31 +54,114 @@ pub fn Plug.begin(mut p: Plug, width: u64, height: u64) needs { FxSys } fails { 
     host.push_u64_le(s.text("FreeMix")?)
     host.push_u64_le(s.text("1")?)
     let _ = FxSys.ff_main(p.main, 39, s.put(host)?, instance)
+    let _ = FxSys.ff_main(p.main, 40, 48_000, instance)
+    for i in 0..p.count { p.read_parameter(i, s)? }
+}
+
+priv fn Plug.read_parameter(mut p: Plug, i: u64, scratch: Scratch) needs { FxSys } fails { Stuck } {
+    let code = p.ask(15, i) & FAIL
+    if code == FAIL { fail Stuck { what: "invalid parameter type at index ${i}" } }
+    let label = p.ask(5, i)
+    let name = if label == 0 || label == FAIL { "Parameter ${i}" } else { printed(std.bytes.of_str(told(label, 16))) }
+    let param = freemix.effects.FfglParameter { name, type_code: code.to_u32() }
+    if param.numeric() {
+        let value = std.f32.from_bits((p.ask(6, i) & FAIL).to_u32())
+        if !value.is_finite() { value = std.f32.from_bits((FxSys.ff_main(p.main, 9, i, p.instance) & FAIL).to_u32()) }
+        if value.is_finite() { param.initial = .Some(value) }
+    }
+    if code == 12 && p.ask(32, i) & FAIL == 1 {
+        let count = FxSys.ff_main(p.main, 31, i, p.instance) & FAIL
+        if count == 0 || count > 8192 || p.fft.len() >= 4 { fail Stuck { what: "unsupported FFT buffer size" } }
+        p.fft.push((i, count))
+        param.fft_bins = .Some(count)
+    }
+    if code == 11 { param.choices = options_for(p, i, scratch)? }
+    if code == 13 { param.range = integer_range(p, i, scratch)? }
+    if !param.valid() { fail Stuck { what: "invalid FFGL parameter metadata at index ${i}" } }
+    p.parameters.push(move param)
+}
+
+pub fn Plug.info(p: Plug) -> freemix.effects.FxInfo {
+    let role = match p.kind { 0 => "effect", 1 => "source", _ => "mixer" }
+    freemix.effects.FxInfo { format: "FFGL", name: p.name.clone(), version: p.version.clone(), id: p.id.clone(),
+        role, parameters: p.parameters.clone() }
+}
+
+pub fn Plug.label(p: Plug) -> str {
+    "FFGL ${p.version} ${p.id} ${p.name} (${p.count} parameters)"
+}
+
+pub fn Plug.shutdown(p: Plug) needs { FxSys } {
+    let _ = FxSys.ff_main(p.main, 19, 0, p.instance)
+    let _ = p.ask(2, 0)
+}
+
+pub fn Plug.set(p: Plug, mut s: Scratch, edit: freemix.effects.FxValue) -> f32 needs { FxSys } fails { Stuck } {
+    let i = edit.index.to_u64()
+    if i >= p.count { fail Stuck { what: "unknown FFGL parameter ${i}" } }
+    let .Some(value) = p.parameters[i].at(edit.value) else { fail Stuck { what: "invalid numeric FFGL parameter ${i}" } }
+    p.send_value(mut s, freemix.effects.FxValue { index: edit.index, value })?
+    value
 }
 
 /// The number, 4 bytes of padding, and an FFMixed with the bits of a float.
-pub fn Plug.set(p: Plug, mut s: Scratch, value: freemix.effects.FxValue) needs { FxSys } fails { Stuck } {
-    if value.index.to_u64() >= p.parameters { return }
+priv fn Plug.send_value(p: Plug, mut s: Scratch, value: freemix.effects.FxValue) needs { FxSys } fails { Stuck } {
     let out: Vec<u8> = []
     out.push_u32_le(value.index)
     out.push_u32_le(0)
     out.push_u64_le(std.f32.to_bits(value.value).to_u64())
-    let _ = FxSys.ff_main(p.main, 8, s.put(out)?, p.instance)
+    if FxSys.ff_main(p.main, 8, s.put(out)?, p.instance) & FAIL != 0 { fail Stuck { what: "FFGL refused parameter ${value.index}" } }
 }
 
-pub fn Plug.draw(p: Plug, mut s: Scratch, gl: Gl, from: Sheet, to: Sheet, moment: freemix.effects.FxMoment) needs { FxSys } fails { Stuck } {
+priv fn fill_fft(p: Plug, mut s: Scratch, audio: Option<freemix.types.FxAudio>) needs { FxSys } fails { Stuck } {
+    if p.fft.is_empty() { return }
+    let .Some(sound) = audio else { fail Stuck { what: "FFGL requires an audio feed" } }
+    for (index, count) in p.fft {
+        for i in 0..count {
+            let value = freemix.effects.sound_column(sound, true, i, count)
+            s.used = 0
+            let element = s.words([index.to_u32(), i.to_u32(), std.f32.to_bits(value), 0])?
+            if FxSys.ff_main(p.main, 37, element, p.instance) & FAIL != 0 { fail Stuck { what: "FFGL refused the spectrum" } }
+        }
+    }
+}
+
+// Changes belong to one frame. Only restore parameters that have stopped
+// receiving edits, leaving the plug-in's unedited parameters alone.
+priv fn Plug.edit(p: Plug, mut s: Scratch, values: [freemix.effects.FxValue], mut restore: Vec<freemix.effects.FxValue>) needs { FxSys } fails { Stuck } {
+    for old in restore {
+        if !(values.any { edit => edit.index == old.index }) { s.used = 0; p.send_value(mut s, old)? }
+    }
+    restore.clear()
+    for edit in values {
+        let i = edit.index.to_u64()
+        if i >= p.count { fail Stuck { what: "unknown FFGL parameter ${i}" } }
+        let .Some(initial) = p.parameters[i].initial else { fail Stuck { what: "cannot restore FFGL parameter ${i}" } }
+        s.used = 0
+        let _ = p.set(mut s, edit)?
+        restore.push(freemix.effects.FxValue { index: edit.index, value: initial })
+    }
+}
+
+pub fn Plug.draw(p: Plug, mut s: Scratch, gl: Gl, sources: [Sheet], to: Sheet, controls: freemix.effects.FxControls,
+    mut restore: Vec<freemix.effects.FxValue>) needs { FxSys } fails { Stuck } {
+    fill_fft(p, mut s, controls.audio)?
+    p.edit(mut s, controls.values, mut restore)?
+    let moment = controls.moment
     let time: Vec<u8> = []
     time.push_u64_le(std.f64.to_bits(moment.seconds))
     let _ = FxSys.ff_main(p.main, 20, s.put(time)?, p.instance)
     let _ = FxSys.ff_main(p.main, 38, s.words([std.f32.to_bits(moment.bpm), std.f32.to_bits(moment.bar)])?, p.instance)
     // FFGLTextureStruct: used size, real size, name. A source takes none.
-    let picture = s.words([from.width.to_u32(), from.height.to_u32(), from.width.to_u32(), from.height.to_u32(), from.texture])?
     let list: Vec<u8> = []
-    list.push_u64_le(picture)
-    let pictures = s.put(list)?
+    for from in sources {
+        let (w, h) = (from.width.to_u32(), from.height.to_u32())
+        list.push_u64_le(s.words([w, h, w, h, from.texture])?)
+    }
+    let pictures = if list.is_empty() { 0u64 } else { s.put(list)? }
     // ProcessOpenGLStruct.
     let call: Vec<u8> = []
-    call.push_u32_le(if p.kind == 1 { 0 } else { 1 })
+    call.push_u32_le(sources.len().to_u32())
     call.push_u32_le(0)
     call.push_u64_le(pictures)
     call.push_u32_le(to.frame)

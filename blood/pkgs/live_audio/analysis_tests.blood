@@ -1,0 +1,74 @@
+namespace freemix.live_audio
+
+test "audio analysis taps: post-fader aliases, silence and changing the selection leave the mix alone" {
+    let show = alias_show()
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let reference = LiveAudio.new(freemix.model.Project {}, show)?
+    let strip = freemix.types.AnalysisSettings { tap: .Strip { input: 30 } }
+    assert a.select_signals([strip, freemix.types.AnalysisSettings { tap: .Master }])
+    assert !a.select_signals([freemix.types.AnalysisSettings { tap: .Strip { input: 777 } }])
+    assert !a.select_signals([strip, strip, strip, strip, strip])
+    for i in 0..6 {
+        if i == 1 { show.inputs[row_of(show, 30)].strip.gain_millidb = -6000 }
+        if i == 3 { show.inputs[row_of(show, 30)].strip.muted = true }
+        let samples = [constant(1, 0.25)]
+        let _ = a.render(show, samples)?
+        let _ = reference.render(show, samples)?
+        let .Some(signal) = a.signal(strip.tap) else { assert false; return }
+        assert signal.len() == a.master().len()
+        if i == 0 { assert near(signal[0], 0.25) }
+        if i == 2 { assert near(signal[0], 0.25 * freemix.audio.db_to_linear(-6000)) }
+        if i >= 4 { assert signal.all { s => s == 0.0 } }
+        assert a.master() == reference.master()
+    }
+    assert a.signal(.Strip { input: 1 }).is_none()
+    assert a.signal(.Aux { bus: 1 }).is_some() && a.signal(.Aux { bus: 8 }).is_none()
+    assert a.signal(.Master).is_some() && a.signal(.Program).is_some() && a.signal(.Monitor).is_some()
+    assert a.select_signals([]) && a.signal(strip.tap).is_none()
+}
+
+test "audio analysis taps: project sends and faders without extra racks or changed outputs" {
+    let show = prk_show()
+    let a = LiveAudio.new(prk_project(), show)?
+    let plain = LiveAudio.new(prk_project(), show)?
+    let root = freemix.types.AnalysisSettings { tap: .Bus { bus: 1 } }
+    let sum = freemix.types.AnalysisSettings { tap: .Bus { bus: 3 } }
+    assert a.select_signals([root, sum, freemix.types.AnalysisSettings { tap: sum.tap, follow: true }])
+    assert a.bus_signals.len() == 2 && a.signal(root.tap).is_none()
+    assert !a.select_signals([freemix.types.AnalysisSettings { tap: .Bus { bus: 4 } }])
+    for i in 0..4 {
+        if i == 1 { show.buses[1].gain_millidb = -6000 }
+        if i == 2 { show.buses[0].muted = true }
+        assert prk_run(mut a, show, 1)? == prk_run(mut plain, show, 1)?
+        assert a.stage.plan == 0 && a.master() == plain.master()
+        let .Some(signal) = a.signal(sum.tap) else { assert false; return }
+        let .Some(dest) = plain.output(oid(3)) else { assert false; return }
+        assert all_near(signal, dest)
+        if i == 0 { assert a.signal(root.tap) == .Some(a.master()) && near(signal[0], 1.5) }
+        if i == 3 { assert signal.all { s => s == 0.0 } }
+    }
+    assert a.select_signals([]) && a.bus_signals.is_empty() && a.signal(sum.tap).is_none()
+}
+
+test "audio analysis taps: project DSP without an output, shared with full mix and separate from mix-minus" {
+    let show = prk_edit(prk_show(), 2, .Polarity { inverted: true })
+    let p = prk_project()
+    let branch = freemix.types.AnalysisSettings { tap: .Bus { bus: 2 } }
+    let sum = freemix.types.AnalysisSettings { tap: .Bus { bus: 3 } }
+    for wired in [true, false] {
+        if !wired { p.outputs.clear(); p.logical_outputs.clear(); p.output_mix_minus.clear() }
+        let a = LiveAudio.new(p, show)?
+        assert a.select_signals([branch, sum])
+        let _ = a.render(show, [constant(1, 0.5), constant(2, 0.25)])?
+        assert a.signal(branch.tap) is .Some(signal) && near(signal[0], -0.75)
+        assert a.signal(sum.tap) is .Some(signal) && near(signal[0], 0.0)
+        if wired {
+            assert a.stage.racks.len() == 2 && near(left(a, 4)[3], -0.5)
+        } else {
+            assert a.stage.racks.len() == 1
+            assert a.select_signals([])
+            let _ = a.render(show, [constant(1, 0.5)])?
+            assert a.stage.racks.is_empty() && a.signal(branch.tap).is_none()
+        }
+    }
+}

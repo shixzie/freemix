@@ -125,6 +125,8 @@ pub struct IsoFile {
     /// Its encoder is gone.
     pub done: bool = false
     pub ticks: u64 = 0
+    /// The latest accepted picture's actual device label. Repeats and slates have none.
+    pub capture: Option<freemix.record.CaptureMark> = .None
     pub gaps: u64 = 0
     pub silent: u64 = 0
     pub sink: Option<SinkStatus> = .None
@@ -145,7 +147,6 @@ priv struct IsoRow {
     sound: Option<IsoSound>
     spec: SinkSpec
     muted: bool = false
-    frame_bytes: u64
     /// Every file of the lane, and the encoders of those that are not done.
     files: Vec<IsoFile> = []
     handles: Vec<(u64, SinkHandle)> = []
@@ -186,7 +187,7 @@ pub struct IsoGroup {
     room: u64 = 0
     cuts: Vec<IsoCut> = []
     stopping: bool = false
-    black: Vec<u8> = []
+    black: IsoBlack = IsoBlack {}
     stereo: Vec<f32> = []
 }
 
@@ -232,7 +233,7 @@ pub fn check_iso_lanes(lanes: [IsoLane], limits: IsoLimits) fails { IsoError } {
         let leaf = iso_leaf(spec)
         if leaves.contains(leaf) { iso_bad("two cameras share a filename")? }
         leaves.push(leaf)
-        let frame = spec.width * spec.height * 4
+        let frame = spec.frame_bytes()
         largest = std.num.max<u64>(largest, frame)
         total += frame * (spec.queue_frames + 2)
     }
@@ -270,7 +271,7 @@ priv fn iso_open(lane: IsoLane, seconds: u64, promised: u64) -> SinkHandle needs
 }
 
 priv fn iso_row(lane: IsoLane) -> IsoRow {
-    IsoRow { camera: lane.camera, sound: lane.sound, spec: lane.spec.clone(), frame_bytes: lane.spec.width * lane.spec.height * 4 }
+    IsoRow { camera: lane.camera, sound: lane.sound, spec: lane.spec.clone() }
 }
 
 /// A name of its own: takes append `-NNN` and the files of a changed disk `-partNNN`.
@@ -297,7 +298,7 @@ priv fn iso_current(r: IsoRow) -> Option<(u64, SinkHandle)> {
 }
 
 /// What the encoder's queue and its spare pictures may hold.
-priv fn iso_held(r: IsoRow) -> u64 { r.frame_bytes * (r.spec.queue_frames + 2) }
+priv fn iso_held(r: IsoRow) -> u64 { r.spec.frame_bytes() * (r.spec.queue_frames + 2) }
 
 /// Whether the group's raw video leaves room for one more encoder of `r`.
 priv fn iso_room(g: IsoGroup) -> u64 {
@@ -435,17 +436,20 @@ priv fn iso_poll(mut r: IsoRow, tick: u64, stopping: bool, mut cuts: Vec<IsoCut>
 }
 
 /// Gives the lane this tick, in its next file if the encoder of this one is too far behind.
-priv fn iso_push(mut r: IsoRow, rgba: [u8], stereo: [f32], tick: u64, room: u64, timecode: Option<u64>) -> IsoOffer needs { Sinks } {
+priv fn iso_push(mut r: IsoRow, rgba: [u8], stereo: [f32], tick: u64, room: u64, timecode: Option<u64>,
+    capture: Option<freemix.record.CaptureMark> = .None) -> IsoOffer needs { Sinks } {
     r.fed = true
     if r.end is .Some(_) { return .Ended }
     for _ in 0..2 {
         if iso_current(r) is .None && !iso_next(mut r, tick, room, timecode) { break }
         let .Some((i, handle)) = iso_current(r) else { break }
-        match (try Sinks.push(handle, rgba, stereo)) {
+        let sent = try Sinks.push(handle, rgba, stereo)
+        match sent {
             .Ok(.Queued | .Repeated) => {
                 // The first file is opened before the clock runs.
                 if r.files[i].ticks == 0 { r.files[i].first = tick }
                 r.files[i].ticks += 1
+                r.files[i].capture = if sent is .Ok(.Queued) { capture } else { .None }
                 return .Queued
             },
             // Seconds behind and still losing ground. What it has is finished beside the next file.
@@ -487,8 +491,21 @@ priv fn iso_map(mut out: Vec<f32>, block: [f32], channels: u64, frames: u64, sou
     true
 }
 
-priv fn iso_black(mut black: Vec<u8>, bytes: u64) {
-    if black.len() < bytes { black = Vec.filled(bytes, 0u8) }
+priv struct IsoBlack { data: Vec<u8> = [], deep: bool = false }
+
+/// A missing picture is full-range RGB zero or limited P010. In P010 black
+/// is Y=64, Cb=Cr=512 in the upper ten bits of each little-endian word.
+/// Equal total byte counts need not mean equal layouts between lanes.
+priv fn iso_black(mut black: IsoBlack, spec: SinkSpec) {
+    let bytes = spec.frame_bytes()
+    let deep = spec.deep.is_some()
+    if black.deep == deep && (black.data.len() == bytes || (!deep && black.data.len() > bytes)) { return }
+    black.deep = deep
+    black.data = Vec.zeroed_u8(bytes)
+    if !deep { return }
+    let pixels = spec.width * spec.height
+    for n in 0..pixels { black.data[n * 2 + 1] = 16 }
+    for n in pixels..bytes / 2 { black.data[n * 2 + 1] = 128 }
 }
 
 /// Opens tick `tick`, whose audio blocks all have `samples` frames at 48 kHz,
@@ -517,11 +534,12 @@ pub fn IsoGroup.begin(mut g: IsoGroup, tick: u64, samples: u64) needs { Sinks } 
     for r in mut g.rows { r.fed = false }
 }
 
-/// Offers a camera's clean picture (tightly packed RGBA8, or empty if lost)
+/// Offers a camera's clean picture (RGBA8, P010 for deep lanes, or empty if lost)
 /// and the interleaved block of `heard`, the feed its lane's sound comes from.
 /// A block from another feed, or of another length, is recorded as silence.
 pub fn IsoGroup.offer(
     mut g: IsoGroup, camera: IsoFeed, rgba: [u8], heard: Option<IsoFeed>, block: [f32], channels: u64,
+    capture: Option<freemix.record.CaptureMark> = .None,
 ) -> IsoOffer needs { Sinks } {
     let room = iso_room(g)
     for r in mut g.rows {
@@ -532,10 +550,11 @@ pub fn IsoGroup.offer(
         if !r.muted && r.sound is .Some(sound) && heard == .Some(sound.feed) {
             heard_it = iso_map(mut g.stereo, block, channels, g.samples, sound)
         } else { iso_silence(mut g.stereo, g.samples) }
-        let seen = rgba.len() == r.frame_bytes
-        let pushed = if seen { iso_push(mut r, rgba, g.stereo.view_of(), g.tick, room, g.timecode) } else {
-            iso_black(mut g.black, r.frame_bytes)
-            iso_push(mut r, g.black.view_of()[0..r.frame_bytes], g.stereo.view_of(), g.tick, room, g.timecode)
+        let bytes = r.spec.frame_bytes()
+        let seen = rgba.len() == bytes
+        let pushed = if seen { iso_push(mut r, rgba, g.stereo.view_of(), g.tick, room, g.timecode, capture) } else {
+            iso_black(mut g.black, r.spec)
+            iso_push(mut r, g.black.data.view_of()[0..bytes], g.stereo.view_of(), g.tick, room, g.timecode)
         }
         if pushed != .Queued { return pushed }
         iso_note(mut r, !seen, r.sound is .Some(_) && !heard_it)
@@ -559,9 +578,9 @@ pub fn IsoGroup.end_tick(mut g: IsoGroup) needs { Sinks } {
     for i in 0..g.rows.len() {
         if g.rows[i].end is .Some(_) || g.rows[i].fed { continue }
         let room = iso_room(g)
-        let bytes = g.rows[i].frame_bytes
-        iso_black(mut g.black, bytes)
-        if iso_push(mut g.rows[i], g.black.view_of()[0..bytes], g.stereo.view_of(), g.tick, room, g.timecode) == .Queued {
+        let bytes = g.rows[i].spec.frame_bytes()
+        iso_black(mut g.black, g.rows[i].spec)
+        if iso_push(mut g.rows[i], g.black.data.view_of()[0..bytes], g.stereo.view_of(), g.tick, room, g.timecode) == .Queued {
             iso_note(mut g.rows[i], true, g.rows[i].sound is .Some(_))
         }
     }
@@ -580,7 +599,7 @@ pub fn IsoGroup.revoke(mut g: IsoGroup, input: u64) needs { Sinks } {
 pub fn IsoGroup.poll(mut g: IsoGroup) needs { Sinks } {
     for r in mut g.rows { iso_poll(mut r, g.tick, g.stopping, mut g.cuts) }
     if g.finished() {
-        g.black = []
+        g.black = IsoBlack {}
         g.stereo = []
     }
 }

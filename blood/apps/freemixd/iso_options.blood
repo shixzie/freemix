@@ -23,12 +23,13 @@ priv struct IsoLaunch {
     sounds: Vec<(u64, u64, u64, u64)> = []
     fallback: Option<str> = .None
     kbps: Option<u64> = .None
+    depth: Option<u64> = .None
     wav: Option<bool> = .None
     /// H.264 unless asked otherwise. An encoder that is missing is refused, never replaced.
     codec: Option<freemix.live_sink.SinkCodec> = .None
 }
 
-priv const ISO_HELP: str = "  --record-iso ID=FILE.mp4       record this granted capture or network input by itself\n                                (repeat up to 8; starts with the daemon; needs --native-media and the\n                                input's --allow-capture or --allow-network-input)\n  --record-iso-audio ID=SOURCE:L,R\n                                take its sound from another granted input's channels (from 1),\n                                or `ID=off` for silence. Default: its own channels 1,2.\n  --record-iso-wav on|off        also write a WAV for each camera\n  --record-iso-bitrate-kbps N    video bitrate of each camera (default 6000)\n  --record-iso-codec h264|hevc   video codec of each camera (default h264)\n  --record-iso-fallback-dir DIR  existing directory on another volume\n"
+priv const ISO_HELP: str = "  --record-iso ID=FILE.mp4       record this granted capture or network input by itself\n                                (repeat up to 8; starts with the daemon; needs --native-media and the\n                                input's --allow-capture or --allow-network-input)\n  --record-iso-audio ID=SOURCE:L,R\n                                take its sound from another granted input's channels (from 1),\n                                or `ID=off` for silence. Default: its own channels 1,2.\n  --record-iso-wav on|off        also write a WAV for each camera\n  --record-iso-bitrate-kbps N    video bitrate of each camera (default 6000)\n  --record-iso-codec h264|hevc   video codec of each camera (default h264)\n  --record-iso-depth 8|10       bits per sample of all cameras. 10 needs --linear-video\n  --record-iso-fallback-dir DIR  existing directory on another volume\n"
 
 priv fn iso_refuse(message: str) fails { freemix.daemon_arguments.ArgError } {
     fail freemix.daemon_arguments.ArgError { message: message.clone() }
@@ -36,7 +37,7 @@ priv fn iso_refuse(message: str) fails { freemix.daemon_arguments.ArgError } {
 
 priv fn is_iso_option(name: str) -> bool {
     name == "--record-iso" || name == "--record-iso-audio" || name == "--record-iso-wav" || name == "--record-iso-codec" ||
-        name == "--record-iso-bitrate-kbps" || name == "--record-iso-fallback-dir"
+        name == "--record-iso-bitrate-kbps" || name == "--record-iso-fallback-dir" || name == "--record-iso-depth"
 }
 
 priv fn iso_number(text: str, most: u64, what: str) -> u64 fails { freemix.daemon_arguments.ArgError } {
@@ -59,6 +60,10 @@ priv fn iso_sound(camera: u64, text: str) -> (u64, u64, u64, u64) fails { freemi
 
 /// One `is_iso_option` with its value. The value is never repeated in an error.
 priv fn iso_option(mut launch: IsoLaunch, name: str, value: str) fails { freemix.daemon_arguments.ArgError } {
+    if name == "--record-iso-depth" {
+        input_depth_option(mut launch.depth, name, value)?
+        return
+    }
     if name == "--record-iso-wav" {
         if launch.wav is .Some(_) || (value != "on" && value != "off") { iso_refuse("${name} takes on or off, once")? }
         launch.wav = .Some(value == "on")
@@ -85,6 +90,10 @@ priv fn iso_option(mut launch: IsoLaunch, name: str, value: str) fails { freemix
         launch.fallback = .Some(value.clone())
         return
     }
+    iso_lane_option(mut launch, name, value)?
+}
+
+priv fn iso_lane_option(mut launch: IsoLaunch, name: str, value: str) fails { freemix.daemon_arguments.ArgError } {
     let at = std.text.find(value, "=") ?? 0
     if at == 0 || at + 1 == value.len() { iso_refuse("${name} needs INPUT=VALUE")? }
     let id = iso_number(value[0..at], std.u32.MAX.to_u64(), "the camera input")?
@@ -107,7 +116,7 @@ priv fn iso_option(mut launch: IsoLaunch, name: str, value: str) fails { freemix
 /// checks again that each permission fits the loaded project's input.
 priv fn check_iso_options(launch: IsoLaunch, native: bool) fails { freemix.daemon_arguments.ArgError } {
     if launch.grants.is_empty() {
-        if !launch.sounds.is_empty() || launch.fallback is .Some(_) || launch.kbps is .Some(_) || launch.wav is .Some(_) || launch.codec is .Some(_) {
+        if !launch.sounds.is_empty() || launch.fallback is .Some(_) || launch.kbps is .Some(_) || launch.wav is .Some(_) || launch.codec is .Some(_) || launch.depth.is_some() {
             iso_refuse("ISO recording options need --record-iso")?
         }
         return

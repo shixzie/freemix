@@ -1,0 +1,133 @@
+namespace freemix_studio_main
+
+priv const KFL_FILE: str = "/home/op/FreeMix/animation-presets.json"
+
+priv fn kfl_motion(leaving: bool) -> KfNamedMotion fails { freemix.animation.KeyDeskError } {
+    let s = kft_state()
+    keyframes_press(mut s, KeyframesForm {}, KF_TRACK)
+    KfNamedMotion { name: "Rótulo", motion: s.edit.motion(s.target, leaving)? }
+}
+
+test "keyframe library: paired names persist across windows and an old selection cannot erase another edit" {
+    provide { std.sys.MemFs } {
+        let file = Option.Some(KFL_FILE)
+        let keys = Option.Some("/home/op/FreeMix/keymap.json")
+        assert kf_store_path(keys, .None, false) == file && kf_store_path(keys, .None, true).is_none()
+        assert kf_store_path(keys, file, false).is_none() && kf_store_path(.None, .None, false).is_none()
+        assert kf_store_work(file, .Read)?.entries.is_empty() && !std.sys.Fs.exists(KFL_FILE)?
+        let entrance = kfl_motion(false)?
+        let exit = kfl_motion(true)?
+        assert kf_store_work(file, .Add(entrance.clone()))?.entries.len() == 1
+        let both = kf_store_work(file, .Add(exit.clone()))?
+        assert both.entries.len() == 2 && kf_store_work(file, .Read)? == both
+        assert (try kf_store_work(file, .Add(exit.clone()))) is .Err(.Conflict)
+        let entering = kf_preset_items(both, false, false)
+        let leaving = kf_preset_items(both, false, true)
+        assert entering.len() == 9 && entering[8].0 == .Saved(kf_motion_id(entrance))
+        assert leaving.len() == 9 && leaving[8].0 == .Saved(kf_motion_id(exit))
+        assert kf_preset_items(both, true, false).len() == 8
+        assert kf_store_work(file, .Remove(exit.clone()))?.entries.len() == 1
+        let s = kft_state()
+        s.edit.select([kft_mark(0), kft_mark(30)])
+        let changed = KfNamedMotion { name: exit.name.clone(), motion: s.edit.motion(1, true)? }
+        let current = kf_store_work(file, .Add(changed))?
+        assert (try kf_store_work(file, .Remove(exit))) is .Err(.Conflict)
+        assert kf_store_work(file, .Read)? == current && current.entries[0] == entrance
+        let text = std.sys.Fs.read_text(KFL_FILE)?
+        assert !text.contains("Camera") && !text.contains("Logo") && !text.contains("target")
+    }
+}
+
+test "keyframe library: damage, a locked file and invalid names never overwrite local data" {
+    provide { std.sys.MemFs } {
+        let file = Option.Some(KFL_FILE)
+        let m = kfl_motion(false)?
+        let _ = kf_store_work(file, .Add(m.clone()))?
+        let prior = std.sys.Fs.read_text(KFL_FILE)?
+        for name in ["", " A", "a/b", "a\nb", "a\\b", "01234567890123456789012345678901234567890123456789012345678901234"] {
+            assert !kf_motion_name(name)
+        }
+        assert (try kf_store_work(.Some("/home/show.freemix/presets.json"), .Add(m.clone()))) is .Err(.NoPath)
+        std.sys.Fs.make_dir_all("/home/show")?
+        std.sys.Fs.write_atomic("/home/show/project.json", "{}")?
+        assert (try kf_store_work(.Some("/home/show/new/library.json"), .Add(m.clone()))) is .Err(.NoPath)
+        assert !std.sys.Fs.exists("/home/show/new")?
+        let sibling = std.path.OsPath.from_str("${KFL_FILE}.lock")
+        let lock = std.sys.Fs.open_mode_os(sibling, .ReadWriteCreateNoFollow, 0o600)?
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        assert (try kf_store_work(file, .Remove(m.clone()))) is .Err(.Locked)
+        std.sys.Fs.close_quiet(move lock)
+        assert std.sys.Fs.read_text(KFL_FILE)? == prior
+        for text in ["", "{", "{\"format\":\"unrelated\",\"entries\":[]}"] {
+            std.sys.Fs.write_atomic(KFL_FILE, text)?
+            assert (try kf_store_work(file, .Add(m.clone()))) is .Err(.Invalid)
+            assert std.sys.Fs.read_text(KFL_FILE)? == text
+        }
+    }
+}
+
+test "keyframe library: queue pressure and a reconnect do not repeat a save or apply it to the show" {
+    provide { std.sys.MemFs } {
+        let port = mpt_keys()
+        let jobs = std.sync.Channel.new<KeyframesJob>(1)
+        defer std.sync.Channel.release(move jobs)
+        let frames = std.sync.Channel.new<KeyframesFrame>(KEYFRAMES_FRAME_ROOM)
+        defer std.sync.Channel.release(move frames)
+        let worker = new_keyframes_session("preset")
+        let file = Option.Some(KFL_FILE)
+        keyframes_press(mut port.state, KeyframesForm {}, KF_LIBRARY)
+        assert port.state.library.shown && port.state.library.pending is .Some(.Read)
+        kf_library_answer(mut port, .Ok(kf_empty_library()))
+        keyframes_press(mut port.state, KeyframesForm {}, KF_TRACK)
+        keyframes_press(mut port.state, KeyframesForm { name: "Rótulo", leaving: true }, KF_STORE)
+        assert kf_writing(port.state.library) && !port.state.edit.is_dirty()
+        assert jobs.try_send(.Show { visible: true }).is_ok()
+        kf_library_turn(mut port.state, true, jobs)
+        assert !port.state.library.sent && jobs.try_recv() is .Ok(.Show { .. })
+        kf_library_turn(mut port.state, true, jobs)
+        let .Ok(job) = jobs.try_recv() else { assert false; return }
+        keyframes_session_job(mut worker, job, 1)
+        assert worker.held.is_none() && worker.library_job is .Some(.Add(_))
+        for _ in 0..KEYFRAMES_FRAME_ROOM { assert frames.try_send(KeyframesFrame { epoch: 1 }).is_ok() }
+        keyframes_store_step(mut worker, file)
+        keyframes_publish(mut worker, frames)
+        assert worker.library_result.is_some() && worker.library_job.is_none()
+        kf_library_turn(mut port.state, false, jobs)
+        assert jobs.len() == 0
+        while frames.try_recv() is .Ok(_) { () }
+        worker.epoch = 2
+        keyframes_store_step(mut worker, file)
+        keyframes_publish(mut worker, frames)
+        assert worker.library_result.is_none()
+        while frames.try_recv() is .Ok(frame) { keyframes_port_take(mut port, frame) }
+        assert !kf_writing(port.state.library) && port.state.library.book.entries.len() == 1 && port.epoch == 2
+        assert port.tally.refused == 0 && kf_store_work(file, .Read)? == port.state.library.book
+    }
+}
+
+test "keyframe library: apply edits the draft only and deletion needs the selected name and direction" {
+    let port = mpt_keys()
+    let row = kfl_motion(true)?
+    port.state.library.book.entries.push(row.clone())
+    port.state.library.shown = true
+    port.state.target = 2
+    port.state.head = 12
+    let form = KeyframesForm { stored: .Some(kf_motion_id(row)), duration: "20" }
+    keyframes_press(mut port.state, form, KF_PRESET)
+    assert !port.state.edit.is_dirty()
+    form.leaving = true
+    keyframes_press(mut port.state, form, KF_PRESET)
+    assert port.state.edit.is_dirty() && !port.state.edit.is_saving() && port.state.edit.undo_depth() == 1
+    let key = freemix.animation.KeyMark { target: 2, channel: .X, time: 22 }
+    assert port.state.edit.doc.point(key) is .Some(point) && point.value == 400
+    keyframes_press(mut port.state, form, KF_UNDO)
+    assert !port.state.edit.is_dirty()
+    keyframes_press(mut port.state, form, KF_ERASE)
+    assert port.state.library.pending.is_none()
+    form.name = row.name.clone()
+    keyframes_press(mut port.state, form, KF_ERASE)
+    assert port.state.library.pending == .Some(.Remove(row))
+    kf_library_answer(mut port, .Err(.Conflict))
+    assert port.tally.refused == 1 && port.state.library.problem == .Some(.Conflict)
+    assert !keyframes_enabled(port.state, KF_STORE) && !keyframes_enabled(port.state, KF_ERASE)
+}

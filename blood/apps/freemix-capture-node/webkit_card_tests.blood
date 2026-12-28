@@ -1,0 +1,96 @@
+namespace freemix_capture_node
+
+// One private WKWebView in its own test process. No URL, remote asset,
+// microphone, system-wide input event or screen capture. The card starts
+// red, its own click handler turns it green, and host CSS turns it blue.
+priv const WK_CARD: str = "<!doctype html><style>body{margin:0}div{width:32px;height:24px;background:#f00}</style><div onclick=\"this.style.background='#0f0'\"></div>"
+
+priv fn card_matches(bytes: [u8], channel: u64) -> bool {
+    if bytes.len() != 128 * 64 * 4 { return false }
+    // BGRA. Interior samples avoid edge antialiasing, including at 150%.
+    let zoomed = channel == 0
+    for y in [12u64, 30u64, 52u64] {
+        for x in [16u64, 40u64, 90u64] {
+            let at = 4 * (y * 128 + x)
+            if x < (if zoomed { 48 } else { 32 }) && y < (if zoomed { 36 } else { 24 }) {
+                if bytes[at + 3] != 255 || bytes[at + channel] < 250 { return false }
+                for c in 0..3 { if c != channel && bytes[at + c] > 5 { return false } }
+            } else if bytes[at + 3] != 0 { return false }
+        }
+    }
+    true
+}
+
+priv fn card_setup(zoomed: bool) -> freemix.browser.WebkitSetup {
+    freemix.browser.WebkitSetup {
+        width: 128, height: 64, rate_num: 30, rate_den: 1, zoom: if zoomed { 150 } else { 100 },
+        transparent: true, audio: false, interactive: true, connections: true,
+        css: if zoomed { "div{background:#00f!important}" } else { "" },
+    }
+}
+
+priv fn webkit_card() -> str needs { freemix.browser.WebkitEngine, freemix.browser.WebkitHost, std.sys.Clock, std.sys.Random } {
+    // Start exactly as the helper does, then drive only the offline engine.
+    if (try freemix.browser.WebkitHelper.start()).is_err() { return "start" }
+    let until = std.sys.Clock.now() + 8_000_000_000
+    let page: u64 = 0
+    let ready = false
+    let pending = false
+    let channel: u64 = 2
+    while std.sys.Clock.now() < until {
+        freemix.browser.WebkitEngine.turn(15)
+        if freemix.browser.WebkitEngine.event() is .Some(event) {
+            match event {
+                .Prepared => {
+                    freemix.browser.WebkitEngine.configure(card_setup(false))
+                    page = freemix.browser.WebkitEngine.show(WK_CARD)
+                    if page == 0 { return "create page" }
+                }
+                .Action { ticket, url, opens, .. } => {
+                    let ok = !opens && url == "about:blank"
+                    freemix.browser.WebkitEngine.decide(ticket, ok)
+                    if !ok { return "unexpected navigation" }
+                }
+                .Response { ticket, shown, status, .. } => freemix.browser.WebkitEngine.decide(ticket, shown && status < 400),
+                .Finished { page: id } => ready = id == page && page != 0,
+                .Picture { pixels } => {
+                    pending = false
+                    let .Some(bytes) = pixels else { return "empty snapshot" }
+                    if card_matches(bytes, channel) {
+                        if channel == 0 { return "ok" }
+                        if channel == 2 {
+                            for down in [true, false] {
+                                freemix.browser.WebkitEngine.input(.Button { x: 16, y: 12, button: 0, down, clicks: 1 })
+                            }
+                        } else { freemix.browser.WebkitEngine.configure(card_setup(true)) }
+                        channel -= 1
+                    }
+                }
+                .Started { .. } | .Committed { .. } => (),
+                .Unfit => return "engine unavailable",
+                .Failed { .. } => return "load failed",
+                .Gone => return "page ended",
+                _ => return "unexpected event",
+            }
+        }
+        if ready && !pending {
+            pending = freemix.browser.WebkitEngine.snapshot(128, 64)
+            if !pending { return "snapshot refused" }
+        }
+    }
+    if !ready { return "load timeout" }
+    match channel { 2 => "red and alpha", 1 => "click", _ => "CSS and zoom" }
+}
+
+@target(os: "macos")
+test "webkit card: the native view supplies transparent pixels, click, CSS and zoom without a remote page" {
+    provide { std.Unsafe, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio } {
+        provide { std.os.Libc, WebkitSys } {
+            provide { WebkitRig([]) } {
+                let result = webkit_card()
+                std.sys.Stdio.eprintln("WebKit card ${result}")
+                assert result == "ok"
+            }
+        }
+    }
+}

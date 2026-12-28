@@ -87,6 +87,21 @@ priv layer OscNet: std.sys.Net needs { OscWire } {
     fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
 }
 
+test "lighting: bounded nonblocking intake and a failed send keep the resumed link black" {
+    let plan = lighting_plan(lighting_fixture(), rend_project()?, [], .None)?
+    provide { std.os.Libc, OscWire.Memory, OscNet } {
+        assert lighting_open(mut plan.ports)
+        let (at, polling, _, _, _) = OscWire.view()
+        assert at == .Some(plan.ports[0].bind) && polling
+        for _ in 0..40 { OscWire.deliver(plan.ports[0].peer, [1, 2, 3]) }
+        lighting_read(mut plan.ports[0], 25)
+        assert OscWire.view().4 == 36
+        assert !lighting_send(mut plan.ports, false) && plan.ports[0].lost
+        lighting_close(mut plan.ports)
+        assert OscWire.view().2 == 1 && OscWire.view().3 == 1
+    }
+}
+
 // ---- messages
 
 priv fn osc_words(words: [str]) -> Vec<freemix.automation.OscArg> {

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Five streams (as many as a project takes) and the recording of Program run in the real daemon, and then one
 # receiver stops reading. The daemon's own frame times before and after say what that costs the show thread.
-# On 2026-12-24 it cost 3.1 ms a frame in the middle: this fails until the encoders' pipes leave the show thread.
+# On 2026-12-24 it cost 3.1 ms a frame in the middle. Compare a moving queue with a confirmed stall.
 # No streaming service is contacted. Linux x86-64 or arm64, as root for apt; an optimised daemon on a quiet machine.
 #   STREAM_SECONDS=40  STREAM_SIZE=1280x720  STREAM_BLOCKED_MS=1
 . tools/e2e/lib.sh

@@ -32,7 +32,7 @@ priv fn draw(show: freemix.engine.ShowState, project: freemix.model.Project) -> 
     render(mut cache, show, project, [], .Scene(freemix.types.SceneId { value: 1 }), W, H)?
 }
 
-priv fn red(f: freemix.types.RawVideo, x: u64, y: u64) -> u8 { f.data[(y * W + x) * 4] }
+priv fn red(f: freemix.types.RawVideo, x: u64, y: u64) -> u8 { f.data[(y * f.format.dims.width + x) * 4] }
 
 priv fn invalid(show: freemix.engine.ShowState, project: freemix.model.Project) -> bool {
     try { let _ = draw(show, project)?; false } catch { VideoError.InvalidLayer(1) => true, _ => false }

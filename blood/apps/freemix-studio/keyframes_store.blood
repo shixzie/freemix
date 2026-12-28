@@ -1,0 +1,135 @@
+namespace freemix_studio_main
+
+// The presets belong to this console. The name is only a label in one
+// bounded file, never a path. Only the keyframe worker touches that file.
+priv const KF_STORE_BYTES: u64 = 1_048_576
+priv const KF_STORE_ROWS: u64 = 64
+
+@derive(Eq, Show, std.Json)
+priv struct KfNamedMotion { name: str, motion: freemix.animation.KeyMotion }
+
+@derive(Eq, Show, std.Json)
+priv struct KfLibrary { format: str, entries: Vec<KfNamedMotion> }
+
+priv fn kf_empty_library() -> KfLibrary { KfLibrary { format: "freemix-motion-1", entries: [] } }
+
+@derive(Eq, Show)
+priv enum KfStoreJob { Read, Add(KfNamedMotion), Remove(KfNamedMotion) }
+
+@derive(Copy, Eq, Show)
+priv enum KfStoreError { NoPath, Read, Invalid, Full, Conflict, Locked, Write }
+
+priv fn kf_store_problem(error: KfStoreError) -> str {
+    match error {
+        .NoPath => "No local preset folder. / No hay carpeta local para las animaciones."
+        .Read => "Cannot read presets or the file is too large. / No se puede leer el archivo o es demasiado grande."
+        .Invalid => "Invalid preset file. Nothing changed. / El archivo no es válido. No se cambió nada."
+        .Full => "The preset library is full. / La biblioteca de animaciones está llena."
+        .Conflict => "That name is taken or has changed. Reopen the library. / El nombre existe o ha cambiado. Vuelve a abrir la biblioteca."
+        .Locked => "The preset file is busy or locked. Try again. / El archivo está ocupado o bloqueado. Vuelve a intentarlo."
+        .Write => "Could not confirm the change. Reopen the library. / No se pudo confirmar el cambio. Vuelve a abrir la biblioteca."
+    }
+}
+
+priv fn kf_store_path(keys_path: Option<str>, preferences: Option<str>, offscreen: bool) -> Option<str> {
+    if offscreen || keys_path.is_none() { return .None }
+    let file = studio_local_file(keys_path, [], std.os.macos(), "animation-presets.json")
+    if file == preferences { return .None }
+    file
+}
+
+priv fn kf_motion_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || name != name.trim() { return false }
+    for c in name.chars() {
+        if c < 32 || (c >= 127 && c < 160) || c == '/' || c == '\\' { return false }
+        if (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { return false }
+    }
+    true
+}
+
+// A matched entrance and exit can use the same name. Titles are separate.
+priv fn kf_find_motion(book: KfLibrary, name: str, title: bool, leaving: bool) -> Option<u64> {
+    for i in 0..book.entries.len() {
+        let e = book.entries[i]
+        if e.name == name && e.motion.title == title && e.motion.leaving == leaving { return .Some(i) }
+    }
+    .None
+}
+
+priv fn kf_validate_library(book: KfLibrary) fails { KfStoreError } {
+    if book.format != "freemix-motion-1" { fail KfStoreError.Invalid }
+    if book.entries.len() > KF_STORE_ROWS { fail KfStoreError.Full }
+    for i in 0..book.entries.len() {
+        let e = book.entries[i]
+        if !kf_motion_name(e.name) || (try e.motion.check()).is_err() { fail KfStoreError.Invalid }
+        if kf_find_motion(book, e.name, e.motion.title, e.motion.leaving) != .Some(i) { fail KfStoreError.Invalid }
+    }
+}
+
+priv fn kf_read_library(file: str) -> KfLibrary needs { std.sys.Fs } fails { KfStoreError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, KF_STORE_BYTES) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return kf_empty_library(),
+        _ => fail KfStoreError.Read,
+    }
+    let text = bytes.to_str() catch { _ => fail KfStoreError.Invalid }
+    let book = std.json.decode<KfLibrary>(text) catch { _ => fail KfStoreError.Invalid }
+    kf_validate_library(book)?
+    book
+}
+
+priv fn kf_change_library(mut book: KfLibrary, job: KfStoreJob) fails { KfStoreError } {
+    match job {
+        .Read => {}
+        .Add(e) => {
+            if kf_find_motion(book, e.name, e.motion.title, e.motion.leaving).is_some() { fail KfStoreError.Conflict }
+            book.entries.push(e.clone())
+        }
+        .Remove(e) => {
+            let .Some(i) = kf_find_motion(book, e.name, e.motion.title, e.motion.leaving) else { fail KfStoreError.Conflict }
+            if book.entries[i] != e { fail KfStoreError.Conflict }
+            let _ = book.entries.try_remove(i)
+        }
+    }
+    kf_validate_library(book)?
+}
+
+// A preference directory may be a link. Check the real directory before
+// creating anything in it and resolve again after creating a missing one.
+priv fn kf_library_file(path: str, reading: bool) -> Option<str> needs { std.sys.Fs } fails { KfStoreError } {
+    if !freemix.persistence.is_operator_file(path) { fail KfStoreError.NoPath }
+    let (parent, leaf) = settings_split(path)
+    let exists = std.sys.Fs.exists(parent) catch { _ => fail KfStoreError.Read }
+    if !exists {
+        if reading { return .None }
+        let found = "/"
+        for above in settings_folders_up(parent) {
+            let present = std.sys.Fs.exists(above) catch { _ => fail KfStoreError.Read }
+            if !present { break }
+            found = above.clone()
+        }
+        let _ = freemix.persistence.operator_file_path(std.path.join(found, leaf)) catch { _ => fail KfStoreError.NoPath }
+        std.sys.Fs.make_dir_all(parent) catch { _ => fail KfStoreError.Write }
+    }
+    let actual = freemix.persistence.operator_file_path(path) catch { _ => fail KfStoreError.NoPath }
+    .Some(move actual)
+}
+
+priv fn kf_store_work(path: Option<str>, job: KfStoreJob) -> KfLibrary needs { std.sys.Fs } fails { KfStoreError } {
+    let .Some(chosen) = path else { fail KfStoreError.NoPath }
+    let .Some(file) = kf_library_file(chosen, job is .Read)? else { return kf_empty_library() }
+    if job is .Read { return kf_read_library(file)? }
+    let name = "${file}.lock"
+    let sibling = std.path.OsPath.from_str(name)
+    let lock = std.sys.Fs.open_mode_os(sibling, .ReadWriteCreateNoFollow, 0o600) catch { _ => fail KfStoreError.Locked }
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { _ => fail KfStoreError.Locked }
+    // Read under the lock so another window's additions survive, and never
+    // replace a file that is damaged or too large to read back.
+    let book = kf_read_library(file)?
+    kf_change_library(mut book, job)?
+    let text = std.json.encode(book)
+    if text.len() > KF_STORE_BYTES { fail KfStoreError.Full }
+    if !freemix.persistence.still_operator_place(chosen, file, name, lock) { fail KfStoreError.Conflict }
+    freemix.persistence.replace_private(file, std.bytes.of_str(text).view_of()) catch { _ => fail KfStoreError.Write }
+    book
+}

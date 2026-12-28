@@ -6,13 +6,13 @@ namespace freemix_studio_main
 
 @derive(Copy, Eq, Show)
 priv enum CaKind {
-    Take, Cut, Fade, TitleOn, TitleOff, TitleText, TitleSet, TitleAdd, Media, Stream, Overlay, Mute, Gain, Wait, Delay, Cue
+    Take, Cut, Fade, TitleOn, TitleOff, TitleText, TitleSet, TitleAdd, Media, Stream, Overlay, Mute, Gain, Visual, Wait, Delay, Cue
     /// A script or page step from the project. It stays as it is.
     Kept
 }
 
 /// The kinds that can be added, in menu order.
-priv const CA_KINDS: [CaKind; 16] = [.Take, .Cut, .Fade, .Overlay, .Media, .Wait, .Delay, .TitleOn, .TitleOff, .TitleText, .TitleSet, .TitleAdd, .Mute, .Gain, .Stream, .Cue]
+priv const CA_KINDS: [CaKind; 17] = [.Take, .Cut, .Fade, .Overlay, .Media, .Wait, .Delay, .TitleOn, .TitleOff, .TitleText, .TitleSet, .TitleAdd, .Mute, .Gain, .Visual, .Stream, .Cue]
 
 @derive(Copy, Eq, Show)
 priv enum CaPlay { Play, Pause, Stop, Restart, Next, Previous, Seek }
@@ -71,17 +71,17 @@ priv fn ca_count(text: str) -> Option<u64> {
 
 // ---- Fields --------------------------------------------------------------
 
-priv fn ca_targeted(kind: CaKind) -> bool { !(kind is .Cut | .Stream | .Wait | .Delay | .Cue | .Kept) }
+priv fn ca_targeted(kind: CaKind) -> bool { !(kind is .Cut | .Stream | .Wait | .Delay | .Cue | .Visual | .Kept) }
 
 priv fn ca_firsted(step: CaStep) -> bool {
     match step.kind {
-        .Fade | .TitleText | .TitleSet | .TitleAdd | .Stream | .Overlay | .Gain | .Wait | .Delay | .Cue => true,
+        .Fade | .TitleText | .TitleSet | .TitleAdd | .Stream | .Overlay | .Gain | .Visual | .Wait | .Delay | .Cue => true,
         .Media => step.play == .Seek,
         _ => false,
     }
 }
 
-priv fn ca_seconded(kind: CaKind) -> bool { kind is .TitleText | .TitleSet | .TitleAdd | .Cue }
+priv fn ca_seconded(kind: CaKind) -> bool { kind is .TitleText | .TitleSet | .TitleAdd | .Cue | .Visual }
 
 priv fn ca_switched(kind: CaKind) -> bool { kind is .Stream | .Mute }
 
@@ -94,6 +94,7 @@ priv fn ca_turned(step: CaStep, kind: CaKind) -> CaStep {
         .Delay => next.first = "1",
         .Overlay => next.first = "1",
         .Gain => next.first = "0",
+        .Visual => next.second = "0",
         _ => {}
     }
     next
@@ -157,6 +158,11 @@ priv fn ca_step_form(step: freemix.protocol.CueEditStep) -> CaStep {
             out.kind = .Gain
             out.first = designer_decimal(gain_millidb, 3)
         }
+        .Visual { control: p } => {
+            out.kind = .Visual
+            out.first = "${p.scene}/${p.layer}/${p.key}/${p.index}"
+            out.second = designer_decimal(p.millionths, 6)
+        }
         .Wait { frames } => {
             out.kind = .Wait
             out.first = "${frames}"
@@ -189,7 +195,7 @@ priv fn ca_need(en: str, es: str) -> Result<freemix.protocol.CueEditStep, freemi
 priv fn ca_step_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freemix.ui.GuideText> {
     let input = step.target
     let field: u64 = 0
-    if ca_seconded(step.kind) && step.kind != .Cue {
+    if ca_seconded(step.kind) && !(step.kind is .Cue | .Visual) {
         let .Some(id) = ca_count(step.second) else { return ca_need("Enter the number of the title field.", "Escribe el número del campo del título.") }
         field = id
     }
@@ -242,6 +248,21 @@ priv fn ca_step_read(step: CaStep) -> Result<freemix.protocol.CueEditStep, freem
             let gain_millidb = ca_decimal(step.first, 3) ?? 99_999
             if gain_millidb < -96_000 || gain_millidb > 12_000 { return ca_need("The gain is -96 to 12 dB.", "La ganancia es de -96 a 12 dB.") }
             .AudioGain { input, gain_millidb }
+        }
+        .Visual => {
+            let parts = step.first.trim().split("/")
+            if parts.len() != 4 {
+                return ca_need("Use scene/layer/key/index, for example 1/3/tint/0.", "Usa escena/capa/clave/índice, por ejemplo 1/3/tint/0.")
+            }
+            let control = freemix.types.VisualParameter {
+                scene: ca_count(parts[0]) ?? 0, layer: ca_count(parts[1]) ?? 0, key: parts[2].clone(),
+                index: ca_count(parts[3]) ?? freemix.types.MAX_VISUAL_VALUES, millionths: designer_parse(step.second, 6) ?? -1,
+            }
+            if !control.is_valid() {
+                return ca_need("Check scene/layer/key/index and enter 0 to 1 with up to six decimals.",
+                    "Revisa escena/capa/clave/índice e introduce de 0 a 1 con hasta seis decimales.")
+            }
+            .Visual { control }
         }
         .Wait => {
             let frames = ca_count(step.first) ?? 0

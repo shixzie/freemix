@@ -44,6 +44,21 @@ priv fn cued(c: freemix.replay.ReplayChannel) -> Option<(freemix.replay.EventId,
     }
 }
 
+/// A fixed camera stays the same when a deck changes its picture.
+priv fn sound_camera(c: freemix.replay.ReplayChannel) -> Option<freemix.replay.CameraId> {
+    match c.audio.source {
+        .FollowAngle => .Some(c.angle),
+        .Camera(id) => .Some(id),
+        .Muted => .None,
+    }
+}
+
+priv fn deck_gain(mut samples: Vec<f32>, milli_db: i64) {
+    if milli_db == 0 { return }
+    let gain = std.f64.pow(10.0, milli_db.to_f64() / 20_000.0).to_f32()
+    for sample in mut samples { sample = sample * gain }
+}
+
 /// Where a deck's sound comes from during one tick.
 @derive(Copy, Eq, Show)
 priv struct DeckSound { camera: freemix.replay.CameraId, range: freemix.replay.TimelineRange, reverse: bool }
@@ -54,11 +69,7 @@ priv fn deck_sound(
     c: freemix.replay.ReplayChannel, clip: freemix.replay.TimelineRange, mut p: Player, mut voice: freemix.replay.PitchVoice,
 ) -> Option<DeckSound> {
     let rate = c.rate.permille
-    let camera: Option<freemix.replay.CameraId> = match c.audio.source {
-        .FollowAngle => .Some(c.angle),
-        .Camera(id) => .Some(id),
-        .Muted => .None,
-    }
+    let camera = sound_camera(c)
     let moving = rate != 0 && (c.transport == .Playing || c.transport == .Shuttle)
     let audible = moving && (rate == 1000 || c.audio.variable_speed != .Mute)
     let from = camera ?? c.angle
@@ -94,13 +105,13 @@ priv fn clip_samples(r: freemix.replay.TimelineRange) -> u64 {
     ns / 1_000_000_000 * rate + ns % 1_000_000_000 * rate / 1_000_000_000
 }
 
-/// One tick of a deck's sound, always `count` stereo samples.
+/// One tick of a deck's sound, always `count` interleaved sample frames.
 priv fn deck_audio(
     s: freemix.replay_io.ReplayStore, c: freemix.replay.ReplayChannel, clip: freemix.replay.TimelineRange, mut p: Player,
     mut voice: freemix.replay.PitchVoice, count: u64, mut out: Vec<f32>,
 ) needs { std.sys.Fs } fails { freemix.replay_io.ReplayIoError } {
     let .Some(from) = deck_sound(c, clip, mut p, mut voice) else {
-        silence(count, mut out)
+        silence(count, voice.channels(), mut out)
         return
     }
     let skip = p.skip
@@ -109,17 +120,14 @@ priv fn deck_audio(
     let got = if voice.is_playing() { try voice_audio(s, from, mut voice, count, mut out) } else {
         let speed = freemix.replay.ReelSpeed { numerator: freemix.replay.abs_i64(p.permille).to_u64(), denominator: 1000 }
         if p.permille == 1000 { speed = freemix.replay.REEL_SPEED_REAL_TIME }
-        try s.audio_at(from.camera, from.range, speed, from.reverse, skip, count, mut out)
+        try s.audio_at(from.camera, from.range, speed, from.reverse, skip, count, mut out, voice.channels())
     }
     if got is .Err(e) {
-        silence(count, mut out)
+        silence(count, voice.channels(), mut out)
         voice.stop()
         fail e
     }
-    if c.audio.gain_milli_db != 0 {
-        let gain = std.f64.pow(10.0, c.audio.gain_milli_db.to_f64() / 20_000.0).to_f32()
-        for i in 0..out.len() { out[i] = out[i] * gain }
-    }
+    deck_gain(mut out, c.audio.gain_milli_db)
 }
 
 /// Reads the source at real time, a bounded piece per hop, for a voice that changes its speed.
@@ -129,7 +137,7 @@ priv fn voice_audio(
     let sound: Vec<f32> = []
     while voice.ready() < count {
         let r = voice.request()
-        s.audio_at(from.camera, from.range, freemix.replay.REEL_SPEED_REAL_TIME, from.reverse, r.first, r.count, mut sound)?
+        s.audio_at(from.camera, from.range, freemix.replay.REEL_SPEED_REAL_TIME, from.reverse, r.first, r.count, mut sound, voice.channels())?
         voice.feed(sound.view_of())
     }
     voice.take(count, mut out)
@@ -143,7 +151,7 @@ priv fn launch_audio(mut decks: freemix.replay.ReplayDecks, c: LiveReplayConfig)
     }
 }
 
-priv fn silence(count: u64, mut out: Vec<f32>) {
+priv fn silence(count: u64, channels: u64, mut out: Vec<f32>) {
     out.clear()
-    for _ in 0..count * 2 { out.push(0.0) }
+    for _ in 0..count * channels { out.push(0.0) }
 }

@@ -135,3 +135,42 @@ test "browser control: mute silences the page's sound and keeps its place" {
         assert b.shutdown()
     }
 }
+
+test "browser control: per-device switches only restrict a granted live page" {
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, HelperPipes } {
+        let b = control_page()?
+        assert refusal((try b.controls(7, .Keyboard, true))) == .Some(.NotReady)
+        HelperDesk.say(1, test_frame(1, 0, 0, [9, 9, 9, 255], 0))
+        turns(mut b, 20)
+        let other = test_grant(8)
+        other.config.interaction = .Disabled
+        b.admit(other)?
+        for enabled in [false, true] {
+            assert refusal((try b.controls(8, .Keyboard, enabled))) == .Some(.InteractionDisabled)
+            assert refusal((try b.controls(8, .Mouse, enabled))) == .Some(.InteractionDisabled)
+        }
+        assert !b.page(8)?.interactive && !b.page(8)?.mouse_disabled && !b.page(8)?.keyboard_disabled
+
+        b.controls(7, .Keyboard, false)?
+        assert b.page(7)?.interactive && b.page(7)?.keyboard_disabled && !b.page(7)?.mouse_disabled
+        assert refusal((try b.interact(7, .Text("blocked")))) == .Some(.ControlsDisabled)
+        assert refusal((try b.act(7, [.Focus(true), .Key { code: "Tab", state: .Pressed }]))) == .Some(.ControlsDisabled)
+        b.interact(7, .PointerMove { x: 1, y: 1 })?
+        assert refusal((try b.controls(7, .Mouse, false))) == .Some(.Busy)
+        turns(mut b, 30)
+        assert control_tags(1) == [0u32].to_vec()
+        b.controls(7, .Mouse, false)?
+        b.controls(7, .Keyboard, true)?
+        assert b.page(7)?.mouse_disabled && !b.page(7)?.keyboard_disabled
+        assert refusal((try b.interact(7, .PointerMove { x: 1, y: 0 }))) == .Some(.ControlsDisabled)
+        assert refusal((try b.interact(7, .Scroll { delta_x: 0, delta_y: 1 }))) == .Some(.ControlsDisabled)
+        assert refusal((try b.act(7, [.Focus(true), .PointerButton { x: 1, y: 0, button: .Primary, state: .Pressed }]))) == .Some(.ControlsDisabled)
+        b.interact(7, .Text("yes"))?
+        turns(mut b, 40)
+        assert control_tags(1) == [4u32].to_vec()
+        b.reload(7, 50)?
+        assert b.page(7)?.mouse_disabled
+        assert refusal((try b.controls(7, .Mouse, true))) == .Some(.NotReady)
+        assert b.shutdown()
+    }
+}

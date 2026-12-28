@@ -98,7 +98,7 @@ test "workspace store: damaged and foreign files are refused and never written o
         good.replace("\"crop\":0", "\"crop\":6"),
         good.replace("\"crop\":0", "\"crop\":-1"),
         good.replace("\"strength\":1", "\"strength\":4"),
-        good.replace("\"scope\":0", "\"scope\":5"),
+        good.replace("\"scope\":0", "\"scope\":6"),
         good.replace("\"check\":0", "\"check\":4"),
         good.replace("\"sample_x\":5000", "\"sample_x\":10000"),
         good.replace("\"sample_y\":5000", "\"sample_y\":10000"),

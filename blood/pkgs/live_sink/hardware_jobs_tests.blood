@@ -1,0 +1,85 @@
+namespace freemix.live_sink
+
+test "hardware jobs: software estimates need each live child, including one without its first poll" {
+    let t = Table {}
+    for id in 0..4 {
+        let child = bl_sink(30, 1, 2)
+        child.pid = id
+        t.sinks.push(move child)
+    }
+    t.sinks[2].stopping = true
+    t.sinks[3].failure = .Some(.Stalled)
+    assert encoder_jobs(mut t).processes == [0u64, 1u64].to_vec()
+    t.sinks[0].pid = 5
+    assert encoder_jobs(mut t).processes == [5u64, 1u64].to_vec()
+    t.sinks[1].hardware = .Starting
+    let mixed = encoder_jobs(mut t)
+    assert mixed.hardware.opened == 1 && mixed.processes.is_empty()
+}
+
+test "hardware jobs: simultaneous outputs, overlapping segments and restarts count each child once" {
+    let t = Table {}
+    for i in 0..3 {
+        let child = bl_sink(30, 1, 2)
+        child.id = i + 1
+        if i < 2 { child.hardware = .Starting }
+        t.sinks.push(move child)
+    }
+    assert hardware_jobs(mut t) == HardwareJobs { opened: 2, active: .None }
+    for s in mut t.sinks { s.accepted = 30; s.encoded = 30 }
+    assert hardware_jobs(mut t) == HardwareJobs { opened: 2, active: .Some(2) }
+    t.sinks[1].encoded += 30
+    t.sinks[1].accepted += 30
+    assert hardware_jobs(mut t) == HardwareJobs { opened: 2, active: .Some(1) }
+    // Finishing a segment can produce frames but it cannot take more.
+    t.sinks[0].stopping = true
+    t.sinks[0].encoded += 2
+    assert hardware_jobs(mut t) == HardwareJobs { opened: 2, draining: 1 }
+    t.sinks[1].hardware = .Starting
+    t.sinks[1].encoded += 10
+    t.sinks[1].accepted += 10
+    assert hardware_jobs(mut t) == HardwareJobs { opened: 2, active: .None, draining: 1 }
+    t.sinks[1].encoded = 0
+    t.sinks[1].frame_reported = true
+    assert hardware_jobs(mut t).active.is_none()
+    t.sinks[1].failure = .Some(.Stalled)
+    assert hardware_jobs(mut t) == HardwareJobs { opened: 2, draining: 2 }
+}
+
+test "hardware jobs: absent progress is unknown while a fresh zero or an empty queue is idle" {
+    let t = Table {}
+    let child = bl_sink(30, 1, 2)
+    child.hardware = .Starting
+    t.sinks.push(move child)
+    assert hardware_jobs(mut t).active.is_none()
+    t.sinks[0].accepted = 1
+    for report in ["frame=N/A", "fps=0", "frame=0"] {
+        t.sinks[0].line = std.bytes.of_str(report.clone())
+        take_line(mut t.sinks[0], 1)
+        assert hardware_jobs(mut t).active.is_none()
+    }
+    t.sinks[0].line = std.bytes.of_str("frame=0")
+    take_line(mut t.sinks[0], 2)
+    assert hardware_jobs(mut t).active == .Some(0)
+    t.sinks[0].line = std.bytes.of_str("frame=1")
+    take_line(mut t.sinks[0], 3)
+    assert hardware_jobs(mut t).active == .Some(1)
+    assert hardware_jobs(mut t).active == .Some(0)
+}
+
+test "hardware jobs: the encoder leaves the count while its recording still waits for disk" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, BlChild, RecordDesk.Live } {
+        let spec = pic_spec(.None, .VideoToolbox)
+        let id = RecordDesk.begin(spec, RecordPlan {})
+        let child = bl_sink(30, 1, 2)
+        child.hardware = .Starting
+        child.feed = .Some(record_feed(id, spec))
+        child.stopping = true
+        let t = Table {}
+        t.sinks.push(move child)
+        assert hardware_jobs(mut t) == HardwareJobs { opened: 1, draining: 1 }
+        kill_sink(mut t.sinks[0], .Aborted)
+        assert !t.sinks[0].ended && t.sinks[0].settling.is_some()
+        assert hardware_jobs(mut t) == HardwareJobs {}
+    }
+}

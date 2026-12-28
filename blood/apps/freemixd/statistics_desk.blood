@@ -8,12 +8,18 @@ namespace freemixd_main
 /// What the show thread knows, once a second.
 pub struct ShowFacts {
     pub encoders: Vec<freemix.daemon_statistics.EncoderCounters> = []
+    pub hardware: Option<freemix.live_sink.HardwareJobs> = .None
+    /// Used only to match procfs readings. Never sent or saved.
+    pub encoder_pids: Vec<u64> = []
     /// Folders of recordings, the same order from one second to the next.
     pub volumes: Vec<str> = []
     /// The studio's pictures for guests over WebRTC; `None` without guests.
     pub returns: Option<freemix.guest_media.ReturnTallies> = .None
     /// Scenes marked to be drawn once.
     pub scenes: Option<freemix.live_video.SceneReuseStatus> = .None
+    pub motion: Option<MotionFacts> = .None
+    pub visuals: Vec<freemix.protocol.StatisticsRow> = []
+    pub texture: Vec<freemix.protocol.StatisticsRow> = []
     /// How well each input that delivers pictures keeps up.
     pub inputs: Vec<freemix.daemon_statistics.InputPace> = []
     /// Web pages: the input, how often a fault made it start again, and the word of the last one.
@@ -24,6 +30,8 @@ pub struct ShowFacts {
     pub costs: Vec<freemix.daemon_statistics.PictureCost> = []
     /// Each granted sound output: its name, underruns, and gaps if its player tells them.
     pub sounds: Vec<(str, u64, Option<u64>)> = []
+    /// Running source clocks at the last health measurement.
+    pub corrections: Vec<freemix.protocol.StatisticsRow> = []
 }
 
 /// Callers who get one answer and hold the show while the project's disk is slow.
@@ -45,6 +53,7 @@ pub fn AnswerHolds.note(mut h: AnswerHolds, held_ns: u64, unknown: bool) {
 @derive(Copy, Eq, Show)
 pub struct HostSignals {
     pub cpu_permille: Option<u16> = .None
+    pub gpu_permille: Option<u16> = .None
     pub memory_permille: Option<u64> = .None
     pub full_in_seconds: Option<u64> = .None
     pub filling_known: bool = false
@@ -78,6 +87,8 @@ pub shareable service StatisticsDesk default StatisticsDesk.Off {
     fn enabled() -> bool
     /// UTC now, or zero without a desk.
     fn wall_ms() -> u64
+    /// The same monotonic clock that drives the frame ticker.
+    fn monotonic_ms() -> Option<u64>
     /// On the show thread, after every wake with frames.
     fn frames(timing: FrameTiming)
     /// On the show thread, once a second.
@@ -121,6 +132,7 @@ pub shareable service StatisticsDesk default StatisticsDesk.Off {
 pub layer StatisticsDesk.Off: StatisticsDesk {
     fn enabled() -> bool { false }
     fn wall_ms() -> u64 { 0 }
+    fn monotonic_ms() -> Option<u64> { .None }
     fn frames(timing: FrameTiming) {}
     fn offer(move facts: ShowFacts) {}
     fn answered(held_ns: u64, unknown: bool) {}
@@ -198,6 +210,7 @@ priv struct DeskBoard {
     show_thread: Option<u64> = .None
     asked_thread: bool = false
     facts: ShowFacts = ShowFacts {}
+    facts_ns: u64 = 0
     signals: HostSignals = HostSignals {}
     page: Option<freemix.protocol.StatisticsPage> = .None
     page_ns: u64 = 0
@@ -276,11 +289,11 @@ priv fn stat_row(metric: str, unit: str, gauge: freemix.daemon_statistics.Gauge,
 }
 
 /// An interface name is chosen by whoever set up the machine.
-priv fn plain_subject(text: str) -> str {
+priv fn plain_subject(text: str, spaces: bool = false) -> str {
     let out = ""
     for i in 0..text.len() {
         let b = text.byte(i)
-        if b > 32 && b < 127 && out.len() < 32 { out.push(text[i..i + 1].clone()) }
+        if (b > 32 || (spaces && b == 32)) && b < 127 && out.len() < 32 { out.push(text[i..i + 1].clone()) }
     }
     out
 }
@@ -290,8 +303,15 @@ priv const INTERFACE_ROOM: u64 = 8
 /// Rows that inputs and interfaces leave to web pages at most.
 priv const PAGE_ROOM: u64 = 32
 
-pub fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.daemon_statistics.ShowPace,
-    inputs: [freemix.daemon_statistics.InputPace] = [], timecode: Option<(u64, u64)> = .None, answers: AnswerHolds = AnswerHolds {}, reserved: u64 = 0, priority: u64 = 0) -> Vec<freemix.protocol.StatisticsRow> {
+priv fn hardware_counts(jobs: Option<freemix.live_sink.HardwareJobs>)
+    -> (freemix.daemon_statistics.Gauge, freemix.daemon_statistics.Gauge, freemix.daemon_statistics.Gauge) {
+    let .Some(j) = jobs else { return (.Unavailable(.NoReader), .Unavailable(.NoReader), .Unavailable(.NoReader)) }
+    (.Value(j.opened), if j.active is .Some(n) { .Value(n) } else { .Unavailable(.FirstSample) }, .Value(j.draining))
+}
+
+priv fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.daemon_statistics.ShowPace, facts: ShowFacts = ShowFacts {},
+    answers: AnswerHolds = AnswerHolds {}, reserved: u64 = 0, priority: u64 = 0) -> Vec<freemix.protocol.StatisticsRow> {
+    let (opened, active, draining) = hardware_counts(facts.hardware)
     let out: Vec<freemix.protocol.StatisticsRow> = [
         stat_row("cpu.system", "permille", h.system_permille), stat_row("cpu.process", "permille", h.process_permille),
         stat_row("cpu.cores", "count", .Value(h.cores)), stat_row("cpu.show_thread", "core_permille", h.show_thread_permille),
@@ -306,6 +326,8 @@ pub fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.da
         stat_row("files.open", "count", h.open_files), stat_row("files.limit", "count", h.open_file_limit),
         stat_row("thermal.hottest", "millidegrees", h.temperature), stat_row("thermal.clock", "permille", h.clock_permille),
         stat_row("gpu.busy", "permille", h.gpu_permille),
+        stat_row("encoder.hardware_open", "count", opened), stat_row("encoder.hardware_active", "count", active),
+        stat_row("encoder.hardware_draining", "count", draining), stat_row("encoder.hardware_limit", "count", .Unavailable(.NoReader)),
         stat_row("show.budget", "microseconds", .Value(show.budget_us)), stat_row("show.work_p50", "microseconds", show.work_p50_us),
         stat_row("show.work_p95", "microseconds", show.work_p95_us), stat_row("show.work_p99", "microseconds", show.work_p99_us),
         stat_row("show.work_max", "microseconds", show.work_max_us),
@@ -316,7 +338,7 @@ pub fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.da
         stat_row("show.answers_held", "count", .Value(answers.held)), stat_row("show.answer_hold_max", "microseconds", .Value(answers.longest_ns / 1_000)),
         stat_row("show.answers_unknown", "count", .Value(answers.unknown)),
     ].to_vec()
-    if timecode is .Some((free, jumps)) {
+    if facts.timecode is .Some((free, jumps)) {
         out.push(stat_row("timecode.running_free", "seconds", .Value(free)))
         out.push(stat_row("timecode.jumps", "count", .Value(jumps)))
     }
@@ -339,7 +361,7 @@ pub fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.da
     // Named by number only: names and addresses belong to the project. Some room stays for the interfaces.
     let limit = freemix.protocol.MAX_STATISTICS_ROWS.saturating_sub(reserved)
     let room = limit.saturating_sub(INTERFACE_ROOM + out.len()) / 7
-    for p in freemix.daemon_statistics.shown_inputs(inputs, room) {
+    for p in freemix.daemon_statistics.shown_inputs(facts.inputs, room) {
         out.push(stat_row("input.ticks_without_picture", "count", .Value(p.without), "${p.input}"))
         out.push(stat_row("input.ticks_without_picture_rate", "permille", p.share_permille, "${p.input}"))
         out.push(stat_row("input.pictures_waiting", "count", .Value(p.waiting), "${p.input}"))
@@ -372,6 +394,23 @@ priv fn return_rows(r: freemix.guest_media.ReturnTallies, mut out: Vec<freemix.p
         if out.len() + 2 > freemix.protocol.MAX_STATISTICS_ROWS { break }
         out.push(stat_row("guest.return.fps", "per_second", .Value(t.pictures), t.key.label()))
         out.push(stat_row("guest.return.kbps", "count", .Value(t.bits / 1_000), t.key.label()))
+    }
+}
+
+@derive(Copy)
+pub struct MotionFacts {
+    routes: u64
+    taps: u64
+    reads: u64
+    nanos: u64
+    faults: u64
+}
+
+priv fn motion_rows(m: MotionFacts, mut out: Vec<freemix.protocol.StatisticsRow>) {
+    for row in [stat_row("show.modulations", "count", .Value(m.routes)), stat_row("show.signal_taps", "count", .Value(m.taps)),
+        stat_row("show.signal_reads", "count", .Value(m.reads)), stat_row("show.modulation_us", "microseconds", .Value(m.nanos / 1_000)),
+        stat_row("show.modulation_faults", "count", .Value(m.faults))] {
+        if out.len() < freemix.protocol.MAX_STATISTICS_ROWS { out.push(row.clone()) }
     }
 }
 
@@ -410,20 +449,31 @@ priv fn desk_rows(host: freemix.daemon_statistics.HostSample, show: freemix.daem
     let last = 0u64
     if facts.returns is .Some(r) { last += 1 + 2 * r.steps.len() }
     if facts.scenes.is_some() { last += 6 }
+    if facts.motion.is_some() { last += 5 }
+    last += facts.visuals.len() + facts.texture.len()
     let pages = std.num.min<u64>(facts.pages.len(), PAGE_ROOM)
     let troubled = 0u64
     for (_, again, fault) in facts.pages {
         if again > 0 || fault.is_some() { troubled += 1 }
         if troubled >= PAGE_ROOM { break }
     }
-    let sound = 2 * facts.sounds.len()
-    let rows = statistics_rows(host, show, facts.inputs, facts.timecode, answers, sound + pages + last, sound + troubled)
+    let sound = 2 * facts.sounds.len() + facts.corrections.len()
+    let rows = statistics_rows(host, show, facts, answers, sound + pages + last, sound + troubled)
     sound_rows(facts.sounds, mut rows)
+    for row in facts.corrections {
+        if rows.len() >= freemix.protocol.MAX_STATISTICS_ROWS { break }
+        rows.push(row.clone())
+    }
     // Sixteen volumes leave little: then the web pages go before what is last.
     let left = freemix.protocol.MAX_STATISTICS_ROWS.saturating_sub(rows.len())
     page_restart_rows(facts.pages, mut rows, std.num.min<u64>(last, left.saturating_sub(pages)))
     if facts.returns is .Some(r) { return_rows(r, mut rows) }
     if facts.scenes is .Some(s) { scene_rows(s, mut rows) }
+    if facts.motion is .Some(m) { motion_rows(m, mut rows) }
+    for row in facts.visuals { if rows.len() < freemix.protocol.MAX_STATISTICS_ROWS { rows.push(row.clone()) } }
+    if rows.len() + facts.texture.len() <= freemix.protocol.MAX_STATISTICS_ROWS {
+        for row in facts.texture { rows.push(row.clone()) }
+    }
     rows
 }
 
@@ -436,9 +486,13 @@ priv fn encoder_rows(rows: [freemix.daemon_statistics.EncoderCapacity]) -> Vec<f
     out
 }
 
+priv fn host_share(gauge: freemix.daemon_statistics.Gauge) -> Option<u16> {
+    match gauge { .Value(n) if n <= 1_000 => .Some(n.to_u16()), _ => .None }
+}
+
 priv fn host_signals(h: freemix.daemon_statistics.HostSample, report: freemix.daemon_statistics.CapacityReport) -> HostSignals {
-    let out = HostSignals { memory_permille: h.memory_permille().get() }
-    if h.system_permille is .Value(n) && n <= 1_000 { out.cpu_permille = .Some(n.to_u16()) }
+    let out = HostSignals { cpu_permille: host_share(h.system_permille), gpu_permille: host_share(h.gpu_permille),
+        memory_permille: h.memory_permille().get() }
     for v in h.volumes {
         match v.full_in_seconds {
             .Value(n) => {
@@ -455,7 +509,7 @@ priv fn host_signals(h: freemix.daemon_statistics.HostSample, report: freemix.da
         if c.pace != .Measuring { judged = true }
         if c.pace == .Behind { behind = true }
     }
-    if judged || report.encoders.is_empty() { out.encoder_behind = .Some(behind) }
+    if judged || report.extra.reason == .NoEncoder { out.encoder_behind = .Some(behind) }
     out
 }
 
@@ -473,6 +527,7 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
 
     fn enabled() -> bool { true }
     fn wall_ms() -> u64 { std.num.max<i64>(std.sys.Clock.wall().ns / 1_000_000, 0).to_u64() }
+    fn monotonic_ms() -> Option<u64> { .Some(std.sys.Clock.now() / 1_000_000) }
 
     fn frames(timing: FrameTiming) {
         board.with { mut b => b.pacer.note(timing.began_ns, timing.work_ns, timing.frames, timing.skipped, timing.io_ns, timing.budget_ns) }
@@ -481,8 +536,10 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
     fn answered(held_ns: u64, unknown: bool) { board.with { mut b => b.answers.note(held_ns, unknown) } }
 
     fn offer(move facts: ShowFacts) {
+        let now = std.sys.Clock.now()
         let ask = board.with { mut b =>
             b.facts = move facts
+            b.facts_ns = now
             let first = !b.asked_thread
             b.asked_thread = true
             first
@@ -610,13 +667,23 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
 
     fn measure() {
         let began = std.sys.Clock.now()
-        let (thread, answers, facts, pace) = board.with { b => (b.show_thread, b.answers, ShowFacts { encoders: b.facts.encoders.clone(), volumes: b.facts.volumes.clone(), returns: b.facts.returns.clone(), scenes: b.facts.scenes, inputs: b.facts.inputs.clone(), pages: b.facts.pages.clone(), timecode: b.facts.timecode,
-            sounds: b.facts.sounds.clone(), costs: b.facts.costs.clone() }, b.pacer.clone()) }
+        let (thread, answers, facts, at, pace) = board.with { b => (b.show_thread, b.answers, b.facts.clone(), b.facts_ns, b.pacer.clone()) }
+        if began.saturating_sub(at) > PAGE_FRESH_NS {
+            facts.hardware = .None
+            facts.encoder_pids.clear()
+            facts.encoders.clear()
+            facts.texture.clear()
+            facts.corrections.clear()
+        }
         let show = pace.pace(std.sys.Clock.now())
         let (host, report) = sampler.with { mut s =>
             s.host.follow(thread)
             let host = s.host.sample(began, facts.volumes)
-            let report = s.meter.measure(began, facts.encoders, host.children_permille, host.idle_permille())
+            let opened = facts.hardware.map { move j => j.opened }
+            // Two worker wakes can see the same show counters. Only distinct
+            // observations establish an encoder rate, including a real zero.
+            let cpu = s.host.encoder_cpu(host, facts.encoder_pids, facts.encoders.len())
+            let report = s.meter.measure(at, facts.encoders, cpu, host.idle_permille(), opened)
             (host, report)
         }
         let fit = freemix.daemon_statistics.picture_fit(facts.costs, show.work_p99_us.get(), show.budget_us)

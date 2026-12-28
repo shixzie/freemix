@@ -1,0 +1,290 @@
+namespace freemix.control
+
+/// The first authenticated arrival, even if another command must reach
+/// disk before this one can be considered. Only an arm has a window.
+@derive(Copy, Eq, Show)
+pub struct BeatArrival {
+    priv action: freemix.types.BeatAction
+    priv revoked: bool = false
+    priv received_ms: u64
+    priv window: Option<freemix.engine.BeatWindow>
+}
+
+pub fn ControlCore.beat_arrival(core: ControlCore, action: freemix.types.BeatAction, when_ms: Option<u64>) -> BeatArrival {
+    let received_ms = when_ms ?? core.now_ms
+    let window: Option<freemix.engine.BeatWindow> = if action is .Arm { quantum, .. } {
+        freemix.engine.reserve_beat(freemix.engine.authority_show_view(core.engine), quantum, received_ms)
+    } else { .None }
+    BeatArrival { action, received_ms, window }
+}
+
+/// An arm still queued behind another command has no journal flight yet.
+/// Losing the grant ends its eligibility even if the role changes back.
+pub fn BeatArrival.recheck(a: BeatArrival, core: ControlCore, caller: freemix.ingress.CallerContext) -> BeatArrival
+    needs { freemix.auth.AuthGate } {
+    if a.action is .Arm { target, .. } && beat_authorize(freemix.engine.authority_show_view(core.engine), caller, target).is_err() {
+        return BeatArrival { revoked: true, ..a }
+    }
+    a
+}
+
+// A reservation is the live realization of one durable arm. It never
+// enters Project. Its owner and permission checks last only for this run.
+@derive(Eq, Show)
+priv struct BeatReservation {
+    owner: freemix.ingress.CallerContext
+    window: freemix.engine.BeatWindow
+    notice: freemix.types.BeatNotice
+    program: Option<freemix.types.InputId>
+    preview: Option<freemix.types.InputId>
+    movie: Option<freemix.engine.MovieAhead>
+    ready: bool = false
+}
+
+pub fn ControlCore.beat_launches(core: ControlCore) -> Option<freemix.types.BeatLaunches> {
+    if core.armed_beat.is_none() && core.last_beat.is_none() { return .None }
+    let log = freemix.types.BeatLaunches { last: core.last_beat }
+    if core.armed_beat is .Some(job) { log.armed = .Some(job.notice) }
+    .Some(move log)
+}
+
+/// Readiness is supplied by the station's held decoder. A seek after the
+/// deadline would reveal the old picture on the launch frame. Readiness
+/// is valid for the upcoming frame alone, even if the host stops reporting.
+pub fn ControlCore.beat_movie(core: ControlCore) -> Option<freemix.engine.MovieAhead> {
+    if core.armed_beat is .Some(job) { job.movie } else { .None }
+}
+
+pub fn ControlCore.beat_movie_ready(mut core: ControlCore, movie: freemix.engine.MovieAhead, ready: bool) {
+    let .Some(job) = core.armed_beat.take() else { return }
+    job.ready = job.movie == .Some(movie) && ready
+    core.armed_beat = .Some(move job)
+}
+
+priv fn beat_payload(target: freemix.types.BeatTarget) -> freemix.protocol.CommandPayload {
+    match target {
+        .Cut => .Cut,
+        .Fade { duration_frames } => .Fade { duration_frames },
+        .Clip { input } => .Media { input: freemix.protocol.WireInputId { value: input }, operation: .Restart },
+        .Pad { column, layer } => .ProductionClock { operation: .PlayGrid { action: .Press { column, layer } } },
+        .Cue { list, cue } => .Cue { operation: .Go { list, cue: .Some(cue), selected: .None } },
+    }
+}
+
+priv fn authorize_cue_steps(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+    operation: freemix.protocol.CueDeskCommand) -> Result<(), ControlRefusal> needs { freemix.auth.AuthGate } {
+    let access = cue_desk_access(show, operation)?
+    for action in access.actions {
+        if action == .CueGo { continue }
+        if authorize_action(caller, action) is .Err(refusal) {
+            refusal.field = "cue"
+            refusal.message = "caller role is not authorized for an action of this cue"
+            return .Err(refusal)
+        }
+    }
+    .Ok(())
+}
+
+priv fn beat_authorize(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, target: freemix.types.BeatTarget)
+    -> Result<(), ControlRefusal> needs { freemix.auth.AuthGate } {
+    let payload = beat_payload(target)
+    authorize_action(caller, .Transition)?
+    authorize_action(caller, payload_required_action(payload))?
+    if payload is .Cue { operation } { authorize_cue_steps(show, caller, operation)? }
+    .Ok(())
+}
+
+// Only instantaneous live performance steps can share this realization.
+// Timers, edits and outputs need their own normal journal transaction.
+priv fn beat_cue_ready(show: freemix.engine.ShowState, list: u64, cue: u64) -> bool {
+    let .Some(at) = show.cue_list_index(list) else { return false }
+    let row = show.cues[at]
+    let .Some(saved) = row.saved else { return false }
+    let .Some(pos) = saved.position(cue) else { return false }
+    let item = saved.cues[pos]
+    if item.auto_follow || item.actions.is_empty() || row.held.is_some() || row.next_due().is_some() { return false }
+    for step in item.actions {
+        if step is .Media { input, operation: .Restart } {
+            let .Some(id) = input.fixed() else { return false }
+            if show.media_index(id).is_none() || !show.provider_running(id) { return false }
+        } else if !(step is .Take { .. } | .Cut | .Fade { .. }) { return false }
+    }
+    true
+}
+
+priv fn beat_target_command(show: freemix.engine.ShowState, target: freemix.types.BeatTarget, web: bool)
+    -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    if target is .Clip { input } {
+        let id = freemix.types.InputId { value: input }
+        if show.media_index(id).is_none() || !show.provider_running(id) {
+            return .Err(clock_refusal(.Unavailable, "input", "beat_clip", "choose an open media input to restart"))
+        }
+    } else if !(target is .Pad { .. }) && !show.main_settled() {
+        return .Err(clock_refusal(.Conflict, "beat", "mix_busy", "finish the current transition first"))
+    }
+    if target is .Cue { list, cue } && !beat_cue_ready(show, list, cue) {
+        return .Err(clock_refusal(.Unavailable, "cue", "beat_cue", "choose an idle cue with immediate switcher or media steps and no follow"))
+    }
+    let plan = command_payload_to_engine_plan(beat_payload(target), show, show.current_frame, web)?
+    if plan.commands.len() != 1 { return .Err(clock_refusal(.Unavailable, "beat", "beat_target", "this target needs a separate transaction")) }
+    .Ok(plan.commands[0].clone())
+}
+
+priv fn beat_movie_for(show: freemix.engine.ShowState, changed: freemix.engine.ShowState)
+    -> Result<Option<freemix.engine.MovieAhead>, ControlRefusal> {
+    let movie: Option<freemix.engine.MovieAhead> = .None
+    for slot in changed.media {
+        if !slot.provider_clock { continue }
+        let .Some(i) = show.media_index(slot.input) else { continue }
+        if show.media[i].cue_generation == slot.cue_generation { continue }
+        if movie.is_some() {
+            return .Err(clock_refusal(.Unavailable, "cue", "beat_movies", "only one movie restart can be prepared for a launch"))
+        }
+        movie = .Some(freemix.engine.MovieAhead { input: slot.input, frame: slot.playback.position().value })
+    }
+    .Ok(movie)
+}
+
+priv fn beat_plan(core: ControlCore, caller: freemix.ingress.CallerContext, action: freemix.types.BeatAction, arrival: BeatArrival)
+    -> Result<ControlCommandPlan, ControlRefusal> {
+    let principal = caller.principal_id
+    let received_ms = arrival.received_ms
+    if arrival.revoked || arrival.action != action {
+        return .Err(clock_refusal(.PermissionDenied, "beat", "beat_revoked", "the original launch grant is no longer valid"))
+    }
+    if action is .Cancel {
+        if core.armed_beat.is_none() { return .Err(clock_refusal(.Conflict, "beat", "not_armed", "no launch is armed")) }
+        return .Ok(ControlCommandPlan { commands: [.ControlBeat { action, principal, received_ms }] })
+    }
+    if core.armed_beat.is_some() || (core.ahead is .Some(group) && group.flights.any({ f => f.plan.launch.is_some() })) {
+        return .Err(clock_refusal(.Conflict, "beat", "already_armed", "cancel the previous launch first"))
+    }
+    let .Arm { quantum, target } = action else { return .Err(clock_refusal(.InvalidCommand, "beat", "beat_arm", "choose a live target")) }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let .Some(window) = arrival.window else {
+        return .Err(clock_refusal(.Unavailable, "beat", "beat_stopped", "wait for a running, synchronized beat clock"))
+    }
+    if window.follow(show) != .Armed || window.due <= show.current_frame {
+        return .Err(clock_refusal(.Conflict, "beat", "beat_missed", "the requested beat passed or changed before the arm could be accepted"))
+    }
+    let command = beat_target_command(show, target, caller.web)?
+    let trial = freemix.engine.step(show, command)
+    if trial.rejection is .Some(why) { return .Err(clock_refusal(.Conflict, "beat", "beat_target", why.message)) }
+    let movie = beat_movie_for(show, trial.show)?
+    let notice = freemix.types.BeatNotice { quantum, target, scheduled_frame: window.due, frame: show.current_frame, state: .Armed }
+    let launch = BeatReservation { movie, owner: caller, window, notice, program: show.current_program(), preview: show.current_preview() }
+    .Ok(ControlCommandPlan { commands: [.ControlBeat { action, principal, received_ms, scheduled_frame: .Some(window.due) }], launch: .Some(move launch) })
+}
+
+priv fn finish_beat(mut core: ControlCore, reason: freemix.types.BeatResult) {
+    let .Some(job) = core.armed_beat.take() else { return }
+    core.last_beat = .Some(freemix.types.BeatNotice { state: reason, frame: core.now_frame, ..job.notice })
+}
+
+// Called only after a successful commit, even for a late journal reply.
+// Unrelated takes, edits and locks invalidate the binding immediately.
+priv fn publish_beat(mut core: ControlCore, plan: ControlCommandPlan) {
+    if plan.launch is .Some(job) {
+        core.armed_beat = .Some(job.clone())
+        if job.notice.state != .Armed { finish_beat(mut core, job.notice.state) }
+        else if core.now_frame >= job.window.due { finish_beat(mut core, .Missed) }
+        return
+    }
+    if plan.commands.len() == 1 && plan.commands[0] is .ControlBeat { action, .. } {
+        match action {
+            .Cancel => finish_beat(mut core, .Cancelled),
+            .Stop => finish_beat(mut core, .Stopped),
+            .Halve | .Double | .Nudge { .. } => {},
+            _ => finish_beat(mut core, .Changed),
+        }
+        return
+    }
+    finish_beat(mut core, .Changed)
+}
+
+priv fn beat_grant_lost(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, job: BeatReservation) -> bool
+    needs { freemix.auth.AuthGate } {
+    job.owner.principal_id == caller.principal_id && job.owner.role != caller.role && beat_authorize(show, caller, job.notice.target).is_err()
+}
+
+// Only the volatile performance is revoked. The durable command and
+// its eventual receipt are immutable once submitted to the writer.
+priv fn revoke_pending_beat(mut row: JournalFlight) {
+    let .Some(job) = row.plan.launch.take() else { return }
+    job.notice.state = .Revoked
+    row.plan.launch = .Some(move job)
+}
+
+priv fn revoked_in_group(rows: [JournalFlight], show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext) -> Option<u64>
+    needs { freemix.auth.AuthGate } {
+    // There can be only one pending arm in a group.
+    for i in 0..rows.len {
+        if rows[i].plan.launch is .Some(job) && beat_grant_lost(show, caller, job) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn ControlCore.observe_beat_grant(mut core: ControlCore, caller: freemix.ingress.CallerContext) needs { freemix.auth.AuthGate } {
+    if core.armed_beat.is_none() && core.flight.is_none() && core.ahead.is_none() { return }
+    let show = freemix.engine.authority_show_view(core.engine)
+    if core.armed_beat is .Some(job) {
+        if beat_grant_lost(show, caller, job) { finish_beat(mut core, .Revoked) }
+        return
+    }
+    if core.flight is .Some(first) && first.plan.launch is .Some(job) && beat_grant_lost(show, caller, job) {
+        if core.flight.take() is .Some(row) {
+            revoke_pending_beat(mut row)
+            core.flight = .Some(move row)
+        }
+        return
+    }
+    if revoked_in_group(core.followers.view_of(), show, caller) is .Some(index) {
+        revoke_pending_beat(mut core.followers[index])
+        return
+    }
+    if core.ahead is .Some(pending) && revoked_in_group(pending.flights.view_of(), show, caller) is .Some(index) {
+        if core.ahead.take() is .Some(group) {
+            revoke_pending_beat(mut group.flights[index])
+            core.ahead = .Some(move group)
+        }
+    }
+}
+
+priv fn realize_beat(mut core: ControlCore, mut tick: freemix.engine.FrameTick, job: BeatReservation) -> freemix.types.BeatResult
+    needs { freemix.auth.AuthGate } {
+    if core.journal_busy() || core.append_uncertain() || (job.movie.is_some() && !job.ready) { return .Missed }
+    let show = freemix.engine.authority_show_view(core.engine)
+    if show.current_program() != job.program || show.current_preview() != job.preview { return .Changed }
+    if beat_authorize(show, job.owner, job.notice.target).is_err() { return .Revoked }
+    let .Ok(command) = beat_target_command(show, job.notice.target, job.owner.web) else { return .Refused }
+    let result = freemix.types.BeatResult.Refused
+    let events: Vec<freemix.engine.EngineEvent> = []
+    core.engine.runtime_update { mut current =>
+        let step = freemix.engine.step(current, command)
+        if step.accepted() && beat_movie_for(current, step.show) is .Ok(movie) && movie == job.movie {
+            events = move step.events
+            current = move step.show
+            result = .Fired
+        }
+    }
+    for event in events { tick.events.push(event.clone()) }
+    result
+}
+
+priv fn tick_beat(mut core: ControlCore, mut tick: freemix.engine.FrameTick, previous: u64) needs { freemix.auth.AuthGate } {
+    let .Some(before) = core.armed_beat.take() else { return }
+    let job = move before
+    let state = job.window.follow(freemix.engine.authority_show_view(core.engine))
+    job.notice.scheduled_frame = job.window.due
+    if previous.saturating_add(1) != core.now_frame { state = .Missed }
+    if state == .Armed && job.window.due == core.now_frame { state = realize_beat(mut core, mut tick, job) }
+    if state == .Armed {
+        job.ready = false
+        core.armed_beat = .Some(move job)
+        return
+    }
+    core.last_beat = .Some(freemix.types.BeatNotice { state, frame: core.now_frame, ..job.notice })
+    if state != .Fired {
+        tick.diagnostics.push(.RefusedWork { frame: core.now_frame, detail: "armed beat launch ended: ${state}" })
+    }
+}

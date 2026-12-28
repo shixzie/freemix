@@ -82,7 +82,7 @@ test "alerts: Studio explains every control that is off" {
 
 test "counters: Studio says unavailable and why, never zero" {
     let row = freemix.protocol.StatisticsRow { metric: "gpu.busy", unit: "permille", missing: .Some("no_reader") }
-    assert station_row_text(row).en == "Graphics processor: unavailable: FreeMix cannot measure this"
+    assert station_row_text(row).en == "Busiest reporting GPU: unavailable: FreeMix cannot measure this"
     row = freemix.protocol.StatisticsRow { metric: "disk.free", unit: "bytes", subject: "project", value: .Some(5_905_580_032) }
     assert station_row_text(row).es == "Espacio libre project: 5.5 GiB"
     assert station_row_text(freemix.protocol.StatisticsRow { metric: "show.work_p99", unit: "microseconds", value: .Some(1_250) }).en == "Frame work, 99 of 100: 1.2 ms"
@@ -102,6 +102,30 @@ test "counters: Studio says unavailable and why, never zero" {
     assert station_rows(s, data).len() == 10 && !station_off(s, data, .Earlier).en.is_empty()
     for _ in 0..5 { let _ = station_press(mut s, data, .Later, 1) }
     assert s.first == 20 && station_rows(s, data).len() == 3
+}
+
+test "capacity: Studio pages through measured destination rates, hardware jobs and unknown limits" {
+    let page = freemix.protocol.StatisticsPage { at_ms: 1, cost_us: 2, extra: freemix.protocol.ExtraEncodeRow { answer: "unknown", reason: "hardware_encoder" },
+        encoders: [
+            freemix.protocol.EncoderRow { kind: "recorder", id: 1, hardware: true, pace: "behind", encoded_centi_fps: .Some(2_403), queued: 6, dropped: 2 },
+            freemix.protocol.EncoderRow { kind: "stream", id: 4, hardware: false, pace: "measuring" },
+        ] }
+    page.rows.push(freemix.protocol.StatisticsRow { metric: "encoder.hardware_open", unit: "count", value: .Some(2) })
+    for _ in 0..7 { page.rows.push(freemix.protocol.StatisticsRow { metric: "cpu.thread", unit: "core_permille", value: .Some(100) }) }
+    page.rows.push(freemix.protocol.StatisticsRow { metric: "encoder.hardware_limit", unit: "count", missing: .Some("no_reader") })
+    let data = StationData { online: true, page: .Some(page.clone()) }
+    let s = StationState {}
+    let first = station_rows(s, data)
+    assert first.len() == STATION_ROWS && first[0].en.contains("Recorder 1 · hardware · 24.03 fps · behind") && first[0].es.contains("2 perdidos")
+    assert first[1].en.contains("Stream 4 · software · measuring") && !first[1].en.contains("fps")
+    assert first[2].en == "Open hardware encoder jobs: 2"
+    let _ = station_press(mut s, data, .Later, 1)
+    let last = station_rows(s, data)
+    assert last.len() == 1 && last[0].es.starts_with("Límite de sesiones de hardware: no disponible")
+    page.encoders.clear()
+    data.page = .Some(page)
+    station_sync(mut s, data, 2)
+    assert s.first == 0 && station_rows(s, data).len() == 9
 }
 
 test "capacity: Studio never calls an unmeasured encoder free" {

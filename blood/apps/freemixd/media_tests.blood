@@ -72,7 +72,7 @@ test "daemon: monitors serve the committed bus even between clock ticks and the 
                         let pvw = "/api/monitor/preview"
                         let levels = "/api/audio/meters"
                         let media = "/api/media/status"
-                        for path in [pgm.clone(), pvw.clone(), levels.clone(), media.clone()] {
+                        for path in [pgm.clone(), pvw.clone(), levels.clone(), media.clone(), GUIDES_PATH, "${GUIDES_PATH}?room=1"] {
                             assert server.get(path).status == 401
                             assert server.call(http.TestReq.get(path).header("Authorization", "Bearer bad")).status == 401
                         }
@@ -84,6 +84,13 @@ test "daemon: monitors serve the committed bus even between clock ticks and the 
                         assert decoded.w == 320 && decoded.h == 180
                         assert decoded.pixels[0] == 200 && decoded.pixels[1] == 40 && decoded.pixels[2] == 40
                         assert before.body != red.body
+                        let layer = server.call(monitor_request(GUIDES_PATH))
+                        assert layer.status == 200 && layer.header("X-FreeMix-Revision") == .Some("0")
+                        assert layer.header("Content-Type") == .Some("image/png") && layer.header("X-FreeMix-Input").is_none()
+                        let guide = image.decode(layer.body, image.Caps.default())?
+                        assert guide.w == decoded.w && guide.h == decoded.h
+                        assert guide.pixels[3] == 0 && guide.pixels[4 * (90 * 320 + 16) + 3] == 255
+                        assert server.call(monitor_request("${GUIDES_PATH}?room=1")).body == layer.body
                         assert before.body == server.call(monitor_request(pgm)).body
                         let _ = freemix.api.ControlApi.switch_cut(freemix.api.ApiCutRequest {}, .Some("Bearer test-operator-token"))?
                         let after = server.call(monitor_request(pgm))
@@ -93,6 +100,8 @@ test "daemon: monitors serve the committed bus even between clock ticks and the 
                         assert red.header("X-FreeMix-Input") == .Some("2")
                         assert after.header("X-FreeMix-Input") == .Some("2")
                         assert after.body == red.body
+                        let unchanged = server.call(monitor_request(GUIDES_PATH))
+                        assert unchanged.header("X-FreeMix-Revision") == .Some("1") && unchanged.body == layer.body
                         for i in 1..=13 { let _ = DaemonMaintenance.tick(i, i * 33) }
                         let audio = server.call(monitor_request(levels)).json<AudioStatus>()?
                         let status = server.call(monitor_request(media)).json<MediaStatus>()?

@@ -1,0 +1,201 @@
+namespace freemix.desktop
+
+test "input inspection: superimposed RGB waveforms preserve horizontal alignment and white and black levels" {
+    let picture = swatches()
+    let wave = chart(picture.rgba.view_of(), 4, 2, 5)?
+    let parade = chart(picture.rgba.view_of(), 4, 2, 2)?
+    assert wave.width == 4 && wave.height == 128 && parade.width == 20
+    for c in 0..3 {
+        // A channel's brightest primary occupies its own x column. All
+        // channels meet at the white patch and on the black baseline.
+        assert wave.rgba[4 * c + c] == 255 && wave.rgba[4 * c + (c + 1) % 3] < 255
+        for channel in 0..3 { assert parade.rgba[4 * (8 * c + c) + channel] == wave.rgba[4 * c + channel] }
+        assert wave.rgba[12 + c] == 255 && wave.rgba[127 * 4 * 4 + c] == 255
+    }
+    let desk = color_desk()
+    assert look_action(mut desk.look, .Scope(5)) && checked(desk.look, .Scope(5))
+    assert workspace_action(mut desk, .StoreView)
+    let .Ok(views) = workspaces_decode(std.bytes.of_str(workspaces_encode(desk.work.saved)).view_of()) else { return assert false }
+    assert views[station_index(.Color)] is .Some(saved) && saved.look.scope == 5
+}
+
+// Reuse the same hidden window and surface as the real Switcher controls.
+priv fn monitor_window_test(root: Obj, canvas: Surface, before: Vec<Tile>) needs { AppKit } fails { DesktopError } {
+    let desk = color_desk()
+    inspect_inputs(mut desk)
+    assert next_command(mut desk, .Select(3)).is_none()
+    assert look_action(mut desk.look, .Scope(5)) && look_action(mut desk.look, .Sampler)
+    let traffic = pictures_on()
+    let reference = Reference {}
+    let pixels = flat(256, 144, 32, 120, 170)
+    let study = study(pixels.view_of(), false, question(desk.look, false, reference))
+    traffic.preview.buses = monitor_buses(desk, false)
+    desk.preview_image = show_frame(mut traffic.preview, canvas.preview, false, move pixels, desk, 5)
+    assert desk.preview_image && adopt(mut desk, mut traffic, canvas, reference, false, move study)
+    let tiles = layout(desk, AppKit.bounds(root))
+    paint(root, canvas, before, tiles, desk.look)
+    let .Some(label) = AppKit.ax_label_of(canvas.scope) else { fail DesktopError.DiagnosticFailed }
+    assert AppKit.equal(label, ns("Input 44 RGB scope")) && sample_text(desk).contains("#2078AA")
+    assert AppKit.image_of(canvas.scope).is_some() && AppKit.image_of(canvas.preview).is_some()
+    layer_window_test(mut desk, traffic, canvas, tiles, AppKit.bounds(root))
+    assert next_command(mut desk, .Select(6)).is_none()
+    desk.preview_image = expire(mut traffic.preview, canvas.preview, desk.preview_image, desk, 6, desk.look.inspect)
+    assert retire(mut desk, mut traffic, canvas, reference) && desk.sample.is_none()
+    assert AppKit.image_of(canvas.preview).is_none() && AppKit.image_of(canvas.scope).is_none()
+}
+
+test "input inspection: the Color button, source cards and keys never change live Preview" {
+    let area = box_at(0.0, 0.0, 800.0, 560.0)
+    let desk = color_desk()
+    let before = buses(desk)
+    let normal = layout(desk, area)
+    let ticked = true
+    let reference = Reference {}
+    let traffic = pictures_on()
+    let action = hit_center(normal, .Inspect)
+    assert action == shortcut(45, 0, false) && shortcut(45, 0, true) == .Idle
+    provide { std.sys.Clock.Live } {
+        assert consume_workspace(mut desk, mut reference, traffic, action, 0, mut ticked)
+    }
+    assert desk.look.inspect == .Choose && checked(desk.look, .Inspect)
+    let local = layout(desk, area)
+    assert normal.len() == local.len() && hit_center(local, .Cut) == .Idle && hit_center(local, .Mix) == .Idle
+    assert painted_command(mut desk, hit_center(local, .Select(3)), 0, .Choose).is_none()
+    assert desk.look.inspect == .Input(44) && !desk.look.scope_program && !desk.look.sample_program
+    assert monitor_label(desk.look, false).contains("Input 44") && live_menu_title(desk, .SampleBus(false)) == .Some("Sample Input 44")
+    assert live_menu_title(desk, .Select(3)) == .Some("Inspect Input 4")
+    let chosen = layout(desk, area)
+    assert chosen[2].title.contains("INPUT 44") && chosen[2].subtitle == "Camera 4"
+    assert chosen[5].title.contains("PROGRAM") && chosen[5].subtitle == "Camera 1"
+    assert speak(chosen[2]) == chosen[2].hint && chosen[2].hint.contains("Camera 4")
+    assert chosen.any { item => item.action == .Select(3) && speak(item).contains("selected") }
+    assert chosen.any { item => item.action == .ScopeBus(false) && item.title == "IN" && speak(item).contains("Input 44") }
+    for blocked in [Action.Cut, .Mix, .Overlay(3)] { assert next_command(mut desk, blocked).is_none() }
+    assert next_command(mut desk, shortcut(18, 0, false)).is_none() && desk.look.inspect == .Input(41)
+    assert desk.follow.is_none() && desk.pending.is_none() && buses(desk) == before
+    let painted = desk.look.inspect
+    inspect_inputs(mut desk)
+    assert desk.look.inspect == .Off && monitor_label(desk.look, false).contains("Preview")
+    for late in [Action.Select(3), .Cut, .Mix, .Overlay(3)] { assert painted_command(mut desk, late, 0, painted).is_none() }
+    assert painted_command(mut desk, .Select(3), 0) == .Some(.Preview(44))
+}
+
+test "input inspection: viewer selection follows full input IDs and stays local after loss and reconnection" {
+    let desk = online(16)
+    desk.role = "viewer"
+    let status = fixture(16)
+    status.inputs[8].id = 5000000000
+    status.inputs[9].preparing = true
+    desk.status = .Some(status.clone())
+    inspect_inputs(mut desk)
+    assert desk.work.active == .Color && next_command(mut desk, .Next).is_none()
+    assert painted_command(mut desk, .Select(1), 1).is_none() && desk.look.inspect == .Choose
+    assert painted_command(mut desk, .Select(0), 1).is_none() && desk.look.inspect == .Input(5000000000)
+    let tight = box_at(0.0, 0.0, 132.0, 28.5)
+    assert monitor_header(desk, tight, false, GOLD).title.contains("5000000000")
+    let wide_id = color_desk()
+    wide_id.look.inspect = .Input(std.u64.MAX)
+    assert monitor_header(wide_id, tight, false, GOLD).subtitle == "18446744073709551615"
+    status.inputs.reverse()
+    status.revision += 1
+    accept(mut desk, Probe { status: .Some(status.clone()) }, 3, false)
+    assert desk.look.inspect == .Input(5000000000)
+    status.inputs[7].offline = .Some("Lost")
+    accept(mut desk, Probe { status: .Some(status) }, 4, false)
+    assert desk.look.inspect == .Choose
+    assert painted_command(mut desk, .Select(0), 1).is_none() && desk.look.inspect == .Input(48)
+    accept(mut desk, Probe {}, 5, false)
+    assert desk.look.inspect == .Choose
+    accept(mut desk, Probe { status: .Some(fixture(16)), role: "operator" }, 6, false)
+    assert desk.look.inspect == .Choose && next_command(mut desk, .Cut).is_none()
+    assert painted_command(mut desk, .Select(0), 1).is_none() && desk.look.inspect == .Input(49)
+    let other = fixture(16)
+    other.show_name = "Morning edition"
+    accept(mut desk, Probe { status: .Some(other) }, 7, false)
+    assert desk.look.inspect == .Choose && desk.pending.is_none()
+}
+
+test "input inspection: an in-flight command or locked wall stays intact and views do not save an input" {
+    let desk = color_desk()
+    assert next_command(mut desk, .Select(3)) == .Some(.Preview(44))
+    assert next_command(mut desk, .Mix).is_none()
+    inspect_inputs(mut desk)
+    assert desk.look.inspect == .Off && desk.follow == .Some(.Mix)
+    settle_preview(mut desk, 44, fixture(8))
+    assert follow_up(mut desk) == .Some(.Mix(DEFAULT_FAVORITES[0], 74))
+    desk.pending = .None
+    inspect_inputs(mut desk)
+    assert next_command(mut desk, .Select(4)).is_none() && desk.look.inspect == .Input(45)
+    assert workspace_action(mut desk, .StoreView) && current_view(desk).look.inspect == .Off
+    assert workspace_action(mut desk, .RecallView) && desk.look.inspect == .Input(45)
+    assert workspace_action(mut desk, .Workspace(.Switcher)) && desk.look.inspect == .Off
+    assert workspace_action(mut desk, .Workspace(.Color)) && desk.look.inspect == .Off
+    assert workspace_action(mut desk, .RecallView) && desk.look.inspect == .Off
+    assert workspace_action(mut desk, .Workspace(.Wall))
+    desk.work.wall_locked = true
+    inspect_inputs(mut desk)
+    assert desk.work.active == .Wall && desk.look.inspect == .Off && desk.work.wall_locked
+}
+
+test "input inspection: the monitor worker scopes and samples the exact stamped input PNG without a write" {
+    provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Clock.Live } {
+        let desk = color_desk()
+        inspect_inputs(mut desk)
+        let headers = http.ClientHeaders.new()
+        headers.append("X-FreeMix-Revision", "73")?
+        headers.append("X-FreeMix-Input", "44")?
+        let target = "/api/monitor/preview?input=44"
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Target { target }, 200, headers, swatches().to_png()?))
+        let jobs = std.sync.Channel.new<Job>(1)
+        let replies = std.sync.Channel.new<Reply>(1)
+        let feed = Feed {}
+        ask(mut feed, jobs, false, desk, Reference {}, 1)
+        assert !feed.busy && jobs.try_recv().is_err()
+        assert next_command(mut desk, .Select(3)).is_none()
+        assert look_action(mut desk.look, .SampleBus(false))
+        assert look_action(mut desk.look, .SampleAt(false, 2600, 100))
+        ask(mut feed, jobs, false, desk, Reference {}, 2)
+        assert feed.busy
+        jobs.close()
+        worker(test_endpoint(), jobs, replies)
+        let reply = replies.try_recv()
+        replies.close()
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move replies)
+        let .Ok(.Monitor { program, stamp, png, study }) = reply else { return assert false }
+        assert !program && http.ClientStubCtrl.requests().len() == 1 && stamp_matches(feed, desk, false, stamp)
+        assert valid_png(png.view_of()) && valid_png(study.chart.view_of()) && study.asked.inspect == .Input(44)
+        assert study.sample == .Some(Sample { program: false, x: 1, y: 0, width: 4, height: 2,
+            red: 0, green: 255, blue: 0, luma: 71 })
+        desk.sample = study.sample
+        assert sample_text(desk).contains("INPUT 44") && sample_text(desk).contains("#00FF00")
+        assert question(desk.look, true, Reference {}).inspect == .Off
+        assert desk.pending.is_none() && desk.follow.is_none()
+    }
+}
+
+test "input inspection: an old request, tally mismatch or untagged frame cannot supply a reading" {
+    let desk = color_desk()
+    let feed = Feed { buses: buses(desk) }
+    let stamp = Option.Some(MonitorStamp { revision: 73, input: .Some(42) })
+    inspect_inputs(mut desk)
+    assert next_command(mut desk, .Select(1)).is_none()
+    // Same ID as Preview, but the bus composite is not the input picture.
+    assert !stamp_matches(feed, desk, false, stamp)
+    feed.buses = monitor_buses(desk, false)
+    assert stamp_matches(feed, desk, false, stamp)
+    for bad in [MonitorStamp { revision: 73 }, MonitorStamp { revision: 73, input: .Some(41) },
+        MonitorStamp { revision: 72, input: .Some(42) }, MonitorStamp { revision: 74, input: .Some(42) }] {
+        assert !stamp_matches(feed, desk, false, .Some(bad))
+    }
+    let traffic = pictures_on()
+    let hold = Reference {}
+    desk.preview_image = true
+    assert !grab(mut desk, mut hold, traffic, false) && hold.serial == 0
+    traffic.preview.shown = feed.buses
+    traffic.program.buses = monitor_buses(desk, true)
+    assert grab(mut desk, mut hold, traffic, false) && desk.held == "Input 42 Camera 2"
+    assert next_command(mut desk, .Select(3)).is_none() && !stamp_matches(feed, desk, false, stamp)
+    assert !grab(mut desk, mut hold, traffic, false) && hold.serial == 1
+    assert stamp_matches(traffic.program, desk, true, .Some(MonitorStamp { revision: 73, input: .Some(41) }))
+}

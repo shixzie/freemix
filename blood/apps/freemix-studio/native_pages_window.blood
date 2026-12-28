@@ -240,7 +240,9 @@ priv fn native_pass(mut p: NativePanes, mut n: NativeState, page: WindowPage, vi
     if page == .Shortcuts || p.keymap.form.sent.is_some() { paint_keymap(mut p.keymap, native_keys(view, n.feed, chosen), now) }
     match page {
         .Designer => {
-            if designer_frame(mut p.designer, mut n.designer, native_designer_data(view, n.feed), now) is .Some(op) { native_queue(mut n, native_designer_op(op)) }
+            if designer_frame(mut p.designer, mut n.designer, native_designer_data(view, n.feed), now, n.station.scenes) is .Some(op) {
+                native_queue(mut n, native_designer_op(op))
+            }
         }
         .Titles => {
             if title_desk_frame(mut p.titles, mut n.titles, native_title_data(view, n.feed), now) is .Some(op) { native_queue(mut n, native_title_op(op)) }

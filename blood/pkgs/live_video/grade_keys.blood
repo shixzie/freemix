@@ -8,7 +8,8 @@ namespace freemix.live_video
 // nor a point's key without that point of the curve.
 
 priv fn keyed_layer_grade(
-    c: Canvas, show: freemix.engine.ShowState, id: freemix.types.SceneId, layer: freemix.types.LayerId, source: freemix.model.GradeSource,
+    frame: OpacityFrame, c: Canvas, show: freemix.engine.ShowState, id: freemix.types.SceneId, layer: freemix.types.LayerId,
+    source: freemix.model.GradeSource,
 ) -> freemix.model.GradeSource fails { VideoError } {
     let .Some(index) = show.scene_index(id) else { return source }
     let own: Option<freemix.color.GradeKeyed> = .None
@@ -21,13 +22,7 @@ priv fn keyed_layer_grade(
         if seen[n] { fail VideoError.InvalidLayer(layer.value) }
         seen[n] = true
         if own.is_none() {
-            own = .Some((match source {
-                .Inline { values } => values
-                .Library { id: saved } => {
-                    let .Some(entry) = show.grading.grade(saved) else { fail VideoError.InvalidGrade }
-                    entry.grade
-                }
-            }).keyed())
+            own = .Some(grade_source_values(show.grading, source)?.keyed())
             at = .Some(timeline_position(c))
         }
         let keys: Vec<freemix.animation.KeyPoint> = Vec.with_capacity(track.keyframes.len())
@@ -43,5 +38,26 @@ priv fn keyed_layer_grade(
             own = .Some(next)
         }
     }
+    if !frame.adjustments.is_empty() {
+        let (_, first, end) = frame_offsets(frame, c, show, id, layer)
+        shift_grade(mut own, show.grading, source, frame.adjustments[first..end])?
+    }
     if own is .Some(grade) { .Inline { values: freemix.model.grade_values_of(grade) } } else { source }
+}
+
+/// Keyframes supply the base value. A modulation uses the same channel index
+/// and bounds. Missing points and an unassigned LUT do not create a grade.
+priv fn shift_grade(mut own: Option<freemix.color.GradeKeyed>, grading: freemix.model.ProjectGrading,
+    source: freemix.model.GradeSource, changes: [LayerAdjustment]) fails { VideoError } {
+    for change in changes {
+        let .Grade(index) = change.field else { continue }
+        let i = index.to_u64()
+        let limits = freemix.color.grade_key_limits(i)
+        let delta = shifted(change.amount, limits.1 - limits.0)
+        if delta == 0 { continue }
+        let grade = own ?? grade_source_values(grading, source)?.keyed()
+        let .Some(base) = grade.value(i) else { continue }
+        grade.set(i, base + delta)
+        own = .Some(grade)
+    }
 }

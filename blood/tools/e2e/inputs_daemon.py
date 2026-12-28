@@ -3,38 +3,45 @@ import json, os, subprocess, sys, time, urllib.error, urllib.request
 
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
-from inputs_daemon_kit import runs
-from schedule_media import H, W, picture, read_pictures
-from schedule_restart import check, note, ports
+from delay_kit import FPS, WORK, coded, movie_bundle
+from inputs_daemon_kit import freeze_offsets, freeze_track, runs, smooth
+from schedule_media import H, W, picture, read_pictures, read_sound
+from schedule_restart import check, note
 
-WORK, BIN, FPS = os.environ["FM_WORK"], os.environ["FM_BIN"], 30
 MOVIE, FEED, SLIDES, FRAMES, HOLD = 50, 60, 70, 1200, 20
 
 
-def ffmpeg(frames, *out):
-    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-color_range", "tv", "-s", "%dx%d" % (W, H), "-r", str(FPS), "-i", "-", *out], input=b"".join(frames), check=True)
-
-
 def build():
-    bundle = WORK + "/inputs.freemix"
-    subprocess.run([BIN + "/freemix-cli", "new", bundle], check=True, stdout=subprocess.DEVNULL)
+    movie = WORK + "/movie.mp4"
+    coded(9, FRAMES, movie, sound=freeze_track(FRAMES))
+    bundle = movie_bundle("inputs", {"Media": {"asset_uri": "asset://movie.mp4"}}, movie, MOVIE)
     os.makedirs(bundle + "/assets/slides")
-    ffmpeg((picture(9, n) for n in range(FRAMES)), "-c:v", "libx264", "-preset", "veryfast", "-crf", "12", "-g", "12", "-pix_fmt", "yuv420p", bundle + "/assets/movie.mp4")
     for n in range(1, 6):
-        ffmpeg([picture(20 + n, 0)], "-vf", "scale=in_range=tv:out_range=pc,format=rgb24", "-frames:v", "1", bundle + "/assets/slides/s%d.png" % n)
-    with open(bundle + "/project.json") as f:
-        whole = json.load(f)
-    p = whole["project"]
-    p["settings"]["frame_rate"] = {"num": FPS, "den": 1}
-    p["settings"]["video"].update(dims={"width": W, "height": H}, rate={"num": FPS, "den": 1})
-    row, strip = json.loads(json.dumps(p["inputs"][0])), json.loads(json.dumps(p["input_audio_strips"][0]))
-    row.update(id={"value": MOVIE}, name="Movie", kind={"Media": {"asset_uri": "asset://movie.mp4"}})
-    strip["input"] = {"value": MOVIE}
-    p["inputs"].append(row)
-    p["input_audio_strips"].append(strip)
-    with open(bundle + "/project.json", "w") as f:
-        json.dump(whole, f)
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-color_range", "tv", "-s", "%dx%d" % (W, H),
+                        "-i", "-", "-vf", "scale=in_range=tv:out_range=pc,format=rgb24", "-frames:v", "1", bundle + "/assets/slides/s%d.png" % n],
+                       input=picture(20 + n, 0), check=True)
     return bundle
+
+
+def judge_freeze(path, pictures, first, resume):
+    data = subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "frame=media_type,best_effort_timestamp_time,nb_samples", "-of", "json", path])
+    video, audio = [], []
+    for f in json.loads(data)["frames"]:
+        t = round(float(f["best_effort_timestamp_time"]) * 48000)
+        if f["media_type"] == "video":
+            video.append(t)
+        elif f["media_type"] == "audio":
+            audio.append((t, f["nb_samples"]))
+    if not check("picture timestamps increase and sound samples are contiguous across the freeze",
+                 len(video) == len(pictures) > resume + 45 and len(audio) > 1 and all(b > a for a, b in zip(video, video[1:]))
+                 and all(t + n == u for (t, n), (u, _) in zip(audio, audio[1:]))):
+        return
+    # The first sample need not have the same timestamp as the first picture.
+    edge, offsets = freeze_offsets(read_sound(path), [v - audio[0][0] for v in video], pictures, first, resume)
+    check("silent during the freeze, sound returns within 20 ms of the first moving picture",
+          edge is not None and abs(edge) <= 960, "no release" if edge is None else "%.3f ms" % (edge / 48))
+    check("resumed source pulses stay within 20 ms of their numbered pictures",
+          len(offsets) >= 2 and all(abs(v) <= 960 for v in offsets), "ms %s" % [round(v / 48, 3) for v in offsets])
 
 
 class Daemon(show.Daemon):
@@ -101,12 +108,14 @@ def main():
         for name, (p, n) in (("the freeze", frozen), ("the feed", feed)):
             i = next(k for k in range(len(got)) if got[k] == p)
             before, after = got[max(0, i - 20):i], got[i + n:i + n + 20]
-            smooth = lambda x: all(a and b and 0 <= b[1] - a[1] <= 2 for a, b in zip(x, x[1:]))
-            check("around %s every picture is whole and in step" % name, smooth(before) and smooth(after), "%s … %s, then %s" % (before[-1], p, after[0]))
-            check("after %s the movie is where it would have been, within two pictures" % name, after[0] and abs(after[0][1] - p[1] - n) <= 2, "%d pictures held, %d gone by" % (n, after[0][1] - p[1]))
+            if not check("around %s every picture is whole and in step" % name, len(before) == len(after) == 20 and smooth(before) and smooth(after),
+                         "%s … %s, then %s" % (before[-1:], p, after[:1])):
+                continue
+            check("after %s the movie is where it would have been, within two pictures" % name, abs(after[0][1] - p[1] - n) <= 2, "%d pictures held, %d gone by" % (n, after[0][1] - p[1]))
+            if (p, n) == frozen:
+                judge_freeze(d.record, got, i, i + n)
     slides = [(p[0] - 20, n) for p, n in rows if p and p[0] > 20]
     note("slides: " + " ".join("%dx%d" % s for s in slides))
-    middle = slides[1:-1]
     turn = next((i for i, (s, n) in enumerate(slides) if i and s != slides[i - 1][0] % 5 + 1), len(slides))
     first, second = slides[:turn], slides[turn:]
     check("the folder's slides come in the order of their names", len(first) >= 5, [s for s, _ in first])
@@ -117,11 +126,12 @@ def main():
     check("no broken or black picture from the movie to the end of the slides", None not in got[next(i for i, p in enumerate(got) if p):], sum(p is None for p in got[begin:]))
 
 
-try:
-    main()
-finally:
-    for d in show.DAEMONS:
-        if d.p.poll() is None:
-            d.p.kill()
-print("FAIL %d check(s): %s" % (len(show.FAILED), "; ".join(show.FAILED)) if show.FAILED else "PASS inputs_daemon")
-sys.exit(bool(show.FAILED))
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        for d in show.DAEMONS:
+            if d.p.poll() is None:
+                d.p.kill()
+    print("FAIL %d check(s): %s" % (len(show.FAILED), "; ".join(show.FAILED)) if show.FAILED else "PASS inputs_daemon")
+    sys.exit(bool(show.FAILED))

@@ -1,0 +1,17 @@
+namespace freemix_cli_main
+
+test "texture capacity: stats explains the measured layers and only prints a forecast when supplied" {
+    let row = freemix.protocol.StatisticsRow { metric: "texture.sustained", unit: "count", subject: "DXV 1920x1080 60/1", value: .Some(5) }
+    let page = freemix.protocol.StatisticsPage { at_ms: 6000, cost_us: 3, rows: [row.clone()],
+        extra: freemix.protocol.ExtraEncodeRow { answer: "unknown", reason: "no_encoder" } }
+    let measured = statistics_text(page)
+    assert measured.contains("texture.sustained[DXV 1920x1080 60/1] 5 count  layers that actually played together in rehearsal")
+    assert !measured.contains("texture.estimate")
+    page.rows.push(freemix.protocol.StatisticsRow { metric: "texture.estimate", value: .Some(6), ..row })
+    assert statistics_text(page).contains("texture.estimate[DXV 1920x1080 60/1] 6 count  projected with one more layer")
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        let translated = cli_translate(statistics_text(page), "es")
+        assert translated.contains("texture.sustained[DXV 1920x1080 60/1] 5 count  capas que se reprodujeron juntas")
+        assert translated.contains("texture.estimate[DXV 1920x1080 60/1] 6 count  estimación con una capa más")
+    }
+}

@@ -1,0 +1,61 @@
+namespace freemixd_main
+
+priv fn bind_omt_replay(mut launch: OmtLaunch, ids: Vec<u64>) fails { freemix.daemon_arguments.ArgError } {
+    for id in ids {
+        let known = false
+        for g in mut launch.inputs {
+            if g.input != id { continue }
+            if g.replay_vmx || g.preview { fail omt_refuse("--replay-vmx requires one full-size --omt-input per camera") }
+            g.replay_vmx = true
+            known = true
+        }
+        if !known { fail omt_refuse("--replay-vmx has no matching --omt-input") }
+    }
+}
+
+priv fn check_omt_replay(launch: OmtLaunch, c: freemix.daemon_arguments.DaemonConfig)
+    fails { freemix.daemon_arguments.ArgError } {
+    for g in launch.inputs {
+        if g.replay_vmx && (g.preview || !c.replay_inputs.contains(g.input)) {
+            fail omt_refuse("--replay-vmx needs --allow-replay and full-size --omt-input for the same ID")
+        }
+    }
+}
+
+// Equality only. No endpoint, project URL, secret, transient discovered
+// port or source name is stored in the file or included in a refusal.
+priv fn omt_replay_origin(g: OmtInputGrant, project: freemix.model.Project) -> [u64; 2] {
+    let place = if g.name is .Some(name) { "named/${name}" } else { "fixed/${g.port ?? 0}" }
+    let digest = std.crypto.sha256("FreeMix VMX1\n${project.id.value}\n${g.input}\n${g.ip}\n${place}")
+    [std.bytes.load_u64_le(digest[0..], 0), std.bytes.load_u64_le(digest[0..], 8)]
+}
+
+/// Validate the route before the worker can recover or age anything.
+priv fn replay_vmx_sources(o: DaemonRuntimeOptions, p: freemix.model.Project)
+    -> Vec<freemix.replay_io.ReplayVmxSource> fails { MediaError } {
+    if !(o.omt.inputs.any { g => g.replay_vmx }) { return [] }
+    check_omt_launch(o.omt, o.native, p)?
+    let out: Vec<freemix.replay_io.ReplayVmxSource> = []
+    for g in o.omt.inputs {
+        if g.replay_vmx {
+            out.push(freemix.replay_io.ReplayVmxSource { camera: replay_camera(g.input), identity: omt_replay_origin(g, p) })
+        }
+    }
+    move out
+}
+
+/// Only the original launch approval can be armed. A later dynamic
+/// admission cannot adopt that approval even if it reuses an input ID.
+priv fn omt_replay_tick(desk: OmtDesk, mut session: freemix.live_replay.ReplaySession, show: freemix.engine.ShowState, ready: bool)
+    needs { OmtPeers, freemix.live_replay.ReplayDesk } {
+    for feed in desk.feeds {
+        if !feed.replay_vmx { continue }
+        let id = feed.id.value
+        let channels = if ready && omt_still_ours(feed, show) { session.vmx_channels(id) } else { 0u64 }
+        // A worker may refill the queue while this frame drains it.
+        for _ in 0..freemix.network.OMT_READY_PICTURES {
+            let .Some(packet) = OmtPeers.replay(id, channels) else { break }
+            if channels != 0 && packet.generation() == feed.generation { let _ = session.offer_vmx(id, move packet) }
+        }
+    }
+}

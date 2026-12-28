@@ -1,0 +1,141 @@
+namespace freemix.live_effects
+
+/// Install with the other operating system services at the process entry.
+pub bundle WorkerSys = { freemix.picture_ring.Sealed }
+
+priv const STATES: [State; 7] = [State.Starting, .Warming, .On, .Slow, .Waiting, .Disabled, .Closed]
+
+priv fn publish(p: Port, state: State) {
+    for i in 0..STATES.len() { if STATES[i] == state { p.state.store(i, .Release); return } }
+}
+
+// One outstanding picture per slot, including time spent waiting for the
+// show to collect the answer. A cancelled show closes the whole set.
+pub shareable service Effects default Effects.Off {
+    fn free(slot: u64) -> bool
+    fn submit(slot: u64, move request: Request) -> bool
+    fn take(slot: u64) -> Option<Reply>
+    fn edit(slot: u64) -> Option<Edit>
+    fn state(slot: u64) -> State
+    fn release(slot: u64)
+    fn close()
+    fn run(move approvals: Vec<Approval>) -> bool
+}
+
+pub layer Effects.Off: Effects {
+    fn free(_slot: u64) -> bool { false }
+    fn submit(_slot: u64, move _request: Request) -> bool { false }
+    fn take(_slot: u64) -> Option<Reply> { .None }
+    fn edit(_slot: u64) -> Option<Edit> { .None }
+    fn state(_slot: u64) -> State { .Closed }
+    fn release(_slot: u64) {}
+    fn close() {}
+    fn run(move _approvals: Vec<Approval>) -> bool { false }
+}
+
+priv struct Port {
+    busy: std.sync.Atomic<bool>
+    retry: std.sync.Atomic<bool>
+    state: std.sync.Atomic<u64>
+    jobs: std.sync.Channel<Request>
+    done: std.sync.Channel<Reply>
+    edits: std.sync.Channel<Edit>
+}
+
+priv fn ports_for(count: u64) -> Vec<Port> {
+    let ports: Vec<Port> = []
+    if count > MAX_SLOTS { return ports }
+    for _ in 0..count {
+        ports.push(Port {
+            busy: std.sync.Atomic.new<bool>(false), retry: std.sync.Atomic.new<bool>(false), state: std.sync.Atomic.new<u64>(0),
+            jobs: std.sync.Channel.new<Request>(1), done: std.sync.Channel.new<Reply>(1), edits: std.sync.Channel.new<Edit>(1) })
+    }
+    ports
+}
+
+priv fn close_port(p: Port) {
+    std.sync.Channel.close(p.jobs)
+    std.sync.Channel.close(p.done)
+    std.sync.Channel.close(p.edits)
+}
+
+priv fn drop_ports(move ports: Vec<Port>) {
+    std.Vec.drain_with(move ports) { move p =>
+        close_port(p)
+        let Port { busy, retry, state, jobs, done, edits } = move p
+        let _ = std.sync.Atomic.into_inner(move busy)
+        let _ = std.sync.Atomic.into_inner(move retry)
+        let _ = std.sync.Atomic.into_inner(move state)
+        std.sync.Channel.release(move jobs)
+        std.sync.Channel.release(move done)
+        std.sync.Channel.release(move edits)
+    }
+}
+
+priv fn status(p: Port) -> State {
+    if std.sync.Channel.is_closed(p.jobs) { return .Closed }
+    STATES[p.state.load(.Acquire)]
+}
+
+priv fn available(p: Port) -> bool {
+    match status(p) {
+        .Warming | .Slow | .On => !p.busy.load(.Acquire)
+        _ => false
+    }
+}
+
+priv fn offer(p: Port, move request: Request) -> bool {
+    if !available(p) || p.busy.swap(true, .AcqRel) { return false }
+    if p.jobs.try_send(move request).is_ok() { return true }
+    p.busy.store(false, .Release)
+    false
+}
+
+priv fn collect(p: Port) -> Option<Reply> {
+    if std.sync.Channel.is_closed(p.done) { return .None }
+    let .Ok(reply) = p.done.try_recv() else { return .None }
+    p.busy.store(false, .Release)
+    .Some(move reply)
+}
+
+priv fn release_worker(p: Port) {
+    if status(p) == .Disabled { p.retry.store(true, .Release) }
+}
+
+priv fn edit_result(p: Port) -> Option<Edit> { p.edits.try_recv().ok() }
+
+priv fn release_claim(move claim: std.sync.Atomic<bool>) { let _ = std.sync.Atomic.into_inner(move claim) }
+
+pub layer Effects.Live(count: u64): Effects needs { std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.picture_ring.Sealed } {
+    let ports: Vec<Port> = ports_for(count)
+    let claimed: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    defer release_claim(move claimed)
+    defer drop_ports(move ports)
+
+    fn free(slot: u64) -> bool { slot < ports.len() && available(ports[slot]) }
+    fn submit(slot: u64, move request: Request) -> bool {
+        if slot >= ports.len() { return false }
+        offer(ports[slot], move request)
+    }
+    fn take(slot: u64) -> Option<Reply> {
+        if slot >= ports.len() { return .None }
+        collect(ports[slot])
+    }
+    fn edit(slot: u64) -> Option<Edit> {
+        if slot < ports.len() { edit_result(ports[slot]) } else { .None }
+    }
+    fn state(slot: u64) -> State {
+        if slot < ports.len() { status(ports[slot]) } else { .Closed }
+    }
+    fn release(slot: u64) {
+        if slot < ports.len() { release_worker(ports[slot]) }
+    }
+    fn close() { for i in 0..ports.len() { close_port(ports[i]) } }
+    fn run(move approvals: Vec<Approval>) -> bool {
+        if claimed.swap(true, .AcqRel) { return false }
+        provide { freemix.process.Processes.Posix } { supervise(ports, move approvals) }
+    }
+}
+
+/// Run on a worker. Its sole process table and descriptors never cross the desk.
+pub fn serve(move approvals: Vec<Approval>) -> bool needs { Effects } { Effects.run(move approvals) }

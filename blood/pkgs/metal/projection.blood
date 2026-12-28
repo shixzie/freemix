@@ -1,0 +1,101 @@
+namespace freemix.metal
+
+// A host-calculated sample map keeps the same floor at every subpixel
+// boundary as the CPU, including rays that just miss a face of the cube.
+priv const PROJECTION_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct Projection { uint mode, width, height, n, d; };
+static uint4 point(device const uchar4 *src, constant Projection &p, int x, int y, uint face) {
+    if (face == 3u) x = max(0, x);
+    if (face == 2u) x = min(int(p.width) - 1, x);
+    if (x < 0 || y < 0 || x >= int(p.width) || y >= int(p.height)) return uint4(0u);
+    return uint4(src[uint(y) * p.width + uint(x)]);
+}
+
+static uint4 bilinear(device const uchar4 *src, constant Projection &p, int u, int v, uint face) {
+    if (u < -256 || v < -256 || u >= int(p.width * 256u) || v >= int(p.height * 256u)) return uint4(0u);
+    int x = u >> 8, y = v >> 8;
+    uint fx = uint(u & 255), fy = uint(v & 255);
+    uint4 hi = point(src, p, x, y, face) * (256u - fx) + point(src, p, x + 1, y, face) * fx;
+    uint4 lo = point(src, p, x, y + 1, face) * (256u - fx) + point(src, p, x + 1, y + 1, face) * fx;
+    return (hi * (256u - fy) + lo * fy + 32768u) >> 16;
+}
+
+kernel void project_pixels(device const uchar4 *base [[buffer(0)]], device const uchar4 *top [[buffer(1)]],
+                           device uchar4 *out [[buffer(2)]], constant Projection &p [[buffer(3)]],
+                           device const int *q [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if (i >= p.width * p.height) return;
+    uint x = i % p.width, y = i / p.width;
+    uint4 c;
+    if (p.mode == 0u || p.mode == 1u) {
+        int u = p.mode == 0u ? q[x] : q[2u*i];
+        int v = p.mode == 0u ? q[p.width + y] : q[2u*i + 1u];
+        uint4 s = bilinear(top, p, u, v, 0u);
+        c = min(s + (uint4(base[i]) * (255u - s.a) + 127u) / 255u, 255u);
+    } else if (p.mode == 2u) {
+        uint stride = p.width + p.height;
+        uint4 a = bilinear(base, p, q[x], q[p.width + y], 0u);
+        uint4 b = bilinear(top, p, q[stride + x], q[stride + p.width + y], 0u);
+        c = (a * (p.d - p.n) + b * p.n + p.d / 2u) / p.d;
+    } else {
+        uint face = uint(q[2u*x + 1u]);
+        int u = q[2u*x], v = q[2u*p.width + i];
+        c = (face & 1u) ? bilinear(top, p, u, v, face) : bilinear(base, p, u, v, face);
+    }
+    out[i] = uchar4(c);
+}
+"""
+
+@derive(Copy)
+priv enum TwoSource {
+    Blend(MetalBlend)
+    Project { kind: freemix.video.Projection, coordinates: [u8] }
+}
+
+/// Validate the complete map and all arithmetic before taking any buffer.
+priv fn draw_parameters(size: MetalSize, op: TwoSource) -> [u32; 5] fails { MetalError } {
+    match op {
+        .Blend(blend) => {
+            let p = shader_params(size, blend)?
+            [p[0], p[1], p[2], p[3], 0u32]
+        }
+        .Project { kind, coordinates } => {
+            let (header, line) = kind.layout(size.width.to_u64(), size.height.to_u64())
+            check_layout(header + line * size.height.to_u64(), coordinates.len())?
+            match kind {
+                .Fly => [0u32, size.width, size.height, 0, 1]
+                .FlyRotate => [1u32, size.width, size.height, 0, 1]
+                .CrossZoom { numerator, denominator } => {
+                    if denominator == 0 || denominator > METAL_MAX_MIX_DENOMINATOR || numerator > denominator {
+                        fail MetalError.InvalidBlend { detail: "cross zoom ${numerator}/${denominator}" }
+                    }
+                    [2u32, size.width, size.height, numerator, denominator]
+                }
+                .Cube => [3u32, size.width, size.height, 0, 1]
+            }
+        }
+    }
+}
+
+/// One reusable shared buffer. The GPU has completed the previous draw
+/// before the next one can enter the lock.
+priv fn coordinate_buffer(mut e: Engine, size: MetalSize, bytes: u64) -> Obj needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
+    if bytes > e.limit { fail MetalError.FrameTooLarge { bytes, limit: e.limit } }
+    if e.coordinates is .Some(old) {
+        if old.bytes >= bytes { return old.buffer }
+        free_slot(mut e.stats, old)
+        e.coordinates = .None
+    }
+    let slot = new_slot(mut e, size, bytes)?
+    e.coordinates = .Some(slot)
+    slot.buffer
+}
+
+priv fn upload_coordinates(mut e: Engine, size: MetalSize, coordinates: [u8]) -> Obj needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
+    let dest = coordinate_buffer(mut e, size, coordinates.len())?
+    let _ = MetalSys.copy_in(MetalSys.contents(dest), coordinates, coordinates.len())
+    dest
+}

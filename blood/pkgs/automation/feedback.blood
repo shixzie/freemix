@@ -260,6 +260,7 @@ priv fn payload_len(payload: FeedbackPayload) -> u64 {
 priv struct FeedbackSlot {
     binding: FeedbackBinding
     current: Option<FeedbackPayload>
+    active: Option<bool> = .None
     sent: Option<FeedbackPayload>
     touched: bool
     released: bool
@@ -270,6 +271,8 @@ priv struct FeedbackSlot {
 /// Derives coalesced, deduplicated outgoing feedback from typed state observations.
 pub struct FeedbackRouter {
     slots: Vec<FeedbackSlot>
+    /// The first unsent binding gets the next chance at a shared budget.
+    first: u64 = 0
     connected: Vec<str>
     byte_window_start: Map<str, u64>
     byte_used: Map<str, u64>
@@ -325,39 +328,33 @@ pub fn FeedbackRouter.remove(mut r: FeedbackRouter, id: str) -> Option<FeedbackB
 }
 
 pub fn FeedbackRouter.observe_tally(mut r: FeedbackRouter, tally: TallySnapshot) -> () fails { FeedbackError } {
-    let i: u64 = 0
-    while i < r.slots.len() {
-        match r.slots[i].binding.source.clone() {
-            .Activator(rule) => {
-                let normalized = if rule.active(tally) { 1.0 } else { 0.0 }
-                let payload = encode_feedback(r.slots[i].binding.target.clone(), normalized)?
-                r.slots[i].current = .Some(payload)
-            }
-            .Level { .. } => {}
-        }
-        i += 1
+    for slot in mut r.slots {
+        let .Activator(rule) = slot.binding.source else { continue }
+        let on = rule.active(tally)
+        if slot.active == .Some(on) { continue }
+        slot.current = .Some(encode_feedback(slot.binding.target, if on { 1.0 } else { 0.0 })?)
+        slot.active = .Some(on)
     }
+}
+
+// Registration requires increasing, finite endpoints. Clamp before
+// subtracting, and halve both sides if their difference would overflow.
+priv fn feedback_position(value: f64, low: f64, high: f64) -> f64 {
+    if value <= low { return 0.0 }
+    if value >= high { return 1.0 }
+    let span = high - low
+    if span.is_finite() { return (value - low) / span }
+    (value * 0.5 - low * 0.5) / (high * 0.5 - low * 0.5)
 }
 
 pub fn FeedbackRouter.observe_level(mut r: FeedbackRouter, key: str, value: f64) -> u64 fails { FeedbackError } {
     if !value.is_finite() { fail FeedbackError.NonFiniteValue }
     let count: u64 = 0
-    let i: u64 = 0
-    while i < r.slots.len() {
-        match r.slots[i].binding.source.clone() {
-            .Level { key: bound, minimum, maximum } => {
-                if bound == key {
-                    let normalized = if maximum <= minimum { 0.0 }
-                        else { (value - minimum) / (maximum - minimum) }
-                    let clamped = if normalized < 0.0 { 0.0 } else if normalized > 1.0 { 1.0 } else { normalized }
-                    let payload = encode_feedback(r.slots[i].binding.target.clone(), clamped)?
-                    r.slots[i].current = .Some(payload)
-                    count += 1
-                }
-            }
-            .Activator(_) => {}
-        }
-        i += 1
+    for slot in mut r.slots {
+        let .Level { key: bound, minimum, maximum } = slot.binding.source else { continue }
+        if bound != key { continue }
+        slot.current = .Some(encode_feedback(slot.binding.target, feedback_position(value, minimum, maximum))?)
+        count += 1
     }
     count
 }
@@ -462,22 +459,11 @@ pub fn FeedbackRouter.is_touched(r: FeedbackRouter, id: str) -> bool {
 /// Records that the device already shows `value` (in level units) so no echo is sent.
 pub fn FeedbackRouter.acknowledge_level(mut r: FeedbackRouter, id: str, value: f64) -> () fails { FeedbackError } {
     if !value.is_finite() { fail FeedbackError.NonFiniteValue }
-    let i: u64 = 0
-    while i < r.slots.len() {
-        if r.slots[i].binding.id == id {
-            match r.slots[i].binding.source.clone() {
-                .Level { minimum, maximum, .. } => {
-                    let normalized = if maximum <= minimum { 0.0 }
-                        else { (value - minimum) / (maximum - minimum) }
-                    let clamped = if normalized < 0.0 { 0.0 } else if normalized > 1.0 { 1.0 } else { normalized }
-                    let payload = encode_feedback(r.slots[i].binding.target.clone(), clamped)?
-                    r.slots[i].sent = .Some(payload)
-                    return
-                }
-                .Activator(_) => fail FeedbackError.NotALevel { id: id.clone() }
-            }
-        }
-        i += 1
+    for slot in mut r.slots {
+        if slot.binding.id != id { continue }
+        let .Level { minimum, maximum, .. } = slot.binding.source else { fail FeedbackError.NotALevel { id: id.clone() } }
+        slot.sent = .Some(encode_feedback(slot.binding.target, feedback_position(value, minimum, maximum))?)
+        return
     }
     fail FeedbackError.UnknownBinding { id: id.clone() }
 }
@@ -493,7 +479,7 @@ pub fn FeedbackRouter.pending(r: FeedbackRouter) -> u64 {
     let count: u64 = 0
     let i: u64 = 0
     while i < r.slots.len() {
-        if feedback_slot_due(r, r.slots[i].clone()) { count += 1 }
+        if feedback_slot_due(r, r.slots[i]) { count += 1 }
         i += 1
     }
     count
@@ -505,7 +491,7 @@ pub fn FeedbackRouter.drain(mut r: FeedbackRouter, max: u64) -> Vec<FeedbackMess
     let i: u64 = 0
     while i < r.slots.len() {
         if out.len() >= max { break }
-        if feedback_slot_due(r, r.slots[i].clone()) {
+        if feedback_slot_due(r, r.slots[i]) {
             match r.slots[i].current.clone() {
                 .Some(payload) => {
                     r.slots[i].sent = .Some(payload.clone())
@@ -534,97 +520,66 @@ pub fn FeedbackRouter.drain_tick(mut r: FeedbackRouter, now_ms: u64, schedule: F
         deferred_settle: 0
     }
     let per_device: Map<str, u64> = Map.new()
-    let i: u64 = 0
-    while i < r.slots.len() {
-        let device = r.slots[i].binding.device.clone()
-        let current = r.slots[i].current.clone()
-        if feedback_is_connected(r, device) && current is .Some(_) && r.slots[i].current != r.slots[i].sent {
-            if r.slots[i].touched {
-                tick.withheld_touched += 1
-            } else {
-                let blocked: bool = false
-                if r.slots[i].released {
-                    if schedule.settle_after_release_ms > 0 {
-                        if r.slots[i].settle_started_ms is .None {
-                            r.slots[i].settle_started_ms = .Some(now_ms)
-                        }
-                        if r.slots[i].settle_started_ms is .Some(started) {
-                            if now_ms >= started && now_ms - started < schedule.settle_after_release_ms {
-                                tick.deferred_settle += 1
-                                blocked = true
-                            }
-                        }
-                    }
-                }
-                if !blocked && schedule.min_interval_ms > 0 {
-                    if r.slots[i].last_sent_ms is .Some(last) {
-                        if now_ms >= last && now_ms - last < schedule.min_interval_ms {
-                            tick.deferred_interval += 1
-                            blocked = true
-                        }
-                    }
-                }
-                if !blocked {
-                    let emitted = per_device.lookup_str(device) ?? 0
-                    if emitted >= schedule.per_device_budget {
-                        tick.deferred_budget += 1
-                        blocked = true
-                    }
-                }
-                let payload_opt = r.slots[i].current.clone()
-                let bytes = match payload_opt.clone() {
-                    .Some(payload) => payload_len(payload)
-                    .None => 0
-                }
-                let checked = false
-                if !blocked && schedule.per_device_bytes_per_second > 0 {
-                    match r.byte_window_start.lookup_str(device) {
-                        .None => {
-                            r.byte_window_start.insert(device.clone(), now_ms)
-                            r.byte_used.insert(device.clone(), 0)
-                        }
-                        .Some(start) => {
-                            if now_ms < start || now_ms - start >= 1000 {
-                                r.byte_window_start.insert(device.clone(), now_ms)
-                                r.byte_used.insert(device.clone(), 0)
-                            }
-                        }
-                    }
-                    let used_now = r.byte_used.lookup_str(device) ?? 0
-                    if used_now + bytes > schedule.per_device_bytes_per_second {
-                        tick.deferred_bytes += 1
-                        blocked = true
-                    } else {
-                        r.byte_used.insert(device.clone(), used_now + bytes)
-                        checked = true
-                    }
-                }
-                if !blocked {
-                    match payload_opt {
-                        .Some(payload) => {
-                            r.slots[i].sent = .Some(payload.clone())
-                            r.slots[i].last_sent_ms = .Some(now_ms)
-                            r.slots[i].released = false
-                            r.slots[i].settle_started_ms = .None
-                            let prev = per_device.lookup_str(device) ?? 0
-                            per_device.insert(device.clone(), prev + 1)
-                            if !checked && schedule.per_device_bytes_per_second > 0 {
-                                let used_now = r.byte_used.lookup_str(device) ?? 0
-                                r.byte_used.insert(device.clone(), used_now + bytes)
-                            }
-                            tick.messages.push(FeedbackMessage {
-                                device: device.clone()
-                                binding: r.slots[i].binding.id.clone()
-                                payload
-                            })
-                        }
-                        .None => {}
-                    }
-                }
+    let next: Option<u64> = .None
+    if r.first >= r.slots.len() { r.first = 0 }
+    for step in 0..r.slots.len() {
+        let i = step + r.first
+        if i >= r.slots.len() { i -= r.slots.len() }
+        // Most controls do not move. Don't allocate a copy of the port or
+        // payload until this slot is both changed and connected.
+        if r.slots[i].current.is_none() || r.slots[i].current == r.slots[i].sent { continue }
+        if !feedback_is_connected(r, r.slots[i].binding.device) { continue }
+        if r.slots[i].touched {
+            tick.withheld_touched += 1
+            continue
+        }
+        let blocked = false
+        if r.slots[i].released && schedule.settle_after_release_ms > 0 {
+            let start = r.slots[i].settle_started_ms ?? now_ms
+            r.slots[i].settle_started_ms = .Some(start)
+            if now_ms >= start && now_ms - start < schedule.settle_after_release_ms {
+                tick.deferred_settle += 1
+                blocked = true
             }
         }
-        i += 1
+        if schedule.min_interval_ms > 0 && r.slots[i].last_sent_ms is .Some(last) &&
+            now_ms >= last && now_ms - last < schedule.min_interval_ms {
+            tick.deferred_interval += 1
+            blocked = true
+        }
+        let device = r.slots[i].binding.device.clone()
+        let prev = per_device.lookup_str(device) ?? 0
+        if prev >= schedule.per_device_budget {
+            tick.deferred_budget += 1
+            if !blocked && next.is_none() { next = .Some(i) }
+            blocked = true
+        }
+        if blocked { continue }
+        if schedule.per_device_bytes_per_second > 0 {
+            let started = r.byte_window_start.lookup_str(device)
+            if started.is_none() || now_ms < (started ?? 0) || now_ms.saturating_sub(started ?? 0) >= 1_000 {
+                r.byte_window_start.insert(device.clone(), now_ms)
+                r.byte_used.insert(device.clone(), 0)
+            }
+            let used = r.byte_used.lookup_str(device) ?? 0
+            let .Some(payload) = r.slots[i].current else { continue }
+            let bytes = payload_len(payload)
+            if bytes > schedule.per_device_bytes_per_second.saturating_sub(used) {
+                tick.deferred_bytes += 1
+                if bytes <= schedule.per_device_bytes_per_second && next.is_none() { next = .Some(i) }
+                continue
+            }
+            r.byte_used.insert(device.clone(), used + bytes)
+        }
+        let .Some(payload) = r.slots[i].current.clone() else { continue }
+        r.slots[i].sent = .Some(payload.clone())
+        r.slots[i].last_sent_ms = .Some(now_ms)
+        r.slots[i].released = false
+        r.slots[i].settle_started_ms = .None
+        per_device.insert(device.clone(), prev + 1)
+        tick.messages.push(FeedbackMessage { device: move device, binding: r.slots[i].binding.id.clone(), payload: move payload })
     }
+    r.first = next ?? 0
     tick
 }
 

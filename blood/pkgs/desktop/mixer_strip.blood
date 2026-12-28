@@ -76,7 +76,7 @@ priv fn mixer_db(db: f32) -> str {
 }
 
 priv fn mixer_channel_tiles(mut tiles: Vec<Tile>, desk: Desk, r: Rect, level: InputLevel, master: bool) {
-    let name = if master { "Master" } else if desk.status is .Some(status) {
+    let name = if master { switcher_text("Master / Máster", desk.spanish) } else if desk.status is .Some(status) {
         input_name(status, level.input)
     } else { "Input ${level.input}" }
     let bg = if master { BUTTON } else { PANEL }
@@ -85,7 +85,7 @@ priv fn mixer_channel_tiles(mut tiles: Vec<Tile>, desk: Desk, r: Rect, level: In
         name, "", bg, if level.muted { DIM } else { WHITE }, 11.0)
     label.hint = "${name}   ·   RMS ${mixer_db(level.rms_dbfs)} dBFS   ·   Peak ${peak} dBFS"
     tiles.push(move label)
-    let text = if level.muted { "Muted" } else if r.w < 66.0 { peak.clone() } else { "${peak} dB" }
+    let text = if level.muted { switcher_text("Muted / Silenciado", desk.spanish) } else if r.w < 66.0 { peak.clone() } else { "${peak} dB" }
     let ink = if level.muted { DIM } else if level.peak_dbfs >= -1.0 { RED }
         else if level.peak_dbfs >= -9.0 { GOLD } else { WHITE }
     tiles.push(tile(box_at(r.x, r.y + 17.0, r.w, r.h - 36.0), .Idle, "", "", bg, ink, 10.0))
@@ -98,15 +98,15 @@ priv fn mixer_strip(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
         let audio = mixer_audio_area(area)
         mixer_overlays(mut tiles, desk, box_at(area.x, area.y, audio.x - area.x - 4.0, area.h))
         let y = area.y + area.h - 22.0
-        let title = tile(box_at(audio.x, y, 108.0, 22.0), .Idle, "Audio Mixer", "", PANEL, WHITE, 11.0)
+        let title = tile(box_at(audio.x, y, 108.0, 22.0), .Idle, switcher_text("Audio Mixer / Mezclador de audio", desk.spanish), "", PANEL, WHITE, 11.0)
         title.left = true
         tiles.push(move title)
         tiles.push(tile(box_at(audio.x + 108.0, y, audio.w - 108.0, 22.0), .Idle,
-            "RMS  /  Peak     ·     −60 to 0 dBFS", "", PANEL, DIM, 10.0))
+            switcher_text("RMS, Peak · −60 to 0 dBFS / RMS, pico · −60 a 0 dBFS", desk.spanish), "", PANEL, DIM, 10.0))
         let rows = mixer_channels(desk)
         if rows.is_empty() {
             tiles.push(tile(box_at(audio.x, audio.y, audio.w, audio.h - 23.0), .Idle,
-                "Audio meters unavailable", "", PANEL, DIM, 11.0))
+                switcher_text("Audio meters unavailable / Medidores de audio no disponibles", desk.spanish), "", PANEL, DIM, 11.0))
         }
         for i in 0..rows.len() {
             let r = mixer_column(audio, i, rows.len())

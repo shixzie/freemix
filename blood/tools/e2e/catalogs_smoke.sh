@@ -16,9 +16,9 @@ for file in "$D/en.po" "$D/es.po" locale/*.po; do
     msgfmt --check --check-format --statistics -o /dev/null "$file" 2>"$FM_WORK/gettext" || { cat "$FM_WORK/gettext"; fail "msgfmt refuses $file"; }
     echo "ok: msgfmt takes $(basename "$file"): $(tail -1 "$FM_WORK/gettext")"
 done
-# The template has neither Studio's texts without Spanish nor a language, so each file is compared on what it covers.
-msgcmp --use-untranslated "$D/en.po" "$D/messages.pot" 2>"$FM_WORK/gettext" || { tail -5 "$FM_WORK/gettext"; fail "en.po misses messages of the template"; }
-msgcmp --use-untranslated "$D/es.po" "$D/messages.pot" 2>"$FM_WORK/gettext" || { tail -5 "$FM_WORK/gettext"; fail "es.po misses messages of the template"; }
+# A key with an empty translation is still missing.
+msgcmp "$D/en.po" "$D/messages.pot" 2>"$FM_WORK/gettext" || { tail -5 "$FM_WORK/gettext"; fail "en.po misses messages of the template"; }
+msgcmp "$D/es.po" "$D/messages.pot" 2>"$FM_WORK/gettext" || { tail -5 "$FM_WORK/gettext"; fail "es.po misses messages of the template"; }
 echo "ok: msgcmp finds every message of the template in en.po and es.po"
 
 # The files that come with FreeMix pass FreeMix's own check, and cover the pages and the command line.

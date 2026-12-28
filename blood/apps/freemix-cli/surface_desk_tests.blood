@@ -165,3 +165,10 @@ test "surface profiles: agents list, learn and bind under the media grant, and a
         assert DtDaemon.role() == .Operator
     } }
 }
+
+test "visual cue: only visual binding changes request the admin role" {
+    for words in ["device desk Desk graphics", "bind desk button note.1.60 visual.1.1.wash.0.950000"] {
+        assert remote_role(remote_parsed("127.0.0.1:9 surface ${words}")?.action) == .Admin
+    }
+    assert remote_role(remote_parsed("127.0.0.1:9 surface bind desk button note.1.60 shortcut.1")?.action) == .Operator
+}

@@ -1,0 +1,49 @@
+namespace freemix.live_video
+
+/// These two buffers have already been drawn to make the ordinary fade.
+/// Move them to the mixer once, regardless of the number of consumers.
+pub struct VisualPair {
+    pub left: Vec<u8>
+    pub right: Vec<u8>
+    pub progress: u64
+}
+
+pub fn Cache.take_visual_pair(mut cache: Cache, slot: u64, tick: u64) -> Option<VisualPair> {
+    if slot >= cache.visuals.len() || cache.visuals[slot].tick != tick { return .None }
+    cache.visuals[slot].pair.take()
+}
+
+priv fn fade_slot(cache: Cache, c: Canvas, number: u8, from: freemix.switcher.MixSource,
+    to: freemix.switcher.MixSource) -> Option<u64> {
+    let .Input(a) = from else { return .None }
+    let .Input(b) = to else { return .None }
+    for i in 0..cache.visuals.len() {
+        let s = cache.visuals[i]
+        if s.tick != c.tick { continue }
+        let .Some(l) = s.link else { continue }
+        if l.point is .Transition { mix, .. } && mix == number && l.input == a && l.other == .Some(b.value) &&
+            l.width == c.width && l.height == c.height { return .Some(i) }
+    }
+    .None
+}
+
+/// Endpoints are always the switcher's actual sources. During the fade
+/// a missed deadline shows the ordinary fade of the same two pictures.
+priv fn visual_fade(mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], from: freemix.switcher.MixSource, to: freemix.switcher.MixSource,
+    depth: u64, slot: u64, work: TransitionDraw, num: u32, den: u32)
+    -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
+    if !cache.visuals[slot].input.is_empty() {
+        let s = cache.visuals[slot]
+        let data = if s.drawing.is_empty() { s.input.clone() } else { s.drawing.clone() }
+        return generated_video(c.width, c.height, c.rate, c.tick, move data)?
+    }
+    let left = bus_source(mut cache, c, show, project, sources, from, depth + 1)?
+    let right = bus_source(mut cache, c, show, project, sources, to, depth + 1)?
+    let plain = draw_transition(c, work, left, right)?
+    let progress = (num.to_u64() * 1_000_000 + den.to_u64() / 2) / den.to_u64()
+    cache.visuals[slot].pair = .Some(VisualPair { left: move left.data, right: move right.data, progress })
+    if cache.visuals[slot].processed { Raster.rows(mut cache.visuals[slot].drawing, c.width * 4, .OverBlack) }
+    present_visual(mut cache.visuals[slot], mut plain)
+    move plain
+}

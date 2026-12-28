@@ -65,7 +65,9 @@ test "recorder backlog: ticks the show skipped are held in silence, and only fou
         eb_tick(mut d, 105 + 1 + second * 10)
         let most = 4 * d.spec.fps_num / d.spec.fps_den
         assert d.status.silent == 3 + most && d.status.dropped == second * 10 - most
-        assert recorder_sample(d.status).dropped_frames == d.status.dropped + d.status.repeated
+        let sample = recorder_sample(d.status)
+        assert sample.is_valid() && sample.dropped_frames == d.status.dropped + d.status.repeated
+        assert sample.gaps is .Some(g) && g.silent == 3 + most && g.repeated == g.silent && g.missing == second * 10 - most
     }
 }
 

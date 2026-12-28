@@ -36,7 +36,7 @@ priv fn pvt_pass(mut r: PvtRig, ms: u64 = 100) needs { freemix.client.ClientTran
     }
     let names = [(1u64, "Cam"), (40, "Deck"), (41, "Later")].to_vec()
     r.page.names = names
-    if r.link.input != r.page.state.input || r.link.inputs.is_empty() {
+    if r.link.view.input != r.page.state.input || r.link.inputs.is_empty() {
         presenter_link_job(mut r.link, .Show { visible: true, input: r.page.state.input, inputs: [1, 40, 41] }, r.now)
     }
 }
@@ -158,6 +158,8 @@ test "presenter page: a turn without an answer is never sent again, and a viewer
         let r = pvt_open(.Operator)?
         pvt_serve(mut r)?
         assert pvt_press(mut r, SV_NEXT)
+        pvt_serve(mut r, 1)?
+        assert td_sent()?.any { line => line is .Command(_) }
         freemix.client.ClientTransport.reset()
         pvt_pass(mut r)?
         assert !r.page.data.online && r.page.state.out.is_none() && r.page.state.note.en.starts_with("The page may have been turned")
@@ -219,5 +221,87 @@ test "presenter page: another deck starts with its own page, clock and pictures"
         pvt_serve(mut r)?
         assert r.page.state.input == 41 && presenter_line(r.page.state, r.page.data).en == "The slides are not ready yet." && r.page.data.now.is_none()
         assert !pvt_press(mut r, SV_NEXT) && r.turns.is_empty()
+    }
+}
+
+test "presenter page: an automatic turn before the button reaches the server never skips a slide" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = pvt_open(.Operator)?
+        pvt_serve(mut r)?
+        let stamp = r.page.data.stamp
+        assert pvt_press(mut r, SV_NEXT)
+        // The server's slide has advanced but its durable revision has not.
+        r.at = 1
+        pvt_serve(mut r, 4)?
+        assert r.turns.is_empty() && r.page.state.out.is_none() && r.page.data.stamp != stamp
+        assert r.page.state.note == presenter_refusal("revision_conflict") && r.page.state.page == .Some(1)
+        // Unrelated durable changes leave the same page and the new press
+        // carries the revision the server now owns.
+        let here = r.page.data.stamp
+        td_inject(td_program(6, 1))?
+        pvt_serve(mut r, 6)?
+        assert r.page.data.stamp == here && pvt_press(mut r, SV_NEXT)
+        pvt_serve(mut r, 1)?
+        let sent = td_sent()?
+        assert sent.len() == 1 && sent[0] is .Command(c) && c.expected_revision == .Some(6) && c.payload is .PageNavigate { navigation: .Next, .. }
+    }
+}
+
+test "presenter page: a queued turn cannot follow a reselected or replaced deck with the same input number" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = pvt_open(.Operator)?
+        pvt_serve(mut r)?
+        let .Some(order) = presenter_press(mut r.page.state, r.page.data, SV_NEXT, r.now) else { return assert false }
+        presenter_link_job(mut r.link, .Show { visible: true, input: 41, inputs: [1, 40, 41] }, r.now)
+        presenter_link_job(mut r.link, .Show { visible: true, input: 40, inputs: [1, 40, 41] }, r.now)
+        pvt_serve(mut r, 6)?
+        assert r.page.data.stamp != order.stamp && r.page.state.page == .Some(0)
+        presenter_link_job(mut r.link, .Send { epoch: r.page.data.epoch, order }, r.now)
+        pvt_serve(mut r, 3)?
+        assert r.turns.is_empty() && r.page.state.out.is_none() && r.page.state.note == presenter_refusal("revision_conflict")
+        assert pvt_press(mut r, SV_NEXT)
+        // The selection disappears before its current-page check returns.
+        presenter_link_job(mut r.link, .Show { visible: true, input: 40, inputs: [1, 41] }, r.now)
+        assert r.link.view.input == 0 && r.link.ask.is_none() && r.link.view.now.is_none() && r.link.view.slide.is_none()
+        pvt_serve(mut r, 5)?
+        assert r.turns.is_empty() && r.page.state.out.is_none()
+    }
+}
+
+test "presenter page: a mismatched or expired Current answer cannot authorize a turn" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = pvt_open(.Operator)?
+        pvt_serve(mut r)?
+        assert pvt_press(mut r, SV_NEXT)
+        let .Some(ask) = r.link.ask else { return assert false }
+        let .Some(slide) = r.link.view.slide else { return assert false }
+        let message = freemix.protocol.PagedPageMessage { request_id: ask.id.clone(), input: deck_wire(40), page: 1, content: .Slide(slide.clone()) }
+        td_inject(.PagedPage(message.clone()))?
+        pvt_pass(mut r)?
+        assert r.page.state.out.is_some() && r.link.sent.is_none()
+        message.page = 0
+        td_inject(.PagedPage(message))?
+        pvt_pass(mut r, PLUGIN_LINK_ASK_MS)?
+        assert r.page.state.out.is_none() && r.link.sent.is_none()
+        assert !(td_sent()?.any { m => m is .Command(_) })
+    }
+}
+
+test "presenter page: a file label remains when pictures stop and a viewer never sees a cached slide" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = pvt_open(.Operator)?
+        pvt_serve(mut r)?
+        assert pvl_wide(r.page.data.now) > 0 && pvl_wide(r.page.data.after) > 0
+        r.pictures = false
+        pvt_serve(mut r, 40)?
+        assert pvl_wide(r.page.data.now) == 0 && pvl_wide(r.page.data.after) == 0
+        assert presenter_line(r.page.state, r.page.data).en == "Slide 1 of 3: Prices"
+        assert presenter_next(r.page.state, r.page.data).es == "Siguiente: Plans"
+        r.asked.clear()
+        pvt_serve(mut r, 25)?
+        assert r.asked.filter { q => q.slide.is_none() }.len() <= 2
+        r.page.data.role = .Some(.Viewer)
+        assert presenter_notes(r.page.state, r.page.data).is_empty() && presenter_next(r.page.state, r.page.data).en.is_empty()
+        assert !pvt_press(mut r, SV_NEXT)
     }
 }

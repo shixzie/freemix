@@ -91,3 +91,13 @@ test "mixer strip: a full bank and master fit at minimum size" {
         assert r.y >= area.y && r.y + r.h <= area.y + area.h
     }
 }
+
+test "mixer strip: the scale and unavailable state use the selected language" {
+    let desk = online(8)
+    desk.spanish = true
+    let tiles: Vec<Tile> = []
+    mixer_strip(mut tiles, desk, box_at(12.0, 24.0, 776.0, 100.0))
+    assert tiles[10].title == "Mezclador de audio"
+    assert tiles[11].title == "RMS, pico · −60 a 0 dBFS"
+    assert tiles[12].title == "Medidores de audio no disponibles"
+}

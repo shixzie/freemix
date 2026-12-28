@@ -23,6 +23,7 @@ pub fn display_config(c: freemix.protocol.DisplayOutputConfig) -> freemix.model.
             .Exact(m) => .Custom { width: m.width, height: m.height, refresh_millihertz: m.refresh_millihertz },
         },
         scaling: c.scaling, hdr: if c.hdr == .Auto { .Auto } else { .Off },
+        projection: c.projection.clone(), show_guides: c.show_guides,
     }
 }
 
@@ -52,6 +53,7 @@ pub fn editor_display_bindings(entries: [freemix.model.DisplayOutputEntry]) -> V
                         .Exact(freemix.protocol.DisplayMode { width, height, refresh_millihertz }),
                 },
                 scaling: c.scaling, hdr: if c.hdr == .Auto { .Auto } else { .Off },
+                projection: c.projection.clone(), show_guides: c.show_guides,
             }
             out.push(freemix.protocol.DisplayBinding { slot, config })
         }

@@ -1,0 +1,85 @@
+namespace freemix.control
+
+priv fn lock_input(input: u64, locked: bool) -> freemix.protocol.CommandPayload {
+    .SetEditLock { scope: .Input(pc_id(input)), locked }
+}
+
+test "padlock authority: permissions, malformed scopes and stale revisions fail without a receipt" {
+    provide { AatHost } {
+        let core = aat_loose()?
+        let cmd = aat_cmd("lock", .Some(0), lock_input(2, true))?
+        for role in [freemix.protocol.Role.Viewer, .Audio, .Replay, .Operator] {
+            assert control_submit_at(mut core, pc_caller(role), cmd, 0)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+        }
+        let admin = pc_caller(.Admin)
+        let missing = pc_cmd("lock", "lock", lock_input(2, true))
+        assert control_submit_at(mut core, admin, missing, 0)? is .Rejected { reason: .Some(.InvalidCommand), .. }
+        missing.expected_revision = .Some(0)
+        for bad in [0u64, 99u64] {
+            missing.payload = lock_input(bad, true)
+            assert control_submit_at(mut core, admin, missing, 0)? is .Rejected { .. }
+        }
+        assert core.revision() == 0 && !core.receipt_exists("lock") && core.snapshot().edit_locks.inputs.is_empty()
+        let _ = aat_commit(mut core, pc_caller(.Operator), "cut", .Cut)?
+        assert control_submit_at(mut core, admin, cmd, 1)? is .Rejected { reason: .Some(.RevisionConflict), .. }
+        assert !core.receipt_exists("lock") && core.snapshot().edit_locks.inputs.is_empty()
+        let _ = aat_commit(mut core, admin, "lock", lock_input(2, true))?
+        assert core.snapshot().edit_locks.is_input_locked(pc_id(2))
+    }
+}
+
+test "padlock authority: history survives lock changes, reconnect, cuts and a delayed duplicate" {
+    provide { AatHost } {
+        let core = aat_saved()?
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(core.snapshot())
+        let editor = pc_caller(.Graphics)
+        let _ = aat_commit(mut core, editor, "name", rk_input_rename(2))?
+        let undo = pc_cmd("undo", "undo", .Undo { expected_edit: 1 })
+        let first = aat_commit(mut core, editor, "lock", lock_input(2, true))?
+        let locked = core.snapshot().edit_locks
+        assert locked.inputs == [pc_id(2)] && !locked.project
+        assert zc_issue(control_submit_at(mut core, editor, undo, 2)?) == "input_locked"
+        let _ = aat_commit(mut core, pc_caller(.Operator), "cut", .Cut)?
+        history_resume(core, mut replica)?
+        assert replica.last_edit_history is .Some(history) && history.next_undo == .Some(1)
+        let _ = aat_commit(mut core, editor, "unlock", lock_input(2, false))?
+        assert control_submit_at(mut core, editor, aat_cmd("lock", .Some(1), lock_input(2, true))?, 5)? == first
+        assert core.revision() == 4 && core.snapshot().edit_locks.inputs.is_empty()
+        let _ = aat_commit(mut core, editor, "undo", .Undo { expected_edit: 1 })?
+        let _ = aat_commit(mut core, editor, "all", .SetEditLock { scope: .Project, locked: true })?
+        let redo = pc_cmd("redo", "redo", .Redo { expected_edit: 1 })
+        assert zc_issue(control_submit_at(mut core, editor, redo, 6)?) == "project_locked"
+        history_resume(core, mut replica)?
+        assert replica.last_edit_history is .Some(view) && view.next_redo == .Some(1)
+        let _ = aat_commit(mut core, editor, "none", .SetEditLock { scope: .Project, locked: false })?
+        let _ = aat_commit(mut core, editor, "redo", .Redo { expected_edit: 1 })?
+        history_resume(core, mut replica)?
+        assert core.snapshot().desired_program == pc_id(2) && core.show().inputs[1].name == "Night"
+    }
+}
+
+test "padlock authority: expired cursors and journal recovery retain ordered locks and live switching" {
+    provide { AatHost } {
+        let config = pc_config(AAT_ROOT).with_checkpoint_cadence(0, 0)
+        config.retained_batches = 1
+        let core = ControlCore.from_project(config, aat_project()?)?
+        let _ = save_control_project(mut core)?
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(core.snapshot())
+        let admin = pc_caller(.Admin)
+        let _ = aat_commit(mut core, admin, "four", lock_input(4, true))?
+        let _ = aat_commit(mut core, admin, "two", lock_input(2, true))?
+        let _ = aat_commit(mut core, admin, "whole", .SetEditLock { scope: .Project, locked: true })?
+        let _ = aat_commit(mut core, pc_caller(.Operator), "take", .Cut)?
+        history_resume(core, mut replica, true)?
+        let locks = freemix.protocol.EditLockStatus { project: true, inputs: [pc_id(2), pc_id(4)] }
+        assert core.snapshot().edit_locks == locks && core.snapshot().edit_history == freemix.protocol.EditHistoryStatus.empty()
+        let back = recover_control_core(config, AAT_ROOT)?
+        assert back.snapshot().edit_locks == locks && back.snapshot().desired_program == pc_id(2)
+        let _ = aat_commit(mut back, admin, "release", .SetEditLock { scope: .Project, locked: false })?
+        assert zc_issue(control_submit_at(mut back, admin, pc_cmd("rename", "rename", rk_input_rename(2)), 8)?) == "input_locked"
+        let _ = aat_commit(mut back, pc_caller(.Operator), "return", .Cut)?
+        assert back.snapshot().desired_program == pc_id(1)
+    }
+}

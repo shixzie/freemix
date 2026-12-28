@@ -1,0 +1,155 @@
+namespace freemix.devices
+
+// A local diagnostic only. This layer never makes a normal desktop request,
+// even if the user has permitted one. ScreenKit.Mac is the only layer for
+// desktop capture and still checks permission before each survey and start.
+priv fn kit_own_ready(mut h: KitHost, number: u64) needs { std.Unsafe, KitSys } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
+    if number == 0 || number > 0xffff_ffff { fail DeviceError.InvalidSelection }
+    if KitSys.kit_main_thread() == 0 { fail DeviceError.Unsupported }
+    if h.watch.is_none() { h.watch = .Some(kit_own_watch(number)?) }
+    if !kit_own_alive(h.watch, number) { fail DeviceError.Lost }
+    kit_install(mut h)?
+    h.sound = false
+    let cls = KitObj { raw: KitSys.kit_class(c"SCShareableContent") }
+    if !KitSys.answers(cls, KitSys.kit_selector(c"getCurrentProcessShareableContentWithCompletionHandler:")) {
+        fail DeviceError.Unsupported
+    }
+}
+
+priv fn kit_own_refresh(mut h: KitHost, number: u64) -> u64 needs { std.Unsafe, KitSys } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
+    kit_own_ready(mut h, number)?
+    if kit_request(mut h) {
+        let pool = KitSys.kit_pool()
+        defer KitSys.kit_pool_end(pool)
+        KitSys.own_content(KitObj { raw: KitSys.kit_class(c"SCShareableContent") }, KitObj { raw: h.memory })
+    }
+    h.serial
+}
+
+/// Never inspect the displays, applications, or titles in this redacted
+/// answer. Only look at the owner if the number matches.
+priv fn kit_own_list(content: KitObj, serial: u64, number: u64) -> KitInventory needs { KitSys } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
+    let windows = KitSys.windows(content)
+    if KitSys.count(windows) > 2048 { fail DeviceError.Overflow }
+    let out = KitInventory { serial }
+    kit_windows(mut out, windows, .Some(number))
+    if out.windows.len() > 1 { fail DeviceError.Ambiguous }
+    out
+}
+
+/// Records only the identity bound to the desktop-independent window filter.
+@derive(Copy, Eq, Show)
+priv struct KitOwnGrant { number: u64, pid: u64, started: u64 }
+
+priv fn kit_own_matches(g: KitOwnGrant, number: u64, pid: i32, started: u64) -> bool {
+    number > 0 && number <= 0xffff_ffff && g.number == number &&
+        pid > 1 && g.pid == pid.to_u64() && started != 0 && g.started == started
+}
+
+priv fn kit_own_grant(number: u64, pid: i32, started: u64, spec: KitStart) -> Option<KitOwnGrant> {
+    if spec.sound || spec.cursor { return .None }
+    let .Window { window } = spec.target else { return .None }
+    let g = KitOwnGrant { number: window.id, pid: window.app.pid, started: window.app.started }
+    if kit_own_matches(g, number, pid, started) { .Some(g) } else { .None }
+}
+
+priv fn kit_own_start(mut h: KitHost, number: u64, spec: KitStart) -> u64 needs { std.Unsafe, KitSys, Displays } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
+    let pid = KitSys.own_pid()
+    let .Some(grant) = kit_own_grant(number, pid, kit_born(pid), spec) else { fail DeviceError.Denied }
+    kit_own_ready(mut h, number)?
+    // kit_filter checks the process and start time on the exact SCWindow
+    // from the latest answer, again, before it can be used in a stream.
+    kit_stream(mut h, spec, .Some(grant))?
+}
+
+/// One window of this process only, by NSWindow.windowNumber. Available
+/// on macOS 14.4 or newer. No system permission request, audio or cursor.
+pub layer ScreenKit.OwnWindow(number: u64): ScreenKit needs { std.Unsafe, KitSys, Displays } {
+    let state: std.sync.Mutex<KitHost> = std.sync.Mutex.new(KitHost {})
+    defer kit_own_shut(state)
+
+    fn ready() -> bool fails { DeviceError } {
+        state.with { mut h =>
+            kit_own_ready(mut h, number)?
+            false
+        }
+    }
+    fn refresh() -> u64 fails { DeviceError } { state.with { mut h => kit_own_refresh(mut h, number)? } }
+    fn inventory() -> Option<KitInventory> fails { DeviceError } { state.with { mut h => kit_inventory(mut h, .Some(number))? } }
+    fn running(app: KitApp) -> bool { false }
+    fn start(spec: KitStart) -> u64 fails { DeviceError } { state.with { mut h => kit_own_start(mut h, number, spec)? } }
+    fn take(id: u64) -> KitDelivery fails { DeviceError } { state.with { mut h => kit_take(mut h, id, .Some(number))? } }
+    fn stop(id: u64) { kit_stop(state, id) }
+}
+
+/// ScreenCaptureKit can still list a closed window as hidden. Bind the
+/// number once to the actual AppKit object, and observe only its close.
+/// Minimizing or ordering out does not post this notification.
+@derive(Copy)
+priv struct KitWindowLife { window: KitObj, observer: KitObj, center: KitObj }
+
+@target(os: "macos")
+@c_fn("freemix_kit_on_window_close")
+pub fn kit_on_window_close(this: u64, selector: u64, notification: u64) {
+    if this == 0 || notification == 0 { return }
+    provide { KitSys } {
+        let _ = KitSys.kit_swap(0, 1, KitSys.kit_extra(this))
+    }
+}
+
+priv fn kit_own_observer(selector: u64) -> u64 needs { KitSys } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let cls = KitSys.kit_class(c"FreemixOwnWindowLifetime")
+    if cls == 0 {
+        cls = KitSys.kit_class_new(KitSys.kit_class(c"NSObject"), c"FreemixOwnWindowLifetime", 0)
+        if cls == 0 { return 0 }
+        let ok = KitSys.kit_class_method(cls, selector, KitSys.own_closed_fn().raw(), c"v24@0:8@16")
+        KitSys.kit_class_end(cls)
+        if !ok { return 0 }
+    }
+    if !KitSys.kit_answers(cls, selector) { return 0 }
+    // One zeroed word, part of the observer itself. No borrowed block
+    // or address into the application is handed to AppKit.
+    KitSys.kit_instance(cls, 8)
+}
+
+priv fn kit_own_watch(number: u64) -> KitWindowLife needs { std.Unsafe, KitSys } fails { DeviceError } {
+    if !(std.os.target() is .MacOs) { fail DeviceError.Unsupported }
+    let pool = KitSys.kit_pool()
+    defer KitSys.kit_pool_end(pool)
+    let name = kit_constant(KIT_LOADED, c"NSWindowWillCloseNotification")
+    let cls = KitSys.kit_class(c"NSApplication")
+    if name == 0 || cls == 0 { fail DeviceError.Unsupported }
+    let .Some(app) = KitSys.own_app(KitObj { raw: cls }) else { fail DeviceError.Unsupported }
+    let .Some(window) = KitSys.own_window(app, number.to_i64()) else { fail DeviceError.Lost }
+    let .Some(center) = KitSys.own_center(KitObj { raw: KitSys.kit_class(c"NSNotificationCenter") }) else { fail DeviceError.Unsupported }
+    let selector = KitSys.kit_selector(c"freemixOwnWindowWillClose:")
+    let observer = kit_own_observer(selector)
+    if observer == 0 { fail DeviceError.Unsupported }
+    let watch = KitWindowLife { window: KitObj { raw: KitSys.kit_retain(window.raw) }, observer: KitObj { raw: observer }, center }
+    KitSys.own_watch(center, watch.observer, selector, KitObj { raw: name }, window)
+    watch
+}
+
+priv fn kit_own_alive(life: Option<KitWindowLife>, number: u64) -> bool needs { KitSys } {
+    if !(std.os.target() is .MacOs) { return false }
+    let .Some(watch) = life else { return false }
+    KitSys.kit_main_thread() != 0 && KitSys.kit_add(0, KitSys.kit_extra(watch.observer.raw)) == 0 &&
+        KitSys.own_number(watch.window) == number.to_i64()
+}
+
+priv fn kit_own_shut(state: std.sync.Mutex<KitHost>) needs { std.Unsafe, KitSys } {
+    if !(std.os.target() is .MacOs) { return }
+    kit_shut(state)
+    state.with { mut h =>
+        if h.watch.take() is .Some(watch) {
+            KitSys.own_unwatch(watch.center, watch.observer)
+            KitSys.kit_release(watch.observer.raw)
+            KitSys.kit_release(watch.window.raw)
+        }
+    }
+}

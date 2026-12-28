@@ -7,6 +7,21 @@ namespace freemix.compositor
 /// worked on where it is.
 pub fn VideoEffect.in_place(e: VideoEffect) -> bool { e is .Levels { .. } | .BrightnessContrast { .. } | .Saturation { .. } }
 
+/// The two rows of a field pair yield identical pixels in these modes,
+/// including after any pointwise colour changes. Motion detection (3)
+/// depends on the neighbours of the individual row.
+pub fn VideoEffect.pairs_rows(e: VideoEffect) -> bool { e is .Deinterlace { mode } && mode < 3 }
+
+/// End of one independent pass. Each neighbourhood read must see the
+/// finished previous picture. Subsequent colour changes need only its pixel.
+pub fn effect_pass_end(steps: [VideoEffect], first: u64) -> u64 {
+    if first >= steps.len() { return steps.len() }
+    let end = first + 1
+    if steps[first] is .Blur { .. } { return end }
+    while end < steps.len() && steps[end].in_place() { end += 1 }
+    end
+}
+
 /// An effect that is `in_place` on packed pixels.
 pub fn effect_pixels(effect: VideoEffect, mut data: [u8]) {
     let whole = data.len() / 32 * 32

@@ -7,6 +7,49 @@ priv fn gdt_page() -> GbState {
     s
 }
 
+test "grade depth: gamma edits the four power values, changing units leaves the draft and undo alone" {
+    let s = gdt_page()
+    let before = s.values
+    assert !gb_field_hidden(s, .Wheel(4)) && gb_field_hidden(s, .Gamma(0))
+    gb_press(mut s, GB_GAMMA, 1)
+    assert s.gamma && !s.drafted && s.values == before && gb_next(mut s).is_none()
+    assert gb_field_hidden(s, .Wheel(4)) && !gb_field_hidden(s, .Gamma(0))
+    assert gb_button_title(s, GB_GAMMA, "").contains("Gamma")
+    assert gb_type(mut s, .Gamma(0), "1,25") && gb_type(mut s, .Gamma(1), "0.5")
+    assert gb_type(mut s, .Gamma(2), "2.5") && gb_type(mut s, .Gamma(3), "0.8")
+    assert s.editor is .Some(e) && e.document.undo.len() == 4
+    let typed = s.values
+    gb_press(mut s, GB_GAMMA, 2)
+    assert !s.gamma && s.values == typed && s.editor is .Some(e) && e.document.undo.len() == 4
+    assert gb_field_text(s, .Wheel(4)) == "0.8" && gb_field_text(s, .Wheel(5)) == "2"
+    assert gb_field_text(s, .Wheel(6)) == "0.4" && gb_field_text(s, .Wheel(7)) == "1.25"
+    gb_press(mut s, GB_UNDO, 3)
+    assert gb_field_text(s, .Gamma(3)) == "1" && gb_field_text(s, .Gamma(2)) == "2.5"
+    gb_press(mut s, GB_REDO, 4)
+    let .Some(.Set { target, values }) = gbt_sent(mut s, GB_APPLY) else { assert false; return }
+    assert target == .Input { input: 1 }
+    let power = freemix.color.GradeWheel { master: 800_000, red: 2_000_000, green: 400_000, blue: 1_250_000 }
+    assert values.depth is .Some(depth) && depth.wheels is .Some(wheels) && wheels.power == power
+}
+
+test "grade depth: gamma round trips at both limits and refuses unfinished values before a unit switch" {
+    for n in [100_000i32, 100_001, 222_222, 500_000, 999_999, 1_000_000, 1_000_001, 2_345_678, 9_999_998, 9_999_999, 10_000_000] {
+        assert gb_gamma_power(gb_gamma_text(n)) == .Some(n)
+    }
+    let s = gdt_page()
+    gb_press(mut s, GB_GAMMA, 1)
+    for text in ["", "-", "0", "0.09999999", "10.00000001", "1.000000001", "2y"] {
+        assert !gb_type(mut s, .Gamma(0), text)
+        assert !gb_refusal(s, GB_APPLY).is_empty() && gbt_both(gb_refusal(s, GB_GAMMA))
+        gb_press(mut s, GB_GAMMA, 2)
+        assert s.gamma && gb_next(mut s).is_none()
+    }
+    assert gb_type(mut s, .Gamma(0), "2.2")
+    gb_press(mut s, GB_GAMMA, 3)
+    assert !s.gamma && gb_field_text(s, .Wheel(4)) == "0.454545"
+    assert !gb_type(mut s, .Wheel(7), "0") && !gb_refusal(s, GB_GAMMA).is_empty()
+}
+
 test "grade depth: wheels, curves and the LUT are typed into the draft and sent with it" {
     let s = gdt_page()
     assert s.deep && gb_field_open(s, .Wheel(0)) && !gb_field_open(s, .LutMix)

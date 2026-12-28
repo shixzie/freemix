@@ -23,7 +23,8 @@ priv fn place_at(s: ReplayStore, camera: freemix.replay.CameraId, at_ns: i64) ->
 priv fn read_checked(s: ReplayStore, p: Place, from: u64, len: u64, crc: u32, mut out: std.bytes.Bytes)
     needs { std.sys.Fs } fails { ReplayIoError } {
     out.clear()
-    let path = media_path(s.config, media_name(s.media[p.media]))
+    verify_folder(s, s.media[p.media].folder)?
+    let path = media_path(s, s.media[p.media])
     let fd = match (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) {
         .Ok(f) => f,
         .Err(e) => fail io_error("open media", e),
@@ -47,7 +48,15 @@ pub fn ReplayStore.frame_at(s: ReplayStore, camera: freemix.replay.CameraId, at_
     let .Some(p) = place_at(s, camera, at_ns) else { fail ReplayIoError.NoMedia { camera, at_ns } }
     let e = s.media[p.media].entries[p.entry]
     let head = s.media[p.media].head
-    read_checked(s, p, e.offset + BLOCK, pixels_of(head), e.head.video_crc, mut rgba)?
+    if e.head.packet == 0 {
+        read_checked(s, p, e.offset + BLOCK, picture_bytes(head, e.head), e.head.video_crc, mut rgba)?
+    } else {
+        let packet = std.bytes.Bytes.new()
+        read_checked(s, p, e.offset + BLOCK, e.head.packet, e.head.video_crc, mut packet)?
+        if !decode_vmx(head, e.head, packet.view_of(), mut rgba) {
+            fail ReplayIoError.Corrupt { segment: freemix.replay.SegmentId { value: head.segment }, at_ns: e.head.at_ns }
+        }
+    }
     StoredFrame {
         camera, segment: freemix.replay.SegmentId { value: s.media[p.media].id }, width: head.width, height: head.height
         observation: freemix.replay.SourceObservation {
@@ -57,13 +66,29 @@ pub fn ReplayStore.frame_at(s: ReplayStore, camera: freemix.replay.CameraId, at_
     }
 }
 
-/// Fills `out` with `count` stereo samples from position `first` of the camera's audio. Gaps are silent.
-priv fn read_samples(s: ReplayStore, camera: freemix.replay.CameraId, first: i64, count: u64, mut out: Vec<f32>)
+/// A stored segment describes its own width. A stereo destination takes
+/// the first pair, and an absent second pair leaves that part silent.
+priv fn copy_pcm(raw: [u8], stored: u64, channels: u64, from: u64, to: u64, count: u64, mut out: Vec<f32>) {
+    if stored == channels {
+        for k in 0..count * channels {
+            out[to * channels + k] = std.f32.from_bits(std.bytes.load_u32_le(raw, (from * channels + k) * 4))
+        }
+        return
+    }
+    for n in 0..count {
+        for c in 0..2 {
+            out[(to + n) * channels + c] = std.f32.from_bits(std.bytes.load_u32_le(raw, ((from + n) * stored + c) * 4))
+        }
+    }
+}
+
+/// Fills `out` with `count` sample frames from position `first` of the camera's audio. Gaps are silent.
+priv fn read_samples(s: ReplayStore, camera: freemix.replay.CameraId, first: i64, count: u64, channels: u64, mut out: Vec<f32>)
     needs { std.sys.Fs } fails { ReplayIoError } {
     out.clear()
-    for _ in 0..count * 2 { out.push(0.0) }
+    for _ in 0..count * channels { out.push(0.0) }
     let end = first + count.to_i64()
-    if camera.is_recorded() { return decoded_samples(s, camera, first, end, mut out)? }
+    if camera.is_recorded() { return decoded_samples(s, camera, first, end, channels, mut out)? }
     let raw = std.bytes.Bytes.new()
     for i in 0..s.media.len() {
         if s.media[i].head.camera != camera.value { continue }
@@ -82,25 +107,23 @@ priv fn read_samples(s: ReplayStore, camera: freemix.replay.CameraId, first: i64
             let from = std.num.max<i64>(e.sample, first)
             let to = std.num.min<i64>(e.sample + e.head.samples.to_i64(), end)
             if from >= to { continue }
-            let at = e.offset + BLOCK + pixels_of(s.media[i].head)
-            read_checked(s, Place { media: i, entry: n }, at, e.head.samples * 8, e.head.audio_crc, mut raw)?
-            let source = (from - e.sample).to_u64() * 2
-            let target = (from - first).to_u64() * 2
-            for k in 0..(to - from).to_u64() * 2 {
-                out[target + k] = std.f32.from_bits(std.bytes.load_u32_le(raw.view_of(), (source + k) * 4))
-            }
+            let h = s.media[i].head
+            let at = e.offset + BLOCK + picture_bytes(h, e.head)
+            read_checked(s, Place { media: i, entry: n }, at, sound_bytes(h, e.head.samples), e.head.audio_crc, mut raw)?
+            copy_pcm(raw.view_of(), h.channels, channels, (from - e.sample).to_u64(), (from - first).to_u64(), (to - from).to_u64(), mut out)
         }
     }
 }
 
-/// Reads `count` stereo samples of a clip that plays `source` at `speed`, starting `skip` output
+/// Reads `count` interleaved sample frames of a clip that plays `source` at `speed`, starting `skip` output
 /// samples into it. Real time forward is sample exact; anything else is resampled, so its pitch
 /// follows the speed. Call it with a growing `skip` for continuous playback.
 pub fn ReplayStore.audio_at(
     s: ReplayStore, camera: freemix.replay.CameraId, source: freemix.replay.TimelineRange, speed: freemix.replay.ReelSpeed,
-    reverse: bool, skip: u64, count: u64, mut out: Vec<f32>,
+    reverse: bool, skip: u64, count: u64, mut out: Vec<f32>, channels: u64 = 2,
 ) needs { std.sys.Fs } fails { ReplayIoError } {
     out.clear()
+    if channels != 2 && channels != 4 { bad_frame("replay audio needs two or four channels")? }
     if count == 0 { return }
     if count > REPLAY_AUDIO_RATE || skip > 1_000_000_000_000 { bad_frame("audio request is too large")? }
     if speed.numerator == 0 || speed.denominator == 0 || speed.numerator > speed.denominator * freemix.replay.MAX_REEL_SPEED_RATIO ||
@@ -113,18 +136,18 @@ pub fn ReplayStore.audio_at(
     let low = skip * speed.numerator / speed.denominator
     let high = (skip + count - 1) * speed.numerator / speed.denominator + 1
     let first = if reverse { sample_at(source.end_ns) - 1 - high.to_i64() } else { sample_at(source.start_ns) + low.to_i64() }
-    if speed.numerator == speed.denominator && !reverse { return read_samples(s, camera, first, count, mut out)? }
+    if speed.numerator == speed.denominator && !reverse { return read_samples(s, camera, first, count, channels, mut out)? }
     let window: Vec<f32> = []
-    read_samples(s, camera, first, high - low + 1, mut window)?
+    read_samples(s, camera, first, high - low + 1, channels, mut window)?
     for k in skip..skip + count {
         let scaled = k * speed.numerator
         let step = scaled / speed.denominator - low
         let part = (scaled % speed.denominator).to_f64() / speed.denominator.to_f64()
         let a = if reverse { high - low - step } else { step }
         let b = if reverse { a - 1 } else { a + 1 }
-        for c in 0..2 {
-            let x = window[a * 2 + c].to_f64()
-            out.push((x + (window[b * 2 + c].to_f64() - x) * part).to_f32())
+        for c in 0..channels {
+            let x = window[a * channels + c].to_f64()
+            out.push((x + (window[b * channels + c].to_f64() - x) * part).to_f32())
         }
     }
 }

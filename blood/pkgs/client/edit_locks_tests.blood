@@ -1,0 +1,24 @@
+namespace freemix.client
+
+test "padlock replica: events and batches apply together and an unknown input leaves the old locks" {
+    let replica = Replica.new(ts_project_id())
+    replica.install_snapshot(ts_snapshot(5))
+    let locks = freemix.protocol.EditLockStatus { project: false, inputs: [ts_id(2)] }
+    let history = freemix.protocol.EditHistoryStatus.empty()
+    replica.apply_event(ts_event(6, .EditLockChanged { edit_locks: locks.clone(), history }))?
+    assert replica.snapshot is .Some(seen) && seen.edit_locks == locks
+    let batch = ts_batch(7, "edit_lock_changed")
+    let update: freemix.protocol.EventPayload = .EditLockChanged {
+        edit_locks: freemix.protocol.EditLockStatus { project: true, inputs: [ts_id(1), ts_id(2)] }, history,
+    }
+    batch.events[0].payload = std.json.encode(update)
+    let unknown: freemix.protocol.EventPayload = .EditLockChanged {
+        edit_locks: freemix.protocol.EditLockStatus { project: false, inputs: [ts_id(99)] }, history,
+    }
+    batch.events.push(freemix.protocol.DurableEvent { sequence: 1, event_type: unknown.kind(), payload: std.json.encode(unknown) })
+    assert (try replica.apply_durable_batch(batch)).is_err()
+    assert replica.revision == 6 && replica.snapshot is .Some(old) && old.edit_locks == locks
+    let _ = batch.events.try_remove(1)
+    replica.apply_durable_batch(batch)?
+    assert replica.snapshot is .Some(new) && new.edit_locks.project && new.edit_locks.inputs == [ts_id(1), ts_id(2)]
+}

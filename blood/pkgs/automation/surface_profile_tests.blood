@@ -40,6 +40,65 @@ test "surface profiles: every profile makes a valid file that reads back the sam
     }
 }
 
+priv fn pf_players() -> SurfacePlan fails { SurfacePlanError } {
+    let d = SurfaceDocument.empty()
+    d.use_profile(SurfaceProfileUse { profile: .Cdj3000A, id: "left", midi: "CDJ-3000", inputs: [] })?
+    d.use_profile(SurfaceProfileUse { profile: .Cdj3000B, id: "right", midi: "CDJ-3000X", inputs: [] })?
+    SurfaceDocument.read(d.text())?.plan()?
+}
+
+test "surface profiles: CDJ-3000 and CDJ-3000X track search, transport, marks and speeds stay on the assigned replay decks" {
+    let plan = pf_players()?
+    assert plan.layout.devices[0].deck == .A && plan.layout.devices[1].deck == .B && plan.layout.lamps.is_empty()
+    for player in plan.layout.devices { assert player.replay && !player.operator }
+    let desk = SurfaceDesk.new(plan.layout)?
+    for i in 0..2 { desk.connection(i, .Some(1), 0) }
+    let view = sw_view(1)
+    // Play/Pause on both players uses the same channel and note.
+    assert sw_press(mut desk, 0, 0x00, view, 10) == [SurfaceReplayCommand.Play { input: 11, percent: 100 }].to_vec()
+    assert sw_press(mut desk, 1, 0x00, view, 20) == [SurfaceReplayCommand.Play { input: 12, percent: 100 }].to_vec()
+    assert sw_press(mut desk, 0, 0x04, view, 30) == [SurfaceReplayCommand.Cue { input: 11, event: 4 }].to_vec()
+    assert sw_press(mut desk, 1, 0x05, view, 40) == [SurfaceReplayCommand.Cue { input: 12, event: 4 }].to_vec()
+    assert sw_press(mut desk, 1, 0x01, view, 50) == [SurfaceReplayCommand.Pause { input: 12 }].to_vec()
+    assert sw_press(mut desk, 0, 0x23, view, 60) == [SurfaceReplayCommand.MarkIn].to_vec()
+    assert sw_press(mut desk, 0, 0x24, view, 70) == [SurfaceReplayCommand.MarkOut].to_vec()
+    assert sw_press(mut desk, 0, 0x0D, view, 80) == [SurfaceReplayCommand.Create].to_vec()
+    assert sw_press(mut desk, 1, 0x1C, view, 90) == [SurfaceReplayCommand.Play { input: 12, percent: 50 }].to_vec()
+    assert sw_press(mut desk, 1, 0x09, view, 100) == [SurfaceReplayCommand.Play { input: 12, percent: 100 }].to_vec()
+    // Channel 2 and the Delete button are both unbound.
+    desk.receive(0, 1, b"\x91\x00\x7F\x00\x00\x90\x10\x7F\x10\x00", 110)
+    assert desk.orders(view, 110, false).is_empty()
+}
+
+test "surface profiles: CDJ selectors jog by exact clicks, platters shuttle independently and disconnect pauses only one deck" {
+    let w = sw_wheels(pf_players()?)
+    // Selector reports signed counts up to 30. The selection is immaterial.
+    w.receive(0, 1, b"\xB0\x4F\x1E", 33)
+    w.receive(1, 1, b"\xB0\x4F\x62", 33)
+    w.follow(.B)
+    assert sw_frame(mut w, 1) == [sw_jog(0, .A, 30), sw_jog(1, .B, -30)].to_vec()
+    // Platter on A, rim on B. Zero here is full reverse.
+    w.receive(0, 1, b"\xB0\x10\x7F", 66)
+    w.receive(1, 1, b"\xB0\x30\x00", 66)
+    assert sw_frame(mut w, 2) == [sw_ring(0, .A, 4_000), sw_ring(1, .B, -4_000)].to_vec()
+    w.connection(1, .None)
+    assert sw_frame(mut w, 3) == [sw_ring(1, .B, 0)].to_vec()
+    w.connection(1, .Some(2))
+    w.receive(1, 1, b"\xB0\x30\x00", 132)
+    w.receive(0, 1, b"\xB0\x10\x40", 132)
+    assert sw_frame(mut w, 4) == [sw_ring(0, .A, 0)].to_vec()
+    w.receive(1, 2, b"\xB0\x4F\x01", 165)
+    assert sw_frame(mut w, 5) == [sw_jog(1, .B, 1)].to_vec()
+}
+
+test "surface profiles: two CDJ decks require distinct MIDI ports and a failed assignment changes nothing" {
+    let d = pf_use(.Cdj3000A, 0)?
+    let before = d.text()
+    let other = SurfaceProfileUse { profile: .Cdj3000B, id: "second", midi: "Desk", inputs: [] }
+    assert (try d.use_profile(other)) is .Err(.File(.Device { row: 2, problem: .Link }))
+    assert d.text() == before && d.plan()?.layout.devices[0].deck == .A
+}
+
 test "surface profiles: a Mackie Control transcript moves strips, Master, auxes, mutes and the replay deck" {
     let plan = pf_use(.Mackie, 8, true)?.plan()?
     let desk = SurfaceDesk.new(plan.layout)?

@@ -57,28 +57,45 @@ priv fn bars_again(mut cache: Cache, c: Canvas, id: u64) -> Option<freemix.types
     .Some(move last.frame)
 }
 
-/// Whether nothing between the generator and the scene can have changed or replaced this layer's pixels.
-priv fn gives_back(cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
-    sources: [freemix.render.SourceFrame], scene: freemix.types.SceneId, layer: freemix.model.Layer) -> bool {
-    let .Input { id } = layer.source else { return false }
-    let .Some(index) = show.input_index(id) else { return false }
+/// Only a generator's own unchanged frame can be drawn from its parameters
+/// or returned to the CPU cache. In particular a held pattern may be showing
+/// a marker from a different tick. A still always needs a byte comparison.
+priv fn scene_pixels(cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], scene: freemix.types.SceneId, layer: freemix.model.Layer) -> freemix.compositor.LayerPixels {
+    let .Input { id } = layer.source else { return .Frame }
+    let .Some(index) = show.input_index(id) else { return .Frame }
     let row = show.inputs[index]
-    // The marks of the smallest pattern overlap, and a declared solid is no pattern.
-    let pattern = row.source is .Bars && c.width >= 64 && c.height >= 32 && !project.inputs.any({ p => p.id == id })
-    (row.source is .Color { .. } || pattern) && !is_alias(row) && !row.lifecycle.closed && !row.lifecycle.paused &&
-        !cache.providers.contains(id) && !sources.any({ s => s.input == id.value }) &&
-        layer.key is .None && layer.matte is .None && layer.effects.is_empty() &&
-        !show.grading.inputs.any({ g => g.input == id }) &&
-        !show.grading.layers.any({ g => g.target.scene == scene && g.target.layer == layer.id })
+    if row.lifecycle.closed || is_alias(row) || bus_feed(row).is_some() { return .Frame }
+    if row.frozen || row.lifecycle.paused || row.saved_kind is .Some(.Image { .. } | .Slideshow { .. } | .Document { .. }) {
+        return .Still { input: id.value }
+    }
+    if !(row.source is .Color { .. } | .Bars) || cache.providers.contains(id) || sources.any({ s => s.input == id.value }) ||
+        layer.key.is_some() || layer.matte.is_some() || !layer.effects.is_empty() ||
+        show.grading.inputs.any({ g => g.input == id }) ||
+        show.grading.layers.any({ g => g.target.scene == scene && g.target.layer == layer.id }) { return .Frame }
+    if row.source is .Color { r, g, b, a } { return .Solid(freemix.compositor.Rgba8.new(r, g, b, a)) }
+    // A saved simulated input can be a solid even though the engine says Bars.
+    for item in project.inputs {
+        if item.id != id { continue }
+        let .Simulated { video, .. } = item.kind else { return .Frame }
+        if video is .Solid { red, green, blue, alpha } { return .Solid(freemix.compositor.Rgba8.new(red, green, blue, alpha)) }
+        break
+    }
+    // Smaller pictures are resampled from the minimum size.
+    if c.width < freemix.sim.SIM_VIDEO_MIN_WIDTH || c.height < freemix.sim.SIM_VIDEO_MIN_HEIGHT { return .Frame }
+    let (x, y) = freemix.sim.sim_marker_origin(c.frame, c.width, c.height)
+    .Bars { frame: c.frame, input: id.value, marker_x: x.to_u32(), marker_y: y.to_u32() }
 }
 
-/// Keeps the raster of an input for the next frame. The caller checked `gives_back`.
-priv fn give_back(mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, id: freemix.types.InputId,
+/// Keeps the raster of a generator for the next frame, under its actual colour or marker.
+priv fn give_back(mut cache: Cache, c: Canvas, pixels: freemix.compositor.LayerPixels,
     move frame: freemix.types.RawVideo) {
-    let .Some(index) = show.input_index(id) else { return }
-    if !generated_size(c, frame) { return }
-    let color: Option<[u8; 4]> = if show.inputs[index].source is .Color { r, g, b, a } { .Some([r, g, b, a]) } else { .None }
-    let (x, y) = freemix.sim.sim_marker_origin(c.frame, c.width, c.height)
+    if !generated_size(c, frame) || frame.data.len() > GENERATED_KEPT_BYTES { return }
+    let (color, x, y): (Option<[u8; 4]>, u64, u64) = match pixels {
+        .Solid(p) => (.Some([p.r, p.g, p.b, p.a]), 0, 0)
+        .Bars { marker_x, marker_y, .. } => (.None, marker_x.to_u64(), marker_y.to_u64())
+        _ => return
+    }
     let held = frame.data.len()
     for one in cache.generated { held += one.frame.data.len() }
     while cache.generated.len() > 0 && (cache.generated.len() >= GENERATED_KEPT || held > GENERATED_KEPT_BYTES) {

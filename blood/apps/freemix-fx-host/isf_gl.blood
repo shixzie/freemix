@@ -26,21 +26,21 @@ priv const FRAGMENT_ERROR: u8 = 32
 priv struct Compiler {
     shader: u64, source: u64, compile_shader: u64, shader_status: u64, shader_log: u64, delete_shader: u64
     program: u64, attach: u64, link: u64, program_status: u64, program_log: u64, delete_program: u64
-    gen_arrays: u64, location: u64, uniform: u64, draw: u64
+    gen_arrays: u64, location: u64, uniform: u64, draw: u64, integer: u64, pair: u64, four: u64
 }
 
 priv fn compiler(gl: Gl, mut s: Scratch) -> Compiler needs { FxSys } fails { Stuck } {
     let f: Vec<u64> = []
     for name in ["glCreateShader", "glShaderSource", "glCompileShader", "glGetShaderiv", "glGetShaderInfoLog", "glDeleteShader",
         "glCreateProgram", "glAttachShader", "glLinkProgram", "glGetProgramiv", "glGetProgramInfoLog", "glDeleteProgram",
-        "glGenVertexArrays", "glGetUniformLocation", "glUniform1f", "glDrawArrays"] {
+        "glGenVertexArrays", "glGetUniformLocation", "glUniform1f", "glDrawArrays", "glUniform1i", "glUniform2f", "glUniform4f"] {
         let at = FxSys.egl_find(gl.finder, s.text(name)?)
         if at == 0 { fail Stuck { what: "missing ${name}" } }
         f.push(at)
     }
     Compiler { shader: f[0], source: f[1], compile_shader: f[2], shader_status: f[3], shader_log: f[4], delete_shader: f[5],
         program: f[6], attach: f[7], link: f[8], program_status: f[9], program_log: f[10], delete_program: f[11],
-        gen_arrays: f[12], location: f[13], uniform: f[14], draw: f[15] }
+        gen_arrays: f[12], location: f[13], uniform: f[14], draw: f[15], integer: f[16], pair: f[17], four: f[18] }
 }
 
 priv fn succeeded(mut s: Scratch, query: u64, object: u32, key: u32) -> bool needs { FxSys } fails { Stuck } {
@@ -61,8 +61,11 @@ priv fn Compiler.stage(c: Compiler, mut s: Scratch, kind: u32, text: str) -> u32
     let shader = FxSys.gl_is(c.shader, kind)
     if shader == 0 { fail Stuck { what: "glCreateShader failed" } }
     errdefer FxSys.gl_one(c.delete_shader, shader)
+    let source = memory(text.len() + 1)?
+    defer FxSys.fx_free(source)
+    let _ = FxSys.fx_put(source, std.bytes.of_str(text), text.len())
     let list: Vec<u8> = []
-    list.push_u64_le(s.text(text)?)
+    list.push_u64_le(source)
     FxSys.gl_source(c.source, shader, 1, s.put(list)?, 0)
     FxSys.gl_one(c.compile_shader, shader)
     if !succeeded(mut s, c.shader_status, shader, 0x8b81)? {
@@ -73,19 +76,7 @@ priv fn Compiler.stage(c: Compiler, mut s: Scratch, kind: u32, text: str) -> u32
     shader
 }
 
-@derive(Copy)
-priv struct Generator { program: u32, ink: i32, time: i32, initial: f32 }
-
-priv fn Compiler.candidate(c: Compiler, mut s: Scratch, edit: bool) -> Generator needs { FxSys } fails { Stuck } {
-    let text = if edit { std.text.replace(GENERATOR, "ink, TIME", "unknownInk, TIME") } else { GENERATOR }
-    let plan = freemix.effects.parse_isf(text, TEST_WIDTH, TEST_HEIGHT) catch { why => fail Stuck { what: why.detail } }
-    if plan.passes.len() != 1 || plan.inputs.len() != 1 { fail Stuck { what: "expected one pass and one input" } }
-    let .Float { range } = plan.inputs[0].kind else { fail Stuck { what: "expected a float" } }
-    let .Some(initial) = range.initial else { fail Stuck { what: "missing initial ink" } }
-    let name = plan.inputs[0].name
-    let body = text[plan.body_offset..text.len()]
-    let prefix = "#version 410 core\nout vec4 pixel;\n#define gl_FragColor pixel\nuniform float TIME;\nuniform float ${name};\n"
-    let frag = "${prefix}#line ${plan.body_line}\n${body}"
+priv fn link_fragment(c: Compiler, mut s: Scratch, frag: str) -> u32 needs { FxSys } fails { Stuck } {
     let vertex = c.stage(mut s, VERTEX_STAGE, VERTEX)?
     defer FxSys.gl_one(c.delete_shader, vertex)
     let fragment = c.stage(mut s, FRAGMENT_STAGE, frag)?
@@ -97,10 +88,14 @@ priv fn Compiler.candidate(c: Compiler, mut s: Scratch, edit: bool) -> Generator
     FxSys.gl_two(c.attach, program, fragment)
     FxSys.gl_one(c.link, program)
     if !succeeded(mut s, c.program_status, program, 0x8b82)? { fail Stuck { what: diagnostic(mut s, c.program_log, program)? } }
-    let ink = FxSys.gl_location(c.location, program, s.text(name)?)
-    let time = FxSys.gl_location(c.location, program, s.text("TIME")?)
-    if ink < 0 || time < 0 { fail Stuck { what: "missing generator uniform" } }
-    Generator { program, ink, time, initial: initial.to_f32() }
+    program
+}
+
+priv fn candidate(gl: Gl, mut s: Scratch, sheet: Sheet, edit: bool) -> Shader needs { FxSys, std.sys.Fs } fails { Stuck } {
+    let text = if edit { std.text.replace(GENERATOR, "ink, TIME", "unknownInk, TIME") } else { GENERATOR }
+    let values: Vec<freemix.effects.FxValue> = []
+    let images: Vec<Pinned> = []
+    build_shader(gl, mut s, text, values, sheet, .Some(0), images)?
 }
 
 priv fn compare_grid(pixels: [u8], blue: u64, alpha: u64) -> u64 fails { Stuck } {
@@ -120,15 +115,19 @@ priv fn compare_grid(pixels: [u8], blue: u64, alpha: u64) -> u64 fails { Stuck }
     worst
 }
 
-priv fn render_grid(gl: Gl, c: Compiler, good: Generator, time: f32, ink: f32, blue: u64, alpha: u64)
-    needs { FxSys, std.sys.Stdio } fails { Stuck } {
+priv fn render_grid(gl: Gl, good: Shader, time: f32, ink: f32, blue: u64, alpha: u64)
+    needs { FxSys, std.sys.Stdio, std.sys.Clock } fails { Stuck } {
     let size = TEST_WIDTH * TEST_HEIGHT * 4
     let raw = memory(size)?
     let top = memory(size)?
-    FxSys.gl_one(gl.program, good.program)
-    FxSys.gl_float(c.uniform, good.ink, ink)
-    FxSys.gl_float(c.uniform, good.time, time)
-    FxSys.gl_arrays(c.draw, 4, 0, 3)
+    defer { FxSys.fx_free(raw); FxSys.fx_free(top) }
+    let s = Scratch { at: memory(SCRATCH_BYTES)? }
+    defer FxSys.fx_free(s.at)
+    let none: Vec<Sheet> = []
+    let controls = freemix.effects.FxControls {}
+    if ink != 0.5 { controls.values.push(freemix.effects.FxValue { index: 0, value: ink }) }
+    let sizes: Vec<(u64, u64)> = []
+    render_shader(gl, good, none, ShaderTime { seconds: time.to_f64() }, mut sizes, mut s, controls)?
     FxSys.gl_read(gl.read, 0, 0, TEST_WIDTH.to_i32(), TEST_HEIGHT.to_i32(), RGBA, BYTES, raw)
     let error = FxSys.gl_plain(gl.error)
     if error != 0 { fail Stuck { what: "draw/read OpenGL error ${error}" } }
@@ -141,10 +140,10 @@ priv fn render_grid(gl: Gl, c: Compiler, good: Generator, time: f32, ink: f32, b
     std.sys.Stdio.eprintln("program=${good.program} TIME=${time} ink=${ink} top-left=${first} bottom-right=${last} max_error=${worst}")
 }
 
-priv fn rejected_edit(c: Compiler, mut s: Scratch) needs { FxSys, std.sys.Stdio } fails { Stuck } {
-    match (try c.candidate(mut s, true)) {
+priv fn rejected_edit(gl: Gl, mut s: Scratch, sheet: Sheet) needs { FxSys, std.sys.Stdio, std.sys.Fs } fails { Stuck } {
+    match (try candidate(gl, mut s, sheet, true)) {
         .Ok(other) => {
-            FxSys.gl_one(c.delete_program, other.program)
+            FxSys.gl_one(other.c.delete_program, other.program)
             fail Stuck { what: "the invalid edit compiled" }
         }
         .Err(why) => {
@@ -156,24 +155,19 @@ priv fn rejected_edit(c: Compiler, mut s: Scratch) needs { FxSys, std.sys.Stdio 
     }
 }
 
-priv fn prove_isf_gl() needs { FxSys, freemix.dynlib.Loader, freemix.confine.Kernel, std.sys.Fs, std.sys.Stdio } fails { Stuck } {
-    let report = freemix.confine.confine(freemix.confine.Confinement { profile: .Effects, cpu_seconds: 8 }) catch { why => fail Stuck { what: why.message } }
+priv fn prove_isf_gl() needs { FxSys, freemix.dynlib.Loader, freemix.confine.Kernel, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Stuck } {
+    let report = freemix.confine.confine_software_effect(freemix.confine.Confinement { profile: .Effects, cpu_seconds: 8 }) catch { why => fail Stuck { what: why.message } }
     if !report.missing.is_empty() || !report.calls { fail Stuck { what: "incomplete effects confinement" } }
     std.sys.Stdio.eprintln(report.line())
     let gl = open_gl_here(false)?
     std.sys.Stdio.eprintln(gl.words())
     let s = Scratch { at: memory(SCRATCH_BYTES)? }
-    let c = compiler(gl, mut s)?
     let sheet = gl.sheet(Sheet {}, TEST_WIDTH, TEST_HEIGHT)?
-    FxSys.gl_two(gl.bind_frame, FRAME, sheet.frame)
-    FxSys.gl_view(gl.view, 0, 0, TEST_WIDTH.to_i32(), TEST_HEIGHT.to_i32())
-    FxSys.gl_one(gl.disable, 0x0bd0)
-    FxSys.gl_one(gl.vertices, gl.fresh(c.gen_arrays)?)
-    let good = c.candidate(mut s, false)?
-    defer { FxSys.gl_one(gl.program, 0); FxSys.gl_one(c.delete_program, good.program) }
-    render_grid(gl, c, good, 0.25, good.initial, 128, 64)?
-    rejected_edit(c, mut s)?
-    render_grid(gl, c, good, 0.75, good.initial, 128, 191)?
-    render_grid(gl, c, good, 0.75, 0.25, 64, 191)?
+    let good = candidate(gl, mut s, sheet, false)?
+    defer { FxSys.gl_one(gl.program, 0); FxSys.gl_one(good.c.delete_program, good.program) }
+    render_grid(gl, good, 0.25, 0.5, 128, 64)?
+    rejected_edit(gl, mut s, sheet)?
+    render_grid(gl, good, 0.75, 0.5, 128, 191)?
+    render_grid(gl, good, 0.75, 0.25, 64, 191)?
     std.sys.Stdio.eprintln("PASS ISF GL: 3 x 8x4 RGBA8, line 8 diagnostic, original program retained")
 }

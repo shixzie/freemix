@@ -1,0 +1,68 @@
+namespace freemix_cli_main
+
+// A caller with media access can launch existing bindings but cannot
+// redirect the output or change the saved grid.
+priv fn agent_grid_specs(mut out: Vec<AgentSpec>, quantum: AgentParam) {
+    let edits = freemix.routing.CLIP_GRID_USAGE.replace("clock grid ", "")
+    let mix = freemix.routing.CLIP_MIX_USAGE.replace("clock grid ", "")
+    out.push(agent_spec("clocks.editGrid", "Set the clip grid output, bind pads to inputs or save the look of a layer. Read clocks.list for current settings.", .Graphics, "edit", true, [
+        agent_param("edit", .Text { bytes: 256 }, "${edits} | ${mix}"),
+    ]))
+    out.push(agent_spec("clocks.playGrid", "Play a clip grid pad or column, scrub to hold a movie frame, jump to resume, release, stop or crossfade. Use press IDs from clocks.list. Frames start at zero.", .Operator, "media", true, [
+        agent_param("action", .Text { bytes: 64 }, freemix.routing.CLIP_PLAY_USAGE.replace("clock grid ", "")),
+    ]))
+    out.push(agent_spec("clocks.armGrid", "Arm a pad or a whole clip grid column on a musical boundary. Check clocks.list for input issues and launch status.", .Operator, "media", true, [
+        quantum.clone(),
+        agent_param("column", .Int { low: 1, high: freemix.types.GRID_COLUMNS.to_i64() }, "Grid column."),
+        agent_param("layer", .Int { low: 1, high: freemix.types.GRID_LAYERS.to_i64() }, "Grid layer. Omit to launch every populated pad in this column together.", true),
+    ]))
+}
+
+priv fn agent_grid_command(path: str, args: std.json.Value) -> freemix.protocol.ClockDeskCommand fails { AgentError } {
+    let field = if path == "clocks.editGrid" { "edit" } else { "action" }
+    let words = std.text.split_whitespace(agent_text(args, field)?)
+    let request = freemix.routing.parse_clip_grid(words) catch { _ => fail agent_bad(field) }
+    match request {
+        .Grid { edit } if path == "clocks.editGrid" => .Grid { edit },
+        .PlayGrid { action } if path == "clocks.playGrid" => .PlayGrid { action },
+        _ => fail agent_bad(field),
+    }
+}
+
+priv fn agent_grid_pad(args: std.json.Value) -> freemix.types.BeatTarget fails { AgentError } {
+    let column = agent_ranged(args, "column", 1, freemix.types.GRID_COLUMNS.to_i64())?.to_u64()
+    let layer: Option<u64> = .None
+    if agent_has(args, "layer") { layer = .Some(agent_ranged(args, "layer", 1, freemix.types.GRID_LAYERS.to_i64())?.to_u64()) }
+    .Pad { column, layer }
+}
+
+// Stable IDs must survive a client with floating point JSON numbers.
+@derive(std.Json)
+priv struct AgentGridPad {
+    layer: u64, column: u64, input: str, trigger: freemix.types.ClipTrigger, cycle: freemix.types.ClipCycle,
+    length: u64, speed_milli: i64, beats: u64
+}
+
+@derive(std.Json)
+priv struct AgentGrid { output: str, pads: Vec<AgentGridPad>, layers: Vec<freemix.types.ClipMix> }
+
+@derive(std.Json)
+priv struct AgentGridVoice { layer: u64, column: u64, input: str, press: str, frame: u64, held: bool }
+
+@derive(std.Json)
+priv struct AgentGridIssue { input: str, reason: freemix.types.ClipReason }
+
+@derive(std.Json)
+priv struct AgentGridStatus { grid: AgentGrid, position: u8, voices: Vec<AgentGridVoice>, issues: Vec<AgentGridIssue> }
+
+priv fn agent_grid_view(s: freemix.types.ClipStatus) -> AgentGridStatus {
+    let grid = AgentGrid { output: "${s.grid.output}", layers: s.grid.layers.clone(), pads: [] }
+    for pad in s.grid.pads {
+        grid.pads.push(AgentGridPad { layer: pad.layer, column: pad.column, input: "${pad.input}", trigger: pad.trigger, cycle: pad.cycle,
+            length: pad.length, speed_milli: pad.speed_milli, beats: pad.beats })
+    }
+    let out = AgentGridStatus { grid: move grid, position: s.position, voices: [], issues: [] }
+    for v in s.voices { out.voices.push(AgentGridVoice { layer: v.layer, column: v.column, input: "${v.input}", press: "${v.press}", frame: v.frame, held: v.held }) }
+    for issue in s.issues { out.issues.push(AgentGridIssue { input: "${issue.input}", reason: issue.reason }) }
+    move out
+}

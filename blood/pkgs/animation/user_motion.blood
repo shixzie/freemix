@@ -1,0 +1,145 @@
+/// A reusable selection from one layer or title element. These stay on the
+/// editor computer. They carry no project, target, media or session IDs.
+namespace freemix.animation
+
+@derive(Copy, Eq, Show, std.Json)
+priv struct MotionHandles { x1: u32, y1: i32, x2: u32, y2: i32 }
+
+@derive(Eq, Show, std.Json)
+priv struct MotionKey {
+    time: u32
+    value: i64
+    curve: str
+    @std.Json(omit_empty: true) handles: Option<MotionHandles> = Option.None
+}
+
+@derive(Eq, Show, std.Json)
+priv struct MotionTrack { property: str, rest: i64, keys: Vec<MotionKey> }
+
+@derive(Eq, Show, std.Json)
+pub struct KeyMotion {
+    pub title: bool
+    pub leaving: bool
+    pub span: u32
+    /// Titles play the entrance backwards on exit. This applies title-wide.
+    pub exit_ms: u32
+    priv tracks: Vec<MotionTrack>
+}
+
+// A project export may reduce curves to lines. Keep the handles instead so
+// the same curve can be retimed and edited again on another target.
+priv fn motion_key(k: KeyPoint, start: u32) -> MotionKey {
+    let out = MotionKey { time: k.time - start, value: k.value, curve: k.curve.name() }
+    if k.curve is .Custom(c) {
+        let (x1, y1, x2, y2) = c.control_points()
+        out.handles = .Some(MotionHandles { x1, y1, x2, y2 })
+    }
+    out
+}
+
+priv fn motion_curve(k: MotionKey) -> KeyCurve fails { KeyDeskError } {
+    if k.handles is .Some(h) {
+        if k.curve != "Custom" { fail KeyDeskError.UnknownName }
+        let .Ok(c) = try CubicBezier.new(h.x1, h.y1, h.x2, h.y2) else { fail KeyDeskError.BadValue }
+        return .Custom(c)
+    }
+    for c in KEY_CURVES { if c.name() == k.curve { return c } }
+    fail KeyDeskError.UnknownName
+}
+
+priv fn motion_value(channel: KeyChannel, value: i64) -> i64 fails { KeyDeskError } {
+    if channel.clamp(value) != value { fail KeyDeskError.BadValue }
+    value
+}
+
+priv fn motion_track(t: MotionTrack, kind: KeyKind) -> KeyTrack fails { KeyDeskError } {
+    let .Some(channel) = key_channel_saved(t.property, kind) else { fail KeyDeskError.UnknownName }
+    let _ = motion_value(channel, t.rest)?
+    if t.keys.is_empty() { fail KeyDeskError.Missing }
+    if t.keys.len() > KEY_MAX_TRACK_KEYS { fail KeyDeskError.TooMany }
+    let out = KeyTrack { target: 0, channel, keys: [] }
+    for k in t.keys {
+        out.keys.push(KeyPoint { time: k.time, value: motion_value(channel, k.value)?, curve: motion_curve(k)? })
+    }
+    out
+}
+
+priv fn motion_doc(m: KeyMotion) -> KeyDoc fails { KeyDeskError } {
+    if m.title && m.leaving { fail KeyDeskError.LeavesBackwards }
+    if !m.title && m.exit_ms != 0 { fail KeyDeskError.BadValue }
+    if m.span == 0 { fail KeyDeskError.NoSpan }
+    if m.tracks.len() > KEY_MAX_TRACKS { fail KeyDeskError.TooMany }
+    let d = KeyDoc { kind: if m.title { .Title } else { .Scene }, leave: m.exit_ms }
+    let anchored = false
+    for t in m.tracks {
+        let track = motion_track(t, d.kind)?
+        if d.track_index(0, track.channel).is_some() { fail KeyDeskError.Repeated }
+        if track.keys[0].time == 0 { anchored = true }
+        d.tracks.push(move track)
+    }
+    d.check()?
+    if !anchored || d.last_key() != m.span { fail KeyDeskError.NoSpan }
+    d
+}
+
+/// Check a local preset before adding it to the picker.
+pub fn KeyMotion.check(m: KeyMotion) fails { KeyDeskError } { let _ = motion_doc(m)? }
+
+/// Relative times use scene frames or title milliseconds respectively.
+/// Every mark must be on the chosen target. Never silently omit a channel.
+pub fn KeySession.motion(s: KeySession, target: u64, leaving: bool) -> KeyMotion fails { KeyDeskError } {
+    if !s.can_edit() || s.is_moving() { fail KeyDeskError.Missing }
+    let .Some(t) = s.target(target) else { fail KeyDeskError.Missing }
+    let (start, end) = key_reach(s.marks)
+    if start >= end { fail KeyDeskError.NoSpan }
+    let m = KeyMotion { title: s.kind == .Title, leaving, span: end - start, exit_ms: s.doc.leave, tracks: [] }
+    let count: u64 = 0
+    for row in s.doc.tracks {
+        if row.target != target { continue }
+        let keys = [motion_key(k, start) for k in row.keys if key_marked(s.marks, target, row.channel, k.time)]
+        if keys.is_empty() { continue }
+        if !t.takes(row.channel) { fail KeyDeskError.NotSaved }
+        let .Some(property) = row.channel.saved_name(s.kind) else { fail KeyDeskError.NotSaved }
+        count += keys.len()
+        m.tracks.push(MotionTrack { property, rest: t.rest(s.kind, row.channel, s.canvas), keys: move keys })
+    }
+    if count != s.marks.len() { fail KeyDeskError.Missing }
+    m.check()?
+    m
+}
+
+// Translate positions and rotations around the new resting pose. Scale
+// sizes and opacity proportionally. Color and grade settings are absolute.
+priv fn motion_onto(c: KeyChannel, from: i64, to: i64, value: i64) -> i64 fails { KeyDeskError } {
+    let changed = match c {
+        .X | .Y | .Rotation | .Tilt | .CropX | .CropY => value - from + to
+        .Width | .Height | .CropWidth | .CropHeight | .Opacity => if from == 0 { value } else { round_half_up(value * to, from) }
+        _ => value
+    }
+    motion_value(c, changed)?
+}
+
+priv fn key_motion_apply(mut d: KeyDoc, t: KeyTarget, canvas: (u32, u32), m: KeyMotion, at: u32, duration: u32) -> Vec<KeyMark>
+    fails { KeyDeskError } {
+    let source = motion_doc(m)?
+    if source.kind != d.kind { fail KeyDeskError.NotSaved }
+    if duration == 0 { fail KeyDeskError.NoSpan }
+    if duration.to_u64() + at.to_u64() > d.last_time().to_u64() { fail KeyDeskError.TooLate }
+    let out: Vec<KeyMark> = []
+    for i in 0..source.tracks.len() {
+        let channel = source.tracks[i].channel
+        if !t.takes(channel) { fail KeyDeskError.NotSaved }
+        let rest = motion_value(channel, t.rest(d.kind, channel, canvas))?
+        let keys = key_outside(d, t.id, channel, at, duration)
+        for k in source.tracks[i].keys {
+            let time = at + stretch_frame(k.time, m.span, duration)
+            let value = motion_onto(channel, m.tracks[i].rest, rest, k.value)?
+            keys.push(KeyPoint { time, value, curve: k.curve })
+            out.push(KeyMark { target: t.id, channel, time })
+        }
+        key_place(mut d, KeyTrack { target: t.id, channel, keys: key_ordered(move keys)? })
+    }
+    d.leave = source.leave
+    d.check()?
+    out
+}

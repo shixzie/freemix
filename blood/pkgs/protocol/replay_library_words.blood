@@ -35,7 +35,7 @@ priv fn word_value(word: str, name: str) -> Option<str> {
     .Some(word[name.len() + 1..].clone())
 }
 
-/// A change from the words after `replay`: `tag`, `mark`, `main-angle`, `angles`, `angle-text`, `copy`, `retime` or `bin`. `.None` for
+/// A change from the words after `replay`: `tag`, `mark`, `main-angle`, `angles`, `angle-text`, `copy`, `retime`, `playlist-speed` or `bin`. `.None` for
 /// another command, and an error that says how it is written.
 pub fn replay_library_words(words: Vec<str>) -> Option<Result<ReplayLibraryChange, str>> {
     if words.is_empty() { return .None }
@@ -47,6 +47,7 @@ pub fn replay_library_words(words: Vec<str>) -> Option<Result<ReplayLibraryChang
         "angle-text" => "angle-text needs an event ID, an input ID and a text, or none to clear it",
         "copy" => "copy needs an event ID, and may have an in and an out frame",
         "retime" => "retime needs an event ID, an in frame and an out frame",
+        "playlist-speed" => "playlist-speed needs an event ID and 25, 50, 75 or 100",
         "bin" => "bin needs add NAME, rename BIN NAME, delete BIN, or place|take BIN with events=ID,... or reels=ID,...",
         _ => return .None,
     }
@@ -69,11 +70,20 @@ pub fn replay_library_words(words: Vec<str>) -> Option<Result<ReplayLibraryChang
         "retime" => if words.len() == 4 {
             Option.Some(ReplayLibraryChange.Retime { event: word_id(words, 1), range: word_frames(words) })
         } else { Option<ReplayLibraryChange>.None },
+        "playlist-speed" => playlist_speed_words(words),
         _ => bin_words(words),
     }
     let .Some(c) = change else { return .Some(.Err(how)) }
     if !c.is_valid() { return .Some(.Err(how)) }
     .Some(.Ok(c.clone()))
+}
+
+priv fn playlist_speed_words(words: Vec<str>) -> Option<ReplayLibraryChange> {
+    if words.len() != 3 { return .None }
+    let percent = word_id(words, 2)
+    if percent > 100 { return .None }
+    let speed = ReplaySpeed.from_percent(percent.to_u8()) ?? return .None
+    .Some(.PlaylistSpeed { event: word_id(words, 1), speed })
 }
 
 priv fn tag_words(words: Vec<str>) -> Option<ReplayLibraryChange> {
@@ -171,10 +181,11 @@ pub fn replay_filter_words(words: Vec<str>) -> Result<ReplayEventFilter, str> {
 
 /// `NAME`, then a filter, `play=INPUT` for the angle, `speed=P` and `dissolve=F`. The caller sets the reel's ID.
 pub fn reel_build_words(words: Vec<str>) -> Result<ReelBuild, str> {
-    let how = "build needs a name, then play=INPUT, speed=25|50|75|100, dissolve=F and a filter of ${REPLAY_FILTER_WORDS}"
+    let how = "build needs a name, then play=INPUT and speed=25|50|75|100 or bin=ID and playlist, dissolve=F and a filter of ${REPLAY_FILTER_WORDS}"
     if words.is_empty() { return .Err(how) }
     let b = ReelBuild { reel: 1, name: words[0].clone(), filter: ReplayEventFilter {} }
     for i in 1..words.len() {
+        if words[i] == "playlist" { b.playlist_order = .Some(true); continue }
         let n = std.num.parse_u64(word_value(words[i], "play") ?? word_value(words[i], "speed") ?? word_value(words[i], "dissolve") ?? "") ?? std.u64.MAX
         if words[i].starts_with("play=") { b.angle = .Some(WireInputId { value: n }) }
         else if words[i].starts_with("speed=") {

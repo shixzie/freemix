@@ -29,19 +29,38 @@ priv fn cp_even(n: u64) -> EncoderCounters { cp_row(n * 60, n * 60, 0) }
 
 test "capacity: one more encode is answered from measured numbers or not at all" {
     let m = CapacityMeter.new()
-    assert m.measure(0, [], .Value(100), .Value(9_000)).extra.reason == .NoEncoder
-    let _ = m.measure(1_000_000_000, [cp_even(1)], .Value(2_000), .Value(9_000))
+    assert m.measure(0, [], .Value(100), .Value(9_000), .Some(0)).extra.reason == .NoEncoder
+    let _ = m.measure(1_000_000_000, [cp_even(1)], .Value(2_000), .Value(9_000), .Some(0))
     // 1080p60 costs two cores here, and a quarter more must be idle.
-    let r = m.measure(2_000_000_000, [cp_even(2)], .Value(2_000), .Value(2_500)).extra
+    let r = m.measure(2_000_000_000, [cp_even(2)], .Value(2_000), .Value(2_500), .Some(0)).extra
     assert r.answer == .Yes && r.reason == .Fits && r.cost_permille == .Value(2_000) && r.encoded_pixels_per_second == 1_920 * 1_080 * 60
-    r = m.measure(3_000_000_000, [cp_even(3)], .Value(2_000), .Value(2_499)).extra
+    r = m.measure(3_000_000_000, [cp_even(3)], .Value(2_000), .Value(2_499), .Some(0)).extra
     assert r.answer == .Unknown && r.reason == .Uncertain && r.cost_permille == .Value(2_000)
-    r = m.measure(4_000_000_000, [cp_even(4)], .Unavailable(.NotExposed), .Value(30_000)).extra
+    r = m.measure(4_000_000_000, [cp_even(4)], .Unavailable(.NotExposed), .Value(30_000), .Some(0)).extra
     assert r.answer == .Unknown && r.reason == .NotMeasured && !r.cost_permille.is_known()
-    r = m.measure(5_000_000_000, [EncoderCounters { pixels: 0, ..cp_even(5) }], .Value(2_000), .Value(30_000)).extra
+    r = m.measure(5_000_000_000, [EncoderCounters { pixels: 0, ..cp_even(5) }], .Value(2_000), .Value(30_000), .Some(0)).extra
     assert r.answer == .Unknown && r.reason == .NotMeasured
     r = m.measure(6_000_000_000, [EncoderCounters { hardware: true, ..cp_even(6) }], .Value(20), .Value(30_000)).extra
     assert r.answer == .Unknown && r.reason == .HardwareEncoder
+}
+
+test "capacity: hardware jobs outside a destination cannot be priced from free CPU" {
+    let m = CapacityMeter.new()
+    let used: Gauge = .Value(50)
+    let idle: Gauge = .Value(10_000)
+    let r = m.measure(0, [], used, idle, .Some(1))
+    assert r.extra.answer == .Unknown && r.extra.reason == .HardwareEncoder
+    let _ = m.measure(1_000_000_000, [cp_even(1)], used, idle)
+    r = m.measure(2_000_000_000, [cp_even(2)], used, idle, .Some(1))
+    assert r.extra.reason == .HardwareEncoder && !r.extra.cost_permille.is_known()
+    r = m.measure(3_000_000_000, [cp_even(3)], used, idle, .None)
+    assert r.extra.reason == .NotMeasured && r.extra.answer == .Unknown
+    r = m.measure(4_000_000_000, [EncoderCounters { hardware: true, ..cp_even(4) }], used, idle, .Some(1))
+    assert r.encoders[0].hardware && r.encoders[0].pace == .Measuring && !r.encoders[0].encoded_centi_fps.is_known()
+    r = m.measure(5_000_000_000, [EncoderCounters { hardware: true, ..cp_row(300, 250, 50) }], used, idle, .Some(1))
+    assert r.extra.answer == .No && r.extra.reason == .EncoderBehind
+    r = m.measure(6_000_000_000, [], used, idle, .Some(0))
+    assert r.extra.reason == .NoEncoder
 }
 
 test "capacity: the show's frame time and jitter come from a bounded window" {

@@ -1,0 +1,65 @@
+namespace freemixd_main
+
+// Imports use the same ordered queue and durable receipts as other edits. A
+// single result stays pinned until the server polls, even if other commands
+// have used up the queue's ordinary answer cache. The disk worker holds any
+// staged files and the foreground holds any prepared LUT in the meantime.
+priv struct ImportAppend {
+    caller: freemix.ingress.CallerContext
+    key: str
+    request: str
+    fingerprint: str
+    table: Option<LutLoaded>
+    reply: Option<freemix.protocol.CommandResult> = .None
+}
+
+priv fn import_result(media: std.sync.Mutex<MediaState>, id: str, revision: u64,
+    sent: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>, move table: Option<LutLoaded>)
+    -> freemix.protocol.CommandResult {
+    match sent {
+        .Ok(answer) => {
+            // Install the table with the accepted edit, before its first frame.
+            if answer is .Accepted { .. } && table is .Some(loaded) {
+                media.with { mut live => { let _ = live.video.luts.install(loaded.file, move loaded.table) } }
+            }
+            answer.clone()
+        },
+        .Err(.OutcomeUnknown { .. }) => freemix.control.import_outcome_unknown(id, revision),
+        .Err(_) => import_refusal(id, revision, .Unavailable, "the import could not be confirmed; retry with the same key", true),
+    }
+}
+
+priv fn submit_import(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>, desk: std.sync.Mutex<PeerDesk>,
+    caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, original: Option<str>,
+    lut: Option<freemix.control.LutFileAnswer>, move table: Option<LutLoaded>)
+    -> Option<freemix.protocol.CommandResult>
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk, ZoneFiles } {
+    let scoped = freemix.control.peer_command(caller, cmd, original)
+    let key = scoped.idempotency_key.clone()
+    let fingerprint = scoped.id.clone()
+    let sent = try submit_scoped_peer(state, media, desk, caller, cmd, move scoped, lut, true)
+    if !(sent is .Err(.Pending)) {
+        return .Some(import_result(media, cmd.id, state.with { core => core.revision() }, sent, move table))
+    }
+    desk.with { mut d =>
+        d.importing = .Some(ImportAppend { caller, key, request: cmd.id.clone(), fingerprint, table: move table })
+    }
+    .None
+}
+
+/// The server will collect the answer on a later turn. A different command
+/// already waiting under the same key must never count as this import.
+priv fn answer_import(mut desk: PeerDesk, state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>,
+    answer: PeerAnswer) {
+    if !(desk.importing is .Some(row) && row.key == answer.key && row.reply.is_none()) { return }
+    let .Some(taken) = desk.importing.take() else { return }
+    let pending = move taken
+    let revision = state.with { core => core.revision() }
+    let sent: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> = match answer.result {
+        .Ok(result) => .Ok(freemix.control.peer_reply(pending.request, pending.fingerprint, result, revision)),
+        .Err(error) => .Err(error.clone()),
+    }
+    let table = pending.table.take()
+    pending.reply = .Some(import_result(media, pending.request, revision, sent, move table))
+    desk.importing = .Some(move pending)
+}

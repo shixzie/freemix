@@ -151,8 +151,18 @@ def same():
     edit("a grade of a shared input", "grades.applyPreset", target="input", input="10", preset="warm")
     time.sleep(max(0, 14 - (time.monotonic() - START)))         # past the end of the clip and the keyframes, and a few slides
     still("the clip, the keys and the slides")
-    # With the mark off and on again the picture stays.
-    for mode in ("auto", "precompose"): d.agent("scenes.setFlatten", {"scene": "2", "mode": mode}, "edit"); time.sleep(0.5)
+    # Both the renderer and the counters used by Designer must let go of
+    # every saved picture and all source copies before the mark comes back.
+    d.agent("scenes.setFlatten", {"scene": "2", "mode": "auto"}, "edit")
+    end = time.monotonic() + 5
+    while True:
+        current, rows = reuse(d) or {}, metrics(d)
+        if current.get("kept") == current.get("bytes") == rows.get("scenes.kept_bytes") == 0:
+            break
+        need(time.monotonic() < end, "switching off precompose kept pictures or bytes: %r, %r" % (current, rows.get("scenes.kept_bytes")))
+        time.sleep(0.2)
+    seen.append("all precompose memory released")
+    d.agent("scenes.setFlatten", {"scene": "2", "mode": "precompose"}, "edit")
     still("the mark came back")
     last, rows = reuse(d), None         # the pictures come and go with the slides, so ask until some are held
     end = time.monotonic() + 10

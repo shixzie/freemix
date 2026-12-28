@@ -86,7 +86,7 @@ pub fn list_source_problem(uri: str) -> Option<freemix.command.Rejection> {
     if !freemix.model.validate_asset_uri(uri, 1024) {
         return .Some(reject_invalid("uri", "invalid_source", "the asset address is invalid"))
     }
-    if !freemix.model.is_media_file_name(uri) || freemix.model.is_image_file_name(uri) {
+    if !freemix.model.is_media_list_file_name(uri) {
         return .Some(reject_invalid("uri", "unsupported_type", "a media list plays audio and video files"))
     }
     .None
@@ -216,15 +216,6 @@ pub fn edited_media_list(old: freemix.model.MediaList, change: MediaListChange)
     .Ok(move next)
 }
 
-/// Disowns whatever is being prepared or played for the input.
-priv fn renew_list_input(mut show: ShowState, row: u64) {
-    let old = show.inputs[row].generation
-    show.input_generation = show.input_generation.wrapping_add(1)
-    show.inputs[row].generation = show.input_generation
-    keep_queued_input(mut show, show.inputs[row].id, old)
-    show.inputs[row].held_at = if show.inputs[row].lifecycle.paused { show.current_frame } else { 0 }
-}
-
 priv fn list_on_air_refusal() -> freemix.command.Rejection {
     reject_conflict("item", "item_on_air", "this would interrupt the item on air; play another item or take the input off air first")
 }
@@ -236,6 +227,7 @@ priv fn create_media_list(mut show: ShowState, row: u64, list: freemix.model.Med
         return .Err(reject_invalid("input", "not_media", "only a movie input can become a media list"))
     }
     if show.media_list_index(input).is_some() { return .Err(reject_conflict("input", "already_a_list", "the input is a media list already")) }
+    grid_detached(show, input)?
     if show.media_lists.len() >= freemix.model.MAX_MEDIA_LISTS {
         return .Err(rejection_with(.ResourceExhausted, "input", "too_many", "a project holds at most ${freemix.model.MAX_MEDIA_LISTS} media lists"))
     }
@@ -255,7 +247,7 @@ priv fn create_media_list(mut show: ShowState, row: u64, list: freemix.model.Med
     }
     drop_transport(mut show, input, mut events)
     show.media_lists.push(ShowMediaList { input, list: list.clone() })
-    renew_list_input(mut show, row)
+    renew_input_reader(mut show, row)
     events.push(.CatalogueChanged { operation: .Replace, inputs: [input], refused: [] })
     .Ok(())
 }
@@ -267,7 +259,7 @@ priv fn dissolve_media_list(mut show: ShowState, row: u64, index: u64, mut event
         return .Err(reject_conflict("input", "input_in_use", "take the media list off air first"))
     }
     let _ = show.media_lists.try_remove(index)
-    renew_list_input(mut show, row)
+    renew_input_reader(mut show, row)
     events.push(.CatalogueChanged { operation: .Replace, inputs: [input], refused: [] })
     .Ok(())
 }
@@ -303,7 +295,7 @@ pub fn apply_media_list_edit(mut show: ShowState, edit: MediaListEdit, mut event
     } else {
         show.media_lists[index].list = next.clone()
     }
-    if !show.media_lists[index].provider && !same_list_clips(old.items, next.items) { renew_list_input(mut show, row) }
+    if !show.media_lists[index].provider && !same_list_clips(old.items, next.items) { renew_input_reader(mut show, row) }
     if next.active != old.active { events.push(.MediaListItemChanged { input: edit.input, item: next.active }) }
     events.push(.InputLifecycleChanged {
         input: edit.input, paused: show.inputs[row].lifecycle.paused, closed: show.inputs[row].lifecycle.closed,

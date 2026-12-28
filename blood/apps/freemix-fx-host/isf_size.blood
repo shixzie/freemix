@@ -1,0 +1,30 @@
+namespace freemix_fx_host
+
+// Resize the same texture objects. Persistent pixels survive while the
+// extent is unchanged. Resized buffers restart transparent on both sides.
+priv fn resize_sheet(gl: Gl, old: Sheet, w: u64, h: u64) needs { FxSys } fails { Stuck } {
+    if old.texture == 0 { return }
+    gl.allocate(Sheet { width: w, height: h, ..old })
+    FxSys.gl_two(gl.bind_frame, FRAME, old.frame)
+    if FxSys.gl_is(gl.status, FRAME) != 0x8cd5 { fail Stuck { what: "resized ISF framebuffer is incomplete" } }
+    clear_target(gl)
+}
+
+priv fn resize_passes(gl: Gl, sh: Shader, values: [freemix.effects.IsfUniform], mut sizes: Vec<(u64, u64)>) needs { FxSys } fails { Stuck } {
+    if !sh.plan.variable_sizes() { return }
+    let next = sh.plan.sizes(values) catch { why => fail Stuck { what: "ISF line ${why.line}: ${why.detail}" } }
+    if sizes == next { return }
+    if sizes.is_empty() { for pass in sh.plan.passes { sizes.push((pass.width, pass.height)) } }
+    // Release storage on shrinking passes before growing any other pass.
+    for shrink in [true, false] {
+        for i in 0..next.len() - 1 {
+            let (w, h) = next[i]
+            let (old_w, old_h) = sizes[i]
+            if next[i] == sizes[i] || (w * h < old_w * old_h) != shrink { continue }
+            let (a, b) = sh.targets[i]
+            resize_sheet(gl, a, w, h)?
+            resize_sheet(gl, b, w, h)?
+        }
+    }
+    sizes = move next
+}

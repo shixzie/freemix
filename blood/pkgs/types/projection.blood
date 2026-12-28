@@ -1,0 +1,151 @@
+namespace freemix.types
+
+// One physical display. Coordinates name pixel edges, so a full-width
+// rectangle runs from zero to width. Mesh points are in row-major order.
+pub const PROJECTION_SIDE: u32 = 8_192
+pub const PROJECTION_PIXELS: u64 = 33_554_432
+pub const PROJECTION_SLICES: u64 = 8
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ProjectionPoint { pub x: u32, pub y: u32 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ProjectionCrop {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+}
+
+/// Even-odd polygon, in thousandths of the complete source frame.
+@derive(Eq, Show, std.Json)
+pub struct ProjectionMask {
+    pub points: Vec<ProjectionPoint>
+    pub invert: bool = false
+}
+
+/// Widths in destination pixels. Curve and gamma of 1.0 give a linear
+/// fade. Black lifts the unblended black level in thousandths of white.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ProjectionBlend {
+    pub left: u32 = 0
+    pub top: u32 = 0
+    pub right: u32 = 0
+    pub bottom: u32 = 0
+    pub curve_milli: u32 = 1_000
+    pub gamma_milli: u32 = 1_000
+    pub black_milli: u32 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ProjectionSlice {
+    @std.Json(omit_empty: true) pub crop: Option<ProjectionCrop> = .None
+    pub columns: u8 = 2
+    pub rows: u8 = 2
+    pub points: Vec<ProjectionPoint>
+    pub turns: u8 = 0
+    pub flip_x: bool = false
+    pub flip_y: bool = false
+    @std.Json(omit_empty: true) pub mask: Option<ProjectionMask> = .None
+    @std.Json(omit_empty: true) pub blend: Option<ProjectionBlend> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DisplayProjection {
+    pub width: u32
+    pub height: u32
+    pub slices: Vec<ProjectionSlice>
+    pub test_grid: bool = false
+}
+
+/// An unwarped, full-source starting point for the display editor.
+pub fn DisplayProjection.full(width: u32, height: u32) -> DisplayProjection {
+    let points = [ProjectionPoint { x: 0, y: 0 }, ProjectionPoint { x: width, y: 0 },
+        ProjectionPoint { x: 0, y: height }, ProjectionPoint { x: width, y: height }].to_vec()
+    DisplayProjection { width, height, slices: [ProjectionSlice { points }] }
+}
+
+pub fn ProjectionCrop.fits(c: ProjectionCrop, width: u32, height: u32) -> bool {
+    c.width > 0 && c.height > 0 && c.x < width && c.y < height && c.width <= width - c.x && c.height <= height - c.y
+}
+
+priv fn projection_blend_valid(b: ProjectionBlend, width: u32, height: u32) -> bool {
+    b.left <= width && b.right <= width && b.top <= height && b.bottom <= height &&
+        b.curve_milli >= 100 && b.curve_milli <= 8_000 && b.gamma_milli >= 100 && b.gamma_milli <= 5_000 &&
+        b.black_milli <= 1_000
+}
+
+// All callers check the coordinates before the signed products.
+priv fn projection_turn(a: ProjectionPoint, b: ProjectionPoint, c: ProjectionPoint) -> i64 {
+    (b.x.to_i64() - a.x.to_i64()) * (c.y.to_i64() - a.y.to_i64()) -
+        (b.y.to_i64() - a.y.to_i64()) * (c.x.to_i64() - a.x.to_i64())
+}
+
+priv fn projection_mask_valid(m: ProjectionMask) -> bool {
+    if m.points.len() < 3 || m.points.len() > 8 { return false }
+    if m.points.any({ p => p.x > 1_000 || p.y > 1_000 }) { return false }
+    let first = m.points[0]
+    for b in m.points {
+        if b != first { return m.points.any { c => projection_turn(first, b, c) != 0 } }
+    }
+    false
+}
+
+/// The four corners of one cell in clockwise order. The checks here keep
+/// both the stored settings and the renderer on the same grid convention.
+pub fn ProjectionSlice.cell(s: ProjectionSlice, x: u64, y: u64) -> Option<[ProjectionPoint; 4]> {
+    let (w, h) = (s.columns.to_u64(), s.rows.to_u64())
+    if w < 2 || h < 2 || x >= w - 1 || y >= h - 1 || s.points.len() != w * h { return .None }
+    let n = y * w + x
+    .Some([s.points[n], s.points[n+1], s.points[n+w+1], s.points[n+w]])
+}
+
+/// Half-open raster bounds shared with the display worker.
+pub fn projection_box(p: [ProjectionPoint; 4]) -> ProjectionCrop {
+    let (x0, y0, x1, y1) = (p[0].x, p[0].y, p[0].x, p[0].y)
+    for vertex in p {
+        x0 = std.num.min(x0, vertex.x)
+        x1 = std.num.max(x1, vertex.x)
+        y0 = std.num.min(y0, vertex.y)
+        y1 = std.num.max(y1, vertex.y)
+    }
+    ProjectionCrop { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+}
+
+/// Bound all visits, including cells whose bounding boxes overlap.
+priv fn projection_cell_work(p: [ProjectionPoint; 4]) -> Option<u64> {
+    for i in 0..4 {
+        if projection_turn(p[i], p[(i + 1) % 4], p[(i + 2) % 4]) <= 0 { return .None }
+    }
+    let bounds = projection_box(p)
+    .Some(bounds.width.to_u64() * bounds.height.to_u64())
+}
+
+priv fn projection_work(s: ProjectionSlice, width: u32, height: u32) -> Option<u64> {
+    if s.columns < 2 || s.rows < 2 || s.columns > 9 || s.rows > 9 || s.turns > 3 { return .None }
+    if s.points.len() != s.columns.to_u64() * s.rows.to_u64() { return .None }
+    if s.points.any({ p => p.x > width || p.y > height }) { return .None }
+    if s.crop is .Some(c) && !c.fits(PROJECTION_SIDE, PROJECTION_SIDE) { return .None }
+    if s.mask is .Some(m) && !projection_mask_valid(m) { return .None }
+    if s.blend is .Some(b) && !projection_blend_valid(b, width, height) { return .None }
+    let visits: u64 = 0
+    for y in 0..(s.rows.to_u64() - 1) {
+        for x in 0..(s.columns.to_u64() - 1) {
+            let corners = s.cell(x, y)?
+            visits += projection_cell_work(corners)?
+        }
+    }
+    .Some(visits)
+}
+
+pub fn DisplayProjection.is_valid(p: DisplayProjection) -> bool {
+    if p.width == 0 || p.height == 0 || p.width > PROJECTION_SIDE || p.height > PROJECTION_SIDE { return false }
+    if p.slices.is_empty() || p.slices.len() > PROJECTION_SLICES || p.width.to_u64() * p.height.to_u64() > PROJECTION_PIXELS { return false }
+    let remaining = PROJECTION_PIXELS
+    for slice in p.slices {
+        let .Some(work) = projection_work(slice, p.width, p.height) else { return false }
+        if work > remaining { return false }
+        remaining -= work
+    }
+    true
+}

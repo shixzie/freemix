@@ -110,6 +110,38 @@ test "counters: the processor time of this process's FFmpeg descendants is summe
     }
 }
 
+priv fn ct_encoder_sample(mut s: HostSampler, second: u64, ticks: u64, started: u64) -> HostSample {
+    let names: Vec<str> = ["20"]
+    if second > 1 { names.push("21") }
+    let files: Vec<(str, str)> = [
+        ("/proc/self/stat", "9 (freemixd) S 1 2 3 4 5 6 7 8 9 10 0 0 0"),
+        ("/proc/20/stat", "20 (ffmpeg) S 9 2 3 4 5 6 7 8 9 10 ${second * 50} 0 0 0 20 0 1 0 7"),
+        ("/proc/21/stat", "21 (ffmpeg) S 9 2 3 4 5 6 7 8 9 10 ${ticks} 0 0 0 20 0 1 0 ${started}"),
+    ]
+    provide { ScriptedFiles(files, [("/proc", names)], .None) } { s.sample(second * 1_000_000_000, []) }
+}
+
+test "capacity: a measured decoder cannot stand in for a new encoder or a reused PID" {
+    let s = HostSampler.new(4)
+    let _ = ct_encoder_sample(mut s, 1, 0, 10)
+    let host = ct_encoder_sample(mut s, 2, 100, 10)
+    // Only the decoder has been scanned. No additional reads are necessary.
+    assert host.children_permille == .Value(500) && !s.encoder_cpu(host, [21], 1).is_known()
+    host = ct_encoder_sample(mut s, 6, 500, 10)
+    assert host.children == 2 && !host.children_permille.is_known() && !s.encoder_cpu(host, [21], 1).is_known()
+    host = ct_encoder_sample(mut s, 7, 600, 10)
+    assert s.encoder_cpu(host, [21], 1) == .Value(1_500)
+    assert !s.encoder_cpu(host, [21], 2).is_known() && !s.encoder_cpu(host, [21, 21], 2).is_known()
+    assert !s.encoder_cpu(host, [0], 1).is_known() && !s.encoder_cpu(host, [21, 42], 2).is_known()
+    // A new process on the same number looks like a small positive rate.
+    host = ct_encoder_sample(mut s, 8, 601, 50)
+    assert !s.encoder_cpu(host, [21], 1).is_known()
+    host = ct_encoder_sample(mut s, 9, 601, 50)
+    assert host.children_permille == .Value(500) && !s.encoder_cpu(host, [21], 1).is_known()
+    host = ct_encoder_sample(mut s, 10, 701, 50)
+    assert s.encoder_cpu(host, [21], 1) == .Value(1_500)
+}
+
 /// 0..=most, from a fixed sequence.
 test "counters: every process below this one is listed with its state, helpers of helpers too" {
     let stats: Vec<(str, str)> = [("/proc/self/stat", "9 (freemixd) S 1 2 3 4 5 6 7 8 9 10 0 0 0"), ("/proc/21/stat", "21 (chrome) S 9 2 3 4 5 6 7 8 9 10 1 0 0"),
@@ -146,6 +178,23 @@ test "counters: truncated and hostile files are unavailable and never a crash" {
     }
 }
 
+test "counters: GPU load follows the busiest reporting card, including zero and disappearance" {
+    let cards: Vec<(str, Vec<str>)> = [("/sys/class/drm", ["card0", "card0-DP-1", "renderD128", "card12", "card3", "card4"].to_vec())]
+    let files: Vec<(str, str)> = [("/sys/class/drm/card0/device/gpu_busy_percent", "21\n"),
+        ("/sys/class/drm/card0-DP-1/device/gpu_busy_percent", "98"), ("/sys/class/drm/renderD128/device/gpu_busy_percent", "99"),
+        ("/sys/class/drm/card12/device/power/runtime_status", "active\n"), ("/sys/class/drm/card12/device/gpu_busy_percent", "91\n"),
+        ("/sys/class/drm/card3/device/power/runtime_status", "suspended\n"), ("/sys/class/drm/card3/device/gpu_busy_percent", "100"),
+        ("/sys/class/drm/card4/device/gpu_busy_percent", "101")]
+    let s = HostSampler.new(1)
+    provide { ScriptedFiles(files, cards, .None) } { assert s.sample(1, []).gpu_permille == .Value(910) }
+    let path = "/sys/class/drm/card0/device/gpu_busy_percent"
+    provide { ScriptedFiles([(path.clone(), "0\n")], cards, .None) } { assert s.sample(2, []).gpu_permille == .Value(0) }
+    provide { ScriptedFiles([], cards, .None) } { assert s.sample(3, []).gpu_permille == .Unavailable(.NotExposed) }
+    for value in ["101", "-1", "92.1", "unknown", "18446744073709551616"] {
+        provide { ScriptedFiles([(path.clone(), value.clone())], cards, .None) } { assert read_gpu() == .Unavailable(.Garbled) }
+    }
+}
+
 test "counters: this machine's own files are read, container included" {
     if std.os.target() is .Linux {
         provide { std.sys.Host, std.os.Libc } { provide { CounterFiles.Linux } {
@@ -167,7 +216,7 @@ test "counters: this machine's own files are read, container included" {
             assert (r.open_files.get() ?? 0) > 2 && (r.open_files.get() ?? 0) < (r.open_file_limit.get() ?? 0)
             assert (r.volumes[0].free_bytes.get() ?? 0) > 0 && (r.volumes[0].total_bytes.get() ?? 0) >= (r.volumes[0].free_bytes.get() ?? 0)
             assert (r.interfaces.any { i => i.name == "lo" && i.received_bits.is_known() }) && r.retransmits_per_second.is_known()
-            assert r.gpu_permille == .Unavailable(.NoReader)
+            if r.gpu_permille is .Value(n) { assert n <= 1_000 && n % 10 == 0 }
             assert r.children == 0 && r.children_permille == .Value(0)
             assert cost < 100_000_000
         } }

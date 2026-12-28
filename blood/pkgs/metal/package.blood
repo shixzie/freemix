@@ -1,15 +1,16 @@
-/// Real macOS Metal compute compositor for packed RGBA8 frames. The `extern service` binds system
+/// Real macOS Metal compute compositor for packed RGBA8 and linear RGBA32F frames. The `extern service` binds system
 /// frameworks only: the shaders are embedded MSL text compiled by the system at startup.
 Package {
     name: "freemix.metal"
     deps: [
         Dep { name: "freemix.types" }
         Dep { name: "freemix.compositor" }
+        Dep { name: "freemix.video" }
     ]
     ffi: Ffi {
         symbols: [
             "MTLCreateSystemDefaultDevice", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop",
-            "objc_release", "memcpy",
+            "objc_release", "memcpy", "memcmp",
             "NSString", "alloc", "initWithBytes:length:encoding:", "getCString:maxLength:encoding:",
             "localizedDescription", "name", "maxBufferLength", "currentAllocatedSize",
             "newCommandQueue", "newLibraryWithSource:options:error:", "newFunctionWithName:",

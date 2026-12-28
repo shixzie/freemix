@@ -36,7 +36,7 @@ priv fn midi_sim_put(mut s: MidiSimState, record: [u8; 16]) {
 
 priv fn midi_sim_packet(mut s: MidiSimState, tag: u64, packet: [u8]) {
     let at: u64 = 0
-    while midi_next(packet, at) is .Some((start, size)) {
+    while midi_next(packet, at, tempo_tag(tag)) is .Some((start, size)) {
         midi_sim_put(mut s, midi_short_record(packet, start, size, tag))
         at = start + size
     }

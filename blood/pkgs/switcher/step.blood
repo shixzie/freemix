@@ -1051,6 +1051,7 @@ fn apply_command(mut state: SwitcherState, cmd: SwitcherCommand) -> Result<Vec<S
                 return .Ok([])
             }
             state.recorders[index].running = running
+            if running { state.recorder_starts[index] += 1 }
             .Ok([SwitcherEvent.RecorderRunningChanged { slot, running }])
         }
         .ConfigureLogicalOutput { slot, config } => {

@@ -1,15 +1,21 @@
 namespace freemix.live_video
 
-priv fn resolve_grade(
+priv fn grade_source_values(
     grading: freemix.model.ProjectGrading, source: freemix.model.GradeSource,
-) -> freemix.color.Grade fails { VideoError } {
-    let v = match source {
+) -> freemix.model.GradeValues fails { VideoError } {
+    match source {
         .Inline { values } => values
         .Library { id } => {
             let .Some(entry) = grading.grade(id) else { fail VideoError.InvalidGrade }
             entry.grade
         }
     }
+}
+
+priv fn resolve_grade(
+    grading: freemix.model.ProjectGrading, source: freemix.model.GradeSource,
+) -> freemix.color.Grade fails { VideoError } {
+    let v = grade_source_values(grading, source)?
     try { v.validate()? } catch { _ => fail VideoError.InvalidGrade }
     // Map the two Kelvin intervals either side of neutral to +/-1000.
     let span: i64 = if v.temperature_kelvin < 6500 { 4500 } else { 5500 }
@@ -145,65 +151,79 @@ priv fn prepared_pixels(
     sources: [freemix.render.SourceFrame], layer: freemix.model.Layer, area: Canvas,
     crop: Option<freemix.compositor.CropRect>, move f: freemix.types.RawVideo, depth: u64,
 ) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
+    let steps = layer_effects(c, layer)?
+    keyed_pixels(mut cache, c, show, project, sources, layer, area, crop, move f, depth, steps)?
+}
+
+priv fn layer_effects(c: Canvas, layer: freemix.model.Layer) -> Vec<freemix.compositor.VideoEffect> fails { VideoError } {
+    // The 8-bit path extends an edge through the entire blur radius.
+    look_effects(std.u64.MAX, c, layer.effects, VideoError.InvalidLayer(layer.id.value))?
+}
+
+/// The project key has the same meaning in byte and linear pictures.
+/// Resolve clips, spill, levels and the distance on this canvas once.
+priv fn layer_key(c: Canvas, key: freemix.model.LayerKey, id: freemix.types.LayerId)
+    -> (freemix.compositor.KeySpec, freemix.compositor.MatteRefinement) fails { VideoError } {
+    try { key.validate()? } catch { _ => fail VideoError.InvalidLayer(id.value) }
+    let r = key.refinement()
+    let choke = radius(c, (if r.choke < 0 { 0i32 - r.choke } else { r.choke }).to_u64()).to_i64()
+    let refinement = freemix.compositor.MatteRefinement {
+        clip_black: r.clip_black, clip_white: r.clip_white,
+        choke: if r.choke < 0 { 0i64 - choke } else { choke },
+        edge_softness: radius(c, r.edge_softness.to_u64()),
+        despill: match r.despill {
+            .Off => .Off
+            .Green { strength } => .Green(strength)
+            .Blue { strength } => .Blue(strength)
+        }
+    }
+    let spec: freemix.compositor.KeySpec = match key {
+        .Chroma(k) => .Chroma(freemix.compositor.ChromaKey.new(
+            freemix.compositor.Rgba8.new(k.red, k.green, k.blue, 255), k.similarity, k.smoothness, k.spill))
+        .Luma(k) => .Luma(freemix.compositor.LumaKey.new(k.low, k.softness, k.invert).with_high(k.high))
+        .Fill(k) => .Luma(freemix.compositor.LumaKey.new(k.low, k.softness, k.invert).with_high(k.high))
+    }
+    (spec, refinement)
+}
+
+priv fn keyed_pixels(
+    mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], layer: freemix.model.Layer, area: Canvas,
+    crop: Option<freemix.compositor.CropRect>, move f: freemix.types.RawVideo, depth: u64,
+    steps: Vec<freemix.compositor.VideoEffect> = [],
+) -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
     let w = f.format.dims.width
     let h = f.format.dims.height
     let mask = mask_rect(area, layer)
     if layer.key is .Some(key) {
-        try { key.validate()? } catch { _ => fail VideoError.InvalidLayer(layer.id.value) }
-        let r = key.refinement()
-        let choke = radius(c, (if r.choke < 0 { 0i32 - r.choke } else { r.choke }).to_u64()).to_i64()
-        let refinement = freemix.compositor.MatteRefinement {
-            clip_black: r.clip_black, clip_white: r.clip_white,
-            choke: if r.choke < 0 { 0i64 - choke } else { choke },
-            edge_softness: radius(c, r.edge_softness.to_u64()),
-            despill: match r.despill {
-                .Off => .Off
-                .Green { strength } => .Green(strength)
-                .Blue { strength } => .Blue(strength)
+        let (spec, refinement) = layer_key(c, key, layer.id)?
+        if key is .Fill(k) {
+            // A key input without a frame refuses like any other source.
+            let picture = cropped_owned(source_frame(mut cache, c, show, project, sources, k.key_input, depth + 1)?, crop)
+            key_code_rows(mut f.data, .Some(picture.data), w, h, spec, k.channel == .Alpha, .None, refinement, mask)
+        } else {
+            // A polygon has to go between the key and the effects. Leave
+            // it in order. A lone point key already takes one CPU pass.
+            let spatial = refinement.spatial()
+            if layer.matte.is_none() && (spatial || !steps.is_empty()) && f.data.len() >= STACK_GPU_BYTES {
+                let plan = freemix.compositor.KeyPass { key: spec, refinement, mask }
+                if Raster.effects(mut f.data, w, h, steps, .Some(plan)) { return move f }
             }
+            key_code_rows(mut f.data, .None, w, h, spec, false, .Some(spec), refinement, mask)
         }
-        match key {
-            .Chroma(k) => {
-                let spec: freemix.compositor.KeySpec = .Chroma(freemix.compositor.ChromaKey.new(
-                    freemix.compositor.Rgba8.new(k.red, k.green, k.blue, 255), k.similarity, k.smoothness, k.spill))
-                key_code_rows(mut f.data, .None, w, h, spec, false, .Some(spec), refinement, mask)
-            }
-            .Luma(k) => {
-                let spec: freemix.compositor.KeySpec =
-                    .Luma(freemix.compositor.LumaKey.new(k.low, k.softness, k.invert).with_high(k.high))
-                key_code_rows(mut f.data, .None, w, h, spec, false, .Some(spec), refinement, mask)
-            }
-            .Fill(k) => {
-                // A key input without a frame refuses like any other source.
-                let picture = cropped_owned(
-                    source_frame(mut cache, c, show, project, sources, k.key_input, depth + 1)?, crop)
-                let spec: freemix.compositor.KeySpec =
-                    .Luma(freemix.compositor.LumaKey.new(k.low, k.softness, k.invert).with_high(k.high))
-                key_code_rows(mut f.data, .Some(picture.data), w, h, spec, k.channel == .Alpha, .None, refinement, mask)
-            }
-        }
-    } else if mask is .Some(_) {
-        let matte: Vec<u8> = Vec.filled(w * h, 255u8)
-        freemix.compositor.apply_refined_matte(
-            mut f.data, w, h, move matte, .None, freemix.compositor.MatteRefinement {}, mask)
+    } else if mask is .Some(m) {
+        Raster.rows(mut f.data, w * 4, .Mask(m))
     }
     apply_layer_matte(c, mut f, layer)?
-    if layer.effects.len() > freemix.model.MAX_EFFECTS_PER_LAYER { fail VideoError.InvalidLayer(layer.id.value) }
-    for effect in layer.effects {
-        let .Some(parsed) = freemix.compositor.VideoEffect.parse(effect.name, effect.parameters) else {
-            fail VideoError.InvalidLayer(layer.id.value)
-        }
-        if parsed is .Blur { radius: n } { parsed = .Blur { radius: radius(c, n) } }
-        f.data = effect_rows(std.mem.take(mut f.data), w, h, parsed)
-    }
-    move f
+    with_effects(move f, steps)
 }
 
 priv fn graded_layer(
     mut cache: Cache, show: freemix.engine.ShowState, id: freemix.types.SceneId, layer: freemix.types.LayerId,
     move f: freemix.types.RawVideo, now: Option<Canvas> = .None,
 ) -> freemix.types.RawVideo needs { Bands } fails { VideoError } {
-    grade_now(mut cache, show.grading, asked_grade(show, id, layer, now)?, move f)?
+    let ask = asked_grade(cache.mixes.opacity, show, id, layer, now)?
+    grade_now(mut cache, show.grading, ask, move f)?
 }
 
 priv fn grade_now(mut cache: Cache, grading: freemix.model.ProjectGrading, ask: Option<AskedGrade>, move f: freemix.types.RawVideo)
@@ -213,26 +233,51 @@ priv fn grade_now(mut cache: Cache, grading: freemix.model.ProjectGrading, ask: 
 }
 
 /// The grade of a layer, at this moment if `now` is given.
-priv fn asked_grade(show: freemix.engine.ShowState, id: freemix.types.SceneId, layer: freemix.types.LayerId, now: Option<Canvas>)
+priv fn asked_grade(frame: OpacityFrame, show: freemix.engine.ShowState, id: freemix.types.SceneId, layer: freemix.types.LayerId, now: Option<Canvas>)
     -> Option<AskedGrade> fails { VideoError } {
     for item in show.grading.layers {
         if item.target.scene == id && item.target.layer == layer {
             let owner = id.value.wrapping_mul(0x9e37_79b9u64) ^ layer.value
-            let source = if now is .Some(c) { keyed_layer_grade(c, show, id, layer, item.source)? } else { item.source }
+            let source = if now is .Some(c) { keyed_layer_grade(frame, c, show, id, layer, item.source)? } else { item.source }
             return .Some(AskedGrade { owner, grade: resolve_grade(show.grading, source)? })
         }
     }
     .None
 }
 
-// Stable back-to-front order.
-priv fn draw_order(layers: [freemix.model.Layer]) -> Vec<u64> {
-    let order: Vec<u64> = []
-    for i in 0..layers.len() {
+/// Only a scene with an active stack route needs alternative positions.
+/// Keep the saved layers unchanged, including their identity in the cache.
+priv fn stack_positions(frame: OpacityFrame, c: Canvas, show: freemix.engine.ShowState, scene: freemix.model.Scene) -> Vec<i32> {
+    let z: Vec<i32> = []
+    if frame.stack.is_empty() || !current_motion(frame, c, show) { return z }
+    for offset in frame.stack {
+        if offset.target.scene != scene.id { continue }
+        if z.is_empty() {
+            if opacity_locked(show, scene.id) { return z }
+            for layer in scene.layers { z.push(layer.z_order) }
+        }
+        for i in 0..scene.layers.len() {
+            if scene.layers[i].id != offset.target.layer { continue }
+            z[i] = varied(z[i].to_i64(), offset.amount, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+            break
+        }
+    }
+    z
+}
+
+// Stable back-to-front order for pixels, GPU device slots and cache facts.
+priv fn draw_order(frame: OpacityFrame, c: Canvas, show: freemix.engine.ShowState, scene: freemix.model.Scene) -> Vec<u64> {
+    let z = stack_positions(frame, c, show, scene)
+    let order: Vec<u64> = Vec.with_capacity(scene.layers.len())
+    for i in 0..scene.layers.len() {
         let j = order.len()
         order.push(i)
-        while j > 0 && layers[order[j - 1]].z_order > layers[i].z_order {
-            order[j] = order[j - 1]
+        while j > 0 {
+            let previous = order[j - 1]
+            if z.is_empty() {
+                if scene.layers[previous].z_order <= scene.layers[i].z_order { break }
+            } else if z[previous] <= z[i] { break }
+            order[j] = previous
             j -= 1
         }
         order[j] = i
@@ -278,6 +323,39 @@ priv fn matching_draw(program: Option<ProgramDraw>, id: freemix.types.SceneId, c
     .None
 }
 
+priv fn scene_layer(
+    mut cache: Cache, mut kept: Option<KeyedInput>, c: Canvas, area: Canvas, show: freemix.engine.ShowState,
+    project: freemix.model.Project, sources: [freemix.render.SourceFrame], id: freemix.types.SceneId,
+    layer: freemix.model.Layer, slot: u64, depth: u64,
+) -> (freemix.compositor.LayerSpec, freemix.types.RawVideo) needs { Raster, Bands } fails { VideoError } {
+    let visual = visual_for(cache, c, id, layer)
+    let title = visual.is_none() && shows_title(show, id, layer)
+    cache.titles.picture_key = .None
+    cache.titles.lend = title
+    let spec = layer_spec(c, slot, layer)
+    if visual.is_none() && !title && layer.source is .Input { id: input } {
+        if picked_input(mut cache, mut kept, c, show, project, sources, layer, input, spec, depth)? is .Some((small, f)) {
+            spec = small
+            spec.pixels = scene_pixels(cache, c, show, project, sources, id, layer)
+            return (spec, move f)
+        }
+    }
+    let f = match layer.source {
+        .Input { id: input } => source_frame(mut cache, c, show, project, sources, input, depth + 1)?
+        .Scene { id: child } => scene_picture(mut cache, c, show, project, sources, child, depth + 1)?
+    }
+    if visual is .Some(n) { present_visual(mut cache.visuals[n], mut f) }
+    else if title { spec.content = cache.titles.picture_key }
+    else { spec.pixels = scene_pixels(cache, c, show, project, sources, id, layer) }
+    if layer.key is .None && layer.matte is .None && layer.effects.is_empty() {
+        spec.crop = crop_rect(area, layer)?
+        spec.mask = mask_rect(area, layer)
+    } else {
+        f = prepared_owned(mut cache, c, show, project, sources, layer, move f, depth)?
+    }
+    (spec, move f)
+}
+
 priv fn scene_frame(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.SceneId, depth: u64,
@@ -291,32 +369,18 @@ priv fn scene_frame(
     let bg = show.scenes[index].background
     let scene = new_scene(c, freemix.compositor.Rgba8.new(bg.red, bg.green, bg.blue, bg.alpha))?
     let frames: Vec<freemix.types.RawVideo> = []
-    let lent: Vec<(u64, freemix.types.InputId)> = []
+    let lent: Vec<(u64, freemix.compositor.LayerPixels)> = []
     let titles: Vec<(u64, freemix.compositor.PictureKey)> = []
     let asked: Vec<Option<AskedGrade>> = []
+    let kept: Option<KeyedInput> = .None
     let top: Option<freemix.model.Layer> = .None
     let at: Option<freemix.animation.ClipPosition> =
         if show.scenes[index].animation.tracks.is_empty() { .None } else { .Some(timeline_position(c)) }
-    for n in draw_order(show.scenes[index].layers) {
+    for n in draw_order(cache.mixes.opacity, c, show, show.scenes[index]) {
         if !show.scenes[index].layers[n].enabled { continue }
-        let area = layer_area(c, show, show.scenes[index].layers[n])?
-        let .Some(layer) = frame_layer(cache.mixes.opacity, area, show, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
-        let title = shows_title(show, id, layer)
-        cache.titles.picture_key = .None
-        cache.titles.lend = title
-        let f = match layer.source {
-            .Input { id: input } => source_frame(mut cache, c, show, project, sources, input, depth + 1)?
-            .Scene { id: child } => scene_picture(mut cache, c, show, project, sources, child, depth + 1)?
-        }
-        let spec = layer_spec(c, frames.len(), layer)
-        spec.content = if title { cache.titles.picture_key } else { .None }
-        if layer.key is .None && layer.matte is .None && layer.effects.is_empty() {
-            spec.crop = crop_rect(area, layer)?
-            spec.mask = mask_rect(area, layer)
-        } else {
-            f = prepared_owned(mut cache, c, show, project, sources, layer, move f, depth)?
-        }
-        let ask = asked_grade(show, id, layer.id, .Some(c))?
+        let .Some((layer, area)) = frame_layer(cache.mixes.opacity, c, show, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
+        let (spec, f) = scene_layer(mut cache, mut kept, c, area, show, project, sources, id, layer, frames.len(), depth)?
+        let ask = asked_grade(cache.mixes.opacity, show, id, layer.id, .Some(c))?
         if layer.key is .Some(key) {
             let r = key.refinement()
             if r.light_wrap > 0 {
@@ -339,8 +403,8 @@ priv fn scene_frame(
             }
         }
         scene.push_layer(spec)
-        if layer.source is .Input { id: input } && gives_back(cache, c, show, project, sources, id, layer) {
-            lent.push((frames.len(), input))
+        if spec.pixels is .Solid(_) | .Bars { .. } {
+            lent.push((frames.len(), spec.pixels))
         }
         if spec.content is .Some(known) { titles.push((frames.len(), known)) }
         frames.push(move f)
@@ -358,8 +422,8 @@ priv fn scene_frame(
     }
     // From the end, so that the earlier places stay right.
     for i in 0..lent.len() {
-        let (place, input) = lent[lent.len() - 1 - i]
-        if (try frames.remove(place)) is .Ok(frame) { give_back(mut cache, c, show, input, move frame) }
+        let (place, pixels) = lent[lent.len() - 1 - i]
+        if (try frames.remove(place)) is .Ok(frame) { give_back(mut cache, c, pixels, move frame) }
     }
     // The compositor returns premultiplied pixels. Sources and grades
     // consume straight RGBA, including when this is another scene's layer.

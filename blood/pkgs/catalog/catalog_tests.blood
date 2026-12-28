@@ -59,6 +59,49 @@ test "catalogs: export then import gives the same file" {
     assert keys == 2
 }
 
+test "catalogs: nested Spanish arguments are not extra labels and missing labels stay missing" {
+    let messages = scan_catalog("studio", [("a.blood", r##"
+        fn demo() {
+            words(guide_text("Record", "Grabar").pick(lang))
+            words(guide_text("First", "Primera").pick(lang))
+            words("Primera")
+            words("Untranslated")
+            words(guide_text("Missing slot ${row.name}", "Falta").pick(lang))
+            words(guide_text("Bank", "Banco").pick(lang))
+            words(guide_text("Bank", "Orilla").pick(lang))
+            words("Bank")
+        }
+    "##)])
+    let entries = catalog_entries(messages.view_of())
+    assert !entries.any({ e => e.0.en == "Grabar" })
+    assert entries.any({ e => e.0.en == "Record" && e.1 == "Grabar" })
+    for label in ["Primera", "Untranslated", "Missing slot {name}", "Bank"] {
+        assert entries.any({ e => e.0.en == label && e.1.is_empty() })
+    }
+    for meaning in ["Banco", "Orilla"] {
+        assert entries.any({ e => e.0.id == catalog_id("studio", "Bank", meaning) && e.1 == meaning })
+    }
+}
+
+test "catalogs: the button and spoken dictionaries resolve different meanings across files" {
+    let messages = scan_catalog("studio", [("view.blood", r##"
+        fn view() {
+            words(guide_label("Clear", lang))
+            words("Clear")
+            tool_line(mut line, "Frame ${view.frame}   ·   Clear")
+        }
+    "##), ("labels.blood", r##"
+        fn guide_short(english: str) -> str { match english { "Clear" => "Quitar", _ => "" } }
+        fn studio_spanish() { [("Clear", "Vaciar"), ("Frame {frame}", "Fotograma {frame}")] }
+    "##)])
+    let entries = catalog_entries(messages.view_of())
+    assert entries.len() == 3
+    for e in entries { assert !e.1.is_empty() }
+    for pair in [("Clear", "Quitar"), ("Clear", "Vaciar"), ("Frame {frame}", "Fotograma {frame}")] {
+        assert messages.any({ m => m.place.starts_with("view.blood:") && m.en == pair.0 && m.es == pair.1 })
+    }
+}
+
 test "catalogs: a value has one name in both languages" {
     let messages = scan_catalog("studio", [("a.blood", r##"
         fn demo() {

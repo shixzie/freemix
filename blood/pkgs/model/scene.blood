@@ -101,37 +101,26 @@ pub struct LayerEffect {
 }
 
 pub fn layer_effect_kinds() -> Vec<str> {
-    ["levels".clone(), "brightness_contrast".clone(), "saturation".clone(), "sharpen".clone(), "flip".clone(), "deinterlace".clone(), "blur".clone()].to_vec()
+    let names: Vec<str> = []
+    for shape in freemix.types.LAYER_EFFECTS { names.push(shape.0.clone()) }
+    names
 }
 
 pub fn layer_effect_default_of(name: str) -> Option<LayerEffect> {
-    match name {
-        "levels" => Option.Some(LayerEffect { name: "levels", parameters: [0, 255] }),
-        "brightness_contrast" | "flip" => Option.Some(LayerEffect { name: name.clone(), parameters: [0, 0] }),
-        "saturation" | "sharpen" | "deinterlace" | "blur" => Option.Some(LayerEffect { name: name.clone(), parameters: [0] }),
-        _ => Option.None,
-    }
+    let .Some(count) = layer_effect_parameter_count(name) else { return .None }
+    let values: Vec<i32> = if count == 1 { [0] } else if name == "levels" { [0, 255] } else { [0, 0] }
+    .Some(LayerEffect { name: name.clone(), parameters: values })
 }
 
 pub fn layer_effect_parameter_count(name: str) -> Option<u64> {
-    match name {
-        "levels" | "brightness_contrast" | "flip" => Option.Some(2),
-        "saturation" | "sharpen" | "deinterlace" | "blur" => Option.Some(1),
-        _ => Option.None,
-    }
+    let .Some(kind) = freemix.types.layer_effect_kind(name) else { return .None }
+    .Some(freemix.types.LAYER_EFFECTS[kind.to_u64()].1)
 }
 
 pub fn layer_effect_parameter_range(name: str, index: u64) -> Option<(i32, i32)> {
-    match name {
-        "levels" => if index < 2 { Option.Some((0, 255)) } else { Option.None },
-        "brightness_contrast" => if index < 2 { Option.Some((-100, 100)) } else { Option.None },
-        "saturation" => if index == 0 { Option.Some((-100, 100)) } else { Option.None },
-        "sharpen" => if index == 0 { Option.Some((0, 1000)) } else { Option.None },
-        "flip" => if index < 2 { Option.Some((0, 1)) } else { Option.None },
-        "deinterlace" => if index == 0 { Option.Some((0, 3)) } else { Option.None },
-        "blur" => if index == 0 { Option.Some((0, 16)) } else { Option.None },
-        _ => Option.None,
-    }
+    let .Some(kind) = freemix.types.layer_effect_kind(name) else { return .None }
+    let shape = freemix.types.LAYER_EFFECTS[kind.to_u64()]
+    if index < shape.1 { .Some((shape.2, shape.3)) } else { .None }
 }
 
 pub fn LayerEffect.validate(effect: LayerEffect) -> () fails { ModelError } {
@@ -423,6 +412,7 @@ pub struct Layer {
     pub effects: Vec<LayerEffect> = []
     pub opacity: u8 = 255
     pub z_order: i32 = 0
+    @std.Json(omit_empty: true) pub modulation: Option<freemix.types.LayerModulation> = .None
 }
 
 impl std.Default for Layer {
@@ -482,6 +472,7 @@ pub struct Scene {
     pub background: Rgba8 = Rgba8 { red: 0, green: 0, blue: 0, alpha: 255 }
     pub layers: Vec<Layer> = []
     pub animation: SceneAnimation = SceneAnimation {}
+    @std.Json(omit_empty: true) pub reference: Option<freemix.types.SceneReference> = .None
 }
 
 /// A scene flatten-mode entry (maps only non-default scenes).
@@ -533,7 +524,7 @@ pub fn Scene.can_enable_another_layer(scene: Scene) -> bool {
 }
 
 /// Layer ids are nonzero 32-bit values on the wire.
-pub const MAX_LAYER_ID: u64 = 4_294_967_295
+pub const MAX_LAYER_ID: u64 = freemix.types.MAX_LAYER_ID
 
 pub fn Scene.next_layer_id(scene: Scene) -> u64 {
     let max: u64 = 0
@@ -601,6 +592,7 @@ pub fn check_scene_layer(layer: Layer, canvas_width: u32, canvas_height: u32) ->
         matte.validate()?
     }
     check_effects(layer.effects)?
+    check_layer_motion(layer, layer.modulation)?
 }
 
 priv fn rect_fits(x: u32, y: u32, width: u32, height: u32, limit_width: u32, limit_height: u32) -> bool {
@@ -634,6 +626,7 @@ pub enum SceneLayerChange {
     Remove
     /// Another picture in the same layer, which keeps its number, place, grade and animation.
     Source { source: SourceRef }
+    Modulation { settings: Option<freemix.types.LayerModulation> }
 }
 
 impl std.Default for SceneLayerChange {
@@ -665,6 +658,37 @@ pub fn Scene.restore_layer_change(
     change_layer(mut scene, id, change, (canvas_width, canvas_height), false)?
 }
 
+/// Even a disabled layer must keep its picture, matte and audio source.
+pub fn Layer.uses_input(layer: Layer, input: freemix.types.InputId) -> bool {
+    if layer.source is .Input { id } && id == input { return true }
+    if layer.analysis_strip() == .Some(input) { return true }
+    layer.key is .Some(key) && key.key_input() == .Some(input)
+}
+
+priv fn add_design_layer(mut scene: Scene, id: freemix.types.LayerId, index: u64, layer: Layer,
+    canvas: (u32, u32), limited: bool) fails { ModelError } {
+    if layer.id != id {
+        fail ModelError.Invalid { field: "layer.id", detail: "added layer id must match edited id" }
+    }
+    if id.value == 0 || (limited && id.value > MAX_LAYER_ID) {
+        fail ModelError.InvalidId { value: id.value }
+    }
+    if limited && scene.layers.len() >= MAX_SCENE_LAYERS {
+        fail ModelError.TooMany { what: "layers", count: scene.layers.len() + 1, maximum: MAX_SCENE_LAYERS }
+    }
+    if scene.layer_index(id) is Option.Some(_) {
+        fail ModelError.DuplicateId { what: "layers.id", id: id.value }
+    }
+    if index > scene.layers.len() {
+        fail ModelError.OutOfRange { field: "layer.index" }
+    }
+    check_scene_layer(layer.clone(), canvas.0, canvas.1)?
+    if limited && layer.enabled && !scene.can_enable_another_layer() {
+        fail ModelError.Locked { what: "too_many_enabled_layers" }
+    }
+    try { scene.layers.insert(index, layer.clone())? } catch { std.NotFound { .. } => fail ModelError.OutOfRange { field: "layer.index" } }
+}
+
 priv fn change_layer(
     mut scene: Scene,
     id: freemix.types.LayerId,
@@ -674,26 +698,7 @@ priv fn change_layer(
 ) -> () fails { ModelError } {
     match change {
         .Add { index, layer } => {
-            if layer.id != id {
-                fail ModelError.Invalid { field: "layer.id", detail: "added layer id must match edited id" }
-            }
-            if id.value == 0 || (limited && id.value > MAX_LAYER_ID) {
-                fail ModelError.InvalidId { value: id.value }
-            }
-            if limited && scene.layers.len() >= MAX_SCENE_LAYERS {
-                fail ModelError.TooMany { what: "layers", count: scene.layers.len() + 1, maximum: MAX_SCENE_LAYERS }
-            }
-            if scene.layer_index(id) is Option.Some(_) {
-                fail ModelError.DuplicateId { what: "layers.id", id: id.value }
-            }
-            if index > scene.layers.len() {
-                fail ModelError.OutOfRange { field: "layer.index" }
-            }
-            check_scene_layer(layer.clone(), canvas.0, canvas.1)?
-            if limited && layer.enabled && !scene.can_enable_another_layer() {
-                fail ModelError.Locked { what: "too_many_enabled_layers" }
-            }
-            try { scene.layers.insert(index, layer.clone())? } catch { std.NotFound { .. } => fail ModelError.OutOfRange { field: "layer.index" } }
+            add_design_layer(mut scene, id, index, layer, canvas, limited)?
         },
         .Geometry { geometry } => {
             let index = require_layer_index(scene, id)?
@@ -760,6 +765,11 @@ priv fn change_layer(
             layer.source = source
             check_scene_layer(layer.clone(), canvas.0, canvas.1)?
             scene.layers[index] = layer
+        },
+        .Modulation { settings } => {
+            let index = require_layer_index(scene, id)?
+            check_layer_motion(scene.layers[index], settings)?
+            scene.layers[index].modulation = settings.clone()
         },
         .Effects { effects } => {
             let index = require_layer_index(scene, id)?

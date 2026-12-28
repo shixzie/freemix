@@ -49,6 +49,7 @@ pub struct TaskTicks {
     pub id: u64
     pub name: str
     pub ticks: u64
+    pub started: Option<u64> = .None
 }
 
 /// One `stat` line of a process or thread. The name is in parentheses and may
@@ -64,7 +65,7 @@ pub fn parse_task(text: str) -> Option<TaskTicks> {
     let .Some(to) = close else { return .None }
     if to <= from { return .None }
     let .Some(id) = parse_u64_opt(text[0..from].trim()) else { return .None }
-    let .Some(ticks) = proc_stat_cpu_ticks(text) else { return .None }
+    let .Some((ticks, started)) = proc_task_ticks(text) else { return .None }
     // Thread names are chosen by programs. Only plain ones are repeated.
     let name = ""
     for i in from + 1..to {
@@ -73,7 +74,7 @@ pub fn parse_task(text: str) -> Option<TaskTicks> {
         name.push(if plain { text[i..i + 1].clone() } else { "_" })
         if name.len() >= 16 { break }
     }
-    .Some(TaskTicks { id, name, ticks })
+    .Some(TaskTicks { id, name, ticks, started })
 }
 
 @derive(Copy, Eq, Show, std.Json)

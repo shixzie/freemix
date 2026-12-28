@@ -1,0 +1,66 @@
+namespace freemix_studio_main
+
+test "responsive scenes: Studio captures the current canvas once, switches Fit and Fill and returns to absolute" {
+    let data = dz_data([dz_layer(1)], 4)?
+    let s = dz_open(data)?
+    assert designer_plan(s, data, DS_ABSOLUTE).is_err()
+    designer_press(mut s, data, DS_FIT_SCENE, 1)
+    assert designer_reference(s).is_none()
+    let sent = dz_drain(mut s, mut data)?
+    let r = freemix.types.SceneReference { width: 1920, height: 1080, fit: .Fit }
+    assert sent.len() == 1 && sent[0].operation == .Reference { reference: .Some(r) }
+    assert designer_reference(s) == .Some(r) && designer_plan(s, data, DS_FIT_SCENE).is_err()
+    designer_press(mut s, data, DS_FILL_SCENE, 2)
+    let _ = dz_drain(mut s, mut data)?
+    assert designer_reference(s) == .Some(freemix.types.SceneReference { fit: .Fill, ..r })
+    assert designer_reference_text(s, .Es).contains("Llenar lienzo")
+    designer_press(mut s, data, DS_ABSOLUTE, 3)
+    assert dz_drain(mut s, mut data)?.len() == 1 && designer_reference(s).is_none()
+    assert dz_layers(data) == [dz_layer(1)].to_vec()
+    data.view.locked_inputs = [4]
+    assert designer_plan(s, data, DS_FIT_SCENE).is_err()
+    data.view.locked_inputs = []
+    data.view.edit_refusal = .Some("Viewer")
+    assert designer_plan(s, data, DS_FILL_SCENE).is_err()
+}
+
+test "responsive scenes: Studio edits the original design, with crop coordinates still in source pixels" {
+    let r = freemix.types.SceneReference { width: 1080, height: 1920, fit: .Fit }
+    let layer = dz_layer(1)
+    layer.crop = .Some(freemix.protocol.WireLayerCrop { x: 1600, y: 0, width: 320, height: 10 })
+    let data = dz_data([layer.clone()], 8, .Auto, .Some(r))?
+    let s = dz_open(data)?
+    assert s.loaded && s.canvas.select([1])
+    assert designer_reference_text(s, .En).contains("1080×1920 → 1920×1080")
+    designer_press(mut s, data, DS_CENTER, 1)
+    assert dz_drain(mut s, mut data)?.len() == 1
+    assert s.layers[0].geometry.x == 220 && s.layers[0].geometry.y == 780
+    designer_press(mut s, data, DS_FULL, 2)
+    let _ = dz_drain(mut s, mut data)?
+    assert s.layers[0].geometry.width == 1080 && s.layers[0].geometry.height == 1920
+    assert s.layers[0].crop == layer.crop && designer_reference(s) == .Some(r)
+    designer_press(mut s, data, DS_FILL_SCENE, 3)
+    let _ = dz_drain(mut s, mut data)?
+    assert designer_reference(s) == .Some(freemix.types.SceneReference { fit: .Fill, ..r })
+}
+
+test "responsive scenes: a stale click cannot replace another design or silently reinterpret typed positions" {
+    let data = dz_data([dz_layer(1)], 7)?
+    let s = dz_open(data)?
+    designer_press(mut s, data, DS_FIT_SCENE, 1)
+    let .Some(.Submit { token, expected_revision: 7, .. }) = designer_next(mut s, data, 2) else { return assert false }
+    assert designer_answer(mut s, .Stale { token })
+    let r = freemix.types.SceneReference { width: 800, height: 800, fit: .Fill }
+    dz_apply(mut data, freemix.protocol.SceneEdit { scene: dz_scene(7), operation: .Reference { reference: .Some(r) } })?
+    designer_sync(mut s, data, 3)
+    assert designer_next(mut s, data, 4).is_none() && designer_settled(s)
+    assert designer_reference(s) == .Some(r) && s.note.contains("reference canvas")
+    assert s.canvas.select([1])
+    dz_type(mut s, .Position, 0, "55")
+    assert designer_plan(s, data, DS_ABSOLUTE).is_err()
+    dz_apply(mut data, freemix.protocol.SceneEdit { scene: dz_scene(7), operation: .Reference { reference: .None } })?
+    designer_sync(mut s, data, 5)
+    assert designer_plan(s, data, DS_APPLY).is_err() && s.drafts[0].conflict
+    designer_press(mut s, data, DS_KEEP, 6)
+    assert designer_plan(s, data, DS_APPLY).is_ok()
+}

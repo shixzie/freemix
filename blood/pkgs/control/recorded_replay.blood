@@ -79,6 +79,42 @@ pub fn ControlCore.on_air_generation(core: ControlCore) -> u64 {
     if core.recorded_replay is .Some(binding) { binding.generation } else { 0 }
 }
 
+/// One local operator press, one guarded engine command and one durable
+/// receipt. Taking a replay uses the show's configured replay transition.
+/// A lost acknowledgement can never turn a later Preview into the target.
+pub fn surface_replay_take(mut core: ControlCore, caller: freemix.ingress.CallerContext, id: str, input: freemix.types.InputId, expected: u64)
+    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
+    if caller.web || caller.role != .Operator || caller.via != .Some(.Surface) ||
+        caller.principal_id == 0 || caller.session_id == 0 || authorize_action(caller, .SelectPreview).is_err() ||
+        authorize_action(caller, .Cut).is_err() {
+        return forbidden_result(id, core.revision(), "only an operator surface can put a replay on Program")
+    }
+    let key = caller.scoped_key(id)
+    let fingerprint = "surface-replay-take-${input.value}"
+    if core.in_flight(key) { fail freemix.ingress.AuthorityError.Pending }
+    if core.take_landing(key) is .Some(landing) { return peer_reply(id, fingerprint, landing.result?, core.revision()) }
+    if project_answered_key(core, caller, fingerprint, key) is .Some(answer) {
+        return peer_reply(id, fingerprint, answer, core.revision())
+    }
+    let show = freemix.engine.authority_show_view(core.engine)
+    if core.recorded_replay.is_none() || !(show.input_by_id(input) is .Some(row) && row.source is .Replay) {
+        return simple_rejected(id, "unavailable", "expected a replay deck of this show", core.revision(), false, .Some(.Unavailable))
+    }
+    if show.replay_settings.transition_kind == .Fade && authorize_action(caller, .AutoTransition).is_err() {
+        return forbidden_result(id, core.revision(), "this surface cannot start a replay transition")
+    }
+    if !(show.switcher.mix(1) is .Some(main) && main.transition.is_none() && main.t_bar.is_none()) {
+        return simple_rejected(id, "conflict", "a transition is already running", core.revision(), false, .Some(.Conflict))
+    }
+    let intent = Submission { id: fingerprint.clone(), idempotency_key: key.clone(), expected_revision: .Some(expected),
+        origin: .SurfaceTake(input.value), actor: .Some(caller.actor()) }
+    let plan = ControlCommandPlan { commands: [.TakeInput { input }] }
+    let now = core.now_ms
+    let sent = try submit_sender_plan(mut core, caller, intent, plan, now)
+    if sent is .Err(.Pending) && !core.in_flight(key) { fail freemix.ingress.AuthorityError.Busy }
+    peer_reply(id, fingerprint, sent?, core.revision())
+}
+
 @derive(Copy, Eq, Show)
 pub enum ReturnOutcome { Cancelled, Waiting, Submitted }
 

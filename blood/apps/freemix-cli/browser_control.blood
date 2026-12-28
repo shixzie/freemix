@@ -155,6 +155,8 @@ priv fn browser_ask(fd: std.os.Fd, mut w: RemoteWire, id: str, until: u64) -> fr
 priv fn browser_page_words(mut out: str, row: freemix.protocol.BrowserPageRow) {
     out.push(" page=${row.page} ${row.width}x${row.height} zoom=${row.zoom}")
     if row.interactive { out.push(" interactive") }
+    if row.keyboard_disabled { out.push(" keyboard-disabled") }
+    if row.mouse_disabled { out.push(" mouse-disabled") }
     if row.audio { out.push(if row.muted { " muted" } else { " sound" }) }
     // A page that may be transparent has no choice to tell of.
     if row.display_reason != .Transparent { out.push(" display=${row.display.token()} (${row.display_reason.token()})") }

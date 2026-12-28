@@ -1,9 +1,99 @@
 namespace freemixd_main
 
+priv fn projected_sample() -> Option<DisplaySample> needs { freemix.presenter.Presenter, DisplayProbe, std.tasks.Tasks } {
+    for i in 0..2_000 {
+        let _ = freemix.presenter.Presenter.poll(i + 1)
+        if DisplayProbe.sample(1) is .Some(sample) { return .Some(sample) }
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+    .None
+}
+
+test "projection: the worker paints only the granted display and grid reset clears before repainting" {
+    provide { std.sys.MemFs, std.sys.SystemStdio, std.tasks.PoolTasks, DiagnosticStage("screens"),
+        freemix.presenter.ProjectionQueue.Live, freemix.presenter.Presenter.Live } {
+        std.sys.Fs.write_atomic("screens", b"id=desk\tmode=64x32\nid=wall\tmode=64x32\tx=64\n")?
+        let p = default_demo_project()?
+        let map = freemix.types.DisplayProjection.full(64, 32)
+        map.test_grid = true
+        p.display_outputs = [
+            freemix.model.DisplayOutputEntry { slot: 1, config: freemix.model.DisplayOutputConfig { display: .Id { id: "desk" } } },
+            freemix.model.DisplayOutputEntry { slot: 2, config: freemix.model.DisplayOutputConfig {
+                display: .Id { id: "wall" }, projection: .Some(map.clone()),
+            } },
+        ]
+        let off = opt_serve(["serve", "a.freemix", "--native-media", "--port", "8111"])?
+        assert !start_displays(off, p)?
+        let on = opt_serve(["serve", "a.freemix", "--native-media", "--port", "8111", "--diagnostic-display-inventory", "screens"])?
+        assert start_displays(on, p)?
+        let _ = freemix.presenter.Presenter.poll(0)
+        let cache = freemix.live_video.Cache.new()
+        let frame = freemix.live_video.render(mut cache, freemix.engine.ShowState.demo(), p, [], .Program, 64, 32)?
+        let original = frame.clone()
+        freemix.presenter.Presenter.present(0, .Program, frame)?
+        freemix.presenter.Presenter.present(1, .Program, frame)?
+        let desk = DisplayProbe.sample(0)
+        assert desk.is_some() && DisplayProbe.sample(1).is_none()
+        scope {
+            let worker = fork { display_projection_worker() }
+            let grid = projected_sample()
+            map.test_grid = false
+            p.display_outputs[1].config.projection = .Some(map)
+            let refresh: Option<bool> = try {
+                freemix.presenter.Presenter.replace_slots(display_slots(p)?)?
+                let blank = DisplayProbe.sample(1).is_none()
+                freemix.presenter.Presenter.present(1, .Program, frame)?
+                blank && projected_sample() == desk
+            }
+            freemix.presenter.ProjectionQueue.close()
+            std.tasks.Task.join_ok(move worker)
+            assert grid is .Some(sample) && sample.corner_rgb == 0xffffff && sample.center_rgb == 0xff6020
+            assert refresh == .Some(true) && grid != desk && frame == original && DisplayProbe.sample(0) == desk
+        }
+    }
+}
+
+test "display guides: one saved display can mark the shared Program without altering its twin or source" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, DiagnosticStage("screens"), freemix.presenter.DirectPresenter } {
+        std.sys.Fs.write_atomic("screens", b"id=desk\tmode=64x32\nid=wall\tmode=64x32\tx=64\n")?
+        let p = default_demo_project()?
+        p.safe_area_guides = freemix.model.SafeAreaGuideSelection {
+            title: false, custom: [freemix.model.CustomGuide { x: 0, y: 0, width: 1000, height: 1000 }],
+        }
+        p.display_outputs = [
+            freemix.model.DisplayOutputEntry { slot: 1, config: freemix.model.DisplayOutputConfig { display: .Id { id: "desk" } } },
+            freemix.model.DisplayOutputEntry { slot: 2, config: freemix.model.DisplayOutputConfig {
+                display: .Id { id: "wall" }, show_guides: .Some(true),
+            } },
+        ]
+        let args = opt_strings(["serve", "a.freemix", "--native-media", "--port", "8111", "--diagnostic-display-inventory", "screens"])
+        assert start_displays(opt_serve(args)?, p)?
+        let _ = freemix.presenter.Presenter.poll(0)
+        let frame = freemix.live_video.render(mut freemix.live_video.Cache.new(), freemix.engine.ShowState.demo(), p, [], .Program, 64, 32)?
+        let original = frame.clone()
+        let route = PictureRoute.Bus(.Program)
+        let picture = Result<freemix.types.RawVideo, freemix.live_video.VideoError>.Ok(move frame)
+        let windows = freemix.presenter.Presenter.routes().map { w => (w, route) }
+        present_displays(windows, route, picture, p.safe_area_guides)
+        assert picture == .Ok(original)
+        let .Some(clean) = DisplayProbe.sample(0) else { assert false; return }
+        let .Some(guided) = DisplayProbe.sample(1) else { assert false; return }
+        assert clean.corner_rgb != 0xffff00 && guided.corner_rgb == 0xffff00 && clean.center_rgb == guided.center_rgb
+        freemix.presenter.Presenter.shutdown()
+        args.push("--display-output")
+        args.push("display=id:wall,source=program")
+        assert start_displays(opt_serve(args)?, p)?
+        let _ = freemix.presenter.Presenter.poll(0)
+        let direct = freemix.presenter.Presenter.routes()
+        assert direct.len() == 1 && !direct[0].show_guides
+        freemix.presenter.Presenter.shutdown()
+    }
+}
+
 test "display: bounded diagnostic inventory, mode selection, hot-plug and stale pixels" {
     provide { std.sys.MemFs, std.sys.SystemStdio } {
         let path = "outputs.tsv"
-        provide { DiagnosticStage(path), freemix.presenter.Presenter.Live, ScreenCatalog(true, true) } {
+        provide { DiagnosticStage(path), freemix.presenter.DirectPresenter, ScreenCatalog(true, true) } {
             let options = opt_serve(["serve", "a.freemix", "--native-media", "--port", "7001",
                 "--diagnostic-display-inventory", path.clone(), "--display-output",
                 "display=index:0,source=preview,mode=80x60@60,hdr=auto",
@@ -56,7 +146,7 @@ test "display: saved secondary slot needs a grant and presents clean and individ
         defer std.test.TempDir.close_quiet(move tmp)
         let path = "${std.test.TempDir.path(tmp)}/screens"
         std.sys.Fs.write_atomic(path, b"id=32\tname=Desk\tmode=64x32\n")?
-        provide { DiagnosticStage(path), freemix.presenter.Presenter.Live, freemix.process.Processes.Posix,
+        provide { DiagnosticStage(path), freemix.presenter.DirectPresenter, freemix.process.Processes.Posix,
             freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
             let p = default_demo_project()?
             p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
@@ -120,14 +210,14 @@ test "display: live edits from empty, undo and hot-plug keep physical identifier
         }
         let set = bun_command("screen", "screen", .SetDisplayOutput { slot: .Secondary, config: config.clone() })
         let clear = bun_command("off", "off", .ClearDisplayOutput { slot: .Secondary })
-        provide { DiagnosticStage(path), freemix.presenter.Presenter.Live, freemix.process.Processes.Posix,
+        provide { DiagnosticStage(path), freemix.presenter.DirectPresenter, freemix.process.Processes.Posix,
             freemix.live_source.FileBirths.Unknown, freemix.live_source.Sources.Ffmpeg, freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
             freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}) } {
             let live = prepare_media(mut core, options)?
             let started = start_displays(options, p)?
             assert started && freemix.presenter.Presenter.routes().is_empty()
             track_displays(mut live, options, p, started)
-            provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, MediaDriver.Connected, DaemonControlLayer(core, move live), ScreenCatalog(true, true), ConfiguredCatalog } {
+            provide { DetachedWorkers, InputQueue.Off, TimedImageQueue.Off, SessionFiles.Now, TestMediaDriver, DaemonControlLayer(core, move live), ScreenCatalog(true, true), ConfiguredCatalog } {
                 let before = freemix.server.DisplayCatalog.inventory(0)
                 assert before.presenter && before.settings is .Some(s) && s.saved.is_empty() && s.revision == 0
                 assert freemix.ingress.Authority.submit(bun_operator(), set)? is .Rejected { .. }
@@ -176,7 +266,7 @@ test "display: live edits from empty, undo and hot-plug keep physical identifier
 }
 
 test "display: launch overrides stay applied through edits and ungranted slots wait for a presenter" {
-    provide { std.sys.MemFs, std.sys.SystemStdio, DiagnosticStage("screens"), freemix.presenter.Presenter.Live } {
+    provide { std.sys.MemFs, std.sys.SystemStdio, DiagnosticStage("screens"), freemix.presenter.DirectPresenter } {
         std.sys.Fs.write_atomic("screens", b"id=desk\tmode=64x32\n")?
         let p = default_demo_project()?
         let row = freemix.model.DisplayOutputEntry {
@@ -216,7 +306,7 @@ test "routes: a missing input blanks its own output without starving the other d
         defer std.test.TempDir.close_quiet(move tmp)
         let path = "${std.test.TempDir.path(tmp)}/inventory"
         std.sys.Fs.write_atomic(path, b"id=a\tmode=96x54\nid=b\tmode=96x54\n")?
-        provide { DiagnosticStage(path), freemix.presenter.Presenter.Live, freemix.process.Processes.Posix,
+        provide { DiagnosticStage(path), freemix.presenter.DirectPresenter, freemix.process.Processes.Posix,
             freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
             let options = opt_serve(["serve", "a.freemix", "--native-media", "--port", "8111",
                 "--diagnostic-display-inventory", path.clone(), "--display-output", "display=id:a,source=output:1",

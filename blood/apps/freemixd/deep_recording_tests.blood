@@ -1,0 +1,140 @@
+namespace freemixd_main
+
+priv fn deep_test_picture(n: u64) -> freemix.types.RawVideo {
+    let f = iso_picture(16, 0)
+    f.format.pixel = .P010
+    f.format.color = freemix.live_video.DEEP_SDR
+    f.data = Vec.zeroed_u8(16 * 16 * 3)
+    for i in 0..384u64 {
+        f.data[2 * i] = ((i + n) % 4 * 64).to_u8()
+        f.data[2 * i + 1] = if i < 256 { (20 + i % 180).to_u8() } else { 128 }
+    }
+    f.capture_timecode = .Some(freemix.types.Timecode { hours: 1, minutes: 2, seconds: 3, frames: 7, drop_frame: false })
+    move f
+}
+
+// Verify every byte, including the two least significant bits and the
+// order of each pair of chroma samples, against the expected tick.
+priv layer DeepAudit: freemix.live_sink.Sinks needs { freemix.live_sink.Sinks } {
+    fn push(handle: freemix.live_sink.SinkHandle, rgba: [u8], master: [f32]) -> freemix.live_sink.PushOutcome
+        fails { freemix.live_sink.SinkError } {
+        let n = freemix.live_sink.Sinks.status(handle)?.accepted_frames
+        let expected = deep_test_picture(n)
+        if rgba != expected.data.view_of() || master.len() != 3200 || master[0] != (n + 1).to_f32() {
+            fail freemix.live_sink.SinkError.BadFrame { detail: "source or audio changed" }
+        }
+        freemix.live_sink.Sinks.push(handle, rgba, master)?
+    }
+    ..
+}
+
+test "deep recording: input depth is explicit, single, linear and tied to a destination" {
+    let words = opt_strings(["serve", "show.freemix", "--port", "8130", "--native-media", "--allow-capture", "1",
+        "--record-iso", "1=/iso/a.mp4", "--record-iso-depth=10", "--live-delay=1=5+2",
+        "--live-delay-clips=/clips/out.mp4", "--live-delay-clip-depth=10"])
+    assert opt_error(words).contains("--linear-video")
+    words.push("--linear-video")
+    let options = opt_serve(words)?
+    assert options.delays.depth == .Some(10) && options.iso.depth == .Some(10)
+    for flag in ["--record-iso-depth", "--live-delay-clip-depth"] {
+        let duplicate = words.clone()
+        duplicate.push("${flag}=8")
+        assert opt_error(duplicate).contains(flag)
+        for bad in ["0", "9", "12", "secret"] {
+            assert opt_error(opt_strings(["serve", "show.freemix", "--port", "8130", "--native-media", flag.clone(), bad.clone()])).contains(flag)
+        }
+        assert (try opt_serve(opt_strings(["serve", "show.freemix", "--port", "8130", "--native-media", flag.clone(), "8"]))).is_err()
+    }
+}
+
+test "deep recording: only matching codes bypass conversion, black slates do not impersonate ISO pictures" {
+    let p = iso_project()?
+    p.settings.video.color = freemix.live_video.DEEP_SDR
+    let plans = plan_iso(p, iso_config(p), iso_two(p), [], IsoReserved {})?
+    let spec = plans[0].spec.clone()
+    let codes = InputCodes {}
+    let f = deep_test_picture(1)
+    assert spec.deep.is_none() && input_codes(mut codes, spec, f, true) == .Prepared
+    assert codes.data.len() == 16 * 16 * 4
+    spec.deep = .Some(.Sdr)
+    codes = InputCodes {}
+    assert input_codes(mut codes, spec, f, true) == .Original && codes.data.is_empty()
+    f.format.color = freemix.live_video.DEEP_PQ
+    assert input_codes(mut codes, spec, f, true) == .Prepared
+    assert codes.data.len() == spec.frame_bytes() && codes.data != f.data
+    let _ = f.data.try_pop()
+    assert input_codes(mut codes, spec, f, true) == .Missing
+    assert input_codes(mut codes, spec, iso_picture(8, 12), true) == .Missing
+    assert input_codes(mut codes, spec, iso_picture(1, 0), true) == .Missing
+    assert input_codes(mut codes, spec, iso_picture(1, 0), false) == .Prepared
+    assert codes.data.len() == spec.frame_bytes() && codes.data[1] == 16 && codes.data[513] == 128
+    assert input_codes(mut codes, spec, iso_picture(1, 200), true) == .Prepared && codes.data[1] > 16
+}
+
+test "deep recording: ISO retains exact camera bytes, capture mark and sound" {
+    provide { IsoCalls(false, 1000), IsoSpace(.Some(SPACE_FLOOR * 8)) } { provide { DeepAudit } {
+        let p = iso_project()?
+        p.settings.video.color = freemix.live_video.DEEP_SDR
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[0].id
+        let launch = IsoLaunch { grants: [IsoGrant { input: id.value, path: "/iso/source.mp4" }], depth: .Some(10) }
+        let desk = IsoDesk { plans: plan_iso(p, iso_config(p), launch, [], IsoReserved {})?, requested: true }
+        assert desk.plans[0].spec.deep == .Some(.Sdr)
+        for n in 0..3u64 {
+            show.current_frame = 50 + n
+            let frames = [freemix.render.SourceFrame { input: id.value, frame: deep_test_picture(n) }]
+            let blocks = [ldd_block(id, n)]
+            feed_iso(mut desk, show, p, frames, blocks, 1600)
+        }
+        assert poll_iso(mut desk, 0) && iso_ok(desk)
+        let .Some(g) = desk.group else { assert false; return }
+        let rows = g.status()
+        let label = freemix.record.capture_mark(deep_test_picture(2))
+        assert label.is_some() && rows[0].files[0].capture == label
+        assert rows[0].ticks == 3 && rows[0].gaps == 0 && rows[0].silent == 0
+    } }
+}
+
+test "deep recording: the frozen clip range keeps every sample until the encoder accepts it" {
+    provide { IsoCalls(false, 1000) } { provide { DeepAudit } {
+        let p = iso_project()?
+        p.settings.video.color = freemix.live_video.DEEP_SDR
+        let id = p.inputs[0].id
+        let show = freemix.engine.from_project(p)?
+        let launch = ldd_launch(p, 10, 6)
+        launch.clips = .Some("/clips/save.mp4")
+        launch.depth = .Some(10)
+        let desk = prepare_live_delays(p, launch, 5, true, [])?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        provide { LiveClipMovies(live_clip_spec(p, iso_config(p), launch)?) } {
+            for n in 0..6u64 {
+                show.current_frame += 1
+                begin_live_delays(mut desk, show, mut frames)
+                put_picture(mut frames, id.value, deep_test_picture(n))
+                let blocks = [ldd_block(id, n)].to_vec()
+                finish_live_delays(mut desk, show, p.settings.video, [], mut frames, mut blocks, 1600)
+            }
+            assert apply_live_delay(mut desk, ldd_order(desk, .Save { first: 0, end: 3 })) is .None
+            for _ in 0..5 { service_live_delays(mut desk) }
+            assert live_delay_lane(desk.rows[0]).clip == .Saved
+            let s = freemix.live_sink.Sinks.status(freemix.live_sink.SinkHandle { id: 1 })?
+            assert s.accepted_frames == 3 && s.accepted_samples == 4800
+        }
+    } }
+}
+
+test "deep recording: a deep grant refuses a shallow history only for affected pictures" {
+    let p = iso_project()?
+    p.settings.video.color = freemix.live_video.DEEP_SDR
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 1280, height: 720 }
+    let launch = ldd_launch(p, 200, 5)
+    launch.mib = .Some(800)
+    let grant = IsoLaunch { grants: [IsoGrant { input: p.inputs[0].id.value, path: "/iso/source.mp4" }], depth: .Some(10) }
+    let plans = plan_iso(p, iso_config(p), grant, [], IsoReserved {})?
+    assert (try prepare_live_delays(p, launch, 9, true, plans)).is_err()
+    launch.grants[0].input = p.inputs[1].id.value
+    assert prepare_live_delays(p, launch, 9, true, plans)?.shallow
+    launch.clips = .Some("/clips/save.mp4")
+    launch.depth = .Some(10)
+    assert (try prepare_live_delays(p, launch, 9, true, [])).is_err()
+}

@@ -7,7 +7,7 @@ namespace freemix.protocol
 pub const MAX_SCENE_LAYERS: u64 = 192
 pub const MAX_SCENE_LAYER_NAME_BYTES: u64 = 80
 /// Largest project canvas side and unscaled layer side.
-pub const MAX_SCENE_SIDE: u32 = 8_192
+pub const MAX_SCENE_SIDE: u32 = freemix.types.MAX_SCENE_SIDE
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum WireSceneFlatten { Auto, Precompose }
@@ -57,7 +57,7 @@ pub enum WireLayerKey {
 }
 
 pub const MIN_SCENE_MATTE_POINTS: u64 = 3
-pub const MAX_SCENE_MATTE_POINTS: u64 = 8
+pub const MAX_SCENE_MATTE_POINTS: u64 = freemix.types.MAX_LAYER_MATTE_POINTS
 /// Matte coordinates run from 0 to this value across the cropped picture.
 pub const SCENE_MATTE_UNIT: u16 = 1_000
 /// Widest feather, in project pixels.
@@ -92,6 +92,7 @@ pub struct WireSceneLayer {
     pub key: Option<WireLayerKey>
     pub matte: Option<WireLayerMatte> = .None
     pub effects: Vec<WireLayerEffect>
+    @std.Json(omit_empty: true) pub modulation: Option<freemix.types.LayerModulation> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -108,6 +109,7 @@ pub enum WireLayerChange {
     Matte { matte: Option<WireLayerMatte> }
     Effects { effects: Vec<WireLayerEffect> }
     Source { source: WireLayerSource }
+    Modulation { settings: Option<freemix.types.LayerModulation> }
 }
 
 /// `gesture` is a nonzero token picked once per drag, or 0. `continues` folds
@@ -116,6 +118,7 @@ pub enum WireLayerChange {
 pub enum SceneOperation {
     Flatten { mode: WireSceneFlatten }
     Layer { layer: WireSceneLayerId, change: WireLayerChange, continues: bool, gesture: u64 }
+    Reference { reference: Option<freemix.types.SceneReference> }
 }
 
 /// One project edit of one scene, addressed whether or not an input shows it.
@@ -128,6 +131,7 @@ pub struct SceneEdit {
 pub fn SceneEdit.token(edit: SceneEdit) -> str {
     match edit.operation {
         .Flatten { .. } => "scene_flatten_set",
+        .Reference { .. } => "scene_reference_set",
         .Layer { change, .. } => match change {
             .Geometry { .. } => "scene_layer_geometry_set",
             .Appearance { .. } => "scene_layer_appearance_set",
@@ -141,6 +145,7 @@ pub fn SceneEdit.token(edit: SceneEdit) -> str {
             .Matte { matte } => if matte.is_some() { "scene_layer_matte_set" } else { "scene_layer_matte_clear" },
             .Effects { .. } => "scene_layer_effects_set",
             .Source { .. } => "scene_layer_source_set",
+            .Modulation { .. } => "scene_layer_modulation_set",
         },
     }
 }
@@ -195,34 +200,27 @@ priv fn check_scene_matte(matte: WireLayerMatte) fails { WireError } {
     if flat { fail bad_scene("matte") }
 }
 
-/// Kinds in wire order. `None` when the name is unknown.
-priv fn scene_effect_kind(name: str) -> Option<u8> {
-    match name {
-        "levels" => .Some(0), "brightness_contrast" => .Some(1), "saturation" => .Some(2), "sharpen" => .Some(3),
-        "flip" => .Some(4), "deinterlace" => .Some(5), "blur" => .Some(6),
-        _ => .None,
+/// Match the actual inventory when a complete layer is present. A standalone
+/// edit is checked against the layer when the engine applies it.
+pub fn WireSceneLayer.motion_controls(layer: WireSceneLayer) -> freemix.types.LayerControls {
+    let controls = freemix.types.LayerControls { mask: layer.mask.is_some() }
+    if layer.matte is .Some(matte) { controls.points = matte.points.len() }
+    if layer.key is .Some(key) {
+        controls.key = if key is .Chroma { .. } { .Chroma } else { .Band }
+        let edges = match key {
+            .Chroma { refinement, .. } | .Luma { refinement, .. } | .Fill { refinement, .. } => refinement
+        }
+        controls.despill = !(edges.despill is .Off)
     }
-}
-
-/// Name, parameter count, minimum and maximum of one effect kind.
-priv fn scene_effect_shape(kind: u8) -> Option<(str, u64, i32, i32)> {
-    match kind {
-        0 => .Some(("levels", 2, 0, 255)),
-        1 => .Some(("brightness_contrast", 2, -100, 100)),
-        2 => .Some(("saturation", 1, -100, 100)),
-        3 => .Some(("sharpen", 1, 0, 1000)),
-        4 => .Some(("flip", 2, 0, 1)),
-        5 => .Some(("deinterlace", 1, 0, 3)),
-        6 => .Some(("blur", 1, 0, 16)),
-        _ => .None,
-    }
+    for effect in layer.effects { controls.effects.push(freemix.types.layer_effect_kind(effect.name) ?? 255) }
+    controls
 }
 
 priv fn check_scene_effects(effects: [WireLayerEffect]) fails { WireError } {
     if effects.len() > MAX_SCENE_LAYER_EFFECTS { fail bad_scene("effects") }
     for effect in effects {
-        let .Some(kind) = scene_effect_kind(effect.name) else { fail bad_scene("effects") }
-        let .Some(shape) = scene_effect_shape(kind) else { fail bad_scene("effects") }
+        let .Some(kind) = freemix.types.layer_effect_kind(effect.name) else { fail bad_scene("effects") }
+        let .Some(shape) = freemix.types.layer_effect_shape(kind) else { fail bad_scene("effects") }
         if effect.parameters.len() != shape.1 { fail bad_scene("effects") }
         for value in effect.parameters { if value < shape.2 || value > shape.3 { fail bad_scene("effects") } }
         if kind == 0 && effect.parameters[0] >= effect.parameters[1] { fail bad_scene("effects") }
@@ -254,11 +252,21 @@ priv fn check_wire_layer(layer: WireSceneLayer, width: u32, height: u32) fails {
     if layer.key is .Some(key) { check_scene_key(key)? }
     if layer.matte is .Some(matte) { check_scene_matte(matte)? }
     check_scene_effects(layer.effects)?
+    if layer.modulation is .Some(p) && !p.is_valid(.Some(layer.motion_controls())) { fail bad_scene("modulation") }
+}
+
+priv fn check_scene_modulation(settings: Option<freemix.types.LayerModulation>) fails { WireError } {
+    if settings is .Some(p) && !p.is_valid() { fail bad_scene("modulation") }
+}
+
+priv fn check_reference(reference: Option<freemix.types.SceneReference>) fails { WireError } {
+    if reference is .Some(r) && !r.is_valid() { fail bad_scene("reference") }
 }
 
 /// The project canvas is unknown here; the engine applies the exact bound.
 pub fn SceneEdit.validate(edit: SceneEdit) fails { WireError } {
     if edit.scene.value == 0 { fail bad_scene("scene") }
+    if edit.operation is .Reference { reference } { check_reference(reference)? }
     let .Layer { layer: id, change, .. } = edit.operation else { return }
     if id.value == 0 { fail bad_scene("layer") }
     match change {
@@ -276,13 +284,20 @@ pub fn SceneEdit.validate(edit: SceneEdit) fails { WireError } {
         .Key { key: .Some(key) } => check_scene_key(key)?,
         .Matte { matte: .Some(matte) } => check_scene_matte(matte)?,
         .Effects { effects } => check_scene_effects(effects)?,
+        .Modulation { settings } => check_scene_modulation(settings)?,
         .Source { source } => check_scene_source(source)?,
         _ => {},
     }
 }
 
-/// A scene's whole design. `packed` holds the layers in scene order; read
-/// them with `layers()` and build it with `SceneLayout.pack`.
+@derive(Eq, Show, std.Json)
+pub struct SceneModulation {
+    pub layer: WireSceneLayerId
+    pub settings: freemix.types.LayerModulation
+}
+
+/// A scene's whole design. The optional routes sit beside the packed
+/// layers in the same order. Use layers() and SceneLayout.pack.
 @derive(Eq, Show, std.Json)
 pub struct SceneLayout {
     pub scene: WireSceneId
@@ -292,6 +307,8 @@ pub struct SceneLayout {
     pub packed: str
     /// The highest layer number the scene ever used: a new layer needs a higher one, or one never used.
     pub top_layer: u32 = 0
+    @std.Json(omit_empty: true) pub modulations: Vec<SceneModulation> = []
+    @std.Json(omit_empty: true) pub reference: Option<freemix.types.SceneReference> = .None
 }
 
 priv fn check_scene_canvas(scene: WireSceneId, width: u32, height: u32) fails { WireError } {
@@ -303,23 +320,42 @@ priv fn check_wire_layers(layers: [WireSceneLayer], width: u32, height: u32) fai
     if layers.len() > MAX_SCENE_LAYERS {
         fail WireError.TooManyItems { field: "layers", count: layers.len(), maximum: MAX_SCENE_LAYERS }
     }
+    let cost = freemix.types.ModulationCost {}
+    let bytes = 0u64
     for i in 0..layers.len() {
         check_wire_layer(layers[i], width, height)?
+        if layers[i].modulation is .Some(p) {
+            bytes += p.layout_bytes()
+            if !cost.include(p) || !freemix.types.motion_fits(layers.len(), bytes) { fail bad_scene("modulation") }
+        }
         for j in 0..i { if layers[j].id == layers[i].id { fail bad_scene("layers") } }
     }
 }
 
 pub fn SceneLayout.pack(scene: WireSceneId, width: u32, height: u32, flatten: WireSceneFlatten,
-    layers: [WireSceneLayer]) -> SceneLayout fails { WireError } {
+    layers: [WireSceneLayer], reference: Option<freemix.types.SceneReference> = .None) -> SceneLayout fails { WireError } {
     check_scene_canvas(scene, width, height)?
+    check_reference(reference)?
     check_wire_layers(layers, width, height)?
-    SceneLayout { scene, width, height, flatten, packed: pack_scene_layers(layers) }
+    let modulations: Vec<SceneModulation> = []
+    for layer in layers {
+        if layer.modulation is .Some(p) { modulations.push(SceneModulation { layer: layer.id, settings: p.clone() }) }
+    }
+    SceneLayout { scene, width, height, flatten, packed: pack_scene_layers(layers), modulations, reference }
 }
 
 /// Decodes and checks every layer.
 pub fn SceneLayout.layers(layout: SceneLayout) -> Vec<WireSceneLayer> fails { WireError } {
     check_scene_canvas(layout.scene, layout.width, layout.height)?
+    check_reference(layout.reference)?
     let layers = unpack_scene_layers(layout.packed)?
+    let i = 0u64
+    for row in layout.modulations {
+        while i < layers.len() && layers[i].id != row.layer { i += 1 }
+        if i >= layers.len() || !row.settings.is_valid() { fail bad_scene("modulation") }
+        layers[i].modulation = .Some(row.settings.clone())
+        i += 1
+    }
     check_wire_layers(layers, layout.width, layout.height)?
     move layers
 }
@@ -341,6 +377,7 @@ pub struct SceneLayoutChange {
 priv fn scene_edit_shows(edit: SceneEdit, layout: SceneLayout, layers: [WireSceneLayer]) -> bool {
     let (id, change) = match edit.operation {
         .Flatten { mode } => return mode == layout.flatten,
+        .Reference { reference } => return reference == layout.reference,
         .Layer { layer, change, .. } => (layer, change.clone()),
     }
     let at = layers.len()
@@ -359,6 +396,7 @@ priv fn scene_edit_shows(edit: SceneEdit, layout: SceneLayout, layers: [WireScen
         .Key { key } => now.key == key,
         .Matte { matte } => now.matte == matte,
         .Effects { effects } => now.effects == effects,
+        .Modulation { settings } => now.modulation == settings,
         .Source { source } => now.source == source,
     }
 }

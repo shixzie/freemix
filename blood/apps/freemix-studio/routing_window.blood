@@ -18,6 +18,11 @@ priv struct Picker<T> {
     lang: freemix.ui.GuideLanguage = .En
 }
 
+/// Only the title is spoken or translated. The catalogue scanner uses
+/// this distinction even when the saved value happens to be a word.
+@inline(always)
+priv fn fixed_choice(move value: str, move title: str) -> (str, str) { (move value, move title) }
+
 priv fn picker<T>(root: Ref, title: str, hint: str, x: f64, top: f64, w: f64) -> Picker<T> needs { OutputKit, StudioWords } {
     let view = pop_up(root, title, spot(x, top, w, 26.0))
     OutputKit.tip(view, words(hint))
@@ -180,8 +185,8 @@ priv fn build_route_panel(root: Ref, picks: Ref) -> RoutePanel needs { OutputKit
         130.0, 232.0, 260.0)
     let overlays = picker<str>(root, "Overlays", "Choose which overlays to take. / Elegir las superposiciones.",
         393.0, 232.0, 165.0)
-    fill_picker(mut overlays, [("all", "All overlays"), ("clean", "Clean feed"), ("routed", "Routed"),
-        ("channels", "Channels")].to_vec())
+    fill_picker(mut overlays, [fixed_choice("all", "All overlays"), fixed_choice("clean", "Clean feed"), fixed_choice("routed", "Routed"),
+        fixed_choice("channels", "Channels")].to_vec())
     let channels = route_field(root, "Overlay channels", "Channels 1–8, e.g. 1,3. / Canales 1–8, p. ej. 1,3.", 564.0, 234.0, 95.0)
     face_at(root, mut faces, 20.0, 264.0, 640.0, "Grid: program,preview,input:2,mix:3,output:1    •    Channels: 1,3    •    Reload discards edits")
     let routes = RouteEditor {
@@ -211,8 +216,8 @@ priv fn draft_route(e: RouteEditor) -> Option<freemix.protocol.WireLogicalOutput
 priv fn load_route(mut e: RouteEditor, view: freemix.studio_admin.OutputView, number: u8,
     saved: Option<freemix.protocol.WireLogicalOutputConfig>) needs { OutputKit, StudioWords } {
     let outputs: Vec<(u64, str)> = []
-    let sources: Vec<(str, str)> = [("program", "Program"), ("preview", "Preview"), ("grid", "Grid")]
-    let buses: Vec<(str, str)> = [("master", "Master"), ("follow", "Follow video")]
+    let sources: Vec<(str, str)> = [fixed_choice("program", "Program"), fixed_choice("preview", "Preview"), fixed_choice("grid", "Grid")]
+    let buses: Vec<(str, str)> = [fixed_choice("master", "Master"), fixed_choice("follow", "Follow video")]
     for row in view.outputs { outputs.push((row.id, "${row.id} · ${row.name}")) }
     for row in view.inputs { sources.push(("input:${row.id}", "Input ${row.id} · ${row.name}")) }
     for n in view.mix_numbers { sources.push(("mix:${n}", "Mix ${n}")) }

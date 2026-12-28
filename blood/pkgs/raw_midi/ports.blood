@@ -24,7 +24,7 @@ pub enum RawEvent {
     Changed { id: u32 }
 }
 
-priv struct RawInput { id: u32, fd: i32, tag: u64, parser: freemix.automation.MidiParser, shuttle: Option<HidShuttle> = .None }
+priv struct RawInput { id: u32, fd: i32, tag: u64, parser: freemix.automation.MidiParser, shuttle: Option<HidShuttle> = .None, tempo: bool = false }
 priv struct RawOutput { id: u32, fd: i32, box: RawOutbox }
 
 pub struct RawPorts {
@@ -80,12 +80,12 @@ priv fn RawPorts.path(p: RawPorts, id: u32, input: bool) -> Option<str> {
 }
 
 /// False when it is gone, or another program holds it.
-pub fn RawPorts.connect(mut p: RawPorts, id: u32, tag: u64) -> bool needs { std.os.Libc } {
+pub fn RawPorts.connect(mut p: RawPorts, id: u32, tag: u64, tempo: bool = false) -> bool needs { std.os.Libc } {
     p.end_input(id)
     let .Some(path) = p.path(id, true) else { return false }
     let wheel = id >= HID_FIRST_ID
     let .Some(fd) = raw_open(path, true, !wheel) else { return false }
-    p.inputs.push(RawInput { id, fd, tag, parser: raw_parser(), shuttle: if wheel { .Some(HidShuttle {}) } else { .None } })
+    p.inputs.push(RawInput { id, fd, tag, tempo, parser: raw_parser(), shuttle: if wheel { .Some(HidShuttle {}) } else { .None } })
     true
 }
 
@@ -108,8 +108,8 @@ priv fn raw_parser() -> freemix.automation.MidiParser {
     freemix.automation.MidiParser.new(policy) catch { _ => freemix.automation.MidiParser.default_parser() }
 }
 
-/// Feeds one read to the parser. Clock and other system messages end here,
-/// except timecode: nothing above uses them.
+/// Forward timing pulses only on the granted tempo port. Running status and
+/// interleaved real-time bytes are handled by the shared stream parser.
 priv fn raw_feed(mut input: RawInput, bytes: [u8], mut queue: Vec<RawEvent>) -> u64 {
     if input.shuttle.is_some() {
         let state = input.shuttle.take() ?? HidShuttle {}
@@ -132,8 +132,9 @@ priv fn raw_feed(mut input: RawInput, bytes: [u8], mut queue: Vec<RawEvent>) -> 
         }
         let .Ok(raw) = (try message.encode()) else { continue }
         let count = raw.len()
-        if count < 2 || count > 3 || (raw[0] >= 0xF0 && raw[0] != 0xF1) { continue }
-        queue.push(.Short { tag: input.tag, count, first: raw[0], second: raw[1], third: if count == 3 { raw[2] } else { 0 } })
+        if count == 0 || count > 3 { continue }
+        if raw[0] >= 0xF0 && raw[0] != 0xF1 && !(input.tempo && freemix.automation.midi_beat_status(raw[0])) { continue }
+        queue.push(.Short { tag: input.tag, count, first: raw[0], second: if count > 1 { raw[1] } else { 0 }, third: if count == 3 { raw[2] } else { 0 } })
     }
     garbage
 }

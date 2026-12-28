@@ -1,0 +1,90 @@
+namespace freemix.live_video
+
+priv fn lm_wave(target: str, offset: i64) -> freemix.types.Modulation {
+    freemix.types.Modulation { target: target.clone(), source: .Wave { shape: .Rise, cycle: .Free { millis: 1_000 }, phase: 0 }, amount: 0, offset }
+}
+
+test "scene modulation: one reading reaches every consumer, then silence, a missing block and a failed block" {
+    let (show, project) = op_rig()
+    let cache = Cache.new()
+    let rack = ModulationRack {}
+    show.scenes[0].layers[0].opacity = 12
+    let level = freemix.types.Modulation { target: "opacity", source: .Level, amount: 500_000 }
+    show.scenes[0].layers[0].modulation = .Some(freemix.types.LayerModulation { routes: [level.clone(), level.clone()] })
+    // An off-screen layer reads the same analysis with a different transfer.
+    let hidden = show.scenes[0].layers[0].clone()
+    hidden.id.value = 99
+    hidden.enabled = false
+    hidden.modulation = .Some(freemix.types.LayerModulation { routes: [freemix.types.Modulation { target: "scale", source: .Onset }] })
+    show.scenes[0].layers.push(hidden)
+    rack.reconcile(show, 3, [])
+    assert rack.active() == 3 && rack.signals().len() == 1 && rack.signals()[0].tap is .Program
+    for i in 0..6u64 {
+        show.current_frame = i
+        rack.reconcile(show, 3, [])
+        if i == 3 { rack.observe(0, i, 1600 * i, [1.0f32]) }
+        else if i != 2 {
+            rack.observe(0, i, 1600 * i, signal_pcm(1600, if i == 1 { 0.0f32 } else { 0.5f32 }))
+            rack.observe(0, i, 1600 * i, signal_pcm(1600, 0.0))
+        }
+        rack.publish(show, mut cache)
+        let f = op_picture(mut cache, show, project)?
+        assert red(f, 2, 2) == if i == 0 || i >= 4 { 140u8 } else { 12u8 }
+        assert op_picture(mut cache, show, project)? == f
+        assert show.scenes[0].layers[0].opacity == 12
+    }
+    assert rack.analyses() == 4 && rack.failures() == 1
+    show.scenes[0].layers[0].modulation = .None
+    show.scenes[0].layers.truncate(1)
+    rack.reconcile(show, 4, [])
+    rack.publish(show, mut cache)
+    assert rack.active() == 0 && rack.signals().is_empty()
+    assert red(op_picture(mut cache, show, project)?, 2, 2) == 12
+}
+
+test "scene modulation: placement is relative to the canvas, follows animation and yields to a lock" {
+    let (show, project) = op_rig()
+    let rack = ModulationRack {}
+    let cache = Cache.new()
+    show.scenes[0].layers[0].opacity = 17
+    show.scenes[0].animation.tracks.push(track("opacity", [(0, 0), (10, 100)]))
+    let before = show.scenes[0].layers[0].geometry
+    show.scenes[0].layers[0].modulation = .Some(freemix.types.LayerModulation { routes: [
+        lm_wave("opacity", 200_000), lm_wave("x", 500_000), lm_wave("y", 250_000)] })
+    show.current_frame = 5
+    rack.reconcile(show, 1, [])
+    assert rack.active() == 3 && rack.signals().is_empty()
+    rack.publish(show, mut cache)
+    let pic = op_picture(mut cache, show, project)?
+    assert red(pic, 1, 1) == 0 && red(pic, 32, 7) == 0 && red(pic, 32, 8) == 101
+    assert show.scenes[0].layers[0].geometry == before && show.scenes[0].layers[0].opacity == 17
+    show.project_locked = true
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 50
+    show.project_locked = false
+    show.current_frame += 1
+    // A snapshot belongs to exactly one tick. The next frame must be
+    // byte-identical to rendering the animated scene with no rack attached.
+    let fresh = Cache.new()
+    assert op_picture(mut cache, show, project)? == op_picture(mut fresh, show, project)?
+}
+
+test "scene modulation: a missing beat excludes its offset, and an unrelated edit preserves smoothing" {
+    let (show, project) = op_rig()
+    let rack = ModulationRack {}
+    let cache = Cache.new()
+    show.scenes[0].layers[0].opacity = 10
+    let level = freemix.types.Modulation { target: "opacity", source: .Level, amount: 500_000, fall_ms: 2_000 }
+    let timed = freemix.types.Modulation { target: "opacity", source: .Wave { shape: .Triangle, cycle: .Beats { length: 1_000_000 }, phase: 0 }, offset: 500_000 }
+    show.scenes[0].layers[0].modulation = .Some(freemix.types.LayerModulation { routes: [level, timed] })
+    rack.reconcile(show, 1, [])
+    rack.observe(0, 0, 0, signal_pcm(1600, 1.0))
+    rack.publish(show, mut cache)
+    assert red(op_picture(mut cache, show, project)?, 2, 2) == 138
+    show.current_frame = 1
+    show.scenes[0].name = "New name"
+    rack.reconcile(show, 2, [])
+    rack.observe(0, 1, 1600, signal_pcm(1600, 0.0))
+    rack.publish(show, mut cache)
+    let fading = red(op_picture(mut cache, show, project)?, 2, 2)
+    assert fading > 10 && fading < 138
+}

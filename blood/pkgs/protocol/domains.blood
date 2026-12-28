@@ -813,6 +813,8 @@ pub struct DisplayOutputConfig {
     pub mode: ModeRequest,
     pub scaling: freemix.types.OutputScaling,
     pub hdr: HdrRequest,
+    @std.Json(omit_empty: true) pub projection: Option<freemix.types.DisplayProjection> = .None,
+    @std.Json(omit_empty: true) pub show_guides: Option<bool> = .None,
 }
 
 @derive(Eq, Show, std.Json)
@@ -1374,6 +1376,7 @@ pub enum WireCueAction {
     FadeToBlack { active: bool, duration_frames: u32 }
     Media { input: WireInputTarget, operation: WireCueMediaOperation }
     Page { input: WireInputTarget, navigation: PagedNavigation }
+    Visual { control: freemix.types.VisualParameter }
     Wait { frames: u32 }
     Delay { millis: u32 }
     RunScript { script: u64 }
@@ -2162,7 +2165,7 @@ pub const SCENE_LAYER_ANCHOR_MAX: u16 = 10_000
 pub const SCENE_LAYER_ANCHOR_CENTER: u16 = 5_000
 pub const MIN_SCENE_LAYER_TILT_MILLIDEGREES: i32 = -45_000
 pub const MAX_SCENE_LAYER_TILT_MILLIDEGREES: i32 = 45_000
-pub const MAX_SCENE_LAYER_EFFECTS: u64 = 8
+pub const MAX_SCENE_LAYER_EFFECTS: u64 = freemix.types.MAX_EFFECTS_PER_LAYER
 pub const MAX_SOURCE_CROP_SIDE: u32 = 16_384
 
 @derive(Copy, Eq, Hash, Show, std.Json)
@@ -2399,5 +2402,9 @@ pub enum WireInputSource {
     Admitted { admission: u64 }
     /// Another input of the show with a look of its own. Only a new input can
     /// have it.
-    Virtual { input: WireInputId }
+    Virtual {
+        input: WireInputId
+        /// Save the initial position in the same edit that creates the input.
+        @std.Json(omit_empty: true) camera: Option<WireCameraPlace> = .None
+    }
 }

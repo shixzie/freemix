@@ -1,0 +1,95 @@
+namespace freemix.live_effects
+
+pub const MAX_SLOTS: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub struct Value { pub index: u32, pub value: f32 }
+
+/// Launch options from the operator. Project content cannot approve a file.
+@derive(Eq, Show)
+pub struct Config {
+    pub program: str
+    pub folder: str
+    pub leaf: str
+    pub layer: u64
+    pub width: u64
+    pub height: u64
+    pub budget_us: u64
+    /// 0 for a source, 1 for a filter, 2 for a transition.
+    pub inputs: u64 = 1
+    pub software: bool = false
+    /// Direct image leaves approved by the operator for this shader.
+    pub images: Vec<str> = []
+    /// Also approve edits to those exact ISF and image paths.
+    pub follow: bool = false
+    pub values: Vec<Value> = []
+}
+
+@derive(Eq, Show)
+pub struct Refusal { pub detail: str }
+
+/// The checked selection. The worker starts a child only after receiving it.
+pub struct Approval {
+    priv config: Config
+    priv slot: freemix.effects.FxSlot
+    priv pending: Option<Ticket> = .None
+    priv seen: Option<freemix.effects.FxGrant> = .None
+    priv change: Option<Change> = .None
+    priv cleanup_failed: bool = false
+}
+
+pub fn Approval.config(a: Approval) -> view Config from { a } { a.config }
+
+priv fn controls(values: [Value]) -> Vec<freemix.effects.FxValue> {
+    let out: Vec<freemix.effects.FxValue> = []
+    for v in values { out.push(freemix.effects.FxValue { index: v.index, value: v.value }) }
+    out
+}
+
+pub fn approve(move c: Config) -> Approval needs { std.sys.Fs } fails { Refusal } {
+    if !std.os.linux() { fail Refusal { detail: "the confined effects helper requires Linux" } }
+    if c.follow && c.leaf.ends_with(".so") { fail Refusal { detail: "automatic file reload applies only to ISF shaders" } }
+    let grant = freemix.effects.grant_effect(c.folder, c.leaf, c.images) catch { _ => fail Refusal { detail: "the selected effect is unavailable" } }
+    let seen: Option<freemix.effects.FxGrant> = if c.follow { .Some(grant.clone()) } else { .None }
+    let plug = freemix.effects.FxPlug { path: grant.path(), values: controls(c.values) }
+    let slot = freemix.effects.FxSlot.new(c.program.clone(), move plug, c.layer, c.width, c.height, c.budget_us, .Some(move grant), c.software, c.inputs) catch {
+        _ => fail Refusal { detail: "invalid effects helper, dimensions, budget, role or controls" }
+    }
+    slot.pin_program() catch { _ => fail Refusal { detail: "the effects helper is unavailable or unsafe" } }
+    Approval { config: move c, slot: move slot, seen: move seen }
+}
+
+@derive(Copy, Eq, Show)
+pub enum State { Starting, Warming, On, Slow, Waiting, Disabled, Closed }
+
+/// A refused edit leaves the previous renderer live. Unavailable means
+/// the active helper failed or missed its warm-up budget.
+@derive(Eq, Show)
+pub enum Edit { Applied, Refused { detail: str }, Unavailable { detail: str } }
+
+/// One complete show moment. Pixel arrays are straight RGBA8, top row first.
+pub struct Request {
+    pub number: u64
+    pub generation: u64 = 0
+    pub pixels: Vec<u8>
+    pub other: Vec<u8> = []
+    pub seconds: f64
+    pub bpm: f32 = 120.0
+    pub bar: f32 = 0.0
+    pub audio: Option<freemix.types.FxAudio> = .None
+    pub values: Vec<Value> = []
+}
+
+@derive(Copy)
+priv struct Ticket { number: u64, generation: u64, started_us: u64 }
+
+/// A missing picture means use the retained plain picture of this moment.
+/// The caller checks number and generation again at its presentation deadline.
+pub struct Reply {
+    pub number: u64
+    pub generation: u64 = 0
+    pub pixels: Option<Vec<u8>>
+    pub elapsed_us: u64
+    pub state: State
+    pub detail: str
+}

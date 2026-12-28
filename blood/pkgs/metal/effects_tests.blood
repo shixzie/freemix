@@ -1,0 +1,52 @@
+namespace freemix.metal
+
+test "GPU layer effects: odd rows, alpha and each intermediate rounding agree with the scalar renderer" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { MetalSys, MetalCompositor.Live(MetalConfig { input_buffers: 2 }) } {
+        for (w, h) in [(1u32, 1u32), (1, 8), (17, 1), (19, 23), (128, 7), (91, 35)] {
+            let size = MetalSize { width: w, height: h }
+            for mode in 0..4u64 {
+                let steps: Vec<freemix.compositor.VideoEffect> = [
+                    .Deinterlace { mode }, .Levels { black: 17, white: 239 },
+                    .BrightnessContrast { brightness: -7, contrast: 50 }, .Saturation { amount: -35 },
+                    .Sharpen { amount: 500 }, .Flip { horizontal: mode % 2 == 1, vertical: mode >= 2 },
+                    .BrightnessContrast { brightness: 100, contrast: -80 }, .Saturation { amount: 100 },
+                ]
+                let input = picture(w.to_u64() * h.to_u64(), 183 + mode)
+                let field: Vec<freemix.compositor.VideoEffect> = [
+                    .Flip { horizontal: true, vertical: true }, .Deinterlace { mode }, .Flip { horizontal: false, vertical: true },
+                    .BrightnessContrast { brightness: 25, contrast: -2 }, .Flip { horizontal: true, vertical: true },
+                    .Flip { horizontal: false, vertical: true }, .Sharpen { amount: 130 }, .Flip { horizontal: true, vertical: true },
+                ]
+                for chain in [steps, field] {
+                    let expected = input.clone()
+                    for i in 0..chain.len() {
+                        expected = freemix.compositor.apply_video_effect(expected, w.to_u64(), h.to_u64(), chain[i])
+                        let got = input.clone()
+                        MetalCompositor.effects(size, chain[0..i + 1], mut got)?
+                        assert got == expected
+                    }
+                }
+            }
+        }
+        let before = MetalCompositor.stats()
+        assert before.uploads == 384 && before.effect_stacks == 384 && before.upload_hits == 0
+        MetalCompositor.trim()
+        let after = MetalCompositor.stats()
+        assert after.pooled_bytes == 0 && after.buffers_created == after.buffers_released
+    }
+}
+
+test "GPU layer effects: a refused stack cannot alter host bytes or start an upload" {
+    let data = picture(91, 112)
+    let original = data.clone()
+    let size = MetalSize { width: 13, height: 7 }
+    provide { MetalSys, MetalCompositor.Auto(true, MetalConfig {}) } {
+        for bad in [freemix.compositor.VideoEffect.Blur { radius: 7 }, .Levels { black: 40, white: 40 },
+            .Saturation { amount: 101 }, .Deinterlace { mode: 4 }, .Sharpen { amount: -1 }] {
+            assert (try MetalCompositor.effects(size, [.Flip { horizontal: true, vertical: false }, bad], mut data)).is_err()
+        }
+        assert (try MetalCompositor.effects(size, [.Saturation { amount: 0 }], mut data[1..364])).is_err()
+        assert data == original && MetalCompositor.stats().uploads == 0
+    }
+}

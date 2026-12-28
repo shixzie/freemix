@@ -1,5 +1,14 @@
 namespace freemix.live_replay
 
+/// A single live camera supplies both picture and sound.
+priv fn mirror(mut deck: MonitorDeck, frame: freemix.types.RawVideo, audio: Vec<f32>, show: freemix.engine.ShowState,
+    mut frames: Vec<freemix.render.SourceFrame>, mut blocks: Vec<freemix.live_audio.SourceBlock>) -> bool {
+    let position = DeckPosition { live: .Some(cam(1)), live_audio: .Some(cam(1)) }
+    let live = live_mirror(mut deck, position, show)
+    live.take_camera(mut deck, position, cam(1), frame, audio, mut frames)
+    live.finish(mut blocks, 2)
+}
+
 priv fn deck_red(frames: [freemix.render.SourceFrame], id: u64) -> u8 {
     for frame in frames {
         if frame.input == id { return frame.frame.data[0] }
@@ -96,6 +105,75 @@ test "camera capture, both deck routes and stereo playback share the show clock 
     }
 }
 
+priv fn embedded_camera(samples: u64) -> freemix.live_audio.SourceBlock {
+    let sound: Vec<f32> = Vec.with_capacity(samples * 4)
+    for _ in 0..samples {
+        sound.push(0.125)
+        sound.push(-0.25)
+        sound.push(0.5)
+        sound.push(-0.75)
+    }
+    freemix.live_audio.SourceBlock { input: show_camera(1), samples: move sound, channels: 4 }
+}
+
+priv fn has_camera_channels(blocks: Vec<freemix.live_audio.SourceBlock>, deck: u64) -> bool {
+    for block in blocks {
+        if block.input.value == deck { return block.channels == 4 && block.samples == blocks[0].samples }
+    }
+    false
+}
+
+test "replay audio: live and cued decks carry all four source channels through the mixer patch" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let p = session_project()?
+        p.settings.frame_rate.num = 20
+        p.settings.video.rate = p.settings.frame_rate
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), p)?
+        let c = session_config("/desk")
+        c.store.audio_channels = 4
+        c.fps_num = 20
+        c.variable_audio = .Some(.PitchCorrect)
+        let patches = [freemix.live_audio.ChannelPatch.pair(show_camera(11), 4, 2, 3)].to_vec()
+        let mixer = freemix.live_audio.LiveAudio.new_patched(p, core.show(), patches)?
+        let cache = freemix.live_video.Cache.new()
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            let session = ReplaySession.attach(mut core, c)?
+            assert ReplayDesk.offer(move picture(1, 0, 0)) == .BadShape
+            assert tell(mut w, .Live { input: wid(12), live: true }) == .Done(.Done)
+            let .Started(ticket) = session.order_deck(core, session_caller(.Replay), .Sound { camera: .Some(wid(1)) }) else { assert false; return }
+            consume_queue(mut w)
+            assert deck_order_result(ticket) == .Applied
+            assert tell(mut w, .Angle { input: wid(12), angle: wid(2) }) == .Done(.Done)
+            for n in 0..20 {
+                let show = core.tick(n + 1, n * 50).show
+                blocks = [embedded_camera(mixer.next_frames())]
+                session.frame(show, p, mut cache, mixer, mut frames, mut blocks, n * 50)
+                assert deck_red(frames, 12) == 160 && has_camera_channels(blocks, 12)
+                let _ = mixer.render(show, blocks.view_of())?
+                consume_queue(mut w)
+            }
+            assert session.diagnostics().stored_frames == 40
+            assert did(mut w, .SaveLast { seconds: 1, name: "interview", angles: [] })
+            assert tell(mut w, .Cue { input: wid(11), event: 1, angle: .Some(wid(2)) }) == .Done(.Done)
+            assert tell(mut w, .Play { input: wid(11), speed: .Full }) == .Done(.Done)
+            play_decks(mut w, 50_000_000)
+            play_decks(mut w, 100_000_000)
+            let show = core.tick(21, 1000).show
+            blocks = [embedded_camera(mixer.next_frames())]
+            session.frame(show, p, mut cache, mixer, mut frames, mut blocks, 1000)
+            assert deck_red(frames, 11) == 160 && has_camera_channels(blocks, 11) && has_camera_channels(blocks, 12)
+            let heard = mixer.source_samples(show, show_camera(11), blocks.view_of())?
+            assert heard.len() == 4800 && heard[0] == 0.5 && heard[1] == -0.75
+            let _ = mixer.render(show, blocks.view_of())?
+            assert session.diagnostics().lost_audio_frames == 0
+        }
+    }
+}
+
 test "lifecycle: paused replay input holds the live image and drops queued sound even across a deck reset" {
     let show = freemix.engine.ShowState.demo()
     let input = show.inputs[0].id
@@ -157,4 +235,24 @@ test "replay timestamps preserve rational spacing across catch-up ticks and the 
     let buf2 = fit_block(mut deck, [5.0f32, 6.0, 7.0, 8.0], 2, mut lost)
     assert lost == 1 && buf2 == [5.0f32, 6.0] && deck.extra == [7.0f32, 8.0]
     assert fit_block(mut deck, [], 4, mut lost) == [7.0f32, 8.0, 0.0, 0.0]
+}
+
+test "replay audio: a live deck never borrows another camera when the chosen sound or picture is missing" {
+    let show = freemix.engine.ShowState.demo()
+    let input = show.inputs[0].id
+    let frame = blank_deck(freemix.model.default_video_format())
+    let deck = MonitorDeck { input: .Some(input) }
+    let pos = DeckPosition { live: .Some(cam(1)), live_audio: .Some(cam(2)), live_gain: -6_000 }
+    for include in 0..3 {
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        let live = live_mirror(mut deck, pos, show)
+        if include != 0 { live.take_camera(mut deck, pos, cam(1), frame, [0.1f32, 0.1], mut frames) }
+        if include != 1 { live.take_camera(mut deck, pos, cam(2), frame, [0.8f32, 0.8], mut frames) }
+        assert live.finish(mut blocks, 2) == (include != 0)
+        if include == 2 {
+            assert blocks.len() == 1 && blocks[0].input == input
+            assert blocks[0].samples[0] > 0.4 && blocks[0].samples[0] < 0.41
+        } else { assert blocks.is_empty() }
+    }
 }

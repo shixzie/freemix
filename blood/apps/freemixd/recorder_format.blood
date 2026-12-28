@@ -3,7 +3,7 @@ namespace freemixd_main
 // Size and codec of each program recorder. Both take the project's full-size
 // picture; every encoder scales its own copy, so neither depends on the other.
 
-pub const RECORDER_FORMAT_HELP: str = "  --record-size WxH              encode slot 1 at this size (default: the project's)\n  --record-size-2 WxH            encode slot 2 at this size\n  --record-fit fit|fill|stretch  with --record-size: black bars (default), crop or distort\n  --record-fit-2 MODE            the same for slot 2\n  --record-codec h264|hevc|ffv1  slot 1 video codec (default h264); ffv1 loses nothing, needs a\n                                 .mkv file and takes 5 to 20 times the space\n  --record-codec-2 CODEC         slot 2 video codec\n  --record-depth 8|10            slot 1 bits per sample; 10 needs --linear-video\n  --record-depth-2 8|10          the same for slot 2\n  --stream-depth 8|10            bits per sample of SRT and HLS streams\n"
+pub const RECORDER_FORMAT_HELP: str = "  --record-size WxH              encode slot 1 at this size (default: the project's)\n  --record-size-2 WxH            encode slot 2 at this size\n  --record-fit fit|fill|stretch  with --record-size: black bars (default), crop or distort\n  --record-fit-2 MODE            the same for slot 2\n  --record-codec CODEC           slot 1 uses h264 by default. Also hevc or lossless RGB ffv1.\n                                 ffv1-422, dnxhr-hq and mpeg2-422 use BT.709 8-bit 4:2:2\n                                 and 24-bit PCM. All editing codecs need .mkv, software\n                                 or auto, and the show size. MPEG-2 allows up to 1080p30\n                                 or 720p60. The 4:2:2 choices set their own rates.\n  --record-codec-2 CODEC         slot 2 video codec\n  --record-depth 8|10            slot 1 bits per sample. 10 needs --linear-video\n  --record-depth-2 8|10          the same for slot 2\n  --stream-depth 8|10            bits per sample of SRT and HLS streams\n"
 
 /// What the operator asked of one slot. `None` was not asked.
 @derive(Copy, Eq, Show)
@@ -41,7 +41,7 @@ pub struct RecorderFormatStatus {
     pub video_kbps: u64
     pub audio_kbps: u64
     pub wav: bool
-    /// Only of a 10-bit recording: its depth and `sdr`, `hlg` or `pq`.
+    /// Editing and 10-bit formats report their depth and `sdr`, `hlg` or `pq`.
     @std.Json(omit_empty: true) pub depth: Option<u64> = .None
     @std.Json(omit_empty: true) pub color: Option<str> = .None
 }
@@ -65,9 +65,16 @@ priv fn parse_depth(name: str, value: str) -> u64 fails { freemix.daemon_argumen
     match value { "8" => 8, "10" => 10, _ => fail recorder_arg("${name} expects 8 or 10") }
 }
 
-/// Ten bits come from the linear mix only: the other renderer has none to give.
-pub fn check_depth_options(formats: RecorderFormats, linear: bool, native: bool) fails { freemix.daemon_arguments.ArgError } {
-    let ten = formats.first.depth == .Some(10) || formats.second.depth == .Some(10) || formats.stream_depth == .Some(10)
+priv fn input_depth_option(mut depth: Option<u64>, name: str, value: str) fails { freemix.daemon_arguments.ArgError } {
+    if depth.is_some() { fail recorder_arg("duplicate option `${name}`") }
+    depth = .Some(parse_depth(name, value)?)
+}
+
+/// Ten-bit encoding requires live readers that preserve the source depth.
+pub fn check_depth_options(formats: RecorderFormats, linear: bool, native: bool,
+    iso: Option<u64> = .None, clip: Option<u64> = .None) fails { freemix.daemon_arguments.ArgError } {
+    let ten = formats.first.depth == .Some(10) || formats.second.depth == .Some(10) || formats.stream_depth == .Some(10) ||
+        iso == .Some(10) || clip == .Some(10)
     if formats.stream_depth.is_some() && !native { fail recorder_arg("--stream-depth requires --native-media") }
     if ten && !linear { fail recorder_arg("a depth of 10 requires --linear-video") }
 }
@@ -96,12 +103,8 @@ priv fn set_recorder_format(mut format: RecorderFormat, name: str, option: str, 
         }
         _ => {
             if format.codec.is_some() { fail again }
-            format.codec = match value {
-                "h264" => .Some(.H264)
-                "hevc" => .Some(.Hevc)
-                "ffv1" => .Some(.Ffv1)
-                _ => fail recorder_arg("${name} expects h264, hevc or ffv1")
-            }
+            format.codec = freemix.live_sink.SinkCodec.from_token(value)
+            if format.codec.is_none() { fail recorder_arg("${name} expects h264, hevc, ffv1, ffv1-422, dnxhr-hq or mpeg2-422") }
         }
     }
 }
@@ -152,6 +155,13 @@ pub fn check_recorder_formats(formats: RecorderFormats, config: Option<freemix.d
         } else { false }
         if !armed { fail recorder_arg("the slot ${id} recording format requires --record-program${end}") }
         if format.fit.is_some() && format.size.is_none() { fail recorder_arg("--record-fit${end} requires --record-size${end}") }
+        if format.codec is .Some(codec) && codec.editing() && config is .Some(c) {
+            let video = if id == 2 { c.record_bitrate_kbps_2 } else { c.record_bitrate_kbps }
+            let audio = if id == 2 { c.record_audio_bitrate_kbps_2 } else { c.record_audio_bitrate_kbps }
+            if video.is_some() || audio.is_some() {
+                fail recorder_arg("slot ${id} ${codec.token()} sets its own video and audio rates")
+            }
+        }
     }
 }
 
@@ -162,8 +172,13 @@ priv fn apply_recorder_format(mut spec: freemix.live_sink.SinkSpec, id: u64, for
     color: freemix.types.ColorMetadata = freemix.types.BT709_LIMITED)
     fails { MediaError } {
     let format = formats.slot(id)
-    if video_toolbox && format.codec == .Some(.Ffv1) { fail destination_error(id, "FFV1 requires software encoding") }
-    if format.codec is .Some(codec) { spec.encoder = freemix.live_sink.sink_encoder(codec, video_toolbox) }
+    if format.codec is .Some(codec) {
+        if video_toolbox && codec.software_only() { fail destination_error(id, "${codec.token()} requires software encoding") }
+        if codec.editing() && color != freemix.types.BT709_LIMITED {
+            fail destination_error(id, "${codec.token()} requires a limited-range BT.709 project")
+        }
+        spec.encoder = freemix.live_sink.sink_encoder(codec, video_toolbox)
+    }
     if format.size is .Some((width, height)) {
         spec.picture = .Some(freemix.live_sink.SinkPicture { width, height, fit: format.fit ?? .Fit })
     }
@@ -188,14 +203,17 @@ priv fn recorder_format_status(spec: freemix.live_sink.SinkSpec) -> Option<Recor
     let fit = if spec.picture is .Some(p) {
         match p.fit { .Fit => "fit", .Fill => "fill", .Stretch => "stretch" }
     } else { "source" }
+    let codec = spec.encoder.codec()
     .Some(RecorderFormatStatus {
         width, height, source_width: spec.width, source_height: spec.height, fit
-        codec: match spec.encoder.codec() { .H264 => "h264", .Hevc => "hevc", .Ffv1 => "ffv1" }
+        codec: codec.token()
         encoder: selected_encoder_name(spec)
         container: match container { .Mp4 => "mp4", .Mkv => "mkv" }
-        video_kbps: if spec.encoder == .Ffv1 { 0 } else { spec.video_kbps }, audio_kbps: spec.audio_kbps, wav: wav.is_some()
-        depth: if spec.deep.is_some() { .Some(10) } else { .None }
-        color: if spec.deep is .Some(deep) { .Some(match deep { .Sdr => "sdr", .Hlg => "hlg", .Pq => "pq" }) } else { .None }
+        video_kbps: if codec.intra() { 0 } else { spec.video_kbps }, audio_kbps: spec.main_audio_kbps(), wav: wav.is_some()
+        depth: if codec.editing() { .Some(8) } else if spec.deep.is_some() { .Some(10) } else { .None }
+        color: if codec.editing() { .Some("sdr") } else if spec.deep is .Some(deep) {
+            .Some(match deep { .Sdr => "sdr", .Hlg => "hlg", .Pq => "pq" })
+        } else { .None }
     })
 }
 

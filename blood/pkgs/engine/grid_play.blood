@@ -1,0 +1,115 @@
+namespace freemix.engine
+
+priv fn pad_cue(show: ShowState, grid: LiveGrid, p: freemix.types.ClipPad)
+    -> Result<freemix.clip_deck.Cue, freemix.command.Rejection> {
+    let available = match clip_ready(show, grid, p.input) {
+        .Ok(count) => count,
+        .Err(why) => return .Err(reject_conflict("input", "clip_not_ready", "pad ${p.layer}/${p.column} input ${p.input} is ${why}")),
+    }
+    let second = std.num.max(1u64, show.frame_rate.num / show.frame_rate.den)
+    let length = if p.length != 0 { p.length } else if available > 0 { available } else { second }
+    if (available > 0 && length > available) || length > 3600 {
+        return .Err(reject_invalid("length", "clip_length", "pad ${p.layer}/${p.column} needs ${length} pictures from input ${p.input}, got ${available}"))
+    }
+    let fit: Option<freemix.clip_deck.BeatFit> = .None
+    if p.beats > 0 {
+        let .Some(beat) = beat_frame(show) else {
+            return .Err(reject_conflict("beats", "tempo_off", "turn on the beat clock for this pad"))
+        }
+        fit = .Some(freemix.clip_deck.BeatFit { milli_bpm: beat.now.milli_bpm.to_u64(), beats: p.beats })
+    }
+    let rate = freemix.playback.PlaybackRate.new(std.i64.unsigned_abs(p.speed_milli), 1000) catch {
+        _ => return .Err(reject_invalid("speed_milli", "grid_rate", "choose a speed from 0.25 to 4"))
+    }
+    let marks = freemix.playback.Marks { mark_in: freemix.playback.FrameIndex.new(0), mark_out: freemix.playback.FrameIndex.new(length - 1) }
+    .Ok(freemix.clip_deck.Cue { clip: freemix.playback.ClipId.new(p.input), source: show.frame_rate, marks, speed: rate,
+        direction: if p.speed_milli < 0 { .Reverse } else { .Forward }, cycle: p.cycle, trigger: p.trigger, fit })
+}
+
+priv fn grid_online(show: ShowState, grid: LiveGrid) -> Result<(), freemix.command.Rejection> {
+    let .Some(output) = show.input_index(freemix.types.InputId { value: grid.setup.output }) else {
+        return .Err(reject_invalid("output", "grid_output", "restore the clip grid output"))
+    }
+    if show.inputs[output].lifecycle.closed || show.inputs[output].lifecycle.paused {
+        return .Err(reject_conflict("output", "grid_closed", "open and unpause the clip grid output first"))
+    }
+    .Ok(())
+}
+
+priv fn seek_grid(show: ShowState, mut grid: LiveGrid, layer: u64, press: u64, frame: u64, hold: bool, at: freemix.playback.ScheduleCoordinate)
+    -> Result<(), freemix.command.Rejection> {
+    grid_online(show, grid)?
+    let index = layer - 1
+    let .Some(now) = grid.deck.sample(index, at) else {
+        return .Err(reject_conflict("layer", "empty_voice", "start a movie on this layer first"))
+    }
+    if now.press.id() != press { return .Err(reject_conflict("press", "stale_press", "another press now owns that layer")) }
+    if !(clip_ready(show, grid, now.clip.value) is .Ok(count) && count > 0) {
+        return .Err(reject_conflict("input", "clip_not_ready", "only a fully prepared movie can seek"))
+    }
+    let mode = if hold { freemix.clip_deck.SeekMode.Hold } else { freemix.clip_deck.SeekMode.NextFrame }
+    grid.deck.adjust(index, at, .Some(freemix.playback.FrameIndex.new(frame)), .None, mode) catch {
+        _ => return .Err(reject_invalid("frame", "clip_frame", "select a frame inside this pad"))
+    }
+    .Ok(())
+}
+
+// Rebind only the requested cells in the staged deck. Empty cells leave
+// their current voices intact. Failure cannot change part of a column.
+priv fn press_grid(show: ShowState, mut grid: LiveGrid, column: u64, layer: Option<u64>, at: freemix.playback.ScheduleCoordinate)
+    -> Result<(), freemix.command.Rejection> {
+    grid_online(show, grid)?
+    let target: freemix.clip_deck.Target = .Column(column - 1)
+    for i in 0..freemix.types.GRID_LAYERS {
+        let pad = freemix.clip_deck.Pad { layer: i, column: column - 1 }
+        if layer.is_some() {
+            if layer != .Some(i + 1) { continue }
+            target = .Single(pad)
+        }
+        let .Some(j) = grid.setup.pad_index(i + 1, column) else {
+            grid.deck.clear(pad) catch { _ => return .Err(reject_invalid("column", "grid_cell", "the pad is outside the grid")) }
+            continue
+        }
+        let cue = pad_cue(show, grid, grid.setup.pads[j])?
+        grid.deck.bind_frames(pad, cue, cue.marks.mark_out.value + 1, true) catch {
+            _ => return .Err(reject_invalid("input", "grid_cue", "the selected clip could not be prepared"))
+        }
+    }
+    let _ = grid.deck.launch(target, at) catch {
+        _ => return .Err(reject_conflict("column", "empty_pad", "select a populated pad or column"))
+    }
+    .Ok(())
+}
+
+priv fn release_grid(mut grid: LiveGrid, serial: u64, at: freemix.playback.ScheduleCoordinate) -> bool {
+    for layer in 0..freemix.types.GRID_LAYERS {
+        let .Some(p) = grid.deck.sample(layer, at) else { continue }
+        if p.press.id() == serial { return grid.deck.release(p.press, at) catch { _ => false } }
+    }
+    false
+}
+
+pub fn control_grid(mut show: ShowState, action: freemix.types.ClipAction, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    if !action.is_valid() { return .Err(reject_invalid("action", "grid_action", "invalid layer or column")) }
+    let .Some(current) = show.clip_grid else {
+        return .Err(reject_conflict("clip_grid", "grid_off", "choose the clip grid output first"))
+    }
+    let grid = current.clone()
+    let at = freemix.playback.ScheduleCoordinate.new(show.current_frame)
+    match action {
+        .Press { column, layer } => press_grid(show, mut grid, column, layer, at)?,
+        .Crossfade { position } => grid.position = position,
+        .Seek { layer, press, frame, hold } => seek_grid(show, mut grid, layer, press, frame, hold, at)?,
+        .Release { press } => if !release_grid(mut grid, press, at) {
+            return .Err(reject_conflict("press", "stale_press", "that press no longer holds a pad"))
+        },
+        .Stop { layer } => {
+            let index: Option<u64> = if layer is .Some(n) { .Some(n - 1) } else { .None }
+            grid.deck.stop(index, at) catch { _ => return .Err(reject_conflict("layer", "grid_stop", "could not stop that layer")) }
+        },
+    }
+    show.clip_grid = .Some(move grid)
+    events.push(.ClockChanged { name: "clip_grid" })
+    .Ok(())
+}

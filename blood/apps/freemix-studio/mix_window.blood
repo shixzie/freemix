@@ -30,12 +30,13 @@ priv fn read_targets(boxes: [Ref]) -> Vec<freemix.protocol.WireMixNumber> needs 
 }
 
 priv fn mix_choices(view: freemix.studio_admin.OutputView, except: u8) -> Vec<(str, str)> {
-    let sources: Vec<(str, str)> = [("", "Choose a source…")]
+    let sources: Vec<(str, str)> = [fixed_choice("", "Choose a source…")]
     for row in view.inputs { sources.push(("input:${row.id}", "${row.id} · ${row.name}")) }
     for n in view.mix_numbers {
         if n == except { continue }
         let name = if mix_config_at(view, n) is .Some(c) { c.name.clone() } else { "Main" }
-        sources.push(("mix:${n}", "Mix ${n} · ${name}"))
+        let label = "Mix ${n} · ${name}"
+        sources.push(("mix:${n}", move label))
     }
     move sources
 }

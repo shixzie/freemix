@@ -99,7 +99,7 @@ priv fn title_input_light(
     if c.shared { return .None }
     let (.Some(index), .Some(t)) = (show.input_index(id), show.title_index(id)) else { return .None }
     let row = show.inputs[index]
-    if row.lifecycle.closed || row.lifecycle.paused || float_provided(sources, id)? is .Some(_) { return .None }
+    if row.lifecycle.closed || row.lifecycle.paused || provided_index(sources, id)? is .Some(_) { return .None }
     for n in 0..cache.lights.kept.len() {
         // Shown twice on one frame: the second is read afresh. Not given back after an error: forget it.
         if cache.lights.kept[n].lent is .Some(at) && at != c.frame {

@@ -15,7 +15,7 @@ priv fn aw_paths(query: str) -> Vec<str> fails { AgentError, std.Malformed } {
 
 test "agent words: the method that is meant comes first" {
     // A verb alone finds a method of exactly that name; `|` where two do the same.
-    let rows: [(str, str); 39] = [
+    let rows: [(str, str); 41] = [
         ("list", ".list"), ("stop", ".stop"), ("set", ".set"),
         ("list inputs", "inputs.list"), ("list cues", "cues.list"), ("list titles", "titles.list"), ("list guests", "guests.list"),
         ("stop ptz", "ptz.stop"), ("stop iso recording", "iso.stop"), ("stop the script", "scripts.stop"),
@@ -27,6 +27,7 @@ test "agent words: the method that is meant comes first" {
         ("next cue", "cues.go"), ("acknowledge alarm", "alerts.ack"), ("start iso recording", "iso.start"),
         ("start recording", "recorders.set"), ("stop the stream", "streams.set"), ("noise gate", "dsp.setGate|mixer.dsp_gate"),
         ("equalizer", "dsp.setEq|mixer.dsp_eq"), ("learn midi", "surfaces.learn"), ("delete reel", "reels.delete"), ("t-bar", "mixes.tbarStart"),
+        ("set tempo", "clocks.setTempo"), ("tap tempo", "clocks.beat"),
         ("setFields", "titles.setFields"), ("tools.mixer.mute", "mixer.mute"),
     ]
     let bad: Vec<str> = []

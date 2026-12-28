@@ -232,6 +232,20 @@ priv fn draw_thumbnail(images: TimedImages, input: freemix.types.InputId, page: 
     .Unavailable
 }
 
+/// The next title describes the Next button. Like turn_page it follows list
+/// order, even while the reel's automatic advance is shuffled.
+priv fn presenter_slide(live: MediaState, input: freemix.types.InputId, saved: freemix.model.SlideshowConfig,
+    at: PagePosition, page: u32, found: Option<freemix.presentations.PlannedPage>, notes: str) -> freemix.protocol.PagedSlide {
+    let title = slide_label(live.images, input, page.to_u64(), found)
+    let slide = freemix.protocol.PagedSlide { current: at.page, count: at.count, title, notes: notes.clone() }
+    let next = freemix.protocol.PagedNavigation.Next.target(page, at.count)
+    if next != page {
+        slide.next = slide_label(live.images, input, next.to_u64(), deck_page(live, input.value, saved, next.to_u64()))
+    }
+    for deck in live.decks { if deck.input == input.value { slide.notice = presenter_words(deck.notice, freemix.protocol.MAX_PAGED_MESSAGE_BYTES, false) } }
+    slide
+}
+
 priv fn answer_page(live: MediaState, core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext,
     request: freemix.protocol.PagedPageRequest) -> Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
     let revision = core.revision()
@@ -243,7 +257,7 @@ priv fn answer_page(live: MediaState, core: freemix.control.ControlCore, caller:
     let .Some(.Some(saved)) = saved_pages(core, input) else {
         return .Err(import_refusal(id, revision, .InvalidCommand, "this input is no slideshow"))
     }
-    let .Some(at) = page_position(live.images, input) else {
+    let .Some((_, at)) = readable_pages(core, live.images, input) else {
         return .Err(import_refusal(id, revision, .Unavailable, "the pages are not ready yet", true))
     }
     let page = if request.slide == .Some(.Current) { at.page } else { request.page }
@@ -255,16 +269,7 @@ priv fn answer_page(live: MediaState, core: freemix.control.ControlCore, caller:
     let content: freemix.protocol.PagedPageContent = .Unavailable
     let notes = if found is .Some(p) { presenter_words(p.notes, freemix.protocol.MAX_PAGED_NOTES_BYTES, true) } else { "" }
     if request.slide.is_some() {
-        let slide = freemix.protocol.PagedSlide { current: at.page, count: at.count, title: "", notes }
-        if found is .Some(p) { slide.title = presenter_words(p.title, freemix.protocol.MAX_PAGED_TITLE_BYTES, false) }
-        if deck_page(live, input.value, saved, page.to_u64() + 1) is .Some(p) { slide.next = presenter_words(p.title, freemix.protocol.MAX_PAGED_TITLE_BYTES, false) }
-        // Pictures without a deck have their caption or file name.
-        if found.is_none() {
-            slide.title = slide_label(live.images, input, page.to_u64())
-            if !saved.random_order { slide.next = slide_label(live.images, input, page.to_u64() + 1) }
-        }
-        for deck in live.decks { if deck.input == input.value { slide.notice = presenter_words(deck.notice, freemix.protocol.MAX_PAGED_MESSAGE_BYTES, false) } }
-        content = .Slide(slide)
+        content = .Slide(presenter_slide(live, input, saved, at, page, found, notes))
     } else if request.thumbnail { content = page_thumbnail(live.images, input, page) }
     else if found.is_some() { content = .Notes(notes) }
     .Ok(freemix.protocol.PagedPageMessage { request_id: id.clone(), input: request.input, page, content })

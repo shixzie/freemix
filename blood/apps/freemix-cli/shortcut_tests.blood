@@ -44,7 +44,8 @@ test "shortcut control: remote CLI roles, guards and refusals" {
     let run = remote_parsed("127.0.0.1:9 shortcut run 4 selected:2 --expect-revision 8 --key go")?
     assert run.action == .Routing(.Shortcut(.Invoke { shortcut: 4, selected: .Some(freemix.protocol.WireInputId { value: 2 }) }))
     assert remote_role(run.action) == .Operator && run.expect_revision == .Some(8) && run.retry_key == .Some("go")
-    for bad in ["shortcut", "shortcut run", "shortcut run 0", "shortcut list --key a", "shortcut-add 1 Go do", "shortcut run 1 --then cut 2"] {
+    assert !run.shortcut_admin && remote_parsed("127.0.0.1:9 shortcut run 4 --as-admin")?.shortcut_admin
+    for bad in ["shortcut list --as-admin", "shortcut run 1 --as-admin --as-admin", "shortcut", "shortcut run", "shortcut run 0", "shortcut list --key a", "shortcut-add 1 Go do", "shortcut run 1 --then cut 2"] {
         assert remote_refused("127.0.0.1:9 ${bad}")
     }
 }

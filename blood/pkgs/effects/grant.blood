@@ -1,0 +1,66 @@
+namespace freemix.effects
+
+// The operator chooses one file in one of their own approved directories.
+// A saved path, the plug-in's ID and a setup message alone grant no access.
+@derive(Eq)
+priv struct ChosenImage { path: str, mark: str }
+
+@derive(Eq)
+pub struct FxGrant { priv path: str, priv mark: str, priv images: Vec<ChosenImage> = [] }
+
+pub fn FxGrant.path(g: FxGrant) -> str { g.path.clone() }
+
+pub fn FxSlot.matches(s: FxSlot, g: FxGrant) -> bool {
+    if s.grant is .Some(active) { return active == g }
+    false
+}
+
+/// Edits can change the contents of the approved ISF files. They cannot
+/// change the helper, add a path or start a native plug-in.
+pub fn FxSlot.replacement(s: FxSlot, move g: FxGrant) -> FxSlot fails { FxFault } {
+    let .Some(active) = s.grant else { fail FxFault.Launch }
+    if s.inspecting || s.installed.is_none() || g.path.ends_with(".so") { fail FxFault.Launch }
+    if g.path != active.path || g.images.len() != active.images.len() { fail FxFault.Launch }
+    for i in 0..g.images.len() { if g.images[i].path != active.images[i].path { fail FxFault.Launch } }
+    let fresh = FxSlot.new(s.program.clone(), s.chain[0].clone(), s.layer, s.width, s.height, s.budget_us, .Some(move g), s.software, s.inputs)?
+    fresh.installed = s.installed
+    fresh
+}
+
+/// Verify this again on the open file in each new helper, before loading it.
+pub fn effect_mark(st: std.sys.Stat) -> Option<str> {
+    if st.kind != .File || st.file_id().is_none() || st.len == 0 { return .None }
+    .Some("${st.dev}:${st.inode_hi}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}")
+}
+
+priv fn selected_file(path: str, maximum: u64) -> str needs { std.sys.Fs } fails { FxFault } {
+    let unavailable = FxFault.Refused { why: "selected file must be a direct regular file within its size limit" }
+    if path.len() > MAX_WORDS || (try std.sys.Fs.resolve(path)) != .Ok(path.clone()) { fail unavailable }
+    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { fail unavailable }
+    let .Some(mark) = effect_mark(st) else { fail unavailable }
+    if st.len > maximum { fail unavailable }
+    mark
+}
+
+pub fn grant_effect(folder: str, leaf: str, images: Vec<str> = []) -> FxGrant needs { std.sys.Fs } fails { FxFault } {
+    let denied = FxFault.Refused { why: "choose a regular .so, .fs or .isf file in the approved folder" }
+    if !folder.starts_with("/") || folder.contains("\0") || leaf.contains("/") || leaf.contains("\\") || leaf.contains("\0") { fail denied }
+    if !leaf.ends_with(".so") && !leaf.ends_with(".fs") && !leaf.ends_with(".isf") { fail denied }
+    let native = leaf.ends_with(".so")
+    if images.len() > MAX_ISF_IMAGES || (native && !images.is_empty()) { fail denied }
+    let path = std.path.join(folder, leaf)
+    let mark = selected_file(path, if native { std.u64.MAX } else { ISF_SOURCE_BYTES })?
+    let grant = FxGrant { path, mark }
+    for name in images {
+        if !image_leaf(name) { fail denied }
+        let file = std.path.join(folder, name)
+        if (grant.images.any { entry => entry.path == file }) { fail denied }
+        grant.images.push(ChosenImage { path: file.clone(), mark: selected_file(file, MAX_ISF_IMAGE_BYTES)? })
+    }
+    grant
+}
+
+pub fn FxPlug.allowed(plug: FxPlug, grant: Option<FxGrant>) -> bool {
+    if grant is .Some(g) { return plug.path == g.path }
+    plug.path == TEST_EFFECT && plug.values.is_empty()
+}

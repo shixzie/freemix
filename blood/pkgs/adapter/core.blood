@@ -82,10 +82,11 @@ pub fn AdapterCore.filled(mut a: AdapterCore, n: u64, now_ns: u64) -> Option<Ada
     }
 }
 
-/// Every adapter of ours can hand over pictures that the show takes as they are: see `capture`.
+/// The ready flag applies to the whole connector, so only offer it
+/// when every advertised pixel format can use adapter_ready.
 pub fn AdapterCore.describe(mut a: AdapterCore, caps: freemix.io.BridgeCaps) fails { AdapterEnd } {
     let all = caps.clone()
-    all.show_ready = caps.direction == .Capture
+    all.show_ready = caps.direction == .Capture && (caps.pixels.all { pixel => pixel is .Bgra8 | .Rgba8 | .Nv12 })
     a.peer.describe(all) catch { _ => fail AdapterEnd.Refused(.Identity) }
 }
 

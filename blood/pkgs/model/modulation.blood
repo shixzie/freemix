@@ -1,0 +1,89 @@
+namespace freemix.model
+
+pub fn Layer.analysis_strip(layer: Layer) -> Option<freemix.types.InputId> {
+    if layer.modulation is .Some(p) { p.strip() } else { .None }
+}
+
+pub fn Layer.analysis_bus(layer: Layer) -> Option<freemix.types.BusId> {
+    if layer.modulation is .Some(p) { p.bus() } else { .None }
+}
+
+/// Empty graphs have the same implicit Master as the engine and mixer.
+pub fn Project.analysis_bus_name(project: Project, id: freemix.types.BusId) -> Option<str> {
+    if project.audio_buses.is_empty() && id.value == 1 { return .Some("Master") }
+    for b in project.audio_buses { if b.id == id { return .Some(b.name.clone()) } }
+    .None
+}
+
+/// Appending a second project assigns fresh input numbers. Even a muted
+/// binding must follow its strip into the new project.
+pub fn Layer.remap_strip(mut layer: Layer, id: freemix.types.InputId) {
+    if layer.modulation is .Some(p) && p.audio is .Some(a) && a.tap is .Strip { .. } {
+        let next = freemix.types.AnalysisSettings { tap: .Strip { input: id.value }, ..a }
+        layer.modulation = .Some(freemix.types.LayerModulation { routes: p.routes.clone(), audio: .Some(next), visual: p.visual.clone() })
+    }
+}
+
+priv fn count_motion(mut cost: freemix.types.ModulationCost, scene: Scene) fails { ModelError } {
+    for layer in scene.layers {
+        if layer.modulation is .Some(p) && !cost.include(p) {
+            fail ModelError.OutOfRange { field: "layers.modulation" }
+        }
+    }
+}
+
+/// Count by selection and by route. The common case allocates nothing.
+/// Check the proposed replacement without changing or copying other scenes.
+pub fn motion_with(scenes: [Scene], candidate: Scene) -> freemix.types.ModulationCost fails { ModelError } {
+    candidate.check_motion_size()?
+    let cost = freemix.types.ModulationCost {}
+    for scene in scenes { if scene.id != candidate.id { count_motion(mut cost, scene)? } }
+    count_motion(mut cost, candidate)?
+    cost
+}
+
+pub fn Layer.motion_controls(layer: Layer) -> freemix.types.LayerControls {
+    let controls = freemix.types.LayerControls { mask: layer.mask.is_some() }
+    if layer.matte is .Some(matte) { controls.points = matte.points.len() }
+    if layer.key is .Some(key) {
+        controls.key = if key is .Chroma(_) { .Chroma } else { .Band }
+        controls.despill = !(key.refinement().despill is .Off)
+    }
+    for effect in layer.effects { controls.effects.push(freemix.types.layer_effect_kind(effect.name) ?? 255) }
+    controls
+}
+
+priv fn check_layer_motion(layer: Layer, settings: Option<freemix.types.LayerModulation>) fails { ModelError } {
+    if settings is .Some(p) && !p.is_valid(.Some(layer.motion_controls())) {
+        fail ModelError.OutOfRange { field: "layers.modulation" }
+    }
+}
+
+priv fn Scene.check_motion_size(scene: Scene) fails { ModelError } {
+    let bytes = 0u64
+    for layer in scene.layers {
+        if layer.modulation is .Some(p) {
+            check_layer_motion(layer, layer.modulation)?
+            bytes += p.layout_bytes()
+            if !freemix.types.motion_fits(scene.layers.len(), bytes) { fail ModelError.OutOfRange { field: "layers.modulation" } }
+        }
+    }
+}
+
+pub fn modulation_cost(scenes: [Scene]) -> freemix.types.ModulationCost fails { ModelError } {
+    let cost = freemix.types.ModulationCost {}
+    for scene in scenes { count_motion(mut cost, scene)? }
+    cost
+}
+
+/// A replacement must fit alongside the other scenes. During a full
+/// validation the caller counts the project once, after validating each scene.
+priv fn check_scene_motion(project: Project, scene: Scene, alongside: [Scene]) fails { ModelError } {
+    let _ = motion_with(alongside, scene)?
+    for layer in scene.layers {
+        if layer.analysis_strip() is .Some(id) && !has_input(project, id) { fail ModelError.UnknownInput { id: id.value } }
+        if layer.analysis_bus() is .Some(id) && project.analysis_bus_name(id).is_none() {
+            fail ModelError.UnknownBus { id: id.value }
+        }
+    }
+}

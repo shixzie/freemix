@@ -1,0 +1,260 @@
+namespace freemix.desktop
+
+// These are choices for AUTO on this console. The live command is still
+// formed on the separate AUTO press, and retains the show's Preview checks.
+@derive(Copy, Eq, Show)
+priv struct Favorite { style: u64, ms: u32 }
+
+priv const DEFAULT_FAVORITES: [Favorite; 4] = [
+    Favorite { style: 0, ms: 500 }, Favorite { style: 1, ms: 500 },
+    Favorite { style: 5, ms: 500 }, Favorite { style: 3, ms: 250 },
+]
+
+priv fn current_favorite(desk: Desk) -> Favorite {
+    Favorite { style: desk.style, ms: if STYLES[desk.style] == .Cut { 0 } else { desk.speed } }
+}
+
+priv fn can_set_speed(desk: Desk) -> bool {
+    desk.follow != .Some(.Mix) && STYLES[desk.style] != .Cut
+}
+
+// Choosing a slot is allowed before setting its duration. Taking it is not.
+priv fn ready_slot(desk: Desk, style: u64) -> Option<freemix.protocol.StingerStatus> {
+    let .Stinger(slot) = STYLES[style] else { return .None }
+    let .Some(status) = desk.status else { return .None }
+    if !desk.online { return .None }
+    let .Ok(row) = freemix.protocol.ready_stinger(status.stingers, slot) else { return .None }
+    .Some(row)
+}
+
+priv fn choose_style(mut desk: Desk, style: u64) {
+    desk.style = style
+    desk.armed_stinger = ready_slot(desk, style)
+    cancel_confirmation(mut desk)
+}
+
+// T stays on timed transitions, skipping missing, disabled and unready slots.
+// CUT as the AUTO style requires an explicit menu or favorite selection.
+priv fn cycle_style(mut desk: Desk) {
+    for offset in 1..=STYLES.len() {
+        let style = (desk.style + offset) % STYLES.len()
+        if STYLES[style] is .Mix(_) || ready_slot(desk, style).is_some() {
+            choose_style(mut desk, style)
+            return
+        }
+    }
+}
+
+priv fn stinger_problem(desk: Desk, taking: bool) -> Option<str> {
+    let .Stinger(key) = STYLES[desk.style] else { return .None }
+    let es = desk.spanish
+    if !desk.online { return .Some(switcher_text("Offline / Sin conexión", es)) }
+    let .Some(status) = desk.status else { return .Some(switcher_text("Offline / Sin conexión", es)) }
+    let rate = freemix.types.FrameRate { num: status.frame_rate_num, den: status.frame_rate_den }
+    let .Ok(frames) = try freemix.api.api_ms_to_frames(desk.speed, rate) else {
+        return .Some(switcher_text("Invalid frame rate or duration. / Frecuencia o duración no válida.", es))
+    }
+    let slot = match freemix.protocol.ready_stinger(status.stingers, key, frames) {
+        .Ok(row) => row,
+        .Err(.CutPoint(cut)) => return .Some(switcher_text("Increase duration to cover frame ${cut}. / Aumenta la duración hasta el fotograma ${cut}.", es)),
+        .Err(_) => return .Some(switcher_text("Stinger unavailable. Check preload and media. / Stinger no disponible. Comprueba la precarga y el archivo.", es)),
+    }
+    if desk.armed_stinger != .Some(slot) {
+        return .Some(switcher_text("Stinger changed. Select the slot again. / El Stinger cambió. Vuelve a elegirlo.", es))
+    }
+    if taking && status.main_mix_busy != .Some(false) {
+        return .Some(switcher_text("Stinger needs an idle Preview. / El Stinger necesita el previo libre.", es))
+    }
+    .None
+}
+
+priv fn auto_command(mut desk: Desk, revision: u64) -> Option<Command> {
+    if STYLES[desk.style] == .Cut { return .Some(.Cut(revision)) }
+    if stinger_problem(desk, true) is .Some(problem) {
+        if desk.tone != .Bad { say(mut desk, .Warn, problem) }
+        return .None
+    }
+    .Some(.Mix(current_favorite(desk), revision))
+}
+
+// A slot click names the button as painted. Changing tabs, recalling a view
+// or finishing an assignment in the same event burst invalidates that click.
+@derive(Copy, Eq, Show)
+priv enum FavoriteOp {
+    Assign(Station, bool)
+    Press { station: Station, slot: u64, shown: Favorite, store: bool }
+    Menu { slot: u64, store: bool }
+}
+
+priv fn favorite_action(mut desk: Desk, op: FavoriteOp) {
+    let work = desk.work.active
+    if desk.graphics_open || work == .Editor || work == .Wall || desk.follow == .Some(.Mix) { return }
+    let (index, save) = match op {
+        .Assign(station, on) => {
+            if station == work {
+                desk.work.assigning = on
+                cancel_confirmation(mut desk)
+            }
+            return
+        },
+        .Press { station, slot, shown, store } => {
+            if station != work || store != desk.work.assigning || slot >= desk.work.favorites.len() { return }
+            if shown != desk.work.favorites[slot] { return }
+            (slot, store)
+        },
+        .Menu { slot, store } => (slot, store),
+    }
+    if index >= desk.work.favorites.len() { return }
+    desk.work.assigning = false
+    cancel_confirmation(mut desk)
+    if save {
+        if stinger_problem(desk, false) is .Some(problem) {
+            if desk.tone != .Bad { say(mut desk, .Warn, problem) }
+            return
+        }
+        desk.work.favorites[index] = current_favorite(desk)
+    } else {
+        let saved = desk.work.favorites[index]
+        choose_style(mut desk, saved.style)
+        if saved.ms != 0 { desk.speed = saved.ms }
+    }
+}
+
+priv fn style_label(style: u64, compact: bool = false) -> str {
+    if compact {
+        match STYLES[style] {
+            .Mix(.VerticalWipe) => return "V WIPE", .Mix(.VerticalSlide) => return "V SLIDE", .Mix(.FlyRotate) => return "ROTATE",
+            .Mix(.CubeZoom) => return "CUBE+", .Mix(.CrossZoom) => return "X ZOOM", .Mix(.AlphaFade) => return "ALPHA",
+            .Stinger(slot) => return "STG ${slot.number}",
+            _ => (),
+        }
+    }
+    std.text.ascii_upper_str(STYLES[style].token().replace("_", " "))
+}
+
+priv fn favorite_time(value: Favorite, spanish: bool = false) -> str {
+    if value.ms == 0 { switcher_text("Instant / Al instante", spanish) } else { "${value.ms} ms" }
+}
+
+priv fn favorite_name(value: Favorite, spanish: bool = false) -> str {
+    "${style_label(value.style)}, ${favorite_time(value, spanish)}"
+}
+
+priv fn favorite_hint(op: FavoriteOp) -> str {
+    match op {
+        .Assign(_, true) => "Choose a button for the current style and duration. Save view keeps this tab’s favorites. / Elige un botón para el estilo y la duración actuales. Guardar vista conserva los favoritos de esta pestaña.",
+        .Assign(_, false) => "Cancel assignment. / Cancela la asignación.",
+        .Press { store: true, .. } | .Menu { store: true, .. } => "Replace this favorite. Use Save view to keep it. / Reemplaza este favorito. Usa Guardar vista para conservarlo.",
+        _ => "Select the style and duration. AUTO or F takes Preview to air. / Selecciona el estilo y la duración. AUTO o F pone el previo al aire.",
+    }
+}
+
+priv fn unavailable_favorite(mut item: Tile, hint: str, spanish: bool) {
+    item.action = .Idle
+    item.ink = DIM
+    item.spoken.push(if spanish { ", no disponible" } else { ", unavailable" })
+    item.hint = switcher_text(hint, spanish)
+}
+
+priv fn slot_state(desk: Desk, key: freemix.protocol.WireStingerSlotId) -> str {
+    if !desk.online { return switcher_text("Unknown / Sin datos", desk.spanish) }
+    let .Some(status) = desk.status else { return switcher_text("Unknown / Sin datos", desk.spanish) }
+    let state = match freemix.protocol.ready_stinger(status.stingers, key) {
+        .Ok(row) => "Ready · input ${row.media_input.value} / Listo · entrada ${row.media_input.value}",
+        .Err(.PreloadOff) => "Preload off / Precarga desactivada", .Err(.Unconfigured) => "Not set up / Sin configurar",
+        .Err(.Unready(.Missing)) => "Missing media / Falta el archivo", .Err(_) => "Not ready / No preparado",
+    }
+    switcher_text(state, desk.spanish)
+}
+
+priv fn slot_hint(desk: Desk, style: u64) -> str {
+    if ready_slot(desk, style) is .Some(slot) {
+        return switcher_text("Input ${slot.media_input.value}, cut at frame ${slot.cut_point_frames}. / Entrada ${slot.media_input.value}, corte en el fotograma ${slot.cut_point_frames}.", desk.spanish)
+    }
+    switcher_text("Unavailable. Check preload and media. / No disponible. Comprueba la precarga y el archivo.", desk.spanish)
+}
+
+priv fn favorite_tile(desk: Desk, slot: u64, r: Rect) -> Tile {
+    let saved = desk.work.favorites[slot]
+    let store = desk.work.assigning
+    let op = FavoriteOp.Press { station: desk.work.active, slot, shown: saved, store }
+    let selected = current_favorite(desk) == saved
+    let item = studio_segment(r, .Favorite(op), style_label(saved.style, r.w < 104.0), selected)
+    let spanish = desk.spanish
+    item.subtitle = favorite_time(saved, spanish)
+    item.size = if r.w < 68.0 { 10.0 } else { 11.0 }
+    let name = favorite_name(saved, spanish)
+    let label = if spanish { "Favorito ${slot + 1}, ${name}" } else { "Favorite ${slot + 1}, ${name}" }
+    item.spoken = label.clone()
+    if selected { item.spoken.push(if spanish { ", elegido" } else { ", selected" }) }
+    let hint = switcher_text(favorite_hint(op), spanish)
+    item.hint = "${label}. ${hint}"
+    if store {
+        item.title = if spanish { "Fijar ${slot + 1}" } else { "Set ${slot + 1}" }
+        item.subtitle = style_label(saved.style, true)
+        item.ink = GOLD
+        let next = favorite_name(current_favorite(desk), spanish)
+        item.spoken = if spanish { "Reemplazar ${label} por ${next}" } else { "Replace ${label} with ${next}" }
+        item.hint = "${item.spoken}. ${hint}"
+    } else if STYLES[saved.style] is .Stinger(_) {
+        item.hint = "${slot_hint(desk, saved.style)} ${item.hint}"
+        if ready_slot(desk, saved.style).is_none() {
+            item.ink = GOLD
+            item.subtitle = if spanish { "Sin señal" } else { "Offline" }
+            item.spoken.push(if spanish { ", no disponible" } else { ", unavailable" })
+        }
+    }
+    if desk.follow == .Some(.Mix) {
+        unavailable_favorite(mut item, "Transition queued. / Transición en espera.", spanish)
+    }
+    item
+}
+
+priv fn transition_tools(mut tiles: Vec<Tile>, desk: Desk, r: Rect, unit: f64) {
+    let row = box_at(r.x + unit * 2.2, r.y, unit * 4.0, r.h)
+    for i in 0..4 {
+        let cell = inspector_cell(row, i, 4)
+        cell.w -= 1.0
+        tiles.push(favorite_tile(desk, i, cell))
+    }
+    let store = desk.work.assigning
+    let assign = Action.Favorite(.Assign(desk.work.active, !store))
+    let spanish = desk.spanish
+    let title = switcher_text(if store { "Cancel / Cancelar" } else { "Assign / Asignar" }, spanish)
+    let button = studio_segment(box_at(r.x + unit * 6.24, r.y, unit * 0.88, r.h), assign, title, store)
+    button.size = 11.0
+    button.hint = switcher_text(action_hint(assign), spanish)
+    let name = favorite_name(current_favorite(desk), spanish)
+    button.spoken = switcher_text(if store { "Cancel favorite assignment / Cancelar asignación del favorito" }
+        else { "Assign ${name} to a favorite / Asignar ${name} a un favorito" }, spanish)
+    if desk.follow == .Some(.Mix) {
+        unavailable_favorite(mut button, "Transition queued. / Transición en espera.", spanish)
+    } else if !store && stinger_problem(desk, false) is .Some(reason) {
+        unavailable_favorite(mut button, reason, spanish)
+    }
+    tiles.push(move button)
+    let style = studio_tile(box_at(r.x + unit * 7.18, r.y, unit * 1.17, r.h), .Style,
+        "${style_label(desk.style, unit < 101.0)} ›", .Field)
+    let label = style_label(desk.style)
+    style.spoken = if spanish { "${label}, siguiente estilo de transición" } else { "${label}, next transition style" }
+    let size = if unit < 68.0 { 10.0 } else { 11.0 }
+    style.size = size
+    style.hint = "${label}. ${switcher_text(action_hint(.Style), spanish)}"
+    if STYLES[desk.style] is .Stinger(_) {
+        style.hint = "${slot_hint(desk, desk.style)} ${style.hint}"
+    }
+    tiles.push(move style)
+    if STYLES[desk.style] == .Cut {
+        let instant = studio_tile(box_at(r.x + unit * 8.4, r.y, unit * 2.2, r.h), .Idle, switcher_text("Instant cut / Corte directo", spanish), .Field)
+        instant.hint = switcher_text("AUTO cuts immediately. / AUTO corta de inmediato.", spanish)
+        tiles.push(move instant)
+        return
+    }
+    let duration = favorite_time(current_favorite(desk))
+    let speed = studio_tile(box_at(r.x + unit * 8.4, r.y, unit, r.h), .Speed,
+        if unit < 68.0 { "${desk.speed}ms" } else { duration.clone() }, .Field)
+    speed.spoken = move duration
+    speed.size = size
+    speed.hint = switcher_text(action_hint(.Speed), spanish)
+    tiles.push(move speed)
+}

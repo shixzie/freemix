@@ -1,0 +1,127 @@
+namespace freemix_screen_probe
+
+// An independent AppKit source for the own-window diagnostic. A borderless
+// panel neither activates the app nor takes the keyboard or mouse. No event
+// injection, selection, recording, files or connection to a second process.
+@derive(Copy)
+@repr(transparent)
+priv struct CardObject { priv raw: u64 }
+
+@derive(Copy)
+@repr(C)
+priv struct CardRect { x: f64, y: f64, w: f64, h: f64 }
+
+@derive(Copy)
+@repr(C)
+priv struct CardSize { w: f64, h: f64 }
+
+@target(os: "macos")
+pub extern service CardKit {
+    priv fn main_thread() -> i32 = "pthread_main_np";
+    priv fn pool() -> CardObject = "objc_autoreleasePoolPush";
+    priv fn drain(pool: CardObject) = "objc_autoreleasePoolPop";
+    priv fn release(obj: CardObject) = "objc_release";
+    @objc_class("NSApplication") priv fn app_class() -> CardObject;
+    @objc_class("NSWindow") priv fn window_class() -> CardObject;
+    @objc_class("NSBox") priv fn box_class() -> CardObject;
+    @objc_class("NSColor") priv fn color_class() -> CardObject;
+    @objc_class("NSRunLoop") priv fn loop_class() -> CardObject;
+    @objc_class("NSDate") priv fn date_class() -> CardObject;
+    @objc("alloc") priv fn alloc(cls: CardObject) -> CardObject;
+    @objc("sharedApplication") priv fn shared(cls: CardObject) -> CardObject;
+    @objc("setActivationPolicy:") priv fn policy(app: CardObject, policy: i64) -> bool;
+    @objc("finishLaunching") priv fn launch(app: CardObject);
+    @objc("initWithContentRect:styleMask:backing:defer:")
+    priv fn window(obj: CardObject, move rect: CardRect, mask: u64, backing: u64, later: bool) -> Option<CardObject>;
+    @objc("setReleasedWhenClosed:") priv fn release_on_close(win: CardObject, yes: bool);
+    @objc("setHasShadow:") priv fn shadow(win: CardObject, yes: bool);
+    @objc("setIgnoresMouseEvents:") priv fn ignore_mouse(win: CardObject, yes: bool);
+    @objc("setBackgroundColor:") priv fn background(win: CardObject, color: CardObject);
+    @objc("contentView") priv fn content(win: CardObject) -> CardObject;
+    @objc("windowNumber") priv fn number(win: CardObject) -> i64;
+    @objc("orderFront:") priv fn show(win: CardObject, sender: Option<CardObject>);
+    @objc("display") priv fn display(win: CardObject);
+    @objc("setContentSize:") priv fn resize(win: CardObject, move size: CardSize);
+    @objc("close") priv fn close(win: CardObject);
+    @objc("initWithFrame:") priv fn box(obj: CardObject, move rect: CardRect) -> Option<CardObject>;
+    @objc("setBoxType:") priv fn style(box: CardObject, kind: u64);
+    @objc("setTitlePosition:") priv fn title_position(box: CardObject, at: u64);
+    @objc("setBorderWidth:") priv fn border(box: CardObject, width: f64);
+    @objc("setFillColor:") priv fn fill(box: CardObject, color: CardObject);
+    @objc("addSubview:") priv fn add(view: CardObject, child: CardObject);
+    @objc("colorWithSRGBRed:green:blue:alpha:") priv fn color(cls: CardObject, r: f64, g: f64, b: f64, a: f64) -> CardObject;
+    @objc("currentRunLoop") priv fn current(cls: CardObject) -> CardObject;
+    @objc("dateWithTimeIntervalSinceNow:") priv fn until(cls: CardObject, seconds: f64) -> CardObject;
+    @objc("runUntilDate:") priv fn pump(loop_obj: CardObject, date: CardObject);
+}
+
+@derive(Copy)
+priv struct Card {
+    window: Option<CardObject>
+    panel: CardObject
+    number: u64
+}
+
+priv fn card_turn() needs { CardKit } {
+    if !(std.os.target() is .MacOs) { return }
+    let pool = CardKit.pool()
+    defer CardKit.drain(pool)
+    CardKit.pump(CardKit.current(CardKit.loop_class()), CardKit.until(CardKit.date_class(), 0.01))
+}
+
+priv fn card_close(mut c: Card) needs { CardKit } {
+    if !(std.os.target() is .MacOs) { return }
+    if c.window.take() is .Some(win) {
+        // Release AppKit's temporary references before the next
+        // current-process survey. Ordering out alone is only hidden.
+        let pool = CardKit.pool()
+        defer CardKit.drain(pool)
+        CardKit.close(win)
+        CardKit.release(win)
+    }
+}
+
+priv fn card_paint(c: Card, square: bool) needs { CardKit } {
+    if !(std.os.target() is .MacOs) { return }
+    let .Some(win) = c.window else { return }
+    let pool = CardKit.pool()
+    defer CardKit.drain(pool)
+    if square { CardKit.resize(win, CardSize { w: 96.0, h: 96.0 }) }
+    CardKit.fill(c.panel, CardKit.color(CardKit.color_class(), 0.0, 0.0, 1.0, 1.0))
+    CardKit.display(win)
+}
+
+priv fn card_window() -> Option<Card> needs { CardKit } {
+    if !(std.os.target() is .MacOs) { return .None }
+    // A pool lasting through the entire exercise would keep the
+    // NSWindow alive after close and leave it in the hidden inventory.
+    let pool = CardKit.pool()
+    defer CardKit.drain(pool)
+    let app = CardKit.shared(CardKit.app_class())
+    if !CardKit.policy(app, 1) { return .None } // NSApplicationActivationPolicyAccessory
+    CardKit.launch(app)
+    let mark = CardRect { x: 0.0, y: 0.0, w: 64.0, h: 96.0 }
+    let panel = CardKit.box(CardKit.alloc(CardKit.box_class()), mark) ?? return .None
+    defer CardKit.release(panel)
+    CardKit.style(panel, 4) // NSBoxCustom
+    CardKit.title_position(panel, 0)
+    CardKit.border(panel, 0.0)
+    CardKit.fill(panel, CardKit.color(CardKit.color_class(), 0.0, 1.0, 0.0, 1.0))
+    let frame = CardRect { x: 40.0, y: 40.0, w: 192.0, h: 96.0 }
+    let win = CardKit.window(CardKit.alloc(CardKit.window_class()), frame, 0, 2, false) ?? return .None
+    CardKit.release_on_close(win, false)
+    CardKit.ignore_mouse(win, true)
+    CardKit.shadow(win, false)
+    CardKit.background(win, CardKit.color(CardKit.color_class(), 1.0, 0.0, 0.0, 1.0))
+    CardKit.add(CardKit.content(win), panel)
+    CardKit.show(win, .None)
+    CardKit.display(win)
+    card_turn()
+    let number = CardKit.number(win)
+    if number <= 0 {
+        CardKit.close(win)
+        CardKit.release(win)
+        return .None
+    }
+    .Some(Card { window: .Some(win), panel, number: number.to_u64() })
+}

@@ -1,0 +1,71 @@
+namespace freemixd_main
+
+// A movie may already serve a paged stinger when its first pad is bound.
+// Keep that immutable head and the parked passes available while the same
+// loader reads a complete copy. Only the grid waits for the extra pictures.
+priv fn grid_read_candidate(clip: StingerLoad, grid: freemix.types.ClipGrid, show: freemix.engine.ShowState, room: u64) -> bool {
+    if clip.head == 0 || clip.report.frames <= clip.head || clip.report.state != "ready" || clip.grid_blocked.is_some() || clip.lost.is_some() { return false }
+    if !grid.uses(clip.input.value) || clip.frame_bytes == 0 || clip.report.frames * clip.frame_bytes > room { return false }
+    // Reconciliation precedes this frame's switcher pass. Check the
+    // current switcher too, in case the first frame of a take is due.
+    clip.runs.is_empty() && stinger_positions(show, clip.input, clip.report.frames).is_empty()
+}
+
+priv fn prepare_grid_read(mut pool: StingerPool, show: freemix.engine.ShowState, feeds: [Feed], grid: freemix.types.ClipGrid)
+    needs { freemix.live_source.Sources, std.sys.Fs } {
+    let room = freemix.live_video.STINGER_PICTURE_LIMIT.saturating_sub(pool.bytes)
+    for clip in mut pool.loads {
+        if !grid_read_candidate(clip, grid, show, room) { continue }
+        let cost = clip.report.frames * clip.frame_bytes
+        if (try freemix.live_source.Sources.reserve_stinger_bytes(pool.bytes + cost)).is_err() {
+            clip.grid_blocked = .Some(.Capacity)
+            return
+        }
+        match (try open_stinger(show, feeds, mut clip)) {
+            .Ok(id) => {
+                clip.reader = .Some(id)
+                clip.report.bytes += cost
+                pool.bytes += cost
+            },
+            .Err(error) => {
+                let _ = try freemix.live_source.Sources.reserve_stinger_bytes(pool.bytes)
+                clip.grid_blocked = .Some(if error == .Capacity { .Capacity } else { .Unavailable })
+            },
+        }
+        return
+    }
+}
+
+// On success only the old head leaves. On failure or cancellation return
+// the full reservation. Neither case changes the original audio charge.
+priv fn release_grid_bytes(mut clip: StingerLoad, mut bytes: u64, count: u64) needs { freemix.live_source.Sources } {
+    let cost = count * clip.frame_bytes
+    clip.report.bytes -= cost
+    bytes -= cost
+    let _ = try freemix.live_source.Sources.reserve_stinger_bytes(bytes)
+}
+
+priv fn withdraw_grid_read(mut clip: StingerLoad, mut bytes: u64) needs { freemix.live_source.Sources } {
+    clip.grid_blocked = .None
+    if clip.reader.is_none() { return }
+    close_clip_reader(mut clip)
+    clip.frames = []
+    let count = clip.report.frames
+    release_grid_bytes(mut clip, mut bytes, count)
+}
+
+priv fn finish_grid_read(mut clip: StingerLoad, mut bytes: u64, mut roll: StingerRoll, mut video: freemix.live_video.Cache, verified: bool)
+    needs { freemix.live_source.Sources } {
+    let frames: Vec<freemix.types.RawVideo> = []
+    std.mem.swap(mut frames, mut clip.frames)
+    let count = clip.report.frames
+    let head = clip.head
+    if verified && frames.len() == count && video.install_stinger(clip.input, move frames) {
+        retire_passes(mut clip, mut roll)
+        clip.whole = true
+        release_grid_bytes(mut clip, mut bytes, head)
+    } else {
+        clip.grid_blocked = .Some(.Unavailable)
+        release_grid_bytes(mut clip, mut bytes, count)
+    }
+}

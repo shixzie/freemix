@@ -1,0 +1,194 @@
+namespace freemix.replay_io
+
+priv fn vmx_config() -> ReplayStoreConfig {
+    let c = small_config("/vmx", 20)
+    c.vmx = [ReplayVmxSource { camera: cam(1), identity: [7, 8] }]
+    c.audio_channels = 4
+    c
+}
+
+priv fn vmx_frame(n: u64, fps: u32 = 25) -> (ReplayFrameInfo, freemix.network.OmtReplayFrame, Vec<u8>)
+    fails { freemix.network.OmtError, ReplayIoError } {
+    let pixels = Vec.filled(32 * 16 * 4, (128 + n).to_u8())
+    let plan = freemix.network.OmtVmxPlan { from: .Rgba, width: 32, height: 16, alpha: true, sd: true }
+    let invalid = ReplayIoError.InvalidFrame { detail: "VMX fixture refused" }
+    let .Some(encoded) = freemix.network.omt_encode_vmx(pixels.view_of(), plan) else { fail invalid }
+    let den: u32 = if fps == 30_000 { 1001 } else { 1 }
+    let v = freemix.network.OmtVideoFrame.new(.Vmx1, 32, 16, fps, den, encoded)?
+    let start = n * den.to_u64() * REPLAY_AUDIO_RATE / fps.to_u64()
+    let samples = (n + 1) * den.to_u64() * REPLAY_AUDIO_RATE / fps.to_u64() - start
+    v.timestamp = 10_000_123 + (start * 10_000_000 / REPLAY_AUDIO_RATE).to_i64()
+    v.flags = freemix.network.OmtVideoFlags.alpha()
+    v.metadata = b"<Source/>".to_vec()
+    v.metadata.push(0)
+    let .Some(expected) = freemix.network.omt_to_picture(v) else { fail invalid }
+    let planes: Vec<Vec<f32>> = []
+    for channel in 0..4 {
+        let plane: Vec<f32> = []
+        for i in 0..samples { plane.push((i * 4 + channel + n).to_f32() / 8192.0) }
+        planes.push(move plane)
+    }
+    let sound = freemix.network.OmtAudioFrame.new(48_000, planes)?.at(v.timestamp)
+    let info = ReplayFrameInfo {
+        camera: cam(1), at_ns: (v.timestamp - 10_000_123) * 100, duration_ns: expected.duration_ns,
+        width: 32, height: 16, source_sequence: n + 1, source_frame: v.timestamp.to_u64(),
+    }
+    let wire = freemix.network.OmtFrame.Video(v).encode()?
+    let .Some(packet) = freemix.network.OmtReplayFrame.read(move wire, sound) else { fail invalid }
+    (info, move packet, move expected.data)
+}
+
+test "vmx store: preserves packet bytes, sender clock, alpha and four channels, leaving a real hole on dropped frames" {
+    provide { std.sys.MemFs } {
+        let c = vmx_config()
+        let s = mount_replay(c)?.store
+        let (info, packet, expected) = vmx_frame(0)?
+        assert s.capture_vmx(info, packet)? is .Stored { .. }
+        let path = "/vmx/media/c1-s1.fmr"
+        let bytes = std.sys.Fs.read(path)?
+        assert bytes.len() == 128 + packet.wire().len() + 1920 * 16
+        assert bytes.view_of()[128..128 + packet.wire().len()].to_vec() == packet.wire().to_vec()
+        let (after, next, _) = vmx_frame(2)?
+        assert s.capture_vmx(after, next)? is .Stored { .. }
+        assert s.status().segments == 2
+        s.close()?
+        let back = mount_replay(c)?.store
+        let rgba = std.bytes.Bytes.new()
+        let frame = back.frame_at(cam(1), 1, mut rgba)?
+        assert frame.width == 32 && frame.height == 16 && frame.observation.source_frame == packet.tick()
+        assert rgba.view_of().to_vec() == expected && expected[3] != 255
+        assert (try back.frame_at(cam(1), 40_000_000, mut rgba)) is .Err(.NoMedia { .. })
+        assert back.frame_at(cam(1), 80_000_000, mut rgba)?.observation.source_frame == next.tick()
+        let sound: Vec<f32> = []
+        let range = freemix.replay.TimelineRange { start_ns: 0, end_ns: 120_000_000 }
+        back.audio_at(cam(1), range, freemix.replay.REEL_SPEED_REAL_TIME, false, 0, 5760, mut sound, 4)?
+        assert sound[0..7680].to_vec() == packet.audio().to_vec()
+        assert sound[7680..15360].to_vec() == Vec.filled(7680, 0.0f32)
+        assert sound[15360..].to_vec() == next.audio().to_vec()
+    }
+}
+
+test "vmx store: remount refuses a changed route, missing approval, mixed encoding or wrong audio width before repair" {
+    provide { std.sys.MemFs } {
+        let c = vmx_config()
+        let s = mount_replay(c)?.store
+        let (info, packet, _) = vmx_frame(0)?
+        let _ = s.capture_vmx(info, packet)?
+        let path = "/vmx/media/c1-s1.fmr"
+        let original = std.sys.Fs.read(path)?
+        let wrong = c.clone()
+        wrong.vmx[0].identity = [7, 9]
+        assert (try mount_replay(wrong)) is .Err(.State { .. })
+        wrong.vmx = []
+        assert (try mount_replay(wrong)) is .Err(.State { .. })
+        let stereo = c.clone()
+        stereo.audio_channels = 2
+        assert (try mount_replay(stereo)) is .Err(.State { .. })
+        assert std.sys.Fs.read(path)?.view_of().to_vec() == original.view_of().to_vec()
+        let other = ReplayFrameInfo { camera: cam(2), ..info }
+        assert (try s.capture_vmx(other, packet)) is .Err(.InvalidFrame { .. })
+        let _ = put(mut s, 2, 0)?
+        let swapped = c.clone()
+        swapped.vmx.push(ReplayVmxSource { camera: cam(2), identity: [9, 10] })
+        assert (try mount_replay(swapped)) is .Err(.State { .. })
+        assert std.sys.Fs.read(path)?.view_of().to_vec() == original.view_of().to_vec()
+    }
+}
+
+test "vmx store: a torn picture, PCM tail or bad data CRC recovers only whole earlier pairs" {
+    for cut in 0..3 {
+        provide { std.sys.MemFs } {
+            let c = vmx_config()
+            let s = mount_replay(c)?.store
+            let (info, packet, expected) = vmx_frame(0)?
+            let _ = s.capture_vmx(info, packet)?
+            let path = "/vmx/media/c1-s1.fmr"
+            let before = std.sys.Fs.stat(path)?.len
+            let (second, second_packet, _) = vmx_frame(1)?
+            let _ = s.capture_vmx(second, second_packet)?
+            let size = std.sys.Fs.stat(path)?.len
+            if cut == 0 { cut_file(path, before + BLOCK + second_packet.wire().len() / 2)? }
+            else if cut == 1 { cut_file(path, size - 1)? }
+            else { write_blocks(path, before + BLOCK, [[0u8].to_vec()], false)? }
+            let m = mount_replay(c)?
+            assert m.report.recovered_frames == 1 && m.report.repaired.len() == 1
+            assert std.sys.Fs.stat(path)?.len == before + BLOCK
+            let out = std.bytes.Bytes.new()
+            assert m.store.frame_at(cam(1), 1, mut out)?.observation.source_frame == info.source_frame
+            assert out.view_of().to_vec() == expected
+            assert (try m.store.frame_at(cam(1), second.at_ns, mut out)) is .Err(.NoMedia { .. })
+            assert mount_replay(c)?.report.repaired.is_empty()
+        }
+    }
+}
+
+test "vmx store: refuse mismatched dimensions, timestamps, variable packet bounds and RGBA fallback" {
+    provide { std.sys.MemFs } {
+        let c = vmx_config()
+        let s = mount_replay(c)?.store
+        let (info, packet, _) = vmx_frame(0)?
+        assert (try s.capture_vmx(ReplayFrameInfo { width: 30, ..info }, packet)) is .Err(.InvalidFrame { .. })
+        assert (try s.capture_vmx(ReplayFrameInfo { source_frame: 0, ..info }, packet)) is .Err(.InvalidFrame { .. })
+        let rgba = Vec.filled(2048, 0u8)
+        assert (try s.capture(info, rgba.view_of(), [])) is .Err(.InvalidFrame { .. })
+        let _ = s.capture_vmx(info, packet)?
+        let (next, pair, _) = vmx_frame(1)?
+        assert (try s.capture_vmx(ReplayFrameInfo { at_ns: next.at_ns + 100, ..next }, pair)) is .Err(.InvalidFrame { .. })
+        let head = s.media[0].head
+        let record = s.media[0].entries[0].head
+        assert !valid_packet(head, FrameHead { packet: 0, ..record })
+        assert !valid_packet(head, FrameHead { packet: freemix.network.OMT_MAX_WIRE_FRAME + 1, ..record })
+        assert !valid_packet(FileHead { origin: RAW_SOURCE, ..head }, record)
+        let tiny = c.clone()
+        tiny.dir = "/tiny"
+        tiny.segment_bytes = 4096
+        let small = mount_replay(tiny)?.store
+        assert (try small.capture_vmx(info, packet)) is .Err(.InvalidFrame { .. })
+        assert small.status().media_bytes == 0
+    }
+}
+
+test "vmx store: a lost picture at 240 fps leaves exactly 200 silent samples before and after restart" {
+    provide { std.sys.MemFs } {
+        let c = vmx_config()
+        let s = mount_replay(c)?.store
+        let (first, a, _) = vmx_frame(0, 240)?
+        let (third, b, _) = vmx_frame(2, 240)?
+        let _ = s.capture_vmx(first, a)?
+        let _ = s.capture_vmx(third, b)?
+        let pcm: Vec<f32> = []
+        let range = freemix.replay.TimelineRange { start_ns: 0, end_ns: 12_500_000 }
+        for pass in 0..2 {
+            if pass == 1 {
+                s.close()?
+                s = mount_replay(c)?.store
+            }
+            s.audio_at(cam(1), range, freemix.replay.REEL_SPEED_REAL_TIME, false, 0, 600, mut pcm, 4)?
+            assert pcm[0..800].to_vec() == a.audio().to_vec()
+            assert pcm[800..1600].to_vec() == Vec.filled(800, 0.0f32)
+            assert pcm[1600..].to_vec() == b.audio().to_vec()
+        }
+    }
+}
+
+test "vmx store: closing early for export keeps the next fractional-rate sample-clock picture" {
+    provide { std.sys.MemFs } {
+        let config = vmx_config()
+        let s = mount_replay(config)?.store
+        let (first, a, _) = vmx_frame(0, 30_000)?
+        let (next, b, _) = vmx_frame(1, 30_000)?
+        assert next.at_ns == 33_354_100 && first.duration_ns == 33_366_666
+        let _ = s.capture_vmx(first, a)?
+        let end = s.media[0].end_ns
+        finish_segment(mut s, 0, end)?
+        assert s.capture_vmx(next, b)? is .Stored { .. }
+        s.close()?
+        let reopened = mount_replay(config)?.store
+        let rgba = std.bytes.Bytes.new()
+        assert reopened.frame_at(cam(1), next.at_ns - 1, mut rgba)?.observation.source_frame == a.tick()
+        assert reopened.frame_at(cam(1), next.at_ns, mut rgba)?.observation.source_frame == b.tick()
+        let pcm: Vec<f32> = []
+        read_samples(reopened, cam(1), 1601, 2, 4, mut pcm)?
+        assert pcm == b.audio()[0..8].to_vec()
+    }
+}

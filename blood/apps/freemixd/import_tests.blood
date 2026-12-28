@@ -295,3 +295,67 @@ test "host import: a refused host row does not suppress a valid bundle row or di
         } }
     }
 }
+
+/// After the append begins, a disconnect, deadline or shutdown cannot turn
+/// a possibly accepted import into an instruction to discard its copies.
+@derive(Copy)
+priv enum ImportEnd { Saved, Shutdown, Refused, Lost }
+
+test "host import: pending commits leave the show running and keep staged media through disconnect or shutdown" {
+    for mode in [ImportEnd.Saved, .Shutdown, .Refused, .Lost] {
+        provide { ImportRig, StorageReadings([.Some(IMPORT_SPACE), .Some(IMPORT_SPACE)]), PeerClock, freemix.persistence.JournalLane.Live } {
+            let files = test_grants()?
+            let p = default_demo_project()?
+            let cfg = control_config_for(bun_options(IMPORT_ROOT)?, p).with_checkpoint_cadence(0, 0)
+            let core = freemix.control.ControlCore.from_project(cfg, p)?
+            let _ = freemix.control.save_control_project(mut core)?
+            let cmd = import_two()
+            cmd.deadline_ms = .Some(100)
+            let admin = import_admin()
+            provide { DetachedWorkers, freemix.persistence.ProjectPersistence.Behind } {
+                provide { DaemonControlLayer(core, new_media()) } { provide { ImportDesk(files) } {
+                    let disk = freemix.persistence.JournalWriter.new()
+                    freemix.persistence.JournalLane.begin()
+                    assert freemix.server.ImportHost.begin_import(admin, cmd, 0).is_none()
+                    let batch = staged_notice()?
+                    let before = std.sys.Clock.now()
+                    let first = freemix.server.ImportHost.finish_import(true, 1)
+                    let tick = DaemonMaintenance.tick(4, 132)
+                    let later = freemix.server.ImportHost.finish_import(false, 132)
+                    let owner = DaemonMaintenance.pending_import()
+                    let blocked = freemix.server.ImportHost.begin_import(admin, cmd, 132)
+                    let slept = std.sys.Clock.now() - before
+                    freemix.persistence.JournalLane.close()
+                    if mode is .Refused {
+                        let _ = freemix.persistence.JournalLane.next()
+                        freemix.persistence.JournalLane.done(freemix.persistence.JournalDone { kind: .Append,
+                            result: .Err(.InvalidRecord { detail: "not written" }) })
+                    } else {
+                        let _ = disk.turn()
+                        if mode is .Lost { let _ = freemix.persistence.JournalLane.answer() }
+                    }
+                    freemix.persistence.JournalLane.end()
+                    let reply = if mode is .Shutdown { finish_import_append(true) } else {
+                        let _ = DaemonMaintenance.journal_turn(false)
+                        freemix.server.ImportHost.finish_import(false, 200)
+                    }
+                    ImportQueue.close()
+                    let decision = resolve_staged(move batch)
+                    assert first.is_none() && later.is_none() && slept == 0 && tick.frame == 4 && tick.revision == 0
+                    assert owner == .Some(admin) && blocked is .Some(.Rejected { retryable: true, .. })
+                    assert decision == (!(mode is .Refused), true)
+                    assert freemix.server.ImportHost.import_owner().is_none() && DaemonMaintenance.pending_import().is_none()
+                    assert freemix.server.ImportHost.finish_import(false, 201).is_none()
+                    match mode {
+                        .Saved | .Shutdown => assert reply is .Some(.Accepted { revision: 1, .. }),
+                        .Refused => assert reply is .Some(.Rejected { code: "unavailable", .. }),
+                        .Lost => assert reply is .Some(.Rejected { code: "outcome_unknown", .. }),
+                    }
+                } }
+            }
+            let back = freemix.control.recover_control_core(cfg, IMPORT_ROOT)?
+            assert back.revision() == if mode is .Refused { 0u64 } else { 1u64 }
+            for f in files { assert std.sys.Fs.exists(staged_path(f))? == !(mode is .Refused) }
+        }
+    }
+}

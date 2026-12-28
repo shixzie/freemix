@@ -11,6 +11,7 @@ pub struct BeatClock {
 @derive(Copy, Eq, Show)
 pub enum BeatResult { Idle, Waiting(u64), Missed, Disarmed, Launched(Press) }
 
+@derive(Eq, Show)
 priv struct Pending {
     target: Target
     press: Press

@@ -77,7 +77,7 @@ test "bundle import: several chunks publish whole, then keep retains and discard
         let seen: Vec<u64> = []
         let staged = copy_import("/show.freemix", grant, IMPORT_ROOM, |at| { seen.push(at); true })?
         assert seen == [0u64, IMPORT_CHUNK_BYTES, 2 * IMPORT_CHUNK_BYTES, bytes.len()].to_vec()
-        assert staged.uri() == grant.uri() && staged.bytes() == bytes.len() && !staged.reused()
+        assert staged.key == grant.key && staged.bytes() == bytes.len() && !staged.reused()
         // Read before deciding, but fail only once the linear value is gone.
         let stored = try std.sys.Fs.read(import_file(grant))
         let names = try import_names()

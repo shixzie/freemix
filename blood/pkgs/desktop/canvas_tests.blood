@@ -127,6 +127,42 @@ test "scene canvas: hits follow quarter turns, tilt and the anchor" {
     assert q.anchor() == cv_pt(400.0, 400.0)
 }
 
+test "scene canvas: polygon points use the cropped picture's axes through rotation, zoom and pan" {
+    let geometry = CanvasGeometry { quarter_turns: 1, tilt_millidegrees: 28_400, anchor_x: 1_800, anchor_y: 8_000, ..cv_box(400, 100, 400, 240) }
+    let layer = CanvasLayer { crop: .Some(CanvasCrop { x: 50, y: 80, width: 320, height: 500 }), ..cv_layer(1, geometry) }
+    let s = cv_open([layer], cv_plain())?
+    s.zoom(1.7, cv_pt(250.0, 150.0))
+    s.pan(100.0, 60.0)
+    let polygon = CanvasPolygon { layer: 1, points: [cv_pt(0.0, 0.0), cv_pt(1.0, 1.0), cv_pt(0.244, 0.98)] }
+    assert polygon.vertices(s).is_empty()
+    assert s.select([1])
+    let vertices = polygon.vertices(s)
+    assert vertices.len() == 3
+    assert cv_near(vertices[0], s.viewport().to_view(geometry.corners()[0]), 0.000001)
+    assert cv_near(vertices[1], s.viewport().to_view(geometry.corners()[2]), 0.000001)
+    for i in 0..3 {
+        let .Some(point) = s.layer_fraction(1, vertices[i]) else { return assert false }
+        assert cv_near(point, polygon.points[i], 0.000001)
+    }
+    assert s.layer_point(1, cv_pt(1.1, 0.0)).is_none()
+    assert s.layer_fraction(1, cv_pt(0.0, std.f64.NAN)).is_none()
+    assert s.layer_fraction(2, vertices[0]).is_none()
+    polygon.points[1].x = std.f64.NAN
+    assert polygon.vertices(s).is_empty()
+}
+
+test "scene canvas: polygon handles replace transform handles on the rendered picture" {
+    let s = CanvasSession.open(cv_scene(1, [cv_layer(1, cv_box(0, 0, 1920, 1080))]), 144.0, 102.0, 100, cv_plain())?
+    assert s.select([1])
+    let polygon = CanvasPolygon { layer: 1, points: [cv_pt(0.25, 0.5), cv_pt(0.75, 0.5), cv_pt(0.5, 0.9)], active: .Some(0) }
+    let image = s.render(1.0, .None, .Some(polygon))?
+    assert cv_pixel(image, 48, 51) == [255, 163, 58, 255]
+    assert cv_pixel(image, 42, 51) == [79, 216, 255, 255]
+    assert cv_pixel(image, 96, 51) == [255, 255, 255, 255]
+    assert cv_pixel(image, 120, 78) != [255, 255, 255, 255]
+    assert cv_pixel(s.render(1.0)?, 120, 78) == [255, 255, 255, 255]
+}
+
 test "scene canvas: the topmost visible layer wins, by z order then scene order" {
     let back = cv_layer(1, cv_box(0, 0, 400, 400))
     back.z_order = 5

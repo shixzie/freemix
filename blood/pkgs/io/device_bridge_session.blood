@@ -131,6 +131,15 @@ pub fn BridgeHost.stop(mut h: BridgeHost) {
     bridge_put(mut h.outbox, h.session, .Stop, [])
 }
 
+/// The ready shortcut is opaque RGBA8. Keep ten-bit samples native and
+/// use the original layout if RGBA would exceed the bridge's byte limit.
+priv fn bridge_transfer(caps: BridgeCaps, config: BridgeConfig) -> BridgeConfig {
+    if !caps.show_ready || caps.direction != .Capture || config.alpha != .Opaque || config.pixel == .P010 { return config }
+    let ready = config
+    ready.ready = true
+    if (try bridge_check(ready)).is_ok() { ready } else { config }
+}
+
 pub fn BridgeHost.receive(mut h: BridgeHost, move r: BridgeRecord) -> BridgeHostEvent fails { BridgeFault } {
     bridge_expect(r.header, h.session, h.received)?
     h.received += 1
@@ -148,12 +157,7 @@ pub fn BridgeHost.receive(mut h: BridgeHost, move r: BridgeRecord) -> BridgeHost
             if caps.key != h.key { fail BridgeFault.Refused(.Identity) }
             if caps.direction != h.direction { fail BridgeFault.Refused(.Direction) }
             if bridge_unsupported(caps, h.config) is .Some(why) { fail BridgeFault.Refused(why) }
-            if caps.show_ready && h.direction == .Capture && h.config.alpha == .Opaque {
-                let ready = h.config
-                ready.ready = true
-                // A picture too large for that comes as the device has it.
-                if (try bridge_check(ready)).is_ok() { h.config = ready }
-            }
+            h.config = bridge_transfer(caps, h.config)
             h.caps = .Some(move caps)
             bridge_put(mut h.outbox, h.session, .Open, bridge_encode_config(h.config)?)
             h.phase = .Opening

@@ -184,18 +184,17 @@ pub fn ReplaySettings.default() -> ReplaySettings {
     }
 }
 
+priv fn replay_sources_valid(sources: Vec<WireInputId>) -> bool {
+    if sources.len() > MAX_REPLAY_RECORD_SOURCES { return false }
+    for i in 0..sources.len() {
+        if sources[i].value == 0 { return false }
+        for j in 0..i { if sources[i] == sources[j] { return false } }
+    }
+    true
+}
+
 pub fn ReplaySettings.is_valid(settings: ReplaySettings) -> bool {
-    if settings.sources.len() > MAX_REPLAY_RECORD_SOURCES {
-        return false
-    }
-    for i in 0..settings.sources.len() {
-        if settings.sources[i].value == 0 { return false }
-        for j in 0..i {
-            if settings.sources[i] == settings.sources[j] {
-                return false
-            }
-        }
-    }
+    if !replay_sources_valid(settings.sources) { return false }
     if settings.retention_seconds < MIN_REPLAY_RETENTION_SECONDS
         || settings.retention_seconds > MAX_REPLAY_RETENTION_SECONDS
     {
@@ -293,6 +292,8 @@ pub struct ReplayEventStatus {
     /// Those that play after the main one.
     @std.Json(omit_empty: true) pub more_angles: Vec<WireInputId> = [],
     @std.Json(omit_empty: true) pub angle_texts: Vec<ReplayAngleText> = [],
+    /// Speed when a named bin plays this event. Omitted for full speed.
+    @std.Json(omit_empty: true) pub playlist_speed: Option<ReplaySpeed> = .None,
 }
 
 /// One server event list as clients see it.
@@ -318,6 +319,8 @@ pub struct ReplayPlayerStatus {
     pub playlist_index: Option<u32>,
     pub linked: Option<WireInputId>,
     pub live: bool,
+    /// For a named bin, playlist and playlist_index describe the current window.
+    @std.Json(omit_empty: true) pub playlist_bin: Option<u32> = .None,
 }
 
 /// How close the replay storage root is to full.
@@ -421,6 +424,8 @@ pub enum ReplayOperation {
     Return { input: WireInputId, to: WireInputId }
     /// Tags, marks and bins. Undone and redone together with reels and deleted events.
     Library { change: ReplayLibraryChange }
+    /// Follow this named bin in ascending event ID order, past the end of each window.
+    PlaylistFromBin { input: WireInputId, bin: u32 }
 }
 
 pub fn ReplayOperation.token(op: ReplayOperation) -> str {
@@ -446,6 +451,7 @@ pub fn ReplayOperation.token(op: ReplayOperation) -> str {
         .PlaylistPrev { .. } => "replay_playlist_prev",
         .Return { .. } => "replay_return",
         .Library { change } => change.token(),
+        .PlaylistFromBin { .. } => "replay_playlist_from_bin",
     }
 }
 
@@ -456,14 +462,8 @@ pub fn ReplayOperation.is_valid(op: ReplayOperation) -> bool {
         .MarkIn | .MarkOut => true,
         .CaptureMarks { name } => name is .None || (name is .Some(n) && replay_event_name_is_valid(n)),
         .CaptureLast { seconds } => seconds == 5 || seconds == 10 || seconds == 20,
-        .CaptureRecorded { range, inputs, name } => {
-            if inputs.len() > MAX_REPLAY_RECORD_SOURCES || !range.is_valid() { return false }
-            for i in 0..inputs.len() {
-                if inputs[i].value == 0 { return false }
-                for j in 0..i { if inputs[i] == inputs[j] { return false } }
-            }
-            name is .None || (name is .Some(n) && replay_event_name_is_valid(n))
-        },
+        .CaptureRecorded { range, inputs, name } => range.is_valid() && replay_sources_valid(inputs) &&
+            (name is .None || (name is .Some(n) && replay_event_name_is_valid(n))),
         .RenameEvent { event, name } => event != 0 && replay_event_name_is_valid(name),
         .DeleteEvent { event } => event != 0,
         .Cue { input, event, angle } => input.value != 0 && event != 0 && !(angle is .Some(a) && a.value == 0),
@@ -482,6 +482,7 @@ pub fn ReplayOperation.is_valid(op: ReplayOperation) -> bool {
         .PlaylistFromList { input, list } => input.value != 0 && list != 0,
         .Return { input, to } => input.value != 0 && to.value != 0 && input != to,
         .Library { change } => change.is_valid(),
+        .PlaylistFromBin { input, bin } => input.value != 0 && bin != 0,
     }
 }
 
@@ -557,6 +558,7 @@ pub fn ReplayStatusMessage.validate(msg: ReplayStatusMessage) -> () fails { Wire
         }
     }
     for player in msg.players {
+        if player.playlist_bin == .Some(0) { fail WireError.InvalidField { field: "playlist_bin", value: "0" } }
         if player.playlist.len() > MAX_REPLAY_PLAYLIST_ENTRIES {
             fail WireError.TooManyItems {
                 field: "players",

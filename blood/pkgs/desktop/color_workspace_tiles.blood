@@ -50,61 +50,66 @@ priv fn color_hint(action: Action) -> str {
     }
 }
 
-priv fn color_button(mut tiles: Vec<Tile>, r: Rect, action: Action, title: str, spoken: str) {
-    let item = studio_tile(r, action, title, .Button)
-    item.spoken = spoken.clone()
+priv fn color_button(mut tiles: Vec<Tile>, r: Rect, action: Action, title: str, spoken: str, spanish: bool) {
+    let item = studio_tile(r, action, switcher_text(title, spanish), .Button)
+    item.spoken = switcher_text(spoken, spanish)
     if action == .Idle {
         item.bg = PANEL
         item.ink = DIM
-        item.spoken = "${spoken}, unavailable"
+        item.spoken.push(if spanish { ", no disponible" } else { ", unavailable" })
     }
     tiles.push(move item)
 }
 
 // Equal choices in one row; `selected` past the end marks none.
-priv fn color_choices(mut tiles: Vec<Tile>, r: Rect, selected: u64, titles: Vec<str>, actions: Vec<Action>, spoken: Vec<str>) {
+priv fn color_choices(mut tiles: Vec<Tile>, r: Rect, selected: u64, titles: Vec<str>, actions: Vec<Action>, spoken: Vec<str>, spanish: bool) {
     if spoken.len() != actions.len() { return }
     let start = tiles.len()
     inspector_segments(mut tiles, r, selected, titles, actions)
     for i in start..tiles.len() {
         let at = i - start
-        tiles[i].spoken = if at == selected { "${spoken[at]}, selected" } else { spoken[at].clone() }
+        tiles[i].title = switcher_text(tiles[i].title, spanish)
+        tiles[i].spoken = switcher_text(spoken[at], spanish)
+        if at == selected { tiles[i].spoken.push(if spanish { ", elegido" } else { ", selected" }) }
     }
 }
 
 // A section name with its monitor choice at the right.
-priv fn color_heading(mut tiles: Vec<Tile>, r: Rect, title: str, selected: u64, preview: Action, program: Action, what: str) {
+priv fn color_heading(mut tiles: Vec<Tile>, r: Rect, title: str, selected: u64, preview: Action, program: Action, what: str, desk: Desk) {
     let side = r.w * 0.52
-    tiles.push(studio_caption(box_at(r.x, r.y, r.w - side, r.h), title, DIM, true))
-    color_choices(mut tiles, box_at(r.x + r.w - side, r.y, side, r.h), selected, ["PVW", "PGM"],
-        [preview, program], ["${what} Preview", "${what} Program"])
+    let es = desk.spanish
+    let verb = switcher_text(what, es)
+    tiles.push(studio_caption(box_at(r.x, r.y, r.w - side, r.h), switcher_text(title, es), DIM, true))
+    color_choices(mut tiles, box_at(r.x + r.w - side, r.y, side, r.h), selected, [monitor_name(desk.look, false, true), "PGM"],
+        [preview, program], ["${verb} ${monitor_name(desk.look, false, false, es)}", "${verb} ${monitor_name(desk.look, true, false, es)}"], es)
 }
 
 priv fn color_bus(program: bool) -> u64 { if program { 1 } else { 0 } }
 
 // Whole percent. A button that could not move the value has no action.
-priv fn color_stepper(mut tiles: Vec<Tile>, r: Rect, title: str, value: u64, top: u64, less: Action, more: Action) {
+priv fn color_stepper(mut tiles: Vec<Tile>, r: Rect, title: str, value: u64, top: u64, less: Action, more: Action, spanish: bool) {
     tiles.push(studio_caption(box_at(r.x, r.y, 54.0, r.h), title, WHITE))
     let start = tiles.len()
     inspector_stepper(mut tiles, box_at(r.x + 54.0, r.y, r.w - 54.0, r.h), value / 100,
-        if value > 0 { less } else { .Idle }, if value < top { more } else { .Idle })
+        if value > 0 { less } else { .Idle }, if value < top { more } else { .Idle }, spanish)
     for i in start..tiles.len() {
         tiles[i].spoken = "${title}, ${tiles[i].spoken}"
         if tiles[i].action == .Idle {
             tiles[i].ink = DIM
-            tiles[i].spoken = if i == start + 1 { "${title}, ${value / 100}" } else { "${tiles[i].spoken}, unavailable" }
+            if i == start + 1 { tiles[i].spoken = "${title}, ${value / 100}" }
+            else { tiles[i].spoken.push(if spanish { ", no disponible" } else { ", unavailable" }) }
         }
     }
 }
 
-priv fn color_scope(mut tiles: Vec<Tile>, look: Look, panel: Rect) {
-    color_heading(mut tiles, color_row(panel, 0), "SCOPE", color_bus(look.scope_program), .ScopeBus(false), .ScopeBus(true), "Measure")
-    color_choices(mut tiles, color_row(panel, 1), look.scope, ["Off", "Wave", "Parade"],
-        [.Scope(0), .Scope(1), .Scope(2)], ["Scope off", "Waveform", "RGB parade"])
-    // Kinds 3 and 4 are the first two choices of this row.
-    let second = if look.scope >= 3 { look.scope - 3 } else { 2 }
-    color_choices(mut tiles, color_row(panel, 2), second, ["Vector", "Histogram"],
-        [.Scope(3), .Scope(4)], ["Vectorscope", "Histogram"])
+priv fn color_scope(mut tiles: Vec<Tile>, desk: Desk, panel: Rect) {
+    let look = desk.look
+    color_heading(mut tiles, color_row(panel, 0), "SCOPE / MEDIR", color_bus(look.scope_program), .ScopeBus(false), .ScopeBus(true), "Measure / Medir", desk)
+    color_choices(mut tiles, color_row(panel, 1), look.scope, ["Off", "Wave / Onda", "Parade"],
+        [.Scope(0), .Scope(1), .Scope(2)], ["Scope off / Desactivar medidor", "Waveform", "RGB parade / Desfile RGB"], desk.spanish)
+    let second = if look.scope >= 3 { look.scope - 3 } else { 3 }
+    color_choices(mut tiles, color_row(panel, 2), second, ["Vector", "Hist", "RGB"],
+        [.Scope(3), .Scope(4), .Scope(5)], ["Vectorscope / Vectorscopio", "Histogram", "RGB waveform / Forma de onda RGB"], desk.spanish)
 }
 
 priv fn color_reading(mut tiles: Vec<Tile>, desk: Desk, first: Rect, second: Rect) {
@@ -113,32 +118,34 @@ priv fn color_reading(mut tiles: Vec<Tile>, desk: Desk, first: Rect, second: Rec
         let color = s.red.to_u64() * 65_536 + s.green.to_u64() * 256 + s.blue.to_u64()
         let hex = "#${hex_byte(s.red)}${hex_byte(s.green)}${hex_byte(s.blue)}"
         let swatch = tile(box_at(first.x, first.y + 1.0, 46.0, first.h - 2.0), .Idle, "", "", color, color, 10.0)
-        swatch.spoken = "Sampled color ${hex}"
+        swatch.spoken = if desk.spanish { "Color de muestra ${hex}" } else { "Sampled color ${hex}" }
         tiles.push(move swatch)
         tiles.push(studio_caption(box_at(first.x + 54.0, first.y, first.w - 54.0, first.h), "${hex}   Y ${s.luma} %", WHITE))
         tiles.push(studio_caption(second, "R ${s.red}   G ${s.green}   B ${s.blue}", WHITE))
         return
     }
-    tiles.push(studio_caption(first, "Reading…", DIM))
+    tiles.push(studio_caption(first, switcher_text("Reading… / Leyendo…", desk.spanish), DIM))
 }
 
 priv fn color_sampler(mut tiles: Vec<Tile>, desk: Desk, panel: Rect) {
     let look = desk.look
+    let es = desk.spanish
     // Keep the toggle and the two bus choices together, even at minimum size.
     let row = color_row(panel, 3)
     let side = row.w * 0.52
-    inspector_toggle(mut tiles, box_at(row.x, row.y, row.w - side - 4.0, row.h), "Sampler", look.sampler, .Sampler)
+    inspector_toggle(mut tiles, box_at(row.x, row.y, row.w - side - 4.0, row.h), switcher_text("Sampler", es), look.sampler, .Sampler, es)
+    let bus = monitor_name(look, false, false, es)
     color_choices(mut tiles, box_at(row.x + row.w - side, row.y, side, row.h),
-        if look.sampler { color_bus(look.sample_program) } else { 2 }, ["PVW", "PGM"],
-        [.SampleBus(false), .SampleBus(true)], ["Sample Preview", "Sample Program"])
+        if look.sampler { color_bus(look.sample_program) } else { 2 }, [monitor_name(look, false, true), "PGM"],
+        [.SampleBus(false), .SampleBus(true)], ["Sample ${bus} / Muestrear ${bus}", "Sample Program / Muestrear Programa"], es)
     let shown = if look.sample_program { desk.program_image } else { desk.preview_image }
     if !look.sampler || !shown {
-        let text = if look.sampler { "No picture" } else { "Turn on to read a pixel" }
-        tiles.push(studio_caption(color_row(panel, 4), text, DIM))
+        let text = if look.sampler { "No picture / Sin imagen" } else { "Turn on to read a pixel / Activa para leer un píxel" }
+        tiles.push(studio_caption(color_row(panel, 4), switcher_text(text, es), DIM))
         return
     }
-    color_stepper(mut tiles, color_row(panel, 4), "X %", look.sample_x, 9_999, .SampleMove(-100, 0), .SampleMove(100, 0))
-    color_stepper(mut tiles, color_row(panel, 5), "Y %", look.sample_y, 9_999, .SampleMove(0, -100), .SampleMove(0, 100))
+    color_stepper(mut tiles, color_row(panel, 4), "X %", look.sample_x, 9_999, .SampleMove(-100, 0), .SampleMove(100, 0), es)
+    color_stepper(mut tiles, color_row(panel, 5), "Y %", look.sample_y, 9_999, .SampleMove(0, -100), .SampleMove(0, 100), es)
     color_reading(mut tiles, desk, color_row(panel, 6), color_row(panel, 7))
 }
 
@@ -152,34 +159,36 @@ priv fn color_reference_buttons(mut tiles: Vec<Tile>, desk: Desk, start: u64) {
         if action == .GrabChecked || (action == .Compare && !desk.look.compare) {
             tiles[i].action = .Idle
             tiles[i].ink = DIM
-            tiles[i].spoken = "${tiles[i].spoken}, unavailable"
-            tiles[i].hint = "No picture on this monitor. / No hay imagen en este monitor."
+            tiles[i].spoken.push(if desk.spanish { ", no disponible" } else { ", unavailable" })
+            tiles[i].hint = switcher_text("No picture on this monitor. / No hay imagen en este monitor.", desk.spanish)
         }
     }
 }
 
 priv fn color_compare(mut tiles: Vec<Tile>, desk: Desk, panel: Rect) {
     let look = desk.look
-    let bus = if look.check_program { "Program" } else { "Preview" }
+    let es = desk.spanish
+    let bus = monitor_name(look, look.check_program, false, es)
     let shown = if look.check_program { desk.program_image } else { desk.preview_image }
     let held = !desk.held.is_empty()
-    color_heading(mut tiles, color_row(panel, 8), "MATCH", color_bus(look.check_program), .CheckBus(false), .CheckBus(true), "Compare on")
+    color_heading(mut tiles, color_row(panel, 8), "MATCH / COTEJO", color_bus(look.check_program), .CheckBus(false), .CheckBus(true), "Compare on / Comparar en", desk)
     // The first comparison grabs the picture on screen, so it needs one.
-    if look.compare || shown { inspector_toggle(mut tiles, color_row(panel, 9), "Reference wipe", look.compare, .Compare) }
-    else { tiles.push(studio_caption(color_row(panel, 9), "No ${bus} picture", DIM)) }
+    if look.compare || shown { inspector_toggle(mut tiles, color_row(panel, 9), switcher_text("Reference wipe / Dividir imagen", es), look.compare, .Compare, es) }
+    else { tiles.push(studio_caption(color_row(panel, 9), if es { "Sin imagen de ${bus}" } else { "No ${bus} picture" }, DIM)) }
     let pair = color_row(panel, 10)
-    color_button(mut tiles, inspector_cell(pair, 0, 2), if shown { .GrabChecked } else { .Idle }, "Grab", "Grab ${bus} as reference")
-    color_button(mut tiles, inspector_cell(pair, 1, 2), if held { .DropReference } else { .Idle }, "Forget", "Forget reference")
-    tiles.push(studio_caption(color_row(panel, 11), if held { "Ref: ${desk.held}" } else { "No reference" }, if held { WHITE } else { DIM }))
+    color_button(mut tiles, inspector_cell(pair, 0, 2), if shown { .GrabChecked } else { .Idle }, "Grab / Fijar", "Grab ${bus} as reference / Capturar ${bus} como referencia", es)
+    color_button(mut tiles, inspector_cell(pair, 1, 2), if held { .DropReference } else { .Idle }, "Forget / Olvidar", "Forget reference / Olvidar referencia", es)
+    tiles.push(studio_caption(color_row(panel, 11), if held { "Ref: ${desk.held}" } else { switcher_text("No reference / Sin referencia", es) }, if held { WHITE } else { DIM }))
     if look.compare && shown && held {
+        let wipe = switcher_text("Wipe / División", es)
         inspector_slider(mut tiles, color_row(panel, 12), look.split.to_f64() / 10_000.0,
             [.SplitAt(0), .SplitAt(2_500), .SplitAt(5_000), .SplitAt(7_500), .SplitAt(10_000)],
-            ["Wipe 0 %", "Wipe 25 %", "Wipe 50 %", "Wipe 75 %", "Wipe 100 %"])
-        color_stepper(mut tiles, color_row(panel, 13), "Wipe %", look.split, 10_000, .SplitMove(-200), .SplitMove(200))
-    } else { tiles.push(studio_caption(color_row(panel, 12), if look.compare { "Wipe paused" } else { "Wipe is off" }, DIM)) }
+            ["${wipe} 0 %", "${wipe} 25 %", "${wipe} 50 %", "${wipe} 75 %", "${wipe} 100 %"])
+        color_stepper(mut tiles, color_row(panel, 13), "${wipe} %", look.split, 10_000, .SplitMove(-200), .SplitMove(200), es)
+    } else { tiles.push(studio_caption(color_row(panel, 12), switcher_text(if look.compare { "Wipe paused / División en pausa" } else { "Wipe is off / División desactivada" }, es), DIM)) }
     color_choices(mut tiles, color_row(panel, 14), look.check, ["Off", "Mono", "Expo", "Clip"],
         [.Check(0), .Check(1), .Check(2), .Check(3)],
-        ["Picture check off", "Monochrome check", "Exposure check", "Clipping check"])
+        ["Picture check off / Sin comprobación de imagen", "Monochrome check / Comprobar en monocromo", "Exposure check / Comprobar exposición", "Clipping check / Comprobar recorte"], es)
 }
 
 // Always SCENE_TILES entries, all blank outside the Color tab.
@@ -188,12 +197,12 @@ priv fn color_tools(mut tiles: Vec<Tile>, desk: Desk, area: Rect) {
     let panel = color_panel(desk, area)
     if panel.w > 0.0 {
         scene_solid(mut tiles, panel, PANEL)
-        color_scope(mut tiles, desk.look, panel)
+        color_scope(mut tiles, desk, panel)
         color_sampler(mut tiles, desk, panel)
         color_compare(mut tiles, desk, panel)
         for i in start..tiles.len() {
             if tiles[i].size > 11.0 { tiles[i].size = 11.0 }
-            if tiles[i].action != .Idle { tiles[i].hint = color_hint(tiles[i].action) }
+            if tiles[i].action != .Idle { tiles[i].hint = switcher_text(color_hint(tiles[i].action), desk.spanish) }
         }
     }
     while tiles.len() < start + SCENE_TILES { tiles.push(blank()) }

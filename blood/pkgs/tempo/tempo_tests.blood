@@ -33,9 +33,9 @@ test "tempo: an hour at 120 BPM and 59.94 frames ends on its beat, and every bea
 
 test "tempo: beat, bar and phrase count from one, and go on through a change of tempo" {
     let c = Clock.new(120_000, Meter { beats: 3, bars: 2 }, 0)?
-    assert c.now(0) == BeatNow { milli_bpm: 120_000, phrase: 1, bar: 1, beat: 1, beat_phase: 0, bar_phase: 0 }
+    assert c.now(0) == freemix.types.BeatNow { milli_bpm: 120_000, phrase: 1, bar: 1, beat: 1, beat_phase: 0, bar_phase: 0 }
     // 4.5 beats: the second bar, its second beat, half gone.
-    assert c.now(2_250_000_000) == BeatNow { milli_bpm: 120_000, phrase: 1, bar: 2, beat: 2, beat_phase: 500_000, bar_phase: 500_000 }
+    assert c.now(2_250_000_000) == freemix.types.BeatNow { milli_bpm: 120_000, phrase: 1, bar: 2, beat: 2, beat_phase: 500_000, bar_phase: 500_000 }
     assert c.now(3 * SECOND).phrase == 2
     c.set_tempo(60_000, 2_250_000_000)?
     assert c.position(2_250_000_000) == 4_500_000 && c.position(3_250_000_000) == 5_500_000

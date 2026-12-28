@@ -8,9 +8,6 @@ namespace freemix_studio_main
 // Only native controls, in reading order, so the Tab key and VoiceOver reach
 // each one. Every text is in the window's language.
 
-// `said` is the title and spoken text that the control has.
-priv struct LbButton { tag: i64, view: Ref, said: str = "" }
-
 priv struct LbLine { button: Ref, name: TextLine, times: TextLine, said: str = "" }
 
 // A fixed text beside a field. The field carries the name for VoiceOver.
@@ -26,30 +23,29 @@ priv struct ListBoardPane {
     named: Option<freemix.ui.GuideLanguage> = .None
     summary: TextLine
     inputs: Picker<u64>
+    filter: Picker<LbFilter>
     playing: TextLine
     list: TextLine
     lines: Vec<LbLine>
     editor: TextLine
+    end: TextLine
     kinds: Picker<u64>
     captions: Vec<LbCaption>
     cells: Vec<LbCell>
-    buttons: Vec<LbButton>
+    buttons: Vec<PluginDeskButton>
     hint: TextLine
     // What the menus were last painted with. Only a difference from this is
     // the operator's doing.
     input_shown: u64 = 0
+    filter_shown: LbFilter = .All
     kind_shown: u64 = 0
     seen: LbSeen = LbSeen {}
 }
 
-priv fn lb_push(mut out: Vec<LbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
-    out.push(LbButton { tag, view: push_button(root, picks, "", tag, spot(x, top, w, 28.0)) })
-}
-
-priv fn lb_check(mut out: Vec<LbButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
+priv fn lb_check(mut out: Vec<PluginDeskButton>, root: Ref, picks: Ref, tag: i64, x: f64, top: f64, w: f64) needs { OutputKit, StudioWords } {
     let view = check_box(root, picks, "", spot(x, top, w, 22.0))
     OutputKit.set_tag(view, tag)
-    out.push(LbButton { tag, view })
+    out.push(PluginDeskButton { tag, view })
 }
 
 priv fn lb_caption(mut out: Vec<LbCaption>, root: Ref, en: str, es: str, x: f64, top: f64, w: f64) needs { OutputKit } {
@@ -64,78 +60,82 @@ priv fn lb_cell(mut out: Vec<LbCell>, root: Ref, id: str, x: f64, top: f64, w: f
 
 /// Builds the page inside `root`, which must fill the window's content view.
 priv fn build_list_board_pane(root: Ref, picks: Ref) -> ListBoardPane needs { OutputKit, StudioWords } {
-    let b: Vec<LbButton> = []
+    let b: Vec<PluginDeskButton> = []
     let c: Vec<LbCell> = []
     let t: Vec<LbCaption> = []
-    let summary = text_line(root, 20.0, 66.0, 640.0, true)
-    let inputs = picker<u64>(root, "Input", "", 16.0, 86.0, 420.0)
-    lb_push(mut b, root, picks, LB_REFRESH, 564.0, 85.0, 100.0)
+    let summary = text_line(root, 20.0, 66.0, 340.0, true)
+    plugin_desk_button(mut b, root, picks, LB_PREVIOUS_ITEM, 364.0, 60.0, 102.0)
+    plugin_desk_button(mut b, root, picks, LB_PLAY_PAUSE, 463.0, 60.0, 102.0)
+    plugin_desk_button(mut b, root, picks, LB_NEXT_ITEM, 562.0, 60.0, 102.0)
+    let inputs = picker<u64>(root, "Input", "", 16.0, 86.0, 366.0)
+    let filter = picker<LbFilter>(root, "Filter", "", 388.0, 86.0, 170.0)
+    plugin_desk_button(mut b, root, picks, LB_REFRESH, 564.0, 85.0, 100.0)
     let playing = text_line(root, 20.0, 117.0, 640.0)
 
     let list = text_line(root, 20.0, 143.0, 262.0)
     lb_caption(mut t, root, "Search", "Buscar", 286.0, 143.0, 52.0)
     lb_cell(mut c, root, "list.search", 340.0, 141.0, 136.0)
-    lb_push(mut b, root, picks, LB_BACK, 484.0, 138.0, 46.0)
-    lb_push(mut b, root, picks, LB_NEXT, 528.0, 138.0, 46.0)
-    lb_push(mut b, root, picks, LB_ABOVE, 572.0, 138.0, 46.0)
-    lb_push(mut b, root, picks, LB_BELOW, 616.0, 138.0, 46.0)
+    plugin_desk_button(mut b, root, picks, LB_BACK, 484.0, 138.0, 46.0)
+    plugin_desk_button(mut b, root, picks, LB_NEXT, 528.0, 138.0, 46.0)
+    plugin_desk_button(mut b, root, picks, LB_ABOVE, 572.0, 138.0, 46.0)
+    plugin_desk_button(mut b, root, picks, LB_BELOW, 616.0, 138.0, 46.0)
     let lines: Vec<LbLine> = []
     for i in 0..LB_ROWS {
         let top = 170.0 + i.to_f64() * 21.0
         let button = push_button(root, picks, "", LB_ROW + i.to_i64(), spot(15.0, top - 2.0, 56.0, 22.0))
-        lines.push(LbLine { button, name: text_line(root, 76.0, top, 358.0), times: text_line(root, 440.0, top, 220.0) })
+        lines.push(LbLine { button, name: text_line(root, 76.0, top, 298.0), times: text_line(root, 380.0, top, 280.0) })
     }
-    lb_push(mut b, root, picks, LB_MARK, 15.0, 340.0, 92.0)
-    lb_push(mut b, root, picks, LB_UNMARK, 103.0, 340.0, 92.0)
-    lb_push(mut b, root, picks, LB_EARLIER, 191.0, 340.0, 80.0)
-    lb_push(mut b, root, picks, LB_LATER, 267.0, 340.0, 80.0)
-    lb_push(mut b, root, picks, LB_PLACE, 343.0, 340.0, 86.0)
+    plugin_desk_button(mut b, root, picks, LB_MARK, 15.0, 340.0, 92.0)
+    plugin_desk_button(mut b, root, picks, LB_UNMARK, 103.0, 340.0, 92.0)
+    plugin_desk_button(mut b, root, picks, LB_EARLIER, 191.0, 340.0, 80.0)
+    plugin_desk_button(mut b, root, picks, LB_LATER, 267.0, 340.0, 80.0)
+    plugin_desk_button(mut b, root, picks, LB_PLACE, 343.0, 340.0, 86.0)
     lb_cell(mut c, root, "list.place", 430.0, 343.0, 44.0)
-    lb_push(mut b, root, picks, LB_REMOVE, 480.0, 340.0, 94.0)
+    plugin_desk_button(mut b, root, picks, LB_REMOVE, 480.0, 340.0, 94.0)
     // Last, apart from the buttons that edit: this one is live.
-    lb_push(mut b, root, picks, LB_CUE, 570.0, 340.0, 94.0)
+    plugin_desk_button(mut b, root, picks, LB_CUE, 570.0, 340.0, 94.0)
 
     let editor = text_line(root, 20.0, 374.0, 640.0, true)
     lb_caption(mut t, root, "Title", "Título", 20.0, 399.0, 54.0)
     lb_cell(mut c, root, "list.title", 76.0, 397.0, 324.0)
-    lb_push(mut b, root, picks, LB_SAVE_TITLE, 405.0, 394.0, 130.0)
-    lb_push(mut b, root, picks, LB_DISCARD, 533.0, 394.0, 130.0)
+    plugin_desk_button(mut b, root, picks, LB_SAVE_TITLE, 405.0, 394.0, 130.0)
+    plugin_desk_button(mut b, root, picks, LB_DISCARD, 533.0, 394.0, 130.0)
     lb_caption(mut t, root, "File", "Archivo", 20.0, 427.0, 54.0)
     lb_cell(mut c, root, "list.file", 76.0, 425.0, 324.0)
-    lb_push(mut b, root, picks, LB_REPLACE, 405.0, 422.0, 130.0)
-    lb_push(mut b, root, picks, LB_KEEP, 533.0, 422.0, 130.0)
+    plugin_desk_button(mut b, root, picks, LB_REPLACE, 405.0, 422.0, 130.0)
+    plugin_desk_button(mut b, root, picks, LB_KEEP, 533.0, 422.0, 130.0)
     lb_caption(mut t, root, "In", "Entrada", 20.0, 455.0, 54.0)
     lb_cell(mut c, root, "list.in", 76.0, 453.0, 92.0)
     lb_caption(mut t, root, "Out", "Salida", 178.0, 455.0, 42.0)
     lb_cell(mut c, root, "list.out", 222.0, 453.0, 92.0)
-    lb_caption(mut t, root, "frames", "fotogramas", 322.0, 455.0, 80.0)
-    lb_push(mut b, root, picks, LB_SAVE_MARKS, 405.0, 450.0, 130.0)
-    lb_push(mut b, root, picks, LB_ITEM_PLAIN, 533.0, 450.0, 130.0)
+    let end = text_line(root, 318.0, 455.0, 86.0)
+    plugin_desk_button(mut b, root, picks, LB_SAVE_MARKS, 405.0, 450.0, 130.0)
+    plugin_desk_button(mut b, root, picks, LB_ITEM_PLAIN, 533.0, 450.0, 130.0)
 
     lb_check(mut b, root, picks, LB_AUTO_NEXT, 20.0, 483.0, 104.0)
     lb_check(mut b, root, picks, LB_AUTO_FIRST, 126.0, 483.0, 136.0)
     lb_check(mut b, root, picks, LB_LOOP, 264.0, 483.0, 70.0)
     lb_check(mut b, root, picks, LB_SHUFFLE, 336.0, 483.0, 94.0)
-    lb_push(mut b, root, picks, LB_ITEM_FADE, 433.0, 478.0, 102.0)
-    lb_push(mut b, root, picks, LB_RESHUFFLE, 533.0, 478.0, 130.0)
+    plugin_desk_button(mut b, root, picks, LB_ITEM_FADE, 433.0, 478.0, 102.0)
+    plugin_desk_button(mut b, root, picks, LB_RESHUFFLE, 533.0, 478.0, 130.0)
     lb_caption(mut t, root, "Transition", "Transición", 20.0, 511.0, 70.0)
     let kinds = picker<u64>(root, "Transition", "", 90.0, 506.0, 160.0)
     lb_cell(mut c, root, "list.frames", 256.0, 509.0, 58.0)
     lb_caption(mut t, root, "frames", "fotogramas", 322.0, 511.0, 80.0)
-    lb_push(mut b, root, picks, LB_SAVE_OPTIONS, 405.0, 506.0, 258.0)
+    plugin_desk_button(mut b, root, picks, LB_SAVE_OPTIONS, 405.0, 506.0, 258.0)
 
     lb_cell(mut c, root, "list.box", 20.0, 540.0, 380.0, 56.0)
-    lb_push(mut b, root, picks, LB_ADD, 405.0, 536.0, 88.0)
-    lb_push(mut b, root, picks, LB_INSERT, 490.0, 536.0, 88.0)
-    lb_push(mut b, root, picks, LB_MAKE, 575.0, 536.0, 88.0)
-    lb_push(mut b, root, picks, LB_IMPORT, 405.0, 564.0, 130.0)
-    lb_push(mut b, root, picks, LB_EXPORT, 533.0, 564.0, 130.0)
+    plugin_desk_button(mut b, root, picks, LB_ADD, 405.0, 536.0, 88.0)
+    plugin_desk_button(mut b, root, picks, LB_INSERT, 490.0, 536.0, 88.0)
+    plugin_desk_button(mut b, root, picks, LB_MAKE, 575.0, 536.0, 88.0)
+    plugin_desk_button(mut b, root, picks, LB_IMPORT, 405.0, 564.0, 130.0)
+    plugin_desk_button(mut b, root, picks, LB_EXPORT, 533.0, 564.0, 130.0)
     lb_caption(mut t, root, "Folder of the M3U", "Carpeta de la M3U", 20.0, 603.0, 126.0)
     lb_cell(mut c, root, "list.folder", 150.0, 601.0, 250.0)
-    lb_push(mut b, root, picks, LB_REPEAT, 405.0, 598.0, 130.0)
-    lb_push(mut b, root, picks, LB_DISMISS, 533.0, 598.0, 130.0)
+    plugin_desk_button(mut b, root, picks, LB_REPEAT, 405.0, 598.0, 130.0)
+    plugin_desk_button(mut b, root, picks, LB_DISMISS, 533.0, 598.0, 130.0)
     let hint = text_line(root, 20.0, 631.0, 640.0)
-    ListBoardPane { root, summary, inputs, playing, list, lines: move lines, editor, kinds, captions: move t, cells: move c, buttons: move b, hint }
+    ListBoardPane { root, summary, inputs, filter, playing, list, lines: move lines, editor, end, kinds, captions: move t, cells: move c, buttons: move b, hint }
 }
 
 /// Follows the window's language. The next paint rewrites every text.
@@ -159,7 +159,10 @@ priv fn lb_cell_text(s: LbState, id: str) -> str {
 /// last value, and painting brings that back.
 priv fn lb_cell_put(mut s: LbState, id: str, text: str) {
     match id {
-        "list.search" => return lb_type_search(mut s, text),
+        "list.search" => {
+            let filter = s.filter
+            return lb_search(mut s, text, filter)
+        }
         "list.place" => {
             s.goto = text.clone()
             return
@@ -189,7 +192,7 @@ priv fn lb_cell_put(mut s: LbState, id: str, text: str) {
 /// Whether a field takes typing now.
 priv fn lb_cell_open(s: LbState, data: LbData, id: str) -> bool {
     match id {
-        "list.search" => s.view.is_some(),
+        "list.search" | "list.filter" => s.view.is_some(),
         "list.place" => lb_edit_off(s, data).en.is_empty(),
         "list.box" | "list.folder" => lb_box_off(s).en.is_empty(),
         // The length of a cut is kept for another transition, but not asked for.
@@ -216,6 +219,11 @@ priv fn list_board_collect(mut p: ListBoardPane, mut s: LbState) needs { OutputK
         p.kind_shown = kind
         if lb_shown_options(s) is .Some(options) { lb_type_options(mut s, LbOptions { kind, ..options.clone() }) }
     }
+    if selected(p.filter) is .Some(filter) && filter != p.filter_shown {
+        p.filter_shown = filter
+        let search = s.search.clone()
+        lb_search(mut s, search, filter)
+    }
     if selected(p.inputs) is .Some(input) && input != p.input_shown {
         p.input_shown = input
         lb_choose_input(mut s, input)
@@ -230,9 +238,7 @@ priv fn paint_lb_names(mut p: ListBoardPane) needs { OutputKit, StudioWords } {
         let text = p.captions[i].text.pick(p.lang)
         put(mut p.captions[i].line, text)
     }
-    let views = [("list.input", p.inputs.view), ("list.transition", p.kinds.view)].to_vec()
-    for cell in p.cells { views.push((cell.id.clone(), cell.view)) }
-    for row in views {
+    for row in list_board_field_views(p) {
         OutputKit.speak(row.1, words(lb_field_name(row.0).pick(p.lang)))
         OutputKit.tip(row.1, words(lb_field_help(row.0).pick(p.lang)))
     }
@@ -279,6 +285,12 @@ priv fn paint_lb_menus(mut p: ListBoardPane, s: LbState, data: LbData) needs { O
     pick_value(p.inputs, s.input)
     p.input_shown = selected(p.inputs) ?? 0
     OutputKit.enable(p.inputs.view, some && !lb_drafted(s) && s.doubt.is_none() && s.flight.is_none())
+
+    let filters = lb_filters(s.role).map { filter => (filter, lb_filter_title(filter).pick(p.lang)) }
+    fill_picker(mut p.filter, filters)
+    pick_value(p.filter, s.filter)
+    p.filter_shown = selected(p.filter) ?? .All
+    OutputKit.enable(p.filter.view, lb_cell_open(s, data, "list.filter"))
 
     let kinds: Vec<(u64, str)> = []
     for kind in 0..LB_KINDS.len() { kinds.push((kind, lb_kind_title(kind).pick(p.lang))) }
@@ -327,6 +339,7 @@ priv fn paint_list_board(mut p: ListBoardPane, s: LbState, data: LbData) needs {
     tool_line(mut p.playing, lb_playing_text(s, data).pick(p.lang))
     paint_lb_lines(mut p, s, data)
     tool_line(mut p.editor, lb_editor_text(s).pick(p.lang))
+    tool_line(mut p.end, lb_end_text(s).pick(p.lang))
     paint_lb_menus(mut p, s, data)
     paint_lb_cells(mut p, s, data)
     paint_lb_buttons(mut p, s, data)
@@ -358,7 +371,7 @@ priv fn list_board_pressed(mut p: ListBoardPane, mut port: ListBoardPort, tag: i
 
 /// The menus and fields with the IDs of LB_FIELD_IDS, for the window's Help.
 priv fn list_board_field_views(p: ListBoardPane) -> Vec<(str, Ref)> {
-    let out = [("list.input", p.inputs.view), ("list.transition", p.kinds.view)].to_vec()
+    let out = [("list.input", p.inputs.view), ("list.filter", p.filter.view), ("list.transition", p.kinds.view)].to_vec()
     for cell in p.cells { out.push((cell.id.clone(), cell.view)) }
     out
 }

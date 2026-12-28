@@ -1,0 +1,64 @@
+namespace freemixd_main
+
+// The disk advances only on the third media tick. A blocking sleep cannot
+// possibly confirm the edit, and a second append would stay in the queue.
+priv layer PageClock(write: bool, stop: bool): http.Ticker needs { freemix.persistence.JournalLane, std.sys.Fs, DaemonMaintenance } {
+    let turns: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let n = turns.with { mut ticks => ticks += 1; ticks }
+        if n == 3 {
+            if stop { return .Stop }
+            if write {
+                let writer = freemix.persistence.JournalWriter.new()
+                assert writer.turn()
+            }
+        }
+        let _ = DaemonMaintenance.journal_turn(false)
+        .Continue
+    }
+}
+
+test "page authority: the same press is confirmed between ticks or remains pending at the deadline" {
+    provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("page.freemix")?
+        let config = control_config_for(daemon_options("page.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "page.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()), PageDoor.Live } {
+                freemix.persistence.JournalLane.begin()
+                let who = pdt_admin()
+                freemix.persistence.ProjectPersistence.frame(0)
+                let start = std.sys.Clock.now()
+                provide { PageClock(true, false), PageAuthority } {
+                    assert (try freemix.ingress.submit_now(who, pdt_name("a"))) is .Ok(.Accepted { revision: 1, .. })
+                    assert std.sys.Clock.now() - start == 2 * DEFAULT_TICK_MS * 1_000_000
+                    assert freemix.ingress.Authority.waiting().is_none()
+                }
+                let sent = std.sys.Clock.now()
+                provide { PageClock(false, false), PageAuthority } {
+                    assert (try freemix.ingress.submit_now(who, pdt_name("b"))) is .Err(.OutcomeUnknown { .. })
+                    assert std.sys.Clock.now() - sent == PAGE_REPLY_MS * 1_000_000
+                    assert DaemonMaintenance.revision() == 1
+                }
+                let .Some(mark) = freemix.ingress.Authority.waiting() else { assert false; return }
+                provide { PageClock(true, false), PageAuthority } {
+                    assert !freemix.ingress.Authority.settled(mark, false)
+                    assert freemix.ingress.Authority.settled(mark, true)
+                    assert (try freemix.ingress.submit_now(who, pdt_name("b"))) is .Ok(.Accepted { revision: 2, .. })
+                    assert DaemonMaintenance.revision() == 2
+                }
+                let last = std.sys.Clock.now()
+                provide { PageClock(false, true), PageAuthority } {
+                    assert (try freemix.ingress.submit_now(who, pdt_name("c"))) is .Err(.OutcomeUnknown { .. })
+                    assert PageDoor.stopping() && std.sys.Clock.now() - last == 2 * DEFAULT_TICK_MS * 1_000_000
+                }
+                let disk = freemix.persistence.JournalWriter.new()
+                assert disk.turn()
+                let _ = DaemonMaintenance.journal_turn(false)
+                assert DaemonMaintenance.revision() == 3 && freemix.ingress.Authority.waiting().is_none()
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            }
+        }
+    }
+}

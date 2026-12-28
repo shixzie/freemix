@@ -270,6 +270,8 @@ test "deck args: every replay command" {
     ] }
     assert deck_op("playlist 3 clear")? == .PlaylistSet { input: deck_id(3), entries: [] }
     assert deck_op("playlist 3 list 7")? == .PlaylistFromList { input: deck_id(3), list: 7 }
+    assert deck_op("playlist 3 bin 7")? == .PlaylistFromBin { input: deck_id(3), bin: 7 }
+    assert deck_op("playlist-speed 3 75")? == .Library { change: .PlaylistSpeed { event: 3, speed: .ThreeQuarters } }
     assert deck_op("next 3")? == .PlaylistNext { input: deck_id(3) } && deck_op("prev 3")? == .PlaylistPrev { input: deck_id(3) }
     assert deck_op("link 3 4")? == .Link { input: deck_id(3), linked: .Some(deck_id(4)) } && deck_op("unlink 3")? == .Link { input: deck_id(3), linked: .None }
     assert deck_op("live 3 on")? == .Live { input: deck_id(3), live: true } && deck_op("live 3 off")? == .Live { input: deck_id(3), live: false }
@@ -277,7 +279,7 @@ test "deck args: every replay command" {
     for bad in ["", "nope", "status 1", "status --expect-revision 1", "mark-in 1", "capture Goal", "capture-last 7", "rename 2", "rename 2 a b",
         "delete 0", "delete 4294967296", "cue 3", "cue 0 1", "play 3 --speed 30", "pause 3 --speed 50", "step 3 0", "step 3 601", "step 3 --1",
         "playlist 3 set", "playlist 3 set 1@50@50", "playlist 3 set 1:2:3", "playlist 3 list", "link 3 3", "live 3", "live 3 maybe",
-        "return 3", "play 3 --wait", "play 3 --job 1", "play 3 --bogus"] {
+        "playlist 3 bin 0", "playlist 3 bin 7 extra", "playlist-speed 3 99", "return 3", "play 3 --wait", "play 3 --job 1", "play 3 --bogus"] {
         assert remote_refused("127.0.0.1:9 replay ${bad}")
     }
 }

@@ -1,0 +1,60 @@
+namespace freemix.tempo
+
+// A sender on the granted device, polled between video frames. Each pulse
+// comes from the absolute beat count, so rounding never accumulates.
+@derive(Copy, Eq, Show)
+pub struct MidiSender {
+    priv epoch: Option<u64> = .None
+    priv running: bool = false
+    priv next: i64 = 0
+}
+
+pub fn MidiSender.new() -> MidiSender { MidiSender {} }
+
+/// Call on grant removal or a lost connection. A fresh device needs a
+/// fresh transport message even if no clock setting changed.
+pub fn MidiSender.end(mut s: MidiSender) -> Vec<MidiPulse> {
+    let stop = s.running
+    s = MidiSender.new()
+    if stop { [.Stop] } else { [] }
+}
+
+priv fn send_location(mut s: MidiSender, mut out: Vec<MidiPulse>, pulse: i64, run: bool) {
+    if s.running { out.push(.Stop) }
+    let per_step = PULSES / 4
+    let sixteenths = pulse / per_step
+    s.next = pulse
+    if pulse == 0 && run { out.push(.Start) }
+    else {
+        // The receiver counts from the sixteenth, so include the zero
+        // to five clocks since it. Beyond MIDI's fourteen-bit pointer
+        // resume without claiming an absolute position or wrapping.
+        if sixteenths <= 16_383 {
+            out.push(.Position { sixteenths: sixteenths.to_u32() })
+            s.next = sixteenths * per_step
+        }
+        if run { out.push(.Continue) }
+    }
+    s.running = run
+}
+
+pub fn MidiSender.due(mut s: MidiSender, t: Transport, now_ms: u64) -> Vec<MidiPulse> {
+    if !t.setup.send_midi || !t.started || !t.connected { return s.end() }
+    let f = t.frame
+    let through = std.num.min(t.at_receipt(now_ms), f.at_ns + 100_000_000)
+    let at = if f.running { f.clock.position(through) } else { f.position }
+    // The follower spells pulse n as floor(n * BEAT / 24). Invert
+    // that same rounding so a pulse due exactly now is never one late.
+    let pulse = (std.num.max<i64>(at, 0) * PULSES + PULSES - 1) / BEAT
+    let out: Vec<MidiPulse> = []
+    if s.epoch != .Some(f.epoch) || s.running != f.running || pulse > s.next + 12 {
+        send_location(mut s, mut out, pulse, f.running)
+        s.epoch = .Some(f.epoch)
+    }
+    if !s.running { return out }
+    while s.next <= pulse {
+        out.push(.Clock)
+        s.next += 1
+    }
+    move out
+}

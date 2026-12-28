@@ -22,6 +22,9 @@ the tests that prove it and what is still missing, is in the
 certified; what only people and real devices can prove is in
 [CERTIFICATION.md](blood/CERTIFICATION.md).
 
+The [DeckLink setup](blood/README.md#decklink-capture-and-playout)
+describes how to select a local FFmpeg and grant individual connectors.
+
 Linux x64 is the only system on which whole shows have been tested. On an
 Apple M5 the Metal and Vulkan picture tests and VideoToolbox trials pass, but
 no full show has run there. Linux arm64 is in progress and Windows is

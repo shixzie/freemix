@@ -1,0 +1,114 @@
+namespace freemix.types
+
+// Screen units, centred on the picture. Byte and linear renderers share
+// the camera, including its exact quarter turns, before any tap rounding.
+@derive(Copy, Show)
+pub struct FrameMotion {
+    pub sin: f64 = 0.0
+    pub cos: f64 = 1.0
+    pub scale: f64 = 1.0
+    pub second_scale: f64 = 1.0
+    pub offset_x: f64 = 0.0
+    pub depth: f64 = 0.0
+    pub camera: f64 = 0.0
+}
+
+@derive(Copy, Eq, Show)
+pub enum FrameMove { Fly, FlyRotate, CrossZoom, Cube, CubeZoom }
+
+priv fn motion_angle(m: u64) -> (f64, f64) {
+    if m == 0 { return (0.0, 1.0) }
+    if m == 90_000 { return (1.0, 0.0) }
+    if m == 180_000 { return (0.0, -1.0) }
+    std.f64.sin_cos(m.to_f64() / 1000.0 * std.f64.PI / 180.0)
+}
+
+/// Progress outside the duration selects the end, as in transition_extent.
+/// Check progress before calling where the public contract requires refusal.
+pub fn FrameMotion.at(kind: FrameMove, width: u32, numerator: u32, denominator: u32) -> FrameMotion {
+    let d = std.num.max(1u64, denominator.to_u64())
+    let n = if denominator == 0 { d } else { std.num.min(numerator.to_u64(), d) }
+    let w = width.to_u64()
+    let rest = d - n
+    match kind {
+        .Fly | .FlyRotate => {
+            let (sin, cos) = motion_angle(if kind == .FlyRotate { 180_000 * rest / d } else { 0 })
+            FrameMotion { sin, cos, scale: (d + n).to_f64() / (2 * d).to_f64(), offset_x: (w * rest).to_f64() / d.to_f64() }
+        }
+        .Cube | .CubeZoom => {
+            let (sin, cos) = motion_angle(90_000 * n / d)
+            let away = if kind == .CubeZoom { (w * (2 * std.num.min(rest, n))).to_f64() / d.to_f64() } else { 0.0 }
+            FrameMotion { sin, cos, depth: w.to_f64() / 2.0 + away, camera: 2.0 * w.to_f64() }
+        }
+        .CrossZoom => FrameMotion {
+            scale: (d + 2 * n).to_f64() / d.to_f64(),
+            second_scale: (3 * d - 2 * n).to_f64() / d.to_f64(),
+        }
+    }
+}
+
+/// Inverse mapping of one output centre to a source centre.
+@inline
+pub fn motion_axis(i: u64, extent: u64, offset: f64, scale: f64) -> f64 {
+    let center = (extent.to_f64() - 1.0) / 2.0
+    (i.to_f64() - center - offset) / scale + center
+}
+
+priv struct CubePlane {
+    x: f64
+    z: f64
+    axis_x: f64
+    axis_z: f64
+    facing: f64
+}
+
+priv fn cube_plane(x: f64, z: f64, axis_x: f64, axis_z: f64, camera: f64) -> CubePlane {
+    // The outward normal is the face's horizontal axis turned clockwise.
+    CubePlane { x, z, axis_x, axis_z, facing: x * axis_z - (camera + z) * axis_x }
+}
+
+pub struct CubeView {
+    priv half: f64
+    priv camera: f64
+    priv front: CubePlane
+    priv side: CubePlane
+}
+
+pub fn CubeView.new(width: u64, sin: f64, cos: f64, depth: f64, camera: f64) -> CubeView {
+    let half = width.to_f64() / 2.0
+    CubeView { half, camera,
+        front: cube_plane(-half * sin, depth - half * cos, cos, -sin, camera),
+        side: cube_plane(half * cos, depth - half * sin, sin, cos, camera),
+    }
+}
+
+@inline
+priv fn cube_hit(face: CubePlane, camera: f64, x: f64) -> Option<(f64, f64)> {
+    let toward = x * face.axis_z - camera * face.axis_x
+    if !(face.facing < 0.0) || !(toward < 0.0) { return .None }
+    let along = face.facing / toward
+    .Some(((along * x - face.x) * face.axis_x + (along * camera - camera - face.z) * face.axis_z, along))
+}
+
+@derive(Copy, Show)
+pub struct CubeColumn {
+    pub incoming: bool
+    pub u: f64
+    pub depth: f64
+    /// Repeat the edge adjoining the other visible face.
+    pub joined: bool
+}
+
+/// The face, horizontal hit and depth do not depend on the row. Multiply
+/// screen Y by depth to obtain the ordinate relative to the face centre.
+pub fn CubeView.column(c: CubeView, column: u64) -> Option<CubeColumn> {
+    let center = c.half - 0.5
+    let x = column.to_f64() - center
+    let a = cube_hit(c.front, c.camera, x)
+    let b = cube_hit(c.side, c.camera, x)
+    if a is .Some(hit) && (b.is_none() || hit.0 < c.half) {
+        return .Some(CubeColumn { incoming: false, u: hit.0 + center, depth: hit.1, joined: b.is_some() })
+    }
+    let .Some(side) = b else { return .None }
+    .Some(CubeColumn { incoming: true, u: side.0 + center, depth: side.1, joined: a.is_some() })
+}

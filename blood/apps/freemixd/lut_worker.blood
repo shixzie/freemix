@@ -225,9 +225,5 @@ priv fn end_lut_import(active: bool, now_ms: u64) -> Option<freemix.protocol.Com
     if done.command.deadline_exceeded(now_ms) {
         return .Some(import_refusal(id, revision, .DeadlineExceeded, "import deadline exceeded", true))
     }
-    .Some(DaemonMaintenance.commit_lut(move done) catch {
-        freemix.ingress.AuthorityError.OutcomeUnknown { .. } => freemix.control.import_outcome_unknown(id, DaemonMaintenance.revision()),
-        _ => import_refusal(id, DaemonMaintenance.revision(), .Unavailable,
-            "the import could not be confirmed; retry with the same key", true),
-    })
+    DaemonMaintenance.commit_lut(move done)
 }

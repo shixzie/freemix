@@ -43,6 +43,26 @@ test "alerts: statistics cross the wire whole and a value never hides a missing 
     assert (try StatisticsMessage { body: .Support(part), ..message }.validate()).is_err()
 }
 
+test "statistics: hardware encoder counts cross the wire exactly and a false unit or label is refused" {
+    let rows: Vec<StatisticsRow> = [
+        StatisticsRow { metric: "encoder.hardware_open", unit: "count", value: .Some(3) },
+        StatisticsRow { metric: "encoder.hardware_active", unit: "count", value: .Some(1) },
+        StatisticsRow { metric: "encoder.hardware_draining", unit: "count", value: .Some(2) },
+        StatisticsRow { metric: "encoder.hardware_limit", unit: "count", missing: .Some("no_reader") },
+    ]
+    let server = ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
+    let page = StatisticsPage { at_ms: 1, cost_us: 2, rows, extra: ExtraEncodeRow { answer: "unknown", reason: "hardware_encoder" } }
+    let message = StatisticsMessage { server, request_id: "a", body: .Page(page) }
+    let line = encode_server_line(.Statistics(message.clone()))?
+    assert line.contains(r#"{"metric":"encoder.hardware_open","unit":"count","value":3,"missing":null}"#)
+    assert line.contains(r#"{"metric":"encoder.hardware_active","unit":"count","value":1,"missing":null}"#)
+    assert line.contains(r#"{"metric":"encoder.hardware_draining","unit":"count","value":2,"missing":null}"#)
+    assert line.contains(r#"{"metric":"encoder.hardware_limit","unit":"count","value":null,"missing":"no_reader"}"#)
+    assert decode_server_line(line)? == .Statistics(message)
+    assert (try decode_server_line(line.replace(r#""unit":"count""#, r#""unit":"bytes""#))).is_err()
+    assert (try decode_server_line(line.replace(r#""metric":"encoder.hardware_open""#, r#""subject":"card","metric":"encoder.hardware_open""#))).is_err()
+}
+
 test "statistics: whether pictures are in time crosses the wire word for word, and a bad part is refused" {
     let server = ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
     let page = StatisticsPage { at_ms: 1, cost_us: 2, extra: ExtraEncodeRow { answer: "unknown", reason: "no_encoder" } }

@@ -11,6 +11,7 @@ priv struct ChainChild {
     gone: bool = false
     /// Takes requests without answering.
     silent: bool = false
+    delay: Vec<f32> = []
 }
 
 priv service ChainStage {
@@ -19,6 +20,25 @@ priv service ChainStage {
     fn program(id: u64) -> freemix.process.ProcSpec
     fn end(id: u64)
     fn hush(id: u64, on: bool)
+    fn delay(id: u64, frames: u64)
+}
+
+// A processor with sample lookahead. Delay the actual stereo result by
+// exactly the amount reported at setup, across as many blocks as it takes.
+priv fn chain_delay(mut child: ChainChild, mut reply: freemix.plugins.HostReply) {
+    if child.delay.is_empty() { return }
+    match freemix.plugins.decode_child_signal(reply.payload) {
+        .Reply { request_tag, ok: true, .. } if request_tag == freemix.plugins.HOST_MSG_AUDIO_SETUP.to_u32() => {
+            let text = freemix.plugins.audio_latency_text((child.delay.len() / 2).to_u32())
+            reply.payload = freemix.plugins.encode_child_reply(freemix.plugins.HOST_MSG_AUDIO_SETUP, true, text)
+        },
+        .RackSamples { samples } => {
+            for value in samples { child.delay.push(value) }
+            reply.payload = freemix.plugins.encode_child_rack(child.delay[0..samples.len()].to_vec())
+            child.delay.drop_front(samples.len())
+        },
+        _ => {},
+    }
 }
 
 priv fn chain_child() -> freemix.plugins.ChildHostState
@@ -36,6 +56,7 @@ priv layer ChainPipes: freemix.process.Processes, ChainStage {
     fn program(id: u64) -> freemix.process.ProcSpec { kids.with { k => k[id - 1].spec.clone() } }
     fn end(id: u64) { kids.with { mut k => k[id - 1].ended = true } }
     fn hush(id: u64, on: bool) { kids.with { mut k => k[id - 1].silent = on } }
+    fn delay(id: u64, frames: u64) { kids.with { mut k => k[id - 1].delay = Vec.filled(2 * frames, 0.0f32) } }
     fn start(spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } {
         let state = chain_child() catch { _ => fail freemix.process.ProcError.Unsupported }
         kids.with { mut k =>
@@ -50,7 +71,9 @@ priv layer ChainPipes: freemix.process.Processes, ChainStage {
         kids.with { mut k =>
             if !k[id - 1].silent {
                 for reply in freemix.plugins.handle_host_message(mut k[id - 1].state, part.view_of()) {
-                    let frame = freemix.plugins.encode_host_reply(reply, freemix.plugins.audio_ipc_limits()) catch { _ => [] }
+                    let answer = reply.clone()
+                    chain_delay(mut k[id - 1], mut answer)
+                    let frame = freemix.plugins.encode_host_reply(answer, freemix.plugins.audio_ipc_limits()) catch { _ => [] }
                     k[id - 1].out.push_bytes(frame.view_of())
                 }
             }
@@ -121,11 +144,11 @@ priv fn chain_project() -> freemix.model.Project fails { BootError } {
     move p
 }
 
-priv fn chain_files(p: freemix.model.Project, plugin: str, program: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn chain_files(p: freemix.model.Project, plugin: str, program: str, latency: u64 = 0) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/tools")?
     std.sys.Fs.make_dir_all("/show.freemix")?
     for path in ["/tools/helper", "/tools/page", "/show.freemix/helper"] { std.sys.Fs.write_atomic(path, b"fixture")? }
-    let text = "{\"version\":1,\"plugins\":[{\"input\":${p.inputs[0].id.value},\"plugin\":\"${plugin}\",\"program\":\"${program}\"}]}"
+    let text = "{\"version\":1,\"plugins\":[{\"input\":${p.inputs[0].id.value},\"plugin\":\"${plugin}\",\"program\":\"${program}\",\"latency_frames\":${latency}}]}"
     std.sys.Fs.write_atomic("/tools/plugins", std.bytes.of_str(text))?
 }
 
@@ -182,6 +205,36 @@ priv fn chain_slot(desk: PluginDesk, i: u64) -> PluginSlotStatus {
     report.slots[i].clone()
 }
 
+test "plugin live: neither setup nor audio replies can overtake the latency boundary" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/example", b"fixture")?
+        let program = HelperProgram { path: "/example", stamp: std.sys.Fs.lstat("/example")? }
+        let setup = freemix.plugins.AudioPluginSetup { plugin: "test.stereo.delay", latency_limit: 37 }
+        let worker = new_plugin_worker(program, setup)?
+        let replies: Vec<PluginReply> = []
+        worker.next_id = 10
+        let ready = freemix.plugins.IpcMessage { id: 9, payload: freemix.plugins.encode_child_ready() }
+        let wrong = freemix.plugins.IpcMessage { id: 8, ..ready.clone() }
+        assert (try take_plugin_message(mut worker, wrong, mut replies)) is .Err(.Protocol)
+        assert !worker.greeted
+        take_plugin_message(mut worker, ready, mut replies)?
+        worker.trying = .Some((12, 0, setup.clone()))
+        worker.jobs.push(PluginJob { id: 11, revision: 1, position: 100, frames: 1, sent_ms: 0 })
+        worker.jobs.push(PluginJob { id: 13, revision: 2, position: 200, frames: 1, sent_ms: 0 })
+        let edit = freemix.plugins.IpcMessage { id: 12, payload: freemix.plugins.encode_child_reply(freemix.plugins.HOST_MSG_AUDIO_SETUP, true, "latency 37") }
+        let block = freemix.plugins.IpcMessage { id: 11, payload: freemix.plugins.encode_child_rack([0.5f32, 0.25]) }
+        assert (try take_plugin_message(mut worker, edit, mut replies)) is .Err(.Protocol)
+        assert worker.latency == 0 && worker.trying.is_some()
+        take_plugin_message(mut worker, block, mut replies)?
+        block.id = 13
+        assert (try take_plugin_message(mut worker, block, mut replies)) is .Err(.Protocol)
+        assert worker.jobs.len() == 1 && replies.len() == 1
+        take_plugin_message(mut worker, edit, mut replies)?
+        take_plugin_message(mut worker, block, mut replies)?
+        assert replies.len() == 2 && replies[0].position == 100 && replies[1].position == 163
+    }
+}
+
 test "plugin live: the option and the file are exact, private and never repeated" {
     let (rest, launch) = take_plugin_options(opt_strings(["serve", "--audio-plugins", "/tools/plugins", "--port", "1"]))?
     assert rest == opt_strings(["serve", "--port", "1"]) && launch == chain_launch("/tools/plugins")
@@ -210,6 +263,41 @@ test "plugin live: the option and the file are exact, private and never repeated
         let color = p.clone()
         color.inputs[0].kind = .Color
         assert (try prepare_plugins(chain_launch("/tools/plugins"), show, color, .Some(config.clone()))).is_err()
+    } }
+}
+
+priv fn chain_marker(sample: u64) -> f32 {
+    if sample < 19_200 { return 0.0 }
+    ((sample * 17 + sample / 37 * 31) % 251).to_f32() / 256.0 - 0.5
+}
+
+test "plugin live: 3237 frames of measured latency align both channels to the sample with an unaffected strip" {
+    provide { std.sys.MemFs, ChainPipes } { provide { ChainDisk } {
+        let p = chain_project()?
+        let show = freemix.engine.from_project(p)?
+        chain_files(p, CHAIN_TRIM, "/tools/helper", 4096)?
+        let desk = prepare_plugins(chain_launch("/tools/plugins"), show, p, .Some(chain_config(p)))?
+        plugin_poll(mut desk, 0)
+        ChainStage.delay(1, 3237)
+        for _ in 0..4 { plugin_poll(mut desk, 1) }
+        assert desk.strips[0].workers[0].latency == 3237 && desk.delay == 1600 + 4096 + freemix.plugins.PLUGIN_FADE_FRAMES
+        for tick in 0..22u64 {
+            let blocks = chain_sound(p, 0.0)
+            for block in mut blocks {
+                for i in 0..block.samples.len() { block.samples[i] = chain_marker(tick * 3200 + i) }
+            }
+            plugin_tick(mut desk, show, mut blocks, 1600, 2 + tick * 33)
+            for _ in 0..4 { plugin_poll(mut desk, 2 + tick * 33) }
+            assert blocks.len() == 2
+            for block in blocks {
+                let gain: f32 = if block.input == p.inputs[0].id { -0.1 } else { 1.0 }
+                for i in 0..block.samples.len() {
+                    let expected = chain_marker((tick * 3200 + i).saturating_sub(2 * desk.delay))
+                    assert chain_near(block.samples[i], gain * expected)
+                }
+            }
+        }
+        assert close_plugins(mut desk)
     } }
 }
 

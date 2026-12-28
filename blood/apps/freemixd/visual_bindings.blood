@@ -1,0 +1,117 @@
+namespace freemixd_main
+
+@derive(Copy, Eq)
+priv struct VisualInput {
+    id: freemix.types.InputId
+    owner: u64
+}
+
+priv fn VisualInput.current(p: VisualInput, show: freemix.engine.ShowState) -> bool {
+    let .Some(i) = show.input_index(p.id) else { return false }
+    show.inputs[i].generation == p.owner && !show.inputs[i].lifecycle.closed
+}
+
+priv struct VisualCue {
+    values: Vec<freemix.types.VisualValue>
+    audio: Option<freemix.types.AnalysisSettings>
+}
+
+priv struct VisualBinding {
+    key: str
+    inputs: u64
+    source: VisualInput
+    other: Option<VisualInput> = .None
+    strip: Option<VisualInput> = .None
+    tap: Option<freemix.types.AnalysisTap> = .None
+    link: freemix.live_video.VisualLink
+    cue: Option<VisualCue> = .None
+    rearm: bool = false
+    published: bool = false
+    running: bool = false
+    state: freemix.live_effects.State = .Starting
+    frames: u64 = 0
+    plain: u64 = 0
+    stale: u64 = 0
+    sent: u64 = 0
+    elapsed: u64 = 0
+    reloads: u64 = 0
+    refused: u64 = 0
+    notice: Option<str> = .None
+}
+
+priv struct VisualRack {
+    last_begin: Option<u64> = .None
+    last_finish: Option<u64> = .None
+    revision: Option<u64> = .None
+    slots: Vec<VisualBinding> = []
+    active: Vec<freemix.model.SceneLayerRef> = []
+    missing: Vec<str> = []
+    more: u64 = 0
+}
+
+priv fn VisualBinding.matches(b: VisualBinding, show: freemix.engine.ShowState, layer: freemix.model.Layer,
+    fx: freemix.types.VisualEffect, audio: Option<freemix.types.AnalysisSettings>) -> bool {
+    if b.key != fx.key || !b.source.current(show) { return false }
+    if b.link.point == .Input && !generator_target(show, b.source.id) { return false }
+    if !(layer.source is .Input { id } && id == b.source.id) { return false }
+    if b.other is .Some(other) && !other.current(show) { return false }
+    if audio is .Some(a) {
+        if b.tap != .Some(a.tap) { return false }
+        if b.strip is .Some(strip) && !strip.current(show) { return false }
+    }
+    true
+}
+
+priv fn VisualRack.bind(mut rack: VisualRack, show: freemix.engine.ShowState, scene: freemix.types.SceneId,
+    layer: freemix.model.Layer, fx: freemix.types.VisualEffect, audio: Option<freemix.types.AnalysisSettings>) {
+    for b in mut rack.slots {
+        if b.link.target.scene != scene || b.link.target.layer != layer.id { continue }
+        if !fx.on {
+            // An unrelated edit must never restart a disabled worker.
+            if b.matches(show, layer, fx, .None) { b.rearm = true }
+            return
+        }
+        if !b.matches(show, layer, fx, audio) { break }
+        b.cue = .Some(VisualCue { values: fx.values.clone(), audio })
+        return
+    }
+    if !fx.on { return }
+    // Names are short selection keys, never paths. Bound the diagnostic
+    // even if a show arrives from a station with a large effects library.
+    if rack.missing.len() < 8 { rack.missing.push(fx.key.clone()) }
+    else { rack.more += 1 }
+}
+
+/// Bind against the recovered input generations. A removed and recreated
+/// input is a different source even when a project edit reuses its number.
+priv fn reconcile_visuals(mut rack: VisualRack, show: freemix.engine.ShowState, revision: u64) {
+    if rack.revision == .Some(revision) { return }
+    rack.revision = .Some(revision)
+    rack.active.clear()
+    rack.missing.clear()
+    rack.more = 0
+    let before: [Option<VisualSource>; 4] = [.None; 4]
+    for n in 0..rack.slots.len() {
+        before[n] = visual_source(rack.slots[n].cue)
+        rack.slots[n].cue = .None
+    }
+    for scene in show.scenes {
+        for layer in scene.layers {
+            let .Some(p) = layer.modulation else { continue }
+            if p.visual is .Some(fx) && layer.enabled {
+                rack.bind(show, scene.id, layer, fx, if fx.sound { p.signal() } else { .None })
+            }
+        }
+    }
+    for i in 0..rack.slots.len() {
+        if before[i] != visual_source(rack.slots[i].cue) { rack.slots[i].link.generation = revision }
+        if rack.slots[i].cue.is_some() { rack.active.push(rack.slots[i].link.target) }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct VisualSource { audio: Option<freemix.types.AnalysisSettings> }
+
+priv fn visual_source(cue: Option<VisualCue>) -> Option<VisualSource> {
+    if cue is .Some(c) { .Some(VisualSource { audio: c.audio }) } else { .None }
+}

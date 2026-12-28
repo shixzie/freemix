@@ -12,7 +12,7 @@ test "workspace: VJ taps average four intervals and applying a beat cannot chang
     assert workspace_action(mut desk, .UseBeat) && desk.speed == 500
     desk.follow = .None
     assert workspace_action(mut desk, .UseBeat) && desk.speed == 400
-    assert desk.pending.is_none() && next_command(mut desk, .Mix) == .Some(.Mix(0, 400))
+    assert desk.pending.is_none() && next_command(mut desk, .Mix) == .Some(.Mix(Favorite { style: 0, ms: 400 }, 73))
     desk.now = 4101 * MS
     assert workspace_action(mut desk, .TapTempo) && desk.work.tempo.beat_ms == 0
     assert workspace_action(mut desk, .UseBeat) && desk.speed == 400
@@ -58,7 +58,7 @@ test "workspace: drafts and presets stay local and leave queued takes intact" {
     desk.follow = .None
     assert workspace_action(mut desk, .TransitionStyle(3)) && desk.style == 3
     assert workspace_action(mut desk, .Workspace(.Color)) && desk.look.scope == 1
-    assert workspace_action(mut desk, .TransitionStyle(6)) && desk.style == 3
+    assert workspace_action(mut desk, .TransitionStyle(STYLES.len())) && desk.style == 3
     assert workspace_action(mut desk, .Workspace(.Switcher)) && desk.look == Look {}
 }
 

@@ -1,0 +1,91 @@
+namespace freemix.record
+
+priv fn camera_at(n: u64, drop: bool = true) -> CaptureMark fails { freemix.types.Error } {
+    let rate = freemix.types.FPS_2997
+    CaptureMark { rate, label: freemix.types.Timecode.from_frames(n, rate, drop)? }
+}
+
+test "camera timecode: only observed consecutive labels form a run and the shared clock and EDL stay separate" {
+    let log = edl_log(25, 1)?
+    let path = "/rec/wide.mp4"
+    let wide = log.open(sm_iso(1, "Wide", path), 0)
+    let day = timecode_day(30_000, 1001)
+    for n in 0..12 {
+        log.watch(n, sm_input(1, "Wide"), .None)
+        if n == 6 { continue }
+        let mark: Option<CaptureMark> = if n < 3 { .Some(camera_at(day - 1 + n)?) }
+            else if n == 3 { .None }
+            else if n < 9 { .Some(camera_at(1795 + n)?) }
+            else { .Some(camera_at(1791 + n, false)?) }
+        log.note(wide, n, n == 8, false, mark)
+    }
+    // No frames have been confirmed on disk yet.
+    assert !encode_session(log.manifest("/rec", false)).contains("source_timecodes")
+    log.found(wide, [sm_piece(path, 11)], true, true)
+    let m = log.manifest("/rec", true)
+    assert decode_session(encode_session(m))? == m
+    assert m.files[0].start_timecode == "10:00:00:00"
+    let runs = m.files[0].source_timecodes
+    assert runs.len() == 4
+    assert std.json.encode(runs[0]) == "{\"start\":0,\"end\":3,\"timecode\":{\"label\":\"23:59:59;29\",\"fps_num\":30000,\"fps_den\":1001}}"
+    assert runs[0].mark_at(1) == .Some(camera_at(0)?) && runs[0].mark_at(3).is_none()
+    assert runs[1].start == 4 && runs[1].end == 6 && runs[1].timecode.label == "00:00:59;29"
+    assert runs[1].mark_at(5) == .Some(camera_at(1800)?) && camera_at(1800)?.label.format() == "00:01:00;02"
+    assert runs[2].start == 7 && runs[2].end == 8
+    assert runs[3].start == 9 && runs[3].end == 12 && runs[3].timecode.label == "00:01:00:00"
+    let plain = m.clone()
+    plain.files[0].source_timecodes = []
+    assert !encode_session(plain).contains("source_timecodes")
+    assert program_edl(plain, "Cut")? == program_edl(m, "Cut")?
+}
+
+test "camera timecode: disk splits and repairs clip measured runs to real frames and holes" {
+    let log = edl_log(30, 1)?
+    let path = "/rec/cam.mp4"
+    let wide = log.open(sm_iso(1, "Wide", path), 2)
+    for n in 0..10 { log.note(wide, n + 2, false, false, .Some(camera_at(1798 + n)?)) }
+    log.found(wide, [sm_piece(path, 2), sm_piece("/backup/cam.mp4", 6)], false, false, [(4, 2)])
+    let m = log.manifest("/rec", false)
+    check_session(m)?
+    assert m.files[0].source_timecodes.len() == 1 && m.files[0].source_timecodes[0].end == 4
+    let saved = m.files[1].source_timecodes
+    assert saved.len() == 2
+    assert saved[0].start == 4 && saved[0].end == 6 && saved[0].timecode.label == "00:01:00;02"
+    assert saved[1].start == 8 && saved[1].end == 10 && saved[1].timecode.label == "00:01:00;06"
+    // The interrupted take is shorter, with a newly discovered hole.
+    let found = SessionTakeFound { take: 1, pieces: [sm_piece(path, 7)], holes: [(1, 2), (4, 2)] }
+    let done = repair_session(m, [found], "/rec")
+    check_session(done)?
+    let clips = done.files[0].source_timecodes
+    assert clips.len() == 3 && clips[0].start == 2 && clips[0].end == 3
+    assert clips[1].start == 5 && clips[1].end == 6 && clips[1].timecode.label == "00:01:00;03"
+    assert clips[2].start == 8 && clips[2].end == 9
+    let changed = done.clone()
+    changed.files[0].source_timecodes[0].end = 4
+    assert (try decode_session(encode_session(changed))) is .Err(.Invalid { .. })
+}
+
+test "camera timecode: jumps stay visible and contradictory metadata is refused" {
+    let log = edl_log(30, 1)?
+    let path = "/rec/cam.mp4"
+    let wide = log.open(sm_iso(1, "Wide", path), 0)
+    for n in 0..3 { log.note(wide, n, false, false, .Some(camera_at(19 + n * 2)?)) }
+    log.found(wide, [sm_piece(path, 3)], true, true)
+    let m = log.manifest("/rec", true)
+    check_session(m)?
+    assert m.files[0].source_timecodes.len() == 3
+    for label in ["00:01:00;00", "00:00:00;30", "24:00:00;00", "00:00:00.00"] {
+        let bad = m.clone()
+        bad.files[0].source_timecodes[0].timecode.label = label.clone()
+        assert (try decode_session(encode_session(bad))) is .Err(.Invalid { .. })
+    }
+    let bad = m.clone()
+    bad.files[0].source_timecodes[0].timecode.fps_den = 0
+    assert (try check_session(bad)) is .Err(.Invalid { .. })
+    bad = m.clone()
+    bad.files[0].source_timecodes[1].start = 0
+    assert (try check_session(bad)) is .Err(.Invalid { .. })
+    bad = m.clone()
+    bad.files[0].role = .Program { recorder: 1 }
+    assert (try check_session(bad)) is .Err(.Invalid { .. })
+}

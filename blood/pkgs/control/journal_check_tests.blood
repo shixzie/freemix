@@ -1,0 +1,85 @@
+namespace freemix.control
+
+// The writer stays alive but its answer was lost. Hand the next read to
+// the same writer, advancing the show's clock before letting it run.
+test "journal flight: a failed append waits off the show thread for proof of what is on disk" {
+    for written in [false, true] {
+        provide { SlowDisk } {
+            let config = jf_config()
+            let core = ControlCore.demo(config)
+            let _ = save_control_project(mut core)?
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            assert jf_send(mut core, "cut", .Cut) is .Err(.Pending)
+            if written {
+                jf_disk(mut disk, 1)
+                let _ = freemix.persistence.JournalLane.answer()
+            } else {
+                let _ = freemix.persistence.JournalLane.next()
+            }
+            freemix.persistence.JournalLane.done(freemix.persistence.JournalDone { kind: .Append,
+                result: .Err(.Io { path: JF_ROOT, detail: "append interrupted" }) })
+            core.land_journal(0)
+            assert core.journal_busy() && core.in_flight("cut") && core.append_uncertain()
+            for frame in 1..=4 {
+                assert tick_control(mut core, frame, frame * 33).show.current_frame == frame
+                assert jf_send(mut core, "cut", .Cut) is .Err(.Pending)
+                assert jf_send(mut core, "later", .Cut) is .Err(.Pending)
+                assert core.revision() == 0 && core.batches.is_empty() && !core.receipt_exists("cut")
+            }
+            jf_disk(mut disk, 1)
+            core.land_journal(0)
+            assert !core.journal_busy() && !core.in_flight("cut") && core.append_uncertain() == written
+            assert jf_after_crash(config)?.revision() == if written { 1u64 } else { 0u64 }
+            if written {
+                assert jf_send(mut core, "cut", .Cut) is .Err(.OutcomeUnknown { .. })
+                assert core.uncertain_keys == ["cut"].to_vec()
+                // An edit on a stale head must start a fresh check. A
+                // changed sequence blocks it just as a changed digest does.
+                assert jf_send(mut core, "later", .Cut) is .Err(.Pending)
+                jf_disk(mut disk, 1)
+                core.land_journal(0)
+                assert jf_send(mut core, "later", .Cut) is .Err(.Unavailable { .. })
+                assert core.uncertain_keys == ["cut"].to_vec() && core.revision() == 0
+            } else {
+                assert jf_send(mut core, "cut", .Cut) is .Err(.Unavailable { .. })
+                assert jf_send(mut core, "cut", .Cut) is .Err(.Pending)
+                jf_disk(mut disk, 1)
+                core.land_journal(0)
+                assert jf_send(mut core, "cut", .Cut) is .Ok(.Accepted { revision: 1, .. })
+            }
+            freemix.persistence.JournalLane.close()
+        }
+    }
+}
+
+test "journal flight: no edit passes a pending or failed directory flush" {
+    provide { SlowDisk } {
+        let config = jf_config()
+        let core = ControlCore.demo(config)
+        let _ = save_control_project(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        core.pending_manifest_sync = true
+        assert jf_send(mut core, "edit", .Cut) is .Err(.Pending)
+        assert core.journal_busy() && !core.in_flight("edit")
+        assert tick_control(mut core, 1, 33).show.current_frame == 1
+        let job = freemix.persistence.JournalLane.next()
+        assert job is .Some(.Check { flush: true, candidate: .None, .. })
+        freemix.persistence.JournalLane.done(freemix.persistence.JournalDone { kind: .Check,
+            result: .Err(.Io { path: JF_ROOT, detail: "flush failed" }) })
+        core.land_journal(0)
+        assert jf_send(mut core, "edit", .Cut) is .Err(.Unavailable { .. })
+        assert core.pending_manifest_sync && !core.journal_busy() && core.revision() == 0
+        assert jf_send(mut core, "edit", .Cut) is .Err(.Pending)
+        jf_disk(mut disk, 1)
+        core.land_journal(0)
+        assert !core.pending_manifest_sync && !core.journal_busy() && jf_after_crash(config)?.revision() == 0
+        assert jf_send(mut core, "edit", .Cut) is .Err(.Pending) && core.in_flight("edit")
+        jf_disk(mut disk, 1)
+        core.land_journal(0)
+        assert jf_send(mut core, "edit", .Cut) is .Ok(.Accepted { revision: 1, .. })
+        assert jf_after_crash(config)?.revision() == 1
+        freemix.persistence.JournalLane.close()
+    }
+}

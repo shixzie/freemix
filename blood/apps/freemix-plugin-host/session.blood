@@ -9,15 +9,15 @@ namespace freemix_plugin_host_main
 pub fn plugin_host_version() -> str {
     freemix.install.version_answer("freemix-plugin-host", [("plugin-ipc", "${freemix.plugins.IPC_PROTOCOL_VERSION}")])
 }
-pub const HOST_API_MAJOR: u16 = 1
-pub const HOST_API_MINOR: u16 = 2
+pub const HOST_API_MAJOR: u16 = freemix.plugins.AUDIO_API_MAJOR
+pub const HOST_API_MINOR: u16 = freemix.plugins.AUDIO_API_MINOR
 
 pub const EXIT_OK: u8 = 0
 pub const EXIT_USAGE: u8 = 2
 pub const EXIT_PROTOCOL: u8 = 3
 pub const EXIT_IO: u8 = 4
 
-pub const HELP_TEXT: str = "Restricted child process for FreeMix plugins (framed IPC host)\n\nUsage: freemix-plugin-host --mode <native|wasm> [OPTIONS]\n       freemix-plugin-host --demo\n       freemix-plugin-host --once <command-line>\n\nOptions:\n  -h, --help                     Print help\n  -V, --version                  Print version\n      --mode <native|wasm>       Select the plugin execution mode\n      --allow-fs-read <PATH>     Allow filesystem reads at PATH (repeatable)\n      --allow-fs-write <PATH>    Allow filesystem writes at PATH (repeatable)\n      --allow-network <ENDPOINT> Allow connecting to ENDPOINT (repeatable)\n      --allow-clock <KIND>       Allow monotonic or wall clock access (repeatable)\n      --allow-command <NAME>     Allow submitting command NAME (repeatable)\n      --max-memory-bytes <N>     Memory limit (default: 268435456)\n      --max-fuel <N>             Wasm fuel limit (default: 10000000)\n      --deadline-ms <N>          Operation deadline (default: 1000)\n      --demo                     Run a deterministic framed session and print replies\n      --once <COMMAND>           Run one plugin command line after handshake and print replies\n\nProtocol on stdin/stdout: length-prefixed FMPI frames (host requests in, child signals out).\nThe loop stops cleanly on a shutdown request or end of input."
+pub const HELP_TEXT: str = "Restricted child process for FreeMix plugins (framed IPC host)\n\nUsage: freemix-plugin-host --mode <native|wasm> [OPTIONS]\n       freemix-plugin-host --scan <FOLDER>\n       freemix-plugin-host --demo\n       freemix-plugin-host --once <command-line>\n\nOptions:\n  -h, --help                     Print help\n  -V, --version                  Print version\n      --mode <native|wasm>       Select the plugin execution mode\n      --allow-fs-read <PATH>     Allow filesystem reads at PATH (repeatable)\n      --allow-fs-write <PATH>    Allow filesystem writes at PATH (repeatable)\n      --allow-network <ENDPOINT> Allow connecting to ENDPOINT (repeatable)\n      --allow-clock <KIND>       Allow monotonic or wall clock access (repeatable)\n      --allow-command <NAME>     Allow submitting command NAME (repeatable)\n      --max-memory-bytes <N>     Memory limit (default: 268435456)\n      --max-fuel <N>             Wasm fuel limit (default: 10000000)\n      --deadline-ms <N>          Operation deadline (default: 1000)\n      --scan <FOLDER>            List compatible plugin.ini files as JSON, without launching or approving plugins\n                                 A skipped bundle gives exit 3. Unreadable folders give exit 4.\n      --demo                     Run a deterministic framed session and print replies\n      --once <COMMAND>           Run one plugin command line after handshake and print replies\n\nProtocol on stdin/stdout: length-prefixed FMPI frames (host requests in, child signals out).\nThe loop stops cleanly on a shutdown request or end of input."
 
 pub fn host_api_version() -> freemix.plugin_api.ApiVersion {
     freemix.plugin_api.ApiVersion.new(HOST_API_MAJOR, HOST_API_MINOR)

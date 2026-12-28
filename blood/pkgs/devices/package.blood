@@ -30,6 +30,9 @@ Package {
             "alloc", "init", "array", "arrayWithObject:", "count", "objectAtIndex:", "objectForKey:", "integerValue", "code",
             "getCString:maxLength:encoding:",
             "getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:",
+            "getpid", "respondsToSelector:", "getCurrentProcessShareableContentWithCompletionHandler:",
+            "sharedApplication", "windowWithWindowNumber:", "windowNumber", "defaultCenter",
+            "freemix_kit_on_window_close", "addObserver:selector:name:object:", "removeObserver:",
             "displays", "applications", "windows", "displayID", "frame", "bundleIdentifier", "applicationName", "processID",
             "windowID", "title", "windowLayer", "owningApplication", "isOnScreen",
             "initWithDesktopIndependentWindow:", "initWithDisplay:excludingWindows:",
@@ -45,6 +48,13 @@ Package {
             "freemix_producer_on_input", "freemix_producer_on_output",
             "authorizationStatusForMediaType:", "requestAccessForMediaType:completionHandler:",
             "mainBundle", "objectForInfoDictionaryKey:",
+            // Local alerts, after an explicit press in the bundled application.
+            "pthread_main_np", "freemix_kit_on_authorization", "bundlePath", "currentNotificationCenter",
+            "requestAuthorizationWithOptions:completionHandler:", "setTitle:", "setBody:",
+            "requestWithIdentifier:content:trigger:", "addNotificationRequest:withCompletionHandler:",
+            // Read one already connected extended controller. No discovery.
+            "controllers", "capture", "isSnapshot", "extendedGamepad", "leftThumbstick", "rightThumbstick",
+            "leftShoulder", "xAxis", "yAxis", "value", "isPressed",
             // PipeWire and the desktop portal (pipewire_sys.blood): descriptors, shared memory and eventfds.
             "recvmsg", "sendmsg", "mmap", "munmap", "memfd_create", "ftruncate", "fstat", "poll", "read", "write",
             "eventfd", "close", "memcpy", "syscall",

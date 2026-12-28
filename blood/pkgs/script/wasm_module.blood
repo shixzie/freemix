@@ -1,8 +1,8 @@
 namespace freemix.script
 
 // WebAssembly modules as scripts (RC-011). A module can reach the show only
-// through `freemix_v1`, which has one function for each word of the text
-// language and `log`. Its import section is therefore the list of what it may
+// through `freemix_v1`. An action also has a guarded form with the same
+// arguments and right. The import section is the list of what a script may
 // do. The project keeps that list as the script's source, in the text
 // language, with the digest of the module on the first line:
 //
@@ -45,19 +45,29 @@ pub enum WasmArg {
 pub enum WasmCall {
     Script(Call)
     Log
+    Try(Verb)
 }
 
 pub fn WasmCall.all() -> Vec<WasmCall> {
     let out: Vec<WasmCall> = [WasmCall.Log]
     for call in Call.all() { out.push(WasmCall.Script(call)) }
+    for verb in Verb.all() { out.push(WasmCall.Try(verb)) }
     out
 }
+
+/// Use the very same call for the manifest, the catalogue and execution.
+pub fn WasmCall.request(call: WasmCall) -> Option<Call> {
+    match call { .Script(c) => .Some(c), .Try(verb) => .Some(.Act(verb)), .Log => .None }
+}
+
+priv fn WasmCall.answers(call: WasmCall) -> bool { call is .Script(.Read(_)) | .Try(_) }
 
 /// The name a module imports. `preview` and `pause` are verbs, so the reads
 /// and the wait have names of their own.
 pub fn WasmCall.name(call: WasmCall) -> str {
     match call {
         .Log => "log",
+        .Try(verb) => "try_${verb.word()}",
         .Script(.Act(verb)) => verb.word(),
         .Script(.Read(.Program)) => "program_input",
         .Script(.Read(.Preview)) => "preview_input",
@@ -71,7 +81,7 @@ pub fn WasmCall.args(call: WasmCall) -> Vec<WasmArg> {
         .Log => [.Text],
         .Script(.Read(_)) => [],
         .Script(.Pause) => [.Number],
-        .Script(.Act(verb)) => match verb {
+        .Script(.Act(verb)) | .Try(verb) => match verb {
             .PlaylistStart | .PlaylistStop => [],
             .Cut => [.MaybeInput],
             .Transition => [.Effect, .Number, .MaybeInput],
@@ -91,14 +101,16 @@ pub fn WasmCall.args(call: WasmCall) -> Vec<WasmArg> {
 /// Every function by its type, for whoever writes a module: what each
 /// argument is, then the right it needs and its name.
 pub fn wasm_script_reference() -> str {
-    let shapes: Vec<Vec<WasmArg>> = []
+    let shapes: Vec<(Vec<WasmArg>, bool)> = []
     let lines: Vec<str> = []
     for call in WasmCall.all() {
-        let word = if call is .Script(wanted) { "${call.name()}[${wanted.capability().word()}]" } else { call.name() }
-        // A read answers with a number, so it never shares a line with a function that only acts.
+        let word = if call.request() is .Some(wanted) { "${call.name()}[${wanted.capability().word()}]" } else { call.name() }
+        // Guarded and ordinary actions share a parameter list. The prefix
+        // identifies the extra result on every guarded action.
+        let read = call is .Script(.Read(_))
         let shape = call.args()
         let at = lines.len()
-        for i in 0..shapes.len() { if shapes[i] == shape && lines[i].contains("(result") == (call is .Script(.Read(_))) { at = i } }
+        for i in 0..shapes.len() { if shapes[i].0 == shape && shapes[i].1 == read { at = i } }
         if at < lines.len() {
             lines[at].push(" ${word}")
             continue
@@ -107,8 +119,8 @@ pub fn wasm_script_reference() -> str {
         for arg in shape {
             names.push(match arg { .Input => "INPUT", .MaybeInput => "INPUT?", .Number => "i64", .Text => "TEXT", .Effect => "EFFECT" })
         }
-        let answer = if call is .Script(.Read(_)) { " (result i32)" } else { "" }
-        shapes.push(shape)
+        let answer = if read { " (result i32)" } else { "" }
+        shapes.push((shape, read))
         lines.push("(${std.text.join(names, ", ")})${answer}: ${word}")
     }
     std.text.join(lines, "; ")
@@ -123,7 +135,7 @@ pub fn WasmCall.type_of(call: WasmCall) -> freemix.wasm.WasmFuncType {
             params.push(freemix.wasm.WASM_I32)
         }
     }
-    let results: Vec<u8> = if call is .Script(.Read(_)) { [freemix.wasm.WASM_I32] } else { [] }
+    let results: Vec<u8> = if call.answers() { [freemix.wasm.WASM_I32] } else { [] }
     freemix.wasm.WasmFuncType { params, results }
 }
 
@@ -253,7 +265,7 @@ priv fn wasm_manifest(sha256: str, bytes: u64, calls: Vec<WasmCall>) -> str {
     let needed: Vec<Capability> = []
     let lines = ""
     for call in Call.all() {
-        if !(calls.any { c => c == WasmCall.Script(call) }) { continue }
+        if !(calls.any { c => c.request() == .Some(call) }) { continue }
         needed.push(call.capability())
         lines.push(match call {
             .Read(.Program) => "let a = program\n",

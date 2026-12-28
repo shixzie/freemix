@@ -1,0 +1,76 @@
+namespace freemix_cli_main
+
+// Clock gestures and scheduled actions have different grants. A clocks
+// grant alone can never reach a take, a cue or a media restart.
+priv fn agent_tempo_specs(mut out: Vec<AgentSpec>) {
+    out.push(agent_spec("clocks.setTempo", "Save the show tempo, meter, phrase length and MIDI direction. Changes apply to this session immediately.", .Graphics, "edit", true, [
+        agent_param("milli_bpm", .Int { low: 20_000, high: 300_000 }, "Thousandths of a beat per minute. Use 120000 for 120 BPM."),
+        agent_param("beats", .Int { low: 1, high: 16 }, "Beats per bar. Default 4.", true),
+        agent_param("bars", .Int { low: 1, high: 64 }, "Bars per phrase. Default 4.", true),
+        agent_param("midi", .Choice(["off", "in", "out"]), "Follow or send beat clock on the daemon's granted MIDI port. Default off.", true),
+    ]))
+    out.push(agent_spec("clocks.clearTempo", "Remove the show's beat clock and cancel any pending launch.", .Graphics, "edit", true, []))
+    out.push(agent_spec("clocks.beat", "Tap tempo, adjust the live beat clock or withdraw a pending launch. Live adjustments are session-only.", .Operator, "clocks", true, [
+        agent_param("action", .Text { bytes: 48 }, "tap, halve, double, resync, start, stop, continue, nudge BPM, position SIXTEENTHS or cancel."),
+    ]))
+    let quantum = agent_param("quantum", .Choice(["beat", "bar", "phrase"]), "Next musical boundary. Read the estimate and result in clocks.list.")
+    agent_grid_specs(mut out, quantum)
+    out.push(agent_spec("clocks.armSwitch", "Arm a take of the current preview on a beat boundary. A changed binding cancels the launch.", .Operator, "switch", true, [
+        quantum.clone(), agent_param("duration_frames", .Int { low: 1, high: 3600 }, "Fade length. Leave out for a cut.", true),
+    ]))
+    out.push(agent_spec("clocks.armClip", "Arm a restart of an open media input on a beat boundary.", .Operator, "media", true, [
+        quantum.clone(), agent_param("input", .Id, "Media input from inputs.list."),
+    ]))
+    out.push(agent_spec("clocks.armCue", "Arm a cue GO containing immediate switcher and media steps, without follows or waits.", .Operator, "automation", true, [
+        quantum, agent_param("list", .Id, "Cue list from cues.list."), agent_param("cue", .Id, "Cue from cues.get."),
+    ]))
+}
+
+priv fn agent_set_tempo(args: std.json.Value) -> freemix.types.TempoSetup fails { AgentError } {
+    let t = freemix.types.TempoSetup { milli_bpm: agent_ranged(args, "milli_bpm", 20_000, 300_000)? }
+    if agent_has(args, "beats") { t.beats = agent_ranged(args, "beats", 1, 16)? }
+    if agent_has(args, "bars") { t.bars = agent_ranged(args, "bars", 1, 64)? }
+    if agent_has(args, "midi") {
+        match agent_text(args, "midi")? {
+            "in" => t.follow_midi = true,
+            "out" => t.send_midi = true,
+            "off" => {},
+            _ => fail agent_bad("midi"),
+        }
+    }
+    t
+}
+
+priv fn agent_beat_command(path: str, args: std.json.Value) -> freemix.protocol.ClockDeskCommand fails { AgentError } {
+    if path == "clocks.beat" {
+        let text = agent_text(args, "action")?
+        let words = std.text.split_whitespace("clock beat ${text}")
+        if (try freemix.routing.parse_production_clock(words)) is .Ok(.Beat { action }) && !(action is .Arm { .. }) {
+            return .Beat { action }
+        }
+        fail agent_bad("action")
+    }
+    let q = agent_text(args, "quantum")?
+    let quantum = freemix.routing.beat_quantum(q) catch { _ => fail agent_bad("quantum") }
+    let target: freemix.types.BeatTarget = match path {
+        "clocks.armSwitch" if agent_has(args, "duration_frames") => .Fade { duration_frames: agent_ranged(args, "duration_frames", 1, 3600)?.to_u32() },
+        "clocks.armSwitch" => .Cut,
+        "clocks.armClip" => .Clip { input: agent_id(args, "input")? },
+        "clocks.armGrid" => agent_grid_pad(args)?,
+        "clocks.armCue" => .Cue { list: agent_id(args, "list")?, cue: agent_id(args, "cue")? },
+        _ => fail agent_bad("action"),
+    }
+    .Beat { action: .Arm { quantum, target } }
+}
+
+@derive(std.Json)
+priv struct AgentBeatNotice { quantum: str, target: str, scheduled_frame: str, frame: str, state: str }
+
+@derive(std.Json)
+priv struct AgentBeatLaunches { armed: Option<AgentBeatNotice>, last: Option<AgentBeatNotice> }
+
+priv fn agent_beat_notice(row: Option<freemix.types.BeatNotice>) -> Option<AgentBeatNotice> {
+    let .Some(n) = row else { return .None }
+    .Some(AgentBeatNotice { quantum: "${n.quantum}", target: freemix.routing.beat_target_text(n.target),
+        scheduled_frame: "${n.scheduled_frame}", frame: "${n.frame}", state: "${n.state}" })
+}

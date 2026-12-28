@@ -149,13 +149,6 @@ priv fn room_place(mut cells: RoomCells, frame: freemix.types.RawVideo, left: u6
     }
 }
 
-/// The largest size with the canvas's shape inside a cell.
-priv fn room_fit(canvas: freemix.types.VideoDimensions, width: u64, height: u64) -> (u64, u64) {
-    if canvas.width == 0 || canvas.height == 0 { return (width, height) }
-    if canvas.width * height >= canvas.height * width { (width, std.num.max<u64>(canvas.height * width / canvas.width, 1)) }
-    else { (std.num.max<u64>(canvas.width * height / canvas.height, 1), height) }
-}
-
 /// Inputs to draw now. After a pause every kept cell is old, so none is kept.
 priv fn room_count(cells: RoomCells, inputs: u64, now_ms: u64) -> u64 {
     let .Some(at) = cells.drawn_ms else { return inputs }
@@ -185,7 +178,7 @@ priv fn room_draw(mut live: MediaState, show: freemix.engine.ShowState, project:
         for i in 0..width * height { live.room.pixels[i * 4 + 3] = 255 }
     }
     let canvas = project.settings.video.dims
-    let (bw, bh) = room_fit(canvas, width / 2, big)
+    let (bw, bh) = freemix.live_video.fit_picture(width / 2, big, canvas)
     room_swap(mut live.video, mut live.room_big)
     for (bus, left) in [(freemix.live_video.Bus.Preview, 0u64), (.Program, width / 2)] {
         if (try freemix.live_video.render(mut live.video, show, project, live.frames.view_of(), bus, bw, bh)) is .Ok(frame) {
@@ -193,7 +186,7 @@ priv fn room_draw(mut live: MediaState, show: freemix.engine.ShowState, project:
         } else { room_clear(mut live.room, left, 0, width / 2, big) }
     }
     room_swap(mut live.video, mut live.room_big)
-    let (sw, sh) = room_fit(canvas, width / 4, small)
+    let (sw, sh) = freemix.live_video.fit_picture(width / 4, small, canvas)
     let count = room_count(live.room, inputs.len(), now_ms)
     room_swap(mut live.video, mut live.room_small)
     for n in 0..count {

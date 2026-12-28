@@ -1,0 +1,187 @@
+namespace freemixd_main
+
+// Maximum sACN length plus one, so a truncated datagram can never be
+// mistaken for a complete frame. Never use a sender address as a reply.
+priv const LIGHTING_BUFFER: u64 = 639
+priv const LIGHTING_CONTROL_MS: u64 = 50
+
+priv fn lighting_close(mut ports: Vec<LightingPort>) needs { std.sys.Net } {
+    for port in mut ports {
+        if port.socket.take() is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+    }
+}
+
+priv fn lighting_open(mut ports: Vec<LightingPort>) -> bool needs { std.sys.Net, std.os.Libc } {
+    for port in mut ports {
+        port.socket = (try surface_socket(port.bind, false)).ok()
+        if port.socket.is_none() { return false }
+    }
+    true
+}
+
+priv fn lighting_datagram(mut port: LightingPort, from: std.sys.SocketAddr, bytes: [u8], now_ms: u64) -> bool {
+    if from != port.peer || bytes.len >= LIGHTING_BUFFER { return false }
+    let .Ok(packet) = try port.protocol.parse(bytes) else { return false }
+    if packet is .Sacn(p) {
+        if p.cid == port.cid || !p.cid.any({ b => b != 0 }) { return false }
+    }
+    for desk in mut port.desks {
+        if desk.receiver.universe == packet.universe() { return desk.receiver.offer(packet, now_ms) }
+    }
+    false
+}
+
+// Give every granted port a turn, even if one stays readable.
+priv fn lighting_read(mut port: LightingPort, now_ms: u64) needs { std.sys.Net } {
+    if port.desks.is_empty() { return }
+    let .Some(raw) = port.socket else { return }
+    let fd = std.os.from_raw(raw)
+    for _ in 0..4 {
+        let buffer = std.bytes.Bytes.with_capacity(LIGHTING_BUFFER)
+        let .Ok(from) = try std.sys.Net.recv_from(fd, mut buffer, LIGHTING_BUFFER) else { break }
+        let _ = lighting_datagram(mut port, from.addr, buffer.view_of(), now_ms)
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+priv fn lighting_order(target: LightingTarget, device: u64, previous: u16, value: u16, top: u16)
+    -> Option<freemix.automation.SurfaceOrder> {
+    let high = value > top / 2
+    let changed = high != (previous > top / 2)
+    let command: freemix.automation.SurfaceCommand = match target {
+        .Gain(fader) => .Gain { target: fader, gain_millidb: freemix.automation.surface_gain(value, top, -60_000, 0) },
+        .Mute(fader) if changed => .Mute { target: fader, muted: high },
+        .Shortcut(id) if changed && high => .Shortcut { shortcut: id },
+        _ => return .None,
+    }
+    .Some(freemix.automation.SurfaceOrder { device, command, operator: target is .Shortcut(_) })
+}
+
+priv fn lighting_controls(mut ports: Vec<LightingPort>, now_ms: u64) -> bool needs { std.sys.Stdio, LightingQueue } {
+    let black = false
+    let changes: Vec<freemix.automation.SurfaceOrder> = []
+    for port in mut ports {
+        for desk in mut port.desks {
+            let universe = desk.receiver.universe
+            for event in desk.receiver.poll(now_ms) {
+                match event {
+                    .Learned { index, coarse } =>
+                        std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} learned channel ${coarse}"),
+                    .Ambiguous { index } =>
+                        std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} ambiguous, disarmed"),
+                    .Change { index, previous, value, top } => {
+                        if lighting_order(desk.targets[index], universe, previous, value, top) is .Some(order) { changes.push(order) }
+                    },
+                }
+            }
+            for i in 0..desk.targets.len() {
+                if desk.targets[i] == .Blackout && !desk.receiver.released(i) { black = true }
+            }
+        }
+    }
+    // Bounded even when a peer changes every control continuously.
+    if !changes.is_empty() { LightingQueue.offer(move changes, now_ms) }
+    black
+}
+
+priv fn lighting_frame(move image: LightingImage) -> Option<freemix.video.FrameBuffer> {
+    let .Some(frame) = image.picture.take() else { return .None }
+    let d = frame.format.dims
+    if frame.format.pixel != .Rgba8 || !lighting_dimensions(d) { return .None }
+    (try freemix.video.FrameBuffer.from_packed(d.width.to_u32(), d.height.to_u32(), move frame.data)).ok()
+}
+
+priv fn lighting_samples(frame: freemix.video.FrameBuffer, patches: [LightingOutput])
+    -> Vec<Vec<u8>> fails { freemix.video.LightingError } {
+    let samples: Vec<Vec<u8>> = []
+    for patch in patches {
+        let levels = freemix.video.lighting_pixels(frame, patch.pixels)?
+        levels.truncate(patch.slots)
+        samples.push(move levels)
+    }
+    move samples
+}
+
+// Keep only DMX bytes between sends. A missing picture invalidates all
+// universes immediately. A stopped reactor also expires the last picture.
+priv fn lighting_sample(mut plan: LightingLaunch, move image: LightingImage) -> u64 {
+    let until = image.at_ms.saturating_add(std.num.max(500, plan.interval_ms * 2))
+    for port in mut plan.ports { port.levels.clear() }
+    let .Some(frame) = lighting_frame(move image) else { return 0 }
+    for i in 0..plan.ports.len() {
+        let .Ok(levels) = try lighting_samples(frame, plan.ports[i].sends) else { return 0 }
+        plan.ports[i].levels = move levels
+    }
+    until
+}
+
+priv fn lighting_bytes(port: LightingPort, index: u64, black: bool) -> Vec<u8> fails { freemix.network.DmxError } {
+    let out = port.sends[index]
+    let slots = if black || port.lost || port.levels.len() != port.sends.len() {
+        Vec.filled(out.slots, 0u8)
+    } else { port.levels[index].clone() }
+    let levels = freemix.network.DmxLevels { universe: out.universe, slots: move slots }
+    match port.protocol {
+        .ArtNet => freemix.network.ArtDmx { sequence: port.sequence, physical: 0, levels: move levels }.encode()?,
+        .Sacn => freemix.network.SacnData { sequence: port.sequence, cid: port.cid.clone(), source: "FreeMix",
+            priority: port.priority, levels: move levels }.encode()?,
+    }
+}
+
+priv fn lighting_send_port(mut port: LightingPort, black: bool) -> bool needs { std.sys.Net } {
+    if port.sends.is_empty() { return true }
+    let .Some(raw) = port.socket else { return false }
+    port.sequence = port.protocol.next_sequence(port.sequence)
+    let fd = std.os.from_raw(raw)
+    let ok = true
+    for i in 0..port.sends.len() {
+        let .Ok(bytes) = try lighting_bytes(port, i, black) else { ok = false; continue }
+        if (try std.sys.Net.send_to(fd, port.peer, bytes.view_of())) != .Ok(bytes.len()) { ok = false }
+    }
+    let _ = std.os.into_raw(move fd)
+    // Require a clean blackout on every granted universe after a send
+    // error. A worker never retries stale levels or opens another peer.
+    port.lost = !ok
+    ok
+}
+
+priv fn lighting_send(mut ports: Vec<LightingPort>, black: bool) -> bool needs { std.sys.Net } {
+    let ok = true
+    for port in mut ports {
+        if !lighting_send_port(mut port, black) { ok = false }
+    }
+    ok
+}
+
+priv fn lighting_worker(grant: LightingLaunch) -> bool
+    needs { LightingQueue, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let plan = grant.clone()
+    if !lighting_open(mut plan.ports) {
+        lighting_close(mut plan.ports)
+        std.sys.Stdio.eprintln("freemixd: could not bind the lighting interfaces")
+        return false
+    }
+    let next_input: u64 = 0
+    let next_send: u64 = 0
+    let valid_until: u64 = 0
+    let black = true
+    while !LightingQueue.closed() {
+        let now = std.sys.Clock.now() / 1_000_000
+        for port in mut plan.ports { lighting_read(mut port, now) }
+        if now >= next_input {
+            black = lighting_controls(mut plan.ports, now)
+            next_input = now.saturating_add(LIGHTING_CONTROL_MS)
+        }
+        if plan.route.is_some() && now >= next_send {
+            if LightingQueue.take() is .Some(image) { valid_until = lighting_sample(mut plan, move image) }
+            let at = std.sys.Clock.now() / 1_000_000
+            if LightingQueue.closed() { break }
+            let _ = lighting_send(mut plan.ports, black || at >= valid_until)
+            next_send = at.saturating_add(plan.interval_ms)
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let dark = lighting_send(mut plan.ports, true)
+    lighting_close(mut plan.ports)
+    dark
+}

@@ -165,3 +165,102 @@ test "deep: a separate matte keys by the 10-bit brightness of another input" {
         assert (dbt_luma(pair.fill, x, 2) - 500).abs() <= 1
     }
 }
+
+test "linear key: coverage skips colour and borrowed signals match full lines across vector and block boundaries" {
+    let signal = float_run(FloatOptions {}).signal
+    let key = freemix.compositor.KeySpec.Luma(freemix.compositor.LumaKey.new(15, 98, true).with_high(219))
+    let clips = freemix.compositor.MatteRefinement { clip_black: 7, clip_white: 234 }
+    for w in [1u64, 7, 8, 63, 64, 65, 139, 307] {
+        let p = freemix.compositor.FloatPicture.solid(w, 3, [0.2f32, 0.4, 0.7, 1.0])
+        for i in 0..w * 3 { p.data[i * 4 + 3] = ((i * 29) % 113).to_f32() / 100.0 - 0.05 }
+        let straight = p.data.clone()
+        for y in 0..3 { signal.encode_row(mut straight[y * 4 * w..(y + 1) * 4 * w]) }
+        for alpha in [true, false] {
+            let ref = Vec.filled(w * 2, 0.0f32)
+            freemix.compositor.float_matte_line(straight[w * 4..], key, alpha, clips, mut ref)
+            let got = Vec.filled(w * 2, 0.0f32)
+            assert band_samples(.Matte { from: p, key, alpha, clips, light: .Some(signal) }, w, 1, mut got)
+            assert got == ref
+        }
+    }
+}
+
+test "linear key: a shaped key reuses the straight signal exactly once before effects" {
+    provide { Bands.Inline } {
+        let layer = box(0, 0, W.to_u32(), H.to_u32())
+        layer.key = .Some(.Chroma(freemix.model.ChromaLayerKey { red: 28, green: 190, blue: 48, similarity: 38, smoothness: 72, spill: 213,
+            refinement: freemix.model.KeyRefinement { clip_black: 14, clip_white: 227, choke: -4 } }))
+        layer.effects = [dbt_effect("saturation", [-26])]
+        let (show, project, frames) = dbt_rig(layer)
+        let cache = Cache.new()
+        let c = begin(mut cache, show, project, W, H)?
+        let run = float_run(FloatOptions {})
+        let p = float_source(mut cache, mut run, c, show, project, frames, vid(21), 0)?
+        let ref = p.clone()
+        float_to_signal(run, mut ref)
+        let .Some(key) = layer.key else { assert false; return }
+        let (spec, clips) = layer_key(c, key, layer.id)?
+        let matte = freemix.compositor.float_key_matte(ref.data, spec, false)
+        freemix.compositor.apply_float_matte(mut ref.data, W, H, matte, .Some(spec), clips, .None)?
+        ref.data = freemix.compositor.apply_float_effect(ref.data, W, H, .Saturation { amount: -26 })?
+        float_to_light(run, mut ref)
+        let got = float_prepared(mut cache, mut run, c, show, project, frames, layer, move p, 0)?
+        assert got == ref
+    }
+}
+
+test "linear tiles: nearest crop and shrink select exactly the samples of a fully decoded camera" {
+    provide { Bands.Inline } {
+        let (show, project) = fl_rig(box(0, 0, 16, 9))
+        let cache = Cache.new()
+        let c = begin(mut cache, show, project, W, H)?
+        let run = float_run(FloatOptions {})
+        let planar = dp_camera()
+        for i in 0..W * H / 2 {
+            let at = W * H * 2 + i * 2
+            let code = (260 + i * 73 % 470) * 64
+            planar.frame.data[at] = (code & 255).to_u8()
+            planar.frame.data[at + 1] = (code >> 8).to_u8()
+        }
+        let deep = planar.clone()
+        deep.frame.format.pixel = .P210
+        for i in 0..W * H / 2 { dp_push(mut deep.frame.data, (394 + i * 37 % 271).to_u32()) }
+        let codes = Vec.zeroed_u8(W * H * 3 / 2)
+        for i in 0..codes.len() { codes[i] = ((49 + i * 37) % 251).to_u8() }
+        let nv = fl_frame(2, .Nv12, W, H, freemix.types.BT709_LIMITED, move codes)
+        for camera in [noise_frame(2, W, H, false), nv, planar, deep] {
+            let sources = [camera.clone()]
+            let full = float_source(mut cache, mut run, c, show, project, sources, vid(2), 1)?
+            for area in [freemix.compositor.CropRect.new(0, 0, W, H), freemix.compositor.CropRect.new(3, 5, 35, 19)] {
+                for (w, h) in [(1u64, 1u64), (16, 9), (35, 19), (47, 21)] {
+                    let spec = freemix.compositor.LayerSpec { scale_width: w, scale_height: h, crop: .Some(area) }
+                    let .Some(tile) = float_tile(mut cache, run, c, show, sources, vid(2), spec, 1)? else { assert false; return }
+                    assert tile == float_resize(full, area, w, h)
+                }
+            }
+        }
+    }
+}
+
+test "linear tiles: a mask, a hold, an input grade or another canvas takes the full route" {
+    provide { Bands.Inline } {
+        let (show, project) = fl_rig(box(0, 0, 16, 9))
+        let cache = Cache.new()
+        let c = begin(mut cache, show, project, W, H)?
+        let run = float_run(FloatOptions {})
+        let camera = dp_camera()
+        let spec = freemix.compositor.LayerSpec { scale_width: 16, scale_height: 9 }
+        let sources = [camera.clone()]
+        assert (try float_tile(mut cache, run, c, show, [camera.clone(), camera.clone()], vid(2), spec, 1)) is .Err(.DuplicateFrame(2))
+        assert float_tile(mut cache, run, c, show, [noise_frame(2, 8, 4, true)], vid(2), spec, 1)? is .None
+        spec.mask = .Some(freemix.compositor.RectMask { x: 0, y: 0, width: 8, height: 4 })
+        assert float_tile(mut cache, run, c, show, sources, vid(2), spec, 1)? is .None
+        spec.mask = .None
+        show.inputs[1].lifecycle.paused = true
+        assert float_tile(mut cache, run, c, show, sources, vid(2), spec, 1)? is .None
+        show.inputs[1].lifecycle.paused = false
+        show.grading.inputs = [freemix.model.InputGradeAssignment { input: vid(2),
+            source: .Inline { values: freemix.model.GradeValues { contrast_milli: 900 } } }]
+        assert float_tile(mut cache, run, c, show, sources, vid(2), spec, 1)? is .None
+    }
+}

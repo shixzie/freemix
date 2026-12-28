@@ -37,6 +37,7 @@ pub enum CueEditStep {
     Overlay { channel: WireOverlayChannelId, input: WireInputTarget }
     AudioMute { input: WireInputTarget, muted: bool }
     AudioGain { input: WireInputTarget, gain_millidb: i64 }
+    Visual { control: freemix.types.VisualParameter }
     Wait { frames: u32 }
     Delay { millis: u32 }
     Script { script: u64 }
@@ -129,6 +130,7 @@ pub fn CueEditStep.is_valid(step: CueEditStep) -> bool {
         .Stream { target, .. } => target != 0,
         .Overlay { channel, .. } => channel.number >= 1 && channel.number <= 8,
         .AudioGain { gain_millidb, .. } => gain_millidb >= -96_000 && gain_millidb <= 12_000,
+        .Visual { control: p } => p.is_valid(),
         .Wait { frames } => frames >= 1 && frames <= MAX_CUE_WAIT_FRAMES,
         .Delay { millis } => millis <= MAX_CUE_DELAY_MS,
         .Script { script } => script != 0,

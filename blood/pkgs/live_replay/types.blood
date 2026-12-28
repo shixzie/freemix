@@ -51,10 +51,12 @@ pub struct ReplayInput {
     /// May start over when a source restarts, as long as `at_ns` advances.
     pub source_sequence: u64
     pub source_frame: u64
-    /// Tightly packed RGBA8.
+    /// Either a confirmed OMT pair or the ordinary RGBA and PCM buffers.
+    pub vmx: Option<freemix.network.OmtReplayFrame> = .None
     pub rgba: Vec<u8>
-    /// Interleaved 48 kHz stereo.
+    /// Interleaved 48 kHz sample frames, in the store's configured width.
     pub audio: Vec<f32>
+    pub channels: u64 = 2
 }
 
 @derive(Copy, Eq, Show)
@@ -99,6 +101,8 @@ pub enum ReplayAction {
     Shuttle { deck: freemix.replay.ReplayChannelId, permille: i64 }
     Angle { deck: freemix.replay.ReplayChannelId, camera: freemix.replay.CameraId }
     Audio { deck: freemix.replay.ReplayChannelId, policy: freemix.replay.AudioPolicy }
+    /// Change only the source on both channels, preserving gain and pitch.
+    Sound { camera: Option<freemix.replay.CameraId> }
     Link { on: bool }
     GoLive { deck: freemix.replay.ReplayChannelId }
     /// Saves a reel, or replaces the one with the same `id`. Its events cannot be removed, and so
@@ -127,6 +131,7 @@ pub enum ReplayAction {
     /// Replaces what the deck plays next each time an event played to its end.
     SetPlaylist { deck: freemix.replay.ReplayChannelId, items: Vec<ReplayPlaylistItem> }
     PlaylistFromList { deck: freemix.replay.ReplayChannelId, list: freemix.replay.ListId }
+    PlaylistFromBin { deck: freemix.replay.ReplayChannelId, bin: u32 }
     /// Cues the next or previous playlist entry that still exists, playing if the deck was.
     StepPlaylist { deck: freemix.replay.ReplayChannelId, forward: bool }
     /// `ProtectReel` for a reel that clients describe, without music.
@@ -175,6 +180,8 @@ pub struct ReplayRecall {
 @derive(Eq, Show)
 pub struct ReplayPlayer {
     pub playlist: Vec<ReplayPlaylistItem> = []
+    /// Follow the members of this named bin as the queue advances.
+    pub playlist_bin: Option<u32> = .None
     /// The entry the deck is on.
     pub playlist_index: Option<u64> = .None
     /// Last chosen speed out of 250, 500, 750 and 1000.
@@ -251,10 +258,11 @@ pub struct ReplayOutput {
     pub picture: Option<ReplayPicture>
     /// Up to half a second of playback, or one block of idle silence.
     pub audio: Vec<f32>
+    pub channels: u64 = 2
     /// Describes the ticks that produced the audio. The final moving tick
     /// belongs to the clip even though the next deck position is paused.
     pub moving: bool
-    /// Stereo samples lost because nobody took them in time.
+    /// Sample frames lost because nobody took them in time.
     pub lost_samples: u64
 }
 
@@ -427,6 +435,11 @@ pub fn check_live_replay_config(c: LiveReplayConfig) fails { LiveReplayError } {
     try { let _ = freemix.replay_io.ReplayExporter.new(c.export)? } catch { error => fail LiveReplayError.Store { error } }
     if !c.export_dir.starts_with("/") || c.export_dir.ends_with("/") { bad_live_config("export_dir must be absolute")? }
     if is_within(c.export_dir, c.store.dir) { bad_live_config("export_dir must be outside the replay store")? }
+    for row in c.store.camera_dirs {
+        if is_within(c.export_dir, row.dir) || is_within(row.dir, c.export_dir) {
+            bad_live_config("camera media and exports require separate directories")?
+        }
+    }
     if c.fps_den == 0 || c.fps_den > 1001 || c.fps_num < c.fps_den || c.fps_num > c.fps_den * 240 {
         bad_live_config("frame rate must be 1 to 240 with a denominator up to 1001")?
     }

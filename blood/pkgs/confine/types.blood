@@ -21,7 +21,7 @@ pub struct Confinement {
     pub written: Vec<str> = []
     /// Device files it may read, write and control. Not for `Program`.
     pub devices: Vec<str> = []
-    /// The graphics devices of the system, for hardware encoders and decoders. `Effects` always has them.
+    /// Graphics devices for hardware encoders and decoders. Effects get these except in software-only mode.
     pub graphics: bool = false
     /// `Tool` only: internet sockets. Never those of programs on this machine.
     pub network: bool = false

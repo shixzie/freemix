@@ -30,6 +30,9 @@ pub enum VmixMark { In, Out, Reset, ResetIn, ResetOut }
 pub enum VmixPage { Next, Previous, Select }
 
 @derive(Copy, Eq, Show)
+pub enum VmixData { Row(VmixPage), Play(VmixWant), AutoNext(VmixWant) }
+
+@derive(Copy, Eq, Show)
 pub enum VmixListAct { Add, Remove, Shuffle, AutoNext(VmixWant), AutoFirst(VmixWant) }
 
 @derive(Copy, Eq, Show)
@@ -54,7 +57,7 @@ pub enum VmixListRun { Start, Stop, Next, Previous }
 pub enum VmixScriptAct { Start, Stop, StopAll }
 
 @derive(Copy, Eq, Show)
-pub enum VmixBrowserAct { Navigate, Reload, Back, Forward }
+pub enum VmixBrowserAct { Navigate, Reload, Back, Forward, Controls { device: freemix.types.BrowserDevice, enabled: bool } }
 
 /// Which events a replay deck plays.
 @derive(Copy, Eq, Show)
@@ -78,6 +81,7 @@ pub enum VmixReplay {
     Event(VmixReplayPlay, bool)
     Live(VmixWant)
     Camera(Option<u8>, u8)
+    Sound
     /// These four act on the selected event if true, or else on the newest.
     Delete(bool)
     Name(bool)
@@ -163,7 +167,7 @@ pub enum VmixOp {
     Grade(VmixGrade)
     GradeReset
     Script(VmixScriptAct)
-    DataRow(VmixPage)
+    Data(VmixData)
     Browser(VmixBrowserAct)
     /// Pan, tilt, zoom and focus, each -1, 0 or 1.
     PtzDrive(i32, i32, i32, i32)
@@ -226,14 +230,14 @@ pub fn VmixOp.reads_show(op: VmixOp) -> bool {
 @derive(Copy, Eq, Show)
 pub enum VmixAbsence {
     Window, Product, Unsafe, Preset, Secret, External, StingerTitle, BusPlugin, Bus, ChannelPreset,
-    InputPicture, GradeLuma, Unstated, EmptyList, ListHighlight, OnePlayList, Deck, ReplayQuad, ReplayAudio,
-    ReplayClock, DataPlay, BrowserInput, ScriptOnly, OneStudio
+    InputPicture, GradeLuma, Unstated, EmptyList, ListHighlight, OnePlayList, Deck, ReplayQuad,
+    ReplayClock, ScriptOnly, OneStudio
 }
 
-pub const VMIX_ABSENCES: [VmixAbsence; 24] = [
+pub const VMIX_ABSENCES: [VmixAbsence; 21] = [
     VmixAbsence.Window, .Product, .Unsafe, .Preset, .Secret, .External, .StingerTitle, .BusPlugin,
     .Bus, .ChannelPreset, .InputPicture, .GradeLuma, .Unstated, .EmptyList, .ListHighlight, .OnePlayList, .Deck,
-    .ReplayQuad, .ReplayAudio, .ReplayClock, .DataPlay, .BrowserInput, .ScriptOnly, .OneStudio,
+    .ReplayQuad, .ReplayClock, .ScriptOnly, .OneStudio,
 ]
 
 pub fn VmixAbsence.reason(why: VmixAbsence) -> str {
@@ -256,10 +260,7 @@ pub fn VmixAbsence.reason(why: VmixAbsence) -> str {
         .OnePlayList => "a show has one playlist",
         .Deck => "FreeMix has two replay decks",
         .ReplayQuad => "each viewer opens the four-camera view for itself",
-        .ReplayAudio => "a replay deck plays the sound of the camera that it shows",
         .ReplayClock => "replay positions are frames and have no time of day",
-        .DataPlay => "a data source moves when it is told to and does not play by itself",
-        .BrowserInput => "whether a page takes keys and clicks is approved when the server starts",
         .ScriptOnly => "this makes only a vMix script wait",
         .OneStudio => "the category shown is a choice of each Studio window",
     }

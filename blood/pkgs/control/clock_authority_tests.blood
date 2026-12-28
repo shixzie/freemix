@@ -13,7 +13,7 @@ priv fn clock_page(core: ControlCore) -> freemix.protocol.ClockDeskResponse fail
     let line = freemix.protocol.encode_client_line(.ClockDeskRequest(request))?
     let .ClockDeskRequest(query) = freemix.protocol.decode_client_line(line)? else { fail std.NotFound {} }
     let show = core.show()
-    let .Ok(page) = clock_desk_response(query, show, core.revision(), show.utc_ms) else { fail std.NotFound {} }
+    let .Ok(page) = clock_desk_response(query, show, core.revision(), show.utc_ms, core.zones_now(), core.beat_launches()) else { fail std.NotFound {} }
     let wire = freemix.protocol.encode_server_line(.ClockDesk(page))?
     let .ClockDesk(resp) = freemix.protocol.decode_server_line(wire)? else { fail std.NotFound {} }
     resp

@@ -1,0 +1,107 @@
+namespace freemix.live_video
+
+/// A project only chooses a key and normalized controls. The local grant
+/// decides whether it can also replace a color input or one exact fade.
+@derive(Copy, Eq, Show, std.Json)
+pub enum VisualPoint {
+    Layer
+    Input
+    Transition { mix: u8, progress: u64 }
+}
+
+/// One locally approved point in the picture. Changing the input, the
+/// dimensions or the generation discards both the result and the fallback.
+@derive(Copy, Eq, Show)
+pub struct VisualLink {
+    pub target: freemix.model.SceneLayerRef
+    pub input: freemix.types.InputId
+    pub point: VisualPoint = .Layer
+    pub other: Option<u64> = .None
+    pub width: u64
+    pub height: u64
+    pub generation: u64
+}
+
+pub struct VisualPicture {
+    pub number: u64
+    pub generation: u64
+    pub pixels: Vec<u8>
+}
+
+/// The first draw keeps the input, whether or not the worker is ready.
+/// All consumers of that tick get the same picture. Only the next tick
+/// can use this input as a fallback, never a second or a later tick.
+priv struct VisualSlot {
+    link: Option<VisualLink> = .None
+    tick: u64 = 0
+    input: Vec<u8> = []
+    drawing: Vec<u8> = []
+    processed: bool = false
+    pair: Option<VisualPair> = .None
+}
+
+priv fn advance_visual(mut s: VisualSlot, tick: u64, link: VisualLink, move reply: Option<VisualPicture>) {
+    if s.link == .Some(link) && s.tick == tick { return }
+    let next = VisualSlot { link: .Some(link), tick }
+    if s.link == next.link && tick > 0 && s.tick == tick - 1 && !s.input.is_empty() {
+        if reply is .Some(p) && p.number == s.tick && p.generation == link.generation && p.pixels.len() == s.input.len() {
+            next.drawing = move p.pixels
+            next.processed = true
+        } else {
+            next.drawing = std.mem.replace(mut s.input, [])
+        }
+    }
+    s = move next
+}
+
+pub fn Cache.visual_frame(mut cache: Cache, slot: u64, tick: u64, link: Option<VisualLink>, move reply: Option<VisualPicture>) {
+    if slot >= freemix.types.MAX_VISUAL_SLOTS { return }
+    if link is .Some(l) && valid_size(l.width, l.height) {
+        while cache.visuals.len() <= slot { cache.visuals.push(VisualSlot {}) }
+        advance_visual(mut cache.visuals[slot], tick, l, move reply)
+    } else if slot < cache.visuals.len() {
+        cache.visuals[slot] = VisualSlot {}
+    }
+}
+
+priv fn visual_for(cache: Cache, c: Canvas, scene: freemix.types.SceneId, layer: freemix.model.Layer) -> Option<u64> {
+    if cache.visuals.is_empty() { return .None }
+    let .Input { id } = layer.source else { return .None }
+    for i in 0..cache.visuals.len() {
+        if cache.visuals[i].tick != c.tick { continue }
+        let .Some(l) = cache.visuals[i].link else { continue }
+        if l.point == .Layer && l.target.scene == scene && l.target.layer == layer.id && l.input == id && l.width == c.width && l.height == c.height {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn present_visual(mut s: VisualSlot, mut f: freemix.types.RawVideo) {
+    if s.input.is_empty() {
+        if s.drawing.is_empty() { s.input = f.data.clone(); return }
+        s.input = std.mem.replace(mut f.data, s.drawing.clone())
+    } else if !s.drawing.is_empty() { f.data = s.drawing.clone() }
+}
+
+/// Empty if nobody drew the bound layer. The caller copies the bytes
+/// only when the worker has space for a new request.
+pub fn Cache.visual_input(cache: Cache, slot: u64, tick: u64) -> [u8] {
+    if slot >= cache.visuals.len() || cache.visuals[slot].tick != tick { return [] }
+    cache.visuals[slot].input.view_of()
+}
+
+pub fn Cache.visual_processed(cache: Cache, slot: u64) -> bool {
+    slot < cache.visuals.len() && cache.visuals[slot].processed && !cache.visuals[slot].input.is_empty()
+}
+
+/// Both the clip deck and the local generators publish ordinary frames.
+pub fn generated_video(width: u64, height: u64, rate: freemix.types.FrameRate, tick: u64, move data: Vec<u8>)
+    -> freemix.types.RawVideo fails { VideoError } {
+    if !valid_size(width, height) || data.len() != width * height * 4 { fail VideoError.InvalidCanvas }
+    if rate.num == 0 || rate.den == 0 { fail VideoError.InvalidTime }
+    freemix.types.RawVideo {
+        data: move data, format: freemix.sim.sim_video_format(width, height, rate),
+        pts_ns: rate.pts_ns(tick), duration_ns: freemix.sim.sim_frame_duration_ns(rate, tick)
+    }
+}

@@ -5,6 +5,7 @@ priv enum Tone { Quiet, Good, Warn, Bad }
 
 // The last snapshot stays on screen while offline, but only an online desk is armed.
 priv struct Desk {
+    priv spanish: bool = false
     priv graphics: Option<GraphicsView> = .None
     priv graphics_open: bool = false
     priv graphics_page: u64 = 0
@@ -22,6 +23,8 @@ priv struct Desk {
     priv page: u64 = 0
     priv speed: u32 = 500
     priv style: u64 = 0
+    // A slot is armed only by a deliberate selection of its current media.
+    priv armed_stinger: Option<freemix.protocol.StingerStatus> = .None
     priv pending: Option<Command> = .None
     priv follow: Option<Action> = .None
     // The input a queued Select named when pressed; paging must not change it.
@@ -39,6 +42,7 @@ priv struct Desk {
     priv program_image: bool = false
     priv levels: Option<Levels> = .None
     priv look: Look = Look {}
+    priv layer: GuideLayer = GuideLayer {}
     priv work: Workspaces = Workspaces {}
     priv scene: SceneWorkspace = SceneWorkspace {}
     priv sample: Option<Sample> = .None
@@ -81,10 +85,12 @@ priv fn retry_delay(attempts: u64, denied: bool) -> u64 {
 // `sending` keeps a command pending until its own result and a later snapshot arrive.
 priv fn accept(mut desk: Desk, move probe: Probe, now: u64, sending: bool) {
     let Probe { status, role, error, denied } = move probe
+    update_monitors(mut desk, status)
     if status is .None {
         if desk.online { desk.lost_at = now }
         if desk.follow is .Some(_) { say(mut desk, .Warn, "Connection lost · queued command cancelled") }
         desk.online = false
+        desk.armed_stinger = .None
         desk.denied = denied
         desk.link = move error
         desk.role = ""
@@ -107,6 +113,7 @@ priv fn accept(mut desk: Desk, move probe: Probe, now: u64, sending: bool) {
         desk.lost_at = 0
     }
     desk.online = true
+    if desk.armed_stinger.is_some() && desk.armed_stinger != ready_slot(desk, desk.style) { desk.armed_stinger = .None }
     desk.denied = false
     desk.attempts = 0
     desk.link = ""
@@ -185,7 +192,8 @@ priv fn slot_input(desk: Desk, slot: u64, page: u64) -> Option<u64> {
 
 // Every event in a burst refers to the bank painted before the burst began.
 // Zero prevents an empty card from resolving against a newly selected page.
-priv fn painted_command(mut desk: Desk, action: Action, page: u64) -> Option<Command> {
+priv fn painted_command(mut desk: Desk, action: Action, page: u64, inspection: Inspection = .Off) -> Option<Command> {
+    if inspection != .Off && desk.look.inspect == .Off && preview_dependent(action) { return .None }
     if action is .Select(slot) {
         let id = slot_input(desk, slot, page) ?? 0
         return next_command(mut desk, action, .Some(id))
@@ -246,11 +254,11 @@ priv fn next_command(mut desk: Desk, action: Action, source: Option<u64> = .None
         },
         .Speed => {
             // A queued transition keeps the style and duration it was pressed with.
-            if desk.follow != .Some(.Mix) { desk.speed = next_speed(desk.speed) }
+            if can_set_speed(desk) { desk.speed = next_speed(desk.speed) }
             return .None
         },
         .Style => {
-            if desk.follow != .Some(.Mix) { desk.style = (desk.style + 1) % 6 }
+            if desk.follow != .Some(.Mix) { cycle_style(mut desk) }
             return .None
         },
         .Clear => {
@@ -263,7 +271,7 @@ priv fn next_command(mut desk: Desk, action: Action, source: Option<u64> = .None
         .Select(_) | .Cut | .Mix | .Black | .Record | .Stream | .Overlay(_) => (),
         _ => return .None,
     }
-    if desk.work.active == .Wall && desk.work.wall_locked { return .None }
+    if local_control(mut desk, action, source) { return .None }
     if !desk.online {
         say(mut desk, .Bad, "Not sent   ·   daemon is offline")
         return .None
@@ -288,7 +296,7 @@ priv fn next_command(mut desk: Desk, action: Action, source: Option<u64> = .None
             preview_command(mut desk, target ?? 0)
         },
         .Cut => .Some(.Cut(status.revision)),
-        .Mix => .Some(.Mix(desk.style, desk.speed)),
+        .Mix => auto_command(mut desk, status.revision),
         .Black => .Some(.Black),
         .Record => {
             let on = !status.recording_active
@@ -327,8 +335,7 @@ priv fn shortcut(code: u16, flags: u64, repeated: bool) -> Action {
     }
     if repeated { return .Idle }
     // Command shortcuts require the layout's characters, handled in event_action.
-    if flags & 0x100000 != 0 { return .Idle }
-    if flags & 0xc0000 != 0 { return .Idle }
+    if flags & 0x1c0000 != 0 { return .Idle }
     let slot: u64 = match code {
         18 | 83 => 0, 19 | 84 => 1, 20 | 85 => 2, 21 | 86 => 3,
         23 | 87 => 4, 22 | 88 => 5, 26 | 89 => 6, 28 | 91 => 7,
@@ -345,8 +352,8 @@ priv fn shortcut(code: u16, flags: u64, repeated: bool) -> Action {
     match code {
         49 => .Cut, 3 | 36 | 76 => .Mix, 17 => .Style, 2 => .Speed, 11 => .Black,
         15 => .Refresh, 53 => .Clear, 123 => .Previous, 124 => .Next,
-        5 => .Guides, 33 => .Fainter, 30 => .Stronger, 13 => .ScopeNext, 34 => .Sampler,
-        8 => .Compare, 40 => .GrabChecked, 46 => .CheckNext,
+        5 => .Guides, 38 => .ProjectGuides, 33 => .Fainter, 30 => .Stronger, 13 => .ScopeNext, 34 => .Sampler,
+        8 => .Compare, 40 => .GrabChecked, 46 => .CheckNext, 45 => .Inspect,
         _ => .Idle,
     }
 }

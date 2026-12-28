@@ -145,6 +145,7 @@ pub fn submit_replay(w: ReplayWiring, op: freemix.protocol.ReplayOperation, edge
         .PlaylistFromList { input, list } => .PlaylistFromList {
             deck: wire_deck(w, input)?, list: freemix.replay.ListId { value: list.to_u64() }
         },
+        .PlaylistFromBin { input, bin } => .PlaylistFromBin { deck: wire_deck(w, input)?, bin },
         .PlaylistNext { input } => .StepPlaylist { deck: wire_deck(w, input)?, forward: true },
         .PlaylistPrev { input } => .StepPlaylist { deck: wire_deck(w, input)?, forward: false },
         .Library { change } => {
@@ -380,7 +381,7 @@ priv fn wire_player(
     }
     freemix.protocol.ReplayPlayerStatus {
         input, event, angle, speed: speed_of(p.permille) ?? .Full, rate_milli: rate.to_i32(), shuttling: rate != 0, playing, frame
-        playlist, playlist_index: index, linked, live: p.live
+        playlist, playlist_index: index, linked, live: p.live, playlist_bin: p.playlist_bin
     }
 }
 

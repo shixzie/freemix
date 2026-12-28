@@ -8,6 +8,9 @@ priv const NS_PER_MS: u64 = 1_000_000
 priv const RECORD_LEAST_NS: u64 = 2_000_000_000
 /// Grace for an SRT listener's first FFmpeg progress report after stop.
 priv const PEER_LEAST_NS: u64 = 2_000_000_000
+/// The sink owns the drain deadline. Its worker alone sends TERM and,
+/// after one second without an exit, KILL to this child's group.
+priv const END_ENCODER: freemix.process.StopPolicy = freemix.process.StopPolicy { drain_ms: 0, terminate_ms: 1000 }
 
 priv struct Output {
     path: str
@@ -16,8 +19,12 @@ priv struct Output {
 
 priv struct Sink {
     id: u64
+    hardware: HardwareMark = .None
+    frame_reported: bool = false
     directory_id: Option<std.sys.FileId> = .None
     proc: u64
+    /// Zero until the ordinary process poll identifies this encoder.
+    pid: u64 = 0
     frame_bytes: u64
     num: u64
     den: u64
@@ -155,16 +162,24 @@ priv fn drop_queue(mut s: Sink) {
     s.audio_at = 0
 }
 
+/// Keep trying a working child between frames. After a full frame without
+/// progress it still gets the first write of every pump. A successful
+/// write immediately restores its share of that very pump.
+priv fn recent_progress(s: Sink, now: u64) -> bool {
+    s.progress_ns >= now || now - s.progress_ns <= s.den * 1_000_000_000 / s.num
+}
+
 priv fn status_of(s: Sink, now: u64) -> SinkStatus {
     let phase: SinkPhase = if s.failure is .Some(reason) { .Failed { reason } } else if s.ended { .Finished } else if s.stopping {
         .Draining
-    } else if queued_bytes(s) > 0 && now - s.progress_ns >= STALL_SHOWN_NS { .Stalled } else if s.encoded == 0 {
+    } else if queued_bytes(s) > 0 && now.saturating_sub(s.progress_ns) >= STALL_SHOWN_NS { .Stalled } else if s.encoded == 0 {
         .Starting
     } else { .Running }
     SinkStatus {
         handle: SinkHandle { id: s.id, directory_id: s.directory_id }, phase, ended: s.ended, accepted_frames: s.accepted,
         accepted_samples: s.samples, dropped_frames: s.dropped, repaired_values: s.repaired,
         queued_frames: s.video.len(), queued_bytes: queued_bytes(s), encoded_frames: s.encoded,
+        catching_up: s.video.len() > 1 && !s.ended && s.failure.is_none() && recent_progress(s, now),
         encoded_us: s.encoded_us, output_bytes: s.output_bytes,
         storage_backup: s.storage_backup, storage_switches: s.storage_switches, committed_frames: s.committed_frames,
         audio_room: s.audio.len() - s.audio_at <= audio_second(s.channels) * 4,
@@ -315,6 +330,7 @@ priv fn open_sink(mut t: Table, config: SinkConfig, dir: str, request: SinkSpec)
             let guard = sink_guard(t, spec)
             t.sinks.push(Sink {
                 id, directory_id, proc, frame_bytes: spec.frame_bytes(), num: spec.fps_num, den: spec.fps_den,
+                hardware: if spec.uses_hardware() { .Starting } else { .None },
                 queue_frames: spec.queue_frames, channels: sink_audio_channels(spec.tracks), stall_ns: spec.stall_ms * NS_PER_MS,
                 drain_ns: spec.drain_ms * NS_PER_MS, progress_ns: std.sys.Clock.now(), preset,
                 hidden: hidden.values.clone(), outputs: made, opened: writer.is_some(), storage_backup: writer is .Some(w) && w.backup, writer: move writer, feed: move feed,
@@ -486,7 +502,6 @@ priv fn queue_sound(mut s: Sink, rgba: [u8], sound: [f32], samples: u64, now: u6
 
 /// One nonblocking write to each input. Answers the bytes moved.
 priv fn feed(mut s: Sink) -> u64 needs { freemix.process.Processes } fails { freemix.process.ProcError } {
-    if s.ended || s.closing || s.failure is .Some(_) { return 0 }
     let moved: u64 = 0
     let sent: freemix.process.Transfer = if s.video.front() is .Some(frame) {
         let end = std.num.min<u64>(frame.len(), s.video_at + WRITE_CHUNK)
@@ -541,6 +556,7 @@ priv fn take_line(mut s: Sink, now: u64) {
     let value = std.num.parse_u64(std.text.trim(text[at + 1..])) ?? { return }
     match text[0..at] {
         "frame" => {
+            s.frame_reported = true
             if value > s.encoded { s.progress_ns = now }
             s.encoded = value
         }
@@ -733,7 +749,7 @@ priv fn settle(mut s: Sink, exit: freemix.process.ProcExit, now: u64)
     if !written { s.ended = true }
     // Its reports came the same way as its errors.
     let low = s.follow is .Some(f) && f.low.is_some()
-    finish_list(mut s, s.closing && exit == (.Code { code: 0 }))
+    finish_list(mut s, s.failure.is_none() && s.closing && exit == (.Code { code: 0 }))
     settle_exit(mut s, exit)
     if low && s.failure is .None { s.log = "" }
     if written { leave_to_desk(mut s, now) } else if s.writer is .Some(_) { finish_movie(mut s) } else { drop_empty(mut s.outputs) }
@@ -750,9 +766,9 @@ priv fn finish_list(mut s: Sink, over: bool) needs { std.sys.Fs } {
 
 priv fn end_child(mut s: Sink, reason: SinkFailure)
     needs { freemix.process.Processes } fails { freemix.process.ProcError } {
-    s.failure = .Some(reason)
+    if s.failure.is_none() { s.failure = .Some(reason) }
     drop_queue(mut s)
-    freemix.process.Processes.stop(s.proc, freemix.process.StopPolicy { drain_ms: 0, terminate_ms: 1000 })?
+    freemix.process.Processes.stop(s.proc, END_ENCODER)?
 }
 
 /// Nobody has connected. FFmpeg would wait for them and never read its input, so it cannot finish by itself.
@@ -760,7 +776,7 @@ priv fn leave_unmet(mut s: Sink) needs { freemix.process.Processes } fails { fre
     s.idle_stop = true
     s.closing = true
     drop_queue(mut s)
-    freemix.process.Processes.stop(s.proc, freemix.process.StopPolicy { drain_ms: 0, terminate_ms: 1000 })?
+    freemix.process.Processes.stop(s.proc, END_ENCODER)?
 }
 
 /// True if only the disk is still waited for.
@@ -787,16 +803,33 @@ priv fn drain_child(mut s: Sink, now: u64) needs { freemix.process.Processes } f
         return
     }
     if s.closing { return }
-    // FFmpeg may hold back one input until the other ends. Close each as
-    // soon as its queue empties. An idle listener needs its one stop later.
+    // Signal EOF on each input independently. Only the deadline above
+    // requests a process stop: its timer starts once and cannot be shortened.
     s.closing = queued_bytes(s) == 0
-    if !s.closing || idle {
-        if s.audio.len() == s.audio_at { freemix.process.Processes.close(s.proc, .Extra)? }
-        if s.video.len() == 0 { freemix.process.Processes.close(s.proc, .Stdin)? }
-    } else {
-        let ms = s.drain_ns / NS_PER_MS + 1000
-        freemix.process.Processes.stop(s.proc, freemix.process.StopPolicy { drain_ms: ms, terminate_ms: 1000 })?
+    if s.audio.len() == s.audio_at { freemix.process.Processes.close(s.proc, .Extra)? }
+    if s.video.is_empty() { freemix.process.Processes.close(s.proc, .Stdin)? }
+}
+
+/// A final fragment can outlive its encoder in the pipe. Read it until
+/// EOF or the existing deadline. Never signal an already reaped PID.
+priv fn finish_exited(mut s: Sink, exit: freemix.process.ProcExit, movie: bool, now: u64)
+    needs { freemix.process.Processes, std.sys.Fs, Volume, RecordDesk } fails { freemix.process.ProcError } {
+    s.pid = 0
+    s.hardware = .None
+    if !movie { let _ = read_progress(mut s, now)? }
+    else if !read_movie(mut s, now)? {
+        if !s.stopping {
+            s.stopping = true
+            s.deadline = now.saturating_add(s.drain_ns)
+            drop_queue(mut s)
+        }
+        if s.failure.is_none() {
+            if now < s.deadline { return }
+            s.failure = .Some(if s.closing { .DrainTimeout } else { .Exited { exit } })
+        }
+        let _ = try freemix.process.Processes.close(s.proc, .Stdout)
     }
+    settle(mut s, exit, now)?
 }
 
 priv fn advance(mut s: Sink) needs { freemix.process.Processes, std.sys.Fs, std.sys.Clock, Volume, RecordDesk }
@@ -807,26 +840,53 @@ priv fn advance(mut s: Sink) needs { freemix.process.Processes, std.sys.Fs, std.
     let movie = is_movie(s)
     if movie { let _ = read_movie(mut s, now)? } else { let _ = read_progress(mut s, now)? }
     let child = freemix.process.Processes.poll_once(s.proc)?
+    s.pid = std.num.max<i32>(0, child.pid).to_u64()
     observe_idle_stop(mut s, child.phase, child.stderr_bytes)
     if movie { recorder_progress(mut s, child.stderr_bytes, now)? }
     if child.phase is .Exited { exit } {
-        // Its last report or a complete final fragment can still be in the pipe.
-        if movie {
-            if !read_movie(mut s, now)? { return }
-        } else { let _ = read_progress(mut s, now)? }
-        settle(mut s, exit, now)?
+        finish_exited(mut s, exit, movie, now)?
         return
     }
     if s.follow.take() is .Some(f) {
         follow_hls(mut f, now)
         s.follow = .Some(move f)
     }
-    if s.failure is .Some(_) || s.idle_stop { return }
+    if s.failure.is_some() || s.idle_stop {
+        // A refused stop must not strand this child. Its actual phase, not
+        // the number of requests, says whether escalation has begun.
+        if child.phase == .Running { freemix.process.Processes.stop(s.proc, END_ENCODER)? }
+        return
+    }
     if s.stopping {
         drain_child(mut s, now)?
     } else if queued_bytes(s) > 0 && now - s.progress_ns >= s.stall_ns {
         end_child(mut s, .Stalled)?
     }
+}
+
+/// A failed child has left the process table. A disk worker can still own
+/// the end of its file.
+priv fn lost_encoder(mut s: Sink) needs { std.sys.Fs, std.sys.Clock, RecordDesk } {
+    s.pid = 0
+    s.hardware = .None
+    finish_list(mut s, false)
+    if s.feed.is_some() {
+        let now = std.sys.Clock.now()
+        leave_to_desk(mut s, now)
+        settle_record(mut s, now)
+        return
+    }
+    s.ended = true
+    if s.writer.is_some() { finish_movie(mut s) } else { drop_empty(mut s.outputs) }
+}
+
+/// A pump can never wait for an abort. Stop only this worker and let its
+/// next polls reap it. Closing the damaged port makes the next read EOF.
+priv fn broken_pipe(mut s: Sink) needs { freemix.process.Processes, std.sys.Fs, std.sys.Clock, RecordDesk } {
+    if s.ended || s.settling.is_some() { return }
+    remove_preset(mut s)
+    let _ = try freemix.process.Processes.close(s.proc, .Stdout)
+    if (try end_child(mut s, .Pipe)) is .Err(.UnknownChild { .. }) { lost_encoder(mut s) }
 }
 
 /// Kills the child at once. A kernel that will not let it go leaves the sink unended for `pump`.
@@ -836,16 +896,7 @@ priv fn kill_sink(mut s: Sink, reason: SinkFailure) needs { freemix.process.Proc
     drop_queue(mut s)
     remove_preset(mut s)
     if (try freemix.process.Processes.stderr(s.proc)) is .Ok(tail) { s.log = clean_log(tail, s.hidden.view_of()) }
-    if (try freemix.process.Processes.abort(s.proc)) is .Ok(_) {
-        finish_list(mut s, false)
-        if s.feed is .Some(_) {
-            leave_to_desk(mut s, std.sys.Clock.now())
-            settle_record(mut s, std.sys.Clock.now())
-            return
-        }
-        s.ended = true
-        if s.writer is .Some(_) { finish_movie(mut s) } else { drop_empty(mut s.outputs) }
-    }
+    if (try freemix.process.Processes.abort(s.proc)) is .Ok(_) { lost_encoder(mut s) }
 }
 
 priv fn end_sinks(state: std.sync.Mutex<Table>) needs { freemix.process.Processes, std.sys.Fs, std.sys.Clock, RecordDesk } {
@@ -880,6 +931,30 @@ priv fn start_dates(mut t: Table, i: u64) needs { std.sys.Clock } {
     }
 }
 
+/// One fair pass. Keep retrying a slow writer that is taking bytes, but
+/// do not turn a sibling's successful write into a poll of a frozen pipe.
+/// Polls for exits, progress and stop deadlines are separate from writes.
+priv fn write_pass(mut t: Table, start: u64, first: bool) -> (bool, bool)
+    needs { freemix.process.Processes, std.sys.Fs, std.sys.Clock, RecordDesk } {
+    let moved = false
+    let waiting = false
+    for s in mut t.sinks {
+        if s.ended || s.closing || s.failure.is_some() || queued_bytes(s) == 0 { continue }
+        let active = recent_progress(s, start)
+        if !first && !active { continue }
+        let .Ok(n) = (try feed(mut s)) else {
+            broken_pipe(mut s)
+            continue
+        }
+        if n > 0 {
+            s.progress_ns = std.sys.Clock.now()
+            moved = true
+        }
+        if (n > 0 || active) && queued_bytes(s) > 0 { waiting = true }
+    }
+    (moved, waiting)
+}
+
 /// Sinks live in this layer. Leaving its scope kills whatever still runs, so stop sinks and pump
 /// until they end first.
 pub layer Sinks.Live(move config: SinkConfig): Sinks
@@ -890,6 +965,12 @@ pub layer Sinks.Live(move config: SinkConfig): Sinks
 
     fn probe() -> SinkCaps fails { SinkError } {
         state.with { mut t => caps_of(mut t, config, dir)? }
+    }
+
+    fn collect() { freemix.process.Processes.collect() }
+
+    fn take_encoder_jobs() -> Option<EncoderJobs> {
+        state.with { mut t => Option.Some(encoder_jobs(mut t)) }
     }
 
     fn open(spec: SinkSpec) -> SinkHandle fails { SinkError } {
@@ -923,29 +1004,23 @@ pub layer Sinks.Live(move config: SinkConfig): Sinks
     fn set_ceilings(rows: [SinkCeiling]) { state.with { mut t => put_ceilings(mut t, rows) } }
 
     fn pump(budget_us: u64) fails { SinkError } {
-        let until = std.sys.Clock.now() + std.num.min<u64>(budget_us, 1_000_000) * 1000
+        let start = std.sys.Clock.now()
+        let until = start + std.num.min<u64>(budget_us, 1_000_000) * 1000
         state.with { mut t =>
+            let first = true
+            let paused = false
             loop {
-                let moved: u64 = 0
-                let waiting = false
-                for s in mut t.sinks {
-                    // One sink's broken pipe is that sink's failure, never the others'.
-                    match (try feed(mut s)) {
-                        .Ok(n) => {
-                            if n > 0 { s.progress_ns = std.sys.Clock.now() }
-                            moved += n
-                        }
-                        .Err(_) => kill_sink(mut s, .Pipe),
-                    }
-                    if !s.ended && queued_bytes(s) > 0 { waiting = true }
-                }
+                let (moved, waiting) = write_pass(mut t, start, first)
+                first = false
                 if !waiting || std.sys.Clock.now() >= until { break }
-                // A pipe holds 64 KiB; the child empties one in tens of microseconds.
-                if moved == 0 { std.sys.Clock.sleep(std.time.Duration { ns: 50_000 }) }
-                continue
+                // A working child empties one pipe in tens of microseconds.
+                // Give it one retry if nobody made progress this pass.
+                if !moved && paused { break }
+                paused = !moved
+                if paused { std.sys.Clock.sleep(std.time.Duration { ns: 50_000 }) }
             }
             for s in mut t.sinks {
-                if (try advance(mut s)).is_err() { kill_sink(mut s, .Pipe) }
+                if (try advance(mut s)).is_err() { broken_pipe(mut s) }
             }
         }
     }

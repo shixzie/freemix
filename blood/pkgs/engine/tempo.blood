@@ -1,0 +1,104 @@
+namespace freemix.engine
+
+priv fn load_tempo(setup: Option<freemix.types.TempoSetup>) -> Option<freemix.tempo.Transport> fails { freemix.tempo.Error } {
+    let .Some(row) = setup else { return .None }
+    .Some(freemix.tempo.Transport.new(row)?)
+}
+
+pub fn saved_tempo(show: ShowState) -> Option<freemix.types.TempoSetup> {
+    if show.tempo is .Some(t) { .Some(t.setup) } else { .None }
+}
+
+pub fn tempo_status(show: ShowState) -> Option<freemix.types.TempoStatus> {
+    if show.tempo is .Some(t) { .Some(t.status()) } else { .None }
+}
+
+/// Millionths of a beat at the current picture. The same value serves
+/// effects, sound, modulation and any number of output routes.
+pub fn beat_position(show: ShowState) -> Option<i64> {
+    if show.tempo is .Some(t) { .Some(t.frame.position) } else { .None }
+}
+
+pub fn beat_frame(show: ShowState) -> Option<freemix.tempo.BeatFrame> {
+    if show.tempo is .Some(t) { .Some(t.frame.clone()) } else { .None }
+}
+
+priv fn sample_beat(mut show: ShowState, frame: u64, now_ms: u64, mut diagnostics: Vec<EngineDiagnostic>) {
+    let .Some(t) = show.tempo.take() else { return }
+    let cadence = freemix.clock.FrameCadence.new(show.frame_rate, freemix.clock.ClockTime.from_nanos(0))
+    let lost = t.frame.lost
+    if (try t.sample(frame, cadence, now_ms)).is_err() {
+        diagnostics.push(.RefusedWork { frame, detail: "the beat clock cannot follow this frame" })
+    } else if !lost && t.frame.lost {
+        diagnostics.push(.RefusedWork { frame, detail: "MIDI clock unavailable, holding tempo" })
+    }
+    show.tempo = .Some(move t)
+}
+
+priv fn edit_tempo(mut show: ShowState, setup: Option<freemix.types.TempoSetup>, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    if setup is .Some(row) && show.tempo.is_some() {
+        let .Some(t) = show.tempo.take() else { return .Err(reject_invalid("tempo", "tempo_off", "tempo is disabled")) }
+        let changed = try t.configure(row)
+        show.tempo = .Some(move t)
+        if changed.is_err() { return .Err(reject_invalid("tempo", "invalid_tempo", "tempo, meter or MIDI direction is invalid")) }
+    } else {
+        let .Ok(next) = (try load_tempo(setup)) else {
+            return .Err(reject_invalid("tempo", "invalid_tempo", "tempo, meter or MIDI direction is invalid"))
+        }
+        show.tempo = move next
+    }
+    events.push(.ClockChanged { name: "tempo" })
+    .Ok(())
+}
+
+pub fn control_beat(mut show: ShowState, action: freemix.types.BeatAction, principal: u64, received_ms: u64, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let .Some(t) = show.tempo.take() else {
+        return .Err(reject_conflict("tempo", "tempo_off", "enable tempo on the clock desk first"))
+    }
+    let external = t.setup.follow_midi
+    let result = try t.control(action, principal, received_ms)
+    show.tempo = .Some(move t)
+    if external { return .Err(reject_conflict("tempo", "tempo_external", "the show follows MIDI clock")) }
+    if result.is_err() { return .Err(reject_invalid("tempo", "invalid_beat", "this gesture needs a running clock or would exceed the tempo range")) }
+    events.push(.ClockChanged { name: "tempo" })
+    .Ok(())
+}
+
+/// A place in the music, anchored to a particular running clock.
+@derive(Copy, Eq, Show)
+pub struct BeatWindow {
+    priv armed: freemix.tempo.Armed
+    priv epoch: u64
+    priv origin: u64
+    pub due: u64
+}
+
+pub fn reserve_beat(show: ShowState, quantum: freemix.types.BeatQuantum, received_ms: u64) -> Option<BeatWindow> {
+    let .Some(t) = show.tempo else { return .None }
+    if !t.ready() { return .None }
+    let f = beat_frame(show)?
+    let cadence = freemix.clock.FrameCadence.new(show.frame_rate, freemix.clock.ClockTime.from_nanos(0))
+    let unit: freemix.tempo.Quantum = match quantum { .Beat => .Beat, .Bar => .Bar, .Phrase => .Phrase }
+    let next = show.current_frame.saturating_sub(f.origin).saturating_add(1)
+    let .Ok(armed) = (try f.clock.arm(unit, next, cadence, .Some(t.at_receipt(received_ms)))) else { return .None }
+    let due = f.origin.saturating_add(f.clock.due_frame(armed, cadence)?)
+    if due <= show.current_frame { return .None }
+    .Some(BeatWindow { armed, epoch: f.epoch, origin: f.origin, due })
+}
+
+/// Update the estimate if the tempo changed while keeping the original
+/// musical boundary. An old or skipped boundary never rolls into the next.
+pub fn BeatWindow.follow(mut w: BeatWindow, show: ShowState) -> freemix.types.BeatResult {
+    let .Some(t) = show.tempo else { return .Stopped }
+    if t.setup.follow_midi && t.frame.lost { return .SourceLost }
+    if !t.ready() { return .Stopped }
+    let f = t.frame
+    if f.origin != w.origin || f.epoch != w.epoch || !f.clock.continuous(w.armed) { return .Changed }
+    let cadence = freemix.clock.FrameCadence.new(show.frame_rate, freemix.clock.ClockTime.from_nanos(0))
+    if f.clock.due_frame(w.armed, cadence) is .Some(relative) { w.due = w.origin.saturating_add(relative) }
+    else if w.due != show.current_frame { return .Missed }
+    if w.due < show.current_frame { return .Missed }
+    .Armed
+}

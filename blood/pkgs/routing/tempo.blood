@@ -1,0 +1,99 @@
+namespace freemix.routing
+
+pub const TEMPO_USAGE: str = "clock tempo off | BPM [beats=1..16] [bars=1..64] [midi=in|out|off]"
+pub const BEAT_USAGE: str = "clock beat tap|halve|double|resync|start|stop|continue | nudge BPM | position SIXTEENTHS | cancel"
+pub const ARM_BEAT_USAGE: str = "clock beat arm beat|bar|phrase cut | fade FRAMES | clip INPUT | cue LIST CUE | pad LAYER COLUMN | column COLUMN"
+
+priv fn read_tempo(words: [str]) -> ClockDeskAction fails { Usage } {
+    if words.len() == 1 && words[0] == "off" { return .Tempo { setup: .None } }
+    if words.len() == 0 || words.len() > 4 { fail problem(TEMPO_USAGE) }
+    let t = freemix.types.TempoSetup { milli_bpm: thousandths(words[0], "BPM", 20, 300)? }
+    let seen: Vec<str> = []
+    for i in 1..words.len() {
+        let pair = std.text.split_once(words[i], "=") catch { _ => fail problem(TEMPO_USAGE) }
+        if seen.contains(pair.before) { fail problem(TEMPO_USAGE) }
+        seen.push(pair.before.clone())
+        match pair.before {
+            "beats" => t.beats = bounded(pair.after, "beats in a bar", 1, 16)?.to_i64(),
+            "bars" => t.bars = bounded(pair.after, "bars in a phrase", 1, 64)?.to_i64(),
+            "midi" => match pair.after {
+                "in" => t.follow_midi = true,
+                "out" => t.send_midi = true,
+                "off" => {},
+                _ => fail problem(TEMPO_USAGE),
+            },
+            _ => fail problem(TEMPO_USAGE),
+        }
+    }
+    if !t.is_valid() { fail problem(TEMPO_USAGE) }
+    .Tempo { setup: .Some(t) }
+}
+
+pub fn beat_quantum(word: str) -> freemix.types.BeatQuantum fails { Usage } {
+    match word { "beat" => .Beat, "bar" => .Bar, "phrase" => .Phrase, _ => fail problem(ARM_BEAT_USAGE) }
+}
+
+priv fn read_launch(words: [str]) -> ClockDeskAction fails { Usage } {
+    if words.len() < 2 { fail problem(ARM_BEAT_USAGE) }
+    let quantum = beat_quantum(words[0])?
+    let target: freemix.types.BeatTarget = match words[1] {
+        "cut" if words.len() == 2 => .Cut,
+        "fade" if words.len() == 3 => .Fade { duration_frames: bounded(words[2], "duration frames", 1, 3600)?.to_u32() },
+        "clip" if words.len() == 3 => .Clip { input: positive(words[2], "media input ID")? },
+        "pad" if words.len() == 4 => .Pad { layer: .Some(grid_layer(words[2])?), column: grid_column(words[3])? },
+        "column" if words.len() == 3 => .Pad { column: grid_column(words[2])? },
+        "cue" if words.len() == 4 => .Cue { list: positive(words[2], "cue list ID")?, cue: positive(words[3], "cue ID")? },
+        _ => fail problem(ARM_BEAT_USAGE),
+    }
+    .Beat { action: .Arm { quantum, target } }
+}
+
+priv fn read_beat(words: [str]) -> ClockDeskAction fails { Usage } {
+    if !words.is_empty() && words[0] == "arm" { return read_launch(words[1..])? }
+    if words.len() == 0 || words.len() > 2 { fail problem(BEAT_USAGE) }
+    let action: freemix.types.BeatAction = if words.len() == 1 {
+        match words[0] {
+            "cancel" => .Cancel, "tap" => .Tap, "halve" => .Halve, "double" => .Double, "resync" => .Resync,
+            "start" => .Start, "stop" => .Stop, "continue" => .Continue,
+            _ => fail problem(BEAT_USAGE),
+        }
+    } else {
+        match words[0] {
+            "position" => .Position { sixteenths: bounded(words[1], "sixteenths", 0, 16_383)?.to_u32() },
+            "nudge" => .Nudge { milli_bpm: thousandths(words[1], "BPM change", -10, 10)? },
+            _ => fail problem(BEAT_USAGE),
+        }
+    }
+    if !action.is_valid() { fail problem(BEAT_USAGE) }
+    .Beat { action }
+}
+
+pub fn tempo_text(status: Option<freemix.types.TempoStatus>) -> str {
+    let .Some(s) = status else { return "" }
+    let n = s.now
+    let run = if s.running { "running" } else { "stopped" }
+    let out = "Tempo ${thousandths_text(n.milli_bpm)} BPM, ${run}, phrase ${n.phrase} bar ${n.bar} beat ${n.beat}, phase ${n.beat_phase}/1000000"
+    if s.lost { out.push(", MIDI clock unavailable, holding tempo") }
+    else if s.setup.follow_midi { out.push(if s.locked { ", MIDI locked" } else { ", waiting for MIDI" }) }
+    else if s.setup.send_midi { out.push(", MIDI out") }
+    out.push("\n")
+    out
+}
+
+pub fn beat_target_text(target: freemix.types.BeatTarget) -> str {
+    match target {
+        .Cut => "cut",
+        .Fade { duration_frames } => "fade ${duration_frames}",
+        .Clip { input } => "clip ${input}",
+        .Pad { column, layer } => if layer is .Some(i) { "pad ${i} ${column}" } else { "column ${column}" },
+        .Cue { list, cue } => "cue ${list} ${cue}",
+    }
+}
+
+pub fn launch_text(log: Option<freemix.types.BeatLaunches>) -> str {
+    let .Some(rows) = log else { return "" }
+    let out = ""
+    if rows.armed is .Some(row) { out.push("Armed ${beat_target_text(row.target)} on ${row.quantum}, expected frame ${row.scheduled_frame}\n") }
+    if rows.last is .Some(row) { out.push("Last ${beat_target_text(row.target)} on ${row.quantum}, ${row.state} at frame ${row.frame}\n") }
+    out
+}

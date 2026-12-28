@@ -1,0 +1,177 @@
+namespace freemix_desktop
+
+priv fn texture_source(n: u64, name: str) -> freemix.io.PipewireGlobal {
+    freemix.io.PipewireGlobal { id: n, kind: "PipeWire:Interface:Node",
+        props: [("node.name", name.clone()), ("node.description", "Live.1"), ("media.class", "Video/Source")] }
+}
+
+test "texture sharing: grants select a unique node by name and re-resolve after replacement" {
+    let c = Camera {}
+    let .Some(caps) = describe_camera(mut c, .Capture, "pipewire/Live.1") else { assert false; return }
+    assert c.receiving && c.texture == .Some("Live.1") && caps.direction == .Capture
+    assert caps.key == "pipewire/Live.1" && caps.adapter == freemix.io.TextureBridge.Pipewire.adapter()
+    let decoy = texture_source(99, "live.1")
+    let one = texture_source(17, "Live.1")
+    let two = texture_source(22, "Live.1")
+    assert (try texture_peer([decoy.clone()], "Live.1", true)) == .Err(.Gone)
+    assert texture_peer([decoy.clone(), one.clone()], "Live.1", true)? == 17
+    assert (try texture_peer([one.clone(), two.clone()], "Live.1", true)) == .Err(.Unsupported)
+    assert (try texture_peer([one.clone()], "Live.1", false)) == .Err(.Unsupported)
+    assert texture_peer([two], "Live.1", true)? == 22
+    assert texture_peer([decoy], "Live.1", false)? == freemix.io.PIPEWIRE_NONE
+    let sink = move one
+    sink.props[2] = ("media.class", "Stream/Input/Video")
+    assert (try texture_peer([sink], "Live.1", true)) == .Err(.Unsupported)
+    let old = Camera {}
+    assert describe_camera(mut old, .Capture, "freemix-virtual-1").is_none()
+    assert describe_camera(mut old, .Output, "freemix-virtual-1").is_some() && old.texture.is_none()
+}
+
+test "texture sharing: straight alpha survives a packed move and a padded cropped BGRA picture" {
+    let c = freemix.io.bridge_config("2x2@30:rgba:alpha=straight")?
+    let expected: Vec<u8> = [0, 2, 3, 0, 7, 8, 9, 17, 14, 15, 16, 128, 19, 20, 21, 255]
+    let v = freemix.io.PipewireRawVideo { width: 2, height: 2, format: freemix.io.PW_VIDEO_RGBA }
+    let chunk = freemix.devices.PipewireChunk { bytes: expected.clone(), stride: 0 }
+    assert texture_pixels(c, v, mut chunk) == .Some(expected.clone())
+    assert chunk.bytes.is_empty()
+    v.width = 3
+    v.format = freemix.io.PW_VIDEO_BGRA
+    chunk.stride = 16
+    chunk.crop = .Some((1, 0, 2, 2))
+    chunk.bytes = [98, 98, 98, 98, 3, 2, 0, 0, 9, 8, 7, 17, 44, 44, 44, 44,
+        97, 97, 97, 97, 16, 15, 14, 128, 21, 20, 19, 255]
+    assert texture_pixels(c, v, mut chunk) == .Some(expected.clone())
+    assert !texture_format(c, false, v)
+    v.format = freemix.io.PW_VIDEO_BGRX
+    assert texture_pixels(c, v, mut chunk).is_none()
+    c.alpha = .Opaque
+    for a in [3u64, 7, 11] { expected[a] = 255 }
+    assert texture_pixels(c, v, mut chunk) == .Some(move expected)
+    chunk.crop = .Some((2, 0, 2, 2))
+    assert texture_pixels(c, v, mut chunk).is_none()
+    chunk.crop = .None
+    chunk.bytes.truncate(27)
+    assert texture_pixels(c, v, mut chunk).is_none()
+    v.width = 8192
+    v.height = 8192
+    assert !texture_format(c, true, v)
+}
+
+test "texture sharing: a size change fits inside the requested picture with transparent margins" {
+    let c = freemix.io.bridge_config("4x2@30:rgba:alpha=straight")?
+    let v = freemix.io.PipewireRawVideo { width: 4, height: 4, format: freemix.io.PW_VIDEO_RGBA }
+    let chunk = freemix.devices.PipewireChunk { bytes: Vec.filled(64, 128u8), stride: 16 }
+    let .Some(out) = texture_pixels(c, v, mut chunk) else { assert false; return }
+    for i in 0..32 {
+        let inside = i % 16 >= 4 && i % 16 < 12
+        assert out[i] == (if inside { 128u8 } else { 0u8 })
+    }
+}
+
+priv fn texture_record(mut out: freemix.io.BridgeOutbox, mut reader: freemix.io.BridgeReader) -> freemix.io.BridgeRecord
+    fails { freemix.io.BridgeFault } {
+    while !out.is_empty() {
+        let n = std.num.min<u64>(reader.buffer.len() - reader.filled, out.next().len())
+        let start = reader.filled
+        reader.buffer.copy_from_slice(start, out.next(), 0, n)
+        out.sent(n)
+        if reader.advance(n)? is .Some(record) { return record }
+    }
+    fail freemix.io.BridgeFault.Size
+}
+
+priv fn camera_handshake(mut h: freemix.io.BridgeHost, mut peer: freemix.io.BridgePeer, mut c: Camera)
+    fails { freemix.io.BridgeFault } {
+    let hello = texture_record(mut h.outbox, mut peer.reader)?
+    let .Hello { direction, key } = peer.receive(move hello)? else { fail freemix.io.BridgeFault.Order }
+    let .Some(caps) = describe_camera(mut c, direction, key) else { fail freemix.io.BridgeFault.Config }
+    peer.describe(caps)?
+    let desc = texture_record(mut peer.outbox, mut h.reader)?
+    let _ = h.receive(move desc)?
+    let request = texture_record(mut h.outbox, mut peer.reader)?
+    let .Open(mode) = peer.receive(move request)? else { fail freemix.io.BridgeFault.Order }
+    if mode != h.config || peer.phase != .Opening { fail freemix.io.BridgeFault.Config }
+    c.config = .Some(mode)
+    peer.opened()?
+}
+
+test "texture sharing: the bridge holds only the latest picture behind a blocked pipe and times out a lost source" {
+    let target = "pipewire/Live.1"
+    let config = freemix.io.bridge_config("320x180@30:rgba:alpha=straight")?
+    let h = freemix.io.BridgeHost.new(23, .Capture, target, config)?
+    let peer = freemix.io.BridgePeer {}
+    let c = Camera {}
+    camera_handshake(mut h, mut peer, mut c)?
+    assert c.config == .Some(config) && c.receiving
+    c.format = .Some(freemix.io.PipewireRawVideo { width: 320, height: 180, format: freemix.io.PW_VIDEO_RGBA })
+    c.input.began = 1_000_000_000
+    c.input.seen = c.input.began
+    c.input.pacer.held = true
+    c.input.picture.bytes = Vec.filled(320 * 180 * 4, 10u8)
+    // The opening reply occupies the pipe. No conversion or clock tick yet.
+    send_texture(mut peer, mut c, 1_000_000_001)?
+    assert c.input.pacer.held && c.presented == 0 && c.input.frame == 0 && c.input.picture.bytes[0] == 10
+    let opened = texture_record(mut peer.outbox, mut h.reader)?
+    let _ = h.receive(move opened)?
+    c.input.picture.bytes[0] = 71
+    send_texture(mut peer, mut c, 1_000_000_002)?
+    assert !c.input.pacer.held && c.input.picture.bytes.is_empty() && c.presented == 1
+    let frame = texture_record(mut peer.outbox, mut h.reader)?
+    let .Media(m) = h.receive(move frame)? else { assert false; return }
+    assert m.frame == 0 && m.picture[0] == 71 && m.picture[3] == 10 && m.sound.is_empty()
+    assert h.status.signal && peer.outbox.is_empty()
+    // A stale producer cannot repeat the last image or stall forever.
+    assert (try send_texture(mut peer, mut c, 1_000_000_001 + PICTURE_FIRST_NS)) is .Err(.TimedOut)
+    assert peer.outbox.is_empty()
+}
+
+test "texture sharing: a virtual camera without a consumer keeps stereo and acknowledges every frame" {
+    let config = freemix.io.bridge_config("320x180@30:rgba:audio=2:queue=3")?
+    let h = freemix.io.BridgeHost.new(41, .Output, "freemix-virtual-1", config)?
+    let peer = freemix.io.BridgePeer {}
+    let c = Camera {}
+    camera_handshake(mut h, mut peer, mut c)?
+    assert peer.phase == .Running && c.slot == 1 && !c.receiving && c.texture.is_none()
+    assert h.takes_sound() && c.config == .Some(config)
+    camera_report(mut c, mut peer, 1_000_000_000)?
+    assert c.reported == 0
+    let opened = texture_record(mut peer.outbox, mut h.reader)?
+    assert h.receive(move opened)? is .Opened
+    for n in 1u64..3 {
+        assert h.offer(freemix.io.bridge_sim_frame(config, n)?)? == .Queued
+        let frame = texture_record(mut h.outbox, mut peer.reader)?
+        let .Media(m) = peer.receive(move frame)? else { assert false; return }
+        camera_media(mut c, move m)
+        camera_report(mut c, mut peer, 1_000_000_000 + n)?
+        let status = texture_record(mut peer.outbox, mut h.reader)?
+        assert h.receive(move status)? is .Status
+        assert h.status.signal && h.status.completed == .Some(n) && h.in_flight() == 0
+        assert h.status.presented == n && h.status.dropped == 0 && c.sound.held.len() == 3200 * n
+    }
+    camera_report(mut c, mut peer, 1_000_000_003)?
+    assert peer.outbox.is_empty()
+    camera_report(mut c, mut peer, 1_000_000_003 + REPORT_NS)?
+    assert !peer.outbox.is_empty()
+}
+
+test "texture sharing: virtual and named nodes share one reversible red-blue conversion" {
+    // A full vector and one more pixel. Include both transparent RGB and
+    // non-trivial straight alpha, even when the graph asks for BGRx.
+    let original: Vec<u8> = [1, 2, 3, 255, 4, 5, 6, 0, 7, 8, 9, 85, 10, 11, 12, 170, 13, 14, 15, 255,
+        16, 17, 18, 17, 19, 20, 21, 0, 22, 23, 24, 200, 25, 26, 27, 1]
+    let pixels = original.clone()
+    for format in [freemix.io.PW_VIDEO_BGRA, freemix.io.PW_VIDEO_BGRX] {
+        camera_order(mut pixels, format, false)
+        for i in 0..9 {
+            let at = i * 4
+            assert pixels[at] == original[at + 2] && pixels[at + 1] == original[at + 1]
+            assert pixels[at + 2] == original[at] && pixels[at + 3] == original[at + 3]
+        }
+        camera_order(mut pixels, format, false)
+        assert pixels == original
+    }
+    camera_order(mut pixels, freemix.io.PW_VIDEO_RGBA, false)
+    assert pixels == original
+    camera_order(mut pixels, freemix.io.PW_VIDEO_RGBX, true)
+    for i in 0..9 { assert pixels[i * 4 + 3] == 255 }
+}

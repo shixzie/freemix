@@ -79,6 +79,23 @@ priv fn canvas_in(p: CanvasPose, at: CanvasPoint) -> (f64, f64) {
 // (0, 0) is the box's own top left, (1, 1) its bottom right.
 priv fn canvas_at(p: CanvasPose, fx: f64, fy: f64) -> CanvasPoint { canvas_out(p, (fx - 0.5) * p.w, (fy - 0.5) * p.h) }
 
+/// Fractions of the post-crop picture, rotated and scaled into view points.
+pub fn CanvasSession.layer_point(s: CanvasSession, layer: u32, fraction: CanvasPoint) -> Option<CanvasPoint> {
+    if !(fraction.x >= 0.0 && fraction.x <= 1.0 && fraction.y >= 0.0 && fraction.y <= 1.0) { return .None }
+    let .Some(g) = s.geometry(layer) else { return .None }
+    .Some(s.view.to_view(canvas_at(canvas_pose(g), fraction.x, fraction.y)))
+}
+
+/// Inverse of layer_point. Drags outside the layer stay outside until the
+/// caller has accounted for where in the handle the pointer first landed.
+pub fn CanvasSession.layer_fraction(s: CanvasSession, layer: u32, at: CanvasPoint) -> Option<CanvasPoint> {
+    let .Some(g) = s.geometry(layer) else { return .None }
+    let .Some(point) = s.view.to_canvas(at) else { return .None }
+    let pose = canvas_pose(g)
+    let (x, y) = canvas_in(pose, point)
+    .Some(CanvasPoint { x: x / pose.w + 0.5, y: y / pose.h + 0.5 })
+}
+
 /// The drawn corners, clockwise from the picture's own top left.
 pub fn CanvasGeometry.corners(g: CanvasGeometry) -> [CanvasPoint; 4] {
     let p = canvas_pose(g)

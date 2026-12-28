@@ -4,13 +4,23 @@ test "crew: every lane has a name for the watch and words of its own, and only t
     let plan = CrewPlan { root: "/show", direct: DirectJob {}, publisher: RtmpRecordJob {}, phones: PhoneLaunch {},
         gateway: Gateway { hosts: [], reach: freemix.web_access.WebReach { url: "http://127.0.0.1", trust: .Plain } } }
     assert crew_lanes(plan).len() == 9
+    assert !crew_lanes(plan).contains(.Lighting)
+    assert !crew_lanes(plan).contains(.Visuals)
+    assert crew_watch(.Visuals) == .Visuals && !crew_problem(.Visuals).0.is_empty()
     plan.native = true
     plan.cameras = true
     plan.guests = true
     plan.imports = true
+    plan.lighting.run = 1
     let all = crew_lanes(plan)
-    assert all.len() == 14 && all.contains(.Camera) && all.contains(.Imports) && !all.contains(.Phones)
+    assert all.len() == 15 && all.contains(.Camera) && all.contains(.Imports) && !all.contains(.Phones)
+    assert all.contains(.Lighting) && crew_watch(.Lighting) == .Lighting
     for lane in all { assert !crew_problem(lane).0.is_empty() }
+    plan.uvc.push(uv_test_permit(1))
+    plan.uvc.push(uv_test_permit(2))
+    let local = crew_lanes(plan)
+    assert local.len() == all.len() + 2 && local.contains(.Uvc(0)) && local.contains(.Uvc(1))
+    assert crew_watch(.Uvc(0)) == .Camera && crew_problem(.Uvc(1)) == crew_problem(.Camera)
 }
 
 test "crew: the first failure is the daemon's, and cameras are always spoken of" {

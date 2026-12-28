@@ -172,6 +172,14 @@ pub fn script_action_to_command(
     }
 }
 
+/// The planner and the committed batch use the same input resolution and reducer.
+priv fn apply_script_action(mut show: ShowState, action: freemix.script.ScriptAction, frame: u64, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let command = script_action_to_command(show, action, frame)?
+    reduce_command(mut show, command, mut events, false)?
+    .Ok(())
+}
+
 /// Applies `actions` sequentially against a cloned draft with the per-tick
 /// action budget. The first refused command stops the batch and is reported.
 pub fn apply_script_action_batch(
@@ -193,14 +201,7 @@ pub fn apply_script_action_batch(
             })
             break
         }
-        let command = match script_action_to_command(show.clone(), action, frame) {
-            .Ok(command) => command,
-            .Err(rejection) => {
-                failure = .Some(rejection.message.clone())
-                break
-            }
-        }
-        match reduce_command(mut show, command, mut events, false) {
+        match apply_script_action(mut show, action, frame, mut events) {
             .Ok(_) => {
                 applied += 1
                 show.action_budget_used += 1

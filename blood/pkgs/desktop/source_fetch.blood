@@ -34,7 +34,7 @@ priv fn source_fetch(endpoint: Endpoint, job: SourceJob) -> SourceReply needs { 
         let sheet = fetch_sheet(endpoint, sequence, job.page)
         return SourceReply { job, png: [], finished: std.sys.Clock.now(), sheet: .Some(move sheet) }
     }
-    let (stamp, bytes) = monitor(endpoint, "/api/monitor/preview?input=${job.id}")
+    let (stamp, bytes) = monitor_picture(endpoint, false, .Input(job.id))
     let matches = stamp is .Some(frame) && (frame.input.is_none() || frame.input == .Some(job.id))
     let png: Vec<u8> = if matches && bytes.len() > 0 { source_small(bytes.view_of()) } else { [] }
     SourceReply { job, png: move png, finished: std.sys.Clock.now() }
@@ -117,8 +117,7 @@ priv fn source_sync(mut bank: SourceBank, desk: Desk, watching: bool) {
 
 priv fn source_available(bank: SourceBank, slot: u64) -> bool {
     if !bank.active || slot >= bank.inputs.len() { return false }
-    let item = bank.inputs[slot]
-    item.id != 0 && !item.closed && !item.preparing && item.offline is .None
+    input_available(bank.inputs[slot])
 }
 
 priv fn source_accept(mut bank: SourceBank, move reply: SourceReply, now: u64) {

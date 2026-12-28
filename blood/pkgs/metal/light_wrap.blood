@@ -1,0 +1,120 @@
+namespace freemix.metal
+
+// Same five clamped taps on each axis as float_light_wrap_band.
+// Both sources stay immutable until every pixel has sampled its neighbours.
+priv const WRAP_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct WrapParams { uint width, height, reach; float level, gain; };
+kernel void light_wrap(device const float4 *base [[buffer(0)]],
+                       device const float4 *top [[buffer(1)]],
+                       device float4 *out [[buffer(2)]],
+                       constant WrapParams &p [[buffer(3)]],
+                       uint i [[thread_position_in_grid]]) {
+    if (i >= p.width * p.height) return;
+    float4 c = top[i];
+    if (c.a > 0.0f && p.level > 0.0f) {
+        int r = int(p.reach), x = int(i % p.width), y = int(i / p.width);
+        int delta[5] = {-r, -(r / 2), 0, r / 2, r};
+        uint rows[5], cols[5];
+        for (uint j = 0; j < 5; ++j) {
+            rows[j] = uint(clamp(y + delta[j], 0, int(p.height)-1)) * p.width;
+            cols[j] = uint(clamp(x + delta[j], 0, int(p.width)-1));
+        }
+        float alpha = 0.0f;
+        for (uint j = 0; j < 5; ++j)
+            for (uint k = 0; k < 5; ++k) alpha += top[rows[j] + cols[k]].a;
+        if (alpha < 25.0f) {
+            float4 light = float4(0.0f);
+            for (uint j = 0; j < 5; ++j)
+                for (uint k = 0; k < 5; ++k) light += base[rows[j] + cols[k]];
+            if (light.a > 0.0f) {
+                float w = saturate(1.0f - alpha / 25.0f) * p.level * light.a / 25.0f;
+                c.rgb = c.rgb * (1.0f - w) + light.rgb * (c.a / light.a) * w;
+            }
+        }
+    }
+    c *= p.gain;
+    out[i] = c + base[i] * (1.0f - c.a);
+}
+"""
+
+/// Float pictures do not carry persistent keys. An upload invalidates
+/// any old byte-frame identity even when the memory sizes happen to match.
+priv fn light_input(mut e: Engine, size: MetalSize, data: [f32], pinned: [u64]) -> u64 needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
+    let bytes = data.len() * 4
+    let i = choose_slot(mut e, size, bytes, .None, pinned)?
+    let _ = MetalSys.light_in(MetalSys.contents(e.inputs[i].buffer), data, bytes)
+    e.tick += 1
+    e.inputs[i].content = .Anonymous
+    e.inputs[i].size = size
+    e.inputs[i].used = e.tick
+    e.stats.uploads += 1
+    i
+}
+
+priv enum LightDraw {
+    Wrap { amount: f32, reach: u64, gain: f32 }
+    Scale(view freemix.compositor.FloatMovePlan)
+}
+
+priv fn light_frame(mut e: Engine, size: MetalSize, lower: [f32], upper: [f32], op: LightDraw) -> Slot
+    needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
+    let bytes = lower.len() * 4
+    if bytes > e.limit { fail MetalError.FrameTooLarge { bytes, limit: e.limit } }
+    let pool = MetalSys.pool()
+    defer MetalSys.drain(pool)
+    let mapped: Option<Obj> = .None
+    let params: [u32; 5] = [size.width, size.height, 0, 0, 0]
+    let shader = match op {
+        .Wrap { amount, reach, gain } => {
+            let .Some(pipe) = e.wrap else { fail MetalError.UnsupportedPlan { detail: "linear light wrap" } }
+            if !std.f32.is_finite(amount) || !std.f32.is_finite(gain) {
+                fail MetalError.UnsupportedPlan { detail: "invalid light wrap strength" }
+            }
+            params[2] = std.num.min(reach, freemix.compositor.MAX_SCENE_WIDTH).to_u32()
+            params[3] = std.f32.clamp(amount, 0.0, 1.0).to_bits()
+            params[4] = std.f32.clamp(gain, 0.0, 1.0).to_bits()
+            pipe
+        }
+        .Scale(plan) => {
+            let .Some(pipe) = e.scale else { fail MetalError.UnsupportedPlan { detail: "linear scale" } }
+            let .Some(words) = plan.scale_taps(size.width.to_u64(), size.height.to_u64()) else {
+                fail MetalError.UnsupportedPlan { detail: "no matching linear scale map" }
+            }
+            let axes = size.width + size.height
+            if words.len() == axes.to_u64() * 4 { params[2] = axes }
+            else if words.len() != axes.to_u64() * 2 { fail MetalError.UnsupportedPlan { detail: "invalid scale map" } }
+            params[3] = plan.share().to_bits()
+            let buffer = coordinate_buffer(mut e, size, words.len() * 4)?
+            let _ = MetalSys.map_in(MetalSys.contents(buffer), words, words.len() * 4)
+            mapped = .Some(buffer)
+            pipe
+        }
+    }
+    let base = light_input(mut e, size, lower, [])?
+    let top = light_input(mut e, size, upper, [base])?
+    let done = submit_two(mut e, size, bytes, base, top, shader, params, mapped)?
+    if mapped.is_some() { e.stats.light_scales += 1 } else { e.stats.light_wraps += 1 }
+    done
+}
+
+priv fn light_locked(state: std.sync.Mutex<Engine>, lower: freemix.compositor.FloatPicture, upper: freemix.compositor.FloatPicture,
+    op: LightDraw, mut out: [f32]) needs { MetalSys } fails { MetalError } {
+    if !(std.os.target() is .MacOs) { fail MetalError.Unsupported }
+    if lower.width != upper.width || lower.height != upper.height || lower.width > 4096 || lower.height > 4096 ||
+        lower.width * lower.height > 4096 * 2160 {
+        fail MetalError.UnsupportedPlan { detail: "invalid linear picture dimensions" }
+    }
+    let size = MetalSize { width: lower.width.to_u32(), height: lower.height.to_u32() }
+    let samples = frame_bytes(size)?
+    check_layout(samples, lower.data.len())?
+    check_layout(samples, upper.data.len())?
+    check_layout(samples, out.len())?
+    let result = state.with { mut e => try light_frame(mut e, size, lower.data, upper.data, op) }
+    let slot = result?
+    let _ = MetalSys.light_out(mut out, MetalSys.contents(slot.buffer), samples * 4)
+    state.with { mut e => keep_output(mut e, slot) }
+}

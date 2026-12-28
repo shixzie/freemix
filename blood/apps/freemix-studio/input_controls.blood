@@ -23,10 +23,17 @@ priv const IN_REPLACE: i64 = 216
 priv const IN_IMPORT: i64 = 217
 priv const IN_ROW: i64 = 220
 priv const IN_ROWS: u64 = 7
-// Follows the rows, so a press must be handled before `tag >= IN_ROW`.
 priv const IN_FREEZE: i64 = 227
 priv const IN_DELAY: i64 = 228
-priv const IN_LAST: i64 = 228
+priv const IN_LOOK_SAVE: i64 = 229
+priv const IN_LOOK_CLEAR: i64 = 230
+priv const IN_VIRTUAL: i64 = 231
+priv const IN_LOCK_INPUT: i64 = 232
+priv const IN_LOCK_PROJECT: i64 = 233
+priv const IN_LAST: i64 = 233
+
+@derive(Copy, Eq, Show)
+priv enum InputPanel { Sources, Clip, Picture, Effects }
 
 @derive(Copy, Eq, Show)
 priv enum InputFilter { All, Ungrouped, Group(u64) }
@@ -43,6 +50,7 @@ priv struct InputForm {
     conflict: bool = false
     kind: str = "bars"
     source: str = ""
+    origin: freemix.studio_admin.InputIdentity = freemix.studio_admin.InputIdentity {}
     images: ImageOptions = ImageOptions {}
     source_stale: bool = false
     new_name: str = ""
@@ -141,6 +149,7 @@ priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.pro
     let parts: Vec<str> = []
     if row.input.value == view.program { parts.push(freemix.ui.guide_text("PROGRAM", "PROGRAMA").pick(lang)) }
     if row.input.value == view.preview { parts.push(freemix.ui.guide_text("Preview", "Vista previa").pick(lang)) }
+    if row.shows is .Some(source) { parts.push(freemix.ui.guide_text("Virtual from ${source.value}", "Virtual de ${source.value}").pick(lang)) }
     if s.closed { parts.push(freemix.ui.guide_text("Closed", "Cerrada").pick(lang)) }
     else if s.offline is .Some(reason) {
         parts.push("${freemix.ui.guide_text("OFFLINE", "SIN CONEXIÓN").pick(lang)}: ${offline_text(reason).pick(lang)}")
@@ -161,9 +170,9 @@ priv fn roster_summary(view: freemix.studio_admin.OutputView) -> str {
         if row.lifecycle.offline.is_some() { offline += 1 }
         if row.lifecycle.preparing { preparing += 1 }
     }
-    let text = "Inputs   ·   ${view.catalogue.len()} of ${freemix.protocol.MAX_LIST_ITEMS}"
-    if view.online && offline > 0 { text.push("   ·   ${offline} offline") }
-    if view.online && preparing > 0 { text.push("   ·   ${preparing} preparing") }
+    let text = "Inputs ${view.catalogue.len()}/${freemix.protocol.MAX_LIST_ITEMS}"
+    if view.online && offline > 0 { text.push(" · ${offline} offline") }
+    if view.online && preparing > 0 { text.push(" · ${preparing} preparing") }
     text
 }
 
@@ -193,9 +202,9 @@ priv fn source_help(kind: str) -> str {
         "device" | "system-audio" => "Enter the device key reported by this computer.",
         "network" => "Enter a stream address without a user name, password, ? or #.",
         "admission" => "Enter the number of a source that the Admin admitted. / Escribe el número de una fuente que admitió el Admin.",
-        "program-feed" | "preview-feed" => "Previous frame of the selected bus. No value needed. / Fotograma anterior del bus. Sin valor.",
+        "program-feed" | "preview-feed" => "The feed starts black. Even on its own bus it shows the previous frame. / La señal empieza en negro. Incluso en su propio bus muestra el fotograma anterior.",
         "scene" => "Enter the number of a scene of this show, and add it as a new input. / Escribe el número de una escena y añádela como entrada nueva.",
-        "virtual" => "Enter the number of the input to show, and add it as a new input. / Escribe el número de la entrada que se muestra y añádela como entrada nueva.",
+        "virtual" => "Choose a source and a new name. Edit the virtual picture and effects after adding it. / Elige la fuente y un nombre nuevo. Al añadirla podrás editar la imagen y los efectos.",
         "sequence" | "slideshow" | "slides" => image_help(kind),
         _ => "A Replay deck needs no value.",
     }
@@ -335,12 +344,25 @@ priv fn planned_groups(view: freemix.studio_admin.OutputView, form: InputForm, r
     .Ok(groups)
 }
 
+priv fn planned_replacement(view: freemix.studio_admin.OutputView, form: InputForm, row: freemix.protocol.InputStatus)
+    -> Result<freemix.protocol.InputCommand, str> {
+    if form.chosen == view.program { return .Err("Take this input off Program before replacing its source.") }
+    if form.kind == "virtual" || row.look.is_some() {
+        return .Err("Add a new virtual input or edit its picture and effects. / Añade una entrada virtual nueva o edita su imagen y sus efectos.")
+    }
+    if form.source_stale && source_uses_text(form.kind) { return .Err("The inputs changed while you entered this source. Reload, check the input, then replace it.") }
+    if form.kind == "replay" { return .Err("Add a Replay deck as a new input.") }
+    if form.kind == "scene" { return .Err("Add a scene as a new input. / Añade la escena como entrada nueva.") }
+    let source = form_source(form)?
+    .Ok(.Replace { input: row.input, source })
+}
+
 priv fn planned_edit(view: freemix.studio_admin.OutputView, form: InputForm, tag: i64) -> Result<freemix.protocol.InputCommand, str> {
     match tag {
         IN_ADD => {
             let input = new_input_id(view, form.new_id)?
             if !unused_name(view, form.new_name, 0) { return .Err(NAME_HELP.clone()) }
-            let source = form_source(form)?
+            let source = if form.kind == "virtual" { virtual_source(view, form.origin)? } else { form_source(form)? }
             return .Ok(.Create { input, name: form.new_name.clone(), source })
         }
         IN_IMPORT if is_image_kind(form.kind) =>
@@ -402,6 +424,9 @@ priv fn planned_edit(view: freemix.studio_admin.OutputView, form: InputForm, tag
         IN_REMOVE => {
             if on_air || form.chosen == view.preview { return .Err("Take this input off Program and Preview before removing it.") }
             if (view.playlist.entries.any { entry => entry.input == input }) { return .Err("Remove this input from the playlist first.") }
+            if (view.catalogue.any { entry => entry.shows == .Some(input) }) {
+                return .Err("Another virtual input uses this source. / Otra entrada virtual usa esta fuente.")
+            }
             .Ok(.Remove { inputs: [input] })
         }
         IN_DUPLICATE => {
@@ -409,14 +434,7 @@ priv fn planned_edit(view: freemix.studio_admin.OutputView, form: InputForm, tag
             if !unused_name(view, form.new_name, 0) { return .Err(NAME_HELP.clone()) }
             .Ok(.Duplicate { source: input, input: copy, name: if form.new_name.is_empty() { .None } else { .Some(form.new_name.clone()) } })
         }
-        IN_REPLACE => {
-            if on_air { return .Err("Take this input off Program before replacing its source.") }
-            if form.source_stale { return .Err("The inputs changed while you entered this source. Reload, check the input, then replace it.") }
-            if form.kind == "replay" { return .Err("Add a Replay deck as a new input.") }
-            if form.kind == "scene" { return .Err("Add a scene as a new input. / Añade la escena como entrada nueva.") }
-            let source = form_source(form)?
-            .Ok(.Replace { input, source })
-        }
+        IN_REPLACE => planned_replacement(view, form, row),
         _ => .Err("Choose an input command."),
     }
 }
@@ -432,12 +450,17 @@ priv fn planned_freeze(view: freemix.studio_admin.OutputView, form: InputForm) -
     .Ok(.Freeze { input: row.input, frozen })
 }
 
+priv fn input_edit_refusal(view: freemix.studio_admin.OutputView) -> Option<str> {
+    if !view.online { return .Some("Waiting for the daemon.") }
+    if view.edit_refusal is .Some(reason) { return .Some("Read-only: ${reason}") }
+    if view.busy { return .Some("Waiting for the last command.") }
+    .None
+}
+
 /// The command behind a control, or a safe explanation of why it is off.
 priv fn plan_input(view: freemix.studio_admin.OutputView, form: InputForm, tag: i64) -> Result<freemix.protocol.InputCommand, str> {
-    if !view.online { return .Err("Waiting for the daemon.") }
-    if tag == IN_FREEZE { return planned_freeze(view, form) }
-    if view.edit_refusal is .Some(reason) { return .Err("Read-only: ${reason}") }
-    if view.busy { return .Err("Waiting for the last command.") }
+    if tag == IN_FREEZE && view.online { return planned_freeze(view, form) }
+    if input_edit_refusal(view) is .Some(reason) { return .Err(reason) }
     let operation = planned_edit(view, form, tag)?
     if (try operation.validate()).is_err() {
         return .Err(match tag {

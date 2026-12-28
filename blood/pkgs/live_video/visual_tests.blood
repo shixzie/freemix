@@ -1,0 +1,150 @@
+namespace freemix.live_video
+
+priv fn painted(number: u64, generation: u64, red: u8) -> Option<VisualPicture> {
+    let pix: Vec<u8> = []
+    for _ in 0..8u64 * 4 { pix.push(red); pix.push(0); pix.push(0); pix.push(255) }
+    .Some(VisualPicture { number, generation, pixels: move pix })
+}
+
+test "visual layer: one frame for output and fallback, no stale picture after misses, skips or rebinding" {
+    let (show, project) = op_rig()
+    let cache = Cache.new()
+    let link = VisualLink { target: freemix.model.SceneLayerRef {}, input: freemix.switcher.input(2), width: 8, height: 4, generation: 8 }
+    show.scene_flatten.push(freemix.model.SceneFlattenEntry { scene: SR_SCENE, mode: .Precompose })
+    let want: [u8; 9] = [10, 110, 11, 12, 13, 14, 16, 17, 118]
+    for n in 0..want.len() {
+        let tick = if n >= 6 { n + 2 } else { n }
+        show.current_frame = tick
+        show.inputs[1].source = .Color { r: n.to_u8() + 10, g: 0, b: 0, a: 255 }
+        let reply: Option<VisualPicture> = match n {
+            1 => painted(0, 8, 110),
+            3 => painted(1, 8, 111),
+            4 => painted(3, 9, 113),
+            5 => .Some(VisualPicture { number: 4, generation: 8, pixels: [9] }),
+            6 => painted(5, 8, 115),
+            7 => painted(8, 8, 116),
+            8 => painted(9, 9, 118),
+            _ => .None,
+        }
+        if n == 7 { link.generation = 9 }
+        cache.visual_frame(0, tick, .Some(link), move reply)
+        assert cache.visual_input(0, tick).is_empty()
+        let frame = render(mut cache, show, project, [], .Scene(SR_SCENE), 8, 4)?
+        assert red(frame, 1, 1) == want[n]
+        assert cache.visual_processed(0) == (n == 1 || n == 8)
+        assert cache.visual_input(0, tick)[0] == n.to_u8() + 10
+        assert render(mut cache, show, project, [], .Scene(SR_SCENE), 8, 4)? == frame
+        assert cache.visual_input(0, tick)[0] == n.to_u8() + 10
+    }
+    cache.visual_frame(0, show.current_frame, .None, .None)
+    assert red(render(mut cache, show, project, [], .Scene(SR_SCENE), 8, 4)?, 1, 1) == 18
+    assert cache.visual_input(0, show.current_frame).is_empty()
+}
+
+test "visual layer: no captured pixels from another slot, size or input" {
+    let (show, project) = op_rig()
+    let cache = Cache.new()
+    let link = VisualLink { target: freemix.model.SceneLayerRef {}, input: freemix.switcher.input(1), width: W, height: H, generation: 1 }
+    cache.visual_frame(0, show.current_frame, .Some(link), .None)
+    link.input = freemix.switcher.input(2)
+    cache.visual_frame(4, show.current_frame, .Some(link), .None)
+    link.width = W / 2
+    cache.visual_frame(1, show.current_frame, .Some(link), .None)
+    assert red(op_picture(mut cache, show, project)?, 1, 1) == 255
+    for slot in 0..5 { assert cache.visual_input(slot, show.current_frame).is_empty() }
+}
+
+test "visual layer: sum before clamping, one texture shared by consumers, no stale audio" {
+    let (show, _) = op_rig()
+    let cache = Cache.new()
+    let motion = ModulationRack.new()
+    let base = [freemix.types.VisualValue { index: 5, millionths: 700_000 }, freemix.types.VisualValue { index: 2, millionths: 400_000 }]
+    let fx = freemix.types.VisualEffect { key: "bars", sound: true, values: base.to_vec() }
+    let settings = freemix.types.LayerModulation {
+        visual: .Some(fx.clone()), routes: [lm_wave("fx.5", 700_000), lm_wave("fx.5", -500_000), lm_wave("fx.2", -600_000)] }
+    show.scenes[0].layers[0].modulation = .Some(settings)
+    motion.reconcile(show, 1, [freemix.model.SceneLayerRef {}])
+    assert motion.signals().len() == 1
+    let tap = motion.signals()[0]
+    let tick = show.current_frame
+    motion.observe(0, tick, 0, signal_pcm(1600, 0.5))
+    motion.publish(show, mut cache)
+    let got = motion.visual_values(freemix.model.SceneLayerRef {}, base)
+    assert got[0].index == 5 && got[0].millionths == 900_000
+    assert got[1].index == 2 && got[1].millionths == 0
+    assert fx.values[0].millionths == 700_000 && fx.values[1].millionths == 400_000
+    let .Some(audio) = motion.visual_sound(tap, tick) else { assert false; return }
+    // signal_pcm has opposite channels. Their waveform cancels, their RMS does not.
+    assert audio.valid() && audio.waveform.len() == 1024 && audio.waveform[0] == 0.0 && audio.level == 0.5
+    assert motion.visual_sound(tap, tick) == .Some(audio.clone()) && motion.analyses() == 1
+    assert motion.visual_sound(tap, tick + 1).is_none()
+    motion.observe(0, tick + 1, 1600, [])
+    assert motion.visual_sound(tap, tick + 1).is_none()
+    show.scenes[0].layers[0].modulation = .Some(freemix.types.LayerModulation { visual: .Some(fx), routes: [] })
+    motion.reconcile(show, 2, [freemix.model.SceneLayerRef {}])
+    assert motion.signals().len() == 1 && motion.active() == 0
+    motion.observe(0, tick + 2, 3200, [0.25f32; 3200])
+    let .Some(together) = motion.visual_sound(tap, tick + 2) else { assert false; return }
+    assert together.waveform[0] == 0.25 && together.level == 0.25
+}
+
+test "visual layer: no local grant means no unused audio, textures or routes" {
+    let (show, _) = op_rig()
+    let motion = ModulationRack.new()
+    let fx = freemix.types.VisualEffect { key: "bars", sound: true, values: [freemix.types.VisualValue { index: 0, millionths: 7 }] }
+    let p = freemix.types.LayerModulation { visual: .Some(fx), routes: [freemix.types.Modulation { target: "fx.0", source: .Level }] }
+    show.scenes[0].layers[0].modulation = .Some(p.clone())
+    motion.reconcile(show, 1, [])
+    assert motion.signals().is_empty() && motion.active() == 0
+    p.routes.push(freemix.types.Modulation { target: "opacity", source: .Level })
+    show.scenes[0].layers[0].modulation = .Some(p)
+    motion.reconcile(show, 2, [])
+    assert motion.active() == 1 && motion.signals().len() == 1 && !motion.meters[0].texture
+    motion.reconcile(show, 3, [freemix.model.SceneLayerRef {}])
+    assert motion.active() == 2 && motion.signals().len() == 1 && motion.meters[0].texture
+    motion.reconcile(show, 4, [])
+    assert motion.active() == 1 && !motion.meters[0].texture && motion.failures() == 0
+}
+
+test "visual layer: grant one exact fade, use both current inputs once, fall back to the prior blend and release at the endpoint" {
+    let (show, project) = rig([])
+    let cache = Cache.new()
+    let a = freemix.switcher.input(1)
+    let b = freemix.switcher.input(2)
+    show.inputs[0].source = .Color { r: 0, g: 0, b: 240, a: 255 }
+    show.inputs[1].source = .Color { r: 200, g: 0, b: 0, a: 255 }
+    let run = freemix.switcher.TransitionRun.for_mix(.Fade, .Input(a), .Input(b), 4)
+    let link = VisualLink { target: freemix.model.SceneLayerRef {}, input: a, other: .Some(b.value),
+        point: .Transition { mix: 1, progress: 7 }, width: 8, height: 4, generation: 7 }
+    let expected: [u8; 4] = [50, 243, 100, 200]
+    for t in 0..expected.len() {
+        show.current_frame = t
+        run.elapsed_frames = t.to_u32() + 1
+        show.switcher.mixes[0].transition = .Some(run)
+        let reply: Option<VisualPicture> = if t == 1 { painted(0, 7, 243) } else { .None }
+        cache.visual_frame(0, t, .Some(link), move reply)
+        let pic = render(mut cache, show, project, [], .Program, 8, 4)?
+        assert red(pic, 2, 2) == expected[t]
+        if t == 3 {
+            assert cache.take_visual_pair(0, t).is_none() && cache.visual_input(0, t).is_empty()
+        } else {
+            let .Some(pair) = cache.take_visual_pair(0, t) else { assert false; return }
+            assert pair.left[2] == 240 && pair.right[0] == 200 && pair.progress == (t + 1) * 250_000
+            assert render(mut cache, show, project, [], .Program, 8, 4)? == pic
+            assert cache.take_visual_pair(0, t).is_none()
+        }
+    }
+    show.current_frame = 4
+    show.switcher.mixes[0].t_bar = .Some(freemix.switcher.TBarState { kind: .Fade, from: .Input(b), to: .Input(a),
+        interval_start: 0, position: 7_500, clip_frames: 0 })
+    cache.visual_frame(0, 4, .Some(link), .None)
+    let _ = render(mut cache, show, project, [], .Program, 8, 4)?
+    assert cache.take_visual_pair(0, 4).is_none()
+}
+
+test "visual layer: shared video construction rejects odd payloads and invalid clocks" {
+    assert (try generated_video(1, 1, freemix.types.FPS_30, 5, [0, 0, 0])).is_err()
+    assert (try generated_video(1, 1, freemix.types.FrameRate { num: 0, den: 1 }, 5, [0, 0, 0, 0])).is_err()
+    let pic = generated_video(1, 1, freemix.types.FPS_30, 5, [7, 8, 9, 10])?
+    assert pic.pts_ns == freemix.types.FPS_30.pts_ns(5) && pic.data[3] == 10
+}

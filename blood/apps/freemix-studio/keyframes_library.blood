@@ -1,0 +1,141 @@
+namespace freemix_studio_main
+
+// Menu choices retain kind and phase as well as name. An event racing a
+// direction change must never substitute a different preset or the default.
+@derive(Eq, Show)
+priv struct KfMotionId { name: str, title: bool, leaving: bool, span: u32 }
+
+@derive(Eq, Show)
+priv enum KfPresetPick { BuiltIn(u64), Saved(KfMotionId) }
+
+priv fn kf_motion_id(e: KfNamedMotion) -> KfMotionId {
+    KfMotionId { name: e.name.clone(), title: e.motion.title, leaving: e.motion.leaving, span: e.motion.span }
+}
+
+priv struct KfLibraryState {
+    shown: bool = false
+    book: KfLibrary = kf_empty_library()
+    pending: Option<KfStoreJob> = .None
+    sent: bool = false
+    // A reply rebuilds the menu once. No disk polling on the window loop.
+    version: u64 = 0
+    select: Option<KfMotionId> = .None
+    clear: u64 = 0
+    problem: Option<KfStoreError> = .None
+}
+
+priv fn kf_writing(l: KfLibraryState) -> bool {
+    if l.pending is .Some(job) { return !(job is .Read) }
+    false
+}
+
+priv fn kf_library_answer(mut port: KeyframesPort, result: Result<KfLibrary, KfStoreError>) {
+    let .Some(job) = port.state.library.pending.take() else { return }
+    port.state.library.sent = false
+    port.state.library.version += 1
+    port.state.library.select = .None
+    match result {
+        .Err(e) => {
+            if !(job is .Read) { media_refuse(mut port.tally) }
+            port.state.library.problem = .Some(e)
+            port.state.library.book = kf_empty_library()
+            if port.state.library.shown { port.state.edit.note = kf_store_problem(e) }
+        }
+        .Ok(book) => {
+            port.state.library.book = book.clone()
+            port.state.library.problem = .None
+            if job is .Read { return }
+            port.state.library.clear += 1
+            if job is .Add(e) {
+                port.state.library.select = .Some(kf_motion_id(e))
+                port.state.edit.note = "Preset saved on this computer. / Animación guardada en este equipo."
+            } else { port.state.edit.note = "Local preset deleted. / Animación local eliminada." }
+        }
+    }
+}
+
+priv fn kf_entry(s: KeyframesState, form: KeyframesForm) -> Option<u64> {
+    let .Some(which) = form.stored else { return .None }
+    if which.title != (s.kind == .Title) || which.leaving != form.leaving { return .None }
+    let .Some(i) = kf_find_motion(s.library.book, which.name, which.title, which.leaving) else { return .None }
+    if s.library.book.entries[i].motion.span != which.span { return .None }
+    .Some(i)
+}
+
+priv fn kf_store_selection(mut s: KeyframesState, form: KeyframesForm) {
+    let name = form.name.trim().clone()
+    if !kf_motion_name(name) {
+        s.edit.note = "Enter a short name, up to 64 bytes. / Escribe un nombre corto de hasta 64 bytes."
+        return
+    }
+    if kf_find_motion(s.library.book, name, s.kind == .Title, form.leaving).is_some() {
+        s.edit.note = "That name is in use for this direction. / Ya existe ese nombre para esta dirección."
+        return
+    }
+    match (try s.edit.motion(s.target, form.leaving)) {
+        .Ok(motion) => s.library.pending = .Some(.Add(KfNamedMotion { name, motion: move motion }))
+        .Err(.Missing) => s.edit.note = "Choose keys on one layer or element. / Elige claves de una sola capa o elemento."
+        .Err(e) => s.edit.note = e.text()
+    }
+}
+
+priv fn kf_library_press(mut s: KeyframesState, form: KeyframesForm, tag: i64) {
+    s.edit.note = ""
+    if tag == KF_LIBRARY {
+        s.library.shown = !s.library.shown
+        if s.library.shown { s.library.pending = .Some(.Read) }
+        return
+    }
+    if tag == KF_STORE {
+        kf_store_selection(mut s, form)
+        return
+    }
+    let .Some(i) = kf_entry(s, form) else {
+        s.edit.note = "Choose a saved preset first. / Elige una animación guardada."
+        return
+    }
+    if form.name != s.library.book.entries[i].name {
+        s.edit.note = "Type its exact name to delete it. / Escribe el nombre exacto para eliminarla."
+        return
+    }
+    s.library.pending = .Some(.Remove(s.library.book.entries[i].clone()))
+}
+
+priv fn kf_apply_preset(mut s: KeyframesState, form: KeyframesForm) {
+    let .Some(duration) = kf_whole(form.duration) else {
+        s.edit.note = "The preset length is a whole number above 0."
+        return
+    }
+    let applied = false
+    if form.stored.is_some() {
+        let .Some(i) = kf_entry(s, form) else {
+            s.edit.note = "Choose the preset again. / Vuelve a elegir la animación."
+            return
+        }
+        applied = s.edit.apply_motion(s.target, s.library.book.entries[i].motion, s.head, duration)
+    } else {
+        applied = s.edit.apply_preset(s.target, form.preset, if form.leaving { .Out } else { .In }, s.head, duration)
+    }
+    if applied && !s.edit.marks.is_empty() { s.channel = s.edit.marks[0].channel }
+}
+
+priv fn kf_library_hint(s: KeyframesState) -> str {
+    if s.library.pending.is_some() { return "Reading or saving local presets. / Leyendo o guardando animaciones locales." }
+    if s.library.problem is .Some(e) { return kf_store_problem(e) }
+    if s.kind == .Title {
+        return "A preset includes the whole title’s reverse exit time. / Incluye el tiempo de salida inversa de todo el título."
+    }
+    "Choose In or Out and keys from one layer at two times. / Elige entrada o salida y claves de una capa en dos momentos."
+}
+
+// The same queue as the editor, with one local operation outstanding.
+// A full queue cannot drop or double-send an addition or deletion.
+priv fn kf_library_turn(mut s: KeyframesState, shown: bool, jobs: std.sync.Channel<KeyframesJob>) {
+    if s.library.sent { return }
+    if shown && keyframes_ready(s) && s.library.version == 0 && s.library.pending.is_none() {
+        s.library.pending = .Some(.Read)
+    }
+    if s.library.pending is .Some(job) {
+        s.library.sent = jobs.try_send(.Library(job.clone())).is_ok()
+    }
+}

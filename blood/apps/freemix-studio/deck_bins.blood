@@ -1,0 +1,113 @@
+namespace freemix_studio_main
+
+// A bin is a named playlist in event ID order. The server owns the whole
+// membership, even when the event picker is on a different page.
+priv const BIN_NEW: i64 = 328
+priv const BIN_ADD: i64 = 329
+priv const BIN_REMOVE: i64 = 330
+priv const BIN_A: i64 = 331
+priv const BIN_B: i64 = 332
+priv const BIN_SPEED: i64 = 333
+
+priv struct DeckBins {
+    names: IdMenu
+    speed: Ref
+    displayed: Option<(u32, freemix.protocol.ReplaySpeed)> = .None
+    create: Ref
+    add: Ref
+    remove: Ref
+    first: Ref
+    second: Ref
+    apply: Ref
+}
+
+priv fn speed_picker(root: Ref, label: str, x: f64, y: f64, width: f64) -> Ref needs { OutputKit, StudioWords } {
+    let speed = pop_up(root, label, spot(x, y, width, 26.0, DECK_H))
+    for title in ["Speed 100%", "Speed 75%", "Speed 50%", "Speed 25%"] { OutputKit.add_choice(speed, words(title)) }
+    speed
+}
+
+priv fn chosen_speed(menu: Ref) -> freemix.protocol.ReplaySpeed needs { OutputKit } {
+    match picked(menu) { 1 => .ThreeQuarters, 2 => .Half, 3 => .Quarter, _ => .Full }
+}
+
+priv fn build_deck_bins(root: Ref, picks: Ref) -> DeckBins needs { OutputKit, StudioWords } {
+    let y = 652.0
+    DeckBins {
+        names: id_menu(root, "Named replay bin", 17.0, y, 204.0)
+        create: deck_button(root, picks, "New Bin", "Create a bin using the Name field", BIN_NEW, 221.0, y, 94.0)
+        add: deck_button(root, picks, "Add Event", "Add selected event to bin", BIN_ADD, 311.0, y, 108.0)
+        remove: deck_button(root, picks, "Remove", "Remove selected event from bin", BIN_REMOVE, 415.0, y, 100.0)
+        first: deck_button(root, picks, "Load A", "Load bin as playlist on player A", BIN_A, 511.0, y, 96.0)
+        second: deck_button(root, picks, "Load B", "Load bin as playlist on player B", BIN_B, 603.0, y, 96.0)
+        speed: speed_picker(root, "Speed for selected event in every bin", 703.0, y, 138.0)
+        apply: deck_button(root, picks, "Event Speed", "Set speed of selected event in all bins", BIN_SPEED, 842.0, y, 142.0)
+    }
+}
+
+priv fn paint_deck_bins(mut b: DeckBins, view: DeckView, event: u64, run: bool) needs { OutputKit, StudioWords } {
+    let ids: Vec<u64> = [0]
+    let names: Vec<str> = ["Choose a bin"]
+    let count: u64 = 0
+    if view.status is .Some(status) {
+        count = status.players.len()
+        for bin in status.bins {
+            ids.push(bin.id.to_u64())
+            names.push("${bin.id}: ${bin.name}")
+        }
+    }
+    menu_fill(mut b.names, ids, names)
+    let bin = menu_id(b.names).to_u32()
+    let selected = deck_event(view, event)
+    let member = selected is .Some(e) && e.bins.contains(bin)
+    if selected is .Some(e) {
+        let speed = e.playlist_speed ?? .Full
+        if b.displayed != .Some((e.id, speed)) {
+            OutputKit.choose(b.speed, 4 - speed.quarter_frames().to_i64())
+            b.displayed = .Some((e.id, speed))
+        }
+    } else { b.displayed = .None }
+    OutputKit.enable(b.create, run)
+    OutputKit.enable(b.add, run && event > 0 && bin > 0 && !member)
+    OutputKit.enable(b.remove, run && member)
+    OutputKit.enable(b.first, run && bin > 0 && count > 0)
+    OutputKit.enable(b.second, run && bin > 0 && count > 1)
+    OutputKit.enable(b.apply, run && selected.is_some())
+}
+
+priv fn bin_press(status: freemix.protocol.ReplayStatusMessage, tag: i64, bin: u32, event: u32, speed: freemix.protocol.ReplaySpeed, name: str) -> Press {
+    if tag == BIN_NEW {
+        if !freemix.protocol.replay_bin_name_is_valid(name) { return .Not("enter a bin name of 1 to 64 bytes in Name") }
+        return .Act(.Replay(.Library { change: .AddBin { name: name.clone() } }))
+    }
+    if tag == BIN_SPEED {
+        if event == 0 { return .Not("choose an event") }
+        return .Act(.Replay(.Library { change: .PlaylistSpeed { event, speed } }))
+    }
+    if bin == 0 || !(status.bins.any { row => row.id == bin }) { return .Not("choose a bin") }
+    if tag == BIN_A || tag == BIN_B {
+        let at: u64 = if tag == BIN_A { 0 } else { 1 }
+        if at >= status.players.len() { return .Not("this player has no Replay input") }
+        return .Act(.Replay(.PlaylistFromBin { input: status.players[at].input, bin }))
+    }
+    if event == 0 { return .Not("choose an event") }
+    if tag == BIN_ADD { return .Act(.Replay(.Library { change: .Place { bin, from: .None, events: [event], reels: [] } })) }
+    if tag == BIN_REMOVE { return .Act(.Replay(.Library { change: .Take { bin, events: [event], reels: [] } })) }
+    .Not("unknown bin action")
+}
+
+/// Never turn the visible page alone into a reel. The worker sees and
+/// approves the whole named selection or refuses it in full.
+priv fn playlist_press(view: DeckView, p: freemix.protocol.ReplayPlayerStatus, name: str) -> Press {
+    if p.playlist_bin is .Some(bin) {
+        let .Some(reels) = view.reels else { return .Not("the reels are not known yet") }
+        if !freemix.protocol.reel_name_is_valid(name) { return .Not("enter a name of 1 to 64 bytes") }
+        return .Act(.Reel(.Build { build: freemix.protocol.ReelBuild {
+            reel: deck_new_reel(reels), name: name.clone(), filter: freemix.protocol.ReplayEventFilter { bin: .Some(bin) }, playlist_order: .Some(true)
+        } }))
+    }
+    match playlist_reel(view, p, name) {
+        .Ok(spec) => .Act(.Reel(.Set { spec })),
+        .Err(why) => .Not(why),
+    }
+}

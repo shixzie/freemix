@@ -76,14 +76,19 @@ priv fn zone_refusal(fault: ClockZoneFault) -> ControlRefusal {
 }
 
 /// The engine command for one clock command.
-priv fn clock_desk_commands(operation: freemix.protocol.ClockDeskCommand, show: freemix.engine.ShowState, answers: Vec<ClockZoneAnswer>)
+priv fn clock_desk_commands(operation: freemix.protocol.ClockDeskCommand, show: freemix.engine.ShowState, answers: Vec<ClockZoneAnswer>,
+    principal: u64 = 0, received_ms: u64 = 0)
     -> Result<ControlCommandPlan, ControlRefusal> {
     let command: freemix.engine.EngineCommand = match clock_desk_plan(operation, show, answers)? {
         .Operate { name, operation } => .ControlClock { name, operation },
+        .Beat { action } if action is .Arm { .. } | .Cancel =>
+            return .Err(clock_refusal(.Unavailable, "beat", "live_authority", "arming and cancelling require the live control service")),
+        .Beat { action } => .ControlBeat { action, principal, received_ms },
+        .PlayGrid { action } => .ControlGrid { action },
         .Edit { edit } => .EditProductionClock { edit },
         .Zones { clocks, starts } => .SetZoneRules { clocks, starts },
     }
-    .Ok(ControlCommandPlan { commands: [command] })
+    .Ok(ControlCommandPlan.one(command))
 }
 
 // ------------------------- rules that have changed -------------------------

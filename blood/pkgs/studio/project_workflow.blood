@@ -5,14 +5,16 @@ namespace freemix.studio
 // that does the work is a service, so that windows, the command line and tests
 // share these rules.
 
-/// One operation, with only paths and names that the operator gave.
+/// One operation with the choices the operator made.
 @derive(Eq, Show)
 pub enum LauncherTask {
-    New { destination: str, name: str }
+    New { destination: str, name: str, video: Option<freemix.types.VideoMode> = .None }
     NewFromTemplate { template: str, destination: str, name: Option<str> }
     Open { project: str }
     SaveAs { project: str, destination: str, name: Option<str> }
     SaveTemplate { project: str, destination: str, name: Option<str> }
+    /// Add another offline bundle's inputs and scenes to this project.
+    AppendInputs { project: str, source: str, expected_revision: Option<u64> = .None }
     /// Replaces every use of one asset by a file that is copied in.
     RelinkFile { project: str, from: str, file: str }
     /// The same by a file that is already in the bundle.
@@ -28,7 +30,8 @@ pub enum LauncherTask {
 pub fn LauncherTask.source(task: LauncherTask) -> Option<str> {
     match task {
         .NewFromTemplate { template, .. } => .Some(template.clone()),
-        .Open { project } | .SaveAs { project, .. } | .SaveTemplate { project, .. } | .RelinkFile { project, .. } | .RelinkAsset { project, .. } => .Some(project.clone()),
+        .Open { project } | .SaveAs { project, .. } | .SaveTemplate { project, .. } | .AppendInputs { project, .. } |
+            .RelinkFile { project, .. } | .RelinkAsset { project, .. } => .Some(project.clone()),
         .New { .. } | .ListRecent | .Remember { .. } | .Forget { .. } | .PruneRecent => .None,
     }
 }
@@ -70,6 +73,15 @@ pub struct LauncherCopy {
 }
 
 @derive(Copy, Eq, Show)
+pub struct LauncherAppend {
+    pub inputs: u64
+    pub scenes: u64
+    pub renamed: u64
+    pub reused: u64
+    pub copy: LauncherCopy
+}
+
+@derive(Copy, Eq, Show)
 pub enum LauncherPresence { Available, Missing, NotAProject }
 
 @derive(Eq, Show)
@@ -84,6 +96,7 @@ pub struct LauncherRecent {
 pub enum LauncherDone {
     Checked { project: LauncherProject }
     Created { project: LauncherProject, copy: LauncherCopy }
+    Appended { project: LauncherProject, counts: LauncherAppend }
     Relinked { project: LauncherProject, uri: str, replaced: u64 }
     Recent { entries: Vec<LauncherRecent> }
 }
@@ -117,6 +130,7 @@ pub enum LauncherPhase {
 @derive(Eq, Show)
 pub enum LauncherNotice {
     Created { copy: LauncherCopy }
+    Appended { counts: LauncherAppend }
     TemplateSaved { path: str, copy: LauncherCopy }
     Relinked { uri: str, replaced: u64 }
     MediaMissing { count: u64 }
@@ -220,6 +234,7 @@ priv fn launcher_ask(move state: Launcher, task: LauncherTask) -> (Launcher, Vec
     if task.lists() && !state.recent_list { return Launcher.refuse(move state, .NoRecentList) }
     let from = task.source()
     if from is .Some(a) && launcher_destination(task) is .Some(b) && launcher_same(a, b) { return Launcher.refuse(move state, .SameProject) }
+    if task is .AppendInputs { project, source, .. } && launcher_same(project, source) { return Launcher.refuse(move state, .SameProject) }
     match state.phase.clone() {
         .Working { .. } => return Launcher.refuse(move state, .Working),
         // Copying media would compete with the show for the disk.
@@ -273,6 +288,7 @@ priv fn launcher_finished(move state: Launcher, task: LauncherTask, result: Resu
             state.notice = .Some(.Relinked { uri: uri.clone(), replaced })
             (state, [])
         },
+        .Ok(.Appended { project, counts }) => launcher_choose(move state, project, .Some(.Appended { counts })),
     }
 }
 

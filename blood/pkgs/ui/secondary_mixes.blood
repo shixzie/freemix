@@ -69,17 +69,16 @@ pub fn slot_in_use(main: Option<freemix.protocol.WireStingerSlotId>, states: [fr
 pub fn stinger_take_problem(slot: freemix.protocol.WireStingerSlotId, duration: u32,
     targets: [freemix.protocol.WireMixNumber], main_busy: bool, states: [freemix.protocol.WireSecondaryMixState],
     slots: [freemix.protocol.StingerStatus]) -> Option<str> {
-    if duration == 0 || duration > 3600 { return .Some("Choose a duration of 1 to 3600 frames.") }
-    if targets.is_empty() { return .Some("Select at least one target mix.") }
-    let ready = false
-    for s in slots {
-        if s.slot != slot { continue }
-        if !s.preload { return .Some("Enable preload and save this slot before firing.") }
-        if s.readiness != .Ready { return .Some("Wait for this Stinger slot to be ready.") }
-        if s.cut_point_frames > duration { return .Some("The Stinger cut point exceeds this duration.") }
-        ready = true
+    if freemix.protocol.ready_stinger(slots, slot, duration) is .Err(reason) {
+        return .Some(match reason {
+            .Duration => "Choose a duration of 1 to 3600 frames.",
+            .Unconfigured | .InvalidSlot => "Configure this Stinger slot first.",
+            .PreloadOff => "Enable preload and save this slot before firing.",
+            .Unready(_) => "Wait for this Stinger slot to be ready.",
+            .CutPoint(_) => "The Stinger cut point exceeds this duration.",
+        })
     }
-    if !ready { return .Some("Configure this Stinger slot first.") }
+    if targets.is_empty() { return .Some("Select at least one target mix.") }
     for n in targets {
         if n.is_main() {
             if main_busy { return .Some("Main needs an idle Preview bus for this Stinger.") }

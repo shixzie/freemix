@@ -1,0 +1,86 @@
+namespace freemix.types
+
+pub const MAX_VISUAL_VALUES: u64 = 256
+pub const MAX_VISUAL_SLOTS: u64 = 4
+
+/// Normalized controls have the same unit as the routing bank. Their names
+/// and native ranges come from the locally approved plug-in's inventory.
+@derive(Copy, Eq, Show, std.Json)
+pub struct VisualValue {
+    pub index: u64
+    pub millionths: i64
+}
+
+pub fn VisualValue.is_valid(v: VisualValue) -> bool {
+    v.index < MAX_VISUAL_VALUES && v.millionths >= 0 && v.millionths <= MOD_UNIT
+}
+
+/// An absolute recall pins both the layer and its local selection. An
+/// unrelated effect at that position must never receive this value.
+@derive(Eq, Show, std.Json)
+pub struct VisualParameter {
+    pub scene: u64
+    pub layer: u64
+    pub key: str
+    pub index: u64
+    pub millionths: i64
+}
+
+pub fn VisualParameter.value(p: VisualParameter) -> VisualValue {
+    VisualValue { index: p.index, millionths: p.millionths }
+}
+
+pub fn VisualParameter.is_valid(p: VisualParameter) -> bool {
+    p.scene != 0 && p.layer > 0 && p.layer <= MAX_LAYER_ID && valid_visual_key(p.key) && p.value().is_valid()
+}
+
+/// CLI actions, surface rows and portable settings share one address
+/// and one canonical spelling. Only the separator differs.
+pub fn visual_shortcut(parts: [str]) -> Option<VisualParameter> {
+    if parts.len() != 6 || parts[0] != "visual" { return .None }
+    let scene = std.num.parse_u64(parts[1]) ?? return .None
+    let layer = std.num.parse_u64(parts[2]) ?? return .None
+    let index = std.num.parse_u64(parts[4]) ?? return .None
+    let millionths = std.num.parse_i64(parts[5]) ?? return .None
+    if "${scene}" != parts[1] || "${layer}" != parts[2] || "${index}" != parts[4] || "${millionths}" != parts[5] { return .None }
+    let p = VisualParameter { scene, layer, key: parts[3].clone(), index, millionths }
+    if p.is_valid() { .Some(p) } else { .None }
+}
+
+pub fn VisualValue.target(v: VisualValue) -> str { "fx.${v.index}" }
+
+/// A key selects an operator's local binding. A project never names
+/// a directory, executable, or file to be loaded.
+@derive(Eq, Show, std.Json)
+pub struct VisualEffect {
+    pub key: str
+    pub on: bool = true
+    pub sound: bool = false
+    pub values: Vec<VisualValue> = []
+}
+
+pub fn valid_visual_key(key: str) -> bool {
+    // The complete key and its one-digit slot must fit a 32-byte statistics subject.
+    if key.is_empty() || key.len() > 30 { return false }
+    for b in std.bytes.of_str(key) { if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { return false } }
+    true
+}
+
+pub fn VisualEffect.is_valid(fx: VisualEffect) -> bool {
+    if !valid_visual_key(fx.key) || fx.values.len() > MAX_VISUAL_VALUES { return false }
+    let used: [bool; 256] = [false; 256]
+    for v in fx.values {
+        if !v.is_valid() || used[v.index] { return false }
+        used[v.index] = true
+    }
+    true
+}
+
+pub fn LayerModulation.supports(p: LayerModulation, target: str, layer: Option<LayerControls> = .None) -> bool {
+    if LayerControl.parse(target) is .Some(field) {
+        if layer is .Some(c) { return c.has(field) }
+        return true
+    }
+    if p.visual is .Some(fx) { return fx.values.any { v => target == v.target() } }
+    false
+}
