@@ -70,3 +70,19 @@ test "output pairs: without a ceiling everything passes 73 frames late, and one 
         assert top < 0.708 && top > 0.69
     }
 }
+
+test "output pairs: a peak between the samples is held on every channel, though no sample is over the ceiling" {
+    let taps = ol_reference()
+    let x: Vec<f32> = []
+    let one: Vec<f32> = []
+    for i in 0..2_400u64 {
+        // 12 kHz, and each sample 3 dB under the peak beside it.
+        let v: f32 = if i < 100 { 0.0f32 } else { (1.15 * std.f64.sin(std.f64.PI / 2.0 * i.to_f64() + std.f64.PI / 4.0)).to_f32() }
+        assert std.f32.abs(v) < 0.8913
+        one.push(v)
+        for _ in 0..3u64 { x.push(v) }
+    }
+    assert ol_peak_db(taps, one) > 1.0
+    let l = OutputPairs.new(.Some(-1.0), 3)
+    for side in op_run(mut l, x, 3, 800) { assert ol_peak_db(taps, side) < -1.0 && ol_peak_db(taps, side[1_000..]) > -1.3 }
+}
