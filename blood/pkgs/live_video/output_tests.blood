@@ -261,3 +261,19 @@ priv fn pvo_out(show: freemix.engine.ShowState, project: freemix.model.Project, 
     cache.linear.enabled = light
     render_output(mut cache, show, project, [], oid(n), W, H)?
 }
+
+test "output: an output left out or taken back in a running fade shows it on the next picture" {
+    let (show, p) = out_rig([(.Program, .Clean), (.Program, .Clean)])
+    show.outputs = [freemix.engine.ShowOutput { id: oid(1) }, freemix.engine.ShowOutput { id: oid(2) }]
+    show.switcher.mixes[0].program = .Input(freemix.switcher.input(2))
+    show = freemix.engine.step(show, .SetFadeToBlack { active: true, duration_frames: 4 }).show
+    let red = (200u8, 40u8, 40u8)
+    let rows: [(bool, (u8, u8, u8), (u8, u8, u8)); 4] = [(true, (150u8, 30u8, 30u8), (150u8, 30u8, 30u8)), (false, red, (100u8, 20u8, 20u8)),
+        (true, (50u8, 10u8, 10u8), (50u8, 10u8, 10u8)), (false, red, (0u8, 0u8, 0u8))]
+    for n in 0..rows.len() {
+        show = freemix.engine.tick_frame(show, freemix.engine.EngineRuntime.new(), n + 1, n * 33).show
+        show = freemix.engine.step(show, .SetFadeToBlackOutput { output: oid(1), affected: rows[n].0 }).show
+        p.fade_to_black_excluded_outputs = freemix.engine.saved_fade_exclusions(show)
+        assert rgb(out(show, p, 1)?, 3, 3) == rows[n].1 && rgb(out(show, p, 2)?, 3, 3) == rows[n].2
+    }
+}

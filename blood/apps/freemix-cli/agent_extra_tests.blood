@@ -114,6 +114,24 @@ test "agent extra: a playlist and a route are sent as they were read" {
     }
 }
 
+test "agent extra: what Fade to Black does to an output is set and read in the same words" {
+    let two = freemix.protocol.WireOutputId { value: 2 }
+    let rows: Vec<(str, str, freemix.protocol.FadeToBlackSettingsCommand)> = [
+        ("outputs.setFade", "{'output':'2','fades':false}", .Output { output: two, affected: false }),
+        ("outputs.setFadeLength", "{'output':'2','frames':45}", .OutputDuration { output: two, duration_frames: .Some(45) }),
+        ("outputs.setFadeLength", "{'output':'2'}", .OutputDuration { output: two, duration_frames: .None }),
+        ("outputs.setFadeCurve", "{'curve':'ease'}", .Curve { curve: .EaseInOut })]
+    for (path, args, want) in rows {
+        assert agent_extra_owns(path)
+        let .Change(.FadeToBlackSettings { operation }) = agent_extra_plan(path, adt_args(args), "q")? else { assert false; return }
+        assert operation == want
+    }
+    for (path, args) in [("outputs.setFadeLength", "{'output':'2','frames':0}"), ("outputs.setFadeLength", "{'output':'2','frames':3601}"),
+        ("outputs.setFade", "{'output':'0','fades':true}"), ("outputs.setFadeCurve", "{'curve':'bounce'}")] {
+        assert aet_sent(path, args).starts_with("invalid_argument")
+    }
+}
+
 test "agent extra: replay settings are replaced as a whole and never name a place" {
     let .Change(.Replay { operation: .Configure { settings } }) = agent_extra_plan("replay.configure", adt_args("{'sources':['3','4'],'retentionSeconds':600,'transition':'fade:12','autoReturnFrames':0}"), "q")? else {
         assert false
@@ -150,5 +168,14 @@ test "agent extra: a still comes once all its parts are in, and its resource has
     assert mcp_title_uri("freemix://titles/12/preview") == .Some("12")
     for uri in ["freemix://titles/preview", "freemix://titles//preview", "freemix://titles/0/preview", "freemix://titles/012/preview", "freemix://titles/12", "freemix://titles/1/2/preview", "freemix://titles/12/preview/"] {
         assert mcp_title_uri(uri).is_none()
+    }
+}
+
+test "agent extra: a reader is told which picture Fade to Black takes" {
+    provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
+        assert run_cli(["new", "told.freemix"]).exit_code == 0
+        let session = load_session("told.freemix")?
+        let s = freemix.control.snapshot_from_show(session.show, session.revision, freemix.control.ControlConfig.demo().server.engine_identity())
+        assert agent_routes(s).outputs.map { o => o.fadePicture.clone() } == ["program", "none", "none", "none"]
     }
 }
