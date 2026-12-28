@@ -245,8 +245,9 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
   less often than every five seconds loses sound each time. An SRT sender may be heard only
   after about eight seconds if the daemon joins long before its next key frame, because
   FFmpeg looks at the stream first (8.0 s in one measurement). An SRT caller input that has
-  given nothing for `timeout_ms` is connected anew, so for a sender with key frames more
-  than five seconds apart leave it at 0, which is ten seconds, or set 10,000 or more.
+  given nothing for `timeout_ms` (0 is ten seconds) is connected anew, and that time also
+  runs while it is still calling, for up to three seconds. So for a sender with key frames
+  more than five seconds apart set 15,000 or more.
 - **Pictures** are 8-bit RGBA by default. `--linear-video` asks for the linear float
   path. Both run on the CPU ([gpu-and-rendering.md](gpu-and-rendering.md) section 5).
 - **Replay** stores uncompressed RGBA8 and stereo sound, in one folder for all
