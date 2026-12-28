@@ -148,6 +148,7 @@ hostile_ports.sh	freemixd,freemix-cli	-	390	RC-008	hostile	check	-
 hostile_sources.sh	freemixd,freemix-cli	-	300	IN-015	hostile	check	-
 plain_places.sh	freemixd	-	900	RC-008	hostile	check	-
 hostile_sources.sh	freemixd,freemix-cli	-	100	IN-015	hostile	check	-
+hostile_sources.sh	freemixd,freemix-cli	-	480	IN-015	hostile	check	-
 stream_gate_log.sh	freemixd,freemix-cli	-	60	IN-015	hostile	check	-
 hostile_text.sh	freemixd,freemix-cli	-	40	-	hostile	check	-
 keymap_daemon.sh	freemixd,freemix-cli	-	30	RC-004	surfaces	check	-
