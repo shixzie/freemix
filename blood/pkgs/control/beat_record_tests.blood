@@ -126,7 +126,8 @@ priv fn br_parts(core: ControlCore, revision: u64) -> (Vec<str>, Vec<str>) {
     let before: Vec<str> = []
     let after: Vec<str> = []
     let passed = false
-    for event in core.events_page(revision - 1, 1).batches[0].events {
+    let page = core.events_page(revision - 1, 1)
+    for event in page.batches[0].events {
         if !passed && event.event_type == "clock_changed" && event.payload.contains("\"tempo\"") { passed = true }
         else if passed { after.push(event.event_type.clone()) }
         else { before.push(event.event_type.clone()) }

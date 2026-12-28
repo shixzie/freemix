@@ -11,11 +11,12 @@ priv fn cal_fired() -> Option<freemix.types.BeatLaunches> {
     .Some(freemix.types.BeatLaunches { last: .Some(freemix.types.BeatNotice { quantum: .Beat, target: .Cut, state: .Fired, frame: 95, scheduled_frame: 95 }) })
 }
 
-/// Answers every read as of `revision`, with a running tempo of this saved setup. The commands that were sent are returned.
-priv fn cal_serve(mut r: CklRig, revision: u64, launches: Option<freemix.types.BeatLaunches>, saved: Option<freemix.types.TempoSetup> = .None)
-    -> Vec<freemix.protocol.CommandMessage>
+/// Answers every read as of `revision`, with a running tempo of this saved setup and three clocks, else those of `ckt_rows`. The commands that were sent are returned.
+priv fn cal_serve(mut r: CklRig, revision: u64, launches: Option<freemix.types.BeatLaunches>, saved: Option<freemix.types.TempoSetup> = .None,
+    clocks: Vec<freemix.protocol.ClockDeskRow> = []) -> Vec<freemix.protocol.CommandMessage>
     needs { freemix.client.ClientTransport } fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
     let out: Vec<freemix.protocol.CommandMessage> = []
+    let rows = if clocks.is_empty() { ckt_rows() } else { clocks.clone() }
     let .Some(shown) = ckt_tempo(.Operator).picture else { return out }
     let .Some(running) = shown.tempo else { return out }
     let tempo = freemix.types.TempoStatus { setup: saved ?? running.setup, ..running.clone() }
@@ -25,7 +26,7 @@ priv fn cal_serve(mut r: CklRig, revision: u64, launches: Option<freemix.types.B
             match message {
                 .ClockDeskRequest(ask) => td_inject(.ClockDesk(freemix.protocol.ClockDeskResponse {
                     protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: ask.request_id.clone(), current_revision: revision,
-                    frame: 100, offset: 0, total: 3, clocks: ckt_rows(), tempo: .Some(tempo.clone()), launches: launches.clone(),
+                    frame: 100, offset: 0, total: 3, clocks: rows.clone(), tempo: .Some(tempo.clone()), launches: launches.clone(),
                 }))?,
                 .Command(command) => out.push(command.clone()),
                 _ => {},
@@ -36,10 +37,11 @@ priv fn cal_serve(mut r: CklRig, revision: u64, launches: Option<freemix.types.B
 }
 
 /// The Tempo sheet at revision 5, with `beat cut` typed.
-priv fn cal_open(launches: Option<freemix.types.BeatLaunches>, role: freemix.protocol.Role = .Operator) -> CklRig needs { freemix.client.ClientTransport }
+priv fn cal_open(launches: Option<freemix.types.BeatLaunches>, role: freemix.protocol.Role = .Operator,
+    clocks: Vec<freemix.protocol.ClockDeskRow> = []) -> CklRig needs { freemix.client.ClientTransport }
     fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
     let r = ckl_open(role)?
-    let _ = cal_serve(mut r, 5, launches)?
+    let _ = cal_serve(mut r, 5, launches, .None, clocks)?
     ckl_press(mut r, CK_BEATS)
     r.page.state.launch_text = "beat cut"
     r
@@ -136,14 +138,18 @@ test "clock arm: a launch that another command told is armed over, and a take of
     let take = ["desired_switcher", "clock_changed", "desired_switcher"].to_vec()
     // A take and then an edit of the tempo: only the first event of the tempo ends the launch.
     let both = ["desired_switcher", "clock_changed", "desired_switcher", "clock_changed"].to_vec()
-    for (kinds, goes) in [(media, true), (mute, true), (take, false), (both, false)] {
+    // A clock named "tempo" has the same event, so in its show nothing is taken for a launch.
+    let named = ckt_rows()
+    named[0] = ckt_row(ckt_def(1, "tempo", .CountDown { preset_ms: 300_000 }), .Idle, 300_000)
+    for (kinds, goes, clocks) in [(media.clone(), true, ckt_rows()), (mute, true, ckt_rows()), (take, false, ckt_rows()),
+        (both, false, ckt_rows()), (media, false, named)] {
         provide { freemix.client.ClientTransport.Memory } {
-            let r = cal_open(cal_fired())?
+            let r = cal_open(cal_fired(), .Operator, clocks)?
             ckl_press(mut r, CK_ARM_BEAT)
-            let first = ckl_command(cal_serve(mut r, 5, cal_fired())?)?
+            let first = ckl_command(cal_serve(mut r, 5, cal_fired(), .None, clocks)?)?
             td_inject(cal_batch(6, kinds.clone()))?
             td_answer(ckl_rejected(first.id, "revision_conflict", ""))?
-            let again = cal_serve(mut r, 6, cal_fired())?
+            let again = cal_serve(mut r, 6, cal_fired(), .None, clocks)?
             if goes { assert ckl_command(again)?.expected_revision == .Some(6) && r.page.state.flight.is_some() && r.page.refused == 0 }
             else { assert again.is_empty() && r.page.state.flight.is_none() && r.page.state.warn && r.page.refused == 1 }
         }

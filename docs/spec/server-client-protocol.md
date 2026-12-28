@@ -5594,7 +5594,9 @@ implementation). Each part adds its sentence here when it lands.
   `media_changed`), with the Main buses as they are then. The `clock_changed`
   event named `tempo` ends that part, and the command's own events follow it:
   a client can tell a take of the launch from one of the command by the first
-  such event of the batch. If no command comes
+  such event of the batch. That event alone does not prove a launch: an edit
+  or a gesture of the tempo and a clock named `tempo` send it too. If no
+  command comes
   first, the daemon commits a revision of its own in the name of whoever armed
   the launch, on the next frame that finds the journal free. Connected clients
   follow and a restart opens on the realized Program. A crash between the beat

@@ -19,9 +19,10 @@ priv fn clock_arms(command: freemix.protocol.ClockDeskCommand) -> bool { command
 /// Whether this revision can have changed what an Arm would launch. A launch
 /// that fired moves the buses as well. It comes first in the batch that tells
 /// it, up to the first event of the tempo. What follows is the command's own.
-priv fn clock_arm_moved(batch: freemix.protocol.DurableEventBatch) -> bool {
+/// A clock with that name has the same event. Then no launch is told from a take.
+priv fn clock_arm_moved(batch: freemix.protocol.DurableEventBatch, named: bool) -> bool {
     let moved = false
-    let launch = true
+    let launch = !named
     for event in batch.events {
         match event.event_type {
             "clock_changed" => if launch && event.payload.contains("\"tempo\"") {
@@ -33,6 +34,11 @@ priv fn clock_arm_moved(batch: freemix.protocol.DurableEventBatch) -> bool {
         }
     }
     moved
+}
+
+priv fn clock_arm_named(picture: Option<ClockPagePicture>) -> bool {
+    let .Some(shown) = picture else { return false }
+    shown.rows.any { row => row.definition.name == "tempo" }
 }
 
 /// The same for what the tempo desk shows. A launch that fired is no change: only another one that waits is.

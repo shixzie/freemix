@@ -320,7 +320,7 @@ priv fn clock_link_commit(mut s: ClockLink, batch: freemix.protocol.DurableEvent
     }
     if revision <= s.revision { return }
     s.revision = revision
-    if clock_arm_moved(batch) {
+    if clock_arm_moved(batch, clock_arm_named(s.picture)) {
         s.arm_since = revision
         if s.picture is .Some(held) { s.picture = .Some(ClockPagePicture { arm_since: revision, ..held.clone() }) }
         s.changed = true
