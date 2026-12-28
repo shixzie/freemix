@@ -16,7 +16,7 @@ test "url relay: an rtsp input is opened at the relay, with its login, path and 
     assert classify("Error opening input files: Protocol not supported", 1) == .NotSupported
     assert relayed("rtsp://cam", .Some(door.clone())) == door && relayed("rtsp://cam?a/b", .Some(door.clone())) == "${door}?a/b" && relayed("rtsp://cam/a", .None) == "rtsp://cam/a"
     // Each kind of address has its own kind of way.
-    for (url, way) in [("rtsp://cam/a", "http://u:p@127.0.0.1:1"), ("http://cam/a.ts", door), ("rtsps://cam/a", door), ("rtsp://cam/a", "rtsp://127.0.0.1:1/a b")] {
+    for (url, way) in [("rtsp://cam/a", "http://u:p@127.0.0.1:1"), ("http://cam/a.ts", door.clone()), ("rtsps://cam/a", door.clone()), ("rtsp://cam/a", "rtsp://127.0.0.1:1/a b")] {
         assert (try check_spec(SourceSpec { input: .Url(url.clone()), audio: true, web_proxy: .Some(way.clone()) })) is .Err(.InvalidSpec)
     }
 }

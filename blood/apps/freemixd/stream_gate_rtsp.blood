@@ -286,7 +286,8 @@ priv fn rtsp_login(value: str) -> Option<RtspLogin> {
     let said = std.text.from_utf8_lossy(bytes.view_of())
     let colon: Option<u64> = (try std.text.find(said, ":")).ok()
     let .Some(at) = colon else { return .None }
-    .Some(RtspLogin { user: said[..at].clone(), secret: freemix.sip.SipSecret.new(said[at + 1..]), plain })
+    let (user, word) = (said[..at].clone(), said[at + 1..].clone())
+    .Some(RtspLogin { user, secret: freemix.sip.SipSecret.new(word), plain })
 }
 
 /// The best that a server offers and we can: Digest, then the plain form.
@@ -488,23 +489,29 @@ priv fn rtsp_reply(mut w: RtspWay, method: str, asked: Vec<str>) {
         rtsp_write(mut w.out, "RTSP/1.0 501 Not Implemented", lines, [])
         return
     }
-    if rtsp_find(asked, "session") is .Some(value) && value.len() <= 200 { lines.push("Session: ${std.text.split(value, ";")[0]}") }
+    if rtsp_find(asked, "session") is .Some(value) && value.len() <= 200 {
+        let id = std.text.split(value, ";")[0].clone()
+        lines.push("Session: ${id}")
+    }
     rtsp_write(mut w.out, "RTSP/1.0 200 OK", lines, [])
 }
 
 /// Whether the first transport of the line has its media on the connection, as in `RTP/AVP/TCP;unicast`.
 priv fn rtsp_over_tcp(value: str) -> bool {
-    let form = std.text.split(std.text.split(value, ",")[0], ";")[0].clone()
+    let first = std.text.split(value, ",")[0].clone()
+    let form = std.text.split(first, ";")[0].clone()
     let parts = std.text.split(form, "/")
     std.text.ascii_lower_str(std.text.trim(parts[parts.len() - 1])) == "tcp"
 }
 
 /// The two numbers of `name=1-2`, or of `name=1`, which stands for the next one too.
 priv fn rtsp_range(value: str, name: str) -> Option<(u64, u64)> {
-    for part in std.text.split(std.text.split(value, ",")[0], ";") {
+    let first = std.text.split(value, ",")[0].clone()
+    for part in std.text.split(first, ";") {
         let text = std.text.ascii_lower_str(std.text.trim(part))
         if !text.starts_with("${name}=") { continue }
-        let ends = std.text.split(text[name.len() + 1..], "-")
+        let said = text[name.len() + 1..].clone()
+        let ends = std.text.split(said, "-")
         let .Some(low) = rtsp_number(ends[0]) else { return .None }
         return .Some((low, if ends.len() > 1 { rtsp_number(ends[1]) ?? low } else { low + 1 }))
     }
@@ -516,13 +523,16 @@ priv fn rtsp_range(value: str, name: str) -> Option<(u64, u64)> {
 /// 65534). Without such a port FFmpeg takes packets from any port of `dialled`. None if the server speaks of another way.
 priv fn rtsp_transport(asked: str, said: str, dialled: str) -> Option<str> {
     let tcp = rtsp_over_tcp(asked)
-    let low = std.text.ascii_lower_str(std.text.split(said, ",")[0])
+    let first = std.text.split(said, ",")[0].clone()
+    let low = std.text.ascii_lower_str(first)
     if said.is_empty() || rtsp_over_tcp(said) != tcp || (!tcp && (low.contains("multicast") || dialled.is_empty())) { return .None }
     let form = std.text.split(asked, ";")[0].clone()
     if tcp {
-        let .Some((first, last)) = rtsp_range(said, "interleaved") ?? rtsp_range(asked, "interleaved") else { return .None }
-        if first > last || last > 255 { return .None }
-        return .Some("Transport: ${form};unicast;interleaved=${first}-${last}")
+        let channels = rtsp_range(said, "interleaved")
+        if channels.is_none() { channels = rtsp_range(asked, "interleaved") }
+        let .Some((from, to)) = channels else { return .None }
+        if from > to || to > 255 { return .None }
+        return .Some("Transport: ${form};unicast;interleaved=${from}-${to}")
     }
     let out = "Transport: ${form};unicast;source=${dialled}"
     if rtsp_range(asked, "client_port") is .Some((port, _)) { out.push(";client_port=${port}-${port + 1}") }

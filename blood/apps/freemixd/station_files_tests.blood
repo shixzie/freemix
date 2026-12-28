@@ -83,46 +83,50 @@ priv layer SftDisk(asked: std.sync.Mutex<u64>, free: std.sync.Mutex<Option<u64>>
     }
 }
 
+priv fn sft_disk_story(folder: str, asked: std.sync.Mutex<u64>, free: std.sync.Mutex<Option<u64>>)
+    needs { freemix.daemon_statistics.CounterFiles, AlertSender, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.r#test.Asserts } fails { std.sys.IoError } {
+    let plan = AlertLaunch { files: .Some(folder.clone()) }
+    provide { SftDisk(asked, free) } { provide { StatisticsDesk.Live(plan, 7, []) } {
+        // A folder that hangs must not hold the alerts: nobody wants a file, so nobody asks.
+        for _ in 0..50 {
+            look_at_file_space()
+            let _ = StatisticsDesk.errand()
+        }
+        assert asked.with { n => n } == 0
+        // The first request is taken before anybody knows, and its file is not written.
+        let order = still_order(1, "a")
+        assert StatisticsDesk.kept_file(order).is_none()
+        assert StatisticsDesk.keep_file(still_sample(), order).is_ok()
+        look_at_file_space()
+        look_at_file_space()
+        assert asked.with { n => n } == 1 && StatisticsDesk.errand() && std.sys.Fs.list(folder)?.is_empty()
+        let next = still_order(2, "b")
+        let .Some(low) = StatisticsDesk.kept_file(next) else { return assert false }
+        assert sft_refused(low, "512 MiB free")
+        free.with { mut n => n = .None }
+        look_at_file_space()
+        assert asked.with { n => n } == 2 && StatisticsDesk.kept_file(next).is_some()
+        free.with { mut n => n = .Some(SPACE_FLOOR) }
+        look_at_file_space()
+        assert StatisticsDesk.kept_file(next).is_none()
+        assert StatisticsDesk.keep_file(still_sample(), next).is_ok()
+        look_at_file_space()
+        assert StatisticsDesk.errand() && std.sys.Fs.list(folder)?.len() == 1
+        // And once more after the file is written.
+        let before = asked.with { n => n }
+        look_at_file_space()
+        look_at_file_space()
+        assert asked.with { n => n } == before + 1
+    } }
+}
+
 test "station files: the disk is asked around a request alone, a full one takes no file, and no answer changes nothing" {
     provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlertMemory(.Delivered) } {
         let tmp = std.test.TempDir.with_prefix("fmdisk")?
         defer std.test.TempDir.close_quiet(move tmp)
-        let folder = std.test.TempDir.path(tmp).clone()
-        let plan = AlertLaunch { files: .Some(folder.clone()) }
         let asked: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
         let free: std.sync.Mutex<Option<u64>> = std.sync.Mutex.new(Option.Some(SPACE_FLOOR - 1))
-        provide { SentSender, SftDisk(asked, free) } { provide { StatisticsDesk.Live(plan, 7, []) } {
-            // A folder that hangs must not hold the alerts: nobody wants a file, so nobody asks.
-            for _ in 0..50 {
-                look_at_file_space()
-                let _ = StatisticsDesk.errand()
-            }
-            assert asked.with { n => n } == 0
-            // The first request is taken before anybody knows, and its file is not written.
-            let order = still_order(1, "a")
-            assert StatisticsDesk.kept_file(order).is_none()
-            assert StatisticsDesk.keep_file(still_sample(), order).is_ok()
-            look_at_file_space()
-            look_at_file_space()
-            assert asked.with { n => n } == 1 && StatisticsDesk.errand() && std.sys.Fs.list(folder)?.is_empty()
-            let next = still_order(2, "b")
-            let .Some(low) = StatisticsDesk.kept_file(next) else { return assert false }
-            assert sft_refused(low, "512 MiB free")
-            free.with { mut n => n = .None }
-            look_at_file_space()
-            assert asked.with { n => n } == 2 && StatisticsDesk.kept_file(next).is_some()
-            free.with { mut n => n = .Some(SPACE_FLOOR) }
-            look_at_file_space()
-            assert StatisticsDesk.kept_file(next).is_none()
-            assert StatisticsDesk.keep_file(still_sample(), next).is_ok()
-            look_at_file_space()
-            assert StatisticsDesk.errand() && std.sys.Fs.list(folder)?.len() == 1
-            // And once more after the file is written.
-            let before = asked.with { n => n }
-            look_at_file_space()
-            look_at_file_space()
-            assert asked.with { n => n } == before + 1
-        } }
+        provide { SentSender } { sft_disk_story(std.test.TempDir.path(tmp).clone(), asked, free)? }
     }
 }
 
@@ -135,6 +139,10 @@ priv layer SftWrites(hits: std.sync.Mutex<u64>): std.sys.Fs needs { std.sys.Fs }
     ..
 }
 
+priv fn sft_write(folder: str, hits: std.sync.Mutex<u64>) -> Option<u64> needs { std.sys.Fs } {
+    provide { SftWrites(hits) } { write_new_file(folder, "a.png", b"new one") }
+}
+
 test "vmix files: a name that is taken many times costs one write, and a link in its place counts as taken" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let tmp = std.test.TempDir.with_prefix("fmtaken")?
@@ -144,7 +152,7 @@ test "vmix files: a name that is taken many times costs one write, and a link in
         std.sys.Fs.symlink("${folder}/nowhere", "${folder}/a-2.png")?
         for n in 3..40u64 { std.sys.Fs.write("${folder}/a-${n}.png", b"old")? }
         let hits: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
-        let written = provide { SftWrites(hits) } { write_new_file(folder, "a.png", b"new one") }
+        let written = sft_write(folder, hits)
         let writes = std.sync.Mutex.into_inner(move hits)
         assert written == .Some(7) && writes == 1
         assert std.sys.Fs.read("${folder}/a-40.png")?.to_vec() == b"new one".to_vec() && std.sys.Fs.read("${folder}/a.png")?.to_vec() == b"old".to_vec()

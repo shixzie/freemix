@@ -70,22 +70,38 @@ priv fn rg_called(server: i32, mut line: RgLine) -> i32 needs { std.sys.Net, std
 
 priv fn rg_server() -> (i32, u16) needs { std.sys.Net } fails { std.sys.IoError } {
     let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
-    std.sys.Net.set_nonblocking(fd, true)?
-    let port = std.sys.Net.local_port(fd)?
-    (std.os.into_raw(move fd), port)
+    rg_raw(move fd)?
+}
+
+/// A socket that does not wait, and its port.
+priv fn rg_raw(move fd: std.os.Fd) -> (i32, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let port = try std.sys.Net.local_port(fd)
+    let raw = std.os.into_raw(move fd)
+    let _ = gate_quick(raw)
+    (raw, port?)
+}
+
+/// Whether a packet has come.
+priv fn rg_packet(raw: i32) -> bool needs { std.sys.Net } {
+    let into = std.bytes.Bytes.new()
+    let fd = std.os.from_raw(raw)
+    let got = (try std.sys.Net.recv_from(fd, mut into, 2_048)).is_ok()
+    let _ = std.os.into_raw(move fd)
+    got
 }
 
 /// FFmpeg's connection to the gate. `hosts` are those that the operator allowed.
 priv fn rg_line(hosts: Vec<str>) -> RgLine needs { std.sys.Net } fails { std.sys.IoError } {
     let (door, port) = rg_server()?
-    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
-    std.sys.Net.set_nonblocking(client, true)?
+    let made = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let client = std.os.into_raw(move made)
+    let _ = gate_quick(client)
     let near: i32 = -1
     for _ in 0..100_000 { if near < 0 { near = gate_accept(door) } }
     gate_close(door)
     let _ = gate_quick(near)
     let pipe = GatePipe { id: 1, near, since_ms: 1, moved_ms: 1, up: std.bytes.Bytes.new(), down: std.bytes.Bytes.new() }
-    RgLine { pipe, hosts: hosts.clone(), client: std.os.into_raw(move client), got: std.bytes.Bytes.new() }
+    RgLine { pipe, hosts: hosts.clone(), client, got: std.bytes.Bytes.new() }
 }
 
 priv fn rg_end(line: RgLine) needs { std.sys.Net } {
@@ -312,11 +328,10 @@ priv fn rg_ffmpeg(program: str, first: str, form: str) -> (bool, bool, bool)
     needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Fs, std.sys.Clock, freemix.process.Processes } fails { std.sys.IoError, std.Malformed, freemix.process.ProcError } {
     let (door, gate_port) = rg_server()?
     let (camera, port) = rg_server()?
-    let mine = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
-    let sends = std.sys.Net.local_port(mine)?
-    let named = std.sys.bind_udp(std.sys.SocketAddr.parse("127.0.0.2:${sends}")?)?
-    std.sys.Net.set_nonblocking(mine, true)?
-    std.sys.Net.set_nonblocking(named, true)?
+    let bound = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+    let (mine, sends) = rg_raw(move bound)?
+    let other = std.sys.bind_udp(std.sys.SocketAddr.parse("127.0.0.2:${sends}")?)?
+    let (named, _) = rg_raw(move other)?
     let own = std.enc.hex_str(std.bytes.of_str("127.0.0.1:${port}").view_of())
     let child = freemix.process.Processes.start(freemix.process.ProcSpec { program: program.clone(), args: ["-nostdin", "-v", "error", "-rtsp_transport", "udp+tcp",
         "-rtsp_flags", "prefer_tcp+filter_src", "-i", "rtsp://127.0.0.1:${gate_port}/${GATE_KEY}${own}/x", "-f", "null", "-"] })?
@@ -324,7 +339,6 @@ priv fn rg_ffmpeg(program: str, first: str, form: str) -> (bool, bool, bool)
     let line = RgLine { pipe, hosts: [], client: -1, got: std.bytes.Bytes.new() }
     let far: i32 = -1
     let held = std.bytes.Bytes.new()
-    let packet = std.bytes.Bytes.new()
     let (here, there, closed) = (false, false, false)
     let end = std.sys.Clock.now() + 15_000_000_000
     while std.sys.Clock.now() < end {
@@ -352,15 +366,12 @@ priv fn rg_ffmpeg(program: str, first: str, form: str) -> (bool, bool, bool)
                 end = std.sys.Clock.now() + 500_000_000
             }
         }
-        packet.clear()
-        if (try std.sys.Net.recv_from(mine, mut packet, 2_048)).is_ok() { here = true }
-        if (try std.sys.Net.recv_from(named, mut packet, 2_048)).is_ok() { there = true }
+        if rg_packet(mine) { here = true }
+        if rg_packet(named) { there = true }
         std.sys.Clock.sleep(std.time.millis(1))
     }
     freemix.process.Processes.abort(child)?
-    for raw in [door, camera, far, line.pipe.near, line.pipe.far] { gate_close(raw) }
-    std.sys.Net.close_quiet(move mine)
-    std.sys.Net.close_quiet(move named)
+    for raw in [door, camera, far, line.pipe.near, line.pipe.far, mine, named] { gate_close(raw) }
     (here, there, closed)
 }
 
@@ -424,11 +435,12 @@ test "rtsp gate: what waits for a camera that does not read is limited, and FFmp
     assert w.out.len() <= RTSP_OUT_BYTES && w.out.len() > RTSP_OUT_BYTES - 100
     provide { std.sys.Net.Live } {
         let (camera, port) = rg_server()?
-        let there = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        let made = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        let there = std.os.into_raw(move made)
         let line = rg_line([])?
         line.pipe.asked = true
         line.pipe.open = true
-        line.pipe.far = std.os.into_raw(move there)
+        line.pipe.far = there
         assert gate_quick(line.pipe.far)
         // More than the system takes for a camera that is not there to read.
         for _ in 0..400 { w.out.push_str(std.text.repeat("x", 65_536)) }

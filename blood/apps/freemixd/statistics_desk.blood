@@ -314,8 +314,8 @@ priv struct SamplerState {
     meter: freemix.daemon_statistics.CapacityMeter = freemix.daemon_statistics.CapacityMeter.new()
 }
 
-priv fn desk_board(run: u64, limits: StationLimits) -> std.sync.Mutex<DeskBoard> needs { std.sys.Clock } {
-    std.sync.Mutex.new(DeskBoard { began_ns: std.sys.Clock.now(), pacer: freemix.daemon_statistics.ShowPacer.new(16_666_667), run, limits })
+priv fn desk_board(run: u64, launch: AlertLaunch) -> std.sync.Mutex<DeskBoard> needs { std.sys.Clock } {
+    std.sync.Mutex.new(DeskBoard { began_ns: std.sys.Clock.now(), pacer: freemix.daemon_statistics.ShowPacer.new(16_666_667), run, limits: launch.file_limits })
 }
 priv fn sampler_state() -> std.sync.Mutex<SamplerState> needs { std.os.Libc } { std.sync.Mutex.new(SamplerState { host: freemix.daemon_statistics.HostSampler.new(std.os.cpu_count()) }) }
 
@@ -558,7 +558,7 @@ priv fn alert_body(run: u64, notice: freemix.protocol.HealthNotification, wall_m
 
 pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): StatisticsDesk
     needs { freemix.daemon_statistics.CounterFiles, AlertSender, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
-    let board: std.sync.Mutex<DeskBoard> = desk_board(run, launch.file_limits)
+    let board: std.sync.Mutex<DeskBoard> = desk_board(run, launch)
     /// Used by one worker only; never locked together with the board.
     let sampler: std.sync.Mutex<SamplerState> = sampler_state()
 
