@@ -1805,8 +1805,8 @@ substitution_policy = "equivalent-behavior-allowed"
 
 [[features]]
 status = "exercised"
-evidence = ["freemix.preset#shortcuts: plan_shortcut_import adds, replaces, and skips identical shortcuts"]
-gap = "Settings files are exported and imported by the command line and by a page of Studio, with a preview, a conflict report and private text left out. Studio's page has not been used in a window: run the complete merge there, and check that no credential gets out."
+evidence = ["freemix.preset#shortcuts: plan_shortcut_import adds, replaces, and skips identical shortcuts", "freemix.preset#settings exchange: a file round-trips and refuses other versions, sizes and unknown fields", "freemix.preset#settings exchange: export leaves private text, places and streams behind and says so without repeating them", "freemix.preset#settings exchange: conflicts stop everything, and each strategy keeps the side it names", "freemix-cli#settings exchange: the command line changes nothing unless told to", "freemix-cli#settings exchange: a project import is rehearsed whole, and its shortcuts read back", "freemix-studio#settings exchange: the page previews, sends one edit at a time and then keeps the console settings"]
+gap = "Settings files are exported and imported by the command line and by a page of Studio, with a preview, a conflict report and private text left out. Studio's page has not been used in a window: run the complete merge there, and check that no credential gets out. No script judges a merge with the built programs or searches their export for credentials."
 capability = "Import/export settings"
 acceptance = "Merge strategy, preview changes, conflict report, secrets excluded or separately encrypted"
 [features.contract]
