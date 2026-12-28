@@ -100,7 +100,7 @@ priv fn sync_srt_run(id: u64, c: SyncCase) -> SyncSeen needs { SrtFeeds, SrtStag
             come.push_bytes(sync_picture(srt_pixels(0).len(), sent))
             sent += 1
         }
-        SrtStage.give(1, move come, sync_sound(t))
+        SrtStage.give(1, come, sync_sound(t))
         SrtFeeds.pump_once(1 + t * 33)
         if SrtFeeds.take(id, 1_600) is .Some(tick) {
             let sound = tick.sound ?? []
@@ -213,7 +213,7 @@ test "listener sync: an SRT sender whose pictures never come is heard after five
         let seen = SyncSeen {}
         let late: Vec<u8> = []
         for n in 0..SYNC_BACK_AT { late.push_bytes(sync_picture(srt_pixels(0).len(), n)) }
-        SrtStage.give(1, move late, [])
+        SrtStage.give(1, late, [])
         for t in SYNC_BACK_AT..SYNC_BACK_AT + 100 {
             SrtStage.give(1, sync_picture(srt_pixels(0).len(), t), sync_sound(t))
             SrtFeeds.pump_once(1 + t * 33)
