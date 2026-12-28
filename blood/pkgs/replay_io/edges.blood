@@ -2,10 +2,15 @@ namespace freemix.replay_io
 
 // Sound that begins or ends in the middle of a wave clicks. So a clip's sound comes up in its first 20 ms and
 // goes down in its last 20 ms, inside the clip's own time: nothing moves and no length changes. It does neither
-// where the next clip goes on with the same samples, nor where a pitch-corrected voice blends into the next one.
+// where the next clip goes on in the same recording, nor where a pitch-corrected voice blends into the next one.
 
 /// Samples in which sound comes up or goes down: 20 ms.
 pub const SOUND_EDGE: u64 = 960
+
+/// Samples by which a clip that goes on in the recording may start beside the end of the one before it. Its start
+/// is rounded to a sample and the length of the other one down to one, so at 30000/1001 and 60000/1001 every
+/// third cut misses by one, and by two at 75 percent. Any other cut is off by most of a frame.
+priv const SOUND_SLIP: i64 = 2
 
 /// A stretch of `total` samples, and which of its ends stand against something else.
 @derive(Copy, Eq, Show)
@@ -44,7 +49,7 @@ priv fn heard_camera(clip: freemix.replay.CompiledClip, policy: freemix.replay.A
     clip_camera(clip, policy)
 }
 
-/// The sound of clip `index` follows that of the clip before it without an edge.
+/// The sound of clip `index` follows that of the clip before it without an edge. See `join_sound`.
 priv fn sound_goes_on(reel: freemix.replay.CompiledReel, index: u64, policy: freemix.replay.AudioPolicy) -> bool {
     if index == 0 || index >= reel.clips.len() { return false }
     let clip = reel.clips[index]
@@ -58,7 +63,26 @@ priv fn sound_goes_on(reel: freemix.replay.CompiledReel, index: u64, policy: fre
     let out = clip_output(reel, before)
     let speed = clip.speed
     let played = out / speed.denominator * speed.numerator + out % speed.denominator * speed.numerator / speed.denominator
-    sample_at(before.source.start_ns) + played.to_i64() == sample_at(clip.source.start_ns)
+    let slip = sample_at(before.source.start_ns) + played.to_i64() - sample_at(clip.source.start_ns)
+    slip >= 0 - SOUND_SLIP && slip <= SOUND_SLIP
+}
+
+/// Where clip `index` goes on in the recording, plays the clip before it on and blends into the clip's own samples
+/// in 20 ms. A sample left out or played twice would click in a whistle. `part` starts at sample `skip` of the clip.
+priv fn join_sound(
+    s: ReplayStore, reel: freemix.replay.CompiledReel, index: u64, camera: freemix.replay.CameraId, policy: freemix.replay.AudioPolicy,
+    skip: u64, mut part: Vec<f32>,
+) needs { std.sys.Fs } fails { ReplayIoError } {
+    if skip >= SOUND_EDGE || !sound_goes_on(reel, index, policy) { return }
+    let before = reel.clips[index - 1]
+    let old: Vec<f32> = []
+    s.audio_at(camera, before.source, before.speed, false, clip_output(reel, before) + skip, part.len() / 2, mut old)?
+    let size = std.num.min<u64>(SOUND_EDGE, clip_output(reel, reel.clips[index]))
+    for k in 0..part.len() / 2 {
+        if skip + k >= size { break }
+        let level = edge_level(skip + k, size)
+        for i in 2 * k..2 * k + 2 { part[i] = (old[i].to_f64() + (part[i].to_f64() - old[i].to_f64()) * level).to_f32() }
+    }
 }
 
 priv fn clip_edges(reel: freemix.replay.CompiledReel, index: u64, policy: freemix.replay.AudioPolicy) -> SoundEdges {

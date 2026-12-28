@@ -196,8 +196,12 @@ priv fn decoded_samples(s: ReplayStore, camera: freemix.replay.CameraId, first: 
 /// How far around a moment a pitch-corrected voice may read.
 pub const DECODE_VOICE_NS: i64 = 200_000_000
 
-/// The camera and the time whose sound a clip may read for one output frame.
-priv fn sound_needed(reel: freemix.replay.CompiledReel, layer: freemix.replay.ReelLayer, policy: freemix.replay.AudioPolicy)
+/// More than the samples that `join_sound` reads before a clip.
+priv const JOIN_READ_NS: i64 = 100_000
+
+/// The camera and the time whose sound a clip may read for one output frame. `all`: also what lies outside the
+/// clip. Its last frame is played to the end, and a join plays the clip before it on.
+priv fn sound_needed(reel: freemix.replay.CompiledReel, layer: freemix.replay.ReelLayer, policy: freemix.replay.AudioPolicy, all: bool = false)
     -> Option<(freemix.replay.CameraId, i64, i64)> {
     let clip = reel.clips[layer.plan.clip_index]
     let real_time = clip.speed.is_real_time() && !clip.reverse
@@ -212,8 +216,19 @@ priv fn sound_needed(reel: freemix.replay.CompiledReel, layer: freemix.replay.Re
     let span = 1_000_000_000 * reel.frame_rate.denominator / reel.frame_rate.numerator + 1_000_000
     let wide = (span * clip.speed.numerator / clip.speed.denominator).to_i64() + 1_000_000
     let here = layer.plan.target_ns
-    let from = std.num.max<i64>(here - margin - if clip.reverse { wide } else { 1_000_000 }, clip.source.start_ns)
-    let to = std.num.min<i64>(here + margin + if clip.reverse { 1_000_000 } else { wide }, clip.source.end_ns)
+    let low = clip.source.start_ns
+    let high = clip.source.end_ns
+    if all {
+        let speed = clip.speed
+        let out = clip_output(reel, clip)
+        // Three samples for the rounding of both ends and for the sample that a slowed one leans on.
+        let played = out / speed.denominator * speed.numerator + out % speed.denominator * speed.numerator / speed.denominator + 3
+        let reach = (played / REPLAY_AUDIO_RATE * 1_000_000_000 + played % REPLAY_AUDIO_RATE * 1_000_000_000 / REPLAY_AUDIO_RATE).to_i64()
+        if clip.reverse { low = std.num.min<i64>(low, clip.source.end_ns - reach) } else { high = std.num.max<i64>(high, clip.source.start_ns + reach) }
+        if policy.variable_speed != .PitchCorrect && sound_goes_on(reel, layer.plan.clip_index, policy) { low -= JOIN_READ_NS }
+    }
+    let from = std.num.max<i64>(here - margin - if clip.reverse { wide } else { 1_000_000 }, low)
+    let to = std.num.min<i64>(here + margin + if clip.reverse { 1_000_000 } else { wide }, high)
     .Some((camera, from, to))
 }
 
@@ -254,7 +269,7 @@ priv fn decode_needed(
         if s.undecoded(layer.plan.camera_id, at_ns, at_ns + 1) is .Some(at) {
             return .Some(DecodeWant { camera: layer.plan.camera_id, at_ns: at, reverse: clip.reverse })
         }
-        let .Some((camera, from, to)) = sound_needed(reel, layer, policy) else { continue }
+        let .Some((camera, from, to)) = sound_needed(reel, layer, policy, true) else { continue }
         if s.undecoded(camera, from, to) is .Some(at) { return .Some(DecodeWant { camera, at_ns: at, reverse: clip.reverse }) }
     }
     .None
