@@ -124,9 +124,35 @@ its pictures, as it does for a managed `.mp4`.
 - With `--record-fallback-dir` the take goes on in that folder when the disk
   fails or runs low.
 
+The file is a **fragmented** MOV: its pictures and sound lie in many short
+pieces, each with its own index. FFmpeg reads and decodes it whole. **No
+editing program has opened one yet**, and some may refuse a fragmented file
+or read its sound differently. Try yours before a show. If it refuses,
+`ffmpeg -i take.mov -map 0 -c copy flat.mov` makes an ordinary MOV without
+coding anything again.
+
 A disk that stops answering may fall behind by ten seconds of pictures and
 by five seconds at the expected rate, at least 128 MiB and at most 512 MiB.
-Past either, whole fragments are left out and counted as lost.
+Past either, whole fragments are left out and counted as lost. What waits is
+held in the **memory of the daemon**, for each recorder by itself. Two
+recorders can need twice as much, up to 1 GiB:
+
+| Recording | To the disk | May wait in memory | Reached after |
+|---|---:|---:|---:|
+| `prores-lt` 1080p30 | 14 MB/s | 134 MB | 9.9 s |
+| `prores` 1080p30 | 19 MB/s | 134 MB | 6.9 s |
+| `prores-hq` 1080p30 | 29 MB/s | 146 MB | 5 s |
+| `dnxhr-hq`, `dnxhr-hqx` 1080p30 | 28 MB/s | 138 MB | 5 s |
+| `prores-hq` 1080p60 | 58 MB/s | 292 MB | 5 s |
+| `dnxhr-hq`, `dnxhr-hqx` 1080p60 | 55 MB/s | 277 MB | 5 s |
+| `prores-hq` 2160p30 | 117 MB/s | 537 MB | 4.6 s |
+| `prores-hq` 2160p60 | 233 MB/s | 537 MB | 2.3 s |
+
+A thread of its own reads the encoder's pipe, so these rates cost the show no
+time of its thread. FreeMix asks the system for a pipe of 1 MiB or more, up
+to `fs.pipe-max-size`. If the system gives less, the log has a line
+`FREEMIXD_RECORDER_PIPE`; the recording goes on, but a busy machine is then
+more likely to repeat pictures.
 
 `prores-lt`, `prores`, `prores-hq` and `dnxhr-hqx` always write 10 bits.
 
@@ -135,8 +161,12 @@ Past either, whole fragments are left out and counted as lost.
   precision than the mix.
 - With `--linear-video` and `--record-depth 10` they record the 10-bit mix.
   Every luma code reaches the encoder unchanged. The lines of chroma that
-  4:2:2 has and the mix lacks are made between its own, in 10 bits. The file
-  is tagged BT.709, or BT.2020 with HLG or PQ, as the project says.
+  4:2:2 has and the mix lacks are made between its own, in 10 bits.
+- ProRes is tagged as the project says: BT.709, or BT.2020 with HLG or PQ.
+  The file and every picture say the same.
+- `dnxhr-hqx` records BT.709 only. A DNxHR picture names its own matrix, and
+  FFmpeg always writes BT.709 there. FreeMix refuses it for a project in HLG
+  or PQ; use ProRes for that show.
 - `--record-depth 8` is refused for them, and `--record-depth 10` for
   `dnxhr-hq`.
 

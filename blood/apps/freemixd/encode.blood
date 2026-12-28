@@ -84,7 +84,10 @@ priv fn file_state(mut d: Destination, st: freemix.live_sink.SinkStatus) {
 priv fn note_opened(mut d: Destination, handle: freemix.live_sink.SinkHandle) needs { freemix.live_sink.Sinks } {
     if !d.recorder { return }
     d.newest = .Some(handle)
-    if (try freemix.live_sink.Sinks.status(handle)) is .Ok(st) { file_state(mut d, st) }
+    if (try freemix.live_sink.Sinks.status(handle)) is .Ok(st) {
+        file_state(mut d, st)
+        note_pipe(mut d, st)
+    }
 }
 
 priv fn start_encoder(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {

@@ -167,6 +167,11 @@ test "editing movie: a 10-bit mix keeps its luma codes and its colours, and an 8
                 assert mov_refusal(spec) == "dnxhr-hq requires 8 bits at the size of the show"
                 continue
             }
+            if encoder == .DnxhrHqx && deep != .Sdr {
+                // FFmpeg would say BT.709 in every picture, and readers believe the picture and not the file.
+                assert mov_refusal(spec) == "dnxhr-hqx records BT.709 only, because FFmpeg cannot mark its pictures as HLG or PQ; use prores-lt, prores or prores-hq for this show"
+                continue
+            }
             check_sink_spec(spec)?
             assert spec.frame_bytes() == 320 * 180 * 3
             let args = sink_args(spec, .None)?

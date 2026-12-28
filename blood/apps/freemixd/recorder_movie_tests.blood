@@ -97,6 +97,13 @@ test "recorder format: a 10-bit mix is recorded in its own colours and no lower 
         assert status.depth == .Some(10) && status.color == .Some(word.clone()) && status.mix_depth.is_none()
         assert !std.json.encode(status).contains("mix_depth") && recorder_format_line(1, status).ends_with("\tdepth=10\tcolor=${word}")
     }
+    // FFmpeg cannot mark a DNxHR picture as anything but BT.709.
+    assert mov_answer("/rec/a.mov", mov_formats("dnxhr-hqx", .Some(10))?)? == ""
+    for color in [freemix.live_video.DEEP_HLG, freemix.live_video.DEEP_PQ] {
+        assert mov_answer("/rec/a.mov", mov_formats("dnxhr-hqx", .Some(10))?, color)?
+            == "destination 1: dnxhr-hqx records BT.709 only, because FFmpeg cannot mark its pictures as HLG or PQ; use prores-lt, prores or prores-hq for this show"
+        assert mov_answer("/rec/a.mov", mov_formats("dnxhr-hqx")?, color)? == "destination 1: dnxhr-hqx requires a limited-range BT.709 project"
+    }
     // DNxHR HQ has 8 bits, and a 10-bit mix must not be cut down to them without a word.
     assert mov_answer("/rec/a.mov", mov_formats("dnxhr-hq", .Some(10))?)? == "destination 1: dnxhr-hq requires 8 bits at the size of the show"
 }

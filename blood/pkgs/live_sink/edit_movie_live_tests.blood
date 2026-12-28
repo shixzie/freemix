@@ -181,7 +181,7 @@ test "editing movie: eight neighbouring luma codes of a 10-bit mix are eight cod
         defer std.test.TempDir.close_quiet(move tmp)
         let root = std.test.TempDir.path(tmp)
         let caps = Sinks.probe()?
-        for (encoder, deep, transfer) in [(SinkEncoder.ProresLt, SinkDeep.Sdr, "bt709"), (.Prores, .Hlg, "arib-std-b67"), (.ProresHq, .Pq, "smpte2084"), (.DnxhrHqx, .Hlg, "arib-std-b67")] {
+        for (encoder, deep) in [(SinkEncoder.ProresLt, SinkDeep.Sdr), (.Prores, .Hlg), (.ProresHq, .Pq), (.DnxhrHqx, .Sdr)] {
             if !caps.has_encoder(encoder) || !caps.mov {
                 assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
                 continue
@@ -205,8 +205,17 @@ test "editing movie: eight neighbouring luma codes of a 10-bit mix are eight cod
             let size: u64 = 320 * 180 * 4
             assert planes.len() == 8 * size
             for n in 0..8 { for at in [0u64, 57_600, 115_198] { assert std.bytes.load_u16_le(planes, n * size + at).to_u64() == 500 + n } }
-            let info = text_of(tool("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=pix_fmt,color_transfer", "-of", "default=nw=1", path.clone()])?)
-            assert info.contains("pix_fmt=yuv422p10le") && info.contains("color_transfer=${transfer}")
+            // The file and each of its pictures say it, and a reader may go by either.
+            let (primaries, transfer, space) = deep.tags()
+            for entries in ["stream", "frame"] {
+                let info = text_of(tool("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "${entries}=pix_fmt,color_space,color_primaries,color_transfer", "-of", "default=nw=1", path.clone()])?)
+                let count = if entries == "stream" { 1u64 } else { 8 }
+                for field in ["pix_fmt=yuv422p10le", "color_space=${space}", "color_primaries=${primaries}", "color_transfer=${transfer}"] {
+                    let found = 0u64
+                    for line in std.text.split(info, "\n") { if line.trim() == field { found += 1 } }
+                    assert found == count
+                }
+            }
         }
     } } }
 }

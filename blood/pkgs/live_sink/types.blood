@@ -262,6 +262,9 @@ pub struct SinkStatus {
     /// because it was `RECORD_BEHIND_S` behind.
     pub unsynced_frames: u64 = 0
     pub lost_frames: u64 = 0
+    /// What the pipe of a recording for editing should hold at least, and what the system gave, if it says so.
+    pub pipe_wanted: u64 = 0
+    pub pipe_bytes: u64 = 0
 }
 
 /// Seconds of ticks missed by a stalled show that an output makes up for with silent repeats of its

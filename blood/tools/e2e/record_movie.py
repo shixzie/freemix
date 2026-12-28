@@ -209,7 +209,8 @@ def faults(codec, name, encoder, room, spare):
     lost = between(judge, parts[0], parts[1])
     note("%s: %s pictures found; lost: %s with the killed encoder (told %d), %s at the change of disks, %d with the torn tail" % (
         codec, [len(p) for p in parts], lost, missing, between(judge, parts[1], parts[2]), had - len(parts[2])))
-    check("the killed encoder cost the pictures that the daemon tells", lost is not None and lost > 0 and abs(lost - missing) <= 3, (lost, missing))
+    # Exact: slot 1 has a picture for every tick, and `between` counts ticks, so a picture that either file repeats changes nothing.
+    check("the killed encoder cost the pictures that the daemon tells", lost is not None and lost > 0 and lost == missing, (lost, missing))
     check("the change of disks cost none", between(judge, parts[1], parts[2]) == 0)
     check("the torn tail cost the pictures of one fragment and no other", len(parts[2]) == had - gone and 0 < gone <= 9 and parts[2] == held[:had - gone], (had, gone, len(parts[2])))
     rows = session_rows([room, spare])

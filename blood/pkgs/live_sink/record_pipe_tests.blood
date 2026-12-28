@@ -1,0 +1,167 @@
+namespace freemix.live_sink
+
+// The encoder's pipe on the reader's thread, with the disk's workers, as in the daemon. The owner of the sinks never
+// touches the bytes, so nothing here depends on how often it looks.
+
+priv const RP_PICTURE: u64 = 2_000_000
+
+/// One picture of two megabytes, all of the same byte.
+priv fn rp_fragment(n: u64) -> Vec<u8> fails { freemix.record.RecError } {
+    let frames: Vec<freemix.record.Fmp4Sample> = [freemix.record.Fmp4Sample { duration: 3000, size: RP_PICTURE.to_u32(), flags: freemix.record.FMP4_SAMPLE_FLAG_KEYFRAME }]
+    let picture = freemix.record.Fmp4FragmentTrack.new(1, 3000 * n, frames, Vec.filled(RP_PICTURE, (n + 1).to_u8()))?
+    freemix.record.build_fragment(n.to_u32() + 1, [picture])?
+}
+
+priv fn rp_movie(pictures: u64) -> Vec<u8> fails { freemix.record.RecError } {
+    let all = rd_init()?
+    for n in 0..pictures { all.push_bytes(rp_fragment(n)?) }
+    all
+}
+
+/// What became of a recording whose encoder is `script`.
+priv struct RpEnd { taken: bool = false, seen: RecordPipe = RecordPipe {}, view: RecordView = RecordView {} }
+
+/// Starts the child, hands its pipe over and only waits. With `cut_at` the encoder is given up once that many frames are written.
+priv fn rp_run(spec: SinkSpec, script: str, arg: str, sounds: u64, cut_at: u64) -> RpEnd
+    needs { freemix.process.Processes, RecordDesk, std.sys.Clock } fails { freemix.process.ProcError } {
+    let f = record_feed(RecordDesk.begin(spec, spec.recording ?? RecordPlan {}), spec)
+    // As in a show, where the sound of a tick is there before FFmpeg can have made a picture of it.
+    for n in 0..sounds { let _ = RecordDesk.hold(f.id, rd_sound(n)) }
+    let proc = freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: "/bin/sh", args: ["-c", script.clone(), "sh", arg.clone()].to_vec(), stdout: true, stdout_bytes: MOVIE_PIPE_LEAST
+    })?
+    let out = RpEnd { taken: hand_over(mut f, spec, proc) }
+    for _ in 0..6000 {
+        out.seen = RecordDesk.pipe(f.id)
+        out.view = RecordDesk.look(f.id)
+        if out.view.ended { break }
+        if cut_at > 0 && out.view.frames >= cut_at { close_feed(mut f) }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let _ = try freemix.process.Processes.abort(proc)
+    RecordDesk.leave(f.id)
+    out
+}
+
+/// `rp_run` beside a reader and a worker, which end with it.
+priv fn rp_desk(spec: SinkSpec, script: str, arg: str, sounds: u64, cut_at: u64) -> RpEnd
+    needs { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock, std.sys.Fs, VolumeSys, std.tasks.Tasks } fails { freemix.process.ProcError } {
+    provide { freemix.process.Processes.Posix, RecordDesk.Live } {
+        let got = scope {
+            let reader = fork { record_reader() }
+            let worker = fork { provide { Volume.Posix } { record_worker() } }
+            let ran = try rp_run(spec, script, arg, sounds, cut_at)
+            RecordDesk.close()
+            let _ = std.tasks.Task.join(move reader)
+            let _ = std.tasks.Task.join(move worker)
+            ran
+        }
+        got?
+    }
+}
+
+priv bundle RpRig = { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock.Live, std.sys.SystemFs, VolumeSys, std.tasks.PoolTasks }
+
+test "recorder pipe: the reader takes a movie of megabytes to a picture while its owner does nothing" {
+    provide { RpRig } {
+        let tmp = std.test.TempDir.with_prefix("pipe-whole")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        let movie = rp_movie(24)?
+        std.sys.Fs.write("${root}/movie", movie)?
+        let end = rp_desk(rd_spec("${root}/take.mp4"), "exec cat \"$$1\"", "${root}/movie", 24, 0)?
+        assert end.taken && end.seen.over && !end.seen.bad && end.seen.lost == 0 && end.seen.moved_ns > 0
+        assert end.view.ended && end.view.whole && end.view.frames == 24 && end.view.lost == 0 && end.view.trouble is .None
+        // Byte for byte, with an index after it.
+        let written = std.sys.Fs.read("${root}/take.mp4")?
+        assert written.len() > movie.len() && written[0..movie.len()].to_vec() == movie
+        // Each picture has its own sound: the reader got it from the desk.
+        let sound = std.sys.Fs.read("${root}/take.wav")?
+        assert sound.len() == PCM_HEADER + 24 * 9600
+        for n in [0u64, 11, 23] {
+            let expect = std.bytes.Bytes.with_capacity(3)
+            freemix.record.encode_wav_sample(.Pcm24, 0.001f32 * (n + 1).to_f32(), mut expect)
+            assert sound[PCM_HEADER + n * 9600..PCM_HEADER + n * 9600 + 3].to_vec() == std.bytes.Bytes.into_vec(move expect)
+        }
+    }
+}
+
+test "recorder pipe: an encoder that is given up leaves what it wrote, and a torn end is no whole movie" {
+    provide { RpRig } {
+        let tmp = std.test.TempDir.with_prefix("pipe-cut")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        let movie = rp_movie(4)?
+        std.sys.Fs.write("${root}/movie", movie)?
+        std.sys.Fs.write("${root}/torn", movie[0..movie.len() - 100].to_vec())?
+        // It holds its pipe open for as long as it lives, so only the word of the owner can end the recording.
+        let hung = "cat \"$$1\"; exec sleep 100"
+        let whole = rp_desk(rd_spec("${root}/a.mp4"), hung, "${root}/movie", 4, 4)?
+        assert whole.view.ended && whole.view.whole && whole.view.frames == 4
+        let torn = rp_desk(rd_spec("${root}/b.mp4"), hung, "${root}/torn", 4, 3)?
+        assert torn.view.ended && !torn.view.whole && torn.view.frames == 3
+        // The same without a word: the pipe ends in the middle of a fragment.
+        let died = rp_desk(rd_spec("${root}/c.mp4"), "exec cat \"$$1\"", "${root}/torn", 4, 0)?
+        assert died.seen.over && died.view.ended && !died.view.whole && died.view.frames == 3
+        // Sound without its picture is no whole recording either.
+        let mute = rp_desk(rd_spec("${root}/d.mp4"), "exec cat \"$$1\"", "${root}/movie", 5, 0)?
+        assert mute.view.ended && !mute.view.whole && mute.view.frames == 4
+    }
+}
+
+test "recorder pipe: what is no movie is said, and is still read so that the encoder can end" {
+    provide { RpRig } {
+        let tmp = std.test.TempDir.with_prefix("pipe-bad")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        // Far more than a pipe holds, and the last line only comes if all of it was read.
+        let end = rp_desk(rd_spec("${root}/take.mp4"), "head -c 5000000 /dev/zero && echo end > \"$$1\"", "${root}/end", 0, 0)?
+        assert end.taken && end.seen.over && end.seen.bad && end.view.ended && end.view.frames == 0
+        assert std.sys.Fs.read_text("${root}/end")? == "end\n"
+    }
+}
+
+test "recorder pipe: its size follows the codec's rate and the system's limit, and only a recording for editing asks" {
+    provide { std.sys.MemFs } {
+        let spec = edit_mov(.ProresHq)
+        spec.width = 1920
+        spec.height = 1080
+        spec.fps_num = 60
+        // Fifty milliseconds of 58 MB/s.
+        assert movie_pipe_bytes(spec) == MOVIE_PIPE_LEAST && movie_pipe_least(spec) == MOVIE_PIPE_LEAST
+        std.sys.Fs.make_dir_all("/proc/sys/fs")?
+        for (limit, bytes) in [("16777216\n", 2_916_000u64), ("1048576\n", 1_048_576), ("65536\n", 65_536), ("none", 1_048_576)] {
+            std.sys.Fs.write("/proc/sys/fs/pipe-max-size", std.bytes.of_str(limit))?
+            assert movie_pipe_bytes(spec) == bytes
+        }
+        std.sys.Fs.write("/proc/sys/fs/pipe-max-size", std.bytes.of_str("33554432"))?
+        spec.width = 3840
+        spec.height = 2160
+        assert movie_pipe_bytes(spec) == 11_664_000
+        assert movie_pipe_bytes(rd_spec("/rec/a.mp4")) == 0 && movie_pipe_least(rd_spec("/rec/a.mp4")) == 0
+    }
+}
+
+test "recorder pipe: a killed ProRes encoder leaves the same with the reader and the workers as without them" {
+    provide { HostRig, std.tasks.PoolTasks } { provide { freemix.process.Processes.Posix } { provide { KilledEncoder(60), RecordDesk.Live } { provide { Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let caps = Sinks.probe()?
+        if !caps.prores || !caps.mov {
+            assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+            return
+        }
+        let tmp = std.test.TempDir.with_prefix("fmmovkill")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        let done = scope {
+            let reader = fork { record_reader() }
+            let worker = fork { provide { Volume.Posix } { record_worker() } }
+            let checked = try check_killed(fault_mov(.Prores, root), root)
+            RecordDesk.close()
+            let _ = std.tasks.Task.join(move reader)
+            let _ = std.tasks.Task.join(move worker)
+            checked.is_ok()
+        }
+        assert done
+    } } } }
+}

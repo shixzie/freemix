@@ -67,6 +67,11 @@ priv fn check_deep(spec: SinkSpec) fails { SinkError } {
     if spec.deep is .None { return }
     if spec.encoder == .VideoToolbox { bad("VideoToolbox encodes H.264 in 8 bits only; choose HEVC for 10 bits")? }
     if spec.picture.is_some() { bad("a 10-bit output has the size of its source")? }
+    // Every DNxHR picture says its own matrix, and readers believe it. FFmpeg's encoder has no option for it and always
+    // says BT.709, whatever the file says (7.1 and 9.1).
+    if spec.encoder == .DnxhrHqx && spec.deep != .Some(.Sdr) {
+        bad("dnxhr-hqx records BT.709 only, because FFmpeg cannot mark its pictures as HLG or PQ; use prores-lt, prores or prores-hq for this show")?
+    }
     if spec.target is .Rtmp { .. } | .Cmaf { .. } { bad("10 bits are offered for recordings, SRT and HLS")? }
 }
 
