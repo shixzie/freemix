@@ -862,7 +862,7 @@ pictures. A second queue received the software return throughout.
 
 **Already proven.** Real Chromium and Firefox, up to eight guests (`rtc_daemon.sh`), behind symmetric routers with coturn, over TCP and with loss (`rtc_nat.sh`). Separation of channels, guest to guest in 280 to 365 ms (`intercom_daemon.sh`). Real SIP phones baresip and linphonec, and kamailio (`sip_daemon.sh`, passed three times). Safari never.
 
-**Known not to be met.** There is no simulcast, and a guest's camera reaches the show with at most 12 pictures a second. Earlier builds passed three eight-guest 1080p30 loopback runs at 4 Mbit/s. Capacity on the current build remains unverified.
+**Known not to be met.** There is no simulcast. The cameras of all guests share 96 pictures a second, at most 30 each, so eight guests get about 12 each. Earlier builds passed three eight-guest 1080p30 loopback runs at 4 Mbit/s. Capacity on the current build remains unverified.
 
 **Steps**
 
@@ -1129,7 +1129,10 @@ Row: IN-028.
 **USB control on Linux.** Grant capture and PTZ separately. For example,
 `--native-media --allow-capture 1 --ptz-uvc 1=/dev/video2` requires
 input 1 to match the UVC bus and camera identity (`v4l2:BUS#CARD` or
-bridge `BUS/0`). Use the actual node for the rig. Confirm that another
+bridge `BUS/0`). Use the actual node for the rig. The daemon asks
+each control for the volatile flag, which the kernel's uvcvideo driver
+does not set in the versions read, so a real camera is likely to be refused;
+write down the reason that it gives. Confirm that another
 node, a different bus and a missing capture grant are refused. Check
 reported absolute ranges, steps and readback for each supported axis.
 Measure travel after Stop even if the application reports completion.
@@ -1304,7 +1307,7 @@ Rows: OR-011, SW-004, SW-012.
 1. `$R display inventory`. Names, modes and HDR state agree with the system.
 2. `$R display set 1 display=id:ID,source=program,mode=1920x1080@60,scaling=fit,hdr=auto`, then `fill`, `stretch`, `1:1`.
 3. Both displays show different sources for an hour. No desktop, bar or cursor is seen; move the mouse over them.
-4. Press Escape. Write down what it does and to which display.
+4. With an output's window in front, press Escape. In the code this stops the whole daemon, with its streams and recordings, so do it on a test show. Write down what happens, and start the show again for the next step.
 5. Pull each cable; switch the display off; change the order; let the computer sleep and wake.
 6. The projector with another resolution.
 7. Send a display a flash and a beep; measure the time between them.
@@ -1391,7 +1394,7 @@ Rows: IN-015, IN-017, IN-018, IN-019, OR-009, OR-005 (path).
 
 **Steps**
 
-1. `--srt-input 3=listener:0.0.0.0:9000 --allow-network-input 3` on one, a sender on the other machine; the passphrase is in the project. Then caller. Loss of 1 and 5 % with `tc netem`.
+1. `--srt-input 3=listener:192.0.2.10:9000` on one, with that machine's own address, and a sender on the other machine; the passphrase is in the project. Do not add `--allow-network-input 3`: the daemon refuses both grants for one input. Then caller. Loss of 1 and 5 % with `tc netem`.
 2. Two hours, then compare sound and picture as in 3.1.
 3. A real IP camera with a login: `--network-secret NAME=FILE`. Pull its power.
 4. OMT: machine A `--omt-output 1=192.0.2.10:6400 --omt-allow-peer 192.0.2.11 --omt-advertise`; machine B `--omt-input 4=192.0.2.10:6400`. Then by discovery: `--omt-discovery IP:PORT` and `--omt-input 4=NAME@192.0.2.10`.
@@ -1601,7 +1604,7 @@ dist/freemix-verify catalogs check /tmp/texts ..      # every .po against the so
 msgfmt --check -o /dev/null locale/ar.po
 ```
 
-The export covers the CLI, the pages and Studio. `ar.po` leaves Studio's windows out, and says so in its header.
+The export covers the CLI, the pages and Studio. `ar.po` covers a part of Studio's windows, and its header says so; what is missing appears in English.
 
 **Pass.** `catalogs check` accepts the file with all texts translated. Both reviewers have gone through every line of 9.2, and every correction is in or answered. **Script.** The layout and catalogue scripts; after corrections run them again. None judges meaning.
 
@@ -1809,7 +1812,7 @@ Where a limit names something that is still engineering work, the row cannot pas
 | IN-025 | Virtual inputs/aliases | exercised | 3.1 | S: 0 effects of a change in one alias on the other, for each of the five properties |
 | IN-026 | Input lifecycle | exercised | 1.1 page 39, 3.1, 12.3 | S: each of the 11 actions done and undone once on air; 0 pictures of another source |
 | IN-027 | Per-input triggers | exercised | 1.1 page 24 | S: each of the 12 triggers fires exactly once, within 1 frame of its moment |
-| IN-028 | PTZ cameras | adapter | 3.5; Studio includes mouse, arrow and Mac controller nudges and Preview positions. Verify the native controller, physical recall and stops. UVC PTZ remains open. | P: stops within 200 ms of the stop request; preset within 0.5 degrees in 10 of 10; `unknown` after a lost answer |
+| IN-028 | PTZ cameras | adapter | 3.5; Studio includes mouse, arrow and Mac controller nudges and Preview positions. Verify the native controller, physical recall and stops. USB control on Linux exists behind a grant, but its check asks for a flag that the kernel's uvcvideo driver does not set, so expect a refusal. | P: stops within 200 ms of the stop request; preset within 0.5 degrees in 10 of 10; `unknown` after a lost answer |
 | IN-029 | Open meeting guests | adapter | 2.4, 7.1 | S: each way of joining, 5 of 5; P: back within 15 s after a change of network |
 | IN-030 | Archived-format inputs | exercised | needs no sitting: engineering work left (only the first picture of a Flash movie is imported; never run on Windows) | S: 0 silent losses: every part left out is in the report |
 | SW-001 | Main preview/program switcher | exercised | 1.3, 4 | S: every cut on one frame, 100 of 100; four surfaces show the same state within 200 ms |
@@ -1870,7 +1873,7 @@ Where a limit names something that is still engineering work, the row cannot pas
 | OR-015 | Playlist automation | exercised | 12.3, 4 | C: joined at most 0.20 s late; 200 of 200 items in 24 h in order |
 | OR-016 | Direct network-source recording | adapter | 8.2, 8.6 | S: 0 changed bytes between the source's and the recorded packets |
 | OR-017 | LiveLAN | exercised | 2.5, 7.4, 12.2; a protected transport is engineering work | S: delay 10 s, P: at most 15 s; reported bandwidth within 10 %; Program 0 skipped with full seats |
-| RC-001 | Up to eight encrypted browser guests | adapter | 2.4, 7.1, 11; simulcast and a guest camera above 12 pictures a second are engineering work | S: 8 guests for 2 h; P: delay below 400 ms one way; back within 15 s; judge Security |
+| RC-001 | Up to eight encrypted browser guests | adapter | 2.4, 7.1, 11; simulcast and a full rate for eight guest cameras are engineering work | S: 8 guests for 2 h; P: delay below 400 ms one way; back within 15 s; judge Security |
 | RC-002 | Guest audio/return/talkback | exercised | 2.4, 5.3 | S: own voice below -60 dBFS in the return; judge Sound for echo |
 | RC-003 | Guest manager and chat | exercised | 2.4; kept chat history is engineering work | S: 0 messages to the wrong person in 100; device state true, 10 of 10 |
 | RC-004 | Keyboard and mouse shortcuts | exercised | 1.3 | S: 100 of 100 presses act once; 0 while typing in a field |
@@ -1895,9 +1898,10 @@ Where a limit names something that is still engineering work, the row cannot pas
 
 An earlier version of this document listed 28 places where `gap` in `roadmap.toml` was behind the tree. The ledger was rewritten on 24 December (`40ec0db4`, `fb48288b`), and the words quoted there are gone from it. The last two, in GX-006 and RC-014, were corrected on 28 December 2026.
 
-Three more, not in `roadmap.toml`:
+Four more, not in `roadmap.toml`:
 
 - Sitting 4, step 7, asks for a T-bar on a controller, and its list of things to bring names a MIDI T-bar. No control surface can move the T-bar: a fader drives a strip, a bus, Master, an aux bus or a strip group (`SurfaceFader` in `blood/pkgs/automation/surface_config.blood`). Until that exists, do the step with the T-bar on Studio's page Secondary Mixes.
+- That page moves the T-bars of mixes 2 to 16 only. The main mix has one through vMix clients and the remote CLI: `$R mix tbar-start 1 fade`, then `tbar-position 1 5000`, and `tbar-commit 1` or `tbar-cancel 1`.
 - `adapter_daemon.sh` proves that the AJA and Bluefish444 programs only shake hands and refuse with the word `driver`; the release leaves both out.
 - `blood/tools/package/macos/layout.tsv` lists the other files besides the three that `studio-bundle` writes. `package.py app` adds them (step 2 of 1.9). Verify the signed AV worker can load the required libraries under the hardened runtime. The bundle does not include FFmpeg or grant a library validation exception.
 
