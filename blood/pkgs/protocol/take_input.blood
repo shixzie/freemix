@@ -1,0 +1,13 @@
+namespace freemix.protocol
+
+/// A cut has no length, and everything else has one.
+priv fn validate_take_input(input: WireInputId, kind: Option<AutoTransitionKind>, duration_frames: u32) fails { WireError } {
+    if input.value == 0 { fail WireError.InvalidField { field: "input", value: "0" } }
+    if kind.is_none() {
+        if duration_frames != 0 { fail WireError.OutOfBounds { field: "duration_frames", value: duration_frames.to_u64(), maximum: 0 } }
+        return
+    }
+    if duration_frames == 0 || duration_frames > 3_600 {
+        fail WireError.OutOfBounds { field: "duration_frames", value: duration_frames.to_u64(), maximum: 3_600 }
+    }
+}

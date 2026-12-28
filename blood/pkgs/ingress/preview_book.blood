@@ -103,6 +103,22 @@ fn PreviewBook.swap(mut book: PreviewBook, mix: u8) {
     }
 }
 
+/// The caller put a named source on Program. Preview gets what Program showed, and keeps its own if the source was there already.
+fn PreviewBook.take(mut book: PreviewBook, mix: u8, source: freemix.protocol.WireSecondaryMixSource) {
+    for row in mut book.rows {
+        if row.mix != mix { continue }
+        if !(row.program_known && row.program == .Some(source)) {
+            row.preview = row.program
+            row.preview_known = row.program_known
+            row.preview_read = row.program_read
+        }
+        row.program = .Some(source)
+        row.program_known = true
+        row.program_read = false
+        row.own = true
+    }
+}
+
 /// The caller changed the mix, or something that they began will. 0: any mix.
 pub fn PreviewBook.lose(mut book: PreviewBook, mix: u8) {
     for row in mut book.rows {
@@ -119,6 +135,7 @@ pub fn PreviewBook.follow(mut book: PreviewBook, payload: freemix.protocol.Comma
         .SelectPreview { input } => book.put(1, .Input(input)),
         // The show names the destination of a transition as its Program from the start.
         .Cut | .Fade { .. } | .Transition { .. } => book.swap(1),
+        .TakeInput { input, .. } => book.take(1, .Input(input)),
         .Bank { operation } => book.follow_bank(operation),
         .Playlist { operation: .Set { .. } | .Times { .. } } => {},
         // What these set going takes inputs by itself, now or later.
@@ -151,7 +168,8 @@ fn PreviewBook.follow_bank(mut book: PreviewBook, operation: freemix.protocol.Ba
     }
 }
 
-/// The mixes whose Preview the command puts on air. A T-bar is no take: it moves under the operator's hand.
+/// The mixes whose Preview the command puts on air. A T-bar is no take: it moves under the operator's hand. `TakeInput` names
+/// its picture, so it is good on every Preview.
 priv fn taken_mixes(payload: freemix.protocol.CommandPayload) -> Vec<u8> {
     let out: Vec<u8> = []
     match payload {

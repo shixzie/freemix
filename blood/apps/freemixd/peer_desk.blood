@@ -225,7 +225,7 @@ fn PeerDesk.end_first(mut d: PeerDesk, done: Result<freemix.protocol.CommandResu
 priv fn goes_with_others(call: PeerCall) -> bool {
     call.lut.is_none() && call.zones.is_empty() && call.command.payload is .SelectPreview { .. } | .Cut | .Fade { .. } | .Transition { .. } | .SetFadeToBlack { .. }
         | .SetOverlay { .. } | .RenameInput { .. } | .ReorderInputs { .. } | .Mixer { .. } | .Title { .. } | .Scene { .. } | .OverlayDesk { .. }
-        | .MultiviewSet { .. } | .AudioRoute { .. }
+        | .MultiviewSet { .. } | .AudioRoute { .. } | .TakeInput { .. }
 }
 
 /// Gives the writer the first few that wait, prepared one on the other. The first that cannot be told now what becomes

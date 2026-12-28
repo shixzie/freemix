@@ -1157,6 +1157,8 @@ pub enum CommandPayload {
     Redo { expected_edit: u64 }
     SetEditLock { scope: EditLockScope, locked: bool }
     FadeToBlackSettings { operation: FadeToBlackSettingsCommand }
+    /// Puts a named source on Program in one revision. `kind` absent: a cut, with a duration of 0.
+    TakeInput { input: WireInputId, kind: Option<AutoTransitionKind>, duration_frames: u32 }
 }
 
 pub fn CommandPayload.token(payload: CommandPayload) -> str {
@@ -1222,6 +1224,7 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .Redo { .. } => "redo",
         .SetEditLock { .. } => "set_edit_lock",
         .FadeToBlackSettings { operation } => operation.token(),
+        .TakeInput { .. } => "take_input",
     }
 }
 
@@ -1378,6 +1381,7 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
             _ => (),
         },
         .SetEditLock { scope, .. } => validate_lock_scope(scope)?,
+        .TakeInput { input, kind, duration_frames } => validate_take_input(input, kind, duration_frames)?,
         _ => (),
     }
 }

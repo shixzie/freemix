@@ -444,6 +444,7 @@ pub fn command_payload_to_engine_plan(
         },
         .ClearLogicalOutput { slot } => .Ok(ControlCommandPlan { commands: [.DisableLogicalOutput { slot: slot.number }] }),
         .FadeToBlackSettings { operation } => fade_settings_plan(operation),
+        .TakeInput { input, kind, duration_frames } => take_input_plan(input, kind, duration_frames, show),
         .SetDisplayOutput { slot, config } => {
             if !config.is_valid() {
                 return .Err(ControlRefusal.invalid("display", "invalid_display", "invalid display configuration"))
@@ -716,6 +717,7 @@ pub fn payload_required_action(
         | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } | .ClearDisplayOutput { .. }
         | .Undo { .. } | .Redo { .. } | .FadeToBlackSettings { .. } => freemix.auth.Action.EditProject,
         .SetEditLock { .. } => .SetEditLock,
+        .TakeInput { kind, .. } => take_input_action(kind),
         .Playlist { operation: .Set { .. } | .Times { .. } } => .EditProject,
         .Playlist { .. } => freemix.auth.Action.PlaylistControl,
         .Replay { operation } => match operation {
@@ -740,6 +742,7 @@ pub fn payload_permitted_for_role(
         .Some(value) => value,
         .None => return false,
     }
+    if payload is .TakeInput { input, .. } && !payload_permitted_for_role(role, .SelectPreview { input }) { return false }
     let action = payload_required_action(payload)
     freemix.auth.Policy.production().can_role(
         auth_role,
