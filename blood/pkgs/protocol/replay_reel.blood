@@ -810,7 +810,7 @@ pub struct ReelEdit {
 /// one of its clips has the sound off, the sound of every clip is said: a clip without a word keeps what it has.
 pub fn ReelSpec.changed_to(read: ReelSpec, name: str, clips: Vec<ReelClip>) -> ReelEdit {
     let next = clips.clone()
-    if read.clips.any { c => c.sound == .Some(false) } { for c in mut next { c.sound = .Some(c.sound ?? true) } }
+    if read.clips.any({ c => c.sound == .Some(false) }) { for c in mut next { c.sound = .Some(c.sound ?? true) } }
     ReelEdit { reel: read.id, base: .Read { fingerprint: read.fingerprint() }, name: name.clone(), clips: next }
 }
 
