@@ -289,7 +289,8 @@ test "web inputs: a refused look says in both languages what is wrong with it, a
                 ("&opacity=9&mask-x=%&mask-y=0&mask-width=9&mask-height=9", 400, "Request rejected.", "Solicitud rechazada."),
             ]
             for (body, status, en, es) in cases {
-                for (lang, words) in [("en", en), ("es", es)] {
+                for lang in ["en", "es"] {
+                    let words = if lang == "es" { es.clone() } else { en.clone() }
                     let res = server.call(post("/action?lang=${lang}", editor, "csrf=${key}&page=/inputs&${look}${body}"))
                     let html = res.body_text() ?? ""
                     if res.status != status || !html.contains("<h1>${words}") { assert "${lang} ${body}: ${res.status} ${html}" == "" }
