@@ -62,7 +62,7 @@ pub struct VmixPull {
     pub kind: freemix.protocol.ManualTransitionKind
     pub from: freemix.protocol.WireInputId
     pub to: freemix.protocol.WireInputId
-    /// When the last value came.
+    /// When the last value came. Of an end that is sent more than once, the first.
     pub at_ms: u64
     /// Somebody else ended it. Nothing is sent before the controller has come to an end or rested.
     pub over: bool = false
@@ -91,7 +91,9 @@ fn VmixPresets.passes_over(mut p: VmixPresets, value: u64, held: Option<freemix.
     if !pull.over && held is .Some(bar) && bar.kind == pull.kind && bar.from == pull.from && bar.to == pull.to { return false }
     if !pull.over { freemix.server.ProductionHost.vmix_note(VMIX_PULL_WORDS) }
     let ended: Option<u64> = if value == 0 || value == 255 { .Some(value) } else { .None }
-    p.pull = .Some(VmixPull { at_ms: now_ms, over: true, ended, ..pull })
+    // The end sent again does not begin the time anew: whoever presses a button for it now and then gets his take.
+    let at_ms = if pull.ended.is_some() { pull.at_ms } else { now_ms }
+    p.pull = .Some(VmixPull { at_ms, over: true, ended, ..pull })
     true
 }
 

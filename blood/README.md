@@ -378,9 +378,10 @@ The vMix function `SetFader` moves the T-bar of the main mix. If somebody
 else finishes or cancels that T-bar during a pull, the controller's next
 values are answered with OK and change nothing, and the daemon's log says
 so once. The controller counts again after it has sent 0 or 255, or after
-10 seconds without a value. That 0 or 255 changes nothing either, also
-when it is sent again within 10 seconds. vMix, as far as we know, would
-mix back to the old picture there; we have not tried it on vMix itself.
+10 seconds without a value. That 0 or 255 changes nothing either, and
+the same value sent again counts only from 10 seconds after the first
+one. vMix, as far as we know, would mix back to the old picture there;
+we have not tried it on vMix itself.
 
 Two limits. After 10 seconds without a value, the next `SetFader` value
 acts on whatever T-bar is there, also on another operator's, and if none

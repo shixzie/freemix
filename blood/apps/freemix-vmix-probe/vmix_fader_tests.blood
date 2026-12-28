@@ -35,13 +35,13 @@ test "vmix compat: when somebody else finishes the T-bar, the rest of a controll
         assert none == -1 && vf_pull(100, 1_000, mut presets) && vf_look()? == (program, preview, 3_921) && vf_said() == 0
         assert vf_other("finish", .SecondaryMixCommitTBar { number }) && vf_look()? == (preview, program, -1)
         let revision = freemix.ingress.Authority.snapshot()?.revision
-        // Each value begins the ten seconds anew, and the end does not cut back, however often it is sent.
-        for (value, now) in [(200u64, 1_100u64), (254, 11_099), (255, 21_098), (255, 21_150), (255, 31_149)] {
+        // Each value begins the ten seconds anew up to the first end. The end does not cut back, nor does it when it is sent again.
+        for (value, now) in [(200u64, 1_100u64), (254, 11_099), (255, 21_098), (255, 21_150), (255, 31_090)] {
             assert vf_pull(value, now, mut presets) && vf_look()? == (preview, program, -1)
         }
         assert freemix.ingress.Authority.snapshot()?.revision == revision && vf_said() == 1
         // From its end on the controller counts again, as it does after an end of its own.
-        assert vf_pull(128, 31_200, mut presets) && vf_look()? == (preview, program, 5_019)
+        assert vf_pull(128, 31_097, mut presets) && vf_look()? == (preview, program, 5_019)
         assert vf_pull(255, 31_300, mut presets) && vf_look()? == (program, preview, -1)
         assert vf_pull(254, 31_400, mut presets) && vf_look()? == (program, preview, 9_960)
         assert vf_pull(0, 31_500, mut presets) && vf_look()? == (program, preview, -1) && vf_said() == 1
@@ -81,5 +81,17 @@ test "vmix compat: a value counts again ten seconds after the last one, and one 
         assert vf_pull(128, 20_999, mut presets) && vf_look()? == (program, preview, 5_019)
         // A hand may rest as long as it likes on a T-bar that nobody has touched.
         assert vf_pull(200, 90_000, mut presets) && vf_look()? == (program, preview, 7_843) && vf_said() == 1
+    } } }
+}
+
+test "vmix compat: a button that always sends 255 takes again ten seconds after its first ignored press, however often it is pressed" {
+    provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
+        let number = freemix.protocol.WireMixNumber { number: 1 }
+        let presets = freemix.api.VmixPresets.new()
+        let (program, preview, _) = vf_look()?
+        assert vf_pull(100, 1_000, mut presets) && vf_other("finish", .SecondaryMixCommitTBar { number })
+        for now in [1_100u64, 4_100, 7_100, 11_099] { assert vf_pull(255, now, mut presets) && vf_look()? == (preview, program, -1) }
+        assert vf_pull(255, 11_100, mut presets) && vf_look()? == (program, preview, -1)
+        assert vf_pull(255, 14_100, mut presets) && vf_look()? == (preview, program, -1) && vf_said() == 1
     } } }
 }
