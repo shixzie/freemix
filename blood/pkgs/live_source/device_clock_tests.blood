@@ -14,13 +14,17 @@ test "device clock: sixteen discrete channels share one phase, including a frame
         ScreenScript.send(child, initial[initial.len() - 3..])
         wide_later(0)
         assert Sources.read(id, 480)?.state == .Buffering
-        ScreenScript.send(child, coded_pcm(16, 480, 960))
-        wide_later(10)
-        // A pull and the reserve are 1,200 frames.
-        assert Sources.read(id, 480)?.state == .Buffering
+        // It looks at a quarter of a second before it starts, and starts with the newest.
+        for k in 1..25u64 {
+            let at = if k == 24 { 480u64 } else { 0 }
+            ScreenScript.send(child, coded_pcm(16, at, at + 480))
+            wide_later(10)
+            assert Sources.read(id, 480)?.state == .Buffering
+        }
         assert Sources.status(id)?.underruns == 0
         ScreenScript.send(child, coded_pcm(16, 960, 1440))
         wide_later(10)
+        // A pull and the reserve are 1,201 frames of the last three pieces.
         let .Some(first) = Sources.read(id, 480)?.embedded else { assert false; return }
         assert carries(first, 0, 16, 239) && carries(first, 479, 16, 718)
         let .Some(steady) = Sources.status(id)?.device_sync else { assert false; return }
@@ -59,8 +63,8 @@ test "device clock: a short pull costs what was missing, a long hole is counted 
         let id = Sources.open(SourceSpec { input: .Device(d), audio: true })?
         wide_later(1)
         let child = ScreenScript.running("freemix-desktop")
-        // It begins with a pull, the reserve and a piece: 1,680 frames, of which 1,200 stay.
-        assert play_device(id, child, 0.5, 4)? == 1
+        // It begins after a quarter of a second, with a pull, the reserve and a piece: 1,680 frames, of which 1,200 stay.
+        assert play_device(id, child, 0.5, 26)? == 1
         assert Sources.status(id)?.buffered_samples == 1_200
         assert Sources.read(id, 480)?.state == .Playing && Sources.read(id, 480)?.state == .Playing
         let short = Sources.read(id, 480)?
@@ -81,7 +85,7 @@ test "device clock: a short pull costs what was missing, a long hole is counted 
         assert !gone.primed && gone.underruns == 2 && gone.buffered_frames == 0
         assert gone.missing >= dry.missing + 47_998 && gone.missing <= dry.missing + 48_004
         assert Sources.status(id)?.underruns == 2
-        assert play_device(id, child, -0.5, 12)? > 0
+        assert play_device(id, child, -0.5, 120)? > 100
         Sources.pause(id)?
         ScreenScript.send(child, tone(8000, 0.25))
         wide_later(1)
@@ -106,7 +110,7 @@ test "device clock: a burst past the cap counts once, and the sound goes over to
         wide_later(1)
         let child = ScreenScript.running("freemix-desktop")
         // Long enough to know the pieces, so that one great one changes nothing.
-        assert play_device(id, child, 0.5, 120)? == 117
+        assert play_device(id, child, 0.5, 120)? == 95
         ScreenScript.send(child, tone(OVERFULL_ROOM + 2_000, 0.5))
         ScreenScript.send(child, tone(480 + RESERVE + 480, -0.5))
         wide_later(10)

@@ -29,6 +29,7 @@ priv fn rsv_arrive(mut r: RsvRig, at: u64, made: u64, jitter: u64) {
 
 priv fn rsv_pull(mut r: RsvRig, n: u64, jitter: u64) {
     r.pulls += 1
+    r.clock.patient = jitter == RESERVE
     let got: u64 = 0
     if capture_pull(mut r.clock, n, r.fill, jitter) is .Some(p) {
         assert p.cut + p.taken <= r.fill && p.got <= n
@@ -167,10 +168,13 @@ test "device reserve: a show that goes round in 5 to 250 ms is never silent for 
 }
 
 test "device reserve: pieces over a tenth of a second get no more room, and the device says so" {
+    // Started in the middle of it, 200 ms still go through. 400 ms do not.
     let r = rsv_show(9_600, 0, 30, 1, 20, 0, RESERVE)
     let told = clock_sample(r.clock, .Microphone, r.fill, RESERVE)
     assert told.delivery == 9_600 && told.target_frames == RESERVE + DELIVERY_MOST && told.missing == r.clock.missing
-    assert r.clock.underruns > 0 && r.fill < DEVICE_CAP
+    assert told.missing == 0 && r.silent == 0 && r.fill < DEVICE_CAP
+    let far = rsv_show(19_200, 0, 30, 1, 20, 0, RESERVE)
+    assert far.clock.deliveries.size == 19_200 && far.clock.underruns > 0 && far.clock.missing == far.silent && far.fill < DEVICE_CAP
 }
 
 test "device reserve: a device that was idle goes on as it was known, and its silence is not taken for a piece" {
@@ -235,9 +239,8 @@ test "device reserve: a show that comes late and catches up moves no device's de
                     rsv_pull(mut a, RATE / num, RESERVE)
                     rsv_pull(mut b, RATE / num, RESERVE)
                     if i < 2 * num { continue }
-                    // The room is the same from the second second on. The drift loop needs up to three minutes to settle in it.
+                    // From the second second on nothing moves: the clock has started in the middle of what it swings around.
                     assert a.clock.deliveries.size == piece && b.clock.deliveries.size == piece
-                    if i < 180 * num { continue }
                     let first = (rsv_at(i + 1, num, 1) + piece / 5 + a.fill).to_i64() - a.made.to_i64()
                     let second = (rsv_at(i + 1, num, 1) + piece * 4 / 5 + b.fill).to_i64() - b.made.to_i64()
                     let two = [first, first - second]
@@ -246,9 +249,9 @@ test "device reserve: a show that comes late and catches up moves no device's de
                         high[w] = std.num.max<i64>(high[w], two[w])
                     }
                 }
-                // 1 ms each.
+                // 2 ms each.
                 assert a.silent == 0 && b.silent == 0
-                assert high[0] - low[0] <= 48 && high[1] - low[1] <= 48
+                assert high[0] - low[0] <= 96 && high[1] - low[1] <= 96
             }
         }
     }

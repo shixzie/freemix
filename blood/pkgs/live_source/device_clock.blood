@@ -39,6 +39,8 @@ priv struct DeviceClock {
     slack: u64 = 0
     slack_age: u64 = 0
     deliveries: Deliveries = Deliveries {}
+    /// A microphone or line, which is on all the time: it looks at a quarter of a second of its sound before it starts.
+    patient: bool = false
 }
 
 priv fn sound_device(spec: SourceSpec) -> bool {
@@ -46,7 +48,7 @@ priv fn sound_device(spec: SourceSpec) -> bool {
 }
 
 priv fn device_clock(spec: SourceSpec) -> Option<DeviceClock> {
-    if sound_device(spec) { .Some(DeviceClock {}) } else { .None }
+    if sound_device(spec) { .Some(DeviceClock { patient: true }) } else { .None }
 }
 
 priv fn device_sync(s: Source) -> Option<DeviceSync> {
@@ -111,19 +113,21 @@ priv struct ClockPull {
 /// drift loop takes a small delay back; `late_by` ends a large one.
 priv fn capture_pull(mut c: DeviceClock, n: u64, fill: u64, jitter: u64) -> Option<ClockPull> {
     c.pull = n
+    c.deliveries.pulled += n
     let target = n + reserve_of(c, jitter)
     let phase = c.phase
     let waiting = fill
     if !c.primed {
-        if fill < target {
+        let begin = start_with(c, n, jitter) ?? fill + 1
+        if fill < begin {
             // The hole that the clock stopped in goes on.
             if c.hole > 0 { lack(mut c, n) }
             return .None
         }
         // Start live, even after a long pause. No backlog to play through
         // and no initial speed correction for an arbitrary first packet.
-        phase = (fill - target) * ONE
-        waiting = target
+        phase = (fill - begin) * ONE
+        waiting = begin
         c.primed = true
     }
     let cut = late_by(mut c, jitter)

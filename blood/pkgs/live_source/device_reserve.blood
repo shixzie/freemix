@@ -17,7 +17,7 @@ namespace freemix.live_source
 // small changes are left to the room for jitter: the delay stays still, and is
 // the same for two devices with the same pieces.
 
-/// A longer piece, over 100 ms, is not made room for: the sound would be that late. Such a device runs dry.
+/// A longer piece, over 100 ms, is not made room for: the sound would be that late. Such a device may run dry.
 pub const DELIVERY_MOST: u64 = RATE / 10
 /// So much longer the pieces may be than is known, a third of the room for jitter.
 priv const DELIVERY_SLACK: u64 = 240
@@ -43,6 +43,9 @@ priv struct Deliveries {
     /// False in the first second, in which `size` follows what is seen.
     known: bool = false
     begun: bool = false
+    /// Frames pulled since it last looked, and the fewest that were pulled between two looks.
+    pulled: u64 = 0
+    round: u64 = 0
     /// When it last looked, in frames.
     last: u64 = 0
     /// Frames that came, less those that the time asked for, and the ends of it in this second.
@@ -71,6 +74,8 @@ priv fn note_delivery(mut d: Deliveries, now_ns: u64, came: u64) {
     }
     let gone = now.saturating_sub(d.last)
     d.last = now
+    if d.pulled > 0 { d.round = if d.round == 0 { d.pulled } else { std.num.min<u64>(d.round, d.pulled) } }
+    d.pulled = 0
     d.level += came.to_i64() - gone.to_i64()
     d.age += gone
     d.common = freemix.types.gcd_u64(d.common, came)
@@ -125,6 +130,26 @@ priv fn forget_deliveries(mut d: Deliveries) {
 /// What waits beside a pull. `jitter` is the part that every device gets.
 priv fn reserve_of(c: DeviceClock, jitter: u64) -> u64 { jitter + std.num.min<u64>(c.deliveries.size, DELIVERY_MOST) }
 
+/// A show that pulls several times between two looks needs all of it at once.
+priv fn beyond_pull(d: Deliveries, n: u64) -> u64 { std.num.min<u64>(OVERFULL_ROOM, d.round.saturating_sub(n)) }
+
+/// The frames that a clock starts with, or nothing while too little is known of the device. The target of the drift loop
+/// is the middle that the queue swings around. A start that did not look where in its swing the queue is would be off by
+/// up to half a piece, and the loop needs minutes to take that back: two microphones would drift apart and together.
+priv fn start_with(c: DeviceClock, n: u64, jitter: u64) -> Option<u64> {
+    let d = c.deliveries
+    let target = n + reserve_of(c, jitter)
+    let late = beyond_pull(d, n)
+    let most = target + OVERFULL_ROOM
+    if c.hole > 0 { return .Some(target + late) }
+    // A quarter of a second has seen the ends of the swing. A program's sound does not wait for that: it may be short.
+    if d.age < RATE / 4 { return if d.known || !c.patient { .Some(target + late) } else { .None } }
+    let half = (std.num.min<u64>(d.size, DELIVERY_MOST) / 2).to_i64()
+    let off = std.num.max<i64>(-half, std.num.min<i64>(half, d.level - std.i64.div_floor(d.high + d.low, 2)))
+    let at = std.num.max<u64>(n + jitter, (target.to_i64() + off).to_u64())
+    .Some(std.num.min<u64>(most, at + late))
+}
+
 /// Once a second: how many frames to leave out because the sound came late and stayed late.
 priv fn late_by(mut c: DeviceClock, jitter: u64) -> u64 {
     if c.slack_age < RATE { return 0 }
@@ -133,10 +158,13 @@ priv fn late_by(mut c: DeviceClock, jitter: u64) -> u64 {
     if c.slack > reserve + LATE_MOST { c.slack - reserve } else { 0 }
 }
 
-/// How many of `fill` frames stay when too many wait: enough for the next pull to play at once, whatever its length.
+/// How many of `fill` frames stay when too many wait: enough for the next pull to play at once, whatever its length. A
+/// clock that has not started yet keeps all that it may.
 priv fn overfull(c: DeviceClock, fill: u64, jitter: u64) -> Option<u64> {
     let keep = c.pull + reserve_of(c, jitter)
-    if fill > keep + OVERFULL_ROOM { .Some(keep) } else { .None }
+    let most = keep + OVERFULL_ROOM
+    if fill <= most { return .None }
+    .Some(if c.primed { keep + beyond_pull(c.deliveries, c.pull) } else { most })
 }
 
 /// Output frames that `waiting` queued ones are enough for, each between two of them.

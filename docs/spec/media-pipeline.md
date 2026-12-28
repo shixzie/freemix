@@ -121,7 +121,9 @@ The sound of a capture device waits for 15 ms (20 ms for screen and window
 sound) plus the longest piece that the device hands over at a time, at most
 100 ms. The pieces are measured where they are read, against the time, so the
 show's own lateness does not count; the size changes when three seconds in a row
-show longer pieces, or five much shorter ones. A device with longer pieces is
+show longer pieces, or five much shorter ones. A sound device starts after a quarter
+of a second, in the middle of what its queue swings around, so that its delay
+holds still from then on. A device with longer pieces is
 reported (`device_reserve_limited`). When sound is missing, what is there is
 played and the rest of the pull is silent; what comes late is played late. After
 250 ms without sound the clock starts afresh. Sound that stays more than 40 ms
