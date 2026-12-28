@@ -343,7 +343,10 @@ test "chroma siting: only FFmpeg itself can say that a filter is missing, not th
         let id = Sources.open(url_spec(url))?
         wide_later(1)
         assert told(id, segment, 1)? == .Recovering { attempt: 1, error: .MissingTool }
-        wide_later(100)
+        // It is asked again, but seldom.
+        wide_later(REFUSED_BACK_MS - 1)
+        assert ScreenScript.live() == 0
+        wide_later(1)
         assert ScreenScript.live() == 1
         // Trying again gives this FFmpeg no filter.
         assert told(id, missing, 8)? == .Failed { error: .MissingTool }
