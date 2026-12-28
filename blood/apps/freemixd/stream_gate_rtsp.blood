@@ -287,7 +287,8 @@ priv fn rtsp_login(value: str) -> Option<RtspLogin> {
     let said = std.text.from_utf8_lossy(bytes.view_of())
     let colon: Option<u64> = (try std.text.find(said, ":")).ok()
     let .Some(at) = colon else { return .None }
-    let (user, word) = (said[..at].clone(), said[at + 1..].clone())
+    let user = said[..at].clone()
+    let word = said[at + 1..].clone()
     .Some(RtspLogin { user, secret: freemix.sip.SipSecret.new(word), plain })
 }
 

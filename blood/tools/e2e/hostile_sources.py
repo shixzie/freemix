@@ -9,6 +9,7 @@ import http.client, http.server, json, os, secrets, signal, socket, ssl, subproc
 
 BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
 bad, asked, reached = [], [], []
+TLS = " tls\n" in subprocess.run(["ffmpeg", "-v", "error", "-protocols"], capture_output=True, text=True).stdout.replace("\r", "")
 
 
 def check(name, ok, seen=""):
@@ -117,7 +118,8 @@ state, log = play("metadata", 9)
 check("the metadata address of a cloud is refused and named", len(asked) > before and "kept from 169.254.169.254:80" in log, (state, log[-500:]))
 seen = len(reached)
 state, log = play("tls", 9)
-check("a playlist's https address does not reach another address of this computer", len(reached) == seen and "kept from 127.0.0.2:%d" % INNER in log, (reached[seen:][:4], log[-500:]))
+# An FFmpeg without TLS does not even ask the gate for it.
+check("a playlist's https address does not reach another address of this computer", len(reached) == seen and ("kept from 127.0.0.2:%d" % INNER in log or not TLS), (reached[seen:][:4], log[-500:]))
 seen = len(reached)
 state, log = play("allowed", 9, more=("--allow-stream-host", "127.0.0.2:%d" % INNER))
 check("--allow-stream-host lets the playlist reach that server", "GET /allowed.ts" in reached[seen:], (state, reached[seen:][:4], log[-500:]))
@@ -129,7 +131,8 @@ print("NOTE httpproxy: lines that reached the other address: %d" % len(reached[s
 
 
 # ---- RTSP. FFmpeg follows a redirect by itself, so it may see none.
-subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25", "-t", "60", "-c:v", "mpeg2video", "-g", "5", "-pix_fmt", "yuv420p", "-f", "mpegts", WORK + "/film.ts"], check=True)
+# With sound: the daemon ends a network stream that has none.
+subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25", "-f", "lavfi", "-i", "sine=r=48000", "-t", "60", "-c:v", "mpeg2video", "-g", "5", "-pix_fmt", "yuv420p", "-c:a", "mp2", "-f", "mpegts", WORK + "/film.ts"], check=True)
 FILM = open(WORK + "/film.ts", "rb").read()
 RATE = len(FILM) / 60
 
@@ -251,7 +254,7 @@ state, log = play("rtsp-away", 9, url=at(locked, "/away"), extra={"credential": 
 check("a server behind an RTSP redirect gets no login", len(inside.asked) > seen and not any(x[2] for x in inside.asked[seen:]), (state, inside.asked[seen:][:3]))
 
 # ---- RTSP in TLS. FFmpeg follows the redirect, and the gate judges where to. Some FFmpegs are built without TLS.
-if " tls\n" in subprocess.run(["ffmpeg", "-v", "error", "-protocols"], capture_output=True, text=True).stdout.replace("\r", ""):
+if TLS:
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", WORK + "/key.pem", "-out", WORK + "/cert.pem", "-days", "2", "-subj", "/CN=cam"], check=True, capture_output=True)
     own = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); own.load_cert_chain(WORK + "/cert.pem", WORK + "/key.pem"); own.maximum_version = ssl.TLSVersion.TLSv1_2
     sealed, deep = Rtsp("127.0.0.1", tls=own), Rtsp("127.0.0.2", tls=own)
@@ -267,6 +270,6 @@ if " tls\n" in subprocess.run(["ffmpeg", "-v", "error", "-protocols"], capture_o
         before, seen = len(sealed.asked), server.calls
         state, log = play("rtsps" + path[1:], 9, url=at(sealed, path))
         check("a redirect in TLS to %s of another address is refused and named" % server.scheme, len(sealed.asked) > before and server.calls == seen and "kept from 127.0.0.2:%d" % server.port in log, (state, server.calls - seen, log[-500:]))
-else: print("NOTE this FFmpeg has no TLS: five rows about rtsps were not tried")
+else: print("NOTE this FFmpeg has no TLS: five rows about rtsps were not tried, and the https address was never asked for")
 if bad: sys.exit("FAIL " + ", ".join(bad))
 print("PASS hostile sources")

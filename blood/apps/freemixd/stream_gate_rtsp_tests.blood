@@ -287,6 +287,7 @@ priv fn rg_heard(mut w: RtspWay, said: str) -> str {
 }
 
 priv const RG_UDP: str = "RTP/AVP/UDP;unicast;client_port=5000-5001"
+priv const RG_TCP: str = "RTP/AVP/TCP;unicast;interleaved=2-3"
 
 /// Answers with which a camera chose the address of FFmpeg's packets. `ASK` stands for what FFmpeg asked for, `PORT` for
 /// the port, `LONG` for more letters than FFmpeg reads of a line.
@@ -310,12 +311,11 @@ test "hostile: FFmpeg hears of the transport in the gate's words alone, whatever
         let said = rg_heard(mut w, "${first}\r\nCSeq: 3\r\nSession: 7;timeout=60\r\nTransport: ${rg_form(form, RG_UDP, "7000-7001")}\r\nTransport: x\r\n\r\n".clone())
         assert said == "RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: 7;timeout=60\r\nTransport: RTP/AVP/UDP;unicast;source=192.0.2.5;client_port=5000-5001;server_port=7000-7001\r\n\r\n"
     }
-    let tcp = "RTP/AVP/TCP;unicast;interleaved=2-3"
     // What it asked for, what the camera says, and the line that is made of it.
     let rows: Vec<(str, str, str)> = [
-        (tcp, "RTP/AVP/TCP;interleaved=0-1;source=10.0.0.9;ssrc=1", "RTP/AVP/TCP;unicast;interleaved=0-1"), (tcp, "rtp/avp/tcp", tcp), (tcp, "RTP/AVP/TCP;interleaved=4", "RTP/AVP/TCP;unicast;interleaved=4-5"),
+        (RG_TCP, "RTP/AVP/TCP;interleaved=0-1;source=10.0.0.9;ssrc=1", "RTP/AVP/TCP;unicast;interleaved=0-1"), (RG_TCP, "rtp/avp/tcp", RG_TCP), (RG_TCP, "RTP/AVP/TCP;interleaved=4", "RTP/AVP/TCP;unicast;interleaved=4-5"),
         // Numbers that are no channels, and media by another way than it was asked for.
-        (tcp, "RTP/AVP/TCP;interleaved=255-256", ""), (tcp, "RTP/AVP/TCP;interleaved=3-2", ""), (tcp, "RTP/AVP;unicast;server_port=7000-7001", ""), (tcp, "", ""), (RG_UDP, tcp, ""), (RG_UDP, "RTP/AVP;multicast;destination=239.0.0.1;port=5000-5001", ""),
+        (RG_TCP, "RTP/AVP/TCP;interleaved=255-256", ""), (RG_TCP, "RTP/AVP/TCP;interleaved=3-2", ""), (RG_TCP, "RTP/AVP;unicast;server_port=7000-7001", ""), (RG_TCP, "", ""), (RG_UDP, RG_TCP, ""), (RG_UDP, "RTP/AVP;multicast;destination=239.0.0.1;port=5000-5001", ""),
         // Ports of this computer's services are nobody's cameras. Then FFmpeg gets none.
         (RG_UDP, "RTP/AVP;unicast;server_port=53-54", "RTP/AVP/UDP;unicast;source=192.0.2.5;client_port=5000-5001"), (RG_UDP, "RTP/AVP;unicast;server_port=65535", "RTP/AVP/UDP;unicast;source=192.0.2.5;client_port=5000-5001"),
         (RG_UDP, "RTP/AVP;unicast;Server_Port=99999999999999999999-1", "RTP/AVP/UDP;unicast;source=192.0.2.5;client_port=5000-5001"), (RG_UDP, "RTP/AVP", "RTP/AVP/UDP;unicast;source=192.0.2.5;client_port=5000-5001"),
