@@ -53,13 +53,17 @@ priv fn doctor_older(a: (u64, u64), b: (u64, u64)) -> bool { a.0 < b.0 || (a.0 =
 
 /// What the daemon asks of FFmpeg: a listing, a name in it, and what needs it.
 /// The first ones are needed by every show with media, the others by one feature.
-priv const DOCTOR_CODECS: [(str, str, str); 88] = [
+priv const DOCTOR_CODECS: [(str, str, str); 96] = [
     ("-encoders", "libx264", ""), ("-encoders", "aac", ""), ("-encoders", "rawvideo", ""), ("-encoders", "pcm_s16le", ""), ("-encoders", "pcm_f32le", ""),
     ("-decoders", "h264", ""), ("-decoders", "aac", ""), ("-decoders", "png", ""), ("-decoders", "mjpeg", ""), ("-decoders", "rawvideo", ""), ("-decoders", "pcm_s16le", ""), ("-decoders", "pcm_f32le", ""),
     ("-muxers", "mp4", ""), ("-muxers", "matroska", ""), ("-muxers", "wav", ""), ("-muxers", "mpegts", ""), ("-muxers", "flv", ""), ("-muxers", "hls", ""), ("-muxers", "segment", ""), ("-muxers", "rawvideo", ""), ("-muxers", "f32le", ""), ("-muxers", "s16le", ""),
     ("-demuxers", "mov", ""), ("-demuxers", "matroska", ""), ("-demuxers", "mpegts", ""), ("-demuxers", "flv", ""), ("-demuxers", "wav", ""), ("-demuxers", "concat", ""),
-    ("-filters", "scale", ""), ("-filters", "crop", ""), ("-filters", "pad", ""), ("-filters", "format", ""), ("-filters", "fps", ""), ("-filters", "setsar", ""), ("-filters", "setparams", ""), ("-filters", "setpts", ""), ("-filters", "aresample", ""), ("-filters", "atrim", ""),
+    ("-filters", "scale", ""), ("-filters", "crop", ""), ("-filters", "pad", ""), ("-filters", "format", ""), ("-filters", "fps", ""), ("-filters", "setsar", ""), ("-filters", "setparams", ""), ("-filters", "setpts", ""), ("-filters", "aresample", ""), ("-filters", "trim", ""), ("-filters", "atrim", ""),
+    // Every H.264 file and stream needs these for the place of its chroma.
+    ("-filters", "split", ""), ("-filters", "blend", ""), ("-filters", "fillborders", ""), ("-filters", "hstack", ""),
     ("-protocols", "file", ""), ("-protocols", "pipe", ""), ("-protocols", "tcp", ""),
+    // Every network input is asked whether its pictures are interlaced.
+    ("-filters", "select", "network inputs"), ("-filters", "metadata", "network inputs"), ("-filters", "nullsink", "network inputs"),
     ("-filters", "bwdif", "interlaced sources"), ("-filters", "transpose", "turned pictures"), ("-filters", "pan", "recordings with several audio tracks"),
     ("-encoders", "pcm_s24le", "recordings with several audio tracks"), ("-encoders", "ac3", "surround sound in streams"),
     ("-decoders", "hevc", "H.265 files and streams"), ("-encoders", "libx265", "H.265 recording"),
