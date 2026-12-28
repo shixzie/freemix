@@ -258,7 +258,7 @@ priv fn mcp_grants_text(s: McpSession) -> str {
 }
 
 /// Reasons of replay refusals, one or several to a row, and what helps.
-priv const MCP_REPLAY_REASONS: [(str, str); 36] = [
+priv const MCP_REPLAY_REASONS: [(str, str); 37] = [
     ("marks_missing", "Set the in and the out mark first."),
     ("marks_reversed", "The out mark must be after the in mark. Set it again."),
     ("nothing_recorded", "Not enough is recorded yet. Ask for fewer seconds, or wait."),
