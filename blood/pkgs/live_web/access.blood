@@ -121,7 +121,9 @@ priv fn viewers_publish(mut v: Viewers, root: Root) {
     v.media = .Some(root.clone())
 }
 
-priv fn Session.counts(s: Session, now: u64) -> bool {
+/// Whether it holds a place: it got media and was heard of in the last ten seconds. Not `priv`, which would keep it
+/// from load.blood.
+fn Session.counts(s: Session, now: u64) -> bool {
     s.watching && now.saturating_sub(s.seen) < WEB_VIEWER_WINDOW_MS
 }
 
