@@ -72,8 +72,9 @@ pub fn crawl_cycle_ms(cycle_px: u64, speed_px_per_second: u64) -> u64 {
 fn ticker_distance_px(spec: TickerSpec, time_ms: u64, part: MsPart) -> u64 {
     if time_ms < spec.starts_at_ms { return 0 }
     let speed = spec.pixels_per_second.to_u64()
-    let whole = (time_ms - spec.starts_at_ms).saturating_mul(speed)
-    whole / 1000 + (whole % 1000 * part.whole + part.part * speed) / (1000 * part.whole)
+    let elapsed = time_ms - spec.starts_at_ms
+    let rest = elapsed.saturating_mul(speed) % 1000
+    crawl_distance_px(elapsed, speed) + (rest * part.whole + part.part * speed) / (1000 * part.whole)
 }
 
 /// Position of a template ticker field relative to its viewport, mirroring

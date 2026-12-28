@@ -48,7 +48,7 @@ test "frame time: a speed counts in full, and a change of speed or rate keeps wh
     let slow = TitlePlayback.new(0, 0)
     slow.take_air()
     slow.set_speed_permille(500)
-    for _ in 0..10 { slow.advance(1) }
+    for _ in 0..10 { slow.advance_frames(1, TITLE_TEST_MS) }
     assert slow.scene_time_ms == 5
 }
 

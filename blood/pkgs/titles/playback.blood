@@ -44,7 +44,7 @@ pub struct TitleParts {
 
 /// Playback controller for one title instance.
 ///
-/// Time is supplied by the caller in frames or in milliseconds (scaled by
+/// Time is supplied by the caller in frames of a show (scaled by
 /// `speed_permille / 1000`); the controller reads no clock. Transitions:
 ///
 /// * `Loaded`/`Idle`/`OffAir` + take -> `In` (or `OnAir` when the intro is
@@ -197,43 +197,15 @@ pub fn TitlePlayback.seek(mut p: TitlePlayback, time_ms: u64) {
     }
 }
 
-/// Advances playback by `delta_ms` (scaled by `speed_permille`). Returns the
-/// whole milliseconds applied. A paused controller applies zero.
-pub fn TitlePlayback.advance(mut p: TitlePlayback, delta_ms: u64) -> u64 {
-    run_on(mut p, delta_ms.saturating_mul(p.speed_permille), 1000)
-}
-
 /// Advances playback by whole frames of a show at `rate`, without losing the
 /// part of a millisecond that a frame takes: an hour of frames is an hour.
+/// Scaled by `speed_permille`. Returns the whole milliseconds applied, which
+/// is zero for a paused controller.
 pub fn TitlePlayback.advance_frames(mut p: TitlePlayback, frames: u64, rate: freemix.types.FrameRate) -> u64 {
-    if rate.num == 0 { return 0 }
     // A frame has `1000 * den / num` ms, and the speed is in thousandths.
-    run_on(mut p, frames.saturating_mul(rate.den.saturating_mul(p.speed_permille)), rate.num)
-}
-
-/// Lets the time go on by `frames` and leaves the state alone.
-pub fn TitlePlayback.pass_frames(mut p: TitlePlayback, frames: u64, rate: freemix.types.FrameRate) {
-    if rate.num == 0 { return }
     let num = frames.saturating_mul(rate.den.saturating_mul(p.speed_permille))
-    let scene = p.parts.scene.add(num, rate.num)
-    let phase = p.parts.phase.add(num, rate.num)
-    p.scene_time_ms = p.scene_time_ms.saturating_add(scene)
-    p.phase_elapsed_ms = p.phase_elapsed_ms.saturating_add(phase)
-}
-
-/// How many frames of `advance_frames` the phase needs to reach `phase_ms`.
-/// Zero when it is there, and at speed zero, which never gets there.
-pub fn TitlePlayback.frames_until(p: TitlePlayback, phase_ms: u64, rate: freemix.types.FrameRate) -> u64 {
-    let step = rate.den.saturating_mul(p.speed_permille)
-    if step == 0 || rate.num == 0 || p.phase_elapsed_ms >= phase_ms { return 0 }
-    let part = p.parts.phase
-    let done = if part.whole == rate.num { part.part } else { part.part.saturating_mul(rate.num) / part.whole }
-    let left = (phase_ms - p.phase_elapsed_ms).saturating_mul(rate.num) - done
-    left / step + (if left % step == 0 { 0u64 } else { 1u64 })
-}
-
-fn run_on(mut p: TitlePlayback, num: u64, den: u64) -> u64 {
-    if !p.playing || num == 0 { return 0 }
+    let den = rate.num
+    if !p.playing || num == 0 || den == 0 { return 0 }
     let effective = p.parts.scene.add(num, den)
     p.scene_time_ms = p.scene_time_ms.saturating_add(effective)
     match p.state {
@@ -266,4 +238,25 @@ fn run_on(mut p: TitlePlayback, num: u64, den: u64) -> u64 {
         }
     }
     effective
+}
+
+/// Lets the time go on by `frames` and leaves the state alone.
+pub fn TitlePlayback.pass_frames(mut p: TitlePlayback, frames: u64, rate: freemix.types.FrameRate) {
+    if rate.num == 0 { return }
+    let num = frames.saturating_mul(rate.den.saturating_mul(p.speed_permille))
+    let scene = p.parts.scene.add(num, rate.num)
+    let phase = p.parts.phase.add(num, rate.num)
+    p.scene_time_ms = p.scene_time_ms.saturating_add(scene)
+    p.phase_elapsed_ms = p.phase_elapsed_ms.saturating_add(phase)
+}
+
+/// How many frames of `advance_frames` the phase needs to reach `phase_ms`.
+/// Zero when it is there, and at speed zero, which never gets there.
+pub fn TitlePlayback.frames_until(p: TitlePlayback, phase_ms: u64, rate: freemix.types.FrameRate) -> u64 {
+    let step = rate.den.saturating_mul(p.speed_permille)
+    if step == 0 || rate.num == 0 || p.phase_elapsed_ms >= phase_ms { return 0 }
+    let part = p.parts.phase
+    let done = if part.whole == rate.num { part.part } else { part.part.saturating_mul(rate.num) / part.whole }
+    let left = (phase_ms - p.phase_elapsed_ms).saturating_mul(rate.num) - done
+    left / step + (if left % step == 0 { 0u64 } else { 1u64 })
 }
