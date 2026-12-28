@@ -209,7 +209,9 @@ test "listener sync: an SRT sender whose pictures never come is heard after five
             let h = SrtFeeds.health(id, now)
             assert h.state == "connected" && h.waits == (heard.first == 0) && h.blind == (heard.first > 0)
         }
-        assert std.text.show(heard) == std.text.show(SyncAlone { first: 166, gaps: 0, old: 1 })
+        // The fake child hands sound over in odd pieces, so the old sound goes while a third of a tick is here: two whole ticks are
+        // kept and the rest of this one still comes.
+        assert std.text.show(heard) == std.text.show(SyncAlone { first: 166, gaps: 0, old: 2 })
         let seen = SyncSeen {}
         let late: Vec<u8> = []
         for n in 0..SYNC_BACK_AT { late.push_bytes(sync_picture(srt_pixels(0).len(), n)) }
