@@ -515,3 +515,50 @@ test "routes: a secondary mix in black and a changed route leave no step when an
     let _ = a.render(show, [constant(1, 1.0)])?
     assert turn_near(left(a, 4), [0.75, 0.5, 0.25, 0.0])
 }
+
+/// Output 1 carries Master and output 2 an aux bus, both with input 1 at full
+/// level. Neither has a lane. Main is in black.
+priv fn turn_buses() -> (freemix.engine.ShowState, freemix.model.Project) {
+    let show = left_show()
+    show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true }
+    show.switcher.mixes[0].fade_to_black = freemix.switcher.FadeToBlackController.settled(.Black)
+    let p = routed([(.Program, .Master), (.Program, .Master), (.Input { input: iid(1) }, .FollowVideo)])
+    p.output_aux_buses.push(freemix.model.OutputAuxAssignment { output: oid(2), bus: 1 })
+    (show, p)
+}
+
+test "routes: a bus output left out or taken back in the tick of a route change or a rebuild moves over one block" {
+    for way in 0..3 {
+        let (show, p) = turn_buses()
+        let a = LiveAudio.new(p, show)?
+        let _ = a.render(show, [constant(1, 1.0)])?
+        assert turn_near(left(a, 1), [0.0f32; 4]) && turn_near(left(a, 2), [0.0f32; 4])
+        for round in 0..4 {
+            let out = round % 2 == 0
+            p.fade_to_black_excluded_outputs = if out { [oid(1), oid(2)].to_vec() } else { [] }
+            // A new route, a rebuild, and a rebuild after the mixer already took the list.
+            if way == 0 { p.logical_outputs[2].audio = if out { .Master } else { .FollowVideo } }
+            if way != 1 { a.reconcile_outputs(p)? }
+            if way != 0 { a = a.rebuild(p, show)? }
+            let _ = a.render(show, [constant(1, 1.0)])?
+            let want: [f32; 4] = if out { [0.25, 0.5, 0.75, 1.0] } else { [0.75, 0.5, 0.25, 0.0] }
+            assert turn_near(left(a, 1), want) && turn_near(left(a, 2), want)
+        }
+    }
+}
+
+test "routes: a bus output left out in the tick of a new talkback copy moves over one block, and so does the copy" {
+    let (show, p) = turn_buses()
+    let c = call_with(p, show)?
+    ring(mut c, [1.0, 0.0, 0.0], [])?
+    c.p.fade_to_black_excluded_outputs = [oid(1), oid(2)]
+    // Copies without input 2, which is silent here.
+    c.r.set([guest(2, 2, .Output { output: oid(1) }), guest(3, 2, .Output { output: oid(2) })], [])?
+    ring(mut c, [1.0, 0.0, 0.0], [])?
+    assert c.a.destinations.len() == 5
+    for id in 1..=2 { assert turn_near(left(c.a, id), [0.25, 0.5, 0.75, 1.0]) }
+    // A new line fades in by itself, on top of that.
+    for key in 2..=3 { assert turn_near(back(c, key), [0.0625, 0.25, 0.5625, 1.0]) }
+    ring(mut c, [1.0, 0.0, 0.0], [])?
+    for key in 2..=3 { assert turn_near(back(c, key), [1.0f32; 4]) }
+}

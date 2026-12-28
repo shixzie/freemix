@@ -101,6 +101,8 @@ priv struct Destination {
     lane: Option<u64>
     /// Apply the output fade once, after routing, unless explicitly excluded.
     excluded: bool
+    /// One block, also while the output is left out: it is written as soon as
+    /// that changes. Empty only for an output with a lane.
     faded: Vec<f32>
     using_fade: bool = false
     /// Its project bus's gain at the end of the last block.
@@ -416,7 +418,7 @@ priv fn set_exclusions(mut a: LiveAudio, excluded: Vec<freemix.types.OutputId>) 
         if d.lane is .Some(i) {
             a.lanes[i].skip_fade = out
             a.lanes[i].turn.from = a.lanes[i].turn.heard
-        } else if d.faded.is_empty() { d.faded = zeros(a.block.len()) }
+        }
     }
     a.layout.excluded = excluded.clone()
 }
@@ -489,7 +491,7 @@ priv fn output_plan(p: freemix.model.Project, project: ProjectGraph, mixes: [Mix
         let idx: Option<u64> = if node is .Some(id) { .Some(project_bus(project, id)?) } else { .None }
         destinations.push(Destination {
             id: output.id, bus, mix, project_bus: idx, lane: .None, excluded,
-            faded: if !excluded || idx.is_some() { zeros(n) } else { [] }
+            faded: zeros(n),
         })
     }
     (move destinations, move lanes)

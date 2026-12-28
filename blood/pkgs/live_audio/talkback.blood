@@ -326,7 +326,7 @@ priv fn set_return_outputs(mut a: LiveAudio, show: freemix.engine.ShowState, bas
             let node = a.destinations[at].project_bus
             a.destinations.push(Destination {
                 id, bus, mix: group_of(a, .Some(x)) ?? 0, project_bus: node, lane: .None, excluded,
-                faded: if !excluded || node.is_some() { zeros(n) } else { [] }, turn: a.destinations[at].turn,
+                faded: zeros(n), turn: a.destinations[at].turn,
             })
         }
     }
