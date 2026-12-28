@@ -537,7 +537,7 @@ priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.cli
         return offline(mut s, "Missing playlist snapshot", now_ms)
     }
     match move frame {
-        .CommandResult(result) => if !camera_result(mut s, result) { session_receipt(mut s, result) },
+        .CommandResult(result) => keymap_result(mut s, result),
         .Server(message) => match move message {
             .HandshakeResponse(response) => {
                 if response.outcome is .Rejected { .. } {

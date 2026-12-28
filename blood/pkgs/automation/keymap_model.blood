@@ -375,6 +375,9 @@ priv fn keymap_action_input(a: KeymapAction) -> Option<KeymapInput> {
 }
 
 /// Whether the action needs to know levels and mutes.
+/// Whether the key does it for as long as it is held, so that its release counts.
+pub fn keymap_holds(a: KeymapAction) -> bool { a is .Camera { act: .Move { .. }, .. } }
+
 pub fn keymap_needs_levels(a: KeymapAction) -> bool { a is .Mute(_) || a is .Level { level: .Step(_), .. } }
 
 // -------------------------------------------------------------- conflicts

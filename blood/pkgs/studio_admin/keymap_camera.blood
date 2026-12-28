@@ -77,9 +77,8 @@ priv fn ask_camera(mut s: OutputSession, ask: KeymapAsk, act: freemix.automation
         keymap_warn(mut s, ask.action, "the show is refreshing; try again")
         return false
     }
-    // Keeping a position is an edit, and is refused as one. The rest needs
-    // what a cut needs.
-    if !(act is .Store) && editor_gate(s, .Transition) is .Some(why) {
+    // Keeping a position is an edit. The rest needs what a cut needs.
+    if editor_gate(s, if act is .Store { freemix.ui.ControlPermission.EditProject } else { .Transition }) is .Some(why) {
         keymap_warn(mut s, ask.action, why)
         return false
     }
@@ -237,6 +236,11 @@ priv fn camera_result(mut s: OutputSession, result: freemix.protocol.CommandResu
         if row.0 == input { say(mut s, .Good, "${freemix.automation.keymap_action_text(row.1)}: accepted") }
     }
     true
+}
+
+/// The answer to a camera key, or to anything else.
+priv fn keymap_result(mut s: OutputSession, result: freemix.protocol.CommandResult) {
+    if !camera_result(mut s, result) { session_receipt(mut s, result) }
 }
 
 /// Before this side closes the connection: the daemon would only notice at the
