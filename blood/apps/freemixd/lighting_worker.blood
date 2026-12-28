@@ -54,6 +54,23 @@ priv fn lighting_order(target: LightingTarget, device: u64, previous: u16, value
     .Some(freemix.automation.SurfaceOrder { device, command, operator: target is .Shortcut(_) })
 }
 
+/// Tells what one desk's controls have learned, and adds the orders of those that have moved.
+priv fn lighting_events(mut desk: LightingDesk, place: u64, now_ms: u64, mut changes: Vec<freemix.automation.SurfaceOrder>)
+    needs { std.sys.Stdio } {
+    let universe = desk.receiver.universe
+    for event in desk.receiver.poll(now_ms) {
+        match event {
+            .Learned { index, coarse } =>
+                std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} learned channel ${coarse}"),
+            .Ambiguous { index } =>
+                std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} ambiguous, disarmed"),
+            .Change { index, previous, value, top } => {
+                if lighting_order(desk.targets[index], place, previous, value, top) is .Some(order) { changes.push(order) }
+            },
+        }
+    }
+}
+
 priv fn lighting_controls(mut ports: Vec<LightingPort>, now_ms: u64) -> bool needs { std.sys.Stdio, LightingQueue } {
     let black = false
     let changes: Vec<freemix.automation.SurfaceOrder> = []
@@ -62,19 +79,8 @@ priv fn lighting_controls(mut ports: Vec<LightingPort>, now_ms: u64) -> bool nee
     for port in mut ports {
         let peer = port.peer
         for desk in mut port.desks {
-            let universe = desk.receiver.universe
             place += 1
-            for event in desk.receiver.poll(now_ms) {
-                match event {
-                    .Learned { index, coarse } =>
-                        std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} learned channel ${coarse}"),
-                    .Ambiguous { index } =>
-                        std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} ambiguous, disarmed"),
-                    .Change { index, previous, value, top } => {
-                        if lighting_order(desk.targets[index], place, previous, value, top) is .Some(order) { changes.push(order) }
-                    },
-                }
-            }
+            lighting_events(mut desk, place, now_ms, mut changes)
             lighting_watch(mut desk, peer, now_ms)
             // Before a new source can set anything, so only what the old one left goes.
             if desk.receiver.source_left() { LightingQueue.withdraw(place) }
