@@ -907,8 +907,11 @@ priv fn wall_worker(target: freemix.studio_admin.AdminTarget, nonce: str, jobs: 
 
 priv fn wall_keys(b: WallBoard, mut keys: KeysPage, mut wheel: WheelRest, event: Ref, mut input: BoardInput) -> bool needs { OutputKit, KeyKit, std.sys.Clock } {
     let asks: Vec<freemix.studio_admin.KeymapAsk> = []
-    let used = keys_release_event(mut keys, event, mut asks) ||
-        keys_window_event(mut keys, mut wheel, b.win, event, .Some("multiview"), wall_tile(b, event), .None, std.sys.Clock.now(), mut asks)
+    if keys_released(mut keys, event) is .Some(ask) {
+        input.actions.push(.Keymap(ask))
+        return true
+    }
+    let used = keys_window_event(mut keys, mut wheel, b.win, event, .Some("multiview"), wall_tile(b, event), .None, std.sys.Clock.now(), mut asks)
     for ask in asks { input.actions.push(.Keymap(ask.clone())) }
     used
 }

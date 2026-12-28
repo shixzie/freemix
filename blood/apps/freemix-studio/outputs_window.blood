@@ -896,8 +896,6 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
                 asks.push(ask)
                 continue
             }
-            // A camera stops when its key goes up, whoever would use that event.
-            if !offscreen && keys_release_event(mut native.console, event, mut asks) { continue }
             // Recording takes a key before the page that would use it.
             if !offscreen && native.console.recording_until > 0 &&
                 keys_window_event(mut native.console, mut wheel, b.win, event, keys_scope(b.page), .None, chosen, std.sys.Clock.now(), mut asks) { continue }
@@ -923,7 +921,7 @@ priv fn drive_board(mut b: Board, mut panes: NativePanes, mut native: NativeStat
             }
             OutputKit.send(app, event)
         }
-        if !offscreen && !draining { keys_held_turn(mut native.console, b.win, std.sys.Clock.now(), mut asks) }
+        board_held(mut native.console, b.win, draining, mut asks)
         // The system can swallow a release, for example during an app switch.
         // Wait for two quiet passes so a queued release is not overtaken.
         let held = b.mixes.hand.dragging || native_held(panes, native)

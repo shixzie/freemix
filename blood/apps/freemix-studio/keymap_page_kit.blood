@@ -71,15 +71,13 @@ priv fn keys_event_place(event: Ref) -> (Option<u64>, Option<u16>) needs { Outpu
 }
 
 /// The release of a key or button that moves a camera. Offer it first, before
-/// anything else can take it. True: it was one.
-priv fn keys_release_event(mut s: KeysPage, event: Ref, mut asks: Vec<freemix.studio_admin.KeymapAsk>) -> bool needs { OutputKit, KeyKit } {
-    if s.held.is_empty() || event.raw == 0 { return false }
+/// anything else can take it.
+priv fn keys_released(mut s: KeysPage, event: Ref) -> Option<freemix.studio_admin.KeymapAsk> needs { OutputKit, KeyKit } {
+    if s.held.is_empty() || event.raw == 0 { return .None }
     let kind = OutputKit.kind(event)
-    if kind != EVENT_KEY_UP && kind != EVENT_LEFT_UP && kind != EVENT_RIGHT_UP && kind != EVENT_OTHER_UP { return false }
-    let .Some(id) = keys_event_place(event).0 else { return false }
-    let .Some(ask) = keys_lift(mut s, id) else { return false }
-    asks.push(ask)
-    true
+    if kind != EVENT_KEY_UP && kind != EVENT_LEFT_UP && kind != EVENT_RIGHT_UP && kind != EVENT_OTHER_UP { return .None }
+    let .Some(id) = keys_event_place(event).0 else { return .None }
+    keys_lift(mut s, id)
 }
 
 /// Once per pass: what is still held, and what is not although no release came.
@@ -94,6 +92,11 @@ priv fn keys_held_turn(mut s: KeysPage, win: Ref, now: u64, mut asks: Vec<freemi
         })
     }
     for ask in keys_keep(mut s, win.raw != 0 && KeyKit.is_key(win), downs.view_of(), now / 1_000_000) { asks.push(ask) }
+}
+
+/// The same for the main window, whose last pass admits nothing more.
+priv fn board_held(mut s: KeysPage, win: Ref, draining: bool, mut asks: Vec<freemix.studio_admin.KeymapAsk>) needs { OutputKit, KeyKit, std.sys.Clock } {
+    if !draining { keys_held_turn(mut s, win, std.sys.Clock.now(), mut asks) }
 }
 
 /// The system-wide keys that the system gave us, with its name for each.
@@ -125,9 +128,11 @@ priv fn keys_system_end(mut g: KeysSystem) needs { KeyKit } {
     g.held.clear()
 }
 
-/// A press or release of a system-wide key, which comes as an event of the
-/// system. Its data is the system's name for the key.
+/// The release of a held key or button, or a system-wide key, which comes as an
+/// event of the system. Its data is the system's name for the key. A camera
+/// stops when its key goes up, whoever would use that event.
 priv fn keys_system_event(g: KeysSystem, mut s: KeysPage, event: Ref, selected: Option<u64>, now: u64) -> Option<freemix.studio_admin.KeymapAsk> needs { OutputKit, KeyKit } {
+    if keys_released(mut s, event) is .Some(ask) { return .Some(ask) }
     if g.held.is_empty() || OutputKit.kind(event) != EVENT_SYSTEM { return .None }
     let what = KeyKit.subtype(event)
     if what != HOT_DOWN && what != HOT_UP { return .None }
