@@ -49,3 +49,18 @@ test "srt feed: only the counting differs between the two forms" {
         assert old[1] == new[0] && old[2] == new[1]
     }
 }
+
+test "srt feed: the log says at the start that FFmpeg did not tell its version, and only then" {
+    for (avformat, told) in [(0u64, true), (61, false), (63, false)] {
+        provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
+            let p = srt_project(.Listener)?
+            let show = freemix.engine.from_project(p)?
+            let launch = srt_args(["--srt-input", "${p.inputs[2].id.value}=listener:10.0.0.4:9000"])?
+            launch.avformat = avformat
+            let words = srt_version_words(prepare_srt(launch, show, p, .Some(srt_native(p)), 0)?)
+            assert words.is_some() == told && (words ?? "ffmpeg -version").contains("ffmpeg -version")
+        } }
+    }
+    // A show without such an input never asks.
+    assert srt_version_words(SrtDesk {}) is .None
+}

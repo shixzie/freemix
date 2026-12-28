@@ -46,9 +46,15 @@ pub fn srt_count_last_args(video: bool, avformat: u64) -> Vec<str> {
     ["-map", if video { "0:V:0" } else { "0:a:0" }, "-c", "copy", "-f", "framecrc", "-flush_packets", "1", "pipe:2"]
 }
 
+priv fn srt_number(text: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(text)
+    n
+}
+
 priv fn srt_signed(text: str) -> bool {
     let t = std.text.trim(text)
-    std.num.parse_u64(if t.starts_with("-") { freemix.types.text_from(t, 1) } else { t }) is .Some(_)
+    let digits = if t.starts_with("-") { freemix.types.text_from(t, 1) } else { t.clone() }
+    srt_number(digits).is_some()
 }
 
 /// The size in a line of `framecrc`: `0, dts, pts, duration, size, 0x` and a
@@ -60,7 +66,8 @@ priv fn srt_packet_size(line: str) -> Option<u64> {
     for i in 0..parts.len().saturating_sub(5) {
         if !parts[i].ends_with("0") || !std.text.trim(parts[i + 5]).starts_with("0x") { continue }
         if !srt_signed(parts[i + 1]) || !srt_signed(parts[i + 2]) || !srt_signed(parts[i + 3]) { continue }
-        if std.num.parse_u64(std.text.trim(parts[i + 4])) is .Some(n) { return .Some(n) }
+        let size = srt_number(std.text.trim(parts[i + 4]))
+        if size.is_some() { return size }
     }
     .None
 }

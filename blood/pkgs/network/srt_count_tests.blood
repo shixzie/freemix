@@ -38,6 +38,18 @@ test "srt live: packets are counted by their own lines, also inside a warning th
     }
 }
 
+test "srt live: a packet's line with something else in place of a number counts nothing, and the next one counts" {
+    // Both times, the duration and the size; then nothing, a sign alone, and a size over 64 bits.
+    for bad in ["0, x, 2, 3, 4, 0x1", "0, 1, NOPTS, 3, 4, 0x1", "0, 1, 2, 3.5, 4, 0x1", "0, 1, 2, 3, x, 0x1", "0, 1, 2, 3, -4, 0x1",
+        "0, 1, 2, 3, , 0x1", "0, -, 2, 3, 4, 0x1", "0, 1, 2, 3, 18446744073709551616, 0x1"] {
+        assert srt_packet_size(bad) is .None
+        let s = SrtReceiveStats {}
+        let log = std.bytes.of_str("${bad}\n${SRT_PACKET_A}\n")
+        s.read(log.view_of(), 0)
+        assert s.media_bytes == 4_099 && s.damaged == 0
+    }
+}
+
 test "srt live: neither packets nor the rest of a cut warning decide why a connection ended" {
     let log = "${SRT_PACKET_A}\n[h264 @ 0x1] [warning] ${SRT_PACKET_B}\n${SRT_PACKET_A}\nhost unreachable, says a warning\n[in#0 @ 0x2] [error] ${SRT_PACKET_B}\nConnection setup failure: connection rejected\n"
     assert std.text.trim(srt_error_text(log)) == "Connection setup failure: connection rejected"

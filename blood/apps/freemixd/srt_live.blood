@@ -620,6 +620,14 @@ pub struct SrtDesk {
     feeds: Vec<SrtFeed> = []
     /// Shutdown used up its time.
     overdue: bool = false
+    /// FFmpeg did not tell its version, so its inputs keep the order of outputs that suits only the old ones.
+    unknown_ffmpeg: bool = false
+}
+
+/// What the log says of it at the start.
+priv fn srt_version_words(desk: SrtDesk) -> Option<str> {
+    if !desk.unknown_ffmpeg { return .None }
+    .Some("freemixd: SRT inputs: `ffmpeg -version` did not answer; if this is FFmpeg 8.1 or newer, a damaged stream can stop an input until it connects again. A restart of freemixd asks once more")
 }
 
 /// Checks every input approval against the project, then lets them connect.
@@ -634,7 +642,10 @@ pub fn prepare_srt(
         let .Some(i) = show.input_index(id) else { fail input_error(id, "unknown SRT grant") }
         desk.feeds.push(SrtFeed { id, owner: show.inputs[i].generation, channels: p.grant.channels })
     }
-    if !plans.is_empty() { SrtFeeds.start(plans, now_ms)? }
+    if !plans.is_empty() {
+        desk.unknown_ffmpeg = plans[0].avformat == 0
+        SrtFeeds.start(plans, now_ms)?
+    }
     move desk
 }
 

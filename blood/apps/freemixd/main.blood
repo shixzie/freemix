@@ -689,6 +689,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
     if initial.delays.shallow {
         std.sys.Stdio.eprintln("freemixd: live delays keep 8 bits of each picture; all the bits of a linear show take twice the memory (see --live-delay-mib)")
     }
+    if srt_version_words(initial.srt) is .Some(words) { std.sys.Stdio.eprintln(words) }
     begin_browser_run(mut initial.browser, new_desk_run())
     let (copies, publisher_job) = prepare_copies(initial, core.project_template, options, publishers) catch {
         error => {
