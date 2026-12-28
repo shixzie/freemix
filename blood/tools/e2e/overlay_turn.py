@@ -85,9 +85,11 @@ def judge(shots, late):
         note("WRONG " + line)
     judged("the edge of the bar never jumps and never stands still on its way", wrong, off, off <= late, "%d pictures; it turned or ended at the steps %s of %d" % (len(shots), turns, LONG))
     middle = lambda step: 6 <= step <= LONG - 6
-    good = len(turns) == 7 and all(abs(turns[k] - want) <= 2 for k, want in ((0, 0), (1, LONG), (3, LONG), (4, 0), (6, 0)))
-    check("it comes, goes, is called back on its way, goes, comes and is put off on its way", good and middle(turns[2]) and middle(turns[5]),
-          "%s%s" % (turns, "; a press came after the end of the wipe, so nothing is known of it" if good else ""))
+    cuts = "; it cuts, so there is no wipe to press into" if any("in 1 tick" in line and "from column 0 to %d " % W in line for line in wrong) else ""
+    good = not cuts and len(turns) == 7 and all(abs(turns[k] - want) <= 2 for k, want in ((0, 0), (1, LONG), (3, LONG), (4, 0), (6, 0)))
+    pressed = good and middle(turns[2]) and middle(turns[5])
+    check("it comes, goes, is called back on its way, goes, comes and is put off on its way", pressed,
+          "%s%s" % (turns, cuts or ("; a press came after the end of the wipe, so nothing is known of it" if good and not pressed else "")))
 
 
 def main():

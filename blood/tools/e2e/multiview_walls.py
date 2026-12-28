@@ -90,6 +90,7 @@ class Operator:
         # (state, asked at, frame of the show after the answer, answered at, what)
         self.orders = [(self.state, 0, -1, 0, "the start")]
         self.refused, self.taken = {}, 0
+        self.cut_on = -1                            # the frame of the show after the last cut
 
     def buses(self):
         now = self.d.status()
@@ -138,10 +139,16 @@ class Operator:
             self.done(self.state, asked, what)
 
     def cut(self):
+        # Two cuts within one frame are right, but the first of them is in no picture. Each cut here gets one of its own.
+        end = time.monotonic() + 30
+        while self.buses()[1] < self.cut_on + 2:
+            must("the show goes on after a cut", time.monotonic() < end, self.cut_on)
+            time.sleep(0.01)
         asked = time.monotonic()
         self.d.post("/api/switch/cut")
         program, preview, mix = self.state
         self.done((preview, program, mix), asked, "a cut")
+        self.cut_on = self.orders[-1][2]
 
     def other_mix(self, n):
         asked = time.monotonic()
