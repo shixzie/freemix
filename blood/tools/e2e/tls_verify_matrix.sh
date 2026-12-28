@@ -1,8 +1,9 @@
 #!/bin/sh
 # Which FFmpegs really check a TLS server's certificate, against one real server (MediaMTX) with a good certificate,
 # one for another name, a self-signed one and one that ran out. The rule tested here is the one in pkgs/live_sink/tls_checks.blood:
-# where it trusts an FFmpeg, all bad certificates must be refused. Downloads are pinned by checksum. Linux x86-64 or arm64.
-# Uses the installed FFmpeg, one 7.1 and one 8.1 from BtbN. HTTPS comes from Python's server: a file, and a
+# where it trusts an FFmpeg, all bad certificates must be refused. Linux x86-64 or arm64.
+# Uses the installed FFmpeg, one 7.1 and one 8.1 from BtbN; tools/ci/peers.sh fetches those two and mediamtx. Without one of
+# them the others are judged, and the end is 77. HTTPS comes from Python's server: a file, and a
 # playlist whose own server is good while its segments lie on the one under test. Set FM_TLS_INSTALLED_ONLY=1 to skip those two.
 set -eu
 W="${FM_WORK:?set FM_WORK to an empty scratch directory}"
@@ -17,7 +18,7 @@ ffmpeg -hide_banner -protocols 2>/dev/null | grep -qw tls || { echo "NEEDS an FF
 ( FM_WORK="$T"; . tools/e2e/url_server.sh )
 set -- "installed=$(command -v ffmpeg)"
 if [ -z "${FM_TLS_INSTALLED_ONLY:-}" ]; then
-    for v in 7.1 8.1; do tls_ffmpeg "$v" "$T/f$v"; set -- "$@" "f$v=$T/f$v/bin/ffmpeg"; done
+    for v in 7.1 8.1; do ! has_peer "ffmpeg-$v" ffmpeg.tar.xz || { tls_ffmpeg "$v" "$T/f$v"; set -- "$@" "f$v=$T/f$v/bin/ffmpeg"; }; done
 fi
 
 cd "$S"
@@ -85,6 +86,7 @@ trusts() { # ffmpeg way host: the rule of tls_checks.blood
     if [ "$2" = rtsps-pull ]; then "$1" -hide_banner -h demuxer=rtsp | grep -q '^ *-tls_verify ' || { echo no; return; }; fi
     echo yes
 }
+judged=""; for tool in "$@"; do judged="$judged ${tool%%=*}"; done
 : > results
 for cert in good wrong self old; do
     serve "$cert"
@@ -114,4 +116,5 @@ for tool in "$@"; do
     done; done
 done
 [ "$bad" = 0 ] || fail "tls verify: the rule does not match what FFmpeg did"
-echo "PASS tls verify: FreeMix trusts exactly the FFmpegs and protocols that refused all three impostors"
+echo "PASS tls verify: FreeMix trusts exactly the FFmpegs and protocols that refused all three impostors:$judged"
+[ -n "${FM_TLS_INSTALLED_ONLY:-}" ] || { want_peer ffmpeg-7.1 ffmpeg.tar.xz; want_peer ffmpeg-8.1 ffmpeg.tar.xz; }

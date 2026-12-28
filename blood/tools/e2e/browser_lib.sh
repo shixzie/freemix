@@ -12,7 +12,6 @@ for tool in chromium ffmpeg python3; do command -v "$tool" >/dev/null 2>&1 || ad
 for tool in chromium ffmpeg python3 setpriv getent; do command -v "$tool" >/dev/null || { echo "FAIL this script needs $tool"; exit 1; }; done
 for name in freemixd freemix-cli freemix-browser; do [ -x "$FM_BIN/$name" ] || { echo "FAIL $name is not built"; exit 1; }; done
 USER_NAME=fmbrowser
-id "$USER_NAME" >/dev/null 2>&1 || useradd -m "$USER_NAME"
 ROOM="$(mktemp -d /tmp/fmbrowser.XXXXXX)"
 cleanup() {
     code=$?
@@ -21,11 +20,13 @@ cleanup() {
     # A failed run keeps its logs where the caller looks.
     [ "$code" -eq 0 ] || cp "$ROOM"/work/*.log "$FM_WORK"/ 2>/dev/null || true
     rm -rf "$ROOM"
+    give_back
     exit "$code"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+borrow_user "$USER_NAME" -m
 mkdir "$ROOM/bin" "$ROOM/work" "$ROOM/tools" "$ROOM/s"
 cp "$FM_BIN/freemixd" "$FM_BIN/freemix-cli" "$ROOM/bin/"
 # Another helper, to see that a check fails on it.

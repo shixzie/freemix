@@ -49,6 +49,7 @@ cleanup() {
         kill -KILL "$DAEMON" 2>/dev/null || true
         wait "$DAEMON" 2>/dev/null || true
     fi
+    give_back
     exit "$code"
 }
 trap cleanup EXIT

@@ -3,7 +3,7 @@
 # each module with the one beside its source and with the one that the "wasm scripts:" tests of pkgs/control run.
 # It fails if a module differs or a reference is missing. After a change of a source it prints the new module.
 set -eu
-: "${FM_WORK:=$(mktemp -d)}"
+: "${FM_WORK:?names the folder to work in}"
 . tools/e2e/wasm_tools.sh
 here=tools/e2e/wasm
 tests=pkgs/control/script_wasm_data_tests.blood

@@ -2,7 +2,7 @@
 # Why FreeMix refuses SRT rendezvous, and the change FFmpeg needs. libsrt.c binds the peer's address
 # as if it were its own (7.1, 8.0 and master of 2026-12). This builds FFmpeg 7.1.1 twice, as released
 # and with the change below, and connects each to srt-live-transmit in both directions.
-# FreeMix does not depend on it. Linux x86-64.
+# FreeMix does not depend on it. Linux x86-64. tools/ci/peers.sh fetched the source.
 set -eu
 W="${FM_WORK:?set FM_WORK to an empty scratch directory}"
 PIDS=""
@@ -13,9 +13,8 @@ fail() { echo "FAIL $1"; exit 1; }
 . tools/e2e/present.sh
 need=ffmpeg; command -v $need >/dev/null || fail "this script needs $need"
 want_packages srt-tools libsrt-openssl-dev gcc make pkg-config xz-utils
-curl -sSfL -m 300 -o "$W/ffmpeg.txz" https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz || fail "download of FFmpeg"
-echo "733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1  $W/ffmpeg.txz" | sha256sum -c - >/dev/null 2>&1 || fail "checksum of FFmpeg"
-mkdir "$W/src"; tar -xJf "$W/ffmpeg.txz" -C "$W/src" --strip-components=1
+peer_file ffmpeg-source ffmpeg.tar.xz
+mkdir "$W/src"; tar -xJf "$PEER_FILE" -C "$W/src" --strip-components=1
 
 build() {
     make -j"$(nproc)" ffmpeg >"$W/make.log" 2>&1 || fail "build: $(grep -m3 error "$W/make.log")"

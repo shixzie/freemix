@@ -7,7 +7,7 @@
 need_x86 "it boots an x86-64 kernel and processor with this machine's programs inside"
 OUT="${FM_RELEASE:-$FM_BIN/../release}"
 [ -s "$OUT/freemix-linux.tar.xz" ] || fail "$OUT/freemix-linux.tar.xz is missing: run package_linux.sh first"
-[ "$(id -u)" = 0 ] || fail "needs root"
+want_root "to unpack a system with its owners"
 umask 022
 if ! command -v qemu-system-x86_64 >/dev/null || ! command -v cpio >/dev/null || [ ! -x /bin/busybox ]; then
     lacks_packages qemu-system-x86 cpio busybox-static

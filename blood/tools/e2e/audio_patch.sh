@@ -7,7 +7,7 @@
 need_binary freemixd
 install_desktop dbus pipewire pipewire-pulse wireplumber pulseaudio-utils
 need ffmpeg python3 curl parec pacat
-if modprobe snd-aloop 2>/dev/null; then echo "  snd-aloop is there, PipeWire sinks are used all the same"; else echo "  no snd-aloop on this kernel: PipeWire sinks"; fi
+if [ -d /sys/module/snd_aloop ]; then echo "  snd-aloop is there, PipeWire sinks are used all the same"; else echo "  no snd-aloop here: PipeWire sinks"; fi
 start_session
 make_tokens; pick_ports
 AUX8=aux0,aux1,aux2,aux3,aux4,aux5,aux6,aux7

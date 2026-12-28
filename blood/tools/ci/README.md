@@ -33,7 +33,7 @@ machine's queue, in the slot `b12-fmci`, and nothing is started or stopped (`FMC
 - The steps come one after the other, and jobs of others may run beside them: a step that was killed there, or lost its files, is `infra`, never the change's fault. A test of
   time that fails there needs a look at what ran beside it.
 - All steps share one container with the other slots, which may have left something in it. Before the run, every Debian package is compared with the image's list; one that is
-  missing or has another version ends the run, more packages are named in the report. No script installs anything (`test_ci.py`): one that lacks something says `NEEDS what` and ends with 77, which counts as a failure unless the pipeline expects it. `sh tools/ci/peers.sh` fetches the programs of others that are no Debian package.
+  missing or has another version ends the run, more packages are named in the report. No script installs anything (`test_ci.py`): one that lacks something says `NEEDS what` and ends with 77, which counts as a failure unless the pipeline expects it. `sh tools/ci/peers.sh` fetches the programs of others that are no Debian package, and checks each before it is used; nothing else fetches one. A script that changes the machine outside its work folder has a `changes:` mark in `MANIFEST.tsv`, says so at its top and puts it back; `outside.py` finds the others, and the test refuses them.
 
 **A machine for one job** (`image/jobserver.py`, `alone=MINUTES`): the server waits for other jobs to finish and blocks new launches and unpacking.
 Read `[alone] end: ALONE=yes ...` for the final CPU measurement. `ALONE=no` includes inconclusive runs, such as a missing counter or an unverified

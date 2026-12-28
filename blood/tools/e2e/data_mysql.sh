@@ -2,9 +2,10 @@
 # The MySQL source against real servers: MariaDB, MySQL 8.4 and MySQL 8.0, each with its own logins, with
 # and without TLS, through freemix-data-probe. A relay in front of each server also stalls, cuts and lies.
 # Three runs of every server by default. Runs as root on a throwaway machine, like data_feeds.sh.
+# Outside its work folder it changes a folder in /tmp, /etc/hosts, the system's certificate authorities and addresses on the loopback interface, and puts it back at its end.
 . tools/e2e/data_lib.sh
-[ "$(id -u)" = 0 ] || fail "this script changes /etc and must run as root on a throwaway machine"
-sql_install
+want_root "on a throwaway machine, for /etc/hosts, the certificate authorities and addresses"
+sql_need
 build_probe
 ROOTS=/etc/ssl/certs/ca-certificates.crt
 cp /etc/hosts "$FM_WORK/hosts.kept"
@@ -17,7 +18,7 @@ restore() {
     pkill -KILL -f "$PROBE" 2>/dev/null || true
     pkill -KILL -f "datadir=$SHARED" 2>/dev/null || true
     cat "$FM_WORK/hosts.kept" >/etc/hosts
-    lan_down
+    give_back
     cat "$FM_WORK/roots.kept" >"$ROOTS"
     rm -rf "$SHARED"
     exit "$code"
@@ -25,6 +26,7 @@ restore() {
 trap restore EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+sql_unpack "$SHARED/sql"
 lan_up
 echo "$LAN_ADDR db.example.test" >>/etc/hosts
 (

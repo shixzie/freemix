@@ -9,7 +9,7 @@ for f in uvc_kernel.py uvc_usbip.py uvc_guest.sh; do [ -s "tools/e2e/$f" ] || fa
 command -v qemu-system-x86_64 >/dev/null 2>&1 && command -v socat >/dev/null 2>&1 && command -v v4l2-ctl >/dev/null 2>&1 && [ -x /bin/busybox ] && command -v cpio >/dev/null 2>&1 && command -v modprobe >/dev/null 2>&1 ||
     lacks_packages qemu-system-x86 socat v4l-utils busybox-static cpio kmod xz-utils
 need python3 ffmpeg curl
-K="${FM_KERNEL_DIR:-/var/tmp/fm-guest-kernel}"
+K="${FM_KERNEL_DIR:-$FM_PEERS/guest-kernel}"
 trust_folder "$K"
 [ -s "$K/ok" ] || lacks_peer guest-kernel "a kernel in $K"
 V=$(cat "$K/ok"); echo "VERSIONS kernel $V, $(qemu-system-x86_64 --version | head -1)"

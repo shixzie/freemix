@@ -2,7 +2,7 @@
 # Exports start, are cancelled and finish while a deck plays on Program, on a replay disk that holds for 2 s in every 5 s
 # (OR-013, OR-016): Program must show every picture once, an export is not told as finished before its file is on the
 # disk, and a cancel is told within a second. See replay_stall.py.   STALL_CASES="healthy sync"
-# Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3, cc and network access for mediamtx.
+# Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3, cc and mediamtx of tools/ci/peers.sh.
 . tools/e2e/lib.sh
 need ffmpeg ffprobe python3 curl cc
 need_binary freemixd

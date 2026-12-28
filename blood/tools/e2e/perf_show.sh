@@ -6,11 +6,13 @@
 #   PERF_SECONDS (60)  measured seconds of each          PERF_ROUNDS (1)  times over
 #   PERF_CPUS (8)      processors that the daemon, its encoders and the sources get
 #   PERF_PROFILE=1     also samples the show thread with perf(1); PERF_PROFILE=picture the busiest three
-#   PERF_DETACH=1      goes on after this script; call again with PERF_POLL=1 to see it
+#   PERF_DIR           the folder for the media and the shows, below $FM_WORK if it is not given. One that is kept saves making the media again
+#   PERF_DETACH=1      goes on after this script, in PERF_DIR; call again with PERF_POLL=1 to see it
 # Needs freemixd and freemix-cli in $FM_BIN (an optimised build, or the numbers mean little), ffmpeg, python3.
 . tools/e2e/lib.sh
 need python3 ffmpeg ffprobe setsid taskset
-HOME_OF="${PERF_DIR:-/var/tmp/fm-perf}"
+HOME_OF="${PERF_DIR:-$FM_WORK/perf}"
+[ -z "${PERF_DETACH:-}${PERF_POLL:-}" ] || [ -n "${PERF_DIR:-}" ] || fail "PERF_DETACH and PERF_POLL need PERF_DIR"
 trust_folder "$HOME_OF"
 if [ -n "${PERF_POLL:-}" ]; then
     cat "$HOME_OF/log" 2>/dev/null || true

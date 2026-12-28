@@ -1,7 +1,7 @@
 #!/bin/sh
 # An operator marks out and captures at once, 200 times while two cameras are stored (OR-013): no capture may be refused.
 # MARKS_RUNS=200, MARKS_LOADS="0 48" runs it beside so many busy loops. See replay_marks.py.
-# Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3 and network access for mediamtx.
+# Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3 and mediamtx of tools/ci/peers.sh.
 . tools/e2e/lib.sh
 need ffmpeg ffprobe python3 curl
 need_binary freemixd

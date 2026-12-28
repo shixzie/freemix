@@ -1,0 +1,165 @@
+"""What a script of tools/e2e changes outside its work folder: python3 outside.py BLOOD_DIR lists it.
+
+Such a script has marks in the last column of MANIFEST.tsv, one for each thing, says the same at its top and puts it back when it ends, also
+when it fails. test_ci.py compares. It reads the text, so it finds what is written as commands usually are and no trick to get past it."""
+import glob
+import os
+import re
+import sys
+
+# The marks: `changes:` and one of these.
+MARKS = {
+    "tmp": "a folder of its own in /tmp, because another user must reach it or its paths must be short",
+    "hosts": "/etc/hosts", "roots": "the system's trusted certificate authorities", "etc": "another file in /etc",
+    "user": "an account of its own", "address": "an address on the loopback interface", "module": "kernel modules",
+    "netns": "network namespaces with names", "disk": "a loop device and mounts of its own", "cgroup": "control groups",
+}
+# What present.sh lends is found by its name. The same done by hand is refused: nothing would give it back.
+BORROWS = re.compile(r"\bborrow_(user|address|module|disk)s?\b(?!\(\))")
+AT = r"(?:^|[;|&({!]|\bthen|\bdo|\belse|\bif)\s*"
+BY_HAND = [
+    ("user", re.compile(AT + r"(?:useradd|adduser|groupadd|usermod)\s")),
+    ("module", re.compile(AT + r"(?:modprobe\s+(?!-)|insmod\s|rmmod\s)")),
+    ("address", re.compile(AT + r"ip\s+(?:a|addr|address)\s+add\b[^|;&]*\bdev lo\b")),
+]
+# Python and shell alike.
+MACHINE = [
+    ("netns", re.compile(r"""\bip netns add\b|["']netns["'],\s*["']add["']""")),
+    ("disk", re.compile(r"""\blosetup["']?,?\s+["']?-f\b|["']-o["'], ["']loop\b""")),
+    ("cgroup", re.compile(r""">\s*["']?/sys/fs/cgroup/|\bmkdir\s+["']?/sys/fs/cgroup/""")),
+]
+LENDER = "present.sh"
+HEAD = "# Outside its work folder it changes "
+OWN_MOUNTS = re.compile(r"\bunshare\b[^\n]*\s(?:-m\b|--mount\b)")
+GUESTS = ("uvc_guest.sh",)  # runs in a virtual machine of its own
+WRITES = re.compile(r"""(?:^|[\s;|&({!])(?:cp|mv|ln|install|mkdir|touch|tee|rm|chmod|chown|rsync|tar)\s(?:[^|;&<>]*?\s)??["']?(?P<a>/(?:etc|tmp|var|root|opt|usr|home|srv|run|lib)/[^\s"';|&)]*)["']?\s*(?:$|[;|&)}]|\d?>)
+    |(?<![<=\-\w])\d?>>?\s*["']?(?P<b>/(?:etc|tmp|var|root|opt|usr|home|srv|run|lib)/[^\s"';|&)]*)""", re.X)
+MKTEMP = re.compile(r"\bmktemp\b(?P<args>[^)`;|&]*)")
+PYTHON = re.compile(r"""\btempfile\.(?:mkdtemp|mkstemp|TemporaryDirectory|NamedTemporaryFile)\((?![^)]*\bdir=)|\bopen\(\s*["'](?P<a>/(?:etc|tmp|var|root|opt|usr)/[^"']*)["']\s*,\s*["'][wa]
+    |\b(?:makedirs|mkdir|rmtree|copy\w*|write_\w+)\([^)\n]*["'](?P<b>/(?:etc|tmp|var|root|opt|usr)/[^"']*)["']""", re.X)
+
+
+def mark_of(path):
+    if path.startswith("/etc/ssl/certs"):
+        return "roots"
+    return "hosts" if path == "/etc/hosts" else {"etc": "etc", "tmp": "tmp"}.get(path.split("/")[1], "other: " + path)
+
+
+def commands(text):
+    """The commands of a shell script without comments, without what another machine or a container runs, and without the text of its messages."""
+    text = re.sub(r"\\\n\s*", " ", text)
+    text = re.sub(r"(?ms)<<-?\s*'?\"?(\w+)'?\"?([^\n]*)\n.*?^\t*\1$", r"\2", text)
+    for line in text.split("\n"):
+        line = line.strip()
+        if line.startswith("#") or "unshare" not in line and re.search(r"(?:^|[\s;&|{])(?:box|inside|quietly inside|guest|in_guest|again)\s", line):
+            continue
+        yield re.sub(r"""\b(?:fail|pass|echo) "[^"$]*\"""", "", line)
+
+
+def direct(name, text):
+    """{mark: the line} for one file by itself."""
+    found = {}
+    if name in GUESTS:
+        return found
+    if name.endswith(".py"):
+        private = re.search(r"(?m)^import own_names\b", text)
+        for line in text.split("\n"):
+            for mark, pattern in MACHINE:
+                if pattern.search(line) and not (mark == "netns" and private):
+                    found.setdefault(mark, line.strip())
+            hit = PYTHON.search(line.split("  # ")[0])
+            if hit and not line.lstrip().startswith("#"):
+                found.setdefault(mark_of(hit["a"] or hit["b"] or "/tmp/"), line.strip())
+        return found
+    lines = list(commands(text))
+    alone = "\n".join(lines)
+    # In a network of its own an address is nobody else's, in mounts of its own a file is its own too.
+    network, mounts = re.search(r"\bunshare\b[^\n]*\s(?:-n\b|--net\b)", alone), OWN_MOUNTS.search(alone)
+    values = dict(re.findall(r"(?:^|[\s;])([A-Z_]+)=[\"']?(?:\$\{\w+:-)?(/[^\s\"'};]+)", alone))
+    for line in lines:
+        whole = re.sub(r"\$\{?([A-Z_]+)\}?", lambda m: values.get(m[1], m[0]), line)
+        if name == LENDER:
+            continue
+        for mark, pattern in MACHINE:
+            if pattern.search(whole):
+                found.setdefault(mark, line)
+        for hit in BORROWS.finditer(line):
+            found.setdefault(hit[1], line)
+        for mark, pattern in BY_HAND:
+            if pattern.search(whole) and not (mark == "address" and network):
+                found.setdefault("by hand: " + mark, line)
+        for hit in WRITES.finditer(whole):
+            if not mounts:
+                found.setdefault(mark_of(hit["a"] or hit["b"]), line)
+        for hit in MKTEMP.finditer(whole):
+            args = [a.strip("\"'") for a in hit["args"].split() if not a.startswith("-")]
+            if not args or args[0].startswith("/"):
+                found.setdefault(mark_of(args[0]) if args else "tmp", line)
+    return found
+
+
+def outside(tree):
+    """{script: {mark: the line}}, with what the files that it sources and the Python of its name do."""
+    texts = {}
+    for path in glob.glob(os.path.join(tree, "tools/e2e/*.sh")) + glob.glob(os.path.join(tree, "tools/e2e/*.py")):
+        with open(path, encoding="utf-8", errors="replace") as file:
+            texts[os.path.basename(path)] = file.read()
+    known = {name: direct(name, text) for name, text in texts.items()}
+
+    def whole(name, seen):
+        if name in seen or name not in texts:
+            return {}
+        seen.add(name)
+        out = dict(known[name])
+        if name.endswith(".sh"):
+            code = "\n".join(l for l in texts[name].split("\n") if not l.lstrip().startswith("#"))
+            for other in re.findall(r"tools/e2e/(\w+\.(?:sh|py))", code):
+                out = dict(whole(other, seen), **out)
+        else:
+            for other in re.findall(r"(?m)^(?:from|import)\s+(\w+)", texts[name]):
+                out = dict(whole(other + ".py", seen), **out)
+        return out
+
+    def judged(name):
+        """Mounts of its own cover what its libraries write, too."""
+        found = whole(name, set())
+        if OWN_MOUNTS.search("\n".join(commands(texts[name]))):
+            found = {mark: line for mark, line in found.items() if mark in ("tmp", "user", "module", "disk", "cgroup") or mark.startswith("by hand")}
+        return found
+
+    return {name: found for name in sorted(texts) if name.endswith(".sh") and (found := judged(name))}
+
+
+def wrong_rows(tree):
+    """What MANIFEST.tsv and the heads of the scripts say about this and the scripts do not, or the other way round."""
+    found, out, rows, libraries = outside(tree), [], {}, set()
+    with open(os.path.join(tree, "tools/e2e/MANIFEST.tsv"), encoding="utf-8") as file:
+        for line in file:
+            cells = line.rstrip("\n").split("\t")
+            if line.startswith("#library"):
+                libraries = set(line.split()[1:])
+            elif not line.startswith("#") and len(cells) >= 7:
+                rows.setdefault(cells[0].split(" ")[0], set()).update(c[8:] for c in (cells + [""])[7].split(",") if c.startswith("changes:"))
+    for name in sorted((set(found) | set(rows)) - libraries):
+        does, says = set(found.get(name, {})), rows.get(name, set())
+        for mark in sorted(does - set(MARKS)):
+            out.append("%s may not do this: %s" % (name, found[name][mark]))
+        if does & set(MARKS) != says:
+            out.append("%s: MANIFEST.tsv says that it changes %s, the script changes %s" % (name, sorted(says), sorted(does)))
+        path = os.path.join(tree, "tools/e2e", name)
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8", errors="replace") as file:
+            text = file.read()
+        head = re.match(r"(?:#[^\n]*\n)*", text)[0]
+        if bool(does) != (HEAD in head):
+            out.append("%s: its head %s" % (name, "does not say what it changes: `%s ...`" % HEAD if does else "speaks of a change that it does not make"))
+        if does and not re.search(r"(?m)^\s*trap\b[^\n]*\bEXIT\b", text) and not re.search(r"(?m)^\s*(?:\( )?\. tools/e2e/\w+\.sh|\bsh tools/e2e/", text):
+            out.append("%s: nothing puts it back when it ends" % name)
+    return out
+
+
+if __name__ == "__main__":
+    for script, marks in outside(sys.argv[1]).items():
+        for mark, line in sorted(marks.items()):
+            print("%s\t%s\t%s" % (script, mark, line[:150]))

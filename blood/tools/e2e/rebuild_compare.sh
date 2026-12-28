@@ -3,7 +3,8 @@
 # (or beside FM_BIN), which package_linux.sh made. It builds in another folder, with an empty
 # cache, another home, time zone, language and number of jobs: none of these may be in a program.
 # FM_ONLY="NAME NAME" limits it to those programs, and then the packages are not compared.
-# Needs blood, clang and, with FM_NETWORK=1, the network, for the toolchain packages that package.lock names.
+# Needs blood and clang.
+# With FM_NETWORK=1 it fetches the toolchain packages that package.lock names, from where that says, into a cache of its own. Without it, nothing.
 . tools/e2e/lib.sh
 need_x86 "tools/package/build.sh builds for x86-64-v3 only"
 need blood clang ld.lld python3 sha256sum tar xz

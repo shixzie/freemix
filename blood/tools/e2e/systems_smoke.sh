@@ -6,11 +6,12 @@
 #   ubuntu22 rhel9      the archive, on the oldest C libraries that FreeMix promises
 #   debian11            a C library that is too old, which must be refused in words
 # FM_SYSTEMS="NAME NAME" picks some of them. install_smoke.sh does the same on Debian 13, in more depth.
-# Installs only inside those. Needs root and, with FM_NETWORK=1, the network, for the images and for the packages that FreeMix depends on.
+# Installs only inside those. Needs root.
+# With FM_NETWORK=1 it fetches the images from docker.io and registry.fedoraproject.org, and packages from each system's own mirrors and rpmfusion.org. Without it, nothing.
 . tools/e2e/lib.sh
 OUT="${FM_RELEASE:-$FM_BIN/../release}"
 for name in freemix.deb freemix.rpm freemix-linux.tar.xz; do [ -s "$OUT/$name" ] || fail "$OUT/$name is missing: run package_linux.sh first"; done
-[ "$(id -u)" = 0 ] || fail "needs root"
+want_root "for systems of their own"
 umask 022
 asks_network "other Linux systems and the packages that FreeMix depends on"
 command -v systemd-nspawn >/dev/null && command -v rpmbuild >/dev/null || lacks_packages systemd-container rpm

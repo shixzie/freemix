@@ -185,7 +185,7 @@ def run(browser, held):
     wait("Ana is on hold", 10, lambda: not grant(ana)["video"] and not grant(ana)["audio"])
     check("held, still connected", show.people()[ana.id]["connected"] and not ana.over)
     page.clean("lobby")
-    if browser.version.startswith("Chrome"):
+    if browser.version.startswith("Chrome") and os.path.exists(web_axe.FILE):
         # With people, messages and every part open, in both layouts and both languages.
         tool = web_axe.axe()
         for lang, wide in (("en", True), ("es", False)):

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unpacks the root file system of a public container image, without a container program.
 
-  pull_image.py REGISTRY/NAME:TAG FOLDER     such as docker.io/library/debian:bookworm
+  pull_image.py REGISTRY/NAME:TAG FOLDER     such as docker.io/library/debian:bookworm, or NAME@sha256:DIGEST for exactly that one
 
 Every layer is compared with the SHA-256 that the image's manifest names. Needs root, so that
 owners and modes are kept, and `tar`.
@@ -26,7 +26,7 @@ OPENER = urllib.request.build_opener(NoAuthOnRedirect)
 
 def main(image, folder):
     host, _, rest = image.partition("/")
-    name, _, tag = rest.rpartition(":")
+    name, _, tag = rest.partition("@") if "@" in rest else rest.rpartition(":")
     if not re.fullmatch(r"[a-z0-9.-]+\.[a-z]+", host) or not name or not tag:
         sys.exit(__doc__)
     if host == "docker.io":
@@ -50,13 +50,21 @@ def main(image, folder):
             token[0] = answer.get("token") or answer["access_token"]
             return ask(path, False)
 
-    found = json.load(ask("manifests/" + tag))
+    def manifest(which):
+        """What a digest names is compared with it."""
+        with ask("manifests/" + which) as body:
+            text = body.read()
+        if which.startswith("sha256:") and hashlib.sha256(text).hexdigest() != which[7:]:
+            sys.exit("the registry gave another manifest than " + which)
+        return json.loads(text)
+
+    found = manifest(tag)
     if "manifests" in found:
         mine = {"aarch64": "arm64"}.get(os.uname().machine, "amd64")
         fits = [m for m in found["manifests"] if m["platform"]["architecture"] == mine and m["platform"]["os"] == "linux"]
         if not fits:
             sys.exit("%s has no image for %s" % (image, mine))
-        found = json.load(ask("manifests/" + fits[0]["digest"]))
+        found = manifest(fits[0]["digest"])
     for layer in found["layers"]:
         with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(folder))) as out:
             digest = hashlib.sha256()

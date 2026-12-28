@@ -1,5 +1,6 @@
 """python3 -P tools/ci/test_ci.py, from blood/. Needs no machine."""
 import datetime
+import fcntl
 import importlib.machinery
 import importlib.util
 import os
@@ -23,7 +24,9 @@ loader = importlib.machinery.SourceFileLoader("fmci", os.path.join(HERE, "fmci")
 fmci = importlib.util.module_from_spec(importlib.util.spec_from_loader("fmci", loader))
 loader.exec_module(fmci)
 TREE = os.path.dirname(os.path.dirname(HERE))
-sys.path.append(os.path.join(TREE, "tools/e2e"))
+sys.path += [os.path.join(TREE, "tools/e2e"), os.path.join(HERE, "image")]
+import needs  # noqa: E402
+import outside  # noqa: E402
 import run_all  # noqa: E402
 
 
@@ -600,16 +603,13 @@ class Installers(unittest.TestCase):
         |\bblood\s+pkg\s+(?:fetch|add|update|lock|remove)\b|\bnpm\s+(?:[^|;&]*\s)?(?:i|x|exec)\b|\b(?:pnpm|yarn)\s+dlx\b|\bpipx\s+run\b|\bsnap\s+refresh\b|\bzypper\s+(?:[^|;&]*\s)?in\b
         |\bsh\s+\S*ci/peers|(?<!\|)\|\s*(?:sudo\s+)?(?:ba|da)?sh\b(?!\s+-c)|\$\{?\w+\}?["']?\s+(?:-\S+\s+)*install\b
         |\b(?:apt|dnf|yum|zypper|brew|snap|flatpak|pipx?[\d.]*|npm|pnpm|yarn|gem|cargo|rustup|apk|conda|uv)\b[\s"',]+(?:[^|;&]*?[\s"',])?(?:install|add|ci|update|upgrade|swap|download)\b""", re.X)
-    FETCH = re.compile(r"""\b(?:curl|wget|tls_get)\b[^|;&]*(?:https?://(?!127\.|localhost|\[::1\]|\$)|\s["']?\$\{?\w*(?:URL|BASE|MIRROR)\b)""")
-    SUM = re.compile(r"\bsha(?:256|512)sum\b")
+    # Any address outside this machine that a command is given. A script that has one may only be a script of ALLOWED.
+    FETCH = re.compile(r"""\b(?:curl|wget)\b[^|;&]*(?:https?://(?!127\.|localhost|\[::1\]|\$)|\s["']?\$\{?\w*(?:URL|BASE|MIRROR)\b)|\burl(?:open|retrieve)\(\s*f?["']https?://(?!127\.|localhost|\[::1\]|%s|\{)
+        |^\s*https?://(?!127\.|localhost)|\.package\(url:\s*"https?:|\s["']?https?://(?:github\.com|codeload\.|raw\.githubusercontent|registry\.npmjs|files\.pythonhosted|nodejs\.org|builds\.dotnet|archive\.|repo\.|deb\.)""", re.X)
     # The subject of these is a package manager inside a system of their own, or a cache of the toolchain. None starts that without FM_NETWORK=1.
     # What is excused is one command that begins so, and nothing else on its line.
     ALLOWED = {"install_smoke.sh": r'(?:! *)?(?:inside|box) |debootstrap .* trixie "\$BASE" ', "systems_smoke.sh": r"(?:quietly )?(?:inside|box) |ubuntu22\) oldest docker", "ubuntu_chromium.sh": None,
                "rebuild_compare.sh": "again blood pkg fetch "}
-    # A person starts this one, by hand on a Mac.
-    BY_HAND = {"mac_sitting.sh": "blood pkg fetch$"}
-    # Pinned archives, each checked by its published sum before it is used. A new one belongs here only with such a check.
-    PINNED = {"data_lib.sh", "hls_low_latency.sh", "hls_player.sh", "srt_rendezvous.sh", "swf_reference.sh", "tls_lab.sh", "url_server.sh", "vmix_clients.sh", "vmix_lib.sh"}
 
     def lines(self, text):
         """The commands: without comments, and with a continued line as one."""
@@ -624,13 +624,13 @@ class Installers(unittest.TestCase):
         folder = os.path.join(TREE, "tools/e2e")
         for at, _, names in os.walk(folder):
             for name in sorted(names):
-                if name.endswith((".sh", ".py", ".mjs", ".cjs", ".js")):
+                if name.endswith((".sh", ".py", ".mjs", ".cjs", ".js", ".swift")):
                     with open(os.path.join(at, name), encoding="utf-8") as file:
                         yield os.path.relpath(os.path.join(at, name), folder), file.read()
 
     def calls(self, name, text):
         """The lines that install something, as a script of this name."""
-        found, excused = [], self.ALLOWED.get(name) or self.BY_HAND.get(name)
+        found, excused = [], self.ALLOWED.get(name)
         if name == "run_all.py":    # the names of the traps
             text = re.sub(r"(?ms)^REFUSED = .*?^def ", "def ", text)
         if name == "ubuntu_chromium.sh":    # what the guest runs itself
@@ -649,26 +649,26 @@ class Installers(unittest.TestCase):
             seen += 1
             if name in self.ALLOWED:
                 self.assertRegex(text, r"(?m)^asks_network ", name)
+                self.assertRegex(text, r"(?m)^# With FM_NETWORK=1 it fetches .+ from .+ Without it, nothing\.$", name)
             found += self.calls(name, text)
         self.assertGreater(seen, 300)
+        with open(os.path.join(TREE, "tools/e2e/MANIFEST.tsv"), encoding="utf-8") as file:
+            rows = [line.rstrip("\n").split("\t") for line in file if not line.startswith("#")]
+        self.assertEqual({r[0] for r in rows if "network" in (r + [""])[7].split(",")}, set(self.ALLOWED))
         self.assertEqual(found, [], "tools/e2e/present.sh has what to write in their place")
 
     def test_what_is_excused_is_one_command_and_not_its_line(self):
         for name, line in (("install_smoke.sh", "inside apt-get install -y ffmpeg"), ("install_smoke.sh", 'inside "apt-get update && apt-get install x" >y 2>&1 || fail "x"'),
-                           ("rebuild_compare.sh", 'again blood pkg fetch >"$FM_WORK/fetch" 2>&1 || fail "x"'), ("mac_sitting.sh", "blood pkg fetch")):
+                           ("rebuild_compare.sh", 'again blood pkg fetch >"$FM_WORK/fetch" 2>&1 || fail "x"')):
             self.assertEqual(self.calls(name, line), [], line)
         for name, line in (("install_smoke.sh", "inside true; apt-get install -y x"), ("install_smoke.sh", "inside apt-get install -y x && apt-get install y"), ("rebuild_compare.sh", "blood pkg fetch"),
-                           ("other.sh", "inside apt-get install x"), ("other.sh", "sudo -n apt install x"), ("other.sh", "npm i x"), ("other.sh", "blood pkg fetch"), ("other.mjs", 'execSync("npm install x")')):
+                           ("other.sh", "inside apt-get install x"), ("other.sh", "sudo -n apt install x"), ("other.sh", "npm i x"), ("other.sh", "blood pkg fetch"), ("mac_sitting.sh", "blood pkg fetch"), ("other.mjs", 'execSync("npm install x")')):
             self.assertEqual(len(self.calls(name, line)), 1, line)
 
-    def test_only_the_known_scripts_fetch_an_archive_and_each_checks_its_sum(self):
-        fetching = {}
-        for name, text in self.scripts():
-            count = sum(len(self.FETCH.findall(l)) for l in self.lines(text)) if name not in self.ALLOWED else 0
-            if count:
-                fetching[name] = count
-                self.assertGreaterEqual(sum(bool(self.SUM.search(l)) for l in self.lines(text)), count, "%s: a sum for each download" % name)
-        self.assertEqual(set(fetching), self.PINNED)
+    def test_no_script_downloads_anything(self):
+        found = ["%s: %s" % (name, line[:160]) for name, text in self.scripts() if name not in self.ALLOWED for line in self.lines(text)
+                 if self.FETCH.search(re.sub(r"""\b(?:fail|pass|echo) "[^"$]*\"""", "", line))]
+        self.assertEqual(found, [], "a row in tools/ci/peers.tsv and `peer_file` of tools/e2e/present.sh have what to write in their place")
 
     def test_an_installer_call_is_recognised(self):
         for line in ("apt-get -o DPkg::Lock::Timeout=180 install -y -qq chromium", "[ -x /bin/x ] || { apt update && apt install -y x; }", "sudo dnf -y install rpm", "snap install chromium", "pacman -Syu ffmpeg",
@@ -681,9 +681,165 @@ class Installers(unittest.TestCase):
         for line in ("install -d -m 700 x", "install_desktop dbus pipewire", "web_install ip iproute2", 'pass "dnf installs the package"', "git describe --tags", "go on until the add button", "systemd-run --pipe x", "ip addr add 10.0.0.1/8 dev lo",
                      "[ -x ltcgen ] || sh tools/e2e/ltc_tools.sh || exit $?", "dpkg-query -W -f x", "dpkg -s x", "rpm -qp --requires x.rpm", "rpm -K x.rpm", "dpkg-deb -x x.deb y", "x | sh -c y"):
             self.assertNotRegex(line, self.CALL)
-        for line in ('curl -sfL -o x "https://example.org/x"', 'curl -o x "$URL"', "wget $MODULE_URL"):
+        for line in ('curl -sfL -o x "https://example.org/x"', 'curl -o x "$URL"', "wget $MODULE_URL", 'urllib.request.urlopen("https://example.org/x", timeout=5)', 'fetch keep.xml 12ab https://raw.githubusercontent.com/x/y',
+                     'AXE = ("https://registry.npmjs.org/axe-core/-/x.tgz", "ab")'[6:].replace("(", " ")):
             self.assertRegex(line, self.FETCH)
-        self.assertNotRegex('curl -s "http://127.0.0.1:80/x"', self.FETCH)
+        for line in ('curl -s "http://127.0.0.1:80/x"', 'urlopen("http://127.0.0.1:%d/" % port)', 'urlopen(url)'):
+            self.assertNotRegex(line, self.FETCH)
+
+
+class Peers(unittest.TestCase):
+    """tools/ci/peers.sh: what a person fetches for the scripts, checked before it is used."""
+
+    def rows(self):
+        with open(os.path.join(TREE, "tools/ci/peers.tsv"), encoding="utf-8") as file:
+            return [line.rstrip("\n").split("\t") for line in file if not line.startswith("#")]
+
+    def test_every_file_has_a_sum_and_one_place(self):
+        rows = self.rows()
+        self.assertGreater(len(rows), 30)
+        for peer, system, file, total, url in rows:
+            self.assertRegex(total, r"\A(?:[0-9a-f]{64}|[0-9a-f]{128})\Z", url)
+            self.assertRegex(system, r"\A(?:any|Linux-(?:x86_64|aarch64)|Darwin-(?:arm64|x86_64))\Z", url)
+            self.assertRegex(url, r"\Ahttps?://\S+\Z")
+            self.assertRegex(peer + "/" + file, r"\A[a-z0-9.-]+/[A-Za-z0-9._-]+\Z")
+            fits = [r for r in rows if (r[0], r[2]) == (peer, file) and "any" in (system, r[1]) or r[:3] == [peer, system, file]]
+            self.assertEqual(len(fits), 1, peer + "/" + file)
+
+    def test_the_manifest_names_what_each_script_asks_for(self):
+        self.assertEqual(needs.wrong_rows(TREE), [])
+        asked = needs.peers(TREE)
+        self.assertEqual(asked["tls_daemon.sh"], {"mediamtx", "ffmpeg-8.1"})                          # by a library, and by a function of another
+        self.assertEqual(asked["mtc_kernel.sh"], {"mtc-tools", "guest-kernel"})                         # by a script that it runs
+        self.assertEqual((asked["portal_wlroots.sh"], asked["pipewire_old.sh"]), ({"root-forky"}, {"root-noble"}))
+        self.assertNotIn("companion", asked["vmix_clients.sh"])                                         # a function that it does not call
+
+    def test_nothing_is_installed_without_a_check(self):
+        for name in ("peers.sh", "peers_omt.sh"):
+            with open(os.path.join(TREE, "tools/ci", name), encoding="utf-8") as file:
+                text = "\n".join(Installers().lines(file.read()))
+            self.assertNotRegex(text, r"\bgit\b.*\bclone\b|dotnet-install|(?:/root|/opt|/var/tmp|/usr/local)/")
+            for line in text.split("\n"):
+                if re.search(r"-m pip install|bin/pip.* install", line):
+                    self.assertIn("--require-hashes", line)
+                if "curl" in line and "http" in line:
+                    self.fail(line)   # `files` fetches, and compares
+                if re.search(r"\bquietly debootstrap\b", line):
+                    self.assertIn("--force-check-gpg", line)
+                if re.search(r"pull_image\.py", line):
+                    self.assertIn("@sha256:", line)
+        for name in ("peers_pptx.txt", "peers_mcp.txt", "peers_mtc.txt"):
+            with open(os.path.join(TREE, "tools/ci", name), encoding="utf-8") as file:
+                for line in Installers().lines(file.read()):
+                    self.assertRegex(line, r"\A[a-z0-9-]+==[\w.]+(?: --hash=sha256:[0-9a-f]{64})+\Z")
+
+    def fetch(self, body, *names):
+        """peers.sh with a stand-in for curl, which writes `body`: the exit code, what it says, and the files it leaves."""
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(root + "/bin")
+            with open(root + "/bin/curl", "w", encoding="utf-8") as file:
+                file.write('#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\nprintf %%s "%s" >"$2"\n' % body)
+            os.chmod(root + "/bin/curl", 0o755)
+            run = subprocess.run(["sh", "tools/ci/peers.sh", *names], cwd=TREE, env=dict(os.environ, FM_PEERS=root + "/peers", PATH=root + "/bin:" + os.environ["PATH"]), capture_output=True, text=True)
+            left = sorted(os.path.relpath(os.path.join(at, n), root + "/peers") for at, folders, files in os.walk(root + "/peers") for n in files + [f for f in folders if f.startswith(".")])
+            return run.returncode, run.stdout, left
+
+    def test_a_file_with_another_sum_is_not_kept(self):
+        code, said, left = self.fetch("something else", "hls-js")
+        self.assertEqual((code, left), (1, []))
+        self.assertIn("is not the file we know", said)
+        code, said, left = self.fetch("x", "no-such-peer")
+        self.assertEqual((code, left), (1, []))
+        self.assertIn("there is no peer no-such-peer", said)
+
+    @unittest.skipUnless(shutil.which("flock"), "no flock")
+    def test_two_do_not_work_in_one_folder(self):
+        with tempfile.TemporaryDirectory() as peers:
+            held = os.open(peers, os.O_RDONLY)
+            fcntl.flock(held, fcntl.LOCK_EX)
+            run = subprocess.run(["sh", "tools/ci/peers.sh", "hls-js"], cwd=TREE, env=dict(os.environ, FM_PEERS=peers), capture_output=True, text=True)
+            os.close(held)
+            self.assertEqual((run.returncode, os.listdir(peers)), (1, []))
+            self.assertIn("another peers.sh is at work", run.stdout)
+
+    def test_a_script_compares_the_sum_at_each_use(self):
+        with tempfile.TemporaryDirectory() as peers:
+            ask = lambda: subprocess.run(["sh", "-c", '. tools/e2e/present.sh; peer_file axe-core axe.tgz; echo "$PEER_FILE"'], cwd=TREE, env=dict(os.environ, FM_PEERS=peers), capture_output=True, text=True)
+            self.assertEqual(ask().returncode, 77)
+            self.assertIn("NEEDS %s/axe-core, which `sh tools/ci/peers.sh axe-core` makes" % peers, ask().stdout)
+            os.makedirs(peers + "/axe-core")
+            with open(peers + "/axe-core/axe.tgz", "w", encoding="utf-8") as file:
+                file.write("something else")
+            said = ask()
+            self.assertEqual(said.returncode, 1)
+            self.assertIn("is not the file we know", said.stdout)
+
+
+class Outside(unittest.TestCase):
+    """What a script changes outside its work folder is known, and goes back."""
+
+    def judge(self, body, marks="-", head="", **files):
+        """What is wrong with a tree that has this one script."""
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(root + "/tools/e2e")
+            shutil.copy(os.path.join(TREE, "tools/e2e/present.sh"), root + "/tools/e2e")
+            for name, text in dict({"x.sh": "#!/bin/sh\n" + head + ". tools/e2e/present.sh\n" + body + "\n"}, **{k.replace("_", "."): v for k, v in files.items()}).items():
+                with open(root + "/tools/e2e/" + name, "w", encoding="utf-8") as file:
+                    file.write(text)
+            with open(root + "/tools/e2e/MANIFEST.tsv", "w", encoding="utf-8") as file:
+                file.write("#library present.sh l.sh\nx.sh\t-\t-\t1\t-\tci\tcheck\t%s\n" % marks)
+            return outside.wrong_rows(root)
+
+    def test_every_script_that_changes_the_machine_says_so(self):
+        self.assertEqual(outside.wrong_rows(TREE), [])
+        self.assertGreater(len(outside.outside(TREE)), 20)
+
+    def test_a_script_that_does_not_say_so_is_refused(self):
+        for body in ("echo x >>/etc/hosts", 'cp a "/etc/ssl/certs/x.crt"', "touch /etc/x", "A=$(mktemp -d /tmp/x.XXXX)", "A=$(mktemp -d)", "borrow_user x -m", "borrow_address 10.0.0.1", "borrow_module uhid || true",
+                     "borrow_disks", "ip netns add x", "ROOTS=/etc/ssl/certs/x\ncat a >>\"$ROOTS\"", "echo x >/sys/fs/cgroup/y", ". tools/e2e/l.sh", "python3 -B tools/e2e/p.py"):
+            wrong = self.judge(body, l_sh="echo x >/etc/hosts\n", p_py='import tempfile\nA = tempfile.mkdtemp()\n')
+            self.assertTrue(any("MANIFEST.tsv says that it changes []" in w for w in wrong), (body, wrong))
+            self.assertTrue(any("its head does not say" in w for w in wrong), (body, wrong))
+
+    def test_some_things_no_script_may_do(self):
+        for body in ("useradd x", "id x || useradd -m x", "modprobe uhid", "ip addr add 10.0.0.1/32 dev lo", "mkdir -p /opt/fm-sql", "mkdir -p /var/tmp/fm-x", "echo x >/root/y", 'A=/usr/local/x\nrm -rf "$A/y"'):
+            self.assertTrue(any("may not do this" in w for w in self.judge(body)), body)
+
+    def test_a_script_that_says_so_passes_and_one_that_says_too_much_does_not(self):
+        head = outside.HEAD + "/etc/hosts, and puts it back at its end.\n"
+        good = "trap 'cat \"$FM_WORK/kept\" >/etc/hosts' EXIT\necho x >>/etc/hosts"
+        self.assertEqual(self.judge(good, "quiet,changes:hosts", head), [])
+        self.assertEqual(len(self.judge("true", "changes:hosts", head)), 2)
+        self.assertEqual(len(self.judge(good, "changes:hosts,changes:user", head)), 1)
+
+    def test_its_own_machine_or_folder_is_no_change(self):
+        for body in ('mkdir -p "$FM_WORK/tmp/x"', 'cp a "$ROOT/etc/hosts"', "echo x >/dev/null 2>&1", 'box sh -c "echo x >/etc/hosts"', '# useradd x', 'fail "write to >/etc/hosts"', "exec unshare -n -m sh x.sh\nip addr add 10.0.0.1/8 dev lo\nmkdir -p /run/dbus",
+                     'tee "$FM_WORK/etc/x"', "cat /etc/hosts >\"$FM_WORK/kept\"", "modprobe -n uhid", 'A=$(mktemp -d "$FM_WORK/x.XXXX")'):
+            self.assertEqual(self.judge(body), [], body)
+
+    def test_what_is_borrowed_goes_back_and_what_was_there_stays(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name, body in (("id", '[ "$1" != -u ] || exec /usr/bin/id -u; grep -qx "$1" "$W/users"'), ("useradd", 'for u in "$@"; do :; done; echo "$u" >>"$W/users"'),
+                               ("userdel", 'grep -vx "$2" "$W/users" >"$W/new"; mv "$W/new" "$W/users"'), ("pkill", "exit 1"),
+                               ("ip", 'case $2 in show) sed "s|.*| inet &/32 |" "$W/lo" ;; add) echo "${3%/32}" >>"$W/lo" ;; del) grep -vx "${3%/32}" "$W/lo" >"$W/new"; mv "$W/new" "$W/lo" ;; esac'),
+                               ("modprobe", 'if [ "$1" = -r ]; then echo "$2" >>"$W/unloaded"; else [ "$1" = there ]; fi')):
+                with open(os.path.join(root, name), "w", encoding="utf-8") as file:
+                    file.write("#!/bin/sh\n" + body + "\n")
+                os.chmod(os.path.join(root, name), 0o755)
+            for name, line in (("users", "old\n"), ("lo", "127.0.0.1\n10.0.0.9\n")):
+                with open(os.path.join(root, name), "w", encoding="utf-8") as file:
+                    file.write(line)
+            body = """set -eu; . tools/e2e/present.sh; trap give_back EXIT
+                borrow_user old -m; borrow_user new -m; borrow_address 10.0.0.9; borrow_address 10.0.0.1
+                borrow_module there; borrow_module missing && exit 9
+                cat "$W/users" "$W/lo"; false"""
+            run = subprocess.run(["sh", "-c", body], cwd=TREE, env=dict(os.environ, W=root, PATH=root + ":" + os.environ["PATH"]), capture_output=True, text=True)
+            self.assertEqual((run.returncode, run.stdout.split()), (1, ["old", "new", "127.0.0.1", "10.0.0.9", "10.0.0.1"]), run.stderr)
+            left = {}
+            for name in ("users", "lo", "unloaded"):
+                with open(os.path.join(root, name), encoding="utf-8") as file:
+                    left[name] = file.read().split()
+            self.assertEqual(left, {"users": ["old"], "lo": ["127.0.0.1", "10.0.0.9"], "unloaded": ["there"]})
 
 
 class Traps(unittest.TestCase):

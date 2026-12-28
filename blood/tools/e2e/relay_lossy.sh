@@ -5,6 +5,7 @@
 # 2 Mbit/s here, less than a picture a second at times: those figures are printed, no picture may be wrong, and the
 # link must recover by itself when the loss ends. Both executables are made here. Linux, as root.
 #   RELAY_TRIPS="80 150"  RELAY_LOSSES="0 1 3 0"  RELAY_JITTER=20  RELAY_SECONDS=20
+# Outside its work folder it changes the named networks (`ip netns`), and puts it back at its end.
 . tools/e2e/lib.sh
 . tools/e2e/relay_run.sh
 need python3 blood ip ss

@@ -3,6 +3,7 @@
 # freemixd starts through the package's start script in a control group of its own, as systemd gives a service one,
 # and that group is a machine of FM_MACHINE_MIB. Needs cgroup v2 that root may change; exit 77 without it.
 # See browser_lib.sh for the rest. It puts every process of this container into a group below the top one meanwhile.
+# Outside its work folder it changes the control groups, a folder in /tmp and the user fmbrowser, and puts it back at its end.
 TOP=/sys/fs/cgroup
 [ -w "$TOP/cgroup.subtree_control" ] && grep -qw memory "$TOP/cgroup.controllers" || { echo "NEEDS cgroup v2 with the memory controller, and the right to change it"; exit 77; }
 . tools/e2e/browser_lib.sh

@@ -3,14 +3,14 @@
 # pages and data rows. Cameras are H.264 over RTMP through a real server, with the frame number in the picture.
 # Pages are drawn by Chromium. The PTZ camera is simulated: a VISCA-over-IP peer on UDP that notes what it is told.
 # Needs root (to become an ordinary user, whom Chromium gives a sandbox), freemixd, freemix-cli and freemix-browser
-# in $FM_BIN, and the network for mediamtx. FM_VMIX_RUNS says how often in a row, three times by default.
+# in $FM_BIN, and mediamtx of tools/ci/peers.sh. FM_VMIX_RUNS says how often in a row, three times by default.
+# Outside its work folder it changes a folder in /tmp and the user fmvmix, and puts it back at its end.
 . tools/e2e/lib.sh
 . tools/e2e/vmix_lib.sh
 for name in freemixd freemix-cli freemix-browser; do need_binary "$name"; done
-install_tools python3 curl ffmpeg ffprobe chromium setpriv
+need_tools python3 curl ffmpeg ffprobe chromium setpriv
 . tools/e2e/url_server.sh
 USER_NAME=fmvmix
-id "$USER_NAME" >/dev/null 2>&1 || useradd -m "$USER_NAME"
 ROOM="$(mktemp -d /tmp/fmvmix.XXXXXX)"
 leave() {
     code=$?
@@ -18,9 +18,11 @@ leave() {
     pkill -KILL -u "$USER_NAME" 2>/dev/null || true
     [ "$code" -eq 0 ] || cp "$ROOM"/run*/*.log "$FM_WORK"/ 2>/dev/null || true
     rm -rf "$ROOM"
+    give_back
     exit "$code"
 }
 trap leave EXIT
+borrow_user "$USER_NAME" -m
 mkdir -p "$ROOM/bin" "$ROOM/tools/e2e"
 cp "$FM_BIN/freemixd" "$FM_BIN/freemix-cli" "$FM_BIN/freemix-browser" "$ROOM/bin/"
 cp tools/e2e/vmix_desks.py tools/e2e/vmix_client.py tools/e2e/replay_export.py tools/e2e/url_lib.py "$ROOM/tools/e2e/"

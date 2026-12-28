@@ -1,10 +1,13 @@
 #!/bin/sh
 # Linux, root inside the test container. A loopback + dummy network namespace, one
 # browser page and one offer. Kill all descendants when namespace init exits.
+# Outside its work folder it changes a folder in /tmp, and puts it back at its end.
 set -eu
 umask 077
 work=$(mktemp -d /tmp/rtc-agreement.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 cp "$FM_BIN/freemix-rtc-probe" "$work/probe"
 case "$#:${1:-}" in
   0:) ;;

@@ -4,8 +4,9 @@
 # judged: a data feed ("social") and the title of the social desk itself.   usage: social_feed.sh [RUNS]
 # Needs freemixd, freemix-cli and freemix-web-probe in $FM_BIN. Runs as root on a throwaway machine: it names
 # hosts in /etc/hosts, trusts an authority it makes itself and adds an address to the loopback interface.
+# Outside its work folder it changes a folder in /tmp, /etc/hosts, the system's certificate authorities and an address on the loopback interface, and puts it back at its end.
 . tools/e2e/lib.sh
-[ "$(id -u)" = 0 ] || fail "this script changes /etc and must run as root on a throwaway machine"
+want_root "on a throwaway machine, for /etc/hosts, the certificate authorities and addresses"
 need_binary freemixd
 need_binary freemix-cli
 need_binary freemix-web-probe
@@ -23,7 +24,7 @@ restore() {
     trap - EXIT INT TERM
     pkill -KILL -f "$SHARED/ircd.conf" 2>/dev/null || true
     pkill -KILL -f "$FM_BIN/freemixd serve $FM_WORK" 2>/dev/null || true
-    ip address del "$ADDR/32" dev lo 2>/dev/null || true
+    give_back
     cat "$FM_WORK/hosts.kept" >/etc/hosts
     cat "$FM_WORK/roots.kept" >"$ROOTS"
     rm -rf "$SHARED"
@@ -32,7 +33,7 @@ restore() {
 trap restore EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-ip address add "$ADDR/32" dev lo || fail "the loopback interface takes no second address"
+borrow_address "$ADDR" || fail "the loopback interface takes no second address"
 echo "$ADDR wall.example.test" >>/etc/hosts
 (
     cd "$SHARED"

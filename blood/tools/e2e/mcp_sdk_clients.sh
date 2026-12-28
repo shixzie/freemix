@@ -30,7 +30,7 @@ for mode in auto legacy 2026-07-28; do
 done
 
 # The Inspector keeps its files below HOME, and what it keeps is its own affair.
-KEPT=$(mktemp -d)
+KEPT="$FM_WORK/inspector-home"; mkdir "$KEPT"
 inspect() { # ERA NAME WANTED ARGS...
     era=$1 name=$2 want=$3; shift 3
     HOME="$KEPT" timeout 60 "$D/node" "$D/inspector/node_modules/@modelcontextprotocol/inspector/clients/launcher/build/index.js" \

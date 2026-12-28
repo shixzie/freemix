@@ -3,6 +3,7 @@
 # nothing here passes or fails but the daemon itself. BROWSER_RATE is 30 or 60. BROWSER_PAGES picks pages by name.
 # BROWSER_SECONDS is how long each is measured (30); with BROWSER_TOGETHER=1 all run at once in one show, for memory.
 # See browser_lib.sh for what it needs.
+# Outside its work folder it changes a folder in /tmp and the user fmbrowser, and puts it back at its end.
 . tools/e2e/browser_lib.sh
 # Our own page needs no network, so it is measured before the others are asked for.
 if [ "${FM_NETWORK:-0}" != 1 ] && [ "${BROWSER_PAGES:-overlay}" = overlay ]; then

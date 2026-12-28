@@ -8,7 +8,7 @@ import tempfile
 import time
 
 CLI = os.path.abspath(sys.argv[1])
-HOME = tempfile.mkdtemp(prefix="fm-program-")
+HOME = tempfile.mkdtemp(prefix="fm-program-", dir=os.environ.get("FM_WORK"))
 ENV = {"PATH": os.environ["PATH"], "HOME": HOME, "FREEMIX_CONTROL_TOKEN": "secret-token-of-this-test"}
 # Nobody listens there. A program that calls nothing needs no daemon.
 CONTROL = ["--control", "127.0.0.1:1"]

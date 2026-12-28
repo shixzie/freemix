@@ -5,7 +5,7 @@
 # nothing may click.
 # After a failure the recordings are in $FM_BIN/mute_daemon.failed, those of the last one only.
 #   MUTES (200) times; MUTE_SEED (1) for other moments
-# Needs freemixd and freemix-cli in $FM_BIN, as root for apt.
+# Needs freemixd and freemix-cli in $FM_BIN.
 . tools/e2e/lib.sh
 . tools/e2e/pipewire_lib.sh
 need_binary freemixd

@@ -3,11 +3,7 @@
 # The studio's network, for servers that are reached by name: a name that leads to this machine itself is refused.
 LAN_ADDR=10.77.0.1
 export LAN_ADDR
-lan_up() {
-    command -v ip >/dev/null 2>&1 || lacks_packages iproute2
-    ip address add "$LAN_ADDR/32" dev lo 2>/dev/null || ip address show dev lo | grep -q "$LAN_ADDR" || fail "the loopback interface takes no second address"
-}
-lan_down() { ip address del "$LAN_ADDR/32" dev lo 2>/dev/null || true; }
+lan_up() { borrow_address "$LAN_ADDR" || fail "the loopback interface takes no second address"; }
 build_probe() {
     tree="$FM_WORK/tree"
     mkdir -p "$tree/apps"
@@ -21,25 +17,20 @@ build_probe() {
         fail "freemix-data-probe did not build"
     }
 }
-# MySQL and MariaDB. Debian has MariaDB; Oracle's own packages of MySQL are fetched once, checked against
-# the sums below, and only unpacked: nothing of them is installed.
-SQL_HOME=/opt/fm-sql # the servers run as nobody, who may not look into /root
-sql_fetch() { # NAME SHA256 PATH
-    [ -d "$SQL_HOME/$1/ok" ] && return 0
-    curl -fsS -m 300 -o "$FM_WORK/one.deb" "https://repo.mysql.com/apt/debian/pool/$3" || return 1
-    echo "$2  $FM_WORK/one.deb" | sha256sum -c --status || fail "$3 is not the package it was"
-    (umask 022; mkdir -p "$SQL_HOME/$1" && dpkg-deb -x "$FM_WORK/one.deb" "$SQL_HOME/$1")
-}
-sql_install() {
+# MySQL and MariaDB. Debian has MariaDB; Oracle's own packages of MySQL come from tools/ci/peers.sh and are only unpacked, for this run:
+# nothing of them is installed.
+sql_need() { # what sql_unpack will need, asked before anything is changed
     need_x86 "Oracle has MySQL for Debian on amd64 only"
     want_packages mariadb-server-core mariadb-client-core libaio1t64 libmecab2 libnuma1 libtirpc3t64
-    v=mysql-8.4-lts/m/mysql-community/mysql-community
-    sql_fetch mysql84 f38975e7215abcb49af49492edbb0d93c054884510f88de9e52ce590cda21e92 "${v}-server-core_8.4.13.1-1debian13_amd64.deb" &&
-        sql_fetch mysql84 15c27f8b10927b35c183230bfd2627e263f7217904f5349ac32603f5e9a0a85b "${v}-client-core_8.4.13.1-1debian13_amd64.deb" &&
-        sql_fetch mysql84 4e6427e1c7d1bdcaa06cdd848b7e13389120ccbf773e06760079b70d80a66bd1 "${v}-client-plugins_8.4.13.1-1debian13_amd64.deb" || fail "MySQL 8.4 could not be fetched"
-    v=mysql-8.0/m/mysql-community/mysql-community
-    sql_fetch mysql80 044382821e4e9d00e20f946d252cfadae593f69f0e10e1ad25a453963fb728a9 "${v}-server-core_8.0.46-1debian12_amd64.deb" || fail "MySQL 8.0 could not be fetched"
-    (umask 022; mkdir -p "$SQL_HOME/mysql84/ok" "$SQL_HOME/mysql80/ok" "$SQL_HOME/lib")
+    for one in server84 client84 plugins84 server80; do peer_file mysql $one.deb; done
+}
+sql_unpack() { # FOLDER: one that nobody may look into, for the servers run as that user
+    export SQL_HOME="$1"
+    (umask 022; mkdir -p "$SQL_HOME/mysql84" "$SQL_HOME/mysql80" "$SQL_HOME/lib")
+    for one in server84 client84 plugins84 server80; do
+        peer_file mysql $one.deb
+        (umask 022; dpkg-deb -x "$PEER_FILE" "$SQL_HOME/mysql8${one##*8}") || fail "unpacking MySQL"
+    done
     # Debian 13 calls the same library by another name.
     ln -sf /usr/lib/x86_64-linux-gnu/libaio.so.1t64 "$SQL_HOME/lib/libaio.so.1"
 }

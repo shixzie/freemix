@@ -5,8 +5,9 @@
 # with titles on air recorded by FFmpeg (needs both built); data_daemon.sh does just that.
 # It runs as root on a throwaway machine: it names hosts in
 # /etc/hosts and trusts a certificate authority that it makes itself.
+# Outside its work folder it changes a folder in /tmp, /etc/hosts, the system's certificate authorities and addresses on the loopback interface, and puts it back at its end.
 . tools/e2e/data_lib.sh
-[ "$(id -u)" = 0 ] || fail "this script changes /etc and must run as root on a throwaway machine"
+want_root "on a throwaway machine, for /etc/hosts, the certificate authorities and addresses"
 { [ -x /usr/sbin/ngircd ] && command -v sqlite3 soffice && [ -d /usr/lib/postgresql ] && /usr/bin/python3 -c 'import openpyxl'; } >/dev/null 2>&1 ||
     lacks_packages postgresql sqlite3 python3-openpyxl libreoffice-calc ngircd openssl ca-certificates procps
 MODE="${FM_DATA_MODE:-probe}"
@@ -18,10 +19,8 @@ if [ "$MODE" = daemon ]; then
     # The daemon refuses HTTPS sources on private addresses, and nothing can switch that off. So this
     # machine gives itself a public address, on its loopback interface only.
     WEB_ADDR=11.22.33.44
-    command -v ip >/dev/null 2>&1 || lacks_packages iproute2
-    ip address add "$WEB_ADDR/32" dev lo 2>/dev/null || ip address show dev lo | grep -q "$WEB_ADDR" || fail "the loopback interface takes no second address"
     FM_DAEMON=1
-    sql_install
+    sql_need
     export WEB_ADDR FM_DAEMON
 else
     build_probe
@@ -40,8 +39,7 @@ restore() {
     pkill -KILL -f "$PROBE" 2>/dev/null || true
     pkill -KILL -f "ngircd.*$SHARED" 2>/dev/null || true
     [ ! -d "$SHARED/pg" ] || runuser -u postgres -- "$PGBIN/pg_ctl" -D "$SHARED/pg" -m immediate stop >/dev/null 2>&1 || true
-    [ -z "${WEB_ADDR:-}" ] || ip address del "$WEB_ADDR/32" dev lo 2>/dev/null || true
-    lan_down
+    give_back
     cat "$HOSTS_KEPT" >/etc/hosts
     cat "$ROOTS_KEPT" >"$ROOTS"
     pkill -KILL -f "datadir=$SHARED" 2>/dev/null || true
@@ -53,6 +51,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 lan_up
+[ -z "${WEB_ADDR:-}" ] || borrow_address "$WEB_ADDR" || fail "the loopback interface takes no second address"
 for host in away other; do echo "127.0.0.1 $host.example.test"; done >>/etc/hosts
 for host in db irc; do echo "$LAN_ADDR $host.example.test"; done >>/etc/hosts
 for host in feeds cdn; do echo "${WEB_ADDR:-127.0.0.1} $host.example.test"; done >>/etc/hosts
@@ -83,6 +82,7 @@ chmod 600 "$SHARED/pg.pw"
     runuser -u postgres -- "$PGBIN/pg_ctl" -D "$SHARED/pg" -w -l "$SHARED/pg/log" -o "-p 5544 -c listen_addresses=127.0.0.1,$LAN_ADDR -c unix_socket_directories= -c ssl=on -c ssl_cert_file=$SHARED/ca-leaf.crt -c ssl_key_file=$SHARED/pg.key" start >/dev/null
 ) || fail "PostgreSQL did not start"
 if [ "$MODE" = daemon ]; then
+    sql_unpack "$SHARED/sql"
     install -m 600 -o nobody "$SHARED/ca-leaf.key" "$SHARED/sql.key"
     chmod 644 "$SHARED/ca-leaf.crt"
     sql_run mysql84 "$SHARED/mysql84" 3410 "$SHARED/sql.key" "$SHARED/ca-leaf.crt"

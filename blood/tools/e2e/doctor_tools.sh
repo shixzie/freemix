@@ -2,8 +2,9 @@
 # What `freemix-cli doctor` says of other programs: first of the real ones, all installed, then of each one
 # crippled on purpose, by its stable words. The last part asks the same as an agent does.
 # Needs freemix-cli, freemixd and freemix-desktop in $FM_BIN, and root.
+# Outside its work folder it changes a folder in /tmp and the user fmdoctor, and puts it back at its end.
 . tools/e2e/lib.sh
-[ "$(id -u)" = 0 ] || fail "needs root"
+want_root "for a user of its own"
 umask 022
 if ! command -v chromium >/dev/null || ! command -v soffice >/dev/null || ! command -v pdftoppm >/dev/null || ! command -v pipewire >/dev/null || ! command -v wireplumber >/dev/null || ! command -v fc-list >/dev/null ||
     ! command -v dbus-run-session >/dev/null || ! command -v runuser >/dev/null || [ -z "$(fc-list :lang=ja family)" ] || [ -z "$(fc-list :lang=hi family)" ] || [ -z "$(fc-list :lang=und-zsye family)" ]; then
@@ -16,15 +17,25 @@ need_binary freemix-desktop
 
 # A person who is not root: Chromium gives root no sandbox.
 WHO=fmdoctor
-id "$WHO" >/dev/null 2>&1 || useradd --create-home --shell /bin/sh "$WHO"
-ROOM="$FM_WORK/room"
+# In /tmp, so that this person has a way to it.
+ROOM="$(mktemp -d /tmp/fmdoctor.XXXXXX)"
+leave() {
+    code=$?
+    trap - EXIT INT TERM
+    pkill -KILL -u "$WHO" 2>/dev/null || true
+    rm -rf "$ROOM"
+    give_back
+    exit "$code"
+}
+trap leave EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+borrow_user "$WHO" --create-home --shell /bin/sh
+chmod 755 "$ROOM"
 mkdir -p "$ROOM/bin" "$ROOM/run" "$ROOM/fake"
 cp "$FM_BIN/freemix-cli" "$FM_BIN/freemixd" "$FM_BIN/freemix-desktop" "$ROOM/bin/"
 chown -R "$WHO" "$ROOM"
 chmod 700 "$ROOM/run"
-# The way to it, for that person.
-at="$ROOM"
-while [ "$at" != / ]; do chmod o+x "$at"; at=$(dirname "$at"); done
 PLAIN=/usr/bin:/bin
 as() { runuser -u "$WHO" -- env -i HOME="/home/$WHO" PATH="${TRY_PATH:-$PLAIN}" LC_ALL=C.UTF-8 TMPDIR=/tmp XDG_RUNTIME_DIR="$ROOM/run" "$@"; }
 look() { as "$@" "$ROOM/bin/freemix-cli" doctor --json >"$FM_WORK/said" 2>"$FM_WORK/err" || true; [ -s "$FM_WORK/said" ] || { cat "$FM_WORK/err"; fail "doctor says nothing"; }; }
@@ -44,7 +55,6 @@ clear_fakes() { rm -rf "$ROOM/fake"; mkdir "$ROOM/fake"; }
 # ---- Everything installed
 as pipewire >"$FM_WORK/pipewire" 2>&1 &
 PW=$!
-trap 'pkill -KILL -u "$WHO" 2>/dev/null || true' EXIT
 n=0
 while [ ! -S "$ROOM/run/pipewire-0" ]; do n=$((n + 1)); [ "$n" -lt 50 ] || { cat "$FM_WORK/pipewire"; fail "PipeWire does not start"; }; sleep 0.2; done
 look

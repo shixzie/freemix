@@ -282,10 +282,11 @@ def poller(daemon):
 
 
 def main():
-    web, vb = examples("WebScripting"), examples("VBNetScripting")
-    check((len(web), len(vb)) == (4, 7), "the examples of vMix's pages", web, vb)
-    program = build_scripts(vb)
-    library = os.path.exists(REF + "/library")
+    library, pages = os.path.exists(REF + "/library"), os.path.exists(REF + "/pages/VBNetScripting.html")
+    if pages:
+        web, vb = examples("WebScripting"), examples("VBNetScripting")
+        check((len(web), len(vb)) == (4, 7), "the examples of vMix's pages", web, vb)
+        program = build_scripts(vb)
     for number in range(1, RUNS + 1):
         print(f"--- run {number}", flush=True)
         daemon = Daemon(f"run{number}")
@@ -295,12 +296,14 @@ def main():
                 done = subprocess.run(["node", REF + "/library/run.cjs", str(daemon.tcp)], capture_output=True, text=True, timeout=60)
                 print(done.stdout.strip()[-1500:], done.stderr[-800:], flush=True)
                 check(done.returncode == 0, "node-vmix")
-            scripts(daemon, Proxy(), program, web, vb)
+            if pages:
+                scripts(daemon, Proxy(), program, web, vb)
             daemon.stop()
         finally:
             if daemon.p.poll() is None:
                 daemon.p.kill()
-    print(f"PASS {'vmix_clients' if library else 'all but node-vmix'}: {RUNS} runs in a row", flush=True)
+    done = ["the poller"] + ["node-vmix"] * library + ["vMix's examples"] * pages
+    print(f"PASS {'vmix_clients' if len(done) == 3 else ' and '.join(done) + ' alone'}: {RUNS} runs in a row", flush=True)
 
 
 main()

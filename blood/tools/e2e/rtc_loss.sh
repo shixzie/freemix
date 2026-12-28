@@ -2,6 +2,7 @@
 # A guest on a line that loses packets, at random and in bursts, and delays them. See rtc_loss.py.
 #   FM_RTC_RUNS (3) times over, FM_RTC_WAYS (return camera). FM_RTC_JUDGE=0 only measures.
 # Needs root, iptables and the kernel's netem.
+# Outside its work folder it changes the kernel's modules (sch_netem), and puts it back at its end.
 . tools/e2e/web_lib.sh
 for name in freemixd freemix-cli; do [ -x "$FM_BIN/$name" ] || { echo "FAIL $name is not built"; exit 1; }; done
 web_install chromium chromium
@@ -11,10 +12,9 @@ web_install ip iproute2
 web_install iptables iptables
 web_install pulseaudio pulseaudio
 web_install parec pulseaudio-utils
-modprobe sch_netem 2>/dev/null
-ip netns add fm-netem-try && ip netns exec fm-netem-try tc qdisc add dev lo root netem delay 1ms; code=$?
-ip netns del fm-netem-try 2>/dev/null
-[ "$code" -eq 0 ] || { echo "NEEDS the kernel's netem (module sch_netem)"; exit 77; }
+trap 'web_cleanup; give_back' EXIT
+borrow_module sch_netem || true
+unshare -n tc qdisc add dev lo root netem delay 1ms || { echo "NEEDS the kernel's netem (module sch_netem)"; exit 77; }
 export PYTHONPATH=tools/e2e
 root="$FM_WORK"
 n=1
