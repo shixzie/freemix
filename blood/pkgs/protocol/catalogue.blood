@@ -288,13 +288,25 @@ pub struct InputAvailabilityMessage {
     pub revision: u64
     pub frame: u64
     pub issues: Vec<InputIssue>
+    /// Titles on air whose credit rolls have run through. Their overlays stay
+    /// on, empty, until somebody takes them off.
+    @std.Json(omit_empty: true) pub ended_rolls: Vec<WireInputId> = []
     /// Every frozen input that the media side has tried to hold.
     pub freezes: Vec<InputFreezeStatus> = []
     /// Every input that brings HDR pictures into a show that works in 8 bits.
     @std.Json(omit_empty: true) pub hdr: Vec<InputHdrStatus> = []
 }
 
+priv fn check_ended_rolls(rolls: [WireInputId]) fails { WireError } {
+    if rolls.len() > MAX_LIST_ITEMS { fail catalogue_error("input_availability") }
+    for i in 0..rolls.len() {
+        if rolls[i].value == 0 { fail catalogue_error("input_availability") }
+        for j in 0..i { if rolls[j] == rolls[i] { fail catalogue_error("input_availability") } }
+    }
+}
+
 pub fn InputAvailabilityMessage.validate(msg: InputAvailabilityMessage) fails { WireError } {
+    check_ended_rolls(msg.ended_rolls)?
     if msg.issues.len() > MAX_LIST_ITEMS { fail catalogue_error("input_availability") }
     validate_freezes(msg.freezes)?
     validate_hdr(msg.hdr)?

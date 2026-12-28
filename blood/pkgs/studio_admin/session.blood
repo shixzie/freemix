@@ -202,6 +202,8 @@ pub struct OutputView {
     pub input_delays: Vec<(u64, u32)> = []
     /// What became of those freezes; no row until the daemon reports one.
     pub freezes: Vec<freemix.protocol.InputFreezeStatus> = []
+    /// Titles on air whose credit rolls have run through.
+    pub ended_rolls: Vec<u64> = []
     pub input_categories: Vec<freemix.protocol.InputCategoryStatus> = []
     /// The highest input number the show ever used.
     pub top_input: u64 = 0
@@ -273,6 +275,12 @@ pub fn OutputSession.project(s: OutputSession) -> Option<u64> {
 /// Whether the daemon refused this credential or Studio version.
 pub fn OutputSession.refused(s: OutputSession) -> bool { s.phase == .Idle && s.denied }
 
+priv fn ended_rolls(rows: [freemix.ui.UiInputEntry]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for row in rows { if row.roll_over { out.push(row.input.value) } }
+    out
+}
+
 pub fn OutputSession.view(s: OutputSession) -> OutputView {
     let m = s.model
     let online = s.phase == .Live && m.connection == .Ready && m.has_view
@@ -339,7 +347,7 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         inputs: m.inputs.map { row => OutputChoice { id: row.input.value, name: row.name.clone(), movie: row.movie,
             source_revision: row.source_revision } },
         catalogue: m.inputs.map { row => row.status() }, catalogue_server: s.server_identity(),
-        frozen_inputs, input_delays, freezes, input_categories: m.input_categories.clone(), top_input: m.top_input, import_refusals: m.import_refusals.clone(),
+        frozen_inputs, input_delays, freezes, ended_rolls: ended_rolls(m.inputs), input_categories: m.input_categories.clone(), top_input: m.top_input, import_refusals: m.import_refusals.clone(),
         catalogue_revision: s.catalogue_revision, accepted_revision: s.accepted,
         locked_inputs: m.edit_locks_inputs.map { id => id.value }, program: m.program.value, preview: m.preview.value,
         project_locked: toggle.locked, can_set_locks: toggle.enabled,

@@ -4569,9 +4569,9 @@ msgctxt "web.d29a0939bcb5"
 msgid "(empty)"
 msgstr "(فارغ)"
 
-msgctxt "web.21dd6d4a4012"
-msgid "This text is too long."
-msgstr "هذا النص طويل جدًا."
+msgctxt "web.8c579c95d729"
+msgid "This text is too long. It can hold at most {MAX_TITLE_FIELD_CHARS} characters."
+msgstr "هذا النص طويل جدًا. يتسع لـ {MAX_TITLE_FIELD_CHARS} محرف على الأكثر."
 
 msgctxt "web.b0a800d6ab5e"
 msgid "Enter a whole number."
@@ -25296,6 +25296,10 @@ msgstr "المصدر غير متاح"
 msgctxt "studio.4369c9ee6507.d1551f"
 msgid "Unknown while offline"
 msgstr "غير معروف دون اتصال"
+
+msgctxt "studio.9e4a58bdc0a8"
+msgid "ROLL HAS ENDED"
+msgstr "انتهت شارة النهاية"
 
 msgctxt "studio.cec695eee918"
 msgid "PROGRAM"

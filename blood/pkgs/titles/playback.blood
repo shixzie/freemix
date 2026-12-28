@@ -35,11 +35,24 @@ fn MsPart.add(mut p: MsPart, num: u64, den: u64) -> u64 {
     num / den + sum / den
 }
 
+/// How long the credit rolls of a title have run. They wait at their start
+/// until the title shows on Program, whatever the title's own time says.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RollTime {
+    pub time_ms: u64 = 0
+    pub part: MsPart = MsPart {}
+    pub running: bool = false
+    pub paused: bool = false
+}
+
 /// The parts that belong to `scene_time_ms` and to `phase_elapsed_ms`.
 @derive(Copy, Eq, Show, std.Json)
 pub struct TitleParts {
     pub scene: MsPart = MsPart {}
     pub phase: MsPart = MsPart {}
+    /// `None` where credit rolls go by the title's own time, as in a preview
+    /// of a design and in a Stinger.
+    pub roll: Option<RollTime> = .None
 }
 
 /// Playback controller for one title instance.
@@ -136,14 +149,42 @@ pub fn TitlePlayback.play(mut p: TitlePlayback) {
     match p.state {
         .In | .OnAir | .Out => {
             p.playing = true
+            p.hold_rolls(false)
         }
-        .Loaded | .Idle | .OffAir => enter_in(mut p)
+        .Loaded | .Idle | .OffAir => {
+            // Its rolls may be on Program although it was never taken.
+            let roll = p.parts.roll
+            enter_in(mut p)
+            if roll is .Some(r) && r.running { p.parts.roll = roll }
+            p.hold_rolls(false)
+        }
     }
 }
 
 /// Pauses advancement without changing state.
 pub fn TitlePlayback.pause(mut p: TitlePlayback) {
     p.playing = false
+    p.hold_rolls(true)
+}
+
+fn TitlePlayback.hold_rolls(mut p: TitlePlayback, paused: bool) {
+    if p.parts.roll is .Some(r) && r.running { p.parts.roll = .Some(RollTime { paused, ..r }) }
+}
+
+/// For a title in a show, once a frame: its credit rolls start with the first
+/// frame that shows it on Program, run while it is there, and go back to
+/// their start when it is not. Returns whether they are at their start.
+pub fn TitlePlayback.advance_rolls(mut p: TitlePlayback, on_program: bool, frames: u64, rate: freemix.types.FrameRate) -> bool {
+    let roll = p.parts.roll ?? RollTime {}
+    if !on_program || !roll.running {
+        p.parts.roll = .Some(RollTime { running: on_program })
+        return true
+    }
+    if roll.paused || rate.num == 0 { return false }
+    let more = roll.part.add(frames.saturating_mul(rate.den.saturating_mul(p.speed_permille)), rate.num)
+    roll.time_ms = roll.time_ms.saturating_add(more)
+    p.parts.roll = .Some(roll)
+    false
 }
 
 /// Returns to the idle state without playing an outro.
@@ -177,9 +218,11 @@ pub fn TitlePlayback.off_air(mut p: TitlePlayback) {
 
 /// Positions the current phase at `time_ms` (also sets scene time).
 pub fn TitlePlayback.seek(mut p: TitlePlayback, time_ms: u64) {
+    let roll = p.parts.roll
     p.phase_elapsed_ms = time_ms
     p.scene_time_ms = time_ms
     p.parts = TitleParts {}
+    if roll is .Some(r) { p.parts.roll = .Some(RollTime { time_ms: if r.running { time_ms } else { 0 }, part: MsPart {}, ..r }) }
     match p.state {
         .In => {
             if p.in_duration_ms == 0 || time_ms >= p.in_duration_ms {

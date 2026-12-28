@@ -164,6 +164,8 @@ soak_show.sh	freemixd,freemix-cli	mediamtx	660	OR-006	soak	check	-
 telestrator_daemon.sh	freemixd,freemix-cli,freemix-web-probe	chromium	40	GX-007	web	check	chromium
 title_restart.sh	freemixd,freemix-cli	-	30	GX-006	titles	check	-
 web_room.sh	freemixd,freemix-cli,freemix-web-probe	chromium	90	RC-007,SW-014	web	check	chromium
+credit_roll.sh	freemixd,freemix-cli	-	80	GX-003	titles	check	quiet
+web_room.sh	freemixd,freemix-cli,freemix-web-probe	chromium	50	RC-007	web	check	chromium
 web_room_show.sh	freemixd,freemix-cli,freemix-web-probe	chromium	590	RC-007	web	check	quiet,chromium
 camera_intercom.sh	freemixd,freemix-cli	clang,dotnet,libomtnet,libvmx,iproute2,avahi-daemon	150	AU-008	omt	check	-
 intercom_daemon.sh	freemixd,freemix-cli	chromium,libnss3-tools	170	AU-008	guests	check	chromium

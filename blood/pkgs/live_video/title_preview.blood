@@ -395,12 +395,23 @@ priv fn title_preview_work(scene: freemix.titles.TitleScene, time_ms: u64) -> u6
             .Ticker { spec } => {
                 work = work.saturating_add(area)
                 let chars = if scene.value_text(spec.field) is .Some(value) { freemix.titles.char_count(value) } else { 0 }
+                chars = std.num.min(chars, title_preview_ticker_chars(spec, element.style, full_w, full_h, scale))
                 work = work.saturating_add(title_preview_text_work(element.style, element.style.size_px, chars, scale))
             },
         }
         if work > MAX_TITLE_PREVIEW_WORK { return work }
     }
     work
+}
+
+/// About how many characters of a credit roll its box shows at once, letters
+/// being half as wide as they are high. `draw_work` counts them exactly. A
+/// crawl counts whole.
+priv fn title_preview_ticker_chars(spec: freemix.titles.TickerSpec, style: freemix.titles.TextStyle, width: u64, height: u64, scale: f64) -> u64 {
+    if !spec.direction.rolls() { return std.u64.MAX }
+    let size = std.num.max((style.size_px.to_f64() * scale + 0.5).to_u64(), 1)
+    let line = if style.line_height_px == 0 { size } else { std.num.max((style.line_height_px.to_f64() * scale + 0.5).to_u64(), 1) }
+    (height / line + 4).saturating_mul(width * 2 / size + 1)
 }
 
 /// Every glyph as a full square, once for each pass over it. Widening an

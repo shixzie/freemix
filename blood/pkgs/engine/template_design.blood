@@ -103,7 +103,8 @@ priv fn saved_design_kind(kind: freemix.titles.ElementKind) -> freemix.model.Sav
         .ProductionClock { spec } => .Clock { production: .Some(spec.clock.clone()), down: spec.direction == .CountDown,
             start_value_ms: spec.start_value_ms, starts_at_ms: spec.starts_at_ms, format: saved_design_format(spec.format) },
         .Ticker { spec } => .Ticker { field: design_field(spec.field), right: spec.direction == .Right,
-            speed: spec.pixels_per_second, gap_px: spec.gap_px, starts_at_ms: spec.starts_at_ms },
+            speed: spec.pixels_per_second, gap_px: spec.gap_px, starts_at_ms: spec.starts_at_ms,
+            roll: if spec.direction.rolls() { .Some(freemix.model.SavedDesignRoll { once: spec.direction == .UpOnce }) } else { .None } },
         .Drawing { svg } => .Drawing { svg: svg.clone() },
     }
 }
@@ -134,8 +135,8 @@ priv fn live_design_kind(kind: freemix.model.SavedDesignKind) -> freemix.titles.
                     format: live_design_format(format) } },
             }
         },
-        .Ticker { field, right, speed, gap_px, starts_at_ms } => .Ticker { spec: freemix.titles.TickerSpec {
-            field: freemix.titles.FieldId.new(field.value), direction: if right { .Right } else { .Left },
+        .Ticker { field, right, speed, gap_px, starts_at_ms, roll } => .Ticker { spec: freemix.titles.TickerSpec {
+            field: freemix.titles.FieldId.new(field.value), direction: if roll is .Some(r) { if r.once { .UpOnce } else { .Up } } else if right { .Right } else { .Left },
             pixels_per_second: speed, gap_px, starts_at_ms } },
         .Drawing { svg } => .Drawing { svg: svg.clone() },
     }
@@ -329,8 +330,9 @@ pub fn title_design_inverse(current: freemix.model.SavedTitleDesign, saved: free
 
 /// Puts a design into input `input`, whose record now is `current`. Returns
 /// the record to save with the row, or `None` and no change when it is the
-/// same. A title on air keeps its playhead. A closed title changes only what
-/// is saved, and only in undo and redo (`restoring`).
+/// same. A title on air keeps its playhead, and a credit roll its place. A
+/// closed title changes only what is saved, and only in undo and redo
+/// (`restoring`).
 ///
 /// The row's `TitleInput` is updated here except for the design itself.
 pub fn apply_title_design(mut show: ShowState, input: freemix.types.InputId, current: freemix.model.SavedTitleDesign,
@@ -381,6 +383,7 @@ pub fn apply_title_design(mut show: ShowState, input: freemix.types.InputId, cur
     next.absent = absent
     base.animation = carried_animation(motion, record)
     if !restore_title_animation(mut next, base) { return .Err(reject_design()) }
+    next.runtime.carry_rolls(before.runtime.scene)
     let .Ok(saved) = (try save_title(base, next)) else { return .Err(reject_design()) }
     let revision = saved.field_revision
     show.inputs[row].saved_kind = .Some(.Title { title: saved })

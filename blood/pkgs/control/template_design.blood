@@ -109,7 +109,8 @@ priv fn wire_element(e: freemix.titles.Element) -> freemix.protocol.WireDesignEl
         .ProductionClock { spec } => .Clock { production: .Some(spec.clock.clone()), down: spec.direction == .CountDown,
             start_ms: spec.start_value_ms, at_ms: spec.starts_at_ms, format: wire_clock_format(spec.format) },
         .Ticker { spec } => .Ticker { field: spec.field.value, right: spec.direction == .Right, speed: spec.pixels_per_second,
-            gap: spec.gap_px, at_ms: spec.starts_at_ms },
+            gap: spec.gap_px, at_ms: spec.starts_at_ms,
+            roll: if spec.direction.rolls() { .Some(freemix.protocol.WireDesignRoll { once: spec.direction == .UpOnce }) } else { .None } },
         .Drawing { svg } => .Drawing { svg: svg.clone() },
     }
     freemix.protocol.WireDesignElement {
@@ -145,8 +146,8 @@ priv fn title_element(e: freemix.protocol.WireDesignElement) -> freemix.titles.E
                     format: title_clock_format(format) } },
             }
         },
-        .Ticker { field, right, speed, gap, at_ms } => .Ticker { spec: freemix.titles.TickerSpec {
-            field: freemix.titles.FieldId.new(field), direction: if right { .Right } else { .Left },
+        .Ticker { field, right, speed, gap, at_ms, roll } => .Ticker { spec: freemix.titles.TickerSpec {
+            field: freemix.titles.FieldId.new(field), direction: if roll is .Some(r) { if r.once { .UpOnce } else { .Up } } else if right { .Right } else { .Left },
             pixels_per_second: speed, gap_px: gap, starts_at_ms: at_ms } },
         .Drawing { svg } => .Drawing { svg: svg.clone() },
     }
@@ -268,6 +269,7 @@ pub fn title_design_plan(show: freemix.engine.ShowState, caller: freemix.ingress
     current: Option<freemix.model.SavedTitleDesign>) -> Result<TitleDesignPlan, ControlRefusal> {
     design_access(caller)?
     if (try cmd.check()) is .Err(why) {
+        if why.text_too_long() { return .Err(title_text_refusal()) }
         let field = match why {
             .InvalidField { field, .. } | .FieldValueTooLong { field, .. } | .TooManyItems { field, .. } => field.clone(),
             _ => "design",

@@ -220,8 +220,8 @@ priv fn tpl_kind_slot_text(s: TplState, kind: freemix.protocol.WireDesignKind, s
             .ClockName => production.clone() ?? "", .ClockDown => if down { "Down / Hacia atrás" } else { "Up / Hacia delante" },
             .ClockStart => designer_decimal(start_ms.to_i64(), 3), .ClockAt => designer_decimal(at_ms.to_i64(), 3), .ClockFormat => tpl_format_text(format), _ => "",
         },
-        .Ticker { field, right, speed, gap, at_ms } => match slot {
-            .Source => tpl_field_name(s, field), .Toward => if right { "To the right / A la derecha" } else { "To the left / A la izquierda" }, .Speed => "${speed}",
+        .Ticker { field, right, speed, gap, at_ms, roll } => match slot {
+            .Source => tpl_field_name(s, field), .Toward => tpl_way_words(right, roll), .Speed => "${speed}",
             .Gap => "${gap}", .TickerAt => designer_decimal(at_ms.to_i64(), 3), _ => "",
         },
         .Drawing { .. } => "",
@@ -445,10 +445,10 @@ priv fn tpl_typed_kind(e: freemix.protocol.WireDesignElement, slot: TplSlot, tex
             }
             .Some(.Clock { production: name, down, start_ms: start, at_ms: at, format })
         }
-        .Ticker { field, right, speed, gap, at_ms } => match slot {
-            .Speed => .Some(.Ticker { field, right, speed: tpl_whole(text, 1, 100_000)?.to_u32(), gap, at_ms }),
-            .Gap => .Some(.Ticker { field, right, speed, gap: tpl_whole(text, 0, 4_096)?.to_u32(), at_ms }),
-            .TickerAt => .Some(.Ticker { field, right, speed, gap, at_ms: tpl_time(text)? }),
+        .Ticker { field, right, speed, gap, at_ms, roll } => match slot {
+            .Speed => .Some(.Ticker { field, right, speed: tpl_whole(text, 1, 100_000)?.to_u32(), gap, at_ms, roll }),
+            .Gap => .Some(.Ticker { field, right, speed, gap: tpl_whole(text, 0, 4_096)?.to_u32(), at_ms, roll }),
+            .TickerAt => .Some(.Ticker { field, right, speed, gap, at_ms: tpl_time(text)?, roll }),
             _ => .None,
         },
         .Drawing { .. } => .None,
@@ -614,10 +614,11 @@ priv fn tpl_turned_element(s: TplState, e: freemix.protocol.WireDesignElement, s
                 for i in 0..TPL_FORMATS.len() { if TPL_FORMATS[i] == format { at = .Some(i) } }
                 out.kind = .Clock { production: production.clone(), down, start_ms, at_ms, format: TPL_FORMATS[tpl_after(at, TPL_FORMATS.len())] }
             }
-            .Ticker { field, right, speed, gap, at_ms } => if slot == .Source {
-                out.kind = .Ticker { field: tpl_next_id(tpl_fields_of(s, .Source), field, false), right, speed, gap, at_ms }
+            .Ticker { field, right, speed, gap, at_ms, roll } => if slot == .Source {
+                out.kind = .Ticker { field: tpl_next_id(tpl_fields_of(s, .Source), field, false), right, speed, gap, at_ms, roll }
             } else {
-                out.kind = .Ticker { field, right: !right, speed, gap, at_ms }
+                let (next, up) = tpl_next_way(right, roll)
+                out.kind = .Ticker { field, right: next, speed, gap, at_ms, roll: up }
             }
             .Drawing { .. } => {}
         }

@@ -16,6 +16,8 @@ pub struct UiInputEntry {
     pub frozen: bool = false,
     /// What the media side made of `frozen`.
     pub freeze: freemix.protocol.InputFreeze = .Live,
+    /// A title on air whose credit roll has run through.
+    pub roll_over: bool = false,
     /// Frames that this input is shown and heard late.
     pub delay: u32 = 0,
     pub lifecycle: freemix.protocol.InputLifecycleStatus = freemix.protocol.InputLifecycleStatus {
@@ -850,6 +852,7 @@ pub fn apply_server_message(
                 for row in mut next.inputs {
                     status.apply_row(wire_input(row.input), mut row.lifecycle)
                     row.freeze = freemix.protocol.input_freeze(row.frozen, status.freezes, wire_input(row.input))
+                    row.roll_over = status.ended_rolls.contains(wire_input(row.input))
                 }
                 next.availability_frame = status.frame
             }

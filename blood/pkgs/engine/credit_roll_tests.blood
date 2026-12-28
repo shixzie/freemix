@@ -1,0 +1,14 @@
+namespace freemix.engine
+
+test "credit roll: both kinds of roll survive the project record, and a crawl gets no new member" {
+    for (direction, roll) in [(freemix.titles.TickerDirection.Up, "\"roll\":{\"once\":false}"), (freemix.titles.TickerDirection.UpOnce, "\"roll\":{\"once\":true}"),
+        (freemix.titles.TickerDirection.Left, ""), (freemix.titles.TickerDirection.Right, "")] {
+        let design = tde_preset(.LowerThird)
+        design.template.elements.push(freemix.titles.Element.new_ticker(freemix.titles.ElementId.new(23), "Credits", freemix.titles.Bounds.new(0, 0, 70, 80),
+            freemix.titles.TickerSpec { field: tde_field(1), direction, pixels_per_second: 90, gap_px: 7, starts_at_ms: 3 },
+            freemix.titles.TextStyle.new("Sans", 40, freemix.titles.COLOR_RED)))
+        let text = std.json.encode(save_title_design(design)?)
+        assert text.contains("\"roll\"") == !roll.is_empty() && text.contains(roll)
+        assert live_title_design(std.json.decode<freemix.model.SavedTitleDesign>(text)?) == .Some(design.clone())
+    }
+}

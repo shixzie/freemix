@@ -567,6 +567,9 @@ pub fn tick_show(
         }
     }
 
+    // By now everything is on air that this picture shows.
+    tick_rolls(mut draft, passed)
+
     // 6. Script wait suspensions due on this frame. The outer host adapter
     //    runs the interpreter and feeds ScriptActions back through the bridge.
     let s = 0
