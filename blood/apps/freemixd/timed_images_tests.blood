@@ -326,6 +326,55 @@ test "timed images: an edit keeps the second showing of a picture and the page a
     }
 }
 
+test "timed images: a paused show keeps its slide through an edit and goes on from it" {
+    provide { std.sys.MemFs, TimedImageQueue.Live } {
+        for (name, red) in [("a", 10u8), ("b", 20u8), ("c", 30u8), ("d", 40u8), ("e", 50u8)] { put_timed("${name}.png", red, 0)? }
+        let p = timed_project([timed_list(["a", "b", "c", "d", "e"], 4, 0)])?
+        let show = freemix.engine.from_project(p)?
+        let timed = mount_timed(show, p, 1)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let order: Vec<u64> = []
+        let id = p.inputs[0].id.value
+        for _ in 0..14 { settle_timed(mut timed, mut order)?; timed_turn(mut timed, mut show, mut frames) }
+        assert timed_red(frames, id) == .Some(40)
+        show.inputs[0].lifecycle.paused = true
+        timed_turn(mut timed, mut show, mut frames)
+        assert relist_timed(mut timed, mut show, mut p, ["d", "b", "e"], 4, 0)
+        // Longer than D would last if it ran.
+        for _ in 0..6 {
+            settle_timed(mut timed, mut order)?
+            timed_turn(mut timed, mut show, mut frames)
+            assert timed_red(frames, id) == .Some(40) && timed.inputs[0].status.state == "paused"
+        }
+        // D has two of its four pictures left, as before the pause.
+        show.inputs[0].lifecycle.paused = false
+        for red in [40u8, 40u8, 20u8] {
+            settle_timed(mut timed, mut order)?
+            timed_turn(mut timed, mut show, mut frames)
+            assert timed_red(frames, id) == .Some(red)
+        }
+    }
+}
+
+test "timed images: a slide put in front of a picture shown twice does not change the picture on air" {
+    provide { std.sys.MemFs, TimedImageQueue.Live } {
+        for (name, red) in [("a", 10u8), ("b", 20u8), ("c", 30u8), ("d", 40u8)] { put_timed("${name}.png", red, 0)? }
+        let p = timed_project([timed_list(["a", "b", "a", "c"], 4, 0)])?
+        let show = freemix.engine.from_project(p)?
+        let timed = mount_timed(show, p, 1)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let order: Vec<u64> = []
+        let id = p.inputs[0].id.value
+        for _ in 0..10 { settle_timed(mut timed, mut order)?; timed_turn(mut timed, mut show, mut frames) }
+        assert timed_red(frames, id) == .Some(10) && page_position(timed, p.inputs[0].id) == .Some(PagePosition { page: 2, count: 4 })
+        assert relist_timed(mut timed, mut show, mut p, ["d", "a", "b", "a", "c"], 4, 0)
+        // Which of the two showings goes on is not promised here, only the picture: b stands at the old place now.
+        settle_timed(mut timed, mut order)?
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed_red(frames, id) == .Some(10)
+    }
+}
+
 test "timed images: caches share one budget and an input that cannot fit is refused" {
     provide { std.sys.MemFs, TimedImageQueue.Live } {
         for i in 0..9u64 { put_timed("f_${i}.png", i.to_u8(), 0)? }
