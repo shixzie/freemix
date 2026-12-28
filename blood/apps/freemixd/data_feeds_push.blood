@@ -18,14 +18,19 @@ priv fn feed_push_fresh(stamp: u64, wall_ms: u64) -> bool {
     stamp <= wall_ms.saturating_add(FEED_PUSH_AHEAD_MS) && stamp >= wall_ms.saturating_sub(FEED_PUSH_AGE_MS)
 }
 
-/// Which doors for signed pushes are open in this run.
-@derive(Copy)
-priv struct PushDoors { feeds: bool = false, social: bool = false }
+/// The secret of one source, and where its door keeps it. `zoom`: Zoom signs, in Zoom's way. Never shown.
+pub struct PushKey { door: PushDoor, at: u64, source: str, secret: str, zoom: bool }
+
+/// Which doors for signed pushes are open in this run, and what opens them. All of it is known at the start.
+priv struct PushDoors { feeds: bool = false, social: bool = false, keys: Vec<PushKey> = [] }
 
 // Never inlined, so that `serve_listeners`, which mounts everything, does not grow by it.
 @inline(never)
 priv fn push_doors() -> PushDoors needs { DataFeeds, SocialDesk } {
-    PushDoors { feeds: DataFeeds.enabled(), social: SocialDesk.enabled() }
+    let doors = PushDoors { feeds: DataFeeds.enabled(), social: SocialDesk.enabled() }
+    for key in DataFeeds.push_keys() { doors.keys.push(key.clone()) }
+    for key in SocialDesk.push_keys() { doors.keys.push(key.clone()) }
+    doors
 }
 
 /// None for a path that takes no signed push now.
@@ -36,7 +41,7 @@ priv fn push_door(path: str, doors: PushDoors) -> Option<PushDoor> {
 }
 
 @derive(Copy, Eq)
-priv enum PushDoor { Feed, Social }
+pub enum PushDoor { Feed, Social }
 
 /// The refusal that the headers of a push alone call for, or None to read its body. The proof is a
 /// signature over the body, so only its length can be judged yet. That the source is unknown is not said
@@ -46,12 +51,50 @@ priv fn push_gate(req: http.Request, door: PushDoor, wall_ms: u64) -> Option<htt
     let zoom = req.header("x-zm-signature") ?? ""
     if door == .Social || !zoom.is_empty() {
         if zoom.len() != 67 || !zoom.starts_with("v0=") { return .Some(feed_reply(401, "unauthorized")) }
-        if freemix.data.zoom_hook_fresh(req.header("x-zm-request-timestamp") ?? "", wall_ms) { return .None }
+        if freemix.data.zoom_hook_fresh(req.header("x-zm-request-timestamp") ?? "", wall_ms) {
+            let long = (std.num.parse_u64(req.header("Content-Length") ?? "") ?? 0) > freemix.data.MAX_ZOOM_HOOK_BYTES
+            return if long { .Some(feed_reply(413, "too_large")) } else { .None }
+        }
     } else {
         if (req.header("X-FreeMix-Signature") ?? "").len() != 64 { return .Some(feed_reply(401, "unauthorized")) }
         if feed_push_fresh(std.num.parse_u64(req.header("X-FreeMix-Timestamp") ?? "") ?? 0, wall_ms) { return .None }
     }
     .Some(feed_reply(409, "timestamp_out_of_window"))
+}
+
+/// Stands in for the secret of a source that does not exist. It is written here, so it opens nothing.
+priv const NO_PUSH_SECRET: str = "no-such-source-0123456789-0123456789"
+
+/// `feed` is the data source whose operator should see the refusal.
+priv struct UnprovenPush { answer: http.Response, feed: Option<u64> }
+
+/// The refusal of a push whose signature does not fit, or None for everything else. For the HTTP
+/// worker: hashing 262,144 bytes on the show thread would let a stranger take time from the picture. The
+/// route judges again what gets through. A source that does not exist is hashed as well, so neither the
+/// answer nor its time tells its name from others.
+priv fn unproven_push(req: http.Request, doors: PushDoors) -> Option<UnprovenPush> {
+    let path = std.bytes.to_str(req.path()) ?? ""
+    let .Some(door) = push_door(path, doors) else { return .None }
+    // The routes refuse these without a hash.
+    if req.method() != .Post || sent_by_browser(req) { return .None }
+    let start = if door == .Feed { FEED_PUSH_PATH.len() } else { SOCIAL_ZOOM.len() }
+    let source: str = path[start..path.len()].clone()
+    let zoom = door == .Social || req.header("x-zm-signature") is .Some(_)
+    let body = req.body_bytes()
+    if zoom && body.len() > freemix.data.MAX_ZOOM_HOOK_BYTES { return .Some(UnprovenPush { answer: feed_reply(413, "too_large"), feed: .None }) }
+    let secret = NO_PUSH_SECRET
+    let known = false
+    let feed: Option<u64> = .None
+    for key in doors.keys {
+        if key.door != door || key.zoom != zoom || key.source != source { continue }
+        secret = key.secret.clone()
+        known = true
+        feed = if door == .Feed { .Some(key.at) } else { .None }
+    }
+    let proven = if zoom { freemix.data.zoom_hook_signed(secret, req.header("x-zm-request-timestamp") ?? "", req.header("x-zm-signature") ?? "", body) }
+        else { feed_push_signed(source, secret, std.num.parse_u64(req.header("X-FreeMix-Timestamp") ?? "") ?? 0, req.header("X-FreeMix-Signature") ?? "", body) }
+    if proven && known { return .None }
+    .Some(UnprovenPush { answer: feed_reply(401, "unauthorized"), feed })
 }
 
 /// `POST /v1/data/{source}` for signed updates. It takes no cookie, bearer

@@ -140,6 +140,8 @@ pub shareable service SocialDesk default SocialDesk.Off {
     fn stamp(now_ms: u64) -> freemix.social.Timestamp
     /// A request of Zoom's webhook for the source of that name.
     fn zoom(source: str, stamp: str, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> ZoomPushAnswer
+    /// What the HTTP worker judges signatures with. The same for the whole run.
+    fn push_keys() -> Vec<PushKey>
     fn connected(source: u64)
     fn take(source: u64, read: freemix.social.SocialRead, now_ms: u64)
     fn finish(source: u64, result: Result<freemix.social.SocialRead, freemix.social.SocialFault>, now_ms: u64)
@@ -172,6 +174,7 @@ pub shareable service SocialDesk default SocialDesk.Off {
 pub layer SocialDesk.Off: SocialDesk {
     fn enabled() -> bool { false }
     fn closed() -> bool { true }
+    fn push_keys() -> Vec<PushKey> { [] }
     fn open(wall_ms: u64, now_ms: u64) {}
     fn claim(chat: Option<u64>, now_ms: u64) -> Option<SocialJob> { .None }
     fn zoom(source: str, stamp: str, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> ZoomPushAnswer { .Refused(.Unauthorized) }
@@ -479,6 +482,16 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
                 }
             }
         }
+    }
+
+    fn push_keys() -> Vec<PushKey> {
+        let out: Vec<PushKey> = []
+        for i in 0..launch.sources.len() {
+            if !launch.sources[i].place.is_pushed() { continue }
+            let .Some(secret) = launch.sources[i].secret.clone() else { continue }
+            out.push(PushKey { door: .Social, at: i, source: launch.sources[i].id.clone(), secret, zoom: true })
+        }
+        out
     }
 
     fn connected(source: u64) { state.with { mut m => m.feeds[source].schedule.connected() } }
