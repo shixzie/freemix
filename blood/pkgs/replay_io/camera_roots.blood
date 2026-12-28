@@ -142,6 +142,9 @@ priv struct MediaRoot {
     /// This camera's media could not be flushed. Until that works again it has jobs of its own, and no save
     /// depends on them.
     failing: bool = false
+    /// Somebody else looks at this folder and tells what is wrong with it, see `ReplayStore.keep_apart`.
+    apart: bool = false
+    trouble: Option<ReplayIoError> = .None
 }
 
 priv fn root_index(roots: Vec<MediaRoot>, camera: u64) -> u64 {
@@ -154,6 +157,10 @@ priv fn check_media_dir(path: str, identity: std.sys.FileId) needs { std.sys.Fs 
 }
 
 priv fn verify_folder(s: ReplayStore, folder: u64) needs { std.sys.Fs } fails { ReplayIoError } {
+    if s.roots[folder].apart {
+        if s.roots[folder].trouble is .Some(e) { fail e.clone() }
+        return
+    }
     if s.roots.len() > 1 { check_media_dir(s.roots[folder].path, s.roots[folder].identity)? }
 }
 

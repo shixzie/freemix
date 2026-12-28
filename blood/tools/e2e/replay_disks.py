@@ -86,8 +86,12 @@ def hang(daemon):
     others = [c for c in CAMERAS if c != HUNG]
     freeze(True)
     began = time.monotonic()
-    _, took = daemon.until("the frozen disk is named", lambda rows: stopped(rows) == {HUNG: "disk_hangs"}, 5)
+    # First what it is about, and then the word. The queue takes some two seconds of pictures, so all the others can only go
+    # on for longer than that if the worker does.
+    time.sleep(3)
     grows(daemon, others, 5)
+    _, took = daemon.until("the frozen disk is named", lambda rows: stopped(rows) == {HUNG: "disk_hangs"}, 5)
+    took += 3
     # Five whole seconds in which only the others were recorded.
     time.sleep(max(0, began + 7 - time.monotonic()))
     ask = time.monotonic()
@@ -103,7 +107,7 @@ def hang(daemon):
     grows(daemon, CAMERAS, 5)
     told = [x for x in daemon.lines() if f"input {HUNG} " in x]
     assert len(told) == 2 and "does not answer" in told[0] and "recorded for replay again" in told[1], told
-    say(f"a disk frozen for {thawed - began:.1f} s was named after {took:.1f} s, the seven others went on, their event was saved in {waited:.1f} s, and input {HUNG} is recorded again")
+    say(f"a disk frozen for {thawed - began:.1f} s was named within {took:.1f} s, the seven others went on, their event was saved in {waited:.1f} s, and input {HUNG} is recorded again")
     return event
 
 
@@ -111,8 +115,8 @@ def swap(daemon):
     place, away = BASE / f"camera {GONE}", BASE / "elsewhere"
     place.rename(away)
     place.write_text("not a directory")
-    daemon.until("the missing directory is named", lambda rows: stopped(rows) == {GONE: "disk_gone"}, 5)
     grows(daemon, [c for c in CAMERAS if c != GONE], 5)
+    daemon.until("the missing directory is named", lambda rows: stopped(rows) == {GONE: "disk_gone"}, 5)
     place.unlink()
     away.rename(place)
     daemon.until("the directory is back", lambda rows: not stopped(rows), 5)
@@ -128,8 +132,9 @@ def fill(daemon):
     ballast = home / "ballast"
     with ballast.open("wb") as f:
         os.posix_fallocate(f.fileno(), 0, room.f_bavail * room.f_frsize - 400 * MIB)
-    daemon.until("the full disk is named", lambda rows: stopped(rows) == {FULL: "disk_full"}, 5)
+    time.sleep(3)
     grows(daemon, others, 5)
+    daemon.until("the full disk is named", lambda rows: stopped(rows) == {FULL: "disk_full"}, 5)
     # More than the reserve of 512 MiB, but not by the 256 MiB that keep it from starting and stopping.
     os.truncate(ballast, ballast.stat().st_size - 200 * MIB)
     time.sleep(3)
@@ -161,6 +166,8 @@ def stop_frozen(daemon):
     # The kernel keeps the thread, and with it what is left of the process, until the thaw.
     freeze(False)
     code = daemon.p.wait(20)
+    # The show ended in order and its project is closed. What is missing on that disk is said in the log.
+    assert code == 0, (code, Path(daemon.log).read_text(errors="replace")[-1500:])
     say(f"stopped with a frozen disk: the project was closed after {closed:.1f} s, the daemon gave up after {ended:.1f} s and ended with {code} at the thaw")
 
 
@@ -197,7 +204,8 @@ def judge(event, first, last, skipped):
     single = {c: sorted(g - of_all)[:5] for c, g in gaps.items() if g - of_all}
     assert not single, f"pictures that only some of the untouched cameras lack: {single}"
     assert len(of_all) <= skipped, f"every untouched camera lacks {len(of_all)} pictures, and the show left out {skipped} ticks: {sorted(of_all)[:10]}"
-    hung = set(range(event["in_frame"], event["out_frame"])) & seen[HUNG]
+    # The queue keeps the first 60 pictures of the hang, and they are stored after the thaw.
+    hung = set(range(event["out_frame"] - 2 * FPS, event["out_frame"])) & seen[HUNG]
     assert not hung, f"input {HUNG} has pictures from the time when its disk was frozen"
     if of_all:
         print(f"NO VERDICT: the machine was too busy to judge. The show itself left out {skipped} ticks, {len(of_all)} of them in the time that counts")

@@ -1,70 +1,108 @@
 namespace freemix.live_replay
 
-/// A disk whose calls can be held up: everything on a path or a file below `/two` waits while the gate is shut.
+/// Which calls on a disk are held up.
+@derive(Copy, Eq, Show)
+priv enum GateFor { Nothing, All, Writes, Removes }
+
+/// Disks whose calls can be held up, or take their time.
 priv shareable service DiskGate {
-    fn shut(on: bool)
-    /// Files can still be opened.
-    fn shut_writes()
-    /// Waits while the gate is shut, if it is that disk.
-    fn pass(path: str)
+    /// Calls on a path or a file below these directories wait until the gate opens.
+    fn shut(dirs: Vec<str>, what: GateFor)
+    fn open_all()
+    /// Every `every`th call below this directory takes so long.
+    fn slow(dir: str, ns: u64, every: u64)
+    fn pass(path: str, what: GateFor)
     fn opened(file: i32, path: str)
     fn pass_file(file: i32)
     /// How many calls wait now.
     fn held() -> u64
-    /// Five milliseconds, whatever clock the test has.
+    /// A millisecond, whatever clock the test has.
     fn rest()
 }
 
+priv struct GateState {
+    dirs: Vec<str> = []
+    what: GateFor = .Nothing
+    slow_dir: str = ""
+    slow_ns: u64 = 0
+    every: u64 = 1
+    calls: u64 = 0
+    held: u64 = 0
+    files: Vec<(i32, str)> = []
+}
+
+priv fn gate_holds(g: GateState, path: str, what: GateFor) -> bool {
+    if g.what == .Nothing || !(g.dirs.any { d => path.starts_with(d) }) { return false }
+    g.what == .All || g.what == what
+}
+
+/// How long this call takes.
+priv fn gate_slows(mut g: GateState, path: str) -> u64 {
+    if g.slow_ns == 0 || !path.starts_with(g.slow_dir) { return 0 }
+    g.calls += 1
+    if g.calls % g.every == 0 { g.slow_ns } else { 0 }
+}
+
 priv layer DiskGate.Live: DiskGate {
-    let closed: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
-    let opens: std.sync.Atomic<bool> = std.sync.Atomic.new(true)
-    let waiting: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
-    let files: std.sync.Mutex<Vec<(i32, bool)>> = std.sync.Mutex.new([])
+    let state: std.sync.Mutex<GateState> = std.sync.Mutex.new(GateState {})
     let never: std.sync.Channel<u64> = new_wake()
     defer release_wake(move never)
 
-    fn shut(on: bool) {
-        opens.store(true, .Release)
-        closed.store(on, .Release)
+    fn shut(dirs: Vec<str>, what: GateFor) {
+        state.with { mut g => {
+            g.dirs = dirs.clone()
+            g.what = what
+        } }
     }
 
-    fn shut_writes() {
-        opens.store(false, .Release)
-        closed.store(true, .Release)
+    fn open_all() { state.with { mut g => { g.what = .Nothing } } }
+
+    fn slow(dir: str, ns: u64, every: u64) {
+        state.with { mut g => {
+            g.slow_dir = dir.clone()
+            g.slow_ns = ns
+            g.every = every
+        } }
     }
 
-    fn pass(path: str) {
-        if path.starts_with("/two") && opens.load(.Acquire) { wait_at_gate(closed, waiting, never) }
+    fn pass(path: str, what: GateFor) {
+        let ns = state.with { mut g => gate_slows(mut g, path) }
+        if ns > 0 { let _ = never.recv_timeout(ns) }
+        if !(state.with { g => gate_holds(g, path, what) }) { return }
+        state.with { mut g => { g.held += 1 } }
+        while state.with { g => gate_holds(g, path, what) } { let _ = never.recv_timeout(2_000_000) }
+        state.with { mut g => { g.held -= 1 } }
     }
 
     fn opened(file: i32, path: str) {
-        let two = path.starts_with("/two")
-        files.with { mut f =>
-            f.retain { x => x.0 != file }
-            f.push((file, two))
-        }
+        state.with { mut g => {
+            g.files.retain { x => x.0 != file }
+            g.files.push((file, path.clone()))
+        } }
     }
 
     fn pass_file(file: i32) {
-        let two = files.with { f => f.any { x => x.0 == file && x.1 } }
-        if two { wait_at_gate(closed, waiting, never) }
+        let path = state.with { g => gate_path(g, file) }
+        DiskGate.pass(path, .Writes)
     }
 
-    fn held() -> u64 { waiting.load(.Acquire) }
+    fn held() -> u64 { state.with { g => g.held } }
 
-    fn rest() { let _ = never.recv_timeout(5_000_000) }
+    fn rest() { let _ = never.recv_timeout(1_000_000) }
 }
 
-priv fn wait_at_gate(closed: std.sync.Atomic<bool>, waiting: std.sync.Atomic<u64>, never: std.sync.Channel<u64>) {
-    if !closed.load(.Acquire) { return }
-    let _ = waiting.fetch_add(1, .AcqRel)
-    while closed.load(.Acquire) { let _ = never.recv_timeout(2_000_000) }
-    let _ = waiting.fetch_sub(1, .AcqRel)
+priv fn gate_path(g: GateState, file: i32) -> str {
+    for (open, path) in g.files { if open == file { return path.clone() } }
+    ""
 }
 
 priv layer GatedDisk: std.sys.Fs needs { std.sys.Fs, DiskGate } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        DiskGate.pass(path, .All)
+        std.sys.Fs.stat(path)?
+    }
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        DiskGate.pass(path)
+        DiskGate.pass(path, .All)
         let fd = std.sys.Fs.open(path, how)?
         DiskGate.opened(fd.borrow().raw_fd(), path)
         move fd
@@ -77,38 +115,42 @@ priv layer GatedDisk: std.sys.Fs needs { std.sys.Fs, DiskGate } {
         DiskGate.pass_file(fd.borrow().raw_fd())
         std.sys.Fs.sync(fd, how)?
     }
+    fn remove(path: str) fails { std.sys.IoError } {
+        DiskGate.pass(path, .Removes)
+        std.sys.Fs.remove(path)?
+    }
     ..
 }
 
 priv fn lane_dirs() -> Vec<str> { ["/one", "/two"].to_vec() }
 
-/// The threads of two folders.
-priv fn four_lanes() -> bool needs { CameraLanes, DiskGate, std.sys.Fs, std.tasks.Tasks, freemix.live_sink.Volume } {
+priv fn second_disk() -> Vec<str> { ["/two"].to_vec() }
+
+/// So many threads. False if one of them failed.
+priv fn some_lanes(threads: u64) -> bool needs { CameraLanes, std.sys.Fs, std.tasks.Tasks, freemix.live_sink.Volume } {
+    if threads == 0 { return true }
     scope {
-        let a = fork { run_camera_lane() }
-        let b = fork { run_camera_lane() }
-        let c = fork { run_camera_lane() }
-        run_camera_lane()
-        let ends = [std.tasks.Task.join(move a).is_ok(), std.tasks.Task.join(move b).is_ok(), std.tasks.Task.join(move c).is_ok()]
-        ends.all { ok => ok }
+        let one = fork { run_camera_lane() }
+        let rest = some_lanes(threads - 1)
+        std.tasks.Task.join(move one).is_ok() && rest
     }
 }
 
-priv fn end_lanes() needs { CameraLanes, DiskGate } {
-    DiskGate.shut(false)
+priv fn end_test_lanes() needs { CameraLanes, DiskGate } {
+    DiskGate.open_all()
     CameraLanes.close()
 }
 
 /// Waits up to five seconds until every folder answers again.
 priv fn lanes_answer() -> bool needs { CameraLanes, DiskGate } {
-    for _ in 0..1000 {
+    for _ in 0..5000 {
         if CameraLanes.hanging().is_empty() { return true }
         DiskGate.rest()
     }
     false
 }
 
-/// As the store writes a frame.
+/// As the store writes a small file.
 priv fn put_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
     let done = try std.sys.Fs.write_at(fd, 0, bytes)
@@ -127,6 +169,11 @@ priv fn late(r: Result<(), std.sys.IoError>) -> bool { r is .Err(e) && e.kind ==
 /// What was not as it should be. A story runs beside threads that have to end, so it does not stop at a fault.
 priv fn see(mut wrong: Vec<str>, good: bool, what: str) { if !good { wrong.push(what.clone()) } }
 
+priv fn look_at(path: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Err(e) { return .Err(e.clone()) }
+    .Ok(())
+}
+
 priv fn hung_write_story() -> Vec<str> needs { CameraLanes, ReplayFeed, DiskGate, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let wrong: Vec<str> = []
     ReplayFeed.enter(.Running)
@@ -134,38 +181,34 @@ priv fn hung_write_story() -> Vec<str> needs { CameraLanes, ReplayFeed, DiskGate
     put_file("/two/media/a", [4, 5, 6])?
     see(mut wrong, std.sys.Fs.lstat("/two/media/a")?.len == 3, "a lane writes and looks")
     let fd = std.sys.Fs.open("/two/media/a", .ReadWriteNoFollow)?
-    DiskGate.shut(true)
+    DiskGate.shut(second_disk(), .All)
     let began = std.sys.Clock.now()
     let hung = try std.sys.Fs.write_at(fd, 3, [7])
     see(mut wrong, hung is .Err(e) && e.kind == .TimedOut, "the write ends with TimedOut")
-    see(mut wrong, CameraLanes.hanging() == [1u64].to_vec() && DiskGate.held() == 1, "the folder hangs")
-    for _ in 0..50 { see(mut wrong, late(look_at("/two/media")), "a look fails at once") }
+    see(mut wrong, CameraLanes.hanging() == [1u64].to_vec() && DiskGate.held() == 1, "the folder is still at it")
+    for _ in 0..50 { see(mut wrong, late(look_at("/two/media")), "for the rest of this second all else there fails at once") }
     see(mut wrong, late(try put_file("/two/media/b", [1])), "a new file fails at once")
     // Its thread closes it, which may still write to it.
     std.sys.Fs.close(move fd)?
     for n in 0u64..50 { put_file("/one/media/n${n}", [8, 9])? }
     see(mut wrong, std.sys.Clock.now() - began < 3_000_000_000 && DiskGate.held() == 1, "the other folder goes on")
-    DiskGate.shut(false)
+    DiskGate.open_all()
     see(mut wrong, lanes_answer(), "the folder answers again")
+    CameraLanes.new_second()
     see(mut wrong, std.sys.Fs.lstat("/two/media/a")?.len == 4, "the late write is there")
     put_file("/two/media/b", [1])?
     wrong
 }
 
-priv fn look_at(path: str) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
-    if (try std.sys.Fs.lstat(path)) is .Err(e) { return .Err(e.clone()) }
-    .Ok(())
-}
-
-test "camera lanes: a write that hangs ends for the worker, its folder fails at once until it is back, and the other goes on" {
+test "camera lanes: a call that hangs ends for the worker, its folder fails at once until the next second, and the other goes on" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, DiskGate.Live, freemix.live_sink.Volume.Unavailable, CameraLanes.Live(2),
         ReplayDesk.Live(test_config("/t")) } {
         std.sys.Fs.make_dir_all("/one/media")?
         std.sys.Fs.make_dir_all("/two/media")?
         let (told, ended) = scope {
-            let threads = fork { provide { GatedDisk } { four_lanes() } }
+            let threads = fork { provide { GatedDisk } { some_lanes(4) } }
             let story = provide { CameraDisks(lane_dirs(), false) } { try hung_write_story() }
-            end_lanes()
+            end_test_lanes()
             (story, std.tasks.Task.join(move threads) is .Ok(true))
         }
         assert ended
@@ -176,10 +219,11 @@ test "camera lanes: a write that hangs ends for the worker, its folder fails at 
 priv fn late_file_story() -> Vec<str> needs { CameraLanes, ReplayFeed, DiskGate, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let wrong: Vec<str> = []
     ReplayFeed.enter(.Running)
-    DiskGate.shut(true)
+    DiskGate.shut(second_disk(), .All)
     see(mut wrong, late(try put_file("/two/late", [1])), "the open ends with TimedOut")
-    DiskGate.shut(false)
+    DiskGate.open_all()
     see(mut wrong, lanes_answer(), "the folder answers again")
+    CameraLanes.new_second()
     see(mut wrong, look_at("/two/late").is_err(), "the late file is gone")
     put_file("/two/late", [1])?
     wrong
@@ -191,9 +235,9 @@ test "camera lanes: a new file that comes too late is taken away again" {
         std.sys.Fs.make_dir_all("/one")?
         std.sys.Fs.make_dir_all("/two")?
         let (told, ended) = scope {
-            let threads = fork { provide { GatedDisk } { four_lanes() } }
+            let threads = fork { provide { GatedDisk } { some_lanes(4) } }
             let story = provide { CameraDisks(lane_dirs(), false) } { try late_file_story() }
-            end_lanes()
+            end_test_lanes()
             (story, std.tasks.Task.join(move threads) is .Ok(true))
         }
         assert ended
@@ -201,67 +245,28 @@ test "camera lanes: a new file that comes too late is taken away again" {
     }
 }
 
-test "camera lanes: a flush that takes long is waited for, and not on a folder that hangs for the worker" {
+test "camera lanes: a flush that takes long is waited for, and not on a folder that counts as hanging" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, DiskGate.Live, freemix.live_sink.Volume.Unavailable, CameraLanes.Live(2),
         ReplayDesk.Live(test_config("/t")) } {
         std.sys.Fs.make_dir_all("/two")?
         ReplayFeed.enter(.Running)
-        let (first, slow, hung, quick, ended) = scope {
-            let threads = fork { provide { GatedDisk } { four_lanes() } }
+        let (first, slow, quick, ended) = scope {
+            let threads = fork { provide { GatedDisk } { some_lanes(4) } }
             let first = provide { CameraDisks(lane_dirs(), false) } { try put_file("/two/a", Vec.filled(70_000, 5u8).view_of()) }
-            DiskGate.shut(true)
+            DiskGate.shut(second_disk(), .All)
             let flush = fork { provide { CameraDisks(lane_dirs(), true) } { flush_file("/two/a") } }
             std.sys.Clock.sleep(std.time.millis(900))
-            DiskGate.shut(false)
+            DiskGate.open_all()
             let slow = std.tasks.Task.join(move flush) is .Ok(true)
-            DiskGate.shut(true)
-            let hung = provide { CameraDisks(lane_dirs(), false) } { late(try put_file("/two/b", [1])) }
+            DiskGate.shut(second_disk(), .All)
+            let _ = CameraLanes.begin(2, LaneJob { lane: 2, call: LaneCall.Look { path: "/two/a" }, later: true })
+            CameraLanes.give_up(2)
             let began = std.sys.Clock.now()
             let quick = provide { CameraDisks(lane_dirs(), true) } { !flush_file("/two/a") } && std.sys.Clock.now() - began < 1_000_000_000
-            end_lanes()
-            (first, slow, hung, quick, std.tasks.Task.join(move threads) is .Ok(true))
+            end_test_lanes()
+            (first, slow, quick, std.tasks.Task.join(move threads) is .Ok(true))
         }
-        assert first.is_ok() && slow && hung && quick && ended
-    }
-}
-
-priv fn lent_story() -> Vec<str> needs { CameraLanes, ReplayFeed, DiskGate, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let wrong: Vec<str> = []
-    let picture = Vec.filled(100_000, 7u8)
-    ReplayFeed.enter(.Running)
-    // What is lent has other bytes, which shows whose the disk gets.
-    ReplayFeed.lend(Vec.filled(100_000, 8u8))
-    put_file("/two/a", picture.view_of())?
-    ReplayFeed.lend([])
-    put_file("/two/b", picture.view_of())?
-    let fd = std.sys.Fs.open("/two/a", .ReadWriteNoFollow)?
-    ReplayFeed.lend(Vec.filled(100_000, 9u8))
-    DiskGate.shut(true)
-    let hung = try std.sys.Fs.write_at(fd, 100_000, picture.view_of())
-    see(mut wrong, hung.is_err(), "the write hangs")
-    std.sys.Fs.close(move fd)?
-    // The worker is done with it long before the disk is.
-    ReplayFeed.lend([])
-    DiskGate.shut(false)
-    see(mut wrong, lanes_answer(), "the folder answers again")
-    wrong
-}
-
-test "camera lanes: a picture is lent and not copied, and is whole on the disk also when its write hung" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, DiskGate.Live, freemix.live_sink.Volume.Unavailable, CameraLanes.Live(2),
-        ReplayDesk.Live(test_config("/t")) } {
-        std.sys.Fs.make_dir_all("/two")?
-        let (told, ended) = scope {
-            let threads = fork { provide { GatedDisk } { four_lanes() } }
-            let story = provide { CameraDisks(lane_dirs(), false) } { try lent_story() }
-            end_lanes()
-            (story, std.tasks.Task.join(move threads) is .Ok(true))
-        }
-        assert ended
-        assert std.text.show(told) == "Result.Ok { value: [] }"
-        let a = std.sys.Fs.read("/two/a")?
-        assert a.len() == 200_000 && a[..100_000].all { x => x == 8 } && a[100_000..].all { x => x == 9 }
-        assert std.sys.Fs.read("/two/b")? == Vec.filled(100_000, 7u8)
+        assert first.is_ok() && slow && quick && ended
     }
 }
 
@@ -276,11 +281,15 @@ test "camera lanes: without threads every call on a camera's folder fails, and a
 
 test "camera lanes: how long to wait" {
     let show = LaneLook {}
-    assert lane_limit(show, false, false, true) == LANE_LIMIT_NS && lane_limit(show, false, false, false) == LANE_SHORT_NS
-    assert lane_limit(LaneLook { shy: true, ..show }, false, false, true) == LANE_SHORT_NS
-    assert lane_limit(LaneLook { others: true, ..show }, false, false, true) == LANE_LEAST_NS
-    assert lane_limit(show, false, true, false) == LANE_LONG_NS
-    assert lane_limit(show, true, false, false) == LANE_LONG_NS && lane_limit(LaneLook { beside: true, ..show }, true, false, true) == 0
+    // A deck waits 400 ms in one second, and no longer than a turn while the other cameras need the worker.
+    assert lane_goes_on(LaneLook { spent: 375_000_000, ..show }, 0, false, true) && !lane_goes_on(LaneLook { spent: 400_000_000, ..show }, 0, false, true)
+    assert !lane_goes_on(LaneLook { spent: 25_000_000, ..show }, 25_000_000, false, false)
+    assert lane_goes_on(LaneLook { spent: 9_000_000_000, ..show }, 9_000_000_000, true, false) && !lane_goes_on(show, 10_000_000_000, true, true)
+    assert !lane_goes_on(LaneLook { hangs: true, ..show }, 0, true, true)
+    // At the end all calls share what is left, and then each has half a second.
+    let end = LaneLook { last: .Some(1), ..show }
+    assert lane_goes_on(end, 2_900_000_000, true, true) && !lane_goes_on(end, 3_000_000_000, true, true)
+    assert lane_goes_on(LaneLook { last: .Some(0), ..show }, 400_000_000, true, true) && !lane_goes_on(LaneLook { last: .Some(0), ..show }, 500_000_000, true, true)
     let dirs = lane_dirs()
     assert lane_folder(dirs, "/two") == .Some(1) && lane_folder(dirs, "/one/media/x") == .Some(0)
     assert lane_folder(dirs, "/twofold").is_none() && lane_folder(dirs, "/").is_none()
@@ -288,6 +297,7 @@ test "camera lanes: how long to wait" {
 
 priv fn two_disks() -> LiveReplayConfig {
     let c = test_config("/t")
+    c.drain_ms = 200
     c.store.camera_dirs = [
         freemix.replay_io.ReplayCameraDir { camera: cam(1), dir: "/one" }
         freemix.replay_io.ReplayCameraDir { camera: cam(2), dir: "/two" }
@@ -295,15 +305,40 @@ priv fn two_disks() -> LiveReplayConfig {
     c
 }
 
-/// Pictures of both cameras. Says how many of each were stored.
-priv fn both(mut w: Worker, from: u64, to: u64) -> (u64, u64) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
-    let one: u64 = 0
-    let two: u64 = 0
+/// Pictures `from` to `to` of every camera, one of each in every `gap_ms`, with the worker's rounds between them.
+priv fn show_goes_on(mut w: Worker, from: u64, to: u64, gap_ms: u64)
+    needs { ReplayDesk, ReplayFeed, CameraLanes, DiskGate, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
     for n in from..to {
-        if record_frame(mut w, picture(1, n, n * FRAME)) == .Stored { one += 1 }
-        if record_frame(mut w, picture(2, n, n * FRAME)) == .Stored { two += 1 }
+        for camera in w.config.store.cameras { let _ = ReplayDesk.offer(picture(camera.value, n, w.host_ns + n * FRAME)) }
+        rounds(mut w, gap_ms)
     }
-    (one, two)
+}
+
+priv fn rounds(mut w: Worker, ms: u64)
+    needs { ReplayFeed, CameraLanes, DiskGate, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < end {
+        let _ = take_turn_beside(mut w)
+        DiskGate.rest()
+    }
+}
+
+/// Goes on for up to `ms` until camera `i` of the configuration has this many pictures.
+priv fn stored_in_time(mut w: Worker, i: u64, count: u64, ms: u64) -> bool
+    needs { ReplayDesk, ReplayFeed, CameraLanes, DiskGate, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    let end = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < end {
+        if ReplayDesk.health().cameras[i].stored == count { return true }
+        rounds(mut w, 5)
+    }
+    false
+}
+
+priv fn open_show(c: LiveReplayConfig) -> Worker needs { ReplayFeed, CameraLanes, std.sys.Fs, std.sys.Clock, freemix.live_sink.Volume } fails { LiveReplayError } {
+    let w = mount_worker(c)?
+    open_folders(mut w)
+    ReplayFeed.enter(.Running)
+    w
 }
 
 priv fn stop_words(mut w: Worker) -> Vec<Option<freemix.protocol.ReplayDiskStop>>
@@ -312,86 +347,331 @@ priv fn stop_words(mut w: Worker) -> Vec<Option<freemix.protocol.ReplayDiskStop>
     replay_status(wiring("/t"), server_id(), 1, .None, .None).recorded.map { row => row.stopped }
 }
 
-priv fn hung_camera_story(c: LiveReplayConfig) -> Vec<str>
+priv fn no_words() -> Vec<Option<freemix.protocol.ReplayDiskStop>> { [.None, .None] }
+
+priv fn frames_of_camera(s: freemix.replay_io.ReplayStore, camera: u64) -> u64 {
+    freemix.replay.SourceTimeline.observation_count(s.timeline, cam(camera))
+}
+
+@derive(Copy, Eq, Show)
+priv enum Story { Slow, HiccupBesideHang, Stall, Hang, Quiet, Delete, Stop, StopOfEight }
+
+priv fn tell_story(story: Story, c: LiveReplayConfig) -> Vec<str>
+    needs { ReplayDesk, ReplayFeed, CameraLanes, DiskGate, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume }
+    fails { LiveReplayError } {
+    let w = open_show(c)?
+    match story {
+        .Slow => slow_story(mut w)?,
+        .HiccupBesideHang => hiccup_story(mut w)?,
+        .Stall => stall_story(mut w)?,
+        .Hang => hang_story(mut w)?,
+        .Quiet => quiet_story(mut w),
+        .Delete => delete_story(mut w)?,
+        .Stop => stop_story(mut w),
+        .StopOfEight => stop_of_eight_story(mut w),
+    }
+}
+
+/// A story of the worker beside the threads of its camera folders and its writer. "[]" if all was as it should be.
+priv fn beside_lanes(story: Story, c: LiveReplayConfig) -> str
+    needs { ReplayDesk, ReplayFeed, CameraLanes, DiskGate, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    let dirs = c.store.camera_dirs.map { row => row.dir.clone() }
+    let (told, ended) = scope {
+        let threads = fork { provide { GatedDisk } { some_lanes(dirs.len() * LANES_OF_A_FOLDER) } }
+        let writer = fork { provide { CameraDisks(dirs.clone(), true) } { run_replay_writer() } }
+        let told = provide { CameraDisks(dirs.clone(), false), CameraVolumes(dirs.clone()) } { try tell_story(story, c) }
+        ReplayFeed.disk_close()
+        end_test_lanes()
+        let wrote = std.tasks.Task.join(move writer).is_ok()
+        (told, wrote && std.tasks.Task.join(move threads) is .Ok(true))
+    }
+    if !ended { return "a thread failed" }
+    match told {
+        .Ok(wrong) => std.text.show(wrong),
+        .Err(e) => "${e}",
+    }
+}
+
+/// Every call of the second folder takes 40 ms, some 240 ms a picture, and there are 25 pictures a second.
+priv fn slow_story(mut w: Worker) -> Vec<str>
     needs { ReplayDesk, ReplayFeed, CameraLanes, DiskGate, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume }
     fails { LiveReplayError } {
     let wrong: Vec<str> = []
-    let w = mount_worker(c)?
-    ReplayFeed.enter(.Running)
-    // The third segment is open when the first call hangs, so what it leaves there has to be taken away.
-    see(mut wrong, both(mut w, 0, 12) == (12, 12), "both are recorded")
-    let none: Vec<Option<freemix.protocol.ReplayDiskStop>> = [.None, .None]
-    let hangs: Vec<Option<freemix.protocol.ReplayDiskStop>> = [.None, .Some(.DiskHangs)]
-    for (writes, from) in [(true, 12u64), (false, 32)] {
+    DiskGate.slow("/two", 40_000_000, 1)
+    show_goes_on(mut w, 0, 90, 40)
+    let h = ReplayDesk.health()
+    see(mut wrong, h.cameras[0].dropped_queue == 0 && h.cameras[0].stored >= 85, "the other camera has every picture: ${h.cameras[0].stored}")
+    see(mut wrong, h.cameras[1].stored > 3 && h.cameras[1].dropped_queue > 0, "the slow disk has some: ${h.cameras[1].stored}")
+    see(mut wrong, stop_words(mut w) == [.None, .Some(.DiskSlow)].to_vec(), "the status says which disk is slow")
+    let told = ReplayDesk.take_faults()
+    see(mut wrong, told.len() == 1 && told[0].contains("input 2 loses pictures"), "it is told once: ${std.text.join(told, "; ")}")
+    see(mut wrong, did(mut w, .SaveLast { seconds: 1, name: "goal", angles: [cam(1)] }), "an event is saved meanwhile")
+    DiskGate.slow("/two", 0, 1)
+    see(mut wrong, stored_in_time(mut w, 0, 90, 5_000), "the last ones of the other camera")
+    rounds(mut w, 4_500)
+    see(mut wrong, stop_words(mut w) == no_words(), "the word is gone")
+    stop_worker_beside(mut w)?
+    wrong
+}
+
+test "camera lanes: a disk that takes 40 ms for every call costs the other camera no picture, and is named" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, NoSinks, DiskGate.Live, freemix.live_sink.Volume.Unavailable, CameraLanes.Live(2),
+        ReplayDesk.Live(two_disks()) } {
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        assert beside_lanes(.Slow, two_disks()) == "[]"
+        let back = freemix.replay_io.mount_replay(two_disks().store)?
+        assert frames_of_camera(back.store, 1) == 90 && frames_of_camera(back.store, 2) == ReplayDesk.health().cameras[1].stored
+    }
+}
+
+/// The second disk hangs, and some calls of the first one take 60 ms, as a read from a spinning disk does.
+priv fn hiccup_story(mut w: Worker) -> Vec<str>
+    needs { ReplayDesk, ReplayFeed, CameraLanes, DiskGate, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume }
+    fails { LiveReplayError } {
+    let wrong: Vec<str> = []
+    show_goes_on(mut w, 0, 5, 20)
+    DiskGate.shut(second_disk(), .All)
+    DiskGate.slow("/one", 60_000_000, 10)
+    show_goes_on(mut w, 5, 65, 50)
+    see(mut wrong, stop_words(mut w) == [.None, .Some(.DiskHangs)].to_vec(), "only the disk that hangs is named")
+    see(mut wrong, stored_in_time(mut w, 0, 65, 5_000), "the healthy one has every picture: ${ReplayDesk.health().cameras[0].stored}")
+    let raw = std.bytes.Bytes.new()
+    let shown = try w.store.frame_at(cam(1), w.start_ns + (2 * FRAME).to_i64(), mut raw)
+    see(mut wrong, shown.is_ok() && raw.len() == 64 * 48 * 4, "a deck gets a picture from it")
+    DiskGate.open_all()
+    DiskGate.slow("/one", 0, 1)
+    see(mut wrong, lanes_answer(), "the disk answers")
+    stop_worker_beside(mut w)?
+    wrong
+}
+
+test "camera lanes: while one disk hangs, another may take 60 ms now and then, and loses nothing" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, NoSinks, DiskGate.Live, freemix.live_sink.Volume.Unavailable, CameraLanes.Live(2),
+        ReplayDesk.Live(two_disks()) } {
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        assert beside_lanes(.HiccupBesideHang, two_disks()) == "[]"
+    }
+}
+
+/// Less than half of the queue comes while the disk stands still.
+priv fn stall_story(mut w: Worker) -> Vec<str>
+    needs { ReplayDesk, ReplayFeed, CameraLanes, DiskGate, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume }
+    fails { LiveReplayError } {
+    let wrong: Vec<str> = []
+    show_goes_on(mut w, 0, 5, 20)
+    DiskGate.shut(second_disk(), .All)
+    show_goes_on(mut w, 5, 13, 100)
+    see(mut wrong, DiskGate.held() == 1, "the disk stands still")
+    DiskGate.open_all()
+    show_goes_on(mut w, 13, 20, 20)
+    see(mut wrong, stored_in_time(mut w, 0, 20, 5_000) && stored_in_time(mut w, 1, 20, 5_000), "both have all")
+    let h = ReplayDesk.health()
+    see(mut wrong, h.faults == 0 && h.cameras[1].lost() == 0, "nothing is lost or told: ${h.last_fault}")
+    see(mut wrong, stop_words(mut w) == no_words(), "no word")
+    stop_worker_beside(mut w)?
+    wrong
+}
+
+test "camera lanes: a disk that stands still for 800 ms loses nothing, because the queue holds its pictures" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, NoSinks, DiskGate.Live, freemix.live_sink.Volume.Unavailable, CameraLanes.Live(2),
+        ReplayDesk.Live(two_disks()) } {
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        assert beside_lanes(.Stall, two_disks()) == "[]"
+        let back = freemix.replay_io.mount_replay(two_disks().store)?
+        assert frames_of_camera(back.store, 1) == 20 && frames_of_camera(back.store, 2) == 20
+    }
+}
+
+/// Longer than the queue lasts. First the pictures hang and then every call.
+priv fn hang_story(mut w: Worker) -> Vec<str>
+    needs { ReplayDesk, ReplayFeed, CameraLanes, DiskGate, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume }
+    fails { LiveReplayError } {
+    let wrong: Vec<str> = []
+    show_goes_on(mut w, 0, 12, 10)
+    for (what, from) in [(GateFor.Writes, 12u64), (GateFor.All, 92)] {
         let _ = ReplayDesk.take_faults()
-        let faults = ReplayDesk.health().faults
-        if writes { DiskGate.shut_writes() } else { DiskGate.shut(true) }
-        see(mut wrong, both(mut w, from, from + 10) == (10, 0), "the other is recorded while one hangs")
-        see(mut wrong, stop_words(mut w) == hangs, "the status says which one hangs")
-        let told = ReplayDesk.take_faults()
-        see(mut wrong, told.len() == 1 && told[0].contains("input 2") && told[0].contains("does not answer"), "it is told once: ${std.text.join(told, "; ")}")
-        see(mut wrong, ReplayDesk.health().faults == faults + 1, "one fault")
+        DiskGate.shut(second_disk(), what)
+        show_goes_on(mut w, from, from + 60, 15)
+        see(mut wrong, stored_in_time(mut w, 0, from + 60, 5_000), "the other is recorded while one hangs")
+        see(mut wrong, stop_words(mut w) == [.None, .Some(.DiskHangs)].to_vec(), "the status says which one hangs")
+        // The writer may add what it could not flush there.
+        let told = ReplayDesk.take_faults().filter { x => x.contains("input 2") && x.contains("does not answer") }
+        see(mut wrong, told.len() == 1, "it is told once: ${std.text.join(told, "; ")}")
         see(mut wrong, did(mut w, .SaveLast { seconds: 1, name: "goal", angles: [cam(1)] }), "an event is saved meanwhile")
-        DiskGate.shut(false)
-        see(mut wrong, lanes_answer(), "the disk answers")
-        see(mut wrong, both(mut w, from + 10, from + 20) == (10, 10), "both are recorded again")
-        see(mut wrong, stop_words(mut w) == none, "the word is gone")
+        DiskGate.open_all()
+        show_goes_on(mut w, from + 60, from + 80, 15)
+        see(mut wrong, stored_in_time(mut w, 0, from + 80, 5_000), "the other is recorded after it")
+        see(mut wrong, stop_words(mut w) == no_words(), "the word is gone")
         see(mut wrong, ReplayDesk.take_faults().contains("input 2 is recorded for replay again"), "that is told")
     }
-    stop_worker(mut w)?
+    let h = ReplayDesk.health()
+    see(mut wrong, stored_in_time(mut w, 1, 172 - h.cameras[1].dropped_queue, 5_000), "what the queue held is stored, also the picture that was late")
+    see(mut wrong, h.cameras[1].failed == 0 && h.cameras[1].dropped_queue > 0, "only what found no place is lost")
+    stop_worker_beside(mut w)?
     wrong
 }
 
-test "camera lanes: a disk that hangs stops only its camera, says so, and has it back" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, NoSinks, DiskGate.Live, freemix.live_sink.Volume.Unavailable, CameraLanes.Live(2),
+test "camera lanes: a disk that hangs stops only its camera, says so, and has it back with all that the queue held" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, NoSinks, DiskGate.Live, freemix.live_sink.Volume.Unavailable, CameraLanes.Live(2),
         ReplayDesk.Live(two_disks()) } {
-        std.sys.Fs.make_dir_all("/one")?
-        std.sys.Fs.make_dir_all("/two")?
-        let (told, ended) = scope {
-            let threads = fork { provide { GatedDisk } { four_lanes() } }
-            let story = provide { CameraDisks(lane_dirs(), false), CameraVolumes(lane_dirs()) } { try hung_camera_story(two_disks()) }
-            end_lanes()
-            (story, std.tasks.Task.join(move threads) is .Ok(true))
-        }
-        assert ended
-        assert std.text.show(told) == "Result.Ok { value: [] }"
-        // What a late write left behind is gone, and every picture that was called stored is there.
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        assert beside_lanes(.Hang, two_disks()) == "[]"
         let back = freemix.replay_io.mount_replay(two_disks().store)?
-        assert back.store.status().frames == 52 + 32 && back.report.state.events_missing_media.is_empty()
-        assert back.store.state.events.events.len() == 2
+        let h = ReplayDesk.health()
+        assert frames_of_camera(back.store, 1) == h.cameras[0].stored && frames_of_camera(back.store, 2) == h.cameras[1].stored
+        assert back.report.state.events_missing_media.is_empty() && back.store.state.events.events.len() == 2
     }
 }
 
-priv fn dead_camera_story(c: LiveReplayConfig) -> Vec<str>
+/// The camera sends nothing more after its disk hung, so no stored picture shows that the disk is well.
+priv fn quiet_story(mut w: Worker) -> Vec<str>
+    needs { ReplayDesk, ReplayFeed, CameraLanes, DiskGate, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    let wrong: Vec<str> = []
+    show_goes_on(mut w, 0, 5, 20)
+    rounds(mut w, 200)
+    DiskGate.shut(second_disk(), .All)
+    let end = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < end && stop_words(mut w) == no_words() { rounds(mut w, 20) }
+    see(mut wrong, stop_words(mut w) == [.None, .Some(.DiskHangs)].to_vec(), "a look that hangs is told without a picture")
+    DiskGate.open_all()
+    let end = std.sys.Clock.now() + 15_000_000_000
+    while std.sys.Clock.now() < end && stop_words(mut w) != no_words() { rounds(mut w, 20) }
+    see(mut wrong, stop_words(mut w) == no_words(), "the word goes without a picture")
+    see(mut wrong, ReplayDesk.take_faults().contains("the replay disk of input 2 is well again"), "that is told")
+    wrong
+}
+
+test "camera lanes: the word of a disk that is well again goes also when its camera sends nothing" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, NoSinks, DiskGate.Live, freemix.live_sink.Volume.Unavailable, CameraLanes.Live(2),
+        ReplayDesk.Live(two_disks()) } {
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        assert beside_lanes(.Quiet, two_disks()) == "[]"
+    }
+}
+
+/// The budget is full after some thirty pictures of both, and the second disk removes nothing.
+priv fn delete_story(mut w: Worker) -> Vec<str>
     needs { ReplayDesk, ReplayFeed, CameraLanes, DiskGate, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume }
     fails { LiveReplayError } {
     let wrong: Vec<str> = []
-    let w = mount_worker(c)?
-    ReplayFeed.enter(.Running)
-    see(mut wrong, both(mut w, 0, 5) == (5, 5), "both are recorded")
-    DiskGate.shut(true)
-    see(mut wrong, both(mut w, 5, 10) == (5, 0), "one hangs")
-    see(mut wrong, did(mut w, .SaveLast { seconds: 1, name: "goal", angles: [cam(1)] }), "an event is saved")
-    // Whether this counts as a success is not the question here, but that it ends.
-    if (try stop_worker(mut w)).is_err() { ReplayFeed.fault("not all is safe") }
-    see(mut wrong, CameraLanes.hanging() == [1u64].to_vec(), "it still hangs, and nobody waited")
+    DiskGate.shut(second_disk(), .Removes)
+    show_goes_on(mut w, 0, 120, 10)
+    see(mut wrong, DiskGate.held() == 1 && CameraLanes.hanging() == [1u64].to_vec(), "a delete hangs")
+    see(mut wrong, stored_in_time(mut w, 0, 120, 5_000), "the other camera has every picture: ${ReplayDesk.health().cameras[0].stored}")
+    DiskGate.open_all()
+    see(mut wrong, lanes_answer(), "the disk answers")
+    // The next pictures ask again for what is still there.
+    show_goes_on(mut w, 120, 130, 20)
+    rounds(mut w, 500)
+    see(mut wrong, w.store.status().undeleted_files == 0 && w.store.status().media_bytes <= w.config.store.max_bytes, "the files are gone")
+    stop_worker_beside(mut w)?
     wrong
 }
 
-test "camera lanes: the store closes while a disk hangs, and the library and the other camera are whole" {
-    provide { std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, NoSinks, DiskGate.Live, freemix.live_sink.Volume.Unavailable, CameraLanes.Live(2),
-        ReplayDesk.Live(two_disks()) } {
-        std.sys.Fs.make_dir_all("/one")?
-        std.sys.Fs.make_dir_all("/two")?
-        let (told, ended) = scope {
-            let threads = fork { provide { GatedDisk } { four_lanes() } }
-            let story = provide { CameraDisks(lane_dirs(), false), CameraVolumes(lane_dirs()) } { try dead_camera_story(two_disks()) }
-            end_lanes()
-            (story, std.tasks.Task.join(move threads) is .Ok(true))
-        }
-        assert ended
-        assert std.text.show(told) == "Result.Ok { value: [] }"
-        let back = freemix.replay_io.mount_replay(two_disks().store)?
-        assert back.store.status().frames == 10 + 5 && back.store.state.events.events.len() == 1
+test "camera lanes: a delete that hangs stops only its own folder" {
+    let c = two_disks()
+    c.store.max_bytes = 3_000_000
+    c.store.segment_bytes = 400_000
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, NoSinks, DiskGate.Live, freemix.live_sink.Volume.Unavailable, CameraLanes.Live(2),
+        ReplayDesk.Live(c.clone()) } {
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        assert beside_lanes(.Delete, c) == "[]"
+        assert freemix.replay_io.mount_replay(c.store)?.store.status().media_bytes <= c.store.max_bytes
     }
+}
+
+/// The hang begins with the pictures that are still queued at the stop.
+priv fn stop_story(mut w: Worker) -> Vec<str>
+    needs { ReplayDesk, ReplayFeed, CameraLanes, DiskGate, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    let wrong: Vec<str> = []
+    show_goes_on(mut w, 0, 5, 20)
+    see(mut wrong, stored_in_time(mut w, 1, 5, 5_000), "both are recorded")
+    see(mut wrong, did(mut w, .SaveLast { seconds: 1, name: "goal", angles: [cam(1)] }), "an event is saved")
+    DiskGate.shut(second_disk(), .All)
+    show_goes_on(mut w, 5, 35, 0)
+    let began = std.sys.Clock.now()
+    // Whether this counts as a success is not the question here, but that it ends.
+    if (try stop_worker_beside(mut w)).is_err() { ReplayFeed.fault("not all is safe") }
+    see(mut wrong, std.sys.Clock.now() - began < 15_000_000_000, "the store is closed in time")
+    see(mut wrong, CameraLanes.hanging() == [1u64].to_vec(), "the disk still hangs, and nobody waited")
+    see(mut wrong, ReplayDesk.health().cameras[0].stored == 35, "the other camera's queue is written out: ${ReplayDesk.health().cameras[0].stored}")
+    wrong
+}
+
+test "camera lanes: a disk that begins to hang in the drain costs the other camera nothing, and the library is whole" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, NoSinks, DiskGate.Live, freemix.live_sink.Volume.Unavailable, CameraLanes.Live(2),
+        ReplayDesk.Live(two_disks()) } {
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        assert beside_lanes(.Stop, two_disks()) == "[]"
+        let back = freemix.replay_io.mount_replay(two_disks().store)?
+        assert frames_of_camera(back.store, 1) == 35 && frames_of_camera(back.store, 2) >= 5 && back.store.state.events.events.len() == 1
+    }
+}
+
+priv fn eight_dirs() -> Vec<str> { ["/d1", "/d2", "/d3", "/d4", "/d5", "/d6", "/d7", "/d8"].to_vec() }
+
+priv fn eight_disks() -> LiveReplayConfig {
+    let c = test_config("/t")
+    c.drain_ms = 200
+    c.store.cameras = []
+    for dir in eight_dirs() {
+        let camera = cam(c.store.cameras.len() + 1)
+        c.store.cameras.push(camera)
+        c.store.camera_dirs.push(freemix.replay_io.ReplayCameraDir { camera, dir })
+    }
+    c
+}
+
+priv fn stop_of_eight_story(mut w: Worker) -> Vec<str>
+    needs { ReplayDesk, ReplayFeed, CameraLanes, DiskGate, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    let wrong: Vec<str> = []
+    show_goes_on(mut w, 0, 5, 20)
+    DiskGate.shut(["/d2", "/d5", "/d8"], .All)
+    show_goes_on(mut w, 5, 25, 0)
+    let began = std.sys.Clock.now()
+    if (try stop_worker_beside(mut w)).is_err() { ReplayFeed.fault("not all is safe") }
+    let took = std.sys.Clock.now() - began
+    // The service manager gives the daemon 60 s for everything.
+    see(mut wrong, took < 15_000_000_000, "all together share one limit: ${took / 1_000_000} ms")
+    see(mut wrong, CameraLanes.hanging().len() == 3, "three hang")
+    for row in ReplayDesk.health().cameras {
+        if row.camera == cam(2) || row.camera == cam(5) || row.camera == cam(8) { continue }
+        see(mut wrong, row.stored == 25, "camera ${row.camera.value} has ${row.stored}")
+    }
+    wrong
+}
+
+test "camera lanes: three of eight disks hang at the stop, and the store closes in time with all pictures of the five others" {
+    let c = eight_disks()
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, NoSinks, DiskGate.Live, freemix.live_sink.Volume.Unavailable, CameraLanes.Live(8),
+        ReplayDesk.Live(c.clone()) } {
+        for dir in eight_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        assert beside_lanes(.StopOfEight, c) == "[]"
+        let back = freemix.replay_io.mount_replay(c.store)?
+        for n in [1u64, 3, 4, 6, 7] { assert frames_of_camera(back.store, n) == 25 }
+    }
+}
+
+test "camera lanes: the queue of a late folder leaves the others their share, and an action waits only for whom it should" {
+    let c = two_disks()
+    c.queue_frames = 10
+    c.queue_bytes = 8 * (64 * 48 * 4 + 38_400)
+    provide { ReplayDesk.Live(c.clone()) } {
+        ReplayFeed.keep_apart([cam(1), cam(2)])
+        assert ReplayDesk.offer(picture(1, 0, 1)) == .Queued
+        // Half of all, and no more once both have sent something.
+        for n in 0u64..3 { assert ReplayDesk.offer(picture(2, n, n + 1)) == .Queued }
+        let ticket = ReplayDesk.submit(.ClearMarks)?
+        assert ReplayDesk.offer(picture(2, 3, 4)) == .Queued && ReplayDesk.offer(picture(2, 4, 5)) == .QueueFull
+        for n in 1u64..4 { assert ReplayDesk.offer(picture(1, n, n + 1)) == .Queued }
+        assert ReplayFeed.dropped(cam(2)) == 1 && ReplayFeed.filled(cam(2)) == 1000 && ReplayFeed.dropped(cam(1)) == 0
+        assert !ReplayFeed.relaxed() && ReplayFeed.relaxed_beside([1]) && ReplayFeed.relaxed_beside([0])
+        // Camera 1 goes on without 2 up to the action, which waits for 2 if it should.
+        assert ReplayFeed.next_for([cam(2)], true) is .Some(.Frame(f)) && f.camera == cam(1) && f.source_frame == 0
+        assert ReplayFeed.next_for([cam(2)], true) is .None
+        assert ReplayFeed.next_for([cam(2)], false) is .Some(.Action(r)) && r.ticket == ticket
+        assert ReplayFeed.next_for([cam(2)], true) is .Some(.Frame(g)) && g.camera == cam(1) && g.source_frame == 1
+        assert ReplayFeed.next() is .Some(.Frame(h)) && h.camera == cam(2) && h.source_frame == 0
+    }
+    assert !folder_hangs(399_000_000, 1000) && folder_hangs(400_000_000, 500) && !folder_hangs(2_900_000_000, 499) && folder_hangs(3_000_000_000, 0)
 }

@@ -467,6 +467,7 @@ priv fn deck_stop_text(stopped: Option<freemix.protocol.ReplayDiskStop>) -> str 
         .DiskHangs => ", STOPPED: its replay disk does not answer",
         .DiskFull => ", STOPPED: its replay disk is full",
         .DiskFails => ", STOPPED: its replay disk fails",
+        .DiskSlow => ", LOSING PICTURES: its replay disk is too slow",
     }
 }
 

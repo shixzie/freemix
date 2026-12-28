@@ -317,6 +317,15 @@ four disk workers (`record_desk.blood`). The show thread only asks how far they 
 that falls more than 10 seconds or 128 MiB behind (up to 512 MiB for the codecs of a `.mov`)
 loses whole fragments, and the manifest says so.
 
+The replay worker takes the pictures of all replay cameras from one queue and a writer flushes them. Each
+`--replay-camera-dir` has two threads of its own, at most 16 (`camera_lanes.blood`): the worker hands one whole
+picture over and goes on, so a disk that is slow or hangs keeps only its own camera from being recorded. Its next
+pictures wait in the queue (60, and of the memory only its share) and are lost when that is full. What a deck, a monitor or an
+export reads from such a folder is waited for up to 400 ms in a second, and one turn of 25 ms while another camera's
+queue is half full. These threads are outside of the scope that holds the project: at the end the project closes
+first, the calls still on their way get 5 s, and then the daemon ends without them. Cameras without a folder of their
+own share `--replay-dir` with the library. If that disk hangs, all of them stop.
+
 One journal worker handles normal appends and checkpoints. The show can keep
 rendering the last committed state while a draft awaits its receipt. A writer
 job can include up to four commands, each written and synced separately.

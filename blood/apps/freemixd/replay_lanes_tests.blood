@@ -17,7 +17,7 @@ priv layer NotedExit: std.sys.Process needs { std.sys.Process, Exits } {
 }
 
 test "replay lanes: the daemon does not wait when every disk answers, and names the input of one that does not" {
-    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test, Exits.Live, freemix.live_replay.CameraLanes.Off } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test, Exits.Live, freemix.live_replay.CameraLanes.Off } {
         provide { NotedExit } {
             end_lanes([7, 9], 0)
             assert Exits.codes().is_empty() && std.sys.Clock.now() < 1_000_000_000
@@ -27,6 +27,26 @@ test "replay lanes: the daemon does not wait when every disk answers, and names 
         let said = std.sys.Stdio.Capture.stderr_text()?
         assert said.contains("input 9") && !said.contains("input 7")
     }
+}
+
+test "replay lanes: the lock of the web state is held until a daemon whose disk hangs ends, and is free then" {
+    provide { NativeTestHost, Exits.Live } { provide { NotedExit } {
+        let temp = std.test.TempDir.with_prefix("freemix-lanes")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = "${std.test.TempDir.path(temp)}/private"
+        let held = freemix.web_access.lock_web_devices(dir)?
+        let before = web_lock_is_free(dir)
+        give_up_lanes([7], [0], 0, .Some(held.borrow().raw_fd()))
+        let after = web_lock_is_free(dir)
+        std.sys.Fs.close(move held)?
+        assert !before && after && Exits.codes() == [0u8].to_vec()
+    } }
+}
+
+priv fn web_lock_is_free(dir: str) -> bool needs { std.sys.Fs } {
+    let fd = freemix.web_access.lock_web_devices(dir) catch { _ => return false }
+    std.sys.Fs.close_quiet(move fd)
+    true
 }
 
 test "replay lanes: each camera folder of the launch has its threads, and they end" {

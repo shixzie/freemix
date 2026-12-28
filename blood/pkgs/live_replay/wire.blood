@@ -416,6 +416,7 @@ priv fn stop_word(stop: Option<CameraStop>) -> Option<freemix.protocol.ReplayDis
         .Hangs => .DiskHangs,
         .Full => .DiskFull,
         .Fails => .DiskFails,
+        .Slow => .DiskSlow,
     })
 }
 

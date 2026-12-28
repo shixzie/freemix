@@ -41,7 +41,10 @@ pub layer ReplayDesk.Off: ReplayDesk {
     fn shutdown() {}
 }
 
-priv struct Request { ticket: u64, action: ReplayAction }
+/// `order` counts pictures and actions together, as they came.
+priv struct Request { ticket: u64, action: ReplayAction, order: u64 }
+
+priv struct Queued { order: u64, frame: ReplayInput }
 
 priv enum Item {
     Frame(ReplayInput)
@@ -58,21 +61,28 @@ pub shareable service ReplayFeed {
     fn running() -> bool
     fn stopping() -> bool
     fn rest(timeout_ns: u64)
+    /// The oldest picture or action.
     fn next() -> Option<Item>
+    /// The oldest that is not a picture of a camera in `busy`. With `hold` an action whose turn it is waits, and all that
+    /// came after it.
+    fn next_for(busy: Vec<freemix.replay.CameraId>, hold: bool) -> Option<Item>
     /// True while the queue is less than half full.
     fn relaxed() -> bool
+    /// The same without the cameras of these folders, by their numbers in `camera_dirs`.
+    fn relaxed_beside(folders: Vec<u64>) -> bool
+    /// These cameras have folders with threads of their own. A disk there that is late may fill the camera's share of the
+    /// queue, and not that of the others.
+    fn keep_apart(cameras: Vec<freemix.replay.CameraId>)
+    /// How much of its place in the queue a camera uses, of 1000.
+    fn filled(camera: freemix.replay.CameraId) -> u64
+    /// Pictures of a camera that found no place in the queue.
+    fn dropped(camera: freemix.replay.CameraId) -> u64
     fn finish(ticket: u64, answer: ReplayAnswer)
     fn captured(camera: freemix.replay.CameraId, note: CaptureNote)
     fn restarted(camera: freemix.replay.CameraId)
     fn fault(detail: str)
     /// For the host's log, and no fault.
     fn tell(detail: str)
-    /// The pixels of the picture that is recorded now, or none. The worker and a lane of the camera's folder read
-    /// them at the same time, so that they need no copy, and they last until both are done.
-    fn lend(move pixels: Vec<u8>)
-    fn lent_picture() -> Option<std.sync.Shared<Vec<u8>>>
-    /// For the one write of the picture itself, which has this length.
-    fn lent(len: u64) -> Option<std.sync.Shared<Vec<u8>>>
     fn publish(move view: ReplayView)
     fn publish_library(move news: LibraryNews)
     fn present(state: DeckState, move a: Option<ReplayOutput>, move b: Option<ReplayOutput>)
@@ -103,11 +113,24 @@ priv fn new_disk_queue() -> std.sync.Mutex<DiskQueue> {
     std.sync.Mutex.new(DiskQueue { jobs: std.VecDeque.new<freemix.replay_io.DiskJob>() })
 }
 
+/// The pictures of one camera that wait.
+priv struct CameraQueue {
+    frames: std.VecDeque<Queued>
+    bytes: u64 = 0
+    /// Of its last picture.
+    size: u64 = 0
+    /// See `ReplayFeed.keep_apart`.
+    apart: bool = false
+}
+
 priv struct Inbox {
     phase: ReplayPhase = .Starting
     open: bool = true
     claimed: bool = false
-    items: std.VecDeque<Item>
+    /// One for each of `cameras`.
+    queues: Vec<CameraQueue>
+    requests: std.VecDeque<Request>
+    order: u64 = 0
     bytes: u64 = 0
     actions: u64 = 0
     cameras: Vec<CameraHealth>
@@ -259,35 +282,7 @@ priv const HELD_SAMPLES: u64 = freemix.replay_io.REPLAY_AUDIO_RATE / 2
 
 priv fn frame_bytes(f: ReplayInput) -> u64 {
     if f.vmx is .Some(packet) { return packet.wire().len() + packet.audio().len() * 4 }
-    f.rgba.len() + f.lent + f.audio.len() * 4
-}
-
-/// The pixels of a picture for a camera's own folder are lent, see `ReplayFeed.lend`.
-priv fn lend_picture(w: Worker, move item: Item) -> Item needs { ReplayFeed } {
-    match move item {
-        .Frame(f) => {
-            if f.vmx.is_none() && f.rgba.len() >= LENT_LEAST && w.store.has_own_disk(f.camera) {
-                f.lent = f.rgba.len()
-                ReplayFeed.lend(std.mem.take(mut f.rgba))
-            }
-            Item.Frame(move f)
-        }
-        .Action(r) => Item.Action(move r),
-    }
-}
-
-priv fn no_picture() -> std.sync.Mutex<Option<std.sync.Shared<Vec<u8>>>> { std.sync.Mutex.new<Option<std.sync.Shared<Vec<u8>>>>(.None) }
-
-priv fn forget_picture(move picture: std.sync.Mutex<Option<std.sync.Shared<Vec<u8>>>>) { drop_picture(std.sync.Mutex.into_inner(move picture)) }
-
-priv fn share_picture(picture: Option<std.sync.Shared<Vec<u8>>>) -> Option<std.sync.Shared<Vec<u8>>> {
-    if picture is .Some(p) { return .Some(std.sync.Shared.share(p)) }
-    .None
-}
-
-priv fn take_picture(mut picture: Option<std.sync.Shared<Vec<u8>>>, len: u64) -> Option<std.sync.Shared<Vec<u8>>> {
-    let fits = if picture is .Some(p) { std.sync.Shared.with(p) { x => x.len() } == len } else { false }
-    if fits { picture.take() } else { .None }
+    f.rgba.len() + f.audio.len() * 4
 }
 
 priv fn replay_frame_info(f: ReplayInput, at_ns: i64) -> freemix.replay_io.ReplayFrameInfo {
@@ -331,14 +326,94 @@ priv fn admit(mut b: Inbox, c: LiveReplayConfig, move f: ReplayInput) -> ReplayO
         return .NotRunning
     }
     let size = frame_bytes(f)
-    if b.cameras[i].queued >= c.queue_frames || b.bytes + size > c.queue_bytes {
+    if b.cameras[i].queued >= c.queue_frames || b.bytes + size > c.queue_bytes || crowds(b, c, i, size) {
         b.cameras[i].dropped_queue += 1
         return .QueueFull
     }
     b.cameras[i].queued += 1
     b.bytes += size
-    b.items.push_back(.Frame(move f))
+    b.queues[i].bytes += size
+    b.queues[i].size = size
+    b.order += 1
+    b.queues[i].frames.push_back(Queued { order: b.order, frame: move f })
     .Queued
+}
+
+/// What a camera may have waiting for its own folder, if the others need the rest: as much as if all were behind.
+priv fn queue_share(b: Inbox, c: LiveReplayConfig, i: u64, size: u64) -> u64 {
+    let all = size
+    for n in 0..b.queues.len() { if n != i { all += b.queues[n].size } }
+    std.num.max<u64>(c.queue_bytes / std.num.max<u64>(all, 1) * size, size)
+}
+
+/// A folder that is late may use half of the queue, and beyond that only its camera's share.
+priv fn crowds(b: Inbox, c: LiveReplayConfig, i: u64, size: u64) -> bool {
+    b.queues[i].apart && (b.bytes + size) * 2 > c.queue_bytes && b.queues[i].bytes + size > queue_share(b, c, i, size)
+}
+
+priv fn queue_filled(b: Inbox, c: LiveReplayConfig, camera: freemix.replay.CameraId) -> u64 {
+    let .Some(i) = camera_index(b, camera) else { return 0 }
+    let by_count = b.cameras[i].queued * 1000 / std.num.max<u64>(c.queue_frames, 1)
+    std.num.max<u64>(by_count, b.queues[i].bytes * 1000 / std.num.max<u64>(queue_share(b, c, i, b.queues[i].size), 1))
+}
+
+/// Less than half full, without the cameras in `aside`.
+priv fn queue_calm(b: Inbox, c: LiveReplayConfig, aside: Vec<freemix.replay.CameraId>) -> bool {
+    let bytes: u64 = 0
+    for i in 0..b.queues.len() {
+        if aside.contains(b.cameras[i].camera) { continue }
+        if b.cameras[i].queued * 2 > c.queue_frames { return false }
+        bytes += b.queues[i].bytes
+    }
+    bytes * 2 <= c.queue_bytes
+}
+
+priv fn cameras_of(c: LiveReplayConfig, folders: Vec<u64>) -> Vec<freemix.replay.CameraId> {
+    let out: Vec<freemix.replay.CameraId> = []
+    for i in folders { if i < c.store.camera_dirs.len() { out.push(c.store.camera_dirs[i].camera) } }
+    out
+}
+
+priv fn queue_next(mut b: Inbox, busy: Vec<freemix.replay.CameraId>, hold: bool) -> Option<Item> {
+    let first: u64 = std.u64.MAX
+    let from: u64 = 0
+    for i in 0..b.queues.len() {
+        if busy.contains(b.cameras[i].camera) { continue }
+        if b.queues[i].frames.front() is .Some(q) {
+            if q.order < first {
+                first = q.order
+                from = i
+            }
+        }
+    }
+    let action = false
+    if b.requests.front() is .Some(r) { action = r.order < first }
+    if action {
+        if hold { return .None }
+        let .Some(r) = b.requests.pop_front() else { return .None }
+        b.actions -= 1
+        return .Some(Item.Action(move r))
+    }
+    if first == std.u64.MAX { return .None }
+    let .Some(q) = b.queues[from].frames.pop_front() else { return .None }
+    let size = frame_bytes(q.frame)
+    b.bytes -= size
+    b.queues[from].bytes -= size
+    b.cameras[from].queued -= 1
+    .Some(Item.Frame(move q.frame))
+}
+
+/// Drops the pictures that wait and refuses the actions.
+priv fn queue_drop(mut b: Inbox) {
+    for i in 0..b.queues.len() {
+        b.cameras[i].dropped_stopped += b.cameras[i].queued
+        b.cameras[i].queued = 0
+        b.queues[i].bytes = 0
+        while b.queues[i].frames.pop_front() is .Some(_) {}
+    }
+    while b.requests.pop_front() is .Some(r) { settle(mut b, r.ticket, .Failed(.NotRunning)) }
+    b.bytes = 0
+    b.actions = 0
 }
 
 priv fn settle(mut b: Inbox, ticket: u64, answer: ReplayAnswer) {
@@ -388,8 +463,6 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
     let wake: std.sync.Channel<u64> = new_wake()
     let disk: std.sync.Mutex<DiskQueue> = new_disk_queue()
     let disk_wake: std.sync.Channel<u64> = new_wake()
-    let picture: std.sync.Mutex<Option<std.sync.Shared<Vec<u8>>>> = no_picture()
-    defer forget_picture(move picture)
     defer release_wake(move wake)
     defer release_wake(move disk_wake)
 
@@ -407,7 +480,8 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
             b.next_ticket += 1
             b.actions += 1
             b.pending.push(t)
-            b.items.push_back(.Action(Request { ticket: t, action: action.clone() }))
+            b.order += 1
+            b.requests.push_back(Request { ticket: t, action: action.clone(), order: b.order })
             t
         }
         let _ = wake.try_send(1)
@@ -481,23 +555,25 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
 
     fn rest(timeout_ns: u64) { let _ = wake.recv_timeout(timeout_ns) }
 
-    fn next() -> Option<Item> {
-        inbox.with { mut b =>
-            let item = b.items.pop_front()
-            if item is .Some(.Frame(f)) {
-                b.bytes -= frame_bytes(f)
-                if camera_index(b, f.camera) is .Some(i) { b.cameras[i].queued -= 1 }
-            } else if item is .Some(.Action(_)) { b.actions -= 1 }
-            move item
-        }
+    fn next() -> Option<Item> { inbox.with { mut b => queue_next(mut b, [], false) } }
+
+    fn next_for(busy: Vec<freemix.replay.CameraId>, hold: bool) -> Option<Item> { inbox.with { mut b => queue_next(mut b, busy, hold) } }
+
+    fn relaxed() -> bool { inbox.with { b => queue_calm(b, settings, []) } }
+
+    fn relaxed_beside(folders: Vec<u64>) -> bool {
+        let aside = cameras_of(settings, folders)
+        inbox.with { b => queue_calm(b, settings, aside) }
     }
 
-    fn relaxed() -> bool {
-        inbox.with { b =>
-            let calm = b.bytes * 2 <= settings.queue_bytes
-            for c in b.cameras { if c.queued * 2 > settings.queue_frames { calm = false } }
-            calm
-        }
+    fn keep_apart(cameras: Vec<freemix.replay.CameraId>) {
+        inbox.with { mut b => for i in 0..b.queues.len() { b.queues[i].apart = cameras.contains(b.cameras[i].camera) } }
+    }
+
+    fn filled(camera: freemix.replay.CameraId) -> u64 { inbox.with { b => queue_filled(b, settings, camera) } }
+
+    fn dropped(camera: freemix.replay.CameraId) -> u64 {
+        inbox.with { b => if camera_index(b, camera) is .Some(i) { b.cameras[i].dropped_queue } else { 0 } }
     }
 
     fn finish(ticket: u64, answer: ReplayAnswer) { inbox.with { mut b => settle(mut b, ticket, answer) } }
@@ -525,15 +601,6 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
     }
 
     fn tell(detail: str) { inbox.with { mut b => tell_host(mut b, detail) } }
-
-    fn lend(move pixels: Vec<u8>) {
-        let next: Option<std.sync.Shared<Vec<u8>>> = if pixels.is_empty() { .None } else { .Some(std.sync.Shared.new(move pixels)) }
-        drop_picture(picture.with { mut p => std.mem.replace(mut p, move next) })
-    }
-
-    fn lent_picture() -> Option<std.sync.Shared<Vec<u8>>> { picture.with { mut p => share_picture(p) } }
-
-    fn lent(len: u64) -> Option<std.sync.Shared<Vec<u8>>> { picture.with { mut p => take_picture(mut p, len) } }
 
     fn publish(move view: ReplayView) { reports.with { mut r => { r.view = move view } } }
 
@@ -590,27 +657,19 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
     fn abandon() {
         inbox.with { mut b =>
             b.open = false
-            while b.items.pop_front() is .Some(item) {
-                match item {
-                    .Frame(f) => {
-                        if camera_index(b, f.camera) is .Some(i) {
-                            b.cameras[i].queued -= 1
-                            b.cameras[i].dropped_stopped += 1
-                        }
-                    }
-                    .Action(r) => settle(mut b, r.ticket, .Failed(.NotRunning)),
-                }
-            }
-            b.bytes = 0
-            b.actions = 0
+            queue_drop(mut b)
         }
     }
 }
 
 priv fn empty_inbox(c: LiveReplayConfig) -> std.sync.Mutex<Inbox> {
     let cameras: Vec<CameraHealth> = []
-    for id in c.store.cameras { cameras.push(CameraHealth { camera: id }) }
-    std.sync.Mutex.new(Inbox { items: std.VecDeque.new<Item>(), cameras, answers: std.VecDeque.new<Answered>() })
+    let queues: Vec<CameraQueue> = []
+    for id in c.store.cameras {
+        cameras.push(CameraHealth { camera: id })
+        queues.push(CameraQueue { frames: std.VecDeque.new<Queued>() })
+    }
+    std.sync.Mutex.new(Inbox { queues, requests: std.VecDeque.new<Request>(), cameras, answers: std.VecDeque.new<Answered>() })
 }
 
 priv fn empty_reports() -> std.sync.Mutex<Reports> {

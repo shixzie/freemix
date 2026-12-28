@@ -17,12 +17,16 @@ priv struct Media {
     due: bool = false
     /// A failed write could not be taken back. What it left behind the last frame has to go before an end mark comes.
     torn: bool = false
+    /// Its next frame is on the way. Until that is known, nothing else may be written behind the last one.
+    flying: bool = false
 }
 
 priv struct Undeleted {
     name: str
     folder: u64
     bytes: u64
+    /// It is being tried again.
+    asked: bool = false
 }
 
 /// Replay media on disk with the catalog, events and exports that refer to it.
@@ -39,6 +43,10 @@ pub struct ReplayStore {
     media: Vec<Media>
     next_segment: u64
     undeleted: Vec<Undeleted>
+    /// For `take_removals`.
+    removals: Vec<Removal> = []
+    /// Frames on their way to cameras' own folders, with their bytes.
+    flying: Vec<(u64, u64)> = []
     /// Decoded frames of recordings. See `recorded.blood`.
     decoded: DecodedFrames = DecodedFrames {}
     stored: u64
@@ -90,6 +98,7 @@ priv fn used_bytes(s: ReplayStore, lost: Vec<u64> = []) -> u64 {
     let total: u64 = 0
     for m in s.media { if !lost.contains(m.folder) { total += if m.open || m.due { m.bytes + BLOCK } else { m.bytes } } }
     for u in s.undeleted { if !lost.contains(u.folder) { total += u.bytes } }
+    for x in s.flying { total += x.1 }
     total
 }
 
@@ -135,8 +144,14 @@ priv fn write_mark(path: str, mut m: Media) -> bool needs { std.sys.Fs } {
 
 /// Ends segment `i` at `end_ns`, or moves the end of one that is already finished.
 ///
-/// On a camera's disk that is gone it only ends in the index. The next mount checks its frames again.
+/// On a camera's disk that is gone it only ends in the index. The next mount checks its frames again. So it does while a
+/// frame is on its way, and `frame_written` does the rest.
 priv fn finish_segment(mut s: ReplayStore, i: u64, end_ns: i64) needs { std.sys.Fs } fails { ReplayIoError } {
+    if s.media[i].flying {
+        s.media[i].end_ns = end_ns
+        s.media[i].open = false
+        return sync_catalog(mut s, i)?
+    }
     let path = media_path(s, s.media[i])
     let there = try verify_folder(s, s.media[i].folder)
     if there is .Err(e) && s.media[i].folder == 0 { fail e.clone() }
@@ -168,6 +183,7 @@ priv fn metadata_of(m: Media, root: freemix.replay.StorageRootId) -> freemix.rep
 
 priv fn delete_file(mut s: ReplayStore, folder: u64, name: str, bytes: u64) needs { std.sys.Fs } {
     if (try verify_folder(s, folder)).is_ok() {
+        if s.roots[folder].apart { return remove_later(mut s, folder, name, bytes) }
         match (try std.sys.Fs.remove("${s.roots[folder].path}/${name}")) {
             .Ok(_) => return,
             .Err(e) => if e.kind == .NotFound { return },
@@ -208,6 +224,18 @@ priv fn reclaim_space(mut s: ReplayStore, bytes: u64, except: Vec<u64>) needs { 
 /// A camera's disk that keeps the files it should give up.
 priv fn keeps_files(s: ReplayStore, folder: u64) -> bool { folder > 0 && (s.undeleted.any { u => u.folder == folder }) }
 
+/// Tries once more what a disk did not delete.
+priv fn delete_again(mut s: ReplayStore, lost: Vec<u64>) needs { std.sys.Fs } {
+    let again = std.mem.take(mut s.undeleted)
+    for u in again {
+        if lost.contains(u.folder) || u.asked { s.undeleted.push(u.clone()) } else if s.roots[u.folder].apart {
+            // It counts until it is gone.
+            remove_later(mut s, u.folder, u.name, u.bytes)
+            s.undeleted.push(Undeleted { asked: true, ..u.clone() })
+        } else { delete_file(mut s, u.folder, u.name, u.bytes) }
+    }
+}
+
 /// Makes room for `extra` bytes in `folder` by deleting the oldest unprotected segments. False if it cannot.
 ///
 /// A camera's disk that is gone neither fills the budget nor gives anything up, and one that keeps its files
@@ -216,10 +244,7 @@ priv fn keeps_files(s: ReplayStore, folder: u64) -> bool { folder > 0 && (s.unde
 priv fn make_room(mut s: ReplayStore, folder: u64, extra: u64) -> bool needs { std.sys.Fs } fails { ReplayIoError } {
     if s.undeleted.is_empty() && used_bytes(s) + extra <= s.config.max_bytes { return true }
     let lost = lost_folders(s)
-    let again = std.mem.take(mut s.undeleted)
-    for u in again {
-        if lost.contains(u.folder) { s.undeleted.push(u.clone()) } else { delete_file(mut s, u.folder, u.name, u.bytes) }
-    }
+    delete_again(mut s, lost)
     // Such a disk would take the budget of all the others bit by bit.
     if keeps_files(s, folder) { return false }
     let passed = lost.clone()
@@ -264,7 +289,7 @@ priv fn write_frame(path: str, at: u64, head: FrameHead, rgba: [u8], sound: [u8]
     if done is .Err(e) { fail e.clone() }
 }
 
-priv fn check_frame(s: ReplayStore, info: ReplayFrameInfo, rgba: [u8], audio: [f32], vmx: bool) -> (u64, u64) fails { ReplayIoError } {
+priv fn check_frame(s: ReplayStore, info: ReplayFrameInfo, pixels: u64, audio: [f32], vmx: bool) -> (u64, u64) fails { ReplayIoError } {
     let index: Option<u64> = .None
     for i in 0..s.config.cameras.len() { if s.config.cameras[i] == info.camera { index = .Some(i) } }
     let .Some(source_index) = index else {
@@ -272,13 +297,13 @@ priv fn check_frame(s: ReplayStore, info: ReplayFrameInfo, rgba: [u8], audio: [f
     }
     if info.width == 0 || info.height == 0 || info.width > 8192 || info.height > 8192 { bad_frame("size must be 1 to 8192")? }
     if s.config.requires_vmx(info.camera) != vmx { bad_frame("the camera grant requires another replay format")? }
-    if !vmx && rgba.len() != info.width * info.height * 4 { bad_frame("pixels have ${rgba.len()} bytes")? }
+    if !vmx && pixels != info.width * info.height * 4 { bad_frame("pixels have ${pixels} bytes")? }
     if audio.len() % s.config.audio_channels != 0 || audio.len() / s.config.audio_channels > REPLAY_MAX_FRAME_SAMPLES {
         bad_frame("audio has ${audio.len()} values")?
     }
     if info.duration_ns < 1_000_000 || info.duration_ns > 1_000_000_000 { bad_frame("duration must be 1 ms to 1 s")? }
     if info.at_ns > REPLAY_MAX_PTS_NS || info.at_ns < 0 - REPLAY_MAX_PTS_NS { bad_frame("time is out of range")? }
-    if 3 * BLOCK + rgba.len() + audio.len() * 4 > s.config.segment_bytes { bad_frame("frame is larger than segment_bytes")? }
+    if 3 * BLOCK + pixels + audio.len() * 4 > s.config.segment_bytes { bad_frame("frame is larger than segment_bytes")? }
     let epoch = freemix.replay.SourceTimeline.current_epoch(s.timeline, info.camera) catch {
         error => fail ReplayIoError.Replay { error }
     }
@@ -348,71 +373,10 @@ pub fn ReplayStore.capture(mut s: ReplayStore, info: ReplayFrameInfo, rgba: [u8]
 
 priv fn capture_media(mut s: ReplayStore, info: ReplayFrameInfo, rgba: [u8], audio: [f32], vmx: bool) -> CaptureOutcome
     needs { std.sys.Fs } fails { ReplayIoError } {
-    let (source_index, epoch) = check_frame(s, info, rgba, audio, vmx)?
-    let camera = info.camera.value
-    let folder = root_index(s.roots, camera)
-    verify_folder(s, folder)?
-    let record = BLOCK + rgba.len() + audio.len() * 4
-    let (at_ns, previous, current) = join_segment(mut s, info, record, epoch)?
-    let was = s.evicted
-    if !reserve_frame(mut s, folder, at_ns, record, current.is_none())? {
-        s.lost += 1
-        if keeps_files(s, folder) { fail ReplayIoError.State { detail: "the disk does not delete old replay media" } }
-        return .Full
-    }
-    // Making room may have moved the open segment to another index.
-    if s.evicted != was && current.is_some() { current = newest(s, camera) }
-    let sound = audio_bytes(audio)
-    let head = FrameHead {
-        at_ns, duration_ns: info.duration_ns, sequence: info.source_sequence, frame: info.source_frame, epoch,
-        packet: if vmx { rgba.len() } else { 0 },
-        samples: audio.len() / s.config.audio_channels, video_crc: std.hash.crc32c(rgba), audio_crc: std.hash.crc32c(sound.view_of())
-    }
-    let sample = place_audio(previous, head)
-    let opened = false
-    let segment = if current is .Some(i) {
-        let path = media_path(s, s.media[i])
-        let offset = s.media[i].bytes
-        if (try write_frame(path, offset, head, rgba, sound.view_of(), .None, mut opened)) is .Err(e) {
-            s.lost += 1
-            if opened {
-                if (try cut_file(path, offset)).is_err() { s.media[i].torn = true }
-                finish_segment(mut s, i, frame_end(media_last(s.media[i]).head))?
-            }
-            fail io_error("write frame", e)
-        }
-        s.media[i].entries.push(Entry { head, offset, sample })
-        s.media[i].bytes = offset + record
-        s.media[i].end_ns = frame_end(head)
-        sync_catalog(mut s, i)?
-        s.media[i].id
-    } else {
-        let file = FileHead { camera, segment: s.next_segment, source_index, width: info.width, height: info.height, channels: s.config.audio_channels, origin: camera_origin(s.config, camera) }
-        s.next_segment += 1
-        let name = segment_name(camera, file.segment)
-        let path = "${s.roots[folder].path}/${name}"
-        if (try write_frame(path, BLOCK, head, rgba, sound.view_of(), .Some(file), mut opened)) is .Err(e) {
-            s.lost += 1
-            // A failed exclusive open never made this file.
-            if opened { delete_file(mut s, folder, name, record + BLOCK) }
-            fail io_error("create segment", e)
-        }
-        let m = Media {
-            id: file.segment, folder, head: file, entries: [Entry { head, offset: BLOCK, sample }], end_ns: frame_end(head),
-            bytes: BLOCK + record, open: true, marked: false
-        }
-        let root = s.roots[folder].id
-        try { freemix.replay.RollingSegmentCatalog.insert_segment(mut s.state.catalog, metadata_of(m, root))? } catch {
-            error => fail ReplayIoError.Replay { error }
-        }
-        s.media.push(move m)
-        file.segment
-    }
-    try {
-        let _ = freemix.replay.SourceTimeline.observe(mut s.timeline, info.camera, at_ns, info.source_sequence, info.source_frame)?
-    } catch { error => fail ReplayIoError.Replay { error } }
-    s.stored += 1
-    .Stored { segment: freemix.replay.SegmentId { value: segment } }
+    let .Some(plan) = plan_media(mut s, info, rgba.len(), audio, vmx)? else { return .Full }
+    let written = plan.write(rgba)
+    let .Some(outcome) = s.frame_written(plan, written)? else { return .Full }
+    outcome
 }
 
 /// Marks a break in a camera's source, after which its sequence numbers may start over.

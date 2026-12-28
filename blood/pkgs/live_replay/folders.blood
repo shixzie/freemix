@@ -1,0 +1,361 @@
+namespace freemix.live_replay
+
+// What the worker knows of the cameras' own folders while threads write there (see camera_lanes.blood). A thread does one
+// thing at a time: it stores a picture, removes a file or looks at the folder. The worker hands that over and goes on.
+// The pictures that come meanwhile stay in the queue, in their order.
+//
+// So a disk that is slow or hangs costs the other cameras nothing. Its own camera loses pictures when its place in the
+// queue is full, and none before that.
+
+@derive(Copy, Eq, Show)
+priv enum FolderWork {
+    Picture
+    Look
+    Remove
+    /// A deck, a monitor or an export asked for something and has not waited for it.
+    Read
+}
+
+priv struct OwnFolder {
+    camera: freemix.replay.CameraId
+    lane: u64
+    dir: str
+    place: freemix.replay_io.FolderPlace
+    /// What its thread is at, since when the worker waits for it, and since when the thread has been at it.
+    work: Option<FolderWork> = .None
+    sent_ns: u64 = 0
+    began_ns: Option<u64> = .None
+    /// The next picture, which is no longer in the queue. The folder has to be looked at first, or was busy.
+    held: Option<ReplayInput> = .None
+    /// It was planned before.
+    held_again: bool = false
+    removals: Vec<freemix.replay_io.Removal> = []
+    looked_ns: u64 = 0
+    /// Free space at the last look, what was written since, and how much of that was before the look that is under way.
+    free: Option<u64> = .None
+    spent: u64 = 0
+    before: u64 = 0
+    /// The last picture took longer than it lasts.
+    slow: bool = false
+    hung: bool = false
+    hung_lately: bool = false
+    /// The folder was gone, or did not answer, when it was last asked. Then it is looked at before the next picture.
+    bad: bool = false
+    dropped: u64 = 0
+}
+
+/// So long an action waits for a picture that came before it.
+priv const PICTURE_LATE_NS: u64 = 400_000_000
+/// A folder hangs when it is at one thing this long. With half of the camera's queue full `PICTURE_LATE_NS` is enough.
+priv const FOLDER_HANGS_NS: u64 = 3_000_000_000
+priv const FOLDER_LOOK_NS: u64 = 1_000_000_000
+/// So long the end waits for folders that still take pictures.
+priv const DRAIN_MOST_NS: u64 = 2_000_000_000
+
+priv const HANG_TEXT: str = "its replay disk does not answer. It is recorded again as soon as the disk does"
+
+/// From here on the threads have the folders. Without enough of them the worker waits for these disks itself.
+priv fn open_folders(mut w: Worker) needs { ReplayFeed, CameraLanes, freemix.live_sink.Volume } {
+    let rows = w.config.store.camera_dirs.clone()
+    if rows.is_empty() || CameraLanes.folders() < rows.len() { return }
+    let own: Vec<OwnFolder> = []
+    for row in rows {
+        let .Some(place) = w.store.camera_place(row.camera) else { return }
+        let free: Option<u64> = if w.config.minimum_free_bytes > 0 { freemix.live_sink.Volume.available(row.dir) } else { .None }
+        own.push(OwnFolder { camera: row.camera, lane: own.len() * LANES_OF_A_FOLDER, dir: row.dir.clone(), place, free })
+    }
+    w.own = move own
+    w.store.keep_apart(true)
+    ReplayFeed.keep_apart(rows.map { row => row.camera })
+}
+
+priv fn own_index(w: Worker, camera: freemix.replay.CameraId) -> Option<u64> {
+    for i in 0..w.own.len() { if w.own[i].camera == camera { return .Some(i) } }
+    .None
+}
+
+/// Takes what the threads have done, and sees which of them take too long.
+priv fn follow_folders(mut w: Worker, now_ns: u64) needs { ReplayFeed, CameraLanes, std.sys.Fs, freemix.live_sink.Volume } {
+    if w.own.is_empty() { return }
+    if now_ns >= w.second_ns {
+        w.second_ns = now_ns + 1_000_000_000
+        CameraLanes.new_second()
+        note_losses(mut w)
+    }
+    for (lane, answer) in move CameraLanes.news() { folder_answers(mut w, lane / LANES_OF_A_FOLDER, move answer, now_ns) }
+    for i in 0..w.own.len() { judge_folder(mut w, i, now_ns) }
+}
+
+priv fn folder_answers(mut w: Worker, i: u64, move answer: LaneAnswer, now_ns: u64)
+    needs { ReplayFeed, CameraLanes, std.sys.Fs, freemix.live_sink.Volume } {
+    let took = now_ns.saturating_sub(w.own[i].began_ns ?? now_ns)
+    folder_is_free(mut w, i)
+    match move answer {
+        .Pictured { plan, input, written } => {
+            w.own[i].slow = took > input.duration_ns
+            picture_back(mut w, i, plan, move input, written, now_ns)
+        }
+        .Surveyed { trouble, free } => look_back(mut w, i, trouble, free, now_ns),
+        .Discarded { file, gone } => w.store.removal_done(file, gone),
+        _ => (),
+    }
+    // One of them after each picture, so that neither waits for all of the other.
+    start_chore(mut w, i, now_ns)
+}
+
+priv fn folder_is_free(mut w: Worker, i: u64) {
+    w.own[i].work = .None
+    w.own[i].began_ns = .None
+    w.own[i].hung = false
+}
+
+priv fn folder_trouble(mut w: Worker, i: u64, trouble: Option<freemix.replay_io.ReplayIoError>) {
+    w.own[i].bad = trouble.is_some()
+    w.store.folder_told(w.own[i].camera, trouble)
+}
+
+priv fn picture_back(
+    mut w: Worker, i: u64, plan: freemix.replay_io.FramePlan, move f: ReplayInput, written: freemix.replay_io.FrameWritten, now_ns: u64,
+) needs { ReplayFeed, CameraLanes, std.sys.Fs, freemix.live_sink.Volume } {
+    folder_trouble(mut w, i, written.folder_trouble())
+    let recorded = w.recording.contains(f.camera)
+    match (try w.store.frame_written(plan, written)) {
+        .Ok(.Some(_)) => {
+            note_rates(mut w, f)
+            end_stop(mut w, f.camera)
+            ReplayFeed.captured(f.camera, .Stored)
+        }
+        // Its segment was ended while it was on its way.
+        .Ok(.None) => if recorded { send_picture(mut w, i, move f, now_ns, true) } else { ReplayFeed.captured(f.camera, .Rejected) },
+        .Err(error) => {
+            let note = refuse_picture(mut w, f.camera, f.at_ns, LiveReplayError.Store { error })
+            ReplayFeed.captured(f.camera, note)
+        }
+    }
+    // It was switched off meanwhile.
+    if !recorded && (try w.store.finish_camera(w.own[i].camera)) is .Err(e) { ReplayFeed.fault("replay store: ${store_text(e)}") }
+}
+
+priv fn look_back(mut w: Worker, i: u64, trouble: Option<freemix.replay_io.ReplayIoError>, free: Option<u64>, now_ns: u64)
+    needs { ReplayFeed, CameraLanes, std.sys.Fs, freemix.live_sink.Volume } {
+    folder_trouble(mut w, i, trouble)
+    if trouble.is_none() {
+        w.own[i].free = free
+        w.own[i].spent = w.own[i].spent.saturating_sub(w.own[i].before)
+    }
+    let held = w.own[i].held.take()
+    let .Some(f) = held else { return }
+    if trouble is .Some(error) {
+        let note = refuse_picture(mut w, f.camera, f.at_ns, LiveReplayError.Store { error })
+        return ReplayFeed.captured(f.camera, note)
+    }
+    send_picture(mut w, i, move f, now_ns, w.own[i].held_again)
+}
+
+/// Gives a thread something to do. False if it cannot take it.
+priv fn give_folder(mut w: Worker, i: u64, work: FolderWork, move call: LaneCall, now_ns: u64) -> bool needs { CameraLanes } {
+    let lane = w.own[i].lane
+    if !CameraLanes.begin(lane, LaneJob { lane, call: move call, later: true }) { return false }
+    w.own[i].work = .Some(work)
+    w.own[i].sent_ns = now_ns
+    w.own[i].began_ns = .None
+    true
+}
+
+priv fn send_look(mut w: Worker, i: u64, now_ns: u64) needs { CameraLanes } {
+    w.own[i].looked_ns = now_ns
+    w.own[i].before = w.own[i].spent
+    let _ = give_folder(mut w, i, .Look, LaneCall.Survey { place: w.own[i].place.clone(), dir: w.own[i].dir.clone() }, now_ns)
+}
+
+/// Plans a picture and has it stored. `again` if it was planned before.
+priv fn send_picture(mut w: Worker, i: u64, move f: ReplayInput, now_ns: u64, again: bool)
+    needs { ReplayFeed, CameraLanes, std.sys.Fs, freemix.live_sink.Volume } {
+    let camera = f.camera
+    if !w.recording.contains(camera) || f.channels != w.config.store.audio_channels { return ReplayFeed.captured(camera, .Rejected) }
+    let busy = CameraLanes.look(w.own[i].lane).busy
+    if busy || w.own[i].bad {
+        w.own[i].held = .Some(move f)
+        w.own[i].held_again = again
+        if !busy { send_look(mut w, i, now_ns) }
+        return
+    }
+    let at_ns = f.at_ns
+    match (try plan_picture(mut w, f, again)) {
+        .Ok(.Some(plan)) => {
+            w.own[i].spent += plan.bytes()
+            if give_folder(mut w, i, .Picture, LaneCall.Picture { plan: move plan, input: move f }, now_ns) { return }
+            // Only at the end, when nobody asks this folder any more.
+            w.store.frame_dropped(camera)
+            ReplayFeed.captured(camera, .Failed)
+        }
+        .Ok(.None) => ReplayFeed.captured(camera, .Full),
+        .Err(e) => {
+            let note = refuse_picture(mut w, camera, at_ns, e)
+            ReplayFeed.captured(camera, note)
+        }
+    }
+}
+
+priv fn plan_picture(mut w: Worker, f: ReplayInput, again: bool) -> Option<freemix.replay_io.FramePlan>
+    needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } fails { LiveReplayError } {
+    let .Some(at_ns) = admit_picture(mut w, f, again)? else { return .None }
+    let info = replay_frame_info(f, at_ns)
+    let plan = try {
+        if f.vmx is .Some(packet) { w.store.plan_vmx(info, packet)? } else { w.store.plan_frame(info, f.rgba.len(), f.audio.view_of())? }
+    } catch { error => fail LiveReplayError.Store { error } }
+    if plan.is_none() { w.full_ns = .Some(at_ns) }
+    plan
+}
+
+/// The next thing for a thread that has nothing to do: a picture that was put aside, the look of this second, or a file.
+priv fn start_chore(mut w: Worker, i: u64, now_ns: u64) needs { ReplayFeed, CameraLanes, std.sys.Fs, freemix.live_sink.Volume } {
+    for r in w.store.take_removals() { if own_index(w, r.camera) is .Some(n) { w.own[n].removals.push(r.clone()) } }
+    if w.own[i].work.is_some() || CameraLanes.look(w.own[i].lane).busy { return }
+    let held = w.own[i].held.take()
+    if held.is_some() {
+        let .Some(f) = held else { return }
+        return send_picture(mut w, i, move f, now_ns, w.own[i].held_again)
+    }
+    // At the end only pictures count.
+    if !ReplayFeed.running() { return }
+    if now_ns >= w.own[i].looked_ns + FOLDER_LOOK_NS { return send_look(mut w, i, now_ns) }
+    if w.own[i].bad { return }
+    let .Some(file) = w.own[i].removals.try_remove(0) else { return }
+    if !give_folder(mut w, i, .Remove, LaneCall.Discard { file: file.clone() }, now_ns) { w.store.removal_done(file, false) }
+}
+
+priv fn start_chores(mut w: Worker, now_ns: u64) needs { ReplayFeed, CameraLanes, std.sys.Fs, freemix.live_sink.Volume } {
+    for i in 0..w.own.len() { start_chore(mut w, i, now_ns) }
+}
+
+/// Whether a folder that is at something for this long hangs. Its camera's queue holds the pictures, so there is no hurry
+/// before that is half full.
+priv fn folder_hangs(took_ns: u64, filled: u64) -> bool { took_ns >= FOLDER_HANGS_NS || (took_ns >= PICTURE_LATE_NS && filled >= 500) }
+
+priv fn judge_folder(mut w: Worker, i: u64, now_ns: u64) needs { ReplayFeed, CameraLanes } {
+    let look = CameraLanes.look(w.own[i].lane)
+    if w.own[i].work == .Some(.Read) && !look.busy {
+        // It may have hung, and nobody has asked since.
+        if w.own[i].hung { w.own[i].looked_ns = 0 }
+        folder_is_free(mut w, i)
+    }
+    if w.own[i].work.is_none() {
+        if !look.busy { return }
+        w.own[i].work = .Some(.Read)
+        w.own[i].sent_ns = now_ns
+    }
+    if w.own[i].began_ns.is_none() && look.begun { w.own[i].began_ns = .Some(now_ns) }
+    let .Some(began) = w.own[i].began_ns else { return }
+    let camera = w.own[i].camera
+    if w.own[i].hung || !folder_hangs(now_ns.saturating_sub(began), ReplayFeed.filled(camera)) { return }
+    w.own[i].hung = true
+    w.own[i].hung_lately = true
+    CameraLanes.give_up(w.own[i].lane)
+    folder_trouble(mut w, i, .Some(freemix.replay_io.folder_hangs()))
+    if w.recording.contains(camera) { tell_stop(mut w, camera, .Hangs, HANG_TEXT) }
+}
+
+/// Once a second: a disk that is well, but takes less than its camera sends.
+priv fn note_losses(mut w: Worker) needs { ReplayFeed } {
+    for i in 0..w.own.len() {
+        let camera = w.own[i].camera
+        let dropped = ReplayFeed.dropped(camera)
+        let lost = dropped > w.own[i].dropped && !w.own[i].hung_lately && !w.own[i].bad && w.own[i].slow
+        w.own[i].dropped = dropped
+        w.own[i].hung_lately = w.own[i].hung
+        if !lost || !w.recording.contains(camera) || !note_stop(mut w, camera, .Slow) { continue }
+        ReplayFeed.fault("input ${camera.input()} loses pictures in replay: its replay disk is slower than its pictures come. The other inputs are not affected")
+    }
+}
+
+/// An action does not wait for a folder that is late. One that is slower than its camera would hold it up for as long as
+/// its queue is, and so would any while the others need the worker.
+priv fn folder_late(w: Worker, i: u64, now_ns: u64, calm: bool) -> bool needs { ReplayFeed } {
+    let o = w.own[i]
+    if o.hung || !calm || now_ns >= o.sent_ns + FOLDER_HANGS_NS { return true }
+    if o.began_ns is .Some(began) && now_ns >= began + PICTURE_LATE_NS { return true }
+    o.slow && ReplayFeed.filled(o.camera) >= 250
+}
+
+/// The next picture or action. The pictures of a camera whose folder is busy wait, and an action for those before it.
+priv fn next_item(w: Worker, now_ns: u64) -> Option<Item> needs { ReplayFeed, CameraLanes } {
+    if w.own.is_empty() { return ReplayFeed.next() }
+    let calm = lanes_calm()
+    let busy: Vec<freemix.replay.CameraId> = []
+    let hold = false
+    for i in 0..w.own.len() {
+        if w.own[i].work.is_none() && w.own[i].held.is_none() { continue }
+        busy.push(w.own[i].camera)
+        if !folder_late(w, i, now_ns, calm) { hold = true }
+    }
+    ReplayFeed.next_for(busy, hold)
+}
+
+priv fn serve_item(mut w: Worker, move item: Item, now_ns: u64)
+    needs { ReplayFeed, CameraLanes, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    let folder: Option<u64> = if item is .Frame(f) { own_index(w, f.camera) } else { .None }
+    let .Some(i) = folder else { return take_item(mut w, item, now_ns) }
+    match move item {
+        .Frame(f) => send_picture(mut w, i, move f, now_ns, false),
+        .Action(_) => (),
+    }
+}
+
+/// How long the worker may rest. Nothing wakes it when a thread is done, so it looks.
+priv fn folders_rest(w: Worker) -> u64 {
+    let rest: u64 = 50_000_000
+    for o in w.own {
+        if o.work.is_none() { continue }
+        rest = std.num.min<u64>(rest, if o.hung || o.work == .Some(.Read) { 5_000_000 } else { 1_000_000 })
+    }
+    rest
+}
+
+/// Whether some folder still takes pictures. One that is late is not waited for.
+priv fn folders_go_on(w: Worker, now_ns: u64, queued: bool) -> bool needs { ReplayFeed } {
+    for i in 0..w.own.len() {
+        let o = w.own[i]
+        let late = o.hung || o.began_ns is .Some(began) && now_ns >= began + PICTURE_LATE_NS
+        if o.work.is_some() { late = late || now_ns >= o.sent_ns + FOLDER_HANGS_NS }
+        if !late && (o.work.is_some() || o.held.is_some() || (queued && ReplayFeed.filled(o.camera) > 0)) { return true }
+    }
+    false
+}
+
+/// Stores what is still queued: for the drain time, and longer while folders with threads take their pictures.
+priv fn drain_queue(mut w: Worker)
+    needs { ReplayFeed, CameraLanes, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    let begun = std.sys.Clock.now()
+    let until = begun + w.config.drain_ms * 1_000_000
+    let most = std.num.max<u64>(until, begun + DRAIN_MOST_NS)
+    while true {
+        let now = std.sys.Clock.now()
+        follow_folders(mut w, now)
+        if now < until || (now < most && folders_go_on(w, now, true)) {
+            if next_item(w, now) is .Some(item) {
+                serve_item(mut w, move item, now)
+                continue
+            }
+        }
+        if !folders_go_on(w, now, false) { return }
+        ReplayFeed.rest(1_000_000)
+    }
+}
+
+/// The threads get nothing more. What is still to be done there is done as ever, by calls that wait, and what a folder is
+/// late with is left to the next mount.
+priv fn leave_folders(mut w: Worker) needs { ReplayFeed, CameraLanes, std.sys.Fs } {
+    let own = std.mem.take(mut w.own)
+    w.store.keep_apart(false)
+    for o in own {
+        // Gone, which was told.
+        if o.bad && !o.hung { continue }
+        if o.work.is_some() || o.held.is_some() {
+            CameraLanes.give_up(o.lane)
+            tell_stop(mut w, o.camera, .Hangs, "its replay disk does not answer, and the daemon ends without it")
+            continue
+        }
+        for r in o.removals { w.store.removal_done(r, r.run()) }
+    }
+}

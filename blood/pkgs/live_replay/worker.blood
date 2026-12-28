@@ -22,8 +22,14 @@ priv struct Worker {
     owed_b: u64 = 0
     led_a: bool = false
     led_b: bool = false
-    /// Cameras whose own disk does not take their pictures, which was told.
-    stops: Vec<(freemix.replay.CameraId, CameraStop)> = []
+    /// Cameras whose own disk does not take their pictures, which was told, and when that was last seen.
+    stops: Vec<(freemix.replay.CameraId, CameraStop, u64)> = []
+    /// The cameras' own folders while they have threads, in the order of `camera_dirs`. See folders.blood.
+    own: Vec<OwnFolder> = []
+    /// Then the next second of their waiting begins.
+    second_ns: u64 = 0
+    /// Host time of the last round or picture.
+    seen_ns: u64 = 0
     /// Something that is kept is not safe on such a disk.
     at_risk: bool = false
     /// Size of the last picture that a deck read.
@@ -131,23 +137,41 @@ priv fn note_sequence(mut w: Worker, f: ReplayInput) needs { ReplayFeed } fails 
 }
 
 priv fn stop_of(w: Worker, camera: freemix.replay.CameraId) -> Option<CameraStop> {
-    for (id, why) in w.stops { if id == camera { return .Some(why) } }
+    for (id, why, _) in w.stops { if id == camera { return .Some(why) } }
     .None
 }
 
 /// Notes why a camera is not recorded. True if that is news.
 priv fn note_stop(mut w: Worker, camera: freemix.replay.CameraId, why: CameraStop) -> bool {
-    if stop_of(w, camera) == .Some(why) { return false }
+    let news = stop_of(w, camera) != .Some(why)
     w.stops.retain { s => s.0 != camera }
-    w.stops.push((camera, why))
-    true
+    w.stops.push((camera, why, w.seen_ns))
+    news
 }
 
-/// A picture is on the camera's disk again.
+/// A picture is on the camera's disk again. That says nothing of a disk that takes some of them.
 priv fn end_stop(mut w: Worker, camera: freemix.replay.CameraId) needs { ReplayFeed } {
-    if stop_of(w, camera).is_none() { return }
+    if stop_of(w, camera).is_none() || stop_of(w, camera) == .Some(.Slow) { return }
     w.stops.retain { s => s.0 != camera }
     ReplayFeed.tell("input ${camera.input()} is recorded for replay again")
+}
+
+/// So long after the last picture that its disk refused or lost a camera keeps its word, if the disk is well.
+priv const STOP_KEPT_NS: u64 = 3_000_000_000
+
+/// A camera that sends nothing, or is no longer recorded, stores no picture that would show that its disk is well.
+priv fn ease_stops(mut w: Worker) needs { ReplayFeed, std.sys.Fs } {
+    for (camera, why, seen) in w.stops.clone() {
+        if w.seen_ns < seen + STOP_KEPT_NS || !disk_well(w, camera) { continue }
+        w.stops.retain { s => s.0 != camera }
+        ReplayFeed.tell(if why == .Slow { "every picture of input ${camera.input()} is recorded for replay again" } else { "the replay disk of input ${camera.input()} is well again" })
+    }
+}
+
+priv fn disk_well(w: Worker, camera: freemix.replay.CameraId) -> bool needs { std.sys.Fs } {
+    for o in w.own { if o.camera == camera && (o.hung || o.bad) { return false } }
+    if low_room(w.floor, w.store.volume_of(camera)).is_some() || (w.floor.refused.any { r => r.0 == camera && w.seen_ns < r.1 }) { return false }
+    w.store.camera_folder(camera) == .Here
 }
 
 /// A camera's own disk that fails is told once, until it takes a picture again. With every picture it would hide
@@ -157,9 +181,9 @@ priv fn tell_frame_fault(mut w: Worker, camera: freemix.replay.CameraId, e: Live
     let stop = disk_stop(w, camera, e)
     let why = match stop {
         .Gone => "its replay disk is gone or was exchanged. Connect that disk and restart the daemon, which does not start replay without it",
-        .Hangs => "its replay disk does not answer. It is recorded again as soon as the disk does",
+        .Hangs => HANG_TEXT,
         .Full => "its replay disk has no room (${e}). It is tried again every ten seconds",
-        .Fails => "its replay disk fails (${e}). Every new picture is tried",
+        .Fails | .Slow => "its replay disk fails (${e}). Every new picture is tried",
     }
     tell_stop(mut w, camera, stop, why)
 }
@@ -181,57 +205,59 @@ priv fn disk_stop(w: Worker, camera: freemix.replay.CameraId, e: LiveReplayError
     }
 }
 
-/// Records one frame and says what became of it.
-priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
-    needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
-    match ReplayFeed.lent_picture() {
-        .Some(p) => {
-            let note = std.sync.Shared.with(p) { pixels => record_pixels(mut w, f, pixels.view_of()) }
-            std.sync.Shared.release(move p)
-            ReplayFeed.lend([])
-            note
-        }
-        .None => record_pixels(mut w, f, f.rgba.view_of()),
+/// Whether a picture may be stored now, and its time in the store. Nothing if there is no room. `again` is for one that
+/// was asked for before.
+priv fn admit_picture(mut w: Worker, f: ReplayInput, again: bool = false) -> Option<i64>
+    needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } fails { LiveReplayError } {
+    let at_ns = w.start_ns + (f.at_ns.to_i64() - w.host_ns.to_i64())
+    // An old time is refused before it can count as a restart.
+    if freemix.replay.SourceTimeline.latest(w.store.timeline, f.camera) is .Some(last) {
+        if at_ns <= last.synchronized_at_ns { refuse("invalid_value", "camera ${f.camera.value}: time did not advance")? }
     }
+    // Also when there is no room for the picture, or the next one that fits would seem to go on from the last.
+    if !again { note_sequence(mut w, f)? }
+    // Heads and marks of a new segment included.
+    if !frame_fits(mut w, frame_bytes(f) + 256) || !disk_fits(mut w, f.camera, f.at_ns) { return .None }
+    reserve_ahead(mut w, at_ns)
+    reserve_edge(mut w.edge, at_ns)?
+    .Some(at_ns)
 }
 
-priv fn record_pixels(mut w: Worker, f: ReplayInput, rgba: [u8]) -> CaptureNote
+/// Records one frame, waits for its disk and says what became of it.
+priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
     needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
     if !w.recording.contains(f.camera) || f.channels != w.config.store.audio_channels { return .Rejected }
+    w.seen_ns = std.num.max<u64>(w.seen_ns, f.at_ns)
     let result = try {
-        let at_ns = w.start_ns + (f.at_ns.to_i64() - w.host_ns.to_i64())
-        // An old time is refused before it can count as a restart.
-        if freemix.replay.SourceTimeline.latest(w.store.timeline, f.camera) is .Some(last) {
-            if at_ns <= last.synchronized_at_ns { refuse("invalid_value", "camera ${f.camera.value}: time did not advance")? }
+        let note: CaptureNote = .Full
+        if admit_picture(mut w, f)? is .Some(at_ns) {
+            let got = try {
+                let info = replay_frame_info(f, at_ns)
+                if f.vmx is .Some(packet) { w.store.capture_vmx(info, packet)? }
+                else { w.store.capture(info, f.rgba.view_of(), f.audio.view_of())? }
+            } catch { error => fail LiveReplayError.Store { error } }
+            if got is .Stored { .. } {
+                note_rates(mut w, f)
+                end_stop(mut w, f.camera)
+                note = .Stored
+            } else { w.full_ns = .Some(at_ns) }
         }
-        // Also when there is no room for the picture, or the next one that fits would seem to go on from the last.
-        note_sequence(mut w, f)?
-        // Heads and marks of a new segment included.
-        if !frame_fits(mut w, frame_bytes(f) + 256) || !disk_fits(mut w, f.camera, f.at_ns) { return .Full }
-        reserve_ahead(mut w, at_ns)
-        reserve_edge(mut w.edge, at_ns)?
-        let got = try {
-            let info = replay_frame_info(f, at_ns)
-            if f.vmx is .Some(packet) { w.store.capture_vmx(info, packet)? }
-            else { w.store.capture(info, rgba, f.audio.view_of())? }
-        } catch { error => fail LiveReplayError.Store { error } }
-        if got is .Stored { .. } {
-            note_rates(mut w, f)
-            end_stop(mut w, f.camera)
-        }
-        if got is .Full { w.full_ns = .Some(at_ns) }
-        Result<CaptureNote, LiveReplayError>.Ok(if got is .Full { .Full } else { .Stored })
+        Result<CaptureNote, LiveReplayError>.Ok(note)
     } catch { e => Result<CaptureNote, LiveReplayError>.Err(e) }
     match result {
         .Ok(note) => note,
-        .Err(e) => {
-            tell_frame_fault(mut w, f.camera, e)
-            note_refused(mut w, f.camera, f.at_ns)
-            match e {
-                .Refused { .. } | .Store { error: .InvalidFrame { .. } } => .Rejected,
-                _ => .Failed,
-            }
-        }
+        .Err(e) => refuse_picture(mut w, f.camera, f.at_ns, e),
+    }
+}
+
+/// Tells why a picture could not be stored.
+priv fn refuse_picture(mut w: Worker, camera: freemix.replay.CameraId, at_ns: u64, e: LiveReplayError) -> CaptureNote
+    needs { ReplayFeed, std.sys.Fs } {
+    tell_frame_fault(mut w, camera, e)
+    note_refused(mut w, camera, at_ns)
+    match e {
+        .Refused { .. } | .Store { error: .InvalidFrame { .. } } => .Rejected,
+        _ => .Failed,
     }
 }
 
@@ -468,6 +494,7 @@ priv fn report_view(mut w: Worker, now_ns: u64, force: bool) needs { ReplayFeed,
     if !force && now_ns < w.published_ns + 100_000_000 { return }
     w.published_ns = now_ns
     measure_again(mut w, now_ns)
+    if !w.stops.is_empty() { ease_stops(mut w) }
     tell_trouble(mut w)
     w.at_risk = w.store.has_unsafe_media()
     if w.closing.len() > 0 { check_closing(mut w) }
@@ -558,8 +585,8 @@ priv fn take_item(mut w: Worker, item: Item, now_ns: u64)
 }
 
 /// One round of work. Returns how long the worker may rest, which new work cuts short.
-priv fn take_turn(mut w: Worker) -> u64
-    needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+priv fn take_turn_beside(mut w: Worker) -> u64
+    needs { ReplayFeed, CameraLanes, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
     let taken: u64 = 0
     if !w.away && ReplayFeed.has_disk_writer() {
         w.away = true
@@ -573,12 +600,14 @@ priv fn take_turn(mut w: Worker) -> u64
             send_disk(mut w, now)
             follow_disk(mut w, now)
         }
-        let .Some(item) = ReplayFeed.next() else { break }
-        let ready = lend_picture(w, move item)
-        take_item(mut w, ready, now)
+        w.seen_ns = now
+        follow_folders(mut w, now)
+        let .Some(item) = next_item(mut w, now) else { break }
+        serve_item(mut w, move item, now)
         taken += 1
     }
     let now = std.sys.Clock.now()
+    start_chores(mut w, now)
     serve_captures(mut w, now)
     save_again(mut w, now)
     keep_decks_later(mut w, now)
@@ -591,7 +620,7 @@ priv fn take_turn(mut w: Worker) -> u64
     tidy_when_idle(mut w, now)
     let busy = w.export is .Rendering { .. } || w.export is .Finishing { .. }
     let moved = false
-    if ReplayFeed.relaxed() && has_export(w) { moved = export_some(mut w) }
+    if lanes_calm() && has_export(w) { moved = export_some(mut w) }
     report_view(mut w, now, false)
     if w.away { send_disk(mut w, now) }
     if taken == 32 || moved { return 0 }
@@ -621,18 +650,16 @@ priv fn has_export(w: Worker) -> bool {
     w.exporter.is_landing()
 }
 
-/// Records what is still queued within the drain time, then finishes files and state.
-priv fn stop_worker(mut w: Worker)
-    needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
+/// Records what is still queued within the drain time, then finishes files and state. However many camera folders hang,
+/// that takes no longer than `drain_queue` and `CameraLanes.hurry` say.
+priv fn stop_worker_beside(mut w: Worker)
+    needs { ReplayFeed, CameraLanes, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
     ReplayFeed.enter(.Draining)
-    let until = std.sys.Clock.now() + w.config.drain_ms * 1_000_000
-    while std.sys.Clock.now() < until {
-        let .Some(item) = ReplayFeed.next() else { break }
-        let ready = lend_picture(w, move item)
-        take_item(mut w, ready, std.sys.Clock.now())
-    }
+    drain_queue(mut w)
     ReplayFeed.abandon()
     for c in std.mem.take(mut w.captures) { ReplayFeed.finish(c.ticket, .Failed(.NotRunning)) }
+    CameraLanes.hurry()
+    leave_folders(mut w)
     w.exporter.close(mut w.store)
     if w.away {
         settle_disk(mut w, std.sys.Clock.now())
@@ -662,11 +689,11 @@ priv fn stop_worker(mut w: Worker)
 /// `serve_quad` without a quad monitor.
 priv fn serve(c: LiveReplayConfig)
     needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
-    provide { QuadFeed.Off, RecordingReader.Off } { serve_quad(c)? }
+    provide { QuadFeed.Off, RecordingReader.Off, CameraLanes.Off } { serve_quad(c)? }
 }
 
 priv fn serve_quad(c: LiveReplayConfig)
-    needs { ReplayFeed, QuadFeed, RecordingReader, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
+    needs { ReplayFeed, CameraLanes, QuadFeed, RecordingReader, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
     // A refused start still tells what was measured.
     if (try check_start_space(c)) is .Err(e) {
         ReplayFeed.publish(ReplayView { free_bytes: replay_space(c.store), storage_low: true })
@@ -676,24 +703,25 @@ priv fn serve_quad(c: LiveReplayConfig)
     // lint-ignore silent_try_discard -- the export that needs the encoders asks again and says what is wrong with them
     let _ = try freemix.live_sink.Sinks.probe()
     let w = mount_worker(c)?
+    open_folders(mut w)
     ReplayFeed.present(desk_state(w), .None, .None)
     if !w.resume_note.is_empty() { ReplayFeed.fault(w.resume_note) }
     report_view(mut w, std.sys.Clock.now(), true)
     ReplayFeed.enter(.Running)
     let quad = new_quad_work()
     while !ReplayFeed.stopping() && !std.tasks.scope_cancelled() {
-        let spare = take_turn(mut w)
+        let spare = take_turn_beside(mut w)
         let rest = quad_turn(mut quad, mut w, spare)
         if music_turn(mut w) { rest = std.num.min<u64>(rest, 5_000_000) }
         if decode_turn(mut w, std.sys.Clock.now()) { rest = std.num.min<u64>(rest, 1_000_000) }
         if rest > 0 {
             freemix.live_sink.Sinks.collect()
-            ReplayFeed.rest(std.num.min<u64>(rest, 50_000_000))
+            ReplayFeed.rest(std.num.min<u64>(rest, folders_rest(w)))
         }
     }
     stop_decoding(mut w)
     stop_music(mut w)
-    stop_worker(mut w)?
+    stop_worker_beside(mut w)?
 }
 
 /// The disk worker. Fork it once beside the reactor with the same `ReplayDesk.Live`; it returns after
@@ -705,13 +733,13 @@ priv fn serve_quad(c: LiveReplayConfig)
 /// `Sinks`: exports pump the service they use, and would stall live recorders that share it.
 pub fn run_live_replay()
     needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
-    provide { QuadFeed.Off, RecordingReader.Off } { run_live_replay_quad()? }
+    provide { QuadFeed.Off, RecordingReader.Off, CameraLanes.Off } { run_live_replay_quad()? }
 }
 
 /// The same worker, which also reads the angles of a watched `QuadDesk.Live` and plays recordings
-/// through `RecordingReader`.
+/// through `RecordingReader`. With threads in `run_camera_lane` it does not wait for the cameras' own folders.
 pub fn run_live_replay_quad()
-    needs { ReplayFeed, QuadFeed, RecordingReader, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
+    needs { ReplayFeed, CameraLanes, QuadFeed, RecordingReader, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
     if !ReplayFeed.claim() { fail LiveReplayError.AlreadyRun }
     let c = ReplayFeed.config()
     let done = try {

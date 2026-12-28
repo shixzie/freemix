@@ -70,6 +70,16 @@ priv fn lost_cameras(w: Worker) -> Vec<freemix.replay.CameraId> needs { std.sys.
     move lost
 }
 
+/// Of the file system of one camera folder. A folder with a thread is looked at there once a second.
+priv fn folder_space(w: Worker, row: freemix.replay_io.ReplayCameraDir) -> Option<u64> needs { freemix.live_sink.Volume } {
+    for o in w.own {
+        if o.camera != row.camera { continue }
+        let free = o.free?
+        return .Some(free.saturating_sub(o.spent))
+    }
+    freemix.live_sink.Volume.available(row.dir)
+}
+
 /// Free space of one file system: the least that its folders tell. Nothing if one of them cannot be measured. The disks
 /// of the cameras in `lost` are gone or hang, and nothing is written there.
 priv fn volume_space(w: Worker, volume: u64, lost: Vec<freemix.replay.CameraId>) -> Option<u64> needs { freemix.live_sink.Volume } {
@@ -77,7 +87,7 @@ priv fn volume_space(w: Worker, volume: u64, lost: Vec<freemix.replay.CameraId>)
     if volume == w.store.main_volume() { free = .Some(freemix.live_sink.Volume.available(w.config.store.dir)?) }
     for row in w.config.store.camera_dirs {
         if lost.contains(row.camera) || w.store.volume_of(row.camera) != volume { continue }
-        let here = freemix.live_sink.Volume.available(row.dir)?
+        let here = folder_space(w, row)?
         free = .Some(std.num.min<u64>(free ?? here, here))
     }
     free
@@ -137,7 +147,10 @@ priv fn low_room(f: Floor, volume: u64) -> Option<DiskRoom> {
 
 /// False if the camera's own disk has no room for its pictures, which is told once.
 priv fn disk_fits(mut w: Worker, camera: freemix.replay.CameraId, at_ns: u64) -> bool needs { ReplayFeed } {
-    if (w.floor.refused.any { r => r.0 == camera && at_ns < r.1 }) { return false }
+    if (w.floor.refused.any { r => r.0 == camera && at_ns < r.1 }) {
+        let _ = note_stop(mut w, camera, .Full)
+        return false
+    }
     let .Some(room) = low_room(w.floor, w.store.volume_of(camera)) else { return true }
     if room.unknown {
         tell_stop(mut w, camera, .Fails, "the free space of its replay disk cannot be measured. It is recorded again once that works")
