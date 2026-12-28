@@ -248,6 +248,13 @@ priv struct Pass {
     child: Option<u64> = .None
 }
 
+/// Notes that a source waits for its program, and for which one the service may wait. Nobody waits for a relief.
+priv fn note_hunger(mut pass: Pass, s: Source) {
+    if !hungry(s) || is_relief(s) { return }
+    pass.hungry = true
+    if pass.child is .None && !backed_up(s) { pass.child = if s.child is .Some(_) { s.child } else { s.watch.child } }
+}
+
 priv fn pump_all(mut t: Table, now: u64, short: bool) -> Pass needs { freemix.process.Processes, std.sys.Env, std.sys.Fs, FileBirths } {
     let pass = Pass {}
     bury(mut t.dead)
@@ -262,13 +269,7 @@ priv fn pump_all(mut t: Table, now: u64, short: bool) -> Pass needs { freemix.pr
         if answer_wish(mut t.shelf, mut t.sources[i], now) && pump(mut t.sources[i], mut t.dead, now) { pass.moved = true }
         if t.sources[i].early_text { t.early_text = true }
         if t.sources[i].hdr_off { t.hdr_off = true }
-        // Nobody waits for a relief.
-        if hungry(t.sources[i]) && !is_relief(t.sources[i]) {
-            pass.hungry = true
-            if pass.child is .None && !backed_up(t.sources[i]) {
-                pass.child = if t.sources[i].child is .Some(_) { t.sources[i].child } else { t.sources[i].watch.child }
-            }
-        }
+        note_hunger(mut pass, t.sources[i])
     }
     relieve(mut t, now)
     pass
