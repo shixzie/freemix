@@ -12,8 +12,9 @@ PIECE, HALF, SLICE, HZ = 2880, 24000, 240, 1000
 SHY = 0.060
 # The least that has to be missing of a guest who left, in ms: a slow one has the least waiting, 60 by the model.
 WAITED = 40
-# Sound that waited longer than this is left out, as the page does. The daemon takes four posts at once and refuses more.
-HELD = 0.120
+# What waited goes in one post, as the page's does: 360 ms at most, and older sound is left out. The daemon takes no more
+# than four posts in 100 ms.
+MOST = 6
 READY = {"camera": "Ready", "microphone": "Ready", "speaker": "Ready", "audio_on": True, "video_on": False,
          "round_trip_ms": 40, "echo_loss_db10": None, "jitter_ms": 7, "loss_permille": 0, "send_kbps": 900, "receive_kbps": 800}
 SECOND = b"".join(struct.pack("<h", int(32767 * (0.25 if i < HALF else 0.125) * math.sin(2 * math.pi * HZ * i / 48000))) for i in range(48000)) * 2
@@ -133,16 +134,17 @@ class Caller:
                 self.lates.append((time.time(), late))
                 # A post waits for the answer to the one before.
                 self.waited += free > due
-            if late > HELD:
-                # What is said goes on in time, whatever part of it is sent.
-                gone = math.ceil(late * 48000 * self.speed / PIECE)
-                self.sent += gone
-                self.left += gone
-                continue
-            at, says = self.sent * PIECE % 48000 * 2, self.says
-            self.sent += 1
+            waits = 1 + int(late * 48000 * self.speed / PIECE)
+            # What is said goes on in time, whatever part of it is sent.
+            gone = max(0, waits - MOST)
+            self.sent += gone
+            self.left += gone
+            says, count, piece = self.says, waits - gone, b""
+            for _ in range(count):
+                at = self.sent * PIECE % 48000 * 2
+                piece += SECOND[at:at + PIECE * 2] if says == "clock" else STEADY if says == "steady" else QUIET
+                self.sent += 1
             self.posts += 1
-            piece = SECOND[at:at + PIECE * 2] if says == "clock" else STEADY if says == "steady" else QUIET
             status, body = self.ask(link, "media/sound", struct.pack("<BBHI", 1, 0, self.term, self.posts) + piece,
                                     "application/octet-stream", {"X-FreeMix-Media": self.key})
             free = time.monotonic()
@@ -154,7 +156,7 @@ class Caller:
                 raise Failed("a post is refused: %d %s" % (status, body[:120]))
             self.term = struct.unpack_from("<H", body, 2)[0]
             if says == "steady":
-                self.steady += 1
+                self.steady += count
                 self.taken.set()
 
     def close(self):
