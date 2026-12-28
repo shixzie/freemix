@@ -36,7 +36,7 @@ priv fn publish_generator(mut b: VisualBinding, mut frames: Vec<freemix.render.S
     move reply: Option<freemix.live_video.VisualPicture>) {
     b.running = false
     let id = b.source.id
-    if b.cue.is_some() && b.source.current(show) && show.input_index(id) is .Some(i) {
+    if b.cue.is_some() && visual_input_current(b.source, show) && show.input_index(id) is .Some(i) {
         if show.inputs[i].lifecycle.paused { return }
         b.running = true
         if reply is .Some(p) && (try freemix.live_video.generated_video(b.link.width, b.link.height,

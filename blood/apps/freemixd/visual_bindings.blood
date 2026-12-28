@@ -6,7 +6,7 @@ priv struct VisualInput {
     owner: u64
 }
 
-priv fn VisualInput.current(p: VisualInput, show: freemix.engine.ShowState) -> bool {
+priv fn visual_input_current(p: VisualInput, show: freemix.engine.ShowState) -> bool {
     let .Some(i) = show.input_index(p.id) else { return false }
     show.inputs[i].generation == p.owner && !show.inputs[i].lifecycle.closed
 }
@@ -51,13 +51,13 @@ priv struct VisualRack {
 
 priv fn VisualBinding.matches(b: VisualBinding, show: freemix.engine.ShowState, layer: freemix.model.Layer,
     fx: freemix.types.VisualEffect, audio: Option<freemix.types.AnalysisSettings>) -> bool {
-    if b.key != fx.key || !b.source.current(show) { return false }
+    if b.key != fx.key || !visual_input_current(b.source, show) { return false }
     if b.link.point == .Input && !generator_target(show, b.source.id) { return false }
     if !(layer.source is .Input { id } && id == b.source.id) { return false }
-    if b.other is .Some(other) && !other.current(show) { return false }
+    if b.other is .Some(other) && !visual_input_current(other, show) { return false }
     if audio is .Some(a) {
         if b.tap != .Some(a.tap) { return false }
-        if b.strip is .Some(strip) && !strip.current(show) { return false }
+        if b.strip is .Some(strip) && !visual_input_current(strip, show) { return false }
     }
     true
 }

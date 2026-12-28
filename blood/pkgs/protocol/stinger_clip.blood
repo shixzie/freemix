@@ -1,0 +1,78 @@
+namespace freemix.protocol
+
+// What a slot that is not ready waits for. `readiness` alone calls a clip that is still read `Missing`, because the
+// fallback applies to it too. Only the host of the media knows more, so no durable event has this.
+
+/// Why a clip was refused. The names of files and what a decoder said stay in the daemon.
+@derive(Copy, Eq, Show, std.Json)
+pub enum StingerFault {
+    /// No memory, place or reader now. It is read again by itself once there is.
+    Capacity
+    /// More pictures or bytes than any clip can have.
+    TooLarge
+    NotFound
+    /// The input was refused without a reason, or names a file outside the show.
+    Denied
+    Unsupported
+    Empty
+    Damaged
+    /// The file is another one than the show admitted.
+    Changed
+    Failed
+    /// The input itself is offline, for the reason that the list of inputs gives.
+    Offline { reason: InputOfflineReason }
+}
+
+/// An offline input has the token that the list of inputs has.
+pub fn StingerFault.token(fault: StingerFault) -> str {
+    match fault {
+        .Capacity => "capacity", .TooLarge => "too_large", .NotFound => "not_found", .Denied => "denied", .Unsupported => "unsupported",
+        .Empty => "empty", .Damaged => "damaged", .Changed => "changed", .Failed => "failed",
+        .Offline { reason } => reason.token(),
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum StingerClip {
+    /// Read or about to be: `frames` pictures so far, of about `of`. 0 of 0 while nobody knows.
+    Loading { frames: u32, of: u32 }
+    Refused { fault: StingerFault }
+}
+
+/// The one thing that an operator is told about a slot.
+@derive(Copy, Eq, Show)
+pub enum StingerStage {
+    NotRequested
+    Loading { percent: Option<u8> }
+    Ready
+    Refused { fault: StingerFault }
+    /// Not there, and nothing reads it.
+    Missing
+}
+
+pub fn StingerStatus.stage(row: StingerStatus) -> StingerStage {
+    if row.readiness == .Ready { return .Ready }
+    match row.clip {
+        .Some(.Refused { fault }) => .Refused { fault },
+        // The length is what the file claims, so the last percent is for `Ready`.
+        .Some(.Loading { frames, of }) => .Loading {
+            percent: if of == 0 { .None } else { .Some(std.num.min(frames.to_u64() * 100 / of.to_u64(), 99u64).to_u8()) }
+        },
+        .None => if row.readiness == .Missing { .Missing } else { .NotRequested },
+    }
+}
+
+/// The rows of a durable edit, which know nothing about clips, with what the last sample said of the slots that it left alone.
+pub fn stingers_after_edit(rows: [StingerStatus], before: [StingerStatus]) -> Vec<StingerStatus> {
+    let out: Vec<StingerStatus> = []
+    for row in rows {
+        let next = row
+        for old in before {
+            if old.slot == row.slot && old.media_input == row.media_input && old.preload && row.preload && old.readiness == row.readiness {
+                next.clip = old.clip
+            }
+        }
+        out.push(next)
+    }
+    move out
+}

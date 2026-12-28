@@ -297,6 +297,24 @@ t('Its helper and the server could not keep up with each other.','Su programa au
 t('The connection to its helper broke.','Se cort\u00f3 la conexi\u00f3n con su programa auxiliar.'),
 t('It failed for a reason that this program does not know.','Fall\u00f3 por un motivo que este programa no conoce.')],
   counter=q=>{const w=q.split('|'),dash=' \u2014 ',a=w[2].split(dash),b=w[3].split(dash);return t(w[0],w[1])+(es?b[0]:a[0])+(a[1]?dash+t(a[1],b[1]):'');};
+// Why a Stinger cannot be loaded: its input is offline, or its clip was refused.
+const OFFLINE={source_missing:t('source missing','falta la fuente'),
+source_changed:t('source changed','la fuente ha cambiado'),
+unsupported:t('unsupported format','formato no admitido'),
+decode_failed:t('cannot decode','no se puede decodificar'),
+tool_unavailable:t('media tool missing','falta la herramienta multimedia'),
+device_unavailable:t('device unavailable','dispositivo no disponible'),
+network_unavailable:t('network unavailable','red no disponible'),
+needs_native_media:t('title file not read; start the server with --native-media','archivo de r\u00f3tulo sin leer; inicie el servidor con --native-media')},
+REFUSED={too_large:t('Clip too long','Clip demasiado largo'),
+not_found:t('File missing','Falta el archivo'),
+denied:t('Input refused','Entrada rechazada'),
+unsupported:t('Format not supported','Formato no admitido'),
+empty:t('No pictures in the clip','Clip sin im\u00e1genes'),
+damaged:t('File damaged','Archivo da\u00f1ado'),
+changed:t('File changed','El archivo cambi\u00f3')},
+stingerState=g=>g.ready?'':g.state==='loading'?t('Loading','Cargando')+(g.percent==null?'':' '+g.percent+(es?' %':'%')):g.state==='memory'?t('No memory free','Sin memoria libre'):g.state==='off'?t('Not loaded','Sin cargar'):
+g.state==='offline'?t('Offline','Sin conexi\u00f3n')+': '+(OFFLINE[g.fault]||t('source unavailable','fuente no disponible')):REFUSED[g.fault]||t('Cannot be loaded','No se puede cargar');
 // What the server answers with, here only for the table of the page's language.
 const SAID=()=>[
 t('Your role may not choose Preview.','Tu rol no puede elegir la vista previa.'),
@@ -313,6 +331,9 @@ t('The input on Preview is closed.','La entrada en vista previa est\u00e1 cerrad
 t('This Stinger slot is empty.','Este espacio de stinger est\u00e1 vac\u00edo.'),
 t('This Stinger is not set to load ahead.','Este stinger no est\u00e1 configurado para precargarse.'),
 t('This Stinger is still loading, or its file is missing.','Este stinger a\u00fan se est\u00e1 cargando o falta su archivo.'),
+t('This Stinger is still loading.','Este stinger a\u00fan se est\u00e1 cargando.'),
+t('There is no memory free for this Stinger.','No hay memoria libre para este stinger.'),
+t('This Stinger\u2019s clip could not be loaded.','No se pudo cargar el clip de este stinger.'),
 t('The duration is shorter than this Stinger\u2019s cut point.','La duraci\u00f3n es menor que el punto de corte de este stinger.'),
 t('Put another input on Preview first, and let transitions end.','Pon antes otra entrada en vista previa y deja que terminen las transiciones.'),
 t('Choose a duration up to 10 seconds.','Elige una duraci\u00f3n de hasta 10 segundos.'),
@@ -375,7 +396,7 @@ function draw(s,again){
     const n=root.querySelector('[data-layer="'+o.slot+'"]');
     text(n.querySelector('.state'),o.on?t('On air','Al aire')+' '+name(o.source):'');n.classList.toggle('hot',o.on);
   }
-  for(const g of v.stingers){const b=root.querySelector('[data-op=stinger][data-slot="'+g.slot+'"]');text(b.querySelector('.state'),g.ready?'':t('Loading','Cargando'));}
+  for(const g of v.stingers){const b=root.querySelector('[data-op=stinger][data-slot="'+g.slot+'"]');text(b.querySelector('.state'),stingerState(g));}
   for(const m of v.mixes)text(root.querySelector('[data-mix="'+m.slot+'"] .now'),t('Program','Programa')+': '+(name(m.program)||'\u2014')+(m.direct?'':' \u00b7 '+t('Preview','Vista previa')+': '+(name(m.preview)||'\u2014')));
   for(const x of s.sound.strips){
     const n=root.querySelector('[data-strip="'+x.key+'"]'),f=n.querySelector('input');
