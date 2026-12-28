@@ -263,11 +263,13 @@ priv fn take_module_piece(mut core: ControlCore, piece: freemix.protocol.ScriptM
 }
 
 /// Part of the module that a script of the show runs, from its stored file.
+/// One that was not checked counts as missing here too: no client gets from us what the checker never saw.
 priv fn read_module_piece(core: ControlCore, script: u64, at: u64) -> Option<freemix.protocol.ScriptModulePiece>
     needs { freemix.persistence.ProjectPersistence } {
     let show = freemix.engine.authority_show_view(core.engine)
     let .Some(index) = show.script_index(script) else { return .None }
     let .Some(wanted) = freemix.script.wasm_reference(show.scripts[index].source) else { return .None }
+    if !core.script_files.may_read(wanted.sha256) { return .None }
     let .Some(root) = core.bundle_root.clone() else { return .None }
     let .Ok(bytes) = (try freemix.persistence.ProjectPersistence.load_asset(root, wanted.sha256)) else { return .None }
     if at >= bytes.len() || bytes.len() > freemix.protocol.MAX_SCRIPT_MODULE_BYTES { return .None }

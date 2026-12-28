@@ -76,3 +76,27 @@ test "checked modules: a disk that fails is asked again for a module that was ch
         } }
     }
 }
+
+test "checked modules: a client gets no piece of one that was not checked, and the file is not read for it" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let first = sw_core()?
+        let source = sw_send(mut first, WASM_CUTTER)?
+        let digest = sw_digest(sw_bytes(WASM_CUTTER))
+        assert sw_do(mut first, .Admin, "set", sw_set(1, source))? == "accepted"
+        let none: Vec<str> = []
+        let own: Vec<str> = [digest.clone()]
+        provide { CountedReads } { provide { CheckedReads(0) } {
+            let core = recover_control_core(sw_config().with_checked_modules(.Some(none)), SW_ROOT)?
+            // The same answer as for a file that is not there.
+            let .Some(.Unknown { script }) = sw_ask(mut core, .Admin, sw_read(0, 1))? else { assert false; return }
+            assert script == 1 && CheckedReadCount.seen() == 0
+            // Sent again, it has been through a trial of its own.
+            assert sw_send(mut core, WASM_CUTTER)? == source
+            let .Some(.Bytes { piece }) = sw_ask(mut core, .Admin, sw_read(0, 1))? else { assert false; return }
+            assert piece.sha256 == digest && piece.data == WASM_CUTTER
+        } }
+        let core = recover_control_core(sw_config().with_checked_modules(.Some(own)), SW_ROOT)?
+        let .Some(.Bytes { piece }) = sw_ask(mut core, .Admin, sw_read(0, 1))? else { assert false; return }
+        assert piece.sha256 == digest && piece.data == WASM_CUTTER
+    }
+}

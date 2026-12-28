@@ -181,7 +181,8 @@ two. The child compiles all of them, and the daemon gets the list of their diges
 not loaded** (`ControlConfig.checked_modules`), unless the module is uploaded, which has a child of its own. So a folder
 that cannot be listed, a name in large letters on a disk that ignores case, or an exchange after the check costs the
 script its module and opens no way round the child. Modules that do not fit into 256 MiB with the rest are not in the list
-either.
+either. A client that asks for the bytes of such a module is told that there is none. One reader does not ask the list:
+`collect_script_modules`, which deletes modules that nothing names. It compares the first eight bytes and parses nothing.
 
 **Everything else that FreeMix parses from a project folder,** found by following each opening and reading:
 
