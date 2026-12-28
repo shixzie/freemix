@@ -198,17 +198,19 @@ test "late text: closing an address while FFmpeg waits for its filters ends the 
         for way in ["close", "restart"] {
             let id = Sources.open(SourceSpec { input: .Url("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/a.ts"), video: .Some(SMALL), audio: true })?
             let until = std.sys.Clock.now() + 20_000 * NS_PER_MS
-            let caller: Option<std.os.Fd> = .None
-            while caller.is_none() && std.sys.Clock.now() < until {
+            let called = false
+            while !called && std.sys.Clock.now() < until {
                 Sources.poll(5)
-                if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) { caller = .Some(fd) }
+                if (try std.sys.Net.accept_nonblocking(listener)) is .Ok(fd) {
+                    defer { std.sys.Net.close_quiet(move fd) }
+                    called = true
+                    for _ in 0..20 { Sources.poll(5) }
+                    assert open_descriptors()? > before
+                    if way == "restart" { Sources.restart(id)? }
+                    Sources.close(id)?
+                }
             }
-            assert caller.is_some()
-            for _ in 0..20 { Sources.poll(5) }
-            assert open_descriptors()? > before
-            if way == "restart" { Sources.restart(id)? }
-            Sources.close(id)?
-            if caller.take() is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+            assert called
             for _ in 0..100 {
                 Sources.poll(0)
                 if open_descriptors()? == before { break }
