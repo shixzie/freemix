@@ -6,6 +6,10 @@ namespace freemix_cli_main
 
 /// How long to watch for what the daemon says after a stop.
 priv const PTZ_REST_MS: u64 = 1_000
+/// Of a USB camera that does not tell its own place the daemon waits for a
+/// motor of 5 degrees a second: 72 s for a whole turn, 12 s for a lens. Look
+/// for that long and a margin, and no longer, whatever the camera claims.
+priv const PTZ_SLOW_MS: u64 = 75_000
 priv const PTZ_LOOK_MS: i64 = 100
 
 @derive(Eq, Show, std.Json)
@@ -79,14 +83,26 @@ priv fn ptz_send(fd: std.os.Fd, mut w: RemoteWire, cmd: freemix.protocol.PtzComm
     fail remote_fault(w, "the daemon did not answer in time")
 }
 
+/// The daemon gives a USB camera no position as long as a slow motor may
+/// still be on its way. Nobody else has taken it over meanwhile.
+priv fn ptz_may_travel(c: freemix.protocol.PtzDeskCamera) -> bool {
+    c.state == .Ready && !c.held && c.recalling.is_none() && c.position.is_none() && !c.idle()
+}
+
 /// Whether the camera has confirmed that it rests. None: something may
 /// still move it, or a slow motor may still be on its way. Only looks.
 priv fn ptz_rests(fd: std.os.Fd, mut w: RemoteWire, input: u64) -> Option<bool>
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    let end = remote_now() + PTZ_REST_MS
-    while remote_now() < end {
-        let status = ptz_ask(fd, mut w, end) catch { _ => return .None }
-        for c in status.cameras { if c.input.value == input && c.idle() { return .Some(c.resting) } }
+    let start = remote_now()
+    while remote_now() < start + PTZ_SLOW_MS {
+        let status = ptz_ask(fd, mut w, remote_now() + PTZ_REST_MS) catch { _ => return .None }
+        let slow = false
+        for c in status.cameras {
+            if c.input.value != input { continue }
+            if c.idle() { return .Some(c.resting) }
+            slow = ptz_may_travel(c)
+        }
+        if !slow && remote_now() >= start + PTZ_REST_MS { return .None }
         std.tasks.sleep(std.time.millis(PTZ_LOOK_MS)) catch { _ => return .None }
     }
     .None
@@ -141,7 +157,7 @@ priv fn ptz_remote_help() -> str {
     let out: str = "\nPTZ cameras of a running daemon, after freemix-cli remote <127.0.0.1:PORT>:\n"
     out.push(freemix.routing.ptz_board_help())
     out.push("  Status needs viewer access, everything else operator. stop goes out at once, whatever the camera's state,\n")
-    out.push("  and succeeds when the camera confirms that it rests or, of a USB camera that does not tell its own place,\n  when a slow motor has had the time to end its last step. Repeating it is always safe.\n")
+    out.push("  and succeeds when the camera confirms that it rests. A USB camera that does not tell its own place cannot:\n  there it succeeds once a slow motor has had the time for everything that was sent. That takes about as long\n  as the move took, 75 s at most. The stop itself is not delayed. Repeating it is always safe.\n")
     out.push("  Other commands apply only if the camera has not stopped or changed since the status read just before.\n")
     out.push("  They are never sent again: after exit code 3 read ptz status first. Accepted does not mean finished.\n")
     out.push("  While a recalled preset runs, only stop and status work.\n")
