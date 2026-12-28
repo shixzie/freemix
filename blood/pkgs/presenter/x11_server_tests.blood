@@ -126,8 +126,9 @@ priv fn xs_story(seat: X11Seat, number: u64, options: str, mut server: u64) -> s
     "the desktop is not as it was"
 }
 
-priv fn xs_run(options: str) -> str needs { freemix.devices.PipewireSys, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.test.Asserts } {
-    provide { std.sys.Clock.Live, std.tasks.PoolTasks, FakeDesk.Memory } {
+priv fn xs_run(options: str) -> str
+    needs { freemix.devices.PipewireSys, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.test.Asserts } {
+    provide { FakeDesk.Memory } {
         let number = 1_000 + std.sys.Clock.now() / 1_000 % 50_000
         let server = xs_start(number, options)
         assert server > 1
@@ -150,7 +151,7 @@ priv fn xs_run(options: str) -> str needs { freemix.devices.PipewireSys, std.sys
 
 test "x11 server: two outputs fill two monitors pixel by pixel, follow cuts, and survive the loss of a monitor and of the server" {
     if !std.os.linux() { return }
-    provide { freemix.devices.PipewireSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+    provide { freemix.devices.PipewireSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
         if !xs_tools() { return }
         std.test.assert_eq("the step that failed", xs_run(""), "")
     }
@@ -158,7 +159,7 @@ test "x11 server: two outputs fill two monitors pixel by pixel, follow cuts, and
 
 test "x11 server: without shared memory the same pictures arrive in the requests" {
     if !std.os.linux() { return }
-    provide { freemix.devices.PipewireSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+    provide { freemix.devices.PipewireSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
         if !xs_tools() { return }
         std.test.assert_eq("the step that failed", xs_run("-extension MIT-SHM"), "")
     }

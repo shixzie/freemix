@@ -555,11 +555,13 @@ priv fn xt_tell(story: XtStory, mut s: XwServer) -> str
     }
 }
 
-priv fn xt_run(story: XtStory, monitors: Vec<XwMonitor>) -> str needs { freemix.devices.PipewireSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError } {
+priv fn xt_run(story: XtStory, monitors: Vec<XwMonitor>) -> str
+    needs { freemix.devices.PipewireSys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks, std.test.Asserts }
+    fails { std.sys.IoError } {
     let tmp = std.test.TempDir.with_prefix("fmx11")?
     defer std.test.TempDir.close_quiet(move tmp)
     let path = "${std.test.TempDir.path(tmp)}/x"
-    provide { std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks, FakeDesk.Memory } {
+    provide { FakeDesk.Memory } {
         provide { X11Desk.Live(true), Stage.Fake } { provide { Stage.X11(true) } { provide { DirectPresenter } {
             let s = XwServer { listener: std.os.into_raw(std.sys.Unix.listen(path, 4)?), monitors: monitors.clone() }
             let seat = X11Seat { path: path.clone(), display: 0, screen: 0, authority: "${path}.none" }
@@ -583,7 +585,7 @@ priv fn xt_said() -> str needs { std.sys.Stdio.CaptureControl } { std.sys.Stdio.
 
 test "x11 output: pictures, cuts, black, an unplugged monitor and closed windows leave the other output alone" {
     if !std.os.linux() { return }
-    provide { freemix.devices.PipewireSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { freemix.devices.PipewireSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         std.test.assert_eq("the step that failed", xt_run(.Follow, xt_pair())?, "")
         let log = xt_said()
         assert log.contains("another program closed the window of display output 1; it opens again") && !log.contains("output 2")
@@ -593,7 +595,7 @@ test "x11 output: pictures, cuts, black, an unplugged monitor and closed windows
 
 test "x11 output: a server that stops reading never holds the show, is reported, and is found again" {
     if !std.os.linux() { return }
-    provide { freemix.devices.PipewireSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { freemix.devices.PipewireSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         std.test.assert_eq("the step that failed", xt_run(.Stall, [XwMonitor { name: "WALL", x: 0, y: 0, width: 1600, height: 600 }])?, "")
         assert xt_said().contains("lost: the X11 server does not answer")
     }
@@ -601,7 +603,7 @@ test "x11 output: a server that stops reading never holds the show, is reported,
 
 test "x11 output: a server that refuses this user is named as the reason" {
     if !std.os.linux() { return }
-    provide { freemix.devices.PipewireSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture } {
+    provide { freemix.devices.PipewireSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         std.test.assert_eq("the step that failed", xt_run(.Refuse, [])?, "")
         // The daemon says it at the start.
         assert xt_said().is_empty()
