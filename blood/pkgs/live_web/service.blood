@@ -46,6 +46,7 @@ priv struct Web {
     kbps: u64
     sampled: u64
     sampled_bytes: u64
+    load: LiveWebLoad
     url: str
     url_at: Option<u64>
 }
@@ -53,7 +54,7 @@ priv struct Web {
 priv fn empty_web() -> Web {
     Web {
         hls: .None, lan: .None, routes: [], viewers: viewers_new(), conns: [], turn: 0,
-        hls_bytes: 0, lan_bytes: 0, kbps: 0, sampled: 0, sampled_bytes: 0, url: "", url_at: .None,
+        hls_bytes: 0, lan_bytes: 0, kbps: 0, sampled: 0, sampled_bytes: 0, load: LiveWebLoad {}, url: "", url_at: .None,
     }
 }
 
@@ -71,7 +72,10 @@ pub layer LiveWeb.Live(config: LiveWebConfig): LiveWeb needs {
     fn set_access(access: Option<LiveLanAccess>) fails { LiveWebError } {
         state.with { mut w =>
             let valid = match access { .Some(a) => valid_access(a), .None => true }
-            if viewers_set_access(mut w.viewers, if valid { access.clone() } else { .None }) { drop_lan(mut w) }
+            if viewers_set_access(mut w.viewers, if valid { access.clone() } else { .None }) {
+                drop_lan(mut w)
+                w.load = LiveWebLoad {}
+            }
             if !valid { fail LiveWebError.InvalidAccess }
         }
     }
@@ -166,6 +170,7 @@ priv fn sweep(mut w: Web) needs { std.sys.Net, std.sys.Fs } {
             i += 1
             continue
         }
+        viewers_credit(mut w.viewers, mut w.conns[i])
         if w.conns.try_remove(i) is .Some(c) {
             close_file(mut c)
             close_raw(c.raw)
@@ -248,7 +253,10 @@ priv fn poll_web(mut w: Web, config: LiveWebConfig, now: u64) -> u64 needs {
         if w.conns[i].phase == .Sending {
             let sent = send(mut w.conns[i], budget, now)
             budget -= sent
-            if w.conns[i].lan { w.lan_bytes += sent } else { w.hls_bytes += sent }
+            if w.conns[i].lan {
+                w.lan_bytes += sent
+                w.conns[i].counted += sent
+            } else { w.hls_bytes += sent }
         } else if w.conns[i].phase == .Lingering {
             linger(mut w.conns[i], now)
         }
@@ -256,7 +264,14 @@ priv fn poll_web(mut w: Web, config: LiveWebConfig, now: u64) -> u64 needs {
     sweep(mut w)
     let elapsed = now.saturating_sub(w.sampled)
     if elapsed >= 1000 {
-        w.kbps = (w.lan_bytes - w.sampled_bytes) * 8 / elapsed
+        let bytes = w.lan_bytes - w.sampled_bytes
+        w.kbps = bytes * 8 / elapsed
+        // The first time, `elapsed` counts from the start of the clock.
+        if w.sampled > 0 || bytes > 0 {
+            for i in 0..w.conns.len() { viewers_credit(mut w.viewers, mut w.conns[i]) }
+            viewers_sample(mut w.viewers, bytes, elapsed)
+            w.load = viewers_load(w.viewers, now)
+        }
         w.sampled = now
         w.sampled_bytes = w.lan_bytes
     }
@@ -285,6 +300,8 @@ priv fn read_conn(mut w: Web, i: u64, config: LiveWebConfig, now: u64) needs {
         .Refused { status } => reply(mut w.conns[i], status, "", "", now),
         .Ready { request } => {
             if w.conns[i].lan {
+                // The next request of a kept connection may be another viewer's.
+                viewers_credit(mut w.viewers, mut w.conns[i])
                 route_lan(mut w.conns[i], mut w.viewers, config.languages.view_of(), request, now)
             } else if config.hls is .Some(l) {
                 route_hls(mut w.conns[i], w.routes, l.token, request, now)
@@ -367,7 +384,11 @@ priv fn route_lan(mut c: Conn, mut v: Viewers, languages: [ViewerLanguage], r: R
             return
         }
         match viewers_admit(mut v, r.session, now) {
-            .Ok(root) => serve(mut c, root, .None, leaf, kind, r, now),
+            .Ok(root) => {
+                serve(mut c, root, .None, leaf, kind, r, now)
+                // Not for a name that is no file: anybody can ask for any number.
+                c.viewer = viewers_asked(mut v, r.session, leaf, c.file >= 0)
+            }
             .Err(why) => refuse(mut c, why, now),
         }
     } else {
@@ -411,6 +432,6 @@ priv fn web_status(mut w: Web, now: u64) -> LiveWebStatus needs { std.sys.Net } 
     LiveWebStatus {
         phase, url: if on { w.url.clone() } else { "" }, viewers: viewers_count(w.viewers, now),
         egress_kbps: if on { w.kbps } else { 0 }, live_lan_bytes: w.lan_bytes, hls_bytes: w.hls_bytes,
-        connections: w.conns.len(),
+        connections: w.conns.len(), load: if on { w.load.clone() } else { LiveWebLoad {} },
     }
 }

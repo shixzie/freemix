@@ -104,18 +104,78 @@ priv fn time_text(seconds: u64) -> str {
     "${seconds / 3600}:${two(seconds / 60 % 60)}:${two(seconds % 60)}"
 }
 
-pub fn lan_state_text(view: freemix.studio_admin.OutputView) -> str {
-    let limit = view.live_lan.max_viewers
-    let .Some(status) = view.live_lan_status else {
-        return if view.live_lan.enabled { "On, waiting for the daemon's status" } else { "Off" }
-    }
+priv fn lan_waiting(view: freemix.studio_admin.OutputView, lang: freemix.ui.GuideLanguage) -> str {
+    if view.live_lan.enabled {
+        freemix.ui.guide_text("On, waiting for the daemon's status", "Encendida, esperando el estado del servidor").pick(lang)
+    } else { freemix.ui.guide_text("Off", "Apagada").pick(lang) }
+}
+
+pub fn lan_state_text(view: freemix.studio_admin.OutputView, lang: freemix.ui.GuideLanguage = .En) -> str {
+    let .Some(status) = view.live_lan_status else { return lan_waiting(view, lang) }
     match status.state {
-        .Off => if view.live_lan.enabled { "On, waiting for the daemon's status" } else { "Off" },
-        .Unavailable => "Unavailable: the daemon was started without --live-lan-listen",
-        .Starting => "Starting",
-        .Live => "LIVE, ${status.viewers} of ${limit} viewers, ${status.egress_kbps} kbps",
-        .Failed => "FAILED",
+        .Off => lan_waiting(view, lang),
+        .Unavailable => freemix.ui.guide_text("Unavailable: the daemon was started without --live-lan-listen",
+            "No disponible: el servidor se inició sin --live-lan-listen").pick(lang),
+        .Starting => freemix.ui.guide_text("Starting", "Iniciando").pick(lang),
+        .Live => lan_live_text(view, status, lang),
+        .Failed => freemix.ui.guide_text("FAILED", "ERROR").pick(lang),
     }
+}
+
+priv fn mbit_text(kbps: u32) -> str { "${kbps / 1000}.${kbps % 1000 / 100}" }
+
+/// Who watches, who found no place, and what is really sent.
+priv fn lan_live_text(view: freemix.studio_admin.OutputView, status: freemix.protocol.LiveLanStatus, lang: freemix.ui.GuideLanguage) -> str {
+    let taken = "${status.viewers}"
+    let places = "${view.live_lan.max_viewers}"
+    let out = freemix.ui.guide_text("LIVE, ${taken} of ${places} viewers", "EN VIVO, ${taken} de ${places} espectadores").pick(lang)
+    let .Some(load) = status.load else {
+        out.push(", ${status.egress_kbps} kbps")
+        return out
+    }
+    if status.viewers >= view.live_lan.max_viewers { out.push(freemix.ui.guide_text(", full", ", completo").pick(lang)) }
+    if load.turned_away > 0 {
+        out.push(freemix.ui.guide_count(load.turned_away.to_u64(), ", {n} was turned away", ", {n} were turned away",
+            ", {n} sin puesto", ", {n} sin puesto").pick(lang))
+    }
+    let rate = mbit_text(load.sent_kbps)
+    out.push(freemix.ui.guide_text(", ${rate} Mbit/s (measured)", ", ${rate} Mbit/s (medido)").pick(lang))
+    out
+}
+
+/// What a full house would cost. Empty unless it is live
+/// and the connection stands.
+pub fn lan_load_text(view: freemix.studio_admin.OutputView, lang: freemix.ui.GuideLanguage = .En) -> str {
+    if !view.online { return "" }
+    let .Some(status) = view.live_lan_status else { return "" }
+    let .Some(load) = status.load else { return "" }
+    let places = "${view.live_lan.max_viewers}"
+    let full = mbit_text(load.planned_full_kbps)
+    let seat = mbit_text(load.planned_seat_kbps)
+    freemix.ui.guide_text("All ${places} places taken: ${full} Mbit/s, ${seat} each (calculated)",
+        "${places} puestos ocupados: ${full} Mbit/s, ${seat} cada uno (calculado)").pick(lang)
+}
+
+/// Whether somebody gets too little already. It has a line of its own, so that nothing cuts it off.
+pub fn lan_missed_text(view: freemix.studio_admin.OutputView, lang: freemix.ui.GuideLanguage = .En) -> str {
+    if !view.online { return "" }
+    let .Some(status) = view.live_lan_status else { return "" }
+    let .Some(load) = status.load else { return "" }
+    let missed = load.viewers.filter({ row => row.skipped > 0 }).len()
+    if missed == 0 { return "" }
+    freemix.ui.guide_count(missed, "{n} viewer missed pictures", "{n} viewers missed pictures",
+        "{n} espectador con cortes", "{n} espectadores con cortes").pick(lang)
+}
+
+/// After this long without a request or a byte, a viewer's line says so. The page asks twice a second.
+priv const LAN_QUIET_MS: u32 = 3_000
+
+/// One viewer by number: nothing here can say who it is.
+priv fn lan_viewer_text(row: freemix.protocol.LiveLanViewer) -> str {
+    let out = "viewer ${row.number}: ${mbit_text(row.sent_kbps)} Mbit/s"
+    if row.skipped > 0 { out.push(", ${row.skipped} s skipped") }
+    if row.quiet_ms >= LAN_QUIET_MS { out.push(", nothing for ${row.quiet_ms / 1000} s") }
+    out
 }
 
 pub fn lan_source_text(view: freemix.studio_admin.OutputView, source: freemix.protocol.LiveLanSource) -> str {
@@ -223,7 +283,15 @@ pub fn stream_text(row: freemix.studio_admin.StreamRow) -> str {
 pub fn outputs_text(view: freemix.studio_admin.OutputView) -> str {
     let out = "Outputs of \"${view.show}\", revision ${view.revision}, role ${view.role}\n"
     out.push("LiveLAN: ${lan_state_text(view)}\n")
-    if view.live_lan_status is .Some(status) && status.url.len() > 0 { out.push("  address ${status.url} (unencrypted)\n") }
+    if view.live_lan_status is .Some(status) {
+        if status.url.len() > 0 { out.push("  address ${status.url} (unencrypted)\n") }
+        if view.online && status.load is .Some(load) {
+            out.push("  ${lan_load_text(view)}\n")
+            let missed = lan_missed_text(view)
+            if !missed.is_empty() { out.push("  ${missed}\n") }
+            for row in load.viewers { out.push("  ${lan_viewer_text(row)}\n") }
+        }
+    }
     let pin = if view.live_lan.has_pin { "set" } else if view.live_lan.enabled { "none: anyone on this network can watch" } else { "none" }
     out.push("  source ${lan_source_text(view, view.live_lan.source)}, at most ${view.live_lan.max_viewers} viewers, PIN ${pin}\n")
     if view.recorders.is_empty() { out.push("Recorders: none configured\n") }

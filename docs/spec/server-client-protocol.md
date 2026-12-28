@@ -1917,7 +1917,13 @@ PIN.
   cookie. The encoder writes one-second H.264/AAC HLS segments into a
   private temporary directory, so the delay is a few seconds. A change of
   source or PIN, or disabling, ends every session. A viewer is a session
-  that fetched media within ten seconds. Every request must carry one
+  that asked for media, or whose connection took bytes of it, within ten
+  seconds. In a full house two kinds of viewer give their place to the next
+  who asks: first one that has finished no whole segment for 30 seconds since
+  it took the place, then the quietest of an address that has at least two
+  places more than the newcomer's. With a place free nobody has to go. Who
+  has lost its place gets `503` like any other while the house is full, and
+  keeps its cookie. Every request must carry one
   `Host` naming an IP address, `localhost`, a single-label name, or a name
   under `.local`, `.lan`, `.home.arpa`, `.internal`, or `.localhost`
   (optionally with a port); any other is refused `421 Misdirected Request`
@@ -5570,6 +5576,15 @@ implementation). Each part adds its sentence here when it lands.
 - A virtual input may include `WireInputSource.Virtual.camera` with
   `WireCameraPlace.At` on creation to save its position in one edit with an
   expected revision, without moving the camera or writing a hardware preset.
+- `LiveLanStatus.load` is present only while LiveLAN is live. `sent_kbps` is
+  measured over the last `window_ms`: media bytes given to all viewers'
+  connections, without HTTP and TCP headers. `planned_seat_kbps` and
+  `planned_full_kbps` are calculated from the rates of LiveLAN's encoder, for
+  one viewer and for `max_viewers`. `turned_away` counts the addresses that
+  found every place taken since LiveLAN was switched on, each once and at most
+  256. `viewers` has at most 32 rows of `number` (nonzero, never used twice
+  while the daemon runs), `sent_kbps`, `skipped` (segments the viewer jumped
+  over) and `quiet_ms`. No address, cookie or PIN is in any of them.
 - `BrowserOrder.Controls { device, enabled }` names a live page by run, input,
   source generation and nonzero page number. An operator or administrator
   outside the web interface may disable or restore `Keyboard` or `Mouse` only
