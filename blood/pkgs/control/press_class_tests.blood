@@ -1,0 +1,83 @@
+namespace freemix.control
+
+priv fn prc_steps(actions: Vec<freemix.model.CueAction>) -> freemix.model.ShortcutAction { .Actions { actions: actions.clone() } }
+
+test "press class: every kind of shortcut and of step has its class" {
+    let one = cw_fix(1)
+    let .Some(channel) = freemix.model.OverlayChannel.check(1) else { assert false; return }
+    let steps: Vec<(freemix.model.CueAction, PressClass)> = [
+        (.Take { input: one }, .Takes),
+        (.Cut, .Takes),
+        (.Fade { input: one, duration_frames: 5 }, .Takes),
+        (.TitleOn { input: one }, .Named),
+        (.TitleOff { input: one }, .Named),
+        (.TitleText { input: one, field: 1, text: "x" }, .Named),
+        (.TitleNumber { input: one, field: 1, update: .Set { value: 3 } }, .Named),
+        (.TitleNumber { input: one, field: 1, update: .Delta { delta: 1 } }, .Follows),
+        (.Media { input: one, operation: .Play }, .Named),
+        (.Media { input: one, operation: .Pause }, .Named),
+        (.Media { input: one, operation: .Stop }, .Named),
+        (.Media { input: one, operation: .Restart }, .Follows),
+        (.Media { input: one, operation: .Next }, .Follows),
+        (.Media { input: one, operation: .Previous }, .Follows),
+        (.Media { input: one, operation: .Seek { frame: 9 } }, .Follows),
+        (.Page { input: one, page: 2 }, .Named),
+        (.Stream { target: 1, on: true }, .Named),
+        (.Stream { target: 1, on: false }, .Named),
+        (.Overlay { channel, input: one }, .Named),
+        (.OverlayOff { channel }, .Follows),
+        (.AudioMute { input: one, muted: true }, .Named),
+        (.AudioGain { input: one, gain_millidb: -6_000 }, .Named),
+        (.Visual { control: freemix.types.VisualParameter { scene: 1, layer: 1, key: "a", index: 0, millionths: 0 } }, .Named),
+        (.Wait { frames: 1 }, .Follows),
+        (.Delay { millis: 1 }, .Follows),
+        (.Script { script: 1 }, .Follows),
+        (.Cue { list: 1, cue: 1 }, .Follows),
+        (.Preview { input: one }, .Named),
+        (.FadeToBlack { active: true, duration_frames: 5 }, .Named),
+        (.FadeToBlack { active: false, duration_frames: 5 }, .Follows),
+    ]
+    for (step, class) in steps { std.r#test.assert_eq("${step}", press_class(prc_steps([step.clone()])), class) }
+    // Whom a step is for.
+    for (target, class) in [(freemix.model.InputTarget.Selected, PressClass.Named), (.Preview, .Takes), (.Program, .Follows)] {
+        assert press_class(prc_steps([.AudioMute { input: target, muted: true }])) == class
+    }
+    let lists: Vec<(freemix.model.ShortcutCueOperation, PressClass)> = [
+        (.Go { cue: .None }, .Moves { list: 2 }), (.Go { cue: .Some(1) }, .Moves { list: 2 }), (.Back, .Moves { list: 2 }),
+        (.Skip, .Moves { list: 2 }), (.Reset, .Moves { list: 2 }), (.Stop, .Stops { list: 2 }),
+    ]
+    for (operation, class) in lists { assert press_class(.Cue { list: 2, operation }) == class }
+    assert press_class(.Script { script: 1 }) == .Follows
+    // The step that depends on most decides.
+    let mute: freemix.model.CueAction = .AudioMute { input: one, muted: true }
+    assert press_class(prc_steps([mute.clone(), .Cut, mute.clone()])) == .Takes
+    assert press_class(prc_steps([.OverlayOff { channel }, .Cut])) == .Follows && press_class(prc_steps([.Cut, .OverlayOff { channel }])) == .Follows
+}
+
+priv fn prc_stop(core: ControlCore, list: u64) -> EarlyPress {
+    let stop = pc_cmd("stop", "stop", .Cue { operation: .Stop { list } })
+    stop.expected_revision = .Some(core.revision())
+    core.early_press(stop)
+}
+
+test "early cue steps: a Stop is for the run that its sender saw, and not for one that another list has just begun" {
+    provide { CueClockTestHost } {
+        let core = cc_core([
+            [cw_cue(1, [.Wait { frames: 3 }, .Cue { list: 2, cue: 1 }, .Wait { frames: 9 }, .Cut])],
+            [cw_cue(1, [.Wait { frames: 8 }, .AudioMute { input: cw_fix(2), muted: true }])],
+            [cw_cue(1, [.Wait { frames: 20 }, .Cut])],
+        ])?
+        let _ = tick_control(mut core, 1, 33)
+        for list in [2u64, 3, 1] { assert cc_cue(mut core, list, .Go { cue: .None })? }
+        assert prc_stop(core, 1) == .Same
+        for frame in 2..=3u64 { let _ = es_frame(mut core, frame) }
+        assert core.early.is_some() && core.revision() == 3
+        // The list of the step, and one that has nothing to do with it.
+        assert prc_stop(core, 1) == .After { revision: 4 } && prc_stop(core, 3) == .After { revision: 4 }
+        assert prc_stop(core, 2) == .Refused { preview: false }
+        let unnamed = pc_cmd("stop", "stop", .Cue { operation: .Stop { list: 2 } })
+        assert core.early_press(unnamed) == .Same
+        let _ = tick_control(mut core, 4, 132)
+        assert core.revision() == 4 && prc_stop(core, 2) == .Same
+    }
+}

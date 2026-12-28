@@ -465,6 +465,8 @@ priv fn station_metric_name(metric: str) -> GuideText {
         "timecode.jumps" => guide_text("Timecode jumps", "Saltos del código de tiempo"),
         "surface.dropped_presses" => guide_text("Presses on control surfaces not carried out", "Pulsaciones en superficies de control sin efecto"),
         "surface.dropped_pulls" => guide_text("T-bar pulls on control surfaces not carried out", "Tirones de palanca en superficies de control sin efecto"),
+        "show.refused_presses" => guide_text("Presses refused because the show had just changed", "Pulsaciones rechazadas porque el programa acababa de cambiar"),
+        "show.press_notice" => guide_text("Not carried out:", "No se hizo:"),
         "input.pictures_waiting" => guide_text("Frames waiting, input", "Fotogramas en espera, entrada"),
         "input.picture_bytes" => guide_text("Memory for frames, input", "Memoria para fotogramas, entrada"),
         "input.pictures_dropped" => guide_text("Frames dropped, input", "Fotogramas descartados, entrada"),

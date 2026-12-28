@@ -32,6 +32,8 @@ priv struct PeerCall {
     /// The initial gesture, including its original beat if it arms a launch.
     beat: Option<freemix.control.BeatArrival> = .None
     behind: Option<PeerLead> = .None
+    /// For a press that had to wait for a cue step.
+    early: freemix.control.EarlyPress = .Same
 }
 
 /// The command right before this one in the queue, without which it is not carried out.
@@ -148,10 +150,10 @@ priv fn submit_scoped_peer(state: std.sync.Mutex<freemix.control.ControlCore>, m
             if !(done is .Err(.Pending)) { return done? }
         }
         call.caller = d.aimed(state, caller, cmd)
-        let after = state.with { core => core.revision_after_early(cmd) }
-        if after.is_some() {
-            call.command.expected_revision = after
-            call.scoped.expected_revision = after
+        call.early = state.with { core => core.early_press(cmd) }
+        if call.early is .After { revision } {
+            call.command.expected_revision = .Some(revision)
+            call.scoped.expected_revision = .Some(revision)
         }
         d.waiting.push(move call)
         d.taken += 1
@@ -317,6 +319,7 @@ priv fn turn_peers(state: std.sync.Mutex<freemix.control.ControlCore>, media: st
                 return
             }
             d.end_first(done)
+            note_refused_press(state, media, call, done)
             let result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> = match done {
                 .Ok(answer) => .Ok(renamed_result(answer, call.scoped.id)),
                 .Err(error) => .Err(error.clone()),

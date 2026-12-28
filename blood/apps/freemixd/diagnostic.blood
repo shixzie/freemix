@@ -344,6 +344,7 @@ priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
     let out = ShowFacts { costs: live.costs.clone() }
     if timecode_trouble(live.timecode) is .Some(t) { out.timecode = .Some((t.free_ms / 1_000, t.jumps)) }
     out.surface = live.surface.map { move c => (c.presses, c.pulls) }
+    out.refused = live.refused.rows()
     for (name, s) in sound_outputs(status) { out.sounds.push((name.clone(), s.underruns, s.device_gaps)) }
     if status.relay is .Some(r) { out.shortages = node_shortage_rows(r.returns) }
     for d in status.destinations {

@@ -54,7 +54,7 @@ test "early cue steps: on a disk that stalls, what was sent before the step's pi
     }
 }
 
-/// The list runs `step` on picture 4 and takes input 4 on picture 7. Shortcut 1 mutes input 2, shortcut 2 stops the list.
+/// The list runs `step` on picture 4 and takes input 4 on picture 7. Shortcut 1 mutes input 2, 2 stops the list, 3 cuts and 4 is a GO.
 priv fn est_project(step: freemix.model.CueAction) -> freemix.model.Project fails { BootError } {
     let project = default_demo_project()?
     project.cue_lists = [freemix.model.CueList { id: 1, name: "A", cues: [freemix.model.Cue { id: 1, name: "Cue 1", auto_follow: false,
@@ -62,6 +62,8 @@ priv fn est_project(step: freemix.model.CueAction) -> freemix.model.Project fail
     project.shortcuts = [
         freemix.model.Shortcut { id: 1, name: "Mute", osc: .Some("mute"), action: .Actions { actions: [.AudioMute { input: est_input(2), muted: true }] } },
         freemix.model.Shortcut { id: 2, name: "Stop", osc: .Some("stop"), action: .Cue { list: 1, operation: .Stop } },
+        freemix.model.Shortcut { id: 3, name: "Cut", osc: .Some("cut"), action: .Actions { actions: [.Cut] } },
+        freemix.model.Shortcut { id: 4, name: "Go", osc: .Some("go"), action: .Cue { list: 1, operation: .Go { cue: .Some(1) } } },
     ]
     move project
 }
@@ -80,7 +82,7 @@ priv fn est_settle(mut disk: freemix.persistence.JournalWriter) needs { freemix.
 
 /// The sender presses a shortcut, naming the revision that it sees.
 priv fn est_press(sender: str, shortcut: u64, mut heard: OscState) needs { freemix.ingress.Authority, LightingQueue, ControlSurface } {
-    let name = if shortcut == 1 { "mute" } else { "stop" }
+    let name = match shortcut { 1 => "mute", 2 => "stop", 3 => "cut", _ => "go" }
     match sender {
         "osc" => { assert osc_fire(mut heard, OscTrigger { name, request: "r1", revision: 1, selected: .None, sequence: .None }, 101) is .None }
         "lighting" => {
@@ -96,11 +98,12 @@ priv fn est_press(sender: str, shortcut: u64, mut heard: OscState) needs { freem
     }
 }
 
-test "early cue steps: a press that names its revision is carried out after the step, a Stop always and another shortcut unless Preview changed" {
+test "early cue steps: a press that means the same after the step is carried out, and one that depends on Preview or on the list is not" {
     let quiet = freemix.model.CueAction.AudioMute { input: est_input(1), muted: true }
     let take = freemix.model.CueAction.Take { input: est_input(3) }
     for sender in ["osc", "lighting", "studio"] {
-        for (moves, shortcut, done) in [(false, 1u64, true), (false, 2u64, true), (true, 1u64, false), (true, 2u64, true)] {
+        for (moves, shortcut, done) in [(false, 1u64, true), (false, 2, true), (false, 3, true), (false, 4, false), (true, 1, true), (true, 2, true),
+            (true, 3, false), (true, 4, false)] {
             provide { std.sys.MemFs, std.sys.Clock.Live, LaneByHand } {
                 let project = est_project(if moves { take.clone() } else { quiet.clone() })?
                 let config = control_config_for(daemon_options("press.freemix")?, project).with_checkpoint_cadence(0, 0)
@@ -180,49 +183,121 @@ test "early cue steps: a cut pressed before a step that takes is refused and say
     }
 }
 
-test "early cue steps: a MIDI key gets its turn between steps on every picture" {
-    let surfaces = su_config()?
-    provide { SuWire, SuCables, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, LaneByHand } {
-        let project = default_demo_project()?
-        let actions: Vec<freemix.model.CueAction> = []
-        for n in 0..8u64 {
-            actions.push(.Wait { frames: 1 })
-            actions.push(.AudioMute { input: est_input(1), muted: n % 2 == 0 })
-        }
-        project.cue_lists = [freemix.model.CueList { id: 1, name: "A", cues: [freemix.model.Cue { id: 1, name: "Cue 1", actions, auto_follow: false }] }]
-        let config = control_config_for(daemon_options("keys.freemix")?, project).with_checkpoint_cadence(0, 0)
-        provide { OscNet, freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
-            let core = freemix.control.ControlCore.from_project(config, project)?
-            let _ = freemix.control.save_control_project(mut core)?
-            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()), ControlSurface.Live(surfaces) } {
-                let _ = ControlSurface.open()?
-                let _ = DaemonMaintenance.tick(1, 33)
-                ControlSurface.poll_once(33)
-                // Long after the lamp was set, so that the key is not taken for its echo.
-                let _ = DaemonMaintenance.tick(20, 660)
-                ControlSurface.poll_once(660)
-                assert (try freemix.ingress.Authority.submit(pdt_admin(), est_go())) is .Ok(.Accepted { revision: 1, .. })
-                let disk = freemix.persistence.JournalWriter.new()
-                freemix.persistence.JournalLane.begin()
-                // The steps belong to the pictures 22 to 29. The key comes on picture 21, when the first is on its way.
-                for frame in 21..=24u64 {
-                    let _ = DaemonMaintenance.tick(frame, frame * 33)
-                    DaemonMaintenance.journal_idle(JOURNAL_IDLE_MS)
-                    if frame == 21 { SuMidi.play(b"\x90\x3C\x7F\x90\x3C\x00") }
-                    ControlSurface.poll_once(frame * 33)
-                    for _ in 0..2 {
-                        let _ = disk.turn()
+test "early cue steps: a MIDI key gets its turn between steps on every picture, also after one that takes" {
+    for takes in [false, true] {
+        let surfaces = su_config()?
+        provide { SuWire, SuCables, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, LaneByHand } {
+            let project = default_demo_project()?
+            let actions: Vec<freemix.model.CueAction> = []
+            for n in 0..8u64 {
+                actions.push(.Wait { frames: 1 })
+                actions.push(if takes && n == 0 { .Take { input: est_input(3) } } else { .AudioMute { input: est_input(1), muted: n % 2 == 0 } })
+            }
+            project.cue_lists = [freemix.model.CueList { id: 1, name: "A", cues: [freemix.model.Cue { id: 1, name: "Cue 1", actions, auto_follow: false }] }]
+            let config = control_config_for(daemon_options("keys.freemix")?, project).with_checkpoint_cadence(0, 0)
+            provide { OscNet, freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+                let core = freemix.control.ControlCore.from_project(config, project)?
+                let _ = freemix.control.save_control_project(mut core)?
+                provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()), ControlSurface.Live(surfaces) } {
+                    let _ = ControlSurface.open()?
+                    let _ = DaemonMaintenance.tick(1, 33)
+                    ControlSurface.poll_once(33)
+                    // Long after the lamp was set, so that the key is not taken for its echo.
+                    let _ = DaemonMaintenance.tick(20, 660)
+                    ControlSurface.poll_once(660)
+                    assert (try freemix.ingress.Authority.submit(pdt_admin(), est_go())) is .Ok(.Accepted { revision: 1, .. })
+                    let disk = freemix.persistence.JournalWriter.new()
+                    freemix.persistence.JournalLane.begin()
+                    // The steps belong to the pictures 22 to 29. The key comes on picture 21, when the first is on its way.
+                    for frame in 21..=24u64 {
+                        let _ = DaemonMaintenance.tick(frame, frame * 33)
                         DaemonMaintenance.journal_idle(JOURNAL_IDLE_MS)
+                        if frame == 21 { SuMidi.play(b"\x90\x3C\x7F\x90\x3C\x00") }
+                        ControlSurface.poll_once(frame * 33)
+                        for _ in 0..2 {
+                            let _ = disk.turn()
+                            DaemonMaintenance.journal_idle(JOURNAL_IDLE_MS)
+                        }
+                        let _ = disk.turn()
+                        if frame == 21 { assert !pdt_muted() && DaemonMaintenance.revision() == 1 }
+                        if frame == 22 { assert pdt_muted() && DaemonMaintenance.revision() == 3 && (freemix.ingress.Authority.snapshot()?.desired_program.value == 3) == takes }
                     }
-                    let _ = disk.turn()
-                    if frame == 21 { assert !pdt_muted() && DaemonMaintenance.revision() == 1 }
-                    if frame == 22 { assert pdt_muted() && DaemonMaintenance.revision() == 3 }
+                    // No step was late for it.
+                    assert DaemonMaintenance.revision() == 5
+                    freemix.persistence.JournalLane.close()
+                    freemix.persistence.JournalLane.end()
                 }
-                // No step was late for it.
-                assert DaemonMaintenance.revision() == 5
-                freemix.persistence.JournalLane.close()
-                freemix.persistence.JournalLane.end()
             }
         }
     }
+}
+
+/// One picture: the show, then the disk as often as it has something.
+priv fn est_picture(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>, desk: std.sync.Mutex<PeerDesk>,
+    mut disk: freemix.persistence.JournalWriter, frame: u64) needs { freemix.persistence.JournalLane, std.sys.Fs, freemix.persistence.ProjectPersistence,
+    freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk } {
+    state.with { mut core => let _ = freemix.control.tick_control(mut core, frame, frame * 33) }
+    for _ in 0..12 {
+        let _ = disk.turn()
+        turn_peers(state, media, desk, 0)
+    }
+}
+
+test "refused presses: five cuts from a lighting desk before a step that takes are counted and told in one notice, a mute beside them is carried out" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, LaneByHand, freemix.auth.AuthGate.Memory, MediaDriver.Generated, DiscFeeds.Off, freemix.ptz.PtzDesk.Off, ZoneFiles.Off } {
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let project = est_project(.Take { input: est_input(3) })?
+            let core = freemix.control.ControlCore.from_project(control_config_for(daemon_options("five.freemix")?, project).with_checkpoint_cadence(0, 0), project)?
+            let _ = freemix.control.save_control_project(mut core)?
+            let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(new_media())
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let state = preview_state(core)
+            defer { let _ = std.sync.Mutex.into_inner(move state) }
+            let desk = peer_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
+            state.with { mut core => let _ = freemix.control.tick_control(mut core, 1, 33) }
+            let who = pdt_admin()
+            let go = est_go()
+            assert (try submit_scoped_peer(state, media, desk, who, go, freemix.control.peer_command(who, go), .None, false)) is .Ok(.Accepted { revision: 1, .. })
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            for frame in 2..=3u64 { est_picture(state, media, desk, mut disk, frame) }
+            state.with { mut core => core.write_early() }
+            assert ltt_writes(state)
+            let lamp = freemix.ingress.CallerContext { principal_id: SURFACE_PRINCIPAL_ID, session_id: SURFACE_PRINCIPAL_ID, role: .Operator, via: .Some(.Surface) }
+            // The mute comes last. The five before it change nothing, so that it still names the right revision.
+            for n in 0..6u64 {
+                let press = surface_deck_command("lighting:9:${n}", .Some(1), ltt_take(if n < 5 { 3 } else { 1 }))
+                assert (try submit_scoped_peer(state, media, desk, lamp, press, freemix.control.peer_command(lamp, press), .None, false)) is .Err(.Pending)
+            }
+            assert (media.with { live => live.refused.rows() }).is_empty()
+            assert disk.turn()
+            est_picture(state, media, desk, mut disk, 4)
+            assert (desk.with { d => d.waiting.is_empty() }) && ltt_revision(state) == 3
+            assert (state.with { core => core.show().current_program() }) == .Some(freemix.types.InputId { value: 3 })
+            let rows = media.with { live => show_facts(live, describe_media(live)).refused }
+            assert rows.len() == 2 && rows[0].metric == "show.refused_presses" && rows[0].value == .Some(5) && rows[0].subject.is_empty()
+            assert rows[1].metric == "show.press_notice" && rows[1].value == .Some(5)
+            assert rows[1].subject == "5 presses from a lighting desk were not carried out because Preview had just changed; look and press again"
+            freemix.persistence.JournalLane.close()
+            freemix.persistence.JournalLane.end()
+        }
+    }
+}
+
+test "refused presses: presses of one second share a notice, it goes after a minute, and the count stays" {
+    let r = RefusedPresses {}
+    assert r.rows().is_empty()
+    r.note("an OSC sender", true, 10_000)
+    assert r.rows()[1].subject == "a press from an OSC sender was not carried out because Preview had just changed; look and press again"
+    r.note("an OSC sender", false, 10_900)
+    assert r.rows()[1].subject.starts_with("2 presses from an OSC sender were not carried out because the show had just changed")
+    r.note("a lighting desk", true, 11_800)
+    assert r.rows()[1].subject.starts_with("3 presses from several senders") && r.rows()[1].value == .Some(3)
+    r.note("a lighting desk", true, 12_800)
+    assert r.rows()[1].subject.starts_with("a press from a lighting desk") && r.rows()[0].value == .Some(4)
+    r.age(72_799)
+    assert r.rows().len() == 2
+    r.age(72_800)
+    assert r.rows().len() == 1 && r.rows()[0].value == .Some(4)
 }
