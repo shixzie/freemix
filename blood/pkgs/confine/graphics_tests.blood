@@ -1,0 +1,18 @@
+namespace freemix.confine
+
+test "hostile: a helper that draws opens the render nodes and no node that sets a screen" {
+    let shown = graphics_shown(0xffff)
+    let nodes: u64 = 0
+    for (path, rights) in shown {
+        assert !path.starts_with("/dev/dri/card") && path != "/dev/kfd"
+        // A right on the folder holds for all in it, so the folder may only be listed.
+        if path == "/dev/dri" { assert rights == 0x8 }
+        if path.starts_with("/dev/dri/renderD") {
+            nodes += 1
+            assert rights == 0x8006
+        }
+    }
+    assert nodes == 64
+    // A kernel that cannot judge the control of devices is not asked to.
+    for (path, rights) in graphics_shown(0x7fff) { assert path == "/dev/dri" || rights == 0x6 }
+}

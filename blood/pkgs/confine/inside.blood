@@ -30,9 +30,8 @@ priv const NETWORK_SHOWN: [str; 9] = [
 /// The kernel starts these to start a program.
 priv const LOADERS: [str; 4] = ["/lib64/ld-linux-x86-64.so.2", "/lib/ld-linux-aarch64.so.1", "/lib/ld-musl-x86_64.so.1", "/lib/ld-musl-aarch64.so.1"]
 priv const PLAIN_DEVICES: [str; 4] = ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"]
-priv const GRAPHICS_DEVICES: [str; 7] = [
-    "/dev/dri", "/dev/nvidia0", "/dev/nvidia1", "/dev/nvidiactl", "/dev/nvidia-modeset", "/dev/nvidia-uvm", "/dev/kfd",
-]
+/// NVIDIA's own driver draws through these, and not through a render node. No machine here has one, so none was left out.
+priv const GRAPHICS_DEVICES: [str; 5] = ["/dev/nvidia0", "/dev/nvidia1", "/dev/nvidiactl", "/dev/nvidia-modeset", "/dev/nvidia-uvm"]
 
 priv fn no_way(what: str, code: i32) -> Failure { Failure { message: "cannot confine this helper: ${what} (error ${code})" } }
 
@@ -227,7 +226,9 @@ priv fn show_paths(rules: u64, want: Confinement, program: str, all: u64) needs 
     let read: u64 = 0xc
     show_some(rules, SYSTEM_SHOWN, read)?
     show_some(rules, PLAIN_DEVICES, 0x6)?
-    if want.graphics { show_some(rules, GRAPHICS_DEVICES, all & 0x800e)? }
+    if want.graphics {
+        for (path, rights) in graphics_shown(all) { let _ = show_path(rules, path, rights)? }
+    }
     if want.network { show_some(rules, NETWORK_SHOWN, read)? }
     // Reading and running, for one program and what the kernel loads it with.
     if want.profile is .Tool {
@@ -238,6 +239,16 @@ priv fn show_paths(rules: u64, want: Confinement, program: str, all: u64) needs 
     show_all(rules, want.shown, read)?
     // Everything but running programs and making or controlling devices.
     show_all(rules, want.written, all & 0x77be)?
+}
+
+/// What draws, and the rights for each.
+priv fn graphics_shown(all: u64) -> Vec<(str, u64)> {
+    // Mesa lists the folder to find the cards. That opens nothing in it: `card*` can set what a screen shows.
+    let shown: Vec<(str, u64)> = [("/dev/dri", 0x8)]
+    // Reading, writing and controlling, for the nodes that only draw. The kernel numbers them so.
+    for n in 128..192 { shown.push(("/dev/dri/renderD${n}", all & 0x8006)) }
+    for path in GRAPHICS_DEVICES { shown.push((path.clone(), all & 0x8006)) }
+    shown
 }
 
 /// Those that this machine has.

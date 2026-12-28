@@ -102,6 +102,14 @@ for user in (0, NOBODY) if ROOT else (os.getuid(),):
         ("spin", "-", "KILLED: no answer in time", "ENDED by signal 24", "ENDED by signal 24"),
         ("big_file", at("scratch/big"), "done %d" % (64 << 20), NO + "13", "ENDED by signal 25"),
     ]
+    # Only root may open every node, so only there the rules decide. Opening one for writing changes nothing.
+    if user == 0:
+        nodes = sorted(n for n in os.listdir("/dev/dri") if n.startswith(("card", "renderD"))) if os.path.isdir("/dev/dri") else []
+        if nodes: rows.append(("list", "/dev/dri", "done", NO + "13", "done"))
+        rows += [("write", "/dev/dri/" + n, "done", NO + "13", "done" if n.startswith("renderD") else NO + "13") for n in nodes]
+        if os.path.exists("/dev/kfd"): rows.append(("write", "/dev/kfd", "done", NO + "13", NO + "13"))
+        for kind in ("card", "renderD"):
+            if not any(n.startswith(kind) for n in nodes): print("NOTE this machine has no /dev/dri/%s*, so its row was not tried" % kind)
     # AArch64 has no second set of numbers.
     if not ARM: rows.append(("x32", "-", None, KILL, KILL))
     for attempt, target, control, in_program, in_effects in rows:
