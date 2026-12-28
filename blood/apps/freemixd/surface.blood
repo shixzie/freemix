@@ -317,6 +317,30 @@ priv fn surface_left(mut s: SurfaceState, heard: u64, since_ms: u64) {
     s.since_ms = if s.full > 0 && s.full <= SURFACE_FULL_ROUNDS { .Some(since_ms) } else { .None }
 }
 
+/// Mixes whose T-bar cannot be ended, for the alert.
+priv fn surface_note_unended(mut s: SurfaceState, mixes: Vec<u8>) {
+    for mix in mixes { if !surface_has(s.report.stuck, mix.to_u64()) { s.report.stuck += 1u64 << mix.to_u64() } }
+}
+
+/// Sends what the encoders were turned by. True when that changed the show.
+priv fn surface_send_turns(mut s: SurfaceState, mut parts: SurfaceParts, view: freemix.automation.SurfaceView, run: u64, held: bool, room: u64, now_ms: u64) -> bool
+    needs { freemix.ingress.Authority } {
+    let changed = false
+    let expected = view.revision
+    // Also without turns, so that the encoders notice when the show changes.
+    for order in if held { [] } else { parts.knobs.orders(parts.desk.layout, view, now_ms, s.late, room) } {
+        s.next_request += 1
+        let result = surface_submit(order, "surface:${run}:${s.next_request}", .Some(expected))
+        if result is .Ok(revision) {
+            s.report.accepted += 1
+            changed = true
+            if revision == expected + 1 { expected = revision }
+        }
+        parts.knobs.answered(!(result is .Err(.Refused)))
+    }
+    changed
+}
+
 priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now_ms: u64)
     needs { std.sys.Net, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, SurfaceCamera, freemix.ingress.Authority } {
     let stood = s.polled_ms is .Some(last) && now_ms.saturating_sub(last) > freemix.automation.SURFACE_PRESS_MS
@@ -404,7 +428,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         } else if order.command is .Bar { mix, .. } { stuck.push(mix) }
         parts.desk.answered(order, !(result is .Err(.Refused)))
     }
-    for mix in parts.desk.unended() { if !surface_has(s.report.stuck, mix.to_u64()) { s.report.stuck += 1u64 << mix.to_u64() } }
+    surface_note_unended(mut s, parts.desk.unended())
     if parts.replay {
         // A selection made in this frame already counts for the wheels.
         parts.wheels.follow(parts.desk.selected())
@@ -413,18 +437,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     // A turn starts from the level after this frame's faders, and counts only
     // if nobody has changed the show since that level was read.
     if changed && parts.knobs.waiting() { view = surface_with_replay(SurfaceShow.read_surface(s.targets), replay) }
-    expected = view.revision
-    // Also without turns, so that the encoders notice when the show changes.
-    for order in if held { [] } else { parts.knobs.orders(parts.desk.layout, view, now_ms, s.late, room) } {
-        s.next_request += 1
-        let result = surface_submit(order, "surface:${run}:${s.next_request}", .Some(expected))
-        if result is .Ok(revision) {
-            s.report.accepted += 1
-            changed = true
-            if revision == expected + 1 { expected = revision }
-        }
-        parts.knobs.answered(!(result is .Err(.Refused)))
-    }
+    if surface_send_turns(mut s, mut parts, view, run, held, room, now_ms) { changed = true }
     if !waiting && !held { s.late = false }
     if changed {
         view = surface_with_replay(SurfaceShow.read_surface(s.targets), replay)
