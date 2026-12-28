@@ -133,15 +133,19 @@ priv fn url_options(url: str, spec: SourceSpec, allowed: str, playlist: bool) ->
     let relay = spec.web_proxy is .Some(p) && p.starts_with("rtsp://")
     if !relay && spec.web_proxy is .Some(p) { out.push(("http_proxy".clone(), p.clone())) }
     match spec.rtsp_transport {
-        // Through the relay media comes over its connection, unless the server has it by UDP only.
+        // Through the relay media comes over its connection, unless the server has it by UDP only. Then from that server
+        // alone: the relay tells FFmpeg its address, and `filter_src` closes the sockets to all others.
         .Auto => {
             if relay {
                 out.push(("rtsp_transport".clone(), "udp+tcp".clone()))
-                out.push(("rtsp_flags".clone(), "prefer_tcp".clone()))
+                out.push(("rtsp_flags".clone(), "prefer_tcp+filter_src".clone()))
             }
         }
         .Tcp => out.push(("rtsp_transport".clone(), "tcp".clone())),
-        .Udp => out.push(("rtsp_transport".clone(), "udp".clone())),
+        .Udp => {
+            out.push(("rtsp_transport".clone(), "udp".clone()))
+            if relay { out.push(("rtsp_flags".clone(), "filter_src".clone())) }
+        }
     }
     if url.starts_with("srt://") {
         out.push(("transtype".clone(), "live".clone()))

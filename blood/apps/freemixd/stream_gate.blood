@@ -178,9 +178,10 @@ priv fn gate_own(said: str, secret: str) -> Option<str> {
     let off: u8 = 0
     for i in 0..64 { off |= std.text.byte(said, i) ^ std.text.byte(secret, i) }
     if off != 0 { return .None }
-    let own = std.enc.hex_decode_vec(said[64..]) catch { _ => return .None }
-    let place = std.text.from_utf8(own) catch { _ => return .None }
-    .Some(place)
+    let raw: Option<Vec<u8>> = (try std.enc.hex_decode_vec(said[64..])).ok()
+    let .Some(own) = raw else { return .None }
+    let place: Option<str> = (try std.text.from_utf8(own)).ok()
+    place
 }
 
 /// The addresses FFmpeg may open for `place`; empty refuses it.
@@ -403,7 +404,7 @@ priv fn gate_accept(raw: i32) -> i32 needs { std.sys.Net } {
 }
 
 priv fn gate_pump(gate: StreamGate, jobs: std.sync.Channel<GateJob>, done: std.sync.Channel<GateDone>, ending: std.sync.Atomic<bool>)
-    needs { std.sys.Net, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let pipes: Vec<GatePipe> = []
     // The servers being dialled. A silent one holds up one dialler, not all.
     let busy: Vec<(u64, str)> = []
@@ -440,7 +441,9 @@ priv fn gate_pump(gate: StreamGate, jobs: std.sync.Channel<GateJob>, done: std.s
         }
         let i: u64 = 0
         while i < pipes.len() {
-            if !gate_step(mut pipes[i], gate.secret, now, mut moved) {
+            let goes_on = gate_step(mut pipes[i], gate.secret, now, mut moved)
+            rtsp_say_notes(mut pipes[i])
+            if !goes_on {
                 if pipes.try_remove(i) is .Some(gone) { gate_close(gone.near); gate_close(gone.far) }
                 continue
             }

@@ -135,9 +135,10 @@ RATE = len(FILM) / 60
 
 
 class Rtsp:
-    """A camera. `moves` maps a path to the address of a redirect; every other path plays the film over the connection, or by UDP when it is asked to."""
+    """A camera. `moves` maps a path to the address of a redirect; every other path plays the film over the connection, or by UDP when it is asked to.
+    `lie` is the first line and the text of an answer that names 127.0.0.2 for FFmpeg's packets."""
     def __init__(self, where, login=None):
-        self.asked, self.moves, self.login, self.lies = [], {}, login, None
+        self.asked, self.moves, self.login, self.lie, self.flood, self.told = [], {}, login, None, False, []
         self.door = socket.create_server((where, 0)); self.port = self.door.getsockname()[1]
         threading.Thread(target=self.run, daemon=True).start()
 
@@ -160,7 +161,9 @@ class Rtsp:
             verb, url, _ = line.decode().split(); head = {}
             while (row := lines.readline().strip()): k, _, v = row.decode().partition(":"); head[k.lower()] = v.strip()
             path = "/" + url.split("://", 1)[1].partition("/")[2]; self.asked.append((verb, path, head.get("authorization", "")))
-            say = lambda status, *rows, body="": link.sendall(("RTSP/1.0 %s\r\nCSeq: %s\r\n%s%s\r\n%s" % (status, head.get("cseq"), "".join(r + "\r\n" for r in rows), "Content-Length: %d\r\n" % len(body) if body else "", body)).encode())
+            if self.flood:
+                while True: link.sendall(b"A\r\n\r\n" * 4000)
+            say = lambda status, *rows, body="": link.sendall(("%s\r\nCSeq: %s\r\n%s%s\r\n%s" % (status if "RTSP/" in status else "RTSP/1.0 " + status, head.get("cseq"), "".join(r + "\r\n" for r in rows), "Content-Length: %d\r\n" % len(body) if body else "", body)).encode())
             if path in self.moves: say("302 Moved", "Location: " + self.moves[path]); continue
             if self.login and self.login not in head.get("authorization", ""): say("401 Unauthorized", 'WWW-Authenticate: Digest realm="cam", nonce="0123456789"'); continue
             if verb == "OPTIONS": say("200 OK", "Public: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN")
@@ -168,13 +171,28 @@ class Rtsp:
                 base = "rtsp://%s:%d%s/" % (self.door.getsockname()[0], self.port, path)
                 say("200 OK", "Content-Base: " + base, "Content-Type: application/sdp", body="v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=x\r\nt=0 0\r\nm=video 0 RTP/AVP 33\r\na=control:%strack\r\n" % base)
             elif verb == "SETUP":
-                ask = head["transport"]
+                ask, first = head["transport"], "200 OK"
                 if "/TCP" not in ask:
                     udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); udp.bind((self.door.getsockname()[0], 0)); udp.connect((far, int(ask.split("client_port=")[1].split("-")[0])))
-                    n = udp.getsockname()[1]; ask += ";server_port=%d-%d" % (self.lies[1] if self.lies else n, n + 1) + (";source=" + self.lies[0] if self.lies else "")
-                say("200 OK", "Session: 1", "Transport: " + ask)
+                    n = udp.getsockname()[1]; port = udp.getpeername()[1]; plain = ask; ask += ";server_port=%d-%d" % (n, n + 1)
+                    if self.lie:
+                        named = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); named.bind(("127.0.0.2", n))
+                        first = self.lie[0]; ask = self.lie[1].replace("ASK", plain).replace("PORT", "%d-%d" % (n, n + 1))
+                say(first, "Session: 1", "Transport: " + ask)
             elif verb == "PLAY":
                 say("200 OK", "Session: 1")
+                if udp:
+                    # Whoever sends to a port that takes packets from the camera alone hears that nobody is there.
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as other:
+                        other.bind(("127.0.0.2", 0)); other.connect(("127.0.0.1", port))
+                        try: [(other.send(b"stranger" * 4), time.sleep(0.1)) for _ in range(3)]; self.told.append("stranger heard")
+                        except ConnectionRefusedError: self.told.append("stranger refused")
+                if udp and self.lie:
+                    for which, s in (("here", udp), ("named", named)):
+                        s.settimeout(0.3)
+                        try: s.recv(2000); self.told.append(which)
+                        except OSError: pass
+                    udp.settimeout(None)
                 began, at, n = time.monotonic(), 0, 0
                 while at < len(FILM):
                     body = FILM[at:at + 1316]; when = at / RATE
@@ -193,13 +211,19 @@ state, log = play("rtsp", 25, "playing", url=at(camera, "/cam"))
 check("an RTSP camera plays, over the connection it was asked on", state == "playing" and [x for x in camera.asked if x[0] == "PLAY"], (state, camera.asked[-5:], log[-500:]))
 state, log = play("rtsp-udp", 25, "playing", url=at(camera, "/cam"), extra={"transport": "RtspUdp"})
 check("an RTSP camera plays by UDP when the project asks for that", state == "playing", (state, camera.asked[-5:], log[-500:]))
-with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as victim:
-    victim.bind(("127.0.0.2", 0)); victim.settimeout(0.2); camera.lies = ("127.0.0.2", victim.getsockname()[1])
-    state, log = play("rtsp-lies", 9, url=at(camera, "/cam"), extra={"transport": "RtspUdp"})
-    try: got = victim.recv(2000)
-    except socket.timeout: got = b""
-    check("a camera cannot name another address of this computer for FFmpeg's packets", not got, (state, got[:40], log[-500:]))
-camera.lies = None
+check("FFmpeg takes packets from that camera alone", "stranger refused" in camera.told and "stranger heard" not in camera.told, camera.told)
+OK = "RTSP/1.0 200 OK"
+for name, lie in (("plain", (OK, "ASK;server_port=PORT;source=127.0.0.2")), ("slash", (OK, "ASK;server_port=PORT;/source=127.0.0.2,x")), ("word", (OK, "ASK;server_port=PORT;x=/tcp")),
+                  ("space", (" " + OK, "ASK;server_port=PORT;source=127.0.0.2")), ("long", (OK, "ASK;server_port=PORT;/source=127.0.0.2;x=" + "a" * 4200))):
+    camera.lie, camera.told, seen = lie, [], len(camera.asked)
+    state, log = play("rtsp-lie-" + name, 25, "playing", url=at(camera, "/cam"), extra={"transport": "RtspUdp"})
+    # A camera that was never played proves nothing.
+    check("a camera cannot name another address for FFmpeg's packets (%s)" % name, state == "playing" and "here" in camera.told and "named" not in camera.told, (state, camera.told, camera.asked[seen:][-5:], log[-500:]))
+camera.lie = None
+camera.flood, seen = True, len(camera.asked)
+state, log = play("rtsp-flood", 25, url=at(camera, "/cam"))
+check("a camera that asks without end and reads nothing is cut off, and tried again", "reads nothing" in log and len(camera.asked) - seen > 1, (state, len(camera.asked) - seen, log[-500:]))
+camera.flood = False
 camera.moves = {"/inner": at(inside, "/x"), "/meta": "rtsp://169.254.169.254:80/latest", "/net": "rtsp://10.255.255.1/x", "/round": at(camera, "/round"), "/on": at(camera, "/cam")}
 for path, place in (("/inner", "127.0.0.2:%d" % inside.port), ("/meta", "169.254.169.254:80"), ("/net", "10.255.255.1:554")):
     before, seen = len(camera.asked), len(inside.asked)

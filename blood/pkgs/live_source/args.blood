@@ -589,6 +589,8 @@ priv fn classify(log: str, code: u8) -> SourceError {
     if mentions(log, ["resource busy"]) { return .Busy }
     if mentions(log, ["Connection refused", "timed out", "unreachable", "Failed to resolve", "No route to host",
         "Connection reset", "Server returned 5"]) { return .Unreachable }
+    // An RTSP server that takes none of the transports it was asked for.
+    if mentions(log, ["Protocol not supported"]) { return .NotSupported }
     if mentions(log, ["not on whitelist", "Protocol not found", "Invalid data found", "Unknown input format"]) {
         return .UnsupportedMedia
     }
