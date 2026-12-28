@@ -34,10 +34,10 @@ priv enum Relief {
 }
 
 /// Whether each connection to this address gets what is sent at that moment, so that a second one goes on where the
-/// first one is. UDP is sent whether anybody listens or not, and SRT is opened in its live mode. A playlist, a file or a
-/// recording begins at its beginning, and nothing that FFmpeg prints here tells one from a live stream: over HTTP, RTSP and
-/// RTMP both look the same.
-priv fn joins_now(spec: SourceSpec) -> bool { spec.input is .Url(url) && (url.starts_with("udp://") || url.starts_with("srt://")) }
+/// first one is. UDP and RTP are sent whether anybody listens or not, and SRT is opened in its live mode. A playlist, a
+/// file or a recording begins at its beginning, and nothing that FFmpeg prints here tells one from a live stream: over
+/// HTTP, RTSP, RTMP and plain TCP, where a server learns of each caller, both look the same.
+priv fn joins_now(spec: SourceSpec) -> bool { spec.input is .Url(url) && ["udp://", "rtp://", "srt://"].any { s => url.starts_with(s) } }
 
 /// The filters in front of a run that has yet to find out.
 priv fn listen_for_fields(spec: SourceSpec, look: Picture) -> str {
@@ -56,9 +56,9 @@ priv fn live_fields(s: Source) -> Fields {
 
 /// Whether both fields of a picture have a place in the show, as `doubled` for clips. A stream does not say its
 /// rate before it is read, but no interlaced one has more than 30 pictures a second.
-priv fn live_doubled(spec: SourceSpec, c: Canvas) -> bool {
+priv fn live_doubled(spec: SourceSpec, c: Canvas, plain: bool = false) -> bool {
     let .Device(d) = spec.input else { return c.rate.num >= c.rate.den * 47 }
-    let .Ok(plan) = (try freemix.devices.negotiate(d, device_format(spec))) else { return false }
+    let .Ok(plan) = (try freemix.devices.negotiate(d, device_format(spec), plain)) else { return false }
     let asked = if spec.device_mode is .Some(m) { m.fps } else { c.rate.fps_nominal() }
     doubled(c, .Some(freemix.types.FrameRate { num: if plan.native_mode is .Some(m) { m.fps } else { asked }, den: 1 }))
 }

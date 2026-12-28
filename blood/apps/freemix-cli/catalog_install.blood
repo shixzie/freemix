@@ -177,6 +177,8 @@ priv fn cli_install_phrases() -> Vec<(str, str)> {
             "imágenes giradas"),
         ("interlaced sources",
             "fuentes entrelazadas"),
+        ("network inputs",
+            "entradas de red"),
         ("recordings with several audio tracks",
             "grabaciones con varias pistas de audio"),
         ("surround sound in streams",

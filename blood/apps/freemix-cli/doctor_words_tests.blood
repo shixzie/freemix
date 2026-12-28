@@ -1,0 +1,26 @@
+namespace freemix_cli_main
+
+test "install: what a part of FFmpeg is needed for has a Spanish and an Arabic name" {
+    provide { LanguageDisk } {
+        let root = ""
+        for at in [".", "..", "../..", "../../..", "blood"] { if std.sys.Fs.exists("${at}/pkgs/catalog") ?? false { root = at.clone(); break } }
+        let arabic: Vec<str> = []
+        for e in freemix.catalog.read_po(std.sys.Fs.read_text("${root}/locale/ar.po")?)?.entries {
+            if !e.texts.is_empty() && !e.texts[0].is_empty() { arabic.push(e.id.clone()) }
+        }
+        let spanish: Vec<str> = []
+        for list in [cli_error_phrases(), cli_help_phrases(), cli_install_phrases(), cli_export_phrases()] {
+            for row in list { if !row.1.is_empty() { spanish.push(row.0.clone()) } }
+        }
+        let wrong = ""
+        let count: u64 = 0
+        for need in DOCTOR_CODECS {
+            if need.2.is_empty() { continue }
+            count += 1
+            if !spanish.contains(need.2) { wrong.push("no Spanish: ${need.2}\n") }
+            if !arabic.contains(freemix.catalog.catalog_id("cli", need.2)) { wrong.push("no Arabic: ${need.2}\n") }
+        }
+        std.test.assert_eq("purposes in doctor_tools.blood without a translation:\n${wrong}", wrong, "")
+        assert count > 40
+    }
+}

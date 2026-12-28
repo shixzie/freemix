@@ -1,8 +1,9 @@
 namespace freemix.video
 
 // The show's RGBA8 as devices take it, eight pixels at a time. Every byte
-// equals `rgb_to_yuv` of the pixel, with the chroma averaged over its block of
-// two by two; the tests hold it against `rgba8_to_nv12_scalar`.
+// equals `rgb_to_yuv` of the pixel. Centred chroma is averaged over its block
+// of two by two, left-sited chroma over 1, 2, 1 pixels across and two down; the
+// tests hold them against `rgba8_to_nv12_scalar` and `rgba8_to_nv12_left_scalar`.
 
 /// The factors of `rgb_to_yuv`, times 256.
 priv struct OutputLanes { luma: OutputFactors, cb: OutputFactors, cr: OutputFactors }
@@ -82,13 +83,64 @@ priv fn output_chroma(rgba: [u8], a: u64, b: u64, width: u64, k: OutputLanes, mu
     x
 }
 
+/// Cb and Cr of each column of the rows at `a` and `b`, added up, in the two halves of a word.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn output_columns(rgba: [u8], a: u64, b: u64, width: u64, k: OutputLanes, matrix: ColorMatrix, range: ColorRange, mut sums: [i32]) {
+    let x = 0u64
+    while x + 8 <= width {
+        (output_pair(std.simd.i32x8.load(rgba, a + x * 4), k) + output_pair(std.simd.i32x8.load(rgba, b + x * 4), k)).store_slice(mut sums, x)
+        x += 8
+    }
+    while x < width {
+        let (p, q) = (output_pixel(rgba, a + x * 4, matrix, range), output_pixel(rgba, b + x * 4, matrix, range))
+        sums[x] = p.u.to_i32() + q.u.to_i32() + ((p.v.to_i32() + q.v.to_i32()) << 16)
+        x += 1
+    }
+}
+
+/// Left-sited chroma of one line from the sums of its columns: a quarter of the column before, half of its own
+/// and a quarter of the one after. The first and the last column stand in for those beyond the picture.
+@overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn output_left(sums: [i32], mut out: [u8], to: u64) {
+    let n = sums.len()
+    let low = std.simd.u8x16.from_array([0u8, 2, 8, 10, 255, 255, 255, 255, 1, 3, 9, 11, 255, 255, 255, 255])
+    let high = std.simd.u8x16.from_array([255u8, 255, 255, 255, 0, 2, 8, 10, 255, 255, 255, 255, 1, 3, 9, 11])
+    let half = std.simd.i32x8.splat(0x0004_0004)
+    let bytes = std.simd.i32x8.splat(0x00ff_00ff)
+    let s = [0u8; 32]
+    // The first pair has no column before it.
+    let x = 0u64
+    while x < n {
+        if x >= 2 && x + 17 <= n {
+            let own = std.simd.i32x8.load_slice(sums, x)
+            let next = std.simd.i32x8.load_slice(sums, x + 8)
+            let l = std.simd.i32x8.load_slice(sums, x - 1) + own + own + std.simd.i32x8.load_slice(sums, x + 1)
+            let r = std.simd.i32x8.load_slice(sums, x + 7) + next + next + std.simd.i32x8.load_slice(sums, x + 9)
+            // Every other word is an average that is wanted.
+            let a = ((l + half) >> std.simd.i32x8.splat(3)) & bytes
+            let b = ((r + half) >> std.simd.i32x8.splat(3)) & bytes
+            (a | (b << std.simd.i32x8.splat(8))).store(mut s, 0)
+            (std.simd.u8x16.swizzle(std.simd.u8x16.load(s, 0), low) | std.simd.u8x16.swizzle(std.simd.u8x16.load(s, 16), high)).store(mut out, to + x)
+            x += 16
+            continue
+        }
+        let before = sums[if x > 0 { x - 1 } else { 0u64 }]
+        let after = sums[if x + 1 < n { x + 1 } else { x }]
+        let sum = before + sums[x] * 2 + after + 0x0004_0004
+        out[to + x] = ((sum >> 3) & 255).to_u8()
+        out[to + x + 1] = ((sum >> 19) & 255).to_u8()
+        x += 2
+    }
+}
+
 priv fn output_pixel(rgba: [u8], at: u64, matrix: ColorMatrix, range: ColorRange) -> Yuv8 {
     rgb_to_yuv(Rgba8 { r: rgba[at], g: rgba[at + 1], b: rgba[at + 2], a: 255 }, matrix, range)
 }
 
 /// Converts tightly packed RGBA8 to NV12 (luma plane followed by interleaved
-/// U/V chroma pairs), honouring `meta` matrix and range.
-pub fn rgba8_to_nv12(rgba: [u8], width: u32, height: u32, meta: freemix.types.ColorMetadata) -> Vec<u8> fails { VideoError } {
+/// U/V chroma pairs), honouring `meta` matrix and range. `.Left` is what SDI, HDMI and
+/// H.264 mean, `.Center` what a reader needs that gives each sample to its whole block.
+pub fn rgba8_to_nv12(rgba: [u8], width: u32, height: u32, meta: freemix.types.ColorMetadata, siting: ChromaSiting = .Center) -> Vec<u8> fails { VideoError } {
     validate_rgba_input(rgba, width, height)?
     let (matrix, range) = (color_matrix_of(meta), color_range_of(meta))
     let k = output_lanes(matrix, range)
@@ -99,6 +151,16 @@ pub fn rgba8_to_nv12(rgba: [u8], width: u32, height: u32, meta: freemix.types.Co
         for x in output_luma(rgba, y * w * 4, w, k.luma, mut out, y * w)..w {
             out[y * w + x] = output_pixel(rgba, (y * w + x) * 4, matrix, range).y
         }
+    }
+    if siting == .Left {
+        let sums: Vec<i32> = Vec.filled(w, 0i32)
+        for cy in 0..ch {
+            // A last row without a partner counts twice.
+            let below = std.num.min<u64>(cy * 2 + 1, h - 1)
+            output_columns(rgba, cy * 2 * w * 4, below * w * 4, w, k, matrix, range, mut sums)
+            output_left(sums, mut out, w * h + cy * cw * 2)
+        }
+        return out
     }
     for cy in 0..ch {
         let to = w * h + cy * cw * 2

@@ -743,6 +743,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
             media.with { live => observe_trigger_people(mut core, live) }
             failures += commit_media_steps(mut core, media, delivered.view_of())
             if replay_return(media, mut core) == .Waiting { failures += 1 }
+            if !result.diagnostics.is_empty() { media.with { mut live => note_work(mut live.work, result.diagnostics, now_ms) } }
             DaemonTickSummary {
                 frame
                 revision: freemix.control.ControlCore.revision(core)

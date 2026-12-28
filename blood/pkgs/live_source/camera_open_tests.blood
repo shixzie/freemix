@@ -1,0 +1,113 @@
+namespace freemix.live_source
+
+// `v4l2-ctl` and FFmpeg are played by `ScreenKids`, as in `camera_back_tests.blood`.
+
+priv const WEBCAM_FORMATS: str = "\t[1]: 'MJPG' (Motion-JPEG, compressed)\n\t\tSize: Discrete 640x480\n\t\t\tInterval: Discrete 0.020s (50.000 fps)\n"
+
+/// Raw at 25 pictures a second and Motion JPEG at 50.
+priv fn webcam_report() -> str {
+    std.text.replace(camera_report(DESK_CAM, "Webcam"), "Media Driver Info:", "${WEBCAM_FORMATS}Media Driver Info:")
+}
+
+priv fn webcam_open(stall_ms: u64 = 10_000) -> u64 needs { Sources } fails { freemix.devices.DeviceError, SourceError } {
+    let .Some(d) = freemix.devices.camera_node("/dev/video0", webcam_report())? else { fail SourceError.NotFound }
+    let mode = freemix.devices.VideoMode { width: 640, height: 480, fps: 50 }
+    Sources.open(SourceSpec { input: .Device(d), video: .Some(SMALL), device_mode: .Some(mode), stall_ms })?
+}
+
+/// The format that the running FFmpeg was told, or what stands for none.
+priv fn webcam_asked() -> str needs { ScreenScript } {
+    let child = ScreenScript.running("ffmpeg")
+    if child == 0 { return "not running" }
+    let args = ScreenScript.args(child)
+    for i in 0..args.len() - 1 { if args[i] == "-input_format" { return args[i + 1].clone() } }
+    "none"
+}
+
+priv fn webcam_picture() needs { ScreenScript, Sources } {
+    ScreenScript.send(ScreenScript.running("ffmpeg"), Vec.zeroed_u8(64 * 64 * 4))
+    wide_later(1)
+}
+
+/// The camera is found again where it was.
+priv fn webcam_found() needs { ScreenScript, Sources, std.test.Asserts } {
+    let _ = camera_answer(camera_list([(DESK_CAM, "/dev/video0")]))
+    let _ = camera_answer(webcam_report())
+}
+
+priv const NO_FORMAT: str = "[video4linux2,v4l2 @ 0x1] Cannot find a proper format for codec 'mjpeg' (id 7), pixel format 'none' (id -1)\n[in#0 @ 0x1] Error opening input: Invalid argument\nError opening input file /dev/video0.\nError opening input files: Invalid argument\n"
+
+test "camera open: a camera that does not give the format it lists is opened without one, and so until it is unplugged" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = webcam_open()?
+        wide_later(1)
+        assert webcam_asked() == "mjpeg" && Sources.status(id)?.camera is .Some(c) && c.token() == "640x480@50/1:mjpeg:p"
+        assert Sources.note(id) == .Some("camera asked for 640x480 at 50; it offers yuyv422 up to 25, mjpeg up to 50 at 640x480; opens at 640x480 at 50 in mjpeg")
+        assert Sources.note(id) is .None
+        ScreenScript.finish(ScreenScript.running("ffmpeg"), NO_FORMAT, 234)
+        wide_later(1)
+        // At once, without a search and without a fault for the operator.
+        assert ScreenScript.live() == 0 && Sources.status(id)?.state == .Buffering
+        wide_later(200)
+        assert webcam_asked() == "none" && ScreenScript.live() == 1 && Sources.status(id)?.camera is .None
+        assert Sources.note(id) is .Some(line) && line.ends_with("opens at 640x480 at 50 without a format, as before, because nothing came in the chosen one")
+        webcam_picture()
+        assert Sources.status(id)?.reconnects == 0
+        // Another program takes it for a moment. It is still the same camera.
+        ScreenScript.finish(ScreenScript.running("ffmpeg"), "ioctl(VIDIOC_STREAMON): Input/output error", 251)
+        wide_later(1)
+        wide_later(1000)
+        webcam_found()
+        assert webcam_asked() == "none"
+        webcam_picture()
+        camera_unplug()
+        wide_later(1000)
+        webcam_found()
+        assert webcam_asked() == "mjpeg"
+        Sources.close(id)?
+    } }
+}
+
+test "camera open: a camera that is silent in its format gets the time any camera has, then one without a format" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = webcam_open(500)?
+        wide_later(1)
+        assert webcam_asked() == "mjpeg"
+        wide_later(499)
+        assert webcam_asked() == "mjpeg"
+        wide_later(2)
+        wide_later(200)
+        assert webcam_asked() == "none" && ScreenScript.live() == 1
+        // Silent there too, so it is not the format. The camera is looked for, and asked for its format again.
+        wide_later(501)
+        assert Sources.status(id)?.state == .Recovering { attempt: 1, error: .Stalled } && ScreenScript.live() == 0
+        wide_later(1000)
+        webcam_found()
+        assert webcam_asked() == "mjpeg"
+        webcam_picture()
+        assert Sources.read(id, 1920)?.image.is_some()
+        // This way gave pictures, so a silence later is no reason to leave it.
+        wide_later(501)
+        assert Sources.status(id)?.state is .Recovering { error: .Stalled, .. }
+        Sources.close(id)?
+    } }
+}
+
+test "camera open: a camera that is busy, gone or forbidden is not blamed on its format" {
+    for (log, code, error) in [("/dev/video0: Device or resource busy\n", 240u8, SourceError.Busy), ("/dev/video0: No such device\n", 237, .NotFound), ("/dev/video0: Permission denied\n", 243, .Denied)] {
+        provide { Told } { provide { Sources.Ffmpeg } {
+            let id = webcam_open()?
+            wide_later(1)
+            ScreenScript.finish(ScreenScript.running("ffmpeg"), log, code)
+            wide_later(1)
+            assert Sources.status(id)?.last_error == .Some(error)
+            wide_later(200)
+            assert ScreenScript.live() == 0
+            if error == .Denied { Sources.close(id)?; return }
+            wide_later(800)
+            webcam_found()
+            assert webcam_asked() == "mjpeg"
+            Sources.close(id)?
+        } }
+    }
+}

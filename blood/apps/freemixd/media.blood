@@ -78,6 +78,7 @@ pub struct MediaState {
     patch_output: Option<PatchOutput> = .None
     meters: AudioStatus
     sound: SoundWatch = SoundWatch {}
+    work: WorkLog = WorkLog {}
     native: bool = false
     frames: Vec<freemix.render.SourceFrame> = []
     feeds: Vec<Feed> = []

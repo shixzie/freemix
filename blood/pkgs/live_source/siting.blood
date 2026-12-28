@@ -1,0 +1,190 @@
+namespace freemix.live_source
+
+// Where the chroma samples of a stored picture lie, and how FFmpeg is told. Most video is left-sited: a sample
+// lies on every other column and, in 4:2:0, midway between two lines. Motion JPEG has it in the middle of its
+// four pixels, HDR discs on the upper left one. Read in the wrong place, colour lies half a pixel beside its
+// picture.
+//
+// FFmpeg from 8.0 on goes by what each decoded frame says, older ones take every frame for centred, and a
+// frame that says nothing is centred for all of them, although 4:2:2 (ProRes, DNxHD, DV) never is. A clip's
+// place is known from its probe, so it is named with the scaler's oldest options, which costs nothing.
+//
+// One case needs more. From 8-bit 4:2:0 or 4:2:2 to RGBA of the same size the scaler has a quick way that
+// ignores every place and takes the chroma for centred. Its general way takes 8 ms longer for a picture of
+// 1920x1080 on one Neoverse N1 core. So 4:2:0 is moved to the centre first, by a quarter of a sample: three
+// parts of each and one of its neighbour. That takes 1.5 ms, and the quick way stays. In 4:2:2, with twice
+// the chroma, it would take 2.3 ms, which is more than a live show may lose here: such files keep the quick
+// way as it is, and their colour lies half a pixel late. So does that of 4:2:0 with an odd width.
+
+priv const THREE_PARTS: str = "blend=c1_opacity=0.75:c2_opacity=0.75"
+
+/// Moves 4:2:0 chroma by a quarter of a sample towards the neighbour that `across` and `down` name. The
+/// neighbours are the same picture seen two pixels further; at the edge, where there is none, the last
+/// sample stands for it. Both sides of the picture must be even, because `pad` makes them so.
+priv fn chroma_seat(across: i64, down: i64) -> str {
+    let w: i64 = if across == 0 { 0 } else { 2 }
+    let h: i64 = if down == 0 { 0 } else { 2 }
+    let x: i64 = if across < 0 { 2 } else { 0 }
+    let y: i64 = if down < 0 { 2 } else { 0 }
+    let edges = if across < 0 { "right=2:" } else if across > 0 { "left=2:" } else { "" }
+    if down < 0 { edges.push("bottom=2:") }
+    if down > 0 { edges.push("top=2:") }
+    "split[ca][cb];[cb]crop=iw-${w}:ih-${h}:${x}:${y}:exact=1,pad=iw+${w}:ih+${h}:${w - x}:${h - y},fillborders=${edges}mode=smear[cs];[ca][cs]${THREE_PARTS},"
+}
+
+/// Fits a stream whose chroma is left-sited (H.264, HEVC, MPEG-2) into the canvas. `format=rgba` comes next.
+///
+/// Its size and format are not known before it is open, so the filters decide. A picture that needs scaling
+/// gets its chroma centred by the scaler, in its own format, which is also cheaper in 8 bits than scaling to
+/// RGBA. The scaler does nothing to a picture that has its size already, so the chroma of that one is moved
+/// afterwards, as `chroma_seat` does it. The shape of the pixels carries the difference from one to the other:
+/// it is 1 for a picture that keeps its size, and a thousandfold for any other.
+///
+/// The picture is cut in two, and the part `k` columns wide is moved: all but the last two or three columns,
+/// or the first two by nothing if the scaler did it or if chroma has full width (`hsub` is 1). Widths are
+/// even, because the scaler's quick way puts the colour of an odd one half a pixel off.
+///
+/// A stream that says it is turned has been turned by FFmpeg before it comes here, and nothing in a filter tells.
+/// Its colour lies one pixel early after a half turn, and half a pixel early and up or down after a quarter turn.
+pub fn stream_picture(width: u64, height: u64) -> str {
+    let keeps = "eq(sar,1)*eq(min(${width}/w,${height}/h),1)*(eq(w,${width})+eq(mod(w,2),0))"
+    let fit = "scale=w='if(eq(sar,1),iw,min(${width},2*round(${height}*dar/2000)))':h='if(eq(sar,1),ih,min(${height},round(${width}*1000/dar)))':in_h_chr_pos=0:out_h_chr_pos=128,"
+    let moved = "gt(hsub,1)*eq(sar,1)"
+    let k = "if(${moved},2*floor(iw/2)-2,2)"
+    let seat = "split=3[ca][cb][cc];[ca]crop='${k}':ih:0:0:exact=1[cd];[cb]crop='${k}':ih:'2*${moved}':0:exact=1[ce];[cc]crop='iw-${k}':ih:'${k}':0:exact=1[cf];[cd][ce]${THREE_PARTS}[cg];[cg][cf]hstack,"
+    "setsar='if(${keeps},1,sar*1000)':max=1000000,${fit}${seat}setsar=1,scale=in_h_chr_pos=128,"
+}
+
+/// From the first pixel of a pair, in 1/256 of a pixel. None along a side where chroma has full size, or
+/// where nothing is known.
+@derive(Copy, Eq, Show)
+priv struct Siting {
+    across: Option<u64> = .None
+    down: Option<u64> = .None
+}
+
+/// From FFmpeg's names of the pixel format and of the place. Without a place the full-range `yuvj` formats
+/// are JPEG's and everything else is left-sited.
+priv fn clip_siting(pixel: str, location: str) -> Siting {
+    let low = pixel.contains("420") || pixel.starts_with("nv12") || pixel.starts_with("nv21") || pixel.starts_with("p01")
+    let half = low || pixel.contains("422") || pixel.starts_with("nv16") || pixel.starts_with("nv20") || pixel.starts_with("p21") || pixel.starts_with("y21")
+    if !half { return Siting {} }
+    let place: (u64, u64) = match location {
+        "left" => (0, 128)
+        "center" => (128, 128)
+        "topleft" => (0, 0)
+        "top" => (128, 0)
+        "bottomleft" => (0, 256)
+        "bottom" => (128, 256)
+        _ => if pixel.starts_with("yuvj") { (128, 128) } else { (0, 128) }
+    }
+    Siting { across: .Some(place.0), down: if low { .Some(place.1) } else { .None } }
+}
+
+priv fn siting_known(s: Siting) -> bool { s.across.is_some() || s.down.is_some() }
+
+/// Seen from the other end of the pair.
+priv fn far_end(at: Option<u64>) -> Option<u64> { if at is .Some(v) { .Some(256 - v) } else { .None } }
+
+priv fn siting_turned(s: Siting, t: Turn) -> Siting {
+    match t {
+        .Auto | .None => s
+        .FlipH => Siting { across: far_end(s.across), down: s.down }
+        .FlipV => Siting { across: s.across, down: far_end(s.down) }
+        .Half => Siting { across: far_end(s.across), down: far_end(s.down) }
+        .Clockwise => Siting { across: far_end(s.down), down: s.across }
+        .CounterClockwise => Siting { across: s.down, down: far_end(s.across) }
+        .Transpose => Siting { across: s.down, down: s.across }
+        .AntiTranspose => Siting { across: far_end(s.down), down: far_end(s.across) }
+    }
+}
+
+/// `side` is `in` or `out`.
+priv fn Siting.options(s: Siting, side: str) -> str {
+    let out = ""
+    if s.across is .Some(v) { out.push(":${side}_h_chr_pos=${v}") }
+    if s.down is .Some(v) { out.push(":${side}_v_chr_pos=${v}") }
+    out
+}
+
+/// What is worth moving before FFmpeg turns it into RGBA by its quick way.
+priv fn quick_format(pixel: str) -> bool {
+    match pixel { "yuv420p" | "yuvj420p" | "yuva420p" | "nv12" | "nv21" => true, _ => false }
+}
+
+/// Whether a stream's chroma is left-sited whatever it turns out to be. A Motion JPEG camera, whose chroma is
+/// centred, can answer at an RTSP, an RTP or a web address, and which codec it is shows only when the filters are set.
+priv fn seated_stream(input: Input) -> bool {
+    if input is .Url(url) { return is_playlist(url) || ["srt://", "udp://", "tcp://", "rtmp://", "rtmps://"].any { s => url.starts_with(s) } }
+    false
+}
+
+/// FFmpeg cannot turn 4:2:2 on its side and makes 4:4:4 of it by itself, as if it were centred.
+priv fn squared(p: Picture) -> bool { turned_sideways(p.turn) && p.siting.across.is_some() && p.siting.down.is_none() }
+
+/// Makes the 4:4:4 that a turn on the side needs, right before it.
+priv fn square_filter(p: Picture) -> str { if squared(p) { "scale=${p.siting.options("in")[1..]}," } else { "" } }
+
+/// Where the chroma lies after the turn.
+priv fn upright_siting(p: Picture) -> Siting { if squared(p) { Siting {} } else { siting_turned(p.siting, p.turn) } }
+
+/// Towards the neighbour that lies on the other side of the centre.
+priv fn seat_step(at: Option<u64>) -> i64 {
+    let v = at ?? 128
+    if v < 128 { -1 } else if v > 128 { 1 } else { 0 }
+}
+
+/// Comes after the turn. Nothing if the chroma is centred already or the quick way is not taken.
+priv fn seat_filter(p: Picture) -> str {
+    let s = upright_siting(p)
+    let (across, down) = (seat_step(s.across), seat_step(s.down))
+    if p.quick && (across != 0 || down != 0) { chroma_seat(across, down) } else { "" }
+}
+
+priv fn centred(s: Siting) -> Siting {
+    Siting { across: if s.across.is_some() { .Some(128) } else { .None }, down: if s.down.is_some() { .Some(128) } else { .None } }
+}
+
+/// Where the chroma lies when the filters of the size begin. In a linear show a stream's place across is
+/// named too; the place down is not, because that would be wrong for 4:2:2.
+priv fn found_siting(p: Picture, stream: bool) -> Siting {
+    if stream { Siting { across: .Some(0), down: .None } } else if p.quick { centred(upright_siting(p)) } else { upright_siting(p) }
+}
+
+/// Where it lies when the pixels are square. The step that stretches them to RGBA8 puts it in the centre,
+/// because the next one takes the quick way if that was all.
+priv fn square_siting(p: Picture, stream: bool) -> Siting {
+    let s = found_siting(p, stream)
+    if p.stretched { centred(s) } else { s }
+}
+
+/// From the show's rate to the size of the canvas.
+priv fn fit_filter(p: Picture, c: Canvas, stream: bool) -> str {
+    if stream && p.deep.is_none() { return stream_picture(c.width, c.height) }
+    let shape = "${found_siting(p, stream).options("in")}${square_siting(p, stream).options("out")}"
+    "${seat_filter(p)}scale=iw*sar:ih${shape},setsar=1,${reseat_filter(p)}scale=${c.width}:${c.height}:force_original_aspect_ratio=decrease${chroma_options(p, stream)},"
+}
+
+/// What the reader of P010 and P210 takes for granted.
+priv const TIGHT_SITING: Siting = Siting { across: .Some(0), down: .Some(128) }
+
+/// The scaler does nothing to a picture that has the wanted size and format already, wherever its chroma lies.
+/// Two more bits are a reason to do it; no luma code changes on the way there and back.
+priv fn reseat_filter(p: Picture) -> str {
+    let tight: Option<freemix.types.PixelFormat> = if p.deep is .Some(d) { d.tight } else { .None }
+    let s = upright_siting(p)
+    if tight == .Some(.P010) && siting_known(s) && s != TIGHT_SITING { "format=yuv420p12le," } else { "" }
+}
+
+/// For the step that makes the canvas's size and the pipe's format.
+priv fn chroma_options(p: Picture, stream: bool) -> str {
+    let s = square_siting(p, stream)
+    let known = stream || siting_known(p.siting)
+    let from = s.options("in")
+    let tight: Option<freemix.types.PixelFormat> = if p.deep is .Some(d) { d.tight } else { .None }
+    match tight {
+        .Some(.P010) if known => "${from}${TIGHT_SITING.options("out")}"
+        .Some(.P210) if known => "${from}:out_h_chr_pos=0"
+        _ => from
+    }
+}

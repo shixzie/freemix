@@ -19,6 +19,14 @@ priv fn clean(s: str, limit: u64) -> bool {
     true
 }
 
+/// Whether this is a host and a port and nothing else.
+priv fn only_host_and_port(place: str) -> bool {
+    if place.contains("/") { return false }
+    let parts = place.split(":")
+    let port = parts[parts.len() - 1]
+    parts.len() > 1 && !parts[0].is_empty() && (std.num.parse_u64(port) ?? 0) > 0 && (std.num.parse_u64(port) ?? 0) < 65_536
+}
+
 /// The protocols a URL may use, itself and through playlists or redirects; None refuses it.
 /// Credentials, queries and fragments are refused here: they belong in `Access`, which is private.
 priv fn protocols(url: str, web_proxy: Option<str> = .None) -> Option<str> {
@@ -36,6 +44,12 @@ priv fn protocols(url: str, web_proxy: Option<str> = .None) -> Option<str> {
     if scheme == "rtmps" { return .Some("rtmps,rtmp,tls,tcp") }
     if scheme == "srt" { return .Some("srt") }
     if scheme == "udp" { return .Some("udp") }
+    // MPEG-TS over these two. A path means nothing to them, and `tcp://HOST:PORT/omt` is how a project names an OMT
+    // sender, which has a reader of its own.
+    if scheme == "rtp" || scheme == "tcp" {
+        if !only_host_and_port(url[at + 3..]) { return .None }
+        return .Some(if scheme == "rtp" { "rtp,udp" } else { "tcp" })
+    }
     if scheme == "http" { return .Some("http,https,tls,tcp,crypto${through}") }
     if scheme == "https" { return .Some("https,tls,tcp,crypto${through}") }
     .None
@@ -242,7 +256,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
             audio_input = clip_inputs(mut args, clips[clip], span, video, audio, look, decoder)?
         }
         .Device(d) => {
-            let more = try { freemix.devices.continuous(d, device_format(spec))? } catch {
+            let more = try { freemix.devices.continuous(d, device_format(spec), look.plain)? } catch {
                 e => fail SourceError.Device(e),
             }
             for a in more { args.push(a.clone()) }
@@ -270,7 +284,8 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
         let download = if !hardware { "" } else if look.download == .ProRes {
             "hwdownload,format=p210le,format=yuv422p10le,"
         } else { "hwdownload,format=nv12,format=yuv420p," }
-        pair(mut args, "-vf", "${download}${listen_for_fields(spec, look)}${label}${deinterlace_filter(look)}${lead}${turn_filter(look.turn)}${clock}${beat}fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,${layout_filter(look, size)}")
+        let stream = seated_stream(spec.input)
+        pair(mut args, "-vf", "${download}${listen_for_fields(spec, look)}${label}${deinterlace_filter(look)}${lead}${square_filter(look)}${turn_filter(look.turn)}${clock}${beat}fps=${c.rate.num}/${c.rate.den}:start_time=0,${fit_filter(look, c, stream)}${layout_filter(look, size)}")
         pair(mut args, "-fps_mode", "passthrough")
         // The last source frame may outlast the trim, which `-t` does not cut.
         if span.frames is .Some(n) { pair(mut args, "-frames:v", "${n}") }
@@ -308,7 +323,7 @@ priv fn probe_args(clip: Clip, hardware: bool = false) -> Vec<str> {
     let extra = if hardware { ":stream=profile,codec_tag:stream_disposition=dependent,still_image,multilayer:stream_side_data=side_data_type:format=nb_stream_groups:format_tags=major_brand" } else { "" }
     [
         "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone(),
-        "-show_entries", "stream=index,codec_name,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE,alpha_mode,ALPHA_MODE:stream_side_data=displaymatrix:format=start_time,duration,format_name${extra}",
+        "-show_entries", "stream=index,codec_name,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries,chroma_location:stream_disposition=attached_pic:stream_tags=rotate,ROTATE,alpha_mode,ALPHA_MODE:stream_side_data=displaymatrix:format=start_time,duration,format_name${extra}",
         "-of", "default=nw=1", "file:${clip.path}",
     ]
 }
@@ -323,7 +338,7 @@ priv const PROBE_END: str = "1000000000"
 priv fn watch_args(clip: Clip, from_us: u64) -> Vec<str> {
     let args: Vec<str> = ["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone()]
     if from_us > 0 { pair(mut args, "-read_intervals", "${seconds(from_us)}%${PROBE_END}") }
-    pair(mut args, "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time:stream=index,codec_name,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries:stream_disposition=attached_pic:stream_tags=rotate,ROTATE,alpha_mode,ALPHA_MODE:stream_side_data=displaymatrix:format=start_time,size,format_name")
+    pair(mut args, "-show_entries", "packet=stream_index,pts_time,dts_time,duration_time:stream=index,codec_name,codec_type,channels,channel_layout,field_order,r_frame_rate,avg_frame_rate,start_time,duration,width,height,sample_aspect_ratio,pix_fmt,color_range,color_space,color_transfer,color_primaries,chroma_location:stream_disposition=attached_pic:stream_tags=rotate,ROTATE,alpha_mode,ALPHA_MODE:stream_side_data=displaymatrix:format=start_time,size,format_name")
     pair(mut args, "-of", "default=nw=1")
     args.push("file:${clip.path}")
     args
@@ -378,6 +393,10 @@ priv struct Streams {
     rgba: Option<freemix.types.ColorMetadata> = .None
     /// The smallest format that holds it, for a picture without bars.
     tight: Option<freemix.types.PixelFormat> = .None
+    /// As stored, before any turn.
+    siting: Siting = Siting {}
+    /// FFmpeg would make RGBA of it by its quick way, if it needs no scaling.
+    quick: bool = false
     /// As stored, before any turn. Zero when the probe does not say.
     width: u64 = 0
     height: u64 = 0
@@ -434,6 +453,18 @@ priv fn seek_rules(mut out: Streams, line: str) {
     if out.avi || line == "format_name=apng" || line == "format_name=gif" { out.uneven = true }
 }
 
+/// What ffprobe says of the pixels and their colour, word for word. False for any other line.
+priv fn color_word(line: str, mut tags: freemix.video.DeepTags, mut location: str) -> bool {
+    if line.starts_with("pix_fmt=") { tags.pixel = line[8..].clone() }
+    else if line.starts_with("color_range=") { tags.range = line[12..].clone() }
+    else if line.starts_with("color_space=") { tags.space = line[12..].clone() }
+    else if line.starts_with("color_transfer=") { tags.transfer = line[15..].clone() }
+    else if line.starts_with("color_primaries=") { tags.primaries = line[16..].clone() }
+    else if line.starts_with("chroma_location=") { location = line[16..].clone() }
+    else { return false }
+    true
+}
+
 priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
     let out = Streams {}
     let codec = ""
@@ -445,6 +476,7 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
     let order = Fields.Whole
     let rate: Option<freemix.types.FrameRate> = .None
     let tags = freemix.video.DeepTags {}
+    let location = ""
     let width: u64 = 0
     let sar: (u64, u64) = (1, 1)
     let shown = false
@@ -467,6 +499,7 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
             order = .Whole
             rate = .None
             tags = freemix.video.DeepTags {}
+            location = ""
             width = 0
             sar = (1, 1)
             index = try std.num.parse_u64(line[6..])
@@ -497,6 +530,8 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
                 out.deep = freemix.video.DeepSignal.of(tags)
                 out.rgba = clip_rgba(tags)
                 out.tight = freemix.video.deep_tight(tags.pixel)
+                out.siting = clip_siting(tags.pixel, location)
+                out.quick = quick_format(tags.pixel)
                 out.width = width
                 out.height = tags.height
                 out.sar_num = sar.0
@@ -514,16 +549,8 @@ priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
             sar = pixel_shape(line[20..])
         } else if line.starts_with("height=") {
             tags.height = std.num.parse_u64(line[7..]) ?? 0
-        } else if line.starts_with("pix_fmt=") {
-            tags.pixel = line[8..].clone()
-        } else if line.starts_with("color_range=") {
-            tags.range = line[12..].clone()
-        } else if line.starts_with("color_space=") {
-            tags.space = line[12..].clone()
-        } else if line.starts_with("color_transfer=") {
-            tags.transfer = line[15..].clone()
-        } else if line.starts_with("color_primaries=") {
-            tags.primaries = line[16..].clone()
+        } else if color_word(line, mut tags, mut location) {
+            continue
         } else if line.starts_with("avg_frame_rate=") {
             rate = file_rate(line[15..])
         } else if line.starts_with("r_frame_rate=") {
@@ -576,6 +603,9 @@ priv fn mentions(log: str, words: Vec<str>) -> bool {
 
 priv fn classify(log: str, code: u8) -> SourceError {
     if mentions(log, ["matches no streams", "did not match any stream"]) { return .MissingStream }
+    // An FFmpeg that was built without a filter the show needs. Trying again does not help. It says the second when the
+    // filter was given an option without its name, as in `fps=25`: only the filter would know what that is.
+    if mentions(log, ["No such filter", "No option name near"]) { return .MissingTool }
     if mentions(log, ["certificate failed verification", "certificate verify failed", "does not match hostname", "verify peer certificate"]) {
         return .Untrusted
     }

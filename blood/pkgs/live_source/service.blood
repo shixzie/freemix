@@ -225,6 +225,7 @@ priv fn status_of(s: Source) -> SourceStatus {
         channels, device_latency: s.device_latency, device_priority: s.device_priority, device_sync: device_sync(s),
         tls_unchecked: s.spec.input is .Url(url) && (tls_unchecked(url) || (s.listed && url.starts_with("https://")))
         parked: s.parked
+        camera: camera_mode(s)
     }
 }
 
@@ -436,6 +437,14 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
         state.with { mut t =>
             let i = index_of(t, id)?
             status_of(t.sources[i])
+        }
+    }
+
+    fn note(id: u64) -> Option<str> {
+        state.with { mut t =>
+            let said: Option<str> = .None
+            for i in 0..t.sources.len() { if t.sources[i].id == id { said = t.sources[i].note.take() } }
+            said
         }
     }
 

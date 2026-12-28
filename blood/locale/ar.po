@@ -8489,6 +8489,10 @@ msgctxt "cli.859f1462afde"
 msgid "interlaced sources"
 msgstr "المصادر المتشابكة"
 
+msgctxt "cli.45ef42a2c19e"
+msgid "network inputs"
+msgstr "مداخل الشبكة"
+
 msgctxt "cli.c1b2d0837d91"
 msgid "recordings with several audio tracks"
 msgstr "التسجيلات ذات المسارات الصوتية المتعددة"
@@ -34152,6 +34156,10 @@ msgstr "لم تعد وحدة هذا البرنامج النصي موجودة ف�
 msgctxt "studio.83ef74b4bb32"
 msgid "The module of this script is damaged in the project folder. Save the .wasm file again."
 msgstr "وحدة هذا البرنامج النصي تالفة في مجلد المشروع. احفظ ملف .wasm مجددًا."
+
+msgctxt "studio.4678fc1a291c"
+msgid "The server cannot read the module of this script from the project folder at the moment. If this stays, save the .wasm file again."
+msgstr "يتعذر على الخادم حاليًا قراءة وحدة هذا البرنامج النصي من مجلد المشروع. إذا استمر ذلك، فاحفظ ملف .wasm مجددًا."
 
 msgctxt "studio.0ae213722faf"
 msgid "The script does not describe its module. Save the .wasm file again."

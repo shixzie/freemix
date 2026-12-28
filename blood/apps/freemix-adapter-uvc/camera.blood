@@ -371,7 +371,7 @@ pub fn converted(from: freemix.io.CapturePixelFormat, got: freemix.io.V4l2Pictur
             rgba = rows(data, w * 4, h, got.stride)?
             freemix.video.camera_pixels_inplace(mut rgba, true, true)
         }
-        if pixel == .Nv12 { return freemix.video.rgba8_to_nv12(rgba, w.to_u32(), h.to_u32(), meta)? }
+        if pixel == .Nv12 { return freemix.video.rgba8_to_nv12(rgba, w.to_u32(), h.to_u32(), meta, .Left)? }
         if pixel == .Bgra8 { freemix.video.swap_rb_inplace(mut rgba) }
         return rgba
     }

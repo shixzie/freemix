@@ -92,6 +92,76 @@ matrix and a known range. FFmpeg expands the input to full-range RGBA.
 The playlist tests cover limited-range linear and full-range sRGB bars
 in FFV1/Matroska and H.264/MP4.
 
+Color is read where the file places it. FreeMix takes the chroma location from
+ffprobe: left for most H.264, HEVC and MPEG-2, center for Motion JPEG, top
+left for many HDR masters. A file that names none is read as left-sited, or as
+centered if it has a full-range `yuvj` format. Rotated clips keep their color
+in place; rotated streams do not, see below. Two kinds of file that need no
+scaling keep their color off: 8-bit 4:2:2 files by half a pixel, because
+moving it would take 2.3 ms a picture, and 4:2:0 files of odd width by about
+one pixel.
+
+SRT, UDP, RTMP and HLS inputs are read as left-sited. The exception is a
+stream that is marked as rotated. FFmpeg turns it before FreeMix's filters see
+it, and they cannot tell. After a half turn its color lies one pixel to the
+left. After a quarter turn it lies half a pixel to the left and, as before
+this correction, half a pixel up or down. A 4:2:0 stream that has to be scaled
+carries half as many lines of color as the canvas has, like any 4:2:0 picture
+of that size. RTSP and other web addresses are read as centered, because they
+can be Motion JPEG cameras.
+
+What this costs, in ms of processor time for each picture on a canvas of
+1920x1080, without decoding. Measured on 28 December 2026 with FFmpeg 9.1 on
+one core of an ARM server (Neoverse N1) that was busy with other work; best of
+5 or 6 runs. Everything in the table is spent in the FFmpeg process of the
+input or output, not in the show. Two paths are not in the table, because they
+are not measured yet, and they are paid by the show itself: NV12 pictures for
+a device bridge, and NV12 pictures of the capture relay. NV12 pictures from a
+device bridge are paid by the bridge's adapter, or by the show if the adapter
+does not convert them. On a UHD canvas expect about four times the difference
+where a picture fills the canvas without scaling. That is an estimate from the
+number of pixels, not a measurement. The filters cannot see how many bits a
+stream has, so 10-bit 4:2:0 and 4:2:2 streams pay more than they would have
+to.
+
+| Picture | Format | Size | Before | After | Difference, best / median |
+|---|---|---|---|---|---|
+| Recording, stream, HLS (H.264, H.265) | RGBA | 1920x1080 | 7.45 | 7.84 | +0.39 / +0.30 |
+| The same with a hardware encoder | RGBA | 1920x1080 | 7.66 | 7.91 | +0.25 / +0.36 |
+| 8-bit 4:2:2 editing formats | RGBA | 1920x1080 | 6.95 | 7.76 | +0.81 / +0.81 |
+| Recording or HLS rung of 1280x720 | RGBA | 1920x1080 | 15.08 | 14.80 | -0.28 / -0.20 |
+| File | 8-bit 4:2:0 | 1920x1080 | 1.82 | 3.31 | +1.49 / +1.49 |
+| File with bars | 8-bit 4:2:0 | 1920x800 | 1.49 | 2.59 | +1.10 / +1.03 |
+| File, turned or sited above | 8-bit 4:2:0 | 1920x1080 | 1.80 | 3.31 | +1.50 / +1.51 |
+| File with 4:3 pixels | 8-bit 4:2:0 | 1440x1080 | 5.38 | 5.33 | -0.05 / -0.05 |
+| File, scaled | 8-bit 4:2:0 | 1280x720 | 16.10 | 16.17 | +0.07 / -0.01 |
+| File, scaled | 8-bit 4:2:0 | 3840x2160 | 25.08 | 25.34 | +0.25 / +0.22 |
+| File | 10-bit 4:2:0 | 1920x1080 | 14.75 | 14.85 | +0.10 / +0.01 |
+| File, left half a pixel late | 8-bit 4:2:2 | 1920x1080 | 1.90 | 1.90 | -0.00 / +0.02 |
+| File | 10-bit 4:2:2 | 1920x1080 | 10.13 | 10.15 | +0.01 / -0.05 |
+| DVD | 8-bit 4:2:0 | 720x576 | 13.49 | 13.43 | -0.05 / -0.03 |
+| DeckLink input, BGRA | 8-bit 4:2:2 | 1920x1080 | 9.36 | 9.30 | -0.06 / -0.14 |
+| DeckLink output, BGRA | BGRA | 1920x1080 | 8.78 | 9.44 | +0.66 / +0.70 |
+| Stream | 8-bit 4:2:0 | 1920x1080 | 1.79 | 3.21 | +1.42 / +1.35 |
+| Stream | 8-bit 4:2:0 | 1280x720 | 16.10 | 5.61 | -10.50 / -10.36 |
+| Stream | 8-bit 4:2:0 | 3840x2160 | 25.07 | 15.01 | -10.06 / -10.05 |
+| Stream with 4:3 pixels | 8-bit 4:2:0 | 1440x1080 | 5.21 | 5.90 | +0.69 / +0.65 |
+| Stream | 10-bit 4:2:0 | 1920x1080 | 14.47 | 16.59 | +2.12 / +2.06 |
+| Stream | 10-bit 4:2:0 | 3840x2160 | 30.78 | 34.62 | +3.84 / +4.04 |
+| Stream | 8-bit 4:2:2 | 1920x1080 | 1.83 | 4.17 | +2.34 / +2.36 |
+| Stream | 10-bit 4:2:2 | 1920x1080 | 9.91 | 13.02 | +3.11 / +3.13 |
+| Stream | 10-bit 4:2:2 | 3840x2160 | 44.28 | 37.16 | -7.12 / -7.16 |
+| Stream | 10-bit 4:2:0 | 1280x720 | 16.53 | 19.97 | +3.44 / +3.41 |
+
+Recordings, ISO files, replays and saved clips made by a FreeMix without this
+correction have centered chroma and do not say so. They are now read as
+left-sited, like other H.264, so their color lies half a pixel early when
+they are played. New recordings are right. To correct an old H.264 file,
+write its true location into it without encoding it again:
+`ffmpeg -i old.mp4 -map 0 -c copy -bsf:v h264_metadata=chroma_sample_loc_type=1 fixed.mp4`
+(for H.265, `hevc_metadata` with the same option). Import the new file as a
+clip; do not replace a file inside a project, whose size is recorded.
+
 Audio tests cover WAV (including BWF and RF64), Wave64, AIFF, CAF, AU,
 FLAC, ALAC in M4A, MP3, AAC in M4A and ADTS, Opus, Ogg Vorbis, WMA v2,
 AC-3, E-AC-3, DTS and narrowband AMR. The AMR test checks resampling and
@@ -107,6 +177,13 @@ Program recording accepts MP4 or MKV and H.264 or HEVC, with AAC audio.
 Use MP4 for managed recording and recovery. ISO recording, direct capture
 and live delay clips require MP4. Playback support does not imply that a
 format can be recorded.
+
+Recordings and streams are left-sited in 4:2:0 and 4:2:2, the default of
+H.264, HEVC, MPEG-2 and DNxHR. libx265 says so in the stream. libx264 leaves
+the field out when it is left. FreeMix names the siting to the hardware
+encoders too, but not every one of them writes it. Players take a stream
+without the field for left-sited. FFmpeg 9.1 also writes it into Matroska
+files. Versions 5.1 to 8.0 do not, so FFV1 files from them name no siting.
 
 For a lossless copy of the 8-bit Program picture, use
 `--record-program-2 /path/to/show.mkv --record-codec-2 ffv1`. The second

@@ -471,7 +471,7 @@ priv fn device_output_config(b: DeviceBridge, id: u64) -> Option<freemix.io.Brid
 priv fn lane_pixels(c: freemix.io.BridgeConfig, fill: [u8], key: Option<view freemix.types.RawVideo>) -> Option<Vec<u8>> {
     if c.pixel == .Nv12 {
         return match (try freemix.video.rgba8_to_nv12(
-            fill, c.mode.width.to_u32(), c.mode.height.to_u32(), freemix.types.BT709_LIMITED)) {
+            fill, c.mode.width.to_u32(), c.mode.height.to_u32(), freemix.types.BT709_LIMITED, .Left)) {
             .Ok(data) => .Some(move data), .Err(_) => .None,
         }
     }
