@@ -42,6 +42,11 @@ priv fn camera_status_title(s: DeckSession, c: freemix.protocol.PtzDeskCamera) -
     out
 }
 
+/// The status while no camera is driven.
+priv fn camera_missing_title(choice: CameraChoice, listed: u64, status: str) -> str {
+    if choice.gone && listed > 0 { "The chosen camera is gone. Choose a camera." } else { status.clone() }
+}
+
 priv fn stick_title(stick: CameraStick, driving: bool) -> str {
     if stick.interrupted { return "Joystick off. Check the camera and controller, then enable again." }
     if stick.target.is_none() { return "Choose a camera and speed, then enable one connected dual-stick controller." }
@@ -96,6 +101,7 @@ priv fn camera_words() -> Vec<(str, str)> {
         ("Connecting to camera desk", "Conectando al control de cámaras"),
         ("No cameras granted at launch", "No se autorizaron cámaras al iniciar"),
         ("Waiting for camera", "Esperando a la cámara"),
+        ("The chosen camera is gone. Choose a camera.", "La cámara elegida ya no está. Elige una cámara."),
         ("Input closed", "Entrada cerrada"),
         ("Input replaced", "Entrada sustituida"),
         ("Camera disconnected", "Cámara desconectada"),
