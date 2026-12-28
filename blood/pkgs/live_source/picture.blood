@@ -22,7 +22,7 @@ priv enum Turn {
 }
 
 /// Whether rows become columns.
-priv fn Turn.sideways(t: Turn) -> bool { t is .Clockwise | .CounterClockwise | .Transpose | .AntiTranspose }
+priv fn turned_sideways(t: Turn) -> bool { t is .Clockwise | .CounterClockwise | .Transpose | .AntiTranspose }
 
 priv fn turn_filter(t: Turn) -> str {
     match t {
@@ -106,6 +106,10 @@ priv struct Picture {
     /// Hand over all bits of the file. None is RGBA8.
     deep: Option<freemix.video.DeepSignal> = .None
     rgba: Option<freemix.types.ColorMetadata> = .None
+    /// Of the stored picture.
+    siting: Siting = Siting {}
+    /// FFmpeg makes RGBA of it by its quick way.
+    quick: bool = false
 }
 
 /// The last filters: the pixel layout of the pipe, and transparent bars around the picture.
@@ -138,7 +142,9 @@ priv fn doubled(c: Canvas, file: Option<freemix.types.FrameRate>) -> bool {
 priv fn picture_of(found: Streams, c: Canvas, tool: Deinterlacer) -> Picture {
     // FFmpeg's own turn would come first and spoil the fields.
     let fields: Fields = if found.turn == .Auto && found.turned { .Whole } else { found.fields }
-    Picture { download: found.download, alpha: found.alpha, turn: found.turn, fields, deinterlacer: tool, both: doubled(c, found.frame_rate),
+    // Nor is it known where such a turn leaves the chroma.
+    let siting = if found.turn == .Auto && found.turned { Siting {} } else { found.siting }
+    Picture { siting, quick: found.quick && !c.deep && exact(found, c), download: found.download, alpha: found.alpha, turn: found.turn, fields, deinterlacer: tool, both: doubled(c, found.frame_rate),
         deep: if c.deep { deep_of(found, c) } else { .None },
         rgba: if c.deep { found.rgba } else { .None } }
 }
@@ -150,13 +156,19 @@ priv fn deep_of(found: Streams, c: Canvas) -> Option<freemix.video.DeepSignal> {
     .Some(signal)
 }
 
+/// Whether the upright picture has the canvas's size, pixel for pixel.
+priv fn exact(found: Streams, c: Canvas) -> bool {
+    let (w, h) = if turned_sideways(found.turn) { (found.height, found.width) } else { (found.width, found.height) }
+    found.sar_num == found.sar_den && w == c.width && h == c.height
+}
+
 /// Whether the upright picture covers the canvas to the last pixel. An odd canvas has half a chroma sample.
 priv fn fills(found: Streams, c: Canvas) -> bool {
     if found.width == 0 || found.height == 0 || c.width % 2 == 1 || c.height % 2 == 1 { return false }
     if found.turned && found.turn == .Auto { return false }
     let wide = found.width * found.sar_num
     if wide % found.sar_den != 0 { return false }
-    let (w, h) = if found.turn.sideways() { (found.height, wide / found.sar_den) } else { (wide / found.sar_den, found.height) }
+    let (w, h) = if turned_sideways(found.turn) { (found.height, wide / found.sar_den) } else { (wide / found.sar_den, found.height) }
     w * c.height == h * c.width
 }
 

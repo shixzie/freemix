@@ -92,6 +92,18 @@ matrix and a known range. FFmpeg expands the input to full-range RGBA.
 The playlist tests cover limited-range linear and full-range sRGB bars
 in FFV1/Matroska and H.264/MP4.
 
+Color is read where the file places it. FreeMix takes the chroma location
+from ffprobe: left for most H.264, HEVC and MPEG-2, center for Motion JPEG,
+top left for many HDR masters. A file that names none is read as left-sited,
+or as centered if it has a full-range `yuvj` format. Rotated clips keep
+their color in place. For 8-bit 4:2:0 files of the canvas's own size this
+takes about 1.5 ms more processor time for each 1080p picture on one ARM
+server core, in the FFmpeg process. Other files cost what they did. 8-bit
+4:2:2 files of the canvas's own size keep their color half a pixel late,
+because moving it would take 2.3 ms. SRT, UDP, RTMP and HLS inputs are read as
+left-sited. RTSP and other web addresses are read as
+centered, because they can be Motion JPEG cameras.
+
 Audio tests cover WAV (including BWF and RF64), Wave64, AIFF, CAF, AU,
 FLAC, ALAC in M4A, MP3, AAC in M4A and ADTS, Opus, Ogg Vorbis, WMA v2,
 AC-3, E-AC-3, DTS and narrowband AMR. The AMR test checks resampling and
@@ -107,6 +119,12 @@ Program recording accepts MP4 or MKV and H.264 or HEVC, with AAC audio.
 Use MP4 for managed recording and recovery. ISO recording, direct capture
 and live delay clips require MP4. Playback support does not imply that a
 format can be recorded.
+
+Recordings and streams are left-sited in 4:2:0 and 4:2:2, the default of
+H.264, HEVC, MPEG-2 and DNxHR. libx265 says so in the stream. libx264 leaves
+the field out when it is left, and FreeMix does not ask the hardware encoders
+for it; players then assume left. FFmpeg 9.1 also writes it into Matroska
+files. Versions 5.1 to 8.0 do not, so FFV1 files from them name no siting.
 
 For a lossless copy of the 8-bit Program picture, use
 `--record-program-2 /path/to/show.mkv --record-codec-2 ffv1`. The second

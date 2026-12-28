@@ -1,0 +1,218 @@
+namespace freemix.live_source
+
+// Real files whose chroma sits in each of the usual places, played through the product's own chain. The clips
+// are sited by FFmpeg's scaler with stated positions, so what each file says about itself is true.
+
+/// Red and blue bars whose edges stand on even and on odd lines or columns in turn.
+priv fn sited_red(at: u64) -> bool { at % 25 < 12 }
+
+/// Along which side of the shown picture the bars follow each other, and from which end.
+@derive(Copy, Eq, Show)
+priv enum BarsRun { Right, Left, Down, Up }
+
+priv struct SitedClip {
+    name: str
+    /// The clip before any turn; the longer side has the bars.
+    width: u64 = 256
+    height: u64 = 64
+    pixel: str = "yuv420p"
+    /// Where the scaler puts the samples.
+    at: str = "out_h_chr_pos=0:out_v_chr_pos=128"
+    coder: str
+    rotate: u64 = 0
+    run: BarsRun = .Right
+    deep: bool = false
+    /// How much larger the canvas is.
+    zoom: u64 = 1
+}
+
+/// How many pixels of the file late the edges of `seen` are, whose values run from `low` to `high`.
+priv fn edges_late(seen: [f64], low: f64, high: f64, backwards: bool, zoom: u64) -> f64 {
+    let n = seen.len()
+    let ideal: Vec<f64> = []
+    for i in 0..n { ideal.push(if sited_red((if backwards { n - 1 - i } else { i }) / zoom) { high } else { low }) }
+    let (total, edges) = (0.0f64, 0.0f64)
+    let reach = 6 * zoom - 1
+    for i in 8 * zoom..n - 8 * zoom {
+        let step = ideal[i] - ideal[i - 1]
+        if step == 0.0 { continue }
+        let missing = 0.0f64
+        for k in i - reach..i + reach { missing += ideal[k] - seen[k] }
+        total += missing / step
+        edges += 1.0
+    }
+    total / edges / zoom.to_f64()
+}
+
+priv fn make_sited(path: str, clip: SitedClip) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let flat = if clip.rotate == 0 { path.clone() } else { "${path}.flat.mov" }
+    let along = if clip.width > clip.height { "X" } else { "Y" }
+    let range = if clip.pixel.starts_with("yuvj") { "pc" } else { "tv" }
+    let filter = "nullsrc=s=${clip.width}x${clip.height}:r=25:d=0.2,format=gbrp,geq=r='255*lt(mod(${along},25),12)':g=0:b='255*gte(mod(${along},25),12)',scale=flags=bilinear+full_chroma_inp:out_color_matrix=bt709:out_range=${range}:${clip.at},format=${clip.pixel},setparams=range=${range}:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", filter]
+    for word in clip.coder.split(" ") { args.push(word.clone()) }
+    args.push(flat.clone())
+    if !run("ffmpeg", args)? { return false }
+    if clip.rotate == 0 { return true }
+    run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-display_rotation:v:0", "${clip.rotate}", "-i", flat, "-c", "copy", path.clone()])?
+}
+
+/// The first picture as the show gets it.
+priv fn first_picture(path: str, c: Canvas) -> freemix.types.RawVideo needs { Sources, std.sys.Clock } fails { SourceError } {
+    let id = Sources.open(SourceSpec { input: clips([path.clone()], false), video: .Some(c) })?
+    for _ in 0..5000 {
+        Sources.poll(20)
+        let block = Sources.read(id, 0)?
+        if block.image is .Some(f) {
+            let shown = f.clone()
+            Sources.close(id)?
+            return shown
+        }
+        if block.state is .Ended | .Failed { .. } { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    Sources.close(id)?
+    fail SourceError.Stalled
+}
+
+test "chroma siting: every file shows its colour edges where they were, wherever its chroma sits and however it is turned" {
+    provide { Host, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        if !format_tools()? { return }
+        let dir = std.test.TempDir.with_prefix("fmsited")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let x264 = "-c:v libx264 -qp 0"
+        let prores = "-c:v prores_ks -profile:v 3"
+        let ffv1 = "-c:v ffv1"
+        let across = "out_h_chr_pos=0"
+        let clips_made: Vec<SitedClip> = [
+            SitedClip { name: "left.mp4", coder: x264.clone() },
+            SitedClip { name: "center.mp4", at: "out_h_chr_pos=128:out_v_chr_pos=128", coder: "${x264} -x264-params chromaloc=1" },
+            SitedClip { name: "topleft.mp4", width: 64, height: 256, at: "out_h_chr_pos=0:out_v_chr_pos=0", coder: "${x264} -x264-params chromaloc=2", run: .Down },
+            SitedClip { name: "small.mp4", coder: x264.clone(), zoom: 2 },
+            SitedClip { name: "half-width.mp4", pixel: "yuv422p", at: across.clone(), coder: x264.clone(), zoom: 2 },
+            SitedClip { name: "motion.avi", pixel: "yuvj420p", at: "out_h_chr_pos=128:out_v_chr_pos=128", coder: "-c:v mjpeg -q:v 1" },
+            SitedClip { name: "prores.mov", pixel: "yuv422p10le", at: across.clone(), coder: prores.clone() },
+            SitedClip { name: "half.mov", coder: x264.clone(), rotate: 180, run: .Left },
+            SitedClip { name: "quarter.mov", coder: x264.clone(), rotate: 270, run: .Down },
+            SitedClip { name: "three.mov", coder: x264.clone(), rotate: 90, run: .Up },
+            SitedClip { name: "prores-quarter.mov", pixel: "yuv422p10le", at: across.clone(), coder: prores.clone(), rotate: 270, run: .Down },
+            SitedClip { name: "deep.mov", pixel: "yuv422p10le", at: across.clone(), coder: prores.clone(), deep: true },
+            SitedClip { name: "deep-quarter.mov", pixel: "yuv422p10le", at: across.clone(), coder: prores.clone(), rotate: 270, run: .Down, deep: true },
+            SitedClip { name: "deep-left.mov", pixel: "yuv420p10le", coder: ffv1.clone(), deep: true },
+            SitedClip { name: "deep-turned.mov", pixel: "yuv420p10le", coder: ffv1.clone(), rotate: 90, run: .Up, deep: true },
+        ]
+        let late: Vec<str> = []
+        for clip in clips_made {
+            let path = std.path.join(std.test.TempDir.path(dir), clip.name)
+            if !make_sited(path, clip)? {
+                std.sys.Stdio.eprintln("chroma siting ${clip.name}: skipped, this FFmpeg cannot write it")
+                continue
+            }
+            let upright = clip.rotate % 180 == 0
+            let c = Canvas { width: (if upright { clip.width } else { clip.height }) * clip.zoom, height: (if upright { clip.height } else { clip.width }) * clip.zoom, rate: freemix.types.FPS_25, deep: clip.deep }
+            let f = first_picture(path, c)?
+            let line: Vec<f64> = []
+            let sideways = clip.run is .Right | .Left
+            let row: Vec<f32> = Vec.filled(c.width * 4, 0.0f32)
+            for i in 0..(if sideways { c.width } else { c.height }) {
+                let (x, y) = if sideways { (i, c.height / 2) } else { (c.width / 2, i) }
+                if clip.deep {
+                    assert freemix.video.float_is_ycbcr(f.format.pixel)
+                    freemix.video.float_signal_row(f, y, f.format.color.range, .Left, mut row)?
+                    line.push(row[x * 4 + 2].to_f64())
+                } else {
+                    let at = (y * c.width + x) * 4
+                    line.push(f.data[at].to_f64() - f.data[at + 2].to_f64())
+                }
+            }
+            // Cr of pure red is 0.5 and of pure blue -0.0458 in Rec. 709.
+            let shift = if clip.deep { edges_late(line, -0.0458, 0.5, clip.run is .Left | .Up, clip.zoom) } else { edges_late(line, -255.0, 255.0, clip.run is .Left | .Up, clip.zoom) }
+            std.sys.Stdio.eprintln("chroma siting ${clip.name}: ${f.format.pixel}, edges ${shift} pixels late")
+            if shift.abs() >= 0.05 { late.push(clip.name.clone()) }
+        }
+        assert late == Vec.new<str>()
+    } } }
+}
+
+priv fn sited_probe(pixel: str, location: str, turn: str = "") -> Streams {
+    let place = if location.is_empty() { "" } else { "chroma_location=${location}\n" }
+    parse_probe("index=0\ncodec_type=video\nwidth=1920\nheight=1080\nsample_aspect_ratio=1:1\npix_fmt=${pixel}\n${place}DISPOSITION:attached_pic=0\n${turn}", .None)
+}
+
+priv fn sited_chain(found: Streams, deep: bool) -> str fails { SourceError } {
+    let c = Canvas { width: 1920, height: 1080, rate: freemix.types.FPS_25, deep }
+    if turned_sideways(found.turn) { c = Canvas { width: 1080, height: 1920, rate: freemix.types.FPS_25, deep } }
+    let args = decode_args(SourceSpec { input: clips(["a.mov"], false), video: .Some(c) }, 0, Span { at_us: 0 }, true, false, 2, picture_of(found, c, .Missing))?
+    for i in 1..args.len() { if args[i - 1] == "-vf" { return args[i].clone() } }
+    ""
+}
+
+test "chroma siting: a clip's place is read from its probe and named to the scaler" {
+    for (pixel, location, across, down) in [
+        ("yuv420p", "left", 0u64, 128u64), ("yuv420p", "center", 128, 128), ("yuv420p10le", "topleft", 0, 0), ("nv12", "top", 128, 0),
+        ("p010le", "bottomleft", 0, 256), ("yuva420p", "bottom", 128, 256), ("yuv420p", "unspecified", 0, 128), ("yuv420p", "", 0, 128), ("yuvj420p", "unspecified", 128, 128),
+    ] { assert sited_probe(pixel, location).siting == (Siting { across: .Some(across), down: .Some(down) }) }
+    assert sited_probe("yuv422p10le", "unspecified").siting == (Siting { across: .Some(0), down: .None })
+    assert sited_probe("yuvj422p", "center").siting == (Siting { across: .Some(128), down: .None })
+    for pixel in ["yuv444p", "rgb24", "gbrp10le", "gray", "yuv411p", "pal8", ""] { assert !siting_known(sited_probe(pixel, "left").siting) }
+
+    // The scaler's quick way takes chroma for centred, so it is moved there first.
+    let quarter = "blend=c1_opacity=0.75:c2_opacity=0.75"
+    let left = sited_chain(sited_probe("yuv420p", "left"), false)?
+    assert left.contains(":start_time=0,split[ca][cb];[cb]crop=iw-2:ih-0:2:0:exact=1,pad=iw+2:ih+0:0:0,fillborders=right=2:mode=smear[cs];[ca][cs]${quarter},scale=iw*sar:ih:in_h_chr_pos=128:in_v_chr_pos=128:out_h_chr_pos=128:out_v_chr_pos=128,setsar=1,")
+    assert left.contains("decrease:in_h_chr_pos=128:in_v_chr_pos=128,format=rgba")
+    assert sited_chain(sited_probe("yuv420p", "topleft"), false)?.contains("crop=iw-2:ih-2:2:2:exact=1,pad=iw+2:ih+2:0:0,fillborders=right=2:bottom=2:mode=smear[cs]")
+    assert sited_chain(sited_probe("yuv420p", "bottomleft"), false)?.contains("crop=iw-2:ih-2:2:0:exact=1,pad=iw+2:ih+2:0:2,fillborders=right=2:top=2:mode=smear[cs]")
+    // Nothing to move, 4:2:2 (which is left where it is for its cost), or no quick way: ten bits, another size, pixels that are not square, a linear show.
+    for (pixel, place) in [("yuvj420p", "center"), ("yuv420p", "center"), ("rgb24", ""), ("yuv444p", "left"), ("yuv422p", "left"), ("yuv420p10le", "left"), ("yuv422p10le", "")] {
+        assert !sited_chain(sited_probe(pixel, place), false)?.contains("blend")
+    }
+    let small = sited_probe("yuv420p", "left")
+    small.width = 1280
+    small.height = 720
+    let wide = sited_probe("yuv420p", "left")
+    wide.sar_num = 4
+    wide.sar_den = 3
+    for found in [small, wide] {
+        let chain = sited_chain(found, false)?
+        assert !chain.contains("blend") && chain.contains("decrease:in_h_chr_pos=0:in_v_chr_pos=128,format=rgba")
+        // Squaring the pixels keeps the chroma where it is.
+        assert chain.contains("scale=iw*sar:ih:in_h_chr_pos=0:in_v_chr_pos=128:out_h_chr_pos=0:out_v_chr_pos=128,setsar=1,")
+    }
+    assert !sited_chain(sited_probe("yuv420p", "left"), true)?.contains("blend")
+    // A picture with chroma at full size is scaled as ever.
+    assert sited_chain(sited_probe("rgb24", ""), false)?.contains("scale=iw*sar:ih,setsar=1,scale=1920:1080:force_original_aspect_ratio=decrease,format=rgba")
+    // A stream says nothing before it is open. What carries it does, unless it can be a Motion JPEG camera.
+    let moved = ":start_time=0,split=3[ca][cb][cc];[ca]crop=iw-2:ih:0:0:exact=1[cd];[cb]crop=iw-2:ih:2*(hsub-1):0:exact=1[ce];[cc]crop=2:ih:iw-2:0:exact=1[cf];[cd][ce]${quarter}[cg];[cg][cf]hstack,scale=iw*sar:ih:in_h_chr_pos=128:out_h_chr_pos=128,"
+    for (url, sure) in [("srt://h:1", true), ("udp://h:1", true), ("rtmp://h/a/b", true), ("https://h/a.m3u8", true), ("http://h/video", false), ("rtsp://h/a", false)] {
+        let args = decode_args(SourceSpec { input: .Url(url.clone()), video: .Some(SMALL) }, 0, Span { at_us: 0 }, true, false)?
+        assert args.any { a => a.contains("force_original_aspect_ratio") && a.contains(moved) == sure && a.contains("chr_pos") == sure }
+    }
+}
+
+test "chroma siting: a turn takes the chroma along, and back" {
+    let s = Siting { across: .Some(0), down: .Some(128) }
+    for (turn, across, down) in [(Turn.None, 0u64, 128u64), (.FlipH, 256, 128), (.FlipV, 0, 128), (.Half, 256, 128), (.Clockwise, 128, 0), (.CounterClockwise, 128, 256), (.Transpose, 128, 0), (.AntiTranspose, 128, 256)] {
+        assert siting_turned(s, turn) == (Siting { across: .Some(across), down: .Some(down) })
+    }
+    let odd = Siting { across: .Some(0), down: .Some(256) }
+    for (turn, back) in [(Turn.FlipH, Turn.FlipH), (.FlipV, .FlipV), (.Half, .Half), (.Clockwise, .CounterClockwise), (.Transpose, .Transpose), (.AntiTranspose, .AntiTranspose)] {
+        assert siting_turned(siting_turned(odd, turn), back) == odd
+    }
+    let clockwise = "TAG:rotate=90\n"
+    assert sited_chain(sited_probe("yuv420p", "left", clockwise), false)?.contains("crop=iw-0:ih-2:0:2:exact=1,pad=iw+0:ih+2:0:0,fillborders=bottom=2:mode=smear[cs]")
+    // 4:2:2 becomes 4:4:4 before it is laid on its side.
+    let side = sited_chain(sited_probe("yuv422p10le", "unspecified", clockwise), true)?
+    assert side.starts_with("scale=in_h_chr_pos=0,transpose=clock,") && side.contains("decrease:out_h_chr_pos=0,format=yuv422p10le,")
+    // An angle that is no quarter turn leaves the chroma where only FFmpeg knows.
+    let odd_angle = picture_of(sited_probe("yuv420p", "left", matrix_text(1, 1, -1, 1)), SMALL, .Missing)
+    assert !siting_known(odd_angle.siting)
+}
+
+test "chroma siting: 10-bit 4:2:0 is moved to the left only when it lies elsewhere" {
+    let straight = sited_chain(sited_probe("yuv420p10le", "left"), true)?
+    assert !straight.contains("yuv420p12le") && straight.contains("in_h_chr_pos=0:in_v_chr_pos=128:out_h_chr_pos=0:out_v_chr_pos=128,format=yuv420p10le,")
+    let disc = sited_chain(sited_probe("yuv420p10le", "topleft"), true)?
+    assert disc.contains("setsar=1,format=yuv420p12le,scale=1920:1080:") && disc.contains("in_h_chr_pos=0:in_v_chr_pos=0:out_h_chr_pos=0:out_v_chr_pos=128,format=yuv420p10le,")
+    assert sited_chain(sited_probe("yuv420p10le", "left", "TAG:rotate=90\n"), true)?.contains("format=yuv420p12le,")
+}
