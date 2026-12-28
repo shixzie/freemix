@@ -48,7 +48,7 @@ pub service DaemonMaintenance {
         -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError }
     fn revision() -> u64
     /// Whether a command that waits for the disk may set one of these.
-    fn holds_faders(_faders: [freemix.automation.SurfaceFader]) -> bool { false }
+    fn holds_faders(_controls: [(bool, freemix.automation.SurfaceFader)]) -> bool { false }
     /// The commands since the last call that may have set faders. The next ones come with what the show has for `_watch`.
     fn lighting_landings(move _watch: Vec<freemix.automation.SurfaceFader>) -> Vec<LightingLanding> { [] }
     fn plan_files(files: [ImportFile], caller: freemix.ingress.CallerContext,
@@ -686,8 +686,8 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn revision() -> u64 {
         state.with { core => freemix.control.ControlCore.revision(core) }
     }
-    fn holds_faders(faders: [freemix.automation.SurfaceFader]) -> bool {
-        desk.with { d => d.waiting.any { call => may_set_faders(call.caller, call.command, faders) } }
+    fn holds_faders(controls: [(bool, freemix.automation.SurfaceFader)]) -> bool {
+        desk.with { d => d.waiting.any { call => may_set_faders(call.caller, call.command, controls) } }
     }
     fn lighting_landings(move watch: Vec<freemix.automation.SurfaceFader>) -> Vec<LightingLanding> {
         media.with { mut live =>

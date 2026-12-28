@@ -136,7 +136,12 @@ priv fn lighting_level(order: freemix.automation.SurfaceOrder) -> Option<(bool, 
 
 /// `news`: before the next exchange the queue should be told what the show has for these faders.
 @derive(Eq, Show)
-pub struct LightingLook { faders: Vec<freemix.automation.SurfaceFader>, news: bool }
+pub struct LightingLook {
+    faders: Vec<freemix.automation.SurfaceFader>
+    /// What waits of each: whether its mute, and the fader.
+    controls: Vec<(bool, freemix.automation.SurfaceFader)>
+    news: bool
+}
 
 // The last value of every control that moved, and one replaceable picture. No competing
 // writer owns the show. Release at most one command per reactor turn.
@@ -272,6 +277,11 @@ priv fn names_fader(faders: [freemix.automation.SurfaceFader], wanted: freemix.a
     false
 }
 
+priv fn names_control(controls: [(bool, freemix.automation.SurfaceFader)], wanted: (bool, freemix.automation.SurfaceFader)) -> bool {
+    for control in controls { if control == wanted { return true } }
+    false
+}
+
 /// The gain, or 1 for a mute that is on. None: no such fader.
 priv fn lighting_shown(levels: [freemix.automation.SurfaceLevel], mute: bool, fader: freemix.automation.SurfaceFader) -> Option<i32> {
     for row in levels {
@@ -368,10 +378,11 @@ pub layer LightingQueue.Live: LightingQueue {
 
     fn looks(revision: u64) -> Option<LightingLook> {
         state.with { s =>
-            let look = LightingLook { faders: [], news: s.looked != .Some(revision) }
+            let look = LightingLook { faders: [], controls: [], news: s.looked != .Some(revision) }
             for w in s.pending {
-                if lighting_level(w.order) is .Some((_, fader)) {
+                if lighting_level(w.order) is .Some((mute, fader)) {
                     if w.before.is_none() { look.news = true }
+                    look.controls.push((mute, fader))
                     if !look.faders.contains(fader) { look.faders.push(fader) }
                 }
             }
@@ -585,14 +596,16 @@ priv fn from_lighting(caller: freemix.ingress.CallerContext, command: freemix.pr
     caller.principal_id == SURFACE_PRINCIPAL_ID && command.idempotency_key.starts_with("lighting:")
 }
 
-/// Whether this command, which waits for the disk, may set one of these faders or their mutes. A level sent behind it
-/// could undo what a person has set after it came. The desk's own command counts too: one waits there, and not all 32.
+/// Whether this command, which waits for the disk, may set one of these faders or mutes. A level sent behind it could undo
+/// what a person has set after it came. A gain does not hold up the mute of the same fader: as steps of a long fade there
+/// is always one that waits, and a mute must not wait for its end. The desk's own command counts too: one waits there, and
+/// not all 32.
 priv fn may_set_faders(caller: freemix.ingress.CallerContext, command: freemix.protocol.CommandMessage,
-    faders: [freemix.automation.SurfaceFader]) -> bool {
+    controls: [(bool, freemix.automation.SurfaceFader)]) -> bool {
     if from_lighting(caller, command) { return true }
     match faders_touched(command.payload) {
         .Nothing => false,
-        .One { fader, .. } => names_fader(faders, fader),
+        .One { mute, fader, .. } => names_control(controls, (mute, fader)),
         .Several => true,
     }
 }
@@ -616,7 +629,7 @@ priv layer LightingSurface(run: u64): ControlSurface
         // The show is read when a level came or somebody changed something, and on every turn while a command that may
         // set the same faders waits for the disk.
         if LightingQueue.looks(revision) is .Some(look) {
-            held = DaemonMaintenance.holds_faders(look.faders)
+            held = DaemonMaintenance.holds_faders(look.controls)
             if look.news { LightingQueue.seen(revision, look.faders, SurfaceShow.read_surface(look.faders).levels, held) }
         }
         let .Some(item) = LightingQueue.exchange(now_ms, revision, DaemonMaintenance.lighting_picture(), held) else { return }
