@@ -20,7 +20,7 @@ priv struct CameraWindow {
     stick: CameraStick = CameraStick {}
     stick_label: TextLine
     stick_on: bool = false
-    saved: Option<CameraMark> = .None
+    choice: CameraChoice = CameraChoice {}
     selected: u64 = 0
 }
 
@@ -111,27 +111,32 @@ priv fn camera_stick_paint(mut b: CameraWindow, s: DeckSession, ready: bool, foc
     let driving = s.ptz.motion is .Some(m) && m.gesture is .Joystick(_)
     put(mut b.stick_label, stick_title(b.stick, driving))
     let free = s.ptz.motion.is_none() && !active
-    OutputKit.enable(b.inputs.view, free)
+    // A list of the last connection is no choice.
+    OutputKit.enable(b.inputs.view, free && s.ptz.page.is_some())
     OutputKit.enable(b.speeds.view, free)
 }
 
-priv fn camera_paint(mut b: CameraWindow, s: DeckSession, focused: bool) needs { OutputKit, StudioWords } {
-    let ids: Vec<u64> = []
+/// Fills the menu and returns the camera to drive.
+priv fn camera_menu_follow(mut b: CameraWindow, s: DeckSession) -> u64 needs { OutputKit, StudioWords } {
+    let shown = b.inputs.ids.clone()
+    let at = OutputKit.chosen(b.inputs.view)
+    let plan = camera_menu_plan(mut b.choice, s, shown, at)
     let names: Vec<str> = []
+    for input in plan.ids { names.push("PTZ input ${input}") }
+    menu_fill(mut b.inputs, plan.ids, names)
+    if OutputKit.chosen(b.inputs.view) != plan.at { OutputKit.choose(b.inputs.view, plan.at) }
+    plan.input
+}
+
+priv fn camera_paint(mut b: CameraWindow, s: DeckSession, focused: bool) needs { OutputKit, StudioWords } {
     let status = if s.denied { "Camera session refused" } else { "Connecting to camera desk" }
     let ready = false
     let settled = false
     if s.ptz.page is .Some(page) {
-        for c in page.cameras {
-            ids.push(c.input.value)
-            names.push("PTZ input ${c.input.value}")
-        }
-        status = if ids.is_empty() { "No cameras granted at launch" } else { "Waiting for camera" }
+        status = if page.cameras.is_empty() { "No cameras granted at launch" } else { "Waiting for camera" }
         ready = s.ptz.fresh && !page.closing && camera_control(s) && s.sent.is_none() && s.ptz.motion.is_none() && s.ptz.beat.is_some()
     }
-    menu_fill(mut b.inputs, ids, names)
-    let input = menu_id(b.inputs)
-    if camera_return(b.saved, s, input).is_none() { b.saved = .None }
+    let input = camera_menu_follow(mut b, s)
     if input != b.selected {
         b.selected = input
         OutputKit.clear_choices(b.slots.view)
@@ -143,12 +148,15 @@ priv fn camera_paint(mut b: CameraWindow, s: DeckSession, focused: bool) needs {
         settled = c.settled == .Some(true) && c.position.is_some()
         status = camera_status_title(s, c)
         camera_slots(mut b.slots, c.presets)
-    } else { ready = false }
+    } else {
+        ready = false
+        status = camera_missing_title(b.choice, s, status)
+    }
     for i in 0..b.buttons.len() {
         let allow = match i {
             8 => input != 0 && s.role.allows_transition(),
             12 => ready && !b.slots.ids.is_empty(),
-            13 => ready && b.saved.is_some(),
+            13 => ready && b.choice.mark.is_some(),
             _ => ready,
         }
         OutputKit.enable(b.buttons[i], allow)
@@ -158,7 +166,7 @@ priv fn camera_paint(mut b: CameraWindow, s: DeckSession, focused: bool) needs {
     camera_stick_paint(mut b, s, ready, focused)
     put(mut b.status, status)
     put(mut b.note, s.view.note)
-    let mark = if b.saved is .Some(m) { "Camera mark: pan ${m.at.pan}, tilt ${m.at.tilt}." }
+    let mark = if b.choice.mark is .Some(m) { "Camera mark: pan ${m.at.pan}, tilt ${m.at.tilt}." }
         else { "Remember a settled position for this selection. Camera presets stay unchanged." }
     put(mut b.mark, mark)
 }
@@ -169,7 +177,7 @@ priv fn camera_button(mut b: CameraWindow, mut s: DeckSession, i: u64, gesture: 
     if i == 8 { return stick_cancel(mut b.stick, mut s, input, now) }
     if input == 0 || input != menu_id(b.inputs) { return }
     if i == 14 {
-        if OutputKit.enabled(b.remember) && camera_mark(s, input, now) is .Some(mark) { b.saved = .Some(mark) }
+        if OutputKit.enabled(b.remember) && camera_mark(s, input, now) is .Some(mark) { b.choice.mark = .Some(mark) }
         return
     }
     if i >= b.buttons.len() || !OutputKit.enabled(b.buttons[i]) { return }
@@ -181,7 +189,7 @@ priv fn camera_button(mut b: CameraWindow, mut s: DeckSession, i: u64, gesture: 
             if slot == 0 { return }
             .Recall { input, slot: (slot - 1).to_u16() }
         },
-        13 => match camera_return(b.saved, s, input) { .Some(a) => a, .None => return },
+        13 => match camera_return(b.choice.mark, s, input) { .Some(a) => a, .None => return },
         _ => camera_nudge(input, i, menu_id(b.speeds)),
     }
     camera_press(mut s, action, gesture, now)

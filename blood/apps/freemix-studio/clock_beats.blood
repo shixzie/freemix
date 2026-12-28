@@ -38,10 +38,9 @@ priv fn clock_set_tempo(s: ClockPageState, tag: i64) -> Result<freemix.protocol.
         if clock_tempo_setup(s).is_none() { return .Err(freemix.ui.guide_text("Tempo is off.", "El tempo está apagado.")) }
         return .Ok(.Tempo { setup: .None })
     }
-    let words = std.text.split_whitespace("clock tempo ${s.tempo_text}")
-    if (try freemix.routing.parse_production_clock(words)) is .Ok(.Tempo { setup }) && setup.is_some() {
-        return .Ok(.Tempo { setup })
-    }
+    if s.tempo_conflict { return .Err(clock_tempo_choice()) }
+    let setup = clock_tempo_read(s.tempo_text)
+    if setup.is_some() { return .Ok(.Tempo { setup }) }
     .Err(freemix.ui.guide_text("Enter 20–300 BPM, then beats=4 bars=4 midi=off, in or out.", "Escribe 20–300 BPM y luego beats=4 bars=4 midi=off, in u out."))
 }
 

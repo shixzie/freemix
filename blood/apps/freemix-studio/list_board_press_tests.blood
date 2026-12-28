@@ -1,0 +1,94 @@
+namespace freemix_studio_main
+
+// A press and an event of the show that cross on the way. `lblt_*` script the
+// server as in the other tests of this session.
+
+test "list board: a press that crosses a take of another input goes out once, at the new revision" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = lblt_open(.Operator)?
+        let .Some(operation) = lbt_press(mut r.port.state, r.port.data, LB_NEXT_ITEM) else { assert false; return }
+        td_inject(td_program(6, 2))?
+        r.revision = 6
+        list_board_link_step(mut r.link, td_target()?, r.now + 1)
+        assert !lbl_current(r.link) && lbl_waits(r.link, operation)
+        list_board_link_job(mut r.link, .Send { epoch: r.port.data.epoch, operation }, r.now + 1)
+        // It waits for the clock and is neither sent nor refused before that.
+        assert r.link.held.is_some() && r.link.answers.is_empty() && r.link.sent.is_none()
+        let sent = lblt_serve(mut r)?
+        assert sent.orders.len() == 1 && sent.orders[0].payload == .Media { input: input_wire(5), operation: .Next }
+        assert sent.orders[0].expected_revision == .Some(6) && r.reads == 1 && r.link.held.is_none() && !r.port.state.warn
+        freemix.client.ClientTransport.reset()
+    }
+}
+
+test "list board: the page takes a press while only the clock is read again, and a confirmation survives it" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = lblt_open(.Admin)?
+        r.port.state.again = LB_REMOVE
+        r.port.state.again_until = r.now + LB_AGAIN_MS
+        td_inject(td_program(6, 2))?
+        r.revision = 6
+        lblt_pass(mut r)?
+        assert !r.port.data.current && r.port.data.clock_old && r.port.state.again == LB_REMOVE
+        assert lb_enabled(r.port.state, r.port.data, LB_NEXT_ITEM)
+        lblt_press(mut r, LB_NEXT_ITEM)
+        assert lblt_serve(mut r)?.orders.len() == 1
+        freemix.client.ClientTransport.reset()
+        // The rows are another matter: nothing is decided from old ones.
+        let q = lblt_open(.Admin)?
+        td_inject(lblt_edited(6))?
+        q.revision = 6
+        lblt_pass(mut q)?
+        assert !q.port.data.current && !q.port.data.clock_old && !lb_enabled(q.port.state, q.port.data, LB_NEXT_ITEM)
+        freemix.client.ClientTransport.reset()
+    }
+}
+
+test "list board: a press that waits is dropped when the list goes on air, changes or is not heard of" {
+    provide { freemix.client.ClientTransport.Memory } {
+        for cause in 0..4 {
+            let r = lblt_open(.Operator)?
+            let .Some(operation) = lbt_press(mut r.port.state, r.port.data, LB_NEXT_ITEM) else { assert false; return }
+            td_inject(td_program(6, 5))?
+            r.revision = 6
+            list_board_link_step(mut r.link, td_target()?, r.now + 1)
+            list_board_link_job(mut r.link, .Send { epoch: r.port.data.epoch, operation }, r.now + 1)
+            assert r.link.held.is_some()
+            match cause {
+                0 => { r.sheet.on_air = true }
+                1 => { r.sheet.active = 2 }
+                2 => {
+                    td_inject(lblt_edited(7))?
+                    r.revision = 7
+                }
+                // The server says nothing for longer than a press may wait.
+                _ => { for _ in 0..12 { lblt_pass(mut r)? } }
+            }
+            assert lblt_serve(mut r)?.orders.is_empty()
+            assert r.link.held.is_none() && r.port.state.flight.is_none() && r.port.state.warn && r.port.data.current
+            freemix.client.ClientTransport.reset()
+        }
+    }
+}
+
+test "list board: a clock ahead of its events is asked again soon, and other work in the show does not void one" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let r = lblt_open(.Operator)?
+        td_inject(td_program(6, 2))?
+        // The server is one change ahead of what this session has heard.
+        r.revision = 7
+        let _ = lblt_serve(mut r, 3)?
+        assert !r.port.data.current && r.port.data.clock_old
+        td_inject(lblt_event(7, "grade_changed"))?
+        let _ = lblt_serve(mut r, 4)?
+        assert r.port.data.current && r.reads == 1
+        // Read at 7, and heard after an event that touches no list.
+        td_inject(td_program(8, 3))?
+        r.revision = 8
+        lblt_pass(mut r)?
+        td_inject(lblt_event(9, "grade_changed"))?
+        let _ = lblt_serve(mut r, 2)?
+        assert r.link.revision == 9 && r.port.data.current
+        freemix.client.ClientTransport.reset()
+    }
+}
