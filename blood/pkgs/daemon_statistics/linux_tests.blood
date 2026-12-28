@@ -221,7 +221,8 @@ test "counters: this machine's own files are read, container included" {
             let shared = (core_share(0, 36, began - first).get() ?? 0) / std.num.max<u64>(std.os.cpu_count(), 1)
             assert share > 0 && (r.show_thread_permille.get() ?? 0) >= share
             assert r.process_permille.is_known() && (r.process_permille.get() ?? 0) >= std.num.min<u64>(shared, 1_000)
-            assert r.system_permille.is_known()
+            // Other programs can only raise what the whole machine did.
+            assert (r.system_permille.get() ?? 0) > 0
             assert (r.resident_bytes.get() ?? 0) > 1_000_000 && (r.proportional_bytes.get() ?? 0) > 100_000
             assert (r.memory_total.get() ?? 0) > (r.memory_available.get() ?? std.u64.MAX)
             assert (r.container_bytes.get() ?? 0) > 1_000_000 && r.out_of_memory_kills.is_known()

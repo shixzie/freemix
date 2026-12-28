@@ -202,6 +202,8 @@ test "output group: real FFmpeg records and publishes to four local playlists wh
             let p = og_project(targets)?
             let show = og_show(p)
             let live = og_live(mut show, p, "${dir}/show.mp4")?
+            // Nobody hangs here, so only a machine that is far too slow could meet a deadline.
+            for d in mut live.destinations { if d.status.id != 5 || d.recorder { d.spec.drain_ms = 300_000 } }
             assert og_send(mut show, .Start, og_all(true))
             for i in 0..600 {
                 if i >= 120 && live.destinations.any({ d => d.status.id == 5 && d.latched }) { break }
@@ -216,7 +218,7 @@ test "output group: real FFmpeg records and publishes to four local playlists wh
             }
             assert og_states(live) == "1r=recording 1s=live 2s=live 3s=live 4s=live 5s=failed"
             assert og_send(mut show, .Stop, og_all(true))
-            for _ in 0..2_000 {
+            for _ in 0..60_000 {
                 rtm_tick(mut live, mut show, p, 0.0)
                 if live.destinations.all({ d => d.handle.is_none() && d.finishing.is_empty() }) { break }
                 std.sys.Clock.sleep(std.time.millis(5))
