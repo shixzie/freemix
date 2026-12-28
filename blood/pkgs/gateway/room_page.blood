@@ -508,17 +508,20 @@ async function watch(){
 }
 
 function disarm(){clearTimeout(arming);if(armed)armed.classList.remove('armed');armed=null;}
-// The same id again acts once, so a press without an answer is sent twice.
+// The same id again acts once, so a press without an answer is sent twice, and one that waits for a slow disk until it has its answer.
 async function send(form){
-  const once=[...crypto.getRandomValues(new Uint8Array(16))].map(b=>b.toString(16).padStart(2,'0')).join('');
-  for(let i=0;i<2;i++){
+  const once=[...crypto.getRandomValues(new Uint8Array(16))].map(b=>b.toString(16).padStart(2,'0')).join(''),from=Date.now();
+  let after='';
+  for(let i=0;i<2;){
     try{
-      const r=await get('/room/do',{method:'POST',body:new URLSearchParams({aux:aux(),...form,once,csrf:root.dataset.key})});
+      const waited=Date.now()-from;
+      const r=await get('/room/do',{method:'POST',body:new URLSearchParams({aux:aux(),...form,once,waited,after,csrf:root.dataset.key})});
       if(r.status===401||r.status===403){await rebuild();return null;}
       const a=await r.json();
+      if(a.wait){if(waited>12000)return null;after=a.after;await wait(200);continue;}
       if(a.state)draw(a.state);
       return a;
-    }catch(e){}
+    }catch(e){i++;}
   }
   return null;
 }

@@ -145,7 +145,22 @@ priv struct RoomDesk {
     free: Option<u64> = .None
     outs_ms: Option<u64> = .None
     crew: Vec<RoomCrewKept> = []
+    presses: Vec<RoomPressed> = []
 }
+
+/// A press whose command the project's disk still holds back. Its page asks for the answer until it has it.
+priv struct RoomPressed {
+    caller: freemix.ingress.CallerContext
+    command: freemix.protocol.CommandMessage
+    level: str
+    since_ms: u64
+}
+
+/// Presses that wait at once. The next one is refused before anything of it is sent.
+priv const MAX_ROOM_WAITING: u64 = 32
+/// Then the page is told that the outcome is not known. A page that asks no more leaves its place soon after.
+priv const ROOM_WAIT_MS: u64 = 10_000
+priv const ROOM_FORGET_MS: u64 = 15_000
 
 priv fn room_desk() -> std.sync.Mutex<RoomDesk> { std.sync.Mutex.new(RoomDesk {}) }
 
@@ -370,6 +385,10 @@ priv struct RoomReply {
     revision: u64 = 0
     /// Why not, in the page's two languages.
     why: str = ""
+    /// Not yet: the project's disk is slow. The page sends the same press again in a moment, and it acts once.
+    wait: bool = false
+    /// What this press has to see in the show first. The page sends it back, so that later commands do not keep it out.
+    after: str = ""
     /// The level of a moved fader.
     db: str = ""
     state: Option<RoomState> = .None
@@ -470,23 +489,91 @@ priv fn room_share(caller: freemix.ingress.CallerContext, form: str) -> Option<f
     .Some(.MicAutomix { operation })
 }
 
+priv fn room_answered(said: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>, level: str) -> RoomReply {
+    match (try freemix.api.api_command_ack(said)) {
+        .Ok(ack) => RoomReply { ok: true, frame: ack.scheduled_frame, revision: ack.revision, db: level.clone() },
+        .Err(error) => room_refused(error),
+    }
+}
+
+/// Sends a press. Nobody holds the show for its answer: if it is not there yet, the page comes back for it.
+priv fn room_send(room: std.sync.Mutex<RoomDesk>, caller: freemix.ingress.CallerContext, command: freemix.protocol.CommandMessage, level: str, now_ms: u64)
+    -> RoomReply needs { freemix.ingress.Authority } {
+    let full = room.with { mut desk =>
+        desk.presses.retain { row => room_within(now_ms, row.since_ms, ROOM_FORGET_MS) }
+        desk.presses.len() >= MAX_ROOM_WAITING
+    }
+    // Only a slow disk fills the places.
+    if full { return room_busy() }
+    let said = try freemix.ingress.Authority.submit(caller, command)
+    if said is .Err(.Pending) && freemix.ingress.Authority.waiting() is .Some(mark) {
+        // As for every page: the show goes on, and an append that takes a little longer is done by then.
+        let _ = freemix.ingress.Authority.settled(freemix.ingress.ShowMark { orders: false, ..mark }, true)
+        said = try freemix.ingress.Authority.outcome(caller, command, false)
+    }
+    if !(said is .Err(.Pending)) { return room_answered(said, level) }
+    room.with { mut desk => desk.presses.push(RoomPressed { caller, command: command.clone(), level: level.clone(), since_ms: now_ms }) }
+    RoomReply { ok: false, wait: true }
+}
+
+/// The answer to a press that was sent before. None: this one was not, or has had its answer.
+priv fn room_ask(room: std.sync.Mutex<RoomDesk>, caller: freemix.ingress.CallerContext, id: str, now_ms: u64) -> Option<RoomReply>
+    needs { freemix.ingress.Authority } {
+    let found: Option<RoomPressed> = room.with { desk =>
+        let own: Option<RoomPressed> = .None
+        for row in desk.presses { if row.command.id == id && row.caller.same(caller) { own = .Some(row.clone()) } }
+        own
+    }
+    let .Some(row) = found else { return .None }
+    let said = try freemix.ingress.Authority.outcome(row.caller, row.command, !room_within(now_ms, row.since_ms, ROOM_WAIT_MS))
+    if said is .Err(.Pending) { return .Some(RoomReply { ok: false, wait: true }) }
+    room.with { mut desk => desk.presses.retain { kept => kept.command.id != id } }
+    .Some(room_answered(said, row.level))
+}
+
+priv fn room_busy() -> RoomReply { room_refused(.Unavailable { detail: "" }) }
+
+/// `RoomReply.after`, as the page sends it back.
+priv fn room_mark(text: str) -> Option<freemix.ingress.ShowMark> {
+    let parts = std.text.split(text, ".")
+    if parts.len() != 3 { return .None }
+    let commands: Option<u64> = try std.num.parse_u64(parts[0])
+    let appends: Option<u64> = try std.num.parse_u64(parts[1])
+    let (.Some(commands), .Some(appends)) = (commands, appends) else { return .None }
+    .Some(freemix.ingress.ShowMark { commands, appends, orders: parts[2] == "1" })
+}
+
 /// Answers `/room/do`, whose session and form key were checked.
 priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemix.ingress.CallerContext, form: str) -> http.Response
     needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } {
     let now = std.sys.Clock.now() / 1_000_000
+    let once = field(form, "once")
+    if once.len() != 32 { return room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")) }
+    // The page sends a press without an answer once more. It acts once.
+    let id = "web-${std.enc.hex_32(std.crypto.sha256("${caller.principal_id}\n${once}"))}"
+    if room_ask(room, caller, id, now) is .Some(reply) {
+        if reply.wait { return room_json(200, reply) }
+        return room_told(room, session, caller, form, reply)
+    }
     if !room.with({ mut desk => room_allows(mut desk, session.key, now) }) {
         return room_json(429, room_no("Too many presses at once. Wait a second.", "Demasiadas pulsaciones a la vez. Espera un segundo."))
     }
-    let once = field(form, "once")
-    if once.len() != 32 { return room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")) }
     let op = field(form, "op")
     let level = ""
     let payload: Option<freemix.protocol.CommandPayload> = .None
     let reply = RoomReply { ok: false }
     // The others say what they want, whatever the show is.
     let reads = !(op is "recall" | "gain" | "mute" | "solo") && !op.starts_with("cue-")
-    if reads && freemix.ingress.Authority.waiting() is .Some(mark) && !freemix.ingress.Authority.settled(mark, true) {
-        reply = room_refused(.Unavailable { detail: "" })
+    let mark: Option<freemix.ingress.ShowMark> = if reads { room_mark(field(form, "after")) } else { .None }
+    let again = mark is .Some(_)
+    if reads && !again { mark = freemix.ingress.Authority.waiting() }
+    if mark is .Some(first) && !freemix.ingress.Authority.settled(first, !again) {
+        // Nothing is sent before the page has asked again. It says how long it has done so.
+        if (std.num.parse_u64(field(form, "waited")) ?? 0) < ROOM_WAIT_MS {
+            let orders = if first.orders { "1" } else { "0" }
+            return room_json(200, RoomReply { ok: false, wait: true, after: "${first.commands}.${first.appends}.${orders}" })
+        }
+        reply = room_busy()
     } else if op == "recall" {
         reply = room_recall(session.token, form)
         room.with { mut desk => desk.crew.clear() }
@@ -514,13 +601,15 @@ priv fn room_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
         }
     }
     if payload is .Some(command) {
-        // The page sends a press without an answer once more. It acts once.
-        let id = "web-${std.enc.hex_32(std.crypto.sha256("${caller.principal_id}\n${once}"))}"
-        reply = match (try freemix.api.submit_api_command(caller, command, id, .None)) {
-            .Ok(ack) => RoomReply { ok: true, frame: ack.scheduled_frame, revision: ack.revision, db: level },
-            .Err(error) => room_refused(error),
-        }
+        reply = room_send(room, caller, freemix.api.api_command(command, id, .None), level, now)
+        if reply.wait { return room_json(200, reply) }
     }
+    room_told(room, session, caller, form, reply)
+}
+
+/// The last answer to a press, with the show after it.
+priv fn room_told(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemix.ingress.CallerContext, form: str, move reply: RoomReply) -> http.Response
+    needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } {
     reply.state = room_state(room, caller, session.token, true, room_aux(form))
     if reply.ok && reply.frame is .None && reply.state is .Some(state) { reply.frame = .Some(state.view.frame) }
     room_json(200, reply)
