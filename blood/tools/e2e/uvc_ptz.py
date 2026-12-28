@@ -1,0 +1,205 @@
+"""See uvc_ptz.sh. Usage: uvc_ptz.py BIN WORK PORT CONTROL"""
+import fcntl, glob, json, os, re, secrets, signal, struct, subprocess, sys, time, urllib.error, urllib.request
+
+BIN, WORK, PORT, CONTROL = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+HERE = os.path.dirname(os.path.abspath(__file__))
+BUNDLE, LOG, USB = WORK + "/show.freemix", WORK + "/daemon.log", WORK + "/usb"
+TOKEN = secrets.token_hex(32)
+STEP = 3600   # one degree in the camera's seconds of arc, and one unit of the daemon
+CONTROLS = {"pan": 0x9A0908, "tilt": 0x9A0909, "zoom": 0x9A090D, "focus": 0x9A090A, "autofocus": 0x9A090C}
+children = []
+
+
+def stop():
+    for c in children[::-1]:
+        if c.poll() is None:
+            c.terminate()
+            try: c.wait(15)
+            except subprocess.TimeoutExpired: c.kill()
+
+
+def fail(text):
+    print("FAIL " + text, file=sys.stderr)
+    for name in (LOG, USB + "/orders", WORK + "/usb.log"):
+        if os.path.exists(name): print("--- %s\n%s" % (name, "".join(open(name, errors="replace").readlines()[-20:])), file=sys.stderr)
+    stop(); os._exit(1)
+
+
+def ok(text): print("PASS " + text, flush=True)
+
+
+def need(what, text):
+    if not what: fail(text)
+
+
+def nodes(): return {n: open(n + "/name").read().strip() for n in glob.glob("/sys/class/video4linux/video*") if os.path.exists(n + "/name")}
+
+
+def capture(node):
+    """The node of the pictures; the other one of the camera carries metadata."""
+    body = bytearray(104)
+    fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
+    try: fcntl.ioctl(fd, 0x80685600, body)
+    finally: os.close(fd)
+    return struct.unpack_from("<I", body, 88)[0] & 1
+
+
+def plug(kind):
+    before = set(nodes())
+    os.makedirs(USB, exist_ok=True)
+    for name in ("a.yuyv", "b.jpg"): open(USB + "/" + name, "wb").write(bytes(320 * 180 * 2))
+    for name in ("orders", "motor.json", "motors"):
+        if os.path.exists(USB + "/" + name): os.unlink(USB + "/" + name)
+    c = subprocess.Popen(["/usr/bin/python3", "-I", HERE + "/uvc_usbip.py", USB, kind], stdout=open(WORK + "/usb.log", "ab"), stderr=subprocess.STDOUT)
+    children.append(c)
+    end = time.monotonic() + 30
+    while True:
+        for n in sorted(set(nodes()) - before):
+            path = "/dev/" + os.path.basename(n)
+            if os.path.exists(path) and capture(path): return c, path
+        if time.monotonic() > end or c.poll() is not None: fail("uvcvideo did not take the software camera")
+        time.sleep(0.2)
+
+
+def unplug(c):
+    c.terminate(); c.wait(15); time.sleep(0.5)
+
+
+def tune(**values):
+    open(USB + "/motor.new", "w").write(json.dumps(values)); os.replace(USB + "/motor.new", USB + "/motor.json")
+
+
+def truth():
+    time.sleep(0.12)
+    return tuple(json.load(open(USB + "/motors"))["0d"])
+
+
+def orders(): return [json.loads(x) for x in open(USB + "/orders")] if os.path.exists(USB + "/orders") else []
+
+
+def flags(node):
+    out = {}
+    fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
+    for name, number in CONTROLS.items():
+        body = bytearray(68); struct.pack_into("<I", body, 0, number); fcntl.ioctl(fd, 0xC0445624, body)
+        out[name] = struct.unpack_from("<I", body, 56)[0]
+    os.close(fd)
+    return out
+
+
+def http(path):
+    r = urllib.request.Request("http://127.0.0.1:%d%s" % (PORT, path), headers={"Authorization": "Bearer " + TOKEN})
+    try:
+        with urllib.request.urlopen(r, timeout=5) as a: return a.status
+    except urllib.error.HTTPError as e: return e.code
+    except OSError: return 0
+
+
+def serve(node):
+    d = subprocess.Popen([BIN + "/freemixd", "serve", BUNDLE, "--port", str(PORT), "--control-listen", CONTROL, "--native-media", "--allow-capture", "1", "--ptz-uvc", "1=" + node],
+                         stdout=open(LOG, "ab"), stderr=subprocess.STDOUT, env=dict(os.environ, FREEMIX_OPERATOR_TOKEN=TOKEN, HOME=WORK, LD_PRELOAD=WORK + "/bus.so"))
+    children.append(d)
+    end = time.monotonic() + 90
+    while http("/api/status") != 200:
+        if d.poll() is not None: fail("the daemon ended with %d" % d.returncode)
+        if time.monotonic() > end: fail("the daemon is not ready")
+        time.sleep(0.2)
+    return d
+
+
+def halt(d):
+    d.send_signal(signal.SIGTERM)
+    try: need(d.wait(30) == 0, "the daemon ended with %d" % d.returncode)
+    except subprocess.TimeoutExpired: fail("SIGTERM did not end the daemon")
+
+
+def ptz(*words, bad=False):
+    r = subprocess.run([BIN + "/freemix-cli", "remote", CONTROL, "ptz", *map(str, words)], capture_output=True, text=True, timeout=30, env=dict(os.environ, FREEMIX_CONTROL_TOKEN=TOKEN, HOME=WORK))
+    if not bad: need(r.returncode == 0, "ptz %s: %d %s%s; %s" % (" ".join(map(str, words)), r.returncode, r.stdout, r.stderr, line()))
+    return r
+
+
+def line():
+    r = subprocess.run([BIN + "/freemix-cli", "remote", CONTROL, "ptz", "status"], capture_output=True, text=True, timeout=30, env=dict(os.environ, FREEMIX_CONTROL_TOKEN=TOKEN, HOME=WORK))
+    return next((x for x in r.stdout.splitlines() if x.startswith("ptz input 1 ")), r.stdout + r.stderr)
+
+
+def place(text):
+    got = re.search(r"pan=(-?\d+) tilt=(-?\d+)", text)
+    return tuple(map(int, got.groups())) if got else None
+
+
+def rest(seconds, text):
+    """Waits until the daemon calls the camera at rest and tells its place."""
+    end = time.monotonic() + seconds
+    while True:
+        now = line()
+        if " ready resting" in now and place(now): return place(now)
+        if " lost" in now or time.monotonic() > end: fail("%s: %s" % (text, now))
+        time.sleep(0.05)
+
+
+def close(got, wanted, room): return all(abs(a - b) <= room for a, b in zip(got, wanted))
+
+
+subprocess.run([BIN + "/freemix-cli", "new", BUNDLE], check=True, stdout=subprocess.DEVNULL)
+whole = json.load(open(BUNDLE + "/project.json")); show = whole["project"]
+show["inputs"][0]["kind"] = {"Device": {"stable_key": "v4l2:usb-vhci-hcd.0-1#Software Camera", "capture": {"width": 320, "height": 180, "frame_rate": {"num": 15, "den": 1}}}}
+json.dump(whole, open(BUNDLE + "/project.json", "w"))
+
+for kind in ("cached", "live"):
+    camera, node = plug(kind)
+    seen = flags(node)
+    print("   %s camera at %s, the driver's flags: %s" % (kind, node, {k: hex(v) for k, v in seen.items()}))
+    need(all(v & 0x80 == 0 for v in seen.values()), "this kernel sets VOLATILE")
+    daemon = serve(node)
+    need(rest(15, "the camera is taken") == (0, 0) and not orders(), "it starts at rest and is sent nowhere: %r" % orders())
+    ok("%s: the daemon takes a camera of uvcvideo, whose controls never say VOLATILE" % kind)
+
+    ptz("nudge", 1, 1000, 1000)
+    at = rest(10, "a diagonal ends"); true = truth()
+    print("    a diagonal nudge of 300 ms: the daemon says %r, the motors stand at %r" % (at, true))
+    need(true[0] >= STEP - 60 and true[1] >= STEP - 60, "one axis of the diagonal did not move")
+    need(close(true, [x * STEP for x in at], STEP), "the motors are elsewhere")
+    ok("%s: a diagonal moves both axes" % kind)
+
+    ptz("goto", 1, 6, -4)
+    at = rest(20, "a place is reached"); true = truth()
+    need(at == (6, -4) and close(true, (6 * STEP, -4 * STEP), STEP / 2), "goto 6 -4: %r, motors at %r" % (at, true))
+    ok("%s: a place is reached within half a degree" % kind)
+
+    ptz("goto", 1, 90, 0); time.sleep(0.5)
+    need(ptz("stop", 1).returncode == 0, "stop")
+    first = truth(); time.sleep(0.6); second = truth()
+    need(first == second and first[0] < 60 * STEP, "after the stop the motors went from %r to %r" % (first, second))
+    ok("%s: a confirmed stop is a stop of the motors" % kind)
+
+    # Five readings and the input check take longer than one turn of 40 ms. A cached reading never reaches the camera.
+    tune(answer_ms=15); ptz("nudge", 1, -1000, 0); time.sleep(0.8); tune()
+    rest(10, "after slow answers")
+    before = truth(); ptz("nudge", 1, -1000, 0); rest(10, "after slow answers"); after = truth()
+    need(after[0] < before[0], "it moves no more after slow answers: %r %r" % (before, after))
+    ok("%s: slow answers do not lose the camera" % kind)
+
+    # The motors rest a quarter of a degree short of every place.
+    tune(short=900); ptz("goto", 1, 3, 3)
+    at = rest(30, "motors that rest beside the place"); true = truth()
+    print("    motors that rest short: the daemon says %r, they stand at %r" % (at, true))
+    need(close(at, (3, 3), 1) and close(true, (3 * STEP, 3 * STEP), STEP), "goto 3 3")
+    n = len(orders()); time.sleep(1.5)
+    need(len(orders()) == n, "it is sent there again and again")
+    tune()
+    ok("%s: motors that rest between two steps have arrived" % kind)
+
+    ptz("goto", 1, -60, 0); time.sleep(0.3); unplug(camera)
+    end = time.monotonic() + 10
+    while " lost" not in line():
+        if time.monotonic() > end: fail("an unplugged camera is not reported: " + line())
+        time.sleep(0.1)
+    need("last=uvc_outcome_unknown" in line(), line())
+    camera, again = plug(kind); time.sleep(2)
+    need(" lost" in line() and not orders() and ptz("nudge", 1, 1000, 0, bad=True).returncode != 0, "a camera plugged in again was moved: %s %r" % (line(), orders()))
+    ok("%s: an unplugged camera is lost, and one plugged in again gets no order" % kind)
+    halt(daemon); unplug(camera)
+print("PASS uvc_ptz", flush=True)
+stop()
