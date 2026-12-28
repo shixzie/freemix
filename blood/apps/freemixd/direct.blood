@@ -251,6 +251,17 @@ priv fn check_direct_tls(desk: DirectDesk) needs { freemix.live_sink.Sinks } fai
     }
 }
 
+/// A camera can send FFmpeg to any server, so the copier opens it through
+/// `stream_gate.blood` as the input's own decoder does, or not at all.
+priv fn gate_direct(mut desk: DirectDesk, gate: StreamGate) fails { MediaError } {
+    for row in mut desk.rows {
+        let url = row.plan.from.url.clone()
+        let way = gate.way(url)
+        if way.is_none() && url.starts_with("rtsp") { fail input_error(row.plan.source.input, "direct recording needs the gate for web streams, which is not open") }
+        row.plan.from.way = way.clone()
+    }
+}
+
 /// Authorize both kinds of copy against every final output plan before
 /// recovery can rename anything. Use the resolved paths for recovery too.
 priv fn prepare_copies(live: MediaState, p: freemix.model.Project, options: DaemonRuntimeOptions, publishers: RtmpPublishLaunch)
@@ -265,6 +276,7 @@ priv fn prepare_copies(live: MediaState, p: freemix.model.Project, options: Daem
     let other = iso_reserve(live.destinations, config, IsoLaunch {}, cwd)?
     let plans = plan_copies(p, config, publishers, pull, push, reserved_outputs(live, move other))?
     check_direct_tls(plans.0)?
+    gate_direct(mut plans.0, options.stream_gate)?
     let ca = tls_ca_place(options.tls_ca, cwd)?
     for row in mut plans.0.rows { if ca is .Some(file) && !row.plan.from.url.starts_with("rtsp://") && !row.plan.from.url.starts_with("rtmp://") && !row.plan.from.url.starts_with("srt://") { row.plan.from.ca_file = .Some(file.clone()) } }
     let launches = [pull, push]
