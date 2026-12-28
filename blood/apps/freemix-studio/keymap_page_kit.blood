@@ -90,7 +90,7 @@ priv fn keys_held_turn(mut s: KeysPage, win: Ref, now: u64, mut asks: Vec<freemi
             .None => row.id >= KEYS_BUTTONS && row.id < KEYS_BUTTONS + 64 && buttons & (1u64 << (row.id - KEYS_BUTTONS)) != 0
         })
     }
-    for ask in keys_keep(mut s, win.raw != 0 && KeyKit.is_key(win), downs.view_of(), now / 1_000_000) { asks.push(ask) }
+    for ask in move keys_keep(mut s, win.raw != 0 && KeyKit.is_key(win), downs.view_of(), now / 1_000_000) { asks.push(move ask) }
 }
 
 /// The same for the main window, whose last pass admits nothing more.

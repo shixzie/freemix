@@ -209,7 +209,8 @@ priv struct CameraHand {
     driven: bool = false
     /// That push was a pulse, which nothing renews.
     pulsed: bool = false
-    sent: (i32, i32, i32) = (0, 0, 0)
+    /// Pan, tilt and zoom of the last push.
+    sent: Option<(i32, i32, i32)> = .None
     renew_ms: u64 = 0
     /// When the last push ends by itself; 0 after a stop.
     until_ms: u64 = 0
@@ -411,11 +412,11 @@ priv fn camera_turn(mut c: CameraHand, silence_ms: Option<u64>, now_ms: u64) -> 
         hold_ms = p.hold_ms
     }
     c.pulse = .None
-    if held && c.driven && !c.pulsed && speeds == c.sent && now_ms < c.renew_ms { return .Nothing }
+    if held && c.driven && !c.pulsed && c.sent == .Some(speeds) && now_ms < c.renew_ms { return .Nothing }
     if !c.driven { c.turn += 1 }
     c.driven = true
     c.pulsed = !held
-    c.sent = speeds
+    c.sent = .Some(speeds)
     c.renew_ms = now_ms.saturating_add(CAMERA_RENEW_MS)
     c.until_ms = now_ms.saturating_add(hold_ms)
     let next = CameraAim { serial: aim.serial.saturating_add(1), ..aim }
