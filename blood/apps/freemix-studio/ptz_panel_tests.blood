@@ -197,7 +197,7 @@ test "PTZ window: StudioWords translates the camera table, joined status and num
             assert translated.contains("مشغّل") && translated.contains("مدخل") && translated.contains("ساكنة") && translated.contains("لم تردّ")
             assert StudioWords.say("Camera mark: pan -100, tilt 12.").contains("الدوران")
             assert StudioWords.say("Speed 25%").contains("السرعة")
-            assert StudioWords.say("Camera preset 5").contains("المحفوظ")
+            assert StudioWords.say("Camera preset 5").contains("المحفوظ") && StudioWords.say("Set camera preset 5").contains("الاستوديو")
             assert StudioWords.say("Stop camera   ·   Accepted by the daemon").contains("قبِل")
         }
     }
