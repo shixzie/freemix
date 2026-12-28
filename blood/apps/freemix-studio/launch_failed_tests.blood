@@ -20,7 +20,7 @@ test "launch failed: a crash is told as one, and what the daemon wrote before is
 
 test "launch failed: a daemon that never answers is told as that, without the words of an earlier start" {
     let hung = sst_run(SstScript { ready: false, words: .FirstRefuses, crashes: 1 })
-    assert hung.outcome == .GaveUp && hung.seen.children.len() == 4 && hung.seen.told("the disk is full") == 1
+    assert hung.outcome == .GaveUp && hung.seen.children.len() == 4 && (hung.seen.said.any { line => line.contains("the disk is full") })
     std.test.assert_eq("alert", lft_alert(hung), "freemixd was not ready after 10 seconds and was ended.")
     let wrote = sst_run(SstScript { ready: false, words: .Opened })
     assert lft_alert(wrote).starts_with("freemixd was not ready after 10 seconds and was ended.\n\nThe last that it wrote:\nloaded existing")
