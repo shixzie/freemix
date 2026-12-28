@@ -15,11 +15,18 @@ priv struct LightingTap {
     latest: Option<LightingImage> = .None
 }
 
+/// When the picture after one taken at `now_ms` is due. Each time counts from the one before it and not from the frame
+/// that served it, or every interval would grow to whole frames. After a pause it starts anew: nothing is made up for.
+priv fn lighting_next(due_ms: u64, now_ms: u64, interval_ms: u64) -> u64 {
+    let next = due_ms.saturating_add(interval_ms)
+    if now_ms >= next { now_ms.saturating_add(interval_ms) } else { next }
+}
+
 priv fn lighting_due(mut tap: LightingTap, mut routes: Vec<PictureRoute>, now_ms: u64) {
     let .Some(route) = tap.route else { return }
     tap.wanted = now_ms >= tap.next_ms
     if !tap.wanted { return }
-    tap.next_ms = now_ms.saturating_add(tap.interval_ms)
+    tap.next_ms = lighting_next(tap.next_ms, now_ms, tap.interval_ms)
     if !routes.contains(route) { routes.push(route) }
 }
 
