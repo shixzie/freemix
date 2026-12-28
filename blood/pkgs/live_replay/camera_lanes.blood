@@ -315,8 +315,10 @@ pub layer CameraLanes.Live(folders: u64): CameraLanes {
     }
 
     fn back(lane: u64, move answer: LaneAnswer) -> Option<LaneAnswer> {
+        // Whoever waits for another lane must not be woken by this one: a wake ends its turn.
+        let later = table.with { t => t.slots[lane].later }
         let late = table.with { mut t => lane_answers(mut t, lane, move answer) }
-        let _ = if lane % 2 == 0 { worker_wake.try_send(1) } else { writer_wake.try_send(1) }
+        if !later { let _ = if lane % 2 == 0 { worker_wake.try_send(1) } else { writer_wake.try_send(1) } }
         let _ = if lane % 2 == 0 { worker_free.try_send(1) } else { writer_free.try_send(1) }
         move late
     }

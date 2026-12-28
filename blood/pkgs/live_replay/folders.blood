@@ -338,7 +338,7 @@ priv fn drain_queue(mut w: Worker)
                 continue
             }
         }
-        if !folders_go_on(w, now, false) { return }
+        if now >= most + FOLDER_HANGS_NS || !folders_go_on(w, now, false) { return }
         ReplayFeed.rest(1_000_000)
     }
 }
