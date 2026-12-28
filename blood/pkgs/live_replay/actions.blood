@@ -201,6 +201,15 @@ priv fn put_reel(
     save_done(mut w, .Reel(id))?
 }
 
+/// Refuses a job ID that a client asks for and cannot have.
+priv fn check_wanted_job(w: Worker, wanted: Option<freemix.replay.ExportJobId>) fails { LiveReplayError } {
+    let .Some(job) = wanted else { return }
+    if job.value == 0 { refuse("invalid_value", "the export job must not be zero")? }
+    if freemix.replay.RecordExportQueue.job(w.store.state.exports, job) is .Some(_) {
+        refuse("export_exists", "export job ${job.value} is already used")?
+    }
+}
+
 /// Without a wanted job ID the next free one is used.
 priv fn export_reel(mut w: Worker, id: freemix.replay.ReelId, path: str, wanted: Option<freemix.replay.ExportJobId>,
     meant: Option<u64> = .None) -> ReplayDone
@@ -212,12 +221,7 @@ priv fn export_reel(mut w: Worker, id: freemix.replay.ReelId, path: str, wanted:
         let same = if reel_spec(w.rate, reel) is .Some(spec) { spec.fingerprint() == fingerprint } else { false }
         if !same { refuse("reel_changed", "reel ${id.value} was changed; read it again")? }
     }
-    if wanted is .Some(job) {
-        if job.value == 0 { refuse("invalid_value", "the export job must not be zero")? }
-        if freemix.replay.RecordExportQueue.job(w.store.state.exports, job) is .Some(_) {
-            refuse("export_exists", "export job ${job.value} is already used")?
-        }
-    }
+    check_wanted_job(w, wanted)?
     check_export_path(w.config.export_dir, path)?
     check_reel_sound(w, reel.timeline)?
     let most = if wanted is .Some(_) { REPLAY_CLIENT_EXPORTS } else { freemix.replay.MAX_RECORD_EXPORT_JOBS }
