@@ -1,4 +1,4 @@
-"""What surface_parity.py, overlay_outputs.py and multiview_walls.py share: a small show of numbered movies, the
+"""What the scripts of the switcher (surface_parity.py, overlay_outputs.py) share: a small show of numbered movies, the
 daemon that plays it, and every door to its switcher. Nothing here judges a picture."""
 import base64, copy, http.client, itertools, json, os, re, secrets, signal, socket, struct, subprocess, sys, time, traceback, urllib.parse, zlib
 import xml.etree.ElementTree as ET
