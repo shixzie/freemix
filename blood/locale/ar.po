@@ -2101,6 +2101,10 @@ msgctxt "cli.b8863f69e868"
 msgid "All need operator access and a daemon started with --control-surface FILE, where edits are kept."
 msgstr "تحتاج كلها إلى صلاحية المشغّل وخادم بدأ باستخدام --control-surface FILE، وفيه تُحفظ التعديلات."
 
+msgctxt "cli.abefef1f6066"
+msgid "Use operator access and start the daemon with --control-surface FILE. Graphics devices and visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS buttons require admin."
+msgstr "استخدم صلاحية المشغّل وابدأ الخادم باستخدام --control-surface FILE. تتطلب أجهزة graphics وأزرار visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS صلاحية admin."
+
 msgctxt "cli.dc880c44cf49"
 msgid "learn listens while you move one control and prints its name; meanwhile that device moves nothing."
 msgstr "ينصت learn أثناء تحريك عنصر تحكم واحد ويطبع اسمه؛ وفي هذه الأثناء لا يحرك ذلك الجهاز شيئًا."

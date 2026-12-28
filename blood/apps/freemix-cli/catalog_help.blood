@@ -102,6 +102,8 @@ priv fn cli_help_phrases() -> Vec<(str, str)> {
             "Superficies de control de un servidor en marcha, después de freemix-cli remote <127.0.0.1:PORT>:"),
         ("All need operator access and a daemon started with --control-surface FILE, where edits are kept.",
             "Todo necesita acceso de operador y un servidor iniciado con --control-surface FILE, donde se guardan los cambios."),
+        ("Use operator access and start the daemon with --control-surface FILE. Graphics devices and visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS buttons require admin.",
+            "Usa acceso de operador e inicia el servidor con --control-surface FILE. Los dispositivos graphics y los botones visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS requieren admin."),
         ("learn listens while you move one control and prints its name; meanwhile that device moves nothing.",
             "learn escucha mientras mueves un control y muestra su nombre; entretanto ese aparato no mueve nada."),
         ("brightness is that of a Stream Deck, whose program freemix-surface-streamdeck stands beside freemixd.",
