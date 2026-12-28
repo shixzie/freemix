@@ -1,0 +1,28 @@
+namespace freemix_studio_main
+
+// A window that could not open because its daemon did not start. Standard error has the daemon's whole words; a
+// window started from Finder has no terminal, so there an alert gives the reason.
+
+priv fn launch_failed_title() -> freemix.ui.GuideText { freemix.ui.guide_text("The show did not start", "El programa no se inició") }
+
+/// `why` is a report of the supervision: what happened, then the daemon's own last line, which is English.
+priv fn launch_failed_text(why: str) -> str {
+    let lines = why.split("\n")
+    if lines.len() < 2 { return why.clone() }
+    let last = lines[lines.len() - 1].trim()
+    if last.starts_with("freemixd: ") { last["freemixd: ".len()..].clone() } else { last.clone() }
+}
+
+/// Main thread only. Does nothing elsewhere than on a Mac.
+priv fn launch_failed_alert(why: str, lang: freemix.ui.GuideLanguage) needs { OutputKit, StudioWords, RejoinAlertKit } {
+    if std.os.target() is .MacOs {
+        if OutputKit.main_thread() == 0 { return }
+        let pool = OutputKit.pool()
+        defer OutputKit.drain(pool)
+        let app = OutputKit.shared(OutputKit.app_class())
+        let _ = OutputKit.policy(app, 0)
+        OutputKit.activate(app, true)
+        let quit = freemix.ui.guide_text("Quit", "Salir")
+        let _ = rejoin_alert(launch_failed_title().pick(lang), launch_failed_text(why), [quit.pick(lang)].to_vec())
+    }
+}

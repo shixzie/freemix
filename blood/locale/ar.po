@@ -32545,6 +32545,14 @@ msgctxt "studio.81d5dd6dd2de"
 msgid "No media is missing."
 msgstr "لا توجد وسائط مفقودة."
 
+msgctxt "studio.b3eb37acb66b"
+msgid "Quit"
+msgstr "إنهاء"
+
+msgctxt "studio.4a12fdf4d96b"
+msgid "The show did not start"
+msgstr "لم يبدأ العرض"
+
 msgctxt "studio.0956a96e9825"
 msgid "Use width x height and an exact rate, e.g. 1080x1920@60000/1001."
 msgstr "استخدم العرض x الارتفاع ومعدلًا دقيقًا، مثل 1080x1920@60000/1001."

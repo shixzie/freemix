@@ -231,6 +231,8 @@ pub enum LaunchOutcome {
     Down
     /// The restart policy had given up.
     GaveUp
+    /// No daemon ever became ready, so no window opened. The report says why.
+    NeverReady
     /// Supervision could not begin. Nothing was started.
     Unsupervised
 }
@@ -342,8 +344,28 @@ priv fn launch_ended(id: u64) -> Option<freemix.process.ProcExit> needs { freemi
     }
 }
 
-priv fn launch_tell(line: str, words: str) needs { LaunchHost } {
-    LaunchHost.say(if words.is_empty() { line.clone() } else { "${line}\n${words}" })
+/// The last line of the daemon's words: a start that fails says why at its end.
+priv fn launch_reason(words: str) -> str {
+    let reason = ""
+    for line in words.split("\n") { if !line.trim().is_empty() { reason = line.trim().clone() } }
+    reason
+}
+
+priv fn launch_report(what: str, reason: str) -> str { if reason.is_empty() { what.clone() } else { "${what}\n${reason}" } }
+
+priv fn launch_tell(line: str, words: str) needs { LaunchHost } { LaunchHost.say(launch_report(line, words)) }
+
+/// Tells that the daemon ended by itself and gives its reason.
+priv fn launch_tell_end(plan: LaunchPlan, id: u64, how: str) -> str needs { LaunchHost, freemix.process.Processes } {
+    let words = daemon_words(plan, id)
+    launch_tell("freemixd ended (${how})", words)
+    launch_reason(words)
+}
+
+/// The outcome when no daemon was asked to stop.
+priv fn launch_unasked(state: freemix.studio.StudioSupervisorState, announced: bool) -> LaunchOutcome {
+    if !(state is .Failed { .. }) { return .Down }
+    if announced { .GaveUp } else { .NeverReady }
 }
 
 priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports: std.sync.Channel<LaunchReport>) -> LaunchOutcome
@@ -357,6 +379,8 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
     let ending: Option<LaunchOutcome> = .None
     let announced = false
     let told = false
+    // Why the last daemon ended by itself, in its own words.
+    let reason_given = ""
     let interrupted = false
     let cancelled = false
     let stopping = false
@@ -421,7 +445,7 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
                     }
                     .EmitFailed { reason } => {
                         LaunchHost.say(reason.message())
-                        if !announced { let _ = reports.try_send(.Failed(reason.message())) }
+                        if !announced { let _ = reports.try_send(.Failed(launch_report(reason.message(), reason_given))) }
                         told = true
                     }
                     .EmitStopped | .IgnoreStaleChild { .. } => (),
@@ -444,7 +468,7 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
             if launch_ended(c.id) is .Some(exit) {
                 let clean = exit == freemix.process.ProcExit.Code { code: 0 }
                 let how = launch_exit_text(exit)
-                if !stopping { launch_tell("freemixd ended (${how})", daemon_words(plan, c.id)) }
+                if !stopping { reason_given = launch_tell_end(plan, c.id, how) }
                 else if ending is .None {
                     ending = .Some(if clean { LaunchOutcome.Clean } else { LaunchOutcome.Unclean { exit } })
                     if !clean {
@@ -466,7 +490,7 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
     }
     LaunchHost.end_probe()
     if child is .Some(c) { strays.push(c.id) }
-    let outcome = ending ?? (if state is .Failed { .. } { LaunchOutcome.GaveUp } else { LaunchOutcome.Down })
+    let outcome = ending ?? launch_unasked(state, announced)
     if !launch_kill_all(mut strays) {
         outcome = .Stranded
         LaunchHost.say("freemixd could not be ended and may still hold the show")

@@ -260,7 +260,7 @@ test "supervisor stop: after the restart limit the window's exit code is not kep
     assert r.outcome == .GaveUp && r.outcome.exit_code(0) == 1 && r.seen.alive() == 0 && r.seen.stops == 0
     assert r.reports == [LaunchReport.Ready].to_vec()
     let never = sst_run(SstScript { crashes: 1_000, ready: false })
-    assert never.outcome == .GaveUp && never.seen.alive() == 0
+    assert never.outcome == .NeverReady && never.seen.alive() == 0
     assert never.reports.len() == 1 && never.reports[0] is .Failed(_)
 }
 

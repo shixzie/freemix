@@ -1,0 +1,17 @@
+namespace freemix_studio_main
+
+test "launch failed: the report of a daemon that never became ready holds its last words, without keys" {
+    let never = sst_run(SstScript { crashes: 1_000, ready: false })
+    assert never.outcome == .NeverReady && never.outcome.exit_code(0) == 1 && never.reports.len() == 1
+    let .Failed(why) = never.reports[0] else { return assert false }
+    assert why.ends_with("\nmedia shutdown failed for [key]") && !why.contains(SST_ADMIN)
+    assert launch_failed_text(why) == "media shutdown failed for [key]"
+}
+
+test "launch failed: the alert gives the daemon's reason, or what the supervision knows" {
+    let range = "native media requires progressive RGBA8 up to 4096x2160 at 12..240 fps"
+    let words = "freemixd: loaded existing bundle `a.freemix` (schema 119)\nfreemixd: media error: ${range}\n\n"
+    assert launch_reason(words) == "freemixd: media error: ${range}" && launch_reason("") == ""
+    assert launch_failed_text("freemixd restart limit reached\n${launch_reason(words)}") == "media error: ${range}"
+    assert launch_failed_text("signals are unavailable") == "signals are unavailable"
+}

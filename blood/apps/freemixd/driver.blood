@@ -232,6 +232,8 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     let .Some(config) = options.native.clone() else { return move live }
     let prepared = freemix.engine.authority_show(core.engine)
     let project = core.project_template
+    // Before the mixer, whose refusal of a slow show names no rate.
+    let _ = native_canvas(project)?
     live.native = true
     live.disk.thresholds = remaining_thresholds(std.sys.Env.var("FREEMIXD_RECORDER_REMAINING_MINUTES"))
     live.plugins = prepare_plugins(options.plugins, prepared, project, options.native)?
