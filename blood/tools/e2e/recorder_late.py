@@ -33,10 +33,14 @@ class Daemon(show.Daemon):
         line = next((x for x in self.cli("record", "status").stdout.splitlines() if x.startswith("recorder id=%d " % slot)), "")
         return row.get("runtime") or {}, line
 
-    def camera(self):
+    def desk(self):
+        """The cameras' recordings: the lanes, and the ticks that the show skipped, which no lane counts as missing."""
         q = urllib.request.Request("http://127.0.0.1:%d/api/media/status" % self.http, headers={"Authorization": "Bearer " + OPERATOR})
         with urllib.request.urlopen(q, timeout=10) as r:
-            return json.load(r)["iso"]["lanes"][0]
+            return json.load(r)["iso"]
+
+    def camera(self):
+        return self.desk()["lanes"][0]
 
     def encoders(self, word=b"libx264"):
         """The recorders' FFmpeg processes, oldest first."""
@@ -123,7 +127,9 @@ def judge(name, d, slot, log, quiet=True):
             continue
         start = got[first][1] - first
         apart = together(path, got)
-        parts.append((start, len(got)))
+        # A show that skips ticks repeats its picture while the movie stands still, so the count of pictures does not say where the file ends.
+        last = next(p for p in reversed(got) if p)
+        parts.append((start, len(got), last[1] + 1))
         held = sum(a == b for a, b in zip(got[first:], got[first + 1:]))
         note("%s: show frames %d to %d, %d pictures held, %d beeps judged, %s frames apart" % (own, start, start + len(got), held, len(apart), "%.2f to %.2f" % (min(apart), max(apart)) if apart else "-"))
         if apart:
@@ -132,7 +138,7 @@ def judge(name, d, slot, log, quiet=True):
             check("%s: %s has a beep to judge" % (name, own), len(got) < 2 * FPS, len(got))
         if not quiet and path == files[-1]:
             check("%s: %s: enough beeps after the load to judge" % (name, own), len(apart) >= 5, len(apart))
-    holes = [b[0] - a[0] - a[1] for a, b in zip(parts, parts[1:])]
+    holes = [b[0] - a[2] for a, b in zip(parts, parts[1:])]
     who = "ISO_CUT\tv=1\tinput=%d" % MOVIE if slot == CAMERA else "RECORDER_CUT\tv=1\tslot=%d" % slot
     told = [int(n) for n in re.findall("FREEMIXD_" + who + r"\t.*?missing_frames=(\d+)", log)]
     note("%s: holes between the files %s, the daemon tells %s, missing %s, repeated %s" % (name, holes, told, row.get("missing", 0), row["repeated"]))
@@ -206,7 +212,9 @@ def stopped():
     parts, holes, told = judge("the late recorder", d, slot, log)
     check("its take goes on in a second and a third file", len(parts) == 3, parts)
     check("each cut is told once", len(told) == 2, told)
-    check("the holes are what is told", len(holes) == 2 and abs(sum(holes) - d.last[slot - 1].get("missing", 0)) <= 3 and all(h >= t - 3 for h, t in zip(holes, told)), (holes, told))
+    # The movie stands still for ticks that the show skipped, so a hole may look shorter by those, never longer. The other recorder counts them.
+    missing, skipped = d.last[slot - 1].get("missing", 0), d.last[2 - slot].get("silent", 0)
+    check("the holes are what is told", len(holes) == 2 and -3 - skipped <= sum(holes) - missing <= 3 and all(h >= t - 3 - skipped for h, t in zip(holes, told)), (holes, told, missing, "skipped %d" % skipped))
     check("the reasons are true", re.findall(r"FREEMIXD_RECORDER_CUT.*reason=([a-z_]+)", log) == ["fell_behind", "ffmpeg_exited"], re.findall(r"FREEMIXD_RECORDER_CUT.*", log))
     judge_other = judge("the other recorder", d, 3 - slot, log)
     check("the other recorder made one whole file", len(judge_other[0]) == 1 and not judge_other[2], judge_other[0])
@@ -278,7 +286,8 @@ def camera():
         time.sleep(8)
         check("the camera is recorded after its encoder was killed", d.camera()["state"] == "recording" and len(mine()) == 1, d.camera())
         check("Program's encoder is still the one it began with", set(d.encoders()) - set(mine()) == others)
-        row = d.camera()
+        desk = d.desk()
+        row, skipped = desk["lanes"][0], desk["skipped"]
         d.last = [d.recorders()[0], None, dict(row, repeated=row["gaps"])]
         code, seconds, log = d.end()
     finally:
@@ -292,7 +301,7 @@ def camera():
     parts, holes, told = judge("the camera", d, CAMERA, log)
     check("the camera's take goes on in a second and a third file", len(parts) == 3, parts)
     check("each cut of the camera is told once, with its true reason", re.findall(r"FREEMIXD_ISO_CUT.*reason=([a-z_]+)", log) == ["fell_behind", "ffmpeg_exited"], re.findall(r"FREEMIXD_ISO_CUT.*", log))
-    check("the camera's holes are what is told", len(holes) == 2 and len(told) == 2 and abs(sum(holes) - row.get("missing", 0)) <= 3 and all(h >= t - 3 for h, t in zip(holes, told)), (holes, told, row.get("missing")))
+    check("the camera's holes are what is told", len(holes) == 2 and len(told) == 2 and -3 <= sum(holes) - row.get("missing", 0) <= skipped + 3 and all(h >= t - 3 for h, t in zip(holes, told)), (holes, told, row.get("missing"), "skipped %d" % skipped))
 
 
 def full():
@@ -370,7 +379,7 @@ def load():
             missing = d.last[slot - 1].get("missing", 0)
             # The movie's own reader starves too, so here its pictures do not tell the time of the show. The show's counter does.
             frame = int((re.findall(r"FREEMIXD_TELEMETRY.*\tframe=(\d+)", log) or ["0"])[-1])
-            held = sum(n for _, n in parts)
+            held = sum(n for _, n, _ in parts)
             check("%s, recorder %d: the files cover the show but for what is told" % (name, slot), bool(parts) and abs(held + missing - frame) <= 5,
                   "%d in %d files + %d missing, of %d frames of the show" % (held, len(parts), missing, frame))
         for path in glob.glob(d.stem[0] + "*") + glob.glob(d.stem[1] + "*"):
