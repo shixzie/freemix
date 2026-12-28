@@ -7,6 +7,8 @@
 need_binary freemixd
 install_desktop dbus pipewire pipewire-pulse wireplumber pulseaudio-utils
 need ffmpeg python3 curl parec pacat
+# The daemon reads a sound device through FFmpeg. Without this every channel would only be silent.
+ffmpeg -hide_banner -devices 2>/dev/null | grep -qw pulse || lacks "an FFmpeg with the pulse device; $(command -v ffmpeg) has none"
 if modprobe snd-aloop 2>/dev/null; then echo "  snd-aloop is there, PipeWire sinks are used all the same"; else echo "  no snd-aloop on this kernel: PipeWire sinks"; fi
 start_session
 make_tokens; pick_ports
