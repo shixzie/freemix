@@ -750,3 +750,50 @@ test "a full journal queue is refused with its own code and words, for a repeat"
     }
     assert told
 }
+
+/// Keeps who sent a command, and who was named as still there.
+priv struct HereSaid {
+    sent: Vec<freemix.ingress.CallerContext> = []
+    heard: Vec<freemix.ingress.CallerContext> = []
+}
+
+priv layer HereShow(said: std.sync.Shared<std.sync.Mutex<HereSaid>>): freemix.ingress.Authority needs { freemix.ingress.Authority } {
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        said.with_mutex { mut s => s.sent.push(caller) }
+        freemix.ingress.Authority.submit(caller, cmd)?
+    }
+    fn heard(callers: Vec<freemix.ingress.CallerContext>) { said.with_mutex { mut s => { for c in callers { s.heard.push(c) } } } }
+    ..
+}
+
+priv fn here_heard(said: std.sync.Shared<std.sync.Mutex<HereSaid>>) -> Vec<freemix.ingress.CallerContext> {
+    said.with_mutex { mut s => std.mem.replace(mut s.heard, []) }
+}
+
+test "service names the sessions that answer their heartbeats, once a second and as they send commands" {
+    let said = std.sync.Shared.new_mutex<HereSaid>(HereSaid {})
+    defer std.sync.Shared.release_mutex(move said)
+    let core = ready_core(test_config())?
+    provide { RecordingAuthority, RolePolicy.TokenTable } { provide { HereShow(said) } { provide { SessionServer.MemoryWith(core) } {
+        let first = handshake_service_session("operator-token", .Operator, 1)?
+        let second = handshake_service_session("viewer-token", .Viewer, 1)?
+        let _ = SessionServer.tick(10)
+        let all = here_heard(said)
+        assert all.len() == 2 && all[0].session_id == first && all[1].session_id == second
+        assert SessionServer.submit_client_line(first, test_command_line("one"), 20).outcome is .Handled
+        let sender = said.with_mutex { s => s.sent[0] }
+        assert freemix.ingress.CallerContext.same(all[0], sender)
+        // Sooner than a second later nobody is named.
+        let _ = SessionServer.tick(1_009)
+        assert here_heard(said).is_empty()
+        // Neither has answered a heartbeat since, though both connections are open.
+        let _ = SessionServer.tick(1_010)
+        assert here_heard(said).is_empty()
+        let _ = SessionServer.submit_client_line(first, test_heartbeat_ack_line(1), 1_020)
+        let _ = SessionServer.tick(2_010)
+        let one = here_heard(said)
+        assert one.len() == 1 && one[0].session_id == first
+        let _ = SessionServer.tick(3_010)
+        assert here_heard(said).is_empty()
+    } } }
+}

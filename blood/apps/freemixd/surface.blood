@@ -114,6 +114,8 @@ priv struct SurfaceState {
     report: SurfaceReport = SurfaceReport {}
     frame: Option<u64> = .None
     told_ms: Option<u64> = .None
+    /// When the show last heard that a fader which is a T-bar is plugged in.
+    heard_ms: Option<u64> = .None
     polled_ms: Option<u64> = .None
     /// Since when the rest of a read that was full may have waited.
     since_ms: Option<u64> = .None
@@ -362,6 +364,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     s.report.cameras = parts.cameras.stats
     s.report.connected = connected
     surface_tell(mut s, there, now_ms)
+    surface_tell_bar(mut s, parts.desk.layout, there, now_ms)
 
     let view = SurfaceShow.read_surface(s.targets)
     parts.desk.saw(view)
@@ -463,6 +466,17 @@ priv fn surface_tell(mut s: SurfaceState, there: Vec<bool>, now_ms: u64) needs {
         if ports.len() < freemix.protocol.MAX_SURFACE_DESK_PORTS && name.len() <= freemix.protocol.MAX_SURFACE_DESK_NAME { ports.push(name.clone()) }
     }
     SurfaceBook.tell(.Some(ports), there, true)
+}
+
+/// Once a second while a device with a T-bar is plugged in: its hand may rest. An OSC device is never known to be there.
+priv fn surface_tell_bar(mut s: SurfaceState, layout: freemix.automation.SurfaceLayout, there: Vec<bool>, now_ms: u64)
+    needs { freemix.ingress.Authority } {
+    if s.heard_ms is .Some(last) && now_ms.saturating_sub(last) < 1_000 { return }
+    if !layout.bars.any({ row => layout.devices[row.device].link.is_midi() && there[row.device] }) { return }
+    s.heard_ms = .Some(now_ms)
+    freemix.ingress.Authority.heard([freemix.ingress.CallerContext {
+        principal_id: SURFACE_PRINCIPAL_ID, session_id: SURFACE_PRINCIPAL_ID, role: .Operator, via: .Some(.Surface),
+    }])
 }
 
 /// Name displays, knob lights and coloured pads, after the motors and lamps.

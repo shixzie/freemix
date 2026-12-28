@@ -1017,7 +1017,7 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
                                 provide { DaemonTicker(timebase, started_ms, options.stop_after_ms, DaemonMaintenance.meters().frame),
                                     PageAuthority, PublicTokens, freemix.api.ControlApiLive, RejoinStatus(rejoin), freemix.api.ControlApi.Http.App } {
                                     provide { freemix.web_access.PairingApi, PhonePlaces } { provide { SessionTicker(server) } {
-                                        provide { SurfaceTicker, TimecodeTicker(options.tempo_midi.is_some()), OscTicker, QuadRoutes(SPACE_FLOOR), MonitorRoutes, PageViewRoutes, DiscoveryTicker(gateway.reach, gateway.advertised_host) } {
+                                        provide { SurfaceTicker, BarTicker, TimecodeTicker(options.tempo_midi.is_some()), OscTicker, QuadRoutes(SPACE_FLOOR), MonitorRoutes, PageViewRoutes, DiscoveryTicker(gateway.reach, gateway.advertised_host) } {
                                             provide { freemix.gateway.LocalizedBrowser, DisplayTicker(displays), freemix.gateway.TallyTicker } {
                                                 provide { IdentityTicker(gateway, identity_files), DataPush, GuestMediaHost, GuestPage(guests), GuestRoutes(guests),
                                                     GuestMediaRoutes(guests), SocialRoutes(gateway.reach.tls()), TelestratorRoutes(gateway.reach.tls()), PageLanguages,

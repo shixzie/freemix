@@ -29,6 +29,9 @@ pub service DaemonMaintenance {
     fn show_outcome(_caller: freemix.ingress.CallerContext, _cmd: freemix.protocol.CommandMessage, _last: bool)
         -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } { fail freemix.ingress.AuthorityError.Pending }
     fn show_takes(_count: u64) -> bool { true }
+    fn show_heard(_callers: Vec<freemix.ingress.CallerContext>) {}
+    /// The held T-bars whose last mover is gone. The health desk looks as well.
+    fn bars_left(_now_ms: u64) -> Vec<freemix.control.BarHand> { [] }
     fn show_follow(_caller: freemix.ingress.CallerContext, _cmd: freemix.protocol.CommandMessage, _after: str)
         fails { freemix.ingress.AuthorityError } { fail freemix.ingress.AuthorityError.Unavailable { detail: "one command at a time" } }
     fn show_waiting() -> Option<freemix.ingress.ShowMark>
@@ -272,6 +275,9 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } { peer_outcome(state, media, desk, caller, cmd, last)? }
     fn takes(count: u64) -> bool { peers_take(desk, count) }
     fn show_takes(count: u64) -> bool { peers_take(desk, count) }
+    fn heard(callers: Vec<freemix.ingress.CallerContext>) { state.with { mut core => core.bars_heard(callers) } }
+    fn show_heard(callers: Vec<freemix.ingress.CallerContext>) { state.with { mut core => core.bars_heard(callers) } }
+    fn bars_left(now_ms: u64) -> Vec<freemix.control.BarHand> { state.with { mut core => core.bars_left(now_ms) } }
     fn follow(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, after: str)
         -> Option<freemix.protocol.CommandResult> fails { freemix.ingress.AuthorityError } {
         note_arrival(state, caller, cmd)
@@ -947,9 +953,9 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn observe_health(first: u64, last: u64, now_ms: u64, timing: Option<FrameTiming>) {
-        let fenced = state.with { core => core.append_uncertain() }
+        let (fenced, left) = state.with { mut core => (core.append_uncertain(), core.bars_left(now_ms).len()) }
         let wall = StatisticsDesk.wall_ms()
-        watch_health(media, health, first, last, now_ms, fenced, wall, timing)
+        watch_health(media, health, first, last, now_ms, fenced, wall, timing, left)
     }
 
     fn health_sample(now_ms: u64) -> Option<freemix.protocol.ServerMessage> {

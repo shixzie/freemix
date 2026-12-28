@@ -1,0 +1,75 @@
+namespace freemixd_main
+
+priv const BW_SURFACE: str = "{\"version\":1,\"devices\":[{\"id\":\"desk\",\"midi\":\"Desk\",\"role\":\"operator\"}],\"faders\":[{\"device\":\"desk\",\"control\":\"cc.1.7\",\"target\":\"TARGET\"}]}"
+
+priv fn bw_alert(now_ms: u64) -> Option<i64> needs { freemix.server.ProductionHost } {
+    let ask = freemix.protocol.DiagnosticsRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: "read" }
+    let .Some(.Ok(page)) = freemix.server.ProductionHost.diagnostics(dgd_caller(.Viewer), ask, now_ms) else { return .Some(-1) }
+    let .Some(alert) = page.health.alert(.TBarLeft) else { return .None }
+    alert.value_milli
+}
+
+priv fn bw_send(caller: freemix.ingress.CallerContext, id: str, operation: freemix.protocol.BankCommand) -> bool needs { freemix.ingress.Authority } {
+    (try freemix.ingress.Authority.submit(caller, bun_command(id, id, .Bank { operation }))) is .Ok(.Accepted { .. })
+}
+
+test "t-bar left: the warning and one line of the log come thirty seconds after the page is gone, and a movement ends the warning" {
+    provide { std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated } {
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), default_demo_project()?)?
+        provide { DaemonControlLayer(core, new_media()), ProgressQueue.Live, DaemonTicker(timeline.Timebase.new(30, 1)?, 5_000, 0, 0) } { provide { BarTicker } {
+            let number = freemix.protocol.WireMixNumber { number: 1 }
+            let page = freemix.ingress.CallerContext { web: true, ..dgd_caller(.Operator) }
+            assert bw_send(page, "start", .SecondaryMixStartTBar { number, kind: .Fade })
+            assert bw_send(page, "move", .SecondaryMixSetTBarPosition { number, position: freemix.protocol.ManualTransitionPosition { basis_points: 4_000 } })
+            for t in 6..=40u64 {
+                assert http.Ticker.on_tick(t * 1_000) is .Continue
+                freemix.ingress.Authority.heard([page])
+            }
+            // Heard last before the look at 41 seconds.
+            for t in 41..=70u64 { assert http.Ticker.on_tick(t * 1_000) is .Continue }
+            assert bw_alert(70_000) is .None && (std.sys.Stdio.Capture.stderr_text()?).is_empty()
+            for t in 71..=75u64 {
+                assert http.Ticker.on_tick(t * 1_000) is .Continue
+                // How many there are, and not which mix.
+                assert bw_alert(t * 1_000) == .Some(1_000)
+            }
+            assert bw_send(dgd_caller(.Operator), "other", .SecondaryMixSetTBarPosition { number, position: freemix.protocol.ManualTransitionPosition { basis_points: 5_000 } })
+            for t in 76..=80u64 { assert http.Ticker.on_tick(t * 1_000) is .Continue }
+            assert bw_alert(80_000) is .None
+            let said = std.sys.Stdio.Capture.stderr_text()?
+            assert std.text.split(said, "the T-bar of mix 1 has been held at 40 %").len() == 2
+            assert said.contains("a web page that moved it last is gone") && said.contains("mix tbar-cancel 1")
+        } }
+    }
+}
+
+priv layer BwHere(heard: std.sync.Shared<std.sync.Mutex<Vec<freemix.ingress.CallerContext>>>): freemix.ingress.Authority needs { freemix.ingress.Authority } {
+    fn heard(callers: Vec<freemix.ingress.CallerContext>) { heard.with_mutex { mut h => { for c in callers { h.push(c) } } } }
+    ..
+}
+
+test "t-bar left: a control surface is there while a device with a T-bar is plugged in, and no other device says so" {
+    for (target, times) in [("tbar.wipe", 2u64), ("master", 0)] {
+        let config = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(BW_SURFACE.replace("TARGET", target))?), run: 79 }
+        let core = su_core()
+        let heard = std.sync.Shared.new_mutex<Vec<freemix.ingress.CallerContext>>([])
+        defer std.sync.Shared.release_mutex(move heard)
+        provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            provide { OscNet, SuAuthority(core), DoorIdle } { provide { BwHere(heard) } {
+                provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+                    let _ = ControlSurface.open()?
+                    // Two seconds of turns: at the first one, and a second later.
+                    for frame in 1..=60 { su_turn(frame) }
+                    let said = heard.with_mutex { mut h => std.mem.replace(mut h, []) }
+                    assert said.len() == times
+                    for c in said { assert c.principal_id == SURFACE_PRINCIPAL_ID && c.session_id == SURFACE_PRINCIPAL_ID && c.via == .Some(.Surface) && !c.web }
+                    SuMidi.plug(.None)
+                    for frame in 61..=180 { su_turn(frame) }
+                    assert heard.with_mutex({ h => h.is_empty() })
+                    ControlSurface.close()
+                }
+            } }
+        }
+    }
+}

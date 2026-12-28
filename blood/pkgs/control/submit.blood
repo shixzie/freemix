@@ -460,6 +460,7 @@ pub fn control_submit_at(
     let intent = Submission {
         id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
         expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd), web: caller.web,
+        sender: .Some(bar_sender(caller)),
     }
     submit_sender_plan(mut core, caller, intent, plan, now_ms)?
 }
@@ -483,6 +484,7 @@ priv fn resume_script(mut core: ControlCore, caller: freemix.ingress.CallerConte
     let intent = Submission {
         id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
         expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd), web: caller.web,
+        sender: .Some(bar_sender(caller)),
     }
     let out = run_script_resume(mut core, held, caller, cmd.id, script_recovery_request(operation),
         { mut c, remaining, plan =>
@@ -612,6 +614,7 @@ priv struct Submission {
     origin: Origin
     actor: Option<freemix.protocol.Actor> = .None
     web: bool = false
+    sender: Option<BarSender> = .None
 }
 
 /// None unless the key has this caller's own scope. A key of another form

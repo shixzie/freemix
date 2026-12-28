@@ -30,8 +30,26 @@ priv fn session_submit_line(
 priv fn session_tick(state: std.sync.Mutex<ServerCore>, now_ms: u64) -> TickReport needs { freemix.ingress.Authority } {
     state.with { mut core =>
         answer_later(mut core, now_ms)
-        tick(mut core, now_ms)
+        let report = tick(mut core, now_ms)
+        tell_heard(mut core, now_ms)
+        report
     }
+}
+
+priv const HEARD_MS: u64 = 1_000
+
+/// Names the sessions that have answered a heartbeat since the last time. One whose network is gone answers none, though
+/// its connection stays open for a while.
+priv fn tell_heard(mut core: ServerCore, now_ms: u64) needs { freemix.ingress.Authority } {
+    if core.heard_ms is .Some(last) && now_ms.saturating_sub(last) < HEARD_MS { return }
+    let since = core.heard_ms ?? 0
+    core.heard_ms = .Some(now_ms)
+    let callers: Vec<freemix.ingress.CallerContext> = []
+    for session in core.sessions {
+        if session.state != .Active || session.last_heartbeat_ms < since { continue }
+        if session.caller is .Some(caller) { callers.push(caller) }
+    }
+    if !callers.is_empty() { freemix.ingress.Authority.heard(callers) }
 }
 
 priv fn session_count_of(state: std.sync.Mutex<ServerCore>) -> u64 {

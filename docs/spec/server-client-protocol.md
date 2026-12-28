@@ -5666,6 +5666,15 @@ implementation). Each part adds its sentence here when it lands.
   take or cancel from the fader of a control surface has been refused for three
   seconds. It resolves when the show holds none of them any more, whoever ended
   them; unplugging the fader does not resolve it.
+- The health rule `TBarLeft` (`tbar_left`) is a warning and counts held T-bars
+  that nobody has moved for 30 seconds while whoever moved them last was not
+  heard either. A session is heard when it answers a heartbeat, a vMix client
+  while its TCP connection is open or when it asks over HTTP, the web control
+  room while its page is open, and a control surface while a MIDI device with a
+  T-bar is plugged in. OSC clients, commands sent once and automations count only
+  when they move the T-bar. Any movement, taking or cancelling resolves it; that
+  the sender comes back does not. The value never names the mix. The daemon's log
+  does, and so does the web control room.
 - With a control surface the statistics have two more counts since the start of
   the daemon: `surface.dropped_presses` are button presses that were not carried
   out because they had waited too long or were too many, `surface.dropped_pulls`
