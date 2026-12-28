@@ -238,6 +238,7 @@ priv fn remote_session_as(call: RemoteInvocation, role: freemix.protocol.Role) -
         .Routing(.Shortcuts) => shortcut_list(snapshot, call.json),
         .Routing(.Displays) => display_list(snapshot, call.json),
         .Routing(.Routes) => route_list(snapshot, call.json),
+        .Routing(.FadeSettings) => fade_list(snapshot, call.json),
         .Routing(.Mixes) => bank_list(snapshot, call.json, false),
         .Routing(.PlaylistStatus) => playlist_list(snapshot, w.playlist, call.json),
         .Desk { action, .. } => desk_session(fd, mut w, call, action, role, snapshot, until)?,
