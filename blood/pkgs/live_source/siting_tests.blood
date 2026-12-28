@@ -265,6 +265,39 @@ test "chroma siting: a stream's colour edges are in place whatever its size and 
     } }
 }
 
+/// Red minus blue on the middle line of a picture whose left part is red and whose right part is blue, as a
+/// canvas of 256 by 64 shows it after `stream_picture`.
+priv fn stream_edge(pixel: str, out: str) -> Vec<f64> needs { freemix.process.Processes, std.sys.Fs, std.test.Asserts } fails { freemix.process.ProcError, std.sys.IoError } {
+    let place = if pixel.contains("444") { "" } else if pixel.contains("420") { ":out_h_chr_pos=0:out_v_chr_pos=128" } else { ":out_h_chr_pos=0" }
+    let source = "nullsrc=s=486x128:r=25:d=0.04,format=gbrp,geq=r='255*lt(X,240)':g=0:b='255*gte(X,240)',scale=flags=bilinear+full_chroma_inp:out_color_matrix=bt709:out_range=tv${place},format=${pixel},setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    assert run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", source, "-vf",
+        "${stream_picture(256, 64)}format=rgba,pad=256:64:(ow-iw)/2:(oh-ih)/2:color=black@0", "-frames:v", "1", "-c:v", "rawvideo", "-f", "rawvideo", out.clone()])?
+    let data = std.sys.Fs.read(out)?
+    assert data.len() == 256 * 64 * 4
+    let line: Vec<f64> = []
+    for x in 0..256u64 { let at = (32 * 256 + x) * 4; line.push(data[at].to_f64() - data[at + 2].to_f64()) }
+    line
+}
+
+test "chroma siting: a stream that would be scaled to an odd width has its colour in place" {
+    provide { Host, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } {
+        if !format_tools()? { return }
+        let dir = std.test.TempDir.with_prefix("fmsitedodd")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let out = std.path.join(std.test.TempDir.path(dir), "out.rgba")
+        // 486 by 128 fits as 243 by 64. Full chroma shows where the edge is.
+        let whole = stream_edge("yuv444p", out)?
+        for pixel in ["yuv420p", "yuv420p10le", "yuv422p"] {
+            let seen = stream_edge(pixel, out)?
+            let missing = 0.0f64
+            for x in 100..154u64 { missing += whole[x] - seen[x] }
+            let shift = missing / -510.0
+            std.sys.Stdio.eprintln("chroma siting stream odd width ${pixel}: edge ${shift} pixels late")
+            assert shift.abs() < 0.05
+        }
+    } }
+}
+
 test "chroma siting: a turn takes the chroma along, and back" {
     let s = Siting { across: .Some(0), down: .Some(128) }
     for (turn, across, down) in [(Turn.None, 0u64, 128u64), (.FlipH, 256, 128), (.FlipV, 0, 128), (.Half, 256, 128), (.Clockwise, 128, 0), (.CounterClockwise, 128, 256), (.Transpose, 128, 0), (.AntiTranspose, 128, 256)] {

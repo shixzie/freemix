@@ -96,19 +96,50 @@ Color is read where the file places it. FreeMix takes the chroma location
 from ffprobe: left for most H.264, HEVC and MPEG-2, center for Motion JPEG,
 top left for many HDR masters. A file that names none is read as left-sited,
 or as centered if it has a full-range `yuvj` format. Rotated clips keep
-their color in place. For 8-bit 4:2:0 files that fill the canvas without
-scaling this takes about 1.5 ms more processor time for each 1080p picture on
-one ARM server core, in the FFmpeg process. Other files cost what they did.
-Two kinds that need no scaling keep their color half a pixel late: 8-bit 4:2:2
-files, because moving it would take 2.3 ms, and 4:2:0 files of odd width.
+their color in place. Two kinds of file that need no scaling keep their color
+off: 8-bit 4:2:2 files by half a pixel, because moving it would take 2.3 ms a
+picture, and 4:2:0 files of odd width by about one pixel.
 
-SRT, UDP, RTMP and HLS inputs are read as left-sited. A stream of the canvas's
-own size takes 1.4 ms more for each 1080p picture in 8-bit 4:2:0, 2.2 ms in
-10-bit 4:2:0 and up to 3 ms in 4:2:2. A stream that is scaled takes less time
-than before, except in 10-bit 4:2:0, which takes up to 4 ms more. It then
-keeps half as many lines of color as the canvas has, like any 4:2:0 picture
-of that size. RTSP and other web addresses are read as centered,
+SRT, UDP, RTMP and HLS inputs are read as left-sited. A 4:2:0 stream that has
+to be scaled carries half as many lines of color as the canvas has, like any
+4:2:0 picture of that size. RTSP and other web addresses are read as centered,
 because they can be Motion JPEG cameras.
+
+What this costs, in ms of processor time for each picture on a canvas of
+1920x1080, without decoding. Measured on 28 December 2026 with FFmpeg 9.1 on
+one core of an ARM server (Neoverse N1) that was busy with other work; best of
+5 or 6 runs. It is spent in the FFmpeg process of the input or output, not in
+the show. The filters cannot see how many bits a stream has, so 10-bit 4:2:0
+and 4:2:2 streams pay more than they would have to.
+
+| Picture | Format | Size | Before | After | Difference, best / median |
+|---|---|---|---|---|---|
+| Recording, stream, HLS (H.264, H.265) | RGBA | 1920x1080 | 7.45 | 7.84 | +0.39 / +0.30 |
+| The same with a hardware encoder | RGBA | 1920x1080 | 7.66 | 7.91 | +0.25 / +0.36 |
+| 8-bit 4:2:2 editing formats | RGBA | 1920x1080 | 6.95 | 7.76 | +0.81 / +0.81 |
+| Recording or HLS rung of 1280x720 | RGBA | 1920x1080 | 15.08 | 14.80 | -0.28 / -0.20 |
+| File | 8-bit 4:2:0 | 1920x1080 | 1.82 | 3.31 | +1.49 / +1.49 |
+| File with bars | 8-bit 4:2:0 | 1920x800 | 1.49 | 2.59 | +1.10 / +1.03 |
+| File, turned or sited above | 8-bit 4:2:0 | 1920x1080 | 1.80 | 3.31 | +1.50 / +1.51 |
+| File with 4:3 pixels | 8-bit 4:2:0 | 1440x1080 | 5.38 | 5.33 | -0.05 / -0.05 |
+| File, scaled | 8-bit 4:2:0 | 1280x720 | 16.10 | 16.17 | +0.07 / -0.01 |
+| File, scaled | 8-bit 4:2:0 | 3840x2160 | 25.08 | 25.34 | +0.25 / +0.22 |
+| File | 10-bit 4:2:0 | 1920x1080 | 14.75 | 14.85 | +0.10 / +0.01 |
+| File, left half a pixel late | 8-bit 4:2:2 | 1920x1080 | 1.90 | 1.90 | -0.00 / +0.02 |
+| File | 10-bit 4:2:2 | 1920x1080 | 10.13 | 10.15 | +0.01 / -0.05 |
+| DVD | 8-bit 4:2:0 | 720x576 | 13.49 | 13.43 | -0.05 / -0.03 |
+| DeckLink input, BGRA | 8-bit 4:2:2 | 1920x1080 | 9.36 | 9.30 | -0.06 / -0.14 |
+| DeckLink output, BGRA | BGRA | 1920x1080 | 8.78 | 9.44 | +0.66 / +0.70 |
+| Stream | 8-bit 4:2:0 | 1920x1080 | 1.79 | 3.21 | +1.42 / +1.35 |
+| Stream | 8-bit 4:2:0 | 1280x720 | 16.10 | 5.61 | -10.50 / -10.36 |
+| Stream | 8-bit 4:2:0 | 3840x2160 | 25.07 | 15.01 | -10.06 / -10.05 |
+| Stream with 4:3 pixels | 8-bit 4:2:0 | 1440x1080 | 5.21 | 5.90 | +0.69 / +0.65 |
+| Stream | 10-bit 4:2:0 | 1920x1080 | 14.47 | 16.59 | +2.12 / +2.06 |
+| Stream | 10-bit 4:2:0 | 3840x2160 | 30.78 | 34.62 | +3.84 / +4.04 |
+| Stream | 8-bit 4:2:2 | 1920x1080 | 1.83 | 4.17 | +2.34 / +2.36 |
+| Stream | 10-bit 4:2:2 | 1920x1080 | 9.91 | 13.02 | +3.11 / +3.13 |
+| Stream | 10-bit 4:2:2 | 3840x2160 | 44.28 | 37.16 | -7.12 / -7.16 |
+| Stream | 10-bit 4:2:0 | 1280x720 | 16.53 | 19.97 | +3.44 / +3.41 |
 
 Recordings, ISO files, replays and saved clips made by a FreeMix without this
 correction have centered chroma and do not say so. They are now read as
