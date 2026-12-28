@@ -5661,6 +5661,8 @@ implementation). Each part adds its sentence here when it lands.
   metered before every ceiling, because each recording and stream has its own.
   While the headphones do not play, and without them, `monitor` is the level of
   the bus, which can exceed unity.
+  Studio says CLIP from -0.1 dBFS on. Under a ceiling of exactly 0 dBTP the
+  sound is held at -0.1 dBTP, so Studio can say CLIP although nothing is cut.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
