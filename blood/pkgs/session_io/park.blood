@@ -30,6 +30,8 @@ priv struct ParkedFunction {
     sender: FunctionSender
     /// Counts the functions of this listener as they come.
     came: u64
+    /// Its place among all that reaches the daemon, if it may set a fader; else 0.
+    place: u64 = 0
     caller: freemix.ingress.CallerContext
     also: Option<freemix.ingress.CallerContext>
     call: freemix.api.VmixCall
@@ -94,13 +96,14 @@ priv enum FunctionStart {
 priv fn busy_text() -> str { freemix.api.api_error_from_authority(.Busy).message() }
 
 /// `seen` is the show that the client's line was read with, good for as long as nothing waits. `key`: it
-/// belongs to the press of a console key that came then.
+/// belongs to the press of a console key that came then, at `place`.
 priv fn start_function(sender: FunctionSender, caller: freemix.ingress.CallerContext, also: Option<freemix.ingress.CallerContext>, move seen: ShowSeen,
-    call: freemix.api.VmixCall, bytes: u64, mut desk: VmixDesk, mut sequence: u64, now: u64, key: Option<u64> = .None) -> FunctionStart needs { freemix.api.VmixHost } {
+    call: freemix.api.VmixCall, bytes: u64, mut desk: VmixDesk, mut sequence: u64, now: u64, key: Option<u64> = .None, place: u64 = 0) -> FunctionStart needs { freemix.api.VmixHost } {
     // Whoever has a place got here first, and this one would wait as well.
     if call.op.reads_show() && (desk.parked >= PARK_PLACES || desk.parked_bytes + bytes > PARK_BYTES) { return .Done(.Err(busy_text()), .None) }
     desk.came += 1
     let parked = ParkedFunction { sender, came: desk.came, caller, also, call: call.clone(), since: key ?? now, most: if key.is_some() { KEY_ANSWER_MS } else { PARK_MS }, bytes, mark: freemix.ingress.Authority.waiting() }
+    if call.op.sets_faders() { parked.place = if place != 0 { place } else { freemix.ingress.Authority.arrive() } }
     // A take that has to wait is for the Preview that its client sees now, or for what their earlier functions leave.
     if call.op.reads_show() && parked.call.aimed is .None {
         let book = freemix.ingress.snapshot_previews(seen.snapshot)
@@ -171,7 +174,11 @@ priv fn turn_function(mut parked: ParkedFunction, move first: Option<ShowSeen>, 
                 }
                 parked.begun = true
                 match parked.start(show, mut desk, mut sequence, now) {
-                    .Ok(row) => move row,
+                    .Ok(started) => {
+                        let begun = move started
+                        begun.came_at(parked.place)
+                        move begun
+                    }
                     .Err(error) => {
                         if parked.next_role(error) {
                             seen = .Some(move show)
@@ -349,6 +356,20 @@ priv fn turn_parked(mut s: LoopState, now: u64) needs { std.sys.Net, freemix.ser
     presses.retain { press => !press.done }
     s.vmix.presses = move presses
 }
+
+/// The first place among the functions that have sent nothing yet and may set a fader. 0 if there is none.
+priv fn oldest_place(s: LoopState) -> u64 {
+    let oldest: u64 = 0
+    for peer in s.peers {
+        if peer.parked is .Some(function) && function.row.is_none() { oldest = earlier_place(oldest, function.place) }
+    }
+    for press in s.vmix.presses {
+        if press.faders_ahead() { oldest = earlier_place(oldest, press.place) }
+    }
+    oldest
+}
+
+priv fn earlier_place(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }
 
 /// The daemon ends. Every vMix client who still waits is told what is known by now, and nothing begins any more. A console
 /// loses its session and says itself that the press is not confirmed.

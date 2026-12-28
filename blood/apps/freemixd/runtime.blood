@@ -268,6 +268,11 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         note_arrival(state, caller, cmd)
         follow_peer(state, desk, caller, cmd, after)?
     }
+    fn arrive() -> u64 { LightingQueue.place() }
+    fn arrived_at(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, place: u64) {
+        if !(faders_touched(cmd.payload) is .Nothing) { LightingQueue.placed(caller.scoped_key(cmd.idempotency_key), place) }
+    }
+    fn kept_back(oldest: u64) { LightingQueue.hold_after(oldest) }
     fn waiting() -> Option<freemix.ingress.ShowMark> { mark_peers(state, desk, orders_wait(media, actions)) }
     fn show_waiting() -> Option<freemix.ingress.ShowMark> { mark_peers(state, desk, orders_wait(media, actions)) }
     fn settled(mark: freemix.ingress.ShowMark, hold: bool) -> bool {

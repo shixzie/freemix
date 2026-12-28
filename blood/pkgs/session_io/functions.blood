@@ -20,6 +20,10 @@ priv struct KeyPress {
     functions: Vec<str>
     /// The bound of `KEY_ANSWER_MS` is for the whole press.
     since: u64
+    /// Its place among all that reaches the daemon, for each of its functions, if one of them may set a fader; else 0.
+    place: u64 = 0
+    /// The number of the last function that may, from 1.
+    last_fader: u64 = 0
     /// So many of the functions have begun.
     begun: u64 = 0
     /// So many of them were carried out, may still be, or were not sent.
@@ -47,6 +51,8 @@ priv fn session_functions(session: u64, id: str, functions: Vec<str>, mut desk: 
     let .Some(caller) = info.caller else { return }
     desk.keyed = true
     let press = KeyPress { session, id: id.clone(), caller, functions: functions.clone(), since: now }
+    for i in 0..functions.len() { if text_sets_fader(functions[i]) { press.last_fader = i + 1 } }
+    if press.last_fader > 0 { press.place = freemix.ingress.Authority.arrive() }
     if (try freemix.ingress.Authority.snapshot()) is .Ok(show) { press.seen = .Some(freemix.ingress.snapshot_previews(show)) }
     if desk.presses.any({ row => row.session == session }) {
         if desk.parked >= PARK_PLACES || desk.parked_bytes + press.bytes() > PARK_BYTES {
@@ -74,6 +80,12 @@ priv fn keep_press(press: KeyPress, mut desk: VmixDesk) {
     desk.parked_bytes += press.bytes()
 }
 
+/// Whether a function that may set a fader has not sent its commands yet.
+fn KeyPress.faders_ahead(press: KeyPress) -> bool {
+    if press.done { return false }
+    press.begun < press.last_fader || (press.begun == press.last_fader && press.parked.is_some() && !press_sent(press))
+}
+
 /// Whether the function that waits has sent its commands.
 priv fn press_sent(press: KeyPress) -> bool {
     match press.parked {
@@ -92,7 +104,7 @@ fn KeyPress.go_on(mut press: KeyPress, mut desk: VmixDesk, mut sequence: u64, no
             break
         }
         press.begun += 1
-        match key_function(press.session, press.caller, text, mut press.seen, mut desk, mut sequence, now, press.since) {
+        match key_function(press.session, press.caller, text, mut press.seen, mut desk, mut sequence, now, press.since, press.place) {
             .Ok(.Done(outcome, left)) => {
                 if left.is_some() { press.seen = left.clone() }
                 press.ended(text, outcome)
@@ -220,12 +232,24 @@ priv fn function_name(text: str) -> str {
     text[0..at].clone()
 }
 
+/// What stands behind the name of a function.
+priv fn function_query(text: str) -> str {
+    let name = function_name(text)
+    if name.len() < text.len() { text[name.len() + 1..text.len()].clone() } else { "" }
+}
+
+priv fn text_sets_fader(text: str) -> bool {
+    match (try freemix.api.vmix_translate_function(function_name(text), function_query(text))) {
+        .Ok(.Call(call)) => call.op.sets_faders(),
+        _ => false,
+    }
+}
+
 /// Begins one function on the show as it is now. Else the code and the sentence of the refusal.
-priv fn key_function(session: u64, caller: freemix.ingress.CallerContext, text: str, mut seen: Option<freemix.ingress.PreviewBook>, mut desk: VmixDesk, mut sequence: u64, now: u64, since: u64)
+priv fn key_function(session: u64, caller: freemix.ingress.CallerContext, text: str, mut seen: Option<freemix.ingress.PreviewBook>, mut desk: VmixDesk, mut sequence: u64, now: u64, since: u64, place: u64)
     -> Result<FunctionStart, (str, str)> needs { freemix.api.VmixHost } {
     let name = function_name(text)
-    let query = if name.len() < text.len() { text[name.len() + 1..text.len()].clone() } else { "" }
-    let call = match (try freemix.api.vmix_translate_function(name, query)) {
+    let call = match (try freemix.api.vmix_translate_function(name, function_query(text))) {
         .Ok(.Call(call)) => call.clone(),
         .Ok(.Unsupported(report)) => return .Err(("unsupported", function_why(name, report.reason))),
         .Err(_) => return .Err(("invalid_argument", function_why(name, "FreeMix does not know this function, or its parameters are damaged"))),
@@ -234,7 +258,7 @@ priv fn key_function(session: u64, caller: freemix.ingress.CallerContext, text: 
     if seen.is_none() { seen = .Some(freemix.ingress.snapshot_previews(snapshot)) }
     call.aimed = seen.clone()
     let state = desk_state(mut desk, caller, snapshot)
-    .Ok(start_function(.Session(session), caller, .None, ShowSeen { snapshot: move snapshot, state: move state }, call, text.len(), mut desk, mut sequence, now, .Some(since)))
+    .Ok(start_function(.Session(session), caller, .None, ShowSeen { snapshot: move snapshot, state: move state }, call, text.len(), mut desk, mut sequence, now, .Some(since), place))
 }
 
 /// `why` can repeat a value of the key, so it is cut, at a whole character.

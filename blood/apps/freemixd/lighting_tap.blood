@@ -141,6 +141,12 @@ pub shareable service LightingQueue default LightingQueue.Off {
     /// A command that may set faders came in. Levels and commands are counted together, in the order they reach the
     /// daemon. `done`: the show has answered it before.
     fn arrived(key: str, done: bool)
+    /// The place of a call that comes now and is sent later, counted like a command. 0 while no desk is served.
+    fn place() -> u64
+    /// A command of such a call is sent now.
+    fn placed(key: str, at: u64)
+    /// A call that came at this place and may set faders is not sent yet: what the desk did after it waits. 0: none.
+    fn hold_after(oldest: u64)
     /// It was not taken after all.
     fn forget(key: str)
     /// The show has accepted these. Whatever was sent after a level counts more than it, and what was sent before it less,
@@ -166,6 +172,9 @@ pub layer LightingQueue.Off: LightingQueue {
     fn looks(revision: u64) -> Option<LightingLook> { .None }
     fn seen(revision: u64, asked: [freemix.automation.SurfaceFader], levels: [freemix.automation.SurfaceLevel], held: bool) {}
     fn arrived(key: str, done: bool) {}
+    fn place() -> u64 { 0 }
+    fn placed(key: str, at: u64) {}
+    fn hold_after(oldest: u64) {}
     fn forget(key: str) {}
     fn landed(rows: [LightingLanding]) {}
     fn answer(expected: u64, accepted: Option<u64>) {}
@@ -201,6 +210,8 @@ priv struct LightingMailbox {
     count: u64 = 0
     serving: bool = false
     arrivals: Vec<LightingArrival> = []
+    /// From `hold_after`.
+    oldest: u64 = 0
     closed: bool = false
     image: Option<LightingImage> = .None
     /// No level leaves before.
@@ -298,6 +309,11 @@ priv fn arrival_place(mut arrivals: Vec<LightingArrival>, key: str) -> Option<u6
     .Some(std.u64.MAX)
 }
 
+priv fn note_place(mut arrivals: Vec<LightingArrival>, key: str, at: u64, done: bool) {
+    if arrivals.len() >= LIGHTING_COMMANDS { let _ = arrivals.try_remove(0) }
+    arrivals.push(LightingArrival { key: key.clone(), at, done })
+}
+
 pub layer LightingQueue.Live: LightingQueue {
     let state: std.sync.Mutex<LightingMailbox> = std.sync.Mutex.new(LightingMailbox {})
 
@@ -312,7 +328,8 @@ pub layer LightingQueue.Live: LightingQueue {
             s.out = .None
             if image.is_some() { s.image = move image }
             if s.pending.is_empty() { return .None }
-            if (held || now_ms < s.from_ms) && lighting_level(s.pending[0].order).is_some() { return .None }
+            let later = s.oldest != 0 && s.oldest < s.pending[0].came
+            if (held || later || now_ms < s.from_ms) && lighting_level(s.pending[0].order).is_some() { return .None }
             let row = s.pending.try_remove(0)?
             if row.serial.is_none() {
                 s.serial += 1
@@ -356,10 +373,26 @@ pub layer LightingQueue.Live: LightingQueue {
         state.with { mut s =>
             if s.closed || !s.serving || (s.arrivals.any { row => row.key == key }) { return }
             s.count += 1
-            if s.arrivals.len() >= LIGHTING_COMMANDS { let _ = s.arrivals.try_remove(0) }
-            s.arrivals.push(LightingArrival { key: key.clone(), at: s.count, done })
+            note_place(mut s.arrivals, key, s.count, done)
         }
     }
+
+    fn place() -> u64 {
+        state.with { mut s =>
+            if s.closed || !s.serving { return 0 }
+            s.count += 1
+            s.count
+        }
+    }
+
+    fn placed(key: str, at: u64) {
+        state.with { mut s =>
+            if s.closed || at == 0 || (s.arrivals.any { row => row.key == key }) { return }
+            note_place(mut s.arrivals, key, at, false)
+        }
+    }
+
+    fn hold_after(oldest: u64) { state.with { mut s => s.oldest = oldest } }
 
     fn forget(key: str) { state.with { mut s => s.arrivals.retain { row => row.done || row.key != key } } }
 

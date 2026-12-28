@@ -1,0 +1,102 @@
+namespace freemix.session_io
+
+// Which place among all that reaches the daemon a function gets that waits for the disk, and how long the listener says
+// that somebody is kept back.
+
+priv struct ArState {
+    count: u64 = 0
+    /// The places of the commands that were sent with one.
+    sent: Vec<u64> = []
+    oldest: u64 = 0
+}
+
+priv service ArLog {
+    /// How many places were given.
+    fn given() -> u64
+    fn sent() -> Vec<u64>
+    fn oldest() -> u64
+}
+
+/// Counts, over the slow disk of `PtShow`.
+priv layer ArShow: freemix.ingress.Authority, ArLog needs { freemix.ingress.Authority } {
+    let state: std.sync.Mutex<ArState> = std.sync.Mutex.new(ArState {})
+
+    fn given() -> u64 { state.with { s => s.count } }
+    fn sent() -> Vec<u64> { state.with { s => s.sent.clone() } }
+    fn oldest() -> u64 { state.with { s => s.oldest } }
+    fn arrive() -> u64 {
+        state.with { mut s =>
+            s.count += 1
+            s.count
+        }
+    }
+    fn arrived_at(_caller: freemix.ingress.CallerContext, _cmd: freemix.protocol.CommandMessage, place: u64) { state.with { mut s => s.sent.push(place) } }
+    fn kept_back(oldest: u64) { state.with { mut s => s.oldest = oldest } }
+
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.submit(caller, cmd)? }
+    fn linger(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.linger(caller, cmd)? }
+    fn outcome(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, last: bool)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.outcome(caller, cmd, last)? }
+    fn follow(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, after: str)
+        -> Option<freemix.protocol.CommandResult> fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.follow(caller, cmd, after)? }
+    fn takes(count: u64) -> bool { freemix.ingress.Authority.takes(count) }
+    fn waiting() -> Option<freemix.ingress.ShowMark> { freemix.ingress.Authority.waiting() }
+    fn settled(mark: freemix.ingress.ShowMark, hold: bool) -> bool { freemix.ingress.Authority.settled(mark, hold) }
+    fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
+        fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.handshake(caller, req)? }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.snapshot()? }
+    fn events_page(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        freemix.ingress.Authority.events_page(after_revision, max_batches)?
+    }
+}
+
+test "arrival: a key's function has the place of its press, which is kept back until that function is sent" {
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } {
+        provide { PtShow } { provide { ArShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config { ports: Ports { control: .Some(0) } }) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let ports = SessionIo.open()?
+                defer SessionIo.close()
+                let console = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+                defer std.sys.Net.close_quiet(move console)
+                fs_greet(console)?
+                PtDisk.slow(true)
+                PtDisk.other("o1", .SelectPreview { input: pt_input(3) })
+                send_text(console, ask_functions("k1", ["PreviewInput Input=4", "SetVolume Input=1&Value=50", "Cut"].to_vec())?)?
+                assert result_of(console, 2)?.is_none() && ArLog.given() == 1 && ArLog.oldest() == 1
+                // The first function is sent, and has nothing to do with faders. The second still waits.
+                assert PtDisk.land(1) == 0 && result_of(console, 3)?.is_none() && PtDisk.waits() == 1
+                assert ArLog.oldest() == 1 && ArLog.sent().is_empty()
+                assert PtDisk.land(1) == 0 && result_of(console, 4)?.is_none() && PtDisk.waits() == 1
+                assert ArLog.oldest() == 0 && ArLog.sent() == [1u64].to_vec() && ArLog.given() == 1
+                // A key without a fader in it takes no place.
+                send_text(console, ask_functions("k2", ["Cut"].to_vec())?)?
+                assert result_of(console, 5)?.is_none() && ArLog.given() == 1 && ArLog.oldest() == 0
+            }
+        } }
+    }
+}
+
+test "arrival: a key whose time is over keeps nobody back" {
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } {
+        provide { PtShow } { provide { ArShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(Config { ports: Ports { control: .Some(0) } }) } {
+                let _ = freemix.server.SessionServer.mark_ready()?
+                let ports = SessionIo.open()?
+                defer SessionIo.close()
+                let console = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+                defer std.sys.Net.close_quiet(move console)
+                fs_greet(console)?
+                PtDisk.slow(true)
+                PtDisk.other("o1", .SelectPreview { input: pt_input(3) })
+                send_text(console, ask_functions("k1", ["SetVolume Input=1&Value=50"].to_vec())?)?
+                assert result_of(console, 2)?.is_none() && ArLog.oldest() == 1
+                // The disk never answers.
+                assert result_of(console, 2 + KEY_ANSWER_MS)? is .Some(.Rejected { id: "k1", .. })
+                assert ArLog.oldest() == 0 && ArLog.sent().is_empty() && PtDisk.waits() == 1
+            }
+        } }
+    }
+}
