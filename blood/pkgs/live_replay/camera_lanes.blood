@@ -533,7 +533,7 @@ priv fn ask_lane(lane: u64, dir: str, move call: LaneCall) -> LaneAnswer needs {
         // A picture is on its way there.
         let began = std.sys.Clock.now()
         let _ = CameraLanes.doze(lane % 2 == 1, lane_turn(look, waited, patient, calm))
-        waited += lane_paid(lane, began, aside, patient || !calm)
+        waited += lane_paid(lane, began, aside, patient, calm)
     }
     if !CameraLanes.begin(lane, LaneJob { lane, call: move call }) { return .Failed(late) }
     lane_waits(lane, dir, waited)
@@ -552,7 +552,7 @@ priv fn lane_waits(lane: u64, dir: str, before: u64) -> LaneAnswer needs { Camer
         let calm = ReplayFeed.relaxed_beside(aside)
         let began = std.sys.Clock.now()
         let answer = CameraLanes.wait(lane, lane_turn(CameraLanes.look(lane), waited, patient, calm))
-        let took = lane_paid(lane, began, aside, patient || !calm)
+        let took = lane_paid(lane, began, aside, patient, calm)
         if move answer is .Some(a) { return move a }
         let look = CameraLanes.look(lane)
         if look.begun || !patient { waited += took } else { rested += took }
@@ -566,12 +566,13 @@ priv fn lane_waits(lane: u64, dir: str, before: u64) -> LaneAnswer needs { Camer
     .Failed(late)
 }
 
-/// Counts the time since `began` as waited for this lane: `whole`, or else what of it passed while the worker was behind.
+/// Counts the time since `began` as waited for this lane, and what of it passed while the worker was behind. That is all of
+/// it if the wait began while a queue was half full, and nothing before the show runs or for the writer.
 /// The folders in `aside` were at work, so the pictures of their cameras did not wait for the worker.
-priv fn lane_paid(lane: u64, began: u64, aside: Vec<u64>, whole: bool) -> u64 needs { CameraLanes, ReplayFeed, std.sys.Clock } {
+priv fn lane_paid(lane: u64, began: u64, aside: Vec<u64>, patient: bool, calm: bool) -> u64 needs { CameraLanes, ReplayFeed, std.sys.Clock } {
     let now = std.sys.Clock.now()
     let took = now.saturating_sub(began)
-    let from = if whole { began } else { std.num.max<u64>(began, ReplayFeed.behind_from(aside) ?? now) }
+    let from = if patient { now } else if !calm { began } else { std.num.max<u64>(began, ReplayFeed.behind_from(aside) ?? now) }
     CameraLanes.spend(lane, took, now.saturating_sub(from))
     took
 }

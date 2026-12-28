@@ -248,8 +248,11 @@ test "paper lanes: reads take 400 ms of a second from a worker that is behind, h
     provide { std.sys.MemFs, freemix.live_sink.Volume.Unavailable, PaperArrivals.None, PaperTime.Live, PaperClock, PaperLanes(2),
         ReplayDesk.Live(test_config("/t")) } { provide { CameraDisks(lane_dirs(), false) } {
         for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
-        ReplayFeed.enter(.Running)
         ReplayFeed.decks_late_from(.Some(0))
+        // What the opening of the store took does not count when the show begins.
+        PaperTime.slow(2, 900_000_000)
+        assert look_at("/two").is_ok()
+        ReplayFeed.enter(.Running)
         for ns in [3_000_000u64, 24_000_000, 90_000_000, PAPER_MINUTE] {
             PaperTime.slow(2, ns)
             let began = std.sys.Clock.now()
