@@ -355,7 +355,8 @@ t('Your role may not choose Preview.','Tu rol no puede elegir la vista previa.')
 t('Your role may not switch the show or run outputs.','Tu rol no puede conmutar la producci\u00f3n ni manejar las salidas.'),
 t('Your role may not change the sound.','Tu rol no puede cambiar el sonido.'),
 t('Your role may not edit the project.','Tu rol no puede editar el proyecto.'),
-t('Another T-bar is held there now. Look and try again.','Ahora hay otra palanca en curso ah\u00ed. Mira e int\u00e9ntalo de nuevo.'),
+t('Another T-bar is held there now, and Program shows its mix. Nothing changed. Look and press again.','Ahora hay otra palanca en curso ah\u00ed, y Programa muestra su mezcla. No cambi\u00f3 nada. Mira y pulsa de nuevo.'),
+t('The slider let go: somebody else moved the T-bar. Take hold of it again to go on from there.','El control se solt\u00f3: alguien m\u00e1s movi\u00f3 la palanca. Vuelve a tomarlo para seguir desde ah\u00ed.'),
 t('No T-bar is held there any more.','Ya no hay ninguna palanca en curso ah\u00ed.'),
 t('Someone is moving the T-bar.','Alguien est\u00e1 moviendo la palanca de transici\u00f3n.'),
 t('A transition is running. Wait for it to end.','Hay una transici\u00f3n en curso. Espera a que termine.'),
@@ -409,7 +410,11 @@ const name=id=>{const r=state.view.inputs.find(x=>x.id===id);return r?'#'+id+' \
 const held=mix=>state.view.bars.find(x=>x.mix===Number(mix)),share=at=>Math.round(at/100)+(es?' %':'%');
 const effect=kind=>kind.startsWith('stinger_')?t('Stinger','Stinger')+' '+kind.slice(8):([...$('kind').options].find(o=>o.value===kind)||{}).text||kind;
 const HANDS={surface:t('a control surface','una superficie de control'),page:t('a web page','una p\u00e1gina web'),agent:t('an agent','un agente'),person:t('Studio or the command line','Studio o la l\u00ednea de comandos'),vmix:t('a vMix client','un cliente vMix'),osc:'OSC',automation:t('an automation','una automatizaci\u00f3n')};
-const hand=mix=>{const h=state.hands.find(x=>x.mix===mix),who=h&&HANDS[h.by];return ' \u00b7 '+t('Held by','En manos de')+': '+(who||t('not known','sin datos'));};
+// Where a T-bar is and who moved it: from the show's state, or from the answer to a movement of this page after it.
+const last=new Map(),grip=mix=>{const h=state.hands.find(x=>x.mix===mix),g=last.get(mix);return h&&g&&g.began===h.began&&g.moved>h.moved?g:h;};
+// What a hand on this slider holds since it took it, and the sliders that let go of a hand that is still on them.
+const grabs=new Map(),loose=new Set();
+const hand=mix=>{const h=grip(mix),who=h&&HANDS[h.by];return ' \u00b7 '+t('Held by','En manos de')+': '+(who||t('not known','sin datos'));};
 const clock=ms=>{const s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
 
 // The only way to a state on this page: what the show says.
@@ -437,8 +442,9 @@ function draw(s,again){
     const b=held(n.dataset.barRow),start=n.querySelector('[data-op=bar-start]'),f=n.querySelector('input');
     if(start){start.hidden=!!b;off(start,v.bar);}else n.hidden=!b;
     for(const x of n.querySelectorAll('[data-held]')){x.hidden=!b;if(b)off(x,b.off);}
-    if(f&&!rides.has('bar-1')){f.value=b?b.at:0;f.setAttribute('aria-valuetext',share(f.value));}
-    text(n.querySelector('.now'),b?effect(b.kind)+(b.to?' \u2192 '+name(b.to):'')+' \u00b7 '+share(b.at)+hand(b.mix):'');
+    const h=b&&grip(b.mix),place=h?h.at:b?b.at:0;
+    if(f&&!rides.has('bar-1')){f.value=place;f.setAttribute('aria-valuetext',share(place));}
+    text(n.querySelector('.now'),b?effect(b.kind)+(b.to?' \u2192 '+name(b.to):'')+' \u00b7 '+share(place)+hand(b.mix):'');
   }
   $('running').value=v.dark&&v.dark<1000?v.dark/1000:v.total?v.done/v.total:0;
   for(const o of v.overlays){
@@ -527,7 +533,7 @@ async function rebuild(){
       if(![...doc.scripts].some(s=>s.text===code))return location.reload();
       // What the operator chose, and the place of the keyboard.
       const kept=[...all('select,input[type=number]')].map(n=>[n.id,n.value]),spot=document.activeElement,mark=spot&&root.contains(spot)?[spot.dataset.op,spot.dataset.input,spot.dataset.slot,spot.id]:null;
-      root.replaceWith(next);root=next;seen=0;disarm();rides.clear();
+      root.replaceWith(next);root=next;seen=0;disarm();rides.clear();grabs.clear();loose.clear();
       for(const f of document.querySelectorAll('input[name=csrf]'))f.value=root.dataset.key;
       for(const [id,value] of kept){const n=$(id);if(n&&(n.type==='number'||[...n.options].some(o=>o.value===value)))n.value=value;}
       if(mark)for(const n of all('button,select,input'))if(n.dataset.op===mark[0]&&n.dataset.input===mark[1]&&n.dataset.slot===mark[2]&&n.id===mark[3]){n.focus({preventScroll:true});break;}
@@ -626,7 +632,7 @@ async function press(b){
   if(d.ms)form.ms=$(d.ms).value;
   if(d.kind)form.kind=$(d.kind).value;
   if(d.op==='recall'){const c=state.cameras.find(x=>x.input===Number(d.input));for(const k of ['run','generation','epoch'])form[k]=c[k];}
-  if(d.op==='bar-commit'||d.op==='bar-cancel'){const b=held(d.slot);rides.delete('bar-'+d.slot);if(b){form.kind=b.kind;form.to=b.to;}}
+  if(d.op==='bar-commit'||d.op==='bar-cancel'){const g=grip(Number(d.slot));rides.delete('bar-'+d.slot);form.began=g?g.began:0;}
   if(d.target){form.target=d.target;form.on=b.classList.contains('on')?'0':'1';}
   const a=await send(form,b.textContent.trim(),b);
   if(!a)say(t('No answer. Look at the show before you repeat it.','Sin respuesta. Mira la producci\u00f3n antes de repetirlo.'));
@@ -636,8 +642,10 @@ async function press(b){
 }
 // Moves of one fader never queue: while one is on its way, only the newest waits.
 async function ride(f){
-  const mix=f.dataset.bar,key=mix?'bar-'+mix:f.dataset.fader,busy=rides.has(key),mine=mix&&held(mix);
-  if(mix&&!busy&&!mine){draw(state,true);return;}
+  const mix=Number(f.dataset.bar)||0,key=mix?'bar-'+mix:f.dataset.fader,busy=rides.has(key);
+  let own=mix?grabs.get(key)||grip(mix):null;
+  if(mix&&(loose.has(key)||!own||!held(mix))){draw(state,true);return;}
+  if(mix)grabs.set(key,own);
   if(slow&&!busy){behind();draw(state,true);return;}
   rides.set(key,f.value);
   if(busy)return;
@@ -645,11 +653,18 @@ async function ride(f){
   while(rides.has(key)&&rides.get(key)!==sent){
     sent=rides.get(key);
     const from=Date.now();
-    a=await send(mix?{op:'bar-move',slot:mix,at:sent,kind:mine.kind,to:mine.to}:{op:'gain',target:key,at:sent},f.getAttribute('aria-label')||'',f);
+    a=await send(mix?{op:'bar-move',slot:mix,at:sent,began:own.began,moved:own.moved}:{op:'gain',target:key,at:sent},f.getAttribute('aria-label')||'',f);
     if(!a||!a.ok)break;
-    if(mix)f.setAttribute('aria-valuetext',share(sent));else{text(f.parentNode.querySelector('output'),a.db);f.setAttribute('aria-valuetext',a.db);}
+    if(mix){
+      // Another place than the one just sent is already somebody else's.
+      for(const h of a.hands){last.set(h.mix,h);if(h.mix===mix&&h.at===Number(sent))own=h;}
+      if(grabs.has(key))grabs.set(key,own);
+      f.setAttribute('aria-valuetext',share(sent));
+    }else{text(f.parentNode.querySelector('output'),a.db);f.setAttribute('aria-valuetext',a.db);}
     await wait(Math.max(0,60-(Date.now()-from)));
   }
+  // Of two hands one lets go, and stays so until it leaves the slider.
+  if(mix&&!(a&&a.ok)&&grabs.has(key)){grabs.delete(key);loose.add(key);}
   // Whoever ends the T-bar needs no word about a move that came too late.
   if(!rides.delete(key)&&mix){if(state)draw(state,true);return;}
   if(!a)say(mix?t('No answer. Look at the show before you repeat it.','Sin respuesta. Mira la producci\u00f3n antes de repetirlo.'):t('No answer. Check the level.','Sin respuesta. Comprueba el nivel.'));else if(!a.ok)say(words(a.why));
@@ -658,6 +673,11 @@ async function ride(f){
 document.addEventListener('click',e=>{const b=e.target instanceof Element&&e.target.closest('#room [data-op]');if(b)press(b);});
 document.addEventListener('input',e=>{const f=e.target;if(!(f instanceof Element)||!f.matches('#room [data-fader],#room [data-bar]'))return;if(f.dataset.off||root.dataset.link!=='live'){if(state)draw(state,true);say(f.dataset.off?(f.dataset.bar?words(state.view.why[f.dataset.off]):t('Your role may not change the sound.','Tu rol no puede cambiar el sonido.')):t('No connection. Nothing was sent.','Sin conexi\u00f3n. No se envi\u00f3 nada.'));}else ride(f);});
 document.addEventListener('change',e=>{if(e.target.id==='aux'){for(const k of [...rides.keys()])if(!k.startsWith('bar-'))rides.delete(k);disarm();}});
+// The hand leaves a slider. A key that is held down moves it on and on, and is one hand until it goes up.
+let keyed=false;
+const leave=e=>{const f=e.target;if(e.type!=='change')keyed=false;if(keyed||!(f instanceof Element)||!f.matches('#room [data-bar]'))return;grabs.delete('bar-'+f.dataset.bar);loose.delete('bar-'+f.dataset.bar);};
+document.addEventListener('keydown',e=>{if(e.target instanceof Element&&e.target.matches('#room [data-bar]'))keyed=true;});
+for(const type of ['change','keyup','pointerup','pointercancel','focusout'])document.addEventListener(type,leave);
 document.addEventListener('visibilitychange',()=>{age();if(document.visibilityState==='visible'&&Date.now()-heard>SILENCE)lost();});
 window.addEventListener('offline',()=>lost());
 follow();watch();

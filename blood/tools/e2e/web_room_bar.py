@@ -20,7 +20,8 @@ def held(room):
 def drag(room, to):
     """Drags the slider over one second as the browser reports a drag, and lets it rest."""
     room.page.run("""(async()=>{const f=document.querySelector('[data-bar]'),from=Number(f.value);
-        for(let i=1;i<=30;i++){f.value=from+(%d-from)*i/30;f.dispatchEvent(new Event('input',{bubbles:true}));await new Promise(r=>setTimeout(r,33));}})()""" % to)
+        for(let i=1;i<=30;i++){f.value=from+(%d-from)*i/30;f.dispatchEvent(new Event('input',{bubbles:true}));await new Promise(r=>setTimeout(r,33));}
+        f.dispatchEvent(new Event('change',{bubbles:true}));})()""" % to)
     wait("the show has the T-bar at %d" % to, 5, lambda: (held(room) or {}).get("at") == to, step=0.05)
 
 
@@ -71,6 +72,17 @@ def run(browser, ends):
     second.page.press("[data-op=bar-commit][data-slot='1']")
     why, _ = wait("the refusal", 5, lambda: second.page.run("document.getElementById('say').textContent"))
     check("who may not switch sees it, may not end it and reads why", "role" in why and held(boss) is not None, theirs)
+    put = """(f=>{f.value=%d;f.dispatchEvent(new Event('input',{bubbles:true}))})(document.querySelector('[data-bar]'))"""
+    boss.page.run(put % 5500)
+    wait("the hand is on the slider", 5, lambda: held(boss)["at"] == 5500, step=0.05)
+    show.agent("mixes.tbarMove", {"mix": 1, "position": 4000}, "switch")
+    boss.page.run(put % 9000)
+    wait("the slider lets go", 5, lambda: "let go" in boss.page.run("document.getElementById('say').textContent"))
+    boss.page.run(put % 9500)
+    time.sleep(0.5)
+    check("of two hands the page lets go, and stays so until the hand leaves the slider", held(boss)["at"] == 4000)
+    wait("the slider shows the show's place", 5, lambda: boss.page.run("document.querySelector('[data-bar]').value") == "4000")
+    boss.page.run("document.querySelector('[data-bar]').dispatchEvent(new Event('change',{bubbles:true}))")
     drag(boss, 0)
     time.sleep(1)
     now = boss.state()["view"]

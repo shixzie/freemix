@@ -40,6 +40,7 @@ priv service MixerProbe {
     fn all_web() -> bool
     fn show() -> freemix.engine.ShowState
     fn revision() -> u64
+    fn bars() -> Vec<RoomHand>
     fn rivals(count: u64)
     fn new_project()
     fn refuse(code: str)
@@ -122,6 +123,11 @@ priv layer MixerFixture(config: freemix.control.ControlConfig, mode: str): freem
     fn all_web() -> bool { stage.with { s => s.web } }
     fn show() -> freemix.engine.ShowState { core.with { c => c.show() } }
     fn revision() -> u64 { core.with { c => c.revision() } }
+    fn bars() -> Vec<RoomHand> {
+        core.with { c => c.bar_hands().map { hand =>
+            RoomHand { mix: hand.mix.to_u64(), by: if hand.web { "page" } else { "person" }, began: hand.began, moved: hand.moved, at: hand.at.to_u64() }
+        } }
+    }
     fn rivals(count: u64) { stage.with { mut s => s.rivals = count } }
     fn new_project() { stage.with { mut s => s.moved = true } }
     fn refuse(code: str) { stage.with { mut s => s.refuse = code.clone() } }

@@ -885,7 +885,7 @@ priv fn publish_plan(mut core: ControlCore, cmd: Submission, plan: ControlComman
     }
     if core.armed_beat.is_some() || plan.launch.is_some() { publish_beat(mut core, plan) }
     observe_program(mut core)
-    note_bars(mut core, bars, cmd)
+    note_bars(mut core, bars, cmd, new_revision)
     if !core.input_watch.is_off() {
         let payloads = committed.events.map { e => e.payload.clone() }
         observe_trigger_commit(mut core, cause, payloads)

@@ -8,6 +8,12 @@ pub struct BarHand {
     pub actor: Option<freemix.protocol.Actor>
     /// It came from a page in a browser.
     pub web: bool = false
+    /// The show's revisions that began this T-bar and that moved it last. No other T-bar ever has the first, and no other
+    /// movement the second, so an order that names one is good for that T-bar or that place only.
+    pub began: u64 = 0
+    pub moved: u64 = 0
+    /// Up to 10,000.
+    pub at: u16 = 0
 }
 
 priv fn held_bars(core: ControlCore) -> Vec<(u8, freemix.switcher.TBarState)> {
@@ -16,20 +22,21 @@ priv fn held_bars(core: ControlCore) -> Vec<(u8, freemix.switcher.TBarState)> {
     out
 }
 
-/// The same T-bar at the same place. Where its last picture began says nothing.
-priv fn bar_rests(a: freemix.switcher.TBarState, b: freemix.switcher.TBarState) -> bool {
-    a.kind == b.kind && a.from == b.from && a.to == b.to && a.position == b.position
-}
+priv fn same_bar(a: freemix.switcher.TBarState, b: freemix.switcher.TBarState) -> bool { a.kind == b.kind && a.from == b.from && a.to == b.to }
 
 /// Compares the T-bars with those before a commit, whatever command it was: also a shortcut, a script or an undo moves one.
-priv fn note_bars(mut core: ControlCore, before: Vec<(u8, freemix.switcher.TBarState)>, cmd: Submission) {
+priv fn note_bars(mut core: ControlCore, before: Vec<(u8, freemix.switcher.TBarState)>, cmd: Submission, revision: u64) {
     let now = held_bars(core)
     core.bar_hands.retain { hand => now.any { row => row.0 == hand.mix } }
     for (mix, bar) in now {
-        let rests = before.any { row => row.0 == mix && bar_rests(row.1, bar) }
-        if rests { continue }
+        // Where its last picture began says nothing.
+        if before.any { row => row.0 == mix && same_bar(row.1, bar) && row.1.position == bar.position } { continue }
+        let began = revision
+        if before.any { row => row.0 == mix && same_bar(row.1, bar) } {
+            for hand in core.bar_hands { if hand.mix == mix { began = hand.began } }
+        }
         core.bar_hands.retain { hand => hand.mix != mix }
-        core.bar_hands.push(BarHand { mix, actor: cmd.actor, web: cmd.web })
+        core.bar_hands.push(BarHand { mix, actor: cmd.actor, web: cmd.web, began, moved: revision, at: bar.position })
     }
 }
 

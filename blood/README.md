@@ -335,11 +335,15 @@ Studio's Mixes window shows only the T-bars of mixes 2 to 16.
 
 The web page `/room` shows every held T-bar with its effect, its place
 and who moved it last: a control surface, a web page, an agent, Studio
-or the command line. The daemon forgets who it was when it restarts. An
-operator can press Finish or Cancel there, whoever began the transition.
-Start T-bar on that page begins one on Program with the transition
-chosen beside Auto; the slider then mixes on air. Letting go of the
-slider ends nothing, not even at its end: press Finish or Cancel.
+or the command line. An operator can press Finish or Cancel there,
+whoever began the transition. Start T-bar on that page begins one on
+Program with the transition chosen beside Auto; the slider then mixes on
+air. Letting go of the slider ends nothing, not even at its end: press
+Finish or Cancel. If somebody else moves the T-bar meanwhile, the slider
+lets go and says so; take hold of it again to go on from the new place.
+
+No T-bar outlives the daemon. After a restart, also after a crash in the
+middle of one, Program is the whole picture from before it.
 
 A button can move a PTZ camera (`--ptz` or `--ptz-uvc`) while it is held:
 

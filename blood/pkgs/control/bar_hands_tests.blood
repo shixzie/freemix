@@ -5,7 +5,7 @@ priv fn bh_at(basis_points: u16) -> freemix.protocol.CommandPayload {
     .Bank { operation: .SecondaryMixSetTBarPosition { number, position: freemix.protocol.ManualTransitionPosition { basis_points } } }
 }
 
-test "t-bar: whoever moved a held one last is known by kind, until it is gone, and other commands change nothing" {
+test "t-bar: whoever moved a held one last is known by kind, until it is gone, and each beginning and movement has a number of its own" {
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let core = sw_core()?
         let number = freemix.protocol.WireMixNumber { number: 1 }
@@ -15,17 +15,22 @@ test "t-bar: whoever moved a held one last is known by kind, until it is gone, a
         let surface = freemix.ingress.CallerContext { via: .Some(.Surface), ..person }
         assert core.bar_hands().is_empty()
         assert sc_issue(recovery_submit(mut core, person, pc_cmd("a", "a", .Bank { operation: .SecondaryMixStartTBar { number, kind: .Fade } }))?) == "accepted"
-        assert core.bar_hands() == [BarHand { mix: 1, actor: .Some(.Person) }].to_vec()
+        let began = core.revision()
+        let first = BarHand { mix: 1, actor: .Some(.Person), began, moved: began }
+        assert core.bar_hands() == [first].to_vec()
         // Neither another command nor the same place again takes it out of their hands.
         assert sc_issue(recovery_submit(mut core, agent, pc_cmd("b", "b", .SetFadeToBlack { active: true, duration_frames: 1 }))?) == "accepted"
         assert sc_issue(recovery_submit(mut core, agent, pc_cmd("c", "c", bh_at(0)))?) == "accepted"
-        assert core.bar_hands() == [BarHand { mix: 1, actor: .Some(.Person) }].to_vec()
+        assert core.bar_hands() == [first].to_vec()
         for (id, caller, place, hand) in [("d", agent, 1_000u16, BarHand { mix: 1, actor: .Some(.Agent) }), ("e", page, 2_000, BarHand { mix: 1, actor: .Some(.Person), web: true }),
             ("f", surface, 3_000, BarHand { mix: 1, actor: .Some(.Automation(.Surface)) })] {
             assert sc_issue(recovery_submit(mut core, caller, pc_cmd(id, id, bh_at(place)))?) == "accepted"
-            assert core.bar_hands() == [hand].to_vec()
+            assert core.bar_hands() == [BarHand { began, moved: core.revision(), at: place, ..hand }].to_vec()
         }
         assert sc_issue(recovery_submit(mut core, person, pc_cmd("g", "g", .Bank { operation: .SecondaryMixCancelTBar { number } }))?) == "accepted"
         assert core.bar_hands().is_empty()
+        // The next one of the same kind and picture, at the same place, is another T-bar.
+        assert sc_issue(recovery_submit(mut core, person, pc_cmd("h", "h", .Bank { operation: .SecondaryMixStartTBar { number, kind: .Fade } }))?) == "accepted"
+        assert core.revision() > began && core.bar_hands() == [BarHand { began: core.revision(), moved: core.revision(), ..first }].to_vec()
     }
 }

@@ -4209,9 +4209,13 @@ msgctxt "web.742afd36a988"
 msgid "Start T-bar"
 msgstr "بدء ذراع T-bar"
 
-msgctxt "web.ac1383f23369"
-msgid "Another T-bar is held there now. Look and try again."
-msgstr "ذراع T-bar آخر قيد الحركة هناك الآن. انظر ثم حاول مجددًا."
+msgctxt "web.323406cd2c7b"
+msgid "Another T-bar is held there now, and Program shows its mix. Nothing changed. Look and press again."
+msgstr "ذراع T-bar آخر قيد الحركة هناك الآن، والبرنامج يعرض مزيجه. لم يتغير شيء. انظر ثم اضغط مجددًا."
+
+msgctxt "web.b71aefe7cb4a"
+msgid "The slider let go: somebody else moved the T-bar. Take hold of it again to go on from there."
+msgstr "أفلت شريط التمرير: حرّك شخص آخر ذراع T-bar. أمسكه مجددًا للمتابعة من هناك."
 
 msgctxt "web.a6553594436a"
 msgid "No T-bar is held there any more."

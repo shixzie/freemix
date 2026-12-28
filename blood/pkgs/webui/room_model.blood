@@ -37,10 +37,6 @@ pub struct RoomPress {
     pub input: u64 = 0
     pub ms: u64 = 0
     pub kind: str = ""
-    /// The place of a T-bar, up to 10,000.
-    pub at: u64 = 10_001
-    /// With a T-bar that is held: where the page saw it go, beside `kind`.
-    pub to: u64 = 0
 }
 
 @derive(Eq, Show)
@@ -74,8 +70,6 @@ priv fn room_bank(model: freemix.ui.StudioModel, press: RoomPress) -> Option<fre
             duration_frames: room_frames(press.ms, model.show_rate)? },
         "mix-take" => .SecondaryMixCutTo { number, source: .Input(freemix.protocol.WireInputId { value: press.input }) },
         "bar-start" => .SecondaryMixStartTBar { number, kind: freemix.protocol.AutoTransitionKind.from_token(press.kind)? },
-        "bar-move" if press.at <= 10_000 => .SecondaryMixSetTBarPosition { number, position: freemix.protocol.ManualTransitionPosition { basis_points: press.at.to_u16() } },
-        "bar-commit" => .SecondaryMixCommitTBar { number },
         "bar-cancel" => .SecondaryMixCancelTBar { number },
         _ => return .None,
     }
@@ -107,7 +101,7 @@ pub fn room_message(model: freemix.ui.StudioModel, press: RoomPress) -> Option<f
         "list-next" => .Playlist(.Next),
         "list-back" => .Playlist(.Previous),
         "list-jump" if press.input != 0 => .Playlist(.Jump { entry: press.input }),
-        "stinger" | "mix-preview" | "mix-cut" | "mix-auto" | "mix-take" | "bar-start" | "bar-move" | "bar-commit" | "bar-cancel" => .Bank(room_bank(model, press)?),
+        "stinger" | "mix-preview" | "mix-cut" | "mix-auto" | "mix-take" | "bar-start" | "bar-cancel" => .Bank(room_bank(model, press)?),
         _ => return .None,
     }
     .Some(message)
@@ -117,11 +111,6 @@ pub fn room_message(model: freemix.ui.StudioModel, press: RoomPress) -> Option<f
 /// kept: the page shows only what the show says afterwards.
 pub fn room_answer(model: freemix.ui.StudioModel, press: RoomPress) -> RoomAnswer {
     let .Some(message) = room_message(model, press) else { return .Invalid }
-    // Between the page's last look and the press somebody can have begun another one.
-    if press.op is "bar-move" | "bar-commit" | "bar-cancel" && room_held(model, press.slot) is .Some(bar) && (bar.kind != press.kind || bar.to != press.to) {
-        let (en, es) = room_other_bar()
-        return .Refused { en, es }
-    }
     let step = freemix.ui.update(model, message)
     let commands = freemix.ui.emit(step)
     if step.refused || commands.len() != 1 {
@@ -149,13 +138,9 @@ pub fn room_reason(text: str) -> (str, str) {
     ("The show does not allow this right now.", "La producción no permite esto ahora mismo.")
 }
 
-priv fn room_other_bar() -> (str, str) {
-    ("Another T-bar is held there now. Look and try again.", "Ahora hay otra palanca en curso ahí. Mira e inténtalo de nuevo.")
-}
-
-/// Every sentence that `room_answer` can refuse with.
+/// Every sentence that `room_reason` can answer with.
 pub fn room_reasons() -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = [room_other_bar(), room_reason("Mix 2 needs an idle Preview bus for this Stinger."), room_reason("")]
+    let out: Vec<(str, str)> = [room_reason("Mix 2 needs an idle Preview bus for this Stinger."), room_reason("")]
     for row in ROOM_REASONS { out.push((row.1.clone(), row.2.clone())) }
     out
 }
@@ -390,7 +375,7 @@ pub fn room_view(model: freemix.ui.StudioModel, snapshot: freemix.protocol.Snaps
     for row in mixes { held.push(row.slot) }
     for mix in held {
         if room_held(model, mix) is .Some(bar) {
-            let off = room_note(mut why, room_off(model, RoomPress { op: "bar-cancel", slot: mix, kind: bar.kind.clone(), to: bar.to }))
+            let off = room_note(mut why, room_off(model, RoomPress { op: "bar-cancel", slot: mix }))
             bars.push(RoomBar { off, ..bar.clone() })
         }
     }

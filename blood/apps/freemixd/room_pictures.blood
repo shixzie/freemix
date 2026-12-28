@@ -234,6 +234,7 @@ priv fn room_image(query: str) -> http.Response needs { DaemonMaintenance, RoomP
 // --------------------------- cameras and statistics ---------------------------
 //
 //   GET  /api/monitor/room/desk
+//   GET  /api/monitor/room/desk?bars=1   only the T-bars that are held, without reading the show
 //   POST /api/monitor/room/desk?input=&slot=&run=&generation=&epoch=   recalls a preset
 //
 // The same reads and the same command as a session of Studio, with its checks.
@@ -251,9 +252,9 @@ pub struct RoomDeskCamera {
     pub recalling: Option<u64>
 }
 
-/// Who moved a T-bar last that is held.
+/// A T-bar that is held: who moved it last, the revisions that began and moved it, and where it is, up to 10,000.
 @derive(std.Json)
-pub struct RoomDeskBar { pub mix: u64, pub by: str }
+pub struct RoomDeskBar { pub mix: u64, pub by: str, pub began: u64, pub moved: u64, pub at: u64 }
 
 @derive(std.Json)
 pub struct RoomDeskPage {
@@ -288,6 +289,10 @@ priv fn room_hand(hand: freemix.control.BarHand) -> str {
     }
 }
 
+priv fn room_desk_bars(core: freemix.control.ControlCore) -> Vec<RoomDeskBar> {
+    core.bar_hands().map { hand => RoomDeskBar { mix: hand.mix.to_u64(), by: room_hand(hand), began: hand.began, moved: hand.moved, at: hand.at.to_u64() } }
+}
+
 priv fn room_desk_page(core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, recall: Option<freemix.protocol.PtzCommand>, now_ms: u64) -> RoomDeskPage
     needs { freemix.auth.AuthGate, freemix.ptz.PtzDesk, StatisticsDesk } {
     let page = RoomDeskPage {}
@@ -297,7 +302,6 @@ priv fn room_desk_page(core: freemix.control.ControlCore, caller: freemix.ingres
         else if ptz_control_show(core, caller, request, now_ms) is .Rejected { code, .. } { page.refused = code.clone() }
         return page
     }
-    for hand in core.bar_hands() { page.bars.push(RoomDeskBar { mix: hand.mix.to_u64(), by: room_hand(hand) }) }
     if ptz_read_show(core, caller, freemix.protocol.PtzDeskRequest { request_id: "web-ptz" }, now_ms) is .Ok(status) {
         for c in status.cameras {
             page.cameras.push(RoomDeskCamera { input: c.input.value, state: c.state.token(), run: status.run, generation: c.generation, epoch: c.epoch,
@@ -329,6 +333,9 @@ priv fn room_desk_answer(mut req: http.Request) -> http.Response needs { DaemonM
     if req.method() != .Get && req.method() != .Post { return http.Response.wrong_method("GET, POST") }
     let .Some(token) = req.bearer() else { return http.Response.status(401) }
     let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(token) else { return http.Response.status(401) }
+    if req.method() == .Get && room_number(std.bytes.to_str(req.query()) ?? "", "bars") == .Some(1) {
+        return http.Response.json(200, RoomDeskPage { bars: DaemonMaintenance.room_bars() }).with_header("Cache-Control", "private, no-store")
+    }
     let recall: Option<freemix.protocol.PtzCommand> = .None
     if req.method() == .Post {
         recall = room_recall(std.bytes.to_str(req.query()) ?? "")

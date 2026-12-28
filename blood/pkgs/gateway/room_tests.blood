@@ -3,13 +3,16 @@ namespace freemix.gateway
 // The control room against the real control core and engine, all in memory.
 
 /// A picture for everyone, numbered from 1.
-priv layer RoomShots: http.App needs { http.App } {
+priv layer RoomShots: http.App needs { http.App, MixerProbe } {
     fn handle(mut req: http.Request) -> http.Response {
         if (std.bytes.to_str(req.path()) ?? "") == "/api/monitor/room/desk" {
+            if (std.bytes.to_str(req.query()) ?? "") == "bars=1" {
+                return http.Response.ok("{\"bars\":${std.json.encode(MixerProbe.bars())}}").with_content_type("application/json")
+            }
             if req.bearer() != .Some("switch") { return http.Response.status(401) }
             let camera = "{\"input\":2,\"state\":\"ready\",\"run\":7,\"generation\":1,\"epoch\":5,\"presets\":3,\"recalling\":null}"
             let refused = if req.method() == .Post && (std.bytes.to_str(req.query()) ?? "") != "input=2&slot=1&run=7&generation=1&epoch=5" { "conflict" } else { "" }
-            return http.Response.ok("{\"cameras\":[${camera}],\"bars\":[{\"mix\":1,\"by\":\"surface\"}],\"rows\":[{\"metric\":\"cpu.system\",\"unit\":\"permille\",\"value\":125}],\"picture\":{\"fits\":false,\"over_us\":12340,\"heaviest_scene\":2,\"heaviest_us\":9000,\"change\":{\"remove\":\"effect\",\"name\":\"blur\",\"scene\":2,\"layer\":3,\"saves_us\":15000,\"enough\":true},\"half_rate_fits\":true},\"refused\":\"${refused}\"}").with_content_type("application/json")
+            return http.Response.ok("{\"cameras\":[${camera}],\"rows\":[{\"metric\":\"cpu.system\",\"unit\":\"permille\",\"value\":125}],\"picture\":{\"fits\":false,\"over_us\":12340,\"heaviest_scene\":2,\"heaviest_us\":9000,\"change\":{\"remove\":\"effect\",\"name\":\"blur\",\"scene\":2,\"layer\":3,\"saves_us\":15000,\"enough\":true},\"half_rate_fits\":true},\"refused\":\"${refused}\"}").with_content_type("application/json")
         }
         if (std.bytes.to_str(req.path()) ?? "") != "/api/monitor/room" { return http.App.handle(mut req) }
         if req.bearer() is .None { return http.Response.status(401) }
@@ -277,6 +280,10 @@ test "web room: places for pictures and presses are bounded" {
 test "web room: every reason that the server answers with is in the script's table of words" {
     let known = freemix.catalog.catalog_script_texts(ROOM_SCRIPT)
     for (en, es) in freemix.webui.room_reasons() { assert known.contains((en.clone(), es.clone())) }
+    for no in [room_other_bar(), room_let_go()] {
+        let parts = std.text.split(no.why, "|")
+        assert parts.len() == 2 && known.contains((parts[0].clone(), parts[1].clone()))
+    }
     for error in [freemix.api.ApiError.Unavailable { detail: "" }, .Forbidden { detail: "" }, .CommandRejected { code: "conflict", message: "", current_revision: 0, retryable: false }, .CommandRejected { code: "invalid_command", message: "", current_revision: 0, retryable: false }] {
         let parts = std.text.split(room_refused(error).why, "|")
         assert parts.len() == 2 && known.contains((parts[0].clone(), parts[1].clone()))
