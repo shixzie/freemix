@@ -82,6 +82,9 @@ priv fn keymap_told(out: str, refused: u64, failed: u64, warned: str) -> CliOutc
     CliOutcome { exit_code: if refused > 0 || failed > 0 { 1u8 } else { 0u8 }, stdout: out.clone(), stderr: if why.is_empty() { "" } else { "error: ${why}" } }
 }
 
+/// What was sent and never answered: nobody knows whether it was done.
+priv fn keymap_lost(count: u64) -> str { if count > 0 { " lost=${count}" } else { "" } }
+
 priv fn keymap_untold(online: bool, given: bool, link: str) -> str {
     let why = if online { "the show did not answer in time" } else { link.clone() }
     if given { "${why}; what was sent may still be carried out, look before you press again" } else { why }
@@ -116,8 +119,8 @@ priv fn keymap_send(mut s: freemix.studio_admin.OutputSession, target: freemix.s
         } else if given && !view.busy {
             let refused = s.change_progress().refused
             let level = s.keymap_show(call.selected, call.pointed, now)
-            out.push("program=${view.program} preview=${view.preview} black=${level.black} refused=${refused}\n")
-            return keymap_told(out, refused, failed, s.last_warning())
+            out.push("program=${view.program} preview=${view.preview} black=${level.black} refused=${refused}${keymap_lost(s.change_progress().lost)}\n")
+            return keymap_told(out, refused + s.change_progress().lost, failed, s.last_warning())
         }
         if now >= end { return CliOutcome { exit_code: 1u8, stdout: out, stderr: "error: ${keymap_untold(view.online, given, view.link)}" } }
         std.tasks.sleep(std.time.millis(4)) catch { _ => return CliOutcome.failure(1, "error: interrupted") }
