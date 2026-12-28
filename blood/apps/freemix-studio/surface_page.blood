@@ -421,11 +421,34 @@ priv fn surface_bar_word(target: str) -> freemix.ui.GuideText {
     freemix.ui.guide_text("T-bar: ${label}", "Palanca: ${effect}")
 }
 
+priv fn surface_camera_word(act: freemix.automation.CameraAct, name: str) -> freemix.ui.GuideText {
+    match act {
+        .Move { .. } => {
+            let words = freemix.automation.camera_act_text(act).split(" ")
+            let way = match words[0] {
+                "left" => freemix.ui.guide_text("left", "a la izquierda"), "right" => freemix.ui.guide_text("right", "a la derecha"),
+                "up" => freemix.ui.guide_text("up", "arriba"), "down" => freemix.ui.guide_text("down", "abajo"),
+                "up-left" => freemix.ui.guide_text("up and left", "arriba a la izquierda"), "up-right" => freemix.ui.guide_text("up and right", "arriba a la derecha"),
+                "down-left" => freemix.ui.guide_text("down and left", "abajo a la izquierda"), "down-right" => freemix.ui.guide_text("down and right", "abajo a la derecha"),
+                "zoom-in" => freemix.ui.guide_text("closer", "más cerca"), _ => freemix.ui.guide_text("wider", "más abierto"),
+            }
+            let speed = words[words.len() - 1]
+            freemix.ui.guide_text("While held, camera of ${name} ${way.en}, speed ${speed}", "Mientras se mantiene, cámara de ${name} ${way.es}, velocidad ${speed}")
+        }
+        .Stop => freemix.ui.guide_text("Stop the camera of ${name}", "Parar la cámara de ${name}")
+        .Home => freemix.ui.guide_text("Camera of ${name} to its middle", "Cámara de ${name} a su centro")
+        .Recall(slot) => freemix.ui.guide_text("Preset ${slot} of the camera of ${name}", "Posición ${slot} de la cámara de ${name}")
+        .Go => freemix.ui.guide_text("Camera to the position kept in ${name}", "Cámara a la posición guardada en ${name}")
+        .Store => freemix.ui.guide_text("Keep the camera position in ${name}", "Guardar la posición de la cámara en ${name}")
+    }
+}
+
 /// A target in words. What has none is shown as it is in the file.
 priv fn surface_target_word(kind: str, target: str, inputs: Vec<(u64, str)>) -> freemix.ui.GuideText {
     let last = target.split(".")
     let name = surface_input_name(last[last.len() - 1], inputs)
     if target.starts_with("tbar.") { return surface_bar_word(target) }
+    if freemix.automation.surface_action(target) is .Some(.Camera { act, .. }) { return surface_camera_word(act, name) }
     if target.starts_with("mute.strip.") { return freemix.ui.guide_text("Mute ${name}", "Silenciar ${name}") }
     if target.starts_with("strip.") { return freemix.ui.guide_text("Level of ${name}", "Nivel de ${name}") }
     if target.starts_with("on-air.") { return freemix.ui.guide_text("${name} is on air", "${name} está en antena") }
