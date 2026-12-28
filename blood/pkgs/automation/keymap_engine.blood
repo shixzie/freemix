@@ -134,6 +134,7 @@ pub enum KeymapOrder {
     Shortcut(u64)
     /// The functions of a `vmix` action: so many.
     Vmix(u64)
+    Camera { act: CameraAct, input: u64 }
 }
 
 @derive(Copy, Eq, Show)
@@ -237,6 +238,7 @@ pub fn keymap_order(action: KeymapAction, show: KeymapShow) -> Result<KeymapOrde
         .Replay(what) => .Ok(.Replay(what))
         .Shortcut(id) => .Ok(.Shortcut(id))
         .Vmix(list) => .Ok(.Vmix(std.text.split(list, ";").len()))
+        .Camera { act, .. } => .Ok(.Camera { act, input })
     }
 }
 
@@ -269,5 +271,6 @@ pub fn keymap_order_text(o: KeymapOrder, show: KeymapShow) -> str {
         .Replay(_) => "Replay event from the marks"
         .Shortcut(id) => "Run shortcut ${id} of the show"
         .Vmix(count) => "Run ${count} vMix function${if count == 1 { "" } else { "s" }}"
+        .Camera { act, input } => camera_act_says(act, keymap_input_name(show, input))
     }
 }

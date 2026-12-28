@@ -53,6 +53,7 @@ priv struct KeysPage {
     menus: Vec<freemix.automation.KeyStroke> = []
     platform: freemix.automation.KeymapPlatform = .Mac
     hand: freemix.automation.KeymapHand = freemix.automation.KeymapHand {}
+    held: Vec<KeysDown> = []
     /// The binding in the form; none for a new one.
     chosen: Option<u64> = .None
     draft: KeysDraft = KeysDraft {}
@@ -476,7 +477,8 @@ priv fn keys_event(mut s: KeysPage, press: freemix.automation.KeymapPress, page:
     match s.hand.press(s.map, press, page, focus, s.platform, now_ms) {
         .Pass => .Pass
         .Used => .Used
-        .Run(i) => .Ask(freemix.studio_admin.KeymapAsk { action: s.map.bindings[i].action.clone(), selected, pointed: press.tile })
+        // A camera key goes on until it is released. Its repeats say nothing.
+        .Run(i) => if press.repeated && freemix.automation.keymap_holds(s.map.bindings[i].action) { .Used } else { .Ask(freemix.studio_admin.KeymapAsk { action: s.map.bindings[i].action.clone(), selected, pointed: press.tile }) }
     }
 }
 

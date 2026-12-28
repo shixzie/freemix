@@ -228,9 +228,10 @@ test "surface t-bar: a pull made while the disk held the show takes only the Pre
     }
 }
 
-/// One show frame, then the ticker as the daemon mounts it.
-priv fn sub_tick(frame: u64) needs { SuStage, http.Ticker } {
+/// One show frame, then the ticker as the daemon mounts it. It reads the clock itself.
+priv fn sub_tick(frame: u64) needs { SuStage, http.Ticker, std.sys.Clock, std.sys.Clock.TestControl } {
     SuStage.tick(frame)
+    std.sys.Clock.Test.advance(std.time.millis((frame * 33).saturating_sub(ptz_now()).to_i64()))
     let _ = http.Ticker.on_tick(frame * 33)
 }
 
@@ -256,7 +257,7 @@ test "surface t-bar: a take that the journal refuses is made as soon as it can b
     let core = su_core()
     let left = std.sync.Shared.new_mutex<u64>(0u64)
     defer std.sync.Shared.release_mutex(move left)
-    provide { std.sys.Stdio.Capture, SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         provide { OscNet, SuAuthority(core), DoorIdle } { provide { SubFull(left) } {
             provide { SurfaceBook.Off, ControlSurface.Live(config) } { provide { SurfaceTicker } {
                 let _ = ControlSurface.open()?

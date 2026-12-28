@@ -911,6 +911,24 @@ priv fn wall_worker(target: freemix.studio_admin.AdminTarget, nonce: str, jobs: 
     }
 }
 
+priv fn wall_keys(b: WallBoard, mut keys: KeysPage, mut wheel: WheelRest, event: Ref, mut input: BoardInput) -> bool needs { OutputKit, KeyKit, std.sys.Clock } {
+    let asks: Vec<freemix.studio_admin.KeymapAsk> = []
+    if keys_released(mut keys, event) is .Some(ask) {
+        input.actions.push(.Keymap(ask))
+        return true
+    }
+    let used = keys_window_event(mut keys, mut wheel, b.win, event, .Some("multiview"), wall_tile(b, event), .None, std.sys.Clock.now(), mut asks)
+    for ask in asks { input.actions.push(.Keymap(ask.clone())) }
+    used
+}
+
+/// Keys that move a camera and are still held, or no longer.
+priv fn wall_held(b: WallBoard, mut keys: KeysPage, mut input: BoardInput, now: u64) needs { OutputKit, KeyKit } {
+    let asks: Vec<freemix.studio_admin.KeymapAsk> = []
+    keys_held_turn(mut keys, b.win, now, mut asks)
+    for ask in asks { input.actions.push(.Keymap(ask.clone())) }
+}
+
 // Returns why the live view was incomplete, or empty text.
 priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.Channel<WallJob>,
     views: std.sync.Channel<WallNews>, shots: std.sync.Channel<WallShot>, mut keys: KeysPage, key_jobs: std.sync.Channel<KeysJob>, key_replies: std.sync.Channel<KeysReply>)
@@ -931,15 +949,12 @@ priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.C
             let .Some(event) = OutputKit.next_event(app, std.u64.MAX, until, mode, true) else { break }
             wait = 0.0
             // The keys of this console come before a click's own meaning.
-            let asks: Vec<freemix.studio_admin.KeymapAsk> = []
-            if !offscreen && keys_window_event(mut keys, mut wheel, b.win, event, .Some("multiview"), wall_tile(b, event), .None, std.sys.Clock.now(), mut asks) {
-                for ask in asks { input.actions.push(.Keymap(ask.clone())) }
-                continue
-            }
+            if !offscreen && wall_keys(b, mut keys, mut wheel, event, mut input) { continue }
             if wall_click(b, event) is .Some(action) { input.actions.push(action) }
             OutputKit.send(app, event)
         }
         let now = std.sys.Clock.now()
+        if !offscreen { wall_held(b, mut keys, mut input, now) }
         let pressed = take_wall(mut b, view, now)
         for action in pressed.actions { input.actions.push(action.clone()) }
         for action in input.actions {

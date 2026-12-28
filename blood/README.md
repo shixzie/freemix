@@ -336,6 +336,22 @@ freemix-cli remote 127.0.0.1:PORT mix tbar-cancel 1
 An agent does the same with `mixes.tbarFinish` and `mixes.tbarCancel`.
 Studio's Mixes window shows only the T-bars of mixes 2 to 16.
 
+A button can move a PTZ camera (`--ptz` or `--ptz-uvc`) while it is held:
+
+```json
+{"device":"desk","control":"note.1.10","action":"camera.left.300.2"}
+```
+
+300 is the speed, up to 1000, and 2 the input. `camera.recall.3.2`,
+`camera.home.2`, `camera.stop.2` and `camera.go.4` act at once; `go`
+returns to the position that virtual input 4 keeps, and `camera.store.4`
+keeps one. `store` needs a device with `"role":"graphics"`, the others
+`"role":"operator"`. USB cameras have no home and no presets.
+
+Set the button to momentary in the controller, so that it also sends when
+it goes up. One that latches moves the camera until it is pressed again,
+for a minute at most.
+
 The daemon sends lamp changes immediately. Local `osc` destinations may
 choose a `refresh_ms` between 500 and 5000. Use 500 here. The default
 5000 is too long for lamps. Silence for 1500 ms clears that line on
