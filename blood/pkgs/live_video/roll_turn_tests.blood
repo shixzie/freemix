@@ -1,0 +1,99 @@
+namespace freemix.live_video
+
+// A credit roll on Preview whose title is on an overlay of Program as well,
+// while that channel goes off and is called back. The title of `rp_show` with
+// seven lines: its way is 20 + 7 * 18 pixels, 73 frames.
+
+/// With `moves` the title also fades by itself, 400 ms in and 300 ms out.
+priv fn rv_show(moves: bool) -> freemix.engine.ShowState fails { freemix.titles.InstantiateError, freemix.titles.UpdateError } {
+    let show = rp_show()?
+    let _ = show.titles[0].runtime.scene.fields.update(0, [tp_set(1, .Text("HHHH\nHHHH\nHHHH\nHHHH\nHHHH\nHHHH\nHHHH"))])?
+    show.titles[0].on_air_channel = .None
+    if moves {
+        show.titles[0].runtime.scene.animation = freemix.titles.TitleAnimation {
+            in_duration_ms: 400, out_duration_ms: 300, stagger_ms: 0,
+            tracks: [freemix.titles.AnimationTrack.fade(freemix.titles.ElementId.new(1), 0, 255, 300, .Linear)],
+        }
+        show.titles[0].runtime.playback.set_durations(400, 300)
+    }
+    show.switcher.overlays[0].transition = .Fade
+    show.switcher.overlays[0].duration_frames = 20
+    move show
+}
+
+priv fn rv_desk(mut show: freemix.engine.ShowState, change: freemix.engine.OverlayDeskChange) {
+    let events: Vec<freemix.engine.EngineEvent> = []
+    assert freemix.engine.apply_overlay_desk(mut show, freemix.engine.OverlayDeskEdit { channel: 1, change }, mut events).is_ok()
+}
+
+priv fn rv_take(mut show: freemix.engine.ShowState) {
+    let source = freemix.engine.OverlayDeskSource { input: freemix.switcher.input(3), generation: show.inputs[2].generation }
+    rv_desk(mut show, .Take { source, cut: false })
+}
+
+/// Which pixels have ink, whatever its brightness.
+priv fn rv_mask(f: freemix.types.RawVideo) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for i in 0..f.data.len() / 4 { out.push(f.data[i * 4] != 0) }
+    move out
+}
+
+test "roll preview: a title that is called back while its overlay fades rolls on in Preview and on Program" {
+    for (light, moves) in [(false, false), (true, false), (false, true), (true, true)] {
+        let show = rv_show(moves)?
+        let cache = rp_cache(light)
+        rp_tick(mut show)
+        let still = rp_draw(mut cache, show, .Preview)?
+        assert rp_ink(still)
+        rv_take(mut show)
+        for _ in 0..26 { rp_tick(mut show) }
+        let before = rv_mask(rp_draw(mut cache, show, .Preview)?)
+        rv_desk(mut show, .Off { cut: false })
+        for n in 0..25u64 {
+            // Five of the twenty pictures of the fade are over.
+            if n == 5 {
+                rv_take(mut show)
+                assert show.titles[0].runtime.playback.turned == moves
+            }
+            rp_tick(mut show)
+            let preview = rp_draw(mut cache, show, .Preview)?
+            assert preview.data == rp_draw(mut cache, show, .Input(freemix.switcher.input(3)))?.data
+            let now = rv_mask(preview)
+            assert now == rv_mask(rp_draw(mut cache, show, .Program)?)
+            // Two rows further up in every picture, without a jump and without a halt.
+            assert now[0..320 * 18] == before[320 * 2..320 * 20]
+            before = move now
+        }
+        assert show.switcher.overlays[0].opacity == 255 && show.titles[0].runtime.playback.state == .OnAir
+        // Off to the end: Preview stands again.
+        rv_desk(mut show, .Off { cut: false })
+        for _ in 0..24 { rp_tick(mut show) }
+        assert !show.switcher.overlays[0].active && rp_draw(mut cache, show, .Preview)?.data == still.data
+        // The next take begins with the empty box in both.
+        rv_take(mut show)
+        rp_tick(mut show)
+        assert !rp_ink(rp_draw(mut cache, show, .Program)?) && !rp_ink(rp_draw(mut cache, show, .Preview)?)
+        for _ in 0..8 { rp_tick(mut show) }
+        assert rp_ink(rp_draw(mut cache, show, .Program)?) && rp_ink(rp_draw(mut cache, show, .Preview)?)
+    }
+}
+
+test "roll preview: standing still keeps the pose of a title that was turned round on its way" {
+    let cases: Vec<(freemix.titles.RuntimeState, bool)> = [(.In, true), (.Out, false), (.In, false)]
+    for light in [false, true] {
+        let show = rv_show(true)?
+        rp_tick(mut show)
+        let seen: Vec<Vec<u8>> = []
+        for row in cases {
+            show.titles[0].runtime.playback.state = row.0
+            show.titles[0].runtime.playback.turned = row.1
+            show.titles[0].runtime.playback.phase_elapsed_ms = 100
+            assert rolls_stand(preview_canvas(owned_canvas(320, 20)), show, 0)
+            let f = rp_draw(mut rp_cache(light), show, .Preview)?
+            assert rp_ink(f)
+            seen.push(move f.data)
+        }
+        // Called back, it plays its way out backwards: the pose of that and not of the way in.
+        assert seen[0] == seen[1] && seen[0] != seen[2]
+    }
+}
