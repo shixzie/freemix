@@ -6,6 +6,8 @@ namespace freemix.control
 // it. These observations carry no rights and are never saved.
 priv struct TriggerTimers {
     sending: u64 = 0
+    /// The list item that the action being sent belongs to.
+    item: Option<(freemix.types.InputId, u64)> = .None
     waits: Vec<(u64, u64)> = []
     runs: Vec<(u64, u64)> = []
 }
@@ -47,6 +49,13 @@ priv fn trigger_cause(core: ControlCore, cmd: Submission, plan: ControlCommandPl
     let depth = trigger_timer_depth(core, plan)
     if depth == 0 { return TriggerCause {} }
     TriggerCause { depth, first_run, controls: .Some(trigger_speaker_controls(core)) }
+}
+
+/// Tells the shortcut of a rule which list item it was fired for.
+priv fn trigger_item_plan(core: ControlCore, plan: ControlCommandPlan) -> ControlCommandPlan {
+    if core.trigger_timers.sending == 0 || core.trigger_timers.item.is_none() || plan.commands.len() != 1 { return plan.clone() }
+    let .FireShortcut { shortcut, frame, selected, public_only, .. } = plan.commands[0] else { return plan.clone() }
+    ControlCommandPlan.one(.FireShortcut { shortcut, frame, selected, public_only, list_item: core.trigger_timers.item })
 }
 
 priv fn keep_trigger_timers(mut timers: TriggerTimers, show: freemix.engine.ShowState, cause: TriggerCause,

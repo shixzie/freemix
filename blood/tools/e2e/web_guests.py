@@ -161,16 +161,24 @@ def run(browser, held):
     wait("Ana reads it", 10, lambda: heard(ana) == [markup])
     wait("the page shows it", 10, lambda: "on in ten" in text("#chat"))
     check("as text, for Ana alone", markup in text("#chat") and not page.run("window.__bad||document.querySelectorAll('#chat img').length") and not heard(bo), text("#chat"))
-    wait("the field is empty again", 5, lambda: page.run("document.querySelector('%s input').value" % say) == "")
+    # The journal has to be on the disk first. The page asks for about ten seconds, thirty if no answer comes at all.
+    def answered(name, good):
+        try:
+            wait(name, 30, lambda: page.run(good))
+        except Failed as why:
+            raise Failed("%s; the page says %r" % (why, page.run("document.getElementById('say').textContent")))
+    answered("the field is empty again", "document.querySelector('%s input').value===''" % say)
     write("everyone", "Stand by")
     wait("both read it", 10, lambda: heard(ana)[-1:] == ["Stand by"] and heard(bo) == ["Stand by"])
+    # One message at a time: while this one has no answer the page takes no other.
+    answered("the field is empty after the one to everyone", "document.querySelector('%s input').value===''" % say)
     bo.act({"Say": {"to": {"Guest": {"guest": 1}}, "body": "Ready <b>now</b>"}})
     wait("Bo's answer is on the page, newest first", 10, lambda: "Ready <b>now</b>" in text("#chat p"))
     field = "document.querySelector('%s input').value" % say
     lines = 0
     while lines < 9:
         write("everyone", "line %d" % lines)
-        wait("an answer to line %d" % lines, 10, lambda: page.run("%s===''||document.getElementById('say').textContent.startsWith('Too many')" % field))
+        answered("an answer to line %d" % lines, "%s===''||document.getElementById('say').textContent.startsWith('Too many')" % field)
         if page.run(field):
             break
         lines += 1

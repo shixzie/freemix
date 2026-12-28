@@ -114,7 +114,8 @@ fake unshare 'echo "unshare: Operation not permitted" >&2; exit 1'
 fake fc-list 'case "$1" in :lang=ar | :lang=ja) ;; *) exec /usr/bin/fc-list "$@" ;; esac'
 look
 finds slides.office silent warning
-finds slides.wall blocked warning
+# Our own filter takes the place of the namespaces.
+finds slides.wall ok ok
 finds fonts.ar lacks warning
 finds fonts.ja lacks warning
 fake fc-list 'exit 1'
@@ -122,7 +123,7 @@ look
 finds fonts missing warning
 clear_fakes
 TRY_PATH=$PLAIN
-pass "a broken LibreOffice, forbidden namespaces and missing fonts are found"
+pass "a broken LibreOffice and missing fonts are found, and forbidden namespaces do not open the network to converters"
 
 # ---- Chromium lies at fixed places, so the stand-in is mounted over it, for doctor only
 PLACES=$(sed -n '/const CHROMIUM_PLACES/,/\]$/p' pkgs/browser/*.blood | grep -o '"/[^"]*"' | tr -d '"' | sort -u)

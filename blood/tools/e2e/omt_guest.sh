@@ -9,6 +9,7 @@ if [ "${1:-}" != inside ]; then
         set -- $pair
         command -v "$1" >/dev/null || lacks_packages "$2"
     done
+    python3 -B tools/e2e/chromium_start.py --place || exit 77
     omt_tools
     omt_build
     exec unshare -n -m -u sh "$0" inside

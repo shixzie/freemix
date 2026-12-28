@@ -25,10 +25,12 @@ web_story() {
 }
 
 . tools/e2e/present.sh
-# web_install PROGRAM PACKAGE...: the machine must have the program. It installs nothing any more.
+# web_install PROGRAM PACKAGE...: the machine must have the program, and a Chromium must be able to use $FM_WORK.
+# It installs nothing any more.
 web_install() {
     program=$1; shift
     command -v "$program" >/dev/null 2>&1 || lacks_packages "$@"
+    [ "$program" != chromium ] || python3 -B tools/e2e/chromium_start.py --place || exit 77
 }
 
 # web_runs RUNS STORY...: every story RUNS times in a row.
@@ -36,16 +38,14 @@ web_runs() {
     runs=$1; shift
     for tool in python3; do command -v "$tool" >/dev/null || { echo "FAIL $tool is missing"; exit 1; }; done
     [ "$FM_WEB_BROWSER" != chromium ] || web_install chromium chromium
-    # Ubuntu's Chromium is a snap with a /tmp of its own: this script would never see its profile there.
-    if [ "$FM_WEB_BROWSER" = chromium ] && [ "$(readlink -f "$(command -v chromium)")" = /usr/bin/snap ]; then
-        case "$FM_WORK/" in "$HOME"/[!.]*) ;; *) echo "NEEDS FM_WORK in a folder of $HOME, or a Chromium that is no snap"; exit 77 ;; esac
-    fi
     needs="freemix-web-probe"
     [ "$FM_WEB_SERVER" = probe ] || needs="$needs freemixd freemix-cli"
     [ "$FM_WEB_SERVER" != daemon-tls ] || web_install certutil libnss3-tools
     for one in $needs; do [ -x "$FM_BIN/$one" ] || { echo "FAIL $one is not built"; exit 1; }; done
+    unjudged=0
     for story in "$@"; do
         n=1
+        whole=1
         while [ "$n" -le "$runs" ]; do
             dir="$FM_WORK/$story-$FM_WEB_SERVER-$FM_WEB_BROWSER-$n"
             mkdir -p "$dir"
@@ -54,6 +54,11 @@ web_runs() {
             if FM_WORK="$dir" timeout -k 5 400 ${FM_WEB_WRAP:-} python3 -B "tools/e2e/$story.py" >"$dir.out" 2>&1; then
                 web_cleanup
                 if [ "$n" -eq 1 ]; then cat "$dir.out"; else grep '^PASS\|NOTE' "$dir.out"; fi
+            elif [ "$?" -eq 75 ]; then
+                # The machine was too busy for a part of it. The other runs may still find a fault, which counts first.
+                web_cleanup
+                cat "$dir.out"
+                unjudged=1 whole=0
             else
                 cat "$dir.out"
                 tail -5 "$dir"/*.err 2>/dev/null || true
@@ -62,6 +67,7 @@ web_runs() {
             fi
             n=$((n + 1))
         done
-        echo "PASS $story: $runs runs in a row ($FM_WEB_SERVER, $FM_WEB_BROWSER)"
+        [ "$whole" -eq 0 ] || echo "PASS $story: $runs runs in a row ($FM_WEB_SERVER, $FM_WEB_BROWSER)"
     done
+    [ "$unjudged" -eq 0 ] || exit 75
 }

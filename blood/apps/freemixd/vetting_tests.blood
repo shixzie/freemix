@@ -56,10 +56,19 @@ test "vetting: a child past its deadline is ended, and is tried again the next t
         let program = vt_checker(place)?
         provide { Vetting.Live(freemix.vetting.VetLaunch { program, deadline_ms: .Some(300) }) } {
         let before = std.sys.Clock.now()
-        assert vt_check("slow") == .Some(.TooSlow) && vt_check("slow") == .Some(.TooSlow)
+        // It slept, so it has used next to no processor time: the machine is blamed, not the file.
+        assert vt_check("slow") == .Some(.Starved) && vt_check("slow") == .Some(.Starved)
         assert std.sys.Clock.now() - before < 5_000_000_000 && Vetting.counts().tried == 2
     }
     }
+}
+
+test "vetting: every kind has more time on the clock than on the processor, so a slow file is told from a busy machine" {
+    for kind in VET_KINDS {
+        let whole = kind == .Project || kind == .Checkpoint || kind == .Font
+        assert freemix.vetting.vet_processor_seconds(whole, kind == .Feed) * 1000 < vet_deadline_ms(kind)
+    }
+    assert freemix.vetting.VetFault.Starved.passes_later() && freemix.vetting.VetFault.Starved.code() == "checker_starved" && !freemix.vetting.VetFault.TooSlow.passes_later()
 }
 
 test "vetting: without a checker nothing is trusted, and nothing is remembered" {
@@ -127,22 +136,23 @@ priv fn vt_project(root: str) needs { std.sys.Fs, freemix.persistence.ProjectPer
 
 test "vetting: a packed project opens in the child as it does here" {
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
-        assert freemix.vetting.vet_pack("none.freemix")? is .None
+        assert freemix.vetting.vet_pack_modules("none.freemix")? is .None
         vt_project("show.freemix")?
         freemix.persistence.ensure_dir("show.freemix/journal")?
         std.sys.Fs.write_atomic("show.freemix/journal/.stage", b"left over")?
         let module = std.bytes.of_str("\u{0}asm not much of a module")
         let kept = freemix.persistence.store_asset("show.freemix", module.view_of())?
         let _ = freemix.persistence.store_asset("show.freemix", b"a picture")?
-        let .Some(pack) = freemix.vetting.vet_pack("show.freemix")? else { assert false; return }
-        assert freemix.vetting.vet_unpack(pack.view_of())?
+        let .Some(pack) = freemix.vetting.vet_pack_modules("show.freemix")? else { assert false; return }
+        let bytes = pack.bytes.view_of()
+        assert freemix.vetting.vet_unpack(bytes)?
         for name in ["project.json", kept.key.clone()] {
             assert std.sys.Fs.read("${freemix.vetting.VET_ROOT}/${name}")?.view_of() == std.sys.Fs.read("show.freemix/${name}")?.view_of()
         }
         assert freemix.persistence.list_assets(freemix.vetting.VET_ROOT)?.len() == 1 && !std.sys.Fs.exists("${freemix.vetting.VET_ROOT}/journal/.stage")?
         assert ensure_daemon_bundle(freemix.vetting.VET_ROOT)?.project == ensure_daemon_bundle("show.freemix")?.project
         // Cut anywhere, it is only shorter.
-        for len in [0u64, 7, 8, 20, pack.len() - 1] { assert freemix.vetting.vet_unpack(pack.view_of()[0..len])? == (len == 0) }
+        for len in [0u64, 7, 8, 20, bytes.len() - 1] { assert freemix.vetting.vet_unpack(bytes[0..len])? == (len == 0) }
     }
 }
 
@@ -193,8 +203,35 @@ test "vetting: a project that fails the checker is left alone, and a stand-in ru
             assert (try choose_project(options)).is_err()
         }
         // Trouble of the checker's own is no verdict on the project.
-        provide { VtJudge(["Trapping Show"], .NoChecker) } { assert (try choose_project(options)).is_err() }
+        for fault in [freemix.vetting.VetFault.NoChecker, .Starved] { provide { VtJudge(["Trapping Show"], fault) } { assert (try choose_project(options)).is_err() } }
         provide { VtJudge([], .Crashed) } { assert choose_project(options)?.bundle == "show.freemix" }
+    }
+}
+
+test "vetting: 300 files beside the journal do not hide it from the checker" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let _ = ensure_daemon_bundle("show.freemix")?
+        std.sys.Fs.make_dir_all("show.freemix/journal")?
+        for i in 0..300u64 { std.sys.Fs.write_atomic("show.freemix/journal/a${i}", "x")? }
+        std.sys.Fs.write_atomic("show.freemix/journal/journal.log", "Trapping Journal")?
+        provide { VtJudge(["Trapping Journal"], .Crashed) } { assert choose_project(daemon_options("show.freemix")?)?.bundle == "show.standby.freemix" }
+    }
+}
+
+test "vetting: discarding the journal is tried as such, for it reads what recovery does not reach" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let _ = ensure_daemon_bundle("show.freemix")?
+        std.sys.Fs.make_dir_all("show.freemix/journal")?
+        std.sys.Fs.write_atomic("show.freemix/journal/journal.log", "not a record\nnor this\n")?
+        let .Some(pack) = freemix.vetting.vet_pack_modules("show.freemix")? else { assert false; return }
+        assert try_input(.Project, pack.bytes.view_of()) == freemix.vetting.VetWork.refused("records")
+        assert try_input(.Checkpoint, pack.bytes.view_of()) != freemix.vetting.VetWork.refused("records")
+        let discarding = daemon_options("show.freemix")?
+        discarding.recover_to_checkpoint = true
+        provide { VtBad(.Checkpoint, .Crashed) } {
+            assert choose_project(daemon_options("show.freemix")?)?.bundle == "show.freemix"
+            assert choose_project(discarding)?.bundle == "show.standby.freemix"
+        }
     }
 }
 

@@ -61,7 +61,8 @@ comes first, followed by interleaved Cb and Cr at half resolution on both
 axes. Each row occupies twice the width in bytes, including chroma rows.
 
 Use `--linear-video` for a mix that keeps the extra precision. An ordinary
-8-bit mix converts to RGBA when it draws the source. The project output
+8-bit mix converts to RGBA when it draws the source. PQ and HLG files and
+streams are converted to BT.709 for it, see `HDR` in `MEDIA.md`. The project output
 color settings do not change the incoming signal's interpretation. A
 matching 10-bit BT.709 ISO recording can use the camera samples directly.
 

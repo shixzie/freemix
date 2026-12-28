@@ -25,7 +25,11 @@ priv fn visual_rows(rack: VisualRack) -> Vec<freemix.protocol.StatisticsRow> {
         rows.push(stat_row("show.visual_us", "microseconds", .Value(b.elapsed), who))
         rows.push(stat_row("show.visual_reloads", "count", .Value(b.reloads), who))
         rows.push(stat_row("show.visual_refused", "count", .Value(b.refused), who))
-        if b.notice is .Some(detail) { rows.push(stat_row("show.visual_notice", "slot", .Value(i + 1), plain_subject(detail, true))) }
+        if b.notice is .Some(detail) {
+            // For reading: a compile error keeps its place and its words.
+            let words = plain_subject(detail, true, freemix.protocol.MAX_VISUAL_NOTICE_BYTES)
+            rows.push(stat_row("show.visual_notice", "slot", .Value(i + 1), words))
+        }
     }
     rows
 }

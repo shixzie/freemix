@@ -1,0 +1,35 @@
+namespace freemix_cli_main
+
+test "install: a library that visual effects lack is named with the package that has it, in Spanish too" {
+    let whole = doctor_effect_libraries(said(0, "libEGL.so.1 ok\nlibGLEW.so.2.2 ok\n"))
+    assert whole.len() == 1 && whole[0].word == "ok" && whole[0].text.ends_with(": libEGL.so.1, libGLEW.so.2.2")
+    let glew = doctor_effect_libraries(said(0, "libEGL.so.1 ok\nlibGLEW.so.2.2 missing\n"))
+    assert glew.len() == 1 && glew[0].word == "missing" && glew[0].state == .Warning
+    assert glew[0].text.contains("libGLEW.so.2.2") && glew[0].text.contains("ISF shaders can") && glew[0].fix.contains("libglew2.2") && glew[0].fix.contains("only libglew2.3")
+    let both = doctor_effect_libraries(said(0, "libEGL.so.1 missing\nlibGLEW.so.2.2 missing\n"))
+    assert both.len() == 2 && both[0].fix.contains("libegl1") && both[1].fix.contains("libglew2.2")
+    // A helper from before this question prints its usage and ends with 2.
+    let old = doctor_effect_libraries(said(2, "", "usage: freemix-fx-host"))
+    assert old.len() == 1 && old[0].word == "silent" && doctor_effect_libraries(said(0, "")).len() == 1
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        for rows in [whole, glew, both, old] {
+            for row in rows {
+                assert cli_translate(row.text, "es") != row.text
+                assert row.fix.is_empty() || cli_translate(row.fix, "es") != row.fix
+            }
+        }
+    }
+}
+
+test "install: doctor asks the effects helper only where it lies beside freemix-cli" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, StandIns([("/b/freemix-fx-host --libraries", 0, "libEGL.so.1 ok\nlibGLEW.so.2.2 missing\n", "")]) } {
+        let rows: Vec<DoctorRow> = []
+        doctor_effects("/b", mut rows)
+        assert rows.is_empty()
+        std.sys.Fs.make_dir_all("/b")?
+        std.sys.Fs.write("/b/freemix-fx-host", b"x")?
+        doctor_effects("/b", mut rows)
+        assert found(rows, "effects.libraries") == "missing"
+    }
+}

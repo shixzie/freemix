@@ -1,0 +1,150 @@
+namespace freemix.data
+
+// Numbers and dates that a mapping writes as text, and what stands on the title when the cell is neither.
+
+priv fn ff_number(decimals: u32, thousands: Option<u8>, point: u8) -> TitleFieldRule {
+    TitleFieldRule { format: .Some(NumberFormat { decimals, thousands_separator: thousands, decimal_separator: point, ..NumberFormat.default() }) }
+}
+
+priv fn ff_date(pattern: str, input: DateInput, own: i32, shown: i32) -> TitleFieldRule fails { FormatError } {
+    TitleFieldRule { date: .Some(DateTimeFormat {
+        pattern: DatePattern.parse(pattern)?, input, naive_offset: .Some(UtcOffset { minutes: own }), output_offset: UtcOffset { minutes: shown }, locale: .English
+    }) }
+}
+
+priv fn ff_shown(rule: TitleFieldRule, value: DataValue) -> str fails { TitleMapperError } {
+    let (found, status) = fr_map(rule, .Text, value, .Some(.Text("TBC")))?
+    let .Some(.Text(text)) = found else { return "nothing" }
+    if status == .Mapped { text.clone() } else { "${text} (${provider_status_code(status)})" }
+}
+
+test "feed formats: a number gets its decimals and separators, and halves round away from zero" {
+    let money = ff_number(2, .Some(','), '.')
+    for (cell, want) in [("2.5", "3"), ("-2.5", "-3"), ("2.4999", "2"), ("-0.4", "0"), ("1234567", "1234567"), (" +7 ", "7")] {
+        std.test.assert_eq("plain ${cell}", ff_shown(ff_number(0, .None, '.'), .String(cell.clone()))?, want)
+    }
+    for (cell, want) in [("1234567.005", "1,234,567.01"), ("999.995", "1,000.00"), ("-1234.5", "-1,234.50"), ("3", "3.00"), ("-0.001", "0.00"),
+        ("9223372036854775807", "9,223,372,036,854,775,807.00")] {
+        std.test.assert_eq("money ${cell}", ff_shown(money, .String(cell.clone()))?, want)
+    }
+    for (cell, want) in [("1234567.891", "1.234.567,89"), ("0.5", "0,50")] {
+        std.test.assert_eq("comma ${cell}", ff_shown(ff_number(2, .Some('.'), ','), .String(cell.clone()))?, want)
+    }
+    // Databases and JSON give numbers of their own types.
+    assert ff_shown(money, .Integer(1500))? == "1,500.00" && ff_shown(money, .Decimal(DataDecimal.new(12345, 3)?))? == "12.35"
+    assert ff_shown(money, .Float(2.5))? == "2.50"
+    let worded = TitleFieldRule { prefix: "€", suffix: " m", ..money.clone() }
+    assert ff_shown(worded, .String("1200"))? == "€1,200.00 m"
+}
+
+test "feed formats: scaling and decimals round once together" {
+    let cents = TitleFieldRule { number: .Some(TitleNumberScale { divide: 100, rounding: .HalfAwayFromZero }), ..ff_number(1, .None, '.') }
+    // 12.45 and 12.449: rounded first to 12.45 and then to 12.5, the second would be wrong.
+    for (cell, want) in [("1245", "12.5"), ("1244.9", "12.4"), ("-1245", "-12.5"), ("5", "0.1"), ("4.999", "0.0")] {
+        std.test.assert_eq("cell ${cell}", ff_shown(cents, .String(cell.clone()))?, want)
+    }
+    let fahrenheit = TitleFieldRule { number: .Some(TitleNumberScale { multiply: 9, divide: 5, offset: 32, rounding: .HalfAwayFromZero }), ..ff_number(1, .None, '.') }
+    assert ff_shown(fahrenheit, .String("36.6"))? == "97.9" && ff_shown(fahrenheit, .String("-40"))? == "-40.0"
+    let strict = TitleFieldRule { number: .Some(TitleNumberScale {}), ..ff_number(2, .None, '.') }
+    assert ff_shown(strict, .String("1.25"))? == "1.25" && ff_shown(strict, .String("1.255"))? == "TBC (fallback_fraction)"
+    let most = TitleFieldRule { number: .Some(TitleNumberScale { multiply: 1_000_000, divide: 999_999, offset: 1_000_000_000_000, rounding: .Truncate }), ..ff_number(6, .None, '.') }
+    assert ff_shown(most, .String("0.999999"))? == "1000000000001.000000"
+    assert ff_shown(most, .String("9223372036854775807"))? == "TBC (fallback_out_of_range)"
+}
+
+test "feed formats: scaling to decimals agrees with plain arithmetic" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0..200 {
+        let value = t.int_span(-1_000_000, 1_000_000)
+        let multiply = t.int_span(1, 1_000)
+        let divide = t.int_span(1, 1_000)
+        let offset = t.int_span(-2_000, 2_000)
+        let places = t.int_span(0, 6).to_u32()
+        let unit = pow10_u64(places).to_i64()
+        // Tenths, so that the cell has a fraction too.
+        let top = (value * multiply + offset * divide * 10) * unit
+        let bottom = divide * 10
+        let size = if top < 0 { -top } else { top }
+        let near = (size * 2 + bottom) / (bottom * 2)
+        let scale = TitleNumberScale { multiply, divide, offset, rounding: .HalfAwayFromZero }
+        assert scale_title_number(DataDecimal.new(value, 1)?, scale, places)? == (if top < 0 { -near } else { near })
+    }
+}
+
+test "feed formats: dates with and without an offset, and seconds since 1970" {
+    let day = ff_date("%d.%m.%Y", .Iso8601, 120, 120)?
+    let clock = ff_date("%a %e %b %H:%M", .Iso8601, 120, 120)?
+    let utc = ff_date("%H:%M", .Iso8601, 0, -210)?
+    let since = ff_date("%Y-%m-%d %H:%M:%S", .UnixSeconds, 0, 60)?
+    // Without an offset a value is shown as it is written. With one it is moved to the offset of the title.
+    for (cell, want) in [("2026-12-28", "28.12.2026"), (" 2026-12-28T23:30 ", "28.12.2026"), ("2026-12-28T23:30Z", "29.12.2026")] {
+        std.test.assert_eq("day ${cell}", ff_shown(day, .String(cell.clone()))?, want)
+    }
+    for (cell, want) in [("2026-12-28 20:15:00.25", "Mon 28 Dec 20:15"), ("2026-12-28T20:15:00+01:00", "Mon 28 Dec 21:15"), ("2026-12-28 20:15:00+00", "Mon 28 Dec 22:15")] {
+        std.test.assert_eq("clock ${cell}", ff_shown(clock, .String(cell.clone()))?, want)
+    }
+    assert ff_shown(utc, .String("2026-12-28T02:00:00"))? == "22:30"
+    for (cell, want) in [("1798488900", "2026-12-28 21:15:00"), ("0", "1970-01-01 01:00:00"), ("-3600.5", "1969-12-31 23:59:59")] {
+        std.test.assert_eq("since ${cell}", ff_shown(since, .String(cell.clone()))?, want)
+    }
+    assert ff_shown(since, .Integer(1_798_488_900))? == "2026-12-28 21:15:00"
+    let loud = TitleFieldRule { case: .Upper, prefix: "Next: ", ..ff_date("%d %b", .Iso8601, 0, 0)? }
+    assert ff_shown(loud, .String("2026-12-28"))? == "Next: 28 DEC"
+}
+
+test "feed formats: what is no number or no date gives the fallback, never half of it" {
+    let number = ff_number(2, .Some(','), '.')
+    for cell in ["", "n/a", "1,234", "12 pts", "1e3", "0x10", "--1", "1.2.3"] {
+        std.test.assert_eq("cell ${cell}", ff_shown(number, .String(cell.clone()))?, "TBC (fallback_not_number)")
+    }
+    assert ff_shown(number, .Bool(true))? == "TBC (fallback_not_number)"
+    let day = ff_date("%d.%m.%Y", .Iso8601, 0, 0)?
+    for cell in ["", "soon", "28.12.2026", "12/28/2026", "2026-02-29", "2026-13-01", "20261228", "2026", "1798488900", "2026-12-28T24:00", "2026-12-28T10", "2026-12-28 at 10:00"] {
+        std.test.assert_eq("cell ${cell}", ff_shown(day, .String(cell.clone()))?, "TBC (fallback_not_date)")
+    }
+    // Digits alone are read as a date only where the rule says that they are seconds. Milliseconds are too many.
+    assert ff_shown(day, .Integer(1_798_488_900))? == "TBC (fallback_not_date)"
+    let since = ff_date("%Y", .UnixSeconds, 0, 0)?
+    for cell in ["2026-12-28", "1798488900000", ""] { assert ff_shown(since, .String(cell.clone()))? == "TBC (fallback_not_date)" }
+    // A missing value is no fault, and without a fallback the wrong one is withheld.
+    assert ff_shown(day, .Null)? == "TBC (fallback)"
+    assert fr_map(day, .Text, .String("soon"), .None)? == (.None, .Rule(.NotDate))
+    assert fr_map(number, .Text, .String("n/a"), .None)? == (.None, .Rule(.NotNumber))
+}
+
+test "feed formats: a title with a fallback goes on air and names the fault without the cell" {
+    let p = only(push_grant()?)?
+    let spec = name_link(.Row(0))
+    spec.bindings = [
+        TitleFieldBinding.new("1", DataPath.root().field("name"), .Text)
+        TitleFieldBinding.new("2", DataPath.root().field("score"), .Text).with_rule(ff_number(1, .None, ',')).with_fallback(.Text("–"))
+    ]
+    p.link(spec)?
+    let _ = p.push("live", PUSH_TOKEN, 1, b"name,score\nAna,secret\nBo,2.25\n", 0)?
+    let first = p.take_batches(0, 8)
+    assert first.len() == 1 && first[0].updates[0].value == .Text("Ana") && first[0].updates[1].value == .Text("–")
+    assert p.settle(first[0].batch_id, .Applied { revision: 5 })
+    let shown = p.summary(0).links[0].clone()
+    assert shown.state == "current" && shown.problems == [ProviderFieldDiagnostic { field: "2", status: "fallback_not_number" }]
+    assert !std.json.encode(p.summary(0)).contains("secret")
+    let _ = p.navigate("lower", .Index(1), 10)?
+    let second = p.take_batches(10, 8)
+    assert second.len() == 1 && second[0].updates[1].value == .Text("2,3")
+    assert p.settle(second[0].batch_id, .Applied { revision: 6 }) && p.summary(10).links[0].problems.is_empty()
+}
+
+test "feed formats: limits, separators, patterns and offsets are checked" {
+    ff_number(TITLE_RULE_MAX_DECIMALS, .Some(' '), ',').validate(.Text)?
+    let day = ff_date("%d.%m.%Y", .Iso8601, 0, 0)?
+    day.validate(.Text)?
+    let bad: Vec<(TitleFieldRule, TitleFieldKind, TitleRuleProblem)> = [
+        (ff_number(TITLE_RULE_MAX_DECIMALS + 1, .None, '.'), .Text, .Format), (ff_number(2, .Some('.'), '.'), .Text, .Format), (ff_number(2, .Some('0'), '.'), .Text, .Format),
+        (ff_number(2, .None, '-'), .Text, .Format), (ff_number(0, .None, '.'), .Number, .WrongKind), (TitleFieldRule { case: .Upper, ..ff_number(0, .None, '.') }, .Text, .CaseOfNumber),
+        (day.clone(), .Number, .WrongKind), (ff_date("DD.MM.YYYY", .Iso8601, 0, 0)?, .Text, .Date), (ff_date("", .Iso8601, 0, 0)?, .Text, .Date), (ff_date("%d\n%m", .Iso8601, 0, 0)?, .Text, .Date),
+        (TitleFieldRule { number: .Some(TitleNumberScale {}), ..day.clone() }, .Text, .Date), (TitleFieldRule { format: .Some(NumberFormat.default()), ..day.clone() }, .Text, .Date),
+    ]
+    for (rule, kind, problem) in bad { assert (try rule.validate(kind)) is .Err(found) && found == problem }
+    let offsets: Vec<(str, i32)> = [("Z", 0), ("+02:00", 120), ("+02", 120), ("-0330", -210), ("+05:45", 345), ("-00:00", 0)]
+    for (text, minutes) in offsets { assert UtcOffset.from_text(text) == .Some(UtcOffset { minutes }) }
+    for text in ["", "2", "UTC", "02:00", "+2", "+19:00", "+02:60", ":30Z", "+02:00Z", "CET"] { assert UtcOffset.from_text(text) is .None }
+}

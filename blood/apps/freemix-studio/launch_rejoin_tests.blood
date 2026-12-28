@@ -32,6 +32,8 @@ priv struct RjsScript {
     frees_after: u64 = 3
     ending: str = "ended 0"
     close_at: u64 = 40
+    /// Its control address never answers.
+    deaf: bool = false
 }
 
 priv struct RjsSeen {
@@ -115,7 +117,7 @@ priv layer RjsWorld(script: RjsScript, door: std.sync.Channel<bool>): DaemonDoor
     fn interrupted() -> bool { false }
     fn command(spec: freemix.process.ProcSpec) -> freemix.process.ProcSpec { spec.clone() }
     fn begin_probe() {}
-    fn probe(_now_ms: u64) -> Option<u64> { .Some(7) }
+    fn probe(_now_ms: u64) -> Option<u64> { if script.deaf { .None } else { .Some(7) } }
     fn end_probe() {}
     fn say(line: str) { world.with { mut w => w.said.push(line.clone()) } }
 

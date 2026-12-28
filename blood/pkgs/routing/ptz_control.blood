@@ -133,6 +133,8 @@ pub fn ptz_board_text(status: freemix.protocol.PtzDeskStatus) -> str {
         if c.recalling is .Some(slot) { out.push(" recalling=${slot}") }
         else if c.resting { out.push(" resting") }
         else if c.held { out.push(" moving") }
+        // The last order was sent. This camera does not tell where it is.
+        else if c.idle() { out.push(" settled") }
         // Nothing drives it here, but the camera has not confirmed that.
         else { out.push(" unconfirmed") }
         if c.held { out.push(if c.yours { " by=you" } else { " by=another" }) }

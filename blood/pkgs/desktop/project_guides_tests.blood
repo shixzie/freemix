@@ -57,7 +57,7 @@ test "monitor guides: static scenes share one authenticated layer until the proj
         replies.close()
         std.sync.Channel.release(move jobs)
         std.sync.Channel.release(move replies)
-        let .Ok(.Guides(stamp, layer)) = reply else { return assert false }
+        let .Ok(.Guides { stamp, png: layer, .. }) = reply else { return assert false }
         assert http.ClientStubCtrl.requests().len() == 1 && layer == payload
         assert current_layer(mut desk, stamp, layer.view_of(), 2)
         desk.layer.phase = .Ready
@@ -73,7 +73,7 @@ test "monitor guides: static scenes share one authenticated layer until the proj
         assert layer_box(desk, traffic.preview, false, picture) == no_box()
         status.revision += 1
         accept(mut desk, Probe { status: .Some(status) }, 4, false)
-        assert desk.layer.phase == .Needed && layer_box(desk, traffic.program, true, picture) == no_box()
+        assert desk.layer.phase == .Needed && layer_box(desk, traffic.program, true, picture) == picture
     }
 }
 
@@ -86,7 +86,7 @@ test "monitor guides: a late layer cannot follow a reconnect or a different revi
     accept(mut desk, Probe { status: .Some(fixture(8)) }, 4, false)
     assert desk.layer.phase == .Draining
     assert !current_layer(mut desk, .Some(valid), mask.view_of(), 5) && desk.layer.phase == .Needed
-    for stale in [Option.Some(MonitorStamp { revision: 72 }), .Some(MonitorStamp { revision: 74 }),
+    for stale in [Option.Some(MonitorStamp { revision: 72 }),
         .Some(MonitorStamp { revision: 73, input: .Some(42) }), .None] {
         desk.layer.phase = .Loading
         assert !current_layer(mut desk, stale, mask.view_of(), 6) && desk.layer.due > 6

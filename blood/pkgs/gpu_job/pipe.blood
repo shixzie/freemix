@@ -1,7 +1,7 @@
 namespace freemix.gpu_job
 
-// One outstanding request. A header is followed by exactly two tight frames, or in the
-// reverse direction one frame for a picture and no bytes at all for a decline.
+// One outstanding request. A header is followed by exactly two tight pictures, the base and
+// the inset, or in the reverse direction one frame for a picture and no bytes at all for a decline.
 pub const PIPE_COMMAND_BYTES: u64 = COMMAND_BYTES + 24
 pub const PIPE_REPLY_BYTES: u64 = REPLY_BYTES + 8
 
@@ -15,10 +15,10 @@ pub fn pipe_bytes(c: Canvas) -> u64 fails { freemix.picture_ring.RingFailure } {
 
 pub fn pipe_command(c: Canvas, t: freemix.picture_ring.Tag, p: Overlay, a: [u8], b: [u8]) -> Vec<u8> fails { freemix.picture_ring.RingFailure } {
     let n = pipe_bytes(c)?
-    if t.request == 0 || a.len() != n || b.len() != n { fail freemix.picture_ring.RingFailure.Invalid { detail: "pipe inputs" } }
+    if t.request == 0 || a.len() != n || b.len() != c.inset().bytes() { fail freemix.picture_ring.RingFailure.Invalid { detail: "pipe inputs" } }
     let order = freemix.picture_ring.Order {
         tag: t, slot: 0, fresh: true,
-        pictures: [freemix.picture_ring.Placed { form: c.source(), offset: 0 }, freemix.picture_ring.Placed { form: c.source(), offset: c.room().output }],
+        pictures: [freemix.picture_ring.Placed { form: c.source(), offset: 0 }, freemix.picture_ring.Placed { form: c.inset(), offset: c.room().output }],
         answer: freemix.picture_ring.Placed { form: c.output(), offset: 0 }
     }
     let head = command(order, p)
@@ -34,7 +34,7 @@ pub fn pipe_unpack(c: Canvas, head: [u8], last: u64) -> (freemix.picture_ring.Ta
         fail freemix.picture_ring.RingFailure.Broken { detail: "pipe command length" }
     }
     let (order, work) = unpack(c, head[..COMMAND_BYTES])?
-    if !order.fresh || order.tag.request <= last || order.answer.form != c.output() || order.pictures[0].form != c.source() || order.pictures[1].form != c.source() {
+    if !order.fresh || order.tag.request <= last || order.answer.form != c.output() || order.pictures[0].form != c.source() || order.pictures[1].form != c.inset() {
         fail freemix.picture_ring.RingFailure.Broken { detail: "pipe command shape or sequence" }
     }
     (order.tag, work)
@@ -42,7 +42,7 @@ pub fn pipe_unpack(c: Canvas, head: [u8], last: u64) -> (freemix.picture_ring.Ta
 
 pub fn pipe_inputs(c: Canvas, head: [u8], a: [u8], b: [u8]) fails { freemix.picture_ring.RingFailure } {
     let n = pipe_bytes(c)?
-    if head.len() != PIPE_COMMAND_BYTES || a.len() != n || b.len() != n ||
+    if head.len() != PIPE_COMMAND_BYTES || a.len() != n || b.len() != c.inset().bytes() ||
         std.bytes.load_u64_le(head, COMMAND_BYTES + 8) != freemix.picture_ring.picture_sum(a) ||
         std.bytes.load_u64_le(head, COMMAND_BYTES + 16) != freemix.picture_ring.picture_sum(b) {
         fail freemix.picture_ring.RingFailure.Broken { detail: "pipe input checksum or length" }

@@ -132,6 +132,7 @@ pub struct SourceSpec {
     pub access: Option<Access> = .None
     /// For http and https: the proxy FFmpeg opens everything through, with its login
     /// (`http://user:password@127.0.0.1:port`). It decides where playlists and redirects may lead.
+    /// For rtsp: what stands in the place of `rtsp://HOST:PORT`, see `proxy_fits`.
     pub web_proxy: Option<str> = .None
     /// Wait for the sender on the URL's address instead of calling it.
     pub srt_listener: bool = false
@@ -213,6 +214,8 @@ pub struct SourceStatus {
     /// Decoder selected for the current run, including during startup.
     pub video_decoder: VideoDecoder = .Software
     pub hardware_failed: bool = false
+    /// Set for HDR pictures in a show that works in 8 bits. None too while a stream has not been described.
+    pub hdr: Option<HdrView> = .None
     /// A complete picture and its sound can be taken as soon as resumed.
     pub ready: bool = false
     pub buffered_frames: u64
@@ -244,6 +247,8 @@ pub struct SourceStatus {
     pub tls_unchecked: bool = false
     /// Probed, unchanged and ready to start. See `SourceSpec.parked`.
     pub parked: bool = false
+    /// The mode that a camera was opened in, when it was asked for a format.
+    pub camera: Option<CameraOpen> = .None
 }
 
 /// Media ingestion through FFmpeg children. Clips advance only as they are read, so neither
@@ -280,6 +285,8 @@ pub service Sources {
     /// starts over, or repeats its clip without `auto_next`. A growing file is measured afresh.
     fn restart(id: u64) fails { SourceError }
     fn status(id: u64) -> SourceStatus fails { SourceError }
+    /// Once: a sentence for the operator's log on how a camera was opened or why an address cannot be. Names neither.
+    fn note(_id: u64) -> Option<str> { .None }
     /// Account for clip data transferred out of the decoder queues. A refused
     /// resize leaves the previous reservation intact. The owner releases its
     /// whole pool by passing zero.

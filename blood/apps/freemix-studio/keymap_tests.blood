@@ -206,10 +206,22 @@ test "studio keymap: actions are explicit steps, cues or scripts that the show c
     assert plan_action(s, f) == .Ok(.Some(.Cue { list: 1, operation: .Go { cue: .None } }))
     f.action.mode = .Script
     assert plan_action(s, f).is_err()
-    for kind in [StepKind.Fade, .Overlay, .Title, .Seek, .Script] {
+    for kind in [StepKind.Fade, .Overlay, .Title, .Seek, .Script, .OverlayOff, .ToBlack, .FromBlack] {
         assert plan_step(s, ActionDraft { kind, number: "x" }).is_err() && !step_number_help(kind).is_empty()
     }
     assert plan_step(s, ActionDraft { kind: .Overlay, number: "9" }).is_err()
+    // The steps that take nothing, and that Preview needs an input of this show.
+    let rows: Vec<(StepKind, str, freemix.protocol.WireCueAction, str)> = [
+        (.Preview, "", .Preview { input: .Input(input_wire(7)) }, "Select Host on Preview"),
+        (.OverlayOff, "8", .OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: 8 } }, "Overlay 8 off"),
+        (.ToBlack, "12", .FadeToBlack { active: true, duration_frames: 12 }, "Fade to black in 12"),
+        (.FromBlack, "3600", .FadeToBlack { active: false, duration_frames: 3_600 }, "Fade from black in 3600"),
+    ]
+    for row in rows {
+        let draft = ActionDraft { kind: row.0, target: "7", number: row.1.clone() }
+        assert plan_step(s, draft) == .Ok(row.2.clone()) && step_text(s, row.2) == row.3
+        assert plan_step(gone, draft).is_err() == (row.0 == .Preview)
+    }
 }
 
 test "studio keymap: drafts survive other edits, and real conflicts block until reload" {

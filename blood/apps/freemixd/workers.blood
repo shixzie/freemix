@@ -132,7 +132,7 @@ priv fn crew_lane(lane: CrewLane, plan: CrewPlan, guest_returns: freemix.guest_m
         .Grades => grade_preview_worker(),
         .Luts => lut_worker(plan.root),
         .FirstTrial | .SecondTrial => vet_worker(plan.root),
-        .Decks => provide { std.sys.Env.Snapshot, freemix.process.Processes.Posix, freemix.live_sink.Volume.Posix } { deck_worker(plan.root, plan.decks) },
+        .Decks => provide { std.sys.Env.Snapshot, freemix.process.Processes.Posix, freemix.live_sink.Volume.Posix } { deck_worker(plan.root, plan.decks, converter_wall()) },
         .GuestPictures => guest_picture_worker(),
         .Lighting => { return lighting_worker(plan.lighting) },
         .Visuals => { return freemix.live_effects.serve(plan.visuals.clone()) },

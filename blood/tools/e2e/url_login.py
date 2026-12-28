@@ -66,9 +66,10 @@ REST = [("rtmp token", M, query, [], None), ("rtmp no token", M, {}, [], "Denied
     # This server hangs up without a word when there is no such stream. That is no refused login.
     ("rtmp stream that nobody sends yet", M.replace("live", "later"), query, [], "Unreachable"), ("rtmps token, our authority", MS, {**query, **ca}, [], None),
     ("rtmps token, unknown authority", MS, query, [], "Untrusted"), ("hls login", H, login, [], None), ("hls no login", H, {}, [], "Denied"),
-    # This server has one answer for a wrong passphrase, a wrong login and a stream that nobody sends.
+    # This server has one answer for a wrong passphrase, a wrong login and a stream that nobody sends. It holds the one for
+    # a login back for a random time, to slow guessing down, and SRT stops waiting after 3 s: then nothing was heard.
     ("srt login and passphrase", S, srt, [], None), ("srt wrong passphrase", S, {**srt, "passphrase": "PLANTEDwrongone"}, [], "NotFound"),
-    ("srt passphrase, wrong login", S, {**srt, "stream_id": "#!::m=request,r=live,u=x,s=PLANTEDy"}, [], "NotFound")]
+    ("srt passphrase, wrong login", S, {**srt, "stream_id": "#!::m=request,r=live,u=x,s=PLANTEDy"}, [], "NotFound|Unreachable")]
 good = total = 0
 
 
@@ -147,7 +148,8 @@ def attempt(label, url, secret, options, want):
     elif want == "any":
         right = not played and "ticks=0" in text and "Failed" in text
     else:
-        right = not played and want in text
+        # A stream that is lost while it plays has a reason too. Without consent nothing is opened, so nothing is counted.
+        right = not played and any(word in text for word in want.split("|")) and ("ticks=0 " in text or want == "InvalidSpec")
     lines = started()
     readers = sum("pipe:0" in line for line in lines)
     # Without consent nothing may be started at all. A refused login is not tried again while this runs, whatever the retries.

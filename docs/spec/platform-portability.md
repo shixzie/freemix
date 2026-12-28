@@ -48,6 +48,9 @@ Windows-only driver works on Linux.
 | Service | Windows Service | launchd | systemd |
 | Packaging | MSIX/signed installer | Signed/notarized app bundle | Flatpak/AppImage and distro packages as support permits |
 
+Display output on Linux exists for X11 only: the daemon speaks to the X server over
+its socket, without a library of the system. Native Wayland output is not built yet.
+
 When the headless engine runs outside the logged-in desktop session,
 `freemix-capture-node` runs inside that user session to obtain Windows session,
 macOS TCC, or Linux portal permissions. It advertises only user-approved

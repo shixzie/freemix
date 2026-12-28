@@ -225,3 +225,43 @@ test "project append: an analysis bus keeps its identity or refuses the append" 
     assert to.analysis_bus_name(freemix.types.BusId { value: 1 }) == .Some("Master")
     assert to.analysis_bus_name(freemix.types.BusId { value: 2 }).is_none()
 }
+
+test "project relink: an asset that the show already has takes the place of another, and copies nothing" {
+    provide { std.sys.MemFs } {
+        append_pair()?
+        std.sys.Fs.write_atomic("${APPEND_FROM}/assets/clips/other.mov", b"other")?
+        let before = recover_bundle(APPEND_FROM)?
+        let done = relink_media(APPEND_FROM, "asset://clips/item.mov", .Asset { uri: "asset://clips/other.mov" }, 100, |_| true)?
+        assert done.uri == "asset://clips/other.mov" && done.replaced == 2 && done.revision == before.last_revision + 1
+        let refs = media_references(recover_bundle(APPEND_FROM)?.project)
+        assert refs.len() == 3 && refs[0].uri == done.uri && refs[1].uri == done.uri
+        assert check_project(APPEND_FROM)?.missing.is_empty() && !std.sys.Fs.exists("${APPEND_FROM}/assets/imports")?
+        // One that it does not have is still refused.
+        assert (try relink_media(APPEND_FROM, done.uri, .Asset { uri: "asset://clips/none.mov" }, 100, |_| true)) is .Err(WorkflowFailure { fault: .NotFound, .. })
+        // An edit that copies a file cannot pass with a batch that nobody filled.
+        let batch = StagedImports.empty()
+        let (nothing, unfilled) = (batch_whole(batch, 0), batch_whole(batch, 1))
+        StagedImports.committed(move batch)
+        assert nothing && !unfilled
+    }
+}
+
+test "project append: a show without media is appended, unless the project changed meanwhile" {
+    provide { std.sys.MemFs } {
+        save_project_bundle(APPEND_TO, starter_project("Target")?)?
+        save_project_bundle(APPEND_FROM, starter_project("Source")?)?
+        let head = recover_bundle(APPEND_TO)?
+        let mark = JournalProgress { sequence: 0, revision: 0, frame: 37, project_sha256: project_digest(head.project)? }
+        // It is asked twice: before the project is read, and after the files.
+        let result = try append_project_inputs(append_request(), |_| {
+            if (try std.sys.Fs.exists("/asked")) is .Ok(true) { let _ = try write_journal_progress(APPEND_TO, mark) }
+            let _ = try std.sys.Fs.write_atomic("/asked", b"1")
+            true
+        })
+        assert result is .Err(WorkflowFailure { fault: .Changed, clean: true }) && recover_bundle(APPEND_TO)?.last_revision == 0
+        let done = append_project_inputs(append_request(), |_| true)?
+        assert done.revision == 1 && done.inputs == 4 && done.files == 0 && done.bytes == 0 && done.reused == 0
+        let back = recover_bundle(APPEND_TO)?
+        assert back.last_revision == 1 && back.project.inputs.len() == 8 && !std.sys.Fs.exists("${APPEND_TO}/assets/imports")?
+    }
+}

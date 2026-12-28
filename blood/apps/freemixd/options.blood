@@ -52,6 +52,10 @@ pub struct DaemonRuntimeOptions {
     pub advertise: bool = false
     pub sim_mode: bool
     pub recover_to_checkpoint: bool = false
+    /// The script modules of the project that the checker has read: see `choose_project`. No other is loaded.
+    checked_modules: Vec<str> = []
+    /// Those whose file has other bytes than its name says.
+    damaged_modules: Vec<str> = []
     pub native: Option<freemix.daemon_arguments.DaemonConfig> = .None
     /// One launch only. Do not persist, advertise or render in diagnostics.
     import_files: Vec<str> = []
@@ -322,6 +326,8 @@ pub fn daemon_help_text() -> str {
     out.push("  --data-feeds FILE              fill titles from the data sources in this absolute JSON file\n")
     out.push("                                (requires --native-media). Keep it outside projects and\n")
     out.push("                                name its secrets with FREEMIXD_FEED_ environment variables.\n")
+    out.push("                                The offsets of its date rules do not follow daylight saving:\n")
+    out.push("                                set the new ones when the clocks change, and restart.\n")
     out.push("  --social FILE                  moderate external messages at /social with a paired device\n")
     out.push("                                (--native-media and Admin pairing; protected absolute JSON\n")
     out.push("                                file outside projects, FREEMIXD_SOCIAL_ secrets)\n")

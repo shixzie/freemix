@@ -26,7 +26,8 @@ pub struct LiveReplayConfig {
     pub variable_audio: Option<freemix.replay.VariableSpeedAudio> = .None
     /// Frames each camera may have waiting for the disk.
     pub queue_frames: u64 = 60
-    /// Bytes all cameras together may have waiting. The worker holds one more frame.
+    /// Bytes all cameras together may have waiting. The worker holds one more frame, and each
+    /// camera folder with threads of its own another one.
     pub queue_bytes: u64 = 536_870_912
     pub queue_actions: u64 = 64
     /// How long a shutdown may spend on frames that are still queued.
@@ -57,11 +58,15 @@ pub struct ReplayInput {
     /// Interleaved 48 kHz sample frames, in the store's configured width.
     pub audio: Vec<f32>
     pub channels: u64 = 2
+    /// The sender's clock left the show's and stayed away. The desk refuses the picture and tells of the first.
+    pub clock_jumped: bool = false
 }
 
 @derive(Copy, Eq, Show)
 pub enum ReplayOffer {
     Queued
+    /// Left out on purpose, because the sender's clock is one picture ahead of the show's.
+    Slipped
     /// The disk is behind, so this frame was dropped and counted.
     QueueFull
     NotRunning
@@ -138,12 +143,14 @@ pub enum ReplayAction {
     SetReel { id: freemix.replay.ReelId, name: str, timeline: freemix.replay.ReelTimeline }
     /// `SetReel` only while the reel is still what `base` says. The worker compares and changes it in
     /// one step, and keeps what a client cannot see of the reel.
-    EditReel { id: freemix.replay.ReelId, base: freemix.protocol.ReelEditBase, name: str, timeline: freemix.replay.ReelTimeline }
+    /// `said` tells for each clip whether the client said anything about its sound.
+    EditReel { id: freemix.replay.ReelId, base: freemix.protocol.ReelEditBase, name: str, timeline: freemix.replay.ReelTimeline, said: Vec<bool> }
     /// One clip of a reel, whatever happened to the others since.
     EditClip { edit: freemix.protocol.ReelClipEdit }
     /// `SetReel` with music. `SetReel` itself leaves a reel without.
     SetReelMusic { id: freemix.replay.ReelId, name: str, timeline: freemix.replay.ReelTimeline, music: freemix.protocol.ReelMusic }
     ReelMusic { edit: freemix.protocol.ReelMusicEdit }
+    ReelSound { edit: freemix.protocol.ReelSoundEdit }
     BuildReel { build: freemix.protocol.ReelBuild }
     Library { change: freemix.protocol.ReplayLibraryChange }
     /// Takes back the last change of events, bins or reels, or makes it again.
@@ -151,7 +158,7 @@ pub enum ReplayAction {
     /// An event in the files of a recording session. See `RecordingMedia`.
     CaptureRecorded { event: RecordedEvent }
     /// `Export` with a job ID that no listed export has, within `REPLAY_CLIENT_EXPORTS`.
-    ExportAs { job: freemix.replay.ExportJobId, reel: freemix.replay.ReelId, path: str }
+    ExportAs { job: freemix.replay.ExportJobId, reel: freemix.replay.ReelId, path: str, fingerprint: Option<u64> = .None }
     /// Drops a finished export from the list. Its file stays.
     ForgetExport { job: freemix.replay.ExportJobId }
 }
@@ -193,6 +200,20 @@ pub struct ReplayPlayer {
     pub ended: bool = false
 }
 
+/// Why a camera's own folder takes no pictures now, or not all.
+@derive(Copy, Eq, Show)
+pub enum CameraStop {
+    /// Gone, or another disk is there.
+    Gone
+    /// A call to it has not come back.
+    Hangs
+    /// Its file system is below the reserve, or has no room.
+    Full
+    Fails
+    /// It takes pictures, but not as fast as they come.
+    Slow
+}
+
 @derive(Copy, Eq, Show)
 pub struct ReplaySourceInfo {
     pub camera: freemix.replay.CameraId
@@ -201,6 +222,8 @@ pub struct ReplaySourceInfo {
     pub first_ns: Option<i64> = .None
     /// Time of the newest frame.
     pub last_ns: Option<i64> = .None
+    /// Nothing while all its pictures are stored, and when the reason is not its own folder.
+    pub stopped: Option<CameraStop> = .None
 }
 
 @derive(Copy, Eq, Show)

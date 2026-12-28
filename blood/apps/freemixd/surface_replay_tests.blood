@@ -67,7 +67,7 @@ test "replay surface: a fresh MIDI take survives a stalled disk without cutting 
                     ControlSurface.poll_once(1_485)
                     let waiting = SurfaceShow.read_surface([])
                     assert waiting.revision == 1 && waiting.program == before.program && waiting.preview == before.preview
-                    assert ControlSurface.report().input.dropped == 1 && ControlSurface.report().input.refused == 0
+                    assert ControlSurface.report().input.dropped_presses == 1 && ControlSurface.report().input.refused == 0
                     assert freemix.ingress.Authority.waiting().is_some()
                     let select = bun_command("next", "next", .SelectPreview { input: freemix.protocol.WireInputId { value: p.inputs[3].id.value } })
                     assert (try freemix.ingress.Authority.submit(pdt_admin(), select)) is .Err(.Pending)

@@ -117,7 +117,7 @@ priv fn settings_steps(show: freemix.engine.ShowState, commands: Vec<freemix.pro
 /// Saves the rehearsed `steps`, one journal entry each. The caller holds the
 /// writer lock from before it loaded `session`. If the disk fails half way,
 /// the edits before it stay.
-priv fn settings_commit(path: str, session: CliSession, steps: Vec<freemix.engine.EngineCommand>) -> CliSession needs { std.sys.Fs } fails { CliFailure } {
+priv fn settings_commit(path: str, session: CliSession, steps: Vec<freemix.engine.EngineCommand>) -> CliSession needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     let now = session.clone()
     for i in 0..steps.len() {
         now = apply_engine_command(path, now, steps[i].clone(), 0, "shortcut") catch {

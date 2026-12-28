@@ -5,8 +5,29 @@ namespace freemix.compositor
 // straight RGBA8. Colour effects never touch alpha.
 // ---------------------------------------------------------------------------
 
-/// Smallest channel difference from the same-field average that marks motion.
-pub const DEINTERLACE_MOTION_THRESHOLD: u8 = 32
+// The adaptive deinterlacer sees one picture, so it cannot compare moments. It
+// looks at groups of `COMB_GROUP` pixels over five lines instead. In a still
+// picture a line is nearer to the next line than to the one after it. Where
+// the fields show different moments it is nearer to the lines of its own field.
+
+/// Pixels of a line that share one decision.
+pub const COMB_GROUP: u64 = 8
+/// The weights of the four differences between neighbouring lines, of the two
+/// inside the field that has three of the five lines, and of the one inside
+/// the other field. Combed: the first sum is above the others by more than
+/// `COMB_FLOOR` a pixel. The second weight is above the first, so that a
+/// single level line on the line in question counts as still under noise too.
+/// Noise and a single level line beside it can still pass for a comb; there
+/// `COMB_MARGIN` keeps the pixels.
+pub const COMB_ACROSS: i64 = 8
+pub const COMB_WITHIN: i64 = 9
+pub const COMB_MIDDLE: i64 = 8
+pub const COMB_FLOOR: i64 = 48
+/// How far a pixel of a combed group must stick out from the lines above and
+/// below to be a comb: so many codes, and one more for each `COMB_GAP` codes
+/// between those two. The mean is far from both where they are far apart.
+pub const COMB_MARGIN: i64 = 4
+pub const COMB_GAP: i64 = 16
 pub const MAX_BLUR_RADIUS: u64 = 16
 
 @derive(Copy, Eq, Show)
@@ -17,8 +38,10 @@ pub enum VideoEffect {
     /// Unsharp mask in per-mille over the four direct neighbours.
     Sharpen { amount: i64 }
     Flip { horizontal: bool, vertical: bool }
-    /// 0 blends line pairs, 1 keeps the top field, 2 the bottom field,
-    /// 3 is motion-adaptive.
+    /// 0 blends line pairs, 1 shows the top field on both lines of a pair, 2
+    /// the bottom field. 3 is adaptive: it keeps the top field, and the lines
+    /// of the bottom field where both fit together. Where they are combed, the
+    /// pixels that stick out from the lines above and below become their mean.
     Deinterlace { mode: u64 }
     /// Two-pass box blur with edge-clamped neighbours, alpha included.
     Blur { radius: u64 }
@@ -136,18 +159,64 @@ fn effect_pixel(data: [u8], width: u64, height: u64, x: u64, y: u64, effect: Vid
             let odd = if even + 1 < last { even + 1 } else { last }
             if mode == 1 { return pixel_at(data, (even * width + x) * 4) }
             if mode == 2 { return pixel_at(data, (odd * width + x) * 4) }
-            let other = pixel_at(data, ((if y == even { odd } else { even }) * width + x) * 4)
-            if mode == 3 {
-                let up = pixel_at(data, ((if y >= 2 { y - 2 } else { 0u64 }) * width + x) * 4)
-                let down = pixel_at(data, ((if y + 2 < last { y + 2 } else { last }) * width + x) * 4)
-                let field = mean_pixel(up, down)
-                let t = DEINTERLACE_MOTION_THRESHOLD
-                if effect_diff(p.r, field.r) >= t || effect_diff(p.g, field.g) >= t ||
-                    effect_diff(p.b, field.b) >= t || effect_diff(p.a, field.a) >= t { return field }
-            }
-            mean_pixel(p, other)
+            // The adaptive mode goes by groups of pixels, see `adaptive_line`.
+            if mode == 3 { return p }
+            mean_pixel(p, pixel_at(data, ((if y == even { odd } else { even }) * width + x) * 4))
         }
         .Blur { .. } => p
+    }
+}
+
+/// Where the adaptive deinterlacer looks to decide on the pixels from `x` on:
+/// first column, pixels, first of five lines. The last group of a line looks
+/// at its last `COMB_GROUP` pixels, and lines at the edge of the picture at
+/// the five that are there. `None` below five lines, where nothing can be told.
+fn comb_window(width: u64, height: u64, x: u64, y: u64) -> Option<(u64, u64, u64)> {
+    if height < 5 { return .None }
+    let count = std.num.min(COMB_GROUP, width)
+    .Some((std.num.min(x, width - count), count, std.num.min(y.saturating_sub(2), height - 5)))
+}
+
+/// Whether the fields show different moments around the group at `x`.
+fn is_combed(data: [u8], width: u64, height: u64, x: u64, y: u64) -> bool {
+    let .Some((left, count, top)) = comb_window(width, height, x, y) else { return true }
+    let line = width * 4
+    let (across, within): (i64, i64) = (0, 0)
+    for i in top * line + left * 4..top * line + (left + count) * 4 {
+        let (a, b, c, d, e) = (data[i], data[i + line], data[i + 2 * line], data[i + 3 * line], data[i + 4 * line])
+        across += effect_diff(a, b).to_i64() + effect_diff(b, c).to_i64() + effect_diff(c, d).to_i64() + effect_diff(d, e).to_i64()
+        within += COMB_WITHIN * (effect_diff(a, c).to_i64() + effect_diff(c, e).to_i64()) + COMB_MIDDLE * effect_diff(b, d).to_i64()
+    }
+    COMB_ACROSS * across > within + COMB_FLOOR * count.to_i64()
+}
+
+/// A pixel of a combed group. What lies between the lines above and below, or
+/// hardly outside, is no comb and keeps the detail.
+fn comb_pixel(p: Rgba8, up: Rgba8, down: Rgba8) -> Rgba8 {
+    let out = sticks_out(p.r, up.r, down.r) || sticks_out(p.g, up.g, down.g) || sticks_out(p.b, up.b, down.b) || sticks_out(p.a, up.a, down.a)
+    if out { mean_pixel(up, down) } else { p }
+}
+
+fn sticks_out(v: u8, a: u8, b: u8) -> bool {
+    let (low, high) = (std.num.min(a, b).to_i64(), std.num.max(a, b).to_i64())
+    let room = COMB_MARGIN + (high - low) / COMB_GAP
+    v.to_i64() > high + room || v.to_i64() < low - room
+}
+
+/// Line `y` of the adaptive deinterlacer.
+fn adaptive_line(data: [u8], width: u64, height: u64, y: u64, mut out: [u8]) {
+    let line = width * 4
+    let up = y.saturating_sub(1) * line
+    let down = if y + 1 < height { (y + 1) * line } else { up }
+    let x: u64 = 0
+    while x < width {
+        let end = std.num.min(x + COMB_GROUP, width)
+        let combed = y % 2 == 1 && is_combed(data, width, height, x, y)
+        for i in x..end {
+            let p = pixel_at(data, y * line + i * 4)
+            set_pixel_at(mut out, i * 4, if combed { comb_pixel(p, pixel_at(data, up + i * 4), pixel_at(data, down + i * 4)) } else { p })
+        }
+        x = end
     }
 }
 
@@ -182,6 +251,10 @@ pub fn apply_video_effect(data: [u8], width: u64, height: u64, effect: VideoEffe
         return blur_axis(across, width, height, 4, width * 4, radius)
     }
     let out: Vec<u8> = Vec.filled(data.len(), 0u8)
+    if effect is .Deinterlace { mode: 3 } {
+        for y in 0..height { adaptive_line(data, width, height, y, mut out[y * width * 4..(y + 1) * width * 4]) }
+        return out
+    }
     for y in 0..height {
         for x in 0..width {
             set_pixel_at(mut out, (y * width + x) * 4, effect_pixel(data, width, height, x, y, effect))

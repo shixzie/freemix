@@ -156,6 +156,8 @@ fn authorize_submit(
     if payload is .TriggerEdit { .. } && !freemix.protocol.trigger_edit_allows(caller.role, caller.web) {
         return .Err(trigger_forbidden())
     }
+    // It changes both buses, and nothing may be left half done.
+    if payload is .TakeInput { .. } { authorize_action(caller, .SelectPreview)? }
     authorize_action(caller, payload_required_action(payload))
 }
 
@@ -286,6 +288,7 @@ pub fn tick_control_in_place(
     commit_script_clock(mut core, mut tick)
     check_trigger_grants(mut core)
     commit_input_triggers(mut core, mut tick)
+    if core.beat_record.owed.is_some() || core.beat_record.sent.is_some() { record_beat(mut core, mut tick) }
     step_script_trials(mut core)
     move tick
 }
@@ -346,6 +349,12 @@ priv fn wire_refusal(core: ControlCore, cmd: freemix.protocol.CommandMessage) ->
     }
 }
 
+/// The answer to an order for a T-bar or a Preview that is another one by now.
+priv fn overtaken_refusal(core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> Option<freemix.protocol.CommandResult> {
+    if bar_refusal(core, caller, cmd) is .Some(refused) { return .Some(refused) }
+    aim_refusal(core, caller, cmd)
+}
+
 /// The single-writer submit transition. Callers hold the authority mutex.
 /// Persistence (`append_project` / checkpoint) always happens BEFORE
 /// `engine.commit`; on replay or rejection nothing is appended or committed.
@@ -377,6 +386,7 @@ pub fn control_submit_at(
 
     // (c) Idempotent replay BEFORE deadline/revision checks.
     if project_answered(core, caller, cmd) is .Some(answer) { return answer }
+    if overtaken_refusal(core, caller, cmd) is .Some(refused) { return refused }
 
     // (d) Explicit deadline refusal before doing any work.
     if cmd.deadline_exceeded(now_ms) {
@@ -443,7 +453,11 @@ pub fn control_submit_at(
     }
     // Live transport starts on the next picture, so even a one-frame entry
     // is visible. The daemon clock submits its boundaries during that tick.
-    let frame = if cmd.payload is .Playlist { .. } { core.now_frame.saturating_add(1) } else { core.now_frame }
+    // So does a GO, or its first wait would be a picture short. An input
+    // trigger's GO is still in time for the picture of this tick.
+    let begins = cmd.payload is .Playlist { .. } || (core.trigger_timers.sending == 0 &&
+        cue_begins(freemix.engine.authority_show_view(core.engine), cmd.payload))
+    let frame = if begins { core.now_frame.saturating_add(1) } else { core.now_frame }
     if input_refusal(core, cmd.idempotency_key) is .Some(refusal) { return refused_result(cmd.id, refusal, core.revision()) }
     let plan = match peer_plan(core, caller, cmd, frame, now_ms, beat) {
         .Ok(value) => value
@@ -455,9 +469,9 @@ pub fn control_submit_at(
     }
     let intent = Submission {
         id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
-        expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd),
+        expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd), web: caller.web,
     }
-    submit_sender_plan(mut core, caller, intent, plan, now_ms)?
+    submit_sender_plan(mut core, caller, intent, trigger_item_plan(core, plan), now_ms)?
 }
 
 /// The sender's grants follow the actual commit, including an append that
@@ -478,7 +492,7 @@ priv fn resume_script(mut core: ControlCore, caller: freemix.ingress.CallerConte
     let held = std.mem.replace(mut core.script_held, freemix.engine.ScriptHeld {})
     let intent = Submission {
         id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
-        expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd),
+        expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()), actor: submission_actor(caller, cmd), web: caller.web,
     }
     let out = run_script_resume(mut core, held, caller, cmd.id, script_recovery_request(operation),
         { mut c, remaining, plan =>
@@ -498,10 +512,7 @@ priv fn plan_sender(caller: freemix.ingress.CallerContext) -> PlanSender needs {
 }
 
 priv fn grant_to_sender(mut core: ControlCore, sender: PlanSender) needs { freemix.persistence.ProjectPersistence } {
-    core.script_grants.capture(freemix.engine.authority_show_view(core.engine), sender.web, sender.capabilities)
-    let frame = core.now_frame
-    core.script_log.follow(core.script_grants, frame, sender.asker)
-    core.script_modules.prune(core.script_grants)
+    follow_script_runs(mut core, sender.web, sender.capabilities, sender.asker)
     load_script_modules(mut core)
 }
 
@@ -594,6 +605,7 @@ priv enum Origin {
     ScriptClock(str)
     DataFeed { input: u64, batch: u64 }
     MicLaunch
+    BeatLaunch(freemix.types.BeatNotice)
 }
 
 /// The key of what the station does by itself, which names what did it. No
@@ -607,6 +619,7 @@ priv struct Submission {
     deadline_ms: Option<u64> = .None
     origin: Origin
     actor: Option<freemix.protocol.Actor> = .None
+    web: bool = false
 }
 
 /// None unless the key has this caller's own scope. A key of another form
@@ -626,6 +639,8 @@ priv struct PlanDraft {
     /// What the journal says of it, for people.
     audit: str
     group: Vec<str>
+    /// The batch tells of the beat launch that no revision had told of.
+    tells_beat: bool
 }
 
 /// Fails with `.Pending` while the journal's writer is at this append or at an earlier one.
@@ -750,12 +765,24 @@ priv fn plain_batch(core: ControlCore, draft_show: freemix.engine.ShowState, eve
     .Ok(move batch)
 }
 
+priv fn stage_batch(core: ControlCore, catalogue: bool, project: freemix.model.Project, draft_show: freemix.engine.ShowState,
+    events: Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>>, revision: u64, actor: Option<freemix.protocol.Actor>)
+    -> Result<freemix.protocol.DurableEventBatch, ControlRefusal> {
+    if catalogue { catalogue_admission(core.project_template, project, draft_show, core.server, revision, events, actor) }
+    else { plain_batch(core, draft_show, events, revision, actor) }
+}
+
 /// What keeps a show that the engine would take from being saved or run here.
 priv fn draft_refusal(core: ControlCore, draft_show: freemix.engine.ShowState) -> Option<ControlRefusal> {
     if replay_restriction(core, draft_show) is .Some(refusal) { return .Some(refusal) }
     if native_input_restriction(core, draft_show) is .Some(refusal) { return .Some(refusal) }
     if delay_restriction(core, draft_show) is .Some(refusal) { return .Some(refusal) }
     cue_save_refusal(draft_show)
+}
+
+/// The show's own record of a launch has nothing else to tell, so that a refusal of it is the answer.
+priv fn beat_batch_stands(whole: Result<freemix.protocol.DurableEventBatch, ControlRefusal>, origin: Origin) -> bool {
+    whole.is_ok() || origin is .BeatLaunch(_)
 }
 
 /// The command on a copy of the show, with everything that must be able to be saved and sent
@@ -781,9 +808,17 @@ priv fn draft_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommandP
                     let draft_project = authority_project(core, draft_show)
                     // The journal and the event stream must be able to carry
                     // the same complete revision before either is published.
-                    let staging = if catalogue {
-                        catalogue_admission(core.project_template, draft_project, draft_show, core.server, new_revision, prepared.events(), cmd.actor)
-                    } else { plain_batch(core, draft_show, prepared.events(), new_revision, cmd.actor) }
+                    let staging = stage_batch(core, catalogue, draft_project, draft_show, prepared.events(), new_revision, cmd.actor)
+                    let tells_beat = false
+                    // Whichever revision is next tells what the last beat launch did. Only if there
+                    // is no room for that does the command go alone, and the launch has the next one.
+                    if staging.is_ok() && core.beat_record.owed is .Some(fired) {
+                        let whole = stage_batch(core, catalogue, draft_project, draft_show, after_fired_beat(core, prepared.events(), fired, new_revision), new_revision, cmd.actor)
+                        if beat_batch_stands(whole, cmd.origin) {
+                            staging = move whole
+                            tells_beat = true
+                        }
+                    }
                     let staged = match staging {
                         .Ok(batch) => move batch,
                         .Err(refusal) => return .Err(refused_result(cmd.id, refusal, core.revision())),
@@ -795,7 +830,7 @@ priv fn draft_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommandP
                     let target_frame = scheduled_frame_of_outcomes(acceptance.result) ?? 0
                     let audit = plan_audit(cmd.origin, draft_show, target_frame)
                     .Ok(PlanDraft { prepared: move prepared, project: move draft_project, batch: move staged,
-                        revision: new_revision, target_frame, audit, group: group_receipt_words(acceptance.result) })
+                        revision: new_revision, target_frame, audit, group: group_receipt_words(acceptance.result), tells_beat })
                 }
                 // The engine changed nothing, so nothing is kept under the
                 // retry key: the corrected command may use it again. A kept
@@ -851,6 +886,7 @@ priv fn plan_audit(origin: Origin, draft_show: freemix.engine.ShowState, target_
         .ScriptClock(summary) => summary.clone(),
         .DataFeed { input, batch } => "{\"data_feed\":${input},\"batch\":${batch}}",
         .MicLaunch => "{\"operation\":\"mic_automix_launch\"}",
+        .BeatLaunch(done) => "{\"beat_launch\":${std.json.encode(done.target)},\"frame\":${done.frame}}",
     }
 }
 
@@ -863,6 +899,7 @@ priv fn publish_plan(mut core: ControlCore, cmd: Submission, plan: ControlComman
     let new_revision = acceptance.revision.value
     let scheduled_frame = scheduled_frame_of_outcomes(acceptance.result)
     let cause = trigger_cause(core, cmd, plan)
+    let bars = held_bars(core)
     // Commit staged draft in memory.
     let committed = try {
         freemix.engine.commit(mut core.engine, move draft.prepared)?
@@ -878,8 +915,12 @@ priv fn publish_plan(mut core: ControlCore, cmd: Submission, plan: ControlComman
             )
         }
     }
-    if core.armed_beat.is_some() || plan.launch.is_some() { publish_beat(mut core, plan) }
+    // The show's own record of an earlier launch changes nothing on the show.
+    let recorded = cmd.origin is .BeatLaunch(_)
+    if !recorded && (core.armed_beat.is_some() || plan.launch.is_some()) { publish_beat(mut core, plan) }
+    if draft.tells_beat { beat_told(mut core) }
     observe_program(mut core)
+    note_bars(mut core, bars, cmd, new_revision)
     if !core.input_watch.is_off() {
         let payloads = committed.events.map { e => e.payload.clone() }
         observe_trigger_commit(mut core, cause, payloads)

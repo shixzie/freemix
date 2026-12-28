@@ -121,10 +121,13 @@ test "audio sample: Monitor follows the granted headphones and their simulated d
         let _ = speaker_playing(mut o, 0)
         install_headphones(mut live, project, HeadphoneGrant { device: .Some(HEADSET) }, move o)?
         live.listeners[0].cue(show, show.inputs[0].id)?
-        for _ in 0..3 { meter_tick(mut live, mut show, project, 0.5, 0.0) }
+        for _ in 0..10 { meter_tick(mut live, mut show, project, 0.5, 0.0) }
         let .Some(m) = audio_sample(meter_server(), show, live) else { assert false; return }
         let .Some(heard) = m.monitor else { assert false; return }
-        assert heard.output == .Playing && heard.solo && heard.channels == meter_sides(live.listeners[0].block())
+        assert heard.output == .Playing && heard.solo
+        // A steady level under the ceiling is the bus's.
+        let bus = meter_sides(live.listeners[0].block())
+        for side in 0..2u64 { assert meter_close(heard.channels[side].peak_millionths, bus[side].peak_millionths.to_f64()) && meter_close(heard.channels[side].rms_millionths, bus[side].rms_millionths.to_f64()) }
         assert heard.channels[0].peak_millionths > 0 && heard.channels[1].peak_millionths == 0
         assert !std.json.encode(m).contains("Headset")
         project.audio_monitor_output.device = .Some("coreaudio:Other")

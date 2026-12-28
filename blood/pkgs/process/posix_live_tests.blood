@@ -197,7 +197,7 @@ test "posix live: with a wide pipe a child sends a picture ahead that nobody rea
 }
 
 test "posix live: the kept stderr never grows past twice its limit" {
-    let c = Child { id: 1, pid: 0, has_stdin: false, has_stdout: false, extra_kind: .Off, limit: 1000 }
+    let c = Child { id: 1, pid: 0, has_stdin: false, has_stdout: false, has_note: false, extra_kind: .Off, limit: 1000 }
     let piece: [u8; 700] = [7u8; 700]
     for _ in 0..1000 {
         keep_tail(mut c, piece)

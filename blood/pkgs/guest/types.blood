@@ -143,9 +143,11 @@ pub fn LatencyEchoHealth.echo_severity(h: LatencyEchoHealth) -> HealthSeverity {
     match h.echo_return_loss_db {
         .None => return .Unknown
         .Some(value) => {
-            if value >= 35.0 { return .Healthy }
-            if value >= 20.0 { return .Degraded }
-            return .Unhealthy
+            match freemix.types.echo_grade(value) {
+                .Little => return .Healthy
+                .Audible => return .Degraded
+                .Strong => return .Unhealthy
+            }
         }
     }
 }
@@ -169,12 +171,13 @@ pub struct LobbyPreflight {
     pub signal: LatencyEchoHealth
 }
 
+/// Echo is only a warning here, see [[freemix.types.echo_grade]].
 pub fn LobbyPreflight.is_ready(p: LobbyPreflight) -> bool {
     let camera_ok = p.camera == .Ready || p.camera == .Disabled
     return camera_ok
         && p.microphone == .Ready
         && p.speaker == .Ready
-        && p.signal.severity() != .Unhealthy
+        && p.signal.latency_severity() != .Unhealthy
 }
 
 @derive(Copy, Eq, Show)

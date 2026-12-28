@@ -1,0 +1,56 @@
+namespace freemix.protocol
+
+// What becomes of an input's HDR pictures (PQ or HLG) in a show that works in 8 bits. A linear show converts them by
+// itself and says nothing here; nor is anything said of an input that is not HDR.
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum InputHdr {
+    /// Converted for the show.
+    Mapped,
+    /// The other three are shown without conversion, so they look flat and pale. This FFmpeg lacks a filter.
+    FilterMissing,
+    /// The table for it could not be made or written.
+    TableFailed,
+    /// The colours are coded in a way that is not converted, such as ICtCp.
+    CodingUnsupported,
+}
+
+/// The word of `hdr` in an input's row.
+pub fn InputHdr.token(hdr: InputHdr) -> str { if hdr is .Mapped { "hdr_mapped" } else { "hdr_unmapped" } }
+
+/// The word of `hdr_reason`, beside `hdr_unmapped` alone.
+pub fn InputHdr.reason(hdr: InputHdr) -> Option<str> {
+    match hdr {
+        .Mapped => .None,
+        .FilterMissing => .Some("filter_missing"),
+        .TableFailed => .Some("table_failed"),
+        .CodingUnsupported => .Some("coding_unsupported"),
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct InputHdrStatus {
+    pub input: WireInputId
+    pub hdr: InputHdr
+}
+
+pub fn InputLifecycleStatus.set_hdr(mut state: InputLifecycleStatus, hdr: Option<InputHdr>) {
+    state.hdr = if hdr is .Some(h) { .Some(h.token()) } else { .None }
+    state.hdr_reason = if hdr is .Some(h) { h.reason() } else { .None }
+}
+
+/// The two words as one value again. None for an input without them, and for a pair that is not one of the list.
+pub fn InputLifecycleStatus.hdr_view(state: InputLifecycleStatus) -> Option<InputHdr> {
+    for hdr in [InputHdr.Mapped, .FilterMissing, .TableFailed, .CodingUnsupported] {
+        if state.hdr == .Some(hdr.token()) && state.hdr_reason == hdr.reason() { return .Some(hdr) }
+    }
+    .None
+}
+
+priv fn validate_hdr(rows: [InputHdrStatus]) fails { WireError } {
+    if rows.len() > MAX_LIST_ITEMS { fail catalogue_error("hdr") }
+    for i in 0..rows.len() {
+        if rows[i].input.value == 0 { fail catalogue_error("hdr") }
+        for j in 0..i { if rows[j].input == rows[i].input { fail catalogue_error("hdr") } }
+    }
+}

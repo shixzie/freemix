@@ -1,0 +1,34 @@
+namespace freemix_cli_main
+
+/// What the effects helper says of the libraries that it opens by name: `NAME ok` or `NAME missing`, a line each.
+priv fn doctor_effect_libraries(said: DoctorSaid) -> Vec<DoctorRow> {
+    let id = "effects.libraries"
+    let rows: Vec<DoctorRow> = []
+    let fine = ""
+    for line in said.out.split("\n") {
+        let words = line.split(" ")
+        if words.len() != 2 { continue }
+        let name = words[0].clone()
+        if words[1] == "ok" { fine.push(if fine.is_empty() { name } else { ", ${name}" }) }
+        else if words[1] == "missing" && name.contains("GLEW") {
+            rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "missing", text: "the system library ${name} cannot be loaded; FFGL plug-ins cannot be visual effects, ISF shaders can",
+                fix: "Install the system's package libglew2.2, on Fedora libGLEW. Debian forky and Ubuntu 26.10 have only libglew2.3, with which FFGL plug-ins do not work yet." })
+        } else if words[1] == "missing" {
+            rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "missing", text: "the system library ${name} cannot be loaded; there are no visual effects",
+                fix: "Install the system's package libegl1, on Fedora mesa-libEGL." })
+        }
+    }
+    if !rows.is_empty() { return rows }
+    if said.code != .Some(0) || fine.is_empty() {
+        return [DoctorRow { id, state: .Warning, word: "silent", text: "the helper for visual effects does not say which system libraries it finds", fix: "Build freemix-fx-host again from the sources of this release." }]
+    }
+    [doctor_fine(id, "the system has the libraries for visual effects: ${fine}")]
+}
+
+/// Only where the helper lies beside this program: a release has none so far.
+priv fn doctor_effects(own: str, mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process } {
+    let helper = freemix.install.beside(own, "freemix-fx-host")
+    if !std.os.linux() || !(std.sys.Fs.exists(helper) ?? false) { return }
+    // freemixd starts it without the variables of its own environment, LD_LIBRARY_PATH among them.
+    for row in doctor_effect_libraries(doctor_try(helper, ["--libraries"], .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"].to_vec()))) { out.push(row.clone()) }
+}

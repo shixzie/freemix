@@ -1,0 +1,126 @@
+namespace freemix.replay_io
+
+/// The recorded sound of an input, which never repeats. `n` counts samples of replay time.
+priv fn edge_pcm(input: u64, n: i64) -> f32 { pcm(3, n + input.to_i64() * 7_919) }
+
+/// Input 1 at 30 fps from time 0, and input 2 at 25 fps, which starts 133 ms later. All of it is decoded.
+priv fn edge_store() -> ReplayStore needs { std.sys.Fs } fails { ReplayIoError } {
+    let s = mount_replay(small_config("/r", 4))?.store
+    let e = event(1, 0, 1)
+    e.timeline = freemix.replay.TimelineRange { start_ns: 300_000_000, end_ns: 2_300_000_000 }
+    e.angles = [edge_camera(1), edge_camera(2)]
+    e.preferred_angle = e.angles[0]
+    let files: Vec<freemix.replay.RecordingRef> = []
+    for (input, fps, zero_ns, end) in [(1u64, 30u64, 0i64, 90u64), (2, 25, 133_000_000, 60)] {
+        files.push(freemix.replay.RecordingRef {
+            segment: freemix.replay.SegmentId { value: 0 }, input, session: "20261224-100000-1-1", reel: "CAM${input}", path: "/iso/cam${input}.mp4"
+            volume: 1, file: input, file_high: 0, codec: "avc1", width: 8, height: 8, fps_num: fps, fps_den: 1
+            zero_ns, zero_timecode: 0, start: 0, end, bytes: 100
+        })
+    }
+    s.capture_recorded(files, e)?
+    for r in s.state.recordings.clone() {
+        for frame in 0..r.end {
+            let first = sample_at(r.time_at(r.offset_of(frame)))
+            let audio: Vec<f32> = []
+            for i in 0..recorded_samples(r, frame) {
+                let x = edge_pcm(r.input, first + i.to_i64())
+                audio.push(x)
+                audio.push(0.0 - x)
+            }
+            s.deliver(DecodedFrame { segment: r.segment, frame, rgba: Vec.filled(256, 90u8), audio }, [])
+        }
+    }
+    s
+}
+
+priv fn edge_camera(input: u64) -> freemix.replay.CameraId { freemix.replay.recorded_camera(input) ?? cam(input) }
+
+priv fn edge_quiet(x: f32) -> bool { std.f32.abs(x) < 0.0001 }
+
+/// The left channel of a whole reel, through the functions that an export calls.
+priv fn edge_render(s: ReplayStore, reel: freemix.replay.CompiledReel, policy: freemix.replay.AudioPolicy) -> Vec<f32>
+    needs { std.sys.Fs } fails { ReplayIoError, freemix.replay.ReelError } {
+    let mix = new_pitch_mix()
+    let part: Vec<f32> = []
+    let out: Vec<f32> = []
+    let left: Vec<f32> = []
+    for n in 0..reel.total_frames {
+        let frame = pcm_frame(reel, n)?
+        if policy.variable_speed == .PitchCorrect { render_pitched(s, reel, frame, policy, mut mix, mut part, mut out)? }
+        else { render_audio(s, reel, frame, policy, mut part, mut out)? }
+        for i in 0..out.len() / 2 {
+            assert out[2 * i] == 0.0 - out[2 * i + 1]
+            left.push(out[2 * i])
+        }
+    }
+    left
+}
+
+test "sound edges: 20 ms at each end that stands against something, shared by a short stretch" {
+    let e = SoundEdges { total: 4_800, comes_up: true, goes_down: true }
+    assert e.level(0) < 0.0001 && e.level(4_799) < 0.0001 && e.level(959) > 0.999 && e.level(960) == 1.0 && e.level(3_839) == 1.0 && e.level(3_840) < 1.0
+    assert std.f64.abs(e.level(480) - 0.5) < 0.001 && e.level(100) == e.level(4_699)
+    let up = SoundEdges { goes_down: false, ..e }
+    assert up.level(0) < 0.0001 && up.level(4_799) == 1.0
+    let short = SoundEdges { total: 800, ..e }
+    assert short.level(0) < 0.0001 && short.level(399) > 0.999 && short.level(400) > 0.999 && short.level(799) < 0.0001
+    for total in [0u64, 1, 2, 3] { for n in 0..total { assert SoundEdges { total, ..e }.level(n) <= 1.0 } }
+    // The way down of one and the way up of the other add up, so a switch between like sounds has no dip.
+    let down = SoundEdges { total: 960, comes_up: false, goes_down: true }
+    let rise = SoundEdges { total: 960, comes_up: true, goes_down: false }
+    for n in 0..960u64 { assert std.f64.abs(down.level(n) + rise.level(n) - 1.0) < 0.000001 }
+}
+
+test "sound edges: a recording that goes on across a cut has none, also slowed; anything else has" {
+    let policy = freemix.replay.AudioPolicy { variable_speed: .Resample, ..pcm_policy() }
+    for (den, more, on) in [(1u64, PcmClip { from_ms: 1000, to_ms: 2000 }, true), (2, PcmClip { from_ms: 1000, to_ms: 2000, den: 2 }, true),
+        (1, PcmClip { from_ms: 1100, to_ms: 2000 }, false), (1, PcmClip { from_ms: 1000, to_ms: 2000, den: 2 }, false),
+        (1, PcmClip { from_ms: 1000, to_ms: 2000, camera: 2 }, false), (1, PcmClip { from_ms: 1000, to_ms: 2000, sound: false }, false),
+        (1, PcmClip { from_ms: 1000, to_ms: 2000, reverse: true }, false), (1, PcmClip { from_ms: 1000, to_ms: 2000, dissolve: 5 }, false)] {
+        let reel = pcm_reel([PcmClip { den }, more], 30, 1)?
+        let (a, b) = (clip_edges(reel, 0, policy), clip_edges(reel, 1, policy))
+        assert a.comes_up && b.goes_down && a.goes_down != on && b.comes_up != on
+    }
+    // Slow clips are silent in this mode, so the one beside them stands against silence.
+    policy.variable_speed = .Mute
+    let reel = pcm_reel([PcmClip { den: 2 }, PcmClip {}], 30, 1)?
+    assert clip_edges(reel, 1, policy).comes_up
+}
+
+test "reel sound: a chosen input of another rate that starts later lies on its own samples, and no join clicks" {
+    provide { std.sys.MemFs } {
+        let s = edge_store()?
+        for mode in [freemix.replay.VariableSpeedAudio.Resample, .Mute, .PitchCorrect] {
+            let policy = freemix.replay.AudioPolicy { variable_speed: mode, ..pcm_policy() }
+            let clips = [
+                PcmClip { from_ms: 500, to_ms: 1100 }, PcmClip { from_ms: 300, to_ms: 700, sound: false }, PcmClip { from_ms: 1200, to_ms: 1500 }
+                PcmClip { from_ms: 1500, to_ms: 1900 }, PcmClip { from_ms: 600, to_ms: 1000 }
+            ].to_vec()
+            let reel = pcm_reel(clips, 30, 1)?
+            // All but the last take the sound of input 2.
+            let inputs = [2u64, 0, 2, 2, 1]
+            for i in 0..5 {
+                reel.clips[i].angle = edge_camera(1)
+                if inputs[i] == 2 { reel.clips[i].sound_angle = .Some(edge_camera(2)) }
+            }
+            let out = edge_render(s, reel, policy)?
+            assert out.len() == 100_800
+            let at: u64 = 0
+            for i in 0..5 {
+                let total = clip_output(reel, reel.clips[i])
+                let first = sample_at(reel.clips[i].source.start_ns)
+                // A voice blends the last cut, from input 2 to input 1, and leaves the end before it as it is.
+                let blends = mode == .PitchCorrect
+                for n in 0..total {
+                    let x = out[at + n]
+                    if inputs[i] == 0 { assert x == 0.0 }
+                    else if (n >= SOUND_EDGE || i == 3) && (n < total - SOUND_EDGE || i == 2 || (i == 3 && blends)) { assert x == edge_pcm(inputs[i], first + n.to_i64()) }
+                }
+                if i == 0 || i == 2 || (i == 4 && !blends) { assert edge_quiet(out[at]) }
+                if i == 0 || i == 4 || (i == 3 && !blends) { assert edge_quiet(out[at + total - 1]) }
+                at += total
+            }
+        }
+    }
+}

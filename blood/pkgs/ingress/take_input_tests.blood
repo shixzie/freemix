@@ -1,0 +1,23 @@
+namespace freemix.ingress
+
+test "previews: a take that names its input is good on every Preview, and what it leaves is known" {
+    let take = freemix.protocol.CommandPayload.TakeInput { input: pb_input(4), kind: .None, duration_frames: 0 }
+    let seen = preview_book(pb_input(1), pb_input(2), [pb_mix(2, 5, .Some(6))])
+    assert !takes_preview(take) && seen.aim(take) is .None
+    // Program was 1, so that is on Preview now.
+    let mine = seen.clone()
+    mine.follow(take)
+    assert mine.preview(1) == .Some(.Input(pb_input(1))) && mine.preview(2) == .Some(.Input(pb_input(6)))
+    // The same again changes nothing, and a cut brings the old Program back.
+    mine.follow(take)
+    assert mine.preview(1) == .Some(.Input(pb_input(1)))
+    mine.follow(.Cut)
+    assert mine.preview(1) == .Some(.Input(pb_input(4)))
+    // After an undo nobody knows what it pushed to Preview, but Program is known, and a cut puts that on Preview.
+    let lost = seen.clone()
+    lost.follow(.Undo { expected_edit: 1 })
+    lost.follow(take)
+    assert lost.preview(1) is .None && lost.aim(.Cut) is .None
+    lost.follow(.Cut)
+    assert lost.preview(1) == .Some(.Input(pb_input(4)))
+}

@@ -13,6 +13,8 @@ priv struct VwLine {
     outbound: std.bytes.Bytes
     /// Bytes the client still takes. None is no limit.
     window: Option<u64> = .None
+    /// The client has hung up.
+    gone: bool = false
 }
 
 priv struct VwState {
@@ -32,6 +34,8 @@ priv shareable service VwWire {
     fn taken(raw: i32) -> Vec<u8>
     fn window(raw: i32, bytes: Option<u64>)
     fn closed(raw: i32) -> bool
+    fn leave(raw: i32)
+    fn left(raw: i32) -> bool
 }
 
 priv fn vw_index(raw: i32) -> u64 { (raw - VW_FIRST).to_u64() }
@@ -117,6 +121,8 @@ priv layer VwMemory: VwWire {
     fn taken(raw: i32) -> Vec<u8> { state.with { mut s => vw_taken(mut s, raw) } }
     fn window(raw: i32, bytes: Option<u64>) { state.with { mut s => vw_window(mut s, raw, bytes) } }
     fn closed(raw: i32) -> bool { state.with { mut s => vw_closed(s, raw) } }
+    fn leave(raw: i32) { state.with { mut s => s.lines[vw_index(raw)].gone = true } }
+    fn left(raw: i32) -> bool { state.with { s => s.lines[vw_index(raw)].gone } }
 }
 
 priv layer VwNet: std.sys.Net needs { VwWire } {
@@ -143,7 +149,10 @@ priv layer VwNet: std.sys.Net needs { VwWire } {
     fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
     fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
         let got = VwWire.read(fd.borrow().raw_fd(), max)
-        if got.len() == 0 { fail blocked() }
+        if got.len() == 0 {
+            if VwWire.left(fd.borrow().raw_fd()) { return 0 }
+            fail blocked()
+        }
         into.push_bytes(got)
         got.len()
     }

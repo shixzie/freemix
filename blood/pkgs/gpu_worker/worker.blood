@@ -16,9 +16,10 @@ priv fn render(mut gpu: freemix.vulkan.VulkanGpu, stages: freemix.gpu_picture.By
     let dims = (plan.width, plan.height)
     let bottom = freemix.gpu_picture.byte_picture(mut gpu, a, dims.0, dims.1)?
     defer bottom.end(mut gpu)
-    let top = freemix.gpu_picture.byte_picture(mut gpu, b, dims.0, dims.1)?
+    let small = (plan.layers[1].scale_width, plan.layers[1].scale_height)
+    let top = freemix.gpu_picture.byte_picture(mut gpu, b, small.0, small.1)?
     defer top.end(mut gpu)
-    stages.compose(mut gpu, plan.background, [(bottom, plan.layers[0], dims), (top, plan.layers[1], dims)], 2_000_000_000)?
+    stages.compose(mut gpu, plan.background, [(bottom, plan.layers[0], dims), (top, plan.layers[1], small)], 2_000_000_000)?
     stages.rgba(gpu)?
 }
 
@@ -66,7 +67,7 @@ priv fn pipe_session(mut gpu: freemix.vulkan.VulkanGpu, c: freemix.gpu_job.Canva
     defer stages.close(mut gpu)
     let head = Vec.zeroed_u8(freemix.gpu_job.PIPE_COMMAND_BYTES)
     let a = Vec.zeroed_u8(n)
-    let b = Vec.zeroed_u8(n)
+    let b = Vec.zeroed_u8(c.inset().bytes())
     let last = 0u64
     std.sys.Stdio.write_out(if mode is .Hardware { b"H" } else { b"T" })?
     while pipe_read(mut head)? {

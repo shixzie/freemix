@@ -1,0 +1,37 @@
+namespace freemix.confine
+
+test "hostile: a converter and what it starts get sockets of this machine only, and keep their processes" {
+    for arm in [false, true] {
+        let arch = if arm { ARM } else { X86 }
+        let filter = confine_filter(Confinement { profile: .Converter }, arm, 77)
+        // Unix; then IPv4, IPv6, netlink, packets, VSOCK, SMC, which is TCP by another name, and none at all.
+        for (domain, open) in [(1u32, true), (2, false), (10, false), (16, false), (17, false), (40, false), (43, false), (0, false)] {
+            assert verdict(filter, arch, if arm { 198 } else { 41 }, [domain, 1, 0, 0, 0, 0]) == (if open { CALL_ALLOW } else { NO_ACCESS })
+        }
+        // The numbers of a call, its first argument, and the answer.
+        let rows: Vec<((u32, u32), u32, u32)> = [
+            // clone for a process, execve, kill, connect, fchmodat, prctl
+            ((56, 220), 17, CALL_ALLOW), ((59, 221), 0, CALL_ALLOW), ((62, 129), 1, CALL_ALLOW), ((42, 203), 5, CALL_ALLOW), ((268, 53), 0, CALL_ALLOW), ((157, 167), 4, CALL_ALLOW),
+            // io_uring_setup, which opens sockets that no filter sees, and the limits of another process
+            ((425, 425), 0, NO_SUCH_CALL), ((302, 261), 1, NOT_PERMITTED), ((302, 261), 0, CALL_ALLOW), ((500, 500), 0, NO_SUCH_CALL),
+            // ptrace and pidfd_getfd, which take the sockets of another program
+            ((101, 117), 0, CALL_KILL), ((438, 438), 0, CALL_KILL),
+        ]
+        for row in rows { assert verdict(filter, arch, if arm { row.0.1 } else { row.0.0 }, [row.1, 0, 0, 0, 0, 0]) == row.2 }
+        assert verdict(filter, if arm { X86 } else { ARM }, 0, [0, 0, 0, 0, 0, 0]) == CALL_KILL
+    }
+}
+
+test "hostile: a converter is refused rights by name, and does not start where the kernel checks no calls" {
+    provide { std.sys.Fs.Empty, Kernel } {
+        assert (try confine(Confinement { profile: .Converter })).is_err()
+        for want in [Confinement { profile: .Converter, network: true }, Confinement { profile: .Converter, shown: ["/etc"] }, Confinement { profile: .Converter, written: ["/tmp"] }] {
+            let answer = try take_away(want, "/bin/sh")
+            assert answer is .Err(_)
+            if answer is .Err(e) { assert e.message.contains("by name") }
+        }
+        // Said before anything is tried, so nothing is taken from this test.
+        assert !internet_closed(Report { profile: .Converter, calls: false })
+        if std.os.linux() { assert !internet_closed(Report { profile: .Converter, calls: true }) }
+    }
+}

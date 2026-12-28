@@ -1,0 +1,50 @@
+namespace freemix.live_source
+
+/// A clock that goes at a thirtieth of the pace. The limits of a source are there for the air; here only a hang may reach
+/// them, whatever else the machine does.
+priv layer SlowClock: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() / 30 }
+    ..
+}
+
+test "hdr stream: white of an HDR stream comes out as a linear show has it, over HTTP and in a playlist" {
+    provide { Host, std.sys.Net.Live, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { SlowClock } { provide { Sources.Ffmpeg } {
+        if !format_tools()? { return }
+        let dir = std.test.TempDir.with_prefix("fmhdrnet")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        // White of 203 cd/m2 in 8 bits.
+        for (name, curve, luma) in [("pq", "smpte2084", 143u64), ("hlg", "arib-std-b67", 180)] {
+            let look = "nullsrc=s=640x360:r=25,trim=end_frame=200,format=yuv420p,geq=lum=${luma}:cb=128:cr=128,setparams=range=tv:color_primaries=bt2020:color_trc=${curve}:colorspace=bt2020nc"
+            let whole = std.path.join(root, "${name}.ts")
+            let made = run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", look, "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-g", "25", whole.clone()])? &&
+                run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-i", whole, "-c", "copy", "-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod",
+                    "-hls_segment_filename", std.path.join(root, "${name}-%d.ts"), std.path.join(root, "${name}.m3u8")])?
+            if !made {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+                std.sys.Stdio.eprintln("hdr stream: skipped, this FFmpeg cannot write H.264")
+                return
+            }
+        }
+        let port = free_port()?
+        let _ = background("python3", ["-m", "http.server", "${port}", "--bind", "127.0.0.1"], root)?
+        // If the server is not there yet, the source tries again.
+        std.sys.Clock.sleep(std.time.millis(700))
+        for (file, white) in [("pq.ts", 211i64), ("pq.m3u8", 211), ("hlg.ts", 241), ("hlg.m3u8", 241)] {
+            let id = Sources.open(SourceSpec { input: .Url("http://127.0.0.1:${port}/${file}"), video: .Some(SMALL), retries: 20 })?
+            let until = std.sys.Clock.now() + 30_000 * NS_PER_MS
+            let shown: Option<freemix.types.RawVideo> = .None
+            while shown.is_none() && std.sys.Clock.now() < until {
+                Sources.poll(5)
+                if Sources.read(id, 1920)?.image is .Some(f) { shown = .Some(f) }
+            }
+            let view = Sources.status(id)?.hdr
+            Sources.close(id)?
+            let .Some(f) = shown else { assert false; return }
+            let at = (32 * 64 + 32) * 4
+            std.sys.Stdio.eprintln("hdr stream ${file}: white is ${f.data[at]},${f.data[at + 1]},${f.data[at + 2]}, wanted ${white}")
+            assert view == .Some(.Mapped)
+            for k in 0..3 { assert (f.data[at + k].to_i64() - white).abs() <= 3 }
+        }
+    } } } }
+}

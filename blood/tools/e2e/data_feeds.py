@@ -260,6 +260,10 @@ source("pgmiss", 34, SCORE, postgres=pg("feedm", "DBMISS", False, "SELECT home, 
 # A name for this machine itself, and an address that the server's certificate does not name.
 source("rebind", 35, SCORE, postgres=dict(pg("feedr", "DBREB", True, GAME), host="away.example.test"))
 source("unnamed", 36, SCORE, postgres=dict(pg("feedu", "DBUNN", True, GAME), host=os.environ["LAN_ADDR"]))
+source("rules", 37, [("points", "text"), ("start", "text")], file={"root": FILES, "path": "rules.csv"}, format="csv", interval_ms=200)
+titles[-1]["fields"][0].update(fallback="TBC", rule={"format": {"decimals": 2, "thousands": ".", "point": ","}})
+titles[-1]["fields"][1].update(fallback="TBC", rule={"date": {"pattern": "%d.%m.%Y %H:%M", "utc_offset": "+01:00"}})
+titles[-1]["elements"] = [{"element": 4, "column": "live", "off_word": "no"}]
 source("logo", 33, [("name", "text"), ("logo", "image")], file={"root": FILES, "path": "logos.csv"}, format="csv", interval_ms=200, pictures={"hosts": ["cdn.example.test"], "folder": FILES})
 
 if not NAMED:
@@ -285,6 +289,7 @@ sqlite("PRAGMA page_size=512; PRAGMA journal_mode=WAL; CREATE TABLE game(id INTE
 os.replace(workbook(12), os.path.join(FILES, "teams.xlsx"))
 subprocess.run(["soffice", "-env:UserInstallation=file://" + SHARED + "/office", "--headless", "--convert-to", "ods", "--outdir", FILES, os.path.join(FILES, "teams.xlsx")], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 open(os.path.join(FILES, "logos.csv"), "w").write("name,logo\nAna,https://cdn.example.test/ana.png\nBo,bo.png\nCy,https://127.0.0.1/ana.png\n")
+open(os.path.join(FILES, "rules.csv"), "w").write("points,start,live\n1234.565,2026-12-28T23:30:00Z,yes\n")
 open(os.path.join(FILES, "bo.png"), "wb").write(png(90))
 irc, lines, ws = Irc(), Stream(7001), Stream(7002, True)
 
@@ -450,6 +455,12 @@ try:
         for at in range(0, len(whole), 700): f.write(whole[at:at + 700]); f.flush(); time.sleep(0.05)
     shows(27, "2=13$", before); expect(not re.search("fault=parse", "\n".join(l for _, l in events[before:] if " xlsx " in l)), "a half-written workbook was parsed")
     passed("workbooks: openpyxl's .xlsx by sheet place and LibreOffice's .ods by name; one written slowly in place is read when whole")
+
+    # ---- rules
+    def game(live): open(os.path.join(FILES, "rules.csv"), "w").write("points,start,live\n1234.565,2026-12-28T23:30:00Z,%s\n" % live)
+    ruled = '1="1.234,57" 2="29.12.2026 00:30" hidden='
+    shows(37, ruled + "$"); game("No"); shows(37, ruled + "4,$"); before = mark(); game("yes"); shows(37, ruled + "$", before)
+    passed("rules: a number with separators, a date in another time zone, and an element that a row hides and shows")
 
     # ---- chat and streams
     readers = {"fmplain": 29, "fmsealed": 30} if NAMED else {"fmplain": 29}

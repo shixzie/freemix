@@ -335,8 +335,9 @@ priv fn dr_round_trip(dir: str, encoder: freemix.live_sink.SinkEncoder, entry: s
         assert dr_is(.Some(raw[frame * 3]), 3, 32 + frame) && dr_is(.Some(raw[(30 + frame) * 3]), 4, 32 + frame)
     }
     // Both clips start inside a file, 0.7 ms after a whole millisecond. Their sound is whole and lies on its
-    // own samples: the camera's square wave turns every 50 samples from the start of each frame.
-    for (at, loud) in [(100u64, 0.5f64), (48_148u64, 0.1f64)] {
+    // own samples: the camera's square wave turns every 50 samples from the start of each frame. It is measured
+    // in the clip's first frame, behind the 960 samples in which its sound comes up.
+    for (at, loud) in [(1_000u64, 0.5f64), (49_048u64, 0.1f64)] {
         let cut = "pan=mono|c0=c0,atrim=start_sample=${at}:end_sample=${at + 480}"
         let pcm = av_tool("ffmpeg", ["-v", "error", "-i", out.clone(), "-vn", "-af", cut, "-ar", "48000", "-f", "s16le", "-"].to_vec(), 4096)?.stdout
         assert pcm.len() == 960

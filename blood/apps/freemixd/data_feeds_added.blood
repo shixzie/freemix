@@ -7,6 +7,8 @@ namespace freemixd_main
 // what the operator no longer grants is left out.
 
 priv const MAX_FEED_ADDED_BYTES: u64 = 1_048_576
+/// Leaves room for the sources. A file above the limit would not be read at the next start.
+priv const MAX_FEED_MAPPED_BYTES: u64 = 786_432
 priv const FEED_SAVE_AGAIN_MS: u64 = 5_000
 /// How long a read for a test may take before another may begin.
 priv const FEED_TRIAL_MS: u64 = 20_000
@@ -191,13 +193,20 @@ priv fn feed_added_grant(additions: FeedAdditions, spec: freemix.protocol.FeedDe
 
 priv fn feed_added_link(bind: freemix.protocol.FeedDeskBind, template: str) -> Result<FeedLink, freemix.protocol.FeedDeskFault> {
     let fields: Vec<ManifestField> = []
-    for f in bind.fields { fields.push(ManifestField { field: f.field, column: f.column.clone(), kind: f.kind.clone() }) }
+    for f in bind.fields {
+        let fallback: Option<std.json.Value> = .None
+        if f.fallback is .Some(text) {
+            let given: std.json.Value = if f.kind == "number" { std.json.Value.parse(text) catch { _ => return .Err(.BadMapping) } } else { .Str { value: text.clone() } }
+            fallback = .Some(given)
+        }
+        fields.push(ManifestField { field: f.field, column: f.column.clone(), kind: f.kind.clone(), fallback, rule: f.rule.clone() })
+    }
     let key: Option<ManifestKey> = match (bind.key_column, bind.key) {
         (.Some(column), .Some(value)) => .Some(ManifestKey { column: column.clone(), value: value.clone() })
         _ => .None
     }
     let title = ManifestTitle { id: bind.id.clone(), source: bind.source.clone(), input: bind.input.value, template: template.clone(), fields, row: bind.row, key
-        when_missing: if bind.clear_when_missing { "clear" } else { "keep" } }
+        when_missing: if bind.clear_when_missing { "clear" } else { "keep" }, elements: bind.elements.clone() }
     match (try feed_link(title, 0, [])) { .Ok(link) => .Ok(link), .Err(_) => .Err(.BadMapping) }
 }
 
@@ -268,13 +277,16 @@ priv fn add_feed_mapping(mut m: FeedMail, launch: FeedLaunch, bind: freemix.prot
         // The last write of the one just dropped may still be under way.
         else if m.table[i].spec.id == bind.id || m.table[i].input.value == bind.input.value { return .Err(.Busy) }
     }
-    if live >= freemix.data.PROVIDER_MAX_LINKS { return .Err(.Full) }
+    if live >= freemix.data.PROVIDER_MAX_LINKS || std.json.encode(m.added.mappings).len() + std.json.encode(bind).len() > MAX_FEED_MAPPED_BYTES { return .Err(.Full) }
     let .Some(found) = target else { return .Err(.BadMapping) }
     let template = found.binding.template_uri.clone()
     let link = match feed_added_link(bind, template) { .Ok(l) => l, .Err(fault) => return .Err(fault) }
     let (state, revision) = bind_slot(link, .Waiting, .Some(found.clone()))
     if state is .Sealed { .. } { return .Err(.NotReady) }
     let .Some(base) = revision else { return .Err(.BadMapping) }
+    // Whoever makes a mapping names elements that are there. Later one may go.
+    let .Some(design) = found.design.clone() else { return .Err(.NotReady) }
+    for element in link.elements { if !design.elements.contains(element.id) { return .Err(.BadMapping) } }
     let at = free ?? m.table.len()
     if at == m.table.len() {
         // Dropped numbers that are not free yet do not add up without end.

@@ -41,11 +41,14 @@ pub fn start_guest_say(mut core: ControlCore, ticket: GuestSayTicket, now_ms: u6
     }
 }
 
-/// `refused` is the lobby's own word for why it was not sent. False: not yet written, call again.
-pub fn end_guest_say(mut core: ControlCore, ticket: GuestSayTicket, refused: Option<str>, now_ms: u64) -> bool needs { freemix.persistence.ProjectPersistence } {
+/// `refused` is the lobby's own word for why it was not sent. None: not yet written, call again. False: the disk
+/// did not take it, so only the caller knows how it ended.
+pub fn end_guest_say(mut core: ControlCore, ticket: GuestSayTicket, refused: Option<str>, now_ms: u64) -> Option<bool> needs { freemix.persistence.ProjectPersistence } {
     let error: Option<freemix.protocol.CommandResult> = match refused {
         .Some(why) => .Some(simple_rejected(ticket.permit.id, "invalid_command", why, core.revision(), false, .None)),
         .None => .None,
     }
-    write_decision(mut core, ticket.permit, "guest say result ${ticket.permit.digest}", error, now_ms) != .Waiting
+    match write_decision(mut core, ticket.permit, "guest say result ${ticket.permit.digest}", error, now_ms) {
+        .Waiting => .None, .Lost => .Some(false), .Kept => .Some(true),
+    }
 }

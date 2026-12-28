@@ -1,0 +1,21 @@
+namespace freemix.control
+
+// The project's guides between the wire and the engine (SW-014).
+
+priv fn project_guides_plan(guides: freemix.protocol.ProjectGuides) -> Result<ControlCommandPlan, ControlRefusal> {
+    if (try guides.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("guides", "invalid_guides",
+            "up to ${freemix.protocol.MAX_GUIDE_BOXES} different boxes, each with a size and inside the picture"))
+    }
+    .Ok(ControlCommandPlan { commands: [.SetProjectGuides { guides: freemix.model.SafeAreaGuideSelection {
+        action: guides.action, title: guides.title, center_4_3: guides.center_4_3, center_16_9: guides.center_16_9, center_9_16: guides.center_9_16,
+        custom: guides.custom.map { row => freemix.model.CustomGuide { x: row.x, y: row.y, width: row.width, height: row.height } },
+    } }] })
+}
+
+pub fn public_project_guides(saved: freemix.model.SafeAreaGuideSelection) -> freemix.protocol.ProjectGuides {
+    freemix.protocol.ProjectGuides {
+        action: saved.action, title: saved.title, center_4_3: saved.center_4_3, center_16_9: saved.center_16_9, center_9_16: saved.center_9_16,
+        custom: saved.custom.map { row => freemix.protocol.ProjectGuideBox { x: row.x, y: row.y, width: row.width, height: row.height } },
+    }
+}

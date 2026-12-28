@@ -227,6 +227,8 @@ priv fn serve(port: u16, state_dir: str, locale_dir: str) -> u8 needs { std.sys.
     let guides = freemix.live_video.monitor_guide_png(project.safe_area_guides, project.settings.video.dims) catch {
         error => { std.sys.Stdio.eprintln("freemix-web-probe: project guides failed (${std.text.show(error)})"); return 1 }
     }
+    let sessions = freemix.gateway.session_table()
+    defer freemix.gateway.end_sessions(move sessions)
     provide { WorkStudio, OrderQueue, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
         freemix.web_access.WebAccess.Live(seed), freemix.web_access.ClientAddress.Shared,
         freemix.catalog.Catalogs.Loaded(languages), ProbeReplay, freemix.ingress.Editors.Unavailable,
@@ -236,7 +238,7 @@ priv fn serve(port: u16, state_dir: str, locale_dir: str) -> u8 needs { std.sys.
             provide { ProbeEditors, freemix.gateway.BrowserPreviews, freemix.gateway.TallySource.Snapshot,
                 freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
                 provide { StillMonitors(still, guides), freemix.web_access.PairingApi } {
-                    provide { freemix.gateway.LocalizedBrowser, Driver, freemix.gateway.TallyTicker } {
+                    provide { freemix.gateway.LocalizedBrowser(sessions), Driver, freemix.gateway.TallyTicker } {
                         provide { http.Exchange.FromApp, freemix.gateway.TallyPush, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                             scope {
                                 let painter = fork { draw_worker() }

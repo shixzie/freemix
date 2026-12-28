@@ -4,7 +4,7 @@ namespace freemix.replay_io
 // `give` what `wants` names until it wants nothing, then `finish`. Frames have to come in order.
 //
 // A clip after a cut fades in over the end of the one before it, 20 ms from the cut on, so that nothing
-// moves in time. Only sound inside the trimmed clips is used: where a voice looks past the end of its
+// moves in time. Against silence it comes up and goes down by itself, see `SoundEdges`. Only sound inside the trimmed clips is used: where a voice looks past the end of its
 // clip it gets the last samples mirrored, which goes on without a step.
 
 /// A piece of a clip at real time, in samples from where playback of it begins.
@@ -27,6 +27,7 @@ priv struct ClipVoice {
     limit: u64
     /// Output samples of the clip that were mixed.
     next: u64
+    edges: SoundEdges
     voice: freemix.replay.PitchVoice
 }
 
@@ -52,7 +53,7 @@ priv fn clip_output(reel: freemix.replay.CompiledReel, clip: freemix.replay.Comp
 priv fn clip_camera(clip: freemix.replay.CompiledClip, policy: freemix.replay.AudioPolicy) -> Option<freemix.replay.CameraId> {
     if !clip.program_audio { return .None }
     match policy.source {
-        .FollowAngle => .Some(clip.angle),
+        .FollowAngle => .Some(clip.sound_camera()),
         .Camera(id) => .Some(id),
         .Muted => .None,
     }
@@ -78,6 +79,7 @@ priv fn mix_begin(
         let real_time = clip.speed.is_real_time()
         let v = ClipVoice {
             clip: index, camera, source: clip.source, reverse: clip.reverse, next: skip, voice: freemix.replay.PitchVoice.new()
+            edges: clip_edges(reel, index, policy)
             limit: if real_time { clip_output(reel, clip) } else {
                 (sample_at(clip.source.end_ns) - sample_at(clip.source.start_ns)).to_u64()
             }
@@ -154,6 +156,7 @@ priv fn mix_finish(mut m: PitchMix, frame: freemix.replay.ReelFrame, policy: fre
         for layer in frame.layers {
             if layer.plan.clip_index != m.voices[i].clip { continue }
             m.voices[i].voice.take(m.count, mut m.part)
+            m.voices[i].edges.shape(m.voices[i].next, mut m.part, 2)
             m.voices[i].next += m.count
             let level = (fade * layer.plan.weight.numerator.to_f64() / layer.plan.weight.denominator.to_f64()).to_f32()
             for n in 0..out.len() { out[n] = out[n] + m.part[n] * level }

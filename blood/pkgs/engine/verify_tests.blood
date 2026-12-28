@@ -8,7 +8,7 @@ namespace freemix.engine
 // ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Hash, Show)
-priv enum VHistAct { Edit, Live, Undo, Redo, ToggleLock, Rename4 }
+priv enum VHistAct { Edit, Live, Undo, Redo, ToggleLock, Rename4, FadeCurve }
 
 @derive(Copy, Eq, Hash, Show)
 priv struct VHistState {
@@ -55,13 +55,14 @@ priv fn v_hist_command(state: VHistState, action: VHistAct) -> EngineCommand {
         .Redo => .Redo { expected_edit: .None }
         .ToggleLock => .SetEditLock { scope: .Project, locked: !state.locked }
         .Rename4 => .RenameInput { input: v_input4(), name: "R${state.depth}".clone() }
+        .FadeCurve => .SetFadeToBlackCurve { curve: .Smoothstep }
     }
 }
 
 priv fn v_hist_should_refuse(state: VHistState, action: VHistAct) -> bool {
     match action {
         .Live | .ToggleLock => false
-        .Edit | .Rename4 => state.locked
+        .Edit | .Rename4 | .FadeCurve => state.locked
         .Undo => state.locked || state.depth == 0
         .Redo => state.locked || !state.redo
     }
@@ -78,6 +79,7 @@ impl verify.Model<VHistState, VHistAct> for VHistModel {
         out.push(.Redo)
         out.push(.ToggleLock)
         out.push(.Rename4)
+        out.push(.FadeCurve)
     }
     fn step(_m: Self, s: VHistState, a: VHistAct) -> Option<VHistState> {
         let before = v_hist_reconstruct(s)
@@ -102,7 +104,7 @@ impl verify.Model<VHistState, VHistAct> for VHistModel {
             .Live | .ToggleLock => {
                 if next_depth != before_depth || next_redo_len != before_redo { broken = true }
             }
-            .Edit | .Rename4 => {
+            .Edit | .Rename4 | .FadeCurve => {
                 if !expect_refuse {
                     if next_redo { broken = true }
                     if next_depth > before_depth + 1 { broken = true }
@@ -153,6 +155,7 @@ impl verify.Named<VHistAct> for VHistModel {
             .Redo => "redo"
             .ToggleLock => "toggle_lock"
             .Rename4 => "rename4"
+            .FadeCurve => "fade_curve"
         }
     }
 }

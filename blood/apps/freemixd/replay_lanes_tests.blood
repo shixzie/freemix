@@ -1,0 +1,64 @@
+namespace freemixd_main
+
+priv shareable service Exits {
+    fn note(code: u8)
+    fn codes() -> Vec<u8>
+}
+
+priv layer Exits.Live: Exits {
+    let all: std.sync.Mutex<Vec<u8>> = std.sync.Mutex.new([])
+    fn note(code: u8) { all.with { mut x => x.push(code) } }
+    fn codes() -> Vec<u8> { all.with { x => x.clone() } }
+}
+
+priv layer NotedExit: std.sys.Process needs { std.sys.Process, Exits } {
+    fn exit(code: u8) { Exits.note(code) }
+    ..
+}
+
+test "replay lanes: the daemon does not wait when every disk answers, and names the input of one that does not" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Process.Test, Exits.Live, freemix.live_replay.CameraLanes.Off } {
+        provide { NotedExit } {
+            end_lanes([7, 9], 0)
+            assert Exits.codes().is_empty() && std.sys.Clock.now() < 1_000_000_000
+            give_up_lanes([7, 9], [1], 3)
+            assert Exits.codes() == [3u8].to_vec()
+        }
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.contains("input 9") && !said.contains("input 7")
+    }
+}
+
+test "replay lanes: the lock of the web state is held until a daemon whose disk hangs ends, and is free then" {
+    provide { NativeTestHost, std.sys.Stdio.Capture, Exits.Live } { provide { NotedExit } {
+        let temp = std.test.TempDir.with_prefix("freemix-lanes")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = "${std.test.TempDir.path(temp)}/private"
+        let held = freemix.web_access.lock_web_devices(dir)?
+        let before = web_lock_is_free(dir)
+        give_up_lanes([7], [0], 0, .Some(held.borrow().raw_fd()))
+        let after = web_lock_is_free(dir)
+        std.sys.Fs.close(move held)?
+        assert !before && after && Exits.codes() == [0u8].to_vec()
+    } }
+}
+
+priv fn web_lock_is_free(dir: str) -> bool needs { std.sys.Fs } {
+    let fd = freemix.web_access.lock_web_devices(dir) catch { _ => return false }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
+test "replay lanes: each camera folder of the launch has its threads, and they end" {
+    provide { NativeTestHost, std.tasks.PoolTasks, freemix.live_replay.CameraLanes.Live(2) } {
+        assert freemix.live_replay.CameraLanes.folders() == 2 && freemix.live_replay.LANES_OF_A_FOLDER == 2
+        freemix.live_replay.CameraLanes.close()
+        assert hold_lanes(4) && freemix.live_replay.CameraLanes.hanging().is_empty()
+    }
+}
+
+/// `disk_worker_lanes` without threads for the cameras' own folders: it waits for those disks itself.
+priv fn disk_worker_quad() needs { freemix.live_replay.ReplayFeed, freemix.live_replay.QuadFeed, std.sys.Clock, std.sys.Fs, std.sys.Env, std.os.Libc,
+    std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_sink.VolumeSys } fails { freemix.live_replay.LiveReplayError } {
+    provide { freemix.live_replay.CameraLanes.Off } { disk_worker_lanes()? }
+}

@@ -62,6 +62,8 @@ priv fn guide_short(english: str) -> str {
         "Key" => "Tecla", "OSC name" => "OSC", "Action" => "Acción", "Cue list" => "Lista", "Cue" => "Cue", "Script" => "Guion",
         "Selected input" => "Entrada elegida", "in" => "en", "seconds" => "seg.", "Feather px" => "Difuso px",
         // Menus of fixed words
+        "Fades with Program" => "Funde con Programa", "Left out" => "No participa", "Own length" => "Duración propia", "Length of each fade" => "La de cada fundido",
+        "Linear curve" => "Curva lineal", "Ease curve" => "Curva suave", "Smooth curve" => "Curva muy suave",
         "Fit" => "Ajustar", "Fill" => "Rellenar", "Stretch" => "Estirar", "1:1" => "1:1", "HDR off" => "Sin HDR", "HDR auto" => "HDR auto",
         "All overlays" => "Todas", "Clean feed" => "Señal limpia", "Routed" => "Según la ruta", "Channels" => "Canales",
         "Cut" => "Corte", "Fade" => "Fundido", "Alpha fade" => "Fundido alfa", "Wipe" => "Cortina", "Vertical wipe" => "Cortina vertical", "Slide" => "Deslizar",
@@ -90,7 +92,8 @@ priv fn guide_short(english: str) -> str {
         "Gaps: skip" => "Si falta: saltar", "Gaps: do not load" => "Si falta: no cargar", "End: repeat" => "Fin: repetir", "End: hold last" => "Fin: mantener", "End: clear" => "Fin: vaciar",
         "Repeat" => "Repetir", "In order" => "En orden", "Shuffle" => "Al azar", "No motion" => "Sin movimiento", "Zoom in" => "Acercar", "Zoom out" => "Alejar",
         "Zoom in, then out" => "Acercar y alejar", "Pan" => "Barrido",
-        "Cut to Preview" => "Corte al Previo", "Take input" => "Sacar entrada", "Fade to input" => "Fundir a entrada", "Overlay on" => "Superponer", "Title text" => "Texto de título",
+        "Cut to Preview" => "Corte al Previo", "Take input" => "Sacar entrada", "Fade to input" => "Fundir a entrada", "Overlay on" => "Superponer", "Overlay off" => "Quitar superposición", "Select on Preview" => "Elegir en Previo",
+        "Fade to black" => "Fundir a negro", "Fade from black" => "Volver del negro", "Title text" => "Texto de título",
         "Play media" => "Reproducir", "Pause media" => "Pausar clip", "Restart media" => "Reiniciar clip", "Seek media" => "Buscar en clip", "Run script" => "Ejecutar guion",
         "Position" => "Posición", "Appearance" => "Aspecto", "Crop and Mask" => "Recorte y máscara", "Garbage Matte" => "Máscara manual", "Effects" => "Efectos",
         "Add Layer" => "Añadir capa", "Snapping" => "Ajuste a guías",
@@ -139,7 +142,7 @@ priv fn guide_buttons() -> Vec<(i64, i64, str)> {
     let fields = TK_FIELDS.to_i64()
     let out: Vec<(i64, i64, str)> = [(TAG_APPLY, 1i64, "Apply"), (TAG_REVERT, 1, "Revert"), (TAG_UNDO, 1, "Undo Show Edit"), (TAG_REDO, 1, "Redo Show Edit"),
         (TAG_STILL, 1, "Capture PNG"), (TAG_GROUP_START, 1, "Start All"), (TAG_GROUP_STOP, 1, "Stop All"), (TAG_GROUP_RETRY, 1, "Retry Failed"),
-        (SAVE_ROUTE, 1, "Save Route"), (CLEAR_ROUTE, 1, "Clear"), (LOAD_ROUTE, 1, "Reload"), (SAVE_SCREEN, 1, "Save Display"), (CLEAR_SCREEN, 1, "Clear"), (LOAD_SCREEN, 1, "Reload"),
+        (SAVE_ROUTE, 1, "Save Route"), (CLEAR_ROUTE, 1, "Clear"), (LOAD_ROUTE, 1, "Reload"), (SAVE_SCREEN, 1, "Save Display"), (CLEAR_SCREEN, 1, "Clear"), (LOAD_SCREEN, 1, "Reload"), (SET_FADE, 1, "Set"),
         (SAVE_MIX, 1, "Save Mix"), (CLEAR_MIX, 1, "Clear"), (LOAD_MIX, 1, "Reload"), (MIX_PREVIEW, 1, "Set Preview"), (MIX_CUT, 1, "Cut"), (MIX_AUTO, 1, "Auto"),
         (MIX_BLACK, 1, "Fade to Black"), (MIX_LIVE, 1, "Return to Live"), (MIX_START, 1, "Start T-bar"), (MIX_COMMIT, 1, "Commit"), (MIX_CANCEL, 1, "Cancel"),
         (MIX_ON, 1, "On"), (MIX_OFF, 1, "Off"), (SAVE_STINGER, 1, "Save Slot"), (CLEAR_STINGER, 1, "Clear"), (LOAD_STINGER, 1, "Reload"), (FIRE_STINGER, 1, "Fire Stinger"),

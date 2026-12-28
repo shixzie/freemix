@@ -1,0 +1,217 @@
+namespace freemix.ingress
+
+// A take puts on air what stands on Preview. If it had to wait for the project's disk, somebody else can have changed
+// Preview meanwhile, and nobody has looked at that picture. So a take that waited goes to the show with the Preview it
+// was pressed for (`CallerContext.aimed`), and the show refuses it on another one. A take that did not wait has none.
+
+pub const PREVIEW_CHANGED_CODE: str = "preview_changed"
+pub const PREVIEW_CHANGED_WORDS: str = "Preview changed while this take waited for the project's disk; nothing was put on air, look and take again"
+
+/// What stands on the mixes, as whoever pressed something knows it, with the changes that they made themselves since.
+/// A take on a Preview that is not known is not checked.
+@derive(Eq, Show)
+pub struct PreviewBook {
+    priv rows: Vec<PreviewRow> = []
+}
+
+@derive(Copy, Eq, Show)
+priv struct PreviewRow {
+    mix: u8
+    program: Option<freemix.protocol.WireSecondaryMixSource>
+    preview: Option<freemix.protocol.WireSecondaryMixSource>
+    /// Whether the two are known. They are not after an undo, for example.
+    program_known: bool = true
+    preview_known: bool = true
+    /// Read from the show after the owner's change, by `fill`: good for the owner's next take, and never passed on.
+    program_read: bool = false
+    preview_read: bool = false
+    /// Changed by the owner of the book, and not only seen.
+    own: bool = false
+}
+
+pub fn preview_book(program: freemix.protocol.WireInputId, preview: freemix.protocol.WireInputId, mixes: [freemix.protocol.WireSecondaryMixState]) -> PreviewBook {
+    let rows: Vec<PreviewRow> = [PreviewRow { mix: 1, program: .Some(.Input(program)), preview: .Some(.Input(preview)) }]
+    for bank in mixes { rows.push(PreviewRow { mix: bank.number.number, program: bank.program, preview: bank.preview }) }
+    PreviewBook { rows: move rows }
+}
+
+pub fn snapshot_previews(show: freemix.protocol.SnapshotMessage) -> PreviewBook {
+    preview_book(show.desired_program, show.desired_preview, show.secondary_mix_states)
+}
+
+/// Takes what is not known from `other`.
+pub fn PreviewBook.fill(mut book: PreviewBook, other: PreviewBook) {
+    for row in other.rows {
+        let found = false
+        for mine in mut book.rows {
+            if mine.mix != row.mix { continue }
+            found = true
+            if !mine.program_known {
+                mine.program = row.program
+                mine.program_known = true
+                mine.program_read = true
+            }
+            if !mine.preview_known {
+                mine.preview = row.preview
+                mine.preview_known = true
+                mine.preview_read = true
+            }
+        }
+        if !found { book.rows.push(row) }
+    }
+}
+
+/// Takes what the owner of `earlier` has changed. With `keep` it counts as a change of this book too, and is passed on with it.
+pub fn PreviewBook.take_over(mut book: PreviewBook, earlier: PreviewBook, keep: bool = false) {
+    for row in earlier.rows {
+        if !row.own { continue }
+        let taken = PreviewRow { mix: row.mix, program: row.program, preview: row.preview, program_known: row.program_known && !row.program_read,
+            preview_known: row.preview_known && !row.preview_read, own: keep }
+        book.rows.retain { mine => mine.mix != row.mix }
+        book.rows.push(taken)
+    }
+}
+
+/// The Preview of a mix, if the book knows it.
+pub fn PreviewBook.preview(book: PreviewBook, mix: u8) -> Option<freemix.protocol.WireSecondaryMixSource> {
+    for row in book.rows { if row.mix == mix && row.preview_known { return row.preview } }
+    .None
+}
+
+/// The caller's own choice for the Preview of a mix.
+pub fn PreviewBook.put(mut book: PreviewBook, mix: u8, source: freemix.protocol.WireSecondaryMixSource) {
+    for row in mut book.rows {
+        if row.mix != mix { continue }
+        row.preview = .Some(source)
+        row.preview_known = true
+        row.preview_read = false
+        row.own = true
+    }
+}
+
+fn PreviewBook.swap(mut book: PreviewBook, mix: u8) {
+    for row in mut book.rows {
+        if row.mix != mix { continue }
+        let (program, known, read) = (row.program, row.program_known, row.program_read)
+        row.program = row.preview
+        row.program_known = row.preview_known
+        row.program_read = row.preview_read
+        row.preview = program
+        row.preview_known = known
+        row.preview_read = read
+        row.own = true
+    }
+}
+
+/// The caller put a named source on Program. Preview gets what Program showed, and keeps its own if the source was there already.
+/// With `keep` it keeps its own too, unless the source stood on it.
+fn PreviewBook.take(mut book: PreviewBook, mix: u8, source: freemix.protocol.WireSecondaryMixSource, keep: bool) {
+    for row in mut book.rows {
+        if row.mix != mix { continue }
+        let there = row.program_known && row.program == .Some(source)
+        let kept = keep && !(row.preview_known && row.preview == .Some(source))
+        if !there && !kept {
+            row.preview = row.program
+            row.preview_known = row.program_known
+            row.preview_read = row.program_read
+        }
+        row.program = .Some(source)
+        row.program_known = true
+        row.program_read = false
+        row.own = true
+    }
+}
+
+/// The caller changed the mix, or something that they began will. 0: any mix.
+pub fn PreviewBook.lose(mut book: PreviewBook, mix: u8) {
+    for row in mut book.rows {
+        if mix != 0 && row.mix != mix { continue }
+        row.program_known = false
+        row.preview_known = false
+        row.own = true
+    }
+}
+
+/// What the caller's own command leaves, once it is accepted. Only what can change a mix is named here.
+pub fn PreviewBook.follow(mut book: PreviewBook, payload: freemix.protocol.CommandPayload) {
+    match payload {
+        .SelectPreview { input } => book.put(1, .Input(input)),
+        // The show names the destination of a transition as its Program from the start.
+        .Cut | .Fade { .. } | .Transition { .. } => book.swap(1),
+        .TakeInput { input, keep_preview, .. } => book.take(1, .Input(input), keep_preview),
+        .Bank { operation } => book.follow_bank(operation),
+        .Playlist { operation: .Set { .. } | .Times { .. } } => {},
+        // What these set going takes inputs by itself, now or later.
+        .Playlist { .. } | .Undo { .. } | .Redo { .. } | .RunScript { .. } | .ScriptRecovery { .. } => book.lose(0),
+        .Shortcut { operation: .Invoke { .. } } => book.lose(0),
+        .Cue { operation: .Go { .. } | .Arm { .. } | .Confirm { .. } } => book.lose(0),
+        .ProductionClock { operation: .Beat { .. } } => book.lose(0),
+        .Replay { operation: .Play { .. } | .Return { .. } } => book.lose(0),
+        _ => {},
+    }
+}
+
+fn PreviewBook.follow_bank(mut book: PreviewBook, operation: freemix.protocol.BankCommand) {
+    match operation {
+        .SecondaryMixSelectPreview { number, source } => book.put(number.number, source),
+        .SecondaryMixCut { number } => book.swap(number.number),
+        .SetSecondaryMix { number, .. } => book.lose(number.number),
+        .ClearSecondaryMix { number } => book.lose(number.number),
+        .SecondaryMixCutTo { number, .. } => book.lose(number.number),
+        // On these mixes Preview changes when the transition ends.
+        .SecondaryMixTransition { number, .. } => book.lose(number.number),
+        .SecondaryMixTransitionTo { number, .. } => book.lose(number.number),
+        .SecondaryMixStartTBar { number, .. } => book.lose(number.number),
+        .SecondaryMixSetTBarPosition { number, .. } => book.lose(number.number),
+        .SecondaryMixCommitTBar { number } => book.lose(number.number),
+        .SecondaryMixCancelTBar { number } => book.lose(number.number),
+        .MixStinger { targets, .. } => for target in targets { book.lose(target.number) },
+        .Stinger { .. } => book.lose(1),
+        _ => {},
+    }
+}
+
+/// The mixes whose Preview the command puts on air. The start of a T-bar is one: it holds on to the picture that stands
+/// on Preview then, and every movement mixes that one in. While it is held nobody can change Preview, so its end is for
+/// the picture that it began with, unless another T-bar took its place meanwhile. A movement alone is no take.
+/// `TakeInput` names its picture, so it is good on every Preview.
+priv fn taken_mixes(payload: freemix.protocol.CommandPayload) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match payload {
+        .Cut | .Fade { .. } | .Transition { .. } => out.push(1),
+        .Bank { operation: .Stinger { .. } } => out.push(1),
+        .Bank { operation: .SecondaryMixCut { number } } => out.push(number.number),
+        .Bank { operation: .SecondaryMixTransition { number, .. } } => out.push(number.number),
+        .Bank { operation: .SecondaryMixStartTBar { number, .. } } => out.push(number.number),
+        .Bank { operation: .SecondaryMixCommitTBar { number } } => out.push(number.number),
+        .Bank { operation: .MixStinger { targets, .. } } => for target in targets { out.push(target.number) },
+        _ => {},
+    }
+    out
+}
+
+pub fn takes_preview(payload: freemix.protocol.CommandPayload) -> bool { !taken_mixes(payload).is_empty() }
+
+/// The Previews that the command puts on air, as one number to compare. None: it takes none, or one is not known.
+pub fn PreviewBook.aim(book: PreviewBook, payload: freemix.protocol.CommandPayload) -> Option<u64> {
+    let mixes = taken_mixes(payload)
+    if mixes.is_empty() { return .None }
+    let text = ""
+    for mix in mixes {
+        let known = false
+        for row in book.rows {
+            if row.mix != mix || !row.preview_known { continue }
+            known = true
+            match row.preview {
+                .Some(.Input(id)) => text.push("${mix}i${id.value} "),
+                .Some(.Mix(other)) => text.push("${mix}m${other.number} "),
+                .None => text.push("${mix} "),
+            }
+        }
+        if !known { return .None }
+    }
+    let mark: u64 = 1
+    // 2^55, so that the next step stays below 2^64.
+    for i in 0..text.len() { mark = (mark % 36_028_797_018_963_968) * 257 + std.text.byte(text, i).to_u64() }
+    .Some(mark)
+}

@@ -38,15 +38,17 @@ test "beat transport: setup is edit-locked and durable, gestures need an operato
     }
 }
 
-priv fn bt_core() -> ControlCore needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
+priv fn bt_core(steps: Vec<freemix.model.CueAction> = [.Take { input: cw_fix(4) }]) -> ControlCore needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
     fails { freemix.model.ModelError, freemix.ingress.AuthorityError, freemix.playback.MediaControlError } {
     let project = media_project()?
     project.settings.frame_rate = freemix.types.FPS_30
     project.settings.video.rate = project.settings.frame_rate
     project.tempo = .Some(freemix.types.TempoSetup { milli_bpm: 120_000, beats: 3, bars: 2 })
     project.cue_lists = [freemix.model.CueList { id: 4, name: "Break", cues: [
-        cw_cue(9, [.Take { input: cw_fix(4) }]), cw_cue(10, [.Wait { frames: 5 }, .Cut]),
+        cw_cue(9, steps.clone()), cw_cue(10, [.Wait { frames: 5 }, .Cut]),
     ] }]
+    project.shortcuts = [freemix.model.Shortcut { id: 1, name: "Mute 1",
+        action: .Actions { actions: [.AudioMute { input: cw_fix(1), muted: true }] } }]
     let core = ControlCore.from_project(cc_config(), project)?
     let _ = save_control_project(mut core)?
     register_players(mut core)?
@@ -175,7 +177,8 @@ test "beat transport: live rate changes move the deadline and keep the same next
             bt_advance(mut core, due)
             assert cc_program(core.show()) == 2 && core.last_beat is .Some(done) && done.state == .Fired && done.frame == due
             bt_advance(mut core, 1040)
-            assert cc_program(core.show()) == 2 && core.revision() == 2
+            // The third revision is the record of the cut.
+            assert cc_program(core.show()) == 2 && core.revision() == 3
         }
     }
 }

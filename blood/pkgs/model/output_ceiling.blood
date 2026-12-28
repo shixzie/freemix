@@ -6,20 +6,27 @@ namespace freemix.model
 // `Stream` and `Recording` include a key and fill pair sent or written the same
 // way: its fill has the sound. `Iso` is a recording of one input, by its ID.
 // `Replay` is every exported clip and every clip of the live delay.
+// `Headphones` and `Patch` are the sound devices of the headphone bus and of the
+// output patch. The project does not name them, so they have no numbers.
 
 pub const DEFAULT_CEILING_MILLIDB: i64 = -1_000
 pub const LOWEST_CEILING_MILLIDB: i64 = -20_000
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum CeilingKind { Stream, Recording, Iso, Replay }
+pub enum CeilingKind { Stream, Recording, Iso, Replay, Headphones, Patch }
 
 @derive(Copy, Eq, Show, std.Json)
 pub struct OutputCeiling {
     pub kind: CeilingKind
-    /// A stream target, a recorder or an input. Without a number it is every one that has no row of its own.
+    /// A stream target, a recorder or an input; the other kinds take none. Without a number it is every one that has no row of its own.
     @std.Json(omit_empty: true) pub number: Option<u64> = .None
     /// Thousandths of a dBTP. `None` turns the limiter off.
     pub millidb: Option<i64> = .Some(DEFAULT_CEILING_MILLIDB)
+}
+
+/// Whether `number` can name one output of the kind.
+priv fn ceiling_numbered(kind: CeilingKind, number: u64) -> bool {
+    match kind { .Stream | .Iso => number > 0, .Recording => number == 1 || number == 2, .Replay | .Headphones | .Patch => false }
 }
 
 /// The ceiling of one output: its own row, or that of its kind.
@@ -60,7 +67,7 @@ pub fn validate_output_ceilings(rows: [OutputCeiling]) fails { ModelError } {
     for i in 0..rows.len() {
         let row = rows[i]
         if row.millidb is .Some(v) && (v < LOWEST_CEILING_MILLIDB || v > 0) { fail ModelError.OutOfRange { field: "output_ceilings.millidb" } }
-        if row.number is .Some(n) && (n == 0 || row.kind is .Replay || (row.kind is .Recording && n > 2)) { fail ModelError.OutOfRange { field: "output_ceilings.number" } }
+        if row.number is .Some(n) && !ceiling_numbered(row.kind, n) { fail ModelError.OutOfRange { field: "output_ceilings.number" } }
         for j in 0..i {
             if rows[j].kind == row.kind && rows[j].number == row.number { fail ModelError.Invalid { field: "output_ceilings", detail: "two rows for the same output" } }
         }

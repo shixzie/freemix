@@ -8,6 +8,7 @@
 need_x86 "swftools and swfmill come as Debian's last amd64 packages"
 need_binary freemix-svg-probe
 need python3 ffmpeg chromium dpkg-deb
+python3 -B tools/e2e/chromium_start.py --place || exit 77
 dejavu=/usr/share/fonts/truetype/dejavu
 want_packages fonts-dejavu-core libgif7 libfreetype6 libjpeg62-turbo libmp3lame0 libxslt1.1 libxml2 libpng16-16t64
 old="$FM_WORK/old"

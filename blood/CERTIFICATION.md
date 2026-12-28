@@ -1280,7 +1280,15 @@ Rows: AU-001, AU-008, RC-002.
 6. Measure the time from mouth to ear for each path, ten times.
 7. A camera with a talkback connector: there is no support for hardware talkback connectors. Do not claim it.
 
-**Pass.** Nothing of any talkback or cue is on Program. Nobody hears themself. For `/listen` the design note expects 140 to 180 ms and names 250 ms as the limit; the others have none. **Script.** As above, virtual.
+**Pass.** Nothing of any talkback or cue is on Program. Nobody hears themself. For `/listen` the design note expects 140 to 180 ms and names 250 ms as the limit; the others have none. A talk page that posts its microphone in pieces of 60 ms waits longer, so that speech does not break up; Studio posts 20 ms and does not. **Script.** As above, virtual.
+
+Longer wait with pieces of 60 ms, at most, calculated in simulated time and not measured. "Apart" is a microphone whose clock is up to 500 ppm off the show's. With equal clocks a part of it goes back by a frame a minute.
+
+| Show rate | 60 | 59.94 | 50 | 30 | 29.97 | 25 | 24 |
+|---|---|---|---|---|---|---|---|
+| Clocks apart, ms | 16.8 | 16.8 | 22.2 | 19.9 | 19.0 | 24.5 | 21.0 |
+| Equal clocks, ms | 16.8 | 16.8 | 10.1 | 16.7 | 16.8 | 10.1 | 11.9 |
+| Equal clocks after six hours, ms | 10.0 | 11.1 | 10.0 | 10.0 | 12.0 | 10.0 | 11.8 |
 
 ## 5.4 System sound and virtual devices on Linux
 
@@ -1522,7 +1530,7 @@ Rows: OR-004, OR-013, OR-016, GX-008.
 4. Compare its timeline with `test.mp4`: first and last picture of each clip, the dissolve, the slow clip, the markers.
 5. Save real drawings from Illustrator, Inkscape and Photoshop: text, gradients, groups, a mask. `freemix-cli svg-import show.freemix a.svg --layers objects`, `freemix-cli psd-import show.freemix a.psd --text editable`. Compare with the picture that the program exports.
 
-6. For OR-004 use a source that supplies both burned-in counters and measured camera timecode. Record for four hours. Introduce a jump, a missing label, a hold, a delay and a file split. For each recorded picture compare the burned-in label with `files[].source_timecodes` in the session manifest. A run covers session offsets from `start` up to but excluding `end` at the supplied camera rate. Unknown offsets must have no label. Check the repaired manifest too. The common session timecode and edit list must stay aligned through every change.
+6. For OR-004 use a source that supplies both burned-in counters and measured camera timecode. Record for four hours. Introduce a jump, a missing label, a hold, a delay and a file split. For each recorded picture compare the burned-in label with `files[].source_timecodes` in the session manifest. A run covers session offsets from `start` up to but excluding `end` at the supplied camera rate. Repeat it with a camera at half and at twice the show's rate: a held picture has the label of the frame before. Unknown offsets must have no label, and `source_timecodes_known_to` must be absent from the finished manifest. Check the repaired manifest too. The common session timecode and edit list must stay aligned through every change.
 
 **Pass.** Every cut on the same picture. FreeMix lists what it left out of a drawing, and nothing is missing without a warning. **Script.** As above; `svg_reference.sh` compares with librsvg.
 

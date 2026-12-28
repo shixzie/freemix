@@ -118,7 +118,7 @@ def one(turn):
     for channel in (1, 2):
         cli("intercom", "end", channel, 4)
     heard("the keys go up", (0, 0), ())
-    check("the operator's session had no fault", desk.why is None, desk.why or "")
+    check("the operator's session had no fault", desk.why is None, "%s%s" % (desk.why + "; " if desk.why else "", desk.lateness()))
     desk.on = False
     desk.join(3)
     d.end("cameras")

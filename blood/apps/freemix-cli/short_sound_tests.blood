@@ -1,0 +1,11 @@
+namespace freemix_cli_main
+
+test "stats: too little sound for the output names both ends, silence and a slower read" {
+    let page = freemix.protocol.StatisticsPage { at_ms: 1, cost_us: 1, extra: freemix.protocol.ExtraEncodeRow { answer: "unknown", reason: "no_encoder" },
+        rows: [freemix.protocol.StatisticsRow { metric: "sound.output_underruns", subject: "headphones", unit: "count", value: .Some(3) }] }
+    let text = statistics_text(page)
+    assert text.contains("sound.output_underruns[headphones] 3 count  too little sound was waiting for the output: silence was sent, or a few samples were stretched\n")
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        assert cli_translate(text, "es").contains("3 count  había muy poco sonido en espera para la salida: se envió silencio o se estiraron unas pocas muestras")
+    }
+}

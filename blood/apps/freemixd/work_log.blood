@@ -1,0 +1,35 @@
+namespace freemixd_main
+
+// What the show's own clocks could not do on a tick: a trigger, a cue or a script part that the disk did not take or
+// the show refused. The tick notes it, and the next wake of the ticker writes it to the log.
+
+/// The same words are not said again for this long. An outage can fail something every second.
+priv const WORK_AGAIN_MS: u64 = 60_000
+/// Different words in that time.
+priv const WORK_LINES: u64 = 16
+
+priv struct WorkSaid { text: str, at_ms: u64 }
+
+priv struct WorkLog {
+    said: Vec<WorkSaid> = []
+    /// Not in the log yet.
+    waiting: Vec<str> = []
+}
+
+priv fn note_work(mut log: WorkLog, work: [freemix.engine.EngineDiagnostic], now_ms: u64) {
+    log.said.retain { row => now_ms < row.at_ms.saturating_add(WORK_AGAIN_MS) }
+    for item in work {
+        let text = match item {
+            .RefusedWork { detail, .. } => detail.clone(),
+            .RunawayBudget { budget, .. } => "more than ${budget} automatic actions fell due on one frame; the rest waits",
+        }
+        if log.said.len() >= WORK_LINES || (log.said.any { row => row.text == text }) { continue }
+        log.waiting.push(text.clone())
+        log.said.push(WorkSaid { text, at_ms: now_ms })
+    }
+}
+
+priv fn tell_work(mut log: WorkLog) needs { std.sys.Stdio } {
+    for text in log.waiting { std.sys.Stdio.eprintln("freemixd: ${text}") }
+    log.waiting.clear()
+}

@@ -10,6 +10,7 @@ need ffmpeg python3 curl chromium
 need_ffmpeg srt
 need_binary freemixd
 need_binary freemix-cli
+python3 -B tools/e2e/chromium_start.py --place || exit 77
 hls=1.7.5
 peer_file hls-js hls.tgz
 mkdir "$FM_WORK/hlsjs" "$FM_WORK/show"

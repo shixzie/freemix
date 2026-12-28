@@ -5,10 +5,13 @@
 # 2 Mbit/s here, less than a picture a second at times: those figures are printed, no picture may be wrong, and the
 # link must recover by itself when the loss ends. Both executables are made here. Linux, as root.
 #   RELAY_TRIPS="80 150"  RELAY_LOSSES="0 1 3 0"  RELAY_JITTER=20  RELAY_SECONDS=20
-# Outside its work folder it changes the named networks (`ip netns`), and puts it back at its end.
+# In a network of its own: the firewall of this computer would drop what comes in from the far end.
+. tools/e2e/present.sh
+want_root "for networks of its own and a link that loses packets"
+[ "${1:-}" = inside ] || exec unshare -n -m sh "$0" inside
+ip link set lo up
 . tools/e2e/lib.sh
 . tools/e2e/relay_run.sh
-want_root "for networks of its own and a link that loses packets"
 need python3 blood ip ss
 build_release
 cp tools/e2e/relay_camera.py "$FM_WORK/camera"; chmod 755 "$FM_WORK/camera"

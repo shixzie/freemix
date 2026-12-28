@@ -23,7 +23,7 @@ test "pipe: truncated replies, stalled or echoing children retire; normal EOF re
                     let rings: Vec<freemix.picture_ring.Ring> = []
                     let tag = freemix.picture_ring.Tag { request: 1, frame: 2, layer: 3, generation: 4 }
                     let overlay = freemix.gpu_job.Overlay { x: 1, y: 1, opacity: 7500, smooth: false }
-                    let inputs = [source(c, 10, true), source(c, 13, false)]
+                    let inputs = [source(c, 10, true), inset_source(c, 13)]
                     let limit = if script == "printf H; exec sleep 10" { 20_000_000u64 } else { 2_000_000_000u64 }
                     let ticket = freemix.gpu_client.Ticket { tag, canvas: c, scene: 1, until: std.sys.Clock.now() + limit, route: .Draw }
                     let (path, pixels) = attempt(mut link, id, mut rings, ticket, c.plan(overlay), inputs)?

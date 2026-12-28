@@ -16,7 +16,11 @@ namespace freemix.live_source
 /// of a film sent in fields, which has 2 in 5. Counted in a row those would never do. A stray one in five or less
 /// never does. The line comes again after 250 more, because a damaged stream may fill the log. Unlike `showinfo` this
 /// needs no other log level.
-priv const LISTEN_FOR_FIELDS: str = "split=3[one][more][on];[one]select='not(eq(interlace_type,PROGRESSIVE))',trim=end_frame=1,metadata=mode=add:key=freemix_fields:value=seen,metadata=mode=print:key=freemix_fields:file='pipe\\:2':direct=1,nullsink;[more]select='st(0,ld(0)+if(eq(interlace_type,PROGRESSIVE),-gt(ld(0),0),4));if(gte(ld(0),100),st(0,-900)+901,0)',metadata=mode=add:key=freemix_fields:value=steady,metadata=mode=print:key=freemix_fields:file='pipe\\:2':direct=1,nullsink;[on]"
+///
+/// FFmpeg 7.1 always works for the end of the filters that is furthest behind in time. A side branch that drops
+/// pictures stays behind for good, and then the show gets none. So this one passes every picture on, and with times far
+/// ahead of the show's: what there is to say, 1 or 2, is the rest of the second divided by 4.
+priv const LISTEN_FOR_FIELDS: str = "split[felt][on];[felt]setpts='st(0,ld(0)+if(INTERLACED,4,-gt(ld(0),0)));st(2,if(gte(ld(0),100),st(0,-900)+902,if(INTERLACED*not(ld(1)),st(1,1),0)));(100000000+4*N+ld(2))/TB',metadata=mode=add:key=freemix_fields:value=seen:enable='eq(mod(round(t),4),1)',metadata=mode=add:key=freemix_fields:value=steady:enable='eq(mod(round(t),4),2)',metadata=mode=print:key=freemix_fields:file='pipe\\:2':direct=1,nullsink;[on]"
 priv const FIELDS_SEEN: str = "freemix_fields=seen"
 priv const FIELDS_STEADY: str = "freemix_fields=steady"
 /// How long a second connection may take, and how long its pictures go by unseen, as a server's backlog does.
@@ -34,10 +38,10 @@ priv enum Relief {
 }
 
 /// Whether each connection to this address gets what is sent at that moment, so that a second one goes on where the
-/// first one is. UDP is sent whether anybody listens or not, and SRT is opened in its live mode. A playlist, a file or a
-/// recording begins at its beginning, and nothing that FFmpeg prints here tells one from a live stream: over HTTP, RTSP and
-/// RTMP both look the same.
-priv fn joins_now(spec: SourceSpec) -> bool { spec.input is .Url(url) && (url.starts_with("udp://") || url.starts_with("srt://")) }
+/// first one is. UDP and RTP are sent whether anybody listens or not, and SRT is opened in its live mode. A playlist, a
+/// file or a recording begins at its beginning, and nothing that FFmpeg prints here tells one from a live stream: over
+/// HTTP, RTSP, RTMP and plain TCP, where a server learns of each caller, both look the same.
+priv fn joins_now(spec: SourceSpec) -> bool { spec.input is .Url(url) && ["udp://", "rtp://", "srt://"].any { s => url.starts_with(s) } }
 
 /// The filters in front of a run that has yet to find out.
 priv fn listen_for_fields(spec: SourceSpec, look: Picture) -> str {
@@ -56,9 +60,9 @@ priv fn live_fields(s: Source) -> Fields {
 
 /// Whether both fields of a picture have a place in the show, as `doubled` for clips. A stream does not say its
 /// rate before it is read, but no interlaced one has more than 30 pictures a second.
-priv fn live_doubled(spec: SourceSpec, c: Canvas) -> bool {
+priv fn live_doubled(spec: SourceSpec, c: Canvas, plain: bool = false) -> bool {
     let .Device(d) = spec.input else { return c.rate.num >= c.rate.den * 47 }
-    let .Ok(plan) = (try freemix.devices.negotiate(d, device_format(spec))) else { return false }
+    let .Ok(plan) = (try freemix.devices.negotiate(d, device_format(spec), plain)) else { return false }
     let asked = if spec.device_mode is .Some(m) { m.fps } else { c.rate.fps_nominal() }
     doubled(c, .Some(freemix.types.FrameRate { num: if plan.native_mode is .Some(m) { m.fps } else { asked }, den: 1 }))
 }

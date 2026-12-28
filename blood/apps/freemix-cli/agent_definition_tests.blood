@@ -156,7 +156,9 @@ priv fn adt_steps() -> Vec<freemix.protocol.CueEditStep> {
         .TitleNumber { input, field: 1, update: .Add { delta: -3 } }, .Media { input, operation: .Seek { frame: ADT_BIG } },
         .Media { input, operation: .Play }, .Stream { target: 4, on: false },
         .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: 8 }, input }, .AudioMute { input, muted: false },
-        .AudioGain { input, gain_millidb: -6_000 }, .Delay { millis: 0 }, .Cue { list: 2, cue: ADT_BIG },
+        .AudioGain { input, gain_millidb: -6_000 }, .Delay { millis: 0 }, .Cue { list: 2, cue: ADT_BIG }, .Page { input, page: 0 },
+        .Preview { input: .Program }, .OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: 8 } },
+        .FadeToBlack { active: true, duration_frames: 1 }, .FadeToBlack { active: false, duration_frames: 3_600 },
         .Visual { control: freemix.types.VisualParameter { scene: ADT_BIG, layer: 7, key: "tint", index: 0, millionths: 0 } },
     ]
 }
@@ -169,17 +171,27 @@ priv fn adt_sheet(steps: Vec<freemix.protocol.CueEditStep>, first: u32 = 0) -> f
 }
 
 test "agent definition: cue steps can be sent back as they were read" {
-    let text = adt_read("cuesheets.get", "{'list':'1'}", adt_sheet(adt_steps()))
-    let page = adt_json(text)
-    assert agent_int(page, "next")? == 1 && agent_int(page, "total")? == 3 && agent_text(page, "busyList")? == "${ADT_BIG}"
-    let row = page.get("cues")?.at(0)?
-    assert !row.encode().contains("null")
-    let args = "{'list':'1','cue':'9','name':'Go','autoFollow':true,'steps':${row.get("steps")?.encode()}}"
-    let .Some(.CueEdit { operation: .ReplaceCue { cue, .. } }) = adt_change("cuesheets.replaceCue", args) else {
-        assert false
-        return
+    let all = adt_steps()
+    let at: u64 = 0
+    // One cue holds fewer steps than there are kinds.
+    while at < all.len() {
+        let steps: Vec<freemix.protocol.CueEditStep> = []
+        while at < all.len() && steps.len() < freemix.protocol.MAX_CUE_ACTIONS {
+            steps.push(all[at].clone())
+            at += 1
+        }
+        let text = adt_read("cuesheets.get", "{'list':'1'}", adt_sheet(steps))
+        let page = adt_json(text)
+        assert agent_int(page, "next")? == 1 && agent_int(page, "total")? == 3 && agent_text(page, "busyList")? == "${ADT_BIG}"
+        let row = page.get("cues")?.at(0)?
+        assert !row.encode().contains("null")
+        let args = "{'list':'1','cue':'9','name':'Go','autoFollow':true,'steps':${row.get("steps")?.encode()}}"
+        let .Some(.CueEdit { operation: .ReplaceCue { cue, .. } }) = adt_change("cuesheets.replaceCue", args) else {
+            assert false
+            return
+        }
+        assert cue.steps == steps
     }
-    assert cue.steps == adt_steps()
 }
 
 test "agent definition: cue steps refuse what their kind does not take" {
@@ -192,13 +204,14 @@ test "agent definition: cue steps refuse what their kind does not take" {
         "{'kind':'visual','scene':'1','layer':'2','key':'tint','index':0}",
         "{'kind':'visual','scene':'1','layer':'2','key':'tint','index':256,'millionths':0}",
         "{'kind':'visual','scene':'1','layer':'2','key':'tint','index':0,'millionths':0,'input':'1'}",
+        "{'kind':'page','input':'1'}", "{'kind':'page','input':'1','page':-1}", "{'kind':'page','page':1}",
         "{'kind':'cue','list':'1'}", "{'kind':'cut','extra':1}", "{'kind':'run'}", "'cut'",
+        "{'kind':'preview'}", "{'kind':'overlay_off','channel':9}", "{'kind':'overlay_off','channel':2,'input':'1'}",
+        "{'kind':'fade_to_black','frames':10}", "{'kind':'fade_to_black','on':true,'frames':0}",
     ] {
         assert adt_refusal("cuesheets.addCue", "{'list':'1','cue':'2','name':'Go','autoFollow':false,'steps':[${step}]}") == "invalid_argument"
     }
-    for step in ["{'kind':'script'}", "{'kind':'page','input':'1'}"] {
-        assert adt_refusal("cuesheets.addCue", "{'list':'1','cue':'2','name':'Go','autoFollow':false,'steps':[${step}]}") == "unsupported"
-    }
+    assert adt_refusal("cuesheets.addCue", "{'list':'1','cue':'2','name':'Go','autoFollow':false,'steps':[{'kind':'script'}]}") == "unsupported"
     let text = adt_read("cuesheets.get", "{'list':'1'}", adt_sheet([.Script { script: 77 }]))
     assert text.contains("\"kind\":\"script\"") && !text.contains("77")
     assert adt_refusal("cuesheets.replace", "{'list':'1','name':'Main'}") == "invalid_argument"
