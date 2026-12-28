@@ -1,4 +1,5 @@
 """Independent ArtDmx and E1.31 sender and receiver. Never use a physical interface."""
+import http.client
 import json
 import os
 import random
@@ -116,25 +117,33 @@ def wanted(slots):
 
 
 class Editor(threading.Thread):
-    """Another client that renames an input for as long as it may."""
+    """A web client that changes the preview all the time. Its presses name no revision, so that the
+    desk's own changes refuse none of them."""
 
-    def __init__(self, cli):
+    def __init__(self):
         super().__init__(daemon=True)
-        self.cli, self.ended, self.edits, self.fault = cli, threading.Event(), 0, None
+        self.ended, self.edits, self.fault = threading.Event(), 0, None
 
     def run(self):
-        env = dict(os.environ, FREEMIX_CONTROL_TOKEN=os.environ["FREEMIX_ADMIN_TOKEN"])
-        while not self.ended.is_set():
-            made = subprocess.run([self.cli, "remote", os.environ["CONTROL"], "input", "rename", "2", "Edit %d" % (self.edits + 1)],
-                                  env=env, capture_output=True, text=True, timeout=20)
-            if made.returncode:
-                self.fault = made.stderr[-300:]
+        link = http.client.HTTPConnection(LOCAL, int(os.environ["HTTP_PORT"]), timeout=20)
+        head = {"Authorization": "Bearer " + os.environ["FREEMIX_OPERATOR_TOKEN"], "Content-Type": "application/json"}
+        while not self.ended.wait(0.02):
+            body = dict(input=2 + self.edits % 2, idempotency_key="ride-%d" % self.edits)
+            try:
+                link.request("POST", "/api/switch/preview", json.dumps(body), head)
+                reply = link.getresponse()
+                said = reply.read()
+            except OSError as error:
+                self.fault = repr(error)
+                return
+            if reply.status != 200:
+                self.fault = (reply.status, said[-300:])
                 return
             self.edits += 1
 
 
 def ride():
-    """Six faders and their mutes move together while somebody else edits the show, and a picture of
+    """Six faders and their mutes move together while somebody else works in the show, and a picture of
     its own feeds the pixel output. Nothing here waits for the daemon between two packets."""
     root, work = (Path(os.environ[key]) for key in ("FM_BIN", "FM_WORK"))
     cli, bundle = root / "freemix-cli", work / "ride.freemix"
@@ -156,7 +165,7 @@ def ride():
                  receive=[dict(universe=42, controls=controls)], send=[dict(universe=43, slots=48, pixels=bits)])])
         bound.close()
         daemon = serve(stack, root, work, bundle, lights)
-        editor = Editor(cli)
+        editor = Editor()
         frames = []
 
         def drain():
@@ -173,7 +182,8 @@ def ride():
         def packet(slots):
             nonlocal sequence
             sequence = (sequence + 1) % 256
-            desk.sendto(sacn(42, sequence, bytes(slots), name=b"Test console"), target)
+            # Not the granted CID: the daemon takes that for its own output and ignores it.
+            desk.sendto(sacn(42, sequence, bytes(slots), bytes([1]) * 16, name=b"Test console"), target)
             drain()
             time.sleep(0.025)
 
@@ -208,10 +218,10 @@ def ride():
                         lost.append("ride %d: %s is at %s and the desk at %s" % (n + 1, name, got, sent))
             editor.ended.set()
             editor.join(timeout=30)
-            assert editor.fault is None and editor.edits > 20, (editor.edits, editor.fault)
+            assert editor.fault is None and editor.edits > 200, (editor.edits, editor.fault)
             for line in lost:
                 print(line)
-            print("%d positions of %d faders in 8 rides, %d edits by another client" % (moves, len(FADERS), editor.edits))
+            print("%d positions of %d faders in 8 rides, %d presses by another client" % (moves, len(FADERS), editor.edits))
             # Measured by the show's own clock, so that a busy machine cannot spoil it.
             frames.clear()
             until = time.monotonic() + 5
@@ -225,7 +235,7 @@ def ride():
             print("%.1f pictures sampled for each second of the show, in %.1f packets a second" % (pictures, sent))
             assert sent <= 26, sent
             assert not lost, "%d of %d final positions are not those of the desk" % (len(lost), 8 * len(FADERS))
-            print("PASS the last value of every fader and mute reaches the mixer while another client edits the show")
+            print("PASS the last value of every fader and mute reaches the mixer while another client works in the show")
             assert pictures >= 20, pictures
             print("PASS the pixel output samples a 30 fps show at close to its granted 25 pictures a second")
         finally:

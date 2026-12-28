@@ -7,5 +7,5 @@ need_binary freemix-cli
 pick_ports
 make_tokens
 export HTTP_PORT CONTROL
-export FREEMIX_OPERATOR_TOKEN="$OPERATOR" FREEMIX_VIEWER_TOKEN="$VIEWER" FREEMIX_ADMIN_TOKEN="$ADMIN"
+export FREEMIX_OPERATOR_TOKEN="$OPERATOR" FREEMIX_VIEWER_TOKEN="$VIEWER"
 python3 -B tools/e2e/lighting.py || fail "lighting loopback"
