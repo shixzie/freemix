@@ -42,11 +42,11 @@ priv fn pace_renew(mut p: ListenerPace) { p = ListenerPace { lost: p.lost, most:
 
 priv fn pace_view(p: ListenerPace) -> PaceView { PaceView { lost: p.lost, most: p.most, giving: p.give.debt } }
 
-/// A picture was dropped. Before the first one was shown nobody misses it.
-priv fn pace_lose(mut p: ListenerPace) {
+/// `n` pictures were dropped. Before the first one was shown nobody misses it.
+priv fn pace_lose(mut p: ListenerPace, n: u64 = 1) {
     if !p.begun { return }
-    p.lost += 1
-    p.step += 1
+    p.lost += n
+    p.step += n
     p.most = std.num.max<u64>(p.most, p.step)
 }
 

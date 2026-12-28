@@ -263,6 +263,17 @@ priv fn srt_drop_tick(mut r: SrtReader) {
     if r.plan.grant.audio && until > r.samples_out { srt_skip_sound(mut r, until - r.samples_out) }
 }
 
+/// All waiting sound but the newest `reserve` ticks goes in one step, for it is seconds long. Its pictures go when they come.
+priv fn srt_drop_old_sound(mut r: SrtReader) {
+    let n = (r.sound.len() / (srt_stride(r.plan) * srt_tick(r))).saturating_sub(r.reserve)
+    r.dropped += n
+    pace_lose(mut r.pace, n)
+    r.frames_out += n
+    r.skip_frames += n
+    let until = srt_tick_at(r.plan, r.frames_out)
+    if until > r.samples_out { srt_skip_sound(mut r, until - r.samples_out) }
+}
+
 /// Samples of the next tick, and how far the sound is ahead of the pictures.
 priv fn srt_tick(r: SrtReader) -> u64 { srt_tick_at(r.plan, r.frames_out + 1) - srt_tick_at(r.plan, r.frames_out) }
 priv fn srt_ahead(r: SrtReader) -> i64 { r.samples_out.to_i64() - srt_tick_at(r.plan, r.frames_out).to_i64() }
@@ -364,7 +375,7 @@ priv fn srt_read_audio(mut r: SrtReader, id: u64, now_ms: u64) needs { freemix.p
         let cap = (srt_tick_at(r.plan, r.room) + more) * stride
         if r.plan.grant.video && r.sound.len() > cap && r.frames.is_empty() {
             r.blind = true
-            while r.sound.len() > srt_tick_at(r.plan, r.reserve) * stride { srt_drop_tick(mut r) }
+            srt_drop_old_sound(mut r)
         }
         while r.sound.len() > cap {
             if r.plan.grant.video { srt_drop_tick(mut r) } else {

@@ -237,8 +237,9 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
   own picture, up to about five seconds. Meanwhile the input is silent and keeps its last
   picture, or shows nothing if it has had none, and its status is `buffering`. After that
   the sound plays alone: the input is `playing` with the fault `no_pictures`. Pictures that
-  come later are shown in step, after a gap in the sound of less than a second; those that
-  stay more than five seconds late are not shown. An RTMP publisher that announces no
+  come later are shown in step, after a gap in the sound: less than a second, or one to two
+  if an RTMP publisher had sent no key frame until then, because its decoder starts again.
+  After such a wait pictures that stay more than two and a half seconds late are not shown. An RTMP publisher that announces no
   pictures is heard after two seconds, without a fault; `--rtmp-record` keeps no file of
   it, because a file begins with a key frame. A publisher that sends a picture
   less often than every five seconds loses sound each time.

@@ -210,7 +210,6 @@ keys_kde.sh	freemixd,freemix-cli,freemix-desktop	kwin-wayland,xdg-desktop-portal
 keys_x11.sh	freemixd,freemix-cli,freemix-desktop	xvfb,xterm,openbox,xdotool	900	RC-004	surfaces	check	desktop
 listener_cadence.sh	freemixd,freemix-cli	-	110	IN-016,IN-017	network-inputs	check	quiet
 listener_exits.sh	freemixd	-	900	-	daemon	check	-
-rtmp_reconnect.sh	freemixd,freemix-cli	-	900	IN-016	network-inputs	check	quiet
 loudness_daemon.sh	freemixd,freemix-cli	-	900	IN-005,AU-005,AU-010	audio	check	-
 ltc_alerts.sh	freemixd,freemix-cli	-	900	RC-015	timecode	check	-
 ltc_range.sh	freemix-ltc-probe	ltc-tools-source	900	-	timecode	check	-
@@ -279,6 +278,7 @@ oldest_kernel.sh	freemixd,freemix-cli	qemu-system-x86,cpio,busybox-static	900	-	
 agent_first_hour.sh	freemixd,freemix-cli	-	60	RC-008	agents	check	-
 ubuntu_chromium.sh	freemix-cli	qemu-system-x86,qemu-utils	240	IN-013	install	check	-
 rebuild_compare.sh	-	clang,lld	900	-	install	check	-
+rtmp_reconnect.sh	freemixd,freemix-cli	-	900	IN-016	network-inputs	check	quiet
 quality.sh	-	-	300	-	quality	check	-
 gpu_helper.sh	freemix-gpu,freemix-gpu-fixture,freemix-gpu-rig	libvulkan1,mesa-vulkan-drivers	200	-	performance	check	vulkan
 effects_helper.sh	freemix-fx-host,freemix-fx-probe	-	120	VJ-001,VJ-002,VJ-006	performance	check	-

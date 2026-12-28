@@ -306,6 +306,17 @@ priv fn rtmp_drop_tick(mut r: RtmpReader) {
     }
 }
 
+/// All waiting sound but the newest `reserve` ticks goes in one step, for it is seconds long. Its pictures go when they come.
+priv fn rtmp_drop_old_sound(mut r: RtmpReader) {
+    let n = (r.deck.sound.len() / (rtmp_stride(r.plan) * rtmp_tick(r))).saturating_sub(r.reserve)
+    r.dropped += n
+    pace_lose(mut r.pace, n)
+    r.deck.frames_out += n
+    r.deck.skip_frames += n
+    let until = rtmp_tick_at(r.plan, r.deck.frames_out)
+    if until > r.deck.samples_out { rtmp_skip_sound(mut r.deck, rtmp_stride(r.plan), until - r.deck.samples_out) }
+}
+
 priv fn rtmp_read_video(mut r: RtmpReader, id: u64, now_ms: u64) needs { freemix.process.Processes }
     fails { freemix.process.ProcError } {
     let size = rtmp_frame_bytes(r.plan)
@@ -410,7 +421,7 @@ priv fn rtmp_keep_sound(mut r: RtmpReader, bytes: [u8]) {
     let cap = (rtmp_tick_at(r.plan, r.deck.room) + more) * stride
     if r.deck.video && r.deck.sound.len() > cap && r.deck.frames.is_empty() {
         r.deck.blind = true
-        while r.deck.sound.len() > rtmp_tick_at(r.plan, r.reserve) * stride { rtmp_drop_tick(mut r) }
+        rtmp_drop_old_sound(mut r)
     }
     while r.deck.sound.len() > cap {
         if r.deck.video { rtmp_drop_tick(mut r) } else {
