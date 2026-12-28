@@ -199,8 +199,8 @@ A picture of each page without a window is made with the option and `-snapshot`,
 | 25 | Overlays (Superposiciones) | Ctrl-Opt-Cmd-5 | `--overlays` | All eight channels: source, transition, length, queue, per-output choice. (SW-005) |
 | 26 | Highlights (Resúmenes) | Ctrl-Opt-Cmd-6 | `--highlights` | Trim, order and play clips. |
 | 27 | Cue Editor (Editor de cues) | Ctrl-Opt-Cmd-7 | `--cue-author` | Write a list with a delay and an overlay; preview it; run it on page 11. (RC-017) |
-| 28 | Media Lists (Listas de medios) | Ctrl-Opt-Cmd-9 | `--media-lists` | Edit items and cue them. Say whether lengths and a search are shown. (IN-006) |
-| 29 | Templates (Plantillas) | Ctrl-Opt-Cmd-0 | `--templates` | Draw text and shapes; tab **Mask**; import an SVG below 40 KiB. (GX-001, GX-002) |
+| 28 | Media Lists (Listas de medios) | Ctrl-Opt-Cmd-9 | `--media-lists` | Edit items and cue them. Lengths, the total and the search are right. (IN-006) |
+| 29 | Templates (Plantillas) | Ctrl-Opt-Cmd-0 | `--templates` | Draw text and shapes; tab **Mask**; import an SVG of up to 4 MiB; one with too much detail is refused. (GX-001, GX-002, GX-008) |
 | 30 | Browser Pages (Páginas web) | Ctrl-Opt-Cmd-B | `--browser` | Click and type on a page. (IN-013) |
 | 31 | Data Feeds (Fuentes de datos) | Ctrl-Opt-Cmd-E | `--feeds` | Preview a row, step, resume after an edit by hand. (GX-005) |
 | 32 | Control Surfaces (Superficies de control) | Ctrl-Opt-Cmd-J | `--surfaces` | Learn and bind a control (sitting 4). |
@@ -1312,7 +1312,7 @@ Rows: RC-014, OR-017, RC-006.
 
 Row: RC-009.
 
-**Already proven.** Real programs: `vmix_daemon.sh`, `vmix_compat.sh`, `vmix_clients.sh` and `vmix_desks.sh` passed three times in a row: Companion's module, node-vmix, a client written from the public pages, and vMix's own example scripts. 662 of 775 function names are mapped, 113 are refused with a reason; some of the mapped ones ran only against a probe. Not one comparison with a real vMix.
+**Already proven.** Real programs: `vmix_daemon.sh`, `vmix_compat.sh`, `vmix_clients.sh` and `vmix_desks.sh` passed three times in a row: Companion's module, node-vmix, a client written from the public pages, and vMix's own example scripts. 673 of 775 function names are mapped, 102 are refused with a reason; some of the mapped ones ran only against a probe. Not one comparison with a real vMix.
 
 **Steps**
 
@@ -1603,13 +1603,13 @@ Where a limit names something that is still engineering work, the row cannot pas
 |---|---|---|---|---|
 | IN-001 | Local camera/capture inputs at SD, HD, UHD; common progressive and int | exercised | 1.5, 3.1 | P: 10 of 10 replugs return within 10 s with the same input ID; S: sound within 20 ms |
 | IN-002 | Vendor capture adapters through the FreeMix capture SDK: Blackmagic, A | adapter | 3.1, 3.2, 3.3; AJA and Bluefish444 adapters are engineering work | P: 5 of 5 pulled cables are reported within 2 s and come back within 10 s; every unsupported feature refused by name |
-| IN-003 | Video files and growing files | exercised | 12.3 (growing files); end triggers are engineering work | S: position exact to the frame, in 20 of 20 seeks; no skipped picture while the file grows for 4 h |
+| IN-003 | Video files and growing files | exercised | 12.3 (growing files); a new file of the same size under the same input is engineering work | S: position exact to the frame, in 20 of 20 seeks; no skipped picture while the file grows for 4 h |
 | IN-004 | Common containers/codecs: MP4, MOV, MKV, MXF, MPEG-TS, AVI and license | exercised | needs no sitting: engineering work left (raw AAC start, other colour spaces and metadata) | S: size, rate, colour, rotation, channels and interlace of every golden file as `ffprobe` tells them, 0 differences |
 | IN-005 | Audio files and multichannel audio-only devices | exercised | 5.1, 1.6 | S: every channel where the map says, 0 mixed; C: gap 0 samples in `audio_patch.sh`; P: drift below 1 ms over 2 h |
-| IN-006 | Media List input | exercised | 1.1 page 28; lengths and search in Studio are engineering work | P: lengths within one frame; 50 automatic changes in order, none black |
+| IN-006 | Media List input | exercised | 1.1 page 28 | P: lengths within one frame; 50 automatic changes in order, none black |
 | IN-007 | DVD/menu input where platform and licensing allow | exercised | 8.7 | P: 3 discs of 3, every menu button reached; judge Operator for subtitles and aspect |
 | IN-008 | Still image and solid color/bars | exercised | 1.4 | S: 0 uploads for each frame of a still; P: PSNR to the Linux picture 45 dB or more |
-| IN-009 | Photo/slideshow input | exercised | 12.2; thumbnails are engineering work | P: 1,000 photos, 0 skipped pictures, 0 missing without a name |
+| IN-009 | Photo/slideshow input | exercised | 1.1 page 38, 12.2; a list of all slides in Studio is engineering work | P: 1,000 photos, 0 skipped pictures, 0 missing without a name |
 | IN-010 | Image sequence and stinger input | exercised | 12.2 | S: same pictures in 3 of 3 runs; 0 skipped |
 | IN-011 | Local display/window/application capture with optional audio | exercised | 1.5; Windows capture and 4K speed are engineering work | S: crop and cursor right, 10 of 10 changes of size survived; P: 0 repeated pictures for more than 100 ms while the target moves |
 | IN-012 | Remote desktop capture agent | exercised | 7.2, 1.5, 11; Windows agent is engineering work | S: sound within 20 ms; P: delay below 250 ms on a cable, reported delay within 50 ms of the film, back within 10 s; judge Security |
@@ -1624,7 +1624,7 @@ Where a limit names something that is still engineering work, the row cannot pas
 | IN-021 | Virtual set | exercised | 3.4, 12.2 | 0 skipped pictures in 10 min; judge Graphics for edges, shadow and movement |
 | IN-022 | Video delay | exercised | 3.4, 12.2 | S: sound within 20 ms; the delay exact to the frame, 10 of 10 |
 | IN-023 | Secondary Mix input | exercised | 5.1, 12.2 | S: 15 mixes at once, 0 skipped pictures in 10 min |
-| IN-024 | Program/preview-as-input | exercised | needs no sitting: engineering work left (creation through the catalogue, proof in the daemon) | S: a loop is refused or one frame late, never more; 10 of 10 |
+| IN-024 | Program/preview-as-input | exercised | 1.1 page 6 (creation in Studio) | S: a loop is refused or one frame late, never more; 10 of 10 |
 | IN-025 | Virtual inputs/aliases | exercised | 3.1 | S: 0 effects of a change in one alias on the other, for each of the five properties |
 | IN-026 | Input lifecycle | exercised | 1.1 page 39, 3.1, 12.3 | S: each of the 11 actions done and undone once on air; 0 pictures of another source |
 | IN-027 | Per-input triggers | exercised | 1.1 page 24 | S: each of the 12 triggers fires exactly once, within 1 frame of its moment |
@@ -1637,8 +1637,8 @@ Where a limit names something that is still engineering work, the row cannot pas
 | SW-004 | Fade to black and T-bar | exercised | 4, 6.1 | S: full back and forth on the bar ends at exactly 0 and 1; P: no step above 2 % of its way |
 | SW-005 | Eight overlay channels | exercised | 1.1 page 25 | S: 8 channels at once, 0 skipped; each output holds only its own, 0 errors |
 | SW-006 | Layer designer | exercised | 1.1 page 8 | S: number and picture agree within 1 pixel; judge Operator for the mouse and the trackpad |
-| SW-007 | Video effects | exercised | 3.4; controls in Studio are engineering work | S: every control changes the picture as its number says, C: within 2 of 255 of FFmpeg's; judge Colour |
-| SW-008 | Keying | adapter | 3.4; estimate and polygon matte controls are engineering work | 0 skipped pictures at 1080p30; judge Graphics for hair, glass and shadow |
+| SW-007 | Video effects | exercised | 1.1 page 8, 3.4 | S: every control changes the picture as its number says, C: within 2 of 255 of FFmpeg's; judge Colour |
+| SW-008 | Keying | exercised | 1.1 page 8, 3.4; dragging the points of a matte on the picture is engineering work | 0 skipped pictures at 1080p30; judge Graphics for hair, glass and shadow |
 | SW-009 | 4:4:4 32-bit-class processing parity; canonical float FreeMix pipeline | adapter | 6.3, 1.4, 12.2; 8-bit paths are engineering work | S: 0 unintended changes; P: within 1 of 255 (8 bits) and 2 of 1,023 (10 bits) on bars and ramps; Metal to CPU PSNR 45 dB or more |
 | SW-010 | Color monitoring | exercised | 6.3; full-raster analysis is engineering work | P: within 2 % of a calibrated scope on bars at 100 % and 75 %; judge Colour |
 | SW-011 | Two independent multiviews | exercised | 6.2; meter choice is engineering work | S: 2 walls with their own order; P: tally on the wall within 100 ms; labels read at 3 m by judge Operator |
@@ -1646,9 +1646,9 @@ Where a limit names something that is still engineering work, the row cannot pas
 | SW-013 | Production clocks | exercised | 1.1 page 18 | P: within 1 frame of a reference clock after 24 h, and over a change to summer time |
 | SW-014 | Safe areas and aspect guides | adapter | needs no sitting: engineering work left (custom guides, guides on multiview and browser monitors, routing) | S: 0 guides on Program or a recording; the guides within 1 pixel of SMPTE ST 2046-1 |
 | SW-015 | Vertical and arbitrary canvas production | exercised | 12.2; responsive scenes are engineering work | S: 1080x1920 at 60 pictures, 0 skipped in 10 min; judge Operator for the crop |
-| SW-016 | Snapshot and freeze/live-pause | adapter | needs no sitting: engineering work left (lossless snapshot command, proof of resumed sound) | S: the still equals the picture on air, 0 bytes of difference; sound within 20 ms after the end of a freeze |
+| SW-016 | Snapshot and freeze/live-pause | exercised | needs no sitting: engineering work left (a button for stills in Studio, the cost of stills under load) | S: the still equals the picture on air, 0 bytes of difference; sound within 20 ms after the end of a freeze |
 | SW-017 | Undo/redo and padlock | exercised | needs no sitting: engineering work left (test of all edits over a reconnection) | S: 100 random edits undone to the same project, 0 differences; 0 edits of a locked input |
-| SW-018 | Flatten layers | model | needs no sitting: engineering work left (no renderer reads the mark; report of memory and quality cost) | S: the flattened picture within 1 of 255 of the layers; its cost shown |
+| SW-018 | Flatten layers | exercised | 1.1 page 8; the cost beside the mark and the mark in linear light are engineering work | S: the flattened picture within 1 of 255 of the layers; its cost shown |
 | SW-019 | Color grading suite | exercised | 1.2 | C: within the limits of `grade_daemon.sh`; judge Colour for wheels, curves and the split view |
 | GX-001 | Text/image/shape title templates | exercised | 1.1 pages 9 and 29 | S: 0 texts cut off in 20 titles with long names; judge Graphics |
 | GX-002 | Animated title designer | exercised | 1.1 page 29, 1.4 | S: every key on its frame; 0 skipped pictures; judge Graphics for easing |
@@ -1657,7 +1657,7 @@ Where a limit names something that is still engineering work, the row cannot pas
 | GX-005 | Data-to-title mapping | exercised | 1.1 page 31 | S: 0 wrong cells in 100 steps; the preview equals the air |
 | GX-006 | Browser title/editor control | exercised | 2.2 | S: of two editors at once exactly one wins, 20 of 20; P: on air within 500 ms |
 | GX-007 | Telestrator | exercised | 2.3 | P: a stroke on Program within 150 ms (median) and 300 ms (worst); 0 lost strokes; ten buttons work |
-| GX-008 | Import pipeline | exercised | 8.6; filters, patterns and text are engineering work | S: 0 parts missing without a warning in 10 drawings; judge Graphics compares |
+| GX-008 | Import pipeline | exercised | 1.1 page 29, 8.6 | S: 0 parts missing without a warning in 10 drawings; judge Graphics compares |
 | GX-009 | Key/fill graphics output | exercised | 3.2 | S: key and fill never apart by a frame in 1 h, on a downstream keyer |
 | GX-010 | Social moderation companion | exercised | 8.5, 7.1 | S: 0 messages on air without approval; each platform for 1 h; back by itself |
 | GX-011 | Keyframe animation editor | exercised | 1.1 page 12, 1.4; own presets are engineering work | S: scrubbed and played picture are the same at 20 of 20 places; judge Graphics |
@@ -1697,7 +1697,7 @@ Where a limit names something that is still engineering work, the row cannot pas
 | RC-006 | Activators/tally feedback | exercised | 4, 7.4; GPIO is engineering work | P: light within 100 ms; right again within 2 s after a cable is pulled |
 | RC-007 | Web controller | exercised | 2.2, 11 | P: each action seen on the page within 500 ms; judges Operator and Security |
 | RC-008 | HTTP/WebSocket API | exercised | 12.2 (scene `sockets`); otherwise engineering work (independent clients) | S: two clients by other authors, 0 lost events in 1 h, repeated keys act once |
-| RC-009 | vMix API compatibility adapter | adapter | 8.1; 113 functions are refused | S: 100 % of the mapped functions act or refuse with a reason; judge Operator, who knows vMix |
+| RC-009 | vMix API compatibility adapter | adapter | 8.1; 102 functions are refused | S: 100 % of the mapped functions act or refuse with a reason; judge Operator, who knows vMix |
 | RC-010 | Macros and scripts | adapter | 1.1 page 35 | S: 0 steps out of order in 100 runs; stop within 1 s |
 | RC-011 | Sandboxed scripting | exercised | 11 | judge Security; C: 0 failed checks in `wasm_spec.sh` |
 | RC-012 | Project presets and bundles | exercised | 1.1 project picker; append is engineering work | S: a bundle opens on another machine with 0 missing files; judge Operator for the picker |
@@ -1712,14 +1712,11 @@ Where a limit names something that is still engineering work, the row cannot pas
 
 # Contradictions found
 
-An earlier version of this document listed 28 places where `gap` in `roadmap.toml` was behind the tree. The ledger was rewritten on 24 December (`40ec0db4`, `fb48288b`), and the words quoted there are gone from it, with these exceptions:
+An earlier version of this document listed 28 places where `gap` in `roadmap.toml` was behind the tree. The ledger was rewritten on 24 December (`40ec0db4`, `fb48288b`), and the words quoted there are gone from it. The last two, in GX-006 and RC-014, were corrected on 28 December 2026.
 
-| Row | `roadmap.toml` says | The tree says |
-|---|---|---|
-| GX-006, RC-014 | "That ran through a probe" | `web_daemon_http.sh` and `web_daemon_https.sh` use the real daemon. |
+Three more, not in `roadmap.toml`:
 
-Two more, not in `roadmap.toml`:
-
+- Sitting 4, step 7, asks for a T-bar on a controller, and its list of things to bring names a MIDI T-bar. No control surface can move the T-bar: a fader drives a strip, a bus, Master, an aux bus or a strip group (`SurfaceFader` in `blood/pkgs/automation/surface_config.blood`). Until that exists, do the step with the T-bar on Studio's page Secondary Mixes.
 - `adapter_daemon.sh` proves that the AJA and Bluefish444 programs only shake hands and refuse with the word `driver`; the release leaves both out.
 - `blood/tools/package/macos/layout.tsv` lists the other files besides the three that `studio-bundle` writes. `package.py app` adds them (step 2 of 1.9). Verify the signed AV worker can load the required libraries under the hardened runtime. The bundle does not include FFmpeg or grant a library validation exception.
 
