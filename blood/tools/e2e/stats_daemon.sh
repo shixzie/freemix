@@ -1,9 +1,11 @@
 #!/bin/sh
 # Statistics, alert rules, the signed webhook and the support bundle of the real daemon on this machine's kernel.
 . tools/e2e/lib.sh
-# The most that the cheapest of five samples may cost, in microseconds. A development build on a busy machine needed 2,300 to
-# 2,600, so this is ten times that. It becomes ten times what the optimised daemon needs once that is measured.
-STATS_COST_LIMIT_US="${STATS_COST_LIMIT_US:-25000}"
+# What a sample may cost, in microseconds. The optimised daemon needs about 930 for one, a development build on a busy machine 2,300
+# to 2,600. One sample in five also reads the whole process table (CHILD_SCAN_NS): 15,000 optimised, up to 35,000 otherwise, and
+# more on a machine with more processes. The limits are about ten times what the optimised daemon needs. With 1 each must fail.
+STATS_COST_LIMIT_US="${STATS_COST_LIMIT_US:-9000}"
+STATS_SCAN_LIMIT_US="${STATS_SCAN_LIMIT_US:-150000}"
 need curl python3 openssl setpriv
 need_binary freemixd
 need_binary freemix-cli
@@ -17,7 +19,7 @@ STORE=/etc/ssl/certs/ca-certificates.crt
 TRUSTED=""
 inside() { # The second run, beside this one, which only waits and passes on that it is told to end.
     set --
-    for name in PATH HOME LANG TMPDIR XDG_RUNTIME_DIR XDG_STATE_HOME FM_BIN FM_WORK STATS_COST_LIMIT_US; do
+    for name in PATH HOME LANG TMPDIR XDG_RUNTIME_DIR XDG_STATE_HOME FM_BIN FM_WORK STATS_COST_LIMIT_US STATS_SCAN_LIMIT_US; do
         eval "[ -z \"\${$name:-}\" ] || set -- \"\$@\" \"$name=\$$name\""
     done
     SECOND=""
@@ -118,19 +120,24 @@ python3 -c 'import json,sys
 d=json.load(open(sys.argv[1])); print("one sample costs", d["cost_us"], "us; one more encode:", d["extra"]["answer"], d["extra"]["reason"])
 for x in d["rows"]: print("  ", x["metric"], x.get("subject",""), x.get("value"), x["unit"], x.get("missing") or "")' "$OUT"
 
-# A busy machine makes some of the samples slow, seldom all five, so the cheapest one is judged.
+# A busy machine makes some of the samples slow, seldom all of them. So the cheapest one is judged, and of those that read the
+# process table the cheapest too: that is the dearest of each five in a row.
 : >"$FM_WORK/costs"
 tries=0
-while [ "$(sort -u "$FM_WORK/costs" | wc -l)" -lt 5 ]; do
-    tries=$((tries + 1)); [ "$tries" -le 150 ] || fail "five different samples within 150 reads: $(sort -u "$FM_WORK/costs" | tr '\n' ';')"
+while [ "$(sort -nu -k 1,1 "$FM_WORK/costs" | wc -l)" -lt 15 ]; do
+    tries=$((tries + 1)); [ "$tries" -le 300 ] || fail "15 different samples within 300 reads: $(sort -nu -k 1,1 "$FM_WORK/costs" | tr '\n' ';')"
     cli stats
     python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["at_ms"], d["cost_us"])' "$OUT" >>"$FM_WORK/costs"
     sleep 0.4
 done
-COST=$(sort -u "$FM_WORK/costs" | awk '{ print $2 }' | sort -n | head -n 1)
-echo "five samples cost $(sort -u "$FM_WORK/costs" | awk '{ printf "%s ", $2 }')us, the cheapest $COST us"
+COSTS=$(sort -nu -k 1,1 "$FM_WORK/costs" | awk '{ print $2 }')
+COST=$(echo "$COSTS" | sort -n | head -n 1)
+SCAN=$(echo "$COSTS" | awk '$1 > most { most = $1 } NR % 5 == 0 { print most; most = 0 }' | sort -n | head -n 1)
+echo "samples cost $(echo "$COSTS" | tr '\n' ' ')us; the cheapest $COST us, the cheapest with the process table $SCAN us, $(ls /proc | grep -c '^[0-9]') processes here"
 [ "$COST" -le "$STATS_COST_LIMIT_US" ] || fail "a sample costs at least $COST us, over $STATS_COST_LIMIT_US"
 pass "a sample costs no more than $STATS_COST_LIMIT_US us"
+[ "$SCAN" -le "$STATS_SCAN_LIMIT_US" ] || fail "a sample with the process table costs at least $SCAN us, over $STATS_SCAN_LIMIT_US"
+pass "a sample that reads the process table costs no more than $STATS_SCAN_LIMIT_US us"
 
 cli alerts test
 if [ -n "$TRUSTED" ]; then
@@ -145,9 +152,13 @@ if [ -n "$TRUSTED" ]; then
     heard 'all(r["signed"] and r["fresh"] for r in rows)' || fail "every message is signed and fresh"
     pass "a firing rule reaches the receiver, signed and fresh"
 else
-    sleep 4
-    [ ! -s "$HEARD" ] || fail "a receiver that nobody trusts was told something"
+    # Up to 20 s: a connection alone may take 5.
+    tries=0
     cli alerts
+    until [ "$(field "$OUT" 'd["webhook"].get("last_error")')" = tls ] || [ "$tries" -ge 100 ]; do
+        tries=$((tries + 1)); sleep 0.2; cli alerts
+    done
+    [ ! -s "$HEARD" ] || fail "a receiver that nobody trusts was told something"
     check "a receiver that nobody trusts is tried, refused and told nothing" "$OUT" 'd["webhook"]["last_error"] == "tls" and d["webhook"]["delivered"] == 0'
 fi
 cli alerts
