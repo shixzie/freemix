@@ -148,7 +148,8 @@ def attempt(label, url, secret, options, want):
     elif want == "any":
         right = not played and "ticks=0" in text and "Failed" in text
     else:
-        right = not played and any(word in text for word in want.split("|"))
+        # A stream that is lost while it plays has a reason too. Without consent nothing is opened, so nothing is counted.
+        right = not played and any(word in text for word in want.split("|")) and ("ticks=0 " in text or want == "InvalidSpec")
     lines = started()
     readers = sum("pipe:0" in line for line in lines)
     # Without consent nothing may be started at all. A refused login is not tried again while this runs, whatever the retries.

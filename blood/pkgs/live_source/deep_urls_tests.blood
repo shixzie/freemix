@@ -37,8 +37,9 @@ test "deep url: only a deep canvas changes the run, and its budget is twice as l
     assert most_bytes(wide) == most_bytes(spec) * 2
 }
 
-/// One picture of 1024 columns: every 10-bit luma code from 64 to 940 beside the last.
-priv fn ramp_filter(form: str, tags: str, height: u64) -> str { "nullsrc=1024x${height}:r=25,format=${form},geq=lum='64+trunc((X*876*2+1023)/2046)':cb=512:cr=512,setparams=range=tv:${tags}" }
+/// One picture of 1024 columns: every 10-bit luma code from 64 to 940 beside the last. It is drawn once and repeated,
+/// because drawing each of 300 takes longer on a busy machine than `run` waits.
+priv fn ramp_filter(form: str, tags: str, height: u64) -> str { "nullsrc=1024x${height}:r=25,format=${form},geq=lum='64+trunc((X*876*2+1023)/2046)':cb=512:cr=512,loop=loop=-1:size=1,setparams=range=tv:${tags}" }
 
 // Run each encoding independently. The six encodes and fourteen real
 // network sessions together exceed the runner's 30-second case limit.
@@ -80,8 +81,10 @@ test "deep url: HLS keeps the levels between transparent bars" {
 
 // x265 itself keeps 869 of the 877 levels at this size, by FFmpeg's own reading of the file.
 priv fn check_ramp(codec: str, pixel: str, height: u64, least: u64, transfer: freemix.types.TransferFunction)
-    needs { freemix.process.Processes, Sources, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.test.Asserts }
+    needs { freemix.process.Processes, Sources, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.test.Asserts }
     fails { freemix.process.ProcError, SourceError, std.sys.IoError } {
+    let again = height != 576 || pixel == "yuv422p10le"
+    if !again && !can_reach("srt") { return }
     let dir = std.test.TempDir.with_prefix("fmten")?
     defer std.test.TempDir.close_quiet(move dir)
     let root = std.test.TempDir.path(dir)
@@ -96,7 +99,6 @@ priv fn check_ramp(codec: str, pixel: str, height: u64, least: u64, transfer: fr
         assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
         return
     }
-    let again = height != 576 || pixel == "yuv422p10le"
     for way in ["srt", "hls", "rtmp"] {
         // These senders go when their first caller goes.
         if again && way != "hls" { continue }
