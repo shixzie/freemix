@@ -200,6 +200,7 @@ test "device reserve: what is reported as missing is what was silent, also in a 
                 for num in [30u64, 60] {
                     for k in 0..8u64 {
                         let r = RsvRig {}
+                        let waited: u64 = 0
                         let phase = k * piece / 8
                         let until = 8 * RATE + hold
                         let gone = if lost { rsv_made(until, piece, phase, 0) - rsv_made(8 * RATE, piece, phase, 0) } else { 0 }
@@ -208,9 +209,12 @@ test "device reserve: what is reported as missing is what was silent, also in a 
                             let made = if at < 8 * RATE { rsv_made(at, piece, phase, 0) } else if at < until { rsv_made(8 * RATE, piece, phase, 0) }
                                 else { rsv_made(at, piece, phase, 0) - gone }
                             rsv_arrive(mut r, at, made, RESERVE)
+                            if at == 8 * RATE { waited = r.fill }
                             rsv_pull(mut r, RATE / num, RESERVE)
                         }
-                        assert r.clock.missing == r.silent && r.silent > 0 && r.clock.primed
+                        assert r.clock.missing == r.silent && r.clock.primed
+                        // Nothing is silent only where as much sound waited as was held up, and then came after all.
+                        assert r.silent > 0 || (!lost && waited >= hold)
                     }
                 }
             }
