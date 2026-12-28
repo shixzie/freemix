@@ -178,8 +178,7 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>,
     let plain = field(query, "plain") == "1"
     let ctx = Context { path: current.clone(), es, live, csrf: session.csrf.clone(), paired, deck, focus, offset: std.num.parse_u64(field(query, "offset")) ?? 0, done: field(query, "done") == "1",
         push: current == "/tally" && !posting && !plain && TallyDesk.enabled(), plain: plain && TallyDesk.enabled(), preview: WebPreviews.enabled() }
-    let res = if ctx.path == ROOM && !posting { room_open(ctx, room, web, session.token) } else if ctx.path == LISTEN && !posting { listen_page(ctx, session.token) } else { answer(ctx, session, web, form, posting) }
-    if path == "/action" && res.status == 503 { return unsure(es, origin_page(form, deck)) }
+    let res = sure_or_not(if ctx.path == ROOM && !posting { room_open(ctx, room, web, session.token) } else if ctx.path == LISTEN && !posting { listen_page(ctx, session.token) } else { answer(ctx, session, web, form, posting) }, path, form, es, deck)
     if resumed {
         let fresh = set_cookie(move res, COOKIE, session.key, TTL)
         return set_cookie(move fresh, DEVICE, session.token, DEVICE_TTL)
