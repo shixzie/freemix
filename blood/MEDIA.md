@@ -103,10 +103,11 @@ Two kinds that need no scaling keep their color half a pixel late: 8-bit 4:2:2
 files, because moving it would take 2.3 ms, and 4:2:0 files of odd width.
 
 SRT, UDP, RTMP and HLS inputs are read as left-sited. A stream of the canvas's
-own size takes 1.4 ms more for each 1080p picture in 8-bit 4:2:0, and up to
-3 ms in 10-bit 4:2:2. A stream that is scaled takes less time than before; it
-then keeps half as many lines of color as the canvas has, like any 4:2:0
-picture of that size. RTSP and other web addresses are read as centered,
+own size takes 1.4 ms more for each 1080p picture in 8-bit 4:2:0, 2.2 ms in
+10-bit 4:2:0 and up to 3 ms in 4:2:2. A stream that is scaled takes less time
+than before, except in 10-bit 4:2:0, which takes up to 4 ms more. It then
+keeps half as many lines of color as the canvas has, like any 4:2:0 picture
+of that size. RTSP and other web addresses are read as centered,
 because they can be Motion JPEG cameras.
 
 Recordings, ISO files, replays and saved clips made by a FreeMix without this
