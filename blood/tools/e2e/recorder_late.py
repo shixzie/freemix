@@ -2,6 +2,13 @@
 each file tells which part of the show it holds and whether its sound belongs to its pictures."""
 import glob, json, os, re, signal, subprocess, sys, threading, time, urllib.request
 
+# The daemon's times that the limits below stand on:
+#   8.5 s   a stopped encoder is refused more: SINK_BACKLOG_S of 8 s and a queue of half a second at 640x360. Limit here 20 s.
+#   16 s    after that its file is given up: drain_ms of 15 s and 1 s until SIGKILL (END_ENCODER). Limit here 25 s.
+#   1 s     the wait after a crash, twice as long after each one that follows soon: 2, 4, 8 s (late_wait_ms). 8 s are given for the first.
+#   18 s    the daemon's end waits no longer for its files (service_outputs). Limit here 60 s.
+# A recording pauses while LATE_FILES = 2 files are late and a third is refused. Stopped encoders do not reach that: the first file is
+# gone at 16 s, the third is refused at 17 s. Only the unit tests cover the pause.
 CAMERA = 3  # the third row of `last` and `stem` in the case of a camera
 
 sys.path.insert(0, "tools/e2e")
@@ -146,6 +153,23 @@ def start(size, *more):
     return d
 
 
+def alone(case):
+    """Runs a case and leaves no daemon or encoder of it to the next one, whichever way it ends."""
+    try:
+        case()
+    finally:
+        for d in show.DAEMONS:
+            if d.p.poll() is None:
+                left = d.encoders()
+                d.p.kill()
+                d.p.wait()
+                for pid in left:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+
+
 def running(d):
     return [r["state"] for r in d.recorders()] == ["recording"] * 2
 
@@ -188,48 +212,39 @@ def stopped():
     check("the other recorder made one whole file", len(judge_other[0]) == 1 and not judge_other[2], judge_other[0])
 
 
-def paused():
-    """The daemon ends while a recording waits for its late files: the closing log counts the wait, not one tick."""
+def waiting():
+    """The daemon ends while a recording waits for its next file: the closing log counts that wait too, not one tick of it."""
     d = start((640, 360))
     if not d.until("both recorders run", lambda: running(d) and len(d.encoders()) == 2, 20):
         return
     time.sleep(3)
-    other, held, said = d.encoders()[1], [], []
+    other = d.encoders()[1]
+    mine = lambda: [pid for pid in d.encoders() if pid != other]
 
-    def waits():
-        # Every encoder but the other recorder's is stopped as soon as it runs.
-        for pid in d.encoders():
-            if pid != other and pid not in held:
-                os.kill(pid, signal.SIGSTOP)
-                held.append(pid)
+    def cuts():
         with open(d.log) as f:
-            said[:] = re.findall(r"FREEMIXD_RECORDER_PAUSED\tv=1\tslot=(\d+)", f.read())
-        return bool(said)
+            return re.findall(r"FREEMIXD_RECORDER_CUT\tv=1\tslot=(\d+)", f.read())
 
-    if not d.until("the recording pauses when all its files are late", waits, 30):
-        return
-    begun = time.time()
+    # The waits after four crashes soon after each other are 1, 2, 4 and 8 s. The last one is long enough to end the daemon in.
+    for n in range(1, 5):
+        if not d.until("encoder %d of the recording runs" % n, lambda: len(mine()) == 1, 15):
+            return
+        time.sleep(1)
+        os.kill(mine()[0], signal.SIGKILL)
+        if not d.until("crash %d is told" % n, lambda: len(cuts()) == n, 5):
+            return
+    begun, slot = time.time(), int(cuts()[-1])
     time.sleep(3)
-
-    def go_on():
-        for pid in held:
-            try:
-                os.kill(pid, signal.SIGCONT)
-            except OSError:
-                pass
-
+    row = d.recorders()[slot - 1]
     wait = time.time() - begun
-    # The late files may end once the show has.
-    later = threading.Timer(2, go_on)
-    later.start()
     code, seconds, log = d.end()
-    later.join()
-    check("a daemon that ends during a pause ends by itself", code != "killed", "%s after %.1f s" % (code, seconds))
-    cut = sum(int(n) for n in re.findall(r"FREEMIXD_RECORDER_CUT\tv=1\tslot=%s\t.*?missing_frames=(\d+)" % said[0], log))
-    line = re.findall(r"recorder %s: could not keep up: .*, (\d+) ticks lost" % said[0], log)
-    lost = int(line[0]) - cut if len(line) == 1 else -1
-    note("the pause ran for %.2f s; the closing log tells %s ticks, %d of them cut from files" % (wait, line, cut))
-    check("the closing log counts the pause up to the end", abs(lost - wait * FPS) <= FPS / 2, (lost, wait * FPS))
+    check("the daemon ends while the recording waits", row["state"] == "failed" and set(cuts()) == {str(slot)} and len(cuts()) == 4 and wait < 6, (row["state"], cuts(), round(wait, 2)))
+    check("it ends by itself", code != "killed", "%s after %.1f s" % (code, seconds))
+    line = re.findall(r"recorder %d: could not keep up: .*, (\d+) ticks lost" % slot, log)
+    known = row.get("dropped", 0) + row.get("cut", 0)
+    more = int(line[0]) - known if len(line) == 1 else -1
+    note("the last wait ran for %.2f s; %d ticks were counted before the end, the closing log tells %s" % (wait, known, line))
+    check("the closing log counts the wait up to the end", abs(more - wait * FPS) <= FPS, (more, wait * FPS))
 
 
 def camera():
@@ -366,11 +381,11 @@ try:
     if sys.argv[1] == "load":
         load()
     else:
-        stopped()
+        alone(stopped)
         judge_can_fail()
-        paused()
-        camera()
-        full()
+        alone(waiting)
+        alone(camera)
+        alone(full)
 finally:
     for d in show.DAEMONS:
         if d.p.poll() is None:

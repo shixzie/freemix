@@ -27,7 +27,8 @@ priv fn output_failed(mut d: Destination, fault: str, now_ms: u64, code: freemix
         if d.alternate is .Some(_) { d.status.backup = !d.status.backup }
         d.status.state = "waiting_to_reconnect"
     } else {
-        // A recording that gives up while it waits for its next file lacks the wait and this tick.
+        // A recording that gives up with no file open lacks this tick, and those before it that no file got: a wait for the
+        // next file, or ticks that the show skipped. One whose file is still open is counted by that file.
         let end = d.tick + 1
         if d.status.desired { note_open_hole(mut d, end) }
         d.latched = true
