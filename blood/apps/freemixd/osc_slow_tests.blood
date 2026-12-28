@@ -1,0 +1,102 @@
+namespace freemixd_main
+
+// OSC triggers on a disk that finishes a command only when the test says so.
+
+priv struct OscDiskState {
+    held: Option<(freemix.ingress.CallerContext, freemix.protocol.CommandMessage)> = .None
+    done: Option<Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>> = .None
+    slow: bool = false
+}
+
+priv service OscDisk {
+    fn slow(on: bool)
+    /// The disk finishes what waits. Whether anything did.
+    fn land() -> bool
+}
+
+priv fn osc_disk() -> std.sync.Mutex<OscDiskState> { std.sync.Mutex.new(OscDiskState {}) }
+
+/// A disk that finishes one trigger when the test says so. Nobody may hold the show for it.
+priv layer OscSlow: freemix.ingress.Authority, OscDisk needs { freemix.ingress.Authority } {
+    let state: std.sync.Mutex<OscDiskState> = osc_disk()
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } {
+        state.with { mut s =>
+            if !s.slow { return freemix.ingress.Authority.submit(caller, cmd)? }
+            s.held = .Some((caller, cmd.clone()))
+            fail freemix.ingress.AuthorityError.Pending
+        }
+    }
+    fn linger(_caller: freemix.ingress.CallerContext, _cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } {
+        assert false
+        fail freemix.ingress.AuthorityError.Pending
+    }
+    fn outcome(_caller: freemix.ingress.CallerContext, _cmd: freemix.protocol.CommandMessage, last: bool) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } {
+        state.with { mut s =>
+            if s.done.take() is .Some(answer) { return answer? }
+            if last { fail freemix.ingress.AuthorityError.OutcomeUnknown { detail: freemix.ingress.PENDING_WORDS } }
+            fail freemix.ingress.AuthorityError.Pending
+        }
+    }
+    fn slow(on: bool) { state.with { mut s => s.slow = on } }
+    fn land() -> bool {
+        state.with { mut s =>
+            let .Some((caller, cmd)) = s.held.take() else { return false }
+            s.done = .Some(try freemix.ingress.Authority.submit(caller, cmd))
+            true
+        }
+    }
+    fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
+        fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.handshake(caller, req)? }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.snapshot()? }
+    fn events_page(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        freemix.ingress.Authority.events_page(after_revision, max_batches)?
+    }
+}
+
+test "osc receiver: a trigger on a slow disk is counted when its answer comes, and holds nobody up" {
+    provide { OscWire.Memory, std.sys.MemFs, freemix.control.ControlMemoryRig } {
+        provide { OscSlow } { provide { OscNet } {
+            provide { OscReceiver.Live(osc_config()) } {
+                let input = freemix.ingress.Authority.snapshot()?.inputs[1].input
+                let revision = osc_save(1, "cut-to", .Input(input), true)?
+                let _ = OscReceiver.open()?
+                OscDisk.slow(true)
+                let quiet = OscReport { port: .Some(9_100) }
+                assert osc_hear(osc_press("cut-to", "a", revision, "-", .None)?.view_of(), 100) == .None && OscReceiver.report() == quiet
+                // Sent again, it is still the same one trigger.
+                assert osc_hear(osc_press("cut-to", "a", revision, "-", .None)?.view_of(), 200) == .None && OscDisk.land()
+                OscReceiver.poll_once(300)
+                assert OscReceiver.report().last == .Some(.Accepted) && OscReceiver.report().accepted == 1
+                assert freemix.ingress.Authority.snapshot()?.desired_program == input
+                // Refused when its turn came.
+                assert osc_hear(osc_press("cut-to", "b", revision, "-", .None)?.view_of(), 400) == .Some(.Accepted) && OscDisk.land()
+                OscReceiver.poll_once(500)
+                assert OscReceiver.report().last == .Some(.Refused(.Rejected)) && OscReceiver.report().refused == 1
+                // Never answered.
+                let _ = osc_hear(osc_press("cut-to", "c", revision + 1, "-", .None)?.view_of(), 600)
+                for now in 1..=21 { OscReceiver.poll_once(600 + now * 500) }
+                let report = OscReceiver.report()
+                assert report.last == .Some(.Unknown) && report.accepted == 1 && report.refused == 1
+            }
+        } }
+    }
+}
+
+test "hostile: only so many OSC triggers wait for the disk at once" {
+    provide { std.sys.MemFs, freemix.control.ControlMemoryRig } {
+        provide { OscSlow } {
+            let input = freemix.ingress.Authority.snapshot()?.inputs[1].input
+            let revision = osc_save(1, "cut-to", .Input(input), true)?
+            OscDisk.slow(true)
+            let heard = OscState {}
+            for n in 0..OSC_WAITING { assert osc_fire(mut heard, OscTrigger { name: "cut-to", request: "n${n}", revision, selected: .None, sequence: .None }, 0) is .None }
+            assert osc_fire(mut heard, OscTrigger { name: "cut-to", request: "more", revision, selected: .None, sequence: .None }, 0) == .Some(.Refused(.Busy))
+            assert osc_fire(mut heard, OscTrigger { name: "cut-to", request: "n0", revision, selected: .None, sequence: .None }, 0) is .None && heard.waiting.len() == OSC_WAITING
+            osc_collect(mut heard, OSC_WAIT_MS)
+            assert heard.waiting.is_empty() && heard.report.last == .Some(.Unknown)
+        }
+    }
+}
