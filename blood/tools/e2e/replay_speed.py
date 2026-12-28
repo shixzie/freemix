@@ -10,6 +10,8 @@ STORED = (101, 102)  # The worker that plays has these to store at the same time
 SIZE = (1280, 720)
 DECK, CAM = 120, 101
 MARK, MARK_WITHIN = b'FMXEND01', 2  # First bytes of a segment's end mark (pkgs/replay_io/format.blood), and the bound in seconds.
+HOLD = os.environ.get("SPEED_HOLD") == "1"  # To see that the last play's checks can fail: it is held for a second.
+SOUND_APART_MS = 100  # Between the first new picture and the first sound of a play.
 SPEEDS = ((100, 1, 1), (50, 2, 1), (200, 1, 2))  # percent, times each picture is shown, step between pictures
 
 
@@ -108,6 +110,43 @@ def judge(shown, live, times, step):
     return len(got), [(n, had[n], due[n]) for n in sorted(set(had) | set(due)) if had[n] != due[n]], got == want
 
 
+def heard(program, camera, start, first, frames):
+    """A play's sound on Program against the camera's file, from the picture `start` of one and `first` of the other."""
+    hz, x, y = rx.CAMS[CAM], rx.sound(program), rx.sound(camera)
+    # A deck that stands is silent, so the tone tells when the sound began.
+    began = next((i for i in range(max(0, start - 15) * 1600, (start + 15) * 1600, 240) if rx.tone(x[i:i + 240], hz) > rx.TONE_PEAK / 2), None)
+    if began is None:
+        return None
+    pairs = []
+    for i in range(3 * 1600, (frames - 3) * 1600 - 960, 960):
+        pairs.append(tuple(rx.wave(part[at * 1600 + i:at * 1600 + i + 960], hz) for part, at in ((x, start), (y, first))))
+    # Sound and picture may be apart by the same time all along. Left out or repeated sound changes that time.
+    shift = sum(a * b.conjugate() for a, b in pairs)
+    shift /= abs(shift) or 1
+    other = max(rx.tone(x[(start + 3) * 1600:(start + frames - 3) * 1600], v) for c, v in rx.CAMS.items() if c != CAM)
+    return began / 48 - start * 1000 / rx.FPS, len(pairs), max(abs(a - b * shift) for a, b in pairs), min(abs(a) for a, _ in pairs), other
+
+
+def play_recorded(d, saved):
+    """Plays the 5 s before `saved` once more, now from the camera's file that is still being recorded."""
+    m = d.session()
+    at = rx.number(m["start_timecode"]) + round((saved - m["start_unix_ms"] / 1000 - 5.5) * rx.FPS)
+    known = {e["id"] for e in d.status()["events"]}
+    r = d.do("replay", "capture-recorded", m["session"], rx.label(at), rx.label(at + 5 * rx.FPS), "--inputs", CAM, "--name", "recorded")
+    new = [e for e in d.status()["events"] if e["id"] not in known]
+    if not rx.check("an event is made of the file that is still being recorded", r.returncode == 0 and len(new) == 1, r.stderr[-200:]):
+        return
+    d.do("replay", "cue", DECK, new[0]["id"], "--angle", CAM)
+    time.sleep(1.5)
+    d.do("replay", "play", DECK, "--speed", 100)
+    if HOLD:
+        time.sleep(2)
+        d.do("replay", "pause", DECK)
+        time.sleep(1)
+        d.do("replay", "play", DECK, "--speed", 100)
+    time.sleep(6)
+
+
 def one(turn):
     if shutil.disk_usage(rx.WORK).free < 14 << 30:
         raise SystemExit("replay_speed needs 14 GiB of free disk")
@@ -123,6 +162,7 @@ def one(turn):
         # An input shows its first picture for a while and then catches up. That is not what is judged here.
         time.sleep(6)
         d.do("replay", "capture-last", 5)
+        first_saved = time.time()
         known = {e["id"] for e in d.status()["events"]}
         event = max(known)
         d.do("replay", "cue", DECK, event, "--angle", CAM)
@@ -146,6 +186,8 @@ def one(turn):
         marks.stop()
         rx.check(f"{turn}: every stored segment has its end mark within {MARK_WITHIN} s, also during a play", len(marks.lags) >= 26 and not marks.open and max(marks.lags.values()) <= MARK_WITHIN,
                  f"{len(marks.lags)} segments, longest {max(marks.lags.values(), default=0):.3f} s; an event saved and listed meanwhile took {max(saves) * 1000:.0f} ms at most, with two starts of the CLI")
+        if turn == 1:
+            play_recorded(d, first_saved)
         rx.check(f"{turn}: the daemon ends in order", d.stop() == 0)
         m = d.session()
     finally:
@@ -156,20 +198,33 @@ def one(turn):
             d.p.wait()
         shutil.rmtree(f"{d.dir}/store", ignore_errors=True)  # 7 GB of pictures.
     files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): f"{d.dir}/rec/{f['file']}" for f in m["files"]}
-    live = [n[1] for n in rx.file_numbers(files[CAM]) if n]
-    program = [n[1] for n in rx.file_numbers(files["Program"]) if n and n[0] == CAM]
+    live = [(i, n[1]) for i, n in enumerate(rx.file_numbers(files[CAM])) if n]
+    program = [(i, n[1]) for i, n in enumerate(rx.file_numbers(files["Program"])) if n and n[0] == CAM]
     plays, begin = [], 0
     for i in range(1, len(program) + 1):
-        if i == len(program) or program[i] < program[i - 1]:
-            if program[i - 1] > program[begin]:
+        if i == len(program) or program[i][1] < program[i - 1][1]:
+            if program[i - 1][1] > program[begin][1]:
                 plays.append(program[begin:i])
             begin = i
-    if not rx.check(f"{turn}: Program has all three plays", len(plays) == len(SPEEDS), f"{[len(p) for p in plays]}"):
+    # The one of a recorded file comes last, and only in the first launch.
+    cases = [("the store", *s) for s in SPEEDS] + [("a file that was still being recorded", 100, 1, 1)] * (turn == 1)
+    if not rx.check(f"{turn}: Program has all {len(cases)} plays", len(plays) == len(cases), f"{[len(p) for p in plays]}"):
         return
-    for shown, (percent, times, step) in zip(plays, SPEEDS):
-        count, odd, same = judge(shown, live, times, step)
-        rx.check(f"{turn}: at {percent} % every picture is shown as often as it should", same and count > 60 * times // step,
+    for play, (source, percent, times, step) in zip(plays, cases):
+        shown = [n for _, n in play]
+        count, odd, same = judge(shown, [n for _, n in live], times, step)
+        rx.check(f"{turn}: from {source} at {percent} % every picture is shown as often as it should", same and count > 60 * times // step,
                  f"{count} compared; {sum(h > w for _, h, w in odd)} too often, {sum(h < w for _, h, w in odd)} too seldom {odd[:6]}")
+    if turn == 1:
+        # From the last time that the deck showed its first picture to the first time that it showed its last one.
+        start = next(a[0] for a, b in zip(play, play[1:]) if b[1] != shown[0])
+        end = next(i for i, n in play if n == shown[-1])
+        got = heard(files["Program"], files[CAM], start, max(i for i, n in live if n == shown[0]), end - start)
+        if rx.check(f"{turn}: a recorded file is heard when it plays", got is not None):
+            late, count, apart, least, other = got
+            rx.check(f"{turn}: its sound begins with its pictures", abs(late) <= SOUND_APART_MS, f"{late:.0f} ms after them, at most {SOUND_APART_MS} apart")
+            rx.check(f"{turn}: its sound is the file's, whole and as loud", apart < 0.02 and count > 200, f"{count} pieces of 20 ms, differ by {apart:.4f} at most of {rx.TONE_PEAK}, least tone {least:.3f}")
+            rx.check(f"{turn}: no other camera is heard in it", other < 0.005, f"{other:.4f}")
 
 
 def main():
