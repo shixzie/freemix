@@ -513,7 +513,7 @@ def main():
     if unknown:
         raise SystemExit("no such scenario: " + " ".join(unknown))
     with open("/proc/cpuinfo") as f:
-        model = re.search(r"model name\s*:\s*(.*)", f.read())[1]
+        model = (re.search(r"model name\s*:\s*(.*)", f.read()) or [0, os.uname().machine])[1]
     where = "%s; %d of its %d virtual cores for the daemon and FFmpeg; no GPU" % (model, CPUS, os.cpu_count())
     print("machine: " + where, flush=True)
     done = []

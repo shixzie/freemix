@@ -1,6 +1,6 @@
 # Shared by the speed scripts of the linear renderer.
 machine() {
-    grep -m1 "model name" /proc/cpuinfo | cut -d: -f2; echo "cpus $(nproc), $(free -g | awk '/Mem:/{print $2}') GiB, avx2 $(grep -c -m1 avx2 /proc/cpuinfo), threads ${BLOOD_THREADS:-all}"
+    { grep -m1 "model name" /proc/cpuinfo || uname -m; } | cut -d: -f2; echo "cpus $(nproc), $(free -g | awk '/Mem:/{print $2}') GiB, avx2 $(grep -c -m1 avx2 /proc/cpuinfo), threads ${BLOOD_THREADS:-all}"
 }
 # Per cent of all CPUs in use over two seconds.
 usage() {
