@@ -127,12 +127,17 @@ priv fn agent_overlay_list(s: freemix.protocol.SnapshotMessage) -> AgentOverlayL
     AgentOverlayList { items }
 }
 
+/// A T-bar that somebody holds. `position` is what mixes.tbarMove takes.
+@derive(std.Json)
+priv struct AgentTBarView { effect: str, position: u32 }
+
 @derive(std.Json)
 priv struct AgentMixView {
     mix: u8
     program: Option<str>
     preview: Option<str>
     destination: Option<str> = .None
+    tbar: Option<AgentTBarView> = .None
     blackTarget: bool
     blackLevel: u16
 }
@@ -151,15 +156,30 @@ priv fn agent_mix_source(source: Option<freemix.protocol.WireSecondaryMixSource>
     }
 }
 
+priv fn agent_main_tbar(status: freemix.protocol.ManualTransitionStatus) -> Option<AgentTBarView> {
+    match status {
+        .Inactive => .None,
+        .Active { state } => .Some(AgentTBarView { effect: state.kind.token(), position: state.position.basis_points.to_u32() }),
+    }
+}
+
+/// The numerator of a held T-bar is in the same ten thousandths.
+priv fn agent_mix_tbar(row: freemix.protocol.WireSecondaryMixState) -> Option<AgentTBarView> {
+    if !row.manual { return .None }
+    let .Some(kind) = row.kind else { return .None }
+    .Some(AgentTBarView { effect: kind.token(), position: row.numerator })
+}
+
 priv fn agent_mix_list(s: freemix.protocol.SnapshotMessage) -> AgentMixList {
     let items: Vec<AgentMixView> = [AgentMixView {
         mix: 1, program: .Some("${s.realized_program.value}"), preview: .Some("${s.realized_preview.value}"),
+        tbar: agent_main_tbar(s.desired_manual_transition),
         blackTarget: s.desired_fade_to_black.target_active, blackLevel: s.realized_fade_to_black.position.numerator,
     }]
     for row in s.secondary_mix_states {
         items.push(AgentMixView {
             mix: row.number.number, program: agent_mix_source(row.program), preview: agent_mix_source(row.preview),
-            destination: agent_mix_source(row.destination), blackTarget: row.fade_to_black.target_active, blackLevel: row.fade_to_black.position.numerator,
+            destination: agent_mix_source(row.destination), tbar: agent_mix_tbar(row), blackTarget: row.fade_to_black.target_active, blackLevel: row.fade_to_black.position.numerator,
         })
     }
     let stingers: Vec<AgentStingerView> = []

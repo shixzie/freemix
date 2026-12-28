@@ -552,9 +552,30 @@ def every_answer(rows):
     write("mixes.tbarStart", mix=2, effect="fade")
     write("mixes.tbarMove", mix=2, position=5000)
     halfway = ok("mixes.list")["items"]
+    check("a held T-bar shows its place", [m["tbar"] for m in halfway if m["mix"] == 2] == [{"effect": "fade", "position": 5000}], halfway)
     write("mixes.tbarFinish", mix=2)
     after = [m for m in ok("mixes.list")["items"] if m["mix"] == 2][0]
     check("the T-bar of a mix puts its preview on program", "2" in after["program"], [halfway, after])
+    # The same on the main mix, whose preview goes to Program and back.
+    def main_mix():
+        return [m for m in ok("mixes.list")["items"] if m["mix"] == 1][0]
+
+    began = main_mix()
+    check("nobody holds the main T-bar", began["tbar"] is None and began["program"] != began["preview"], began)
+    write("mixes.tbarStart", mix=1, effect="wipe")
+    write("mixes.tbarMove", mix=1, position=2500)
+    held = main_mix()
+    check("the main T-bar is held where it was put, with its program on air", held["tbar"] == {"effect": "wipe", "position": 2500} and held["program"] == began["program"], held)
+    write("mixes.tbarCancel", mix=1)
+    left = main_mix()
+    check("a cancelled T-bar leaves the main mix as it was", left["tbar"] is None and (left["program"], left["preview"]) == (began["program"], began["preview"]), [began, left])
+    for turn in range(2):
+        write("mixes.tbarStart", mix=1, effect="fade")
+        write("mixes.tbarFinish", mix=1)
+        now = main_mix()
+        want = (began["preview"], began["program"]) if turn == 0 else (began["program"], began["preview"])
+        check("the main T-bar puts the preview on Program", now["tbar"] is None and (now["program"], now["preview"]) == want, [began, now])
+
     # What the daemon refuses must come back as a refusal, with nothing changed.
     show = ok("show.get")
     refused = call("mixes.tbarMove", mix=2, position=1, project=show["project"], log=show["log"], revision=show["revision"], retryKey="answers.tbar")
