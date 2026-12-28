@@ -192,7 +192,7 @@ ceiling_daemon.sh	freemixd,freemix-cli	-	900	AU-005,AU-010	audio	check	-
 ceiling_live.sh	freemixd,freemix-cli	-	900	AU-005	audio	check	-
 clock_daemon.sh	freemixd,freemix-cli	-	900	OR-015,SW-013	schedule	check	-
 beat_launch.sh	freemixd,freemix-cli	-	150	VJ-003	schedule	check	quiet
-clip_grid.sh	freemixd,freemix-cli	-	150	VJ-005,VJ-009	schedule	check	quiet
+clip_grid.sh	freemixd,freemix-cli	-	300	SW-003,VJ-005,VJ-009	schedule	check	quiet
 commit_cost.sh	freemix-journal-probe	-	900	-	persistence	bench	quiet
 daemon_power.sh	freemixd,freemix-cli	e2fsprogs	900	OR-003,RC-012	persistence	check	kernel
 daemon_start.sh	freemixd,freemix-cli	-	900	-	daemon	check	quiet

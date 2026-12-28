@@ -270,7 +270,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
         let download = if !hardware { "" } else if look.download == .ProRes {
             "hwdownload,format=p210le,format=yuv422p10le,"
         } else { "hwdownload,format=nv12,format=yuv420p," }
-        pair(mut args, "-vf", "${download}${label}${deinterlace_filter(look)}${lead}${turn_filter(look.turn)}${clock}${beat}fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,${layout_filter(look, size)}")
+        pair(mut args, "-vf", "${download}${listen_for_fields(spec, look)}${label}${deinterlace_filter(look)}${lead}${turn_filter(look.turn)}${clock}${beat}fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,${layout_filter(look, size)}")
         pair(mut args, "-fps_mode", "passthrough")
         // The last source frame may outlast the trim, which `-t` does not cut.
         if span.frames is .Some(n) { pair(mut args, "-frames:v", "${n}") }
@@ -618,6 +618,7 @@ priv fn check_spec(spec: SourceSpec) fails { SourceError } {
     if !(spec.input is .Clips { .. }) && (spec.speed_basis_points != 10000 || spec.audio_stream is .Some(_)) {
         fail SourceError.InvalidSpec
     }
+    if spec.scan != .Progressive && (!(spec.input is .Device(_)) || spec.video is .None) { fail SourceError.InvalidSpec }
     if spec.device_mode is .Some(_) && (!(spec.input is .Device(_)) || spec.video is .None) { fail SourceError.InvalidSpec }
     if !(spec.input is .Url(_)) && (spec.access.is_some() || spec.srt_listener) { fail SourceError.InvalidSpec }
     if spec.rtsp_transport != .Auto {

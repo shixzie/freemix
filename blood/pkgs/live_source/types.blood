@@ -18,7 +18,8 @@ pub enum SourceError {
     UnknownSource { id: u64 }
     /// The sample count is zero, above MAX_READ, or more than one away from the video frame's length.
     InvalidRead
-    /// Seeking needs clips, and `restart` cannot reopen a device: probe it and open it again.
+    /// Seeking needs clips, and `restart` can reopen no device but a sound device and a camera of Linux, which
+    /// have a name that stays theirs: probe any other and open it again.
     NotSupported
     Device(freemix.devices.DeviceError)
     MissingTool
@@ -136,12 +137,16 @@ pub struct SourceSpec {
     /// Wait for the sender on the URL's address instead of calling it.
     pub srt_listener: bool = false
     pub device_mode: Option<freemix.devices.VideoMode> = .None
+    /// How a camera stores its pictures; interlaced ones are made whole. A clip and an address say it themselves.
+    pub scan: freemix.types.ScanMode = .Progressive
     /// Decoded frames held ahead (2..=MAX_BUFFER_FRAMES), fewer where they would take more than 64 MiB: a
     /// 2160p30 source holds four. For live inputs this bounds latency, but a URL
     /// whose media keeps coming in bursts holds up to two seconds for as long as it does.
     pub buffer_frames: u64 = 6
     pub stall_ms: u64 = 10_000
-    /// Consecutive reconnects of a URL before it stays Failed. Delivered media resets the count.
+    /// Consecutive reconnects of a URL before it stays Failed. Delivered media resets the count. A login or a
+    /// certificate that is refused before any media came is not tried again at all, and later no more than
+    /// once a minute.
     pub retries: u64 = 8
     pub retry_delay_ms: u64 = 250
 }

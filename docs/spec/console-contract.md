@@ -140,8 +140,9 @@ Unless a section says otherwise: no question is asked before an action, the gate
 - **Commands:** `Transition { kind, duration_frames }` for wipe, vertical wipe, slide,
   vertical slide, zoom, cross zoom, fly, fly with turn, cube, cube zoom, merge and
   alpha fade; `Bank` commands to fire, set up and remove a Stinger.
-- **Shows:** each of the eight Stinger slots as ready, missing, not set up or unknown.
-  A slot fires only when it is ready.
+- **Shows:** each of the eight Stinger slots as ready, loading and how far, refused with
+  its reason, missing, not set up or unknown. A slot whose input is offline has the
+  reason that the list of inputs has. A slot fires only when it is ready.
 - **Refuses:** a slot that is not set up; setup under the project's padlock.
 - **Favourites:** four keys that hold a cut, a transition with its length, or a
   Stinger. *Not evidenced:* the ledger (SW-002) says they are not offered yet.

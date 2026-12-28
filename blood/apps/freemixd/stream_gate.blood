@@ -470,7 +470,8 @@ priv fn gate_pump(gate: StreamGate, jobs: std.sync.Channel<GateJob>, done: std.s
             let .Some(i) = at else { gate_close(got.raw); continue }
             if got.raw < 0 || !gate_quick(got.raw) {
                 gate_close(got.raw)
-                gate_answer(mut pipes[i], if got.raw == -1 { 403 } else { 502 })
+                // Not 403: that is a server refusing the login, and here nobody was asked.
+                gate_answer(mut pipes[i], if got.raw == -1 { 451 } else { 502 })
                 continue
             }
             pipes[i].far = got.raw
