@@ -19,7 +19,11 @@ priv fn desk_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemi
         return room_json(429, room_no("Too many presses at once. Wait a second.", "Demasiadas pulsaciones a la vez. Espera un segundo."))
     }
     match field(form, "page") {
-        _ if field(form, "page") == GUESTS => room_json(200, guests_do(caller, form, now)),
+        _ if field(form, "page") == GUESTS => {
+            let reply = guests_do(caller, form, now)
+            let status: u16 = if reply.why == GUEST_SAY_OPEN { 202 } else { 200 }
+            room_json(status, reply)
+        }
         _ if field(form, "page") == CLOCKS => room_json(200, clocks_do(session.token, caller, form, now)),
         _ => room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")),
     }
@@ -91,7 +95,7 @@ t('The title shows this already.','El t\u00edtulo ya muestra esto.'),
 t('The title is on the Program bus. Show it on an overlay instead.','El t\u00edtulo est\u00e1 en Programa. Mu\u00e9stralo en un canal superpuesto.'),
 t('The title is on several overlays. Turn the extra ones off.','El t\u00edtulo est\u00e1 en varios canales. Apaga los que sobran.')];
 const root=$('desk'),wait=ms=>new Promise(r=>setTimeout(r,ms)),text=(n,s)=>{if(n.textContent!==s)n.textContent=s;},touched=new Set();
-let heard=Date.now(),gone=false,busy=false,round=0,wake=()=>{};
+let heard=Date.now(),gone=false,busy=false,telling=false,round=0,wake=()=>{};
 const say=s=>text($('say'),s),key=n=>n.nodeType===1?n.dataset.row||'':'';
 const get=(url,init)=>fetch(url,{cache:'no-store',credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(SILENCE),...init});
 function fit(old,now){
@@ -137,27 +141,38 @@ async function follow(){
     await Promise.race([wait(+root.dataset.every||1000),new Promise(r=>{wake=r;})]);
   }
 }
-// Only a message is sent once more without an answer: its key lets it out once.
+// Only a message is sent once more without an answer: its key lets it out once. It is asked for again too while
+// the project's disk has not confirmed it, at most five times in ten seconds, which is what the show takes.
 // For the rest, whether it was done is on the page a moment later.
 async function press(b){
   if(b.getAttribute('aria-disabled')==='true'){say(b.title);return;}
   if(root.dataset.link==='wait'){say(t('No connection. Nothing was sent.','Sin conexi\u00f3n. No se envi\u00f3 nada.'));return;}
-  if(busy)return;
-  busy=true;say('');
+  const talk=b.dataset.op==='guest-say',pauses=talk?[250,750,2500,6000]:[];
+  if(busy||talk&&telling)return;
+  let mine=busy=true;
+  if(talk)telling=true;
+  say('');
   const row=b.closest('[data-row]')||root,form={page:root.dataset.page,csrf:root.dataset.key,op:b.dataset.op,on:b.dataset.on||''};
   for(let n=b;n&&n!==root.parentNode;n=n.parentNode)for(const k of ['lobby','guest','clock','print','title','seen'])if(n.dataset[k])form[k]=n.dataset[k];
   const fields=[...row.querySelectorAll('input[name],select[name]')];
   for(const f of fields)form[f.name]=f.value;
   form.once=[...crypto.getRandomValues(new Uint8Array(16))].map(x=>x.toString(16).padStart(2,'0')).join('');
   let a=null;
-  for(let i=b.dataset.op==='guest-say'?2:1;i>0&&!a;i--){
+  for(let i=talk?2:1;i>0&&!a;i--){
     try{
       const r=await get('/desk/do',{method:'POST',body:new URLSearchParams(form)});
       if(r.status===401||r.status===403){gone=true;location.reload();return;}
       a=await r.json();
+      if(r.status===202&&pauses.length){
+        // Everything else can be pressed meanwhile.
+        if(mine){mine=busy=false;say(t('The message waits for the project disk.','El mensaje espera al disco del proyecto.'));}
+        a=null;i++;
+        await wait(pauses.shift());
+      }
     }catch(e){}
   }
-  busy=false;
+  if(mine)busy=false;
+  if(talk)telling=false;
   if(!a)say(t('No answer. Look at the show before you repeat it.','Sin respuesta. Mira la producci\u00f3n antes de repetirlo.'));
   else if(!a.ok)say(words(a.why));
   else{

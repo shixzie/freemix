@@ -63,7 +63,11 @@ priv fn guest_sound_word(sound: freemix.protocol.GuestReturnSound) -> str {
     match sound { .Master => "master", .Headphones => "headphones", .Output { number } => "output-${number}", .Aux { number } => "aux-${number}" }
 }
 
-/// One message, to `guest-4` or `everyone`. The page's key lets it out once.
+/// The answer to a message that the project's disk has not confirmed yet, or that nobody can tell the end of.
+priv const GUEST_SAY_OPEN: str = "The show did not confirm this. Look before you repeat it.|La producción no lo confirmó. Mira antes de repetirlo."
+
+/// One message, to `guest-4` or `everyone`. The page's key lets it out once: while the disk has not confirmed it,
+/// the page sends the same press again and hears how it ended.
 priv fn guest_say(caller: freemix.ingress.CallerContext, form: str, lobby: u64, now_ms: u64) -> RoomReply needs { freemix.ingress.Editors } {
     let once = field(form, "once")
     if once.len() != 32 || !std.enc.is_lower_hex(once) { return room_no("Reload this page.", "Vuelve a cargar esta página.") }
@@ -81,7 +85,7 @@ priv fn guest_say(caller: freemix.ingress.CallerContext, form: str, lobby: u64, 
             _ => guest_refused(.Unavailable),
         },
         .Denied => guest_refused(.PermissionDenied),
-        _ => room_no("The show did not confirm this. Look before you repeat it.", "La producción no lo confirmó. Mira antes de repetirlo."),
+        _ => RoomReply { ok: false, why: GUEST_SAY_OPEN.clone() },
     }
 }
 

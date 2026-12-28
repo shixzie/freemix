@@ -7541,6 +7541,10 @@ msgctxt "web.2a18adb7b380"
 msgid "What this figure means"
 msgstr "معنى هذا الرقم"
 
+msgctxt "web.d841c73a5637"
+msgid "The message waits for the project disk."
+msgstr "الرسالة تنتظر قرص المشروع."
+
 msgctxt "web.8335e4c92c40"
 msgid "Echo"
 msgstr "الصدى"
