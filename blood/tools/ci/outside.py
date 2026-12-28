@@ -29,6 +29,8 @@ MACHINE = [
     ("cgroup", re.compile(r""">\s*["']?/sys/fs/cgroup/|\bmkdir\s+["']?/sys/fs/cgroup/""")),
 ]
 LENDER = "present.sh"
+# All that this one does as root lies in namespaces of its own.
+OWN = "own_mount.sh"
 STARTS = re.compile(r"(?m)^\s*(?:\( )?\. tools/e2e/(\w+\.sh)|\bsh tools/e2e/(\w+\.sh)")
 # In a trap under `set -e` this ends the shell at once when the code is not 0, and what follows never runs.
 GIVES_UP = re.compile(r"""(?:^|;|&&|\|\||')\s*\(exit "?\$""", re.M)
@@ -81,7 +83,7 @@ def direct(name, text):
     values = dict(re.findall(r"(?:^|[\s;])([A-Z_]+)=[\"']?(?:\$\{\w+:-)?(/[^\s\"'};]+)", alone))
     for line in lines:
         whole = re.sub(r"\$\{?([A-Z_]+)\}?", lambda m: values.get(m[1], m[0]), line)
-        if name == LENDER:
+        if name in (LENDER, OWN):
             continue
         for mark, pattern in MACHINE:
             if pattern.search(whole):
@@ -162,10 +164,13 @@ def wrong_rows(tree):
     with open(os.path.join(tree, "tools/e2e/MANIFEST.tsv"), encoding="utf-8") as file:
         for line in file:
             cells = line.rstrip("\n").split("\t")
-            if line.startswith("#library"):
+            if line.split()[:1] == ["#library"]:
                 libraries.update(line.split()[1:])
             elif not line.startswith("#") and len(cells) >= 7:
                 rows.setdefault(cells[0].split(" ")[0], set()).update(c[8:] for c in (cells + [""])[7].split(",") if c.startswith("changes:"))
+    # A name in such a line is looked at no further, so one that slips in there would hide what its script does.
+    out += ["%s has a row in MANIFEST.tsv and is also in a #library line" % name for name in sorted(libraries & set(rows))]
+    out += ["%s in a #library line is not the name of a script" % name for name in sorted(libraries) if not re.fullmatch(r"\w+\.sh", name)]
     for name in sorted((set(found) | set(rows)) - libraries):
         does, says = set(found.get(name, {})), rows.get(name, set())
         for mark in sorted(does - set(MARKS)):

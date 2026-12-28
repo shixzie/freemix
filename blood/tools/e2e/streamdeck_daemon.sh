@@ -14,7 +14,7 @@ need_binary freemix-surface-streamdeck
 install_desktop python3-numpy python3-pil
 need ffmpeg python3 cc
 [ -c /dev/uhid ] || borrow_module uhid || true
-[ -c /dev/uhid ] || fail "this kernel has no /dev/uhid"
+[ -c /dev/uhid ] || lacks "/dev/uhid, which this kernel does not have or root must load: ${MODULE_SAID:-no reason}"
 export PYTHONPATH=tools/e2e
 timeout "${STREAMDECK_LIMIT:-600}" /usr/bin/python3 -B tools/e2e/streamdeck_daemon.py "${STREAMDECK_SEED:-1}" || {
     pkill -KILL -f "$FM_BIN/freemixd" 2>/dev/null || true

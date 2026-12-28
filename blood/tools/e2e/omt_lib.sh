@@ -17,6 +17,7 @@ esac
 omt_fail() { echo "FAIL $1"; exit 1; }
 
 omt_tools() {
+    want_root "for a network of its own"
     missing=""
     for tool in clang++ curl unshare ip avahi-daemon avahi-browse avahi-publish-service dbus-daemon python3; do command -v $tool >/dev/null || missing="$missing $tool"; done
     if [ -n "$missing" ] || ! ls /usr/lib/*/libavahi-client.so.3 >/dev/null 2>&1; then

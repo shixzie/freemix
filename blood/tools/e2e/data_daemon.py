@@ -2,6 +2,7 @@
 
 Every mapped title has a twin that an operator types by hand before any feed runs. Both go on Program in
 one recording, so what the feed put on air is judged against what a person would have made of the same row.
+Of the sources only those in HERE are there: HTTPS, MySQL and MariaDB need a name, TLS and a public address.
 """
 import http.client, json, os, secrets, signal, socket, subprocess, time
 
@@ -18,8 +19,11 @@ MAPPED = [
     (29, "irc", ("nick", "text"), ("caster", "Hola mundo rojo"), None),
     (32, "ws", ("home", "score"), ("Web", "4"), None),
 ]
+SAID = {"json": "HTTPS with a bearer", "push": "a signed push", "pg": "PostgreSQL", "mysql": "MySQL 8.4 with caching_sha2_password over TLS", "maria": "MariaDB",
+        "sqlite": "SQLite", "xlsx": "a workbook", "irc": "IRC", "ws": "WebSocket"}
 TYPED = ("Typed by hand", "9")
 TWIN, RESTARTED, OPERATOR = 100, 200, 300
+DARK = 50  # between the mean brightness of a title and of the bars
 
 
 def free_ports(count):
@@ -161,7 +165,7 @@ class Daemon:
         return row
 
     def cut(self, number):
-        """Takes the input to Program. Something else may change the show in between, so a 409 is tried again, like a 503, and both are told."""
+        """Asks for the input on Program. Something else may change the show in between, so a 409 is tried again, like a 503, and both are told."""
         began, refused, keys = time.monotonic(), [], {}
         if self.program() == number: return began
         while True:
@@ -183,6 +187,13 @@ class Daemon:
                 return at
             if at > began + 15: self.bad("cut to %d: not done in 15 s, %d refusals: %r" % (number, len(refused), sorted(set(refused))))
             time.sleep(0.1)
+
+    def program_is(self, dark, seconds=60):
+        end, seen = time.monotonic() + seconds, None
+        while seen is None or (seen < DARK) != dark:
+            if time.monotonic() > end: self.bad("Program has no %s after %d s: brightness %r" % ("title" if dark else "bars", seconds, seen))
+            time.sleep(0.1); status, png = self.http("GET", "/api/monitor/program", key="viewer")
+            seen = level(png) if status == 200 else None
 
     def program(self): return json.loads(self.http("GET", "/api/status", key="viewer")[1])["realized_program"]
 
@@ -217,16 +228,22 @@ def differ(a, b, box):
     return total / count, loud / count
 
 
-def judge(p, record, holds, pairs, what):
-    """`holds` are (title, moment of the cut). The first cut away from the bars places the recording in time."""
+def level(png):
+    """The mean brightness, 0 to 255. The bars are bright; a title input is black around its lower third."""
+    small = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0", "-vf", "scale=32:18", "-f", "rawvideo", "-pix_fmt", "gray", "-"], input=png, capture_output=True).stdout
+    return sum(small) / len(small) if small else None
+
+
+def judge(p, record, order, pairs, what):
+    """`order` are the titles as they went on Program, each between two stretches of bars: a busy machine stretches time, but keeps the order."""
     if subprocess.run(["ffprobe", "-v", "error", record], capture_output=True, text=True).stderr: p.fail("ffprobe refuses the recording")
     small = subprocess.run(["ffmpeg", "-v", "error", "-i", record, "-vf", "fps=20,scale=32:18", "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, check=True).stdout
-    means = [sum(small[i:i + 576]) / 576 for i in range(0, len(small), 576)]
-    first = next((i for i in range(4, len(means) - 4) if abs(means[i] - means[i - 1]) > 8 and min(means[i:i + 4]) < means[i - 1] - 6), None)
-    if first is None: p.fail("the recording never leaves the bars: %r" % [round(m) for m in means[:40]])
-    # The moment of the cut comes last in the pair, so the picture is a little later at most.
-    shots = {n: frame(record, first / 20 + (at - holds[0][1]) + 0.9) for n, at in holds}
-    if any(s is None for s in shots.values()): p.fail("the recording is shorter than the show")
+    dark = [sum(small[i:i + 576]) / 576 < DARK for i in range(0, len(small), 576)]
+    starts = [i for i in range(1, len(dark)) if dark[i] and not dark[i - 1]]
+    spans = [(i, next((k for k in range(i, len(dark)) if not dark[k]), len(dark))) for i in starts]
+    if len(spans) != len(order): p.fail("%d titles went on Program, and the recording has %d between its bars: %r" % (len(order), len(spans), spans))
+    shots = {n: frame(record, (a + (b - a) * 0.6) / 20) for n, (a, b) in zip(order, spans)}
+    if any(s is None for s in shots.values()): p.fail("a title of the recording cannot be read")
     worst, nearest = (0, 0), 255
     for fed, typed in pairs:
         box = ink(shots[typed])
@@ -240,9 +257,12 @@ def judge(p, record, holds, pairs, what):
 
 
 def on_air(d, order):
-    d.cut(1); time.sleep(1.5); holds = []
-    for number in order: holds.append((number, d.cut(number))); time.sleep(1.8)
-    return holds
+    """Takes each title to Program and the bars after it. Every step waits until Program has the picture, however long a busy machine needs."""
+    d.cut(1); d.program_is(dark=False)
+    for number in order:
+        d.cut(number); d.program_is(dark=True); time.sleep(1)
+        d.cut(1); d.program_is(dark=False); time.sleep(0.5)
+    return order
 
 
 # ---- the show -------------------------------------------------------------
@@ -255,16 +275,24 @@ def run(p):
 
 
 def show(p):
-    bundle = p.RUN + "/show.freemix"
+    bundle, mapped = p.RUN + "/show.freemix", [m for m in MAPPED if m[1] in p.HERE]
+    row_of, later_of = {m[1]: m[3] for m in mapped}, {m[1]: m[4] for m in mapped if m[4]}
+    # The title of `late` is typed over just before an end, and its source then gets each of these rows.
+    if "maria" in p.HERE:
+        late, late_map, late_rows = 23, "m-maria", [("Bursa", "15"), ("Adana", "16")]
+        def late_gets(row): p.my("mariadb", "UPDATE showdb.game SET home = '%s', score = %s WHERE id = 1" % row)
+    else:
+        late, late_map, late_rows = 27, "m-xlsx", [("Águilas & Co", "15"), ("Águilas & Co", "16")]
+        def late_gets(row): os.replace(p.workbook(int(row[1])), os.path.join(p.FILES, "teams.xlsx"))
     Daemon.count = 0
     new_show(bundle)
     d = Daemon(p, bundle)
     typed = {}
-    for number, _, _, first, later in MAPPED:
+    for number, _, _, first, later in mapped:
         typed[number + TWIN] = first
         if later: typed[number + RESTARTED] = later
     typed[26 + OPERATOR] = TYPED
-    for number in [m[0] for m in MAPPED] + sorted(typed):
+    for number in [m[0] for m in mapped] + sorted(typed):
         d.agent("designs.create", {"title": str(number), "name": "Title %d" % number, "preset": "lower_third", "width": 1920, "height": 1080}, "edit")
     for number, row in typed.items(): d.type(number, row)
     d.stop()
@@ -274,12 +302,12 @@ def show(p):
         base[name] = {"id": name, "interval_ms": 1000, "stale_ms": 4000, "mysql": {"host": "db.example.test", "port": port, "private": True, "user": "feed", "database": "showdb",
                       "secret_env": "FREEMIXD_FEED_" + name.upper(), "query": "SELECT home, score FROM game ORDER BY id"}}
     titles = [{"id": "m-" + name, "source": name, "input": n, "row": 0,
-               "fields": [{"field": i + 1, "column": c, "kind": "text"} for i, c in enumerate(columns)]} for n, name, columns, _, _ in MAPPED]
+               "fields": [{"field": i + 1, "column": c, "kind": "text"} for i, c in enumerate(columns)]} for n, name, columns, _, _ in mapped]
     # Kept from the probe's file: a source whose address is private. Here nothing may read it.
     inside = {"id": "inside", "https": {"url": "https://other.example.test/score.json"}, "format": "json", "interval_ms": 1000, "stale_ms": 4000}
-    titles.append({"id": "m-inside", "source": "inside", "input": 11 + TWIN, "row": 0, "fields": [{"field": 1, "column": "home", "kind": "text"}]})
+    if "json" in p.HERE: titles.append({"id": "m-inside", "source": "inside", "input": 11 + TWIN, "row": 0, "fields": [{"field": 1, "column": "home", "kind": "text"}]})
     config = p.SHARED + "/daemon-feeds.json"
-    with open(config, "w") as f: json.dump({"version": 1, "sources": [base[m[1]] for m in MAPPED] + [inside], "titles": titles}, f)
+    with open(config, "w") as f: json.dump({"version": 1, "sources": [base[m[1]] for m in mapped] + ([inside] if "json" in p.HERE else []), "titles": titles}, f)
     os.chmod(config, 0o600)
 
     record = p.RUN + "/first.mp4"
@@ -297,63 +325,68 @@ def show(p):
     while (code := push("Pushed", 3)) != 202:  # a push may not carry a stamp from before the start
         if time.monotonic() > end: d.bad("a signed push got %d" % code)
         time.sleep(1.1)
-    for number, _, _, first, _ in MAPPED: d.shows(number, first)
-    p.passed("daemon: HTTPS with a bearer, a signed push, PostgreSQL, MySQL 8.4 with caching_sha2_password over TLS, MariaDB, SQLite, a workbook, IRC and WebSocket rows reach their titles")
-    if p.State.hits.get("other/score.json"): d.bad("a private address was read")
-    p.passed("daemon: an HTTPS source on a private address is never read")
-    holds = on_air(d, [n for m in MAPPED for n in (m[0], m[0] + TWIN)])
+    for number, _, _, first, _ in mapped: d.shows(number, first)
+    p.passed("daemon: the rows of %s reach their titles" % ", ".join(SAID[m[1]] for m in mapped))
+    if "json" in p.HERE:
+        if p.State.hits.get("other/score.json"): d.bad("a private address was read")
+        p.passed("daemon: an HTTPS source on a private address is never read")
+    holds = on_air(d, [n for m in mapped for n in (m[0], m[0] + TWIN)])
 
     # ---- the desk: CLI and agent
-    text = d.feed("feed", "preview", "m-json", "1")
-    if "Second" not in text or d.words(11) != MAPPED[0][3]: d.bad("feed preview: " + text)
-    d.feed("feed", "row", "m-json", "1"); d.shows(11, ("Second", "77")); d.feed("feed", "previous", "m-json"); d.shows(11, MAPPED[0][3])
+    desk, title, now, then = ("m-json", 11, row_of["json"], ("Second", "77")) if "json" in p.HERE else ("m-pg", 21, row_of["pg"], ("Reds", "7"))
+    text = d.feed("feed", "preview", desk, "1")
+    if then[0] not in text or d.words(title) != now: d.bad("feed preview: " + text)
+    d.feed("feed", "row", desk, "1"); d.shows(title, then); d.feed("feed", "previous", desk); d.shows(title, now)
     if "m-xlsx" not in d.feed("feeds", key="operator") or "xlsx" not in d.feed("feeds", "sources"): d.bad("the lists of feeds")
-    if d.cli("remote", "127.0.0.1:%d" % d.control, "feed", "row", "m-json", "1", key="operator", ok=False).strip(): d.bad("an operator may change a feed")
+    if d.cli("remote", "127.0.0.1:%d" % d.control, "feed", "row", desk, "1", key="operator", ok=False).strip(): d.bad("an operator may change a feed")
     p.passed("CLI: feeds, feed preview, row and previous work over --control, and an operator's token changes nothing")
-    d.state("m-json", "current")  # The title has the row a moment before its feed has the receipt.
+    d.state(desk, "current")  # The title has the row a moment before its feed has the receipt.
     now = d.agent("show.get", {})
     code = """const page = await tools.feeds.mappings({});
-const row = page.mappings.find(r => r.mapping === "m-json");
-const seen = await tools.data.preview({ mapping: "m-json", row: 1 });
-return { states: page.mappings.map(r => r.mapping + " " + r.state), fields: seen };"""
+const row = page.mappings.find(r => r.mapping === "DESK");
+const seen = await tools.data.preview({ mapping: "DESK", row: 1 });
+return { states: page.mappings.map(r => r.mapping + " " + r.state), fields: seen };""".replace("DESK", desk)
     got = json.loads(d.cli("code", "--grant", "graphics-read", "--control", "127.0.0.1:%d" % d.control, "--eval", code))["result"]
-    if "m-json current" not in got["states"]: d.bad("agent session: %r" % got)
+    if desk + " current" not in got["states"]: d.bad("agent session: %r" % got)
     p.passed("agent: one Code Mode session lists the mappings and previews a row")
 
     # ---- an operator's text wins, and the mapping waits
     d.type(26, TYPED); p.sqlite("UPDATE game SET score=6 WHERE id=2;"); held = d.state("m-sqlite", "conflict")
     if d.words(26) != TYPED: d.bad("the feed wrote over the operator")
     # This edit meets no new row before the daemon ends, so only the project can tell the next run about it.
-    d.type(23, TYPED); time.sleep(1.5)
-    if d.words(23) != TYPED: d.bad("the feed wrote over an edit without a new row")
-    took = d.stop(); judge(p, record, holds, [(m[0], m[0] + TWIN) for m in MAPPED], "first run")
+    d.type(late, TYPED); time.sleep(1.5)
+    if d.words(late) != TYPED: d.bad("the feed wrote over an edit without a new row")
+    took = d.stop(); judge(p, record, holds, [(m[0], m[0] + TWIN) for m in mapped], "first run")
     p.passed("SIGTERM ends the daemon in %.1f s with exit code 0 while every source is live" % took)
 
     # ---- the same again after a restart, with new rows waiting
-    p.put("/score.json", p.score(*[MAPPED[0][4][0], int(MAPPED[0][4][1])]), tag='"two"')
+    if "json" in p.HERE: p.put("/score.json", p.score(later_of["json"][0], int(later_of["json"][1])), tag='"two"')
     p.psql("UPDATE game SET score = 31 WHERE id = 1"); p.sqlite("UPDATE game SET home='Puma', score=7 WHERE id=2;")
-    p.my("mysql84", "UPDATE showdb.game SET score = 44 WHERE id = 1"); p.my("mariadb", "UPDATE showdb.game SET home = 'Bursa', score = 15 WHERE id = 1")
+    if "mysql" in p.HERE: p.my("mysql84", "UPDATE showdb.game SET score = 44 WHERE id = 1")
+    late_gets(late_rows[0]); newer = [m for m in mapped if m[4]]
     record = p.RUN + "/second.mp4"
     d = Daemon(p, bundle, "--record-program", record, "--record-on-start", feeds=config)
-    d.shows(11, MAPPED[0][4]); d.shows(21, MAPPED[2][4]); d.shows(22, MAPPED[3][4])
+    for m in newer: d.shows(m[0], m[4])
     d.state("m-sqlite", "conflict"); time.sleep(2)
     if d.words(26) != TYPED or d.rows()["m-sqlite"]["state"] != "conflict": d.bad("the held mapping wrote after the restart")
-    d.state("m-maria", "conflict")
-    if d.words(23) != TYPED: d.bad("an edit that no row had met before the restart was overwritten")
+    d.state(late_map, "conflict")
+    if d.words(late) != TYPED: d.bad("an edit that no row had met before the restart was overwritten")
     p.passed("restart: the feeds go on with the newest rows; the held mapping still waits, and an edit that no new row had met before the restart is kept too")
     # The same without any goodbye: the project was journaled with each edit.
-    d.feed("feed", "resume", "m-maria", "revision:%s" % d.title(23)["titleRevision"]); d.shows(23, ("Bursa", "15")); d.type(23, TYPED); d.child.kill(); d.child.wait()
-    p.my("mariadb", "UPDATE showdb.game SET home = 'Adana', score = 16 WHERE id = 1")
+    d.feed("feed", "resume", late_map, "revision:%s" % d.title(late)["titleRevision"]); d.shows(late, late_rows[0]); d.type(late, TYPED); d.child.kill(); d.child.wait()
+    late_gets(late_rows[1])
     d = Daemon(p, bundle, "--record-program", p.RUN + "/third.mp4", "--record-on-start", feeds=config); record = p.RUN + "/third.mp4"
-    d.state("m-maria", "conflict"); d.state("m-sqlite", "conflict"); d.shows(22, MAPPED[3][4]); time.sleep(2)
-    if d.words(23) != TYPED or d.words(26) != TYPED: d.bad("an edit was overwritten after SIGKILL")
+    d.state(late_map, "conflict"); d.state("m-sqlite", "conflict")
+    for m in newer: d.shows(m[0], m[4])
+    time.sleep(2)
+    if d.words(late) != TYPED or d.words(26) != TYPED: d.bad("an edit was overwritten after SIGKILL")
     p.passed("SIGKILL right after an operator's edit: the next run keeps the edit and holds the mapping")
-    holds = on_air(d, [11, 11 + RESTARTED, 21, 21 + RESTARTED, 22, 22 + RESTARTED, 26, 26 + OPERATOR, 23])
+    holds = on_air(d, [n for m in newer for n in (m[0], m[0] + RESTARTED)] + [26, 26 + OPERATOR, late])
     d.feed("feed", "resume", "m-sqlite", "revision:%s" % d.title(26)["titleRevision"]); d.shows(26, ("Puma", "7"))
-    d.feed("feed", "resume", "m-maria", "revision:%s" % d.title(23)["titleRevision"]); d.shows(23, ("Adana", "16"))
+    d.feed("feed", "resume", late_map, "revision:%s" % d.title(late)["titleRevision"]); d.shows(late, late_rows[1])
     p.passed("restart: resuming it from the CLI lets the row through")
     shown = "".join(open("/proc/%d/%s" % (d.child.pid, "cmdline")).read() for _ in (0,)) + subprocess.run(["ps", "-eo", "args"], capture_output=True, text=True).stdout
-    d.stop(); judge(p, record, holds, [(11, 11 + RESTARTED), (21, 21 + RESTARTED), (22, 22 + RESTARTED), (26, 26 + OPERATOR), (23, 26 + OPERATOR)], "second run")
+    d.stop(); judge(p, record, holds, [(m[0], m[0] + RESTARTED) for m in newer] + [(26, 26 + OPERATOR), (late, 26 + OPERATOR)], "second run")
 
     # ---- secrets
     places = 0

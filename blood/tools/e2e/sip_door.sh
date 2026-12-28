@@ -4,6 +4,7 @@
 #   FM_SIP_RUNS (3) times over; FM_DOOR_STORIES: which ones, of `limits tolls caller studio encrypted dtls pbx pbx_dtls only renew holds moves timers`,
 #   and the slow ones `password` (2 minutes) and `patience` (11 minutes)
 . tools/e2e/web_lib.sh
+want_root "for networks of its own and a link that loses packets"
 for name in freemixd freemix-cli; do [ -x "$FM_BIN/$name" ] || { echo "FAIL $name is not built"; exit 1; }; done
 web_install ffmpeg ffmpeg
 web_install baresip baresip-core

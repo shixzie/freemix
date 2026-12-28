@@ -3,7 +3,6 @@
 # The studio's network, for servers that are reached by name: a name that leads to this machine itself is refused.
 LAN_ADDR=10.77.0.1
 export LAN_ADDR
-lan_up() { borrow_address "$LAN_ADDR" || fail "the loopback interface takes no second address"; }
 build_probe() {
     tree="$FM_WORK/tree"
     mkdir -p "$tree/apps"
@@ -19,9 +18,11 @@ build_probe() {
 }
 # MySQL and MariaDB. Debian has MariaDB; Oracle's own packages of MySQL come from tools/ci/peers.sh and are only unpacked, for this run:
 # nothing of them is installed.
-sql_need() { # what sql_unpack will need, asked before anything is changed
-    need_x86 "Oracle has MySQL for Debian on amd64 only"
-    want_packages mariadb-server-core mariadb-client-core libaio1t64 libmecab2 libnuma1 libtirpc3t64
+sql_need() { # [KIND]: what sql_unpack and sql_run will need for it, or for all, asked before anything is changed
+    [ "${1:-}" = mariadb ] || need_x86 "Oracle has MySQL for Debian on amd64 only"
+    case "${1:-}" in mysql*) ;; *) want_packages mariadb-server-core mariadb-client-core ;; esac
+    [ "${1:-}" != mariadb ] || return 0
+    want_packages libaio1t64 libmecab2 libnuma1 libtirpc3t64
     for one in server84 client84 plugins84 server80; do peer_file mysql $one.deb; done
 }
 sql_unpack() { # FOLDER: one that nobody may look into, for the servers run as that user
@@ -34,23 +35,26 @@ sql_unpack() { # FOLDER: one that nobody may look into, for the servers run as t
     # Debian 13 calls the same library by another name.
     ln -sf /usr/lib/x86_64-linux-gnu/libaio.so.1t64 "$SQL_HOME/lib/libaio.so.1"
 }
-sql_run() { # KIND DIR PORT KEY CERT: creates DIR on first use, then starts the server and waits for it
-    kind=$1 dir=$2 port=$3
-    common="--no-defaults --user=nobody --datadir=$dir/data --port=$port --bind-address=127.0.0.1,$LAN_ADDR --socket=$dir/sock --pid-file=$dir/pid --ssl-cert=$5 --ssl-key=$4"
+sql_run() { # KIND DIR PORT KEY CERT: creates DIR on first use, then starts the server, $SQL_PID, and waits for it
+    kind=$1 dir=$2 port=$3 as=""
+    [ "$(id -u)" != 0 ] || as="--user=nobody" # for anybody else it runs as that user
+    common="--no-defaults $as --datadir=$dir/data --port=$port --bind-address=127.0.0.1,$LAN_ADDR --socket=$dir/sock --pid-file=$dir/pid --ssl-cert=$5 --ssl-key=$4"
     case "$kind" in
-        mariadb) exe=/usr/sbin/mariadbd ;;
+        mariadb) exe=$(PATH="$PATH:/usr/sbin" command -v mariadbd) ;;
         *) exe="$SQL_HOME/$kind/usr/sbin/mysqld"; common="$common --mysqlx=OFF --secure-file-priv=NULL --lc-messages-dir=$SQL_HOME/$kind/usr/share/mysql-8.${kind#mysql8} --plugin-dir=$SQL_HOME/$kind/usr/lib/mysql/plugin" ;;
     esac
     [ "$kind" != mysql84 ] || common="$common --mysql-native-password=ON"
     if [ ! -d "$dir" ]; then
-        mkdir "$dir"; chown nobody "$dir"
+        mkdir "$dir"; [ -z "$as" ] || chown nobody "$dir"
+        # shellcheck disable=SC2086
         if [ "$kind" = mariadb ]; then
-            mariadb-install-db --no-defaults --user=nobody --datadir="$dir/data" --auth-root-authentication-method=normal --skip-test-db >"$dir/init.log" 2>&1
-        else LD_LIBRARY_PATH="$SQL_HOME/lib" "$exe" --no-defaults --initialize-insecure --secure-file-priv=NULL --user=nobody --datadir="$dir/data" >"$dir/init.log" 2>&1; fi ||
+            mariadb-install-db --no-defaults $as --datadir="$dir/data" --auth-root-authentication-method=normal --skip-test-db >"$dir/init.log" 2>&1
+        else LD_LIBRARY_PATH="$SQL_HOME/lib" "$exe" --no-defaults --initialize-insecure --secure-file-priv=NULL $as --datadir="$dir/data" >"$dir/init.log" 2>&1; fi ||
             { tail -5 "$dir/init.log"; fail "$kind could not make its data folder"; }
     fi
     # shellcheck disable=SC2086
     LD_LIBRARY_PATH="$SQL_HOME/lib" setsid "$exe" $common >>"$dir/log" 2>&1 &
+    SQL_PID=$!
     tries=0
     until sql_client "$kind" "$dir" -e 'SELECT 1' >/dev/null 2>&1; do
         tries=$((tries + 1)); [ "$tries" -lt 150 ] || { tail -8 "$dir/log"; fail "$kind did not start"; }

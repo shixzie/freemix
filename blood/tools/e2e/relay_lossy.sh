@@ -8,6 +8,7 @@
 # Outside its work folder it changes the named networks (`ip netns`), and puts it back at its end.
 . tools/e2e/lib.sh
 . tools/e2e/relay_run.sh
+want_root "for networks of its own and a link that loses packets"
 need python3 blood ip ss
 build_release
 cp tools/e2e/relay_camera.py "$FM_WORK/camera"; chmod 755 "$FM_WORK/camera"

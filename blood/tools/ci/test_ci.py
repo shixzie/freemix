@@ -785,7 +785,7 @@ class Peers(unittest.TestCase):
 class OutsideChanges(unittest.TestCase):
     """What a script changes outside its work folder is known, and goes back."""
 
-    def judge(self, body, marks="-", head="", **files):
+    def judge(self, body, marks="-", head="", library="l.sh", **files):
         """What is wrong with a tree that has this one script."""
         with tempfile.TemporaryDirectory() as root:
             os.makedirs(root + "/tools/e2e")
@@ -794,7 +794,7 @@ class OutsideChanges(unittest.TestCase):
                 with open(root + "/tools/e2e/" + name, "w", encoding="utf-8") as file:
                     file.write(text)
             with open(root + "/tools/e2e/MANIFEST.tsv", "w", encoding="utf-8") as file:
-                file.write("#library l.sh\n#library present.sh\nx.sh\t-\t-\t1\t-\tci\tcheck\t%s\n" % marks)
+                file.write("#library %s\n#library present.sh\nx.sh\t-\t-\t1\t-\tci\tcheck\t%%s\n" % library % marks)
             return outside.wrong_rows(root)
 
     def test_every_script_that_changes_the_machine_says_so(self):
@@ -808,6 +808,12 @@ class OutsideChanges(unittest.TestCase):
             self.assertTrue(any("MANIFEST.tsv says that it changes []" in w for w in wrong), (body, wrong))
             self.assertTrue(any("its head does not say" in w for w in wrong), (body, wrong))
             self.assertFalse(any(w.startswith("l.sh") for w in wrong), "every line of #library counts")
+
+    def test_a_library_line_cannot_hide_a_script(self):
+        for library in ("l.sh x.sh", "l.sh  # as x.sh does"):
+            wrong = self.judge("echo x >>/etc/hosts", library=library)
+            self.assertIn("x.sh has a row in MANIFEST.tsv and is also in a #library line", wrong)
+        self.assertTrue(any("MANIFEST.tsv says that it changes []" in w for w in self.judge("echo x >>/etc/hosts", library="l.sh\n#libraryish x.sh")))
 
     def test_some_things_no_script_may_do(self):
         for body in ("useradd x", "id x || useradd -m x", "modprobe uhid", "ip addr add 10.0.0.1/32 dev lo", "mkdir -p /opt/fm-sql", "mkdir -p /var/tmp/fm-x", "echo x >/root/y", 'A=/usr/local/x\nrm -rf "$A/y"'):

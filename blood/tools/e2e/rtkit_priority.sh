@@ -9,7 +9,7 @@ need_binary freemix-desktop
 need_binary freemix-cli
 install_desktop dbus python3-dbus-next rtkit polkitd pipewire pipewire-bin wireplumber
 need chrt setpriv useradd userdel pw-cli
-chrt -f 20 true || fail "this machine allows no real-time priority: nothing could be proven"
+chrt -f 20 true || lacks "the right to real-time priority, which root has on most machines: without it nothing can be proven"
 OPEN=$(mktemp -d /tmp/fm-rtkit.XXXXXX); chmod 755 "$OPEN"; cp "$FM_BIN/freemix-desktop" "$OPEN/"; chmod 755 "$OPEN/freemix-desktop"
 cp "$FM_BIN/freemix-cli" "$OPEN/"; cp -r locale "$OPEN/locale"; chmod -R a+rX "$OPEN"
 # A bus turns away a user without an account.

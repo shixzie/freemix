@@ -84,7 +84,7 @@ def wrong_rows(tree):
     with open(os.path.join(tree, "tools/e2e/MANIFEST.tsv"), encoding="utf-8") as file:
         for line in file:
             cells = line.rstrip("\n").split("\t")
-            if line.startswith(("#library", "#mac")):
+            if line.split()[:1] in (["#library"], ["#mac"]):
                 rows.update({name: None for name in line.split()[1:]})
             elif not line.startswith("#") and len(cells) >= 7:
                 rows.setdefault(cells[0].split(" ")[0], set()).update(c[5:] for c in cells[2].split(",") if c.startswith("peer:"))

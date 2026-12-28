@@ -3,6 +3,7 @@
 # Linux network namespaces, with coturn between them. See rtc_nat.py for the map.
 #   FM_RTC_RUNS (3) times over; FM_RTC_STORIES picks stories. Needs root, iptables and coturn.
 . tools/e2e/web_lib.sh
+want_root "for networks of its own and a link that loses packets"
 for name in freemixd freemix-cli; do [ -x "$FM_BIN/$name" ] || { echo "FAIL $name is not built"; exit 1; }; done
 web_install chromium chromium
 web_install certutil libnss3-tools

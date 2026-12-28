@@ -2,6 +2,7 @@
 # freemix-sip-probe against baresip, linphonec, kamailio, sipsak and sipp. Needs root, for a link that loses packets.
 #   FM_SIP_RUNS (3) times over; FM_SIP_STORIES: which ones, as `baresip lossy load:300`
 . tools/e2e/web_lib.sh
+want_root "for networks of its own and a link that loses packets"
 [ -x "$FM_BIN/freemix-sip-probe" ] || { echo "FAIL freemix-sip-probe is not built"; exit 1; }
 web_install baresip baresip-core
 web_install linphonec linphone-cli

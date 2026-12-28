@@ -4,6 +4,8 @@
 # Outside its work folder it changes a folder in /tmp, and puts it back at its end.
 set -eu
 umask 077
+. tools/e2e/present.sh
+want_root "for a network of its own"
 work=$(mktemp -d /tmp/rtc-agreement.XXXXXXXX)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 130' INT

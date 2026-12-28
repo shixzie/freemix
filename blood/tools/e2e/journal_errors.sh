@@ -4,6 +4,7 @@
 . tools/e2e/lib.sh
 need python3
 need_binary freemix-journal-probe
+want_root "to fill a small disk of its own"
 command -v strace >/dev/null 2>&1 || lacks_packages strace
 started=$(date +%s)
 bad=0

@@ -8,8 +8,9 @@ need python3
 need_binary freemixd
 need_binary freemix-cli
 mode="${FM_CRASH_MODE:-crash}"
-if [ "$mode" = errors ] && ! command -v strace >/dev/null 2>&1; then
-    lacks_packages strace
+if [ "$mode" = errors ]; then
+    want_root "to fill a small disk of its own"
+    command -v strace >/dev/null 2>&1 || lacks_packages strace
 fi
 started=$(date +%s)
 bad=0

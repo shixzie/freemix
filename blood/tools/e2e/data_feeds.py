@@ -1,14 +1,19 @@
-"""Real peers for freemix-data-probe, and what the titles must show. Run by data_feeds.sh."""
-import hashlib, hmac, http.client, http.server, json, os, re, secrets, socket, sqlite3, ssl, struct, subprocess, sys, threading, time, zlib, base64
+"""Real peers for freemix-data-probe, and what the titles must show. Run by data_feeds.sh.
+
+NAMED says that this runs beside an /etc/hosts, a list of authorities and a network of its own. Without that there is no HTTPS, no TLS and no name."""
+import atexit, hashlib, hmac, http.client, http.server, json, os, re, secrets, signal, socket, sqlite3, ssl, struct, subprocess, sys, threading, time, zlib, base64
 
 SHARED, RUN, PROBE = os.environ["SHARED"], os.environ["RUN"], os.environ.get("PROBE", "")
 PORT = 8099
+NAMED, SQL = os.environ.get("NAMED") == "1", os.environ.get("SQL", "").split()
+ROOT = os.getuid() == 0
 BEARER, PUSH, OTHER = secrets.token_hex(24), secrets.token_hex(24), secrets.token_hex(24)
 DB, BARE, BAD, CHAT = ("Pg own " + secrets.token_hex(8) for _ in range(4))
 SECRETS = {"BEARER": BEARER, "PUSH": PUSH, "DB": DB, "DBTLS": DB + "t", "DBSLOW": DB + "s", "DBMISS": DB + "m", "DBREB": DB + "r", "DBUNN": DB + "u", "BARE": BARE, "BARETLS": BARE + "t", "BAD": BAD, "CHAT": CHAT}
 FILES = os.path.join(SHARED, "files")
 subprocess.run(["rm", "-rf", FILES]); os.makedirs(FILES)
 events, lock = [], threading.Condition()
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that whatever ends this also ends what it started
 
 
 def passed(text): print("PASS " + text, flush=True)
@@ -156,7 +161,7 @@ class Stream:
 
 # ---- PostgreSQL, SQLite, workbooks, IRC ----------------------------------
 def psql(sql):
-    subprocess.run(["psql", "-q", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "5544", "-U", "postgres", "-d", "postgres"], input=sql, text=True, check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([os.environ["PGBIN"] + "/psql", "-q", "-v", "ON_ERROR_STOP=1", "-h", "127.0.0.1", "-p", "5544", "-U", "postgres", "-d", "postgres"], input=sql, text=True, check=True, stdout=subprocess.DEVNULL)
 
 
 def sqlite(sql): subprocess.run(["sqlite3", os.path.join(FILES, "show.db")], input=sql, text=True, check=True, stdout=subprocess.DEVNULL)
@@ -173,12 +178,12 @@ class Irc:
     def __init__(self):
         conf = os.path.join(SHARED, "ngircd.conf")
         with open(conf, "w") as f:
-            f.write("[Global]\nName = irc.example.test\nInfo = test\nListen = 127.0.0.1,%s\nPorts = 6677\nServerUID = irc\nServerGID = irc\n[Limits]\nMaxConnectionsIP = 20\nMaxPenaltyTime = 0\nPingTimeout = 5\nPongTimeout = 5\n[Options]\nDNS = no\nIdent = no\nPAM = no\n[SSL]\nCertFile = %s/ca-leaf.crt\nKeyFile = %s/irc.key\nPorts = 6697\n" % (os.environ["LAN_ADDR"], SHARED, SHARED))
+            f.write("[Global]\nName = irc.example.test\nInfo = test\nListen = 127.0.0.1%s\nPorts = 6677\n%s[Limits]\nMaxConnectionsIP = 20\nMaxPenaltyTime = 0\nPingTimeout = 5\nPongTimeout = 5\n[Options]\nDNS = no\nIdent = no\nPAM = no\n[SSL]\nCertFile = %s/ca-leaf.crt\nKeyFile = %s/irc.key\nPorts = 6697\n" % ("," + os.environ["LAN_ADDR"] if NAMED else "", "ServerUID = irc\nServerGID = irc\n" if ROOT else "", SHARED, SHARED))
         key = os.path.join(SHARED, "irc.key")
-        subprocess.run(["install", "-m", "600", "-o", "irc", os.path.join(SHARED, "ca-leaf.key"), key], check=True)
-        self.conf = conf; self.process = None; self.start()
+        subprocess.run(["install", "-m", "600", *(["-o", "irc"] if ROOT else []), os.path.join(SHARED, "ca-leaf.key"), key], check=True)
+        self.conf = conf; self.process = None; atexit.register(lambda: self.process and self.process.kill()); self.start()
     def start(self):
-        self.process = subprocess.Popen(["/usr/sbin/ngircd", "-n", "-f", self.conf], stdout=open(os.path.join(RUN, "ngircd.log"), "a"), stderr=subprocess.STDOUT)
+        self.process = subprocess.Popen(["ngircd", "-n", "-f", self.conf], stdout=open(os.path.join(RUN, "ngircd.log"), "a"), stderr=subprocess.STDOUT)
         end = time.monotonic() + 10
         while True:
             try: self.s = socket.create_connection(("127.0.0.1", 6677)); break
@@ -257,6 +262,10 @@ source("rebind", 35, SCORE, postgres=dict(pg("feedr", "DBREB", True, GAME), host
 source("unnamed", 36, SCORE, postgres=dict(pg("feedu", "DBUNN", True, GAME), host=os.environ["LAN_ADDR"]))
 source("logo", 33, [("name", "text"), ("logo", "image")], file={"root": FILES, "path": "logos.csv"}, format="csv", interval_ms=200, pictures={"hosts": ["cdn.example.test"], "folder": FILES})
 
+if not NAMED:
+    over = {"json", "xml", "sheet", "escape", "slow", "cut", "burst", "big", "untrusted", "pgtls", "irctls", "rebind", "unnamed", "logo"}
+    sources, titles = [s for s in sources if s["id"] not in over], [t for t in titles if t["source"] not in over]
+
 
 def score(home, n): return json.dumps([{"home": home, "score": n}, {"home": "Second", "score": 77}])
 
@@ -266,7 +275,7 @@ put("/score.json", score("Águilas", 1), tag='"one"')
 put("/rows.xml", "<league><game><home>Reds &amp; Co</home><score>3</score></game></league>", date="Thu, 24 Dec 2026 00:00:00 GMT")
 put("/sheet.csv", "home,score\r\n\"Owls, North\",4\r\n")
 put("/ana.png", png(203))
-serve_web(443, "ca-leaf"); serve_web(8444, "wrong-leaf")
+if NAMED: serve_web(443, "ca-leaf"); serve_web(8444, "wrong-leaf")
 psql("SET client_min_messages = warning; DROP TABLE IF EXISTS game; DROP ROLE IF EXISTS feed, feedt, feeds, feedm, bare, feedb; CREATE TABLE game(id int, home text, score bigint); INSERT INTO game VALUES (1,'Ñandú',12),(2,'Reds',7);"
      + "".join("CREATE ROLE %s LOGIN PASSWORD '%s'; GRANT SELECT ON game TO %s;" % (u, p, u) for u, p in
                [("feed", DB), ("feedt", DB + "t"), ("feeds", DB + "s"), ("feedm", DB + "m"), ("bare", BARE), ("feedb", BAD + "x")]))
@@ -289,7 +298,9 @@ def my(kind, text):
 began = time.monotonic()
 if os.environ.get("FM_DAEMON"):  # the same peers and sources, in front of the real daemon
     SECRETS.update(MYSQL="My own - " + secrets.token_hex(10), MARIA="Ma-" + secrets.token_hex(10))
+    HERE = {"push", "pg", "sqlite", "xlsx", "irc", "ws"} | ({"json"} if NAMED else set()) | ({"mysql"} if "mysql84" in SQL else set()) | ({"maria"} if "mariadb" in SQL else set())
     for kind, word, home, n in (("mysql84", SECRETS["MYSQL"], "Zürich", 21), ("mariadb", SECRETS["MARIA"], "İzmir", 14)):
+        if kind not in SQL: continue
         how = "VIA mysql_native_password USING PASSWORD('%s')" if kind == "mariadb" else "WITH caching_sha2_password BY '%s'"
         my(kind, "DROP DATABASE IF EXISTS showdb; DROP USER IF EXISTS feed; CREATE DATABASE showdb CHARACTER SET utf8mb4; CREATE TABLE showdb.game(id INT, home VARCHAR(40), score BIGINT);"
            "INSERT INTO showdb.game VALUES (1,'%s',%d); CREATE USER feed IDENTIFIED %s REQUIRE SSL; GRANT SELECT ON showdb.* TO feed;" % (home, n, how % word))
@@ -355,10 +366,8 @@ def order(name, change):
     return ask({"Change": {"order": {"run": 1, "mapping": name, "input": row["input"], "generation": row["detail"]["generation"], "serial": row["detail"]["serial"], "change": change}}})
 
 
-try:
-    wait("^ready 26", why="the probe did not start")
-
-    # ---- HTTPS
+# ---- HTTPS, and failures that must keep the last good row
+def over_https():
     shows(11, '1="Águilas" 2=1$', why="JSON"); shows(12, '1="Reds & Co" 2=3$', why="XML"); shows(13, '1="Owls, North" 2=4$', why="CSV")
     passed("HTTPS: JSON, XML and CSV rows from a server with its own CA reach their titles")
     expect(State.auth and all(k == "feeds/score.json" and v == "Bearer " + BEARER for k, v in State.auth), "the bearer went elsewhere: %r" % [k for k, _ in State.auth])
@@ -396,6 +405,11 @@ try:
     for title in (15, 16, 17, 18): shows(title, '1="Back" 2=2$', before, 45)
     wait("^source burst fresh fault=none .*alarm=false", before); passed("HTTPS: every source recovers by itself and its alarm ends")
 
+
+try:
+    wait("^ready %d" % len(sources), why="the probe did not start")
+    if NAMED: over_https()
+
     # ---- signed pushes
     def push(body, stamp=None, key=PUSH, signature=None):
         stamp = stamp or int(time.time() * 1000)
@@ -412,14 +426,17 @@ try:
     expect(not last("Forged|Old"), "a refused push reached a title"); passed("push: a signed body is taken once; replayed, wrongly signed and old ones are refused")
 
     # ---- PostgreSQL
-    shows(21, '1="Ñandú" 2=12$'); shows(22, '1="Ñandú" 2=12$'); before = mark()
-    psql("UPDATE game SET score = 13 WHERE id = 1"); shows(21, "2=13$", before); shows(22, "2=13$", before)
-    passed("PostgreSQL: a SELECT over SCRAM-SHA-256, with and without TLS, follows an UPDATE")
+    logins = [21, 22] if NAMED else [21]
+    for n in logins: shows(n, '1="Ñandú" 2=12$')
+    before = mark(); psql("UPDATE game SET score = 13 WHERE id = 1")
+    for n in logins: shows(n, "2=13$", before)
+    passed("PostgreSQL: a SELECT over SCRAM-SHA-256, %s, follows an UPDATE" % ("with and without TLS" if NAMED else "without TLS"))
     wait("^source pgbad .*fault=login_refused", why="wrong password"); wait("^source pgbare .*fault=login_needs_tls", why="open password")
     wait("^source pgslow .*fault=sql_57014", why="statement timeout"); wait("^source pgmiss .*fault=sql_42p01", why="missing table"); passed("PostgreSQL: a wrong password, a bare password without TLS, a long statement and a missing table are refused with their reasons")
 
-    wait("^source rebind .*fault=denied", why="a name for this machine"); wait("^source unnamed .*fault=tls", why="an address without a certificate")
-    passed("PostgreSQL: a name that leads to this machine is never dialled, and an address that the certificate does not name gets no login")
+    if NAMED:
+        wait("^source rebind .*fault=denied", why="a name for this machine"); wait("^source unnamed .*fault=tls", why="an address without a certificate")
+        passed("PostgreSQL: a name that leads to this machine is never dialled, and an address that the certificate does not name gets no login")
 
     # ---- files
     shows(26, '1="Lynx" 2=5$'); before = mark(); sqlite("PRAGMA wal_autocheckpoint=0; UPDATE game SET home='Lince', score=6 WHERE id=2;"); shows(26, '1="Lince" 2=6$', before)
@@ -435,29 +452,35 @@ try:
     passed("workbooks: openpyxl's .xlsx by sheet place and LibreOffice's .ods by name; one written slowly in place is read when whole")
 
     # ---- chat and streams
-    irc.joined("fmplain"); irc.joined("fmsealed"); before = mark(); irc.say("Hola \x02mundo\x02 \x0304rojo"); shows(29, '1="caster" 2="Hola mundo rojo"', before); shows(30, '1="caster" 2="Hola mundo rojo"', before)
-    time.sleep(12); before = mark(); irc.say("Still here"); shows(29, "Still here", before); shows(30, "Still here", before)
-    passed("IRC: ngircd with and without TLS; the newest message is on the title, formatting is gone, and server pings are answered")
-    before = mark(); irc.stop(); wait("^source irc .*fault=(unreachable|cancelled)", before, why="irc gone"); irc.start(); irc.joined("fmplain"); irc.joined("fmsealed"); irc.say("Back again"); shows(29, "Back again", before, 60); shows(30, "Back again", before, 60)
-    passed("IRC: after the server ended and came back, both clients joined again by themselves")
+    readers = {"fmplain": 29, "fmsealed": 30} if NAMED else {"fmplain": 29}
+    def heard(text, shown, seconds=25.0):
+        for nick in readers: irc.joined(nick)
+        before = mark(); irc.say(text)
+        for title in readers.values(): shows(title, shown, before, seconds)
+    heard("Hola \x02mundo\x02 \x0304rojo", '1="caster" 2="Hola mundo rojo"'); time.sleep(12); heard("Still here", "Still here")
+    passed("IRC: ngircd %s; the newest message is on the title, formatting is gone, and server pings are answered" % ("with and without TLS" if NAMED else "without TLS"))
+    before = mark(); irc.stop(); wait("^source irc .*fault=(unreachable|cancelled)", before, why="irc gone"); irc.start(); heard("Back again", "Back again", 60)
+    passed("IRC: after the server ended and came back, %s joined again by itself" % " and ".join(readers))
     lines.ready(1); ws.ready(1); before = mark(); lines.send("one"); shows(31, '1="one"$', before); lines.send("x" * 9000); lines.send("two"); shows(31, '1="two"$', before)
     ws.send(score("Web", 4)[1:-1].split("}, ")[0] + "}"); shows(32, '1="Web" 2=4$', before); before = mark(); lines.drop(); ws.drop(); lines.ready(2); ws.ready(2)
     lines.send("three"); ws.send('{"home":"Web","score":5}'); shows(31, '1="three"$', before); shows(32, "2=5$", before)
     passed("streams: lines and WebSocket messages reach titles, a line that is too long is dropped, and lost connections are made again")
 
     # ---- pictures, preview and orders
-    shows(33, '1="Ana" 2="asset://freemix-live/feed/[0-9a-f]'); wait("^picture 33 cb0101", why="the logo was not drawn")
-    kind, _ = order("m-logo", {"Row": {"row": 1}}); expect(kind == "Taken", "row order: " + kind); wait("^picture 33 5a0101", why="the file's logo was not drawn")
-    before = mark(); order("m-logo", {"Row": {"row": 2}}); shows(33, '1="Cy" 2="asset://freemix-live/feed/none"', before); expect(not State.hits.get("127/ana.png"), "a private address was read")
-    passed("pictures: a logo over HTTPS and one from the granted folder are drawn on the title; a private address is refused")
+    if NAMED:
+        shows(33, '1="Ana" 2="asset://freemix-live/feed/[0-9a-f]'); wait("^picture 33 cb0101", why="the logo was not drawn")
+        kind, _ = order("m-logo", {"Row": {"row": 1}}); expect(kind == "Taken", "row order: " + kind); wait("^picture 33 5a0101", why="the file's logo was not drawn")
+        before = mark(); order("m-logo", {"Row": {"row": 2}}); shows(33, '1="Cy" 2="asset://freemix-live/feed/none"', before); expect(not State.hits.get("127/ana.png"), "a private address was read")
+        passed("pictures: a logo over HTTPS and one from the granted folder are drawn on the title; a private address is refused")
+    desk, title, now, then = ("m-json", 11, ["Águilas", "2"], ["Second", "77"]) if NAMED else ("m-pg", 21, ["Ñandú", "13"], ["Reds", "7"])
     for _ in range(40):
-        kind, seen = ask({"Preview": {"mapping": "m-json", "row": 1}}); expect(kind == "Preview", kind); seen = seen["preview"]
+        kind, seen = ask({"Preview": {"mapping": desk, "row": 1}}); expect(kind == "Preview", kind); seen = seen["preview"]
         if seen["ready"]: break
         time.sleep(0.05)
-    expect(seen["ready"] and seen["rows"] == 2 and [f["value"] for f in seen["fields"]] == ["Second", "77"] and [f["shown"] for f in seen["fields"]] == ["Águilas", "2"], "preview: %r" % seen)
-    expect('1="Second"' not in last("^title 11 "), "the preview changed the title"); before = mark(); order("m-json", {"Row": {"row": 1}}); shows(11, '1="Second" 2=77$', before)
+    expect(seen["ready"] and seen["rows"] == 2 and [f["value"] for f in seen["fields"]] == then and [f["shown"] for f in seen["fields"]] == now, "preview: %r" % seen)
+    expect('1="%s"' % then[0] not in last("^title %d " % title), "the preview changed the title"); before = mark(); order(desk, {"Row": {"row": 1}}); shows(title, '1="%s" 2=%s$' % tuple(then), before)
     passed("desk: a preview shows the row beside what is on air and changes nothing; selecting the row then does")
-    rows = diagnostics(); expect(len(rows) == 26 and rows["pgmiss"]["detail"]["fault"] == "sql_42p01" and rows["pgbad"]["detail"]["fault"] == "login_refused" and rows["push"]["detail"]["refused_pushes"] >= 1, "diagnostics")
+    rows = diagnostics(); expect(len(rows) == len(sources) and rows["pgmiss"]["detail"]["fault"] == "sql_42p01" and rows["pgbad"]["detail"]["fault"] == "login_refused" and rows["push"]["detail"]["refused_pushes"] >= 1, "diagnostics")
     before_reads = rows["xlsx"]["detail"]["reads"]; kind, _ = order("m-xlsx", "Refresh"); expect(kind == "Taken", "refresh: " + kind); time.sleep(1)
     expect(diagnostics()["xlsx"]["detail"]["reads"] > before_reads, "the refresh read nothing")
     passed("desk: every source tells its state and reason, and a refresh is taken")

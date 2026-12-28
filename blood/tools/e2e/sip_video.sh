@@ -2,6 +2,7 @@
 # Video telephones in the real daemon's show: baresip with a file for its camera, and one by hand whose pictures FFmpeg makes and records.
 # Needs root, for a link that loses packets. FM_SIP_RUNS (3) times over; FM_SIP_STORIES: which ones, of `faces out safe change small loss`
 . tools/e2e/web_lib.sh
+want_root "for networks of its own and a link that loses packets"
 for name in freemixd freemix-cli; do [ -x "$FM_BIN/$name" ] || { echo "FAIL $name is not built"; exit 1; }; done
 web_install ffmpeg ffmpeg
 web_install baresip baresip-core

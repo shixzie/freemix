@@ -39,6 +39,7 @@ schedule_restart.sh	freemixd,freemix-cli	-	140	OR-015	schedule	check	-
 schedule_zones.sh	freemixd,freemix-cli	-	30	SW-013,OR-015	schedule	check	-
 #library own_mount.sh
 # stats_daemon.sh, recorder_late.sh and record_movie.sh make one private mount each. Start them as yourself: FM_E2E_SUDO_MOUNT=1 lets them ask `sudo -n` for that and nothing else (own_mount.sh). Without it they judge the rest and end with 77.
+# data_feeds.sh and data_daemon.sh ask under the same FM_E2E_SUDO_MOUNT=1 for private mounts AND a private network, with two addresses and the ports below 1024 of its own.
 stats_daemon.sh	freemixd,freemix-cli	openssl	40	RC-015	statistics	check	-
 capacity_daemon.sh	freemixd,freemix-cli	-	360	RC-015	statistics	check	-
 picture_figures.sh	freemixd,freemix-cli	-	900	RC-015	statistics	check	-
@@ -59,12 +60,12 @@ url_input_probe.sh	-	-	30	IN-015	network-inputs	survey	-
 url_impair.sh	freemix-source-probe	peer:mediamtx	220	IN-015,IN-016	network-inputs	check	-
 url_login.sh	freemix-source-probe	openssl,peer:mediamtx	50	IN-015,IN-016	network-inputs	check	-
 url_secret_daemon.sh	freemixd,freemix-cli	peer:mediamtx	30	IN-015	network-inputs	check	-
-presentation_input.sh	freemixd,freemix-cli	libreoffice-impress,python3-uno,python3-numpy,python3-pil,poppler-utils,mupdf-tools,fonts-dejavu-core,peer:pptx	190	IN-014	presentations	check	-
+presentation_input.sh	freemixd,freemix-cli	libreoffice-impress,python3-uno,python3-numpy,python3-pil,poppler-utils,mupdf-tools,fonts-dejavu-core,peer:pptx	300	IN-014	presentations	check	-
 still_reference.sh	-	python3-pil,python3-numpy,python3-tifffile,liblcms2-2,libtiff-tools,imagemagick,icc-profiles-free,colord-data	30	IN-008	stills	check	-
 svg_reference.sh	freemix-svg-probe	librsvg2-bin,fonts-dejavu-core	30	GX-008	titles	check	-
 swf_reference.sh	freemix-svg-probe	chromium,fonts-dejavu-core,peer:swf	40	IN-030	titles	check	chromium
-data_feeds.sh	-	postgresql,sqlite3,python3-openpyxl,libreoffice-calc,ngircd,openssl,peer:mysql	150	GX-004	data-feeds	check	changes:address,changes:hosts,changes:roots,changes:tmp
-data_daemon.sh	freemixd,freemix-cli	postgresql,sqlite3,python3-openpyxl,libreoffice-calc,ngircd,openssl,iproute2,peer:mysql	180	GX-004	data-feeds	check	changes:address,changes:hosts,changes:roots,changes:tmp
+data_feeds.sh	-	postgresql,sqlite3,python3-openpyxl,libreoffice-calc,ngircd,openssl,iproute2,peer:mysql	150	GX-004	data-feeds	check	-
+data_daemon.sh	freemixd,freemix-cli	postgresql,sqlite3,python3-openpyxl,libreoffice-calc,ngircd,openssl,iproute2,peer:mysql	900	GX-004	data-feeds	check	-
 vmix_compat.sh	freemix-vmix-probe	peer:companion,peer:node	50	RC-009	vmix	check	-
 vmix_daemon.sh	freemixd,freemix-cli	peer:companion,peer:node	70	RC-009	vmix	check	-
 wasm_daemon.sh	freemixd,freemix-cli	clang,lld	30	RC-011	scripts	check	-
@@ -75,7 +76,7 @@ wasm_compilers.sh	-	clang,lld,wabt,nodejs,peer:assemblyscript	30	RC-011	scripts	
 surface_kernel.sh	-	-	30	RC-005	surfaces	survey	kernel,changes:module
 surface_raw_midi.sh	freemix-surface-probe	-	40	RC-005	surfaces	check	kernel
 lighting.sh	freemixd,freemix-cli	-	30	VJ-008	surfaces	check	-
-streamdeck_daemon.sh	freemixd,freemix-cli,freemix-surface-streamdeck	-	120	RC-005	surfaces	check	changes:module
+streamdeck_daemon.sh	freemixd,freemix-cli,freemix-surface-streamdeck	-	120	RC-005	surfaces	check	kernel,changes:module
 web_operator_chromium.sh	freemix-web-probe	chromium	30	RC-007	web	check	chromium
 web_title_preview_chromium.sh	freemix-web-probe	chromium	140	GX-006	web	check	chromium
 web_tally_chromium.sh	freemix-web-probe	chromium	160	RC-014	web	check	chromium
@@ -250,7 +251,7 @@ sip_daemon.sh	freemixd,freemix-cli	baresip,linphone,kamailio	900	IN-029,RC-002	g
 sip_door.sh	freemixd,freemix-cli	baresip,linphone,kamailio,iptables	900	IN-029	guests	check	-
 sip_video.sh	freemixd,freemix-cli	baresip,baresip-ffmpeg	900	IN-029	guests	check	-
 slow_disk.sh	freemixd	gcc	900	RC-012	persistence	check	quiet
-social_feed.sh	freemixd,freemix-cli,freemix-web-probe	inspircd	900	GX-010	data-feeds	check	changes:address,changes:hosts,changes:roots,changes:tmp
+social_feed.sh	freemixd,freemix-cli,freemix-web-probe	inspircd,iproute2	900	GX-010	data-feeds	check	changes:address,changes:hosts,changes:roots,changes:tmp
 source_load.sh	freemixd,freemix-cli,freemix-capture-node	linux-perf,peer:mediamtx	900	IN-015,IN-017	performance	check	quiet
 srt_latency.sh	freemixd,freemix-cli	-	900	IN-017	network-inputs	check	quiet
 stream_failover.sh	freemixd,freemix-cli	nginx,srt-tools,peer:mediamtx	900	OR-005	outputs	check	-

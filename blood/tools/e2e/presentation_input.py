@@ -1,5 +1,5 @@
 """One run of presentation_input.sh. Every page is judged against LibreOffice's own PNG export of its slide."""
-import glob, http.server, io, json, os, secrets, shutil, socket, subprocess, sys, tempfile, threading, time, types
+import glob, http.server, io, json, os, shutil, socket, subprocess, threading, time
 import hostile_wire
 
 import numpy
@@ -7,18 +7,9 @@ from PIL import Image
 
 import data_daemon
 import presentation_decks as decks
+from presentation_lib import *
 
-RUN, BIN = os.environ["RUN"], os.environ["FM_BIN"]
 data_daemon.W, data_daemon.H = 960, 540
-
-
-def fail(why): print("FAIL " + why); raise SystemExit(1)
-def passed(what): print("PASS " + what, flush=True)
-
-
-# data_daemon.Daemon wants the test it belongs to
-p = types.SimpleNamespace(RUN=RUN, fail=fail, passed=passed, daemons=[], said=[], SECRETS={}, keys={r: secrets.token_hex(32) for r in ("operator", "viewer", "admin")})
-os.makedirs(RUN + "/tmp"); TMP = {"TMPDIR": RUN + "/tmp"}  # where converters work
 
 
 class Web(http.server.BaseHTTPRequestHandler):
@@ -41,20 +32,6 @@ def differ(a, b):
     d = numpy.abs(a - b); return float(d.mean()), float((d.max(axis=2) > 48).mean())
 
 
-def saved(bundle, number):
-    """The pictures of a slideshow input as the project names them."""
-    show = json.load(open(bundle + "/project.json")); found = []
-
-    def seek(node, owner=None):
-        if isinstance(node, dict):
-            at = node.get("id", owner); at = at.get("value") if isinstance(at, dict) else at
-            if "asset_uri" in node and at == number: found.append(bundle + "/assets/" + node["asset_uri"][len("asset://"):])
-            for v in node.values(): seek(v, at)
-        elif isinstance(node, list):
-            for v in node: seek(v, owner)
-    seek(show); return found
-
-
 def judge(what, pages, refs):
     if len(pages) != len(refs): fail("%s: %d pages for %d slides" % (what, len(pages), len(refs)))
     got, want = [gray(x) for x in pages], [gray(x) for x in refs]; worst, nearest = (0.0, 0.0), 255.0
@@ -66,33 +43,6 @@ def judge(what, pages, refs):
         nearest = min([nearest] + [differ(a, b)[0] for k, b in enumerate(want) if k != i])
     if nearest < 2 * max(worst[0], 1): fail("%s: the judge cannot tell slides apart (%.2f)" % (what, nearest))
     passed("%s: %d pages match LibreOffice's PNG export (worst mean difference %.2f of 255, at most %.2f%% of pixels off by over 48; any other slide differs by at least %.1f)" % (what, len(pages), worst[0], 100 * worst[1], nearest))
-
-
-def left_behind(when):
-    end = time.monotonic() + 3
-    while time.monotonic() < end:
-        rows = [r for r in subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout.splitlines() if "freemix-deck-" in r]
-        files = os.listdir(RUN + "/tmp")
-        if not rows and not files: return
-        time.sleep(0.1)
-    fail("%s left %r and %r" % (when, rows, files))
-
-
-def refused(name, path, wanted, limit, extra=()):
-    """The daemon must not start, must say why without the path, and must leave the project and the machine clean."""
-    bundle = "%s/refused-%s.freemix" % (RUN, name); began = time.monotonic()
-    env = {k: v for k, v in os.environ.items() if not k.startswith("FREEMIX")}; env.update({"FREEMIX_%s_TOKEN" % r.upper(): k for r, k in p.keys.items() if r != "admin"}); env.update(TMP, HOME=RUN + "/home"); env.update(extra)
-    port = data_daemon.free_ports(1)[0]
-    try: r = subprocess.run([BIN + "/freemixd", "serve", bundle, "--native-media", "--port", str(port), "--presentation", "40=" + path], capture_output=True, text=True, env=env, timeout=limit)
-    except subprocess.TimeoutExpired: fail("%s: no answer in %d s" % (name, limit))
-    said = [l for l in r.stderr.splitlines() if "presentation: " in l]
-    if r.returncode != 1 or not said or wanted not in said[0]: fail("%s: exit %d, %s" % (name, r.returncode, r.stderr[-600:]))
-    if path in r.stderr or RUN in said[0]: fail("%s: the message shows a path: %s" % (name, said[0]))
-    if glob.glob(bundle + "/assets/decks/*"): fail("%s left pages in the project" % name)
-    left_behind(name); return said[0].split("presentation: ", 1)[1], time.monotonic() - began
-
-
-def page(d, number, *more): return json.loads(d.feed("page", str(number), "show", *more, "--json", key="operator"))
 
 
 def small(d, number, at, key="operator"):
@@ -212,8 +162,8 @@ def show():
 
     # ---- hostile decks and missing programs
     say = []
-    decks.make_bomb(RUN + "/bomb.pptx", made[40]); say.append(("a slide of 2 GiB in a %d KiB file" % (os.path.getsize(RUN + "/bomb.pptx") // 1024), *refused("bomb", RUN + "/bomb.pptx", "", 30)))
-    decks.make_many(RUN + "/many.pptx", 10_000); say.append(("10,000 slides", *refused("many", RUN + "/many.pptx", "", 30)))
+    make_bomb(RUN + "/bomb.pptx", made[40]); say.append(("a slide of 2 GiB in a %d KiB file" % (os.path.getsize(RUN + "/bomb.pptx") // 1024), *refused("bomb", RUN + "/bomb.pptx", "", 30)))
+    make_many(RUN + "/many.pptx", 10_000); say.append(("10,000 slides", *refused("many", RUN + "/many.pptx", "", 30)))
     open(RUN + "/noise.pdf", "wb").write(b"%PDF-1.7\n" + os.urandom(50_000)); say.append(("a PDF of noise", *refused("noise", RUN + "/noise.pdf", "", 60)))
     say.append(("no LibreOffice", *refused("office", made[40], "install LibreOffice", 30, {"FREEMIX_SOFFICE": "/nowhere"})))
     say.append(("no PDF tool", *refused("tool", made[43], "poppler", 30, {"FREEMIX_PDFTOPPM": "/nowhere", "FREEMIX_MUTOOL": "/nowhere"})))
@@ -255,6 +205,4 @@ def look(film, marks, before, taken, old, new):
 
 
 try: show()
-finally:
-    for d in p.daemons:
-        if d.child.poll() is None: d.child.kill(); d.child.wait()
+finally: end_daemons()

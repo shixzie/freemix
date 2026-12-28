@@ -1,7 +1,7 @@
 #!/bin/sh
 # The MySQL source against real servers: MariaDB, MySQL 8.4 and MySQL 8.0, each with its own logins, with
 # and without TLS, through freemix-data-probe. A relay in front of each server also stalls, cuts and lies.
-# Three runs of every server by default. Runs as root on a throwaway machine, like data_feeds.sh.
+# Three runs of every server by default. Runs as root on a throwaway machine.
 # Outside its work folder it changes a folder in /tmp, /etc/hosts, the system's certificate authorities and addresses on the loopback interface, and puts it back at its end.
 . tools/e2e/data_lib.sh
 want_root "on a throwaway machine, for /etc/hosts, the certificate authorities and addresses"
@@ -27,7 +27,7 @@ trap restore EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 sql_unpack "$SHARED/sql"
-lan_up
+borrow_address "$LAN_ADDR" || fail "the loopback interface takes no second address"
 echo "$LAN_ADDR db.example.test" >>/etc/hosts
 (
     cd "$SHARED"
