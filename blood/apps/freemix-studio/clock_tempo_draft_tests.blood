@@ -156,3 +156,65 @@ test "beat transport: a tempo saved after this page's own is shown when the answ
     assert clock_page_answer(mut s, order.token, .Accepted { revision: 6 })
     assert s.tempo_text == "90 beats=4 bars=4 midi=off" && !clock_tempo_typed(s) && !clock_page_keep_open(mut s, 1_200)
 }
+
+// The next reading, with this tempo or with none.
+priv fn ctt_set(data: ClockPageData, setup: Option<freemix.types.TempoSetup>, revision: u64) -> ClockPageData {
+    if setup is .Some(tempo) { return ctt_saved(data, tempo, revision) }
+    let next = data.clone()
+    if data.picture is .Some(held) { next.picture = .Some(ClockPagePicture { revision, tempo: .None, ..held.clone() }) }
+    next
+}
+
+priv fn ctt_plain(milli_bpm: i64) -> Option<freemix.types.TempoSetup> { .Some(freemix.types.TempoSetup { milli_bpm }) }
+
+test "beat transport: tempo off and a saved 120 are two settings, and a change between them blocks Save" {
+    let data = ckt_tempo(.Admin)
+    let off: Option<freemix.types.TempoSetup> = .None
+    // The last one types what the box offers while the tempo is off.
+    for (before, after, typed) in [(ctt_plain(120_000), off, ctt_plain(140_000)), (off, ctt_plain(120_000), ctt_plain(140_000)), (ctt_plain(140_000), off, ctt_plain(120_000))] {
+        let s = ctt_open(ctt_set(data, before, 5))
+        s.tempo_text = clock_setup_text(typed)
+        let next = ctt_set(data, after, 6)
+        clock_page_sync(mut s, next, 1_100)
+        assert s.tempo_conflict && !clock_page_enabled(s, next, CK_TEMPO) && ckt_press(mut s, next, CK_TEMPO).is_none() && s.flight.is_none()
+        assert clock_tempo_elsewhere(s).en.contains(if after.is_none() { "the show tempo is off now" } else { "120 beats=4 bars=4 midi=off" })
+        assert ckt_press(mut s, next, CK_KEEP).is_none() && !s.tempo_conflict && s.tempo_text == clock_setup_text(typed)
+        // Later readings of the same tempo change nothing.
+        clock_page_sync(mut s, ctt_set(data, after, 7), 1_200)
+        assert !s.tempo_conflict && s.tempo_text == clock_setup_text(typed) && clock_page_keep_open(mut s, 1_300)
+        let .Some(save) = ckt_press(mut s, next, CK_TEMPO) else { assert false; return }
+        assert save.revision == 7 && (save.command == .Tempo { setup: typed })
+    }
+}
+
+test "beat transport: the first tempo of a show is this page's own although it is answered before it is read" {
+    let data = ckt_tempo(.Admin)
+    let s = ctt_open(ctt_set(data, .None, 5))
+    s.tempo_text = CTT_TYPED.clone()
+    let .Some(save) = ckt_press(mut s, ctt_set(data, .None, 5), CK_TEMPO) else { assert false; return }
+    s.tempo_text = "140 beats=4 bars=4 midi=off"
+    assert clock_page_answer(mut s, save.token, .Accepted { revision: 6 }) && !s.tempo_conflict
+    let next = ctt_set(data, .Some(ctt_setup()), 6)
+    clock_page_sync(mut s, next, 1_100)
+    assert !s.tempo_conflict && s.tempo_text == "140 beats=4 bars=4 midi=off" && clock_page_enabled(s, next, CK_TEMPO)
+}
+
+test "beat transport: Off during a conflict turns the tempo off and keeps the typing" {
+    let data = ckt_tempo(.Admin)
+    for reading_first in [true, false] {
+        for typed in ["140 beats=4 bars=4 midi=off", "120 beats=4 bars=4 midi=off"] {
+            let s = ctt_open(data)
+            s.tempo_text = typed.clone()
+            let next = ctt_saved(data, ctt_setup(), 6)
+            clock_page_sync(mut s, next, 1_100)
+            assert s.tempo_conflict && ckt_press(mut s, next, CK_NO_TEMPO).is_none() && s.again == CK_NO_TEMPO
+            let .Some(stop) = ckt_press(mut s, next, CK_NO_TEMPO) else { assert false; return }
+            assert stop.command == .Tempo { setup: .None }
+            let gone = ctt_set(data, .None, 7)
+            if reading_first { clock_page_sync(mut s, gone, 1_200) }
+            assert clock_page_answer(mut s, stop.token, .Accepted { revision: 7 })
+            if !reading_first { clock_page_sync(mut s, gone, 1_200) }
+            assert !s.tempo_conflict && s.tempo_text == typed && clock_tempo_typed(s) && clock_page_keep_open(mut s, 1_300)
+        }
+    }
+}

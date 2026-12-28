@@ -139,8 +139,10 @@ priv struct ClockPageState {
     grid_position: u8 = 0
     grid_quantum: Option<freemix.types.BeatQuantum> = .None
     tempo_text: str = ""
-    // What the page wrote there last. Another text was typed.
+    // What the page wrote there last, or "" when typing took its place.
     tempo_was: str = ""
+    // The saved tempo that the text began on. `None` is off.
+    tempo_from: Option<freemix.types.TempoSetup> = .None
     tempo_conflict: bool = false
     launch_text: str = ""
 
@@ -299,6 +301,7 @@ priv fn clock_page_blank(mut s: ClockPageState) {
     s.picture = .None
     s.tempo_text = ""
     s.tempo_was = ""
+    s.tempo_from = .None
     s.tempo_conflict = false
     s.launch_text = ""
     s.grid_text = ""
@@ -350,7 +353,7 @@ priv fn clock_page_follow(mut s: ClockPageState, next: ClockPagePicture) {
     if s.again == CK_GRID_APPLY && s.picture is .Some(old) && old.revision != next.revision { clock_page_calm(mut s) }
     let setup = clock_read_setup(next.tempo)
     let retimed = clock_tempo_setup(s) != setup
-    if retimed || s.tempo_was.is_empty() { clock_tempo_follow(mut s, setup) }
+    if retimed || s.picture.is_none() { clock_tempo_follow(mut s, setup) }
     if retimed && s.sheet == .Tempo { clock_page_calm(mut s) }
     let before = clock_page_row(s)
     let mine: Option<ClockPageOwn> = .None
