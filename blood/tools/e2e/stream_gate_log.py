@@ -32,6 +32,14 @@ RATE = len(FILM) / 150
 MANY = ("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n" + "".join("#EXTINF:2,\nhttp://127.0.0.2:%d/a.ts\n" % (20000 + k) for k in range(ADDRESSES)) + "#EXT-X-ENDLIST\n").encode()
 
 
+def clock():
+    """How late this script itself is, which plays the camera. Measured beside the sender: that one may be waiting for the
+    gate to take its bytes, and then does not notice."""
+    while True:
+        began = time.monotonic(); time.sleep(0.05)
+        slept[0] = max(slept[0], time.monotonic() - began - 0.05)
+
+
 class Source(http.server.BaseHTTPRequestHandler):
     """/film.ts comes at the speed of a live stream, so it needs the gate all the time. /many.m3u8 answers once `go` is set."""
     def do_GET(self):
@@ -46,10 +54,7 @@ class Source(http.server.BaseHTTPRequestHandler):
         try:
             while at < len(FILM):
                 self.wfile.write(FILM[at:at + 1880]); at += 1880
-                if (wait := began + at / RATE - 2 - time.monotonic()) > 0:
-                    woke = time.monotonic() + wait
-                    time.sleep(wait)
-                    slept[0] = max(slept[0], time.monotonic() - woke)
+                if (wait := began + at / RATE - 2 - time.monotonic()) > 0: time.sleep(wait)
         except OSError: pass
 
     def log_message(self, *_): pass
@@ -90,6 +95,7 @@ def skips(): return get("/api/audio/meters").get("skipped_ticks")
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Source); server.daemon_threads = True
 threading.Thread(target=server.serve_forever, daemon=True).start()
+threading.Thread(target=clock, daemon=True).start()
 HERE = "127.0.0.1:%d" % server.server_address[1]
 env = {"PATH": os.environ["PATH"], "HOME": WORK, "FREEMIX_OPERATOR_TOKEN": KEYS["OPERATOR"], "FREEMIX_VIEWER_TOKEN": KEYS["VIEWER"]}
 subprocess.run([BIN + "/freemix-cli", "new", SHOW], check=True, stdout=subprocess.DEVNULL, env=env)
@@ -126,7 +132,7 @@ if not bad:
     skipped = 0 if before is None or after is None else after - before
     verdict, went = judge(rows, first, skipped, slept[0])
     if verdict == "busy":
-        measures = ["the daemon's own count, %d pictures left out of its show" % skipped] * (skipped > 0) + ["the sender's lateness, %.1f s, measured by this script" % slept[0]] * (slept[0] > 0.5)
+        measures = ["the daemon's own count, %d pictures left out of its show" % skipped] * (skipped > 0) + ["the sender's lateness, %.1f s, by the clock of this script" % slept[0]] * (slept[0] > 0.5)
         unjudged.append("the film went on for %d ms of about 12000; the measure is %s" % (went, " and ".join(measures)))
     else: check(name, verdict == "ok", (went, skipped, [r.get("state") for r in rows], first, last))
     with drain.lock: drain.reading = True
