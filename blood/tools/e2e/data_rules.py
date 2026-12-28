@@ -80,20 +80,21 @@ def judge(places):
     passed("on Program: there, gone and back look like the titles made by hand (mean difference at most %.2f of 255; any other moment differs by at least %.2f)" % (worst, nearest))
 
 
-def lost(d):
-    """A design edit takes the hidden element away. The words follow the rows without it, and undo brings it back as the newest row says."""
+def lost(d, row, words, by):
+    """A design edit takes the element away. The words follow the row without it, and undo brings it back as this newest row says."""
     d.agent("designs.removeElement", {"title": str(FED), "element": str(ELEMENT)}, "edit")
     step = d.agent("show.get", {})["nextUndo"]
-    put("Puma,7,2026-12-28T23:30:00Z,yes"); d.shows(FED, ("7,00", "29.12.2026 00:30"))
+    put(row); d.shows(FED, words)
     want = "current", [{"field": "0", "status": "missing", "element": str(ELEMENT)}]
-    end = time.monotonic() + 10
-    while (seen := ((row := d.rows()["lower"])["state"], row["detail"]["problems"])) != want:
+    end, seen = time.monotonic() + 10, None
+    while seen != want:
         if time.monotonic() > end: d.bad("the mapping says %r, not %r" % (seen, want))
         time.sleep(0.2)
+        # Only this method logs in as an editor, who gets the detail.
+        found = next(m for m in d.agent("data.mappings", {})["mappings"] if m["mapping"] == "lower")
+        seen = found["state"], (found["detail"] or {}).get("problems")
     d.agent("history.undo", {"edit": step}, "history")
-    hidden(d, None, 2)
-    put(MOMENTS[1][1]); d.shows(FED, MOMENTS[1][2]); hidden(d, "lower")
-    passed("a row is written without an element that the title has lost, the mapping names it, and undo brings it back as the newest row says")
+    hidden(d, by, 2)
 
 
 def show():
@@ -132,7 +133,11 @@ def show():
         d.cut(twin); places.append(shot(d))
     passed("a row writes %s and %s, and takes an element off the title and puts it back; the design stays as it is" % MOMENTS[0][2])
     put(MOMENTS[1][1]); d.shows(FED, MOMENTS[1][2]); hidden(d, "lower")
-    lost(d)
+    # Hidden when it was cut and shown by the newest row, then the other way round. No row comes after that, so the restart
+    # below opens the project that the last undo left.
+    lost(d, "Puma,7,2026-12-28T23:30:00Z,yes", ("7,00", "29.12.2026 00:30"), None)
+    lost(d, MOMENTS[1][1], MOMENTS[1][2], "lower")
+    passed("a row is written without an element that the title has lost, the mapping names it, and undo brings it back as the newest row says")
     d.stop(); judge(places)
 
     # ---- who shows it again
@@ -141,7 +146,7 @@ def show():
     time.sleep(3); hidden(d, "lower", 1)
     if d.words(FED) != MOMENTS[1][2]: d.bad("the title changed without its file: %r" % (d.words(FED),))
     d.stop()
-    passed("restart: the element stays hidden while the source has nothing to say")
+    passed("restart: the project that an undo left opens, and the element stays hidden while the source has nothing to say")
     d = data_daemon.Daemon(p, bundle, wait=90)
     hidden(d, None)
     if d.words(FED) != MOMENTS[1][2]: d.bad("the title lost its words: %r" % (d.words(FED),))

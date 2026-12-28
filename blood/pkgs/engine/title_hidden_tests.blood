@@ -13,6 +13,8 @@ priv fn thd_row(show: ShowState, name: str, hide: Vec<u64>, shown: Vec<u64> = []
 priv fn thd_hidden(show: ShowState) -> (Vec<u64>, Option<str>) {
     let saved = tde_saved(show)
     assert tde_title(show).runtime.scene.hidden == thd_ids(saved.hidden)
+    // Or no save would work any more.
+    assert (try freemix.model.validate_title_hidden(saved)).is_ok()
     (saved.hidden.clone(), saved.hidden_by.clone())
 }
 
@@ -119,6 +121,10 @@ test "feed hides elements: one that undo brings back follows the newest row" {
     assert thd_hidden(news) == ([], .None)
     let back = ld_undo(news)
     assert thd_hidden(back) == ([4], .Some("scores")) && tde_title(back).absent == FeedHidden {} && amt_reopens(back)
+    // A project saved now opens again, with the element hidden.
+    let project = amt_project([.Title { title: tde_saved(back) }, .Color])
+    let loaded = from_project(std.json.decode<freemix.model.Project>(std.json.encode(project))?)?
+    assert next_unopened_title(loaded) is .Some(opened) && opened.input == input1() && opened.runtime.scene.hidden == thd_ids([4])
     // The next row finds it there again.
     assert thd_hidden(ok(back, thd_row(back, "Cy", [], [1, 4])).show) == ([], .None)
     // The same for a design that brings it back without undo.
