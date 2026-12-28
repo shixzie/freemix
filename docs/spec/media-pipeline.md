@@ -239,7 +239,8 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
   the sound plays alone: the input is `playing` with the fault `no_pictures`. Pictures that
   come later are shown in step, after a gap in the sound of less than a second; those that
   stay more than five seconds late are not shown. An RTMP publisher that announces no
-  pictures is heard after two seconds, without a fault. A publisher that sends a picture
+  pictures is heard after two seconds, without a fault; `--rtmp-record` keeps no file of
+  it, because a file begins with a key frame. A publisher that sends a picture
   less often than every five seconds loses sound each time.
 - **Pictures** are 8-bit RGBA by default. `--linear-video` asks for the linear float
   path. Both run on the CPU ([gpu-and-rendering.md](gpu-and-rendering.md) section 5).

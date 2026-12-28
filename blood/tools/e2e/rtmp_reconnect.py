@@ -272,8 +272,9 @@ def copies(show, seen, places):
         if r.returncode or r.stderr or size != x.size or not whole or numbers[-1] < most or abs(tone - len(got) / rx.FPS) > 0.5:
             fail("copy %d: ffprobe %r %s, %r, %d pictures of which %d read, first %r of %d, last %r, Program had %d, %.2f s of sound" % (k + 1, r.returncode, r.stderr[-200:], size, len(got), len(numbers), numbers[:1], x.first, numbers[-1:], most, tone))
         rows.append("%dx%d %d" % (*size, len(got))); steps.append(measured(k + 1, sound, got, list(range(len(got))), x.first))
+    # The publisher of sound alone has none: a copy begins with a key frame.
     extra = [f for f in os.listdir(WORK + "/rec") if f.endswith(".mp4")]
-    check("--rtmp-record keeps one playable file for each connection, with every picture from its first to the last that Program had, and its sound", len(rows) == len(show.shown) == len(extra) - 1, "; ".join(rows))
+    check("--rtmp-record keeps one playable file for each connection, with every picture from its first to the last that Program had, and its sound", len(rows) == len(show.shown) == len(extra), "; ".join(rows))
     check("in those files sound and pictures are within one picture", len(steps) == len(show.shown) and in_step(steps), "ahead by " + told(steps))
 
 
