@@ -219,17 +219,21 @@ test "pipewire: a published buffer reaches every link of its port, and none whil
     }
 }
 
-/// Names node 77 as one to signal after this node, or with `gone` takes one such entry away.
-priv fn PwServer.name_peer(s: PwServer, gone: bool = false) needs { PipewireSys } fails { PipewireSysError } {
-    let peer = pws_ints([77])
+/// The number of the node under test itself.
+priv const PWS_SELF: u64 = 5
+
+/// Names `node` as one to signal after this node, or with `gone` takes one such entry away.
+priv fn PwServer.name_peer(s: PwServer, node: u64, gone: bool = false) needs { PipewireSys } fails { PipewireSysError } {
+    let own = node == PWS_SELF
+    let peer = pws_ints([node])
     if gone {
         peer.fd(0xffff_ffff_ffff_ffff)
         for v in [freemix.io.PIPEWIRE_NONE, 0, 0] { peer.int(v) }
         s.say(10, mut peer, [])?
     } else {
         peer.fd(0)
-        for v in [0u64, PWS_PEER, 2312] { peer.int(v) }
-        s.say(10, mut peer, [s.peer])?
+        for v in [0u64, if own { 0 } else { PWS_PEER }, 2312] { peer.int(v) }
+        s.say(10, mut peer, [if own { s.wake } else { s.peer }])?
     }
 }
 
@@ -238,13 +242,17 @@ test "pipewire: a node that is both linked and the driver on a server before 1.2
     provide { PipewireSys, std.mem.Arena, std.sys.Unix.Live } {
         let lowest = pws_lowest()
         let (s, server) = pws_pair(true)?
-        // Once for the link, once more for the driver.
+        // As 1.0.5 says it: once for the link, once more for the driver, with the node itself named and taken away
+        // around that. The last removal finds nothing and must leave the others alone.
         server.start(true, true)?
-        server.name_peer()?
+        server.name_peer(PWS_SELF)?
+        server.name_peer(PWS_SELF, true)?
+        server.name_peer(77)?
+        server.name_peer(PWS_SELF, true)?
         let _ = pws_serve(mut s)?
         for (named, waits) in [(2u64, 2u32), (1, 1)] {
             if named == 1 {
-                server.name_peer(true)?
+                server.name_peer(77, true)?
                 let _ = pws_serve(mut s)?
             }
             for _ in 0..3 {
@@ -259,7 +267,7 @@ test "pipewire: a node that is both linked and the driver on a server before 1.2
                 assert pipewire_signals(server.peer) == 1
             }
         }
-        server.name_peer(true)?
+        server.name_peer(77, true)?
         let _ = pws_serve(mut s)?
         server.trigger()
         assert s.begin(1)
