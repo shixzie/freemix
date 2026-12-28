@@ -163,7 +163,17 @@ priv fn room_outputs(es: bool, view: freemix.webui.RoomView) -> str {
         let text = freemix.ui.output_failure_advice(code)
         out.push("<li data-code='${code.token()}'>${tr(es, text.en, text.es)}</li>")
     }
-    out.push("</ul><p id='disk'></p></section>")
+    out.push("</ul>${room_cuts(es)}<p id='disk'></p></section>")
+    out
+}
+
+/// Why a recording's file failed, for the script to put behind the counts. A code without words shows its token.
+priv fn room_cuts(es: bool) -> str {
+    let out = "<ul id='cuts' hidden>"
+    for code in freemix.protocol.OutputFailureCode.all() {
+        if freemix.ui.recording_failure_words(code) is .Some(text) { out.push("<li data-code='${code.token()}'>${tr(es, text.en, text.es)}</li>") }
+    }
+    out.push("</ul>")
     out
 }
 
@@ -417,7 +427,13 @@ function draw(s,again){
     let line=live?(o.kind==='record'?t('Recording','Grabando'):r.state||o.state):t('Stopped','Detenida');
     if(live&&r.elapsed_ms)line+=' '+clock(r.elapsed_ms);
     if(live&&r.bitrate_kbps)line+=' \u00b7 '+r.bitrate_kbps+' kbit/s';
-    if(r.dropped||r.repeated)line+=' \u00b7 '+t('Lost or repeated pictures','Im\u00e1genes perdidas o repetidas')+': '+((r.dropped||0)+(r.repeated||0));
+    if(o.kind==='record'){
+      const count=(name,n,why)=>{if(n)line+=' \u00b7 '+name+': '+n+(why?' ('+why+')':'');},cut=r.cut_by?([...document.querySelectorAll('#cuts li')].find(x=>x.dataset.code===r.cut_by)||{}).textContent||r.cut_by:'';
+      count(t('Skipped ticks','Ciclos omitidos'),r.dropped,r.unconfirmed?'':cut);
+      count(t('Unconfirmed frames','Fotogramas sin confirmar'),r.unconfirmed,cut);
+      count(t('Frames lost to the slow disk','Fotogramas perdidos por el disco lento'),r.disk_lost,'');
+      count(t('Repeated pictures','Im\u00e1genes repetidas'),r.repeated,'');
+    }else if(r.dropped||r.repeated)line+=' \u00b7 '+t('Lost or repeated pictures','Im\u00e1genes perdidas o repetidas')+': '+((r.dropped||0)+(r.repeated||0));
     if(r.over)line+=' \u00b7 '+t('Peaks after the codec go over the ceiling','Los picos tras el c\u00f3dec superan el techo')+': '+r.over+' dBTP';
     if(bad)line+=' \u00b7 '+t('Error','Error')+(r.fault?': '+r.fault:'');
     text(n.querySelector('.now'),line);n.classList.toggle('hot',live);

@@ -1,0 +1,221 @@
+namespace freemix.live_sink
+
+// The movies of a real FFmpeg. Every test counts pictures; one without any fails.
+
+priv const MOV_FRAME: u64 = 320 * 180 * 3
+
+/// A second and a half of moving pictures with a timecode, in the bytes that the recording's writer gets.
+priv fn raw_mov(encoder: SinkEncoder) -> Vec<u8> needs { freemix.process.Processes } fails { freemix.process.ProcError, SinkError } {
+    let spec = edit_mov(encoder)
+    let args: Vec<str> = [
+        "-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=1.5",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.5", "-pix_fmt", coded_format(spec),
+    ]
+    add_encoder(mut args, spec)
+    add(mut args, ["-g", "1", "-c:a", "pcm_s24le", "-ac", "2", "-timecode", "01:00:00:00"])
+    add_target(mut args, spec)?
+    tool("ffmpeg", args)?
+}
+
+priv struct Framed { pictures: u64 = 0, fragments: u64 = 0, bytes: u64 = 0, whole: bool = false }
+
+/// What the writer of a recording takes from a pipe that ends with `data`.
+priv fn framed(data: [u8]) -> Framed fails { freemix.record.RecError } {
+    let framer = freemix.record.Fmp4Framer {}
+    let out = Framed {}
+    let at = 0u64
+    while at < data.len() {
+        let end = std.num.min<u64>(data.len(), at + 65_536)
+        framer.append(data[at..end])?
+        at = end
+        while framer.next()? is .Some(unit) {
+            if unit.fragment.is_some() { out.fragments += 1 }
+            out.pictures += unit.video_frames
+            out.bytes += unit.bytes.len()
+        }
+    }
+    out.whole = framer.complete()
+    out
+}
+
+test "editing movie: the recorder's parser reads a real MOV whole, and cut at every box and inside every one" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let caps = Sinks.probe()?
+        for encoder in MOV_ENCODERS {
+            if !caps.has_encoder(encoder) || !caps.mov {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                continue
+            }
+            let data = raw_mov(encoder)?
+            let scan = freemix.record.scan_fmp4(data)
+            assert scan.error is .None && scan.valid_bytes == data.len()
+            assert scan.tracks.len() == 3 && scan.tracks[0].handler == "vide" && scan.tracks[1].handler == "soun" && scan.tracks[2].handler == "tmcd"
+            assert scan.tracks[0].width == 320 && scan.tracks[0].height == 180
+            // Several pictures to a fragment: a write and a sync for each would be too many.
+            assert scan.fragments.len() >= 5 && scan.fragments.len() <= 8
+            assert freemix.record.movie_timecode(data) == .Some(108_000)
+            let sound = 0u64
+            for f in scan.fragments {
+                assert freemix.record.starts_with_key(f, scan.tracks)
+                for run in f.tracks { if run.track_id == scan.tracks[1].track_id { for d in run.sample_durations { sound += d.to_u64() } } }
+            }
+            assert sound == 72_000
+            let all = framed(data)?
+            assert all.pictures == 45 && all.fragments == scan.fragments.len() && all.bytes == data.len() && all.whole
+            let cuts = 0u64
+            for box in scan.boxes {
+                for end in [box.offset, box.offset + box.size / 2, box.offset + box.size - 1] {
+                    let want = Framed {}
+                    let head = scan.boxes[1].offset + scan.boxes[1].size
+                    if end >= head { want.bytes = head }
+                    for f in scan.fragments {
+                        if f.offset + f.length > end { break }
+                        want.fragments += 1
+                        want.bytes += f.length
+                        for run in f.tracks { if run.track_id == scan.tracks[0].track_id { want.pictures += run.sample_count.to_u64() } }
+                    }
+                    let got = framed(data[0..end])?
+                    assert got.pictures == want.pictures && got.fragments == want.fragments && got.bytes == want.bytes
+                    assert got.whole == (want.fragments > 0 && want.bytes == end)
+                    let torn = freemix.record.scan_fmp4(data[0..end])
+                    assert torn.fragments.len() == want.fragments
+                    cuts += 1
+                }
+            }
+            assert cuts == 3 * scan.boxes.len() && cuts > 30
+        }
+    } } }
+}
+
+/// `write_edit_clip` made it: grey pictures of two levels in turn, and a tone in every one that leaves 3 after 30.
+priv fn check_mov(path: str, spec: SinkSpec, count: u64) needs { freemix.process.Processes, std.sys.Fs, std.test.Asserts }
+    fails { freemix.process.ProcError, std.sys.IoError } {
+    let encoder = spec.encoder
+    let info = text_of(tool("ffprobe", ["-v", "error", "-show_entries",
+        "stream=codec_name,profile,width,height,pix_fmt,color_range,color_space,color_primaries,color_transfer,sample_rate,channels,bits_per_sample,r_frame_rate",
+        "-of", "default=nw=1", path.clone()])?)
+    for field in ["codec_name=${encoder.stream_name()}", "width=320", "height=180", "pix_fmt=${coded_format(spec)}", "color_space=bt709", "color_primaries=bt709",
+        "color_transfer=bt709", "codec_name=pcm_s24le", "sample_rate=48000", "channels=2", "bits_per_sample=24", "r_frame_rate=30/1"] { assert info.contains(field) }
+    let profile = match encoder { .ProresLt => "LT", .Prores => "Standard", .ProresHq => "HQ", .DnxhrHq => "DNXHR HQ", _ => "DNXHR HQX" }
+    assert info.contains("profile=${profile}\n")
+    // ProRes has no word for the range, and FFmpeg before 8 says so.
+    assert info.contains("color_range=tv") || encoder.stream_name() == "prores"
+    let video = decoded_video(path)?
+    assert count > 0 && video.len() == count * MOV_FRAME
+    for n in 0..count { assert close_to(video[n * MOV_FRAME + MOV_FRAME / 2].to_u64(), if n % 2 == 0 { 32 } else { 208 }, 8) }
+    let scan = freemix.record.scan_fmp4(std.sys.Fs.read(path)?)
+    assert scan.error is .None && scan.boxes[scan.boxes.len() - 1].kind == "mfra"
+}
+
+test "editing movie: every codec records pictures, colour tags, sound, timecode and a sidecar that agree" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let tmp = std.test.TempDir.with_prefix("fmmov")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        let caps = Sinks.probe()?
+        for encoder in MOV_ENCODERS {
+            if !caps.has_encoder(encoder) || !caps.mov {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                continue
+            }
+            let stem = "${root}/${encoder.codec().token()}"
+            let path = "${stem}.mov"
+            let spec = edit_mov(encoder, path)
+            spec.target = .File { path: path.clone(), container: .Mov, wav: .Some("${stem}.wav") }
+            spec.timecode = .Some(108_000)
+            write_edit_clip(spec, 45)?
+            check_mov(path, spec, 45)?
+            assert recorded_timecode(path) == .Some(108_000) && tc_labels(path, "01:00:00:00")?
+            let sound = decoded_audio(path)?
+            assert sound.len() == 45 * 1600 * 4 && onset(sound) == 4800
+            assert decoded_audio("${stem}.wav")? == sound
+            let .Some(movie) = recorded_movie(path, []) else { assert false; return }
+            assert movie.finished && movie.lost == 0 && movie.pieces.len() == 1 && movie.pieces[0].frames == 45 && movie.pieces[0].wav == .Some("${stem}.wav")
+            // Left alone by a second recorder, as every managed recording is.
+            assert (try Sinks.open(spec)) is .Err(.Exists { .. })
+        }
+        assert recorded_names(root).len() == (MOV_ENCODERS.to_vec().filter { e => caps.has_encoder(e) && caps.mov }).len()
+    } } }
+}
+
+test "editing movie: named PCM tracks with one, two and sixteen channels keep their own sound" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let caps = Sinks.probe()?
+        if !caps.prores || !caps.mov {
+            assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+            return
+        }
+        let tmp = std.test.TempDir.with_prefix("fmmovtracks")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let path = "${std.test.TempDir.path(tmp)}/a.mov"
+        let spec = edit_mov(.Prores, path)
+        spec.tracks = .Some(rt_tracks(.Pcm24, [1, 2, 16]))
+        spec.queue_frames = 12
+        let h = Sinks.open(spec)?
+        let frame: Vec<u8> = Vec.filled(spec.frame_bytes(), 90u8)
+        // Channel n has the level n / 64.
+        let block: Vec<f32> = []
+        for _ in 0..1600 { for n in 0..21 { block.push(n.to_f64().to_f32() / 64.0) } }
+        for _ in 0..12 { assert Sinks.push(h, frame, block)? == .Queued }
+        Sinks.stop(h)?
+        assert finish(h)?.status.phase == .Finished && decoded_video(path)?.len() == 12 * MOV_FRAME
+        let first = 0u64
+        for (track, width) in [(0u64, 2u64), (1, 1), (2, 2), (3, 16)] {
+            let pcm = tool("ffmpeg", ["-nostdin", "-loglevel", "error", "-i", path.clone(), "-map", "0:a:${track}", "-f", "s16le", "pipe:1"])?
+            assert pcm.len() == 12 * 1600 * width * 2
+            for c in 0..width { assert close_to(std.bytes.load_i16_le(pcm, c * 2).to_i64().to_u64(), (first + c) * 512, 1) }
+            first += width
+        }
+        let names = text_of(tool("ffprobe", ["-v", "error", "-select_streams", "a", "-show_entries", "stream_tags=handler_name", "-of", "csv=p=0", path.clone()])?)
+        for name in ["Program", "Track 1", "Track 2", "Track 3"] { assert names.contains(name) }
+    } } }
+}
+
+test "editing movie: eight neighbouring luma codes of a 10-bit mix are eight codes in the file" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let tmp = std.test.TempDir.with_prefix("fmmovten")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        let caps = Sinks.probe()?
+        for (encoder, deep) in [(SinkEncoder.ProresLt, SinkDeep.Sdr), (.Prores, .Hlg), (.ProresHq, .Pq), (.DnxhrHqx, .Sdr)] {
+            if !caps.has_encoder(encoder) || !caps.mov {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                continue
+            }
+            let path = "${root}/${encoder.codec().token()}.mov"
+            let spec = edit_mov(encoder, path)
+            spec.deep = .Some(deep)
+            spec.queue_frames = 8
+            let h = Sinks.open(spec)?
+            let sound: Vec<f32> = Vec.filled(3200, 0.0f32)
+            for n in 0..8 {
+                // P010: the code in the high ten bits, then as much chroma as half the luma.
+                let frame = std.bytes.Bytes.with_capacity(spec.frame_bytes())
+                for _ in 0..320 * 180 { frame.push_u16_le(((500 + n) * 64).to_u16()) }
+                for _ in 0..320 * 90 { frame.push_u16_le(512 * 64) }
+                assert Sinks.push(h, frame.view_of(), sound)? == .Queued
+            }
+            Sinks.stop(h)?
+            assert finish(h)?.status.phase == .Finished
+            let planes = tool("ffmpeg", ["-nostdin", "-loglevel", "error", "-i", path.clone(), "-map", "0:v", "-f", "rawvideo", "-pix_fmt", "yuv422p10le", "pipe:1"])?
+            let size: u64 = 320 * 180 * 4
+            assert planes.len() == 8 * size
+            for n in 0..8 { for at in [0u64, 57_600, 115_198] { assert std.bytes.load_u16_le(planes, n * size + at).to_u64() == 500 + n } }
+            // The file and each of its pictures say it, and a reader may go by either.
+            let (primaries, transfer, space) = deep.tags()
+            for entries in ["stream", "frame"] {
+                let info = text_of(tool("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "${entries}=pix_fmt,color_space,color_primaries,color_transfer", "-of", "default=nw=1", path.clone()])?)
+                let count = if entries == "stream" { 1u64 } else { 8 }
+                for field in ["pix_fmt=yuv422p10le", "color_space=${space}", "color_primaries=${primaries}", "color_transfer=${transfer}"] {
+                    let found = 0u64
+                    for line in std.text.split(info, "\n") { if line.trim() == field { found += 1 } }
+                    assert found == count
+                }
+            }
+        }
+    } } }
+}

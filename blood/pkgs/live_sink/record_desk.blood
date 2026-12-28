@@ -1,11 +1,12 @@
 namespace freemix.live_sink
 
-// Managed recordings away from the clock of the show. The owner of the sinks cuts FFmpeg's output into whole
+// Managed recordings away from the clock of the show. `record_reader` cuts FFmpeg's output into whole
 // fragments and leaves them here with their sound; `record_worker` does everything that touches a disk. Each
 // recording is an ordered queue that belongs to one worker at a time, and so does each disk: one that has
 // stopped answering holds up nothing but its own recordings.
 
-/// What a recording may have waiting for its disk. Past either of the two, whole fragments are left out.
+/// What a recording may have waiting for its disk. Past either of the two, whole fragments are left out. The
+/// bytes are more for a recording for editing; see `behind_bytes`.
 pub const RECORD_BEHIND_S: u64 = 10
 pub const RECORD_BEHIND_BYTES: u64 = 134_217_728
 /// Disks that are written at once.
@@ -103,6 +104,23 @@ pub shareable service RecordDesk default RecordDesk.Off {
     fn wait() -> bool
     fn next() -> Option<RecordTurn>
     fn back(move turn: RecordTurn)
+    /// The reader has this pipe from now on, and it calls `finish`.
+    fn attach(move inlet: RecordInlet)
+    /// The sound of the next picture, for the reader. False if too much is waiting for its fragment.
+    fn hold(id: u64, sound: [f32]) -> bool
+    /// More sound for the last picture.
+    fn extend(id: u64, sound: [f32])
+    /// The sound of the first `count` pictures that wait, or of fewer if there are no more.
+    fn sounds(id: u64, count: u64) -> Vec<Vec<u8>>
+    /// What the reader last said.
+    fn pipe(id: u64) -> RecordPipe
+    /// The encoder is given up: the reader takes what its pipe holds and closes it.
+    fn cut(id: u64)
+    /// For the reader. `reading` waits if it is idle, and is false once the desk is closed.
+    fn reading(idle: bool) -> bool
+    fn inlet() -> Option<RecordInlet>
+    fn wanted(id: u64) -> bool
+    fn note(id: u64, seen: RecordPipe)
     /// The process ends. Work that has not been begun stays undone; the next launch mends those files.
     fn close()
 }
@@ -118,6 +136,16 @@ pub layer RecordDesk.Off: RecordDesk {
     fn wait() -> bool { false }
     fn next() -> Option<RecordTurn> { .None }
     fn back(move turn: RecordTurn) { let _ = turn }
+    fn attach(move inlet: RecordInlet) { let _ = inlet }
+    fn hold(_id: u64, _sound: [f32]) -> bool { true }
+    fn extend(_id: u64, _sound: [f32]) {}
+    fn sounds(_id: u64, _count: u64) -> Vec<Vec<u8>> { [] }
+    fn pipe(_id: u64) -> RecordPipe { RecordPipe { over: true } }
+    fn cut(_id: u64) {}
+    fn reading(_idle: bool) -> bool { false }
+    fn inlet() -> Option<RecordInlet> { .None }
+    fn wanted(_id: u64) -> bool { false }
+    fn note(_id: u64, _seen: RecordPipe) {}
     fn close() {}
 }
 
@@ -131,6 +159,11 @@ priv struct RecordPost {
     left: bool = false
     view: RecordView = RecordView {}
     outputs: Vec<str> = []
+    pipe: RecordPipe = RecordPipe {}
+    cut: bool = false
+    /// The sound of pictures whose fragments the reader has not seen yet.
+    pcm: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    held: u64 = 0
 }
 
 priv struct RecordBoard {
@@ -141,6 +174,7 @@ priv struct RecordBoard {
     /// Where the search for work begins, so that no recording waits for all the others.
     turn: u64 = 0
     closed: bool = false
+    inlets: std.VecDeque<RecordInlet> = std.VecDeque.new()
 }
 
 priv fn record_board() -> std.sync.Mutex<RecordBoard> { std.sync.Mutex.new(RecordBoard {}) }
@@ -174,7 +208,10 @@ priv fn board_next(mut b: RecordBoard) -> Option<RecordTurn> {
     .None
 }
 
-priv fn board_back(mut b: RecordBoard, move turn: RecordTurn) {
+/// Answers the tasks that nobody will do any more. They and the turn's own hold up to hundreds of megabytes, and giving
+/// those back to the system takes milliseconds, so the caller does that without the lock: the show asks for it.
+priv fn board_back(mut b: RecordBoard, mut turn: RecordTurn) -> std.VecDeque<RecordTask> {
+    let stale: std.VecDeque<RecordTask> = std.VecDeque.new()
     let id = turn.id
     let (frames, bytes) = task_size(turn.task)
     let opened = turn.task is .Open { .. }
@@ -193,19 +230,22 @@ priv fn board_back(mut b: RecordBoard, move turn: RecordTurn) {
         }
         if turn.view.ended {
             b.posts[i].outputs = turn.outputs.clone()
-            b.posts[i].tasks.clear()
+            stale = std.mem.replace(mut b.posts[i].tasks, std.VecDeque.new())
             if b.posts[i].left { let _ = b.posts.try_remove(i) }
         } else {
             b.posts[i].writer = turn.writer.take()
         }
-        return
+        break
     }
+    stale
 }
 
 pub layer RecordDesk.Live: RecordDesk {
     let board: std.sync.Mutex<RecordBoard> = record_board()
     let bell: std.sync.Channel<u8> = record_wake()
     defer release_record_wake(move bell)
+    let reader: std.sync.Channel<u8> = record_wake()
+    defer release_record_wake(move reader)
 
     fn on() -> bool { board.with { mut b => !b.closed } }
 
@@ -242,7 +282,7 @@ pub layer RecordDesk.Live: RecordDesk {
 
     fn finish(id: u64, whole: bool, lost: u64) {
         board.with { mut b =>
-            for p in mut b.posts { if p.id == id && !p.view.ended { p.tasks.push_back(.Close { whole, lost }) } }
+            for p in mut b.posts { if p.id == id && !p.view.ended { p.tasks.push_back(.Close { whole: whole && p.held == 0, lost }) } }
         }
         let _ = bell.try_send(1)
     }
@@ -280,14 +320,68 @@ pub layer RecordDesk.Live: RecordDesk {
     }
 
     fn back(move turn: RecordTurn) {
-        board.with { mut b => board_back(mut b, move turn) }
+        let mine = move turn
+        let stale = board.with { mut b => board_back(mut b, mut mine) }
+        let _ = stale.len()
         // What waited for this disk can go on, and this worker may be busy elsewhere by then.
         let _ = bell.try_send(1)
     }
 
+    fn attach(move inlet: RecordInlet) {
+        let given: Option<RecordInlet> = .Some(move inlet)
+        board.with { mut b => { if given.take() is .Some(next) { b.inlets.push_back(move next) } } }
+        let _ = reader.try_send(1)
+    }
+
+    fn hold(id: u64, sound: [f32]) -> bool {
+        board.with { mut b =>
+            let ok = true
+            for p in mut b.posts { if p.id == id && !p.view.ended { ok = hold_sound(mut p.pcm, mut p.held, sound) } }
+            ok
+        }
+    }
+
+    fn extend(id: u64, sound: [f32]) {
+        board.with { mut b => { for p in mut b.posts { if p.id == id { extend_sound(mut p.pcm, mut p.held, sound) } } } }
+    }
+
+    fn sounds(id: u64, count: u64) -> Vec<Vec<u8>> {
+        board.with { mut b =>
+            let out: Vec<Vec<u8>> = []
+            for p in mut b.posts {
+                if p.id != id { continue }
+                for _ in 0..count {
+                    let .Some(samples) = p.pcm.pop_front() else { break }
+                    p.held -= samples.len()
+                    out.push(move samples)
+                }
+            }
+            out
+        }
+    }
+
+    fn pipe(id: u64) -> RecordPipe {
+        board.with { mut b =>
+            let out = RecordPipe { over: true }
+            for p in b.posts { if p.id == id { out = p.pipe } }
+            out
+        }
+    }
+
+    fn cut(id: u64) { board.with { mut b => { for p in mut b.posts { if p.id == id { p.cut = true } } } } }
+
+    fn reading(idle: bool) -> bool { (!idle || (try reader.recv()).is_ok()) && board.with { mut b => !b.closed } }
+
+    fn inlet() -> Option<RecordInlet> { board.with { mut b => b.inlets.pop_front() } }
+
+    fn wanted(id: u64) -> bool { board.with { mut b => b.posts.any { p => p.id == id && !p.cut } } }
+
+    fn note(id: u64, seen: RecordPipe) { board.with { mut b => { for p in mut b.posts { if p.id == id { p.pipe = seen } } } } }
+
     fn close() {
         board.with { mut b => { b.closed = true } }
         std.sync.Channel.close(bell)
+        std.sync.Channel.close(reader)
     }
 }
 
@@ -362,13 +456,14 @@ pub fn record_worker() needs { RecordDesk, std.sys.Fs, Volume } {
     }
 }
 
-/// The half that stays with the sink: the parser of the stream, the sound that waits for its fragment, and
-/// the decision to leave fragments out.
+/// The parser of the stream, the sound that waits for its fragment, and the decision to leave fragments out.
+/// `record_reader` has one for each pipe, and the sink then keeps another that only names the recording.
 priv struct RecordFeed {
     id: u64
     wav: bool
     /// Frames that make up `RECORD_BEHIND_S`.
     limit: u64
+    most_bytes: u64 = RECORD_BEHIND_BYTES
     framer: freemix.record.Fmp4Framer = freemix.record.Fmp4Framer {}
     pcm: std.VecDeque<Vec<u8>> = std.VecDeque.new()
     held: u64 = 0
@@ -379,24 +474,50 @@ priv struct RecordFeed {
     lost_total: u64 = 0
     /// The last word has been given; the writer has it all.
     closed: bool = false
+    half: FeedHalf = .Both
+    /// What the pipe holds, if the reader has it.
+    pipe: u64 = 0
 }
 
 priv fn record_feed(id: u64, spec: SinkSpec) -> RecordFeed {
-    RecordFeed { id, wav: spec.target is .File { wav: .Some(_), .. }, limit: std.num.max<u64>(1, RECORD_BEHIND_S * spec.fps_num / spec.fps_den) }
+    RecordFeed { id, most_bytes: behind_bytes(spec), wav: spec.target is .File { wav: .Some(_), .. }, limit: std.num.max<u64>(1, RECORD_BEHIND_S * spec.fps_num / spec.fps_den) }
+}
+
+/// The sound of the next picture, for whoever reads the pipe.
+priv fn keep_sound(mut f: RecordFeed, sound: [f32]) -> bool needs { RecordDesk } {
+    if f.half == .Show { RecordDesk.hold(f.id, sound) } else { hold_sound(mut f.pcm, mut f.held, sound) }
+}
+
+priv fn keep_tail_sound(mut f: RecordFeed, sound: [f32]) needs { RecordDesk } {
+    if f.half == .Show { RecordDesk.extend(f.id, sound) } else { extend_sound(mut f.pcm, mut f.held, sound) }
 }
 
 /// Whether a fragment goes to the writer, from what is waiting there.
 priv fn feed_takes(mut f: RecordFeed, view: RecordView, frames: u64, bytes: u64, key: bool) -> bool {
     if f.skipping {
         // Half of it has to be free again, or a slow disk would make a gap of every other fragment.
-        if !key || view.waiting_frames * 2 > f.limit || view.waiting_bytes * 2 > RECORD_BEHIND_BYTES { return false }
+        if !key || view.waiting_frames * 2 > f.limit || view.waiting_bytes * 2 > f.most_bytes { return false }
         f.skipping = false
     }
     // One fragment is always taken, however large.
-    if view.waiting_frames > 0 && (view.waiting_frames + frames > f.limit || view.waiting_bytes + bytes > RECORD_BEHIND_BYTES) {
+    if view.waiting_frames > 0 && (view.waiting_frames + frames > f.limit || view.waiting_bytes + bytes > f.most_bytes) {
         f.skipping = true
     }
     !f.skipping
+}
+
+/// The sound of the pictures of the next fragment.
+priv fn feed_sounds(mut f: RecordFeed, frames: u64) -> Vec<Vec<u8>> needs { RecordDesk } fails { freemix.record.RecError } {
+    let out: Vec<Vec<u8>> = if f.half == .Pipe { RecordDesk.sounds(f.id, frames) } else { [] }
+    if f.half != .Pipe {
+        for _ in 0..frames {
+            let .Some(samples) = f.pcm.pop_front() else { break }
+            f.held -= samples.len()
+            out.push(move samples)
+        }
+    }
+    if out.len() != frames { fail freemix.record.RecError.Corrupt { offset: 0, detail: "a picture came without its sound" } }
+    out
 }
 
 /// Fails if the stream is not one that a recording can take.
@@ -412,12 +533,8 @@ priv fn feed_record(mut f: RecordFeed, data: [u8]) needs { RecordDesk } fails { 
         let size = unit.bytes.len()
         let quiet = 0u64
         if f.wav {
-            for _ in 0..unit.video_frames {
-                let .Some(samples) = f.pcm.pop_front() else { fail freemix.record.RecError.Corrupt { offset: 0, detail: "a picture came without its sound" } }
-                f.held -= samples.len()
-                quiet += samples.len()
-                sound.push(move samples)
-            }
+            sound = feed_sounds(mut f, unit.video_frames)?
+            for samples in sound { quiet += samples.len() }
         }
         let key = freemix.record.starts_with_key(fragment, f.framer.tracks)
         if !feed_takes(mut f, RecordDesk.look(f.id), unit.video_frames, size + quiet, key) {
@@ -435,5 +552,9 @@ priv fn feed_record(mut f: RecordFeed, data: [u8]) needs { RecordDesk } fails { 
 priv fn close_feed(mut f: RecordFeed) needs { RecordDesk } {
     if f.closed { return }
     f.closed = true
+    if f.half == .Show {
+        RecordDesk.cut(f.id)
+        return
+    }
     RecordDesk.finish(f.id, f.framer.complete() && f.held == 0, f.lost)
 }

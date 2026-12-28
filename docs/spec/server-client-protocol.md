@@ -5532,9 +5532,21 @@ implementation). Each part adds its sentence here when it lands.
   the encoder was behind. `missing` counts omitted or unconfirmed frames
   and optional `cut_by` identifies the latest file failure. A repeated
   frame can also belong to an interrupted file. Disk writer losses stay
-  in `take.lost_frames`. Program format tokens `ffv1-422`, `dnxhr-hq` and
+  in `take.lost_frames`. `dropped_frames` less `repeated` is what no file
+  was given; the rest of `missing` was given to a file that failed. A take
+  that ends while it waits for its next file (a stop, a new start, a retry,
+  a failure for good or the end of the daemon) counts the ticks of that
+  wait. What follows a failure for good is not counted. Ticks that the
+  show skipped just before a stop are missing from no file. The media
+  status of a recorder adds `earlier_takes` with `dropped`, `repeated`,
+  `silent` and `disk_lost` of the takes before this one.
+  Program format tokens `ffv1-422`, `dnxhr-hq` and
   `mpeg2-422` request 8-bit 4:2:2 video and 24-bit PCM in Matroska. The
-  MPEG-2 profile uses independent progressive pictures.
+  MPEG-2 profile uses independent progressive pictures. `prores-lt`,
+  `prores`, `prores-hq` and `dnxhr-hqx` request 10-bit 4:2:2 and 24-bit PCM
+  in QuickTime MOV (`container` is `mov`), which `dnxhr-hq` also accepts.
+  Optional `mix_depth` is the depth of the mix when it is below the `depth`
+  of the file.
 - A `graphics` MIDI surface button uses the fixed target
   `visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS`. Only a native Admin session
   may assign that device role or bind such a target through SurfaceDesk.

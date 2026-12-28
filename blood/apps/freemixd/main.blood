@@ -826,7 +826,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
 /// The writers of the replay store, the recordings and their manifests, in one task
 /// of `serve_approved`: the compiler has little room for more there.
 priv fn disk_writers(replaying: bool) -> bool needs { freemix.persistence.JournalLane, SessionFiles, WorkerWatch, freemix.live_replay.ReplayFeed,
-    freemix.live_sink.RecordDesk, freemix.live_sink.VolumeSys, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    freemix.live_sink.RecordDesk, freemix.live_sink.VolumeSys, std.tasks.Tasks, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     scope {
         let replay = fork {
             if replaying {
@@ -847,17 +847,22 @@ priv fn disk_writers(replaying: bool) -> bool needs { freemix.persistence.Journa
     }
 }
 
-/// The four of them, in a scope of their own.
+/// The four of them and the reader of the encoders' pipes, in a scope of their own.
 /// False if one of them failed.
 @inline(never)
-priv fn record_disks() -> bool needs { std.tasks.Tasks, WorkerWatch, freemix.live_sink.RecordDesk, std.sys.Fs, freemix.live_sink.VolumeSys } {
+priv fn record_disks() -> bool needs { std.tasks.Tasks, WorkerWatch, freemix.live_sink.RecordDesk, std.os.Libc, std.sys.Fs, std.sys.Clock, freemix.live_sink.VolumeSys } {
     scope {
         let first = fork { record_disk_worker() }
         let second = fork { record_disk_worker() }
         let third = fork { record_disk_worker() }
         let fourth = fork { record_disk_worker() }
+        let pipes = fork {
+            defer WorkerWatch.left(.Recording)
+            freemix.live_sink.record_reader()
+        }
         let ends = [std.tasks.Task.join(move first).is_ok(), std.tasks.Task.join(move second).is_ok(),
-            std.tasks.Task.join(move third).is_ok(), std.tasks.Task.join(move fourth).is_ok()]
+            std.tasks.Task.join(move third).is_ok(), std.tasks.Task.join(move fourth).is_ok(),
+            std.tasks.Task.join(move pipes).is_ok()]
         ends.all { ok => ok }
     }
 }
@@ -1089,17 +1094,7 @@ priv fn finish_project(options: DaemonRuntimeOptions, served: Result<(), str>) -
         let status = DaemonMaintenance.media_status()
         report_disk(status)
         for d in status.destinations {
-            if d.fault is .Some(why) { std.sys.Stdio.eprintln("freemixd: ${d.kind} ${d.id}: ${why}") }
-            if d.kind == "recorder" && d.accepted > 0 { std.sys.Stdio.eprintln("freemixd: recorder ${d.id}: ${d.accepted - d.cut} frames recorded") }
-            if d.recording is .Some(take) && take.lost_frames > 0 {
-                std.sys.Stdio.eprintln("freemixd: recorder ${d.id}: the disk was too slow for ${take.lost_frames} frames; the files lack them and keep their time")
-            }
-            if d.recording is .Some(take) && take.unsynced_ms > 0 {
-                std.sys.Stdio.eprintln("freemixd: recorder ${d.id}: ${take.synced_ms} ms are on the disk, ${take.unsynced_ms} ms are not; the next launch mends the files")
-            }
-            if d.repeated + d.dropped + d.cut > 0 {
-                std.sys.Stdio.eprintln("freemixd: ${d.kind} ${d.id}: could not keep up: ${d.repeated} pictures repeated, ${d.silent} of them silent, ${d.dropped + d.cut} ticks lost")
-            }
+            for line in closing_lines(d) { std.sys.Stdio.eprintln(line) }
         }
     }
     if served is .Err(message) { std.sys.Stdio.eprintln("freemixd: server error: ${message}") }

@@ -1,0 +1,153 @@
+namespace freemix.live_sink
+
+// The encoder's pipe of a managed recording, away from the clock of the show. One thread, `record_reader`, reads the
+// movies of all of them, finds the fragments and hands these to the workers of `RecordDesk`. A picture for editing is a
+// megabyte and its fragments are many, so neither the copy nor the search may cost the show time. FFmpeg writes on as
+// soon as there is room, and never waits for a tick.
+
+/// The most that one pipe is read for before the next has its turn: milliseconds of copying.
+priv const PIPE_TURN_BYTES: u64 = 4_194_304
+/// A pipe that is given up is still read once for what it holds, which is never more than this.
+priv const PIPE_LAST_BYTES: u64 = 33_554_432
+/// How long a new pipe, or one that is given up, may wait for a reader that waits for the others.
+priv const PIPE_WAIT_MS: i32 = 10
+/// What one `poll` can wait for.
+priv const PIPES_AT_ONCE: u64 = 16
+
+/// The least that is asked for a recording for editing, and the usual limit of a system.
+priv const MOVIE_PIPE_LEAST: u64 = 1_048_576
+priv const MOVIE_PIPE_MOST: u64 = 16_777_216
+/// The reader may be this late for a processor before FFmpeg has to wait.
+priv const MOVIE_PIPE_MS: u64 = 50
+
+/// Which half of a feed this is. The two share the sound, which stays at the desk.
+@derive(Copy, Eq, Show)
+priv enum FeedHalf {
+    /// Both: the owner of the sinks reads the pipe, as it must where the process table has no descriptors to give.
+    Both
+    /// The sink's, while `record_reader` has the pipe.
+    Show
+    /// The reader's.
+    Pipe
+}
+
+/// What the reader has found, for the owner of the sinks.
+@derive(Copy, Eq, Show)
+pub struct RecordPipe {
+    /// It was read to its end, or given up, and is closed. The writer has been told.
+    pub over: bool = false
+    /// It carries something that a recording cannot take. It is still read, so that FFmpeg can end.
+    pub bad: bool = false
+    /// Frames left out because the disk was behind.
+    pub lost: u64 = 0
+    /// When something came last, by the monotonic clock.
+    pub moved_ns: u64 = 0
+}
+
+/// A pipe on its way to the reader, which closes it.
+pub struct RecordInlet {
+    pub id: u64
+    priv fd: i32
+    priv feed: RecordFeed
+    priv seen: RecordPipe = RecordPipe {}
+}
+
+/// What to ask for the pipe of a recording, by the rate of its codec. Zero leaves the usual size. A process without
+/// privileges gets no more than `/proc/sys/fs/pipe-max-size`, and all of a user's pipes count against another limit.
+priv fn movie_pipe_bytes(spec: SinkSpec) -> u64 needs { std.sys.Fs } {
+    if spec.recording is .None { return 0 }
+    let .Some(kbps) = spec.edit_kbps() else { return 0 }
+    let want = std.num.clamp<u64>(kbps * MOVIE_PIPE_MS / 8, MOVIE_PIPE_LEAST, MOVIE_PIPE_MOST)
+    let text = try { std.sys.Fs.read_text("/proc/sys/fs/pipe-max-size")? } catch { _ => "" }
+    std.num.min<u64>(want, std.num.parse_u64(text.trim()) ?? MOVIE_PIPE_LEAST)
+}
+
+/// Less than this is worth a word in the log.
+priv fn movie_pipe_least(spec: SinkSpec) -> u64 {
+    if spec.recording.is_some() && spec.edit_kbps().is_some() { MOVIE_PIPE_LEAST } else { 0 }
+}
+
+/// Gives the pipe of a new child to the reader. False if it stays with the owner of the sinks.
+priv fn hand_over(mut f: RecordFeed, spec: SinkSpec, proc: u64) -> bool needs { freemix.process.Processes, RecordDesk } {
+    let .Ok(.Some(pipe)) = (try freemix.process.Processes.take(proc, .Stdout)) else { return false }
+    let theirs = record_feed(f.id, spec)
+    theirs.half = .Pipe
+    f.half = .Show
+    f.pipe = pipe.bytes
+    RecordDesk.attach(RecordInlet { id: f.id, fd: pipe.fd, feed: move theirs })
+    true
+}
+
+/// Sleeps until one of the pipes has something or has ended, but not for long.
+priv fn wait_for_pipes(open: Vec<RecordInlet>) needs { std.os.Libc, std.sys.Clock } {
+    let few = open.len() <= PIPES_AT_ONCE
+    let at = 0u64
+    while at < open.len() {
+        let n = std.num.min<u64>(PIPES_AT_ONCE, open.len() - at)
+        let set = std.os.poll_batch(open[at].fd, std.os.POLLIN)
+        for k in 1..n { set.items[k] = std.os.PollFd { fd: open[at + k].fd, events: std.os.POLLIN, revents: 0 } }
+        match (try std.os.Libc.poll(mut set, std.ffi.CNfds.from_u64(n), if few { PIPE_WAIT_MS } else { 0 })) {
+            .Ok(ready) => if ready > 0 { return }
+            // A signal. Any other fault shows when the pipe is read, and must not become a loop without a pause.
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(1))
+        }
+        at += n
+    }
+    if !few { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+/// One turn of one pipe. False once it is closed.
+priv fn read_inlet(mut p: RecordInlet, mut into: [u8]) -> bool needs { RecordDesk, std.os.Libc, std.sys.Clock } {
+    // Asked first, so that what FFmpeg wrote before it was given up is still read.
+    let wanted = RecordDesk.wanted(p.id)
+    let most = if wanted { PIPE_TURN_BYTES } else { PIPE_LAST_BYTES }
+    let ended = false
+    let taken = 0u64
+    while taken < most {
+        match (try std.os.Libc.read(p.fd, mut into)) {
+            .Ok(n) => {
+                if n <= 0 {
+                    ended = true
+                    break
+                }
+                taken += n.to_u64()
+                if !p.seen.bad && (try feed_record(mut p.feed, into[0..n.to_u64()])).is_err() { p.seen.bad = true }
+            }
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EINTR { continue }
+                ended = code != std.os.EAGAIN
+                break
+            }
+        }
+    }
+    if taken > 0 {
+        p.seen.moved_ns = std.sys.Clock.now()
+        p.seen.lost = p.feed.lost_total
+        RecordDesk.note(p.id, p.seen)
+    }
+    if wanted && !ended { return true }
+    std.sys.close_raw(p.fd)
+    p.fd = -1
+    close_feed(mut p.feed)
+    p.seen.over = true
+    RecordDesk.note(p.id, p.seen)
+    false
+}
+
+/// The reader of all pipes. It ends when the desk is closed.
+pub fn record_reader() needs { RecordDesk, std.os.Libc, std.sys.Clock } {
+    let open: Vec<RecordInlet> = []
+    let block: [u8; 65536] = [0u8; 65536]
+    while RecordDesk.reading(open.is_empty()) {
+        while RecordDesk.inlet() is .Some(next) { open.push(move next) }
+        if open.is_empty() { continue }
+        wait_for_pipes(open)
+        let i = open.len()
+        while i > 0 {
+            i -= 1
+            if !read_inlet(mut open[i], mut block) { let _ = open.try_remove(i) }
+        }
+    }
+    for p in open { std.sys.close_raw(p.fd) }
+    while RecordDesk.inlet() is .Some(p) { std.sys.close_raw(p.fd) }
+}
