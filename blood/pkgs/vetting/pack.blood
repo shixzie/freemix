@@ -17,7 +17,9 @@ pub struct VetPack {
     pub bytes: std.bytes.Bytes
     /// The modules in it, by digest. Whoever opens the project may load these and no others.
     pub modules: Vec<str> = []
-    /// Modules that could not be read, or for which there was no room. They are not in `modules`.
+    /// Modules whose file is there with other bytes than its name says. No reader takes them, so no child had them.
+    pub damaged: Vec<str> = []
+    /// Modules that could not be read, or for which there was no room. They are in neither list.
     pub left: u64 = 0
     /// One for each name of `vet_named`, as `vet_look` would write it, but from the file that was open.
     lines: Vec<str> = []
@@ -87,7 +89,18 @@ priv fn vet_unopened(path: str, e: std.sys.IoError) -> VetRead needs { std.sys.F
     fail VetFault.Unreadable
 }
 
-/// The named files of a project. None without a manifest: its reader then stops before it reads anything else.
+/// The first of the named files that stands in a folder without a manifest, or that cannot be told. A daemon makes a new
+/// project in such a folder and would then read these files itself, though no child had them. A first start of our own
+/// writes the manifest before any of them, so one that was killed leaves none behind.
+pub fn vet_left_behind(root: str) -> Option<str> needs { std.sys.Fs } {
+    for row in vet_named(root) {
+        if row.name != freemix.persistence.MANIFEST_FILE_NAME && (try std.sys.Fs.exists(row.path)) != .Ok(false) { return .Some(row.name.clone()) }
+    }
+    .None
+}
+
+/// The named files of a project. None without a manifest: its reader then stops before it reads anything else, and the
+/// daemon makes a new project only where `vet_left_behind` finds nothing.
 ///
 /// A file that its own reader refuses is left out alone and the rest is tried, for others are read before it.
 /// It fails if it cannot tell what the program would find. The caller must then not open the project.
@@ -164,9 +177,12 @@ priv fn vet_put_modules(mut pack: VetPack, root: str, most: u64) needs { std.sys
                 continue
             },
         }
-        let .Ok(bytes) = (try freemix.persistence.load_asset(root, hash)) else {
-            pack.left += 1
-            continue
+        let bytes = match (try freemix.persistence.load_asset(root, hash)) {
+            .Ok(value) => move value,
+            .Err(why) => {
+                if (why is .AssetCorrupt { .. }) { pack.damaged.push(hash.clone()) } else { pack.left += 1 }
+                continue
+            },
         }
         if pack.bytes.len() + VET_ROW_BYTES + bytes.len() > most {
             pack.left += 1

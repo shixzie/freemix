@@ -29,6 +29,8 @@ pub struct ScriptFiles {
     priv stored: Option<str> = .None
     /// See [[ControlConfig.checked_modules]].
     priv checked: Option<Vec<str>> = .None
+    /// See [[ControlConfig.damaged_modules]].
+    priv damaged: Vec<str> = []
 }
 
 fn ScriptFiles.may_read(files: ScriptFiles, sha256: str) -> bool {
@@ -102,7 +104,8 @@ priv fn fetch_script_module(mut core: ControlCore, sha256: str) -> bool needs { 
         failures = before.failures
     }
     let found: Option<freemix.script.WasmScript> = .None
-    // The first read and each later one. A module that was not checked counts as missing, so it is never tried again.
+    // The first read and each later one. A module that was not checked is not read. It counts as missing, or as
+    // damaged if the host saw that, and is never tried again.
     if core.bundle_root is .Some(root) && core.script_files.may_read(sha256) {
         // The store checks the digest of what it reads.
         match (try freemix.persistence.ProjectPersistence.load_asset(root, sha256)) {
@@ -116,7 +119,7 @@ priv fn fetch_script_module(mut core: ControlCore, sha256: str) -> bool needs { 
             },
             .Err(_) => lost.issue = "script_module_damaged",
         }
-    }
+    } else if core.script_files.damaged.contains(sha256) { lost.issue = "script_module_damaged" }
     let .Some(script) = found else {
         core.script_files.lose(move lost)
         return false

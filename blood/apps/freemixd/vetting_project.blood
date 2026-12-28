@@ -7,13 +7,14 @@ namespace freemixd_main
 priv const VET_STAND_INS: u64 = 3
 
 /// `fault`: why this project must not be opened. If there is none, only `modules` of its script modules may be loaded.
-priv struct VetBundle { fault: Option<freemix.vetting.VetFault> = .None, modules: Vec<str> = [], left: u64 = 0 }
+priv struct VetBundle { fault: Option<freemix.vetting.VetFault> = .None, modules: Vec<str> = [], damaged: Vec<str> = [], left: u64 = 0 }
 
-/// One without a readable manifest is left to the opening itself, whose message is better.
+/// One without a readable manifest is left to the opening itself, whose message is better. It makes a new project only in
+/// a folder that has none of the named files: see `vet_left_behind`.
 priv fn vet_bundle(root: str, kind: VetKind = .Project) -> VetBundle needs { Vetting, std.sys.Fs } {
     let .Some(pack) = freemix.vetting.vet_pack_modules(root) catch { fault => return VetBundle { fault: .Some(fault) } } else { return VetBundle {} }
     if Vetting.check(kind, pack.bytes.view_of()) is .Some(fault) { return VetBundle { fault: .Some(fault) } }
-    VetBundle { modules: pack.modules.clone(), left: pack.left }
+    VetBundle { modules: pack.modules.clone(), damaged: pack.damaged.clone(), left: pack.left }
 }
 
 /// `show.freemix` stands in as `show.standby.freemix`, then `show.standby-2.freemix`.
@@ -131,6 +132,7 @@ priv fn checked_options(options: DaemonRuntimeOptions, found: VetBundle) -> Daem
     }
     let out = options.clone()
     out.checked_modules = found.modules.clone()
+    out.damaged_modules = found.damaged.clone()
     out
 }
 

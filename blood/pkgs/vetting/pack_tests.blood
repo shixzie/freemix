@@ -110,12 +110,12 @@ test "vetting modules: every one goes in, a file with another digest and one tha
         all.sort()
         let _ = freemix.persistence.store_asset(PT_ROOT, b"a picture")?
         let .Some(pack) = vet_pack_modules(PT_ROOT)? else { assert false; return }
-        assert pack.modules == all && pack.left == 0 && !pt_has(pack, "a picture")
+        assert pack.modules == all && pack.left == 0 && pack.damaged.is_empty() && !pt_has(pack, "a picture")
         for i in 0..300u64 { assert pt_has(pack, "number ${i}.") }
         let wrong = all[7].clone()
         std.sys.Fs.write_atomic("/s/a.freemix/assets/${wrong[0..2]}/${wrong}", "\u{0}asm forged")?
         let .Some(less) = vet_pack_modules(PT_ROOT)? else { assert false; return }
-        assert less.modules.len() == 299 && !less.modules.contains(wrong) && less.left == 1 && !pt_has(less, "forged")
+        assert less.modules.len() == 299 && !less.modules.contains(wrong) && less.left == 0 && less.damaged == [wrong.clone()] && !pt_has(less, "forged")
     }
 }
 
@@ -213,6 +213,24 @@ test "vetting pack: a link where a file is expected is not followed, and nothing
             assert vet_look(PT_ROOT, 0).is_none()
             std.sys.Fs.remove(row.path)?
         }
+    }
+}
+
+test "vetting pack: without a manifest each named file is found, and what a killed first start leaves is not" {
+    provide { std.sys.MemFs } {
+        assert vet_left_behind(PT_ROOT) == .None
+        std.sys.Fs.make_dir_all("/s/a.freemix/journal")?
+        for name in [".writer.lock", ".project.json.stage", "journal/.stage"] { std.sys.Fs.write_atomic("/s/a.freemix/${name}", "")? }
+        assert vet_left_behind(PT_ROOT) == .None
+        for row in vet_named(PT_ROOT) {
+            std.sys.Fs.write_atomic(row.path, "x")?
+            let found = vet_left_behind(PT_ROOT)
+            if row.name == "project.json" { assert found == .None } else { assert found == .Some(row.name.clone()) }
+            std.sys.Fs.remove(row.path)?
+        }
+        // A link that leads nowhere has the name too.
+        std.sys.Fs.symlink("/nowhere", "/s/a.freemix/journal/script_runs")?
+        assert vet_left_behind(PT_ROOT) == .Some("journal/script_runs")
     }
 }
 

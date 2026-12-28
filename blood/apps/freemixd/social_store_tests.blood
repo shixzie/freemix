@@ -36,7 +36,7 @@ test "social pictures: the queue, the message on air and its picture survive a r
         let stored: Vec<str> = []
         let asked: u64 = 0
         provide { SocialDesk.Live(launch) } {
-            assert resume_social(SST_ROOT, launch).is_empty()
+            assert resume_social(SST_ROOT, launch).get()?.is_empty()
             SocialDesk.open(1_900_000_000_000, 0)
             SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("m1", "one", "photo"), pic_message("m2", "two", ""), pic_message("m3", "never", "")] }, 0)
             for id in ["m1", "m2"] { SocialDesk.act(social_caller(.Operator), pic_do("approve", id), 10)? }
@@ -59,7 +59,7 @@ test "social pictures: the queue, the message on air and its picture survive a r
         let field = pic_field(core, 2)
         provide { SocialDesk.Live(launch) } {
             let live = new_media()
-            let had = resume_social(SST_ROOT, launch)
+            let had = resume_social(SST_ROOT, launch).get()?
             assert had.len() == 3
             SocialDesk.open(1_900_000_060_000, 0)
             assert tick_social(mut core, mut held, 100) == 0 && core.revision() == 1 && pic_field(core, 2) == field
@@ -98,7 +98,7 @@ test "social pictures: a crash before the title was written finishes that write,
             assert social_store_once(SST_ROOT, mut stored) && core.revision() == 0
         }
         provide { SocialDesk.Live(launch) } {
-            stored = resume_social(SST_ROOT, launch)
+            stored = resume_social(SST_ROOT, launch).get()?
             SocialDesk.open(1_900_000_000_500, 0)
             assert tick_social(mut core, mut held, 100) == 0 && core.revision() == 1 && pic_field(core, 2) == social_picture_uri(stored[0])
             // Somebody else writes to the title, and the desk lets go.
@@ -174,11 +174,55 @@ test "social pictures: damaged files are refused, and a desk that cannot be read
         // A project from elsewhere: a file others can read, then one cut short.
         let desk = freemix.persistence.join_path(folder, SOCIAL_STORE_DESK)
         let text = freemix.persistence.read_private(desk, SOCIAL_STORE_DESK_BYTES)?.get()?
-        for bad in [text[0..text.len() - 9].to_vec(), std.bytes.of_str("freemix-social 9\n"), []] {
+        let cut = text[0..text.len() - 9].to_vec()
+        let none: Vec<u8> = []
+        let rows: Vec<(Vec<u8>, str)> = [(cut.clone(), "desk.damaged"), (std.bytes.of_str("freemix-social 9\n").view_of().to_vec(), "desk.damaged-2"), (none, "desk.damaged-3")]
+        for (bad, aside) in rows {
             freemix.persistence.replace_private(desk, bad.view_of())?
-            assert (try load_social_store(SST_ROOT, launch.desk)) is .Err(.SetAside) && !std.sys.Fs.exists(desk)?
-            assert std.sys.Fs.exists(freemix.persistence.join_path(folder, SOCIAL_STORE_BAD_DESK))?
+            assert (try load_social_store(SST_ROOT, launch.desk)) is .Err(.SetAside { name }) && name == aside && !std.sys.Fs.exists(desk)?
+            assert std.sys.Fs.read(freemix.persistence.join_path(folder, aside))? == bad
             assert load_social_store(SST_ROOT, launch.desk)? is .None
         }
+        // None was written over by a later one.
+        assert std.sys.Fs.read(freemix.persistence.join_path(folder, "desk.damaged"))? == cut
     }
+}
+
+test "social pictures: without a verdict the saved desk stays where it is, start after start, and a good one loads it" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, DataFeeds.Off, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let folder = social_store_folder(SST_ROOT)
+        let desk = freemix.persistence.join_path(folder, SOCIAL_STORE_DESK)
+        provide { Vetting.Off } { provide { SocialDesk.Live(launch) } {
+            assert sst_start(launch, "m1")? is .Some(_)
+        } }
+        let before = std.sys.Fs.read(desk)?
+        for fault in [freemix.vetting.VetFault.Busy, .TooSlow, .NoChecker] {
+            for _ in 0..2u64 {
+                provide { VtBad(.Social, fault) } { provide { SocialDesk.Live(launch) } {
+                    assert sst_start(launch, "m2")? is .None
+                } }
+                assert std.sys.Fs.read(desk)? == before && std.sys.Fs.list(folder)?.len() == 1
+            }
+            assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("were not loaded: ${fault.message()}. assets/social/desk.private is unchanged.")
+        }
+        provide { Vetting.Off } { provide { SocialDesk.Live(launch) } {
+            assert resume_social(SST_ROOT, launch).is_some()
+            SocialDesk.open(1_900_000_060_000, 0)
+            let seen = SocialDesk.view(social_caller(.Graphics), 0, 200)?
+            assert seen.approved.len() == 1 && seen.approved[0].message == "m1"
+        } }
+    }
+}
+
+/// One whole run of the desk, in which `id` is approved. What `resume_social` said.
+priv fn sst_start(launch: SocialLaunch, id: str) -> Option<Vec<str>>
+    needs { Vetting, SocialDesk, DataFeeds, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { SocialRefusal } {
+    let had = resume_social(SST_ROOT, launch)
+    SocialDesk.open(1_900_000_000_000, 0)
+    SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message(id, "", "")] }, 0)
+    SocialDesk.act(social_caller(.Operator), pic_do("approve", id), 10)?
+    SocialDesk.close()
+    social_store_lane(SST_ROOT, had)
+    had
 }

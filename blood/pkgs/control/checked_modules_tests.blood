@@ -100,3 +100,39 @@ test "checked modules: a client gets no piece of one that was not checked, and t
         assert piece.sha256 == digest && piece.data == WASM_CUTTER
     }
 }
+
+test "checked modules: one that the host found damaged is named so without a read, and sending it again mends it" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let first = sw_core()?
+        let source = sw_send(mut first, WASM_CUTTER)?
+        let digest = sw_digest(sw_bytes(WASM_CUTTER))
+        assert sw_do(mut first, .Admin, "set", sw_set(1, source))? == "accepted"
+        std.sys.Fs.write_atomic(freemix.persistence.asset_blob_path(SW_ROOT, digest)?, "not a module")?
+        let none: Vec<str> = []
+        let bad: Vec<str> = [digest.clone()]
+        provide { CountedReads } { provide { CheckedReads(0) } {
+            let core = recover_control_core(sw_config().with_checked_modules(.Some(none)).with_damaged_modules(bad), SW_ROOT)?
+            assert sw_issue(mut core, 1)? == "script_module_damaged"
+            // A new authority over the same project knows it too.
+            let next = open_control_project(core, SW_ROOT)?
+            assert sw_issue(mut next, 1)? == "script_module_damaged" && CheckedReadCount.seen() == 0
+            assert sw_send(mut core, WASM_CUTTER)? == source && sw_issue(mut core, 1)? == ""
+        } }
+    }
+}
+
+test "checked modules: a script that names an unchecked one for the first time does not get it read" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let first = sw_core()?
+        // The file is there, and no script has named it yet: nothing is known to be lost.
+        let source = sw_send(mut first, WASM_CUTTER)?
+        let none: Vec<str> = []
+        provide { CountedReads } { provide { CheckedReads(0) } {
+            let core = recover_control_core(sw_config().with_checked_modules(.Some(none)), SW_ROOT)?
+            assert core.script_files.lost.is_empty()
+            assert unread_module(core, source).is_empty() && CheckedReadCount.seen() == 0
+            assert sw_do(mut core, .Admin, "set", sw_set(1, source))? == "not_found:source:script_module_missing"
+            assert CheckedReadCount.seen() == 0
+        } }
+    }
+}

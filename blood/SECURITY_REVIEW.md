@@ -171,7 +171,11 @@ from a listing hides nothing.
 - **Refused, without a child:** a project in which reading a named file fails in any other way, such as a disk error or a
   file that gets shorter meanwhile. The programs say that it could not be read. The daemon then ends; it starts no
   stand-in.
-- **Not tried:** a project without a readable `project.json`. Every reader stops there, before it has read anything.
+- **Not tried:** a project without a readable `project.json`. Every reader stops there, before it has read anything. If
+  there is no `project.json` at all, the daemon makes a new project, but not in a folder that holds one of the other
+  named files: it refuses to start there, for it would read them without a child. Until 28 December it refused only a
+  folder with `journal.log`. Our own first start writes `project.json` before any of them, so one that is killed cannot
+  leave a folder that is refused.
 - **Locked by someone else:** the daemon does not open it. Until 28 December it opened such a project unchecked if the
   lock was free again a moment later.
 
@@ -182,7 +186,11 @@ not loaded** (`ControlConfig.checked_modules`), unless the module is uploaded, w
 that cannot be listed, a name in large letters on a disk that ignores case, or an exchange after the check costs the
 script its module and opens no way round the child. Modules that do not fit into 256 MiB with the rest are not in the list
 either. A client that asks for the bytes of such a module is told that there is none. One reader does not ask the list:
-`collect_script_modules`, which deletes modules that nothing names. It compares the first eight bytes and parses nothing.
+`collect_script_modules`, which deletes modules that nothing names. It reads each such file whole, up to 256 KiB, compares the first eight bytes with those of a module and parses nothing.
+
+A module whose bytes are not those of its name is not in the list either. The checker's side saw that, and tells the
+daemon, which says so in the script's row without reading the file. Where the first four bytes are damaged, or the file is
+longer than 256 KiB, it looks like any other asset, and the row says that the module is missing.
 
 **Everything else that FreeMix parses from a project folder,** found by following each opening and reading:
 
@@ -191,7 +199,7 @@ either. A client that asks for the bytes of such a module is told that there is 
 | LUTs in `luts/` and those that are imported | daemon | yes, each |
 | Pictures, fonts and templates of titles; pictures of sequences, slideshows and stingers | daemon | yes, each |
 | Presentations | daemon | yes, each; pages that LibreOffice or poppler drew count as ours |
-| `assets/social/desk.private`, the messages the social desk kept, and their pictures | daemon | yes, the messages since 28 December |
+| `assets/social/desk.private`, the messages the social desk kept, and their pictures | daemon | yes, the messages since 28 December. If the child has no verdict (busy, too slow, not started), the file stays as it is and the desk runs without it and saves nothing |
 | Movies and sound | FFmpeg and ffprobe, in processes of their own (section 6) | no. What ffprobe says is parsed in the daemon: `hostile: 20000 damaged reports of ffprobe about a peer's stream are read` |
 | `assets/decks/.drawn-*.json`, up to 256 KiB, and the headers of the kept pages it names | **daemon, in process** | **no.** A damaged page has a test, a damaged list has none. Open, section 8 |
 | What a recording left beside its movie (manifest, session, arrival sheet, HLS list), if `--record-program` or another option names a place inside the project | **daemon, in process** | **no.** Torn files have tests, hostile ones have not. Open, section 8 |

@@ -50,6 +50,67 @@ test "vetting open: the daemon may load the modules that its child was given, an
     }
 }
 
+test "vetting open: a script's module with other bytes is told as damaged, and one that is gone as missing" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let ready = ensure_daemon_bundle(VO_ROOT)?
+        let core = freemix.control.recover_control_core(freemix.control.ControlConfig.demo().with_bundle(VO_ROOT).with_project(ready.project), VO_ROOT)?
+        let bytes = std.enc.base64_decode_vec(VO_MODULE, .Standard)?
+        let hash = freemix.persistence.store_asset(VO_ROOT, bytes.view_of())?.hash.clone()
+        let .Ok(module) = freemix.script.load_wasm_script(bytes.clone()) else { assert false; return }
+        let cmd = freemix.protocol.CommandMessage {
+            protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: "set", idempotency_key: "set", expected_revision: .None, deadline_ms: .None
+            payload: .SetScript { script: 1, spec: freemix.protocol.ScriptSpec { name: "Cutter", source: module.manifest.clone() }, position: .None }
+        }
+        assert (try freemix.control.control_submit_at(mut core, fd_caller(.Admin), cmd, 1)) is .Ok(.Accepted { .. })
+        let _ = freemix.control.save_control_project(mut core)?
+        let options = daemon_options(VO_ROOT)?
+        let path = freemix.persistence.asset_blob_path(VO_ROOT, hash)?
+        provide { VtJudge([], .Crashed) } {
+            assert vo_issue(options)? == ""
+            let bad = bytes.clone()
+            for at in 40..44u64 { bad[at] = 255 }
+            std.sys.Fs.write_atomic(path, bad.view_of())?
+            assert vo_issue(options)? == "script_module_damaged"
+            std.sys.Fs.remove(path)?
+            assert vo_issue(options)? == "script_module_missing"
+        }
+    }
+}
+
+/// What the row of script 1 says after a start.
+priv fn vo_issue(options: DaemonRuntimeOptions) -> str
+    needs { Vetting, std.sys.Fs, std.sys.Stdio, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { BootError, freemix.ingress.AuthorityError } {
+    let chosen = choose_project(options)?
+    let ready = ensure_daemon_bundle(chosen.bundle)?
+    let core = freemix.control.recover_control_core(control_config_for(chosen, ready.project), ready.root)?
+    let .Some(answer) = freemix.control.answer_script_desk(mut core, fd_caller(.Operator), freemix.protocol.ScriptDeskRequest { request_id: "rows" }) else { return "no answer" }
+    if answer.reply is .List { rows } {
+        for row in rows { if row.script == 1 { return if row.issue is .Some(word) { word.clone() } else { "" } } }
+    }
+    "no row"
+}
+
+test "vetting open: in a folder without a manifest no file that the child did not get is read, and none is made there" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("${VO_ROOT}/journal")?
+        let options = daemon_options(VO_ROOT)?
+        provide { VtJudge([], .Crashed) } {
+            for path in [freemix.persistence.journal_path(VO_ROOT), freemix.persistence.journal_progress_path(VO_ROOT), freemix.persistence.journal_timers_path(VO_ROOT),
+                freemix.persistence.script_runs_path(VO_ROOT), freemix.persistence.script_log_old_path(VO_ROOT), freemix.persistence.script_log_path(VO_ROOT)] {
+                std.sys.Fs.write_atomic(path, "from elsewhere")?
+                let chosen = choose_project(options)?
+                let told = try { let _ = ensure_daemon_bundle(chosen.bundle)?; "opened" } catch { why => boot_error_message(why) }
+                assert told.contains("exists or is inaccessible, but project.json is missing")
+                assert !std.sys.Fs.exists("${VO_ROOT}/project.json")? && std.sys.Fs.read_text(path)? == "from elsewhere"
+                std.sys.Fs.remove(path)?
+            }
+            // What a first start leaves that was killed before the manifest had its name.
+            for name in [".writer.lock", ".project.json.stage"] { std.sys.Fs.write_atomic("${VO_ROOT}/${name}", "")? }
+            assert ensure_daemon_bundle(choose_project(options)?.bundle)?.status == .CreatedDefault
+        }
+    }
+}
+
 test "vetting open: a project that someone else holds is not opened unchecked" {
     provide { std.sys.MemFs, std.sys.Stdio.Capture } {
         let _ = ensure_daemon_bundle(VO_ROOT)?
@@ -131,12 +192,9 @@ test "vetting open: the social desk reads no saved messages that its checker fai
             freemix.persistence.replace_private(desk, std.bytes.of_str(text).view_of())?
             assert load_social_store(SST_ROOT, launch.desk)? is .Some(_)
         }
-        for fault in [freemix.vetting.VetFault.Crashed, .Busy] {
-            freemix.persistence.replace_private(desk, std.bytes.of_str(text).view_of())?
-            provide { VtBad(.Social, fault) } {
-                assert (try load_social_store(SST_ROOT, launch.desk)) is .Err(.SetAside)
-                assert std.sys.Fs.read_text(freemix.persistence.join_path(folder, SOCIAL_STORE_BAD_DESK))? == text && !std.sys.Fs.exists(desk)?
-            }
+        provide { VtBad(.Social, .Crashed) } {
+            assert (try load_social_store(SST_ROOT, launch.desk)) is .Err(.SetAside { name }) && name == "desk.damaged"
+            assert std.sys.Fs.read_text(freemix.persistence.join_path(folder, "desk.damaged"))? == text && !std.sys.Fs.exists(desk)?
         }
     }
 }

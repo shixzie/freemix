@@ -89,7 +89,8 @@ def opening():
     name = d.status()["show_name"]
     d.end()
     os.makedirs(show + "/journal", exist_ok=True)
-    note = show + "/journal/note"
+    # A file that the daemon reads and that harms nothing without the switch: a bad line of the old log is skipped.
+    note = show + "/journal/script_log.1.jsonl"
     times = {}
     for word, reason, words in (("trap", "checker_failed", "it made the checker fail"), ("slow", "checker_too_slow", "it took the checker too long")):
         with open(note, "w") as f: f.write("%s-%s" % (MARK, word))
@@ -117,6 +118,23 @@ def opening():
     os.remove(note)
     print("   ready after: plain %.0f ms, stand-in after a trap %.0f ms, after the time limit %.1f s" % (
         times["plain"][0] * 1000, statistics.median(times["trap"]) * 1000, times["slow"][0]))
+
+
+def bare():
+    """Without project.json there is nothing to give to a child. The daemon must not make a project around such files and read them itself."""
+    print("== a folder without project.json")
+    for name in ("script_runs", "script_log.jsonl", "script_log.1.jsonl", "journal_progress", "journal_timers", "journal.log"):
+        folder = WORK + "/bare-%s.freemix" % name
+        os.makedirs(folder + "/journal")
+        with open(folder + "/journal/" + name, "w") as f: f.write(MARK + "-trap")
+        before = tree(folder)
+        try:
+            d = Daemon(folder)
+            opened = d.said()
+            d.end()
+            check(False, "bare/%s: it was opened: %s" % (name, opened[-300:]))
+        except RuntimeError as e: check("ended with 1" in str(e) and "project.json is missing" in str(e), "bare/%s: refused with the reason: %s" % (name, str(e)[-300:]))
+        check(tree(folder) == before, "bare/%s: the folder is as it was" % name)
 
 
 # ------------------------------------------------------------------ what a child costs
@@ -652,6 +670,7 @@ def decks():
 
 try:
     opening()
+    bare()
     starting()
     commands()
     decks()
