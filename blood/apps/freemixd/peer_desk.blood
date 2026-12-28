@@ -91,6 +91,17 @@ priv fn submit_peer(state: std.sync.Mutex<freemix.control.ControlCore>, media: s
     submit_scoped_peer(state, media, desk, caller, cmd, freemix.control.peer_command(caller, cmd), .None, false, beat_time(cmd))?
 }
 
+/// `submit_peer` for a command that comes in: a lighting desk's levels and the commands count in the order they come.
+priv fn submit_counted(state: std.sync.Mutex<freemix.control.ControlCore>, media: std.sync.Mutex<MediaState>, desk: std.sync.Mutex<PeerDesk>,
+    caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk, ZoneFiles, StatisticsDesk, LightingQueue }
+    fails { freemix.ingress.AuthorityError } {
+    note_arrival(state, caller, cmd)
+    let sent = try submit_peer(state, media, desk, caller, cmd)
+    forget_busy(caller, cmd, sent)
+    sent?
+}
+
 /// A role change on a retry is relevant even before an arm reaches
 /// the authority. Ordinary retries do not reenter the show or its disk.
 priv fn queued_peer(mut desk: PeerDesk, state: std.sync.Mutex<freemix.control.ControlCore>, caller: freemix.ingress.CallerContext, key: str)
@@ -182,6 +193,14 @@ priv fn follow_peer(state: std.sync.Mutex<freemix.control.ControlCore>, desk: st
             zones: read_clock_zones(caller, cmd), beat: state.with { core => beat_stamp(core, cmd, when) }, behind: .Some(PeerLead { key }) })
         d.taken += 1
     }
+}
+
+/// `follow_peer` for a command that comes in, counted as in `submit_counted`. Its answer is never `Busy`.
+priv fn follow_counted(state: std.sync.Mutex<freemix.control.ControlCore>, desk: std.sync.Mutex<PeerDesk>,
+    caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, after: str)
+    needs { ZoneFiles, StatisticsDesk, LightingQueue } fails { freemix.ingress.AuthorityError } {
+    note_arrival(state, caller, cmd)
+    follow_peer(state, desk, caller, cmd, after)?
 }
 
 /// `Authority.takes`. Only the steps of vMix functions come in rows.
