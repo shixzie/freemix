@@ -82,3 +82,37 @@ test "deck join: a whistle goes on through playlist entries that follow each oth
         }
     }
 }
+
+test "deck join: a deck waits for the frame behind its event where the last tick reads into it, and nowhere else" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        for (permille, waits) in [(500i64, true), (1000, false)] {
+            let c = test_config("/deck-wait-${permille}")
+            c.variable_audio = .Some(.Resample)
+            provide { ReplayDesk.Live(c.clone()) } {
+                let w = mount_worker(c)?
+                let camera = freemix.replay.recorded_camera(1) ?? cam(1)
+                w.store.capture_recorded([rx_recording(1)], freemix.replay.ReplayEvent {
+                    id: ev(1), name: "goal", timeline: freemix.replay.TimelineRange { start_ns: 1_000_000_000, end_ns: 2_000_000_000 }
+                    angles: [camera], preferred_angle: camera, tags: [], note: "", folders: []
+                })?
+                let segment = w.store.state.recordings[0].segment
+                for frame in 0..20u64 {
+                    w.store.deliver(freemix.replay_io.DecodedFrame { segment, frame, rgba: Vec.filled(256, 90u8), audio: Vec.filled(9_600, 0.25f32) }, [])
+                }
+                assert did(mut w, .CueAngle { deck: .A, event: ev(1), angle: .Some(camera) }) && did(mut w, .Play { deck: .A, permille })
+                let last = 10_000 / permille.to_u64()
+                for tick in 1..=last {
+                    let (held, _) = tick_decks(mut w, tick, true, true, false)
+                    assert held == (waits && tick == last)
+                }
+                if waits {
+                    w.store.deliver(freemix.replay_io.DecodedFrame { segment, frame: 20, rgba: Vec.filled(256, 90u8), audio: Vec.filled(9_600, 0.25f32) }, [])
+                    let (held, _) = tick_decks(mut w, last, true, true, false)
+                    assert !held
+                }
+                assert w.player_a.ended && ReplayDesk.health().faults == 0
+                stop_worker(mut w)?
+            }
+        }
+    }
+}

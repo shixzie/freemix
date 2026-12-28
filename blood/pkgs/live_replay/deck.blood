@@ -84,6 +84,26 @@ priv fn still_plays(p: Player, c: freemix.replay.ReplayChannel, camera: freemix.
     p.playing && p.camera == camera.value && p.permille == c.rate.permille && p.expect_ns == c.cursor_ns
 }
 
+/// The first and the last sample of its camera that a deck's next tick reads without a voice, as `audio_at` does. A
+/// sample between two of the recording takes both.
+priv fn tick_samples(p: Player, c: freemix.replay.ReplayChannel, camera: freemix.replay.CameraId, count: u64) -> (i64, i64) {
+    let (base_ns, skip) = deck_place(p, c, camera)
+    let rate = c.rate.permille
+    let speed = freemix.replay.abs_i64(rate).to_u64()
+    let near = (skip * speed / 1000).to_i64()
+    let far = ((skip + count - 1) * speed / 1000).to_i64()
+    if rate != 1000 { far += 1 }
+    if rate < 0 {
+        let top = freemix.replay_io.sample_at(base_ns + 1) - 1
+        return (top - far, top - near)
+    }
+    let first = freemix.replay_io.sample_at(base_ns)
+    (first + near, first + far)
+}
+
+/// The last moment at which a frame can begin and still have this sample: `sample_at` goes to the nearest.
+priv fn sample_ns(sample: i64) -> i64 { freemix.replay.floor_div_i64(sample * 62_500 + 31_249, 3) }
+
 /// Follows the deck for one tick, or stops its sound. A deck that keeps playing through a new angle, speed
 /// or playlist entry starts a new clip here, which a pitch-corrected voice blends into.
 priv fn deck_sound(

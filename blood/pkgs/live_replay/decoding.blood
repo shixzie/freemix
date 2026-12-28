@@ -302,7 +302,7 @@ priv fn stop_decoding(mut w: Worker) needs { RecordingReader } {
 }
 
 /// Asks for what a deck's next tick shows and plays. True while some of it is not decoded.
-priv fn deck_waits(mut w: Worker, c: freemix.replay.ReplayChannel, count: u64) -> bool {
+priv fn deck_waits(mut w: Worker, c: freemix.replay.ReplayChannel, p: Player, count: u64) -> bool {
     let .Some((_, clip)) = cued(c) else { return false }
     if w.store.state.recordings.is_empty() { return false }
     let rate = c.rate.permille
@@ -318,8 +318,16 @@ priv fn deck_waits(mut w: Worker, c: freemix.replay.ReplayChannel, count: u64) -
     let speed = freemix.replay.abs_i64(rate).to_u64()
     let span = (count * 1_000_000 / freemix.replay_io.REPLAY_AUDIO_RATE * speed + 3_000_000).to_i64()
     let margin = if c.audio.variable_speed == .PitchCorrect && rate != 1000 { freemix.replay_io.DECODE_VOICE_NS } else { 1_000_000 }
-    let from = std.num.max<i64>(c.cursor_ns - margin - if reverse { span } else { 0 }, clip.start_ns)
-    let to = std.num.min<i64>(c.cursor_ns + margin + if reverse { 0 } else { span }, clip.end_ns)
+    let low = clip.start_ns
+    let high = clip.end_ns
+    if c.audio.variable_speed != .PitchCorrect {
+        // The last tick may read on behind the event. Without that frame all of it would be silent.
+        let (first, last) = tick_samples(p, c, camera, count)
+        low = std.num.min<i64>(low, sample_ns(first))
+        high = std.num.max<i64>(high, sample_ns(last) + 1)
+    }
+    let from = std.num.max<i64>(c.cursor_ns - margin - if reverse { span } else { 0 }, low)
+    let to = std.num.min<i64>(c.cursor_ns + margin + if reverse { 0 } else { span }, high)
     if w.store.undecoded(camera, from, to) is .Some(at_ns) {
         w.decoding.wants.push(freemix.replay_io.DecodeWant { camera, at_ns, reverse })
         waits = true
