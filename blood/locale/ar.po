@@ -13325,6 +13325,26 @@ msgctxt "studio.77da8cd4af78"
 msgid "A page step needs a slideshow."
 msgstr "تتطلب خطوة الصفحة عرض شرائح."
 
+msgctxt "studio.d3d718a91805"
+msgid "A transition still runs. Put a wait before this step."
+msgstr "لا يزال هناك انتقال جارٍ. ضع انتظارًا قبل هذه الخطوة."
+
+msgctxt "studio.0105c25b5990"
+msgid "That input is on Program, so it cannot go on Preview."
+msgstr "هذا المدخل على البرنامج، فلا يمكن وضعه على المعاينة."
+
+msgctxt "studio.397e241422aa"
+msgid "That input is on Preview already."
+msgstr "هذا المدخل على المعاينة بالفعل."
+
+msgctxt "studio.78ce2001bc36"
+msgid "That overlay channel is off already."
+msgstr "قناة الطبقة العلوية هذه مخفية بالفعل."
+
+msgctxt "studio.8731e7a46e19"
+msgid "An input of this cue is closed. Reopen it first."
+msgstr "أحد مدخلات هذه الإشارة مغلق. أعد فتحه أولًا."
+
 msgctxt "studio.3446900593b5"
 msgid "The pause does not fit the show's frame rate."
 msgstr "لا تناسب مدة التوقف المؤقت معدل إطارات العرض."
