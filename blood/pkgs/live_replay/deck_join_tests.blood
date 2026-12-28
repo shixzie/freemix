@@ -1,0 +1,84 @@
+namespace freemix.live_replay
+
+// Playlist entries that go on where the one before them ended, in the same recording.
+
+/// Records 90 frames of camera 1 at this rate. Its sound is 3 kHz, as a whistle has it: a step of one sample is large.
+priv fn dk_feed(mut w: Worker, rate: TickRate) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
+    for n in 0..90u64 {
+        let one = picture(1, n, tick_ns(rate, n))
+        one.duration_ns = tick_ns(rate, n + 1) - tick_ns(rate, n)
+        let sound: Vec<f32> = []
+        for i in tick_sample(rate, n)..tick_sample(rate, n + 1) {
+            let x = (0.5 * std.f64.sin(std.f64.TAU * (i % 16).to_f64() / 16.0)).to_f32()
+            sound.push(x)
+            sound.push(x)
+        }
+        one.audio = move sound
+        ReplayFeed.captured(cam(1), record_frame(mut w, one))
+    }
+}
+
+/// The left channel of deck A while it plays events 1 to 4, or as much of it as `ticks` ticks hold.
+priv fn dk_play(mut w: Worker, rate: TickRate, permille: i64, ticks: u64) -> Vec<f32>
+    needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume, std.test.Asserts } {
+    let items: Vec<ReplayPlaylistItem> = []
+    for n in 1..=4 { items.push(ReplayPlaylistItem { event: ev(n), permille }) }
+    assert did(mut w, .SetPlaylist { deck: .A, items })
+    assert did(mut w, .CueAngle { deck: .A, event: ev(1), angle: .Some(cam(1)) }) && did(mut w, .Play { deck: .A, permille })
+    let left: Vec<f32> = []
+    for tick in 1..=ticks {
+        play_decks(mut w, tick_ns(rate, tick))
+        let .Some(o) = ReplayDesk.take(.A) else { assert false; return left }
+        assert o.moving
+        for i in 0..o.audio.len() / 2 { left.push(o.audio[2 * i]) }
+    }
+    left
+}
+
+/// Every 64 samples from `from` to `to` have the tone's full level.
+priv fn dk_whole(sound: Vec<f32>, from: u64, to: u64) -> bool {
+    let at = from
+    while at + 64 <= to {
+        let loudest = 0.0f32
+        for i in at..at + 64 { loudest = std.f32.max(loudest, std.f32.abs(sound[i])) }
+        if loudest < 0.4 { return false }
+        at += 64
+    }
+    true
+}
+
+test "deck join: a whistle goes on through playlist entries that follow each other, and any other cut keeps its edge" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        for (num, den, permille) in [(25u64, 1u64, 1000i64), (25, 1, 500), (30_000, 1001, 1000), (30, 1, 1000)] {
+            let c = test_config("/deck-join-${num}-${permille}")
+            c.fps_num = num
+            c.fps_den = den
+            c.variable_audio = .Some(if permille == 1000 { .Mute } else { .Resample })
+            let rate = TickRate { num, den }
+            provide { ReplayDesk.Live(c.clone()) } {
+                let w = mount_worker(c)?
+                dk_feed(mut w, rate)
+                // At 30000/1001 the second and the third begin one sample beside the sound. The fourth begins ten frames before
+                // the third ends.
+                for (from, to) in [(18u64, 36u64), (36, 46), (46, 68), (58, 73)] {
+                    let range = freemix.replay.TimelineRange { start_ns: tick_ns(rate, from).to_i64(), end_ns: tick_ns(rate, to).to_i64() }
+                    let _ = save_event(mut w, "part", range, [cam(1)])?
+                }
+                let slow = 1000 / permille.to_u64()
+                let heard = dk_play(mut w, rate, permille, 65 * slow)
+                // Not a tick more than the frames need.
+                assert w.player_a.ended
+                let cut = tick_sample(rate, 50 * slow)
+                assert heard.len() == tick_sample(rate, 65 * slow)
+                assert dk_whole(heard, freemix.replay_io.SOUND_EDGE, cut - freemix.replay_io.SOUND_EDGE)
+                assert dk_whole(heard, cut + freemix.replay_io.SOUND_EDGE, heard.len() - freemix.replay_io.SOUND_EDGE)
+                for i in cut - 32..cut + 32 { assert std.f32.abs(heard[i]) < 0.1 }
+                // The tone itself turns by 0.077 at most.
+                let sharpest = 0.0f32
+                for i in 1..heard.len() - 1 { sharpest = std.f32.max(sharpest, std.f32.abs(heard[i + 1] - 2.0 * heard[i] + heard[i - 1])) }
+                assert sharpest < 0.09
+                stop_worker(mut w)?
+            }
+        }
+    }
+}

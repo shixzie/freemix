@@ -195,11 +195,9 @@ priv fn next_entry(db: freemix.replay.EventDatabase, p: ReplayPlayer, forward: b
     .None
 }
 
-/// Cues one deck, linked or not, on a playlist entry.
-priv fn cue_entry(mut w: Worker, deck: freemix.replay.ReplayChannelId, index: u64, playing: bool) {
-    let p = deck_player(w, deck)
-    let item = p.playlist[index]
-    let .Some(event) = freemix.replay.EventDatabase.event(w.store.state.events, item.event) else { return }
+/// The deck as a playlist entry sets it. Nothing if its event is gone.
+priv fn entry_channel(w: Worker, deck: freemix.replay.ReplayChannelId, item: ReplayPlaylistItem, playing: bool) -> Option<freemix.replay.ReplayChannel> {
+    let .Some(event) = freemix.replay.EventDatabase.event(w.store.state.events, item.event) else { return .None }
     let c = freemix.replay.ReplayDecks.channel(w.decks, deck)
     freemix.replay.ReplayChannel.cue_event(mut c, event)
     if item.angle is .Some(a) { if event.has_angle(a) { c.angle = a } }
@@ -210,6 +208,14 @@ priv fn cue_entry(mut w: Worker, deck: freemix.replay.ReplayChannelId, index: u6
         }
     }
     if playing { freemix.replay.ReplayChannel.play(mut c, freemix.replay.PlaybackRate { permille: item.permille }) }
+    .Some(c)
+}
+
+/// Cues one deck, linked or not, on a playlist entry.
+priv fn cue_entry(mut w: Worker, deck: freemix.replay.ReplayChannelId, index: u64, playing: bool) {
+    let p = deck_player(w, deck)
+    let item = p.playlist[index]
+    let .Some(c) = entry_channel(w, deck, item, playing) else { return }
     set_channel(mut w, deck, c)
     note_cue(mut w, deck, item.event)
     let now = deck_player(w, deck)
@@ -257,13 +263,45 @@ priv fn next_entries(w: Worker, a: bool, b: bool) -> (Option<u64>, Option<u64>) 
     (next_a, next_b)
 }
 
+/// Samples by which an entry may begin beside the sound that a deck has played. Times of frames and lengths of
+/// ticks are rounded, so at 30000/1001 and 60000/1001 every third entry misses by one.
+priv const ENTRY_SLIP: i64 = 2
+
+/// The playlist entry that follows this tick begins where the deck's sound is then, on the same camera and at the
+/// same speed. So the sound can go on as if nothing had ended.
+priv fn sound_joins(w: Worker, deck: freemix.replay.ReplayChannelId, next: Option<u64>, count: u64) -> bool {
+    let .Some(index) = next else { return false }
+    let c = freemix.replay.ReplayDecks.channel(w.decks, deck)
+    let .Some(camera) = sound_camera(c) else { return false }
+    let rate = c.rate.permille
+    // A voice blends by itself, and what is not heard has no edge.
+    if c.audio.variable_speed == .PitchCorrect || (c.audio.variable_speed == .Mute && rate != 1000) { return false }
+    let player = deck_player(w, deck)
+    let .Some(entry) = entry_channel(w, deck, player.playlist[index], true) else { return false }
+    if sound_camera(entry) != .Some(camera) || entry.rate.permille != rate { return false }
+    let (base_ns, skip) = deck_place(if deck == .A { w.a } else { w.b }, c, camera)
+    let played = (skip + count) * freemix.replay.abs_i64(rate).to_u64() / 1000
+    let slip = freemix.replay_io.sample_at(base_ns) + played.to_i64() - freemix.replay_io.sample_at(entry.cursor_ns)
+    slip >= 0 - ENTRY_SLIP && slip <= ENTRY_SLIP
+}
+
+/// Goes on with a playlist entry. `joins`: the sound that plays goes on in it. See `sound_joins`.
+priv fn follow_entry(mut w: Worker, deck: freemix.replay.ReplayChannelId, index: u64, joins: bool) {
+    let before = if deck == .A { w.a } else { w.b }
+    cue_entry(mut w, deck, index, true)
+    if !joins { return }
+    let at = freemix.replay.ReplayDecks.channel(w.decks, deck).cursor_ns
+    let p = Player { expect_ns: at, seen: .None, ..before }
+    if deck == .A { w.a = p } else { w.b = p }
+}
+
 /// Moves decks that just reached the end of their event to the next playlist entry.
-priv fn settle_ends(mut w: Worker, a: bool, b: bool) {
+priv fn settle_ends(mut w: Worker, a: bool, b: bool, joins: (bool, bool)) {
     let (next_a, next_b) = next_entries(w, a, b)
     if a {
-        if next_a is .Some(i) { cue_entry(mut w, .A, i, true) } else { w.player_a.ended = true }
+        if next_a is .Some(i) { follow_entry(mut w, .A, i, joins.0) } else { w.player_a.ended = true }
     }
     if b {
-        if next_b is .Some(i) { cue_entry(mut w, .B, i, true) } else { w.player_b.ended = true }
+        if next_b is .Some(i) { follow_entry(mut w, .B, i, joins.1) } else { w.player_b.ended = true }
     }
 }

@@ -147,7 +147,7 @@ priv fn decode_end_mark(b: [u8]) -> Option<EndMark> {
 priv fn segment_name(camera: u64, segment: u64) -> str { "c${camera}-s${segment}.fmr" }
 
 /// Nearest 48 kHz sample to a time: 48000 / 1e9 is 3 / 62500.
-priv fn sample_at(at_ns: i64) -> i64 {
+pub fn sample_at(at_ns: i64) -> i64 {
     freemix.replay.floor_div_i64(at_ns * 3 + 31_250, 62_500)
 }
 
