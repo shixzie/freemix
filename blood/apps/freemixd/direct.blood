@@ -3,7 +3,7 @@ namespace freemixd_main
 // Direct recording of network inputs: the source's own compressed packets go
 // to a managed MP4 without decoding. Only launch options grant it.
 
-pub const DIRECT_HELP: str = "  --record-direct ID=FILE.mp4    store this network input's own H.264/H.265 and AAC packets\n                                without encoding (repeat up to 8; needs --native-media and\n                                --allow-network-input ID; opens its own connection to the source)\n  --record-direct-fallback-dir DIR\n                                existing directory on another volume\n"
+pub const DIRECT_HELP: str = "  --record-direct ID=FILE.mp4    store this network input's own H.264/H.265 and AAC packets\n                                without encoding (repeat up to 8; needs --native-media and\n                                --allow-network-input ID; opens its own connection to the source, as\n                                the input does: an rtsp or rtsps camera by TCP first and not by\n                                multicast, a redirect only to its own server, to public addresses\n                                and to --allow-stream-host)\n  --record-direct-fallback-dir DIR\n                                existing directory on another volume\n"
 
 priv const DIRECT_MAX: u64 = 8
 /// Files one input may leave behind after interruptions.
@@ -363,6 +363,10 @@ priv fn bind_direct(mut desk: DirectDesk, show: freemix.engine.ShowState, p: fre
 
 priv fn direct_start(mut row: DirectRow, ffmpeg: str)
     needs { freemix.process.Processes, std.sys.Env, std.sys.Clock } fails { freemix.live_sink.SinkError } {
+    // `gate_direct` gives the way. A plan without one never reached it, and FFmpeg would follow the camera anywhere.
+    if row.plan.from.url.starts_with("rtsp") && row.plan.from.way.is_none() {
+        fail freemix.live_sink.SinkError.InvalidSpec { detail: "a camera is recorded through the gate alone" }
+    }
     let path = row.plan.path.clone()
     if (try file_target(row.plan.path, false, row.take + 1)) is .Ok(.File { path: next, .. }) { path = next.clone() }
     let file = freemix.live_sink.DirectFile.new(path, row.plan.recording)?

@@ -324,7 +324,8 @@ def leave(d):
 
 
 moved, seen = {}, len(inside.asked)
-state, d, kept, log = copied("direct-later", 50, leave)
+# The input gives up at its first loss, so whoever asks the camera after that is the recording.
+state, d, kept, log = copied("direct-later", 50, leave, {"reconnect_attempts": 0})
 check("a camera that redirects later leads its direct recording nowhere", "since" in moved and d.get("reason") in ("source_lost", "source_ended") and len(twice.asked) > moved["asked"] and len(inside.asked) == seen and "kept from 127.0.0.2:%d" % inside.port in log,
       (state, d, inside.asked[seen:][:4], log[-500:]))
 
