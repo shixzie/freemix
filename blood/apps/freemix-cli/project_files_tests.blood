@@ -143,6 +143,7 @@ test "project command: relink takes a new file or an asset of the show, and says
         assert std.sys.Fs.read("${PF_GUEST}/assets/${row.asset[8..]}")? == b"another movie".to_vec()
         assert pf_say("project check ${PF_GUEST}").stdout.contains("revision=1 missing=0")
         let back = pf_say("project relink ${PF_GUEST} --from ${row.asset} --asset asset://clips/item.mov")
+        if back.exit_code != 0 { std.test.assert_eq("relink to an asset of the show", back.stderr, "") }
         assert back.stdout == "project=\"${PF_GUEST}\" revision=2 asset=\"asset://clips/item.mov\" replaced=2\n"
         std.sys.Fs.write_atomic("/m/empty.mov", b"")?
         std.sys.Fs.write_atomic("/m/notes.txt", b"notes")?
