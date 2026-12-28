@@ -140,9 +140,11 @@ between the fades of a transition, waits and takes over a few pictures
 after the effect is drawn again. A newer save replaces an edit that
 waits, of the same effect or of another: it is compiled within seconds
 too, and the one that waited is started again later. While an edit waits
-its slot has the `show.visual_notice` "shader edit waits for pictures".
-If two edited effects wait in turn, one that comes on the air can keep
-its old look for up to 30 seconds before its edit is started again.
+its slot has the `show.visual_notice` "shader edit waits for airtime".
+If several edited effects wait, one whose edit has to be started again
+must first be drawn for two seconds without a pause, and then compiles.
+Each further time that this ends without the edit being applied, it must
+be drawn twice as long. So transitions used in turn all get their edits.
 
 Use 1–30 ASCII letters, digits, hyphens or underscores for the key.
 In the Visual plug-in section set the key, enable it, and choose the

@@ -18,7 +18,7 @@ priv fn visual_result(mut b: VisualBinding, slot: u64, tick: u64) -> Option<free
             },
             .Unavailable { detail } => b.notice = .Some(detail.clone()),
             // At most 32 bytes reach the statistics.
-            .Waiting => b.notice = .Some("shader edit waits for pictures"),
+            .Waiting => b.notice = .Some("shader edit waits for airtime"),
         }
     }
     let .Some(done) = freemix.live_effects.Effects.take(slot) else { return .None }

@@ -38,6 +38,10 @@ pub struct Approval {
     priv again: bool = false
     /// When the show last sent a picture. An effect gets one only while it is drawn.
     priv drawn_us: Option<u64> = .None
+    /// The first picture of those that came without a pause up to `drawn_us`.
+    priv drawn_from_us: u64 = 0
+    /// How long it must be drawn to take the spare process from another edit that waits.
+    priv stay_us: u64 = STAY_US
     priv change: Option<Change> = .None
     priv cleanup_failed: bool = false
 }
@@ -67,8 +71,8 @@ pub fn approve(move c: Config) -> Approval needs { std.sys.Fs } fails { Refusal 
 pub enum State { Starting, Warming, On, Slow, Waiting, Disabled, Closed }
 
 /// A refused edit leaves the previous renderer live. Waiting means that the
-/// edit compiled and takes over once the effect is drawn again. Unavailable
-/// means the active helper failed or missed its warm-up budget.
+/// edit compiled and takes over once the effect is drawn long enough.
+/// Unavailable means the active helper failed or missed its warm-up budget.
 @derive(Eq, Show)
 pub enum Edit { Applied, Refused { detail: str }, Unavailable { detail: str }, Waiting }
 

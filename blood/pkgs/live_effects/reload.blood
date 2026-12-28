@@ -16,8 +16,8 @@ priv struct Change {
     until_us: u64
     turned_us: u64
     rested_us: u64 = 0
-    /// Since when it has been waiting for pictures.
-    waiting_us: Option<u64> = .None
+    /// It compiled, and its effect is not being drawn.
+    waiting: bool = false
     /// The operator knows that it waits.
     told: bool = false
     retiring: bool = false
@@ -25,9 +25,10 @@ priv struct Change {
 
 /// An effect without a picture for this long is not being drawn.
 priv const REST_US: u64 = 1_000_000
-/// After this long a candidate that waits gives the spare process to an earlier edit whose effect is being drawn.
-/// So two transitions in turn cannot take it from each other at every fade.
-priv const YIELD_US: u64 = 30_000_000
+/// A candidate that waits gives the spare process to an earlier edit whose effect has been drawn for this long without a
+/// pause. Each time that happens the same effect must be drawn twice as long for the next time. So two transitions in
+/// turn cannot take the process from each other at every fade, whatever the fades and the compiler take.
+priv const STAY_US: u64 = 2_000_000
 
 priv fn drawn_lately(at: Option<u64>, now_us: u64) -> bool {
     if at is .Some(last) { now_us < last.saturating_add(REST_US) } else { false }
@@ -38,8 +39,8 @@ priv fn drawn_lately(at: Option<u64>, now_us: u64) -> bool {
 priv fn candidate_time(mut c: Change, drawn: bool, now_us: u64) -> u64 {
     if !drawn && c.slot.state() == .Warming && c.slot.free() {
         c.rested_us += now_us.saturating_sub(c.turned_us)
-        if c.waiting_us.is_none() { c.waiting_us = .Some(now_us) }
-    } else { c.waiting_us = .None }
+        c.waiting = true
+    } else { c.waiting = false }
     c.turned_us = now_us
     now_us.saturating_sub(c.rested_us)
 }
@@ -57,6 +58,7 @@ priv fn check_edit(p: Port, mut a: Approval, now_us: u64) needs { std.sys.Fs } {
     let selected = selection(a.config)
     if selected == a.seen && !a.again { return }
     a.again = false
+    if selected != a.seen { a.stay_us = STAY_US }
     a.seen = selected.clone()
     let .Some(fresh) = selected else {
         notify_edit(p, .Refused { detail: "a selected shader or image is no longer available" })
@@ -76,7 +78,14 @@ priv fn poll_edits(mut s: Survey, ports: [Port], mut workers: Vec<Approval>, now
     if (workers.any { a => a.cleanup_failed }) { return }
     for i in 0..workers.len() {
         if workers[i].change.is_none() { continue }
-        if superseded(workers, i, now_us) { shelve(mut workers[i]) }
+        if !(workers[i].change is .Some(c) && c.waiting && !c.retiring) { return }
+        if saved_since(workers, i) {
+            shelve(mut workers[i])
+        } else if staying(workers, now_us) is .Some(next) {
+            workers[next].stay_us = workers[next].stay_us.saturating_mul(2)
+            s.index = next
+            shelve(mut workers[i])
+        }
         return
     }
     // An effect on the air comes first, then what was never tried, and last
@@ -98,19 +107,23 @@ priv fn untried(a: Approval) -> bool needs { std.sys.Fs } { selection(a.config) 
 
 priv fn followed(a: Approval) -> bool { a.config.follow && a.slot.state() == .On }
 
-/// Whether the candidate that waits for pictures should make room: for any
-/// newer save, its own or another effect's, or after a while for an edit that
-/// gave way before and whose effect is on the air now.
-priv fn superseded(workers: [Approval], i: u64, now_us: u64) -> bool needs { std.sys.Fs } {
-    let since: Option<u64> = if workers[i].change is .Some(c) && !c.retiring { c.waiting_us } else { .None }
-    let .Some(start) = since else { return false }
-    if untried(workers[i]) { return true }
-    let long = now_us >= start.saturating_add(YIELD_US)
-    for a in workers {
-        if a.change.is_some() || !followed(a) { continue }
-        if untried(a) || (long && a.again && drawn_lately(a.drawn_us, now_us)) { return true }
+/// Whether there is a newer save than the one of candidate `i`, of the same effect or of another.
+priv fn saved_since(workers: [Approval], i: u64) -> bool needs { std.sys.Fs } {
+    for j in 0..workers.len() {
+        if (j == i || followed(workers[j])) && untried(workers[j]) { return true }
     }
     false
+}
+
+/// An effect whose edit gave way before, and that has been on the air long enough to have it now.
+priv fn staying(workers: [Approval], now_us: u64) -> Option<u64> {
+    for j in 0..workers.len() { if stays(workers[j], now_us) { return .Some(j) } }
+    .None
+}
+
+priv fn stays(a: Approval, now_us: u64) -> bool {
+    if !a.again || !followed(a) || !drawn_lately(a.drawn_us, now_us) { return false }
+    if a.drawn_us is .Some(last) { last.saturating_sub(a.drawn_from_us) >= a.stay_us } else { false }
 }
 
 /// Ends the candidate without a word to the operator. The edit is tried again.
@@ -180,7 +193,7 @@ priv fn refresh(p: Port, mut a: Approval, now_us: u64) -> bool
         // Known as soon as it is compiled, also off the air. `install` looks again, in case the live helper was away.
         notify_edit(p, .Refused { detail: "shader input changes require fresh approval" })
         c.retiring = true
-    } else if c.waiting_us.is_some() && !c.told {
+    } else if c.waiting && !c.told {
         c.told = true
         notify_edit(p, .Waiting)
     } else if c.slot.state() == .On && a.pending.is_none() && a.slot.free() {

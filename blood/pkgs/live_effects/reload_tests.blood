@@ -314,7 +314,7 @@ test "shader edits: of three that wait each is applied when its effect comes on 
         rt_run(ports, mut workers, mut survey, 60_000, [])
         assert RtScript.starts() == 6 && RtScript.running() == 4
         // The first gave way long ago. Its files have not changed since.
-        rt_run(ports, mut workers, mut survey, 2_000, [0])
+        rt_run(ports, mut workers, mut survey, 3_000, [0])
         assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0]) && !rt_current(workers[1]) && !rt_current(workers[2])
         for i in 1..3u64 {
             rt_run(ports, mut workers, mut survey, 35_000, [i])
@@ -341,6 +341,58 @@ test "shader edits: one that is too slow with pictures is still refused, and onc
         assert status(ports[0]) == .On && RtScript.starts() == 2 && RtScript.running() == 1
         rt_run(ports, mut workers, mut survey, 40_000, [0])
         assert edit_result(ports[0]) == .None && RtScript.starts() == 2
+        assert drain(mut workers)
+    } } }
+}
+
+test "shader edits: two transitions used in turn, with short fades far apart, both get theirs" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wash.fs", "wipe.fs"])?
+        let ports = ports_for(2)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0, 1])
+        rt_save("wash.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        rt_save("wipe.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        assert edit_result(ports[0]) == .Some(.Waiting) && edit_result(ports[1]) == .Some(.Waiting)
+        // The first fade is too short to start the edit of that effect again. The other edit keeps the process.
+        for fade in 0..3u64 {
+            rt_run(ports, mut workers, mut survey, 35_000, [])
+            rt_run(ports, mut workers, mut survey, 200, [fade % 2])
+        }
+        rt_run(ports, mut workers, mut survey, 1_000, [])
+        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0])
+        assert edit_result(ports[1]) == .Some(.Applied) && rt_current(workers[1])
+        assert RtScript.starts() == 5 && RtScript.running() == 2
+        assert drain(mut workers)
+    } } }
+}
+
+test "shader edits: two transitions used in turn, with fades that end just as an edit starts again, both get theirs" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.picture_ring.Sealed } { provide { RtFiles } { provide { RtHelpers } {
+        let workers = rt_workers(["wash.fs", "wipe.fs"])?
+        let ports = ports_for(2)
+        defer drop_ports(move ports)
+        let survey = Survey {}
+        rt_run(ports, mut workers, mut survey, 1_000, [0, 1])
+        rt_save("wash.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        rt_save("wipe.fs", "second")?
+        rt_run(ports, mut workers, mut survey, 2_000, [])
+        assert edit_result(ports[0]) == .Some(.Waiting) && edit_result(ports[1]) == .Some(.Waiting)
+        // The first two fades each take the process and end too early for it. The next time they would have to last longer.
+        for fade in 0..5u64 {
+            rt_run(ports, mut workers, mut survey, 5_000, [])
+            rt_run(ports, mut workers, mut survey, 2_100, [fade % 2])
+        }
+        rt_run(ports, mut workers, mut survey, 1_000, [])
+        assert edit_result(ports[0]) == .Some(.Applied) && rt_current(workers[0])
+        assert edit_result(ports[1]) == .Some(.Applied) && rt_current(workers[1])
+        assert RtScript.starts() == 7 && RtScript.running() == 2
         assert drain(mut workers)
     } } }
 }
