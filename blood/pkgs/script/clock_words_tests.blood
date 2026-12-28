@@ -1,0 +1,23 @@
+namespace freemix.script
+
+test "script clock: preset is no operation of a script, and the refusal lists the ones that are" {
+    provide { ScriptHost.Memory } {
+        for line in ["clock \"show\", \"preset\", 1000", "clock \"show\", \"preset\"", "let ok = try clock \"show\", \"preset\", 1000"] {
+            ScriptHostControl.reset()
+            let failure = mt_failure(mt_report(line, Limits.default()))
+            assert failure.kind == .Runtime && ScriptHostControl.actions().is_empty()
+            assert failure.message == "unknown clock operation preset; use start, pause, reset, set or adjust"
+        }
+        // clock("show", "preset", 7) of a module
+        let code: Vec<u8> = [0x41, 0, 0x41, 4, 0x41, 4, 0x41, 6, 0x42, 7, 0x10, 0]
+        let .Ok(script) = load_wasm_script(wm_module([wm_verb(.Clock)], code, "showpreset")) else { assert false; return }
+        ScriptHostControl.reset()
+        assert wm_run(script).pause is .Failed { kind: .Runtime, message } && message.contains("use start, pause, reset, set or adjust")
+        assert ScriptHostControl.actions().is_empty()
+        // The same call with "adjust" keeps its number.
+        code[7] = 6
+        let .Ok(moves) = load_wasm_script(wm_module([wm_verb(.Clock)], code, "showadjust")) else { assert false; return }
+        assert wm_run(moves).pause == .Done
+        assert ScriptHostControl.actions() == [.Clock { name: "show", operation: .Adjust(7) }]
+    }
+}

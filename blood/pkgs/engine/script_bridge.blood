@@ -169,11 +169,6 @@ pub fn script_action_to_command(
             .Reset => .Ok(.ControlClock { name: name.clone(), operation: .Reset }),
             .Set(value) => .Ok(.ControlClock { name: name.clone(), operation: .Set { value_ms: value / 1_000_000 } }),
             .Adjust(value) => .Ok(.ControlClock { name: name.clone(), operation: .Adjust { delta_ms: value / 1_000_000 } }),
-            .SetPreset(_) => .Err(reject_unavailable(
-                "operation",
-                "clock_preset_unsupported",
-                "clock presets are not available through the engine",
-            )),
         },
     }
 }

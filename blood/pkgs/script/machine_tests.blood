@@ -298,12 +298,11 @@ clock "show", "pause"
 clock "show", "reset"
 clock "show", "set", 1000
 clock "show", "adjust", -50
-clock "show", "preset", 360000000000000000
 "#
         let report = mt_expect_ok(source, Limits.default())
-        assert report.actions == 39u32
+        assert report.actions == 38u32
         let actions = ScriptHostControl.actions()
-        assert actions.len() == 39u64
+        assert actions.len() == 38u64
         assert actions[0] == ScriptAction.Preview(InputRef.Number(1))
         assert actions[1] == ScriptAction.Take { input: Option.None, effect: TakeEffect.Cut, frames: 0u32 }
         assert actions[2] == ScriptAction.Take { input: Option.Some(InputRef.Name("cam")), effect: TakeEffect.Cut, frames: 0u32 }
@@ -342,7 +341,6 @@ clock "show", "preset", 360000000000000000
         assert actions[35] == ScriptAction.Clock { name: "show", operation: ClockOperation.Reset }
         assert actions[36] == ScriptAction.Clock { name: "show", operation: ClockOperation.Set(1000i64) }
         assert actions[37] == ScriptAction.Clock { name: "show", operation: ClockOperation.Adjust(-50i64) }
-        assert actions[38] == ScriptAction.Clock { name: "show", operation: ClockOperation.SetPreset(360_000_000_000_000_000i64) }
     }
 }
 

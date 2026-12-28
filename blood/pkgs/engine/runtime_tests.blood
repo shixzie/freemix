@@ -460,17 +460,6 @@ test "script_action_to_command maps every verb family and rejects unsupported on
         }
     }
     assert ok_count == 29
-    let unsupported = [
-        freemix.script.ScriptAction.Clock { name: "show".clone(), operation: .SetPreset(3600) },
-    ].to_vec()
-    let err_count: u64 = 0
-    for action in unsupported {
-        match script_action_to_command(show.clone(), action, 0) {
-            .Ok(_) => {}
-            .Err(_) => err_count += 1
-        }
-    }
-    assert err_count == 1
     // Unknown inputs are refused instead of panicking.
     match script_action_to_command(show, .Preview(.Name("missing".clone())), 0) {
         .Ok(_) => assert false,

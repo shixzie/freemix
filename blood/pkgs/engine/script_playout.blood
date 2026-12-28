@@ -186,7 +186,7 @@ priv fn script_names_hidden_field(show: ShowState, action: freemix.script.Script
 priv fn script_can_handle(why: freemix.command.Rejection) -> bool {
     if !(why.code is .Conflict | .Unavailable) || why.fields.is_empty() { return false }
     let issue = why.fields[0]
-    if issue.field != "switcher" { return issue.code != "clock_preset_unsupported" }
+    if issue.field != "switcher" { return true }
     issue.code is "preview_unavailable" | "transition_in_progress" | "preview_equals_program" |
         "preview_already_selected" | "source_already_program" | "unconfigured_stinger" | "stinger_media_unavailable" |
         "stinger_in_flight" | "stream_not_armed" | "recorder_not_armed"
