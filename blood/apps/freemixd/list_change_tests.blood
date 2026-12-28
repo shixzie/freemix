@@ -196,7 +196,9 @@ test "list change: a Pause that waited for the disk stops this item, and the lis
             let media = std.sync.Mutex.new(lct_media(core, p)?)
             defer { let _ = std.sync.Mutex.into_inner(move media) }
             let state = preview_state(core)
+            defer { let _ = std.sync.Mutex.into_inner(move state) }
             let desk = peer_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
             let disk = freemix.persistence.JournalWriter.new()
             freemix.persistence.JournalLane.begin()
             for frame in 1..=5 { state.with { mut core => assert lct_frame(mut core, media, frame) == 0 } }
@@ -242,7 +244,9 @@ test "list change: a Cut that waited for the disk goes on air before the list's 
             let media = std.sync.Mutex.new(lct_media(core, p)?)
             defer { let _ = std.sync.Mutex.into_inner(move media) }
             let state = preview_state(core)
+            defer { let _ = std.sync.Mutex.into_inner(move state) }
             let desk = peer_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
             let disk = freemix.persistence.JournalWriter.new()
             freemix.persistence.JournalLane.begin()
             for frame in 1..=5 { state.with { mut core => assert lct_frame(mut core, media, frame) == 0 } }
