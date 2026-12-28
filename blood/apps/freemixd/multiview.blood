@@ -108,7 +108,7 @@ priv fn ask_wall(
 /// How many walls one tick draws for panels. Studio asks for two sizes, so two panels have theirs on the next tick.
 priv const WALLS_A_TICK: u64 = 2
 
-/// While the show is short of time one, and only on the ticks that draw a MultiView: else panels that ask for many sizes
+/// While the show is short of time one, and only as often as a MultiView is drawn on that step: else panels that ask for many sizes
 /// would take the time that this step was to save, until Preview gave way too. On a tick that is late already none, but
 /// for one in eight, so that whoever waits is not forgotten.
 priv fn wall_turns(step: u64, behind_ns: u64, budget_ns: u64, frame: u64) -> u64 {
@@ -135,17 +135,11 @@ priv fn answer_walls(mut live: MediaState, show: freemix.engine.ShowState, proje
     for ask in asks {
         let pixels: Option<freemix.server.MultiviewPixels> = .None
         if wall_exists(project, ask.request) {
-            let tried = false
-            for row in fresh {
-                if !same_wall(row.request, ask.request) { continue }
-                tried = true
-                match row.qoi {
-                    .Some(qoi) => { pixels = .Some(freemix.server.MultiviewPixels { frame: row.frame, qoi: qoi.clone() }) },
-                    .None => {},
-                }
-            }
-            if !tried { pixels = wall_kept(live, ask.request, show.current_frame, revision) }
-            if !tried && pixels.is_none() {
+            let drawn = drawn_at(fresh, ask.request)
+            if drawn is .Some(at) {
+                if fresh[at].qoi is .Some(qoi) { pixels = .Some(freemix.server.MultiviewPixels { frame: fresh[at].frame, qoi: qoi.clone() }) }
+            } else { pixels = wall_kept(live, ask.request, show.current_frame, revision) }
+            if drawn.is_none() && pixels.is_none() {
                 if fresh.len() >= most {
                     live.wall_asks.push(WallAsk { caller: ask.caller, request: ask.request.clone() })
                     continue
@@ -166,6 +160,12 @@ priv struct WallDrawn {
     frame: u64
     /// None: it could not be drawn, and is not tried again on this tick.
     qoi: Option<Vec<u8>>
+}
+
+/// Where this tick's drawing of the wall that is asked for stands, if there was one.
+priv fn drawn_at(fresh: Vec<WallDrawn>, request: freemix.protocol.MultiviewFrameRequest) -> Option<u64> {
+    for i in 0..fresh.len() { if same_wall(fresh[i].request, request) { return .Some(i) } }
+    .None
 }
 
 priv fn same_wall(a: freemix.protocol.MultiviewFrameRequest, b: freemix.protocol.MultiviewFrameRequest) -> bool {

@@ -430,6 +430,7 @@ pub fn tick_show(
         if released && draft.titles[i].runtime.playback.state != .Out &&
             overlay_desk_leaving(draft, draft.titles[i].input) {
             // The time goes on: with a stagger the last elements end later.
+            // One that was turned round on its way in stays at its first pose.
             played.pass_frames(passed, rate)
             draft.titles[i].runtime.playback = played
         }

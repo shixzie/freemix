@@ -169,6 +169,30 @@ test "multiview: a show that is short of time or late draws fewer walls for pane
     assert wall_turns(0, frame_ns * 1_000, frame_ns, 1) == WALLS_A_TICK
 }
 
+/// The clock at a moment, in nanoseconds.
+priv layer WallClock(at: u64): std.sys.Clock {
+    fn now() -> u64 { at }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "multiview: how late a tick is comes from the clock and its own time, at the rate of the show" {
+    let show = freemix.engine.ShowState.demo()
+    show.current_frame = 9
+    // The tick of 5 s. A frame takes 40 ms at 25 fps and 20 ms at 50.
+    for (rate, after_ms, turns) in [(25u64, 0u64, WALLS_A_TICK), (25, 40, WALLS_A_TICK), (25, 41, 0), (50, 20, WALLS_A_TICK), (50, 21, 0), (25, 40 * 256, WALLS_A_TICK)] {
+        show.frame_rate = freemix.types.FrameRate { num: rate, den: 1 }
+        provide { WallClock((5000 + after_ms) * 1_000_000) } { assert walls_now(0, show, 5000) == turns }
+    }
+    // A tick that is early, and a show without a rate.
+    provide { WallClock(4_990_000_000) } {
+        assert walls_now(0, show, 5000) == WALLS_A_TICK
+        show.frame_rate.num = 0
+        assert walls_now(5, show, 5000) == WALLS_A_TICK
+    }
+}
+
 test "multiview: panels that ask for another size every time make the walls give way, and never Preview" {
     let budget: u64 = 33_333_333
     // In microseconds: what is always drawn, one wall, one Preview picture.

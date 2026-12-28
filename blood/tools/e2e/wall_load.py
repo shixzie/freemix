@@ -128,7 +128,7 @@ def load(name, bundle, panels, viewers):
     readers = [Panel(d, slot) for slot in panels] + [Viewer(d, n) for n in range(viewers)]
     for r in readers:
         r.start()
-    first, rows, cuts, program = stats(d), [], [], 1
+    first, rows, cuts, program, before = stats(d), [], [], 1, d.again.get("HTTP", 0)
     end = time.monotonic() + SECONDS
     while time.monotonic() < end:
         time.sleep(1.9 + 0.013 * (len(cuts) % 8))     # at another moment of a frame and of Studio's gap each time
@@ -150,6 +150,8 @@ def load(name, bundle, panels, viewers):
         got["pictures"] += len(r.seen) if isinstance(r, Panel) else len(r.got)
         got["asked"] += len(r.seen) if isinstance(r, Panel) else r.asked
     got["lags"] = lags(cuts, readers[0].seen) if panels else []
+    # Two waits of this script lie in that time: 200 ms before an order is given again, 100 ms before a panel that asked too often asks again.
+    got["waits"] = (d.again.get("HTTP", 0) - before, readers[0].session.count - len(readers[0].seen) if panels else 0)
     note("%s: a tick takes %.1f ms, 99 of 100 less than %.1f, the longest %.1f, of %.1f; %d ticks late, %d left out; the recorder repeated %d, and its encoder was late for %d; %d pictures for %d requests" % (
         name, got["p50"], got["p99"], got["max"], BUDGET, got["late"], got["skipped"], got["repeated"], got["encoder"], got["pictures"], got["asked"]))
     return got
@@ -170,7 +172,8 @@ def judge(plain, panels, viewers, seconds):
         ("viewers who ask for a new size each time are served", viewers["pictures"] >= 10 * seconds, "%d pictures for %d requests" % (viewers["pictures"], viewers["asked"])),
         ("and they cost the show no tick either", viewers["skipped"] <= plain["skipped"], "%d, and %d" % (viewers["skipped"], plain["skipped"])),
         ("each cut comes to the tally of the panel", len(came) == len(panels["lags"]) > 0, "%d of %d" % (len(came), len(panels["lags"]))),
-        ("and within %d ms" % (1000 * TALLY), max(came, default=0) <= TALLY, "the longest took %.0f ms" % (1000 * max(came, default=0))),
+        ("and within %d ms" % (1000 * TALLY), max(came, default=0) <= TALLY, "the longest took %.0f ms; in it may be waits of this script, which gave %d cuts again after 200 ms and asked for %d pictures again after 100" % (
+            1000 * max(came, default=0), *panels["waits"])),
     ]
 
 
@@ -191,7 +194,7 @@ def main():
 
 def self_test():
     """Numbers made up here: a good run passes, and each fault fails just the check that is for it."""
-    base = {"skipped": 0, "p99": 20.0, "pictures": 0, "asked": 0, "lags": []}
+    base = {"skipped": 0, "p99": 20.0, "pictures": 0, "asked": 0, "lags": [], "waits": (0, 0)}
     good = [base, base | {"p99": 28.0, "pictures": 1100, "lags": [0.08] * 20}, base | {"pictures": 3000, "asked": 12960}]
     faults = lambda rows: [k for k, (_, fine, _) in enumerate(judge(*rows, 60)) if not fine]
     must("self-test: a good run is accepted", faults(good) == [], faults(good))

@@ -34,6 +34,8 @@ struct VmixJob {
     row: Vec<freemix.protocol.CommandMessage> = []
     /// For each of them `CallerContext.aimed`.
     aims: Vec<Option<u64>> = []
+    /// For each of them `VmixRow.apart`.
+    apart: Vec<Option<str>> = []
     /// Who they come from.
     sender: Option<freemix.ingress.CallerContext> = .None
     /// What has to be done here once all of them were accepted.
@@ -86,6 +88,7 @@ fn VmixJob.send(mut job: VmixJob, payload: freemix.protocol.CommandPayload) fail
         job.call.aimed = .Some(move book)
     }
     job.aims.push(aim)
+    job.apart.push(.None)
     job.row.push(job.command(payload))
 }
 
@@ -229,6 +232,7 @@ priv fn vmix_bus_of(name: str) -> u8 fails { ApiError } {
 pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.protocol.SnapshotMessage, state: VmixCompatState,
     call: VmixCall, id: str, now_ms: u64, mut presets: VmixPresets) needs { VmixHost } fails { ApiError } {
     let row = vmix_start(caller, snapshot, state, call, id, now_ms, mut presets)?
+    row.finish_apart()?
     row.finish(mut presets)?
 }
 
@@ -276,7 +280,9 @@ pub fn vmix_start(caller: freemix.ingress.CallerContext, snapshot: freemix.proto
     }
     // Before the first command nothing of the call was done by the authority.
     if ended is .Err(why) && job.row.is_empty() { fail why.clone() }
-    job.into_row(if ended is .Err(why) { .Some(why.clone()) } else { .None })
+    let row = job.into_row(if ended is .Err(why) { .Some(why.clone()) } else { .None })
+    row.apart = job.apart.clone()
+    move row
 }
 
 /// `call` as it came; the job has it with the dynamic values in their places.
@@ -343,13 +349,8 @@ priv fn vmix_carry_out(mut job: VmixJob, snapshot: freemix.protocol.SnapshotMess
         .Overlay(channel, act) => vmix_overlay(mut job, channel, act)?,
         .OverlayPreview(channel) => vmix_overlay_preview(mut job, channel)?,
         .OverlayAllOff => {
-            // Every channel is tried, whatever becomes of another. The first that stayed on is told.
-            let failed: Option<ApiError> = .None
-            for row in snapshot.overlays {
-                if !row.active { continue }
-                if (try vmix_overlay_cut(mut job, row.channel)) is .Err(why) && failed.is_none() { failed = .Some(why.clone()) }
-            }
-            if failed is .Some(why) { fail why.clone() }
+            // Every channel is tried, whatever becomes of another. The first that is refused is told.
+            for row in snapshot.overlays { if row.active { vmix_overlay_cut(mut job, row.channel, true)? } }
         }
         .OverlayZoom(channel) => vmix_overlay_zoom(mut job, mut presets, channel)?,
         .Play | .Pause | .PlayPause | .Restart | .Position | .Rate | .Loop(_) | .Mark(_) => vmix_media(mut job)?,
@@ -572,21 +573,25 @@ priv fn vmix_overlay_named(job: VmixJob, at: u64, act: VmixOverlayAct) -> Option
     .Some(job.input()?)
 }
 
-/// Off at once, whatever transition the channel has and whatever else changes in the show meanwhile.
-priv fn vmix_overlay_cut(mut job: VmixJob, channel: freemix.protocol.WireOverlayChannelId) needs { freemix.ingress.Authority } fails { ApiError } {
-    // The desk cuts in one step. But it refuses a revision that another command has moved, and a browser altogether.
-    if !job.caller.web {
-        for _ in 0..2 {
-            let sent = try job.send(.OverlayDesk { operation: freemix.protocol.OverlayDeskCommand { channel, operation: .Off { cut: true } } })
-            let .Err(why) = sent else { return }
-            let .CommandRejected { current_revision, .. } = why else { break }
-            if current_revision <= job.revision { break }
-            job.revision = current_revision
-        }
+/// Off at once, whatever transition the channel has and whatever else changes in the show meanwhile. A plain off names no
+/// revision and is not refused for a channel that is off; the second ends the transition of the first. `apart`: see `VmixRow`.
+priv fn vmix_overlay_cut(mut job: VmixJob, channel: freemix.protocol.WireOverlayChannelId, apart: bool) fails { ApiError } {
+    for _ in 0..2 {
+        job.send(.SetOverlay { channel, source: .None, active: false, duration_frames: 1 })?
+        if apart { job.apart[job.row.len() - 1] = .Some("overlay ${channel.number}") }
     }
-    // A plain off names no revision, and is not refused for a channel that is off. The second ends the transition of the first.
-    let _ = try job.send(.SetOverlay { channel, source: .None, active: false, duration_frames: 1 })
-    job.send(.SetOverlay { channel, source: .None, active: false, duration_frames: 1 })?
+}
+
+/// What the channel shows on this mix. On Main what is going off counts as off, so that the next press brings it back and
+/// Out does not cut it short.
+priv fn vmix_overlay_shown(job: VmixJob, channel: freemix.protocol.WireOverlayChannelId, mix: u8) -> Option<freemix.protocol.WireInputId> fails { ApiError } {
+    if mix == 1 {
+        let leaving = job.snapshot.overlays.any { row => row.channel == channel && row.leaving == .Some(true) }
+        return if leaving { .None } else { job.state.overlays[channel.number.to_u64() - 1] }
+    }
+    let shown: Option<freemix.protocol.WireInputId> = .None
+    for row in job.bank(mix)?.overlays { if row.channel == channel && row.target_active && row.source is .Input(id) { shown = .Some(id) } }
+    shown
 }
 
 priv fn vmix_overlay(mut job: VmixJob, number: u8, act: VmixOverlayAct) needs { freemix.ingress.Authority } fails { ApiError } {
@@ -595,17 +600,10 @@ priv fn vmix_overlay(mut job: VmixJob, number: u8, act: VmixOverlayAct) needs { 
     let named = vmix_overlay_named(job, at, act)?
     for mix in job.mixes()? {
         if mix == 1 && act is .Off {
-            if job.state.overlays[at].is_some() { vmix_overlay_cut(mut job, channel)? }
+            if job.state.overlays[at].is_some() { vmix_overlay_cut(mut job, channel, false)? }
             continue
         }
-        let shown: Option<freemix.protocol.WireInputId> = .None
-        if mix == 1 {
-            // What is going off counts as off, so that the next press brings it back and Out does not cut it short.
-            let leaving = job.snapshot.overlays.any { row => row.channel == channel && row.leaving == .Some(true) }
-            if !leaving { shown = job.state.overlays[at] }
-        } else {
-            for row in job.bank(mix)?.overlays { if row.channel == channel && row.target_active && row.source is .Input(id) { shown = .Some(id) } }
-        }
+        let shown = vmix_overlay_shown(job, channel, mix)?
         let want: Option<freemix.protocol.WireInputId> = match act {
             .In => named,
             .Toggle => if shown == named { .None } else { named },

@@ -5,7 +5,7 @@ namespace freemix.api
 priv fn vot_show(kind: freemix.protocol.OverlayTransitionKind) -> freemix.protocol.SnapshotMessage {
     let show = api_snapshot(7)
     show.overlays = freemix.protocol.OverlayStatus.empty_channels()
-    for at in [1u64, 4u64] {
+    for at in [1u64, 4u64, 6u64] {
         show.overlays[at].source = .Some(api_id(3))
         show.overlays[at].active = true
         show.overlays[at].transition = kind
@@ -19,8 +19,11 @@ priv fn vot_set(number: u8, input: Option<u64>) -> freemix.protocol.CommandPaylo
     .SetOverlay { channel: freemix.protocol.WireOverlayChannelId { number }, source, active: input.is_some(), duration_frames: 1 }
 }
 
-priv fn vot_cut(number: u8) -> freemix.protocol.CommandPayload {
-    .OverlayDesk { operation: freemix.protocol.OverlayDeskCommand { channel: freemix.protocol.WireOverlayChannelId { number }, operation: .Off { cut: true } } }
+/// Two plain offs for each channel: the second ends the transition of the first.
+priv fn vot_offs(numbers: [u8]) -> Vec<freemix.protocol.CommandPayload> {
+    let out: Vec<freemix.protocol.CommandPayload> = []
+    for number in numbers { for _ in 0..2 { out.push(vot_set(number, .None)) } }
+    out
 }
 
 priv fn vot_sent() -> Vec<freemix.protocol.CommandPayload> needs { AuthorityProbe } {
@@ -39,9 +42,9 @@ test "vmix overlay: In and Out leave the transition to the channel, Off and AllO
         assert response_body(http.call(http.Method.Get, "/api?Function=OverlayInput2Out", auth)) == "OK"
         assert vot_sent() == [vot_set(2, .None)]
         assert response_body(http.call(http.Method.Get, "/api?Function=OverlayInput2Off", auth)) == "OK"
-        assert vot_sent() == [vot_cut(2)]
+        assert vot_sent() == vot_offs([2])
         assert response_body(http.call(http.Method.Get, "/api?Function=OverlayInputAllOff", auth)) == "OK"
-        assert vot_sent() == [vot_cut(2), vot_cut(5)]
+        assert vot_sent() == vot_offs([2, 5, 7])
         // It is on already.
         assert response_body(http.call(http.Method.Get, "/api?Function=OverlayInput2In&Input=Logo", auth)) == "OK"
         assert vot_sent().is_empty()
@@ -52,8 +55,8 @@ test "vmix overlay: a channel that is going off is brought back by a second pres
     provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
         let back = [vot_set(2, .Some(3))].to_vec()
         let cases: Vec<(str, Vec<freemix.protocol.CommandPayload>)> = [("OverlayInput2&Input=Logo", back.clone()), ("OverlayInput2In&Input=Logo", back.clone()),
-            ("OverlayInput2Last", back.clone()), ("OverlayInput2Out", []), ("OverlayInput2Off", [vot_cut(2)].to_vec()),
-            ("OverlayInputAllOff", [vot_cut(2), vot_cut(5)].to_vec())]
+            ("OverlayInput2Last", back.clone()), ("OverlayInput2Out", []), ("OverlayInput2Off", vot_offs([2])),
+            ("OverlayInputAllOff", vot_offs([2, 5, 7]))]
         // A channel that cuts goes off slowly too, while its title plays out.
         for kind in [freemix.protocol.OverlayTransitionKind.Fade, .Cut] {
             let show = vot_show(kind)
@@ -73,6 +76,10 @@ priv struct VotMoved { snapshot: freemix.protocol.SnapshotMessage, revision: u64
 
 priv service VotDesk {
     fn sent() -> Vec<freemix.protocol.CommandPayload>
+    /// How many commands had been sent each time that a caller waited for an answer.
+    fn waits() -> Vec<u64> { [] }
+    /// The places that commands were said to have come at.
+    fn places() -> Vec<u64> { [] }
 }
 
 priv fn vot_moved(gone: u8, stuck: u8) -> std.sync.Mutex<VotMoved> {
@@ -118,23 +125,22 @@ priv layer MovedAuthority(gone: u8, stuck: u8): freemix.ingress.Authority, VotDe
 test "vmix overlay: AllOff takes every channel off when the show has moved on and a channel is off already" {
     provide { std.sys.Random.Live, MovedAuthority(2, 0), ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
         assert response_body(http.call(http.Method.Get, "/api?Function=OverlayInputAllOff", "Authorization: Bearer test-token")) == "OK"
-        // Asked again at the revision of now, channel 2 is off already. A plain off says so without a refusal, and 5 is cut in one step.
-        assert VotDesk.sent() == [vot_cut(2), vot_cut(2), vot_set(2, .None), vot_set(2, .None), vot_cut(5)]
+        assert VotDesk.sent() == vot_offs([2, 5, 7])
     }
 }
 
 test "vmix overlay: a channel that refuses does not keep AllOff from the next, and is reported" {
-    provide { std.sys.Random.Live, MovedAuthority(0, 2), ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+    provide { std.sys.Random.Live, MovedAuthority(0, 5), ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
         let answer = http.call(http.Method.Get, "/api?Function=OverlayInputAllOff", "Authorization: Bearer test-token")
-        assert VotDesk.sent().contains(vot_cut(5)) && VotDesk.sent()[VotDesk.sent().len() - 1] == vot_cut(5)
-        assert response_body(answer) != "OK" && response_body(answer).contains("refused")
+        assert VotDesk.sent() == vot_offs([2, 5, 7])
+        assert response_body(answer) != "OK" && response_body(answer).contains("stuck: overlay 5: refused")
     }
 }
 
 test "vmix overlay: Off of one channel goes on past a moved revision too" {
     provide { std.sys.Random.Live, MovedAuthority(0, 0), ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
         assert response_body(http.call(http.Method.Get, "/api?Function=OverlayInput2Off", "Authorization: Bearer test-token")) == "OK"
-        assert VotDesk.sent() == [vot_cut(2), vot_cut(2)]
+        assert VotDesk.sent() == vot_offs([2])
     }
 }
 
@@ -143,6 +149,6 @@ test "vmix overlay: AllOff from a browser, which may not use the overlay desk, e
     provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", browser) } {
         AuthorityProbe.set_snapshot(vot_show(.Fade))
         assert response_body(http.call(http.Method.Get, "/api?Function=OverlayInputAllOff", "Authorization: Bearer test-token")) == "OK"
-        assert vot_sent() == [vot_set(2, .None), vot_set(2, .None), vot_set(5, .None), vot_set(5, .None)]
+        assert vot_sent() == vot_offs([2, 5, 7])
     }
 }

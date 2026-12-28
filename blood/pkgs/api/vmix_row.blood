@@ -44,6 +44,10 @@ pub struct VmixRow {
     done: u64 = 0
     /// So many are with the authority.
     sent: u64 = 0
+    /// For each command its name if it stands apart. Such a command names no revision and waits for no other one. Its
+    /// refusal stops none after it: it counts in `done` too, and the first of them is told, by name, as the `end`.
+    apart: Vec<Option<str>> = []
+    accepted: u64 = 0
     revision: u64
     now_ms: u64
     /// What its caller finds on the mixes once all is accepted.
@@ -60,7 +64,7 @@ fn VmixJob.into_row(job: VmixJob, end: Option<ApiError>) -> VmixRow {
 }
 
 /// Whether a command of the function was accepted, so that it must not be carried out a second time.
-pub fn VmixRow.touched(row: VmixRow) -> bool { row.done > 0 }
+pub fn VmixRow.touched(row: VmixRow) -> bool { row.accepted > 0 }
 
 /// What the function has left on the mixes. `before`: what it began with.
 pub fn VmixRow.previews(row: VmixRow, before: freemix.ingress.PreviewBook) -> freemix.ingress.PreviewBook {
@@ -104,7 +108,7 @@ pub fn VmixRow.go_on(mut row: VmixRow, mut presets: VmixPresets) -> Option<Resul
             row.tell_place(row.done)
             let first = try freemix.ingress.Authority.submit(row.sender(row.done), row.commands[row.done])
             row.sent = row.done + 1
-            if first is .Err(.Pending) { row.follow() }
+            if first is .Err(.Pending) { row.send_rest() }
             first
         }
         if asked is .Err(.Pending) { return .None }
@@ -174,6 +178,60 @@ fn VmixRow.finish(mut row: VmixRow, mut presets: VmixPresets) needs { VmixHost }
     row.close(mut presets)?
 }
 
+fn VmixRow.stands_apart(row: VmixRow, at: u64) -> bool { at < row.apart.len() && row.apart[at].is_some() }
+
+fn VmixRow.apart_name(row: VmixRow, at: u64) -> str {
+    match row.apart[at] {
+        .Some(name) => name.clone(),
+        .None => "".clone(),
+    }
+}
+
+/// Like `finish`, for the commands that stand apart. All are sent before the first answer is waited for, and the caller waits
+/// one time for all of them: what has no answer then is told as unknown, and may still be carried out.
+fn VmixRow.finish_apart(mut row: VmixRow) needs { freemix.ingress.Authority } fails { ApiError } {
+    let answers: Vec<Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>> = []
+    while row.stands_apart(answers.len()) {
+        let at = answers.len()
+        row.tell_place(at)
+        answers.push(try freemix.ingress.Authority.submit(row.sender(at), row.commands[at]))
+    }
+    // The queue ends them in their order: behind the first without an answer none has one.
+    let lost: Option<ApiError> = .None
+    let waited = false
+    for at in 0..answers.len() {
+        if answers[at] is .Err(.Pending) {
+            let later = if waited { try freemix.ingress.Authority.outcome(row.caller, row.commands[at], true) }
+                else { try freemix.ingress.Authority.linger(row.sender(at), row.commands[at]) }
+            answers[at] = move later
+            waited = true
+        }
+        if lost.is_none() && answers[at] is .Err(.Pending) | .Err(.OutcomeUnknown { .. }) { lost = .Some(row.unsure_from(at)) }
+        row.take(answers[at])?
+    }
+    if lost.is_some() { row.end = lost.clone() }
+}
+
+/// What is told when the commands from `at` on, which stand apart, have no answer yet. A refusal before them goes first.
+fn VmixRow.unsure_from(row: VmixRow, at: u64) -> ApiError {
+    let name = row.apart_name(at)
+    let last = row.apart_name(row.apart.len() - 1)
+    let who = if name == last { name.clone() } else { "${name} and those after it" }
+    let before = match row.end { .Some(why) => "${why.message()}; ", .None => "".clone() }
+    .Unavailable { detail: "${before}${who}: outcome unknown: ${freemix.ingress.PENDING_WORDS}; ${LOOK_FIRST_WORDS}; the vMix listener waits for the answer" }
+}
+
+/// The first is on its way. What stands apart enters the authority's queue by itself.
+fn VmixRow.send_rest(mut row: VmixRow) needs { freemix.ingress.Authority } {
+    while row.stands_apart(row.sent) {
+        row.tell_place(row.sent)
+        // Whatever else it is told now, it is told again when its turn comes.
+        if !((try freemix.ingress.Authority.submit(row.sender(row.sent), row.commands[row.sent])) is .Err(.Pending)) { return }
+        row.sent += 1
+    }
+    row.follow()
+}
+
 /// The command is for the show that the one before it has left.
 fn VmixRow.stand(mut row: VmixRow, at: u64) {
     if row.commands[at].expected_revision.is_some() { row.commands[at].expected_revision = .Some(row.revision) }
@@ -201,12 +259,35 @@ fn VmixRow.follow(mut row: VmixRow) needs { freemix.ingress.Authority } {
     }
 }
 
+/// The next answer. Fails where the function ends with it.
 fn VmixRow.take(mut row: VmixRow, answer: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) fails { ApiError } {
+    let at = row.done
+    let .Err(why) = (try row.count(answer)) else { return }
+    if !row.stands_apart(at) { fail why.clone() }
+    let name = row.apart_name(at)
+    if row.end.is_none() { row.end = .Some(vmix_named_refusal(name, why)) }
+    row.done = at + 1
+    row.sent = std.num.max(row.sent, row.done)
+}
+
+/// The same refusal, with what it is about.
+priv fn vmix_named_refusal(name: str, why: ApiError) -> ApiError {
+    match why {
+        .CommandRejected { code, message, current_revision, retryable } => .CommandRejected {
+            code: code.clone(), message: "${name}: ${message}", current_revision, retryable },
+        .Unauthorized { detail } => .Unauthorized { detail: "${name}: ${detail}" },
+        .Internal { detail } => .Internal { detail: "${name}: ${detail}" },
+        _ => .Unavailable { detail: "${name}: ${why.message()}" },
+    }
+}
+
+fn VmixRow.count(mut row: VmixRow, answer: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) fails { ApiError } {
     match answer {
         .Err(why) => fail api_error_from_authority(why),
         .Ok(result) => {
             if result is .Accepted { revision, .. } {
                 row.done += 1
+                row.accepted += 1
                 row.sent = std.num.max(row.sent, row.done)
                 row.revision = std.num.max(row.revision, revision)
             }
