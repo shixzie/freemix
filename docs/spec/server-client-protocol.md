@@ -5688,6 +5688,11 @@ implementation). Each part adds its sentence here when it lands.
   sound gets there within that frame, without a step. The sound of every other
   output fades with Program. Its picture does so while it shows Program or, in a
   grid, in the Program cells; mix 2 and up fade the picture in their own length.
+- A row of the script desk whose WebAssembly module could not be read just now
+  has the `issue` `script_module_unread` (RC-011), and `SetScript` names the
+  same word for `source`. The daemon reads the file again at growing intervals.
+  `script_module_damaged` is left for a file that was read and is not the
+  module.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
