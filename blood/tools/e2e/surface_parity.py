@@ -268,7 +268,8 @@ def judge(plan, seen, holes=0):
             elif ahead != 1:
                 wrong.append("a movie goes back at picture %d: %d, then %d" % (i, seen[i - 1][1], seen[i][1]))
     if repeats > holes:
-        off += repeats - holes
+        # A late picture is both: the one before stands in its place, and then its number is missing.
+        off = max(off, repeats - holes)
         where.append("%d pictures repeat the one before, and the daemon left out %d ticks" % (repeats, holes))
     # Every movie goes on by one picture a tick, on air or not. So a cut goes to the next number, but for how far apart the two
     # movies started. That is the same at every cut between them, and there and back it is nothing.
@@ -427,6 +428,7 @@ def self_test():
     expect("a mixed picture at a cut", film[:first] + [(None, 0, (grey[1] + grey[2]) / 2)] + film[first:])
     expect("a picture that is left out at a cut", film[:first] + film[first + 1:], off=1)
     expect("a picture that is left out between two cuts", film[:first + 3] + film[first + 4:], off=1)
+    expect("a late picture, the one before in its place,", film[:first + 3] + [film[first + 2]] + film[first + 4:], off=1)
     expect("the same with another input on Program for one picture", film[:first + 3] + [(MARK[3], film[first + 3][1], grey[3])] + film[first + 5:])
     twice = film[:first] + film[first - 1:]
     expect("a picture that is there twice", twice, off=1)
