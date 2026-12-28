@@ -36,7 +36,7 @@ priv struct SurfaceCameraControl { note: bool, channel: u8, number: u8 }
 @derive(Copy)
 priv struct SurfaceCameraState { down: bool = false, echo_ms: u64 = 0 }
 
-priv struct SurfaceCameraDevice { generation: Option<u64> = .None, parser: MidiParser, late: bool = false }
+priv struct SurfaceCameraDevice { generation: Option<u64> = .None, parser: MidiParser }
 
 pub struct SurfaceCameras {
     pub hands: CameraHands
@@ -44,6 +44,9 @@ pub struct SurfaceCameras {
     priv rows: Vec<SurfaceCameraRow>
     priv states: Vec<SurfaceCameraState>
     priv devices: Vec<SurfaceCameraDevice>
+    /// The bytes that come now may have waited since before a stall.
+    priv late: bool = false
+    priv heard: bool = false
 }
 
 /// Motion needs what a take needs, as the camera can be on air. Keeping a
@@ -91,11 +94,12 @@ pub fn SurfaceCameras.connection(mut c: SurfaceCameras, device: u64, generation:
     c.let_go(device)
 }
 
-/// Call for every read, before `receive`. `stood`: the daemon did not look at
-/// its devices for longer than a press counts. What waited is then late, until
-/// a read finds nothing more.
-pub fn SurfaceCameras.pace(mut c: SurfaceCameras, device: u64, stood: bool, empty: bool) {
-    if device < c.devices.len() { c.devices[device].late = !empty && (stood || c.devices[device].late) }
+/// Call before each round of reads. `stood`: the daemon did not look at its
+/// devices for longer than a press counts. What waited is then late, until a
+/// round finds nothing more on any of them: they share one queue.
+pub fn SurfaceCameras.pace(mut c: SurfaceCameras, stood: bool) {
+    c.late = stood || (c.late && c.heard)
+    c.heard = false
 }
 
 /// A lamp on the same note may come back as a press, which must move nothing.
@@ -115,6 +119,7 @@ pub fn SurfaceCameras.sent(mut c: SurfaceCameras, message: SurfaceMessage, now_m
 pub fn SurfaceCameras.receive(mut c: SurfaceCameras, device: u64, generation: u64, bytes: [u8], now_ms: u64) -> Vec<SurfaceCameraEdge> {
     let out: Vec<SurfaceCameraEdge> = []
     if c.rows.is_empty() || device >= c.devices.len() || c.devices[device].generation != .Some(generation) { return out }
+    c.heard = true
     for item in c.devices[device].parser.feed(bytes) {
         let .Ok(message) = item else { continue }
         let (control, pressed) = match message {
@@ -136,7 +141,7 @@ pub fn SurfaceCameras.receive(mut c: SurfaceCameras, device: u64, generation: u6
             c.states[i].down = pressed
             // The operator gave up long ago, and the camera may be on air now.
             // A stop is never too late, and neither is a release.
-            if pressed && c.devices[device].late && c.rows[i].act != .Stop {
+            if pressed && c.late && c.rows[i].act != .Stop {
                 c.stats.late += 1
                 break
             }

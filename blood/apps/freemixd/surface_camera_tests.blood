@@ -210,33 +210,88 @@ test "surface cameras: the camera and the kept position of an input come from th
     assert surface_camera_shown(show, ids[1].value) == .Some((ids[3].value, .Some(.At { pan: 5, tilt: -6, zoom: .Some(7) })))
 }
 
-test "surface cameras: what was pressed while the reactor stood still moves nothing, and a release in it still sends its stop" {
-    let core = su_core()
-    let config = suc_config()?
-    provide { std.sys.Stdio.Capture, SuCables, PhWire.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
-        provide { PhNet } {
-            provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
-                provide { SurfaceBook.Off, SucEyes(core) } {
-                    provide { ControlSurface.Live(config) } {
-                        assert freemix.ptz.PtzDesk.open()? == 1 && ControlSurface.open()? == 1
-                        let _ = ph_look(core, 0)
-                        suc_until(0, 100)
-                        SuMidi.play([0x90u8, 1, 100])
-                        suc_until(110, 200)
-                        assert PhWire.pan() == -24
-                        // Three seconds without a turn, while the camera's worker runs on: up, then the other way, still held.
-                        SuMidi.play([0x80u8, 1, 0, 0x90, 6, 100])
-                        let now: u64 = 210
-                        while now < 3_200 { freemix.ptz.PtzDesk.poll_once(now); now += 10 }
-                        assert PhWire.pan() == 0
-                        suc_until(3_200, 4_000)
-                        let cameras = ControlSurface.report().cameras
-                        assert PhWire.pan() == 0 && cameras.late == 1 && cameras.stops == 1
-                        SuMidi.play([0x80u8, 6, 0, 0x90, 6, 100])
-                        suc_until(4_010, 4_100)
-                        assert PhWire.pan() == 24 && ControlSurface.report().cameras.late == 1
-                        ControlSurface.close()
+/// A turn of the server up to the surfaces: 10 ms of work, but three seconds in
+/// turn `at`, in which `bytes` arrive. The camera's worker has its own thread
+/// and runs on.
+priv layer SucStall(at: u64, bytes: Vec<u8>): http.Ticker needs { SuMidi, SuStage, freemix.ptz.PtzDesk, std.sys.Clock, std.sys.Clock.TestControl } {
+    let turns: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let turn = turns.with { mut t =>
+            t += 1
+            t
+        }
+        if turn == at { SuMidi.play(bytes.view_of()) }
+        for _ in 0..(if turn == at { 300u64 } else { 1 }) {
+            std.sys.Clock.Test.advance(std.time.millis(10))
+            freemix.ptz.PtzDesk.poll_once(ptz_now())
+        }
+        SuStage.tick(turn)
+        .Continue
+    }
+}
+
+/// The server reads the time once, before its turn.
+priv fn suc_serve(turns: u64) needs { http.Ticker, std.sys.Clock } {
+    for _ in 0..turns { let _ = http.Ticker.on_tick(ptz_now()) }
+}
+
+test "surface cameras: a press during a stalled turn of the server moves nothing, and a release in it still sends its stop" {
+    // Without and with a button held before: up, then the other way, still held.
+    for (before, during, stops) in [([0x80u8, 1, 0].to_vec(), [0x90u8, 6, 100].to_vec(), 0u64), ([0x90u8, 1, 100].to_vec(), [0x80u8, 1, 0, 0x90, 6, 100].to_vec(), 1)] {
+        let core = su_core()
+        let config = suc_config()?
+        provide { std.sys.Stdio.Capture, std.sys.Clock.Test, SuCables, PhWire.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            provide { PhNet } {
+                provide { SuAuthority(core), freemix.ptz.PtzDesk.Live(freemix.ptz.PtzConfig { run: 5, grants: ph_grants(1) }) } {
+                    provide { SurfaceBook.Off, SucEyes(core) } {
+                        provide { ControlSurface.Live(config), SucStall(41, during.clone()) } {
+                            provide { SurfaceTicker } {
+                                assert freemix.ptz.PtzDesk.open()? == 1 && ControlSurface.open()? == 1
+                                let _ = ph_look(core, ptz_now())
+                                suc_serve(20)
+                                SuMidi.play(before.view_of())
+                                suc_serve(20)
+                                assert PhWire.pan() == (if stops == 0 { 0 } else { -24 })
+                                suc_serve(1)
+                                assert PhWire.pan() == 0
+                                suc_serve(40)
+                                let cameras = ControlSurface.report().cameras
+                                assert PhWire.pan() == 0 && cameras.late == 1 && cameras.stops == stops
+                                // The same button counts again once it was released.
+                                SuMidi.play([0x80u8, 6, 0, 0x90, 6, 100])
+                                suc_serve(10)
+                                assert PhWire.pan() == 24 && ControlSurface.report().cameras.late == 1
+                                ControlSurface.close()
+                            }
+                        }
                     }
+                }
+            }
+        }
+    }
+}
+
+test "control surface: a cut that was pressed during a stalled turn of the server never goes on air" {
+    let config = su_config()?
+    let core = su_core()
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuAuthority(core), freemix.ptz.PtzDesk.Off } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config), SucStall(6, b"\x90\x3D\x7F\x90\x3D\x00".to_vec()) } {
+                provide { SurfaceTicker } {
+                    let _ = ControlSurface.open()?
+                    suc_serve(3)
+                    assert osc_save(1, "cut-to", .Input(freemix.protocol.WireInputId { value: 2 }), true)? > 0
+                    suc_serve(2)
+                    let program = SuStage.view().program
+                    assert program != .Some(freemix.types.InputId { value: 2 })
+                    let before = ControlSurface.report()
+                    suc_serve(10)
+                    let after = ControlSurface.report()
+                    assert SuStage.view().program == program && after.accepted == before.accepted && after.input.dropped == before.input.dropped + 1
+                    // Pressed now, it cuts.
+                    SuMidi.play(b"\x90\x3D\x7F\x90\x3D\x00")
+                    suc_serve(3)
+                    assert SuStage.view().program == .Some(freemix.types.InputId { value: 2 })
                 }
             }
         }
