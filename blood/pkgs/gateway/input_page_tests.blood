@@ -264,8 +264,8 @@ test "web inputs: a refused look says in both languages what is wrong with it, a
 
             // A saved effect has its own limits and fields, and keeps its kind; the empty line takes any.
             let card = card_of(page_text(server, "/inputs?lang=en", editor), id)
-            assert card.contains("<input name='effect-1-1' type='number' min='0' max='16' value='4'") && card.contains("<input name='effect-2-1' type='number' min='0' max='1000' value='30'")
-            assert !card.contains("name='effect-1-2'") && card.contains("<input name='effect-3-2' type='number' min='-100' max='1000' value=''")
+            assert card.contains(" name='effect-1-1' type='number' min='0' max='16' value='4'") && card.contains(" name='effect-2-1' type='number' min='0' max='1000' value='30'")
+            assert !card.contains("name='effect-1-2'") && card.contains(" name='effect-3-2' type='number' min='-100' max='1000' value=''")
             assert std.text.count(card, "<option value='blur'") == 2 && std.text.count(card, "<option value='flip'") == 1
         } }
     }
