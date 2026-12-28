@@ -98,6 +98,16 @@ Guest invitations are random, short-lived, single-slot credentials. Admission,
 device permissions, chat, return feeds, and data-channel controls are separate
 authorizations. WebRTC uses encrypted media; TURN credentials are ephemeral.
 
+When a guest withdraws the microphone or is muted or removed, when the room is
+closed or the guest's connection ends, nothing more of that guest's own sound is
+played from that tick on, and nothing captured later ever is. What was already
+mixed, said while the guest still agreed, is not taken back:
+
+- With a delay of N ms on a bus, the guest is heard on that bus for N ms more.
+- A mix that feeds back into Program carries the guest for one or two ticks more.
+
+Emptying either would take everybody off the air.
+
 Browser inputs run in isolated profiles/processes. Their network policy can
 block loopback, RFC1918, metadata-service, and file access. Downloads, popups,
 camera/microphone, clipboard, and arbitrary protocol handlers are denied unless
