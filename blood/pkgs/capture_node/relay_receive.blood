@@ -374,6 +374,17 @@ priv fn relay_attend(mut d: RelayDesk, want: u64, now_ns: u64) {
     }
 }
 
+/// The node that offers this source, its offer, and whether its grant allows it.
+priv fn relay_pick(d: RelayDesk, choice: RelayChoice) -> Option<(u64, RelayOffer, bool)> {
+    let picked: Option<(u64, RelayOffer, bool)> = .None
+    for i in 0..d.peers.len() {
+        let .Some(m) = d.peers[i].member else { continue }
+        if m.grant.node_id != choice.node_id { continue }
+        for o in m.offers { if o.key == choice.key { picked = .Some((i, o.clone(), m.grant.sources.contains(o.source))) } }
+    }
+    picked
+}
+
 /// Asks for every wanted source its node offers and its grant allows.
 priv fn relay_open_wants(mut d: RelayDesk, now_ns: u64) {
     for i in 0..d.wants.len() {
@@ -383,22 +394,7 @@ priv fn relay_open_wants(mut d: RelayDesk, now_ns: u64) {
         }
         if now_ns < d.wants[i].retry_ns { continue }
         let choice = d.wants[i].choice.clone()
-        let place: Option<u64> = .None
-        let picked: Option<RelayOffer> = .None
-        let allowed = false
-        for j in 0..d.peers.len() {
-            if d.peers[j].member is .Some(m) {
-                if m.grant.node_id != choice.node_id { continue }
-                for o in m.offers {
-                    if o.key != choice.key { continue }
-                    place = .Some(j)
-                    picked = .Some(o.clone())
-                    allowed = m.grant.sources.contains(o.source)
-                }
-            }
-        }
-        let .Some(p) = place else { continue }
-        let .Some(offer) = picked else { continue }
+        let .Some((p, offer, allowed)) = relay_pick(d, choice) else { continue }
         let format: Option<freemix.io.CaptureFormat> = if choice.picture {
             freemix.io.capture_negotiate(offer.formats.clone(), .None, choice.target)
         } else { .None }
