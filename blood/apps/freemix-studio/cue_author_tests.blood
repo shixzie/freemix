@@ -463,7 +463,7 @@ test "cue author desk: Preview, overlay off and both ways of Fade to Black are r
     ]
     for row in rows {
         let form = ca_step_form(row.0)
-        assert form.kind == row.1 && CA_KINDS.contains(form.kind) && !ca_switched(form.kind) && ca_step_read(form) == .Ok(row.0.clone())
+        assert form.kind == row.1 && CA_KINDS.to_vec().contains(form.kind) && !ca_switched(form.kind) && ca_step_read(form) == .Ok(row.0.clone())
         assert ca_step_text(form, [(7, "Camera")], .En) == row.2 && ca_step_text(form, [(7, "Camera")], .Es) == row.3
         assert ca_targeted(form.kind) == (row.1 == .Preview) && ca_firsted(form) == (row.1 != .Preview)
         // As a new step it can be saved at once.

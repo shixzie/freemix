@@ -69,7 +69,9 @@ priv fn cue_settle_show(mut show: ShowState, frames: u64) {
 
 /// What a GO of `cue`, or of the one on standby, on `frame` leads to. `Err`
 /// is the refusal the GO itself would get. The timers that run already are
-/// left out: they are no part of this GO.
+/// left out: they are no part of this GO. A pressed GO has one frame more than
+/// this, so a selection after a wait one frame shorter than the fade before it
+/// is said to be refused and is not.
 pub fn forecast_cue(show: ShowState, list: u64, cue: Option<u64>, frame: u64, selected: Option<freemix.types.InputId> = .None,
     public_only: bool = false) -> Result<CueForecast, freemix.command.Rejection> {
     let draft = show.clone()
