@@ -236,6 +236,24 @@ pub fn vmix_execute(caller: freemix.ingress.CallerContext, snapshot: freemix.pro
     row.finish(mut presets)?
 }
 
+/// Refuses what this caller, or this address, may not begin. `kept`: the call came through a vMix listener.
+priv fn vmix_may_begin(caller: freemix.ingress.CallerContext, revision: u64, call: VmixCall, kept: bool) fails { ApiError } {
+    // Those desks time their work with the clock of the vMix listeners.
+    if !kept && call.op is .MultiCorder(_) | .Browser(_) | .PtzDrive(_, _, _, _) | .PtzFocus(_) | .PtzRecall | .PtzStop | .PtzHome | .PtzVirtual(.Go) | .Replay(_)
+        | .SlowMotion | .SaveDelay | .VolumeFade(_) | .LayerSwap(_) | .DelayRecord(_) | .Fullscreen(_) {
+        fail vmix_unavailable("this function needs the vMix listener")
+    }
+    // Also where nothing would have to change, as with an overlay that is off.
+    if caller.role is .Viewer {
+        fail ApiError.CommandRejected { code: "forbidden", message: "caller role is not authorized for this command",
+            current_revision: revision, retryable: false }
+    }
+    // These stay here, so no authority asks who sets them. Later cuts obey them.
+    if call.op is .TransitionEffect(_) | .TransitionDuration(_) | .DynamicInput(_) | .DynamicValue(_) && !caller.role.allows_transition() {
+        fail vmix_denied("not authorized to set what later functions use")
+    }
+}
+
 /// Understands one call on the show as it is, and does all of it that is no command to the authority. The commands
 /// are in the row, and nothing of them is sent yet.
 pub fn vmix_start(caller: freemix.ingress.CallerContext, snapshot: freemix.protocol.SnapshotMessage, state: VmixCompatState,
@@ -243,20 +261,7 @@ pub fn vmix_start(caller: freemix.ingress.CallerContext, snapshot: freemix.proto
     // Whoever's token it is, what comes in here is a vMix panel or program.
     let job = VmixJob { caller: freemix.ingress.CallerContext { via: .Some(.Vmix), ..caller }, snapshot: snapshot.clone(), state: state.clone(), call: call.clone(), id: id.clone(), now_ms, revision: snapshot.revision }
     if call.also is .Some(other) { job.call.also = .Some(freemix.ingress.CallerContext { via: .Some(.Vmix), ..other }) }
-    // Those desks time their work with the clock of the vMix listeners.
-    if !presets.kept && call.op is .MultiCorder(_) | .Browser(_) | .PtzDrive(_, _, _, _) | .PtzFocus(_) | .PtzRecall | .PtzStop | .PtzHome | .PtzVirtual(.Go) | .Replay(_)
-        | .SlowMotion | .SaveDelay | .VolumeFade(_) | .LayerSwap(_) | .DelayRecord(_) | .Fullscreen(_) {
-        fail vmix_unavailable("this function needs the vMix listener")
-    }
-    // Also where nothing would have to change, as with an overlay that is off.
-    if caller.role is .Viewer {
-        fail ApiError.CommandRejected { code: "forbidden", message: "caller role is not authorized for this command",
-            current_revision: snapshot.revision, retryable: false }
-    }
-    // These stay here, so no authority asks who sets them. Later cuts obey them.
-    if call.op is .TransitionEffect(_) | .TransitionDuration(_) | .DynamicInput(_) | .DynamicValue(_) && !caller.role.allows_transition() {
-        fail vmix_denied("not authorized to set what later functions use")
-    }
+    vmix_may_begin(caller, snapshot.revision, call, presets.kept)?
     // A dynamic slot stands for the input that a client put there.
     for parameter in mut job.call.parameters {
         for i in 0..4 {
@@ -285,6 +290,37 @@ pub fn vmix_start(caller: freemix.ingress.CallerContext, snapshot: freemix.proto
     move row
 }
 
+priv fn vmix_quick_play(mut job: VmixJob, snapshot: freemix.protocol.SnapshotMessage, presets: VmixPresets) needs { freemix.ingress.Authority } fails { ApiError } {
+    let input = job.input()?
+    if (snapshot.inputs.any { row => row.input == input && row.movie }) { job.send(.Media { input, operation: .Play })? }
+    vmix_button(mut job, presets, 0)?
+}
+
+/// What a transition button does from now on.
+priv fn vmix_keep_effect(job: VmixJob, mut presets: VmixPresets, slot: u8) fails { ApiError } {
+    if !presets.kept { fail vmix_unavailable("transition buttons are not kept on this address") }
+    match vmix_parse_transition_effect(job.value()?) {
+        .Some(.Cut) => presets.cuts[slot.to_u64() - 1] = true,
+        .Some(.Mix(kind)) => {
+            presets.cuts[slot.to_u64() - 1] = false
+            presets.effects[slot.to_u64() - 1] = kind
+        }
+        _ => fail vmix_bad("unknown transition"),
+    }
+}
+
+priv fn vmix_keep_input(job: VmixJob, mut presets: VmixPresets, slot: u8) fails { ApiError } {
+    if !presets.kept { fail vmix_unavailable("dynamic inputs are not kept on this address") }
+    let value = job.value()?
+    if !value.is_empty() { let _ = job.find(value)? }
+    presets.inputs[slot.to_u64() - 1] = value
+}
+
+priv fn vmix_keep_value(job: VmixJob, mut presets: VmixPresets, slot: u8) fails { ApiError } {
+    if !presets.kept { fail vmix_unavailable("dynamic values are not kept on this address") }
+    presets.values[slot.to_u64() - 1] = job.value()?
+}
+
 /// `call` as it came; the job has it with the dynamic values in their places.
 priv fn vmix_carry_out(mut job: VmixJob, snapshot: freemix.protocol.SnapshotMessage, state: VmixCompatState, call: VmixCall,
     mut presets: VmixPresets) needs { VmixHost } fails { ApiError } {
@@ -299,11 +335,7 @@ priv fn vmix_carry_out(mut job: VmixJob, snapshot: freemix.protocol.SnapshotMess
             vmix_take(mut job, .Some(kind), millis)?
         }
         .TransitionButton(slot) => vmix_button(mut job, presets, slot.to_u64() - 1)?,
-        .QuickPlay => {
-            let input = job.input()?
-            if (snapshot.inputs.any { row => row.input == input && row.movie }) { job.send(.Media { input, operation: .Play })? }
-            vmix_button(mut job, presets, 0)?
-        }
+        .QuickPlay => vmix_quick_play(mut job, snapshot, presets)?,
         .ActiveInput | .CutDirect => vmix_direct(mut job)?,
         .PreviewInput => {
             let input = job.input()?
@@ -320,31 +352,13 @@ priv fn vmix_carry_out(mut job: VmixJob, snapshot: freemix.protocol.SnapshotMess
             let duration_frames = api_ms_to_frames(DEFAULT_TRANSITION_MILLIS, snapshot.frame_rate)?
             job.send(.SetFadeToBlack { active: !snapshot.desired_fade_to_black.target_active, duration_frames })?
         }
-        .TransitionEffect(slot) => {
-            if !presets.kept { fail vmix_unavailable("transition buttons are not kept on this address") }
-            match vmix_parse_transition_effect(job.value()?) {
-                .Some(.Cut) => presets.cuts[slot.to_u64() - 1] = true,
-                .Some(.Mix(kind)) => {
-                    presets.cuts[slot.to_u64() - 1] = false
-                    presets.effects[slot.to_u64() - 1] = kind
-                }
-                _ => fail vmix_bad("unknown transition"),
-            }
-        }
+        .TransitionEffect(slot) => vmix_keep_effect(job, mut presets, slot)?,
         .TransitionDuration(slot) => {
             if !presets.kept { fail vmix_unavailable("transition buttons are not kept on this address") }
             presets.millis[slot.to_u64() - 1] = vmix_whole(job.value()?, 1, MAX_TRANSITION_MILLIS.to_u64())?.to_u32()
         }
-        .DynamicInput(slot) => {
-            if !presets.kept { fail vmix_unavailable("dynamic inputs are not kept on this address") }
-            let value = job.value()?
-            if !value.is_empty() { let _ = job.find(value)? }
-            presets.inputs[slot.to_u64() - 1] = value
-        }
-        .DynamicValue(slot) => {
-            if !presets.kept { fail vmix_unavailable("dynamic values are not kept on this address") }
-            presets.values[slot.to_u64() - 1] = job.value()?
-        }
+        .DynamicInput(slot) => vmix_keep_input(job, mut presets, slot)?,
+        .DynamicValue(slot) => vmix_keep_value(job, mut presets, slot)?,
         .Stinger(slot) => vmix_stinger(mut job, slot)?,
         .Overlay(channel, act) => vmix_overlay(mut job, channel, act)?,
         .OverlayPreview(channel) => vmix_overlay_preview(mut job, channel)?,
