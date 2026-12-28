@@ -554,6 +554,7 @@ priv fn failure_text(f: freemix.replay.RecordExportFailure) -> str {
         .Sink { detail } => if detail == "output already exists" { "the file already exists" }
             else if detail.contains("music: ") { "the music file cannot be read, or ends before its out point" } else { "the encoder or its file failed" },
         .Unresolved { output_frame, .. } => "frame ${output_frame} is not recorded",
+        .SoundUnreadable { event, input } => no_sound_text(event, input),
         .UnplannedSegment { output_frame, .. } => "the recording changed at frame ${output_frame}",
         _ => "recorded media is no longer available",
     }

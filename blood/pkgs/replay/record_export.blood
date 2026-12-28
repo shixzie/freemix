@@ -14,6 +14,8 @@ pub enum RecordExportFailure {
     Unresolved { output_frame: u64, detail: str }
     /// The host's encoder or writer failed.
     Sink { detail: str }
+    /// The sound that the reel takes from `input` cannot be read for this event.
+    SoundUnreadable { event: EventId, input: u64 }
 }
 
 @derive(Eq, Show, std.Json)
@@ -422,6 +424,18 @@ pub fn RecordExportQueue.fail_sink(
         "export sink failed (${detail.len()} byte detail omitted)"
     } else { detail.clone() }
     finish_job(mut queue, index, RecordExportState.Failed(RecordExportFailure.Sink { detail: bounded }), mut catalog)
+}
+
+/// Fails an active job because a clip would have been silent without anybody having asked for it.
+pub fn RecordExportQueue.fail_sound(
+    mut queue: RecordExportQueue,
+    id: ExportJobId,
+    event: EventId,
+    input: u64,
+    mut catalog: RollingSegmentCatalog,
+) -> () fails { RecordExportError } {
+    let index = active_job_index(queue, id)?
+    finish_job(mut queue, index, RecordExportState.Failed(RecordExportFailure.SoundUnreadable { event, input }), mut catalog)
 }
 
 /// Fails every active job whose media disappeared, for example after a disk was

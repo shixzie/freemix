@@ -178,7 +178,7 @@ priv fn decoded_samples(s: ReplayStore, camera: freemix.replay.CameraId, first: 
             if stop <= first { continue }
             let .Some(frame) = r.frame_of(offset) else { continue }
             let .Some(i) = decoded_index(s, r.segment, frame) else {
-                // Broken sound is silence; the picture reports it.
+                // Broken sound is silence. The picture reports it, or `check_chosen_sound` does.
                 if is_broken(s, r.segment, frame) { continue }
                 fail ReplayIoError.NotReady { camera, at_ns: r.time_at(offset) }
             }
@@ -196,6 +196,54 @@ priv fn decoded_samples(s: ReplayStore, camera: freemix.replay.CameraId, first: 
 /// How far around a moment a pitch-corrected voice may read.
 pub const DECODE_VOICE_NS: i64 = 200_000_000
 
+/// The camera and the time whose sound a clip may read for one output frame.
+priv fn sound_needed(reel: freemix.replay.CompiledReel, layer: freemix.replay.ReelLayer, policy: freemix.replay.AudioPolicy)
+    -> Option<(freemix.replay.CameraId, i64, i64)> {
+    let clip = reel.clips[layer.plan.clip_index]
+    let real_time = clip.speed.is_real_time() && !clip.reverse
+    if !clip.program_audio || (!real_time && policy.variable_speed == .Mute) { return .None }
+    let camera = match policy.source {
+        .FollowAngle => clip.sound_camera(),
+        .Camera(id) => id,
+        .Muted => return .None,
+    }
+    let margin = if policy.variable_speed == .PitchCorrect { DECODE_VOICE_NS } else { 0 }
+    // One output frame lasts at most a second and a clip plays at most at the speed it was given.
+    let span = 1_000_000_000 * reel.frame_rate.denominator / reel.frame_rate.numerator + 1_000_000
+    let wide = (span * clip.speed.numerator / clip.speed.denominator).to_i64() + 1_000_000
+    let here = layer.plan.target_ns
+    let from = std.num.max<i64>(here - margin - if clip.reverse { wide } else { 1_000_000 }, clip.source.start_ns)
+    let to = std.num.min<i64>(here + margin + if clip.reverse { 1_000_000 } else { wide }, clip.source.end_ns)
+    .Some((camera, from, to))
+}
+
+/// A frame in `[from_ns, to_ns)` could not be decoded, so its sound is silence.
+priv fn sound_is_broken(s: ReplayStore, camera: freemix.replay.CameraId, from_ns: i64, to_ns: i64) -> bool {
+    for b in s.decoded.broken {
+        let .Some(r) = freemix.replay.ReplayState.recording(s.state, freemix.replay.SegmentId { value: b.segment }) else { continue }
+        if freemix.replay.recorded_camera(r.input) != .Some(camera) { continue }
+        let at = r.offset_of(b.frame)
+        if r.time_at(at) < to_ns && r.time_at(at + 1) > from_ns { return true }
+    }
+    false
+}
+
+/// Refuses a frame whose sound was chosen for the reel and cannot be decoded. Broken sound of the angle
+/// itself is told by its picture.
+priv fn check_chosen_sound(
+    s: ReplayStore, reel: freemix.replay.CompiledReel, frame: freemix.replay.ReelFrame, policy: freemix.replay.AudioPolicy,
+) fails { ReplayIoError } {
+    if s.decoded.broken.is_empty() { return }
+    for layer in frame.layers {
+        let clip = reel.clips[layer.plan.clip_index]
+        if clip.sound_camera() == clip.angle { continue }
+        let .Some((camera, from, to)) = sound_needed(reel, layer, policy) else { continue }
+        if camera == clip.sound_camera() && sound_is_broken(s, camera, from, to) {
+            fail ReplayIoError.NoSound { event: clip.event_id, input: camera.input() }
+        }
+    }
+}
+
 /// What has to be decoded before one output frame can be rendered.
 priv fn decode_needed(
     s: ReplayStore, reel: freemix.replay.CompiledReel, frame: freemix.replay.ReelFrame, policy: freemix.replay.AudioPolicy,
@@ -206,20 +254,7 @@ priv fn decode_needed(
         if s.undecoded(layer.plan.camera_id, at_ns, at_ns + 1) is .Some(at) {
             return .Some(DecodeWant { camera: layer.plan.camera_id, at_ns: at, reverse: clip.reverse })
         }
-        let real_time = clip.speed.is_real_time() && !clip.reverse
-        if !clip.program_audio || (!real_time && policy.variable_speed == .Mute) { continue }
-        let camera = match policy.source {
-            .FollowAngle => clip.sound_camera(),
-            .Camera(id) => id,
-            .Muted => continue,
-        }
-        let margin = if policy.variable_speed == .PitchCorrect { DECODE_VOICE_NS } else { 0 }
-        // One output frame lasts at most a second and a clip plays at most at the speed it was given.
-        let span = 1_000_000_000 * reel.frame_rate.denominator / reel.frame_rate.numerator + 1_000_000
-        let wide = (span * clip.speed.numerator / clip.speed.denominator).to_i64() + 1_000_000
-        let here = layer.plan.target_ns
-        let from = std.num.max<i64>(here - margin - if clip.reverse { wide } else { 1_000_000 }, clip.source.start_ns)
-        let to = std.num.min<i64>(here + margin + if clip.reverse { 1_000_000 } else { wide }, clip.source.end_ns)
+        let .Some((camera, from, to)) = sound_needed(reel, layer, policy) else { continue }
         if s.undecoded(camera, from, to) is .Some(at) { return .Some(DecodeWant { camera, at_ns: at, reverse: clip.reverse }) }
     }
     .None
