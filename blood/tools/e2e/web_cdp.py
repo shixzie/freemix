@@ -8,6 +8,8 @@ import chromium_start
 WORK = os.environ["FM_WORK"]
 BIN = os.environ["FM_BIN"]
 CHECKS = [0]
+# Requests of web_daemon.py sent once more, because the project's disk was slow.
+AGAIN = [0]
 
 
 class Failed(Exception):
@@ -397,7 +399,8 @@ def story(run):
         held.append(browser.close)
         print("browser %s" % browser.version, flush=True)
         line = run(browser, held)
-        print("PASS %s: %d checks, %s, %s" % (os.path.basename(sys.argv[0])[:-3], CHECKS[0], browser.version, line), flush=True)
+        again = ", %d requests repeated after a 503" % AGAIN[0] if AGAIN[0] or os.environ.get("FM_WEB_SERVER", "probe") != "probe" else ""
+        print("PASS %s: %d checks, %s, %s%s" % (os.path.basename(sys.argv[0])[:-3], CHECKS[0], browser.version, line, again), flush=True)
         code = 0
     except Failed as why:
         print("FAIL %s" % why, flush=True)

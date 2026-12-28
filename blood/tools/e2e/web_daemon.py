@@ -5,7 +5,7 @@ control link (freemix-web-probe --admin; Studio itself runs only on macOS), free
 A stall is a stopped process, a crash is SIGKILL.
 """
 import http.client, json, os, re, secrets, signal, ssl, subprocess, threading, time
-from web_cdp import BIN, MORE, WORK, Failed, free_port
+from web_cdp import AGAIN, BIN, MORE, WORK, Failed, free_port
 
 NAME = "mixer.local"        # what the certificate and the browser call this machine
 
@@ -122,6 +122,7 @@ class Daemon:
             if code != 503 or time.monotonic() > end:
                 break
             time.sleep(0.1)
+        AGAIN[0] += asked - 1
         if asked > 1:
             print("  info %s was asked %d times in %.2f s, then %d: the disk was slow" % (what, asked, time.time() - at / 1e6, code), flush=True)
         self.last = (code, got)
