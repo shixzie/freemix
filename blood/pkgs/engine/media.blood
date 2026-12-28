@@ -254,7 +254,11 @@ fn apply_media_settings(
     if reopen {
         drop_transport(mut show, input, mut events)
         renew_input_reader(mut show, row)
-        show.inputs[row].frozen = false
+        // The held picture was the old reader's, as when an input is closed.
+        if show.inputs[row].frozen {
+            show.inputs[row].frozen = false
+            events.push(EngineEvent.InputFrozenChanged { input, frozen: false })
+        }
     }
     show.inputs[row].playback = .Some(settings)
     events.push(EngineEvent.MediaSettingsChanged { input, settings })
