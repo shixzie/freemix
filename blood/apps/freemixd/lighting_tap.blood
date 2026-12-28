@@ -22,12 +22,13 @@ priv fn lighting_next(due_ms: u64, now_ms: u64, interval_ms: u64) -> u64 {
     if now_ms >= next { now_ms.saturating_add(interval_ms) } else { next }
 }
 
-priv fn lighting_due(mut tap: LightingTap, mut routes: Vec<PictureRoute>, now_ms: u64) {
-    let .Some(route) = tap.route else { return }
+/// The picture the lighting wants from this frame.
+priv fn lighting_due(mut tap: LightingTap, now_ms: u64) -> Option<PictureRoute> {
+    let .Some(route) = tap.route else { return .None }
     tap.wanted = now_ms >= tap.next_ms
-    if !tap.wanted { return }
+    if !tap.wanted { return .None }
     tap.next_ms = lighting_next(tap.next_ms, now_ms, tap.interval_ms)
-    if !routes.contains(route) { routes.push(route) }
+    .Some(route)
 }
 
 priv fn complete_route(mut live: MediaState, route: PictureRoute,

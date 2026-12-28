@@ -3,22 +3,22 @@ namespace freemixd_main
 test "lighting rate: the pixel output samples at the granted rate, whatever the rate of the show" {
     for (fps, hz, expected) in [(30u64, 25u64, 250u64), (60, 25, 250), (30, 30, 294), (60, 30, 294), (30, 40, 300), (60, 40, 400)] {
         let tap = LightingTap { route: .Some(.Bus(.Program)), interval_ms: (1_000 + hz - 1) / hz }
-        let routes: Vec<PictureRoute> = []
         let taken: u64 = 0
         let last: u64 = 0
         for frame in 0..fps * 10 {
             let now = 1_000 + frame * 1_000 / fps
-            lighting_due(mut tap, mut routes, now)
-            if tap.wanted {
+            if lighting_due(mut tap, now).is_some() {
+                assert tap.wanted
                 taken += 1
                 last = now
-            }
+            } else { assert !tap.wanted }
         }
         assert taken == expected
         // Nothing is made up for after a stop of five seconds.
-        for (later, due) in [(0u64, true), (tap.interval_ms - 1, false), (tap.interval_ms, true)] {
-            lighting_due(mut tap, mut routes, last + 5_000 + later)
-            assert tap.wanted == due
-        }
+        assert lighting_due(mut tap, last + 5_000) == .Some(.Bus(.Program))
+        assert lighting_due(mut tap, last + 5_000 + tap.interval_ms - 1).is_none()
+        assert lighting_due(mut tap, last + 5_000 + tap.interval_ms).is_some()
     }
+    let off = LightingTap {}
+    assert lighting_due(mut off, 1_000).is_none() && !off.wanted
 }
