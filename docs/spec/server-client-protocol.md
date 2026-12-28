@@ -1019,7 +1019,23 @@ import, besides the existing add, remove, rename, and reorder):
   reports a source going offline or coming back: `source_missing`,
   `source_changed`, `unsupported`, `decode_failed`, `tool_unavailable`
   (mapped from media faults; a media input that ticks again is back), and
-  `device_unavailable`, `network_unavailable` for the media plane. Offline
+  `device_unavailable`, `network_unavailable` for the media plane. A network
+  source says which of these it is: `login_refused`, `certificate_untrusted`,
+  `source_missing` (the server has no such stream, or none yet),
+  `tool_unavailable`, `unsupported`, or `network_unavailable` when nobody
+  answers or the connection is lost. An SRT server that refuses the passphrase
+  gives `login_refused`; many answer a wrong login, which SRT puts into the
+  stream ID, just as a stream that nobody sends, and then it is
+  `source_missing`. A refusal of the login that is only a server's words and no
+  number of the protocol (RTMP has none) makes the next tries rare, and never
+  ends them. `unsupported` is also said when an `https` address with a login
+  sends no stream but a page or a playlist: FFmpeg does not check the
+  certificates of a playlist's further connections, so the login goes no
+  further. The address of the stream itself helps, or for a playlist a name that
+  ends in `.m3u8` and `allow_unchecked_tls` in the login's file. How often a network source is tried again is its
+  `reconnect_attempts`, 0 unless the project says otherwise (`source admit NAME
+  network URL retries=N` in `freemix-cli`): then every one of these reasons
+  stays until the input is closed and opened. Offline
   is runtime state and never persisted.
 - Realization: a paused input holds its last frame (its media transport
   stops moving while it keeps its play state); a closed input releases its
@@ -5648,6 +5664,10 @@ implementation). Each part adds its sentence here when it lands.
   often a fault made the page's helper start again, and `last_fault`, the word
   of the last reason (`[a-z_]`, 32 bytes at most), kept after the page plays
   again (IN-013). An operator's own starts do not count.
+- An input's offline reason may be `LoginRefused` (`login_refused` in a
+  catalogue row) or `CertificateUntrusted` (`certificate_untrusted`): the server
+  of a network source refuses the login, or shows a certificate that nobody this
+  station trusts vouches for (IN-015).
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

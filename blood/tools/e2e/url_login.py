@@ -1,5 +1,5 @@
 """Opens protected streams of a real server through the reader and looks for the login everywhere. See url_login.sh."""
-import json, os, re, subprocess, sys, threading, time
+import json, os, re, shutil, subprocess, sys, threading, time
 from url_lib import *
 
 probe, work = sys.argv[1], sys.argv[2]
@@ -60,23 +60,68 @@ H, S = "http://127.0.0.1:8888/live/index.m3u8", "srt://127.0.0.1:8890"
 # (name, address, login, probe options, what must happen: a picture, or this reason)
 RTSP = [("login", R, login, ["--tcp"], None), ("no login", R, {}, ["--tcp"], "Denied"), ("wrong login", R, {**login, "password": "PLANTEDwrong"}, ["--tcp"], "Denied"),
     ("rtsps login", RS, {**login, **loose}, ["--tcp"], None), ("rtsps login without consent", RS, login, ["--tcp"], "InvalidSpec")]
-REST = [("rtmp token", M, query, [], None), ("rtmp no token", M, {}, [], "Denied"), ("rtmps token, our authority", MS, {**query, **ca}, [], None),
+REST = [("rtmp token", M, query, [], None), ("rtmp no token", M, {}, [], "Denied"),
+    # A server is not asked twice with a login that it refused, although it may be asked again for anything else.
+    ("rtmp wrong token, with retries", M, {"query": "user=PLANTEDuser&pass=PLANTEDwrong"}, ["--retries", "5"], "Denied"),
+    # This server hangs up without a word when there is no such stream. That is no refused login.
+    ("rtmp stream that nobody sends yet", M.replace("live", "later"), query, [], "Unreachable"), ("rtmps token, our authority", MS, {**query, **ca}, [], None),
     ("rtmps token, unknown authority", MS, query, [], "Untrusted"), ("hls login", H, login, [], None), ("hls no login", H, {}, [], "Denied"),
-    ("srt login and passphrase", S, srt, [], None), ("srt wrong passphrase", S, {**srt, "passphrase": "PLANTEDwrongone"}, [], "Unreachable"),
-    ("srt passphrase, wrong login", S, {**srt, "stream_id": "#!::m=request,r=live,u=x,s=PLANTEDy"}, [], "Unreachable")]
+    # This server has one answer for a wrong passphrase, a wrong login and a stream that nobody sends. It holds the one for
+    # a login back for a random time, to slow guessing down, and SRT stops waiting after 3 s: then nothing was heard.
+    ("srt login and passphrase", S, srt, [], None), ("srt wrong passphrase", S, {**srt, "passphrase": "PLANTEDwrongone"}, [], "NotFound"),
+    ("srt passphrase, wrong login", S, {**srt, "stream_id": "#!::m=request,r=live,u=x,s=PLANTEDy"}, [], "NotFound|Unreachable")]
 good = total = 0
 
 
-def table():
-    """Every command line and environment on the machine, but this script's and the sender's own."""
-    out = ""
-    for name in os.listdir("/proc"):
-        if name.isdigit() and int(name) != os.getpid():
-            for part in ("cmdline", "environ"):
-                try:
-                    out += open(f"/proc/{name}/{part}", errors="replace").read().replace("\0", " ") + "\n"
-                except OSError:
-                    pass
+# Many readers end within 30 ms, so looking at /proc now and then misses some. Each program that the reader starts by
+# this name writes down its own arguments and environment first, as the kernel gave them, and then becomes the real one.
+RECORDER = """#!/bin/sh
+cat /proc/$$/cmdline /proc/$$/environ </dev/null | tr '\\0\\n' '  ' >>'STARTS'/$$ || exit 97
+echo >>'STARTS'/$$ || exit 97
+exec 'REAL' "$@"
+"""
+starts, tools = f"{work}/starts", f"{work}/recorders"
+os.mkdir(tools)
+os.mkdir(starts)
+for name in ("ffmpeg", "ffprobe"):
+    with open(f"{tools}/{name}", "w") as f:
+        f.write(RECORDER.replace("STARTS", starts).replace("REAL", os.path.realpath(shutil.which(name))))
+    os.chmod(f"{tools}/{name}", 0o755)
+recorded = {**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"}
+
+
+def started():
+    """What the programs started since the last call were given, one line for each, and forgets it."""
+    lines = []
+    for name in os.listdir(starts):
+        with open(f"{starts}/{name}", errors="replace") as f:
+            lines += f.read().splitlines()
+        os.remove(f"{starts}/{name}")
+    return lines
+
+
+# The record has to show a login that is there, in either place, or it proves nothing.
+for args, env in ((["-user", "PLANTEDargument"], {}), ([], {"FM_LOGIN": "PLANTEDvariable"})):
+    subprocess.run(["ffmpeg", "-version", *args], env={**recorded, **env}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if not (len(shown := started()) == 1 and "PLANTED" in shown[0]):
+        sys.exit("url_login: the record of started programs does not show a planted login")
+
+
+def family(pid):
+    """A second look: the command lines and environments of the reader and all below it, whatever their names."""
+    out, todo = "", [pid]
+    while todo:
+        one = todo.pop()
+        for part in ("cmdline", "environ", f"task/{one}/children"):
+            try:
+                with open(f"/proc/{one}/{part}", errors="replace") as f:
+                    got = f.read()
+            except OSError:
+                continue
+            if part.startswith("task"):
+                todo += map(int, got.split())
+            else:
+                out += got.replace("\0", " ") + "\n"
     return out
 
 
@@ -86,16 +131,15 @@ def attempt(label, url, secret, options, want):
     with open("secret.json", "w") as f:
         json.dump(secret, f)
     child = subprocess.Popen([probe, url, "12", "--ticks", "45", "--retries", "0", "--secret", f"{work}/secret.json"] + options,
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    text, seen, ran = [], "", False
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=recorded)
+    text, seen = [], ""
     reader = threading.Thread(target=lambda: text.extend(child.stdout), daemon=True)
     reader.start()
     while child.poll() is None:
-        now = table()
-        ran = ran or "pipe:0" in now
+        now = family(child.pid)
         if "PLANTED" in now:
             seen = now
-        time.sleep(0.02)
+        time.sleep(0.1)
     reader.join(5)
     text = "".join(text)
     played = "ticks=45 images=45" in text
@@ -104,12 +148,16 @@ def attempt(label, url, secret, options, want):
     elif want == "any":
         right = not played and "ticks=0" in text and "Failed" in text
     else:
-        right = not played and want in text
-    clean = not seen and "PLANTED" not in text and (ran or want == "InvalidSpec")
-    ok = right and clean
+        right = not played and any(word in text for word in want.split("|"))
+    lines = started()
+    readers = sum("pipe:0" in line for line in lines)
+    # Without consent nothing may be started at all. A refused login is not tried again while this runs, whatever the retries.
+    count = readers == 0 if want == "InvalidSpec" else readers == 1 if want == "Denied" else readers > 0
+    clean = not seen and not any("PLANTED" in line for line in lines + [text])
+    ok = right and clean and count
     good += ok
-    said = (re.findall(r"(?:Failed|refused) SourceError\.(\w+)", text) or ["-"])[-1]
-    print(f"{'PASS' if ok else 'FAIL'} {label}: {'played' if played else 'reason ' + said}, login visible nowhere: {clean}"
+    said = (re.findall(r"(?:Failed|Recovering|refused)[^\n]*?SourceError\.(\w+)", text) or ["-"])[-1]
+    print(f"{'PASS' if ok else 'FAIL'} {label}: {'played' if played else 'reason ' + said}, login visible nowhere: {clean}, readers started: {readers}"
         + (" tls_unchecked" if "tls_unchecked=true" in text else ""), flush=True)
     if not ok:
         print("    " + text[-500:])
