@@ -1146,6 +1146,27 @@ fn studio_update_title_draft(
     }
 }
 
+priv fn studio_fade_settings(model: StudioModel, operation: freemix.protocol.FadeToBlackSettingsCommand) -> UiStep {
+    if studio_gate(model).control_refusal(.EditProject) is .Some(reason) {
+        return studio_step_refused(model, [switching_refusal_text(reason)])
+    }
+    if model.edit_locks_project { return studio_step_refused(model, [PROJECT_LOCKED_REASON]) }
+    if (try operation.validate()).is_err() { return studio_step_refused(model, ["A fade takes 1 to 3600 frames."]) }
+    let now = model.fade_settings
+    let same = match operation {
+        .Output { output, affected } => now.affects(output) == affected,
+        .OutputDuration { output, duration_frames } => now.duration(output) == duration_frames,
+        .Curve { curve } => now.curve == curve,
+    }
+    let known = match operation {
+        .Output { output, .. } | .OutputDuration { output, .. } => model.outputs.any { row => row.output.value == output.value },
+        .Curve { .. } => true,
+    }
+    if !known { return studio_step_refused(model, ["The selected output is unavailable."]) }
+    if same { return studio_step_refused(model, ["This Fade to Black setting is unchanged."]) }
+    studio_project_edit(model, .FadeToBlackSettings { operation: operation.clone() })
+}
+
 /// Pure root reducer. Never reads a clock, filesystem or socket.
 pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
     match msg {
@@ -2011,26 +2032,7 @@ pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
                 .None => .ClearLogicalOutput { slot },
             })
         }
-        .ConfigureFadeToBlack(operation) => {
-            if studio_gate(model).control_refusal(.EditProject) is .Some(reason) {
-                return studio_step_refused(model, [switching_refusal_text(reason)])
-            }
-            if model.edit_locks_project { return studio_step_refused(model, [PROJECT_LOCKED_REASON]) }
-            if (try operation.validate()).is_err() { return studio_step_refused(model, ["A fade takes 1 to 3600 frames."]) }
-            let now = model.fade_settings
-            let same = match operation {
-                .Output { output, affected } => now.affects(output) == affected,
-                .OutputDuration { output, duration_frames } => now.duration(output) == duration_frames,
-                .Curve { curve } => now.curve == curve,
-            }
-            let known = match operation {
-                .Output { output, .. } | .OutputDuration { output, .. } => model.outputs.any { row => row.output.value == output.value },
-                .Curve { .. } => true,
-            }
-            if !known { return studio_step_refused(model, ["The selected output is unavailable."]) }
-            if same { return studio_step_refused(model, ["This Fade to Black setting is unchanged."]) }
-            studio_project_edit(model, .FadeToBlackSettings { operation: operation.clone() })
-        }
+        .ConfigureFadeToBlack(operation) => studio_fade_settings(model, operation),
         .ConfigureLiveLan(settings) => {
             if studio_gate(model).control_refusal(.EditProject) is .Some(reason) {
                 return studio_step_refused(model, [switching_refusal_text(reason)])
