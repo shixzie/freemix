@@ -30,7 +30,7 @@ test "UVC PTZ: the flags of the kernel's own camera driver are accepted and faul
 }
 
 test "UVC PTZ: a reading between two steps is the nearest step, and one outside the travel is none" {
-    let .Some(axis) = v4l2_control_range(.Pan, uvc_pan_info(0x1080)) else { assert false; return }
+    let .Some(axis) = v4l2_control_range(.Pan, uvc_pan_info(0x80)) else { assert false; return }
     for (raw, step) in [(0i32, 0i32), (1234, 0), (1799, 0), (1801, 1), (3599, 1), (-1234, 0), (-1801, -1), (-3599, -1), (361000, 100), (-361000, -100)] {
         assert axis.read(v4l2_control(.Pan, raw)) == .Some(step)
     }
