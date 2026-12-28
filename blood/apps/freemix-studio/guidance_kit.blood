@@ -101,6 +101,9 @@ priv fn guide_bind_board(mut g: GuideDesk, l: GuideLists, b: Board) needs { Outp
     let s = b.panel.screens
     guide_pair(mut g, l, page, GUIDE_SCREEN_FIELDS, [s.slot, s.screen.view, s.source.view, s.guides.view, s.mode.view, s.scaling.view, s.hdr.view, s.projection.view])
     guide_bind(mut g, l, page, [s.edit.save, s.edit.reload, s.edit.clear])
+    let f = b.panel.fade
+    guide_pair(mut g, l, page, GUIDE_FADE_FIELDS, [f.output.view, f.change.view, f.frames])
+    guide_bind(mut g, l, page, [f.set])
 
     page = .Some(.Mixes)
     let m = b.mixes
@@ -297,6 +300,7 @@ priv fn guide_board_reason(b: Board, view: freemix.studio_admin.OutputView, page
         .Routing => {
             if c.tag >= SAVE_ROUTE && c.tag <= LOAD_ROUTE { return guide_edit_reason(gate, b.panel.routes.edit) }
             if c.tag >= SAVE_SCREEN && c.tag <= LOAD_SCREEN { return guide_edit_reason(gate, b.panel.screens.edit) }
+            if c.tag == SET_FADE && gate.is_empty() && !b.panel.fade.issue.is_empty() { return b.panel.fade.issue.clone() }
             other
         }
         .Mixes => {
@@ -430,6 +434,7 @@ priv fn guide_label_board(mut b: Board, l: freemix.ui.GuideLanguage) needs { Out
     guide_relist(mut b.panel.screens.hdr, l)
     guide_relist(mut b.panel.screens.projection, l)
     guide_relist(mut b.panel.screens.guides, l)
+    guide_relist(mut b.panel.fade.change, l)
     guide_relist(mut b.mixes.style, l)
     guide_relist(mut b.mixes.source, l)
     guide_relist(mut b.mixes.key, l)

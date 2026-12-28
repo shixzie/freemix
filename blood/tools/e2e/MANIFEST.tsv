@@ -118,7 +118,7 @@ browser_stuck.sh	freemixd,freemix-cli,freemix-browser	chromium	770	IN-013	browse
 catalogs_layout.sh	freemix-verify,freemix-web-probe	chromium	30	RC-016	languages	check	chromium
 catalogs_layout_daemon.sh	freemixd,freemix-cli,freemix-verify,freemix-web-probe	chromium	30	RC-016	languages	check	chromium
 deep_daemon.sh	freemixd,freemix-cli	-	80	SW-009	color	check	quiet
-fade_daemon.sh	freemixd,freemix-cli	-	20	SW-004	switcher	check	-
+fade_daemon.sh	freemixd,freemix-cli	-	20	SW-004	switcher	check	quiet
 vertical_daemon.sh	freemixd,freemix-cli	-	60	SW-015	switcher	check	-
 precompose_daemon.sh	freemixd,freemix-cli	-	60	SW-018	switcher	check	-
 modulation_daemon.sh	freemixd,freemix-cli	-	120	VJ-004,VJ-006	switcher	check	-

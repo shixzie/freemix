@@ -1,0 +1,64 @@
+namespace freemix.control
+
+test "fade settings: editors set outputs, lengths and the curve, clients follow, undo works and a restart keeps them" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "fades.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let p = pc_new_project()?
+        p.scenes = [freemix.model.Scene {}]
+        // The first output has the higher number: the wire goes up by number.
+        p.outputs = [freemix.model.Output { id: freemix.types.OutputId { value: 9 }, name: "Confidence" }, freemix.model.Output { name: "Studio" }]
+        let core = ControlCore.from_project(cfg, p)?
+        let _ = save_control_project(mut core)?
+        let orig = core.snapshot()
+        assert orig.fade_to_black_settings == freemix.protocol.FadeToBlackSettings {}
+        let nine = freemix.protocol.WireOutputId { value: 9 }
+        let one = orig.outputs[1].output
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(orig)
+        let editor = pc_caller(.Graphics)
+        let leave_out = pc_cmd("a", "a", .FadeToBlackSettings { operation: .Output { output: nine, affected: false } })
+        for role in [freemix.protocol.Role.Operator, .Replay, .Audio, .Viewer] {
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), leave_out, 1)?) == "forbidden"
+        }
+        let edits: Vec<freemix.protocol.FadeToBlackSettingsCommand> = [.Output { output: nine, affected: false }, .Output { output: one, affected: false },
+            .OutputDuration { output: nine, duration_frames: .Some(90) }, .OutputDuration { output: one, duration_frames: .Some(15) }, .Curve { curve: .Smoothstep }]
+        for i in 0..edits.len() {
+            let command = pc_cmd("e${i}", "e${i}", .FadeToBlackSettings { operation: edits[i] })
+            assert pc_accepted_revision(control_submit_at(mut core, editor, command, 2 + i)?) == i + 1
+        }
+        let want = freemix.protocol.FadeToBlackSettings {
+            excluded_outputs: [one, nine], curve: .Smoothstep,
+            output_durations: [freemix.protocol.FadeToBlackOutputDuration { output: one, duration_frames: 15 },
+                freemix.protocol.FadeToBlackOutputDuration { output: nine, duration_frames: 90 }],
+        }
+        assert core.snapshot().fade_to_black_settings == want
+        let gone = freemix.protocol.WireOutputId { value: 77 }
+        for operation in [freemix.protocol.FadeToBlackSettingsCommand.Output { output: gone, affected: false },
+            .OutputDuration { output: gone, duration_frames: .Some(5) }, .OutputDuration { output: one, duration_frames: .Some(3_601) }] {
+            let bad = pc_cmd("bad-${operation.token()}-${core.revision()}", "bad-${std.json.encode(operation)}", .FadeToBlackSettings { operation })
+            assert control_submit_at(mut core, editor, bad, 20)? is .Rejected { .. }
+        }
+        assert core.project_template.fade_to_black_excluded_outputs.len() == 2
+        assert recover_control_core(cfg, root)?.snapshot().fade_to_black_settings == want
+
+        let undo = pc_cmd("u", "u", .Undo { expected_edit: 5 })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, undo, 30)?) == 6
+        let undone = want.clone()
+        undone.curve = .Linear
+        let told = 0u64
+        for batch in core.events_page(0, 16).batches {
+            assert batch.events[0].event_type == "fade_to_black_settings_changed"
+            let _ = freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))?
+            replica.apply_durable_batch(batch)?
+            told += 1
+        }
+        assert told == 6 && replica.snapshot is .Some(view) && view.fade_to_black_settings == undone
+
+        let _ = save_control_project(mut core)?
+        let restored = recover_control_core(cfg, root)?
+        assert restored.snapshot().fade_to_black_settings == undone
+        // The renderer and the mixer read them from the project.
+        assert restored.project_template.fade_to_black_output_durations.len() == 2 && restored.project_template.fade_to_black_excluded_outputs.len() == 2
+    }
+}
