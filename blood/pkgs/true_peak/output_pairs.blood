@@ -1,0 +1,52 @@
+namespace freemix.true_peak
+
+// The limiters of a sound device with 1 to 16 channels (AU-005).
+//
+// Channels 1 and 2 have one limiter, 3 and 4 the next, and a last odd channel
+// one of its own. One gain for the whole device would let a loud bus on one
+// connector turn down Program on another; two sides of a pair move together.
+// Every channel is OUTPUT_LIMITER_DELAY late, with a ceiling and without.
+
+pub struct OutputPairs {
+    channels: u64
+    pairs: Vec<OutputLimiter>
+    /// One pair of the block, before and after its limiter.
+    raw: Vec<f32> = []
+    held: Vec<f32> = []
+}
+
+/// The ceiling holds from the first sample on.
+pub fn OutputPairs.new(ceiling_dbtp: Option<f64>, channels: u64) -> OutputPairs {
+    let pairs: Vec<OutputLimiter> = Vec.with_capacity((channels + 1) / 2)
+    // The interpolator's table is worked out once.
+    if channels >= 2 {
+        let first = OutputLimiter.new(ceiling_dbtp)
+        for _ in 1..channels / 2 { pairs.push(first.clone()) }
+        pairs.push(move first)
+    }
+    if channels % 2 == 1 { pairs.push(OutputLimiter.new(ceiling_dbtp, 1, 1)) }
+    OutputPairs { channels, pairs: move pairs }
+}
+
+/// Every pair goes to another ceiling, or to none, without a step.
+pub fn OutputPairs.set_ceiling(mut l: OutputPairs, ceiling_dbtp: Option<f64>) {
+    for one in mut l.pairs { one.set_ceiling(ceiling_dbtp) }
+}
+
+/// Interleaved frames in; each channel's samples out, from the front of its own `planes`, which must be as long as the block.
+/// Without a ceiling values over full scale and what is no number pass: the caller guards the device.
+pub fn OutputPairs.process(mut l: OutputPairs, block: [f32], mut planes: Vec<Vec<f32>>) {
+    if l.channels == 0 { return }
+    let frames = block.len() / l.channels
+    for p in 0..l.pairs.len() {
+        let first = p * 2
+        let wide = std.num.min<u64>(2, l.channels - first)
+        if wide == l.channels { l.pairs[p].process(block, mut l.held) } else {
+            l.raw.clear()
+            l.raw.reserve(frames * wide)
+            for f in 0..frames { for c in 0..wide { l.raw.push(block[f * l.channels + first + c]) } }
+            l.pairs[p].process(l.raw, mut l.held)
+        }
+        for c in 0..wide { for f in 0..frames { planes[first + c][f] = l.held[f * wide + c] } }
+    }
+}
