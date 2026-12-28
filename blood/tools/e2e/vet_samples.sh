@@ -27,5 +27,5 @@ done
 [ "$(ls "$FM_VET_SAMPLES" | wc -l)" = 12 ] || fail "LibreOffice did not write all files: $(tail -3 "$FM_WORK/office.log")"
 cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf /usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc "$FM_VET_SAMPLES/"
 cp tools/e2e/vet_scorebug.fmtitle "$FM_VET_SAMPLES/"
-grep -m1 'model name' /proc/cpuinfo
+grep -m1 'model name' /proc/cpuinfo || uname -m
 . tools/e2e/vet_daemon.sh

@@ -235,7 +235,9 @@ refused() {
     pass "$SYSTEM: FreeMix cannot run here and says: $(sed -n 1p "$FM_WORK/refusal")"
 }
 
-for SYSTEM in ${FM_SYSTEMS:-debian12 ubuntu24 fedora arch alpine ubuntu22 rhel9 debian11}; do
+ARCH=arch
+[ "$(uname -m)" = x86_64 ] || { ARCH=""; echo "NOTE Arch Linux has an image for x86-64 only: left out here"; }
+for SYSTEM in ${FM_SYSTEMS:-debian12 ubuntu24 fedora $ARCH alpine ubuntu22 rhel9 debian11}; do
     case "$SYSTEM" in
         debian12) deb_system docker.io/library/debian:bookworm ;;
         ubuntu24) deb_system docker.io/library/ubuntu:24.04 ;;

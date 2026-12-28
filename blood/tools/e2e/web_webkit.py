@@ -2,10 +2,10 @@
 
 WebDriver has no events, so the page keeps its own log, and one session is one browser with its own cookies.
 """
-import http.client, json, os, signal, subprocess, sys, time
+import glob, http.client, json, os, signal, subprocess, sys, time
 from web_cdp import WATCH, WORK, Failed, Page, check, free_port, server, wait
 
-MINI = "/usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/MiniBrowser"
+MINI = (glob.glob("/usr/lib/*/webkit2gtk-4.1/MiniBrowser") or ["MiniBrowser"])[0]
 
 
 def trust(root, name):

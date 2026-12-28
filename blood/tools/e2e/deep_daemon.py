@@ -223,8 +223,8 @@ def run(w, h, fps, cpus):
     return kept
 
 
-with open("/proc/cpuinfo") as f:
-    print(re.search(r"model name\s*: (.*)", f.read())[1], "| CPUs", len(ALL), "| load before", os.getloadavg())
+with open("/proc/cpuinfo") as f:  # arm64 names only the numbers of the maker and the part
+    print((re.search(r"model name\s*: (.*)", f.read()) or [0, os.uname().machine])[1], "| CPUs", len(ALL), "| load before", os.getloadavg())
 for case in CASES:  # Before the clock runs.
     w, h, fps = map(int, re.split("[x@]", case))
     clip("a", w, h, fps, "testsrc2=s=%dx%d:r=%d")

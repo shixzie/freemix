@@ -5,6 +5,7 @@
 # as picture n of the other. Fails too if nothing moved or nothing fell behind, because then it proved nothing.
 . tools/e2e/lib.sh
 need python3 ffmpeg ffprobe
+need_ffmpeg srt
 need_binary freemixd
 python3 -I tools/e2e/key_fill_load.py "$FM_BIN/freemixd" "$FM_WORK" || fail "key and fill stay a pair under load"
 pass "key and fill stay a pair under load"

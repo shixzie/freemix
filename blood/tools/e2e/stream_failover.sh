@@ -3,10 +3,11 @@
 # MediaMTX and nginx: the primary is killed, freezes or is cut off (its packets vanish in a network namespace of
 # this script), comes back, the backup dies, the operator stops and starts.
 # Both servers' recordings say what each got and what is missing between them. The policy stands in the Python file.
-# No streaming service is contacted. Linux x86-64, as root for apt.
+# No streaming service is contacted. Linux x86-64 or arm64, as root for apt.
 #   STREAM_PARTS="killed-rtmp killed-srt frozen-rtmps cut-srt ... gone"
 . tools/e2e/lib.sh
 need iptables ip unshare python3 ffmpeg ffprobe curl openssl
+need_ffmpeg srt tls
 need_binary freemixd
 need_binary freemix-cli
 . tools/e2e/url_server.sh

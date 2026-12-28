@@ -26,6 +26,16 @@ need() {
     for tool in "$@"; do command -v "$tool" >/dev/null 2>&1 || fail "this script needs $tool"; done
 }
 
+# lacks WHAT: this machine cannot run the script. run_all.sh counts that as skipped, not as failed.
+lacks() { echo "NEEDS $1"; exit 77; }
+need_x86() { [ "$(uname -m)" = x86_64 ] || lacks "x86-64: $1"; }
+# need_ffmpeg PROTOCOL...: what the installed FFmpeg was built with.
+need_ffmpeg() {
+    for protocol in "$@"; do
+        ffmpeg -hide_banner -protocols 2>/dev/null | grep -qw "$protocol" || lacks "an FFmpeg with $protocol; $(command -v ffmpeg) has none"
+    done
+}
+
 need_binary() {
     [ -x "$FM_BIN/$1" ] || fail "$FM_BIN/$1 is missing; build it in this slot first"
 }

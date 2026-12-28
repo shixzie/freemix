@@ -6,7 +6,7 @@
 . tools/e2e/omt_lib.sh
 if [ "${1:-}" != inside ]; then
     for name in freemixd freemix-cli; do [ -x "$FM_BIN/$name" ] || omt_fail "$name is not built"; done
-    ffmpeg -hide_banner -protocols 2>/dev/null | grep -qw srt || omt_fail "this ffmpeg has no SRT"
+    ffmpeg -hide_banner -protocols 2>/dev/null | grep -qw srt || { echo "NEEDS an FFmpeg with srt; $(command -v ffmpeg) has none"; exit 77; }
     omt_tools
     omt_build
     exec unshare -n -m -u sh "$0" inside

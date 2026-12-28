@@ -5,6 +5,7 @@
 # --linear-video is the control and must lose them.
 . tools/e2e/lib.sh
 need python3 ffmpeg ffprobe
+need_ffmpeg srt
 need_binary freemixd
 need_binary freemix-cli
 python3 -I tools/e2e/deep_islands.py "$FM_BIN/freemixd" "$FM_WORK" || fail "10 bits from a stream to the files"

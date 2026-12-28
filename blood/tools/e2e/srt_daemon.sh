@@ -2,10 +2,11 @@
 # The real daemon's SRT inputs and outputs against peers that are not FreeMix: libsrt's own
 # srt-live-transmit, MediaMTX and plain FFmpeg. Reconnects in every role, AES 128, 192 and 256 as
 # seen on the wire, wrong passphrases, "#!::" stream IDs, HEVC, and UHD. While all that runs, the
-# arguments and environment of every child are searched for the secrets. Linux x86-64, as root for apt.
+# arguments and environment of every child are searched for the secrets. Linux x86-64 or arm64, as root for apt.
 #   SRT_ROUNDS=3
 . tools/e2e/lib.sh
 need python3 ffmpeg ffprobe curl
+need_ffmpeg srt
 need_binary freemixd
 if ! command -v srt-live-transmit >/dev/null; then
     n=0

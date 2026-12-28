@@ -12,7 +12,7 @@ need_binary freemixd
 need_binary freemix-cli
 install_desktop dbus pipewire pipewire-pulse wireplumber pulseaudio-utils chromium libnss3-tools python3-numpy
 need ffmpeg ffprobe python3 parec pacat chromium certutil
-ffmpeg -hide_banner -protocols 2>/dev/null | grep -qw srt || fail "this FFmpeg has no SRT"
+need_ffmpeg srt
 start_session
 STEREO=front-left,front-right
 pactl load-module module-null-sink sink_name=fm_aux channels=2 channel_map=$STEREO rate=48000 format=float32le >/dev/null

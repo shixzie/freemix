@@ -5,6 +5,7 @@
 #   LADDER_ROUNDS=3   LADDER_SECONDS=30
 . tools/e2e/lib.sh
 need python3 ffmpeg ffprobe
+need_ffmpeg srt
 need_binary freemixd
 i=0
 while [ "$i" -lt "${LADDER_ROUNDS:-3}" ]; do

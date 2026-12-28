@@ -4,7 +4,7 @@
 # Needs the built freemix-confine-probe, python3, x86-64 Linux.
 . tools/e2e/lib.sh
 need python3
+need_x86 "the attacks are written in its system calls"
 need_binary freemix-confine-probe
-[ "$(uname -m)" = x86_64 ] || fail "confine_hostile: the attacks are written for x86-64"
 python3 -B tools/e2e/confine_hostile.py "$FM_BIN/freemix-confine-probe" "$FM_WORK" || fail "confine_hostile: see above"
 pass "confine_hostile"

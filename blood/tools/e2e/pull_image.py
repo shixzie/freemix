@@ -52,7 +52,10 @@ def main(image, folder):
 
     found = json.load(ask("manifests/" + tag))
     if "manifests" in found:
-        fits = [m for m in found["manifests"] if m["platform"]["architecture"] == "amd64" and m["platform"]["os"] == "linux"]
+        mine = {"aarch64": "arm64"}.get(os.uname().machine, "amd64")
+        fits = [m for m in found["manifests"] if m["platform"]["architecture"] == mine and m["platform"]["os"] == "linux"]
+        if not fits:
+            sys.exit("%s has no image for %s" % (image, mine))
         found = json.load(ask("manifests/" + fits[0]["digest"]))
     for layer in found["layers"]:
         with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(folder))) as out:

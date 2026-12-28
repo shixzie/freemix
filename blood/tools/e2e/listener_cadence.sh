@@ -8,6 +8,7 @@
 # Needs the built freemixd and freemix-cli, ffmpeg with libx264 and SRT, and python3.
 . tools/e2e/lib.sh
 need ffmpeg ffprobe python3
+need_ffmpeg srt
 need_binary freemixd
 need_binary freemix-cli
 code=0; python3 -B -u tools/e2e/listener_cadence.py || code=$?

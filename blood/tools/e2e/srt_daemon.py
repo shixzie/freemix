@@ -143,14 +143,18 @@ class Show:
         self.log = open("%s/%s.log" % (WORK, name), "w")
         self.p = subprocess.Popen([DAEMON, "serve", self.dir, "--port", str(self.port), "--native-media"] + options(ids), env=env,
                                   stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log)
+        peers.append(self.p)  # a failed round must not leave it running
         self.ids = ids
         self.wait("the daemon", 40, lambda: self.media())
 
     def ask(self, path, body=None):
         q = urllib.request.Request("http://127.0.0.1:%d%s" % (self.port, path), data=json.dumps(body).encode() if body else None,
                                    headers={"Authorization": "Bearer " + TOKEN, "Content-Type": "application/json"})
-        with urllib.request.urlopen(q, timeout=10) as r:
-            return json.load(r)
+        try:
+            with urllib.request.urlopen(q, timeout=10) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            raise RuntimeError("%s: %s %s" % (path, e, e.read(300).decode(errors="replace"))) from None
 
     def media(self):
         return self.ask("/api/media/status")

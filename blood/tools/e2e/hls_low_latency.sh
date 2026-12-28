@@ -7,6 +7,7 @@
 #   LOW_MOST_MS=2000
 . tools/e2e/lib.sh
 need ffmpeg python3 curl chromium
+need_ffmpeg srt
 need_binary freemixd
 need_binary freemix-cli
 hls=1.7.5
