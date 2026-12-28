@@ -87,6 +87,7 @@ pub struct MediaState {
     images: TimedImages = TimedImages {}
     pages: PageDesk = PageDesk {}
     decks: Vec<DeckPlaying> = []
+    deck_saving: Option<DeckSaving> = .None
     discs: DiscDesk = DiscDesk {}
     guests: Option<GuestMount> = .None
     intercom: IntercomBooth = IntercomBooth {}

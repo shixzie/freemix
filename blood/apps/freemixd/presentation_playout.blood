@@ -18,6 +18,16 @@ priv enum PresentationMount {
 priv struct PresentationFault {
     message: str
     discard: bool = true
+    wait: PresentationWait = .No
+}
+
+/// Whether the fault is only that the disk is slow.
+priv enum PresentationWait {
+    No
+    /// The journal did not take it. It can be mounted anew.
+    Later
+    /// Its record is on the way. `send_presentation` has the answer once it is not in flight any more.
+    Sent { cmd: freemix.protocol.CommandMessage }
 }
 
 /// What the wire carries. Captions stay behind.
@@ -125,20 +135,34 @@ priv fn mount_presentation(mut core: freemix.control.ControlCore, id: u64, name:
     let wire = freemix.protocol.WireInputId { value: id }
     let source: freemix.protocol.WireInputSource = .Slideshow { config: deck_wire(config) }
     let revision = core.revision()
-    let caller = freemix.ingress.CallerContext { principal_id: ADMIN_PRINCIPAL_ID, session_id: ADMIN_PRINCIPAL_ID, role: .Admin, via: .Some(.Launch) }
-    let tag = caller.scoped_key("deck-${core.server.log_id}-${id}-${revision}")
+    let tag = presentation_caller().scoped_key("deck-${core.server.log_id}-${id}-${revision}")
     let cmd = freemix.protocol.CommandMessage {
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: tag.clone(), idempotency_key: tag,
         expected_revision: .Some(revision), deadline_ms: .None
         payload: .Inputs { operation: if exists { .Replace { input: wire, source } }
             else { .Create { input: wire, name: name.clone(), source } } }
     }
-    match (try freemix.control.control_submit_at(mut core, caller, cmd, now_ms)) {
-        .Ok(.Accepted { .. }) => if exists { .Replaced } else { .Created },
+    send_presentation(mut core, id, cmd, now_ms)?
+    if exists { .Replaced } else { .Created }
+}
+
+priv fn presentation_caller() -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: ADMIN_PRINCIPAL_ID, session_id: ADMIN_PRINCIPAL_ID, role: .Admin, via: .Some(.Launch) }
+}
+
+/// Also asks what became of a command that was sent before.
+priv fn send_presentation(mut core: freemix.control.ControlCore, id: u64, cmd: freemix.protocol.CommandMessage, now_ms: u64)
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { PresentationFault } {
+    match (try freemix.control.control_submit_at(mut core, presentation_caller(), cmd, now_ms)) {
+        .Ok(.Accepted { .. }) => (),
         .Ok(.Rejected { code, .. }) => fail PresentationFault {
             message: "input ${id}: the project refused the presentation (${code})", discard: !core.append_uncertain()
         },
-        .Err(_) => fail PresentationFault { message: "input ${id}: the presentation could not be saved", discard: !core.append_uncertain() },
+        // The pictures belong to the record until its answer comes.
+        .Err(.Pending) => fail PresentationFault { message: "input ${id}: the presentation is still being saved", discard: false,
+            wait: if core.in_flight(cmd.idempotency_key) { .Sent { cmd: cmd.clone() } } else { .Later } },
+        .Err(why) => fail PresentationFault { message: "input ${id}: the presentation could not be saved",
+            discard: !(why is .OutcomeUnknown { .. }) && !core.append_uncertain() },
     }
 }
 
