@@ -7,10 +7,12 @@ namespace freemix.live_source
 // Only what is missing is filled in. FFmpeg names the matrix itself for formats that have just one, such as
 // Motion JPEG, VP8 and DNxHD.
 
-/// The tags by which a stream of this width is judged. A film of 1280x544 or 1920x700 is HD without having 720
-/// lines.
+/// The lines by which a picture is judged. A film of 1280x544 or 1920x700 is HD without having 720.
+priv fn judged_height(width: u64, height: u64) -> u64 { if width >= 1280 { std.num.max<u64>(height, 720) } else { height } }
+
+/// The tags by which a stream of this width is judged.
 priv fn sized_tags(tags: freemix.video.DeepTags, width: u64) -> freemix.video.DeepTags {
-    let height = if width >= 1280 { std.num.max<u64>(tags.height, 720) } else { tags.height }
+    let height = judged_height(width, tags.height)
     freemix.video.DeepTags { pixel: tags.pixel.clone(), range: tags.range.clone(), space: tags.space.clone(), transfer: tags.transfer.clone(), primaries: tags.primaries.clone(), height }
 }
 

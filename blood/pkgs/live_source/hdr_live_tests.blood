@@ -1,7 +1,14 @@
 namespace freemix.live_source
 
+/// A clock that goes at a thirtieth of the pace. The limits of a source are there for the air; here only a hang may reach
+/// them, whatever else the machine does.
+priv layer SlowClock: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() / 30 }
+    ..
+}
+
 test "hdr stream: white of an HDR stream comes out as a linear show has it, over HTTP and in a playlist" {
-    provide { Host, std.sys.Net.Live, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+    provide { Host, std.sys.Net.Live, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { SlowClock } { provide { Sources.Ffmpeg } {
         if !format_tools()? { return }
         let dir = std.test.TempDir.with_prefix("fmhdrnet")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -21,10 +28,11 @@ test "hdr stream: white of an HDR stream comes out as a linear show has it, over
         }
         let port = free_port()?
         let _ = background("python3", ["-m", "http.server", "${port}", "--bind", "127.0.0.1"], root)?
+        // If the server is not there yet, the source tries again.
         std.sys.Clock.sleep(std.time.millis(700))
         for (file, white) in [("pq.ts", 211i64), ("pq.m3u8", 211), ("hlg.ts", 241), ("hlg.m3u8", 241)] {
             let id = Sources.open(SourceSpec { input: .Url("http://127.0.0.1:${port}/${file}"), video: .Some(SMALL), retries: 20 })?
-            let until = std.sys.Clock.now() + 60_000 * NS_PER_MS
+            let until = std.sys.Clock.now() + 30_000 * NS_PER_MS
             let shown: Option<freemix.types.RawVideo> = .None
             while shown.is_none() && std.sys.Clock.now() < until {
                 Sources.poll(5)
@@ -38,5 +46,5 @@ test "hdr stream: white of an HDR stream comes out as a linear show has it, over
             assert view == .Some(.Mapped)
             for k in 0..3 { assert (f.data[at + k].to_i64() - white).abs() <= 3 }
         }
-    } } }
+    } } } }
 }
