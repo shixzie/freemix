@@ -37,8 +37,7 @@ test "deep url: only a deep canvas changes the run, and its budget is twice as l
     assert most_bytes(wide) == most_bytes(spec) * 2
 }
 
-/// One picture of 1024 columns: every 10-bit luma code from 64 to 940 beside the last. It is drawn once and repeated,
-/// because drawing each of 300 takes minutes on a busy machine.
+/// One picture of 1024 columns: every 10-bit luma code from 64 to 940 beside the last. It is drawn once and repeated.
 priv fn ramp_filter(form: str, tags: str, height: u64) -> str { "nullsrc=1024x${height}:r=25,format=${form},geq=lum='64+trunc((X*876*2+1023)/2046)':cb=512:cr=512,loop=loop=-1:size=1,setparams=range=tv:${tags}" }
 
 // Run each encoding independently. The six encodes and fourteen real
@@ -79,7 +78,7 @@ test "deep url: HLS keeps the levels between transparent bars" {
     } } }
 }
 
-// x265 itself keeps 869 of the 877 levels at this size, by FFmpeg's own reading of the file.
+// x265 itself keeps 876 of the 877 levels at this size, by FFmpeg's own reading of the file; a few may go at an edge.
 priv fn check_ramp(codec: str, pixel: str, height: u64, least: u64, transfer: freemix.types.TransferFunction)
     needs { freemix.process.Processes, Sources, std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Stdio, std.test.Asserts }
     fails { freemix.process.ProcError, SourceError, std.sys.IoError } {
@@ -92,9 +91,15 @@ priv fn check_ramp(codec: str, pixel: str, height: u64, least: u64, transfer: fr
     let options = if hlg { "arib-std-b67" } else { "bt709" }
     let file = std.path.join(root, "${codec}-${pixel}-${options}-${height}.ts")
     let tags = if hlg { "color_primaries=bt2020:color_trc=arib-std-b67:colorspace=bt2020nc" } else { "color_primaries=bt709:color_trc=bt709:colorspace=bt709" }
-    let made = run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", ramp_filter(if pixel == "yuv422p10le" { pixel.clone() } else { "yuv420p10le" }, tags, height), "-f", "lavfi", "-i", "sine=sample_rate=48000",
-        "-t", "12", "-c:v", codec.clone(), "-preset", "ultrafast", "-pix_fmt", pixel.clone(), "-crf", "1", "-g", "25",
-        "-c:a", "mp2", "-f", "mpegts", file.clone()])?
+    // Five pictures are encoded, in their order and on one thread, and twelve seconds of them copied: a still picture needs
+    // no more, and all 300 took minutes on a busy machine.
+    let few = std.path.join(root, "few.ts")
+    let how: Vec<str> = ["-nostdin", "-v", "error", "-f", "lavfi", "-i", ramp_filter(if pixel == "yuv422p10le" { pixel.clone() } else { "yuv420p10le" }, tags, height),
+        "-frames:v", "5", "-c:v", codec.clone(), "-preset", "ultrafast", "-pix_fmt", pixel.clone(), "-crf", "1", "-g", "25", "-bf", "0", "-threads", "1"]
+    if codec == "libx265" { how.append_cloned(["-x265-params", "pools=none:frame-threads=1:log-level=error"]) }
+    how.append_cloned(["-f", "mpegts", few.clone()])
+    let made = run("ffmpeg", how)? && run("ffmpeg", ["-nostdin", "-v", "error", "-stream_loop", "-1", "-i", few.clone(), "-f", "lavfi", "-i", "sine=sample_rate=48000",
+        "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-c:a", "mp2", "-t", "12", "-f", "mpegts", file.clone()])?
     if !made {
         assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
         return
