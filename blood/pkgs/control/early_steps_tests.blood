@@ -157,3 +157,85 @@ test "early cue steps: an order for the recorders keeps its turn, and a step tha
         assert core.take_decision_turn() && !core.take_decision_turn()
     }
 }
+
+priv struct EsTime { now: u64 = 0, done_at: Option<u64> = .None }
+
+priv service EsDisk {
+    /// The job that the writer has or gets now is done after so much time.
+    fn takes(ns: u64)
+}
+
+/// Time passes only while somebody sleeps, and the writer does its job at the moment it was told.
+priv layer EsClock: std.sys.Clock, EsDisk needs { freemix.persistence.JournalLane, std.sys.Fs } {
+    let time: std.sync.Mutex<EsTime> = std.sync.Mutex.new(EsTime {})
+    fn takes(ns: u64) { time.with { mut t => t.done_at = .Some(t.now + ns) } }
+    fn now() -> u64 { time.with { t => t.now } }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {
+        let due = time.with { mut t =>
+            t.now += d.ns.to_u64()
+            let due = t.done_at is .Some(at) && t.now >= at
+            if due { t.done_at = .None }
+            due
+        }
+        if due {
+            let disk = freemix.persistence.JournalWriter.new()
+            let _ = disk.turn()
+        }
+    }
+}
+
+test "early cue steps: a step is on time while the disk needs less than the rest of the picture before it and a quarter frame" {
+    // At 30 pictures a second. When the thread gets to it, how long the disk needs, both in ms, and whether that is in time.
+    // Without the early write only the quarter, 8.3 ms, is left.
+    for (early, start_ms, disk_ms, good) in [(true, 12u64, 29u64, true), (true, 12, 31, false), (true, 6, 35, true), (true, 6, 37, false),
+        (false, 12, 8, true), (false, 12, 9, false)] {
+        provide { std.sys.MemFs, freemix.persistence.JournalLane.Live } { provide { EsClock } {
+            provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+                let core = cc_core([cc_wait_take(3, 3)])?
+                let picture: u64 = 33_333_333
+                assert journal_budget_ns(core.project_template.settings.frame_rate) == 8_333_333
+                let _ = tick_control(mut core, 1, 33)
+                assert cc_cue(mut core, 1, .Go { cue: .None })?
+                freemix.persistence.JournalLane.begin()
+                for frame in 2..=3u64 { let _ = tick_control(mut core, frame, frame * 33) }
+                std.sys.Clock.sleep(std.time.millis(start_ms.to_i64()))
+                if early {
+                    core.write_early()
+                    EsDisk.takes(disk_ms * 1_000_000)
+                }
+                std.sys.Clock.sleep(std.time.Duration { ns: (picture - start_ms * 1_000_000).to_i64() })
+                if !early { EsDisk.takes(disk_ms * 1_000_000) }
+                let shown = cc_program(tick_control(mut core, 4, 132).show) == 3
+                if shown != good { std.r#test.assert_eq("early ${early}, start ${start_ms}, disk ${disk_ms}", shown, good) }
+                std.sys.Clock.sleep(std.time.Duration { ns: picture.to_i64() })
+                assert cc_program(tick_control(mut core, 5, 165).show) == 3 && core.revision() == 2 && core.journal_sequence == 2
+                freemix.persistence.JournalLane.close()
+            }
+        } }
+    }
+}
+
+test "early cue steps: a picture for which nothing could be given is tried once" {
+    provide { CueClockTestHost } {
+        let project = scheduled_project()?
+        project.cue_lists = [freemix.model.CueList { id: 1, name: "A", cues: [cw_cue(1, [.Wait { frames: 3 }, .AudioMute { input: cw_fix(1), muted: true }])] }]
+        let core = ControlCore.from_project(cc_config(), project)?
+        let _ = save_control_project(mut core)?
+        let start = pl_command("schedule", .Start { at: .At { frame: 5 }, from: .None })
+        assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Operator), start, 0)?) == 1
+        let _ = tick_control(mut core, 2, 66)
+        assert cc_cue(mut core, 1, .Go { cue: .None })?
+        let _ = tick_control(mut core, 4, 132)
+        // The playlist's entry is for picture 5 as well and goes first.
+        core.write_early()
+        assert core.early.is_none() && !core.journal_busy()
+        // Without the entry it could be given now. The copies are not made a second time for one picture.
+        assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Operator), pl_command("stop", .Stop), 140)?) == 3
+        core.write_early()
+        assert core.early.is_none() && core.revision() == 3
+        let _ = tick_control(mut core, 5, 165)
+        assert core.revision() == 4 && freemix.engine.next_cue_frame(core.show()).is_none()
+    }
+}

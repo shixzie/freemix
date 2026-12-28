@@ -135,6 +135,11 @@ priv fn submit_scoped_peer(state: std.sync.Mutex<freemix.control.ControlCore>, m
             if !(done is .Err(.Pending)) { return done? }
         }
         call.caller = d.aimed(state, caller, cmd)
+        let after = state.with { core => core.revision_after_early(cmd) }
+        if after.is_some() {
+            call.command.expected_revision = after
+            call.scoped.expected_revision = after
+        }
         d.waiting.push(move call)
         d.taken += 1
         fail freemix.ingress.AuthorityError.Pending

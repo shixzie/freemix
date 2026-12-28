@@ -56,6 +56,8 @@ pub service SurfaceShow {
     fn read_surface(targets: [freemix.automation.SurfaceFader]) -> freemix.automation.SurfaceView
     /// In the order asked, and nothing for an input that is gone.
     fn input_names(inputs: [freemix.types.InputId]) -> Vec<Option<str>>
+    /// Whether input stays on the desk because something waits for the project's disk. Told when it changes.
+    fn input_waits(_on: bool) {}
 }
 
 /// `None` leaves surfaces off. `run` must differ between daemon runs, because
@@ -101,6 +103,8 @@ priv struct SurfaceState {
     told_ms: Option<u64> = .None
     polled_ms: Option<u64> = .None
     late: bool = false
+    /// What `SurfaceShow.input_waits` was told last.
+    holds: bool = false
     next_request: u64 = 0
 }
 
@@ -283,6 +287,10 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     // Wait for the actual show. A second command may have replaced the
     // first while the desk was waiting. Each press expires independently.
     let held = (parts.desk.waiting() || parts.knobs.waiting()) && freemix.ingress.Authority.waiting().is_some()
+    if held != s.holds {
+        s.holds = held
+        SurfaceShow.input_waits(held)
+    }
     let replay: Option<freemix.automation.SurfaceReplayView> = .None
     if parts.replay {
         surface_settle(mut s.links, mut parts.wheels)

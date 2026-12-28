@@ -170,6 +170,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn input_names(inputs: [freemix.types.InputId]) -> Vec<Option<str>> { state.with { core => surface_names(core, inputs) } }
+    fn input_waits(on: bool) { state.with { mut core => core.note_surface_waits(on) } }
 
     fn input_playback() -> Vec<freemix.server.InputPlayback> {
         state.with { core => freemix.api.vmix_show_playback(freemix.engine.authority_show_view(core.engine)) }

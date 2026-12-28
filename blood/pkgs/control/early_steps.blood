@@ -12,6 +12,8 @@ priv struct EarlySteps {
     steps: Vec<CueClockStep>
     /// What the writer said before that picture came.
     done: Option<Result<freemix.persistence.JournalYield, freemix.persistence.PersistenceError>> = .None
+    /// Whether they put another source on the Preview of a mix.
+    moves_preview: bool = false
 }
 
 /// Gives the writer the cue steps of the next picture, if there are any and the journal is free. The host calls it
@@ -20,28 +22,58 @@ pub fn ControlCore.write_early(mut core: ControlCore) needs { freemix.persistenc
     let frame = core.now_frame.saturating_add(1)
     // A step that is late already, or was refused, has its turn in the picture's own time.
     if freemix.engine.next_cue_frame(freemix.engine.authority_show_view(core.engine)) != .Some(frame) { return }
-    if core.early.is_some() || core.armed_beat.is_some() || core.decision_waits || core.cue_retries != CueClockRetries {} { return }
+    if core.early.is_some() || core.armed_beat.is_some() || core.decision_waits || core.cue_retries != (CueClockRetries {}) { return }
+    // The host asks several times in a picture. What could not be given the first time has its turn in the picture's own time.
+    if core.early_tried == frame { return }
+    // A control surface sends nothing while a record is under way. With a step on every picture it would get no turn at all.
+    if core.surface_waits && core.early_shown == core.now_frame { return }
     if !core.begin_together() { return }
+    core.early_tried = frame
     core.ahead_turn()
-    let steps = steps_ahead(mut core, frame)
+    let (steps, moves_preview) = steps_ahead(mut core, frame)
     core.ahead_turn()
     if !steps.is_empty() {
-        core.early = .Some(EarlySteps { steps: move steps })
+        core.early = .Some(EarlySteps { steps: move steps, moves_preview })
         // Nobody waits for it now.
         freemix.persistence.ProjectPersistence.grant(0)
     }
     core.end_together()
 }
 
-/// Brings the copy to `frame` and prepares there what is due, up to the first step that cannot be prepared.
-priv fn steps_ahead(mut core: ControlCore, frame: u64) -> Vec<CueClockStep> needs { freemix.persistence.ProjectPersistence } {
+/// Whether a control surface has input that it holds back while a record is under way.
+pub fn ControlCore.note_surface_waits(mut core: ControlCore, on: bool) { core.surface_waits = on }
+
+/// The revision that the early steps will leave, for a press that names the one of now and has to wait for them. Without
+/// it the press would be refused because of a step that its sender could not see. None: the press keeps what it names.
+/// An edit does, because it was made on the show as it was. So does a shortcut if the steps change a Preview, which it
+/// may put on air. A Stop puts nothing on air.
+pub fn ControlCore.revision_after_early(core: ControlCore, cmd: freemix.protocol.CommandMessage) -> Option<u64> {
+    let .Some(early) = core.early else { return .None }
+    if cmd.expected_revision != .Some(core.revision()) { return .None }
+    let stops = match cmd.payload {
+        .Cue { operation: .Stop { .. } } => true,
+        .Shortcut { operation: .Invoke { shortcut, .. } } => shortcut_stops(freemix.engine.authority_show_view(core.engine), shortcut),
+        _ => return .None,
+    }
+    if early.moves_preview && !stops { return .None }
+    .Some(core.revision() + early.steps.len())
+}
+
+priv fn shortcut_stops(show: freemix.engine.ShowState, shortcut: u64) -> bool {
+    show.shortcut_index(shortcut) is .Some(i) && show.shortcuts[i].action is .Cue { operation: .Stop, .. }
+}
+
+/// Brings the copy to `frame` and prepares there what is due, up to the first step that cannot be prepared. The second
+/// value is `EarlySteps.moves_preview`.
+priv fn steps_ahead(mut core: ControlCore, frame: u64) -> (Vec<CueClockStep>, bool) needs { freemix.persistence.ProjectPersistence } {
     let frame_ms = journal_budget_ns(core.project_template.settings.frame_rate).to_u64() * 4 / 1_000_000
     let now_ms = core.now_ms.saturating_add(frame_ms)
     let runtime = core.runtime.clone()
     let _ = freemix.engine.tick_authority_in_place(mut core.engine, mut runtime, frame, now_ms, false, false)
     let steps: Vec<CueClockStep> = []
     // An entry of the playlist that is due on the same picture goes first.
-    if freemix.engine.playlist_due(freemix.engine.authority_show_view(core.engine), frame).is_some() { return steps }
+    if freemix.engine.playlist_due(freemix.engine.authority_show_view(core.engine), frame).is_some() { return (steps, false) }
+    let before = core.previews()
     for list in freemix.engine.due_cue_lists(freemix.engine.authority_show_view(core.engine), frame) {
         // An earlier list may have stopped, fired or removed this one.
         let .Some(at) = cue_clock_due(freemix.engine.authority_show_view(core.engine), list) else { continue }
@@ -50,7 +82,10 @@ priv fn steps_ahead(mut core: ControlCore, frame: u64) -> Vec<CueClockStep> need
         if !(send_cue_step(mut core, step) is .Err(.Pending)) || !core.in_flight(cue_step_key(step)) { break }
         steps.push(step)
     }
-    steps
+    let after = core.previews()
+    let moved = false
+    for mix in 1..=freemix.model.MAX_MIX_NUMBER { if before.preview(mix.to_u8()) != after.preview(mix.to_u8()) { moved = true } }
+    (steps, moved)
 }
 
 /// Carries out the early steps on the show as it is, waiting for the disk for at most `wait_ns`. What the disk has not
@@ -76,7 +111,9 @@ priv fn land_early(mut core: ControlCore, wait_ns: i64) -> Vec<CueClockStep> nee
 /// The picture of the early steps has come.
 priv fn show_early(mut core: ControlCore, mut tick: freemix.engine.FrameTick) needs { freemix.persistence.ProjectPersistence } {
     let budget = journal_budget_ns(core.project_template.settings.frame_rate)
-    for step in land_early(mut core, budget) {
+    let steps = land_early(mut core, budget)
+    if !steps.is_empty() { core.early_shown = core.now_frame }
+    for step in steps {
         let key = cue_step_key(step)
         let .Some(landing) = core.take_landing(key) else { continue }
         // `commit_cue_clock` finds a failure when it sends the step again, and says when the next try is.
