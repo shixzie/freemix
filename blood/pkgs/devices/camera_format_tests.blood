@@ -13,9 +13,9 @@ priv fn webcam_format(index: u64, name: str, modes: [(str, str)]) -> str {
     out
 }
 
-priv fn webcam_args(d: Device, width: u64, height: u64, fps: u64, pixels: CameraPixels = .Other) -> str fails { DeviceError } {
+priv fn webcam_args(d: Device, width: u64, height: u64, fps: u64, pixels: CameraPixels = .Other, plain: bool = false) -> str fails { DeviceError } {
     let out = "".clone()
-    for a in continuous(d, .Video { mode: VideoMode { width, height, fps, pixels }, frames: 1 })? { out.push(if out.is_empty() { a.clone() } else { " ${a}" }) }
+    for a in continuous(d, .Video { mode: VideoMode { width, height, fps, pixels }, frames: 1 }, plain)? { out.push(if out.is_empty() { a.clone() } else { " ${a}" }) }
     out
 }
 
@@ -35,7 +35,8 @@ test "camera format: a webcam opens in the format that reaches the rate" {
 }
 
 test "camera format: each packing has FFmpeg's name, and the best of equal modes is taken" {
-    let names = [("NV12", "nv12"), ("UYVY", "uyvy422"), ("YU12", "yuv420p"), ("RGB3", "rgb24"), ("BGR3", "bgr24"), ("BGR4", "bgr0"), ("MJPG", "mjpeg"), ("JPEG", "mjpeg"), ("H264", "h264")]
+    let names = [("NV12", "nv12"), ("UYVY", "uyvy422"), ("YU12", "yuv420p"), ("YV12", "yuv420p"), ("NV16", "nv16"), ("422P", "yuv422p"), ("NV24", "nv24"),
+        ("RGB3", "rgb24"), ("BGR3", "bgr24"), ("XR24", "bgr0"), ("AR24", "bgra"), ("MJPG", "mjpeg"), ("JPEG", "mjpeg"), ("H264", "h264")]
     for (code, name) in names {
         assert webcam_args(webcam(webcam_format(0, "'${code}' (x)", [("1280x720", "50.000")]))?, 1280, 720, 50)?.contains("-input_format ${name} ")
     }
@@ -46,6 +47,22 @@ test "camera format: each packing has FFmpeg's name, and the best of equal modes
     let slow = webcam_format(0, "'YUYV' (x)", [("1280x720", "25.000")])
     let fast = webcam_format(1, "'H264' (x)", [("1280x720", "35.000")])
     assert webcam_args(webcam("${slow}${fast}")?, 1280, 720, 30)?.contains("-input_format h264 -video_size 1280x720 -framerate 35 ")
+}
+
+test "camera format: only a format that FFmpeg can be asked for takes part in the choice" {
+    let raw = webcam_format(0, "'YUYV' (x)", [("1920x1080", "5.000")])
+    let jpeg = webcam_format(1, "'MJPG' (x)", [("1920x1080", "30.000")])
+    // HEVC is faster, but without a name FFmpeg would open the raw ones.
+    for unnamed in ["HEVC", "GREY", "BGR4"] {
+        let fast = webcam_format(2, "'${unnamed}' (x)", [("1920x1080", "60.000")])
+        let d = webcam("${raw}${jpeg}${fast}")?
+        assert webcam_args(d, 1920, 1080, 60)? == "-f v4l2 -input_format mjpeg -video_size 1920x1080 -framerate 30 -i /dev/video0"
+        // Without a format the command is what it was before formats were chosen.
+        assert webcam_args(d, 1920, 1080, 60, .Other, true)? == "-f v4l2 -video_size 1920x1080 -framerate 60 -i /dev/video0"
+        let account = camera_account(d, VideoMode { width: 1920, height: 1080, fps: 60 }, false)
+        assert account == "camera asked for 1920x1080 at 60; it offers yuyv422 up to 5, mjpeg up to 30, other up to 60 at 1920x1080; opens at 1920x1080 at 30 in mjpeg"
+        assert camera_account(d, VideoMode { width: 1920, height: 1080, fps: 60, pixels: .Nv12 }, true).ends_with("opens at 1920x1080 at 60 without a format, as before, because nothing came in the chosen one")
+    }
 }
 
 test "camera format: a format that FFmpeg has no word for is not asked for, and neither is one without a name" {
@@ -64,6 +81,19 @@ test "camera format: a saved format is kept where the camera has it, before size
     assert webcam_args(d, 1920, 1080, 60, .Nv12)?.contains("-input_format nv12 -video_size 1920x1080 -framerate 30 ")
     // One that it does not have leaves the best of the others.
     assert webcam_args(d, 1920, 1080, 60, .Yuv420)?.contains("-input_format yuyv422 -video_size 1920x1080 -framerate 60 ")
+}
+
+test "camera format: each format that a project can save is asked for by the name of what the camera lists" {
+    let raw = webcam_format(0, "'YUYV' (x)", [("1920x1080", "60.000")])
+    for (code, wished, name) in [("NV12", CameraPixels.Nv12, "nv12"), ("YU12", .Yuv420, "yuv420p"), ("YV12", .Yuv420, "yuv420p"), ("AR24", .Bgra, "bgra"), ("XR24", .Bgra, "bgr0")] {
+        let saved = webcam_format(1, "'${code}' (x)", [("1920x1080", "30.000")])
+        let d = webcam("${raw}${saved}")?
+        assert webcam_args(d, 1920, 1080, 60, wished)?.contains("-input_format ${name} -video_size 1920x1080 -framerate 30 ")
+    }
+    // FFmpeg cannot be asked for this one: under its name it asks for `XR24`, and then for the raw ones in its own order.
+    let old = webcam_format(1, "'BGR4' (x)", [("1920x1080", "30.000")])
+    let d = webcam("${raw}${old}")?
+    assert webcam_args(d, 1920, 1080, 60, .Bgra)?.contains("-input_format yuyv422 -video_size 1920x1080 -framerate 60 ")
 }
 
 test "camera format: a camera with several hundred modes keeps them all" {

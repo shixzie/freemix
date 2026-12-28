@@ -87,7 +87,7 @@ priv fn camera_wish(saved: freemix.types.PixelFormat) -> freemix.devices.CameraP
     match saved {
         .Nv12 => .Nv12,
         .I420 => .Yuv420,
-        .Bgra8 => .Bgr0,
+        .Bgra8 => .Bgra,
         _ => .Other,
     }
 }

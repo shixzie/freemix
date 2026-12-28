@@ -196,6 +196,9 @@ def transport(name, index, results):
         time.sleep(1)
 
 
+unknown = [n for n in only or [] if n not in TRANSPORTS]
+if unknown:
+    sys.exit(f"url_impair: no such transport: {', '.join(unknown)}. There are {', '.join(TRANSPORTS)}")
 mtx = server(work, CONFIG)
 results, threads = [], []
 try:

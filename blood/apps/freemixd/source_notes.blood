@@ -1,0 +1,40 @@
+namespace freemixd_main
+
+/// What a reader has to say of its opening waits here for the next pass that may write.
+priv fn hear_source(mut feed: Feed) needs { freemix.live_source.Sources } {
+    if feed.movie.is_some() || feed.list.is_some() { return }
+    if freemix.live_source.Sources.note(feed.handle) is .Some(line) { feed.said = .Some(line) }
+}
+
+priv fn say_sources(mut live: MediaState) needs { std.sys.Stdio } {
+    for feed in mut live.feeds {
+        if feed.said.take() is .Some(line) { std.sys.Stdio.eprintln("freemixd: input ${feed.id.value}: ${line}") }
+    }
+}
+
+/// The capture report of a camera that FFmpeg reads. `format` is the mode it was asked for, and is empty when FFmpeg
+/// took the format itself.
+priv fn camera_report(mut feed: Feed, block: freemix.live_source.Block, status: freemix.live_source.SourceStatus) {
+    if feed.status.kind != std.text.show(freemix.devices.Kind.Camera) { return }
+    let report = feed.status.capture.take() ?? CaptureReport { signal: "starting" }
+    match block.state {
+        .Playing => {
+            if block.image.is_some() { report.frames += 1 }
+            report.recoveries = report.losses
+            report.signal = "live"
+            let format: Option<str> = if status.camera is .Some(c) { .Some(c.token()) } else { .None }
+            if report.format != format && report.frames > 1 { report.renegotiations += 1 }
+            report.format = format
+        },
+        .Recovering { .. } => {
+            if report.signal == "live" { report.losses += 1 }
+            report.signal = "signal_lost"
+        },
+        .Failed { .. } => {
+            if report.signal == "live" { report.losses += 1 }
+            report.signal = "failed"
+        },
+        _ => (),
+    }
+    feed.status.capture = .Some(move report)
+}

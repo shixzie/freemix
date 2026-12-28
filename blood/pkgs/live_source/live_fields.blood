@@ -56,9 +56,9 @@ priv fn live_fields(s: Source) -> Fields {
 
 /// Whether both fields of a picture have a place in the show, as `doubled` for clips. A stream does not say its
 /// rate before it is read, but no interlaced one has more than 30 pictures a second.
-priv fn live_doubled(spec: SourceSpec, c: Canvas) -> bool {
+priv fn live_doubled(spec: SourceSpec, c: Canvas, plain: bool = false) -> bool {
     let .Device(d) = spec.input else { return c.rate.num >= c.rate.den * 47 }
-    let .Ok(plan) = (try freemix.devices.negotiate(d, device_format(spec))) else { return false }
+    let .Ok(plan) = (try freemix.devices.negotiate(d, device_format(spec), plain)) else { return false }
     let asked = if spec.device_mode is .Some(m) { m.fps } else { c.rate.fps_nominal() }
     doubled(c, .Some(freemix.types.FrameRate { num: if plan.native_mode is .Some(m) { m.fps } else { asked }, den: 1 }))
 }

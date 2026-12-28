@@ -62,6 +62,8 @@ priv struct Feed {
     ahead: MovieAheadState = MovieAheadState {}
     loops: u64 = 0
     sound: FeedSound = FeedSound {}
+    /// For the log. See `source_notes.blood`.
+    said: Option<str> = .None
 }
 
 priv fn native_canvas(p: freemix.model.Project) -> freemix.live_source.Canvas fails { MediaError } {

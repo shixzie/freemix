@@ -1,0 +1,95 @@
+namespace freemix.live_source
+
+// A camera is asked for the format that reaches the show's rate. What it lists need not be what it gives, and with
+// Motion JPEG or H.264 FFmpeg tries nothing else. So when a camera gives no picture in the chosen format it is opened
+// once more at once, without a format, and FFmpeg takes the first that opens. The way that gave a picture is kept until
+// the camera is unplugged. When neither gives one the fault is another, and the next round begins with the format again.
+
+@derive(Copy)
+priv struct CameraWay {
+    /// Without a format.
+    plain: bool = false
+    /// This way gave a picture.
+    good: bool = false
+    /// Of the running child, when it was asked for a format.
+    mode: Option<freemix.devices.VideoMode> = .None
+}
+
+/// Faults that say nothing of the format: another program has the camera, it is gone, or nobody may open it.
+priv fn camera_format_fault(e: SourceError) -> bool {
+    match e { .Busy | .Denied | .NotFound | .MissingTool | .Capacity | .Process | .Device(_) => false, _ => true }
+}
+
+/// After a run of a camera ended with `e`: whether to open it again at once, without a format.
+priv fn camera_goes_plain(mut s: Source, e: SourceError) -> bool {
+    if !is_camera(s.spec.input) { return false }
+    let asked = s.camera.mode.is_some()
+    s.camera.mode = .None
+    if s.stage == .Running && frames_in(s) > s.run_frames {
+        s.camera.good = true
+        // The next opening is news again.
+        s.noted = ""
+    }
+    if e == .NotFound {
+        // Unplugged. What comes back is asked anew.
+        s.camera = CameraWay {}
+        return false
+    }
+    if s.stage != .Running || s.camera.good || !camera_format_fault(e) { return false }
+    s.camera.plain = !s.camera.plain && asked
+    s.camera.plain
+}
+
+/// The mode that a camera was opened in.
+@derive(Copy, Eq, Show)
+pub struct CameraOpen {
+    pub mode: freemix.devices.VideoMode
+    pub scan: freemix.types.ScanMode
+}
+
+/// In the words that the capture report has for a mode, as in `1920x1080@30/1:mjpeg:p`.
+pub fn CameraOpen.token(c: CameraOpen) -> str {
+    let pixels = match c.mode.pixels { .Yuyv => "yuyv", .Uyvy => "uyvy", _ => c.mode.pixels.name() }
+    let scan = match c.scan { .Progressive => "p", .InterlacedTff => "tff", .InterlacedBff => "bff" }
+    "${c.mode.width}x${c.mode.height}@${c.mode.fps}/1:${pixels}:${scan}"
+}
+
+priv fn camera_mode(s: Source) -> Option<CameraOpen> {
+    let .Some(mode) = s.camera.mode else { return .None }
+    .Some(CameraOpen { mode, scan: s.spec.scan })
+}
+
+priv fn tell(mut s: Source, line: str) {
+    if s.noted == line { return }
+    s.note = .Some(line.clone())
+    s.noted = line.clone()
+}
+
+/// Notes how the running child opens the camera.
+priv fn note_camera(mut s: Source) {
+    let .Device(d) = s.spec.input else { return }
+    let .Video { mode, .. } = device_format(s.spec) else { return }
+    let taken: Option<freemix.devices.VideoMode> = .None
+    if (try freemix.devices.negotiate(d, device_format(s.spec), s.camera.plain)) is .Ok(plan) { taken = plan.native_mode }
+    s.camera.mode = if taken is .Some(m) && m.pixels != .Other { .Some(m) } else { .None }
+    let line = freemix.devices.camera_account(d, mode, s.camera.plain)
+    tell(mut s, line)
+}
+
+/// The port at the end of an address without a query.
+priv fn port_of(url: str) -> Option<u64> {
+    let parts = url.split("/")
+    // `udp:`, nothing, and the place.
+    if parts.len() < 3 { return .None }
+    let place = parts[2].split(":")
+    let port: Option<u64> = try std.num.parse_u64(place[place.len() - 1])
+    port
+}
+
+/// Only an address that senders write to can find its port taken.
+priv fn note_port(mut s: Source) {
+    let .Url(url) = s.spec.input else { return }
+    let .Some(port) = port_of(url) else { return }
+    let ports = if url.starts_with("rtp://") { "UDP port ${port} or ${port + 1} (RTP takes both)" } else { "UDP port ${port}" }
+    tell(mut s, "${ports} is in use on this computer, by another input or another program")
+}

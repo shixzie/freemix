@@ -120,6 +120,11 @@ priv struct Source {
     sure: bool = true
     /// The camera was lost, and is opened again only where this finds it.
     search: Option<Search> = .None
+    /// See `camera_open.blood`.
+    camera: CameraWay = CameraWay {}
+    /// Something for the operator's log that nobody has taken yet, and the last one, which is not repeated.
+    note: Option<str> = .None
+    noted: str = ""
     fault: Option<SourceError> = .None
     last_error: Option<SourceError> = .None
     dropped: u64 = 0
@@ -328,6 +333,8 @@ priv fn give_up(mut s: Source, mut dead: Vec<u64>, e: SourceError, now: u64) nee
     s.last_error = .Some(e)
     s.stage = .Stopped
     if s.spec.input is .Url(_) {
+        if s.attempts == 0 { s.noted = "" }
+        if e == .Busy { note_port(mut s) }
         let .Some(ms) = url_wait(s, e) else { return }
         s.attempts += 1
         s.reconnects += 1
@@ -494,11 +501,12 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
         }
     }
     if is_live(s) && video && s.spec.video is .Some(c) {
+        look.plain = s.camera.plain
         look.fields = live_fields(s)
         if look.fields != .Whole {
             if s.deinterlacer.is_none() { return ask_filters(mut s)? }
             look.deinterlacer = s.deinterlacer ?? .Missing
-            look.both = live_doubled(s.spec, c)
+            look.both = live_doubled(s.spec, c, look.plain)
         }
     }
     if s.spec.input is .Url(_) && video && s.spec.video is .Some(c) && c.deep { look.deep = .Some(url_signal(c.height, url_form(s, c))) }
@@ -521,6 +529,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
     } else {
         let args = decode_args(s.spec, s.clip, span, video, audio, channels, look, s.listed, s.decoder)?
         s.child = .Some(start_decoder(s, args, video, audio, script.is_some())?)
+        if is_camera(s.spec.input) { note_camera(mut s) }
         s.next_loop = plan_loop(s, video, move args)
     }
     s.script = if script is .Some(text) { .Some(std.bytes.of_str(text)) } else { .None }
@@ -901,6 +910,12 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
             if s.stage == .Running && s.decoder != .Software && s.spec.video_decoder == .Auto &&
                 frames_in(s) == s.run_frames && s.samples_out <= s.run_samples && (e == .NotSupported || e == .Stalled) {
                 retry_software(mut s, mut dead, now)
+            } else if camera_goes_plain(mut s, e) {
+                drop_child(mut s, mut dead)
+                flush(mut s)
+                s.last_error = .Some(e)
+                // The driver gets a moment to see that its reader left.
+                s.stage = .Waiting { until: now + 200 * NS_PER_MS }
             } else { give_up(mut s, mut dead, e, now) }
             true
         }

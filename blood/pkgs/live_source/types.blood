@@ -244,6 +244,8 @@ pub struct SourceStatus {
     pub tls_unchecked: bool = false
     /// Probed, unchanged and ready to start. See `SourceSpec.parked`.
     pub parked: bool = false
+    /// The mode that a camera was opened in, when it was asked for a format.
+    pub camera: Option<CameraOpen> = .None
 }
 
 /// Media ingestion through FFmpeg children. Clips advance only as they are read, so neither
@@ -280,6 +282,8 @@ pub service Sources {
     /// starts over, or repeats its clip without `auto_next`. A growing file is measured afresh.
     fn restart(id: u64) fails { SourceError }
     fn status(id: u64) -> SourceStatus fails { SourceError }
+    /// Once: a sentence for the operator's log on how a camera was opened or why an address cannot be. Names neither.
+    fn note(_id: u64) -> Option<str> { .None }
     /// Account for clip data transferred out of the decoder queues. A refused
     /// resize leaves the previous reservation intact. The owner releases its
     /// whole pool by passing zero.

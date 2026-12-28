@@ -256,7 +256,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
             audio_input = clip_inputs(mut args, clips[clip], span, video, audio, look, decoder)?
         }
         .Device(d) => {
-            let more = try { freemix.devices.continuous(d, device_format(spec))? } catch {
+            let more = try { freemix.devices.continuous(d, device_format(spec), look.plain)? } catch {
                 e => fail SourceError.Device(e),
             }
             for a in more { args.push(a.clone()) }

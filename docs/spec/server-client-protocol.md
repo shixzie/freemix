@@ -1389,7 +1389,12 @@ Protocol 2.46 adds network stream inputs (IN-015).
   path is HLS). `rtp` and `tcp` carry an MPEG transport stream and are written
   as `rtp://HOST:PORT` and `tcp://HOST:PORT`. FreeMix calls a TCP server and
   never waits for a TCP caller. RTP that carries a bare codec, such as H.264,
-  needs a session description that FreeMix does not take: it is `unsupported`. Both sides validate every field; the engine also refuses a
+  needs a session description that FreeMix does not take: it is `unsupported`.
+  A unicast `udp` or `rtp` address takes its port on this computer, and `rtp`
+  the next one too, for RTCP: inputs on ports 5004 and 5005 cannot both open.
+  A port that is taken is `network_unavailable`, as the other faults of a
+  connection are; the media status says `SourceError.Busy` and the daemon's log
+  names the port. Both sides validate every field; the engine also refuses a
   transport hint on a non-RTSP URL.
 - `add_input` takes `kind=network_stream` with the configuration fields and
   the full URL. `payload=input_stream_set` with `input`, an optional `url`,

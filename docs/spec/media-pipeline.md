@@ -120,7 +120,11 @@ saved one, then the nearest rate, then the best pixel format, raw before Motion
 JPEG before H.264. So a webcam that reaches 1080p30 only in Motion JPEG is
 opened in that, and not in raw pictures at 5 a second. A saved format that the
 camera has (`Nv12`, `I420`, `Bgra8`) comes before size and rate; `Rgba8`, the
-default, chooses none.
+default, chooses none. Only formats that FFmpeg can be asked for by name take
+part. A camera that gives no picture in the chosen format is opened again at once
+without a format, and stays so until it is unplugged. The daemon's log says at
+each opening what was asked, offered and taken, and the capture report of the
+input has the mode.
 
 ## 5. Audio pipeline
 
