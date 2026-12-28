@@ -39,7 +39,7 @@ def build():
 
 
 class Daemon(show.Daemon):
-    def __init__(self, bundle):
+    def __init__(self, bundle, clocks_first=False):
         self.number = len(show.DAEMONS) + 1
         self.seen = []
         self.http, self.control = ports(2)
@@ -52,12 +52,27 @@ class Daemon(show.Daemon):
             self.p = subprocess.Popen([BIN + "/freemixd", "serve", bundle, "--native-media", "--port", str(self.http), "--control-listen", "127.0.0.1:%d" % self.control, "--record-program", self.record,
                                        "--allow-replay", str(CLIP), "--replay-dir", WORK + "/store", "--replay-export-dir", WORK + "/exports"], stdin=subprocess.DEVNULL, stdout=out, stderr=out, env=env)
         show.DAEMONS.append(self)
+        if clocks_first:
+            # Nothing may be asked before: the kernel's own list says when the daemon listens.
+            while not self.listens():
+                if self.p.poll() is not None or time.time() - begun > 60:
+                    print(open(self.log).read()[-2000:])
+                    check("the daemon starts", False)
+                    show.finish()
+                time.sleep(0.001)
+            self.first = self.clocks()
+            return
         while self.state() is None:
             if self.p.poll() is not None or time.time() - begun > 60:
                 print(open(self.log).read()[-2000:])
                 check("the daemon starts", False)
                 show.finish()
             time.sleep(0.05)
+
+    def listens(self):
+        mine = "0100007F:%04X" % self.control
+        with open("/proc/net/tcp") as f:
+            return any(row[1] == mine and row[3] == "0A" for row in map(str.split, f))
 
     def must(self, *words):
         r = self.cli(*words)
@@ -235,10 +250,39 @@ def transport(bundle):
     d.kill()
 
 
+def restarts(bundle, rounds):
+    """A timer runs, and `clock list` is the first question to each restarted daemon, before its first frame if possible."""
+    d = Daemon(bundle)
+    d.must("clock", "add", "up", "Up")
+    number = str(d.clocks()["Up"][5])
+    d.must("clock", "start", number)
+    begun, wrong = time.time(), 0
+    for n in range(1, rounds + 1):
+        d.kill()
+        time.sleep(1)
+        d = Daemon(bundle, clocks_first=True)
+        value, state, _, middle, half, _ = d.first["Up"]
+        # The question may wait until the daemon serves, so the answer is dated to the end of its call.
+        due = middle + half - begun
+        later = d.clocks()["Up"]
+        good = check("round %d: the first answer after kill -9 has the time the daemon was away" % n, state == "Running" and near(value, due, 0.2),
+                     "%s for %.3f, a call of %.3f s; then %s for %.3f" % (value, due, 2 * half, later[0], later[3] - begun))
+        wrong += not good
+        check("round %d: and so has the second" % n, later[1] == "Running" and near(later[0], later[3] - begun, 0.2), later[:3])
+    note("%d of %d first answers were wrong" % (wrong, rounds))
+    d.kill()
+
+
+MODE = sys.argv[1:]
+if MODE and (MODE[0] != "restarts" or len(MODE) > 2 or not all(w.isdigit() and int(w) > 0 for w in MODE[1:])):
+    sys.exit("usage: clock_daemon.sh [restarts [ROUNDS]]")
 try:
     whole = build()
-    clocks(whole)
-    transport(whole)
+    if MODE:
+        restarts(whole, int(MODE[1]) if len(MODE) > 1 else 20)
+    else:
+        clocks(whole)
+        transport(whole)
 finally:
     for d in show.DAEMONS:
         if d.p.poll() is None:
