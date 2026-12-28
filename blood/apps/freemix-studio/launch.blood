@@ -396,7 +396,7 @@ priv fn supervise_child(plan: LaunchPlan, stop: std.sync.Channel<bool>, reports:
                                 }
                                 .Err(error) => {
                                     let message = launch_redact(plan, "${error}")
-                                    last_end = launch_refused(message)
+                                    last_end = launch_not_run(plan, error)
                                     LaunchHost.say("could not start freemixd: ${message}")
                                     queue.push(.SpawnFailed { generation })
                                 }

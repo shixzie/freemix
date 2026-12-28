@@ -32569,6 +32569,18 @@ msgctxt "studio.c164d63581ba"
 msgid "freemixd could not be started."
 msgstr "تعذّر بدء freemixd."
 
+msgctxt "studio.11ddcb4c4c3a"
+msgid "freemixd could not be started: {path} is missing."
+msgstr "تعذّر بدء freemixd: الملف {path} غير موجود."
+
+msgctxt "studio.e81150f26d27"
+msgid "freemixd could not be started: this user may not run {path}."
+msgstr "تعذّر بدء freemixd: لا يحق لهذا المستخدم تشغيل {path}."
+
+msgctxt "studio.e0c25a5fbcb2"
+msgid "freemixd could not be started: the system refused {path} with error {code}."
+msgstr "تعذّر بدء freemixd: رفض النظام تشغيل {path} بالخطأ {code}."
+
 msgctxt "studio.04a0ef74b70d"
 msgid "Studio could not start the show: {message}"
 msgstr "تعذّر على Studio بدء العرض: {message}"

@@ -27,6 +27,15 @@ test "launch failed: a daemon that never answers is told as that, without the wo
     assert lft_alert(wrote).starts_with("freemixd was not ready after 10 seconds and was ended.\n\nThe last that it wrote:\nloaded existing")
 }
 
+test "launch failed: a program that the system does not run is told in words, with its path" {
+    for (code, text) in [(2i32, "/opt/freemixd is missing."), (13, "this user may not run /opt/freemixd."), (8, "the system refused /opt/freemixd with error 8.")] {
+        let run = sst_run(SstScript { refused: .Some(code) })
+        assert run.outcome == .GaveUp
+        std.test.assert_eq("alert", lft_alert(run), "freemixd could not be started: ${text}")
+    }
+    assert launch_not_run(sst_plan(), .TooManyChildren) == launch_not_started()
+}
+
 test "launch failed: the alert holds no key" {
     let run = sst_run(SstScript { crashes: 1_000, ready: false })
     let text = lft_alert(run)
@@ -78,6 +87,9 @@ test "launch failed: the alert is in Spanish and Arabic too, but the daemon's wo
         LaunchFailure { what: launch_ended_alone(.Signal { number: 9 }) }, LaunchFailure { what: launch_ended_alone(.Unknown) },
         LaunchFailure { what: launch_silent(true) }, LaunchFailure { what: launch_silent(false) }, launch_still_there(), launch_joined_ended(),
         launch_joined_silent(), launch_cancelled(), launch_too_short(), LaunchFailure { what: launch_failed_title() }].to_vec()
+    let .Failed(lost) = launch_lost() else { assert false; return }
+    all.push(lost)
+    for code in [2i32, 13, 8] { all.push(launch_not_run(sst_plan(), .SpawnFailed { program: "/opt/freemixd", code })) }
     for f in all { assert launch_failed_text(f, .Es) != launch_failed_text(f) }
     provide { WordsDisk } {
         let .Some(root) = wt_root() else { assert false; return }
