@@ -1,0 +1,17 @@
+namespace freemix.control
+
+/// What stands on the mixes now.
+pub fn ControlCore.previews(core: ControlCore) -> freemix.ingress.PreviewBook {
+    let show = freemix.engine.authority_show_view(core.engine)
+    freemix.ingress.preview_book(desired_program_wire(show), desired_preview_wire(show), secondary_states(show))
+}
+
+/// The refusal of a take that waited, if its Preview is not the one it was pressed for. Whether the disk has the command
+/// already is asked first: what it has was checked before it went there.
+priv fn aim_refusal(core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> Option<freemix.protocol.CommandResult> {
+    let .Some(aim) = caller.aimed else { return .None }
+    if core.knows(cmd.idempotency_key) { return .None }
+    let .Some(now) = core.previews().aim(cmd.payload) else { return .None }
+    if now == aim { return .None }
+    .Some(simple_rejected(cmd.id, freemix.ingress.PREVIEW_CHANGED_CODE, freemix.ingress.PREVIEW_CHANGED_WORDS, core.revision(), false, .Some(.Conflict)))
+}

@@ -60,9 +60,12 @@ priv fn lighting_order(target: LightingTarget, device: u64, previous: u16, value
 priv fn lighting_controls(mut ports: Vec<LightingPort>, now_ms: u64) -> bool needs { std.sys.Stdio, LightingQueue } {
     let black = false
     let changes: Vec<freemix.automation.SurfaceOrder> = []
+    // Two ports may have universes of the same number.
+    let place: u64 = 0
     for port in mut ports {
         for desk in mut port.desks {
             let universe = desk.receiver.universe
+            place += 1
             for event in desk.receiver.poll(now_ms) {
                 match event {
                     .Learned { index, coarse } =>
@@ -70,10 +73,12 @@ priv fn lighting_controls(mut ports: Vec<LightingPort>, now_ms: u64) -> bool nee
                     .Ambiguous { index } =>
                         std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} ambiguous, disarmed"),
                     .Change { index, previous, value, top } => {
-                        if lighting_order(desk.targets[index], universe, previous, value, top) is .Some(order) { changes.push(order) }
+                        if lighting_order(desk.targets[index], place, previous, value, top) is .Some(order) { changes.push(order) }
                     },
                 }
             }
+            // Before a new source can set anything, so only what the old one left goes.
+            if desk.receiver.source_left() { LightingQueue.withdraw(place) }
             for i in 0..desk.targets.len() {
                 if desk.targets[i] == .Blackout && !desk.receiver.released(i) { black = true }
             }
@@ -81,6 +86,7 @@ priv fn lighting_controls(mut ports: Vec<LightingPort>, now_ms: u64) -> bool nee
     }
     // Bounded even when a peer changes every control continuously.
     if !changes.is_empty() { LightingQueue.offer(move changes, now_ms) }
+    for text in LightingQueue.troubles() { std.sys.Stdio.eprintln("freemixd: lighting: ${text}") }
     black
 }
 

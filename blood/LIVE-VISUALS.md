@@ -242,6 +242,21 @@ from fixtures for the initial check. The [two-port example](tools/e2e/lighting.p
 shows the 16-byte sACN sender ID, 16-bit level, learned mute, blackout
 channel and pixel rectangle. A blackout gate starts dark, passes only
 a fresh low signal and returns to dark when that signal disappears.
+While a source is present, the last position of each granted fader and
+mute reaches the mixer, also when somebody else edits the show or its
+disk is slow. If a person sets the same fader or mute after the desk did,
+while the desk's position still waits, the person's setting stays until
+the desk moves that control again. What counts is the order in which both
+reach the daemon, not the order in which a slow disk lets them through.
+A vMix function or a console key that may set a fader counts from when it
+came, also while it still waits for its turn. Until it is sent, every later
+position of the desk waits for it, also one of another fader: 10 seconds at
+most. A `SetVolumeFade` ends when the desk moves its fader. The order does not
+hold for the faders of a MIDI surface yet: while the disk is slow, those count
+from when they are sent.
+What still waits is dropped when its source is lost or another takes
+over, and when the show no longer has the strip.
+A shortcut press is dropped after 150 ms or after another edit.
 Check shutdown on the receiver before connecting any physical rig.
 
 

@@ -6,19 +6,28 @@ priv layer ImportDesk(files: Vec<ImportFile>): freemix.server.ImportHost, freemi
     needs { DaemonMaintenance, ImportQueue, LutQueue, Admissions, std.sys.Fs } {
     fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
         -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
-        if cmd.payload is .Inputs { operation } && operation.requests_import() {
-            return import_refusal(cmd.id, DaemonMaintenance.revision(), .PermissionDenied,
-                "host imports require an Admin control session")
-        }
-        if ImportQueue.conflicts(caller, cmd) {
-            return import_busy(cmd.id)
-        }
+        if import_guard(caller, cmd) is .Some(refusal) { return refusal }
         DaemonMaintenance.show_submit(caller, cmd)?
+    }
+    fn outcome(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, last: bool)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        DaemonMaintenance.show_outcome(caller, cmd, last)?
+    }
+    fn takes(count: u64) -> bool { DaemonMaintenance.show_takes(count) }
+    fn follow(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, after: str)
+        -> Option<freemix.protocol.CommandResult> fails { freemix.ingress.AuthorityError } {
+        if import_guard(caller, cmd) is .Some(refusal) { return .Some(refusal) }
+        DaemonMaintenance.show_follow(caller, cmd, after)?
+        .None
     }
     fn linger(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
         -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
         DaemonMaintenance.show_linger(caller, cmd)?
     }
+    fn arrive() -> u64 { DaemonMaintenance.show_arrive() }
+    fn arrived_at(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, place: u64) { DaemonMaintenance.show_arrived_at(caller, cmd, place) }
+    fn overtaken(cmd: freemix.protocol.CommandMessage, place: u64) -> bool { DaemonMaintenance.show_overtaken(cmd, place) }
+    fn kept_back(oldest: u64) { DaemonMaintenance.show_kept_back(oldest) }
     fn waiting() -> Option<freemix.ingress.ShowMark> { DaemonMaintenance.show_waiting() }
     fn settled(mark: freemix.ingress.ShowMark, hold: bool) -> bool { DaemonMaintenance.show_settled(mark, hold) }
     fn begin_import(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage,
@@ -60,6 +69,16 @@ priv layer ImportDesk(files: Vec<ImportFile>): freemix.server.ImportHost, freemi
         -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
         DaemonMaintenance.show_events(after_revision, max_batches)?
     }
+}
+
+/// What no ordinary command may do, whichever way it comes.
+priv fn import_guard(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> Option<freemix.protocol.CommandResult>
+    needs { DaemonMaintenance, ImportQueue } {
+    if cmd.payload is .Inputs { operation } && operation.requests_import() {
+        return .Some(import_refusal(cmd.id, DaemonMaintenance.revision(), .PermissionDenied, "host imports require an Admin control session"))
+    }
+    if ImportQueue.conflicts(caller, cmd) { return .Some(import_busy(cmd.id)) }
+    .None
 }
 
 priv fn import_busy(id: str) -> freemix.protocol.CommandResult needs { DaemonMaintenance } {
