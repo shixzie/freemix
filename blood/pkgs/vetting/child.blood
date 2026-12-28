@@ -16,8 +16,8 @@ pub enum VetFault {
     Crashed
     /// It used up its processor time.
     TooSlow
-    /// It was still at work at the deadline and had not used up its processor time, which is always less than the deadline.
-    /// So other work kept it from the processor, and that says nothing about the file.
+    /// It was still at work at the deadline and had not used up its processor time. Other work kept it from the processor,
+    /// and that says nothing about the file: on a full machine one that would never end is told so too.
     Starved
     /// Too many others wait. Nothing was tried.
     Busy

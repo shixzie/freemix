@@ -36,7 +36,7 @@ test "checked modules: only what the host has tried is loaded, and an upload of 
             let loaded = rows[i].1
             let core = recover_control_core(sw_config().with_checked_modules(rows[i].0), SW_ROOT)?
             assert core.script_modules.index(digest).is_some() == loaded
-            let said = sw_do(mut core, .Admin, "again ${i}", sw_set(2, source))?
+            let said = sw_do(mut core, .Admin, "again${i}", sw_set(2, source))?
             assert said == if loaded { "accepted" } else { "not_found:source:script_module_missing" }
             // Neither a trial nor a new authority over the same project gets round it.
             assert unread_module(core, source).is_empty()

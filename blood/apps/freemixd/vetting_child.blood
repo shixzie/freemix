@@ -12,7 +12,8 @@ priv fn try_input_command(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio, s
         std.sys.Stdio.eprintln("freemixd: try-input is for the daemon's own use")
         return .Some(2)
     }
-    let .Some(bytes) = freemix.vetting.vet_input(what == .Project || what == .Checkpoint || what == .Font, what == .Feed) else { return .Some(3) }
+    let project = what == .Project || what == .Checkpoint
+    let .Some(bytes) = freemix.vetting.vet_input(project || what == .Font, what == .Feed, project) else { return .Some(3) }
     freemix.vetting.vet_say(bytes.len(), try_input(what, bytes.view_of()))
     .Some(0)
 }
