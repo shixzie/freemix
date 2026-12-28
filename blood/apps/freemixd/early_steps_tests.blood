@@ -176,14 +176,14 @@ test "early cue steps: a cut before a step that takes is refused, also behind a 
                 // revision, as the telestrator's.
                 let mute = bun_command("mute", "mute", ltt_take(1))
                 let key = bun_command("key", "key", ltt_take(3))
-                for press in [mute, cut, key, edit] { assert (try freemix.ingress.Authority.submit(who, press)) is .Err(.Pending) }
+                for press in [mute.clone(), cut.clone(), key.clone(), edit.clone()] { assert (try freemix.ingress.Authority.submit(who, press)) is .Err(.Pending) }
                 est_settle(mut disk)
                 let _ = DaemonMaintenance.tick(4, 133)
                 est_settle(mut disk)
                 let .Ok(.Rejected { code, message, .. }) = (try freemix.ingress.Authority.submit(who, cut)) else { assert false; return }
                 assert code == "preview_changed" && message.contains("press again")
                 assert (try freemix.ingress.Authority.submit(who, mute)) is .Ok(.Accepted { revision: 3, .. })
-                for late in [key, edit] { assert (try freemix.ingress.Authority.submit(who, late)) is .Ok(.Rejected { code: "revision_conflict", .. }) }
+                for late in [key.clone(), edit.clone()] { assert (try freemix.ingress.Authority.submit(who, late)) is .Ok(.Rejected { code: "revision_conflict", .. }) }
                 assert DaemonMaintenance.revision() == 3 && freemix.ingress.Authority.snapshot()?.desired_program.value == 3
                 freemix.persistence.JournalLane.close()
                 freemix.persistence.JournalLane.end()

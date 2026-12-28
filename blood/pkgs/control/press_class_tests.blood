@@ -129,13 +129,12 @@ priv fn prc_core(step: freemix.model.CueAction, keys: Vec<freemix.model.Shortcut
 }
 
 test "early cue steps: a press is refused only if the step changed what it depends on" {
-    let next: freemix.model.ShortcutAction = prc_steps([.Media { input: cw_fix(2), operation: .Next }])
     let keys: Vec<freemix.model.ShortcutAction> = [
         .Cue { list: 1, operation: .Go { cue: .None } }, .Cue { list: 2, operation: .Go { cue: .None } }, .Cue { list: 1, operation: .Skip },
         .Cue { list: 2, operation: .Back }, .Cue { list: 1, operation: .Reset }, prc_steps([.Cut]),
         prc_steps([.AudioMute { input: .Preview, muted: true }]), prc_steps([.AudioMute { input: .Program, muted: true }]),
         prc_steps([.AudioMute { input: cw_fix(2), muted: true }, .Cut]), prc_steps([.Take { input: cw_fix(4) }]),
-        prc_steps([.FadeToBlack { active: false, duration_frames: 5 }]), next,
+        prc_steps([.FadeToBlack { active: false, duration_frames: 5 }]), prc_steps([.Media { input: cw_fix(2), operation: .Next }]),
     ]
     let rows: Vec<(freemix.model.CueAction, Vec<bool>)> = [
         (.AudioMute { input: cw_fix(1), muted: true }, [false, true, false, true, true, true, true, true, true, true, true, true]),
