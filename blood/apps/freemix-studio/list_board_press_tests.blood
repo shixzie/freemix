@@ -3,6 +3,11 @@ namespace freemix_studio_main
 // A press and an event of the show that cross on the way. `lblt_*` script the
 // server as in the other tests of this session.
 
+/// Colour work, which touches no list. The wire reads what the event says.
+priv fn lblp_grade(revision: u64) -> freemix.protocol.ServerMessage {
+    td_batch(revision, .GradeChanged { change: freemix.protocol.GradeDeskChange { target: .Program }, history: freemix.protocol.EditHistoryStatus.empty() })
+}
+
 test "list board: a press that crosses a take of another input goes out once, at the new revision" {
     provide { freemix.client.ClientTransport.Memory } {
         let r = lblt_open(.Operator)?
@@ -16,7 +21,7 @@ test "list board: a press that crosses a take of another input goes out once, at
         assert r.link.held.is_some() && r.link.answers.is_empty() && r.link.sent.is_none()
         let sent = lblt_serve(mut r)?
         assert sent.orders.len() == 1 && sent.orders[0].payload == .Media { input: input_wire(5), operation: .Next }
-        assert sent.orders[0].expected_revision == .Some(6) && r.reads == 1 && r.link.held.is_none() && !r.port.state.warn
+        assert sent.orders[0].expected_revision == .Some(6) && r.reads == 1 && r.link.held.is_none() && r.port.state.note.en.is_empty()
         freemix.client.ClientTransport.reset()
     }
 }
@@ -79,14 +84,14 @@ test "list board: a clock ahead of its events is asked again soon, and other wor
         r.revision = 7
         let _ = lblt_serve(mut r, 3)?
         assert !r.port.data.current && r.port.data.clock_old
-        td_inject(lblt_event(7, "grade_changed"))?
+        td_inject(lblp_grade(7))?
         let _ = lblt_serve(mut r, 4)?
         assert r.port.data.current && r.reads == 1
         // Read at 7, and heard after an event that touches no list.
         td_inject(td_program(8, 3))?
         r.revision = 8
         lblt_pass(mut r)?
-        td_inject(lblt_event(9, "grade_changed"))?
+        td_inject(lblp_grade(9))?
         let _ = lblt_serve(mut r, 2)?
         assert r.link.revision == 9 && r.port.data.current
         freemix.client.ClientTransport.reset()
