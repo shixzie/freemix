@@ -65,6 +65,37 @@ test "beat press: start, resync, continue and position count from the press, and
     assert press_close(t.frame.position, 2_600_000)
 }
 
+test "beat press: MIDI equipment gets a Start for a start that the disk held, with the clocks since the press" {
+    let t = Transport.new(freemix.types.TempoSetup { milli_bpm: 125_000, send_midi: true })?
+    let s = MidiSender.new()
+    let frames = press_grid()
+    t.connected(true)
+    t.sample(0, frames, 0)?
+    assert s.due(t, 0) == [MidiPulse.Start, MidiPulse.Clock]
+    t.control(.Stop, 1, 0)?
+    assert s.due(t, 0) == [MidiPulse.Stop, MidiPulse.Position { sixteenths: 0 }]
+    // A clock is 20 ms. Pressed at 140 ms, applied at 200 ms.
+    t.sample(10, frames, 200)?
+    t.control(.Start, 1, 140)?
+    assert s.due(t, 200) == [MidiPulse.Start, MidiPulse.Clock, MidiPulse.Clock, MidiPulse.Clock, MidiPulse.Clock]
+    t.sample(11, frames, 220)?
+    assert s.due(t, 220) == [MidiPulse.Clock]
+    // Pressed again while it runs, and held for more than the twelve clocks that a late sender makes good.
+    t.sample(30, frames, 600)?
+    t.control(.Start, 1, 300)?
+    let again = s.due(t, 600)
+    assert again.len() == 18 && again[0] == .Stop && again[1] == .Start && again[2] == .Clock && again[17] == .Clock
+    assert s.due(t, 619).is_empty() && s.due(t, 620) == [MidiPulse.Clock]
+    // What goes on from a place, and a device that comes later, is told the place.
+    t.control(.Stop, 1, 600)?
+    let _ = s.due(t, 620)
+    t.control(.Continue, 1, 600)?
+    assert s.due(t, 620).contains(.Continue)
+    t.control(.Start, 1, 540)?
+    let late = MidiSender.new()
+    assert late.due(t, 600)[0] == .Position { sixteenths: 0 }
+}
+
 test "beat press: a press since the last picture lies ahead of it, and a stamp of another clock is bounded" {
     let frames = press_grid()
     let t = Transport.new(freemix.types.TempoSetup { milli_bpm: 120_000 })?

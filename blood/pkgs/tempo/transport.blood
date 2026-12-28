@@ -13,6 +13,8 @@ pub struct BeatFrame {
     pub epoch: u64 = 0
     pub running: bool = true
     pub lost: bool = false
+    /// The epoch that a Start began, whatever place the music has reached since.
+    priv begun: Option<u64> = .None
 }
 
 priv const MAX_GESTURE_LATE_MS: u64 = 2_000
@@ -201,7 +203,10 @@ pub fn Transport.control(mut t: Transport, action: freemix.types.BeatAction, pri
     let since = beats_of(age, bpm)
     match action {
         .Arm { .. } | .Cancel => fail Error.Tempo,
-        .Start => place_beat(mut t.frame, since, at, true)?,
+        .Start => {
+            place_beat(mut t.frame, since, at, true)?
+            t.frame.begun = .Some(t.frame.epoch)
+        }
         .Stop => if t.frame.running { place_beat(mut t.frame, t.frame.position, at, false)? },
         .Continue => if !t.frame.running { place_beat(mut t.frame, t.frame.position + since, at, true)? },
         .Position { sixteenths } => {
