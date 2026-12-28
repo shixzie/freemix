@@ -1,9 +1,18 @@
 namespace freemixd_main
 
+priv enum AdvanceTurn {
+    Taken
+    /// The journal is at another append, or commands wait for it. They were pressed first.
+    Busy
+    Failed
+}
+
 /// Called with the authority lock still held. Nothing can replace a list
 /// between the decoder reaching a mark and the command's revision check.
-priv fn auto_advance(mut core: freemix.control.ControlCore, input: freemix.types.InputId, from: u32) -> bool
+priv fn auto_advance(mut core: freemix.control.ControlCore, input: freemix.types.InputId, from: u32) -> AdvanceTurn
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    // Also when the disk has just finished: a Pause must stop this item and not the next one.
+    if core.commands_wait() { return .Busy }
     let caller = freemix.ingress.CallerContext { principal_id: 5, session_id: 5, role: .Operator, via: .Some(.Playout) }
     let id = caller.scoped_key("advance-${core.server.log_id}-${input.value}-${core.now_frame}")
     let cmd = freemix.protocol.CommandMessage {
@@ -15,8 +24,12 @@ priv fn auto_advance(mut core: freemix.control.ControlCore, input: freemix.types
     let now = core.now_ms
     let before = core.revision()
     let result = try freemix.control.control_submit_at(mut core, caller, cmd, now)
-    // The reader asks again in a second, and by then the item has changed if the disk was only slow.
-    result is .Err(.Pending) || (result is .Ok(.Accepted { .. }) && core.revision() > before)
+    if result is .Err(.Pending) {
+        // Under way: the item has changed long before the reader asks again.
+        if core.in_flight(cmd.idempotency_key) { return .Taken }
+        return .Busy
+    }
+    if result is .Ok(.Accepted { .. }) && core.revision() > before { .Taken } else { .Failed }
 }
 
 priv fn apply_list_timing(mut show: freemix.engine.ShowState, ticket: InputTicket,
@@ -69,13 +82,27 @@ priv fn commit_media_steps(
         }
     }
     core.observe_media_delivery()
+    advance_lists(mut core, media, steps)
+}
+
+/// The items that reached their end. Returns how many could not be changed.
+priv fn advance_lists(
+    mut core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, steps: [MediaStep],
+) -> u64 needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     let failures = 0u64
     for step in steps {
-        if step is .Advance { input, from } && !auto_advance(mut core, input, from) {
-            failures += 1
-            media.with { mut live =>
-                for feed in mut live.feeds { if feed.id == input { feed.status.advance_fault = true } }
-            }
+        let .Advance { input, from } = step else { continue }
+        match auto_advance(mut core, input, from) {
+            .Taken => {},
+            .Busy => media.with { mut live =>
+                for feed in mut live.feeds { if feed.id == input { ask_again_at_once(mut feed) } }
+            },
+            .Failed => {
+                failures += 1
+                media.with { mut live =>
+                    for feed in mut live.feeds { if feed.id == input { feed.status.advance_fault = true } }
+                }
+            },
         }
     }
     failures

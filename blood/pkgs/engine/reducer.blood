@@ -1666,8 +1666,11 @@ fn apply_command_body(
             }
             .Ok(.None)
         }
-        .FireShortcut { shortcut, frame, selected, public_only } => {
-            apply_shortcut_fire(mut show, shortcut, frame, selected, mut events, public_only)?
+        .FireShortcut { shortcut, frame, selected, public_only, list_item } => {
+            show.list_moved = list_left(show, list_item)
+            let fired = apply_shortcut_fire(mut show, shortcut, frame, selected, mut events, public_only)
+            show.list_moved = .None
+            fired?
             .Ok(.Some(frame))
         }
         .SetScript { script, name, source } => {

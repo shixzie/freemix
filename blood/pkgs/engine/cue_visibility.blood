@@ -68,7 +68,7 @@ pub fn restrict_to_public(command: EngineCommand) -> EngineCommand {
     match command {
         .CueControl { list, operation, frame, selected, .. } =>
             .CueControl { list, operation, frame, selected, public_only: true },
-        .FireShortcut { shortcut, frame, selected, .. } => .FireShortcut { shortcut, frame, selected, public_only: true },
+        .FireShortcut { shortcut, frame, selected, list_item, .. } => .FireShortcut { shortcut, frame, selected, public_only: true, list_item },
         _ => command.clone(),
     }
 }

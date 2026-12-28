@@ -3765,6 +3765,20 @@ schema 77).
   and the list keeps its length; an item shorter than its transition steps
   on its first played frame after the first. The last item of a list that
   does not loop still plays to its end.
+- An input trigger's playback time and time remaining count within the
+  active item of a list, in program frames from its in mark. A time
+  remaining that the item has not reached when the list goes on by itself
+  fires then, once: it lies inside the transition, or the file is shorter
+  than it states. An operator's step drops it. An item of unknown length
+  has no time remaining. What a trigger does belongs to the item it fired
+  for: once the list has left that item, by itself or by a command, a Next,
+  Previous or Restart of the same list in the trigger's shortcut, or in a
+  cue it starts at once, is left out, and the other steps are done. So "10
+  frames before the end: Next" plays every item once. A shortcut with
+  nothing else in it is not fired then and makes no revision. A script and
+  the steps of a cue after a wait act as they are written. A Restart so
+  cannot repeat an item from inside its transition. A Pause is not left
+  out: at the hand-over it stops the item that has just begun.
 - The native daemon composites the outgoing and incoming decoders on the
   CPU into the list input's picture and mixes their sound with the
   transition's gains; the next item's file is opened ahead (prefetched) so
