@@ -8119,6 +8119,30 @@ msgctxt "web.2a18adb7b380"
 msgid "What this figure means"
 msgstr "معنى هذا الرقم"
 
+msgctxt "web.e01fa5429890"
+msgid "The message waits for the project's disk. It is not sent yet."
+msgstr "الرسالة تنتظر قرص المشروع. لم تُرسل بعد."
+
+msgctxt "web.1072cf20616a"
+msgid "The message has no answer yet."
+msgstr "لا يوجد رد على الرسالة بعد."
+
+msgctxt "web.216c083c5859"
+msgid "The message before this one has no answer yet. This one was not sent."
+msgstr "لا يوجد رد على الرسالة السابقة بعد. لم تُرسل هذه."
+
+msgctxt "web.f9324401973e"
+msgid "The message was not sent: the project's disk did not take it in time. Try again later."
+msgstr "لم تُرسل الرسالة: لم يقبلها قرص المشروع في الوقت المناسب. حاول لاحقًا."
+
+msgctxt "web.fe471169b552"
+msgid "The message was sent."
+msgstr "أُرسلت الرسالة."
+
+msgctxt "web.b0284817c0ba"
+msgid "The show did not confirm the message. Look before you repeat it."
+msgstr "لم يؤكد العرض الرسالة. انظر قبل أن تكررها."
+
 msgctxt "web.8335e4c92c40"
 msgid "Echo"
 msgstr "الصدى"

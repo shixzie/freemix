@@ -42,8 +42,9 @@ priv fn read_media_list(media: std.sync.Mutex<MediaState>, core: freemix.control
     }
 }
 
-/// One message to guests, once for each `request_id`. `Result` means that
-/// nobody can say whether it was sent, or that the journal takes nothing.
+/// One message to guests, once for each `request_id`. A `Result` says that it waits and has not gone out
+/// (`unavailable`, to be asked again), that it was not sent and never will be (`journal_busy`), or, after a restart
+/// or a lost record, that nobody can say (`unavailable`, final).
 priv fn web_guest_say(mut core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>, desk: std.sync.Mutex<ActionDesk>,
     receipts: std.sync.Mutex<freemix.control.LiveDelayReceipts>, native: freemix.ingress.CallerContext,
     request: freemix.protocol.GuestLobbyRequest, lobby: u64, to: freemix.protocol.GuestAddress, body: str, now_ms: u64) -> freemix.ingress.WebDeskAnswer
@@ -54,21 +55,42 @@ priv fn web_guest_say(mut core: freemix.control.ControlCore, media: std.sync.Mut
         .Known(result) => {
             if result is .Accepted { .. } { return web_guest_reply(request, .Done) }
             if result is .Rejected { code, message, .. } && code == "invalid_command" {
+                if message == SAY_LATE { return web_say_unsent(core, request) }
                 if (try std.json.decode<freemix.protocol.GuestRefusal>(message)) is .Ok(refusal) { return web_guest_reply(request, .Refused { refusal }) }
+            }
+            // Reserved. If it is still in the desk, what became of it is known, only not yet written down.
+            if result is .Rejected { code, .. } && code == "unavailable" {
+                if desk.with({ mut d => say_now(mut d, key, now_ms) }) is .Some(now) { return web_say_now(core, request, now) }
             }
             return .Result(result)
         }
     }
-    // The same press while the first is still waiting, or a full desk.
-    if !action_room(desk, key) { return .Result(action_busy(core, request.request_id)) }
+    // The same press while the first is still waiting.
+    if desk.with({ mut d => say_now(mut d, key, now_ms) }) is .Some(now) { return web_say_now(core, request, now) }
+    if !action_room(desk, key) { return web_say_unsent(core, request) }
     if !(media.with { mut live => guest_say_allowed(mut live, native.principal_id, now_ms) }) { return web_guest_reply(request, .Refused { refusal: .RateLimited }) }
-    match begin_action(media, mut core, desk, receipts, ActionRow { caller: native, key, action: .SayStart { ticket, request: request.clone() } }, now_ms) {
-        .Some(.Said(reply)) => web_guest_reply(request, reply),
-        .Some(.Unsaid) => .Result(freemix.protocol.CommandResult.Rejected { id: request.request_id.clone(), code: "unavailable", message: "the journal takes no entry",
-            fields: [], current_revision: core.revision(), retryable: true, reason: .Some(.Unavailable) }),
-        // It goes on by itself. The page asks again with the same id and hears how it ended.
-        _ => .Result(action_busy(core, request.request_id)),
+    let action = DeskAction.SayStart { ticket, request: request.clone(), until_ms: now_ms + SAY_WAIT_MS }
+    match begin_action(media, mut core, desk, receipts, ActionRow { caller: native, key: key.clone(), action }, now_ms) {
+        .Some(.Said(reply)) => return web_guest_reply(request, reply),
+        .Some(_) => return web_say_unsent(core, request),
+        .None => (),
     }
+    // It goes on by itself. The page asks again with the same id and hears how it ended.
+    if desk.with({ mut d => say_now(mut d, key, now_ms) }) is .Some(now) { return web_say_now(core, request, now) }
+    .Result(action_busy(core, request.request_id))
+}
+
+priv fn web_say_now(core: freemix.control.ControlCore, request: freemix.protocol.GuestLobbyRequest, now: SayNow) -> freemix.ingress.WebDeskAnswer {
+    match now {
+        .Waits => .Result(action_busy(core, request.request_id)),
+        .Dropped => web_say_unsent(core, request),
+        .Went(reply) => web_guest_reply(request, reply),
+    }
+}
+
+priv fn web_say_unsent(core: freemix.control.ControlCore, request: freemix.protocol.GuestLobbyRequest) -> freemix.ingress.WebDeskAnswer {
+    .Result(.Rejected { id: request.request_id.clone(), code: freemix.ingress.BUSY_CODE.clone(), message: SAY_LATE.clone(),
+        fields: [], current_revision: core.revision(), retryable: true, reason: .Some(.Unavailable) })
 }
 
 priv fn web_guest_reply(request: freemix.protocol.GuestLobbyRequest, reply: freemix.protocol.GuestLobbyReply) -> freemix.ingress.WebDeskAnswer {
