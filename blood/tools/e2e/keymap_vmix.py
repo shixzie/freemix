@@ -100,13 +100,13 @@ def pressed(desk, path):
     if os.path.exists(desk.file):
         os.remove(desk.file)
     template = exported(path, [("F1", "PreviewInput", 3, "", ""), ("F2", "Cut", 0, "", "Go"), ("F3", "SetText", d.title, TEXT, "Name"), ("F4", "SetVolume", 2, "50", ""),
-        ("F6", "PreviewInput", 4, "", ""), ("F6", "Cut", 0, "", ""), ("NumPad1", "Cut", 0, "", ""), ("F7", "SetFader", 0, "9", ""), ("F8", "Cut", 0, "", ""), ("F9", "PreviewInput", 99, "", "")])
+        ("F6", "PreviewInput", 4, "", ""), ("F6", "Cut", 0, "", ""), ("NumPad1", "Cut", 0, "", ""), ("F7", "SendKeys", 0, "{F5}", ""), ("F8", "Cut", 0, "", ""), ("F9", "PreviewInput", 99, "", "")])
     code, _, err = desk.keymap("set", "F8", "preview 1")
     check("a key of the console is there before the import", code == 0, err)
     code, out, err = desk.keymap("import-vmix", template)
     head, by = rows(out)
     check("the template is imported, all but three", code == 0 and head["imported"] == "7" and head["not-imported"] == "3", out + err)
-    check("the three are named", "number pad" in by[7][0][-1] and "T-bar" in by[8][0][-1] and "taken" in by[9][0][-1], out)
+    check("the three are named", "number pad" in by[7][0][-1] and "keystrokes" in by[8][0][-1] and "taken" in by[9][0][-1], out)
     desk.keymap("set", "F10", "take 1")
     check("the show begins with input 1 on Program", desk.press("F10")[0] in (0, 1) and desk.program()[0] == 1, desk.program())
     code, out, err = desk.press("F1", "F2")
