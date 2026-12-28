@@ -5457,9 +5457,13 @@ implementation). Each part adds its sentence here when it lands.
   than 4 codes and a sixteenth of the gap between those two become their
   mean. Combs are found for groups of eight pixels from the five lines
   around them, by comparing the differences between the fields with those
-  inside each field. The effect sees one picture only: a still pattern of
-  alternating single lines and a still slanted hairline count as combed,
-  and a movement of one line for each field counts as still.
+  inside each field.
+- What parameter 3 is for: interlaced pictures with fine detail that stand
+  still or move fast. What it is not for: slow vertical movement, such as a
+  roll of credits; use parameter 1 there. The effect sees one picture only,
+  in which a movement of one line for each field looks like still detail, so
+  combs stay. For the same reason a still slanted hairline and a still
+  pattern of alternating single lines are taken for combs and look broken.
 - A virtual input may include `WireInputSource.Virtual.camera` with
   `WireCameraPlace.At` on creation to save its position in one edit with an
   expected revision, without moving the camera or writing a hardware preset.

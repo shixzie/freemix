@@ -16,8 +16,9 @@ priv struct FieldMove {
     object: bool = false
     /// `di_hard` instead of `di_scene`.
     hard: bool = false
-    /// How far mode 3 must be above mode 1, in decibels.
-    ahead: f64 = -1.0
+    /// How far mode 3 is above mode 1, in decibels: measured, and rounded down
+    /// to a hundredth. A change of the rule may not make it less.
+    ahead: f64
 }
 
 @overflow(wrap)
@@ -147,7 +148,7 @@ priv fn di_judge(moves: [FieldMove], still: f64) -> Vec<str> {
             row = "${row}  mode ${mode} ${di_tenths(got[mode])} (${combs[mode]})"
         }
         table.push("${row}  smooth field ${di_tenths(di_psnr(truth, di_smooth(woven, DW * 4)))}")
-        if got[3] < got[1] + m.ahead { wrong.push("${name}: too far below one field, or too little above it") }
+        if got[3] < got[1] + m.ahead { wrong.push("${name}: ${di_tenths((got[3] - got[1]).abs())} dB from one field, was ${m.ahead}") }
         if m.dx == 0 && m.dy == 0 {
             // The woven picture is the truth here.
             if got[3] < still { wrong.push("${name}: still detail is lost") }
@@ -160,28 +161,34 @@ priv fn di_judge(moves: [FieldMove], still: f64) -> Vec<str> {
 }
 
 test "deinterlace: the adaptive mode keeps a still picture and takes the combs out of a moving one" {
-    // Where nothing moves it reaches 44.3 dB and not 99: on the two rows beside
+    // Where nothing moves it reaches 44.28 dB and not 99: on the two rows beside
     // the one-pixel level line 139 pixels still pass for combs, where another
     // edge crosses it. One field reaches 24.2 there. In the pictures with a box
     // most of the picture stands still.
     let moves: Vec<FieldMove> = [
-        FieldMove { ahead: 20.0 }, FieldMove { dx: 1, ahead: 3.0 }, FieldMove { dx: 3, ahead: 2.5 }, FieldMove { dx: 13, ahead: 2.0 },
-        FieldMove { dy: 1 }, FieldMove { dy: 2 }, FieldMove { dy: 3 }, FieldMove { dx: 5, dy: 3, ahead: 1.5 },
-        FieldMove { dx: 4, object: true, ahead: 9.0 }, FieldMove { dx: 12, dy: 5, object: true, ahead: 8.0 }]
-    assert di_judge(moves, 44.0) == []
+        FieldMove { ahead: 20.06 }, FieldMove { dx: 1, ahead: 3.30 }, FieldMove { dx: 3, ahead: 2.95 }, FieldMove { dx: 13, ahead: 2.41 },
+        // A known limit, for the reason given at the test card below.
+        FieldMove { dy: 1, ahead: 0.02 }, FieldMove { dy: 2, ahead: -0.73 },
+        // The dearest place of `COMB_MARGIN` and the weights that keep a still
+        // level line under noise: 1.65 without them.
+        FieldMove { dy: 3, ahead: 0.01 }, FieldMove { dx: 5, dy: 3, ahead: 1.80 },
+        FieldMove { dx: 4, object: true, ahead: 9.54 }, FieldMove { dx: 12, dy: 5, object: true, ahead: 8.35 }]
+    assert di_judge(moves, 44.28) == []
 }
 
-test "deinterlace: what the adaptive mode reaches on a test card with hard edges and hairlines" {
-    // These limits are what the rule reaches, not what one would wish for. A
-    // move of one line for each field looks like still detail in one picture,
-    // so nothing is done about it, and slow moves up and down stay up to 2.8 dB
-    // below mode 1. A still hairline on a slant passes for a comb and is broken.
+test "deinterlace: the known limit of the adaptive mode on a test card with hard edges and hairlines" {
+    // Below zero one field alone is better. That is a known limit and no goal:
+    // the mode sees one picture, in which a move of one line for each field
+    // looks like still detail, so slow moves up and down keep their combs. Only
+    // the picture before could tell. Mode 1 is the choice for a roll of credits.
+    // A still hairline on a slant looks like a comb and is broken, which is why
+    // the card reaches only 22.29 dB where nothing moves.
     let moves: Vec<FieldMove> = [
-        FieldMove { hard: true, ahead: 3.4 }, FieldMove { dx: 1, hard: true, ahead: 0.4 }, FieldMove { dx: 3, hard: true, ahead: -0.3 },
-        FieldMove { dx: 13, hard: true, ahead: -0.3 }, FieldMove { dy: 1, hard: true, ahead: -2.8 }, FieldMove { dy: 2, hard: true, ahead: -2.1 },
-        FieldMove { dy: 3, hard: true, ahead: -1.9 }, FieldMove { dx: 5, dy: 3, hard: true, ahead: -1.4 },
-        FieldMove { dx: 4, hard: true, object: true, ahead: 2.6 }, FieldMove { dx: 12, dy: 5, hard: true, object: true, ahead: 2.4 }]
-    assert di_judge(moves, 22.0) == []
+        FieldMove { hard: true, ahead: 3.62 }, FieldMove { dx: 1, hard: true, ahead: 0.61 }, FieldMove { dx: 3, hard: true, ahead: -0.01 },
+        FieldMove { dx: 13, hard: true, ahead: 0.01 }, FieldMove { dy: 1, hard: true, ahead: -2.63 }, FieldMove { dy: 2, hard: true, ahead: -1.87 },
+        FieldMove { dy: 3, hard: true, ahead: -1.70 }, FieldMove { dx: 5, dy: 3, hard: true, ahead: -1.19 },
+        FieldMove { dx: 4, hard: true, object: true, ahead: 2.72 }, FieldMove { dx: 12, dy: 5, hard: true, object: true, ahead: 2.59 }]
+    assert di_judge(moves, 22.29) == []
 }
 
 test "deinterlace: a still level line does not flicker under noise, on either field" {
@@ -263,11 +270,11 @@ test "deinterlace: the adaptive mode shows one field on every line, the first an
 
 test "deinterlace: rows and float take the decisions of the plain 8-bit form on woven pictures" {
     for (width, height) in [(61u64, 23u64), (64, 24), (9, 6), (8, 5), (5, 9), (320, 40)] {
-        for m in [FieldMove {}, FieldMove { dx: 3 }, FieldMove { dx: 40, dy: 9 }] {
+        for (dx, dy) in [(0u64, 0u64), (3, 0), (40, 9)] {
             let from: Vec<u8> = []
             for y in 0..height {
                 for x in 0..width {
-                    for k in 0..4u64 { from.push(di_scene(x + y % 2 * m.dx, y + y % 2 * m.dy, k)) }
+                    for k in 0..4u64 { from.push(di_scene(x + y % 2 * dx, y + y % 2 * dy, k)) }
                 }
             }
             let signal: Vec<f32> = []

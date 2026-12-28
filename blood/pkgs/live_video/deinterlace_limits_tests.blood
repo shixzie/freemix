@@ -1,0 +1,70 @@
+namespace freemix.live_video
+
+// What the adaptive deinterlacer reaches on FFmpeg's `testsrc2`, a picture that
+// was not drawn for it. The test needs `ffmpeg` and says so where it is missing.
+
+priv const DLT_W: u64 = 640
+priv const DLT_H: u64 = 360
+
+/// The picture `time` fields later: all of it scrolls round, or a box of 160 by
+/// 90 with other content moves over it.
+priv fn dlt_view(card: [u8], dx: u64, dy: u64, object: bool, time: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(DLT_W * DLT_H * 4)
+    let (left, top) = (200 + time * dx, 120 + time * dy)
+    for y in 0..DLT_H {
+        for x in 0..DLT_W {
+            let v = if !object { card[(y + time * dy) % DLT_H * DLT_W + (x + time * dx) % DLT_W] }
+                else if x >= left && x < left + 160 && y >= top && y < top + 90 { 255u8 - card[(y - top) * 2 * DLT_W + ((x - left) * 2 + 100) % DLT_W] }
+                else { card[y * DLT_W + x] }
+            for _ in 0..3u64 { out.push(v) }
+            out.push(255)
+        }
+    }
+    out
+}
+
+/// Peak signal to noise in decibels; 99 for the same bytes.
+priv fn dlt_psnr(a: [u8], b: [u8]) -> f64 {
+    let sum: u64 = 0
+    for i in 0..a.len() / 4 {
+        let d = a[i * 4].to_i64() - b[i * 4].to_i64()
+        sum += (d * d).to_u64()
+    }
+    if sum == 0 { return 99.0 }
+    10.0 * std.f64.log10(65_025.0 * (a.len() / 4).to_f64() / sum.to_f64())
+}
+
+test "deinterlace: the known limit of the adaptive mode on FFmpeg's testsrc2" {
+    provide { DeepIoHost } { provide { freemix.process.Processes.Posix } {
+        let made = dio_tool(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=${DLT_W}x${DLT_H}", "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"])?
+        let .Some(card) = made else {
+            std.sys.Stdio.eprintln("SKIPPED without ffmpeg")
+            assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+            return
+        }
+        assert card.len() == DLT_W * DLT_H
+        // Decibels of mode 3 above mode 1: measured, and rounded down to a
+        // hundredth. FFmpeg 7.1 and 9.1 draw the same bytes. Below zero one
+        // field alone is better, which is a known limit and no goal: in one
+        // picture a move of one line for each field looks like still detail, so
+        // slow moves up and down keep their combs. A change of the rule may not
+        // make any of them less.
+        let moves: [(u64, u64, bool, f64); 9] = [
+            (1, 0, false, 0.53), (3, 0, false, -0.23), (13, 0, false, -0.68), (0, 1, false, -3.89), (0, 2, false, -3.94),
+            (0, 3, false, -3.76), (5, 3, false, -3.72), (4, 0, true, 3.71), (12, 5, true, 3.86)]
+        let wrong: Vec<str> = []
+        let truth = dlt_view(card, 0, 0, false, 0)
+        let still = freemix.compositor.apply_video_effect(truth, DLT_W, DLT_H, .Deinterlace { mode: 3 })
+        if dlt_psnr(truth, still) < 39.42 { wrong.push("still detail is lost") }
+        for (dx, dy, object, ahead) in moves {
+            let first = dlt_view(card, dx, dy, object, 0)
+            let woven = dlt_view(card, dx, dy, object, 1)
+            for y in 0..DLT_H { if y % 2 == 0 { for i in y * DLT_W * 4..(y + 1) * DLT_W * 4 { woven[i] = first[i] } } }
+            let one = dlt_psnr(first, freemix.compositor.apply_video_effect(woven, DLT_W, DLT_H, .Deinterlace { mode: 1 }))
+            let three = dlt_psnr(first, freemix.compositor.apply_video_effect(woven, DLT_W, DLT_H, .Deinterlace { mode: 3 }))
+            std.sys.Stdio.eprintln("DEINTERLACE testsrc2 ${if object { "box" } else { "pan" }} ${dx},${dy}: mode 1 ${one} dB, mode 3 ${three} dB")
+            if three < one + ahead { wrong.push("${dx},${dy}: ${three - one} dB from one field, was ${ahead}") }
+        }
+        assert wrong == []
+    } }
+}
