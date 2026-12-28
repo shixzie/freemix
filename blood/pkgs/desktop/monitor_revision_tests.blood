@@ -1,0 +1,85 @@
+namespace freemix.desktop
+
+// A commit changes the revision of the whole project. What the monitors show
+// stays right through it, unless the show, the input or the connection is another.
+
+priv fn guided_desk() -> Desk {
+    let desk = color_desk()
+    let _ = look_action(mut desk.look, .ProjectGuides)
+    desk.layer.phase = .Ready
+    desk.layer.png = layer_test_png(8, 4)
+    desk
+}
+
+priv fn edited(revision: u64) -> freemix.api.ApiStatusView {
+    let status = fixture(8)
+    status.revision = revision
+    status
+}
+
+test "monitor guides: commits refresh the layer without taking it off the pictures" {
+    let desk = guided_desk()
+    let traffic = pictures_on()
+    let picture = box_at(90.0, 50.0, 320.0, 160.0)
+    for revision in 74u64..90 {
+        accept(mut desk, Probe { status: .Some(edited(revision)) }, revision, false)
+        assert desk.layer.phase == .Needed
+        assert layer_box(desk, traffic.preview, false, picture) == picture && layer_box(desk, traffic.program, true, picture) == picture
+        assert layout(desk, box_at(0.0, 0.0, 800.0, 560.0)).any { item => item.action == .GuideBus(true) && item.title == "Project ✓" }
+    }
+    assert look_action(mut desk.look, .GuideBus(true))
+    assert layer_box(desk, traffic.program, true, picture) == no_box()
+}
+
+test "monitor guides: another show, an older revision or a lost connection takes the layer away at once" {
+    let traffic = pictures_on()
+    let picture = box_at(90.0, 50.0, 320.0, 160.0)
+    let other = edited(74)
+    other.show_name = "Morning edition"
+    let back = edited(74)
+    back.frame = 0
+    let old = edited(72)
+    for next in [Probe {}, Probe { status: .Some(other) }, Probe { status: .Some(old) }] {
+        let desk = guided_desk()
+        accept(mut desk, next.clone(), 3, false)
+        assert layer_box(desk, traffic.program, true, picture) == no_box()
+        assert desk.layer.png.is_empty() && desk.layer.phase == .Needed
+        accept(mut desk, Probe { status: .Some(back.clone()) }, 4, false)
+        assert layer_box(desk, traffic.program, true, picture) == no_box()
+    }
+}
+
+test "monitor guides: an answer that overtakes the status is taken, and one of a passed revision is asked for again soon" {
+    let desk = online(8)
+    let mask = layer_test_png(8, 4)
+    desk.layer.phase = .Loading
+    assert current_layer(mut desk, .Some(MonitorStamp { revision: 74 }), mask.view_of(), 2)
+    // The commit came after the request: no need to wait a full second.
+    desk.layer.phase = .Loading
+    accept(mut desk, Probe { status: .Some(edited(75)) }, 3, false)
+    assert desk.layer.phase == .Loading
+    assert !current_layer(mut desk, .Some(MonitorStamp { revision: 74 }), mask.view_of(), 4)
+    assert desk.layer.phase == .Needed && desk.layer.due == 4 + 250 * MS
+}
+
+test "monitor guides: a layer newer than the status waits until a status of the same show confirms it" {
+    let desk = online(8)
+    let mask = layer_test_png(8, 4)
+    let stamp = Option.Some(MonitorStamp { revision: 80 })
+    hold_layer(mut desk.layer, stamp, mask.clone())
+    assert confirmed_layer(mut desk).is_none() && desk.layer.phase == .Ready
+    accept(mut desk, Probe { status: .Some(edited(79)) }, 3, false)
+    assert confirmed_layer(mut desk).is_none()
+    accept(mut desk, Probe { status: .Some(edited(83)) }, 4, false)
+    assert confirmed_layer(mut desk) == .Some(mask.clone()) && confirmed_layer(mut desk).is_none()
+    // The answer came from the next project. Its first status drops it.
+    hold_layer(mut desk.layer, .Some(MonitorStamp { revision: 900 }), mask.clone())
+    let other = edited(900)
+    other.show_name = "Morning edition"
+    accept(mut desk, Probe { status: .Some(other) }, 5, false)
+    assert confirmed_layer(mut desk).is_none() && desk.layer.phase == .Needed
+    // The same picture is not installed a second time.
+    desk.layer.png = mask.clone()
+    hold_layer(mut desk.layer, .Some(MonitorStamp { revision: 900 }), move mask)
+    assert confirmed_layer(mut desk).is_none() && desk.layer.held.is_empty()
+}
