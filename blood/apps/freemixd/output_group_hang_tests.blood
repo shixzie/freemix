@@ -1,25 +1,66 @@
 namespace freemixd_main
 
-// A group stop while one real encoder will not go away.
+// A group stop while one encoder will not go away. When each is ended is judged with a clock of its own in
+// pkgs/live_sink/stop_order_tests.blood, and in real time by tools/e2e/output_stop.sh.
 
-/// Real FFmpeg for every output. The one for `web2` ignores SIGTERM and SIGINT, and when FFmpeg is done
-/// it stays with all its pipes open, as a child stuck on a dead disk or network does.
-priv const OGH_ENCODER: str = "#!/bin/sh\ncase \"$$PWD\" in\n*/web2) trap '' TERM INT HUP; ffmpeg \"$$@\"; sleep 98765.OGH ;;\n*) exec ffmpeg \"$$@\" ;;\nesac\n"
-
-/// `state arguments` of every process that is ours by its arguments or is our dead child.
-priv const OGH_LOOK: str = "for p in /proc/[0-9]*; do s=$$(sed 's/.*) //' $$p/stat 2>/dev/null) || continue; set -- $$s; a=$$(tr '\\0' ' ' < $$p/cmdline 2>/dev/null); case \"$$1 $$a\" in *98765.OGH*) echo \"$$1 $$a\" ;; Z*) [ \"$$2\" = \"$$PPID\" ] && echo \"zombie of ours\" ;; esac; done; true"
-
-priv fn ogh_look(mine: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
-    let out = av_tool("sh", ["-c", std.text.replace(OGH_LOOK, "OGH", mine)].to_vec(), 65_536)?
-    let lines: Vec<str> = []
-    for line in std.text.split(std.text.from_utf8_lossy(out.stdout), "\n") {
-        // The looking shell has the number in its own arguments.
-        if !line.is_empty() && !line.contains("/proc/") { lines.push(line.clone()) }
+/// Sink `deaf` is asked to stop and does not end, until `OgStage.kill`.
+priv layer OghDeaf(deaf: u64): freemix.live_sink.Sinks needs { freemix.live_sink.Sinks } {
+    fn status(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } {
+        let st = freemix.live_sink.Sinks.status(handle)?
+        if handle.id == deaf && st.phase == .Finished {
+            st.phase = .Draining
+            st.ended = false
+        }
+        st
     }
-    std.text.join(lines, "\n")
+    ..
 }
 
-test "output group: a stop ends an encoder that ignores signals at its deadline, with the recording whole and nothing left behind" {
+test "output group: at a stop the others end on the next pictures while one encoder hangs, and nobody asks it twice" {
+    provide { RtmHost, OgCalls, RtmSpace } { provide { OghDeaf(2) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let targets: Vec<freemix.model.StreamTarget> = []
+        for id in 1..=3 { targets.push(og_target(id, .Srt, "srt://192.0.2.1:${9_000 + id}")) }
+        let p = og_project(targets)?
+        let show = og_show(p)
+        let live = og_live(mut show, p, "/rec/group.mp4")?
+        let all: Vec<freemix.engine.OutputRef> = [.Stream { target: 1 }, .Stream { target: 2 }, .Stream { target: 3 }, .Recorder { slot: 1 }]
+        assert og_send(mut show, .Start, all)
+        for _ in 0..3 { rtm_tick(mut live, mut show, p, 0.0) }
+        std.test.assert_eq("all run", og_states(live), "1r=recording 1s=live 2s=live 3s=live")
+        assert og_send(mut show, .Stop, all)
+        for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.0) }
+        std.test.assert_eq("only the deaf one is left", og_states(live), "1r=off 1s=off 2s=draining 3s=off")
+        // As long as it takes: the show goes on, and the hung one is waited for and not asked again.
+        for _ in 0..300 { rtm_tick(mut live, mut show, p, 0.0) }
+        assert og_states(live) == "1r=off 1s=off 2s=draining 3s=off" && OgStage.stops().len() == 4
+        for d in live.destinations {
+            assert d.handle.is_none()
+            if d.status.id == 2 { assert d.finishing.len() == 1 && d.status.finalized == 0 }
+            else { assert d.finishing.is_empty() && d.status.finalized == 1 && d.status.fault.is_none() }
+        }
+        OgStage.kill("srt:9002")
+        for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.0) }
+        for d in live.destinations {
+            assert d.finishing.is_empty()
+            if d.status.id == 2 { assert d.status.finalized == 0 && d.status.fault is .Some(_) }
+        }
+    } }
+}
+
+/// Real FFmpeg for every output. The one for `web2` ignores SIGTERM and SIGINT, and a helper of its own keeps it
+/// and all its pipes there when FFmpeg is done, as a child stuck on a dead disk or network does.
+priv const OGH_ENCODER: str = "#!/bin/sh\ncase \"$$PWD\" in\n*/web2) trap '' TERM INT HUP; sleep 98765.OGH & ffmpeg \"$$@\"; wait ;;\n*) exec ffmpeg \"$$@\" ;;\nesac\n"
+
+/// The files in /proc of every process that is ours by its arguments, and of every dead child of this process. Two
+/// programs in all, not three for each process: on a busy machine hundreds of them take longer than `av_tool` waits.
+priv const OGH_LOOK: str = "grep -lazs '98765[.]OGH' /proc/[0-9]*/cmdline; grep -las \") Z $$PPID \" /proc/[0-9]*/stat; true"
+
+priv fn ogh_look(mine: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    std.text.trim(std.text.from_utf8_lossy(av_tool("sh", ["-c", std.text.replace(OGH_LOOK, "OGH", mine)].to_vec(), 65_536)?.stdout))
+}
+
+test "output group: a stop ends an encoder that ignores signals, with the recording whole and nothing left behind" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
         if !std.sys.Fs.exists("/proc/self/stat")? { return }
         let tmp = std.test.TempDir.with_prefix("freemix-hang")?
@@ -41,50 +82,62 @@ test "output group: a stop ends an encoder that ignores signals at its deadline,
             let p = og_project(targets)?
             let show = og_show(p)
             let live = og_live(mut show, p, "${dir}/show.mp4")?
-            // Fifteen seconds by default. The rule is the same.
-            for d in mut live.destinations { d.spec.drain_ms = 4_000 }
+            // Only the hung one may meet its deadline. On a busy machine the others get all the time they want.
+            for d in mut live.destinations { d.spec.drain_ms = if !d.recorder && d.status.id == 2 { 4_000 } else { 300_000 } }
             let all: Vec<freemix.engine.OutputRef> = [.Stream { target: 1 }, .Stream { target: 2 }, .Stream { target: 3 }, .Recorder { slot: 1 }]
             assert og_send(mut show, .Start, all)
-            for _ in 0..90 {
-                rtm_tick(mut live, mut show, p, 0.0)
-                std.sys.Clock.sleep(std.time.millis(20))
+            // Ninety pictures, no faster than the encoders take them, and until all of them run.
+            let made = 0u64
+            for _ in 0..12_000 {
+                if made >= 90 && og_states(live) == "1r=recording 1s=live 2s=live 3s=live" { break }
+                if live.destinations.any({ d => d.status.queued > 6 }) {
+                    let _ = service_outputs(mut live, false)
+                    for d in mut live.destinations { refresh_sink(mut d, show.current_frame * 33) }
+                } else {
+                    rtm_tick(mut live, mut show, p, 0.0)
+                    made += 1
+                }
+                std.sys.Clock.sleep(std.time.millis(10))
             }
-            assert og_states(live) == "1r=recording 1s=live 2s=live 3s=live"
+            std.test.assert_eq("all run after ${made} pictures", og_states(live), "1r=recording 1s=live 2s=live 3s=live")
+            assert ogh_look(mine)?.contains("/cmdline")
 
             let asked = std.sys.Clock.now()
             assert og_send(mut show, .Stop, all)
-            let hung = false
-            let others = 0u64
-            let last = 0u64
-            for _ in 0..3_000 {
+            let hung_ms = 0u64
+            for _ in 0..60_000 {
                 rtm_tick(mut live, mut show, p, 0.0)
-                let took = (std.sys.Clock.now() - asked) / 1_000_000
-                let busy: Vec<u64> = []
+                let left = 0u64
                 for d in live.destinations {
-                    if d.handle is .Some(_) || !d.finishing.is_empty() { busy.push(if d.recorder { 0 } else { d.status.id }) }
+                    if d.handle is .None && d.finishing.is_empty() {
+                        if !d.recorder && d.status.id == 2 && hung_ms == 0 { hung_ms = (std.sys.Clock.now() - asked) / 1_000_000 }
+                    } else { left += 1 }
                 }
-                if busy == [2] && others == 0 {
-                    others = took
-                    hung = ogh_look(mine)?.contains("sleep 98765.${mine}")
-                }
-                if busy.is_empty() { last = took; break }
+                if left == 0 { break }
                 std.sys.Clock.sleep(std.time.millis(5))
             }
-            // The rest ended by themselves while it hung. It went after its drain and the second for SIGTERM.
-            assert hung && others > 0 && others < 3_900
-            assert last >= 4_900 && last < 7_500
+            // Its drain and the second for SIGTERM. A busy machine can only make this longer, so there is no other limit here.
+            std.test.assert_eq("the hung one had its whole time: ${hung_ms} ms", hung_ms >= 5_000, true)
             for d in live.destinations {
-                if d.status.id == 2 { assert d.status.state != "off" || d.status.fault is .Some(_) }
-                else { assert d.status.state == "off" && d.status.finalized == 1 && d.status.dropped == 0 }
+                assert d.handle.is_none() && d.finishing.is_empty()
+                let seen = "${d.status.id} recorder=${d.recorder} ${d.status.state} finalized=${d.status.finalized} dropped=${d.status.dropped} fault=${d.status.fault ?? "-"}"
+                let good = if !d.recorder && d.status.id == 2 { d.status.finalized == 0 && d.status.fault is .Some(_) }
+                    else { d.status.state == "off" && d.status.finalized == 1 && d.status.dropped == 0 }
+                std.test.assert_eq(seen, good, true)
             }
             let count = ["-v", "error", "-count_packets", "-select_streams", "v:0", "-show_entries", "stream=nb_read_packets",
                 "-of", "default=nw=1:nk=1", "${dir}/show.mp4"].to_vec()
             let recorded = std.num.parse_u64(std.text.trim(std.text.from_utf8_lossy(av_tool("ffprobe", count, 4_096)?.stdout))) ?? 0
-            assert recorded > 0 && recorded == live.destinations[0].status.accepted
-            // What swept behind an ended child is itself reaped when the next one starts or ends.
-            std.sys.Clock.sleep(std.time.millis(300))
-            let _ = freemix.process.Processes.start(freemix.process.ProcSpec { program: "/bin/sleep", args: ["9"] })?
-            assert ogh_look(mine)? == ""
+            assert recorded >= 90 && recorded == live.destinations[0].status.accepted
+            // What sweeps behind an ended child is a child too, and is collected when it is done.
+            let left = "not looked"
+            for _ in 0..200 {
+                freemix.process.Processes.collect()
+                left = ogh_look(mine)?
+                if left.is_empty() { break }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+            std.test.assert_eq("nothing is left behind", left, "")
         }
     } }
 }
