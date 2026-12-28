@@ -1907,10 +1907,9 @@ Where a limit names something that is still engineering work, the row cannot pas
 
 An earlier version of this document listed 28 places where `gap` in `roadmap.toml` was behind the tree. The ledger was rewritten on 24 December (`40ec0db4`, `fb48288b`), and the words quoted there are gone from it. The last two, in GX-006 and RC-014, were corrected on 28 December 2026.
 
-Four more, not in `roadmap.toml`:
+Three more, not in `roadmap.toml`:
 
-- Sitting 4, step 7, asks for a T-bar on a controller, and its list of things to bring names a MIDI T-bar. No control surface can move the T-bar: a fader drives a strip, a bus, Master, an aux bus or a strip group (`SurfaceFader` in `blood/pkgs/automation/surface_config.blood`). Until that exists, do the step with the T-bar on Studio's page Secondary Mixes.
-- That page moves the T-bars of mixes 2 to 16 only. The main mix has one through vMix clients and the remote CLI: `$R mix tbar-start 1 fade`, then `tbar-position 1 5000`, and `tbar-commit 1` or `tbar-cancel 1`.
+- Studio's page Secondary Mixes moves the T-bars of mixes 2 to 16 only. The main mix has one through a fader of a control surface (README, `tbar.EFFECT`), the page `/room`, vMix clients, agents and the remote CLI: `$R mix tbar-start 1 fade`, then `tbar-position 1 5000`, and `tbar-commit 1` or `tbar-cancel 1`. No physical fader was tried for it.
 - `adapter_daemon.sh` proves that the AJA and Bluefish444 programs only shake hands and refuse with the word `driver`; the release leaves both out.
 - `blood/tools/package/macos/layout.tsv` lists the other files besides the three that `studio-bundle` writes. `package.py app` adds them (step 2 of 1.9). Verify the signed AV worker can load the required libraries under the hardened runtime. The bundle does not include FFmpeg or grant a library validation exception.
 
