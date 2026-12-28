@@ -153,6 +153,20 @@ test "vetting open: a project whose disk fails stops the start and gets no stand
     }
 }
 
+test "vetting open: a new stand-in is tried only where files of an older one lie" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let own = ensure_daemon_bundle(VO_ROOT)?
+        own.project.name = "Trapping Show"
+        freemix.persistence.save_project_bundle(VO_ROOT, own.project)?
+        let options = daemon_options(VO_ROOT)?
+        std.sys.Fs.make_dir_all("show.standby.freemix/journal")?
+        std.sys.Fs.write_atomic(freemix.persistence.script_runs_path("show.standby.freemix"), "Trapping Runs")?
+        provide { VtJudge(["Trapping Show", "Trapping Runs", "NOT OPENED"], .Crashed) } {
+            assert choose_project(options)?.bundle == "show.standby-2.freemix"
+        }
+    }
+}
+
 test "vetting open: the child reads the saved script runs, both script logs and every module" {
     provide { std.sys.MemFs } {
         let _ = ensure_daemon_bundle(VO_ROOT)?
