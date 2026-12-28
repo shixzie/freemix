@@ -128,20 +128,24 @@ def ninth_movie(plan):
     print("PASS a ninth movie on a slot takes an idle pad's place, never the playing one's, and gives it back")
 
 
+def end_daemons(plan):
+    for station in plan.daemons:
+        if station.child.poll() is None:
+            station.child.kill()
+            station.child.wait(10)
+
+
 if __name__ == "__main__":
     plan = Plan()
-    try:
-        failed = []
-        for case in (long_clip, ninth_movie):
-            try:
-                case(plan)
-            except AssertionError as why:
-                print(f"FAIL {case.__name__}: {why}", flush=True)
-                failed.append(case.__name__)
-        if failed:
-            raise SystemExit(1)
-    finally:
-        for station in plan.daemons:
-            if station.child.poll() is None:
-                station.child.kill()
-                station.child.wait(10)
+    failed = []
+    for case in (long_clip, ninth_movie):
+        try:
+            case(plan)
+        except AssertionError as why:
+            print(f"FAIL {case.__name__}: {why}", flush=True)
+            failed.append(case.__name__)
+        finally:
+            # A failed case leaves its daemon, which would keep the next one from starting.
+            end_daemons(plan)
+    if failed:
+        raise SystemExit(1)
