@@ -5,6 +5,8 @@ namespace freemix_cli_main
 
 priv const AGENT_FEED_CHANGES: [str; 7] = ["data.refresh", "data.select", "data.hold", "data.resume", "data.add", "data.map", "data.remove"]
 
+priv const AGENT_FEED_RULE: str = "Two more are optional. fallback is text shown when the value is missing; for a number, whole digits. rule changes the value; for text: trim, blank_is_missing, case (upper or lower), prefix, suffix, format {decimals 0 to 6, thousands, point} to write a number as text, or date {pattern such as %d.%m.%Y %H:%M, input iso or seconds since 1970, utc_offset such as +02:00, source_offset for values that name none, language en or es}. Offsets do not follow daylight saving time. For text and numbers: number {multiply, divide, offset, rounding: reject, truncate or half_away}. Under format and date a wrong value shows the fallback."
+
 priv fn agent_feed_owns(path: str) -> bool {
     path is "feeds.mappings" | "data.mappings" | "feeds.sources" | "data.sources" | "data.preview" | "data.grants" | "data.test" || agent_feed_writes(path)
 }
@@ -38,7 +40,7 @@ priv fn agent_feed_specs() -> Vec<AgentSpec> {
         agent_feed_id("mapping", "A name for the mapping, of letters, digits, - and _."),
         agent_feed_id("source", "Source from data.sources: one that was added, or one in may_map of data.grants."),
         agent_param("input", .Id, "Input ID of the title."),
-        agent_param("fields", .Array { limit: freemix.protocol.MAX_FEED_PREVIEW_FIELDS }, "Objects with field (field ID from titles.get), column (as data.test shows it) and kind (text, number or color)."),
+        agent_param("fields", .Array { limit: freemix.protocol.MAX_FEED_PREVIEW_FIELDS }, "Objects with field (field ID from titles.get), column (as data.test shows it) and kind (text, number or color). ${AGENT_FEED_RULE}"),
         agent_param("row", .Int { low: 0, high: freemix.protocol.MAX_FEED_ROW.to_i64() }, "Row counted from 0. Give a row, or key_column and value.", true),
         agent_param("key_column", .Text { bytes: freemix.protocol.MAX_FEED_COLUMN_BYTES }, "The column that names the row to follow.", true),
         agent_param("value", .Text { bytes: freemix.protocol.MAX_FEED_KEY_BYTES }, "What that column reads in the row.", true),
@@ -72,8 +74,11 @@ priv fn agent_feed_bind(args: std.json.Value) -> freemix.protocol.FeedDeskBind f
     for i in 0..agent_replay_rows(args, "fields", freemix.protocol.MAX_FEED_PREVIEW_FIELDS)? {
         let row = agent_replay_row(args, "fields", i)?
         let one = try {
-            agent_replay_fields(row, ["field", "column", "kind"])?
-            freemix.protocol.FeedDeskBindField { field: agent_id(row, "field")?, column: agent_text(row, "column")?, kind: agent_text(row, "kind")? }
+            agent_replay_fields(row, ["field", "column", "kind", "fallback", "rule"])?
+            let rule: Option<freemix.protocol.FeedRule> = .None
+            if agent_has(row, "rule") { rule = .Some(gx_record<freemix.protocol.FeedRule>(row, "rule")?) }
+            freemix.protocol.FeedDeskBindField { field: agent_id(row, "field")?, column: agent_text(row, "column")?, kind: agent_text(row, "kind")?
+                fallback: agent_feed_optional(row, "fallback")?, rule }
         } catch { e => fail agent_replay_row_error("fields", i, e) }
         fields.push(one)
     }
@@ -157,7 +162,7 @@ priv fn agent_feed_refused(fault: freemix.protocol.FeedDeskFault) -> AgentError 
             .Closing => "The daemon is stopping."
             .NotAllowed => "Use only names from data.grants, a secret only for its own host, and only port 443."
             .BadSource => "Give folder and path, or url; table for sqlite and rows_xpath for xml; interval_ms from 1000."
-            .BadMapping => "Take field IDs and kinds from titles.get, columns from data.test, and give either row or key_column and value."
+            .BadMapping => "Take field IDs and kinds from titles.get, columns from data.test, and give either row or key_column and value. A rule and a fallback must fit the kind of their field."
             .IdTaken => "Choose another name."
             .InputTaken => "Remove the other mapping of this title first, or map another title."
             .InUse => "Remove its mappings first with data.remove."

@@ -5642,6 +5642,10 @@ implementation). Each part adds its sentence here when it lands.
   the start of one tick to the start of the next in the last 60 seconds,
   whatever the show thread did in between.
 - 2.200 is refused.
+- A field of a mapping that is added while the daemon runs takes two optional
+  members: `fallback`, the text shown when the value is missing, and `rule`,
+  the rule of the title data file with the same words (GX-005). A field without
+  them has the bytes it had. A rule that does not fit answers `bad_mapping`.
 - An operator says how an opaque web page is drawn (IN-013): the browser order
   `display` takes `auto`, `own` or `capture`, and the page's row tells with
   `display`, `display_reason` and `display_pin` how its pictures come now, why,

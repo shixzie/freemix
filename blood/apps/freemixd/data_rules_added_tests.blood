@@ -1,0 +1,82 @@
+namespace freemixd_main
+
+// A mapping that is added while the daemon runs has the rules and fallbacks of the launch file.
+
+/// The mapping of `fa_bind`, whose text field shows the column `score` by `rule`.
+priv fn frl_bind(rule: freemix.protocol.FeedRule, fallback: str = "TBC") -> freemix.protocol.FeedDeskBind {
+    let bind = fa_bind()
+    bind.fields = [freemix.protocol.FeedDeskBindField { field: 1, column: "score", kind: "text", fallback: .Some(fallback.clone()), rule: .Some(rule.clone()) }]
+    bind
+}
+
+/// What the title is given for `cell`, by a daemon that was just started.
+priv fn frl_shown(launch: FeedLaunch, rule: freemix.protocol.FeedRule, cell: str) -> str needs { DataFeeds, freemix.auth.AuthGate } {
+    let show = feed_show(4, 9)
+    let desk = FeedDesk {}
+    DataFeeds.open_pushes(0)
+    if !(fa_add(show, fa_file()) is .Kept { .. }) { return "not added" }
+    if !(fa_map(show, frl_bind(rule)) is .Kept { .. }) { return "refused" }
+    let body = "name,score\nAna,${cell}\n"
+    fa_turn(mut desk, launch, 1_000, body)
+    fa_turn(mut desk, launch, 1_200, body)
+    if DataFeeds.ready() is .Some(batch) { fd_name(batch) } else { "nothing" }
+}
+
+test "data feeds: a mapping added while the daemon runs writes numbers and dates by its rule" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        feed_env()
+        std.sys.Fs.make_dir_all("/srv/desk")?
+        let amount = freemix.protocol.FeedRule { format: .Some(freemix.protocol.FeedRuleFormat { decimals: 1, thousands: ".", point: "," }), suffix: " %" }
+        let day = freemix.protocol.FeedRule { date: .Some(freemix.protocol.FeedRuleDate { pattern: "%d.%m. %H:%M", utc_offset: "+01:00", source_offset: .Some("Z") }) }
+        let rows = [
+            (freemix.protocol.FeedRule {}, "1234.5", "1234.5"),
+            (amount.clone(), "-1234.25", "-1.234,3 %"),
+            (amount, "n/a", "TBC"),
+            (freemix.protocol.FeedRule { number: .Some(freemix.protocol.FeedRuleScale { divide: 100 }), format: .Some(freemix.protocol.FeedRuleFormat { decimals: 1 }) }, "1245", "12.5"),
+            (day.clone(), "2026-12-28 23:30:00", "29.12. 00:30"),
+            (day, "28/12/2026", "TBC"),
+            (freemix.protocol.FeedRule { case: "upper", prefix: "No. " }, "a7", "No. A7"),
+        ]
+        for (rule, cell, want) in rows {
+            let launch = fa_launch()?
+            provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } { std.test.assert_eq(cell, frl_shown(launch, rule, cell), want) }
+        }
+    }
+}
+
+test "data feeds: a rule or fallback that does not fit its field is refused, and a good one comes back after a restart" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        feed_env()
+        std.sys.Fs.make_dir_all("/srv/desk")?
+        std.sys.Fs.make_dir_all("/etc/freemix")?
+        let more = "${FA_MORE},\"file\":\"${FA_FILE}\""
+        let launch = fa_launch(more)?
+        let show = feed_show(4, 9)
+        let good = freemix.protocol.FeedRule { format: .Some(freemix.protocol.FeedRuleFormat { decimals: 2 }) }
+        provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+            DataFeeds.open_pushes(0)
+            assert fa_add(show, fa_file()) == .Kept { id: "extra" }
+            for rule in [
+                freemix.protocol.FeedRule { case: "title" }, freemix.protocol.FeedRule { case: "upper", ..good.clone() },
+                freemix.protocol.FeedRule { format: .Some(freemix.protocol.FeedRuleFormat { decimals: 7 }) },
+                freemix.protocol.FeedRule { date: .Some(freemix.protocol.FeedRuleDate { pattern: "DD.MM." }) },
+                freemix.protocol.FeedRule { number: .Some(freemix.protocol.FeedRuleScale { divide: 0 }) },
+            ] { assert fa_map(show, frl_bind(rule)) == .Refused { fault: .BadMapping } }
+            // On the number field: whole digits only, and no text step.
+            let number = fa_bind()
+            for word in ["TBC", "1.5", "\"3\"", ""] {
+                number.fields[1].fallback = .Some(word.clone())
+                assert fa_map(show, number) == .Refused { fault: .BadMapping }
+            }
+            number.fields[1].fallback = .Some("3")
+            number.fields[1].rule = .Some(good.clone())
+            assert fa_map(show, number) == .Refused { fault: .BadMapping }
+            assert fa_map(show, frl_bind(good)) == .Kept { id: "low" }
+            save_added_feeds(launch)
+        }
+        let again = fa_launch(more)?
+        assert again.links.len() == 1 && again.links[0].spec.bindings.len() == 1
+        let binding = again.links[0].spec.bindings[0].clone()
+        assert binding.fallback == .Some(.Text("TBC")) && binding.rule is .Some(rule) && rule.format is .Some(f) && f.decimals == 2
+    }
+}
