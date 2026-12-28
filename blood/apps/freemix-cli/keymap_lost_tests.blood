@@ -2,7 +2,7 @@ namespace freemix_cli_main
 
 test "keymap: press does not end well when its key had no answer" {
     // 50 ms pass whenever somebody looks at the clock.
-    provide { std.sys.Net.Live, VsSteps(50_000_000), freemix.client.ClientTransport.Memory } {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, VsSteps(50_000_000), freemix.client.ClientTransport.Memory } {
         let server = freemix.control.ControlConfig.default_server()
         let state = freemix.control.snapshot_from_show(freemix.engine.ShowState.demo(), 5, server.engine_identity())
         freemix.client.ClientTransport.inject_inbound(dt_line(.HandshakeResponse(freemix.protocol.HandshakeResponse {
