@@ -12077,6 +12077,26 @@ msgctxt "studio.4bf209f3a3a9"
 msgid "A clock is not saved. Close again to lose it."
 msgstr "هناك ساعة غير محفوظة. أغلق مرة أخرى للتخلي عنها."
 
+msgctxt "studio.5e8aea8d0df6"
+msgid "A clock and the typed tempo are not saved. Close again to lose them."
+msgstr "هناك ساعة وإيقاع مكتوب غير محفوظين. أغلق مرة أخرى للتخلي عنهما."
+
+msgctxt "studio.b339af10a2bd"
+msgid "The typed tempo is not saved. Close again to lose it."
+msgstr "الإيقاع المكتوب غير محفوظ. أغلق مرة أخرى للتخلي عنه."
+
+msgctxt "studio.35403c8c7f5d"
+msgid "Somebody changed the show tempo. Your text is kept. Save tempo sends it, Discard drops it."
+msgstr "غيّر شخص ما إيقاع العرض. بقي نصك كما هو. يرسله زر حفظ الإيقاع ويزيله زر التجاهل."
+
+msgctxt "studio.58cc2be3eede"
+msgid "This is another show now, so the typed tempo was dropped."
+msgstr "هذا عرض آخر الآن، لذلك أُزيل الإيقاع المكتوب."
+
+msgctxt "studio.22c22f7ec8eb"
+msgid "Your role may not edit clocks now, so the typed tempo was dropped."
+msgstr "لا يسمح دورك الآن بتعديل الساعات، لذلك أُزيل الإيقاع المكتوب."
+
 msgctxt "studio.4174394a1c99"
 msgid "Close again to leave without knowing."
 msgstr "أغلق مرة أخرى للمغادرة دون معرفة النتيجة."

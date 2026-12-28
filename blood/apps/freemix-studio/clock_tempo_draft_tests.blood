@@ -1,0 +1,88 @@
+namespace freemix_studio_main
+
+priv const CTT_TYPED: str = "99.5 beats=3 bars=8 midi=out"
+
+priv fn ctt_setup() -> freemix.types.TempoSetup { freemix.types.TempoSetup { milli_bpm: 99_500, beats: 3, bars: 8, send_midi: true } }
+
+// The next reading, with another saved tempo.
+priv fn ctt_saved(data: ClockPageData, setup: freemix.types.TempoSetup, revision: u64) -> ClockPageData {
+    let next = data.clone()
+    if data.picture is .Some(held) && held.tempo is .Some(tempo) {
+        next.picture = .Some(ClockPagePicture { revision, tempo: .Some(freemix.types.TempoStatus { setup, ..tempo.clone() }), ..held.clone() })
+    }
+    next
+}
+
+priv fn ctt_open(data: ClockPageData) -> ClockPageState {
+    let s = ckt_state(data)
+    let _ = ckt_press(mut s, data, CK_BEATS)
+    s
+}
+
+test "beat transport: typed tempo text survives another edit, a closed sheet and a first close" {
+    let data = ckt_tempo(.Graphics)
+    let s = ctt_open(data)
+    assert !clock_page_keep_open(mut s, 1_000) && !clock_page_enabled(s, data, CK_DISCARD)
+    s.tempo_text = CTT_TYPED.clone()
+    let next = ckt_tempo(.Graphics, true)
+    clock_page_sync(mut s, next, 1_100)
+    assert s.tempo_text == CTT_TYPED && s.warn && s.note.en.contains("Somebody changed the show tempo")
+    for _ in 0..2 { assert ckt_press(mut s, next, CK_BEATS).is_none() }
+    assert s.sheet == .Tempo && s.tempo_text == CTT_TYPED && s.note.es.contains("tempo del proyecto")
+    assert clock_page_keep_open(mut s, 20_000) && s.leave.en == "The typed tempo is not saved. Close again to lose it."
+    assert !clock_page_keep_open(mut s, 20_001)
+    // Discard gives it up and shows what is saved now.
+    assert clock_page_enabled(s, next, CK_DISCARD) && ckt_press(mut s, next, CK_DISCARD).is_none()
+    assert s.tempo_text == "123.456 beats=4 bars=4 midi=in" && !clock_tempo_typed(s) && !clock_page_keep_open(mut s, 40_000)
+}
+
+test "beat transport: an untouched tempo box follows every saved tempo" {
+    let data = ckt_tempo(.Admin)
+    let s = ctt_open(data)
+    clock_page_sync(mut s, ckt_tempo(.Admin, true), 1_100)
+    assert s.tempo_text == "123.456 beats=4 bars=4 midi=in" && s.note.en.is_empty()
+    // The same tempo in other words, and an emptied box, hold nothing to lose.
+    for text in ["123.456  midi=in", "", "  "] {
+        s.tempo_text = text.clone()
+        assert !clock_page_keep_open(mut s, 1_200)
+    }
+    clock_page_sync(mut s, data, 1_300)
+    assert s.tempo_text == "123.456 beats=4 bars=4 midi=off"
+}
+
+test "beat transport: saving a tempo ends its draft whichever of the answer and the reading comes first" {
+    let data = ckt_tempo(.Admin)
+    for reading_first in [true, false] {
+        for later in ["", "140 beats=4 bars=4 midi=off"] {
+            let s = ctt_open(data)
+            s.tempo_text = "99.5  beats=3 bars=8 midi=out"
+            let .Some(order) = ckt_press(mut s, data, CK_TEMPO) else { assert false; return }
+            // The operator may already be typing the next one.
+            if !later.is_empty() { s.tempo_text = later.clone() }
+            let next = ctt_saved(data, ctt_setup(), 6)
+            if reading_first { clock_page_sync(mut s, next, 1_100) }
+            assert clock_page_answer(mut s, order.token, .Accepted { revision: 6 })
+            if !reading_first { clock_page_sync(mut s, next, 1_100) }
+            assert !s.note.en.contains("Somebody") && s.tempo_text == if later.is_empty() { CTT_TYPED } else { later }
+            assert clock_page_keep_open(mut s, 2_000) == !later.is_empty()
+        }
+    }
+}
+
+test "beat transport: typed tempo text belongs to one show and to a role that may edit" {
+    let data = ckt_tempo(.Graphics)
+    let s = ctt_open(data)
+    s.tempo_text = CTT_TYPED.clone()
+    clock_page_sync(mut s, ckt_tempo(.Operator), 1_100)
+    assert s.tempo_text == "123.456 beats=4 bars=4 midi=off" && s.note.en.contains("typed tempo was dropped")
+    s = ctt_open(data)
+    s.tempo_text = CTT_TYPED.clone()
+    let other = ckt_tempo(.Graphics)
+    if other.picture is .Some(held) {
+        let server = held.server.clone()
+        server.project_id = "another"
+        other.picture = .Some(ClockPagePicture { server: move server, ..held.clone() })
+    }
+    clock_page_sync(mut s, other, 1_100)
+    assert s.tempo_text == "123.456 beats=4 bars=4 midi=off" && s.note.en.contains("another show") && !clock_tempo_typed(s)
+}

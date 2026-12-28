@@ -1,0 +1,59 @@
+namespace freemix_studio_main
+
+// The tempo box of the Clocks page keeps what the operator typed until it is
+// saved or discarded, as the settings of a clock do. `tempo_was` is the saved
+// tempo that the page itself wrote into the box.
+
+/// The tempo that a text means, or `None` when it means none.
+priv fn clock_tempo_read(text: str) -> Option<freemix.types.TempoSetup> {
+    let words = std.text.split_whitespace("clock tempo ${text}")
+    if (try freemix.routing.parse_production_clock(words)) is .Ok(.Tempo { setup }) { return setup }
+    .None
+}
+
+// An emptied box is given up, and the saved tempo in other words is saved.
+priv fn clock_tempo_differs(s: ClockPageState, saved: Option<freemix.types.TempoSetup>) -> bool {
+    if s.tempo_text == s.tempo_was || s.tempo_text.trim().is_empty() { return false }
+    saved.is_none() || clock_tempo_read(s.tempo_text) != saved
+}
+
+/// Whether the box holds typing that is not saved.
+priv fn clock_tempo_typed(s: ClockPageState) -> bool { clock_tempo_differs(s, clock_tempo_setup(s)) }
+
+priv fn clock_tempo_put(mut s: ClockPageState, saved: Option<freemix.types.TempoSetup>) {
+    s.tempo_text = clock_setup_text(saved)
+    s.tempo_was = s.tempo_text.clone()
+}
+
+/// Puts back what is saved.
+priv fn clock_tempo_reset(mut s: ClockPageState) {
+    let saved = clock_tempo_setup(s)
+    clock_tempo_put(mut s, saved)
+}
+
+priv fn clock_tempo_warn(mut s: ClockPageState) {
+    clock_page_say(mut s, "Somebody changed the show tempo. Your text is kept. Save tempo sends it, Discard drops it.",
+        "Alguien cambió el tempo del proyecto. Se conserva tu texto. Guardar tempo lo envía y Descartar lo quita.")
+}
+
+/// Opening the sheet shows what is saved, or the typing that was left there.
+priv fn clock_tempo_open(mut s: ClockPageState) {
+    if !clock_tempo_typed(s) { return clock_tempo_reset(mut s) }
+    if s.tempo_was != clock_setup_text(clock_tempo_setup(s)) { clock_tempo_warn(mut s) }
+}
+
+/// The next reading has this tempo.
+priv fn clock_tempo_follow(mut s: ClockPageState, saved: Option<freemix.types.TempoSetup>) {
+    if !clock_tempo_differs(s, saved) { return clock_tempo_put(mut s, saved) }
+    let now = clock_setup_text(saved)
+    // This page's own save may be read before its answer comes.
+    let mine = s.tempo_was == now || (s.flight is .Some(out) && out.order.command == .Tempo { setup: saved })
+    if mine { s.tempo_was = move now } else if s.sheet == .Tempo { clock_tempo_warn(mut s) }
+}
+
+/// This page's own save was done. What was typed since then stays.
+priv fn clock_tempo_done(mut s: ClockPageState, setup: Option<freemix.types.TempoSetup>) {
+    let sent = setup.is_some() && clock_tempo_read(s.tempo_text) == setup
+    if sent || !clock_tempo_typed(s) { return clock_tempo_put(mut s, setup) }
+    s.tempo_was = clock_setup_text(setup)
+}
