@@ -121,8 +121,10 @@ test "deck join: an entry that touches the one before it keeps its edge with ano
 
 test "deck join: a deck waits for the frame behind its event where the last tick reads into it, and nowhere else" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
-        for (permille, waits) in [(500i64, true), (1000, false)] {
-            let c = test_config("/deck-wait-${permille}")
+        // At 10 pictures a second the lead is one tick, which the show needs.
+        for (fps, permille, waits) in [(30u64, 500i64, true), (30, 1000, false), (10, 500, false)] {
+            let c = test_config("/deck-wait-${fps}-${permille}")
+            c.fps_num = fps
             c.variable_audio = .Some(.Resample)
             provide { ReplayDesk.Live(c.clone()) } {
                 let w = mount_worker(c)?
@@ -136,7 +138,7 @@ test "deck join: a deck waits for the frame behind its event where the last tick
                     w.store.deliver(freemix.replay_io.DecodedFrame { segment, frame, rgba: Vec.filled(256, 90u8), audio: Vec.filled(9_600, 0.25f32) }, [])
                 }
                 assert did(mut w, .CueAngle { deck: .A, event: ev(1), angle: .Some(camera) }) && did(mut w, .Play { deck: .A, permille })
-                let last = 10_000 / permille.to_u64()
+                let last = fps * 1000 / permille.to_u64()
                 for tick in 1..=last {
                     let (held, _) = tick_decks(mut w, tick, true, true, false)
                     assert held == (waits && tick == last)
@@ -155,46 +157,51 @@ test "deck join: a deck waits for the frame behind its event where the last tick
 
 test "deck join: a frame behind the event that never comes is not seen on the show, and only its samples are silent" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
-        let c = test_config("/deck-never")
-        c.fps_num = 30
-        c.variable_audio = .Some(.Resample)
-        let rate = TickRate { num: 30, den: 1 }
-        provide { ReplayDesk.Live(c.clone()) } {
-            let w = mount_worker(c)?
-            let camera = freemix.replay.recorded_camera(1) ?? cam(1)
-            for (id, start_ns, end_ns) in [(1u64, 1_000_000_000i64, 2_000_000_000i64), (2, 500_000_000, 1_500_000_000)] {
-                w.store.capture_recorded([rx_recording(1)], freemix.replay.ReplayEvent {
-                    id: ev(id), name: "goal", timeline: freemix.replay.TimelineRange { start_ns, end_ns }
-                    angles: [camera], preferred_angle: camera, tags: [], note: "", folders: []
-                })?
-            }
-            let segment = w.store.state.recordings[0].segment
-            // Event 1 ends where frame 20 begins.
-            for frame in 0..20u64 {
-                w.store.deliver(freemix.replay_io.DecodedFrame { segment, frame, rgba: Vec.filled(256, 90u8), audio: Vec.filled(9_600, 0.25f32) }, [])
-            }
-            assert did(mut w, .SetPlaylist { deck: .A, items: [ReplayPlaylistItem { event: ev(1), permille: 500 }, ReplayPlaylistItem { event: ev(2), permille: 500 }] })
-            assert did(mut w, .CueAngle { deck: .A, event: ev(1), angle: .Some(camera) }) && did(mut w, .Play { deck: .A, permille: 500 })
-            lead_decks(mut w)
-            assert w.owed_a == 0
-            let held = 0u64
-            let last: Vec<f32> = []
-            for tick in 1..=80u64 {
-                // The show takes a tick whenever one is due, and never finds nothing.
-                let pair = ReplayDesk.playout()
-                let .Some(o) = pair.a else { assert false; return }
-                assert o.event == ev(if tick <= 60 { 1 } else { 2 }) && o.audio.len() == 3_200
-                if tick == 60 { last = o.audio.clone() }
-                play_decks(mut w, tick_ns(rate, tick))
+        // Worker and show tick by clocks that may lie close together. This turn of the worker ends just after the show's
+        // next tick instead of just before it. The event's last tick is the 60th.
+        for late in [59u64, 0, 57, 58, 60] {
+            let c = test_config("/deck-never-${late}")
+            c.fps_num = 30
+            c.variable_audio = .Some(.Resample)
+            let rate = TickRate { num: 30, den: 1 }
+            provide { ReplayDesk.Live(c.clone()) } {
+                let w = mount_worker(c)?
+                let camera = freemix.replay.recorded_camera(1) ?? cam(1)
+                for (id, start_ns, end_ns) in [(1u64, 1_000_000_000i64, 2_000_000_000i64), (2, 500_000_000, 1_500_000_000)] {
+                    w.store.capture_recorded([rx_recording(1)], freemix.replay.ReplayEvent {
+                        id: ev(id), name: "goal", timeline: freemix.replay.TimelineRange { start_ns, end_ns }
+                        angles: [camera], preferred_angle: camera, tags: [], note: "", folders: []
+                    })?
+                }
+                let segment = w.store.state.recordings[0].segment
+                // Event 1 ends where frame 20 begins.
+                for frame in 0..20u64 {
+                    w.store.deliver(freemix.replay_io.DecodedFrame { segment, frame, rgba: Vec.filled(256, 90u8), audio: Vec.filled(9_600, 0.25f32) }, [])
+                }
+                assert did(mut w, .SetPlaylist { deck: .A, items: [ReplayPlaylistItem { event: ev(1), permille: 500 }, ReplayPlaylistItem { event: ev(2), permille: 500 }] })
+                assert did(mut w, .CueAngle { deck: .A, event: ev(1), angle: .Some(camera) }) && did(mut w, .Play { deck: .A, permille: 500 })
                 lead_decks(mut w)
-                held = std.num.max<u64>(held, w.owed_a)
+                assert w.owed_a == 0
+                let held = 0u64
+                let last: Vec<f32> = []
+                for tick in 1..=80u64 {
+                    // The show takes a tick whenever one is due, just before the worker's turn, and never finds nothing.
+                    let pair = ReplayDesk.playout()
+                    let .Some(o) = pair.a else { assert false; return }
+                    assert o.event == ev(if tick <= 60 { 1 } else { 2 }) && o.audio.len() == 3_200
+                    if tick == 60 { last = o.audio.clone() }
+                    if tick == late { continue }
+                    play_decks(mut w, tick_ns(rate, tick))
+                    lead_decks(mut w)
+                    held = std.num.max<u64>(held, w.owed_a)
+                }
+                // It did wait, for less than its lead of three ticks as the show sees it.
+                if late == 0 { assert held == 1 }
+                // The last tick goes down over its last 20 ms. Before them it is whole.
+                for i in 0..1_200 { assert last[i] > 0.24 }
+                assert last[3_199] == 0.0 && ReplayDesk.health().faults == 0
+                stop_worker(mut w)?
             }
-            // It did wait, for less than its lead of three ticks as the show sees it.
-            assert held == 2
-            // The last tick goes down over its last 20 ms. Before them it is whole.
-            for i in 0..1_200 { assert last[i] > 0.24 }
-            assert last[3_199] == 0.0 && ReplayDesk.health().faults == 0
-            stop_worker(mut w)?
         }
     }
 }

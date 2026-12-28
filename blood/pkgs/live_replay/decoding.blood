@@ -331,10 +331,10 @@ priv fn deck_waits(mut w: Worker, c: freemix.replay.ReplayChannel, p: Player, co
     let to = std.num.min<i64>(c.cursor_ns + margin + if reverse { 0 } else { span }, high)
     if w.store.undecoded(camera, from, to) is .Some(at_ns) {
         w.decoding.wants.push(freemix.replay_io.DecodeWant { camera, at_ns, reverse })
-        // Behind the event lie a few samples that nobody would miss. The deck waits for them only as long as the show
-        // has ticks of the deck's lead, so that nobody sees it.
+        // Behind the event lie a few samples that nobody would miss. The deck waits for them only while the show has
+        // more than one tick of the deck's lead: the last one is for a turn that ends after the show's next tick.
         let inside = w.store.undecoded(camera, std.num.max<i64>(from, clip.start_ns), std.num.min<i64>(to, clip.end_ns)).is_some()
-        if inside || owed < lead_ticks(w) { waits = true }
+        if inside || owed + 1 < lead_ticks(w) { waits = true }
     }
     waits
 }
