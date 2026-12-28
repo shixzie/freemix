@@ -73,7 +73,8 @@ priv struct ManifestStream {
 }
 
 /// The chat of a Zoom meeting: from the folder where Zoom's app saves it, or
-/// pushed by Zoom's servers and signed with the app's secret token.
+/// pushed by Zoom's servers and signed with the app's secret token. It goes to
+/// the title with no moderator between; for one, give the chat to `--social`.
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct ManifestZoom {

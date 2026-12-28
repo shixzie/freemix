@@ -98,6 +98,8 @@ pub struct SocialView {
     produce: bool
     /// Set while the last run's messages and its blocked authors are unread.
     not_loaded: Option<SocialNotLoaded> = .None
+    /// Set in the run whose start added blocks from an older file.
+    blocks_taken: Option<SocialBlocksTaken> = .None
 }
 
 priv struct SocialFeed { schedule: freemix.social.SocialSchedule, accepted: u64 = 0, refused: u64 = 0 }
@@ -136,8 +138,7 @@ priv struct SocialState {
     saved: u64 = 0
     /// Keys of the pictures on disk or on their way there.
     kept: Vec<str> = []
-    /// Why the last run's desk is not here.
-    unread: Option<SocialUnread> = .None
+    older: SocialOlder = SocialOlder {}
 }
 
 pub shareable service SocialDesk default SocialDesk.Off {
@@ -178,8 +179,11 @@ pub shareable service SocialDesk default SocialDesk.Off {
     fn keep(stored: [str]) -> Option<SocialKeep>
     /// The last `keep` did not reach the disk.
     fn unsaved()
-    /// The last run's messages and blocked authors stay unread in this one. Call it before `open`.
-    fn not_loaded(why: SocialUnread)
+    /// The saved messages and blocked authors in the file `leaf` stay unread in this run. `last`: they are those of the last
+    /// run, so nobody knows what the title shows. Call it before `open`.
+    fn not_loaded(why: SocialUnread, leaf: str, last: bool)
+    /// So many blocks came from an older file, which is called `leaf` now. Call it before `open`.
+    fn blocks_taken(count: u64, leaf: str)
 }
 
 pub layer SocialDesk.Off: SocialDesk {
@@ -210,7 +214,8 @@ pub layer SocialDesk.Off: SocialDesk {
     fn resume(kept: SocialKept) {}
     fn keep(stored: [str]) -> Option<SocialKeep> { .None }
     fn unsaved() {}
-    fn not_loaded(why: SocialUnread) {}
+    fn not_loaded(why: SocialUnread, leaf: str, last: bool) {}
+    fn blocks_taken(count: u64, leaf: str) {}
 }
 
 /// Graphics decides what goes on a title, so it also decides here. An operator
@@ -397,7 +402,6 @@ priv fn social_resume(mut m: SocialState, launch: SocialLaunch, kept: SocialKept
         m.title.held = title.held
         m.title.pictures = title.pictures.clone()
         m.title.shown = if title.current { m.desk.on_air_generation() } else { SOCIAL_TITLE_STALE }
-        if title.current && m.desk.on_air().is_some() { m.title.unknown = false }
     }
     social_pin(mut m)
 }
@@ -603,11 +607,11 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
                     .Ok(_) => {
                         m.changes += 1
                         // This desk has nothing on air then, and would leave the title alone.
-                        if m.title.unknown && command is .ClearOnAir { m.title.shown = SOCIAL_TITLE_STALE }
+                        if command is .ClearOnAir && social_title_unknown(m) { m.title.shown = SOCIAL_TITLE_STALE }
                         social_chosen(mut m, launch, command, now_ms)
                         Option<SocialRefusal>.None
                     }
-                    .Err(error) => Option<SocialRefusal>.Some(if m.unread.is_some() && (error is .AuthorNotBlocked) { SocialRefusal.ListNotLoaded } else { social_refusal(error) })
+                    .Err(error) => Option<SocialRefusal>.Some(if m.older.unread.is_some() && (error is .AuthorNotBlocked) { SocialRefusal.ListNotLoaded } else { social_refusal(error) })
                 }
             }
         }
@@ -633,12 +637,12 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
             (social_reports(m, launch, now_ms), social_title_token(launch, m.title), from, count,
                 queue, decided, barred, queue_pictures, decided_pictures)
         }
-        let not_loaded = state.with { m => social_not_loaded(m) }
+        let (not_loaded, blocks_taken) = state.with { m => (social_not_loaded(m), m.older.taken.clone()) }
         let unread = not_loaded.is_some()
         SocialView {
             sources, title, offset: start, waiting, pending: social_rows(pending, waiting_pictures, unread)
             approved: social_rows(approved, approved_pictures, unread)
-            blocked: social_blocked(blocked), moderate: true, produce, not_loaded
+            blocked: social_blocked(blocked), moderate: true, produce, not_loaded, blocks_taken
         }
     }
 
@@ -674,13 +678,17 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
 
     fn unsaved() { state.with { mut m => m.changes += 1 } }
 
-    fn not_loaded(why: SocialUnread) {
+    fn not_loaded(why: SocialUnread, leaf: str, last: bool) {
         state.with { mut m =>
             if m.opened is .None {
-                m.unread = .Some(why.clone())
-                m.title.unknown = launch.title.is_some()
+                m.older.unread = .Some((why.clone(), leaf.clone()))
+                m.title.unknown = last && launch.title.is_some()
             }
         }
+    }
+
+    fn blocks_taken(count: u64, leaf: str) {
+        state.with { mut m => if m.opened is .None { m.older.taken = .Some(SocialBlocksTaken { count, file: "${SOCIAL_STORE_FOLDER}/${leaf}" }) } }
     }
 }
 
