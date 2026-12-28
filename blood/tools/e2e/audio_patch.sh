@@ -92,15 +92,16 @@ hear fm_out16 16 $AUX16 out.f32
 # Program is input 1 (1800 and 1700 Hz), aux A input 4 (1200 and 1100 Hz, its right side 6 dB down), aux B input 9 (950 and 450 Hz) on one channel.
 # Channel 6 has Program too, at 0.398 before the ceiling. The limiter aims 0.1 dB under it and turns down no other channel here.
 PATCHED="{4: {1800: .1}, 6: {1800: .2483}, 9: {1700: .1}, 15: {1200: .1}, 0: {1100: .0501}, 12: {950: .1, 450: .1}}"
-levels "$FM_WORK/out.f32" 16 "$PATCHED" || fail "output patch"
-pass "Program and two aux buses are each on their own channel of the 16-channel device"
+# The peak first: a hole in the sound, which fails the levels below, says nothing about the ceiling.
 /usr/bin/python3 - "$FM_WORK/out.f32" <<'P' || fail "true-peak ceiling of the output patch"
 import array, sys
 a = array.array('f'); d = open(sys.argv[1], 'rb').read(); a.frombytes(d[:len(d) // 64 * 64])
 peak = max(map(abs, a[6::16])); print('   highest sample of channel 6: %.4f' % peak)
 sys.exit(not .24 < peak < .2512)
 P
-pass "a channel that is too loud is held under the ceiling of the output patch, and the others keep their level"
+pass "a channel that is too loud is held under the ceiling of the output patch"
+levels "$FM_WORK/out.f32" 16 "$PATCHED" || fail "output patch"
+pass "Program and two aux buses are each on their own channel of the 16-channel device, and only the one that is too loud is turned down"
 
 pactl unload-module "$OUT"
 until_ok 50 "report of the lost device" patch_is "p['state'] == 'waiting' and p['fault']"
