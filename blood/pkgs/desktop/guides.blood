@@ -400,7 +400,7 @@ priv fn look_tiles(mut tiles: Vec<Tile>, desk: Desk, program: bool, right: f64, 
     guides.spoken = if spanish { "Guías de ${bus} ${state}" } else { "${bus} guides ${state}" }
     guides.hint = switcher_text("Toggle guides here. J uses the project's guides. / Mostrar guías aquí. J usa las guías del proyecto.", spanish)
     if on && look.project_guides {
-        let ready = desk.layer.phase == .Ready
+        let ready = layer_confirmed(desk.layer)
         guides.title = switcher_text(if ready { "Project ✓ / Proyecto ✓" } else { "Project… / Proyecto…" }, spanish)
         let phase = if ready { state.clone() } else { switcher_text("waiting for the current layer / en espera de la capa actual", spanish) }
         guides.spoken = if spanish { "Guías del proyecto en ${bus}, ${phase}" } else { "${bus} project guides ${phase}" }
