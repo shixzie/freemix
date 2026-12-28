@@ -38,9 +38,16 @@ priv fn commit_script_clock(mut core: ControlCore, mut tick: freemix.engine.Fram
         let result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> =
             try submit_plan(mut core, intent, step.plan, now)
         if result is .Err(.Pending) {
-            core.script_step = .Some(step)
             tick.script_work = work.clone()
-            hold_script_work(mut core, mut tick, i + 1)
+            if core.in_flight(step.id) {
+                core.script_step = .Some(step)
+                hold_script_work(mut core, mut tick, i + 1)
+            } else {
+                // The disk has to be checked first. The part was not taken and no landing will come: it is due again
+                // as it was, and this is none of its attempts.
+                core.engine.runtime_update { mut s => freemix.engine.restore_script_run(mut s, step.before) }
+                hold_script_work(mut core, mut tick, i)
+            }
             break
         }
         finish_script_step(mut core, mut grants, step, result, mut tick)

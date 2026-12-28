@@ -1,0 +1,209 @@
+namespace freemix.control
+
+// What the show's own clocks do on a disk that has to be checked first, or that fails after it took a record.
+
+priv bundle SoundDisk = { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, std.sys.Clock.Live, freemix.persistence.JournalLane.Live }
+
+/// The writer does what it was given, if anything.
+priv fn jf_serve(core: ControlCore, mut disk: freemix.persistence.JournalWriter) needs { freemix.persistence.JournalLane, std.sys.Fs } {
+    if core.journal_busy() { jf_disk(mut disk, 1) }
+}
+
+priv fn jf_error() -> freemix.persistence.PersistenceError { freemix.persistence.PersistenceError.Io { path: "journal", detail: "no" } }
+
+/// The writer's turn on a disk that fails after it took the job. A check still reads what is there if `reads`.
+/// True if the job was an append.
+priv fn jf_fail(reads: bool) -> bool needs { freemix.persistence.JournalLane, std.sys.Fs } {
+    let .Some(job) = freemix.persistence.JournalLane.next() else { return false }
+    let .Check { root, flush, candidate } = job else {
+        freemix.persistence.JournalLane.done(freemix.persistence.JournalDone { kind: .Append, result: .Err(jf_error()) })
+        return true
+    }
+    let result: Result<freemix.persistence.JournalYield, freemix.persistence.PersistenceError> = .Err(jf_error())
+    if reads { result = provide { freemix.persistence.ProjectPersistence.Disk } { try check_now(root, flush, candidate) } }
+    freemix.persistence.JournalLane.done(freemix.persistence.JournalDone { kind: .Check, result: move result })
+    false
+}
+
+/// Rule 1 takes input 3 when input 2 comes to Program, which it just did.
+priv fn jf_trigger_core() -> ControlCore needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, std.test.Asserts }
+    fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let project = pc_new_project()?
+    project.shortcuts = [freemix.model.Shortcut { id: 1, name: "Go to 3",
+        action: .Actions { actions: [.Take { input: .Fixed { input: it_in(3) } }] } }]
+    let core = ControlCore.from_project(jf_config(), project)?
+    let _ = save_control_project(mut core)?
+    assert core.arm_input_triggers(freemix.model.InputTriggerConfig { rules: [it_rule(1, 2, .TransitionIn, 1)] }).is_ok()
+    assert jf_send(mut core, "cut", .Cut) is .Ok(.Accepted { .. })
+    core
+}
+
+priv fn jf_outcomes(core: ControlCore) -> Vec<InputTriggerOutcome> { core.input_triggers.reports().map { row => row.outcome.clone() } }
+
+test "journal flight: a trigger that first waits for a check of the disk fires once, and so does the next one" {
+    provide { SoundDisk } {
+        let core = jf_trigger_core()?
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            // As after an idle checkpoint whose rename is not flushed yet.
+            core.pending_manifest_sync = true
+            for frame in 1..=5 {
+                assert tick_control(mut core, frame, frame * 33).diagnostics.is_empty()
+                jf_serve(core, mut disk)
+            }
+            assert jf_outcomes(core) == [InputTriggerOutcome.Fired { revision: 2 }].to_vec()
+            assert core.revision() == 2 && core.show().current_program() == .Some(it_in(3)) && core.input_triggers.pending_len() == 0
+            assert jf_send(mut core, "ready", .SelectPreview { input: pc_id(2) }) is .Err(.Pending)
+            jf_serve(core, mut disk)
+            let _ = tick_control(mut core, 6, 198)
+            assert jf_send(mut core, "again", .Cut) is .Err(.Pending)
+            jf_serve(core, mut disk)
+            for frame in 7..=12 {
+                let _ = tick_control(mut core, frame, frame * 33)
+                jf_serve(core, mut disk)
+            }
+            assert jf_outcomes(core) == [InputTriggerOutcome.Fired { revision: 2 }, InputTriggerOutcome.Fired { revision: 5 }].to_vec()
+            assert core.revision() == 5 && jf_after_crash(jf_config())?.revision() == 5
+            freemix.persistence.JournalLane.close()
+        }
+    }
+}
+
+/// What is on Program, once for each change.
+priv fn jf_watch(core: ControlCore, mut shown: Vec<u64>) {
+    let now = sw_program(core)
+    if shown.is_empty() || shown[shown.len() - 1] != now { shown.push(now) }
+}
+
+test "journal flight: script parts that first wait for a check of the disk run once and in order" {
+    provide { SoundDisk } {
+        let core = ControlCore.from_project(jf_config(), pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        sp_start(mut core, 1, "cut 3\nwait 5\ncut 2\n")?
+        sp_start(mut core, 2, "wait 3\n")?
+        let base = core.revision()
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            core.pending_manifest_sync = true
+            let shown: Vec<u64> = []
+            for frame in 1..=30 {
+                // Not sent is not a failure: nothing is reported and no attempt is used up.
+                assert sp_tick(mut core, frame).diagnostics.is_empty()
+                jf_watch(core, mut shown)
+                jf_serve(core, mut disk)
+            }
+            assert shown == [1, 3, 2]
+            assert core.script_step.is_none() && core.show().script_runs.is_empty() && core.script_grants.rows.is_empty()
+            assert core.revision() == base + 4 && jf_after_crash(jf_config())?.revision() == base + 4
+            freemix.persistence.JournalLane.close()
+        }
+    }
+}
+
+test "journal flight: a trigger goes on after a failed append and failed checks, and a record that got there is never written again" {
+    for got_there in [false, true] {
+        provide { SoundDisk } {
+            let core = jf_trigger_core()?
+            provide { freemix.persistence.ProjectPersistence.Behind } {
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                let told: u64 = 0
+                for frame in 1..=260 {
+                    told += tick_control(mut core, frame, frame * 33).diagnostics.len()
+                    if frame == 1 && got_there {
+                        // Written, and then the disk says that it was not.
+                        jf_disk(mut disk, 1)
+                        let _ = freemix.persistence.JournalLane.answer()
+                        freemix.persistence.JournalLane.done(freemix.persistence.JournalDone { kind: .Append, result: .Err(jf_error()) })
+                    } else if frame <= 12 {
+                        if core.journal_busy() { let _ = jf_fail(false) }
+                    } else { jf_serve(core, mut disk) }
+                }
+                let back = jf_after_crash(jf_config())?
+                assert told == 1 && core.input_triggers.pending_len() == 0
+                assert back.revision() == 2 && back.journal_sequence == 2
+                if got_there {
+                    // The show does not know that record, so it writes nothing after it and gives the action up.
+                    assert core.revision() == 1 && jf_outcomes(core) == [InputTriggerOutcome.Expired].to_vec()
+                } else {
+                    assert core.revision() == 2 && jf_outcomes(core) == [InputTriggerOutcome.Fired { revision: 2 }].to_vec()
+                }
+                freemix.persistence.JournalLane.close()
+            }
+        }
+    }
+}
+
+test "journal flight: a script goes on after a failed append and failed checks" {
+    provide { SoundDisk } {
+        let core = ControlCore.from_project(jf_config(), pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        sp_start(mut core, 1, "cut 3\nwait 5\ncut 2\n")?
+        let base = core.revision()
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            let shown: Vec<u64> = []
+            let told: u64 = 0
+            for frame in 1..=80 {
+                told += sp_tick(mut core, frame).diagnostics.len()
+                jf_watch(core, mut shown)
+                if frame > 6 { jf_serve(core, mut disk) } else if core.journal_busy() { let _ = jf_fail(false) }
+            }
+            assert shown == [1, 3, 2] && told > 0
+            assert core.script_step.is_none() && core.show().script_runs.is_empty()
+            assert core.revision() == base + 2 && jf_after_crash(jf_config())?.revision() == base + 2
+            freemix.persistence.JournalLane.close()
+        }
+    }
+}
+
+test "journal flight: a trigger on a disk that fails late is tried at growing intervals and reported once" {
+    provide { SoundDisk } {
+        let core = jf_trigger_core()?
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            let asked: Vec<u64> = []
+            let told: u64 = 0
+            for frame in 1..=100 {
+                told += tick_control(mut core, frame, frame * 33).diagnostics.len()
+                if core.journal_busy() && jf_fail(true) { asked.push(frame) }
+            }
+            // Two frames pass before the show knows how one went. Four go again at once, the others wait 25 frames.
+            assert asked == [1, 4, 7, 10, 13, 40, 67, 94]
+            assert told == 1 && core.revision() == 1
+            for frame in 101..=125 {
+                told += tick_control(mut core, frame, frame * 33).diagnostics.len()
+                jf_serve(core, mut disk)
+            }
+            assert told == 1 && jf_outcomes(core) == [InputTriggerOutcome.Fired { revision: 2 }].to_vec()
+            assert core.show().current_program() == .Some(it_in(3)) && jf_after_crash(jf_config())?.revision() == 2
+            freemix.persistence.JournalLane.close()
+        }
+    }
+}
+
+test "journal flight: a trigger whose record landed and was then refused by the show is not sent again" {
+    provide { SoundDisk } {
+        let core = jf_trigger_core()?
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            let _ = tick_control(mut core, 1, 33)
+            let .Some(sent) = core.input_triggers.sent.clone() else { assert false; return }
+            jf_disk(mut disk, 1)
+            let _ = freemix.persistence.JournalLane.answer()
+            // Such an answer comes only from `land_flight`, after the record.
+            core.flight = .None
+            keep_landing(mut core, sent.key, .Ok(simple_rejected(sent.key, "revision_conflict", "stale", core.revision(), true, .None)))
+            let told: u64 = 0
+            for frame in 2..=5 { told += tick_control(mut core, frame, frame * 33).diagnostics.len() }
+            assert told == 1 && !core.journal_busy() && core.input_triggers.pending_len() == 0
+            assert jf_outcomes(core) == [InputTriggerOutcome.Refused { code: "revision_conflict" }].to_vec()
+            freemix.persistence.JournalLane.close()
+        }
+    }
+}
