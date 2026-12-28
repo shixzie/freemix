@@ -88,9 +88,9 @@ priv fn supervise(all: [Port], move workers: Vec<Approval>) -> bool
     while !std.sync.Channel.is_closed(ports[0].jobs) {
         let worked = false
         for i in 0..ports.len() { worked = turn(ports[i], mut workers[i]) || worked }
-        for w in mut workers {
-            for line in w.log { std.sys.Stdio.eprintln("freemixd: ${line}") }
-            w.log.clear()
+        for i in 0..workers.len() {
+            let lines = std.mem.take(mut workers[i].log)
+            for line in lines { std.sys.Stdio.eprintln("freemixd: ${line}") }
         }
         if !worked {
             if watching { poll_edits(mut survey, ports, mut workers, std.sys.Clock.now() / 1000) }
