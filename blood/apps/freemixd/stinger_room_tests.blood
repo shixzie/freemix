@@ -322,12 +322,22 @@ priv service RoomInputs {
     /// What the queues of the inputs' readers take from now on.
     fn hold(bytes: u64)
     fn held() -> u64
+    /// Counts one more call of `open`, refused or not. The answer is how many there were before.
+    fn asked(more: u64) -> u64
 }
 
 priv layer HeldInputs: RoomInputs {
     let bytes_held: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    let asks: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     fn hold(bytes: u64) { bytes_held.with { mut held => held = bytes } }
     fn held() -> u64 { bytes_held.with { held => held } }
+    fn asked(more: u64) -> u64 {
+        asks.with { mut n =>
+            let before = n
+            n += more
+            before
+        }
+    }
 }
 
 @derive(Copy)
@@ -392,6 +402,7 @@ priv layer ReaderPlaces: freemix.live_source.Sources needs { freemix.live_source
         move ids
     }
     fn open(spec: freemix.live_source.SourceSpec) -> u64 fails { freemix.live_source.SourceError } {
+        let _ = RoomInputs.asked(1)
         if freemix.live_source.Sources.list().len() + RoomInputs.held() >= freemix.live_source.MAX_SOURCES {
             fail freemix.live_source.SourceError.Capacity
         }
@@ -407,8 +418,14 @@ test "stinger room: clips that found every reader taken load once one is free" {
         room_pads(mut r.show, [0, 1])
         room_slot(mut r.show, 0, 2)
         let opened = ReelBench.opened()
+        // The inputs' own readers came first.
+        let before = RoomInputs.asked(0)
         RoomInputs.hold(freemix.live_source.MAX_SOURCES)
-        room_ticks(mut r, 20)
+        room_ticks(mut r, 10)
+        // Each asked once. Nobody asks again while every reader is taken.
+        let asked = RoomInputs.asked(0)
+        room_ticks(mut r, 10)
+        assert asked == before + 3 && RoomInputs.asked(0) == asked
         assert room_pad(r, 0) is .Err(.Capacity) && room_pad(r, 1) is .Err(.Capacity)
         assert r.show.switcher.stingers[0].preload_state == .Missing && ReelBench.opened() == opened
         // One is enough: the clips are read one after the other.

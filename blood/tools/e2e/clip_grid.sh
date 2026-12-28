@@ -5,6 +5,10 @@ need python3 ffmpeg ffprobe
 need_binary freemixd
 need_binary freemix-cli
 python3 -B -u tools/e2e/clip_grid.py || fail "clip_grid: see above"
-# SW-003: Stingers and pads that want the same memory, also after a restart.
-python3 -B -u tools/e2e/clip_room.py || fail "clip_room: see above"
+# SW-003: Stingers and pads that want the same memory, also after a restart. If the daemon's own numbers say that it
+# could not keep up, and that explains every picture too many, the script ends with NO VERDICT and 75. This is not a pass.
+code=0
+python3 -B -u tools/e2e/clip_room.py || code=$?
+[ "$code" -ne 75 ] || exit 75
+[ "$code" -eq 0 ] || fail "clip_room: see above"
 pass "clip_grid"

@@ -111,6 +111,7 @@ priv fn show_handshake_of(state: std.sync.Mutex<freemix.control.ControlCore>, me
         if reply.initial is .Some(.SnapshotData(data)) {
             let snapshot = data.clone()
             apply_output_status(mut snapshot, media.with { live => describe_media(live) })
+            snapshot.stingers = media.with { live => tell_stingers(live, freemix.engine.authority_show_view(core.engine), snapshot.stingers) }
             snapshot.set_freezes(read_freezes(core, media))
             reply.initial = .Some(.SnapshotData(move snapshot))
         }
@@ -123,6 +124,7 @@ priv fn show_snapshot_of(state: std.sync.Mutex<freemix.control.ControlCore>, med
     state.with { core =>
         let snapshot = core.snapshot()
         apply_output_status(mut snapshot, media.with { live => describe_media(live) })
+        snapshot.stingers = media.with { live => tell_stingers(live, freemix.engine.authority_show_view(core.engine), snapshot.stingers) }
         snapshot.set_freezes(read_freezes(core, media))
         move snapshot
     }
@@ -893,7 +895,8 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
                 .Some(.SecondaryMixStatus(freemix.protocol.MixStatusMessage {
                     server: core.server.clone(), revision: core.revision(), frame: show.current_frame,
                     main_busy: busy, main_stinger: playing,
-                    states: freemix.control.secondary_states(show), stingers: freemix.control.stinger_statuses(show),
+                    states: freemix.control.secondary_states(show),
+                    stingers: media.with { live => tell_stingers(live, show, freemix.control.stinger_statuses(show)) },
                     starts: freemix.control.timed_starts_now(show),
                 }))
             }

@@ -1,5 +1,6 @@
 """Stingers beside clip-grid pads: one long clip on both, a restart, a take, and a ninth movie on a slot."""
 import json
+import re
 import subprocess
 import time
 
@@ -11,6 +12,10 @@ COLORS = {"red": (255, 0, 0), "yellow": (255, 255, 0), "cyan": (0, 255, 255), "m
           "white": (255, 255, 255), "green": (0, 255, 0), "blue": (0, 0, 255)}
 PARTS = ("yellow", "cyan", "magenta", "white", "green")
 TOTAL = PART * len(PARTS)
+
+
+class NoVerdict(Exception):
+    pass
 
 
 def movie(path, size):
@@ -97,6 +102,10 @@ def long_clip(plan):
     time.sleep(1)
     late = clip(d, 101)["late"]
     d.stop()
+    # A recorder that cannot keep up writes a picture twice and says how often. Read after the stop, when it is final.
+    with open(d.log, errors="replace") as log:
+        told = re.search(r"recorder 1: could not keep up: (\d+) pictures repeated", log.read())
+    repeated = int(told[1]) if told else 0
     runs = []
     for name in names(record):
         if runs and runs[-1][0] == name:
@@ -104,9 +113,13 @@ def long_clip(plan):
         else:
             runs.append([name, 1])
     assert [r[0] for r in runs] == ["red", *PARTS, "blue"], runs
-    # A loaded machine may repeat or hold a picture. The order above stays exact.
-    assert all(abs(count - PART) <= 2 for _, count in runs[1:-1]) or late, runs
-    print(f"PASS a {TOTAL}-picture 1080p clip on a slot and a pad is ready after a restart and plays on Program: {runs}, late {late}")
+    counts, told = [count for _, count in runs[1:-1]], f"{runs}, late {late}, {repeated} repeated by the recorder"
+    if any(abs(count - PART) > 2 for count in counts):
+        # The daemon's own numbers must explain all of it: a picture held (late) or written twice.
+        spare = late + repeated + 2
+        assert late + repeated and all(-late - 2 <= count - PART <= spare for count in counts) and abs(sum(counts) - TOTAL) <= spare, told
+        raise NoVerdict(f"the daemon could not keep up, so nothing was learnt about the length of the parts: {told}")
+    print(f"PASS a {TOTAL}-picture 1080p clip on a slot and a pad is ready after a restart and plays on Program: {told}")
 
 
 def ninth_movie(plan):
@@ -137,15 +150,20 @@ def end_daemons(plan):
 
 if __name__ == "__main__":
     plan = Plan()
-    failed = []
+    failed, open_cases = [], []
     for case in (long_clip, ninth_movie):
         try:
             case(plan)
         except AssertionError as why:
             print(f"FAIL {case.__name__}: {why}", flush=True)
             failed.append(case.__name__)
+        except NoVerdict as why:
+            print(f"NO VERDICT {case.__name__}: {why}", flush=True)
+            open_cases.append(case.__name__)
         finally:
             # A failed case leaves its daemon, which would keep the next one from starting.
             end_daemons(plan)
     if failed:
         raise SystemExit(1)
+    if open_cases:
+        raise SystemExit(75)

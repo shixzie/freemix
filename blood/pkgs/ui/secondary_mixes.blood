@@ -20,7 +20,7 @@ priv fn install_bank_event(mut m: StudioModel, payload: freemix.protocol.EventPa
         .SecondaryMixLive { states } => m.secondary_mix_states = states.clone(),
         .StingerSlotsChanged { stingers, states } => {
             m.secondary_mix_states = states.clone()
-            m.stingers = stingers.clone()
+            m.stingers = freemix.protocol.stingers_after_edit(stingers, m.stingers)
         }
         _ => return false,
     }
@@ -74,7 +74,7 @@ pub fn stinger_take_problem(slot: freemix.protocol.WireStingerSlotId, duration: 
             .Duration => "Choose a duration of 1 to 3600 frames.",
             .Unconfigured | .InvalidSlot => "Configure this Stinger slot first.",
             .PreloadOff => "Enable preload and save this slot before firing.",
-            .Unready(_) => "Wait for this Stinger slot to be ready.",
+            .Unready(_) => stinger_wait(slots, slot),
             .CutPoint(_) => "The Stinger cut point exceeds this duration.",
         })
     }

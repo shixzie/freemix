@@ -31,6 +31,11 @@ input closes and there is enough room. After a restart pads load from the
 first column on, whatever the order in which they were bound, so another
 pad can be the one without room.
 
+A file that is too large for an input, in its pictures or in bytes, is told
+as `unsupported format` in the list of inputs and on its Stinger slot,
+because an input has no reason of its own for that. A movie that is only too
+long for a Stinger says `Clip too long`.
+
 This example uses input 4 as the deck, inputs 1 and 2 as material, and the
 first two layers. Choose the deck as Preview before taking it to Program.
 

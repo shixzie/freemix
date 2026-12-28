@@ -142,7 +142,36 @@ priv struct AgentMixView {
 }
 
 @derive(std.Json)
-priv struct AgentStingerView { slot: u8, input: str, preload: bool, cutFrame: u32, readiness: str }
+priv struct AgentStingerView {
+    slot: u8
+    input: str
+    preload: bool
+    cutFrame: u32
+    /// "not_requested", "loading", "ready", "refused" or "missing".
+    readiness: str
+    /// How much of a clip that loads is there, if that is known.
+    percent: Option<u8> = .None
+    /// Why a clip was refused.
+    fault: Option<str> = .None
+}
+
+priv fn agent_stinger(row: freemix.protocol.StingerStatus) -> AgentStingerView {
+    let view = AgentStingerView { slot: row.slot.number, input: "${row.media_input.value}", preload: row.preload, cutFrame: row.cut_point_frames, readiness: "" }
+    match row.stage() {
+        .NotRequested => view.readiness = "not_requested",
+        .Ready => view.readiness = "ready",
+        .Missing => view.readiness = "missing",
+        .Loading { percent } => {
+            view.readiness = "loading"
+            view.percent = percent
+        }
+        .Refused { fault } => {
+            view.readiness = "refused"
+            view.fault = .Some(fault.token())
+        }
+    }
+    move view
+}
 
 @derive(std.Json)
 priv struct AgentMixList { items: Vec<AgentMixView>, stingers: Vec<AgentStingerView> }
@@ -168,8 +197,7 @@ priv fn agent_mix_list(s: freemix.protocol.SnapshotMessage) -> AgentMixList {
     }
     let stingers: Vec<AgentStingerView> = []
     for row in s.stingers {
-        let readiness = match row.readiness { .NotRequested => "not_requested", .Ready => "ready", .Missing => "missing" }
-        stingers.push(AgentStingerView { slot: row.slot.number, input: "${row.media_input.value}", preload: row.preload, cutFrame: row.cut_point_frames, readiness })
+        stingers.push(agent_stinger(row))
     }
     AgentMixList { items, stingers }
 }
