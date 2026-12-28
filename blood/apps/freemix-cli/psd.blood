@@ -194,8 +194,8 @@ pub fn run_psd_cli(call: PsdCli) -> CliOutcome needs { freemix.vetting.FileTrial
         fail CliFailure.domain("expected revision ${n}, found ${session.revision}; nothing was changed")
     }
 
-    let last: u64 = 0
-    for row in session.show.inputs { last = std.num.max(last, row.id.value) }
+    // The show refuses the number of an input that was removed.
+    let last = freemix.engine.top_input_number(session.show)
     if call.input.is_none() && last == 0xffffffffffffffff { fail CliFailure.domain("no input number follows the last one; choose one with --id") }
     let input = freemix.types.InputId { value: call.input ?? (last.saturating_add(1)) }
     let name = call.name.clone() ?? freemix.model.unique_input_name(
