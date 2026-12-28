@@ -42,9 +42,9 @@ priv fn surface_camera_caller() -> freemix.ingress.CallerContext {
 }
 
 /// Camera buttons among bytes that a device just sent, in their order.
-priv fn surface_camera_edges(mut cameras: freemix.automation.SurfaceCameras, device: u64, generation: u64, bytes: [u8], now_ms: u64)
+priv fn surface_camera_edges(mut cameras: freemix.automation.SurfaceCameras, device: u64, generation: u64, bytes: [u8], since_ms: u64, now_ms: u64)
     needs { SurfaceCamera } {
-    for edge in cameras.receive(device, generation, bytes, now_ms) {
+    for edge in cameras.receive(device, generation, bytes, since_ms) {
         if !edge.pressed {
             cameras.release(edge)
             continue

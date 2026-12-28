@@ -210,6 +210,34 @@ test "control surface: presses fire on the edge, are limited, and ignore a lamp'
     assert d.orders(view, 9_000, true).is_empty()
 }
 
+test "control surface: an echo that came during a slow turn is still one, and a hand's release never is" {
+    let d = sf_desk()?
+    let view = sf_view(1)
+    let _ = sf_ready(mut d, view)
+    d.receive(0, 1, b"\x90\x3C\x7F\x80\x3C\x00", 1_000)
+    let orders = d.orders(view, 1_000, false)
+    assert orders.len() == 1
+    sf_apply(mut view, orders.view_of())
+    assert d.feedback(view, 1_000).len() == 1
+    d.receive_since(0, 1, b"\x90\x3C\x7F", 1_000, 1_500)
+    assert d.orders(view, 1_500, false).is_empty() && d.stats().suppressed == 1
+    // The motor of the master on its way down.
+    view.levels[1].gain_millidb = -60_000
+    assert d.feedback(view, 2_000).len() == 1
+    d.receive_since(0, 1, sf_bend(5_000).view_of(), 2_000, 2_500)
+    assert d.orders(view, 2_500, false).is_empty() && d.stats().suppressed == 2
+    // At this look it had arrived, so this is the hand.
+    d.receive_since(0, 1, sf_bend(5_000).view_of(), 2_400, 2_900)
+    assert d.orders(view, 2_900, false).len() == 1
+    // Somebody else opens the strip. The lamp goes out, and in the same slow turn the button is tapped.
+    view.levels[0].muted = false
+    assert d.feedback(view, 3_000).any { m => m.bytes == b"\x90\x3C\x00".to_vec() }
+    d.receive_since(0, 1, b"\x90\x3C\x7F\x80\x3C\x00", 3_000, 3_500)
+    assert d.orders(view, 3_500, false).len() == 1
+    d.receive(0, 1, b"\x90\x3C\x7F\x80\x3C\x00", 4_000)
+    assert d.orders(view, 4_000, false).len() == 1
+}
+
 test "control surface: old presses expire separately from fresh presses and merged fader positions" {
     let d = sf_desk()?
     let view = sf_view(1)

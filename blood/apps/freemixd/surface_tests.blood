@@ -219,6 +219,8 @@ test "control surface: a ride becomes one mixer revision a frame and the motor f
                 su_turn(1)
                 assert SuMidi.take().len() == 3 && ControlSurface.report().connected == 2
                 let before = SuStage.view().revision
+                // The motor has come to rest.
+                su_turn(19)
                 for frame in 20..30 {
                     for step in 0..12 { SuMidi.play([0xE1u8, 0, (frame * 4 - step).to_u8()]) }
                     su_turn(frame)

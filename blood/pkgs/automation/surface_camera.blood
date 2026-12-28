@@ -115,8 +115,9 @@ pub fn SurfaceCameras.sent(mut c: SurfaceCameras, message: SurfaceMessage, now_m
 }
 
 /// Takes the same bytes as `SurfaceDesk.receive`. Answer each edge with
-/// `press` or `release`, in order.
-pub fn SurfaceCameras.receive(mut c: SurfaceCameras, device: u64, generation: u64, bytes: [u8], now_ms: u64) -> Vec<SurfaceCameraEdge> {
+/// `press` or `release`, in order. They may have come at any time since
+/// `since_ms`, the last look at the devices, and so may the echo of a lamp.
+pub fn SurfaceCameras.receive(mut c: SurfaceCameras, device: u64, generation: u64, bytes: [u8], since_ms: u64) -> Vec<SurfaceCameraEdge> {
     let out: Vec<SurfaceCameraEdge> = []
     if c.rows.is_empty() || device >= c.devices.len() || c.devices[device].generation != .Some(generation) { return out }
     c.heard = true
@@ -131,7 +132,7 @@ pub fn SurfaceCameras.receive(mut c: SurfaceCameras, device: u64, generation: u6
         for i in 0..c.rows.len() {
             if c.rows[i].device != device || c.rows[i].control != control { continue }
             c.stats.events += 1
-            if pressed && now_ms < c.states[i].echo_ms {
+            if pressed && since_ms < c.states[i].echo_ms {
                 c.states[i].echo_ms = 0
                 c.stats.suppressed += 1
                 break

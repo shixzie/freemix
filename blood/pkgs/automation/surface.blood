@@ -336,22 +336,34 @@ priv fn surface_grab(mut d: SurfaceDesk, i: u64, on: bool) {
 }
 
 /// Whether a position is the operator's. A device may report the travel of
-/// its own motor, and that must never become a command.
-priv fn surface_moved_by_hand(state: SurfaceFaderState, row: SurfaceFaderRow, raw: u16, now_ms: u64) -> bool {
+/// its own motor, and that must never become a command. `since_ms` is as in
+/// `SurfaceDesk.receive_since`.
+priv fn surface_moved_by_hand(state: SurfaceFaderState, row: SurfaceFaderRow, raw: u16, since_ms: u64) -> bool {
     if row.touch.is_some() && !state.held { return false }
     if !row.motor || state.held { return true }
     if !state.primed { return false }
     let .Some(travel) = state.travel else { return true }
-    if now_ms >= travel.until_ms { return true }
+    if since_ms >= travel.until_ms { return true }
     let top = surface_top(row.control)
     let low = std.num.min(travel.from, travel.to)
     let high = std.num.max(travel.from, travel.to)
     !((raw >= low && raw <= high) || surface_near(raw, low, top) || surface_near(raw, high, top))
 }
 
+/// Whether this is the button's lamp, sent back. Only a press can do harm: a
+/// release that is taken for an echo leaves the button down, and its next press
+/// is lost. So only a press is judged by `since_ms`.
+priv fn surface_lamp_echo(mut button: SurfaceButtonState, pressed: bool, since_ms: u64, now_ms: u64) -> bool {
+    let .Some((on, until_ms)) = button.echo else { return false }
+    let over = (if on { since_ms } else { now_ms }) >= until_ms
+    if !over && on != pressed { return false }
+    button.echo = .None
+    !over
+}
+
 /// Queues the event if it is an operator's. Decided for each event, because
 /// merging a motor's report into an operator's move would hide the difference.
-priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, now_ms: u64) {
+priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, since_ms: u64, now_ms: u64) {
     for i in 0..d.layout.bars.len() {
         if d.layout.bars[i].device != device || d.layout.bars[i].control != event.control { continue }
         if event.value is .Absolute { raw, .. } {
@@ -376,7 +388,7 @@ priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, now_
         if row.control != event.control { continue }
         let .Absolute { raw, .. } = event.value else { return }
         d.stats.events += 1
-        if !surface_moved_by_hand(d.faders[i], row, raw, now_ms) {
+        if !surface_moved_by_hand(d.faders[i], row, raw, since_ms) {
             d.stats.suppressed += 1
             return
         }
@@ -390,13 +402,9 @@ priv fn surface_event(mut d: SurfaceDesk, device: u64, event: ControlEvent, now_
             // `SurfaceCameras` takes its own from the same bytes, without a frame's wait.
             if d.layout.buttons[i].device != device || d.layout.buttons[i].control != event.control || d.layout.buttons[i].action is .Camera { .. } { continue }
             d.stats.events += 1
-            if d.buttons[i].echo is .Some((on, until_ms)) {
-                if now_ms >= until_ms { d.buttons[i].echo = .None }
-                else if on == surface_pressed(event.value) {
-                    d.buttons[i].echo = .None
-                    d.stats.suppressed += 1
-                    return
-                }
+            if surface_lamp_echo(mut d.buttons[i], surface_pressed(event.value), since_ms, now_ms) {
+                d.stats.suppressed += 1
+                return
             }
             wanted = true
             break
@@ -416,13 +424,21 @@ priv fn surface_pressed(value: ControlValue) -> bool {
 
 /// Takes bytes read from one connection. False when that connection has ended.
 pub fn SurfaceDesk.receive(mut d: SurfaceDesk, device: u64, generation: u64, bytes: [u8], now_ms: u64) -> bool {
+    d.receive_since(device, generation, bytes, now_ms, now_ms)
+}
+
+/// The same for bytes that may have come at any time since `since_ms`, the last
+/// look at the devices. What the device itself sends back is judged by that
+/// time, because it may have waited for as long. The operator's moves are as
+/// old as `now_ms`.
+pub fn SurfaceDesk.receive_since(mut d: SurfaceDesk, device: u64, generation: u64, bytes: [u8], since_ms: u64, now_ms: u64) -> bool {
     if device >= d.devices.len() || d.devices[device].generation != .Some(generation) {
         d.stats.stale = d.stats.stale.saturating_add(bytes.len())
         return false
     }
     for item in d.devices[device].parser.feed(bytes) {
         let .Ok(message) = item else { continue }
-        if d.devices[device].decoder.decode(message) is .Some(event) { surface_event(mut d, device, event, now_ms) }
+        if d.devices[device].decoder.decode(message) is .Some(event) { surface_event(mut d, device, event, since_ms, now_ms) }
     }
     true
 }

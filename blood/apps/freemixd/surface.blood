@@ -104,6 +104,8 @@ priv struct SurfaceState {
     frame: Option<u64> = .None
     told_ms: Option<u64> = .None
     polled_ms: Option<u64> = .None
+    /// Since when the rest of a read that was full may have waited.
+    since_ms: Option<u64> = .None
     late: bool = false
     next_request: u64 = 0
 }
@@ -281,11 +283,21 @@ priv fn surface_unended_line(mix: u64) -> str {
     "freemixd: the T-bar of mix ${mix} cannot be ended although its fader lies at the end, and the picture may still be mixed; it is tried again once a second. Check the project's disk, or end it with `freemix-cli remote 127.0.0.1:PORT mix tbar-commit ${mix}` or `mix tbar-cancel ${mix}`"
 }
 
+/// Since when bytes may still wait after a round of reads that gave `heard`. A
+/// read ends at a whole message, so half of the most counts as full.
+priv fn surface_left(heard: u64, since_ms: u64) -> Option<u64> {
+    if heard * 2 >= freemix.automation.SURFACE_READ_BYTES { .Some(since_ms) } else { .None }
+}
+
 priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now_ms: u64)
     needs { std.sys.Net, SurfaceMidi, SurfaceShow, SurfaceReplay, SurfaceBook, SurfaceCamera, freemix.ingress.Authority } {
     let stood = s.polled_ms is .Some(last) && now_ms.saturating_sub(last) > freemix.automation.SURFACE_PRESS_MS
     if stood { s.late = true }
     parts.cameras.pace(stood)
+    // What is read now may have come at any time since the last look, and
+    // what a full read left behind since the look before that one.
+    let since_ms = s.since_ms ?? s.polled_ms ?? now_ms
+    let heard: u64 = 0
     s.polled_ms = .Some(now_ms)
     let waiting = false
     let connected: u64 = 0
@@ -302,6 +314,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         there.push(generation.is_some())
         let .Some(current) = generation else { continue }
         connected += 1
+        heard += bytes.len()
         if bytes.is_empty() { continue }
         // While the operator teaches a control it must not move the show.
         if learning.is_some() && parts.desk.layout.devices[i].link is .Midi { name } && learning == .Some(name.clone()) {
@@ -311,11 +324,12 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
             continue
         }
         waiting = true
-        parts.desk.receive(i, current, bytes.view_of(), now_ms)
-        parts.knobs.receive(i, current, bytes.view_of(), now_ms)
+        parts.desk.receive_since(i, current, bytes.view_of(), since_ms, now_ms)
+        parts.knobs.receive_since(i, current, bytes.view_of(), since_ms, now_ms)
         parts.wheels.receive(i, current, bytes.view_of(), now_ms)
-        surface_camera_edges(mut parts.cameras, i, current, bytes.view_of(), now_ms)
+        surface_camera_edges(mut parts.cameras, i, current, bytes.view_of(), since_ms, now_ms)
     }
+    s.since_ms = surface_left(heard, since_ms)
     surface_camera_turn(mut parts.cameras, run, mut s.next_request, now_ms)
     s.report.cameras = parts.cameras.stats
     s.report.connected = connected
