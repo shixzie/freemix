@@ -242,19 +242,21 @@ def pictures(path):
 
 def judge(plan, seen, holes=0):
     """Holds the recording to the plan from its first picture to its last. `holes`: ticks that the daemon says it left out; it
-    repeats the picture before them, and there may be just so many repeats. (what is wrong, pictures that are there twice or are
-    missing beside that, where, cuts on one frame, fades by surface, bars, black pictures at the start)"""
+    repeats the picture before them, and there may be just so many repeats. (what is wrong, (pictures missing, pictures twice beside
+    those ticks, pictures by which a fade is shorter), where, cuts on one frame, fades by surface, bars, black pictures at the start)"""
     number = {mark: n for n, mark in MARK.items()}
     # As the encoder got it: the movie is full-range grey, the recording has 16 for black and 235 for white.
     grey = {n: 16 + (64 + 3 * mark) * 219 / 255 for n, mark in MARK.items()}
     # A picture is of one input only if it has the input's code and its plain grey.
     whole = [number.get(mark) if mark in number and abs(level - grey[number[mark]]) < 2 * 219 / 255 else None for mark, _, level in seen]
-    wrong, cuts, fades, bars, repeats, off, where, steps = [], 0, {}, 0, 0, 0, [], collections.defaultdict(collections.Counter)
+    wrong, cuts, fades, bars, repeats, where, steps = [], 0, {}, 0, 0, [], collections.defaultdict(collections.Counter)
     # The recorder starts with the daemon, and Program is black until the first movie is decoded.
+    # A late picture is in the first two: the one before stands in its place, and then its number is missing.
+    missing, twice, shorter = 0, 0, 0
     at = next((i for i, x in enumerate(seen) if x[0] is not None or abs(x[2] - 16) > 0.5), len(seen))
     black = at
     if at == len(seen) or whole[at] != plan[0][2]:
-        return ["the recording begins with %s, not with input %d" % (seen[at:][:1], plan[0][2])], 0, [], 0, {}, 0, black
+        return ["the recording begins with %s, not with input %d" % (seen[at:][:1], plan[0][2])], (0, 0, 0), [], 0, {}, 0, black
     for i in range(at + 1, len(seen)):
         if whole[i] is not None and whole[i - 1] is not None:
             ahead = seen[i][1] - seen[i - 1][1]
@@ -263,13 +265,12 @@ def judge(plan, seen, holes=0):
             elif ahead == 0:
                 repeats += 1
             elif ahead > 1:
-                off += ahead - 1
+                missing += ahead - 1
                 where.append("picture %d: %d, then %d" % (i, seen[i - 1][1], seen[i][1]))
             elif ahead != 1:
                 wrong.append("a movie goes back at picture %d: %d, then %d" % (i, seen[i - 1][1], seen[i][1]))
     if repeats > holes:
-        # A late picture is both: the one before stands in its place, and then its number is missing.
-        off = max(off, repeats - holes)
+        twice += repeats - holes
         where.append("%d pictures repeat the one before, and the daemon left out %d ticks" % (repeats, holes))
     # Every movie goes on by one picture a tick, on air or not. So a cut goes to the next number, but for how far apart the two
     # movies started. That is the same at every cut between them, and there and back it is nothing.
@@ -277,6 +278,10 @@ def judge(plan, seen, holes=0):
     for (a, b), by in apart.items():
         if a < b and by + apart.get((b, a), -by):
             wrong.append("from input %d to %d the numbers move by %+d, and back by %+d" % (a, b, by, apart[(b, a)]))
+    # A movie that had no picture for some ticks stays behind the others. That is counted where it is first seen, not at each cut.
+    # One odd cut may as well be a picture that is missing in the recording just there. Then the next cut fits what was before it.
+    behind = dict.fromkeys(MARK, 0)
+    before = behind
     for step in plan:
         kind, door, a, b = step[:4]
         while at < len(seen) and whole[at] == a:
@@ -291,11 +296,15 @@ def judge(plan, seen, holes=0):
             wrong.append("%s: %s follows, not input %d" % (name, seen[at] if at < len(seen) else "nothing", ends))
             break
         if kind == "cut":
-            by = 0 if gap else seen[at][1] - (seen[last][1] + 1 + apart[(a, b)])
+            odd = 0 if gap else seen[at][1] - (seen[last][1] + 1 + apart[(a, b)])
+            if odd != behind[b] - behind[a] and odd == before[b] - before[a]:
+                behind = before
+            by = 0 if gap else odd - behind[b] + behind[a]
             if gap:
                 wrong.append("%s: %d mixed pictures; number %d follows %d" % (name, len(gap), seen[at][1], seen[last][1]))
             elif by:
-                off += abs(by)
+                before, behind = behind, {**behind, b: behind[b] + by}
+                missing, twice = missing + max(0, by), twice + max(0, -by)
                 where.append("%s: number %d follows %d, which is %+d" % (name, seen[at][1], seen[last][1], by))
             else:
                 cuts += 1
@@ -304,19 +313,22 @@ def judge(plan, seen, holes=0):
             # A share below 0.03 passes for a whole picture: that hides a few at both ends of a long fade, none of a short one.
             hidden = int(0.03 * long)
             # A tick that was left out holds a mixed picture too. Only then may one be there twice.
-            if holes:
+            # In a long fade neighbours have the same grey anyway: there the ticks left out may only add to the length.
+            fine = abs(grey[b] - grey[a]) / long < 2
+            if holes and not fine:
                 gap = [v for i, v in enumerate(gap) if i == 0 or abs(v - gap[i - 1]) > 0.3 / long]
-            bent = min(max((abs(v - (i + k) / long) for i, v in enumerate(gap)), default=1) for k in range(1, hidden + 2))
-            if not long - 1 - 2 * hidden <= len(gap) <= long - 1 or bent > 0.03:
+            more = holes if fine else 0
+            bent = min(max((min(abs(v - (i + k - r) / long) for r in range(more + 1)) for i, v in enumerate(gap)), default=1) for k in range(1, hidden + 2))
+            if not long - 1 - 2 * hidden <= len(gap) <= long - 1 + more or bent > 0.03 or gap != sorted(gap):
                 text = "%s: %d mixed pictures of %d, at most %.3f off the line: %s" % (name, len(gap), long - 1, bent, " ".join("%.2f" % v for v in gap))
                 # The same line with some of its pictures twice or missing: each stands at a step of it, and none goes back. If more
                 # than a third is missing it is no fade any more.
                 spots = [round(v * long) for v in gap]
-                once = sorted(set(spots))
-                lacks, twice = max(0, long - 1 - 2 * hidden - len(once)), len(spots) - len(once)
+                once = len(gap) if fine else len(set(spots))
+                lacks, again = max(0, long - 1 - 2 * hidden - once), max(0, len(gap) - (long - 1 + more)) if fine else len(spots) - once
                 line = spots == sorted(spots) and all(abs(v - k / long) <= 0.03 and 0 < k < long for v, k in zip(gap, spots))
-                if line and 3 * lacks <= long and lacks + twice:
-                    off += lacks + twice
+                if line and 3 * lacks <= long and lacks + again:
+                    missing, twice, shorter = missing + lacks, twice + again, shorter + max(0, lacks - again)
                     where.append(text)
                 else:
                     wrong.append(text)
@@ -331,7 +343,7 @@ def judge(plan, seen, holes=0):
                 bars += 1
     if not wrong and any(w != ends for w in whole[at:]):
         wrong.append("after the last order something else is on Program")
-    return wrong, off, where, cuts, fades, bars, black
+    return wrong, (missing, twice, shorter), where, cuts, fades, bars, black
 
 
 def main():
@@ -384,7 +396,9 @@ def main():
     for line in wrong[:12] + where[:12]:
         note("WRONG " + line)
     # The movie that is short of a picture is on Program or comes to it; there are no others.
-    counted = off <= d.late.get("recorder 1", 0) + sum(d.starved.values())
+    late, (missing, twice, shorter) = d.late.get("recorder 1", 0), off
+    counted = missing <= late and twice <= late + sum(d.starved.values()) and shorter <= d.lost.get("recorder 1", 0)
+    off = max(off)
     note("of recorder 1 the daemon counts %d ticks left out and %d pictures late; movies without a picture: %s" % (holes, d.late.get("recorder 1", 0), d.starved or "none"))
     judged("the recording has %d of %d cuts on one frame: no picture mixed, repeated or left out" % (cuts, ROUNDS * 5), wrong or off == 0 and cuts != ROUNDS * 5, off, counted, "%d pictures, the first %d of them black as no movie was decoded yet; the show left out %d ticks" % (len(seen), black, holes))
     judged("every fade is a straight line of the same length from every surface", wrong or off == 0 and (sorted(fades) != sorted(DOORS) or sum(fades.values()) != 5 + desk.long_fades), off, counted, fades)
@@ -415,6 +429,7 @@ def self_test():
     def expect(what, seen, bad=True, holes=0, off=0):
         """`off`: how many pictures twice or missing are all that is wrong. Those the daemon may explain, anything else not."""
         wrong, short, where = judge(plan, seen, holes)[:3]
+        short = max(short)
         must("self-test: %s is %s" % (what, "refused as %d pictures twice or missing" % off if off else "refused" if bad else "accepted"), bool(wrong) == (bad and not off) and (short == off or bool(wrong)), (wrong[:3], where[:3], short))
     first = 9                                       # the first picture after the first cut
     late = film[:]                                  # every cut to input 2 or 3 leaves out a picture of it, there and back
@@ -429,13 +444,32 @@ def self_test():
     expect("a picture that is left out at a cut", film[:first] + film[first + 1:], off=1)
     expect("a picture that is left out between two cuts", film[:first + 3] + film[first + 4:], off=1)
     expect("a late picture, the one before in its place,", film[:first + 3] + [film[first + 2]] + film[first + 4:], off=1)
+    expect("a late picture right before a cut", film[:first - 1] + [film[first - 2]] + film[first:], off=1)
+    expect("a late picture right after a cut", film[:first] + [film[first - 1]] + film[first + 1:], off=1)
     expect("the same with another input on Program for one picture", film[:first + 3] + [(MARK[3], film[first + 3][1], grey[3])] + film[first + 5:])
     twice = film[:first] + film[first - 1:]
     expect("a picture that is there twice", twice, off=1)
     expect("the same where the daemon left out a tick", twice, False, 1)
     fade = next(i for i, x in enumerate(film) if x[0] is None and i > first)
     expect("a fade that lacks a picture", film[:fade + 3] + film[fade + 4:], off=1)
+    late = film[:fade + 3] + [film[fade + 2]] + film[fade + 4:]
+    expect("a fade with a late picture", late, off=1)
+    must("self-test: a late picture leaves a fade as long as it was, a missing one does not", (judge(plan, late)[1][2], judge(plan, film[:fade + 3] + film[fade + 4:])[1][2]) == (0, 1))
     expect("a fade with a picture twice", film[:fade + 3] + film[fade + 2:], off=1)
+    slow = [(MARK[1], 50 + i, grey[1]) for i in range(5)] + [(None, 0, float(round(grey[1] + (grey[2] - grey[1]) * i / LONG_FADE))) for i in range(1, LONG_FADE)] + [(MARK[2], 300 + i, grey[2]) for i in range(5)]
+    def long_fade(what, seen, bad, holes):
+        wrong, off = judge([("fade", "HTTP", 1, 2, LONG_FADE)], seen, holes)[:2]
+        must("self-test: a long fade %s is %s" % (what, "refused" if bad else "accepted"), bool(wrong or any(off)) == bad, (wrong[:2], off))
+    long_fade("in whole grey levels", slow, False, 0)
+    long_fade("in a show that left out ticks elsewhere", slow, False, 16)
+    long_fade("with three ticks left out in it", slow[:90] + [slow[89]] * 3 + slow[90:], False, 3)
+    long_fade("with three ticks that the daemon does not know of", slow[:90] + [slow[89]] * 14 + slow[90:], True, 0)
+    long_fade("that is a third shorter", slow[:5] + slow[5:-5:3] + slow[6:-5:3] + slow[-5:], True, 16)
+    waits, on = [], 0                               # input 2 waits for three ticks while it is not on air
+    for i, x in enumerate(film):
+        on += i > 60 and x[0] == MARK[1]
+        waits.append((x[0], x[1] - 3, x[2]) if x[0] == MARK[2] and on else x)
+    expect("a movie that waited off air for three ticks, however many cuts follow,", waits, off=3)
     expect("a fade that is shorter", film[:fade] + [(None, 0, grey[1] + (grey[2] - grey[1]) * i / 9) for i in range(1, 9)] + film[fade + FADE - 1:])
     expect("a cut in place of a fade", [x for i, x in enumerate(film) if not fade <= i < fade + FADE - 1])
     expect("another input after the last order", film + [(MARK[6 - sum(at)], 50 + len(film), grey[6 - sum(at)])])

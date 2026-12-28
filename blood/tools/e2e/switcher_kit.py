@@ -202,7 +202,7 @@ class Daemon:
     def __init__(self, bundle, *more, env={}):
         self.bundle, self.log = bundle, "%s/daemon%d.log" % (WORK, len(STARTED))
         self.port, self.control, self.vmix, self.osc = ports(4)
-        self.serial, self.again, self.project, self.late, self.starved = itertools.count(1), {}, None, {}, {}
+        self.serial, self.again, self.project, self.late, self.lost, self.starved = itertools.count(1), {}, None, {}, {}, {}
         keys = {"FREEMIX_%s_TOKEN" % role.upper(): key for role, key in KEYS.items()}
         clean = {k: v for k, v in os.environ.items() if not k.startswith("FREEMIX")}
         os.makedirs(WORK + "/home", exist_ok=True)
@@ -382,10 +382,12 @@ class Daemon:
 
     def holes(self):
         """What the daemon's log says at its end of each recorder and stream that is short: {name: ticks it repeated in silence}.
-        `late` counts for each the pictures that its encoder came too late for: the one before stands in their place, or nothing."""
+        `late` counts for each the pictures that its encoder came too late for: the one before stands in their place, or nothing;
+        `lost` is how many of them left nothing, so that the file is shorter."""
         with open(self.log, errors="replace") as f:
             rows = re.findall(r"freemixd: (\w+ \d+): could not keep up: (\d+) pictures repeated, (\d+) of them silent, (\d+) ticks lost", f.read())
         self.late = {name: int(repeated) - int(silent) + int(lost) for name, repeated, silent, lost in rows}
+        self.lost = {name: int(lost) for name, _, _, lost in rows}
         return {name: int(silent) for name, _, silent, _ in rows}
 
     def stop(self):

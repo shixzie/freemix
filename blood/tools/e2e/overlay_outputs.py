@@ -216,7 +216,7 @@ def spots(box, inset, across, down):
 
 
 # Close enough together that no other kind or length passes for the one that a channel is set to: the self-test tries them all.
-SPOTS = {n: spots(place(n), 5, 6, 8) for n in range(1, 7)} | {7: spots((118, 160, 176, 163), 0, 6, 1), 8: spots((264, 130, 310, 166), 0, 14, 1)}   # not on the movie's digits
+SPOTS = {n: spots(place(n), 5, 6, 8) for n in range(1, 7)} | {7: spots((118, 160, 176, 163), 0, 6, 1), 8: spots((273, 130, 310, 166), 0, 12, 1)}   # not on the movie's digits, which reach to 268 from picture 1000 on
 WANT = {n: {"a": coded(shade(FIRST[n])), "q": coded(shade(QUEUED[n]))} for n in range(1, 7)} | {7: {"a": 40, "q": 40}, 8: {"a": coded(GREY[32]), "q": coded(shade(38))}}
 
 # One recorded picture: the input below and its picture's number, one letter a channel, and the brightness at the spots of each
@@ -252,29 +252,39 @@ def accent(raw):
     return statistics.median(raw[y * W + x] for y in range(140, 160, 2) for x in (16, 17))
 
 
+BOX = (209, 115, 315, 175)                      # where channel 8 lies, scaled down
+
+
 def inside(n, x, y):
     """Whether a point of the canvas belongs to the source of channel n where it lies at rest. None in the left half of channel 8:
     there it does, but its white border and the movie's digits have a brightness of their own."""
-    left, top, right, bottom = place(n) if n < 7 else (209, 115, 315, 175)
+    left, top, right, bottom = place(n) if n < 7 else BOX
     if not (left <= x < right and top <= y < bottom):
         return False
-    return None if n == 8 and x < 264 else True
+    return None if n == 8 and x < 270 else True
 
 
 def share(kind, n, step, long, enters, x, y):
     """How much of channel n's source a point shows at a step of its transition, 0 to 1."""
     k = step if enters else long - step
+    lies = inside
+    if n == 8 and kind != "merge":
+        # A wipe masks the overlay's own picture, and slide and zoom go by its own size: all three happen in the box it is scaled
+        # into. A merge puts together two whole canvases.
+        left, top, right, bottom = BOX
+        x, y = (x - left) * W / (right - left), (y - top) * H / (bottom - top)
+        lies = lambda n, u, v: inside(n, left + u * (right - left) / W, top + v * (bottom - top) / H)
     if kind == "fade":
-        return k / long if inside(n, x, y) else 0
+        return k / long if lies(n, x, y) else 0
     if kind == "wipe":
-        return x < W * k // long and inside(n, x, y)
+        return x < W * k // long and lies(n, x, y)
     if kind == "vertical_wipe":
-        return y < H * k // long and inside(n, x, y)
+        return y < H * k // long and lies(n, x, y)
     if kind == "slide":
-        return inside(n, x + W - W * k // long, y)
+        return lies(n, x + W - W * k // long, y)
     if kind == "zoom":
         wide, high = W * k // long, H * k // long
-        return wide > 0 and high > 0 and inside(n, (x - (W - wide) / 2) * W / wide, (y - (H - high) / 2) * H / high)
+        return wide > 0 and high > 0 and lies(n, (x - (W - wide) / 2) * W / wide, (y - (H - high) / 2) * H / high)
     # Merge: the two halves of the new picture come in from both sides over the old one. Here one of the two is empty.
     half = W // 2 * step // long
     if not enters:
@@ -292,14 +302,21 @@ def shares(kind, n, step, long, enters):
     return out
 
 
+def title_moves(step, enters):
+    """How much of itself a title shows by its own animation: a lower third comes in 400 ms and goes in 300 ms, both on a cubic curve
+    (pkgs/titles, TitlePreset.LowerThird)."""
+    gone = min(1, step * 1000 / FPS / (400 if enters else 300))
+    return 1 - (1 - gone if enters else gone) ** 3
+
+
 def fits(shot, n, letter, kind, step, long, enters):
     """Whether channel n stands in the picture as its transition has it at this step."""
     have, under, card = shot.have[n], below(shot.mark, shot.number, n), WANT[n][letter]
     if n == 7:
-        # The title has a move of its own, which goes on top of the fade. It is never further than the fade, nor far behind it.
+        # The title has a move of its own, which goes on top of the fade.
         shown = statistics.median((h - u) / (card - u) for h, u in zip(have, under))
         k = (step if enters else long - step) / long
-        return kind == "fade" and k * k - 0.05 <= shown <= k + 0.04
+        return kind == "fade" and abs(shown - k * title_moves(step, enters)) < 0.04
     pairs = [(h, u + (card - u) * s) for h, u, s in zip(have, under, shares(kind, n, step, long, enters)) if s is not None]
     # A step on which no spot can be judged would let everything pass.
     return len(pairs) >= 4 and sum(abs(h - w) < 6 for h, w in pairs) >= 0.97 * len(pairs)
@@ -604,7 +621,7 @@ def judge(plan, sent, rates, reported, late, starved):
         for line in wrong[:6] + where[:6]:
             note("WRONG " + line)
         judged("%s: every picture from the first to the last is one of its %d states in order, or one step of the one transition between two" % (name, len(plan[n])), wrong, off, off <= may(n),
-              "%d pictures, %d of them different; the kind and the length of %d transitions (the title's within bounds, as it moves by itself too): %s" % (len(seen), len(fresh(seen)[0]), len(played), ", ".join(played) or "none"))
+              "%d pictures, %d of them different; the kind and the length of %d transitions: %s" % (len(seen), len(fresh(seen)[0]), len(played), ", ".join(played) or "none"))
         holes[n] = {i for i, (a, b) in enumerate(zip(seen[1:], seen), 1) if a[:2] == b[:2]}
     same = (reported.get("recorder 1", 0), reported.get("recorder 2", 0))
     more = {n: max(0, len(holes[n]) - reported.get(files[n], 0)) for n in names}
@@ -642,6 +659,43 @@ def judge(plan, sent, rates, reported, late, starved):
 
 # ------------------------------------------------------------------ the judge judged
 
+# What the daemon really drew, measured in a recording of Program (28 December 2026, commit 6bb42a657): for the six pictures of a
+# transition how much of the overlay shows, 0 to 99, at twelve of the channel's spots, evenly spread over the list. `share` made
+# none of this. The films below are made with `share`, so an error in it shows only here.
+MEASURED = {
+    ("take", 7): "080808080808080808080800 212121212121212121212100 363636363636363636363636 575757575757575757575757 727272727272727272727272 868686868686868686868686",
+    ("take", 2): "141414141414141414141414 282828282828282828282828 424242424242424242424242 555555555555555555555555 696969696969696969696969 848484848484848484848484",
+    ("take", 3): "000000000000000000000000 000000000000000000000000 000000000000000000000000 000000990000009900000099 000099990000999900009999 009999990099999900999999",
+    ("take", 4): "000000000000000000000000 000000000000000000000000 000000000000000000000000 000000000000000000000000 000000000000000000000000 999800009998000099980000",
+    ("take", 5): "000000000000000000000000 000000000000000000990000 000000000000000000999900 000000000099990000999900 000000000099990099999900 009999999999999999999999",
+    ("take", 6): "000000000000000000000000 000000000000000000000000 000000000000000000000000 000000000000000000000000 990000009900000000000000 999999009999990099990000",
+    ("take", 8): "000000000000000000000000 980000000000000000000000 989898980000000000000000 989898989898000000000000 989898989898989898000000 989898989898989898989898",
+    ("off", 2): "858585858585858585858585 717171717171717171717171 575757575757575757575757 424242424242424242424242 282828282828282828282828 151515151515151515151515",
+    ("off", 3): "999999999999999999999900 999999009999990099990000 999900009999000099000000 990000009900000000000000 000000000000000000000000 000000000000000000000000",
+    ("off", 4): "999900009999000099990000 000000000000000000000000 000000000000000000000000 000000000000000000000000 000000000000000000000000 000000000000000000000000",
+    ("off", 5): "009999999999999999999999 000000000099990099999900 000000000099990000999900 000000000000000000999900 000000000000000000990000 000000000000000000000000",
+    ("off", 6): "999999009999990099990000 990000009900000000000000 000000000000000000000000 000000000000000000000000 000000000000000000000000 000000000000000000000000",
+    ("off", 7): "828282828282828282828282 636363636363636363636363 393939393939393939393900 131313001313130013131300 000000000000000000000000 000000000000000000000000",
+    ("off", 8): "999999999999999999999999 999999999999999999000000 999999999999000000000000 999999990000000000000000 990000000000000000000000 000000000000000000000000",
+}
+
+
+def against_measured():
+    """Where the model is not what the daemon drew."""
+    wrong = []
+    for (word, n), row in MEASURED.items():
+        picked = [SPOTS[n][round(k * (len(SPOTS[n]) - 1) / 11)] for k in range(12)]
+        for step, text in enumerate(row.split(), 1):
+            drew = [int(text[2 * k:2 * k + 2]) / 99 for k in range(12)]
+            if n == 7:
+                # It slides by 16 columns too, which bares its edge. So the middle value counts, as in `fits`.
+                wanted, drew, picked = [(step if word == "take" else LONG - step) / LONG * title_moves(step, word == "take")], [statistics.median(drew)], ["its middle"]
+            else:
+                wanted = [shares(EFFECT[n], n, step, LONG, word == "take")[SPOTS[n].index(spot)] for spot in picked]
+            wrong += ["%s %d, step %d at %s: %.2f, but the model says %.2f" % (word, n, step, spot, have, want) for spot, have, want in zip(picked, drew, wanted) if want is not None and abs(have - want) > 0.05]
+    return wrong
+
+
 def acted(plan, hold=20, spoil=None):
     """Shots of a show that keeps to `plan`, each state for `hold` pictures. `spoil` may change a transition: (channel, kind, long).
     A transition of one picture is a cut."""
@@ -655,7 +709,7 @@ def acted(plan, hold=20, spoil=None):
             have[n] = under if c in "-?" else [WANT[n].get(c) or coded(shade(MIX_KEYS[n]))] * len(under)
             if move and move[0] == n:
                 _, letter, kind, step, long, enters = move
-                part = [share(kind, n, step, long, enters, x, y) or 0 for x, y in SPOTS[n]] if n < 7 or n == 8 else [(step if enters else long - step) / long] * len(under)
+                part = [share(kind, n, step, long, enters, x, y) or 0 for x, y in SPOTS[n]] if n < 7 or n == 8 else [(step if enters else long - step) / long * title_moves(step, enters)] * len(under)
                 have[n] = [u + (WANT[n][letter] - u) * p for u, p in zip(under, part)]
         out.append(Shot(mark, number, letters, have))
     for i, (_, mark, letters, n) in enumerate(plan):
@@ -677,6 +731,13 @@ def self_test():
     def short(what, found, off):
         """All that is wrong is `off` pictures twice or missing, which the daemon's own count may explain."""
         must("self-test: %s is refused for %d pictures twice or missing, and for nothing else" % (what, off), not found[0] and found[3] == off, (found[0][:3], found[3:]))
+    expect("the model, held to what a real daemon drew,", against_measured(), False)
+    names, right_box = globals(), BOX
+    names["BOX"] = (0, 0, W, H)                 # the fault that this check is for: a wipe over the canvas, not in the overlay's box
+    shares.cache_clear()
+    expect("a model that wipes channel 8 over the whole canvas", [w for w in against_measured() if " 8, " in w])
+    names["BOX"] = right_box
+    shares.cache_clear()
     rows, letters = [("the start", 8, "--------", 0)], ["-"] * 8
     for word, letter in (("take", "a"), ("next of", "q"), ("off", "-")):
         for n in CHANNELS:
@@ -695,8 +756,8 @@ def self_test():
             if EFFECT[n] == "cut":
                 must("self-test: `%s %d` as a cut is accepted, and as a transition refused" % (word, n), passes("fade", 1) and not any(passes(kind, LONG) for kind in kinds))
                 continue
-            # The title moves by itself too, so its fade is held within bounds only, and the model has no other kind for it.
-            others = [(kind, long) for kind in (kinds if n != 7 else ["fade"]) for long in range(1, 2 * LONG + 1) if (kind, long) != (EFFECT[n], LONG) and (n != 7 or abs(long - LONG) > 1)]
+            # The model has no other kind for the title.
+            others = [(kind, long) for kind in (kinds if n != 7 else ["fade"]) for long in range(1, 2 * LONG + 1) if (kind, long) != (EFFECT[n], LONG)]
             must("self-test: `%s %d` as a %s of %d is accepted" % (word, n, EFFECT[n], LONG), passes(EFFECT[n], LONG))
             for kind, long in others:
                 must("self-test: `%s %d` as a %s of %d is refused" % (word, n, kind, long), not passes(kind, long))
