@@ -1,0 +1,121 @@
+namespace freemix.live_source
+
+priv fn chain_of(args: Vec<str>) -> str {
+    for i in 1..args.len() { if args[i - 1] == "-vf" { return args[i].clone() } }
+    ""
+}
+
+test "live fields: a camera's saved scan mode reaches the filters with the choices that clips have" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        for (scan, order) in [(freemix.types.ScanMode.InterlacedTff, "tff"), (.InterlacedBff, "bff")] {
+            // The camera has 25 pictures a second, so a show at 50 gets one for each field.
+            for (canvas, mode) in [(FIELDS_25, "send_frame"), (FIELDS_50, "send_field")] {
+                let spec = camera_spec("/dev/video0")?
+                spec.video = .Some(canvas)
+                spec.scan = scan
+                let id = Sources.open(spec)?
+                wide_later(1)
+                // First what FFmpeg has to offer.
+                let ask = ScreenScript.running("ffmpeg")
+                assert ScreenScript.args(ask).contains("-filters")
+                ScreenScript.send(ask, std.bytes.of_str(" T.. bwdif V->V x\n T.. yadif V->V x\n"))
+                ScreenScript.finish(ask, "", 0)
+                for _ in 0..3 { Sources.poll(0) }
+                let run = ScreenScript.running("ffmpeg")
+                assert run != 0 && chain_of(ScreenScript.args(run)).starts_with("bwdif=mode=${mode}:parity=${order}:deint=all,fps=")
+                Sources.close(id)?
+            }
+        }
+        // A progressive one is read as before, with no question asked.
+        let id = Sources.open(camera_spec("/dev/video0")?)?
+        wide_later(1)
+        assert chain_of(ScreenScript.args(ScreenScript.running("ffmpeg"))).starts_with("fps=")
+        Sources.close(id)?
+    } }
+    let wrong = SourceSpec { input: .Url("udp://127.0.0.1:9"), video: .Some(SMALL), scan: .InterlacedTff }
+    assert (try check_spec(wrong)) is .Err(.InvalidSpec)
+}
+
+test "live fields: a stream is listened to first, and one that is interlaced has only those pictures treated" {
+    let spec = SourceSpec { input: .Url("srt://127.0.0.1:9"), video: .Some(FIELDS_25), audio: true }
+    let span = Span { at_us: 0 }
+    let first = chain_of(decode_args(spec, 0, span, true, true)?)
+    assert first.starts_with("split[felt][on];[felt]trim=end_frame=25,") && first.contains("nullsink;[on]setpts=") && !first.contains("dif=")
+    let look = Picture { fields: .Flagged, deinterlacer: .Bwdif }
+    let next = chain_of(decode_args(spec, 0, span, true, true, 2, look)?)
+    assert next.starts_with("bwdif=mode=send_frame:parity=auto:deint=interlaced,setpts=")
+    // An FFmpeg without a deinterlacer plays the stream as it is, and does not listen again.
+    assert chain_of(decode_args(spec, 0, span, true, true, 2, Picture { fields: .Flagged })?).starts_with("setpts=")
+    // The picture of a deep run is still described before it is treated.
+    let deep = look
+    deep.deep = .Some(url_signal(1080))
+    assert chain_of(decode_args(spec, 0, span, true, true, 2, deep)?).contains("setparams=range=tv,bwdif=")
+    assert !live_doubled(spec, FIELDS_25) && live_doubled(spec, FIELDS_50)
+    // A caller may not call twice, so a listener does not wait to hear it.
+    let heard = Source { id: 1, spec, repeat: false, paused: false, probes: Map.new() }
+    assert live_fields(heard) == .Whole
+    heard.spec.srt_listener = true
+    assert live_fields(heard) == .Flagged
+    heard.spec.srt_listener = false
+    heard.woven = true
+    assert live_fields(heard) == .Flagged
+}
+
+/// The distance to the nearest picture of one turn of the bar, and which that is.
+priv fn nearest(got: Vec<u8>, want: Vec<Vec<u8>>) -> (u64, u64) {
+    let best = (0u64, distance(got, want[0]))
+    for i in 1..20u64 { let d = distance(got, want[i]); if d < best.1 { best = (i, d) } }
+    best
+}
+
+/// Fifteen seconds of the bar. It is back at its place after 20 pictures, so these can be repeated without a seam:
+/// drawing them all takes too long on a busy machine.
+priv fn make_long_bar(path: str, more: Vec<str>) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "${BAR},loop=loop=35:size=20:start=0"]
+    for a in more { args.push(a.clone()) }
+    for a in ["-c:v", "mpeg2video", "-q:v", "1", "-g", "10", path.clone()] { args.push(a.clone()) }
+    run("ffmpeg", args)?
+}
+
+test "live fields: interlaced MPEG-TS from the network is delivered without combing at frame and field rate" {
+    provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmlivefield")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let whole = std.path.join(root, "whole.mkv")
+        if !make_bar(whole, ["-c:v", "ffv1"])? { skip_without_ffmpeg()?; return }
+        let want = view_clip(Clip { path: whole }, FIELDS_50)?
+        let woven = std.path.join(root, "woven.ts")
+        assert make_long_bar(woven, ["-vf", "tinterlace=interleave_top,setfield=tff", "-flags", "+ildct+ilme"])?
+        let flat = std.path.join(root, "flat.ts")
+        assert make_long_bar(flat, ["-vf", "fps=25"])?
+        for (interlaced, canvas) in [(true, FIELDS_25), (true, FIELDS_50), (false, FIELDS_25)] {
+            let file = if interlaced { woven.clone() } else { flat.clone() }
+            let port = free_port()?
+            let url = "udp://127.0.0.1:${port}"
+            let sender = background("ffmpeg", ["-nostdin", "-v", "error", "-re", "-i", file.clone(), "-c", "copy", "-f", "mpegts", "${url}?pkt_size=1316"], root)?
+            let id = Sources.open(SourceSpec { input: .Url(url), video: .Some(canvas), retries: 20 })?
+            let (count, worst, odd, first) = (0u64, 0u64, 0u64, 0u64)
+            let until = std.sys.Clock.now() + 14_000 * NS_PER_MS
+            while count < 40 && std.sys.Clock.now() < until {
+                Sources.poll(5)
+                let b = Sources.read(id, 1920)?
+                assert !(b.state is .Failed { .. })
+                let .Some(f) = b.image else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+                // What came before the stream was known to be interlaced does not count.
+                if b.generation != first { first = b.generation; count = 0; worst = 0; odd = 0 }
+                let (at, far) = nearest(f.data, want)
+                count += 1
+                worst = std.num.max<u64>(worst, far)
+                odd += at % 2
+            }
+            assert count == 40 && worst < CLOSE
+            // At 50 pictures a second every other one is a second field, and shows a moment of its own.
+            if interlaced && canvas == FIELDS_50 { assert odd >= 15 && odd <= 25 }
+            assert Sources.status(id)?.reconnects == 0
+            assert (Sources.status(id)?.generation > 1) == interlaced
+            Sources.close(id)?
+            freemix.process.Processes.abort(sender)?
+        }
+    } } }
+}

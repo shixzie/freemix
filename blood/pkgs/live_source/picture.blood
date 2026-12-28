@@ -70,6 +70,8 @@ priv enum Fields {
     /// Stored in one order and shown in the other. FFmpeg's demuxers and encoders disagree on which
     /// one `tb` and `bt` name, so each decoded frame's own flag decides.
     PerFrame
+    /// Only the pictures that a stream calls interlaced, each in its own order. The rest pass as they are.
+    Flagged
 }
 
 priv fn fields_of(order: str) -> Fields {
@@ -172,11 +174,12 @@ priv fn fills(found: Streams, c: Canvas) -> bool {
     w * c.height == h * c.width
 }
 
-/// Every picture of an interlaced stream is treated, because not every decoder flags its frames.
+/// Every picture of an interlaced clip is treated, because not every decoder flags its frames.
 /// Neither filter changes a frame's time, and in field mode the second lies halfway to the next.
 priv fn deinterlace_filter(p: Picture) -> str {
     let name = match p.deinterlacer { .Bwdif => "bwdif", .Yadif => "yadif", .Missing => return "" }
-    let parity = match p.fields { .Whole => return "", .TopFirst => "tff", .BottomFirst => "bff", .PerFrame => "auto" }
+    let parity = match p.fields { .Whole => return "", .TopFirst => "tff", .BottomFirst => "bff", .PerFrame | .Flagged => "auto" }
+    let which = if p.fields == .Flagged { "interlaced" } else { "all" }
     let mode = if p.both { "send_field" } else { "send_frame" }
-    "${name}=mode=${mode}:parity=${parity}:deint=all,"
+    "${name}=mode=${mode}:parity=${parity}:deint=${which},"
 }

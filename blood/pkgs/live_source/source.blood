@@ -17,6 +17,8 @@ priv enum Stage {
     Probing
     /// Asking FFmpeg which deinterlacers it has, before the first interlaced clip.
     Listing
+    /// Asking where a lost camera is now.
+    Finding
     Running
 }
 
@@ -67,6 +69,8 @@ priv struct Source {
     rgba: Option<freemix.types.ColorMetadata> = .None
     /// FFmpeg has yet to describe the first picture, and so to say what the 16-bit codes of this URL mean.
     unread_line: bool = false
+    /// The stream sends interlaced pictures. See `learn_fields`.
+    woven: bool = false
     /// What the last description of a URL's first picture asked for, and how often that was not what the
     /// pipe carried. See `url_form`.
     form: Option<freemix.types.PixelFormat> = .None
@@ -107,6 +111,10 @@ priv struct Source {
     clip_ends: Vec<u64> = []
     barren: u64 = 0
     attempts: u64 = 0
+    /// Media has come with this login, so a refusal now is the server's trouble.
+    proven: bool = false
+    /// The camera was lost, and is opened again only where this finds it.
+    search: Option<Search> = .None
     fault: Option<SourceError> = .None
     last_error: Option<SourceError> = .None
     dropped: u64 = 0
@@ -283,6 +291,27 @@ priv fn retryable(e: SourceError) -> bool {
     !(e == .MissingTool || e == .MissingStream || e == .InvalidSpec || e == .Denied || e == .Untrusted)
 }
 
+/// The first wait after a refused login. Cameras lock an account after a few wrong ones in a row.
+priv const REFUSED_BACK_MS: u64 = 60_000
+priv const MOST_BACK_MS: u64 = 300_000
+
+/// Milliseconds until a network address is opened again after `e`; None when waiting cannot help.
+///
+/// A lost network, a server that is not up and a stream nobody sends yet come back by themselves, so they are
+/// asked for at the project's pace and as often as it says. A refused login or an unknown certificate needs a
+/// person, unless the same ones were good before: then the server is being restarted or repaired, and is asked
+/// again, but seldom.
+priv fn url_wait(s: Source, e: SourceError) -> Option<u64> {
+    if s.attempts >= s.spec.retries { return .None }
+    let ms = s.spec.retry_delay_ms
+    if e == .Denied || e == .Untrusted {
+        if !s.proven { return .None }
+        ms = std.num.max<u64>(ms, REFUSED_BACK_MS)
+    } else if !retryable(e) { return .None }
+    for _ in 0..std.num.min<u64>(s.attempts, 5) { ms = std.num.min<u64>(ms * 2, MOST_BACK_MS) }
+    .Some(ms)
+}
+
 /// How often a sound device that is gone is looked for.
 priv const DEVICE_BACK_MS: u64 = 1_000
 
@@ -293,9 +322,8 @@ priv fn give_up(mut s: Source, mut dead: Vec<u64>, e: SourceError, now: u64) nee
     s.fault = .Some(e)
     s.last_error = .Some(e)
     s.stage = .Stopped
-    if s.spec.input is .Url(_) && s.attempts < s.spec.retries && retryable(e) {
-        let ms = s.spec.retry_delay_ms
-        for _ in 0..std.num.min<u64>(s.attempts, 5) { ms = std.num.min<u64>(ms * 2, 300_000) }
+    if s.spec.input is .Url(_) {
+        let .Some(ms) = url_wait(s, e) else { return }
         s.attempts += 1
         s.reconnects += 1
         let until = now + ms * NS_PER_MS
@@ -311,6 +339,12 @@ priv fn give_up(mut s: Source, mut dead: Vec<u64>, e: SourceError, now: u64) nee
         s.attempts += 1
         s.reconnects += 1
         s.stage = .Waiting { until: now + DEVICE_BACK_MS * NS_PER_MS }
+    } else if is_camera(s.spec.input) && camera_returns(s, e) {
+        flush(mut s)
+        s.search = .Some(Search {})
+        s.stage = .Waiting { until: now + camera_wait(s.attempts) * NS_PER_MS }
+        s.attempts += 1
+        s.reconnects += 1
     }
 }
 
@@ -367,11 +401,18 @@ priv fn release_child(child: u64) needs { freemix.process.Processes } fails { So
 /// How often a parked source looks whether its file is still the same.
 priv const PARK_LOOK_NS: u64 = 200_000_000
 
+priv fn ask_filters(mut s: Source) needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
+    s.probe = []
+    s.child = .Some(spawn("ffmpeg", ["-hide_banner", "-filters"], true, false)?)
+    s.stage = .Listing
+}
+
 /// Starts decoding the current clip or live input, or probing a clip not seen before.
 priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sys.Env, std.sys.Fs, FileBirths } fails { SourceError } {
     s.moved_at = now
     s.closed_at = 0
     s.messages = 0
+    if s.search is .Some(search) { return begin_search(mut s, search)? }
     let video = has_video(s)
     let audio = s.spec.audio
     let channels = bus_width(s.spec)
@@ -395,15 +436,8 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
         audio = audio && found.audio
         if s.spec.require_video && !video { fail SourceError.MissingStream }
         if video && s.spec.video is .Some(canvas) {
-            let tool: Deinterlacer = if s.deinterlacer is .Some(t) { t } else {
-                if found.fields != .Whole {
-                    s.probe = []
-                    s.child = .Some(spawn("ffmpeg", ["-hide_banner", "-filters"], true, false)?)
-                    s.stage = .Listing
-                    return
-                }
-                .Missing
-            }
+            if found.fields != .Whole && s.deinterlacer.is_none() { return ask_filters(mut s)? }
+            let tool = s.deinterlacer ?? Deinterlacer.Missing
             look = picture_of(found, canvas, tool)
             s.decoder = clip_decoder(s.spec, found, s.hardware_failed)?
         }
@@ -451,6 +485,14 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
         if s.parked {
             s.stage = .Waiting { until: now + PARK_LOOK_NS }
             return
+        }
+    }
+    if is_live(s) && video && s.spec.video is .Some(c) {
+        look.fields = live_fields(s)
+        if look.fields != .Whole {
+            if s.deinterlacer.is_none() { return ask_filters(mut s)? }
+            look.deinterlacer = s.deinterlacer ?? .Missing
+            look.both = live_doubled(s.spec, c)
         }
     }
     if s.spec.input is .Url(_) && video && s.spec.video is .Some(c) && c.deep { look.deep = .Some(url_signal(c.height, url_form(s, c))) }
@@ -524,6 +566,7 @@ priv fn healthy(mut s: Source, now: u64) {
     s.moved_at = now
     s.fault = .None
     s.attempts = 0
+    s.proven = true
 }
 
 /// The most a source reads of its pictures in a pass without a budget: well under a millisecond.
@@ -663,11 +706,12 @@ priv fn advance(mut s: Source, now: u64) fails { SourceError } {
     s.stage = .Waiting { until: now }
 }
 
-priv fn child_error(child: u64, exit: freemix.process.ProcExit) -> SourceError
+priv fn child_error(child: u64, exit: freemix.process.ProcExit, input: Option<Input> = .None) -> SourceError
     needs { freemix.process.Processes } fails { SourceError } {
     let code: u8 = if exit is .Code { code } { code } else { 255 }
     let tail = try { freemix.process.Processes.stderr(child)? } catch { _ => fail SourceError.Process }
-    classify(std.text.from_utf8_lossy(tail.bytes.view_of()), code)
+    let log = std.text.from_utf8_lossy(tail.bytes.view_of())
+    if input is .Some(.Url(url)) { classify_url(log, code, url) } else { classify(log, code) }
 }
 
 priv fn pump_probe(mut s: Source, child: u64, now: u64) -> bool
@@ -747,7 +791,7 @@ priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
                 return true
             }
             if exit != (freemix.process.ProcExit.Code { code: 0 }) {
-                let error = child_error(child, exit)?
+                let error = child_error(child, exit, .Some(s.spec.input.clone()))?
                 // A page of another kind may stand where the stream will be, so the next try starts over.
                 if s.listed && error == .UnsupportedMedia { s.listed = false }
                 else if error == .UnsupportedMedia && frames_in(s) == s.run_frames && samples_in(s) == s.run_samples && may_be_playlist(s.spec) {
@@ -814,7 +858,9 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
         }
         let .Some(child) = s.child else { fail SourceError.Process }
         feed_script(mut s, child)?
-        if s.stage == .Running && learn_signal(mut s, child) {
+        let again = s.stage == .Running && learn_signal(mut s, child)
+        if s.stage == .Running && learn_fields(mut s, child)? { again = true }
+        if again {
             // Nothing was shown yet. A server gets a moment to see that the first caller left.
             drop_child(mut s, mut dead)
             flush(mut s)
@@ -822,7 +868,8 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
             return true
         }
         let moved = if s.stage == .Probing { pump_probe(mut s, child, now)? }
-            else if s.stage == .Listing { pump_filters(mut s, child, now)? } else { pump_run(mut s, child, now)? }
+            else if s.stage == .Listing { pump_filters(mut s, child, now)? }
+            else if s.stage == .Finding { pump_search(mut s, child, now)? } else { pump_run(mut s, child, now)? }
         if moved && s.stage == .Running { prepare_loop(mut s, mut dead) }
         // Only a starved reader is a stall; a full buffer or a paused source is not.
         if moved || (s.stage == .Running && tick_ready(s)) { s.moved_at = now }
@@ -841,7 +888,7 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
 
 /// Whether waiting inside this poll would serve the reader.
 priv fn hungry(s: Source) -> bool {
-    if s.stage == .Probing || s.stage == .Listing { return true }
+    if s.stage is .Probing | .Listing | .Finding { return true }
     if s.watch.child is .Some(_) && s.stage is .Waiting { .. } && !tick_ready(s) { return true }
     if s.stage != .Running { return false }
     if !tick_ready(s) { return true }

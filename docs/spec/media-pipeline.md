@@ -100,6 +100,8 @@ using mapped presentation time. Policies:
 Interlaced sources preserve field metadata until an output or effect requires
 deinterlacing. Supported policies include weave, bob, blend, and motion-adaptive
 backend when available. Tests cover field order and cadence.
+A file is probed for its field order, a camera's is the scan mode saved with the
+input, and a network stream's is read from its first pictures.
 
 ## 5. Audio pipeline
 

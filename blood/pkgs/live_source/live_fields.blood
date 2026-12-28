@@ -1,0 +1,47 @@
+namespace freemix.live_source
+
+// How the interlaced pictures of a camera or a network stream become whole ones. A clip is probed for its field
+// order. A camera cannot say it reliably, so the project does. A stream says it with every picture, but it can be
+// asked only by reading it, and a deinterlacer in front of a progressive stream would cost every show the delay of
+// a picture. So the first run has none and only listens for an interlaced picture; when there is one, the address
+// is opened once more with a deinterlacer that takes what the stream calls interlaced and nothing else.
+
+/// Has FFmpeg write one line when there is an interlaced picture among the first of a stream. Unlike `showinfo`
+/// this needs no other log level.
+priv const LISTEN_FOR_FIELDS: str = "split[felt][on];[felt]trim=end_frame=25,select='not(eq(interlace_type,PROGRESSIVE))*lt(selected_n,1)',metadata=mode=add:key=freemix_fields:value=woven,metadata=mode=print:key=freemix_fields:file='pipe\\:2':direct=1,nullsink;[on]"
+priv const FIELDS_FOUND: str = "freemix_fields=woven"
+
+/// The filters in front of a run that has yet to find out.
+priv fn listen_for_fields(spec: SourceSpec, look: Picture) -> str {
+    if spec.input is .Url(_) && look.fields == .Whole { LISTEN_FOR_FIELDS } else { "" }
+}
+
+/// The field order for the next run of a camera or an address.
+priv fn live_fields(s: Source) -> Fields {
+    match s.spec.input {
+        // A sender that calls us may not call twice, so its stream gets the deinterlacer and its delay at once.
+        .Url(_) => if s.woven || s.spec.srt_listener { .Flagged } else { .Whole },
+        .Device(_) => match s.spec.scan { .Progressive => .Whole, .InterlacedTff => .TopFirst, .InterlacedBff => .BottomFirst },
+        _ => .Whole,
+    }
+}
+
+/// Whether both fields of a picture have a place in the show, as `doubled` for clips. A stream does not say its
+/// rate before it is read, but no interlaced one has more than 30 pictures a second.
+priv fn live_doubled(spec: SourceSpec, c: Canvas) -> bool {
+    let .Device(d) = spec.input else { return c.rate.num >= c.rate.den * 47 }
+    let .Ok(plan) = (try freemix.devices.negotiate(d, device_format(spec))) else { return false }
+    let asked = if spec.device_mode is .Some(m) { m.fps } else { c.rate.fps_nominal() }
+    doubled(c, .Some(freemix.types.FrameRate { num: if plan.native_mode is .Some(m) { m.fps } else { asked }, den: 1 }))
+}
+
+/// True once, when the running stream turns out to be interlaced and has to be opened again.
+priv fn learn_fields(mut s: Source, child: u64) -> bool needs { freemix.process.Processes } fails { SourceError } {
+    if s.woven || !s.video_on || !(s.spec.input is .Url(_)) || s.spec.srt_listener { return false }
+    let said = check_child(child)?.stderr_bytes
+    if said == s.heard { return false }
+    s.heard = said
+    let tail = try { freemix.process.Processes.stderr(child)? } catch { _ => fail SourceError.Process }
+    s.woven = std.text.from_utf8_lossy(tail.bytes.view_of()).contains(FIELDS_FOUND)
+    s.woven
+}
