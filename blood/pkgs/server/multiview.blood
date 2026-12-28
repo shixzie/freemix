@@ -28,7 +28,8 @@ pub struct MultiviewPixels {
 /// What a host says at once to a request for a picture.
 pub enum MultiviewSight {
     Ready(MultiviewPixels)
-    /// The next tick draws it. `finished_pictures` will answer the request exactly once.
+    /// A coming tick draws it, and `finished_pictures` answers the request once. Unless the same session asks for the
+    /// same wall again before that: then only its newest request is answered.
     Later
     Unavailable
 }

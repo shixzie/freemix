@@ -39,18 +39,17 @@ test "multiview: a wall asked for between a cut and the next tick is that of the
             let ask = program_request("eye", 160, 90)
             let on_air: Vec<bool> = [false]
             for n in 1..=6 {
-                // The cut has landed, and no output has shown it yet.
-                if n > 1 { assert freemix.ingress.Authority.submit(bun_operator(), bun_command("cut-${n}", "cut-${n}", .Cut))? is .Accepted { .. } }
-                // Even turns find the last tick's wall in the size that they ask for, odd ones do not.
-                if n % 2 == 0 {
-                    // Unchanged: the old Program and the old number.
+                if n > 1 {
+                    // Nothing has changed since the tick: its wall, with its number, as often as somebody asks.
                     let .Ready(kept) = freemix.server.ShowHost.picture(eye, ask) else { return assert false }
                     let .Ready(again) = freemix.server.ShowHost.picture(eye, ask) else { return assert false }
                     assert kept.frame == n - 1 && red_middle(kept.qoi) == on_air[n - 1]
                     assert again.frame == kept.frame && again.qoi == kept.qoi
-                    // At another size nothing is drawn yet. It waits, and no wall is made of the new Program and the old number.
-                    assert freemix.server.ShowHost.picture(eye, program_request("eye", 320, 180)) is .Later
-                } else { assert freemix.server.ShowHost.picture(eye, ask) is .Later }
+                    // The cut lands, and no output has shown it yet.
+                    assert freemix.ingress.Authority.submit(bun_operator(), bun_command("cut-${n}", "cut-${n}", .Cut))? is .Accepted { .. }
+                }
+                // Neither the old wall nor one of the new Program with the old number.
+                assert freemix.server.ShowHost.picture(eye, ask) is .Later
                 assert freemix.server.ShowHost.finished_pictures().is_empty()
                 let _ = DaemonMaintenance.tick(n, n * 33)
                 // What a recorder of Program gets on this tick.
@@ -86,7 +85,7 @@ test "multiview: one tick answers everybody who waits, each session's newest req
                 ids.push(answer.request.request_id.clone())
                 assert answer.pixels is .Some(p) && p.frame == 1
             }
-            assert ids == ["other", "large", "new"].to_vec()
+            assert ids == ["new", "other", "large"].to_vec()
             // A wall that is taken away while somebody waits is refused, not drawn.
             let _ = DaemonMaintenance.tick(2, 66)
             assert freemix.server.ShowHost.picture(wall_viewer(4), program_request("gone", 160, 90)) is .Later
@@ -104,11 +103,71 @@ test "multiview: one tick answers everybody who waits, each session's newest req
     }
 }
 
-test "multiview: a drawn wall answers for its own tick, and for later ones only while the show is short of time and unchanged" {
+test "multiview: one tick draws two walls at most, each size once, and the rest wait their turn" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "sizes.freemix"
+        let ready = ensure_daemon_bundle(root)?
+        let config = control_config_for(daemon_options(root)?, ready.project)
+        let core = freemix.control.recover_control_core(config, root)?
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+            let set = freemix.protocol.MultiviewOperation.Set { slot: 1, definition: program_wall() }
+            assert request_wall(.Admin, "set", set)?.response.error is .None
+            // Sizes A, B, A, C, A, D, E.
+            let widths: Vec<u16> = [160, 320, 160, 480, 160, 640, 240]
+            for i in 0..widths.len() {
+                assert freemix.server.ShowHost.picture(wall_viewer(10 + i), program_request("w${i}", widths[i], 90)) is .Later
+            }
+            let turns: Vec<Vec<str>> = [["w0", "w1", "w2", "w4"].to_vec(), ["w3", "w5"].to_vec(), ["w6"].to_vec()]
+            for n in 0..turns.len() {
+                let _ = DaemonMaintenance.tick(n + 1, (n + 1) * 33)
+                let ids: Vec<str> = []
+                for answer in freemix.server.ShowHost.finished_pictures() {
+                    assert answer.pixels is .Some(p) && p.frame == n + 1
+                    ids.push(answer.request.request_id.clone())
+                }
+                assert ids == turns[n]
+            }
+            assert freemix.server.ShowHost.finished_pictures().is_empty()
+        }
+    }
+}
+
+test "multiview: after an edit of the grid nobody gets the wall of the old one, so a click meets what is shown" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "edits.freemix"
+        let ready = ensure_daemon_bundle(root)?
+        let config = control_config_for(daemon_options(root)?, ready.project)
+        let core = freemix.control.recover_control_core(config, root)?
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+            let eye = wall_viewer(4)
+            let ask = program_request("eye", 160, 90)
+            // One cell, first with input 1 and then with input 2, which is red.
+            for input in 1..=2 {
+                let grid = freemix.protocol.WireMultiviewDefinition { sources: [.Input(freemix.protocol.WireInputId { value: input })], ..program_wall() }
+                assert request_wall(.Admin, "set-${input}", .Set { slot: 1, definition: grid })?.response.error is .None
+                assert freemix.server.ShowHost.picture(eye, ask) is .Later
+                let _ = DaemonMaintenance.tick(input, input * 33)
+                let answers = freemix.server.ShowHost.finished_pictures()
+                assert answers.len() == 1 && answers[0].pixels is .Some(p) && p.frame == input && red_middle(p.qoi) == (input == 2)
+                assert freemix.server.ShowHost.picture(eye, ask) is .Ready(_)
+            }
+        }
+    }
+}
+
+test "multiview: a show that is short of time or late draws fewer walls for panels, and never none for long" {
+    let frame_ns: u64 = 33_333_333
+    assert wall_turns(0, 0, frame_ns, 1) == WALLS_A_TICK && wall_turns(0, frame_ns, frame_ns, 1) == WALLS_A_TICK && wall_turns(3, 0, frame_ns, 1) == 1
+    for frame in 1..=16 { assert (wall_turns(0, frame_ns * 2, frame_ns, frame) == 1) == (frame % 8 == 0) }
+    assert wall_turns(0, frame_ns * 2, frame_ns, 1) == 0
+    // Not this show's clock.
+    assert wall_turns(0, frame_ns * 1_000, frame_ns, 1) == WALLS_A_TICK
+}
+
+test "multiview: a drawn wall answers until something is changed, and for later ticks only while the show is short of time" {
     let sample = WallSample { frame: 10, revision: 5, width: 160, height: 90, qoi: [] }
     let ask = program_request("held", 160, 90)
-    // The same tick, whatever has landed since.
-    assert wall_holds(sample, ask, 10, 5, 1) && wall_holds(sample, ask, 10, 6, 1)
+    assert wall_holds(sample, ask, 10, 5, 1) && !wall_holds(sample, ask, 10, 6, 1)
     assert !wall_holds(sample, ask, 11, 5, 1)
     assert wall_holds(sample, ask, 13, 5, 4) && !wall_holds(sample, ask, 14, 5, 4) && !wall_holds(sample, ask, 11, 6, 4)
     assert !wall_holds(sample, program_request("held", 320, 180), 10, 5, 4) && !wall_holds(sample, ask, 9, 5, 4)

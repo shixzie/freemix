@@ -63,6 +63,8 @@ pub struct MediaState {
     walls: Vec<WallCache> = []
     /// Who waits for the next tick's wall, and what the last tick drew for them.
     wall_asks: Vec<WallAsk> = []
+    /// The revision of the show that this tick draws.
+    wall_revision: u64 = 0
     wall_answers: Vec<freemix.server.MultiviewPicture> = []
     clock: Option<str> = .None
     levels: freemix.live_video.MultiviewAudio = freemix.live_video.MultiviewAudio {}
@@ -155,6 +157,7 @@ priv fn update_media(
 ) -> Vec<MediaStep> needs { MediaDriver } {
     media.with { mut live =>
         live.beat_movie = beat_movie
+        live.wall_revision = revision
         reconcile_visuals(mut live.visuals, show, revision)
         live.motion.reconcile(show, revision, live.visuals.active)
         live.video.reconcile_holds(show, project, live.frames)

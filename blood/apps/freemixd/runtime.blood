@@ -783,8 +783,6 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
             failures += media.with { mut live => follow_luts(mut live, freemix.engine.authority_show_view(core.engine)) }
             keep_promised_pads(core, media)
             let delivered = update_media(media, freemix.engine.authority_show_view(core.engine), core.project_template, now_ms, core.revision(), core.beat_movie())
-            // Before the show moves on: what the tick ends or starts below is seen on the next one.
-            media.with { mut live => answer_walls(mut live, freemix.engine.authority_show_view(core.engine), core.project_template, core.revision()) }
             settle_recalled(mut core, media)
             observe_timecode(media, mut core)
             media.with { live => observe_trigger_people(mut core, live) }

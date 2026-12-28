@@ -196,6 +196,7 @@ pub layer MediaDriver.Generated: MediaDriver {
         freemix.live_video.advance_mixes(mut live.video, show, project, live.frames)
         let steps: Vec<MediaStep> = []
         stinger_changes(live, show, project, mut steps)
+        answer_walls(mut live, show, project, WALLS_A_TICK)
         move steps
     }
 
@@ -779,6 +780,8 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         if !live.visuals.slots.is_empty() { visual_finish(mut live, show, project) }
         note_session(mut live, show, now_ms)
         update_publications(mut live, now_ms)
+        // Once every output has its picture, and inside the time that `note_shed` counts.
+        answer_walls(mut live, show, project, walls_now(live.shed.step, show, now_ms))
         note_shed(mut live, show, began, now_ms)
         move delivered
     }
