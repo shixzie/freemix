@@ -69,7 +69,7 @@ priv fn deliver_multiviews(mut core: ServerCore, replies: [MultiviewReply], now_
         let .Some(i) = find_session_index(core, reply.caller.session_id) else { continue }
         if !core.sessions[i].state.accepts_commands() || !is_caller(core, i, reply.caller) { continue }
         core.sessions[i].current_revision = std.num.max(core.sessions[i].current_revision, reply.answer.revision)
-        if enqueue_server_message_at(mut core, i, .MultiviewResponse(reply.answer.response), now_ms) is .InvalidMessage {
+        if enqueue_server_message_at(mut core, i, .MultiviewResponse(reply.answer.response.clone()), now_ms) is .InvalidMessage {
             let _ = media_refusal(mut core, i, reply.caller.session_id, reply.answer.response.request_id, "internal", "invalid multiview response", now_ms)
         }
     }

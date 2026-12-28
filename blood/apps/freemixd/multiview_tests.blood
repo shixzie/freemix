@@ -43,6 +43,8 @@ test "multiview: a click on a slow disk holds nobody up, is answered once when i
                 assert std.sys.Clock.now() - start <= 1_000_000
                 for frame in 1..=3 {
                     let _ = DaemonMaintenance.tick(frame, frame * 33)
+                    // Asked again meanwhile, it is still one click with one answer.
+                    assert (try request_wall(.Operator, "click", click)).is_err()
                     assert freemix.server.ShowHost.finished_multiviews().is_empty()
                 }
                 assert DaemonMaintenance.revision() == 1 && disk.turn()
