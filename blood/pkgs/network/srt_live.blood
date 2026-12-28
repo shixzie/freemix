@@ -240,7 +240,8 @@ pub fn srt_lacks_sound(log: str) -> bool {
     let mute = false
     for line in log.split("\n") {
         // The level stands before the words.
-        let said = if line.starts_with("[") && std.text.find(line, "] ") is .Some(at) { freemix.types.text_from(line, at + 2) } else { line.clone() }
+        let at: u64 = std.text.find(line, "] ") ?? line.len()
+        let said = if line.starts_with("[") && at < line.len() { freemix.types.text_from(line, at + 2) } else { line.clone() }
         if said.starts_with("Failed to set value '0:a:0' for option 'map'") { mute = true }
     }
     mute && srt_live_classify(log) == .MissingStream
