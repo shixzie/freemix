@@ -42,6 +42,8 @@ recorder_late.sh	freemixd,freemix-cli	-	240	OR-001,OR-003	recorder	check	-
 recorder_late.sh load	freemixd,freemix-cli	-	900	OR-001,OR-003	recorder	check	quiet
 key_fill_load.sh	freemixd	-	60	GX-009	recorder	check	quiet
 record_disk.sh	freemixd,freemix-cli	-	170	OR-001,OR-002,OR-003	recorder	check	kernel
+record_movie.sh	freemixd,freemix-cli	-	900	OR-001	recorder	check	kernel
+record_movie.sh 1080	freemixd,freemix-cli	-	900	OR-001	recorder	check	quiet
 ladder_daemon.sh	freemixd	-	210	OR-007	outputs	check	-
 srt_daemon.sh	freemixd	srt-tools,mediamtx	430	IN-017,OR-009	network-inputs	check	-
 srt_rendezvous.sh	-	srt-tools,libsrt-openssl-dev,gcc,make,ffmpeg-source	130	IN-017	network-inputs	survey	-

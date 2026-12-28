@@ -4249,6 +4249,42 @@ msgctxt "web.1a4f630ac1b6"
 msgid "Stopped"
 msgstr "متوقف"
 
+msgctxt "web.6c17002577b2"
+msgid "Skipped ticks"
+msgstr "دورات متخطاة"
+
+msgctxt "web.778484b2afe8"
+msgid "Unconfirmed frames"
+msgstr "إطارات غير مؤكدة"
+
+msgctxt "web.64967f483f02"
+msgid "Frames lost to the slow disk"
+msgstr "إطارات فُقدت بسبب بطء القرص"
+
+msgctxt "web.de7a3200941b"
+msgid "Repeated pictures"
+msgstr "صور مكررة"
+
+msgctxt "web.40f7483b6bce"
+msgid "encoder fell behind"
+msgstr "تأخر المرمّز"
+
+msgctxt "web.15b729873ab8"
+msgid "encoder stopped"
+msgstr "توقف المرمّز"
+
+msgctxt "web.8c96d76f6202"
+msgid "disk full"
+msgstr "القرص ممتلئ"
+
+msgctxt "web.6f9449a17ff5"
+msgid "write error"
+msgstr "خطأ في الكتابة"
+
+msgctxt "web.87c0eabd921e"
+msgid "folder is read-only"
+msgstr "المجلد للقراءة فقط"
+
 msgctxt "web.947a207b9868"
 msgid "Lost or repeated pictures"
 msgstr "صور مفقودة أو مكررة"
@@ -8305,6 +8341,34 @@ msgctxt "web.6a03885c2bd8"
 msgid "This title's file is read only when the server runs with --native-media."
 msgstr "لا يُقرأ ملف هذا العنوان إلا عندما يعمل الخادم مع --native-media."
 
+msgctxt "web.d1b918440734"
+msgid "The source's server refuses the login."
+msgstr "يرفض خادم المصدر بيانات تسجيل الدخول."
+
+msgctxt "web.ef69f2972369"
+msgid "The certificate of the source's server is not trusted."
+msgstr "شهادة خادم المصدر غير موثوقة."
+
+msgctxt "web.c611758a6379"
+msgid "The source cannot be reached over the network."
+msgstr "لا يمكن الوصول إلى المصدر عبر الشبكة."
+
+msgctxt "web.049c811972a0"
+msgid "The source was not found."
+msgstr "لم يُعثر على المصدر."
+
+msgctxt "web.a98ec4557a3f"
+msgid "The source's format is not supported."
+msgstr "تنسيق المصدر غير مدعوم."
+
+msgctxt "web.915a7fcae721"
+msgid "The server lacks a media tool that this source needs."
+msgstr "تنقص الخادمَ أداة وسائط يحتاج إليها هذا المصدر."
+
+msgctxt "web.4def3c551e2a"
+msgid "The device is not connected or cannot be opened."
+msgstr "الجهاز غير متصل أو لا يمكن فتحه."
+
 msgctxt "cli.50b8dba16784"
 msgid "output-ceiling needs an output and its limit"
 msgstr "يحتاج output-ceiling إلى مخرج وحدّه"
@@ -9624,6 +9688,14 @@ msgstr "غير مؤكد"
 msgctxt "web.d5e6a754c78c"
 msgid "This stream differs from what the service publishes."
 msgstr "يختلف هذا البث عما تنشره الخدمة."
+
+msgctxt "studio.bf2b19e8e9f4"
+msgid "the server refuses the login"
+msgstr "يرفض الخادم بيانات تسجيل الدخول"
+
+msgctxt "studio.61c8505ad1ca"
+msgid "the server's certificate is not trusted"
+msgstr "شهادة الخادم غير موثوقة"
 
 msgctxt "studio.7fe29b992c67"
 msgid "The server did not accept the connection. Check the address and that the event is open there."

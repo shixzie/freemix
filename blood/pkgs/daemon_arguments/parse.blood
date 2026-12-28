@@ -917,7 +917,7 @@ pub fn help_text() -> str {
     out.push("  --diagnostic-display-inventory FILE  headless display inventory probe (requires --native-media)\n")
     out.push("  --diagnostic-capture-inventory FILE  deterministic fake capture inventory (requires --native-media)\n")
     out.push("  --camera-helper PATH           trusted AVFoundation helper (absolute path; --native-media and --allow-capture)\n")
-    out.push("  --record-program PATH          record Program to .mp4 or .mkv (requires --native-media)\n")
+    out.push("  --record-program PATH          record Program to .mp4, .mkv or .mov (requires --native-media)\n")
     out.push("  --record-output ID             project output recorded by slot 1\n")
     out.push("  --record-program-2 PATH        second recorder slot (requires --native-media)\n")
     out.push("  --record-output-2 ID           project output recorded by slot 2\n")

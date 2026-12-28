@@ -1,0 +1,166 @@
+namespace freemix.live_source
+
+// `v4l2-ctl` and FFmpeg are played by `ScreenKids`: the test answers for each of them.
+
+priv const DESK_CAM: str = "usb-0000:00:14.0-1"
+
+priv fn camera_list(rows: Vec<(str, str)>) -> str {
+    let out = "Hub (platform:hub):\n\t/dev/media0\n"
+    for r in rows { out = "${out}\nCapture: Capture (${r.0}):\n\t${r.1}\n" }
+    out
+}
+
+priv fn camera_report(bus: str, card: str, caps: str = "Video Capture", serial: str = "") -> str {
+    "Driver Info:\n\tCard type        : ${card}\n\tBus info         : ${bus}\n\tDevice Caps      : 0x04200001\n\t\t${caps}\n\t\tStreaming\nioctl: VIDIOC_ENUM_FMT\n\t[0]: 'YUYV' (YUYV 4:2:2)\n\t\tSize: Discrete 640x480\n\t\t\tInterval: Discrete 0.040s (25.000 fps)\nMedia Driver Info:\n\tDriver name      : uvcvideo\n\tSerial           : ${serial}\n\tBus info         : ${bus}\n"
+}
+
+priv fn camera_spec(path: str, stall_ms: u64 = 10_000) -> SourceSpec fails { freemix.devices.DeviceError, SourceError } {
+    let .Some(d) = freemix.devices.camera_node(path, camera_report(DESK_CAM, "Capture: Capture"))? else { fail SourceError.NotFound }
+    SourceSpec { input: .Device(d), video: .Some(SMALL), stall_ms }
+}
+
+/// What the running `v4l2-ctl` was asked, before it is given this answer and ends.
+priv fn camera_answer(text: str, code: u8 = 0) -> str needs { ScreenScript, Sources, std.test.Asserts } {
+    let child = ScreenScript.running("v4l2-ctl")
+    assert child != 0 && ScreenScript.live() == 1
+    if child == 0 { return "" }
+    let asked = ScreenScript.args(child)
+    ScreenScript.send(child, std.bytes.of_str(text))
+    ScreenScript.finish(child, "Cannot open device /dev/video0, exiting.", code)
+    for _ in 0..3 { Sources.poll(0) }
+    if asked[0] == "--device" { asked[1].clone() } else { asked[0].clone() }
+}
+
+/// The node FFmpeg reads now.
+priv fn camera_open_on() -> str needs { ScreenScript } {
+    let child = ScreenScript.running("ffmpeg")
+    if child == 0 { return "" }
+    let args = ScreenScript.args(child)
+    for i in 0..args.len() - 1 { if args[i] == "-i" { return args[i + 1].clone() } }
+    ""
+}
+
+priv fn camera_unplug() needs { ScreenScript, Sources } {
+    ScreenScript.finish(ScreenScript.running("ffmpeg"), "[video4linux2 @ 0x1] ioctl(VIDIOC_DQBUF): No such device\n/dev/video0: No such device\n", 237)
+    for _ in 0..3 { Sources.poll(0) }
+}
+
+test "camera back: an unplugged camera is found by its place and name on another node, however long it was away" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = Sources.open(camera_spec("/dev/video0")?)?
+        wide_later(1)
+        assert camera_open_on() == "/dev/video0" && ScreenScript.live() == 1
+        ScreenScript.send(ScreenScript.running("ffmpeg"), Vec.zeroed_u8(1000))
+        wide_later(1)
+        camera_unplug()
+        assert Sources.status(id)?.state == .Recovering { attempt: 1, error: .NotFound }
+        assert ScreenScript.live() == 0
+        // Looked for after 1, 2 and 4 seconds, then every 5, and nothing else is started.
+        for (n, wait) in [(2u64, 1000u64), (3, 2000), (4, 4000), (5, 5000), (6, 5000)] {
+            wide_later(wait - 1)
+            assert ScreenScript.live() == 0
+            wide_later(1)
+            assert camera_answer(camera_list([]), 1) == "--list-devices"
+            assert ScreenScript.live() == 0 && Sources.status(id)?.state == .Recovering { attempt: n, error: .NotFound }
+        }
+        wide_later(5000)
+        // Its old node belongs to another camera of the same make by now, and its own second node has no pictures.
+        assert camera_answer(camera_list([("usb-0000:00:14.0-7", "/dev/video0"), (DESK_CAM, "/dev/video4\n\t/dev/video5")]), 1) == "--list-devices"
+        assert camera_answer(camera_report(DESK_CAM, "Capture: Capture")) == "/dev/video4"
+        assert camera_open_on() == ""
+        assert camera_answer(camera_report(DESK_CAM, "Capture: Capture", "Metadata Capture")) == "/dev/video5"
+        assert camera_open_on() == "/dev/video4" && ScreenScript.live() == 1
+        // The operator reads that it is away until the first picture is there.
+        assert Sources.status(id)?.state is .Recovering { .. }
+        ScreenScript.send(ScreenScript.running("ffmpeg"), Vec.zeroed_u8(1000))
+        wide_later(1)
+        assert Sources.status(id)?.state == .Buffering
+        // A second fall starts over with the short wait.
+        camera_unplug()
+        wide_later(1000)
+        assert ScreenScript.running("v4l2-ctl") != 0
+        Sources.close(id)?
+        assert ScreenScript.live() == 0
+    } }
+}
+
+test "camera back: another camera in the same socket, on the same node or twice under one name is never opened" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = Sources.open(camera_spec("/dev/video0")?)?
+        wide_later(1)
+        ScreenScript.send(ScreenScript.running("ffmpeg"), Vec.zeroed_u8(1000))
+        wide_later(1)
+        camera_unplug()
+        wide_later(1000)
+        // The same node in another socket.
+        assert camera_answer(camera_list([("usb-0000:00:14.0-7", "/dev/video0")])) == "--list-devices"
+        assert ScreenScript.live() == 0
+        wide_later(2000)
+        // The same socket and node, another make.
+        let _ = camera_answer(camera_list([(DESK_CAM, "/dev/video0")]))
+        assert camera_answer(camera_report(DESK_CAM, "Webcam")) == "/dev/video0"
+        assert ScreenScript.live() == 0 && Sources.status(id)?.state is .Recovering { error: .NotFound, .. }
+        wide_later(4000)
+        // The list was right, but by the time of the question the node is another camera's.
+        let _ = camera_answer(camera_list([(DESK_CAM, "/dev/video0")]))
+        let _ = camera_answer(camera_report("usb-0000:00:14.0-7", "Capture: Capture"))
+        assert ScreenScript.live() == 0
+        wide_later(5000)
+        let _ = camera_answer(camera_list([(DESK_CAM, "/dev/video0\n\t/dev/video1")]))
+        let _ = camera_answer(camera_report(DESK_CAM, "Capture: Capture"))
+        let _ = camera_answer(camera_report(DESK_CAM, "Capture: Capture"))
+        assert ScreenScript.live() == 0 && Sources.status(id)?.state is .Recovering { error: .Device(.Ambiguous), .. }
+        Sources.close(id)?
+    } }
+}
+
+test "camera back: a camera nobody may open stays closed until it is restarted, and a silent tool is ended" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = Sources.open(camera_spec("/dev/video0", 500)?)?
+        wide_later(1)
+        ScreenScript.finish(ScreenScript.running("ffmpeg"), "/dev/video0: Permission denied", 243)
+        wide_later(1)
+        assert Sources.status(id)?.state == .Failed { error: .Denied }
+        wide_later(60_000)
+        assert ScreenScript.live() == 0
+        // A restart looks for the camera too, because the node may be another one's by now.
+        Sources.restart(id)?
+        wide_later(1)
+        assert ScreenScript.live() == 1 && ScreenScript.running("v4l2-ctl") != 0
+        wide_later(600)
+        assert ScreenScript.live() == 0 && Sources.status(id)?.state == .Recovering { attempt: 1, error: .Stalled }
+        wide_later(1000)
+        let _ = camera_answer(camera_list([(DESK_CAM, "/dev/video2")]))
+        let _ = camera_answer(camera_report(DESK_CAM, "Capture: Capture"))
+        assert camera_open_on() == "/dev/video2"
+        ScreenScript.send(ScreenScript.running("ffmpeg"), Vec.zeroed_u8(1000))
+        wide_later(1)
+        // Its new node may have no owner yet when the cable is back.
+        ScreenScript.finish(ScreenScript.running("ffmpeg"), "/dev/video2: Permission denied", 243)
+        wide_later(1)
+        assert Sources.status(id)?.state is .Recovering { error: .Denied, .. }
+        Sources.close(id)?
+    } }
+}
+
+test "camera back: another unit of the same make in the same socket is not taken for the one that was there" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let .Some(mine) = freemix.devices.camera_node("/dev/video0", camera_report(DESK_CAM, "Capture: Capture", "Video Capture", "A1"))? else { assert false; return }
+        let id = Sources.open(SourceSpec { input: .Device(mine), video: .Some(SMALL) })?
+        wide_later(1)
+        ScreenScript.send(ScreenScript.running("ffmpeg"), Vec.zeroed_u8(1000))
+        wide_later(1)
+        camera_unplug()
+        for (wait, serial) in [(1000u64, "B2"), (2000, "")] {
+            wide_later(wait)
+            let _ = camera_answer(camera_list([(DESK_CAM, "/dev/video0")]))
+            let _ = camera_answer(camera_report(DESK_CAM, "Capture: Capture", "Video Capture", serial))
+            assert ScreenScript.live() == 0 && Sources.status(id)?.state is .Recovering { error: .NotFound, .. }
+        }
+        wide_later(4000)
+        let _ = camera_answer(camera_list([(DESK_CAM, "/dev/video3")]))
+        let _ = camera_answer(camera_report(DESK_CAM, "Capture: Capture", "Video Capture", "A1"))
+        assert camera_open_on() == "/dev/video3"
+        Sources.close(id)?
+    } }
+}

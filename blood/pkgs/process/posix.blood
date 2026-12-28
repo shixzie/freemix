@@ -14,6 +14,7 @@ priv const INHERIT_SCAN: u64 = 65_536
 priv const F_GETFD: i32 = 1
 /// Linux only.
 priv const F_SETPIPE_SZ: i32 = 1031
+priv const F_GETPIPE_SZ: i32 = 1032
 
 /// Milliseconds the end of a table waits for killed guards.
 priv const GUARD_LOOKS: u64 = 250
@@ -160,7 +161,11 @@ priv fn open_ends(spec: ProcSpec, mut e: Ends) needs { std.os.Libc, std.sys.Proc
     }
     if spec.stdout { open_pipe(mut e.out_parent, mut e.out_child, true)? }
     if spec.stdout && spec.stdout_bytes > 0 && std.os.linux() {
-        let _ = try std.os.Libc.fcntl(e.out_parent, F_SETPIPE_SZ, std.num.min<u64>(spec.stdout_bytes, 1_048_576).to_i32())
+        let want = std.num.min<u64>(spec.stdout_bytes, 1_073_741_824).to_i32()
+        // Past the system's limit the kernel changes nothing. The usual limit is tried before the usual size stays.
+        if (try std.os.Libc.fcntl(e.out_parent, F_SETPIPE_SZ, want)).is_err() && want > 1_048_576 {
+            let _ = try std.os.Libc.fcntl(e.out_parent, F_SETPIPE_SZ, 1_048_576)
+        }
     }
     open_pipe(mut e.err_parent, mut e.err_child, true)?
     match spec.extra {
@@ -168,6 +173,11 @@ priv fn open_ends(spec: ProcSpec, mut e: Ends) needs { std.os.Libc, std.sys.Proc
         .ToChild => open_pipe(mut e.extra_child, mut e.extra_parent, false)?,
         .FromChild => open_pipe(mut e.extra_parent, mut e.extra_child, true)?,
     }
+}
+
+priv fn pipe_bytes(fd: i32) -> u64 needs { std.os.Libc } {
+    if !std.os.linux() { return 0 }
+    match (try std.os.Libc.fcntl(fd, F_GETPIPE_SZ, 0)) { .Ok(n) => std.num.max<i32>(n, 0).to_u64(), .Err(_) => 0 }
 }
 
 /// The one call that std names for macOS only. Its own way round that on Linux provides a service inside, which no layer
@@ -831,6 +841,22 @@ pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.s
             let i = index_of(t, id)?
             close_port(mut t.children[i], port)
         }
+    }
+
+    fn take(id: u64, port: ProcPort) -> Option<TakenPipe> fails { ProcError } {
+        if !posix() { return .None }
+        let fd = state.with { mut t =>
+            let i = index_of(t, id)?
+            let own = port_fd(t.children[i], port, false)?
+            match port {
+                .Stdout => { t.children[i].stdout = -1 }
+                .Extra => { t.children[i].extra = -1 }
+                .Stdin => ()
+            }
+            own
+        }
+        if fd < 0 { return .None }
+        .Some(TakenPipe { fd, bytes: pipe_bytes(fd) })
     }
 
     fn poll_once(id: u64) -> ProcStatus fails { ProcError } {

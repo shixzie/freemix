@@ -130,7 +130,10 @@ test "srt live: a project alone opens nothing and must match its approval" {
     let id = p.inputs[2].id.value
     let l = srt_args(["--srt-input", "${id}=caller:10.0.0.4:9000"])?
     assert plan_srt_inputs(SrtLaunch {}, .None, p)?.is_empty()
-    assert plan_srt_inputs(l, .Some(srt_native(p)), p)?.len() == 1
+    let plans = plan_srt_inputs(l, .Some(srt_native(p)), p)?
+    assert plans.len() == 1
+    let c = plans[0].canvas
+    assert srt_decode_args(plans[0]).any { a => a.contains(":start_time=0,${freemix.live_source.stream_picture(c.width, c.height)}format=rgba,pad=") }
     assert (try plan_srt_inputs(l, .None, p)).is_err() && (try plan_srt_inputs(l, .Some(iso_config(p)), p)).is_err()
     for other in ["caller:10.0.0.4:9001", "caller:10.0.0.5:9000", "listener:10.0.0.4:9000"] {
         assert (try plan_srt_inputs(srt_args(["--srt-input", "${id}=${other}"])?, .Some(srt_native(p)), p)).is_err()
