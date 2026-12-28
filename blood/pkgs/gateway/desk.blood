@@ -9,17 +9,18 @@ priv const DESK_DO: str = "/desk/do"
 /// The longest message to a guest, each byte written as three.
 priv const DESK_FORM_BYTES: u64 = 8_192
 
-priv fn desk_page(path: str) -> bool { path == GUESTS }
+priv fn desk_page(path: str) -> bool { path == GUESTS || path == CLOCKS }
 
 /// Answers `/desk/do`, whose session and form key were checked.
 priv fn desk_do(room: std.sync.Mutex<RoomDesk>, session: Session, caller: freemix.ingress.CallerContext, form: str) -> http.Response
-    needs { freemix.ingress.Editors, std.sys.Clock } {
+    needs { freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } {
     let now = std.sys.Clock.now() / 1_000_000
     if !room.with({ mut desk => room_allows(mut desk, session.key, now) }) {
         return room_json(429, room_no("Too many presses at once. Wait a second.", "Demasiadas pulsaciones a la vez. Espera un segundo."))
     }
     match field(form, "page") {
         _ if field(form, "page") == GUESTS => room_json(200, guests_do(caller, form, now)),
+        _ if field(form, "page") == CLOCKS => room_json(200, clocks_do(session.token, caller, form, now)),
         _ => room_json(400, room_no("Reload this page.", "Vuelve a cargar esta página.")),
     }
 }
@@ -39,16 +40,16 @@ priv fn desk_shell(ctx: Context, content: str) -> http.Response {
     let es = ctx.es
     let out = "<style>${DESK_STYLE}</style><p class='row'><span id='link' role='status'>${tr(es, "Connecting", "Conectando")}</span></p>"
     out.push("<noscript><p class='note'>${tr(es, "This page needs scripts.", "Esta página necesita scripts.")}</p></noscript><p id='say' role='status'></p>")
-    out.push("<div id='desk' data-page='${ctx.path}' data-key='${ctx.csrf}'>${content}</div><script>${DESK_SCRIPT}</script>")
+    out.push("<div id='desk' data-page='${ctx.path}' data-key='${ctx.csrf}'${if ctx.path == CLOCKS { " data-every='500'" } else { "" }}>${content}</div><script>${DESK_SCRIPT}</script>")
     shell(ctx, out)
 }
 
-priv const DESK_STYLE: str = "#desk section{margin:.85rem 0}#desk h2,#desk h3{margin-top:0;overflow-wrap:anywhere}#desk button[aria-pressed=true]::before{content:'\\2713\\00a0'}#desk details{margin:.4rem 0}#desk select{max-width:100%}#say:empty{display:none}"
+priv const DESK_STYLE: str = "#desk section{margin:.85rem 0}#desk h2,#desk h3{margin-top:0;overflow-wrap:anywhere}#desk button[aria-pressed=true]::before{content:'\\2713\\00a0'}#desk details{margin:.4rem 0}#desk select{max-width:100%}#say:empty{display:none}#desk .big{font-size:2.6rem;line-height:1.1;font-variant-numeric:tabular-nums}#desk .counts{display:grid;gap:1rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr))}#desk .row button{min-width:3.4rem}"
 
 /// Fixed text: the policy names it by its hash.
 priv const DESK_SCRIPT: str = r##"(()=>{'use strict';
 const es=document.documentElement.lang==='es',W=JSON.parse((document.getElementById('page-words')||{}).textContent||'{}'),t=(en,sp)=>W[en+'|'+sp]||(es?sp:en),$=id=>document.getElementById(id);
-const EVERY=1000,SILENCE=4000,words=s=>{const w=(s||'').split('|');return w[0]?t(w[0],w[1]):'';};
+const SILENCE=4000,words=s=>{const w=(s||'').split('|');return w[0]?t(w[0],w[1]):'';};
 // What the server answers with, here only for the table of the page's language.
 const SAID=()=>[
 t('Your role may not do this.','Tu rol no puede hacer esto.'),
@@ -66,7 +67,26 @@ t('Choose who gets the message.','Elige el destinatario.'),
 t('Write a message of up to 2000 bytes.','Escribe un mensaje de hasta 2000 bytes.'),
 t('Too many messages. Wait a few seconds.','Demasiados mensajes. Espera unos segundos.'),
 t('The show did not confirm this. Look before you repeat it.','La producci\u00f3n no lo confirm\u00f3. Mira antes de repetirlo.'),
-t('The show refused this.','La producci\u00f3n lo rechaz\u00f3.')];
+t('The show refused this.','La producci\u00f3n lo rechaz\u00f3.'),
+t('The show refused this. Check its settings.','La producci\u00f3n lo rechaz\u00f3. Comprueba su configuraci\u00f3n.'),
+t('The show changed or does not allow this now. Look and try again.','La producci\u00f3n ha cambiado o no permite esto ahora. Mira e int\u00e9ntalo de nuevo.'),
+t('The show did not answer. Nothing was sent.','La producci\u00f3n no respondi\u00f3. No se envi\u00f3 nada.'),
+t('This clock is gone.','Este reloj ya no est\u00e1.'),
+t('This clock was changed. Look, then press again.','Este reloj cambi\u00f3. Mira y pulsa de nuevo.'),
+t('Enter a time such as 90, 12:30 or 0:09.5.','Escribe un tiempo como 90, 12:30 o 0:09,5.'),
+t('The clock is running already.','El reloj ya est\u00e1 en marcha.'),
+t('The clock has run out. Reset or set it first.','El reloj termin\u00f3. Rein\u00edcialo o aj\u00fastalo antes.'),
+t('The clock is not running.','El reloj no est\u00e1 en marcha.'),
+t('The clock is at its start already.','El reloj ya est\u00e1 al inicio.'),
+t('That is past the end of this clock.','Eso supera el final de este reloj.'),
+t('A clock holds at most 100 hours.','Un reloj admite 100 horas como m\u00e1ximo.'),
+t('This title is gone or its template is not loaded.','Este t\u00edtulo ya no est\u00e1 o su plantilla no est\u00e1 cargada.'),
+t('Somebody changed this number meanwhile. Look, then press again.','Alguien cambi\u00f3 este n\u00famero mientras tanto. Mira y pulsa de nuevo.'),
+t('Enter a whole number.','Escribe un n\u00famero entero.'),
+t('This is the limit for the chosen sport.','Es el l\u00edmite del deporte elegido.'),
+t('The title shows this already.','El t\u00edtulo ya muestra esto.'),
+t('The title is on the Program bus. Show it on an overlay instead.','El t\u00edtulo est\u00e1 en Programa. Mu\u00e9stralo en un canal superpuesto.'),
+t('The title is on several overlays. Turn the extra ones off.','El t\u00edtulo est\u00e1 en varios canales. Apaga los que sobran.')];
 const root=$('desk'),wait=ms=>new Promise(r=>setTimeout(r,ms)),text=(n,s)=>{if(n.textContent!==s)n.textContent=s;},touched=new Set();
 let heard=Date.now(),gone=false,busy=false,round=0,wake=()=>{};
 const say=s=>text($('say'),s),key=n=>n.nodeType===1?n.dataset.row||'':'';
@@ -111,7 +131,7 @@ async function follow(){
       try{await look();}catch(e){}
       if(Date.now()-heard>SILENCE)live(false);
     }
-    await Promise.race([wait(EVERY),new Promise(r=>{wake=r;})]);
+    await Promise.race([wait(+root.dataset.every||1000),new Promise(r=>{wake=r;})]);
   }
 }
 // Only a message is sent once more without an answer: its key lets it out once.
@@ -122,7 +142,7 @@ async function press(b){
   if(busy)return;
   busy=true;say('');
   const row=b.closest('[data-row]')||root,form={page:root.dataset.page,csrf:root.dataset.key,op:b.dataset.op,on:b.dataset.on||''};
-  for(let n=b;n&&n!==root.parentNode;n=n.parentNode)for(const k of ['lobby','guest'])if(n.dataset[k])form[k]=n.dataset[k];
+  for(let n=b;n&&n!==root.parentNode;n=n.parentNode)for(const k of ['lobby','guest','clock','print','title','seen'])if(n.dataset[k])form[k]=n.dataset[k];
   const fields=[...row.querySelectorAll('input[name],select[name]')];
   for(const f of fields)form[f.name]=f.value;
   form.once=[...crypto.getRandomValues(new Uint8Array(16))].map(x=>x.toString(16).padStart(2,'0')).join('');
@@ -158,4 +178,5 @@ follow();
 
 priv fn guide_desk_texts(mut o: Vec<freemix.catalog.PageGuide>) {
     guide_guest_texts(mut o)
+    guide_clock_texts(mut o)
 }

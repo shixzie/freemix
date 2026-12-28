@@ -87,6 +87,7 @@ priv fn title(path: str, es: bool) -> str {
         "/listen" => tr(es, "Intercom", "Intercomunicador"),
         "/presenter" => tr(es, "Presenter", "Presentador"),
         "/guests" => tr(es, "Guests", "Invitados"),
+        "/clocks" => tr(es, "Clocks and scores", "Relojes y marcador"),
         "/mixer" | "/mixer/buses" => mixer_title(path, es),
         _ => tr(es, "Operator", "Operador"),
     }
@@ -161,7 +162,7 @@ priv fn shell(ctx: Context, content: str, status: u16 = 200) -> http.Response {
     let es = ctx.es
     let heading = title(ctx.path, es)
     let out = "<a class='skip' data-guide='link.skip' href='#main'>${tr(es, "Skip to controls", "Ir a los controles")}</a><header><strong>FreeMix</strong><nav>"
-    for path in ["/room", "/operator", "/replay", "/titles", SLIDES, GUESTS, "/mixer", "/inputs", "/tally", "/listen", "/status", "/whoami"] {
+    for path in ["/room", "/operator", "/replay", "/titles", CLOCKS, SLIDES, GUESTS, "/mixer", "/inputs", "/tally", "/listen", "/status", "/whoami"] {
         if (path == "/replay" || path == "/titles" || path == "/mixer" || path == ROOM || path == SLIDES || path == LISTEN || desk_page(path)) && !ctx.deck { continue }
         // The page of buses is part of the mixer, not the linked page itself.
         let active = if path == ctx.path { "aria-current='page'" } else if path == "/mixer" && mixer_path(ctx.path) { "aria-current='true'" } else { "" }

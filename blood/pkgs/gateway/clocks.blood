@@ -1,0 +1,400 @@
+namespace freemix.gateway
+
+// Clocks and one scoreboard for a tablet at the side of the pitch (RC-007).
+// The rules are Studio's own: `freemix.ui` makes every command, so a press that
+// Studio would refuse is refused here in the same words. Whoever may switch runs
+// the clocks; whoever may edit titles changes scores and periods, as in Studio.
+
+priv const CLOCKS: str = "/clocks"
+priv const CLOCKS_REQUEST: str = "web-clocks"
+/// Pages of 64 titles that the list of titles reads.
+priv const BOARD_TITLE_PAGES: u64 = 8
+
+/// What a button sends, what that means and what stands on it. Nothing else is taken.
+priv const CLOCK_STEPS: [(str, i64, str); 4] = [("-60000", -60_000, "−1 min"), ("-1000", -1_000, "−1 s"), ("1000", 1_000, "+1 s"), ("60000", 60_000, "+1 min")]
+priv const SCORE_STEPS: [(str, i64, str); 4] = [("-1", -1, "−1"), ("1", 1, "+1"), ("2", 2, "+2"), ("3", 3, "+3")]
+
+priv fn clocks_step(steps: [(str, i64, str)], sent: str) -> Option<i64> {
+    for step in steps { if step.0 == sent { return .Some(step.1) } }
+    .None
+}
+
+// ---------------------------------- clocks ----------------------------------
+
+/// Every clock of the show, as of one revision.
+priv fn clock_rows(caller: freemix.ingress.CallerContext, now_ms: u64) -> Option<Vec<freemix.protocol.ClockDeskRow>>
+    needs { freemix.ingress.Editors } {
+    // An edit between two pages starts the read over.
+    for _ in 0..3 {
+        let out: Vec<freemix.protocol.ClockDeskRow> = []
+        let offset: u64 = 0
+        let revision: u64 = 0
+        let whole = false
+        while !whole {
+            let request = freemix.protocol.ClockDeskRequest { protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: CLOCKS_REQUEST.clone(), offset }
+            let .Page(.ClockDesk(page)) = freemix.ingress.Editors.web_desk(caller, .ClockDeskRequest(request), now_ms) else { return .None }
+            if (try page.validate()).is_err() || page.offset != offset { return .None }
+            if offset == 0 { revision = page.current_revision }
+            if page.current_revision != revision { break }
+            for row in page.clocks { out.push(row.clone()) }
+            if page.next_offset() is .Some(next) { offset = next } else { whole = true }
+        }
+        if whole { return .Some(out) }
+    }
+    .None
+}
+
+/// Why this press does nothing now, as the end of a `why.` key, or "".
+priv fn clock_off(caller: freemix.ingress.CallerContext, row: freemix.protocol.ClockDeskRow, operation: freemix.protocol.ClockDeskOperation) -> str {
+    if !caller.role.allows_transition() { return "clock-role" }
+    if freemix.ui.scoreboard_clock_command(row, operation).is_ok() { return "" }
+    match operation {
+        .Start => if row.state is .Running { "clock-runs" } else { "clock-over" },
+        .Pause => "clock-still",
+        .Reset => "clock-begins",
+        _ => "",
+    }
+}
+
+priv fn clock_state_words(es: bool, row: freemix.protocol.ClockDeskRow) -> str {
+    if row.state is .Unavailable { return tr(es, "Not available", "No disponible") }
+    if !freemix.ui.scoreboard_clock_fits(row) { return tr(es, "Only shows a time", "Solo muestra una hora") }
+    if row.expired && row.state is .Running { return tr(es, "Running past its end", "En marcha tras su final") }
+    match row.state {
+        .Idle => tr(es, "At its start", "Al inicio"),
+        .Running => tr(es, "Running", "En marcha"),
+        .Expired => tr(es, "Has run out", "Terminado"),
+        _ => tr(es, "Paused", "En pausa"),
+    }
+}
+
+priv fn clock_card(es: bool, caller: freemix.ingress.CallerContext, row: freemix.protocol.ClockDeskRow) -> str {
+    let id = "clock-${row.definition.clock}"
+    let out = "<section data-row='${id}' data-clock='${row.definition.clock}' data-print='${row.fingerprint}' role='group' aria-labelledby='${id}'><h2 id='${id}' dir='auto'>${esc(row.definition.name)}</h2>"
+    out.push("<p><b class='big' role='timer' dir='ltr'>${esc(row.text)}</b> <span class='state'>${clock_state_words(es, row)}</span></p>")
+    if freemix.ui.scoreboard_clock_fits(row) {
+        out.push("<div class='row'>${desk_button("clock-start", tr(es, "Start", "Iniciar"), "class='main'", clock_off(caller, row, .Start))}")
+        out.push(desk_button("clock-pause", tr(es, "Pause", "Pausar"), "", clock_off(caller, row, .Pause)))
+        out.push("${desk_button("clock-reset", tr(es, "Reset", "Reiniciar"), "", clock_off(caller, row, .Reset))}</div><div class='row'>")
+        for step in CLOCK_STEPS { out.push(desk_button("clock-adjust", step.2, "data-on='${step.0}'", clock_off(caller, row, .Adjust { delta_ms: step.1 }))) }
+        out.push("</div>")
+        if caller.role.allows_transition() {
+            out.push("<details><summary data-guide='desk.clock-times'>${tr(es, "Set the time", "Poner una hora")}</summary><label>${tr(es, "Time", "Tiempo")} ")
+            out.push("<input name='time' data-guide='desk.clock-time' maxlength='16' dir='ltr' autocomplete='off' spellcheck='false' placeholder='12:30'></label>${desk_button("clock-set", tr(es, "Set", "Fijar"))}</details>")
+        }
+    }
+    out.push("</section>")
+    out
+}
+
+priv fn clocks_part(es: bool, caller: freemix.ingress.CallerContext) -> str needs { freemix.ingress.Editors, std.sys.Clock } {
+    let .Some(rows) = clock_rows(caller, std.sys.Clock.now() / 1_000_000) else {
+        return "<p class='note'>${tr(es, "The clocks cannot be read now.", "No se pueden leer los relojes ahora.")}</p>"
+    }
+    if rows.is_empty() { return "<p class='note'>${tr(es, "This show has no clocks. They are made in Studio, on the Clocks page.", "Esta producción no tiene relojes. Se crean en Studio, en la página Relojes.")}</p>" }
+    let out = if caller.role.allows_transition() { "" } else { off_note("clock-role") }
+    out.push("<div class='grid'>")
+    for row in rows { out.push(clock_card(es, caller, row)) }
+    out.push("</div>")
+    out
+}
+
+// -------------------------------- scoreboard --------------------------------
+
+priv fn board_link(es: bool, input: u64) -> str { "${url(CLOCKS, es, false)}&input=${input}" }
+
+priv fn board_air(state: freemix.api.ApiStatusView, input: u64) -> freemix.ui.ScoreboardAir {
+    freemix.ui.ScoreboardAir { program: title_on_program(state, input), channels: title_channels(state, input).len() }
+}
+
+/// Why the scores cannot be changed now, as the end of a `why.` key, or "".
+priv fn board_off(caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView, input: u64) -> str {
+    if !caller.role.allows_edit() { return "score-role" }
+    if state.edit_locks.project { return "project" }
+    let air = board_air(state, input)
+    if freemix.ui.scoreboard_air_refusal(air) is .None { return "" }
+    if air.program { "program" } else { "score-channels" }
+}
+
+/// What a press of `op` counts from, of this title in this project. A page
+/// whose number is old would count a goal twice.
+priv fn board_seen(desk: TitleDesk, fields: freemix.titles.TitleFieldSet, op: str) -> str {
+    let home = freemix.titles.scoreboard_desk_text(fields, .HomeScore) ?? ""
+    let away = freemix.titles.scoreboard_desk_text(fields, .AwayScore) ?? ""
+    let text = match op {
+        "score-home" | "score-home-set" => home,
+        "score-away" | "score-away-set" => away,
+        "period-step" | "period-set" => freemix.titles.scoreboard_desk_text(fields, .Period) ?? "",
+        _ => "${home}|${away}",
+    }
+    title_seal("s", "${desk.server}\n${desk.state.input.value}\n${text}")
+}
+
+priv fn board_sport_word(preset: freemix.titles.ScoreboardPreset) -> str {
+    match preset { .Basketball => "basketball", .AmericanFootball => "football", .IceHockey => "hockey", .Soccer => "soccer" }
+}
+
+priv fn board_sport(word: str) -> Option<freemix.titles.ScoreboardPreset> {
+    for preset in freemix.titles.SCOREBOARD_PRESETS { if board_sport_word(preset) == word { return .Some(preset) } }
+    .None
+}
+
+priv fn board_sport_name(es: bool, preset: freemix.titles.ScoreboardPreset) -> str {
+    match preset {
+        .Basketball => tr(es, "Basketball", "Baloncesto"),
+        .AmericanFootball => tr(es, "American football", "Fútbol americano"),
+        .IceHockey => tr(es, "Ice hockey", "Hockey sobre hielo"),
+        .Soccer => tr(es, "Soccer", "Fútbol"),
+    }
+}
+
+/// One number of the board with its buttons. `which` also names the typed value.
+priv fn board_count(es: bool, desk: TitleDesk, fields: freemix.titles.TitleFieldSet, which: str, name: str, value: str, off: str) -> str {
+    let period = which == "period"
+    let op = if period { "period-step" } else { "score-${which}" }
+    let set = if period { "period-set" } else { "score-${which}-set" }
+    let seen = "data-seen='${board_seen(desk, fields, op)}'"
+    let out = "<div class='count' role='group' aria-labelledby='board-${which}'><h3 id='board-${which}' dir='auto'>${name}</h3><p><b class='big' id='now-${which}' dir='auto'>${esc(value)}</b></p><div class='row'>"
+    if period {
+        out.push(desk_button(op, tr(es, "Previous", "Anterior"), "data-on='-1' ${seen}", off))
+        out.push(desk_button(op, tr(es, "Next", "Siguiente"), "data-on='1' ${seen}", off))
+    } else {
+        for step in SCORE_STEPS { out.push(desk_button(op, step.2, "data-on='${step.0}' ${seen}", off)) }
+    }
+    out.push("</div>")
+    if off.is_empty() {
+        out.push("<details><summary data-guide='desk.score-types'>${tr(es, "Type a number", "Escribir un número")}</summary><label>${tr(es, "Number", "Número")} ")
+        out.push("<input name='${which}' data-guide='desk.score-number' inputmode='numeric' maxlength='4' autocomplete='off'></label>${desk_button(set, tr(es, "Set", "Fijar"), seen)}</details>")
+    }
+    out.push("</div>")
+    out
+}
+
+priv fn board_card(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView, desk: TitleDesk) -> str {
+    let es = ctx.es
+    let input = desk.state.input.value
+    let out = "<section data-row='board' data-title='${input}' role='group' aria-labelledby='board-head'><h2 id='board-head'>${tr(es, "Scoreboard", "Marcador")}: ${named(desk.state.name)}</h2><p>${title_badges(es, state, input)}</p>"
+    let board = freemix.ui.scoreboard_desk_fields(desk.state) ?? freemix.titles.TitleFieldSet { definitions: [], values: [], field_revisions: [], revision: 0 }
+    if !freemix.titles.is_scoreboard_title(board) {
+        out.push("<p class='note'>${tr(es, "This title is not a scoreboard. Its template needs one field \"Home score\" and one \"Away score\", and browsers must be allowed to see both.",
+            "Este título no es un marcador. Su plantilla necesita un campo \"Puntos local\" y uno \"Puntos visitante\", y el navegador debe poder ver ambos.")}</p></section>")
+        return out
+    }
+    let off = board_off(caller, state, input)
+    if !off.is_empty() { out.push(off_note(off)) }
+    let home = freemix.titles.scoreboard_desk_text(board, .HomeName) ?? ""
+    let away = freemix.titles.scoreboard_desk_text(board, .AwayName) ?? ""
+    out.push("<div class='counts'>")
+    out.push(board_count(es, desk, board, "home", if home.is_empty() { tr(es, "Home", "Local") } else { esc(home) }, freemix.titles.scoreboard_desk_text(board, .HomeScore) ?? "", off))
+    out.push(board_count(es, desk, board, "away", if away.is_empty() { tr(es, "Away", "Visitante") } else { esc(away) }, freemix.titles.scoreboard_desk_text(board, .AwayScore) ?? "", off))
+    if freemix.titles.scoreboard_desk_text(board, .Period) is .Some(period) { out.push(board_count(es, desk, board, "period", tr(es, "Period", "Periodo"), period, off)) }
+    out.push("</div>")
+    if off.is_empty() {
+        let sport = freemix.titles.scoreboard_desk_preset(board)
+        out.push("<label>${tr(es, "Sport", "Deporte")} <select name='sport' data-guide='desk.score-sport'>")
+        for preset in freemix.titles.SCOREBOARD_PRESETS {
+            out.push("<option value='${board_sport_word(preset)}'${if preset == sport { " selected" } else { "" }}>${board_sport_name(es, preset)}</option>")
+        }
+        out.push("</select></label><details><summary data-guide='desk.score-new'>${tr(es, "New game", "Partido nuevo")}</summary>")
+        out.push("${desk_button("score-zero", tr(es, "Set both scores to 0", "Poner ambos marcadores a 0"), "data-seen='${board_seen(desk, board, "score-zero")}'")}</details>")
+    }
+    out.push("<p><a data-guide='title.open' href='${esc(title_link(es, input))}'>${tr(es, "Names and other fields", "Nombres y otros campos")}</a></p></section>")
+    out
+}
+
+/// The titles of the show, up to `BOARD_TITLE_PAGES` pages of them.
+priv fn board_titles(caller: freemix.ingress.CallerContext) -> Option<Vec<freemix.protocol.TitleSummary>> needs { freemix.ingress.Editors } {
+    let out: Vec<freemix.protocol.TitleSummary> = []
+    for _ in 0..BOARD_TITLE_PAGES {
+        let .Some(message) = title_ask(caller, .Index { offset: out.len().to_u32() }) else { return .None }
+        let .Index { total, titles, .. } = message.reply else { return .None }
+        for row in titles { out.push(row.clone()) }
+        if titles.is_empty() || out.len() >= total.to_u64() { break }
+    }
+    .Some(out)
+}
+
+priv fn board_part(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView) -> str needs { freemix.ingress.Editors } {
+    let es = ctx.es
+    if !caller.role.allows_edit() && !caller.role.allows_transition() {
+        return "<p class='note'>${tr(es, "Your role cannot see scoreboards here.", "Tu rol no puede ver aquí los marcadores.")}</p>"
+    }
+    let input = ctx.focus
+    if input == 0 {
+        let .Some(titles) = board_titles(caller) else { return "<p class='note'>${tr(es, "The titles cannot be read now.", "No se pueden leer los títulos ahora.")}</p>" }
+        // The only title needs no choice.
+        if titles.len() != 1 {
+            let out = "<section data-row='boards'><h2>${tr(es, "Scoreboard", "Marcador")}</h2>"
+            if titles.is_empty() { out.push("<p>${tr(es, "This show has no titles.", "Esta producción no tiene títulos.")}</p>") } else {
+                out.push("<p>${tr(es, "Choose the title that shows the score.", "Elige el título que muestra el marcador.")}</p><div class='row'>")
+                for row in titles { out.push("<a data-guide='desk.score-title' href='${esc(board_link(es, row.input.value))}'>#${row.input.value} · ${named(row.name)}</a>") }
+                out.push("</div>")
+            }
+            out.push("</section>")
+            return out
+        }
+        input = titles[0].input.value
+    }
+    let out = match title_load(caller, input) {
+        .Ready(desk) => board_card(ctx, caller, state, desk),
+        .Missing => "<p class='note'>${tr(es, "This input is no longer a title.", "Esta entrada ya no es un título.")}</p>",
+        .NotReady => "<p class='note'>${tr(es, "This title’s template is not loaded.", "La plantilla de este título no está cargada.")}</p>",
+        .Down => "<p class='note'>${tr(es, "The titles cannot be read now.", "No se pueden leer los títulos ahora.")}</p>",
+    }
+    if ctx.focus != 0 { out.push("<p><a data-guide='desk.score-titles' href='${esc(url(CLOCKS, es, false))}'>${tr(es, "Choose another title", "Elegir otro título")}</a></p>") }
+    out
+}
+
+priv fn clocks_page(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView) -> http.Response
+    needs { freemix.ingress.Editors, std.sys.Clock } {
+    desk_shell(ctx, "<div data-row='score'>${board_part(ctx, caller, state)}</div><div data-row='clocks'>${clocks_part(ctx.es, caller)}</div>")
+}
+
+// ---------------------------------- presses ----------------------------------
+
+priv fn clocks_stale() -> RoomReply { room_no("Reload this page.", "Vuelve a cargar esta página.") }
+
+priv fn clocks_denied() -> RoomReply { room_no("Your role may not do this.", "Tu rol no puede hacer esto.") }
+
+priv fn clocks_unread() -> RoomReply { room_no("The show did not answer. Nothing was sent.", "La producción no respondió. No se envió nada.") }
+
+/// The one command of a press on a clock.
+priv fn clock_press(caller: freemix.ingress.CallerContext, form: str, now_ms: u64) -> Result<freemix.protocol.CommandPayload, RoomReply>
+    needs { freemix.ingress.Editors } {
+    if !caller.role.allows_transition() { return .Err(clocks_denied()) }
+    let clock = std.num.parse_u64(field(form, "clock")) ?? 0
+    let operation: freemix.protocol.ClockDeskOperation = match field(form, "op") {
+        "clock-start" => .Start,
+        "clock-pause" => .Pause,
+        "clock-reset" => .Reset,
+        "clock-adjust" => {
+            let .Some(delta_ms) = clocks_step(CLOCK_STEPS, field(form, "on")) else { return .Err(clocks_stale()) }
+            .Adjust { delta_ms }
+        }
+        "clock-set" => {
+            let .Some(value_ms) = freemix.ui.scoreboard_time(field(form, "time")) else {
+                return .Err(room_no("Enter a time such as 90, 12:30 or 0:09.5.", "Escribe un tiempo como 90, 12:30 o 0:09,5."))
+            }
+            .Set { value_ms }
+        }
+        _ => return .Err(clocks_stale()),
+    }
+    let .Some(rows) = clock_rows(caller, now_ms) else { return .Err(clocks_unread()) }
+    for row in rows {
+        if row.definition.clock != clock { continue }
+        if "${row.fingerprint}" != field(form, "print") {
+            return .Err(room_no("This clock was changed. Look, then press again.", "Este reloj cambió. Mira y pulsa de nuevo."))
+        }
+        return match freemix.ui.scoreboard_clock_command(row, operation) {
+            .Ok(command) => .Ok(.ProductionClock { operation: command.clone() }),
+            .Err(why) => .Err(room_no(why.en, why.es)),
+        }
+    }
+    .Err(room_no("This clock is gone.", "Este reloj ya no está."))
+}
+
+/// What a press on the board means to the title engine.
+priv fn board_action(op: str, form: str) -> Result<freemix.titles.ScoreboardAction, RoomReply> {
+    let side: freemix.titles.TeamSide = if op.starts_with("score-home") { .Home } else { .Away }
+    match op {
+        "score-zero" => .Ok(.ResetScores),
+        "score-home" | "score-away" => {
+            let .Some(delta) = clocks_step(SCORE_STEPS, field(form, "on")) else { return .Err(clocks_stale()) }
+            .Ok(.AdjustScore { side, delta })
+        }
+        "period-step" => match field(form, "on") {
+            "1" => .Ok(.AdjustPeriod { delta: 1 }),
+            "-1" => .Ok(.AdjustPeriod { delta: -1 }),
+            _ => .Err(clocks_stale()),
+        },
+        "score-home-set" | "score-away-set" | "period-set" => {
+            let name = if op == "period-set" { "period" } else if op == "score-home-set" { "home" } else { "away" }
+            let typed = std.text.trim(field(form, name)).clone()
+            let .Some(number) = freemix.ui.scoreboard_digits(typed, 4) else { return .Err(room_no("Enter a whole number.", "Escribe un número entero.")) }
+            if op == "period-set" { .Ok(.SetPeriod { period: number.to_u16() }) } else { .Ok(.SetScore { side, score: number.to_u32() }) }
+        }
+        _ => .Err(clocks_stale()),
+    }
+}
+
+/// The one command of a press on the scoreboard.
+priv fn board_press(token: str, caller: freemix.ingress.CallerContext, form: str) -> Result<freemix.protocol.CommandPayload, RoomReply>
+    needs { freemix.api.ControlApi, freemix.ingress.Editors } {
+    if !caller.role.allows_edit() { return .Err(clocks_denied()) }
+    let op = field(form, "op")
+    let action = match board_action(op, form) {
+        .Ok(found) => found,
+        .Err(reply) => return .Err(reply.clone()),
+    }
+    // Where the title is shown, first: the command names it, and the show
+    // refuses the command if that has changed since.
+    let state = match (try freemix.api.ControlApi.status(.Some("Bearer ${token}"))) {
+        .Ok(found) => found,
+        .Err(error) => return .Err(room_refused(error)),
+    }
+    let desk = match title_load(caller, std.num.parse_u64(field(form, "title")) ?? 0) {
+        .Ready(found) => found,
+        .Down => return .Err(clocks_unread()),
+        _ => return .Err(room_no("This title is gone or its template is not loaded.", "Este título ya no está o su plantilla no está cargada.")),
+    }
+    let .Some(fields) = freemix.ui.scoreboard_desk_fields(desk.state) else { return .Err(clocks_unread()) }
+    if field(form, "seen") != board_seen(desk, fields, op) {
+        return .Err(room_no("Somebody changed this number meanwhile. Look, then press again.", "Alguien cambió este número mientras tanto. Mira y pulsa de nuevo."))
+    }
+    let sport = board_sport(field(form, "sport")) ?? freemix.titles.scoreboard_desk_preset(fields)
+    match freemix.ui.scoreboard_desk_command(desk.state, board_air(state, desk.state.input.value), sport, [action]) {
+        .Ok(operation) => .Ok(.Title { operation: operation.clone() }),
+        .Err(why) => .Err(room_no(why.en, why.es)),
+    }
+}
+
+priv fn clocks_do(token: str, caller: freemix.ingress.CallerContext, form: str, now_ms: u64) -> RoomReply
+    needs { freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors } {
+    let once = field(form, "once")
+    if once.len() != 32 || !std.enc.is_lower_hex(once) { return clocks_stale() }
+    let made = if field(form, "op").starts_with("clock-") { clock_press(caller, form, now_ms) } else { board_press(token, caller, form) }
+    match made {
+        .Err(reply) => reply.clone(),
+        .Ok(payload) => {
+            // A browser may send a request twice by itself. It acts once.
+            let id = "web-${std.enc.hex_32(std.crypto.sha256("${caller.principal_id}\n${once}"))}"
+            match (try freemix.api.submit_api_command(caller, payload, id, .None)) {
+                .Ok(ack) => RoomReply { ok: true, frame: ack.scheduled_frame, revision: ack.revision },
+                .Err(error) => room_refused(error),
+            }
+        }
+    }
+}
+
+// ------------------------------- explanations -------------------------------
+
+priv fn guide_clock_texts(mut o: Vec<freemix.catalog.PageGuide>) {
+    web_guide(mut o, "page./clocks", "Opens the clocks of the show and the scoreboard of a title.", "Abre los relojes de la producción y el marcador de un título.")
+    web_guide(mut o, "desk.clock-start", "Starts this clock, or lets it go on after a pause.", "Inicia este reloj o lo continúa tras una pausa.")
+    web_guide(mut o, "desk.clock-pause", "Holds this clock where it is.", "Detiene este reloj donde está.")
+    web_guide(mut o, "desk.clock-reset", "Puts this clock back to its start.", "Devuelve este reloj a su inicio.")
+    web_guide(mut o, "desk.clock-adjust", "Moves this clock by the time on the button, also while it runs.", "Mueve este reloj el tiempo que indica el botón, también en marcha.")
+    web_guide(mut o, "desk.clock-times", "Shows or hides the field for another time.", "Muestra u oculta el campo para otro tiempo.")
+    web_guide(mut o, "desk.clock-time", "A time such as 90, 12:30 or 0:09.5.", "Un tiempo como 90, 12:30 o 0:09,5.")
+    web_guide(mut o, "desk.clock-set", "Puts this clock to the typed time. Enter does the same.", "Pone este reloj en el tiempo escrito. Intro hace lo mismo.")
+    web_guide(mut o, "desk.score-home", "Changes the home score by the number on the button.", "Cambia los puntos del local en el número que indica el botón.")
+    web_guide(mut o, "desk.score-away", "Changes the away score by the number on the button.", "Cambia los puntos del visitante en el número que indica el botón.")
+    web_guide(mut o, "desk.score-home-set", "Sets the home score to the typed number.", "Pone los puntos del local en el número escrito.")
+    web_guide(mut o, "desk.score-away-set", "Sets the away score to the typed number.", "Pone los puntos del visitante en el número escrito.")
+    web_guide(mut o, "desk.score-types", "Shows or hides the field for a typed number.", "Muestra u oculta el campo para escribir un número.")
+    web_guide(mut o, "desk.score-number", "A whole number. The chosen sport sets the highest one.", "Un número entero. El deporte elegido fija el máximo.")
+    web_guide(mut o, "desk.period-step", "Goes one period back or on.", "Retrocede o avanza un periodo.")
+    web_guide(mut o, "desk.period-set", "Sets the period to the typed number.", "Pone el periodo en el número escrito.")
+    web_guide(mut o, "desk.score-sport", "The sport whose highest score and last period apply on this page.", "El deporte cuyo máximo de puntos y último periodo se aplican en esta página.")
+    web_guide(mut o, "desk.score-new", "Shows or hides the button for a new game.", "Muestra u oculta el botón para un partido nuevo.")
+    web_guide(mut o, "desk.score-zero", "Sets both scores to 0 at once. Period and clock stay.", "Pone ambos marcadores a 0 a la vez. El periodo y el reloj no cambian.")
+    web_guide(mut o, "desk.score-title", "Shows the scores of this title here.", "Muestra aquí el marcador de este título.")
+    web_guide(mut o, "desk.score-titles", "Goes back to the list of titles.", "Vuelve a la lista de títulos.")
+    web_guide(mut o, "why.clock-role", "only an operator or an administrator runs the clocks", "solo un operador o un administrador maneja los relojes")
+    web_guide(mut o, "why.clock-runs", "this clock is running already", "este reloj ya está en marcha")
+    web_guide(mut o, "why.clock-over", "this clock has run out; reset or set it first", "este reloj terminó; reinícialo o ponlo en hora antes")
+    web_guide(mut o, "why.clock-still", "this clock is not running", "este reloj no está en marcha")
+    web_guide(mut o, "why.clock-begins", "this clock is at its start already", "este reloj ya está al inicio")
+    web_guide(mut o, "why.score-role", "only graphics or an administrator changes the score", "solo gráficos o un administrador cambia el marcador")
+    web_guide(mut o, "why.score-channels", "this title is on several overlays; turn the extra ones off", "este título está en varios canales; apaga los que sobran")
+}
