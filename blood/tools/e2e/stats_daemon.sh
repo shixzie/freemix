@@ -1,6 +1,9 @@
 #!/bin/sh
 # Statistics, alert rules, the signed webhook and the support bundle of the real daemon on this machine's kernel.
 . tools/e2e/lib.sh
+# The most that the cheapest of five samples may cost, in microseconds: ten times what the optimised daemon needs. Not
+# measured yet. While it is empty the script judges all the rest and then ends with NO VERDICT and exit 75, not a pass.
+STATS_COST_LIMIT_US="${STATS_COST_LIMIT_US:-}"
 need curl python3 openssl unshare
 need_binary freemixd
 need_binary freemix-cli
@@ -62,6 +65,22 @@ python3 -c 'import json,sys
 d=json.load(open(sys.argv[1])); print("one sample costs", d["cost_us"], "us; one more encode:", d["extra"]["answer"], d["extra"]["reason"])
 for x in d["rows"]: print("  ", x["metric"], x.get("subject",""), x.get("value"), x["unit"], x.get("missing") or "")' "$OUT"
 
+# A busy machine makes some of the samples slow, seldom all five, so the cheapest one is judged.
+: >"$FM_WORK/costs"
+tries=0
+while [ "$(sort -u "$FM_WORK/costs" | wc -l)" -lt 5 ]; do
+    tries=$((tries + 1)); [ "$tries" -le 150 ] || fail "five different samples within 150 reads: $(sort -u "$FM_WORK/costs" | tr '\n' ';')"
+    cli stats
+    python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["at_ms"], d["cost_us"])' "$OUT" >>"$FM_WORK/costs"
+    sleep 0.4
+done
+COST=$(sort -u "$FM_WORK/costs" | awk '{ print $2 }' | sort -n | head -n 1)
+echo "five samples cost $(sort -u "$FM_WORK/costs" | awk '{ printf "%s ", $2 }')us, the cheapest $COST us"
+if [ -n "$STATS_COST_LIMIT_US" ]; then
+    [ "$COST" -le "$STATS_COST_LIMIT_US" ] || fail "a sample costs at least $COST us, over $STATS_COST_LIMIT_US"
+    pass "a sample costs no more than $STATS_COST_LIMIT_US us"
+fi
+
 cli alerts test
 heard 'len(rows) >= 2 and rows[0]["status"] == 503 and rows[1]["status"] == 204 and rows[0]["id"] == rows[1]["id"]' || fail "the refused test message is tried again under its own number"
 pass "a refused message is tried again under the same number"
@@ -111,3 +130,7 @@ cli alerts
 check "undelivered messages wait and say why" "$OUT" 'd["webhook"]["queued"] >= 1 and d["webhook"]["last_error"] == "unreachable"'
 echo "resident before the bundle ${before} KiB, now $(ps -o rss= -p "$DAEMON") KiB (another run)"
 end_daemon
+if [ -z "$STATS_COST_LIMIT_US" ]; then
+    echo "NO VERDICT: STATS_COST_LIMIT_US is not set, so nobody judged the $COST us that a sample costs; all else passed"
+    exit 75
+fi
