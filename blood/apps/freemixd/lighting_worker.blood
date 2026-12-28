@@ -2,46 +2,43 @@ namespace freemixd_main
 
 // Maximum sACN length plus one, so a truncated datagram can never be
 // mistaken for a complete frame. Never use a sender address as a reply.
+// What comes in is read by lighting_intake.blood.
 priv const LIGHTING_BUFFER: u64 = 639
 priv const LIGHTING_CONTROL_MS: u64 = 50
 
+priv fn lighting_shut(mut socket: Option<i32>) needs { std.sys.Net } {
+    if socket.take() is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+}
+
 priv fn lighting_close(mut ports: Vec<LightingPort>) needs { std.sys.Net } {
     for port in mut ports {
-        if port.socket.take() is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+        for desk in mut port.desks { lighting_shut(mut desk.group_socket) }
+        lighting_shut(mut port.poll_socket)
+        lighting_shut(mut port.socket)
     }
 }
 
-priv fn lighting_open(mut ports: Vec<LightingPort>) -> bool needs { std.sys.Net, std.os.Libc } {
+/// What could not be opened, or none when everything is open.
+priv fn lighting_open(mut ports: Vec<LightingPort>) -> Option<str> needs { std.sys.Net, std.os.Libc } {
     for port in mut ports {
-        port.socket = (try surface_socket(port.bind, false)).ok()
-        if port.socket.is_none() { return false }
+        let home = port.bind
+        port.socket = (try surface_socket(home, false)).ok()
+        let .Some(own) = port.socket else { return .Some("bind ${home.text()}") }
+        if !port.desks.is_empty() { lighting_room(own) }
+        for desk in mut port.desks {
+            let .Some(group) = desk.group else { continue }
+            desk.group_socket = lighting_join(group, home)
+            let .Some(joined) = desk.group_socket else {
+                return .Some("group ${group.text()} of universe ${desk.receiver.universe} on ${home.text()}")
+            }
+            lighting_room(joined)
+        }
+        if port.polls is .Some(at) {
+            port.poll_socket = (try surface_socket(at, false)).ok()
+            if port.poll_socket.is_none() { return .Some("polls ${at.text()} of ${home.text()}") }
+        }
     }
-    true
-}
-
-priv fn lighting_datagram(mut port: LightingPort, from: std.sys.SocketAddr, bytes: [u8], now_ms: u64) -> bool {
-    if from != port.peer || bytes.len >= LIGHTING_BUFFER { return false }
-    let .Ok(packet) = try port.protocol.parse(bytes) else { return false }
-    if packet is .Sacn(p) {
-        if p.cid == port.cid || !p.cid.any({ b => b != 0 }) { return false }
-    }
-    for desk in mut port.desks {
-        if desk.receiver.universe == packet.universe() { return desk.receiver.offer(packet, now_ms) }
-    }
-    false
-}
-
-// Give every granted port a turn, even if one stays readable.
-priv fn lighting_read(mut port: LightingPort, now_ms: u64) needs { std.sys.Net } {
-    if port.desks.is_empty() { return }
-    let .Some(raw) = port.socket else { return }
-    let fd = std.os.from_raw(raw)
-    for _ in 0..4 {
-        let buffer = std.bytes.Bytes.with_capacity(LIGHTING_BUFFER)
-        let .Ok(from) = try std.sys.Net.recv_from(fd, mut buffer, LIGHTING_BUFFER) else { break }
-        let _ = lighting_datagram(mut port, from.addr, buffer.view_of(), now_ms)
-    }
-    let _ = std.os.into_raw(move fd)
+    .None
 }
 
 priv fn lighting_order(target: LightingTarget, device: u64, previous: u16, value: u16, top: u16)
@@ -63,6 +60,7 @@ priv fn lighting_controls(mut ports: Vec<LightingPort>, now_ms: u64) -> bool nee
     // Two ports may have universes of the same number.
     let place: u64 = 0
     for port in mut ports {
+        let peer = port.peer
         for desk in mut port.desks {
             let universe = desk.receiver.universe
             place += 1
@@ -77,12 +75,14 @@ priv fn lighting_controls(mut ports: Vec<LightingPort>, now_ms: u64) -> bool nee
                     },
                 }
             }
+            lighting_watch(mut desk, peer, now_ms)
             // Before a new source can set anything, so only what the old one left goes.
             if desk.receiver.source_left() { LightingQueue.withdraw(place) }
             for i in 0..desk.targets.len() {
                 if desk.targets[i] == .Blackout && !desk.receiver.released(i) { black = true }
             }
         }
+        lighting_tally(mut port, now_ms)
     }
     // Bounded even when a peer changes every control continuously.
     if !changes.is_empty() { LightingQueue.offer(move changes, now_ms) }
@@ -162,21 +162,31 @@ priv fn lighting_send(mut ports: Vec<LightingPort>, black: bool) -> bool needs {
 priv fn lighting_worker(grant: LightingLaunch) -> bool
     needs { LightingQueue, std.sys.Net, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
     let plan = grant.clone()
-    if !lighting_open(mut plan.ports) {
+    if lighting_open(mut plan.ports) is .Some(what) {
         lighting_close(mut plan.ports)
-        std.sys.Stdio.eprintln("freemixd: could not bind the lighting interfaces")
+        std.sys.Stdio.eprintln("freemixd: could not bind the lighting interfaces: ${what}")
         return false
     }
+    for port in mut plan.ports { port.seed = plan.run }
+    let intakes = lighting_intakes(plan.ports)
+    let turn: u64 = 0
     let next_input: u64 = 0
+    let next_report: u64 = 0
     let next_send: u64 = 0
     let valid_until: u64 = 0
     let black = true
     while !LightingQueue.closed() {
         let now = std.sys.Clock.now() / 1_000_000
-        for port in mut plan.ports { lighting_read(mut port, now) }
+        lighting_drain(mut plan.ports, intakes, turn, now)
+        turn += 1
+        for port in mut plan.ports { lighting_answer(mut port, now) }
         if now >= next_input {
             black = lighting_controls(mut plan.ports, now)
             next_input = now.saturating_add(LIGHTING_CONTROL_MS)
+        }
+        if now >= next_report {
+            LightingQueue.report(lighting_rows(plan.ports))
+            next_report = now.saturating_add(LIGHTING_SAY_MS)
         }
         if plan.route.is_some() && now >= next_send {
             if LightingQueue.take() is .Some(image) { valid_until = lighting_sample(mut plan, move image) }

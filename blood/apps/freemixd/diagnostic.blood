@@ -354,6 +354,7 @@ priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
     out.scenes = live.video.scene_reuse()
     out.texture = texture_rows(live.texture)
     out.visuals = visual_rows(live.visuals)
+    out.lighting = live.lighting.rows.clone()
     if live.motion.active() > 0 || !live.motion.signals().is_empty() || live.motion.failures() > 0 {
         out.motion = .Some(MotionFacts { routes: live.motion.active(), taps: live.motion.signals().len(),
             reads: live.motion.analyses(), nanos: live.motion.elapsed(), faults: live.motion.failures() })

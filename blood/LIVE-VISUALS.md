@@ -336,6 +336,70 @@ reach the daemon, not the order in which a slow disk lets them through.
 What still waits is dropped when its source is lost or another takes
 over, and when the show no longer has the strip.
 A shortcut press is dropped after 150 ms or after another edit.
+
+### Several desks
+
+A `receive` row without `peers` hears one desk only: the port's `peer`, and
+only from that address and that port. To hear up to four desks, whatever
+port they send from, name them in the row:
+
+```json
+{"version": 1, "ports": [
+  {"protocol": "Sacn", "bind": "192.0.2.5:5568", "receive": [
+    {"universe": 42, "peers": ["192.0.2.10", "192.0.2.11"], "multicast": true,
+     "controls": [{"channel": {"coarse": 1}, "target": "gain.master"}]}]},
+  {"protocol": "ArtNet", "bind": "192.0.2.5:6454", "polls": "192.0.2.255", "receive": [
+    {"universe": 20, "peers": ["192.0.2.10"],
+     "controls": [{"channel": {"coarse": 1}, "target": "mute.master"}]}]}]}
+```
+
+- **One desk is live, the others stand by.** Levels are never merged,
+  because the channels are positions of faders, mutes and buttons. The
+  highest sACN priority counts, and at the same priority the desk that is
+  named first. Art-Net has no priority, so the order of the names alone
+  decides. sACN priority for single channels (start code DD) is ignored,
+  and the daemon's standard error says so once. A channel that a desk marks
+  as not its own still counts with the level that the desk sends there.
+  For two desks that work at the same time, use two universes. FreeMix
+  handles four desks for each universe and two sources (sACN senders or
+  Art-Net physical ports) for each desk.
+- **A takeover moves no fader, mute or shortcut.** The next desk is live
+  when the first one is lost (sACN 2.5 s, Art-Net 10 s without a packet),
+  or at once when an sACN desk ends its stream. A control acts when it is
+  moved. The better desk is live again as soon as it sends.
+- An Art-Net desk that starts again is heard after at most 1 s, or with its
+  first packet if it was silent for longer. That packet moves no fader,
+  mute or shortcut, unless its number happens to follow the last one from
+  before: then nothing shows that the desk started again.
+- **The blackout channel is the exception.** It always follows the desk
+  that is live. If the first desk holds the blackout and fails, a backup
+  whose channel is low brings the picture back, and one whose channel is
+  high makes it dark. **Let the backup desk track the blackout of the
+  first one.**
+- **`multicast`** also joins the sACN group of the universe, on the
+  interface of `bind` only. **`polls`** is the broadcast address of the
+  lighting network. Art-Net desks named in the port's `peers` get an answer
+  when they ask who is there, with their own universes and nothing about
+  the show. Levels are not heard there: set an Art-Net desk to send them
+  to the address of `bind` (unicast). The daemon's standard error names a
+  desk that broadcasts them.
+- A synchronization address is ignored and the levels are used at once.
+  sACN preview data is refused.
+- `freemix-cli remote ... stats` shows for each universe which desk is live, by
+  its place in `peers` (`lighting.live_desk`, 0 for none), and how often
+  another one took over. For each port it counts the packets from senders
+  that no row names (`lighting.packets_refused`) and the turns in which more
+  came than could be read (`lighting.reads_cut`).
+- The daemon's standard error names the live desk, each takeover with its
+  reason, two desks at the same priority, and more than 1,000 packets
+  from other senders in ten seconds.
+
+**Keep the lighting network closed.** Art-Net and sACN have no passwords. A
+machine on that network that forges the address of a named desk can do
+what that desk may do. A flood of more packets than the daemon can read
+also costs packets of the desks, whoever sends it. Only the network can
+prevent both.
+
 Check shutdown on the receiver before connecting any physical rig.
 
 

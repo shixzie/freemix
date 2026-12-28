@@ -73,6 +73,8 @@ faults in FFmpeg, LibreOffice, Chromium, OpenSSL or the kernel.
 | Capture nodes (relay) | the network | pairing code, then a key per node | hold one of 40 silent connections for 1 s |
 | OSC, UDP | loopback | Operator token in each packet | nothing |
 | Data push `/v1/data`, Zoom hook | as the web door | a signature (HMAC-SHA-256) over time and body, with a secret per source; no replay | with made-up headers, have a body held and hashed on the web server's worker (3.3); the show sees only a push that fits its secret, or one that a browser sent, which is refused without a hash |
+| Lighting, `--lighting`, UDP | as configured, off without the file | **none, sACN and Art-Net have no sign-in**: only the source address, from the list of each universe | if it forges the address of a listed desk: do what that desk may do (its faders, mutes, shortcuts and blackout channel, no other universe), and shut the real desks out of that universe whatever its place in the list, for example with sACN priority 200, a forged end of stream or by filling the places of their sources. Anybody: cost packets of the desks by a flood |
+| Data push `/v1/data`, Zoom hook | as the web door | a signature (HMAC-SHA-256) over time and body, with a secret per source; no replay | nothing |
 | Web stream gate, TCP | loopback | password drawn at each start | get 407 |
 | mDNS | the local network | none | read the station's name and port |
 
@@ -99,6 +101,7 @@ webhooks (HTTPS only; private addresses only with `allow_private`), data feeds, 
 | Phones | per address 4 calls, 3 ringing, 10 invitations at once then one per 3 s; 30 for everybody, then one a second; 32 TCP connections; message 8,192 bytes | `pkgs/sip/limits.blood`, `wire.blood` |
 | Capture nodes | 128 sockets; 40 silent ones, 8 per address, 1 s each; proof 3 s | `pkgs/capture_node/relay_door.blood`, `relay_link.blood` |
 | OSC | packet 768 bytes, 20 commands a second, 256 sequence numbers against replay | `apps/freemixd/osc.blood` |
+| Lighting | 4 desks for each universe, 2 sources for each desk, 8 universes; at most 2 ms of reading in a turn and one round of 8 datagrams more; one answer a second to a desk that polls, to its listed address only; one change a second for each universe is logged, in at most two lines. **A flood that fills the system's queue costs desk packets too**, because the system does not ask who sent them; `lighting.reads_cut` in `stats` counts it. Only the network can keep forged addresses and floods away | `apps/freemixd/lighting_intake.blood`, `pkgs/network/lighting_sources.blood` |
 | Web stream gate | 128 connections, head 16,384 bytes in 5 s, dialling 3 s, idle 610 s, 32 allowed servers | `apps/freemixd/stream_gate.blood` |
 | Slide conversion | no network, 8 GiB memory, 600 s processor time, 1 GiB on disk | `RENDER_SHELL`, `render_tools.blood`; `RenderLimits`, `render_run.blood` (`pkgs/presentations`) |
 | Wasm modules | 256 KiB, vetted for up to 10 s in a process of its own | `MAX_WASM_SCRIPT_BYTES`, `pkgs/script` |
@@ -189,6 +192,7 @@ to look at every parser here. It has happened: a malformed SIP message ended the
 | Control lines and commands | a token | `pkgs/session_io`, `pkgs/protocol`, `pkgs/transport` | 20,000 streams, 20,000 lines |
 | vMix lines and XML | local processes | `pkgs/api`, `pkgs/session_io` | see `vmix_hostile_tests.blood` |
 | OSC | local processes, with a token in each packet | `pkgs/automation/osc.blood` | 60,000 |
+| sACN and Art-Net levels and polls | whoever sends from the address of a listed desk; others are dropped by address, before any parsing | `pkgs/network/lighting.blood`, `lighting_poll.blood` | 20,000 |
 | MIDI, HID, control surfaces | a plugged device | `pkgs/automation/midi.blood`, `surface*.blood` | 40,000 |
 | VISCA answers | a camera | `pkgs/ptz/visca.blood`, `visca_ip.blood` | 30,000 |
 | Linear and MIDI timecode | a sound input or MIDI port | `pkgs/timecode_ltc`, `pkgs/protocol` | 10,000 and 30,000 |

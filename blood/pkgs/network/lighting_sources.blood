@@ -6,13 +6,18 @@ pub const DMX_SOURCE_LOSS_MS: u64 = 2_500
 /// four seconds, and a node that merges holds a failed source for ten.
 pub const ART_SOURCE_LOSS_MS: u64 = 10_000
 
+/// One desk may hold this many sources of a universe, so that no desk can push out another.
+priv const LIGHTING_SOURCES_PER_DESK: u64 = 2
+
 priv struct SacnSample {
     packet: SacnData
+    /// The rank of the granted address it came from, best first.
+    desk: u64
     at_ms: u64
 }
 
-/// One universe, two buffered CIDs. Equal priority favours the first admitted
-/// source; a third CID can replace only a strictly lower priority source.
+/// The sources of one universe. The highest priority is live, among equals the desk of the better rank, and among the
+/// sources of one desk the one that was there first.
 pub struct SacnSources {
     priv universe: u64
     priv samples: Vec<SacnSample>
@@ -24,42 +29,127 @@ pub fn SacnSources.new(universe: u64) -> SacnSources fails { DmxError } {
     SacnSources { universe, samples: [], now_ms: 0 }
 }
 
-priv fn SacnSources.advance(mut s: SacnSources, now_ms: u64) {
+priv fn sacn_advance(mut s: SacnSources, now_ms: u64) {
     s.now_ms = now_ms
     s.samples.retain { sample => now_ms - sample.at_ms < DMX_SOURCE_LOSS_MS }
 }
 
+/// A source that has ended its stream weighs nothing. It is kept until it would have been lost, so that a packet
+/// that comes late cannot bring it back.
+priv fn sacn_weight(sample: SacnSample) -> u64 {
+    if sample.packet.ended { 0 } else { 1 + sample.packet.priority.to_u64() }
+}
+
 /// True means buffered, including standby data. A duplicate or a packet
 /// 1..19 steps behind cannot renew the 2.5 s network data loss timer.
-pub fn SacnSources.offer(mut s: SacnSources, p: SacnData, now_ms: u64) -> bool fails { DmxError } {
+pub fn SacnSources.offer(mut s: SacnSources, p: SacnData, now_ms: u64, desk: u64 = 0) -> bool fails { DmxError } {
     sacn_validate(p)?
     if p.levels.universe != s.universe { fail DmxError.Universe }
     if now_ms < s.now_ms { return false }
-    s.advance(now_ms)
+    sacn_advance(mut s, now_ms)
     for i in 0..s.samples.len() {
-        if s.samples[i].packet.cid == p.cid {
+        if s.samples[i].desk == desk && s.samples[i].packet.cid == p.cid {
             let behind = (256 + s.samples[i].packet.sequence.to_u64() - p.sequence.to_u64()) % 256
             if behind < 20 { return false }
-            s.samples[i] = SacnSample { packet: p.clone(), at_ms: now_ms }
+            s.samples[i] = SacnSample { packet: p.clone(), desk, at_ms: now_ms }
             return true
         }
     }
-    if s.samples.len() == 2 {
-        let loser: u64 = if s.samples[0].packet.priority < s.samples[1].packet.priority { 0 } else { 1 }
-        if p.priority <= s.samples[loser].packet.priority { return false }
-        let evicted = s.samples[loser].packet.cid.clone()
-        s.samples.retain { sample => sample.packet.cid != evicted }
+    if p.ended { return false }
+    let own: u64 = 0
+    let loser: u64 = 0
+    let least: u64 = 256
+    for i in 0..s.samples.len() {
+        if s.samples[i].desk != desk { continue }
+        own += 1
+        let weight = sacn_weight(s.samples[i])
+        if weight <= least {
+            loser = i
+            least = weight
+        }
     }
-    s.samples.push(SacnSample { packet: p.clone(), at_ms: now_ms })
+    let sample = SacnSample { packet: p.clone(), desk, at_ms: now_ms }
+    if own >= LIGHTING_SOURCES_PER_DESK {
+        if sacn_weight(sample) <= least { return false }
+        let evicted = s.samples[loser].packet.cid.clone()
+        s.samples.retain { old => old.desk != desk || old.packet.cid != evicted }
+    }
+    s.samples.push(move sample)
     true
 }
 
-pub fn SacnSources.current(mut s: SacnSources, now_ms: u64) -> Option<SacnData> {
+/// Where the live source is among the samples.
+priv fn sacn_leader(mut s: SacnSources, now_ms: u64) -> Option<u64> {
     if now_ms < s.now_ms { return .None }
-    s.advance(now_ms)
-    if s.samples.len() == 0 { return .None }
-    if s.samples.len() == 2 && s.samples[1].packet.priority > s.samples[0].packet.priority {
-        return .Some(s.samples[1].packet.clone())
+    sacn_advance(mut s, now_ms)
+    let best: Option<u64> = .None
+    let most: u64 = 0
+    for i in 0..s.samples.len() {
+        let weight = sacn_weight(s.samples[i])
+        if weight == 0 || weight < most { continue }
+        if best is .Some(held) && weight == most && s.samples[i].desk >= s.samples[held].desk { continue }
+        best = .Some(i)
+        most = weight
     }
-    .Some(s.samples[0].packet.clone())
+    best
+}
+
+pub fn SacnSources.current(mut s: SacnSources, now_ms: u64) -> Option<SacnData> {
+    let found = sacn_leader(mut s, now_ms)
+    if found is .Some(i) { return .Some(s.samples[i].packet.clone()) }
+    .None
+}
+
+/// Only so soon after the last good packet is one whose number does not follow a late one. Later, the desk has started again.
+priv const ART_LATE_MS: u64 = 1_000
+
+priv struct ArtSample {
+    packet: ArtDmx
+    desk: u64
+    at_ms: u64
+}
+
+/// The sources of one Art-Net universe: an address and its physical port. Art-Net has no priority, so the rank decides,
+/// and among the ports of one desk the one that was there first.
+priv struct ArtSources {
+    samples: Vec<ArtSample> = []
+}
+
+/// Takes out a source that has started again, so that its next packet is that of a new one. The very same packet once more
+/// is a desk at rest, and stays the same source.
+priv fn art_restarts(mut s: ArtSources, p: ArtDmx, now_ms: u64, desk: u64) -> bool {
+    for i in 0..s.samples.len() {
+        if s.samples[i].desk != desk || s.samples[i].packet.physical != p.physical { continue }
+        if now_ms.saturating_sub(s.samples[i].at_ms) < ART_LATE_MS || s.samples[i].packet == p ||
+            art_dmx_follows(s.samples[i].packet.sequence, p.sequence) { return false }
+        let _ = s.samples.try_remove(i)
+        return true
+    }
+    false
+}
+
+priv fn art_offer(mut s: ArtSources, p: ArtDmx, now_ms: u64, desk: u64) -> bool {
+    let own: u64 = 0
+    for i in 0..s.samples.len() {
+        if s.samples[i].desk != desk { continue }
+        own += 1
+        if s.samples[i].packet.physical != p.physical { continue }
+        let soon = now_ms.saturating_sub(s.samples[i].at_ms) < ART_LATE_MS
+        if soon && !art_dmx_follows(s.samples[i].packet.sequence, p.sequence) { return false }
+        s.samples[i] = ArtSample { packet: p.clone(), desk, at_ms: now_ms }
+        return true
+    }
+    if own >= LIGHTING_SOURCES_PER_DESK { return false }
+    s.samples.push(ArtSample { packet: p.clone(), desk, at_ms: now_ms })
+    true
+}
+
+priv fn art_leader(mut s: ArtSources, now_ms: u64) -> Option<u64> {
+    s.samples.retain { sample => now_ms.saturating_sub(sample.at_ms) < ART_SOURCE_LOSS_MS }
+    let best: Option<u64> = .None
+    for i in 0..s.samples.len() {
+        if best is .Some(held) && s.samples[i].desk >= s.samples[held].desk { continue }
+        best = .Some(i)
+    }
+    best
 }

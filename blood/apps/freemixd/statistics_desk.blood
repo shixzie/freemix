@@ -20,6 +20,7 @@ pub struct ShowFacts {
     pub motion: Option<MotionFacts> = .None
     pub visuals: Vec<freemix.protocol.StatisticsRow> = []
     pub texture: Vec<freemix.protocol.StatisticsRow> = []
+    pub lighting: Vec<freemix.protocol.StatisticsRow> = []
     /// How well each input that delivers pictures keeps up.
     pub inputs: Vec<freemix.daemon_statistics.InputPace> = []
     /// Web pages: the input, how often a fault made it start again, and the word of the last one.
@@ -489,7 +490,7 @@ priv fn desk_rows(host: freemix.daemon_statistics.HostSample, show: freemix.daem
     if facts.returns is .Some(r) { last += 1 + 2 * r.steps.len() }
     if facts.scenes.is_some() { last += 6 }
     if facts.motion.is_some() { last += 5 }
-    last += facts.visuals.len() + facts.texture.len()
+    last += facts.visuals.len() + facts.texture.len() + facts.lighting.len()
     let pages = std.num.min<u64>(facts.pages.len(), PAGE_ROOM)
     let troubled = 0u64
     for (_, again, fault) in facts.pages {
@@ -511,6 +512,7 @@ priv fn desk_rows(host: freemix.daemon_statistics.HostSample, show: freemix.daem
     if facts.scenes is .Some(s) { scene_rows(s, mut rows) }
     if facts.motion is .Some(m) { motion_rows(m, mut rows) }
     for row in facts.visuals { if rows.len() < freemix.protocol.MAX_STATISTICS_ROWS { rows.push(row.clone()) } }
+    for row in facts.lighting { if rows.len() < freemix.protocol.MAX_STATISTICS_ROWS { rows.push(row.clone()) } }
     if rows.len() + facts.texture.len() <= freemix.protocol.MAX_STATISTICS_ROWS {
         for row in facts.texture { rows.push(row.clone()) }
     }
