@@ -333,6 +333,30 @@ test "refused presses: five cuts from a lighting desk before a step that takes a
     }
 }
 
+test "refused presses: a button that a lighting desk loses before the show has it is in the statistics that everybody reads" {
+    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlertMemory(.Delivered) } { provide { SentSender, std.sys.MemFs } {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), default_demo_project()?)?
+            // `DetachedWorkers` has both desks off, so the live ones go inside.
+            provide { DetachedWorkers } { provide { LightingQueue.Live, StatisticsDesk.Live(AlertLaunch {}, 7, []) } { provide { freemix.live_replay.ReplayDesk.Off,
+                MediaDriver.Generated, DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(81) } {
+                let _ = DaemonMaintenance.tick(1, 33)
+                ControlSurface.poll_once(33)
+                LightingQueue.offer([ll_press()], 34)
+                // Somebody changes the show before the button is read.
+                assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("Other"))) is .Ok(.Accepted { .. })
+                for now_ms in [40u64, 45] { ControlSurface.poll_once(now_ms) }
+                DaemonMaintenance.observe_health(1, 1, 1_000, .None)
+                StatisticsDesk.measure()
+                let .Some(page) = StatisticsDesk.page() else { return assert false }
+                assert page.rows.any { r => r.metric == "show.refused_presses" && r.value == .Some(1) }
+                assert page.rows.any { r => r.metric == "show.press_notice" && r.value == .Some(1) &&
+                    r.subject.starts_with("a press from a lighting desk was not carried out because the show had just changed or another press") }
+            } } } }
+        }
+    } }
+}
+
 test "refused presses: presses of one second share a notice, it goes after a minute, and the count stays" {
     let r = RefusedPresses {}
     assert r.rows().is_empty()
