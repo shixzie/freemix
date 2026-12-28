@@ -4,7 +4,7 @@ namespace freemixd_main
 // names a file, never a place, and no file is written over. The show thread
 // draws a picture; a statistics worker encodes and writes it.
 
-pub const VMIX_FILES_HELP: str = "  --vmix-files DIR               let the vMix functions Snapshot, SnapshotInput, ListExport and\n                                WriteDurationToRecordingLog write into this existing absolute folder\n                                outside every project. Clients name only the file; none is written over.\n                                Needs --vmix-listen or --vmix-http-listen\n"
+pub const VMIX_FILES_HELP: str = "  --vmix-files DIR               let the vMix functions Snapshot, SnapshotInput, ListExport and\n                                WriteDurationToRecordingLog write into this existing absolute folder\n                                outside every project. Clients name only the file; none is written over.\n                                Needs --vmix-listen or --vmix-http-listen.\n                                Each start writes 10,000 files and 32 GiB there at most, the same\n                                again for stills, and nothing while the disk has under 512 MiB free\n"
 
 priv const VMIX_FILES_OPTION: str = "--vmix-files"
 
@@ -12,6 +12,15 @@ pub const STILLS_HELP: str = "  --stills-dir DIR               write the lossles
 priv const STILLS_OPTION: str = "--stills-dir"
 /// The durations of a year of shows fit in this.
 priv const MAX_DURATION_LOG_BYTES: u64 = 1_048_576
+
+/// What one start of the daemon writes there at most for vMix clients, and once more for the operator's own stills: one
+/// cannot use up what is the other's. A client may ask as often as it likes, and a disk is finite.
+@derive(Copy)
+pub struct StationLimits {
+    pub files: u64 = 10_000
+    /// Counted after a file is written, because nobody knows the size of a picture before. So the last one may go over it.
+    pub bytes: u64 = 34_359_738_368
+}
 
 pub struct StationFile { name: str, body: StationFileBody }
 
@@ -79,14 +88,20 @@ pub fn open_vmix_files(folder: str, project: str) -> Result<str, str> needs { st
     .Ok(real)
 }
 
-/// `name`, or that with a number when there is such a file already.
-priv fn write_new_file(folder: str, name: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+/// `name`, or that with a number when there is such a file already. Gives the bytes written.
+priv fn write_new_file(folder: str, name: str, bytes: [u8]) -> Option<u64> needs { std.sys.Fs } {
     let dot = std.text.rfind(name, ".") ?? name.len()
     for n in 1u64..1_000u64 {
         let path = if n == 1 { "${folder}/${name}" } else { "${folder}/${name[0..dot]}-${n}${name[dot..]}" }
-        if freemix.persistence.create_new_file(path, bytes) catch { _ => return false } { return true }
+        // Looked at first: the try at a taken name writes the whole file before the disk says no.
+        let taken: Option<bool> = (try std.sys.Fs.exists(path)).ok()
+        let .Some(there) = taken else { return .None }
+        if there { continue }
+        // Somebody else can still be faster. Then the next number.
+        let made = freemix.persistence.create_new_file(path, bytes) catch { _ => return .None }
+        if made { return .Some(bytes.len()) }
     }
-    false
+    .None
 }
 
 priv fn append_line(path: str, line: str) -> bool needs { std.sys.Fs } {
@@ -118,18 +133,21 @@ pub fn with_screen_colour(png: [u8]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// On a worker, away from the show.
-priv fn write_station_file(folder: str, move file: StationFile, wall: std.time.Timestamp) -> bool needs { std.sys.Fs } {
+/// On a worker, away from the show. Gives the bytes written, or nothing if the file could not be made.
+priv fn write_station_file(folder: str, move file: StationFile, wall: std.time.Timestamp) -> Option<u64> needs { std.sys.Fs } {
     let name = file.name.clone()
     match move file.body {
         .Picture(frame) => {
             let d = frame.format.dims
             let picture = image.Image { w: d.width.to_u32(), h: d.height.to_u32(), pixels: move frame.data }
-            let png = image.png_encode(picture) catch { _ => return false }
+            let png = image.png_encode(picture) catch { _ => return .None }
             write_new_file(folder, name, with_screen_colour(png))
         }
         .Text(text) => write_new_file(folder, name, std.bytes.of_str(text)),
-        .Line(text) => append_line("${folder}/${name}", "${std.time.format_rfc3339(wall)}\t${text}"),
+        .Line(text) => {
+            let line = "${std.time.format_rfc3339(wall)}\t${text}"
+            if append_line("${folder}/${name}", line) { .Some(line.len() + 1) } else { .None }
+        }
     }
 }
 

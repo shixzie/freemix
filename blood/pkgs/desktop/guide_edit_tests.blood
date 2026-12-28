@@ -1,0 +1,77 @@
+namespace freemix.desktop
+
+// The project's guides can be edited while the show runs. The status and the
+// layer both name the selection, so the button knows at once.
+
+priv fn marked(revision: u64, guides: freemix.protocol.ProjectGuides) -> freemix.api.ApiStatusView {
+    let status = edited(revision)
+    status.project_guides = guides.clone()
+    status
+}
+
+test "monitor guides: an edit of the guides takes the tick away with the first status, until its own layer is here" {
+    let desk = guided_desk()
+    let traffic = pictures_on()
+    let picture = box_at(90.0, 50.0, 320.0, 160.0)
+    let tall = freemix.protocol.ProjectGuides { center_9_16: true }
+    // Any other commit leaves it.
+    accept(mut desk, Probe { status: .Some(edited(74)) }, 3, false)
+    assert guides_titled(desk, "Project ✓")
+    accept(mut desk, Probe { status: .Some(marked(75, tall)) }, 4, false)
+    assert guides_titled(desk, "Project…") && desk.layer.phase == .Needed
+    assert layer_box(desk, traffic.program, true, picture) == picture
+    // The answer from before the edit draws what is on the pictures already.
+    desk.layer.phase = .Loading
+    assert !current_layer(mut desk, .Some(MonitorStamp { revision: 74 }), layer_test_png(8, 4).view_of(), 5)
+    assert guides_titled(desk, "Project…")
+    let next = flat(8, 4, 9, 9, 9)
+    let stamp = Option.Some(MonitorStamp { revision: 75 })
+    desk.layer.phase = .Loading
+    assert current_layer(mut desk, stamp, next.view_of(), 6)
+    hold_layer(mut desk.layer, stamp, next.clone(), "9:16")
+    let fresh = confirmed_layer(mut desk)
+    assert fresh == .Some(next.clone())
+    desk.layer.png = move next
+    assert guides_titled(desk, "Project ✓")
+    // Back by undo.
+    accept(mut desk, Probe { status: .Some(edited(76)) }, 7, false)
+    assert guides_titled(desk, "Project…")
+}
+
+test "monitor guides: another selection with the same picture is confirmed by name, and an unnamed layer never is" {
+    let desk = guided_desk()
+    let mask = layer_test_png(8, 4)
+    let tiny = freemix.protocol.ProjectGuides { custom: [freemix.protocol.ProjectGuideBox { x: 0, y: 0, width: 1, height: 1 }] }
+    accept(mut desk, Probe { status: .Some(marked(74, tiny)) }, 3, false)
+    assert guides_titled(desk, "Project…")
+    let stamp = Option.Some(MonitorStamp { revision: 74 })
+    for (name, title) in [("", "Project…"), ("title", "Project…"), ("box:0,0,0.01,0.01", "Project ✓")] {
+        desk.layer.phase = .Loading
+        assert current_layer(mut desk, stamp, mask.view_of(), 5)
+        hold_layer(mut desk.layer, stamp, mask.clone(), name)
+        assert confirmed_layer(mut desk).is_none() && guides_titled(desk, title)
+    }
+}
+
+test "monitor guides: the worker passes on the selection that the daemon names" {
+    for named in [true, false] {
+        provide { http.Client.Stub(http.ClientStubConfig {}), std.sys.Clock.Live } {
+            let headers = http.ClientHeaders.new()
+            headers.append("X-FreeMix-Revision", "73")?
+            if named { headers.append("X-FreeMix-Guides", "title 9:16")? }
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(.Get, .Exact { path: "/api/monitor/guides" }, 200, headers, layer_test_png(8, 4)))
+            let jobs = std.sync.Channel.new<Job>(1)
+            let replies = std.sync.Channel.new<Reply>(1)
+            assert jobs.try_send(.Guides).is_ok()
+            jobs.close()
+            worker(test_endpoint(), jobs, replies)
+            let reply = replies.try_recv()
+            replies.close()
+            std.sync.Channel.release(move jobs)
+            std.sync.Channel.release(move replies)
+            let .Ok(.Guides { stamp, guides, png }) = reply else { return assert false }
+            assert stamp == .Some(MonitorStamp { revision: 73 }) && png == layer_test_png(8, 4)
+            assert guides == (if named { "title 9:16" } else { "" })
+        }
+    }
+}

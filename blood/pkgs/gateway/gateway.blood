@@ -175,12 +175,26 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Shared<std.sync.Mute
     let plain = field(query, "plain") == "1"
     let ctx = Context { path: current.clone(), es, live, csrf: session.csrf.clone(), paired, deck, focus, offset: std.num.parse_u64(field(query, "offset")) ?? 0, done: field(query, "done") == "1",
         push: current == "/tally" && !posting && !plain && TallyDesk.enabled(), plain: plain && TallyDesk.enabled(), preview: WebPreviews.enabled() }
-    let res = if ctx.path == ROOM && !posting { room_open(ctx, room, web, session.token) } else if ctx.path == LISTEN && !posting { listen_page(ctx, session.token) } else { answer(ctx, session, web, form, posting) }
+    let res = sure_or_not(if ctx.path == ROOM && !posting { room_open(ctx, room, web, session.token) } else if ctx.path == LISTEN && !posting { listen_page(ctx, session.token) } else { answer(ctx, session, web, form, posting) }, path, form, es, deck)
     if resumed {
         let fresh = set_cookie(move res, COOKIE, session.key, TTL)
         return set_cookie(move fresh, DEVICE, session.token, DEVICE_TTL)
     }
     res
+}
+
+priv fn submit_form(caller: freemix.ingress.CallerContext, payload: freemix.protocol.CommandPayload, id: str, revision: u64)
+    needs { freemix.ingress.Authority } fails { freemix.api.ApiError } {
+    if payload is .Inputs { operation: .Look { .. } } { submit_look(caller, payload, id, revision)? } else { let _ = freemix.api.submit_api_command(caller, payload, id, .Some(revision))? }
+}
+
+/// The pages of the desks, by their path.
+priv fn desk_open(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView) -> Option<http.Response>
+    needs { freemix.ingress.Editors, std.sys.Clock } {
+    if ctx.path == GUESTS { return .Some(guests_page(ctx, caller, state)) }
+    if ctx.path == CLOCKS { return .Some(clocks_page(ctx, caller, state)) }
+    if ctx.path == SLIDES { return .Some(slides_open(ctx, caller, state)) }
+    .None
 }
 
 priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerContext, form: str, posting: bool) -> http.Response
@@ -205,20 +219,18 @@ priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerCon
                 return redirect("${destination(form, es, true)}&done=1#${deck_anchor(form)}")
             }
             let payload = command(form, state)?
-            let _ = freemix.api.submit_api_command(caller, payload, "web-${id}", .Some(rev))?
+            submit_form(caller, payload, "web-${id}", rev)?
             return redirect("${destination(form, es, ctx.deck)}&done=1#${anchor(form)}")
         }
         if ctx.path == "/titles" { return title_page(ctx, caller, state) }
         if mixer_path(ctx.path) { return mixer_page(ctx, caller, state, session.token) }
-        if ctx.path == GUESTS { return guests_page(ctx, caller, state) }
-        if ctx.path == CLOCKS { return clocks_page(ctx, caller, state) }
-        if ctx.path == SLIDES { return slides_open(ctx, caller, state) }
+        if desk_open(ctx, caller, state) is .Some(page) { return page }
         if ctx.path == "/replay" { return replay_page(ctx, state, caller.role) }
         let levels: Option<AudioLevels> = if ctx.path == "/operator" || ctx.path == "/status" { audio_levels(session.token) } else { .None }
         let choices: Vec<InputChoice> = if ctx.path == "/inputs" && (who.role == "graphics" || who.role == "admin") { input_choices(es, caller) } else { [] }
         dashboard(ctx, state, who, levels, TallyDesk.alerts(), choices)
     } catch {
-        error => problem(http.status_of(error), es, back)
+        error => problem(http.status_of(error), es, back, false, look_words(es, error))
     }
 }
 
@@ -308,6 +320,7 @@ pub layer PairedBrowser: http.App needs {
 } {
     let store: std.sync.Shared<std.sync.Mutex<Vec<Session>>> = session_table()
     defer end_sessions(move store)
+    // bandage-ignore-next-line code-duplication -- a layer holds its own state and routes; `LocalizedBrowser` has the same ones
     let room: std.sync.Mutex<RoomDesk> = room_desk()
     let copies: std.sync.Mutex<DeskCopies> = desk_copies()
 

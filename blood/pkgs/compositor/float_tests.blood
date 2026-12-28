@@ -239,10 +239,13 @@ test "float pipeline: effects track the 8-bit reference while it is unclipped" (
         let got = apply_float_effect(signal, 7, 5, effect)?
         for i in 0..got.len() { assert fc_near(unit(got[i]), want[i].to_f32() / 255.0, 1.6 / 255.0) }
     }
-    // A still picture never trips the motion detector.
-    let flat = FloatPicture.solid(3, 4, [0.4, 0.5, 0.6, 1.0]).data
-    let still = apply_float_effect(flat, 3, 4, .Deinterlace { mode: 3 })?
-    for i in 0..flat.len() { assert fc_near(still[i], flat[i], 1.0e-6) }
+    // A flat picture stays as it is, with the five lines that the adaptive
+    // mode looks at and without them, where every group counts as combed.
+    for height in [4u64, 6] {
+        let flat = FloatPicture.solid(3, height, [0.4, 0.5, 0.6, 1.0]).data
+        let still = apply_float_effect(flat, 3, height, .Deinterlace { mode: 3 })?
+        for i in 0..flat.len() { assert fc_near(still[i], flat[i], 1.0e-6) }
+    }
     // Contrast out and back again loses nothing.
     let up = apply_float_effect(signal, 7, 5, .BrightnessContrast { brightness: 100, contrast: 0 })?
     let back = apply_float_effect(up, 7, 5, .BrightnessContrast { brightness: -100, contrast: 0 })?

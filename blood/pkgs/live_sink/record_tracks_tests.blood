@@ -169,35 +169,37 @@ priv fn rt_sink(channels: u64) -> Sink {
 }
 
 test "record tracks: the queue takes whole wide blocks and its sidecar only the mix" {
-    let s = rt_sink(5)
-    let book = RecordBook { name: "a.mp4", wav: true, fps_num: 30_000, fps_den: 1001 }
-    s.writer = .Some(RecordWriter { minimum: 0, book })
-    let pixel = [1u8, 2, 3, 4]
-    let total: u64 = 0
-    for n in 0..5 {
-        let due = iso_due(n)
-        let block: Vec<f32> = []
-        for _ in 0..due { for x in [0.5f32, -0.5, 0.25, 0.125, 1.0] { block.push(x) } }
-        // The mix alone, or a torn sample, is not a block for this sink.
-        assert (try push_tick(mut s, pixel, block[0..due * 2 / 5 * 5], 0)) is .Err(.BadFrame { .. })
-        assert (try push_tick(mut s, pixel, block[1..], 0)) is .Err(.BadFrame { .. })
-        assert push_tick(mut s, pixel, block, 0)? == .Queued
-        total += due
+    provide { RecordDesk.Off } {
+        let s = rt_sink(5)
+        let book = RecordBook { name: "a.mp4", wav: true, fps_num: 30_000, fps_den: 1001 }
+        s.writer = .Some(RecordWriter { minimum: 0, book })
+        let pixel = [1u8, 2, 3, 4]
+        let total: u64 = 0
+        for n in 0..5 {
+            let due = iso_due(n)
+            let block: Vec<f32> = []
+            for _ in 0..due { for x in [0.5f32, -0.5, 0.25, 0.125, 1.0] { block.push(x) } }
+            // The mix alone, or a torn sample, is not a block for this sink.
+            assert (try push_tick(mut s, pixel, block[0..due * 2 / 5 * 5], 0)) is .Err(.BadFrame { .. })
+            assert (try push_tick(mut s, pixel, block[1..], 0)) is .Err(.BadFrame { .. })
+            assert push_tick(mut s, pixel, block, 0)? == .Queued
+            total += due
+        }
+        assert s.samples == total && s.accepted == 5 && s.dropped == 0 && s.audio.len() == audio_header(5).len() + total * 5 * 4
+        // One header, ahead of every sample.
+        assert s.audio[0..44].to_vec() == audio_header(5) && s.audio[44..48].to_vec() == [0u8, 0, 0, 63].to_vec()
+        // 0.25 is the third channel of the last sample.
+        let at = s.audio.len() - 12
+        assert s.audio[at..at + 4].to_vec() == [0u8, 0, 128, 62].to_vec()
+        let .Some(w) = s.writer.take() else { assert false; return }
+        // Stereo PCM24, as the header and recovery expect.
+        assert w.held == total * 6 && w.pcm.len() == 5
+        let .Some(first) = w.pcm.pop_front() else { assert false; return }
+        assert first[0..6].to_vec() == [0u8, 0, 64, 0, 0, 192].to_vec()
+        let stereo = rt_sink(2)
+        let own: Vec<f32> = Vec.filled(iso_due(0) * 2, 0.5f32)
+        assert push_tick(mut stereo, pixel, own, 0)? == .Queued && stereo.audio.len() == audio_header(2).len() + iso_due(0) * 8
     }
-    assert s.samples == total && s.accepted == 5 && s.dropped == 0 && s.audio.len() == audio_header(5).len() + total * 5 * 4
-    // One header, ahead of every sample.
-    assert s.audio[0..44].to_vec() == audio_header(5) && s.audio[44..48].to_vec() == [0u8, 0, 0, 63].to_vec()
-    // 0.25 is the third channel of the last sample.
-    let at = s.audio.len() - 12
-    assert s.audio[at..at + 4].to_vec() == [0u8, 0, 128, 62].to_vec()
-    let .Some(w) = s.writer.take() else { assert false; return }
-    // Stereo PCM24, as the header and recovery expect.
-    assert w.held == total * 6 && w.pcm.len() == 5
-    let .Some(first) = w.pcm.pop_front() else { assert false; return }
-    assert first[0..6].to_vec() == [0u8, 0, 64, 0, 0, 192].to_vec()
-    let stereo = rt_sink(2)
-    let own: Vec<f32> = Vec.filled(iso_due(0) * 2, 0.5f32)
-    assert push_tick(mut stereo, pixel, own, 0)? == .Queued && stereo.audio.len() == audio_header(2).len() + iso_due(0) * 8
 }
 
 test "record tracks: the service opens a sink with tracks only with the tools for them" {

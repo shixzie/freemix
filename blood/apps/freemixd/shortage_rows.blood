@@ -1,0 +1,35 @@
+namespace freemixd_main
+
+// Statistics rows for holes in sound that no device of this machine plays: at
+// the speakers of capture nodes, and in the producer's microphone. The count of
+// a guest's voice is in that guest's talk line.
+
+/// More nodes than this show their counts in the relay's status only.
+priv const SHORTAGE_NODES: u64 = 16
+
+/// One row for each output that nodes play, never a node's name. Nodes with the
+/// same output are added up. No row before a node has said its count.
+priv fn node_shortage_rows(returns: [RelayReturnStatus]) -> Vec<freemix.protocol.StatisticsRow> {
+    let sums: Vec<(u64, u64)> = []
+    for r in returns {
+        let .Some(n) = r.underruns else { continue }
+        let known = false
+        for i in 0..sums.len() {
+            if sums[i].0 != r.output { continue }
+            sums[i] = (r.output, sums[i].1.saturating_add(n))
+            known = true
+        }
+        if !known && sums.len() < SHORTAGE_NODES { sums.push((r.output, n)) }
+    }
+    let out: Vec<freemix.protocol.StatisticsRow> = []
+    for (output, n) in sums { out.push(stat_row("sound.output_underruns", "count", .Value(n), "node.output.${output}")) }
+    out
+}
+
+/// Of all leases since the daemon began, so that it can be read from any
+/// session. No row before the first one.
+priv fn talk_shortage_rows(t: Talkback) -> Vec<freemix.protocol.StatisticsRow> {
+    let out: Vec<freemix.protocol.StatisticsRow> = []
+    if t.seats > 0 { out.push(stat_row("sound.talk_underruns", "count", .Value(t.mic_short))) }
+    out
+}

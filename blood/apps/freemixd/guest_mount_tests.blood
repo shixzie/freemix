@@ -136,9 +136,11 @@ priv fn gs_on_air(s: GuestStage) -> f32 {
     if s.live.audio is .Some(mixer) { mixer.program()[mixer.program().len() - 1] } else { -1.0 }
 }
 
-priv fn gs_waiting() -> (u64, u64) needs { freemix.guest.MediaLinks } fails { freemix.guest.LobbyRefusal } {
+/// Samples of the first guest that wait in the show, and ms of their return.
+priv fn gs_waiting(s: GuestStage) -> (u64, u64) needs { freemix.guest.MediaLinks } fails { freemix.guest.LobbyRefusal } {
     let rows = freemix.guest.MediaLinks.status(freemix.guest.lobby_operator_grants())?
-    (rows[0].voice_ms, rows[0].return_ms)
+    let voice = if s.live.guests is .Some(g) { g.talk.paths[0].voice.fill_frames() } else { 0 }
+    (voice, rows[0].return_ms)
 }
 
 priv fn gs_refused(launch: GuestLaunch, show: freemix.engine.ShowState, project: freemix.model.Project, run: u64) -> str {
@@ -193,14 +195,15 @@ test "guest routing: a second mix after a rebuild takes no sound twice, and a ti
             assert tb_near(gs_on_air(s), 0.75) && tb_near(heard[0], 0.25) && tb_near(heard[1], 0.5)
 
             // An input nobody granted is replaced: the first mix is refused.
-            let before = gs_waiting()?
+            let before = gs_waiting(s)?
             let blocks = gs_hear(mut s)
-            let taken = gs_waiting()?
-            assert blocks.len() == 2 && before.0 == taken.0 + 20 && before.1 == taken.1
+            let taken = gs_waiting(s)?
+            // One tick, which the queue reads up to half a per cent slower or faster.
+            assert blocks.len() == 2 && before.0 >= taken.0 + 954 && before.0 <= taken.0 + 966 && before.1 == taken.1
             s.show.inputs[3].generation += 1
             assert gs_mix(mut s, blocks)? == 2
             gs_send(mut s)
-            assert gs_waiting()? == (taken.0, taken.1 + 20) && gs_on_air(s) > 0.25
+            assert gs_waiting(s)? == (taken.0, taken.1 + 20) && gs_on_air(s) > 0.25
 
             // The mixer never got to the returns: 20 ms of silence, not the
             // block from before.

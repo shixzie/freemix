@@ -151,7 +151,7 @@ test "cue sheet: the action budget refuses whole and never cuts a cue short" {
 test "cue sheet: unsupported, dangling and looping lists stay closed with a reason" {
     let lists: Vec<freemix.model.CueList> = [
         cs_list(1, [cs_cue(1, [.Cut]), cs_cue(2, [.Script { script: 3 }])]),
-        cs_list(2, [cs_cue(1, [.Page { input: cs_fix(1), page: 2 }])]),
+        cs_list(2, [cs_cue(1, [.Page { input: cs_fix(98), page: 2 }])]),
         cs_list(3, [cs_cue(1, [.Take { input: cs_fix(99) }])]),
         cs_list(4, [cs_cue(1, [.Wait { frames: 1 }, .Cue { list: 5, cue: 1 }])]),
         cs_list(5, [cs_cue(1, [], true), cs_cue(2, [.Cue { list: 4, cue: 1 }])]),
@@ -161,7 +161,7 @@ test "cue sheet: unsupported, dangling and looping lists stay closed with a reas
     ]
     let show = cs_show(lists)
     assert show.cues.map { row => if row.unavailable is .Some(why) { why.token() } else { "" } } ==
-        ["script_unsupported", "page_unsupported", "missing_input", "cue_loop", "cue_loop", "", "missing_stream", "missing_cue"]
+        ["script_unsupported", "missing_input", "missing_input", "cue_loop", "cue_loop", "", "missing_stream", "missing_cue"]
     for row in show.cues {
         if row.unavailable.is_none() { continue }
         assert plan_cue(show, row.list, .Go { cue: .Some(1) }, 1).is_err() && plan_cue(show, row.list, .Reset, 1).is_err()

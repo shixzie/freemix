@@ -14,6 +14,7 @@ GUARD=""
 pass() { echo "PASS $1"; }
 
 fail() {
+    FAILED=1
     echo "FAIL $1" >&2
     if [ -s "$LOG" ]; then
         echo "--- end of the daemon log" >&2

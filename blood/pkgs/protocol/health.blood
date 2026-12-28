@@ -43,11 +43,13 @@ pub enum HealthAlertRule {
     RecordingGap,
     /// A stage on the way of the sound hands nothing on. The log and the media status name it.
     SoundStopped,
+    /// T-bars whose take or cancel from a control surface has been refused for three seconds, while they are held.
+    TBarStuck,
 }
 
-pub const HEALTH_ALERT_RULE_COUNT: u64 = 25
+pub const HEALTH_ALERT_RULE_COUNT: u64 = 26
 
-pub fn HealthAlertRule.all() -> [HealthAlertRule; 25] {
+pub fn HealthAlertRule.all() -> [HealthAlertRule; 26] {
     [
         .CpuSaturated,
         .DiskLow,
@@ -74,6 +76,7 @@ pub fn HealthAlertRule.all() -> [HealthAlertRule; 25] {
         .RecordingBehind,
         .RecordingGap,
         .SoundStopped,
+        .TBarStuck,
     ]
 }
 
@@ -104,6 +107,7 @@ pub fn HealthAlertRule.token(rule: HealthAlertRule) -> str {
         .RecordingBehind => "recording_behind",
         .RecordingGap => "recording_gap",
         .SoundStopped => "sound_stopped",
+        .TBarStuck => "tbar_stuck",
     }
 }
 

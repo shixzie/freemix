@@ -1,0 +1,128 @@
+namespace freemix.engine
+
+// Undo and redo answer to an input's padlock as the edit itself does (SW-017).
+
+priv fn plh_lock(show: ShowState, input: freemix.types.InputId, locked: bool = true) -> ShowState {
+    ok(show, .SetEditLock { scope: .Input(input), locked }).show
+}
+
+priv fn plh_library(exposure: i64) -> EngineCommand {
+    .Grade { target: .Program, edit: .SetLibrary { grade: freemix.model.ProjectGrade { id: 7, name: "Stage",
+        grade: freemix.model.GradeValues { exposure_millistops: exposure } } } }
+}
+
+/// Input 3 and layer 1 of scene 1, which input 2 shows, follow library grade 7.
+priv fn plh_graded() -> ShowState {
+    let show = ld_show()
+    show.grading.grades = [freemix.model.ProjectGrade { id: 7, name: "Stage" }]
+    show.grading.inputs = [freemix.model.InputGradeAssignment { input: input3(), source: .Library { id: 7 } }]
+    show.grading.layers = [freemix.model.LayerGradeAssignment { source: .Library { id: 7 },
+        target: freemix.model.SceneLayerRef { scene: ld_scene(1), layer: ld_id(1) } }]
+    show
+}
+
+test "input padlock: it holds the library grade its input follows, in an edit, its undo and its redo" {
+    let made = ok(plh_graded(), plh_library(500)).show
+    let held = plh_lock(made, input3())
+    let undo = refused(held, .Undo { expected_edit: .None })
+    assert cm_locked(undo) && undo.show == held
+    assert cm_locked(refused(held, plh_library(900)))
+    let back = plh_lock(ld_undo(plh_lock(held, input3(), false)), input3())
+    let redo = refused(back, .Redo { expected_edit: .None })
+    assert cm_locked(redo) && redo.show == back
+    let again = ld_redo(plh_lock(back, input3(), false))
+    assert again.grading == made.grading
+    // An input that does not follow the grade has no say, nor has another grade.
+    assert ld_undo(plh_lock(made, input4())).grading == plh_graded().grading
+    let other = freemix.model.ProjectGrade { id: 9, name: "Spare" }
+    let spare = ok(held, .Grade { target: .Program, edit: .SetLibrary { grade: other } }).show
+    assert ld_undo(spare).grading == held.grading
+}
+
+test "library grade: one that the program, an input or a layer follows is not removed, padlock or not" {
+    let remove = EngineCommand.Grade { target: .Program, edit: .RemoveLibrary { id: 7 } }
+    let refusal = "conflict grade grade_in_use"
+    let free = plh_graded()
+    free.grading.inputs = []
+    free.grading.layers = []
+    let program = free.clone()
+    program.grading.program = .Some(.Library { id: 7 })
+    let input = free.clone()
+    input.grading.inputs = plh_graded().grading.inputs
+    let layer = free.clone()
+    layer.grading.layers = plh_graded().grading.layers
+    for show in [program, input, layer] { assert ld_issue(show, remove) == refusal }
+    // Unlocking alone would not help, so the padlock is not the reason given.
+    assert ld_issue(plh_lock(plh_graded(), input3()), remove) == refusal && ld_issue(plh_lock(plh_graded(), input2()), remove) == refusal
+    assert ok(free, remove).show.grading.grades.is_empty()
+}
+
+/// What gets past the padlock of `input`: the edit, its undo or its redo. An
+/// edit that is refused without a padlock too would prove nothing.
+priv fn plh_passes(show: ShowState, edit: EngineCommand, input: freemix.types.InputId) -> str {
+    let free = step(show, edit)
+    if !free.accepted() { return "refused without a padlock" }
+    let made = free.show.clone()
+    if made.history.undo.len() != show.history.undo.len() + 1 { return "no step to undo" }
+    let out = ""
+    if !cm_locked(step(plh_lock(show, input), edit)) { out.push("edit ") }
+    if !cm_locked(step(plh_lock(made, input), .Undo { expected_edit: .None })) { out.push("undo ") }
+    if !cm_locked(step(plh_lock(ld_undo(made), input), .Redo { expected_edit: .None })) { out.push("redo ") }
+    out
+}
+
+// One edit of each family that changes an input or the scene it shows. Making
+// or copying an input changes none that is there.
+test "input padlock: no family of edits gets past it by undo or redo" {
+    let demo = ShowState.demo()
+    let titled = ok(demo, amt_create()).show
+    let aired = ok(demo, .TakeOverlay { channel: 1, source: input3() }).show
+    let virtual = ok(demo, .Catalogue { edit: .Create { input: input5(), name: "Close-up", source: .Alias { target: input1() } } }).show
+    let slides: freemix.model.InputSourceSpec = .Slideshow { config: freemix.model.SlideshowConfig { source: .Folder { folder: "asset://slides" } } }
+    let slideshow = ok(demo, .Catalogue { edit: .Create { input: input5(), name: "Slides", source: slides } }).show
+    let sorted = ok(demo, .SetInputLifecycle { edit: .SetCategories { categories: [freemix.model.InputCategory { id: 1, name: "Studio" }] } }).show
+    let tall = freemix.types.SceneReference { width: 1080, height: 1920, fit: .Fit }
+    let cases: Vec<(str, ShowState, EngineCommand, freemix.types.InputId)> = [
+        ("name", demo.clone(), .RenameInput { input: input3(), name: "New" }, input3()),
+        ("order", demo.clone(), .ReorderInputs { inputs: [input2(), input1(), input3(), input4()] }, input1()),
+        ("colour", demo.clone(), .SetInputLifecycle { edit: .SetColor { input: input3(), color: .Some(.Blue) } }, input3()),
+        ("pause", demo.clone(), .SetInputLifecycle { edit: .SetPaused { input: input3(), paused: true } }, input3()),
+        ("category", sorted, .SetInputLifecycle { edit: .SetCategory { input: input3(), category: .Some(1) } }, input3()),
+        ("close", demo.clone(), .SetInputLifecycle { edit: .SetClosed { input: input3(), closed: true } }, input3()),
+        ("reopen", ok(demo, close_row(input3())).show, .SetInputLifecycle { edit: .SetClosed { input: input3(), closed: false } }, input3()),
+        ("source", feed_add(demo, input5(), .Program), swap_source(input5(), .MixFeed { feed: .Preview }), input5()),
+        ("slides", slideshow, .Catalogue { edit: .Slides { input: input5(), pace: SlidePace { slide_frames: .Some(77) } } }, input5()),
+        ("media list", am_show(), am_list(.Remove { items: [9] }), input5()),
+        ("triggers", tee_show(), at_set(3, [tee_rule(1, 3)]), input3()),
+        ("plugins", pd_show(), .SetInputPlugins { edit: pd_edit(pd_show(), "a", .Bypass { bypassed: true }) }, input1()),
+        ("delay", demo.clone(), .SetInputVideoDelay { input: input3(), frames: 5 }, input3()),
+        ("channels", demo.clone(), .SetInputChannelMap { input: input3(), map: cm_pair(16, 2, 3) }, input3()),
+        ("look", virtual, .Catalogue { edit: .Look { input: input5(), look: InputLook { opacity: .Some(128) } } }, input5()),
+        ("sound", demo.clone(), am_strip(demo, .Polarity { inverted: true }), input1()),
+        ("microphones", demo.clone(), ma_set([md_group([1, 3])]), input1()),
+        ("drawing", demo.clone(), .SetDrawBoard { board: freemix.model.DrawBoard { input: input3(), laser_ms: 2_000 } }, input3()),
+        ("media", movie(), .SetMediaPlayback { input: input5(), settings: freemix.model.MediaPlaybackSettings { trim_in: 5, start_frame: 5 } }, input5()),
+        ("title motion", sa_show(), sa_put(.Some(sa_motion(5, []))), input6()),
+        ("title design", titled.clone(), amt_put(amt_next()?), input6()),
+        ("overlay", aired.clone(), .ConfigureOverlayTransition { channel: 1, transition: .Fade, duration_frames: 9 }, input3()),
+        ("scene name", ld_show(), am_scene(.Rename { scene: ld_scene(1), name: "Side" }), input2()),
+        ("scene flatten", ld_show(), .SetSceneFlatten { scene: ld_scene(1), mode: .Precompose }, input2()),
+        ("scene reference", ld_show(), .SetSceneReference { scene: ld_scene(1), reference: .Some(tall) }, input2()),
+        ("virtual set", ld_show(), ve_put(.Some(ve_set())), input2()),
+        ("scene layer", ld_show(), ld_edit(1, ld_at(5)), input2()),
+        ("new scene layer", ld_show(), ld_add(.Input { id: input4() }), input2()),
+        ("scene motion", ld_show(), sa_move(sa_scene([(1, "x", 40)])), input2()),
+        ("layer grade", ld_show(), .Grade { target: .Layer { scene: ld_scene(1), layer: ld_id(1) }, edit: .ApplyPreset { preset: "warm" } }, input2()),
+        ("input grade", demo.clone(), .Grade { target: .Input(input3()), edit: .ApplyPreset { preset: "warm" } }, input3()),
+        ("library grade of a layer", plh_graded(), plh_library(500), input2()),
+        ("library grade of an input", plh_graded(), plh_library(500), input3()),
+    ]
+    let passed: Vec<str> = []
+    for (name, show, edit, input) in cases {
+        let how = plh_passes(show, edit, input)
+        if !how.is_empty() { passed.push("${name}: ${how}") }
+    }
+    // The assertion alone would not say which.
+    if !passed.is_empty() { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(std.text.join(passed, "; ")) } }
+    assert passed.is_empty()
+}

@@ -17,14 +17,18 @@ pub struct IsfPass {
     pub previous: Vec<u64> = []
 }
 
+priv const PASS_FIELDS: [str; 5] = ["TARGET", "WIDTH", "HEIGHT", "FLOAT", "PERSISTENT"]
+
+/// The last pass is the output. With a TARGET it is drawn there first, so that a later frame can read it.
 priv fn isf_target(j: IsfIndex, id: u64, last: bool, mut names: Map<str, bool>) -> Option<str> fails { IsfIssue } {
     let line = j.nodes[id].line
     if isf_member(j, id, "TARGET") is .Some(field) {
-        if last { fail issue(line, "named final output is unsupported", .Unsupported) }
         return .Some(isf_identifier(j, field, mut names)?)
     }
     if !last { fail issue(line, "intermediate pass needs TARGET") }
-    if !j.nodes[id].children.is_empty() { fail issue(line, "custom final output is unsupported", .Unsupported) }
+    for key in ["WIDTH", "HEIGHT"] {
+        if isf_member(j, id, key).is_some() { fail issue(line, "a final output with a size needs TARGET", .Unsupported) }
+    }
     .None
 }
 
@@ -36,16 +40,17 @@ priv fn isf_passes(j: IsfIndex, root: u64, width: u64, height: u64, inputs: [Isf
     }
     let entries = isf_array(j, list, 16)?
     if entries.is_empty() { fail issue(j.nodes[list].line, "PASSES needs an output") }
-    let bytes: u64 = 0
+    let own_output = isf_member(j, entries[entries.len() - 1], "TARGET").is_none()
+    let bytes: u64 = if own_output { 0 } else { width * height * 4 }
     for i in 0..entries.len() {
         let id = entries[i]
         let line = j.nodes[id].line
-        isf_fields(j, id, ["TARGET", "WIDTH", "HEIGHT", "FLOAT", "PERSISTENT"])?
+        isf_fields(j, id, PASS_FIELDS)?
         let target = isf_target(j, id, i + 1 == entries.len(), mut names)?
         let (w, x) = isf_axis(j, id, "WIDTH", width, height, inputs)?
         let (h, y) = isf_axis(j, id, "HEIGHT", width, height, inputs)?
-        let persistent = if isf_member(j, id, "PERSISTENT") is .Some(field) { isf_flag(j, field)? } else { false }
-        let floating = if isf_member(j, id, "FLOAT") is .Some(field) { isf_flag(j, field)? } else { false }
+        let persistent = if isf_member(j, id, "PERSISTENT") is .Some(field) { isf_flag(j, field)? && target.is_some() } else { false }
+        let floating = if isf_member(j, id, "FLOAT") is .Some(field) { isf_flag(j, field)? && target.is_some() } else { false }
         let pass = IsfPass { line, target, width: w, height: h, persistent, floating, x, y }
         bytes = reserve_target(pass, w, h, bytes)?
         passes.push(move pass)
@@ -64,6 +69,13 @@ priv fn reserve_target(pass: IsfPass, width: u64, height: u64, previous: u64) ->
     bytes
 }
 
+/// How many passes draw into a target of their own: all of them, or all but the last.
+pub fn IsfPlan.targets(plan: IsfPlan) -> u64 {
+    let n = 0u64
+    for pass in plan.passes { if pass.target.is_some() { n += 1 } }
+    n
+}
+
 pub fn IsfPlan.variable_sizes(plan: IsfPlan) -> bool {
     plan.passes.any { p => !p.x.is_empty() || !p.y.is_empty() }
 }
@@ -71,7 +83,7 @@ pub fn IsfPlan.variable_sizes(plan: IsfPlan) -> bool {
 /// Check every pass, including double buffers, before changing any texture.
 pub fn IsfPlan.sizes(plan: IsfPlan, values: [IsfUniform]) -> Vec<(u64, u64)> fails { IsfIssue } {
     if values.len() != plan.inputs.len() { fail issue(1, "wrong uniform count") }
-    let bytes = 0u64
+    let bytes = plan.output_bytes
     let out: Vec<(u64, u64)> = []
     for pass in plan.passes {
         let width = extent(pass.x, pass.width, pass.line, values)?

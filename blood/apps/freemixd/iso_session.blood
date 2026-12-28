@@ -46,6 +46,8 @@ priv struct SessionDesk {
     left_out: Vec<SessionOrigin> = []
     /// Recordings of this launch that no manifest lists.
     unlisted: u64 = 0
+    /// Per sound device, what was missing when this session last looked.
+    dry: Vec<DrySeen> = []
 }
 
 @derive(Copy)
@@ -130,6 +132,7 @@ priv fn begin_session(mut live: MediaState, show: freemix.engine.ShowState) need
             }
             live.session.slots = []
             live.session.left_out = []
+            live.session.dry = dry_marks(live)
             for d in mut live.destinations { d.closed_files.clear() }
         }
     }
@@ -148,7 +151,7 @@ priv fn session_path(path: str) -> str needs { std.sys.Fs } { iso_real_path(path
 
 priv fn session_video(spec: freemix.live_sink.SinkSpec) -> freemix.record.SessionVideo {
     let (width, height) = spec.encoded_size()
-    let codec = if spec.encoder.codec().editing() { spec.encoder.name() } else { spec.encoder.codec().token() }
+    let codec = if spec.encoder.codec().editing() { spec.encoder.stream_name() } else { spec.encoder.codec().token() }
     freemix.record.SessionVideo { codec, width, height }
 }
 
@@ -295,6 +298,7 @@ priv fn note_session(mut live: MediaState, show: freemix.engine.ShowState, now_m
     let .Some(log) = live.session.log.take() else { return }
     note_iso(mut live.session, mut log, live.iso, show)
     note_recorders(mut live.session, mut log, live.destinations, show.current_frame)
+    note_dry_sound(mut live, mut log, show)
     // No file came of it, so the next tick begins a new session.
     if log.is_empty() { return }
     if session_on_air(show) is .Some((source, effect)) { log.watch(show.current_frame, source, effect) }

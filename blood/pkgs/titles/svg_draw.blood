@@ -30,7 +30,8 @@ fn FrameNotes.lose(mut notes: FrameNotes, element: ElementId, issue: DrawingIssu
 }
 
 /// Drawings kept between frames, so that a title on air reads each one once
-/// and flattens it once for each size it is shown at. Asking for a drawing
+/// and flattens it once for each size it is shown at. The texts of tickers are
+/// kept beside them, shaped and laid out once. Asking for a drawing
 /// compares its whole text, so another one can never stand in for it.
 pub struct DrawingCache {
     priv kept: Vec<KeptDrawing>
@@ -38,6 +39,9 @@ pub struct DrawingCache {
     /// Drawings read and sizes flattened since the start.
     pub reads: u64
     pub flattened: u64
+    priv texts: Vec<TextBlock> = []
+    /// Texts of tickers shaped since the start.
+    pub shaped: u64 = 0
 }
 
 pub const MAX_KEPT_DRAWINGS: u64 = 64
@@ -74,7 +78,7 @@ struct FlatDrawing {
 /// Equal ones hold the same drawings and have worked as much.
 impl std.Eq for DrawingCache {
     fn eq(a: Self, b: Self) -> bool {
-        if a.reads != b.reads || a.flattened != b.flattened || a.turn != b.turn || a.kept.len() != b.kept.len() { return false }
+        if a.reads != b.reads || a.flattened != b.flattened || a.turn != b.turn || a.shaped != b.shaped || a.kept.len() != b.kept.len() { return false }
         for i in 0..a.kept.len() { if a.kept[i].svg != b.kept[i].svg { return false } }
         true
     }

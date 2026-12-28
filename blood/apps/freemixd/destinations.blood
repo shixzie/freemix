@@ -1,5 +1,9 @@
 namespace freemixd_main
 
+/// What a recorder counted in the takes before the current one, for figures that are about the whole launch.
+@derive(Copy, Eq, Show, std.Json)
+pub struct EarlierTakes { pub dropped: u64 = 0, pub repeated: u64 = 0, pub silent: u64 = 0, pub disk_lost: u64 = 0 }
+
 /// Only this summary crosses the HTTP boundary. Encoder options, file names,
 /// child arguments, stream endpoints and credentials stay in the driver.
 @derive(Eq, Show, std.Json)
@@ -64,6 +68,8 @@ pub struct DestinationStatus {
     @std.Json(omit_empty: true) pub ceiling_millidb: Option<i64> = .None
     /// What a player hears of the take's finished files, once they were read again.
     @std.Json(omit_empty: true) pub decoded: Option<DecodedPeak> = .None
+    /// Only for a recorder that lost or repeated something before its current take.
+    @std.Json(omit_empty: true) pub earlier_takes: Option<EarlierTakes> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -192,9 +198,9 @@ priv fn output_path(path: str, cwd: str) -> str fails { MediaError } {
 }
 
 priv fn file_target(path: str, wav: bool, n: u64) -> freemix.live_sink.SinkTarget fails { MediaError } {
-    let container: freemix.live_sink.SinkContainer = if path.ends_with(".mkv") { .Mkv }
-        else if path.ends_with(".mp4") { .Mp4 }
-        else { fail MediaError { message: "recording path must end in .mp4 or .mkv" } }
+    let .Some(container) = freemix.live_sink.sink_container(path) else {
+        fail MediaError { message: "recording path must end in .mp4, .mkv or .mov" }
+    }
     let stem = path[0..path.len() - 4].clone()
     let ext = path[path.len() - 4..].clone()
     if n > 1 {
@@ -266,7 +272,7 @@ priv fn prepare_recorder(
     let spec = sink_spec(p, config, target, video ?? 6000, audio ?? 160)
     // Whole fragments survive a crash, and each begins with a keyframe.
     spec.keyframe_s = (config.record_keyframe_seconds ?? freemix.daemon_arguments.RECORD_KEYFRAME_SECONDS).to_u64()
-    if target is .File { container: .Mp4, .. } {
+    if target is .File { container, .. } && container.managed() {
         spec.recording = .Some(freemix.live_sink.RecordPlan {
             fallback: recording_fallback(config, cwd), minimum_free: SPACE_FLOOR,
         })

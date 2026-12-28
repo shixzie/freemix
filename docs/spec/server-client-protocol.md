@@ -458,8 +458,8 @@ Protocol 2.28 edits and replicates project colour grading (`SW-019`):
   - `grade_library_add` (`grade_id`, `name`, `grade`, optional
     `index` below 256, else appended), `grade_library_update` (`grade_id`,
     `name`, `grade`; every target referencing the grade follows), and
-    `grade_library_remove` (`grade_id`; refused while an input or the
-    program uses it).
+    `grade_library_remove` (`grade_id`; refused while the program, an
+    input or a scene layer uses it).
   - `grade_lut_import` (`lut_id`, `name`, `data`) and `grade_lut_remove`
     (`lut_id`; refused while any grade references it).
 - Ids are chosen by the client, like `input_add`: grade and LUT ids are
@@ -1019,7 +1019,23 @@ import, besides the existing add, remove, rename, and reorder):
   reports a source going offline or coming back: `source_missing`,
   `source_changed`, `unsupported`, `decode_failed`, `tool_unavailable`
   (mapped from media faults; a media input that ticks again is back), and
-  `device_unavailable`, `network_unavailable` for the media plane. Offline
+  `device_unavailable`, `network_unavailable` for the media plane. A network
+  source says which of these it is: `login_refused`, `certificate_untrusted`,
+  `source_missing` (the server has no such stream, or none yet),
+  `tool_unavailable`, `unsupported`, or `network_unavailable` when nobody
+  answers or the connection is lost. An SRT server that refuses the passphrase
+  gives `login_refused`; many answer a wrong login, which SRT puts into the
+  stream ID, just as a stream that nobody sends, and then it is
+  `source_missing`. A refusal of the login that is only a server's words and no
+  number of the protocol (RTMP has none) makes the next tries rare, and never
+  ends them. `unsupported` is also said when an `https` address with a login
+  sends no stream but a page or a playlist: FFmpeg does not check the
+  certificates of a playlist's further connections, so the login goes no
+  further. The address of the stream itself helps, or for a playlist a name that
+  ends in `.m3u8` and `allow_unchecked_tls` in the login's file. How often a network source is tried again is its
+  `reconnect_attempts`, 0 unless the project says otherwise (`source admit NAME
+  network URL retries=N` in `freemix-cli`): then every one of these reasons
+  stays until the input is closed and opened. Offline
   is runtime state and never persisted.
 - Realization: a paused input holds its last frame (its media transport
   stops moving while it keeps its play state); a closed input releases its
@@ -1370,7 +1386,15 @@ Protocol 2.46 adds network stream inputs (IN-015).
   the last picture, `black` shows black; audio fades to silence either
   way). The URL is at most 512 bytes of printable ASCII with a host, and its
   scheme is `rtsp`, `rtp`, `udp`, `tcp`, `http`, or `https` (a `.m3u8`
-  path is HLS). Both sides validate every field; the engine also refuses a
+  path is HLS). `rtp` and `tcp` carry an MPEG transport stream and are written
+  as `rtp://HOST:PORT` and `tcp://HOST:PORT`. FreeMix calls a TCP server and
+  never waits for a TCP caller. RTP that carries a bare codec, such as H.264,
+  needs a session description that FreeMix does not take: it is `unsupported`.
+  A unicast `udp` or `rtp` address takes its port on this computer, and `rtp`
+  the next one too, for RTCP: inputs on ports 5004 and 5005 cannot both open.
+  A port that is taken is `network_unavailable`, as the other faults of a
+  connection are; the media status says `SourceError.Busy` and the daemon's log
+  names the port. Both sides validate every field; the engine also refuses a
   transport hint on a non-RTSP URL.
 - `add_input` takes `kind=network_stream` with the configuration fields and
   the full URL. `payload=input_stream_set` with `input`, an optional `url`,
@@ -1578,6 +1602,9 @@ Protocol 2.50 adds operator cue lists with a GO key (RC-017).
   played cues and stands by the first) are the other controls. All are
   `transition`-class operator controls in the `switcher` domain, journaled
   but never undoable. A refused action refuses the whole GO.
+  A GO sent between two pictures counts its waits from the next one, the
+  first that can show it: `take`, `wait` 30, `take` keeps the first input on
+  Program for exactly 30 pictures, as an armed GO does.
 - Automation authority: a cue never acts with more authority than the
   session that fires it. Each cue action needs the permission of its
   direct command: `preview` needs `select_preview`; `audio_gain` and
@@ -1713,7 +1740,7 @@ control (OR-006).
       `endpoint`, `backup_endpoint`, `stream_key`, `video_bitrate_kbps`,
       `reconnect`);
     - for removal, a destination a cue list starts or stops
-      (`stream_in_use`).
+      (`cue_reference`).
 - The snapshot adds `stream_targets`, a comma-separated list of
   `<target>~<name>~<protocol>~<endpoint>~<backup>~<output>~<startup>~<kbps>~<reconnect>~<has_key>~<ladder rungs>`
   in authored order.
@@ -1748,7 +1775,8 @@ local audio output device at its own level and mute, independent of Program.
 - `payload=audio_monitor_level` (`gain_millidb` -96000..=24000, `muted`
   `0|1`) moves the headphone feed's level. It is a live audio operation:
   never recorded, never undone, never padlock-guarded. It changes neither
-  Program, recordings, streams, nor the monitor meters.
+  Program, recordings nor streams. The `monitor` meters follow it while the
+  server has a headphone device.
 - Both are announced by `event=audio_mixer_changed` with
   `operation=audio_monitor_device|audio_monitor_level` and the same fields.
 - The snapshot adds `audio_monitor=<device>~<gain_millidb>~<muted>` after
@@ -1889,7 +1917,13 @@ PIN.
   cookie. The encoder writes one-second H.264/AAC HLS segments into a
   private temporary directory, so the delay is a few seconds. A change of
   source or PIN, or disabling, ends every session. A viewer is a session
-  that fetched media within ten seconds. Every request must carry one
+  that asked for media, or whose connection took bytes of it, within ten
+  seconds. In a full house two kinds of viewer give their place to the next
+  who asks: first one that has finished no whole segment for 30 seconds since
+  it took the place, then the quietest of an address that has at least two
+  places more than the newcomer's. With a place free nobody has to go. Who
+  has lost its place gets `503` like any other while the house is full, and
+  keeps its cookie. Every request must carry one
   `Host` naming an IP address, `localhost`, a single-label name, or a name
   under `.local`, `.lan`, `.home.arpa`, `.internal`, or `.localhost`
   (optionally with a port); any other is refused `421 Misdirected Request`
@@ -2002,7 +2036,7 @@ Protocol 2.60 lets a cue run a project script (RC-011, RC-017).
   `0`, or with a non-canonical id is malformed. The script must exist: a
   list naming an unknown script is refused `not_found` (reason
   `unknown_id:script:<id>`), and `script_remove` of a script any cue list
-  runs is refused `conflict` with field issue `script:script_in_use`
+  runs is refused `conflict` with field issue `script:cue_reference`
   (remove the step first; editing the script stays allowed).
 - Semantics: the step runs the script in the `script_run` sandbox on the
   frame the step runs (the GO's frame, or a wait's due frame for an
@@ -2675,11 +2709,29 @@ generic paged-input step.
   a host path there refuses the record.
 - `page_navigate` with `input` and `action=next|previous|first|last`, or
   `action=goto` with a zero-based `page`, steps a paged input; it is a live
-  operation (switcher authority) realized on the next frame, and answered by
-  the durable event `page_navigated` (`input`, `frame`, `action`[, `page`]).
-  Next and Previous wrap when the slideshow loops. A cue action
-  `page.<input>.<next|previous|first|last>` or `page.<input>.goto.<page>`
-  steps it from a cue list.
+  operation (switcher authority) realized on the next frame. No event tells a
+  client that a page turned, whoever turned it: `paged_page_request` with
+  `slide` asks for the page on air (Studio's presenter page and the web
+  presenter poll it, `freemix-cli page INPUT show` asks once).
+  Next and Previous stop at the first and the last page, also when the
+  slideshow loops. A script turns pages with `page_next`, `page_previous`,
+  `page_first`, `page_last` and `page_goto`; a cue step (`page` with a
+  zero-based page) and a shortcut step (`goto` or `first`) go to one page.
+  Scripts, cues and shortcuts need the right of the media transport. Accepted
+  means that the turn is ordered: the picture reader carries it out before
+  its next picture, in the given order, and two orders on one frame are two
+  turns. An order waits up to 300 frames for a slideshow that still loads.
+  After that, or when its input is closed, removed or no slideshow any more,
+  the order is dropped. The first drop of an input writes one line in the
+  daemon's log, and `notice` of the slide says "a page turn came too late and
+  was dropped" until a page of that input turns again. An order
+  is not saved, so no restart turns a page again, and one that was accepted
+  just before a crash is lost. Any other input is
+  refused `invalid_command` (field `input`, `not_a_slideshow`), a closed one
+  as `conflict`. A shortcut step with `next`, `previous` or `last` is refused
+  `unsupported_command` when it is saved: let the shortcut run a script. An
+  input that a cue's page step names cannot be replaced by anything but a
+  slideshow (`conflict`, `cue_reference`).
 - A snapshot's `still_states` (0 to 256) announces one `still_state` per
   image and slideshow input, in input order, after the `shortcut_state`
   records: `revision`, `input`, the source fields as above, and the page
@@ -2842,7 +2894,9 @@ drift-correcting resampler and keeps its pictures following that audio.
   milli-ppm within ±10⁹ (a positive correction consumes the source
   faster, so the resampling ratio is `input_hz / output_hz × (1 +
   correction)`); the backlog and its target are microseconds of source
-  audio; the counts are read-side hard resyncs, underruns, overruns, extra
+  audio, the target being the one the loop steers to at that moment; the
+  counts are read-side hard resyncs, underruns (pulls that found too few
+  samples, whether they broke off or were read up to 2 per cent slower), overruns, extra
   pictures dropped and pictures repeated to follow the audio, and
   connections. Anything else is refused.
 - Native `freemixd` builds it at most once a second while any live source
@@ -2887,16 +2941,15 @@ shows a PDF or a presentation one page at a time, stepped with the generic
   replaces an input's whole status on every record.
 - `page_navigate` on a document input (the same command, operator class,
   and refusals as a slideshow step) moves its page at once: journaled but
-  not undoable, and not padlocked, and answered by `paged_changed` instead
-  of `page_navigated`. It resolves against the page count, clamping at both
+  not undoable, and not padlocked, and answered by `paged_changed`. It
+  resolves against the page count, clamping at both
   ends (a document never wraps); a page that does not move is still
   accepted. An input that is neither a slideshow nor a document is refused
   `invalid_command` (field `input`, `not_paged`); a document whose count is
   not known yet is refused retryable `unavailable` (field `input`,
   `pages_unknown`). Pages are counted from 1 to 10,000. The page is saved
-  with the project and restored on restart. A cue action
-  `page.<input>.<action>` steps a document the same way when its cue fires,
-  and an input a cue steps must stay a slideshow or a document.
+  with the project and restored on restart. Scripts,
+  cues and shortcuts turn the pages of slideshows only.
 - The page count, title, and notes come from the asset's bytes only (a PDF
   is parsed; a presentation package's XML is
   read, counting hidden slides), so journal replay resolves every page step
@@ -3712,6 +3765,30 @@ schema 77).
   and the list keeps its length; an item shorter than its transition steps
   on its first played frame after the first. The last item of a list that
   does not loop still plays to its end.
+- An input trigger's playback time and time remaining count within the
+  active item of a list, in program frames from its in mark. A time
+  remaining that the item has not reached when the list goes on by itself
+  fires then, once: it lies inside the transition, or the file is shorter
+  than it states. An operator's step drops it. An item of unknown length
+  has no time remaining. What a trigger does belongs to the item it fired
+  for: once the list has left that item, by itself or by a command, a Next,
+  Previous or Restart of the same list in the trigger's shortcut, or in a
+  cue it starts at once, is left out, and the other steps are done. So "10
+  frames before the end: Next" plays every item once. A shortcut with
+  nothing else in it is not fired then and makes no revision. A script and
+  the steps of a cue after a wait act as they are written. A Restart so
+  cannot repeat an item from inside its transition. A Pause is not left
+  out: at the hand-over it stops the item that has just begun.
+- A list's own change of item is written like a command. While commands
+  wait for a slow disk it goes after those that were in the queue when the
+  item ended, and before all that came later. A command that stops the list
+  in between, such as a Pause, ends that wait.
+  In the frame of its turn it also goes before cues, scripts, trigger rules
+  and feeds. A Next that comes while the last picture stands goes after that
+  change and is a second step: it skips an item that nobody saw. With an
+  `expected_revision`, as Studio's Next has it, it is refused instead. The
+  HTTP API without `expected_revision`, and a shortcut fired without one,
+  have no such protection.
 - The native daemon composites the outgoing and incoming decoders on the
   CPU into the list input's picture and mixes their sound with the
   transition's gains; the next item's file is opened ahead (prefetched) so
@@ -4186,6 +4263,14 @@ Protocol 2.106 adds instant replay (OR-012, schema 82): the
   `live_frame`, `mark_in`, and `mark_out`, and the `recorded`, `events`, and
   `players` lists. `replay_status_request` (`request_id`) asks for one and
   echoes the `request_id`.
+- A row of `recorded` has `stopped` when the input's own `--replay-camera-dir`
+  is why its pictures are not, or not all, recorded: `disk_gone` (missing or
+  another one), `disk_hangs` (it does not answer), `disk_full` (its file system
+  is below the reserve or refuses for want of room), `disk_fails` (any other
+  error, or its free space cannot be measured) or `disk_slow` (it takes pictures
+  slower than they come). The other inputs are not affected. It is absent as
+  soon as every picture is stored again, and some seconds after the disk is well
+  if the input sends none.
 - A shortcut key's `scope` may also name the `replay` panel, as in
   `F9@replay`; it answers only while the Replay panel has the console's focus.
 - Durability (schema 82): `project.json` gains `replay` (`sources`,
@@ -4454,15 +4539,18 @@ schema 88).
 Protocol 2.117 adds a deinterlace layer effect (schema 89).
 
 - `deinterlace` joins the layer effect kinds after `flip` (kind byte 5 in
-  the binary layout), with one parameter `0..=2`: 0 blends each line pair
+  the binary layout), with one parameter `0..=3`: 0 blends each line pair
   (both lines become `(a + b + 1) / 2` per channel, alpha included), 1
   keeps the top field and 2 the bottom field (each line shows the even or
-  odd line of its pair); a last unpaired line stays. The native
-  compositor matches the CPU reference as closely as the other effects.
+  odd line of its pair); a last unpaired line stays. 3 is the adaptive
+  mode, which vMix's Deinterlace switch selects too; "Protocol 2.201" says
+  what it does. The native compositor matches the CPU reference as closely
+  as the other effects.
 - Durability (schema 89): a layer effect may be `deinterlace`; schema 88
   projects are refused.
 - Studio's EFFECTS inspector offers Deinterlace with a Fields choice
-  (Blend fields, Top field, Bottom field), with English and Spanish help.
+  (Blend fields, Top field, Bottom field, Motion adaptive), with English
+  and Spanish help.
 - 2.116 is refused.
 
 Protocol 2.118 adds Master plus seven aux buses A–G to the live mix
@@ -5021,6 +5109,17 @@ realized Program/Preview tally borders, the wall clock in UTC, and stereo
 meters from persisted strip gain, mute, and balance. An unconfigured slot is
 refused with `not_found`; `freemix-cli remote-multiview-frame` fetches one live
 frame and writes it as PNG or PPM.
+A picture is the wall of the engine frame that it names: sources, labels and
+tally are those that every output shows on that frame. The daemon draws walls
+within a frame only. A request gets the newest frame's wall if that is drawn
+already and nothing has been changed since, and otherwise waits for a coming
+frame; a command that has landed in between is never seen in it early, and one
+frame number never stands for two different pictures of one wall at one size.
+One frame draws at most two walls for clients, each size once, and fewer while
+the show is short of time. The rest wait their turn, oldest first; until then a
+client keeps the last picture it got, whose number says how old it is. A
+session that asks for the same wall again while it waits is answered for its
+newest request only.
 
 Protocol 2.185 adds multiview click/touch-to-Preview dispatch and explicit
 multiview request authorization (SW-011): `multiview_request` gains
@@ -5447,9 +5546,77 @@ implementation).
 Protocol 2.201 is open: it collects the parts that missed 2.200 (Blood
 implementation). Each part adds its sentence here when it lands.
 
+- Parameter 3 of the layer effect `deinterlace` keeps its name and number
+  and changes its picture. It keeps the top field on its lines. A line of
+  the bottom field stays where both fields fit together. Where they are
+  combed, its pixels that stick out from the lines above and below by more
+  than 4 codes and a sixteenth of the gap between those two become their
+  mean. Combs are found for groups of eight pixels from the five lines
+  around them, by comparing the differences between the fields with those
+  inside each field.
+- What parameter 3 is for: interlaced pictures with fine detail that stand
+  still or move fast. What it is not for: slow vertical movement, such as a
+  roll of credits; use parameter 1 there. The effect sees one picture only,
+  in which a movement of one line for each field looks like still detail, so
+  combs stay. For the same reason a still slanted hairline and a still
+  pattern of alternating single lines are taken for combs and look broken.
+  Where such hairlines stand still around a small thing that moves slowly,
+  the picture can be worse than without any deinterlacing; use no
+  deinterlacer there. A faint still level line can flicker a little under
+  noise of two codes or more.
+- CHANGED: of a USB camera (`--ptz-uvc`) a row of the PTZ desk says `resting`
+  only while nothing was sent to it yet, or if its readings were seen to
+  follow its motor on every axis that was sent anywhere. Any other one may
+  just repeat the last order. For it `settled` means that no order waits and
+  that a motor of 5 degrees a second (or one that crosses the range of a lens
+  in 12 seconds) has had the time to carry out what was sent, and `position`
+  is the last order. Until then both are absent. Such a camera is driven at
+  10 degrees a second at most and takes orders without `resting`. Network
+  cameras are unchanged, except that `settled` never comes without `resting`.
+- `WireDesignKind.Ticker` may carry `roll` with `once`, left out for a crawl;
+  `right` must then be false. The text wraps at the width of the element's
+  box, enters at its lower edge at `at_ms` and moves up at `speed`. With
+  `once` false it comes again after its own height, that of the box and `gap`.
+  With `once` true it leaves the box empty and the overlay stays on. The
+  height counts everything drawn: outline, shadow and letters that reach out
+  of their lines. A roll shows one field, so at most 4,096 characters (Unicode
+  code points). All fields of a title together hold 12,288 bytes, so a text of
+  only four-byte characters stops at 3,072. `fit_min`, `max_lines` and the
+  vertical alignment do not apply to it. An older program shows a roll as a
+  crawl to the left.
+- A roll starts with the first frame that shows its title on a Program: on the
+  bus of any bank, on an overlay, or routed to an output by itself, also
+  inside a scene or under another input's name. Everywhere else, as in Preview
+  and on a multiview, it stands at its start, where the box is still empty.
+  Off and on again starts it from the top. A roll on bank 2 may be over before
+  bank 2 is cut to Main. `at_ms` counts from that start. A title in the clip
+  of a Stinger goes by the clip's time.
+- A new `speed` of a roll on Program counts from the place it has reached. A
+  roll moves by whole pixels of the title. It is clean when the title is as
+  large as the show and is shown at full size; any other size is scaled
+  afterwards, and the roll can shimmer. A repeating roll moves to another
+  place when its text or box gets another height or its gap changes. One that
+  is set to run one time after its first round is over.
+- `InputAvailabilityMessage.ended_rolls`, left out when empty, names the
+  titles on a Program whose rolls with `once` have all gone through. The
+  empty overlay stays on until somebody or a cue takes it off; no cue, agent,
+  web page or vMix client is told.
+- A title text over 4,096 characters is refused with the issue
+  `text_too_long` (before, `invalid_title_command` or
+  `invalid_design_command`) and a message that names the limit. Nothing is
+  cut. A text from a data feed has the same limit in characters, not bytes.
 - A virtual input may include `WireInputSource.Virtual.camera` with
   `WireCameraPlace.At` on creation to save its position in one edit with an
   expected revision, without moving the camera or writing a hardware preset.
+- `LiveLanStatus.load` is present only while LiveLAN is live. `sent_kbps` is
+  measured over the last `window_ms`: media bytes given to all viewers'
+  connections, without HTTP and TCP headers. `planned_seat_kbps` and
+  `planned_full_kbps` are calculated from the rates of LiveLAN's encoder, for
+  one viewer and for `max_viewers`. `turned_away` counts the addresses that
+  found every place taken since LiveLAN was switched on, each once and at most
+  256. `viewers` has at most 32 rows of `number` (nonzero, never used twice
+  while the daemon runs), `sent_kbps`, `skipped` (segments the viewer jumped
+  over) and `quiet_ms`. No address, cookie or PIN is in any of them.
 - `BrowserOrder.Controls { device, enabled }` names a live page by run, input,
   source generation and nonzero page number. An operator or administrator
   outside the web interface may disable or restore `Keyboard` or `Mouse` only
@@ -5457,6 +5624,20 @@ implementation). Each part adds its sentence here when it lands.
   `keyboard_disabled` and `mouse_disabled` (both default false). A blocked
   gesture returns `ControlsDisabled`. The restrictions survive a reload of
   this input and end with its launch grant.
+- Talkback posts of 40 and 60 ms get a queue of their own size, from the
+  longest post of the lease; posts of 20 ms keep theirs. `TalkDeskStatus` may
+  carry `mic_underruns`: ticks of the show in this lease that found too little
+  microphone sound, told only to the session that has the lease. The count
+  waits until the sound goes on where it stopped, so a pause of the client is
+  none, and neither is sound that the client left out or that the daemon refused
+  as `TooMuch`: the positions jump there. A `TalkLine` may carry `voice_underruns`: the same for that guest's
+  voice on this connection, while the microphone is on. A row of the relay's
+  `returns` in the media status may have `underruns`: how often the
+  loudspeaker of that capture node found too little sound since the node began,
+  as it says once a second. The statistics page has both for every session:
+  `sound.output_underruns` with the subject `node.output.N`, N being the output
+  that the node plays, and `sound.talk_underruns`, the microphone's count of
+  all leases since the daemon began.
 - Optional HAP or DXV station rows name the codec, full canvas and rational
   show rate in `subject`. Rehearse a plain Program or Preview scene with
   distinct full-size readers and translucent upper layers. `texture.layers`
@@ -5479,6 +5660,13 @@ implementation). Each part adds its sentence here when it lands.
   (advanced between samples and still accepting work) and
   `encoder.hardware_draining` (stopping), with `encoder.hardware_limit`
   unavailable when the device session limit cannot be measured.
+- A Stinger row of a snapshot or a status sample can have `clip`, only while a
+  preloaded slot is not ready: `Loading` with `frames` read so far and `of`,
+  about how many the file has (0 if that is not known), or `Refused` with
+  `fault`: `Capacity`, `TooLarge`, `NotFound`, `Denied`, `Unsupported`,
+  `Empty`, `Damaged`, `Changed`, `Failed`, or `Offline` with the `reason` of
+  the input's availability. `readiness` stays `Missing` meanwhile, because the
+  fallback for missing media applies. Durable events never carry `clip`.
 - On a running local `pipewire/NAME` video bridge the optional daemon
   report field `device_ports[].device.transport` is `pipewire_shm` for a
   negotiated PipeWire shared memory connection. A `syphon/NAME` bridge
@@ -5490,7 +5678,22 @@ implementation). Each part adds its sentence here when it lands.
   with `label`, `fps_num` and `fps_den`, and ISO session files can list
   `source_timecodes` with the same `timecode` for the first of consecutive
   camera labels from session offset `start` to `end` exclusive, preserving
-  the shared recording and EDL clock.
+  the shared recording and EDL clock. Within a run the label moves on at the
+  camera's rate: `floor((n * N + P) / D)` labels after the first at offset
+  `start + n`, where `N/D` is `fps_num/fps_den` of the run divided by that of
+  the session, in lowest terms. For a camera slower than the session `P` is 0
+  if the remainder of `D/N` is more than half of `N`, otherwise `N - 1`. For
+  any other it is 0 if the remainder of `N/D` is at most half of `D`,
+  otherwise `D - 1`. So equal rates advance by one label, 50 in 25 by two, and
+  a camera of 25 in 50 has each label for two offsets. Both rates are in the
+  manifest: a reader that adds one label for each offset is right only where
+  `timecode.fps_num/fps_den` equals the manifest's `fps_num/fps_den`.
+  `source_timecodes_known_to` beside the list is the offset from which labels
+  may be missing in it, because the list was full or the file is not confirmed
+  so far. Without it every label up to the file's end and `gaps_known_to` is
+  listed. A file whose `frames` is null makes no claim about labels, and after
+  an interruption the repaired entry has `source_timecodes_known_to` at its
+  start.
 - A running bridge reports `device_ports[].device.reference` as `unknown`
   after three seconds without device status, even if pictures continue.
   For an external reference, missing or expired status or an explicit
@@ -5501,9 +5704,21 @@ implementation). Each part adds its sentence here when it lands.
   the encoder was behind. `missing` counts omitted or unconfirmed frames
   and optional `cut_by` identifies the latest file failure. A repeated
   frame can also belong to an interrupted file. Disk writer losses stay
-  in `take.lost_frames`. Program format tokens `ffv1-422`, `dnxhr-hq` and
+  in `take.lost_frames`. `dropped_frames` less `repeated` is what no file
+  was given; the rest of `missing` was given to a file that failed. A take
+  that ends while it waits for its next file (a stop, a new start, a retry,
+  a failure for good or the end of the daemon) counts the ticks of that
+  wait. What follows a failure for good is not counted. Ticks that the
+  show skipped just before a stop are missing from no file. The media
+  status of a recorder adds `earlier_takes` with `dropped`, `repeated`,
+  `silent` and `disk_lost` of the takes before this one.
+  Program format tokens `ffv1-422`, `dnxhr-hq` and
   `mpeg2-422` request 8-bit 4:2:2 video and 24-bit PCM in Matroska. The
-  MPEG-2 profile uses independent progressive pictures.
+  MPEG-2 profile uses independent progressive pictures. `prores-lt`,
+  `prores`, `prores-hq` and `dnxhr-hqx` request 10-bit 4:2:2 and 24-bit PCM
+  in QuickTime MOV (`container` is `mov`), which `dnxhr-hq` also accepts.
+  Optional `mix_depth` is the depth of the mix when it is below the `depth`
+  of the file.
 - A `graphics` MIDI surface button uses the fixed target
   `visual.SCENE.LAYER.KEY.INDEX.MILLIONTHS`. Only a native Admin session
   may assign that device role or bind such a target through SurfaceDesk.
@@ -5514,6 +5729,23 @@ implementation). Each part adds its sentence here when it lands.
   respects edit locks and fails if the selection or control changed.
   Shortcut summaries use `visual`. Cue sheet agent steps use `kind=visual`
   and the same fields, with decimal strings for the two IDs.
+- `CueEditStep` and the steps a shortcut saves gain `Preview { input }`,
+  `OverlayOff { channel }` and `FadeToBlack { active, duration_frames }` (1 to
+  3600 frames; `active` false comes back from black). Each is the operator's
+  command of that name with its refusals and needs that command's right. Only
+  `Preview` is milder: with a mix at rest, an input that is on Preview already
+  is accepted and nothing changes. An
+  overlay goes with its channel's saved transition, and a channel that is off
+  already refuses the step (`overlay_off`) and with it the whole GO. For the
+  later steps of the same cue or shortcut the target `Preview` is the input
+  the step selected. Shortcut summaries and previews of a GO use the steps
+  `Preview`, `OverlayOff`, `ToBlack` and `FromBlack`. A previewed step can
+  carry the overlay `channel` it changes, and each previewed picture says
+  with `black` whether Program is black or on its way there. A saved shortcut
+  still holds no wait: a timed sequence is a cue or a script.
+  A build from before this addition cannot read a snapshot that contains one
+  of the new steps, so it cannot connect to such a show, although it says
+  2.201 too.
 - A saved or wire scene layer can carry `modulation`, edited with
   `WireLayerChange.Modulation { settings }` (null clears it) and returned
   in scene order as optional `modulations` entries with `layer` and
@@ -5546,6 +5778,41 @@ implementation). Each part adds its sentence here when it lands.
   input ID in decimal at capture time (the requested ID for an input
   still), alongside `X-FreeMix-Frame` and `X-FreeMix-Revision`. A
   transition can swap inputs without advancing the revision.
+- A highlight reel holds up to 256 clips (64 before); the longest fits one
+  line. `ReelClip.sound` is `false` when the clip's own sound is off, and
+  absent in a status otherwise. In `Edit` and in the clip change `Replace`,
+  absence keeps what a known clip has; a new clip, and every clip of `Set`,
+  is on without it. The clip change `Sound { on }` switches one clip.
+- `ReelSpec.sound` says where the clips' sound comes from: `Angle` (each
+  clip's own, and what absence means), `Input { input }` or `Off`.
+  `ReelOperation.Sound { edit: { reel, fingerprint, sound } }` changes it
+  alone; `Edit` keeps it and `Set` replaces it. Both choices are part of the
+  reel's fingerprint. The input must be an angle of the event of every clip
+  whose sound is on. Otherwise the change is refused with `sound_missing`,
+  which names the event. An export is refused with the same code when an
+  event has lost that input since or its sound has a gap. No clip is made
+  silent instead: a running export whose chosen sound cannot be read, because
+  its file is gone or its decoder fails, ends as failed and names the event.
+  Not noticed are damaged packets that the decoder passes over and a file
+  whose sound ends before its pictures: there the movie is silent.
+- In exports and on replay decks a clip's sound comes up and goes down in
+  20 ms, or in one tick on a deck where a tick is shorter, wherever it starts
+  or stops against silence or another sound. This lies inside the clip's own
+  time. Exports with pitch-corrected sound blend one sound into the next in
+  20 ms instead. A deck that is paused, stopped or cued by hand cuts at once.
+- `ReelOperation.Export.fingerprint` (optional) is `ReelSpec.fingerprint` of
+  the reel that is meant. With one, an export of any other content is refused
+  with `reel_changed`. A client that makes a reel sends `Edit` with base `New`,
+  which is refused with `reel_exists` if another client took the ID. Changes
+  of reels do not move the project's revision, so `expected_revision` does not
+  protect a `Set`.
+- HTTP `/api/status` carries `top_input`, the highest input ID that the show
+  ever used, also of an input that was removed or whose creation was undone. A
+  new input takes a higher one, since the show refuses a used ID; 0 comes from
+  a daemon that does not say. An input in `/api/status` and `/api/inputs`
+  carries `look` and `shows` only when it is a virtual one: `look` is its whole
+  look in the form that `InputCommand` `Look` takes, and `shows` is the ID of
+  the input whose source it shows in the end.
 
 - `StillRequest { request_id, name, input?, retry_key? }` asks for a lossless
   PNG of Program, or of `input`, in the folder that the daemon was granted;
@@ -5579,14 +5846,34 @@ implementation). Each part adds its sentence here when it lands.
   optional `tempo` reports the beat, bar, phrase, phases and position
   on its frame, along with MIDI lock and loss. Positions and phases use
   millionths. The server dates taps from the authenticated sender.
+  `Tap`, `Resync`, `Start`, `Continue` and `Position` put the beat where the
+  music was when the command arrived, up to 2 s before the picture on which
+  the journal has it.
   `Beat.Arm` requires the current revision and the direct target's
   permissions. A cut or fade takes the current preview. A clip restarts
   an open media input. A cue GO can contain immediate switcher and media
   steps, without timers, follow or nested steps. The daemon records the
   arm before it can fire. Its receipt gives the initial estimate. The
   optional `launches` reading gives the current frame estimate and the last
-  outcome. Firing is a live frame update. The next normal save or commit
-  captures the resulting project state. No launch resumes on restart.
+  outcome. Firing is a live frame update, without the disk. The next revision
+  tells it, whatever command that is: its batch carries first what the launch
+  did, as a take or a cue GO does (`desired_switcher`, `cue_changed`,
+  `media_changed`), with the Main buses as they are then. The `clock_changed`
+  event named `tempo` ends that part, and the command's own events follow it:
+  a client can tell a take of the launch from one of the command by the first
+  such event of the batch. That event alone does not prove a launch: an edit
+  or a gesture of the tempo and a clock named `tempo` send it too. If no
+  command comes
+  first, the daemon commits a revision of its own in the name of whoever armed
+  the launch, on the next frame that finds the journal free. Connected clients
+  follow and a restart opens on the realized Program. A crash between the beat
+  and that revision's record loses it: the restart then opens on the Program
+  from before the launch. The daemon's own record is a live operation: it ends
+  no pending launch, is no undo step and keeps redo. On a disk that fails it
+  is tried again, at first at once and then every 25 frames. An `Arm` that
+  names the revision before it is refused as `revision_conflict`; the client
+  reads the show and sends it again. A launch that only presses a grid pad has
+  no record. No launch resumes on restart.
   `Beat.Cancel` withdraws the pending launch. A changed binding, loss of
   sync or permission, a competing commit or a skipped frame can also
   disarm it. A missed launch cannot run late.
@@ -5621,7 +5908,18 @@ implementation). Each part adds its sentence here when it lands.
   packets, loss, resends, requests for a whole picture, and the line's rate);
   a call without one leaves it out. The health rule `SoundStopped`
   (`sound_stopped`) reports a stage of the sound path that hands nothing on;
-  the daemon's media status names the stage in `sound_stopped`.
+  the daemon's media status names the stage in `sound_stopped`. The alert's
+  `value_milli` is 1000 for such a stage, and 2000 if the show's own frame rate
+  is the cause: below 11.72 pictures a second the mixer can make no sound.
+- The health rule `TBarStuck` (`tbar_stuck`) is critical and counts T-bars whose
+  take or cancel from the fader of a control surface has been refused for three
+  seconds. It resolves when the show holds none of them any more, whoever ended
+  them; unplugging the fader does not resolve it.
+- With a control surface the statistics have two more counts since the start of
+  the daemon: `surface.dropped_presses` are button presses that were not carried
+  out because they had waited too long or were too many, `surface.dropped_pulls`
+  are pulls of a T-bar that began nothing because they had waited for more than a
+  second or Preview had changed meanwhile.
 - `StatisticsPage.picture` says whether the show is drawn in time: by how much
   the slowest frame in a hundred is over, the scene that costs most, and the
   smallest thing to take out. The time over is measured; what one part takes of
@@ -5640,6 +5938,35 @@ implementation). Each part adds its sentence here when it lands.
   the start of one tick to the start of the next in the last 60 seconds,
   whatever the show thread did in between.
 - 2.200 is refused.
+- An input that brings PQ or HLG pictures into a show that works in 8 bits
+  carries `hdr` in its `lifecycle`: `hdr_mapped` (converted for the show) or
+  `hdr_unmapped` (shown without conversion). Beside the second stands
+  `hdr_reason`: `filter_missing`, `table_failed` or `coding_unsupported`.
+  `InputAvailability.hdr` lists these inputs, each once, as `{ input, hdr }`
+  with `Mapped`, `FilterMissing`, `TableFailed` or `CodingUnsupported`. An input
+  that is closed, offline or not HDR has none of this, and neither has any
+  input of a linear show. No other words are taken, and no command carries
+  them.
+- A field of a mapping that is added while the daemon runs takes two optional
+  members: `fallback`, the text shown when the value is missing, or wrong under
+  `format` or `date`, and `rule`, the rule of the title data file with the same
+  words (GX-005). A field without them has the bytes it had. A rule that does
+  not fit answers `bad_mapping`. The offsets of `date` do not follow daylight
+  saving: after the clocks change, times that carry an offset are an hour wrong
+  until the mapping has its new `utc_offset`.
+- A mapping may hide elements of its title (GX-005). `FeedDeskBind.elements` lists
+  up to 64 of them: `element`, `column`, `hide_when` (`off`, the default, or
+  `on`) and `off_word`. A cell is off when it is empty, `false`, 0, an empty
+  list or `off_word`. An element that the title does not have answers
+  `bad_mapping`. `FeedDeskPreview.elements` says for each what the row would do
+  (`hides`, absent when it leaves it) and how the title is now (`hidden`). Its
+  `status` is `fallback` when the source has no such column, and `missing` when
+  the title has lost the element. The row is then written without the element, and
+  the mapping's `problems` have one with the `field` 0, the `status` `missing` and
+  the optional member `element`. If undo brings it back, it follows the newest row.
+  `TitleDesignReply.Elements` ends with `hidden`, the elements of the page that a
+  feed hides now, and `hidden_by`, the name of its mapping; `visible` stays what
+  the design says. All of these are left out when empty.
 - An operator says how an opaque web page is drawn (IN-013): the browser order
   `display` takes `auto`, `own` or `capture`, and the page's row tells with
   `display`, `display_reason` and `display_pin` how its pictures come now, why,
@@ -5648,6 +5975,66 @@ implementation). Each part adds its sentence here when it lands.
   often a fault made the page's helper start again, and `last_fault`, the word
   of the last reason (`[a-z_]`, 32 bytes at most), kept after the page plays
   again (IN-013). An operator's own starts do not count.
+- An input's offline reason may be `LoginRefused` (`login_refused` in a
+  catalogue row) or `CertificateUntrusted` (`certificate_untrusted`): the server
+  of a network source refuses the login, or shows a certificate that nobody this
+  station trusts vouches for (IN-015).
+- `FadeToBlackSettings { operation }` sets what Fade to Black does, and
+  `FadeToBlackSettingsChanged { settings }` (`fade_to_black_settings_changed`)
+  and `fade_to_black_settings` in every snapshot tell it whole: `excluded_outputs`
+  and `output_durations`, by output ID, and `curve`. The operations are
+  `fade_to_black_output` (`output`, `affected`), `fade_to_black_output_duration`
+  (`output`, `duration_frames` 1 to 3600, or null for the length of each fade) and
+  `fade_to_black_curve` (`Linear`, `EaseInOut` or `Smoothstep`). They are project
+  edits with undo that need `edit_project`, not `transition` as in 2.48; an
+  unknown output is `not_found`. A fade that runs keeps its length and curve.
+  An output left out keeps its picture and its sound, from the next frame; the
+  sound gets there within that frame, without a step. The sound of every other
+  output fades with Program. Its picture does so while it shows Program or, in a
+  grid, in the Program cells; mix 2 and up fade the picture in their own length.
+- A row of the script desk whose WebAssembly module could not be read just now
+  has the `issue` `script_module_unread` (RC-011), and `SetScript` names the
+  same word for `source`. The daemon reads the file again at growing intervals.
+  `script_module_damaged` is left for a file that was read and is not the
+  module.
+- `Ceiling` has two more kinds of output, `Headphones` and `Patch` (words
+  `headphones` and `patch`): the sound devices of the headphone bus and of the
+  output patch (AU-005). Neither takes a number. The four kinds before them and
+  their numbers are unchanged. A new show holds both to -1 dBTP; a project
+  without a row for them cuts what is over full scale, as before. The sound to
+  both devices is 73 samples later than in 2.200, with a ceiling or without, and
+  `in_flight_frames` of the media status counts them.
+- `monitor` of `audio_meters` is the sound that the headphones play: after their
+  ceiling or, without one, after the cut at full scale. A mix 6 dB over full
+  scale under a ceiling of -1 dBTP reads about -1 dB. Master and the inputs are
+  metered before every ceiling, because each recording and stream has its own.
+  While the headphones do not play, and without them, `monitor` is the level of
+  the bus, which can exceed unity.
+  Studio says CLIP from -0.1 dBFS on. Under a ceiling of exactly 0 dBTP the
+  sound is held at -0.1 dBTP, so Studio can say CLIP although nothing is cut.
+- `SetProjectGuides { guides }` (`set_project_guides`) replaces the safe-area
+  guides that the project draws for its operators, and `ProjectGuidesChanged
+  { guides }` (`project_guides_changed`) and `project_guides` in every snapshot
+  tell them whole: `action`, `title`, `center_4_3`, `center_16_9`, `center_9_16`
+  and `custom`, up to 8 different boxes of `x`, `y`, `width` and `height` in
+  hundredths of a percent, inside the picture. It is a project edit with undo
+  that needs `edit_project`. Operator pictures and displays with `show_guides`
+  follow; clean outputs and recordings never carry guides. `GET /api/status`
+  has the same `project_guides`, and the layer of `GET /api/monitor/guides`
+  names what it draws in `X-FreeMix-Guides`: `action`, `title`, `4:3`, `16:9`,
+  `9:16` and `box:X,Y,WIDTH,HEIGHT` in percent with a space between, or `none`.
+  A client marks the layer as current only while the two agree. The control room
+  page has the words in `guides` of `GET /room/state`, and asks for its layer
+  again when they change.
+- `TakeInput { input, kind, duration_frames, keep_preview }` (`take_input`) puts a named source
+  on Program in one revision, whatever stands on Preview: `kind` null is a cut
+  with `duration_frames` 0, otherwise it is an automatic transition of 1 to 3600
+  frames. The old Program goes to Preview, as with a cut. With `keep_preview`,
+  for a cut only, Preview keeps the source that stands there when the command is
+  carried out, in the same revision; if that is `input` itself, the old Program
+  takes its place. Left out it is false. It needs both
+  `select_preview` and `transition`, is refused while a transition or T-bar runs,
+  and changes no picture if Program names the source already.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
@@ -5720,6 +6107,43 @@ persistent TCP/tally model to FreeMix commands/events. It:
   loopback only until authentication exists; and
 - passes exact-current contract coverage for the persistent TCP command/response
   and subscription semantics.
+
+Subscription lines follow the show, which changes once the change is saved. No
+order is promised between them and the answer to a function; after `ER`, tally
+says what is on air. After an `ER` with `outcome unknown` the change may still
+come, with its tally, and a function of several commands can end in `ER` after
+its first command took effect.
+
+Known difference from vMix, for the safety of what is on air: `SetFader` remembers the
+T-bar that it moves. In vMix, by the descriptions of its users, the next value after
+somebody else has completed the T-bar mixes back towards the old picture, and 255 cuts to
+it; this was not tried on vMix itself. In FreeMix the rest of such a pull changes nothing:
+if somebody else finishes or cancels the T-bar, or another one takes its place, later
+values are answered with OK and not carried out until the controller sends 0 or 255, which
+itself does nothing either, or until 10 seconds pass without a value. The same 0 or 255
+sent again counts only from 10 seconds after the first one, however often it is sent; any
+other value counts at once. The daemon's log says so once for each pull. The limit is there because a client may also send one fixed
+value now and then. Its price: a hand that rests longer than 10 seconds half way brings
+the old picture back when it moves again. After the controller's own 0 or 255 everything
+is as in vMix: a value of 254 after 255 begins a new mix, nearly whole in the old picture.
+The memory belongs to the vMix listeners and console keys together, because a call does
+not say which controller sent it. The function over the daemon's own HTTP address keeps
+nothing between two calls, so it has none.
+
+A function that orders the ISO recorders or saves a live delay is answered when
+the outcome of its order is on the disk. It waits as long as other functions do:
+10 s, or 4 s for the key of a console. Nothing more is read from its connection
+until then, so a client that must cut while a clip is saved uses a second
+connection. A recording of a live delay ends when the
+order to save it is accepted, or when its outcome stays unknown. If the desk
+refuses the clip, the recording goes on, and a later stop saves all of it that
+the delay still holds; its `Duration` no longer ends it. While it is being saved,
+`VideoDelayStopRecording` and `VideoDelayStartStopRecording` are refused.
+
+The web address (`/api`, `/vmix`) serves one request at a time and does not wait
+for the disk. After `outcome unknown` the change may still be carried out: read
+the state before you repeat the request. A request of `/api` with the same
+`idempotency_key` can be repeated and acts once.
 
 This adapter is isolated from the native protocol and is not the basis of new
 features. FreeMix-only capabilities use a separate namespace and do not alter

@@ -6,6 +6,8 @@ namespace freemix.network
 
 /// How long to look for the other kind of media before going on without it.
 priv const RTMP_FLV_PATIENCE_MS: u64 = 2_000
+/// How long sound waits for a key frame of pictures that were announced. Then it goes on alone.
+priv const RTMP_FLV_BLIND_MS: u64 = 5_000
 priv const RTMP_FLV_JUMP_MS: u64 = 10_000
 priv const RTMP_FLV_BACK_MS: u64 = 5_000
 /// FLV readers take times as signed 32-bit numbers.
@@ -89,6 +91,32 @@ pub fn RtmpFlv.accept(mut f: RtmpFlv, event: RtmpIngestEvent) -> RtmpFlvPart fai
     }
 }
 
+/// A file of sound alone ends at the first key frame, and one with both begins. False for a picture that must wait for that.
+priv fn rtmp_flv_end_alone(mut f: RtmpFlv, keyframe: bool, now: u64) -> bool {
+    let .Some(shape) = f.shape else { return true }
+    if shape.video { return true }
+    if !keyframe || f.picture is .None {
+        f.skipped += 1
+        return false
+    }
+    f.restart()
+    f.waiting = .Some(now)
+    true
+}
+
+/// Begins a file of sound alone, if it is time for one.
+priv fn rtmp_flv_begin_alone(mut f: RtmpFlv, now: u64) -> Option<RtmpFlvPart> fails { RtmpMediaError } {
+    // Pictures decide the start if there are any.
+    let patience = if f.picture is .Some(_) { RTMP_FLV_BLIND_MS } else { RTMP_FLV_PATIENCE_MS }
+    if f.sound is .None || now.saturating_sub(f.waiting ?? now) < patience {
+        f.skipped += 1
+        return .None
+    }
+    let shape = RtmpFlvShape { video: false, audio: true }
+    let bytes = rtmp_flv_begin(mut f, shape, now)?
+    .Some(RtmpFlvPart { start: .Some(shape), bytes })
+}
+
 priv fn rtmp_flv_accept(mut f: RtmpFlv, event: RtmpIngestEvent) -> RtmpFlvPart fails { RtmpMediaError } {
     let part = RtmpFlvPart {}
     if event is .Video { timestamp, packet } {
@@ -103,6 +131,7 @@ priv fn rtmp_flv_accept(mut f: RtmpFlv, event: RtmpIngestEvent) -> RtmpFlvPart f
             return part
         }
         let .Nalus { keyframe, .. } = packet else { return part }
+        if !rtmp_flv_end_alone(mut f, keyframe, now) { return part }
         if f.shape is .None {
             let patient = f.sound is .None && now.saturating_sub(f.waiting ?? now) < RTMP_FLV_PATIENCE_MS
             if !keyframe || f.picture is .None || patient {
@@ -127,14 +156,8 @@ priv fn rtmp_flv_accept(mut f: RtmpFlv, event: RtmpIngestEvent) -> RtmpFlvPart f
             return part
         }
         if f.shape is .None {
-            // Pictures decide the start if there are any.
-            if f.picture is .Some(_) || f.sound is .None || now.saturating_sub(f.waiting ?? now) < RTMP_FLV_PATIENCE_MS {
-                f.skipped += 1
-                return part
-            }
-            let shape = RtmpFlvShape { video: false, audio: true }
-            part.bytes = rtmp_flv_begin(mut f, shape, now)?
-            part.start = .Some(shape)
+            let .Some(begun) = rtmp_flv_begin_alone(mut f, now)? else { return part }
+            part = begun
         }
         if now < f.base || f.sound is .None {
             f.skipped += 1

@@ -8,7 +8,8 @@
 #mac hui_reference.sh mac_sitting.sh browser_mac.sh
 # needs: what the machine must offer: quiet (nothing beside it, its numbers judge), kernel (modules or block devices), desktop (a
 #   graphical session), cores32 (32 cores; with fewer the script may say "NO VERDICT: why" and end with 75, which is no pass),
-#   chromium, vulkan (a driver). May be left out. A script that misses something prints "NEEDS what" and ends with 77.
+#   chromium, vulkan (a driver), root (many older rows leave it out; their scripts say it). May be left out. A script that misses
+#   something prints "NEEDS what" and ends with 77.
 # script: a name in this directory, and its arguments if it has several modes.
 #script	executables	packages	seconds	features	area	kind	needs
 capture_node_smoke.sh	freemix-capture-node	-	30	IN-012	capture-node	check	-
@@ -30,9 +31,11 @@ journal_crash.sh	freemix-journal-probe	-	50	RC-012	persistence	check	-
 journal_errors.sh	freemix-journal-probe	strace	30	RC-012	persistence	check	-
 journal_order.sh	freemix-journal-probe	strace	30	RC-012	persistence	check	-
 schedule_cues.sh	freemixd,freemix-cli	-	30	RC-017	schedule	check	-
+script_pages_daemon.sh	freemixd,freemix-cli	-	900	RC-010,RC-017	scripts	check	-
 schedule_restart.sh	freemixd,freemix-cli	-	140	OR-015	schedule	check	-
 schedule_zones.sh	freemixd,freemix-cli	-	30	SW-013,OR-015	schedule	check	-
-stats_daemon.sh	freemixd,freemix-cli	openssl	30	RC-015	statistics	check	-
+# stats_daemon.sh needs root for one private mount and nothing else: FM_E2E_SUDO_MOUNT=1 lets it ask `sudo -n` for that. Without it the script judges the rest and ends with 77.
+stats_daemon.sh	freemixd,freemix-cli	openssl	30	RC-015	statistics	check	root
 capacity_daemon.sh	freemixd,freemix-cli	-	360	RC-015	statistics	check	-
 picture_figures.sh	freemixd,freemix-cli	-	900	RC-015	statistics	check	-
 stats_survey.sh	-	-	30	RC-015	statistics	survey	-
@@ -42,6 +45,8 @@ recorder_late.sh	freemixd,freemix-cli	-	240	OR-001,OR-003	recorder	check	-
 recorder_late.sh load	freemixd,freemix-cli	-	900	OR-001,OR-003	recorder	check	quiet
 key_fill_load.sh	freemixd	-	60	GX-009	recorder	check	quiet
 record_disk.sh	freemixd,freemix-cli	-	170	OR-001,OR-002,OR-003	recorder	check	kernel
+record_movie.sh	freemixd,freemix-cli	-	900	OR-001	recorder	check	kernel
+record_movie.sh 1080	freemixd,freemix-cli	-	900	OR-001	recorder	check	quiet
 ladder_daemon.sh	freemixd	-	210	OR-007	outputs	check	-
 srt_daemon.sh	freemixd	srt-tools,mediamtx	430	IN-017,OR-009	network-inputs	check	-
 srt_rendezvous.sh	-	srt-tools,libsrt-openssl-dev,gcc,make,ffmpeg-source	130	IN-017	network-inputs	survey	-
@@ -50,6 +55,7 @@ url_input_probe.sh	-	-	30	IN-015	network-inputs	survey	-
 url_impair.sh	freemix-source-probe	mediamtx	220	IN-015,IN-016	network-inputs	check	-
 url_login.sh	freemix-source-probe	mediamtx,openssl	50	IN-015,IN-016	network-inputs	check	-
 url_secret_daemon.sh	freemixd,freemix-cli	mediamtx	30	IN-015	network-inputs	check	-
+converter_wall.sh	freemixd,freemix-cli	libreoffice-impress-nogui,poppler-utils	60	IN-014	presentations	check	-
 presentation_input.sh	freemixd,freemix-cli	libreoffice-impress,python3-uno,python3-pptx,python3-numpy,python3-pil,poppler-utils,mupdf-tools,fonts-dejavu-core	190	IN-014	presentations	check	-
 still_reference.sh	-	python3-pil,python3-numpy,python3-tifffile,liblcms2-2,libtiff-tools,imagemagick,icc-profiles-free,colord-data	30	IN-008	stills	check	-
 svg_reference.sh	freemix-svg-probe	librsvg2-bin,fonts-dejavu-core	30	GX-008	titles	check	-
@@ -65,7 +71,8 @@ wasm_spec.sh	-	wabt	30	RC-011	scripts	survey	-
 wasm_compilers.sh	-	clang,lld,wabt,nodejs,npm	30	RC-011	scripts	survey	-
 surface_kernel.sh	-	-	30	RC-005	surfaces	survey	kernel
 surface_raw_midi.sh	freemix-surface-probe	-	40	RC-005	surfaces	check	kernel
-lighting.sh	freemixd,freemix-cli	-	30	VJ-008	surfaces	check	-
+lighting.sh	freemixd,freemix-cli	-	60	VJ-008	surfaces	check	-
+lighting_desks.sh	freemixd,freemix-cli	-	80	VJ-008	surfaces	check	quiet
 streamdeck_daemon.sh	freemixd,freemix-cli,freemix-surface-streamdeck	-	120	RC-005	surfaces	check
 web_operator_chromium.sh	freemix-web-probe	chromium	30	RC-007	web	check	chromium
 web_title_preview_chromium.sh	freemix-web-probe	chromium	140	GX-006	web	check	chromium
@@ -88,6 +95,7 @@ relay_seal.sh	freemix-capture-node,freemix-relay-probe	openssl	30	IN-012	capture
 relay_pictures.sh	-	-	90	IN-012	capture-node	check	-
 relay_x11.sh	-	xvfb,x11-utils,x11-xserver-utils,openbox,python3-xlib	40	IN-012	capture-node	check	desktop
 x11_capture.sh	freemix-desktop,freemix-screen-probe	xvfb,xterm,x11-utils,x11-xserver-utils,openbox,python3-xlib	60	IN-011	desktop	check	desktop
+x11_output.sh	freemixd,freemix-cli	xvfb,x11-xserver-utils,python3-xlib	900	OR-011	desktop	check	desktop
 screen_replace.sh	freemixd,freemix-cli,freemix-desktop	xvfb,xterm,x11-utils,openbox,python3-xlib	30	IN-011,IN-026	desktop	check	-
 pipewire_picture.sh	freemix-desktop	dbus,pipewire,pipewire-pulse,wireplumber,pulseaudio-utils,gstreamer1.0	30	IN-011	desktop	check	-
 pipewire_sound.sh	freemix-desktop	dbus,pipewire,pipewire-pulse,wireplumber,pulseaudio-utils	30	AU-011	desktop	check	-
@@ -105,7 +113,8 @@ mem_daemon.sh	-	-	270	-	daemon	check	-
 admit_sources.sh	freemixd,freemix-cli,freemix-omt-probe	-	60	IN-026	network-inputs	check	-
 agent_evaluation.sh	freemixd,freemix-cli	-	30	RC-008	agents	check	-
 pulse_channels.sh	freemixd	pulseaudio,pulseaudio-utils	60	IN-005,AU-003	audio	check	-
-audio_patch.sh	freemixd	dbus,pipewire,pipewire-pulse,wireplumber,pulseaudio-utils	30	IN-005,AU-003,AU-010	audio	check	-
+audio_patch.sh	freemixd	dbus,pipewire,pipewire-pulse,wireplumber,pulseaudio-utils	30	IN-005,AU-003,AU-010,AU-005	audio	check	quiet
+device_reserve.sh	freemixd,freemix-desktop	dbus,pipewire,pipewire-bin,pipewire-pulse,wireplumber,pulseaudio-utils	900	IN-005,AU-001	audio	check	quiet
 browser_display.sh	freemixd,freemix-cli,freemix-browser	chromium	90	IN-013	browser	check	quiet,chromium
 browser_input.sh	freemixd,freemix-cli,freemix-browser	chromium	50	IN-013	browser	check	quiet,chromium
 browser_pages.sh	freemixd,freemix-cli,freemix-browser	chromium	900	IN-013	browser	survey	quiet,chromium
@@ -116,9 +125,15 @@ browser_stuck.sh	freemixd,freemix-cli,freemix-browser	chromium	770	IN-013	browse
 catalogs_layout.sh	freemix-verify,freemix-web-probe	chromium	30	RC-016	languages	check	chromium
 catalogs_layout_daemon.sh	freemixd,freemix-cli,freemix-verify,freemix-web-probe	chromium	30	RC-016	languages	check	chromium
 deep_daemon.sh	freemixd,freemix-cli	-	80	SW-009	color	check	quiet
-fade_daemon.sh	freemixd,freemix-cli	-	20	SW-004	switcher	check	-
-vertical_daemon.sh	freemixd,freemix-cli	-	60	SW-015	switcher	check	-
+fade_daemon.sh	freemixd,freemix-cli	-	20	SW-004	switcher	check	quiet
+surface_parity.sh	freemixd,freemix-cli	-	900	SW-001	switcher	check	-
+overlay_outputs.sh	freemixd,freemix-cli	-	900	SW-005,SW-012	switcher	check	-
+overlay_turn.sh	freemixd,freemix-cli	-	900	SW-005	switcher	check	-
+multiview_walls.sh	freemixd,freemix-cli	-	900	SW-011	switcher	check	quiet
+wall_load.sh	freemixd,freemix-cli	-	600	SW-011	performance	check	quiet
+vertical_daemon.sh	freemixd,freemix-cli	-	240	SW-015,SW-014	switcher	check	-
 precompose_daemon.sh	freemixd,freemix-cli	-	60	SW-018	switcher	check	-
+layer_curve_daemon.sh	freemixd,freemix-cli	-	900	GX-011	titles	check	-
 modulation_daemon.sh	freemixd,freemix-cli	-	120	VJ-004,VJ-006	switcher	check	-
 grade_daemon.sh	freemixd,freemix-cli	python3-pyopencolorio	90	SW-019	color	check	-
 auto_key_daemon.sh	freemixd,freemix-cli	-	60	SW-008	keying	check	-
@@ -127,8 +142,9 @@ grade_daemon_linear.sh	freemixd,freemix-cli	python3-pyopencolorio	90	SW-019	colo
 grade_show_bench.sh	-	-	50	SW-019	color	bench	quiet
 hostile_access.sh	freemixd,freemix-cli	-	900	RC-008	hostile	check	-
 hostile_ports.sh	freemixd,freemix-cli	-	390	RC-008	hostile	check	-
+hostile_sources.sh	freemixd,freemix-cli	-	480	IN-015	hostile	check	-
 plain_places.sh	freemixd,freemix-cli	-	900	RC-008	hostile	check	-
-hostile_sources.sh	freemixd,freemix-cli	-	100	IN-015	hostile	check	-
+stream_gate_log.sh	freemixd,freemix-cli	-	60	IN-015	hostile	check	-
 hostile_text.sh	freemixd,freemix-cli	-	40	-	hostile	check	-
 keymap_daemon.sh	freemixd,freemix-cli	-	30	RC-004	surfaces	check	-
 omt_container.sh	freemix-omt-probe	clang,dotnet,libomtnet,libvmx,iproute2,avahi-daemon	30	IN-019	omt	survey	-
@@ -149,7 +165,8 @@ sip_interop.sh	freemix-sip-probe	baresip-core,linphone-cli,kamailio,sip-tester,s
 soak_show.sh	freemixd,freemix-cli	mediamtx	660	OR-006	soak	check	-
 telestrator_daemon.sh	freemixd,freemix-cli,freemix-web-probe	chromium	40	GX-007	web	check	chromium
 title_restart.sh	freemixd,freemix-cli	-	30	GX-006	titles	check	-
-web_room.sh	freemixd,freemix-cli,freemix-web-probe	chromium	50	RC-007	web	check	chromium
+web_room.sh	freemixd,freemix-cli,freemix-web-probe	chromium	90	RC-007,SW-014	web	check	chromium
+credit_roll.sh	freemixd,freemix-cli	-	80	GX-003	titles	check	quiet
 web_room_show.sh	freemixd,freemix-cli,freemix-web-probe	chromium	590	RC-007	web	check	quiet,chromium
 camera_intercom.sh	freemixd,freemix-cli	clang,dotnet,libomtnet,libvmx,iproute2,avahi-daemon	150	AU-008	omt	check	-
 intercom_daemon.sh	freemixd,freemix-cli	chromium,libnss3-tools	170	AU-008	guests	check	chromium
@@ -158,21 +175,27 @@ automix_daemon.sh	freemixd,freemix-cli	-	900	AU-007	audio	check	quiet
 clock_stream.sh	freemixd,freemix-cli	-	900	SW-013	switcher	check	-
 list_files.sh	freemixd,freemix-cli	-	30	IN-006	playback	check	-
 list_daemon.sh	freemixd,freemix-cli	-	900	IN-006	playback	check	quiet
+list_triggers.sh	freemixd,freemix-cli	-	900	IN-006,IN-027	playback	check	quiet
 slides_daemon.sh	freemixd,freemix-cli	-	900	IN-009	playback	check	quiet
 delay_daemon.sh	freemixd,freemix-cli	-	900	IN-022	playback	check	quiet
+live_lan.sh	freemixd,freemix-cli	-	900	OR-017	outputs	check	quiet
+live_lan.sh seats	freemixd,freemix-cli	-	900	OR-017	outputs	check	-
 delay_load.sh	freemixd,freemix-cli	-	900	IN-022	performance	bench	quiet
 ltc_tools.sh	-	gcc,libsndfile1-dev,ltc-tools-source	30	-	timecode	survey	-
 ltc_files.sh	freemix-ltc-probe	-	40	SW-013	timecode	check	-
 ltc_daemon.sh	freemixd,freemix-cli	-	130	OR-015,SW-013	timecode	check	-
 replay_library.sh	freemixd,freemix-cli	mediamtx	260	OR-013	replay	check	quiet
+replay_folders.sh	freemixd,freemix-cli	mediamtx,gcc	600	OR-012,OR-013	replay	check	quiet
 replay_roots.sh	freemixd,freemix-cli	-	120	OR-012,OR-013	replay	check	quiet
+replay_disks.sh	freemixd,freemix-cli	e2fsprogs	900	OR-012	replay	check	quiet,kernel
 replay_vmx.sh	freemixd,freemix-cli	-	900	IN-019,OR-016	replay	check	quiet
+replay_vmx_long.sh	freemixd,freemix-cli	-	900	OR-016	replay	check	quiet
 restart_daemon.sh	freemixd,freemix-cli	mediamtx	240	OR-001,OR-004,OR-007	daemon	check	-
 schedule_late.sh	freemixd,freemix-cli	-	300	OR-015	schedule	check	-
 stinger_paging.sh	freemixd,freemix-cli	-	50	SW-003	switcher	check	-
 stinger_replay.sh	freemixd,freemix-cli	mediamtx	900	SW-003,OR-013	switcher	check	quiet,cores32
 vet_daemon.sh	freemixd,freemix-cli	-	80	-	hostile	check	-
-confine_hostile.sh	freemix-confine-probe	-	60	-	hostile	check	-
+confine_hostile.sh	freemix-confine-probe	-	60	-	hostile	check	root
 program_child.sh	freemix-cli	-	120	-	hostile	check	-
 vet_files.sh	freemix-cli,freemix-rejoin-probe	-	120	-	hostile	check
 vet_files_bench.sh	freemix-cli	-	60	-	hostile	bench
@@ -191,12 +214,15 @@ ceiling_daemon.sh	freemixd,freemix-cli	-	900	AU-005,AU-010	audio	check	-
 ceiling_live.sh	freemixd,freemix-cli	-	900	AU-005	audio	check	-
 clock_daemon.sh	freemixd,freemix-cli	-	900	OR-015,SW-013	schedule	check	-
 beat_launch.sh	freemixd,freemix-cli	-	150	VJ-003	schedule	check	quiet
-clip_grid.sh	freemixd,freemix-cli	-	150	VJ-005,VJ-009	schedule	check	quiet
+clip_grid.sh	freemixd,freemix-cli	-	300	SW-003,VJ-005,VJ-009	schedule	check	quiet
 commit_cost.sh	freemix-journal-probe	-	900	-	persistence	bench	quiet
 daemon_power.sh	freemixd,freemix-cli	e2fsprogs	900	OR-003,RC-012	persistence	check	kernel
 daemon_start.sh	freemixd,freemix-cli	-	900	-	daemon	check	quiet
 data_agent.sh	freemixd,freemix-cli	-	900	GX-004,GX-005	data-feeds	check	-
+data_rules.sh	freemixd,freemix-cli	-	900	GX-005	data-feeds	check	-
+scoreboard_daemon.sh	freemixd,freemix-cli	-	900	GX-003,GX-005	data-feeds	check	-
 data_mysql.sh	-	mariadb,mysql	900	GX-004	data-feeds	check	-
+data_formats.sh	freemixd,freemix-cli	-	900	GX-004	data-feeds	check	-
 deep_islands.sh	freemixd,freemix-cli	-	900	SW-009	color	check	quiet
 doctor_tools.sh	freemixd,freemix-cli,freemix-desktop	chromium,libreoffice-impress,poppler-utils,pipewire,wireplumber,fontconfig,dbus	900	RC-015	agents	check	chromium
 group_daemon.sh	freemixd,freemix-cli	libnss3-tools	900	AU-001,AU-009	audio	check	-
@@ -232,8 +258,9 @@ replay_edl.sh	freemixd,freemix-cli	mediamtx,opentimelineio	900	OR-004,OR-013	rep
 replay_now.sh	freemixd,freemix-cli	mediamtx	900	OR-013	replay	check	quiet
 replay_speed.sh	freemixd,freemix-cli	mediamtx	900	OR-012,OR-013	replay	check	quiet
 replay_marks.sh	freemixd,freemix-cli	mediamtx	900	OR-013	replay	check	quiet
+reel_sound.sh	freemixd,freemix-cli	mediamtx	900	OR-013	replay	check	quiet
 replay_size.sh	freemixd,freemix-cli	mediamtx	900	OR-013,OR-016	replay	check	quiet
-replay_stall.sh	freemixd,freemix-cli	mediamtx,gcc	240	OR-013,OR-016	replay	check	quiet
+replay_stall.sh	freemixd,freemix-cli	mediamtx,gcc	420	OR-013,OR-016	replay	check	quiet
 rtkit_priority.sh	freemix-cli,freemix-desktop	pipewire,rtkit	900	IN-005,AU-003	desktop	check	-
 schedule_clock.sh	freemixd,freemix-cli	faketime,tzdata	900	OR-015,SW-013	schedule	check	-
 script_try_daemon.sh	freemixd,freemix-cli	-	900	RC-010	scripts	check	-
@@ -244,16 +271,26 @@ slow_disk.sh	freemixd	gcc	900	RC-012	persistence	check	quiet
 social_feed.sh	freemixd,freemix-cli,freemix-web-probe	inspircd	900	GX-010	data-feeds	check	-
 source_load.sh	freemixd,freemix-cli,freemix-capture-node	mediamtx,linux-perf	900	IN-015,IN-017	performance	check	quiet
 srt_latency.sh	freemixd,freemix-cli	-	900	IN-017	network-inputs	check	quiet
+replay_recorded.sh	freemixd,freemix-cli	mediamtx	180	OR-013,OR-012	replay	check	quiet
 stream_failover.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	OR-005	outputs	check	-
 stream_receivers.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	OR-005	outputs	check	-
+srt_loss.sh	freemixd,freemix-cli	srt-tools	300	IN-017	network-inputs	check	quiet
+srt_sync.sh	freemixd,freemix-cli	srt-tools	900	IN-017	network-inputs	check	quiet
 still_daemon.sh	freemixd,freemix-cli	-	20	SW-016	outputs	check	-
 strip_dsp_daemon.sh	freemixd,freemix-cli	-	900	AU-005	audio	check	-
+aux_bus_daemon.sh	freemixd,freemix-cli	-	900	AU-002,AU-001	audio	check	-
 plugin_daemon.sh	freemixd,freemix-cli,freemix-plugin-host	-	900	AU-006	audio	check	-
 trigger_daemon.sh	freemixd,freemix-cli	-	900	IN-027	daemon	check	-
 talk_delay.sh	freemixd,freemix-cli,freemix-capture-node	chromium,pipewire,baresip	900	AU-008	audio	check	quiet,chromium
 telestrator_show.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	GX-007	web	check	chromium
 tls_daemon.sh	freemixd,freemix-cli	mediamtx	900	IN-015,OR-005	network-inputs	check	-
+talk_posts.sh	freemixd,freemix-cli	-	900	AU-004,AU-008	audio	check	quiet
+guest_clock.sh	freemixd,freemix-cli	-	900	RC-002,AU-004	audio	check	quiet
 uvc_kernel.sh	freemixd,freemix-cli,freemix-adapter-uvc	qemu-system-x86,socat,v4l-utils	900	IN-002	network-inputs	check	kernel
+ptz_keys.sh	freemixd,freemix-cli	-	900	IN-028,RC-004	surfaces	check	-
+ptz_keys_x11.sh	freemixd,freemix-cli,freemix-desktop	xvfb,xdotool	900	IN-028,RC-004	surfaces	check	desktop
+ptz_surface.sh	freemixd,freemix-cli	util-linux	900	IN-028,RC-005	surfaces	check	kernel
+uvc_ptz.sh	freemixd,freemix-cli	gcc,kmod	900	IN-028	network-inputs	check	kernel
 vet_samples.sh	freemixd	libreoffice-impress,fonts-noto-core	900	-	hostile	check	-
 vmix_clients.sh	freemixd,freemix-cli	nodejs	900	RC-009	vmix	check	-
 vmix_desks.sh	freemixd,freemix-cli,freemix-browser	mediamtx,chromium	900	IN-028,RC-009	vmix	check	chromium
@@ -263,6 +300,7 @@ web_clocks.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-007	web	che
 web_clocks_cost.sh	freemixd,freemix-cli,freemix-web-probe	-	900	RC-007	web	check	-
 web_engines.sh	freemixd,freemix-cli,freemix-web-probe,freemix-verify	firefox,webkitgtk	900	RC-016,RC-018	web	check	-
 web_guests.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-003	web	check	chromium
+web_guest_say.sh	-	chromium	900	RC-003	web	check	chromium
 web_guidance_daemon.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-018	web	check	chromium
 web_guidance_more.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-018	web	check	chromium
 web_inputs.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-007	web	check	chromium
@@ -272,6 +310,7 @@ zoom_chat.sh	freemixd,freemix-cli,freemix-web-probe	-	900	GX-004,GX-010	data-fee
 relay_lossy.sh	-	-	900	IN-012	capture-node	check	-
 # stream_blocked.sh asks for less than 1 ms a frame for a blocked receiver. It cost 3.1 ms at p50 on 24 December 2026, before a stalled pipe lost its extra time; no run since then is recorded.
 stream_blocked.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	OR-005,OR-006	outputs	check	quiet
+output_stop.sh	freemixd,freemix-cli	-	90	OR-006,OR-001	outputs	check	quiet
 web_stream_words.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	OR-005,RC-007	web	check	chromium
 package_linux.sh	freemixd,freemix-cli,freemix-capture-node,freemix-desktop,freemix-browser,freemix-dsp-host,freemix-plugin-host,freemix-verify	man-db	70	-	install	check	-
 install_smoke.sh	freemixd,freemix-cli	debootstrap,systemd-container	50	-	install	check	-
@@ -280,9 +319,11 @@ oldest_kernel.sh	freemixd,freemix-cli	qemu-system-x86,cpio,busybox-static	900	-	
 agent_first_hour.sh	freemixd,freemix-cli	-	60	RC-008	agents	check	-
 ubuntu_chromium.sh	freemix-cli	qemu-system-x86,qemu-utils	240	IN-013	install	check	-
 rebuild_compare.sh	-	clang,lld	900	-	install	check	-
+rtmp_reconnect.sh	freemixd,freemix-cli	-	900	IN-016	network-inputs	check	quiet
 quality.sh	-	-	300	-	quality	check	-
 gpu_helper.sh	freemix-gpu,freemix-gpu-fixture,freemix-gpu-rig	libvulkan1,mesa-vulkan-drivers	200	-	performance	check	vulkan
 effects_helper.sh	freemix-fx-host,freemix-fx-probe	-	120	VJ-001,VJ-002,VJ-006	performance	check	-
+isf_published.sh	freemix-fx-host,freemix-fx-probe	-	900	VJ-002	performance	check	-
 visual_plugins.sh	freemixd,freemix-cli,freemix-fx-host	-	150	VJ-001,VJ-002,VJ-004,VJ-006	performance	check	quiet
 vj_probe.sh	freemix-vj-probe	-	45	VJ-003,VJ-004,VJ-005,VJ-006,VJ-007,VJ-008	performance	check	-
 vj_clips.sh	freemix-vj-probe	-	90	VJ-005	performance	check	-
@@ -290,4 +331,7 @@ vj_prepare.sh	freemix-vj-probe	-	120	VJ-005	performance	check	-
 vj_hap.sh	freemix-vj-probe,freemix-cli	-	120	VJ-005,VJ-009	performance	check	-
 texture_capacity.sh	freemixd,freemix-cli	-	135	VJ-009	performance	check	quiet
 gpu_probe.sh	freemix-gpu-probe	libvulkan1,mesa-vulkan-drivers,vulkan-tools,glslang-tools,spirv-tools,vulkan-validationlayers	60	-	performance	check	vulkan
+schedule_cues_media.sh	freemixd,freemix-cli	-	150	RC-017	schedule	check	quiet
+web_room_bar.sh	freemixd,freemix-cli,freemix-web-probe	chromium	150	SW-004,RC-007	web	check	chromium
+script_log_slow.sh	freemixd,freemix-cli	gcc	900	RC-010	scripts	check	-
 settings_exchange.sh	freemix-cli	-	900	RC-013	persistence	check	-

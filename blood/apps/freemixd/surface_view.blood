@@ -45,6 +45,22 @@ priv fn surface_add(mut out: Vec<freemix.types.InputId>, source: freemix.switche
     if source is .Input(id) && !out.contains(id) { out.push(id) }
 }
 
+/// Two T-bars with the same effect and sources are told apart by their place.
+priv fn surface_bar(mix: freemix.switcher.MixState) -> freemix.automation.SurfaceBar {
+    let held: Option<freemix.automation.SurfaceHeldBar> = match mix.t_bar {
+        .Some(bar) => .Some(freemix.automation.SurfaceHeldBar { run: "${bar.kind} ${bar.from} ${bar.to}", position: bar.position })
+        .None => .None
+    }
+    let preview = if mix.preview is .Some(source) { "${source}" } else { "" }
+    freemix.automation.SurfaceBar { mix: mix.number, busy: mix.transition.is_some(), held, preview }
+}
+
+priv fn surface_bars(show: freemix.engine.ShowState) -> Vec<freemix.automation.SurfaceBar> {
+    let out: Vec<freemix.automation.SurfaceBar> = []
+    for mix in show.switcher.mixes { out.push(surface_bar(mix)) }
+    out
+}
+
 priv fn surface_show_id(core: freemix.control.ControlCore) -> str {
     let server = core.server
     "${server.engine_id}/${server.project_id}/${server.state_epoch}/${server.log_id}"
@@ -77,6 +93,7 @@ pub fn surface_view(core: freemix.control.ControlCore, media: std.sync.Mutex<Med
             surface_add(mut view.on_air, .Input(id))
         }
     }
+    view.bars = surface_bars(show)
     for target in targets { if surface_level(show, target) is .Some(level) { view.levels.push(level) } }
     media.with { live =>
         for slot in live.destinations {

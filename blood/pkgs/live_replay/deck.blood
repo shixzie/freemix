@@ -105,29 +105,57 @@ priv fn clip_samples(r: freemix.replay.TimelineRange) -> u64 {
     ns / 1_000_000_000 * rate + ns % 1_000_000_000 * rate / 1_000_000_000
 }
 
-/// One tick of a deck's sound, always `count` interleaved sample frames.
+/// One tick of a deck's sound, always `count` interleaved sample frames. `ends`: the clip ends with this tick
+/// and no voice will blend into what follows. Sound comes up and goes down as in an export.
 priv fn deck_audio(
     s: freemix.replay_io.ReplayStore, c: freemix.replay.ReplayChannel, clip: freemix.replay.TimelineRange, mut p: Player,
-    mut voice: freemix.replay.PitchVoice, count: u64, mut out: Vec<f32>,
+    mut voice: freemix.replay.PitchVoice, count: u64, mut out: Vec<f32>, ends: bool = false,
 ) needs { std.sys.Fs } fails { freemix.replay_io.ReplayIoError } {
+    let before = p
+    let blends = voice.is_playing()
     let .Some(from) = deck_sound(c, clip, mut p, mut voice) else {
         silence(count, voice.channels(), mut out)
+        if !blends { add_old_sound(s, before, c.audio.gain_milli_db, voice.channels(), mut out) }
         return
     }
     let skip = p.skip
+    let begins = if voice.is_playing() { !blends } else { skip == 0 }
     // Time passes even when this tick cannot be read.
     p.skip += count
     let got = if voice.is_playing() { try voice_audio(s, from, mut voice, count, mut out) } else {
-        let speed = freemix.replay.ReelSpeed { numerator: freemix.replay.abs_i64(p.permille).to_u64(), denominator: 1000 }
-        if p.permille == 1000 { speed = freemix.replay.REEL_SPEED_REAL_TIME }
-        try s.audio_at(from.camera, from.range, speed, from.reverse, skip, count, mut out, voice.channels())
+        try s.audio_at(from.camera, from.range, deck_speed(p.permille), from.reverse, skip, count, mut out, voice.channels())
     }
     if got is .Err(e) {
         silence(count, voice.channels(), mut out)
         voice.stop()
         fail e
     }
+    freemix.replay_io.SoundEdges { total: count, comes_up: begins, goes_down: ends }.shape(0, mut out, voice.channels())
     deck_gain(mut out, c.audio.gain_milli_db)
+    // A new angle, speed or direction. A voice has blended it already.
+    if begins && !blends && !voice.is_playing() { add_old_sound(s, before, c.audio.gain_milli_db, voice.channels(), mut out) }
+    if ends {
+        p.playing = false
+        voice.stop()
+    }
+}
+
+priv fn deck_speed(permille: i64) -> freemix.replay.ReelSpeed {
+    if permille == 1000 { return freemix.replay.REEL_SPEED_REAL_TIME }
+    freemix.replay.ReelSpeed { numerator: freemix.replay.abs_i64(permille).to_u64(), denominator: 1000 }
+}
+
+/// Lets what the deck played until this tick go down over the beginning of `out`. Nothing that cannot be read at once.
+priv fn add_old_sound(s: freemix.replay_io.ReplayStore, old: Player, gain_milli_db: i64, channels: u64, mut out: Vec<f32>) needs { std.sys.Fs } {
+    if !old.playing { return }
+    let count = std.num.min<u64>(freemix.replay_io.SOUND_EDGE, out.len() / channels)
+    // Only the beginning counts forwards, and only the end backwards.
+    let from = freemix.replay.TimelineRange { start_ns: old.base_ns, end_ns: old.base_ns + 1 }
+    let tail: Vec<f32> = []
+    if (try s.audio_at(freemix.replay.CameraId { value: old.camera }, from, deck_speed(old.permille), old.permille < 0, old.skip, count, mut tail, channels)).is_err() { return }
+    freemix.replay_io.SoundEdges { total: count, comes_up: false, goes_down: true }.shape(0, mut tail, channels)
+    deck_gain(mut tail, gain_milli_db)
+    for i in 0..tail.len() { out[i] = out[i] + tail[i] }
 }
 
 /// Reads the source at real time, a bounded piece per hop, for a voice that changes its speed.

@@ -1,0 +1,33 @@
+namespace freemixd_main
+
+test "srt live: an FFmpeg without a filter is a fault that names it, and is not started again" {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
+        for (mode, route) in [(freemix.model.StreamMode.Caller, "caller:10.0.0.4:9000"), (.Listener, "listener:10.0.0.4:9000")] {
+            let p = srt_project(mode)?
+            let id = p.inputs[2].id.value
+            let l = srt_args(["--srt-input", "${id}=${route}"])?
+            SrtFeeds.start(plan_srt_inputs(l, .Some(srt_native(p)), p)?, 0)?
+            let before = SrtStage.count()
+            SrtFeeds.pump_once(0)
+            assert SrtStage.count() == before + 1
+            SrtStage.end(before + 1, "[AVFilterGraph @ 0x5] [error] No such filter: 'blend'\n[error] Error opening output file pipe:1.\n[fatal] Error opening output files: Filter not found\n")
+            SrtFeeds.pump_once(100)
+            let h = SrtFeeds.health(id, 100)
+            assert h.state == "failed" && h.fault == .Some("missing_filter:blend") && h.retries == 0
+            for n in 1..200u64 { SrtFeeds.pump_once(n * 60_000) }
+            assert SrtStage.count() == before + 1
+            assert SrtFeeds.close()
+        }
+    } }
+}
+
+test "network routing: a missing filter of a dedicated SRT input reads as a missing tool" {
+    let desk = SrtDesk {}
+    for (n, fault) in [(1u64, "missing_filter:blend"), (2, "missing_filter"), (3, "ended")] {
+        desk.feeds.push(SrtFeed { id: freemix.types.InputId { value: n }, owner: 1, channels: 2, fault: .Some(fault.clone()), health: SrtInputHealth { state: "failed" } })
+    }
+    let rows: Vec<FeedStatus> = []
+    srt_statuses(desk, mut rows)
+    assert rows[0].offline == .Some(.ToolUnavailable) && rows[1].offline == .Some(.ToolUnavailable) && rows[2].offline == .Some(.NetworkUnavailable)
+    assert rows[0].fault == .Some("missing_filter:blend")
+}

@@ -113,7 +113,7 @@ priv fn settings_load_session(path: str, heal: bool) -> CliSession needs { freem
 }
 
 priv fn settings_import_on(session: CliSession, call: SettingsCli, read: Option<freemix.studio.SettingsSource>, starter: str, merge: str, apply: bool)
-    -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    -> CliOutcome needs { freemix.vetting.FileTrial, std.sys.Fs } fails { CliFailure } {
     settings_expect(session, call.expected)?
     let source = match read {
         .Some(found) => found.clone(),

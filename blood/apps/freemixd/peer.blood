@@ -19,6 +19,11 @@ priv fn run_peer_on(mut core: freemix.control.ControlCore, media: std.sync.Mutex
     -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, DiscFeeds, freemix.ptz.PtzDesk }
     fails { freemix.ingress.AuthorityError } {
     let caller = call.caller
+    // For the show that the command before it left. That one is on this show, which may be the one ahead.
+    if call.behind is .Some(lead) && call.before.is_none() && call.command.expected_revision.is_some() {
+        call.command.expected_revision = .Some(lead.revision ?? core.revision())
+        call.scoped.expected_revision = call.command.expected_revision
+    }
     let cmd = call.command.clone()
     let scoped = call.scoped.clone()
     let started = call.before
@@ -40,6 +45,7 @@ priv fn run_peer_on(mut core: freemix.control.ControlCore, media: std.sync.Mutex
     if core.revision() != before && (started.is_none() || reply is .Accepted { .. }) {
         carry_out_peer(media, mut core, cmd, generation, now)
     }
+    if reply is .Accepted { .. } { tell_lighting(media, core, caller, cmd) }
     move reply
 }
 

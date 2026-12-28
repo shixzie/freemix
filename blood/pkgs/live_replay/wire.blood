@@ -30,6 +30,8 @@ priv const MAX_EXPORT_NAME: u64 = 200
 /// `freemix.protocol.MAX_LINE_BYTES` with everything else in it.
 priv const LISTS_BUDGET: u64 = 20_000
 priv const REELS_BUDGET: u64 = 53_000
+/// No clip of a reel takes less JSON. So a long reel that cannot fit is passed over before it is made and encoded.
+priv const REEL_CLIP_LEAST: u64 = 100
 /// Reels and exports together. Reels come first, because a client edits those that it sees;
 /// the oldest finished exports are left out when both are at their largest.
 priv const REEL_STATUS_BUDGET: u64 = 63_000
@@ -176,6 +178,7 @@ priv fn wire_reel(w: ReplayWiring, spec: freemix.protocol.ReelSpec) -> freemix.r
     let rate = wire_rate(w)?
     // Refused here rather than in the middle of building.
     for c in spec.clips { let _ = wire_angle(w, c.angle)? }
+    if spec.sound is .Some(.Input { input }) { let _ = wire_angle(w, input)? }
     match (try build_reel(w, spec, rate)) {
         .Ok(r) => r,
         .Err(e) => fail LiveReplayError.Refused { code: reel_code(e), detail: reel_text(e) },
@@ -185,6 +188,7 @@ priv fn wire_reel(w: ReplayWiring, spec: freemix.protocol.ReelSpec) -> freemix.r
 priv fn build_reel(w: ReplayWiring, spec: freemix.protocol.ReelSpec, rate: TickRate) -> freemix.replay.ReelTimeline
     fails { freemix.replay.ReelError } {
     let r = freemix.replay.ReelTimeline.new(freemix.replay.ReelFrameRate.new(w.fps_num, w.fps_den)?)
+    r.sound = model_sound(spec.sound ?? .Angle)
     for i in 0..spec.clips.len() {
         let c = spec.clips[i]
         freemix.replay.ReelTimeline.push(mut r, freemix.replay.ReelClipSpec {
@@ -193,10 +197,26 @@ priv fn build_reel(w: ReplayWiring, spec: freemix.protocol.ReelSpec, rate: TickR
             trim_in_nanos: tick_ns(rate, c.trim_in_frames.to_u64()), trim_out_nanos: tick_ns(rate, c.trim_out_frames.to_u64())
             speed: freemix.replay.ReelSpeed.new(c.speed_percent.to_u64(), 100)?, reverse: c.reverse
             transition_in: if c.dissolve_frames == 0 { .Cut } else { .Dissolve { frames: c.dissolve_frames.to_u64() } }
-            program_audio: true
+            program_audio: c.sound ?? true
         })?
     }
     r
+}
+
+priv fn model_sound(s: freemix.protocol.ReelSound) -> Option<freemix.replay.ReelSound> {
+    match s {
+        .Angle => .None,
+        .Input { input } => .Some(.Input { input: input.value }),
+        .Off => .Some(.Off),
+    }
+}
+
+priv fn wire_sound(s: Option<freemix.replay.ReelSound>) -> Option<freemix.protocol.ReelSound> {
+    let .Some(sound) = s else { return .None }
+    .Some(match sound {
+        .Input { input } => .Input { input: freemix.protocol.WireInputId { value: input } },
+        .Off => .Off,
+    })
 }
 
 /// Like `submit_replay`, for reels and their exports.
@@ -211,12 +231,17 @@ pub fn submit_reel(w: ReplayWiring, op: freemix.protocol.ReelOperation) -> u64 n
         // Only the worker can tell whether the reel is still the one that was read.
         .Edit { edit } => .EditReel {
             id: freemix.replay.ReelId { value: edit.reel }, base: edit.base, name: edit.name.clone(), timeline: wire_reel(w, edit.spec())?
+            said: edit.clips.map { c => c.sound is .Some(_) }
         },
         .Clip { edit } => {
             if edit.change is .Replace { clip } { let _ = wire_angle(w, clip.angle)? }
             .EditClip { edit }
         }
         .Music { edit } => .ReelMusic { edit: edit.clone() },
+        .Sound { edit } => {
+            if edit.sound is .Input { input } { let _ = wire_angle(w, input)? }
+            .ReelSound { edit }
+        }
         .Build { build } => {
             if !build.is_valid() { refuse("invalid_value", "the reel's name, filter or speed is not valid")? }
             .BuildReel { build: build.clone() }
@@ -224,11 +249,11 @@ pub fn submit_reel(w: ReplayWiring, op: freemix.protocol.ReelOperation) -> u64 n
         .Undo => .ReelHistory { forward: false },
         .Redo => .ReelHistory { forward: true },
         .Delete { reel } => .RemoveReel { reel: freemix.replay.ReelId { value: reel } },
-        .Export { job, reel, destination } => {
+        .Export { job, reel, destination, fingerprint } => {
             if job == 0 { refuse("invalid_value", "the export job must not be zero")? }
             .ExportAs {
                 job: freemix.replay.ExportJobId { value: job }, reel: freemix.replay.ReelId { value: reel }
-                path: wire_export_path(w.export_dir, destination)?
+                path: wire_export_path(w.export_dir, destination)?, fingerprint
             }
         }
         .CancelExport { job } => .CancelExport { job: freemix.replay.ExportJobId { value: job } },
@@ -246,6 +271,7 @@ priv fn reel_text(e: freemix.replay.ReelError) -> str {
     match e {
         .UnknownEvent(id) => "there is no event ${id.value}",
         .AngleNotInEvent { event, camera } => "event ${event.value} has no angle ${camera.input()}",
+        .SoundNotInEvent { event, input } => no_sound_text(event, input),
         .TrimLeavesNoMedia(clip) => "the trims of ${clip_text(clip)} leave nothing",
         .TransitionTooLong { clip, available, .. } => "${clip_text(clip)} can dissolve for at most ${available} frames",
         .UnknownClip(clip) => "${clip_text(clip)} is not in the reel; read the reel again",
@@ -255,10 +281,16 @@ priv fn reel_text(e: freemix.replay.ReelError) -> str {
     }
 }
 
+/// The reason and both ways out, in one sentence that a status has room for.
+priv fn no_sound_text(event: freemix.replay.EventId, input: u64) -> str {
+    "event ${event.value} has no sound of input ${input}: turn that clip's sound off, or take the reel's sound from the angle"
+}
+
 priv fn reel_code(e: freemix.replay.ReelError) -> str {
     match e {
         .UnknownEvent(_) => "unknown_event",
         .AngleNotInEvent { .. } => "unknown_angle",
+        .SoundNotInEvent { .. } => "sound_missing",
         .TrimLeavesNoMedia(_) => "trims_leave_nothing",
         .TransitionTooLong { .. } | .FirstClipTransition(_) => "dissolve_too_long",
         .UnknownClip(_) => "unknown_clip",
@@ -409,6 +441,17 @@ priv fn wire_list(
     .Some(freemix.protocol.ReplayListStatus { id: list.id.value.to_u32(), name: list.name.clone(), entries })
 }
 
+priv fn stop_word(stop: Option<CameraStop>) -> Option<freemix.protocol.ReplayDiskStop> {
+    let .Some(why) = stop else { return .None }
+    .Some(match why {
+        .Gone => .DiskGone,
+        .Hangs => .DiskHangs,
+        .Full => .DiskFull,
+        .Fails => .DiskFails,
+        .Slow => .DiskSlow,
+    })
+}
+
 /// What the desk last reported, always valid and within one protocol line. The newest events are
 /// listed, or those of `page`, as many as fit. `root` is only a label and
 /// `settings.storage_root` is left out, because both would tell a path of this machine.
@@ -429,6 +472,7 @@ pub fn replay_status(
         recorded.push(freemix.protocol.ReplaySourceStatus {
             input, segments: std.num.min<u64>(info.segments, 4_294_967_295).to_u32(), bytes: info.bytes
             first_frame: frame_option(r, info.first_ns), last_frame: frame_option(r, info.last_ns)
+            stopped: stop_word(info.stopped)
         })
     }
 
@@ -494,6 +538,7 @@ priv fn reel_wire_clip(r: TickRate, c: freemix.replay.ReelClipSpec) -> Option<fr
         trim_out_frames: trim_out.to_u32(), speed_percent: percent.to_u8(), reverse: c.reverse
         dissolve_frames: c.transition_in.frames().to_u32()
         id: if c.id.value > 0 && c.id.value <= freemix.protocol.MAX_REEL_CLIP_ID { .Some(c.id.value) } else { .None }
+        sound: if c.program_audio { .None } else { .Some(false) }
     })
 }
 
@@ -505,7 +550,7 @@ priv fn reel_spec(r: TickRate, reel: freemix.replay.NamedReel) -> Option<freemix
         let .Some(clip) = reel_wire_clip(r, c) else { return .None }
         clips.push(clip)
     }
-    let spec = freemix.protocol.ReelSpec { id: reel.id.value, name: reel.name.clone(), clips, music: wire_music(reel.music) }
+    let spec = freemix.protocol.ReelSpec { id: reel.id.value, name: reel.name.clone(), clips, music: wire_music(reel.music), sound: wire_sound(reel.timeline.sound) }
     if (try freemix.protocol.ReelSpec.validate(spec.clone())) is .Err(_) { return .None }
     .Some(spec)
 }
@@ -523,6 +568,7 @@ priv fn failure_text(f: freemix.replay.RecordExportFailure) -> str {
         .Sink { detail } => if detail == "output already exists" { "the file already exists" }
             else if detail.contains("music: ") { "the music file cannot be read, or ends before its out point" } else { "the encoder or its file failed" },
         .Unresolved { output_frame, .. } => "frame ${output_frame} is not recorded",
+        .SoundUnreadable { event, input } => no_sound_text(event, input),
         .UnplannedSegment { output_frame, .. } => "the recording changed at frame ${output_frame}",
         _ => "recorded media is no longer available",
     }
@@ -549,6 +595,24 @@ priv fn wire_export(w: ReplayWiring, x: ReplayExportInfo, step: freemix.replay_i
     }
 }
 
+/// The exports that fit beside `taken` bytes of reels: those still at work first, then the finished ones, newest first.
+priv fn wire_exports(w: ReplayWiring, all: Vec<ReplayExportInfo>, step: freemix.replay_io.ExportStep, taken: u64) -> Vec<freemix.protocol.ReelExportStatus> {
+    let used = taken
+    let exports: Vec<freemix.protocol.ReelExportStatus> = []
+    for ended in [false, true] {
+        for i in 0..all.len() {
+            let x = all[all.len() - 1 - i].clone()
+            if x.state.is_terminal() != ended || exports.len() >= freemix.protocol.MAX_REEL_EXPORTS { continue }
+            let row = wire_export(w, x, step)
+            let size = std.json.encode<freemix.protocol.ReelExportStatus>(row).len() + 1
+            if used + size > REEL_STATUS_BUDGET { continue }
+            used += size
+            exports.push(row)
+        }
+    }
+    exports
+}
+
 /// Reels and exports as last reported, always valid and within one protocol line. The reels with the
 /// highest IDs are listed, or those of `page`, as many as fit. Exports still at work come before finished ones, newest first
 /// among those; `reel` is 0 when it is not known any more.
@@ -566,6 +630,11 @@ pub fn reel_status(
     let reels: Vec<freemix.protocol.ReelStatus> = []
     let used: u64 = 0
     for reel in library.reels {
+        if used + reel.timeline.clips.len() * REEL_CLIP_LEAST > REELS_BUDGET && used > 0 {
+            if page is .None { continue }
+            next = .Some(last)
+            break
+        }
         let .Some(spec) = reel_spec(r, reel) else { continue }
         let status = freemix.protocol.ReelStatus { id: reel.id.value, spec, total_frames: .None, error: .None, bins: bin_ids(reel.folders) }
         match (try freemix.replay.ReelTimeline.compile(reel.timeline, events)) {
@@ -582,18 +651,7 @@ pub fn reel_status(
         last = reel.id.value
         reels.push(status)
     }
-    let exports: Vec<freemix.protocol.ReelExportStatus> = []
-    for ended in [false, true] {
-        for i in 0..library.exports.len() {
-            let x = library.exports[library.exports.len() - 1 - i].clone()
-            if x.state.is_terminal() != ended || exports.len() >= freemix.protocol.MAX_REEL_EXPORTS { continue }
-            let row = wire_export(w, x, step)
-            let size = std.json.encode<freemix.protocol.ReelExportStatus>(row).len() + 1
-            if used + size > REEL_STATUS_BUDGET { continue }
-            used += size
-            exports.push(row)
-        }
-    }
+    let exports = wire_exports(w, library.exports, step, used)
     let part: Option<freemix.protocol.ReelLibraryPart> = .None
     if page is .Some(_) || library.reel_total != reels.len() {
         part = .Some(freemix.protocol.ReelLibraryPart { reels: library.reel_total, newest: library.newest_reel, next })

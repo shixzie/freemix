@@ -14,8 +14,10 @@ priv const VMIX_MAX_TIMED: u64 = 32
 @derive(Eq, Show)
 pub enum VmixTask {
     /// Levels are vMix volumes in millionths of a percent. `last` is the gain
-    /// that the previous step set, by which another hand on the fader is seen.
-    Fade { input: Option<freemix.protocol.WireInputId>, bus: u8, from: i64, to: i64, last: Option<i32> }
+    /// that the previous step set, by which another hand on the fader is seen. Before the first step, which may have to
+    /// wait for the commands of others, that is the gain that the function `found`, or the `last` one of an older fade that
+    /// it has replaced.
+    Fade { input: Option<freemix.protocol.WireInputId>, bus: u8, from: i64, to: i64, found: i32, last: Option<i32> }
     /// Two layers of an input that take each other's place.
     Layers { input: freemix.protocol.WireInputId, scene: freemix.protocol.WireSceneId, gesture: u64, a: VmixMoving, b: VmixMoving, begun: bool }
     StopDelay { input: freemix.protocol.WireInputId }
@@ -41,6 +43,10 @@ pub struct VmixTimed {
     pub begun_ms: u64
     pub lasts_ms: u64
     pub next_ms: u64
+    /// Of the function that began it, for each of its steps. See `VmixCall.place`.
+    pub place: u64 = 0
+    /// The last step, if its answer was still out then.
+    pub sent: Option<VmixRow> = .None
 }
 
 /// The first picture that a delay recording holds.
@@ -50,42 +56,93 @@ pub struct VmixDelayMark {
     pub run: u64
     pub generation: u64
     pub first: u64
+    /// It is being saved, and the answer is still out.
+    pub ending: bool = false
 }
 
 /// How often the first step may come depends on the task.
 priv fn vmix_begin(mut presets: VmixPresets, job: VmixJob, move task: VmixTask, lasts_ms: u64) {
     let next_ms = if task is .Fade { .. } | .Layers { .. } { job.now_ms } else if task is .MarkOut { .. } { job.now_ms.saturating_add(500) } else { job.now_ms.saturating_add(lasts_ms) }
-    presets.timed.push(VmixTimed { task: move task, caller: job.caller, begun_ms: job.now_ms, lasts_ms, next_ms })
+    presets.timed.push(VmixTimed { task: move task, caller: job.caller, begun_ms: job.now_ms, lasts_ms, next_ms, place: job.call.place })
 }
 
 priv fn vmix_timed_room(presets: VmixPresets) fails { ApiError } {
     if presets.timed.len() >= VMIX_MAX_TIMED { fail vmix_unavailable("too many timed functions are running") }
 }
 
+/// What tasks have ordered of a recorder or a live delay, and nobody has an answer to yet.
+priv fn vmix_go_on_orders(mut presets: VmixPresets) needs { VmixHost } {
+    let waiting = std.mem.take(mut presets.orders)
+    for item in move waiting {
+        let sent = move item
+        if sent.go_on(mut presets).is_none() { presets.orders.push(move sent) }
+    }
+}
+
 /// Goes on with what is due. A step that is refused ends its task: the client
-/// has its answer already, and the document shows how far it came.
+/// has its answer already, and the document shows how far it came. While other
+/// changes wait for the disk no step is made; the next one makes up for it.
 pub fn vmix_tick(mut presets: VmixPresets, now_ms: u64) needs { VmixHost } {
     if !presets.tickets.is_empty() {
         presets.tickets.retain({ ticket => freemix.server.ShowHost.deck_result(ticket) == .Pending })
     }
+    if !presets.orders.is_empty() { vmix_go_on_orders(mut presets) }
     if !(presets.timed.any { row => now_ms >= row.next_ms }) { return }
+    // Orders for the recorders can take longer, and do not touch the show.
+    if freemix.ingress.Authority.waiting() is .Some(mark) &&
+        !freemix.ingress.Authority.settled(freemix.ingress.ShowMark { orders: false, ..mark }, false) { return }
     let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return }
     let rows = std.mem.take(mut presets.timed)
     let number: u64 = 0
+    let behind = false
     for row in move rows {
         number += 1
-        if now_ms < row.next_ms {
+        if now_ms < row.next_ms || behind {
             presets.timed.push(move row)
             continue
         }
+        let task = move row
+        if task.sent.take() is .Some(last) {
+            let step = move last
+            match step.go_on(mut presets) {
+                .Some(.Err(_)) => continue,
+                .Some(.Ok(_)) => {},
+                .None => {
+                    task.sent = .Some(move step)
+                    behind = true
+                    presets.timed.push(move task)
+                    continue
+                }
+            }
+        }
         let id = "vmix-timed-${now_ms}-${number}-${snapshot.revision}"
-        let job = VmixJob { caller: row.caller, snapshot: snapshot.clone(), state: snapshot_compat_state(snapshot),
-            call: VmixCall { function: "", op: .Undo, parameters: [] }, id, now_ms, revision: snapshot.revision }
+        let job = VmixJob { caller: task.caller, snapshot: snapshot.clone(), state: snapshot_compat_state(snapshot),
+            call: VmixCall { function: "", op: .Undo, parameters: [], place: task.place }, id, now_ms, revision: snapshot.revision }
         // An earlier step of this call has moved the show on.
         if number > 1 { if (try freemix.ingress.Authority.snapshot()) is .Ok(fresh) { job.revision = fresh.revision } }
-        if (try vmix_step(mut job, mut presets, row)) is .Ok(.Some(next)) { presets.timed.push(move next) }
+        let .Ok(next) = (try vmix_step(mut job, mut presets, task)) else { continue }
+        // A step that waits for the disk counts as made: the next one looks at the show after it, and is not made if it
+        // was refused.
+        let sent = job.into_row(.None)
+        // Whoever moves the fader meanwhile has it, also while that move waits for the disk. On a slow one the next step
+        // would always be sent before it.
+        if task.task is .Fade { .. } && sent.overtaken() { continue }
+        let late: Option<VmixRow> = .None
+        match sent.go_on(mut presets) {
+            .Some(.Err(_)) => continue,
+            .Some(.Ok(_)) => {},
+            // An order for a recorder or a live delay holds nobody up.
+            .None => if sent.order.is_some() { presets.orders.push(move sent) } else {
+                behind = true
+                late = .Some(move sent)
+            },
+        }
+        if next is .Some(more) { presets.timed.push(VmixTimed { sent: move late, ..more.clone() }) }
     }
 }
+
+/// Whether the gain that the fader has `now` is neither the one that the fade found nor the last one that a fade set.
+priv fn vmix_hand(now: i32, found: i32, last: Option<i32>) -> bool { now != found && last != .Some(now) }
 
 /// What is left of the task, if anything.
 priv fn vmix_step(mut job: VmixJob, mut presets: VmixPresets, row: VmixTimed) -> Option<VmixTimed> needs { VmixHost } fails { ApiError } {
@@ -99,13 +156,14 @@ priv fn vmix_step(mut job: VmixJob, mut presets: VmixPresets, row: VmixTimed) ->
             next.next_ms = job.now_ms.saturating_add(row.lasts_ms)
             return .Some(move next)
         }
-        .Fade { input, bus, from, to, last } => {
+        .Fade { input, bus, from, to, found, last } => {
             // Whoever moves the fader meanwhile has it.
-            if last is .Some(ours) && vmix_fader(job, input, bus)? != ours { return .None }
+            let now = vmix_fader(job, input, bus)?
+            if vmix_hand(now, found, last) { return .None }
             let level = if done { to } else { vmix_part(from, to, gone, row.lasts_ms) }
             let gain_millidb = vmix_level_to_millidb(level.to_f64() / 1_000_000.0)
-            if last != .Some(gain_millidb) { vmix_set_fader(mut job, input, bus, gain_millidb)? }
-            next.task = .Fade { input, bus, from, to, last: .Some(gain_millidb) }
+            if last is .None || now != gain_millidb { vmix_set_fader(mut job, input, bus, gain_millidb)? }
+            next.task = .Fade { input, bus, from, to, found: gain_millidb, last: .Some(gain_millidb) }
             next.next_ms = job.now_ms + VMIX_FADE_STEP_MS
         }
         .Layers { input, scene, gesture, a, b, begun } => {
@@ -172,12 +230,18 @@ priv fn vmix_fade(mut job: VmixJob, mut presets: VmixPresets, bus: Option<u8>) n
     let to = vmix_number(parts[0], 0, 100)?
     let lasts = vmix_whole(parts[1], 0, 3_600_000)?
     let number = bus ?? 0
-    let from = vmix_level_of(vmix_fader(job, input, number)?)
-    // The newer fade of a fader goes on from where the older one is.
+    let found = vmix_fader(job, input, number)?
+    let from = vmix_level_of(found)
+    // The newer fade of a fader goes on from where the older one is. A step of that one may still wait for the disk, and is
+    // nobody's hand. Only if it was the very last one is nothing known of it here any more.
+    let last: Option<i32> = .None
+    for row in presets.timed {
+        if row.task is .Fade { input: other, bus: other_bus, last: ours, .. } && other == input && other_bus == number { last = ours }
+    }
     presets.timed.retain({ row => match row.task { .Fade { input: other, bus: other_bus, .. } => other != input || other_bus != number, _ => true } })
     vmix_timed_room(presets)?
     if lasts == 0 { return vmix_set_fader(mut job, input, number, vmix_level_to_millidb(to.to_f64() / 1_000_000.0))? }
-    vmix_begin(mut presets, job, .Fade { input, bus: number, from, to, last: .None }, lasts)
+    vmix_begin(mut presets, job, .Fade { input, bus: number, from, to, found, last }, lasts)
 }
 
 // ---- Layers ---------------------------------------------------------------------------
@@ -254,15 +318,20 @@ priv fn vmix_delay_lane(mut job: VmixJob, input: freemix.protocol.WireInputId) -
     fail vmix_unavailable("the input has no live delay")
 }
 
-priv fn vmix_keep_delay(mut job: VmixJob, run: u64, lane: freemix.protocol.LiveDelayLane, first: u64) needs { freemix.server.ProductionHost }
-    fails { ApiError } {
+/// Whether everything from `first` on can still be saved.
+priv fn vmix_delay_holds(lane: freemix.protocol.LiveDelayLane, first: u64) fails { ApiError } {
     if first < lane.oldest { fail vmix_bad("the live delay holds only ${lane.edge - lane.oldest} frames") }
     if first >= lane.edge { fail vmix_unavailable("the live delay has recorded nothing yet") }
+}
+
+/// The answer may still be out then: `VmixJob.order`.
+priv fn vmix_keep_delay(mut job: VmixJob, run: u64, lane: freemix.protocol.LiveDelayLane, first: u64) needs { freemix.server.ProductionHost }
+    fails { ApiError } {
     let id = job.next_id()
     let command = freemix.protocol.LiveDelayCommand { run, input: lane.input, generation: lane.generation, order: .Save { first, end: lane.edge } }
     match freemix.server.ProductionHost.delay_control(job.caller,
-        freemix.protocol.LiveDelayRequest { request_id: id.clone(), idempotency_key: id, deadline_ms: .None, command }, job.now_ms) {
-        .Pending => fail vmix_unavailable("outcome unknown: ${freemix.ingress.PENDING_WORDS}"),
+        freemix.protocol.LiveDelayRequest { request_id: id.clone(), idempotency_key: id.clone(), deadline_ms: .None, command }, job.now_ms) {
+        .Pending => job.order = .Some(VmixOrder { caller: job.caller, key: id }),
         .Answer(result) => job.settle(result)?,
         .Unavailable => fail vmix_unavailable("there is no live delay"),
     }
@@ -282,7 +351,11 @@ priv fn vmix_save_delay(mut job: VmixJob) needs { freemix.server.ProductionHost 
 priv fn vmix_record_delay(mut job: VmixJob, mut presets: VmixPresets, want: VmixWant) needs { freemix.server.ProductionHost } fails { ApiError } {
     if !job.caller.role.allows_transition() { fail vmix_denied("not authorized to record live delays") }
     let input = job.input()?
-    let on = presets.delays.any { row => row.input == input }
+    let on = presets.delays.any { row => row.input == input && !row.ending }
+    // Who presses again now means the recording that is just ending, and must not begin another one.
+    if !on && !(want is .On) && presets.delays.any({ row => row.input == input }) {
+        fail vmix_unavailable("the recording of this input is just being saved; look at the live delay before you repeat it")
+    }
     let next = want.after(on)
     if next == on { return }
     if !next { return vmix_stop_delay(mut job, mut presets, input)? }
@@ -296,12 +369,33 @@ priv fn vmix_record_delay(mut job: VmixJob, mut presets: VmixPresets, want: Vmix
 priv fn vmix_stop_delay(mut job: VmixJob, mut presets: VmixPresets, input: freemix.protocol.WireInputId) needs { freemix.server.ProductionHost }
     fails { ApiError } {
     let mark: Option<VmixDelayMark> = .None
-    for row in presets.delays { if row.input == input { mark = .Some(row) } }
+    for row in presets.delays { if row.input == input && !row.ending { mark = .Some(row) } }
     let .Some(begun) = mark else { return }
-    // It ends here whatever becomes of the clip.
-    presets.delays.retain({ row => row.input != input })
+    // It ends here, unless the desk refuses the clip. If nobody knows whether the clip was taken, it ends too: a later
+    // stop would save the same pictures again.
+    presets.delays.retain({ row => row.input != input || row.ending })
     presets.timed.retain({ row => row.task != .StopDelay { input } })
     let (run, lane) = vmix_delay_lane(mut job, input)?
     if run != begun.run || lane.generation != begun.generation { fail vmix_unavailable("the input was opened anew since the recording began") }
-    vmix_keep_delay(mut job, run, lane, begun.first)?
+    vmix_delay_holds(lane, begun.first)?
+    if (try vmix_keep_delay(mut job, run, lane, begun.first)) is .Err(why) {
+        if why != vmix_lost_error() { presets.delays.push(begun) }
+        fail why.clone()
+    }
+    if job.order is .Some(sent) {
+        let order = sent.clone()
+        order.ends = .Some(begun)
+        job.order = .Some(move order)
+        presets.delays.push(VmixDelayMark { ending: true, ..begun })
+    }
+}
+
+/// The answer to the order that ends a recording is there. A refused one goes on, so that a later stop still saves all of
+/// it, except where a newer one of the same input has begun meanwhile. Nothing ends it by itself any more.
+fn vmix_delay_ended(mut presets: VmixPresets, mark: Option<VmixDelayMark>, saved: bool) {
+    let .Some(begun) = mark else { return }
+    let gone = VmixDelayMark { ending: true, ..begun }
+    presets.delays.retain({ row => row != gone })
+    if saved || presets.delays.any({ row => row.input == begun.input && !row.ending }) { return }
+    presets.delays.push(begun)
 }

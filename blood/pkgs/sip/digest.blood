@@ -17,6 +17,8 @@ pub struct SipChallenge {
     pub sha256: bool
     /// The algorithm was named, so it is named back.
     pub named: bool
+    /// The long form of the algorithm, `MD5-sess`, which a few cameras want.
+    pub session: bool = false
 }
 
 /// One header's value. `.None` when it is not Digest, incomplete, or wants something unknown.
@@ -38,6 +40,11 @@ pub fn SipChallenge.parse(text: str) -> Option<SipChallenge> {
                 match std.text.ascii_lower_str(raw) {
                     "md5" => {}
                     "sha-256" => { out.sha256 = true }
+                    "md5-sess" => { out.session = true }
+                    "sha-256-sess" => {
+                        out.sha256 = true
+                        out.session = true
+                    }
                     _ => return .None,
                 }
             }
@@ -59,12 +66,13 @@ priv fn digest_hash(c: SipChallenge, text: str) -> str {
 /// The value of `Authorization` or `Proxy-Authorization`.
 pub fn SipChallenge.answer(c: SipChallenge, user: str, secret: SipSecret, method: str, uri: str, cnonce: str, count: u64) -> str {
     let one = digest_hash(c, "${user}:${c.realm}:${secret.text}")
+    if c.session { one = digest_hash(c, "${one}:${c.nonce}:${cnonce}") }
     let two = digest_hash(c, "${method}:${uri}")
     let nc = std.enc.hex_str([(count >> 24 & 255).to_u8(), (count >> 16 & 255).to_u8(), (count >> 8 & 255).to_u8(), (count & 255).to_u8()][..])
     let response = if c.auth { digest_hash(c, "${one}:${c.nonce}:${nc}:${cnonce}:auth:${two}") } else { digest_hash(c, "${one}:${c.nonce}:${two}") }
     let out = "Digest username=\"${user}\", realm=\"${c.realm}\", nonce=\"${c.nonce}\", uri=\"${uri}\", response=\"${response}\""
-    if c.named { out = "${out}, algorithm=${if c.sha256 { "SHA-256" } else { "MD5" }}" }
+    if c.named { out = "${out}, algorithm=${if c.sha256 { "SHA-256" } else { "MD5" }}${if c.session { "-sess" } else { "" }}" }
     if c.opaque is .Some(opaque) { out = "${out}, opaque=\"${opaque}\"" }
-    if c.auth { out = "${out}, qop=auth, nc=${nc}, cnonce=\"${cnonce}\"" }
+    if c.auth { out = "${out}, qop=auth, nc=${nc}, cnonce=\"${cnonce}\"" } else if c.session { out = "${out}, cnonce=\"${cnonce}\"" }
     out
 }

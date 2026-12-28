@@ -148,6 +148,8 @@ pub struct DirectSource {
     pub stall_ms: u64 = 10_000
     /// An authority to trust besides the system's, for a source over TLS.
     pub ca_file: Option<str> = .None
+    /// The daemon's gate for this address. It holds a password: never in an argument, a message or a file.
+    pub way: Option<str> = .None
 }
 
 /// The protocols a source may use, itself and beneath it.
@@ -171,6 +173,7 @@ pub fn DirectSource.check(s: DirectSource) fails { SinkError } {
         check_path(file)?
         if !tls_source(s.url) { bad("a certificate authority applies only to a source over TLS")? }
     }
+    if s.way is .Some(way) && !direct_way_fits(s.url, way) { bad("the gate does not fit the source")? }
     between(s.stall_ms, 100, 600_000, "stall_ms")?
 }
 
@@ -181,7 +184,7 @@ priv fn tls_source(url: str) -> bool { url.starts_with("rtsps://") || url.starts
 /// this goes only down the child's standard input. FFmpeg does not hand its
 /// ordinary input options on to a script's entry.
 priv fn direct_script(s: DirectSource) -> str {
-    let out = "ffconcat version 1.0\nfile '${std.text.replace(s.url, "'", "'\\''")}'\n"
+    let out = "ffconcat version 1.0\nfile '${std.text.replace(direct_address(s), "'", "'\\''")}'\n"
     if tls_source(s.url) { out.push("option tls_verify 1\n") }
     if s.ca_file is .Some(file) { out.push("option ca_file '${std.text.replace(file, "'", "'\\''")}'\n") }
     match s.transport {
@@ -189,6 +192,7 @@ priv fn direct_script(s: DirectSource) -> str {
         .Tcp => out.push("option rtsp_transport tcp\n"),
         .Udp => out.push("option rtsp_transport udp\n"),
     }
+    out.push(direct_way_options(s))
     out
 }
 
@@ -197,8 +201,10 @@ priv fn direct_script(s: DirectSource) -> str {
 /// address is in `direct_script`.
 priv fn direct_args(s: DirectSource) -> Vec<str> fails { SinkError } {
     s.check()?
+    // TLS reaches the gate as a web proxy.
+    let more = if s.way is .Some(_) && s.url.starts_with("rtsps://") { ",httpproxy" } else { "" }
     let args: Vec<str> = [
-        "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe,${direct_protocols(s.url) ?? ""}",
+        "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe,${direct_protocols(s.url) ?? ""}${more}",
         "-format_whitelist", "concat,rtsp,rtp,sdp,flv,live_flv,mpegts",
     ]
     add(mut args, [
@@ -263,14 +269,11 @@ priv fn direct_feed(mut c: DirectCopy, id: u64) needs { freemix.process.Processe
 
 pub fn DirectCopy.start(ffmpeg: str, source: DirectSource, move file: DirectFile) -> DirectCopy
     needs { freemix.process.Processes, std.sys.Env, std.sys.Clock } fails { SinkError } {
-    let args = direct_args(source)?
+    let spec = direct_child(ffmpeg, source)?
     // A script's entry silently ignores an option its reader does not know, so
     // nothing would tell that the certificate went unchecked.
     if tls_source(source.url) && !probe_tls(ffmpeg)?.allows(source.url) {
         fail SinkError.Missing { what: tls_refusal(source.url) }
-    }
-    let spec = freemix.process.ProcSpec {
-        program: ffmpeg.clone(), args, env: .Some(child_env()), stdin: true, stdout: true,
     }
     let child = freemix.process.Processes.start(spec) catch {
         freemix.process.ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => fail SinkError.Missing { what: "ffmpeg" },

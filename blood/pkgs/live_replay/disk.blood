@@ -49,7 +49,7 @@ priv fn replace_job(mut w: Worker, move path: str, move text: str) -> u64 {
 }
 
 /// Gives the writer what is ready. Whatever comes first in the worker comes first on the disk.
-priv fn send_disk(mut w: Worker, now_ns: u64) needs { ReplayFeed } {
+priv fn send_disk(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } {
     let jobs = w.store.take_jobs()
     for j in move std.mem.take(mut w.disk.ready) { jobs.push(move j) }
     if jobs.is_empty() { return }
@@ -65,7 +65,7 @@ priv fn note_flown(mut w: Worker, d: freemix.replay_io.DiskDone, now_ns: u64) ne
         let _ = w.disk.flying.try_remove(i)
         break
     }
-    if d.error is .Some(e) { ReplayFeed.fault("disk: ${store_text(e)}") }
+    if d.error is .Some(e) && !w.store.tells(d) { ReplayFeed.fault("disk: ${store_text(e)}") }
     for e in d.left { ReplayFeed.fault("disk: ${store_text(e)}") }
 }
 
@@ -96,10 +96,15 @@ priv fn follow_disk(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs, 
     if !w.disk.held.is_empty() { answer_held(mut w, now_ns) }
 }
 
+/// What the store met by itself, each once.
+priv fn tell_trouble(mut w: Worker) needs { ReplayFeed } {
+    for e in w.store.take_trouble() { ReplayFeed.fault("replay store: ${store_text(e)}") }
+}
+
 priv fn store_took(mut w: Worker, d: freemix.replay_io.DiskDone) -> bool needs { ReplayFeed } {
     let saving = w.store.is_saving()
     let took = w.store.job_done(d)
-    for e in w.store.take_trouble() { ReplayFeed.fault("replay store: ${store_text(e)}") }
+    tell_trouble(mut w)
     if took && saving && !w.store.is_saving() { w.unsaved = w.store.save_failed() }
     took
 }
@@ -112,27 +117,70 @@ priv fn unsaved_answer(mut w: Worker, done: ReplayDone, detail: str) -> ReplayAn
     .Failed(.Refused { code: "store_failed", detail: detail.clone() })
 }
 
+/// The cameras that a clip needs, for its pictures and for the sound that the reel gives it.
+priv fn used_cameras(w: Worker, timeline: freemix.replay.ReelTimeline, clip: freemix.replay.ReelClipSpec) -> Vec<freemix.replay.CameraId> {
+    let used: Vec<freemix.replay.CameraId> = [clip.angle]
+    if clip.program_audio && timeline.sound is .Some(.Input { input }) {
+        if freemix.replay.EventDatabase.event(w.store.state.events, clip.event_id) is .Some(e) {
+            if e.camera_of(input) is .Some(sound) { used.push(sound) }
+        }
+    }
+    used
+}
+
+/// Those of them, over a whole reel, whose disk failed or is gone.
+priv fn unsafe_reel_cameras(w: Worker, id: freemix.replay.ReelId) -> Vec<freemix.replay.CameraId> needs { std.sys.Fs } {
+    let cameras: Vec<freemix.replay.CameraId> = []
+    for reel in w.store.state.reels {
+        if reel.id != id { continue }
+        for clip in reel.timeline.clips {
+            let bad = w.store.unsafe_angles(clip.event_id)
+            for camera in used_cameras(w, reel.timeline, clip) { if !cameras.contains(camera) && bad.contains(camera) { cameras.push(camera) } }
+        }
+    }
+    cameras
+}
+
+/// What a finished change needs on a camera's disk that failed or is gone. It is done, and not safe.
+priv fn risk_text(w: Worker, done: ReplayDone) -> Option<str> needs { std.sys.Fs } {
+    let cameras: Vec<freemix.replay.CameraId> = []
+    match done {
+        .Event(id) => { cameras = w.store.unsafe_angles(id) }
+        .Reel(id) => { cameras = unsafe_reel_cameras(w, id) }
+        _ => (),
+    }
+    if cameras.is_empty() { return .None }
+    .Some("the library is saved, but not the media of input ${std.text.join(cameras.map { c => "${c.input()}" }, ", ")}, whose replay disk fails or is gone")
+}
+
+/// How the disk stands with what one answer waits for: why it failed, and otherwise whether it is still at it.
+priv fn held_state(w: Worker, h: HeldAnswer) -> (Option<str>, bool) needs { std.sys.Fs } {
+    let waits = false
+    if h.save is .Some(n) {
+        match w.store.save_state(n) {
+            .Waiting => { waits = true }
+            .Saved => (),
+            .Failed { error } => return (.Some("${error}"), false),
+        }
+    }
+    if h.decks is .Some(id) {
+        if w.disk.decks_failed is .Some((bad, why)) && bad == id { return (.Some("save decks: ${why}"), false) }
+        if (w.disk.flying.any { f => f.0 == id }) { return (.None, true) }
+    }
+    if waits { return (.None, true) }
+    let risk = risk_text(w, h.done)
+    // The disk may just be taking it.
+    if risk.is_some() && w.store.is_retrying() { return (.None, true) }
+    (risk, false)
+}
+
 priv fn answer_held(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
     let ready: Vec<(u64, ReplayAnswer)> = []
     let still: Vec<HeldAnswer> = []
     for h in move std.mem.take(mut w.disk.held) {
-        let failed: Option<str> = .None
-        let waits = false
-        if h.save is .Some(n) {
-            match w.store.save_state(n) {
-                .Waiting => { waits = true }
-                .Saved => (),
-                .Failed { error } => {
-                    w.unsaved = true
-                    failed = .Some("${error}")
-                }
-            }
-        }
-        if h.decks is .Some(id) && failed is .None {
-            if w.disk.decks_failed is .Some((bad, why)) { if bad == id { failed = .Some("save decks: ${why}") } }
-            if failed is .None && (w.disk.flying.any { f => f.0 == id }) { waits = true }
-        }
-        if waits && failed is .None {
+        if h.save is .Some(n) { if w.store.save_state(n) is .Failed { .. } { w.unsaved = true } }
+        let (failed, waits) = held_state(w, h)
+        if waits {
             still.push(move h)
             continue
         }
@@ -151,7 +199,7 @@ priv struct DiskBefore { save: u64, decks: Option<u64> }
 priv fn disk_before(w: Worker) -> DiskBefore { DiskBefore { save: w.store.save_number(), decks: w.disk.decks } }
 
 /// Answers an action now, or once what it changed is on the disk.
-priv fn answer(mut w: Worker, ticket: u64, answer: ReplayAnswer, before: DiskBefore) needs { ReplayFeed } {
+priv fn answer(mut w: Worker, ticket: u64, answer: ReplayAnswer, before: DiskBefore) needs { ReplayFeed, std.sys.Fs } {
     if answer is .Done(done) {
         let number = w.store.save_number()
         let save: Option<u64> = if number != before.save && w.store.save_state(number) is .Waiting { .Some(number) } else { .None }
@@ -160,6 +208,7 @@ priv fn answer(mut w: Worker, ticket: u64, answer: ReplayAnswer, before: DiskBef
             w.disk.held.push(HeldAnswer { ticket, done, save, decks })
             return
         }
+        if risk_text(w, done) is .Some(detail) { return ReplayFeed.finish(ticket, unsaved_answer(mut w, done, detail)) }
     }
     ReplayFeed.finish(ticket, answer)
 }

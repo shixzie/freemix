@@ -1,0 +1,724 @@
+namespace freemix.io
+
+// Pictures that fill the monitors of an X11 server, without any I/O: RandR for
+// the monitors, one window for each output, and the pictures by shared memory
+// (MIT-SHM 1.2, which takes a descriptor) or in the requests themselves.
+//
+// The windows are override-redirect: no window manager places, decorates or
+// minimizes them, and they never take the keyboard. They ask for no key and no
+// button, and nothing that happens over them reaches the desktop below.
+
+/// Windows at most, one for each output.
+pub const X11_WINDOWS: u64 = MAX_DISPLAY_OUTPUTS
+priv const X11_MOST_REPLY: u64 = 1_048_576
+priv const X11_MOST_MONITORS: u64 = 16
+/// 8192 x 4320, the largest picture that a display takes today, in any shape: a wall of 15360 x 2160 fits too. Each output
+/// holds two pictures of its display's size, so a server that lies about it must not decide how much memory that is.
+pub const X11_MOST_PIXELS: u64 = 35_389_440
+priv const X11_KEYS_AND_BUTTONS: u32 = 0x204f
+
+@derive(Copy, Eq, Show)
+pub enum X11DisplayStage { Setup, Starting, Ready }
+
+@derive(Copy, Eq, Show)
+priv enum X11DisplayAsk {
+    Randr
+    RandrVersion
+    Shared
+    SharedVersion
+    Saver
+    SaverVersion
+    Edid
+    Monitors
+    /// The same question later, to see that the server lives and that nothing has changed.
+    Again
+    Modes
+    Name(u64)
+    Output(u64)
+    Identity(u64)
+    Mode(u64)
+    /// The segment that was offered.
+    Attach(u32)
+    Detach
+    Drawn(u64)
+    /// Nothing but the sign that everything before it was done.
+    Quiet
+}
+
+/// A rectangle on the root window.
+@derive(Copy, Eq, Show)
+pub struct X11Rect { pub x: i64, pub y: i64, pub width: u64, pub height: u64 }
+
+priv struct X11Monitor {
+    atom: u32
+    output: u32
+    rect: X11Rect
+    label: str = ""
+    refresh: u64 = 0
+    identity: Option<X11Identity> = .None
+}
+
+/// What a monitor says about itself in its EDID.
+@derive(Eq, Show)
+pub struct X11Identity {
+    pub id: str
+    pub model: str
+    /// False if it has no serial number that tells it from another one of its kind.
+    pub unique: bool
+}
+
+/// The id that a monitor got at a connector. It keeps it while other monitors come and go.
+@derive(Eq, Show)
+pub struct X11Known {
+    pub label: str
+    pub identity: str
+    pub id: str
+}
+
+@derive(Copy, Eq, Show)
+priv enum X11Memory { None, Asked, Ready, Refused }
+
+priv struct X11Window {
+    id: u32 = 0
+    rect: X11Rect = X11Rect { x: 0, y: 0, width: 0, height: 0 }
+    covered: bool = false
+    /// The picture that is on its way in requests, and its first row that is not.
+    picture: Option<Vec<u8>> = .None
+    row: u64 = 0
+    sending: bool = false
+    /// Pictures that the server has not confirmed.
+    pending: u64 = 0
+    segment: u32 = 0
+    memory: X11Memory = .None
+}
+
+pub struct X11Display {
+    pub stage: X11DisplayStage = .Setup
+    pub inbox: Vec<u8> = []
+    pub outbox: Vec<u8> = []
+    /// Descriptors that must go out with the first byte of `outbox`.
+    pub fds: Vec<i32> = []
+    pub displays: Vec<DisplayInfo> = []
+    /// Set with each new list of displays. The reader clears it.
+    pub fresh: bool = false
+    /// Replies so far.
+    pub answers: u64 = 0
+    /// Pictures that the server has confirmed.
+    pub drawn: [u64; 2] = [0u64; 2]
+    /// Windows that another program closed or hid. Each is forgotten, and `place` opens it again. The reader clears it.
+    pub closed: [bool; 2] = [false, false]
+    /// A monitor that is larger than a display output can be, and so is not listed.
+    pub vast: Option<X11Rect> = .None
+    /// Hand it to the next connection: the ids stay the same there.
+    pub known: Vec<X11Known> = []
+    present: Vec<X11Known> = []
+    /// Windows that are gone. Errors about them are expected.
+    retired: Vec<u32> = []
+    screen: u64
+    root: u32 = 0
+    whole: X11Rect = X11Rect { x: 0, y: 0, width: 0, height: 0 }
+    /// The most bytes of one request.
+    most: u64 = 0
+    base: u32 = 0
+    room: u32 = 0
+    used: u32 = 0
+    gc: u32 = 0
+    cursor: u32 = 0
+    edid: u32 = 0
+    randr: u8 = 0
+    randr_event: u8 = 0
+    shared: u8 = 0
+    saver: u8 = 0
+    awake: bool = false
+    sequence: u16 = 0
+    asked: Vec<(u16, X11DisplayAsk)> = []
+    scanning: bool = false
+    dirty: bool = false
+    monitors: Vec<X11Monitor> = []
+    modes: Vec<(u32, u64)> = []
+    /// The last answer about the monitors, to compare the next one with.
+    seen: Vec<u8> = []
+    stamp: u32 = 0
+    windows: [X11Window; 2] = [X11Window {}, X11Window {}]
+}
+
+/// Queues the greeting.
+pub fn x11_display(screen: u64, cookie: Option<Vec<u8>>) -> X11Display {
+    let hello = x11_client(screen, 0, X11Area { x: 0, y: 0, width: 1, height: 1 }, false, cookie)
+    X11Display { screen, outbox: hello.outbox.clone() }
+}
+
+@overflow(wrap)
+priv fn X11Display.tell(mut c: X11Display, opcode: u8, detail: u8, body: [u8]) {
+    c.sequence = c.sequence + 1
+    c.outbox.push_bytes([opcode, detail])
+    c.outbox.push_u16_le((1 + body.len() / 4).to_u16())
+    c.outbox.push_bytes(body)
+}
+
+priv fn X11Display.tell_words(mut c: X11Display, opcode: u8, detail: u8, words: [u32]) {
+    let body: Vec<u8> = []
+    for word in words { body.push_u32_le(word) }
+    c.tell(opcode, detail, body)
+}
+
+priv fn X11Display.ask_words(mut c: X11Display, ask: X11DisplayAsk, opcode: u8, detail: u8, words: [u32]) {
+    c.tell_words(opcode, detail, words)
+    c.asked.push((c.sequence, ask))
+}
+
+priv fn X11Display.ask_name(mut c: X11Display, ask: X11DisplayAsk, opcode: u8, name: str) {
+    let body: Vec<u8> = []
+    body.push_u16_le(name.len().to_u16())
+    body.push_u16_le(0)
+    body.push_bytes(std.bytes.of_str(name))
+    x11_pad(mut body)
+    c.tell(opcode, 0, body)
+    c.asked.push((c.sequence, ask))
+}
+
+priv fn X11Display.fresh_id(mut c: X11Display) -> u32 fails { X11Fault } {
+    c.used += 1
+    if c.used > c.room { fail X11Fault.Unsupported }
+    c.base | c.used
+}
+
+/// True while an answer or a part of a picture is outstanding.
+pub fn X11Display.waiting(c: X11Display) -> bool {
+    c.stage == .Setup || !c.asked.is_empty() || !c.outbox.is_empty() || c.windows[0].sending || c.windows[1].sending
+}
+
+/// Reads what has arrived. Any fault is final.
+pub fn X11Display.advance(mut c: X11Display) fails { X11Fault } {
+    if c.stage == .Setup {
+        if c.inbox.len() < 8 { return }
+        let size = 8 + std.bytes.load_u16_le(c.inbox, 6).to_u64() * 4
+        if c.inbox.len() < size { return }
+        // 0 is a refusal, 2 a wish for more proof than a cookie.
+        if c.inbox[0] != 1 { fail X11Fault.Refused }
+        c.begin(size)?
+        c.inbox.consume(size)
+    }
+    while c.inbox.len() >= 32 {
+        let kind = c.inbox[0]
+        let extra = if kind == 1 || kind & 0x7f == 35 { std.bytes.load_u32_le(c.inbox, 4).to_u64() * 4 } else { 0u64 }
+        if extra > X11_MOST_REPLY { fail X11Fault.Oversized }
+        if c.inbox.len() < 32 + extra { return }
+        if kind > 1 { c.event() } else { c.answer(kind == 0, 32 + extra)? }
+        c.inbox.consume(32 + extra)
+        if c.asked.is_empty() && c.stage == .Starting { c.scan() }
+    }
+}
+
+priv fn X11Display.begin(mut c: X11Display, size: u64) fails { X11Fault } {
+    let at = x11_screen_at(c.inbox[0..size], c.screen)?
+    c.root = std.bytes.load_u32_le(c.inbox, at)
+    c.whole = X11Rect { x: 0, y: 0, width: std.bytes.load_u16_le(c.inbox, at + 20).to_u64(), height: std.bytes.load_u16_le(c.inbox, at + 22).to_u64() }
+    c.base = std.bytes.load_u32_le(c.inbox, 12)
+    c.room = std.bytes.load_u32_le(c.inbox, 16)
+    c.most = std.bytes.load_u16_le(c.inbox, 26).to_u64() * 4
+    // The smallest that the protocol allows is 16 KiB.
+    if c.most < 16_384 || c.room & c.base != 0 { fail X11Fault.Malformed }
+    c.stage = .Starting
+    // One context for every picture: the usual values, and no word about each copy.
+    c.gc = c.fresh_id()?
+    c.tell_words(55, 0, [c.gc, c.root, 0x1_0000, 0])
+    // A cursor without any pixel: a bitmap of one zero is its own mask. A new bitmap holds anything.
+    let bitmap = c.fresh_id()?
+    c.tell_words(53, 1, [bitmap, c.root, 1u32 << 16 | 1])
+    let zero = c.fresh_id()?
+    c.tell_words(55, 0, [zero, bitmap, 4, 0])
+    c.tell_words(70, 0, [bitmap, zero, 0, 1u32 << 16 | 1])
+    c.cursor = c.fresh_id()?
+    c.tell_words(93, 0, [c.cursor, bitmap, bitmap, 0, 0, 0, 0])
+    c.tell_words(60, 0, [zero])
+    c.tell_words(54, 0, [bitmap])
+    c.ask_name(.Randr, 98, "RANDR")
+    c.ask_name(.Shared, 98, "MIT-SHM")
+    c.ask_name(.Saver, 98, "MIT-SCREEN-SAVER")
+    c.ask_name(.Edid, 16, "EDID")
+}
+
+/// Lists the monitors. Asked for again when something changes meanwhile.
+priv fn X11Display.scan(mut c: X11Display) {
+    if c.scanning { c.dirty = true; return }
+    c.dirty = false
+    if c.randr == 0 {
+        // Without RandR 1.5 the screen is one display.
+        let mode = DisplayMode.new(c.whole.width, c.whole.height, 0)
+        if c.whole.width * c.whole.height > X11_MOST_PIXELS { c.vast = .Some(c.whole) }
+        c.displays = if mode.is_valid() && c.vast.is_none() { [DisplayInfo.new(DisplayId { value: "x11:screen" }, "X11 screen", mode)] } else { [] }
+        c.fresh = true
+        c.stage = .Ready
+        return
+    }
+    if c.stage == .Starting {
+        // Changes of the screen, the monitors and what is plugged in.
+        c.tell_words(c.randr, 4, [c.root, 7])
+    }
+    c.scanning = true
+    c.monitors.clear()
+    c.modes.clear()
+    c.ask_words(.Monitors, c.randr, 42, [c.root, 1])
+    c.ask_words(.Modes, c.randr, 25, [c.root])
+}
+
+/// Asks the server for a sign of life, and whether the monitors are where they were.
+pub fn X11Display.check(mut c: X11Display) {
+    if c.stage != .Ready || !c.asked.is_empty() { return }
+    // GetInputFocus is the cheapest question that every server answers.
+    if c.randr == 0 { c.ask_words(.Again, 43, 0, []) } else { c.ask_words(.Again, c.randr, 42, [c.root, 1]) }
+}
+
+priv fn X11Display.answer(mut c: X11Display, wrong: bool, size: u64) fails { X11Fault } {
+    let sequence = std.bytes.load_u16_le(c.inbox, 2)
+    let place = c.asked.len()
+    for i in 0..c.asked.len() { if place == c.asked.len() && c.asked[i].0 == sequence { place = i } }
+    if place == c.asked.len() {
+        if !wrong { fail X11Fault.Malformed }
+        // What was under way to a window when it was closed: BadWindow and BadDrawable.
+        let about = std.bytes.load_u32_le(c.inbox, 4)
+        if (c.inbox[1] == 3 || c.inbox[1] == 9) && c.retired.any({ id => id == about }) { return }
+        // An error for something that needs no answer: this connection cannot be trusted with a picture.
+        fail X11Fault.Unsupported
+    }
+    let ask = c.asked[place].1
+    for i in 0..place {
+        // Only these two go well without a word.
+        match c.asked[i].1 {
+            .Attach(segment) => c.settle(segment, .Ready),
+            .Detach => (),
+            _ => fail X11Fault.Malformed,
+        }
+    }
+    c.asked = c.asked[place + 1..].to_vec()
+    c.answers += 1
+    match ask {
+        .Randr => if !wrong && c.inbox[8] != 0 {
+            c.randr = c.inbox[9]
+            c.randr_event = c.inbox[10]
+            c.ask_words(.RandrVersion, c.randr, 0, [1, 5])
+        },
+        .RandrVersion => {
+            let (major, minor) = (std.bytes.load_u32_le(c.inbox, 8), std.bytes.load_u32_le(c.inbox, 12))
+            if wrong || major != 1 || minor < 5 { c.randr = 0 }
+        },
+        .Shared => if !wrong && c.inbox[8] != 0 {
+            c.shared = c.inbox[9]
+            c.ask_words(.SharedVersion, c.shared, 0, [])
+        },
+        .SharedVersion => {
+            let (major, minor) = (std.bytes.load_u16_le(c.inbox, 8), std.bytes.load_u16_le(c.inbox, 10))
+            if wrong || major != 1 || minor < 2 { c.shared = 0 }
+        },
+        .Saver => if !wrong && c.inbox[8] != 0 {
+            c.saver = c.inbox[9]
+            c.ask_words(.SaverVersion, c.saver, 0, [0x101])
+        },
+        .SaverVersion => {
+            let (major, minor) = (std.bytes.load_u16_le(c.inbox, 8), std.bytes.load_u16_le(c.inbox, 10))
+            if wrong || major != 1 || minor < 1 { c.saver = 0 }
+        },
+        .Edid => c.edid = if wrong { 0 } else { std.bytes.load_u32_le(c.inbox, 8) },
+        .Again => {
+            if wrong { fail X11Fault.Unsupported }
+            if c.randr != 0 && (size < 32 || c.inbox[12..size] != c.seen.view_of()) { c.scan() }
+        },
+        .Attach(segment) => {
+            // The requests carry the pictures of this window. The other one keeps what it has.
+            if !wrong { fail X11Fault.Malformed }
+            c.settle(segment, .Refused)
+        },
+        // It was never attached.
+        .Detach => if !wrong { fail X11Fault.Malformed },
+        .Quiet => if wrong { fail X11Fault.Unsupported },
+        .Drawn(w) => {
+            if wrong || c.windows[w].pending == 0 { fail X11Fault.Unsupported }
+            c.windows[w].pending -= 1
+            c.drawn[w] = c.drawn[w] + 1
+        },
+        _ => c.scanned(ask, wrong, size)?,
+    }
+}
+
+// The answer about a segment, unless its window has another one by now.
+priv fn X11Display.settle(mut c: X11Display, segment: u32, memory: X11Memory) {
+    for w in 0..X11_WINDOWS {
+        if c.windows[w].segment == segment && c.windows[w].memory == .Asked { c.windows[w].memory = memory }
+    }
+}
+
+priv fn X11Display.scanned(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, size: u64) fails { X11Fault } {
+    match ask {
+        .Monitors => {
+            if wrong { fail X11Fault.Unsupported }
+            c.seen = c.inbox[12..size].to_vec()
+            let count = std.bytes.load_u32_le(c.inbox, 12).to_u64()
+            let at = 32u64
+            for _ in 0..count {
+                if at + 24 > size { fail X11Fault.Malformed }
+                let outputs = std.bytes.load_u16_le(c.inbox, at + 6).to_u64()
+                if at + 24 + outputs * 4 > size { fail X11Fault.Malformed }
+                let rect = X11Rect { x: x11_short(c.inbox, at + 8), y: x11_short(c.inbox, at + 10),
+                    width: std.bytes.load_u16_le(c.inbox, at + 12).to_u64(), height: std.bytes.load_u16_le(c.inbox, at + 14).to_u64() }
+                if c.monitors.len() < X11_MOST_MONITORS {
+                    c.monitors.push(X11Monitor { atom: std.bytes.load_u32_le(c.inbox, at),
+                        output: if outputs > 0 { std.bytes.load_u32_le(c.inbox, at + 24) } else { 0 }, rect })
+                }
+                at += 24 + outputs * 4
+            }
+        },
+        .Modes => {
+            if wrong { fail X11Fault.Unsupported }
+            c.stamp = std.bytes.load_u32_le(c.inbox, 12)
+            let at = 32 + (std.bytes.load_u16_le(c.inbox, 16).to_u64() + std.bytes.load_u16_le(c.inbox, 18).to_u64()) * 4
+            let count = std.bytes.load_u16_le(c.inbox, 20).to_u64()
+            if at + count * 32 > size { fail X11Fault.Malformed }
+            for i in 0..count { c.modes.push((std.bytes.load_u32_le(c.inbox, at + i * 32), x11_refresh(c.inbox[at + i * 32..at + i * 32 + 32]))) }
+            for i in 0..c.monitors.len() {
+                c.ask_words(.Name(i), 17, 0, [c.monitors[i].atom])
+                if c.monitors[i].output == 0 { continue }
+                c.ask_words(.Output(i), c.randr, 9, [c.monitors[i].output, c.stamp])
+                if c.edid != 0 { c.ask_words(.Identity(i), c.randr, 15, [c.monitors[i].output, c.edid, 0, 0, 64, 0]) }
+            }
+        },
+        // An output may vanish between two questions. Its other answers are still good.
+        .Name(i) => if !wrong {
+            let count = std.bytes.load_u16_le(c.inbox, 8).to_u64()
+            if 32 + count > size { fail X11Fault.Malformed }
+            c.monitors[i].label = x11_plain(c.inbox[32..32 + count])
+        },
+        .Output(i) => if !wrong && std.bytes.load_u32_le(c.inbox, 12) != 0 {
+            c.ask_words(.Mode(i), c.randr, 20, [std.bytes.load_u32_le(c.inbox, 12), c.stamp])
+        },
+        .Identity(i) => if !wrong && c.inbox[1] == 8 {
+            let count = std.bytes.load_u32_le(c.inbox, 16).to_u64()
+            if 32 + count > size { fail X11Fault.Malformed }
+            c.monitors[i].identity = x11_identity(c.inbox[32..32 + count])
+        },
+        .Mode(i) => if !wrong {
+            let mode = std.bytes.load_u32_le(c.inbox, 20)
+            for (id, refresh) in c.modes { if id == mode { c.monitors[i].refresh = refresh } }
+        },
+        _ => fail X11Fault.Malformed,
+    }
+    // A picture's confirmation may still be on its way.
+    if c.asked.any({ a => a.1 is .Modes | .Name(_) | .Output(_) | .Identity(_) | .Mode(_) }) { return }
+    c.scanning = false
+    c.displays = c.inventory()
+    c.fresh = true
+    c.stage = .Ready
+    if c.dirty { c.scan() }
+}
+
+priv fn X11Display.event(mut c: X11Display) {
+    let kind = c.inbox[0] & 0x7f
+    if c.randr != 0 && (kind == c.randr_event || kind.to_u64() == c.randr_event.to_u64() + 1) && c.stage == .Ready { c.scan(); return }
+    if kind == 17 || kind == 18 {
+        // Another program destroyed or hid a window of ours. Our own requests come here too, with an id that is gone.
+        let gone = std.bytes.load_u32_le(c.inbox, 8)
+        for w in 0..X11_WINDOWS {
+            if gone == 0 || c.windows[w].id != gone { continue }
+            if kind == 18 { c.tell_words(4, 0, [gone]) }
+            c.forget(w)
+            c.closed[w] = true
+        }
+        return
+    }
+    if kind != 15 { return }
+    let window = std.bytes.load_u32_le(c.inbox, 4)
+    for w in 0..X11_WINDOWS { if c.windows[w].id == window && window != 0 { c.windows[w].covered = c.inbox[8] != 0 } }
+}
+
+// Thousandths of a hertz from the clock and the raster with its blanking. 0 if the server does not say.
+priv fn x11_refresh(b: [u8]) -> u64 {
+    let raster = std.bytes.load_u16_le(b, 16).to_u64() * std.bytes.load_u16_le(b, 24).to_u64()
+    if raster == 0 { return 0 }
+    let flags = std.bytes.load_u32_le(b, 28)
+    let clock = std.bytes.load_u32_le(b, 8).to_u64() * 1_000
+    if flags & 0x10 != 0 { clock *= 2 }
+    if flags & 0x20 != 0 { clock /= 2 }
+    let refresh = (clock + raster / 2) / raster
+    if refresh > MAX_DISPLAY_REFRESH_MILLIHERTZ { 0 } else { refresh }
+}
+
+// Fit for an id and for the command line: a comma ends a field there, and a bar begins a name.
+priv fn x11_plain(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    for i in 0..std.num.min<u64>(b.len(), 96) {
+        out.push(if b[i] < 32 || b[i] > 126 || b[i] == ',' || b[i] == '|' { ('_') } else { b[i] })
+    }
+    std.text.from_utf8_lossy(out).trim()
+}
+
+/// The maker, the model and the serial number. None for a damaged EDID, which must not become an identity.
+pub fn x11_identity(b: [u8]) -> Option<X11Identity> {
+    if b.len() < 128 || b[0..8] != [0u8, 255, 255, 255, 255, 255, 255, 0] { return .None }
+    let sum = 0u64
+    for i in 0..128u64 { sum += b[i].to_u64() }
+    if sum % 256 != 0 { return .None }
+    let maker = std.bytes.load_u16_be(b, 8)
+    let letters: Vec<u8> = []
+    for shift in [10u16, 5, 0] {
+        let letter = ((maker >> shift) & 31).to_u8()
+        letters.push(if letter == 0 || letter > 26 { ('_') } else { letter + 64 })
+    }
+    let serial = std.bytes.load_u32_le(b, 12)
+    let model = ""
+    let text = ""
+    for at in [54u64, 72, 90, 108] {
+        if b[at] != 0 || b[at + 1] != 0 || b[at + 2] != 0 { continue }
+        let end = std.bytes.find_byte(b, at + 5, at + 18, 10)
+        if b[at + 3] == 0xfc { model = x11_plain(b[at + 5..end]) }
+        if b[at + 3] == 0xff { text = x11_plain(b[at + 5..end]) }
+    }
+    // Makers that give no number write one of these into all of their monitors.
+    let blank = serial == 0 || serial == 1 || serial == 0x0101_0101 || serial == 0xffff_ffff
+    let digits = false
+    for i in 0..text.len() { if text.byte(i) != '0' && text.byte(i) != ' ' { digits = true } }
+    let id = "edid:${std.text.from_utf8_lossy(letters)}-${std.bytes.load_u16_le(b, 10)}-${serial}"
+    if digits { id = "${id}-${text}" }
+    .Some(X11Identity { id, model, unique: !blank || digits })
+}
+
+// An id names the monitor and not the socket it is in, as long as it can be told from its twins. A
+// monitor that cannot be is known by both. One that is there already keeps its id when a twin arrives.
+priv fn X11Display.inventory(mut c: X11Display) -> Vec<DisplayInfo> {
+    let labels: Vec<str> = []
+    let own: Vec<str> = []
+    let ids: Vec<str> = []
+    for i in 0..c.monitors.len() {
+        let label = if c.monitors[i].label.is_empty() { "monitor ${i + 1}" } else { c.monitors[i].label.clone() }
+        let identity = match c.monitors[i].identity {
+            .Some(d) => if d.unique { d.id.clone() } else { "${d.id}@${label}" },
+            .None => "x11:${label}",
+        }
+        ids.push(x11_known(c.present, label, identity))
+        labels.push(label)
+        own.push(identity)
+    }
+    for i in 0..ids.len() {
+        if !ids[i].is_empty() { continue }
+        let id = x11_known(c.known, labels[i], own[i])
+        if id.is_empty() {
+            id = own[i].clone()
+            for j in 0..own.len() { if j != i && own[j] == own[i] { id = "${own[i]}@${labels[i]}" } }
+        }
+        if ids.any({ other => other == id }) { id = "${own[i]}@${labels[i]}" }
+        ids[i] = id
+    }
+    c.present = []
+    c.vast = .None
+    let out: Vec<DisplayInfo> = []
+    for i in 0..ids.len() {
+        let rect = c.monitors[i].rect
+        let id = ids[i].clone()
+        if rect.width * rect.height > X11_MOST_PIXELS { c.vast = .Some(rect); continue }
+        let mode = DisplayMode.new(rect.width, rect.height, c.monitors[i].refresh)
+        if !mode.is_valid() || (out.any { d => d.id.value == id }) { continue }
+        let row = X11Known { label: labels[i].clone(), identity: own[i].clone(), id: id.clone() }
+        if x11_known(c.known, row.label, row.identity) != id {
+            c.known = c.known.filter { k => k.label != row.label || k.identity != row.identity }
+            if c.known.len() >= 32 { c.known = c.known[1..].to_vec() }
+            c.known.push(row.clone())
+        }
+        c.present.push(row)
+        let name = labels[i].clone()
+        if c.monitors[i].identity is .Some(d) && !d.model.is_empty() { name = "${d.model} (${labels[i]})" }
+        let info = DisplayInfo.new(DisplayId { value: id }, name, mode)
+        info.x = rect.x
+        info.y = rect.y
+        out.push(info)
+    }
+    out
+}
+
+priv fn x11_known(rows: [X11Known], label: str, identity: str) -> str {
+    for row in rows { if row.label == label && row.identity == identity { return row.id.clone() } }
+    ""
+}
+
+/// Opens the window of output `w`, black and without a pointer, or moves it.
+pub fn X11Display.place(mut c: X11Display, w: u64, rect: X11Rect) fails { X11Fault } {
+    if c.stage != .Ready || c.windows[w].id != 0 && c.windows[w].rect == rect { return }
+    let corner = x11_signed(rect.x) | x11_signed(rect.y) << 16
+    let sides = rect.width.to_u32() | rect.height.to_u32() << 16
+    if c.windows[w].id != 0 {
+        // What is left of a picture has the old size.
+        c.windows[w].sending = false
+        if c.windows[w].rect.width != rect.width || c.windows[w].rect.height != rect.height { c.unshare(w) }
+        c.windows[w].rect = rect
+        // x, y, width, height, and in front of the others.
+        c.tell_words(12, 0, [c.windows[w].id, 0x4f, x11_signed(rect.x), x11_signed(rect.y), rect.width.to_u32(), rect.height.to_u32(), 0])
+        return
+    }
+    let id = c.fresh_id()?
+    // Black below and around; no window manager; told when covered or closed; keys and buttons end here; no pointer.
+    c.tell_words(1, 0, [id, c.root, corner, sides, 1u32 << 16, 0, 0x5a0a, 0, 0, 1, 0x3_0000, X11_KEYS_AND_BUTTONS, c.cursor])
+    c.property(id, 39, std.bytes.of_str("FreeMix Display Output ${w + 1}"))
+    // Two words, each with a zero behind it.
+    let class: Vec<u8> = []
+    for word in ["freemixd", "FreeMix"] {
+        class.push_bytes(std.bytes.of_str(word))
+        class.push(0)
+    }
+    c.property(id, 67, class)
+    c.tell_words(8, 0, [id])
+    c.windows[w].id = id
+    c.windows[w].rect = rect
+    c.windows[w].covered = false
+    c.keep_awake()
+}
+
+// Two's complement in the low 16 bits, or in 32 where the server reads only those.
+priv fn x11_signed(v: i64) -> u32 { if v < 0 { (v + 65_536).to_u32() } else { v.to_u32() } }
+
+priv fn X11Display.property(mut c: X11Display, window: u32, name: u32, text: [u8]) {
+    let body: Vec<u8> = []
+    // The type is STRING, in bytes.
+    for word in [window, name, 31u32, 8, text.len().to_u32()] { body.push_u32_le(word) }
+    body.push_bytes(text)
+    x11_pad(mut body)
+    c.tell(18, 0, body)
+}
+
+// A show gives the server no input for hours, and it would switch the monitors off. The wish ends with the connection.
+priv fn X11Display.keep_awake(mut c: X11Display) {
+    let wanted = c.windows[0].id != 0 || c.windows[1].id != 0
+    if c.saver == 0 || c.awake == wanted { return }
+    c.awake = wanted
+    c.tell_words(c.saver, 5, [if wanted { 1 } else { 0 }])
+}
+
+pub fn X11Display.remove(mut c: X11Display, w: u64) {
+    if c.windows[w].id == 0 { return }
+    c.tell_words(4, 0, [c.windows[w].id])
+    c.forget(w)
+}
+
+priv fn X11Display.forget(mut c: X11Display, w: u64) {
+    if c.retired.len() >= 64 { c.retired = c.retired[32..].to_vec() }
+    c.retired.push(c.windows[w].id)
+    c.windows[w].id = 0
+    c.windows[w].sending = false
+    c.windows[w].covered = false
+    // Pictures that nobody will see are not counted.
+    c.windows[w].pending = 0
+    for i in 0..c.asked.len() { if c.asked[i].1 == .Drawn(w) { c.asked[i] = (c.asked[i].0, X11DisplayAsk.Quiet) } }
+    c.unshare(w)
+    c.keep_awake()
+}
+
+/// Black, whatever was on its way.
+pub fn X11Display.clear(mut c: X11Display, w: u64) {
+    if c.windows[w].id == 0 { return }
+    c.windows[w].sending = false
+    c.tell_words(61, 0, [c.windows[w].id, 0, 0])
+}
+
+/// Whether something lies over the window. Not so for the other output's window on a mirrored monitor.
+pub fn X11Display.covered(c: X11Display, w: u64) -> bool {
+    let (a, b) = (c.windows[w].rect, c.windows[1 - w].rect)
+    let apart = c.windows[1 - w].id == 0 || a.x + a.width.to_i64() <= b.x || b.x + b.width.to_i64() <= a.x ||
+        a.y + a.height.to_i64() <= b.y || b.y + b.height.to_i64() <= a.y
+    c.windows[w].id != 0 && c.windows[w].covered && apart
+}
+
+pub fn X11Display.raise(mut c: X11Display, w: u64) {
+    if c.windows[w].id != 0 { c.tell_words(12, 0, [c.windows[w].id, 0x40, 0]) }
+}
+
+/// The size of the window, if there is one.
+pub fn X11Display.window(c: X11Display, w: u64) -> Option<X11Rect> {
+    if c.windows[w].id == 0 { .None } else { .Some(c.windows[w].rect) }
+}
+
+/// True while the server has not taken the last picture, or not yet said whether it shares memory.
+pub fn X11Display.busy(c: X11Display, w: u64) -> bool {
+    c.windows[w].sending || c.windows[w].pending > 0 || c.windows[w].memory == .Asked
+}
+
+/// Whether the server may take memory for the pictures of `w`.
+pub fn X11Display.shares(c: X11Display, w: u64) -> bool { c.shared != 0 && c.windows[w].memory != .Refused }
+pub fn X11Display.attached(c: X11Display, w: u64) -> bool { c.windows[w].memory == .Ready }
+
+/// Offers memory for the pictures of `w`. The caller sends `fds` with the next bytes, and closes `fd` afterwards. It
+/// closes `fd` at once if this fails or answers false: then nothing was asked.
+pub fn X11Display.share(mut c: X11Display, w: u64, fd: i32) -> bool fails { X11Fault } {
+    if c.shared == 0 || c.windows[w].id == 0 || c.windows[w].memory != .None { return false }
+    let segment = c.fresh_id()?
+    c.windows[w].segment = segment
+    c.windows[w].memory = .Asked
+    c.fds.push(fd)
+    // The server only reads it.
+    c.tell_words(c.shared, 6, [segment, 1])
+    c.asked.push((c.sequence, .Attach(segment)))
+    // A question that is always answered: by then a refusal has come.
+    c.ask_words(.Quiet, 43, 0, [])
+    true
+}
+
+/// Ends it. The server keeps its own hold until it has drawn what it was told to.
+priv fn X11Display.unshare(mut c: X11Display, w: u64) {
+    let held = c.windows[w].memory == .Asked || c.windows[w].memory == .Ready
+    c.windows[w].memory = .None
+    if !held { return }
+    c.ask_words(.Detach, c.shared, 2, [c.windows[w].segment])
+    c.ask_words(.Quiet, 43, 0, [])
+}
+
+/// Shows what lies in the shared memory: blue, green, red and an unused byte for each pixel of the window.
+pub fn X11Display.draw_shared(mut c: X11Display, w: u64) {
+    if c.windows[w].id == 0 || c.windows[w].memory != .Ready { return }
+    let sides = c.windows[w].rect.width.to_u32() | c.windows[w].rect.height.to_u32() << 16
+    // 24 bits deep, whole pixels, no event.
+    c.tell_words(c.shared, 3, [c.windows[w].id, c.gc, sides, 0, sides, 0, 0x218, c.windows[w].segment, 0])
+    c.windows[w].pending += 1
+    c.ask_words(.Drawn(w), 43, 0, [])
+}
+
+/// Shows a picture without shared memory. `fill` puts it into requests, a part at a time.
+pub fn X11Display.draw(mut c: X11Display, w: u64, move picture: Vec<u8>) {
+    let r = c.windows[w].rect
+    if c.windows[w].id == 0 || picture.len() != r.width * r.height * 4 { return }
+    c.windows[w].picture = .Some(move picture)
+    c.windows[w].row = 0
+    c.windows[w].sending = true
+}
+
+/// The memory of the last picture, to use again.
+pub fn X11Display.reclaim(mut c: X11Display, w: u64) -> Vec<u8> {
+    if c.windows[w].sending { return [] }
+    c.windows[w].picture.take() ?? []
+}
+
+/// Puts the next rows of a waiting picture into the empty outbox.
+pub fn X11Display.fill(mut c: X11Display) fails { X11Fault } {
+    for w in 0..X11_WINDOWS {
+        if !c.outbox.is_empty() || !c.windows[w].sending { continue }
+        let r = c.windows[w].rect
+        let line = r.width * 4
+        let rows = std.num.min<u64>((c.most - 24) / line, r.height - c.windows[w].row)
+        // A window of more than 4,090 pixels on a server with the smallest requests.
+        if rows == 0 { fail X11Fault.Unsupported }
+        let from = c.windows[w].row
+        let head: Vec<u8> = []
+        for word in [c.windows[w].id, c.gc, r.width.to_u32() | rows.to_u32() << 16, from.to_u32() << 16, 24u32 << 8] { head.push_u32_le(word) }
+        c.put_rows(w, head, from * line, (from + rows) * line)
+        c.windows[w].row = from + rows
+        if from + rows == r.height {
+            c.windows[w].sending = false
+            c.windows[w].pending += 1
+            c.ask_words(.Drawn(w), 43, 0, [])
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn X11Display.put_rows(mut c: X11Display, w: u64, head: [u8], from: u64, to: u64) {
+    c.sequence = c.sequence + 1
+    c.outbox.push_bytes([72, 2])
+    c.outbox.push_u16_le(((24 + to - from) / 4).to_u16())
+    c.outbox.push_bytes(head)
+    if c.windows[w].picture is .Some(p) { c.outbox.push_bytes(p[from..to]) }
+}

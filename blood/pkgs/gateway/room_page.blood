@@ -77,7 +77,29 @@ priv fn room_tile(es: bool, row: freemix.webui.RoomInput) -> str {
     room_button("preview", label, "data-input='${row.id}' class='tile'", key)
 }
 
-priv fn room_switcher(es: bool) -> str {
+/// Program's T-bar with its slider, and a line for each other mix whose T-bar is held. Letting go of the slider ends
+/// nothing, as in Studio's Mixes window.
+priv fn room_bar_rows(es: bool, view: freemix.webui.RoomView) -> str {
+    let bar = tr(es, "T-bar", "Palanca")
+    let out = "<div class='line' role='group' data-bar-row='1' aria-label='${bar}'><b>${bar}</b>"
+    out.push(room_button("bar-start", tr(es, "Start T-bar", "Iniciar palanca"), "data-slot='1' data-kind='kind'"))
+    out.push("<input type='range' data-bar='1' data-guide='room.bar' data-held min='0' max='10000' step='100' value='0' aria-label='${bar}' hidden>")
+    out.push(room_bar_ends(es, 1))
+    for row in view.mixes {
+        if row.direct { continue }
+        let mix = "${tr(es, "Mix", "Mezcla")} ${row.slot}"
+        out.push("</div><div class='line' role='group' data-bar-row='${row.slot}' aria-label='${bar}, ${mix}' hidden><b>${bar} · ${mix}</b>${room_bar_ends(es, row.slot)}")
+    }
+    out.push("</div>")
+    out
+}
+
+priv fn room_bar_ends(es: bool, mix: u64) -> str {
+    let more = "data-slot='${mix}' data-held hidden"
+    "<span class='now'></span>${room_button("bar-commit", tr(es, "Finish", "Terminar"), more)}${room_button("bar-cancel", tr(es, "Cancel", "Cancelar"), more)}"
+}
+
+priv fn room_switcher(es: bool, view: freemix.webui.RoomView) -> str {
     let out = "<section id='switcher'><h2>${tr(es, "Switcher", "Mezclador")}</h2><div class='row'>"
     out.push(room_button("cut", tr(es, "Cut", "Corte"), "class='main'", "c"))
     out.push(room_button("auto", tr(es, "Auto", "Automática"), "data-kind='kind' data-ms='ms' class='main'", "a"))
@@ -85,7 +107,7 @@ priv fn room_switcher(es: bool) -> str {
     out.push("<label>${tr(es, "Duration", "Duración")} (ms) <input id='ms' data-guide='room.ms' type='number' inputmode='numeric' min='40' max='10000' step='10' value='500'></label>")
     out.push(room_button("black", tr(es, "Fade to black", "Fundir a negro"), "data-ms='ms' ${ROOM_TWICE}", "b"))
     out.push(room_button("restore", tr(es, "Return from black", "Volver de negro"), "data-ms='ms' hidden"))
-    out.push("</div><progress id='running' max='1' value='0' aria-label='${tr(es, "Transition", "Transición")}'></progress><p id='why' class='reason'></p></section>")
+    out.push("</div><progress id='running' max='1' value='0' aria-label='${tr(es, "Transition", "Transición")}'></progress>${room_bar_rows(es, view)}<p id='why' class='reason'></p></section>")
     out
 }
 
@@ -163,7 +185,17 @@ priv fn room_outputs(es: bool, view: freemix.webui.RoomView) -> str {
         let text = freemix.ui.output_failure_advice(code)
         out.push("<li data-code='${code.token()}'>${tr(es, text.en, text.es)}</li>")
     }
-    out.push("</ul><p id='disk'></p></section>")
+    out.push("</ul>${room_cuts(es)}<p id='disk'></p></section>")
+    out
+}
+
+/// Why a recording's file failed, for the script to put behind the counts. A code without words shows its token.
+priv fn room_cuts(es: bool) -> str {
+    let out = "<ul id='cuts' hidden>"
+    for code in freemix.protocol.OutputFailureCode.all() {
+        if freemix.ui.recording_failure_words(code) is .Some(text) { out.push("<li data-code='${code.token()}'>${tr(es, text.en, text.es)}</li>") }
+    }
+    out.push("</ul>")
     out
 }
 
@@ -241,12 +273,12 @@ priv fn room_page(ctx: Context, state: RoomState, ticket: str) -> http.Response 
     let out = "<style>${ROOM_STYLE}</style><div id='room' data-key='${ctx.csrf}' data-ticket='${ticket}' data-shape='${state.shape}' data-link='wait'>"
     out.push("<p class='row'><strong>${named(state.view.show)}</strong> <span id='link' role='status'>${tr(es, "Connecting", "Conectando")}</span></p><p id='say' role='status'></p>")
     out.push("<noscript><p class='note'><a href='${esc(url("/operator", es, false))}'>${title("/operator", es)}</a> ${tr(es, "This page needs scripts. The operator page works without them.", "Esta página necesita scripts. La página del operador funciona sin ellos.")}</p></noscript>")
-    out.push("${room_wall(es, state.view)}${room_switcher(es)}${room_layers(es, state.view)}${room_mixes(es, state.view)}${room_sound_section(es, state.sound)}${room_cue_lists(es, state)}${room_playlist(es, state.view)}${room_cameras(es, state)}${room_outputs(es, state.view)}${room_statistics_part(es)}")
+    out.push("${room_wall(es, state.view)}${room_switcher(es, state.view)}${room_layers(es, state.view)}${room_mixes(es, state.view)}${room_sound_section(es, state.sound)}${room_cue_lists(es, state)}${room_playlist(es, state.view)}${room_cameras(es, state)}${room_outputs(es, state.view)}${room_statistics_part(es)}")
     out.push("</div><script>${ROOM_SCRIPT}</script>")
     shell(ctx, out)
 }
 
-priv const ROOM_STYLE: str = "#room section{margin:.85rem 0}#room h2,#room h3{margin-top:0}#sheet{position:relative;max-width:64rem;margin:auto;background:#05070b}#picture{display:block;width:100%;height:auto}#tiles{position:absolute;inset:0;display:grid;grid-template-columns:repeat(4,1fr);grid-auto-rows:1fr}#tiles .big{grid-column:span 2;grid-row:span 2;margin:0;display:flex;align-items:flex-end;border:.2rem solid #6cffc6}#tiles .big.program{border-color:#ff5c6c;background:none}#tiles .big.preview{background:none}#tiles .big span,.tile span{background:#05070be0;color:#f2f6ff;padding:.1rem .4rem;font-size:.85rem;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#tiles .tile{position:relative;min-height:0;min-width:0;padding:0;border-radius:0;border:.2rem solid #51617a;background:none;display:flex;align-items:flex-end;justify-content:space-between}#room .tile.program{border-color:#ff5c6c}#room .tile.preview{border-color:#6cffc6}#tiles .tile:hover{background:#85dfff30}#tiles .tile:focus-visible,#room .tile:focus-visible{outline:.25rem solid #ffdf7e;outline-offset:-.25rem}.state{font-style:normal;font-size:.75rem;font-weight:700;background:#05070be0;color:#fff;padding:0 .3rem}.state:empty{display:none}#room[data-link=lost] #picture,#room[data-picture=old] #picture{visibility:hidden}#room[data-link=lost] #tiles{background:repeating-linear-gradient(45deg,#2a2a2a 0 1.2rem,#454545 1.2rem 2.4rem)}#room .main{min-width:7rem;min-height:3.6rem;font-size:1.2rem}#room .armed{background:#ffdf7e;color:#111}#running{width:100%;height:.6rem}.reason:empty,#say:empty,#picture-note:empty{display:none}.reason{color:#ffdf7e}#say{border-inline-start:.35rem solid #ffdf7e;padding:.4rem .8rem}.line{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem;padding:.4rem 0;border-top:1px solid #354760}.line b{min-width:7rem}.line select{max-width:14rem}#strips{display:grid;gap:.6rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr))}.strip{border:1px solid #354760;border-radius:.6rem;padding:.6rem;min-width:0}.strip meter,.strip input{width:100%}.strip input{min-height:2.8rem;padding:0}.on{outline:.2rem solid #ffdf7e}#list li.live,#cues li.live{font-weight:700;color:#ffabb5}#cues li.next{font-weight:700;color:#6cffc6}#stats ul{columns:18rem;font-variant-numeric:tabular-nums}#room .hot{color:#ffabb5}@media(max-width:30rem){#tiles .big span,.tile span{font-size:.65rem}.state{display:none}}@media(forced-colors:active){#tiles .tile,#tiles .big{forced-color-adjust:none}}"
+priv const ROOM_STYLE: str = "#room section{margin:.85rem 0}#room h2,#room h3{margin-top:0}#sheet{position:relative;max-width:64rem;margin:auto;background:#05070b}#picture{display:block;width:100%;height:auto}#tiles{position:absolute;inset:0;display:grid;grid-template-columns:repeat(4,1fr);grid-auto-rows:1fr}#tiles .big{grid-column:span 2;grid-row:span 2;margin:0;display:flex;align-items:flex-end;border:.2rem solid #6cffc6}#tiles .big.program{border-color:#ff5c6c;background:none}#tiles .big.preview{background:none}#tiles .big span,.tile span{background:#05070be0;color:#f2f6ff;padding:.1rem .4rem;font-size:.85rem;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#tiles .tile{position:relative;min-height:0;min-width:0;padding:0;border-radius:0;border:.2rem solid #51617a;background:none;display:flex;align-items:flex-end;justify-content:space-between}#room .tile.program{border-color:#ff5c6c}#room .tile.preview{border-color:#6cffc6}#tiles .tile:hover{background:#85dfff30}#tiles .tile:focus-visible,#room .tile:focus-visible{outline:.25rem solid #ffdf7e;outline-offset:-.25rem}.state{font-style:normal;font-size:.75rem;font-weight:700;background:#05070be0;color:#fff;padding:0 .3rem}.state:empty{display:none}#room[data-link=lost] #picture,#room[data-picture=old] #picture{visibility:hidden}#room[data-link=lost] #tiles{background:repeating-linear-gradient(45deg,#2a2a2a 0 1.2rem,#454545 1.2rem 2.4rem)}#room .main{min-width:7rem;min-height:3.6rem;font-size:1.2rem}#room .armed{background:#ffdf7e;color:#111}#room .waits{outline:.2rem dashed #ffdf7e}#running{width:100%;height:.6rem}.reason:empty,#say:empty,#picture-note:empty{display:none}.reason{color:#ffdf7e}#say{border-inline-start:.35rem solid #ffdf7e;padding:.4rem .8rem}.line{display:flex;flex-wrap:wrap;align-items:center;gap:.6rem;padding:.4rem 0;border-top:1px solid #354760}.line b{min-width:7rem}.line select{max-width:14rem}.line input[type=range]{flex:1 1 14rem;min-width:10rem;min-height:2.8rem;padding:0}#strips{display:grid;gap:.6rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,12rem),1fr))}.strip{border:1px solid #354760;border-radius:.6rem;padding:.6rem;min-width:0}.strip meter,.strip input{width:100%}.strip input{min-height:2.8rem;padding:0}.on{outline:.2rem solid #ffdf7e}#list li.live,#cues li.live{font-weight:700;color:#ffabb5}#cues li.next{font-weight:700;color:#6cffc6}#stats ul{columns:18rem;font-variant-numeric:tabular-nums}#room .hot{color:#ffabb5}@media(max-width:30rem){#tiles .big span,.tile span{font-size:.65rem}.state{display:none}}@media(forced-colors:active){#tiles .tile,#tiles .big{forced-color-adjust:none}}"
 
 /// Fixed text: the policy names it by its hash.
 priv const ROOM_SCRIPT: str = r##"(()=>{'use strict';
@@ -255,6 +287,8 @@ const EVERY=200,SILENCE=2500,OLD=1500,ASK=3000,words=s=>{const w=(s||'').split('
 // A counter's name comes from the server. The table of a loaded language holds only what this script names.
 const NAMED=[t('Longest gap between frames, last minute','Mayor pausa entre fotogramas, \u00faltimo minuto'),t('Frames without a new picture, input','Fotogramas sin imagen nueva, entrada'),t('Without a new picture in the last 10 s, input','Sin imagen nueva en los \u00faltimos 10 s, entrada'),t('Frames waiting, input','Fotogramas en espera, entrada'),t('Memory for frames, input','Memoria para fotogramas, entrada'),t('Frames dropped, input','Fotogramas descartados, entrada'),t('Most frames dropped at once, input','M\u00e1ximo de fotogramas descartados de una vez, entrada'),t('Catching up, frames to go, input','Recuperando retraso, fotogramas restantes, entrada'),t('Running on without timecode for','Funcionando sin c\u00f3digo de tiempo desde hace'),t('Timecode jumps','Saltos del c\u00f3digo de tiempo'),t('Web page started again after a fault, input','P\u00e1gina web reiniciada tras un fallo, entrada'),
 t('Pictures are in time','Las im\u00e1genes salen a tiempo'),t('Pictures are too slow by','Las im\u00e1genes tardan de m\u00e1s'),t('Probably enough to take out','Probablemente basta con quitar'),t('Helps most to take out, but is not enough','Lo que m\u00e1s ayuda quitar, aunque no basta'),t('Half the frame rate would fit','Con la mitad de fotogramas por segundo cabr\u00eda'),
+t('Presses on control surfaces not carried out','Pulsaciones en superficies de control sin efecto'),
+t('T-bar pulls on control surfaces not carried out','Tirones de palanca en superficies de control sin efecto'),
 t('Answers that held the show','Respuestas que retuvieron el programa'),
 t('Longest hold for an answer','Retenci\u00f3n m\u00e1s larga por una respuesta'),
 t('Busiest reporting GPU','GPU con mayor carga medida'),
@@ -262,7 +296,7 @@ t('Open hardware encoder jobs','Codificaciones por hardware abiertas'),
 t('Hardware jobs producing frames','Codificaciones por hardware con fotogramas nuevos'),
 t('Hardware jobs stopping','Codificaciones por hardware en cierre'),
 t('Hardware session limit','L\u00edmite de sesiones de hardware'),
-t('Show too late for the sound output','El programa lleg\u00f3 tarde a la salida de sonido'),
+t('Too little sound waiting for the sound output','Muy poco sonido en espera para la salida de sonido'),
 t('Sound device got nothing from its player','El dispositivo de sonido no recibi\u00f3 nada de su reproductor'),
 t('Audio read speed (+ faster), input','Velocidad de lectura del audio (+ acelera), entrada'),
 t('Layers playing','Capas en reproducci\u00f3n'),
@@ -297,12 +331,33 @@ t('Its helper and the server could not keep up with each other.','Su programa au
 t('The connection to its helper broke.','Se cort\u00f3 la conexi\u00f3n con su programa auxiliar.'),
 t('It failed for a reason that this program does not know.','Fall\u00f3 por un motivo que este programa no conoce.')],
   counter=q=>{const w=q.split('|'),dash=' \u2014 ',a=w[2].split(dash),b=w[3].split(dash);return t(w[0],w[1])+(es?b[0]:a[0])+(a[1]?dash+t(a[1],b[1]):'');};
+// Why a Stinger cannot be loaded: its input is offline, or its clip was refused.
+const OFFLINE={source_missing:t('source missing','falta la fuente'),
+source_changed:t('source changed','la fuente ha cambiado'),
+unsupported:t('unsupported format','formato no admitido'),
+decode_failed:t('cannot decode','no se puede decodificar'),
+tool_unavailable:t('media tool missing','falta la herramienta multimedia'),
+device_unavailable:t('device unavailable','dispositivo no disponible'),
+network_unavailable:t('network unavailable','red no disponible'),
+needs_native_media:t('title file not read; start the server with --native-media','archivo de r\u00f3tulo sin leer; inicie el servidor con --native-media')},
+REFUSED={too_large:t('Clip too long','Clip demasiado largo'),
+not_found:t('File missing','Falta el archivo'),
+denied:t('Input refused','Entrada rechazada'),
+unsupported:t('Format not supported','Formato no admitido'),
+empty:t('No pictures in the clip','Clip sin im\u00e1genes'),
+damaged:t('File damaged','Archivo da\u00f1ado'),
+changed:t('File changed','El archivo cambi\u00f3')},
+stingerState=g=>g.ready?'':g.state==='loading'?t('Loading','Cargando')+(g.percent==null?'':' '+g.percent+(es?' %':'%')):g.state==='memory'?t('No memory free','Sin memoria libre'):g.state==='off'?t('Not loaded','Sin cargar'):
+g.state==='offline'?t('Offline','Sin conexi\u00f3n')+': '+(OFFLINE[g.fault]||t('source unavailable','fuente no disponible')):REFUSED[g.fault]||t('Cannot be loaded','No se puede cargar');
 // What the server answers with, here only for the table of the page's language.
 const SAID=()=>[
 t('Your role may not choose Preview.','Tu rol no puede elegir la vista previa.'),
 t('Your role may not switch the show or run outputs.','Tu rol no puede conmutar la producci\u00f3n ni manejar las salidas.'),
 t('Your role may not change the sound.','Tu rol no puede cambiar el sonido.'),
 t('Your role may not edit the project.','Tu rol no puede editar el proyecto.'),
+t('Another T-bar is held there now, and Program shows its mix. Nothing changed. Look and press again.','Ahora hay otra palanca en curso ah\u00ed, y Programa muestra su mezcla. No cambi\u00f3 nada. Mira y pulsa de nuevo.'),
+t('The slider let go: somebody else moved the T-bar. Take hold of it again to go on from there.','El control se solt\u00f3: alguien m\u00e1s movi\u00f3 la palanca. Vuelve a tomarlo para seguir desde ah\u00ed.'),
+t('No T-bar is held there any more.','Ya no hay ninguna palanca en curso ah\u00ed.'),
 t('Someone is moving the T-bar.','Alguien est\u00e1 moviendo la palanca de transici\u00f3n.'),
 t('A transition is running. Wait for it to end.','Hay una transici\u00f3n en curso. Espera a que termine.'),
 t('This input is already on Program.','Esta entrada ya est\u00e1 en Programa.'),
@@ -313,10 +368,14 @@ t('The input on Preview is closed.','La entrada en vista previa est\u00e1 cerrad
 t('This Stinger slot is empty.','Este espacio de stinger est\u00e1 vac\u00edo.'),
 t('This Stinger is not set to load ahead.','Este stinger no est\u00e1 configurado para precargarse.'),
 t('This Stinger is still loading, or its file is missing.','Este stinger a\u00fan se est\u00e1 cargando o falta su archivo.'),
+t('This Stinger is still loading.','Este stinger a\u00fan se est\u00e1 cargando.'),
+t('There is no memory free for this Stinger.','No hay memoria libre para este stinger.'),
+t('This Stinger\u2019s clip could not be loaded.','No se pudo cargar el clip de este stinger.'),
 t('The duration is shorter than this Stinger\u2019s cut point.','La duraci\u00f3n es menor que el punto de corte de este stinger.'),
 t('Put another input on Preview first, and let transitions end.','Pon antes otra entrada en vista previa y deja que terminen las transiciones.'),
 t('Choose a duration up to 10 seconds.','Elige una duraci\u00f3n de hasta 10 segundos.'),
 t('A transition is running on this mix.','Hay una transici\u00f3n en curso en esta mezcla.'),
+t('This overlay is already off.','Esta superposici\u00f3n ya est\u00e1 quitada.'),
 t('This mix has no Preview. Take an input directly.','Esta mezcla no tiene vista previa. Saca una entrada directamente.'),
 t('This mix is switched through its Preview.','Esta mezcla se conmuta desde su vista previa.'),
 t('That input is already on Program.','Esa entrada ya est\u00e1 en Programa.'),
@@ -340,13 +399,23 @@ t('Your role may not move cameras.','Tu rol no puede mover las c\u00e1maras.'),
 t('The camera desk refused this.','El control de c\u00e1maras lo rechaz\u00f3.'),
 t('Too many presses at once. Wait a second.','Demasiadas pulsaciones a la vez. Espera un segundo.'),
 t('Check the duration and the choices of this control.','Comprueba la duraci\u00f3n y las opciones de este control.')];
-let root=$('room'),state=null,at=0,heard=0,armed=null,arming=0,building=false,gone=false,seen=0,shown=0;
+let root=$('room'),state=null,at=0,heard=0,armed=null,arming=0,building=false,gone=false,seen=0,shown=0,slow=null;
+const notSent=()=>t('An earlier press still waits for the project disk. This one was not sent.','Una pulsaci\u00f3n anterior a\u00fan espera al disco del proyecto. Esta no se envi\u00f3.');
 const rides=new Map(),aux=()=>$('aux')?$('aux').value:'0';
 const all=q=>root.querySelectorAll(q),wait=ms=>new Promise(r=>setTimeout(r,ms)),text=(n,s)=>{if(n&&n.textContent!==s)n.textContent=s;};
 const say=s=>text($('say'),s);
 const get=(url,init)=>fetch(url,{cache:'no-store',credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(SILENCE),...init});
 const off=(b,i)=>{b.dataset.off=i||'';if(i)b.setAttribute('aria-disabled','true');else b.removeAttribute('aria-disabled');};
 const name=id=>{const r=state.view.inputs.find(x=>x.id===id);return r?'#'+id+' \u2068'+r.name+'\u2069':'';};
+// A T-bar that is held, its effect, how far it is, and who moved it last.
+const held=mix=>state.view.bars.find(x=>x.mix===Number(mix)),share=at=>Math.round(at/100)+(es?' %':'%');
+const effect=kind=>kind.startsWith('stinger_')?t('Stinger','Stinger')+' '+kind.slice(8):([...$('kind').options].find(o=>o.value===kind)||{}).text||kind;
+const HANDS={surface:t('a control surface','una superficie de control'),page:t('a web page','una p\u00e1gina web'),agent:t('an agent','un agente'),person:t('Studio or the command line','Studio o la l\u00ednea de comandos'),vmix:t('a vMix client','un cliente vMix'),osc:'OSC',automation:t('an automation','una automatizaci\u00f3n')};
+// Where a T-bar is and who moved it: from the show's state, or from the answer to a movement of this page after it.
+const last=new Map(),grip=mix=>{const h=state.hands.find(x=>x.mix===mix),g=last.get(mix);return h&&g&&g.began===h.began&&g.moved>h.moved?g:h;};
+// What a hand on this slider holds since it took it, and the sliders that let go of a hand that is still on them.
+const grabs=new Map(),loose=new Set();
+const hand=mix=>{const h=grip(mix),who=h&&HANDS[h.by];return ' \u00b7 '+t('Held by','En manos de')+': '+(who||t('not known','sin datos'));};
 const clock=ms=>{const s=Math.floor(ms/1000);return Math.floor(s/60)+':'+String(s%60).padStart(2,'0');};
 
 // The only way to a state on this page: what the show says.
@@ -359,6 +428,12 @@ function draw(s,again){
   state=s;
   const v=s.view;
   root.dataset.link='live';text($('link'),t('Live','En directo'));
+  // Another address for every edit, also for one that comes back to earlier guides. A shown layer that does not come is asked for once more.
+  if(root.dataset.guides!==s.guides){
+    const now=root,url='/monitor/room-guides?at='+s.at,see=new Image(),second=now.dataset.missed===s.guides;
+    now.dataset.guides=s.guides;delete now.dataset.missed;now.style.setProperty('--room-guides',"url('"+url+"')");
+    if($('project-guides').checked&&!second){see.onerror=()=>{if(now.dataset.guides===s.guides){now.dataset.missed=s.guides;delete now.dataset.guides;}};see.src=url;}
+  }
   text($('on-program'),name(v.program));text($('on-preview'),name(v.preview));
   for(const b of all('.tile')){
     const r=v.inputs.find(x=>x.id===Number(b.dataset.input));
@@ -370,12 +445,20 @@ function draw(s,again){
   for(const [op,i] of [['cut',v.cut],['auto',v.auto],['black',v.ftb],['restore',v.ftb],['overlay-on',v.layer],['overlay-off',v.layer],['record',v.output],['record-stop',v.output],['record-retry',v.output],['stream',v.output],['stream-stop',v.output],['stream-retry',v.output],['stinger',v.layer],['mix-preview',v.layer],['mix-cut',v.layer],['mix-auto',v.layer],['mix-take',v.layer]])for(const b of all('[data-op='+op+']'))off(b,i);
   text($('why'),words(v.why[v.cut]||v.why[v.auto]));text($('why-output'),words(v.why[v.output]));
   root.querySelector('[data-op=black]').hidden=v.black;root.querySelector('[data-op=restore]').hidden=!v.black;
+  for(const n of all('[data-bar-row]')){
+    const b=held(n.dataset.barRow),start=n.querySelector('[data-op=bar-start]'),f=n.querySelector('input');
+    if(start){start.hidden=!!b;off(start,v.bar);}else n.hidden=!b;
+    for(const x of n.querySelectorAll('[data-held]')){x.hidden=!b;if(b)off(x,b.off);}
+    const h=b&&grip(b.mix),place=h?h.at:b?b.at:0;
+    if(f&&!rides.has('bar-1')){f.value=place;f.setAttribute('aria-valuetext',share(place));}
+    text(n.querySelector('.now'),b?effect(b.kind)+(b.to?' \u2192 '+name(b.to):'')+' \u00b7 '+share(place)+hand(b.mix):'');
+  }
   $('running').value=v.dark&&v.dark<1000?v.dark/1000:v.total?v.done/v.total:0;
   for(const o of v.overlays){
     const n=root.querySelector('[data-layer="'+o.slot+'"]');
     text(n.querySelector('.state'),o.on?t('On air','Al aire')+' '+name(o.source):'');n.classList.toggle('hot',o.on);
   }
-  for(const g of v.stingers){const b=root.querySelector('[data-op=stinger][data-slot="'+g.slot+'"]');text(b.querySelector('.state'),g.ready?'':t('Loading','Cargando'));}
+  for(const g of v.stingers){const b=root.querySelector('[data-op=stinger][data-slot="'+g.slot+'"]');text(b.querySelector('.state'),stingerState(g));}
   for(const m of v.mixes)text(root.querySelector('[data-mix="'+m.slot+'"] .now'),t('Program','Programa')+': '+(name(m.program)||'\u2014')+(m.direct?'':' \u00b7 '+t('Preview','Vista previa')+': '+(name(m.preview)||'\u2014')));
   for(const x of s.sound.strips){
     const n=root.querySelector('[data-strip="'+x.key+'"]'),f=n.querySelector('input');
@@ -396,7 +479,13 @@ function draw(s,again){
     let line=live?(o.kind==='record'?t('Recording','Grabando'):r.state||o.state):t('Stopped','Detenida');
     if(live&&r.elapsed_ms)line+=' '+clock(r.elapsed_ms);
     if(live&&r.bitrate_kbps)line+=' \u00b7 '+r.bitrate_kbps+' kbit/s';
-    if(r.dropped||r.repeated)line+=' \u00b7 '+t('Lost or repeated pictures','Im\u00e1genes perdidas o repetidas')+': '+((r.dropped||0)+(r.repeated||0));
+    if(o.kind==='record'){
+      const count=(name,n,why)=>{if(n)line+=' \u00b7 '+name+': '+n+(why?' ('+why+')':'');},cut=r.cut_by?([...document.querySelectorAll('#cuts li')].find(x=>x.dataset.code===r.cut_by)||{}).textContent||r.cut_by:'';
+      count(t('Skipped ticks','Ciclos omitidos'),r.dropped,r.unconfirmed?'':cut);
+      count(t('Unconfirmed frames','Fotogramas sin confirmar'),r.unconfirmed,cut);
+      count(t('Frames lost to the slow disk','Fotogramas perdidos por el disco lento'),r.disk_lost,'');
+      count(t('Repeated pictures','Im\u00e1genes repetidas'),r.repeated,'');
+    }else if(r.dropped||r.repeated)line+=' \u00b7 '+t('Lost or repeated pictures','Im\u00e1genes perdidas o repetidas')+': '+((r.dropped||0)+(r.repeated||0));
     if(r.over)line+=' \u00b7 '+t('Peaks after the codec go over the ceiling','Los picos tras el c\u00f3dec superan el techo')+': '+r.over+' dBTP';
     if(bad)line+=' \u00b7 '+t('Error','Error')+(r.fault?': '+r.fault:'');
     text(n.querySelector('.now'),line);n.classList.toggle('hot',live);
@@ -451,7 +540,7 @@ async function rebuild(){
       if(![...doc.scripts].some(s=>s.text===code))return location.reload();
       // What the operator chose, and the place of the keyboard.
       const kept=[...all('select,input[type=number]')].map(n=>[n.id,n.value]),spot=document.activeElement,mark=spot&&root.contains(spot)?[spot.dataset.op,spot.dataset.input,spot.dataset.slot,spot.id]:null;
-      root.replaceWith(next);root=next;seen=0;disarm();rides.clear();
+      root.replaceWith(next);root=next;seen=0;disarm();rides.clear();grabs.clear();loose.clear();
       for(const f of document.querySelectorAll('input[name=csrf]'))f.value=root.dataset.key;
       for(const [id,value] of kept){const n=$(id);if(n&&(n.type==='number'||[...n.options].some(o=>o.value===value)))n.value=value;}
       if(mark)for(const n of all('button,select,input'))if(n.dataset.op===mark[0]&&n.dataset.input===mark[1]&&n.dataset.slot===mark[2]&&n.id===mark[3]){n.focus({preventScroll:true});break;}
@@ -508,24 +597,40 @@ async function watch(){
 }
 
 function disarm(){clearTimeout(arming);if(armed)armed.classList.remove('armed');armed=null;}
-// The same id again acts once, so a press without an answer is sent twice.
-async function send(form){
-  const once=[...crypto.getRandomValues(new Uint8Array(16))].map(b=>b.toString(16).padStart(2,'0')).join('');
-  for(let i=0;i<2;i++){
-    try{
-      const r=await get('/room/do',{method:'POST',body:new URLSearchParams({aux:aux(),...form,once,csrf:root.dataset.key})});
-      if(r.status===401||r.status===403){await rebuild();return null;}
-      const a=await r.json();
-      if(a.state)draw(a.state);
-      return a;
-    }catch(e){}
+// One press at a time waits for a slow disk, and the page says which. The next one is not sent, so none can pass another.
+function behind(){slow.missed=true;tell();}
+function tell(){say(t('Waiting for the project disk:','Esperando al disco del proyecto:')+' '+slow.name+(slow.missed?'. '+notSent():''));}
+// The same id again acts once, so a press without an answer is sent twice, and one that waits for the disk until it has its answer.
+async function send(form,name,b){
+  const once=[...crypto.getRandomValues(new Uint8Array(16))].map(b=>b.toString(16).padStart(2,'0')).join(''),from=Date.now();
+  let own=null;
+  try{
+    for(let i=0;i<2;){
+      try{
+        const r=await get('/room/do',{method:'POST',body:new URLSearchParams({aux:aux(),...form,once,held:own?1:0,csrf:root.dataset.key})});
+        if(r.status===401||r.status===403){await rebuild();return null;}
+        const a=await r.json();
+        if(r.status===409&&slow)slow.missed=true;
+        if(a.wait){
+          if(!own){own={name,missed:false};slow=own;b.classList.add('waits');b.setAttribute('aria-busy','true');}
+          if(Date.now()-from>12000)return null;
+          tell();await wait(200);continue;
+        }
+        if(a.state)draw(a.state);
+        return a;
+      // A phone may have slept since: nobody expects an old press any more. One that waits is known to the show.
+      }catch(e){i++;if(!own&&Date.now()-from>6000)return null;}
+    }
+    return null;
+  }finally{
+    if(own){if(slow===own)slow=null;b.classList.remove('waits');b.removeAttribute('aria-busy');say(own.missed?notSent():'');}
   }
-  return null;
 }
 async function press(b){
   if(root.dataset.link!=='live'){say(t('No connection. Nothing was sent.','Sin conexi\u00f3n. No se envi\u00f3 nada.'));return;}
   const d=b.dataset;
   if(d.off){disarm();say(state.view.why[d.off]?words(state.view.why[d.off]):t('Your role may not change the sound.','Tu rol no puede cambiar el sonido.'));return;}
+  if(slow){disarm();behind();return;}
   if(d.twice&&armed!==b&&!(d.op==='solo'&&b.classList.contains('on'))){disarm();armed=b;b.classList.add('armed');arming=setTimeout(()=>{disarm();say('');},ASK);say(t('Press again to confirm:','Pulsa otra vez para confirmar:')+' '+b.textContent);return;}
   disarm();say('');
   const form={op:d.op};
@@ -535,33 +640,52 @@ async function press(b){
   if(d.ms)form.ms=$(d.ms).value;
   if(d.kind)form.kind=$(d.kind).value;
   if(d.op==='recall'){const c=state.cameras.find(x=>x.input===Number(d.input));for(const k of ['run','generation','epoch'])form[k]=c[k];}
+  if(d.op==='bar-commit'||d.op==='bar-cancel'){const g=grip(Number(d.slot));rides.delete('bar-'+d.slot);form.began=g?g.began:0;}
   if(d.target){form.target=d.target;form.on=b.classList.contains('on')?'0':'1';}
-  const a=await send(form);
+  const a=await send(form,b.textContent.trim(),b);
   if(!a)say(t('No answer. Look at the show before you repeat it.','Sin respuesta. Mira la producci\u00f3n antes de repetirlo.'));
   else if(!a.ok)say(words(a.why));
-  else{root.dataset.receipt=JSON.stringify({op:d.op,frame:a.frame,revision:a.revision});if(armed===null&&$('say').textContent)say('');}
+  else{if(d.op.startsWith('bar-')){const n=[...all('[data-bar-row="'+d.slot+'"] [data-bar],[data-bar-row="'+d.slot+'"] [data-op=bar-start]')].find(x=>!x.hidden);if(n)n.focus({preventScroll:true});}
+    root.dataset.receipt=JSON.stringify({op:d.op,frame:a.frame,revision:a.revision});if(armed===null&&$('say').textContent&&$('say').textContent!==notSent())say('');}
 }
 // Moves of one fader never queue: while one is on its way, only the newest waits.
 async function ride(f){
-  const key=f.dataset.fader,busy=rides.has(key);
+  const mix=Number(f.dataset.bar)||0,key=mix?'bar-'+mix:f.dataset.fader,busy=rides.has(key);
+  let own=mix?grabs.get(key)||grip(mix):null;
+  if(mix&&(loose.has(key)||!own||!held(mix))){draw(state,true);return;}
+  if(mix)grabs.set(key,own);
+  if(slow&&!busy){behind();draw(state,true);return;}
   rides.set(key,f.value);
   if(busy)return;
   let sent=null,a=null;
-  while(rides.get(key)!==sent){
+  while(rides.has(key)&&rides.get(key)!==sent){
     sent=rides.get(key);
     const from=Date.now();
-    a=await send({op:'gain',target:key,at:sent});
+    a=await send(mix?{op:'bar-move',slot:mix,at:sent,began:own.began,moved:own.moved}:{op:'gain',target:key,at:sent},f.getAttribute('aria-label')||'',f);
     if(!a||!a.ok)break;
-    text(f.parentNode.querySelector('output'),a.db);f.setAttribute('aria-valuetext',a.db);
+    if(mix){
+      // Another place than the one just sent is already somebody else's.
+      for(const h of a.hands){last.set(h.mix,h);if(h.mix===mix&&h.at===Number(sent))own=h;}
+      if(grabs.has(key))grabs.set(key,own);
+      f.setAttribute('aria-valuetext',share(sent));
+    }else{text(f.parentNode.querySelector('output'),a.db);f.setAttribute('aria-valuetext',a.db);}
     await wait(Math.max(0,60-(Date.now()-from)));
   }
-  rides.delete(key);
-  if(!a)say(t('No answer. Check the level.','Sin respuesta. Comprueba el nivel.'));else if(!a.ok)say(words(a.why));
+  // Of two hands one lets go, and stays so until it leaves the slider.
+  if(mix&&!(a&&a.ok)&&grabs.has(key)){grabs.delete(key);loose.add(key);}
+  // Whoever ends the T-bar needs no word about a move that came too late.
+  if(!rides.delete(key)&&mix){if(state)draw(state,true);return;}
+  if(!a)say(mix?t('No answer. Look at the show before you repeat it.','Sin respuesta. Mira la producci\u00f3n antes de repetirlo.'):t('No answer. Check the level.','Sin respuesta. Comprueba el nivel.'));else if(!a.ok)say(words(a.why));
   if(state)draw(state,true);
 }
 document.addEventListener('click',e=>{const b=e.target instanceof Element&&e.target.closest('#room [data-op]');if(b)press(b);});
-document.addEventListener('input',e=>{const f=e.target;if(!(f instanceof Element)||!f.matches('#room [data-fader]'))return;if(f.dataset.off||root.dataset.link!=='live'){if(state)draw(state,true);say(f.dataset.off?t('Your role may not change the sound.','Tu rol no puede cambiar el sonido.'):t('No connection. Nothing was sent.','Sin conexi\u00f3n. No se envi\u00f3 nada.'));}else ride(f);});
-document.addEventListener('change',e=>{if(e.target.id==='aux'){rides.clear();disarm();}});
+document.addEventListener('input',e=>{const f=e.target;if(!(f instanceof Element)||!f.matches('#room [data-fader],#room [data-bar]'))return;if(f.dataset.off||root.dataset.link!=='live'){if(state)draw(state,true);say(f.dataset.off?(f.dataset.bar?words(state.view.why[f.dataset.off]):t('Your role may not change the sound.','Tu rol no puede cambiar el sonido.')):t('No connection. Nothing was sent.','Sin conexi\u00f3n. No se envi\u00f3 nada.'));}else ride(f);});
+document.addEventListener('change',e=>{if(e.target.id==='aux'){for(const k of [...rides.keys()])if(!k.startsWith('bar-'))rides.delete(k);disarm();}});
+// The hand leaves a slider. A key that is held down moves it on and on, and is one hand until it goes up.
+let keyed=false;
+const leave=e=>{const f=e.target;if(e.type!=='change')keyed=false;if(keyed||!(f instanceof Element)||!f.matches('#room [data-bar]'))return;grabs.delete('bar-'+f.dataset.bar);loose.delete('bar-'+f.dataset.bar);};
+document.addEventListener('keydown',e=>{if(e.target instanceof Element&&e.target.matches('#room [data-bar]'))keyed=true;});
+for(const type of ['change','keyup','pointerdown','pointerup','pointercancel','focusout'])document.addEventListener(type,leave);
 document.addEventListener('visibilitychange',()=>{age();if(document.visibilityState==='visible'&&Date.now()-heard>SILENCE)lost();});
 window.addEventListener('offline',()=>lost());
 follow();watch();

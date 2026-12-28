@@ -64,6 +64,7 @@ priv struct WallBoard {
     priv undo: Ref
     priv redo: Ref
     priv note: TextLine
+    priv guides: GuidePanel
     priv tone: freemix.studio_admin.OutputTone = .Quiet
     // The slot and grid the editor was loaded from. Slot 0 means not loaded.
     priv slot: u8 = 0
@@ -152,6 +153,7 @@ priv fn build_wall(lang: freemix.ui.GuideLanguage) -> WallBoard needs { OutputKi
     let _ = wall_text(root, 680.0, 96.0, 320.0, wall_say(lang, "Confidence", "Confianza"), true)
     let panes = [picture_pane(root, wall_say(lang, "Live multiview picture", "Imagen en directo del multiview"), GRID_SPOT),
         picture_pane(root, wall_say(lang, "Live confidence picture", "Imagen en directo de confianza"), CONF_SPOT)].to_vec()
+    let guides = build_guide_panel(root, picks, lang)
     let _ = wall_text(root, 20.0, 470.0, 145.0, wall_say(lang, "Saved grid", "Cuadrícula guardada"), true)
     let _ = wall_text(root, 170.0, 470.0, 495.0, wall_say(lang, "Check a cell to show its audio meters. ⌥⌘1–9 switches cells 1–9.",
         "Marca una celda para ver sus medidores de audio. ⌥⌘1–9: celdas 1–9."))
@@ -209,7 +211,7 @@ priv fn build_wall(lang: freemix.ui.GuideLanguage) -> WallBoard needs { OutputKi
     let redo = push_button(root, picks, guide_label("Redo Show Edit", lang), TAG_REDO, spot(842.0, 664.0, 160.0, 28.0, WALL_H))
     let note = wall_text(root, 20.0, 698.0, 980.0)
     WallBoard { win, picks, header, link, slots, tip, panes, name, columns, rows, cells, boxes, box_names, confidence, display, labels, tally, clocks,
-        meters, meters_all, meters_none, hint, save, revert, keep, wipe, undo, redo, note, lang, desk: wall_meter_desk(new_grid(1)) }
+        meters, meters_all, meters_none, hint, save, revert, keep, wipe, undo, redo, note, guides, lang, desk: wall_meter_desk(new_grid(1)) }
 }
 
 priv fn build_wall_menus(picks: Ref, lang: freemix.ui.GuideLanguage) -> Ref needs { OutputKit, StudioWords } {
@@ -578,6 +580,7 @@ priv fn paint_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now:
     for control in [b.name, b.columns, b.rows, b.confidence, b.labels, b.tally, b.clocks] { OutputKit.enable(control, editable) }
     OutputKit.enable(b.display, editable && draft.confidence != .None)
     paint_meters(mut b, view, draft, loaded, editable)
+    paint_guides(mut b.guides, view, lang)
     put(mut b.hint, if loaded && view.online { wall_hint(b, view, draft, saved) } else { "" })
     OutputKit.enable(b.save, editable && changed && !conflict && ready && !waiting)
     OutputKit.enable(b.revert, loaded && view.online && (conflict || draft != (b.base.clone() ?? new_grid(slot))))
@@ -693,6 +696,8 @@ priv fn take_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now: 
         if tag == TAG_MINIMIZE { OutputKit.minimize(b.win, .None) }
         if !view.online || b.slot != slot { continue }
         if tag == TAG_LOAD { load_grid(mut b, view, slot) }
+        if tag == WALL_GUIDES_LOAD { load_guides(mut b.guides, view.project_guides) }
+        if tag == WALL_GUIDES_SET && guides_action(b.guides, view) is .Some(action) { out.actions.push(action) }
         if tag == TAG_UNDO && view.undo_refusal is .None { out.actions.push(.Undo) }
         if tag == TAG_REDO && view.redo_refusal is .None { out.actions.push(.Redo) }
         if tag > TAG_CELL && tag <= TAG_CELL + 16 {
@@ -854,6 +859,7 @@ priv fn check_wall() -> bool needs { OutputKit, StudioWords } fails { OutputsErr
     locked.edit_refusal = .Some("read-only")
     paint_wall(mut b, locked, 9)
     if OutputKit.enabled(b.save) || OutputKit.enabled(b.wipe) || OutputKit.enabled(b.name) || OutputKit.enabled(b.boxes[0]) { return false }
+    if !check_guide_panel(mut b, view, 9) { return false }
     // An old picture is removed and cannot be clicked.
     paint_wall(mut b, view, 3 + STALE_NS)
     b.panes[0].at == 0 && wall_click(b, press) is .None
@@ -905,6 +911,24 @@ priv fn wall_worker(target: freemix.studio_admin.AdminTarget, nonce: str, jobs: 
     }
 }
 
+priv fn wall_keys(b: WallBoard, mut keys: KeysPage, mut wheel: WheelRest, event: Ref, mut input: BoardInput) -> bool needs { OutputKit, KeyKit, std.sys.Clock } {
+    let asks: Vec<freemix.studio_admin.KeymapAsk> = []
+    if keys_released(mut keys, event) is .Some(ask) {
+        input.actions.push(.Keymap(ask))
+        return true
+    }
+    let used = keys_window_event(mut keys, mut wheel, b.win, event, .Some("multiview"), wall_tile(b, event), .None, std.sys.Clock.now(), mut asks)
+    for ask in asks { input.actions.push(.Keymap(ask.clone())) }
+    used
+}
+
+/// Keys that move a camera and are still held, or no longer.
+priv fn wall_held(b: WallBoard, mut keys: KeysPage, mut input: BoardInput, now: u64) needs { OutputKit, KeyKit } {
+    let asks: Vec<freemix.studio_admin.KeymapAsk> = []
+    keys_held_turn(mut keys, b.win, now, mut asks)
+    for ask in asks { input.actions.push(.Keymap(ask.clone())) }
+}
+
 // Returns why the live view was incomplete, or empty text.
 priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.Channel<WallJob>,
     views: std.sync.Channel<WallNews>, shots: std.sync.Channel<WallShot>, mut keys: KeysPage, key_jobs: std.sync.Channel<KeysJob>, key_replies: std.sync.Channel<KeysReply>)
@@ -925,15 +949,12 @@ priv fn drive_wall(mut b: WallBoard, app: Ref, offscreen: bool, jobs: std.sync.C
             let .Some(event) = OutputKit.next_event(app, std.u64.MAX, until, mode, true) else { break }
             wait = 0.0
             // The keys of this console come before a click's own meaning.
-            let asks: Vec<freemix.studio_admin.KeymapAsk> = []
-            if !offscreen && keys_window_event(mut keys, mut wheel, b.win, event, .Some("multiview"), wall_tile(b, event), .None, std.sys.Clock.now(), mut asks) {
-                for ask in asks { input.actions.push(.Keymap(ask.clone())) }
-                continue
-            }
+            if !offscreen && wall_keys(b, mut keys, mut wheel, event, mut input) { continue }
             if wall_click(b, event) is .Some(action) { input.actions.push(action) }
             OutputKit.send(app, event)
         }
         let now = std.sys.Clock.now()
+        if !offscreen { wall_held(b, mut keys, mut input, now) }
         let pressed = take_wall(mut b, view, now)
         for action in pressed.actions { input.actions.push(action.clone()) }
         for action in input.actions {

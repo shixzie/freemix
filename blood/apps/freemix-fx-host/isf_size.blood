@@ -17,7 +17,7 @@ priv fn resize_passes(gl: Gl, sh: Shader, values: [freemix.effects.IsfUniform], 
     if sizes.is_empty() { for pass in sh.plan.passes { sizes.push((pass.width, pass.height)) } }
     // Release storage on shrinking passes before growing any other pass.
     for shrink in [true, false] {
-        for i in 0..next.len() - 1 {
+        for i in 0..sh.named {
             let (w, h) = next[i]
             let (old_w, old_h) = sizes[i]
             if next[i] == sizes[i] || (w * h < old_w * old_h) != shrink { continue }

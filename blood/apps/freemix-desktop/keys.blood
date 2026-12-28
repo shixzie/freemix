@@ -2,11 +2,13 @@ namespace freemix_desktop
 
 // System-wide keys. One line for each thing that happens, so that a program in
 // another language could read it too: `granted 0`, `taken 1`, `absent 2`,
-// `ready`, `press 0`, `repeat 0`. The keys are given back when this process ends.
+// `ready`, `press 0`, `repeat 0`, `release 0`. The keys are given back when this process ends.
 
 /// The operator may read the desktop's dialog for a while.
 priv const KEYS_CHOICE_NS: u64 = 180_000_000_000
 priv const KEYS_ANSWER_NS: u64 = 10_000_000_000
+/// While a key is held: how long nothing must come before it is looked at.
+priv const KEYS_QUIET_MS: u64 = 20
 
 priv fn wanted_keys(words: [str]) -> Option<Vec<freemix.io.SystemKey>> {
     if words.is_empty() || words.len() > freemix.io.SYSTEM_KEYS_MAX { return .None }
@@ -36,6 +38,7 @@ priv fn tell_keys(events: Vec<freemix.io.SystemKeyEvent>) -> bool needs { std.sy
         out.push(match e {
             .Granted(i) => "granted ${i}\n", .Taken(i) => "taken ${i}\n", .Absent(i) => "absent ${i}\n", .Ready => "ready\n",
             .Press { key, repeated } => if repeated { "repeat ${key}\n" } else { "press ${key}\n" },
+            .Release(i) => "release ${i}\n",
         })
     }
     out.is_empty() || (try std.sys.Stdio.write_out(std.bytes.of_str(out))).is_ok()
@@ -43,19 +46,20 @@ priv fn tell_keys(events: Vec<freemix.io.SystemKeyEvent>) -> bool needs { std.sy
 
 priv fn keys_x11(display: str, keys: Vec<freemix.io.SystemKey>)
     needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Ending } {
-    let .Some(place) = x11_place(display) else { fail Ending.Unsupported }
+    let .Some(place) = freemix.devices.x11_place(display) else { fail Ending.Unsupported }
     let fd = std.sys.Unix.connect(place.path) catch { _ => fail Ending.NoServer }
     let raw = std.os.into_raw(move fd)
     let port = freemix.devices.pipewire_port(raw) catch { _ => { freemix.devices.pipewire_close(raw); fail Ending.Broken } }
     defer port.shut()
-    let c = freemix.io.x11_keys(place.screen, keys, x11_permission(place.display))
+    let c = freemix.io.x11_keys(place.screen, keys, freemix.devices.x11_permission(place.display))
     let since = std.sys.Clock.now()
     loop {
         send_keys(port, mut c.outbox)?
         let rows = [freemix.devices.PipewireWait { fd: 1, read: false },
             freemix.devices.PipewireWait { fd: port.number(), write: c.outbox.len() > 0 }].to_vec()
-        freemix.devices.pipewire_wait(mut rows, 500) catch { _ => fail Ending.Broken }
+        freemix.devices.pipewire_wait(mut rows, key_patience(c)) catch { _ => fail Ending.Broken }
         if rows[0].closed { return }
+        key_silence(mut c, rows[1])
         if rows[1].readable || rows[1].closed {
             let fds: Vec<i32> = []
             let got = try port.receive(mut c.inbox, mut fds)
@@ -70,6 +74,10 @@ priv fn keys_x11(display: str, keys: Vec<freemix.io.SystemKey>)
         continue
     }
 }
+
+priv fn key_patience(c: freemix.io.X11Keys) -> u64 { if c.holding() { KEYS_QUIET_MS } else { 500 } }
+
+priv fn key_silence(mut c: freemix.io.X11Keys, row: freemix.devices.PipewireWait) { if !row.readable && !row.closed { c.quiet() } }
 
 priv fn send_keys(port: freemix.devices.PipewirePort, mut outbox: Vec<u8>) needs { freemix.devices.PipewireSys } fails { Ending } {
     while outbox.len() > 0 {

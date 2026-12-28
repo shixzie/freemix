@@ -1,0 +1,34 @@
+namespace freemixd_main
+
+test "peer desk: AllOff of a vMix client takes every overlay off on a slow disk, also when somebody else changed the show before it" {
+    provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("alloff.freemix")?
+        let config = control_config_for(daemon_options("alloff.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "alloff.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+                let presets = freemix.api.VmixPresets.new()
+                let disk = freemix.persistence.JournalWriter.new()
+                let input = freemix.ingress.Authority.snapshot()?.inputs[1].input
+                for number in [2u8, 5, 7] {
+                    let on: freemix.protocol.CommandPayload = .SetOverlay { channel: freemix.protocol.WireOverlayChannelId { number }, source: .Some(input), active: true, duration_frames: 12 }
+                    let _ = freemix.ingress.Authority.submit(pdt_admin(), bun_command("on${number}", "on${number}", on))?
+                }
+                freemix.persistence.JournalLane.begin()
+                freemix.persistence.ProjectPersistence.frame(1_000_000)
+                assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("else"))) is .Err(.Pending)
+                let row = pdt_begin("Function=OverlayInputAllOff", "alloff", mut presets)?
+                assert row.go_on(mut presets) is .None
+                while freemix.ingress.Authority.waiting().is_some() {
+                    assert disk.turn()
+                    let _ = DaemonMaintenance.journal_turn(false)
+                }
+                assert row.go_on(mut presets) is .Some(.Ok(_))
+                let shown = freemix.ingress.Authority.snapshot()?
+                assert !(shown.overlays.any { channel => channel.active }) && shown.inputs[0].name == "else"
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            }
+        }
+    }
+}

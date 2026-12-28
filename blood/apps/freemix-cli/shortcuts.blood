@@ -22,7 +22,7 @@ priv fn rehearsal_frames(action: freemix.model.ShortcutAction) -> Option<u32> {
     let frames = 0u32
     for step in actions {
         match step {
-            .Fade { duration_frames, .. } => frames = std.num.max(frames, duration_frames),
+            .Fade { duration_frames, .. } | .FadeToBlack { duration_frames, .. } => frames = std.num.max(frames, duration_frames),
             .Script { .. } | .Cue { .. } | .Media { .. } | .Page { .. } | .Stream { .. } | .Wait { .. } | .Delay { .. } => return .None,
             _ => {},
         }

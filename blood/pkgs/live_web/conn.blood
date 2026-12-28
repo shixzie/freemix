@@ -32,6 +32,12 @@ priv struct Conn {
     keep_alive: bool = false
     served: u64 = 0
     wait: Option<Waiting> = .None
+    /// The number of the viewer being served, and the media bytes sent to it that `viewers_credit` has not taken yet.
+    viewer: u64 = 0
+    counted: u64 = 0
+    /// Whether a whole segment is being sent, and whether one was finished.
+    segment: bool = false
+    whole: bool = false
 }
 
 /// Requests that one connection may make. A low-latency viewer makes ten in a second, with a token in each.
@@ -176,6 +182,7 @@ priv fn serve(mut c: Conn, root: Root, rung: Option<str>, leaf: str, kind: str, 
         status = 206
         extra.push("Content-Range: bytes ${start}-${end - 1}/${length}\r\n")
     }
+    c.segment = request.method == "GET" && c.offset == 0 && c.length == length && leaf.starts_with("seg-")
     c.keep_alive = request.keep_alive && c.served < most_requests(c.lan)
     head(mut c, status, kind, c.length - c.offset, extra, now)
 }
@@ -219,6 +226,10 @@ priv fn send(mut c: Conn, budget: u64, now: u64) -> u64 needs { std.sys.Net, std
         body = n
         c.offset += n
         if c.offset < c.length { return body }
+    }
+    if c.segment {
+        c.segment = false
+        c.whole = true
     }
     close_file(mut c)
     if c.keep_alive {

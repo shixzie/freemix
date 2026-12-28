@@ -1,0 +1,29 @@
+namespace freemix.live_video
+
+// The value of one animated number of a layer. The keys are read where they
+// are: this runs up to twelve times for each layer of every frame.
+
+priv const LAST_KEY_FRAME: u64 = 4_294_967_295
+
+/// The value at `at` of a track that has keys. Its frames must rise.
+priv fn layer_number(
+    keys: [freemix.model.AnimationKeyframe], layer: freemix.types.LayerId, at: freemix.animation.ClipPosition,
+) -> i64 fails { VideoError } {
+    let count = keys.len()
+    if count == 0 { fail VideoError.InvalidLayer(layer.value) }
+    let now = at.floor_frame().to_u64()
+    // Keys at or before `now`.
+    let passed: u64 = 0
+    for i in 0..count {
+        let frame = keys[i].frame
+        if frame > LAST_KEY_FRAME || (i > 0 && keys[i - 1].frame >= frame) { fail VideoError.InvalidLayer(layer.value) }
+        if frame <= now { passed += 1 }
+    }
+    if passed == 0 { return keys[0].value.to_i64() }
+    if passed == count { return keys[count - 1].value.to_i64() }
+    freemix.animation.number_on_way(number_key(keys[passed - 1]), number_key(keys[passed]), at)
+}
+
+priv fn number_key(key: freemix.model.AnimationKeyframe) -> freemix.animation.KeyPoint {
+    freemix.animation.KeyPoint { time: key.frame.to_u32(), value: key.value.to_i64(), curve: saved_curve(key.easing) }
+}

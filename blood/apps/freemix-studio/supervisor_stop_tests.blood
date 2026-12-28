@@ -3,13 +3,29 @@ namespace freemix_studio_main
 // The whole supervision loop against a scripted child. Time passes only in
 // `rest`; there is no process, file, socket or signal.
 
+/// What the children write: one line about a shutdown, or the lines of a real `freemixd` that ends in this way.
+@derive(Copy)
+priv enum SstWords { Shutdown, Usage, Opened, FirstRefuses }
+
+priv fn sst_words(words: SstWords, id: u64) -> str {
+    match words {
+        .Shutdown => "media shutdown failed for ${SST_ADMIN}\n",
+        .Usage => "freemixd: unknown option `--rejoin`\nrun `freemixd help` for usage\n",
+        .Opened => "freemixd: loaded existing bundle `/s/a.freemix` (schema 119)\n",
+        .FirstRefuses => if id == 1 { "freemixd: bundle error: the disk is full\n" } else { "" },
+    }
+}
+
 @derive(Copy)
 priv struct SstScript {
+    words: SstWords = .Shutdown
     /// How a child ends after it was asked to stop. None: it never does.
     on_stop: Option<freemix.process.ProcExit> = .Some(.Code { code: 0 })
     /// The first `crashes` children end by themselves, with `crash`.
     crashes: u64 = 0
     crash: freemix.process.ProcExit = .Code { code: 7 }
+    /// The system runs no child at all, for this reason.
+    refused: Option<i32> = .None
     ready: bool = true
     /// The turn after which the window closes, a signal comes or the task is cancelled.
     close_at: u64 = 1_000_000
@@ -87,6 +103,7 @@ priv layer SstWorld(script: SstScript, door: std.sync.Channel<bool>): LaunchHost
     fn say(line: str) { world.with { mut w => w.said.push(line.clone()) } }
 
     fn start(_spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } {
+        if script.refused is .Some(code) { fail freemix.process.ProcError.SpawnFailed { program: "/opt/freemixd", code } }
         world.with { mut w =>
             w.children.push(SstChild {})
             w.children.len()
@@ -133,7 +150,7 @@ priv layer SstWorld(script: SstScript, door: std.sync.Channel<bool>): LaunchHost
     fn stderr(id: u64) -> freemix.process.StderrTail fails { freemix.process.ProcError } {
         let gone = world.with { w => w.children[id - 1].gone }
         if gone { fail freemix.process.ProcError.UnknownChild { id } }
-        sst_tail("media shutdown failed for ${SST_ADMIN}\n", 0)
+        sst_tail(sst_words(script.words, id), 0)
     }
     fn write(_id: u64, _port: freemix.process.ProcPort, _bytes: [u8]) -> freemix.process.Transfer
         fails { freemix.process.ProcError } { fail freemix.process.ProcError.WrongPort }
@@ -229,7 +246,7 @@ test "supervisor stop: cancellation of a stuck daemon ends within the grace peri
 test "supervisor stop: cancellation before readiness stops the child and leaves a report" {
     let r = sst_run(SstScript { cancel_at: 5, ready: false })
     assert r.outcome == .Clean && r.seen.stops == 1 && r.seen.alive() == 0 && r.seen.children.len() == 1
-    assert r.reports == [LaunchReport.Failed("supervision was cancelled")].to_vec()
+    assert r.reports == [LaunchReport.Failed(launch_cancelled())].to_vec()
 }
 
 test "supervisor stop: a signal stops cleanly and is reported" {

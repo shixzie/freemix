@@ -19,8 +19,8 @@ pub const MAX_ANIMATION_FRAME: u32 = 1_080_000
 pub const MAX_ANIMATION_TIME_MS: u32 = 3_600_000
 /// Curves a title may name: 0 is linear, the others follow the title easings.
 pub const MAX_ANIMATION_CURVES: u32 = 20
-/// Color keys, and those of a layer's grade, may name every title curve and this one: stay
-/// until the next key.
+/// Every key of a scene, and the color keys of a title, may name each title
+/// curve and this one: stay until the next key.
 pub const ANIMATION_HOLD_CURVE: u32 = 20
 pub const MAX_ANIMATION_SIDE: u32 = 65_536
 
@@ -216,9 +216,10 @@ pub fn animation_property_is_color(property: str) -> bool {
     }
 }
 
-/// Whether keys of a scene property name curves, as those of a title do.
-pub fn animation_property_keeps_curves(property: str) -> bool {
-    animation_property_is_color(property) || freemix.color.grade_key_index(property).is_some()
+/// How many curves the keys of a property may name, from 0 on.
+priv fn animation_curve_count(owner: AnimationOwner, property: str) -> u64 {
+    if !owner.is_title() || animation_property_is_color(property) { return ANIMATION_HOLD_CURVE.to_u64() + 1 }
+    MAX_ANIMATION_CURVES.to_u64()
 }
 
 priv const ANIMATION_HEX: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
@@ -288,7 +289,7 @@ pub fn AnimationTrack.points(track: AnimationTrack, owner: AnimationOwner) -> Ve
     }
     let last: u64 = if owner.is_title() { MAX_ANIMATION_TIME_MS.to_u64() } else { MAX_ANIMATION_FRAME.to_u64() }
     let colored = animation_property_is_color(track.property)
-    let curves: u64 = if animation_property_keeps_curves(track.property) { ANIMATION_HOLD_CURVE.to_u64() + 1 } else if owner.is_title() { MAX_ANIMATION_CURVES.to_u64() } else { 1 }
+    let curves = animation_curve_count(owner, track.property)
     for part in track.keys.split(";") {
         if out.len() >= MAX_ANIMATION_TRACK_KEYS { fail too_many_animation("keys", out.len() + 1, MAX_ANIMATION_TRACK_KEYS) }
         let three = part.split(",")

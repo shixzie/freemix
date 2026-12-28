@@ -251,7 +251,7 @@ priv enum Job { Status(bool), Send(Command), Monitor { program: bool, ask: Inqui
 priv struct MonitorStamp { revision: u64, input: Option<u64> = .None }
 
 priv enum Reply { Status(Probe), Done(Outcome), Monitor { program: bool, stamp: Option<MonitorStamp>, png: Vec<u8>, study: Study },
-    Guides(Option<MonitorStamp>, Vec<u8>), Audio(Option<Levels>), Devices(AdminReply) }
+    Guides { stamp: Option<MonitorStamp>, guides: str, png: Vec<u8> }, Audio(Option<Levels>), Devices(AdminReply) }
 
 // Every lane has at most one job in flight, so a stalled monitor cannot delay a take.
 priv fn worker(endpoint: Endpoint, jobs: std.sync.Channel<Job>, replies: std.sync.Channel<Reply>)
@@ -266,10 +266,7 @@ priv fn worker(endpoint: Endpoint, jobs: std.sync.Channel<Job>, replies: std.syn
                 let found = inspect(mut bench, png, program, ask, move reference)
                 Reply.Monitor { program, stamp, png: move png, study: move found }
             },
-            .Guides => {
-                let (stamp, png) = monitor(endpoint, "/api/monitor/guides")
-                Reply.Guides(stamp, move png)
-            },
+            .Guides => guide_answer(endpoint),
             .Audio => Reply.Audio(levels(endpoint)),
         }
         if replies.try_send(move reply) is .Err(_) { return }
@@ -304,6 +301,13 @@ priv fn monitor(endpoint: Endpoint, path: str) -> (Option<MonitorStamp>, Vec<u8>
     let .Ok(reply) = (try execute(endpoint, path, .None)) else { return (.None, []) }
     if !valid_png(reply.bytes()) { return (.None, []) }
     (monitor_stamp(reply.headers), reply.bytes().to_vec())
+}
+
+// The layer, and the words for the selection that it draws.
+priv fn guide_answer(endpoint: Endpoint) -> Reply needs { http.Client } {
+    let .Ok(reply) = (try execute(endpoint, "/api/monitor/guides", .None)) else { return .Guides { stamp: .None, guides: "", png: [] } }
+    if !valid_png(reply.bytes()) { return .Guides { stamp: .None, guides: "", png: [] } }
+    .Guides { stamp: monitor_stamp(reply.headers), guides: sheet_header(reply.headers, "X-FreeMix-Guides") ?? "", png: reply.bytes().to_vec() }
 }
 
 // The Color inspector and the input bank read the same clean input PNGs.

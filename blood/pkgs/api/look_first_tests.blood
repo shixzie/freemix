@@ -1,0 +1,14 @@
+namespace freemix.api
+
+test "http api: a client whose change may still come is told to look before it repeats" {
+    provide { freemix.ingress.Authority.Unavailable } { provide { UnsureShow } {
+        let who = freemix.ingress.CallerContext { principal_id: 4, session_id: 4, role: .Operator }
+        // Only a client of the API can send a key; a page cannot do anything with that advice.
+        for (id, looks, keyed) in [("api-1", true, true), ("web-1", true, false), ("retry-4-1-k", false, true)] {
+            let .Err(error) = (try submit_api_command(who, .Cut, id, .None)) else { assert false; return }
+            let words = error.message()
+            assert words.starts_with("outcome unknown: ") && words.contains("may still be carried out")
+            assert words.contains("look at the show before you repeat it") == looks && words.contains("idempotency_key") == keyed
+        }
+    } }
+}

@@ -1,0 +1,76 @@
+namespace freemixd_main
+
+// What the producer hears of guests who are on no input. That line may hold 200
+// ms when the producer's client asks late, and nothing of a guest may come out
+// of it once the guest's permission has ended. `tb_*` and `gc_*` come from the
+// tests beside this file.
+
+priv enum EarsEnd { Mutes, Removed, Reconnects }
+
+/// The loudest sample that waits for the producer, and how many frames do.
+priv fn ge_waits(mut rig: TalkRig) -> (f32, u64) {
+    let loudest = 0.0f32
+    let frames = 0u64
+    while take_talk_monitor(mut rig.t, 9) is .Some(packet) {
+        frames += packet.samples.len() / 2
+        for v in packet.samples { loudest = std.f32.max(loudest, std.f32.abs(v)) }
+    }
+    (loudest, frames)
+}
+
+test "guest ears: a guest on no input who is muted, removed or connects again is gone from the producer's line in that tick" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { freemix.guest.GuestLobby.Live } {
+        for way in [EarsEnd.Mutes, EarsEnd.Removed, EarsEnd.Reconnects] {
+            let rig = tb_rig()?
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let (ana, token) = tb_join(lobby, "Ana")?
+            let line = tb_open(mut rig, token)?
+            claim_talk(mut rig.t, 9, .Operator)?
+            let _ = run_talkback(mut rig.t, 9, .Operator, .Listen { to: .Guest(ana), on: true })?
+            for _ in 0..12 {
+                assert push_guest_voice(mut rig.t, ana.value, line, Vec.filled(960, 0.5f32))
+                tb_tick(mut rig)?
+            }
+            let (loud, _) = ge_waits(mut rig)
+            assert loud > 0.4 && rig.t.feeds.is_empty()
+            // The client does not ask for 100 ms.
+            for _ in 0..5 {
+                assert push_guest_voice(mut rig.t, ana.value, line, Vec.filled(960, 0.5f32))
+                tb_tick(mut rig)?
+            }
+            match way {
+                // Off and on again before anybody asked.
+                .Mutes => gc_blink(lobby, ana)?,
+                .Removed => freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby, .Remove { guest: ana })?,
+                .Reconnects => { let _ = tb_open(mut rig, token)? },
+            }
+            tb_tick(mut rig)?
+            // Only that tick waits, and it is silent.
+            assert ge_waits(mut rig) == (0.0f32, 960u64)
+            freemix.guest.GuestLobby.close(freemix.guest.lobby_admin_grants(), lobby)?
+        }
+    } }
+}
+
+test "guest ears: to stop listening and another guest's coming take nothing from the producer's line" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { freemix.guest.GuestLobby.Live } {
+        let rig = tb_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (ana, token) = tb_join(lobby, "Ana")?
+        let line = tb_open(mut rig, token)?
+        claim_talk(mut rig.t, 9, .Operator)?
+        let _ = run_talkback(mut rig.t, 9, .Operator, .Listen { to: .Guest(ana), on: true })?
+        for _ in 0..5 {
+            assert push_guest_voice(mut rig.t, ana.value, line, Vec.filled(960, 0.5f32))
+            tb_tick(mut rig)?
+        }
+        let (bo, bo_token) = tb_join(lobby, "Bo")?
+        let _ = tb_open(mut rig, bo_token)?
+        let _ = run_talkback(mut rig.t, 9, .Operator, .Listen { to: .Guest(bo), on: true })?
+        tb_tick(mut rig)?
+        let _ = run_talkback(mut rig.t, 9, .Operator, .Listen { to: .Guest(ana), on: false })?
+        tb_tick(mut rig)?
+        let (loud, frames) = ge_waits(mut rig)
+        assert loud > 0.4 && frames == 7 * 960
+    } }
+}

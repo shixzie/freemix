@@ -1,0 +1,18 @@
+namespace freemix.gateway
+
+test "web room: every reason of a Stinger that cannot be loaded has its words in the script" {
+    let known = freemix.catalog.catalog_script_texts(ROOM_SCRIPT)
+    let row = freemix.protocol.StingerStatus { slot: freemix.protocol.WireStingerSlotId { number: 3 }, media_input: freemix.protocol.WireInputId { value: 2 }
+        preload: true, audio_policy: .Muted, cut_point_frames: 0, missing_media_fallback: .Cut, readiness: .Missing }
+    let faults: Vec<freemix.protocol.StingerFault> = [.TooLarge, .NotFound, .Denied, .Unsupported, .Empty, .Damaged, .Changed]
+    for fault in faults {
+        row.clip = .Some(.Refused { fault })
+        let words = freemix.ui.stinger_stage_text(row)
+        assert known.contains((words.en.clone(), words.es.clone())) && ROOM_SCRIPT.contains("${fault.token()}:t('${words.en}'")
+    }
+    let reasons: Vec<freemix.protocol.InputOfflineReason> = [.SourceMissing, .SourceChanged, .Unsupported, .DecodeFailed, .ToolUnavailable, .DeviceUnavailable, .NetworkUnavailable, .NeedsNativeMedia]
+    for reason in reasons {
+        let words = freemix.ui.input_offline_text(reason.token())
+        assert known.contains((words.en.clone(), words.es.clone())) && ROOM_SCRIPT.contains("${reason.token()}:t('${words.en}'")
+    }
+}

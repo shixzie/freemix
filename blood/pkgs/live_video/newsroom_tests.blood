@@ -11,7 +11,7 @@ test "newsroom: lower third and ticker key independently over Program while the 
         let design = presets[i].design(freemix.titles.TemplateId.new(n), presets[i].label(), 320, 180)?
         let runtime = freemix.titles.TitleRuntime.load(design.compile()?, freemix.titles.TitleId.new(n))?
         runtime.take_air()
-        let _ = runtime.advance(1500)
+        let _ = runtime.advance_frames(1500, TITLE_TEST_MS)
         show.inputs[n].source = .Title
         show.titles.push(freemix.engine.ShowTitle { input: id, runtime, template_id: n, on_air_channel: .Some(n.to_u8()) })
         show.switcher.overlays[i].take(id)

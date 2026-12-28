@@ -6,6 +6,13 @@ namespace freemixd_main
 
 /// The queue is judged after this many seconds.
 priv const PACE_WINDOW_S: u64 = 5
+/// Seconds of sound that wait for their pictures. A decoder hands over sound long before the first picture: it looks at the
+/// stream first, and then waits for a key frame. After that the sound goes on alone (`blind`), and what was played or dropped
+/// takes its pictures with it when they come.
+priv const LISTENER_SOUND_S: u64 = 5
+
+/// The fault of an input that plays its sound although the pictures it was promised do not come.
+priv const NO_PICTURES: str = "no_pictures"
 
 /// What `stats` says of a listener's queue.
 @derive(Copy, Eq, Show)
@@ -35,11 +42,11 @@ priv fn pace_renew(mut p: ListenerPace) { p = ListenerPace { lost: p.lost, most:
 
 priv fn pace_view(p: ListenerPace) -> PaceView { PaceView { lost: p.lost, most: p.most, giving: p.give.debt } }
 
-/// A picture was dropped. Before the first one was shown nobody misses it.
-priv fn pace_lose(mut p: ListenerPace) {
+/// `n` pictures were dropped. Before the first one was shown nobody misses it.
+priv fn pace_lose(mut p: ListenerPace, n: u64 = 1) {
     if !p.begun { return }
-    p.lost += 1
-    p.step += 1
+    p.lost += n
+    p.step += n
     p.most = std.num.max<u64>(p.most, p.step)
 }
 
@@ -59,5 +66,9 @@ priv fn pace_note(mut p: ListenerPace, waiting: u64, margin: u64, rate: freemix.
     p.ticks = 0
     p.least = std.u64.MAX
 }
+
+/// Decoder threads. Decoding by pictures side by side holds back one for each thread but the first, and FFmpeg takes a thread
+/// for every processor: half a second on a large machine. A UHD stream needs a few, others two.
+priv fn listener_threads(c: freemix.live_source.Canvas) -> str { if c.width * c.height > 1920 * 1200 { "4" } else { "2" } }
 
 priv fn pace_fifth(rate: freemix.types.FrameRate) -> u64 { std.num.max<u64>(rate.num / (rate.den * 5), 1) }

@@ -1,0 +1,109 @@
+namespace freemixd_main
+
+priv fn gl_kept(n: u64) -> GateNote { gate_kept("10.0.0.8:${n}") }
+
+test "hostile: a stream cannot fill the log, and another input's lines still stand there" {
+    let book = GateBook {}
+    gate_know(mut book, "a", "cam.example:80")
+    // Another server that the stream asks for does not become the input's.
+    gate_know(mut book, "a", "")
+    let said: Vec<str> = []
+    for n in 0..1_000u64 {
+        // Each line twice, as FFmpeg tries again.
+        for _ in 0..2 { for one in gate_lines(mut book, "a", gl_kept(n), 5) { said.push(one.clone()) } }
+    }
+    assert said.len() == GATE_LOG_LINES + 1
+    assert said[GATE_LOG_LINES] == "more lines about the web streams of the input at cam.example:80 are left out for ten minutes, unless they tell of something new"
+    assert gate_lines(mut book, "b", gl_kept(1), 5).len() == 1
+    assert gate_lines(mut book, "b", gl_kept(1), 6).is_empty()
+    // The operator hears of it again after ten minutes and not before, and how much was missing.
+    assert gate_lines(mut book, "a", gl_kept(1), GATE_LOG_MS + 4).is_empty()
+    let again = gate_lines(mut book, "a", gl_kept(1), GATE_LOG_MS + 5)
+    assert again.len() == 2 && again[0] == "1981 lines about the web streams of the input at cam.example:80 were left out before this one" && again[1] == gl_kept(1).text
+    assert gate_lines(mut book, "a", gl_kept(2), GATE_LOG_MS + 6).len() == 1
+    // The book itself stays small.
+    for n in 0..1_000u64 { let _ = gate_lines(mut book, "input ${n}", gl_kept(1), 9) }
+    assert book.inputs.len() == GATE_LOG_INPUTS && book.inputs[GATE_LOG_INPUTS - 1].who == "input 999"
+}
+
+test "hostile: refused addresses without end do not hide the first line of another kind" {
+    let book = GateBook {}
+    for n in 0..100u64 { let _ = gate_lines(mut book, "a", gl_kept(n), 1) }
+    let kinds: Vec<GateKind> = [.LongName, .UdpToIpv6, .NeverReads, .LongMessage, .OtherTransport, .LateRedirect, .UnreadableRedirect, .SurplusRedirect]
+    for kind in kinds {
+        assert gate_lines(mut book, "a", GateNote { kind, text: "first ${std.text.show(kind)}" }, 2) == ["first ${std.text.show(kind)}"].to_vec()
+        assert gate_lines(mut book, "a", GateNote { kind, text: "second ${std.text.show(kind)}" }, 2).is_empty()
+    }
+    assert gate_lines(mut book, "a", gl_kept(100), 3).is_empty()
+    // Without a known server the line does not name one, and never what tells the inputs apart.
+    let next = gate_lines(mut book, "a", gl_kept(1), GATE_LOG_MS + 1)
+    assert next.len() == 2 && next[0] == "89 lines about the web streams of one input were left out before this one"
+}
+
+test "hostile: requests of one input count together, whatever server they name" {
+    let own = "cam.example:80"
+    let first = gate_asker("GET http://cam.example/a HTTP/1.1\r\n${gate_login(own)}\r\n", GATE_KEY)
+    assert !first.is_empty()
+    assert gate_asker("CONNECT 10.0.0.8:443 HTTP/1.1\r\nHost: x\r\n${gate_login(own)}\r\n", GATE_KEY) == first
+    assert gate_asker("GET http://cam.example/a HTTP/1.1\r\n${gate_login("nas:80")}\r\n", GATE_KEY) != first
+    assert gate_asker("GET http://cam.example/a HTTP/1.1\r\n\r\n${gate_login(own)}", GATE_KEY).is_empty()
+}
+
+test "hostile: a playlist that names thirty servers leaves twenty lines, over real connections" {
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        rg_names()
+        let book = GateBook {}
+        gate_know(mut book, gate_asker("GET http://cam.example/ HTTP/1.1\r\n${gate_login("cam.example:80")}\r\n", GATE_KEY), "cam.example:80")
+        for port in 1..31u64 {
+            let line = rg_line([])?
+            std.mem.swap(mut book, mut line.book)
+            rg_send(line.client, "GET http://10.0.0.8:${port}/a.ts HTTP/1.1\r\n${gate_login("cam.example:80")}\r\n")?
+            let on = true
+            for _ in 0..20_000 { if on { on = rg_turn(mut line) } }
+            assert !on
+            std.mem.swap(mut book, mut line.book)
+            rg_end(line)
+        }
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        let kept: u64 = 0
+        let full: u64 = 0
+        for one in std.text.split(text, "\n") {
+            if one.contains("a web stream was kept from 10.0.0.8:") { kept += 1 }
+            if one.contains("more lines about the web streams of the input at cam.example:80 are left out") { full += 1 }
+        }
+        assert kept == GATE_LOG_LINES && full == 1
+        // No part of the password.
+        let start = GATE_KEY[..8].clone()
+        assert !text.contains(start)
+    }
+}
+
+test "hostile: the gate hands its lines over, so that nobody who leaves standard error unread can stop the streams" {
+    if !std.os.linux() { return }
+    provide { std.sys.Net.Live, std.sys.Dns.Memory, std.sys.Stdio.Capture, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, StatisticsDesk.Off, LiveWorkerWatch } {
+        rg_names()
+        let gate = open_stream_gate([])?
+        let ending = std.sync.Atomic.new(false)
+        let made = std.sys.Net.connect(std.sys.SocketAddr.localhost(gate.port), .None)?
+        let client = std.os.into_raw(move made)
+        let _ = gate_quick(client)
+        let ask = "GET http://10.0.0.8/a.ts HTTP/1.1\r\n${gate_login("cam.example:80", gate.secret)}\r\n"
+        rg_send(client, ask)?
+        let got = std.bytes.Bytes.new()
+        scope {
+            let worker = fork { watched_stream_gate(gate, ending) }
+            let turns: u64 = 0
+            while got.is_empty() && turns < 5_000 {
+                let _ = gate_read(client, mut got)
+                std.sys.Clock.sleep(std.time.millis(1))
+                turns += 1
+            }
+            ending.store(true, .Release)
+            let _ = std.tasks.Task.join(move worker)
+        }
+        gate_close(client)
+        // It was refused, and the gate itself wrote nothing about that: the line went to the desk, whose worker may wait.
+        assert std.text.from_utf8_lossy(got.view_of()).starts_with("HTTP/1.1 451 ")
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}

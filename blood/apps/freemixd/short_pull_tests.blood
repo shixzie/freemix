@@ -1,0 +1,41 @@
+namespace freemixd_main
+
+/// Leaves `fill` frames in a queue that plays blocks of `frames`.
+priv fn leave_frames(mut q: freemix.audio.SourceSyncState, frames: u64, fill: u64) needs { std.test.Asserts } {
+    let _ = q.push_block(Vec.filled(q.config.target_fill_frames, 0.25f32))
+    let out = Vec.filled(frames, 0.0f32)
+    while q.fill_frames() > fill { let _ = q.pull_block(mut out) }
+    let _ = q.push_block(Vec.filled(fill - q.fill_frames(), 0.25f32))
+    assert q.fill_frames() == fill && q.telemetry().underruns == 0
+}
+
+test "short pulls: the microphone of a camera counts one that was read slower" {
+    let clock = mic_clock(freemix.io.MacAudioFormat { sample_rate: 48_000, channels: 1 }, freemix.types.FPS_30, 7)?
+    clock.tail_ns = .Some(0)
+    leave_frames(mut clock.left, 1_600, 1_590)
+    leave_frames(mut clock.right, 1_600, 1_590)
+    let sound = pull_mic(mut clock, 1_600)
+    assert sound.samples.len() == 3_200 && sound.underrun
+    assert clock.left.telemetry().underruns == 0 && clock.left.telemetry().short_pulls() == 1
+}
+
+test "short pulls: a node's sound counts one that was read slower" {
+    let sound = freemix.capture_node.RelaySound { sample_rate: 48_000, channels: 2 }
+    let .Some(clock) = relay_clock(sound, freemix.types.FPS_30, 480, 0) else { assert false; return }
+    leave_frames(mut clock.left, 1_600, 1_590)
+    leave_frames(mut clock.right, 1_600, 1_590)
+    let bind = RelayBind { id: freemix.types.InputId { value: 7 }, kind: .Color, loss_slate: false, clock: .Some(move clock),
+        choice: freemix.capture_node.RelayChoice { node_id: "node", key: "key", target: freemix.io.capture_target(16, 16, freemix.types.FPS_30) },
+        status: FeedStatus { input: 7, kind: "relay" } }
+    assert relay_pull(mut bind, 1_600) is .Some(_) && bind.status.underruns == 1
+}
+
+test "short pulls: headphones count one that was read slower among their underruns" {
+    provide { std.sys.MemFs } {
+        let o = speaker_output()?
+        for c in 0..o.channels { leave_frames(mut o.queues[c], 960, 950) }
+        assert output_holes(o).underruns == 0
+        pull_output(mut o, 960)
+        assert output_holes(o).underruns == 1 && o.queues[0].telemetry().underruns == 0
+    }
+}

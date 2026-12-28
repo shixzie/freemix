@@ -20,8 +20,8 @@ pub enum CueEditNumber {
 @derive(Copy, Eq, Show, std.Json)
 pub enum CueEditMedia { Play, Pause, Stop, Restart, Next, Previous, Seek { frame: u64 } }
 
-/// Every step a project can hold. `Script` and `Page` cannot run from a cue:
-/// they are shown and may stay where they are, but cannot be added.
+/// Every step a project can hold. `Script` cannot run from a cue: it is shown
+/// and may stay where it is, but cannot be added.
 @derive(Eq, Show, std.Json)
 pub enum CueEditStep {
     Take { input: WireInputTarget }
@@ -42,6 +42,10 @@ pub enum CueEditStep {
     Delay { millis: u32 }
     Script { script: u64 }
     Cue { list: u64, cue: u64 }
+    Preview { input: WireInputTarget }
+    OverlayOff { channel: WireOverlayChannelId }
+    /// `active` fades to black, otherwise back from it.
+    FadeToBlack { active: bool, duration_frames: u32 }
 }
 
 @derive(Eq, Show, std.Json)
@@ -116,7 +120,7 @@ pub fn CueEditStep.target(step: CueEditStep) -> Option<WireInputTarget> {
     match step {
         .Take { input } | .Fade { input, .. } | .TitleOn { input } | .TitleOff { input } | .TitleText { input, .. }
             | .TitleNumber { input, .. } | .Media { input, .. } | .Page { input, .. } | .Overlay { input, .. }
-            | .AudioMute { input, .. } | .AudioGain { input, .. } => .Some(input),
+            | .AudioMute { input, .. } | .AudioGain { input, .. } | .Preview { input } => .Some(input),
         _ => .None,
     }
 }
@@ -124,11 +128,11 @@ pub fn CueEditStep.target(step: CueEditStep) -> Option<WireInputTarget> {
 pub fn CueEditStep.is_valid(step: CueEditStep) -> bool {
     if step.target() is .Some(.Input(id)) && id.value == 0 { return false }
     match step {
-        .Fade { duration_frames, .. } => duration_frames >= 1 && duration_frames <= 3_600,
+        .Fade { duration_frames, .. } | .FadeToBlack { duration_frames, .. } => duration_frames >= 1 && duration_frames <= 3_600,
         .TitleText { text, .. } => text.len() <= MAX_CUE_EDIT_TEXT_BYTES,
         .TitleNumber { update, .. } => match update { .Set { value } => cue_edit_number(value), .Add { delta } => cue_edit_number(delta) },
         .Stream { target, .. } => target != 0,
-        .Overlay { channel, .. } => channel.number >= 1 && channel.number <= 8,
+        .Overlay { channel, .. } | .OverlayOff { channel } => channel.number >= 1 && channel.number <= 8,
         .AudioGain { gain_millidb, .. } => gain_millidb >= -96_000 && gain_millidb <= 12_000,
         .Visual { control: p } => p.is_valid(),
         .Wait { frames } => frames >= 1 && frames <= MAX_CUE_WAIT_FRAMES,

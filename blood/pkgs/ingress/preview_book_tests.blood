@@ -1,0 +1,87 @@
+namespace freemix.ingress
+
+priv fn pb_input(value: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value } }
+
+priv fn pb_mix(number: u8, program: u64, preview: Option<u64>) -> freemix.protocol.WireSecondaryMixState {
+    freemix.protocol.WireSecondaryMixState { number: freemix.protocol.WireMixNumber { number }, program: .Some(.Input(pb_input(program))),
+        preview: if preview is .Some(id) { .Some(.Input(pb_input(id))) } else { .None } }
+}
+
+test "previews: a take is compared by what stands on the Preview of its mixes, after what its caller did" {
+    let two = freemix.protocol.WireMixNumber { number: 2 }
+    let three = freemix.protocol.WireMixNumber { number: 3 }
+    let slot = freemix.protocol.WireStingerSlotId { number: 1 }
+    let both = freemix.protocol.CommandPayload.Bank { operation: .MixStinger { targets: [two, three], slot, duration_frames: 1 } }
+    let second = freemix.protocol.CommandPayload.Bank { operation: .SecondaryMixCut { number: two } }
+    let seen = preview_book(pb_input(1), pb_input(2), [pb_mix(2, 5, .Some(6)), pb_mix(3, 7, .Some(8))])
+    let now = preview_book(pb_input(1), pb_input(3), [pb_mix(2, 5, .Some(6)), pb_mix(3, 7, .Some(9))])
+    assert seen.aim(.Cut) != now.aim(.Cut) && seen.aim(.Cut) == seen.aim(.Fade { duration_frames: 5 })
+    assert seen.aim(second) == now.aim(second) && seen.aim(both) != now.aim(both)
+    assert seen.aim(.SelectPreview { input: pb_input(4) }) is .None && !takes_preview(.SelectPreview { input: pb_input(4) }) && takes_preview(both)
+    // The caller's own choice, and what a cut leaves.
+    let mine = seen.clone()
+    mine.follow(.SelectPreview { input: pb_input(3) })
+    assert mine.aim(.Cut) == now.aim(.Cut)
+    mine.follow(.Cut)
+    let after = preview_book(pb_input(3), pb_input(1), [pb_mix(2, 5, .Some(6)), pb_mix(3, 7, .Some(8))])
+    assert mine.aim(.Cut) == after.aim(.Cut)
+    mine.follow(.SetFadeToBlack { active: true, duration_frames: 1 })
+    mine.follow(.RecordStart { recorder: freemix.protocol.WireRecorderSlot { value: 1 } })
+    mine.follow(.OutputGroup { operation: freemix.protocol.OutputGroupCommand { action: .Start, outputs: [] } })
+    assert mine.aim(.Cut) == after.aim(.Cut) && mine.aim(both) == after.aim(both)
+    // A take of one mix leaves the others as they are known.
+    mine.follow(.Bank { operation: .SecondaryMixTransition { number: two, kind: .Fade, duration_frames: 5 } })
+    assert mine.aim(second) is .None && mine.aim(.Cut) == after.aim(.Cut)
+    // An undo can put anything there: such a take is not compared, until the mixes are known again.
+    mine.follow(.Undo { expected_edit: 1 })
+    assert mine.aim(.Cut) is .None && mine.aim(both) is .None
+    mine.fill(now)
+    assert mine.aim(.Cut) == now.aim(.Cut) && mine.aim(both) == now.aim(both)
+}
+
+test "previews: a later call takes over what the earlier ones of its sender changed, and nothing else" {
+    let two = freemix.protocol.WireMixNumber { number: 2 }
+    let second = freemix.protocol.CommandPayload.Bank { operation: .SecondaryMixCut { number: two } }
+    let first = preview_book(pb_input(1), pb_input(2), [pb_mix(2, 5, .Some(6))])
+    first.follow(.SetFadeToBlack { active: true, duration_frames: 1 })
+    first.follow(.Bank { operation: .SecondaryMixSelectPreview { number: two, source: .Input(pb_input(7)) } })
+    // The second call saw another Preview on the main mix. The first one did not touch that.
+    let seen = preview_book(pb_input(1), pb_input(4), [pb_mix(2, 5, .Some(6))])
+    let later = seen.clone()
+    later.take_over(first)
+    assert later.aim(.Cut) == seen.aim(.Cut) && later.aim(second) == first.aim(second) && later.aim(second) != seen.aim(second)
+    // It is passed on only as far as it is asked for.
+    let third = seen.clone()
+    third.take_over(later)
+    assert third == seen
+    later.take_over(first, true)
+    third.take_over(later)
+    assert third.aim(second) == first.aim(second)
+    // What was read after an undo is good for its own next take only. A choice after it is passed on again.
+    first.lose(0)
+    first.fill(preview_book(pb_input(1), pb_input(9), [pb_mix(2, 5, .Some(9))]))
+    assert first.aim(.Cut) is .Some(_)
+    first.put(2, .Input(pb_input(4)))
+    let last = seen.clone()
+    last.take_over(first)
+    assert last.aim(.Cut) is .None && last.aim(second) == first.aim(second)
+}
+
+test "previews: the start and the end of a T-bar are for the picture on Preview, and its movement and its cancel are for none" {
+    let one = freemix.protocol.WireMixNumber { number: 1 }
+    let two = freemix.protocol.WireMixNumber { number: 2 }
+    let seen = preview_book(pb_input(1), pb_input(2), [pb_mix(2, 5, .Some(6))])
+    let now = preview_book(pb_input(1), pb_input(3), [pb_mix(2, 5, .Some(6))])
+    for (number, moved) in [(one, true), (two, false)] {
+        for operation in [freemix.protocol.BankCommand.SecondaryMixStartTBar { number, kind: .Wipe }, .SecondaryMixCommitTBar { number }] {
+            let take = freemix.protocol.CommandPayload.Bank { operation: operation.clone() }
+            assert takes_preview(take) && seen.aim(take).is_some() && (seen.aim(take) != now.aim(take)) == moved
+        }
+        let position = freemix.protocol.ManualTransitionPosition { basis_points: 5_000 }
+        assert !takes_preview(.Bank { operation: .SecondaryMixSetTBarPosition { number, position } }) && !takes_preview(.Bank { operation: .SecondaryMixCancelTBar { number } })
+    }
+    // Behind its own start in the queue an end needs no check.
+    let mine = seen.clone()
+    mine.follow(.Bank { operation: .SecondaryMixStartTBar { number: one, kind: .Fade } })
+    assert mine.aim(.Bank { operation: .SecondaryMixCommitTBar { number: one } }) is .None
+}

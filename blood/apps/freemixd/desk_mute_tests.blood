@@ -1,0 +1,115 @@
+namespace freemixd_main
+
+// A lighting desk beside a vMix fade, on a slow disk and with `ImportDesk` between them and the show, as in the daemon.
+
+/// The disk ends a job, then the listener has its turn and then the desk. Each time the next step of a fade is due.
+priv fn dm_turns(mut disk: freemix.persistence.JournalWriter, mut now: u64, count: u64)
+    needs { freemix.persistence.JournalLane, std.sys.Fs, freemix.session_io.SessionIo, DaemonMaintenance, ControlSurface } {
+    for _ in 0..count {
+        let _ = disk.turn()
+        let _ = DaemonMaintenance.journal_turn(false)
+        now += 45
+        let _ = freemix.session_io.SessionIo.poll_once(now)
+        ControlSurface.poll_once(now)
+    }
+}
+
+priv fn dm_say(client: std.os.Fd, line: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    text.push_str(line)
+    std.sys.Net.send(client, text.view_of())?
+}
+
+test "desk mute: a desk's mute does not wait for the end of a vMix fade of the same fader, and the fade goes on" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, LaneByHand, ImportQueue.Live } {
+        let options = daemon_options("mute.freemix")?
+        let ready = ensure_daemon_bundle("mute.freemix")?
+        let config = control_config_for(options, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "mute.freemix")?
+            // `DetachedWorkers` has the queue off, so the live one goes inside.
+            provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
+                DaemonControlLayer(core, new_media()), LightingAlone, StaticTokens(options.keys), freemix.session_io.BearerRoles } {
+                provide { ImportDesk([]) } { provide { freemix.server.SessionServer.Memory } { provide { LightingSurface(98),
+                    freemix.session_io.SessionIo.Live(socket_config(freemix.session_io.Ports { vmix_tcp: .Some(0) })) } {
+                    let disk = freemix.persistence.JournalWriter.new()
+                    freemix.persistence.JournalLane.begin()
+                    let bound = freemix.session_io.SessionIo.open()?
+                    defer freemix.session_io.SessionIo.close()
+                    let now: u64 = 5
+                    ControlSurface.poll_once(now)
+                    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound.vmix_tcp ?? 0), .None)?
+                    defer std.sys.Net.close_quiet(move client)
+                    std.sys.Net.set_nonblocking(client, true)?
+                    let got = std.bytes.Bytes.new()
+                    assert da_read(client, mut got, now, 1) == 1
+                    dm_say(client, "FUNCTION SetVolumeFade Input=1&Value=0,1500\r\n")?
+                    assert da_read(client, mut got, now, 2) == 2 && got.to_str()?.ends_with("FUNCTION OK Completed\r\n")
+                    let _ = freemix.session_io.SessionIo.poll_once(now)
+                    // The first step waits for the disk.
+                    assert freemix.ingress.Authority.waiting().is_some()
+                    LightingQueue.offer([ll_order(1, true, 1), ll_gain(2, 50)], now)
+                    ControlSurface.poll_once(now)
+                    dm_turns(mut disk, mut now, 15)
+                    // In the middle of the fade, which nobody has ended.
+                    let half = ls_level(ll_strip(1))
+                    assert half.muted && ls_level(ll_strip(2)).gain_millidb == ls_gain(50)
+                    assert half.gain_millidb < 0 && half.gain_millidb > freemix.api.vmix_level_to_millidb(0.0)
+                    dm_turns(mut disk, mut now, 40)
+                    std.test.assert_eq_str("still waiting after 55 turns of the writer", row_waits(), "nothing")
+                    assert ls_level(ll_strip(1)).muted && ls_level(ll_strip(1)).gain_millidb == freemix.api.vmix_level_to_millidb(0.0)
+                    freemix.persistence.JournalLane.close()
+                    freemix.persistence.JournalLane.end()
+                } } }
+            } } }
+        }
+    }
+}
+
+test "desk mute: a vMix fade whose first step has to wait leaves the fader to the desk that has moved it since" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Net.Live, LaneByHand, ImportQueue.Live } {
+        let options = daemon_options("first.freemix")?
+        let ready = ensure_daemon_bundle("first.freemix")?
+        let config = control_config_for(options, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "first.freemix")?
+            // `DetachedWorkers` has the queue off, so the live one goes inside.
+            provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
+                DaemonControlLayer(core, new_media()), LightingAlone, StaticTokens(options.keys), freemix.session_io.BearerRoles } {
+                provide { ImportDesk([]) } { provide { freemix.server.SessionServer.Memory } { provide { LightingSurface(99),
+                    freemix.session_io.SessionIo.Live(socket_config(freemix.session_io.Ports { vmix_tcp: .Some(0) })) } {
+                    let disk = freemix.persistence.JournalWriter.new()
+                    freemix.persistence.JournalLane.begin()
+                    let bound = freemix.session_io.SessionIo.open()?
+                    defer freemix.session_io.SessionIo.close()
+                    let now: u64 = 5
+                    ControlSurface.poll_once(now)
+                    let client = std.sys.Net.connect(std.sys.SocketAddr.localhost(bound.vmix_tcp ?? 0), .None)?
+                    defer std.sys.Net.close_quiet(move client)
+                    std.sys.Net.set_nonblocking(client, true)?
+                    let got = std.bytes.Bytes.new()
+                    assert da_read(client, mut got, now, 1) == 1
+                    // The function waits for the first name. When that is there, the second one still waits.
+                    assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("first"))) is .Err(.Pending)
+                    dm_say(client, "VERSION\r\nFUNCTION SetVolumeFade Input=1&Value=0,400\r\n")?
+                    // The answer to the first line shows that both have been read.
+                    assert da_read(client, mut got, now, 2) == 2
+                    for _ in 0..3 { let _ = freemix.session_io.SessionIo.poll_once(now) }
+                    assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("second"))) is .Err(.Pending)
+                    // The desk moves the fader before the disk goes on, and has it from then.
+                    LightingQueue.offer([ll_gain(1, 200)], now)
+                    ControlSurface.poll_once(now)
+                    let begun = DaemonMaintenance.revision()
+                    dm_turns(mut disk, mut now, 30)
+                    std.test.assert_eq_str("still waiting after 30 turns of the writer", row_waits(), "nothing")
+                    assert da_read(client, mut got, now, 3) == 3 && got.to_str()?.ends_with("FUNCTION OK Completed\r\n")
+                    assert ls_level(ll_strip(1)).gain_millidb == ls_gain(200)
+                    // The two names and the desk's level. No step of the fade was made.
+                    assert DaemonMaintenance.revision() == begun + 3
+                    freemix.persistence.JournalLane.close()
+                    freemix.persistence.JournalLane.end()
+                } } }
+            } } }
+        }
+    }
+}

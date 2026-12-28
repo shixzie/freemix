@@ -6,10 +6,11 @@ pub const LOWEST_OUTPUT_CEILING_MILLIDB: i32 = -20_000
 pub const MAX_OUTPUT_CEILINGS: u64 = 64
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum OutputCeilingKind { Stream, Recording, Iso, Replay }
+pub enum OutputCeilingKind { Stream, Recording, Iso, Replay, Headphones, Patch }
 
 /// Everything of one kind, or one of them: a stream target, recorder 1 or 2,
-/// or the input of an ISO recording. Replay clips have no numbers.
+/// or the input of an ISO recording. Replay clips,
+/// the headphones and the output patch have no numbers.
 @derive(Copy, Eq, Show, std.Json)
 pub struct OutputCeilingTarget {
     pub kind: OutputCeilingKind
@@ -34,7 +35,8 @@ pub struct OutputCeilingState {
 
 pub fn OutputCeilingTarget.validate(t: OutputCeilingTarget) fails { WireError } {
     let .Some(n) = t.number else { return }
-    if n == 0 || t.kind is .Replay || (t.kind is .Recording && n > 2) { fail bad_mixer("number") }
+    let known = match t.kind { .Stream | .Iso => n > 0, .Recording => n == 1 || n == 2, .Replay | .Headphones | .Patch => false }
+    if !known { fail bad_mixer("number") }
 }
 
 priv fn check_ceiling_level(millidb: i32) fails { WireError } {
@@ -59,9 +61,11 @@ priv fn check_ceilings(rows: [OutputCeilingState]) fails { WireError } {
     }
 }
 
-/// `stream`, `stream:3`, `recording:1`, `iso:4`, `replay`.
+/// `stream`, `stream:3`, `recording:1`, `iso:4`, `replay`, `headphones`, `patch`.
 pub fn OutputCeilingTarget.word(t: OutputCeilingTarget) -> str {
-    let kind: str = match t.kind { .Stream => "stream", .Recording => "recording", .Iso => "iso", .Replay => "replay" }
+    let kind: str = match t.kind {
+        .Stream => "stream", .Recording => "recording", .Iso => "iso", .Replay => "replay", .Headphones => "headphones", .Patch => "patch",
+    }
     if t.number is .Some(n) { "${kind}:${n}" } else { kind }
 }
 
@@ -69,7 +73,10 @@ pub fn OutputCeilingTarget.word(t: OutputCeilingTarget) -> str {
 pub fn output_ceiling_target(text: str) -> Option<OutputCeilingTarget> {
     let parts = text.split(":")
     if parts.len() > 2 || text.len() > 40 { return .None }
-    let kind: OutputCeilingKind = match parts[0] { "stream" => .Stream, "recording" => .Recording, "iso" => .Iso, "replay" => .Replay, _ => return .None }
+    let kind: OutputCeilingKind = match parts[0] {
+        "stream" => .Stream, "recording" => .Recording, "iso" => .Iso, "replay" => .Replay, "headphones" => .Headphones, "patch" => .Patch,
+        _ => return .None,
+    }
     let target = OutputCeilingTarget { kind }
     if parts.len() == 2 {
         let known: Option<u64> = try std.num.parse_u64(parts[1])
@@ -80,10 +87,10 @@ pub fn output_ceiling_target(text: str) -> Option<OutputCeilingTarget> {
     .Some(target)
 }
 
-/// The four kinds, each before its own outputs. A kind without a row is off.
+/// The six kinds, each before its own outputs. A kind without a row is off.
 pub fn output_ceiling_rows(rows: [OutputCeilingState]) -> Vec<OutputCeilingState> {
     let out: Vec<OutputCeilingState> = []
-    for kind in [OutputCeilingKind.Stream, .Recording, .Iso, .Replay] {
+    for kind in [OutputCeilingKind.Stream, .Recording, .Iso, .Replay, .Headphones, .Patch] {
         let general = OutputCeilingState { target: OutputCeilingTarget { kind }, millidb: .None }
         for row in rows { if row.target == general.target { general = row } }
         out.push(general)

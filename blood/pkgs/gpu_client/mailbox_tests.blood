@@ -6,7 +6,7 @@ test "mailbox admission enforces payload cap, exact plan, show cost and absolute
     let t = sample(4 * MS)
     let c = t.canvas
     let p = c.plan(overlay())
-    let inputs = [source(), source()]
+    let inputs = [source(), inset()]
     let cap = payload(c, std.os.target() is .MacOs)
     let hd = freemix.gpu_job.Canvas { width: 1920, height: 1080 }
     let uhd = freemix.gpu_job.Canvas { width: 3840, height: 2160 }
@@ -40,7 +40,7 @@ test "mailbox admission enforces payload cap, exact plan, show cost and absolute
 
 test "mailbox owns immutable snapshots and holds a single reservation until the reply is consumed" {
     let t = sample(4 * MS)
-    let inputs = [source(), source()]
+    let inputs = [source(), inset()]
     inputs[0].data[5] = 91
     let p = t.canvas.plan(overlay())
     let wanted = freemix.gpu_job.pipe_command(t.canvas, t.tag, overlay(), inputs[0].data, inputs[1].data)?
@@ -86,7 +86,7 @@ test "completion before or after cancellation, expiry, close or show replacement
         provide { std.sys.Clock.Test } {
             let m = Mailbox.new(10, 4096)
             defer Mailbox.release(move m)
-            assert m.submit(10, t, costs(), t.canvas.plan(overlay()), [source(), source()]) == .Pending
+            assert m.submit(10, t, costs(), t.canvas.plan(overlay()), [source(), inset()]) == .Pending
             assert m.jobs.try_recv() is .Ok(_)
             if mode == 0 { m.cancel() }
             if mode == 1 { std.sys.Clock.Test.advance(std.time.millis(4)) }
@@ -118,10 +118,10 @@ test "scheduler handles cancellation before and during transport, child loss and
             let rings: Vec<freemix.picture_ring.Ring> = []
             let p = t.canvas.plan(overlay())
             assert link.hello() == .Ready
-            assert m.submit(9, t, costs(), p, [source(), source()]) == .Pending
+            assert m.submit(9, t, costs(), p, [source(), inset()]) == .Pending
             if mode != 0 { assert worker.step(m, mut link, mut rings) == .Pending }
             if mode < 2 { m.cancel() }
-            assert m.submit(9, t, costs(), p, [source(), source()]) == .Busy
+            assert m.submit(9, t, costs(), p, [source(), inset()]) == .Busy
             if mode == 2 { std.sys.Clock.Test.advance(std.time.millis(4)) }
             let event = Event.Pending
             for _ in 0..100 {
@@ -132,7 +132,7 @@ test "scheduler handles cancellation before and during transport, child loss and
             assert event == expected && PipeLog.waits() == 0
             assert m.poll(9, t, []) is .Fallback(reason) && reason == expected
             assert m.poll(9, t, []) is .Fallback(_)
-            if mode == 0 { assert m.submit(9, t, costs(), p, [source(), source()]) == .Pending }
+            if mode == 0 { assert m.submit(9, t, costs(), p, [source(), inset()]) == .Pending }
         } }
     }
 }

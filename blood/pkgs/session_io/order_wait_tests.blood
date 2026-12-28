@@ -1,0 +1,172 @@
+namespace freemix.session_io
+
+// vMix functions that order a live delay, through the listener. The desk has its answer when the test says so.
+
+@derive(Copy, Eq, Show)
+priv enum OwMode {
+    /// The order waits for the disk.
+    Waits
+    /// Nothing was done: the journal took no reservation.
+    Refuses
+    /// The clip was taken, and the journal could not keep that.
+    Loses
+}
+
+priv struct OwState {
+    mode: OwMode = .Waits
+    edge: u64 = 400
+    orders: u64 = 0
+    waits: Vec<str> = []
+    ended: Vec<str> = []
+}
+
+priv service OwGear {
+    fn mode(mode: OwMode)
+    fn order(key: str) -> freemix.server.ReplaySubmission
+    fn result(key: str) -> freemix.server.ReplaySubmission
+    /// The disk has the outcome of all that waited.
+    fn land()
+    /// Ordered so far, still waiting, and ended without anybody having asked.
+    fn count() -> (u64, u64, u64)
+    /// The delay records on: 30 frames more each time.
+    fn edge() -> u64
+}
+
+priv fn ow_state() -> std.sync.Mutex<OwState> { std.sync.Mutex.new(OwState {}) }
+
+priv fn ow_done(id: str) -> freemix.protocol.CommandResult {
+    freemix.protocol.CommandResult.Accepted { id: id.clone(), revision: 0, scheduled_frame: .None, outputs: [] }
+}
+
+priv fn ow_refused(id: str, message: str, retryable: bool) -> freemix.protocol.CommandResult {
+    freemix.protocol.CommandResult.Rejected { id: id.clone(), code: "unavailable", message: message.clone(), fields: [], current_revision: 0, retryable,
+        reason: .Some(.Unavailable) }
+}
+
+priv layer OwMemory: OwGear {
+    let state: std.sync.Mutex<OwState> = ow_state()
+    fn mode(mode: OwMode) { state.with { mut s => s.mode = mode } }
+    fn order(key: str) -> freemix.server.ReplaySubmission {
+        let mode = state.with { mut s =>
+            s.orders += 1
+            if s.mode is .Waits { s.waits.push(key.clone()) }
+            s.mode
+        }
+        match mode {
+            .Waits => .Pending,
+            .Refuses => .Answer(ow_refused(key, "cannot reserve the live delay action in the project journal", true)),
+            .Loses => .Answer(ow_refused(key, "live delay outcome unknown; read the status before another command", false)),
+        }
+    }
+    fn result(key: str) -> freemix.server.ReplaySubmission {
+        let (waits, ended) = state.with { mut s =>
+            let before = s.ended.len()
+            s.ended.retain({ row => row != key })
+            (s.waits.any({ row => row == key }), s.ended.len() < before)
+        }
+        if waits { return .Pending }
+        if ended { .Answer(ow_done(key)) } else { .Unavailable }
+    }
+    fn land() {
+        state.with { mut s =>
+            let done = std.mem.take(mut s.waits)
+            for key in done { s.ended.push(key.clone()) }
+        }
+    }
+    fn count() -> (u64, u64, u64) { state.with { s => (s.orders, s.waits.len(), s.ended.len()) } }
+    fn edge() -> u64 {
+        state.with { mut s =>
+            s.edge += 30
+            s.edge
+        }
+    }
+}
+
+priv layer OwDelays: freemix.server.ProductionHost needs { freemix.server.ProductionHost, OwGear } {
+    fn delay_desk(_caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayStatusRequest)
+        -> Option<Result<freemix.protocol.LiveDelayStatusMessage, freemix.protocol.CommandResult>> {
+        .Some(.Ok(freemix.protocol.LiveDelayStatusMessage {
+            request_id: request.request_id.clone(), server: freemix.control.ControlConfig.default_server(), revision: 0, run: 1, limit_bytes: 0,
+            lanes: [freemix.protocol.LiveDelayLane { input: pt_input(1), generation: 1, state: .Live, wanted: 30, delay: 30, oldest: 100, edge: OwGear.edge(),
+                on_air: .Some(370), behind: 30, behind_ms: 500, loop_first: .None, loop_end: .None, clip: .None, clip_taken: 0, clip_frames: 0,
+                window: 600, window_ms: 10_000, hold: 0, hold_free: 0, reserved_bytes: 0, used_bytes: 0, underruns: 0, repeats: 0, silent: 0,
+                refused: 0, skipped: 0 }],
+        }))
+    }
+    fn delay_control(_caller: freemix.ingress.CallerContext, request: freemix.protocol.LiveDelayRequest, _now_ms: u64)
+        -> freemix.server.ReplaySubmission { OwGear.order(request.idempotency_key) }
+    ..
+}
+
+priv layer OwOrders: freemix.server.ShowHost needs { OwGear } {
+    fn order_result(_caller: freemix.ingress.CallerContext, idempotency_key: str) -> freemix.server.ReplaySubmission { OwGear.result(idempotency_key) }
+}
+
+test "vmix park: a clip of a live delay whose outcome stays out is unknown after 10 s, its connection goes on, and the order still ends" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles, freemix.server.NoMediaHost, OwMemory } { provide { OwDelays, OwOrders } {
+        provide { freemix.server.SessionServer.Memory, SessionIo.Live(vmix_config(.Operator)) } {
+            let _ = SessionIo.open()?
+            let desk = pt_meet()
+            VwWire.say(desk, "FUNCTION SaveVideoDelay Input=1&Duration=100\r\nVERSION\r\n")
+            let _ = SessionIo.poll_once(1)
+            let _ = SessionIo.poll_once(PARK_MS)
+            assert vw_text(desk) == "" && OwGear.count() == (1u64, 1u64, 0u64)
+            for step in 1..=3 { let _ = SessionIo.poll_once(step + PARK_MS) }
+            let told = vw_text(desk)
+            assert told.starts_with("FUNCTION ER outcome unknown: ") && told.ends_with("\r\n${VW_HELLO}")
+            // Nobody waits for it any more, and it is followed to its end all the same. It is not sent again.
+            assert OwGear.count() == (1u64, 1u64, 0u64)
+            OwGear.land()
+            for step in 4..=5 { let _ = SessionIo.poll_once(step + PARK_MS) }
+            assert vw_text(desk) == "" && OwGear.count() == (1u64, 0u64, 0u64)
+            SessionIo.close()
+        }
+    } }
+}
+
+test "vmix park: another client cuts while a clip of a live delay is being saved" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles, freemix.server.NoMediaHost, OwMemory } { provide { OwDelays, OwOrders } {
+        provide { freemix.server.SessionServer.Memory, SessionIo.Live(vmix_config(.Operator)) } {
+            let _ = SessionIo.open()?
+            let saves = pt_meet()
+            let cuts = pt_meet()
+            VwWire.say(saves, "FUNCTION SaveVideoDelay Input=1&Duration=100\r\n")
+            let _ = SessionIo.poll_once(1)
+            assert vw_text(saves) == "" && OwGear.count() == (1u64, 1u64, 0u64)
+            VwWire.say(cuts, "FUNCTION Cut\r\n")
+            for now in 2..=3 { let _ = SessionIo.poll_once(now) }
+            assert vw_text(cuts) == PT_OK && pt_show()? == (2u64, 1u64) && vw_text(saves) == ""
+            OwGear.land()
+            let _ = SessionIo.poll_once(4)
+            assert vw_text(saves) == PT_OK && OwGear.count() == (1u64, 0u64, 0u64)
+            SessionIo.close()
+        }
+    } }
+}
+
+test "vmix park: a recording of a live delay goes on after a refusal, and ends when nobody knows whether its clip was taken" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles, freemix.server.NoMediaHost, OwMemory } { provide { OwDelays, OwOrders } {
+        provide { freemix.server.SessionServer.Memory, SessionIo.Live(vmix_config(.Operator)) } {
+            let _ = SessionIo.open()?
+            let desk = pt_meet()
+            let stop = "FUNCTION VideoDelayStopRecording Input=1\r\n"
+            VwWire.say(desk, "FUNCTION VideoDelayStartRecording Input=1\r\n")
+            let _ = SessionIo.poll_once(1)
+            assert vw_text(desk) == PT_OK
+            OwGear.mode(.Refuses)
+            VwWire.say(desk, stop)
+            let _ = SessionIo.poll_once(2)
+            assert vw_text(desk).starts_with("FUNCTION ER unavailable: cannot reserve") && OwGear.count() == (1u64, 0u64, 0u64)
+            // So the next stop still has something to save. This time the desk took the clip and could not write that down.
+            OwGear.mode(.Loses)
+            VwWire.say(desk, stop)
+            let _ = SessionIo.poll_once(3)
+            assert vw_text(desk).starts_with("FUNCTION ER outcome unknown: ") && OwGear.count() == (2u64, 0u64, 0u64)
+            // Another stop must not save the same pictures again.
+            VwWire.say(desk, stop)
+            let _ = SessionIo.poll_once(4)
+            assert vw_text(desk) == PT_OK && OwGear.count() == (2u64, 0u64, 0u64)
+            SessionIo.close()
+        }
+    } }
+}

@@ -13,7 +13,7 @@ namespace freemix.capture_node
 // a stream the studio opened, and only at a length its format can have, so
 // every length is checked before memory is reserved for it.
 
-pub const RELAY_PROTOCOL: u32 = 3
+pub const RELAY_PROTOCOL: u32 = 4
 pub const RELAY_HEADER_BYTES: u64 = 40
 pub const RELAY_CONTROL_BYTES: u64 = 65_536
 /// One 3840x2160 BGRA picture.
@@ -60,6 +60,8 @@ pub enum RelayFault {
     Waiting
     /// The operator ended the pairing.
     Revoked
+    /// The node holds a grant but speaks another version of this protocol.
+    Version
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -143,8 +145,13 @@ priv enum RelayToStudio {
     }
     Offers { offers: Vec<RelayOffer> }
     Opened { stream: u64, sound: bool, coding: RelayCoding }
+    /// The sound of an open camera from now on. The answer to `Listen`, and
+    /// said unasked when its microphone goes.
+    Sounds { stream: u64, sound: Option<RelaySound> }
     Closed { stream: u64, reason: RelayStop }
-    Pong { id: u64, node_ns: u64 }
+    /// `speaker_short` is how often the node's speaker found too little sound
+    /// since the node began. A node without a speaker leaves it out.
+    Pong { id: u64, node_ns: u64, speaker_short: Option<u64> = .None }
     /// Only from a node that was started with a speaker, after the welcome.
     Speaker { on: bool }
 }
@@ -155,6 +162,8 @@ priv enum RelayToNode {
     Refused { reason: RelayRefusal }
     Open { stream: u64, source: u64, format: Option<freemix.io.CaptureFormat>, sound: bool }
     Close { stream: u64 }
+    /// The studio wants the sound of a camera that it opened without one.
+    Listen { stream: u64 }
     /// The studio holds every picture up to this one.
     Seen { stream: u64, sequence: u64 }
     Tally { stream: u64, preview: bool, program: bool }
@@ -283,11 +292,16 @@ priv struct RelayLane {
 
 priv fn relay_lane(conn: u64, now_ns: u64) -> RelayLane { RelayLane { conn, wrote_ns: now_ns, heard_ns: now_ns } }
 
-priv fn relay_put_control(mut lane: RelayLane, json: str) fails { RelayFault } {
+/// Whether another control message may wait.
+priv fn relay_control_room(lane: RelayLane) -> bool {
     let count: u64 = 0
     for r in lane.waiting { if r.header.kind == .Control { count += 1 } }
+    count < RELAY_CONTROLS
+}
+
+priv fn relay_put_control(mut lane: RelayLane, json: str) fails { RelayFault } {
     if json.len() > RELAY_CONTROL_BYTES { fail RelayFault.Config }
-    if count >= RELAY_CONTROLS { fail RelayFault.Stalled }
+    if !relay_control_room(lane) { fail RelayFault.Stalled }
     let body: Vec<u8> = Vec.with_capacity(json.len())
     body.push_str(json)
     lane.waiting.push(RelayRecord { header: RelayHeader { kind: .Control, length: body.len() }, body: move body })
@@ -316,6 +330,11 @@ priv fn relay_forget(mut lane: RelayLane, stream: u64) {
     lane.waiting.retain { r => r.header.kind == .Control || r.header.stream != stream }
     lane.flights.retain { f => f.stream != stream }
     lane.inbox.limits.retain { l => l.stream != stream }
+}
+
+/// What waits of a stream's sound. Its pictures stay.
+priv fn relay_forget_sound(mut lane: RelayLane, stream: u64) {
+    lane.waiting.retain { r => r.header.kind != .Sound || r.header.stream != stream }
 }
 
 priv fn relay_flying(lane: RelayLane, stream: u64) -> u64 {
@@ -434,29 +453,11 @@ priv fn relay_bgra(mut data: Vec<u8>) {
 /// The same for a host whose pictures are RGBA: the exchange is its own inverse.
 pub fn relay_swap(mut data: Vec<u8>) { relay_bgra(mut data) }
 
-priv fn relay_level(v: i64) -> u8 {
-    if v <= 0 { 0u8 } else if v >= 65_280 { 255u8 } else { (v / 256).to_u8() }
-}
-
 /// Limited-range Rec.709 NV12 to opaque RGBA, which is what the compositor
-/// takes. Each pair of pixels shares its chroma.
+/// takes. `relay_picture_bytes` has judged the size, so the empty picture is never seen.
 priv fn relay_nv12(data: [u8], width: u64, height: u64) -> Vec<u8> {
-    let out: Vec<u8> = Vec.zeroed_u8(width * height * 4)
-    for y in 0..height {
-        let chroma = width * height + y / 2 * width
-        for x in 0..width {
-            let c = chroma + x / 2 * 2
-            let luma = (data[y * width + x].to_i64() - 16) * 298 + 128
-            let u = data[c].to_i64() - 128
-            let v = data[c + 1].to_i64() - 128
-            let at = (y * width + x) * 4
-            out[at] = relay_level(luma + 459 * v)
-            out[at + 1] = relay_level(luma - 55 * u - 136 * v)
-            out[at + 2] = relay_level(luma + 541 * u)
-            out[at + 3] = 255u8
-        }
-    }
-    out
+    // lint-ignore silent_catch -- the only failure is a wrong size
+    freemix.video.nv12_to_rgba8(data, width.to_u32(), height.to_u32(), freemix.types.BT709_LIMITED) catch { _ => Vec.zeroed_u8(width * height * 4) }
 }
 
 /// Opaque full-range RGBA, ready for the compositor.

@@ -16,6 +16,8 @@ pub struct CueGoStep {
     pub step: u32
     pub does: ShortcutStep
     pub input: Option<WireInputId>
+    /// The overlay channel it changes.
+    @std.Json(omit_empty: true) pub channel: Option<u8> = .None
 }
 
 @derive(Copy, Eq, Show, std.Json)
@@ -26,6 +28,8 @@ pub struct CueGoPicture {
     pub preview: Option<WireInputId>
     pub program: Option<WireInputId>
     pub overlays: Vec<CueGoOverlay>
+    /// Program is black, or on its way there.
+    pub black: bool = false
 }
 
 @derive(Eq, Show, std.Json)
@@ -70,7 +74,8 @@ pub fn CueGoPreview.validate(p: CueGoPreview) fails { WireError } {
     if p.refused.is_some() && (!p.steps.is_empty() || p.more || p.fault.is_some()) { fail bad_go_preview() }
     let last = 0u64
     for s in p.steps {
-        if s.list == 0 || s.cue == 0 || s.step.to_u64() >= MAX_CUE_ACTIONS || s.in_frames < last || s.input == .Some(WireInputId { value: 0 }) { fail bad_go_preview() }
+        if s.list == 0 || s.cue == 0 || s.step.to_u64() >= MAX_CUE_ACTIONS || s.in_frames < last || s.input == .Some(WireInputId { value: 0 }) ||
+            (s.channel is .Some(channel) && (channel == 0 || channel > 8)) { fail bad_go_preview() }
         last = s.in_frames
     }
     if p.fault is .Some(f) {

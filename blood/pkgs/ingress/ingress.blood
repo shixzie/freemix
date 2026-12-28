@@ -30,6 +30,10 @@ pub struct CallerContext {
     /// The server's number of the request that is being carried out. 0 if it did not come through a session.
     pub request: u64 = 0,
     pub repeats: Repeats = .No,
+    /// Only with a take that had to wait: the Previews it was pressed for, from `PreviewBook.aim`. The show refuses it on others.
+    @std.Json(omit_empty: true) pub aimed: Option<u64> = .None,
+    /// Only with an order to a held T-bar: the one that it was given for. The show refuses it on another one.
+    @std.Json(omit_empty: true) pub bar: Option<BarAim> = .None,
 }
 
 /// Whether a session sends changes again that it, or one before it, has sent already.
@@ -44,7 +48,7 @@ pub enum Repeats {
 
 /// The same session with the same rights, whatever it asks.
 pub fn CallerContext.same(a: CallerContext, b: CallerContext) -> bool {
-    CallerContext { request: 0, ..a } == CallerContext { request: 0, ..b }
+    CallerContext { request: 0, aimed: .None, bar: .None, ..a } == CallerContext { request: 0, aimed: .None, bar: .None, ..b }
 }
 
 /// From the entry point, or else the principal that the session signed in as.
@@ -89,11 +93,35 @@ pub service Authority default Authority.Unavailable {
     fn linger(_caller: CallerContext, _cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult fails { AuthorityError } {
         fail AuthorityError.Pending
     }
+    /// The answer to a command that was `.Pending`, for a caller who comes back for it. It never holds the show and never
+    /// carries the command out again: `.Pending` means ask later. With `last` the caller will not, and is told that the
+    /// outcome is unknown.
+    fn outcome(_caller: CallerContext, _cmd: freemix.protocol.CommandMessage, _last: bool) -> freemix.protocol.CommandResult fails { AuthorityError } {
+        fail AuthorityError.Pending
+    }
+    /// Whether so many commands in a row would all be taken now.
+    fn takes(_count: u64) -> bool { true }
+    /// Puts a command right behind the caller's own one with the key `after`, which was `.Pending` a moment ago. It is
+    /// carried out only when that one is accepted, and else dropped without an answer. An expected revision becomes the
+    /// one that the other leaves. None: taken, `outcome` will have the answer.
+    fn follow(_caller: CallerContext, _cmd: freemix.protocol.CommandMessage, _after: str) -> Option<freemix.protocol.CommandResult> fails { AuthorityError } {
+        fail AuthorityError.Unavailable { detail: "this authority takes one command at a time" }
+    }
     /// What was taken before now and is not in the show yet. None: the show is as it was last ordered.
     fn waiting() -> Option<ShowMark> { .None }
     /// Whether all that is in `mark` has ended. With `hold` it may wait a short while for that.
     /// Whoever works a new value out of the show, as a toggle does, must have this first.
     fn settled(_mark: ShowMark, _hold: bool) -> bool { true }
+    /// For a listener that keeps a call back until it can look at the show: the place that the call has now among all
+    /// that reaches the daemon. 0 if nobody counts.
+    fn arrive() -> u64 { 0 }
+    /// The command that is sent next belongs to a call that came at `place`, which is not 0, and counts from there.
+    fn arrived_at(_caller: CallerContext, _cmd: freemix.protocol.CommandMessage, _place: u64) {}
+    /// Whether somebody has moved the control that this command sets since `place`, and still waits for that. A fade then ends.
+    fn overtaken(_cmd: freemix.protocol.CommandMessage, _place: u64) -> bool { false }
+    /// The first place of a call that is still kept back and may set a fader, or 0. Only the listener of the sessions
+    /// says so, on each of its turns, so that a call that is gone holds nobody up.
+    fn kept_back(_oldest: u64) {}
     fn snapshot() -> freemix.protocol.SnapshotMessage fails { AuthorityError }
     fn events_page(after_revision: u64, max_batches: u64) -> EventPage fails { AuthorityError }
 }

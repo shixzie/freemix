@@ -441,7 +441,7 @@ pub struct AnimationKeyframe {
     pub value: i32 = 0
     /// On color tracks only, where `value` is zero.
     @std.Json(omit_empty: true) pub color: Option<AnimationColor> = Option.None
-    /// The way to the next key of a color track. None is linear.
+    /// The way to the next key. None is linear.
     @std.Json(omit_empty: true) pub easing: Option<SavedTitleEasing> = Option.None
 }
 

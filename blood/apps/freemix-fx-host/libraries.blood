@@ -1,0 +1,13 @@
+namespace freemix_fx_host
+
+/// Opens one of the system's own libraries. Its fault names it.
+priv fn system_library(name: str) -> freemix.dynlib.Library needs { freemix.dynlib.Loader } fails { Stuck } {
+    load(name) catch { Stuck { what, .. } => fail Stuck { what: freemix.effects.library_fault(name, what), code: freemix.effects.EXIT_GRAPHICS } }
+}
+
+/// A line for each: `NAME ok`, or `NAME missing` when it does not open, for whatever reason.
+priv fn library_lines(names: Vec<str>) -> str needs { freemix.dynlib.Loader } {
+    let out = ""
+    for name in names { out.push(if (try system_library(name)).is_ok() { "${name} ok\n" } else { "${name} missing\n" }) }
+    out
+}

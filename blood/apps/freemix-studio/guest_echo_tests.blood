@@ -17,7 +17,8 @@ test "guest studio: a strong echo is told in capitals and leaves Admit on" {
     let s = gdt_open(data)
     let status = gdt_status(9)
     status.people[1].report = p.report
-    gdt_read(mut s, data, 10_100, status)
+    // `gdt_open` read at 10,000, and the desk asks once a second.
+    gdt_read(mut s, data, 11_000, status)
     guest_desk_choose(mut s, 3)
     assert gdt_why(s, data, GD_ADMIT).is_empty()
 }

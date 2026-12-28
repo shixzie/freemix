@@ -1,0 +1,33 @@
+namespace freemix.protocol
+
+test "input availability: a live input without its sound is named once, never beside a fault, and is told off again" {
+    let sample = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 100, issues: [] }
+    let old = encode_server_line(.InputAvailability(sample.clone()))?
+    assert !old.contains("without_sound")
+    sample.without_sound = [id1(), id2()]
+    let line = encode_server_line(.InputAvailability(sample.clone()))?
+    assert decode_server_line(line)? == .InputAvailability(sample.clone())
+    assert sample.matches(9, 99, [id1(), id2()]) && !sample.matches(9, 99, [id1()])
+
+    let state = InputLifecycleStatus { category: "", color_label: "none", paused: false, closed: false, offline: .None }
+    sample.apply_row(id1(), mut state)
+    assert state.without_sound == .Some(true) && state.offline.is_none()
+    InputAvailabilityMessage { without_sound: [], ..sample.clone() }.apply_row(id1(), mut state)
+    assert state.without_sound.is_none()
+    state.closed = true
+    sample.apply_row(id1(), mut state)
+    assert state.without_sound.is_none()
+
+    for bad in [[id1(), id1()].to_vec(), [WireInputId { value: 0 }].to_vec()] {
+        assert (try InputAvailabilityMessage { without_sound: bad.clone(), ..sample.clone() }.validate()).is_err()
+    }
+    sample.issues = [InputIssue { input: id2(), reason: .None }]
+    assert (try sample.validate()).is_err()
+    let row = catalogue_row(3)
+    row.row.lifecycle.without_sound = .Some(true)
+    validate_catalogue([row.row.clone()], [])?
+    // Only the media side says so, never an edit.
+    assert (try InputChange.Added { rows: [row.clone()], refused: [] }.validate()).is_err()
+    row.row.lifecycle.offline = .Some("device_unavailable")
+    assert (try validate_catalogue([row.row], [])).is_err()
+}
