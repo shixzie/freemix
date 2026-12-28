@@ -522,6 +522,15 @@ priv fn relay_confirm(mut pace: Option<RelayPace>, sequence: u64) {
     }
 }
 
+/// The studio has a picture.
+priv fn relay_node_seen(mut n: RelayNode, stream: u64, sequence: u64) {
+    if n.lane.take() is .Some(lane) {
+        relay_landed(mut lane, stream, sequence)
+        n.lane = .Some(move lane)
+    }
+    for s in mut n.streams { if s.stream == stream { relay_confirm(mut s.pace, sequence) } }
+}
+
 priv fn relay_node_control(mut n: RelayNode, body: [u8], now_ns: u64) fails { RelayFault } {
     let text = std.text.from_utf8_slice(body) catch { _ => fail RelayFault.Protocol }
     let message = std.json.decode<RelayToNode>(text) catch { _ => fail RelayFault.Protocol }
@@ -570,13 +579,7 @@ priv fn relay_node_control(mut n: RelayNode, body: [u8], now_ns: u64) fails { Re
             // An unknown one has just ended, which was reported.
             relay_node_listen(mut n, stream)?
         }
-        .Seen { stream, sequence } => {
-            if n.lane.take() is .Some(lane) {
-                relay_landed(mut lane, stream, sequence)
-                n.lane = .Some(move lane)
-            }
-            for s in mut n.streams { if s.stream == stream { relay_confirm(mut s.pace, sequence) } }
-        }
+        .Seen { stream, sequence } => relay_node_seen(mut n, stream, sequence),
         .Tally { stream, preview, program } => {
             for i in 0..n.streams.len() {
                 if n.streams[i].stream != stream { continue }
