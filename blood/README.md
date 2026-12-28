@@ -391,6 +391,24 @@ report lock. For `:ref=external`, a missing or expired reading yields
 `reference_unknown` after three seconds even when pictures continue.
 See the [hardware checks](CERTIFICATION.md) for the physical tests.
 
+## Display outputs
+
+A daemon with `--native-media` fills up to two displays, each with a source of
+its own:
+
+    dist/freemixd serve show.freemix --native-media \
+        --display-output display=index:0,source=program \
+        --display-output display=index:1,source=preview,scaling=fit
+
+`--display-presenter` opens the outputs that the project has saved instead.
+On Linux this needs an X11 server: the daemon takes `DISPLAY` and `XAUTHORITY`
+from its environment, and says at the start which of them is missing or wrong.
+A display keeps its ID (`edid:...`, or `x11:` and the name of its socket) over
+a restart. The mode is the one that the desktop has set; another `mode=` is
+reported as `mode_fallback`. The windows take no key and no click. There is no
+output on Wayland alone; under Xwayland the compositor decides what is seen.
+`tools/e2e/x11_output.sh` shows all of this on Xvfb.
+
 ## Live visuals
 
 The [live visuals guide](LIVE-VISUALS.md) covers beat launches, the

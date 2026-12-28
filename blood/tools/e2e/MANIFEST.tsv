@@ -89,6 +89,7 @@ relay_seal.sh	freemix-capture-node,freemix-relay-probe	openssl	30	IN-012	capture
 relay_pictures.sh	-	-	90	IN-012	capture-node	check	-
 relay_x11.sh	-	xvfb,x11-utils,x11-xserver-utils,openbox,python3-xlib	40	IN-012	capture-node	check	desktop
 x11_capture.sh	freemix-desktop,freemix-screen-probe	xvfb,xterm,x11-utils,x11-xserver-utils,openbox,python3-xlib	60	IN-011	desktop	check	desktop
+x11_output.sh	freemixd,freemix-cli	xvfb,x11-xserver-utils,python3-xlib	900	OR-011	desktop	check	desktop
 screen_replace.sh	freemixd,freemix-cli,freemix-desktop	xvfb,xterm,x11-utils,openbox,python3-xlib	30	IN-011,IN-026	desktop	check	-
 pipewire_picture.sh	freemix-desktop	dbus,pipewire,pipewire-pulse,wireplumber,pulseaudio-utils,gstreamer1.0	30	IN-011	desktop	check	-
 pipewire_sound.sh	freemix-desktop	dbus,pipewire,pipewire-pulse,wireplumber,pulseaudio-utils	30	AU-011	desktop	check	-
