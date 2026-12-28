@@ -208,19 +208,11 @@ priv fn overlay_desk_outro(show: ShowState, channel: u8) -> u32 {
     if show.titles[i].on_air_channel != .Some(channel) || !show.provider_running(input) { return 0 }
     let playback = show.titles[i].runtime.playback
     if playback.out_duration_ms == 0 { return 0 }
-    let whole = show.titles[i].runtime.way_out_ms()
-    let left = match playback.state {
-        .OnAir => whole,
-        // Still coming in: it goes back as far as it has come.
-        .In => if playback.turned { whole.saturating_sub(playback.phase_elapsed_ms) } else { playback.phase_elapsed_ms },
-        // Already on its way out. A paused one would never get there.
-        .Out => if !playback.playing { 0 } else if playback.turned { playback.phase_elapsed_ms } else { whole.saturating_sub(playback.phase_elapsed_ms) },
-        _ => 0,
-    }
-    // What one tick of `tick_show` plays, which is whole milliseconds.
-    let step = show.frame_ms().saturating_mul(playback.speed_permille) / 1000
-    if left == 0 || step == 0 { return 0 }
-    let frames = left / step + (if left % step == 0 { 0u64 } else { 1u64 })
+    // One already on its way out stays there. Paused, it would never get there. One still coming in goes back as far as it has come.
+    let leaving = playback
+    leaving.off_air()
+    if leaving.state != .Out || !leaving.playing { return 0 }
+    let frames = leaving.frames_until(show.titles[i].runtime.way_out_ms(), show.frame_rate)
     std.num.min(frames, freemix.switcher.MAX_OVERLAY_TRANSITION_DURATION_FRAMES.to_u64()).to_u32()
 }
 

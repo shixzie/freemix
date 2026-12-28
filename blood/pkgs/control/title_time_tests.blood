@@ -1,0 +1,66 @@
+namespace freemix.control
+
+// How far a title has played is live state. It goes through a journaled edit
+// unchanged, and is in neither the project nor the journal.
+
+priv const TTC_ROOT: str = "title-time.freemix"
+
+priv fn ttc_run(mut core: ControlCore, frames: u64) {
+    for _ in 0..frames {
+        let frame = core.show().current_frame + 1
+        let _ = core.tick_in_place(frame, frame * 17)
+    }
+}
+
+test "title time: journaled edits keep it to the frame, and a recovered show has no title that plays" {
+    provide { AatHost } {
+        let project = aat_project()?
+        project.settings.frame_rate = freemix.types.FPS_60
+        project.settings.video.rate = freemix.types.FPS_60
+        let core = ControlCore.from_project(pc_config(TTC_ROOT).with_checkpoint_cadence(0, 0), project)?
+        let _ = save_control_project(mut core)?
+        let admin = pc_caller(.Admin)
+        let id = freemix.types.InputId { value: 77 }
+        let _ = aat_commit(mut core, admin, "title", aat_edit(.Title, core.show()))?
+        let .Some(row) = core.show().input_by_id(id) else { assert false; return }
+        let source = freemix.protocol.OverlayDeskSource { input: tdc_wire(), generation: row.generation }
+        let _ = aat_commit(mut core, admin, "take", .OverlayDesk { operation: odc_command(.Take { source, cut: true }) })?
+        // 1,666.67 ms, an edit, its undo and its redo, and 20 frames more.
+        ttc_run(mut core, 100)
+        let _ = aat_commit(mut core, admin, "edit", aat_edit(.Scene, core.show()))?
+        let edit = core.snapshot().edit_history.next_undo ?? 0
+        let _ = aat_commit(mut core, admin, "undo", .Undo { expected_edit: edit })?
+        let _ = aat_commit(mut core, admin, "redo", .Redo { expected_edit: edit })?
+        ttc_run(mut core, 20)
+        assert core.show().titles[0].runtime.playback.scene_time_ms == 2_000
+        // Playing on changes nothing that is saved but the playlist's frame.
+        let saved = project_from_show(core.project_template, core.show())
+        ttc_run(mut core, 60)
+        let later = project_from_show(core.project_template, core.show())
+        later.playlist.observed_frame = saved.playlist.observed_frame
+        assert later == saved
+        let back = recover_control_core(pc_config(TTC_ROOT).with_checkpoint_cadence(0, 0), TTC_ROOT)?
+        assert freemix.engine.saved_title_design(back.show(), id) == freemix.engine.saved_title_design(core.show(), id)
+        assert !(back.show().titles.any { t => t.runtime.playback.is_playing() })
+    }
+}
+
+test "replay step: ten steps of one frame go as far as one of ten, and back again" {
+    for (rate, end) in [(freemix.types.FPS_60, 166u64), (freemix.types.FPS_30, 333), (freemix.types.FPS_2997, 333), (freemix.types.FPS_25, 400)] {
+        let show = freemix.engine.ShowState.demo()
+        show.frame_rate = rate
+        show.replay.duration_ms = 1_000
+        assert ttc_step(show, 10) == end
+        for _ in 0..10 { show.replay.position_ms = ttc_step(show, 1) }
+        assert show.replay.position_ms == end
+        for _ in 0..10 { show.replay.position_ms = ttc_step(show, -1) }
+        assert show.replay.position_ms == 0 && ttc_step(show, -1) == 0 && ttc_step(show, 1_000) == 1_000
+    }
+}
+
+priv fn ttc_step(show: freemix.engine.ShowState, frames: i32) -> u64 {
+    let step = freemix.protocol.CommandPayload.Replay { operation: .Step { input: mt_id(1), frames } }
+    let .Ok(plan) = command_payload_to_engine_plan(step, show, 0) else { assert false; return 0 }
+    let .ReplayControl { operation: .Seek { position_ms } } = plan.commands[0] else { assert false; return 0 }
+    position_ms
+}

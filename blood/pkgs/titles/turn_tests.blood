@@ -24,17 +24,17 @@ priv fn ttt_poses(r: TitleRuntime) -> str {
 test "title turn: called back, it goes back over the poses of its way out and is on air whole" {
     let r = ttt_title()?
     r.take_air()
-    let _ = r.advance(600)
+    let _ = r.advance_frames(15, freemix.types.FPS_25)
     assert r.state() == .OnAir && r.way_out_ms() == 500
     r.off_air()
     let seen: Vec<str> = [ttt_poses(r)]
-    for _ in 0..5 { let _ = r.advance(40); seen.push(ttt_poses(r)) }
+    for _ in 0..5 { let _ = r.advance_frames(1, freemix.types.FPS_25); seen.push(ttt_poses(r)) }
     assert seen[5] != seen[0]
     r.take_back()
     assert r.state() == .In && ttt_poses(r) == seen[5]
     for back in 1..=5u64 {
         assert r.state() == .In && r.playback.is_playing()
-        let _ = r.advance(40)
+        let _ = r.advance_frames(1, freemix.types.FPS_25)
         assert ttt_poses(r) == seen[5 - back]
     }
     assert r.state() == .OnAir && !r.playback.turned
@@ -47,23 +47,23 @@ test "title turn: put off on its way in, it goes back over the poses of that, an
     let r = ttt_title()?
     r.take_air()
     let seen: Vec<str> = [ttt_poses(r)]
-    for _ in 0..5 { let _ = r.advance(40); seen.push(ttt_poses(r)) }
+    for _ in 0..5 { let _ = r.advance_frames(1, freemix.types.FPS_25); seen.push(ttt_poses(r)) }
     r.off_air()
     assert r.state() == .Out && ttt_poses(r) == seen[5]
-    for back in 1..=3u64 { let _ = r.advance(40); assert ttt_poses(r) == seen[5 - back] }
+    for back in 1..=3u64 { let _ = r.advance_frames(1, freemix.types.FPS_25); assert ttt_poses(r) == seen[5 - back] }
     r.take_back()
     assert r.state() == .In && !r.playback.turned && ttt_poses(r) == seen[2]
-    let _ = r.advance(40)
+    let _ = r.advance_frames(1, freemix.types.FPS_25)
     assert ttt_poses(r) == seen[3]
     r.off_air()
-    for _ in 0..3 { let _ = r.advance(40) }
+    for _ in 0..3 { let _ = r.advance_frames(1, freemix.types.FPS_25) }
     assert r.state() == .OffAir && !r.playback.turned
 }
 
 test "title turn: time that passed after the last element had gone is not played back, and a new take starts at the beginning" {
     let r = ttt_title()?
     r.take_air()
-    let _ = r.advance(600)
+    let _ = r.advance_frames(15, freemix.types.FPS_25)
     r.off_air()
     r.playback.phase_elapsed_ms = 5000
     let late = r.clone()
@@ -71,4 +71,22 @@ test "title turn: time that passed after the last element had gone is not played
     assert late.playback.phase_elapsed_ms == 500
     r.take_air()
     assert r.phase() == .In && r.playback.phase_elapsed_ms == 0 && !r.playback.turned
+}
+
+test "title turn: it goes back in as many frames as it came, to the part of a millisecond, at every rate" {
+    for rate in [freemix.types.FPS_25, freemix.types.FPS_60, freemix.types.FrameRate { num: 30_000, den: 1_001 }] {
+        for came in 1..=7u64 {
+            let p = TitlePlayback.new(400, 300)
+            p.take_air()
+            for _ in 0..came { p.advance_frames(1, rate) }
+            let (time, part) = (p.phase_elapsed_ms, p.parts.phase)
+            p.off_air()
+            assert p.state == .Out && p.turned && p.phase_elapsed_ms == time && p.parts.phase == part
+            for back in 0..came {
+                assert p.state == .Out && p.frames_until(300, rate) == came - back
+                p.advance_frames(1, rate)
+            }
+            assert p.state == .OffAir && !p.turned
+        }
+    }
 }

@@ -140,7 +140,7 @@ fn scene_needs(scene: TitleScene, options: RenderOptions, max_text: u64) -> Scen
     for i in drawn_elements(scene) {
         let element = scene.elements[i]
         if element.opacity == 0 { continue }
-        let pose = sample_pose(scene.animation, element.id, i, options.phase_elapsed_ms ?? options.time_ms, options.phase)
+        let pose = options.pose(scene, i)
         if pose.opacity <= 0.0 || pose.scale <= 0.0 { continue }
         let text = ""
         match element.kind {
