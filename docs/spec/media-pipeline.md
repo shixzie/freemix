@@ -233,6 +233,14 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
 | Windows capture | Missing | |
 | Hardware codecs and zero-copy paths | No evidence | Pictures go through main memory |
 
+- **SRT and RTMP inputs whose sound comes before its pictures.** The sound waits for its
+  own picture, up to about five seconds. Meanwhile the input is silent and keeps its last
+  picture, or shows nothing if it has had none, and its status is `buffering`. After that
+  the sound plays alone: the input is `playing` with the fault `no_pictures`. Pictures that
+  come later are shown in step, after a gap in the sound of less than a second; those that
+  stay more than five seconds late are not shown. An RTMP publisher that announces no
+  pictures is heard after two seconds, without a fault. A publisher that sends a picture
+  less often than every five seconds loses sound each time.
 - **Pictures** are 8-bit RGBA by default. `--linear-video` asks for the linear float
   path. Both run on the CPU ([gpu-and-rendering.md](gpu-and-rendering.md) section 5).
 - **Replay** stores uncompressed RGBA8 and stereo sound, in one folder for all

@@ -25,7 +25,7 @@ def check(what, good, more=""):
 
 
 p = types.SimpleNamespace(RUN=WORK, fail=fail, passed=passed, daemons=[], said=[], SECRETS={}, keys={r: secrets.token_hex(32) for r in ("operator", "viewer", "admin")})
-publishers = []
+publishers, radios = [], []
 
 
 class Publisher(threading.Thread):
@@ -174,9 +174,21 @@ def story(show):
     wide.kill(); show.until("lost", lambda s: s["state"] == "recovering", 10); show.hold(1)
     s = show.until("the last copy to end", lambda s: s["recording"]["state"] == "waiting" and s["recording"]["files"] >= len(show.shown), 20)
     check("the daemon counts one copy for each connection, all complete", s["recording"]["files"] == len(show.shown) == s["generation"] and s["recording"]["complete"] and not s["recording"]["lost"], s["recording"])
+    radio(show); s = show.look()
     r = s["recorder"]; print("info the recorder took %d pictures, dropped %s, repeated %s; %d underruns" % (r["accepted"], r.get("dropped"), r.get("repeated"), s["underruns"]), flush=True)
     log = open(show.d.log).read()
     check("no key is in the daemon's log or status", all(k not in log + show.said for k in (KEY, WRONG)))
+
+
+def radio(show):
+    """A publisher with sound and no pictures at all."""
+    generation = show.look()["generation"]; began = time.time()
+    one = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i", "aevalsrc='0.2*sin(2*PI*600*t)|0.2*sin(2*PI*600*t)':s=48000", "-c:a", "aac", "-f", "flv", show.url(KEY)],
+                           stderr=open(WORK + "/radio.log", "w"))
+    radios.append(one); s = show.until("a publisher of sound alone plays", lambda s: s["generation"] == generation + 1 and s["state"] == "playing")
+    took = time.time() - began; show.hold(1); show.alone = [show.clock[-1][0]]; show.hold(6); show.alone.append(show.clock[-1][0]); s = show.look()
+    check("a publisher that sends only sound is `playing` without a fault", s["state"] == "playing" and not s["fault"] and not s["offline"], "after %.2f s" % took)
+    one.kill(); one.wait(); show.until("the last copy to end", lambda s: s["recording"]["state"] == "waiting", 20)
 
 
 def film(show):
@@ -200,6 +212,8 @@ def film(show):
           + "; ".join("%d: %.2f + %.2f + %.2f s (%d)" % (k + 1, *x) for k, x in enumerate(show.steps)), flush=True)
     late = [statistics.median(show.wall(i) - rx.START - seen[i][1] / rx.FPS for i in at[len(at) // 2:]) for at in places.values()]
     print("info a picture is on Program this long after it was made: %s s" % " ".join("%.2f" % x for x in late), flush=True)
+    a, b = show.alone; kinds = [pitch(sound[i:i + 480]) for i in range(a * 1600, min(b * 1600, len(sound)) - 480, 480)]
+    check("and is heard on Program without a hole", len(kinds) > 400 and set(kinds) == {600} and not any(seen[a:b]), "%d of %d times 10 ms" % (kinds.count(600), len(kinds)))
     rows = [measured(k + 1, sound, seen, at, show.shown[k].first) for k, at in places.items()]
     check("on Program the sound of every connection is within one picture of its pictures", in_step(rows), "ahead by " + told(rows))
     return seen, places
@@ -259,7 +273,7 @@ def copies(show, seen, places):
             fail("copy %d: ffprobe %r %s, %r, %d pictures of which %d read, first %r of %d, last %r, Program had %d, %.2f s of sound" % (k + 1, r.returncode, r.stderr[-200:], size, len(got), len(numbers), numbers[:1], x.first, numbers[-1:], most, tone))
         rows.append("%dx%d %d" % (*size, len(got))); steps.append(measured(k + 1, sound, got, list(range(len(got))), x.first))
     extra = [f for f in os.listdir(WORK + "/rec") if f.endswith(".mp4")]
-    check("--rtmp-record keeps one playable file for each connection, with every picture from its first to the last that Program had, and its sound", len(rows) == len(show.shown) == len(extra), "; ".join(rows))
+    check("--rtmp-record keeps one playable file for each connection, with every picture from its first to the last that Program had, and its sound", len(rows) == len(show.shown) == len(extra) - 1, "; ".join(rows))
     check("in those files sound and pictures are within one picture", len(steps) == len(show.shown) and in_step(steps), "ahead by " + told(steps))
 
 
@@ -273,6 +287,7 @@ def main():
         print("FAIL %s" % why, flush=True); sys.exit(1)
     finally:
         for x in publishers: x.kill()
+        for x in radios: x.kill(); x.wait()
         for d in p.daemons:
             if d.child.poll() is None: d.child.kill(); d.child.wait()
 

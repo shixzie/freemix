@@ -7,8 +7,12 @@ namespace freemixd_main
 /// The queue is judged after this many seconds.
 priv const PACE_WINDOW_S: u64 = 5
 /// Seconds of sound that wait for their pictures. A decoder hands over sound long before the first picture: it looks at the
-/// stream first, and then waits for a key frame. What is dropped beyond this takes its pictures with it once they come.
+/// stream first, and then waits for a key frame. After that the sound goes on alone (`blind`), and what was played or dropped
+/// takes its pictures with it when they come.
 priv const LISTENER_SOUND_S: u64 = 5
+
+/// The fault of an input that plays its sound although the pictures it was promised do not come.
+priv const NO_PICTURES: str = "no_pictures"
 
 /// What `stats` says of a listener's queue.
 @derive(Copy, Eq, Show)
