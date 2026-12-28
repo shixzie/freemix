@@ -5579,14 +5579,24 @@ implementation). Each part adds its sentence here when it lands.
   optional `tempo` reports the beat, bar, phrase, phases and position
   on its frame, along with MIDI lock and loss. Positions and phases use
   millionths. The server dates taps from the authenticated sender.
+  `Tap`, `Resync`, `Start`, `Continue` and `Position` put the beat where the
+  music was when the command arrived, up to 2 s before the picture on which
+  the journal has it.
   `Beat.Arm` requires the current revision and the direct target's
   permissions. A cut or fade takes the current preview. A clip restarts
   an open media input. A cue GO can contain immediate switcher and media
   steps, without timers, follow or nested steps. The daemon records the
   arm before it can fire. Its receipt gives the initial estimate. The
   optional `launches` reading gives the current frame estimate and the last
-  outcome. Firing is a live frame update. The next normal save or commit
-  captures the resulting project state. No launch resumes on restart.
+  outcome. Firing is a live frame update, without the disk. On the next frame
+  that finds the journal free the daemon commits one revision of its own in
+  the name of whoever armed the launch. Its batch carries what the launch did,
+  as a take or a cue GO does (`desired_switcher`, `cue_changed`,
+  `media_changed`), with the Main buses as they are then, so connected clients
+  follow and a restart opens on the realized Program. An `Arm` that comes
+  first carries this in its own batch. The record is a live operation: it ends
+  no pending launch, is no undo step and keeps redo. A launch that only
+  presses a grid pad has no record. No launch resumes on restart.
   `Beat.Cancel` withdraws the pending launch. A changed binding, loss of
   sync or permission, a competing commit or a skipped frame can also
   disarm it. A missed launch cannot run late.

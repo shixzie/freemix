@@ -286,6 +286,7 @@ pub fn tick_control_in_place(
     commit_script_clock(mut core, mut tick)
     check_trigger_grants(mut core)
     commit_input_triggers(mut core, mut tick)
+    if core.fired_beat.is_some() { record_beat(mut core, mut tick) }
     step_script_trials(mut core)
     move tick
 }
@@ -594,6 +595,7 @@ priv enum Origin {
     ScriptClock(str)
     DataFeed { input: u64, batch: u64 }
     MicLaunch
+    BeatLaunch(freemix.types.BeatNotice)
 }
 
 /// The key of what the station does by itself, which names what did it. No
@@ -778,12 +780,13 @@ priv fn draft_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommandP
                     let new_revision = acceptance.revision.value
                     let catalogue = prepared.events().any { e => e.payload is .InputAdded { .. } | .InputRemoved { .. } |
                         .InputRenamed { .. } | .InputsReordered | .InputLifecycleChanged { .. } | .InputFrozenChanged { .. } | .InputVideoDelayChanged { .. } | .CatalogueChanged { .. } }
+                    let told = with_fired_beat(prepared.events(), plan)
                     let draft_project = authority_project(core, draft_show)
                     // The journal and the event stream must be able to carry
                     // the same complete revision before either is published.
                     let staging = if catalogue {
-                        catalogue_admission(core.project_template, draft_project, draft_show, core.server, new_revision, prepared.events(), cmd.actor)
-                    } else { plain_batch(core, draft_show, prepared.events(), new_revision, cmd.actor) }
+                        catalogue_admission(core.project_template, draft_project, draft_show, core.server, new_revision, told, cmd.actor)
+                    } else { plain_batch(core, draft_show, told, new_revision, cmd.actor) }
                     let staged = match staging {
                         .Ok(batch) => move batch,
                         .Err(refusal) => return .Err(refused_result(cmd.id, refusal, core.revision())),
@@ -851,6 +854,7 @@ priv fn plan_audit(origin: Origin, draft_show: freemix.engine.ShowState, target_
         .ScriptClock(summary) => summary.clone(),
         .DataFeed { input, batch } => "{\"data_feed\":${input},\"batch\":${batch}}",
         .MicLaunch => "{\"operation\":\"mic_automix_launch\"}",
+        .BeatLaunch(done) => "{\"beat_launch\":${std.json.encode(done.target)},\"frame\":${done.frame}}",
     }
 }
 
@@ -879,6 +883,7 @@ priv fn publish_plan(mut core: ControlCore, cmd: Submission, plan: ControlComman
         }
     }
     if core.armed_beat.is_some() || plan.launch.is_some() { publish_beat(mut core, plan) }
+    if plan.fired.is_some() { core.fired_beat = .None }
     observe_program(mut core)
     if !core.input_watch.is_off() {
         let payloads = committed.events.map { e => e.payload.clone() }

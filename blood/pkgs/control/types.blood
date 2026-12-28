@@ -60,6 +60,8 @@ pub fn ControlRefusal.unsupported(field: str, issue: str, message: str) -> Contr
 pub struct ControlCommandPlan {
     pub commands: Vec<freemix.engine.EngineCommand>
     priv launch: Option<BeatReservation> = .None
+    /// A launch that has fired and that this commit tells of.
+    priv fired: Option<FiredBeat> = .None
 }
 
 /// A plan for one ordinary command. Only the live authority can reserve a launch.
@@ -165,6 +167,8 @@ pub struct ControlCore {
     priv input_fault: Option<InputFault> = .None
     priv armed_beat: Option<BeatReservation> = .None
     priv last_beat: Option<freemix.types.BeatNotice> = .None
+    /// Fired on the show and not yet in the journal. See beat_record.blood.
+    priv fired_beat: Option<FiredBeat> = .None
     priv playlist_retry: Option<PlaylistRetry> = .None
     priv cue_retries: CueClockRetries = CueClockRetries {}
     /// Grants never survive a restart. Held runs require a fresh decision.

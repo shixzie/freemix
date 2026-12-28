@@ -173,7 +173,8 @@ priv fn beat_plan(core: ControlCore, caller: freemix.ingress.CallerContext, acti
     let movie = beat_movie_for(show, trial.show)?
     let notice = freemix.types.BeatNotice { quantum, target, scheduled_frame: window.due, frame: show.current_frame, state: .Armed }
     let launch = BeatReservation { movie, owner: caller, window, notice, program: show.current_program(), preview: show.current_preview() }
-    .Ok(ControlCommandPlan { commands: [.ControlBeat { action, principal, received_ms, scheduled_frame: .Some(window.due) }], launch: .Some(move launch) })
+    .Ok(ControlCommandPlan { commands: [.ControlBeat { action, principal, received_ms, scheduled_frame: .Some(window.due) }],
+        launch: .Some(move launch), fired: core.fired_beat.clone() })
 }
 
 priv fn finish_beat(mut core: ControlCore, reason: freemix.types.BeatResult) {
@@ -190,6 +191,8 @@ priv fn publish_beat(mut core: ControlCore, plan: ControlCommandPlan) {
         else if core.now_frame >= job.window.due { finish_beat(mut core, .Missed) }
         return
     }
+    // The record of an earlier launch changes nothing on the show.
+    if plan.fired.is_some() { return }
     if plan.commands.len() == 1 && plan.commands[0] is .ControlBeat { action, .. } {
         match action {
             .Cancel => finish_beat(mut core, .Cancelled),
@@ -268,6 +271,7 @@ priv fn realize_beat(mut core: ControlCore, mut tick: freemix.engine.FrameTick, 
         }
     }
     for event in events { tick.events.push(event.clone()) }
+    if result == .Fired { beat_fired(mut core, job, move events) }
     result
 }
 

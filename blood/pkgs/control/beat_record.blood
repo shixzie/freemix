@@ -1,0 +1,74 @@
+namespace freemix.control
+
+// A launch changes the show on the frame of its beat, without the disk. The
+// journal and every connected client learn of it afterwards: from the arm of
+// the next launch, or else from a commit of its own on the next frame that
+// finds the journal free. The commit sends the arm's own command again, whose
+// reducer only keeps a receipt, so it can neither take again nor be undone.
+// The buses it tells are those of the show when it is made, not of the beat.
+
+priv const BEAT_RECORD_QUICK_RETRIES: u64 = 4
+priv const BEAT_RECORD_SLOW_RETRY_FRAMES: u64 = 25
+
+@derive(Eq, Show)
+priv struct FiredBeat {
+    owner: freemix.ingress.CallerContext
+    notice: freemix.types.BeatNotice
+    /// What the launch did, for the clients. The input triggers and the tick have had it.
+    events: Vec<freemix.engine.EngineEvent>
+    attempts: u64 = 0
+    next_frame: u64
+}
+
+/// The voices of the clip grid are neither saved nor in a client's copy of the
+/// show, so a launch that only pressed a pad has nothing to record.
+priv fn beat_fired(mut core: ControlCore, job: BeatReservation, move events: Vec<freemix.engine.EngineEvent>) {
+    if (events.all { event => event is .ClockChanged { .. } }) { return }
+    // The disk is not asked on the beat itself.
+    core.fired_beat = .Some(FiredBeat {
+        owner: job.owner, events: move events, next_frame: core.now_frame.saturating_add(1),
+        notice: freemix.types.BeatNotice { state: .Fired, frame: core.now_frame, ..job.notice },
+    })
+}
+
+/// The events of a commit, with those of the launch that it tells of. The
+/// engine and the triggers do not see the launch's a second time.
+priv fn with_fired_beat(move events: Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>>, plan: ControlCommandPlan)
+    -> Vec<freemix.command.DurableEvent<freemix.engine.EngineEvent>> {
+    let out = move events
+    let .Some(fired) = plan.fired else { return out }
+    if out.is_empty() { return out }
+    let first = out[0].clone()
+    for payload in fired.events { out.push(freemix.command.DurableEvent { payload: payload.clone(), ..first.clone() }) }
+    move out
+}
+
+priv fn record_beat(mut core: ControlCore, mut tick: freemix.engine.FrameTick)
+    needs { freemix.persistence.ProjectPersistence } {
+    if core.journal_busy() { return }
+    let frame = core.now_frame
+    let .Some(kept) = core.fired_beat else { return }
+    if frame < kept.next_frame { return }
+    let fired = kept.clone()
+    let revision = core.revision()
+    let action = freemix.types.BeatAction.Arm { quantum: fired.notice.quantum, target: fired.notice.target }
+    let plan = ControlCommandPlan {
+        commands: [.ControlBeat { action, principal: fired.owner.principal_id, received_ms: core.now_ms, scheduled_frame: .Some(fired.notice.frame) }],
+        fired: .Some(fired.clone()),
+    }
+    // In the name of whoever armed it. No client can send a key with a space.
+    let key = fired.owner.scoped_key("beat launch ${revision} ${frame}")
+    let intent = Submission { id: key.clone(), idempotency_key: key, expected_revision: .Some(revision), origin: .BeatLaunch(fired.notice), actor: .Some(fired.owner.actor()) }
+    let now = core.now_ms
+    let why = match (try submit_plan(mut core, intent, plan, now)) {
+        .Ok(.Accepted { .. }) => return,
+        .Ok(.Rejected { message, .. }) => message.clone(),
+        // The writer has it, or first looks at what the disk holds.
+        .Err(.Pending) => return,
+        .Err(_) => "journal append failed",
+    }
+    fired.attempts += 1
+    fired.next_frame = frame.saturating_add(if fired.attempts <= BEAT_RECORD_QUICK_RETRIES { 1u64 } else { BEAT_RECORD_SLOW_RETRY_FRAMES })
+    core.fired_beat = .Some(move fired)
+    tick.diagnostics.push(.RefusedWork { frame, detail: "beat launch is on the show but not saved: ${why}" })
+}

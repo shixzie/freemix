@@ -37,7 +37,10 @@ freemix-cli remote "$desk" clock list --json
 Read `tempo`, `launches` and `clip_grid` in the clock response.
 The grid includes voices and per-input issues. The launch is a reservation
 for one future frame. A changed source, clock loss or a late reader can
-cancel it. Reopen restores the grid with no active presses or pending launch.
+cancel it. A launch that changed the show saves one revision just after its
+beat, so an edit made from the revision before it has to be read again. Undo
+never takes a launch back. Reopen restores the grid with no active presses or
+pending launch.
 A physical MIDI clock also needs the daemon's `--tempo-midi NAME` grant.
 Set clock input with `clock tempo 120 midi=in` and turn off with
 `clock tempo off`.
