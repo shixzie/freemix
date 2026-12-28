@@ -14,9 +14,8 @@ priv const SCREEN_X11_FIRST_NS: u64 = 3000 * NS_PER_MS
 priv const SCREEN_CHOICE_NS: u64 = 200_000 * NS_PER_MS
 priv const SCREEN_SOUND_NS: u64 = 2000 * NS_PER_MS
 priv const SCREEN_TRIES: u64 = 10
-/// Sound held before a tap is first heard, and the most it may hold.
+/// Sound held beside a pull and one delivery of the tap. See device_reserve.blood.
 priv const TAP_LEAD: u64 = 960
-priv const TAP_LIMIT: u64 = 9600
 
 @derive(Copy, Eq, Show)
 pub enum ScreenSound {

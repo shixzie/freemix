@@ -293,7 +293,7 @@ priv fn take_kit(mut t: KitTable, at: u64, now: u64) needs { freemix.devices.Scr
         t.feeds[at].audio = ScreenAudio {}
         return
     }
-    if t.feeds[at].audio.held.is_empty() || got.pcm.len() > TAP_LIMIT * 2 {
+    if t.feeds[at].audio.held.is_empty() {
         t.feeds[at].audio.held = std.mem.take(mut got.pcm)
     } else { for x in got.pcm { t.feeds[at].audio.held.push(x) } }
     bound_screen_audio(mut t.feeds[at].audio)
