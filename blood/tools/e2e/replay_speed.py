@@ -38,6 +38,12 @@ class Daemon(rx.Daemon):
         urllib.request.urlopen(ask, timeout=10).read()
 
 
+    def report(self):
+        """Ticks of the show that found nothing of a playing deck, and the pictures that the recorder of Program repeated."""
+        ask = urllib.request.Request(f"http://127.0.0.1:{self.http}/api/media/status", headers={"Authorization": f"Bearer {rx.OPERATOR}"})
+        m = json.loads(urllib.request.urlopen(ask, timeout=10).read())
+        return m["replay"].get("empty_deck_ticks"), sum(r.get("repeated") or 0 for r in m["destinations"] if r["kind"] == "recorder")
+
     def fast(self, times):
         """Faster than 100 % is a shuttle, which this line asks for as a control surface does."""
         with socket.create_connection(("127.0.0.1", self.tcp), 10) as line:
@@ -129,6 +135,7 @@ def one(turn):
         d.switch("preview", input=DECK)
         d.switch("cut")
         marks, saves = Marks(d.dir), []
+        before = d.report()
         for percent, times, step in SPEEDS:
             d.do("replay", "cue", DECK, event, "--angle", CAM)
             time.sleep(0.4)
@@ -143,6 +150,12 @@ def one(turn):
             known = now
             saves.append(time.time() - saved)
             time.sleep(max(0, begun + 5 * 100 / percent + 0.7 - time.time()))
+        after = d.report()
+        # A recorder that repeats pictures says that the show itself was late: then the number is only told.
+        if after[1] == before[1] or after[0] is None:
+            rx.check(f"{turn}: the show found a tick of the deck each time", after[0] == 0, f"{after[0]} empty ticks")
+        else:
+            print(f"  {turn}: {after[0]} ticks of the show found nothing of the deck; not judged, the recorder repeated {after[1] - before[1]} pictures meanwhile", flush=True)
         marks.stop()
         rx.check(f"{turn}: every stored segment has its end mark within {MARK_WITHIN} s, also during a play", len(marks.lags) >= 26 and not marks.open and max(marks.lags.values()) <= MARK_WITHIN,
                  f"{len(marks.lags)} segments, longest {max(marks.lags.values(), default=0):.3f} s; an event saved and listed meanwhile took {max(saves) * 1000:.0f} ms at most, with two starts of the CLI")

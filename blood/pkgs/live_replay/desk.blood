@@ -148,6 +148,8 @@ pub struct ReplayPlayout {
     /// Changes on a seek or a cue, even to exactly the same event.
     pub generation_a: u64 = 0
     pub generation_b: u64 = 0
+    /// Decks that play and had no tick for this one of the show: the last picture stays and the sound has a hole.
+    pub empty: u64 = 0
 }
 
 /// Ticks of a deck that the show has not had yet. Worker and show tick at the same rate, but by clocks that
@@ -170,6 +172,8 @@ priv struct DeckQueue {
     ticks: Vec<WaitingTick> = []
     /// The deck moves and has begun to be shown.
     begun: bool = false
+    /// The last show tick found nothing although the deck plays.
+    empty: bool = false
 }
 
 priv fn DeckQueue.push(mut q: DeckQueue, position: DeckPosition, move out: ReplayOutput) {
@@ -198,6 +202,7 @@ priv fn DeckQueue.shorten(mut q: DeckQueue) {
 /// What one show tick shows.
 priv fn DeckQueue.next(mut q: DeckQueue) -> (DeckPosition, Option<ReplayOutput>) {
     if q.position.live.is_some() { q.ticks.clear() }
+    q.empty = q.begun && q.ticks.is_empty() && q.position.playing
     // The first tick waits for the second, or the show might have nothing after it. A still follows the last one.
     if !q.begun && q.ticks.len() == 1 && q.ticks[0].out.moving {
         q.begun = true
@@ -387,6 +392,7 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
             let (at_b, b) = o.b.next()
             ReplayPlayout {
                 state: DeckState { a: at_a, b: at_b }, generation_a: o.a.generation, generation_b: o.b.generation, a: move a, b: move b
+                empty: (if o.a.empty { 1u64 } else { 0u64 }) + (if o.b.empty { 1u64 } else { 0u64 })
             }
         }
     }
