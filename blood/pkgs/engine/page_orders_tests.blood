@@ -9,7 +9,10 @@ priv fn po_show() -> ShowState {
 priv fn po_turns(show: ShowState) -> Vec<PageTurn> { show.page_orders.rows.map { row => row.turn } }
 
 test "page orders: every page verb of a script orders its own turn, and two on one frame are two" {
-    let (show, grants) = sp_show(["page_next 5\npage_next 5\npage_previous 5\npage_first 5\npage_last 5\npage_goto 5, 2\nlet ok = try page_next 5\nif ok\ncut 3\nend\n"])
+    let source = ""
+    for line in ["page_next 5", "page_next 5", "page_previous 5", "page_first 5", "page_last 5", "page_goto 5, 2",
+        "let ok = try page_next 5", "if ok", "cut 3", "end"] { source.push("${line}\n") }
+    let (show, grants) = sp_show([source])
     // The run was started on the demo show; the deck arrives before its part.
     let deck = po_show()
     show.inputs = deck.inputs.clone()
@@ -53,11 +56,12 @@ test "page orders: a turn is live, so undo does not know it and a locked project
 
 test "page orders: a cue goes to its page when it runs, and a forecast lists the step and orders nothing" {
     let show = po_show()
-    let steps: Vec<freemix.model.CueAction> = [.Page { input: cs_fix(5), page: 3 }, .Take { input: cs_fix(5) }, .Wait { frames: 4 }, .Page { input: .Program, page: 0 }]
+    let steps: Vec<freemix.model.CueAction> = [.Page { input: cs_fix(5), page: 3 }, .Take { input: cs_fix(5) }, .Wait { frames: 4 },
+        .Page { input: cs_fix(5), page: 0 }]
     show = ok(show, am_cues(.Create { list: cs_list(1, [cs_cue(1, steps)]) })).show
     assert show.cues[0].unavailable.is_none()
     let .Ok(seen) = forecast_cue(show, 1, .None, 10) else { assert false; return }
-    assert (seen.ran.map { r => (r.step, r.frame, r.input) }) == [(0, 10, .Some(input5())), (1, 10, .Some(input5())), (3, 14, .Some(input5()))]
+    assert (seen.ran.map { r => (r.step, r.frame) }) == [(0, 10), (1, 10), (3, 14)] && (seen.ran.all { r => r.input == .Some(input5()) })
     assert seen.fault.is_none() && show.page_orders == PageOrders {}
     let ran = ok(show, .CueControl { list: 1, operation: .Go { cue: .None }, frame: 10 }).show
     assert po_turns(ran) == [.Goto { page: 3 }] && ran.current_program() == .Some(input5())

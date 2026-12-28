@@ -61,8 +61,9 @@ priv fn order_page_turn(mut show: ShowState, input: freemix.types.InputId, turn:
     if show.page_orders.rows.len() >= MAX_PAGE_ORDERS {
         return .Err(reject_unavailable("input", "too_many_page_turns", "too many page turns at once"))
     }
-    show.page_orders.last += 1
-    show.page_orders.rows.push(PageOrder { serial: show.page_orders.last, input, turn, frame: now })
+    let serial = show.page_orders.last + 1
+    show.page_orders.last = serial
+    show.page_orders.rows.push(PageOrder { serial, input, turn, frame: now })
     .Ok(())
 }
 

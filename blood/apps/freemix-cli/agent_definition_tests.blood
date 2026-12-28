@@ -156,7 +156,7 @@ priv fn adt_steps() -> Vec<freemix.protocol.CueEditStep> {
         .TitleNumber { input, field: 1, update: .Add { delta: -3 } }, .Media { input, operation: .Seek { frame: ADT_BIG } },
         .Media { input, operation: .Play }, .Stream { target: 4, on: false },
         .Overlay { channel: freemix.protocol.WireOverlayChannelId { number: 8 }, input }, .AudioMute { input, muted: false },
-        .AudioGain { input, gain_millidb: -6_000 }, .Delay { millis: 0 }, .Cue { list: 2, cue: ADT_BIG },
+        .AudioGain { input, gain_millidb: -6_000 }, .Delay { millis: 0 }, .Cue { list: 2, cue: ADT_BIG }, .Page { input, page: 0 },
         .Visual { control: freemix.types.VisualParameter { scene: ADT_BIG, layer: 7, key: "tint", index: 0, millionths: 0 } },
     ]
 }
