@@ -189,10 +189,10 @@ priv fn guest_device(es: bool, name: str, device: freemix.protocol.GuestDevice) 
 
 /// How much of the guest's return is gone from their microphone, and what that means.
 priv fn guest_echo(es: bool, tenths: u32) -> str {
-    let means = match freemix.guest.echo_severity_db10(.Some(tenths)) {
-        .Healthy | .Unknown => tr(es, "little echo", "poco eco"),
-        .Degraded => tr(es, "some echo", "algo de eco"),
-        .Unhealthy => tr(es, "strong echo, headphones would help", "mucho eco, ayudarían unos auriculares"),
+    let means = match freemix.types.echo_grade_db10(tenths) {
+        .Little => tr(es, "little echo", "poco eco"),
+        .Audible => tr(es, "some echo", "algo de eco"),
+        .Strong => tr(es, "strong echo, headphones would help", "mucho eco, ayudarían unos auriculares"),
     }
     let out = "<li><details><summary data-guide='desk.guest-echo'>${tr(es, "Echo", "Eco")}: ${means} (<bdi>${tenths / 10}.${tenths % 10} dB</bdi>)</summary><p>"
     out.push(tr(es, "The more dB, the less comes back of what this guest hears. The guest's browser measures it.", "Cuantos más dB, menos vuelve de lo que oye este invitado. Lo mide el navegador del invitado."))

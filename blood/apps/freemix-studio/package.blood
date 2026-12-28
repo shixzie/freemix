@@ -10,8 +10,6 @@ Package {
         Dep { name: "freemix.catalog_files", caps: [.Fs, .Process] }
         Dep { name: "freemix.protocol" }
         Dep { name: "freemix.titles" }
-        // Only for the thresholds of a guest's echo.
-        Dep { name: "freemix.guest" }
         Dep { name: "freemix.routing" }
         Dep { name: "freemix.ptz" }
         Dep { name: "freemix.ui" }

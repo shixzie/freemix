@@ -112,10 +112,10 @@ priv fn guest_desk_health(name: str, device: freemix.protocol.GuestDevice) -> st
 /// How much of the guest's return is gone from their microphone. In capitals when they need headphones.
 priv fn guest_desk_echo(tenths: u32) -> str {
     let db = "${tenths / 10}.${tenths % 10} dB"
-    match freemix.guest.echo_severity_db10(.Some(tenths)) {
-        .Healthy | .Unknown => "Echo removed ${db}",
-        .Degraded => "Some echo, removed ${db}",
-        .Unhealthy => "ECHO, NEEDS HEADPHONES, removed ${db}",
+    match freemix.types.echo_grade_db10(tenths) {
+        .Little => "Echo removed ${db}",
+        .Audible => "Some echo, removed ${db}",
+        .Strong => "ECHO, NEEDS HEADPHONES, removed ${db}",
     }
 }
 

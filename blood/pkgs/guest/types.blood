@@ -105,14 +105,6 @@ pub enum HealthSeverity {
     Unhealthy
 }
 
-/// Echo in dB: how much of the sound that a guest hears is gone from their microphone, by the room
-/// and by the browser's canceller together. Measured with Chromium 159 over sound paths in software:
-/// a constant path settled at 35 to 50 dB, one that kept changing let echo through at 28 to 30, and an
-/// overloaded one stayed below 11. An echo later than the canceller looks for gives no figure at all.
-/// No real room was measured, so this is a warning: [[LobbyPreflight.is_ready]] does not ask for it.
-pub const ECHO_HEALTHY_DB: f32 = 35.0
-pub const ECHO_WEAK_DB: f32 = 20.0
-
 @derive(Copy, Show)
 pub struct LatencyEchoHealth {
     pub round_trip_ms: Option<u32>
@@ -151,17 +143,13 @@ pub fn LatencyEchoHealth.echo_severity(h: LatencyEchoHealth) -> HealthSeverity {
     match h.echo_return_loss_db {
         .None => return .Unknown
         .Some(value) => {
-            if value >= ECHO_HEALTHY_DB { return .Healthy }
-            if value >= ECHO_WEAK_DB { return .Degraded }
-            return .Unhealthy
+            match freemix.types.echo_grade(value) {
+                .Little => return .Healthy
+                .Audible => return .Degraded
+                .Strong => return .Unhealthy
+            }
         }
     }
-}
-
-/// The same for the tenths of a dB in which a report carries the figure.
-pub fn echo_severity_db10(tenths: Option<u32>) -> HealthSeverity {
-    let db: Option<f32> = match tenths { .Some(n) => .Some(n.to_f32() / 10.0), .None => .None }
-    return LatencyEchoHealth { round_trip_ms: .None, echo_return_loss_db: db }.echo_severity()
 }
 
 pub fn combine_health(left: HealthSeverity, right: HealthSeverity) -> HealthSeverity {
@@ -183,7 +171,7 @@ pub struct LobbyPreflight {
     pub signal: LatencyEchoHealth
 }
 
-/// Echo is only a warning here, see [[ECHO_HEALTHY_DB]].
+/// Echo is only a warning here, see [[freemix.types.echo_grade]].
 pub fn LobbyPreflight.is_ready(p: LobbyPreflight) -> bool {
     let camera_ok = p.camera == .Ready || p.camera == .Disabled
     return camera_ok

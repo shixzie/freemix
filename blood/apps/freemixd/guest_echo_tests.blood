@@ -12,7 +12,8 @@ test "guest echo: both scripts send what is left after the canceller, and only o
     // The room's share is at -30 until then, and either figure can be missing or endless.
     let rule = "if(s.type==='media-source'&&s.kind==='audio'){\n        const left=s.echoReturnLoss+s.echoReturnLossEnhancement;\n        if(s.echoReturnLoss>-30&&left>=0&&Number.isFinite(left))out.echo_loss_db10="
     for script in [GUEST_SCRIPT, GUEST_MEDIA_SCRIPT] {
-        assert script.split(rule).len() == 2 && script.split("echoReturnLoss").len() == 5
+        // Three times in all, so the rule is the only place that reads a raw figure: nothing sends one as it comes.
+        assert script.split(rule).len() == 2 && script.split("echoReturnLoss").len() == 4
     }
     assert GUEST_SCRIPT.contains("out.echo_loss_db10=Math.min(2000,Math.round(left*10));") && GUEST_MEDIA_SCRIPT.contains("out.echo_loss_db10=left*10;")
     // What the media script says reaches the report rounded and within the lobby's limit.

@@ -189,8 +189,8 @@ pub fn guest_board_ready(person: freemix.protocol.GuestPerson) -> bool {
 }
 
 /// The words of `talk status`.
-priv fn guest_echo_word(echo: freemix.guest.HealthSeverity) -> str {
-    match echo { .Unknown => "unknown", .Healthy => "healthy", .Degraded => "degraded", .Unhealthy => "unhealthy" }
+priv fn guest_echo_word(echo: freemix.types.EchoGrade) -> str {
+    match echo { .Little => "healthy", .Audible => "degraded", .Strong => "unhealthy" }
 }
 
 priv fn guest_optional(value: Option<u32>) -> str { match value { .Some(n) => "${n}", .None => "-" } }
@@ -206,7 +206,7 @@ pub fn guest_board_text(status: freemix.protocol.GuestLobbyStatus) -> str {
             let mic = if r.audio_on { "on" } else { "off" }
             let camera = if r.video_on { "on" } else { "off" }
             out.push(" mic=${mic} camera=${camera} rtt_ms=${guest_optional(r.round_trip_ms)} jitter_ms=${guest_optional(r.jitter_ms)} loss_permille=${guest_optional(r.loss_permille)}")
-            if r.echo_loss_db10 is .Some(n) { out.push(" echo=${guest_echo_word(freemix.guest.echo_severity_db10(.Some(n)))}") }
+            if r.echo_loss_db10 is .Some(n) { out.push(" echo=${guest_echo_word(freemix.types.echo_grade_db10(n))}") }
         }
         out.push("\n")
     }
