@@ -166,6 +166,8 @@ pub enum SrtLiveFault {
     Stalled
     Ended
     Process
+    /// This FFmpeg was built without a filter that the show needs. `srt_missing_filter` names it.
+    MissingFilter
 }
 
 pub fn SrtLiveFault.token(f: SrtLiveFault) -> str {
@@ -179,6 +181,7 @@ pub fn SrtLiveFault.token(f: SrtLiveFault) -> str {
         .Stalled => "stalled",
         .Ended => "ended",
         .Process => "process",
+        .MissingFilter => "missing_filter",
     }
 }
 
@@ -187,8 +190,54 @@ priv fn srt_live_has(text: str, words: [str]) -> bool {
     false
 }
 
+/// What stands behind `before` in a line, up to the line's last quote.
+priv fn srt_live_quoted(line: str, before: str) -> Option<str> {
+    let at: u64 = std.text.find(line, before) ?? line.len()
+    if at == line.len() { return .None }
+    let from = at + before.len()
+    let end = line.len()
+    while end > from && line.byte(end - 1) != 39 { end -= 1 }
+    if end <= from { .None } else { .Some(line[from..end - 1].clone()) }
+}
+
+/// The word of small letters, digits and underscores at the end of `text`.
+priv fn srt_live_last_word(text: str) -> str {
+    let from = text.len()
+    while from > 0 {
+        let c = text.byte(from - 1)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') { break }
+        from -= 1
+    }
+    text[from..].clone()
+}
+
+/// The filter that FFmpeg does not have, by its error output. Empty where it does not say which.
+///
+/// FFmpeg says "No such filter" only when each option of the filter was given with its name. From `fps=25` it cannot
+/// know what 25 is without the filter, and complains about that. Then it prints the whole chain and what is left of it.
+pub fn srt_missing_filter(log: str) -> Option<str> {
+    let near: Option<str> = .None
+    for line in std.text.split(log, "\n") {
+        if !line.starts_with("[AVFilterGraph @ ") { continue }
+        if srt_live_quoted(line, "No such filter: '") is .Some(name) {
+            return .Some(if srt_live_last_word(name) == name { name.clone() } else { "".clone() })
+        }
+        if srt_live_quoted(line, "No option name near '") is .Some(options) { near = .Some(options.clone()) }
+        let .Some(options) = near.clone() else { continue }
+        let opening = "Error parsing filterchain '"
+        let from: u64 = std.text.find(line, opening) ?? line.len()
+        let to: u64 = std.text.find(line, "' around: ") ?? line.len()
+        if from + opening.len() >= to || to == line.len() { continue }
+        let chain = line[from + opening.len()..to]
+        let end = "=${options}${line[to + 10..]}"
+        if chain.ends_with(end) { return .Some(srt_live_last_word(chain[..chain.len() - end.len()])) }
+    }
+    if near.is_some() { .Some("".clone()) } else { .None }
+}
+
 /// Reduces FFmpeg's error output to a kind. The text itself can hold addresses.
 pub fn srt_live_classify(log: str) -> SrtLiveFault {
+    if srt_missing_filter(log).is_some() { return .MissingFilter }
     let text = std.text.lower(log)
     if srt_live_has(text, ["protocol not found", "unknown keyword", "unknown input format"]) { return .Unsupported }
     if srt_live_has(text, ["matches no streams"]) { return .MissingStream }
@@ -252,7 +301,8 @@ pub fn SrtLiveLife.lost(mut l: SrtLiveLife, fault: SrtLiveFault, now_ms: u64) {
     if l.is_over() { return }
     l.fault = .Some(fault)
     let policy = l.session.config.reconnect
-    let fatal = fault == .MissingTool || fault == .Unsupported
+    // Nothing that a peer or a network does brings these.
+    let fatal = fault == .MissingTool || fault == .Unsupported || fault == .MissingFilter
     if !fatal && l.session.state is .Listening { .. } {
         l.barren = l.barren.saturating_add(1)
         fatal = l.barren > policy.max_attempts

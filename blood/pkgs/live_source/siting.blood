@@ -113,9 +113,9 @@ priv fn quick_format(pixel: str) -> bool {
 }
 
 /// Whether a stream's chroma is left-sited whatever it turns out to be. A Motion JPEG camera, whose chroma is
-/// centred, can answer at an RTSP or a web address, and which codec it is shows only when the filters are set.
+/// centred, can answer at an RTSP, an RTP or a web address, and which codec it is shows only when the filters are set.
 priv fn seated_stream(input: Input) -> bool {
-    if input is .Url(url) { return is_playlist(url) || ["srt://", "udp://", "rtmp://", "rtmps://"].any { s => url.starts_with(s) } }
+    if input is .Url(url) { return is_playlist(url) || ["srt://", "udp://", "tcp://", "rtmp://", "rtmps://"].any { s => url.starts_with(s) } }
     false
 }
 

@@ -1,0 +1,180 @@
+namespace freemix.devices
+
+/// How the pictures of a mode are packed on their way from the camera.
+@derive(Copy, Eq, Show)
+pub enum CameraPixels {
+    /// Nothing that FFmpeg can be asked for by name, or nothing worth asking for, such as grey pictures.
+    Other
+    Yuyv
+    Uyvy
+    Nv16
+    Yuv422
+    Nv24
+    Nv12
+    Yuv420
+    Rgb24
+    Bgr24
+    Bgr0
+    Bgra
+    Mjpeg
+    H264
+}
+
+/// From the line of `v4l2-ctl --list-formats-ext` that opens a format, as in `[1]: 'MJPG' (Motion-JPEG, compressed)`.
+///
+/// FFmpeg asks the camera for the first code that its table (`libavdevice/v4l2-common.c`, the same in 7.1 and 9.1)
+/// has under a name, and when that is refused for every code in the order of the table. So only a code that this
+/// leads to has a name here. `BGR4` has none: under `bgr0` stands `XR24`, and then all the others come before it.
+priv fn camera_pixels(line: str) -> CameraPixels {
+    let parts = line.split("'")
+    if parts.len() < 3 { return .Other }
+    match parts[1] {
+        "YUYV" => .Yuyv,
+        "UYVY" => .Uyvy,
+        "NV16" => .Nv16,
+        "422P" => .Yuv422,
+        "NV24" => .Nv24,
+        "NV12" => .Nv12,
+        // The table begins with these two.
+        "YU12" | "YV12" => .Yuv420,
+        "RGB3" => .Rgb24,
+        "BGR3" => .Bgr24,
+        "XR24" => .Bgr0,
+        "AR24" => .Bgra,
+        // One codec, and with a codec's name FFmpeg tries nothing else.
+        "MJPG" | "JPEG" => .Mjpeg,
+        "H264" => .H264,
+        _ => .Other,
+    }
+}
+
+/// The word for FFmpeg's `-input_format`, and for the operator.
+pub fn CameraPixels.name(pixels: CameraPixels) -> str {
+    match pixels {
+        .Other => "other",
+        .Yuyv => "yuyv422",
+        .Uyvy => "uyvy422",
+        .Nv16 => "nv16",
+        .Yuv422 => "yuv422p",
+        .Nv24 => "nv24",
+        .Nv12 => "nv12",
+        .Yuv420 => "yuv420p",
+        .Rgb24 => "rgb24",
+        .Bgr24 => "bgr24",
+        .Bgr0 => "bgr0",
+        .Bgra => "bgra",
+        .Mjpeg => "mjpeg",
+        .H264 => "h264",
+    }
+}
+
+/// Between modes of one size and rate the lowest wins: raw pictures with the most colour in the fewest bytes, then
+/// those that lost something and cost a decoder.
+priv fn camera_rank(pixels: CameraPixels) -> u64 {
+    match pixels {
+        .Yuyv => 0,
+        .Uyvy => 1,
+        .Nv16 => 2,
+        .Yuv422 => 3,
+        .Nv24 => 4,
+        .Nv12 => 5,
+        .Yuv420 => 6,
+        .Rgb24 => 7,
+        .Bgr24 => 8,
+        .Bgr0 => 9,
+        .Bgra => 10,
+        .Mjpeg => 11,
+        .H264 => 12,
+        .Other => 13,
+    }
+}
+
+/// Whether a camera's format is the one that was asked for. FFmpeg's `bgr0` is `bgra` without the alpha, which no
+/// camera has.
+priv fn camera_meets(offered: CameraPixels, wished: CameraPixels) -> bool {
+    offered == wished || wished == .Bgra && offered == .Bgr0
+}
+
+priv fn camera_mode_usable(m: VideoMode) -> bool {
+    m.width > 0 && m.width <= 8192 && m.height > 0 && m.height <= 8192 && m.fps > 0 && m.fps <= 240
+}
+
+priv fn camera_geometry(m: VideoMode, target: VideoMode) -> u64 { distance(m.width, target.width) + distance(m.height, target.height) }
+
+/// How far below the asked rate, or below H.264 where that does not reach it, another format may stay and still be
+/// taken before H.264.
+priv const H264_LAST: u64 = 3
+
+/// The nearest among the formats with a name, or among those of them that `wished` allows. With `instead`, what
+/// can stand in for H.264 at that rate.
+priv fn closest_named(modes: Vec<VideoMode>, target: VideoMode, wished: bool, instead: Option<u64> = .None) -> Option<VideoMode> {
+    let best: Option<VideoMode> = .None
+    let score = 0u64
+    for mode in modes {
+        if !camera_mode_usable(mode) || mode.pixels == .Other || wished && !camera_meets(mode.pixels, target.pixels) { continue }
+        if instead is .Some(rate) && (mode.pixels == .H264 || mode.fps + H264_LAST < rate) { continue }
+        let slower: u64 = if mode.fps < target.fps { 1 } else { 0 }
+        let cost = ((camera_geometry(mode, target) * 1024 + distance(mode.fps, target.fps)) * 2 + slower) * 16 + camera_rank(mode.pixels)
+        if best.is_none() || cost < score {
+            best = .Some(mode)
+            score = cost
+        }
+    }
+    best
+}
+
+/// The nearest size, then the nearest rate (of two as near the higher), then the best format, among the formats that
+/// FFmpeg can be asked for: what it opens without a name is not ours to say. H.264 is taken only when no other format
+/// reaches the asked rate at that size, or the rate of the H.264 if that is lower, within `H264_LAST`: it hides a
+/// delay of several pictures, and one that is lost spoils all until the next key picture. A wished format that the
+/// camera has comes before all of this, and one that it does not have changes nothing.
+///
+/// None of them, or `plain`: the nearest size and rate in any format, and FFmpeg takes the first format that opens.
+priv fn closest(modes: Vec<VideoMode>, target: VideoMode, plain: bool = false) -> Option<VideoMode> {
+    if !plain {
+        let wished = target.pixels != .Other && modes.any { m => camera_mode_usable(m) && camera_meets(m.pixels, target.pixels) }
+        let named = closest_named(modes, target, wished)
+        if named is .Some(first) && first.pixels == .H264 && closest_named(modes, target, wished, .Some(std.num.min<u64>(target.fps, first.fps))) is .Some(other) {
+            if camera_geometry(other, target) == camera_geometry(first, target) { return .Some(other) }
+        }
+        if named.is_some() { return named }
+    }
+    let best: Option<VideoMode> = .None
+    let score = 0u64
+    for mode in modes {
+        if !camera_mode_usable(mode) { continue }
+        let cost = camera_geometry(mode, target) * 256 + distance(mode.fps, target.fps)
+        if best.is_none() || cost < score {
+            best = .Some(VideoMode { width: mode.width, height: mode.height, fps: mode.fps })
+            score = cost
+        }
+    }
+    best
+}
+
+/// For the operator: what was asked of the camera, what it offers at the size that was taken, and what was taken.
+/// Names no device.
+pub fn camera_account(device: Device, target: VideoMode, plain: bool) -> str {
+    let asked = "asked for ${target.width}x${target.height} at ${target.fps}${if target.pixels == .Other { "" } else { " in ${target.pixels.name()}" }}"
+    let .Some(taken) = closest(device.modes, target, plain) else { return "camera ${asked}; it lists no modes and opens as it is" }
+    let offers: Vec<(CameraPixels, u64)> = []
+    let passed = false
+    for m in device.modes {
+        if m.width != taken.width || m.height != taken.height { continue }
+        if m.pixels == .H264 && distance(m.fps, target.fps) <= distance(taken.fps, target.fps) { passed = true }
+        let known = false
+        for i in 0..offers.len() {
+            if offers[i].0 != m.pixels { continue }
+            known = true
+            if m.fps > offers[i].1 { offers[i] = (m.pixels, m.fps) }
+        }
+        if !known { offers.push((m.pixels, m.fps)) }
+    }
+    let list = "".clone()
+    for (pixels, fps) in offers { list.push("${if list.is_empty() { "" } else { ", " }}${pixels.name()} up to ${fps}") }
+    let how = if plain { "without a format, as before, because nothing came in the chosen one" }
+        else if taken.pixels == .Other { "without a format" } else { "in ${taken.pixels.name()}" }
+    let why = if !plain && target.pixels != .Other && camera_meets(taken.pixels, target.pixels) { ", the format saved with the input" }
+        else if passed && taken.pixels != .H264 && taken.pixels != .Other { "; h264 passed over: ${taken.pixels.name()} reaches ${taken.fps}" } else { "" }
+    "camera ${asked}; it offers ${list} at ${taken.width}x${taken.height}; opens at ${taken.width}x${taken.height} at ${taken.fps} ${how}${why}"
+}

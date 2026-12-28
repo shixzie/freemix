@@ -114,6 +114,8 @@ priv struct Picture {
     quick: bool = false
     /// Its pixels are made square on the way to RGBA8.
     stretched: bool = false
+    /// Of a camera: FFmpeg takes the first format that opens.
+    plain: bool = false
 }
 
 /// The last filters: the pixel layout of the pipe, and transparent bars around the picture.

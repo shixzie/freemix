@@ -392,6 +392,7 @@ priv fn close_feed(mut feed: Feed) needs { freemix.live_source.Sources } {
     clear_feed_clock(mut feed)
     feed.queue.pending.clear()
     feed.status.state = "closed"
+    feed.status.capture = .None
     feed.status.fault = .None
     feed.status.offline = .None
     feed.status.buffered = 0
@@ -536,6 +537,8 @@ priv fn receive(
     }
     if feed.texture.is_some() { feed.fresh_texture = texture_delivered(feed, input, paused, block, status) }
     update_feed_status(mut feed, block, status)
+    camera_report(mut feed, block, status)
+    hear_source(mut feed)
     if show.media_index(id) is .Some(i) {
         media_feedback(mut feed, show.media[i].playback, block, status, mut delivered)?
     }
@@ -791,6 +794,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
 
     fn service_io(mut live: MediaState, draining: bool) -> bool {
         watch_sound(mut live, draining, std.sys.Clock.now() / 1_000_000)
+        say_sources(mut live)
         tell_work(mut live.work)
         if !live.native { return true }
         if draining {

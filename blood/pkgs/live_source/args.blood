@@ -19,6 +19,14 @@ priv fn clean(s: str, limit: u64) -> bool {
     true
 }
 
+/// Whether this is a host and a port and nothing else.
+priv fn only_host_and_port(place: str) -> bool {
+    if place.contains("/") { return false }
+    let parts = place.split(":")
+    let port = parts[parts.len() - 1]
+    parts.len() > 1 && !parts[0].is_empty() && (std.num.parse_u64(port) ?? 0) > 0 && (std.num.parse_u64(port) ?? 0) < 65_536
+}
+
 /// The protocols a URL may use, itself and through playlists or redirects; None refuses it.
 /// Credentials, queries and fragments are refused here: they belong in `Access`, which is private.
 priv fn protocols(url: str, web_proxy: Option<str> = .None) -> Option<str> {
@@ -33,6 +41,12 @@ priv fn protocols(url: str, web_proxy: Option<str> = .None) -> Option<str> {
     if scheme == "rtmps" { return .Some("rtmps,rtmp,tls,tcp") }
     if scheme == "srt" { return .Some("srt") }
     if scheme == "udp" { return .Some("udp") }
+    // MPEG-TS over these two. A path means nothing to them, and `tcp://HOST:PORT/omt` is how a project names an OMT
+    // sender, which has a reader of its own.
+    if scheme == "rtp" || scheme == "tcp" {
+        if !only_host_and_port(url[at + 3..]) { return .None }
+        return .Some(if scheme == "rtp" { "rtp,udp" } else { "tcp" })
+    }
     // TLS goes through a proxy only with `httpproxy`. A playlist can then name that itself and have FFmpeg
     // send a bare CONNECT line past the proxy; it learns no answer.
     let through = if web_proxy.is_some() { ",httpproxy" } else { "" }
@@ -242,7 +256,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
             audio_input = clip_inputs(mut args, clips[clip], span, video, audio, look, decoder)?
         }
         .Device(d) => {
-            let more = try { freemix.devices.continuous(d, device_format(spec))? } catch {
+            let more = try { freemix.devices.continuous(d, device_format(spec), look.plain)? } catch {
                 e => fail SourceError.Device(e),
             }
             for a in more { args.push(a.clone()) }
@@ -589,8 +603,9 @@ priv fn mentions(log: str, words: Vec<str>) -> bool {
 
 priv fn classify(log: str, code: u8) -> SourceError {
     if mentions(log, ["matches no streams", "did not match any stream"]) { return .MissingStream }
-    // An FFmpeg that was built without a filter the show needs. Trying again does not help.
-    if mentions(log, ["No such filter"]) { return .MissingTool }
+    // An FFmpeg that was built without a filter the show needs. Trying again does not help. It says the second when the
+    // filter was given an option without its name, as in `fps=25`: only the filter would know what that is.
+    if mentions(log, ["No such filter", "No option name near"]) { return .MissingTool }
     if mentions(log, ["certificate failed verification", "certificate verify failed", "does not match hostname", "verify peer certificate"]) {
         return .Untrusted
     }

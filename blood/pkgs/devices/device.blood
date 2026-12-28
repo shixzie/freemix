@@ -41,6 +41,8 @@ pub struct VideoMode {
     pub width: u64
     pub height: u64
     pub fps: u64
+    /// Of a camera's own mode: what it sends. Of a mode asked for: the format wanted, `Other` for whichever fits best.
+    pub pixels: CameraPixels = .Other
 }
 
 /// Keys and labels contain local metadata. Show only to the local operator.

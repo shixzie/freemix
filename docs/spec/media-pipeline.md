@@ -104,15 +104,29 @@ A file is probed for its field order, a camera's is the scan mode saved with the
 input, and a network stream says it with every picture. A stream that begins
 interlaced is opened again with a deinterlacer at once. One that turns
 interlaced later (a channel after a film, a camera after its slate) gets a
-second connection beside the first over SRT and multicast UDP, and the first
-plays on until the other has pictures. Over HTTP (playlists too), RTSP and RTMP
-a second connection might start a recording again from its beginning, on air. So
-there, over unicast UDP, whose port only one reader can have, and where a server
-takes one reader only, the pictures stay combed until the next connection of the
-open input, which has the deinterlacer. A live stream has it at once when the
-operator closes and opens its input. That does not help a recording: it begins
-with its progressive part again, and is combed again after the turn.
-A progressive stream has no deinterlacer and none of its delay.
+second connection beside the first over SRT and over multicast UDP and RTP, and
+the first plays on until the other has pictures. Over HTTP (playlists too),
+RTSP, RTMP and TCP a second connection might start a recording again from its
+beginning, on air. So there, over unicast UDP and RTP, whose port only one
+reader can have, and where a server takes one reader only, the pictures stay
+combed until the next connection of the open input, which has the deinterlacer.
+A live stream has it at once when the operator closes and opens its input. That
+does not help a recording: it begins with its progressive part again, and is
+combed again after the turn. A progressive stream has no deinterlacer and none
+of its delay.
+
+A camera on Linux opens in one of the modes it lists: the nearest size to the
+saved one, then the nearest rate, then the best pixel format, raw before Motion
+JPEG. So a webcam that reaches 1080p30 only in Motion JPEG is opened in that,
+and not in raw pictures at 5 a second. A saved format that the camera has
+(`Nv12`, `I420`, `Bgra8`) comes before size and rate; `Rgba8`, the default,
+chooses none. Only formats that FFmpeg can be asked for by name take part.
+H.264 is taken only when no other format comes within 3 pictures a second of
+the asked rate, or above it, at that size; where the H.264 itself stays below
+the asked rate, its own rate counts. A camera that gives no picture in the
+chosen format is opened again at once without a format, and stays so until it
+is unplugged. The daemon's log says at each opening what was asked, offered and
+taken, and the capture report of the input has the mode.
 
 ## 5. Audio pipeline
 
