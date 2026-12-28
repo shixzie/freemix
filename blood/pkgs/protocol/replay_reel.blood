@@ -806,6 +806,14 @@ pub struct ReelEdit {
     pub clips: Vec<ReelClip>,
 }
 
+/// The edit that gives a reel this name and exactly these clips, if it is still the one that was read. Where
+/// one of its clips has the sound off, the sound of every clip is said: a clip without a word keeps what it has.
+pub fn ReelSpec.changed_to(read: ReelSpec, name: str, clips: Vec<ReelClip>) -> ReelEdit {
+    let next = clips.clone()
+    if read.clips.any { c => c.sound == .Some(false) } { for c in mut next { c.sound = .Some(c.sound ?? true) } }
+    ReelEdit { reel: read.id, base: .Read { fingerprint: read.fingerprint() }, name: name.clone(), clips: next }
+}
+
 /// The edited part as a definition without music.
 pub fn ReelEdit.spec(edit: ReelEdit) -> ReelSpec {
     ReelSpec { id: edit.reel, name: edit.name.clone(), clips: edit.clips.clone(), music: .None }

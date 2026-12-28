@@ -653,7 +653,7 @@ pub fn run_deck_command(command: DeckCommand, control: Option<DeckTarget>) -> St
                         deck_make_reel(freemix.protocol.ReelSpec { id: deck_new_reel(reels), name: name.clone(), clips: clips.clone(), music: .None })
                     } else {
                         let .Some(old) = deck_one_reel(mut s, target, reel) else { return failed(1, "there is no reel ${reel}; nothing was changed") }
-                        .Reel(.Set { spec: freemix.protocol.ReelSpec { id: reel, name: name.clone(), clips: clips.clone(), music: old.music.clone(), sound: old.sound } })
+                        .Reel(.Edit { edit: old.changed_to(name, clips) })
                     }
                 }
                 .Build(build) => .Reel(.Build { build: freemix.protocol.ReelBuild { reel: deck_new_reel(reels), ..build.clone() } }),

@@ -171,12 +171,9 @@ priv fn hb_edits(role: Option<freemix.protocol.Role>) -> bool { if role is .Some
 
 priv fn hb_plays(role: Option<freemix.protocol.Role>) -> bool { if role is .Some(r) { r.allows_replay() } else { false } }
 
-/// The guarded edit of a save. It has no place for a backing track. Where a clip of `base` has its sound
-/// off, the sound of every clip is said, because a clip without a word keeps what it has.
+/// The guarded edit of a save. It has no place for a backing track.
 priv fn hb_reel_edit(base: freemix.protocol.ReelSpec, spec: freemix.protocol.ReelSpec) -> freemix.protocol.ReelOperation {
-    let clips = spec.clips.clone()
-    if base.clips.any { c => c.sound == .Some(false) } { for c in mut clips { c.sound = .Some(c.sound ?? true) } }
-    .Edit { edit: freemix.protocol.ReelEdit { reel: base.id, base: .Read { fingerprint: base.fingerprint() }, name: spec.name.clone(), clips } }
+    .Edit { edit: base.changed_to(spec.name, spec.clips) }
 }
 
 // ---- What is chosen ------------------------------------------------------

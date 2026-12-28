@@ -448,12 +448,13 @@ priv fn deck_reel_operation(
     match edit {
         .Create { name, clips } => {
             for c in clips { deck_known(snapshot, [c.angle].to_vec())? }
-            .Set { spec: freemix.protocol.ReelSpec { id: deck_new_reel(fd, mut w, until)?, name: name.clone(), clips: clips.clone(), music: .None } }
+            // The daemon refuses it if another client took the ID since.
+            .Edit { edit: freemix.protocol.ReelEdit { reel: deck_new_reel(fd, mut w, until)?, base: .New, name: name.clone(), clips: clips.clone() } }
         }
         .Replace { reel, name, clips } => {
             for c in clips { deck_known(snapshot, [c.angle].to_vec())? }
             let old = deck_reel_or_fail(fd, mut w, reel, until)?
-            .Set { spec: freemix.protocol.ReelSpec { id: reel, name: name.clone(), clips: clips.clone(), music: old.music.clone(), sound: old.sound } }
+            .Edit { edit: old.changed_to(name, clips) }
         }
         .Clip { reel, clip, position, change } => {
             if change is .Replace { clip: c } { deck_known(snapshot, [c.angle].to_vec())? }
@@ -579,11 +580,7 @@ priv fn deck_change(
                 .Sound { edit } => receipt.reel = .Some(edit.reel),
                 .Build { build } => receipt.reel = .Some(build.reel),
                 .Undo | .Redo => (),
-                .Set { spec } => {
-                    receipt.reel = .Some(spec.id)
-                    // The ID, and any music and sound that are kept, come from what was just listed.
-                    expected = .Some(snapshot.revision)
-                }
+                .Set { spec } => receipt.reel = .Some(spec.id),
                 .Delete { reel } => receipt.reel = .Some(reel),
                 .Export { job, reel, .. } => {
                     receipt.job = .Some(job)

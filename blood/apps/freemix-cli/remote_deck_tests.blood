@@ -26,6 +26,8 @@ priv struct FakeDesk {
     unsupported: bool = false
     reject: Option<str> = .None
     connections: u64 = 0
+    /// What another client does just before the next command.
+    rival: Option<freemix.protocol.CommandPayload> = .None
 }
 
 /// Accepts what passed the wire checks.
@@ -138,8 +140,20 @@ priv fn FakeDesk.apply(mut d: FakeDesk, payload: freemix.protocol.CommandPayload
                 .Err(e) => return .Some(freemix.live_replay.replay_error_text(e)),
             }
             match operation {
-                .Edit { .. } | .Clip { .. } | .Music { .. } | .Sound { .. } | .Build { .. } | .Undo | .Redo => return .Some("unexpected reel edit"),
-                .Set { spec } => {
+                .Set { .. } | .Clip { .. } | .Music { .. } | .Sound { .. } | .Build { .. } | .Undo | .Redo => return .Some("unexpected reel edit"),
+                .Edit { edit } => {
+                    let spec = edit.spec()
+                    let old: Option<freemix.protocol.ReelSpec> = .None
+                    for r in d.reels { if r.id == edit.reel { old = .Some(r.spec.clone()) } }
+                    match edit.base {
+                        .New => if old.is_some() { return .Some("reel ${edit.reel} already exists; read the reels again") },
+                        .Read { fingerprint } => {
+                            let .Some(now) = old else { return .Some("reel ${edit.reel} no longer exists; read the reels again") }
+                            if now.fingerprint() != fingerprint { return .Some("reel ${edit.reel} was changed; read it again") }
+                            spec.music = now.music.clone()
+                            spec.sound = now.sound
+                        }
+                    }
                     d.reels.retain { r => r.id != spec.id }
                     d.reels.push(freemix.protocol.ReelStatus { id: spec.id, spec: spec.clone(), total_frames: .Some(100), error: .None })
                 }
@@ -191,6 +205,9 @@ priv fn FakeDesk.answer(mut d: FakeDesk, line: str, mut role: freemix.protocol.R
             freemix.protocol.encode_server_line(.ReelStatus(d.reel_status(.Some(r.request_id.clone()))))?
         }
         .Command(c) => {
+            let other = d.rival.clone()
+            d.rival = .None
+            if other is .Some(payload) { let _ = d.apply(payload) }
             d.commands.push(c.payload.clone())
             d.expected = c.expected_revision
             if d.hang_up { return "" }
@@ -454,7 +471,7 @@ test "replay and reel control over loopback: one command each, roles, exports an
             // Reels are project edits, exports are operation.
             assert remote_as(OPERATOR, port, "reel create Best 1:2")?.stderr.contains("needs graphics access")
             desk.with { mut d => d.max_role = .Graphics }
-            assert remote_as(EDITOR, port, "reel create Best 1:2 2:1,dissolve=5")?.stdout == "reel_set accepted revision=${snapshot.revision} reel=1\n"
+            assert remote_as(EDITOR, port, "reel create Best 1:2 2:1,dissolve=5")?.stdout == "reel_edit accepted revision=${snapshot.revision} reel=1\n"
             assert remote_as(EDITOR, port, "reel create Next 1:1")?.stdout.contains("reel=2")
             assert remote_as(EDITOR, port, "reel replace 2 Later 1:1,speed=50")?.exit_code == 0
             assert remote_as(EDITOR, port, "reel replace 9 Later 1:1")?.stderr.contains("no reel 9")
@@ -462,6 +479,19 @@ test "replay and reel control over loopback: one command each, roles, exports an
             assert remote_as(EDITOR, port, "reel delete 1")?.exit_code == 0
             let reels = remote_as(EDITOR, port, "reel status")?
             assert reels.stdout.contains("reel id=2 name=\"Later\" frames=100 clips=\"1:1,speed=50\"") && !reels.stdout.contains("id=1 ")
+
+            // Another client is one command quicker, first with a new reel and then with the one that was read.
+            let theirs = freemix.protocol.ReelEdit { reel: 3, base: .New, name: "Other", clips: [deck_test_clip(1, 2)] }
+            desk.with { mut d => d.rival = .Some(.Reel { operation: .Edit { edit: theirs.clone() } }) }
+            assert remote_as(EDITOR, port, "reel create Mine 1:1")?.stderr.contains("reel 3 already exists")
+            desk.with { mut d =>
+                let read = d.reels[0].spec.clone()
+                d.rival = .Some(.Reel { operation: .Edit { edit: read.changed_to("Theirs", read.clips) } })
+            }
+            assert remote_as(EDITOR, port, "reel replace 2 Mine 1:2")?.stderr.contains("reel 2 was changed")
+            let kept = remote_as(EDITOR, port, "reel status")?.stdout
+            assert kept.contains("name=\"Other\"") && kept.contains("name=\"Theirs\"") && !kept.contains("Mine")
+            assert remote_as(EDITOR, port, "reel delete 3")?.exit_code == 0
 
             desk.with { mut d => d.max_role = .Replay }
             let done = remote_as(OPERATOR, port, "reel export 2 /exports/a.mp4 --wait --json")?

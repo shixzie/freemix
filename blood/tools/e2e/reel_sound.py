@@ -55,10 +55,10 @@ def heard(d, name, lengths, want):
 
 
 def on_its_samples(x, live, at):
-    """Whether a stretch of a movie is that of a camera's file from sample `at` on, and how far they are apart. One sample makes 0.016."""
+    """Whether a stretch of a movie is that of a camera's file from sample `at` on, and how far they are apart. One sample makes up to 0.028, one picture 0.10."""
     y = live[at:at + len(x)]
     off = math.sqrt(sum((a - b) ** 2 for a, b in zip(x, y)) / max(1, len(x)))
-    return len(y) == len(x) > 0 and off < 0.015, off
+    return len(y) == len(x) > 0 and off < 0.04, off
 
 
 def judge_place(name, x, movie_at, n, live, file_at):
@@ -80,8 +80,11 @@ def status_ms(d, times=40):
         say = lambda kind, body: s.sendall((json.dumps({"Client": {"0": {kind: {"0": body}}}}, separators=(",", ":")) + "\n").encode())
         s.sendall(b"Bearer " + rx.TOKEN.encode() + b"\n")
         say("Handshake", {"protocol": version, "build": "e2e", "client_type": "Cli", "desired_role": "Admin", "resume_cursor": None})
-        while b"Snapshot" not in f.readline()[:60]:
-            pass
+        t = b""
+        while b"Snapshot" not in t[:60]:
+            t = f.readline()
+            if not t:
+                raise SystemExit("the daemon hung up before it sent the show")
         for i in range(times):
             time.sleep(0.05)
             begun = time.monotonic()
@@ -186,7 +189,7 @@ def main():
         i = d.args.index("--replay-audio")
         d.args[i:i + 2] = []
         d.args = [a.replace("/rec/cam", "/rec/again") for a in d.args]
-        d.launch()
+        rx.Daemon.launch(d)
         check("without --replay-audio the sound is chosen again", d.do("reel", "sound", reel, CHOSEN).returncode == 0)
         check("its reel is exported", export(d, reel, "plain") is not None)
         check("the daemon ends in order again", d.stop() == 0)
