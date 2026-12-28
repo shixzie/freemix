@@ -351,7 +351,7 @@ pub fn mount_replay(config: ReplayStoreConfig) -> MountedReplay needs { std.sys.
         // Sources number their frames from the start again.
         let _ = try store.interrupt(freemix.replay.CameraId { value: m.head.camera }, "restart")
     }
-    let _ = make_room(mut store, 0)?
+    let _ = make_room(mut store, 0, 0)?
     store.save()?
     store.tidy_library(1000)?
     drop_old_libraries(config.dir, store.library.generation)

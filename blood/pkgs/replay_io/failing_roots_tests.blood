@@ -37,3 +37,139 @@ test "replay roots: strays are named once a mount, and a second catalog or a fal
         assert (try mount_replay(c)) is .Err(.State { .. })
     }
 }
+
+test "replay roots: a lost camera disk costs only its own camera, through new segments, a full budget and a saved event" {
+    provide { std.sys.MemFs } {
+        let c = split_config(8)?
+        let s = mount_replay(c)?.store
+        s.hand_off(true)
+        for n in 0..6 { for angle in 1..3 { let _ = put(mut s, angle, n)? } }
+        for job in s.take_jobs() { assert s.job_done(job.run()) }
+        let disk = std.path.OsPath.from_str("/second")
+        let off = std.path.OsPath.from_str("/gone")
+        std.sys.Fs.rename_os(disk, off)?
+        for n in 6..50 {
+            assert put(mut s, 1, n)? is .Stored { .. }
+            assert (try put(mut s, 2, n)).is_err()
+            for job in s.take_jobs() { assert s.job_done(job.run()) }
+        }
+        assert s.status().lost_frames == 0
+        let _ = s.capture_event(freemix.replay.ReplayEvent { angles: [cam(1)], ..event(1, 46, 49) })?
+        for job in s.take_jobs() { assert s.job_done(job.run()) }
+        assert s.save_state(s.save_number()) is .Saved
+        // Nothing was made where the disk was, and what is on it is as it was left.
+        assert !std.sys.Fs.exists("/second")?
+        assert std.sys.Fs.list("/gone/media")?.len() == 3
+        std.sys.Fs.rename_os(off, disk)?
+        for n in 50..60 { for angle in 1..3 { assert put(mut s, angle, n)? is .Stored { .. } } }
+        s.hand_off(false)
+        s.close()?
+        assert disk_bytes("/first")? + disk_bytes("/second")? <= c.max_bytes
+        let back = mount_replay(c)?
+        assert back.store.state.events.events.len() == 1 && back.report.state.events_missing_media.is_empty()
+        assert shows(back.store, 1, 47) && shows(back.store, 1, 59) && shows(back.store, 2, 59)
+    }
+}
+
+test "replay roots: a camera disk that cannot flush fails one save, and later ones say which events are not safe" {
+    provide { std.sys.MemFs } {
+        let c = split_config(20)?
+        let s = mount_replay(c)?.store
+        for n in 0..3 { for angle in 1..3 { let _ = put(mut s, angle, n)? } }
+        s.hand_off(true)
+        let (all, one) = (freemix.replay.EventId { value: 1 }, freemix.replay.EventId { value: 2 })
+        let _ = s.capture_event(event(1, 0, 2))?
+        let file = std.path.OsPath.from_str("/second/media/c2-s2.fmr")
+        let away = std.path.OsPath.from_str("/c2")
+        std.sys.Fs.rename_os(file, away)?
+        for job in s.take_jobs() {
+            let done = job.run()
+            assert s.tells(done) == done.error.is_some() && s.job_done(done)
+        }
+        // Whoever asked was promised every angle.
+        assert s.save_state(s.save_number()) is .Failed { .. }
+        let told = s.take_trouble()
+        assert told.len() == 1 && "${told[0]}".contains("input 2")
+        for _ in 0..3 {
+            s.save()?
+            for job in s.take_jobs() { assert s.job_done(job.run()) }
+        }
+        let _ = s.capture_event(freemix.replay.ReplayEvent { angles: [cam(1)], ..event(2, 0, 2) })?
+        for job in s.take_jobs() { assert s.job_done(job.run()) }
+        // The library has both. Only the first needs what that disk did not keep.
+        assert s.save_state(s.save_number()) is .Saved && s.take_trouble().is_empty()
+        assert s.unsafe_angles(all) == [cam(2)].to_vec() && s.unsafe_angles(one).is_empty() && s.has_unsafe_media()
+        let back = mount_replay(c)?
+        assert back.store.state.events.events.len() == 2
+        assert back.report.state.events_missing_media == [all].to_vec()
+        // Once the disk takes it, nothing is at risk any more.
+        std.sys.Fs.rename_os(away, file)?
+        s.save()?
+        for job in s.take_jobs() { assert s.job_done(job.run()) }
+        assert s.unsafe_angles(all).is_empty() && !s.has_unsafe_media() && !s.is_retrying()
+        assert mount_replay(c)?.report.state.events_missing_media.is_empty()
+    }
+}
+
+/// The disk of camera 2 fails to write into its files, or to delete them.
+priv layer BadSecond(writes: bool, deletes: bool): std.sys.Fs needs { std.sys.Fs } {
+    let under: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        under.with { mut x => { x = path.starts_with("/second/") } }
+        std.sys.Fs.open(path, how)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if !writes && (under.with { x => x }) { fail std.sys.io(.Denied, "/second") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        if !deletes && path.starts_with("/second/") { fail std.sys.io(.Denied, "/second") }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+test "replay roots: a healthy camera loses nothing while another disk keeps the files it should give up" {
+    provide { std.sys.MemFs } {
+        let c = split_config(8)?
+        let s = mount_replay(c)?.store
+        let refused = 0u64
+        provide { BadSecond(true, false) } {
+            for n in 0..200 {
+                assert put(mut s, 1, n)? is .Stored { .. }
+                if (try put(mut s, 2, n)).is_err() { refused += 1 }
+            }
+        }
+        // The bad one had its share until the first file that it had to give up.
+        assert refused > 150 && s.status().lost_frames == refused && s.status().media_bytes <= c.max_bytes
+        for n in 193..200 { assert shows(s, 1, n) }
+        // With deletes it records again.
+        for n in 200..230 { for angle in 1..3 { assert put(mut s, angle, n)? is .Stored { .. } } }
+        assert disk_bytes("/first")? + disk_bytes("/second")? <= c.max_bytes
+    }
+}
+
+test "replay roots: a camera disk that fails every write costs the other camera nothing" {
+    provide { std.sys.MemFs } {
+        for deletes in [true, false] {
+            let c = split_config(8)?
+            let s = mount_replay(c)?.store
+            for n in 0..3 { for angle in 1..3 { let _ = put(mut s, angle, n)? } }
+            provide { BadSecond(false, deletes) } {
+                for n in 3..100 {
+                    assert put(mut s, 1, n)? is .Stored { .. }
+                    assert (try put(mut s, 2, n)).is_err()
+                }
+                let _ = s.capture_event(freemix.replay.ReplayEvent { angles: [cam(1)], ..event(1, 95, 98) })?
+            }
+            for n in 93..100 { assert shows(s, 1, n) }
+            assert put(mut s, 2, 100)? is .Stored { .. }
+            s.close()?
+            let back = mount_replay(c)?
+            assert back.store.state.events.events.len() == 1 && back.report.state.events_missing_media.is_empty()
+            std.sys.Fs.remove_tree("/r")?
+            std.sys.Fs.remove_tree("/first")?
+            std.sys.Fs.remove_tree("/second")?
+        }
+    }
+}

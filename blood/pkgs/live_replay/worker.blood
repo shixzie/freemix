@@ -22,6 +22,10 @@ priv struct Worker {
     owed_b: u64 = 0
     led_a: bool = false
     led_b: bool = false
+    /// Cameras whose own disk refuses their pictures, which was told.
+    failing: Vec<freemix.replay.CameraId> = []
+    /// Something that is kept is not safe on such a disk.
+    at_risk: bool = false
     /// Size of the last picture that a deck read.
     picture_bytes: u64 = 0
     a: Player = Player {}
@@ -126,6 +130,18 @@ priv fn note_sequence(mut w: Worker, f: ReplayInput) needs { ReplayFeed } fails 
     }
 }
 
+/// A camera's own disk that fails is told once, until it takes a picture again. With every picture it would hide
+/// all other faults.
+priv fn tell_frame_fault(mut w: Worker, camera: freemix.replay.CameraId, e: LiveReplayError) needs { ReplayFeed, std.sys.Fs } {
+    if !(e is .Store { .. }) || e is .Store { error: .InvalidFrame { .. } } || !w.store.has_own_disk(camera) { return ReplayFeed.fault("${e}") }
+    if w.failing.contains(camera) { return }
+    w.failing.push(camera)
+    let why = if w.store.camera_disk_lost(camera) {
+        "its replay disk is gone or was exchanged. Connect that disk and restart the daemon, which does not start replay without it"
+    } else { "its replay disk fails (${e}). Every new picture is tried" }
+    ReplayFeed.fault("input ${camera.input()} is not recorded for replay: ${why}. The other inputs are not affected")
+}
+
 /// Records one frame and says what became of it.
 priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
     needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
@@ -147,14 +163,17 @@ priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
             if f.vmx is .Some(packet) { w.store.capture_vmx(info, packet)? }
             else { w.store.capture(info, f.rgba.view_of(), f.audio.view_of())? }
         } catch { error => fail LiveReplayError.Store { error } }
-        if got is .Stored { .. } { note_rates(mut w, f) }
+        if got is .Stored { .. } {
+            note_rates(mut w, f)
+            if w.failing.contains(f.camera) { w.failing = w.failing.filter { c => c != f.camera } }
+        }
         if got is .Full { w.full_ns = .Some(at_ns) }
         Result<CaptureNote, LiveReplayError>.Ok(if got is .Full { .Full } else { .Stored })
     } catch { e => Result<CaptureNote, LiveReplayError>.Err(e) }
     match result {
         .Ok(note) => note,
         .Err(e) => {
-            ReplayFeed.fault("${e}")
+            tell_frame_fault(mut w, f.camera, e)
             match e {
                 .Refused { .. } | .Store { error: .InvalidFrame { .. } } => .Rejected,
                 _ => .Failed,
@@ -396,6 +415,8 @@ priv fn report_view(mut w: Worker, now_ns: u64, force: bool) needs { ReplayFeed,
     if !force && now_ns < w.published_ns + 100_000_000 { return }
     w.published_ns = now_ns
     measure_again(mut w, now_ns)
+    tell_trouble(mut w)
+    w.at_risk = w.store.has_unsafe_media()
     if w.closing.len() > 0 { check_closing(mut w) }
     if w.stale {
         note_library(mut w)
@@ -407,7 +428,7 @@ priv fn report_view(mut w: Worker, now_ns: u64, force: bool) needs { ReplayFeed,
     ReplayFeed.publish(ReplayView {
         recording: w.recording.clone(), retention_ns: w.store.state.catalog.cache_duration_ns.to_u64()
         store: .Some(w.store.status()), mount: .Some(w.mount.clone()), live_edge_ns: w.store.live_edge_ns()
-        decks: .Some(w.decks), marks: w.marks, export: w.export.clone(), unsaved: w.unsaved || w.decks_unsaved, skipped_ticks: w.skipped
+        decks: .Some(w.decks), marks: w.marks, export: w.export.clone(), unsaved: w.unsaved || w.decks_unsaved || w.at_risk, skipped_ticks: w.skipped
         player_a: w.player_a.clone(), player_b: w.player_b.clone(), sources: source_infos(w)
         free_bytes: w.floor.free, bytes_per_second: recording_rate(w), storage_low: w.floor.low, exports_low: w.floor.exports_low
     })
@@ -438,7 +459,18 @@ priv fn export_some(mut w: Worker) -> bool
     }
 }
 
+priv const RISK_RETRY_NS: u64 = 5_000_000_000
+
 priv fn save_again(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } {
+    if !w.unsaved && w.at_risk && now_ns >= w.retry_ns && !w.store.is_saving() && !w.store.is_retrying() {
+        // The library is safe. With it the failed media is tried again.
+        w.retry_ns = now_ns + RISK_RETRY_NS
+        if (try w.store.save_library()) is .Err(e) {
+            w.unsaved = true
+            ReplayFeed.fault("save: ${e}")
+        }
+        return
+    }
     if !w.unsaved || now_ns < w.retry_ns || w.store.is_saving() { return }
     w.retry_ns = now_ns + 1_000_000_000
     match (try w.store.save()) {

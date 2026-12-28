@@ -139,6 +139,9 @@ priv struct MediaRoot {
     camera: u64
     path: str
     identity: std.sys.FileId
+    /// This camera's media could not be flushed. Until that works again it has jobs of its own, and no save
+    /// depends on them.
+    failing: bool = false
 }
 
 priv fn root_index(roots: Vec<MediaRoot>, camera: u64) -> u64 {
@@ -154,9 +157,20 @@ priv fn verify_folder(s: ReplayStore, folder: u64) needs { std.sys.Fs } fails { 
     if s.roots.len() > 1 { check_media_dir(s.roots[folder].path, s.roots[folder].identity)? }
 }
 
-priv fn verify_folders(s: ReplayStore) needs { std.sys.Fs } fails { ReplayIoError } {
-    if s.roots.len() <= 1 { return }
-    for root in s.roots { check_media_dir(root.path, root.identity)? }
+/// Cameras' folders that are not there now, or are others. The default folder is
+/// never one of them: the library is beside it, and all cameras need that.
+priv fn lost_folders(s: ReplayStore) -> Vec<u64> needs { std.sys.Fs } {
+    let lost: Vec<u64> = []
+    for i in 1..s.roots.len() { if (try verify_folder(s, i)).is_err() { lost.push(i) } }
+    move lost
+}
+
+pub fn ReplayStore.has_own_disk(s: ReplayStore, camera: freemix.replay.CameraId) -> bool { root_index(s.roots, camera.value) > 0 }
+
+/// The camera has a disk of its own, and that is gone or was exchanged.
+pub fn ReplayStore.camera_disk_lost(s: ReplayStore, camera: freemix.replay.CameraId) -> bool needs { std.sys.Fs } {
+    let folder = root_index(s.roots, camera.value)
+    folder > 0 && (try verify_folder(s, folder)).is_err()
 }
 
 priv fn camera_key(row: ReplayCameraDir) -> str {

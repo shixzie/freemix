@@ -83,11 +83,11 @@ priv fn newest(s: ReplayStore, camera: u64) -> Option<u64> {
     .None
 }
 
-/// Bytes on disk, counting the end mark each open or due file still needs.
-priv fn used_bytes(s: ReplayStore) -> u64 {
+/// Bytes on disk, counting the end mark each open or due file still needs. Folders in `lost` do not count.
+priv fn used_bytes(s: ReplayStore, lost: Vec<u64> = []) -> u64 {
     let total: u64 = 0
-    for m in s.media { total += if m.open || m.due { m.bytes + BLOCK } else { m.bytes } }
-    for u in s.undeleted { total += u.bytes }
+    for m in s.media { if !lost.contains(m.folder) { total += if m.open || m.due { m.bytes + BLOCK } else { m.bytes } } }
+    for u in s.undeleted { if !lost.contains(u.folder) { total += u.bytes } }
     total
 }
 
@@ -128,12 +128,15 @@ priv fn write_mark(path: str, mut m: Media) -> bool needs { std.sys.Fs } {
 }
 
 /// Ends segment `i` at `end_ns`, or moves the end of one that is already finished.
+///
+/// On a camera's disk that is gone it only ends in the index. The next mount checks its frames again.
 priv fn finish_segment(mut s: ReplayStore, i: u64, end_ns: i64) needs { std.sys.Fs } fails { ReplayIoError } {
     let path = media_path(s, s.media[i])
-    verify_folder(s, s.media[i].folder)?
+    let there = try verify_folder(s, s.media[i].folder)
+    if there is .Err(e) && s.media[i].folder == 0 { fail e.clone() }
     s.media[i].end_ns = end_ns
     s.media[i].open = false
-    if s.disk.away { seal_later(mut s, i) } else if !write_mark(path, mut s.media[i]) { s.unsynced += 1 }
+    if there.is_err() { s.unsynced += 1 } else if s.disk.away { seal_later(mut s, i) } else if !write_mark(path, mut s.media[i]) { s.unsynced += 1 }
     sync_catalog(mut s, i)?
 }
 
@@ -187,26 +190,44 @@ priv fn delete_evicted(mut s: ReplayStore, report: freemix.replay.RetentionRepor
 
 /// One store has one budget. With multiple grants the oldest eligible
 /// segment may be on any mounted camera disk.
-priv fn reclaim_space(mut s: ReplayStore, bytes: u64) needs { std.sys.Fs } fails { ReplayIoError } {
+priv fn reclaim_space(mut s: ReplayStore, bytes: u64, except: Vec<u64>) needs { std.sys.Fs } fails { ReplayIoError } {
     let report = if s.roots.len() == 1 {
         freemix.replay.RollingSegmentCatalog.reclaim(mut s.state.catalog, ROOT_ID, bytes) catch {
             error => fail ReplayIoError.Replay { error }
         }
-    } else { freemix.replay.RollingSegmentCatalog.reclaim_media(mut s.state.catalog, bytes) }
+    } else { freemix.replay.RollingSegmentCatalog.reclaim_media(mut s.state.catalog, bytes, except.map { f => s.roots[f].id }) }
     delete_evicted(mut s, report)
 }
 
-/// Makes room for `extra` bytes by deleting the oldest unprotected segments. False if it cannot.
-priv fn make_room(mut s: ReplayStore, extra: u64) -> bool needs { std.sys.Fs } fails { ReplayIoError } {
-    if s.undeleted.len() > 0 {
-        let again = std.mem.take(mut s.undeleted)
-        for u in again { delete_file(mut s, u.folder, u.name, u.bytes) }
+/// A camera's disk that keeps the files it should give up.
+priv fn keeps_files(s: ReplayStore, folder: u64) -> bool { folder > 0 && (s.undeleted.any { u => u.folder == folder }) }
+
+/// Makes room for `extra` bytes in `folder` by deleting the oldest unprotected segments. False if it cannot.
+///
+/// A camera's disk that is gone neither fills the budget nor gives anything up, and one that keeps its files
+/// is passed over and gets nothing new, so that the other cameras go on. When a lost disk is back, its media
+/// counts again and the next frame makes the room.
+priv fn make_room(mut s: ReplayStore, folder: u64, extra: u64) -> bool needs { std.sys.Fs } fails { ReplayIoError } {
+    if s.undeleted.is_empty() && used_bytes(s) + extra <= s.config.max_bytes { return true }
+    let lost = lost_folders(s)
+    let again = std.mem.take(mut s.undeleted)
+    for u in again {
+        if lost.contains(u.folder) { s.undeleted.push(u.clone()) } else { delete_file(mut s, u.folder, u.name, u.bytes) }
     }
-    let wanted = used_bytes(s) + extra
-    if wanted <= s.config.max_bytes { return true }
-    verify_folders(s)?
-    reclaim_space(mut s, wanted - s.config.max_bytes)?
-    used_bytes(s) + extra <= s.config.max_bytes
+    // Such a disk would take the budget of all the others bit by bit.
+    if keeps_files(s, folder) { return false }
+    let passed = lost.clone()
+    for i in 1..s.roots.len() { if keeps_files(s, i) && !passed.contains(i) { passed.push(i) } }
+    while true {
+        let wanted = used_bytes(s, lost) + extra
+        if wanted <= s.config.max_bytes { return true }
+        reclaim_space(mut s, wanted - s.config.max_bytes, passed)?
+        if used_bytes(s, lost) + extra <= s.config.max_bytes { return true }
+        let before = passed.len()
+        for i in 1..s.roots.len() { if keeps_files(s, i) && !passed.contains(i) { passed.push(i) } }
+        if passed.len() == before { return false }
+    }
+    false
 }
 
 /// Audio as little-endian bytes, with NaN and infinities replaced by silence.
@@ -271,6 +292,8 @@ priv fn join_segment(mut s: ReplayStore, info: ReplayFrameInfo, record: u64, epo
     let at_ns = info.at_ns
     let .Some(i) = newest(s, info.camera.value) else { return (at_ns, .None, .None) }
     let last = media_last(s.media[i])
+    // A camera that slipped by a picture goes on where the last one ended, but for the sender's rounding.
+    let touches = last.head.packet > 0 && vmx_adjacent(last.head, at_ns)
     let joins = if last.head.packet == 0 {
         at_ns - last.head.at_ns <= std.num.max<i64>(REPLAY_HOLD_NS, 2 * last.head.duration_ns.to_i64())
     } else {
@@ -285,26 +308,26 @@ priv fn join_segment(mut s: ReplayStore, info: ReplayFrameInfo, record: u64, epo
         if joins && !long && !big && head.width == info.width && head.height == info.height {
             return (at_ns, .Some(last), .Some(i))
         }
-        finish_segment(mut s, i, if joins { at_ns } else { frame_end(last.head) })?
-    } else if joins {
+        finish_segment(mut s, i, if joins || touches { at_ns } else { frame_end(last.head) })?
+    } else if joins || touches {
         if at_ns > s.media[i].end_ns { finish_segment(mut s, i, at_ns)? }
         at_ns = s.media[i].end_ns
     }
     (at_ns, .Some(last), .None)
 }
 
-priv fn reserve_frame(mut s: ReplayStore, at_ns: i64, record: u64, start: bool) -> bool needs { std.sys.Fs } fails { ReplayIoError } {
+/// The caller has checked `folder`. The other cameras' folders are their own affair.
+priv fn reserve_frame(mut s: ReplayStore, folder: u64, at_ns: i64, record: u64, start: bool) -> bool needs { std.sys.Fs } fails { ReplayIoError } {
     if start {
         if s.next_segment == std.u64.MAX { fail ReplayIoError.State { detail: "no more replay segment numbers" } }
-        verify_folders(s)?
         let aged = freemix.replay.RollingSegmentCatalog.apply_time_capacity(mut s.state.catalog, at_ns)
         delete_evicted(mut s, aged)
-        if s.state.catalog.segments.len() >= freemix.replay.MAX_SEGMENTS { reclaim_space(mut s, 1)? }
+        if s.state.catalog.segments.len() >= freemix.replay.MAX_SEGMENTS { reclaim_space(mut s, 1, lost_folders(s))? }
     }
     let extra = if start { record + 2 * BLOCK } else { record }
     // What undo keeps of deleted events goes before a new frame is lost.
-    let room = make_room(mut s, extra)?
-    while !room && freemix.replay.ReplayState.free_deleted(mut s.state) { room = make_room(mut s, extra)? }
+    let room = make_room(mut s, folder, extra)?
+    while !room && !keeps_files(s, folder) && freemix.replay.ReplayState.free_deleted(mut s.state) { room = make_room(mut s, folder, extra)? }
     room && (!start || s.state.catalog.segments.len() < freemix.replay.MAX_SEGMENTS)
 }
 
@@ -326,8 +349,9 @@ priv fn capture_media(mut s: ReplayStore, info: ReplayFrameInfo, rgba: [u8], aud
     let record = BLOCK + rgba.len() + audio.len() * 4
     let (at_ns, previous, current) = join_segment(mut s, info, record, epoch)?
     let was = s.evicted
-    if !reserve_frame(mut s, at_ns, record, current.is_none())? {
+    if !reserve_frame(mut s, folder, at_ns, record, current.is_none())? {
         s.lost += 1
+        if keeps_files(s, folder) { fail ReplayIoError.State { detail: "the disk does not delete old replay media" } }
         return .Full
     }
     // Making room may have moved the open segment to another index.
@@ -437,15 +461,28 @@ pub fn ReplayStore.save(mut s: ReplayStore) needs { std.sys.Fs } fails { ReplayI
 /// The same order as a writer job. Leave unfinished replacements and
 /// cleanup steps available for a retry after a failed disk operation.
 priv fn save_here(mut s: ReplayStore) needs { std.sys.Fs } fails { ReplayIoError } {
-    for step in flush_media_steps(s) { run_step(step)? }
+    let media = flush_media_steps(s)
+    for i in 0..media.steps.len() {
+        if (try run_step(media.steps[i])) is .Err(e) {
+            note_failing(mut s, media.folders[i], e)
+            fail e
+        }
+    }
     for x in s.disk.before { run_step(x)? }
     s.disk.before.clear()
     if (try s.library.save(mut s.state)) is .Err(e) { fail io_error("save library", e) }
-    if !s.disk.whole { return }
-    save_document(s, s.library)?
-    for x in s.disk.after { run_step(x)? }
-    s.disk.after.clear()
-    s.disk.whole = false
+    if s.disk.whole {
+        save_document(s, s.library)?
+        for x in s.disk.after { run_step(x)? }
+        s.disk.after.clear()
+        s.disk.whole = false
+    }
+    let refused: Vec<u64> = []
+    for i in 0..media.again.len() {
+        let folder = media.again_folders[i]
+        if (try run_step(check_step(s, folder))).is_err() || (try run_step(media.again[i])).is_err() { refused.push(folder) }
+    }
+    for folder in media.again_folders { if !refused.contains(folder) { s.roots[folder].failing = false } }
 }
 
 priv fn save_document(s: ReplayStore, library: freemix.replay.LibraryLog) needs { std.sys.Fs } fails { ReplayIoError } {
