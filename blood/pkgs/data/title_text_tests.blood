@@ -1,0 +1,13 @@
+namespace freemix.data
+
+test "title text of a feed holds 4,096 characters of any script and not one more" {
+    let policy = CoercionPolicy.default()
+    for letter in ["a", "م", "字", "😀"] {
+        let full = letter.repeat(4_096)
+        assert coerce_title_value(.String(full.clone()), .Text, policy)? == .Text(full.clone())
+        full.push(letter)
+        let refused = try coerce_title_value(.String(full), .Text, policy)
+        assert refused is .Err(.TooManyCharacters { limit: 4_096, actual: 4_097 })
+    }
+    assert CoercionError.TooManyCharacters { limit: 4_096, actual: 4_097 }.message() == "text has 4097 characters; limit is 4096"
+}
