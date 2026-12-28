@@ -10,10 +10,9 @@ priv const EVENT_KEY: u64 = 10
 priv const EVENT_SYSTEM: u64 = 14
 priv const EVENT_WHEEL: u64 = 22
 priv const EVENT_OTHER: u64 = 25
-// The releases of the same.
+// The releases of the same. EVENT_KEY_UP is in `intercom_own.blood`.
 priv const EVENT_LEFT_UP: u64 = 2
 priv const EVENT_RIGHT_UP: u64 = 4
-priv const EVENT_KEY_UP: u64 = 11
 priv const EVENT_OTHER_UP: u64 = 26
 // What an event of the system says about a system-wide key.
 priv const HOT_DOWN: i16 = 6
