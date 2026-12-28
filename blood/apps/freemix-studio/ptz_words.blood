@@ -25,9 +25,10 @@ priv fn camera_status_title(s: DeckSession, c: freemix.protocol.PtzDeskCamera) -
             else if !s.ptz.fresh { "Waiting for camera status" }
             else if c.yours { "Camera moving" }
             else if c.held { "Another operator is moving the camera" }
-            // Also of a camera that cannot confirm it, though it takes orders.
-            else if !c.resting { "Stop unconfirmed" }
+            // Before the next line, which stays true of a camera that cannot
+            // confirm its rest, though it takes orders.
             else if s.ptz.beat.is_none() && s.role.allows_transition() { "Waiting for server heartbeat" }
+            else if !c.resting { "Stop unconfirmed" }
             else { "Camera at rest" },
     }
     let out = "${role}   ·   PTZ input ${c.input.value}   ·   ${state}"

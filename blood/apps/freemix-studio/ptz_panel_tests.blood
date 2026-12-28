@@ -56,6 +56,44 @@ test "PTZ window: a mark survives a stop but cannot target a replacement or anot
     }
 }
 
+test "PTZ window: a camera that cannot confirm its rest takes the next move once its orders were sent" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = camera_session(.Operator)?
+        let page = camera_fixture("sent")
+        page.cameras[0].resting = false
+        s.ptz.page = .Some(page.clone())
+        camera_press(mut s, .Home { input: 2 }, .Mouse, 4)
+        assert td_sent()?.is_empty()
+        page.cameras[0].settled = .Some(true)
+        page.cameras[0].position = .Some(freemix.protocol.PtzDeskPosition { pan: 3, tilt: 4 })
+        s.ptz.page = .Some(page.clone())
+        assert camera_mark(s, 2, 4) is .Some(mark) && mark.at.pan == 3
+        camera_press(mut s, .Home { input: 2 }, .Mouse, 4)
+        let .PtzControlRequest(home) = td_sent()?[0] else { assert false; return }
+        assert home.command is .Home { .. } && s.ptz.motion.is_some()
+        td_answer(.Accepted { id: home.request_id.clone(), revision: 5, scheduled_frame: .None })?
+        s.step(td_target()?, 5)
+        let .PtzDeskRequest(q) = td_sent()?[0] else { assert false; return }
+        page.request_id = q.request_id.clone()
+        td_inject(.PtzDesk(page))?
+        s.step(td_target()?, 6)
+        assert s.ptz.motion.is_none()
+        s.close()
+    }
+}
+
+test "PTZ window: a missing heartbeat is named before a rest that the camera cannot confirm" {
+    let s = DeckSession.new("test")
+    s.role = .Operator
+    s.ptz.fresh = true
+    let camera = camera_fixture("x").cameras[0].clone()
+    camera.resting = false
+    camera.settled = .Some(true)
+    assert camera_status_title(s, camera).contains("Waiting for server heartbeat")
+    s.ptz.beat = .Some((100, 1))
+    assert camera_status_title(s, camera).contains("Stop unconfirmed")
+}
+
 test "PTZ window: every mouse direction sends one bounded drive and a priority stop before a receipt" {
     provide { freemix.client.ClientTransport.Memory } {
         for i in 0..8 {
