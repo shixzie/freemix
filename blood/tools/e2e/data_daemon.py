@@ -161,18 +161,27 @@ class Daemon:
         return row
 
     def cut(self, number):
-        """Takes the input to Program. A feed may change the show in between, so a conflict is tried again."""
-        end = time.monotonic() + 5
-        if self.program() == number: return time.monotonic()
+        """Takes the input to Program. Something else may change the show in between, so a 409 is tried again, like a 503, and both are told."""
+        began, refused, keys = time.monotonic(), [], {}
+        if self.program() == number: return began
         while True:
-            replies = []
-            for what, body in (("preview", {"input": number}), ("cut", {})):
-                self.serial += 1
-                replies.append(self.http("POST", "/api/switch/" + what, dict(body, idempotency_key="cut-%d-%d" % (self.port, self.serial))))
-                if replies[-1][0] != 200: break
+            now = json.loads(self.http("GET", "/api/status", key="viewer")[1])
+            # An input that is in Preview already is refused there, and one that is on its way to Program must not be cut away again.
+            steps = [("preview", {"input": number})] if now["desired_preview"] != number else []
+            for what, body in steps + [("cut", {})] if now["desired_program"] != number else []:
+                # A 503 can also mean "taken, and may still be done". The same key asks for that one again; a new key would cut twice.
+                if what not in keys: self.serial += 1; keys[what] = "cut-%d-%d" % (self.port, self.serial)
+                status, raw = self.http("POST", "/api/switch/" + what, dict(body, idempotency_key=keys[what]))
+                if status != 503: del keys[what]
+                if status == 200: continue
+                refused.append((what, status, raw.decode("utf-8", "replace")[:200]))
+                if status not in (409, 503): self.bad("cut to %d: %r" % (number, refused))
+                break
             at = time.monotonic()
-            if self.program() == number: return at
-            if at > end: self.bad("cut to %d: %r" % (number, replies))
+            if self.program() == number:
+                if refused: print("info the cut to %d came after %d refusals in %.1f s: %r" % (number, len(refused), at - began, sorted(set(refused))), flush=True)
+                return at
+            if at > began + 15: self.bad("cut to %d: not done in 15 s, %d refusals: %r" % (number, len(refused), sorted(set(refused))))
             time.sleep(0.1)
 
     def program(self): return json.loads(self.http("GET", "/api/status", key="viewer")[1])["realized_program"]

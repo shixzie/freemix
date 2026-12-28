@@ -201,6 +201,7 @@ daemon_power.sh	freemixd,freemix-cli	e2fsprogs	900	OR-003,RC-012	persistence	che
 daemon_start.sh	freemixd,freemix-cli	-	900	-	daemon	check	quiet
 data_agent.sh	freemixd,freemix-cli	-	900	GX-004,GX-005	data-feeds	check	-
 data_mysql.sh	-	mariadb,peer:mysql	900	GX-004	data-feeds	check	changes:address,changes:hosts,changes:roots,changes:tmp
+data_formats.sh	freemixd,freemix-cli	-	900	GX-004	data-feeds	check	-
 deep_islands.sh	freemixd,freemix-cli	-	900	SW-009	color	check	quiet
 doctor_tools.sh	freemixd,freemix-cli,freemix-desktop	chromium,libreoffice-impress,poppler-utils,pipewire,wireplumber,fontconfig,dbus	900	RC-015	agents	check	chromium,changes:tmp,changes:user
 group_daemon.sh	freemixd,freemix-cli	libnss3-tools	900	AU-001,AU-009	audio	check	-
