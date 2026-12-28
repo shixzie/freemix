@@ -1,5 +1,5 @@
 """See ceiling_live.sh."""
-import array, glob, json, math, os, signal, socket, subprocess, sys, time, wave
+import array, atexit, glob, json, math, os, signal, socket, subprocess, sys, time, wave
 
 BIN, WORK, OPERATOR, VIEWER = (os.environ[k] for k in ("FM_BIN", "FM_WORK", "OPERATOR", "VIEWER"))
 RATE, MS = 48000, 48
@@ -69,6 +69,8 @@ class Show:
         self.daemon = subprocess.Popen([BIN + "/freemixd", "serve", self.path, "--port", str(self.http), "--control-listen", "127.0.0.1:%d" % self.control, "--native-media", "--allow-stream", "1",
                                         "--record-program", self.root + "/out/take.mp4", "--record-wav", "--record-on-start"], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
                                        env=dict(os.environ, FREEMIX_OPERATOR_TOKEN=OPERATOR, FREEMIX_VIEWER_TOKEN=VIEWER))
+        # A check that fails ends this script at once. Its daemon must not go on.
+        atexit.register(lambda d=self.daemon: d.poll() is None and d.kill())
         self.project = ""
         end = time.monotonic() + 60
         while time.monotonic() < end and (not self.project or self.recorded() < 3):
