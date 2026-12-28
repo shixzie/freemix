@@ -1,20 +1,67 @@
 namespace freemix.devices
 
-test "linux devices: a link in the place of a device node is refused, and the node itself opens" {
+priv service NodeLog {
+    /// What the last open came to: 0 or its errno.
+    fn last() -> i32
+}
+
+/// The kernel itself, with one file of the test in the place of every node. The flags stay those of the caller.
+priv layer OtherNode(node: str): LinuxDeviceSys, NodeLog needs { LinuxDeviceSys } {
+    let code: std.sync.Mutex<i32> = std.sync.Mutex.new(-1)
+    fn last() -> i32 { code.with { c => c } }
+    fn vls_open(path: std.ffi.CStr, flags: i32) -> i32 fails { std.os.Errno } {
+        let got = provide { std.mem.Arena } {
+            let name = std.ffi.CStr.from_str(node) catch { _ => fail std.os.Errno { code: 22 } }
+            try LinuxDeviceSys.vls_open(name, flags)
+        }
+        code.with { mut c => c = if got is .Err(e) { e.code } else { 0 } }
+        got?
+    }
+    fn vls_ask(fd: i32, request: u64, mut body: [u8]) -> i32 fails { std.os.Errno } { LinuxDeviceSys.vls_ask(fd, request, mut body)? }
+    fn vls_map(hint: u64, bytes: u64, access: i32, flags: i32, fd: i32, offset: i64) -> u64 { LinuxDeviceSys.vls_map(hint, bytes, access, flags, fd, offset) }
+    fn vls_unmap(at: u64, bytes: u64) -> i32 { LinuxDeviceSys.vls_unmap(at, bytes) }
+    fn vls_copy(mut out: [u8], from: u64, count: u64) -> u64 { LinuxDeviceSys.vls_copy(mut out, from, count) }
+    fn vls_close(fd: i32) -> i32 { LinuxDeviceSys.vls_close(fd) }
+}
+
+/// A file, and a link to it: what stands in the place of a node.
+priv fn node_and_link(dir: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (node, link) = ("${dir}/node", "${dir}/link")
+    std.sys.Fs.write_atomic(node, b"no device")?
+    std.sys.Fs.symlink(node, link)?
+    (node, link)
+}
+
+test "linux devices: a link in the place of a camera node is refused, and the node itself opens" {
     if !std.os.linux() { return }
-    provide { std.sys.Host, LinuxDeviceSys } {
+    provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("fmnode")?
         defer std.test.TempDir.close_quiet(move tmp)
-        let link = "${std.test.TempDir.path(tmp)}/video0"
-        std.sys.Fs.symlink("/dev/null", link)?
-        let way = std.os.O_RDWR | std.os.O_NONBLOCK | std.os.O_CLOEXEC
-        let node = linux_node_open("/dev/null", way)?
-        assert LinuxDeviceSys.vls_close(node) == 0
-        // The link is good: whoever may follow it gets the device.
-        let followed = linux_device_open(link, way)?
-        assert LinuxDeviceSys.vls_close(followed) == 0
-        let got = try linux_node_open(link, way)
-        assert got is .Err(std.os.Errno { code }) && code == std.os.ELOOP
+        let (node, link) = node_and_link(std.test.TempDir.path(tmp))?
+        provide { LinuxDeviceSys, OtherNode(link), V4l2Door.Kernel } {
+            let got = try V4l2Door.open("/dev/video0")
+            assert got is .Err(std.os.Errno { code }) && code == std.os.ELOOP
+            // The link is good: a test pipe, which the operator names, may be one.
+            let pipe = V4l2Door.open("/run/pictures")?
+            V4l2Door.close(pipe)
+        }
+        provide { LinuxDeviceSys, OtherNode(node), V4l2Door.Kernel } {
+            let fd = V4l2Door.open("/dev/video0")?
+            V4l2Door.close(fd)
+        }
+    }
+}
+
+test "linux devices: a link in the place of a GPIO chip is refused, and the chip itself is opened" {
+    if !std.os.linux() { return }
+    let .Some(bank) = GpioBank.make(0, "abc", [1]) else { return assert false }
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("fmnode")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let (node, link) = node_and_link(std.test.TempDir.path(tmp))?
+        // Neither is a chip, so no lamps are claimed. What matters is how far it came.
+        provide { LinuxDeviceSys, OtherNode(link), GpioLamps.Linux } { assert GpioLamps.claim(bank).is_none() && NodeLog.last() == std.os.ELOOP }
+        provide { LinuxDeviceSys, OtherNode(node), GpioLamps.Linux } { assert GpioLamps.claim(bank).is_none() && NodeLog.last() == 0 }
     }
 }
 

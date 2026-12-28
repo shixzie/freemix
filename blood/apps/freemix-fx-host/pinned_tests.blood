@@ -2,7 +2,7 @@ namespace freemix_fx_host
 
 test "effects: a link in the place of the approved file is refused as the link that it is, never followed" {
     if !std.os.linux() { return }
-    provide { std.sys.Host, FxSys } {
+    provide { std.sys.Host, std.Unsafe } { provide { FxSys } {
         let tmp = std.test.TempDir.with_prefix("fmpin")?
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
@@ -16,5 +16,5 @@ test "effects: a link in the place of the approved file is refused as the link t
         let got = try pin_selected(link, mark, mut want)
         assert got is .Err(Stuck { what, .. }) && what == "the selected file no longer matches its approval"
         assert want.keep.len() == 1 && want.shown.len() == 1
-    }
+    } }
 }
