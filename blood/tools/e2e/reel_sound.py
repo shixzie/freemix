@@ -42,12 +42,16 @@ def export(d, reel, name):
         time.sleep(0.2)
 
 
-def heard(d, name, lengths, want):
-    """Each clip's tones against the wanted camera, or None for silence. The edges have a short blend."""
+def heard(d, name, lengths, want, slow=()):
+    """Each clip's tones against the wanted camera, or None for silence. The edges have a short blend. The clips in `slow` are
+    pitch corrected: the tone is whole in every 20 ms, but its phase wanders, so over the whole clip it would seem too weak."""
     x, at, good, seen = rx.sound(f"{d.dir}/out/{name}.mp4"), 0, True, []
-    for n, cam in zip(lengths, want):
+    for i, (n, cam) in enumerate(zip(lengths, want)):
         part = x[(at + 2) * 1600:(at + n - 2) * 1600]
         levels = {c: rx.tone(part, hz) for c, hz in rx.CAMS.items()}
+        if i in slow and cam:
+            # The 20 ms that are farthest from the camera's level.
+            levels[cam] = max((rx.tone(part[k:k + 960], rx.CAMS[cam]) for k in range(0, len(part) - 959, 960)), key=lambda v: abs(v - rx.TONE_PEAK))
         good &= all(abs(v - rx.TONE_PEAK) < 0.03 if c == cam else v < 0.01 for c, v in levels.items())
         seen.append(" ".join("%.3f" % v for v in levels.values()))
         at += n
@@ -200,7 +204,7 @@ def main():
             parts.append((at, n))
             at += n
         for name, _, want in cases:
-            good, seen, x = heard(d, name, lengths, want)
+            good, seen, x = heard(d, name, lengths, want, slow=(3,))
             check(f"{name}: the clips have the sound of {want}", good, seen)
             cams_seen = [{p and p[0] for p in shown[name][a:a + n]} for a, n in parts]
             check(f"{name}: the pictures are those of the angles", len(shown[name]) == sum(lengths) and cams_seen == [{c} for c in angles] and shown[name] == shown["angles"], cams_seen)
@@ -213,6 +217,11 @@ def main():
                 places = [FIRST, FIRST + 75, files[101]["start"] + seen.index(third) if third in seen else None]
                 for file_name, sound in (("chosen", x), ("plain", rx.sound(f"{d.dir}/out/plain.mp4"))):
                     for k, at in enumerate(places):
+                        if file_name == "plain" and k == 1:
+                            # The undo brought back the reel whose second clip is silenced.
+                            part = sound[(parts[1][0] + 2) * 1600:(sum(parts[1]) - 2) * 1600]
+                            check("plain: the silenced clip is silent here too", len(part) == (LONG - 4) * 1600 and max(map(abs, part)) < 0.001, "%.5f" % max(map(abs, part), default=9))
+                            continue
                         if at is None:
                             check("the third clip's first picture is in its camera's file", False, third)
                             continue
