@@ -171,8 +171,12 @@ class Browser:
             for step in (["-N", "--empty-password"], ["-A", "-t", "C,,", "-n", "FreeMix", "-i", trust]):
                 subprocess.run(["certutil", "-d", "sql:" + store] + step, check=True, capture_output=True)
         env = dict(os.environ, HOME=home)
+        start = ["chromium"]
+        if trust and os.path.realpath(shutil.which("chromium") or "") == "/usr/bin/snap":
+            # Snap gives its programs the account's own home, where this root must not go. So HOME is set inside the snap.
+            start = ["snap", "run", "--shell", "chromium", "-c", 'HOME=$1; export HOME; shift; exec "$SNAP/bin/chromium.launcher" "$@"', "sh", home]
         self.child = subprocess.Popen(
-            ["chromium", "--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--disable-extensions",
+            start + ["--headless=new", "--no-sandbox", "--disable-gpu", "--no-first-run", "--disable-extensions",
              "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-dev-shm-usage",
              "--host-resolver-rules=" + ("MAP 127.0.0.1:%d %s:%d, MAP * ~NOTFOUND" % (relay.port, relay.address, relay.port) if relay
                                          else "MAP mixer.local 127.0.0.1, MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"),
