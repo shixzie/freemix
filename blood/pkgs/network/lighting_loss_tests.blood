@@ -1,0 +1,27 @@
+namespace freemix.network
+
+test "vj lighting: an Art-Net desk at rest that repeats its levels every four seconds is never lost" {
+    let r = LightingReceiver.new(.ArtNet, 1, [LightingChannel { coarse: .Some(1) }, LightingChannel { coarse: .Some(2) }])?
+    let sequence: u8 = 0
+    for turn in 0..480u64 {
+        let now = turn * 50
+        if now % 4_000 == 0 {
+            sequence += 1
+            assert r.offer(received_art(sequence, 0, 9), now)
+        }
+        assert r.poll(now).is_empty() && r.released(0) && !r.source_left()
+    }
+    // The first press after a rest of four seconds counts.
+    assert r.offer(received_art(sequence + 1, 0, 255), 24_000)
+    assert r.poll(24_000) == [LightingEvent.Change { index: 1, previous: 9, value: 255, top: 255 }].to_vec()
+    // One that stops is gone after ten seconds, and not before.
+    assert r.poll(33_999).is_empty() && r.released(0) && !r.source_left()
+    assert r.poll(34_000).is_empty() && !r.released(0) && r.source_left()
+}
+
+test "vj lighting: an sACN desk is lost after 2.5 seconds as before" {
+    let r = LightingReceiver.new(.Sacn, 1, [LightingChannel { coarse: .Some(1) }])?
+    assert r.offer(received_sacn(1, 1, 100, 0), 1_000) && r.poll(1_000).is_empty()
+    assert r.poll(3_499).is_empty() && r.released(0) && !r.source_left()
+    assert r.poll(3_500).is_empty() && !r.released(0) && r.source_left()
+}

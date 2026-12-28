@@ -38,10 +38,10 @@ test "vj lighting: one action per control turn and a fresh baseline after ArtDmx
     assert !r.offer(received_sacn(1, 1, 200, 255), 6)
     assert r.poll(50) == [LightingEvent.Change { index: 0, previous: 0, value: 99, top: 255 }].to_vec()
     assert r.poll(100).is_empty()
-    assert r.offer(received_art(1, 255, 0), 2_503) && r.poll(2_503).is_empty()
-    assert !r.offer(received_art(2, 0, 0), 2_502)
-    assert r.offer(received_art(2, 0, 0), 2_504)
-    assert r.poll(2_505) == [LightingEvent.Change { index: 0, previous: 255, value: 0, top: 255 }].to_vec()
+    assert r.offer(received_art(1, 255, 0), 3 + ART_SOURCE_LOSS_MS) && r.poll(3 + ART_SOURCE_LOSS_MS).is_empty()
+    assert !r.offer(received_art(2, 0, 0), 2 + ART_SOURCE_LOSS_MS)
+    assert r.offer(received_art(2, 0, 0), 4 + ART_SOURCE_LOSS_MS)
+    assert r.poll(5 + ART_SOURCE_LOSS_MS) == [LightingEvent.Change { index: 0, previous: 255, value: 0, top: 255 }].to_vec()
 }
 
 test "vj lighting: blackout passes only a fresh complete low channel" {
@@ -51,7 +51,8 @@ test "vj lighting: blackout passes only a fresh complete low channel" {
     assert r.released(0) && !r.released(1)
     assert r.offer(received_art(2, 128, 0), 1) && r.poll(1).len() == 1 && !r.released(0)
     assert r.offer(received_art(3, 0, 0), 2) && r.poll(2).len() == 1 && r.released(0)
-    assert r.poll(2 + DMX_SOURCE_LOSS_MS).is_empty() && !r.released(0)
+    assert r.poll(1 + ART_SOURCE_LOSS_MS).is_empty() && r.released(0)
+    assert r.poll(2 + ART_SOURCE_LOSS_MS).is_empty() && !r.released(0)
 }
 
 test "vj lighting: sACN priority handoff and return cannot manufacture button edges" {

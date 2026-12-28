@@ -101,6 +101,8 @@ test "lighting order: a console's mute stands that came last, though it equals t
                 LightingQueue.offer([ll_order(1, true, 1)], now)
                 now += 5
                 ControlSurface.poll_once(now)
+                // The desk's mute is on its way, so the queue is served.
+                assert freemix.ingress.Authority.waiting().is_some()
                 LightingQueue.offer([ll_order(1, false, 1)], now)
                 now += 5
                 ControlSurface.poll_once(now)

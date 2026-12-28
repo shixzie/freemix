@@ -16,6 +16,6 @@ test "vj lighting: a receiver tells once that its source was lost, replaced or l
     // Gone and back between two polls.
     let art = LightingReceiver.new(.ArtNet, 1, [LightingChannel { coarse: .Some(1) }])?
     assert art.offer(received_art(1, 5, 0), 1) && art.poll(1).is_empty()
-    assert art.offer(received_art(1, 6, 0), 1 + DMX_SOURCE_LOSS_MS) && art.poll(1 + DMX_SOURCE_LOSS_MS).is_empty()
+    assert art.offer(received_art(1, 6, 0), 1 + ART_SOURCE_LOSS_MS) && art.poll(1 + ART_SOURCE_LOSS_MS).is_empty()
     assert art.source_left() && !art.source_left()
 }

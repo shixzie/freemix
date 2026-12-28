@@ -71,7 +71,7 @@ test "lighting: the gate requires a live low signal from the granted peer, never
         assert lighting_datagram(mut plan.ports[0], peer, bytes, 3)
         assert !lighting_controls(mut plan.ports, 4)
         assert !lighting_datagram(mut plan.ports[0], peer, bytes, 5)
-        assert lighting_controls(mut plan.ports, 3 + freemix.network.DMX_SOURCE_LOSS_MS)
+        assert lighting_controls(mut plan.ports, 3 + freemix.network.ART_SOURCE_LOSS_MS)
     }
 }
 
