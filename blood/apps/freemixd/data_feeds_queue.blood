@@ -543,8 +543,7 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
             if m.closed { return FeedPushAnswer.Unavailable }
             // No push signed before this run can carry a stamp past `opened`,
             // so a restart does not make old requests good again.
-            if stamp <= opened || stamp > wall_ms.saturating_add(FEED_PUSH_AHEAD_MS) ||
-                stamp < wall_ms.saturating_sub(FEED_PUSH_AGE_MS) { return FeedPushAnswer.OutOfWindow }
+            if stamp <= opened || !feed_push_fresh(stamp, wall_ms) { return FeedPushAnswer.OutOfWindow }
             let gate = m.gates[at]
             if stamp <= gate.stamp { return FeedPushAnswer.Replayed }
             if gate.waiting { return FeedPushAnswer.TooSoon }

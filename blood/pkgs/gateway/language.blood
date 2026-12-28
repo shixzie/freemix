@@ -64,13 +64,13 @@ pub fn localized_start_page(ca: bool, wanted: str) -> http.Response needs { free
     with_text(page, text.replace("</header>", "${links}</header>"))
 }
 
-/// `PairedBrowser` with loaded languages.
-pub layer LocalizedBrowser: http.App needs {
+/// `PairedBrowser` with loaded languages. `store` is a [[session_table]], which
+/// what guards the server may look into with [[signed_in]].
+pub layer LocalizedBrowser(store: std.sync.Shared<std.sync.Mutex<Vec<Session>>>): http.App needs {
     http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi, freemix.catalog.Catalogs,
     freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock, std.sys.Random,
     freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ShowHost, TallyDesk, WebPreviews
 } {
-    let store: std.sync.Mutex<Vec<Session>> = std.sync.Mutex.new([])
     let room: std.sync.Mutex<RoomDesk> = room_desk()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {

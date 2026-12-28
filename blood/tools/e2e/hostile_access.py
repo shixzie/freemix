@@ -309,6 +309,11 @@ def unread(path, extra=b"", size=900000):
 paths = ["/api/switch/cut", "/api/overlays", "/login", "/logout", "/action", "/titles/action", "/mixer/action", "/titles/preview", "/v1/pair", "/v1/data/x", "/v1/telestrator", "/draw/ink", "/no-such-path"]
 seen = {p: unread(p) for p in paths}
 check("a stranger's large body is refused by its header on every path", all(s in (401, 403, 404, 413) for s in seen.values()), seen)
+# Just below the limit of each route, where no length refuses it. No answer (0) means that the daemon waits for the body.
+within = {"/titles/action": 90000, "/titles/preview": 90000, "/desk/do": 8000, "/draw/ink": 8000, "/v1/data/x": 200000, "/v1/social/zoom/x": 60000}
+for name, extra in (("no cookie", b""), ("made-up cookies", b"Cookie: __Host-freemix=" + b"a" * 64 + b"; __Host-freemix-device=fmd1_" + b"b" * 43 + b"\r\n")):
+    seen = {p: unread(p, extra, size) for p, size in within.items()}
+    check("a stranger's body within a route's limit is refused by its header, with " + name, all(s in (401, 403, 404) for s in seen.values()), seen)
 
 # ---------------------------------------------------------------- places at the web port
 

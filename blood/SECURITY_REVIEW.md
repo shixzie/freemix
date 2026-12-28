@@ -85,7 +85,8 @@ webhooks (HTTPS only; private addresses only with `allow_private`), data feeds, 
 |---|---|---|
 | Web without TLS (loopback) | 10,000 connections; a request must arrive within 60 s, the answer be read within 30 s; body 1 MiB where a route names no smaller one | `MAX_CONNS`, `Config` in Blood's `http` package |
 | Web with TLS | 96 connections, 64 per address, 16 per address that have said nothing; handshake 5 s, first request 10 s; 80 new ones at once per address, then 8 a second; a connection ends after 1 h, a dead session after 10 min | `SecureLimits`, `apps/freemixd/tls_limits.blood` |
-| Web, before sign-in | body 4,096 bytes and not chunked. Title forms (98,304) and the desk form (8,192) may be larger, see 8 | `STRANGER_BODY_BYTES`, `apps/freemixd/guest_gate.blood`; `form_limit`, `pkgs/gateway/gateway.blood` |
+| Web, before sign-in | body 4,096 bytes and not chunked. Title forms (98,304), the desk form (8,192) and strokes (8,192) may be larger only with the cookie of a session or a paired device that counts, judged before the body is read | `STRANGER_BODY_BYTES`, `apps/freemixd/guest_gate.blood`; `form_limit`, `pkgs/gateway/gateway.blood` |
+| Signed pushes, `/v1/data` | 262,144 bytes. More than 4,096 is read only where data feeds are on, with a signature of the right length, a time within the window and no header of a browser. The signature covers the body, so whoever makes up such headers can have that much held until it is judged. An unknown source is not refused sooner, since that would tell its name from others | `MAX_FEED_PUSH_BYTES`; `push_gate`, `apps/freemixd/data_feeds_push.blood` |
 | Web sign-in | 5 different wrong tokens per address (IPv6: per /64) a minute, then 429 even for a right one. A token that already worked from there goes on. 1,024 guesses are remembered | `ATTEMPTS_PER_CLIENT`, `MAX_GUESSES`, `pkgs/web_access` |
 | Pairing | 5 a minute per address, 100 from everybody; a code has six digits and lives two minutes | `ATTEMPTS_TOTAL`, `pkgs/web_access/limits.blood` |
 | Web sessions | 64, of them 32 per token | `LIMIT`, `pkgs/gateway/session.blood` |
@@ -225,7 +226,7 @@ State on 24 December, 18:50Z. "Commit" is what the message of `195882b6` names a
 | Well-known default tokens | commit | **closed** in the tree: refused, the daemon makes its own |
 | A paired device's web token works at the control port | commit | **closed** in the tree: a wrong token there |
 | vMix TCP has no sign-in | commit | **open by design**: loopback only, limits, `--vmix-tcp-role` |
-| Web routes hold bodies of 1 MiB before sign-in | commit | **mostly closed**: 4,096 bytes; forms of `/titles/action` and `/titles/preview` up to 98,304 |
+| Web routes hold bodies of 1 MiB before sign-in | commit | **closed** in the tree for everything with a sign-in: 4,096 bytes, larger forms only with a session or a paired device. **Open by design** for signed pushes, up to 262,144 bytes while data feeds are on, see 3.2 |
 | A guest's offer can aim small UDP probes at addresses of the guest's choice, every 400 ms for 15 s | commit | **closed** in the tree since about 18:30Z, by `g2-rtc`: `pkgs/guest_media/guest_probe_hostile_tests.blood`. Not in the builds that section 7 attacked |
 | A playlist or redirect of a web stream can point at inner addresses, cloud metadata among them | `g3-stats` | **closed** in the tree since 18:22Z: `apps/freemixd/stream_gate.blood` judges each connection. RTSP redirects do not pass it, and a playlist can still make FFmpeg send a bare `CONNECT` line to an inner address |
 | FFmpeg decodes strangers' media as the daemon's account | this document | **open**, no owner |

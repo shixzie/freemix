@@ -8,6 +8,51 @@ priv fn feed_reply(status: u16, state: str) -> http.Response {
         .with_header("X-Content-Type-Options", "nosniff")
 }
 
+/// No program that pushes data sends one of these; every browser does.
+priv fn sent_by_browser(req: http.Request) -> bool {
+    req.header("Origin").is_some() || req.header("Cookie").is_some() || req.header("Sec-Fetch-Site").is_some()
+}
+
+/// Whether a push was stamped near enough to now.
+priv fn feed_push_fresh(stamp: u64, wall_ms: u64) -> bool {
+    stamp <= wall_ms.saturating_add(FEED_PUSH_AHEAD_MS) && stamp >= wall_ms.saturating_sub(FEED_PUSH_AGE_MS)
+}
+
+/// Which doors for signed pushes are open in this run.
+@derive(Copy)
+priv struct PushDoors { feeds: bool = false }
+
+// Never inlined, so that `serve_listeners`, which mounts everything, does not grow by it.
+@inline(never)
+priv fn push_doors() -> PushDoors needs { DataFeeds } {
+    PushDoors { feeds: DataFeeds.enabled() }
+}
+
+/// None for a path that takes no signed push now.
+priv fn push_door(path: str, doors: PushDoors) -> Option<PushDoor> {
+    if doors.feeds && path.starts_with(FEED_PUSH_PATH) { return .Some(.Feed) }
+    .None
+}
+
+@derive(Copy, Eq)
+priv enum PushDoor { Feed }
+
+/// The refusal that the headers of a push alone call for, or None to read its body. The proof is a
+/// signature over the body, so only its length can be judged yet. That the source is unknown is not said
+/// here: the answer would come before the body, and so tell the names of sources from others.
+priv fn push_gate(req: http.Request, door: PushDoor, wall_ms: u64) -> Option<http.Response> {
+    if sent_by_browser(req) { return .Some(feed_reply(403, "forbidden")) }
+    let zoom = req.header("x-zm-signature") ?? ""
+    if !zoom.is_empty() {
+        if zoom.len() != 67 || !zoom.starts_with("v0=") { return .Some(feed_reply(401, "unauthorized")) }
+        if freemix.data.zoom_hook_fresh(req.header("x-zm-request-timestamp") ?? "", wall_ms) { return .None }
+    } else {
+        if (req.header("X-FreeMix-Signature") ?? "").len() != 64 { return .Some(feed_reply(401, "unauthorized")) }
+        if feed_push_fresh(std.num.parse_u64(req.header("X-FreeMix-Timestamp") ?? "") ?? 0, wall_ms) { return .None }
+    }
+    .Some(feed_reply(409, "timestamp_out_of_window"))
+}
+
 /// `POST /v1/data/{source}` for signed updates. It takes no cookie, bearer
 /// token or paired device, and refuses anything a browser sent, so another
 /// site cannot drive it. Mount it inside `WebBoundary`, which checks Host.
@@ -21,9 +66,7 @@ pub layer DataPush: http.App needs { http.App, DataFeeds, std.sys.Clock } {
         let path = std.bytes.to_str(req.path()) ?? ""
         if !path.starts_with(FEED_PUSH_PATH) || !DataFeeds.enabled() { return http.App.handle(mut req) }
         if req.method() != .Post { return http.Response.wrong_method("POST") }
-        if req.header("Origin").is_some() || req.header("Cookie").is_some() || req.header("Sec-Fetch-Site").is_some() {
-            return feed_reply(403, "forbidden")
-        }
+        if sent_by_browser(req) { return feed_reply(403, "forbidden") }
         let source: str = path[FEED_PUSH_PATH.len()..path.len()].clone()
         if req.header("x-zm-signature") is .Some(signed) {
             let (now_ms, wall_ms) = zoom_clock()
