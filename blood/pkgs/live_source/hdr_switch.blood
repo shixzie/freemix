@@ -20,19 +20,35 @@ priv fn turns_hdr(mut s: Source) -> bool {
     false
 }
 
+/// Tells the second connection of a source, if it has one. It may take over before the first one is opened again, so
+/// one that does the wrong thing is itself opened again, in the time it has left.
+priv fn turn_relief(mut t: Table, of: u64, unconverted: bool) needs { freemix.process.Processes } {
+    for j in 0..t.sources.len() {
+        let .For { id, was, until, .. } = t.sources[j].relief else { continue }
+        if id != of { continue }
+        t.sources[j].spec.hdr_unconverted = unconverted
+        if !turns_hdr(mut t.sources[j]) { continue }
+        move_to(mut t.sources[j], mut t.dead, 0, 0)
+        t.sources[j].relief = .For { id, was, since: 0, until }
+    }
+}
+
 priv fn switch_hdr(mut t: Table, id: u64, unconverted: bool) needs { freemix.process.Processes, std.sys.Fs, FileBirths } {
     let i: u64 = 0
     while i < t.sources.len() && t.sources[i].id != id { i += 1 }
     if i == t.sources.len() || t.sources[i].spec.hdr_unconverted == unconverted { return }
     t.sources[i].spec.hdr_unconverted = unconverted
     if !turns_hdr(mut t.sources[i]) {
-        // The second connection of this source, if it has one, takes over with its own spec.
-        for s in mut t.sources { if s.relief is .For { id: of, .. } && of == id { s.spec.hdr_unconverted = unconverted } }
+        turn_relief(mut t, id, unconverted)
         return
     }
     if is_live(t.sources[i]) {
-        // A lost stream learns of it when it is opened again, and no sooner for this.
-        if t.sources[i].stage == .Stopped || waits_after_fault(t.sources[i]).is_some() { return }
+        // A lost stream is opened again when it would have been without this. Until then, and for good if it has no try
+        // left, its second connection is all there is.
+        if t.sources[i].stage == .Stopped || waits_after_fault(t.sources[i]).is_some() {
+            turn_relief(mut t, id, unconverted)
+            return
+        }
         drop_relief(mut t, id)
         let tries = t.sources[i].attempts
         move_to(mut t.sources[i], mut t.dead, 0, 0)

@@ -5,6 +5,7 @@ pub const INPUT_GROUP_USAGE: str = "input categories ID~NAME... | categories - |
 pub const SOURCE_USAGE: str = "SOURCE = solid:RRGGBBAA[:HZ] | bars[:HZ] | media:asset://FILE | image:asset://FILE | device:KEY | system-audio:KEY | network:URL | replay | program-feed | preview-feed (that bus one picture earlier) | scene:SCENE_ID (add only) | virtual:INPUT_ID (add only) | admission:ID (from remote sources) | sequence:asset://DIR/F_0001.png[:OPTION...] | slideshow:asset://FOLDER[:OPTION...] | slides:asset://A.png,asset://B.png...[:OPTION...]"
 
 pub const INPUT_LOOK_USAGE: str = "input look ID [crop=X,Y,WIDTH,HEIGHT|none] [place=X,Y,WIDTH,HEIGHT|none] [mask=X,Y,WIDTH,HEIGHT|none] [camera=PAN,TILT[,ZOOM]|none] [opacity=0..255] [effects=EFFECT[,EFFECT...]|none], only for a virtual input, in project pixels. EFFECT is levels:BLACK:WHITE, brightness_contrast:BRIGHTNESS:CONTRAST, saturation:AMOUNT, sharpen:AMOUNT, flip:0|1:0|1, deinterlace:0..3 or blur:PIXELS"
+pub const HDR_USAGE: str = "input hdr ID convert|unconverted, on air without asking: the last picture stands, without sound, until the source runs again"
 pub const SLIDE_PACE_USAGE: str = "input slide-pace ID [transition=cut|fade|wipe|slide] [transition-frames=N] [slide-frames=N] [thumbnails=auto|on|off], only for a slideshow"
 
 priv fn nibble(byte: u8) -> u8 fails { Usage } {

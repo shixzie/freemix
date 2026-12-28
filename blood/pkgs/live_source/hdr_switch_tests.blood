@@ -147,3 +147,47 @@ test "hdr switch: a run goes on where the choice does not change its picture, an
         Sources.close(id)?
     } }
 }
+
+test "hdr switch: a lost stream does not come back converted through the second connection that is warming up" {
+    // With a try left, and with none, where the second connection is all there is.
+    for tries in [4u64, 0] {
+        provide { Told } { provide { Sources.Ffmpeg } {
+            std.sys.Fs.create_dir("/tmp")?
+            let id = Sources.open(url_spec("srt://h:1", tries))?
+            wide_later(1)
+            let first = ScreenScript.running("ffmpeg")
+            ScreenScript.say(first, HLG_LINE)
+            for _ in 0..3 { Sources.poll(0) }
+            end_table(ScreenScript.running("ffmpeg"), table_bytes(HLG_WIDE))?
+            assert (ScreenScript.note(first) ?? "").contains("haldclut")
+            send_pictures(first, 40, 1)
+            ScreenScript.say(first, "freemix_fields=steady")
+            wide_later(1000)
+            let ask = ScreenScript.running("ffmpeg")
+            assert ask != first && ScreenScript.args(ask).contains("-filters")
+            ScreenScript.send(ask, std.bytes.of_str(HAS_FILTERS))
+            ScreenScript.finish(ask, "", 0)
+            for _ in 0..3 { Sources.poll(0) }
+            let second = ScreenScript.running("ffmpeg")
+            ScreenScript.say(second, HLG_LINE)
+            for _ in 0..3 { Sources.poll(0) }
+            assert second != first && (ScreenScript.note(second) ?? "").contains("haldclut")
+            ScreenScript.finish(first, last_words("", "Connection reset by peer"), 152)
+            wide_later(1)
+            assert ScreenScript.live() == 1 && Sources.status(id)?.generation == 1
+            Sources.set_hdr(id, true)
+            wide_later(1)
+            let third = ScreenScript.running("ffmpeg")
+            assert third != second && third != 0
+            ScreenScript.say(third, HLG_LINE)
+            for _ in 0..3 { Sources.poll(0) }
+            let chain = ScreenScript.note(third) ?? ""
+            assert chain.starts_with("bwdif=") && !chain.contains("haldclut")
+            send_pictures(third, 3, 7)
+            let status = Sources.status(id)?
+            assert status.state == .Playing && status.generation == 2 && status.hdr == .Some(.SwitchedOff)
+            assert ScreenScript.running("ffmpeg") == third && ScreenScript.live() == 1
+            Sources.close(id)?
+        } }
+    }
+}

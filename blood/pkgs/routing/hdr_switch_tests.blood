@@ -8,6 +8,8 @@ test "hdr switch: the console says convert or unconverted for one input, and the
         assert (try parse(std.text.split_whitespace("input ${bad}"))).is_err()
     }
     assert INPUT_USAGE.contains("hdr ID convert|unconverted")
+    // The console does not ask before it stops a picture on air, so it says so.
+    assert HDR_USAGE.starts_with("input hdr ID convert|unconverted, ") && HDR_USAGE.contains("the last picture stands, without sound")
     let row = freemix.protocol.InputStatus { input, name: "Film", lifecycle: freemix.protocol.InputLifecycleStatus {
         category: "", color_label: "none", paused: false, closed: false, offline: .None } }
     assert !catalogue_text([row.clone()], []).contains("hdr")

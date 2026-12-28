@@ -45,6 +45,8 @@ priv struct StingerLoad {
     measured: u64 = 0
     /// How the clip was opened, for its later passes.
     spec: Option<freemix.live_source.SourceSpec> = .None
+    /// What its reader did with HDR. See `follow_clip_hdr`.
+    hdr: Option<freemix.live_source.HdrView> = .None
     /// Pictures in memory of a clip that is not kept whole, else 0. See stinger_roll.blood.
     head: u64 = 0
     passes: Vec<StingerPass> = []
@@ -195,6 +197,8 @@ priv fn open_stinger(show: freemix.engine.ShowState, feeds: [Feed], mut clip: St
         }
         spec.require_video = true
         spec.buffer_frames = 4
+        // The complete copy for a pad joins a head and passes that are there already, so it is read as they were.
+        spec.hdr_unconverted = if clip.head > 0 && clip.spec is .Some(first) { first.hdr_unconverted } else { show.inputs[i].lifecycle.hdr_unconverted }
         // Kept if the reader is refused too: it says how much room the reader needs.
         clip.spec = .Some(spec.clone())
         return freemix.live_source.Sources.open(spec)?
@@ -230,6 +234,7 @@ priv fn release_old_preloads(mut live: MediaState, show: freemix.engine.ShowStat
             !(show.clip_grid is .Some(g) && g.setup.uses(input.value)) {
             withdraw_grid_read(mut live.stingers.loads[i], mut live.stingers.bytes)
         }
+        follow_clip_hdr(mut live, show, i)
         i += 1
     }
 }
@@ -372,6 +377,7 @@ priv fn pump_stingers(mut pool: StingerPool, mut video: freemix.live_video.Cache
         let .Some(id) = clip.reader else { continue }
         let result = try load_blocks(mut clip, mut pool.bytes, id)
         if result is .Ok(false) { return }
+        if result is .Ok(true) && (try freemix.live_source.Sources.status(id)) is .Ok(status) { clip.hdr = status.hdr }
         close_clip_reader(mut clip)
         if result is .Ok(true) && !current_movie(feeds, clip) { result = .Err(.NotFound) }
         if clip.head > 0 {

@@ -129,7 +129,7 @@ priv fn merge_details(view: freemix.studio_admin.OutputView, base: InputDraft, m
 }
 
 priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.protocol.InputStatus,
-    lang: freemix.ui.GuideLanguage = .En) -> str {
+    lang: freemix.ui.GuideLanguage = .En, brief: bool = false) -> str {
     if !view.online { return freemix.ui.guide_text("Unknown while offline", "Desconocido sin conexión").pick(lang) }
     let s = row.lifecycle
     let parts: Vec<str> = []
@@ -142,7 +142,7 @@ priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.pro
     } else if s.preparing { parts.push(freemix.ui.guide_text("Preparing", "Preparando").pick(lang)) }
     else if s.without_sound == .Some(true) { parts.push(freemix.ui.guide_text("LIVE WITHOUT ITS SOUND", "EN VIVO SIN SU SONIDO").pick(lang)) }
     if s.paused { parts.push(freemix.ui.guide_text("Paused", "En pausa").pick(lang)) }
-    if s.hdr_view() is .Some(hdr) { parts.push(input_hdr_text(hdr).pick(lang)) }
+    if s.hdr_view() is .Some(hdr) { parts.push((if brief { brief_hdr_text(hdr) } else { input_hdr_text(hdr) }).pick(lang)) }
     let freeze = freeze_state_text(input_freeze_state(view, row.input.value))
     if !freeze.is_empty() { parts.push(freeze) }
     let late = input_delay_of(view, row.input.value)

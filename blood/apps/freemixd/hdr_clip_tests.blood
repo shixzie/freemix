@@ -1,0 +1,122 @@
+namespace freemixd_main
+
+// The HDR choice in the clips of Stingers and pads, through the real loader over the scripted decoder of
+// stinger_paging_tests.blood. The first movie is HDR, the second is not.
+
+priv service HdrReelNotes {
+    fn note_reel(id: u64, movie: u8, whole: bool, unconverted: bool)
+    fn reel_view(id: u64) -> Option<freemix.live_source.HdrView>
+    /// The readers of one movie since the last question about it: whether with its sound, so the clip itself and not a
+    /// pass, and with which choice.
+    fn reels(movie: u8) -> Vec<(bool, bool)>
+}
+
+@derive(Copy)
+priv struct HdrReel { id: u64, movie: u8, whole: bool, unconverted: bool, told: bool = false }
+
+priv layer HdrReelBook: HdrReelNotes {
+    let all: std.sync.Mutex<Vec<HdrReel>> = std.sync.Mutex.new([])
+    fn note_reel(id: u64, movie: u8, whole: bool, unconverted: bool) { all.with { mut list => list.push(HdrReel { id, movie, whole, unconverted }) } }
+    fn reel_view(id: u64) -> Option<freemix.live_source.HdrView> { all.with { mut list => hdr_reel_view(list, id) } }
+    fn reels(movie: u8) -> Vec<(bool, bool)> { all.with { mut list => hdr_reels(mut list, movie) } }
+}
+
+priv fn hdr_reel_view(list: [HdrReel], id: u64) -> Option<freemix.live_source.HdrView> {
+    for reel in list {
+        if reel.id == id && reel.movie == 0 { return if reel.unconverted { .Some(.SwitchedOff) } else { .Some(.Mapped) } }
+    }
+    .None
+}
+
+priv fn hdr_reels(mut list: Vec<HdrReel>, movie: u8) -> Vec<(bool, bool)> {
+    let out: Vec<(bool, bool)> = []
+    for reel in mut list {
+        if reel.movie != movie || reel.told { continue }
+        reel.told = true
+        out.push((reel.whole, reel.unconverted))
+    }
+    out
+}
+
+/// Writes down what is opened, and says what the real reader would say of HDR.
+priv layer HdrReels: freemix.live_source.Sources needs { freemix.live_source.Sources, HdrReelNotes } {
+    fn open(spec: freemix.live_source.SourceSpec) -> u64 fails { freemix.live_source.SourceError } {
+        let id = freemix.live_source.Sources.open(spec)?
+        HdrReelNotes.note_reel(id, reel_number(spec), spec.audio, spec.hdr_unconverted)
+        id
+    }
+    fn status(id: u64) -> freemix.live_source.SourceStatus fails { freemix.live_source.SourceError } {
+        let status = freemix.live_source.Sources.status(id)?
+        status.hdr = HdrReelNotes.reel_view(id)
+        status
+    }
+    ..
+}
+
+priv fn hdr_choose(mut r: ReelRig, unconverted: bool) {
+    for row in mut r.show.inputs { row.lifecycle.hdr_unconverted = unconverted }
+}
+
+test "hdr clips: a Stinger is read again with its passes when the choice changes, but not during its take, and SDR never" {
+    provide { InputTestHost, ReelDecoder, HdrReelBook } { provide { HdrReels } { provide { StingerPasses.Live } {
+        let r = reel_rig(2)?
+        assert reel_settle(mut r, 2)
+        assert HdrReelNotes.reels(0) == [(true, false), (false, false)].to_vec()
+        assert HdrReelNotes.reels(1) == [(true, false), (false, false)].to_vec()
+        hdr_choose(mut r, true)
+        reel_tick(mut r, 1)
+        // The old pictures are gone at once, so no take shows them.
+        assert r.show.switcher.stingers[0].preload_state != .Ready && r.show.switcher.stingers[1].preload_state == .Ready
+        assert reel_settle(mut r, 2)
+        assert HdrReelNotes.reels(0) == [(true, true), (false, true)].to_vec()
+        for _ in 0..5 { reel_tick(mut r, 1) }
+        assert HdrReelNotes.reels(0).is_empty() && HdrReelNotes.reels(1).is_empty()
+        // During a take every picture comes, from the readers it has.
+        reel_fire(mut r, 1, 1)
+        for n in 0..60u64 {
+            if n == 10 { hdr_choose(mut r, false) }
+            reel_tick(mut r, 1)
+            assert reel_shown(r, 0, n) == (n, 1u8, 0u8)
+        }
+        for reel in HdrReelNotes.reels(0) { assert reel == (false, true) }
+        for _ in 0..3 { reel_tick(mut r, 1) }
+        assert r.show.switcher.stingers[0].preload_state != .Ready
+        assert reel_settle(mut r, 2)
+        assert HdrReelNotes.reels(0) == [(true, false), (false, false)].to_vec() && HdrReelNotes.reels(1).is_empty()
+        // The complete copy that a pad asks for joins a head that is there, so it is read as that was.
+        hdr_choose(mut r, true)
+        let id = open_stinger(r.show, r.live.feeds, mut r.live.stingers.loads[0])?
+        assert HdrReelNotes.reels(0) == [(true, false)].to_vec()
+        freemix.live_source.Sources.close(id)?
+        close_stingers(mut r.live.stingers, mut r.live.video)
+        assert r.live.stingers.bytes == 0
+    } } }
+}
+
+test "hdr clips: a choice made while a clip is read counts for all of it" {
+    provide { InputTestHost, ReelDecoder, HdrReelBook } { provide { HdrReels } { provide { StingerPasses.Live } {
+        let r = reel_rig(1)?
+        for _ in 0..3 { reel_tick(mut r, 1) }
+        assert HdrReelNotes.reels(0) == [(true, false)].to_vec() && r.live.stingers.loads[0].report.frames > 0
+        hdr_choose(mut r, true)
+        assert reel_settle(mut r, 1)
+        assert HdrReelNotes.reels(0) == [(true, true), (false, true)].to_vec()
+        let load = r.live.stingers.loads[0]
+        assert load.report.frames == PAGED_FRAMES && load.report.bytes == 8 * PAGED_BYTES + 2 * 48_000 * 8 && r.live.stingers.bytes == load.report.bytes
+    } } }
+}
+
+test "hdr clips: a pad is read again too, and can start once it is" {
+    provide { InputTestHost, ReelDecoder, HdrReelBook } { provide { SmallReels } { provide { HdrReels, StingerPasses.Off } {
+        let r = reel_rig(2)?
+        room_unslot(mut r.show)
+        room_pads(mut r.show, [0, 1])
+        room_ticks(mut r, 10)
+        assert room_all_but(r, [0, 1], .None) && HdrReelNotes.reels(0) == [(true, false)].to_vec()
+        let held = r.live.stingers.bytes
+        hdr_choose(mut r, true)
+        room_ticks(mut r, 10)
+        assert HdrReelNotes.reels(0) == [(true, true)].to_vec() && HdrReelNotes.reels(1) == [(true, false)].to_vec()
+        assert room_all_but(r, [0, 1], .None) && r.live.stingers.bytes == held && r.live.video.stinger_count() == 2
+    } } }
+}

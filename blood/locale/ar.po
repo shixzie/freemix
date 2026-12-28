@@ -7497,6 +7497,10 @@ msgctxt "cli.fcac80aaf412"
 msgid "input look ID [crop=X,Y,WIDTH,HEIGHT|none] [place=X,Y,WIDTH,HEIGHT|none] [mask=X,Y,WIDTH,HEIGHT|none] [camera=PAN,TILT[,ZOOM]|none] [opacity=0..255] [effects=EFFECT[,EFFECT...]|none], only for a virtual input, in project pixels. EFFECT is levels:BLACK:WHITE, brightness_contrast:BRIGHTNESS:CONTRAST, saturation:AMOUNT, sharpen:AMOUNT, flip:0|1:0|1, deinterlace:0..3 or blur:PIXELS"
 msgstr "input look ID [crop=X,Y,WIDTH,HEIGHT|none] [place=X,Y,WIDTH,HEIGHT|none] [mask=X,Y,WIDTH,HEIGHT|none] [camera=PAN,TILT[,ZOOM]|none] [opacity=0..255] [effects=EFFECT[,EFFECT...]|none], للدخل الافتراضي فقط، ببكسلات المشروع. EFFECT هو levels:BLACK:WHITE, brightness_contrast:BRIGHTNESS:CONTRAST, saturation:AMOUNT, sharpen:AMOUNT, flip:0|1:0|1, deinterlace:0..3 أو blur:PIXELS"
 
+msgctxt "cli.88622dfe239c"
+msgid "input hdr ID convert|unconverted, on air without asking: the last picture stands, without sound, until the source runs again"
+msgstr "input hdr ID convert|unconverted، على الهواء دون سؤال: تثبت آخر صورة دون صوت حتى يعمل المصدر من جديد"
+
 msgctxt "cli.2e8bd60fbd6a"
 msgid "input slide-pace ID [transition=cut|fade|wipe|slide] [transition-frames=N] [slide-frames=N] [thumbnails=auto|on|off], only for a slideshow"
 msgstr "input slide-pace ID [transition=cut|fade|wipe|slide] [transition-frames=N] [slide-frames=N] [thumbnails=auto|on|off], لعرض الشرائح فقط"
@@ -19953,9 +19957,9 @@ msgctxt "studio.5f68d8330639"
 msgid "Convert HDR or not"
 msgstr "تحويل HDR أو عدمه"
 
-msgctxt "studio.6f2d83b200bf"
-msgid "Shows HDR of this input as it is, flat and pale, or converts it for the show. Converting takes much processor time. The source starts again."
-msgstr "يعرض HDR لهذا المدخل كما هو، باهتًا وقليل التباين، أو يحوّله للعرض. يستهلك التحويل كثيرًا من المعالج. يبدأ المصدر من جديد."
+msgctxt "studio.c9a862d5a84f"
+msgid "Shows HDR of this input as it is, flat and pale, or converts it for the show. Converting takes much processor time. The source starts again. On air, press twice."
+msgstr "يعرض HDR لهذا المدخل كما هو، باهتًا وقليل التباين، أو يحوّله للعرض. يستهلك التحويل كثيرًا من المعالج. يبدأ المصدر من جديد. اضغط مرتين إن كان على الهواء."
 
 msgctxt "studio.a8d808ba7662"
 msgid "Freeze or unfreeze input"
@@ -22312,6 +22316,14 @@ msgstr "HDR تلقائي"
 msgctxt "studio.a47dfa93a653"
 msgid "HDR not converted: switched off for this input"
 msgstr "HDR غير محوَّل: التحويل مُعطَّل لهذا المدخل"
+
+msgctxt "studio.ed3b4f4ed058"
+msgid "HDR converted"
+msgstr "HDR محوَّل"
+
+msgctxt "studio.ce4778c8848e"
+msgid "HDR not converted"
+msgstr "HDR غير محوَّل"
 
 msgctxt "studio.47e65213ef4d"
 msgid "HDR, converted"
@@ -24984,6 +24996,14 @@ msgstr "المشهد {value}"
 msgctxt "studio.b916b1b92f55"
 msgid "admitted source {admission}"
 msgstr "المصدر المصرّح به {admission}"
+
+msgctxt "studio.3ee765989e03"
+msgid "Press Confirm. On air the picture stands still, without sound, until the source runs again: a moment for a movie, for a stream until it has connected."
+msgstr "اضغط تأكيد. على الهواء تثبت الصورة دون صوت حتى يعمل المصدر من جديد: لحظة للفيلم، وحتى اكتمال الاتصال للبث."
+
+msgctxt "studio.8e09d33d1321"
+msgid "Press Confirm. On air the picture stands still, without sound, until the source runs again. The first conversion takes seconds longer, at most 20."
+msgstr "اضغط تأكيد. على الهواء تثبت الصورة دون صوت حتى يعمل المصدر من جديد. يستغرق التحويل الأول بضع ثوانٍ إضافية، 20 على الأكثر."
 
 msgctxt "studio.5bb2dc1ef10f"
 msgid "Confirm picture and effects on input {value}. This can change Program."
