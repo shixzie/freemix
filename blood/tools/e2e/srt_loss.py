@@ -82,7 +82,7 @@ def round_(show, name, path):
         name, after["pictures"] - before["pictures"], still, when, lost, got, sent, after["damaged"] - before["damaged"]), flush=True)
     rr.check("%s: the pictures never stand still for %.0f s" % (name, STILL), still < STILL, "%.1f s" % still)
     rr.check("%s: the first connection lasts" % name, lost == 0, "%d lost" % lost)
-    return got, sent
+    return got, sent, after["damaged"] - before["damaged"]
 
 
 def main():
@@ -91,10 +91,12 @@ def main():
         print("info %s" % subprocess.run(["ffmpeg", "-version"], stdout=subprocess.PIPE, text=True).stdout.split(" Copyright")[0], flush=True)
         whole, holed = rr.WORK + "/whole.ts", rr.WORK + "/holed.ts"; make(whole, holed); even(whole); even(holed)
         show = ss.Show()
-        got, sent = round_(show, "whole", whole)
+        got, sent, damaged = round_(show, "whole", whole)
         rr.check("whole: the input counted every byte of the pictures and no more", got == sent, "%d of %d" % (got, sent))
-        got, sent = round_(show, "%g %% missing" % LOSS, holed)
+        rr.check("whole: no packet is reported damaged", damaged == 0, "%d" % damaged)
+        got, sent, damaged = round_(show, "%g %% missing" % LOSS, holed)
         rr.check("%g %% missing: the input counted what arrived" % LOSS, sent * 0.97 <= got <= sent, "%d of %d" % (got, sent))
+        rr.check("%g %% missing: the damage arrived" % LOSS, damaged > 0, "%d packets reported damaged" % damaged)
         show.d.stop()
         if rr.BAD: rr.fail("%d of the checks above" % len(rr.BAD))
     except RuntimeError as why:
