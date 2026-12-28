@@ -173,6 +173,11 @@ priv fn keep_latest(mut pending: Vec<LightingWait>, order: freemix.automation.Su
     pending.push(LightingWait { order, at_ms: now_ms })
 }
 
+priv fn names_fader(faders: [freemix.automation.SurfaceFader], wanted: freemix.automation.SurfaceFader) -> bool {
+    for fader in faders { if fader == wanted { return true } }
+    false
+}
+
 /// The gain, or 1 for a mute that is on. None: no such fader.
 priv fn lighting_shown(levels: [freemix.automation.SurfaceLevel], mute: bool, fader: freemix.automation.SurfaceFader) -> Option<i32> {
     for row in levels {
@@ -186,7 +191,7 @@ priv fn lighting_shown(levels: [freemix.automation.SurfaceLevel], mute: bool, fa
 /// carried out after all, or somebody has set the same fader since, and that counts.
 priv fn lighting_compare(mut row: LightingWait, asked: [freemix.automation.SurfaceFader], levels: [freemix.automation.SurfaceLevel]) -> bool {
     let .Some((mute, fader)) = lighting_level(row.order) else { return true }
-    if !asked.contains(fader) { return true }
+    if !names_fader(asked, fader) { return true }
     let shown = lighting_shown(levels, mute, fader)
     if row.before is .Some(before) {
         if before == shown { return true }
@@ -231,7 +236,8 @@ pub layer LightingQueue.Live: LightingQueue {
                     if !look.faders.contains(fader) { look.faders.push(fader) }
                 }
             }
-            if look.faders.is_empty() { .None } else { .Some(move look) }
+            if look.faders.is_empty() { return .None }
+            .Some(move look)
         }
     }
 
@@ -254,9 +260,8 @@ pub layer LightingQueue.Live: LightingQueue {
     fn answer(expected: u64, accepted: Option<u64>) {
         state.with { mut s =>
             let sent = s.out.take()
-            if accepted.is_some() && sent is .Some(row) && !s.told.is_empty() {
-                let level = lighting_level(row.order)
-                s.told.retain { known => .Some(known) != level }
+            if accepted.is_some() && sent is .Some(row) {
+                if lighting_level(row.order) is .Some(level) { s.told.retain { known => known != level } }
             }
             if accepted == .Some(expected) || accepted == .Some(expected.saturating_add(1)) {
                 s.revision = accepted
@@ -316,7 +321,8 @@ pub layer LightingQueue.Live: LightingQueue {
         state.with { mut s =>
             s.pending.retain { w => w.order.device != device }
             // Otherwise a late `again` would bring it back.
-            if s.out is .Some(row) && row.order.device == device { s.out = .None }
+            let away = s.out is .Some(row) && row.order.device == device
+            if away { s.out = .None }
         }
     }
 
@@ -365,11 +371,11 @@ priv fn may_set_faders(caller: freemix.ingress.CallerContext, command: freemix.p
         .SelectPreview { .. } | .Cut | .Fade { .. } | .Transition { .. } | .SetFadeToBlack { .. } | .SetOverlay { .. }
             | .RenameInput { .. } | .Title { .. } | .OverlayDesk { .. } | .MultiviewSet { .. } => false,
         .Mixer { operation } => match operation {
-            .Strip { input, .. } => faders.contains(.Strip(freemix.types.InputId { value: input.value })),
-            .Bus { bus, .. } => faders.contains(.Bus(freemix.types.BusId { value: bus.value })),
-            .Master { .. } => faders.contains(.Master),
-            .Aux { aux, .. } => faders.contains(.Aux(aux)),
-            .Group { group, .. } => faders.contains(.Group(group)),
+            .Strip { input, .. } => names_fader(faders, .Strip(freemix.types.InputId { value: input.value })),
+            .Bus { bus, .. } => names_fader(faders, .Bus(freemix.types.BusId { value: bus.value })),
+            .Master { .. } => names_fader(faders, .Master),
+            .Aux { aux, .. } => names_fader(faders, .Aux(aux)),
+            .Group { group, .. } => names_fader(faders, .Group(group)),
             _ => false,
         },
         _ => true,
