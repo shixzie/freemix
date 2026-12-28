@@ -735,6 +735,10 @@ priv fn commit(mut s: OutputSession, batch: freemix.protocol.DurableEventBatch, 
     commit_editors(mut s, work, batch.cursor.server, revision, now_ms)
 }
 
+priv fn refusal_words(label: str, code: str, why: str) -> str {
+    if code == "outcome_unknown" { "${label} UNCONFIRMED: ${why}. Check the state before repeating it." } else { "${label}: refused, ${why}" }
+}
+
 priv fn receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
     let .Some(sent) = s.sent.clone() else { return }
     if freemix.client.command_result_id(result) != sent.id { return }
@@ -777,8 +781,7 @@ priv fn receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
             let why = if code == "revision_conflict" { "the show changed; check it and try again" }
                 else if sent.title { title_refusal_text(issue) } else { message.clone() }
             // A drag that is overtaken is retried by its page.
-            let words = if code == "outcome_unknown" { "${label} UNCONFIRMED: ${why}. Check the state before repeating it." } else { "${label}: refused, ${why}" }
-            if !sent.quiet || code != "revision_conflict" { say(mut s, .Warn, words) }
+            if !sent.quiet || code != "revision_conflict" { say(mut s, .Warn, refusal_words(label, code, why)) }
             file_receipt(mut s, sent.tag, if code == "revision_conflict" { .Stale } else { .Refused { issue, reason: why } })
         }
     }
