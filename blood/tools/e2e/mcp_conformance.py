@@ -552,7 +552,7 @@ def every_answer(rows):
     write("mixes.tbarStart", mix=2, effect="fade")
     write("mixes.tbarMove", mix=2, position=5000)
     halfway = ok("mixes.list")["items"]
-    check("a held T-bar shows its place", [m["tbar"] for m in halfway if m["mix"] == 2] == [{"effect": "fade", "position": 5000}], halfway)
+    check("a held T-bar shows its place", [m.get("tbar", "absent") for m in halfway if m["mix"] == 2] == [{"effect": "fade", "position": 5000}], halfway)
     write("mixes.tbarFinish", mix=2)
     after = [m for m in ok("mixes.list")["items"] if m["mix"] == 2][0]
     check("the T-bar of a mix puts its preview on program", "2" in after["program"], [halfway, after])
