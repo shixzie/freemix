@@ -101,10 +101,13 @@ priv struct Destination {
     lane: Option<u64>
     /// Apply the output fade once, after routing, unless explicitly excluded.
     excluded: bool
+    /// One block, also while the output is left out: it is written as soon as
+    /// that changes. Empty only for an output with a lane.
     faded: Vec<f32>
     using_fade: bool = false
     /// Its project bus's gain at the end of the last block.
     level: Option<f32> = .None
+    turn: FadeTurn = FadeTurn {}
 }
 
 /// Audio routes can change without resetting the sample clock, delay lines,
@@ -404,6 +407,38 @@ pub fn LiveAudio.set_returns(mut a: LiveAudio, graph: freemix.audio.BusReturnGra
     a.order = move order
 }
 
+/// Leaves outputs out of Fade to Black or takes them back, without touching
+/// the others. Each moves over one block from the fade last heard in it.
+priv fn set_exclusions(mut a: LiveAudio, excluded: Vec<freemix.types.OutputId>) {
+    for d in mut a.destinations {
+        let out = excluded.contains(d.id)
+        if out == d.excluded { continue }
+        d.excluded = out
+        d.turn.from = d.turn.heard
+        if d.lane is .Some(i) {
+            a.lanes[i].skip_fade = out
+            a.lanes[i].turn.from = a.lanes[i].turn.heard
+        }
+    }
+    a.layout.excluded = excluded.clone()
+}
+
+/// New routes keep what `set_exclusions` has to know.
+priv fn carry_turns(mut next: [Destination], mut lanes: [Lane], old: [Destination], old_lanes: [Lane]) {
+    for d in mut next {
+        for was in old {
+            if was.id != d.id { continue }
+            d.turn = was.turn
+            if was.excluded != d.excluded { d.turn.from = was.turn.heard }
+            if d.lane is .Some(i) && was.lane is .Some(j) && lanes[i].feed == old_lanes[j].feed {
+                lanes[i].turn = old_lanes[j].turn
+                if was.excluded != d.excluded { lanes[i].turn.from = old_lanes[j].turn.heard }
+            }
+            break
+        }
+    }
+}
+
 priv fn output_plan(p: freemix.model.Project, project: ProjectGraph, mixes: [Mix], channels: [Channel], n: u64)
     -> (Vec<Destination>, Vec<Lane>) fails { RenderError } {
     let destinations: Vec<Destination> = []
@@ -456,7 +491,7 @@ priv fn output_plan(p: freemix.model.Project, project: ProjectGraph, mixes: [Mix
         let idx: Option<u64> = if node is .Some(id) { .Some(project_bus(project, id)?) } else { .None }
         destinations.push(Destination {
             id: output.id, bus, mix, project_bus: idx, lane: .None, excluded,
-            faded: if !excluded || idx.is_some() { zeros(n) } else { [] }
+            faded: zeros(n),
         })
     }
     (move destinations, move lanes)
@@ -467,11 +502,15 @@ priv fn output_plan(p: freemix.model.Project, project: ProjectGraph, mixes: [Mix
 pub fn LiveAudio.reconcile_outputs(mut a: LiveAudio, p: freemix.model.Project) fails { RenderError } {
     if a.layout.minus != p.output_mix_minus { fail RenderError.Topology }
     if same_buses(a.layout.buses, p.audio_buses) && a.layout.routes == p.logical_outputs && a.layout.outputs == p.outputs
-        && a.layout.aux == p.output_aux_buses && a.layout.excluded == p.fade_to_black_excluded_outputs { return }
+        && a.layout.aux == p.output_aux_buses {
+        if a.layout.excluded != p.fade_to_black_excluded_outputs { set_exclusions(mut a, p.fade_to_black_excluded_outputs) }
+        return
+    }
     if p.outputs.len() > 32 || p.logical_outputs.len() > 4 || p.output_aux_buses.len() > 32 { fail RenderError.Capacity }
     validate_routes(p)?
     let project = project_graph(p.audio_buses)?
     let (destinations, lanes) = output_plan(p, project, a.mixes, a.channels, a.block.len())?
+    carry_turns(mut destinations, mut lanes, a.destinations, a.lanes)
     a.project = move project
     a.stage.plan = 0
     a.stage.fader = []
@@ -523,6 +562,7 @@ pub fn LiveAudio.rebuild_patched(a: LiveAudio, p: freemix.model.Project, show: f
         next.position = a.position
         next.bank.bars = a.bank.bars.clone()
         next.meters = a.meters
+        carry_turns(mut next.destinations, mut next.lanes, a.destinations, a.lanes)
         next.loudness = a.loudness.clone()
         carry_bus_audio(mut next.buses, next.channels, a.buses, a.channels)
         carry_automix(mut next.automix, next.channels, a.automix, a.channels)

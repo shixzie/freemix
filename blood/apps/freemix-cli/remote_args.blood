@@ -246,7 +246,7 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
     if command == "relay" { return parse_relay(endpoint, args)? }
     if command == "sip" { return parse_phones(endpoint, args)? }
     if command == "stats" || command == "alerts" { return parse_statistics(endpoint, args)? }
-    if command == "route" || command == "display" || command == "mix" || command == "stinger" || routing_words(command).is_some() {
+    if command == "route" || command == "display" || command == "black" || command == "mix" || command == "stinger" || routing_words(command).is_some() {
         let words = if command == "stinger" && remote_word(args, 2) is "list" | "configure" | "remove" | "fire" {
             [command.clone()].to_vec()
         } else { routing_words(command) ?? [command.clone()] }
@@ -381,6 +381,7 @@ pub fn remote_help() -> str {
     out.push("  freemix-cli remote <127.0.0.1:PORT> stream status|start|stop <ID> [--wait]\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.DISPLAY_USAGE}\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.ROUTE_USAGE}\n")
+    out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.FADE_SETTINGS_USAGE}\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.MIX_USAGE}\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.EFFECT_USAGE}\n")
     out.push("  freemix-cli remote <127.0.0.1:PORT> ${freemix.routing.STINGER_USAGE}\n")

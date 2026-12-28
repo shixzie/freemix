@@ -5,7 +5,7 @@ namespace freemix.engine
 pub fn ShowState.output_fade(show: ShowState, id: freemix.types.OutputId,
     main: freemix.switcher.FadeToBlackController) -> freemix.switcher.FadeToBlackController {
     for row in show.outputs {
-        if row.id == id && row.fade_duration.is_some() { return row.fade }
+        if row.id == id && has_own_fade(row) { return row.fade }
     }
     main
 }
@@ -13,11 +13,12 @@ pub fn ShowState.output_fade(show: ShowState, id: freemix.types.OutputId,
 priv fn step_output_fades(mut rows: Vec<ShowOutput>, command: freemix.switcher.SwitcherCommand)
     -> Result<(), freemix.command.Rejection> {
     match command {
-        .FadeToBlack { mix: 1, active, curve, .. } => {
+        .FadeToBlack { mix: 1, active, curve, duration_frames } => {
             let code = freemix.switcher.fade_curve_code(curve)
             let target: freemix.switcher.FadeToBlackTarget = if active { .Black } else { .Live }
             for row in mut rows {
-                let .Some(duration) = row.fade_duration else { continue }
+                if !has_own_fade(row) { continue }
+                let duration = row.fade_duration ?? duration_frames
                 match freemix.switcher.fade_to_black_request(row.fade, target, duration, code) {
                     .Ok((next, _)) => row.fade = next,
                     .Err(reason) => return .Err(reject_switcher_refusal(reason)),

@@ -1,0 +1,87 @@
+namespace freemix.engine
+
+// What Fade to Black does to each project output (SW-004): whether it fades
+// it at all, and how long it takes there. Project edits with undo, held by the
+// project's padlock.
+//
+// A change while a fade runs:
+// - The running move keeps the length and the curve it began with, on every
+//   output. New ones count from the next press.
+// - An output that gets its own length goes on from where Main is, and one
+//   that gives it up goes on until it rests where Main rests. No picture jumps.
+// - Leaving an output out of the fade, or taking it back in, is seen on the
+//   next frame: the unfaded Program, or the fade where it is by then.
+
+priv fn has_own_fade(row: ShowOutput) -> bool { row.fade_duration.is_some() || row.fade_rejoins }
+
+priv fn fade_row(show: ShowState, output: freemix.types.OutputId) -> Result<u64, freemix.command.Rejection> {
+    for i in 0..show.outputs.len() { if show.outputs[i].id == output { return .Ok(i) } }
+    .Err(reject_not_found("output", "unknown_output", "output ${output.value} is not part of this show; choose an existing project output"))
+}
+
+priv fn main_fade(show: ShowState) -> freemix.switcher.FadeToBlackController {
+    if show.switcher.mix(1) is .Some(main) { main.fade_to_black } else { freemix.switcher.FadeToBlackController.default() }
+}
+
+priv fn apply_fade_output(mut show: ShowState, output: freemix.types.OutputId, affected: bool, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let i = fade_row(show, output)?
+    if show.outputs[i].fade_excluded != affected { return .Ok(()) }
+    show.outputs[i].fade_excluded = !affected
+    events.push(.FadeToBlackSettingsChanged)
+    .Ok(())
+}
+
+priv fn apply_fade_output_duration(mut show: ShowState, output: freemix.types.OutputId, duration: Option<u32>,
+    mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    let i = fade_row(show, output)?
+    let most = freemix.switcher.MAX_FADE_TO_BLACK_DURATION_FRAMES
+    if duration is .Some(n) && (n == 0 || n > most) {
+        return .Err(reject_invalid("duration_frames", "invalid_fade_duration", "a fade to black takes 1 to ${most} frames"))
+    }
+    if show.outputs[i].fade_duration == duration { return .Ok(()) }
+    let main = main_fade(show)
+    if !has_own_fade(show.outputs[i]) { show.outputs[i].fade = main }
+    show.outputs[i].fade_duration = duration
+    show.outputs[i].fade_rejoins = duration.is_none()
+    rejoin_output_fades(mut show)
+    events.push(.FadeToBlackSettingsChanged)
+    .Ok(())
+}
+
+/// Every output hears the same presses, so one without its own length always
+/// comes to rest beside Main.
+priv fn rejoin_output_fades(mut show: ShowState) {
+    if !(show.outputs.any { row => row.fade_rejoins }) { return }
+    let main = main_fade(show)
+    for row in mut show.outputs { if row.fade_rejoins && row.fade == main { row.fade_rejoins = false } }
+}
+
+priv fn fade_settings_inverse(show: ShowState, command: EngineCommand) -> Option<EngineCommand> {
+    match command {
+        .SetFadeToBlackOutput { output, .. } => {
+            let .Ok(i) = fade_row(show, output) else { return .None }
+            .Some(.SetFadeToBlackOutput { output, affected: !show.outputs[i].fade_excluded })
+        }
+        .SetFadeToBlackOutputDuration { output, .. } => {
+            let .Ok(i) = fade_row(show, output) else { return .None }
+            .Some(.SetFadeToBlackOutputDuration { output, duration_frames: show.outputs[i].fade_duration })
+        }
+        _ => .None,
+    }
+}
+
+/// In the order of the outputs.
+pub fn saved_fade_exclusions(show: ShowState) -> Vec<freemix.types.OutputId> {
+    let out: Vec<freemix.types.OutputId> = []
+    for row in show.outputs { if row.fade_excluded { out.push(row.id) } }
+    out
+}
+
+pub fn saved_fade_durations(show: ShowState) -> Vec<freemix.model.FadeToBlackDuration> {
+    let out: Vec<freemix.model.FadeToBlackDuration> = []
+    for row in show.outputs {
+        if row.fade_duration is .Some(frames) { out.push(freemix.model.FadeToBlackDuration { output: row.id, frames }) }
+    }
+    out
+}
