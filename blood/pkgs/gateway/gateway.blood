@@ -189,6 +189,15 @@ priv fn submit_form(caller: freemix.ingress.CallerContext, payload: freemix.prot
     if payload is .Inputs { operation: .Look { .. } } { submit_look(caller, payload, id, revision)? } else { let _ = freemix.api.submit_api_command(caller, payload, id, .Some(revision))? }
 }
 
+/// The pages of the desks, by their path.
+priv fn desk_open(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView) -> Option<http.Response>
+    needs { freemix.ingress.Editors, std.sys.Clock } {
+    if ctx.path == GUESTS { return .Some(guests_page(ctx, caller, state)) }
+    if ctx.path == CLOCKS { return .Some(clocks_page(ctx, caller, state)) }
+    if ctx.path == SLIDES { return .Some(slides_open(ctx, caller, state)) }
+    .None
+}
+
 priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerContext, form: str, posting: bool) -> http.Response
     needs { http.App, freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random, std.sys.Clock, freemix.server.ShowHost, TallyDesk } {
     let es = ctx.es
@@ -216,9 +225,7 @@ priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerCon
         }
         if ctx.path == "/titles" { return title_page(ctx, caller, state) }
         if mixer_path(ctx.path) { return mixer_page(ctx, caller, state, session.token) }
-        if ctx.path == GUESTS { return guests_page(ctx, caller, state) }
-        if ctx.path == CLOCKS { return clocks_page(ctx, caller, state) }
-        if ctx.path == SLIDES { return slides_open(ctx, caller, state) }
+        if desk_open(ctx, caller, state) is .Some(page) { return page }
         if ctx.path == "/replay" { return replay_page(ctx, state, caller.role) }
         let levels: Option<AudioLevels> = if ctx.path == "/operator" || ctx.path == "/status" { audio_levels(session.token) } else { .None }
         let choices: Vec<InputChoice> = if ctx.path == "/inputs" && (who.role == "graphics" || who.role == "admin") { input_choices(es, caller) } else { [] }
@@ -314,6 +321,7 @@ pub layer PairedBrowser: http.App needs {
 } {
     let store: std.sync.Shared<std.sync.Mutex<Vec<Session>>> = session_table()
     defer end_sessions(move store)
+    // bandage-ignore-next-line code-duplication -- a layer holds its own state and routes; `LocalizedBrowser` has the same ones
     let room: std.sync.Mutex<RoomDesk> = room_desk()
     let copies: std.sync.Mutex<DeskCopies> = desk_copies()
 
