@@ -136,23 +136,29 @@ table. The test `hdr match` holds these bounds for 12 colors of each kind,
 through the real FFmpeg and beside a linear show.
 
 How fast this is. Converting costs much more than playing the same file as SDR.
-Measured on 28 December 2026 with the reader's own filters and FFmpeg 9.1 on an
-ARM server with four processors (Neoverse N1), one HEVC clip in 10 bits at a
-time, as fast as it would go. Other work took part of the computer meanwhile,
-so an idle one may do somewhat better:
+Measured on four arm64 processors (a server with Neoverse N1), on 28 December
+2026, with FFmpeg 9.1, the reader's own filters and its two filter threads. One
+HEVC clip in 10 bits at a time, as fast as it would go, the better of two runs.
+No show was running, but other work took a small part of the computer:
 
 | Clip and show | Without conversion | Converted |
 |---|---|---|
-| 1080p in a 1080p show | 68 pictures a second, 47 ms of processor time each | 24 pictures a second, 117 ms |
-| UHD in a 1080p show | 18 pictures a second, 168 ms | 15 pictures a second, 232 ms |
-| UHD in a UHD show | 17 pictures a second, 193 ms | 7 pictures a second, 468 ms |
+| 1080p in a 1080p show | 67 pictures a second, 48 ms of processor time each | 21 pictures a second, 116 ms |
+| UHD in a 1080p show | 21 pictures a second, 162 ms | 14 pictures a second, 227 ms |
+| UHD in a UHD show | 17 pictures a second, 191 ms | 6 pictures a second, 454 ms |
 
-So this computer does not keep up with one converted 1080p clip at 50 pictures
-a second, is at its limit with one at 25, and does not play this UHD clip at 25
-even without conversion. Try your own clips on your own computer before a show.
-A clip that is too slow stutters; convert it to SDR beforehand. The conversion
-works at the size of the show, so a clip that is enlarged costs as much as one
-of the show's size.
+These figures are for FFmpeg alone; a running show needs processor time as
+well. So this computer does not keep up with a single converted 1080p clip, not
+even at 25 pictures a second, and it does not play this UHD clip at 25 without
+conversion either. Try your own clips on your own computer before a show, and
+convert a clip that is too slow to SDR beforehand. The conversion works at the
+size of the show, so a clip that is enlarged costs as much as one of the show's
+size.
+
+A PQ or HLG clip that played smoothly before, with flat colors, may now
+stutter, because it is converted. The sound drops out with the picture. There
+is no switch yet to show it as before. A network stream cannot wait: if it is
+converted too slowly, it falls behind and may lose pictures or its connection.
 
 The table is made once in each run of the daemon for each kind of HDR (PQ or
 HLG, and each set of primaries). That takes one to two seconds of processor
