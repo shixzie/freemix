@@ -564,28 +564,33 @@ priv fn relay_want_of(d: RelayDesk, conn: u64, stream: u64) -> Option<u64> {
     .None
 }
 
+/// Changes what a node may send in one stream. None leaves a figure as it is.
+priv fn relay_limit(mut inbox: RelayInbox, stream: u64, channels: Option<u64>, coded: bool = false, picture: Option<u64> = .None) {
+    for l in mut inbox.limits {
+        if l.stream != stream { continue }
+        if channels is .Some(count) { l.channels = count }
+        if coded { l.coded = true }
+        if picture is .Some(most) { l.picture = most }
+    }
+}
+
 priv fn relay_opened(mut d: RelayDesk, conn: u64, stream: u64, sound: bool, coding: RelayCoding, now_ns: u64) fails { RelayFault } {
     let .Some(p) = relay_peer(d, conn) else { return }
     if d.peers[p].closing.contains(stream) {
         // Too late. Its pictures are dropped, and may be shorter than raw ones.
-        if coding == .Vmx { for l in mut d.peers[p].lane.inbox.limits { if l.stream == stream { l.coded = true } } }
+        if coding == .Vmx { relay_limit(mut d.peers[p].lane.inbox, stream, .None, true) }
         return
     }
     let .Some(i) = relay_want_of(d, conn, stream) else { fail RelayFault.Protocol }
     if d.wants[i].report.live || (sound && d.wants[i].sound.is_none()) { fail RelayFault.Protocol }
     if !sound {
         d.wants[i].sound = .None
-        for l in mut d.peers[p].lane.inbox.limits { if l.stream == stream { l.channels = 0 } }
+        relay_limit(mut d.peers[p].lane.inbox, stream, .Some(0))
     }
     if coding == .Vmx {
         let .Some(f) = d.wants[i].format else { fail RelayFault.Protocol }
         if relay_coded_size(f).is_none() { fail RelayFault.Protocol }
-        for l in mut d.peers[p].lane.inbox.limits {
-            if l.stream == stream {
-                l.coded = true
-                l.picture = relay_coded_limit(f)
-            }
-        }
+        relay_limit(mut d.peers[p].lane.inbox, stream, .None, true, .Some(relay_coded_limit(f)))
     }
     d.wants[i].report.coding = coding
     d.wants[i].report.live = true
@@ -612,9 +617,7 @@ priv fn relay_sounds(mut d: RelayDesk, conn: u64, stream: u64, sound: Option<Rel
     d.wants[i].sound_pts = .None
     d.wants[i].sound_ns = now_ns
     d.wants[i].quiet = false
-    for l in mut d.peers[p].lane.inbox.limits {
-        if l.stream == stream { l.channels = if sound is .Some(s) { s.channels } else { 0 } }
-    }
+    relay_limit(mut d.peers[p].lane.inbox, stream, .Some(if sound is .Some(s) { s.channels } else { 0 }))
     if changed { d.events.push(RelayDeskEvent.Sounds { input: d.wants[i].input, sound }) }
 }
 
