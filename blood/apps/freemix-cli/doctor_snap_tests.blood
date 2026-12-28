@@ -21,6 +21,7 @@ test "install: a Chromium that is only a snap is told as one, also when a runnin
             std.sys.Fs.make_dir_all("/proc/${id}")?
             std.sys.Fs.write_atomic("/proc/${id}/comm", std.bytes.of_str(name))?
             std.sys.Fs.write_atomic("/proc/${id}/cmdline", std.bytes.of_str(line))?
+            std.sys.Fs.write_atomic("/proc/${id}/status", b"Name:\tfreemixd\nUid:\t0\t0\t0\t0\n")?
         }
         let rows: Vec<DoctorRow> = []
         doctor_web(mut rows)
@@ -56,6 +57,7 @@ test "install: a browser that only a process names is told and never started, fo
         std.sys.Fs.write_atomic("/tmp/other", b"planted")?
         std.sys.Fs.write_atomic("/opt/google/chrome/chrome", b"ELF")?
         std.sys.Fs.write_atomic("/proc/42/comm", b"freemixd\n")?
+        std.sys.Fs.write_atomic("/proc/42/status", b"Name:\tfreemixd\nUid:\t0\t0\t0\t0\n")?
         std.sys.Fs.write_atomic("/proc/42/cmdline", b"freemixd\0--browser-engine\0/tmp/other\0")?
         let rows: Vec<DoctorRow> = []
         doctor_web(mut rows)

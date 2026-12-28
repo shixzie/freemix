@@ -311,6 +311,8 @@ priv fn cli_install_phrases() -> Vec<(str, str)> {
             "el freemixd en marcha, proceso {a}, es anterior a la última instalación"),
         ("The show goes on with the old programs. When no show is on, restart it: systemctl restart freemix",
             "La emisión sigue con los programas antiguos. Cuando no haya ninguna, reinícielo: systemctl restart freemix"),
+        ("The show goes on with the old programs. When no show is on, restart it as the user that runs it, without sudo: systemctl --user restart freemix",
+            "La emisión sigue con los programas antiguos. Cuando no haya ninguna, reinícielo con el usuario que lo ejecuta, sin sudo: systemctl --user restart freemix"),
         ("another freemixd runs, process {a}: {b}",
             "hay otro freemixd en marcha, proceso {a}: {b}"),
         ("freemixd runs from this installation, process {a}",

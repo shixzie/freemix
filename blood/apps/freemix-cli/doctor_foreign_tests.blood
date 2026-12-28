@@ -9,7 +9,7 @@ priv fn called_freemixd(id: str, users: str, program: str) needs { std.sys.Fs } 
     std.sys.Fs.symlink(program, "${place}/exe")?
 }
 
-priv fn doctor_seen() -> Vec<DoctorRow> needs { std.sys.Fs } {
+priv fn doctor_seen() -> Vec<DoctorRow> needs { std.sys.Fs, std.sys.Env } {
     let rows: Vec<DoctorRow> = []
     doctor_system("/usr/bin", mut rows)
     rows
@@ -17,9 +17,9 @@ priv fn doctor_seen() -> Vec<DoctorRow> needs { std.sys.Fs } {
 
 test "install: a stranger's process called freemixd never makes doctor advise a restart" {
     if !std.os.linux() { return }
-    // The third started a set-id program of root under this name.
+    // The second started a set-id program of root under this name. The third is a process of root that acts for a stranger.
     for users in ["54321\t54321\t54321\t54321", "54321\t0\t0\t0", "0\t54321\t0\t0"] {
-        provide { freemix.catalog.Catalogs.BuiltIn, std.sys.MemFs } {
+        provide { freemix.catalog.Catalogs.BuiltIn, std.sys.MemFs, std.sys.Env.Test } {
             called_freemixd("50", users, "/usr/bin/freemixd (deleted)")?
             let rows = doctor_seen()
             assert rows.len() == 1 && rows[0].id == "daemon.running" && rows[0].word == "foreign" && rows[0].state == .Warning
@@ -29,7 +29,7 @@ test "install: a stranger's process called freemixd never makes doctor advise a 
         }
     }
     // Nor does one from our own place count as the show that runs.
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
         called_freemixd("50", "54321\t54321\t54321\t54321", "/usr/bin/freemixd")?
         assert doctor_next(doctor_seen().view_of()).contains("freemixd serve")
     }
@@ -37,7 +37,7 @@ test "install: a stranger's process called freemixd never makes doctor advise a 
 
 test "install: the service from before the upgrade is told to be restarted, whoever else is called freemixd" {
     if !std.os.linux() { return }
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Fs.make_dir_all("/etc")?
         std.sys.Fs.write_atomic("/etc/passwd", b"root:x:0:0:root:/root:/bin/sh\nfreemixer:x:54321:54321::/home/f:/bin/sh\nfreemix:x:64990:64990:FreeMix daemon:/var/lib/freemix:/usr/sbin/nologin\n")?
         // More strangers than doctor lists, and before the service in the list.
@@ -48,18 +48,68 @@ test "install: the service from before the upgrade is told to be restarted, whoe
         assert words.len() == 4 && words.contains("stale")
         assert doctor_next(rows.view_of()).contains("systemctl restart freemix")
     }
-    // Root's own from another place is no reason to restart the service, and the moved file of a package manager is one.
-    for (program, word) in [("/tmp/x/freemixd (deleted)", "elsewhere"), ("/usr/bin/freemixd.dpkg-tmp (deleted)", "stale"), ("/usr/bin/freemixd", "ok")] {
-        provide { std.sys.MemFs } {
+    // The moved file of a package manager is a reason to restart, and so is the old folder of an archive, which INSTALL.md lets
+    // one move away first. Another place alone is none.
+    for (program, word) in [("/tmp/x/freemixd", "elsewhere"), ("/usr.old/bin/freemixd (deleted)", "stale"), ("/usr/bin/freemixd.dpkg-tmp (deleted)", "stale"), ("/usr/bin/freemixd", "ok")] {
+        provide { std.sys.MemFs, std.sys.Env.Test } {
             called_freemixd("41", "0\t0\t0\t0", program)?
             let rows = doctor_seen()
             assert rows.len() == 1 && rows[0].word == word
         }
     }
     // A process that ended while doctor looked has no status any more.
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Fs.make_dir_all("/proc/42")?
         std.sys.Fs.write_atomic("/proc/42/comm", b"freemixd\n")?
         assert doctor_seen().is_empty()
+    }
+}
+
+test "install: a person's own old freemixd is to be restarted as that person, and not the service in its place" {
+    if !std.os.linux() { return }
+    // Whoever runs this test. Root is told by sudo who asks.
+    let me: u64 = 70_001
+    if std.os.current_euid() is .Some(user) && user.to_u64() != 0 { me = user.to_u64() }
+    provide { freemix.catalog.Catalogs.BuiltIn, std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("SUDO_UID", "70001")
+        called_freemixd("41", "${me}\t${me}\t${me}\t${me}", "/usr/bin/freemixd (deleted)")?
+        let rows = doctor_seen()
+        assert rows.len() == 1 && rows[0].word == "stale"
+        assert rows[0].fix.contains("systemctl --user restart freemix") && rows[0].fix.contains("without sudo") && !rows[0].fix.contains("systemctl restart")
+        assert doctor_next(rows.view_of()) == rows[0].fix && cli_translate(rows[0].fix, "es") != rows[0].fix
+    }
+}
+
+test "install: root believes sudo who asks, and nobody else's word counts" {
+    let asked = doctor_known_users([0, 64_990], .Some(0), .Some("70001"))
+    assert asked.contains(70_001) && asked.contains(64_990)
+    // Not a plain number, or root itself: nothing changes.
+    for text in ["", "0", "+70001", "-1", " 70001", "70001 ", "70001x", "0x11171", "99999999999999999999"] {
+        assert doctor_known_users([0], .Some(0), .Some(text.clone())).all { user => user == 0 }
+    }
+    let person = doctor_known_users([0], .Some(1_001), .Some("70001"))
+    assert person.contains(1_001) && !person.contains(70_001)
+    assert doctor_known_users([0], .None, .Some("70001")).all { user => user == 0 }
+}
+
+test "install: a browser that only a stranger's freemixd names is not told, and hides no other" {
+    if !std.os.linux() { return }
+    provide { std.sys.MemFs, std.sys.Env.Test, StandIns([]) } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        std.sys.Fs.write_atomic("/tmp/planted", b"planted")?
+        std.sys.Fs.write_atomic("/tmp/own", b"own")?
+        for id in 10..30 {
+            called_freemixd("${id}", "54321\t54321\t54321\t54321", "/tmp/freemixd")?
+            std.sys.Fs.write_atomic("/proc/${id}/cmdline", std.bytes.of_str("freemixd\0--browser-engine\0/tmp/planted${id}\0"))?
+        }
+        std.sys.Fs.write_atomic("/proc/10/cmdline", b"freemixd\0--browser-engine\0/tmp/planted\0")?
+        let none: Vec<DoctorRow> = []
+        doctor_web(mut none)
+        assert none.len() == 1 && none[0].word == "missing"
+        called_freemixd("40", "0\t0\t0\t0", "/usr/bin/freemixd")?
+        std.sys.Fs.write_atomic("/proc/40/cmdline", b"freemixd\0--browser-engine\0/tmp/own\0")?
+        let rows: Vec<DoctorRow> = []
+        doctor_web(mut rows)
+        assert rows.len() == 1 && rows[0].word == "untried" && rows[0].text.contains("/tmp/own")
     }
 }

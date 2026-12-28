@@ -184,13 +184,17 @@ priv fn doctor_told_engine(line: str) -> Option<str> {
     .None
 }
 
-/// What each running freemixd was told to use, each once. Without one, what the next would find.
-priv fn doctor_engines() -> Vec<Option<str>> needs { std.sys.Fs } {
+/// What each running freemixd was told to use, each once. Without one, what the next would find. A stranger's process does not
+/// count: whoever follows the advice would run its program as the user that can read the access tokens.
+priv fn doctor_engines() -> Vec<Option<str>> needs { std.sys.Fs, std.sys.Env } {
     let told: Vec<Option<str>> = []
+    let known = doctor_known_users(doctor_service_users(), doctor_caller(), std.sys.Env.var("SUDO_UID"))
     if (try std.sys.Fs.list("/proc")) is .Ok(entries) {
         for entry in entries {
             let number: Option<u64> = try std.num.parse_u64(entry.name)
             if number.is_none() || told.len() >= 8 || doctor_small_file("/proc/${entry.name}/comm") != "freemixd" { continue }
+            let users = doctor_users(doctor_small_file("/proc/${entry.name}/status"))
+            if users.is_empty() || doctor_foreign(users, known.clone()).is_some() { continue }
             let engine = doctor_told_engine(doctor_command_line("/proc/${entry.name}/cmdline"))
             if !told.contains(engine) { told.push(engine) }
         }
@@ -384,8 +388,8 @@ priv fn doctor_kernel(release: str) -> DoctorRow {
 }
 
 /// A freemixd that runs now. `path` is where its program lies, None if this user may not see it. `foreign` is the account that
-/// it belongs to, if that is none of `doctor_accounts`.
-priv struct DoctorDaemon { process: str, path: Option<str>, foreign: Option<u64> = .None }
+/// it belongs to, if that is none of `doctor_known_users`. `person`: it is somebody's own and not the service.
+priv struct DoctorDaemon { process: str, path: Option<str>, foreign: Option<u64> = .None, person: bool = false }
 
 /// The user numbers of a process in its `status`: the real one first, then the three that a set-id program changes. The owner of
 /// the folder in /proc says less, since a process can make root its owner.
@@ -402,10 +406,24 @@ priv fn doctor_users(status: str) -> Vec<u64> {
     users
 }
 
-/// Whose freemixd may be this installation's: root's, the service's, and that of whoever asks.
-priv fn doctor_accounts() -> Vec<u64> needs { std.sys.Fs } {
+priv fn doctor_caller() -> Option<u64> { if std.os.current_euid() is .Some(user) { .Some(user.to_u64()) } else { .None } }
+
+/// Whose freemixd may be this installation's: root's and the service's, and that of whoever asks. Root may have been asked by
+/// `sudo`, which names the person in SUDO_UID. Nobody else's word for it counts, for anybody can set it.
+priv fn doctor_known_users(service: Vec<u64>, caller: Option<u64>, sudo: Option<str>) -> Vec<u64> {
+    let known = service.clone()
+    if caller is .Some(user) { known.push(user) }
+    if caller == .Some(0) && sudo is .Some(text) {
+        let plain = true
+        for b in std.bytes.of_str(text) { if !(b >= '0' && b <= '9') { plain = false } }
+        let person: Option<u64> = try std.num.parse_u64(text)
+        if plain && person is .Some(user) { known.push(user) }
+    }
+    known
+}
+
+priv fn doctor_service_users() -> Vec<u64> needs { std.sys.Fs } {
     let accounts: Vec<u64> = [0]
-    if std.os.current_euid() is .Some(user) { accounts.push(user.to_u64()) }
     let known: Option<str> = try std.sys.Fs.read_text("/etc/passwd")
     for line in (known ?? "").split("\n") {
         let cells = line.split(":")
@@ -427,6 +445,7 @@ priv fn doctor_running(own: str, daemons: Vec<DoctorDaemon>) -> Vec<DoctorRow> {
     let rows: Vec<DoctorRow> = []
     let id = "daemon.running"
     let restart = "The show goes on with the old programs. When no show is on, restart it: systemctl restart freemix"
+    let restart_own = "The show goes on with the old programs. When no show is on, restart it as the user that runs it, without sudo: systemctl --user restart freemix"
     let program = freemix.install.beside(own, "freemixd")
     for d in daemons {
         // Anybody can call a program so, and take its file away. Whoever follows the advice to restart would end a show for that.
@@ -438,9 +457,9 @@ priv fn doctor_running(own: str, daemons: Vec<DoctorDaemon>) -> Vec<DoctorRow> {
             rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "hidden", text: "freemixd runs as another user, process ${d.process}; where its program lies cannot be seen", fix: "Run doctor as the user that runs freemixd, or as root." })
             continue
         }
-        // A package manager may have moved the old file before it took it away.
-        if path.starts_with(program) && path.ends_with(" (deleted)") {
-            rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "stale", text: "the running freemixd, process ${d.process}, is from before the last installation", fix: restart.clone() })
+        // Wherever it lay: a package manager moves the old file before it takes it away, and whoever upgrades an archive the folder.
+        if path.ends_with(" (deleted)") {
+            rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "stale", text: "the running freemixd, process ${d.process}, is from before the last installation", fix: if d.person { restart_own.clone() } else { restart.clone() } })
         } else if path != program {
             rows.push(DoctorRow { id: id.clone(), state: .Warning, word: "elsewhere", text: "another freemixd runs, process ${d.process}: ${remote_clean(path)}", fix: "Stop it if this installation is to run: both use the same ports." })
         } else { rows.push(doctor_fine(id, "freemixd runs from this installation, process ${d.process}")) }
@@ -448,12 +467,13 @@ priv fn doctor_running(own: str, daemons: Vec<DoctorDaemon>) -> Vec<DoctorRow> {
     rows
 }
 
-priv fn doctor_system(own: str, mut out: Vec<DoctorRow>) needs { std.sys.Fs } {
+priv fn doctor_system(own: str, mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Env } {
     if !std.os.linux() { return }
     let release = doctor_small_file("/proc/sys/kernel/osrelease")
     if !release.is_empty() { out.push(doctor_kernel(release)) }
     let daemons: Vec<DoctorDaemon> = []
-    let accounts = doctor_accounts()
+    let service = doctor_service_users()
+    let known = doctor_known_users(service.clone(), doctor_caller(), std.sys.Env.var("SUDO_UID"))
     let ours: u64 = 0
     let strangers: u64 = 0
     let .Ok(entries) = (try std.sys.Fs.list("/proc")) else { return }
@@ -462,14 +482,15 @@ priv fn doctor_system(own: str, mut out: Vec<DoctorRow>) needs { std.sys.Fs } {
         if number.is_none() || doctor_small_file("/proc/${entry.name}/comm") != "freemixd" { continue }
         let users = doctor_users(doctor_small_file("/proc/${entry.name}/status"))
         if users.is_empty() { continue }   // it has ended since
-        let foreign = doctor_foreign(users.clone(), accounts.clone())
+        let foreign = doctor_foreign(users.clone(), known.clone())
+        let person = foreign.is_none() && doctor_foreign(users, service.clone()).is_some()
         // Counted apart, so that strangers cannot push the service out of the list.
         if foreign.is_some() { strangers += 1 } else { ours += 1 }
         if foreign.is_some() && strangers > 3 || foreign.is_none() && ours > 8 { continue }
         // Only what the link says is used. To start it, for its release, would start a stranger's program: any account may call
         // its process `freemixd`, and in a mount namespace of its own it may even have it at our path.
         let path: Option<str> = try std.sys.Fs.read_link("/proc/${entry.name}/exe")
-        daemons.push(DoctorDaemon { process: entry.name.clone(), path, foreign })
+        daemons.push(DoctorDaemon { process: entry.name.clone(), path, foreign, person })
     }
     for row in doctor_running(own, daemons) { out.push(row.clone()) }
 }

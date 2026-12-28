@@ -8617,6 +8617,10 @@ msgctxt "cli.7af55fbd9650"
 msgid "The show goes on with the old programs. When no show is on, restart it: systemctl restart freemix"
 msgstr "يستمر العرض بالبرامج القديمة. أعد التشغيل حين لا يكون هناك عرض: systemctl restart freemix"
 
+msgctxt "cli.2a1deda1bb9c"
+msgid "The show goes on with the old programs. When no show is on, restart it as the user that runs it, without sudo: systemctl --user restart freemix"
+msgstr "يستمر العرض بالبرامج القديمة. حين لا يكون هناك عرض، أعد تشغيله بحساب المستخدم الذي يشغّله ومن دون sudo: systemctl --user restart freemix"
+
 msgctxt "cli.c0fb1671a025"
 msgid "another freemixd runs, process {a}: {b}"
 msgstr "يعمل freemixd آخر، العملية {a}: {b}"

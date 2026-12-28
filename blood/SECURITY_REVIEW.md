@@ -199,13 +199,16 @@ An administrator may run `doctor` as root, so it starts nothing that a stranger 
   command that the caller types. Whoever has a folder in it that strangers can write runs their programs anyway.
 
 A browser that a running `freemixd` names with `--browser-engine` is REPORTED with its path, and started only if it is one of
-the seven. Its file is not opened. Any local account may call a process `freemixd` and give it any command line.
+the seven. Its file is not opened. Any local account may call a process `freemixd` and give it any command line, so the browser that a
+stranger's names (see below) is not even reported.
 
 A running daemon is REPORTED by the text of its link `/proc/N/exe` alone: this installation, from before the last one, or
-elsewhere. Until 28 December `doctor` started that link with `--version`, to learn the release, and so ran the program of any local
+elsewhere. "From before the last one" is every deleted file, wherever it lay. Until 28 December `doctor` started that link with `--version`, to learn the release, and so ran the program of any local
 account whose process had this name, as root when root called it. Only a process of root, of the account `freemix` or of the caller can
 make `doctor` advise a restart, by all four numbers of the line `Uid:` in `/proc/N/status`; until 28 December any local account could, with
-a deleted program of this name. A stranger's is REPORTED as `foreign`, at most three of them, and pushes no other out of the list. A LibreOffice that only `FREEMIX_SOFFICE` names is REPORTED too, and
+a deleted program of this name. Root also knows the person of `SUDO_UID`; from any other caller that variable is not believed. For a
+person's own daemon the advice is `systemctl --user restart freemix`, as that person and without sudo. A stranger's is REPORTED as
+`foreign`, at most three of them, and pushes no other out of the list. A LibreOffice that only `FREEMIX_SOFFICE` names is REPORTED too, and
 started only if it is the one that `PATH` or a usual place gives. `pdftoppm` and `mutool` are never started.
 
 ## 7. What was attacked, for how long, and the result
