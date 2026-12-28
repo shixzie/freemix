@@ -353,7 +353,8 @@ class Interrupted(unittest.TestCase):
         self.assertEqual(asked, ["/run?slot=s", "/job/abc", "/stop?job=abc"])
 
     def test_main_interrupt_stops_polling_jobs_and_a_racing_upload(self):
-        ready = threading.Barrier(4, timeout=5)
+        # The 60 s only end a test that hangs: a busy computer needs seconds for what takes a moment.
+        ready = threading.Barrier(4, timeout=60)
         stopped, calls, lock = threading.Event(), [], threading.Lock()
 
         class Turn(threading.Condition):
@@ -371,16 +372,16 @@ class Interrupted(unittest.TestCase):
             if path.startswith("/run?"):
                 if name == "3":
                     ready.wait()
-                    if not stopped.wait(5):
+                    if not stopped.wait(60):
                         calls.append("upload timed out")
                 return dict(job=name)
             if path.startswith("/job/"):
                 ready.wait()
-                if not stopped.wait(5):
+                if not stopped.wait(60):
                     calls.append("poll timed out")
                 return dict(state="done", code=1, seconds=1, blood="1")
             if path.startswith("/stop?job="):
-                if not stopped.wait(5):
+                if not stopped.wait(60):
                     calls.append("serial stop")
                 return dict(stopped=[path[-1]], still=[])
             raise AssertionError(path)

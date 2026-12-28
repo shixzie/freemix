@@ -22,7 +22,7 @@ BASE="$ROOT"
 STATE="$ROOT/var/lib/freemix"
 TOKENS="$STATE/tokens"
 
-debootstrap --variant=minbase --include=systemd,systemd-sysv,dbus,ca-certificates trixie "$ROOT" http://deb.debian.org/debian >"$FM_WORK/debootstrap" 2>&1 || { tail -5 "$FM_WORK/debootstrap"; fail "debootstrap"; }
+debootstrap --variant=minbase --include=systemd,systemd-sysv,dbus,ca-certificates trixie "$ROOT" http://deb.debian.org/debian >"$FM_WORK/base.log" 2>&1 || { tail -5 "$FM_WORK/base.log"; fail "debootstrap"; }
 printf '#!/bin/sh\nexit 101\n' >"$ROOT/usr/sbin/policy-rc.d"
 chmod 755 "$ROOT/usr/sbin/policy-rc.d"
 mount -t proc proc "$ROOT/proc"
