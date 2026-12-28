@@ -139,7 +139,8 @@ def drift(pictures, fps, holds, step):
     """By how many frames of the show the end of the file is later than its beginning, by the numbers in its pictures. A tick that is in
     no file makes this less than 0 and stays; a repeat for a tick that the show skipped is made good by the next picture."""
     late = [i - p[1] * holds / step for i, p in enumerate(pictures) if p]
-    return min(late[-fps:]) - min(late[:fps])
+    # Only the first two pictures of the movie: over a longer stretch a tick that is lost early would count as the beginning.
+    return min(late[-fps:]) - min(late[:2 * holds]) if late else None
 
 
 def kept(folder, name):
