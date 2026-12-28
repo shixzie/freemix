@@ -1,5 +1,6 @@
 """OR-016. A daemon publishes the fixture. The judge supplies known clocks,
 metadata and samples over loopback and reads the files independently."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import socket
@@ -33,7 +34,7 @@ def prepare(bin_dir, show):
         (show.parent / directory).mkdir()
 
 
-def read_template(stream):
+def read_template(stream, fps=FPS):
     for _ in range(100):
         header = stream.read(HEADER.size)
         assert len(header) == HEADER.size, "short OMT header"
@@ -45,17 +46,17 @@ def read_template(stream):
             continue
         assert size - extra > 32, "missing VMX picture"
         codec, w, h, num, den, _, flags, _ = struct.unpack_from("<4sIIIIfII", data)
-        assert (codec, w, h, num, den, flags) == (b"VMX1", 160, 96, FPS, 1, 18), "wrong VMX template"
+        assert (codec, w, h, num, den, flags) == (b"VMX1", 160, 96, fps, 1, 18), "wrong VMX template"
         return data[:size - extra]
     raise AssertionError("publisher sent no VMX picture")
 
 
-def template(port):
+def template(port, fps=FPS):
     """Take one compressed picture from this daemon's own publisher."""
     with socket.create_connection(("127.0.0.1", port), timeout=5) as peer, peer.makefile("rb") as stream:
         subscribe = b'<OMTSubscribe Video="true" />'
         peer.sendall(HEADER.pack(1, 1, 0, 0, len(subscribe)) + subscribe)
-        return read_template(stream)
+        return read_template(stream, fps)
 
 
 def packets(body, n):
@@ -178,8 +179,18 @@ def main():
         with Station(port) as daemon, source.accept()[0] as peer:
             peer.settimeout(5)
             body = template(daemon.program)
-            send(peer, body, 1, 64)
-            assert daemon.do("replay", "capture-last", 1).returncode == 0
+            # An event of about a second after the last rejected pair. `capture-last` takes 5 s or more, and the marks are
+            # set while pictures arrive.
+            with ThreadPoolExecutor(1) as pool:
+                send(peer, body, 1, 25)
+                mark = pool.submit(daemon.do, "replay", "mark-in")
+                send(peer, body, 25, 45)
+                assert mark.result().returncode == 0
+                send(peer, body, 45, 55)
+                mark = pool.submit(daemon.do, "replay", "mark-out")
+                send(peer, body, 55, 64)
+                assert mark.result().returncode == 0
+            assert daemon.do("replay", "capture").returncode == 0
             send(peer, body, 64, LAST + 1)
             time.sleep(0.3)
             assert daemon.stop() == 0

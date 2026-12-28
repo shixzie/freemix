@@ -108,7 +108,10 @@ pub fn DiskJob.run(j: DiskJob) -> DiskDone needs { std.sys.Fs } {
     DiskDone { id: j.id, steps: j.steps.len() }
 }
 
-priv struct Sealing { job: u64, segment: u64, end_ns: i64 }
+priv struct Sealing { job: u64, segment: u64, end_ns: i64, folder: u64 }
+
+/// One flush on a camera's disk that failed before.
+priv struct Retrying { job: u64, folder: u64 }
 
 priv struct Saving {
     job: u64
@@ -116,6 +119,8 @@ priv struct Saving {
     made: freemix.replay.LibraryMade
     /// Prefix of pending sidecar replacements included in this save.
     before: u64
+    /// The camera folder of each step that flushes media, which come first.
+    folders: Vec<u64>
     /// The library counts as written after so many steps, whatever became of the document behind it.
     library: u64
     whole: bool
@@ -129,6 +134,9 @@ priv struct DiskDesk {
     last: u64 = 0
     ready: Vec<DiskJob> = []
     sealing: Vec<Sealing> = []
+    retrying: Vec<Retrying> = []
+    /// Folders of which one of these jobs failed.
+    refused: Vec<u64> = []
     saving: Option<Saving> = .None
     /// Saves that were asked for, and the newest of them that is on the disk.
     wanted: u64 = 0
@@ -167,7 +175,7 @@ priv fn seal_later(mut s: ReplayStore, i: u64) {
     let slot = s.media[i].folder
     s.media[i].due = !s.media[i].marked
     let id = s.next_job()
-    s.disk.sealing.push(Sealing { job: id, segment: s.media[i].id, end_ns })
+    s.disk.sealing.push(Sealing { job: id, segment: s.media[i].id, end_ns, folder: slot })
     let root = s.roots[slot]
     let steps: Vec<DiskStep> = []
     if s.roots.len() > 1 { steps.push(.CheckDir { path: root.path.clone(), identity: root.identity }) }
@@ -241,27 +249,113 @@ priv fn evictable(s: ReplayStore, id: u64) -> bool {
     false
 }
 
-priv fn flush_media_steps(s: ReplayStore) -> Vec<DiskStep> {
-    let steps: Vec<DiskStep> = []
-    if s.roots.len() > 1 {
-        for root in s.roots { steps.push(.CheckDir { path: root.path.clone(), identity: root.identity }) }
+/// The media that a save has to flush first, each step with its folder.
+priv struct MediaFlush {
+    steps: Vec<DiskStep> = []
+    folders: Vec<u64> = []
+    /// What failed before. Each is tried by itself, so that one file does not keep another from the disk.
+    again: Vec<DiskStep> = []
+    again_folders: Vec<u64> = []
+}
+
+priv fn add_flush(mut f: MediaFlush, s: ReplayStore, folder: u64, move step: DiskStep) {
+    if s.roots[folder].failing {
+        f.again.push(move step)
+        f.again_folders.push(folder)
+    } else {
+        f.steps.push(move step)
+        f.folders.push(folder)
+    }
+}
+
+priv fn check_step(s: ReplayStore, folder: u64) -> DiskStep {
+    .CheckDir { path: s.roots[folder].path.clone(), identity: s.roots[folder].identity }
+}
+
+/// A camera's disk that is gone has nothing to flush, and must not keep the events of the others from being
+/// saved. `unsafe_angles` tells which events have something on it.
+priv fn flush_media_steps(s: ReplayStore) -> MediaFlush needs { std.sys.Fs } {
+    let out = MediaFlush {}
+    let lost = lost_folders(s)
+    for i in 0..s.roots.len() {
+        if s.roots.len() == 1 || lost.contains(i) || s.roots[i].failing { continue }
+        add_flush(mut out, s, i, check_step(s, i))
     }
     for m in s.media {
-        if m.marked { continue }
+        if m.marked || lost.contains(m.folder) { continue }
         let optional = evictable(s, m.id)
-        if m.open || !optional { steps.push(.Flush { path: media_path(s, m), evictable: optional }) }
+        if m.open || !optional { add_flush(mut out, s, m.folder, .Flush { path: media_path(s, m), evictable: optional }) }
     }
-    for root in s.roots { steps.push(.FlushDir { path: root.path.clone() }) }
-    move steps
+    for i in 0..s.roots.len() { if !lost.contains(i) { add_flush(mut out, s, i, .FlushDir { path: s.roots[i].path.clone() }) } }
+    move out
+}
+
+/// Told once, until the disk took everything again. The other cameras do not depend on it from now on.
+priv fn note_failing(mut s: ReplayStore, folder: u64, e: ReplayIoError) {
+    if folder == 0 || s.roots[folder].failing { return }
+    s.roots[folder].failing = true
+    let camera = freemix.replay.CameraId { value: s.roots[folder].camera }
+    s.disk.trouble.push(.State {
+        detail: "input ${camera.input()}: its replay disk does not save (${e}), so its media may not survive a power cut; the other inputs are not affected"
+    })
+}
+
+/// What failed on a camera's own disk. The store tells of it by itself, once for all its jobs.
+priv fn failed_folder(s: ReplayStore, d: DiskDone) -> u64 {
+    if d.error.is_none() { return 0 }
+    if s.disk.saving is .Some(x) { if x.job == d.id { return if d.steps < x.folders.len() { x.folders[d.steps] } else { 0 } } }
+    for x in s.disk.sealing { if x.job == d.id { return x.folder } }
+    for x in s.disk.retrying { if x.job == d.id { return x.folder } }
+    0
+}
+
+/// `job_done` gives this error to `take_trouble`, or did so before.
+pub fn ReplayStore.tells(s: ReplayStore, d: DiskDone) -> bool { failed_folder(s, d) > 0 }
+
+/// Cameras whose own disk failed or is gone and has not kept what this event needs of them. A power cut, or
+/// the next start, can miss it.
+pub fn ReplayStore.unsafe_angles(s: ReplayStore, id: freemix.replay.EventId) -> Vec<freemix.replay.CameraId> needs { std.sys.Fs } {
+    let out: Vec<freemix.replay.CameraId> = []
+    let .Some(event) = freemix.replay.EventDatabase.event(s.state.events, id) else { return [] }
+    let lost = lost_folders(s)
+    for m in s.media {
+        if m.marked || !(s.roots[m.folder].failing || lost.contains(m.folder)) { continue }
+        let camera = freemix.replay.CameraId { value: m.head.camera }
+        let range = media_range(m)
+        if range.start_ns >= event.timeline.end_ns || range.end_ns <= event.timeline.start_ns { continue }
+        if event.angles.contains(camera) && !out.contains(camera) { out.push(camera) }
+    }
+    move out
+}
+
+/// Something that is kept is on such a disk.
+pub fn ReplayStore.has_unsafe_media(s: ReplayStore) -> bool needs { std.sys.Fs } {
+    if s.roots.len() == 1 { return false }
+    let lost = lost_folders(s)
+    for m in s.media {
+        if m.marked || !(s.roots[m.folder].failing || lost.contains(m.folder)) { continue }
+        for x in s.state.catalog.segments { if x.id.value == m.id && x.is_protected() { return true } }
+    }
+    false
+}
+
+/// A failed flush is being tried again.
+pub fn ReplayStore.is_retrying(s: ReplayStore) -> bool { !s.disk.retrying.is_empty() }
+
+priv fn retry_done(mut s: ReplayStore, folder: u64, failed: bool) {
+    if failed && !s.disk.refused.contains(folder) { s.disk.refused.push(folder) }
+    if (s.disk.retrying.any { x => x.folder == folder }) { return }
+    if s.disk.refused.contains(folder) { s.disk.refused.retain { f => f != folder } } else { s.roots[folder].failing = false }
 }
 
 /// Prepare the whole document before taking any of the pending sidecar
 /// writes. If serialization fails they still belong to the next save.
-priv fn queue_save(mut s: ReplayStore) fails { ReplayIoError } {
+priv fn queue_save(mut s: ReplayStore) needs { std.sys.Fs } fails { ReplayIoError } {
     let (write, made) = s.library.prepare(s.state)
     let whole = s.disk.whole
     let document: Option<DiskStep> = if whole { .Some(document_step(s, s.library.mark_after(made))?) } else { .None }
-    let steps = flush_media_steps(s)
+    let media = flush_media_steps(s)
+    let steps = std.mem.take(mut media.steps)
     let before = s.disk.before.len()
     for x in s.disk.before { steps.push(x.clone()) }
     steps.push(.Append { write: move write })
@@ -274,14 +368,22 @@ priv fn queue_save(mut s: ReplayStore) fails { ReplayIoError } {
         s.disk.whole = false
     }
     let id = s.next_job()
-    s.disk.saving = .Some(Saving { job: id, upto: s.disk.wanted, made, before, library, whole, after: move after })
+    s.disk.saving = .Some(Saving {
+        job: id, upto: s.disk.wanted, made, before, folders: media.folders.clone(), library, whole, after: move after
+    })
     s.disk.ready.push(DiskJob { id, steps: move steps })
+    for i in 0..media.again.len() {
+        let folder = media.again_folders[i]
+        let job = s.next_job()
+        s.disk.retrying.push(Retrying { job, folder })
+        s.disk.ready.push(DiskJob { id: job, steps: [check_step(s, folder), media.again[i].clone()] })
+    }
 }
 
 /// Everything that is to be written now, in order. One save of the library is on its way at a time; what
 /// changes meanwhile goes with the next.
-pub fn ReplayStore.take_jobs(mut s: ReplayStore) -> Vec<DiskJob> {
-    if s.disk.saving is .None && s.disk.wanted > std.num.max<u64>(s.disk.saved, s.disk.failed) {
+pub fn ReplayStore.take_jobs(mut s: ReplayStore) -> Vec<DiskJob> needs { std.sys.Fs } {
+    if s.disk.saving is .None && !s.is_retrying() && s.disk.wanted > std.num.max<u64>(s.disk.saved, s.disk.failed) {
         if (try queue_save(mut s)) is .Err(e) {
             saved_through(mut s, s.disk.wanted, .Some(e.clone()))
         }
@@ -305,6 +407,13 @@ pub fn ReplayStore.job_done(mut s: ReplayStore, d: DiskDone) -> bool {
         let _ = s.disk.sweeps.try_remove(n)
         return true
     }
+    for n in 0..s.disk.retrying.len() {
+        let x = s.disk.retrying[n]
+        if x.job != d.id { continue }
+        let _ = s.disk.retrying.try_remove(n)
+        retry_done(mut s, x.folder, d.error.is_some())
+        return true
+    }
     seal_done(mut s, d)
 }
 
@@ -321,6 +430,7 @@ priv fn saved_through(mut s: ReplayStore, upto: u64, error: Option<ReplayIoError
 
 priv fn save_done(mut s: ReplayStore, d: DiskDone) {
     let .Some(x) = s.disk.saving.take() else { return }
+    if d.error is .Some(e) && d.steps < x.folders.len() { note_failing(mut s, x.folders[d.steps], e) }
     if x.before > 0 && (d.error.is_none() || d.steps >= x.library - 1) {
         s.disk.before = s.disk.before[x.before..].to_vec()
     }
@@ -347,7 +457,10 @@ priv fn seal_done(mut s: ReplayStore, d: DiskDone) -> bool {
                     s.media[i].marked = true
                 }
             }
-            if d.error.is_some() { s.unsynced += 1 }
+            if d.error is .Some(e) {
+                s.unsynced += 1
+                note_failing(mut s, x.folder, e)
+            }
             if (try sync_catalog(mut s, i)) is .Err(e) { s.disk.trouble.push(e) }
             break
         }

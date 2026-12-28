@@ -322,6 +322,7 @@ priv layer ReplayDeskWhen(on: bool): freemix.live_replay.ReplayDesk needs { free
         if on { freemix.live_replay.ReplayDesk.page(ask) } else { freemix.live_replay.ReplayLibrary {} }
     }
     fn shutdown() { if on { freemix.live_replay.ReplayDesk.shutdown() } }
+    fn take_faults() -> Vec<str> { if on { freemix.live_replay.ReplayDesk.take_faults() } else { [] } }
 }
 
 priv layer QuadDeskWhen(on: bool): freemix.live_replay.QuadDesk needs { freemix.live_replay.QuadDesk } {
