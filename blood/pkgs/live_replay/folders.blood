@@ -131,7 +131,7 @@ priv fn picture_back(
         // Its segment was ended while it was on its way.
         .Ok(.None) => if recorded { send_picture(mut w, i, move f, now_ns, true) } else { ReplayFeed.captured(f.camera, .Rejected) },
         .Err(error) => {
-            let note = refuse_picture(mut w, f.camera, f.at_ns, LiveReplayError.Store { error })
+            let note = refuse_picture(mut w, f.camera, f.at_ns, LiveReplayError.Store { error: error.clone() })
             ReplayFeed.captured(f.camera, note)
         }
     }
@@ -149,7 +149,7 @@ priv fn look_back(mut w: Worker, i: u64, trouble: Option<freemix.replay_io.Repla
     let held = w.own[i].held.take()
     let .Some(f) = held else { return }
     if trouble is .Some(error) {
-        let note = refuse_picture(mut w, f.camera, f.at_ns, LiveReplayError.Store { error })
+        let note = refuse_picture(mut w, f.camera, f.at_ns, LiveReplayError.Store { error: error.clone() })
         return ReplayFeed.captured(f.camera, note)
     }
     send_picture(mut w, i, move f, now_ns, w.own[i].held_again)

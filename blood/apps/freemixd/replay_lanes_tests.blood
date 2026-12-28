@@ -30,7 +30,7 @@ test "replay lanes: the daemon does not wait when every disk answers, and names 
 }
 
 test "replay lanes: the lock of the web state is held until a daemon whose disk hangs ends, and is free then" {
-    provide { NativeTestHost, Exits.Live } { provide { NotedExit } {
+    provide { NativeTestHost, std.sys.Stdio.Capture, Exits.Live } { provide { NotedExit } {
         let temp = std.test.TempDir.with_prefix("freemix-lanes")?
         defer std.test.TempDir.close_quiet(move temp)
         let dir = "${std.test.TempDir.path(temp)}/private"

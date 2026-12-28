@@ -785,7 +785,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
                 let worker = fork {
                     if replaying {
                         defer WorkerWatch.left(.Replay)
-                        provide { std.sys.Env.Snapshot } { disk_worker_quad()? }
+                        provide { std.sys.Env.Snapshot } { disk_worker_lanes()? }
                     }
                 }
                 let monitor = fork {
