@@ -1,0 +1,380 @@
+namespace freemix.audio
+
+// Hours of drift in simulated time. A sample takes no part in the control of
+// the fill, so `coast_push` and `coast_pull` move the counters of a real
+// `SourceSyncState` with its real loop, and no sound. The first test holds the
+// two against the real calls.
+
+/// How a program uses the synchroniser: rates, blocks and window.
+priv struct DriftSetup {
+    name: str
+    push: u64
+    pull: u64
+    config: SourceSyncConfig
+}
+
+priv fn drift_setup(name: str, hz: u64, push: u64, pull: u64, target: u64, max: u64) -> DriftSetup {
+    let c = source_sync_default_config(hz, 48_000)
+    c.min_fill_frames = 2
+    c.target_fill_frames = target
+    c.max_fill_frames = max
+    c.capacity_frames = max + 8_192
+    DriftSetup { name: name.clone(), push, pull, config: c }
+}
+
+/// The windows of the daemon and the capture node.
+priv fn drift_setups() -> Vec<DriftSetup> {
+    [
+        drift_setup("node 1024", 48_000, 1_024, 800, 2_720, 13_568),
+        drift_setup("node 480", 48_000, 480, 800, 2_720, 13_568),
+        drift_setup("card, same rate", 48_000, 800, 800, 1_600, 3_200),
+        drift_setup("card at 25", 48_000, 1_920, 800, 2_720, 6_560),
+        drift_setup("microphone", 48_000, 512, 800, 1_520, 17_904),
+        drift_setup("microphone 44.1", 44_100, 441, 800, 1_397, 17_781),
+        drift_setup("network 96", 96_000, 1_024, 800, 5_440, 24_640),
+        drift_setup("headphones at 60", 48_000, 800, 960, 1_760, 5_760),
+        drift_setup("headphones at 50", 48_000, 960, 960, 1_920, 5_920),
+        drift_setup("headphones at 25", 48_000, 1_920, 960, 2_880, 6_880),
+        drift_setup("node speaker", 48_000, 960, 480, 1_440, 5_280),
+    ]
+}
+
+/// A source clock in whole numbers: frames made and not yet delivered, and the
+/// rest in units of one frame / (output rate * 10^9).
+priv struct DriftSource {
+    made: u64
+    rest: u64
+}
+
+/// One pull passes on the show's clock, on which the source is `mppm` off.
+priv fn DriftSource.pass(mut c: DriftSource, d: DriftSetup, mppm: i64) {
+    let unit = d.config.output_rate_hz * 1_000_000_000
+    c.rest += d.pull * d.config.input_rate_hz * (1_000_000_000 + mppm).to_u64()
+    c.made += c.rest / unit
+    c.rest = c.rest % unit
+}
+
+priv fn coast_push(mut s: SourceSyncState, frames: u64) {
+    let total = s.ring.len + frames
+    let pushed = frames
+    if total > s.config.max_fill_frames {
+        s.overruns += 1
+        s.trimmed_frames += total - s.config.target_fill_frames
+        total = s.config.target_fill_frames
+        pushed = min_u64(frames, total)
+        lose_clock(mut s, false)
+    }
+    s.ring.head = (s.ring.head + pushed) % s.ring.capacity_frames
+    s.ring.len = total
+    s.next_source_index += frames
+    s.has_index = true
+    s.push_frames = frames
+    s.pushes += 1
+}
+
+/// A pull that falls short is counted in `underruns`, as with sound.
+priv fn coast_pull(mut s: SourceSyncState, frames: u64) {
+    s.pulls += 1
+    if !s.primed {
+        if s.ring.len < s.config.target_fill_frames { return }
+        s.primed = true
+        s.phase_q24 = 0
+    }
+    let base = s.config.input_rate_hz * PHASE_ONE / s.config.output_rate_hz
+    let step = s.drift.step(base, s.ring.len, steer_fill(s, frames), s.config.drift_limit_ppm, s.config.drift_slew_ppm)
+    if s.ring.len < (s.phase_q24 + step * (frames - 1)) / PHASE_ONE + 2 {
+        s.underruns += 1
+        lose_clock(mut s)
+        return
+    }
+    let total = s.phase_q24 + step * frames
+    s.phase_q24 = total % PHASE_ONE
+    let _ = s.ring.discard_frames(total / PHASE_ONE)
+}
+
+/// What a run showed after its first `settle` seconds.
+priv struct DriftRun {
+    fill_min: u64
+    fill_max: u64
+    sum: i64
+    pulls: u64
+    /// Largest distance of a mean over ten minutes from the true offset.
+    worst_mean: f64
+}
+
+/// `seconds` of a source `ppm` off. What `c` has made before the first pull
+/// places the slip of the blocks.
+priv fn coast(mut s: SourceSyncState, mut c: DriftSource, d: DriftSetup, ppm: i64, seconds: u64, settle: u64) -> DriftRun {
+    let run = DriftRun { fill_min: std.u64.MAX, fill_max: 0, sum: 0, pulls: 0, worst_mean: 0.0 }
+    let window: i64 = 0
+    let count: u64 = 0
+    let ten = 600 * 48_000 / d.pull
+    for i in 0..(seconds * 48_000 / d.pull) {
+        while c.made >= d.push {
+            c.made -= d.push
+            coast_push(mut s, d.push)
+        }
+        if s.primed {
+            run.fill_min = min_u64(run.fill_min, s.ring.len)
+            run.fill_max = std.num.max<u64>(run.fill_max, s.ring.len)
+        }
+        coast_pull(mut s, d.pull)
+        c.pass(d, ppm * 1_000)
+        if i * d.pull < settle * 48_000 { continue }
+        run.sum += s.correction_ppm()
+        run.pulls += 1
+        window += s.correction_ppm()
+        count += 1
+        if count == ten {
+            run.worst_mean = std.f64.max(run.worst_mean, (window.to_f64() / ten.to_f64() - ppm.to_f64()).abs())
+            window = 0
+            count = 0
+        }
+    }
+    run
+}
+
+priv fn drift_source(early: u64) -> DriftSource { DriftSource { made: early, rest: 0 } }
+
+priv fn no_faults(s: SourceSyncState) -> bool {
+    let t = s.telemetry()
+    t.underruns == 0 && t.overruns == 0 && t.resyncs == 0 && t.trimmed_frames == 0 && t.concealed_frames == 0
+}
+
+test "source sync drift: coasting without samples moves the synchroniser exactly as sound does" {
+    verify.property(.{ seed: 4801, trials: 4, shrink_replays: 0 }) { mut t =>
+        for d in drift_setups() {
+            let ppm = t.uint_span(0, 4_000).to_i64() - 2_000
+            let .Ok(real) = (try SourceSyncState.new(d.config, 1)) else { return false }
+            let .Ok(fast) = (try SourceSyncState.new(d.config, 1)) else { return false }
+            let block = Vec.filled(d.push, 0.25f32)
+            let out = Vec.filled(d.pull, 0.0f32)
+            let c = DriftSource { made: t.uint_span(0, d.push * 2), rest: 0 }
+            // Lateness beyond the window too, so that both fall short as well.
+            let late = t.uint_span(0, d.push * 2)
+            for i in 0..400 {
+                while c.made >= d.push + late {
+                    c.made -= d.push
+                    let _ = real.push_block(block)
+                    coast_push(mut fast, d.push)
+                    late = t.uint_span(0, d.push * 2)
+                }
+                let r = real.pull_block(mut out)
+                coast_pull(mut fast, d.pull)
+                c.pass(d, ppm * 1_000)
+                if !(r.fill_frames == fast.fill_frames() && r.correction_ppm == fast.correction_ppm()) { return false }
+                if !(real.phase_q24 == fast.phase_q24 && real.primed == fast.primed && real.ring.head == fast.ring.head) { return false }
+                if !(real.telemetry() == fast.telemetry()) { return false }
+                if i == 200 { let _ = real.push_block(Vec.filled(d.config.max_fill_frames, 0.25f32)); coast_push(mut fast, d.config.max_fill_frames) }
+            }
+            if !(real.telemetry().overruns > 0) { return false }
+        }
+        true
+    }
+}
+
+priv fn hours_at(offsets: [i64]) needs { std.test.Asserts } fails { AudioMixError } {
+    for d in drift_setups() {
+        for ppm in offsets {
+            let s = SourceSyncState.new(d.config, 1)?
+            let c = drift_source(d.push / 2)
+            let r = coast(mut s, mut c, d, ppm, 14_400, 300)
+            let mean = r.sum.to_f64() / r.pulls.to_f64()
+            assert no_faults(s)
+            // A pull fits always, and at most two blocks and a tenth of the
+            // window lie above the target.
+            assert r.fill_min >= d.pull
+            assert r.fill_max <= d.config.target_fill_frames + 2 * d.push + d.config.target_fill_frames / 10
+            // A mean can be off by the blocks at its two ends.
+            let block = d.push.to_f64() * 1_000_000.0 / d.config.input_rate_hz.to_f64()
+            assert (mean - ppm.to_f64()).abs() <= 0.1 + block / 14_100.0
+            assert r.worst_mean <= 0.2 + block / 600.0
+        }
+    }
+}
+
+test "source sync drift: four hours of a slow source keep every frame and the mean correction is its offset" {
+    hours_at([-500, -200, -50])?
+}
+
+test "source sync drift: four hours of a fast source keep every frame and the mean correction is its offset" {
+    hours_at([50, 200, 500])?
+}
+
+test "source sync drift: equal blocks survive every place of the slip, down to 2 ppm" {
+    // The slip of a slow source leaves one pull with a single block. At 2 ppm
+    // the first of them comes after more than two hours.
+    for d in drift_setups() {
+        if d.push % d.pull != 0 && d.pull % d.push != 0 { continue }
+        for ppm in [-35i64, -7, -2, 35] {
+            for place in [0u64, 3, 7] {
+                let s = SourceSyncState.new(d.config, 1)?
+                let c = drift_source(place * d.push / 8)
+                let _ = coast(mut s, mut c, d, ppm, 10_000, 0)
+                assert no_faults(s)
+            }
+        }
+    }
+}
+
+test "source sync drift: a wandering clock with uneven delivery neither starves nor piles up for four hours" {
+    verify.property(.{ seed: 4802, trials: 2, shrink_replays: 0 }) { mut t =>
+        for d in drift_setups() {
+            let .Ok(s) = (try SourceSyncState.new(d.config, 1)) else { return false }
+            let c = drift_source(d.push / 2)
+            // What the target leaves beside a pull and a block, less a tenth.
+            let spare = d.config.target_fill_frames.saturating_sub(d.pull + d.push)
+            let room = min_u64(spare * 9 / 10, d.push)
+            let mppm = t.uint_span(0, 1_000_000).to_i64() - 500_000
+            let goal = mppm
+            let late: u64 = 0
+            let sum: i64 = 0
+            let truth: i64 = 0
+            let pulls = 14_400 * 48_000 / d.pull
+            for i in 0..pulls {
+                // Once a minute another goal, reached at up to 1 ppm a second.
+                if i % (60 * 48_000 / d.pull) == 0 { goal = t.uint_span(0, 1_000_000).to_i64() - 500_000 }
+                let slope = (d.pull / 48).to_i64()
+                mppm += std.num.clamp<i64>(goal - mppm, -slope, slope)
+                while c.made >= d.push + late {
+                    c.made -= d.push
+                    coast_push(mut s, d.push)
+                    late = if room == 0 { 0 } else { (i * 7_919 + s.pushes * 104_729) % room }
+                }
+                coast_pull(mut s, d.pull)
+                c.pass(d, mppm)
+                sum += s.correction_ppm() * 1_000
+                truth += mppm
+            }
+            if !(no_faults(s)) { return false }
+            let block = d.push.to_f64() * 1_000_000.0 / d.config.input_rate_hz.to_f64()
+            let off = ((sum - truth) / pulls.to_i64()).to_f64() / 1_000.0
+            if !(off.abs() <= 1.0 + 3.0 * block / 14_400.0) { return false }
+        }
+        true
+    }
+}
+
+test "source sync drift: a step of 1000 ppm is followed within five minutes without a fault" {
+    for d in drift_setups() {
+        for way in [-1i64, 1] {
+            let s = SourceSyncState.new(d.config, 1)?
+            let c = drift_source(d.push / 2)
+            let _ = coast(mut s, mut c, d, way * 500, 7_200, 0)
+            let _ = coast(mut s, mut c, d, way * -500, 300, 0)
+            // Half an hour follows. Its mean can be off by the blocks at its ends.
+            let r = coast(mut s, mut c, d, way * -500, 1_800, 0)
+            let mean = r.sum.to_f64() / r.pulls.to_f64()
+            let block = d.push.to_f64() * 1_000_000.0 / d.config.input_rate_hz.to_f64()
+            assert no_faults(s)
+            assert (mean + (way * 500).to_f64()).abs() <= 0.5 + block / 1_800.0
+        }
+    }
+}
+
+test "source sync drift: only a window without room for a slip is filled higher, and only once a clock has moved" {
+    for d in drift_setups() {
+        let s = SourceSyncState.new(d.config, 1)?
+        let target = d.config.target_fill_frames
+        coast_push(mut s, d.push)
+        s.ring.len = target
+        assert steer_fill(s, d.pull) == target
+        s.ring.len = target - 1
+        let tight = d.push == d.pull
+        // An eighth of what a slip needs: 4.2 ms at 60 pictures a second.
+        assert steer_fill(s, d.pull) == if tight { (2 * d.pull + 2) * 9 / 8 } else { target }
+        // Without room above for another block the window stays as it was set.
+        s.config.max_fill_frames = target + d.push
+        assert steer_fill(s, d.pull) == target
+    }
+    // Blocks of a rate like 59.94 differ by one sample and slip as a whole.
+    assert slip_frames(800, 801) == 800 && slip_frames(801, 1_602) == 801 && slip_frames(1_601, 801) == 800
+    assert slip_frames(800, 960) == 160 && slip_frames(735, 441) == 147
+}
+
+test "source sync drift: equal clocks pass every sample unchanged for four hours" {
+    let d = drift_setup("card, same rate", 48_000, 800, 800, 1_600, 3_200)
+    let s = SourceSyncState.new(d.config, 1)?
+    let c = drift_source(400)
+    let r = coast(mut s, mut c, d, 0, 14_400, 0)
+    assert r.sum == 0 && s.phase_q24 == 0 && r.fill_min == 1_600 && r.fill_max == 1_600 && no_faults(s)
+    let block: Vec<f32> = Vec.filled(800, 0.0f32)
+    let out = Vec.filled(800, 0.0f32)
+    for n in 0..6 {
+        for i in 0..800 { block[i] = ((n * 800 + i) * 7 % 1_000).to_f32() / 1_000.0 }
+        let _ = s.push_block(block)
+        let _ = s.pull_block(mut out)
+        if n < 1 { continue }
+        for i in 0..800 { if n >= 3 { assert out[i] == (((n - 1) * 800 + i) * 7 % 1_000).to_f32() / 1_000.0 } }
+    }
+}
+
+/// A triangle whose value tells its place to a part of a frame.
+priv fn drift_triangle(at: u64) -> f32 {
+    let p = at % 4_096
+    (if p < 2_048 { p } else { 4_096 - p }).to_f32() / 2_048.0
+}
+
+/// The sound after four hours of coasting: first a triangle, then a sine.
+priv fn sound_after_hours(ppm: i64) needs { std.test.Asserts } fails { AudioMixError } {
+    for d in drift_setups() {
+        let hz = d.config.input_rate_hz
+        let step = hz.to_f32() / 48_000.0
+        let s = SourceSyncState.new(d.config, 1)?
+        let c = drift_source(d.push / 2)
+        let _ = coast(mut s, mut c, d, ppm, 14_400, 0)
+        let w = std.f64.PI * 2.0 * 1_000.0 / hz.to_f64()
+        let sine: Vec<f32> = Vec.with_capacity(hz)
+        for i in 0..hz { sine.push((std.f64.sin(w * i.to_f64()) * 0.5).to_f32()) }
+        let triangle: Vec<f32> = Vec.with_capacity(4_096)
+        for i in 0..4_096 { triangle.push(drift_triangle(i)) }
+        for wave in [move triangle, move sine] {
+            let bent = wave.len() == 4_096
+            let block = Vec.filled(d.push, 0.0f32)
+            let out = Vec.filled(d.pull, 0.0f32)
+            let at: u64 = 0
+            let last: f32 = 0.0
+            let least: f32 = 1.0
+            let most: f32 = 0.0
+            // The wave before is still in the buffer at first. With blocks of
+            // 800 a slip comes every 33 seconds.
+            for i in 0..(35 * 48_000 / d.pull) {
+                while c.made >= d.push {
+                    c.made -= d.push
+                    for j in 0..d.push {
+                        block[j] = wave[at]
+                        at += 1
+                        if at == wave.len() { at = 0 }
+                    }
+                    let _ = s.push_block(block)
+                }
+                let _ = s.pull_block(mut out)
+                c.pass(d, ppm * 1_000)
+                for v in out {
+                    if i >= 10 {
+                        let diff = std.f32.abs(v - last)
+                        if diff > most { most = diff }
+                        // Away from its two turns each step of the triangle is one frame.
+                        if bent && diff < least && v > 0.002 && v < 0.998 && last > 0.002 && last < 0.998 { least = diff }
+                    }
+                    last = v
+                }
+            }
+            assert no_faults(s)
+            // The largest correction is 5000 ppm.
+            if bent {
+                assert most * 2_048.0 <= step * 1.005_5 && least * 2_048.0 >= step * 0.994_5
+            } else {
+                assert most <= 0.5 * 2.0 * std.f32.PI * 1_000.0 / 48_000.0 * 1.006
+            }
+        }
+    }
+}
+
+test "source sync drift: after four hours of a slow source no sample is missing, repeated or bent, and a sine has no click" {
+    sound_after_hours(-500)?
+}
+
+test "source sync drift: after four hours of a fast source no sample is missing, repeated or bent, and a sine has no click" {
+    sound_after_hours(500)?
+}
