@@ -493,13 +493,15 @@ priv fn gate_pump(gate: StreamGate, jobs: std.sync.Channel<GateJob>, done: std.s
             let goes_on = gate_step(mut pipes[i], gate.secret, now, mut moved)
             rtsp_say_notes(mut pipes[i], mut book, now)
             if pipes[i].long.take() is .Some(name) {
-                gate_tell(mut book, pipes[i].who, "a web stream was not opened: the name of a server in TLS is too long for FFmpeg, which takes 119 letters with the port: ${name}...", now)
+                let text = "a web stream was not opened: the name of a server in TLS is too long for FFmpeg, which takes 119 letters with the port: ${name}..."
+                gate_tell(mut book, pipes[i].who, GateNote { kind: .LongName, text }, now)
             }
             if !goes_on {
                 if pipes.try_remove(i) is .Some(gone) { gate_close(gone.near); gate_close(gone.far) }
                 continue
             }
             if pipes[i].job is .Some(job) {
+                gate_know(mut book, job.who, job.own)
                 let place = "${job.host}:${job.port}"
                 if !(busy.any { b => b.1 == place }) && jobs.try_send(GateJob { id: job.id, host: job.host.clone(), port: job.port, own: job.own.clone(), who: job.who.clone() }).is_ok() {
                     busy.push((job.id, place))
@@ -514,11 +516,13 @@ priv fn gate_pump(gate: StreamGate, jobs: std.sync.Channel<GateJob>, done: std.s
     gate_close(gate.raw)
 }
 
-/// Without the gate no web stream plays, so its loss ends the show like that of any worker.
+/// Without the gate no web stream plays, so its loss ends the show like that of any worker. The thread that carries the
+/// bytes of every web stream also writes the gate's lines, so it hands them over: with a standard error that is full
+/// and that nobody reads, one refused address would stop them all.
 priv fn watched_stream_gate(gate: StreamGate, ending: std.sync.Atomic<bool>)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, WorkerWatch } {
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, StatisticsDesk, WorkerWatch } {
     defer WorkerWatch.left(.Input)
-    stream_gate_worker(gate, ending)
+    provide { StderrKept } { stream_gate_worker(gate, ending) }
 }
 
 /// Runs until `ending`.

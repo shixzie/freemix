@@ -202,7 +202,7 @@ priv struct RtspWay {
     /// When FFmpeg went.
     gone_ms: Option<u64> = .None
     /// For the log.
-    notes: Vec<str> = []
+    notes: Vec<GateNote> = []
 }
 
 @derive(Eq, Show)
@@ -318,7 +318,7 @@ priv fn rtsp_refuse(mut p: GatePipe, status: u16) {
 priv fn rtsp_say_notes(mut p: GatePipe, mut book: GateBook, now_ms: u64) needs { std.sys.Stdio } {
     let .Some(way) = p.rtsp.take() else { return }
     let w = way
-    for note in w.notes { gate_tell(mut book, p.who, "${w.place}: ${note}", now_ms) }
+    for note in w.notes { gate_tell(mut book, p.who, GateNote { kind: note.kind, text: "${w.place}: ${note.text}" }, now_ms) }
     w.notes.clear()
     p.rtsp = .Some(move w)
 }
@@ -357,7 +357,7 @@ priv fn rtsp_request(mut w: RtspWay, mut down: std.bytes.Bytes, head: RtspHead, 
     let ask = RtspAsk { method: words[0].clone(), address: words[1].clone(), seq: rtsp_find(lines, "cseq") ?? "", lines, body: head.body.clone() }
     if ask.method == "SETUP" && w.dialled.is_empty() && !rtsp_over_tcp(rtsp_find(ask.lines, "transport") ?? "") {
         // FFmpeg waits for packets on its IPv4 address, because it knows the gate's address only.
-        w.notes.push("a camera with an IPv6 address cannot send by UDP: set the transport of its input to TCP")
+        w.notes.push(GateNote { kind: .UdpToIpv6, text: "a camera with an IPv6 address cannot send by UDP: set the transport of its input to TCP" })
         rtsp_say(mut down, 461, ask.seq)
         return true
     }
@@ -412,14 +412,14 @@ priv fn rtsp_down(mut w: RtspWay, mut down: std.bytes.Bytes, seed: str) -> RtspN
                 let next = rtsp_answer(mut w, mut down, head, seed)
                 if next != .Go { return next }
                 if w.out.len() > RTSP_OUT_BYTES {
-                    w.notes.push("a camera reads nothing, and ${w.out.len()} bytes wait for it: its connection is ended")
+                    w.notes.push(GateNote { kind: .NeverReads, text: "a camera reads nothing, and ${w.out.len()} bytes wait for it: its connection is ended" })
                     return .End
                 }
                 turn += 1
                 if turn >= RTSP_TURN { w.fresh = true }
             }
             .Bad => {
-                w.notes.push("a camera sent a message of more than ${RTSP_BODY_BYTES} bytes: its connection is ended")
+                w.notes.push(GateNote { kind: .LongMessage, text: "a camera sent a message of more than ${RTSP_BODY_BYTES} bytes: its connection is ended" })
                 return .End
             }
             .More => {
@@ -461,7 +461,7 @@ priv fn rtsp_answer(mut w: RtspWay, mut down: std.bytes.Bytes, head: RtspHead, s
         let fits = status == 200
         if fits {
             if rtsp_transport(asked, rtsp_find(head.lines, "transport") ?? "", w.dialled) is .Some(line) { lines.push(line) } else {
-                w.notes.push("a camera answered with another transport than it was asked for")
+                w.notes.push(GateNote { kind: .OtherTransport, text: "a camera answered with another transport than it was asked for" })
                 fits = false
             }
         }
@@ -562,8 +562,8 @@ priv fn rtsp_moved(mut w: RtspWay, mut down: std.bytes.Bytes, move was: RtspAsk,
         return .Dial { host: host.clone(), port }
     }
     // The address stays out of the log: it may hold a login.
-    let why = if !early { "it comes in the middle of a stream" } else if place.is_none() { "it names no plain rtsp:// address" } else { "it is one too many" }
-    w.notes.push("a redirect of a camera was not followed: ${why}")
+    let (kind, why): (GateKind, str) = if !early { (.LateRedirect, "it comes in the middle of a stream") } else if place.is_none() { (.UnreadableRedirect, "it names no plain rtsp:// address") } else { (.SurplusRedirect, "it is one too many") }
+    w.notes.push(GateNote { kind, text: "a redirect of a camera was not followed: ${why}" })
     // Found by the address of the input it is not.
     rtsp_say(mut down, 404, was.seq)
     .Go
