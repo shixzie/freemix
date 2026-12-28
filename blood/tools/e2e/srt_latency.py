@@ -141,31 +141,31 @@ def through_loss(latency):
     relay = Relay(srt)
     s = camera("srt://127.0.0.1:%d?mode=caller&latency=%d" % (relay.port, latency * 1000))
 
-    def more(pictures, damage=False):
+    def more(pictures, damage=-1):
         goal, end = state()["pictures"] + pictures, time.time() + 30
         while time.time() < end:
             now = state()
-            if now["pictures"] >= goal and (now["damaged"] > 0 or not damage):
+            if now["pictures"] >= goal and now["damaged"] > damage:
                 break
             time.sleep(0.1)
         return now, now["pictures"] >= goal and now["state"] == "connected" and now["generation"] == 1
 
     for name, every, seconds in (("nothing is lost", 0, 1), ("every 20th packet is lost for 5 s", 20, 5), ("every packet is lost for 0.6 s", 1, 0.6)):
-        before, relay.every = relay.lost, every
+        before, hurt, relay.every = relay.lost, state()["damaged"], every
         if SPOILED and every == 20:
             relay.gone = 6
         time.sleep(seconds)
         relay.every = 0
         now, goes_on = more(60)
-        lost = relay.lost - before
-        ok = goes_on and now["damaged"] == 0 and (lost > 5) == (every > 0)
-        print("  %s   latency %d ms, %s: %d packets lost, %d damaged, pictures %s" % ("ok" if ok else "FAIL", latency, name, lost, now["damaged"], "go on" if goes_on else "do not go on: %s" % now))
+        lost, hurt = relay.lost - before, now["damaged"] - hurt
+        ok = goes_on and hurt == 0 and (lost > 5) == (every > 0)
+        print("  %s   latency %d ms, %s: %d packets lost, %d damaged, pictures %s" % ("ok" if ok else "FAIL", latency, name, lost, hurt, "go on" if goes_on else "do not go on: %s" % now))
         if not ok:
             BAD.append(name)
-    relay.gone = 6
-    now, goes_on = more(60, damage=True)
-    ok = goes_on and now["damaged"] > 0
-    print("  %s   latency %d ms, six packets are lost for good: %d damaged" % ("ok" if ok else "FAIL", latency, now["damaged"]))
+    hurt, relay.gone = state()["damaged"], 6
+    now, goes_on = more(60, damage=hurt)
+    ok = goes_on and now["damaged"] > hurt
+    print("  %s   latency %d ms, six packets are lost for good: %d damaged" % ("ok" if ok else "FAIL", latency, now["damaged"] - hurt))
     if not ok:
         BAD.append("lost for good")
     s.kill()
