@@ -1,0 +1,22 @@
+namespace freemix.audio
+
+/// Steers to another fill from now on and lets at most `most` frames wait.
+/// Nothing that waits is lost, and the clock goes on: the loop walks to the new
+/// fill. A ring that is too small for `most` is replaced by a larger one, so a
+/// source that goes back and forth between two sizes does that once.
+pub fn SourceSyncState.hold_fill(mut s: SourceSyncState, target: u64, most: u64) fails { AudioMixError } {
+    let next = s.config
+    next.target_fill_frames = target
+    next.max_fill_frames = most
+    next.capacity_frames = std.num.max<u64>(most, next.capacity_frames)
+    validate_source_sync_config(next)?
+    if next.capacity_frames > s.ring.capacity_frames() {
+        let ring = AudioRing.new(1, next.capacity_frames, 1)?
+        let n = s.ring.len_frames()
+        let held = Vec.filled(n, 0.0f32)
+        let _ = s.ring.snapshot_tail(n, mut held[0..n])
+        let _ = ring.push_frames(held)
+        s.ring = move ring
+    }
+    s.config = next
+}

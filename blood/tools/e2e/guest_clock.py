@@ -1,0 +1,197 @@
+"""See guest_clock.sh. Each guest says a tone that is loud for half a second and half as loud for the next, by their own
+clock. Sound that ran out is a silence inside it, sound that was left out makes one half second too short. The packets
+of an intercom channel are numbered and in the show's time, so both are measured in samples and not by this computer."""
+import statistics
+from intercom_daemon import *
+
+FPS, SECONDS = int(os.environ["FM_RTC_FPS"]), int(os.environ.get("FM_SECONDS", "170"))
+PIECE, HALF, SLICE, HZ = 2880, 24000, 240, 1000
+# How late a post may be, by this client's own fault, before what follows it is not judged.
+SHY = 0.015
+READY = {"camera": "Ready", "microphone": "Ready", "speaker": "Ready", "audio_on": True, "video_on": False,
+         "round_trip_ms": 40, "echo_loss_db10": None, "jitter_ms": 7, "loss_permille": 0, "send_kbps": 900, "receive_kbps": 800}
+SECOND = b"".join(struct.pack("<h", int(32767 * (0.25 if i < HALF else 0.125) * math.sin(2 * math.pi * HZ * i / 48000))) for i in range(48000)) * 2
+
+
+class Caller:
+    """A guest without a browser: the page's own requests, 60 ms of sound at a time."""
+    def __init__(self, studio, name, ppm):
+        self.studio, self.name, self.speed, self.on, self.why = studio, name, 1 + ppm / 1e6, True, None
+        self.seat, self.term, self.lates, self.sent = None, 0, [], 0
+        got = self.post("claim", {"code": studio.invite(name), "name": name, "key": secrets.token_hex(32)})
+        if "token" not in got:
+            raise Failed("%s was not let in: %s" % (name, got))
+        self.seat, self.id = got["token"], got["guest"]
+        self.epoch = self.post("link", {})["epoch"]
+        self.act({"Report": {"report": READY}})
+        threading.Thread(target=self.guard, args=(self.stay,), daemon=True).start()
+
+    def ask(self, link, path, body, kind, head={}):
+        head = dict(head, **{"Content-Type": kind, "Origin": "https://127.0.0.1:%d" % self.studio.web})
+        if self.seat:
+            head["Authorization"] = "Bearer " + self.seat
+        link.request("POST", "/v1/guest/" + path, body, head)
+        answer = link.getresponse()
+        return answer.status, answer.read()
+
+    def post(self, path, body):
+        link = http_link(self.studio)
+        try:
+            return json.loads(self.ask(link, path, json.dumps(body), "application/json")[1])
+        finally:
+            link.close()
+
+    def act(self, what):
+        return self.post("act", {"epoch": self.epoch, "act": what})
+
+    def guard(self, work):
+        try:
+            work()
+        except Exception as e:
+            self.why = self.why or repr(e)
+
+    def stay(self):
+        while self.on:
+            got = self.post("poll", {"epoch": self.epoch, "after": 0, "signals_after": 0})
+            if "refusal" in got:
+                raise Failed("the lobby says %s" % got["refusal"])
+            self.act({"Pong": {"probe": got["probe"]}})
+            time.sleep(0.7)
+
+    def enter(self, number):
+        s = self.studio
+        s.cli("guest", "admit", self.id, "mic,chat")
+        got = self.act("Ticket")
+        if "Ticket" not in got:
+            raise Failed("%s gets no ticket: %s" % (self.name, got))
+        got = self.post("media/open", {"ticket": got["Ticket"]["ticket"]["token"]})
+        if "token" not in got:
+            raise Failed("%s gets no media: %s" % (self.name, got))
+        self.key = got["token"]
+        threading.Thread(target=self.guard, args=(self.talk,), daemon=True).start()
+        slot = s.person(self.id)["slot"]
+        wait("%s has a line" % self.name, 10, lambda: self.line(slot) is not None, 0.2)
+        s.cli("talk", "bind", slot, number, "--guest", self.id)
+        self.slot = slot
+
+    def line(self, slot):
+        rows = json.loads(self.studio.cli("talk", "--json"))["lines"]
+        return next((row for row in rows if row["guest"]["slot"] == slot), None)
+
+    def talk(self):
+        link, self.begin = http_link(self.studio), time.monotonic()
+        self.wall = time.time() - self.begin
+        while self.on:
+            due = self.begin + (self.sent + 1) * PIECE / 48000 / self.speed
+            time.sleep(max(0, due - time.monotonic()))
+            late = time.monotonic() - due
+            if late > SHY:
+                self.lates.append((time.time(), late))
+            at = self.sent * PIECE % 48000 * 2
+            self.sent += 1
+            status, body = self.ask(link, "media/sound", struct.pack("<BBHI", 1, 0, self.term, self.sent) + SECOND[at:at + PIECE * 2],
+                                    "application/octet-stream", {"X-FreeMix-Media": self.key})
+            if status != 200:
+                raise Failed("a post is refused: %d %s" % (status, body[:120]))
+            self.term = struct.unpack_from("<H", body, 2)[0]
+
+
+def judge(name, caller, listener, start):
+    """Silences, half seconds of a wrong length, and how long sound was on its way."""
+    rows = [(now, p) for now, _, p in list(listener.packets) if now >= start]
+    levels, times = [], []
+    for now, p in rows:
+        for i in range(0, 960, SLICE):
+            levels.append(math.sqrt(sum(v * v for v in p[i:i + SLICE]) / SLICE) / 32768)
+            times.append(now - 0.02 + i / 48000)
+    full = sorted(levels)[len(levels) * 3 // 4]
+    if full < 0.02:
+        raise Failed("%s is not heard" % name)
+    faults, edges, quiet, state = [], [], 0, None
+    for n, level in enumerate(levels):
+        if level < full * 0.15:
+            quiet += 1
+            continue
+        if quiet:
+            faults.append((times[n], "%d ms of silence" % (quiet * 5)))
+        quiet = 0
+        now = level > full * 0.75
+        # A new level counts once it holds for 20 ms.
+        if state is None:
+            state = now
+        elif now != state and n + 4 <= len(levels) and all((v > full * 0.75) == now for v in levels[n:n + 4]):
+            state = now
+            edges.append(n)
+    if quiet:
+        faults.append((times[-1], "%d ms of silence at the end" % (quiet * 5)))
+    usual = HALF / caller.speed / SLICE
+    for a, b in zip(edges, edges[1:]):
+        if abs(b - a - usual) > 5:
+            faults.append((times[b], "half a second is %d ms long" % ((b - a) * 5)))
+    if len(edges) < SECONDS:
+        raise Failed("only %d changes of %s are heard in %d s" % (len(edges), name, SECONDS))
+    half = 0.5 / caller.speed
+    waits = [(times[e] - caller.wall - caller.begin) % half * 1000 for e in edges]
+    judged = [f for f in faults if not any(f[0] - 1.5 < now <= f[0] for now, _ in caller.lates)]
+    told = (caller.line(caller.slot) or {}).get("voice_underruns")
+    print("  %d fps, %s: %d faults in %.0f s, %d more not judged because this client was late (%d late posts, %.0f ms at most)"
+          % (FPS, name, len(judged), len(rows) / 50, len(faults) - len(judged), len(caller.lates), max([l for _, l in caller.lates], default=0) * 1000))
+    for at, what in judged[:6]:
+        print("    after %.1f s: %s" % (at - start, what))
+    print("    microphone to listener %.0f ms at the start, %.0f at the end, %.0f to %.0f between; the daemon counts %s ticks without enough sound"
+          % (statistics.median(waits[:10]), statistics.median(waits[-10:]), min(waits), max(waits), "no" if told is None else told), flush=True)
+    out = []
+    if judged:
+        out.append("%s has %d faults" % (name, len(judged)))
+    if len(faults) - len(judged) > 3:
+        out.append("%s could not be judged: this client was late" % name)
+    if listener.lost:
+        out.append("the listener of %s lost %d packets" % (name, listener.lost))
+    return out
+
+
+def clocks(held):
+    studio = Crew("clocks", [5, 6], extra=[])
+    held.append(studio.stop)
+    studio.cli("guest", "open", role="ADMIN")
+    people = []
+    for channel, (name, ppm, number) in enumerate((("a slow guest", -2000, 5), ("a fast guest", 2000, 6)), 1):
+        studio.cli("intercom", "set", channel, "name=Line%d" % channel, "page=on")
+        studio.cli("intercom", "hear", channel, number)
+        caller = Caller(studio, name, ppm)
+        held.append(lambda c=caller: setattr(c, "on", False))
+        caller.enter(number)
+        studio.cli("intercom", "talk", channel, number)
+        listener = Listener(studio, channel)
+        listener.start()
+        held.append(lambda l=listener: setattr(l, "on", False))
+        people.append((name, caller, listener))
+    for name, _, listener in people:
+        wait("%s is heard" % name, 15, lambda: len(listener.packets) > 50 and listener.level(HZ) > 0.02, 0.1)
+    time.sleep(2)
+    start = time.time()
+    while time.time() < start + SECONDS:
+        time.sleep(1)
+        for name, caller, listener in people:
+            if caller.why or listener.why:
+                raise Failed("%s or the listener broke off: %s %s" % (name, caller.why, listener.why))
+    bad = [b for name, caller, listener in people for b in judge(name, caller, listener, start)]
+    show = [line.split() for line in studio.cli("stats").splitlines()]
+    print("  the daemon's show: " + ", ".join("%s %s" % (r[0], r[1]) for r in show if len(r) > 1 and r[0] in ("show.late", "show.skipped", "show.work_p95", "show.budget")), flush=True)
+    if bad:
+        raise Failed("; ".join(bad))
+
+
+held = []
+try:
+    clocks(held)
+    print("PASS guest clocks at %d fps" % FPS, flush=True)
+except (Failed, OSError, subprocess.SubprocessError, ValueError, KeyError) as e:
+    print("FAIL %s" % str(e)[:2000], flush=True)
+    sys.exit(1)
+finally:
+    for close in reversed(held):
+        try:
+            close()
+        except Exception as e:
+            print("  NOTE closing: %r" % e, flush=True)

@@ -41,6 +41,8 @@ priv struct TalkPath {
     /// The `audio_term` that the sound in `voice` was sent in.
     term: u64
     voice: freemix.audio.SourceSyncState
+    /// What a media link asks `voice` to hold. 0 without one. See `guest_voice`.
+    hold: u64 = 0
     /// Ticks that found too little of this guest's voice while it was on.
     short: u64 = 0
     out: TalkOut = TalkOut {}
@@ -281,7 +283,7 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
         // The permission may have ended after the queue was filled.
         let term = freemix.guest.guest_voice_term(t.desk, line.guest, line.generation) ?? 0
         if term != t.paths[i].term {
-            let .Ok(clean) = (try output_side(t.config)) else {
+            let .Ok(clean) = (try guest_voice_queue(t.config, t.paths[i].hold)) else {
                 t.paths.retain { p => p.guest != guest }
                 continue
             }
@@ -320,10 +322,11 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
     move sources
 }
 
-/// Queues are sized for one video frame. Waiting sound is dropped.
+/// Queues are sized for one video frame. Waiting sound is dropped. Only a voice
+/// from a media link is not: what it holds does not depend on the frame.
 priv fn retime_talkback(mut t: Talkback, rate: freemix.types.FrameRate) fails { MediaError } {
     let config = output_queue(rate)?
-    for path in mut t.paths { path.voice = output_side(config)? }
+    for path in mut t.paths { if path.hold == 0 { path.voice = output_side(config)? } }
     if t.seat.take() is .Some(seat) {
         let mic = output_side(talk_mic_config(config, seat.post))?
         t.seat = .Some(TalkSeat { session: seat.session, epoch: seat.epoch, mic: move mic, post: seat.post, short: seat.short })

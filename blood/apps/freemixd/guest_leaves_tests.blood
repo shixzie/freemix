@@ -1,0 +1,92 @@
+namespace freemixd_main
+
+// Every way in which a guest's voice may end while 120 ms of it wait in the
+// show, one test each. The tick after it is judged alone: a queue, a strip or an
+// alias that is emptied one tick late fails here. Real lobby, links and mixer,
+// with constant sound in memory. `gs_*` and `gf_*` come from the tests beside
+// this file: input 1 has five ticks of delay, and so has its alias, input 3.
+
+@derive(Copy)
+priv enum GuestWay { Withdraws, Removed, RoomClosed, LinkEnds }
+
+priv fn gw_out(way: GuestWay, lobby: u64, who: StageGuest, seq: u64)
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks } fails { freemix.guest.LobbyRefusal } {
+    match way {
+        // As the page says it with its next request.
+        .Withdraws => { let _ = freemix.guest.MediaLinks.receive_sound(who.key, freemix.guest.MediaStamp { seq, term: 1, cut: true }, [])? },
+        .Removed => freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby, .Remove { guest: freemix.guest.GuestId { value: who.guest.guest } })?,
+        .RoomClosed => freemix.guest.GuestLobby.close(freemix.guest.lobby_admin_grants(), lobby)?,
+        .LinkEnds => freemix.guest.MediaLinks.close(who.key),
+    }
+}
+
+/// Samples of this guest that wait in the show.
+priv fn gw_waiting(s: GuestStage, who: StageGuest) -> u64 {
+    let .Some(g) = s.live.guests else { return 0 }
+    let n = 0u64
+    for i in 0..g.talk.paths.len() { if g.talk.paths[i].guest == who.guest.guest { n += g.talk.paths[i].voice.fill_frames() } }
+    n
+}
+
+/// The loudest of Program, which recordings and outputs get, Master and the
+/// meters of the first three strips.
+priv fn gw_loudest(s: GuestStage) -> f32 {
+    let .Some(mixer) = s.live.audio else { return -1.0 }
+    let most = std.num.max<f32>(freemix.live_audio.stereo_peaks(mixer.program()).left, freemix.live_audio.stereo_peaks(mixer.master()).left)
+    for i in 0..3 {
+        if mixer.strip_peaks(s.show.inputs[i].id) is .Some(p) { most = std.num.max<f32>(most, p.left) }
+    }
+    most
+}
+
+priv fn gw_story(way: GuestWay)
+    needs { GuestStudio, freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { MediaError, freemix.guest.LobbyRefusal, freemix.live_audio.RenderError } {
+    let s = gf_stage()?
+    let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+    let ana = gs_join(lobby, "Ana")?
+    let bo = gs_join(lobby, "Bo")?
+    gs_tick(mut s)?
+    let input = gs_input(s, 0)
+    assert gs_bind(mut s, ana, input) is .Some(.Status(_))
+    let heard = gs_talk(mut s, [ana.clone(), bo.clone()], [0.25, 0.0], 30)?
+    assert gw_loudest(s) > 0.49 && heard[1] > 0.2 && gw_waiting(s, ana) >= 2_880
+
+    s.seq += 1
+    gw_out(way, lobby, ana, s.seq)?
+    gs_tick(mut s)?
+    assert gw_loudest(s) == 0.0 && gf_tail(s)? == 0.0 && gw_waiting(s, ana) == 0
+    // Bo's return, which had her voice, has no sample of it any more.
+    if (try freemix.guest.MediaLinks.sound(bo.key, s.seq, [])) is .Ok(back) {
+        for v in back.samples { assert tb_near(v, 0.0) }
+    } else { assert way is .RoomClosed }
+    for _ in 0..10 {
+        gs_tick(mut s)?
+        assert gw_loudest(s) == 0.0 && gw_waiting(s, ana) == 0
+    }
+    GuestStudio.close(mut s.live)
+}
+
+test "guest leaves: a guest who withdraws the microphone is silent in that tick, with 120 ms waiting" {
+    provide { std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } { gw_story(.Withdraws)? } } }
+    } }
+}
+
+test "guest leaves: a guest who is removed is silent in that tick, with 120 ms waiting" {
+    provide { std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } { gw_story(.Removed)? } } }
+    } }
+}
+
+test "guest leaves: a room that is closed is silent in that tick, with 120 ms waiting" {
+    provide { std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } { gw_story(.RoomClosed)? } } }
+    } }
+}
+
+test "guest leaves: a connection that ends is silent in that tick, with 120 ms waiting" {
+    provide { std.sys.Clock.Test, GuestDice, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } { gw_story(.LinkEnds)? } } }
+    } }
+}
