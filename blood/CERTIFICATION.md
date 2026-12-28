@@ -874,7 +874,7 @@ pictures. A second queue received the software return throughout.
 6. *Echo.* Without earphones, at normal volume, in a quiet room. Record Program and the other guest's return.
 7. *Round trip.* Phone A claps next to a recorder; guest B's phone lies next to a loudspeaker of the studio return. Measure the clap and its return on one recording, ten times.
 8. Take a phone call, put the browser in the background, lock the phone, change from Wi-Fi to mobile data. After each the page must recover or say what to do.
-9. Lobby and chat: private and group messages, `$R guest say all "TEXT"`, remove a guest. The removed one cannot come back with the same link.
+9. Lobby and chat: private and group messages, `$R guest say all "TEXT"`, remove a guest. The removed one cannot come back with the same link. With a delay of 500 ms on Master, remove a guest who is speaking: they are heard for half a second more. Without a delay they are silent at once.
 10. Eight phones at once for 30 minutes. Write down heat, battery and stops.
 11. A telephone: `--sip-listen 192.0.2.10:5060 --sip-allow 192.0.2.0/24`, then `$R sip list`, `$R sip answer CALL 5`. Use a desk phone of a known maker. The call is encrypted only with `--sip-tls PORT` and a phone that asks for it; `--sip-encrypted` refuses all others. With `--sip-video` also a video phone: its picture in its seat, Program on its screen, and no torn picture when the phone turns or changes its size.
 
@@ -1446,9 +1446,10 @@ Row: RC-009.
 2. Build the same show in vMix. Fetch the state document of both; compare field by field.
 3. Send the same 50 common functions to both, one after another; compare the state after each.
 4. Use Companion, a vMix controller app and one of your own scripts for a ten-minute show.
-5. `--vmix-tcp-role viewer`: switching must be refused.
+5. Pull `SetFader` to 128 with a controller, finish the T-bar on `/room`, and go on to 255. In FreeMix Program must stay on the new picture. Do the same in vMix, finishing the T-bar there by hand, and write down what it does: FreeMix differs here on purpose, and vMix's own behaviour was never tried.
+6. `--vmix-tcp-role viewer`: switching must be refused.
 
-**Pass.** The same command gives the same visible effect, or FreeMix refuses with a reason. FreeMix has 8 overlays, vMix 16. **Script.** The four above.
+**Pass.** The same command gives the same visible effect, or FreeMix refuses with a reason. FreeMix has 8 overlays, vMix 16. `SetFader` after somebody else has finished or cancelled the T-bar is the one intended difference (step 5; README, "vMix controllers: where `SetFader` differs from vMix"). **Script.** The four above.
 
 ## 8.2 OMT with vMix and OBS
 
