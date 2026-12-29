@@ -95,7 +95,8 @@ test "daemon: monitors serve the committed bus even between clock ticks and the 
                         assert before.body == server.call(monitor_request(pgm)).body
                         let _ = freemix.api.ControlApi.switch_cut(freemix.api.ApiCutRequest {}, .Some("Bearer test-operator-token"))?
                         let after = server.call(monitor_request(pgm))
-                        assert after.header("X-FreeMix-Frame") == .Some("0")
+                        // Frame 0 was drawn before the cut.
+                        assert before.header("X-FreeMix-Frame") == .Some("0") && after.header("X-FreeMix-Frame") == .Some("1")
                         assert after.header("X-FreeMix-Revision") == .Some("1")
                         assert before.header("X-FreeMix-Input") == .Some("1")
                         assert red.header("X-FreeMix-Input") == .Some("2")

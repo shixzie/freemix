@@ -133,8 +133,6 @@ pub struct ShowMark {
     pub appends: u64
     /// Orders for recorders, live delays or replay waited as well.
     pub orders: bool = false
-    /// A picture that a page asked for, and that the next tick draws.
-    pub pictures: bool = false
 }
 
 pub const BUSY_CODE: str = "journal_busy"
