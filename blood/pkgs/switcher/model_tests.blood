@@ -233,7 +233,7 @@ priv fn push_overlay_opacity(s: SwitcherState, mut broken: Vec<verify.FailureId>
                 ""
             },
         }
-        if name != "" { broken.push(verify.FailureId.invariant(name, verify.FailureKind.Custom(name))) }
+        if name != "" { broken.push(verify.FailureId.invariant(name, verify.FailureKind.Custom(name.clone()))) }
     }
 }
 
