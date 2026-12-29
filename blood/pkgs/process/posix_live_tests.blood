@@ -380,7 +380,7 @@ test "orphans: a child that ignores the request is gone at the fixed time, howev
         // A machine without a free processor, but only for the guard: a look, or a search, that takes 25 s.
         let looks = live_tool(at, "sleep", "[ \"$$1\" = 0.1 ] && exec /bin/sleep 25; exec /bin/sleep \"$$1\"")?
         let searches = live_tool(at, "grep", "/bin/sleep 25; exec /usr/bin/grep \"$$@\"")?
-        for path in ["/usr/bin:/bin", looks, searches] {
+        for path in ["/usr/bin:/bin", looks, searches.clone()] {
             let (guard, child, away, line) = live_deaf(at, path, 300)?
             assert away > 1 && live_runs(away) && live_runs(child)
             let since = std.sys.Clock.now()
