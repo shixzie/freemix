@@ -94,6 +94,20 @@ pub fn check_surface_addresses(plan: freemix.automation.SurfacePlan, own: [u16],
     for row in plan.tally { for at in row.to { if surface_reaches_daemon(at, own, machine) { fail SurfaceFileError.OwnPort } } }
 }
 
+/// A network's broadcast address is no address of a computer: a mistake in the file, not one that may come back.
+pub fn check_surface_ways(plan: freemix.automation.SurfacePlan, machine: Option<Vec<std.sys.Ipv4Addr>>) needs { std.sys.Net } fails { SurfaceFileError } {
+    for i in 0..plan.layout.devices.len() {
+        if plan.layout.devices[i].link.leaves_from() is .Some(ip) && !surface_has(ip, machine) && surface_is_broadcast(ip) {
+            fail SurfaceFileError.Config(.File(.Device { row: i + 1, problem: .From }))
+        }
+    }
+    for i in 0..plan.tally.len() {
+        if plan.tally[i].from is .Some(ip) && !surface_has(ip, machine) && surface_is_broadcast(ip) {
+            fail SurfaceFileError.Config(.Tally { row: i + 1, problem: .From })
+        }
+    }
+}
+
 /// The part of the check that needs no network.
 pub fn check_surface_ports(layout: freemix.automation.SurfaceLayout, own: [u16]) fails { SurfaceFileError } {
     for device in layout.devices {
@@ -126,6 +140,7 @@ pub fn load_surface(path: str, bundle: str, own: [u16]) -> freemix.automation.Su
             check_surface_ports(plan.layout, own)?
             let machine: Option<Vec<std.sys.Ipv4Addr>> = try std.sys.Net.local_addrs()
             check_surface_addresses(plan, own, machine)?
+            check_surface_ways(plan, machine)?
             SurfaceBook.begin(document, text, own)
             plan
         }

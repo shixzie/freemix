@@ -141,8 +141,8 @@ pub service ControlSurface {
     fn close()
 }
 
-/// A line for each address that came or went since the last look.
-priv fn surface_tell_ways(mut s: SurfaceState) {
+/// A line for each address that came or went since the last look, and the state for the page.
+priv fn surface_tell_ways(mut s: SurfaceState) needs { SurfaceBook } {
     let absent: Vec<std.sys.Ipv4Addr> = []
     let lines: Vec<str> = []
     for way in s.sockets.named {
@@ -155,11 +155,12 @@ priv fn surface_tell_ways(mut s: SurfaceState) {
         } else { "freemixd: control surface: address ${way.from.text()} is there. Tally and OSC for ${groups} leave now" })
     }
     s.absent = absent
+    SurfaceBook.waits(surface_waits(s.sockets))
     for line in lines { s.news.push(line.clone()) }
 }
 
 /// Looks once a second. What waited for an address is told everything again: devices by their new connection.
-priv fn surface_look(mut s: SurfaceState, mut parts: SurfaceParts, now_ms: u64) needs { std.sys.Net, std.os.Libc } {
+priv fn surface_look(mut s: SurfaceState, mut parts: SurfaceParts, now_ms: u64) needs { std.sys.Net, std.os.Libc, SurfaceBook } {
     if s.sockets.named.is_empty() || (s.looked_ms is .Some(last) && now_ms.saturating_sub(last) < SURFACE_LOOK_MS) { return }
     s.looked_ms = .Some(now_ms)
     let back = surface_look_ways(mut s.sockets)
@@ -511,7 +512,7 @@ priv fn surface_tell(mut s: SurfaceState, there: Vec<bool>, now_ms: u64) needs {
     for name in SurfaceMidi.names() {
         if ports.len() < freemix.protocol.MAX_SURFACE_DESK_PORTS && name.len() <= freemix.protocol.MAX_SURFACE_DESK_NAME { ports.push(name.clone()) }
     }
-    SurfaceBook.tell(.Some(ports), there, surface_waits(s.sockets), true)
+    SurfaceBook.tell(.Some(ports), there, true)
 }
 
 /// Name displays, knob lights and coloured pads, after the motors and lamps.
@@ -549,7 +550,10 @@ priv fn surface_reopen(mut s: SurfaceState, plan: freemix.automation.SurfacePlan
     s.earlier.pulls += s.report.input.dropped_pulls
     s.report.input = freemix.automation.SurfaceStats {}
     s.told_ms = .None
-    if (try surface_open(mut s, plan)).is_err() { SurfaceBook.tell(.None, [], [], false) }
+    if (try surface_open(mut s, plan)).is_err() {
+        SurfaceBook.tell(.None, [], false)
+        SurfaceBook.waits([])
+    }
 }
 
 /// One try for each lamp, and none after a device has failed.

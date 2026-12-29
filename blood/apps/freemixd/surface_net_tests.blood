@@ -158,6 +158,26 @@ priv layer SnPlaceNet: std.sys.Net needs { std.sys.Net, SnPlace } {
         }
         std.sys.Net.bind(fd, addr)?
     }
+    fn set_broadcast(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn local_addrs() -> Vec<std.sys.Ipv4Addr> fails { std.sys.IoError } {
+        let out: Vec<std.sys.Ipv4Addr> = []
+        if SnPlace.here() { out.push(std.sys.Ipv4Addr.from_bits(0xC000_0205)) }
+        out
+    }
+    ..
+}
+
+/// Binds to every address, as Linux does for a network's broadcast address and with ip_nonlocal_bind. The computer has
+/// 192.0.2.5, and 192.0.2.255 is the broadcast address there.
+priv layer SnEasyNet: std.sys.Net needs { std.sys.Net } {
+    fn set_broadcast(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn local_addrs() -> Vec<std.sys.Ipv4Addr> fails { std.sys.IoError } {
+        let out: Vec<std.sys.Ipv4Addr> = [std.sys.Ipv4Addr.from_bits(0xC000_0205)]
+        out
+    }
+    fn connect_fd(_fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        if addr is .V4 { ip, .. } && ip.bits() == 0xC000_02FF { fail std.sys.IoError { kind: .Denied, path: "" } }
+    }
     ..
 }
 
@@ -271,4 +291,66 @@ test "net tally: a device that something else still reaches stays connected with
     sockets.named[0].socket = .Some(9)
     sockets.named[0].turn = 2
     assert surface_link_turn(sockets, link) == .Some(2) && surface_link_turn(sockets, alone) == .Some(2)
+}
+
+test "net tally: the first question after a long pause gets the state of now, whichever way it went" {
+    let config = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(SN_AWAY)?), run: 9 }
+    let core = su_core()
+    provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuPostBox, SnPlaceSwitch, SuAuthority(core) } { provide { SuNet } { provide { SnPlaceNet } {
+            provide { SurfaceBook.Live(.Some(SB_PATH)) } {
+                SurfaceBook.begin(freemix.automation.SurfaceDocument.read(SN_AWAY)?, SN_AWAY, [])
+                provide { ControlSurface.Live(config) } {
+                    assert ControlSurface.open()? == 1
+                    // Nobody has asked before, and no turn has run.
+                    assert sb_ask(.List { from: 0 }, 1)?.waiting.len() == 1
+                    su_turn(1)
+                    // The questions are 6.6 seconds apart, and each state is a second old.
+                    SnPlace.put(true)
+                    su_turn(168)
+                    su_turn(200)
+                    assert sb_ask(.List { from: 0 }, 6_601)?.waiting.is_empty()
+                    SnPlace.put(false)
+                    su_turn(368)
+                    su_turn(400)
+                    assert sb_ask(.List { from: 0 }, 13_201)?.waiting.len() == 1
+                    ControlSurface.close()
+                }
+            }
+        } } }
+    }
+}
+
+test "net tally: a bind alone does not make an address this computer's own, and a network's broadcast address is refused with its row" {
+    let mine: Option<Vec<std.sys.Ipv4Addr>> = .Some([std.sys.Ipv4Addr.from_bits(0xC000_0205)].to_vec())
+    let fine = freemix.automation.parse_surface_plan(SN_AWAY)?
+    let gone = freemix.automation.parse_surface_plan(std.text.replace(SN_AWAY, "192.0.2.5", "192.0.2.6"))?
+    let cast = freemix.automation.parse_surface_plan(std.text.replace(SN_AWAY, "192.0.2.5", "192.0.2.255"))?
+    provide { SuWire, OscNet, std.sys.MemFs, SurfaceBook.Off } { provide { SnEasyNet } {
+        // Neither has a socket, so nothing leaves by another way. The start with a missing address goes on.
+        assert surface_waits(surface_sockets(fine)?).is_empty()
+        for plan in [gone.clone(), cast.clone()] { assert surface_waits(surface_sockets(plan)?).len() == 1 }
+        check_surface_ways(fine, mine)?
+        check_surface_ways(gone, mine)?
+        assert (try check_surface_ways(cast, mine)) == .Err(.Config(.File(.Device { row: 1, problem: .From })))
+        cast.layout.devices.clear()
+        assert (try check_surface_ways(cast, mine)) == .Err(.Config(.Tally { row: 1, problem: .From }))
+        // Without the list nobody can say.
+        check_surface_ways(cast, .None)?
+        // The daemon asks when it reads the file.
+        std.sys.Fs.make_dir_all("/etc/fm")?
+        std.sys.Fs.make_dir_all("/shows/a.freemix")?
+        std.sys.Fs.write_atomic(SB_PATH, std.bytes.of_str(std.text.replace(SN_AWAY, "192.0.2.5", "192.0.2.255")).view_of())?
+        let none: Vec<u16> = []
+        assert (try load_surface(SB_PATH, "/shows/a.freemix", none)) is .Err(.Config(.File(.Device { row: 1, problem: .From })))
+        std.sys.Fs.write_atomic(SB_PATH, std.bytes.of_str(std.text.replace(SN_AWAY, "192.0.2.5", "192.0.2.6")).view_of())?
+        assert load_surface(SB_PATH, "/shows/a.freemix", none)?.tally.len() == 2
+    } }
+}
+
+test "net tally: the system's own word for a broadcast address is understood" {
+    provide { NativeTestHost } {
+        assert surface_is_broadcast(std.sys.Ipv4Addr.from_bits(0x7FFF_FFFF))
+        assert !surface_is_broadcast(std.sys.Ipv4Addr.from_bits(0x7F00_0001))
+    }
 }

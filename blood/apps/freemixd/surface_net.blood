@@ -28,7 +28,7 @@ priv struct SurfaceSockets {
     named: Vec<SurfaceWay> = []
 }
 
-priv fn surface_socket(at: std.sys.SocketAddr, broadcast: bool) -> i32 needs { std.sys.Net, std.os.Libc } fails { SurfaceOpenError } {
+priv fn surface_socket(at: std.sys.SocketAddr, broadcast: bool) -> i32 needs { std.sys.Net } fails { SurfaceOpenError } {
     let fd = std.sys.bind_udp(at) catch {
         e => {
             let absent = e.kind is .Other { code } && code == std.os.EADDRNOTAVAIL
@@ -36,11 +36,7 @@ priv fn surface_socket(at: std.sys.SocketAddr, broadcast: bool) -> i32 needs { s
         }
     }
     let bad = (try std.sys.Net.set_nonblocking(fd, true)).is_err()
-    if broadcast && !bad {
-        // Not among the standard library's constants.
-        let name: i32 = if std.os.target() is .Linux { 6 } else { 32 }
-        bad = (try std.os.set_option(fd, std.os.SOL_SOCKET, name, 1)).is_err()
-    }
+    if broadcast && !bad { bad = (try std.sys.Net.set_broadcast(fd, true)).is_err() }
     if bad {
         std.sys.Net.close_quiet(move fd)
         fail SurfaceOpenError.Socket
@@ -61,6 +57,32 @@ priv fn surface_named(from: std.sys.Ipv4Addr) -> i32 needs { std.sys.Net, std.os
         fail SurfaceOpenError.Socket
     }
     std.os.into_raw(move fd)
+}
+
+/// Whether `machine`, the list of this computer's addresses, has it. All of 127.x is here without being listed, and
+/// without a list the bind alone decides.
+priv fn surface_has(ip: std.sys.Ipv4Addr, machine: Option<Vec<std.sys.Ipv4Addr>>) -> bool {
+    if (ip.bits() >> 24) == 127 { return true }
+    let .Some(mine) = machine else { return true }
+    mine.any { one => one == ip }
+}
+
+/// A new way. A bind alone does not say that the address is here: Linux also binds to the broadcast address of a network,
+/// and with ip_nonlocal_bind to any address, and then sends by the way that it prefers.
+priv fn surface_new_way(from: std.sys.Ipv4Addr) -> i32 needs { std.sys.Net, std.os.Libc } fails { SurfaceOpenError } {
+    let raw = surface_named(from)?
+    let machine: Option<Vec<std.sys.Ipv4Addr>> = try std.sys.Net.local_addrs()
+    if surface_has(from, machine) { return raw }
+    std.sys.Net.close_quiet(std.os.from_raw(raw))
+    fail SurfaceOpenError.Absent
+}
+
+/// The system refuses to connect a plain socket to a network's broadcast address. Nothing is sent.
+priv fn surface_is_broadcast(ip: std.sys.Ipv4Addr) -> bool needs { std.sys.Net } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: 0 }) catch { _ => return false }
+    let tried = try std.sys.Net.connect_fd(fd, std.sys.SocketAddr.V4 { ip, port: 9 })
+    std.sys.Net.close_quiet(move fd)
+    tried is .Err(e) && e.kind is .Denied
 }
 
 priv fn surface_close(mut sockets: SurfaceSockets) needs { std.sys.Net } {
@@ -86,7 +108,7 @@ priv fn surface_need_way(mut sockets: SurfaceSockets, from: std.sys.Ipv4Addr, to
         if !way.to.contains(to) { way.to.push(to) }
         return
     }
-    let socket: Option<i32> = match (try surface_named(from)) {
+    let socket: Option<i32> = match (try surface_new_way(from)) {
         .Ok(raw) => .Some(raw),
         .Err(.Absent) => .None,
         .Err(why) => fail why,
@@ -156,7 +178,8 @@ priv fn surface_waits(sockets: SurfaceSockets) -> Vec<freemix.protocol.SurfaceDe
 priv fn surface_look_ways(mut sockets: SurfaceSockets) -> Vec<std.sys.Ipv4Addr> needs { std.sys.Net, std.os.Libc } {
     let back: Vec<std.sys.Ipv4Addr> = []
     for way in mut sockets.named {
-        match (try surface_named(way.from)) {
+        let tried = if way.socket.is_some() { try surface_named(way.from) } else { try surface_new_way(way.from) }
+        match tried {
             .Ok(raw) => {
                 if way.socket.is_some() { std.sys.Net.close_quiet(std.os.from_raw(raw)) } else {
                     way.socket = .Some(raw)

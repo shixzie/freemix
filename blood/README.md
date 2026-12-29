@@ -407,7 +407,14 @@ daemon's log says so once. Studio's page of control surfaces and
 for as long as it lasts. The daemon looks once a second. When the address is
 back it sends everything again, without a restart, and the log says that too.
 A cable that is pulled while the computer keeps the address is not noticed:
-then nothing arrives and nothing is said. On a Mac none of this has been run.
+then nothing arrives and nothing is said. Nor is an address that is lost later
+on a computer with `net.ipv4.ip_nonlocal_bind=1`, as some failover setups have
+it. On a Mac none of this has been run.
+
+The broadcast address of a network, such as `192.168.10.255`, is no address of
+a computer and does not work in `from`. The daemon does not start with it and
+names the row. If that network is not there at the start, the daemon cannot
+tell, starts, and waits for an address that never comes.
 
 ## vMix controllers: where `SetFader` differs from vMix
 
