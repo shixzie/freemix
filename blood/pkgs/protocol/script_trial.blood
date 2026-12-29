@@ -57,6 +57,9 @@ pub struct ScriptTrialReport {
     @std.Json(omit_empty: true) pub message: Option<str> = .None
     /// Empty while it runs.
     pub lines: Vec<ScriptTrialLine>
+    /// How many lines came after these and did not fit. What a `cut` trial had
+    /// not reached yet is not counted. Only a module can do so much.
+    pub unlisted: u64 = 0
     /// Show time that passed, waits, instructions, and bytes of a module's memory.
     pub frames: u64
     pub waits: u32
@@ -77,6 +80,7 @@ pub fn ScriptTrialReport.validate(report: ScriptTrialReport) fails { WireError }
     if report.lines.len() > MAX_SCRIPT_TRIAL_LINES {
         fail WireError.TooManyItems { field: "lines", count: report.lines.len(), maximum: MAX_SCRIPT_TRIAL_LINES }
     }
+    if report.unlisted != 0 && report.lines.is_empty() { fail bad_script_desk("unlisted") }
     for line in report.lines {
         line.validate()?
         if !line.input_fits() { fail bad_script_desk("input") }

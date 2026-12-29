@@ -34,6 +34,8 @@ pub struct ScriptDiskWork {
     pub log: str
     /// The file's new content, when it changed.
     pub runs: Option<Vec<SavedModuleRun>>
+    /// Modules to read, by digest: see [[ControlCore.leave_modules_to_host]].
+    pub modules: Vec<str> = []
 }
 
 pub struct ScriptSaves {
@@ -93,13 +95,26 @@ priv fn script_log_gather(core: ControlCore) -> u64 {
 pub fn ControlCore.script_disk_work(mut core: ControlCore, last: bool = false) -> Option<ScriptDiskWork> {
     if core.bundle_root.is_none() { return .None }
     if last { core.tell_last_failures() }
+    hold_awaited_runs(mut core)
     save_module_runs(mut core)
     let out = ScriptDiskWork { log: core.script_log.unsaved(mut core.script_saves, core.now_frame, script_log_gather(core), last), runs: .None }
     if core.script_saves.changed {
         core.script_saves.changed = false
         out.runs = .Some(core.script_saves.runs.clone())
     }
-    if out.log.is_empty() && out.runs.is_none() { .None } else { .Some(out) }
+    // Nobody waits for them any more when the daemon ends.
+    if !last { out.modules = std.mem.take(mut core.script_files.wanted) }
+    if out.log.is_empty() && out.runs.is_none() && out.modules.is_empty() { .None } else { .Some(out) }
+}
+
+/// The memory of `row` as the disk has that run. `None` if there is none yet.
+priv fn saved_module_state(core: ControlCore, row: freemix.model.ScriptRun) -> Option<freemix.script.WasmRun> {
+    // Its record is on the disk, and the frame that settles the part has not come.
+    if core.script_step is .Some(step) && step.part.run == row.run && step.part.next is .Wait { due_frame, .. } && due_frame == row.due_frame {
+        return step.part.module.clone()
+    }
+    for held in core.script_modules.runs { if held.run == row.run { return .Some(held.state.clone()) } }
+    .None
 }
 
 priv fn save_module_runs(mut core: ControlCore) {
@@ -108,12 +123,17 @@ priv fn save_module_runs(mut core: ControlCore) {
     let least = std.num.max(MIN_SAVED_WAIT_SECONDS * rate.num / std.num.max(rate.den, 1u64), 1u64)
     let wanted: Vec<freemix.model.ScriptRun> = []
     if !core.script_modules.runs.is_empty() {
-        for row in freemix.engine.interrupted_script_runs(freemix.engine.authority_show_view(core.engine)) {
-            if row.due_frame >= row.started_frame + least { wanted.push(row) }
+        // The rows that the disk has. In the show a run can be a part ahead of its memory, while the disk writes that part, or
+        // later than its row, while the disk refuses it.
+        let show = freemix.engine.authority_show_view(core.engine)
+        for row in core.project_template.script_run.runs {
+            if row.due_frame < row.started_frame.saturating_add(least) { continue }
+            if show.script_run_index(row.run) is .Some(at) && show.script_runs[at].script == row.script && show.script_runs[at].fault.is_none() { wanted.push(row) }
         }
     }
     let active = wanted.len()
     for run in core.script_held.rows { if run.module is .Some(kept) { wanted.push(kept.saved) } }
+    for run in core.script_held.awaited { wanted.push(run.saved) }
     let kept: Vec<SavedModuleRun> = []
     for run in core.script_saves.runs { if wanted.contains(run.head.row) { kept.push(run.clone()) } }
     if kept.len() < core.script_saves.runs.len() {
@@ -127,17 +147,61 @@ priv fn save_module_runs(mut core: ControlCore) {
         let grant = core.script_grants.rows[g]
         let .Some(reference) = freemix.script.wasm_reference(grant.source) else { continue }
         let .Some(m) = core.script_modules.index(reference.sha256) else { continue }
-        for held in core.script_modules.runs {
-            if held.run != row.run { continue }
-            // One that is too large is noted without bytes, so that it is
-            // not tried again on each frame.
-            let state = core.script_modules.loaded[m].save(held.state) ?? []
-            core.script_saves.runs.push(SavedModuleRun { head: SavedModuleHead { row, sha256: reference.sha256.clone(),
-                code: "${core.script_modules.loaded[m].code}", public_only: grant.public_only, bytes: state.len() }, state })
-            core.script_saves.changed = true
-        }
+        let .Some(memory) = saved_module_state(core, row) else { continue }
+        // One that is too large is noted without bytes, so that it is
+        // not tried again on each frame.
+        let state = core.script_modules.loaded[m].save(memory) ?? []
+        core.script_saves.runs.push(SavedModuleRun { head: SavedModuleHead { row, sha256: reference.sha256.clone(),
+            code: "${core.script_modules.loaded[m].code}", public_only: grant.public_only, bytes: state.len() }, state })
+        core.script_saves.changed = true
         return
     }
+}
+
+priv fn module_claim(saved: SavedModuleRun) -> freemix.engine.ScriptModuleClaim {
+    freemix.engine.ScriptModuleClaim { row: saved.head.row, sha256: saved.head.sha256.clone(), code: std.num.parse_u64(saved.head.code) ?? 0,
+        public_only: saved.head.public_only, left: saved.head.left }
+}
+
+/// Holds a run whose module has come back. One in each call, for its memory is up to a megabyte.
+priv fn hold_awaited_runs(mut core: ControlCore) {
+    if core.script_held.awaited.is_empty() { return }
+    let found: Option<SavedModuleRun> = .None
+    for saved in core.script_saves.runs {
+        if found.is_none() && core.script_modules.index(saved.head.sha256).is_some() && (core.script_held.awaited.any { run => run.saved == saved.head.row }) {
+            found = .Some(saved.clone())
+        }
+    }
+    let .Some(saved) = found else { return }
+    let row = saved.head.row
+    let opening = script_opening(core.server, core.revision(), core.now_ms)
+    let held = core.script_held.hold_module(core.project_template, opening, core.script_modules, module_claim(saved), saved.state).is_some()
+    // Not twice, however it ended.
+    core.script_held.awaited.retain { run => run.saved != row }
+    core.script_log.note(row.run, row.script, core.now_frame, if held { "held" } else { "interrupted" },
+        if held { "its module is back" } else { "its memory does not belong to its module" })
+}
+
+/// Takes a run out of the show that waits for a disk which refuses its next part, and holds it. False if it cannot be held.
+priv fn hold_refused_run(mut core: ControlCore, grant: freemix.engine.ScriptGrant) -> bool {
+    let ticket = "${script_opening(core.server, core.revision(), core.now_ms)}-${grant.script}"
+    let .Some(run) = freemix.engine.held_active_run(freemix.engine.authority_show_view(core.engine), core.project_template, grant, core.script_modules, ticket)
+        else { return false }
+    let wanted = if freemix.script.wasm_reference(grant.source) is .Some(found) { found.sha256.clone() } else { "" }
+    if run.module is .Some(kept) && core.script_modules.index(wanted) is .Some(m) {
+        // Also after a `wait` that was too short to save. From here on it stands still, over any number of restarts.
+        let module = core.script_modules.loaded[m]
+        let state = module.save(kept.state) ?? []
+        let head = SavedModuleHead { row: kept.saved, sha256: module.sha256.clone(), code: "${module.code}", public_only: grant.public_only, left: .Some(0u32), bytes: state.len() }
+        core.script_saves.runs.retain { row => row.head.row != kept.saved }
+        core.script_saves.runs.push(SavedModuleRun { head, state })
+        core.script_saves.changed = true
+    }
+    core.script_held.put(run)
+    core.engine.runtime_update { mut s => freemix.engine.drop_script_run(mut s, grant.run) }
+    core.script_modules.settle(grant.run, .None)
+    core.script_log.hold(grant.run, grant.script, core.now_frame, "the disk did not take its next part")
+    true
 }
 
 /// Takes back what the files beside the journal hold. Call it once, after
@@ -149,10 +213,10 @@ pub fn ControlCore.open_script_files(mut core: ControlCore, runs: Vec<u8>, log: 
     project.playlist.observed_frame = core.now_frame
     let opening = script_opening(core.server, core.revision(), core.now_ms)
     for saved in decode_saved_runs(runs) {
-        let code = std.num.parse_u64(saved.head.code) ?? 0
-        let left = core.script_held.hold_module(project, opening, core.script_modules, freemix.engine.ScriptModuleClaim {
-            row: saved.head.row, sha256: saved.head.sha256.clone(), code, public_only: saved.head.public_only, left: saved.head.left,
-        }, saved.state)
+        let claim = module_claim(saved)
+        let left = core.script_held.hold_module(project, opening, core.script_modules, claim, saved.state)
+        // Without its module the run cannot go on, but it is not lost either.
+        if left.is_none() { left = core.script_held.await_module(project, core.script_modules, claim) }
         if left is .Some(frames) {
             // From here on no time passes for it, over any number of restarts.
             let next = saved.clone()
@@ -162,8 +226,10 @@ pub fn ControlCore.open_script_files(mut core: ControlCore, runs: Vec<u8>, log: 
         }
     }
     for lost in project.script_run.runs {
-        let held = core.script_held.index(lost.script).is_some()
-        core.script_log.note(lost.run, lost.script, core.now_frame, if held { "held" } else { "interrupted" }, "the daemon ended")
+        let awaited = core.script_held.awaited.any { run => run.saved == lost }
+        let held = awaited || core.script_held.index(lost.script).is_some()
+        core.script_log.note(lost.run, lost.script, core.now_frame, if held { "held" } else { "interrupted" },
+            if awaited { "the daemon ended; its module is not there, and the run comes back with it" } else { "the daemon ended" })
     }
     // The project does not say which run of a text was waiting. The log does, unless it was lost.
     for run in core.script_held.rows {

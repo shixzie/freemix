@@ -131,6 +131,12 @@ pub fn ScriptLog.part(mut log: ScriptLog, part: freemix.engine.ScriptPart) {
     }
 }
 
+/// The run is held from now on. Whoever resumes it starts a new one.
+pub fn ScriptLog.hold(mut log: ScriptLog, run: u64, script: u64, frame: u64, why: str) {
+    log.note(run, script, frame, "held", why)
+    log.close(run)
+}
+
 /// The run of `script` that the log knows last.
 pub fn ScriptLog.latest_run(log: ScriptLog, script: u64) -> Option<u64> {
     let found: Option<u64> = .None

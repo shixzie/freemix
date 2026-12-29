@@ -73,7 +73,7 @@ test "vetting: a script is tried with the module file it would read, and not onc
         let admin = tdc_caller(.Admin, false)
         let plain = itr_cmd(core, "plain", itr_script("cut\n"))
         assert core.input_trial(admin, .Command(plain.clone())) == .Some(InputTrial { about: peer_command(admin, plain).idempotency_key.clone(),
-            input: .Script { source: "cut\n", module: [] } })
+            input: .Script { source: "cut\n", module: [], wanted: .None } })
         assert core.input_trial(tdc_caller(.Viewer, false), .Command(plain.clone())) == .None
         assert core.input_trial(tdc_caller(.Admin, true), .Command(plain.clone())) == .None
         // Its text is read before its revision is refused.
@@ -84,7 +84,7 @@ test "vetting: a script is tried with the module file it would read, and not onc
         let .Ok(script) = freemix.script.load_wasm_script(bytes.clone()) else { assert false; return }
         let _ = freemix.persistence.store_asset(SW_ROOT, bytes.clone())?
         let cmd = itr_cmd(core, "module", itr_script(script.manifest))
-        assert core.input_trial(admin, .Command(cmd.clone())) is .Some(trial) && trial.input == .Script { source: script.manifest.clone(), module: bytes.clone() }
+        assert core.input_trial(admin, .Command(cmd.clone())) is .Some(trial) && trial.input == .Script { source: script.manifest.clone(), module: bytes.clone(), wanted: .None }
         // Refused: neither the text nor the file is read here.
         core.offer_input_fault(.Some(InputFault { about: peer_command(admin, cmd).idempotency_key.clone(), code: "checker_failed", message: "no" }))
         assert control_submit_at(mut core, admin, peer_command(admin, cmd), 0)? is .Rejected { code: "checker_failed", .. }

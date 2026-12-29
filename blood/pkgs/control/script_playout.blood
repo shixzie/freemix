@@ -3,8 +3,10 @@ namespace freemix.control
 // The frame clock's side of script playout (RC-011). Each due part becomes
 // one guarded submission. A part that cannot be saved never reaches the
 // picture: its run goes back to where it was and tries again for a while.
+// Then it is held, as after a restart: only a person knows whether the show
+// still wants what it was about to do.
 
-/// Later than this the show has moved on, and the run fails instead.
+/// Later than this the show has moved on: the run is held, or fails if it has done nothing yet.
 priv const MAX_SCRIPT_ATTEMPTS: u64 = 8
 
 /// The authority owns the run, the grant and the revision throughout this
@@ -192,6 +194,8 @@ pub fn begin_script_step(mut core: ControlCore, mut grants: freemix.engine.Scrip
     }
     core.engine.runtime_update { mut s => freemix.engine.settle_script_run(mut s, part) }
     if part.next is .Fault { .. } {
+        let absent = if grants.index(part.run) is .Some(g) { absent_module(core, grants.rows[g].source).1 } else { "" }
+        if !absent.is_empty() { part.problem = absent }
         grants.keep_failure(part)
         core.script_modules.settle(part.run, .None)
     }
@@ -248,6 +252,9 @@ pub fn finish_script_step(mut core: ControlCore, mut grants: freemix.engine.Scri
         let attempts = grants.rows[i].attempts
         if again && attempts < MAX_SCRIPT_ATTEMPTS {
             due = .Some(frame.saturating_add(script_retry_wait(attempts)))
+        } else if again && hold_refused_run(mut core, grants.rows[i]) {
+            grants.forget(run)
+            return
         } else {
             // The next frame saves and reports the fault.
             grants.rows[i].refused = true

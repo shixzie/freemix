@@ -19,6 +19,12 @@ pub struct VetPack {
     pub modules: Vec<str> = []
     /// Modules whose file is there with other bytes than its name says. No reader takes them, so no child had them.
     pub damaged: Vec<str> = []
+    /// Files that cannot be a module, by their first bytes or their length: a picture, or a module that is damaged there. Only
+    /// whoever knows what the scripts name can tell. In no other list.
+    pub others: Vec<str> = []
+    /// How the digests of those begin that are counted in `left`: 64 characters for a file, two for a folder that cannot be
+    /// listed, none if that is the folder of all.
+    pub unread: Vec<str> = []
     /// Modules that could not be read, or for which there was no room. They are in neither list.
     pub left: u64 = 0
     /// One for each name of `vet_named`, as `vet_look` would write it, but from the file that was open.
@@ -137,6 +143,11 @@ pub fn vet_pack_modules(root: str) -> Option<VetPack> needs { std.sys.Fs } fails
     .Some(move pack)
 }
 
+priv fn VetPack.miss(mut pack: VetPack, start: str) {
+    pack.left += 1
+    pack.unread.push(start.clone())
+}
+
 /// Every module that is found. Which of them the scripts name is only known to who reads the project.
 ///
 /// The folders only say what to try. The bytes come from `load_asset`, which finds a file by its digest and compares the
@@ -149,14 +160,14 @@ priv fn vet_put_modules(mut pack: VetPack, root: str, most: u64) needs { std.sys
     let buckets = match (try std.sys.Fs.list(assets)) {
         .Ok(rows) => rows,
         .Err(e) => {
-            if !(e.kind is .NotFound | .NotDir) { pack.left += 1 }
+            if !(e.kind is .NotFound | .NotDir) { pack.miss("") }
             return
         },
     }
     for bucket in buckets {
         if bucket.kind == .File || bucket.name.len() != 2 { continue }
         let .Ok(files) = (try std.sys.Fs.list(freemix.persistence.join_path(assets, bucket.name))) else {
-            pack.left += 1
+            pack.miss(bucket.name.lower())
             continue
         }
         for file in files {
@@ -171,21 +182,24 @@ priv fn vet_put_modules(mut pack: VetPack, root: str, most: u64) needs { std.sys
         let .Ok(path) = (try freemix.persistence.asset_blob_path(root, hash)) else { continue }
         match vet_is_module(path) {
             .Some(true) => {},
-            .Some(false) => continue,
+            .Some(false) => {
+                pack.others.push(hash.clone())
+                continue
+            },
             .None => {
-                pack.left += 1
+                pack.miss(hash)
                 continue
             },
         }
         let bytes = match (try freemix.persistence.load_asset(root, hash)) {
             .Ok(value) => move value,
             .Err(why) => {
-                if (why is .AssetCorrupt { .. }) { pack.damaged.push(hash.clone()) } else { pack.left += 1 }
+                if (why is .AssetCorrupt { .. }) { pack.damaged.push(hash.clone()) } else { pack.miss(hash) }
                 continue
             },
         }
         if pack.bytes.len() + VET_ROW_BYTES + bytes.len() > most {
-            pack.left += 1
+            pack.miss(hash)
             continue
         }
         vet_put(mut pack.bytes, "${freemix.persistence.ASSETS_DIRECTORY}/${hash[0..2]}/${hash}", bytes.view_of())

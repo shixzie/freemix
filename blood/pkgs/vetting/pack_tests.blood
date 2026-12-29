@@ -91,10 +91,11 @@ test "vetting modules: folders that cannot be listed do not refuse the project, 
         assert hidden[0..2] != other[0..2]
         let seen: Vec<str> = [other.clone()]
         let none: Vec<str> = []
-        for (shut, left) in [("/s/a.freemix/assets/${hidden[0..2]}", seen), ("/s/a.freemix/assets", none)] {
+        for (shut, left, start) in [("/s/a.freemix/assets/${hidden[0..2]}", seen, hidden[0..2].clone()), ("/s/a.freemix/assets", none, "")] {
             provide { VtShut(shut) } {
                 let .Some(pack) = vet_pack_modules(PT_ROOT)? else { assert false; return }
                 assert pack.modules == left && pack.left == 1 && refuse_project(PT_ROOT) == .None
+                assert pack.unread == [start.clone()] && pack.damaged.is_empty() && pack.others.is_empty()
                 // It can still be read by name: only the list of the child's modules stands in the way.
                 assert freemix.persistence.load_asset(PT_ROOT, hidden)?.len() > 0 && !pack.modules.contains(hidden)
             }
@@ -108,14 +109,19 @@ test "vetting modules: every one goes in, a file with another digest and one tha
         let all: Vec<str> = []
         for i in 0..300u64 { all.push(pt_module("number ${i}.")?) }
         all.sort()
-        let _ = freemix.persistence.store_asset(PT_ROOT, b"a picture")?
+        let picture = freemix.persistence.store_asset(PT_ROOT, b"a picture")?.hash.clone()
         let .Some(pack) = vet_pack_modules(PT_ROOT)? else { assert false; return }
         assert pack.modules == all && pack.left == 0 && pack.damaged.is_empty() && !pt_has(pack, "a picture")
+        assert pack.others == [picture] && pack.unread.is_empty()
         for i in 0..300u64 { assert pt_has(pack, "number ${i}.") }
         let wrong = all[7].clone()
         std.sys.Fs.write_atomic("/s/a.freemix/assets/${wrong[0..2]}/${wrong}", "\u{0}asm forged")?
         let .Some(less) = vet_pack_modules(PT_ROOT)? else { assert false; return }
         assert less.modules.len() == 299 && !less.modules.contains(wrong) && less.left == 0 && less.damaged == [wrong.clone()] && !pt_has(less, "forged")
+        // Its first bytes are those of no module.
+        std.sys.Fs.write_atomic("/s/a.freemix/assets/${wrong[0..2]}/${wrong}", "\u{1}asm forged")?
+        let .Some(last) = vet_pack_modules(PT_ROOT)? else { assert false; return }
+        assert last.modules.len() == 299 && last.damaged.is_empty() && last.unread.is_empty() && last.others.len() == 2 && last.others.contains(wrong)
     }
 }
 
@@ -126,13 +132,14 @@ test "vetting modules: at the most bytes of a module and of a pack they go in, a
         let full = pt_module(std.text.repeat("a", most - 5))?
         let long = pt_module(std.text.repeat("b", most - 4))?
         let .Some(pack) = vet_pack_modules(PT_ROOT)? else { assert false; return }
-        assert pack.modules == [full.clone()] && !pack.modules.contains(long)
+        assert pack.modules == [full.clone()] && !pack.modules.contains(long) && pack.others == [long.clone()]
         let .Some(bare) = vet_pack(PT_ROOT)? else { assert false; return }
         let whole = bare.bytes.len() + VET_ROW_BYTES + most
         for (room, count, left) in [(whole, 1u64, 0u64), (whole - 1, 0, 1)] {
             let tight = match vet_pack(PT_ROOT)? { .Some(found) => move found, .None => { assert false; return } }
             vet_put_modules(mut tight, PT_ROOT, room)
             assert tight.modules.len() == count && tight.left == left && tight.bytes.len() <= room
+            assert if left == 0 { tight.unread.is_empty() } else { tight.unread == [full.clone()] }
             assert vet_unpack(tight.bytes.view_of())?
         }
     }

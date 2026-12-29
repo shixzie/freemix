@@ -6009,7 +6009,16 @@ implementation). Each part adds its sentence here when it lands.
   has the `issue` `script_module_unread` (RC-011), and `SetScript` names the
   same word for `source`. The daemon reads the file again at growing intervals.
   `script_module_damaged` is left for a file that was read and is not the
-  module.
+  module. `SetScript` names that word too, with the code `not_found`. A file
+  that the disk did not give when the project was checked is unread as well,
+  and is not read again before the module is sent or the project is opened.
+- A run is held (`held` in its script's row) not only after a restart. If the
+  project's disk refuses the next part of a script eight times, the run is held
+  at the `wait` it had come to, with 0 frames left, and `ScriptRecovery` resumes
+  or discards it as usual. A script that has not come to a `wait` fails as
+  before, for it has done nothing. A run whose module is not there when the
+  project opens is kept: its row has the `issue` of the module, and it is held
+  once the module can be read or is sent again.
 - A line of a script trial may have `input` (`id`, `name`): the input that the
   place or name in the command finds in the show that was copied (RC-010). It is
   left out of a refused command, whose number a reader could take for that ID,
@@ -6017,7 +6026,10 @@ implementation). Each part adds its sentence here when it lands.
   failed trial now has the sentence for a script in text too, as it had for a
   module; the script log keeps to `script_failed:KIND:LINE:COLUMN` for those,
   because the sentence can name variables and values, and the log stays on the
-  disk while the answer of a trial does not.
+  disk while the answer of a trial is never saved. `unlisted` is how many lines
+  came after `lines` and had no room, 128 lines or the size of an answer; only a
+  module gets there. `state` and `issue` then still say how the script ended,
+  and `cut` with `rows` that it would go on.
 - `Ceiling` has two more kinds of output, `Headphones` and `Patch` (words
   `headphones` and `patch`): the sound devices of the headphone bus and of the
   output patch (AU-005). Neither takes a number. The four kinds before them and

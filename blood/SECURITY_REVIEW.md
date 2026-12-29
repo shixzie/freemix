@@ -244,8 +244,12 @@ either. A client that asks for the bytes of such a module is told that there is 
 `collect_script_modules`, which deletes modules that nothing names. It reads each such file whole, up to 256 KiB, compares the first eight bytes with those of a module and parses nothing.
 
 A module whose bytes are not those of its name is not in the list either. The checker's side saw that, and tells the
-daemon, which says so in the script's row without reading the file. Where the first four bytes are damaged, or the file is
-longer than 256 KiB, it looks like any other asset, and the row says that the module is missing.
+daemon, which says so in the script's row without reading the file. A file whose first four bytes are not those of a module,
+or that is longer than 256 KiB, looks like any other asset there. Its digest goes to the daemon in the same list, so that a
+script that names it is told of a damaged module and not of a missing one. What the disk did not give is told as unread.
+
+While the show runs, only workers read and write the files of modules (`ControlCore.leave_modules_to_host`). They hold to the
+same list: the authority names what it wants only if `ScriptFiles.may_read` allows it, and takes nothing else from them.
 
 **Everything else that FreeMix parses from a project folder,** found by following each opening and reading:
 
