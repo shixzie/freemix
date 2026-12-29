@@ -115,7 +115,7 @@ Package {
   `audio`, `color`, `gpu`, `timeline`, `motion`, `math`, `rational`, `graph`, `cache`, `pool`, `ratelimit`, `metrics`, `toml`
   -> `Dep { name: "color", source: .Blood }`
 - `verify`: ONLY in `test_deps` (never regular `deps`, so `verify` stays out of non-test production code): `Dep { name: "verify", source: .Blood }`
-- `tls`: `Dep { name: "tls", source: .Blood, caps: [.Fs] }` in every package that calls a method on one of its types and does not list `http`. Rights go upward: each `Dep` on such a package needs `caps: [.Fs]` too.
+- `tls`: `Dep { name: "tls", source: .Blood, caps: [.Fs] }` in every package that names `tls` or calls a method on one of its types, also beside `http`. The compiler refuses a package that is used and not declared; one that only tests use goes into `test_deps`. Rights go upward: each `Dep` on such a package needs `caps: [.Fs]` too.
 - Special external deps (exact fields required or authority check rejects you):
   - `http`: `Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }`
   - `tls`: `Dep { name: "tls", source: .Blood, caps: [.Fs] }`

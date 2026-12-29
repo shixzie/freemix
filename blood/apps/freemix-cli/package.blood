@@ -50,5 +50,6 @@ Package {
         Dep { name: "freemix.session_io", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "freemix.replay" }
         Dep { name: "freemix.video" }
+        Dep { name: "image", source: .Blood, allow_ffi: true }
     ]
 }
