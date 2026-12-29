@@ -167,8 +167,59 @@ priv fn issue(endpoint: Endpoint, command: Command) -> Option<u64> needs { http.
     .Some(ack.revision)
 }
 
-// A write is never retried: losing its acknowledgement does not tell us whether
-// the daemon applied it. The operator sees that distinction.
+// What decides the picture of an AUTO or a Cut, as the operator saw it at the press.
+@derive(Copy, Eq, Show)
+priv struct Sight {
+    program: u64
+    preview: u64
+    live_program: u64
+    live_preview: u64
+    /// Of a Stinger: its clip, cut point and sound.
+    stinger: Option<freemix.protocol.StingerStatus> = .None
+}
+
+// None for every other command. Only a take names the revision it was made on.
+priv fn sight(status: freemix.api.ApiStatusView, command: Command) -> Option<Sight> {
+    let out = Sight { program: status.desired_program, preview: status.desired_preview,
+        live_program: status.realized_program, live_preview: status.realized_preview }
+    match command {
+        .Cut(_) => (),
+        .Mix(value, _) => if STYLES[value.style] is .Stinger(slot) {
+            for row in status.stingers { if row.slot == slot { out.stinger = .Some(row) } }
+        },
+        _ => return .None,
+    }
+    .Some(out)
+}
+
+// The revision is one number for the whole show, so a title typed elsewhere refuses a take
+// too. The same take on the new revision, or None if it would no longer be what was seen.
+priv fn resend(command: Command, seen: Sight, status: freemix.api.ApiStatusView) -> Option<Command> {
+    if sight(status, command) != .Some(seen) { return .None }
+    match command {
+        .Cut(revision) => if status.revision > revision { .Some(.Cut(status.revision)) } else { .None },
+        .Mix(value, revision) => if status.revision > revision { .Some(.Mix(value, status.revision)) } else { .None },
+        _ => .None,
+    }
+}
+
+// Status 409 proves that nothing was done, so a take may be sent again, once.
+priv fn issue_seen(endpoint: Endpoint, command: Command, seen: Option<Sight>) -> Option<u64> needs { http.Client } fails { Notice } {
+    match (try issue(endpoint, command)) {
+        .Ok(revision) => revision,
+        .Err(refused) => {
+            if refused.status != 409 { fail refused }
+            let .Some(before) = seen else { fail refused }
+            let Probe { status: found, .. } = poll(endpoint, false)
+            let .Some(status) = found else { fail refused }
+            let .Some(again) = resend(command, before, status) else { fail refused }
+            issue(endpoint, again)?
+        }
+    }
+}
+
+// Otherwise a write is never retried: losing its acknowledgement does not tell us
+// whether the daemon applied it. The operator sees that distinction.
 priv struct Outcome {
     priv command: Command
     priv accepted: bool
@@ -178,9 +229,9 @@ priv struct Outcome {
     priv ms: u64 = 0
 }
 
-priv fn perform(endpoint: Endpoint, command: Command) -> Outcome needs { http.Client, std.sys.Clock } {
+priv fn perform(endpoint: Endpoint, command: Command, seen: Option<Sight> = .None) -> Outcome needs { http.Client, std.sys.Clock } {
     let began = std.sys.Clock.now()
-    match (try issue(endpoint, command)) {
+    match (try issue_seen(endpoint, command, seen)) {
         .Ok(revision) => Outcome {
             command, accepted: true, revision, ms: (std.sys.Clock.now() - began) / 1_000_000,
         },
@@ -245,7 +296,7 @@ priv fn levels(endpoint: Endpoint) -> Option<Levels> needs { http.Client } {
 }
 
 // `reference` travels once per grab; the worker keeps it.
-priv enum Job { Status(bool), Send(Command), Monitor { program: bool, ask: Inquiry, reference: Option<Vec<u8>> }, Guides, Audio }
+priv enum Job { Status(bool), Send(Command, Option<Sight>), Monitor { program: bool, ask: Inquiry, reference: Option<Vec<u8>> }, Guides, Audio }
 
 @derive(Copy, Eq)
 priv struct MonitorStamp { revision: u64, input: Option<u64> = .None }
@@ -260,7 +311,7 @@ priv fn worker(endpoint: Endpoint, jobs: std.sync.Channel<Job>, replies: std.syn
     while (try jobs.recv()) is .Ok(job) {
         let reply = match move job {
             .Status(identify) => Reply.Status(poll(endpoint, identify)),
-            .Send(command) => Reply.Done(perform(endpoint, command)),
+            .Send(command, seen) => Reply.Done(perform(endpoint, command, seen)),
             .Monitor { program, ask, reference } => {
                 let (stamp, png) = monitor_picture(endpoint, program, ask.inspect)
                 let found = inspect(mut bench, png, program, ask, move reference)

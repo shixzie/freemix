@@ -324,6 +324,71 @@ test "transition favorites: skip unavailable Stingers and block missing, changed
     assert next_command(mut desk, .Mix) == .Some(.Mix(Favorite { style: 16, ms: 500 }, 73))
 }
 
+test "transition favorites: an edit elsewhere does not cost the take, another picture, clip or show does" {
+    let status = fixture(8)
+    let slot = freemix.protocol.WireStingerSlotId { number: 3 }
+    let row = freemix.protocol.StingerStatus { slot, media_input: freemix.protocol.WireInputId { value: 44 }, preload: true,
+        cut_point_frames: 5, audio_policy: .Muted, missing_media_fallback: .KeepProgram, readiness: .Ready }
+    status.stingers = [row]
+    let later = status.clone()
+    later.revision += 1
+    let fade = Favorite { style: 0, ms: 417 }
+    let sting = Favorite { style: 16, ms: 500 }
+    assert STYLES[sting.style] == .Stinger(slot)
+    let takes: Vec<(Command, Command)> = [(.Mix(fade, 73), .Mix(fade, 74)), (.Cut(73), .Cut(74)), (.Mix(sting, 73), .Mix(sting, 74))]
+    for take in takes {
+        let .Some(seen) = sight(status, take.0) else { assert false; return }
+        assert resend(take.0, seen, later) == .Some(take.1)
+        // The revision did not move, or is another run's.
+        assert resend(take.0, seen, status).is_none()
+        let restarted = later.clone()
+        restarted.revision = 2
+        assert resend(take.0, seen, restarted).is_none()
+        for change in 0..4 {
+            let other = later.clone()
+            match change {
+                0 => { other.desired_preview = 43 }
+                1 => { other.desired_program = 43 }
+                2 => { other.realized_program = 43 }
+                _ => { other.realized_preview = 43 }
+            }
+            assert resend(take.0, seen, other).is_none()
+        }
+        let clip = later.clone()
+        clip.stingers[0].cut_point_frames = 6
+        assert resend(take.0, seen, clip).is_some() == (take.0 != .Mix(sting, 73))
+    }
+    for other in [Command.Preview(42), .Black, .Record(true), .Overlay(1, .None)] { assert sight(status, other).is_none() }
+}
+
+test "transition favorites: a refused take is sent once more on the revision that the show has now" {
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig {}) } {
+        let status = fixture(8)
+        let take = Command.Mix(Favorite { style: 0, ms: 417 }, 73)
+        let seen = sight(status, take)
+        http.ClientStubCtrl.on_post("/api/switch/transition", 409, "{}")
+        status.revision = 75
+        http.ClientStubCtrl.on_json(.Get, "/api/status", 200, status.clone())
+        let refused = perform(test_endpoint(), take, seen)
+        assert !refused.accepted && refused.fate == .Refused && refused.detail.contains("press AUTO again")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 3
+        for at in [(0u64, 73u64), (2, 75)] {
+            assert sent[at.0].body == http.ClientBody.Json { data: std.json.encode(freemix.api.ApiTransitionRequest {
+                kind: "fade", duration_ms: .Some(417), expected_revision: .Some(at.1),
+            }) }
+        }
+        // Nothing that was not looked at is sent again, nor a take of another Preview.
+        http.ClientStubCtrl.clear_requests()
+        let _ = perform(test_endpoint(), take)
+        assert http.ClientStubCtrl.request_count() == 1
+        status.desired_preview = 43
+        http.ClientStubCtrl.clear_requests()
+        let _ = perform(test_endpoint(), take, sight(status, take))
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
 test "transition favorites: instant Cut leaves timed speed intact and respects role, wall and queue guards" {
     let desk = online(8)
     assert workspace_action(mut desk, .SetDuration(1000))
