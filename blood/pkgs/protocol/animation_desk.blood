@@ -197,7 +197,8 @@ pub fn AnimationOwner.has_property(owner: AnimationOwner, property: str) -> bool
     if owner.is_title() {
         return match property {
             "OffsetX" | "OffsetY" | "Scale" | "Rotation" | "Opacity"
-            | "FillColor" | "StrokeColor" | "ShadowColor" | "BackgroundColor" => true,
+            | "FillColor" | "StrokeColor" | "ShadowColor" | "BackgroundColor"
+            | "CropLeft" | "CropTop" | "CropRight" | "CropBottom" => true,
             _ => false,
         }
     }

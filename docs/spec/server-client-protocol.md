@@ -6040,6 +6040,15 @@ implementation). Each part adds its sentence here when it lands.
   every `take_input` is refused so.
   `desired_program` names the destination from the start of a transition, and
   `realized_program` changes when the transition swaps the pictures.
+- A title's keyframes have four more properties: `CropLeft`, `CropTop`,
+  `CropRight` and `CropBottom`, in `AnimationTrack.property` and in saved
+  titles. A key's value is how much of the element is cut off at that side,
+  from 0 to 10000 basis points of its width or height; a change with any
+  other value is refused with `out_of_range`. The cut moves, grows and turns
+  with the element. Where the cuts meet, nothing is left. The daemon answers
+  a scene that names one with `invalid_animation_change`: a layer's crop is
+  still the box `crop_x`, `crop_y`, `crop_width` and `crop_height`. A build
+  from before this addition refuses a project that holds such a key.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

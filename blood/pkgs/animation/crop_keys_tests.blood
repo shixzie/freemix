@@ -1,0 +1,51 @@
+/// The crop of a title element in the keyframe editor's document.
+namespace freemix.animation
+
+priv fn ckd_sides() -> Vec<KeyChannel> { [KeyChannel.CropLeft, .CropTop, .CropRight, .CropBottom] }
+
+test "title crop: the editor writes the names that the titles package reads, and a scene has none of them" {
+    let doc = KeyDoc { kind: .Title, length: 400 }
+    let value: i64 = 1_000
+    for side in ckd_sides() {
+        doc.set(3, side, dt_key(0, value, .CubicOut))?
+        doc.set(3, side, dt_key(400, 0))?
+        value += 1_000
+    }
+    let .Title(saved) = doc.write()? else { assert false; return }
+    let own = std.json.decode<freemix.titles.TitleAnimation>(std.json.encode(saved))?
+    let element = freemix.titles.ElementId.new(3)
+    let rows: Vec<(freemix.titles.AnimationProperty, i64)> = [(.CropLeft, 1_000), (.CropTop, 2_000), (.CropRight, 3_000), (.CropBottom, 4_000)]
+    assert own.tracks.len() == 4
+    for row in rows {
+        let .Some(track) = own.track_for(element, row.0) else { assert false; return }
+        assert track.keyframes[0].value == row.1 && track.keyframes[0].easing == .CubicOut && track.keyframes[1].value == 0
+    }
+    assert KeyDoc.read(.Title(saved))? == doc
+    let scene = KeyDoc { kind: .Scene }
+    for side in ckd_sides() {
+        assert side.saved_name(.Scene).is_none() && side.limits() == (0i64, 10_000i64)
+        assert (try scene.set(1, side, dt_key(0, 0))) is .Err(.NotSaved)
+        for value in [-1i64, 10_001] { assert (try doc.set(3, side, dt_key(9, value))) is .Err(.BadValue) }
+    }
+    // A layer keeps its own four, and a title has none of those.
+    for channel in [KeyChannel.CropX, .CropY, .CropWidth, .CropHeight] { assert channel.saved_name(.Title).is_none() && channel.saved_name(.Scene).is_some() }
+}
+
+test "title crop: a wipe opens the right side of a title and leaves its place alone" {
+    let title = KeyDoc { kind: .Title }
+    let marks = title.preset(dt_target(1), (1920, 1080), .Wipe, .In, 100, 300)?
+    assert marks == [dt_mark(1, .CropRight, 100), dt_mark(1, .CropRight, 400)].to_vec() && title.tracks.len() == 1
+    assert title.tracks[0].keys == [dt_key(100, 10_000, .CubicInOut), dt_key(400, 0)].to_vec()
+    assert (try title.preset(dt_target(1), (1920, 1080), .Wipe, .Out, 0, 300)) == .Err(KeyDeskError.LeavesBackwards)
+    // A turned layer still has no wipe.
+    let turned = KeyTarget { rotation: 90_000, ..dt_target(1) }
+    let scene = KeyDoc { kind: .Scene }
+    assert (try scene.preset(turned, (1920, 1080), .Wipe, .In, 0, 30)) == .Err(KeyDeskError.Turned)
+}
+
+test "title crop: a curve that a file cannot hold becomes lines that stay within a pixel or the like of it" {
+    let track = KeyTrack { target: 1, channel: .CropRight, keys: [dt_key(0, 10_000, .BounceOut), dt_key(250, 0)] }
+    let plain = track.plain(.Title)
+    assert plain.keys.len() > 4 && plain.keys.len() < 200
+    for ms in 0..=250u64 { assert (track.at(ms.to_f64()) - plain.at(ms.to_f64())).abs() <= 7.0 }
+}

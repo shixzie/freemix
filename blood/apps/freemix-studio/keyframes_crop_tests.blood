@@ -1,0 +1,34 @@
+namespace freemix_studio_main
+
+test "title crop: the keyframe page offers the four sides of a title in percent, and none of them for a scene" {
+    let l = KeyframesLink {}
+    let s = new_keyframes_state(1)
+    klt_connect(mut l, mut s, .Some(klt_server(1)))
+    let _ = keyframes_open(mut s, .Title, 4)
+    link_open(mut l, .Title, 4)
+    let owner = freemix.protocol.AnimationOwner.Title { input: 4 }
+    let times = freemix.protocol.AnimationTimes { in_ms: 500, out_ms: 300, stagger_ms: 0 }
+    let track = freemix.protocol.AnimationTrack { target: 1, property: "CropRight", keys: "0,10000,7;500,0,0" }
+    link_take(mut l, freemix.protocol.AnimationMessage { request_id: "keys-1", server: klt_server(1), owner, revision: 5,
+        reply: .Tracks { width: 1920, height: 1080, times, offset: 0, total: 1, tracks: [track].to_vec() } })
+    link_take(mut l, freemix.protocol.AnimationMessage { request_id: "keys-2", server: klt_server(1), owner, revision: 5, reply: klt_targets() })
+    keyframes_sync(mut s, link_data(l, [KeyframesChoice { kind: .Title, owner: 4, name: "Name" }].to_vec(), ""))
+    assert keyframes_ready(s) && s.edit.doc.tracks[0].channel == .CropRight && s.edit.doc.tracks[0].keys[0].value == 10_000
+    let offered: Vec<str> = []
+    for i in 0..freemix.animation.KEY_CHANNEL_COUNT {
+        let channel = freemix.animation.key_channel_at(i)
+        if channel is .CropLeft | .CropTop | .CropRight | .CropBottom {
+            assert kf_offered(s, channel) && channel.saved_name(.Scene).is_none()
+            offered.push(kf_channel_title(channel))
+        }
+    }
+    assert offered == ["Crop left %", "Crop top %", "Crop right %", "Crop bottom %"].to_vec()
+    assert kf_text(.CropRight, 2_550) == "25.5" && kf_read(.CropRight, "25.5") == .Some(2_550)
+    keyframes_choose(mut s, 1, .CropRight)
+    s.edit.select([freemix.animation.KeyMark { target: 1, channel: .CropRight, time: 0 }])
+    keyframes_press(mut s, KeyframesForm { time: "0", value: "50" }, KF_SET)
+    keyframes_press(mut s, KeyframesForm {}, KF_SAVE)
+    let .Some(save) = s.edit.next_save() else { assert false; return }
+    let .Ok(sent) = link_submit(l, save) else { assert false; return }
+    assert sent.change.tracks == [freemix.protocol.AnimationTrack { target: 1, property: "CropRight", keys: "0,5000,7;500,0,0" }].to_vec()
+}

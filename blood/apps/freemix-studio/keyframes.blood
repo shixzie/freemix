@@ -245,7 +245,7 @@ priv fn kf_fit(mut s: KeyframesState) {
         }
     }
     // A flat line still needs room to drag a key up or down.
-    let room = std.num.max((high - low) / 6, if s.channel == .Scale { 1_000 } else if s.channel == .Rotation || s.channel == .Tilt { 10_000 } else { 20 })
+    let room = std.num.max((high - low) / 6, if (s.channel is .Scale | .CropLeft | .CropTop | .CropRight | .CropBottom) { 1_000 } else if s.channel == .Rotation || s.channel == .Tilt { 10_000 } else { 20 })
     s.low = low - room
     s.high = high + room
 }
@@ -520,13 +520,14 @@ priv fn discard_keyframes(mut s: KeyframesState) {
 
 /// Decimals of the values an operator reads and types.
 priv fn kf_places(channel: freemix.animation.KeyChannel) -> u64 {
-    match channel { .Scale => 2, .Rotation | .Tilt => 3, .Grade(n) => if freemix.color.grade_key_point(n.to_u64()) is .Some(at) { if at.0 < 4 { 2 } else { 1 } } else if n == 3 { 0 } else if n == 0 { 3 } else if n < 5 || n == 22 { 1 } else { 4 }, _ => 0 }
+    match channel { .Scale | .CropLeft | .CropTop | .CropRight | .CropBottom => 2, .Rotation | .Tilt => 3, .Grade(n) => if freemix.color.grade_key_point(n.to_u64()) is .Some(at) { if at.0 < 4 { 2 } else { 1 } } else if n == 3 { 0 } else if n == 0 { 3 } else if n < 5 || n == 22 { 1 } else { 4 }, _ => 0 }
 }
 
 priv fn kf_channel_title(channel: freemix.animation.KeyChannel) -> str {
     match channel {
         .X => "Left px", .Y => "Top px", .Width => "Width px", .Height => "Height px", .Scale => "Scale %", .Rotation => "Rotation °",
         .Tilt => "Tilt °", .Opacity => "Opacity 0–255", .CropX => "Crop left", .CropY => "Crop top", .CropWidth => "Crop width", .CropHeight => "Crop height",
+        .CropLeft => "Crop left %", .CropTop => "Crop top %", .CropRight => "Crop right %", .CropBottom => "Crop bottom %",
         .KeyColor => "Key color", .Fill => "Fill color", .Stroke => "Outline color", .Shadow => "Shadow color", .Background => "Box color",
         .Grade(n) => if freemix.color.grade_key_point(n.to_u64()) is .Some(at) { "${KF_CURVE_TITLES[at.0]}, point ${at.1 + 1}" } else { KF_GRADE_TITLES[n.to_u64()].clone() },
     }

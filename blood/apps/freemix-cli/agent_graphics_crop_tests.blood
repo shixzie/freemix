@@ -1,0 +1,11 @@
+namespace freemix_cli_main
+
+test "title crop: an agent cuts a title's element off at a side, and a scene has no such property" {
+    let .Some(.Animation { change }) = gxt_change("animation.setTracks",
+        "{'owner':'title','id':'3','tracks':[{'target':'2','property':'CropRight','keys':[[0,10000,7],[400,0,0]]}]}") else {
+        assert false
+        return
+    }
+    assert change.owner == (.Title { input: 3 }) && change.tracks[0].property == "CropRight" && change.tracks[0].keys == "0,10000,7;400,0,0"
+    assert gxt_refusal("animation.setTracks", "{'owner':'scene','id':'9','tracks':[{'target':'2','property':'CropRight','keys':[[0,0,0]]}]}") == "invalid_argument"
+}

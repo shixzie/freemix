@@ -194,6 +194,10 @@ priv fn title_property_name(property: freemix.titles.AnimationProperty) -> str {
         .StrokeColor => "StrokeColor",
         .ShadowColor => "ShadowColor",
         .BackgroundColor => "BackgroundColor",
+        .CropLeft => "CropLeft",
+        .CropTop => "CropTop",
+        .CropRight => "CropRight",
+        .CropBottom => "CropBottom",
     }
 }
 
@@ -208,6 +212,10 @@ priv fn title_property(name: str) -> Option<freemix.titles.AnimationProperty> {
         "StrokeColor" => .Some(.StrokeColor),
         "ShadowColor" => .Some(.ShadowColor),
         "BackgroundColor" => .Some(.BackgroundColor),
+        "CropLeft" => .Some(.CropLeft),
+        "CropTop" => .Some(.CropTop),
+        "CropRight" => .Some(.CropRight),
+        "CropBottom" => .Some(.CropBottom),
         _ => .None,
     }
 }
@@ -350,6 +358,7 @@ priv fn animation_limits(property: str) -> (i64, i64) {
         "rotation" | "tilt" | "Rotation" => (-36_000_000, 36_000_000),
         "scale" | "Scale" => (0, 100_000),
         "opacity" | "Opacity" => (0, 255),
+        "CropLeft" | "CropTop" | "CropRight" | "CropBottom" => (0, 10_000),
         _ => (0, 16_384),
     }
 }
