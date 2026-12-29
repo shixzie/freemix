@@ -19,6 +19,10 @@ pub struct InputCamera {
     pub opened: WireCameraMode
     /// The mode saved with the input, only where the camera gives another.
     @std.Json(omit_empty: true) pub saved: Option<WireCameraMode> = .None
+    /// Beside `saved`: a mode of this camera that is nearer to it in size and was passed over, for its shape.
+    @std.Json(omit_empty: true) pub nearer: Option<WireCameraMode> = .None
+    /// It was passed over for its rate, not for its shape.
+    @std.Json(omit_empty: true) pub nearer_slow: bool = false
 }
 
 @derive(Eq, Show, std.Json)
@@ -61,6 +65,7 @@ priv fn WireCameraMode.valid(m: WireCameraMode) -> bool {
 
 pub fn InputCamera.valid(c: InputCamera) -> bool {
     if c.saved is .Some(saved) && !saved.valid() { return false }
+    if c.nearer is .Some(nearer) { if c.saved.is_none() || !nearer.valid() { return false } } else if c.nearer_slow { return false }
     c.opened.valid()
 }
 

@@ -179,16 +179,74 @@ priv fn steady_mode(modes: Vec<VideoMode>, near: VideoMode, target: VideoMode, p
     nearest_mode(if light.is_empty() { steady } else { light }, target, plain) ?? near
 }
 
-/// The mode to ask for: the nearest, but not in a size that gives stills where another one moves.
-priv fn closest(modes: Vec<VideoMode>, target: VideoMode, plain: bool = false) -> Option<VideoMode> {
-    let .Some(near) = nearest_mode(modes, target, plain) else { return .None }
-    .Some(steady_mode(modes, near, target, plain))
+/// Sizes whose sides are in a ratio within a fiftieth of each other have one shape. Webcams round the sizes of 16:9 to
+/// blocks of 16, and from 752 pixels of width on that is at most 1.92 per cent off (1392x768). The nearest size of
+/// another shape in the lists that we know is 1024x600, with 4 per cent. Within it the bars are at most a hundredth of
+/// the picture on each side.
+priv const SHAPE_SLACK: u64 = 50
+
+priv fn same_shape(m: VideoMode, target: VideoMode) -> bool {
+    let wide = m.width * target.height
+    let tall = m.height * target.width
+    distance(wide, tall) * SHAPE_SLACK <= std.num.max<u64>(wide, tall)
 }
 
-/// The nearest mode, where one of another size was taken.
-priv fn camera_nearer(device: Device, target: VideoMode, taken: VideoMode, plain: bool) -> Option<VideoMode> {
+/// Whether the size of `a` is nearer than that of `b`: by the width, of two as near the larger, and of one width the
+/// nearer height.
+priv fn nearer_width(a: VideoMode, b: VideoMode, target: VideoMode) -> bool {
+    let from_a = distance(a.width, target.width)
+    let from_b = distance(b.width, target.width)
+    if from_a != from_b { return from_a < from_b }
+    if a.width != b.width { return a.width > b.width }
+    distance(a.height, target.height) < distance(b.height, target.height)
+}
+
+/// `near`, unless it has another shape than the asked size, and one of that shape and at least half its width is there.
+/// The shape costs no rate, and it brings no H.264 with its delay in: then the bars are the smaller evil.
+priv fn shaped_mode(modes: Vec<VideoMode>, near: VideoMode, target: VideoMode, plain: bool) -> VideoMode {
+    if same_shape(near, target) { return near }
+    let rate = std.num.min<u64>(target.fps, near.fps)
+    let shaped: Vec<VideoMode> = modes.filter { m =>
+        stands_in(m, near, target, plain) && same_shape(m, target) && m.width * 2 >= target.width && (m.pixels != .H264 || near.pixels == .H264) &&
+            m.fps + RATE_SLACK >= rate && (!crawls(m, target) || crawls(near, target))
+    }
+    let best: Option<VideoMode> = .None
+    for m in shaped {
+        if best is .Some(b) && !nearer_width(m, b, target) { continue }
+        best = .Some(m)
+    }
+    let .Some(size) = best else { return near }
+    let there: Vec<VideoMode> = shaped.filter { m => m.width == size.width && m.height == size.height }
+    nearest_mode(there, target, plain) ?? near
+}
+
+/// The mode to ask for: the nearest, but not in a size that gives stills where another one moves, nor in another shape
+/// where the asked one can be had. A camera with the asked size at a rate that moves is asked for just that.
+priv fn closest(modes: Vec<VideoMode>, target: VideoMode, plain: bool = false) -> Option<VideoMode> {
+    let .Some(near) = nearest_mode(modes, target, plain) else { return .None }
+    .Some(shaped_mode(modes, steady_mode(modes, near, target, plain), target, plain))
+}
+
+/// A mode that is nearer in size to the asked one than what was taken.
+@derive(Copy, Eq, Show)
+pub struct CameraNearer {
+    pub mode: VideoMode
+    /// It was passed over for its rate. Otherwise for its shape.
+    pub slow: bool
+}
+
+/// Why a camera opens in a size that is not the nearest. None: it opens in the nearest.
+priv fn camera_nearer(device: Device, target: VideoMode, taken: VideoMode, plain: bool) -> Option<CameraNearer> {
     let .Some(near) = nearest_mode(camera_pool(device, target, plain), target, plain) else { return .None }
-    if near.width == taken.width && near.height == taken.height { .None } else { .Some(near) }
+    if near.width == taken.width && near.height == taken.height { .None } else { .Some(CameraNearer { mode: near, slow: crawls(near, target) }) }
+}
+
+/// The same for a camera that gives `width` x `height`. None also when that is not the size that it was asked for: then
+/// the driver chose.
+pub fn camera_passed(device: Device, target: VideoMode, width: u64, height: u64, plain: bool) -> Option<CameraNearer> {
+    let .Some(taken) = camera_choice(device, target, plain) else { return .None }
+    if taken.width != width || taken.height != height { return .None }
+    camera_nearer(device, target, taken, plain)
 }
 
 /// Keeps the highest rate of each format. 0: not known.
@@ -227,10 +285,7 @@ pub fn camera_account(device: Device, target: VideoMode, plain: bool) -> str {
         else if taken.pixels == .Other { "without a format" } else { "in ${taken.pixels.name()}" }
     let why = if !plain && target.pixels != .Other && camera_meets(taken.pixels, target.pixels) { ", the format saved with the input" }
         else if passed && taken.pixels != .H264 && taken.pixels != .Other { "; h264 passed over: ${taken.pixels.name()} reaches ${taken.fps}" } else { "" }
-    // Each direction takes its own nearest. Within a hundredth it is the same shape to the eye, as with 1366x768.
-    let wide = taken.width * target.height
-    let tall = taken.height * target.width
-    let shape = if distance(wide, tall) * 100 > std.num.max<u64>(wide, tall) { "; that is another shape than the ${target.width}x${target.height} asked for" } else { "" }
-    let nearer = if camera_nearer(device, target, taken, plain) is .Some(near) { "; ${near.width}x${near.height} is nearer in size, but gives only ${near.fps}" } else { "" }
+    let shape = if !same_shape(taken, target) { "; that is another shape than the ${target.width}x${target.height} asked for" } else { "" }
+    let nearer = if camera_nearer(device, target, taken, plain) is .Some(n) { "; ${n.mode.width}x${n.mode.height} is nearer in size, but ${if n.slow { "gives only ${n.mode.fps}" } else { "has another shape" }}" } else { "" }
     "camera ${asked}; it offers ${list} at ${taken.width}x${taken.height}; opens at ${taken.width}x${taken.height} at ${taken.fps} ${how}${why}${shape}${nearer}"
 }

@@ -122,7 +122,13 @@ and not in raw pictures at 5 a second. A size that gives less than half of the
 asked rate (of 30, where more is asked) is passed over for the nearest size that
 comes within 3 pictures a second of it and is at least half as wide: webcams
 list sizes for photographs at 2 a second. Without such a size it stays, and so
-does one whose saved rate is as low. A saved format that the camera has
+does one whose saved rate is as low. A size of another shape than the saved one
+is passed over for the nearest in width that has its shape within a fiftieth (of
+two as near the larger), if that is at least half as wide, no more than 3
+pictures a second slower, and not in H.264 where the other is not. So a webcam
+with 1280x960 and 1280x720 fills a show of 1920x1080 with its 1280x720, and has
+no bars. The log and the input's row name the size that was passed over and why.
+A saved format that the camera has
 (`Nv12`, `I420`, `Bgra8`) comes before size and rate; `Rgba8`, the default,
 chooses none. Only formats that FFmpeg can be asked for by name take part.
 H.264 is taken only when no other format comes within 3 pictures a second of

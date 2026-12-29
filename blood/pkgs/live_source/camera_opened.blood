@@ -25,6 +25,8 @@ pub struct CameraOpened {
     pub scan: freemix.types.ScanMode = .Progressive
     /// The mode saved with the input, where the camera gives another.
     pub saved: Option<freemix.devices.VideoMode> = .None
+    /// Beside `saved`: a mode that is nearer to it in size, and why the camera was not asked for that.
+    pub nearer: Option<freemix.devices.CameraNearer> = .None
 }
 
 /// In the words of the capture report, as `CameraOpen.token`.
@@ -114,6 +116,9 @@ priv fn hear_camera(mut s: Source, child: u64, bytes: u64) needs { freemix.proce
     s.heard = bytes
     let .Some(told) = camera_told(last_said(child)?) else { return }
     told.scan = s.spec.scan
-    if s.spec.device_mode is .Some(saved) && camera_differs(told, saved) { told.saved = .Some(saved) }
+    if s.spec.device_mode is .Some(saved) && camera_differs(told, saved) {
+        told.saved = .Some(saved)
+        if s.spec.input is .Device(d) { told.nearer = freemix.devices.camera_passed(d, saved, told.width, told.height, s.camera.plain) }
+    }
     s.camera.opened = .Some(told)
 }

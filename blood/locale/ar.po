@@ -11019,6 +11019,14 @@ msgctxt "cli.47f13fb863bc"
 msgid "Input {id}: the camera opened in {opened}, not in the saved {saved}."
 msgstr "المدخل {id}: فُتحت الكاميرا بالوضع {opened} وليس بالوضع المحفوظ {saved}."
 
+msgctxt "cli.ac89811e70cc"
+msgid "Input {id}: {nearer} is nearer to the saved size, but has another shape."
+msgstr "المدخل {id}: الوضع {nearer} أقرب إلى الحجم المحفوظ، لكن نسبة أبعاده مختلفة."
+
+msgctxt "cli.869d53818a45"
+msgid "Input {id}: {nearer} is nearer to the saved size, but gives too few pictures a second."
+msgstr "المدخل {id}: الوضع {nearer} أقرب إلى الحجم المحفوظ، لكنه يعطي صورًا قليلة جدًا في الثانية."
+
 msgctxt "cli.9bb205e469a1"
 msgid "expected 48 kHz stereo audio"
 msgstr "يلزم صوت ستيريو بتردد 48 كيلوهرتز"

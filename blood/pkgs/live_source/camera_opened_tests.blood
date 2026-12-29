@@ -108,3 +108,22 @@ test "camera opened: a camera opened without a format says what it gives, and on
         Sources.close(id)?
     } }
 }
+
+test "camera opened: the mode that is nearer in size is told only while the camera gives the size that it was asked for" {
+    let formats = "\t[1]: 'MJPG' (Motion-JPEG, compressed)\n\t\tSize: Discrete 1280x960\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n\t\tSize: Discrete 1280x720\n\t\t\tInterval: Discrete 0.033s (30.000 fps)\n"
+    let report = std.text.replace(camera_report(DESK_CAM, "Webcam"), "Media Driver Info:", "${formats}Media Driver Info:")
+    for (given, told) in [("1280x720", true), ("640x480", false)] {
+        provide { Told } { provide { Sources.Ffmpeg } {
+            let .Some(d) = freemix.devices.camera_node("/dev/video0", report)? else { assert false; return }
+            let saved = freemix.devices.VideoMode { width: 1920, height: 1080, fps: 30 }
+            let id = Sources.open(SourceSpec { input: .Device(d), video: .Some(SMALL), device_mode: .Some(saved), stall_ms: 10_000 })?
+            wide_later(1)
+            ScreenScript.say(ScreenScript.running("ffmpeg"), camera_words("mjpeg (Baseline) (MJPG / 0x47504A4D), yuvj422p(pc), ${given}, 30 fps, 30 tbr, 1000k tbn"))
+            webcam_picture()
+            let .Some(opened) = Sources.status(id)?.camera_opened else { assert false; return }
+            assert opened.saved == .Some(saved) && opened.nearer.is_some() == told
+            if opened.nearer is .Some(n) { assert !n.slow && n.mode == freemix.devices.VideoMode { width: 1280, height: 960, fps: 30, pixels: .Mjpeg } }
+            Sources.close(id)?
+        } }
+    }
+}

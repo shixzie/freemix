@@ -9,7 +9,16 @@ test "input camera: a row says that a camera opened in another mode than the sav
     assert input_state_text(view, row) == before
     row.lifecycle.camera = .Some(freemix.protocol.InputCamera { opened, saved: .Some(freemix.protocol.WireCameraMode { width: 1920, height: 1080, rate_num: 60, rate_den: 1 }) })
     assert input_state_text(view, row).contains("Camera opened in 1280x720@30 mjpeg, not in the saved 1920x1080@60")
-    assert input_state_text(view, row, .Es).contains("La cámara se abrió en 1280x720@30 mjpeg, no en el modo guardado 1920x1080@60")
+    assert input_state_text(view, row, .Es).contains("La cámara se abrió en 1280x720@30 mjpeg, no en el modo guardado 1920x1080@60") && !input_state_text(view, row).contains("nearer")
+    if row.lifecycle.camera is .Some(camera) {
+        let more = camera.clone()
+        more.nearer = .Some(freemix.protocol.WireCameraMode { width: 1280, height: 960, rate_num: 30, rate_den: 1, format: "mjpeg" })
+        row.lifecycle.camera = .Some(more.clone())
+        assert input_state_text(view, row).contains("not in the saved 1920x1080@60; 1280x960@30 mjpeg is nearer in size, but has another shape")
+        more.nearer_slow = true
+        row.lifecycle.camera = .Some(more)
+        assert input_state_text(view, row, .Es).contains("guardado 1920x1080@60; 1280x960@30 mjpeg se acerca más en tamaño, pero da muy pocas imágenes por segundo")
+    }
 }
 
 test "input camera: the console keeps the mode of a camera" {
