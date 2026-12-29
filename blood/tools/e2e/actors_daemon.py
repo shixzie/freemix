@@ -88,7 +88,7 @@ def main():
     editor.close()
     show.agent("cuesheets.create", {"list": "1", "name": "Opener", "cues": [
         {"cue": "1", "name": "A", "autoFollow": False, "steps": [{"kind": "take", "input": "2"}, {"kind": "wait", "frames": 20}, {"kind": "take", "input": "3"}]},
-        {"cue": "2", "name": "B", "autoFollow": False, "steps": [{"kind": "take", "input": "1"}]}]}, "edit")
+        {"cue": "2", "name": "B", "autoFollow": False, "steps": [{"kind": "take", "input": "1"}]}]}, "edit,switch")
     show.stop()
 
     rows = protected("feed/score.csv", "home,score\nLynx,1\n")

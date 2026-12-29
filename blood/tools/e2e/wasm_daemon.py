@@ -448,6 +448,25 @@ def main():
     show.until("the shortcut's script waits", lambda: show.run_state(CUTTER) == "waiting")
     show.script("script", "stop", str(CUTTER))
     agent_shortcut("shortcuts.remove", "sc-6", "edit")
+
+    # What an agent leaves for others needs the grant of each action in it, and only a script that its launch names is replaced.
+    def agent_save(method, key, grants, refused="", **more):
+        now = show.agent("show.get", {})
+        args = {"project": now["project"], "log": now["log"], "revision": now["revision"], "retryKey": key, **more}
+        at = show.status()["revision"]
+        try: show.cli("agent", "call", method, json.dumps(args), "--control", "127.0.0.1:%d" % show.control, "--project", now["project"], "--grant", grants)
+        except Failed as why:
+            expect(refused and "grant_required" in str(why) and refused in str(why), "%s with %s: %s" % (method, grants, why))
+            return expect(show.status()["revision"] == at, "a refused %s changed the show" % method)
+        expect(not refused, "%s was accepted with %s" % (method, grants))
+    cue = {"list": "62", "name": "Later", "cues": [{"cue": "1", "name": "A", "autoFollow": False, "steps": [{"kind": "wait", "frames": 5}, {"kind": "stream", "target": "1", "on": True}]}]}
+    agent_save("cuesheets.create", "co-1", "edit,automation,switch,media,audio", "Step 2 (stream) of cue 1 needs the launch grant stream", **cue)
+    again = {"script": "14", "name": "Other", "manifest": sent["manifest"]}
+    agent_save("scripts.module", "co-2", "edit", "Script 14 exists", **again)
+    agent_save("scripts.remove", "co-3", "edit", "does not name script 14", script="14")
+    agent_save("scripts.module", "co-4", "edit,script:14", **again)
+    expect(show.row(14)["name"] == "Other", "the named script was not replaced: %s" % show.row(14))
+    passed("an agent saves no stream start without the grant stream, and replaces and removes only the script that its launch names")
     passed("a shortcut starts a script for an agent, and takes one from it, only with that script's grant")
 
     actors(show)

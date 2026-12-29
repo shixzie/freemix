@@ -180,7 +180,6 @@ test "wat: an agent writes a module as text, reads it back, and learns where a m
         let bad = agt_err(agt_call("scripts.put", swt_put(wat.replace("i32.sub", "i32.minus")), "edit")?, "invalid_module")?
         assert agent_text(bad, "message")?.starts_with("line 14, column 25: ")
         let _ = agt_err(agt_call("scripts.put", swt_put(wat), "script:7")?, "grant_required")?
-        let _ = agt_err(agt_call("scripts.put", swt_put(wat), "edit,script:7")?, "grant_required")?
         assert DtDaemon.commands().is_empty()
         let _ = agt_ok(agt_call("scripts.put", swt_put(wat), "edit")?)?
         let sent = DtDaemon.commands()

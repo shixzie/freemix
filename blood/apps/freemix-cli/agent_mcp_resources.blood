@@ -105,7 +105,11 @@ project, the daemon or the access token. Only the operator can start it again wi
 - Without grants only reads work.
 - `--project ID` pins the show, using the ID from `show.get`. Every grant that allows changes needs it.
 - `--grant NAME[,NAME...]` allows one area each. There is no wildcard.
-- `--grant script:ID` allows running and stopping that one script, and not replacing it.
+- `automation`: may press every shortcut and fire every cue of the show, whatever they contain (a stream start too). Only a
+  script in a shortcut needs `script:ID` as well.
+- What you save into a shortcut, cue, script, playlist, button, trigger rule or key needs the grant of each action in it, as by
+  itself. The refusal names the step and the grant, and nothing is saved.
+- `--grant script:ID` allows running, stopping, replacing and removing that one script. A new script needs an ID that is new.
 - A shortcut that writes into a title needs the grants `automation` and `edit` and an administrator's access token.
 - The access token must also allow the role that a method needs. If not, the error is `permission_denied`.
 - A method without its grant fails with `grant_required`, and nothing is sent.

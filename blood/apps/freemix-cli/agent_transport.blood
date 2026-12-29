@@ -359,7 +359,7 @@ priv fn agent_on_link(access: AgentAccess, spec: AgentSpec, args: std.json.Value
         .Snapshot | .Outputs | .Levels | .Console => 0
         // The rules, and the pages of a media list.
         .Ask(_) => if spec.path == "triggers.get" { 10 } else { 1 }
-        .Change(_) => 2
+        .Change(payload) => if payload is .SetScript { .. } { 3 } else { 2 }
         .Page(_) => 8
     }
     let priced = try agent_pace(mut link, price)
@@ -395,15 +395,18 @@ priv fn agent_answer(fd: std.os.Fd, mut wire: RemoteWire, access: AgentAccess, s
                 else if spec.path == "triggers.get" { ad_trigger_skips(fd, mut wire, server, id, first, snapshot.frame_rate, until)? } else { move first }
         }
         .Change(payload) => {
-            // An older revision runs nothing: it only gets the receipt of what this launch ran before.
-            if payload is .Shortcut { operation: .Invoke { shortcut, .. } } && agent_counter(args, "revision")? == snapshot.revision {
-                agent_shortcut_scripts(access, snapshot, shortcut)?
+            // An older revision changes nothing: it only gets the receipt of what this launch did before.
+            if agent_counter(args, "revision")? == snapshot.revision {
+                if payload is .Shortcut { operation: .Invoke { shortcut, .. } } { agent_shortcut_scripts(access, snapshot, shortcut)? }
+                if agent_bound_shortcut(spec, args)? is .Some(shortcut) { agent_shortcut_scripts(access, snapshot, shortcut, "saved")? }
+                if payload is .SetScript { .. } { agent_script_new(fd, mut wire, access, server, args, id, snapshot, until)? }
             }
             if payload is .StopScript { .. } { agent_script_owns(fd, mut wire, server, args, id, snapshot.revision, until)? }
             if spec.path == "scripts.put" { agent_wat_send(fd, mut wire, server, args, id, snapshot.revision, until)? }
             return agent_change(fd, mut wire, server, spec.path, args, payload, snapshot.revision, until)?
         }
         .Page(page) => {
+            agent_surface_scripts(access, spec, args, snapshot)?
             let receipt = agent_page(fd, mut wire, server, spec.path, args, id, page, snapshot.revision, until)?
             if agent_contains_secret(receipt, token) || agent_contains_secret(receipt, owner) { fail agent_error("withheld", "The change was made, but the answer contained protected data.") }
             return receipt

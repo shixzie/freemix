@@ -224,7 +224,7 @@ priv fn agent_keys_specs(mut out: Vec<AgentSpec>) {
     let tile = agent_param("tile", .Flag, "Only with the pointer on an input of the multiview.", true)
     let does = agent_param("does", .Text { bytes: freemix.automation.KEYMAP_MAX_ACTION_BYTES }, "Such as cut, take 3, fade 30 preview, overlay 1 selected, level -1 master, mute strip 2, camera left 300 2 or shortcut 5.")
     out.push(agent_spec("keys.list", "Keys, clicks and wheel turns of this one console, with what they do and any conflict. The show's own shortcuts are in shortcuts.list. Needs --keymap at launch.", .Viewer, "inspect", false))
-    out.push(agent_console_spec("keys.set", "Binds keys of this console, or changes what they do. A conflict is refused and named. It sends nothing to the show.",
+    out.push(agent_console_spec("keys.set", "Binds keys of this console, or changes what they do. A conflict is refused and named. It sends nothing to the show. The action needs the launch grant that it needs by itself, and vMix functions cannot be set.",
         [version.clone(), keys.clone(), does.clone(), page.clone(), tile.clone(), agent_param("name", .Text { bytes: freemix.automation.KEYMAP_MAX_NAME_BYTES }, "Shown in the list.", true),
             agent_param("repeats", .Flag, "Goes on while the key is held.", true), agent_param("enabled", .Flag, "False keeps it without effect.", true)]))
     out.push(agent_console_spec("keys.remove", "Removes a key of this console.", [version, keys, page, tile]))

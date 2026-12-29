@@ -66,7 +66,7 @@ priv fn agent_switch_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("playlist.jump", "Jump the live playlist to an entry by stable ID.", .Operator, "automation", true, [
         agent_param("entry", .Id, "Entry ID from playlist.get."),
     ]))
-    out.push(agent_spec("playlist.setTimes", "Replace every start at a wall time. An empty array clears them. Also while the playlist runs. playlist.get lists them with the next one.", .Graphics, "edit", true, [
+    out.push(agent_spec("playlist.setTimes", "Replace every start at a wall time. An empty array clears them. Also while the playlist runs. playlist.get lists them with the next one. A start needs the launch grant automation as well.", .Graphics, "edit", true, [
         agent_param("starts", .Array { limit: freemix.protocol.MAX_TIMED_STARTS }, "Texts such as 20:00,Europe/Madrid,mon+wed,wait. ${freemix.routing.PLAYLIST_START_USAGE}"),
     ]))
     out.push(agent_spec("recorders.set", "Start or stop recording Program to a file. A start answers `recording`, `starting` or `refused` with the reason. After `starting`, read `start` of the same take in outputs.get.", .Operator, "record", true, [

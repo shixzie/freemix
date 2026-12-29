@@ -157,11 +157,11 @@ test "surface profiles: agents list, learn and bind under the media grant, and a
         assert agent_text(agt_ok(agt_call("surfaces.list")?)?.get("heard")?.at(0)?, "control")? == "cc.1.16"
         let bind = "{${guard},\"retryKey\":\"b1\",\"version\":\"v1\",\"device\":\"desk\",\"kind\":\"fader\",\"control\":\"bend.1\",\"target\":\"strip.1\"}"
         let _ = agt_err(agt_call("surfaces.bind", bind, "edit")?, "grant_required")?
-        assert agent_text(agt_ok(agt_call("surfaces.bind", bind, "media")?)?, "version")? == "v2"
-        let _ = agt_err(agt_call("surfaces.bind", bind, "media")?, "conflict")?
-        let _ = agt_err(agt_call("surfaces.bind", bind.replace("v1", "v2").replace("strip.1", "strip.0"), "media")?, "invalid_argument")?
+        assert agent_text(agt_ok(agt_call("surfaces.bind", bind, "media,audio")?)?, "version")? == "v2"
+        let _ = agt_err(agt_call("surfaces.bind", bind, "media,audio")?, "conflict")?
+        let _ = agt_err(agt_call("surfaces.bind", bind.replace("v1", "v2").replace("strip.1", "strip.0"), "media,audio")?, "invalid_argument")?
         SfDesk.lose()
-        let _ = agt_err(agt_call("surfaces.bind", bind.replace("v1", "v2"), "media")?, "outcome_unknown")?
+        let _ = agt_err(agt_call("surfaces.bind", bind.replace("v1", "v2"), "media,audio")?, "outcome_unknown")?
         assert DtDaemon.role() == .Operator
     } }
 }

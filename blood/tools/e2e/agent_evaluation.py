@@ -34,7 +34,7 @@ def call(method, args=None, *more):
 
 def write(method, key, **args):
     s = call("show.get")
-    return call(method, dict(args, project=s["project"], log=s["log"], revision=s["revision"], retryKey=key), "--project", s["project"], "--grant", "edit")
+    return call(method, dict(args, project=s["project"], log=s["log"], revision=s["revision"], retryKey=key), "--project", s["project"], "--grant", "edit,switch")
 
 
 def settled():

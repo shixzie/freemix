@@ -167,20 +167,25 @@ token can do everything in the table, the operator token also what needs the vie
 | faders, mutes, buses, talkback | `audio` | operator |
 | plugin settings | `plugins` | operator |
 | start, stop and set production clocks | `clocks` | operator |
-| run playlists, cues and shortcuts | `automation` | operator |
+| run playlists, press every shortcut and fire every cue of the show, whatever they contain (a stream start too) | `automation` | operator |
 | start and stop recordings | `record` | operator; admin for `replay.configure` |
 | start and stop streams | `stream` | operator |
 | mark, play and sort replay events | `replay` | operator |
 | build and change reels | `replay` | admin |
 | undo and redo, also of what others did | `history` | admin |
-| run one script, by its ID, also inside a shortcut | `script:ID` | operator |
+| run one script, by its ID, also inside a shortcut | `script:ID` | operator; admin to replace or remove it, with `edit` |
 | answer and dial telephone calls | `calls` | operator |
 | alerts, guests and reports for support | `station` | operator |
 | list paired devices, revoke them | `pairing` | admin |
 
-A step that an agent saves into a shortcut needs the grant of the same step by itself, beside `edit`: `switch` for a cut or an overlay,
-`media` for a clip, `automation` for a cue, `script:ID` for a script. A shortcut that starts a script runs for an agent only with that
-script's grant.
+What an agent saves, somebody else may set off later. So everything inside needs the grant that it needs by itself, beside the grant
+of the save; otherwise nothing is saved, and the refusal names the step and the grant. This holds for the steps of shortcuts and
+cues (`stream` for a stream start, `audio` for a mute), the calls of a script, playlist entries (`switch`) and their start times
+(`automation`), trigger rules and buttons with a shortcut (`automation`), another order of cues (`automation`), the controls of a surface and the keys of a console.
+
+An agent replaces or removes a script only if its launch names it, as `script:ID`. A shortcut that starts a script runs for an
+agent only with that script's grant. A step that you put into a shortcut or a cue yourself needs nothing but `automation` to be
+set off by an agent, so look at what they contain before you give that grant.
 
 Never give an agent:
 

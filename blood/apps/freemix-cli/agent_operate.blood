@@ -165,10 +165,11 @@ priv fn agent_shortcut_guard(access: AgentAccess, spec: AgentSpec, args: std.jso
     }
 }
 
-/// Refuses a run of `shortcut` before its first step if it starts a script that this launch does not name.
-priv fn agent_shortcut_scripts(access: AgentAccess, snapshot: freemix.protocol.SnapshotMessage, shortcut: u64) fails { AgentError } {
+/// Refuses `shortcut` if it starts a script that this launch does not name: `run` before its first step, and `saved` before
+/// it is put on something that others press.
+priv fn agent_shortcut_scripts(access: AgentAccess, snapshot: freemix.protocol.SnapshotMessage, shortcut: u64, done: str = "run") fails { AgentError } {
     if snapshot.shortcuts.is_empty() && snapshot.shortcut_count > 0 {
-        fail agent_error("unavailable", "This show is too large for the daemon to list its shortcuts, so nobody can tell whether this one starts a script. Nothing was run. Run its steps by themselves, or ask the operator to press it.")
+        fail agent_error("unavailable", "This show is too large for the daemon to list its shortcuts, so nobody can tell whether this one starts a script. Nothing was ${done}. Ask the operator to do it.")
     }
     for row in snapshot.shortcuts {
         if row.id != shortcut { continue }
@@ -188,11 +189,11 @@ priv fn agent_shortcut_scripts(access: AgentAccess, snapshot: freemix.protocol.S
         }
         for (step, script) in starts {
             let .Some(id) = script else {
-                fail agent_error("grant_required", "Step ${step} of shortcut ${shortcut} starts a script, and the daemon does not say which. Nothing was run. Ask the operator to press it.")
+                fail agent_error("grant_required", "Step ${step} of shortcut ${shortcut} starts a script, and the daemon does not say which. Nothing was ${done}. Ask the operator to do it.")
             }
             if agent_holds(access, "script:${id}") { continue }
             fail agent_error("grant_required",
-                "Step ${step} of shortcut ${shortcut} starts script ${id}, which this launch does not name. Nothing was run. Ask the operator for the grant script:${id}.")
+                "Step ${step} of shortcut ${shortcut} starts script ${id}, which this launch does not name. Nothing was ${done}. Ask the operator for the grant script:${id}.")
         }
     }
 }

@@ -25,16 +25,18 @@ priv fn agent_script_specs(mut out: Vec<AgentSpec>) {
         agent_param("run", .Id, "Its run from scripts.list, so that a later run is not stopped by mistake.")]))
 }
 
-/// What the grant of one script covers and what it must not be joined with.
+/// What the grant of one script covers: to run, stop, replace and remove it. What it calls needs the other grants.
 priv fn agent_script_guard(access: AgentAccess, spec: AgentSpec, args: std.json.Value) fails { AgentError } {
-    if spec.grant != AGENT_SCRIPT_GRANT && !(spec.path is "scripts.module" | "scripts.put") { return }
-    let script = agent_id(args, "script")?
-    let named = access.grants.any { grant => agent_script_grant(grant) == .Some(script) }
     if spec.path is "scripts.module" | "scripts.put" {
-        // The operator allowed the script they knew, not what an agent puts
-        // in its place.
-        if named { fail agent_error("grant_required", "This session may run this script, so it may not replace it. Ask the operator.") }
-    } else if !named {
+        // The session finds out whether it replaces one: `agent_script_new`.
+        let manifest = if spec.path == "scripts.put" { agent_wat_module(agent_text(args, "wat")?)?.manifest.clone() } else { agent_text(args, "manifest")? }
+        agent_script_calls(access, manifest)?
+        return
+    }
+    // Removed and saved again, a script is replaced.
+    if spec.grant != AGENT_SCRIPT_GRANT && spec.path != "scripts.remove" { return }
+    let script = agent_id(args, "script")?
+    if !(access.grants.any { grant => agent_script_grant(grant) == .Some(script) }) {
         fail agent_error("grant_required", "This launch does not name script ${script}. Ask the operator for the grant script:${script}.")
     }
 }

@@ -1,8 +1,9 @@
 namespace freemix_cli_main
 
 // Cue list definitions. A cue is written the way it is read. Saving a step
-// fires nothing, and the daemon checks the rights of every step again when
-// somebody fires it. Script steps are named but cannot be written.
+// fires nothing, but needs the grant that it needs by itself, because others
+// may fire it: agent_compose.blood. The daemon checks the rights of whoever
+// does. Script steps are named but cannot be written.
 
 /// `kind` says which of the other members apply.
 @derive(std.Json)
@@ -69,8 +70,8 @@ priv fn ad_cue_specs(mut out: Vec<AgentSpec>) {
     let name = agent_param("name", .Text { bytes: freemix.protocol.MAX_CUE_NAME_BYTES }, "Nonblank name.")
     let cue = agent_param("cue", .Id, "Cue ID from cuesheets.get.")
     let place = agent_param("index", .Int { low: 0, high: freemix.protocol.MAX_CUES.to_i64() - 1 }, "Place in the list, from 0. At the end without it.", true)
-    let follow = agent_param("autoFollow", .Flag, "Whether the next cue fires after this one.")
-    let steps = agent_param("steps", .Array { limit: freemix.protocol.MAX_CUE_ACTIONS }, "At most ${freemix.protocol.MAX_CUE_ACTIONS} steps. ${AD_STEPS}")
+    let follow = agent_param("autoFollow", .Flag, "Whether the next cue fires after this one. True needs the launch grant automation.")
+    let steps = agent_param("steps", .Array { limit: freemix.protocol.MAX_CUE_ACTIONS }, "At most ${freemix.protocol.MAX_CUE_ACTIONS} steps. ${AGENT_STEP_GRANTS} ${AD_STEPS}")
     let cues = "Rows {cue: ID, name, autoFollow, steps: at most ${freemix.protocol.MAX_CUE_ACTIONS} steps}, as cuesheets.get returns them."
     let busy = "Refused while a timer can still reach the list."
 
@@ -87,9 +88,9 @@ priv fn ad_cue_specs(mut out: Vec<AgentSpec>) {
     out.push(ad_cue_write("cuesheets.addCue", "Adds a cue. ${busy}", [
         agent_param("cue", .Id, "An ID that no cue of the list has."), name.clone(), follow.clone(), steps.clone(), place]))
     out.push(ad_cue_write("cuesheets.replaceCue", "Replaces a cue whole, where it stands. ${busy}", [cue.clone(), name, follow, steps]))
-    out.push(ad_cue_write("cuesheets.moveCue", "Moves a cue in its list, which changes what GO fires next. ${busy}", [cue.clone(),
+    out.push(ad_cue_write("cuesheets.moveCue", "Moves a cue in its list, which changes what GO fires next. Needs the launch grant automation as well. ${busy}", [cue.clone(),
         agent_param("index", .Int { low: 0, high: freemix.protocol.MAX_CUES.to_i64() - 1 }, "Place afterwards, from 0.")]))
-    out.push(ad_cue_write("cuesheets.removeCue", "Removes a cue. Refused while another cue or a shortcut fires it. ${busy}", [cue]))
+    out.push(ad_cue_write("cuesheets.removeCue", "Removes a cue. Needs the launch grant automation as well. Refused while another cue or a shortcut fires it. ${busy}", [cue]))
     out.push(ad_cue_write("cuesheets.remove", "Removes a cue list. Refused while a cue or shortcut uses it. ${busy}"))
     out.push(agent_spec("cuesheets.reorder", "Puts the cue lists in another order.", .Graphics, GX_EDIT, true, [
         agent_param("lists", .Array { limit: freemix.protocol.MAX_CUE_LISTS }, "Every cue list ID once, in the new order."),

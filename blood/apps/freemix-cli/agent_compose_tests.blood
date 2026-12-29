@@ -1,0 +1,203 @@
+namespace freemix_cli_main
+
+// What an agent saves needs, at the save, the grant of each action in it.
+
+/// The guard's answer for `path` with these grants and arguments, "ok" or the code of the refusal.
+priv fn acm_guard(grants: Vec<str>, path: str, more: str) -> str {
+    let guard = if path.starts_with("keys.") { r#""project":"1","retryKey":"c.1""# } else { r#""project":"1","log":"log-1","revision":"5","retryKey":"c.1""# }
+    ags_guard(grants, path, "{${guard},${more}}")
+}
+
+/// `more` goes through with `base` and `grant`, and not with every other grant together.
+priv fn acm_needs(base: str, path: str, more: str, grant: str) needs { std.r#test.Asserts } {
+    let others: Vec<str> = [base.clone(), "script:5", "script:44"]
+    for name in AGENT_GRANTS { if name != grant && name != base && name != AGENT_SCRIPT_GRANT { others.push(name.clone()) } }
+    let own = grant == base
+    std.r#test.assert_eq("${path} ${more} without ${grant}", acm_guard(others, path, more), if own { "ok" } else { "grant_required" })
+    std.r#test.assert_eq("${path} ${more} with ${grant}", acm_guard(if own { [base.clone()] } else { [base.clone(), grant.clone()] }, path, more), "ok")
+}
+
+test "agent compose: a step of a cue is saved only with the grant that it needs by itself" {
+    let rows: [(str, str); 22] = [
+        (r#""kind":"cut""#, "switch"), (r#""kind":"take","input":"2""#, "switch"), (r#""kind":"fade","input":"2","frames":30"#, "switch"),
+        (r#""kind":"preview","input":"2""#, "switch"), (r#""kind":"title_on","input":"2""#, "switch"), (r#""kind":"title_off","input":"2""#, "switch"),
+        (r#""kind":"overlay","input":"2","channel":1"#, "switch"), (r#""kind":"overlay_off","channel":1"#, "switch"), (r#""kind":"fade_to_black","frames":10,"on":true"#, "switch"),
+        (r#""kind":"media","input":"2","action":"play""#, "media"), (r#""kind":"media","input":"2","action":"seek","frame":"9""#, "media"), (r#""kind":"page","input":"2","page":1"#, "media"),
+        (r#""kind":"stream","target":"1","on":true"#, "stream"), (r#""kind":"stream","target":"1","on":false"#, "stream"),
+        (r#""kind":"audio_mute","input":"2","muted":true"#, "audio"), (r#""kind":"audio_gain","input":"2","gainMillidb":-6000"#, "audio"),
+        (r#""kind":"cue","list":"1","cue":"2""#, "automation"),
+        (r#""kind":"title_text","input":"2","field":"1","text":"Hello""#, "edit"), (r#""kind":"title_number","input":"2","field":"1","add":"1""#, "edit"),
+        (r#""kind":"visual","scene":"1","layer":"2","key":"tint","index":0,"millionths":500000"#, "edit"), (r#""kind":"wait","frames":5"#, "edit"), (r#""kind":"delay","millis":5"#, "edit"),
+    ]
+    for (step, grant) in rows {
+        // The step that counts is the second.
+        let one = "\"cue\":\"4\",\"name\":\"A\",\"autoFollow\":false,\"steps\":[{\"kind\":\"wait\",\"frames\":1},{${step}}]"
+        for path in ["cuesheets.addCue", "cuesheets.replaceCue"] { acm_needs("edit", path, "\"list\":\"1\",${one}", grant) }
+        for path in ["cuesheets.create", "cuesheets.replace"] {
+            acm_needs("edit", path, "\"list\":\"1\",\"name\":\"M\",\"cues\":[{\"cue\":\"3\",\"name\":\"B\",\"autoFollow\":false,\"steps\":[]},{${one}}]", grant)
+        }
+    }
+    // The next cue may be the operator's.
+    acm_needs("edit", "cuesheets.addCue", r#""list":"1","cue":"4","name":"A","autoFollow":true,"steps":[]"#, "automation")
+    // As does what a cue follows once another is moved or gone.
+    acm_needs("edit", "cuesheets.moveCue", r#""list":"1","cue":"4","index":0"#, "automation")
+    acm_needs("edit", "cuesheets.removeCue", r#""list":"1","cue":"4""#, "automation")
+    acm_needs("edit", "cuesheets.rename", r#""list":"1","name":"B""#, "edit")
+    acm_needs("edit", "cuesheets.reorder", r#""lists":["2","1"]"#, "edit")
+}
+
+test "agent compose: the refusal of a cue names the step, the cue and the grant" {
+    let access = AgentAccess { project: "1", grants: ["edit", "switch"] }
+    let cue = freemix.protocol.CueEditCue { id: 9, name: "Go live", auto_follow: true, steps: [.Cut, .Stream { target: 1, on: true }] }
+    let .Err(no) = (try agent_cue_guard(access, cue)) else { assert false; return }
+    std.r#test.assert_eq("message", no.message,
+        "Step 2 (stream) of cue 9 needs the launch grant stream, here as by itself. Nothing was saved. Ask the operator before changing access.")
+    access.grants.push("stream")
+    let .Err(next) = (try agent_cue_guard(access, cue)) else { assert false; return }
+    assert next.message.starts_with("autoFollow of cue 9, which fires the next cue, needs the launch grant automation,")
+}
+
+test "agent compose: a playlist, its start times, buttons and rules need the grants of what they set off" {
+    acm_needs("edit", "playlist.set", r#""loopMode":"off","entries":[{"id":"1","input":"1","frames":"300","effect":"cut"}]"#, "switch")
+    acm_needs("edit", "playlist.set", r#""loopMode":"off","entries":[]"#, "edit")
+    acm_needs("edit", "playlist.setTimes", r#""starts":["20:00,Europe/Madrid,wait"]"#, "automation")
+    acm_needs("edit", "playlist.setTimes", r#""starts":[]"#, "edit")
+    acm_needs("edit", "telestrator.setButton", r#""input":"3","slot":1,"action":"shortcut","shortcut":"7""#, "automation")
+    acm_needs("edit", "telestrator.setButton", r#""input":"3","slot":1,"action":"clear""#, "media")
+    acm_needs("edit", "telestrator.setButton", r#""input":"3","slot":1,"action":"toggle""#, "media")
+    let rule = r#""input":"2","generation":"4","fingerprint":"9","rule":"1","event":"completed","shortcut":"7","enabled":true"#
+    acm_needs("edit", "triggers.add", rule, "automation")
+    acm_needs("edit", "triggers.replace", rule, "automation")
+    acm_needs("edit", "triggers.move", r#""input":"2","generation":"4","fingerprint":"9","rule":"1","index":3"#, "edit")
+}
+
+test "agent compose: a control of a surface needs the grant of what it moves" {
+    let rows: [(str, str, str); 17] = [
+        ("fader", "strip.1", "audio"), ("fader", "master", "audio"), ("fader", "tbar.fade", "switch"), ("fader", "tbar.wipe.2", "switch"), ("encoder", "aux.1", "audio"),
+        ("wheel", "jog", "replay"), ("wheel", "shuttle", "replay"), ("button", "mute.master", "audio"), ("button", "shortcut.7", "automation"), ("button", "replay.play-pause", "replay"),
+        ("button", "replay.program", "switch"), ("button", "replay.exit", "switch"),
+        ("button", "camera.left.300.4", "media"), ("button", "camera.store.4", "edit"), ("lamp", "on-air.1", "media"), ("lamp", "mute.strip.1", "media"), ("pad", "input.1", "media"),
+    ]
+    for (kind, target, grant) in rows {
+        acm_needs("media", "surfaces.bind", "\"version\":\"v1\",\"device\":\"desk\",\"kind\":\"${kind}\",\"control\":\"note.1.60\",\"target\":\"${target}\"", grant)
+    }
+    assert acm_guard(["media", "audio"], "surfaces.bind", r#""version":"v1","device":"desk","kind":"button","control":"note.1.60","target":"explode.1""#) == "invalid_argument"
+    let layout = r#""version":"v1","device":"desk","midi":"X-Touch","profile":"PROFILE""#
+    acm_needs("media", "surfaces.profile", layout.replace("PROFILE", "x-touch"), "audio")
+    acm_needs("media", "surfaces.profile", layout.replace("PROFILE", "shuttle"), "replay")
+    let wide = "${layout.replace("PROFILE", "x-touch")},\"operator\":true"
+    for less in [["media", "audio", "replay"], ["media", "audio", "automation"], ["media", "replay", "automation"]] { assert acm_guard(less.clone(), "surfaces.profile", wide) == "grant_required" }
+    assert acm_guard(["media", "audio", "replay", "automation"], "surfaces.profile", wide) == "ok"
+}
+
+test "agent compose: a key of the console needs the grant of its action, and none covers vMix functions" {
+    let rows: [(str, str); 14] = [
+        ("cut", "switch"), ("take 3", "switch"), ("fade 30 preview", "switch"), ("preview 2", "switch"), ("overlay 1 selected", "switch"), ("level -1 master", "audio"), ("mute strip 2", "audio"),
+        ("shortcut 5", "automation"), ("camera left 300 2", "media"), ("camera store 2", "edit"), ("camera home 2", "media"), ("play 2", "media"), ("replay mark-in", "replay"), ("black 10", "switch"),
+    ]
+    for (does, grant) in rows {
+        assert freemix.automation.keymap_action(does).is_some()
+        acm_needs("automation", "keys.set", "\"version\":\"v\",\"keys\":\"F9\",\"does\":\"${does}\"", grant)
+    }
+    let every: Vec<str> = []
+    for name in AGENT_GRANTS { if name != AGENT_SCRIPT_GRANT { every.push(name.clone()) } }
+    assert acm_guard(every, "keys.set", r#""version":"v","keys":"F9","does":"vmix StartStreaming""#) == "grant_required"
+}
+
+test "agent compose: every call of a script needs the grant of the method that does the same" {
+    let rows: [(str, str); 32] = [
+        ("preview", "switch"), ("cut", "switch"), ("transition", "switch"), ("stinger", "switch"), ("overlay", "switch"), ("overlay_off", "switch"), ("title_on", "switch"),
+        ("title_text", "edit"), ("title_number", "edit"), ("title_add", "edit"), ("title_off", "switch"), ("ftb", "switch"), ("ftb_off", "switch"), ("playlist_start", "automation"),
+        ("playlist_stop", "automation"), ("gain", "audio"), ("mute", "audio"), ("unmute", "audio"), ("record_start", "record"), ("record_stop", "record"), ("stream_start", "stream"),
+        ("stream_stop", "stream"), ("play", "media"), ("pause", "media"), ("seek", "media"), ("restart", "media"), ("page_next", "media"), ("page_previous", "media"), ("page_first", "media"),
+        ("page_last", "media"), ("page_goto", "media"), ("clock", "clocks"),
+    ]
+    let said: Vec<str> = []
+    for (word, grant) in rows { said.push("${word} ${grant}") }
+    for verb in freemix.script.Verb.all() {
+        let line = "${verb.word()} ${agent_call_grant(.Act(verb))}"
+        std.r#test.assert_eq(line, said.contains(line), true)
+    }
+    // Reading the show, saying something and waiting do nothing.
+    for call in [freemix.script.Call.Read(freemix.script.Builtin.Program), freemix.script.Call.Read(freemix.script.Builtin.Preview), freemix.script.Call.Pause] { assert agent_call_grant(call) == "edit" }
+
+    // The manifest of a module that cuts.
+    let .Ok(script) = freemix.script.load_wasm_script(std.enc.base64_decode_vec(SWT_CUTTER, .Standard) ?? []) else { assert false; return }
+    let save = "\"script\":\"7\",\"name\":\"A\",\"manifest\":${std.json.encode(script.manifest)}"
+    acm_needs("edit", "scripts.module", save, "switch")
+    // Naming the script is no grant for what it calls.
+    assert acm_guard(["edit", "script:7"], "scripts.module", save) == "grant_required" && acm_guard(["edit", "switch", "script:7"], "scripts.module", save) == "ok"
+    let wat = r#"(module (import "freemix_v1" "stream_start" (func $s (param i64))) (func (export "run") (call $s (i64.const 1))))"#
+    let put = "\"script\":\"7\",\"name\":\"A\",\"wat\":${std.json.encode(wat)}"
+    acm_needs("edit", "scripts.put", put, "stream")
+}
+
+test "agent compose: a script is replaced only by a launch that names it, and a new one takes no ID that a shortcut starts" {
+    let show = asg_show()
+    // Script 8 is gone from the show, and the operator's shortcut still starts it.
+    show.shortcuts.push(freemix.model.Shortcut { id: 14, name: "Fourteen", action: .Actions { actions: [.Cut, .Script { script: 8 }] } })
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(show) } {
+        let wat = agent_text(std.json.Value.parse(agent_wat_example())?, "wat")?
+        for (script, words) in [(2u64, "Script 2 exists"), (1, "Shortcut 10 starts script 1,"), (8, "Shortcut 14 starts script 8,")] {
+            for grants in ["edit", "edit,switch,automation,script:3"] {
+                let no = agt_err(agt_call("scripts.put", swt_put(wat, script), grants)?, "grant_required")?
+                let message = agent_text(no, "message")?
+                std.r#test.assert_eq("script ${script} with ${grants}: ${message}", message.contains(words) && message.contains("the grant script:${script}."), true)
+                // Of this session, the only one that the daemon in memory remembers.
+                assert DtDaemon.commands().is_empty()
+            }
+        }
+        assert DtDaemon.revision() == 5
+        let _ = agt_ok(agt_call("scripts.put", swt_put(wat, 2), "edit,script:2")?)?
+        assert DtDaemon.revision() == 6 && DtDaemon.commands().len() == 1
+        // A new one needs no name. Sent again, it gets its receipt, though the script exists by now.
+        let fresh = swt_put(wat, 9).replace("\"revision\":\"5\"", "\"revision\":\"6\"").replace("wat.1", "wat.2")
+        let _ = agt_ok(agt_call("scripts.put", fresh, "edit")?)?
+        let _ = agt_ok(agt_call("scripts.put", fresh, "edit")?)?
+        assert DtDaemon.revision() == 7
+        let other = fresh.replace("\"revision\":\"6\"", "\"revision\":\"7\"").replace("wat.2", "wat.3")
+        let _ = agt_err(agt_call("scripts.put", other, "edit")?, "grant_required")?
+        assert DtDaemon.revision() == 7
+    }
+}
+
+test "agent compose: a shortcut goes on a button, a rule or a surface only if the launch names its scripts" {
+    let server = freemix.control.ControlConfig.default_server()
+    let snapshot = freemix.control.snapshot_from_show(asg_show(), 5, server.engine_identity())
+    let access = AgentAccess { project: "1", grants: ["edit", "media", "automation", "script:1"] }
+    let .Err(no) = (try agent_shortcut_scripts(access, snapshot, 12, "saved")) else { assert false; return }
+    assert no.message.contains("Step 3 of shortcut 12 starts script 3,") && no.message.contains("Nothing was saved.") && !no.message.contains("was run")
+    let catalogue = agent_catalogue()
+    for (path, more, bound) in [("triggers.add", r#"{"shortcut":"12"}"#, 12u64), ("triggers.replace", r#"{"shortcut":"12"}"#, 12), ("telestrator.setButton", r#"{"shortcut":"12"}"#, 12),
+        ("telestrator.setButton", "{}", 0), ("shortcuts.remove", r#"{"shortcut":"12"}"#, 0)] {
+        let .Some(spec) = catalogue.find({ s => s.path == path }) else { assert false; return }
+        std.r#test.assert_eq("${path} ${more}", agent_bound_shortcut(spec, std.json.Value.parse(more)?)? ?? 0, bound)
+    }
+    let .Some(bind) = catalogue.find({ s => s.path == "surfaces.bind" }) else { assert false; return }
+    let .Some(profile) = catalogue.find({ s => s.path == "surfaces.profile" }) else { assert false; return }
+    for (kind, target, fine) in [("button", "shortcut.12", false), ("button", "shortcut.11", true), ("button", "shortcut.13", true), ("button", "mute.master", true), ("lamp", "shortcut.12", true)] {
+        let args = std.json.Value.parse("{\"kind\":\"${kind}\",\"target\":\"${target}\"}")?
+        std.r#test.assert_eq("${kind} ${target}", (try agent_surface_scripts(access, bind, args, snapshot)).is_ok(), fine)
+    }
+    assert (try agent_surface_scripts(access, profile, std.json.Value.parse(r#"{"operator":true}"#)?, snapshot)).is_err()
+    agent_surface_scripts(access, profile, std.json.Value.parse("{}")?, snapshot)?
+    access.grants.push("script:3")
+    agent_surface_scripts(access, profile, std.json.Value.parse(r#"{"operator":true}"#)?, snapshot)?
+}
+
+test "agent compose: an agent fires the operator's own cue and shortcut with automation alone" {
+    let show = dt_show()
+    let lists: Vec<freemix.model.CueList> = [freemix.model.CueList { id: 1, name: "Own", cues: [
+        dt_cue(1, [.Cut, .AudioMute { input: dt_fixed(2), muted: true }])] }]
+    show.cues = freemix.engine.restore_cue_sheets(show, lists, [])
+    show.shortcuts = [freemix.model.Shortcut { id: 13, name: "Thirteen", action: .Actions { actions: [.Cut] } }]
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(show) } {
+        // Nobody asks this launch for `switch` or `audio`.
+        let _ = agt_ok(aot_call("cues.go", r#","list":"1","cue":"1""#, 5, "automation")?)?
+        let _ = agt_ok(aot_call("shortcuts.run", r#","shortcut":"13""#, 6, "automation")?)?
+        assert DtDaemon.revision() == 7
+    }
+    // And the help says so where the grant is given.
+    let sentence = "may press every shortcut and fire every cue of the show, whatever they contain (a stream start too)"
+    assert AGENT_HELP.contains("automation: ${sentence}.") && MCP_GRANTS_HEAD.contains("`automation`: ${sentence}.")
+}
