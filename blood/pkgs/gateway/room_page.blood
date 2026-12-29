@@ -399,7 +399,7 @@ t('Your role may not move cameras.','Tu rol no puede mover las c\u00e1maras.'),
 t('The camera desk refused this.','El control de c\u00e1maras lo rechaz\u00f3.'),
 t('Too many presses at once. Wait a second.','Demasiadas pulsaciones a la vez. Espera un segundo.'),
 t('Check the duration and the choices of this control.','Comprueba la duraci\u00f3n y las opciones de este control.')];
-let root=$('room'),state=null,at=0,heard=0,armed=null,arming=0,building=false,gone=false,seen=0,shown=0,slow=null;
+let root=$('room'),state=null,at=0,heard=0,armed=null,arming=0,building=false,gone=false,seen=0,shown=0,every=EVERY,slow=null;
 const notSent=()=>t('An earlier press still waits for the project disk. This one was not sent.','Una pulsaci\u00f3n anterior a\u00fan espera al disco del proyecto. Esta no se envi\u00f3.');
 const rides=new Map(),aux=()=>$('aux')?$('aux').value:'0';
 const all=q=>root.querySelectorAll(q),wait=ms=>new Promise(r=>setTimeout(r,ms)),text=(n,s)=>{if(n&&n.textContent!==s)n.textContent=s;};
@@ -552,7 +552,8 @@ async function rebuild(){
 }
 
 // A picture that stopped is not shown beside lights that go on.
-const age=()=>{root.dataset.picture=Date.now()-shown>OLD?'old':'new';};
+// A show that is short of time sends fewer, and says how many: such a picture is not one that stopped.
+const age=()=>{root.dataset.picture=Date.now()-shown>Math.max(OLD,every*2.5)?'old':'new';};
 async function follow(){
   for(;;){
     if(gone)return;
@@ -580,14 +581,16 @@ async function watch(){
       try{
         const r=await get('/room/picture?ticket='+mine.dataset.ticket+'&after='+seen);
         if(r.status===200){
+          every=Math.min(5000,Math.max(EVERY,Number(r.headers.get('X-FreeMix-Every'))||0));
           const ids=r.headers.get('X-FreeMix-Room')||'',bits=await createImageBitmap(await r.blob()),c=$('picture');
           if(mine===root&&ids===[...all('#tiles .tile')].map(b=>b.dataset.input).join(',')){
             c.getContext('2d').drawImage(bits,0,0,c.width,c.height);
             c.dataset.frame=r.headers.get('X-FreeMix-Frame');c.dataset.count=Number(c.dataset.count||0)+1;shown=Date.now();age();
           }
           bits.close();seen=Number(r.headers.get('X-FreeMix-Sequence'))||0;
-          text($('picture-note'),'');
+          text($('picture-note'),every>EVERY?t('The show is short of time, so these pictures come less often.','A la producci\u00f3n le falta tiempo, por eso estas im\u00e1genes llegan con menos frecuencia.'):'');
           const took=Date.now()-from;pause=took>EVERY?took:EVERY-took;
+          if(every>EVERY)pause=Math.max(pause,every*.9-took);
         }else if(r.status===503){text($('picture-note'),t('Too many people are watching. The controls still work.','Hay demasiadas personas mirando. Los controles siguen funcionando.'));pause=3000;}
         else pause=50;
       }catch(e){pause=1000;}

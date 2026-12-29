@@ -7,10 +7,11 @@ namespace freemixd_main
 //
 // There is one picture for all viewers and none while nobody asks. The show's
 // thread draws the small cells between two frames, a few inputs in turn, and a
-// worker encodes them.
+// worker encodes them. A show that is short of time draws it as much less often
+// as a MultiView, and says so to whoever gets it.
 
 priv const ROOM_PATH: str = "/api/monitor/room"
-/// Shortest time between two pictures: five in a second.
+/// Shortest time between two pictures while the show has time: five in a second.
 priv const ROOM_EVERY_MS: u64 = 200
 /// Inputs drawn anew for one picture. The others keep their last cell, unless
 /// nobody watched for `ROOM_OLD_MS`.
@@ -52,8 +53,8 @@ priv struct RoomShelf {
 
 pub shareable service RoomPictures default RoomPictures.Off {
     fn enabled() -> bool
-    /// True once for each picture that is due; the caller then offers one or gives up.
-    fn due(now_ms: u64) -> bool
+    /// True once for each picture that is due, one in `every`; the caller then offers one or gives up.
+    fn due(now_ms: u64, every: u64) -> bool
     fn offer(move sheet: RoomSheet) -> bool
     fn give_up()
     /// Blocks. None once closed.
@@ -66,7 +67,7 @@ pub shareable service RoomPictures default RoomPictures.Off {
 
 pub layer RoomPictures.Off: RoomPictures {
     fn enabled() -> bool { false }
-    fn due(now_ms: u64) -> bool { false }
+    fn due(now_ms: u64, every: u64) -> bool { false }
     fn offer(move sheet: RoomSheet) -> bool { false }
     fn give_up() {}
     fn next() -> Option<RoomSheet> { .None }
@@ -79,10 +80,11 @@ priv fn room_shelf() -> std.sync.Mutex<RoomShelf> { std.sync.Mutex.new(RoomShelf
 priv fn room_jobs() -> std.sync.Channel<RoomSheet> { std.sync.Channel.new<RoomSheet>(1) }
 priv fn release_room_jobs(move ch: std.sync.Channel<RoomSheet>) { std.sync.Channel.release(move ch) }
 
-priv fn room_due(mut s: RoomShelf, now_ms: u64) -> bool {
+/// `every` is 1 while the show has time. Each drawing counts once, so a picture that did not come is not made up for.
+priv fn room_due(mut s: RoomShelf, now_ms: u64, every: u64) -> bool {
     if s.closed { return false }
     if s.begun_ms is .Some(at) && now_ms < at.saturating_add(ROOM_STUCK_MS) { return false }
-    if s.last_ms is .Some(at) && now_ms < at.saturating_add(ROOM_EVERY_MS) { return false }
+    if s.last_ms is .Some(at) && now_ms < at.saturating_add(ROOM_EVERY_MS * every) { return false }
     s.begun_ms = .Some(now_ms)
     s.last_ms = .Some(now_ms)
     true
@@ -94,7 +96,7 @@ pub layer RoomPictures.Live: RoomPictures {
     defer release_room_jobs(move jobs)
 
     fn enabled() -> bool { true }
-    fn due(now_ms: u64) -> bool { shelf.with { mut s => room_due(mut s, now_ms) } }
+    fn due(now_ms: u64, every: u64) -> bool { shelf.with { mut s => room_due(mut s, now_ms, every) } }
     fn offer(move sheet: RoomSheet) -> bool { jobs.try_send(move sheet).is_ok() }
     fn give_up() { shelf.with { mut s => { s.begun_ms = .None } } }
     fn next() -> Option<RoomSheet> {
@@ -149,10 +151,11 @@ priv fn room_place(mut cells: RoomCells, frame: freemix.types.RawVideo, left: u6
     }
 }
 
-/// Inputs to draw now. After a pause every kept cell is old, so none is kept.
-priv fn room_count(cells: RoomCells, inputs: u64, now_ms: u64) -> u64 {
+/// Inputs to draw now. After a pause every kept cell is old, so none is kept. That a late show left out pictures is no pause:
+/// to draw all inputs then would cost more than it saved.
+priv fn room_count(cells: RoomCells, inputs: u64, now_ms: u64, every: u64) -> u64 {
     let .Some(at) = cells.drawn_ms else { return inputs }
-    if now_ms >= at.saturating_add(ROOM_OLD_MS) { inputs } else { std.num.min(inputs, ROOM_TURN) }
+    if now_ms >= at.saturating_add(ROOM_OLD_MS + ROOM_EVERY_MS * (every - 1)) { inputs } else { std.num.min(inputs, ROOM_TURN) }
 }
 
 /// Draw against the show's captured buses and mixes. Keep the room's
@@ -187,7 +190,7 @@ priv fn room_draw(mut live: MediaState, show: freemix.engine.ShowState, project:
     }
     room_swap(mut live.video, mut live.room_big)
     let (sw, sh) = freemix.live_video.fit_picture(width / 4, small, canvas)
-    let count = room_count(live.room, inputs.len(), now_ms)
+    let count = room_count(live.room, inputs.len(), now_ms, SHED_STEPS[live.shed.step].0)
     room_swap(mut live.video, mut live.room_small)
     for n in 0..count {
         let i = (live.room.turn + n) % inputs.len()
@@ -220,15 +223,18 @@ priv fn room_worker() needs { RoomPictures } { while room_step() {} }
 /// Answers `ROOM_PATH`, whose caller was checked.
 priv fn room_image(query: str) -> http.Response needs { DaemonMaintenance, RoomPictures, std.sys.Clock } {
     if !RoomPictures.enabled() { return http.Response.status(404) }
-    let now = std.sys.Clock.now() / 1_000_000
-    if RoomPictures.due(now) {
+    let began = std.sys.Clock.now()
+    let now = began / 1_000_000
+    let every = DaemonMaintenance.glance_every()
+    if RoomPictures.due(now, every) {
         let sheet = DaemonMaintenance.room_sheet(now)
+        DaemonMaintenance.glance_took(std.sys.Clock.now().saturating_sub(began))
         if !RoomPictures.offer(move sheet) { RoomPictures.give_up() }
     }
     let .Some(shot) = RoomPictures.look(std.num.parse_u64(freemix.api.form_field(query, "after") ?? "") ?? 0, now) else { return http.Response.no_content() }
-    let (sequence, frame, inputs) = ("${shot.sequence}", "${shot.frame}", shot.inputs.clone())
+    let (sequence, frame, inputs, pace) = ("${shot.sequence}", "${shot.frame}", shot.inputs.clone(), "${ROOM_EVERY_MS * every}")
     http.Response.bytes(200, move shot.jpeg).with_content_type("image/jpeg").with_header("X-FreeMix-Sequence", sequence)
-        .with_header("X-FreeMix-Frame", frame).with_header("X-FreeMix-Room", inputs)
+        .with_header("X-FreeMix-Frame", frame).with_header("X-FreeMix-Room", inputs).with_header(freemix.gateway.PICTURE_PACE, pace)
 }
 
 // --------------------------- cameras and statistics ---------------------------

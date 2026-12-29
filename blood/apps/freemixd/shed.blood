@@ -1,10 +1,10 @@
 namespace freemixd_main
 
 // What gives way when a machine cannot draw a whole show in time: first the
-// rate of every MultiView, then that of the Preview pictures. Program, the
-// other buses and whatever is recorded or sent from them are drawn on every
-// tick, always. A picture that is not drawn repeats the last one, so a
-// recording of a MultiView still has every tick.
+// rate of every MultiView and of the pictures for browsers, then that of the
+// Preview pictures. Program, the other buses and whatever is recorded or sent
+// from them are drawn on every tick, always. A picture that is not drawn
+// repeats the last one, so a recording of a MultiView still has every tick.
 //
 // Decided once in a block of ticks from the time they took, or at once when the
 // show falls behind its clock. A rate goes up again only when the block that
@@ -47,6 +47,8 @@ priv struct Shed {
     full: u64 = 0
     full_ns: u64 = 0
     drew: bool = false
+    /// Spent since the last tick on pictures for browsers, which are drawn between two ticks.
+    aside_ns: u64 = 0
     walls: bool = false
     previews: bool = false
     walls_shown: bool = false
@@ -153,9 +155,20 @@ priv fn shed_restart(mut shed: Shed) {
     shed.previews = false
 }
 
-/// After every tick: what it took, and how far the show was behind its clock when it ended.
-priv fn shed_tick(mut shed: Shed, work_ns: u64, behind_ns: u64, budget_ns: u64) {
+/// How often pictures are drawn that a browser asks for: always while there is time, else one in as many as a MultiView.
+/// Whoever asks this looks at one, so they are among what may give way.
+priv fn shed_glance(mut shed: Shed) -> u64 {
+    shed.walls = true
+    SHED_STEPS[shed.step].0
+}
+
+/// After every tick: what it took, and how far the show was behind its clock when it ended. What was drawn for browsers
+/// since the tick before counts with it: it is the same thread's time.
+priv fn shed_tick(mut shed: Shed, tick_ns: u64, behind_ns: u64, budget_ns: u64) {
     if budget_ns == 0 { return }
+    let work_ns = tick_ns.saturating_add(shed.aside_ns)
+    if shed.aside_ns > 0 { shed.drew = true }
+    shed.aside_ns = 0
     shed.ticks += 1
     shed.since += 1
     shed.work_ns = shed.work_ns.saturating_add(work_ns)

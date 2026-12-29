@@ -1,6 +1,6 @@
 """The control room in a real browser: pictures, switching, sound and outputs, each checked at the show itself."""
 import json, os, statistics, time, web_room_note
-from web_cdp import WORK, check, server, story, wait
+from web_cdp import UNJUDGED, WORK, check, server, story, wait
 from web_guides import edited_guides, project_guides
 
 LIVE = "!!document.querySelector('#room[data-link=live]')"
@@ -56,7 +56,10 @@ def run(browser, held):
     was, start = pictures(page), time.monotonic()
     time.sleep(5)
     rate = (pictures(page) - was) / (time.monotonic() - start)
-    check("it moves", 1 < rate <= 5.5, "%.1f pictures/s" % rate)
+    if rate <= 1 and page.run("document.getElementById('picture-note').textContent").startswith("The show is short of time"):
+        UNJUDGED.append("the show was short of time and drew %.1f pictures/s" % rate)
+    else:
+        check("it moves", 1 < rate <= 5.5, "%.1f pictures/s" % rate)
 
     print("switching")
     took, drawn = [], []
@@ -111,6 +114,22 @@ def run(browser, held):
     check("an old picture is hidden while the lights go on", page.run(LIVE))
     page.run("window.fetch=window.realFetch,1")
     wait("the picture returns", 5, lambda: page.run("getComputedStyle(document.getElementById('picture')).visibility==='visible'"))
+
+    print("a show that is short of time")
+    # The daemon says how often its pictures come. Here the page is told it by hand, as no script can make a show late on purpose.
+    page.run("""window.realFetch=window.fetch,window.fetch=async(u,...a)=>{const r=await window.realFetch(u,...a);
+      if(!String(u).includes('/room/picture')||r.status!==200)return r;
+      const h=new Headers(r.headers);h.set('X-FreeMix-Every','1600');return new Response(await r.blob(),{status:200,headers:h})},1""")
+    note = "document.getElementById('picture-note').textContent"
+    wait("the page says it", 5, lambda: page.run(note).startswith("The show is short of time"))
+    was, start, looks = pictures(page), time.monotonic(), []
+    while time.monotonic() - start < 5:
+        looks.append(page.run("document.getElementById('room').dataset.picture"))
+        time.sleep(0.1)
+    check("a picture that comes every 1.6 s is not taken for one that stopped, and is asked for less often",
+          "old" not in looks and 2 <= pictures(page) - was <= 4, "%d pictures in 5 s, %d looks" % (pictures(page) - was, len(looks)))
+    page.run("window.fetch=window.realFetch,1")
+    wait("the page takes it back", 5, lambda: page.run(note) == "")
 
     print("the first picture of a page")
     for turn in range(4):

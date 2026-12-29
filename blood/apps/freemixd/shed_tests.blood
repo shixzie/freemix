@@ -58,3 +58,43 @@ test "deep: shedding neither swings nor starts where it cannot help" {
     assert shed_repeat(mut small, .Preview, route, .None, 1, 0, freemix.types.VideoDimensions { width: 32, height: 16 }) is .None
     assert shed_repeat(mut small, .Always, .Bus(.Program), .None, 1, 0, dims) is .None
 }
+
+test "deep: the pictures of a web room give way before Program does, and what they took counts" {
+    let budget: u64 = 33_333_333
+    // In microseconds: what every tick draws, and one picture of the room, which is drawn between two ticks.
+    for (always, sheet) in [(30_000u64, 30_000u64), (26_000, 60_000), (31_000, 20_000)] {
+        let shed = Shed {}
+        let shelf = RoomShelf {}
+        let behind: u64 = 0
+        let changes: u64 = 0
+        let deepest: u64 = 0
+        for frame in 1..=3000 {
+            let every = shed_glance(mut shed)
+            let aside: u64 = 0
+            if room_due(mut shelf, frame * 33, every) {
+                shelf.begun_ms = .None
+                aside = sheet
+            }
+            shed.aside_ns = aside * 1000
+            behind = (behind + (always + aside) * 1000).saturating_sub(budget)
+            // The clock forgives no more, and Program would lose a frame.
+            assert behind <= budget * MAX_CATCH_UP_FRAMES
+            let step = shed.step
+            shed_tick(mut shed, always * 1000, behind, budget)
+            if shed.step != step { changes += 1 }
+            deepest = std.num.max<u64>(deepest, shed.step)
+        }
+        assert deepest >= 1
+        // It finds its rate and stays there: Preview is never touched.
+        assert deepest <= 2
+        assert changes <= 2
+    }
+    // With time enough nothing gives way.
+    let calm = Shed {}
+    for _ in 0..300 {
+        assert shed_glance(mut calm) == 1
+        calm.aside_ns = 5_000_000
+        shed_tick(mut calm, 20_000_000, 0, budget)
+    }
+    assert calm.taken == 0
+}

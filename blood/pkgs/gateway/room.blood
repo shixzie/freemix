@@ -24,6 +24,9 @@ priv const ROOM_OUTPUT_MS: u64 = 1_000
 /// Presses and fader moves of one sign-in in each second.
 pub const MAX_ROOM_PRESSES: u64 = 40
 
+/// Tells a page how many milliseconds lie between two pictures at present. More than usual means a show that is short of time.
+pub const PICTURE_PACE: str = "X-FreeMix-Every"
+
 /// The picture: Preview and Program side by side, then rows of four inputs.
 pub const ROOM_SHEET_WIDTH: u64 = 640
 pub const ROOM_BIG_HEIGHT: u64 = 180

@@ -4493,6 +4493,10 @@ msgctxt "web.c6f02b6b8181"
 msgid "Too many people are watching. The controls still work."
 msgstr "عدد المشاهدين كبير جدًا. ما زالت عناصر التحكم تعمل."
 
+msgctxt "web.e40188f81b36"
+msgid "The show is short of time, so these pictures come less often."
+msgstr "وقت العرض ضيق، لذلك تصل هذه الصور بوتيرة أقل."
+
 msgctxt "web.15a7676a7ee9"
 msgid "No connection. Nothing was sent."
 msgstr "لا يوجد اتصال. لم يُرسل شيء."

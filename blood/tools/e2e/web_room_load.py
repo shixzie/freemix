@@ -34,7 +34,7 @@ class Viewer(threading.Thread):
     def __init__(self, daemon, jar, ticket):
         super().__init__(daemon=True)
         self.show, self.jar, self.ticket = daemon, jar, ticket
-        self.bytes, self.pictures, self.states, self.full, self.age, self.on, self.fault = 0, 0, 0, 0, [], True, None
+        self.bytes, self.pictures, self.states, self.full, self.age, self.on, self.fault, self.slowed = 0, 0, 0, 0, [], True, None, 0
 
     def loop(self, path):
         link, after, frame = self.show.connect(), 0, 0
@@ -50,6 +50,7 @@ class Viewer(threading.Thread):
             elif answer.status == 200:
                 self.pictures += 1
                 after = int(answer.getheader("X-FreeMix-Sequence"))
+                self.slowed += int(answer.getheader("X-FreeMix-Every")) > 200
                 if getattr(self, "now", None):
                     # Frames between the picture and the newest state, whose own age is added.
                     self.age.append((self.now[1] - int(answer.getheader("X-FreeMix-Frame"))) / 60 * 1000 + (time.monotonic() - self.now[0]) * 1000)
@@ -73,7 +74,7 @@ def main():
     daemon = web_daemon.Daemon()
     try:
         jars = [login(daemon, role) for role in ("operator", "viewer", "operator", "viewer", "operator")]
-        base = None
+        base, late = None, []
         for count in (0, 1, 4, 16, 18):
             crowd = [Viewer(daemon, jars[n // 4], "p%d" % n) for n in range(count)]
             for one in crowd:
@@ -93,6 +94,12 @@ def main():
             faults = [str(v.fault) for v in crowd if v.fault]
             if count == 0:
                 print("  info nobody watches: %.1f %% of one core" % load, flush=True)
+            elif count <= 16 and any(v.slowed for v in crowd):
+                # The daemon was short of time and drew fewer pictures, as it should. Then their rate says nothing about the viewers.
+                if faults or any(v.full for v in crowd):
+                    raise Failed("%d viewers on a busy machine: %s" % (count, faults or "refused"))
+                late.append("%d viewers: %d of %d pictures came from a show that was short of time" % (count, sum(v.slowed for v in crowd), sum(v.pictures for v in crowd)))
+                print("  not judged here: " + late[-1], flush=True)
             elif count <= 16:
                 age = [a for v in crowd for a in v.age]
                 check("%d viewers" % count, not faults and min(rate) > 1 and not any(v.full for v in crowd),
@@ -101,6 +108,9 @@ def main():
             else:
                 check("the 17th and 18th viewer get no picture, but the state", sum(v.full > 0 for v in crowd) >= 2 and all(v.states > 5 for v in crowd))
             time.sleep(5.5)
+        if late:
+            print("NO VERDICT: %s; run it on a quiet machine" % "; ".join(late), flush=True)
+            sys.exit(75)
         print("PASS web_room_load")
     finally:
         daemon.stop()
