@@ -1,0 +1,81 @@
+namespace freemix.audio
+
+// What a faster source has above the show's band, before it is read at 48 kHz.
+//
+// The synchroniser takes the samples that it needs and leaves the others out,
+// so a tone of 28 kHz in a source at 96 kHz would come out at 20 kHz, as loud
+// as it was. This low-pass takes such tones away as the samples arrive, at the
+// source's own rate. The queue behind it, its clock and its fill do not know
+// of it.
+//
+// It is flat within 0.002 dB to 20 kHz and 78 dB down from 28 kHz on (5/12 and
+// 7/12 of the output rate). What is between 24 and 28 folds to where nobody
+// hears it. It delays by its half, 0.32 ms at every rate. A source at up to 56
+// kHz has nothing above 28 and is left as it is, bit for bit.
+
+/// Kaiser's window for 80 dB.
+priv const BAND_BETA: f64 = 7.857
+
+priv struct BandFilter {
+    /// Taps on each side of the middle one. 0 is no filter.
+    half: u64 = 0
+    /// From the outermost to the middle one; the other side is its mirror.
+    taps: Vec<f32> = []
+    /// The last `2 * half` samples; while it works also the new ones.
+    line: Vec<f32> = []
+    out: Vec<f32> = []
+}
+
+priv fn band_filter(input_hz: u64, output_hz: u64) -> BandFilter {
+    if input_hz * 6 <= output_hz * 7 { return BandFilter {} }
+    // Kaiser: (80 - 8) / 14.36 taps for each time that the way down, a sixth of the output rate, fits into the input rate.
+    let half = (153 * input_hz / output_hz + 9) / 10
+    let cut = output_hz.to_f64() / input_hz.to_f64()
+    let raw: Vec<f64> = []
+    let sum: f64 = 0.0
+    for k in 0..half + 1 {
+        let t = (half - k).to_f64()
+        let side = t / half.to_f64()
+        let sinc = if k == half { cut } else { std.f64.sin(std.f64.PI * cut * t) / (std.f64.PI * t) }
+        let v = sinc * freemix.true_peak.bessel_i0(BAND_BETA * std.f64.sqrt(1.0 - side * side)) / freemix.true_peak.bessel_i0(BAND_BETA)
+        raw.push(v)
+        sum += if k == half { v } else { 2.0 * v }
+    }
+    let taps: Vec<f32> = []
+    for v in raw { taps.push((v / sum).to_f32()) }
+    BandFilter { half, taps: move taps, line: Vec.filled(2 * half, 0.0f32) }
+}
+
+/// After a jump in the source's time: what came before is no neighbour of what comes.
+priv fn BandFilter.forget(mut b: BandFilter) { for i in 0..b.line.len() { b.line[i] = 0.0 } }
+
+/// `silent` frames of silence, then `samples`. As many frames are in `out` afterwards. What is no number is silence: it
+/// would take a millisecond of sound with it. A frame gets the same bits wherever a block begins.
+priv fn BandFilter.run(mut b: BandFilter, silent: u64, samples: [f32]) {
+    let count = silent + samples.len()
+    for _ in 0..silent { b.line.push(0.0f32) }
+    for v in samples { b.line.push(if freemix.types.f32_is_finite(v) { v } else { 0.0f32 }) }
+    // The last four are computed together too.
+    for _ in 0..3 { b.line.push(0.0f32) }
+    while b.out.len() < count + 3 { b.out.push(0.0f32) }
+    band_convolve(b.taps, b.line, mut b.out, b.half, count)
+    b.out.truncate(count)
+    let past = 2 * b.half
+    for i in 0..past { b.line[i] = b.line[count + i] }
+    b.line.truncate(past)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn band_convolve(taps: [f32], line: [f32], mut out: [f32], half: u64, count: u64) {
+    let middle = std.simd.f32x4.splat(taps[half])
+    let i = 0u64
+    while i < count {
+        let sum = middle * std.simd.f32x4.load_slice(line, i + half)
+        for k in 0..half {
+            let both = std.simd.f32x4.load_slice(line, i + k) + std.simd.f32x4.load_slice(line, i + 2 * half - k)
+            sum = sum + std.simd.f32x4.splat(taps[k]) * both
+        }
+        std.simd.f32x4.store_slice(sum, mut out, i)
+        i += 4
+    }
+}

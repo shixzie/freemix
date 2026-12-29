@@ -15,7 +15,8 @@ pub const TRUE_PEAK_TAPS: u64 = 48
 pub const TRUE_PEAK_PLACES: u64 = 8
 priv const TRUE_PEAK_BETA: f64 = 5.0
 
-priv fn bessel_i0(x: f64) -> f64 {
+/// Of a Kaiser window.
+pub fn bessel_i0(x: f64) -> f64 {
     let sum: f64 = 1.0
     let term: f64 = 1.0
     for k in 1..60u64 {

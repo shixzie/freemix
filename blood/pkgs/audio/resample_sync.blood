@@ -249,6 +249,8 @@ pub struct SourceSyncState {
     drift: freemix.types.AudioDrift
     room: SlipRoom
     reader: CurveReader
+    /// For a source faster than the show. See sync_band.blood.
+    band: BandFilter
     /// The fill that the last pull steered to.
     steered: u64
     primed: bool
@@ -276,6 +278,7 @@ pub fn SourceSyncState.new(config: SourceSyncConfig, instance_id: u64) -> Source
         drift: freemix.types.AudioDrift.new(),
         room: SlipRoom {},
         reader: CurveReader {},
+        band: band_filter(config.input_rate_hz, config.output_rate_hz),
         steered: config.target_fill_frames,
         primed: false,
         fade_remaining: 0,
@@ -343,6 +346,7 @@ pub fn SourceSyncState.push_stamped(mut s: SourceSyncState, samples: [f32], sour
     let spliced = gap > s.config.max_gap_fill_frames || overlap > s.config.max_overlap_trim_frames
     if spliced {
         lose_clock(mut s)
+        s.band.forget()
         s.resyncs += 1
         gap = 0
         overlap = 0
@@ -352,6 +356,8 @@ pub fn SourceSyncState.push_stamped(mut s: SourceSyncState, samples: [f32], sour
     s.has_index = true
     let start = min_u64(samples.len(), overlap)
     let trimmed = start
+    // Before anything is left out for want of room, since every sample has a part in those after it.
+    if s.band.half > 0 { s.band.run(gap, samples[start..samples.len()]) }
     let total = s.ring.len_frames().saturating_add(gap).saturating_add(samples.len() - start)
     if total > s.config.max_fill_frames {
         let keep = s.config.target_fill_frames
@@ -365,8 +371,12 @@ pub fn SourceSyncState.push_stamped(mut s: SourceSyncState, samples: [f32], sour
         s.overruns += 1
         lose_clock(mut s, false)
     }
-    let concealed = s.ring.push_silence(gap)
-    let pushed = s.ring.push_frames(samples[start..samples.len()])
+    let concealed = gap
+    let pushed = samples.len() - start
+    if s.band.half > 0 { let _ = s.ring.push_frames(s.band.out[s.band.out.len() - gap - pushed..s.band.out.len()]) } else {
+        let _ = s.ring.push_silence(gap)
+        let _ = s.ring.push_frames(samples[start..samples.len()])
+    }
     if !samples.is_empty() { s.room.push = samples.len() }
     s.pushes += 1
     s.trimmed_frames = s.trimmed_frames.saturating_add(trimmed)

@@ -1,0 +1,119 @@
+namespace freemix.audio
+
+/// All that a tone of `hz` leaves at 48 kHz, in dB of the tone.
+priv fn band_rest(hz: u64, rate: u64) -> f64 fails { AudioMixError } {
+    let all: f64 = 0.0
+    for v in synced(hz, rate, 0)? { all += v.to_f64() * v.to_f64() }
+    level_db(all / (0.125 * 48_000.0))
+}
+
+/// A state with room for everything that a test pushes.
+priv fn band_state(rate: u64) -> SourceSyncState fails { AudioMixError } {
+    let c = source_sync_default_config(rate, 48_000)
+    c.max_fill_frames = 16_000
+    c.capacity_frames = 16_384
+    SourceSyncState.new(c, 1)?
+}
+
+priv fn band_same(a: SourceSyncState, b: SourceSyncState, frames: u64) -> bool {
+    let (x, y) = (a.ring.len_frames(), b.ring.len_frames())
+    if x < frames || y < frames { return false }
+    for i in 1..=frames { if a.ring.sample_at(x - i, 0).to_bits() != b.ring.sample_at(y - i, 0).to_bits() { return false } }
+    true
+}
+
+priv fn band_noise(mut seed: u64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames)
+    for _ in 0..frames {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+        out.push(((seed >> 40).to_f64() / 8_388_608.0 - 1.0).to_f32())
+    }
+    out
+}
+
+test "sync band: what the show cannot carry is gone, and all up to 20 kHz stays" {
+    for (rate, hz) in [
+        (64_000u64, 28_000u64), (88_200, 28_000), (88_200, 33_000), (88_200, 43_000), (96_000, 28_000), (96_000, 30_500), (96_000, 40_000),
+        (96_000, 47_000), (176_400, 28_000), (176_400, 48_500), (176_400, 80_000), (192_000, 28_000), (192_000, 47_000), (192_000, 95_000),
+    ] {
+        assert band_rest(hz, rate)? <= -78.0
+    }
+    // Every second or fourth sample is read, so there is no straight line in these.
+    for rate in [96_000u64, 192_000] {
+        for hz in [20u64, 1_000, 10_000, 16_000, 20_000] {
+            let r = read_tone(synced(hz, rate, 0)?, hz, 48_000)
+            assert near(r.gain_db, 0.0, 0.002) && r.rest_db <= -100.0
+        }
+    }
+}
+
+test "sync band: a source at up to 56 kHz is not touched" {
+    for rate in [8_000u64, 32_000, 44_100, 48_000, 56_000] { assert band_state(rate)?.band.half == 0 }
+    assert band_state(64_000)?.band.half == 21 && band_state(96_000)?.band.half == 31 && band_state(192_000)?.band.half == 62
+    let s = band_state(48_000)?
+    let seed: u64 = 5
+    let sound = band_noise(mut seed, 300)
+    let _ = s.push_stamped(sound, 0)
+    let report = s.push_stamped(sound, 310)
+    assert report.concealed_frames == 10 && report.pushed_frames == 300 && report.fill_frames == 610
+    for i in 0..300u64 {
+        assert s.ring.sample_at(i, 0).to_bits() == sound[i].to_bits()
+        assert s.ring.sample_at(310 + i, 0).to_bits() == sound[i].to_bits()
+    }
+    for i in 300..310u64 { assert s.ring.sample_at(i, 0) == 0.0 }
+}
+
+test "sync band: the same sound however it is cut, with holes and repeats in it" {
+    let seed: u64 = 23
+    let sound = band_noise(mut seed, 6_000)
+    for i in 2_000..2_100u64 { sound[i] = 0.0 }
+    let whole = band_state(96_000)?
+    let _ = whole.push_stamped(sound, 0)
+    let cut = band_state(96_000)?
+    let at = 0u64
+    for n in [1u64, 2, 3, 5, 61, 62, 63, 1_803] {
+        let _ = cut.push_stamped(sound[at..at + n], at)
+        at += n
+    }
+    assert at == 2_000
+    // The hole is told by the stamp alone, and 40 samples come twice.
+    let hole = cut.push_stamped(sound[2_100..3_000], 2_100)
+    assert hole.concealed_frames == 100 && hole.pushed_frames == 900
+    let twice = cut.push_stamped(sound[2_960..6_000], 2_960)
+    assert twice.trimmed_frames == 40 && twice.pushed_frames == 3_000
+    assert whole.fill_frames() == 6_000 && cut.fill_frames() == 6_000 && band_same(whole, cut, 6_000)
+}
+
+test "sync band: what is left out for want of room is still heard by the filter" {
+    let seed: u64 = 41
+    let sound = band_noise(mut seed, 9_000)
+    let roomy = band_state(96_000)?
+    let _ = roomy.push_stamped(sound, 0)
+    // At most 4,096 wait here, and after too many the newest 1,024.
+    let small = SourceSyncState.new(source_sync_default_config(96_000, 48_000), 1)?
+    let _ = small.push_stamped(sound[0..3_000], 0)
+    let much = small.push_stamped(sound[3_000..9_000], 3_000)
+    assert !much.spliced && much.pushed_frames == 1_024 && small.fill_frames() == 1_024 && band_same(roomy, small, 1_024)
+    let next = small.push_stamped(band_noise(mut seed, 500), 9_000)
+    assert next.pushed_frames == 500 && small.fill_frames() == 1_524
+}
+
+test "sync band: after a jump nothing old is left, and a sample that is no number spoils no other" {
+    let s = band_state(96_000)?
+    let seed: u64 = 7
+    let _ = s.push_stamped(band_noise(mut seed, 2_000), 0)
+    let jump = s.push_stamped(Vec.filled(1_000, 0.0f32), 50_000)
+    assert jump.spliced && s.fill_frames() == 1_000
+    for i in 0..1_000u64 { assert s.ring.sample_at(i, 0) == 0.0 }
+    let odd = band_noise(mut seed, 1_000)
+    let plain = odd.clone()
+    plain[500] = 0.0
+    for bits in [0x7fc00000u32, 0x7f800000, 0xff800000] {
+        odd[500] = std.f32.from_bits(bits)
+        let a = band_state(96_000)?
+        let b = band_state(96_000)?
+        let _ = a.push_block(odd)
+        let _ = b.push_block(plain)
+        assert band_same(a, b, 1_000)
+    }
+}
