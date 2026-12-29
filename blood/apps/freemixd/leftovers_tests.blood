@@ -85,7 +85,7 @@ test "recording notes: a checker without a verdict stops the start and touches n
         let before = lo_fill()?
         for fault in [freemix.vetting.VetFault.Starved, .Busy, .NoChecker] {
             provide { LoJudge(["BAD-A"], fault) } {
-                assert (try check_note_folders(["/rec"])) is .Err(.Persistence { detail }) && detail.contains("could not be checked: ${fault.message()}")
+                assert (try check_note_folders(["/rec"])) is .Err(.Persistence { detail }) && detail.contains("could not be checked: ${if fault == .Starved { "this computer is too busy. Start FreeMix again" } else { "${fault.message()}. Start FreeMix again" }}")
             }
         }
         assert lo_names("/rec")? == before
@@ -158,6 +158,20 @@ test "recording notes: files that are slow only together are read, and none gets
         let before = lo_fill()?
         provide { LoJudge(["BAD-A", "BAD-B"], .TooSlow) } { check_note_folders(["/rec"])? }
         assert lo_names("/rec")? == before && std.sys.Stdio.CaptureControl.stderr_text()?.is_empty()
+    }
+}
+
+test "recording notes: a folder that is there and cannot be listed stops the start, and is named with what to do" {
+    provide { VtRig } {
+        let dir = std.test.TempDir.with_prefix("fmleft")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let shut = "${std.test.TempDir.path(dir)}/shut"
+        // It may be entered, so a file in it opens by its name.
+        std.sys.Fs.create_dir_mode(shut, 0o300)?
+        // Root may list it all the same.
+        if (try std.sys.Fs.list(shut)).is_err() {
+            assert (try check_note_folders([shut.clone()])) is .Err(.Persistence { detail }) && detail.contains("${shut} cannot be read. Give this account the right to read it, or record into another folder")
+        }
     }
 }
 

@@ -77,7 +77,7 @@ fn saved_project_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { Persi
     let out: Vec<str> = []
     if path_exists(manifest_path(root))? { out.push(manifest_path(root)) }
     let saved = list_autosaves(root)?
-    if saved.len() > MAX_AUTOSAVE_GENERATIONS { fail PersistenceError.AutosaveRetention { requested: saved.len(), maximum: MAX_AUTOSAVE_GENERATIONS } }
+    if saved.len() > MAX_AUTOSAVE_GENERATIONS { fail PersistenceError.TooManyAutosaves { count: saved.len(), maximum: MAX_AUTOSAVE_GENERATIONS } }
     for row in saved { out.push(row.path.clone()) }
     out
 }

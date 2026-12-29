@@ -131,7 +131,8 @@ test "hostile: with more autosaves than we keep nothing is searched and nothing 
         ensure_dir(autosave_directory(root))?
         for i in 1..MAX_AUTOSAVE_GENERATIONS + 2 { std.sys.Fs.write_atomic(autosave_file_path(root, i)?, b"{}")? }
         let told = try collect_script_modules(root, [])
-        assert told is .Err(.AutosaveRetention { requested: 65, maximum: 64 })
+        assert told is .Err(.TooManyAutosaves { count: 65, maximum: 64 })
+        if told is .Err(error) { assert error.message().contains("the project has 65 autosaves") && error.message().contains("The next autosave removes the oldest") }
         assert verify_stored_asset(root, module.clone())
         // As many as we keep are searched, and none of them names it.
         std.sys.Fs.remove(autosave_file_path(root, 1)?)?

@@ -33,13 +33,13 @@ priv fn left_is_note(leaf: str) -> bool {
 }
 
 /// Every note in `dirs`. A folder that is there and cannot be listed may still open a file by its name, so it is a fault.
-priv fn left_notes(dirs: Vec<str>) -> Vec<LeftNote> needs { std.sys.Fs } fails { freemix.vetting.VetFault } {
+priv fn left_notes(dirs: Vec<str>) -> Vec<LeftNote> needs { std.sys.Fs } fails { BootError } {
     let out: Vec<LeftNote> = []
     for i in 0..dirs.len() {
         let entries = std.sys.Fs.list(dirs[i]) catch {
             e => {
                 if e.kind is .NotFound | .NotDir { continue }
-                fail freemix.vetting.VetFault.Unreadable
+                fail left_closed(dirs[i])
             }
         }
         for entry in entries {
@@ -55,7 +55,7 @@ priv fn left_notes(dirs: Vec<str>) -> Vec<LeftNote> needs { std.sys.Fs } fails {
 }
 
 /// One that is gone, or closed to us, is not there for its reader either. Any other trouble says nothing of what that finds.
-priv fn left_pack(notes: [LeftNote]) -> std.bytes.Bytes needs { std.sys.Fs } fails { freemix.vetting.VetFault } {
+priv fn left_pack(notes: [LeftNote]) -> std.bytes.Bytes needs { std.sys.Fs } fails { BootError } {
     let out = std.bytes.Bytes.with_capacity(65_536)
     for note in notes {
         match (try std.sys.Fs.read_regular_bounded_nofollow(note.path, LEFT_NOTE_BYTES)) {
@@ -68,27 +68,27 @@ priv fn left_pack(notes: [LeftNote]) -> std.bytes.Bytes needs { std.sys.Fs } fai
                     },
                     .Err(e) => e.kind is .NotFound | .NotDir | .Denied,
                 }
-                if !closed { fail freemix.vetting.VetFault.Unreadable }
+                if !closed { fail left_closed(note.path) }
             },
         }
     }
     out
 }
 
-/// What a child says of these notes. None: it read them. It fails with a fault that says nothing about the files.
-priv fn ask_of_notes(pack: [u8], mut run: LeftRun) -> Option<freemix.vetting.VetFault> needs { Vetting } fails { freemix.vetting.VetFault } {
+/// What a child says of these notes. None: it read them. It fails if the reason says nothing about the files.
+priv fn ask_of_notes(pack: [u8], mut run: LeftRun) -> Option<freemix.vetting.VetFault> needs { Vetting } fails { BootError } {
     for _ in 0..LEFT_TURNS {
         let .Some(fault) = Vetting.check(.Leftovers, pack) else { return .None }
         if fault == .Starved { continue }
-        if fault.passes_later() { fail fault }
+        if fault.passes_later() { fail left_untried(fault) }
         run.spent += if fault == .TooSlow { LEFT_SLOW } else { 1 }
         return .Some(fault)
     }
-    fail freemix.vetting.VetFault.Starved
+    fail left_untried(.Starved)
 }
 
 /// Halves the notes until the file that ends the child is alone. It fails as `ask_of_notes` does.
-priv fn try_notes(notes: [LeftNote], mut run: LeftRun) needs { Vetting, std.sys.Fs } fails { freemix.vetting.VetFault } {
+priv fn try_notes(notes: [LeftNote], mut run: LeftRun) needs { Vetting, std.sys.Fs } fails { BootError } {
     if notes.is_empty() { return }
     if run.spent >= LEFT_BUDGET {
         for note in notes { run.refused.push((note.path.clone(), "was not tried, because others had used up the time for it")) }
@@ -126,7 +126,7 @@ priv fn left_aside(path: str) -> Option<str> needs { std.sys.Fs } {
 /// Before the first of their readers. It fails if one of these files may not be read and nothing keeps its reader from it.
 priv fn check_note_folders(dirs: Vec<str>) needs { Vetting, std.sys.Fs, std.sys.Stdio } fails { BootError } {
     let run = LeftRun {}
-    let notes = left_notes(dirs) catch { fault => fail left_untried(fault) }
+    let notes = left_notes(dirs)?
     let from: u64 = 0
     while from < notes.len() {
         let to = from + 1
@@ -135,7 +135,7 @@ priv fn check_note_folders(dirs: Vec<str>) needs { Vetting, std.sys.Fs, std.sys.
             size += notes[to].len
             to += 1
         }
-        try_notes(notes[from..to], mut run) catch { fault => fail left_untried(fault) }
+        try_notes(notes[from..to], mut run)?
         from = to
     }
     for (path, why) in run.refused {
@@ -145,8 +145,12 @@ priv fn check_note_folders(dirs: Vec<str>) needs { Vetting, std.sys.Fs, std.sys.
 }
 
 priv fn left_untried(fault: freemix.vetting.VetFault) -> BootError {
-    let why = if fault == .Unreadable { "a folder or a file cannot be read" } else { fault.message() }
-    BootError.Persistence { detail: "recording notes: what earlier recordings left could not be checked: ${why}" }
+    let what = if fault == .Starved { "this computer is too busy. Start FreeMix again when it has less to do" } else { "${fault.message()}. Start FreeMix again; if that does not help, install it anew" }
+    BootError.Persistence { detail: "recording notes: what earlier recordings left could not be checked: ${what}" }
+}
+
+priv fn left_closed(path: str) -> BootError {
+    BootError.Persistence { detail: "recording notes: what earlier recordings left could not be checked: ${path} cannot be read. Give this account the right to read it, or record into another folder" }
 }
 
 /// `choose_project`, and then the notes in every folder that this start may record into, and so reads from: recovery at once,
