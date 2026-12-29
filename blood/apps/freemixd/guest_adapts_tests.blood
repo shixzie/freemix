@@ -4,42 +4,84 @@ namespace freemixd_main
 // `gm_*` and `tb_*` come from the tests beside this file. The same on the built
 // daemon: tools/e2e/guest_clock.sh (stalls) and rtc_daemon.sh (stall).
 
-test "guest adapts: after its first break a voice bears the usual stall of 150 ms, again and again" {
-    for every in [60u64, 30] {
-        for part in 0..3u64 {
-            provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
-                let rig = tb_rig()?
-                let f = gk_guest(mut rig, freemix.types.FPS_60, every)?
-                let usual = rig.t.paths[0].hold
-                gk_stall(mut f, 220)
-                gk_run(mut rig, mut f, 20_000)?
-                let (holes, short) = (f.holes, rig.t.paths[0].short)
-                assert holes == 1 && short >= 1 && rig.t.paths[0].hold == usual + VOICE_EXTRA
-                for _ in 0..4 {
-                    gk_stall(mut f, 150 + part * every / 3)
-                    gk_run(mut rig, mut f, 8_000)?
-                }
-                assert f.holes == holes && rig.t.paths[0].short == short && f.missing == 0
-            } } }
+test "guest adapts: a stall no longer than one that this guest's line has already shown within the last three minutes does not break the voice again" {
+    for rate in [freemix.types.FPS_60, freemix.types.FPS_25] {
+        for every in [60u64, 30] {
+            for ms in [170u64, 200] {
+                provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+                    let rig = tb_rig()?
+                    let f = gk_guest(mut rig, rate, every)?
+                    let usual = rig.t.paths[0].hold
+                    // The line stands still for `ms`, a third of a piece after the last one came.
+                    gk_stall(mut f, ms + every / 3)
+                    gk_run(mut rig, mut f, 2_000)?
+                    let (holes, short) = (f.holes, rig.t.paths[0].short)
+                    assert holes <= 1 && (holes == 1 || rate == freemix.types.FPS_25)
+                    let extra = rig.t.paths[0].extra
+                    if holes == 1 {
+                        assert extra >= VOICE_EXTRA_LEAST && extra <= VOICE_EXTRA_MOST && rig.t.paths[0].hold == usual + extra
+                        // After 2 s and later, and at its worst: right after a piece came.
+                        for rest in [3_000u64, 12_000, 50_000, 100_000] {
+                            gk_stall(mut f, ms + every)
+                            gk_run(mut rig, mut f, rest)?
+                        }
+                        assert f.holes == 1 && rig.t.paths[0].short == short && f.missing == 0
+                    }
+                } } }
+            }
         }
     }
 }
 
-test "guest adapts: the 60 ms are given back after three minutes that did not need them, and not before" {
+test "guest adapts: a larger stall raises the extra to its own need, and none beyond 160 ms" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let f = gk_guest(mut rig, freemix.types.FPS_60, 30)?
+        gk_stall(mut f, 180)
+        gk_run(mut rig, mut f, 5_000)?
+        let first = rig.t.paths[0].extra
+        assert first >= VOICE_EXTRA_LEAST && first < 5_760
+        gk_stall(mut f, 260)
+        gk_run(mut rig, mut f, 5_000)?
+        assert rig.t.paths[0].extra > first && rig.t.paths[0].extra % VOICE_EXTRA_STEP == 0
+        gk_stall(mut f, 390)
+        gk_run(mut rig, mut f, 5_000)?
+        assert rig.t.paths[0].extra == VOICE_EXTRA_MOST && f.missing == 0
+    } } }
+}
+
+test "guest adapts: a line that stalls every 30 s for five minutes breaks the voice once, and its delay does not creep past 160 ms" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let f = gk_guest(mut rig, freemix.types.FPS_60, 60)?
+        for _ in 0..11 {
+            gk_stall(mut f, 220)
+            gk_run(mut rig, mut f, 30_000)?
+            let late = guest_voice_late(rig.t, rig.t.paths[0]) ?? 0
+            assert late >= 45 && late < 190 && rig.t.paths[0].extra <= VOICE_EXTRA_MOST
+        }
+        assert f.holes == 1 && f.missing == 0 && rig.t.paths[0].voice.telemetry().overruns == 0
+    } } }
+}
+
+test "guest adapts: the extra is given back after three minutes that did not need it, and a smaller stall keeps its part" {
     provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
         let rig = tb_rig()?
         let f = gk_guest(mut rig, freemix.types.FPS_25, 30)?
         let usual = rig.t.paths[0].hold
-        gk_stall(mut f, 300)
+        gk_stall(mut f, 340)
         gk_run(mut rig, mut f, 100_000)?
         let short = rig.t.paths[0].short
-        assert short >= 1 && rig.t.paths[0].extra == VOICE_EXTRA
-        // Without them this one would break the voice, so the minutes begin anew.
-        gk_stall(mut f, 170)
-        gk_run(mut rig, mut f, 100_000)?
-        assert rig.t.paths[0].short == short && rig.t.paths[0].extra == VOICE_EXTRA && rig.t.paths[0].hold == usual + VOICE_EXTRA
-        gk_run(mut rig, mut f, 100_000)?
-        assert rig.t.paths[0].extra == 0 && rig.t.paths[0].hold == usual && rig.t.paths[0].short == short && f.missing == 0
+        assert short >= 1 && rig.t.paths[0].extra == VOICE_EXTRA_MOST
+        // Without the extra this one would break the voice, with it nothing is heard.
+        gk_stall(mut f, 230)
+        gk_run(mut rig, mut f, 70_000)?
+        assert rig.t.paths[0].extra == VOICE_EXTRA_MOST
+        gk_run(mut rig, mut f, 30_000)?
+        let part = rig.t.paths[0].extra
+        assert part >= VOICE_EXTRA_LEAST && part < VOICE_EXTRA_MOST && rig.t.paths[0].hold == usual + part
+        gk_run(mut rig, mut f, 190_000)?
+        assert rig.t.paths[0].extra == 0 && rig.t.paths[0].hold == usual && rig.t.paths[0].short == short && f.holes == 1 && f.missing == 0
     } } }
 }
 

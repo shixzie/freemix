@@ -329,9 +329,9 @@ def clocks(held):
 
 
 # By the model of the queue, at 60 pictures a second and with posts of 60 ms: 80 ms never break a voice, and the first 200 ms
-# always do, for 90 ms at most. From then on that guest waits 60 ms more for three minutes: the second 200 ms break the
-# voice sometimes, for 20 ms or so, and 150 ms, which break two voices in three without that, none.
-STALLS = [(80, 5, 3, 0, 0), (200, 2, 20, 4, 8), (150, 4, 20, 0, 1)]     # ms, how often, seconds after each, breaks at least and at most
+# always do, for 133 ms at most. From then on that guest waits as much longer as that stall needed, for three minutes, and
+# neither the same stall nor one of 150 ms breaks the voice again. One may, for a computer that is late itself.
+STALLS = [(80, 5, 3, 0, 0), (200, 2, 20, 4, 5), (150, 4, 20, 0, 1)]     # ms, how often, seconds after each, breaks at least and at most
 # A break fades out and in, 5 ms each, and is measured in steps of 5 ms.
 EDGES = 15
 
@@ -438,7 +438,7 @@ def stalls(held):
     bad, heard = [], {name: silences(name, listener, start) for name, _, listener in people}
     if not any(late.values()):
         bad.append("no voice is said to be late 20 s after a stall that breaks every voice")
-    if max(ms or 0 for ms in late.values()) > 120:
+    if max(ms or 0 for ms in late.values()) > 200:
         bad.append("a voice is %s ms late" % max(ms or 0 for ms in late.values()))
     for (ms, spans, counted), (_, _, _, least, most) in zip(rounds, STALLS):
         lengths = []

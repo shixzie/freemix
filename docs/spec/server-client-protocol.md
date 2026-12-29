@@ -5634,8 +5634,9 @@ implementation). Each part adds its sentence here when it lands.
   voice on this connection, while the microphone is on, counted once the voice is back, and once more each time speech was left out after a
   longer stall, from about 340 ms on. It does not say how long a break lasted, and what a decoder made up for lost packets
   is not in it, nor is any gap of a telephone in G.711;
-  and `voice_late_ms`: how much later than usual the show has that voice after a stall (a guest whose voice broke waits 60 ms
-  more until three minutes passed that did not need them, and the camera's pictures wait as long as the voice is late),
+  and `voice_late_ms`: how much later than usual the show has that voice after a stall (a guest whose voice broke waits
+  60 to 160 ms more, as that stall needed, until three minutes passed that did not need them; the camera's pictures wait as
+  long as the voice is late, so Program has them that much later too, with 768 KiB of them waiting for each guest at 160 ms),
   absent below 20 ms and a warning from 300 ms on; and `voice_missing_s`: for how many seconds nothing at all has come from
   that microphone although it is on, absent below 2 and always a warning. A guest who says nothing sends silence and is not
   missing, nor is one who switched the microphone off or whose telephone is on hold. A row of the relay's

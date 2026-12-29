@@ -52,9 +52,14 @@ priv struct TalkPath {
     /// a guest who switches the microphone off has no break, and the word of
     /// that comes after the last sound.
     away: u64 = 0
-    /// Frames that wait beside the usual ones since the voice broke, and for how many frames they were not needed.
+    /// Frames that wait beside the usual ones since the voice broke, for how many frames no stall needed that many, and how
+    /// many a smaller one needed meanwhile. See `learn_guest_stall`.
     extra: u64 = 0
     calm: u64 = 0
+    later: u64 = 0
+    /// Frames played since sound last came, and whether they were more than the usual hold could give.
+    gap: u64 = 0
+    tight: bool = false
     /// How long nothing at all has come from the guest's microphone, which is on.
     gone_ms: u64 = 0
     out: TalkOut = TalkOut {}

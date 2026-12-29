@@ -5,9 +5,13 @@ namespace freemixd_main
 // worker: the show has them only once they are due. A guest whose voice is not
 // late has no picture here. Shared screens do not wait.
 //
+// So Program has such a guest's picture up to 160 ms later than usual, and right
+// after a stall as much later as the voice. For 160 ms at 30 pictures a second 6
+// wait, 768 KiB at most, and 6 MiB for eight guests.
+//
 // What waits is checked against the lobby in every tick, like what is decoded.
 
-/// 800 ms at 30 pictures a second, and 3 MB at most. Of more the oldest goes.
+/// 800 ms at 30 pictures a second, 3 MiB at most, for the time right after a long stall. Of more the oldest goes.
 priv const MAX_GUEST_HELD: u64 = 24
 
 priv struct GuestHeld {
