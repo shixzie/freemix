@@ -105,8 +105,11 @@ test "social list: a damaged file that is repaired where it lies gives its block
         freemix.persistence.replace_private(su_path("desk.private"), good[0..good.len() - 9])?
         provide { SocialDesk.Live(launch) } {
             let stored = su_start(launch)?.get()?
-            assert su_faults(en, es, "set_aside", file)? == []
+            let wrong = su_faults(en, es, "set_aside", file)?
+            // Only the label of a failed `assert_eq` is printed.
+            if !wrong.is_empty() { std.test.assert_eq(std.text.join(wrong, "; "), wrong.len(), 0) }
             assert su_page(.Graphics, false)?.contains("Repair the file where it lies. The next start of FreeMix then adds its blocks to the new list.")
+            assert su_page(.Graphics, false)?.contains("The last line of the file must end with a line break.") && su_page(.Graphics, true)?.contains("debe terminar con un salto de línea.")
             SocialDesk.act(social_caller(.Operator), pic_do("block", "n2"), 20)?
             // Someone on the unread list is let through and put in rotation.
             let one = pic_message("n3", "", "")

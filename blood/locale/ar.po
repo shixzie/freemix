@@ -5813,6 +5813,10 @@ msgctxt "web.8d3a505af072"
 msgid "The file is damaged and was set aside."
 msgstr "الملف تالف ووُضع جانبًا."
 
+msgctxt "web.840b7798cdc9"
+msgid "The last line of the file must end with a line break. Without one, the file counts as cut off."
+msgstr "يجب أن ينتهي آخر سطر في الملف بفاصل أسطر. ومن دونه يُعدّ الملف مبتورًا."
+
 msgctxt "web.f60f4735bf99"
 msgid "The file could not be read."
 msgstr "تعذّرت قراءة الملف."

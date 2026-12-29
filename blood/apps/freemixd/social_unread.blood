@@ -30,7 +30,7 @@ pub fn SocialUnread.message(why: SocialUnread) -> str {
         .TooLong => "the file is longer than ${SOCIAL_STORE_DESK_BYTES / 1_048_576} MiB",
         .Unreadable => "the file could not be read",
         .Stuck => "they are damaged and could not be set aside",
-        .SetAside => "the file is damaged",
+        .SetAside => "the file is damaged; a file whose last line has no line break counts as cut off",
         .NotSaved => "the list in use could not be saved with its blocks",
     }
 }
@@ -113,6 +113,10 @@ priv fn social_unread_notice(view: SocialView) -> str {
         out.push("<p>${social_tr("Messages and authors you block now are saved in a new list. Repair the file where it lies. The next start of FreeMix then adds its blocks to the new list. If you move the file away, its blocks are given up.", "Los mensajes y los autores que bloquees ahora se guardan en una lista nueva. Repara el archivo donde está. El próximo inicio de FreeMix añadirá sus bloqueos a la lista nueva. Si mueves el archivo a otro sitio, renuncias a sus bloqueos.")}</p>")
     } else {
         out.push("<p>${social_tr("No messages are saved, and authors you block now are forgotten at the next start. Start FreeMix again to load the list. If that does not help, repair the file where it lies. If you move it away, a new list begins and its blocks are given up.", "No se guarda ningún mensaje, y los autores que bloquees ahora se olvidan en el próximo inicio. Inicia FreeMix de nuevo para cargar la lista. Si no sirve, repara el archivo donde está. Si lo mueves a otro sitio, empieza una lista nueva y renuncias a sus bloqueos.")}</p>")
+    }
+    // Whoever repairs the file by hand must know why it may be refused again.
+    if lost.code == "set_aside" || lost.code == "damaged" {
+        out.push("<p>${social_tr("The last line of the file must end with a line break. Without one, the file counts as cut off.", "La última línea del archivo debe terminar con un salto de línea. Sin él, el archivo se considera cortado.")}</p>")
     }
     if lost.title_unknown && view.produce {
         out.push("<p>${social_tr("The title may still show a message from before the start. “Take message off air” empties it.", "El título puede mostrar todavía un mensaje de antes del inicio. «Quitar mensaje del aire» lo vacía.")}</p>")

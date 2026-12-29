@@ -728,6 +728,8 @@ pub fn ModerationDesk.from_document(
     let lines = document.lines()
     if lines.len() == 0 { fail DeskDocumentError.Header }
     if lines[0] != "freemix-social-desk 5" { fail DeskDocumentError.Header }
+    // `to_document` ends every line. A last line that was cut short can still read, as another author than the one blocked.
+    if !document.ends_with("\n") { fail DeskDocumentError.State }
     if lines.len() < 2 { fail DeskDocumentError.Config }
     let config_parts = lines[1].split(" ")
     if config_parts.len() != 5 || config_parts[0] != "config" { fail DeskDocumentError.Config }
