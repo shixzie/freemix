@@ -1,0 +1,118 @@
+namespace freemixd_main
+
+// `Browsers`, `Story`, `Pipes` and `wt_` are in websocket_tests.blood.
+
+priv service HeldCalls {
+    fn keep(call: DoorCall)
+    fn all() -> Vec<DoorCall>
+}
+
+priv layer HeldCalls.Live: HeldCalls {
+    let rows: std.sync.Mutex<Vec<DoorCall>> = std.sync.Mutex.new([])
+    fn keep(call: DoorCall) { rows.with { mut r => r.push(call.clone()) } }
+    fn all() -> Vec<DoorCall> { rows.with { r => r.clone() } }
+}
+
+/// One route of each kind. The slow one goes to the lane, so its handler is never asked here.
+priv layer LaneApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/slow", 0, http.RoutePolicy { max_body: .Some(100), body_plan: http.BodyPlan.Worker {} })?
+        b.add(.Get, "/quick", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response { http.Response.text(200, "${req.route_id()}") }
+}
+
+priv fn dl_said(i: u64) -> Option<str> needs { Browsers } {
+    let (_, body, _) = wt_response(Browsers.heard(i))?
+    .Some(std.text.from_utf8_lossy(body.view_of()))
+}
+
+priv fn dl_post(word: str) -> str { "POST /slow HTTP/1.1\r\nHost: example.test:8443\r\nContent-Length: ${word.len()}\r\n\r\n${word}" }
+
+/// The server's own ticks play the show: they take what is at the door and answer it when they like.
+priv layer LaneStory: http.Ticker needs { Story, Browsers, PageDoor, HeldCalls } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        Browsers.pump()
+        if Story.ticks() > 20_000 { return .Stop }
+        match Story.step() {
+            0 => {
+                for word in ["zero", "one", "two"] { Browsers.say(Browsers.open(false), std.bytes.of_str(dl_post(word)).view_of()) }
+                Story.advance(1, "")
+            }
+            1 => {
+                if PageDoor.next(1) is .Some(call) { HeldCalls.keep(call) }
+                if HeldCalls.all().len() < 3 { return .Continue }
+                // Three requests are open. Somebody else is served all the same.
+                Browsers.say(Browsers.open(false), std.bytes.of_str("GET /quick HTTP/1.1\r\nHost: example.test:8443\r\n\r\n").view_of())
+                Story.advance(2, "open ${PageDoor.handed()}")
+            }
+            2 => {
+                let .Some(quick) = dl_said(3) else { return .Continue }
+                Story.advance(3, "quick ${quick}, others ${Browsers.heard(0).len() + Browsers.heard(1).len() + Browsers.heard(2).len()}")
+                let calls = HeldCalls.all()
+                // The last first, and the one in the middle has gone.
+                PageDoor.answer(calls[2].from, http.Response.text(200, "to ${std.bytes.to_str(calls[2].req.body_bytes()) ?? "?"}"))
+                if calls[1].from is .Some(conn) { PageDoor.gone(conn) }
+                PageDoor.answer(calls[1].from, http.Response.text(200, "to nobody"))
+            }
+            3 => {
+                let .Some(last) = dl_said(2) else { return .Continue }
+                Story.advance(4, "${last}, first ${Browsers.heard(0).len()}")
+                let calls = HeldCalls.all()
+                PageDoor.answer(calls[0].from, http.Response.text(200, "to ${std.bytes.to_str(calls[0].req.body_bytes()) ?? "?"}"))
+            }
+            4 => {
+                let .Some(first) = dl_said(0) else { return .Continue }
+                // The connection is good for the next request.
+                Browsers.say(0, std.bytes.of_str(dl_post("again")).view_of())
+                Story.advance(5, "${first}, middle ${Browsers.heard(1).len()}, open ${PageDoor.handed()}")
+            }
+            _ => {
+                let .Some(call) = PageDoor.next(1) else { return .Continue }
+                Story.advance(6, std.bytes.to_str(call.req.body_bytes()) ?? "?")
+                PageDoor.answer(call.from, http.Response.status(204))
+                return .Stop
+            }
+        }
+        .Continue
+    }
+}
+
+test "page door: several requests are open at once, others are served meanwhile, and each answer finds its own connection" {
+    provide { MemPipes, StoryBook, std.sys.Clock.Test, std.sys.Random.Fixed, PageDoor.Live, HeldCalls.Live } {
+        provide { PipeNet, PipePoll } {
+            let callers = std.sync.Shared.new_mutex<Vec<Caller>>(Vec.new_linear<Caller>())
+            defer hang_up(move callers)
+            let table = secure_table()
+            defer close_secure(move table)
+            provide { WebBrowsers(callers), RealCloser } { provide { KeepOpen } { provide { TlsSockets(table) } {
+                provide { SecureNet, SecurePoll } {
+                    provide { LaneApp, DoorPages, LaneStory, http.SseHub.None, DoorLane, http.PipeLane.None } {
+                        let (server, handle) = bind_plain(http.ServerConfig { port: 8443, tick_ms: .Some(1), drain_ms: 50 })?
+                        handle.release()
+                        server.run()?
+                        let said = Story.notes()
+                        let wanted = ["", "open 3", "quick 1, others 0", "to two, first 0", "to zero, middle 0, open 0", "again"].to_vec()
+                        if said != wanted { std.test.fail_msg("the story went ${std.text.show(said)}") }
+                    }
+                }
+            } } }
+        }
+    }
+}
+
+test "page door: only one reactor has the lane, and it keeps its first handle when it asks again" {
+    provide { PageDoor.Live } {
+        assert PageDoor.attach(7, http.OffloadWake.none())
+        assert PageDoor.attach(7, http.OffloadWake.none())
+        assert !PageDoor.attach(8, http.OffloadWake.none())
+        PageDoor.detach(8)
+        assert !PageDoor.attach(8, http.OffloadWake.none())
+        PageDoor.detach(7)
+        assert PageDoor.attach(8, http.OffloadWake.none())
+        // An answer for a connection that handed nothing over goes nowhere.
+        PageDoor.answer(.Some(http.ConnId { slot: 1, gen: 1 }), http.Response.status(200))
+        let out: Vec<http.OffloadResult<http.Outcome>> = []
+        assert PageDoor.collect(mut out) == 0 && PageDoor.handed() == 0
+    }
+}

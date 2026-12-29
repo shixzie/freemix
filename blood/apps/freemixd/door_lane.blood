@@ -1,0 +1,115 @@
+namespace freemixd_main
+
+// The server's side of the page door for routes with the plan `.Worker`. The server gives such a request away, serves
+// other connections, and sends the answer when it is there. `http` has a pool of threads for that; here the one that
+// answers is the show's thread, so nothing waits in a thread of its own.
+
+/// What the door knows of the requests that the server has given away.
+priv struct DoorDesk {
+    /// The connections whose request waits at the door or is with the pages.
+    handed: Vec<http.ConnId> = []
+    done: Vec<http.OffloadResult<http.Outcome>> = []
+}
+
+priv fn DoorDesk.forget(mut d: DoorDesk, from: http.ConnId) {
+    d.handed.retain { row => row != from }
+    d.done.retain { row => row.conn != from }
+}
+
+/// False if nobody waits for this answer.
+priv fn DoorDesk.finish(mut d: DoorDesk, from: http.ConnId, response: http.Response) -> bool {
+    if !d.handed.contains(from) { return false }
+    d.handed.retain { row => row != from }
+    d.done.push(http.OffloadResult { conn: from, value: http.Outcome.Reply(response.clone()) })
+    true
+}
+
+/// How the reactor that has the lane is told of an answer. A handle must be released, and never while the lock is held.
+priv struct DoorWake {
+    reactor: Option<u64>
+    signal: Option<http.OffloadWake>
+}
+
+priv fn door_wake() -> std.sync.Mutex<DoorWake> {
+    std.sync.Mutex.new<DoorWake>(DoorWake { reactor: Option.None, signal: Option.None })
+}
+
+priv fn drop_signal(move signal: Option<http.OffloadWake>) {
+    match move signal {
+        .Some(own) => own.release(),
+        .None => (),
+    }
+}
+
+priv fn release_wake(move wake: DoorWake) {
+    let DoorWake { reactor: _, signal } = move wake
+    drop_signal(move signal)
+}
+
+/// The same reactor may ask again, with a handle that rings nothing: it keeps its first one.
+priv fn take_wake(wake: std.sync.Mutex<DoorWake>, reactor: u64, move signal: http.OffloadWake) -> bool {
+    let pending: Option<http.OffloadWake> = Option.Some(move signal)
+    let taken = swap_wake(wake, reactor, mut pending)
+    drop_signal(move pending)
+    taken
+}
+
+/// Leaves in `pending` what is to be released.
+priv fn swap_wake(wake: std.sync.Mutex<DoorWake>, reactor: u64, mut pending: Option<http.OffloadWake>) -> bool {
+    std.sync.Mutex.with<DoorWake, bool>(wake, |mut w: DoorWake| -> bool {
+        if w.reactor is .Some(owner) { return owner == reactor }
+        w.reactor = Option.Some(reactor)
+        let own = std.mem.replace<Option<http.OffloadWake>>(mut pending, Option.None)
+        let old = std.mem.replace<Option<http.OffloadWake>>(mut w.signal, move own)
+        let _none = std.mem.replace<Option<http.OffloadWake>>(mut pending, move old)
+        drop_signal(move _none)
+        true
+    })
+}
+
+priv fn drop_wake(wake: std.sync.Mutex<DoorWake>, reactor: u64) -> bool {
+    let (ours, signal): (bool, Option<http.OffloadWake>) = std.sync.Mutex.with<DoorWake, (bool, Option<http.OffloadWake>)>(wake,
+        |mut w: DoorWake| -> (bool, Option<http.OffloadWake>) {
+            if w.reactor != Option.Some(reactor) { return (false, Option.None) }
+            w.reactor = Option.None
+            (true, std.mem.replace<Option<http.OffloadWake>>(mut w.signal, Option.None))
+        })
+    drop_signal(move signal)
+    ours
+}
+
+priv fn ring_wake(wake: std.sync.Mutex<DoorWake>) {
+    let own: http.OffloadWake = std.sync.Mutex.with<DoorWake, http.OffloadWake>(wake, |mut w: DoorWake| -> http.OffloadWake {
+        match w.signal {
+            .Some(signal) => signal.share(),
+            .None => http.OffloadWake.none(),
+        }
+    })
+    own.signal()
+    own.release()
+}
+
+priv layer DoorLane: http.WorkerLane needs { PageDoor } {
+    fn is_active() -> bool { true }
+    // Closed, the server would hang up on all who wait. They get an answer until the server itself has ended.
+    fn is_closed() -> bool { false }
+    fn max_response_bytes() -> u64 { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
+    fn claim_reactor(reactor: u64, move wake: http.OffloadWake) -> bool { PageDoor.attach(reactor, move wake) }
+    fn release_reactor(reactor: u64) { PageDoor.detach(reactor) }
+    fn try_submit(_reactor: u64, conn: http.ConnId, _meta: http.RequestMeta, move req: http.Request, move _body: http.CompletedBody)
+        -> Result<(), (http.Overloaded, http.Request)> {
+        match PageDoor.hand(conn, move req) {
+            .None => .Ok(()),
+            .Some(back) => .Err((http.Overloaded { in_flight: PageDoor.handed(), max_in_flight: PLAIN_SOCKETS, retry_after_secs: .Some(1) }, back.clone())),
+        }
+    }
+    fn drain_into(_reactor: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 { PageDoor.collect(mut out) }
+    fn in_flight() -> u64 { PageDoor.handed() }
+}
+
+/// `http.Exchange.FromApp`, which also tells the door of every connection that wants nothing any more.
+priv layer DoorPages: http.Exchange needs { http.App, PageDoor } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(http.App.handle(mut req)) }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) { PageDoor.gone(meta.conn_id) }
+}

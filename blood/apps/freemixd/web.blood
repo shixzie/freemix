@@ -212,10 +212,10 @@ priv fn serve_connections(options: DaemonRuntimeOptions, gateway: Gateway, route
     }
     let served: Result<(), str> = try {
         provide { PagesBehindDoor(routes, doors), DoorTicker } {
-            provide { http.Exchange.FromApp, freemix.gateway.TallyPush, TelestratorInk, freemix.telestrator_web.InkPush,
+            provide { DoorPages, freemix.gateway.TallyPush, TelestratorInk, freemix.telestrator_web.InkPush,
                 ControlUpgrade(gateway.hosts, options.port, gateway.reach.tls()),
                 GuestGate(guests, gateway.hosts, options.port, sessions, doors),
-                http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } { server.run()? }
+                http.SseHub.None, DoorLane, http.PipeLane.None } { server.run()? }
         }
         Result.Ok(())
     } catch {
