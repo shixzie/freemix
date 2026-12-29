@@ -24,6 +24,11 @@ test "talkback desk: an operator is warned of a voice that is missing, and of on
     assert line.voice_warning().is_none()
     line.voice_late_ms = .Some(300)
     assert line.voice_warning() == .Some(.Late)
+    // The warning goes by the whole.
+    line.voice_held_ms = .Some(160)
+    assert line.voice_warning() == .Some(.Late) && std.json.encode(line).contains("\"voice_held_ms\":160")
+    line.voice_late_ms = .Some(299)
+    assert line.voice_warning().is_none()
     line.voice_missing_s = .Some(2)
     assert line.voice_warning() == .Some(.Missing) && std.json.encode(line).contains("\"voice_missing_s\":2")
     line.voice_missing_s = .None

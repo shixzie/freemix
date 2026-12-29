@@ -493,6 +493,9 @@ priv fn producer_panel_level(d: ProducerDesk) -> str {
     "Level / Nivel   ${bar}"
 }
 
+/// Beside how late the voice is.
+priv fn producer_panel_held_text(held: u32) -> str { "${held} ms of that held on purpose after a stall / ${held} ms de ellos retenidos a propósito tras un corte" }
+
 priv fn producer_panel_line_text(line: freemix.protocol.TalkLine, names: Vec<(u64, str)>, talks: bool, listens: bool) -> str {
     let parts: Vec<str> = []
     // First, because the end of a long line is cut off. The numbers are in both halves and at the end of none,
@@ -512,6 +515,7 @@ priv fn producer_panel_line_text(line: freemix.protocol.TalkLine, names: Vec<(u6
                 "WARNING: voice ${ms} ms late / AVISO: voz con ${ms} ms de retraso"
             }
         })
+        if why == .Late && line.voice_held_ms is .Some(held) { parts.push(producer_panel_held_text(held)) }
     }
     if talks { parts.push(if line.talking { "HEARS YOU / TE OYE" } else { "calling / llamando" }) }
     if listens { parts.push(if line.listening { "you listen / escuchas" } else { "opening / abriendo" }) }
@@ -532,7 +536,10 @@ priv fn producer_panel_line_text(line: freemix.protocol.TalkLine, names: Vec<(u6
         parts.push(if n == 1 { "voice broke once / la voz se cortó una vez" } else { "voice broke ${n} times / la voz se cortó ${n} veces" })
     }
     // After a stall of the network. The number is in both halves and at the end of none, or a loaded language would lose it.
-    if line.voice_late_ms is .Some(ms) && line.voice_warning() is .None { parts.push("voice ${ms} ms late / voz con ${ms} ms de retraso") }
+    if line.voice_late_ms is .Some(ms) && line.voice_warning() is .None {
+        parts.push("voice ${ms} ms late / voz con ${ms} ms de retraso")
+        if line.voice_held_ms is .Some(held) { parts.push(producer_panel_held_text(held)) }
+    }
     // Ordinary for many telephones, so at first it is said and not warned of.
     if line.phone_silent_s is .Some(seconds) && line.phone_ends_s is .None { parts.push("no sound from the telephone for ${seconds} s / ${seconds} s sin sonido del teléfono") }
     std.text.join(parts, "   ·   ")

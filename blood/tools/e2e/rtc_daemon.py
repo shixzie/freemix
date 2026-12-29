@@ -284,8 +284,9 @@ def stall(held):
         for _ in range(times):
             spans.append(line.hold(ms))
             if ms == 200 and len(spans) == 1:
-                late = wait("the operator reads that the voice is late", 5, lambda: next(row for row in ana.lines() if row["guest"]["slot"] == ana.slot).get("voice_late_ms"), 0.2)[0]
-                check("by no more than the stall can explain", 20 <= late <= 300, "%d ms" % late)
+                row = wait("the operator reads that the voice is late", 5, lambda: next((row for row in ana.lines() if row["guest"]["slot"] == ana.slot and row.get("voice_late_ms")), None), 0.2)[0]
+                late, purpose = row["voice_late_ms"], row.get("voice_held_ms") or 0
+                check("by no more than the stall can explain, a part of it on purpose", 20 <= purpose <= min(late, 160) and late <= 300, "%d ms, %d on purpose" % (late, purpose))
             time.sleep(rest)
         count, sent = breaks(studio)[me] - before, ana.look()["out_video"]["frames"] - pictures
         rounds.append((ms, spans, count, max((b - a) * 1000 for a, b in spans)))

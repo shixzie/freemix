@@ -213,6 +213,12 @@ test "producer panel: a line says how late the guest's voice is, in every langua
     assert text.ends_with("   ·   voice 160 ms late / voz con 160 ms de retraso")
     let speech = freemix.catalog.catalog_pairs_speech("de", "studio", [("voice {ms} ms late", "Ton {ms} ms zu spät")])
     assert speech.say(text).ends_with("   ·   Ton 160 ms zu spät")
+    line.voice_late_ms = .Some(180)
+    line.voice_held_ms = .Some(120)
+    let held = producer_panel_line_text(line, [], true, true)
+    assert held.ends_with("   ·   voice 180 ms late / voz con 180 ms de retraso   ·   120 ms of that held on purpose after a stall / 120 ms de ellos retenidos a propósito tras un corte")
+    let german = freemix.catalog.catalog_pairs_speech("de", "studio", [("{held} ms of that held on purpose after a stall", "davon {held} ms mit Absicht nach einer Störung")])
+    assert german.say(held).ends_with("   ·   davon 120 ms mit Absicht nach einer Störung")
 }
 
 test "producer panel: a missing or very late voice is a warning at the start of the line, in every language" {
@@ -222,6 +228,9 @@ test "producer panel: a missing or very late voice is a warning at the start of 
     line.voice_late_ms = .Some(650)
     let late = producer_panel_line_text(line, [], true, true)
     assert late.starts_with("WARNING: voice 650 ms late / AVISO: voz con 650 ms de retraso   ·   ") && std.text.count(late, "650 ms late") == 1
+    line.voice_held_ms = .Some(160)
+    assert producer_panel_line_text(line, [], true, true).starts_with("WARNING: voice 650 ms late / AVISO: voz con 650 ms de retraso   ·   160 ms of that held on purpose after a stall / ")
+    line.voice_held_ms = .None
     line.voice_late_ms = .None
     line.voice_missing_s = .Some(5)
     let gone = producer_panel_line_text(line, [], true, true)

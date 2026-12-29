@@ -4,10 +4,10 @@ namespace freemixd_main
 // `gm_*` and `tb_*` come from the tests beside this file. The same on the built
 // daemon: tools/e2e/guest_clock.sh (stalls) and rtc_daemon.sh (stall).
 
-test "guest adapts: a stall no longer than one that this guest's line has already shown within the last three minutes does not break the voice again" {
+test "guest adapts: a stall of up to about 250 ms that this guest's line has already shown within the last three minutes does not break the voice again" {
     for rate in [freemix.types.FPS_60, freemix.types.FPS_25] {
         for every in [60u64, 30] {
-            for ms in [170u64, 200] {
+            for ms in [170u64, 200, 250] {
                 provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
                     let rig = tb_rig()?
                     let f = gk_guest(mut rig, rate, every)?
@@ -20,9 +20,10 @@ test "guest adapts: a stall no longer than one that this guest's line has alread
                     let extra = rig.t.paths[0].extra
                     if holes == 1 {
                         assert extra >= VOICE_EXTRA_LEAST && extra <= VOICE_EXTRA_MOST && rig.t.paths[0].hold == usual + extra
-                        // After 2 s and later, and at its worst: right after a piece came.
+                        // After 2 s and later, and at its worst: right after a piece came. Of 250 ms only half way to
+                        // the next one, because there the 160 ms end.
                         for rest in [3_000u64, 12_000, 50_000, 100_000] {
-                            gk_stall(mut f, ms + every)
+                            gk_stall(mut f, ms + if ms == 250 { every / 2 } else { every })
                             gk_run(mut rig, mut f, rest)?
                         }
                         assert f.holes == 1 && rig.t.paths[0].short == short && f.missing == 0
@@ -31,6 +32,24 @@ test "guest adapts: a stall no longer than one that this guest's line has alread
             }
         }
     }
+}
+
+test "guest adapts: the extra is what was missing and one hand-over more, and never less than the usual hold would have needed" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let _ = gk_guest(mut rig, freemix.types.FPS_60, 60)?
+        // 200 ms without sound, posts of 60 ms and a usual hold of 137. At first only 120 ms waited, then 200 did, and then
+        // 229 of which 100 were the extra: that one broke nothing.
+        for (level, extra, away, expected) in [(5_760u64, 0u64, 1u64, 6_720u64), (9_600, 0, 1, 4_800), (11_000, 4_800, 0, 6_720)] {
+            rig.t.paths[0].level = level
+            rig.t.paths[0].extra = extra
+            rig.t.paths[0].away = away
+            rig.t.paths[0].gap = 9_600
+            rig.t.paths[0].tight = true
+            learn_guest_stall(mut rig.t.paths[0], 6_560, 2_880)
+            std.test.assert_eq("the extra after ${level} frames waited", rig.t.paths[0].extra, expected)
+        }
+    } } }
 }
 
 test "guest adapts: a larger stall raises the extra to its own need, and none beyond 160 ms" {
@@ -98,6 +117,11 @@ test "guest adapts: the camera waits as long as the voice is late, drops what wo
         let format = rig.project.settings.video
         // 300 ms late.
         rig.t.paths[0].waits = guest_voice_hold(rig.t, freemix.guest.MEDIA_VOICE_START) + 14_400
+        assert guest_voice_late(rig.t, rig.t.paths[0]) == .Some(300) && guest_voice_held(rig.t, rig.t.paths[0]).is_none()
+        // Late is the whole, and what is held on purpose is a part of it.
+        rig.t.paths[0].extra = 5_760
+        assert guest_voice_late(rig.t, rig.t.paths[0]) == .Some(300) && guest_voice_held(rig.t, rig.t.paths[0]) == .Some(120)
+        rig.t.paths[0].extra = 0
         let _ = freemix.guest.MediaLinks.picture(key, 1, gm_jpeg(200)?)?
         guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 1_000)
         assert g.held.len() == 1 && g.decoding.is_empty()

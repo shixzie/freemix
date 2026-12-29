@@ -143,6 +143,7 @@ pub fn talk_board_text(status: freemix.protocol.TalkDeskStatus) -> str {
         if line.delay_ms is .Some(ms) { out.push(" delay=${ms}ms") }
         if line.voice_underruns is .Some(n) && n > 0 { out.push(" voice_underruns=${n}") }
         if line.voice_late_ms is .Some(ms) { out.push(" voice_late=${ms}ms") }
+        if line.voice_held_ms is .Some(ms) { out.push(" voice_held=${ms}ms") }
         if line.voice_missing_s is .Some(s) { out.push(" voice_missing=${s}s") }
         if line.phone_silent_s is .Some(s) { out.push(" phone_silent=${s}s") }
         if line.phone_ends_s is .Some(s) { out.push(" phone_ends=${s}s") }

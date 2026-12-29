@@ -59,7 +59,8 @@ priv struct TalkPath {
     extra: u64 = 0
     calm: u64 = 0
     later: u64 = 0
-    /// Frames played since sound last came, and whether they were more than the usual hold could give.
+    /// What waited once sound had last come, the frames played since, and whether they were more than the usual hold could give.
+    level: u64 = 0
     gap: u64 = 0
     tight: bool = false
     /// How long nothing at all has come from the guest's microphone, which is on.

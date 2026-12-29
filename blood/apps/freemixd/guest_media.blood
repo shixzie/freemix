@@ -216,7 +216,10 @@ priv fn pull_guest_sound(mut t: Talkback, _frames: u64) needs { freemix.guest.Gu
             let _ = push_guest_voice(mut t, media.guest.value, media.generation, heard.samples[at..end])
             at = end
         }
-        if talk_path(t, media.guest.value, media.generation) is .Some(i) { t.paths[i].short += heard.cuts + t.paths[i].voice.telemetry().overruns - cut }
+        if talk_path(t, media.guest.value, media.generation) is .Some(i) {
+            t.paths[i].short += heard.cuts + t.paths[i].voice.telemetry().overruns - cut
+            if !heard.samples.is_empty() { t.paths[i].level = t.paths[i].voice.fill_frames() }
+        }
     }
     end_guest_voices(mut t, before)
 }

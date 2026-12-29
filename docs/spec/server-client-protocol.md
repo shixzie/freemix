@@ -5634,10 +5634,12 @@ implementation). Each part adds its sentence here when it lands.
   voice on this connection, while the microphone is on, counted once the voice is back, and once more each time speech was left out after a
   longer stall, from about 340 ms on. It does not say how long a break lasted, and what a decoder made up for lost packets
   is not in it, nor is any gap of a telephone in G.711;
-  and `voice_late_ms`: how much later than usual the show has that voice after a stall (a guest whose voice broke waits
-  60 to 160 ms more, as that stall needed, until three minutes passed that did not need them; the camera's pictures wait as
-  long as the voice is late, so Program has them that much later too, with 768 KiB of them waiting for each guest at 160 ms),
-  absent below 20 ms and a warning from 300 ms on; and `voice_missing_s`: for how many seconds nothing at all has come from
+  and `voice_late_ms`: how much later than usual the show has that voice after a stall, all of it, absent below 20 ms and a warning from 300 ms on.
+  `voice_held_ms` is the part of it that is held on purpose: a guest whose voice broke waits 60 to 160 ms more, what that stall
+  needed and one hand-over, until three minutes passed that did not need them. So a stall of up to about 250 ms that this
+  guest's line has already shown within the last three minutes does not break the voice again; one of 300 ms still does more
+  often than not. The camera's pictures wait as long as the voice is late, so Program has them that much later too, with
+  768 KiB of them waiting for each guest at 160 ms; and `voice_missing_s`: for how many seconds nothing at all has come from
   that microphone although it is on, absent below 2 and always a warning. A guest who says nothing sends silence and is not
   missing, nor is one who switched the microphone off. A telephone may send nothing while its owner is silent, and cannot say
   that it is muted: its line has `phone_silent_s` instead, the same seconds and no warning by itself, and nothing while on hold. Once there was

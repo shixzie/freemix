@@ -13,12 +13,13 @@ namespace freemixd_main
 // So a stall of the network of 90 ms is hardly ever heard. One of 150 ms or more
 // breaks the voice. 200 ms would end most of that, and every guest would answer
 // that much later all the time. So only a guest whose voice broke waits longer:
-// by what that stall would have needed, 60 to 160 ms, until three minutes passed
-// that did not need them. The voice comes back only once that much waits, a
-// little later than it could. In return a stall no longer than one that this
-// guest's line has shown within three minutes does not break it again, up to
-// about 200 ms, where the 160 end. `guest_adapts_tests` and the stories `stalls`
-// of guest_clock.sh and `stall` of rtc_daemon.sh hold it to that.
+// by what that stall would have needed and one hand-over more, 60 to 160 ms,
+// until three minutes passed that did not need them. The voice comes back only
+// once that much waits, a little later than it could. In return a stall of up to
+// about 250 ms that this guest's line has already shown within the last three
+// minutes does not break the voice again. There the 160 end: one of 300 ms does
+// so more often than not. `guest_adapts_tests` and the stories `stalls` of
+// guest_clock.sh and `stall` of rtc_daemon.sh hold it to that.
 //
 // After a stall all that was said meanwhile comes at once. None of it is thrown
 // away: the most that may wait never falls below what waits, and the drift loop
@@ -66,15 +67,18 @@ priv const VOICE_CALM: u64 = 8_640_000
 /// again. A stall that only the extra carried counts like one that broke the voice, and a smaller one keeps its part
 /// when the larger is given back.
 ///
-/// The same stall may last one piece longer the next time, because it began right before a piece was due. And right
-/// after a piece came, half of one waits above the hold. So half a piece is left to add.
+/// It is what was missing, or how much of the extra was used, and one hand-over (`piece`) more: the same stall may begin
+/// right before a piece is due the next time, and is that much longer then. What waited when this one began may have been
+/// more than usual, and will not be there again. So it is never less than the whole gap needs that begins with the usual
+/// hold, above which half a piece waits right after one came.
 priv fn learn_guest_stall(mut path: TalkPath, asked: u64, piece: u64) {
-    let need = path.gap + piece / 2
-    let tight = path.tight
+    let used = (path.extra + path.gap + piece).saturating_sub(path.level)
+    let need = std.num.max<u64>(used, (path.gap + piece / 2).saturating_sub(asked))
+    let stalled = path.tight && (path.away > 0 || path.gap * 2 > piece * 3)
     path.gap = 0
     path.tight = false
-    if asked == 0 || !tight || (need <= asked && path.away == 0) { return }
-    let steps = (need.saturating_sub(asked) + VOICE_EXTRA_STEP - 1) / VOICE_EXTRA_STEP
+    if asked == 0 || !stalled { return }
+    let steps = (need + VOICE_EXTRA_STEP - 1) / VOICE_EXTRA_STEP
     let extra = std.num.min<u64>(std.num.max<u64>(steps * VOICE_EXTRA_STEP, VOICE_EXTRA_LEAST), VOICE_EXTRA_MOST)
     if extra < path.extra {
         path.later = std.num.max<u64>(path.later, extra)
@@ -136,11 +140,17 @@ priv fn judge_guest_voice(mut path: TalkPath, short: bool, frames: u64) {
     path.calm = 0
 }
 
-/// How many ms later than usual the show has this guest's voice, from 20 on.
+/// `TalkLine.voice_late_ms`, where it says what late is.
 priv fn guest_voice_late(t: Talkback, path: TalkPath) -> Option<u32> {
     if path.hold == 0 { return .None }
     let late = path.waits.saturating_sub(guest_voice_hold(t, freemix.guest.MEDIA_VOICE_START)) / 48
     if late < 20 { .None } else { .Some(late.to_u32()) }
+}
+
+/// The part of that which `learn_guest_stall` asked for.
+priv fn guest_voice_held(t: Talkback, path: TalkPath) -> Option<u32> {
+    let .Some(late) = guest_voice_late(t, path) else { return .None }
+    if path.extra == 0 { .None } else { .Some(std.num.min<u32>(late, (path.extra / 48).to_u32())) }
 }
 
 /// A page sends 17 or more pieces of sound a second, also of a silent room, and an Opus sender that saves on silence still
