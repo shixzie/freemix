@@ -63,11 +63,12 @@ class Daemon(rs.Daemon):
     def was_held(self, name, kind):
         """Every call that began in a hold must have lasted to its end, or this was a run on a quick disk."""
         ops = ("sync",) if kind == "sync" else ("sync", "write", "rename", "unlink", "link", "create")
-        ends = [(end, until) for op, _, start, end, path in rs.shim_calls(self) if op in ops and not path.startswith("/store/now")
+        ends = [(op, end, until) for op, _, start, end, path in rs.shim_calls(self) if op in ops and not path.startswith("/store/now")
                 for since, until in self.holds if since <= start < until]
-        early = [round(until - end, 3) for end, until in ends if end < until - 0.002]
-        rx.check(f"{name}: the shim held the disk's {'flushes' if kind == 'sync' else 'writes'}", ends and not early,
-                 f"{len(ends)} calls in {len(self.holds)} holds, {len(early)} ended before the hold {early[:3]}")
+        early = [(op, round(until - end, 3)) for op, end, until in ends if end < until - 0.002]
+        meant = sum(op == ("sync" if kind == "sync" else "write") for op, _, _ in ends)
+        rx.check(f"{name}: the shim held the disk's {'flushes' if kind == 'sync' else 'writes'}", meant and not early,
+                 f"{meant} of them and {len(ends) - meant} other calls began in {len(self.holds)} holds, {len(early)} ended before the hold {early[:3]}")
 
 
 class Export:
@@ -123,7 +124,7 @@ def one(case):
             disk.join()
             d.stop()
             d.was_held(name, "all")
-            rs.were_longer(name, d, rs.READ_US)
+            rs.were_longer(name, d, rs.READ_US, [(begun, begun + PLAY)])
             return pictures(case, d)
         time.sleep(0.5)
         done = lambda x: x[1] in ("completed", "failed", "cancelled", "Completed", "Failed", "Cancelled")
@@ -154,7 +155,7 @@ def one(case):
     if kind != "healthy":
         disk.join()
         d.was_held(name, kind)
-    rs.were_longer(name, d, rs.READ_US)
+    rs.were_longer(name, d, rs.READ_US, [(begun, begun + PLAY)])
     calls = list(rs.shim_calls(d))
     for e in (first, third):
         synced = [end for op, _, _, end, path in calls if op == "sync" and f"/out/{e.name}.mp4" in path and ".json" not in path and ".edl" not in path]

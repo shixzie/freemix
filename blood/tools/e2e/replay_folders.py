@@ -148,7 +148,7 @@ def two():
         shutil.rmtree(f"{d.dir}/store", ignore_errors=True)
         shutil.rmtree(d.disks, ignore_errors=True)
     no_blame(named(), d)
-    rs.were_longer(named(), d, READ_US)
+    rs.were_longer(named(), d, READ_US, [(begun, begun + PLAY)])
     if READ_US:
         were_slow(d, begun)
     files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): f"{d.dir}/rec/{f['file']}" for f in m["files"]}

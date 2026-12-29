@@ -77,12 +77,15 @@ def shim_calls(d):
             yield word[0], word[1], int(word[2]) / 1e9, int(word[2]) / 1e9 + int(word[3]) / 1e6, word[4]
 
 
-def were_longer(name, d, read_us):
-    """A shim that does nothing makes a run on a quick disk look like one on a slow disk."""
+def were_longer(name, d, read_us, plays):
+    """A shim that does nothing makes a run on a quick disk look like one on a slow disk. `plays` are (begin, end) on the
+    monotonic clock: in each of them the deck must have read files of its camera, and each read must have taken longer."""
     if read_us:
-        took = [b - a for op, _, a, b, _ in shim_calls(d) if op == "read"]
-        rx.check(f"{name}: the shim made each read {read_us / 1000:g} ms longer", took and min(took) >= read_us / 1e6 - 1e-6,
-                 f"{len(took)} reads" + (f", the shortest {min(took) * 1000:.1f} ms" if took else ""))
+        reads = [(a, b - a) for op, _, a, b, path in shim_calls(d) if op == "read" and os.path.basename(path).startswith(f"c{CAM}-s")]
+        took = [[t for a, t in reads if begin <= a < end] for begin, end in plays]
+        least = min((t for play in took for t in play), default=0)
+        rx.check(f"{name}: the shim made each read of input {CAM} in a play {read_us / 1000:g} ms longer", all(took) and least >= read_us / 1e6 - 1e-6,
+                 f"{[len(play) for play in took]} reads in the plays, the shortest {least * 1000:.1f} ms")
 
 
 class Daemon(rx.Daemon):
@@ -201,13 +204,13 @@ def one(turn):
         d.do("replay", "cue", DECK, event, "--angle", CAM)
         d.switch("preview", input=DECK)
         d.switch("cut")
-        marks, saves = Marks(d.dir), []
+        marks, saves, plays = Marks(d.dir), [], []
         for percent, times, step in SPEEDS:
             d.do("replay", "cue", DECK, event, "--angle", CAM)
             time.sleep(0.4)
             d.do("replay", "play", DECK, "--speed", percent) if percent <= 100 else d.fast(percent // 100)
             # Somebody saves another event while this one is on the air.
-            begun = time.time()
+            begun, since = time.time(), time.monotonic()
             time.sleep(1)
             saved = time.time()
             d.do("replay", "capture-last", 5)
@@ -216,6 +219,7 @@ def one(turn):
             known = now
             saves.append(time.time() - saved)
             time.sleep(max(0, begun + 5 * 100 / percent + 0.7 - time.time()))
+            plays.append((since, since + 5 * 100 / percent))
         marks.stop()
         rx.check(f"{name}: every stored segment has its end mark within {MARK_WITHIN} s, also during a play", len(marks.lags) >= 26 and not marks.open and max(marks.lags.values()) <= MARK_WITHIN,
                  f"{len(marks.lags)} segments, longest {max(marks.lags.values(), default=0):.3f} s; an event saved and listed meanwhile took {max(saves) * 1000:.0f} ms at most, with two starts of the CLI")
@@ -228,7 +232,7 @@ def one(turn):
             d.p.kill()
             d.p.wait()
         shutil.rmtree(f"{d.dir}/store", ignore_errors=True)  # 7 GB of pictures.
-    were_longer(name, d, READ_US)
+    were_longer(name, d, READ_US, plays)
     files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): f"{d.dir}/rec/{f['file']}" for f in m["files"]}
     live = [n[1] for n in rx.file_numbers(files[CAM]) if n]
     program = [n[1] for n in rx.file_numbers(files["Program"]) if n and n[0] == CAM]
