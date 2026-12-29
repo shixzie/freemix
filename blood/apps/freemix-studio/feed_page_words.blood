@@ -179,6 +179,11 @@ priv fn feed_page_place(s: FeedPageState, d: FeedPageData) -> freemix.ui.GuideTe
             en.push(", following a value")
             es.push(", siguiendo un valor")
         }
+        let repeated = detail.problems.filter { p => p.element is .None && p.field == 0 && p.status == freemix.protocol.FEED_KEY_REPEATED }.len()
+        if repeated > 0 {
+            en.push(" that MORE THAN ONE ROW HAS")
+            es.push(" que TIENEN VARIAS FILAS")
+        }
         let gone = detail.problems.filter { p => p.element.is_some() }.len()
         if gone > 0 {
             let parts = freemix.ui.guide_count(gone, "{n} element that the title does not have", "{n} elements that the title does not have",
@@ -186,7 +191,7 @@ priv fn feed_page_place(s: FeedPageState, d: FeedPageData) -> freemix.ui.GuideTe
             en.push(", ${parts.en}")
             es.push(", ${parts.es}")
         }
-        let bad = detail.problems.len() - gone + detail.more_problems.to_u64()
+        let bad = detail.problems.len() - gone - repeated + detail.more_problems.to_u64()
         if bad > 0 {
             let fields = freemix.ui.guide_count(bad, "{n} field with a problem", "{n} fields with a problem", "{n} campo con problema", "{n} campos con problema")
             en.push(", ${fields.en}")

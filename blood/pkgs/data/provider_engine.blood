@@ -482,19 +482,33 @@ priv fn provider_column(table: DataTable, name: str) -> Option<u64> {
     .None
 }
 
-/// The one row whose `column` is `value`. A key that was written down, in the
-/// launch file or a mapping, is text: it finds a number that reads the same.
+/// Whether a cell of the key column is the key. A key that was written down, in
+/// the launch file or a mapping, is text: it finds a number that reads the same.
+priv fn provider_key_is(cell: DataValue, value: DataValue) -> bool {
+    if value is .String(text) { provider_reads_as(cell, text) } else { cell == value }
+}
+
+/// The one row whose `column` is `value`; none when two are.
 priv fn provider_key_row(table: DataTable, column: u64, value: DataValue) -> Option<u64> {
     let found: Option<u64> = .None
     for i in 0..table.rows.len() {
-        if column >= table.rows[i].len() { continue }
-        let same = if value is .String(text) { provider_reads_as(table.rows[i][column], text) } else { table.rows[i][column] == value }
-        if same {
+        if column < table.rows[i].len() && provider_key_is(table.rows[i][column], value) {
             if found is .Some(_) { return .None }
             found = .Some(i)
         }
     }
     found
+}
+
+/// Whether a key chooses no row because more than one has it.
+priv fn provider_key_repeated(s: ProviderSource, selection: ProviderSelection, now_ms: u64) -> bool {
+    if feed_manager_status(s.state, s.config, now_ms) is .Unavailable { return false }
+    let .Key { column, value } = selection else { return false }
+    let .Some(entry) = s.state.last_good else { return false }
+    let .Some(at) = provider_column(entry.table, column) else { return false }
+    let found: u64 = 0
+    for row in entry.table.rows { if at < row.len() && provider_key_is(row[at], value) { found += 1 } }
+    found > 1
 }
 
 priv fn provider_row(s: ProviderSource, selection: ProviderSelection, now_ms: u64) -> Option<u64> {

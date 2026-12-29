@@ -8,6 +8,8 @@ pub struct ProviderLinkDesk {
     pub id: str
     pub row: Option<u64>
     pub by_key: bool
+    /// More than one row has the key, so none is chosen.
+    pub repeated: bool
     /// Waiting for [[DataProvider.resume_link]].
     pub held: bool
     priv seen: ProviderSeen
@@ -24,16 +26,21 @@ pub fn DataProvider.desk(p: DataProvider, last: [ProviderLinkDesk], now_ms: u64)
             selection: link.selection_version
         }
         let row: Option<u64> = .None
+        let repeated = false
         let known = false
         for old in last {
             if old.id == link.spec.id && old.seen == seen {
                 row = old.row
+                repeated = old.repeated
                 known = true
             }
         }
-        if !known { row = provider_row(p.sources[link.source], link.spec.selection, now_ms) }
+        if !known {
+            row = provider_row(p.sources[link.source], link.spec.selection, now_ms)
+            repeated = row is .None && provider_key_repeated(p.sources[link.source], link.spec.selection, now_ms)
+        }
         out.push(ProviderLinkDesk {
-            id: link.spec.id.clone(), row, by_key: link.spec.selection is .Key { .. }, held: link.held is .Some(_), seen
+            id: link.spec.id.clone(), row, by_key: link.spec.selection is .Key { .. }, repeated, held: link.held is .Some(_), seen
         })
     }
     out

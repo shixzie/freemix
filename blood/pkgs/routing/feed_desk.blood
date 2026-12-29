@@ -122,6 +122,7 @@ priv fn feed_mapping_text(row: freemix.protocol.FeedDeskMapping) -> str {
     out.push("\n")
     for p in d.problems {
         if p.element is .Some(id) { out.push("    element ${id} ${p.status}: the title has no such element\n") }
+        else if p.field == 0 && p.status == freemix.protocol.FEED_KEY_REPEATED { out.push("    ${p.status}: more than one row has this key, so none is used\n") }
         else { out.push("    field ${p.field} ${p.status}\n") }
     }
     if d.more_problems > 0 { out.push("    and ${d.more_problems} more\n") }

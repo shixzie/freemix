@@ -195,23 +195,26 @@ fn parse_color_text(text: str) -> Option<TitleColor> {
     .Some(TitleColor { r, g, b, a })
 }
 
+/// `text` without a leading `+`, and `.5`, `-.5` and `5.` with a digit on both
+/// sides of the point, as [[DataDecimal.parse]] and `wide_decimal` want it.
+/// What is no number stays none.
+priv fn decimal_spelling(text: str) -> str {
+    let trimmed = std.text.trim(text)
+    let signed = trimmed.starts_with("+") || trimmed.starts_with("-")
+    let body = if signed { freemix.types.text_between(trimmed, 1, trimmed.len()) } else { trimmed.clone() }
+    if body.is_empty() || body == "." || body.starts_with("+") || body.starts_with("-") { return trimmed }
+    if body.starts_with(".") { body = "0${body}" }
+    if body.ends_with(".") {
+        let whole = freemix.types.text_between(body, 0, body.len() - 1)
+        if whole.contains(".") { return trimmed }
+        body = whole
+    }
+    if trimmed.starts_with("-") { "-${body}" } else { body }
+}
+
 /// Reads a number written as text, with spaces around it and a leading `+` allowed.
 priv fn title_text_decimal(text: str) -> DataDecimal fails { CoercionError } {
-    let trimmed = std.text.trim(text.clone())
-    let decoded: str = ""
-    if trimmed.len() > 0u64 && std.text.byte(trimmed, 0u64) == '+' {
-        if trimmed.len() == 1u64 || std.text.byte(trimmed, 1u64) == '-' {
-            fail CoercionError.InvalidNumber(text.clone())
-        }
-        decoded.push(freemix.types.text_between(trimmed, 1u64, trimmed.len()))
-    } else {
-        decoded.push(trimmed.clone())
-    }
-    try {
-        DataDecimal.parse(decoded)?
-    } catch {
-        _ => { fail CoercionError.InvalidNumber(text.clone()) }
-    }
+    DataDecimal.parse(decimal_spelling(text)) catch { _ => fail CoercionError.InvalidNumber(text.clone()) }
 }
 
 /// Coerces one present value into a title field value.

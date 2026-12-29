@@ -5,8 +5,9 @@ namespace freemixd_main
 priv const DKT_BODY: str = "name,score\nAna,7\nBo,8\nCy,12\n"
 
 /// The first text that a title gets which the launch file binds to the row with `score` = `key`.
-priv fn dkt_launched(key: str) -> str {
-    let text = std.text.replace(feed_text("live"), "\"row\":0", "\"key\":{\"column\":\"score\",\"value\":\"${key}\"}")
+priv fn dkt_launched(format: str, body: str, key: str) -> str {
+    let typed = std.text.replace(feed_text("live"), "\"token_env\":\"FREEMIXD_FEED_LIVE\"},\"format\":\"csv\"", "\"token_env\":\"FREEMIXD_FEED_LIVE\"},\"format\":\"${format}\"")
+    let text = std.text.replace(typed, "\"row\":0", "\"key\":{\"column\":\"score\",\"value\":\"${key}\"}")
     let planned = provide { std.sys.Env.Test, std.sys.MemFs } {
         feed_env()
         try plan_feeds(std.bytes.of_str(text).view_of(), "/show.freemix", feed_logins())
@@ -14,16 +15,19 @@ priv fn dkt_launched(key: str) -> str {
     let .Ok(launch) = planned else { return "refused" }
     let provider = freemix.data.DataProvider.new(launch.grants.clone(), 0)
     if (try provider.link(launch.links[0].spec)).is_err() { return "no link" }
-    if (try provider.push("live", FEED_TOKEN, 1, std.bytes.of_str(DKT_BODY).view_of(), 0)).is_err() { return "no push" }
+    if (try provider.push("live", FEED_TOKEN, 1, std.bytes.of_str(body).view_of(), 0)).is_err() { return "no push" }
     let batches = provider.take_batches(0, 1)
     if batches.is_empty() { return "nothing" }
     if batches[0].updates[0].value is .Text(shown) { shown.clone() } else { "no text" }
 }
 
 test "data feeds: a key of the launch file finds its row in a column of numbers" {
-    for (key, want) in [("8", "Bo"), ("12", "Cy"), ("08", "nothing"), ("9", "nothing")] {
-        let got = dkt_launched(key)
-        std.test.assert_eq("key ${key} gave ${got}", got, want)
+    let list = "[{\"name\":\"Ana\",\"score\":7},{\"name\":\"Bo\",\"score\":8},{\"name\":\"Cy\",\"score\":12}]"
+    for (format, body) in [("csv", DKT_BODY), ("json", list)] {
+        for (key, want) in [("8", "Bo"), ("12", "Cy"), ("08", "nothing"), ("9", "nothing")] {
+            let got = dkt_launched(format, body, key)
+            std.test.assert_eq("${format} key ${key} gave ${got}", got, want)
+        }
     }
 }
 
@@ -48,4 +52,22 @@ test "data feeds: a mapping added while the daemon runs finds its row by a numbe
             std.test.assert_eq("key 8 gave ${got}", got, "Bo")
         }
     }
+}
+
+test "feed desk: an operator is told that more than one row has the key" {
+    let binding = feed_binding(feed_show(4, 9), freemix.types.InputId { value: 7 }).get()?
+    let launch = feed_launch("live")?
+    let p = freemix.data.DataProvider.new(launch.grants.clone(), 0)
+    let spec = launch.links[0].spec.clone()
+    spec.selection = .Key { column: "score", value: .String("4") }
+    p.link(spec)?
+    let _ = p.push("live", FEED_TOKEN, 1, std.bytes.of_str(FEED_ROWS).view_of(), 0)?
+    let row = FeedDeskRow { id: "lower", source: "live", binding, slot: .Waiting, serial: 0, last: .None, link: .Some(p.desk([], 0)[0].clone()), elements: [] }
+    let seen = feed_desk_mapping(row, .None, feed_show(4, 9), true)
+    let full = seen.detail.clone()
+    let detail = full.get()?
+    assert detail.by_key && detail.row is .None
+    assert detail.problems == [freemix.protocol.FeedDeskProblem { field: 0, status: "repeated_key" }].to_vec()
+    seen.validate()?
+    assert feed_desk_mapping(row, .None, feed_show(4, 9), false).detail is .None
 }

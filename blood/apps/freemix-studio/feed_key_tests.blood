@@ -1,0 +1,18 @@
+namespace freemix_studio_main
+
+test "data feeds: Studio says that more than one row has the value it follows" {
+    let row = fpt_mapping("main", .Idle, 0, .None, 4)
+    let .Some(old) = row.detail.clone() else { return assert false }
+    let detail = old.clone()
+    detail.row = .None
+    detail.by_key = true
+    detail.problems = [freemix.protocol.FeedDeskProblem { field: 0, status: "repeated_key" }]
+    row.detail = .Some(detail.clone())
+    let s = FeedPageState { mapping: "main" }
+    let one = feed_page_place(s, FeedPageData { online: true, mappings: [row.clone()] })
+    std.test.assert_eq("English", one.en, "Source scores, no row, following a value that MORE THAN ONE ROW HAS")
+    std.test.assert_eq("Spanish", one.es, "Fuente scores, sin fila, siguiendo un valor que TIENEN VARIAS FILAS")
+    detail.problems.push(freemix.protocol.FeedDeskProblem { field: 2, status: "coercion" })
+    row.detail = .Some(detail)
+    assert feed_page_place(s, FeedPageData { online: true, mappings: [row] }).en.ends_with(" HAS, 1 field with a problem")
+}

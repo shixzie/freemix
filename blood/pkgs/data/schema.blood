@@ -729,24 +729,22 @@ fn map_cell_error(error: CellCoercionError, row: u64, column: str, text: str) ->
     }
 }
 
-/// Converts parsed raw text rows into a typed `DataTable` using `schema`
-/// (or inferred column types when `schema` is `None`). An inferred type never
-/// changes what is read: a column that looks like numbers, flags or dates keeps
-/// the text of its cells, or `08`, `1.50` and `TRUE` would go on air as `8`,
-/// `1.5` and `true`, and a date as seconds. Its blank cells are missing values.
-/// Only numbers with an exponent come as numbers.
+/// Converts parsed raw text rows into a `DataTable`, typed by `schema`. Without
+/// one every cell keeps the text of the file: `08`, `1.50`, `1E3`, `TRUE` and
+/// dates are shown as they were written, and rules read them as numbers or
+/// dates. In a column that looks like one of those, a blank cell is a missing
+/// value and the spaces around a cell do not count.
 pub fn table_from_raw(raw: RawCsv, schema: Option<TableSchema>) -> DataTable fails { TableSchemaError } {
     if schema is .Some(given) { return table_from_raw_with_schema(raw, given)? }
-    let found = infer_table_schema(raw.headers.clone(), raw.rows.clone())
-    let table = table_from_raw_with_schema(raw, found)?
-    for column in 0..found.columns.len() {
-        let kind = found.columns[column].column_type
-        if kind == .String { continue }
+    let guess = infer_table_schema(raw.headers.clone(), raw.rows.clone())
+    let plain = guess.clone()
+    for column in 0..plain.columns.len() { plain.columns[column].column_type = .String }
+    let table = table_from_raw_with_schema(raw, plain)?
+    for column in 0..guess.columns.len() {
+        if guess.columns[column].column_type == .String { continue }
         for row in 0..table.rows.len() {
-            if table.rows[row][column].is_null() { continue }
             let text = std.text.trim(raw.rows[row][column])
-            if kind == .Float && (text.contains("e") || text.contains("E")) { continue }
-            table.rows[row][column] = .String(text)
+            table.rows[row][column] = if text.is_empty() { DataValue.Null } else { DataValue.String(text) }
         }
     }
     table

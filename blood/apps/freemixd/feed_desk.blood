@@ -57,6 +57,8 @@ priv fn feed_desk_mapping(row: FeedDeskRow, provider: Option<freemix.data.Provid
         let problems: Vec<freemix.protocol.FeedDeskProblem> = []
         let more: u32 = 0
         let mapped: Option<u64> = .None
+        // First, because it says why there is no row.
+        if row.link is .Some(l) && l.repeated { problems.push(freemix.protocol.FeedDeskProblem { field: 0, status: freemix.protocol.FEED_KEY_REPEATED }) }
         if summary is .Some(s) {
             mapped = .Some(s.title_revision)
             for p in s.problems {

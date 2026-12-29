@@ -5964,6 +5964,9 @@ implementation). Each part adds its sentence here when it lands.
   the title has lost the element. The row is then written without the element, and
   the mapping's `problems` have one with the `field` 0, the `status` `missing` and
   the optional member `element`. If undo brings it back, it follows the newest row.
+  When more than one row has the key that a mapping follows, no row is chosen, and
+  the first of `problems` has the `field` 0, the `status` `repeated_key` and no
+  `element`.
   `TitleDesignReply.Elements` ends with `hidden`, the elements of the page that a
   feed hides now, and `hidden_by`, the name of its mapping; `visible` stays what
   the design says. All of these are left out when empty.

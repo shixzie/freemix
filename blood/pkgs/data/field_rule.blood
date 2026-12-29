@@ -249,8 +249,8 @@ priv fn rule_decimal(value: DataValue) -> DataDecimal fails { TitleRuleError } {
         .String(text) => {
             if (try title_text_decimal(text)) is .Ok(d) { return d }
             // An exact database column with more decimals than a `DataDecimal`
-            // comes as text. `1e3` in a text is more likely a name than 1000.
-            wide_decimal(std.text.trim(text), false) catch { _ => fail TitleRuleError.NotNumber }
+            // comes as text, and so does `1e3` of a CSV.
+            wide_decimal(decimal_spelling(text), true) catch { _ => fail TitleRuleError.NotNumber }
         }
         // Columns of databases, and what JSON has beyond a `DataDecimal`.
         .Float(f) => float_decimal(f) catch {

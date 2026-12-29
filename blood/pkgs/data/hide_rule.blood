@@ -35,7 +35,7 @@ priv fn cell_is_off(rule: TitleHideRule, value: DataValue) -> bool {
         .Object(members) => members.len() == 0
         .String(text) => {
             let word = std.text.ascii_lower_str(std.text.trim(text))
-            word.is_empty() || word == "false" || ((try title_text_decimal(word)) is .Ok(n) && n.coefficient == 0)
+            word.is_empty() || word == "false" || ((try rule_decimal(.String(word.clone()))) is .Ok(n) && n.coefficient == 0)
         }
     }
     if plain { return true }

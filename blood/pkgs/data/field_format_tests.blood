@@ -94,7 +94,7 @@ test "feed formats: dates with and without an offset, and seconds since 1970" {
 
 test "feed formats: what is no number or no date gives the fallback, never half of it" {
     let number = ff_number(2, .Some(','), '.')
-    for cell in ["", "n/a", "1,234", "12 pts", "1e3", "0x10", "--1", "1.2.3"] {
+    for cell in ["", "n/a", "1,234", "12 pts", "1e", "0x10", "--1", "1.2.3"] {
         std.test.assert_eq("cell ${cell}", ff_shown(number, .String(cell.clone()))?, "TBC (fallback_not_number)")
     }
     assert ff_shown(number, .Bool(true))? == "TBC (fallback_not_number)"

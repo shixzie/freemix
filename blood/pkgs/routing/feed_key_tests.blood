@@ -1,0 +1,12 @@
+namespace freemix.routing
+
+test "feed desk: the console says that more than one row has the key" {
+    let row = fb_row(.Idle)
+    let .Some(old) = row.detail.clone() else { return assert false }
+    let detail = old.clone()
+    detail.row = .None
+    detail.problems = [freemix.protocol.FeedDeskProblem { field: 0, status: "repeated_key" }]
+    row.detail = .Some(detail)
+    let text = feed_board_text(fb_message(.Mappings { start: 0, total: 1, rows: [row] }))
+    assert text.contains(" row=- by=key") && text.ends_with("    repeated_key: more than one row has this key, so none is used\n")
+}
