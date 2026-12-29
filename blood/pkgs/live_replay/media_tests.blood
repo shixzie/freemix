@@ -28,6 +28,25 @@ priv fn deck_tone(blocks: [freemix.live_audio.SourceBlock], id: u64) -> bool {
     false
 }
 
+/// Both sides carry the camera's tone within a millisecond from this sample on.
+priv fn tone_from(samples: [f32], from: u64) -> bool {
+    for i in from..from + 48 { if samples[2*i] > 0.12 && samples[2*i] == samples[2*i+1] { return true } }
+    false
+}
+
+priv fn silent_at(samples: [f32], i: u64) -> bool { std.f32.abs(samples[2*i]) < 0.0001 && std.f32.abs(samples[2*i+1]) < 0.0001 }
+
+/// One tick of a deck that plays an event. Its sound comes up in the first 20 ms of the event and goes down in the last.
+priv fn event_tone(blocks: [freemix.live_audio.SourceBlock], id: u64, begins: bool, ends: bool) -> bool {
+    for block in blocks {
+        if block.input.value != id { continue }
+        if block.samples.len() != 4800 || !tone_from(block.samples.view_of(), freemix.replay_io.SOUND_EDGE) { return false }
+        let start = if begins { silent_at(block.samples.view_of(), 0) } else { tone_from(block.samples.view_of(), 0) }
+        return start && (!ends || silent_at(block.samples.view_of(), 2399))
+    }
+    false
+}
+
 test "camera capture, both deck routes and stereo playback share the show clock until a journaled return" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable,
         freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
@@ -78,7 +97,7 @@ test "camera capture, both deck routes and stereo playback share the show clock 
                 blocks.clear()
                 session.frame(show, p, mut cache, mixer, mut frames, mut blocks, 1000 + n * 50)
                 assert deck_red(frames.view_of(), 11) == 80 && deck_red(frames.view_of(), 12) == 160
-                assert deck_tone(blocks.view_of(), 11)
+                assert event_tone(blocks.view_of(), 11, n == 0, n == 19)
                 let _ = mixer.render(show, blocks.view_of())?
                 let output = freemix.live_video.render(mut cache, show, p, frames.view_of(), .Program, 64, 48)?
                 assert output.data[0] == 80 && output.data[2] == 25
@@ -123,6 +142,18 @@ priv fn has_camera_channels(blocks: Vec<freemix.live_audio.SourceBlock>, deck: u
     false
 }
 
+/// The first tick of an event: every channel begins with nothing and has the camera's sound once the edge is over.
+priv fn comes_up_on_all(blocks: Vec<freemix.live_audio.SourceBlock>, deck: u64) -> bool {
+    for block in blocks {
+        if block.input.value != deck { continue }
+        if block.channels != 4 || block.samples.len() != blocks[0].samples.len() { return false }
+        for i in 0..4 { if std.f32.abs(block.samples[i]) > 0.0001 { return false } }
+        let from = 4 * freemix.replay_io.SOUND_EDGE
+        return block.samples[from..].to_vec() == blocks[0].samples[from..].to_vec()
+    }
+    false
+}
+
 test "replay audio: live and cued decks carry all four source channels through the mixer patch" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable,
         freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
@@ -162,9 +193,17 @@ test "replay audio: live and cued decks carry all four source channels through t
             assert tell(mut w, .Play { input: wid(11), speed: .Full }) == .Done(.Done)
             play_decks(mut w, 50_000_000)
             play_decks(mut w, 100_000_000)
+            // All four channels come up in the first 20 ms of the event.
             let show = core.tick(21, 1000).show
             blocks = [embedded_camera(mixer.next_frames())]
             session.frame(show, p, mut cache, mixer, mut frames, mut blocks, 1000)
+            assert comes_up_on_all(blocks, 11) && has_camera_channels(blocks, 12)
+            let _ = mixer.render(show, blocks.view_of())?
+            consume_queue(mut w)
+            play_decks(mut w, 150_000_000)
+            let show = core.tick(22, 1050).show
+            blocks = [embedded_camera(mixer.next_frames())]
+            session.frame(show, p, mut cache, mixer, mut frames, mut blocks, 1050)
             assert deck_red(frames, 11) == 160 && has_camera_channels(blocks, 11) && has_camera_channels(blocks, 12)
             let heard = mixer.source_samples(show, show_camera(11), blocks.view_of())?
             assert heard.len() == 4800 && heard[0] == 0.5 && heard[1] == -0.75
