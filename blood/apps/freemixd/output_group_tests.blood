@@ -211,9 +211,9 @@ test "output group: a stream that this FFmpeg cannot make fails alone, at once a
         live.native = true
         OgStage.narrow()
         prepare_destinations(mut live, mut show, p, config, "/", SrtLaunch {}, RecorderFormats {}, tracks)?
-        // Told once at the start, though nobody has started the stream.
-        assert live.destinations.len() == 3 && live.destinations[1].news.len() == 1 && live.destinations[2].news.is_empty()
-        assert live.destinations[1].news[0].contains("destination 1: encoder lacks 8-channel AAC tracks for SRT")
+        // Told once at the start, though nobody has started the stream, which is failed already.
+        assert live.destinations.len() == 3 && og_states(live) == "1r=off 1s=failed 2s=off" && left_out(live).len() == 1
+        assert left_out(live)[0].contains("stream 1 is left out: the installed FFmpeg lacks 8-channel AAC tracks for SRT")
 
         let all: Vec<freemix.engine.OutputRef> = [.Stream { target: 1 }, .Stream { target: 2 }, .Recorder { slot: 1 }]
         assert og_send(mut show, .Start, all)

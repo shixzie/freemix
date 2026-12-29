@@ -38,7 +38,7 @@ test "multichannel: each track names its layout and takes its own channels" {
     caps.require_spec(spec)?
     // Refused before FFmpeg starts: it would end the whole output, picture included.
     spec.tracks = .Some(rt_tracks(.Aac, [2, 8]))
-    assert (try caps.require_spec(spec)) is .Err(.Unfit { what }) && what.contains("up to 6 channels")
+    assert (try caps.require_spec(spec)) is .Err(.Missing { what }) && what.contains("up to 6 channels")
     caps.ts_aac_8 = true
     caps.require_spec(spec)?
 }

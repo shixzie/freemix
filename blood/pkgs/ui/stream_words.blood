@@ -61,6 +61,7 @@ pub fn recording_failure_words(code: freemix.protocol.OutputFailureCode) -> Opti
         .DiskFull => .Some(guide_text("disk full", "disco lleno")),
         .WriteError => .Some(guide_text("write error", "error de escritura")),
         .FolderNotWritable => .Some(guide_text("folder is read-only", "carpeta de solo lectura")),
+        .FfmpegUnavailable => .Some(guide_text("FFmpeg cannot make it", "FFmpeg no puede hacerla")),
         _ => .None,
     }
 }

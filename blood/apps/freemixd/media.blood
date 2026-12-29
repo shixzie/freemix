@@ -91,6 +91,8 @@ pub struct MediaState {
     inactive_inputs: Vec<FeedStatus> = []
     /// What the log says once, at the start, of inputs whose server cannot be checked. The status has only the reason.
     refused_inputs: Vec<str> = []
+    /// What the installed FFmpeg lacks to save clips of the live delays. The delays themselves need none of it.
+    clips_lack: Option<str> = .None
     roster: InputRoster = InputRoster {}
     images: TimedImages = TimedImages {}
     pages: PageDesk = PageDesk {}

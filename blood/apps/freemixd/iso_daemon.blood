@@ -86,7 +86,7 @@ priv struct IsoDesk {
 priv fn iso_sink_token(error: freemix.live_sink.SinkError) -> str {
     match error {
         .TooManySinks => "encoder_capacity",
-        .Missing { .. } | .Unfit { .. } => "encoder_unsupported",
+        .Missing { .. } => LACKS,
         .Exists { .. } => "file_exists",
         .Io { .. } => "storage",
         .Process { .. } => "encoder_start",
@@ -400,6 +400,10 @@ priv fn describe_iso(desk: IsoDesk) -> Option<IsoReport> {
     let lanes: Vec<IsoLaneReport> = []
     for plan in desk.plans {
         let row = IsoLaneReport { input: plan.source.input.value, state: if desk.take > 0 { "source_missing" } else { "off" } }
+        if plan.lacks.is_some() {
+            row.state = "failed"
+            row.reason = .Some(LACKS)
+        }
         for r in rows { if r.input == row.input { row = r.clone() } }
         if plan.sound is .Some((source, _, _)) { row.sound = .Some(source.input.value) }
         lanes.push(move row)

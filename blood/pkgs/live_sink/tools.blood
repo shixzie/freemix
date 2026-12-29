@@ -270,7 +270,7 @@ priv fn check_caps(caps: SinkCaps, spec: SinkSpec, secrets: bool) -> SinkAcceler
         require(caps.audio_tracks, "the filter and encoder for extra audio tracks")?
         if tracks.codec == .Ac3 { require(caps.ac3, "the ac3 encoder")? }
         else if !caps.ts_aac_8 && spec.target is .Srt { .. } && (tracks.tracks.any { track => track.channels == 8 }) {
-            fail SinkError.Unfit { what: "8-channel AAC tracks for SRT: use up to 6 channels a track, or FFmpeg 8.1" }
+            fail SinkError.Missing { what: "8-channel AAC tracks for SRT: use up to 6 channels a track, or FFmpeg 8.1" }
         }
     }
     match spec.target {

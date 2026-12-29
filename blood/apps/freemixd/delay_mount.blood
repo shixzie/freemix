@@ -89,7 +89,7 @@ priv fn delay_movie_queue(live: MediaState, mut spec: freemix.live_sink.SinkSpec
     if spec.queue_frames < 2 { fail MediaError { message: "live delay clips: encoder queue budget exceeded" } }
 }
 
-priv fn prepare_delay_movie(live: MediaState, p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig,
+priv fn prepare_delay_movie(mut live: MediaState, p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig,
     launch: LiveDelayLaunch, cwd: str) -> Option<freemix.live_sink.SinkSpec>
     needs { std.sys.Fs, freemix.live_sink.Sinks } fails { MediaError } {
     let .Some(path) = launch.clips else { return .None }
@@ -101,7 +101,8 @@ priv fn prepare_delay_movie(live: MediaState, p: freemix.model.Project, config: 
     kf_clear_of(spec, reserved) catch { _ => fail MediaError { message: "live delay clips: another output or project owns this location" } }
     delay_movie_queue(live, mut spec)?
     let caps = freemix.live_sink.Sinks.probe() catch { _ => fail MediaError { message: "live delay clips: no encoder" } }
-    caps.require_spec(spec) catch { _ => fail MediaError { message: "live delay clips: unsupported encoder settings" } }
+    live.clips_lack = lacking(caps, spec) catch { _ => fail MediaError { message: "live delay clips: unsupported encoder settings" } }
+    if live.clips_lack.is_some() { return .None }
     .Some(move spec)
 }
 

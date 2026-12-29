@@ -11,7 +11,8 @@ pub struct RecordingStart {
     pub take: u64
     /// `recording` once the files are there, `starting` before that, or `refused`.
     pub state: str
-    /// `file_exists`, `no_permission`, `no_space` or `storage`.
+    /// `file_exists`, `no_permission`, `no_space` or `storage`; `ffmpeg_unavailable` or, of a camera, `encoder_unsupported`
+    /// where the server's FFmpeg cannot make the file.
     @std.Json(omit_empty: true) pub reason: Option<str> = .None
 }
 
@@ -20,11 +21,20 @@ priv fn recording_start(take: freemix.protocol.RecordingTake) -> RecordingStart 
     RecordingStart { take: take.number, state, reason: take.refused.clone() }
 }
 
+/// The daemon left this recorder out when it started, as its FFmpeg cannot make the file. No take will ever come.
+priv fn left_out(s: freemix.protocol.RecorderStatusSample) -> Option<RecordingStart> {
+    if s.take.is_some() || !(s.realized is .Failed) { return .None }
+    let .Some(why) = s.failure else { return .None }
+    if why.code != .FfmpegUnavailable { return .None }
+    .Some(RecordingStart { take: 0, state: "refused", reason: .Some(why.token()) })
+}
+
 priv fn refused_words(reason: str) -> str {
     match reason {
         "file_exists" => "the file exists already",
         "no_permission" => "no permission to write in the folder",
         "no_space" => "no space on the disk",
+        "ffmpeg_unavailable" | "encoder_unsupported" => "the server's FFmpeg cannot make it; see `freemix-cli doctor` there",
         _ => "the folder cannot be used",
     }
 }
@@ -42,6 +52,7 @@ priv fn await_recording(fd: std.os.Fd, mut w: RemoteWire, slot: u8, until: u64) 
         for s in status.samples {
             // A report from right before the start can still be about the take before.
             if s.recorder.value != slot || s.realized is .Off { continue }
+            if left_out(s) is .Some(never) { return .Some(never.clone()) }
             let .Some(take) = s.take else { continue }
             last = .Some(recording_start(take))
             if take.opened && !(s.realized is .Failed) { return last }

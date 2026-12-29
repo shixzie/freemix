@@ -76,7 +76,7 @@ pub fn LiveDelayFault.message(f: LiveDelayFault) -> str {
         .HoldFull => "the loop and the clip need more frames than were reserved at launch",
         .ClipBusy => "a clip is still being saved",
         .NoClip => "no clip is being saved",
-        .NoConsumer => "the daemon was launched without a place for clips",
+        .NoConsumer => "the daemon was launched without a place for clips, or its FFmpeg cannot make them, which its log says",
         .Closing => "the daemon is shutting down",
     }
 }

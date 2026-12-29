@@ -79,6 +79,8 @@ priv struct DirectPlan {
     from: freemix.live_sink.DirectSource
     path: str
     recording: freemix.live_sink.RecordPlan
+    /// What the installed FFmpeg lacks to open the source. Its grant stays, because the repair of earlier files goes by grants.
+    lacks: Option<str> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -239,14 +241,14 @@ priv fn plan_copies(p: freemix.model.Project, config: freemix.daemon_arguments.D
     (move desk, move job)
 }
 
-/// Refuses at startup what every start of the copy would refuse, so that the
+/// Leaves out at startup what every start of the copy would refuse, so that the
 /// operator learns of it before the show.
-priv fn check_direct_tls(desk: DirectDesk) needs { freemix.live_sink.Sinks } fails { MediaError } {
-    for row in desk.rows {
+priv fn check_direct_tls(mut desk: DirectDesk) needs { freemix.live_sink.Sinks } {
+    for row in mut desk.rows {
         let url = row.plan.from.url.clone()
         if !url.starts_with("rtsps://") && !url.starts_with("rtmps://") { continue }
         let checks = ffmpeg_checks()
-        if !checks.allows(url) { fail input_error(row.plan.source.input, "direct recording needs ${freemix.types.tls_refusal(url, checks)}") }
+        if !checks.allows(url) { row.plan.lacks = .Some("a check of this server's certificate. It needs ${freemix.types.tls_refusal(url, checks)}") }
     }
 }
 
@@ -254,6 +256,7 @@ priv fn check_direct_tls(desk: DirectDesk) needs { freemix.live_sink.Sinks } fai
 /// `stream_gate.blood` as the input's own decoder does, or not at all.
 priv fn gate_direct(mut desk: DirectDesk, gate: StreamGate) fails { MediaError } {
     for row in mut desk.rows {
+        if row.plan.lacks.is_some() { continue }
         let url = row.plan.from.url.clone()
         let way = gate.way(url)
         if way.is_none() && url.starts_with("rtsp") { fail input_error(row.plan.source.input, "direct recording needs the gate for web streams, which is not open") }
@@ -274,7 +277,7 @@ priv fn prepare_copies(live: MediaState, p: freemix.model.Project, options: Daem
     let push = direct_resolved(DirectLaunch { grants: options.publishers.records.clone(), fallback: options.publishers.fallback.clone() }, cwd)?
     let other = iso_reserve(live.destinations, config, IsoLaunch {}, cwd)?
     let plans = plan_copies(p, config, publishers, pull, push, reserved_outputs(live, move other))?
-    check_direct_tls(plans.0)?
+    check_direct_tls(mut plans.0)
     gate_direct(mut plans.0, options.stream_gate)?
     let ca = tls_ca_place(options.tls_ca, cwd)?
     for row in mut plans.0.rows { if ca is .Some(file) && !row.plan.from.url.starts_with("rtsp://") && !row.plan.from.url.starts_with("rtmp://") && !row.plan.from.url.starts_with("srt://") { row.plan.from.ca_file = .Some(file.clone()) } }
@@ -432,6 +435,12 @@ priv fn pump_direct_row(mut row: DirectRow, ffmpeg: str, closed: bool, rounds: u
         row.last = .Some(move status)
         row.copy = .Some(move c)
         return true
+    }
+    if row.plan.lacks.is_some() {
+        row.fault = .Some(LACKS)
+        row.whole = false
+        row.phase = .Ended
+        return false
     }
     if closed {
         row.phase = .Ended

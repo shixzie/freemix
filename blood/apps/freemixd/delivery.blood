@@ -148,7 +148,7 @@ priv fn reconcile_viewers(mut live: MediaState, config: freemix.model.LiveLanCon
     if changed { unpublish(mut live.delivery) }
     let valid = (try freemix.live_web.LiveWeb.set_access(viewer_access(config))).is_ok()
     for slot in mut live.destinations {
-        if !(slot.spec.target is .Cmaf { .. }) { continue }
+        if !(slot.spec.target is .Cmaf { .. }) || slot.lacks.is_some() { continue }
         if !valid {
             finish_segment(mut slot, now_ms)
             output_failed(mut slot, "invalid viewer settings", now_ms)

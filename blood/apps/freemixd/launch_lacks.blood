@@ -1,0 +1,61 @@
+namespace freemixd_main
+
+// What stops the daemon's start, and what does not.
+//
+// The start stops only for a project, journal or lock that cannot be used, for a fault of the command line (a grant, a
+// path, a name, a limit), and for what every part needs: an FFmpeg that runs, the clock, the listeners.
+//
+// A part of the show that this computer's FFmpeg cannot make is left out alone. `lacking` asks. The part keeps the
+// answer in its own `lacks`, shows `failed` from the start on, is never opened, and keeps its place among the
+// encoders and its file names. `left_out` tells the log once.
+
+/// The reason in every status that gives a token.
+priv const LACKS: str = "encoder_unsupported"
+
+/// What the installed FFmpeg lacks for `spec`, or `.None`. Any other fault of `spec` is one of the launch.
+priv fn lacking(caps: freemix.live_sink.SinkCaps, spec: freemix.live_sink.SinkSpec) -> Option<str> fails { freemix.live_sink.SinkError } {
+    caps.require_spec(spec) catch { error => {
+        if error is .Missing { what } { return .Some(what.clone()) }
+        fail error
+    } }
+    .None
+}
+
+/// `option` is the one that asked for `part`.
+priv fn lacks_line(part: str, what: str, option: str) -> str {
+    "freemixd: ${part} is left out: the installed FFmpeg lacks ${what}. The show runs without it. Put an FFmpeg that has this first in PATH, or start without ${option}"
+}
+
+/// `.None` for an output that can be made.
+priv fn destination_line(d: Destination) -> Option<str> {
+    let .Some(what) = d.lacks else { return .None }
+    if d.recorder { return .Some(lacks_line("recorder ${d.status.id}", what, if d.status.id == 2 { "--record-program-2" } else { "--record-program" })) }
+    if d.status.kind == "stream" { return .Some(lacks_line("stream ${d.status.id}", what, "--allow-stream ${d.status.id}")) }
+    .Some(lacks_line("the page for the local network", what, "--live-lan-listen"))
+}
+
+/// One line for every part that `prepare_media` left out.
+priv fn left_out(live: MediaState) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in live.destinations { if destination_line(d) is .Some(line) { out.push(line) } }
+    for plan in live.iso.plans {
+        let id = plan.source.input.value
+        if plan.lacks is .Some(what) { out.push(lacks_line("the recording of input ${id}", what, "--record-iso ${id}")) }
+    }
+    if live.key_fill.lacks is .Some(what) { out.push(lacks_line("the key and fill output", what, "--key-fill-input")) }
+    for r in live.renditions.runs {
+        if r.lacks is .Some(what) { out.push(lacks_line("the ladder of stream ${r.plan.target}", what, "--renditions ${r.plan.target}")) }
+    }
+    if live.clips_lack is .Some(what) { out.push(lacks_line("saving clips of the live delays", what, "--live-delay-clips")) }
+    out
+}
+
+/// The same for the direct copies, which are checked last.
+priv fn copies_left_out(desk: DirectDesk) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in desk.rows {
+        let id = row.plan.source.input.value
+        if row.plan.lacks is .Some(what) { out.push(lacks_line("the direct recording of input ${id}", what, "--record-direct ${id}")) }
+    }
+    out
+}

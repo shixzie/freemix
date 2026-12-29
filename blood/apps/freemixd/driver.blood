@@ -274,7 +274,8 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     live.key_fill = prepare_key_fill(live.destinations, live.iso.plans, project, config, options.key_fill, cwd, options.strict_paths)?
     live.delays = prepare_live_delays(project, options.delays, delay_run, options.linear_video, live.iso.plans)?
     bind_delay_sources(mut live.delays, prepared)?
-    live.delay_movie = prepare_delay_movie(live, project, config, options.delays, cwd)?
+    let movie = prepare_delay_movie(mut live, project, config, options.delays, cwd)?
+    live.delay_movie = move movie
     live.renditions = prepare_renditions(live, mut prepared, project, config, options.renditions, cwd, options.strict_paths)?
     trust_ca(mut live, tls_ca_place(options.tls_ca, cwd)?)
     live.session.before = session_before(continued_paths(live))
