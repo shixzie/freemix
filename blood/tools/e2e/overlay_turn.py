@@ -184,7 +184,8 @@ def steps():
         on, off = {"channel": CHANNEL, "input": bar}, {"channel": CHANNEL}
         rows = [("Old on", {"Overlay": on}), ("Old off", {"OverlayOff": off}), ("On", {"Overlay": dict(on, cut=False)}), ("Off, cut", {"OverlayOff": dict(off, cut=True)})]
         p["cue_lists"] = [{"id": 1, "name": "Show", "cues": [{"id": n + 1, "name": name, "actions": [step]} for n, (name, step) in enumerate(rows)]}]
-        lines = ["overlay %d, %d" % (CHANNEL, CARD), "overlay_off_cut %d" % CHANNEL, "overlay_cut %d, %d" % (CHANNEL, CARD), "overlay_off %d" % CHANNEL]
+        # A number in a script is the place in the list of inputs, not the ID, so the bar goes by its name.
+        lines = ['overlay %d, "Bar"' % CHANNEL, "overlay_off_cut %d" % CHANNEL, 'overlay_cut %d, "Bar"' % CHANNEL, "overlay_off %d" % CHANNEL]
         p["scripts"] = [{"id": n + 1, "name": "Script %d" % (n + 1), "source": line + "\n"} for n, line in enumerate(lines)]
 
     d = Daemon(new_show("steps", FPS, [(1, "Movie", MARK, LENGTH, 0), (2, "Other", 14, 60, 0)], 1, 2, edit), "--record-program", clip)

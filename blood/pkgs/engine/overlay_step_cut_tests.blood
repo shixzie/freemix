@@ -55,6 +55,24 @@ test "overlay steps that cut: they are the plain command on a channel that fades
     }
 }
 
+test "overlay steps that cut: title on from a cue takes the channel that it always took" {
+    // The title has been going off channel 2 for 3 frames. It is on air no more, and channel 1 is free.
+    let leaving = oot_ticks(odr_hand(odr_show(.Fade), 2, false), 3)
+    assert leaving.switcher.overlays[1].active && leaving.titles[0].on_air_channel.is_none()
+    let anew = odr_by_cue(leaving, [osc_step(true, true)])
+    assert (anew.titles[0].on_air_channel, odr_same(anew, osc_plain(leaving, true, 1, true))) == (.Some(1), (true, true))
+    // Channel 1 is taken. A title that a step of the same cue has put off is still in the picture of channel 2.
+    let show = odr_show(.Fade)
+    let second = show.titles[0].clone()
+    second.input = input3()
+    second.on_air_channel = .None
+    show.inputs[2].source = .Title
+    show.titles.push(second)
+    show = ok(show, .TakeOverlay { channel: 1, source: input2() }).show
+    let next = odr_by_cue(show, [.TitleOff { input: cs_fix(4), cut: false }, .TitleOn { input: cs_fix(3), cut: true }])
+    assert next.titles[1].on_air_channel == .Some(3) && next.switcher.overlays[1].source == .Some(input4()) && next.switcher.overlays[1].active
+}
+
 test "overlay steps that cut: a step from before the word does what it did, and a new one plays" {
     let show = odr_show(.Fade)
     let rest = odr_rest(.Fade)
