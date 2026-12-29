@@ -3,7 +3,8 @@ namespace freemixd_main
 // Every FFmpeg child that opens an address over TLS, against a real TLS server that notes what it is told. A
 // server that is not who it should be must not even learn the address: it is part of what is sent first, and
 // may hold a stream key. Where the installed FFmpeg cannot see whose certificate it got, an input without a login
-// may still play, but the show has to say so, and one with a login is not started. The way each child is started
+// may still play, but the show has to say so. One with a login, or with a word in its rtmps address that may be a
+// key, is not started. The way each child is started
 // is the show's own.
 
 priv const TLS_KEY: str = "KEY-SECRET"
@@ -158,9 +159,9 @@ priv fn tls_way(way: str, mut server: TlsServer, dir: str) -> TlsTold
     let checks = ffmpeg_checks()
     let id = freemix.live_source.Sources.open(tls_input(url, ca, checks, login, false)) catch {
         other => {
-            if !login { fail other }
+            if !login && scheme != "rtmps" { fail other }
             // Refused for who may read the login, and for nothing else.
-            let anyway = freemix.live_source.Sources.open(tls_input(url, ca, checks, true, true))?
+            let anyway = freemix.live_source.Sources.open(tls_input(url, ca, checks, login, true))?
             freemix.live_source.Sources.close(anyway)?
             return .NotStarted
         }
@@ -203,12 +204,12 @@ test "tls checks: no FFmpeg child tells an impostor its address, whatever is wro
                     freemix.process.Processes.abort(server.child)?
                     outcomes.push(told.clone())
                     let good = match told {
-                        .NotStarted => !way.starts_with("input") || (blind && way.ends_with("login")),
+                        .NotStarted => !way.starts_with("input") || (blind && (way.ends_with("login") || way == "input rtmps")),
                         .Nothing => certificate != "right" || way == "input rtsps",
                         // The input's own check is known to be missing, and the operator is told so. Who signed a
                         // certificate and until when it holds is checked by every FFmpeg but in its rtsps.
                         .Flagged => way == "input rtsps" || (certificate == "right" && way.ends_with("list")) ||
-                            (blind && !way.ends_with("login") && (certificate == "right" || certificate == "wrong")),
+                            (blind && !way.ends_with("login") && way != "input rtmps" && (certificate == "right" || certificate == "wrong")),
                         .Heard => certificate == "right",
                     }
                     if !good { faults.push("${way}, certificate ${certificate}: ${told}") }

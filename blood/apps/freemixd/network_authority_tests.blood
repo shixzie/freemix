@@ -135,3 +135,19 @@ test "tls login: at the start and when it opens again, an input with a login to 
         }
     } }
 }
+
+test "tls login: an rtmps address whose last word may be a key is refused without a login too, and a login file gives leave" {
+    let id = freemix.types.InputId { value: 3 }
+    let leave = [parse_network_secret("cam-1", std.bytes.of_str("{\"address\":\"rtmps://10.0.0.5\",\"allow_unchecked_tls\":true}"))?]
+    let none = [parse_network_secret("cam-1", std.bytes.of_str("{\"address\":\"rtmps://10.0.0.5\"}"))?]
+    let all = freemix.types.TlsChecks { names: true, addresses: true, rtsps: true }
+    for word in [camera("rtmps://10.0.0.5/app/PLANTED", .None), camera("rtmps://10.0.0.5/app/PLANTED")] {
+        let refused = try network_access(none, id, word, AT_CHECKS)
+        assert refused is .Err(e) && preparation_reason(e) == .CertificateUntrusted && e.message.contains("may be a stream key") &&
+            e.message.contains("cannot tell the right server from another") && e.message.contains("allow_unchecked_tls") &&
+            !e.message.contains("PLANTED") && !e.message.contains("10.0.0.5")
+        assert network_access(none, id, word, all)? is .Some(_)
+    }
+    assert network_access(leave, id, camera("rtmps://10.0.0.5/app/PLANTED"), AT_CHECKS)? is .Some(a) && a.allow_unchecked
+    assert network_access(none, id, camera("rtmps://10.0.0.5/app", .None), AT_CHECKS)? is .Some(_) && network_access(none, id, camera("rtmp://10.0.0.5/app/PLANTED", .None), AT_CHECKS)? is .None
+}

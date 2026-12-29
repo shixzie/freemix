@@ -45,8 +45,8 @@ pub struct FeedStatus {
     /// Why a channel map cannot be heard. The pictures are unaffected.
     pub sound_fault: Option<str> = .None
     /// File readers report their selected decoder or a hardware startup fallback.
-    /// `tls_unchecked`: FFmpeg does not check that every server of this stream is the right one. A key written into the
-    /// address itself is then not protected; in the login file it is.
+    /// `tls_unchecked`: FFmpeg does not check that every server of this stream is the right one. A key written into an
+    /// https or rtsps address is then not protected; in the login file it is.
     @std.Json(omit_empty: true) pub notice: Option<str> = .None
     /// Of a source with PQ or HLG pictures in a show that works in 8 bits.
     @std.Json(omit_empty: true) pub hdr: Option<freemix.protocol.InputHdr> = .None

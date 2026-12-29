@@ -53,6 +53,22 @@ test "tls login: with an FFmpeg that compares numbers too a login goes to both, 
     }
 }
 
+test "tls login: the last word of an rtmps address may be a key, so it goes only to a server that FFmpeg checks, or with leave" {
+    let nothing = freemix.types.TlsChecks {}
+    let eight = freemix.types.TlsChecks { names: true, rtsps: true }
+    for (url, checks, first) in [
+        ("rtmps://cam.test/app/word", nothing, false), ("rtmps://cam.test/app/word/", nothing, false), ("rtmps://cam.test/app/word", eight, true)
+        ("rtmps://10.0.0.5/app/word", eight, false), ("rtmps://10.0.0.5/app/word", CHECKS_ALL, true)
+        // An application alone is no key, and nobody promised anything for rtmp.
+        ("rtmps://cam.test/app", nothing, true), ("rtmp://cam.test/app/word", nothing, true), ("https://cam.test/app/word", nothing, true), ("rtsps://cam.test/app/word", nothing, true)
+    ] {
+        std.test.assert_eq("${url} ${checks}", opens(url, Access { checks }), (first, true))
+        // Who names no login has not said what FFmpeg checks either.
+        let bare = SourceSpec { input: .Url(url), video: .Some(SMALL), audio: true }
+        std.test.assert_eq("${url}, not told", (try check_spec(bare)).is_ok(), !(url.starts_with("rtmps://") && url.contains("/word")))
+    }
+}
+
 test "tls login: an address without TLS is not judged, and a source that was not told what FFmpeg checks says that nothing is" {
     let nothing = freemix.types.TlsChecks {}
     for url in ["http://h/a.ts", "rtsp://h/a", "rtmp://h/app"] {

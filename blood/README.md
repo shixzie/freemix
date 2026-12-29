@@ -253,7 +253,9 @@ dist/freemixd serve studio.freemix --sim --port 19090 --diagnostic-stop-after 10
 # checks (`rtsps://` from 8.0 on). With OpenSSL 7.1 checks no server, 8.0 and 8.1 those given by name, and 9.0 also those
 # given by IP address. None checks the servers of an HLS playlist. `allow_unchecked_tls` in the file sends the login all the
 # same. An input without a login plays, with the notice `tls_unchecked` in its status where the server is not checked.
-# A key written into the address itself is not protected; put it into the login file.
+# The last word of an `rtmps://server/app/word` address may be a stream key, so such an input follows the same rule without
+# a login too; a file with the server's address and `allow_unchecked_tls` alone gives leave. A key written into an `https://`
+# or `rtsps://` address is not protected; put it into the login file.
 # `--alerts FILE` keeps the last 100 announcements beside the file, in FILE.history, across restarts.
 # `freemix-cli support-bundle` adds the last 300 lines of the daemon's standard error as daemon.log, with known
 # secrets, host names and key-like words masked. Read a bundle before you send it.

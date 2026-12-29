@@ -69,7 +69,14 @@ pub fn access_fits(url: str, a: Access) -> bool {
     if a.passphrase is .Some(p) && (!visible(p, 79) || p.len() < 10 || scheme != "srt") { return false }
     if a.stream_id is .Some(i) && (!visible(i, 512) || scheme != "srt") { return false }
     if a.ca_file is .Some(f) && (!clean(f, 4096) || !f.starts_with("/") || !(scheme == "https" || scheme == "rtmps" || scheme == "rtsps")) { return false }
-    !(has_login(a) || freemix.types.holds_login(url)) || a.allow_unchecked || !tls_unchecked(url, a.checks)
+    !has_login(a) || a.allow_unchecked || !tls_unchecked(url, a.checks)
+}
+
+/// Whether what the address itself may hold can go to its server. Without `access` nobody said what FFmpeg checks, so
+/// nothing is, and nobody gave leave.
+pub fn address_fits(url: str, access: Option<Access>) -> bool {
+    if !freemix.types.holds_login(url) { return true }
+    if access is .Some(a) { a.allow_unchecked || !tls_unchecked(url, a.checks) } else { !tls_unchecked(url, freemix.types.TlsChecks {}) }
 }
 
 /// Every byte but letters, digits and `-._~` as `%XX`.

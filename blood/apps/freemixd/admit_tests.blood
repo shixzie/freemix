@@ -313,7 +313,7 @@ test "tls login: an admitted input whose login would go to a server that FFmpeg 
             let found = try resolve_admission("Cam", source, [], [id(address, allow)], AT_SHOW, false, checks)
             std.test.assert_eq("${address} ${allow} ${checks}", if found is .Err(e) { assert e == .Unchecked; "failed" } else { "ready" }, state)
         }
-        assert admission_fault_text(.Unchecked).contains("allow it in the login's file")
+        assert admission_fault_text(.Unchecked).contains("allow it in a login's file")
     }
 }
 

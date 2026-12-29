@@ -8935,9 +8935,9 @@ msgctxt "web.d1b918440734"
 msgid "The source's server refuses the login."
 msgstr "يرفض خادم المصدر بيانات تسجيل الدخول."
 
-msgctxt "web.0d8ee2e8331a"
-msgid "The source's server is not trusted: nobody vouches for its certificate, it does not name the server's address, or FFmpeg cannot check that and a login was to be sent. allow_unchecked_tls in the login's file permits it."
-msgstr "خادم المصدر غير موثوق: لا أحد يضمن شهادته، أو لا تذكر عنوان الخادم، أو لا يستطيع FFmpeg التحقق من ذلك وكانت ستُرسل بيانات تسجيل دخول. يسمح بذلك allow_unchecked_tls في ملف بيانات تسجيل الدخول."
+msgctxt "web.4f60394acb27"
+msgid "The source's server is not trusted: nobody vouches for its certificate, it does not name the server's address, or FFmpeg cannot check that and a login or a key in the address would be sent. allow_unchecked_tls in the login's file permits it."
+msgstr "خادم المصدر غير موثوق: لا أحد يضمن شهادته، أو لا تذكر عنوان الخادم، أو لا يستطيع FFmpeg التحقق من ذلك وكانت ستُرسل بيانات تسجيل دخول أو مفتاح في العنوان. يسمح بذلك allow_unchecked_tls في ملف بيانات تسجيل الدخول."
 
 msgctxt "web.c611758a6379"
 msgid "The source cannot be reached over the network."
