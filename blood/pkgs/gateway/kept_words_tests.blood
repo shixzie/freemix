@@ -1,0 +1,172 @@
+namespace freemix.gateway
+
+// A form that is not carried out gives back what was typed. The fixtures come from `titles_tests.blood` and
+// `inputs_tests.blood`, the hostile text from `titles_kept_tests.blood`.
+
+priv fn kw_answer(res: http.TestRes, status: u16) -> str needs { std.test.Asserts } {
+    let html = res.body_text() ?? ""
+    std.test.assert_eq("status of ${html}", res.status, status)
+    std.test.assert_eq("markup in ${html}", html.contains("<script>alert") || html.contains("alert(\"1\")"), false)
+    html
+}
+
+test "web words: every order with a typed field gives it back when its sign-in has ended, in both languages" {
+    for (path, page, op, typed, en, es) in [
+        ("/action", "/inputs", "rename", "input=3&name=${TKT_SENT}", "Name: ${tkt_typed(TKT_SAFE)}", "Nombre: ${tkt_typed(TKT_SAFE)}"),
+        ("/action", "/inputs", "input-add", "source=bars&name=Gate", "Name: ${tkt_typed("Gate")}", "Nombre: ${tkt_typed("Gate")}"),
+        ("/action", "/inputs", "input-delay", "input=3&delay=12", "Delay in frames: ${tkt_typed("12")}", "Retardo en fotogramas: ${tkt_typed("12")}"),
+        ("/action", "/replay", "replay-save", "name=Goal", "Name: ${tkt_typed("Goal")}", "Nombre: ${tkt_typed("Goal")}"),
+        ("/action", "/replay", "replay-event-name", "event=7&name=Goal", "Name: ${tkt_typed("Goal")}", "Nombre: ${tkt_typed("Goal")}"),
+        ("/action", "/operator", "fade", "ms=750", "Duration (ms): ${tkt_typed("750")}", "Duración (ms): ${tkt_typed("750")}"),
+        ("/action", "/operator", "stream", "slot=4", "Target: ${tkt_typed("4")}", "Destino: ${tkt_typed("4")}"),
+        ("/mixer/action", "/mixer", "mixer-set", "gain=-7.5", "Fader (dB): ${tkt_typed("-7.5")}", "Fader (dB): ${tkt_typed("-7.5")}"),
+        ("/mixer/action", "/mixer/buses", "mixer-group-create", "group-name=Choir", "Group name: ${tkt_typed("Choir")}", "Nombre del grupo: ${tkt_typed("Choir")}"),
+        ("/mixer/action", "/mixer", "mixer-ceiling-set", "output-number=2&ceiling=-3", "Ceiling (dBTP): ${tkt_typed("-3")}", "Techo (dBTP): ${tkt_typed("-3")}"),
+    ] {
+        for (spanish, words) in [(false, en), (true, es)] {
+            let res = ended_form(path, "", "page=${page.replace("/", "%2F")}&op=${op}&${typed}", spanish, true)
+            let html = mix_read(res, spanish)
+            std.test.assert_eq("${op}, status", res.status, 401u16)
+            std.test.assert_eq("${op} in ${html}", html.contains("<p>${words}</p>") && !html.contains("<script>alert"), true)
+            std.test.assert_eq("${op}, said", html.contains(if spanish { "<h1>Esta sesión ha terminado. No se envió nada.</h1>" } else { "<h1>This sign-in has ended. Nothing was sent.</h1>" }), true)
+            // The way to sign in stands beside the words and leads to their page.
+            std.test.assert_eq("${op}, link", html.contains("<a target='_blank' rel='noopener'") && html.contains(" href='${page}?lang=${if spanish { "es" } else { "en" }}&amp;live=0'"), true)
+            std.test.assert_eq("${op}, orders", std.text.count(html, "name='op'"), 0u64)
+        }
+    }
+    // What is only pressed, and what no page sends, gets the short answer.
+    for form in ["op=cut", "op=rename&name=+", "op=record&slot=1", "op=nothing&name=a", "name=a", ""] {
+        let html = mix_read(ended_form("/action", "", form, false, true))
+        assert html.contains("Check your token or sign in again.") && !html.contains("This is what you typed")
+    }
+    for path in ["/logout", "/room/do", "/desk/do", "/titles/preview"] { assert !holds_words(path, "op=rename&name=a") }
+}
+
+test "web words: a title outlasts its sign-in, and only a later press of Save sends it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let changes: Vec<(u64, str)> = [(1, TKT_SENT.clone()), (4, "%2300ff00&a4=7")]
+            let jar = extract(authenticate(server, "director"), COOKIE)
+            let old = page_text(server, "/titles?input=3", jar)
+            let key = scrape(old, "csrf")
+            std.sys.Clock.Test.advance(std.time.seconds(28_801))
+            let html = kw_answer(title_send(server, jar, title_body(old, "title-save", changes)), 401)
+            assert html.contains("<h1>This sign-in has ended. Nothing was sent.</h1>") && html.contains(tkt_typed(TKT_SAFE)) && html.contains(tkt_typed("#00ff00 / 7"))
+            assert html.contains("value='title-review'") && html.contains(">Go on with these words</button>") && std.text.count(html, "name='op'") == 1
+            assert html.contains("href='/titles?lang=en&amp;live=0&amp;input=3'") && !html.contains(key)
+            // Pressed before the sign-in, it is the same page.
+            let early = kw_answer(title_send(server, jar, title_body(html, "title-review", changes)), 401)
+            assert early.contains(tkt_typed(TKT_SAFE)) && early.contains("value='title-review'")
+
+            // Somebody who may not edit titles sees the words, and nothing to press.
+            let viewer = extract(authenticate(server, "read-only"), COOKIE)
+            let look = kw_answer(title_send(server, viewer, title_body(html, "title-review", changes)), 403)
+            assert look.contains("You are signed in as Viewer now") && look.contains(tkt_typed(TKT_SAFE)) && !look.contains("value='title-review'")
+            // Another editor: the words are in the editor, and it is said that they may be somebody else's. Even a Save does not save yet.
+            let other = extract(authenticate(server, "editor"), COOKIE)
+            for body in [title_body(html, "title-review", changes), title_body(old, "title-save", changes)] {
+                let editor = kw_answer(title_send(server, other, body), 403)
+                assert editor.contains("Nothing was sent. You are signed in as Graphics now, and this was typed under another sign-in, perhaps by somebody else.")
+                assert editor.contains(">\n${TKT_SAFE}</textarea>") && editor.contains("value='title-save'") && scrape(editor, "csrf") != key
+                assert TitleProbe.sent().is_empty() && stage_text(1) != TKT_TEXT
+            }
+            let editor = kw_answer(title_send(server, other, title_body(html, "title-review", changes)), 403)
+            std.test.assert_eq("saved", title_send(server, other, title_body(editor, "title-save", changes)).status, 303u16)
+            assert TitleProbe.sent().len() == 1 && stage_text(1) == TKT_TEXT
+        } }
+    }
+}
+
+test "web words: a form of an earlier sign-in is never carried out, and what it held says whose sign-in this is" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
+        provide { Browser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let first = extract(authenticate(server, "editor"), COOKIE)
+            let key = csrf_value(server.call(get("/inputs", first)))
+            let id = freemix.ingress.Authority.snapshot()?.inputs[0].input.value
+            assert act(server, first, key, "revision=0&op=input-add&source=input-${id}&name=Small").status == 303
+            let before = freemix.ingress.Authority.snapshot()?
+            let small = before.inputs[before.inputs.len() - 1].input.value
+            let now = "page=%2Finputs&revision=${before.revision}"
+            let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+            let html = kw_answer(act(server, jar, key, "${now}&op=rename&input=${id}&name=${TKT_SENT}"), 403)
+            assert html.contains("You are signed in as Operator now") && html.contains(tkt_typed(TKT_SAFE)) && std.text.count(html, "name='op'") == 0
+            // An order without words is refused as ever, and a key of nobody opens nothing.
+            assert !kw_answer(act(server, jar, key, "${now}&op=cut"), 403).contains("This is what you typed")
+            assert server.call(post("/action", jar, "csrf=${key}&${now}&op=rename&input=${id}&name=a", "https://evil.test")).body_text()?.contains("Access denied")
+
+            // A look comes back into its form, for whoever may save it.
+            let look = "${now}&op=input-look&input=${small}&opacity=77&crop-x=1&crop-y=2&crop-width=30&crop-height=40"
+            assert !kw_answer(act(server, jar, key, look), 403).contains("value='input-look'")
+            let second = extract(authenticate(server, "editor"), COOKIE)
+            let page = kw_answer(act(server, second, key, look), 403)
+            assert page.contains("You are signed in as Graphics now") && page.contains("name='opacity' type='number' min='0' max='255' required value='77'") && page.contains("value='input-look'")
+            assert freemix.ingress.Authority.snapshot()?.inputs == before.inputs && freemix.ingress.Authority.snapshot()?.revision == before.revision
+            let mine = csrf_value(server.call(get("/inputs", second)))
+            assert scrape(page, "csrf") == mine && scrape(page, "revision") == "${before.revision}"
+            std.test.assert_eq("saved", act(server, second, mine, "${now}&op=input-look&input=${small}&${look_sent(page)}").status, 303u16)
+            let saved = freemix.ingress.Authority.snapshot()?
+            assert saved.inputs[saved.inputs.len() - 1].look is .Some(l) && l.opacity == .Some(77) && l.crop == .Some(freemix.protocol.WireLayerCrop { x: 1, y: 2, width: 30, height: 40 })
+
+            // Ended: the look waits in hidden fields behind a button that is no order.
+            let ended = kw_answer(act(server, "", key, look), 401)
+            assert ended.contains("value='input-look-review'") && ended.contains("<input type='hidden' name='crop-width' value='30'>") && ended.contains("Crop, Width: ${tkt_typed("30")}")
+            for shown in [page, ended] { let _ = wg_check("kept words", shown) }
+        } }
+    }
+}
+
+test "web words: a refused look keeps every field in its form, and a corrected one is saved from there" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
+        provide { Browser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let editor = extract(authenticate(server, "editor"), COOKIE)
+            let key = csrf_value(server.call(get("/inputs", editor)))
+            let of = freemix.ingress.Authority.snapshot()?.inputs[0].input.value
+            assert act(server, editor, key, "revision=0&op=input-add&source=input-${of}&name=Small").status == 303
+            let made = freemix.ingress.Authority.snapshot()?
+            let id = made.inputs[made.inputs.len() - 1].input.value
+            let whole = "crop-x=0&crop-y=0&crop-width=100&crop-height=100&place-x=-5&place-y=0&place-width=960&place-height=540&mask-x=0&mask-y=1&mask-width=320&mask-height=180&mask-invert=yes&opacity=128&camera-pan=-5&camera-tilt=6&camera-zoom=&effect-1=blur&effect-1-1=4&effect-2=levels&effect-2-1=9&effect-2-2=200&effect-3=&effect-3-1=&effect-3-2="
+            let order = "page=%2Finputs&op=input-look&input=${id}"
+            // The mask does not fit into so small a crop.
+            let html = kw_answer(act(server, editor, key, "revision=${made.revision}&${order}&${whole}"), 422)
+            assert html.contains("<h1>Mask: enter four whole numbers") && html.contains("id='again'")
+            // What a browser would send from this page is what was sent, but for the empty effect.
+            std.test.assert_eq("the form", look_sent(html), whole)
+            assert freemix.ingress.Authority.snapshot()?.revision == made.revision
+
+            // Somebody else was faster: said, and the next press counts from what the show is now.
+            assert act(server, editor, key, "revision=${made.revision}&op=rename&input=${of}&name=Moved").status == 303
+            let good = whole.replace("crop-width=100&crop-height=100", "crop-width=640&crop-height=360")
+            let late = kw_answer(act(server, editor, key, "revision=${made.revision}&${order}&${good}"), 409)
+            assert late.contains("State conflict.") && late.contains("Saving it now replaces the look that this input has now.") && look_sent(late) == good
+            let now = freemix.ingress.Authority.snapshot()?
+            assert scrape(late, "revision") == "${now.revision}" && now.inputs[now.inputs.len() - 1].look == made.inputs[made.inputs.len() - 1].look
+            std.test.assert_eq("saved", act(server, editor, key, "revision=${now.revision}&${order}&${look_sent(late)}").status, 303u16)
+            assert freemix.ingress.Authority.snapshot()?.inputs[now.inputs.len() - 1].look is .Some(l) && l.opacity == .Some(128)
+
+            // A field that the form did not have keeps what is saved, so saving from the page takes nothing away.
+            let part = kw_answer(act(server, editor, key, "revision=${now.revision + 1}&${order}&opacity=300"), 400)
+            assert look_sent(part) == good.replace("opacity=128", "opacity=300")
+            // Another order that is refused shows its words, and an input without a look has no form.
+            assert kw_answer(act(server, editor, key, "revision=0&page=%2Finputs&op=rename&input=${id}&name=${TKT_SENT}"), 409).contains("Name: ${tkt_typed(TKT_SAFE)}")
+            let gone = act(server, editor, key, "revision=${now.revision + 1}&page=%2Finputs&op=input-look&input=99&opacity=5")
+            assert gone.status != 303 && !gone.body_text()?.contains("id='again'") && gone.body_text()?.contains("Opacity: ${tkt_typed("5")}")
+        } }
+    }
+}
+
+test "web words: a page with a script waits beside its words instead of loading itself again" {
+    // The page itself is not asked for meanwhile: each sign-in form that is served makes the one in the other tab useless.
+    assert DESK_SCRIPT.contains("if(lapsed&&(await get('/titles/preview/state?id=0')).status===401)return;")
+    assert std.text.count(DESK_SCRIPT, "location.reload()") == 2 && std.text.count(DESK_SCRIPT, "typing()") == 3
+    assert PREVIEW_SCRIPT.contains(".length<4000)return;") && SMALL_FORM_BYTES > 4_000
+    let ctx = Context { path: CLOCKS.clone(), es: false, live: false, csrf: "k", paired: true, deck: true, focus: 0, offset: 0, done: false }
+    let html = mix_read(desk_shell(ctx, ""))
+    assert html.contains(" id='again' hidden") && html.contains("href='/clocks?lang=en&amp;live=0'") && std.text.count(html, "rel='noopener'") == 1
+}

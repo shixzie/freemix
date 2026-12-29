@@ -166,6 +166,33 @@ def run(browser, held):
     wait("the refusal", 10, told)
     check("a refused look says what to correct", told() == "Mask: enter four whole numbers inside the picture that the crop leaves, or leave all four empty.", told())
     check("nothing of it is saved", show.status()["revision"] == revision and seen(close)["look"] == look, json.dumps(seen(close)["look"]))
+    kept = lambda name: page.safe("(document.querySelector('#again [name=\"%s\"]')||{}).value" % name)
+    check("the refused look keeps what was typed in its form", (kept("crop-width"), kept("opacity"), kept("mask-width"), kept("effect-1")) == ("100", "7", "320", "flip"),
+          str((kept("crop-width"), kept("opacity"), kept("mask-width"), kept("effect-1"))))
+    page.run("(()=>{document.querySelector('#again [name=\"crop-width\"]').value=640;document.querySelector('#again [name=\"crop-height\"]').value=360;return 1})()")
+    leave()
+    page.press("#again button[value=input-look]")
+    after("the corrected look", lambda: seen(close)["look"]["opacity"] == 7)
+    check("the corrected look is saved from there, and nothing else of it changed", seen(close)["look"] == dict(look, opacity=7), json.dumps(seen(close)["look"]))
+
+    # The sign-in ends while somebody types: the daemon has forgotten it after a restart.
+    page.open(show.url + "/inputs?lang=en")
+    show.stop()
+    show.start()
+    before, words = rows(), "Gate <b>\"7\"</b> & Co"
+    page.press("#input-new input[name=name]")
+    page.type(words)
+    leave()
+    page.key("Enter")
+    typed = lambda: page.safe("(document.querySelector('#typed .value')||{}).textContent")
+    wait("the page that keeps the words", 10, typed)
+    check("a sign-in that has ended says so and gives back what was typed, as text", typed() == words and "This sign-in has ended. Nothing was sent." in told(), "%r, %r" % (typed(), told()))
+    check("nothing was added", rows() == before)
+    beside = page.run("(()=>{const a=document.querySelector('main a[target=_blank]');return a?a.getAttribute('href'):''})()")
+    check("a way to sign in stands beside it", beside.startswith("/inputs"), beside)
+    # As a new tab of the same browser: the paired device signs in by itself, and the first tab still has the words.
+    page.open(show.url + beside)
+    check("the way leads back to the page", page.run("!!document.getElementById('input-new')"))
     page.clean("after the restart", faults=True)
     return "%d inputs, %d steps at the show" % (len(rows()), 13)
 
