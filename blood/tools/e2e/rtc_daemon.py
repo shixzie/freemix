@@ -1,6 +1,6 @@
 """Real Chromium guests in the real daemon: from the invitation to Program and back. See rtc_daemon.sh."""
 import wave
-from held_line import HeldLine, breaks
+from held_line import HeldLine, breaks, voices
 from rtc_lib import *
 
 RED_BLUE, GREEN_PURPLE = ("R", "B"), ("G", "RB")
@@ -246,7 +246,7 @@ def listen(take, start, end):
 
 
 def stall(held):
-    """The packets of a call over WebRTC stand still now and then. 80 ms are not noticed. 200 ms break the voice, are counted and
+    """The packets of a call over WebRTC stand still now and then, and at the end its microphone gives nothing although it is on. 80 ms are not noticed. 200 ms break the voice, are counted and
     take nothing of what was said: the daemon's count and Program's recording say so, each for itself."""
     (eyes, _), _ = devices()
     mouth = "%s/scale.wav" % WORK
@@ -295,7 +295,20 @@ def stall(held):
     told = next(row for row in ana.lines() if row["guest"]["slot"] == ana.slot)
     check("the operator reads the same count as an agent", told.get("voice_underruns") == breaks(studio)[me], told.get("voice_underruns"))
     studio.cli("record", "stop", "--wait")
-    time.sleep(1)
+    missing = lambda: next(row for row in ana.lines() if row["guest"]["slot"] == ana.slot).get("voice_missing_s")
+    count = breaks(studio)[me]
+    check("while she is heard nothing is missing", not missing(), missing())
+    # The page still thinks that it sends her microphone, and does not put it back.
+    ana.page.run("(async()=>{const s=__peers.at(-1).getSenders().find(s=>s.track&&s.track.kind==='audio');globalThis.__mute=s;await s.replaceTrack(null);s.replaceTrack=()=>Promise.resolve();return 0})()")
+    took = wait("the operator is told that no sound comes from her microphone", 6, missing, 0.1)[1]
+    row = voices(studio)[me]
+    check("after two seconds, and an agent too", took > 1.5 and row["warning"] == "missing" and row["missingSeconds"] >= 2, "%.1f s, %s" % (took, row["missingSeconds"]))
+    ana.share("mic", False)
+    wait("once she switches it off she is not missed any more", 5, lambda: not missing(), 0.1)
+    ana.page.run("delete __mute.replaceTrack;0")
+    ana.share("mic")
+    time.sleep(4)
+    check("switched on again she is heard, and none of it was a break", not missing() and breaks(studio)[me] == count, "missing %s, %d breaks after %d" % (missing(), breaks(studio)[me], count))
     ana.page.clean("Ana's page", faults=True)
     held.remove(studio.stop)
     studio.stop()
