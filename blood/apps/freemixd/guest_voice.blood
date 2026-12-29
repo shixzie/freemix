@@ -13,7 +13,8 @@ namespace freemixd_main
 // So a stall of the network of 90 ms is hardly ever heard. One of 150 ms or more
 // breaks the voice more often than the older buffer did, which the clocks could
 // push to 300 ms, but for a shorter time. 200 ms would win both, and every guest
-// would answer that much later all the time.
+// would answer that much later all the time. `guest_voice_tests` and the stories
+// `stalls` of guest_clock.sh and `stall` of rtc_daemon.sh hold it to that.
 //
 // What waits here has left `MediaLinks`, which drops its own when a permission
 // ends. It goes in the same tick in every case: `adopt_talk_path` and

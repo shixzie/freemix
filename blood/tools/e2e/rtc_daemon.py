@@ -1,4 +1,5 @@
 """Real Chromium guests in the real daemon: from the invitation to Program and back. See rtc_daemon.sh."""
+from held_line import HeldLine, breaks
 from rtc_lib import *
 
 RED_BLUE, GREEN_PURPLE = ("R", "B"), ("G", "RB")
@@ -194,6 +195,52 @@ def stuck(held):
 
 SLIDES = "<title>SLIDES</title><style>body{margin:0;display:flex;height:100vh}div{flex:1}i{position:fixed;left:0;right:0;top:45%;height:9%;background:#fff;animation:a 1s infinite alternate}" \
          "@keyframes a{to{top:55%}}</style><div style='background:#ff0'></div><div style='background:#0ff'></div><i></i>"
+
+
+# The studio is behind another port of this computer, and may not be reached beside it. ICE takes any path that answers.
+DETOUR = """{const P=RTCPeerConnection.prototype,real=P.setRemoteDescription;P.setRemoteDescription=function(d){
+  const sdp=d.sdp.split('\\r\\n').filter(l=>!/^a=candidate:\\S+ \\d+ tcp /i.test(l)).map(l=>/^a=candidate:/.test(l)?l.replace(/ %d typ /,' %d typ '):l).join('\\r\\n');
+  return real.call(this,{type:d.type,sdp});};}0"""
+
+
+def stall(held):
+    """The packets of a call over WebRTC stand still now and then. 80 ms are not noticed, 200 ms break the voice and are counted."""
+    (eyes, mouth), _ = devices()
+    studio = Studio("stall", [5], [])
+    held.append(studio.stop)
+    studio.cli("guest", "open", role="ADMIN")
+    line = HeldLine(studio.rtc, udp=True)
+    held.append(line.stop)
+    browser = Chromium("ana", studio.ca, eyes, mouth)
+    held.append(browser.close)
+    print("browser %s" % browser.version, flush=True)
+    ana = Guest(studio, browser, "Ana")
+    ana.page.run(DETOUR % (studio.rtc, line.port))
+    ana.enter(5)
+    wait("Ana is over WebRTC", 10, lambda: ana.look()["state"] == "connected", 0.2)
+    pair, carried = ana.look().get("pair") or ["", ""], line.carried
+    check("her packets go through the line that can stand still", pair[1].endswith(":%d" % line.port), pair)
+    # The voice's queue comes to rest.
+    time.sleep(20)
+    check("and only there", line.carried - carried > 100_000, "%d bytes" % (line.carried - carried))
+    me = int(ana.id)
+    # By the model of the queue 80 ms never break a voice at 25 pictures a second, 150 ms one time in two and 200 ms always.
+    for ms, times, rest, least in ((80, 5, 3, 0), (150, 3, 12, 0), (200, 3, 12, 2)):
+        before, pictures = breaks(studio)[me], ana.look()["out_video"]["frames"]
+        spans = [(line.hold(ms), time.sleep(rest))[0] for _ in range(times)]
+        count, sent = breaks(studio)[me] - before, ana.look()["out_video"]["frames"] - pictures
+        most = 0 if ms == 80 else 2 * times
+        check("%d stalls of %d ms break the voice %d to %d times" % (times, ms, least, most), least <= count <= most,
+              "%d times, the line stood still for %.0f ms at most" % (count, max((b - a) * 1000 for a, b in spans)))
+        check("and the camera goes on", sent > times * rest * 5, "%d pictures in %d s" % (sent, times * rest))
+    page = ana.look()
+    check("it is still the first connection", page["state"] == "connected" and page["tries"] == 1, ana.told())
+    told = next(row for row in ana.lines() if row["guest"]["slot"] == ana.slot)
+    check("the operator reads the same count as an agent", told.get("voice_underruns") == breaks(studio)[me], told.get("voice_underruns"))
+    ana.page.clean("Ana's page", faults=True)
+    held.remove(studio.stop)
+    studio.stop()
+    return "one guest whose line stands still"
 
 
 def screen(held):
@@ -430,7 +477,7 @@ if __name__ == "__main__":
     held, name = [], sys.argv[1]
     code = 1
     try:
-        line = {"show": show, "stuck": stuck, "screen": screen, "firefox": firefox, "crowd": crowd}[name](held)
+        line = {"show": show, "stuck": stuck, "stall": stall, "screen": screen, "firefox": firefox, "crowd": crowd}[name](held)
         code = 0
     except Failed as why:
         print("FAIL %s: %s" % (name, why), flush=True)
