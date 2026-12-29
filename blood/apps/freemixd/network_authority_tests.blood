@@ -1,0 +1,186 @@
+namespace freemixd_main
+
+// The certificate authority that the login of an rtsps input names.
+
+priv const CAMERA_AUTHORITY: str = "{\"version\":1,\"address\":\"rtsps://127.0.0.1:9000\",\"ca_file\":\"/etc/PLANTED-ca.pem\"}"
+
+test "url authority: an rtsps input whose login names one opens only with an FFmpeg that checks" {
+    provide { ReelHost } { provide { freemix.live_source.Sources.Ffmpeg } {
+        let p = reel_project()?
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        let id = show.inputs[0].id
+        live.roster.secrets = [parse_network_secret("cam-1", std.bytes.of_str(CAMERA_AUTHORITY))?]
+        let refused = try open_network(mut live, id, camera("rtsps://127.0.0.1:9000/6.ts"), false, native_canvas(p)?)
+        assert refused is .Err(e) && e.message.contains("needs an FFmpeg that checks rtsps certificates") && !e.message.contains("PLANTED") && !e.message.contains("127.0.0.1")
+        // What the page of a running daemon says of it, instead of "unsupported".
+        assert refused is .Err(e) && preparation_reason(e) == .CertificateUntrusted
+        assert live.feeds.is_empty()
+        live.roster.tls = AT_CHECKS
+        open_network(mut live, id, camera("rtsps://127.0.0.1:9000/6.ts"), false, native_canvas(p)?)?
+        assert live.feeds.len() == 1
+        live.feeds[0].owner = show.inputs[0].generation
+        live.audio = .Some(freemix.live_audio.LiveAudio.new(p, show)?)
+        let _ = reel_turn(mut live, mut show, p)?
+        let scripts = ReelLog.scripts()
+        assert scripts.any { s => s.contains("option tls_verify '1'\n") && s.contains("option ca_file '/etc/PLANTED-ca.pem'\n") }
+        for run in ReelLog.launched() { assert !"${run}".contains("PLANTED") }
+        assert !std.json.encode(describe_media(live)).contains("PLANTED")
+        close_feed(mut live.feeds[0])
+        live.roster.tls = freemix.types.TlsChecks {}
+        // Without an authority nothing has changed: the input opens and says that nobody checks.
+        open_network(mut live, id, camera("rtsps://127.0.0.1:9000/6.ts", .None), false, native_canvas(p)?)?
+        assert live.feeds.len() == 2 && live.feeds[1].status.notice == .Some("tls_unchecked")
+        close_feed(mut live.feeds[1])
+    } }
+}
+
+/// An FFmpeg that says `known` of its TLS, or none that answers.
+priv layer AuthorityProbe(answers: bool, known: Option<freemix.types.TlsChecks>): freemix.live_sink.Sinks {
+    fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } {
+        if !answers { fail .TooManySinks }
+        freemix.live_sink.SinkCaps { version: "script", x264: true, videotoolbox: true, aac: true, files: true,
+            segments: true, hls: true, rtmp: true, rtmps: true, srt: true, private_options: true, tls: known }
+    }
+    fn open(_spec: freemix.live_sink.SinkSpec) -> freemix.live_sink.SinkHandle fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+    fn push(_handle: freemix.live_sink.SinkHandle, _rgba: [u8], _master: [f32]) -> freemix.live_sink.PushOutcome fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+    fn limited(_handle: freemix.live_sink.SinkHandle, mut into: Vec<f32>) -> bool { false }
+    fn set_ceilings(_rows: [freemix.live_sink.SinkCeiling]) {}
+    fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
+    fn status(_handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+    fn log(_handle: freemix.live_sink.SinkHandle) -> str fails { freemix.live_sink.SinkError } { "" }
+    fn stop(_handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {}
+    fn abort(_handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {}
+    fn reap(_handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkReport fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+}
+
+/// What the daemon keeps after it asked such an FFmpeg. `before` stands for an answer from another time.
+priv fn authority_answer(p: freemix.model.Project, answers: bool, known: Option<freemix.types.TlsChecks>, before: freemix.types.TlsChecks) -> freemix.types.TlsChecks fails { NetworkSecretError } {
+    provide { AuthorityProbe(answers, known) } {
+        let roster = InputRoster { secrets: [parse_network_secret("cam-1", std.bytes.of_str(CAMERA_AUTHORITY))?], tls: before }
+        ask_tls(mut roster, p, false)
+        roster.tls
+    }
+}
+
+test "tls login: the daemon keeps what FFmpeg says that it checks, and no answer means nothing" {
+    let p = default_demo_project()?
+    let nothing = freemix.types.TlsChecks {}
+    let all = freemix.types.TlsChecks { names: true, addresses: true, rtsps: true }
+    for before in [nothing, all] {
+        for says in [all, AT_CHECKS, freemix.types.TlsChecks { names: true, addresses: true }, nothing] { assert authority_answer(p, true, .Some(says), before)? == says }
+        assert authority_answer(p, true, .None, before)? == nothing && authority_answer(p, false, .None, before)? == nothing
+    }
+    assert (InputRoster {}).tls == nothing
+}
+
+test "tls login: FFmpeg is asked where an input, a login or an admission may bring TLS, and not otherwise" {
+    let p = default_demo_project()?
+    let plain = [parse_network_secret("a", std.bytes.of_str(CAMERA_LOGIN))?]
+    let secure = [parse_network_secret("a", std.bytes.of_str(CAMERA_AUTHORITY))?]
+    assert !tls_inputs_possible([], p, false) && !tls_inputs_possible(plain, p, false)
+    assert tls_inputs_possible(secure, p, false) && tls_inputs_possible([], p, true)
+    for (url, may) in [("rtsp://h/a", false), ("https://h/a.ts", true), ("rtmps://h/app", true), ("rtsps://h/a", true)] {
+        let q = p.clone()
+        q.inputs[0].kind = .NetworkStream { config: camera(url, .None) }
+        std.test.assert_eq(url, tls_inputs_possible([], q, false), may)
+    }
+}
+
+/// A login file for this address, with what an address of its scheme takes.
+priv fn tls_login(address: str, field: str, allow: bool) -> NetworkSecret fails { NetworkSecretError } {
+    parse_network_secret("cam-1", std.bytes.of_str("{\"address\":\"${address}\",${field}${if allow { ",\"allow_unchecked_tls\":true" } else { "" }}}"))?
+}
+
+test "tls login: at the start and when it opens again, an input with a login to a server that FFmpeg cannot check is refused and starts nothing" {
+    provide { ReelHost } { provide { freemix.live_source.Sources.Ffmpeg } {
+        let p = reel_project()?
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        let id = show.inputs[0].id
+        let canvas = native_canvas(p)?
+        for (address, path, field) in [
+            ("https://10.0.0.5", "/6.ts", "\"bearer\":\"PLANTED\""), ("https://10.0.0.5", "/6.ts", "\"query\":\"t=PLANTED\"")
+            ("rtmps://10.0.0.5", "/app", "\"stream_key\":\"PLANTED\""), ("rtsps://10.0.0.5", "/6.ts", "\"user\":\"u\",\"password\":\"PLANTED\"")
+        ] {
+            let net = camera("${address}${path}")
+            // An FFmpeg 8 with OpenSSL knows no server by its number.
+            live.roster.tls = AT_CHECKS
+            live.roster.secrets = [tls_login(address, field, false)?]
+            let refused = try open_network(mut live, id, net, false, canvas)
+            assert refused is .Err(e) && preparation_reason(e) == .CertificateUntrusted && e.message.contains("allow_unchecked_tls") &&
+                e.message.contains("9.1 or newer") && !e.message.contains("PLANTED") && !e.message.contains("10.0.0.5")
+            assert live.feeds.is_empty() && ReelLog.launched().is_empty()
+            // With the operator's leave it opens, and says so.
+            live.roster.secrets = [tls_login(address, field, true)?]
+            open_network(mut live, id, net, false, canvas)?
+            assert live.feeds[0].status.notice == .Some("tls_unchecked")
+            // The leave is gone when the input opens again: the login stays here.
+            close_feed(mut live.feeds[0])
+            live.feeds.clear()
+            live.roster.secrets = [tls_login(address, field, false)?]
+            assert (try open_network(mut live, id, net, false, canvas)).is_err() && live.feeds.is_empty()
+            // One that knows numbers too needs no leave and has nothing to say.
+            live.roster.tls = freemix.types.TlsChecks { names: true, addresses: true, rtsps: true }
+            open_network(mut live, id, net, false, canvas)?
+            assert live.feeds[0].status.notice.is_none()
+            close_feed(mut live.feeds[0])
+            live.feeds.clear()
+            // Without a login it plays wherever it is, with the notice.
+            live.roster.tls = freemix.types.TlsChecks {}
+            open_network(mut live, id, camera("${address}${path}", .None), false, canvas)?
+            assert live.feeds[0].status.notice == .Some("tls_unchecked")
+            close_feed(mut live.feeds[0])
+            live.feeds.clear()
+        }
+    } }
+}
+
+test "tls login: an rtmps address whose last word may be a key is refused without a login too, and a login file gives leave" {
+    let id = freemix.types.InputId { value: 3 }
+    let leave = [parse_network_secret("cam-1", std.bytes.of_str("{\"address\":\"rtmps://10.0.0.5\",\"allow_unchecked_tls\":true}"))?]
+    let none = [parse_network_secret("cam-1", std.bytes.of_str("{\"address\":\"rtmps://10.0.0.5\"}"))?]
+    let all = freemix.types.TlsChecks { names: true, addresses: true, rtsps: true }
+    for word in [camera("rtmps://10.0.0.5/app/PLANTED", .None), camera("rtmps://10.0.0.5/app/PLANTED")] {
+        let refused = try network_access(none, id, word, AT_CHECKS)
+        assert refused is .Err(e) && preparation_reason(e) == .CertificateUntrusted && e.message.contains("may be a stream key") &&
+            e.message.contains("cannot tell the right server from another") && e.message.contains("allow_unchecked_tls") &&
+            !e.message.contains("PLANTED") && !e.message.contains("10.0.0.5")
+        assert network_access(none, id, word, all)? is .Some(_)
+    }
+    assert network_access(leave, id, camera("rtmps://10.0.0.5/app/PLANTED"), AT_CHECKS)? is .Some(a) && a.allow_unchecked
+    assert network_access(none, id, camera("rtmps://10.0.0.5/app", .None), AT_CHECKS)? is .Some(_) && network_access(none, id, camera("rtmp://10.0.0.5/app/PLANTED", .None), AT_CHECKS)? is .None
+}
+
+test "tls login: at launch such an input alone stays offline and says why once, and the show starts" {
+    provide { InputTestHost, CountedReader } {
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 16, height: 16 }
+        // A login for a server that FFmpeg cannot check, a word that may be a key, and a camera that needs no check.
+        p.inputs[0].kind = .NetworkStream { config: camera("https://10.0.0.5/6.ts") }
+        p.inputs[1].kind = .NetworkStream { config: camera("rtmps://10.0.0.6/app/PLANTED", .None) }
+        p.inputs[2].kind = .NetworkStream { config: camera("rtsp://10.0.0.7/cam", .None) }
+        let ids = [p.inputs[0].id.value, p.inputs[1].id.value, p.inputs[2].id.value].to_vec()
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        let config = freemix.daemon_arguments.DaemonConfig.new("show")
+        config.network_inputs = ids.clone()
+        live.roster.tls = AT_CHECKS
+        live.roster.secrets = [tls_login("https://10.0.0.5", "\"bearer\":\"PLANTED\"", false)?]
+        prepare_inputs(mut live, mut show, p, config)?
+        assert ReaderLog.opened() == 1 && live.feeds.len() == 1 && live.feeds[0].id == p.inputs[2].id
+        let report = describe_media(live)
+        for id in [ids[0], ids[1]] { assert report.inputs.any { row => row.input == id && row.state == "failed" && row.offline == .Some(.CertificateUntrusted) } }
+        assert live.refused_inputs.len() == 2 && live.refused_inputs[0].contains("input ${ids[0]}: its login") && live.refused_inputs[1].contains("input ${ids[1]}: the last word")
+        for words in live.refused_inputs { assert words.contains("allow_unchecked_tls") && words.contains("stays offline") && !words.contains("PLANTED") && !words.contains("10.0.0.") }
+        // It is not tried again by itself, and the log has said it.
+        refresh_roster(mut live, show, p, native_canvas(p)?)
+        assert ReaderLog.opened() == 1 && live.refused_inputs.len() == 2 && (live.inactive_inputs.filter { row => row.input == ids[0] }).len() == 1
+        // A login file for another address is a fault of the command line, and still stops the start.
+        let next = test_roster(p)?
+        next.roster.tls = AT_CHECKS
+        next.roster.secrets = [tls_login("https://10.0.0.9", "\"bearer\":\"PLANTED\"", false)?]
+        let again = freemix.engine.from_project(p)?
+        assert (try prepare_inputs(mut next, mut again, p, config)) is .Err(e) && e.message.contains("belongs to another address")
+    }
+}

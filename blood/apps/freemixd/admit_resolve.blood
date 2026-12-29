@@ -6,12 +6,13 @@ namespace freemixd_main
 priv const MAX_ADMITTED_FILES: u64 = 256
 
 @derive(Copy, Eq, Show)
-priv enum AdmissionFault { Address, Login, Omt, NoDirectory, NotListed, Several, Taken, Camera, Sound, Screen, MacScreen, NoFolder, Outside, Missing, NoMedia, TooMany, Store }
+priv enum AdmissionFault { Address, Login, Unchecked, Omt, NoDirectory, NotListed, Several, Taken, Camera, Sound, Screen, MacScreen, NoFolder, Outside, Missing, NoMedia, TooMany, Store }
 
 priv fn admission_fault_text(f: AdmissionFault) -> str {
     match f {
         .Address => "this address cannot be opened as a plain network source"
         .Login => "the login is not known here, or its file is missing, open to others, or for another address"
+        .Unchecked => "a login, or the last word of an rtmps address, which may be a key, would go to a server that FFmpeg cannot check: give the server's name instead of its number, install a newer FFmpeg, or allow it in a login's file"
         .Omt => "an OMT source needs the numeric address and port of one machine"
         .NoDirectory => "a sender is found by name only on the server of --omt-discovery; give its IP:PORT instead"
         .NotListed => "the discovery server lists no sender with this name"
@@ -110,7 +111,7 @@ priv fn admitted_screen(config: freemix.model.ScreenCaptureConfig) -> freemix.de
 
 /// May read files and run the platform's listing tools: for a worker, or
 /// before the show starts.
-priv fn resolve_admission(name: str, source: freemix.protocol.AdmissionSource, folders: Vec<str>, secrets: Vec<NetworkSecret>, bundle: str, mac: bool) -> AdmissionFound
+priv fn resolve_admission(name: str, source: freemix.protocol.AdmissionSource, folders: Vec<str>, secrets: Vec<NetworkSecret>, bundle: str, mac: bool, tls: freemix.types.TlsChecks) -> AdmissionFound
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { AdmissionFault } {
     let found = AdmissionFound { kind: admission_kind(source) }
     let id = freemix.types.InputId { value: 1 }
@@ -119,7 +120,7 @@ priv fn resolve_admission(name: str, source: freemix.protocol.AdmissionSource, f
             let .Some(kind) = found.kind else { fail AdmissionFault.Address }
             let net = admission_network(kind)?
             if (listener && !net.url.starts_with("srt://")) || net.url.ends_with("/omt") && net.url.starts_with("tcp://") { fail AdmissionFault.Address }
-            let _ = network_access(secrets.view_of(), id, net) catch { _ => fail AdmissionFault.Login }
+            let _ = network_access(secrets.view_of(), id, net, tls) catch { e => fail (if e.offline == .Some(.CertificateUntrusted) { AdmissionFault.Unchecked } else { AdmissionFault.Login }) }
         }
         .Login { file } => {
             if !freemix.model.credential_name_is_valid(name) { fail AdmissionFault.Login }

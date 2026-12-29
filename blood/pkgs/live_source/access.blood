@@ -6,6 +6,8 @@ namespace freemix.live_source
 /// Has no Show: everything here is a secret. Which fields fit depends on the URL's scheme.
 @derive(Eq)
 pub struct Access {
+    /// What the installed FFmpeg checks of a TLS server. It has no default, so that nobody hands out a login without asking.
+    pub checks: freemix.types.TlsChecks
     /// With `password`, for rtsp (basic or digest), http (basic) and rtmp (Adobe or Limelight).
     pub user: Option<str> = .None
     pub password: Option<str> = .None
@@ -19,7 +21,8 @@ pub struct Access {
     /// srt, 10 to 79 characters.
     pub passphrase: Option<str> = .None
     pub stream_id: Option<str> = .None
-    /// Certificates to trust instead of the system's: an absolute path of a PEM file.
+    /// Certificates to trust instead of the system's: an absolute path of a PEM file. With rtsps an FFmpeg up to 7.1 takes it
+    /// and checks nothing, so whoever opens such a source asks `TlsChecks.rtsps` of `freemix.live_sink` first.
     pub ca_file: Option<str> = .None
     /// Send the login although `tls_unchecked` holds, so to whoever answers.
     pub allow_unchecked: bool = false
@@ -37,12 +40,9 @@ priv fn is_playlist(url: str) -> bool {
     url.starts_with("http") && (path.ends_with(".m3u8") || path.ends_with(".m3u"))
 }
 
-/// Whether some of the media crosses TLS connections whose certificates FFmpeg does not check.
-///
-/// FFmpeg 7.1's rtsp reader hands no TLS option to its connection (`map_to_opts` in rtsp.c), and its hls
-/// reader hands none to those for further playlists, keys and segments (`ffio_copy_url_options` in
-/// aviobuf.c). Both accept any certificate there.
-pub fn tls_unchecked(url: str) -> bool { url.starts_with("rtsps://") || (url.starts_with("https://") && is_playlist(url)) }
+/// Whether FFmpeg would talk to some server of this address without checking that it is the one that was asked for. `checks`
+/// is what the installed FFmpeg can do; who does not know it says `TlsChecks {}`, and then nothing over TLS is checked.
+pub fn tls_unchecked(url: str, checks: freemix.types.TlsChecks) -> bool { !checks.allows(url) }
 
 /// Printable, without spaces.
 priv fn visible(s: str, limit: u64) -> bool {
@@ -50,6 +50,9 @@ priv fn visible(s: str, limit: u64) -> bool {
     for i in 0..s.len() { if s.byte(i) <= ' ' || s.byte(i) == 127 { return false } }
     true
 }
+
+/// Whether a server would learn something that lets it in elsewhere. The certificate authority is no secret, and srt has no TLS.
+priv fn has_login(a: Access) -> bool { a.user.is_some() || a.bearer.is_some() || a.query.is_some() || a.key.is_some() }
 
 /// Whether `check_spec` takes this login for this URL.
 pub fn access_fits(url: str, a: Access) -> bool {
@@ -65,9 +68,15 @@ pub fn access_fits(url: str, a: Access) -> bool {
     if a.key is .Some(k) && (!visible(k, 512) || k.contains("#") || k.contains("?") || k.contains("/") || !rtmp) { return false }
     if a.passphrase is .Some(p) && (!visible(p, 79) || p.len() < 10 || scheme != "srt") { return false }
     if a.stream_id is .Some(i) && (!visible(i, 512) || scheme != "srt") { return false }
-    if a.ca_file is .Some(f) && (!clean(f, 4096) || !f.starts_with("/") || !(scheme == "https" || scheme == "rtmps")) { return false }
-    let login = a.user.is_some() || a.bearer.is_some() || a.query.is_some()
-    !login || a.allow_unchecked || !tls_unchecked(url)
+    if a.ca_file is .Some(f) && (!clean(f, 4096) || !f.starts_with("/") || !(scheme == "https" || scheme == "rtmps" || scheme == "rtsps")) { return false }
+    !has_login(a) || a.allow_unchecked || a.checks.takes_login(url)
+}
+
+/// Whether what the address itself may hold can go to its server. Without `access` nobody said what FFmpeg checks, so
+/// nothing is, and nobody gave leave.
+pub fn address_fits(url: str, access: Option<Access>) -> bool {
+    if !freemix.types.holds_login(url) { return true }
+    if access is .Some(a) { a.allow_unchecked || a.checks.takes_login(url) } else { freemix.types.TlsChecks {}.takes_login(url) }
 }
 
 /// Every byte but letters, digits and `-._~` as `%XX`.
@@ -128,7 +137,7 @@ priv fn may_be_playlist(spec: SourceSpec) -> bool { spec.input is .Url(url) && u
 priv fn leaks_login(spec: SourceSpec) -> bool {
     let .Url(url) = spec.input else { return false }
     let .Some(a) = spec.access else { return false }
-    url.starts_with("https://") && !a.allow_unchecked && (a.user.is_some() || a.bearer.is_some() || a.query.is_some())
+    url.starts_with("https://") && !a.allow_unchecked && has_login(a)
 }
 
 /// Options of FFmpeg's demuxer and protocol for this URL, by name and plain value.
@@ -242,3 +251,7 @@ priv fn url_input(mut args: Vec<str>, url: str, allowed: str, listed: bool) {
     pair(mut args, "-f", "concat")
     pair(mut args, "-i", "pipe:0")
 }
+
+/// What the source was told of its FFmpeg. Without a login nobody had to say, and then the operator hears that nothing is
+/// checked.
+priv fn known_checks(spec: SourceSpec) -> freemix.types.TlsChecks { if spec.access is .Some(a) { a.checks } else { freemix.types.TlsChecks {} } }

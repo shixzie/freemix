@@ -1,0 +1,82 @@
+namespace freemix.live_source
+
+// A login goes only to a server that FFmpeg checks. Every row is one installed FFmpeg and one way to name the server.
+
+priv const NAMED: str = "cam.test"
+priv const NUMBERED: str = "10.0.0.5"
+
+/// The logins that an address of this scheme takes, each alone.
+priv fn logins(scheme: str, checks: freemix.types.TlsChecks) -> Vec<(str, Access)> {
+    let out: Vec<(str, Access)> = [("user", Access { checks, user: .Some("u"), password: .Some("p") }), ("query", Access { checks, query: .Some("token=t") })]
+    if scheme == "https" { out.push(("bearer", Access { checks, bearer: .Some("b") })) }
+    if scheme == "rtmps" { out.push(("key", Access { checks, key: .Some("k3y") })) }
+    out
+}
+
+/// Whether a source with this login opens, first as it is and then with the operator's leave.
+priv fn opens(url: str, access: Access) -> (bool, bool) {
+    let spec = SourceSpec { input: .Url(url.clone()), video: .Some(SMALL), audio: true, access: .Some(access.clone()) }
+    let first = (try check_spec(spec)).is_ok()
+    if spec.access is .Some(a) {
+        let free = a.clone()
+        free.allow_unchecked = true
+        spec.access = .Some(free)
+    }
+    (first, (try check_spec(spec)).is_ok())
+}
+
+priv fn judge_row(what: str, checks: freemix.types.TlsChecks, host: str, https: bool, rtmps: bool, rtsps: bool, rtsps_login: bool)
+    needs { std.test.Asserts } {
+    for (scheme, path, checked) in [("https", "/a.ts", https), ("rtmps", "/app", rtmps), ("rtsps", "/a", rtsps), ("https", "/a.m3u8", false)] {
+        let url = "${scheme}://${host}${path}"
+        let takes = if scheme == "rtsps" { rtsps_login } else { checked }
+        for (name, access) in logins(scheme, checks) { std.test.assert_eq("${what} ${url} ${name}", opens(url, access), (takes, true)) }
+        // Without a login it always opens, and the operator hears that nobody checks.
+        std.test.assert_eq("${what} ${url}", opens(url, Access { checks, ca_file: .Some("/ca.pem") }), (true, true))
+        assert tls_unchecked(url, checks) == !checked
+    }
+}
+
+test "tls login: with an OpenSSL FFmpeg up to 7.1 no login goes over TLS, whether the server has a name or a number" {
+    for host in [NAMED, NUMBERED] { judge_row("7.1 OpenSSL", freemix.types.TlsChecks {}, host, false, false, false, false) }
+}
+
+test "tls login: with an OpenSSL FFmpeg 8 a login goes to a server given by name and to none given by number, and over rtsps, where a camera can redirect to a number, to none" {
+    let checks = freemix.types.TlsChecks { names: true, rtsps: true }
+    judge_row("8.1 OpenSSL", checks, NAMED, true, true, true, false)
+    judge_row("8.1 OpenSSL", checks, NUMBERED, false, false, false, false)
+}
+
+test "tls login: with an FFmpeg that compares numbers too a login goes to both, but never to a playlist's servers" {
+    for host in [NAMED, NUMBERED] {
+        judge_row("9.1", CHECKS_ALL, host, true, true, true, true)
+        judge_row("7.1 GnuTLS", freemix.types.TlsChecks { names: true, addresses: true }, host, true, true, false, false)
+    }
+}
+
+test "tls login: the last word of an rtmps address may be a key, so it goes only to a server that FFmpeg checks, or with leave" {
+    let nothing = freemix.types.TlsChecks {}
+    let eight = freemix.types.TlsChecks { names: true, rtsps: true }
+    for (url, checks, first) in [
+        ("rtmps://cam.test/app/word", nothing, false), ("rtmps://cam.test/app/word/", nothing, false), ("rtmps://cam.test/app/word", eight, true)
+        ("rtmps://10.0.0.5/app/word", eight, false), ("rtmps://10.0.0.5/app/word", CHECKS_ALL, true)
+        // An application alone is no key, and nobody promised anything for rtmp.
+        ("rtmps://cam.test/app", nothing, true), ("rtmp://cam.test/app/word", nothing, true), ("https://cam.test/app/word", nothing, true), ("rtsps://cam.test/app/word", nothing, true)
+    ] {
+        std.test.assert_eq("${url} ${checks}", opens(url, Access { checks }), (first, true))
+        // Who names no login has not said what FFmpeg checks either.
+        let bare = SourceSpec { input: .Url(url.clone()), video: .Some(SMALL), audio: true }
+        std.test.assert_eq("${url}, not told", (try check_spec(bare)).is_ok(), !(url.starts_with("rtmps://") && url.contains("/word")))
+    }
+}
+
+test "tls login: an address without TLS is not judged, and a source that was not told what FFmpeg checks says that nothing is" {
+    let nothing = freemix.types.TlsChecks {}
+    for url in ["http://h/a.ts", "rtsp://h/a", "rtmp://h/app"] {
+        assert opens(url, Access { checks: nothing, user: .Some("u"), password: .Some("p") }) == (true, true) && !tls_unchecked(url, nothing)
+    }
+    let spec = SourceSpec { input: .Url("https://cam.test/a.ts"), audio: true }
+    assert known_checks(spec) == nothing
+    spec.access = .Some(Access { checks: CHECKS_ALL, ca_file: .Some("/ca.pem") })
+    assert known_checks(spec) == CHECKS_ALL
+}

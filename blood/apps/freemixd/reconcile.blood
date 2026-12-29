@@ -63,10 +63,7 @@ priv fn refresh_roster(mut live: MediaState, show: freemix.engine.ShowState, pro
         let ticket = input_ticket(input)
         if input.lifecycle.closed || live.roster.owners.contains(ticket) { continue }
         let .Some(row) = project.input(input.id) else { continue }
-        if (try register_input(mut live, show, row, ticket, canvas, project.settings.video)) is .Err(error) {
-            if !live.roster.owners.contains(ticket) { live.roster.owners.push(ticket) }
-            live.inactive_inputs.push(offline_status(input.id, "source", preparation_reason(error)))
-        }
+        if (try register_input(mut live, show, row, ticket, canvas, project.settings.video)) is .Err(error) { leave_offline(mut live, ticket, error) }
     }
     live.roster.generation = show.input_generation
     live.program = .None

@@ -697,6 +697,7 @@ priv fn check_spec(spec: SourceSpec) fails { SourceError } {
             if protocols(url) is .None { fail SourceError.InvalidSpec }
             if spec.web_proxy is .Some(p) && !proxy_fits(url, p) { fail SourceError.InvalidSpec }
             if spec.access is .Some(a) && !access_fits(url, a) { fail SourceError.InvalidSpec }
+            if !address_fits(url, spec.access) { fail SourceError.InvalidSpec }
             if spec.srt_listener && !url.starts_with("srt://") { fail SourceError.InvalidSpec }
         }
         .Device(_) => {
