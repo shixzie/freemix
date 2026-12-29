@@ -32,7 +32,7 @@ untested. On Linux the CPU still draws every picture that goes on air.
 
 ## Simulated quick start
 
-With the Blood toolchain 0.0.23 on `PATH`:
+With the Blood toolchain 0.0.26 on `PATH`:
 
 ```sh
 cd blood

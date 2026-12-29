@@ -2,7 +2,7 @@
 
 FreeMix is a live production system targeting the
 vMix 29 Pro/Max feature surface, frozen at protocol **2.201** and project/preset schema
-**119** (exact current versions, no legacy migrations). Everything here is Blood `0.0.23`
+**119** (exact current versions, no legacy migrations). Everything here is Blood `0.0.26`
 (Anomaly, pre-alpha).
 
 For the architecture, the end-to-end flows and what is and is not covered, see [`../docs/blood-architecture.md`](../docs/blood-architecture.md).
@@ -14,7 +14,7 @@ What only people and real devices can prove is in [CERTIFICATION.md](CERTIFICATI
 - Blood toolchain on `PATH`:
   ```sh
   export PATH="$HOME/.blood/bin:$PATH"
-  blood --version   # 0.0.23, store vintage #ce5d0f30
+  blood --version   # 0.0.26, store vintage #33f2e756
   ```
 - Clang 16+ (platform linker/toolchain requirement).
 - `wasm-ld` only for the Wasm build: `/usr/bin/wasm-ld` on Linux, or set `BLOOD_WASM_LD`

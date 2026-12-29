@@ -1,6 +1,6 @@
-# FreeMix in Blood — Agent Playbook (v0.0.23)
+# FreeMix in Blood — Agent Playbook (v0.0.26)
 
-Read this whole file before writing a single `.blood` line. Everything in the snippets below has been executed and passed on `blood 0.0.19`; the tree itself is checked, tested and built with 0.0.23, and what changed since is under "What 0.0.23 refuses".
+Read this whole file before writing a single `.blood` line. Everything in the snippets below has been executed and passed on `blood 0.0.19`; the tree itself is checked, tested and built with 0.0.26, and what changed since is under "What 0.0.26 refuses" and "What 0.0.23 refuses".
 
 ## Non-negotiable rules
 
@@ -62,16 +62,36 @@ If you have a checkout of Blood's own source, use it as a READ ONLY reference (n
 - Skill references: `skills/blood/references/{language,errors,traps}.md`
 - Working examples you can copy patterns from: `pkg/verify/*_tests.blood`, `std/json_derive_tests.blood`, `std/cli/cli_tests.blood`, `std/tasks_*_tests.blood`, `std/draw_tests.blood`, `pkg/http/derive_api_tests.blood`.
 
+## What 0.0.26 refuses (0.0.23 took it)
+
+- A package that is used and not in `deps` or `test_deps`, also one that is only named by its full path (`undeclared_dep`).
+- An element's field that is kept as an owner while the element is only borrowed: `fail E { name: item.name }` with `let item = list.items[i]`, `[bad.0]` with `for bad in ...`, `.Some(sample.server)` with `x is .Some(sample)` (`view_escapes`, `moved_read_param`). Write `.clone()` at that place.
+- In generic code, writing `draft` with a value that a caller's closure made from `draft` (`cannot_mutate_immutable_borrow`): the value may hold a view of it. Add the bound `std.Storable` to its type parameter.
+- The rights of a `main` whose package another member depends on (`service_wiring`: "provide it at the root"). A second program that needs a program's code stands in the same package, in a file with a namespace of its own (`apps/freemix-studio/rejoin_probe.blood`), and its entry in `tools/package/programs.tsv`.
+- A `Grant` in `workspace.blood` for a package that any member lists itself.
+- One store for two workspace folders (exit 2).
+
+## What 0.0.26 does differently without a message
+
+- It takes a store of 0.0.23 and changes it; 0.0.23 cannot read it afterwards. Give each version stores of its own.
+- `blood test --list` only lists. 0.0.23 also prepared the tests and named those it would refuse; nothing in 0.0.26 does that without running them.
+- `{ NAME }` in a pattern always binds a new local, also when a `const` has that name. Write `{ NAME: NAME }` to compare.
+- A file that may not be touched can answer `IoKind.NotPermitted` beside `.Denied`: ask for both. The `http` client answers `RequestError.PrivateAddress` for a refused private address.
+
+## What `check` does not see
+
+A fault in a helper that `needs` a service can show only once a test provides the service: `check` passes and `test` says `refused`. A refused test is not a failed one. Read the last line of a suite: `refused` above the six tests that are refused by design is red.
+
 ## What 0.0.23 refuses (0.0.19 took it)
 
 - A name bound by a pattern cannot be changed: `if x is .Some(p) { p.n = 1 }` is refused. Write `if x is .Some(q) { let p = q` and put it back with `x = .Some(p)`. It was a copy before, too.
 - `f(mut g()?)`: a `mut` argument must be a place. Bind the value first.
 - A `priv` field of another package's struct. Add a `pub fn` to the package that owns it.
-- A method on a type whose package is not in `deps` or `test_deps` ("no method `.x` on ..."). `check` finds this; it does not find a package that is only named by its full path, `quality.sh` does.
+- A method on a type whose package is not in `deps` or `test_deps` ("no method `.x` on ...").
 - A layer that a function other than `main` provides, when its code reaches a std function with a private service inside (`service_wiring`, at build time only, not in `check`). `std.sys.actions_dir` is one; `freemix.process.SpawnDirSys` is our way round it.
 - `check` passing does not mean that a program builds. Build the one you touched.
 
-## What 0.0.23 does differently without a message
+## What 0.0.23 does differently without a message (not measured again with 0.0.26)
 
 - Nothing is inlined across object files unless it says `@inline(always)`; plain `@inline` is only a hint inside one object. A small function that a pixel or sound loop calls needs `@inline(always)`. Functions of `std` cannot be marked by us: in such loops use `freemix.types.f32x8_min` and the others of `pkgs/types/lanes.blood`, not `std.simd.*.min`, `max`, `wrapping_*`. `select`, the operators, `load`, `store` and `splat` cost nothing. Measure a changed loop with `tools/e2e/perf_show.sh` and a `--release` daemon.
 - The `http` server drives a listener itself (io_uring) when the network layer gives it a socket number. A layer that adds something above the socket, such as `SecureNet` with TLS, must answer `.None` from `native_fd`, or the server reads and writes past it in plain text.
