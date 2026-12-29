@@ -89,11 +89,13 @@ def reference_edits(plan, show, screens):
     for fit, corner in [("Fit", bytes(3)), ("Fill", C)]:
         settings = dict(width=1620, height=1920, fit=fit)
         d.agent("scenes.setReference", dict(scene, **settings), "edit")
-        need(d.agent("scenes.layers", scene).get("reference") == settings, f"missing {fit} on readback")
+        got = d.agent("scenes.layers", scene).get("reference", "missing")
+        need(got == settings, f"{fit} on readback: reference is {got!r}, not {settings}")
         displays(d, corner, B)
     d.agent("scenes.clearReference", scene, "edit")
     # The tool's schema promises the field: null is a scene without a reference size.
-    need(d.agent("scenes.layers", scene).get("reference", "missing") is None, "clearReference did not restore absolute pixels")
+    left = d.agent("scenes.layers", scene).get("reference", "missing")
+    need(left is None, f"clearReference did not restore absolute pixels: reference is {left!r}, not null")
     displays(d)
     d.stop()
     print("PASS Fit, Fill and clearReference on clean and guided displays", flush=True)

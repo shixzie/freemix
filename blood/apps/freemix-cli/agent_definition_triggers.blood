@@ -37,7 +37,7 @@ priv struct AdTrigger {
     /// `disabled`, `held` until an operator arms it, `armed` or `stopped`.
     state: str
     /// Why it cannot be armed.
-    issue: Option<str>
+    issue: Option<str> = .None
 }
 
 @derive(std.Json)

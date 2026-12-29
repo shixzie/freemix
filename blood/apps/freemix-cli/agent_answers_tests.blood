@@ -5,6 +5,8 @@ namespace freemix_cli_main
 // that record writes again has to fit the schema. A field that the record leaves out
 // when it is empty, but that the schema promises, is missing then. A field that the
 // record writes and the schema does not know, or a null that it forbids, is named too.
+// The full answer has to bring back every field, also those that may be left out: one
+// that is spelt differently in the record is lost on the way.
 //
 // Not seen here: a field with `omit_empty` that the schema does not know at all, for
 // an empty one is never written. Such a field needs a sample of its own, or no
@@ -52,8 +54,9 @@ priv fn aas_any(name: str) -> std.json.Value {
 }
 
 priv fn aas_required(schema: std.json.Value, name: str) -> bool {
-    let .Some(required) = schema.get_view("required") else { return false }
-    for i in 0..required.len() { if (required.at(i) catch { _ => .Null }).as_str() == .Some(name.clone()) { return true } }
+    if schema.get_view("required") is .Some(required) && required is .List { items } {
+        for i in 0..items.len() { if items.get(i).as_str() == .Some(name.clone()) { return true } }
+    }
     false
 }
 
@@ -73,7 +76,7 @@ priv fn aas_object(schema: std.json.Value, kind: AasKind) -> std.json.Value {
 priv fn aas_value(schema: std.json.Value, name: str, kind: AasKind) -> std.json.Value {
     let .Some(kinds) = schema.get_view("type") else { return aas_any(name) }
     if kind != .Full && kinds.is_array() { return .Null }
-    let first = if kinds.is_array() { kinds.at(0) catch { _ => .Null } } else { kinds.clone() }
+    let first = if kinds is .List { items } { items.get(0).clone() } else { kinds.clone() }
     let what = first.as_str() ?? ""
     match what {
         "object" => aas_object(schema, kind),
@@ -245,10 +248,12 @@ test "agent answers: the record of every tool writes what its schema promises, f
         let own = agent_answer_fields(spec.path)
         if own.is_empty() || AAS_BY_HAND.to_vec().contains(spec.path) { continue }
         let schema = aas_schema(own)
+        // The same without a field that may be left out.
+        let strict = aas_schema(std.text.replace(own, "?:", ":"))
         for kind in AAS_KINDS {
             let sent = aas_value(schema, "", kind)
             std.r#test.assert_eq("${spec.path}, the ${kind} answer that was made", agt_misfit(schema, sent, "sent"), "")
-            let why = aas_told(schema, (try aas_answer(spec.path, sent)))
+            let why = aas_told(if kind == .Full { strict.clone() } else { schema.clone() }, (try aas_answer(spec.path, sent)))
             if !why.is_empty() { agent_problem(mut bad, spec.path, "${kind}: ${why}") }
         }
         ran += 1
@@ -259,14 +264,17 @@ test "agent answers: the record of every tool writes what its schema promises, f
 
 test "agent answers: a row that goes out without its nulls fits its schema" {
     let bad: Vec<str> = []
+    let ran: u64 = 0
     for row in AAS_LEAN_ROWS {
         let schema = aas_schema(agent_answer_fields(row.0)).get("properties")?.get(row.1)?.get("items")?
         for kind in AAS_KINDS {
             let why = aas_told(schema, (try aas_lean_row(row.0, aas_value(schema, "", kind))))
             if !why.is_empty() { agent_problem(mut bad, row.0, "${kind} row: ${why}") }
+            ran += 1
         }
     }
     agent_none("rows against their schemas", bad)
+    std.r#test.assert_eq("rows that were read, three of each of five lists", ran, 15)
 }
 
 test "agent answers: receipts fit the schema of a change" {
