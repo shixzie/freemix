@@ -95,7 +95,7 @@ priv fn agent_production_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_cue_write("cues.reset", "Return a cue list to its start, for example to clear invalid_cursor. Its running automation ends."))
     out.push(agent_cue_write("cues.confirm", "Start the timers that a daemon restart or cues.hold put on hold, shown as confirm in cues.list. ${AGENT_CUE_AIR} ${rights}"))
 
-    out.push(agent_production_read("clocks.list", "Read up to ${freemix.protocol.MAX_CLOCK_DESK_PAGE} production clocks, their values and fingerprints, show tempo, pending launches and clip grid.", .Viewer, [
+    out.push(agent_production_read("clocks.list", "Read up to ${freemix.protocol.MAX_CLOCK_DESK_PAGE} production clocks, their values and fingerprints, show tempo, pending launches and clip grid. A clip grid voice is held while it stands on a frame that was scrubbed to.", .Viewer, [
         agent_param("offset", .Int { low: 0, high: freemix.protocol.MAX_CLOCK_DESK_CLOCKS.to_i64() }, "Position of the first clock, from next_offset. Default 0. Start again when the revision changes between pages.", true),
         agent_param("check_zones", .Flag, "True reads the server's time zone files again. zone_changes lists the zones whose rules changed since the show saved them. Needs a Graphics or Admin token.", true),
     ]))

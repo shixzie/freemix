@@ -2,7 +2,7 @@
 
 FreeMix is a live production system targeting the
 vMix 29 Pro/Max feature surface, frozen at protocol **2.201** and project/preset schema
-**119** (exact current versions, no legacy migrations). Everything here is Blood `0.0.23`
+**119** (exact current versions, no legacy migrations). Everything here is Blood `0.0.26`
 (Anomaly, pre-alpha).
 
 For the architecture, the end-to-end flows and what is and is not covered, see [`../docs/blood-architecture.md`](../docs/blood-architecture.md).
@@ -14,7 +14,7 @@ What only people and real devices can prove is in [CERTIFICATION.md](CERTIFICATI
 - Blood toolchain on `PATH`:
   ```sh
   export PATH="$HOME/.blood/bin:$PATH"
-  blood --version   # 0.0.23, store vintage #ce5d0f30
+  blood --version   # 0.0.26, store vintage #33f2e756
   ```
 - Clang 16+ (platform linker/toolchain requirement).
 - `wasm-ld` only for the Wasm build: `/usr/bin/wasm-ld` on Linux, or set `BLOOD_WASM_LD`
@@ -52,8 +52,8 @@ blood/
 ```
 
 **Do not delete `pkgs/_deps`.** It is a non-library anchor package that keeps
-`package.lock` and the workspace `http` transitive grants
-(`schedule`/`tls.io`) valid. `tls` has no grant: packages list it themselves, with `caps: [.Fs]`. It is not workspace code you call, but removing it
+`package.lock` and the workspace's `http` grant (`schedule`) valid, and gives `tls` and `tls.io` their rights: a package
+that some member lists itself may have no grant. It is not workspace code you call, but removing it
 invalidates the dependency lock and capability grants. The compiler keeps stores and packages outside the
 tree, in `BLOOD_CACHE_DIR` or its default cache folder, and frees nothing there by itself unless `BLOOD_CACHE_MAX_GB` is
 set. With that limit the end of a build can delete the fetched packages too; fetch them again then. A `.blood/` in the tree is

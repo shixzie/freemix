@@ -200,6 +200,7 @@ test "device reserve: what is reported as missing is what was silent, also in a 
                 for num in [30u64, 60] {
                     for k in 0..8u64 {
                         let r = RsvRig {}
+                        let waited: u64 = 0
                         let phase = k * piece / 8
                         let until = 8 * RATE + hold
                         let gone = if lost { rsv_made(until, piece, phase, 0) - rsv_made(8 * RATE, piece, phase, 0) } else { 0 }
@@ -208,10 +209,41 @@ test "device reserve: what is reported as missing is what was silent, also in a 
                             let made = if at < 8 * RATE { rsv_made(at, piece, phase, 0) } else if at < until { rsv_made(8 * RATE, piece, phase, 0) }
                                 else { rsv_made(at, piece, phase, 0) - gone }
                             rsv_arrive(mut r, at, made, RESERVE)
+                            if at == 8 * RATE { waited = r.fill }
                             rsv_pull(mut r, RATE / num, RESERVE)
                         }
-                        assert r.clock.missing == r.silent && r.silent > 0 && r.clock.primed
+                        assert r.clock.missing == r.silent && r.clock.primed
+                        // Nothing is silent only where as much sound waited as was held up, and then came after all.
+                        assert r.silent > 0 || (!lost && waited >= hold)
                     }
+                }
+            }
+        }
+    }
+}
+
+test "device reserve: a device that is up to two frames late silences no pull for longer than what was lacking" {
+    // The server's block, and what its reader asks for: `parec` with 40 ms gets 1,920 frames out of blocks of 1,024.
+    for (block, read) in [(1_024u64, 1_920u64), (2_048, 1_920), (1_024, 2_400), (256, 1_920)] {
+        for late in 0..3u64 {
+            for num in [30u64, 60] {
+                for k in 0..8u64 {
+                    let r = RsvRig {}
+                    let n = RATE / num
+                    let seed = 7 + k
+                    for i in 1..30 * num {
+                        let at = rsv_at(i, num, 1)
+                        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+                        // One look in eight finds the device late.
+                        let behind = if at > RATE && (seed >> 20) % 8 == 0 { (seed >> 40) % (late * 1_600 + 1) } else { 0 }
+                        rsv_arrive(mut r, at, (at + k * block / 8 - behind) / block * block / read * read, RESERVE)
+                        let lacking = n.saturating_sub(r.fill)
+                        let before = r.silent
+                        rsv_pull(mut r, n, RESERVE)
+                        // The frame between two samples and the clock's correction take a few more.
+                        assert r.silent - before <= lacking + 10
+                    }
+                    assert r.begun && r.clock.missing == r.silent && (late > 0 || r.silent == 0)
                 }
             }
         }

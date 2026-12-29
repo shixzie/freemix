@@ -176,7 +176,7 @@ test "trigger board: a saved rule goes out once with all guards, is read back an
         r.revision = 6
         r.sheet = tbt_sheet([tbt_rule(1, 3, 10), tbt_rule(2)])
         td_inject(tblt_changed(6))?
-        td_answer(.Accepted { id: order.id, revision: 6, scheduled_frame: .None })?
+        td_answer(.Accepted { id: order.id.clone(), revision: 6, scheduled_frame: .None })?
         let after = tblt_serve(mut r)?
         assert after.orders.is_empty() && after.live.is_empty() && !trigger_board_unsaved(r.port) && r.port.data.current && !r.port.state.warn
         assert r.port.state.view is .Some(view) && view.revision == 6 && view.sheet == r.sheet && tb_enabled(r.port.state, r.port.data, TB_ARM)

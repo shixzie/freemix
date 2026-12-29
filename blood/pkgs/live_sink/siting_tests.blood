@@ -84,7 +84,8 @@ test "chroma siting: what is recorded shows every colour edge where the show has
             let shift = sited_shift(cr, zoom)
             std.sys.Stdio.eprintln("chroma siting ${encoder.codec().token()} x${zoom}: edges ${shift} columns late; Cr around column ${50 * zoom}: ${cr[25 * zoom - 4..25 * zoom + 4].to_vec()}")
             if shift.abs() >= 0.1 { late.push("${encoder.codec().token()} x${zoom}") }
-            let said = text_of(tool("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=chroma_location", "-of", "csv=p=0", path])?)
+            // As plain words: in CSV, FFmpeg up to 8.1 adds a comma for MPEG-2, whose stream has side data.
+            let said = text_of(tool("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=chroma_location", "-of", "default=nw=1:nk=1", path])?)
             // Only a Matroska file of a new FFmpeg says it for the editing formats; MPEG-2 without it reads `topleft`.
             assert said.trim() == "left" || half && (said.trim() == "topleft" || said.trim() == "unspecified")
         }

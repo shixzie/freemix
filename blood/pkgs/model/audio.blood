@@ -449,7 +449,7 @@ pub fn PluginChain.validate(chain: PluginChain) -> () fails { ModelError } {
             let q = 0
             while q < p {
                 if slot.parameters[q].name == param.name {
-                    fail ModelError.DuplicateName { what: "audio_strip.plugins", name: param.name }
+                    fail ModelError.DuplicateName { what: "audio_strip.plugins", name: param.name.clone() }
                 }
                 q += 1
             }
