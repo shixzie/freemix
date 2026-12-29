@@ -48,7 +48,7 @@ key_fill_load.sh	freemixd	-	60	GX-009	recorder	check	quiet
 record_disk.sh	freemixd,freemix-cli	-	170	OR-001,OR-002,OR-003	recorder	check	kernel
 # record_movie.sh judges all with FM_E2E_SUDO_MOUNT=1. Without it 77 is right, but a daemon from before 46e9ef083 makes it end with 1: its launch calls a recording failed that it mends a moment later.
 record_movie.sh	freemixd,freemix-cli	-	900	OR-001	recorder	check	-
-record_direct_crash.sh	freemixd,freemix-cli	mediamtx	900	OR-001,OR-004	recorder	check	-
+record_direct_crash.sh	freemixd,freemix-cli	peer:mediamtx	900	OR-001,OR-004	recorder	check	-
 record_movie.sh 1080	freemixd,freemix-cli	-	900	OR-001	recorder	check	quiet
 ladder_daemon.sh	freemixd	-	210	OR-007	outputs	check	-
 srt_daemon.sh	freemixd	srt-tools,mediamtx	430	IN-017,OR-009	network-inputs	check	-
