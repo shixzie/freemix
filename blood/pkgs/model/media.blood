@@ -1795,7 +1795,7 @@ pub fn validate_animation_presets(library: AnimationPresetLibrary) -> () fails {
                 fail ModelError.DuplicateId { what: "animation_presets.id", id: preset.id }
             }
             if prior.name == preset.name {
-                fail ModelError.DuplicateName { what: "animation_presets.name", name: preset.name }
+                fail ModelError.DuplicateName { what: "animation_presets.name", name: preset.name.clone() }
             }
             j += 1
         }
@@ -2043,7 +2043,7 @@ pub fn ProjectGrading.validate(grading: ProjectGrading) -> () fails { ModelError
         while j < g {
             let prior = grading.grades[j]
             if prior.id == grade.id { fail ModelError.DuplicateId { what: "grades.id", id: grade.id } }
-            if prior.name == grade.name { fail ModelError.DuplicateName { what: "grades.name", name: grade.name } }
+            if prior.name == grade.name { fail ModelError.DuplicateName { what: "grades.name", name: grade.name.clone() } }
             j += 1
         }
         g += 1
