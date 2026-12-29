@@ -99,6 +99,8 @@ pub service DaemonMaintenance {
     fn recorder_news() -> bool
     fn meter_sample() -> Option<freemix.protocol.ServerMessage>
     fn availability_sample() -> Option<freemix.protocol.ServerMessage>
+    /// Whether a slideshow shows another page than the last sample said.
+    fn page_news() -> bool
     fn service_media(draining: bool) -> bool
     /// Every wake, after the frames `first..=last` it ran; (0, 0) for none.
     fn observe_health(first: u64, last: u64, now_ms: u64, timing: Option<FrameTiming>)
@@ -896,8 +898,10 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn availability_sample() -> Option<freemix.protocol.ServerMessage> {
-        state.with { core => availability_with_rolls(core, media) }
+        state.with { core => told_availability(core, media) }
     }
+
+    fn page_news() -> bool { media.with { live => page_news(live.images) } }
 
     fn meter_sample() -> Option<freemix.protocol.ServerMessage> {
         state.with { core => meter_report(core, media) }
@@ -1084,6 +1088,7 @@ priv fn report_due(mut next: u64, now_ms: u64, news: bool) -> bool {
 priv layer SessionTicker(server: freemix.protocol.ServerIdentity): http.Ticker needs { http.Ticker, freemix.session_io.ControlDoor, freemix.session_io.SessionIo, DaemonMaintenance } {
     let next_report: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     let next_mix: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    let next_page: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     let reporting: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
 
     fn on_tick(now_ms: u64) -> http.TickAction {
@@ -1103,6 +1108,9 @@ priv layer SessionTicker(server: freemix.protocol.ServerIdentity): http.Ticker n
                 freemix.session_io.SessionIo.publish_status(sample, now_ms)
             }
             if mix_due && DaemonMaintenance.meter_sample() is .Some(sample) {
+                freemix.session_io.SessionIo.publish_status(sample, now_ms)
+            }
+            if peers > 0 && next_page.with({ mut next => page_sample(mut next, now_ms) }) is .Some(sample) {
                 freemix.session_io.SessionIo.publish_status(sample, now_ms)
             }
             // Whoever started a recording waits for its outcome.

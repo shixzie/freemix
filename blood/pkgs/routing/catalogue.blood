@@ -165,6 +165,7 @@ pub fn catalogue_text(inputs: [freemix.protocol.InputStatus], groups: [freemix.p
         let state = if s.closed { "closed" } else if s.paused { "paused" } else { "open" }
         out.push("input id=${row.input.value} name=${std.json.encode(row.name)} state=${state}")
         out.push(" category=${group} color=${s.color_label} movie=${row.movie}")
+        if s.page is .Some(at) { out.push(" page=${at.number()}/${at.count}") }
         if frozen.contains(row.input) {
             out.push(" frozen=true freeze=${freemix.protocol.input_freeze(true, states, row.input).token()}")
         }

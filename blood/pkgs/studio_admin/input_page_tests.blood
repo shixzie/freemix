@@ -1,0 +1,11 @@
+namespace freemix.studio_admin
+
+test "input page: a turned page is no edit of the inputs" {
+    let old = freemix.ui.StudioModel.new()
+    old.inputs = [freemix.ui.UiInputEntry { input: freemix.types.InputId { value: 1 }, name: "Slides" }]
+    let next = old.clone()
+    next.inputs[0].lifecycle.page = .Some(freemix.protocol.InputPage { page: 2, count: 12 })
+    assert !catalogue_differs(old, next) && !catalogue_differs(next, old)
+    next.inputs[0].name = "Deck"
+    assert catalogue_differs(old, next)
+}

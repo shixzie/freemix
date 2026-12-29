@@ -1,0 +1,79 @@
+namespace freemixd_main
+
+// Memory-backed files, inert queues and in-process fibers only.
+
+priv fn pr_sample(input: u64, page: u32, frame: u64) -> Option<freemix.protocol.ServerMessage> {
+    let at = freemix.protocol.InputPage { page, count: 3 }
+    .Some(.InputAvailability(freemix.protocol.InputAvailabilityMessage { server: freemix.control.ControlConfig.default_server(), revision: 1, frame, issues: [],
+        pages: [freemix.protocol.InputPageStatus { input: freemix.protocol.WireInputId { value: input }, at }] }))
+}
+
+test "page report: a turned page is news on the next picture, is told twice, and then there is none" {
+    provide { std.sys.MemFs, TimedImageQueue.Live } {
+        let p = po_deck()?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[0].id
+        let timed = mount_timed(show, p, 1)?
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let order: Vec<u64> = []
+        assert !page_news(timed)
+        timed_turn(mut timed, mut show, mut frames)
+        // The pages are not known yet.
+        assert timed.inputs[0].status.page.is_none() && !page_news(timed)
+        settle_timed(mut timed, mut order)?
+        timed_turn(mut timed, mut show, mut frames)
+        assert timed.inputs[0].status.page == .Some(freemix.protocol.InputPage { page: 0, count: 3 }) && page_news(timed)
+
+        for turn in [(freemix.engine.PageTurn.Next, 1u32), (.Last, 2), (.First, 0)] {
+            po_order(mut show, id, turn.0)
+            timed_turn(mut timed, mut show, mut frames)
+            assert page_news(timed)
+            note_pages(mut timed, pr_sample(id.value, turn.1, show.current_frame))
+            // Not twice for one frame: the clients would drop the second.
+            assert !page_news(timed)
+            timed_turn(mut timed, mut show, mut frames)
+            assert page_news(timed)
+            note_pages(mut timed, pr_sample(id.value, turn.1, show.current_frame))
+            for _ in 0..5 { timed_turn(mut timed, mut show, mut frames); assert !page_news(timed) }
+        }
+        // An operator's turn between two pictures waits for the next one if this one was told already.
+        note_pages(mut timed, pr_sample(id.value, 0, show.current_frame))
+        let _ = turn_page(mut timed, id, .Next)
+        assert !page_news(timed)
+        timed_turn(mut timed, mut show, mut frames)
+        assert page_news(timed)
+        close_timed_images(mut timed)
+        assert !page_news(timed)
+    }
+}
+
+test "page report: the snapshot and the sample say the same page, and a report between two of the regular ones comes once in 100 ms" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let p = default_demo_project()?
+        let config = control_config_for(bun_options("volatile.freemix")?, p)
+        let core = freemix.control.ControlCore.from_project(config, p)?
+        let live = new_media()
+        live.native = true
+        let at = freemix.protocol.InputPage { page: 4, count: 9 }
+        live.inactive_inputs = [FeedStatus { kind: "slideshow", input: 1, state: "playing", page: .Some(at) },
+            FeedStatus { kind: "slideshow", input: 2, state: "closed", page: .Some(at) }]
+        live.images.last_frame = .Some(1)
+        live.images.told.again = true
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
+            let snap = freemix.ingress.Authority.snapshot()?
+            assert snap.inputs[0].lifecycle.page == .Some(at) && snap.inputs[1].lifecycle.page.is_none()
+            let next = 0u64
+            let .Some(.InputAvailability(sample)) = page_sample(mut next, 5_000) else { assert false; return }
+            assert sample.pages.len() == 1 && sample.pages[0].at == at && next == 5_100
+            for row in snap.inputs {
+                let state = row.lifecycle.clone()
+                sample.apply_row(row.input, mut state)
+                assert state == row.lifecycle
+            }
+            // The page was new, so there is something to repeat, but not yet.
+            assert DaemonMaintenance.page_news() && page_sample(mut next, 5_099).is_none()
+            assert page_sample(mut next, 5_100).is_some() && !DaemonMaintenance.page_news()
+            assert page_sample(mut next, 9_000).is_none() && next == 5_200
+        }
+    }
+}

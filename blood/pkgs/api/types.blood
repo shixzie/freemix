@@ -99,6 +99,8 @@ pub struct ApiInputView {
     pub paused: bool
     pub closed: bool
     pub offline: Option<str>
+    /// Of a slideshow whose pages are known: the page it shows, counted from 0, and how many there are.
+    @std.Json(omit_empty: true) pub page: Option<freemix.protocol.InputPage> = .None
     pub preparing: bool = false
     /// Live, but the sound that it is set to have is not there.
     @std.Json(omit_empty: true) pub without_sound: Option<bool> = .None
@@ -245,6 +247,7 @@ pub fn api_input_view(status: freemix.protocol.InputStatus) -> ApiInputView {
         category_id: status.lifecycle.category_id,
         category: status.lifecycle.category.clone(),
         color_label: status.lifecycle.color_label.clone(),
+        page: status.lifecycle.page,
         paused: status.lifecycle.paused,
         closed: status.lifecycle.closed,
         hdr: status.lifecycle.hdr.clone(), hdr_reason: status.lifecycle.hdr_reason.clone(),

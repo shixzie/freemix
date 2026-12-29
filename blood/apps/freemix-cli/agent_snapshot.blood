@@ -71,6 +71,9 @@ priv struct AgentInputView {
     freezeReason: Option<str>
     /// Only of a virtual input.
     look: Option<str>
+    /// Only of a slideshow whose pages are known: the page it shows, counted from 1 as in pages.*, and how many there are.
+    page: Option<u32>
+    pages: Option<u32>
     reload: bool
     delayFrames: u32
 }
@@ -85,6 +88,7 @@ priv fn agent_input_view(s: freemix.protocol.SnapshotMessage, row: freemix.proto
     let why: Option<freemix.protocol.InputOfflineReason> = if row.lifecycle.offline is .Some(word) { freemix.protocol.InputOfflineReason.from_token(word) } else { .None }
     let offlineReason: Option<str> = if why is .Some(reason) { .Some(reason.token()) } else { .None }
     AgentInputView {
+        page: if row.lifecycle.page is .Some(at) { .Some(at.number()) } else { .None }, pages: if row.lifecycle.page is .Some(at) { .Some(at.count) } else { .None },
         id: "${row.input.value}", name: agent_display_name(row.name), category: agent_display_name(row.lifecycle.category),
         color: agent_display_name(row.lifecycle.color_label), movie: row.movie, live: row.input == s.realized_program,
         preview: row.input == s.realized_preview, locked: s.edit_locks.project || s.edit_locks.is_input_locked(row.input),

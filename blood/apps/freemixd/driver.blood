@@ -116,11 +116,13 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
 priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, status: MediaStatus) {
     if !status.native && status.inputs.is_empty() { return }
     for row in mut snapshot.inputs {
+        row.lifecycle.page = .None
         row.lifecycle.offline = .None
         row.lifecycle.preparing = false
         row.lifecycle.without_sound = .None
         row.lifecycle.set_hdr(.None)
         if row.lifecycle.closed { continue }
+        row.lifecycle.page = input_page(status.inputs, row.input.value)
         row.lifecycle.set_hdr(input_hdr(status.inputs, row.input.value))
         if input_issue(status.inputs, row.input.value) is .Some(issue) {
             if issue.reason is .Some(reason) { row.lifecycle.offline = .Some(reason.token()) }

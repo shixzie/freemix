@@ -1,0 +1,7 @@
+namespace freemix_studio_main
+
+/// Where a slideshow is, as people count pages.
+priv fn input_page_text(at: freemix.protocol.InputPage) -> freemix.ui.GuideText {
+    let (page, count) = (at.number(), at.count)
+    freemix.ui.guide_text("Page ${page} of ${count}", "Página ${page} de ${count}")
+}

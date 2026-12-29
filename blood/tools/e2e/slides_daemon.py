@@ -94,6 +94,25 @@ class Daemon(show.Daemon):
                     size = re.search(rb'"Thumbnail":\{(?:"0":\{)?"width":(\d+),"height":(\d+)', line)
                     return size and (int(size[1]), int(size[2]))
 
+    def told(self, turns):
+        """How long a client that only listens waits to hear of each page once the operator's order was accepted, in seconds."""
+        say = lambda kind, body: json.dumps({"Client": {"0": {kind: {"0": body}}}}).encode() + b"\n"
+        waits = []
+        with socket.create_connection(("127.0.0.1", self.control), timeout=10) as link, link.makefile("rb") as lines:
+            link.sendall(b"Bearer " + show.VIEWER.encode() + b"\n" + say("Handshake", {"protocol": hostile_wire.version(), "build": "x", "client_type": "Studio", "desired_role": "Viewer", "resume_cursor": None}))
+            while b'"Snapshot"' not in lines.readline()[:200]:
+                pass
+            for page in turns:
+                # Not always at the same place of the second that the regular reports keep to.
+                time.sleep(0.37)
+                self.must("page", str(SLIDES), str(page))
+                began = time.time()
+                while line := lines.readline():
+                    if b'"InputAvailability"' in line[:200] and b'"page":%d,' % (page - 1) in line:
+                        break
+                waits.append(time.time() - began)
+        return waits
+
     def ticks(self):
         rows = {}
 
@@ -220,6 +239,15 @@ def thumbnails():
     d.end()
 
 
+def followed():
+    """Somebody who only listens hears of a turned page at once, not with the report of each second."""
+    d = Daemon(build("followed", {"slide_frames": 1000000, "transition": "Cut", "transition_frames": 0}, lambda at: [numbered(n, "%s/%d.png" % (at, n)) for n in range(1, 9)]))
+    d.until("the pages are there", lambda p: p["pages"] == 8)
+    waits = d.told([2, 5, 3, 8, 1, 4, 7, 2, 6, 3])
+    check("ten turns, each told within half a second", max(waits) < 0.5, "%s ms" % [round(w * 1000) for w in waits])
+    d.end()
+
+
 def big():
     """10,000 pictures against 10: start and memory; then the folder changes on air."""
     hold, cost = 45, {}
@@ -303,7 +331,7 @@ def big():
 
 
 try:
-    for case in [big] if os.environ.get("FM_SLIDES") == "big" else [fades, moves, shuffled, thumbnails, big]:
+    for case in [big] if os.environ.get("FM_SLIDES") == "big" else [fades, moves, shuffled, thumbnails, followed, big]:
         print("  == " + case.__name__, flush=True)
         case()
 finally:

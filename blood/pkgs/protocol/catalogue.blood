@@ -291,6 +291,8 @@ pub struct InputAvailabilityMessage {
     /// Titles on air whose credit rolls have run through. Their overlays stay
     /// on, empty, until somebody takes them off.
     @std.Json(omit_empty: true) pub ended_rolls: Vec<WireInputId> = []
+    /// Every slideshow whose pages are known, and the page it shows. A turned page causes a report of its own.
+    @std.Json(omit_empty: true) pub pages: Vec<InputPageStatus> = []
     /// Every frozen input that the media side has tried to hold.
     pub freezes: Vec<InputFreezeStatus> = []
     /// Live inputs whose picture is there and whose sound is not.
@@ -310,6 +312,7 @@ priv fn check_ended_rolls(rolls: [WireInputId]) fails { WireError } {
 pub fn InputAvailabilityMessage.validate(msg: InputAvailabilityMessage) fails { WireError } {
     check_ended_rolls(msg.ended_rolls)?
     if msg.issues.len() > MAX_LIST_ITEMS { fail catalogue_error("input_availability") }
+    validate_pages(msg.pages)?
     validate_freezes(msg.freezes)?
     validate_hdr(msg.hdr)?
     for i in 0..msg.issues.len() {
@@ -330,6 +333,7 @@ pub fn InputAvailabilityMessage.validate(msg: InputAvailabilityMessage) fails { 
 pub fn InputAvailabilityMessage.matches(msg: InputAvailabilityMessage, revision: u64, frame: u64,
     open: Vec<WireInputId>) -> bool {
     if msg.revision != revision || msg.frame <= frame || (try msg.validate()).is_err() { return false }
+    for row in msg.pages { if !open.contains(row.input) { return false } }
     for issue in msg.issues { if !open.contains(issue.input) { return false } }
     for id in msg.without_sound { if !open.contains(id) { return false } }
     for row in msg.hdr { if !open.contains(row.input) { return false } }
@@ -337,6 +341,7 @@ pub fn InputAvailabilityMessage.matches(msg: InputAvailabilityMessage, revision:
 }
 
 pub fn InputAvailabilityMessage.apply_row(msg: InputAvailabilityMessage, id: WireInputId, mut state: InputLifecycleStatus) {
+    state.page = if state.closed { .None } else { page_of(msg.pages, id) }
     state.offline = .None
     state.preparing = false
     state.without_sound = .None
@@ -360,6 +365,7 @@ priv fn validate_public_row(row: InputStatus) fails { WireError } {
         fail catalogue_error("input_lifecycle")
     }
     if row.look is .Some(look) && !look_valid(look) { fail catalogue_error("look") }
+    if state.page is .Some(at) && (state.closed || !page_valid(at)) { fail catalogue_error("pages") }
     if state.without_sound == .Some(true) && (state.closed || state.preparing || state.offline.is_some()) { fail catalogue_error("input_availability") }
     if state.preparing && (state.closed || state.offline.is_some()) { fail catalogue_error("input_availability") }
     if state.offline is .Some(reason) && (state.closed || InputOfflineReason.from_token(reason).is_none()) {
@@ -392,6 +398,7 @@ pub fn validate_catalogue(inputs: [InputStatus], categories: [InputCategoryStatu
 }
 
 priv fn check_public_update(update: InputUpdate) fails { WireError } {
+    if update.row.lifecycle.page.is_some() { fail catalogue_error("pages") }
     validate_public_row(update.row)?
     if update.delay > MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES || update.row.lifecycle.offline.is_some() || update.row.lifecycle.preparing ||
         update.row.lifecycle.without_sound.is_some() ||
@@ -461,12 +468,14 @@ pub fn InputChange.apply(change: InputChange, mut inputs: Vec<InputStatus>, mut 
                 if current.name != row.row.name || (!replaced && current.movie != row.row.movie) {
                     fail catalogue_error("updated")
                 }
+                let page = current.lifecycle.page
                 let offline = current.lifecycle.offline.clone()
                 let preparing = current.lifecycle.preparing
                 let without_sound = current.lifecycle.without_sound
                 let hdr = current.lifecycle.hdr_view()
                 current = row.row.clone()
                 if !replaced && !current.lifecycle.closed {
+                    current.lifecycle.page = page
                     current.lifecycle.offline = offline
                     current.lifecycle.preparing = preparing
                     current.lifecycle.without_sound = without_sound

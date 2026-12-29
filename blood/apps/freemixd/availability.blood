@@ -69,6 +69,7 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
         }
     }
     .Some(.InputAvailability(freemix.protocol.InputAvailabilityMessage {
+        pages: input_pages(show, status.inputs),
         server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues, freezes: move freezes, hdr: move hdr,
         without_sound: move silent,
     }))

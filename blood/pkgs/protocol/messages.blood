@@ -602,6 +602,8 @@ pub struct InputLifecycleStatus {
     pub paused: bool,
     pub closed: bool,
     pub offline: Option<str>,
+    /// Of a slideshow whose pages are known.
+    @std.Json(omit_empty: true) pub page: Option<InputPage> = .None,
     pub preparing: bool = false,
     /// It is live, but the sound that it is set to have is not there.
     @std.Json(omit_empty: true) pub without_sound: Option<bool> = .None,

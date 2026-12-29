@@ -1,0 +1,12 @@
+namespace freemix.gateway
+
+test "input page: the web page and the status tell the page of a slideshow, in both languages" {
+    let lifecycle = freemix.protocol.InputLifecycleStatus { category: "", color_label: "none", paused: false, closed: false, offline: .None }
+    let row = freemix.protocol.InputStatus { input: freemix.protocol.WireInputId { value: 1 }, name: "Slides", lifecycle }
+    let plain = freemix.api.api_input_view(row)
+    assert !std.json.encode(plain).contains("\"page\"") && page_note(false, plain.page) == ""
+    row.lifecycle.page = .Some(freemix.protocol.InputPage { page: 2, count: 12 })
+    let shown = freemix.api.api_input_view(row)
+    assert std.json.encode(shown).contains("\"page\":{\"page\":2,\"count\":12}")
+    assert page_note(false, shown.page) == "<p>Page 3 of 12</p>" && page_note(true, shown.page) == "<p>Página 3 de 12</p>"
+}

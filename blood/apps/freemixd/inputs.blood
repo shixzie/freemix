@@ -10,6 +10,8 @@ pub struct FeedStatus {
     pub generation: u64 = 0
     pub clip: u64 = 0
     pub item: Option<u32> = .None
+    /// Of a slideshow, once its pages are known.
+    @std.Json(omit_empty: true) pub page: Option<freemix.protocol.InputPage> = .None
     pub transition_step: u32 = 0
     pub advance_fault: bool = false
     pub position_ms: u64 = 0

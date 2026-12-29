@@ -1,0 +1,16 @@
+namespace freemix_cli_main
+
+test "input page: agents read the page as people count, and null for an input without pages" {
+    let server = freemix.control.ControlConfig.default_server()
+    let s = freemix.control.snapshot_from_show(dt_show(), 5, server.engine_identity())
+    s.inputs[0].lifecycle.page = .Some(freemix.protocol.InputPage { page: 2, count: 12 })
+    let p = freemix.protocol.PlaylistStatus {}
+    let items = agent_snapshot_data("inputs.list", asw_json("{}")?, s, p)?.get("items")?
+    let first = agent_snapshot_data("inputs.get", asw_json("{\"input\":\"${s.inputs[0].input.value}\"}")?, s, p)?
+    for row in [items.at(0)?, first] {
+        let text = std.json.encode(row)
+        assert text.contains("\"page\":3") && text.contains("\"pages\":12")
+    }
+    let other = std.json.encode(items.at(1)?)
+    assert other.contains("\"page\":null") && other.contains("\"pages\":null")
+}

@@ -142,6 +142,13 @@ priv fn offline_reason(es: bool, reason: str) -> str {
     }
 }
 
+/// Where a slideshow is, as people count pages.
+priv fn page_note(es: bool, at: Option<freemix.protocol.InputPage>) -> str {
+    let .Some(now) = at else { return "" }
+    let (page, count) = (now.number(), now.count)
+    "<p>${tr(es, "Page ${page} of ${count}", "Página ${page} de ${count}")}</p>"
+}
+
 /// What becomes of an input's HDR pictures, where that is something to know.
 priv fn hdr_note(es: bool, reason: Option<str>) -> str {
     let .Some(why) = reason else { return tr(es, "HDR, converted for this show", "HDR, convertido para este programa") }
@@ -166,6 +173,7 @@ priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, opera
         let name = esc(item.name)
         out.push("<section class='${class}' id='input-${item.id}'><b>${label}</b><h3>#${item.id} · ${named(item.name)}</h3>")
         if pvw && class == "program" { out.push("<p>${tr(es, "Also in preview", "También en vista previa")}</p>") }
+        out.push(page_note(es, item.page))
         for layer in state.overlays {
             if layer.active && layer.source == .Some(item.id) {
                 out.push("<p class='hot'>${tr(es, "Overlay", "Superposición")} ${layer.channel}</p>")
