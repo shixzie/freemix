@@ -7,6 +7,11 @@ priv fn ma_here() -> bool needs { GuestLobby } fails { LobbyRefusal } {
     GuestLobby.desk(lobby_operator_grants(), 0)?.people[0].connected
 }
 
+/// The way of everything that comes over a network, in the present term.
+priv fn ma_sound(key: str, seq: u64) needs { MediaLinks } fails { LobbyRefusal } {
+    let _ = MediaLinks.receive_sound(key, MediaStamp { seq, term: MediaLinks.lines()[0].audio_term }, Vec.filled(960, 0.5f32))?
+}
+
 test "guest media: a guest whose sound arrives stays while the page is silent, and leaves 15 s after both" {
     provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
         let lobby = GuestLobby.open(lobby_admin_grants())?
@@ -15,13 +20,13 @@ test "guest media: a guest whose sound arrives stays while the page is silent, a
         // Twice as long as a silent page is waited for.
         for seq in 1..31 {
             lt_wait(1000)
-            assert ml_sound(key, seq, 960).is_none()
+            ma_sound(key, seq)?
         }
         assert ma_here()? && lt_media(link.guest, g).is_none()
         // The same connection is still theirs when the page comes back.
         assert lt_poll(link).is_none()
         lt_wait(1000)
-        assert ml_sound(key, 31, 960).is_none()
+        ma_sound(key, 31)?
         lt_wait(LOBBY_SILENCE_MS - 1)
         assert ma_here()?
         lt_wait(1)
@@ -36,19 +41,22 @@ test "guest media: a camera alone, or a shared screen alone, keeps its guest" {
         let (link, _, key) = ml_open(lobby, "Ana")?
         for seq in 1..21 {
             lt_wait(1000)
-            assert ml_picture(key, seq, ml_jpeg(64, 36)).is_none()
+            let stamp = MediaStamp { seq, term: MediaLinks.lines()[0].video_term, rtc: true }
+            let _ = MediaLinks.receive_picture(key, stamp, ml_jpeg(64, 36))?
         }
         assert ma_here()?
         let screen = LobbyAllows { screen: .Some(freemix.types.InputId { value: 20 }) }
         assert lt_do(lobby, .Allow { guest: link.guest, allows: screen }).is_none()
-        for seq in 21..41 {
+        // The worker's way for twenty seconds, then that of the page's own requests.
+        for seq in 21..61 {
             lt_wait(1000)
             // As the worker asks for a guest without a microphone: this keeps the media link, not the seat.
             assert ml_sound(key, seq, 0).is_none()
             let term = MediaLinks.lines()[0].share_term
-            assert MediaLinks.receive_share(key, term, ml_jpeg(64, 36))?.share_in.is_some()
+            let back = if seq < 41 { MediaLinks.receive_share(key, term, ml_jpeg(64, 36))? }
+                else { MediaLinks.ask_share(key, MediaStamp { seq, term }, ml_jpeg(64, 36))? }
+            assert back.share_in.is_some() && ma_here()?
         }
-        assert ma_here()?
     } } }
 }
 

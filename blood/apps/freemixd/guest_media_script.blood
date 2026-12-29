@@ -540,6 +540,8 @@ async function start(host){
       apply();
     },
     close,
+    /// Whether a call stands that needs no request to go on.
+    stands(){return !!peer&&peer.connectionState==='connected';},
     /// Over the requests, jitter and loss are not known, and not guessed.
     stats(){
       if(numbers)return {...numbers.out};

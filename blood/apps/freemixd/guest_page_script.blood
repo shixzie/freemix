@@ -127,7 +127,10 @@ async function poll(mine){
     return say(t('Your session is open in another tab.','Tu sesión está abierta en otra pestaña.'));
   }else{
     wait=3000;
-    say(t('No connection. Trying again…','Sin conexión. Reintentando…'));
+    // Nobody on air may take themselves for alone.
+    say(remote&&remote.session&&remote.session.stands&&remote.session.stands()
+      ?t('The studio page does not answer. Your call goes on, and you may be on air.','La página del estudio no responde. Tu llamada sigue y puedes estar en el aire.')
+      :t('No connection. Trying again…','Sin conexión. Reintentando…'));
   }
   setTimeout(()=>{if(mine===run)poll(mine);},wait);
 }
@@ -512,7 +515,8 @@ $('heard').onclick=()=>{heard=true;$('heard').hidden=true;$('speakerstate').text
 $('connect').onclick=connect;
 $('chat').onsubmit=e=>{e.preventDefault();sendText();};
 $('here').onclick=link;
-$('leave').onclick=async()=>{await act('Leave');end('Left');};
+// Whoever leaves is off at once, also when the answer takes long.
+$('leave').onclick=async()=>{closeMedia();await act('Leave');end('Left');};
 setInterval(()=>{if(state&&!$('room').hidden)report();},5000);
 
 refresh();
