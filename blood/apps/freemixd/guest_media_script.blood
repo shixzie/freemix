@@ -540,8 +540,8 @@ async function start(host){
       apply();
     },
     close,
-    /// Whether a call stands that needs no request to go on.
-    stands(){return !!peer&&peer.connectionState==='connected';},
+    /// Whether sound and picture still go: over the call, which needs no request, or over the requests that carry them.
+    stands(){return peer?peer.connectionState==='connected':performance.now()-good<3000;},
     /// Over the requests, jitter and loss are not known, and not guessed.
     stats(){
       if(numbers)return {...numbers.out};

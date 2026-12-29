@@ -123,6 +123,75 @@ def show(held):
     return "two guests"
 
 
+# From now on every request of the page to the lobby or the media host hangs until the page itself gives it up.
+HANG = """globalThis.__hung=[];{const real=fetch;globalThis.fetch=(u,o={})=>{
+  const path=new URL(u,location.origin).pathname;
+  if(!path.startsWith('/v1/guest/'))return real(u,o);
+  const one={path,from:performance.now(),to:null};__hung.push(one);
+  return new Promise((_,no)=>{const s=o.signal,end=()=>{one.to=performance.now();no(s.reason);};
+    if(s)if(s.aborted)end();else s.addEventListener('abort',end);});};}0"""
+GOES_ON = "The studio page does not answer, but your call goes on."
+
+
+def stuck(held):
+    """The page's requests hang while the call goes on: the guest stays on air, is told so, and is off at once on Leave."""
+    (eyes, mouth), _ = devices()
+    studio = Studio("stuck", [5], [])
+    held.append(studio.stop)
+    studio.cli("guest", "open", role="ADMIN")
+    asked = time.monotonic()
+    studio.cli("record", "start", "--wait")
+    began = time.monotonic()
+    now = lambda: time.monotonic() - began
+    browser = Chromium("ana", studio.ca, eyes, mouth)
+    held.append(browser.close)
+    print("browser %s" % browser.version, flush=True)
+    ana = Guest(studio, browser, "Ana")
+    ana.enter(5)
+    wait("Ana is over WebRTC", 10, lambda: ana.look()["state"] == "connected", 0.2)
+    studio.take(5)
+    wait("she sends both", 10, lambda: "microphone, camera" in ana.look()["note"], 0.1)
+    hung = lambda path: ana.page.run("__hung.filter(x=>x.path===%s).map(x=>[x.from,x.to])" % json.dumps(path))
+    ana.page.run(HANG)
+    since = time.monotonic()
+    # The next poll waits 10 s for its answer.
+    took = wait("the page says that the call goes on", 20, lambda: ana.look()["status"].startswith(GOES_ON), 0.1)[1]
+    print("  info told after %.1f s" % took, flush=True)
+    # Longer than the lobby waits for a silent page, 15 s.
+    time.sleep(max(0, since + 22 - time.monotonic()))
+    line, page = studio.person(ana.id), ana.look()
+    check("22 s after the last request she is still connected", line is not None and line["connected"] and page["state"] == "connected", ana.told())
+    check("and told so", page["status"].startswith(GOES_ON) and "microphone, camera" in page["note"])
+    waited = [(end - start) / 1000 for start, end in hung("/v1/guest/media/rtc/state") if end is not None]
+    check("a request about the call is given up after 8 s", len(waited) >= 2 and all(7.9 < x < 11 for x in waited), "%s" % ["%.1f" % x for x in waited])
+    on_air = now() - 6, now() - 1
+    # What the devices themselves gave, not what is sent of it.
+    ana.page.run("globalThis.__tracks=[...document.getElementById('view').srcObject.getTracks(),...__peers.at(-1).getSenders().map(s=>s.track).filter(Boolean)]")
+    live = lambda: ana.page.run("__tracks.filter(x=>x.readyState==='live').map(x=>x.kind)")
+    check("camera and microphone are on", {"audio", "video"} <= set(live()), live())
+    ana.page.press("#leave")
+    wait("Leave switches both off at once", 1, lambda: not live(), 0.02)
+    left, told = now(), ana.look()
+    asks = hung("/v1/guest/act")
+    check("while the lobby has not answered", len(asks) == 1 and asks[0][1] is None, asks)
+    check("the call is over and the page says so", told["state"] == "closed" and told["status"].startswith("You left."), ana.told())
+    time.sleep(6)
+    check("and the request still hangs", hung("/v1/guest/act")[0][1] is None)
+    quiet = left + 1.5, now()
+    studio.cli("record", "stop", "--wait")
+    time.sleep(1)
+    ana.page.clean("Ana's page", faults=True)
+    held.remove(studio.stop)
+    studio.stop()
+    take = Take(studio.record, early=began - asked)
+    print("  info " + take.story(), flush=True)
+    check("her voice is in Program while the requests hang", take.tone(*on_air, LOW) > 0.05, "%.3f" % take.tone(*on_air, LOW))
+    share, colours = take.colours(*on_air)
+    check("and her camera", colours == RED_BLUE and share > 0.95, "%s %.2f" % (colours, share))
+    check("after Leave her voice is gone", take.tone(*quiet, LOW) < 0.001, "%.5f" % take.tone(*quiet, LOW))
+    return "one guest whose page is stuck"
+
+
 SLIDES = "<title>SLIDES</title><style>body{margin:0;display:flex;height:100vh}div{flex:1}i{position:fixed;left:0;right:0;top:45%;height:9%;background:#fff;animation:a 1s infinite alternate}" \
          "@keyframes a{to{top:55%}}</style><div style='background:#ff0'></div><div style='background:#0ff'></div><i></i>"
 
@@ -361,7 +430,7 @@ if __name__ == "__main__":
     held, name = [], sys.argv[1]
     code = 1
     try:
-        line = {"show": show, "screen": screen, "firefox": firefox, "crowd": crowd}[name](held)
+        line = {"show": show, "stuck": stuck, "screen": screen, "firefox": firefox, "crowd": crowd}[name](held)
         code = 0
     except Failed as why:
         print("FAIL %s: %s" % (name, why), flush=True)
