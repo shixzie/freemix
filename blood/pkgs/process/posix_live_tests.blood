@@ -349,13 +349,14 @@ priv fn live_tool(dir: str, name: str, text: str) -> str
     "${at}:/usr/bin:/bin"
 }
 
-/// A guard with its tools from `path`, and a child in its group that ignores the request to end. Both are ours.
-/// Its runaway tells its number in `dir`/away. The answer: guard, child, runaway, and the guard's lifeline.
-priv fn live_deaf(dir: str, path: str, terminate_ms: u64) -> (i32, i32, i32, i32)
+/// A guard with its tools from `path`, and a child in its group that answers the request to end with `act`,
+/// and ignores it if that is empty. Both are ours. The child's runaway, `$a` in `act`, tells its number in `dir`/away.
+/// The answer: guard, child, runaway, and the guard's lifeline.
+priv fn live_deaf(dir: str, path: str, terminate_ms: u64, act: str = "") -> (i32, i32, i32, i32)
     needs { std.os.Libc, std.sys.ProcSys, SpawnDirSys, std.sys.Clock, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, std.Malformed } {
     let line = -1
     let guard = spawn_guard(terminate_ms, 1, mut line, path)?
-    let deaf = live_sh("trap '' TERM; (${LIVE_RUNAWAY}) > \"$$1/part\"; mv \"$$1/part\" \"$$1/away\"; while :; do sleep 1; done", [dir.clone()])
+    let deaf = live_sh("trap '${act}' TERM; (${LIVE_RUNAWAY}) > \"$$1/part\"; read -r a < \"$$1/part\"; mv \"$$1/part\" \"$$1/away\"; while :; do sleep 1 & wait; done", [dir.clone()])
     let child = spawn_child(deaf, "${guard}-1.", Ends {}, guard, false)?
     let away = 0
     for _ in 0..4_000 {
@@ -423,6 +424,30 @@ test "orphans: what left the group is found as soon as the daemon is gone, while
             let _ = reap_pid(child, guard)
             let _ = collected(guard)
         }
+    }
+}
+
+test "orphans: a child that is still writing its file when the first search runs is not touched by it" {
+    if !(std.os.target() is .Linux) { return }
+    provide { LiveRig } {
+        let dir = std.test.TempDir.with_prefix("fmsave")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = std.test.TempDir.path(dir).clone()
+        // It writes until the search has taken its runaway, however long that is, and only then the end of its file.
+        let act = "echo one > \"$$1/saved\"; while kill -0 $$a 2>/dev/null; do sleep 0.05; done; sleep 0.3; echo two >> \"$$1/saved\"; exit 7"
+        let (guard, child, away, line) = live_deaf(at, "/usr/bin:/bin", 30_000, act)?
+        assert away > 1 && live_runs(away)
+        let since = std.sys.Clock.now()
+        shut(mut line)
+        let exit: Option<ProcExit> = .None
+        while exit.is_none() && live_ms(since) < 40_000 {
+            exit = reap_pid(child, guard)
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        let saved = try { std.sys.Fs.read_text("${at}/saved")? } catch { _ => "nothing" }
+        std.test.assert_msg(exit == .Some(.Code { code: 7 }) && saved == "one\ntwo\n", "${exit}, saved ${saved}")
+        assert live_dies(away) && live_dies_late(guard)
+        let _ = collected(guard)
     }
 }
 

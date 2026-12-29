@@ -50,9 +50,16 @@ priv const STRAYS: str = "o() { if [ -r /proc/self/stat ]; then read -r s < \"/p
 ///
 /// All that counts looks and searches, and each of them takes as long as the machine lets it. So one more
 /// process, started once the daemon is gone, kills the group after `$3` seconds, whatever the guard is
-/// doing then. It names no number: it is in that group, which therefore still exists and is still the
-/// same one. The guard's searches are in it too, so none of them outlasts it. What left the group is out
-/// of its reach, and is looked for at once, beside the child's own time, not only after it.
+/// doing then.
+///
+/// Why that never hits a stranger: `kill 0` names no number, it signals the group of the process that
+/// sends it, and this process is in the group it was started for. While it is there the group exists, and
+/// the system gives a group's number to nobody as long as the group has a member. So the group is still
+/// the same one three seconds later, also if the guard and the child have long ended, and no start time
+/// needs to be compared. The searches do kill by number, but only what has this guard's own mark.
+///
+/// The guard's searches are in the group too, so none of them outlasts it. What left the group is out of
+/// its reach, and is looked for at once, beside the child's own time, not only after it.
 priv const GUARD: str = "trap '' HUP INT QUIT PIPE ALRM TERM; t=$$1; k=\"FREEMIX_CHILD=$$$$-$$2.\"; read -r p; read -r x; kill -s TERM 0; (sleep $$3 && kill -s KILL 0) & f & i=0; while [ $$i -lt $$t ]; do [ -z \"$$p\" ] || kill -0 $$p || break; sleep 0.1 || sleep 1; i=$$((i+1)); done; e; kill -s KILL 0"
 
 priv struct Child {

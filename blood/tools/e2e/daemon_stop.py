@@ -61,17 +61,19 @@ def below(root):
 
 def left_over(children, directory):
     """How many children were there OBEYS_S after the daemon, with any process naming the run's directory; how many of all
-    were there after GONE_S; and how many after FOLLOW_S. A guard removes what a child leaves and holds nothing itself, so it
+    were there after GONE_S; how many after FOLLOW_S; and of how many nobody knows whether they were there at OBEYS_S. A guard removes what a child leaves and holds nothing itself, so it
     has until GONE_S. Prints when each of them ended: one that ends by itself was slow, one that stays is a fault however
     busy the computer is."""
     began, late, guards = time.time(), {}, {p for p in children if cleans(p)}
-    before, looked = {}, 0
+    before, looked, unseen, tools = {}, 0, 0, set()
     while True:
         # The time first: what the table has was there then, however long the reading takes.
         now, t = time.time() - began, table()
         here = {p: start for p, start in children.items() if p in t and t[p][1] == start and t[p][2] != "Z"}
         # What a guard has started since then is in its group.
-        here.update({p: row[1] for p, row in t.items() if row[3] in guards and row[2] != "Z"})
+        started = {p: row[1] for p, row in t.items() if row[3] in guards and row[2] != "Z" and p not in children}
+        tools.update(p for p in started if p not in tools and helps(p, t, guards))
+        here.update(started)
         for path in glob.glob("/proc/[0-9]*/cmdline"):
             pid = int(path.split("/")[2])
             try:
@@ -82,15 +84,16 @@ def left_over(children, directory):
                 pass
         if looked < OBEYS_S <= now:
             # On a busy computer a look can take a second, and nobody knows when these ended.
-            for pid in set(before) - set(here) - guards:
+            for pid in set(before) - set(here) - guards - tools:
                 done = time.time() - began
                 if done - OBEYS_S > 0.2:
+                    unseen += 1
                     print("  NOT SEEN whether %d ended in time: it was there after %.1f s and gone after %.1f s" % (pid, looked, done), flush=True)
         before, looked = here, now
         if now >= OBEYS_S:
             for pid, start in here.items():
                 if (pid, start) not in late:
-                    late[pid, start] = [name_of(pid, t), None, cleans(pid) or helps(pid, t, guards), now]
+                    late[pid, start] = [name_of(pid, t), None, cleans(pid) or pid in tools, now]
                 late[pid, start][3] = now
         for (pid, start), row in late.items():
             if row[1] is None and here.get(pid) != start:
@@ -100,11 +103,11 @@ def left_over(children, directory):
         slow = sum(not row[2] for row in late.values())
         over = sum(row[3] >= GONE_S for row in late.values())
         if not here:
-            return slow, over, 0
+            return slow, over, 0, unseen
         if now >= FOLLOW_S:
             for pid in here:
                 print("  A CHILD STAYS: %s is still there %.0f s after the daemon, state %s" % (name_of(pid, t), now, t[pid][2]), flush=True)
-            return slow, over, len(here)
+            return slow, over, len(here), unseen
         time.sleep(0.05 if now < GONE_S else 0.2)
 
 
@@ -228,7 +231,7 @@ def run(mode, case):
         p.wait()
     took = time.time() - begin
     log.close()
-    left, over, stays = left_over(children, d)
+    left, over, stays, unseen = left_over(children, d)
     made, bad = judge(d) if case != "double" else (0, 0)
     text = open(d + "/log").read()
     early = case == "during startup" and code in [-s for s in ASKING] and not text
@@ -239,7 +242,7 @@ def run(mode, case):
     if not ok:
         print("  FAILED", mode, case, code, note, "left", left, "past the fixed time", over, "for good", stays, "bad", bad, "|", text[-420:].replace("\n", " / "), flush=True)
     shutil.rmtree(d, ignore_errors=True)
-    return code, took, left, made, bad, ok, stays, over
+    return code, took, left, made, bad, ok, stays, over, unseen
 
 
 def small(name, args, first):
@@ -253,7 +256,7 @@ def small(name, args, first):
     time.sleep(0.15)
     children, begin = below(p.pid), time.time()
     if p.poll() is not None:
-        return "ended early %s" % p.returncode, 0, 1, 0, 0
+        return "ended early %s" % p.returncode, 0, 1, 0, 0, 0
     p.send_signal(first)
     try:
         code = p.wait(HANG_S)
@@ -264,7 +267,7 @@ def small(name, args, first):
     return (code, time.time() - begin) + left_over(children, "/nonexistent-run")
 
 
-good = True
+good, unseen = True, 0
 print("| mode | signal | runs | exit codes | hung | median s | worst s | recordings | bad | children after %d s | any after %d s | after %d s |\n|---|---|---|---|---|---|---|---|---|---|---|---|" % (OBEYS_S, GONE_S, FOLLOW_S))
 with pool.ThreadPoolExecutor(JOBS) as workers, pool.ThreadPoolExecutor(max(1, min(3, len(CPUS) // 8))) as heavy:
     for mode in os.environ.get("STOP_MODES", " ".join(MODES)).split():
@@ -276,6 +279,7 @@ with pool.ThreadPoolExecutor(JOBS) as workers, pool.ThreadPoolExecutor(max(1, mi
             codes = collections.Counter(str(g[0]) for g in got)
             times = [g[1] for g in got]
             good &= all(g[5] for g in got)
+            unseen += sum(g[8] > 0 for g in got)
             print("| %s | %s | %d | %s | %d | %.2f | %.2f | %d | %d | %d | %d | %d |" % (
                 mode, case, RUNS, " ".join("%s:%d" % c for c in sorted(codes.items())), codes["HUNG"],
                 statistics.median(times), max(times), sum(g[3] for g in got), sum(g[4] for g in got), sum(g[2] for g in got), sum(g[7] for g in got), sum(g[6] for g in got)), flush=True)
@@ -301,7 +305,10 @@ with pool.ThreadPoolExecutor(JOBS) as workers, pool.ThreadPoolExecutor(max(1, mi
             codes = collections.Counter(str(g[0]) for g in got)
             wanted = "0" if name == "freemix-capture-node" else str(-s)
             good &= set(codes) == {wanted} and not any(g[2] or g[3] for g in got)
+            unseen += sum(g[5] > 0 for g in got)
             print("| %s | %s | %d | %s | %d | %.2f | %.2f | - | - | %d | %d | %d |" % (
                 name, s.name, RUNS, " ".join("%s:%d" % c for c in sorted(codes.items())), codes["HUNG"],
                 statistics.median(g[1] for g in got), max(g[1] for g in got), sum(g[2] for g in got), sum(g[3] for g in got), sum(g[4] for g in got)), flush=True)
-sys.exit(0 if good else 1)
+if good and unseen:
+    print("NO VERDICT: the computer was too busy to see whether every child of %d runs had ended after %d s; nothing else failed" % (unseen, OBEYS_S))
+sys.exit(1 if not good else 75 if unseen else 0)
