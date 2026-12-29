@@ -47,3 +47,35 @@ test "sync band time: a click at 96 kHz is heard with the same click at 48 kHz, 
     }
     assert heard[0].1 == 0.5 && heard[1].1 > 0.1 && heard[0].0 == heard[1].0
 }
+
+test "sync band time: every frame that comes is in the same count as without a filter, also when there is no room" {
+    for rate in [64_000u64, 96_000, 192_000] {
+        let c = source_sync_default_config(48_000, 48_000)
+        let plain = SourceSyncState.new(c, 1)?
+        c.input_rate_hz = rate
+        let held = SourceSyncState.new(c, 1)?
+        assert plain.band.half == 0 && held.band.half > 0
+        let sound = Vec.filled(9_000, 0.25f32)
+        let seed: u64 = 11
+        let at = 0u64
+        let (gone, holes) = (0u64, 0u64)
+        for n in 0..400u64 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+            // Blocks of 1 to 1,000 frames and now and then of 9,000, after a hole, a repeat or neither. The first is short.
+            let count = if n % 50 == 49 { 9_000u64 } else if n == 0 { 5 } else { 1 + (seed >> 40) % 1_000 }
+            let stamp = if n % 7 == 3 { at + (seed >> 33) % 480 } else if n % 7 == 5 { at.saturating_sub((seed >> 33) % 480) } else { at }
+            let before = held.fill_frames()
+            let a = plain.push_stamped(sound[0..count], stamp)
+            let b = held.push_stamped(sound[0..count], stamp)
+            assert a == b && !b.spliced && plain.fill_frames() == held.fill_frames() && plain.telemetry() == held.telemetry()
+            assert held.ring.len_frames() + held.band.held() == held.fill_frames()
+            // Nothing is in two counts and nothing in none.
+            let came = count + (if stamp > at { stamp - at } else { 0 })
+            assert before + came == b.fill_frames + b.trimmed_frames
+            if b.fill_frames == c.target_fill_frames { gone += 1 }
+            if b.concealed_frames > 0 { holes += 1 }
+            at = std.num.max<u64>(at, stamp + count)
+        }
+        assert gone > 20 && holes > 20
+    }
+}

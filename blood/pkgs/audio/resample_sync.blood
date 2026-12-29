@@ -360,14 +360,15 @@ pub fn SourceSyncState.push_stamped(mut s: SourceSyncState, samples: [f32], sour
     let total = s.fill_frames().saturating_add(gap).saturating_add(samples.len() - start)
     // Before anything is left out for want of room, since every sample has a part in those after it.
     if s.band.half > 0 { s.band.run(gap, samples[start..samples.len()]) }
+    let fresh = if s.band.half > 0 { s.band.out.len() } else { gap + samples.len() - start }
     if total > s.config.max_fill_frames {
-        let keep = s.config.target_fill_frames.saturating_sub(s.band.held())
+        let keep = s.config.target_fill_frames
         start = std.num.max(start, samples.len().saturating_sub(keep))
-        keep -= samples.len() - start
-        gap = min_u64(gap, keep)
-        keep -= gap
-        let drop = s.ring.len_frames() - keep
-        let _ = s.ring.discard_frames(drop)
+        gap = min_u64(gap, keep - (samples.len() - start))
+        // The newest of what is kept are still in the filter. They are counted with the others, and the queue has the rest.
+        keep = keep.saturating_sub(s.band.held())
+        fresh = min_u64(fresh, keep)
+        let _ = s.ring.discard_frames(s.ring.len_frames() - (keep - fresh))
         trimmed = trimmed.saturating_add(total - s.config.target_fill_frames)
         s.overruns += 1
         lose_clock(mut s, false)
@@ -376,7 +377,7 @@ pub fn SourceSyncState.push_stamped(mut s: SourceSyncState, samples: [f32], sour
     let pushed = samples.len() - start
     if s.band.half > 0 {
         let made = s.band.out.len()
-        let _ = s.ring.push_frames(s.band.out[made - min_u64(made, gap + pushed)..made])
+        let _ = s.ring.push_frames(s.band.out[made - fresh..made])
     } else {
         let _ = s.ring.push_silence(gap)
         let _ = s.ring.push_frames(samples[start..samples.len()])

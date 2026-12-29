@@ -95,17 +95,17 @@ priv fn DriftSource.pass(mut c: DriftSource, d: DriftSetup, frames: u64, mppm: i
 }
 
 priv fn coast_push(mut s: SourceSyncState, frames: u64) {
-    let total = s.ring.len + frames
-    let pushed = frames
+    let (total, pushed) = (s.fill_frames() + frames, frames - min_u64(s.band.lead, frames))
+    s.band.lead -= frames - pushed
     if total > s.config.max_fill_frames {
         s.overruns += 1
         s.trimmed_frames += total - s.config.target_fill_frames
         total = s.config.target_fill_frames
-        pushed = min_u64(frames, total)
+        pushed = min_u64(pushed, total - s.band.held())
         lose_clock(mut s, false)
     }
     s.ring.head = (s.ring.head + pushed) % s.ring.capacity_frames
-    s.ring.len = total
+    s.ring.len = total - s.band.held()
     s.next_source_index += frames
     s.has_index = true
     s.room.push = frames
@@ -116,7 +116,7 @@ priv fn coast_push(mut s: SourceSyncState, frames: u64) {
 priv fn coast_pull(mut s: SourceSyncState, frames: u64) {
     s.pulls += 1
     if !s.primed {
-        if s.ring.len < s.config.target_fill_frames { return }
+        if s.fill_frames() < s.config.target_fill_frames { return }
         s.primed = true
         s.phase_q24 = 0
     }
@@ -157,7 +157,7 @@ priv fn coast(mut s: SourceSyncState, mut c: DriftSource, d: DriftSetup, ppm: i6
             coast_push(mut s, push)
             push = d.push_at(s.pushes)
         }
-        let fill = s.ring.len
+        let fill = s.fill_frames()
         let pull = d.pull_at(s.pulls)
         coast_pull(mut s, pull)
         c.pass(d, pull, ppm * 1_000)

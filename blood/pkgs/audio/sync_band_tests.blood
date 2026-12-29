@@ -93,6 +93,8 @@ test "sync band: what is left out for want of room is still heard by the filter"
     let small = SourceSyncState.new(source_sync_default_config(96_000, 48_000), 1)?
     let _ = small.push_stamped(sound[0..3_000], 0)
     let much = small.push_stamped(sound[3_000..9_000], 3_000)
+    // All 9,000 are told: 31 of the 1,024 that are kept wait in the filter.
+    assert much.trimmed_frames == 7_976 && much.concealed_frames == 0
     assert !much.spliced && much.pushed_frames == 1_024 && small.fill_frames() == 1_024 && band_same(roomy, small, 993)
     let next = small.push_stamped(band_noise(mut seed, 500), 9_000)
     assert next.pushed_frames == 500 && small.fill_frames() == 1_524
