@@ -1702,6 +1702,8 @@ pub const MIN_LIVE_LAN_VIEWERS: u8 = 1
 pub const MAX_LIVE_LAN_VIEWERS: u8 = 32
 pub const MIN_LIVE_LAN_PIN_DIGITS: u8 = 4
 pub const MAX_LIVE_LAN_PIN_DIGITS: u8 = 12
+/// A shorter one works, but somebody who keeps guessing may find it during a show.
+pub const SAFE_LIVE_LAN_PIN_DIGITS: u8 = 6
 pub const MAX_LIVE_LAN_URL_BYTES: u64 = 128
 
 @derive(Copy, Eq, Hash, Show, std.Json)
@@ -1793,7 +1795,12 @@ pub struct LiveLanEntry {
     pub source: LiveLanSource = LiveLanSource.Program,
     pub max_viewers: u8 = DEFAULT_LIVE_LAN_VIEWERS,
     pub has_pin: bool = false,
+    /// The PIN has fewer than `SAFE_LIVE_LAN_PIN_DIGITS`. Left out otherwise.
+    @std.Json(omit_empty: true) pub short_pin: Option<bool> = .None,
 }
+
+/// Whether a warning is due wherever this PIN is set or used.
+pub fn live_lan_pin_is_short(pin: str) -> bool { pin.len() < SAFE_LIVE_LAN_PIN_DIGITS.to_u64() }
 
 pub fn live_lan_pin_is_valid(pin: str) -> bool {
     pin.len() >= MIN_LIVE_LAN_PIN_DIGITS.to_u64() && pin.len() <= MAX_LIVE_LAN_PIN_DIGITS.to_u64() && bytes_in_range(pin, '0', '9')

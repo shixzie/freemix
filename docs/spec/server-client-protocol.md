@@ -5620,9 +5620,16 @@ implementation). Each part adds its sentence here when it lands.
   `wrong_pins`, left out when there are none, counts the wrong PINs of the last
   minute from all addresses together. At 60 an address that has not shown the
   right PIN before gets `429` for any PIN, until the first of them is a minute
-  old. A new PIN begins both counts again.
-- LiveLAN takes 64 connections. When all are taken, a new one ends the oldest
-  that serves no viewer; a viewer's connection is never ended for another.
+  old. A new PIN ends every session and begins both counts again, so while
+  somebody guesses it puts everybody out. An empty PIN and the one before that
+  of now are refused with `401` and count as no guess: an open page sends them
+  once by itself.
+- LiveLAN takes 64 connections. When all are taken, a new one ends another:
+  first the oldest on which nothing whole was asked yet or all is said, then the
+  oldest that is being answered. A connection on which a viewer has asked for
+  the stream is never ended for another.
+- `short_pin: true` stands beside `has_pin` in the public LiveLAN settings while
+  the PIN has fewer than 6 digits, and is left out otherwise.
 - `BrowserOrder.Controls { device, enabled }` names a live page by run, input,
   source generation and nonzero page number. An operator or administrator
   outside the web interface may disable or restore `Keyboard` or `Mouse` only

@@ -32,7 +32,7 @@ test "livelan strangers: a new PIN forgets who knew the old one and what was gue
     assert viewers_join(mut v, v4(2), "4321", .None, "b", 20) is .Err(.RateLimited { .. })
     let _ = viewers_set_access(mut v, on("8765", 4))
     assert viewers_load(v, 30).wrong_pins == 0 && viewers_join(mut v, v4(2), "8765", .None, "b", 30) == .Ok("b")
-    for i in 0..60u64 { let _ = viewers_join(mut v, from(i), "4321", .None, "t", 40) }
+    for i in 0..60u64 { let _ = viewers_join(mut v, from(i), "0000", .None, "t", 40) }
     // This one knew only the old PIN.
     assert viewers_join(mut v, v4(1), "8765", .None, "c", 50) is .Err(.RateLimited { .. })
     let _ = viewers_set_access(mut v, on("", 4))
@@ -50,16 +50,42 @@ test "livelan strangers: those who know the PIN are remembered up to a bound, th
     assert viewers_join(mut v, from(1), "4321", .None, "y", 20) == .Ok("y")
 }
 
-test "livelan strangers: a full listener ends the oldest connection that serves nobody, and never a viewer's" {
+test "livelan strangers: what open pages send by themselves after a new PIN is refused and not counted as guesses" {
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("", 32))
+    // The first PIN ever: a page without one sends nothing.
+    let _ = viewers_set_access(mut v, on("4321", 32))
+    for i in 0..32u64 { assert viewers_join(mut v, from(i), "", .None, "t", 10) == .Err(.Unauthorized) }
+    assert viewers_load(v, 20).wrong_pins == 0 && v.failures.is_empty()
+    // Off and on again with another one: each of them sends the old PIN once more.
+    let _ = viewers_set_access(mut v, .None)
+    let _ = viewers_set_access(mut v, on("876543", 32))
+    for i in 0..32u64 { assert viewers_join(mut v, from(i), "4321", .None, "t", 30) == .Err(.Unauthorized) }
+    assert viewers_load(v, 40).wrong_pins == 0 && v.failures.is_empty()
+    // Also while somebody guesses, so that the page asks for the new one.
+    for i in 0..60u64 { assert viewers_join(mut v, from(100 + i), "0000", .None, "t", 50) == .Err(.Unauthorized) }
+    assert viewers_join(mut v, from(1), "4321", .None, "t", 60) == .Err(.Unauthorized)
+    assert viewers_join(mut v, from(1), "876543", .None, "t", 60) is .Err(.RateLimited { .. })
+    // The one before the old one is a guess again, and the old one is right once it is set again.
+    let _ = viewers_set_access(mut v, on("4321", 32))
+    assert viewers_join(mut v, from(1), "4321", .None, "a", 70) == .Ok("a")
+    let _ = viewers_set_access(mut v, on("111111", 32))
+    assert viewers_join(mut v, from(1), "876543", .None, "t", 80) == .Err(.Unauthorized) && viewers_load(v, 90).wrong_pins == 1
+}
+
+test "livelan strangers: a full listener ends silent connections first, then the oldest being answered, never a viewer's" {
     let conns: Vec<Conn> = []
-    for i in 0..4u64 { conns.push(new_conn(-1, true, from(i), 100 + i)) }
-    // The oldest is a viewer's, and one of the other listener is older still.
+    for i in 0..5u64 { conns.push(new_conn(-1, true, from(i), 100 + i)) }
+    // The oldest is a viewer's, the next is just being answered, and one of the other listener is older still.
     conns[0].viewer = 7
+    conns[1].phase = .Sending
+    conns[3].phase = .Lingering
     conns.push(new_conn(-1, false, from(9), 1))
-    assert make_room(mut conns, 200) && conns[1].phase == .Gone
-    assert make_room(mut conns, 200) && conns[2].phase == .Gone
+    assert make_room(mut conns, 200) && conns[2].phase == .Gone && conns[1].phase == .Sending
+    assert make_room(mut conns, 200) && conns[3].phase == .Gone && conns[1].phase == .Sending
     // What came in this turn has not been read yet.
-    assert !make_room(mut conns, 103)
-    assert make_room(mut conns, 200) && conns[3].phase == .Gone
-    assert !make_room(mut conns, 200) && conns[0].phase == .Reading && conns[4].phase == .Reading
+    assert make_room(mut conns, 104) && conns[1].phase == .Gone && conns[4].phase == .Reading
+    assert !make_room(mut conns, 104)
+    assert make_room(mut conns, 200) && conns[4].phase == .Gone
+    assert !make_room(mut conns, 200) && conns[0].phase == .Reading && conns[5].phase == .Reading
 }

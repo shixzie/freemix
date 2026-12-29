@@ -615,6 +615,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
             }
         }
     } else { .None }
+    warn_short_pin(delivery, freemix.engine.authority_show_view(core.engine).live_lan)
     let rate = core.project_template.settings.frame_rate
     let timebase = try { timeline.Timebase.new(rate.num, rate.den)? } catch {
         _ => {

@@ -69,6 +69,8 @@ priv struct Viewers {
     wrong: Vec<u64>
     /// Addresses that have shown the PIN of now.
     known: Vec<std.sys.IpAddr>
+    /// The PIN before that of now. A page that was open sends it once more by itself, which is no guess.
+    former: Option<WebSecret>
     /// The number of the last viewer.
     last_number: u64
     /// Who found the house full since LiveLAN was switched on.
@@ -79,7 +81,7 @@ priv struct Viewers {
 priv fn viewers_new() -> Viewers {
     Viewers {
         access: .None, media: .None, published: .None, stream: 0, sessions: [], failures: [],
-        wrong: [], known: [],
+        wrong: [], known: [], former: .None,
         last_number: 0, turned: [], window: window_new(),
     }
 }
@@ -107,6 +109,7 @@ priv fn viewers_set_access(mut v: Viewers, access: Option<LiveLanAccess>) -> boo
         .None => v.access is .None,
     }
     if !keep {
+        if v.access is .Some(old) { if old.pin is .Some(pin) { v.former = .Some(pin.clone()) } }
         v.sessions.clear()
         v.failures.clear()
         v.wrong.clear()
@@ -263,6 +266,8 @@ priv fn viewers_join(
     viewers_prune(mut v, now)
     let .Some(access) = v.access.clone() else { return .Err(.Off) }
     if access.pin is .Some(expected) {
+        let right = std.crypto.ct_eq(pin, expected.text)
+        if !right && viewers_outdated(v, pin) { return .Err(.Unauthorized) }
         let i: u64 = 0
         while i < v.failures.len() {
             if v.failures[i].remembered(now) { i += 1 } else { let _ = v.failures.try_remove(i) }
@@ -278,7 +283,7 @@ priv fn viewers_join(
             // Guesses that cannot be counted are not allowed.
             return .Err(.RateLimited { seconds: FAILURE_WINDOW_MS / 1000 })
         }
-        if !std.crypto.ct_eq(pin, expected.text) {
+        if !right {
             viewers_failed(mut v, at, address, now)
             viewers_guessed(mut v, now)
             return .Err(.Unauthorized)

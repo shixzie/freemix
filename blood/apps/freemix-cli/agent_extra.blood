@@ -245,7 +245,7 @@ priv struct AgentRoute { slot: u8, output: str, source: str, overlays: str, audi
 @derive(std.Json)
 priv struct AgentScreen { slot: str, source: str, scaling: str, showing: bool }
 @derive(std.Json)
-priv struct AgentLanRoute { enabled: bool, source: str, maxViewers: u8, pin: bool }
+priv struct AgentLanRoute { enabled: bool, source: str, maxViewers: u8, pin: bool, shortPin: bool }
 @derive(std.Json)
 priv struct AgentRoutes { outputs: Vec<AgentOutputName>, routes: Vec<AgentRoute>, displays: Vec<AgentScreen>, liveLan: AgentLanRoute, fadeCurve: str, guides: Vec<str> }
 
@@ -266,7 +266,7 @@ priv fn agent_routes(s: freemix.protocol.SnapshotMessage) -> AgentRoutes {
             scaling: match d.scaling { .Fit => "fit", .Fill => "fill", .Stretch => "stretch", .OneToOne => "one_to_one" } })
     }
     let liveLan = AgentLanRoute { enabled: s.live_lan.enabled, source: match s.live_lan.source { .Program => "program", .Output(o) => "output:${o.value}" },
-        maxViewers: s.live_lan.max_viewers, pin: s.live_lan.has_pin }
+        maxViewers: s.live_lan.max_viewers, pin: s.live_lan.has_pin, shortPin: s.live_lan.short_pin == .Some(true) }
     let fades = s.fade_to_black_settings
     AgentRoutes { outputs: s.outputs.map { o => AgentOutputName { output: "${o.output.value}", name: remote_clean(o.name),
         fades: fades.affects(o.output), fadeFrames: fades.duration(o.output), fadePicture: freemix.routing.fade_picture(s.logical_outputs, o.output.value) } }, routes,

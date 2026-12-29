@@ -44,3 +44,11 @@ test "LiveLAN changes replay once, redact events and recover the private PIN" {
         assert !core.snapshot().live_lan.has_pin
     }
 }
+
+test "LiveLAN tells that a PIN is short, and nothing else about it" {
+    for (digits, short) in [("1234", true), ("12345", true), ("123456", false), ("123456789012", false)] {
+        let entry = public_live_lan(freemix.model.LiveLanConfig { enabled: true, pin: .Some(freemix.model.LiveLanPin { digits: digits.clone() }) })
+        assert entry.has_pin && (entry.short_pin == .Some(true)) == short && !std.json.encode(entry).contains(digits)
+    }
+    assert public_live_lan(freemix.model.LiveLanConfig { enabled: true }).short_pin.is_none()
+}

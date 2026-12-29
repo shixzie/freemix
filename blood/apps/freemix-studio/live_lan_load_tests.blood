@@ -33,32 +33,57 @@ test "livelan load: Studio tells measured from calculated, says that the house i
     assert lan_state_text(view) == "LIVE, 2 of 3 viewers, 5900 kbps" && lan_load_text(view).is_empty()
 }
 
-test "livelan strangers: Studio says what strangers do and what helps, in both languages, and nothing while all is well" {
+test "livelan strangers: Studio says that somebody guesses, what it costs and what not to do, in lines that are wide enough" {
     let load = freemix.protocol.LiveLanLoad { window_ms: 10_000, sent_kbps: 0, planned_seat_kbps: 1, planned_full_kbps: 2, turned_away: 3 }
     let status = freemix.protocol.LiveLanStatus { state: .Live, url: "http://192.168.1.20:8080/", viewers: 2, egress_kbps: 0, load: .Some(load.clone()) }
     let view = freemix.studio_admin.OutputView {
         show: "Evening", role: "operator", online: true, live_lan_status: .Some(status.clone()),
-        live_lan: freemix.protocol.LiveLanEntry { enabled: true, max_viewers: 2, has_pin: false },
+        live_lan: freemix.protocol.LiveLanEntry { enabled: true, max_viewers: 2, has_pin: true },
     }
-    assert lan_missed_text(view) == "Full without a PIN: a PIN keeps strangers out"
-    assert lan_missed_text(view, .Es) == "Completo y sin PIN: un PIN deja fuera a los extraños"
-    view.live_lan.max_viewers = 3
-    assert lan_missed_text(view).is_empty()
-    view.live_lan = freemix.protocol.LiveLanEntry { enabled: true, max_viewers: 2, has_pin: true }
-    assert lan_missed_text(view).is_empty()
-    for (count, en, es) in [
-        (1u32, "1 wrong PIN in a minute", "1 PIN incorrecto en un minuto"), (59, "59 wrong PINs in a minute", "59 PIN incorrectos en un minuto"),
-        (60, "Somebody is guessing the PIN: nobody new gets in", "Alguien prueba PIN: no entra nadie nuevo"),
-    ] {
+    let draft = lan_draft(view.live_lan)
+    let calm = lan_hint_text(view, view.live_lan, false, draft)
+    assert lan_missed_text(view).is_empty() && calm == "A PIN is set. Leave this empty to keep it. Video is not encrypted."
+    for (count, en, es) in [(1u32, "1 wrong PIN in a minute", "1 PIN incorrecto en un minuto"), (59, "59 wrong PINs in a minute", "59 PIN incorrectos en un minuto")] {
         load.wrong_pins = .Some(count)
         status.load = .Some(load.clone())
         view.live_lan_status = .Some(status.clone())
         assert lan_missed_text(view) == en && lan_missed_text(view, .Es) == es
+        assert lan_hint_text(view, view.live_lan, false, draft) == calm && lan_load_text(view).starts_with("All 2 places taken")
     }
+    // Who misses pictures already comes before a few wrong PINs, and the alarm hides neither.
+    load.wrong_pins = .Some(60)
     load.viewers = [freemix.protocol.LiveLanViewer { number: 7, sent_kbps: 1_910, skipped: 9, quiet_ms: 0 }]
     status.load = .Some(load)
     view.live_lan_status = .Some(status)
-    assert lan_missed_text(view) == "1 viewer missed pictures · Somebody is guessing the PIN: nobody new gets in"
+    // `load` is 420 points wide and `hint` 520, at some 6.3 points for a letter.
+    assert lan_load_text(view) == "Somebody is guessing the PIN: new viewers are held out" && lan_load_text(view).len() * 63 < 4_200
+    assert lan_load_text(view, .Es) == "Alguien prueba el PIN: no entra nadie nuevo"
+    draft.pin = "4321"
+    for d in [lan_draft(view.live_lan), draft] {
+        let hint = lan_hint_text(view, view.live_lan, false, d)
+        assert hint == "Those watching go on. Changing the PIN now would put everybody out." && hint.len() * 63 < 5_200
+    }
+    assert lan_missed_text(view) == "1 viewer missed pictures"
+    let text = outputs_text(view)
+    for part in ["  Somebody is guessing the PIN", "  Those watching go on."] { assert text.contains(part) }
     view.online = false
-    assert lan_missed_text(view).is_empty()
+    assert lan_missed_text(view).is_empty() && lan_load_text(view).is_empty() && lan_hint_text(view, view.live_lan, false, lan_draft(view.live_lan)) == calm
+}
+
+test "livelan strangers: Studio warns of a PIN with fewer than six digits where it is typed and as long as it is set" {
+    let view = freemix.studio_admin.OutputView {
+        show: "Evening", role: "operator", online: true, live_lan: freemix.protocol.LiveLanEntry { enabled: true, max_viewers: 2, has_pin: true, short_pin: .Some(true) },
+    }
+    let words = "A PIN with fewer than 6 digits can be guessed during a show."
+    let draft = lan_draft(view.live_lan)
+    assert lan_hint_text(view, view.live_lan, false, draft) == words && outputs_text(view).contains(words)
+    assert lan_hint_text(view, view.live_lan, false, draft, .Es) == "Un PIN de menos de 6 cifras se puede adivinar durante un programa."
+    draft.pin = "123456"
+    assert lan_hint_text(view, view.live_lan, false, draft) != words
+    draft.pin = "12345"
+    assert lan_hint_text(view, view.live_lan, false, draft) == words && draft_problem(draft).is_empty()
+    draft.pin = "123"
+    assert lan_hint_text(view, view.live_lan, false, draft) == "The PIN must be 4 to 12 digits"
+    view.live_lan.short_pin = .None
+    assert !outputs_text(view).contains(words)
 }

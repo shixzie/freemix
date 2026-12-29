@@ -3,8 +3,10 @@ namespace freemix.live_web
 // What many addresses together could do that one alone cannot: guess the PIN, and hold every connection. Against both
 // the PIN has to stay a defence, for without one nothing tells a crowd of viewers from one machine with many addresses.
 
-/// Wrong PINs that all addresses together may try in a minute. Four digits then last for more than an hour on average,
-/// six for most of a week. After that only those who have shown the right one before are asked.
+/// Wrong PINs that all addresses together may try in a minute. After that only those who have shown the right one before
+/// are asked. Whoever goes on for a show of three hours finds four digits for certain (all are tried after 167 minutes),
+/// five with 11 % and six with 1 %. A lower or a growing limit would not save four digits and would let fewer addresses
+/// keep new viewers out: fifteen can do that now for as long as they like, with four tries a minute each.
 pub const WEB_MAX_WRONG_PINS: u64 = 60
 /// Addresses remembered for the right PIN. Only whoever knows it can fill this.
 priv const MAX_KNOWN: u64 = 256
@@ -23,6 +25,12 @@ priv fn viewers_besieged(mut v: Viewers, address: std.sys.IpAddr, now: u64) -> O
     .Some((FAILURE_WINDOW_MS - now.saturating_sub(v.wrong[0]) + 999) / 1000)
 }
 
+/// Whether this is what an open page sends by itself after the PIN was set or changed. It is refused and not counted.
+priv fn viewers_outdated(v: Viewers, pin: str) -> bool {
+    if pin.is_empty() { return true }
+    match v.former { .Some(old) => std.crypto.ct_eq(pin, old.text), .None => false }
+}
+
 priv fn viewers_guessed(mut v: Viewers, now: u64) {
     if v.wrong.len() < WEB_MAX_WRONG_PINS { v.wrong.push(now) }
 }
@@ -33,16 +41,23 @@ priv fn viewers_know(mut v: Viewers, address: std.sys.IpAddr) {
     v.known.push(address)
 }
 
-/// When LiveLAN has no connection left: ends the oldest that serves no viewer, so that a newcomer can ask. Whoever only
-/// holds connections open loses them, and a viewer never does. One that came in this very turn is left to be read first.
+/// Whether nothing whole was asked on it yet, or all is said.
+priv fn Conn.silent(c: Conn) -> bool { c.phase == .Reading || c.phase == .Lingering }
+
+/// When LiveLAN has no connection left: ends one so that a newcomer can ask. First the oldest that is silent, and only if
+/// there is none the oldest that is being answered. One on which a viewer has asked for the stream is never ended, and
+/// one that came in this very turn is left to be read first.
 priv fn make_room(mut conns: Vec<Conn>, now: u64) -> bool {
-    let oldest: Option<u64> = .None
+    let chosen: Option<u64> = .None
     for i in 0..conns.len() {
         if !conns[i].lan || conns[i].phase == .Gone || conns[i].viewer != 0 || conns[i].came >= now { continue }
-        let older = match oldest { .Some(j) => conns[i].came < conns[j].came, .None => true }
-        if older { oldest = .Some(i) }
+        let better = match chosen {
+            .Some(j) => if conns[i].silent() == conns[j].silent() { conns[i].came < conns[j].came } else { conns[i].silent() },
+            .None => true,
+        }
+        if better { chosen = .Some(i) }
     }
-    let .Some(i) = oldest else { return false }
+    let .Some(i) = chosen else { return false }
     conns[i].phase = .Gone
     true
 }

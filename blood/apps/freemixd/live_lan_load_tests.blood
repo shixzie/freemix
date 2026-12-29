@@ -51,3 +51,21 @@ test "livelan strangers: wrong PINs reach the status, none are left out, and bot
     assert viewer_load(freemix.live_web.LiveWebLoad { wrong_pins: 60 }, 1, 1).wrong_pins == .Some(60)
     assert freemix.live_web.WEB_MAX_WRONG_PINS == freemix.protocol.MAX_LIVE_LAN_WRONG_PINS.to_u64()
 }
+
+priv fn lan_config(digits: str, enabled: bool) -> freemix.model.LiveLanConfig {
+    freemix.model.LiveLanConfig { enabled, pin: .Some(freemix.model.LiveLanPin { digits: digits.clone() }) }
+}
+
+test "livelan strangers: the daemon warns at its start of a short PIN, only where LiveLAN is on, and does not tell it" {
+    let bound = Delivery { bound: freemix.live_web.LiveWebAddresses { live_lan: .Some(std.sys.SocketAddr.localhost(0)) } }
+    provide { std.sys.Stdio.Capture } {
+        warn_short_pin(bound, lan_config("987654", true))
+        warn_short_pin(bound, lan_config("9876", false))
+        warn_short_pin(Delivery {}, lan_config("9876", true))
+        warn_short_pin(bound, freemix.model.LiveLanConfig { enabled: true })
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        warn_short_pin(bound, lan_config("9876", true))
+        let said = std.sys.Stdio.Capture.stderr_text()?
+        assert said.contains("warning: the LiveLAN PIN has fewer than 6 digits") && !said.contains("9876")
+    }
+}

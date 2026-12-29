@@ -85,6 +85,14 @@ priv fn announce_delivery(delivery: Delivery) needs { std.sys.Stdio } {
     }
 }
 
+/// At the start, where whoever runs the daemon reads it. The PIN itself is never told.
+priv fn warn_short_pin(delivery: Delivery, config: freemix.model.LiveLanConfig) needs { std.sys.Stdio } {
+    if delivery.bound.live_lan is .None || !config.enabled { return }
+    if config.pin is .Some(pin) && freemix.protocol.live_lan_pin_is_short(pin.digits) {
+        std.sys.Stdio.eprintln("freemixd: warning: the LiveLAN PIN has fewer than ${freemix.protocol.SAFE_LIVE_LAN_PIN_DIGITS} digits and can be guessed during a show")
+    }
+}
+
 priv fn original_root(root: ViewerRoot) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.lstat(root.path)) is .Ok(st) && st.kind == .Dir && st.file_id() == .Some(root.identity)
 }
