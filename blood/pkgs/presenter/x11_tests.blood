@@ -566,7 +566,19 @@ priv fn xt_cover(mut s: XwServer) -> str
     ""
 }
 
-/// A monitor goes without an event, as by `xrandr --delmonitor`, while the other output always has a picture under way.
+/// Whether the question about the monitors has come behind the request that `hold` keeps back.
+priv fn XwServer.asked_behind(s: XwServer) -> bool {
+    let at = 0u64
+    while at + 4 <= s.inbox.len() {
+        if at > 0 && s.inbox[at] == 140 && s.inbox[at + 1] == 42 { return true }
+        let size = std.bytes.load_u16_le(s.inbox, at + 2).to_u64() * 4
+        if size == 0 { return false }
+        at += size
+    }
+    false
+}
+
+/// A monitor goes without an event, as by `xrandr --delmonitor`, while the other output has a picture under way.
 priv fn xt_steady(mut s: XwServer) -> str
     needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
     fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
@@ -576,25 +588,30 @@ priv fn xt_steady(mut s: XwServer) -> str
     Presenter.start([program_on(0), program_on(1)])?
     let _ = Presenter.poll(0)
     if !s.until(0, black) || !s.until(80, black) { return "black windows" }
-    let _ = s.monitors.try_remove(1)
-    for i in 0..20u64 {
-        Presenter.present(0, .Program, xt_colour(80, 60, 100 + i.to_u8(), 0, 0))?
-        // Half a second for one picture. The worker wakes all the time, as a show wakes it, and always finds it open.
-        s.hold = true
-        for _ in 0..250 {
-            s.step()
-            let _ = X11Desk.aim(0, freemix.io.DisplayId { value: "x11:LEFT" })
-            std.sys.Clock.sleep(std.time.millis(2))
-        }
-        s.hold = false
+    // Without shared memory a 43 is always the question behind a picture. Unanswered, it keeps that picture open.
+    s.hold = true
+    Presenter.present(0, .Program, xt_colour(80, 60, 200, 10, 20))?
+    for _ in 0..4_000 {
         s.step()
-        if s.id_at(80) != 0 { continue }
-        let _ = Presenter.poll(600)
-        let lost = Presenter.status()
-        if lost.outputs[1].health != .Waiting || lost.outputs[0].health == .Waiting || lost.error.is_some() { return "state without the monitor" }
-        return ""
+        if s.inbox.len() >= 4 && s.inbox[0] == 43 { break }
+        std.sys.Clock.sleep(std.time.millis(2))
     }
-    "a monitor that is gone is not noticed while pictures flow"
+    if s.inbox.len() < 4 || s.inbox[0] != 43 || s.lights(0) != .Some((200u8, 10u8, 20u8)) { return "no picture is held" }
+    // Every earlier question has its answer, with both monitors in it.
+    let _ = s.monitors.try_remove(1)
+    // The worker gives a silent server up after five seconds.
+    let since = std.sys.Clock.now()
+    while !s.asked_behind() {
+        if std.sys.Clock.now() > since + 3_000_000_000 { return "the monitors are not asked for while a picture is open" }
+        std.sys.Clock.sleep(std.time.millis(2))
+        s.step()
+    }
+    s.hold = false
+    if !s.until(80, .None) { return "a monitor that is gone keeps its window" }
+    let _ = Presenter.poll(600)
+    let lost = Presenter.status()
+    if lost.outputs[1].health != .Waiting || lost.outputs[0].health == .Waiting || lost.error.is_some() { return "state without the monitor" }
+    ""
 }
 
 /// The server does not admit us.
@@ -676,7 +693,7 @@ test "x11 output: a server that falls silent under a covered output is given up 
     }
 }
 
-test "x11 output: a monitor that goes without an event is noticed while pictures flow" {
+test "x11 output: a monitor that goes without an event is noticed while a picture is under way" {
     if !std.os.linux() { return }
     provide { freemix.devices.PipewireSys, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         assert xt_run(.Steady, xt_pair())? == ""
