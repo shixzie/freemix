@@ -6038,8 +6038,13 @@ implementation). Each part adds its sentence here when it lands.
   for a cut only, Preview keeps the source that stands there when the command is
   carried out, in the same revision; if that is `input` itself, the old Program
   takes its place. Left out it is false. It needs both
-  `select_preview` and `transition`, is refused while a transition or T-bar runs,
-  and changes no picture if Program names the source already.
+  `select_preview` and `transition`, and changes no picture if Program names the
+  source already. While an automatic transition runs, only the input that it goes
+  to is accepted, without a change; any other, the one that it leaves too, is
+  refused with the field issue `transition_in_progress`. While a T-bar is held
+  every `take_input` is refused so.
+  `desired_program` names the destination from the start of a transition, and
+  `realized_program` changes when the transition swaps the pictures.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

@@ -191,8 +191,8 @@ camera = Camera()
 
 
 def keys():
-    for key, does in (("F1", "camera left 500 2"), ("F2", "camera up 500 2"), ("F3", "camera recall 3 2"), ("F4", "camera stop 2"), ("F5", "camera store 50"), ("F6", "camera go 50"),
-                      ("F7", "camera home 2"), ("F8", "camera recall 1 2"), ("F9", "camera right 1000 50"), ("F10", "camera left 500 3"), ("F11", "camera recall 9 2"), ("WheelUp", "camera zoom-in 500 2")):
+    for key, does in (("F1", "camera left 500 2"), ("F2", "camera up 500 2"), ("F3", "camera recall 3 2"), ("F4", "camera stop 2"), ("F5", "camera store id:50"), ("F6", "camera go id:50"),
+                      ("F7", "camera home 2"), ("F8", "camera recall 1 2"), ("F9", "camera right 1000 id:50"), ("F10", "camera left 500 3"), ("F11", "camera recall 9 2"), ("WheelUp", "camera zoom-in 500 2")):
         cli("keymap", KEYS, "set", key, does)
     need(cli("keymap", KEYS, "set", "F12", "camera left 1001 2", bad=True).returncode != 0, "a speed of 1001 was taken")
     daemon = serve()

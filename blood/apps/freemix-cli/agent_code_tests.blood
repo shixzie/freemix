@@ -386,7 +386,7 @@ test "agent code: an operator lowers the limits of a launch, and every text name
     let launch = agent_launch(["code", "--control", "127.0.0.1:9", "--program-calls", "7", "--program-calls-per-second", "5", "--program-compute-ms", "100"])?
     assert launch.access.code.calls == 7 && launch.access.code.per_second == 5 && launch.access.code.compute_ms == 100
     for bad in [("--program-calls", "1001"), ("--program-calls-per-second", "0"), ("--program-compute-ms", "2001")] {
-        assert (try agent_launch(["code", "--control", "127.0.0.1:9", bad.0, bad.1])).is_err()
+        assert (try agent_launch(["code", "--control", "127.0.0.1:9", bad.0.clone(), bad.1.clone()])).is_err()
     }
     let told = "at most 7 calls, 5 a second"
     assert agent_about(launch.access, agent_catalogue()).contains(told) && agent_code_help(launch.access.code).contains(told)

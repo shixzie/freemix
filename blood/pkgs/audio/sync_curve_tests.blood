@@ -50,19 +50,19 @@ test "sync curve: a queue that is read in step gives the very samples, and one t
     let made = 0u64
     let differs = false
     for i in 0..600u64 {
-        // Exactly the fill it aims at, then 4 frames a block too few.
-        let n: u64 = if i == 0 { 1_024 } else if i <= 100 { 480 } else { 476 }
+        // Exactly the fill it aims at. Then 4 frames a block too few: it reads slower. Then 20: it runs dry.
+        let n: u64 = if i == 0 { 1_024 } else if i <= 100 { 480 } else if i <= 400 { 476 } else { 460 }
         let sound = curve_tone(made, n, 5_000.0, 48_000.0)
         made += n
         let _ = plain.push_block(sound)
         let _ = curved.push_block(sound)
-        let _ = plain.pull_block(mut a[0..480])
-        let _ = curved.pull_block(mut b[0..480])
-        if i <= 100 { assert a == b } else if a != b { differs = true }
-        assert plain.fill_frames() == curved.fill_frames()
+        let x = plain.pull_block(mut a[0..480])
+        let y = curved.pull_block(mut b[0..480])
+        assert x == y
+        if i <= 100 { assert a == b && !x.fell_short() } else if a != b { differs = true }
+        if i == 400 { assert plain.telemetry().stretched_pulls > 0 && plain.telemetry().underruns == 0 }
     }
-    let (x, y) = (plain.telemetry(), curved.telemetry())
-    assert differs && x.underruns > 0 && x.underruns == y.underruns && x.stretched_pulls == y.stretched_pulls
+    assert differs && plain.telemetry().underruns > 0 && plain.telemetry() == curved.telemetry()
 }
 
 test "sync curve: a curve stays within full scale and passes through its samples" {

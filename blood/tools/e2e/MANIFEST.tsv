@@ -147,7 +147,7 @@ grade_show_bench.sh	-	-	50	SW-019	color	bench	quiet
 hostile_access.sh	freemixd,freemix-cli	-	900	RC-008	hostile	check	-
 hostile_ports.sh	freemixd,freemix-cli	-	390	RC-008	hostile	check	-
 hostile_sources.sh	freemixd,freemix-cli	-	480	IN-015	hostile	check	-
-plain_places.sh	freemixd	-	900	RC-008	hostile	check	-
+plain_places.sh	freemixd,freemix-cli	-	900	RC-008	hostile	check	-
 stream_gate_log.sh	freemixd,freemix-cli	-	60	IN-015	hostile	check	-
 hostile_text.sh	freemixd,freemix-cli	-	40	-	hostile	check	-
 keymap_daemon.sh	freemixd,freemix-cli	-	30	RC-004	surfaces	check	-
@@ -307,7 +307,7 @@ web_guests.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-003	web	che
 web_guest_say.sh	-	chromium	900	RC-003	web	check	chromium
 web_guidance_daemon.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-018	web	check	chromium
 web_guidance_more.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-018	web	check	chromium
-web_inputs.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-007	web	check	chromium
+web_inputs.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	RC-007,IN-025,IN-026	web	check	chromium
 web_presenter.sh	freemixd,freemix-cli,freemix-web-probe	chromium,libreoffice-impress	900	IN-014	web	check	chromium
 web_room_camera.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	IN-028,RC-007	web	check	chromium
 zoom_chat.sh	freemixd,freemix-cli,freemix-web-probe	-	900	GX-004,GX-010	data-feeds	check	-

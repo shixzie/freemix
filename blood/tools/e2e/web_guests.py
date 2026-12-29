@@ -1,5 +1,5 @@
 """The Guests page as an operator uses it. Every step is checked at the lobby itself."""
-import http.client, json, os, secrets, ssl, threading, time
+import hashlib, http.client, json, os, re, secrets, ssl, threading, time
 import web_axe, web_cdp, web_daemon
 from web_cdp import Failed, check, story, wait
 
@@ -186,7 +186,12 @@ def run(browser, held):
     wait("those that went out arrived, and no other", 10, lambda: heard(ana)[2:] == ["line %d" % n for n in range(lines)])
     with open(os.path.join(show.bundle, "journal", "journal.log")) as f:
         log = f.read()
-    check("the journal has the operator and whom they wrote to, not the words", "guest_say_%d" % ana.id in log and "guest_say_group_1" in log and "on in ten" not in log)
+    # The daemon may have written its journal anew since then: the record with `guest_say_4` in it goes, its receipt stays. The command's id in the receipt
+    # is a sum over the lobby, whom it was for and the words, so it names each message in both forms of the journal.
+    room = json.loads(show.lobby("guests", "--json"))["lobby"]
+    sent = lambda whom, body: "peer-" + hashlib.sha256(("guest-say:%s:guest_say_%s:%s" % (room, whom, body)).encode()).hexdigest()
+    kept = set(re.findall(r'"idempotency_key":"guest say result [^"]+","command_id":"([^"]+)"', log))
+    check("the journal has whom the operator wrote to, not the words", {sent(ana.id, markup), sent("group_1", "Stand by")} <= kept and sent("group_1", markup) not in kept and "on in ten" not in log, "%d receipts of messages in %d bytes" % (len(kept), len(log)))
     check("speaking is left to the intercom", page.run("!!document.querySelector('#desk a[href^=\"/listen\"]')") and "On no intercom channel" in text(at(ana)))
 
     press(ana, "guest-hold")

@@ -31,6 +31,7 @@ test "data feeds: format and date rules of the launch file reach the title" {
         ("\"number\":{\"divide\":100,\"rounding\":\"reject\"},\"format\":{\"decimals\":1}", "1249", "TBC (fallback_fraction)"),
         ("\"format\":{\"decimals\":2}", "n/a", "TBC (fallback_not_number)"),
         ("\"date\":{\"pattern\":\"%d.%m.%Y %H:%M\",\"utc_offset\":\"+01:00\"}", "2026-12-28T20:15:00Z", "28.12.2026 21:15"),
+        ("", "2026-12-28T20:15:00Z", "2026-12-28T20:15:00Z"),
         // A value without an offset is shown as written, unless the file says whose time it is.
         ("\"date\":{\"pattern\":\"%H:%M\",\"utc_offset\":\"+01:00\"}", "2026-12-28 20:15:00", "20:15"),
         ("\"date\":{\"pattern\":\"%H:%M\",\"utc_offset\":\"+01:00\",\"source_offset\":\"Z\"}", "2026-12-28 20:15:00", "21:15"),
@@ -39,7 +40,10 @@ test "data feeds: format and date rules of the launch file reach the title" {
         ("\"date\":{\"pattern\":\"%d.%m.%Y\"}", "28/12/2026", "TBC (fallback_not_date)"),
         ("\"date\":{\"pattern\":\"%d.%m.%Y\"}", "1798488900", "TBC (fallback_not_date)"),
     ]
-    for (rule, cell, want) in rows { std.test.assert_eq("${rule} of ${cell}", dft_shown(rule, cell), want) }
+    for (rule, cell, want) in rows {
+        let got = dft_shown(rule, cell)
+        std.test.assert_eq("${rule} of ${cell} gave ${got}", got, want)
+    }
 }
 
 test "data feeds: format and date rules that cannot be right are refused at launch" {

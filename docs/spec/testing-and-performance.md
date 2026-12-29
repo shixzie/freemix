@@ -151,7 +151,7 @@ The longest recorded run of the built daemon is two hours, on an earlier version
 
 ## 8. Gates and tools
 
-Run these from `blood/`. They need Blood 0.0.23 and Clang 16 or newer. Always name
+Run these from `blood/`. They need Blood 0.0.26 and Clang 16 or newer. Always name
 the packages and a compiler database of your own.
 
 | Gate | What it judges |
