@@ -37,15 +37,15 @@ test "install: an FFmpeg that cannot be told the matrix of a stream late is name
 
 test "install: an FFmpeg that cannot play MP2 sound in a playlist is named by its version, in every language, and is still good enough" {
     provide { freemix.catalog.Catalogs.BuiltIn } {
-        for version in ["7.1.4", "7.1.5", "7.1.5-0+deb13u1", "n7.1.5-12-g1fdbca85aa"] {
+        for version in ["7.1.4", "7.1.4-0ubuntu1", "7.1.5", "7.1.5-0+deb13u1", "n7.1.5-12-g1fdbca85aa"] {
             let rows: Vec<DoctorRow> = []
             provide { StandIns(fake_ffmpeg(version, [], 0)) } { doctor_media(mut rows) }
             assert found(rows, "media.ffmpeg") == "ok" && found(rows, "media.ffmpeg.playlists") == "old"
             assert rows.count({ row => row.state != .Fine }) == 1u64
             for row in rows {
                 if row.id != "media.ffmpeg.playlists" { continue }
-                assert row.state == .Warning && row.text.starts_with("FFmpeg ${version} does not play playlists")
-                assert cli_translate(row.text, "es").starts_with("FFmpeg ${version} no reproduce las listas") && cli_translate(row.fix, "es") != row.fix
+                assert row.state == .Warning && row.text.starts_with("FFmpeg 7.1.5 does not play playlists") && row.text.ends_with("; this is ${version}")
+                assert cli_translate(row.text, "es").ends_with("; este es ${version}") && cli_translate(row.fix, "es") != row.fix
             }
         }
     }

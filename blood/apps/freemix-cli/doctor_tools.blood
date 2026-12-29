@@ -8,7 +8,8 @@ namespace freemix_cli_main
 priv const FFMPEG_OLDEST: (u64, u64) = (5, 1)
 /// FFmpeg 7.0 can read an option from a pipe, which is how `live_source` names the matrix of a stream that names none.
 priv const FFMPEG_LATE: (u64, u64) = (7, 0)
-/// These lose the decoder of a playlist's sound when it turns out to be MP2: `codec_close` in FFmpeg's `demux.c`.
+/// 7.1.5 was seen to lose the decoder of a playlist's sound when it turns out to be MP2 (`codec_close` in `demux.c`). 7.1.4 has
+/// the same code there, and 7.1.6 and 8.0 have other code. A build with a repair of its own is named too: only its number is known.
 priv const FFMPEG_NO_MP2_LISTS: [str; 2] = ["7.1.4", "7.1.5"]
 /// The first Chromium whose `--headless=new` draws pages as a window would.
 priv const CHROMIUM_OLDEST: u64 = 112
@@ -111,14 +112,14 @@ priv fn doctor_matrix(release: str) -> Option<DoctorRow> {
         fix: "Update FFmpeg if greens and reds of such a stream look wrong. Everything else is unaffected." })
 }
 
-/// What two versions of FFmpeg cannot do by a fault of their own. A build's name may stand behind the version, as in `n7.1.5-12-g1fdb`.
+/// The FFmpegs that cannot play MP2 sound in a playlist, by a fault of their own. A build's name may stand behind the version, as in `n7.1.5-12-g1fdb`.
 priv fn doctor_playlists(release: str) -> Option<DoctorRow> {
     let bare = if release.starts_with("n") { release[1..].clone() } else { release.clone() }
     for version in FFMPEG_NO_MP2_LISTS {
         if !bare.starts_with(version) { continue }
         if bare.len() > version.len() && bare.byte(version.len()) >= '0' && bare.byte(version.len()) <= '9' { continue }
-        return .Some(DoctorRow { id: "media.ffmpeg.playlists", state: .Warning, word: "old", text: "FFmpeg ${release} does not play playlists (HLS) whose sound is MP2; the versions 7.1.4 and 7.1.5 have this fault",
-            fix: "Install a newer FFmpeg, or have the sender encode the sound as AAC. Everything else is unaffected." })
+        return .Some(DoctorRow { id: "media.ffmpeg.playlists", state: .Warning, word: "old", text: "FFmpeg 7.1.5 does not play playlists (HLS) whose sound is MP2, and 7.1.4 has the same code; this is ${release}",
+            fix: "Install a newer FFmpeg, or have the sender encode the sound as AAC." })
     }
     .None
 }
