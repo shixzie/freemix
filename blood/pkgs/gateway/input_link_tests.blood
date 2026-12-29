@@ -15,8 +15,8 @@ test "input link: the web page of inputs tells the delay and what it may be off 
     let away = freemix.api.api_input_view(row)
     assert std.json.encode(away).contains("\"other_version\":true")
     for (es, delay, version) in [
-        (false, "Arrives 84 ms after capture, ±7 ms (round trip 13 ms)", "Its node runs another version of FreeMix."),
-        (true, "Llega 84 ms después de la captura, ±7 ms (ida y vuelta 13 ms)", "Su nodo usa otra versión de FreeMix."),
+        (false, "84 ms from its node to the studio, ±7 ms (round trip 13 ms)", "Its node runs another version of FreeMix."),
+        (true, "84 ms de su nodo al estudio, ±7 ms (ida y vuelta 13 ms)", "Su nodo usa otra versión de FreeMix."),
     ] {
         assert link_note(es, plain) == ""
         assert link_note(es, live).contains(delay) && link_note(es, away).contains(version)
@@ -25,5 +25,5 @@ test "input link: the web page of inputs tells the delay and what it may be off 
     let state = std.json.decode<freemix.api.ApiStatusView>(text)?
     state.inputs = [live]
     let ctx = Context { path: "/inputs", es: false, live: false, csrf: "c", paired: true, deck: false, focus: 0, offset: 0, done: false }
-    assert inputs(ctx, state, "", false, false, []).contains("Arrives 84 ms after capture")
+    assert inputs(ctx, state, "", false, false, []).contains("84 ms from its node to the studio")
 }

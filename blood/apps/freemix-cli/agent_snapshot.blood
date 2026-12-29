@@ -66,8 +66,9 @@ priv struct AgentInputView {
     preparing: bool
     /// Its picture is live, and the sound that it is set to have is not there.
     withoutSound: bool
-    /// Only of a live input from a capture node, once measured. The first may be off by half of the second.
-    captureDelayMs: Option<u32>
+    /// Only of a live input from a capture node, once measured: from the node's program to the studio, without the
+    /// camera's own time. The first may be off by half of the second.
+    nodeDelayMs: Option<u32>
     roundTripMs: Option<u32>
     /// Offline because its capture node runs another version of FreeMix.
     otherVersion: bool
@@ -96,7 +97,7 @@ priv fn agent_input_view(s: freemix.protocol.SnapshotMessage, row: freemix.proto
         preview: row.input == s.realized_preview, locked: s.edit_locks.project || s.edit_locks.is_input_locked(row.input),
         paused: row.lifecycle.paused, closed: row.lifecycle.closed, offline: row.lifecycle.offline.is_some(), offlineReason,
         preparing: row.lifecycle.preparing, withoutSound: row.lifecycle.without_sound == .Some(true), frozen,
-        captureDelayMs: if link is .Some(l) { .Some(l.delay_ms) } else { .None }, roundTripMs: if link is .Some(l) { .Some(l.round_trip_ms) } else { .None },
+        nodeDelayMs: if link is .Some(l) { .Some(l.delay_ms) } else { .None }, roundTripMs: if link is .Some(l) { .Some(l.round_trip_ms) } else { .None },
         otherVersion: row.lifecycle.other_version == .Some(true),
         freeze: if freeze is .Declined(_) { "declined" } else { freeze.token() }, freezeReason, look, reload: s.media_reload.contains(row.input), delayFrames,
     }

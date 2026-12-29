@@ -159,7 +159,7 @@ priv fn hdr_note(es: bool, reason: Option<str>) -> str {
 priv fn link_note(es: bool, item: freemix.api.ApiInputView) -> str {
     if item.link is .Some(link) {
         let (delay, off, trip) = (link.delay_ms, link.error_ms(), link.round_trip_ms)
-        return "<p>${tr(es, "Arrives ${delay} ms after capture, ±${off} ms (round trip ${trip} ms)", "Llega ${delay} ms después de la captura, ±${off} ms (ida y vuelta ${trip} ms)")}</p>"
+        return "<p>${tr(es, "${delay} ms from its node to the studio, ±${off} ms (round trip ${trip} ms)", "${delay} ms de su nodo al estudio, ±${off} ms (ida y vuelta ${trip} ms)")}</p>"
     }
     if item.other_version != .Some(true) { return "" }
     "<p class='hot'>${tr(es, "Its node runs another version of FreeMix. Both must be the same.", "Su nodo usa otra versión de FreeMix. Ambas deben ser iguales.")}</p>"

@@ -11,10 +11,10 @@ test "input link: agents read the delay, the round trip and the other version, a
     let first = agent_snapshot_data("inputs.get", asw_json("{\"input\":\"${s.inputs[0].input.value}\"}")?, s, p)?
     for row in [items.at(0)?, first] {
         let text = std.json.encode(row)
-        assert text.contains("\"captureDelayMs\":84") && text.contains("\"roundTripMs\":13") && !agent_bool(row, "otherVersion")?
+        assert text.contains("\"nodeDelayMs\":84") && text.contains("\"roundTripMs\":13") && !agent_bool(row, "otherVersion")?
     }
     let second = std.json.encode(items.at(1)?)
-    assert second.contains("\"captureDelayMs\":null") && second.contains("\"roundTripMs\":null") && second.contains("\"otherVersion\":true")
+    assert second.contains("\"nodeDelayMs\":null") && second.contains("\"roundTripMs\":null") && second.contains("\"otherVersion\":true")
 }
 
 test "input link: agents read in the list of capture nodes which one another version keeps away" {

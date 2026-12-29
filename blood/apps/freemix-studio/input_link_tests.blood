@@ -2,10 +2,14 @@ namespace freemix_studio_main
 
 test "inputs board: a node's input tells its delay and what it may be off by, or the other version, in both languages" {
     let view = input_check_view()
+    // What warns comes first, for a narrow column cuts the end off.
+    view.catalogue[0].lifecycle.paused = true
+    view.locked_inputs = [view.catalogue[0].input.value]
     let before = input_state_text(view, view.catalogue[0])
+    assert before.ends_with("Paused, Locked")
     view.catalogue[0].lifecycle.link = .Some(freemix.protocol.InputLink { delay_ms: 84, round_trip_ms: 13 })
-    assert input_state_text(view, view.catalogue[0]) == "${before}, Arrives 84 ms after capture, ±7 ms (round trip 13 ms)"
-    assert input_state_text(view, view.catalogue[0], .Es).contains("Llega 84 ms después de la captura, ±7 ms (ida y vuelta 13 ms)")
+    assert input_state_text(view, view.catalogue[0]) == "${before}, 84 ms from its node to the studio, ±7 ms (round trip 13 ms)"
+    assert input_state_text(view, view.catalogue[0], .Es).contains("84 ms de su nodo al estudio, ±7 ms (ida y vuelta 13 ms)")
     // Input 4 is offline already.
     let away = input_state_text(view, view.catalogue[3])
     view.catalogue[3].lifecycle.other_version = .Some(true)

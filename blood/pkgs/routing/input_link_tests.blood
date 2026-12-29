@@ -6,7 +6,7 @@ test "input link: the listing tells the delay, the round trip and the other vers
     let plain = catalogue_text([row.clone()], [])
     assert !plain.contains("delay") && !plain.contains("version")
     row.lifecycle.link = .Some(freemix.protocol.InputLink { delay_ms: 84, round_trip_ms: 13 })
-    assert catalogue_text([row.clone()], []).ends_with(" capture_delay_ms=84 round_trip_ms=13\n")
+    assert catalogue_text([row.clone()], []).ends_with(" node_delay_ms=84 round_trip_ms=13\n")
     row.lifecycle.link = .None
     row.lifecycle.offline = .Some("device_unavailable")
     row.lifecycle.other_version = .Some(true)

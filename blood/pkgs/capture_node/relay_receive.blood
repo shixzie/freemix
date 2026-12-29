@@ -79,9 +79,10 @@ pub struct RelayReport {
     pub coding: RelayCoding = .Raw
     /// Bytes of pictures as they travelled.
     pub picture_bytes: u64 = 0
-    /// From capture until the picture is ready here, or the sound of a source without pictures. None until measured.
+    /// From when the node's program had the whole picture until it is here, decoded if it came compressed. Of a source
+    /// without pictures it is the sound's. The camera and its helper come before it. None until measured.
     pub latency_us: Option<u64> = .None
-    /// The least round trip seen. Latency may be off by up to half of it.
+    /// The least round trip of about the last 30. Latency may be off by up to half of it.
     pub round_trip_us: Option<u64> = .None
 }
 

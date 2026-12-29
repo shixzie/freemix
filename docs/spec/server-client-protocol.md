@@ -6042,12 +6042,15 @@ implementation). Each part adds its sentence here when it lands.
   `realized_program` changes when the transition swaps the pictures.
 - A live input whose source is on a capture node carries `link` in its
   `lifecycle`: `{ delay_ms, round_trip_ms }`, whole milliseconds, rounded up, at
-  most 600000. `delay_ms` runs from capture on the node until the picture is
-  ready in the studio (of a source without pictures: its sound). It holds
-  neither the wait for lip sync nor the input's own delay. `round_trip_ms` is the
-  least time seen for a question to the node and its answer. The clocks of both
-  machines are compared by that question, so `delay_ms` may be off by up to half
-  of `round_trip_ms`, either way. `link` is absent until the first picture was
+  most 600000. `delay_ms` runs from when the node's program has the whole picture
+  until the studio has received it, and decoded it if it came compressed (of a
+  source without pictures: its sound). It is not the delay from the camera to
+  Program: the time of the camera and its driver comes before it, the wait for
+  lip sync and the input's own delay come after it. `round_trip_ms` is for a
+  question to the node and its answer, the least of about the last 30, one a
+  second. The clocks of both machines are compared by that question, so
+  `delay_ms` may be off by up to half of `round_trip_ms`, either way, and by the
+  drift of the clocks since then, about 1.5 ms at most. `link` is absent until the first picture was
   measured, after every new start of the stream again, and while the input is
   offline, preparing, paused or closed. `InputAvailability.links` lists these
   inputs, each once, as `{ input, link }`.

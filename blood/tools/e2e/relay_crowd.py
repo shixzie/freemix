@@ -62,7 +62,7 @@ def told(show):
     for _ in range(50):
         row = next((i for i in (show.api("/api/status") or {}).get("inputs", []) if i["id"] == 100), {})
         words = next((w for w in (show.remote("input", "list", quiet=True) or "").split("\n") if w.startswith("input id=100 ")), "")
-        if row.get("link") and " capture_delay_ms=" in words and " round_trip_ms=" in words:
+        if row.get("link") and " node_delay_ms=" in words and " round_trip_ms=" in words:
             print("  the input's row: %s, and `input list` says it too" % row["link"])
             return True
         time.sleep(0.2)

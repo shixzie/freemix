@@ -403,6 +403,7 @@ priv fn host_speak(mut h: RelayHost, now_ns: u64) needs { std.sys.Fs, std.sys.En
 /// One turn, without waiting. True if there may be more to do right away.
 priv fn host_step(mut h: RelayHost, now_ns: u64) -> bool
     needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, freemix.process.Processes, ScreenAccess, Desktop, freemix.devices.ProducerAudio, std.tasks.Tasks, freemix.capture_node.RelayLink } {
+    let began = std.sys.Clock.now()
     let before = h.node.status().sent_bytes
     host_reap(mut h.retiring)
     host_look(mut h, now_ns / 1_000_000)
@@ -415,7 +416,8 @@ priv fn host_step(mut h: RelayHost, now_ns: u64) -> bool
         h.coded.took_ns += std.sys.Clock.now().saturating_sub(from)
     }
     host_quality(mut h, now_ns)
-    h.node.pump(now_ns)
+    // The studio compares the clocks by this time. That of the turn's start is too old once pictures were encoded.
+    h.node.pump(now_ns + std.sys.Clock.now().saturating_sub(began))
     host_events(mut h)
     host_speak(mut h, now_ns)
     let status = h.node.status()
