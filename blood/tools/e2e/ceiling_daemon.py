@@ -46,8 +46,9 @@ def get(port, token, path):
     return json.load(urllib.request.urlopen(q, timeout=10))
 
 
-def run(name, sounds, limit=None, forget=False, file="take.mp4", more=()):
-    """Records and streams all sounds once. `limit` sets both outputs, `forget` makes it a project of an earlier version."""
+def run(name, sounds, limit=None, forget=False, file="take.mp4", more=(), stall=0):
+    """Records and streams all sounds once. `limit` sets both outputs, `forget` makes it a project of an earlier version.
+    `stall` holds the daemon for so many seconds in the first sound, so that the show skips ticks."""
     root = "%s/%s" % (WORK, name)
     os.makedirs(root + "/out")
     show = root + "/show.freemix"
@@ -96,6 +97,11 @@ def run(name, sounds, limit=None, forget=False, file="take.mp4", more=()):
             except OSError:
                 continue
             row = next((o for o in state["destinations"] if o["kind"] == "recorder"), None)
+            if stall and row and row["samples"] > RATE:
+                d.send_signal(signal.SIGSTOP)
+                time.sleep(stall)
+                d.send_signal(signal.SIGCONT)
+                stall = 0
             if row and row["samples"] > (seconds + 2) * RATE:
                 break
         check("%s: the daemon plays all of it" % name, d.poll() is None and state is not None and row and row["samples"] > seconds * RATE, open(root + "/log").read()[-600:] if d.poll() is not None else "")
@@ -139,6 +145,13 @@ for n in range(1, int(os.environ.get("FM_RUNS", "3")) + 1):
     found = peak(wav)
     check("old-%d: a project without the setting sounds as before, with no limiter" % n, found > 1.0 and "ceiling_millidb" not in row, "%.2f dBTP" % found)
     check("old-%d: and its recording is not read again" % n, not row["decoded"], row["decoded"])
+# The file gets silence for the ticks that a held daemon skips, and its own meter has to hear that too.
+tone = [("a long tone at a quarter of the rate", [0.99 * math.sin(math.pi / 2 * i + math.pi / 4) for i in range(RATE * 12)])]
+row, wav, _, _ = run("gap", tone, -6, stall=1)
+check("gap: the recorder put silence in for skipped ticks", row["silent"] >= 10, "%d silent, %d missing" % (row["silent"], row["missing"]))
+found, says = peak(wav), row["loudness"]["max_true_peak_dbtp"]
+check("gap: no true peak of the recording over -6.0 dBTP", found <= -5.9, "%.2f dBTP" % found)
+check("gap: the daemon's own meter agrees after it", abs(says - found) <= 0.15, "%.2f and %.2f dBTP" % (says, found))
 TITLE = "M\u00fcller, clean"
 _, wav, mkv, _ = run("tracks", sounds, file="take.mkv", more=("--record-track", TITLE + "=strip:1", "--record-track-codec", "pcm", "--allow-record-strip", "1"))
 rows = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=channels:stream_tags=title", "-of", "json", mkv], capture_output=True, check=True).stdout)["streams"]

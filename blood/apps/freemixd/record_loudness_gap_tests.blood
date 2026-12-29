@@ -1,0 +1,140 @@
+namespace freemixd_main
+
+// What the meter of a recording says when the recorder has put silence into the file for ticks that the show skipped.
+
+priv service RlgTape { fn blocks() -> Vec<Vec<f32>> }
+
+priv struct RlgKept { limiter: freemix.true_peak.OutputLimiter, sound: Vec<f32> = [] }
+
+/// A recorder at 25 pictures a second that keeps what it writes, tick by tick, after the ceiling. An empty tick becomes
+/// silence, as in the real one. With `limits` the meter may read its sound: a plain stereo file with a ceiling.
+priv layer RlgSink(ceiling: Option<f64>, limits: bool): freemix.live_sink.Sinks, RlgTape {
+    let kept: std.sync.Mutex<Vec<RlgKept>> = std.sync.Mutex.new([])
+    let written: std.sync.Mutex<Vec<Vec<f32>>> = std.sync.Mutex.new([])
+    fn blocks() -> Vec<Vec<f32>> { written.with { all => all.clone() } }
+    fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+    fn open(_spec: freemix.live_sink.SinkSpec) -> freemix.live_sink.SinkHandle fails { freemix.live_sink.SinkError } { freemix.live_sink.SinkHandle { id: 1 } }
+    fn push(_handle: freemix.live_sink.SinkHandle, rgba: [u8], master: [f32]) -> freemix.live_sink.PushOutcome fails { freemix.live_sink.SinkError } {
+        let silent: Vec<f32> = Vec.filled(if master.is_empty() { 3_840u64 } else { 0u64 }, 0.0f32)
+        let sound = kept.with { mut all =>
+            if all.is_empty() { all.push(RlgKept { limiter: freemix.true_peak.OutputLimiter.new(ceiling) }) }
+            if master.is_empty() { all[0].limiter.process(silent, mut all[0].sound) } else { all[0].limiter.process(master, mut all[0].sound) }
+            all[0].sound.clone()
+        }
+        written.with { mut all => all.push(sound.clone()) }
+        if rgba.is_empty() { .Repeated } else { .Queued }
+    }
+    fn limited(_handle: freemix.live_sink.SinkHandle, mut into: Vec<f32>) -> bool {
+        if limits { kept.with { all => into = all[0].sound.clone() } }
+        limits
+    }
+    fn set_ceilings(_rows: [freemix.live_sink.SinkCeiling]) {}
+    fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
+    fn status(_handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+    fn log(_handle: freemix.live_sink.SinkHandle) -> str fails { freemix.live_sink.SinkError } { "" }
+    fn stop(_handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {}
+    fn abort(_handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {}
+    fn reap(_handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkReport fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+}
+
+/// One tick of 40 ms as `encode_picture` gives it: 12 kHz, whose peaks lie half way between the samples. Broken off where
+/// the limiter does not expect it, it has a peak 0.8 dB over its own.
+priv fn rlg_tick(mut d: Destination, tick: u64, level: f64) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    let at = level * 0.7071067811865476
+    let block: Vec<f32> = []
+    for i in 0..1_920u64 {
+        let v = (if i % 4 < 2 { at } else { 0.0 - at }).to_f32()
+        block.push(v)
+        block.push(v)
+    }
+    let heard = d.status.samples
+    d.tick = tick
+    push_pair(mut d, [1u8], block, tick * 40)
+    if d.status.samples > heard { record_loudness(mut d, block) }
+}
+
+priv fn rlg_recorder(ceiling_millidb: Option<i64>) -> Destination fails { MediaError } {
+    let d = local_test_recorder(1, "/safe", false)?
+    d.spec.fps_num = 25
+    d.spec.fps_den = 1
+    d.spec.ceiling_millidb = ceiling_millidb
+    d
+}
+
+priv fn rlg_meter(blocks: [Vec<f32>], silent: bool) -> freemix.audio.LoudnessReading fails { freemix.audio.LoudnessError } {
+    let meter = freemix.audio.LoudnessMeter.new(48_000, .Stereo, 2)?
+    for at in 0..blocks.len() {
+        // Without the silent ticks the sound's last 73 frames are missing as well: they come out with the first of those.
+        if silent || at < 25 || (at >= 30 && at < 55) || at >= 155 { meter.push_interleaved(blocks[at], 2, 48_000)? }
+    }
+    meter.reading()
+}
+
+priv fn rlg_apart(what: str, a: Option<f64>, b: Option<f64>, mut out: Vec<str>) {
+    if a is .Some(x) && b is .Some(y) && std.f64.abs(x - y) <= 0.001 { return }
+    out.push("${what}: the meter ${a}, the file ${b}")
+}
+
+/// A second of sound, 5 ticks missed, a second of it louder, 150 missed of which the file gets 4 s, and a second again.
+/// What the recorder's meter and a meter over the file say differently, and what the file and the joined sound have as peak.
+priv fn rlg_run(ceiling_millidb: Option<i64>) -> (Vec<str>, f64, f64)
+    needs { freemix.live_sink.Sinks, freemix.live_sink.Volume, RlgTape } fails { MediaError, freemix.audio.LoudnessError } {
+    let d = rlg_recorder(ceiling_millidb)?
+    for t in 0..25u64 { rlg_tick(mut d, t, 0.8) }
+    for t in 30..55u64 { rlg_tick(mut d, t, 0.9) }
+    for t in 205..230u64 { rlg_tick(mut d, t, 0.8) }
+    read_record_loudness(mut d)
+    let blocks = RlgTape.blocks()
+    let out: Vec<str> = []
+    if blocks.len() != 180 || d.status.silent != 105 || d.status.dropped != 50 {
+        out.push("${blocks.len()} ticks in the file, ${d.status.silent} silent, ${d.status.dropped} in no file")
+    }
+    let file = rlg_meter(blocks, true)?
+    let joined = rlg_meter(blocks, false)?
+    let hops = if d.loudness.take() is .Some(m) { m.meter.reading().measured_hops } else { 0u64 }
+    if hops != file.measured_hops { out.push("the meter heard ${hops} steps of 0.1 s, the file has ${file.measured_hops}") }
+    let said = d.status.loudness ?? RecordingLoudness { integrated_lufs: .None, range_lu: .None, max_true_peak_dbtp: .None }
+    rlg_apart("true peak", said.max_true_peak_dbtp, file.max_true_peak_dbtp, mut out)
+    rlg_apart("integrated", said.integrated_lufs, file.integrated_lufs, mut out)
+    rlg_apart("range", said.range_lu, file.lra_lu, mut out)
+    (move out, file.max_true_peak_dbtp ?? 0.0, joined.max_true_peak_dbtp ?? 0.0)
+}
+
+test "loudness gap: after silence for skipped ticks the meter of a recording says what the file has, also after a second gap" {
+    provide { RlgSink(.Some(-6.0), true), StorageReadings([]) } {
+        let (apart, file, joined) = rlg_run(.Some(-6_000))?
+        assert apart == []
+        // Else this sound could not show the fault: the file keeps the ceiling, and the same sound joined does not.
+        assert file <= -6.0 && file > -6.3
+        assert joined > file + 0.5
+    }
+}
+
+test "loudness gap: a recording with tracks and one without a ceiling count the silence too" {
+    provide { RlgSink(.Some(-6.0), false), StorageReadings([]) } {
+        let (apart, file, _) = rlg_run(.Some(-6_000))?
+        assert apart == [] && file <= -6.0
+    }
+    provide { RlgSink(.None, false), StorageReadings([]) } {
+        let (apart, file, _) = rlg_run(.None)?
+        assert apart == [] && file > -1.2 && file < 0.0
+    }
+}
+
+test "loudness gap: silent ticks are as long as the show's where a tick is not whole samples long" {
+    provide { RlgSink(.None, false), StorageReadings([]) } {
+        let d = rlg_recorder(.None)?
+        rlg_tick(mut d, 0, 0.5)
+        d.spec.fps_num = 30_000
+        d.spec.fps_den = 1_001
+        let frames: Vec<u64> = []
+        for _ in 0..5 {
+            record_silence(mut d, freemix.live_sink.SinkHandle { id: 1 })
+            let .Some(m) = d.loudness.take() else { assert false; return }
+            frames.push(m.limited.len() / 2)
+            d.loudness = .Some(move m)
+        }
+        // 8,008 samples in five ticks.
+        assert frames == [1_601, 1_602, 1_601, 1_602, 1_602]
+    }
+}

@@ -390,7 +390,10 @@ priv fn make_up(mut d: Destination, handle: freemix.live_sink.SinkHandle) needs 
     }
     let most = std.num.min<u64>(missed, freemix.live_sink.SINK_MADE_UP_S * d.spec.fps_num / d.spec.fps_den)
     let done = 0u64
-    while done < most && (try freemix.live_sink.Sinks.push(handle, [], [])) == .Ok(.Repeated) { done += 1 }
+    while done < most && (try freemix.live_sink.Sinks.push(handle, [], [])) == .Ok(.Repeated) {
+        done += 1
+        record_silence(mut d, handle)
+    }
     d.segment_count += done
     d.status.accepted += done
     d.status.repeated += done
