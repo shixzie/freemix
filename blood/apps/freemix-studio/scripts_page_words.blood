@@ -215,11 +215,15 @@ priv fn scripts_page_below(s: ScriptsPageState, d: ScriptsPageData, room: u64) -
     let .Some(t) = s.trial else { return scripts_page_log(s, d, room) }
     if t.script != s.script || room == 0 { return scripts_page_log(s, d, room) }
     let out: Vec<freemix.ui.GuideText> = []
-    let whole = t.lines.len() <= room
+    // Lines that no answer had room for take a line of this page.
+    let whole = t.lines.len() + (if t.unlisted != 0 { 1u64 } else { 0u64 }) <= room
     for i in 0..(if whole { t.lines.len() } else { room - 1 }) { out.push(scripts_page_trial_line(t.lines[i])) }
     if !whole {
         let left = t.lines.len() - (room - 1)
-        out.push(freemix.ui.guide_text("${left} more lines with: script try ${s.script}", "${left} líneas más con: script try ${s.script}"))
+        if t.unlisted == 0 { out.push(freemix.ui.guide_text("${left} more lines with: script try ${s.script}", "${left} líneas más con: script try ${s.script}")) }
+        else { out.push(freemix.ui.guide_text("${left} more lines with: script try ${s.script}. Left out, no room: ${t.unlisted}", "${left} líneas más con: script try ${s.script}. Faltan por espacio: ${t.unlisted}")) }
+    } else if t.unlisted != 0 {
+        out.push(freemix.ui.guide_text("Lines left out, no room: ${t.unlisted}", "Líneas que faltan por espacio: ${t.unlisted}"))
     }
     if t.lines.is_empty() { out.push(freemix.ui.guide_text("It would do nothing.", "No haría nada.")) }
     out

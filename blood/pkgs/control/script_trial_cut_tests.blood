@@ -1,0 +1,90 @@
+namespace freemix.control
+
+// WASM_LONG in the text format. The last four bytes of the file are what a test sets: rounds, commands of a round, whether
+// they are `title_text` with 110 quotes instead of `cut`, and whether input 99 is asked for at the end.
+//
+// (import "freemix_v1" "cut" (func $cut (param i32 i32)))
+// (import "freemix_v1" "title_text" (func $text (param i32 i32 i64 i32 i32)))
+// (import "freemix_v1" "wait" (func $wait (param i64)))
+// (memory 1)
+// (func (export "run") (local $round i32) (local $n i32)
+//   (loop $rounds
+//     (local.set $n (i32.const 0))
+//     (loop $lines
+//       (if (i32.load8_u (i32.const 112))
+//         (then (call $text (i32.const 2) (i32.const 0) (i64.const 1) (i32.const 0) (i32.const 110)))
+//         (else (call $cut (i32.const 2) (i32.const 0))))
+//       (br_if $lines (i32.lt_u (local.tee $n (i32.add (local.get $n) (i32.const 1))) (i32.load8_u (i32.const 111)))))
+//     (if (i32.lt_u (local.tee $round (i32.add (local.get $round) (i32.const 1))) (i32.load8_u (i32.const 110)))
+//       (then (call $wait (i64.const 1)) (br $rounds))))
+//   (if (i32.load8_u (i32.const 113)) (then (call $cut (i32.const 99) (i32.const 0)))))
+// (data (i32.const 0) "...110 quotes...\03\3c\00\00")
+priv const WASM_LONG: str = "AGFzbQEAAAABFQRgAn9/AGAFf39+f38AYAF+AGAAAAI8AwpmcmVlbWl4X3YxA2N1dAAACmZyZWVtaXhfdjEKdGl0bGVfdGV4dAABCmZyZWVtaXhfdjEEd2FpdAACAwIBAwUDAQABBwcBA3J1bgADCmQBYgECfwNAQQAhAQNAQfAALQAABEBBAkEAQgFBAEHuABABBUECQQAQAAsgAUEBaiIBQe8ALQAASQ0ACyAAQQFqIgBB7gAtAABJBEBCARACDAELC0HxAC0AAARAQeMAQQAQAAsLC3gBAEEAC3IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIgM8AAA="
+
+/// Tries the module with these four bytes.
+priv fn tc_try(mut core: ControlCore, script: u64, rounds: u8, commands: u8, text: bool, fails_last: bool) -> freemix.protocol.ScriptTrialReport
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError, freemix.protocol.WireError } {
+    let bytes = sw_bytes(WASM_LONG)
+    let end = bytes.len()
+    bytes[end - 4] = rounds
+    bytes[end - 3] = commands
+    bytes[end - 2] = if text { 1u8 } else { 0u8 }
+    bytes[end - 1] = if fails_last { 1u8 } else { 0u8 }
+    let all: [u8] = bytes
+    let source = sw_send(mut core, std.enc.base64_str(all, .Standard))?
+    let _ = sw_do(mut core, .Admin, "set${script}", sw_set(script, source))?
+    let report = tr_whole(mut core, .Admin, script, 0)?
+    report.validate()?
+    report
+}
+
+priv fn tc_end(report: freemix.protocol.ScriptTrialReport) -> str {
+    let shown = report.lines.len()
+    "${report.state} ${report.issue ?? "-"}, ${shown} lines and ${report.unlisted}, ${report.waits} waits"
+}
+
+test "script trial cut: a module that does more than 128 things is told how it ends, and how many lines are missing" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        // Two rounds of 60 commands with a wait between them are 121 lines, a third one with its wait 182.
+        assert tc_end(tc_try(mut core, 1, 2, 60, false, false)?) == "done -, 121 lines and 0, 1 waits"
+        assert tc_end(tc_try(mut core, 2, 3, 60, false, false)?) == "done -, 128 lines and 54, 2 waits"
+        // The refusal is the line that is missing, so the message has to say it.
+        let failed = tc_try(mut core, 3, 3, 60, false, true)?
+        assert tc_end(failed) == "failed script_failed:refused:1:1, 128 lines and 55, 2 waits"
+        assert failed.message is .Some(why) && why.contains("99") && failed.lines.all { line => line.verdict != .Some("refused") }
+        // This one does go on. What it would do after its third wait is not counted.
+        assert tc_end(tc_try(mut core, 4, 9, 60, false, false)?) == "cut rows, 128 lines and 55, 3 waits"
+        // Exactly full, and nothing is missing.
+        assert tc_end(tc_try(mut core, 5, 3, 42, false, false)?) == "done -, 128 lines and 0, 2 waits"
+    }
+}
+
+test "script trial cut: lines that are too long for one answer are counted, and a script that ended is not said to go on" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        let name = std.text.repeat("\"", freemix.engine.MAX_INPUT_NAME_BYTES)
+        assert sw_do(mut core, .Admin, "a", .RenameInput { input: pc_id(2), name })? == "accepted"
+        let long = tc_try(mut core, 1, 2, 60, true, false)?
+        assert long.state == "done" && long.issue.is_none() && long.waits == 1
+        // 121 lines happened, and an answer has room for about 70 of these.
+        assert long.lines.len() > 60 && long.lines.len() < 80 && long.lines.len() + long.unlisted == 121
+        assert std.json.encode(long).len() < freemix.protocol.MAX_SCRIPT_DESK_BYTES
+        let failed = tc_try(mut core, 2, 2, 60, true, true)?
+        assert failed.state == "failed" && failed.message.is_some() && failed.lines.len() + failed.unlisted == 122 && failed.unlisted > 0
+    }
+}
+
+test "script trial cut: the name of an input goes out as it is, blanks and all" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        assert sw_do(mut core, .Admin, "s", sw_set(1, "cut 4\n"))? == "accepted"
+        let names: Vec<str> = ["Cam 5", "Cam  5", " Cam 5", "Cam 5 "]
+        for i in 0..names.len() {
+            assert sw_do(mut core, .Admin, "n${i}", .RenameInput { input: pc_id(4), name: names[i].clone() })? == "accepted"
+            assert tn_named(tr_whole(mut core, .Admin, 1, 0)?) == ["+0 cut 4 = 4 ${names[i]}"]
+        }
+        // No name of the engine is like these, but a line must not carry them.
+        assert script_trial_name("a\nb") == "a b" && script_trial_name("  ") == "-" && script_trial_name(std.text.repeat("x", 300)).len() <= 240
+    }
+}

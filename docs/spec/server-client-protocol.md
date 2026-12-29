@@ -6012,7 +6012,10 @@ implementation). Each part adds its sentence here when it lands.
   failed trial now has the sentence for a script in text too, as it had for a
   module; the script log keeps to `script_failed:KIND:LINE:COLUMN` for those,
   because the sentence can name variables and values, and the log stays on the
-  disk while the answer of a trial does not.
+  disk while the answer of a trial is never saved. `unlisted` is how many lines
+  came after `lines` and had no room, 128 lines or the size of an answer; only a
+  module gets there. `state` and `issue` then still say how the script ended,
+  and `cut` with `rows` that it would go on.
 - `Ceiling` has two more kinds of output, `Headphones` and `Patch` (words
   `headphones` and `patch`): the sound devices of the headphone bus and of the
   output patch (AU-005). Neither takes a number. The four kinds before them and

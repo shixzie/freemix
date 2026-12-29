@@ -330,7 +330,7 @@ test "script page: a trial says of when its names are, and no name imitates the 
         let said = scripts_page_tried(srt_trial(state, []))
         assert said.en.ends_with(" Names are as of this trial.") && said.es.ends_with(" Los nombres son los del momento de la prueba.")
     }
-    for row in [(") refused: no such input", "\") refused: no such input\""), ("x)  refused: cut 4  no_input  gone", "\"x) refused: cut 4 no_input gone\""),
+    for row in [(") refused: no such input", "\") refused: no such input\""), ("x)  refused: cut 4  no_input  gone", "\"x) \\u{32}refused: cut 4 \\u{32}no_input \\u{32}gone\""),
         ("a\") REFUSED", "\"a\\\") REFUSED\"")] {
         let line = scripts_page_trial_line(freemix.protocol.ScriptTrialLine { at: 0, kind: "command", text: "cut 4", verdict: .Some("accepted"),
             input: .Some(freemix.protocol.ScriptTrialInput { id: 4, name: row.0.clone() }) })
@@ -338,6 +338,21 @@ test "script page: a trial says of when its names are, and no name imitates the 
     }
     // The two marks that this page let through and the command line did not.
     assert scripts_page_plain("a\u{61c}b\u{ad}c") == "a b c"
+}
+
+test "script page: a trial says how many lines had no room, below those that it shows" {
+    let said = freemix.protocol.ScriptTrialLine { at: 0, kind: "said", text: "a" }
+    let trial = srt_trial("done", [said.clone(), said.clone(), said])
+    let s = ScriptsPageState { script: 1, trial: .Some(trial.clone()) }
+    let d = ScriptsPageData {}
+    assert scripts_page_below(s, d, 3).len() == 3 && scripts_page_below(s, d, 3)[2].en == "+0  would say: a"
+    trial.unlisted = 54
+    s.trial = .Some(trial)
+    let all = scripts_page_below(s, d, 4)
+    assert all.len() == 4 && all[2].en == "+0  would say: a" && all[3].en == "Lines left out, no room: 54" && all[3].es == "Líneas que faltan por espacio: 54"
+    let few = scripts_page_below(s, d, 3)
+    assert few.len() == 3 && few[1].en == "+0  would say: a" && few[2].en == "1 more lines with: script try 1. Left out, no room: 54"
+    assert few[2].es == "1 líneas más con: script try 1. Faltan por espacio: 54"
 }
 
 test "script page: a tag, title, help and reason for every control" {

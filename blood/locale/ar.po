@@ -8991,6 +8991,10 @@ msgctxt "cli.712760cff77b"
 msgid "refused: {a}"
 msgstr "مرفوض: {a}"
 
+msgctxt "cli.cf39224f315a"
+msgid "Lines left out here, because one answer has no room for them: {a}"
+msgstr "أسطر محذوفة هنا لأن الإجابة الواحدة لا تتسع لها: {a}"
+
 msgctxt "cli.b04549313aaa"
 msgid "It is still being tried"
 msgstr "ما زالت التجربة جارية"

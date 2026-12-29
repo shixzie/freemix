@@ -103,6 +103,14 @@ priv fn script_trial_words(text: str) -> str {
     if line.is_empty() { "-" } else { line.clone() }
 }
 
+/// The name of an input as it is: a blank more or less may be all that tells
+/// two of them apart. One that a line cannot carry is written as other text.
+priv fn script_trial_name(name: str) -> str {
+    if name.len() > freemix.protocol.MAX_SCRIPT_TRIAL_TEXT || name.trim().is_empty() { return script_trial_words(name) }
+    for c: u32 in name.chars() { if c < 0x20 || c == 0x7f { return script_trial_words(name) } }
+    name.clone()
+}
+
 priv fn script_trial_report(row: ControlTrial) -> freemix.protocol.ScriptTrialReport {
     let trial = row.trial
     let out = freemix.protocol.ScriptTrialReport { trial: row.number, script: trial.script, revision: row.revision, state: "running", lines: [],
@@ -125,15 +133,11 @@ priv fn script_trial_report(row: ControlTrial) -> freemix.protocol.ScriptTrialRe
         let next = script_trial_line(trial, line)
         bytes += std.json.encode(next).len() + 1
         // Room for the rest of the answer.
-        if bytes > freemix.protocol.MAX_SCRIPT_DESK_BYTES - 4_096 {
-            if out.state != "failed" {
-                out.state = "cut"
-                out.issue = .Some("rows")
-            }
-            break
-        }
+        if bytes > freemix.protocol.MAX_SCRIPT_DESK_BYTES - 4_096 { break }
         out.lines.push(next)
     }
+    // How it ended stays true, whatever has room here.
+    out.unlisted = trial.unlisted + (trial.rows.len() - out.lines.len())
     out
 }
 
@@ -155,7 +159,7 @@ priv fn script_trial_line(trial: freemix.engine.ScriptTrial, row: freemix.engine
                 },
             }
             if trial.input_of(action) is .Some(named) {
-                out.input = .Some(freemix.protocol.ScriptTrialInput { id: named.0.value, name: script_trial_words(named.1) })
+                out.input = .Some(freemix.protocol.ScriptTrialInput { id: named.0.value, name: script_trial_name(named.1) })
             }
             out
         },

@@ -662,12 +662,14 @@ MCP client entry (the token comes from the client's environment, never from a to
   takes or chooses something else meanwhile.
 
   **Try script**, `script try` and `scripts.try` name the input that each command would take now: `cut 4 ("Camera 5")`.
-  A refused command names none. When a script fails they also say why.
+  A refused command names none. When a script fails they also say why. A second blank in a name is written `\u{32}`, so
+  names that differ only in blanks do not look the same. A module can do more than one answer has room for: the first
+  lines come, with how many were left out, and how the script ends is still told.
 
   The log of a real run does not say why a script in text failed. It has `script_failed:runtime:LINE:COLUMN` and no
   more, on purpose: the sentence can name the script's variables and values ("secret is not defined"), and the log
-  stays on the disk and goes on after a restart, while the answer of a trial is gone once it was read. Try the script
-  to read the sentence.
+  stays on the disk and goes on after a restart, while the answer of a trial is never saved. Try the script to read
+  the sentence.
 
   `true` means the draft accepted the command. Saving the part and completing playback happen separately.
   A handled conflict or unavailable action returns `false` and still costs one action. You can use a different

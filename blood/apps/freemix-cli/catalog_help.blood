@@ -670,6 +670,8 @@ priv fn cli_help_phrases() -> Vec<(str, str)> {
             "dice: {a}"),
         ("refused: {a}",
             "rechazado: {a}"),
+        ("Lines left out here, because one answer has no room for them: {a}",
+            "Líneas que faltan aquí, porque no caben en una respuesta: {a}"),
         ("It is still being tried",
             "Todavía se está probando"),
         ("It ends by itself",

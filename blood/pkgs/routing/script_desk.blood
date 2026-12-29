@@ -298,16 +298,16 @@ priv fn script_board_plain(text: str, quoted: bool) -> str {
 }
 
 /// The name of an input beside the command of a trial. Whoever names inputs is
-/// not who reads this: the quotes cannot be closed from inside, and several
-/// blanks become one, because two part the columns of the command line.
+/// not who reads this: the quotes cannot be closed from inside, and a blank
+/// after a blank is written out, because two part the columns of the command
+/// line, and a name with one blank would look the same.
 pub fn script_input_shown(name: str) -> str {
     let out = "\""
     let blank = false
     let plain = script_board_plain(name, true)
     for c in plain.chars() {
-        if c == ' ' && blank { continue }
+        if c == ' ' && blank { out.push("\\u{32}") } else { std.text.push_scalar(mut out, c) }
         blank = c == ' '
-        std.text.push_scalar(mut out, c)
     }
     out.push("\"")
     out
@@ -381,6 +381,7 @@ priv fn script_board_trial_text(trial: freemix.protocol.ScriptTrialReport) -> st
         })
         out.push("\n")
     }
+    if trial.unlisted != 0 { out.push("Lines left out here, because one answer has no room for them: ${trial.unlisted}\n") }
     out.push(match trial.state {
         "running" => "It is still being tried",
         "done" => "It ends by itself",

@@ -95,6 +95,13 @@ test "script desk: a line of a trial has an input only for a command that was no
     assert std.json.decode<ScriptTrialReport>(std.json.encode(trial))? == trial
     assert std.json.encode(line).contains("\"input\":{\"id\":5,\"name\":\"Camera 5\"}") && !std.json.encode(plain).contains("input")
     ScriptTrialReport { lines: [ScriptTrialLine { verdict: .Some("dropped"), ..line.clone() }], ..trial.clone() }.validate()?
+    // Lines that had no room come after lines that had, and an older daemon does not know them.
+    let more = ScriptTrialReport { unlisted: 7, ..trial.clone() }
+    more.validate()?
+    let sent = std.json.encode(more)
+    assert std.json.decode<ScriptTrialReport>(sent)? == more && sent.contains("\"unlisted\":7,")
+    assert std.json.decode<ScriptTrialReport>(sent.replace("\"unlisted\":7,", ""))? == trial
+    assert (try ScriptTrialReport { lines: [], ..more }.validate()).is_err()
     let bad: Vec<ScriptTrialLine> = [
         ScriptTrialLine { verdict: .Some("refused"), code: .Some("conflict"), reason: .Some("no"), ..line.clone() },
         ScriptTrialLine { kind: "said", verdict: .None, ..line.clone() }, ScriptTrialLine { kind: "waits", verdict: .None, ..line.clone() },

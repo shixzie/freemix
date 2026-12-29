@@ -101,16 +101,22 @@ test "script inputs: every verb that takes an input names it" {
         .Clock { name: "a", operation: .Start },
     ]
     let seen: Vec<str> = []
+    let takes: Vec<str> = []
     for action in named {
         assert script_action_input(show, action) == .Some(input4())
         seen.push(std.text.split(action.source(), " ")[0].clone())
+        takes.push(seen[seen.len() - 1].clone())
     }
     for action in plain {
         assert script_action_input(show, action).is_none()
         seen.push(std.text.split(action.source(), " ")[0].clone())
     }
-    // A new verb belongs in one of the two lists.
-    for verb in freemix.script.Verb.all() { assert seen.contains(verb.word()) }
+    // A new verb belongs in one of the two lists: the first if a module gives it an input.
+    for verb in freemix.script.Verb.all() {
+        let call: freemix.script.WasmCall = .Try(verb)
+        let args = call.args()
+        assert seen.contains(verb.word()) && takes.contains(verb.word()) == (args.contains(.Input) || args.contains(.MaybeInput))
+    }
     assert seen.len() == freemix.script.Verb.all().len()
     let alone: freemix.script.ScriptAction = .Take { input: .None, effect: .Cut, frames: 0 }
     assert script_action_input(show, alone).is_none() && script_action_input(show, .Preview(.Number(9u32))).is_none()
