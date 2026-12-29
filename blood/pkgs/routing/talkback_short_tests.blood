@@ -8,3 +8,11 @@ test "talkback board: a guest whose voice had holes says how many, and one witho
     status.lines[0].voice_underruns = .Some(7)
     assert talk_board_text(status).contains(" delay=40ms voice_underruns=7 echo=")
 }
+
+test "talkback board: a voice that is late after a stall says by how much, and no longer once it is back" {
+    let status = rt_status(false, 1)
+    assert !talk_board_text(status).contains("voice_late")
+    status.lines[0].voice_underruns = .Some(1)
+    status.lines[0].voice_late_ms = .Some(160)
+    assert talk_board_text(status).contains(" voice_underruns=1 voice_late=160ms echo=")
+}

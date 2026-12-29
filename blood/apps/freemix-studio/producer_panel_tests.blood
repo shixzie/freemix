@@ -179,6 +179,16 @@ test "producer panel: a press is for the guest and connection that was painted" 
     assert d.port.wish.talk.is_empty() && !d.port.note.is_empty()
 }
 
+test "producer panel: a line says how late the guest's voice is, in every language, and nothing while it is not" {
+    let line = pat_status(pat_rig()).lines[0].clone()
+    assert !producer_panel_line_text(line, [], false, false).contains("late")
+    line.voice_late_ms = .Some(160)
+    let text = producer_panel_line_text(line, [], true, true)
+    assert text.ends_with("   ·   voice 160 ms late / voz con 160 ms de retraso")
+    let speech = freemix.catalog.catalog_pairs_speech("de", "studio", [("voice {ms} ms late", "Ton {ms} ms zu spät")])
+    assert speech.say(text).ends_with("   ·   Ton 160 ms zu spät")
+}
+
 test "producer panel: a monitor that may be a loudspeaker needs a confirmation of its own" {
     let d = ppt_desk()
     producer_panel_pick_ear(mut d, "coreaudio:room")

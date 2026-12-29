@@ -1,0 +1,174 @@
+namespace freemixd_main
+
+// What a guest says while the network stands still, through the real lobby,
+// media link and queue in simulated time: `pull_guest_sound` and
+// `begin_talkback`, as in every tick of the show. `gd_*`, `gm_*` and `tb_*`
+// come from the tests beside this file.
+//
+// Every 20 ms of the voice have a level of their own, one of 17 in turn, so
+// that speech which is missing shows as a level that was passed over.
+
+priv struct KeptFeed {
+    guest: GuestFeed
+    /// How often sound is handed over, in ms: 60 is the page over HTTPS, 30 the seat of a call.
+    every: u64
+    next_ms: u64
+    /// Pieces of 20 ms that were handed over or left out.
+    said: u64 = 0
+    frames: u64 = 0
+    ticks: u64 = 0
+    /// The level that is heard now, for how many frames, and the last one that counted.
+    now: u64 = 99
+    run: u64 = 0
+    last: Option<u64> = .None
+    /// Pieces of 20 ms that were passed over.
+    missing: u64 = 0
+}
+
+priv fn gk_level(piece: u64) -> f32 { 0.1 + (piece % 17).to_f32() * 0.05 }
+
+/// A level counts after 120 frames: a break may leave no more of a piece between its fades.
+priv fn gk_hear(mut f: KeptFeed, samples: [f32]) {
+    for v in samples {
+        let place = (v - 0.1) / 0.05 + 0.5
+        let level = if place < 0.0 { 99u64 } else { place.to_u64() }
+        if level > 16 || std.f32.abs(v - gk_level(level)) > 0.004 { level = 99 }
+        if level != f.now {
+            f.now = level
+            f.run = 0
+        }
+        f.run += 1
+        if level == 99 || f.run != 120 { continue }
+        if f.last is .Some(last) && last != level { f.missing += (level + 17 - last) % 17 - 1 }
+        f.last = .Some(level)
+    }
+}
+
+/// Hands over all that was said until `next_ms`: at most the newest 400 ms, and then it says so, as page and seat do.
+priv fn gk_send(mut f: KeptFeed) needs { freemix.guest.MediaLinks } fails { freemix.guest.LobbyRefusal } {
+    let due = f.next_ms / 20
+    let lost = due - f.said > 20
+    if lost { f.said = due - 20 }
+    let samples: Vec<f32> = []
+    while f.said < due {
+        for _ in 0..960 { samples.push(gk_level(f.said)) }
+        f.said += 1
+    }
+    f.guest.seq += 1
+    let term = freemix.guest.MediaLinks.lines()[0].audio_term
+    let _ = freemix.guest.MediaLinks.receive_sound(f.guest.key, freemix.guest.MediaStamp { seq: f.guest.seq, term, lost }, samples)?
+    f.next_ms += f.every
+}
+
+priv fn gk_run(mut rig: TalkRig, mut f: KeptFeed, ms: u64)
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Clock.TestControl } fails { freemix.guest.LobbyRefusal } {
+    let rate = rig.show.frame_rate
+    let end = f.frames + ms * 48
+    while f.frames < end {
+        f.ticks += 1
+        let next = f.ticks * 48_000 * rate.den / rate.num
+        let frames = next - f.frames
+        gm_wait(next / 48 - f.frames / 48)
+        f.frames = next
+        while f.next_ms <= next / 48 { gk_send(mut f)? }
+        if f.ticks % 32 == 0 { let _ = try freemix.guest.GuestLobby.poll(f.guest.link, 0, 0) }
+        pull_guest_sound(mut rig.t, frames)
+        for voice in begin_talkback(mut rig.t, rig.project, rate, frames) { gk_hear(mut f, voice.samples) }
+    }
+}
+
+priv fn gk_guest(mut rig: TalkRig, rate: freemix.types.FrameRate, every: u64) -> KeptFeed
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Clock.TestControl } fails { freemix.guest.LobbyRefusal } {
+    rig.show.frame_rate = rate
+    let f = KeptFeed { guest: gd_guest(mut rig, 0)?, every, next_ms: every }
+    gk_run(mut rig, mut f, 10_000)?
+    f
+}
+
+/// Between two hand-overs lie `ms` instead of `every`.
+priv fn gk_stall(mut f: KeptFeed, ms: u64) { f.next_ms += ms - f.every }
+
+priv fn gk_kept(rate: freemix.types.FrameRate, every: u64, ms: u64)
+    needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Clock.TestControl, std.test.Asserts }
+    fails { freemix.guest.LobbyRefusal, MediaError, freemix.live_audio.RenderError } {
+    let rig = tb_rig()?
+    let f = gk_guest(mut rig, rate, every)?
+    assert rig.t.paths[0].short == 0 && f.last.is_some() && f.missing == 0
+    gk_stall(mut f, ms)
+    gk_run(mut rig, mut f, 4_000)?
+    std.test.assert_eq("pieces missing after ${ms} ms, every ${every} ms", f.missing, 0u64)
+    let link = freemix.guest.MediaLinks.status(freemix.guest.lobby_operator_grants())?[0]
+    assert link.dropped == 0 && rig.t.paths[0].voice.telemetry().overruns == 0
+    // From 300 ms on the voice breaks at every show rate, once. A tick that was read slower may count beside it.
+    if ms >= 300 { assert rig.t.paths[0].short == 1 || rig.t.paths[0].short == 2 }
+}
+
+test "guest speech: what was said during a stall of 150 to 400 ms is heard whole, over HTTPS" {
+    for rate in [freemix.types.FPS_60, freemix.types.FPS_25] {
+        for ms in [150u64, 200, 300, 400] {
+            provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { gk_kept(rate, 60, ms)? } } }
+        }
+    }
+}
+
+test "guest speech: what was said during a stall of 150 to 400 ms is heard whole, over WebRTC" {
+    for rate in [freemix.types.FPS_60, freemix.types.FPS_25] {
+        for ms in [150u64, 200, 300, 400] {
+            provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { gk_kept(rate, 30, ms)? } } }
+        }
+    }
+}
+
+test "guest speech: after a longer stall the newest 400 ms are heard, and what was left out counts" {
+    for every in [60u64, 30] {
+        provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+            let rig = tb_rig()?
+            let f = gk_guest(mut rig, freemix.types.FPS_60, every)?
+            gk_stall(mut f, 600)
+            gk_run(mut rig, mut f, 4_000)?
+            // 200 ms were left out before the queue, and nothing in it.
+            std.test.assert_eq("pieces missing", f.missing, 10u64)
+            assert rig.t.paths[0].voice.telemetry().overruns == 0
+            // The break, and what was left out.
+            assert rig.t.paths[0].short == 2 || rig.t.paths[0].short == 3
+        } } }
+    }
+}
+
+test "guest speech: a voice that is late says by how much, and is back in time without a cut" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let f = gk_guest(mut rig, freemix.types.FPS_60, 30)?
+        assert guest_voice_late(rig.t, rig.t.paths[0]).is_none()
+        gk_stall(mut f, 200)
+        gk_run(mut rig, mut f, 3_000)?
+        let .Some(first) = guest_voice_late(rig.t, rig.t.paths[0]) else { assert false; return }
+        assert first >= 60 && first <= 250
+        gk_run(mut rig, mut f, 20_000)?
+        let .Some(later) = guest_voice_late(rig.t, rig.t.paths[0]) else { assert false; return }
+        assert later < first * 3 / 4
+        gk_run(mut rig, mut f, 75_000)?
+        assert guest_voice_late(rig.t, rig.t.paths[0]).is_none()
+        assert f.missing == 0 && rig.t.paths[0].voice.telemetry().overruns == 0
+    } } }
+}
+
+test "guest speech: a guest whose sound is faster than any clock is held to a second, and every cut counts" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        rig.show.frame_rate = freemix.types.FPS_50
+        let f = gd_guest(mut rig, 0)?
+        let most = 0u64
+        // 50 samples for every ms, which the media link still takes.
+        for _ in 0..2_500 {
+            gm_wait(20)
+            f.seq += 1
+            let _ = freemix.guest.MediaLinks.sound(f.key, f.seq, Vec.filled(1_000, 0.5f32))?
+            pull_guest_sound(mut rig.t, 960)
+            let _ = begin_talkback(mut rig.t, rig.project, freemix.types.FPS_50, 960)
+            most = std.num.max<u64>(most, rig.t.paths[0].voice.fill_frames())
+        }
+        let cuts = rig.t.paths[0].voice.telemetry().overruns
+        assert most <= freemix.guest.MEDIA_VOICE_KEPT && most > 40_000 && cuts >= 1 && rig.t.paths[0].short >= cuts
+    } } }
+}

@@ -142,6 +142,7 @@ pub fn talk_board_text(status: freemix.protocol.TalkDeskStatus) -> str {
         }
         if line.delay_ms is .Some(ms) { out.push(" delay=${ms}ms") }
         if line.voice_underruns is .Some(n) && n > 0 { out.push(" voice_underruns=${n}") }
+        if line.voice_late_ms is .Some(ms) { out.push(" voice_late=${ms}ms") }
         out.push(" echo=${talk_health(line.echo)}\n")
     }
     for row in status.inputs {

@@ -500,6 +500,8 @@ priv fn producer_panel_line_text(line: freemix.protocol.TalkLine, names: Vec<(u6
     if !line.microphone { parts.push("mic blocked / micro bloqueado") }
     parts.push(if line.input is .Some(row) { "input / entrada ${row.input.value} ${producer_panel_name(names, row.input.value)}" } else { "no input / sin entrada" })
     if line.levels.muted { parts.push("muted / silenciado") }
+    // After a stall of the network. The number is in both halves and at the end of none, or a loaded language would lose it.
+    if line.voice_late_ms is .Some(ms) { parts.push("voice ${ms} ms late / voz con ${ms} ms de retraso") }
     std.text.join(parts, "   ·   ")
 }
 

@@ -8,12 +8,18 @@ pub struct MediaHeard {
     pub samples: Vec<f32> = []
     /// Samples to hold. 0 without a connection that may be heard.
     pub hold: u64 = 0
+    /// How often speech was left out before it came here.
+    pub cuts: u64 = 0
 }
 
 /// The most that may wait where `hold` is held. Beyond it the oldest goes, back
 /// down to `hold`, so that a delay does not stay.
 pub fn media_voice_most(hold: u64) -> u64 { std.num.max<u64>(hold * 2, 14_400) }
 
+/// One second. A host with a queue of its own loses nothing below it, see `guest_voice` in the daemon.
+pub const MEDIA_VOICE_KEPT: u64 = 48_000
+
 priv fn media_heard(mut row: MediaRow) -> MediaHeard {
-    MediaHeard { samples: std.mem.replace(mut row.voice, []), hold: media_voice_target(row) }
+    row.queued = true
+    MediaHeard { samples: std.mem.replace(mut row.voice, []), hold: media_voice_target(row), cuts: std.mem.replace(mut row.cuts, 0) }
 }

@@ -207,8 +207,12 @@ pub struct TalkLine {
     /// As the guest's browser reports it.
     pub echo: TalkHealth
     /// Ticks of the show that found too little of this guest's voice, on this
-    /// connection and with the microphone on. One pause counts once or twice.
+    /// connection and with the microphone on. One pause counts once or twice, and
+    /// speech that was left out after a stall of more than 400 ms once more.
     @std.Json(omit_empty: true) pub voice_underruns: Option<u64> = .None
+    /// How much later than usual the show has this guest's voice, after a stall
+    /// of the network. Absent below 20 ms.
+    @std.Json(omit_empty: true) pub voice_late_ms: Option<u32> = .None
 }
 
 @derive(Copy, Eq, Show, std.Json)
