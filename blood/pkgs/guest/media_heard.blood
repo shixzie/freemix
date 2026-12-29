@@ -12,6 +12,8 @@ pub struct MediaHeard {
     pub cuts: u64 = 0
     /// How long nothing at all has come from a microphone that is on. A guest who says nothing still sends silence.
     pub gone_ms: u64 = 0
+    /// It is a telephone's.
+    pub phone: bool = false
 }
 
 /// The most that may wait where `hold` is held. Beyond it the oldest goes, back

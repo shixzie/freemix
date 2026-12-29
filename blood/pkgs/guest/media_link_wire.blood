@@ -59,6 +59,8 @@ pub struct MediaStamp {
     /// Internal only. How long nothing has come from this microphone, for a host that knows better than the samples
     /// tell: it makes up what is missing, or the microphone rests. Never read from the page.
     pub gone_ms: Option<u64> = .None
+    /// Internal only. The microphone is a telephone's, which may send nothing while its owner says nothing.
+    pub phone: bool = false
 }
 
 /// `None` for another format.

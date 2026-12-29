@@ -5637,7 +5637,8 @@ implementation). Each part adds its sentence here when it lands.
   and `voice_late_ms`: how much later than usual the show has that voice after a stall,
   absent below 20 ms and a warning from 300 ms on; and `voice_missing_s`: for how many seconds nothing at all has come from
   that microphone although it is on, absent below 2 and always a warning. A guest who says nothing sends silence and is not
-  missing, nor is one who switched the microphone off or whose telephone is on hold. A row of the relay's
+  missing, nor is one who switched the microphone off. A telephone may send nothing while its owner is silent, and cannot say
+  that it is muted: its line has `phone_silent_s` instead, the same seconds and never a warning, and nothing while on hold. A row of the relay's
   `returns` in the media status may have `underruns`: how often the
   loudspeaker of that capture node found too little sound since the node began,
   as it says once a second. The statistics page has both for every session:

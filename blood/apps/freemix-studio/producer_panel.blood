@@ -529,6 +529,8 @@ priv fn producer_panel_line_text(line: freemix.protocol.TalkLine, names: Vec<(u6
     }
     // After a stall of the network. The number is in both halves and at the end of none, or a loaded language would lose it.
     if line.voice_late_ms is .Some(ms) && line.voice_warning() is .None { parts.push("voice ${ms} ms late / voz con ${ms} ms de retraso") }
+    // Ordinary for many telephones, so it is said and not warned of.
+    if line.phone_silent_s is .Some(seconds) { parts.push("no sound from the telephone for ${seconds} s / ${seconds} s sin sonido del teléfono") }
     std.text.join(parts, "   ·   ")
 }
 

@@ -426,7 +426,8 @@ priv fn talk_desk_status(d: TalkDesk, t: Talkback, caller: freemix.ingress.Calle
             if talk_path(t, line.guest.value, line.generation) is .Some(i) {
                 out.voice_underruns = .Some(t.paths[i].short)
                 out.voice_late_ms = guest_voice_late(t, t.paths[i])
-                out.voice_missing_s = guest_voice_missing(t.paths[i])
+                let missing = guest_voice_missing(t.paths[i])
+                if t.paths[i].phone { out.phone_silent_s = missing } else { out.voice_missing_s = missing }
             }
             for row in health {
                 if row.guest != line.guest.value { continue }

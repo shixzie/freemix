@@ -263,7 +263,7 @@ priv fn phone_talk(mut p: PhonePerson, mut s: freemix.sip.SipSwitch, opus: bool,
     p.turn += 1
     // On hold nothing is missing. Opus has no sound without packets; the sound of G.711 goes on, made up, so its packets tell.
     let gone_ms: Option<u64> = match s.gone_ms(p.call, now) { .None => .Some(0), .Some(ms) => if opus { .None } else { .Some(ms) } }
-    let sound = freemix.guest.MediaLinks.receive_sound(key, freemix.guest.MediaStamp { seq: p.turn, term: p.term, lost: p.lost, gone_ms }, voice) catch { e => return e == .RateLimited }
+    let sound = freemix.guest.MediaLinks.receive_sound(key, freemix.guest.MediaStamp { seq: p.turn, term: p.term, lost: p.lost, gone_ms, phone: true }, voice) catch { e => return e == .RateLimited }
     p.lost = false
     p.term = sound.media.audio_term
     phone_muted(mut p, mut s, sound.media, now)

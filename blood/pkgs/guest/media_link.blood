@@ -112,6 +112,7 @@ priv struct MediaRow {
     seen_ms: u64
     /// When something last came from the guest's microphone, or it was off.
     heard_ms: u64
+    phone: bool = false
     sound_seq: u64 = 0
     picture_seq: u64 = 0
     sound_limit: GuestRateLimiter
@@ -273,11 +274,12 @@ priv fn media_hear(mut row: MediaRow, term: Option<u64>, samples: [f32], now: u6
 }
 
 /// `term` is the one the samples were captured in, or `None` for now.
-priv fn media_sound(mut row: MediaRow, seq: u64, term: Option<u64>, samples: [f32], now: u64, lost: bool = false, gone_ms: Option<u64> = .None) -> MediaSound fails { LobbyRefusal } {
+priv fn media_sound(mut row: MediaRow, seq: u64, term: Option<u64>, samples: [f32], now: u64, lost: bool = false, gone_ms: Option<u64> = .None, phone: bool = false) -> MediaSound fails { LobbyRefusal } {
     if seq <= row.sound_seq { fail LobbyRefusal.Malformed }
     if !row.sound_limit.try_acquire(now) { fail LobbyRefusal.RateLimited }
     media_hear(mut row, term, samples, now, lost)?
     media_hear_from(mut row, term, !samples.is_empty(), gone_ms, now)
+    row.phone = phone
     row.sound_seq = seq
     row.seen_ms = now
     let first_frame = row.back_first
@@ -555,7 +557,7 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
         let answer = state.with { mut s =>
             let i = media_need(s, guest, generation)?
             camera_dispatch(mut s, now * 1000)
-            media_sound(mut s.rows[i], stamp.seq, .Some(stamp.term), samples, now, stamp.lost, stamp.gone_ms)?
+            media_sound(mut s.rows[i], stamp.seq, .Some(stamp.term), samples, now, stamp.lost, stamp.gone_ms, stamp.phone)?
         }
         media_heard_from(state, guest, generation, now)
         move answer
@@ -666,7 +668,9 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
             if media_row(s, guest, generation) is .Some(i) {
                 // A microphone that is off is not missed, and is waited for anew once it is on.
                 if !s.rows[i].media.audio_in { s.rows[i].heard_ms = now }
-                media_heard(mut s.rows[i], now)
+                let heard = media_heard(mut s.rows[i], now)
+                heard.phone = s.rows[i].phone
+                heard
             } else { MediaHeard {} }
         }
     }

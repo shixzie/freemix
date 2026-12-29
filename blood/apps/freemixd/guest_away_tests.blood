@@ -101,7 +101,7 @@ test "guest away: a telephone in G.711 whose packets stop is told, though its so
         assert freemix.guest.MediaLinks.hear_voice(line.guest, line.generation).gone_ms < 200
         ga_cut_off(2_500)
         let heard = freemix.guest.MediaLinks.hear_voice(line.guest, line.generation)
-        assert !heard.samples.is_empty() && heard.gone_ms >= 2_300 && heard.gone_ms < 2_700
+        assert heard.phone && !heard.samples.is_empty() && heard.gone_ms >= 2_300 && heard.gone_ms < 2_700
         for _ in 0..5 { let _ = pm_say(mut p, id, 0.5) }
         assert freemix.guest.MediaLinks.hear_voice(line.guest, line.generation).gone_ms < 200
         let _ = pg_ok(.Hold { call, on: true }, "hold")
@@ -123,6 +123,10 @@ test "guest away: the desk's status has the seconds, and warns of them and of a 
         assert good.lines[0].voice_missing_s.is_none() && good.lines[0].voice_warning().is_none()
         r.rig.t.paths[0].gone_ms = 5_400
         let .Status(status) = td_ask(mut r, 9, .Status)? else { assert false; return }
-        assert status.lines[0].voice_missing_s == .Some(5) && status.lines[0].voice_warning() == .Some(.Missing)
+        assert status.lines[0].voice_missing_s == .Some(5) && status.lines[0].voice_warning() == .Some(.Missing) && status.lines[0].phone_silent_s.is_none()
+        // The same from a telephone is ordinary.
+        r.rig.t.paths[0].phone = true
+        let .Status(call) = td_ask(mut r, 9, .Status)? else { assert false; return }
+        assert call.lines[0].voice_missing_s.is_none() && call.lines[0].phone_silent_s == .Some(5) && call.lines[0].voice_warning().is_none()
     } }
 }

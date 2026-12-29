@@ -33835,6 +33835,10 @@ msgctxt "studio.d16c24dab08b"
 msgid "WARNING: voice {ms} ms late"
 msgstr "تحذير: الصوت متأخر {ms} ms"
 
+msgctxt "studio.a8e0877297e3"
+msgid "no sound from the telephone for {seconds} s"
+msgstr "لا صوت من الهاتف منذ {seconds} ث"
+
 msgctxt "studio.af8b64b09d8b.09a50b"
 msgid "macOS asks whether Studio may use the microphone."
 msgstr "يسألك macOS إن كنت تسمح لـ Studio باستخدام الميكروفون."

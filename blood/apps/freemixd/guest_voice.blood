@@ -87,8 +87,9 @@ priv const VOICE_MISSING_MS: u64 = 2_000
 /// For how many whole seconds nothing at all has come from a microphone that is on, from 2 on.
 ///
 /// Such a guest is told from one who switched it off by the lobby alone, which makes `audio_in` false: the page says so in a
-/// report of its own, over HTTPS and WebRTC. A telephone has no such word, so its owner's mute sends silence or, with
-/// some telephones, nothing, and then reads as missing. One on hold does not: the call says that.
+/// report of its own, over HTTPS and WebRTC. A telephone has no such word. While its owner is silent or mutes it, it may
+/// send silence, or nothing at all, which looks like a dead line. So for a telephone the desk says it in words of its own,
+/// and warns of nothing. One on hold does not come here: the call says that.
 priv fn guest_voice_missing(path: TalkPath) -> Option<u32> {
     if !path.audio_in || path.gone_ms < VOICE_MISSING_MS { .None } else { .Some((path.gone_ms / 1_000).to_u32()) }
 }
