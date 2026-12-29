@@ -9,7 +9,7 @@ import subprocess
 import sys
 
 # Names in MANIFEST.tsv that are no Debian package. None: a script fetches a pinned archive while it runs, or tools/ci/peers.sh fetched it before.
-FETCHED = {"axe-core", "companion-module-studiocoast-vmix", "dotnet", "ffmpeg-7.1", "ffmpeg-8.1", "ffmpeg-source", "libomtnet", "libvmx",
+FETCHED = {"axe-core", "companion-module-studiocoast-vmix", "dotnet", "ffmpeg-7.1", "ffmpeg-8.1", "ffmpeg-source", "interactive-shader-format", "libomtnet", "libvmx",
            "ltc-tools-source", "mediamtx", "mysql", "ruffle", "swfmill", "swftools", "timecode_tools"}
 ALIAS = {"baresip": "baresip-core", "firefox": "firefox-esr", "gstreamer1.0": "gstreamer1.0-tools", "linphone": "linphone-cli", "mariadb": "mariadb-server-core",
          "node": "nodejs", "webkitgtk": "webkitgtk-webdriver"}

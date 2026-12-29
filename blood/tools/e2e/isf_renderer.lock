@@ -1,7 +1,6 @@
 # The renderer of ISF's authors, a package of npm that isf_reference.sh compares FreeMix with. `sh tools/ci/peers.sh isf-js`
-# fetches it, and nothing runs while it does. integrity: npm's own for the archive; build-sha256: of the file that is used.
-package interactive-shader-format
+# fetches the one archive and takes the one file out of it; nothing of it runs. isf_reference.py compares that file each time.
 version -
-integrity -
-build dist/build.js
+archive-sha256 -
+build package/dist/build.js
 build-sha256 -
