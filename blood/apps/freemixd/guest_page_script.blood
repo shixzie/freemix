@@ -515,8 +515,8 @@ $('heard').onclick=()=>{heard=true;$('heard').hidden=true;$('speakerstate').text
 $('connect').onclick=connect;
 $('chat').onsubmit=e=>{e.preventDefault();sendText();};
 $('here').onclick=link;
-// Whoever leaves is off at once, also when the answer takes long.
-$('leave').onclick=async()=>{closeMedia();await act('Leave');end('Left');};
+// Whoever leaves is off at once, with the camera and its light, also when the answer takes long. Nothing here needs it.
+$('leave').onclick=()=>{act('Leave');end('Left');};
 setInterval(()=>{if(state&&!$('room').hidden)report();},5000);
 
 refresh();
