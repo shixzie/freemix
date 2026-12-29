@@ -23,6 +23,12 @@ priv struct KeptFeed {
     last: Option<u64> = .None
     /// Pieces of 20 ms that were passed over.
     missing: u64 = 0
+    /// Frames of silence after the voice had begun, and how often it began anew.
+    silent: u64 = 0
+    holes: u64 = 0
+    quiet: bool = false
+    /// The guest's own microphone is off. The page goes on asking, without sound.
+    off: bool = false
 }
 
 priv fn gk_level(piece: u64) -> f32 { 0.1 + (piece % 17).to_f32() * 0.05 }
@@ -30,6 +36,11 @@ priv fn gk_level(piece: u64) -> f32 { 0.1 + (piece % 17).to_f32() * 0.05 }
 /// A level counts after 120 frames: a break may leave no more of a piece between its fades.
 priv fn gk_hear(mut f: KeptFeed, samples: [f32]) {
     for v in samples {
+        if f.last.is_some() {
+            if v == 0.0 { f.silent += 1 }
+            if v == 0.0 && !f.quiet { f.holes += 1 }
+            f.quiet = v == 0.0
+        }
         let place = (v - 0.1) / 0.05 + 0.5
         let level = if place < 0.0 { 99u64 } else { place.to_u64() }
         if level > 16 || std.f32.abs(v - gk_level(level)) > 0.004 { level = 99 }
@@ -50,6 +61,7 @@ priv fn gk_send(mut f: KeptFeed) needs { freemix.guest.MediaLinks } fails { free
     let lost = due - f.said > 20
     if lost { f.said = due - 20 }
     let samples: Vec<f32> = []
+    if f.off { f.said = due }
     while f.said < due {
         for _ in 0..960 { samples.push(gk_level(f.said)) }
         f.said += 1

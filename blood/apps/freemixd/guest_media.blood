@@ -185,6 +185,7 @@ priv fn adopt_talk_path(mut t: Talkback, media: freemix.guest.LobbyMedia) -> boo
         t.paths[i].voice = move voice
         t.paths[i].hold = hold
         t.paths[i].term = media.audio_term
+        t.paths[i].away = 0
         return true
     }
     t.paths.retain { p => p.guest != guest }
