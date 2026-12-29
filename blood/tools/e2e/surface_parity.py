@@ -376,6 +376,9 @@ def main():
     for door in bars:
         desk.bar([door], [0.25, 0.5, 0.75, 1])
     desk.bar(bars, [0.25, 0.5, 0.75, 1])
+    # Another surface ended that move, so the daemon ignores the values of the keys and of vMix over TCP until ten seconds pass without
+    # one (VMIX_PULL_WORDS in pkgs/api/vmix_host.blood; docs/spec/server-client-protocol.md, "SetFader remembers the T-bar").
+    time.sleep(11)
     desk.bar(bars[::-1], [0.25, 0.5, 0.25, 0])
     check("the T-bar from each of %s, and one move shared by all four: every surface follows" % ", ".join(bars), True)
     lacking = {}
