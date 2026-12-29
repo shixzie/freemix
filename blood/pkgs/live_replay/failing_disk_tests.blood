@@ -51,19 +51,27 @@ test "replay disks: a lost camera disk is told once by its input while the other
     } }
 }
 
-/// The disk of camera 2 does not take a byte into a file.
+/// The disk of camera 2 does not take a byte into a file. Which files are there is known by their numbers: a file of the
+/// library may be written after one of that disk was opened.
 priv layer BadSecondDisk: std.sys.Fs needs { std.sys.Fs } {
-    let under: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    let there: std.sync.Mutex<Vec<i32>> = std.sync.Mutex.new([])
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
-        under.with { mut x => { x = path.starts_with("/two/") } }
-        std.sys.Fs.open(path, how)?
+        let fd = std.sys.Fs.open(path, how)?
+        let file = fd.borrow().raw_fd()
+        there.with { mut x => {
+            x.retain { n => n != file }
+            if path.starts_with("/two/") { x.push(file) }
+        } }
+        move fd
     }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
-        if (under.with { x => x }) { fail std.sys.io(.Denied, "/two") }
+        let file = fd.borrow().raw_fd()
+        if (there.with { x => x.contains(file) }) { fail std.sys.io(.Denied, "/two") }
         std.sys.Fs.write_at(fd, at, bytes)?
     }
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
-        if (under.with { x => x }) { fail std.sys.io(.Denied, "/two") }
+        let file = fd.borrow().raw_fd()
+        if (there.with { x => x.contains(file) }) { fail std.sys.io(.Denied, "/two") }
         std.sys.Fs.sync(fd, how)?
     }
     ..
