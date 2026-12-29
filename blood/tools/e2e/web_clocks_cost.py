@@ -1,14 +1,16 @@
 """What a page of /guests and one of /clocks cost the show thread of the real freemixd.
 
-/clocks is measured with one clock and one title, where it shows the scoreboard, and then with 64 running clocks and 40 titles:
-once where it lists the titles and once with a chosen one. /guests is measured there too, with eight guests and 64 inputs.
-Twenty browsers ask, each over a connection of its own, at five times the pace of a real page, which asks twice a second; the
-clocks run and the guests' own pages ask too. The time is the kernel's count of the show thread's processor time, beside rounds in
-which nobody asks, in the same show; the middle of the rounds counts. The show thread checks the sign-in and copies what the page
-shows for each request. The text is the web worker's: one that nobody has asked for yet is written, and the same one again is
-reused. So half of the rounds ask the same address, and half twelve in turn, more than the texts that the worker keeps and fewer
-than its frames. Judged: the show thread's cost of a page. Only told: the worker's, and the daemon's own times of its dearest page
-in a second.
+/clocks is measured with one clock and one title, where it shows the scoreboard, and then with 64 running clocks and 40 titles,
+which it lists. /guests is measured there too, with eight guests and 64 inputs. Twenty browsers ask, each over a connection of its
+own; the clocks run and the guests' own pages ask too. The time is the kernel's count of the show thread's processor time, beside
+rounds in which nobody asks, in the same show; the middle of three rounds counts.
+The show thread checks each sign-in and copies what the page shows, once in 250 ms for all readers of one role. The text is the web
+worker's: one that nobody has asked for yet is written, and the same one again is reused.
+Judged:
+- the cost of a page, at five times the pace of a real one: with one address, and apart from it with twelve, so that the worker writes;
+- the same where every request takes a copy: 40 titles in turn, each asked for again after more than 250 ms;
+- what the twenty together cost in a second, at the pace of the real page, which asks twice a second.
+Only told: the worker's cost, and the daemon's own times of its dearest page in a second.
 usage: FM_BIN=... FM_WORK=... web_clocks_cost.py [PAGE]...
 """
 import http.client, itertools, json, os, re, secrets, statistics, sys, threading, time, urllib.parse
@@ -20,9 +22,11 @@ PAGES = sys.argv[1:] or ["/guests", "/clocks"]
 GUESTS, PICTURES, TITLES, CLOCKS = 8, 20, 40, 64
 # The most that one page may cost the show thread, in ms, on an optimised daemon.
 LIMIT = 2.0
+# The most that twenty browsers with the same page may cost the show thread in a second, in ms.
+CROWD_LIMIT = 80.0
 REPORT = {"camera": "Ready", "microphone": "Ready", "speaker": "Ready", "audio_on": True, "video_on": True,
           "round_trip_ms": 40, "echo_loss_db10": 300, "jitter_ms": 7, "loss_permille": 12, "send_kbps": 900, "receive_kbps": 800}
-SPAN, CROWD, ROUNDS, PACE, FAST, ADDRESSES = 8, 20, 3, 0.5, 0.1, 12
+SPAN, CROWD, ROUNDS, PACE, FAST, SLOWER, ADDRESSES = 8, 20, 3, 0.5, 0.1, 0.15, 12
 
 
 class Show(web_daemon.Daemon):
@@ -157,16 +161,17 @@ class Guest(threading.Thread):
 
 class Tablet(threading.Thread):
     def __init__(self, show, jar, path, pace):
+        """`path`: its addresses, one after the other."""
         super().__init__(daemon=True)
         self.link, self.ending, self.asked, self.slowest, self.bad, self.size = show.own(), False, 0, 0.0, None, 0
         self.text = b""
-        self.jar, self.path, self.pace = jar, path, pace
+        self.jar, self.paths, self.pace = jar, itertools.cycle(path), pace
 
     def run(self):
         try:
             while not self.ending:
                 began = time.monotonic()
-                self.link.request("GET", self.path, headers={"Cookie": self.jar})
+                self.link.request("GET", next(self.paths), headers={"Cookie": self.jar})
                 got = self.link.getresponse()
                 text = got.read()
                 if got.status != 200 or b"id='desk'" not in text: raise OSError("answered %d without the page" % got.status)
@@ -177,18 +182,24 @@ class Tablet(threading.Thread):
 
 
 class Case:
-    """A page in one state of the show. `must` is what stands in it so many times."""
+    """A page in one state of the show. `must` is what stands in it so many times. `titles`: each request names the next of them."""
 
-    def __init__(self, page, about, more="", must=()):
+    def __init__(self, page, about, must=(), titles=()):
         self.page, self.name, self.must = page, page + about, must
-        self.same = [page + "?lang=en" + more]
-        self.many = ["%s&offset=%d" % (self.same[0], n) for n in range(ADDRESSES)]
-        self.reused, self.written = [], []
+        first = page + "?lang=en"
+        if titles:
+            # Forty requests go by before a title comes again, by a browser of the same role.
+            rows = [[first + "&input=%d" % titles[(i + CROWD * k) % len(titles)] for k in range(len(titles) // CROWD)] for i in range(CROWD)]
+            self.ways = [("another title each time", rows, SLOWER)]
+        else:
+            self.ways = [("one address", [[first]] * CROWD, FAST), ("twelve addresses", [["%s&offset=%d" % (first, i % ADDRESSES)] for i in range(CROWD)], FAST),
+                         ("the real pace", [[first]] * CROWD, PACE)]
+        self.rounds = {way: [] for way, _, _ in self.ways}
 
 
 def crowd_of(case, paths, pace):
     who = jars[case.page]
-    crowd = [Tablet(show, who[i % len(who)], paths[i % len(paths)], pace) for i in range(CROWD)]
+    crowd = [Tablet(show, who[i % len(who)], paths[i], pace) for i in range(CROWD)]
     for one in crowd:
         one.start()
         time.sleep(pace / CROWD)
@@ -208,26 +219,36 @@ def end(crowd, case):
         if got != times: raise Failed("%s has %r %d times, not %d: %r" % (case.name, mark.decode(), got, times, crowd[0].text.partition(b"id='desk'")[2][:900].decode()))
 
 
-def look(case=None, paths=()):
-    """What each thread uses in ms a second, and the pages answered in one."""
-    crowd = crowd_of(case, paths, FAST) if case else []
+def look(case=None, way="", paths=(), pace=0):
+    """What each thread uses in ms a second, the pages answered in one, and the daemon's own times of its dearest in each."""
+    crowd = crowd_of(case, paths, pace) if case else []
     if not crowd: time.sleep(2)
-    before, a, t, n = show.stats(), show.threads(), time.monotonic(), sum(c.asked for c in crowd)
-    time.sleep(SPAN)
+    before, a, t, n, told = show.stats(), show.threads(), time.monotonic(), sum(c.asked for c in crowd), []
+    # The rounds in which nobody asks have these questions too.
+    for k in range(SPAN):
+        time.sleep(max(0, t + k + 1 - time.monotonic()))
+        told.append(show.dearest(case.page if case else ""))
     b, took, asked, after = show.threads(), time.monotonic() - t, sum(c.asked for c in crowd) - n, show.stats()
     if crowd: end(crowd, case)
     use = {k: (b[k] - a[k]) / 1e6 / took for k in b if k in a}
     late = sum(after[k] - before[k] for k in ("show.late", "show.skipped"))
-    print("  %s: show thread %.1f ms a second, %.1f pages a second of %d bytes, slowest answer %.0f ms, frames late or left out %d" % (
-        "%s, addresses: %d" % (case.name, len(paths)) if case else "nobody asks", use[show.child.pid], asked / took,
+    print("  %s: show thread %.1f ms a second, %d pages in %.1f s of up to %d bytes, slowest answer %.0f ms, frames late or left out %d" % (
+        "%s, %s" % (case.name, way) if case else "nobody asks", use[show.child.pid], asked, took,
         max([c.size for c in crowd] or [0]), 1000 * max([c.slowest for c in crowd] or [0]), late), flush=True)
-    return use, asked / took
+    return use, asked / took, [one for one in told if one]
 
 
 def price(rows, thread, base):
-    """The cost of a page for this thread in ms: the middle of the rounds, and how far they lie apart."""
-    each = [(use.get(thread, 0) - base) / pages for use, pages in rows]
-    return statistics.median(each), max(each) - min(each)
+    """The cost of a page for this thread in ms: the middle of the rounds, the worst of them, and how far they lie apart."""
+    each = [(use.get(thread, 0) - base) / pages for use, pages, _ in rows]
+    return statistics.median(each), max(each), max(each) - min(each)
+
+
+def judge(what, got, noise, limit, unit):
+    """More noise than room to the limit is no verdict."""
+    if got - noise > limit: failed.append("%s %.0f %s, more than %.0f" % (what, got, unit, limit))
+    elif got + noise > limit: unsure.append("%s %.0f %s and the figure moves by %.0f; the limit is %.0f" % (what, got, unit, noise, limit))
+    else: passed.append("%s %.0f %s" % (what, got, unit))
 
 
 def measure(cases):
@@ -235,36 +256,40 @@ def measure(cases):
     cases = [c for c in cases if c.page in PAGES]
     if not cases: return
     main, idle = show.child.pid, []
-    for case in cases: end(crowd_of(case, case.same, FAST), case)
+    for case in cases: end(crowd_of(case, case.ways[0][1], case.ways[0][2]), case)
     for _ in range(ROUNDS):
         idle.append(look()[0])
         for case in cases:
-            case.reused.append(look(case, case.same))
-            case.written.append(look(case, case.many))
+            for way in case.ways: case.rounds[way[0]].append(look(case, *way))
     base = statistics.median(use[main] for use in idle)
     sway = max(use[main] for use in idle) - min(use[main] for use in idle)
+    print("  nobody asks: %.1f ms a second, the rounds lie %.1f apart" % (base, sway), flush=True)
     for case in cases:
-        rows = case.reused + case.written
-        cost, apart = price(rows, main, base)
-        noise = max(apart, sway / statistics.median(pages for _, pages in rows))
-        print("  %s costs the show thread %.0f us, a figure that moves by up to %.0f; three open pages ask six times a second: %.1f ms of it" % (case.name, 1000 * cost, 1000 * noise, 6 * cost), flush=True)
+        # Each way by itself: a page that is written for some of them only must not hide behind the others. At the real pace
+        # too few are asked for to tell what one costs.
+        for way, rows in case.rounds.items():
+            if way == "the real pace": continue
+            cost, worst, apart = price(rows, main, base)
+            noise = max(apart, sway / statistics.median(pages for _, pages, _ in rows))
+            print("  %s, %s: a page costs the show thread %.0f us, at worst %.0f in %d rounds of %d pages together; it moves by up to %.0f" % (
+                case.name, way, 1000 * cost, 1000 * worst, len(rows), sum(pages for _, pages, _ in rows) * SPAN, 1000 * noise), flush=True)
+            judge("%s, %s: a page" % (case.name, way), 1000 * cost, 1000 * noise, 1000 * LIMIT, "us")
+        real = case.rounds.get("the real pace")
+        if real:
+            each = [use[main] - base for use, _, _ in real]
+            total, noise = statistics.median(each), max(sway, max(each) - min(each))
+            print("  %s costs the show thread %.1f ms a second for %d browsers at the real pace, at worst %.1f; it moves by up to %.1f" % (case.name, total, CROWD, max(each), noise), flush=True)
+            judge("%s: %d browsers" % (case.name, CROWD), total, noise, CROWD_LIMIT, "ms a second")
         # The web worker is the other thread that these pages make busy.
+        rows = [row for got in case.rounds.values() for row in got]
         rest = {t: statistics.median(use.get(t, 0) for use in idle) for t in rows[0][0] if t != main}
-        worker = max(rest, key=lambda t: price(case.written, t, rest[t])[0])
-        print("  INFO %s costs the web worker %.0f us when it writes the text and %.0f when it has it already, with TLS" % (
-            case.name, 1000 * price(case.written, worker, rest[worker])[0], 1000 * price(case.reused, worker, rest[worker])[0]), flush=True)
-        crowd, told = crowd_of(case, case.same, PACE), []
-        for _ in range(SPAN):
-            told.append(show.dearest(case.page))
-            time.sleep(1)
-        end(crowd, case)
-        told = [one for one in told if one]
+        worker = max(rest, key=lambda t: price(rows, t, rest[t])[0])
+        print("  INFO %s costs the web worker, with TLS: %s" % (case.name, ", ".join(
+            "%.0f us (%s)" % (1000 * price(got, worker, rest[worker])[0], way) for way, got in case.rounds.items())), flush=True)
         # Another request can be the dearest of every second, and then these times are not known.
+        told = [one for got in case.rounds.values() for _, _, seen in got for one in seen]
         print("  INFO the dearest %s of a second, by the daemon's own clock: %s" % (case.name, "%s us on the show thread, of that %s for the sign-in check and %s for the copy, middle of %d" % (
-            tuple("%.0f" % statistics.median(one[k] for one in told) for k in range(3)) + (len(told),)) if told else "not seen in %d s" % SPAN), flush=True)
-        if cost - noise > LIMIT: failed.append("%s costs the show thread %.0f us" % (case.name, 1000 * cost))
-        elif cost + noise > LIMIT: unsure.append("%s costs %.0f us and the figure moves by %.0f" % (case.name, 1000 * cost, 1000 * noise))
-        else: passed.append(case.name)
+            tuple("%.0f" % statistics.median(one[k] for one in told) for k in range(3)) + (len(told),)) if told else "never seen"), flush=True)
 
 
 show, guests, passed, failed, unsure = Show(), [], [], [], []
@@ -277,17 +302,17 @@ try:
     jars = {page: [sign_in(show, role, page) for role in (("operator", "operator") if page == "/guests" else ("operator", "graphics"))] for page in PAGES}
     time.sleep(3)
     clock, board, choice = b"data-op='clock-start'", b"data-row='board'", b"href='/clocks?lang=en&amp;live=0&amp;input="
-    measure([Case("/clocks", " with 1 clock and 1 title", must=((clock, 1), (board, 1)))])
+    measure([Case("/clocks", " with 1 clock and 1 title", ((clock, 1), (board, 1)))])
     show.fill()
     full = " with %d clocks and %d titles" % (CLOCKS, TITLES)
-    measure([Case("/guests", " with %d guests and 64 inputs" % GUESTS, must=((b"data-op='guest-mic'", GUESTS), (b"value='input-", 64 * GUESTS))),
-             Case("/clocks", full, must=((clock, CLOCKS), (choice, TITLES))),
-             Case("/clocks", full + ", one chosen", "&input=%d" % show.title, ((clock, CLOCKS), (board, 1)))])
-    if failed: raise Failed("%s, more than %.0f" % ("; ".join(failed), 1000 * LIMIT))
+    measure([Case("/guests", " with %d guests and 64 inputs" % GUESTS, ((b"data-op='guest-mic'", GUESTS), (b"value='input-", 64 * GUESTS))),
+             Case("/clocks", full, ((clock, CLOCKS), (choice, TITLES))),
+             Case("/clocks", full + ", a copy for each request", ((clock, CLOCKS), (board, 1)), [show.title] + [200 + n for n in range(2, TITLES + 1)])])
+    if failed: raise Failed("; ".join(failed))
     if unsure:
-        print("NO VERDICT: %s; the limit is %.0f" % ("; ".join(unsure), 1000 * LIMIT), flush=True)
+        print("NO VERDICT: %s" % "; ".join(unsure), flush=True)
         sys.exit(75)
     if not passed: raise Failed("nothing was measured: the pages are /guests and /clocks")
-    print("PASS each costs the show thread less than %.0f us: %s" % (1000 * LIMIT, "; ".join(passed)), flush=True)
+    print("PASS on the show thread: %s" % "; ".join(passed), flush=True)
 finally:
     show.stop()
