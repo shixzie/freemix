@@ -116,6 +116,8 @@ priv struct Picture {
     siting: Siting = Siting {}
     /// FFmpeg makes RGBA of it by its quick way.
     quick: bool = false
+    /// It has the canvas's size as soon as its pixels are square, and covers it.
+    fits: bool = false
     /// Its pixels are made square on the way to RGBA8.
     stretched: bool = false
     /// Of a camera: FFmpeg takes the first format that opens.
@@ -157,7 +159,7 @@ priv fn picture_of(found: Streams, c: Canvas, tool: Deinterlacer, flat: bool = f
     let siting = if found.turn == .Auto && found.turned { Siting {} } else { found.siting }
     let deep: Option<freemix.video.DeepSignal> = if c.deep { deep_of(found, c) } else { .None }
     let hdr: Option<HdrSignal> = if !c.deep && hdr_view(found.hdr, flat) == .Some(.Mapped) { found.hdr } else { .None }
-    Picture { siting, hdr, quick: found.quick && deep.is_none() && hdr.is_none() && unscaled(found, c), stretched: deep.is_none() && !square(found), download: found.download, alpha: found.alpha, turn: found.turn, fields, deinterlacer: tool, both: doubled(c, found.frame_rate),
+    Picture { siting, hdr, quick: found.quick && deep.is_none() && hdr.is_none() && unscaled(found, c), fits: same_size(found, c), stretched: deep.is_none() && !square(found), download: found.download, alpha: found.alpha, turn: found.turn, fields, deinterlacer: tool, both: doubled(c, found.frame_rate),
         deep, matrix: if deep.is_none() { found.matrix } else { .None },
         rgba: if c.deep { found.rgba } else { .None } }
 }
@@ -190,6 +192,9 @@ priv fn fills(found: Streams, c: Canvas) -> bool {
     let (w, h) = if turned_sideways(found.turn) { (found.height, wide / found.sar_den) } else { (wide / found.sar_den, found.height) }
     w * c.height == h * c.width
 }
+
+/// Whether the upright picture covers the canvas without scaling, once its pixels are square.
+priv fn same_size(found: Streams, c: Canvas) -> bool { fills(found, c) && (if turned_sideways(found.turn) { found.width } else { found.height }) == c.height }
 
 /// Every picture of an interlaced clip is treated, because not every decoder flags its frames.
 /// Neither filter changes a frame's time, and in field mode the second lies halfway to the next.
