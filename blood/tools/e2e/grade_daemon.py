@@ -413,8 +413,8 @@ def main(linear):
     plan += [("cdl %d" % n, dict(NEUTRAL, cdl=cdl_xml(c))) for n, c in enumerate(CDLS)]
     need(len(plan) <= 74, "too many samples for the marker")
     for n, (_, values) in enumerate(plan): sample(d, n, values)
-    steps = [still(d, values) for _, values in plan[:len(times)]] if LARGE else []
     keyed_values(d)
+    steps = [still(d, values) for _, values in plan[:len(times)]] if LARGE else []
     preview(d, ids, plan)
     # What stays on through the restarts.
     write(d, "grades.set", dict(layer_of(HAND), **dict(NEUTRAL, lut=ids["three-33"])))
@@ -530,19 +530,28 @@ def preview(d, ids, plan):
 
 
 def keyed_values(d):
-    """What a preview says of a grade with keys: the values of one frame of the show, and nothing for a grade without."""
+    """What a preview says of a grade with keys: the values of one frame of the show, later ones a second later, and nothing for a grade without."""
     ask = lambda scene: d.agent("grades.preview", dict(layer_of(scene), **NEUTRAL)).get("keyed")
     time.sleep(.15)
     need(ask(HAND) is None, "a layer without keys has keyed values")
-    time.sleep(.15)
-    k = ask(KEYED)
-    need(k, "a layer with keys has no keyed values")
-    got = {"grade_exposure": k["exposure"], "grade_saturation": k["saturation"], "grade_temperature": k["temperature"], "grade_lut_mix": k.get("lutMix", 1000),
-           "grade_gain": k["wheels"]["gain"]["master"], "grade_power_red": k["wheels"]["power"]["red"], "grade_lift_green": k["wheels"]["lift"]["green"], "grade_offset_blue": k["wheels"]["offset"]["blue"]}
+
+    def told():
+        time.sleep(.15)
+        k = ask(KEYED)
+        need(k, "a layer with keys has no keyed values")
+        return {"grade_exposure": k["exposure"], "grade_saturation": k["saturation"], "grade_temperature": k["temperature"], "grade_lut_mix": k.get("lutMix", 1000),
+                "grade_gain": k["wheels"]["gain"]["master"], "grade_power_red": k["wheels"]["power"]["red"], "grade_lift_green": k["wheels"]["lift"]["green"], "grade_offset_blue": k["wheels"]["offset"]["blue"]}
     # The keys are in thousandths, in kelvin and, for the wheels, in millionths.
-    fits = [f for f in range(F0, LAST + 1) if all(abs(got[name] - value(name, f)) <= (20 if name in ("grade_gain", "grade_power_red", "grade_lift_green", "grade_offset_blue") else 1) for name in TRACKS)]
-    need(fits, "no frame of the show has the keyed values %r" % got)
-    passed("a preview tells the values that the keys give, those of show frame %d%s, and none for a grade without keys" % (fits[0], " or before" if fits[0] == F0 else ""))
+    fits = lambda got: [f for f in range(F0, LAST + 1) if all(abs(got[name] - value(name, f)) <= (20 if name in ("grade_gain", "grade_power_red", "grade_lift_green", "grade_offset_blue") else 1) for name in TRACKS)]
+    first, last = ({name: value(name, f) for name in TRACKS} for f in (F0, LAST))
+    # Before the first key a product that forgets the time says the same as a right one.
+    end = time.monotonic() + 45
+    while (one := told()) == first: need(time.monotonic() < end, "the keyed values never leave the first key"); time.sleep(.5)
+    time.sleep(1); two = told()
+    for got in (one, two): need(fits(got), "no frame of the show has the keyed values %r" % got)
+    need(one == last or max(fits(two)) > min(fits(one)), "the keyed values stand still: %r" % one)
+    passed("a preview tells the values that the keys give, %s, and none for a grade without keys"
+           % ("those after the last key" if one == last else "those of show frame %d and then of %d" % (min(fits(one)), max(fits(two)))))
 
 
 def places(more, ids):
@@ -612,7 +621,12 @@ def places(more, ids):
         for n in wanted: need(len(by.get(n, [])) >= 4, "%s has no picture of sample %d" % (name, n))
         got = patches(name, [by[n][2] for n in wanted])
         return [got[by[n][2]] for n in wanted]
-    for (name, want), picture in zip(plan, shots(clip, range(kept))):
+    say("the limit of what follows: a grade that is 1 % off in one channel, or in its saturation, passes; 3 % off in one channel does not")
+    after = [want for _, want in plan[1:]] + [None]
+    for (name, want), later, picture in zip(plan, after, shots(clip, range(kept))):
+        # The third picture of a sample is judged, and the next grade comes 0.35 s after its marker.
+        need(later is None or off(picture, want)[0] <= MEAN or off(picture, later)[0] > MEAN,
+             "no verdict on the product: the picture of \"%s\" has the grade of the next sample already. Fewer than about 9 pictures a second were recorded; run this row alone" % name)
         say("%s: mean %.3f, at most %.2f from the formula" % ((name,) + judge(name, picture, want)))
     for name, want, picture in zip(("after a restart", "after a restart and another change of the library"), (in_turn(c, a), in_turn(b, a)), shots(again, (kept, kept + 1))):
         say("%s: mean %.3f, at most %.2f from the formula" % ((name,) + judge(name, picture, want)))
