@@ -2,12 +2,25 @@ namespace freemix_studio_main
 
 // `cal_*` and `ckl_*` are the Tempo sheet and its session from their own tests.
 
+/// Presses Arm, or Cancel while a launch is shown, and says what the page tells after this refusal.
+priv fn clr_hint(code: str, issue: str, cancels: bool) -> freemix.ui.GuideText needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let shown = if cancels { cal_armed(.Cut) } else { cal_fired() }
+    let r = cal_open(shown)?
+    ckl_press(mut r, if cancels { CK_CANCEL_BEAT } else { CK_ARM_BEAT })
+    let command = ckl_command(cal_serve(mut r, 5, shown)?)?
+    assert command.payload is .ProductionClock { operation } && operation is .Beat { .. }
+    td_answer(ckl_rejected(command.id, code, issue))?
+    ckl_pass(mut r)?
+    assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && r.page.state.warn
+    clock_page_hint(r.page.state, r.page.data)
+}
+
 test "clock arm: each reason why the daemon arms or cancels no launch is said with what to do next" {
     // The codes and words of control/beat_launch.blood.
     for (code, issue, en, es) in [
-        ("unavailable", "beat_clip", "This input is not an open media file. Open it, or choose another input.", "Esta entrada no es un medio abierto. Ábrelo o elige otra entrada."),
-        ("unavailable", "beat_cue", "This cue cannot wait for a beat. Choose an idle one that only switches or restarts media and does not follow on.",
-            "Este cue no puede esperar un pulso. Elige uno en reposo que solo cambie de entrada o reinicie medios y no continúe con el siguiente."),
+        ("unavailable", "beat_clip", "This input is not a media file, or it is closed or paused. Open or resume it, or choose another.", "Esta entrada no es un archivo de medios, o está cerrada o en pausa. Ábrela, reanúdala o elige otra."),
+        ("unavailable", "beat_cue", "Choose an idle cue that does not follow on, with only takes, cuts, fades or restarts of open, unpaused media.", "Elige un cue en reposo que no continúe, solo con cortes, fundidos o reinicios de medios abiertos y sin pausa."),
         ("unavailable", "beat_movies", "This would restart more than one movie. Choose something that restarts only one.", "Esto reiniciaría más de un vídeo. Elige algo que reinicie solo uno."),
         ("unavailable", "beat_target", "This cannot be launched on a beat now. Check what you typed, or choose something else.", "Esto no se puede lanzar ahora en un pulso. Revisa lo que escribiste o elige otra cosa."),
         ("conflict", "beat_target", "This cannot be launched on a beat now. Check what you typed, or choose something else.", "Esto no se puede lanzar ahora en un pulso. Revisa lo que escribiste o elige otra cosa."),
@@ -20,19 +33,33 @@ test "clock arm: each reason why the daemon arms or cancels no launch is said wi
     ] {
         provide { freemix.client.ClientTransport.Memory } {
             // Only Cancel can hear that nothing is armed, and only while the page still shows a launch.
-            let cancels = issue == "not_armed"
-            let shown = if cancels { cal_armed(.Cut) } else { cal_fired() }
-            let r = cal_open(shown)?
-            ckl_press(mut r, if cancels { CK_CANCEL_BEAT } else { CK_ARM_BEAT })
-            let command = ckl_command(cal_serve(mut r, 5, shown)?)?
-            assert command.payload is .ProductionClock { operation } && operation is .Beat { .. }
-            td_answer(ckl_rejected(command.id, code, issue))?
-            ckl_pass(mut r)?
-            let hint = clock_page_hint(r.page.state, r.page.data)
+            let hint = clr_hint(code, issue, issue == "not_armed")?
             std.test.assert_eq("${code} ${issue}, English", hint.en, en)
             std.test.assert_eq("${code} ${issue}, Spanish", hint.es, es)
-            assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && r.page.state.warn
         }
+    }
+}
+
+test "clock arm: a cue that is not there, is turned off or cannot run is said as such, before the launch is looked at" {
+    // The codes and words of control/cue_desk.blood. `phrase cue 9 9` ends here.
+    for (code, issue, en, es) in [
+        ("not_found", "unknown_cue_list", "There is no such cue list. Check its number.", "No existe esa lista de cues. Revisa su número."),
+        ("not_found", "unknown_cue", "There is no such cue. Check the list and the cue number.", "No existe ese cue. Revisa el número de la lista y el del cue."),
+        ("conflict", "cue_disabled", "This cue is turned off. Turn it on, or choose another.", "Este cue está desactivado. Actívalo o elige otro."),
+        ("invalid_command", "unbound", "This cue acts on the selected input, and a launch has none. Choose another cue.", "Este cue usa la entrada elegida, y un lanzamiento no tiene ninguna. Elige otro cue."),
+        ("unavailable", "cue_loop", "A cue leads back to itself.", "Un cue vuelve a sí mismo."),
+    ] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let hint = clr_hint(code, issue, false)?
+            std.test.assert_eq("${issue}, English", hint.en, en)
+            std.test.assert_eq("${issue}, Spanish", hint.es, es)
+        }
+    }
+    // The rest speak as the Cue page does, and none falls through to its general sentence or to this page's.
+    for issue in ["invalid_list", "unsaved_list", "invalid_cursor", "missing_input", "missing_stream", "missing_cue", "script_unsupported", "not_a_slideshow", "invalid_delay", "nested_selection"] {
+        let said = clock_page_reason(issue)
+        std.test.assert_eq(issue, said.en, freemix.routing.cue_board_words(issue).0)
+        assert said.en != freemix.routing.cue_board_words("").0 && said.en != clock_page_reason("").en
     }
 }
 

@@ -20,9 +20,9 @@ priv fn clock_page_reason(issue: str) -> freemix.ui.GuideText {
         "clock_expired" => freemix.ui.guide_text("The timer has run out. Reset or set it first.", "El temporizador terminó. Reinícialo o ajústalo antes."),
         "clock_not_a_timer" => freemix.ui.guide_text("This clock only shows a time.", "Este reloj solo muestra una hora."),
         // Why no launch was armed or cancelled: the words of control/beat_launch.blood.
-        "beat_clip" => freemix.ui.guide_text("This input is not an open media file. Open it, or choose another input.", "Esta entrada no es un medio abierto. Ábrelo o elige otra entrada."),
-        "beat_cue" => freemix.ui.guide_text("This cue cannot wait for a beat. Choose an idle one that only switches or restarts media and does not follow on.",
-            "Este cue no puede esperar un pulso. Elige uno en reposo que solo cambie de entrada o reinicie medios y no continúe con el siguiente."),
+        // The daemon does not tell a closed input from a paused one, or from one that is no media file.
+        "beat_clip" => freemix.ui.guide_text("This input is not a media file, or it is closed or paused. Open or resume it, or choose another.", "Esta entrada no es un archivo de medios, o está cerrada o en pausa. Ábrela, reanúdala o elige otra."),
+        "beat_cue" => freemix.ui.guide_text("Choose an idle cue that does not follow on, with only takes, cuts, fades or restarts of open, unpaused media.", "Elige un cue en reposo que no continúe, solo con cortes, fundidos o reinicios de medios abiertos y sin pausa."),
         "beat_movies" => freemix.ui.guide_text("This would restart more than one movie. Choose something that restarts only one.", "Esto reiniciaría más de un vídeo. Elige algo que reinicie solo uno."),
         "beat_target" => freemix.ui.guide_text("This cannot be launched on a beat now. Check what you typed, or choose something else.", "Esto no se puede lanzar ahora en un pulso. Revisa lo que escribiste o elige otra cosa."),
         "beat_stopped" => freemix.ui.guide_text("Start the beat clock first.", "Inicia primero el reloj del tempo."),
@@ -32,6 +32,15 @@ priv fn clock_page_reason(issue: str) -> freemix.ui.GuideText {
         "beat_missed" => freemix.ui.guide_text("The beat passed or the tempo changed before this was armed. Press Arm again.", "El pulso pasó o el tempo cambió antes de prepararlo. Pulsa Preparar otra vez."),
         "already_armed" => freemix.ui.guide_text("Cancel the pending launch first.", "Cancela antes el lanzamiento pendiente."),
         "not_armed" => freemix.ui.guide_text("No launch is pending any more. The line “Last” says how it ended.", "Ya no hay ningún lanzamiento pendiente. La línea «Último» dice cómo terminó."),
+        // A launch of a cue is asked these before any of the above: control/cue_desk.blood.
+        "unknown_cue_list" => freemix.ui.guide_text("There is no such cue list. Check its number.", "No existe esa lista de cues. Revisa su número."),
+        "unknown_cue" => freemix.ui.guide_text("There is no such cue. Check the list and the cue number.", "No existe ese cue. Revisa el número de la lista y el del cue."),
+        "cue_disabled" => freemix.ui.guide_text("This cue is turned off. Turn it on, or choose another.", "Este cue está desactivado. Actívalo o elige otro."),
+        "unbound" => freemix.ui.guide_text("This cue acts on the selected input, and a launch has none. Choose another cue.", "Este cue usa la entrada elegida, y un lanzamiento no tiene ninguna. Elige otro cue."),
+        "invalid_list" | "unsaved_list" | "invalid_cursor" | "missing_input" | "missing_stream" | "missing_cue" | "cue_loop" | "script_unsupported" | "not_a_slideshow" | "invalid_delay" | "nested_selection" => {
+            let said = freemix.routing.cue_board_words(issue)
+            freemix.ui.guide_text(said.0, said.1)
+        },
         "resource_exhausted" => freemix.ui.guide_text("Too many commands. Wait a moment.", "Demasiadas órdenes. Espera un momento."),
         "unavailable" => freemix.ui.guide_text("The server cannot do this now.", "El servidor no puede hacerlo ahora."),
         _ => freemix.ui.guide_text("The server refused this change.", "El servidor rechazó este cambio."),

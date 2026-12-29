@@ -37943,13 +37943,13 @@ msgctxt "studio.05f11235f886"
 msgid "This script does something that your key may not do. Take that part out, or ask an administrator to save it."
 msgstr "يفعل هذا البرنامج النصي شيئًا لا يسمح به مفتاحك. أزِل ذلك الجزء، أو اطلب من مسؤول حفظه."
 
-msgctxt "studio.51044c7d70b1"
-msgid "This input is not an open media file. Open it, or choose another input."
-msgstr "هذا المدخل ليس ملف وسائط مفتوحًا. افتحه أو اختر مدخلًا آخر."
+msgctxt "studio.0c6ed9870aff"
+msgid "This input is not a media file, or it is closed or paused. Open or resume it, or choose another."
+msgstr "هذا المدخل ليس ملف وسائط، أو هو مغلق أو متوقف مؤقتًا. افتحه أو استأنفه أو اختر غيره."
 
-msgctxt "studio.08a8bbbf0925"
-msgid "This cue cannot wait for a beat. Choose an idle one that only switches or restarts media and does not follow on."
-msgstr "لا يمكن لهذه الإشارة انتظار نبضة. اختر إشارة خاملة لا تفعل سوى تبديل المدخلات أو إعادة تشغيل الوسائط، ولا تتابع إلى التالية."
+msgctxt "studio.a8e67d2c10c5"
+msgid "Choose an idle cue that does not follow on, with only takes, cuts, fades or restarts of open, unpaused media."
+msgstr "اختر إشارة خاملة لا تتابع إلى التالية، فيها فقط نقل أو قطع أو تلاشٍ أو إعادة تشغيل وسائط مفتوحة غير متوقفة."
 
 msgctxt "studio.d737cad76670"
 msgid "This would restart more than one movie. Choose something that restarts only one."
@@ -37974,3 +37974,19 @@ msgstr "مرّت النبضة أو تغيّر الإيقاع قبل تسليح �
 msgctxt "studio.af760c5a4c5e"
 msgid "No launch is pending any more. The line “Last” says how it ended."
 msgstr "لم يعد هناك إطلاق معلّق. يوضح السطر «الأخير» كيف انتهى."
+
+msgctxt "studio.2252e2816a78"
+msgid "There is no such cue list. Check its number."
+msgstr "لا توجد قائمة إشارات كهذه. راجع رقمها."
+
+msgctxt "studio.c4c45c3a6372"
+msgid "There is no such cue. Check the list and the cue number."
+msgstr "لا توجد إشارة كهذه. راجع رقم القائمة ورقم الإشارة."
+
+msgctxt "studio.6918796aa176"
+msgid "This cue is turned off. Turn it on, or choose another."
+msgstr "هذه الإشارة معطّلة. فعّلها أو اختر غيرها."
+
+msgctxt "studio.786c21436a2e"
+msgid "This cue acts on the selected input, and a launch has none. Choose another cue."
+msgstr "تعمل هذه الإشارة على المدخل المحدد، ولا مدخل محدد عند الإطلاق. اختر إشارة أخرى."
