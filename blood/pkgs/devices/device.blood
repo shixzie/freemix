@@ -121,7 +121,7 @@ priv fn invoke(program: str, args: Vec<str>, limit: u64, timeout_ms: u64) -> std
     } catch {
         std.sys.IoError { kind, .. } => {
             if kind is .TimedOut { fail DeviceError.TimedOut }
-            if kind is .Denied { fail DeviceError.Denied }
+            if kind is .Denied || kind is .NotPermitted { fail DeviceError.Denied }
             if kind is .NotFound { fail DeviceError.MissingTool }
             fail DeviceError.ProbeFailed
         }

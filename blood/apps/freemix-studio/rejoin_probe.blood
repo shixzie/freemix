@@ -1,5 +1,9 @@
 namespace freemix_rejoin_probe
 
+// `freemix-rejoin-probe`: Studio's own launch, rejoin and supervision without its windows, so that a script can kill
+// it on a machine without AppKit. For evidence only. It stands in Studio's package because Blood lets no other
+// package depend on one whose `main` takes the machine.
+//
 // What `freemix-studio --project` does without a window: it finds or starts the
 // daemon, asks on the terminal, supervises and stops. All of that is Studio's
 // own code; only the session between readiness and closing is this program's,

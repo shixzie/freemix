@@ -1,8 +1,7 @@
 Workspace {
-    toolchain: "0.0.23"
+    toolchain: "0.0.26"
     members: ["pkgs/*", "apps/*", "vendor/psychoscript"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
