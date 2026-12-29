@@ -32,9 +32,10 @@ test "script input ids: id stays the name of a variable, and an ID is no number"
             .Mute { input: .Number(2), muted: true }, .Take { input: .Some(.Number(3)), effect: .Cut, frames: 0 }]
         ScriptHostControl.reset()
         // All of these were refused before there were IDs, and still are.
-        for line in ["cut id 5 + 1", "cut (id 5)", "if (id 5) == id 5\nend", "cut -id 5", "cut id \"a\"", "cut id id 5", "cut id 5 5"] {
+        for line in ["cut id 5 + 1", "cut (id 5)", "if (id 5) == id 5\nend", "cut -id 5", "cut id \"a\"", "cut id id 5", "cut id 5 5", "cut id 0", "let x = id 0\nwait 3\ncut x"] {
             assert sk_fail(line).0 == .Syntax
         }
+        std.r#test.assert_eq("", mt_failure(mt_report("let x = id 0", Limits.default())).describe(), "line 1:12: syntax error: no input has the ID 0")
         for (line, why) in [("title_number 1, id 5, 3", "title_number needs a field number as a number, not an input's ID"),
             ("overlay id 5, 1", "overlay needs an overlay channel as a number, not an input's ID"),
             ("title_text 1, 1, id 5", "title_text needs text, not an input's ID"), ("clock id 5, \"start\"", "clock needs text, not an input's ID"),

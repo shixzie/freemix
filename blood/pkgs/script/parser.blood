@@ -544,6 +544,8 @@ priv fn Cursor.operand(mut c: Cursor) -> Result<Expr, ScriptFailure> {
     let at = c.tokens[c.next].at
     let after = c.tokens[c.next + 1].clone()
     if after.tok is .Int(id) {
+        // A project does not keep it, so a run that holds it could not be saved at its `wait`.
+        if id == 0 { return Result.Err(syntax(after.at, "no input has the ID 0")) }
         c.next += 2
         return Result.Ok(Expr.leaf(ExprKind.InputId(id), at))
     }
