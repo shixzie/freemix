@@ -130,7 +130,7 @@ test "vmix orders: a recording of a live delay goes once its clip is taken, and 
             assert late.go_on(mut presets).is_none() && presets.delays.len() == 2
             assert vo_answer(mut stop, mut presets, mut disk, 2) == .Some("ok after 2")
             assert presets.delays.len() == 1 && presets.delays[0].ending && presets.delays[0].first == 4
-            assert vo_answer(mut late, mut presets, mut disk, 2) == .Some("a clip is still being saved")
+            assert vo_answer(mut late, mut presets, mut disk, 2) == .Some("conflict: a clip is still being saved")
             assert presets.delays == [second].to_vec()
             assert vo_lane() is .Some((_, after)) && after.clip_ticket == .Some(1)
             freemix.persistence.JournalLane.close()
@@ -178,7 +178,7 @@ test "vmix orders: a recording of a live delay that ends by itself is saved on a
             freemix.persistence.JournalLane.begin()
             let .Some(mark) = vo_mark(3) else { assert false; return }
             presets.delays = [mark]
-            presets.timed = [freemix.api.VmixTimed { task: .StopDelay { input: mark.input }, caller: vo_who(), begun_ms: 1_000, lasts_ms: 100, next_ms: 1_100 }]
+            presets.timed = [freemix.api.VmixTimed { task: .StopDelay { input: mark.input }, caller: freemix.ingress.CallerContext { via: .Some(.Vmix), ..vo_who() }, begun_ms: 1_000, lasts_ms: 100, next_ms: 1_100 }]
             freemix.api.vmix_tick(mut presets, 1_100)
             assert presets.timed.is_empty() && presets.orders.len() == 1 && presets.delays[0].ending
             assert vo_frame(mut disk)
