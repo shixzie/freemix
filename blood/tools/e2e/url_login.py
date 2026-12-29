@@ -18,7 +18,7 @@ rtmpEncryption: optional
 rtmpAddress: 127.0.0.1:1935
 rtmpsAddress: 127.0.0.1:1936
 rtmpServerKey: s.key
-rtmpServerCert: s.pem
+rtmpServerCert: RTMPCERT
 hlsAddress: 127.0.0.1:8888
 hlsVariant: mpegts
 hlsAlwaysRemux: yes
@@ -47,6 +47,9 @@ openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-
 openssl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "s.key", "-out", "s.csr", "-subj", "/CN=127.0.0.1")
 open(f"{work}/ext", "w").write("subjectAltName=IP:127.0.0.1\n")
 openssl("x509", "-req", "-in", "s.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", "ext", "-out", "s.pem")
+# The same key and authority, but for another host.
+open(f"{work}/ext", "w").write("subjectAltName=DNS:impostor.test\n")
+openssl("x509", "-req", "-in", "s.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", "ext", "-out", "other.pem")
 beep_flash(f"{work}/av.mp4", 200)
 os.chdir(work)
 
@@ -57,9 +60,25 @@ loose = {"allow_unchecked_tls": True}
 srt = {"stream_id": f"#!::m=request,r=live,u={USER},s={WORD}", "passphrase": SRT}
 R, RS, M, MS = "rtsp://127.0.0.1:8554/live", "rtsps://127.0.0.1:8322/live", "rtmp://127.0.0.1:1935/live", "rtmps://127.0.0.1:1936/live"
 H, S = "http://127.0.0.1:8888/live/index.m3u8", "srt://127.0.0.1:8890"
-# (name, address, login, probe options, what must happen: a picture, or this reason)
+# What the installed FFmpeg checks: the certificate of an rtsps server from 8.0 on; whether it is that of the server when the
+# address is a number, but not with OpenSSL before 9.1 (libavformat 63.16).
+says = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout
+number = [int(n) for n in re.search(r"^libavformat\s+(\d+)\.\s*(\d+)", says, re.M).groups()]
+checks_rtsps = "-tls_verify" in subprocess.run(["ffmpeg", "-hide_banner", "-h", "demuxer=rtsp"], capture_output=True, text=True).stdout
+blind_to_numbers = "--enable-openssl" in says and number < [63, 16]
+# (name, address, login, probe options, what must happen: a picture, or this reason; what is known to be wrong with that, if
+# anything; whether the computer knows our authority)
 RTSP = [("login", R, login, ["--tcp"], None), ("no login", R, {}, ["--tcp"], "Denied"), ("wrong login", R, {**login, "password": "PLANTEDwrong"}, ["--tcp"], "Denied"),
-    ("rtsps login", RS, {**login, **loose}, ["--tcp"], None), ("rtsps login without consent", RS, login, ["--tcp"], "InvalidSpec")]
+    ("rtsps login, authority known to the computer", RS, {**login, **loose}, ["--tcp"], None, None, True),
+    ("rtsps login, unknown authority", RS, {**login, **loose}, ["--tcp"], "Untrusted" if checks_rtsps else None,
+        None if checks_rtsps else "this FFmpeg checks no rtsps certificate, so the login goes to any server; that is what allow_unchecked_tls permits"),
+    ("rtsps login, authority in its file", RS, {**login, **ca, **loose}, ["--tcp"], "InvalidSpec",
+        "a login file for rtsps takes no ca_file, so the authority of a camera must be in the computer's own list"),
+    ("rtsps login without consent", RS, login, ["--tcp"], "InvalidSpec")]
+# Here the rtmps server shows a certificate for another host.
+OTHER = [("rtmps token, certificate of another host", MS, {**query, **ca}, [], None if blind_to_numbers else "Untrusted",
+    "the token goes to a server that is not the one asked for: this FFmpeg does not compare an IP address with the certificate, and nothing refuses the login or says so"
+    if blind_to_numbers else None)]
 REST = [("rtmp token", M, query, [], None), ("rtmp no token", M, {}, [], "Denied"),
     # A server is not asked twice with a login that it refused, although it may be asked again for anything else.
     ("rtmp wrong token, with retries", M, {"query": "user=PLANTEDuser&pass=PLANTEDwrong"}, ["--retries", "5"], "Denied"),
@@ -75,17 +94,21 @@ good = total = 0
 
 # Many readers end within 30 ms, so looking at /proc now and then misses some. Each program that the reader starts by
 # this name writes down its own arguments and environment first, as the kernel gave them, and then becomes the real one.
+# TRUST stands for an authority in the computer's own list, which only root can change. FreeMix hands SSL_CERT_FILE to the
+# FFmpeg of an output and not to that of an input, so it is set here, behind FreeMix.
 RECORDER = """#!/bin/sh
 cat /proc/$$/cmdline /proc/$$/environ </dev/null | tr '\\0\\n' '  ' >>'STARTS'/$$ || exit 97
 echo >>'STARTS'/$$ || exit 97
+[ ! -e 'TRUST' ] || export SSL_CERT_FILE='TRUST'
 exec 'REAL' "$@"
 """
+TRUST = f"{work}/trusted.pem"
 starts, tools = f"{work}/starts", f"{work}/recorders"
 os.mkdir(tools)
 os.mkdir(starts)
 for name in ("ffmpeg", "ffprobe"):
     with open(f"{tools}/{name}", "w") as f:
-        f.write(RECORDER.replace("STARTS", starts).replace("REAL", os.path.realpath(shutil.which(name))))
+        f.write(RECORDER.replace("STARTS", starts).replace("TRUST", TRUST).replace("REAL", os.path.realpath(shutil.which(name))))
     os.chmod(f"{tools}/{name}", 0o755)
 recorded = {**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"}
 
@@ -125,11 +148,13 @@ def family(pid):
     return out
 
 
-def attempt(label, url, secret, options, want):
+def attempt(label, url, secret, options, want, known=None, trusted=False):
     global good, total
     total += 1
     with open("secret.json", "w") as f:
         json.dump(secret, f)
+    if trusted:
+        shutil.copy("ca.pem", TRUST)
     child = subprocess.Popen([probe, url, "12", "--ticks", "45", "--retries", "0", "--secret", f"{work}/secret.json"] + options,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=recorded)
     text, seen = [], ""
@@ -141,6 +166,8 @@ def attempt(label, url, secret, options, want):
             seen = now
         time.sleep(0.1)
     reader.join(5)
+    if trusted:
+        os.remove(TRUST)
     text = "".join(text)
     played = "ticks=45 images=45" in text
     if want is None:
@@ -160,15 +187,17 @@ def attempt(label, url, secret, options, want):
     said = (re.findall(r"(?:Failed|Recovering|refused)[^\n]*?SourceError\.(\w+)", text) or ["-"])[-1]
     print(f"{'PASS' if ok else 'FAIL'} {label}: {'played' if played else 'reason ' + said}, login visible nowhere: {clean}, readers started: {readers}"
         + (" tls_unchecked" if "tls_unchecked=true" in text else ""), flush=True)
+    if known and ok:
+        print("    KNOWN: " + known, flush=True)
     if not ok:
         print("    " + text[-500:])
 
 
 log = open("send.log", "w")
-for method, cases in (("basic", RTSP), ("digest", RTSP + REST)):
-    mtx = server(work, CONFIG.replace("METHOD", method).replace("USER", USER).replace("WORD", WORD).replace("SRTPASS", SRT))
+for method, cert, cases in (("basic", "other.pem", RTSP + OTHER), ("digest", "s.pem", RTSP + REST)):
+    mtx = server(work, CONFIG.replace("METHOD", method).replace("USER", USER).replace("WORD", WORD).replace("SRTPASS", SRT).replace("RTMPCERT", cert))
     sender = Sender(FF + ["-re", "-i", "av.mp4", "-c", "copy", "-f", "flv", "rtmp://127.0.0.1:1935/live"], log)
-    time.sleep(8 if cases is not RTSP else 3)
+    time.sleep(8 if REST[0] in cases else 3)
     try:
         for label, *case in cases:
             attempt(f"rtsp {method}, {label}" if case[0].startswith("rtsp") else label, *case)
