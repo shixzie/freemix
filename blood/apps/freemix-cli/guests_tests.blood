@@ -17,11 +17,13 @@ priv struct GtState {
     race: bool = false
     /// Answer the next change with an error that leaves it open.
     broken: bool = false
+    /// The show's journal does not take the next message in time.
+    unkept: bool = false
     /// Talk changes are accepted but do nothing.
     deaf: bool = false
 }
 
-priv enum GtSet { Lobby(freemix.protocol.GuestLobbyStatus), Talk(freemix.protocol.TalkDeskStatus), Lose, Race, Broken, Deaf(bool) }
+priv enum GtSet { Lobby(freemix.protocol.GuestLobbyStatus), Talk(freemix.protocol.TalkDeskStatus), Lose, Race, Broken, Unkept, Deaf(bool) }
 
 priv fn gt_set(mut g: GtState, edit: GtSet) {
     match edit {
@@ -30,6 +32,7 @@ priv fn gt_set(mut g: GtState, edit: GtSet) {
         .Lose => g.lose = true,
         .Race => g.race = true,
         .Broken => g.broken = true,
+        .Unkept => g.unkept = true,
         .Deaf(on) => g.deaf = on,
     }
 }
@@ -94,6 +97,10 @@ priv fn gt_lobby(mut s: DtState, req: freemix.protocol.GuestLobbyRequest) -> str
         let next = gt_open()
         next.lobby = .Some(99)
         s.guests.lobby = .Some(next)
+    }
+    if changes && s.guests.unkept {
+        s.guests.unkept = false
+        return dt_error(req.request_id, "journal_busy")
     }
     let reply = gt_reply(mut s.guests, req.action, admin)
     if changes && s.guests.lose {
@@ -292,4 +299,29 @@ test "remote production: a voice goes only to the named guest and connection" {
             for action in gt_moves() { assert action is .Bind { .. } | .Levels { .. } }
         }
     }
+}
+
+test "remote production: a message to a guest that the show's journal did not take is said to be unsent, to a person and to an agent" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, DtMemory(freemix.engine.ShowState.demo()) } {
+        provide { DtNet } {
+            DtDaemon.set(.Guests(.Lobby(gt_open())))
+            DtDaemon.set(.Guests(.Unkept))
+            let told = dt_run("guest say 3 secret words")?
+            // 3 would mean that nobody knows.
+            assert told.exit_code == 1 && told.stdout.is_empty() && told.stderr.contains("was not sent") && told.stderr.contains("talkback") && !told.stderr.contains("secret")
+            assert dt_run("guest say 3 secret words")?.exit_code == 0 && gt_runs().len() == 2
+        }
+    }
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let say = r#"{"project":"1","log":"log-1","lobby":"77","guest":"3","text":"You are next.","retryKey":"a"}"#
+        DtDaemon.set(.Guests(.Lobby(gt_open())))
+        DtDaemon.set(.Guests(.Unkept))
+        let e = agt_err(agt_call("guests.say", say, "station")?, "journal_busy")?
+        assert !agent_bool(e, "unknown")? && agent_text(e, "message")?.contains("was not taken")
+        // The same call again, with the same key.
+        let _ = agt_ok(agt_call("guests.say", say, "station")?)?
+        assert gt_runs().len() == 2
+    }
+    let about = agent_catalogue().find { s => s.path == "guests.say" }
+    assert about is .Some(spec) && spec.about.contains("journal_busy") && spec.about.contains("not sent later")
 }

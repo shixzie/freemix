@@ -17,6 +17,10 @@ msgctxt "cli.6da2f35d8ccf"
 msgid "--as-admin applies only to cue commands"
 msgstr "لا ينطبق --as-admin إلا على أوامر cue"
 
+msgctxt "cli.aacfc446c2a7"
+msgid "the message was not sent: the show's disk did not answer in time. Say it by talkback, or send it again"
+msgstr "لم تُرسل الرسالة: لم يستجب قرص العرض في الوقت المناسب. قلها عبر التخاطب الداخلي أو أرسلها مرة أخرى"
+
 msgctxt "cli.f8435a462aa0"
 msgid "--bind does not fit this command; nothing was changed"
 msgstr "لا يناسب --bind هذا الأمر؛ لم يتغير شيء"
@@ -13138,6 +13142,10 @@ msgstr "يستخدم العرض قواعد المنطقة الزمنية للخ�
 msgctxt "studio.b75ed7c95c89"
 msgid "Your settings are kept. Save sends them."
 msgstr "احتُفظ بإعداداتك. اضغط «حفظ» لإرسالها."
+
+msgctxt "studio.781807108541"
+msgid "Not sent: the show's disk did not answer in time. Say it by talkback, or send it again."
+msgstr "لم تُرسل: لم يستجب قرص العرض في الوقت المناسب. قلها عبر التخاطب الداخلي أو أرسلها مرة أخرى."
 
 msgctxt "studio.f2d88bee7dd5"
 msgid "The clocks changed. Look again before pressing."

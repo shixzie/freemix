@@ -193,7 +193,10 @@ def run(browser, held):
         lines += 1
     check("too many messages in ten seconds are refused, and the refused one stays in the field", lines < 6 and page.run(field) == "line %d" % lines, "after %d" % lines)
     wait("those that went out arrived, and no other", 10, lambda: heard(ana)[2:] == ["line %d" % n for n in range(lines)])
-    # The last reading comes after a fold that took both messages: until then their records stand there whole. The daemon
+    # The command line writes to guests as well, by the same record in the journal. Nobody else writes to Bo alone.
+    show.lobby("guest", "say", str(bo.id), "From the desk")
+    wait("Bo reads what the command line wrote", 10, lambda: journal() and heard(bo)[-1:] == ["From the desk"])
+    # The last reading comes after a fold that took these messages: until then their records stand there whole. The daemon
     # folds together with an order, once ten seconds have gone, so there have to be orders.
     names = itertools.count(1)
     def folded():
@@ -206,11 +209,11 @@ def run(browser, held):
         return True
     wait("the journal is folded", 40, folded)
     last = logs[-1]
-    words = ["guest_say_%d" % ana.id, "guest_say_group_1"]
+    words = ["guest_say_%d" % ana.id, "guest_say_%d" % bo.id, "guest_say_group_1"]
     told = "read %d states; %s; in the last one: %s; it begins with sequence %s" % (len(logs), {w: sum(w in log for log in logs) for w in words},
         {w: w in last for w in words}, last[9:200].partition('"sequence":')[2].partition(",")[0])
     check("the journal has the operator and whom they wrote to", all(w in last for w in words) and "guest say result peer-" in last, told)
-    check("the journal never has the words", not any("on in ten" in log or "Stand by" in log for log in logs), told)
+    check("the journal never has the words", not any(said in log for log in logs for said in ("on in ten", "Stand by", "From the desk")), told)
     check("speaking is left to the intercom", page.run("!!document.querySelector('#desk a[href^=\"/listen\"]')") and "On no intercom channel" in text(at(ana)))
 
     press(ana, "guest-hold")

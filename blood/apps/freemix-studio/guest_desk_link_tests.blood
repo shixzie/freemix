@@ -182,7 +182,7 @@ test "guest studio link: refusals before the lobby are certain, others are not, 
         let s = glt_live(.Admin)?
         let token = 0u64
         for (code, want) in [("permission_denied", guest_link_refusal(.PermissionDenied)), ("unavailable", guest_link_refusal(.Unavailable)),
-            ("resource_exhausted", guest_link_refusal(.RateLimited)), ("internal", GuestDeskOutcome.Lost), ("session_invalid", GuestDeskOutcome.Lost)] {
+            ("resource_exhausted", guest_link_refusal(.RateLimited)), ("journal_busy", GuestDeskOutcome.Unkept), ("internal", GuestDeskOutcome.Lost), ("session_invalid", GuestDeskOutcome.Lost)] {
             token += 1
             glt_send(mut s, token, glt_talk(), 1_000)
             glt_error("n-guest-1-${token}", code)?

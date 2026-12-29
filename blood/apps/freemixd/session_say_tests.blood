@@ -1,0 +1,219 @@
+namespace freemixd_main
+
+// Messages to guests from Studio, the command line and agents. `gs_*` comes from `guest_mount_tests`, `gm_join` from
+// `guest_media_tests`, `wdh_heard` from `web_desk_hostile_tests`, `gsl_*` from `guest_say_slow_tests`.
+
+priv const SST_ROOT: str = "session.freemix"
+
+/// The request `number` of that session. Without a `key` it is a new message every time.
+priv fn sst_caller(principal: u64, number: u64) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: principal, session_id: principal % 1_000, role: .Operator, request: number }
+}
+
+priv fn sst_say(id: str, key: Option<str>, lobby: u64, guest: u64, body: str) -> freemix.protocol.GuestLobbyRequest {
+    freemix.protocol.GuestLobbyRequest { request_id: id.clone(), retry_key: key.clone(), action: .Run { lobby, command: .Say { to: .Guest { guest }, body: body.clone() } } }
+}
+
+/// What was told since the last call: `ID done`, `ID refused` or `ID unsent`.
+priv fn sst_told(desk: std.sync.Mutex<ActionDesk>) -> Vec<str> {
+    let said = desk.with { mut d => std.mem.take(mut d.said) }
+    said.map { row => "${row.request_id} ${sst_word(row.answer)}" }
+}
+
+priv fn sst_word(answer: freemix.server.GuestSayAnswer) -> str {
+    match answer { .Reply(.Done) => "done", .Reply(_) => "refused", .Unsent => "unsent", .Unknown => "unknown", .Refused(_) => "conflict" }
+}
+
+/// The answer that came at once, or `later` or `direct`.
+priv fn sst_start(start: freemix.server.GuestSayStart) -> str {
+    match start { .Answer(answer) => sst_word(answer), .Later => "later", .Direct => "direct" }
+}
+
+test "guest messages from a session: the journal has who wrote and to whom and not the words, and a key sends once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, GuestDice, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off,
+        freemix.playback.LiveClips.Off } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let s = gs_stage()?
+            let core = freemix.control.ControlCore.demo(freemix.control.ControlConfig.demo().with_bundle(SST_ROOT))
+            let _ = freemix.control.save_control_project(mut core)?
+            let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move s.live)
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let desk = action_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
+            let receipts = media.with { live => delay_receipts(live) }
+            defer { let _ = std.sync.Mutex.into_inner(move receipts) }
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let (ana, _) = gm_join(lobby, "Ana")?
+            let who = ana.guest.value
+            let agent = freemix.protocol.agent_principal(6)
+            let from = core.journal_sequence
+
+            // Studio and the command line send no key. The same words under the same ID are two messages.
+            for number in [1u64, 2] {
+                assert sst_start(say_from_session(media, mut core, desk, receipts, sst_caller(5, number), sst_say("one", .None, lobby, who, "Stand by"), 1_000)) == "done"
+            }
+            assert wdh_heard(ana)?.len() == 2 && core.journal_sequence == from + 4
+            // An agent has one, and its repeats are not sent.
+            for number in [3u64, 4] {
+                assert sst_start(say_from_session(media, mut core, desk, receipts, sst_caller(agent, number), sst_say("two", .Some("key"), lobby, who, "You are next"), 1_000)) == "done"
+            }
+            assert wdh_heard(ana)? == ["Stand by", "Stand by", "You are next"].to_vec() && core.journal_sequence == from + 6
+            // The same key for other words, or for somebody else, is refused.
+            for ask in [sst_say("three", .Some("key"), lobby, who, "Other words"), sst_say("three", .Some("key"), lobby, who + 1, "You are next")] {
+                assert sst_start(say_from_session(media, mut core, desk, receipts, sst_caller(agent, 5), ask, 1_000)) == "conflict"
+            }
+            // The key belongs to its caller.
+            assert sst_start(say_from_session(media, mut core, desk, receipts, sst_caller(5, 6), sst_say("mine", .Some("key"), lobby, who, "Mine"), 1_000)) == "done"
+            // The lobby refuses it. The journal has that, and the same key may try again.
+            for number in [7u64, 8] {
+                assert sst_start(say_from_session(media, mut core, desk, receipts, sst_caller(agent, number), sst_say("gone", .Some("gone"), lobby, 9_999, "Nobody"), 1_000)) == "refused"
+            }
+            assert wdh_heard(ana)?.len() == 4 && core.journal_sequence == from + 12
+
+            let log = std.bytes.to_str(std.sys.Fs.read(freemix.persistence.journal_path(SST_ROOT))?) ?? ""
+            assert log.contains("guest say result peer-5-") && log.contains("guest say result agent-6-") && log.contains("guest_say_${who}") && log.contains("guest_say_9999")
+            for words in ["Stand by", "You are next", "Mine", "Nobody"] { assert !log.contains(words) }
+            assert desk.with({ d => d.rows.is_empty() && d.said.is_empty() })
+
+            // Without a project folder there is no journal: the server asks the lobby itself, as before.
+            let loose = freemix.control.ControlCore.demo(freemix.control.ControlConfig.demo())
+            assert sst_start(say_from_session(media, mut loose, desk, receipts, sst_caller(5, 9), sst_say("loose", .None, lobby, who, "x"), 1_000)) == "direct"
+            assert wdh_heard(ana)?.len() == 4
+        } } }
+    } }
+}
+
+test "guest messages from a session: on a slow disk each is answered within two seconds, and what was called not sent never goes out" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, GuestDice, freemix.persistence.JournalLane.Live, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off,
+        freemix.playback.LiveClips.Off } { provide { freemix.persistence.ProjectPersistence.Behind } {
+        provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let s = gs_stage()?
+            let core = freemix.control.ControlCore.demo(freemix.control.ControlConfig.demo().with_bundle(SST_ROOT).with_checkpoint_cadence(0, 0))
+            let _ = freemix.control.save_control_project(mut core)?
+            let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move s.live)
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let desk = action_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
+            let receipts = media.with { live => delay_receipts(live) }
+            defer { let _ = std.sync.Mutex.into_inner(move receipts) }
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let (ana, _) = gm_join(lobby, "Ana")?
+            let who = ana.guest.value
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+
+            // Nothing goes out before the reservation, and a repeat from another session waits for the same message.
+            let first = sst_say("first", .Some("a"), lobby, who, "Stand by")
+            let again = sst_say("again", .Some("a"), lobby, who, "Stand by")
+            assert sst_start(say_from_session(media, mut core, desk, receipts, sst_caller(5, 1), first, 1_000)) == "later"
+            assert sst_start(say_from_session(media, mut core, desk, receipts, sst_caller(5, 2), again, 1_100)) == "later"
+            assert sst_start(say_from_session(media, mut core, desk, receipts, sst_caller(5, 3), sst_say("else", .Some("a"), lobby, who, "Else"), 1_200)) == "conflict"
+            assert turn_actions(media, mut core, desk, receipts, 1_300, false).is_empty() && sst_told(desk).is_empty() && wdh_heard(ana)?.is_empty()
+            // It is answered when it went out. The record of that still waits.
+            assert disk.turn()
+            core.land_journal(0)
+            assert turn_actions(media, mut core, desk, receipts, 1_400, false).is_empty()
+            assert sst_told(desk) == ["first done", "again done"].to_vec() && wdh_heard(ana)?.len() == 1 && core.journal_sequence == 1
+            assert sst_start(say_from_session(media, mut core, desk, receipts, sst_caller(5, 4), again, 1_500)) == "done"
+            assert disk.turn()
+            core.land_journal(0)
+            assert turn_actions(media, mut core, desk, receipts, 1_600, false).is_empty() && sst_told(desk).is_empty() && desk.with({ d => d.rows.is_empty() })
+
+            // The disk stands still for longer. The answer does not wait for it.
+            let late = sst_say("late", .Some("b"), lobby, who, "Too late")
+            assert sst_start(say_from_session(media, mut core, desk, receipts, sst_caller(5, 5), late, 2_000)) == "later"
+            assert turn_actions(media, mut core, desk, receipts, 3_999, false).is_empty() && sst_told(desk).is_empty()
+            assert turn_actions(media, mut core, desk, receipts, 4_000, false).is_empty() && sst_told(desk) == ["late unsent"].to_vec()
+            // The disk is back, and the message stays unsent.
+            assert disk.turn()
+            core.land_journal(0)
+            assert turn_actions(media, mut core, desk, receipts, 4_100, false).is_empty() && disk.turn()
+            core.land_journal(0)
+            assert turn_actions(media, mut core, desk, receipts, 4_200, false).is_empty() && sst_told(desk).is_empty()
+            assert desk.with({ d => d.rows.is_empty() }) && wdh_heard(ana)?.len() == 1 && core.journal_sequence == 4
+            // Its sender orders it once more, under the same key.
+            assert sst_start(say_from_session(media, mut core, desk, receipts, sst_caller(5, 6), late, 5_000)) == "later" && disk.turn()
+            core.land_journal(0)
+            assert turn_actions(media, mut core, desk, receipts, 5_100, false).is_empty() && sst_told(desk) == ["late done"].to_vec()
+            assert wdh_heard(ana)? == ["Stand by", "Too late"].to_vec() && disk.turn()
+            core.land_journal(0)
+            assert turn_actions(media, mut core, desk, receipts, 5_200, false).is_empty() && desk.with({ d => d.rows.is_empty() })
+
+            // The disk loses the reservation: told at once, and nothing went out.
+            assert sst_start(say_from_session(media, mut core, desk, receipts, sst_caller(5, 7), sst_say("lost", .None, lobby, who, "Lost"), 6_000)) == "later"
+            gsl_lose_record()
+            core.land_journal(0)
+            assert turn_actions(media, mut core, desk, receipts, 6_100, false).is_empty() && sst_told(desk) == ["lost unsent"].to_vec()
+            assert disk.turn()
+            core.land_journal(0)
+            assert turn_actions(media, mut core, desk, receipts, 6_200, false).is_empty() && desk.with({ d => d.rows.is_empty() }) && wdh_heard(ana)?.len() == 2
+
+            // One caller takes no more than their part of the desk.
+            for number in 0..SESSION_SAYS {
+                assert sst_start(say_from_session(media, mut core, desk, receipts, sst_caller(5, 10 + number), sst_say("n${number}", .None, lobby, who, "many"), 7_000)) == "later"
+            }
+            assert sst_start(say_from_session(media, mut core, desk, receipts, sst_caller(5, 30), sst_say("full", .None, lobby, who, "many"), 7_000)) == "unsent"
+            assert sst_start(say_from_session(media, mut core, desk, receipts, sst_caller(6, 31), sst_say("other", .None, lobby, who, "one"), 7_000)) == "later"
+            assert turn_actions(media, mut core, desk, receipts, 9_000, false).is_empty() && sst_told(desk).len() == SESSION_SAYS + 1 && wdh_heard(ana)?.len() == 2
+            // Their outcomes are written one after the other, and none of them goes out.
+            let step: u64 = 0
+            while step < 2 * SESSION_SAYS && !desk.with({ d => d.rows.is_empty() }) {
+                step += 1
+                assert disk.turn()
+                core.land_journal(0)
+                assert turn_actions(media, mut core, desk, receipts, 9_100 + step, false).is_empty() && sst_told(desk).is_empty()
+            }
+            assert desk.with({ d => d.rows.is_empty() }) && wdh_heard(ana)?.len() == 2
+            freemix.persistence.JournalLane.close()
+        } } } }
+    } }
+}
+
+test "guest messages from a session: a press that is repeated after the daemon was killed before it wrote the outcome is not sent again" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, GuestDice, freemix.persistence.JournalLane.Live, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off,
+        freemix.playback.LiveClips.Off } { provide { freemix.persistence.ProjectPersistence.Behind } {
+        provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let s = gs_stage()?
+            let config = freemix.control.ControlConfig.demo().with_bundle(SST_ROOT).with_checkpoint_cadence(0, 0)
+            let core = freemix.control.ControlCore.demo(config)
+            let _ = freemix.control.save_control_project(mut core)?
+            let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move s.live)
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let desk = action_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
+            let receipts = media.with { live => delay_receipts(live) }
+            defer { let _ = std.sync.Mutex.into_inner(move receipts) }
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let (ana, _) = gm_join(lobby, "Ana")?
+            let who = ana.guest.value
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            let ask = sst_say("ask", .Some("key"), lobby, who, "Stand by")
+            assert sst_start(say_from_session(media, mut core, desk, receipts, sst_caller(5, 1), ask, 1_000)) == "later" && disk.turn()
+            core.land_journal(0)
+            assert turn_actions(media, mut core, desk, receipts, 1_100, false).is_empty() && wdh_heard(ana)? == ["Stand by"].to_vec()
+
+            // Killed here: the outcome never reached the disk. The next daemon has the journal and an empty desk.
+            provide { freemix.persistence.ProjectPersistence.Disk } {
+                config.server = freemix.control.ControlCore.next_server_identity(core.server)
+                let next = freemix.control.recover_control_core(config, SST_ROOT)?
+                let empty = action_desk()
+                defer { let _ = std.sync.Mutex.into_inner(move empty) }
+                for number in [1u64, 2] {
+                    assert sst_start(say_from_session(media, mut next, empty, receipts, sst_caller(5, number), ask, 60_000)) == "unknown"
+                }
+                // Not even as a message to the lobby that is open now, which is another one.
+                assert sst_start(say_from_session(media, mut next, empty, receipts, sst_caller(5, 3), sst_say("ask", .Some("key"), lobby + 1, who, "Stand by"), 60_000)) == "conflict"
+                assert wdh_heard(ana)?.len() == 1 && next.journal_sequence == 1
+                // A repeat of something of which the journal has nothing: nobody knows either.
+                let repeats = freemix.ingress.CallerContext { repeats: .Lost, ..sst_caller(5, 4) }
+                assert say_from_session(media, mut next, empty, receipts, repeats, sst_say("new", .Some("new"), lobby, who, "New"), 60_000) is .Answer(.Refused(.Rejected { code: "outcome_unknown", .. }))
+                // A new one goes out.
+                assert sst_start(say_from_session(media, mut next, empty, receipts, sst_caller(5, 5), sst_say("fresh", .Some("fresh"), lobby, who, "Fresh"), 60_000)) == "done"
+                assert wdh_heard(ana)? == ["Stand by", "Fresh"].to_vec()
+            }
+            assert disk.turn()
+            freemix.persistence.JournalLane.close()
+        } } } }
+    } }
+}

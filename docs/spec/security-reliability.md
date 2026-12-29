@@ -98,6 +98,13 @@ Guest invitations are random, short-lived, single-slot credentials. Admission,
 device permissions, chat, return feeds, and data-channel controls are separate
 authorizations. WebRTC uses encrypted media; TURN credentials are ephemeral.
 
+A message that an operator or an agent writes to guests, from the web page, Studio,
+the command line or MCP, is in the show's journal: who sent it, to which guest or
+group, and how it ended, never its words. It goes out only after the journal has
+it. If the disk does not take it within two seconds (eight for the web page), it is
+not sent and its sender is told. What guests write themselves is not in the journal,
+which is therefore no record of the whole chat.
+
 When a guest withdraws the microphone or is muted or removed, when the room is
 closed or the guest's connection ends, nothing more of that guest's own sound is
 played from that tick on, and nothing captured later ever is. What was already
