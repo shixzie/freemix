@@ -17,6 +17,10 @@ msgctxt "cli.6da2f35d8ccf"
 msgid "--as-admin applies only to cue commands"
 msgstr "لا ينطبق --as-admin إلا على أوامر cue"
 
+msgctxt "cli.28b402cc1860"
+msgid "--as-admin applies only to shortcut run here"
+msgstr "لا ينطبق --as-admin هنا إلا على shortcut run"
+
 msgctxt "cli.f8435a462aa0"
 msgid "--bind does not fit this command; nothing was changed"
 msgstr "لا يناسب --bind هذا الأمر؛ لم يتغير شيء"
@@ -629,9 +633,9 @@ msgctxt "cli.10b409a0ee31"
 msgid "pan and balance go from -100 (left) to 100 (right) percent"
 msgstr "تتراوح قيم pan وbalance من -100 (يسار) إلى 100 (يمين) بالمئة"
 
-msgctxt "cli.d0ccfdf97b9a"
-msgid "playlist needs set, clear or list"
-msgstr "يحتاج playlist إلى set أو clear أو list"
+msgctxt "cli.c84eadcae06b"
+msgid "playlist needs set, clear, list or bin"
+msgstr "يحتاج playlist إلى set أو clear أو list أو bin"
 
 msgctxt "cli.017b3142dc63"
 msgid "playlist set needs 1 to 16 entries"
