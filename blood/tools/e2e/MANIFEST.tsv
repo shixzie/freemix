@@ -173,6 +173,7 @@ intercom_daemon.sh	freemixd,freemix-cli	chromium,libnss3-tools	170	AU-008	guests
 monitor_daemon.sh	freemixd,freemix-cli	dbus,pipewire,pipewire-pulse,wireplumber,pulseaudio-utils	60	AU-008	audio	check	-
 automix_daemon.sh	freemixd,freemix-cli	-	900	AU-007	audio	check	quiet
 clock_stream.sh	freemixd,freemix-cli	-	900	SW-013	switcher	check	-
+launch_lacks.sh	freemixd,freemix-cli	-	900	OR-001,OR-005	recorder	check	-
 list_files.sh	freemixd,freemix-cli	-	30	IN-006	playback	check	-
 list_daemon.sh	freemixd,freemix-cli	-	900	IN-006	playback	check	quiet
 list_triggers.sh	freemixd,freemix-cli	-	900	IN-006,IN-027	playback	check	quiet
