@@ -37955,9 +37955,9 @@ msgctxt "web.24a97facd78b"
 msgid "This title is closed. Open it on the Inputs page or in Studio."
 msgstr "هذا العنوان مغلق. افتحه من صفحة المدخلات أو في Studio."
 
-msgctxt "web.b74c32e7e336"
-msgid "Not saved. This is what you typed:"
-msgstr "لم يُحفظ. هذا ما كتبته:"
+msgctxt "web.46b4598d559a"
+msgid "This is what you typed:"
+msgstr "هذا ما كتبته:"
 
 msgctxt "web.6c252880e50f"
 msgid "Another project is open now, so your changes were not saved."

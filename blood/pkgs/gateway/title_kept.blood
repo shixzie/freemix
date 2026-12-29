@@ -44,7 +44,7 @@ priv fn title_kept(ctx: Context, sent: TitleForm, status: u16, message: str, aga
     }
     let out = "<section role='alert'><h2>${message}</h2></section>"
     if !typed.is_empty() {
-        out.push("<section id='typed'><h2>${tr(es, "Not saved. This is what you typed:", "Sin guardar. Esto es lo que escribiste:")}</h2>${typed}")
+        out.push("<section id='typed'><h2>${tr(es, "This is what you typed:", "Esto es lo que escribiste:")}</h2>${typed}")
         if again {
             out.push("<form method='post' autocomplete='off' action='${esc("${url("/titles/action", es, false)}&input=${ctx.focus}")}'>")
             out.push("${hidden("csrf", ctx.csrf)}${hidden("page", "/titles")}${hidden("revision", "${sent.revision}")}${hidden("base", "${sent.base}")}")
