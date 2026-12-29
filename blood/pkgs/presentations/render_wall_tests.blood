@@ -5,7 +5,7 @@ priv const OWN_PROGRAM: str = "[ \"$$1\" = confined ] || exit 2\nshift 2\nexec \
 /// `unshare`, where namespaces are allowed.
 priv const OPEN_UNSHARE: str = "while [ \"$$1\" != -- ]; do shift; done\nshift\nexec \"$$@\""
 
-test "presentation input: where namespaces are forbidden our own program is the wall, and only if it starts something" {
+test "presentation input: our own program is the wall, if it starts something, and namespaces come after it" {
     if !std.os.linux() { return }
     provide { RenderRig } {
         provide { freemix.process.Processes.Posix } {
@@ -24,15 +24,40 @@ test "presentation input: where namespaces are forbidden our own program is the 
             assert find_render_tools(.Some(weak.clone())).wall is .SettingsOnly
             assert find_render_tools().wall is .SettingsOnly
             std.sys.Env.TestControl.set("PATH", "${dir}/open")
-            assert find_render_tools(.Some(own.clone())).wall is .Namespace { .. }
+            assert find_render_tools(.Some(own.clone())).wall == .Filter { program: own.clone() }
+            assert find_render_tools(.Some(weak.clone())).wall is .Namespace { .. } && find_render_tools().wall is .Namespace { .. }
         }
     } }
 }
 
-test "presentation input: our own program is told to take the network and nothing else from the converter" {
-    let words = wall_args(.Filter { program: "/opt/fm/freemixd" })
+test "presentation input: our own program is told which folder the converter may write, and gives it nothing else by name" {
+    let room = RenderRoom { written: ["/tmp/deck 1"], shown: ["/srv/fonts.conf"] }
+    let words = wall_args(.Filter { program: "/opt/fm/freemixd" }, room)
     assert words.len() == 3 && words[0] == "/opt/fm/freemixd" && words[1] == freemix.confine.CONFINE_COMMAND
-    assert freemix.confine.confinement_of(words[2]) == .Some(freemix.confine.Confinement { profile: .Converter })
-    let whole = walled_args(.Filter { program: "/opt/fm/freemixd" }, "/usr/bin/soffice", ["a b"])
+    assert freemix.confine.confinement_of(words[2]) == .Some(freemix.confine.Confinement { profile: .Converter, written: ["/tmp/deck 1"], shown: ["/srv/fonts.conf"] })
+    let whole = walled_args(.Filter { program: "/opt/fm/freemixd" }, "/usr/bin/soffice", ["a b"], room)
     assert whole[whole.len() - 2] == "/usr/bin/soffice" && whole[whole.len() - 1] == "a b" && whole[whole.len() - 3] == words[2]
+}
+
+test "presentation input: the socket that LibreOffice leaves is found by the name of its profile, and no other is touched" {
+    // Two bytes of this digest are below 16, and LibreOffice writes them with one digit.
+    let name = "OSL_PIPE_1000_SingleOfficeIPC_8141a33eb66484e5e9e38e897923999"
+    provide { std.sys.MemFs } {
+        for folder in ["/tmp", "/var/tmp"] { std.sys.Fs.make_dir_all(folder)? }
+        let others: Vec<str> = ["/tmp/OSL_PIPE_1000_SingleOfficeIPC_8141a33eb66484e50e9e38e897923999", "/tmp/notes_SingleOfficeIPC_8141a33eb66484e5e9e38e897923999", "/tmp/deck.pdf"]
+        for path in others { std.sys.Fs.write_atomic(path, b"x")? }
+        for folder in ["/tmp", "/var/tmp"] { std.sys.Fs.write_atomic("${folder}/${name}", b"x")? }
+        remove_office_socket("/tmp/freemix-deck-7-9/profile")
+        for folder in ["/tmp", "/var/tmp"] { assert !std.sys.Fs.exists("${folder}/${name}")? }
+        for path in others { assert std.sys.Fs.exists(path)? }
+    }
+}
+
+test "presentation input: the converter's room is its folder, and font settings only where they are" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/srv/fonts")?
+        std.sys.Env.TestControl.set("FONTCONFIG_PATH", "/srv/fonts")
+        std.sys.Env.TestControl.set("FONTCONFIG_FILE", "/srv/none.conf")
+        assert render_room(ConversionSandbox.new("/tmp/deck", .Pptx)) == RenderRoom { written: ["/tmp/deck"], shown: ["/srv/fonts"] }
+    }
 }

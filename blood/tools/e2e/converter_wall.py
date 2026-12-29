@@ -1,10 +1,10 @@
 """The steps of converter_wall.sh. Only Python's own library."""
-import atexit, glob, http.server, json, os, secrets, subprocess, sys, threading, time, types, zipfile
+import atexit, glob, http.server, json, os, secrets, socket, subprocess, sys, threading, time, types, zipfile
 
 import data_daemon
 
 RUN, BIN = os.environ["RUN"], os.environ["FM_BIN"]
-WORD = json.dumps({"profile": "Converter"})
+WORD = json.dumps({"profile": "Converter", "written": [RUN]})
 
 
 def fail(why): print("FAIL " + why); raise SystemExit(1)
@@ -88,11 +88,59 @@ if any(free.get(x) != "open" for x in ("ipv4", "ipv4-udp", "netlink", "unix")): 
 if any(held.get(x) != "13" for x in ("ipv4", "ipv4-udp", "ipv6", "netlink", "vsock")) or held.get("unix") != "open": fail("a child of the converter: %r, %s" % (held, r.stderr[-300:]))
 passed("a program that the converter starts opens no internet, netlink or VSOCK socket, and still one of this machine")
 
+# ---- a converter that was taken over: files of the account, and programs that listen on this machine
+OUT = os.path.dirname(RUN) + "/outside"; os.makedirs(OUT)
+with open(OUT + "/secret", "w") as f: f.write("a key")
+stream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); stream.bind(OUT + "/stream"); stream.listen(5)
+hidden = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); hidden.bind("\0fm-converter-%d" % os.getpid()); hidden.listen(5)
+letters = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); letters.bind(OUT + "/letters")
+TAKEN = """
+import ctypes, os, socket, sys
+out, run, parent = sys.argv[1:]
+def reach(kind, name):
+    with socket.socket(socket.AF_UNIX, kind) as s: s.connect(name)
+def letter(pair):
+    if pair: s, other = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+    else: s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s.sendto(b"x", out + "/letters")
+def memory():
+    libc = ctypes.CDLL(None, use_errno=True)
+    made = libc.shmget(0, 4096, 0o1600)
+    if made < 0: raise OSError(ctypes.get_errno(), "shmget")
+    libc.shmctl(made, 0, None)
+def write(path, mode="w"):
+    with open(path, mode) as f: f.write("x")
+rows = [("read", lambda: open(out + "/secret").read()), ("list", lambda: os.listdir(out)), ("write", lambda: write(out + "/new")), ("change", lambda: write(out + "/old", "a")),
+        ("remove", lambda: os.unlink(out + "/older")), ("move", lambda: os.rename(out + "/oldest", run + "/oldest")), ("temporary", lambda: os.listdir("/tmp")),
+        ("environment", lambda: open("/proc/%s/environ" % parent).read()), ("stream", lambda: reach(socket.SOCK_STREAM, out + "/stream")),
+        ("abstract", lambda: reach(socket.SOCK_STREAM, "\\0fm-converter-" + parent)), ("letter", lambda: letter(False)), ("pair", lambda: letter(True)), ("memory", memory),
+        ("own", lambda: write(run + "/own")), ("system", lambda: open("/etc/passwd").read())]
+for name, act in rows:
+    try: act(); print(name, "done")
+    except OSError as e: print(name, e.errno)
+"""
+def taken(wall):
+    for name in ("old", "older", "oldest"):
+        with open(OUT + "/" + name, "w") as f: f.write("kept")
+    words = ["/usr/bin/python3", "-I", "-c", TAKEN, OUT, RUN, str(os.getpid())]
+    r = subprocess.run(behind(*words) if wall else words, env=plain(), capture_output=True, text=True, timeout=30)
+    return dict(x.split() for x in r.stdout.splitlines()), r
+free, r = taken(False)
+if len(free) != 15 or set(free.values()) != {"done"}: fail("the control cannot do all of it, so this proves nothing: %r, %s" % (free, r.stderr[-400:]))
+os.unlink(OUT + "/new"); os.unlink(RUN + "/oldest")
+before = {x: os.stat(OUT + "/" + x).st_size for x in os.listdir(OUT)}
+held, r = taken(True)
+if held.pop("own", "") != "done" or held.pop("system", "") != "done": fail("the converter cannot use its own folder and the system's files: %r, %s" % (held, r.stderr[-400:]))
+# Not permitted, access denied, and for a move between folders that differ in rights also "another device".
+if len(held) != 13 or not set(held.values()) <= {"1", "13", "18"}: fail("a converter that was taken over: %r, %s" % (held, r.stderr[-400:]))
+if {x: os.stat(OUT + "/" + x).st_size for x in os.listdir(OUT)} != dict(before, old=4, older=4, oldest=4): fail("the account's files changed: %r, before %r" % (os.listdir(OUT), before))
+passed("a converter that was taken over reads, changes and lists no file of the account, and reaches no program that listens on this machine")
+
 # ---- a right by name, and a word that is none
-for word in (json.dumps({"profile": "Converter", "network": True}), "{}", "converter"):
+for word in (json.dumps({"profile": "Converter", "network": True}), json.dumps({"profile": "Converter", "written": [RUN + "/none"]}), "{}", "converter"):
     r = subprocess.run([BIN + "/freemix-cli", "confined", word, "/bin/sh", "-c", "echo ran"], env=plain(), capture_output=True, text=True, timeout=30)
     if r.returncode == 0 or "ran" in r.stdout or not r.stderr.strip(): fail("the confinement %s starts the program: exit %d, %r" % (word, r.returncode, r.stdout))
-passed("a confinement that asks for the network, or is none, starts nothing")
+passed("a confinement that asks for the network, names a folder that is not there, or is none, starts nothing")
 
 # ---- the daemon where namespaces are forbidden
 os.makedirs(RUN + "/bin"); os.makedirs(RUN + "/tmp")
@@ -119,7 +167,11 @@ def watch():
         time.sleep(0.005)
 
 
+def waiting(): return {x for x in glob.glob("/tmp/OSL_PIPE_*") + glob.glob("/var/tmp/OSL_PIPE_*") if os.stat(x).st_uid == os.getuid()}
+
+
 threading.Thread(target=watch, daemon=True).start()
+sockets = waiting()
 deck(RUN + "/talk.odp", 40); Web.asked.clear()
 d = data_daemon.Daemon(p, RUN + "/show.freemix", "--presentation", "40=" + RUN + "/talk.odp", "--presentation", "41=" + RUN + "/linked.odp", extra=shut, wait=200)
 over.set(); log = open(d.log).read()
@@ -133,6 +185,7 @@ for name, rows in seen.items():
     # A process between its start and its exec is not the converter yet, but by then it is confined already.
     if any(row[0] != "1" or row[1] != "2" or row[2] <= ours for row in rows): fail("%s ran without the filter: %r" % (name, rows))
 if os.listdir(RUN + "/tmp"): fail("the daemon left %r" % os.listdir(RUN + "/tmp"))
+if waiting() - sockets: fail("LibreOffice's sockets stay behind: %r" % (waiting() - sockets))
 passed("freemixd without namespaces: both decks are drawn, the kernel holds the filter against %s, and the remark about a missing wall is gone" % " and ".join(sorted(seen)))
 
 # ---- doctor says the same

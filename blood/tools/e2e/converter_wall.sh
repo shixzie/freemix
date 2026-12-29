@@ -1,6 +1,7 @@
 #!/bin/sh
 # Slide converters without a network where the system forbids namespaces: the real LibreOffice and poppler behind our own
-# filter, a listener that hears a linked picture without it and nothing with it, and the real freemixd with a deck.
+# filter, a listener that hears a linked picture without it and nothing with it, a converter that was taken over and tries the
+# account's files and other programs, and the real freemixd with a deck. The files need a kernel with Landlock (Linux 5.13).
 # `unshare` is replaced by one that fails, so that this shows the same on a machine that allows namespaces. Linux only.
 # Needs freemixd and freemix-cli built; no root where the packages are installed.   usage: converter_wall.sh
 . tools/e2e/lib.sh

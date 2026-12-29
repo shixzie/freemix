@@ -305,12 +305,12 @@ priv fn doctor_slides(mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Proce
     else { out.push(DoctorRow { id: "slides.pages", state: .Warning, word: "missing", text: "neither pdftoppm nor mutool; PDF files and presentations cannot be inputs", fix: "Install the system's package poppler-utils." }) }
     if !std.os.linux() { return }
     let walls: Vec<freemix.presentations.NetworkWall> = []
-    if freemix.presentations.find_program(.None, ["unshare"], path, |p| doctor_runs(p)) is .Some(program) {
-        for user in [true, false] { walls.push(.Namespace { program: program.clone(), user }) }
-    }
     // As the daemon does it, with this program in the daemon's place.
     let own: Option<str> = try std.sys.Process.self_path()
     if own is .Some(program) { walls.push(.Filter { program: program.clone() }) }
+    if freemix.presentations.find_program(.None, ["unshare"], path, |p| doctor_runs(p)) is .Some(program) {
+        for user in [true, false] { walls.push(.Namespace { program: program.clone(), user }) }
+    }
     let walled = false
     for wall in walls {
         if walled { break }

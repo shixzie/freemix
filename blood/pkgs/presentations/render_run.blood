@@ -51,11 +51,12 @@ pub fn find_render_tools(own: Option<str> = .None) -> RenderTools needs { std.sy
     else if find_program(std.sys.Env.var(MUTOOL_ENV), ["mutool"], path.clone(), |p| is_program(p)) is .Some(program) { pages = .Some(.Mutool { program }) }
     let walls: Vec<NetworkWall> = []
     if is_program("/usr/bin/sandbox-exec") { walls.push(.Seatbelt) }
+    // Before the namespaces: those take only the network away.
+    if own is .Some(program) && std.os.linux() { walls.push(.Filter { program: program.clone() }) }
     if find_program(.None, ["unshare"], path, |p| is_program(p)) is .Some(program) {
         walls.push(.Namespace { program: program.clone(), user: true })
         walls.push(.Namespace { program, user: false })
     }
-    if own is .Some(program) && std.os.linux() { walls.push(.Filter { program: program.clone() }) }
     for wall in walls { if wall_works(wall) { return RenderTools { office, pages, wall: wall.clone() } } }
     RenderTools { office, pages }
 }
@@ -121,6 +122,43 @@ priv fn render_env(box: ConversionSandbox) -> Vec<str> needs { std.sys.Env } {
     env
 }
 
+/// The folder of this conversion, and what the environment names to say which fonts there are. Fonts elsewhere in a home are
+/// not found, as before, for the converter's home is a folder of ours.
+priv fn render_room(box: ConversionSandbox) -> RenderRoom needs { std.sys.Fs, std.sys.Env } {
+    let room = RenderRoom { written: [box.root.clone()] }
+    for name in ["FONTCONFIG_FILE", "FONTCONFIG_PATH"] {
+        if std.sys.Env.var(name) is .Some(path) && path.starts_with("/") && (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() { room.shown.push(path) }
+    }
+    room
+}
+
+/// How LibreOffice names the folder of a profile: the digest of the link to it in UTF-16, each byte in as few digits as it needs.
+priv fn office_name(profile: str) -> str {
+    let link = std.bytes.Bytes.with_capacity(256)
+    // Only plain letters, for the rest is written as `%20`.
+    for b in std.bytes.of_str(file_url(profile)).view_of() {
+        link.push(b)
+        link.push(0)
+    }
+    let digits = std.enc.hex_str(std.crypto.md5(link.view_of())[..])
+    let out = ""
+    for i in 0..digits.len() / 2 { out.push(if digits[2 * i..2 * i + 1] == "0" { digits[2 * i + 1..2 * i + 2] } else { digits[2 * i..2 * i + 2] }) }
+    out
+}
+
+/// The socket on which LibreOffice waited for a second one of itself. Behind our filter it cannot take it away, and one that
+/// was stopped never does. The name is of this one profile, so nobody else's is touched.
+priv fn remove_office_socket(profile: str) needs { std.sys.Fs } {
+    let tail = "_SingleOfficeIPC_${office_name(profile)}"
+    for folder in ["/tmp", "/var/tmp"] {
+        let .Ok(entries) = (try std.sys.Fs.list(folder)) else { continue }
+        for entry in entries {
+            // lint-ignore silent_try_discard -- an empty file of a few bytes stays, and nobody waits there any more
+            if entry.name.starts_with("OSL_PIPE_") && entry.name.ends_with(tail) { let _ = try std.sys.Fs.remove(std.path.join(folder, entry.name)) }
+        }
+    }
+}
+
 priv fn scratch_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { RenderFault } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600) catch { _ => fail RenderFault.Storage }
     let wrote = try std.sys.Fs.write_all(fd, bytes)
@@ -164,11 +202,14 @@ priv fn draw_in(box: ConversionSandbox, format: DocumentFormat, bytes: [u8], too
     let watched: Option<(str, u64)> = .Some((box.root.clone(), limits.disk_bytes))
     let spec = freemix.process.ProcSpec { program: "/bin/sh", cwd: .Some(box.root.clone()), env: .Some(render_env(box)), stderr_limit: MAX_DIAGNOSTIC_BYTES }
     let pdf = box.source.clone()
+    let room = render_room(box)
     if format.needs_conversion() {
         let .Some(office) = tools.office else { fail RenderFault.OfficeMissing }
         scratch_file("${box.profile}/user/registrymodifications.xcu", std.bytes.of_str(office_settings()).view_of())?
-        spec.args = walled_args(tools.wall, office, office_args(box))
-        run_step(spec, .Office, limits.office_ms, watched)?
+        spec.args = walled_args(tools.wall, office, office_args(box), room)
+        let ended = try run_step(spec, .Office, limits.office_ms, watched)
+        remove_office_socket(box.profile)
+        if ended is .Err(fault) { fail fault }
         // It also ends well after refusing a file.
         let .Ok(st) = (try std.sys.Fs.lstat(box.pdf)) else { fail RenderFault.Failed { step: .Office } }
         if st.kind != .File || st.len == 0 { fail RenderFault.Failed { step: .Office } }
@@ -176,7 +217,7 @@ priv fn draw_in(box: ConversionSandbox, format: DocumentFormat, bytes: [u8], too
         pdf = box.pdf.clone()
     }
     // One more than allowed, to tell a longer document.
-    spec.args = walled_args(tools.wall, pages.program(), page_tool_args(pages, pdf, drawn, limits.pages + 1))
+    spec.args = walled_args(tools.wall, pages.program(), page_tool_args(pages, pdf, drawn, limits.pages + 1), room)
     run_step(spec, .Pages, limits.pages_ms, watched)?
     read_drawn(drawn, limits)?
 }

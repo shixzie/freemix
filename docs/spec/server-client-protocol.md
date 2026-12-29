@@ -2957,7 +2957,10 @@ shows a PDF or a presentation one page at a time, stepped with the generic
   LibreOffice when the server has it (headless, on its own thread, in a
   private profile directory, with a timeout; `FREEMIX_SOFFICE` names the
   binary; one that is not a program, such as an empty value, disables
-  conversion); without it the input reads `unavailable` with
+  conversion; on Linux it reads only the system's files and the folder it
+  lies in, or the one above when that is called `program`, so name
+  LibreOffice's own `soffice` and not a script that starts it from
+  elsewhere); without it the input reads `unavailable` with
   `message` saying to install LibreOffice or export to PDF, while its page
   count and notes still work. Keynote files are never converted: the
   message says to export to PDF.
