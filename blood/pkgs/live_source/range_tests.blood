@@ -83,7 +83,7 @@ priv struct RangeClip {
 priv fn make_range_clip(path: str, clip: RangeClip) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
     let flat = if clip.turned { "${path}.flat.mov" } else { path.clone() }
     let source = level_bars(clip.pixel, clip.range, clip.matrix)
-    if clip.silent { source.push(",setparams=range=unspecified") }
+    if clip.silent { source.push(",setparams=color_primaries=unspecified:color_trc=unspecified:colorspace=unspecified") }
     let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", source]
     for word in clip.coder.split(" ") { args.push(word.clone()) }
     if !clip.silent && !clip.pixel.starts_with("gbr") { pair(mut args, "-color_range", clip.range) }
@@ -104,7 +104,7 @@ test "colour range: every file shows the levels it was made with, limited or ful
         let made: Vec<RangeClip> = [
             RangeClip { name: "limited.mp4", pixel: "yuv420p", coder: x264.clone() },
             // What says nothing is limited.
-            RangeClip { name: "silent.mp4", pixel: "yuv420p", coder: x264.clone(), silent: true },
+            RangeClip { name: "silent.mp4", pixel: "yuv420p", matrix: "smpte170m", coder: x264.clone(), silent: true },
             RangeClip { name: "full.mp4", pixel: "yuvj420p", range: "pc", coder: x264.clone() },
             // Full by its label alone, and not by the name of its format.
             RangeClip { name: "full-label.mkv", pixel: "yuv420p", range: "pc", coder: ffv1.clone() },
