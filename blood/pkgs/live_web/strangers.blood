@@ -42,7 +42,7 @@ priv fn viewers_know(mut v: Viewers, address: std.sys.IpAddr) {
 }
 
 /// Whether nothing whole was asked on it yet, or all is said.
-priv fn Conn.silent(c: Conn) -> bool { c.phase == .Reading || c.phase == .Lingering }
+priv fn conn_silent(c: Conn) -> bool { c.phase == .Reading || c.phase == .Lingering }
 
 /// When LiveLAN has no connection left: ends one so that a newcomer can ask. First the oldest that is silent, and only if
 /// there is none the oldest that is being answered. One on which a viewer has asked for the stream is never ended, and
@@ -52,7 +52,7 @@ priv fn make_room(mut conns: Vec<Conn>, now: u64) -> bool {
     for i in 0..conns.len() {
         if !conns[i].lan || conns[i].phase == .Gone || conns[i].viewer != 0 || conns[i].came >= now { continue }
         let better = match chosen {
-            .Some(j) => if conns[i].silent() == conns[j].silent() { conns[i].came < conns[j].came } else { conns[i].silent() },
+            .Some(j) => if conn_silent(conns[i]) == conn_silent(conns[j]) { conns[i].came < conns[j].came } else { conn_silent(conns[i]) },
             .None => true,
         }
         if better { chosen = .Some(i) }
