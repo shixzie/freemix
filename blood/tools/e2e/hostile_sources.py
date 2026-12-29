@@ -360,28 +360,51 @@ TLS_ROWS = ("an RTSP camera in TLS plays with its own certificate", "a server in
 
 
 if TLS:
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", WORK + "/key.pem", "-out", WORK + "/cert.pem", "-days", "2", "-subj", "/CN=cam"], check=True, capture_output=True)
-    own = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); own.load_cert_chain(WORK + "/cert.pem", WORK + "/key.pem"); own.maximum_version = ssl.TLSVersion.TLSv1_2
+    # Each certificate vouches for itself and names the camera's address, in both forms of it that are used here.
+    for name in ("cam", "other"):
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "%s/%s.key" % (WORK, name), "-out", "%s/%s.pem" % (WORK, name), "-days", "2", "-subj", "/CN=" + name,
+                        "-addext", "subjectAltName=IP:127.0.0.1,IP:0:0:0:0:0:ffff:7f00:1"], check=True, capture_output=True)
+    own = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); own.load_cert_chain(WORK + "/cam.pem", WORK + "/cam.key"); own.maximum_version = ssl.TLSVersion.TLSv1_2
     sealed, deep = Rtsp("127.0.0.1", tls=own), Rtsp("127.0.0.2", tls=own)
     sealed.moves = {"/deep": at(deep, "/x"), "/inner": at(inside, "/x"), "/on": at(sealed, "/cam")}
-if TLS and checks_rtsps(sealed):
+    LONG = "rtsps://[0000:0000:0000:0000:0000:ffff:7f00:0001]:%d" % sealed.port
+
+
+def vouched(authority, origin=None):
+    """What `play` needs for a login that names this certificate as the authority of the camera."""
+    file = "%s/authority-%s-%d" % (WORK, authority, bool(origin))
+    with open(file, "w") as f: json.dump({"version": 1, "address": origin or at(sealed, ""), "ca_file": "%s/%s.pem" % (WORK, authority)}, f)
+    os.chmod(file, 0o600)
+    return {"extra": {"credential": "cam"}, "more": ("--network-secret", "cam=" + file)}
+
+
+if TLS:
+    trust = {"camera": {}, "long": {}}
+    checked = checks_rtsps(sealed)          # the camera hears a request in it, so what it heard is counted after it
     calls, heard = sealed.calls, len(sealed.asked)
-    state, log = play("rtsps", 25, "failed", url=at(sealed, "/cam"))
-    check("an FFmpeg that checks certificates asks nothing of an RTSP camera that vouches for itself", state == "failed" and sealed.calls > calls and len(sealed.asked) == heard, (state, sealed.calls - calls, sealed.asked[heard:][:4], log[-500:]))
-    not_tried("this FFmpeg checks the certificate of rtsps, and freemixd takes no authority for such an input", *TLS_ROWS)
-elif TLS:
-    state, log = play("rtsps", 25, "playing", url=at(sealed, "/cam"))
+    if checked:
+        state, log = play("rtsps-stranger", 25, "failed", url=at(sealed, "/cam"))
+        check("an FFmpeg that checks certificates asks nothing of an RTSP camera that vouches for itself", state == "failed" and sealed.calls > calls and len(sealed.asked) == heard, (state, sealed.calls - calls, sealed.asked[heard:][:4], log[-500:]))
+        calls = sealed.calls
+        state, log = play("rtsps-other", 25, "failed", url=at(sealed, "/cam"), **vouched("other"))
+        check("nor of one that another authority than its login's vouches for", state == "failed" and sealed.calls > calls and len(sealed.asked) == heard, (state, sealed.calls - calls, sealed.asked[heard:][:4], log[-500:]))
+        trust = {"camera": vouched("cam"), "long": vouched("cam", LONG)}
+    else:
+        calls = sealed.calls
+        state, log = play("rtsps-unchecked", 25, "playing", url=at(sealed, "/cam"), **vouched("cam"))
+        check("an authority that this FFmpeg would not look at is refused, and the camera is not called", state != "playing" and sealed.calls == calls and "needs an FFmpeg that checks rtsps certificates" in log, (state, sealed.calls - calls, log[-500:]))
+    state, log = play("rtsps", 25, "playing", url=at(sealed, "/cam"), **trust["camera"])
     check("an RTSP camera in TLS plays with its own certificate", state == "playing", (state, sealed.asked[-5:], log[-500:]))
     # FFmpeg has 200 bytes for the gate's address, the login in it and this name together.
-    state, log = play("rtsps-long", 25, "playing", url="rtsps://[0000:0000:0000:0000:0000:ffff:7f00:0001]:%d/cam" % sealed.port)
+    state, log = play("rtsps-long", 25, "playing", url=LONG + "/cam", **trust["long"])
     check("a server in TLS with a long name plays", state == "playing", (state, sealed.asked[-5:], log[-500:]))
-    state, log = play("rtsps-on", 25, "playing", url=at(sealed, "/on"))
+    state, log = play("rtsps-on", 25, "playing", url=at(sealed, "/on"), **trust["camera"])
     check("a redirect in TLS on the camera itself plays", state == "playing", (state, sealed.asked[-5:], log[-500:]))
     for path, server in (("/deep", deep), ("/inner", inside)):
         before, seen = len(sealed.asked), server.calls
-        state, log = play("rtsps" + path[1:], 9, url=at(sealed, path))
+        state, log = play("rtsps" + path[1:], 9, url=at(sealed, path), **trust["camera"])
         check("a redirect in TLS to %s of another address is refused and named" % server.scheme, len(sealed.asked) > before and server.calls == seen and "kept from 127.0.0.2:%d" % server.port in log, (state, server.calls - seen, log[-500:]))
-else: not_tried("this FFmpeg has no TLS", *TLS_ROWS, "a playlist's https address, asked for in TLS")
+else: not_tried("this FFmpeg has no TLS", *TLS_ROWS, "a camera in TLS whose authority is not the login's", "a playlist's https address, asked for in TLS")
 if bad: sys.exit("FAIL " + ", ".join(bad))
 if untried:
     print("NO VERDICT: %d rows were not tried with this FFmpeg; every other one passed" % len(untried))
