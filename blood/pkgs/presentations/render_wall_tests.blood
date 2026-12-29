@@ -87,11 +87,26 @@ test "presentation input: a script that starts LibreOffice from another folder i
             (script.clone(), office, true, true), (script.clone(), office, false, false), (script.clone(), .Failed { step: .Pages }, true, false), (script.clone(), .TimedOut { step: .Office }, true, false),
             (whole.clone(), office, true, false), ("${dir}/bin/libreoffice", office, true, false), ("${dir}/gone", office, true, false),
         ]
-        for (program, fault, files_closed, blamed) in rows {
-            let error = not_drawn(fault, RenderTools { office: .Some(program.clone()), pages: .None, files_closed })
+        for (program, fault, closed, blamed) in rows {
+            let error = not_drawn(fault, RenderTools { office: .Some(program.clone()), pages: .None, files: if closed { .Closed } else { .Open } })
             assert error == (if blamed { PlayoutError.OfficeElsewhere { program: program.clone() } } else { .Render { fault } })
             assert error.message().contains("${program} is not LibreOffice's own soffice") == blamed && error.message().contains("set FREEMIX_SOFFICE to") == blamed
         }
+    }
+}
+
+test "presentation input: a system's own script that starts LibreOffice is not blamed, and one that somebody put there is" {
+    // Fedora, a store, and a snap by the name that its links lead to.
+    for (whole, blamed) in [("/usr/bin/soffice", false), ("/usr/bin/libreoffice", false), ("/nix/store/x/bin/soffice", false), ("/gnu/store/x/bin/soffice", false),
+        ("/usr/local/bin/soffice", true), ("/usr/bin/snap", true), ("/home/ana/bin/soffice", true), ("/opt/office/soffice", true)] { assert may_lead_elsewhere(whole) == blamed }
+}
+
+test "presentation input: files count as closed only where a rule can have closed them" {
+    provide { std.sys.MemFs } {
+        // Nobody sees a name in the first folder here, with a rule or without.
+        for (shut, rule) in [(Option<bool>.None, FileRule.Unknown), (.Some(false), .Open), (.Some(true), .Unknown)] { assert probed_files(shut) == rule }
+        std.sys.Fs.make_dir_all("/etc")?
+        for (shut, rule) in [(Option<bool>.None, FileRule.Unknown), (.Some(false), .Open), (.Some(true), .Closed)] { assert probed_files(shut) == rule }
     }
 }
 
@@ -161,10 +176,14 @@ test "presentation input: fonts are asked for before our filter only, with the c
         let wall = fake_program(dir, "wall", "case \"$$2\" in *'\"${dir}/own\"'*) said=shown ;; *) said=not ;; esac\ncase \"$$2\" in *'\"${dir}/scratch/freemix-deck-'*) ;; *) said=homeless ;; esac\necho $$said >> ${dir}/words\nshift 2\nexec \"$$@\"")?
         provide { std.sys.Env.Test } {
             std.sys.Env.TestControl.set("FONTCONFIG_FILE", "/srv/x.conf")
-            for (place, closed, words, asked) in [("fc", true, "shown\nshown\n", true), ("fc", false, "not\nnot\n", false), ("mute", true, "not\nnot\n", false)] {
+            // What is known of the files changes nothing: a font that is left out would be missing in silence.
+            let rows: Vec<(str, FileRule, bool, str, bool)> = [
+                ("fc", .Closed, true, "shown\nshown\n", true), ("fc", .Unknown, true, "shown\nshown\n", true), ("fc", .Open, false, "", false), ("mute", .Closed, true, "not\nnot\n", false),
+            ]
+            for (place, files, filter, words, asked) in rows {
                 for name in ["words", "asked"] { std.sys.Fs.write_atomic("${dir}/${name}", b"")? }
                 std.sys.Env.TestControl.set("PATH", "${dir}/${place}:/bin:/usr/bin")
-                let tools = RenderTools { office: f.tools.office.clone(), pages: .Some(.Pdftoppm { program: "${dir}/pdftoppm" }), wall: .Filter { program: wall.clone() }, files_closed: closed }
+                let tools = RenderTools { office: f.tools.office.clone(), pages: .Some(.Pdftoppm { program: "${dir}/pdftoppm" }), wall: if filter { .Filter { program: wall.clone() } } else { .SettingsOnly }, files }
                 let told: Vec<PlayoutNote> = []
                 assert draw_deck(.Pptx, b"deck", "${dir}/scratch", tools, RenderLimits {}, mut told)?.len() == 3
                 assert std.sys.Fs.read_text("${dir}/words")? == words

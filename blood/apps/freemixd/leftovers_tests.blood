@@ -150,6 +150,8 @@ test "recording notes: the daemon's own checker starts a second child before a f
             assert Vetting.counts() == VetCounts { tried: 2, known: 0, refused: 1, most_at_once: 1 }
         }
         assert lo_names("${place}/rec")? == [lo_leaf(1)] && std.sys.Fs.read_text("${place}/starts")? == "x\nx\n"
+        // It was read in the end, so the line in the log about the first child must not deny it.
+        for fault in [freemix.vetting.VetFault.Crashed, .TooSlow] { assert !vet_log(.Leftovers, fault).contains("not read") && vet_log(.Picture, fault).contains("was not read here") }
     }
 }
 

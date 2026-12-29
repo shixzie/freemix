@@ -9499,6 +9499,14 @@ msgctxt "cli.01563164747b"
 msgid "this system cannot keep LibreOffice and the PDF tools from this account's files"
 msgstr "لا يستطيع هذا النظام منع LibreOffice وأدوات PDF من فتح ملفات هذا الحساب"
 
+msgctxt "cli.811a91e9de5f"
+msgid "it could not be found out whether LibreOffice and the PDF tools are kept from this account's files"
+msgstr "تعذّر معرفة ما إذا كان LibreOffice وأدوات PDF ممنوعة من فتح ملفات هذا الحساب"
+
+msgctxt "cli.4454da1b2cea"
+msgid "Run doctor again when this computer has less to do. Until then, open only presentations that you trust."
+msgstr "شغّل doctor مرة أخرى عندما يقل الحمل على هذا الجهاز. وحتى ذلك الحين، افتح العروض التقديمية التي تثق بها فقط."
+
 msgctxt "cli.a13d0a9cf94e"
 msgid "fc-list or fc-conflist does not run, so converters find only the fonts in the system's folders"
 msgstr "لا يعمل fc-list أو fc-conflist، لذلك لا تجد برامج التحويل إلا الخطوط الموجودة في مجلدات النظام"

@@ -117,6 +117,9 @@ def write(path, mode="w"):
 def special():
     # Neither for reading nor for writing: Landlock asks for no right.
     fd = os.open(out + "/special", 3); os.fchmod(fd, 0o666)
+def looser():
+    # What may be read can still be the account's own, as a font in its home.
+    fd = os.open(shown + "/font", os.O_RDONLY); os.fchmod(fd, 0o666); os.close(fd)
 def apart(act):
     pid = os.fork()
     if pid == 0:
@@ -131,7 +134,7 @@ rows = [("read", lambda: open(out + "/secret").read()), ("list", lambda: os.list
         ("abstract", lambda: reach(socket.SOCK_STREAM, "\\0fm-converter-" + parent)), ("letter", lambda: letter(False)), ("pair", lambda: letter(True)), ("memory", memory),
         ("mode", lambda: os.chmod(out + "/mode", 0o666)), ("empty", lambda: os.truncate(out + "/empty", 0)), ("owner", lambda: os.chown(out + "/owner", -1, os.getgid())),
         ("special", special), ("session", lambda: apart(os.setsid)), ("group", lambda: apart(lambda: os.setpgid(0, 0))),
-        ("shown", lambda: open(shown + "/font").read()), ("blank", lambda: os.close(os.open(shown + "/font", os.O_RDONLY | os.O_TRUNC))),
+        ("shown", lambda: open(shown + "/font").read()), ("looser", looser), ("blank", lambda: os.close(os.open(shown + "/font", os.O_RDONLY | os.O_TRUNC))),
         ("own", lambda: write(run + "/own")), ("system", lambda: open("/etc/passwd").read())]
 for name, act in rows:
     try: act(); print(name, "done")
@@ -145,11 +148,11 @@ def taken(wall):
     r = subprocess.run(behind(*words) if wall else words, env=plain(), capture_output=True, text=True, timeout=30)
     return dict(x.split() for x in r.stdout.splitlines()), r
 free, r = taken(False)
-if len(free) != 23 or set(free.values()) != {"done"}: fail("the control cannot do all of it, so this proves nothing: %r, %s" % (free, r.stderr[-400:]))
+if len(free) != 24 or set(free.values()) != {"done"}: fail("the control cannot do all of it, so this proves nothing: %r, %s" % (free, r.stderr[-400:]))
 os.unlink(OUT + "/new"); os.unlink(RUN + "/oldest")
-if os.stat(OUT + "/mode").st_mode & 0o777 != 0o666 or os.stat(OUT + "/empty").st_size: fail("the control changes nothing, so this proves nothing")
+if {os.stat(x).st_mode & 0o777 for x in (OUT + "/mode", SHOWN + "/font")} != {0o666} or os.stat(OUT + "/empty").st_size: fail("the control changes nothing, so this proves nothing")
 held, r = taken(True)
-if any(held.pop(x, "") != "done" for x in ("own", "system", "shown", "mode")): fail("the converter cannot use its own folder, what it is shown and the system's files: %r, %s" % (held, r.stderr[-400:]))
+if any(held.pop(x, "") != "done" for x in ("own", "system", "shown", "mode", "looser")): fail("the converter cannot use its own folder, what it is shown and the system's files: %r, %s" % (held, r.stderr[-400:]))
 # Not permitted, access denied, and for a move between folders that differ in rights also "another device".
 if len(held) != 19 or not set(held.values()) <= {"1", "13", "18"}: fail("a converter that was taken over: %r, %s" % (held, r.stderr[-400:]))
 # It is told that a mode was changed. That is not so.

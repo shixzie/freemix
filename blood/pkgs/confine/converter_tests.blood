@@ -38,8 +38,10 @@ test "hostile: a converter changes no file by its name or without a right, and s
             ((197, 14), NOT_PERMITTED), ((198, 15), NOT_PERMITTED), ((109, 154), NOT_PERMITTED), ((112, 157), NOT_PERMITTED),
             // chmod, fchmodat, fchmodat2, utime, utimes, futimesat, utimensat: not done, and said to be
             ((90, -1), CALL_ERRNO), ((268, 53), CALL_ERRNO), ((452, 452), CALL_ERRNO), ((132, -1), CALL_ERRNO), ((235, -1), CALL_ERRNO), ((261, -1), CALL_ERRNO), ((280, 88), CALL_ERRNO),
-            // ftruncate and fchmod, for a file that it could open; openat2
-            ((77, 46), CALL_ALLOW), ((91, 52), CALL_ALLOW), ((437, 437), NO_SUCH_CALL),
+            // fchmod, fchown, fsetxattr, fremovexattr, for which a file that may be read is enough: the same
+            ((91, 52), CALL_ERRNO), ((93, 55), CALL_ERRNO), ((190, 7), CALL_ERRNO), ((199, 16), CALL_ERRNO),
+            // ftruncate, for a file that it could open to write; openat2
+            ((77, 46), CALL_ALLOW), ((437, 437), NO_SUCH_CALL),
         ]
         for (call, answer) in rows {
             let n = if arm { call.1 } else { call.0 }

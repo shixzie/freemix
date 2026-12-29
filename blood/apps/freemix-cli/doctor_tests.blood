@@ -265,11 +265,17 @@ test "install: doctor says whether slide converters can open the account's files
         let rows: Vec<DoctorRow> = []
         provide { StandIns([]) } { doctor_slides(mut rows) }
         assert found(rows, "slides.files") == "open"
-        // Everything ends well behind this wall, also the shell that must not see the first folder.
-        let tight: Vec<DoctorRow> = []
-        provide { StandIns([("/bin/sh", 0, "", "")]) } { doctor_slides(mut tight) }
+        // Everything ends well behind this wall, also the shell that must not see the first folder. It proves nothing where that
+        // folder shows no name without a wall either.
+        let (blind, tight): (Vec<DoctorRow>, Vec<DoctorRow>) = ([], [])
+        provide { StandIns([("/bin/sh", 0, "", "")]) } {
+            doctor_slides(mut blind)
+            std.sys.Fs.make_dir_all("/etc")?
+            doctor_slides(mut tight)
+        }
         if std.os.linux() {
             assert found(rows, "slides.wall") == "blocked"
+            assert found(blind, "slides.files") == "unknown" && found(blind, "slides.fonts") == "unknown"
             assert found(tight, "slides.files") == "ok" && found(tight, "slides.wall") == "ok"
             // It matters behind that wall only.
             assert found(tight, "slides.fonts") == "unknown" && found(rows, "slides.fonts") == "-"
@@ -285,7 +291,7 @@ test "install: every warning of the outside programs has a word and Spanish" {
         provide { StandIns(fake_ffmpeg("4.4", all, 1)) } { doctor_media(mut rows) }
         let version = said(0, "Chromium 143.0.1.1\n")
         for (v, p) in [(said(1, ""), said(1, "")), (version.clone(), said(0, "")), (version.clone(), said(1, "", "No usable sandbox")), (said(0, "Chromium 9.0\n"), said(0, "")), (version, said(0, DOCTOR_PAGE))] { rows.push(doctor_browser("/c", v, p)) }
-        rows.push(doctor_slide_files(true))
+        for files in [freemix.presentations.FileRule.Closed, .Unknown] { rows.push(doctor_slide_files(files)) }
         for room in [Option.Some(freemix.presentations.FontRoom {}), .None, .Some(freemix.presentations.FontRoom { left: ["/srv/fonts"] })] { rows.push(doctor_font_row(room)) }
         for code in [0i64, 3, 8] { rows.push(doctor_pipewire(said(code, "x\n"))) }
         for text in ["", "org.freedesktop.portal.ScreenCast 5\norg.freedesktop.portal.GlobalShortcuts 2\n"] { for row in doctor_portals(said(0, text)) { rows.push(row.clone()) } }

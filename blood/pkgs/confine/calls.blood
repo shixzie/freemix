@@ -69,8 +69,12 @@ priv const CONVERTER_REFUSED: [(i32, i32); 10] = [
     (76, 45), (92, -1), (94, -1), (260, 54), (188, 5), (189, 6), (197, 14), (198, 15), (109, 154), (112, 157),
 ]
 /// chmod, fchmodat, fchmodat2, utime, utimes, futimesat, utimensat. LibreOffice sets the mode of its own temporary files, and
-/// gives up if that fails. So it is told that it was done.
-priv const CONVERTER_PRETENDED: [(i32, i32); 7] = [(90, -1), (268, 53), (452, 452), (132, -1), (235, -1), (261, -1), (280, 88)]
+/// gives up if that fails. So it is told that it was done. Then fchmod, fchown, fsetxattr, fremovexattr: they take a file that is
+/// open, and one that may only be read is enough. The account can own its fonts and its LibreOffice. This filter sees the number
+/// of a descriptor and not whose file it is, so it cannot allow them for the converter's own files alone.
+priv const CONVERTER_PRETENDED: [(i32, i32); 11] = [
+    (90, -1), (268, 53), (452, 452), (132, -1), (235, -1), (261, -1), (280, 88), (91, 52), (93, 55), (190, 7), (199, 16),
+]
 
 /// bind, connect, listen, accept, accept4, sendto, sendmmsg: for sockets that came from elsewhere.
 priv const NETWORK_CALLS: [(i32, i32); 7] = [(49, 200), (42, 203), (50, 201), (43, 202), (288, 242), (44, 206), (307, 269)]

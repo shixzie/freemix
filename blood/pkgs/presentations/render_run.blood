@@ -31,19 +31,28 @@ priv fn is_program(path: str) -> bool needs { std.sys.Fs } {
     st.kind == .File && (st.mode & 0o111) != 0
 }
 
-/// Whether `program` only starts a LibreOffice that lies elsewhere: its own `soffice` has `soffice.bin` beside it. Behind our
-/// filter the other one cannot be read. In the stores of Nix and Guix it can, and there it is always so.
+/// Whether `program` only starts a LibreOffice that lies where our filter lets no converter read: its own `soffice` has
+/// `soffice.bin` beside it.
 pub fn leads_elsewhere(program: str) -> bool needs { std.sys.Fs } {
     let .Ok(whole) = (try std.sys.Fs.resolve(program)) else { return false }
-    if whole.starts_with("/nix/store/") || whole.starts_with("/gnu/store/") { return false }
-    !is_program(std.path.join(freemix.persistence.path_parent(whole), "soffice.bin"))
+    may_lead_elsewhere(whole) && !is_program(std.path.join(freemix.persistence.path_parent(whole), "soffice.bin"))
 }
 
-/// Whether a shell ends well with these words behind the wall, started in the way and with the limits that a converter is. A
-/// kernel or a policy may forbid namespaces, and `Filter` starts nothing before it was refused an internet socket itself.
-priv fn walled_shell(wall: NetworkWall, words: str) -> bool needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs, RenderStop } {
+/// What the system or a store like that of Nix installs starts what lies there too, and all of it is shown: `/usr/bin/soffice` of
+/// Fedora is a script that leads into `/usr/lib64`. But whoever runs this computer writes into `/usr/local`, and `snap` starts
+/// what lies in `/snap`.
+priv fn may_lead_elsewhere(whole: str) -> bool { !freemix.confine.converter_sees(whole) || whole.starts_with("/usr/local/") || whole.ends_with("/snap") }
+
+/// Whether a shell ends well with these words behind the wall, started in the way and with the limits that a converter is. None
+/// if it was stopped before. A kernel or a policy may forbid namespaces, and `Filter` starts nothing before it was refused an
+/// internet socket itself.
+priv fn walled_shell(wall: NetworkWall, words: str) -> Option<bool> needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs, RenderStop } {
     let spec = freemix.process.ProcSpec { program: "/bin/sh", args: walled_args(wall, "/bin/sh", ["-c", words.clone()]), env: .Some([]) }
-    (try run_step(spec, .Pages, 5_000, .None)).is_ok()
+    match (try run_step(spec, .Pages, 5_000, .None)) {
+        .Ok(_) => .Some(true)
+        .Err(.TimedOut { .. } | .Cancelled) => .None
+        .Err(_) => .Some(false)
+    }
 }
 
 /// Looks for the programs again on every call, so one installed later is found. `own` is for `NetworkWall.Filter`: a program
@@ -65,7 +74,10 @@ pub fn find_render_tools(own: Option<str> = .None) -> RenderTools needs { std.sy
         walls.push(.Namespace { program: program.clone(), user: true })
         walls.push(.Namespace { program, user: false })
     }
-    for wall in walls { if walled_shell(wall, "exit 0") { return RenderTools { office, pages, wall: wall.clone(), files_closed: walled_shell(wall, FILES_CLOSED) } } }
+    for wall in walls {
+        if walled_shell(wall, "exit 0") != .Some(true) { continue }
+        return RenderTools { office, pages, wall: wall.clone(), files: probed_files(walled_shell(wall, FILES_CLOSED)) }
+    }
     RenderTools { office, pages }
 }
 
@@ -200,7 +212,8 @@ priv fn draw_in(box: ConversionSandbox, format: DocumentFormat, bytes: [u8], too
     let watched: Option<(str, u64)> = .Some((box.root.clone(), limits.disk_bytes))
     let env = render_env(box)
     let room = RenderRoom { written: [box.root.clone()] }
-    if tools.files_closed { room.shown = ask_fonts(env, mut told) }
+    // Whatever the trial of the files said: a font that is not shown would be missing without a word.
+    if tools.wall is .Filter { .. } { room.shown = ask_fonts(env, mut told) }
     let spec = freemix.process.ProcSpec { program: "/bin/sh", cwd: .Some(box.root.clone()), env: .Some(env), stderr_limit: MAX_DIAGNOSTIC_BYTES }
     let pdf = box.source.clone()
     if format.needs_conversion() {

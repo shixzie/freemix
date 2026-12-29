@@ -26,7 +26,7 @@ test "confine: every number in the lists is the one that Linux has for that name
     assert same_calls("execveat fork vfork unshare personality pidfd_open pidfd_send_signal acct quotactl chmod fchmod fchmodat fchmodat2 chown fchown lchown fchownat utime utimes futimesat utimensat setxattr lsetxattr fsetxattr removexattr lremovexattr fremovexattr inotify_init inotify_init1 inotify_add_watch fanotify_init fanotify_mark setpriority sched_setscheduler sched_setparam sched_setattr ioprio_set migrate_pages move_pages tkill setpgid setsid process_madvise", REFUSED_CALLS)?
     assert same_calls("shmget shmat shmctl msgget msgsnd msgrcv msgctl semget semop mq_open", SHARED_CALLS)?
     assert same_calls("truncate chown lchown fchownat setxattr lsetxattr removexattr lremovexattr setpgid setsid", CONVERTER_REFUSED)?
-    assert same_calls("chmod fchmodat fchmodat2 utime utimes futimesat utimensat", CONVERTER_PRETENDED)?
+    assert same_calls("chmod fchmodat fchmodat2 utime utimes futimesat utimensat fchmod fchown fsetxattr fremovexattr", CONVERTER_PRETENDED)?
     assert same_calls("bind connect listen accept accept4 sendto sendmmsg", NETWORK_CALLS)?
     assert same_calls("open openat openat2 creat stat lstat newfstatat statx access faccessat faccessat2 readlink readlinkat socket socketpair", FILE_CALLS)?
     assert same_calls("clone3 io_uring_setup io_uring_enter io_uring_register", HIDDEN_CALLS)?
