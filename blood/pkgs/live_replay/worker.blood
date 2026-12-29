@@ -273,7 +273,7 @@ priv fn desk_state(w: Worker) -> DeckState {
     DeckState { a: desk_position(w.decks.a, w.player_a), b: desk_position(w.decks.b, w.player_b) }
 }
 
-/// `ends`: the deck stands still after this tick, or goes on with another event.
+/// `ends`: the deck stands still after this tick, or goes on somewhere else.
 priv fn play_deck(mut w: Worker, id: freemix.replay.ReplayChannelId, count: u64, picture: bool, ends: bool)
     -> Option<ReplayOutput> needs { ReplayFeed, std.sys.Fs } {
     let c = freemix.replay.ReplayDecks.channel(w.decks, id)
@@ -363,8 +363,8 @@ priv fn tick_decks(mut w: Worker, t: u64, picture: bool, run_a: bool, run_b: boo
     let elapsed = tick_ns(w.rate, t) - tick_ns(w.rate, t - 1)
     let count = tick_sample(w.rate, t) - tick_sample(w.rate, t - 1)
     // A deck whose recording is not decoded that far stands still, and a linked one with it.
-    let hold_a = run_a && deck_waits(mut w, w.decks.a, count)
-    let hold_b = run_b && deck_waits(mut w, w.decks.b, count)
+    let hold_a = run_a && deck_waits(mut w, w.decks.a, w.a, count, w.owed_a)
+    let hold_b = run_b && deck_waits(mut w, w.decks.b, w.b, count, w.owed_b)
     if w.decks.linked && (hold_a || hold_b) {
         hold_a = true
         hold_b = true
@@ -376,14 +376,18 @@ priv fn tick_decks(mut w: Worker, t: u64, picture: bool, run_a: bool, run_b: boo
     let b_plays = plays_on(w.decks.b)
     // Linked decks move together.
     let next = w.decks
-    if go_a { freemix.replay.ReplayDecks.advance(mut next, .A, elapsed, live) }
-    if !w.decks.linked && go_b { freemix.replay.ReplayDecks.advance(mut next, .B, elapsed, live) }
+    let step_a = tick_step(w.decks.a, elapsed)
+    let step_b = tick_step(w.decks.b, elapsed)
+    if w.decks.linked { step_a = std.num.max<u64>(step_a, step_b) }
+    if go_a { freemix.replay.ReplayDecks.advance(mut next, .A, step_a, live) }
+    if !w.decks.linked && go_b { freemix.replay.ReplayDecks.advance(mut next, .B, step_b, live) }
     let ended_a = a_plays && next.a.transport == .Paused
     let ended_b = b_plays && next.b.transport == .Paused
-    // The next entry of a playlist takes a pitch-corrected voice over.
+    // The next entry of a playlist takes a pitch-corrected voice over, or the sound itself where it goes on there.
     let (then_a, then_b) = next_entries(w, ended_a, ended_b)
-    let ends_a = moves(w.decks.a) && !moves(next.a) && !(then_a.is_some() && next.a.audio.variable_speed == .PitchCorrect)
-    let ends_b = moves(w.decks.b) && !moves(next.b) && !(then_b.is_some() && next.b.audio.variable_speed == .PitchCorrect)
+    let joins = (sound_joins(w, .A, then_a, count), sound_joins(w, .B, then_b, count))
+    let ends_a = moves(w.decks.a) && !moves(next.a) && !joins.0 && !(then_a.is_some() && next.a.audio.variable_speed == .PitchCorrect)
+    let ends_b = moves(w.decks.b) && !moves(next.b) && !joins.1 && !(then_b.is_some() && next.b.audio.variable_speed == .PitchCorrect)
     let a: Option<ReplayOutput> = if go_a { play_deck(mut w, .A, count, picture, ends_a) } else { .None }
     let b: Option<ReplayOutput> = if go_b { play_deck(mut w, .B, count, picture, ends_b) } else { .None }
     w.decks = next
@@ -391,7 +395,7 @@ priv fn tick_decks(mut w: Worker, t: u64, picture: bool, run_a: bool, run_b: boo
     if (b_plays || w.decks.b.transport == .Shuttle) && go_b { reach_frame(w.store.timeline, mut w.decks.b) }
     w.a.expect_ns = w.decks.a.cursor_ns
     w.b.expect_ns = w.decks.b.cursor_ns
-    settle_ends(mut w, ended_a, ended_b)
+    settle_ends(mut w, ended_a, ended_b, joins)
     ReplayFeed.present(desk_state(w), move a, move b)
     (hold_a, hold_b)
 }

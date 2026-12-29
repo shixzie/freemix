@@ -1,0 +1,51 @@
+namespace freemix.live_replay
+
+// The end of a deck's sound inside a tick.
+
+test "deck fade: at 75 percent the sound goes down before the part of the last tick that a missing frame leaves silent" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        for fps in [25u64, 30] {
+            let c = test_config("/deck-fade-${fps}")
+            c.fps_num = fps
+            c.variable_audio = .Some(.Resample)
+            let rate = TickRate { num: fps, den: 1 }
+            provide { ReplayDesk.Live(c.clone()) } {
+                let w = mount_worker(c)?
+                let camera = freemix.replay.recorded_camera(1) ?? cam(1)
+                let file = rx_recording(1)
+                file.fps_num = fps
+                file.end = 3 * fps
+                // Ten frames are 13 1/3 ticks, so two thirds of the 14th lie behind the event. The frame there never comes.
+                w.store.capture_recorded([file], freemix.replay.ReplayEvent {
+                    id: ev(1), name: "goal", timeline: freemix.replay.TimelineRange { start_ns: 1_000_000_000, end_ns: tick_ns(rate, fps + 10).to_i64() }
+                    angles: [camera], preferred_angle: camera, tags: [], note: "", folders: []
+                })?
+                let segment = w.store.state.recordings[0].segment
+                let each = 48_000 / fps
+                for frame in fps..fps + 10 {
+                    w.store.deliver(freemix.replay_io.DecodedFrame { segment, frame, rgba: Vec.filled(256, 90u8), audio: Vec.filled(2 * each, 0.25f32) }, [])
+                }
+                assert did(mut w, .CueAngle { deck: .A, event: ev(1), angle: .Some(camera) }) && did(mut w, .Play { deck: .A, permille: 750 })
+                lead_decks(mut w)
+                let left: Vec<f32> = []
+                for tick in 1..=14u64 {
+                    let shown = ReplayDesk.playout()
+                    let .Some(o) = shown.a else { assert false; return }
+                    for i in 0..o.audio.len() / 2 { left.push(o.audio[2 * i]) }
+                    play_decks(mut w, tick_ns(rate, tick))
+                    lead_decks(mut w)
+                }
+                assert w.player_a.ended && left.len() == 14 * each && ReplayDesk.health().faults == 0
+                let end = left.len()
+                while end > 0 && left[end - 1] == 0.0 { end -= 1 }
+                assert end > 13 * each + each / 4 && end < 13 * each + each / 2
+                // Whole until the last tick begins, then down to nothing where the silence begins, without a step.
+                assert left[13 * each] > 0.24 && left[end - 1] < 0.001
+                let steepest = 0.0f32
+                for i in 1..left.len() { steepest = std.f32.max(steepest, std.f32.abs(left[i] - left[i - 1])) }
+                assert steepest < 0.002
+                stop_worker(mut w)?
+            }
+        }
+    }
+}

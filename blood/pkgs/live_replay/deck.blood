@@ -44,6 +44,17 @@ priv fn cued(c: freemix.replay.ReplayChannel) -> Option<(freemix.replay.EventId,
     }
 }
 
+/// The time by which a tick moves a deck. A slowed step is rounded down like the times of frames, so it may stop just
+/// before the end of the event; the deck would show the last picture for one more tick.
+priv fn tick_step(c: freemix.replay.ReplayChannel, elapsed_ns: u64) -> u64 {
+    let .Some((_, clip)) = cued(c) else { return elapsed_ns }
+    let rate = c.rate.permille
+    if rate <= 0 || c.loop_range.is_some() { return elapsed_ns }
+    let left = clip.end_ns - c.cursor_ns - freemix.replay.scale_elapsed_ns(elapsed_ns, rate)
+    if left <= 0 || left > freemix.replay.FRAME_ROUNDING_NS.to_i64() { return elapsed_ns }
+    elapsed_ns + freemix.replay.ceil_div_u64(freemix.replay.FRAME_ROUNDING_NS * 1000, rate.to_u64())
+}
+
 /// A fixed camera stays the same when a deck changes its picture.
 priv fn sound_camera(c: freemix.replay.ReplayChannel) -> Option<freemix.replay.CameraId> {
     match c.audio.source {
@@ -63,6 +74,47 @@ priv fn deck_gain(mut samples: Vec<f32>, milli_db: i64) {
 @derive(Copy, Eq, Show)
 priv struct DeckSound { camera: freemix.replay.CameraId, range: freemix.replay.TimelineRange, reverse: bool }
 
+/// Where the sound of a deck's next tick is: the clip's beginning, and how much of it has played. A deck that was
+/// moved, or plays another camera or speed, begins a clip at its cursor.
+priv fn deck_place(p: Player, c: freemix.replay.ReplayChannel, camera: freemix.replay.CameraId) -> (i64, u64) {
+    if still_plays(p, c, camera) { (p.base_ns, p.skip) } else { (c.cursor_ns, 0u64) }
+}
+
+priv fn still_plays(p: Player, c: freemix.replay.ReplayChannel, camera: freemix.replay.CameraId) -> bool {
+    p.playing && p.camera == camera.value && p.permille == c.rate.permille && p.expect_ns == c.cursor_ns
+}
+
+/// The first and the last sample of its camera that a deck's next tick reads without a voice, as `audio_at` does. A
+/// sample between two of the recording takes both.
+priv fn tick_samples(p: Player, c: freemix.replay.ReplayChannel, camera: freemix.replay.CameraId, count: u64) -> (i64, i64) {
+    let (base_ns, skip) = deck_place(p, c, camera)
+    let rate = c.rate.permille
+    let speed = freemix.replay.abs_i64(rate).to_u64()
+    let near = (skip * speed / 1000).to_i64()
+    let far = ((skip + count - 1) * speed / 1000).to_i64()
+    if rate != 1000 { far += 1 }
+    if rate < 0 {
+        let top = freemix.replay_io.sample_at(base_ns + 1) - 1
+        return (top - far, top - near)
+    }
+    let first = freemix.replay_io.sample_at(base_ns)
+    (first + near, first + far)
+}
+
+/// How many samples of a deck's next tick need nothing from outside the clip.
+priv fn samples_inside(p: Player, c: freemix.replay.ReplayChannel, clip: freemix.replay.TimelineRange, camera: freemix.replay.CameraId, count: u64) -> u64 {
+    let n = count
+    while n > 0 {
+        let (first, last) = tick_samples(p, c, camera, n)
+        if first >= freemix.replay_io.sample_at(clip.start_ns) && last < freemix.replay_io.sample_at(clip.end_ns) { return n }
+        n -= 1
+    }
+    0
+}
+
+/// The last moment at which a frame can begin and still have this sample: `sample_at` goes to the nearest.
+priv fn sample_ns(sample: i64) -> i64 { freemix.replay.floor_div_i64(sample * 62_500 + 31_249, 3) }
+
 /// Follows the deck for one tick, or stops its sound. A deck that keeps playing through a new angle, speed
 /// or playlist entry starts a new clip here, which a pitch-corrected voice blends into.
 priv fn deck_sound(
@@ -78,7 +130,7 @@ priv fn deck_sound(
         voice.stop()
         return .None
     }
-    let begin = !p.playing || p.camera != from.value || p.permille != rate || p.expect_ns != c.cursor_ns
+    let begin = !still_plays(p, c, from)
     if begin {
         p.playing = true
         p.camera = from.value
@@ -105,8 +157,8 @@ priv fn clip_samples(r: freemix.replay.TimelineRange) -> u64 {
     ns / 1_000_000_000 * rate + ns % 1_000_000_000 * rate / 1_000_000_000
 }
 
-/// One tick of a deck's sound, always `count` interleaved sample frames. `ends`: the clip ends with this tick
-/// and no voice will blend into what follows. Sound comes up and goes down as in an export.
+/// One tick of a deck's sound, always `count` interleaved sample frames. `ends`: the clip ends with this tick,
+/// and neither a voice nor the next playlist entry goes on from it. Sound comes up and goes down as in an export.
 priv fn deck_audio(
     s: freemix.replay_io.ReplayStore, c: freemix.replay.ReplayChannel, clip: freemix.replay.TimelineRange, mut p: Player,
     mut voice: freemix.replay.PitchVoice, count: u64, mut out: Vec<f32>, ends: bool = false,
@@ -122,15 +174,26 @@ priv fn deck_audio(
     let begins = if voice.is_playing() { !blends } else { skip == 0 }
     // Time passes even when this tick cannot be read.
     p.skip += count
+    let read = count
     let got = if voice.is_playing() { try voice_audio(s, from, mut voice, count, mut out) } else {
         try s.audio_at(from.camera, from.range, deck_speed(p.permille), from.reverse, skip, count, mut out, voice.channels())
+    }
+    if got.is_err() && !voice.is_playing() {
+        // What lies behind the clip may never come. Only the samples that need it are silent then.
+        let inside = samples_inside(before, c, clip, from.camera, count)
+        if inside > 0 && inside < count {
+            got = try s.audio_at(from.camera, from.range, deck_speed(p.permille), from.reverse, skip, inside, mut out, voice.channels())
+            while out.len() < count * voice.channels() { out.push(0.0) }
+            read = inside
+        }
     }
     if got is .Err(e) {
         silence(count, voice.channels(), mut out)
         voice.stop()
         fail e
     }
-    freemix.replay_io.SoundEdges { total: count, comes_up: begins, goes_down: ends }.shape(0, mut out, voice.channels())
+    // At 75 percent much of the last tick may lie behind the clip. What was read goes down, not what is silent.
+    freemix.replay_io.SoundEdges { total: read, comes_up: begins, goes_down: ends }.shape(0, mut out, voice.channels())
     deck_gain(mut out, c.audio.gain_milli_db)
     // A new angle, speed or direction. A voice has blended it already.
     if begins && !blends && !voice.is_playing() { add_old_sound(s, before, c.audio.gain_milli_db, voice.channels(), mut out) }
