@@ -107,9 +107,9 @@ pub fn ControlCore.end_together(mut core: ControlCore) needs { freemix.persisten
     core.flight = ahead.flights.try_remove(0)
     core.followers = ahead.flights.clone()
     match (try freemix.persistence.ProjectPersistence.append_projects(root, core.project_template, ahead.steps)) {
-        .Ok(run) => land_append(mut core, .Ok(.Ran(run.clone()))),
+        .Ok(run) => land_append(mut core, .Ok(.Ran(run.clone())), next_picture(core)),
         .Err(.Pending) => (),
-        .Err(why) => land_append(mut core, .Err(why.clone())),
+        .Err(why) => land_append(mut core, .Err(why.clone()), next_picture(core)),
     }
 }
 
@@ -148,11 +148,20 @@ priv fn flight_of(mut core: ControlCore, key: str, sender: PlanSender) {
 
 /// Takes over what the journal's writer has finished, waiting for the first of it for at most `wait_ns`; to the end if that is `MAX`.
 pub fn ControlCore.land_journal(mut core: ControlCore, wait_ns: i64) needs { freemix.persistence.ProjectPersistence } {
+    let shown = next_picture(core)
+    land_until(mut core, wait_ns, shown)
+}
+
+/// The first picture that shows what lands between two of them.
+priv fn next_picture(core: ControlCore) -> u64 { core.now_frame.saturating_add(1) }
+
+/// `land_journal` for what the picture `shown` is the first to show.
+priv fn land_until(mut core: ControlCore, wait_ns: i64, shown: u64) needs { freemix.persistence.ProjectPersistence } {
     let wait = wait_ns
     while freemix.persistence.ProjectPersistence.landed(wait) is .Some(done) {
         if wait != std.i64.MAX { wait = 0 }
         match done.kind {
-            .Append => land_append(mut core, done.result),
+            .Append => land_append(mut core, done.result, shown),
             .Check => land_check(mut core, move done.result),
             .Checkpoint => checkpoint_ended(mut core, if done.result is .Err(why) { .Some(why.message()) } else { .None }),
             .Publish => if core.publishing.take() is .Some(stage) {
@@ -166,7 +175,7 @@ pub fn ControlCore.land_journal(mut core: ControlCore, wait_ns: i64) needs { fre
     if wait_ns == std.i64.MAX { force_early(mut core) }
 }
 
-priv fn land_append(mut core: ControlCore, result: Result<freemix.persistence.JournalYield, freemix.persistence.PersistenceError>)
+priv fn land_append(mut core: ControlCore, result: Result<freemix.persistence.JournalYield, freemix.persistence.PersistenceError>, shown: u64)
     needs { freemix.persistence.ProjectPersistence } {
     if core.early.take() is .Some(taken) {
         // The disk was faster than the show. Nothing of it may be seen before its picture.
@@ -192,7 +201,7 @@ priv fn land_append(mut core: ControlCore, result: Result<freemix.persistence.Jo
         .Err(error) => freemix.persistence.ProjectRun { failure: .Some(error.clone()) },
     }
     for i in 0..run.records.len() {
-        let answer = land_flight(mut core, root, flights[i], run.records[i], i + 1 == run.records.len())
+        let answer = land_flight(mut core, root, flights[i], run.records[i], shown, i + 1 == run.records.len())
         keep_landing(mut core, flights[i].cmd.idempotency_key, .Ok(answer))
     }
     let .Some(error) = run.failure else { return }
@@ -241,7 +250,8 @@ priv fn failed_step(flight: JournalFlight) -> Option<freemix.engine.FailedStep> 
 }
 
 /// For a command of which the show takes nothing any more: what it asked for is there already, or its moment is over. The
-/// disk has it, so it keeps its receipt, its revision and its events, told of the show as it is, and the show stays so.
+/// disk has it, so it keeps its receipt, its revision and its events, and the show stays so. Most events are told of the show
+/// as it is. A new picture on an overlay channel is told as the command has it, also if the channel has gone off since.
 /// The first draft holds the whole show of the moment at which the command was sent, so that never comes back.
 /// Of a step that had `failed` then, the row that says so comes along.
 priv fn kept_draft(core: ControlCore, flight: JournalFlight, failed: Option<freemix.engine.FailedStep>) -> PlanDraft {
@@ -255,16 +265,18 @@ priv fn kept_draft(core: ControlCore, flight: JournalFlight, failed: Option<free
         target_frame: first.target_frame, audit: first.audit.clone(), group: first.group.clone(), tells_beat }
 }
 
-/// The disk has this one. `last` if it has nothing after it.
-priv fn land_flight(mut core: ControlCore, root: str, flight: JournalFlight, record: freemix.persistence.JournalMutation, last: bool)
+/// The disk has this one, and the picture `shown` is the first with it. `last` if the disk has nothing after it.
+priv fn land_flight(mut core: ControlCore, root: str, flight: JournalFlight, record: freemix.persistence.JournalMutation, shown: u64, last: bool)
     -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence } {
     let now = core.now_ms
     if flight.release is .Some(release) { land_script_release(mut core, release) }
     // The show went on while the disk was busy. Make the same command again on the show as it is, for the frame
-    // it was sent at. The disk has it, so a refusal now cannot undo it: what is refused is left out.
+    // it was sent at. The disk has it, so a refusal now cannot undo it: what is refused is left out. A wait that it starts
+    // counts from `shown`; a script that is resumed starts none, it has the rest of one.
     let plan = landing_plan(core, flight)
     let failed = failed_step(flight)
-    let again: Option<PlanDraft> = if failed.is_some() { .None } else { draft_plan(mut core, flight.cmd, plan, flight.now_ms, !lands_whole(flight)).ok() }
+    let landing: Option<u64> = if lands_whole(flight) { .None } else { .Some(if flight.release.is_some() { 0 } else { shown }) }
+    let again: Option<PlanDraft> = if failed.is_some() { .None } else { draft_plan(mut core, flight.cmd, plan, flight.now_ms, landing).ok() }
     core.now_ms = now
     keep_append(mut core, root, flight.draft.project, record, now, last)
     let draft = match again { .Some(fresh) => move fresh, .None => kept_draft(core, flight, failed) }

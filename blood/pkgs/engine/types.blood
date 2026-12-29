@@ -395,6 +395,8 @@ pub struct ShowScriptRun {
     pub waiting: bool
     pub suspension: Option<freemix.script.Suspension>
     pub fault: Option<str>
+    /// By how many pictures its wait began later than its record says, because the disk was slow.
+    pub late: u64 = 0
 }
 
 /// Durable production clock state (SW-013).
@@ -1085,8 +1087,9 @@ pub struct ShowState {
     /// starts `action_budget_used` again, so timers count here.
     pub cue_budget_frame: u64 = 0
     pub cue_budget_used: u64 = 0
-    /// Only while `reduce_engine` makes a command again whose record is on the disk. See `landing.blood`.
-    pub landing: bool = false
+    /// Only while `reduce_engine` makes a command again whose record is on the disk: the first picture that shows it.
+    /// See `landing.blood`.
+    pub landing: Option<u64> = .None
 }
 
 /// A project output exists independently of the four switcher routes.

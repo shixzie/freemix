@@ -233,15 +233,17 @@ priv fn steps_ahead(mut core: ControlCore, frame: u64) -> EarlySteps needs { fre
 priv fn land_early(mut core: ControlCore, wait_ns: i64) -> Vec<CueClockStep> needs { freemix.persistence.ProjectPersistence } {
     let .Some(taken) = core.early.take() else { return [] }
     let early = move taken
+    // The tick has made this picture already, and the steps go into it.
+    let shown = core.now_frame
     if early.done.take() is .Some(result) {
-        land_append(mut core, result)
+        land_append(mut core, result, shown)
         return early.steps
     }
     let end = freemix.persistence.ProjectPersistence.waited_ns() + wait_ns
     let left = wait_ns
     // A checkpoint or an idle publication can be before it at the writer.
     for _ in 0..3 {
-        core.land_journal(left)
+        land_until(mut core, left, shown)
         left = end - freemix.persistence.ProjectPersistence.waited_ns()
         if core.flight.is_none() || left <= 0 { break }
     }

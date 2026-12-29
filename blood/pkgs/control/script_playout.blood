@@ -291,7 +291,7 @@ priv fn land_script_part(mut core: ControlCore, mut grants: freemix.engine.Scrip
         return
     }
     core.script_modules.settle(run, part.module)
-    core.script_log.part(part)
+    core.script_log.part(landed_part(core, part))
     match part.next {
         .Wait { .. } => if grants.index(run) is .Some(i) { grants.rows[i].attempts = 0 },
         .Fault { .. } => grants.forget(run),
@@ -300,6 +300,16 @@ priv fn land_script_part(mut core: ControlCore, mut grants: freemix.engine.Scrip
             grants.forget(run)
         },
     }
+}
+
+/// The part with the wait that the show has: it counts from the first picture with the part, and the disk may have been slow.
+priv fn landed_part(core: ControlCore, part: freemix.engine.ScriptPart) -> freemix.engine.ScriptPart {
+    let told = part.clone()
+    let show = freemix.engine.authority_show_view(core.engine)
+    if part.next is .Wait { suspension, .. } && show.script_run_index(part.run) is .Some(at) {
+        told.next = .Wait { due_frame: show.script_runs[at].due_frame, suspension }
+    }
+    told
 }
 
 /// After a failure that was not saved. The run stays as it is, over. The same failure is saved later, or only told.

@@ -481,7 +481,7 @@ priv fn cue_run_firing(mut run: CueRun, list: u64, firing: freemix.automation.Cu
         }
         run.used += 1
         // At a landing the disk has the list past this step. A step that is refused now is left out and the list goes on.
-        let before: Option<CueRun> = if run.show.landing { .Some(run.clone()) } else { .None }
+        let before: Option<CueRun> = if run.show.landing.is_some() { .Some(run.clone()) } else { .None }
         if cue_run_action(mut run, list, fired) is .Err(why) {
             let .Some(kept) = before else { return .Err(CueStop { why, cue: fired.cue, step: fired.step }) }
             run = kept.clone()
@@ -497,7 +497,7 @@ priv fn cue_run_go(mut run: CueRun, list: u64, cue: Option<u64>) -> Result<(), f
     let index = cue_row(run.show, list)?
     let row = run.show.cues[index].clone()
     let targets = cue_bind(run.show, row, cue, run.selected)?
-    let firing = match (try row.stack.go(row.state, cue, run.frame)) { .Ok(f) => f, .Err(why) => return .Err(cue_stack_refusal(why)) }
+    let firing = match (try row.stack.go(row.state, cue, run.frame, first_picture(run.show, run.frame))) { .Ok(f) => f, .Err(why) => return .Err(cue_stack_refusal(why)) }
     row.state = firing.state.clone()
     row.targets = targets
     row.fault_issue = .None
@@ -539,7 +539,7 @@ priv fn plan_cue_advance(run: CueRun, index: u64) -> Result<CuePlan, freemix.com
     let at_cue = if armed { row.state.armed.map { move a => a.cue } } else { row.state.pending.map { move p => p.cue } }
     let at_step = if !armed && row.state.pending is .Some(p) { p.step } else { 0 }
     let stop = CueStop { why: cue_stack_refusal(.NothingDue { frame: run.frame }), cue: at_cue ?? 0, step: at_step }
-    match (try row.stack.advance(row.state, run.frame)) {
+    match (try row.stack.advance(row.state, run.frame, first_picture(run.show, run.frame))) {
         .Err(why) => stop.why = cue_stack_refusal(why),
         .Ok(firing) => {
             let next = row.clone()

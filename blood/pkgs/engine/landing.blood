@@ -4,6 +4,11 @@ namespace freemix.engine
 // has it, so it is not refused any more. Of a command that holds several parts (a cue, a shortcut, a part of a script)
 // each part that the show refuses now is left out, and the others are carried out: the same part was accepted when it was
 // sent, so only what ended or changed meanwhile can refuse it. `ShowState.landing` says that such a command is being made.
+//
+// A wait counts from when the step before it took effect, and that is the first picture that shows it, whatever the step is:
+// the first of a fade or of a stinger's clip, or the first with the new source. Otherwise `Fade 30, Wait 30, Take` would ask
+// for its take while the fade runs. The command keeps the frame that it was sent for: an armed GO, a Hold and what a Confirm
+// or a resumed script has left are times that a person has set.
 
 /// The show and its events before a part.
 priv struct PartStart {
@@ -13,7 +18,24 @@ priv struct PartStart {
 
 /// What `leave_part_out` goes back to. None, and without a copy of the show, when a refusal is for the whole command.
 priv fn part_start(show: ShowState, events: Vec<EngineEvent>) -> Option<PartStart> {
-    if show.landing { .Some(PartStart { show: show.clone(), told: events.len() }) } else { .None }
+    if show.landing.is_some() { .Some(PartStart { show: show.clone(), told: events.len() }) } else { .None }
+}
+
+/// The first picture that shows what a command for `frame` does.
+priv fn first_picture(show: ShowState, frame: u64) -> u64 { std.num.max(frame, show.landing ?? frame) }
+
+/// After a part of a script was carried out.
+priv fn settle_script_part(mut show: ShowState, run: u64, acted: bool, frame: u64, mut events: Vec<EngineEvent>) {
+    let shown = first_picture(show, frame)
+    // The host has set the wait before it sent the part.
+    if shown > frame && show.script_run_index(run) is .Some(i) && show.script_runs[i].waiting && show.script_runs[i].suspension.is_some() {
+        show.script_runs[i].due_frame = show.script_runs[i].due_frame.saturating_add(shown - frame)
+        show.script_runs[i].late = shown - frame
+    }
+    // A stinger that began after this picture's tick is in this picture already. The next one is its second.
+    if acted && shown <= show.current_frame && show.switcher.stinger_on_next_tick {
+        for event in freemix.switcher.present_pending_stingers(mut show.switcher) { events.push(.Switcher(event)) }
+    }
 }
 
 /// Takes a refused part back. False: this is no landing, and the whole command is refused.

@@ -1,0 +1,213 @@
+namespace freemix.control
+
+// A wait behind a step that a slow disk lets through late. The disk is moved by hand, so the picture on which a record lands is
+// known. `cc_`, `cw_`, `jf_`, `lrf_`, `sp_`, `pc_` and `tk_` are in other tests.
+
+/// What an audience saw of a list or a script that leaves input 1, on Program or in a transition.
+@derive(Copy)
+priv struct LwtSeen {
+    /// The first picture without input 1 alone, and the first after it on which `wanted` stands there alone.
+    began: u64 = 0
+    took: u64 = 0
+    last: u64 = 0
+}
+
+/// Pictures from 2 to `to`. The first record lands with the picture that is `late` after the one that sent it, and with 0 the
+/// disk is quick. All others land with the next picture.
+priv fn lwt_watch(mut core: ControlCore, wanted: u64, late: u64, to: u64, kind: Option<freemix.switcher.TransitionKind> = .None) -> LwtSeen
+    needs { freemix.persistence.ProjectPersistence, freemix.persistence.JournalLane, freemix.auth.AuthGate, std.sys.Fs, std.test.Asserts } {
+    let disk = freemix.persistence.JournalWriter.new()
+    let seen = LwtSeen {}
+    let waited: u64 = 0
+    let need = late
+    // Another source has been there alone, so that a take back to input 1 can be told from the start.
+    let left = false
+    for frame in 2..=to {
+        if core.append_under_way() {
+            waited += 1
+            if waited >= need {
+                jf_disk(mut disk, 1)
+                waited = 0
+                need = 1
+            }
+        }
+        let show = tick_control(mut core, frame, frame * 33).show
+        let run = show.switcher.mixes[0].transition
+        seen.last = cc_program(show)
+        if seen.began == 0 && (run.is_some() || seen.last != 1) {
+            seen.began = frame
+            // Else a cut in place of the transition would pass for one.
+            if kind is .Some(k) && !(run is .Some(r) && r.kind == k) { std.test.fail_msg("picture ${frame} has no ${k}") }
+        }
+        if seen.last != 1 { left = true }
+        if seen.took == 0 && left && run.is_none() && seen.last == wanted { seen.took = frame }
+    }
+    seen
+}
+
+priv fn lwt_fault(core: ControlCore) -> str {
+    let show = core.show()
+    for row in show.cues {
+        let why = row.fault_issue ?? "no reason"
+        if row.state.fault is .Some(f) { return "list ${row.list} stopped at step ${f.step}: ${why}" }
+    }
+    for run in show.script_runs { if run.fault is .Some(why) { return "script ${run.script}: ${why}" } }
+    ""
+}
+
+/// `lasts`: so many pictures belong to the first step.
+priv fn lwt_judge(name: str, core: ControlCore, seen: LwtSeen, wanted: u64, first: u64, lasts: u64) needs { std.test.Asserts } {
+    std.test.assert_eq_str("${name}: fault", lwt_fault(core), "")
+    std.test.assert_eq("${name}: Program at the end", seen.last, wanted)
+    std.test.assert_eq("${name}: the first picture of the first step", seen.began, first)
+    if seen.took < seen.began + lasts { std.test.fail_msg("${name}: the first step began on picture ${seen.began} and the take came on ${seen.took}, before its ${lasts} pictures were over") }
+}
+
+test "landing wait: a take behind a fade and a wait as long comes after the fade, however late the disk has the fade" {
+    // The way back to the source that the fade leaves is the same list on two cameras.
+    for back in [3u64, 1] {
+        for late in [0u64, 1, 2, 3, 5, 40] {
+            provide { SlowDisk } {
+                let core = cc_core([[cw_cue(1, [.Wait { frames: 1 }, .Fade { input: cw_fix(2), duration_frames: 30 }, .Wait { frames: 30 }, .Take { input: cw_fix(back) }])]])?
+                let _ = tick_control(mut core, 1, 33)
+                assert cc_cue(mut core, 1, .Go { cue: .None })?
+                if late > 0 { freemix.persistence.JournalLane.begin() }
+                let seen = lwt_watch(mut core, back, late, 90, .Some(.Fade))
+                lwt_judge("take ${back}, ${late} late", core, seen, back, 2 + late, 30)
+                assert core.revision() == 3
+                if late > 0 { freemix.persistence.JournalLane.close() }
+            }
+        }
+    }
+}
+
+test "landing wait: the same for a GO that is pressed" {
+    // A quick GO is seen on picture 2, the one after the press.
+    for lands in 2u64..=6 {
+        provide { SlowDisk } {
+            let core = cc_core([[cw_cue(1, [.Fade { input: cw_fix(2), duration_frames: 30 }, .Wait { frames: 30 }, .Take { input: cw_fix(3) }])]])?
+            let _ = tick_control(mut core, 1, 33)
+            freemix.persistence.JournalLane.begin()
+            assert jf_send(mut core, "go", .Cue { operation: cw_go(1) }) is .Err(.Pending)
+            let seen = lwt_watch(mut core, 3, lands - 1, 60, .Some(.Fade))
+            lwt_judge("GO that lands with picture ${lands}", core, seen, 3, lands, 30)
+            freemix.persistence.JournalLane.close()
+        }
+    }
+}
+
+test "landing wait: a landing between two pictures counts from the next one, and one before a jump from the picture that comes" {
+    for (jump, first) in [(false, 6u64), (true, 11)] {
+        provide { SlowDisk } {
+            let core = cc_core([[cw_cue(1, [.Wait { frames: 1 }, .Take { input: cw_fix(2) }, .Wait { frames: 5 }, .Take { input: cw_fix(3) }])]])?
+            let _ = tick_control(mut core, 1, 33)
+            assert cc_cue(mut core, 1, .Go { cue: .None })?
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            lrf_ticks(mut core, 2, 5)
+            jf_disk(mut disk, 1)
+            // The daemon looks between pictures. After a stall the next one it makes is a later one, and it looks as it makes that.
+            if !jump { core.land_journal(0) }
+            let _ = tick_control(mut core, first, first * 33)
+            let due = if core.show().cues[0].state.pending is .Some(p) { p.due_frame } else { 0 }
+            std.test.assert_eq("due, jump ${jump}", due, first + 5)
+            freemix.persistence.JournalLane.close()
+        }
+    }
+}
+
+test "landing wait: a cut stays for the pictures of its wait, however late the disk has it" {
+    for late in [0u64, 1, 5, 9] {
+        provide { SlowDisk } {
+            let core = cc_core([[cw_cue(1, [.Wait { frames: 1 }, .Take { input: cw_fix(2) }, .Wait { frames: 5 }, .Take { input: cw_fix(3) }])]])?
+            let _ = tick_control(mut core, 1, 33)
+            assert cc_cue(mut core, 1, .Go { cue: .None })?
+            if late > 0 { freemix.persistence.JournalLane.begin() }
+            let seen = lwt_watch(mut core, 3, late, 30)
+            lwt_judge("cut, ${late} late", core, seen, 3, 2 + late, 5)
+            if late > 0 { freemix.persistence.JournalLane.close() }
+        }
+    }
+}
+
+/// Slot 1 plays input 4 and cuts at its third picture. Not ready it would leave Program alone, so that nothing passes for it.
+priv fn lwt_stinger(mut core: ControlCore) needs { freemix.persistence.ProjectPersistence, std.test.Asserts } {
+    let descriptor = freemix.switcher.StingerDescriptor { media_input: tk_input(4), preload: true, cut_point_frames: 2,
+        audio_policy: .StingerOnly, missing_media_fallback: .KeepProgram }
+    assert lrf_send(mut core, "slot", [.ConfigureStinger { slot: 1, descriptor }]) is .Ok(.Accepted { .. })
+    core.engine.runtime_update { mut show =>
+        // As the daemon does.
+        show.switcher.stinger_on_next_tick = true
+        let events: Vec<freemix.engine.EngineEvent> = []
+        let _ = freemix.engine.arm_stinger(mut show, 1, true, mut events)
+    }
+}
+
+test "landing wait: a script's take behind a fade or a stinger and a wait as long comes after it, on a quick disk and on a slow one" {
+    for (name, line, kind) in [("fade", "transition fade, 30, 2", freemix.switcher.TransitionKind.Fade), ("stinger", "stinger 1, 30, 2", .Stinger { slot: 1 })] {
+        for late in [0u64, 1, 2, 5, 40] {
+            provide { SlowDisk } {
+                let core = cc_core([])?
+                lwt_stinger(mut core)
+                let _ = tick_control(mut core, 1, 33)
+                sp_start(mut core, 1, "${line}\nwait 30\ncut 3\n")?
+                let base = core.revision()
+                if late > 0 { freemix.persistence.JournalLane.begin() }
+                let seen = lwt_watch(mut core, 3, late, 90, .Some(kind))
+                lwt_judge("${name}, ${late} late", core, seen, 3, 2 + late, 30)
+                assert core.revision() == base + 2 && core.show().script_runs.is_empty()
+                if late > 0 { freemix.persistence.JournalLane.close() }
+            }
+        }
+    }
+}
+
+test "landing wait: the log of a script says until which picture it really waits" {
+    provide { SlowDisk } {
+        let core = cc_core([])?
+        sp_start(mut core, 1, "cut 2\nwait 5\ncut 3\n")?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        lrf_ticks(mut core, 1, 6)
+        jf_disk(mut disk, 1)
+        let _ = tick_control(mut core, 7, 231)
+        let log = sw_log(mut core, 1)?
+        if !(log.any { line => line.contains("until frame 12") }) || (log.any { line => line.contains("until frame 6") }) {
+            std.test.fail_msg(std.text.join(log, " | "))
+        }
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+test "landing wait: an armed GO whose record lands after its time fires on the next picture and is not lost" {
+    provide { SlowDisk } {
+        let core = cc_core([[cw_cue(1, [.Take { input: cw_fix(3) }])]])?
+        let _ = tick_control(mut core, 1, 33)
+        freemix.persistence.JournalLane.begin()
+        assert lrf_send(mut core, "arm", [.CueControl { list: 1, operation: .Arm { cue: .Some(1), due_frame: 3 }, frame: 1 }]) is .Err(.Pending)
+        // It lands with picture 6 and fires there, and that record lands with picture 7.
+        let seen = lwt_watch(mut core, 3, 5, 12)
+        std.test.assert_eq_str("fault", lwt_fault(core), "")
+        std.test.assert_eq("taken on", seen.took, 7)
+        assert core.revision() == 2 && core.show().cues[0].next_due().is_none()
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+test "landing wait: a Hold that lands late keeps the time that was left at the press" {
+    provide { SlowDisk } {
+        let core = cc_core([cc_wait_take(20, 3)])?
+        let _ = tick_control(mut core, 1, 33)
+        assert cc_cue(mut core, 1, .Go { cue: .None })?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        lrf_ticks(mut core, 2, 5)
+        assert lrf_send(mut core, "hold", [.CueControl { list: 1, operation: .Hold, frame: 5 }]) is .Err(.Pending)
+        lrf_ticks(mut core, 6, 9)
+        jf_disk(mut disk, 1)
+        lrf_ticks(mut core, 10, 40)
+        // Due on 21, pressed on 5.
+        assert cc_held(core.show(), 1) == .Some(16) && cc_program(core.show()) == 1 && core.revision() == 2
+        freemix.persistence.JournalLane.close()
+    }
+}

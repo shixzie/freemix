@@ -45,12 +45,12 @@ pub fn step(show: ShowState, command: EngineCommand) -> StepOutcome {
     }
 }
 
-/// `landing`: the disk has the command already. See `landing.blood`.
+/// `landing`: the disk has the command already, and this is the first picture that shows it. See `landing.blood`.
 pub fn reduce_engine(
     mut show: ShowState,
     command: EngineCommand,
     mut events: Vec<EngineEvent>,
-    landing: bool = false,
+    landing: Option<u64> = .None,
 ) -> Result<EngineOutcome, freemix.command.Rejection> {
     show.action_budget_used = 0
     // Whoever gets an `Err` drops this show.
@@ -67,7 +67,7 @@ pub fn reduce_engine(
     // Another project comes with its own numbers.
     if command is .ReplaceProject { .. } { note_picked(mut show, picked_ids(show)) }
     else { settle_picked_ids(mut show, picked, command is .Undo { .. } | .Redo { .. })? }
-    show.landing = false
+    show.landing = .None
     let produced = events.len() - before
     .Ok(EngineOutcome {
         class: meta.class
@@ -2653,7 +2653,7 @@ fn firing_actions_to_commands(
     for fired in firing.actions {
         match automation_action_to_command(show.clone(), fired.action.clone(), frame) {
             .Ok(command) => commands.push(command),
-            .Err(rejection) => if !show.landing { return .Err(rejection) },
+            .Err(rejection) => if show.landing.is_none() { return .Err(rejection) },
         }
     }
     .Ok(commands)
@@ -2680,7 +2680,7 @@ fn apply_cue_control(
     match operation {
         .Go { cue } => {
             let firing = try {
-                stack.go(state, cue, frame)?
+                stack.go(state, cue, frame, first_picture(show, frame))?
             } catch {
                 _ => return .Err(reject_conflict("cue", "cue_refused", "cue GO was refused by the cue stack"))
             }
@@ -2740,7 +2740,7 @@ fn apply_cue_control(
         .Hold => return .Err(reject_conflict("list", "nothing_running", "this cue list has no timer to hold")),
         .Advance => {
             let next = try {
-                stack.advance(state, frame)?
+                stack.advance(state, frame, first_picture(show, frame))?
             } catch {
                 _ => return .Err(reject_conflict("cue", "nothing_due", "no cue step is due on this frame"))
             }
@@ -2825,7 +2825,7 @@ fn apply_shortcut_fire(
                         commands.push(.Some(command))
                     },
                     .Err(why) => {
-                        if !show.landing { return .Err(why) }
+                        if show.landing.is_none() { return .Err(why) }
                         left_out.push(i)
                         refused = .Some(why)
                         commands.push(.None)
@@ -2926,6 +2926,7 @@ fn apply_script_actions_command(
     if outcome.failure.is_none() && outcome.diagnostic.is_none() {
         show = draft
         for event in made { events.push(event.clone()) }
+        settle_script_part(mut show, run, !actions.is_empty(), frame, mut events)
     } else {
         let detail = script_failure_detail(if outcome.diagnostic.is_some() { .Budget(.Actions) } else { .Refused },
             freemix.script.Span.new(1, 1))

@@ -13,8 +13,8 @@ namespace freemix.engine
 /// Mutation applied by CommandState.prepare to an isolated ShowState draft.
 pub struct EngineMutation {
     pub command: EngineCommand
-    /// The disk has the command already. See `landing.blood`.
-    pub landing: bool = false
+    /// The disk has the command already, and this is the first picture that shows it. See `landing.blood`.
+    pub landing: Option<u64> = .None
 }
 
 impl freemix.command.Mutation<ShowState, EngineEvent, Vec<EngineOutcome>> for EngineMutation {
@@ -33,7 +33,7 @@ impl freemix.command.Mutation<ShowState, EngineEvent, Vec<EngineOutcome>> for En
 /// produces one EngineOutcome which the machine collects into Vec<R>).
 pub struct EngineBatchMutation {
     pub command: EngineCommand
-    pub landing: bool = false
+    pub landing: Option<u64> = .None
 }
 
 impl freemix.command.Mutation<ShowState, EngineEvent, EngineOutcome> for EngineBatchMutation {
@@ -49,7 +49,7 @@ impl freemix.command.Mutation<ShowState, EngineEvent, EngineOutcome> for EngineB
 fn prepare_engine_mutation(
     _state: ShowState,
     command: EngineCommand,
-    landing: bool = false,
+    landing: Option<u64> = .None,
 ) -> Result<EngineMutation, freemix.command.Rejection> {
     .Ok(EngineMutation { command: command.clone(), landing })
 }
@@ -57,7 +57,7 @@ fn prepare_engine_mutation(
 fn prepare_batch_mutation(
     _state: ShowState,
     command: EngineCommand,
-    landing: bool = false,
+    landing: Option<u64> = .None,
 ) -> Result<EngineBatchMutation, freemix.command.Rejection> {
     .Ok(EngineBatchMutation { command: command.clone(), landing })
 }
@@ -136,12 +136,12 @@ pub fn authority_receipts_taken(state: freemix.command.CommandState<ShowState, V
 /// Side-effect-free preparation: validates deadline, expected_revision,
 /// idempotency replay and the domain reducer against a cloned draft. The
 /// committed ShowState is not modified until commit.
-/// `landing`: the disk has the command already, and a part of it that is refused now is left out.
+/// `landing`: the disk has the command already, and this is the first picture that shows it. A part that is refused now is left out.
 pub fn prepare(
     state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>,
     move envelope: freemix.command.CommandEnvelope<EngineCommand>,
     now_ms: u64,
-    landing: bool = false,
+    landing: Option<u64> = .None,
 ) -> freemix.command.PrepareOutcome<ShowState, Vec<EngineOutcome>, EngineEvent> {
     state.prepare(move envelope, now_ms, { state, command => prepare_engine_mutation(state, command, landing) })
 }
@@ -171,14 +171,14 @@ pub fn prepare_batch(
     state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>,
     move envelope: freemix.command.CommandEnvelope<freemix.command.Transaction<EngineCommand>>,
     now_ms: u64,
-    landing: bool = false,
+    landing: Option<u64> = .None,
 ) -> freemix.command.PrepareOutcome<ShowState, Vec<EngineOutcome>, EngineEvent> {
     freemix.command.CommandState.prepare_transaction(
         state,
         move envelope,
         now_ms,
         { state, command => prepare_batch_mutation(state, command, landing) },
-        landing,
+        landing.is_some(),
     )
 }
 

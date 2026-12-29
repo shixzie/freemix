@@ -240,12 +240,17 @@ test "list turn: a script that writes in every frame takes neither the list's tu
     provide { std.sys.MemFs, std.sys.Clock.Live, freemix.persistence.JournalLane.Live, freemix.auth.AuthGate.Memory, MediaDriver.Generated, DiscFeeds.Off, freemix.ptz.PtzDesk.Off, ZoneFiles.Off } {
         provide { freemix.persistence.ProjectPersistence.Behind, CountedReader } { provide { ListEndReader(6) } {
             let p = lct_project(.Cut)?
-            p.scripts.push(freemix.model.Script { id: 1, name: "Busy",
-                source: "let n = 0\nwhile n < 15\nmute 3\nwait 1\nunmute 3\nwait 1\nlet n = n + 1\nend\n" })
+            // Two, because a wait counts from the picture that shows the part before it: while one waits the other is ready.
+            for id in 1..=2u64 {
+                p.scripts.push(freemix.model.Script { id, name: "Busy ${id}",
+                    source: "let n = 0\nwhile n < 15\nmute 3\nwait 1\nunmute 3\nwait 1\nlet n = n + 1\nend\n" })
+            }
             let core = lct_core(p, [])?
             // Nobody writes in the background yet, so this is on the disk at once.
-            let run = bun_command("run", "run", .RunScript { script: 1 })
-            assert (try freemix.control.control_submit_at(mut core, bun_operator(), run, 0)) is .Ok(.Accepted { .. })
+            for id in 1..=2u64 {
+                let run = bun_command("run${id}", "run${id}", .RunScript { script: id })
+                assert (try freemix.control.control_submit_at(mut core, bun_operator(), run, 0)) is .Ok(.Accepted { .. })
+            }
             let media = std.sync.Mutex.new(lct_media(core, p)?)
             defer { let _ = std.sync.Mutex.into_inner(move media) }
             let before = core.show().current_program()
@@ -261,21 +266,21 @@ test "list turn: a script that writes in every frame takes neither the list's tu
                 turn_peers(state, media, desk, 0)
                 // The item has ended on frame 6, and the disk was at a part of the script.
                 if frame == 7 {
-                    assert ltt_revision(state) > 1 && ltt_item(state) == 4
+                    assert ltt_revision(state) > 2 && ltt_item(state) == 4
                     assert ltt_send(state, media, desk, "cut", .Cut)
                 }
                 assert lct_next(state, media, desk, frame) == 0
                 if changed == 0 && ltt_item(state) == 7 { changed = frame }
                 if cut == 0 && (state.with { core => core.show().current_program() }) != before { cut = frame }
-                // Each write takes three frames, and the script always has the next part ready.
+                // Each write takes three frames, and one of the scripts always has the next part ready.
                 assert frame < 3 || ltt_writes(state)
                 if frame % 3 == 0 { assert ltt_writes(state) && disk.turn() }
             }
-            // One write of the script, then the list's, then the Cut's.
+            // One write of a script, then the list's, then the Cut's.
             assert changed != 0 && changed <= 6 + 2 * 3
             assert cut > changed && cut <= changed + 2 * 3
-            // The script goes on after them.
-            assert (state.with { core => core.show().script_runs.len() }) == 1 && ltt_revision(state) > 6
+            // The scripts go on after them.
+            assert (state.with { core => core.show().script_runs.len() }) == 2 && ltt_revision(state) > 7
             freemix.persistence.JournalLane.close()
         } }
     }

@@ -354,6 +354,7 @@ pub fn settle_script_run(mut show: ShowState, part: ScriptPart) {
     let .Some(i) = show.script_run_index(part.run) else { return }
     show.script_runs[i].waiting = false
     show.script_runs[i].suspension = .None
+    show.script_runs[i].late = 0
     match part.next {
         .Done => {},
         .Wait { due_frame, suspension } => {

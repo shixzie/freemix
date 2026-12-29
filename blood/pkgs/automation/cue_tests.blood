@@ -52,6 +52,20 @@ test "cue go waits and auto follow land on exact frames" {
     assert stack.cues()[0].label == "one"
 }
 
+test "cue waits count from the first picture that shows the step, if that is later than its frame" {
+    let stack = cue_stack()?
+    for (shown, due) in [(0u64, 110u64), (100, 110), (104, 114)] {
+        let went = stack.go(stack.initial_state(), .None, 100, shown)?
+        std.test.assert_eq("a GO first seen on ${shown}", if went.state.pending is .Some(p) { p.due_frame } else { 0 }, due)
+    }
+    let first = stack.go(stack.initial_state(), .None, 100)?
+    let second = stack.advance(first.state, 110, 117)?
+    assert second.state.pending == .Some(CuePendingStep { cue: 1, step: 4, due_frame: 122 })
+    // The armed GO goes the same way.
+    let armed = stack.arm(stack.initial_state(), .Some(1), 103)?
+    assert stack.advance(armed, 103, 108)?.state.pending == .Some(CuePendingStep { cue: 1, step: 2, due_frame: 118 })
+}
+
 test "cue standby navigation stop fail and reset" {
     let stack = cue_stack()?
     let state = stack.go(stack.initial_state(), .None, 0)?.state

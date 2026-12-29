@@ -270,7 +270,7 @@ pub fn tick_control_in_place(
 ) -> freemix.engine.FrameTick needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     freemix.persistence.ProjectPersistence.frame(journal_budget_ns(core.project_template.settings.frame_rate))
     // Before the show moves on, so that a command which waited for the disk is in this frame's picture.
-    core.land_journal(0)
+    land_until(mut core, 0, frame)
     let old = core.now_frame
     let tick = advance_frame(mut core, frame, now_ms)
     if core.armed_beat.is_some() { tick_beat(mut core, mut tick, old) }
@@ -715,7 +715,7 @@ priv fn append_failure(mut core: ControlCore, root: str, keys: Vec<str>, error: 
     authority_error_from_persistence(error)
 }
 
-priv fn prepare_plan(core: ControlCore, cmd: Submission, plan: ControlCommandPlan, now_ms: u64, landing: bool)
+priv fn prepare_plan(core: ControlCore, cmd: Submission, plan: ControlCommandPlan, now_ms: u64, landing: Option<u64>)
     -> Result<freemix.command.PrepareOutcome<freemix.engine.ShowState, Vec<freemix.engine.EngineOutcome>, freemix.engine.EngineEvent>, freemix.protocol.CommandResult> {
     // (f) Side-effect-free preparation against a draft ShowState.
     if plan.commands.len() == 1 {
@@ -785,8 +785,8 @@ priv fn beat_batch_stands(whole: Result<freemix.protocol.DurableEventBatch, Cont
 
 /// The command on a copy of the show, with everything that must be able to be saved and sent
 /// before it is. Its `Err` is the answer to a command that changes nothing.
-/// `landing`: its record is on the disk. A part of it that is refused now is left out; `Err` says that nothing is left.
-priv fn draft_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommandPlan, now_ms: u64, landing: bool = false)
+/// `landing`: its record is on the disk, and this is the first picture that shows it. A part of it that is refused now is left out; `Err` says that nothing is left.
+priv fn draft_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommandPlan, now_ms: u64, landing: Option<u64> = .None)
     -> Result<PlanDraft, freemix.protocol.CommandResult> {
     let prepared_outcome = match prepare_plan(core, cmd, plan, now_ms, landing) {
         .Ok(outcome) => move outcome,
