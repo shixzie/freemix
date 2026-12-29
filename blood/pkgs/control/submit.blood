@@ -79,6 +79,7 @@ pub fn refused_result(
             refusal.message.clone(),
         )
     ].to_vec()
+    if refusal.also is .Some(more) { fields.push(more.clone()) }
     freemix.protocol.CommandResult.Rejected {
         id: id.clone()
         code: refusal.code.clone()

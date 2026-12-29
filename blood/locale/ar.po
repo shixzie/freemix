@@ -37990,3 +37990,39 @@ msgstr "هذه الإشارة معطّلة. اختر غيرها."
 msgctxt "studio.786c21436a2e"
 msgid "This cue acts on the selected input, and a launch has none. Choose another cue."
 msgstr "تعمل هذه الإشارة على المدخل المحدد، ولا مدخل محدد عند الإطلاق. اختر إشارة أخرى."
+
+msgctxt "studio.f1f232421d33"
+msgid "An input that this needs is closed. Open it, then press Arm again."
+msgstr "هناك مدخل مغلق يحتاج إليه هذا. افتحه، ثم اضغط تسليح مرة أخرى."
+
+msgctxt "studio.b67b23bd6ff1"
+msgid "The input to restart is paused. Resume it, then press Arm again."
+msgstr "المدخل المطلوب إعادة تشغيله متوقف مؤقتًا. استأنفه، ثم اضغط تسليح مرة أخرى."
+
+msgctxt "studio.2f4b6123173c"
+msgid "The movie belongs to the playlist, which is paused. Resume the playlist first."
+msgstr "الفيلم تابع لقائمة التشغيل، وهي متوقفة مؤقتًا. استأنف القائمة أولًا."
+
+msgctxt "studio.b4fd3cead18d"
+msgid "This cue changes Program more than once at the same moment. Leave one change, or choose another cue."
+msgstr "تغيّر هذه الإشارة البرنامج أكثر من مرة في اللحظة نفسها. أبقِ تغييرًا واحدًا أو اختر إشارة أخرى."
+
+msgctxt "studio.e364bc070205"
+msgid "The clip grid has no output. Choose a colour input for it on the Clips sheet first."
+msgstr "ليس لشبكة المقاطع مخرج. اختر لها أولًا مدخل لون في «المقاطع»."
+
+msgctxt "studio.a044b39ba57b"
+msgid "The input that shows the clip grid is closed or paused. Open or resume it first."
+msgstr "المدخل الذي يعرض شبكة المقاطع مغلق أو متوقف مؤقتًا. افتحه أو استأنفه أولًا."
+
+msgctxt "studio.06447f565a70"
+msgid "An input of this pad or column is not ready. The Clips sheet says which one, and why."
+msgstr "أحد مدخلات هذا الزر أو العمود غير جاهز. توضح «المقاطع» أيّها ولماذا."
+
+msgctxt "studio.a819f940f1b7"
+msgid "A clip here is set longer than its movie. Shorten it on the Clips sheet."
+msgstr "ضُبط أحد المقاطع هنا على مدة أطول من فيلمه. قصّره في «المقاطع»."
+
+msgctxt "studio.4d3957661edf"
+msgid "There is no clip on this pad or in this column. Choose another, or put one there on the Clips sheet."
+msgstr "لا يوجد مقطع على هذا الزر أو في هذا العمود. اختر غيره أو ضع مقطعًا هناك في «المقاطع»."

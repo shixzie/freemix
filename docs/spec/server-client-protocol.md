@@ -5874,6 +5874,11 @@ implementation). Each part adds its sentence here when it lands.
   names the revision before it is refused as `revision_conflict`; the client
   reads the show and sends it again. A launch that only presses a grid pad has
   no record. No launch resumes on restart.
+  An `Arm` whose target the show refuses on a trial is rejected with
+  `code` `conflict` and two `fields`: first `beat` with `beat_target`, then
+  `target`, whose `code` is the show's own word for what is wrong with it,
+  such as `input_closed`, `playlist_paused`, `conflicting_takes` or
+  `empty_pad`. The second is left out when the show names no word.
   `Beat.Cancel` withdraws the pending launch. A changed binding, loss of
   sync or permission, a competing commit or a skipped frame can also
   disarm it. A missed launch cannot run late.

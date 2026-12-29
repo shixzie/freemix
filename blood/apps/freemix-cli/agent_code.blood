@@ -151,6 +151,7 @@ priv fn code_cut(text: str, most: u64) -> str {
 priv fn code_told(e: AgentError) -> str {
     let out: str = "${e.code}: ${e.message}"
     if e.reason is .Some(why) { out.push(" Reason: ${why}.") }
+    if e.targetReason is .Some(why) { out.push(" For its target: ${why}.") }
     if e.currentRevision is .Some(revision) { out.push(" The revision is ${revision}.") }
     if e.hint is .Some(hint) { out.push(" ${hint}") }
     code_cut(out, CODE_MAX_TOLD)
@@ -161,7 +162,7 @@ priv fn code_error_fields(e: AgentError) -> str {
     let out = std.json.object()
     out.push("retryable", .Bool { value: e.retryable })
     if e.path != "" { out.push("path", agent_string(code_cut(e.path, 200))) }
-    for (name, text) in [("reason", e.reason.clone()), ("currentRevision", e.currentRevision.clone()), ("hint", e.hint.clone())] {
+    for (name, text) in [("reason", e.reason.clone()), ("targetReason", e.targetReason.clone()), ("currentRevision", e.currentRevision.clone()), ("hint", e.hint.clone())] {
         if text is .Some(words) { out.push(name, agent_string(code_cut(words, CODE_MAX_TOLD))) }
     }
     out.finish().encode()

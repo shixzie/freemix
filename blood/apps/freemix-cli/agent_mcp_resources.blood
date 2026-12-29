@@ -88,6 +88,7 @@ A failed tool result has `isError: true` and this object, as structured content 
 - `path`: the method that failed, if there is one.
 - `currentRevision`: the show's revision, if the daemon gave it.
 - `reason`: the daemon's stable word for why it refused, if it gave one, such as `marks_missing` or `media_missing`. For replay, `message` then says what is wrong.
+- `targetReason`: beside the reason `beat_target`, the show's word for why what was to be launched cannot run now, such as `input_closed`, `playlist_paused`, `conflicting_takes`, `clip_not_ready` or `empty_pad`.
 - `hint`: what to do about it. After a wrong name or field, the signatures of the methods that are meant.
 - `completed`: receipts of changes accepted before the failure. They stand. Do not send them again.
 

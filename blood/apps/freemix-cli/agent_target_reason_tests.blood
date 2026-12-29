@@ -1,0 +1,31 @@
+namespace freemix_cli_main
+
+/// What an agent is told of a launch that the daemon refused with these two words.
+priv fn atr_told(first: str, name: str, word: str, secrets: Vec<str> = []) -> AgentError {
+    let w = RemoteWire { rx: freemix.transport.TcpLineSplitter.new(), lines: [], server: .None, sent: false, secrets: secrets.clone() }
+    let fields = [freemix.protocol.FieldIssue.new("beat", first, "local-secret detail"), freemix.protocol.FieldIssue.new(name, word, "local-secret detail")].to_vec()
+    agent_reasoned(agent_error("conflict", "no"), w, fields)
+}
+
+test "agent target reason: a launch refused for its target names both words, also inside a program" {
+    for word in ["input_closed", "input_paused", "playlist_paused", "conflicting_takes", "grid_off", "grid_closed", "clip_not_ready", "clip_length", "empty_pad"] {
+        let told = atr_told("beat_target", "target", word)
+        assert told.reason == .Some("beat_target") && told.targetReason == .Some(word.clone()) && told.message == "no"
+        std.r#test.assert_eq(word, code_told(told), "conflict: no Reason: beat_target. For its target: ${word}.")
+        let fields = code_error_fields(told)
+        assert fields.contains("\"reason\":\"beat_target\"") && fields.contains("\"targetReason\":\"${word}\"")
+        let whole = std.json.encode(told)
+        assert whole.contains("\"targetReason\":\"${word}\"") && !whole.contains("local-secret")
+    }
+    assert MCP_ERRORS_HEAD.contains("- `targetReason`:")
+}
+
+test "agent target reason: another reason, another field, a secret or an odd word gives none" {
+    for (first, name, word) in [("beat_clip", "target", "input_closed"), ("beat_target", "input", "input_closed"), ("beat_target", "target", "Not a word"), ("beat_target", "target", "")] {
+        let told = atr_told(first, name, word)
+        assert told.reason == .Some(first.clone()) && told.targetReason.is_none()
+        assert !std.json.encode(told).contains("targetReason") && !code_error_fields(told).contains("targetReason")
+    }
+    let hidden = atr_told("beat_target", "target", "input_closed", ["closed"])
+    assert hidden.reason == .Some("beat_target") && hidden.targetReason.is_none()
+}

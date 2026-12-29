@@ -1,0 +1,57 @@
+namespace freemix_studio_main
+
+// `cal_*` and `ckl_*` are the Tempo sheet and its session from their own tests.
+
+/// Presses Arm and says what the page tells after a refusal with these fields.
+priv fn ctr_hint(fields: Vec<freemix.protocol.FieldIssue>) -> freemix.ui.GuideText needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let shown = cal_fired()
+    let r = cal_open(shown)?
+    ckl_press(mut r, CK_ARM_BEAT)
+    let command = ckl_command(cal_serve(mut r, 5, shown)?)?
+    assert command.payload is .ProductionClock { operation } && operation is .Beat { .. }
+    td_answer(.Rejected { id: command.id.clone(), code: "conflict", message: "local-secret detail", fields: fields.clone(), current_revision: 6, retryable: false, reason: .None })?
+    ckl_pass(mut r)?
+    assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && r.page.state.warn
+    clock_page_hint(r.page.state, r.page.data)
+}
+
+/// The two fields of control/beat_launch.blood, `beat_target_refusal`.
+priv fn ctr_fields(first: str, name: str, word: str) -> Vec<freemix.protocol.FieldIssue> {
+    [freemix.protocol.FieldIssue.new("beat", first, "local-secret detail"), freemix.protocol.FieldIssue.new(name, word, "local-secret detail")].to_vec()
+}
+
+test "clock target: each word of the show for a target that it refuses is said with what to do next" {
+    for (word, en, es) in [
+        ("input_closed", "An input that this needs is closed. Open it, then press Arm again.", "Una entrada que esto necesita está cerrada. Ábrela y pulsa Preparar otra vez."),
+        ("input_paused", "The input to restart is paused. Resume it, then press Arm again.", "La entrada que se reinicia está en pausa. Reanúdala y pulsa Preparar otra vez."),
+        ("playlist_paused", "The movie belongs to the playlist, which is paused. Resume the playlist first.", "El vídeo es de la lista de reproducción, que está en pausa. Reanuda antes la lista."),
+        ("conflicting_takes", "This cue changes Program more than once at the same moment. Leave one change, or choose another cue.", "Este cue cambia Programa más de una vez a la vez. Deja un solo cambio o elige otro."),
+        ("grid_off", "The clip grid has no output. Choose a colour input for it on the Clips sheet first.", "La cuadrícula de clips no tiene salida. Elige antes una entrada de color en la hoja Clips."),
+        ("grid_closed", "The input that shows the clip grid is closed or paused. Open or resume it first.", "La entrada que muestra la cuadrícula de clips está cerrada o en pausa. Ábrela o reanúdala antes."),
+        ("clip_not_ready", "An input of this pad or column is not ready. The Clips sheet says which one, and why.", "Una entrada de este clip o columna no está lista. La hoja Clips dice cuál y por qué."),
+        ("clip_length", "A clip here is set longer than its movie. Shorten it on the Clips sheet.", "Un clip dura aquí más que su vídeo. Acórtalo en la hoja Clips."),
+        ("empty_pad", "There is no clip on this pad or in this column. Choose another, or put one there on the Clips sheet.", "No hay ningún clip en este lugar o columna. Elige otro o pon uno en la hoja Clips."),
+    ] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let hint = ctr_hint(ctr_fields("beat_target", "target", word))?
+            std.test.assert_eq("${word}, English", hint.en, en)
+            std.test.assert_eq("${word}, Spanish", hint.es, es)
+        }
+    }
+}
+
+test "clock target: an unknown word, another field or another reason leaves the sentence that was there" {
+    let general: str = "This cannot be launched on a beat now. Check it, or choose something else."
+    let rows = [
+        ("no second field", [freemix.protocol.FieldIssue.new("beat", "beat_target", "local-secret detail")].to_vec(), general.clone()),
+        ("a word of tomorrow", ctr_fields("beat_target", "target", "word_of_tomorrow"), general.clone()),
+        ("another field", ctr_fields("beat_target", "input", "input_closed"), general.clone()),
+        ("another reason", ctr_fields("beat_stopped", "target", "input_closed"), "Start the beat clock first."),
+    ].to_vec()
+    for (name, fields, en) in rows {
+        provide { freemix.client.ClientTransport.Memory } {
+            std.test.assert_eq(name, ctr_hint(fields)?.en, en)
+        }
+    }
+}

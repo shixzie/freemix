@@ -130,6 +130,13 @@ priv fn beat_target_command(show: freemix.engine.ShowState, target: freemix.type
     .Ok(plan.commands[0].clone())
 }
 
+/// The show refused the target on a trial. `beat_target` says only that; the field `target` has the show's own word.
+priv fn beat_target_refusal(why: freemix.command.Rejection) -> ControlRefusal {
+    let out = clock_refusal(.Conflict, "beat", "beat_target", why.message)
+    if !why.fields.is_empty() { out.also = .Some(freemix.protocol.FieldIssue.new("target", why.fields[0].code, why.fields[0].message)) }
+    out
+}
+
 priv fn beat_movie_for(show: freemix.engine.ShowState, changed: freemix.engine.ShowState)
     -> Result<Option<freemix.engine.MovieAhead>, ControlRefusal> {
     let movie: Option<freemix.engine.MovieAhead> = .None
@@ -169,7 +176,7 @@ priv fn beat_plan(core: ControlCore, caller: freemix.ingress.CallerContext, acti
     }
     let command = beat_target_command(show, target, caller.web)?
     let trial = freemix.engine.step(show, command)
-    if trial.rejection is .Some(why) { return .Err(clock_refusal(.Conflict, "beat", "beat_target", why.message)) }
+    if trial.rejection is .Some(why) { return .Err(beat_target_refusal(why)) }
     let movie = beat_movie_for(show, trial.show)?
     let notice = freemix.types.BeatNotice { quantum, target, scheduled_frame: window.due, frame: show.current_frame, state: .Armed }
     let launch = BeatReservation { movie, owner: caller, window, notice, program: show.current_program(), preview: show.current_preview() }

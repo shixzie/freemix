@@ -86,7 +86,8 @@ priv enum ClockPageOutcome {
     /// Nothing was done, because the show or the clock changed first.
     Stale
     /// `issue` is the daemon's code. Its message is never shown.
-    Refused { issue: str }
+    /// `target`: for a launch, the show's word for what is wrong with its target.
+    Refused { issue: str, target: str = "" }
     /// It never left this Mac.
     Unsent
     /// It may have been done.
@@ -829,12 +830,12 @@ priv fn clock_page_answer(mut s: ClockPageState, token: u64, outcome: ClockPageO
         } else {
             clock_page_say(mut s, "The show changed first, so nothing was done. Look again.", "El proyecto cambió antes, así que no se hizo nada. Revísalo.")
         },
-        .Refused { issue } => {
+        .Refused { issue, target } => {
             // Refused at the door, which says nothing about the first time.
             if again && (issue == "resource_exhausted" || issue == "permission_denied" || issue == "forbidden") {
                 s.doubt = .Some(ClockPageDoubt { order: flight.order.clone(), server: flight.server.clone(), form: flight.form.clone() })
             }
-            let why = clock_page_reason(issue)
+            let why = clock_page_refusal(issue, target)
             clock_page_say(mut s, why.en, why.es)
         }
         .Unsent => {

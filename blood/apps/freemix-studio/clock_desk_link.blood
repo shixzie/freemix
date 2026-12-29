@@ -406,6 +406,12 @@ priv fn clock_link_accept(mut s: ClockLink, line: str, now_ms: u64) needs { free
     }
 }
 
+/// The word of the field `target`, which a refused launch has after its first.
+priv fn clock_link_target(fields: Vec<freemix.protocol.FieldIssue>) -> str {
+    for i in 1..fields.len() { if fields[i].field == "target" { return fields[i].code.clone() } }
+    ""
+}
+
 /// What a result says for certain. Only a refusal that names its reason proves
 /// that nothing was done: the rest can also mean a lost store or reply.
 priv fn clock_link_outcome(result: freemix.protocol.CommandResult) -> ClockPageOutcome {
@@ -416,7 +422,7 @@ priv fn clock_link_outcome(result: freemix.protocol.CommandResult) -> ClockPageO
             if code == "revision_conflict" || reason == .Some(freemix.protocol.RefusalCode.RevisionConflict) { return .Stale }
             if !fields.is_empty() {
                 let issue = fields[0].code.clone()
-                return if issue == "clock_changed" || issue == "unknown_clock" || issue == "clock_exists" { .Stale } else { .Refused { issue } }
+                return if issue == "clock_changed" || issue == "unknown_clock" || issue == "clock_exists" { .Stale } else { .Refused { issue, target: clock_link_target(fields) } }
             }
             if code == "unavailable" { return .Unknown }
             .Refused { issue: code.clone() }
