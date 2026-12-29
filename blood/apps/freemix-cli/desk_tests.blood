@@ -130,7 +130,8 @@ priv fn DtState.command(mut s: DtState, c: freemix.protocol.CommandMessage) -> s
             id: c.id.clone(), code: "conflict", message: text.clone(), fields: [freemix.protocol.FieldIssue.new("replay", word, text)]
             current_revision: s.revision, retryable: false, reason: .Some(.Conflict)
         }
-    } else if c.expected_revision != .Some(s.revision) && !(c.payload is .AudioRoute { operation } && operation.is_live()) {
+    } else if c.expected_revision != .Some(s.revision) && !(c.payload is .AudioRoute { operation } && operation.is_live()) &&
+        !(c.payload is .Playlist { .. } && c.expected_revision.is_none()) {
         dt_refused(c.id, s.revision, "revision_conflict", "stale")
     } else {
         let plan: Result<freemix.control.ControlCommandPlan, freemix.control.ControlRefusal> = match c.payload {

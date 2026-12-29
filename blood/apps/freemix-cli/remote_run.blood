@@ -546,16 +546,21 @@ priv fn remote_started(fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation,
     started
 }
 
+/// The revision that a change of the show at `revision` names.
+priv fn remote_expected(call: RemoteInvocation, revision: u64) -> Option<u64> {
+    // These hold, resume or stop whatever entry is on air when they arrive. The others start from one that was seen.
+    if call.action is .Routing(.Playlist(op)) && op is .Pause | .Resume | .Stop { return call.expect_revision }
+    // Edits build on the snapshot, so they must not overwrite a newer one.
+    // Output switches stand alone and only check when asked to.
+    if call.action is .LiveLanSet { .. } | .History { .. } | .Routing(_) { .Some(call.expect_revision ?? revision) } else { call.expect_revision }
+}
+
 priv fn remote_change(
     fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, snapshot: freemix.protocol.SnapshotMessage,
     pin: Option<str>, until: u64,
 ) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
     let payload = remote_payload(call.action, snapshot, pin)?
-    // Edits build on the snapshot, so they must not overwrite a newer one.
-    // Output switches stand alone and only check when asked to.
-    let expected: Option<u64> = if call.action is .LiveLanSet { .. } | .History { .. } | .Routing(_) {
-        .Some(call.expect_revision ?? snapshot.revision)
-    } else { call.expect_revision }
+    let expected = remote_expected(call, snapshot.revision)
     let (revision, group) = remote_submit_group(fd, mut w, payload, expected, until, call.retry_key)?
     // Say it even when `--wait` is set: a refused output will never run.
     check_output_group(group, revision)?
