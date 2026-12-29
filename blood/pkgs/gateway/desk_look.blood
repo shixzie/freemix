@@ -53,7 +53,11 @@ priv struct GuestsLook {
 /// A guest without the figures that the page leaves out. They change with every report, and no two copies would be the same.
 priv fn guest_shown(p: freemix.protocol.GuestPerson) -> freemix.protocol.GuestPerson {
     let out = p.clone()
-    out.report_age_ms = .None
+    // Of a page that is silent for long, the whole seconds are shown. All others are the same.
+    let age = p.report_age_ms ?? 0
+    out.report_age_ms = if p.connected && age >= 10_000 { .Some(age / 1000 * 1000) } else { .None }
+    // Shown only as a warning.
+    if !(p.camera is .Some(c) && c.skips()) { out.camera = .None }
     out.talkback = false
     if p.report is .Some(r) {
         let report = r.clone()

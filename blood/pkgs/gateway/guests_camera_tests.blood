@@ -6,16 +6,17 @@ test "web guests: left out pictures and a silent page are told in both languages
     let p = gp_status(true).people[0].clone()
     let plain = guest_health(t, p)
     assert !plain.contains("Camera pictures") && !plain.contains("Last word")
-    p.camera = .Some(freemix.protocol.GuestCameraRate { shown_per_s: 25, skipped_per_s: 1, over_share_per_s: 1 })
+    p.camera = .Some(freemix.protocol.GuestCameraRate { shown_per_s: 25, skipped_per_s: 3, over_share_per_s: 0, late_per_s: 0 })
     p.report_age_ms = .Some(9_999)
     let well = guest_health(t, p)
-    assert well.contains("<bdi>25/s</bdi>") && !well.contains("Left out") && !well.contains("Last word")
-    p.camera = .Some(freemix.protocol.GuestCameraRate { shown_per_s: 12, skipped_per_s: 13, over_share_per_s: 13 })
+    // A camera a little faster than the show is no fault.
+    assert well == plain
+    p.camera = .Some(freemix.protocol.GuestCameraRate { shown_per_s: 12, skipped_per_s: 13, over_share_per_s: 13, late_per_s: 0 })
     p.report_age_ms = .Some(10_000)
     let ill = guest_health(t, p)
     for words in ["<bdi>12/s</bdi>", "<bdi>13/s</bdi>", "Left out", "Descartadas", "more cameras are on", "más cámaras activas", "Last word", "Última señal", "<bdi>10 s</bdi>"] { assert ill.contains(words) }
     // Another reason for the same figure.
-    p.camera = .Some(freemix.protocol.GuestCameraRate { shown_per_s: 12, skipped_per_s: 13, over_share_per_s: 0 })
+    p.camera = .Some(freemix.protocol.GuestCameraRate { shown_per_s: 12, skipped_per_s: 13, over_share_per_s: 0, late_per_s: 13 })
     let busy = guest_health(t, p)
     assert busy.contains("this computer is too busy") && busy.contains("este equipo está muy ocupado") && !busy.contains("more cameras are on")
 }

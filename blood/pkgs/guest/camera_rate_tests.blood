@@ -4,10 +4,10 @@ namespace freemix.guest
 
 priv fn cr_told() -> Option<LobbyCamera> needs { GuestLobby } fails { LobbyRefusal } { GuestLobby.desk(lobby_operator_grants(), 0)?.people[0].camera }
 
-/// Ten pictures a second for five seconds. The show takes one after every `every`, and the worker left `skipped` out before each.
-priv fn cr_run(guest: GuestId, key: str, every: u64, skipped: u64) needs { GuestLobby, MediaLinks, std.sys.Clock.TestControl } fails { LobbyRefusal } {
+/// Ten pictures a second. The first begins the five seconds, and one after them ends them. The show takes one after every `every`, and the worker left `skipped` out before each.
+priv fn cr_run(guest: GuestId, key: str, every: u64, skipped: u64) needs { GuestLobby, MediaLinks, std.sys.Clock.TestControl, std.test.Asserts } fails { LobbyRefusal } {
     let media = MediaLinks.lines()[0]
-    for seq in 1..51 {
+    for seq in 1..52 {
         lt_wait(100)
         let _ = MediaLinks.receive_picture(key, MediaStamp { rtc: true, skipped, seq, term: media.video_term }, ml_jpeg(64, 36))?
         if seq % every == 0 { assert MediaLinks.take_photo(guest, media.generation).is_some() }
@@ -46,7 +46,7 @@ test "guest camera: what the worker left out counts too" {
         let lobby = GuestLobby.open(lobby_admin_grants())?
         let (link, _, key) = ml_open(lobby, "Ana")?
         cr_run(link.guest, key, 1, 2)?
-        assert cr_told()? == .Some(LobbyCamera { shown_per_s: 10, skipped_per_s: 20 })
+        assert cr_told()? == .Some(LobbyCamera { shown_per_s: 10, skipped_per_s: 20, late_per_s: 20 })
     } } }
 }
 
@@ -73,4 +73,26 @@ test "guest camera: what the share of eight cameras leaves out is told apart fro
         let crowded = camera_period(s) > s.show_us
         for i in 0..cameras { assert media_rate(mut s.rows[i], crowded, 5_000) == .Some(figure) }
     }
+}
+
+test "guest camera: a faster camera than the show loses pictures for neither cause, and a new permission counts anew" {
+    let s = camera_rig()?
+    s.show_us = 40_000
+    for i in 1..8 { s.rows[i].media.video_in = false }
+    for ms in 0..5001 {
+        // A camera of thirty, and a show of twenty-five that takes what is ready.
+        if ms % 100 == 0 || ms % 100 == 33 || ms % 100 == 66 { let _ = media_picture(mut s.rows[0], true, ms + 1, .None, ml_jpeg(64, 36), ms)? }
+        camera_dispatch(mut s, ms * 1000)
+        if ms % 40 == 0 && s.rows[0].camera.ready {
+            s.rows[0].camera.ready = false
+            s.rows[0].photo = .None
+        }
+    }
+    let crowded = camera_period(s) > s.show_us
+    let .Some(figure) = media_rate(mut s.rows[0], crowded, 5_000) else { assert false; return }
+    assert figure.skipped_per_s > 0 && figure.over_share_per_s == 0 && figure.late_per_s == 0
+    let next = s.rows[0].media
+    next.video_term += 1
+    media_apply(mut s.rows[0], next)
+    assert media_rate(mut s.rows[0], crowded, 60_000).is_none()
 }

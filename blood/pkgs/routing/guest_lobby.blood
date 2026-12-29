@@ -206,7 +206,7 @@ pub fn guest_board_text(status: freemix.protocol.GuestLobbyStatus) -> str {
         let place = match p.slot { .Some(n) => "slot=${n}", .None => if guest_board_ready(p) { "waiting ready" } else { "waiting not-ready" } }
         let link = if p.connected { "connected" } else { "lost" }
         out.push("  guest ${p.guest} name=${std.json.encode(p.name)} ${place} ${link} grant=${p.grant.text()} lag_ms=${guest_optional(p.lag_ms)}")
-        if p.camera is .Some(c) { out.push(" pictures_per_s=${c.shown_per_s} skipped_per_s=${c.skipped_per_s} over_share_per_s=${c.over_share_per_s}") }
+        if p.camera is .Some(c) { out.push(" pictures_per_s=${c.shown_per_s} skipped_per_s=${c.skipped_per_s} over_share_per_s=${c.over_share_per_s} late_per_s=${c.late_per_s}") }
         if p.report is .Some(r) {
             let mic = if r.audio_on { "on" } else { "off" }
             let camera = if r.video_on { "on" } else { "off" }

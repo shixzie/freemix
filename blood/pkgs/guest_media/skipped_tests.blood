@@ -21,3 +21,19 @@ test "guest media: of several pictures in one turn the newest goes on, and the o
     assert seat_keep(mut photo, [Vec.filled(freemix.guest.MAX_MEDIA_JPEG + 1, 0u8)].to_vec()) == 1
     assert photo == .Some([3u8].to_vec())
 }
+
+test "guest rtc: a seat adds up what its decoder and its turn left out, until the show is told" {
+    provide { DeskRig } { provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } { provide { GuestReturns.Off, GuestRtc.Live }
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        GuestRtc.listening(.Some(freemix.network.WebrtcHostAddress { address: "192.0.2.7", port: 5004 }))
+        let room = RtcRoom.new()
+        let (_, key) = gd_join(lobby, "Ana")?
+        let _ = GuestRtc.offer(key, GD_OFFER, "192.0.2.1")?
+        assert room.step(rtc_now()).is_empty() && room.seats[0].skipped == 0
+        for n in 1..7u8 { picture_put(mut room.seats[0].call.picture_in[0], [n].to_vec()) }
+        // No call stands yet, so nothing is sent: two were dropped by the rule of four, and three gave way to the newest.
+        assert seat_camera(mut room.seats[0], true, 5, rtc_now())
+        assert room.seats[0].skipped == 5 && room.seats[0].photo == .Some([6u8].to_vec())
+        let _ = room.close(rtc_now())
+    } } } }
+}

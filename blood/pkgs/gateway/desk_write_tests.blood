@@ -30,7 +30,11 @@ priv fn dw_status(mode: str) -> freemix.protocol.GuestLobbyStatus {
         p.guest = i + 3
         p.name = DW_NAMES[i].clone()
         p.connected = i != 5
-        p.report_age_ms = .Some(i * 100)
+        p.report_age_ms = .Some(if mode == "stuck" { 9_999 + i * 1_000 } else { i * 100 })
+        if mode == "stuck" {
+            let left = if i == 2 { 13u32 } else { 0 }
+            p.camera = .Some(freemix.protocol.GuestCameraRate { shown_per_s: 12, skipped_per_s: 13, over_share_per_s: left, late_per_s: 0 })
+        }
         if i >= 3 {
             p.slot = .Some((i - 2).to_u8())
             p.video = if i == 4 { .Program } else { .Input { input: freemix.protocol.WireInputId { value: i * 9 } } }
@@ -159,6 +163,15 @@ test "desk pages: what is copied for a role has nothing in it that the role may 
                 for p in look.people { assert !p.talkback && p.report_age_ms is .None && !(p.report is .Some(r) && r.round_trip_ms is .Some(_)) }
                 for row in look.chat { assert row.sent_at_ms == 0 }
             }
+        }
+        // Silent for ten seconds and more, but for the first, and the sixth is not connected. Only the third has a known cause.
+        provide { DwLobby("stuck") } {
+            let .Guests(look) = guests_look(mix_caller(.Operator))? else { assert false; return }
+            for (i, age) in [(0u64, 0u64), (1u64, 10_000u64), (2u64, 11_000u64), (3u64, 12_000u64), (4u64, 13_000u64), (5u64, 0u64), (6u64, 15_000u64), (7u64, 16_000u64)] {
+                assert (look.people[i].report_age_ms ?? 0) == age && look.people[i].camera.is_some() == (i == 2)
+            }
+            let t = Tongue { es: false, tag: "en", spanish: false, finished: false }
+            assert guest_health(t, look.people[2]).contains("<bdi>11 s</bdi>") && guest_health(t, look.people[2]).contains("more cameras are on")
         }
         provide { DwLobby("empty") } {
             let .Guests(look) = guests_look(mix_caller(.Operator))? else { assert false; return }

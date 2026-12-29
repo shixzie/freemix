@@ -214,16 +214,21 @@ pub struct GuestChannel {
 pub struct GuestCameraRate {
     pub shown_per_s: u32
     pub skipped_per_s: u32
-    /// Of the skipped: all cameras together have more pictures than the show takes. The others came in bursts, or the server
-    /// was too busy.
+    /// Of the skipped: all cameras together have more pictures than the show takes.
     pub over_share_per_s: u32
+    /// Of the skipped: they came in bursts, or the server was too busy. The rest are the difference of two clocks, as of a
+    /// faster camera than the show.
+    pub late_per_s: u32
 }
 
-/// Whether so many are left out, a tenth or more, that an operator should know.
-pub fn GuestCameraRate.skips(c: GuestCameraRate) -> bool { c.skipped_per_s > 0 && c.skipped_per_s.to_u64() * 9 >= c.shown_per_s.to_u64() }
+/// Whether so many are left out for a known cause, a tenth of all or more, that an operator should know.
+pub fn GuestCameraRate.skips(c: GuestCameraRate) -> bool {
+    let known = c.over_share_per_s.to_u64() + c.late_per_s.to_u64()
+    known > 0 && known * 10 >= c.shown_per_s.to_u64() + c.skipped_per_s.to_u64()
+}
 
 /// Whether fewer cameras would help most.
-pub fn GuestCameraRate.crowded(c: GuestCameraRate) -> bool { c.over_share_per_s > 0 && c.over_share_per_s.to_u64() * 2 >= c.skipped_per_s.to_u64() }
+pub fn GuestCameraRate.crowded(c: GuestCameraRate) -> bool { c.over_share_per_s > 0 && c.over_share_per_s >= c.late_per_s }
 
 @derive(Eq, Show, std.Json)
 pub struct GuestPerson {
