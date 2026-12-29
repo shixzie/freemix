@@ -1,7 +1,7 @@
 namespace freemixd_main
 
 // Each dry spell makes the queue behind a listener ask for more pictures before it plays on, and a new connection asks for as
-// many. So it must be able to hold them, however many spells there were.
+// many. So it must be able to hold them, however many spells there were and however many pictures come at once.
 
 priv const RESERVE_TICK_MS: u64 = 33
 /// More spells than either queue counts.
@@ -87,14 +87,14 @@ priv fn reserve_rtmp(sound: bool) -> RtmpReader fails { MediaError, BootError, R
     r
 }
 
-/// As `reserve_srt_play`. The sound comes `late` ticks after its picture.
-priv fn reserve_rtmp_play(mut r: RtmpReader, ticks: u64, comes: bool, late: u64) -> u64 {
+/// As `reserve_srt_play`. The sound comes `late` ticks after its picture, and both come for `group` ticks at once.
+priv fn reserve_rtmp_play(mut r: RtmpReader, ticks: u64, comes: bool, late: u64, group: u64 = 1) -> u64 {
     let shown = 0u64
     let bytes = rtmp_frame_bytes(r.plan)
     for t in 0..ticks {
-        if comes {
-            rtmp_keep_picture(mut r, Vec.zeroed_u8(bytes))
-            if r.deck.audio && t >= late { rtmp_keep_sound(mut r, srt_tone(1_600, 0.5)) }
+        if comes && t % group == 0 {
+            for _ in 0..group { rtmp_keep_picture(mut r, Vec.zeroed_u8(bytes)) }
+            if r.deck.audio && t >= late { rtmp_keep_sound(mut r, srt_tone(1_600 * group, 0.5)) }
         }
         rtmp_trim(mut r)
         if rtmp_take(mut r, 1_600) is .Some(_) { shown += 1 }
@@ -116,6 +116,22 @@ test "listener reserve: an RTMP publisher plays at each new start of its decoder
             assert r.reserve == std.num.min<u64>(RTMP_DECK_PRIME + 2 * (spells + 1), r.most / 2)
             let again = reserve_rtmp_play(mut r, 60, true, 0)
             assert "${name}: goes on ${again >= 40}" == "${name}: goes on true"
+        }
+    }
+}
+
+test "listener reserve: an RTMP publisher whose pictures come several at a time starts at every reserve" {
+    // Sound that comes with its pictures, a sixth of a second later, or not at all.
+    for (sound, late) in [(true, 0u64), (true, 5), (false, 0)] {
+        for group in [2u64, 3, 5] {
+            let top = reserve_rtmp(sound)?.most / 2
+            for reserve in RTMP_DECK_PRIME..=top {
+                let r = reserve_rtmp(sound)?
+                r.reserve = reserve
+                let shown = reserve_rtmp_play(mut r, 150, true, late, group)
+                let name = "sound ${sound} ${late}, ${group} at a time, reserve ${reserve}"
+                assert "${name}: ${shown >= 90}" == "${name}: true"
+            }
         }
     }
 }
