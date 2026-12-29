@@ -426,8 +426,8 @@ priv fn uvc_tick(mut run: UvcRun, device: UvcDevice, now: u64) -> bool
 /// Service shutdown still allows the desk's stop-confirmation window.
 /// Loss never leads to a reopen, including after unplug and node reuse.
 priv fn uvc_session(permit: UvcPermit, ending: std.sync.Atomic<bool>)
-    needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { freemix.ptz.UvcLoss } {
-    let opening = uvc_begin(permit)?
+    needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { freemix.ptz.UvcLoss } {
+    let opening = uvc_begin_unit(permit)?
     let fd = opening.fd
     defer freemix.devices.V4l2Door.close(fd)
     // Without a device it never got an order.
@@ -452,6 +452,7 @@ priv fn uvc_session(permit: UvcPermit, ending: std.sync.Atomic<bool>)
 priv fn uvc_loss_text(input: u64, loss: freemix.ptz.UvcLoss) -> str {
     let why = match loss {
         .Identity => "it is not the camera that was granted",
+        .Unit => "it is another unit than the one whose serial number the input names",
         .Controls => "it has no pan and tilt that can be used. If it should have them, wake it, plug it in again and start the daemon again",
         .Unavailable => "it cannot be opened, or answers too slowly to be moved safely",
         .Unknown => "it was unplugged, or did not carry out or answer an order",
@@ -460,7 +461,7 @@ priv fn uvc_loss_text(input: u64, loss: freemix.ptz.UvcLoss) -> str {
 }
 
 priv fn uvc_worker(permit: UvcPermit, ending: std.sync.Atomic<bool>)
-    needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    needs { freemix.devices.V4l2Door, freemix.ptz.PtzDesk, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let result = try { uvc_session(permit, ending)? }
     if result is .Err(loss) {
         freemix.ptz.PtzDesk.observed(permit.input, 0, .Err(loss), ptz_now())

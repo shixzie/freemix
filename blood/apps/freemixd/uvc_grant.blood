@@ -7,6 +7,8 @@ priv struct UvcPermit {
     node: u64
     bus: str
     card: Option<str>
+    /// The unit that the input names. Empty if it names none, or a number that says nothing.
+    serial: str = ""
 }
 
 priv fn uvc_refusal(message: str) -> freemix.daemon_arguments.ArgError {
@@ -39,7 +41,7 @@ priv fn uvc_permit(p: freemix.model.Project, ports: freemix.devices.BridgeGrants
     -> UvcPermit fails { freemix.daemon_arguments.ArgError } {
     let wrong = "needs a camera with a matching v4l2:BUS#CARD identity or UVC BUS/0 connector"
     let .Some(row) = p.input(freemix.types.InputId { value: input }) else { fail uvc_refusal(wrong) }
-    let .Device { stable_key, .. } = row.kind else { fail uvc_refusal(wrong) }
+    let .Device { stable_key, capture } = row.kind else { fail uvc_refusal(wrong) }
     let bus = ""
     let card: Option<str> = .None
     if !stable_key.is_empty() {
@@ -56,7 +58,8 @@ priv fn uvc_permit(p: freemix.model.Project, ports: freemix.devices.BridgeGrants
         bus = port.device.clone()
     }
     if !uvc_bus(bus) { fail uvc_refusal(wrong) }
-    UvcPermit { input, node, bus, card }
+    let serial = if freemix.devices.camera_serial_tells(capture.serial) { capture.serial.clone() } else { "" }
+    UvcPermit { input, node, bus, card, serial }
 }
 
 priv fn uvc_permits(options: DaemonRuntimeOptions, p: freemix.model.Project, linux: bool)
