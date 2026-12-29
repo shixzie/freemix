@@ -48,6 +48,31 @@ priv fn bench_line(what: str, size: u64, psnr: u64, encode: u64, decode: u64) ne
     say("${what} bytes=${size} mbit_at_30=${size * 240 / 1_000_000} psnr=${psnr / 100}.${psnr % 100 / 10} encode_us=${encode} decode_us=${decode}")
 }
 
+/// What one raw picture costs the thread that takes it from the wire, which in the daemon is the show's: NV12 with its
+/// colour placed between the columns, against BGRA, where two bytes change places.
+priv fn bench_raw() -> u8 needs { std.sys.Stdio } {
+    for (w, h) in [(1_280u64, 720u64), (1_920, 1_080), (3_840, 2_160)] {
+        let rgba = bench_scene(w, h, 5)
+        let nv12 = freemix.video.rgba8_to_nv12(rgba, w.to_u32(), h.to_u32(), freemix.types.BT709_LIMITED) catch { _ => return 1 }
+        let placed: Vec<u64> = []
+        let swapped: Vec<u64> = []
+        for _ in 0..BENCH_RUNS * 5 {
+            let t0 = std.perf.now_ns()
+            let shown = freemix.video.nv12_to_rgba8(nv12, w.to_u32(), h.to_u32(), freemix.types.BT709_LIMITED) catch { _ => return 1 }
+            placed.push(std.perf.now_ns() - t0)
+            if shown.len() != rgba.len() { return 1 }
+            let t1 = std.perf.now_ns()
+            freemix.capture_node.relay_swap(mut shown)
+            swapped.push(std.perf.now_ns() - t1)
+        }
+        placed.sort()
+        swapped.sort()
+        let worst = placed[placed.len() - 1] / 1_000
+        say("raw ${w}x${h} nv12_us=${bench_middle(mut placed)} nv12_worst_us=${worst} bgra_us=${bench_middle(mut swapped)}")
+    }
+    0
+}
+
 priv fn bench() -> u8 needs { std.sys.Stdio, std.tasks.Tasks } {
     let w: u64 = 1_920
     let h: u64 = 1_080

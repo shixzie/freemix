@@ -6,6 +6,9 @@ import perf_show as perf
 import relay_load as load
 
 LIMIT = 6.0  # seconds; a node tries again after at most a few
+LONG = float(os.environ.get("FM_CROWD_SECONDS", "180"))
+# Of 30 pictures a second, over the whole flood. A stall of a second in three minutes is still inside it.
+RATE = 28.0
 
 
 def first_words(show):
@@ -54,9 +57,60 @@ def wait_live(show, live, limit):
     return None
 
 
+def told(show):
+    """What an operator reads of the node's input: the HTTP status and the command line."""
+    for _ in range(50):
+        row = next((i for i in (show.api("/api/status") or {}).get("inputs", []) if i["id"] == 100), {})
+        words = next((w for w in (show.remote("input", "list", quiet=True) or "").split("\n") if w.startswith("input id=100 ")), "")
+        if row.get("link") and " capture_delay_ms=" in words and " round_trip_ms=" in words:
+            print("  the input's row: %s, and `input list` says it too" % row["link"])
+            return True
+        time.sleep(0.2)
+    print("  the input's row does not tell the delay: %s | %s" % (row, words))
+    return False
+
+
+def long_flood(show, count):
+    """A node that is on air all the time, and one new connection of it at the end."""
+    child = load.node(show, 0, show.relay_port)
+    try:
+        if wait_live(show, True, 25) is None:
+            print("  the node of the long flood did not get in")
+            return False
+        time.sleep(3)
+        first, knocks, began = load.rows(show)[0], count[0], time.time()
+        late, away = [], 0
+        while time.time() < began + LONG:
+            time.sleep(1)
+            row = (load.rows(show) or [{}])[0]
+            away += not row.get("live")
+            late.append(row.get("latency_us") or 0)
+        took, last = time.time() - began, load.rows(show)[0]
+        # A new stream begins to count again, which gives a rate below zero or far too low.
+        rate = (last["pictures"] - first["pictures"]) / took
+        late.sort()
+        print("  a flood of %.0f s, %d connections: %.1f pictures a second, %d lost, away in %d looks, opened %d times more, latency %.0f ms in the middle and %.0f ms at worst, round trip %.1f ms"
+              % (took, count[0] - knocks, rate, last["lost_pictures"] - first["lost_pictures"], away, last["opens"] - first["opens"],
+                 late[len(late) // 2] / 1000, late[-1] / 1000, (last["round_trip_us"] or 0) / 1000), flush=True)
+    finally:
+        child.terminate()
+        child.wait(20)
+    wait_live(show, False, 10)
+    child = load.node(show, 0, show.relay_port)
+    try:
+        again = wait_live(show, True, 25)
+    finally:
+        child.terminate()
+        child.wait(20)
+    print("  after it: %s" % ("live after %.1f s" % again if again else "not live within 25 s"), flush=True)
+    return rate >= RATE and not away and last["opens"] == first["opens"] and again is not None and again < LIMIT and count[0] - knocks > 20 * LONG
+
+
 def main():
     show = perf.Show({"name": "crowd", "row": "IN-012", "shape": load.shape(1)}, "1080p30")
-    stop, count, child, took = threading.Event(), [0], None, {}
+    stop, count, child, took, steady = threading.Event(), [0], None, {}, True
+    # A daemon from before does not tell the delay, and is only compared.
+    now = os.path.basename(os.path.normpath(sys.argv[1])) == "freemixd"
     try:
         words = first_words(show)
         show.start()
@@ -68,6 +122,8 @@ def main():
             took[name] = wait_live(show, True, 25)
             print("  %s: %s" % (name, "live after %.1f s" % took[name] if took[name] else "not live within 25 s"), flush=True)
             time.sleep(1.5 if flood else 0)
+            if now and not flood and took[name]:
+                steady = told(show)
             child.terminate()
             child.wait(20)
             child = None
@@ -80,6 +136,8 @@ def main():
                     raise RuntimeError("the daemon did not end cleanly")
                 shutil.rmtree(show.dir + "/hls", ignore_errors=True)
                 show.start()
+        if now and all(took.values()):
+            steady = long_flood(show, count) and steady
         print("  %d connections from the other address" % count[0])
     finally:
         stop.set()
@@ -87,7 +145,7 @@ def main():
             child.terminate()
             child.wait(20)
         show.stop()
-    return all(t is not None and t < LIMIT for t in took.values()) and count[0] > 1000
+    return steady and all(t is not None and t < LIMIT for t in took.values()) and count[0] > 1000
 
 
 if __name__ == "__main__":
