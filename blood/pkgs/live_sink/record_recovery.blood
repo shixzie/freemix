@@ -6,7 +6,8 @@ pub struct RecordRecovery {
     pub recovered: u64 = 0
     pub locked: u64 = 0
     pub failed: u64 = 0
-    /// Still open, but only in folders that this pass was not given: the recording of another destination with the same fallback.
+    /// Still open, but only in folders that this pass does not have: another destination's with the same fallback, or one whose
+    /// disk is not the one it was. `open_recordings` tells after the last pass which it was.
     pub elsewhere: u64 = 0
     pub indexed: u64 = 0
     pub indexed_bytes: u64 = 0

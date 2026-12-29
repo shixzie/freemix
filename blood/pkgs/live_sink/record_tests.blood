@@ -223,10 +223,60 @@ test "managed MP4: a pass over another folder with the same fallback leaves an o
         let before = read_book(spare, leaf)
         assert before is .Some(_)
         assert recover_recordings(other, .Some(spare.clone())) == (RecordRecovery { elsewhere: 1 })
+        assert open_recordings([other, spare]) == 1 && open_recordings([own, other, spare]) == 1
         assert read_book(spare, leaf) == before && read_book(own, leaf) == before && read_book(other, leaf) is .None
         let done = recover_recordings(own, .Some(spare.clone()))
         assert done.recovered == 1 && done.failed == 0 && done.elsewhere == 0
-        assert recover_recordings(other, .Some(spare.clone())) == (RecordRecovery {})
+        assert recover_recordings(other, .Some(spare.clone())) == (RecordRecovery {}) && open_recordings([own, other, spare]) == 0
+    }
+}
+
+test "managed MP4: a recording whose disk came back empty or as a copy stays open after the last pass, until the disk is there" {
+    provide { HostRig } {
+        let tmp = std.test.TempDir.with_prefix("another-disk")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let (own, spare, copy) = ("${base}/own", "${base}/spare", "${base}/copy")
+        for folder in [own, spare, copy] { std.sys.Fs.make_dir_all(folder)? }
+        let w = start_small(own, .Some(spare.clone()))?
+        assert queue_pcm(mut w, audio_of(0)) && consume_record(mut w, small_fragment(1)?)
+        // As long as it is being recorded nothing is wrong.
+        assert open_recordings([own, spare]) == 0
+        unlock_roots(mut w.roots)
+        let leaf = manifest_name("primary.mp4")
+        for file in ["primary.mp4", "primary.wav", leaf] { std.sys.Fs.write_atomic(std.path.join(copy, file), std.sys.Fs.read(std.path.join(own, file))?)? }
+
+        // The empty folder under a disk that did not come up. The pass is the recording's own, and mends nothing.
+        std.sys.Fs.rename(own, "${base}/away")?
+        std.sys.Fs.make_dir_all(own)?
+        for _ in 0..2 {
+            assert recover_recordings(own, .Some(spare.clone())) == (RecordRecovery { elsewhere: 1 })
+            assert open_recordings([own, spare]) == 1
+        }
+        // Another folder with all the files, and no fallback.
+        assert recover_recordings(copy, .None) == (RecordRecovery { elsewhere: 1 }) && open_recordings([copy]) == 1
+
+        std.sys.Fs.rename(own, "${base}/empty")?
+        std.sys.Fs.rename("${base}/away", own)?
+        assert recover_recordings(own, .Some(spare.clone())).recovered == 1 && open_recordings([own, spare]) == 0
+    }
+}
+
+test "managed MP4: a replaced file in the own folder is a failed repair beside a fallback too, and stays open" {
+    provide { HostRig } {
+        let tmp = std.test.TempDir.with_prefix("replaced-file")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let (own, spare) = ("${base}/own", "${base}/spare")
+        for folder in [own, spare] { std.sys.Fs.make_dir_all(folder)? }
+        let w = start_small(own, .Some(spare.clone()))?
+        assert queue_pcm(mut w, audio_of(0)) && consume_record(mut w, small_fragment(1)?)
+        unlock_roots(mut w.roots)
+        let before = std.sys.Fs.read("${own}/primary.mp4")?
+        std.sys.Fs.rename("${own}/primary.mp4", "${own}/saved.mp4")?
+        std.sys.Fs.write_atomic("${own}/primary.mp4", before)?
+        assert recover_recordings(own, .Some(spare.clone())) == (RecordRecovery { failed: 1 })
+        assert open_recordings([own, spare]) == 1 && std.sys.Fs.read("${own}/primary.mp4")? == before
     }
 }
 

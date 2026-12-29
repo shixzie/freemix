@@ -112,6 +112,22 @@ pub fn recording_busy(path: str, others: [str]) -> bool needs { std.sys.Fs } {
     busy
 }
 
+/// How many recordings in `dirs` are still open, each name once. Asked after the last repair of a launch, it is what nobody has
+/// mended: a pass over one folder cannot tell another destination's file from one whose disk came back as another.
+pub fn open_recordings(dirs: [str]) -> u64 needs { std.sys.Fs } {
+    let open: Vec<str> = []
+    for dir in dirs {
+        for name in recorded_names(dir) {
+            if open.contains(name) { continue }
+            let path = std.path.join(dir, name)
+            // One that is being recorded now is no fault. Asked first: it may end before the next line.
+            if recording_busy(path, dirs) { continue }
+            if recorded_movie(path, dirs) is .Some(movie) && !movie.finished { open.push(name.clone()) }
+        }
+    }
+    open.len()
+}
+
 /// The timecode number stored in a movie file, read from its first fragment.
 pub fn recorded_timecode(path: str) -> Option<u64> needs { std.sys.Fs } {
     let .Ok(fd) = (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) else { return .None }

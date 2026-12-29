@@ -720,6 +720,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
             return 1u8
         }
     }
+    report_open_recordings(options)
     report_continued(initial)
     initial.lighting = LightingTap { route: lighting.route, interval_ms: lighting.interval_ms }
     initial.visuals = move visuals.rack

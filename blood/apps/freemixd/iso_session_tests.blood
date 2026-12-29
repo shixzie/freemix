@@ -200,7 +200,28 @@ test "iso timecode: after a power cut the manifest is completed from what the fi
         }
         let .Some(cut) = ses_only(dir) else { assert false; return }
         assert cut.state == .Recording && cut.files.len() == 2
+        // The disk of a direct recording is gone: all that is left of it is the manifests in its fallback folder.
+        let spare = "${dir}/spare"
+        std.sys.Fs.make_dir_all(spare)?
+        for name in freemix.live_sink.recorded_names(dir) {
+            let leaf = ".freemix-record-${name}.fmr"
+            std.sys.Fs.write_atomic(std.path.join(spare, leaf), std.sys.Fs.read(std.path.join(dir, leaf))?)?
+        }
+        let options = opt_serve(["serve", "${dir}/test.freemix", "--native-media"])?
+        let count = freemix.live_sink.open_recordings([dir.clone()])
+        assert count > 0
+        options.direct = DirectLaunch { fallback: .Some(spare.clone()) }
+        provide { std.sys.Stdio.Capture } {
+            report_open_recordings(options)
+            assert std.sys.Stdio.Capture.stderr_text()? == "FREEMIXD_RECORDING_RECOVERY\tv=1\tstatus=open\tcount=${count}\n"
+        }
         provide { std.sys.Stdio.Capture } { recover_iso(launch, "/")? }
+        options.direct = DirectLaunch {}
+        options.iso = launch.clone()
+        provide { std.sys.Stdio.Capture } {
+            report_open_recordings(options)
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
         assert recover_session_dirs([dir.clone()]) == SessionRecovery { repaired: 1 }
         let .Some(m) = ses_only(dir) else { assert false; return }
         assert m.state == .Recovered && m.start_timecode == cut.start_timecode && m.files.len() == 2

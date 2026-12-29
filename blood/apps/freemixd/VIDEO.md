@@ -125,6 +125,20 @@ its pictures, as it does for a managed `.mp4`.
 - With `--record-fallback-dir` the take goes on in that folder when the disk
   fails or runs low.
 
+The launch says on standard error, in `FREEMIXD_RECORDING_RECOVERY` lines,
+what it did with the managed `.mp4` and `.mov` recordings of an earlier run:
+
+- `status=recovered`: closed, with their index.
+- `status=failed`: a file or its manifest is not what the recorder left. It
+  was not touched.
+- `status=elsewhere`: the open part lies in a folder that this step does not
+  have. Usually it is another recorder's with the same fallback folder, and a
+  later step closes it.
+- `status=open`, after the last step: nobody closed them. Look for the disk
+  that did not come back, came back read-only, or was copied to another
+  place, and start again with it and with the same recording options. The
+  files are as the crash left them and play up to their last whole fragment.
+
 The file is a **fragmented** MOV: its pictures and sound lie in many short
 pieces, each with its own index. FFmpeg reads and decodes it whole. **No
 editing program has opened one yet**, and some may refuse a fragmented file
