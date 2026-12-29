@@ -107,6 +107,15 @@ priv fn wt_shell(mut w: WordsCheck) {
         for row in menu.1 { wt_text(mut w, "menu", row.title) }
     }
     for page in WINDOW_PAGES { wt_both(mut w, "page", guide_page_name(page)) }
+    // The row under the show's name, with every alert, while it fires and just after.
+    for rule in freemix.protocol.HealthAlertRule.all() {
+        let one = freemix.ui.AlertMark { rule, severity: .Critical, since_ms: 1 }
+        for board in [freemix.ui.AlertBoard { active: [one, one, one].to_vec() }, freemix.ui.AlertBoard { active: [one].to_vec(), ended: .Some(one) }] {
+            let face = alert_face(board, "", false, true, false, .En)
+            wt_text(mut w, "alerts", face.text)
+            wt_text(mut w, "alerts", face.mark)
+        }
+    }
 }
 
 priv const WT_ROLES: [freemix.protocol.Role; 4] = [.Viewer, .Operator, .Graphics, .Admin]

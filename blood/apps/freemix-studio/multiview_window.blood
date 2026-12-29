@@ -37,7 +37,7 @@ priv struct WallBoard {
     priv win: Ref
     priv picks: Ref
     priv header: TextLine
-    priv link: TextLine
+    priv link: AlertRow
     priv slots: Ref
     priv tip: TextLine
     priv panes: Vec<Pane>
@@ -146,7 +146,7 @@ priv fn build_wall(lang: freemix.ui.GuideLanguage) -> WallBoard needs { OutputKi
     OutputKit.fill(backdrop.view, true)
     OutputKit.spoken(backdrop.view, false)
     let header = wall_text(root, 20.0, 14.0, 640.0, "", true)
-    let link = wall_text(root, 20.0, 34.0, 980.0)
+    let link = build_alert_row(root, .None, 20.0, 34.0, 980.0, WALL_H)
     let slots = choices(root, wall_say(lang, "Multiview to show and edit", "Multiview que ver y editar"), (17.0, 60.0, 180.0, 26.0),
         ["Multiview 1", "Multiview 2"].to_vec())
     let tip = wall_text(root, 210.0, 64.0, 790.0)
@@ -562,7 +562,7 @@ priv fn wall_keep_open(mut b: WallBoard, now: u64) -> bool needs { OutputKit } {
 priv fn paint_wall(mut b: WallBoard, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit, StudioWords } {
     let lang = b.lang
     put(mut b.header, if view.show.len() > 0 { view.show.clone() } else { wall_say(lang, "No show", "Sin proyecto") })
-    put(mut b.link, wall_reason(view, lang))
+    paint_alert_row(mut b.link, alert_face(view.alerts, wall_reason(view, lang), false, view.edit_refusal.is_some(), false, lang))
     put(mut b.tip, if !view.online { "" }
         else if view.preview_refusal is .Some(why) { "${wall_say(lang, "Cells cannot be sent to Preview", "No se pueden enviar celdas a Previo")}: ${wall_phrase(why, lang)}" }
         else { wall_say(lang, "Click an input cell to send it to Preview, or press ⌘ and its number",

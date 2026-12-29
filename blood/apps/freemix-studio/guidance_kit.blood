@@ -516,6 +516,7 @@ priv fn guide_relabel(mut g: GuideDesk, mut b: Board, mut p: NativePanes) needs 
 /// Call once, after `build_native_panes`.
 priv fn build_guidance(mut b: Board, mut p: NativePanes, locale: freemix.ui.GuideLocale, move files: GuideFiles = GuideFiles {}) -> GuideDesk needs { OutputKit, StudioWords } {
     OutputKit.direction(OutputKit.content(b.win), if locale.direction == .RightToLeft { 1 } else { 0 })
+    alert_row_turn(mut b.link, locale.direction == .RightToLeft)
     // Two lines of text beside Undo and Redo.
     let line = text_line(OutputKit.content(b.win), locale.place(324.0, 340.0, OUT_W), 616.0, 340.0)
     OutputKit.frame(line.view, spot(locale.place(324.0, 340.0, OUT_W), 616.0, 340.0, 36.0))
@@ -592,6 +593,7 @@ priv fn guidance_language(mut g: GuideDesk, mut b: Board, mut p: NativePanes, la
     StudioWords.built_in(if language == .Es { "es" } else { "en" })
     guide_files_use(mut g.files, if language == .Es { "es" } else { "en" })
     OutputKit.direction(OutputKit.content(b.win), 0)
+    alert_row_turn(mut b.link, false)
     guide_relabel(mut g, mut b, mut p)
     true
 }
