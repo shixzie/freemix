@@ -6,7 +6,7 @@
 # worker that plays waits for no disk, a writer beside it does.
 # The show and the replay worker tick by clocks that begin at different moments, so the daemon is started many times.
 # SPEED_SHOW=640x360@30 runs it at this size and rate, for a disk that does not take the 222 MB/s of two raw cameras of
-# 1280x720 at 30; SPEED_READ_US=4000 makes each read of the store so much longer (needs cc). Every check and the last line
+# 1280x720 at 30; SPEED_READ_US=2000 makes each read of the store so much longer (needs cc). Every check and the last line
 # say what was used.
 # Needs the built freemixd and freemix-cli, ffmpeg with libx264, python3 and network access for mediamtx.
 . tools/e2e/lib.sh

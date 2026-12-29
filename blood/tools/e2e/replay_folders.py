@@ -9,8 +9,11 @@ from url_lib import server
 LAUNCHES = int(os.environ.get("FOLDERS_LAUNCHES", "3"))
 OTHER, PLAY = 121, 10  # The second deck, and seconds of their play.
 SHOW = os.environ.get("FOLDERS_SHOW", "")
-READ_US = int(os.environ.get("FOLDERS_READ_US", "0" if SHOW else "4000"))  # So much longer each read takes for both in `two`.
 LIMIT_MS = 440  # More than the 400 ms that the worker may wait for one folder in a second while it is behind.
+# In `two` one thread does all the reads of both decks and stores the camera's pictures as well. So the reads must take more
+# than LIMIT_MS of a second and far less than all of it, or the worker is behind and rightly refuses them.
+AIM_MS, MOST_MS, SLEEP_US = 600, 800, 100  # The last is what a sleep takes on top of what was asked for.
+READ_US = 0  # So much longer each read takes for both in `two`. added_time() sets it.
 
 
 def give_folders(d, disks):
@@ -71,17 +74,41 @@ def plays_in(numbers):
     return plays
 
 
+def reads_a_second():
+    """Of both decks. The library reads 128 KiB and then as much as it has, until it has the picture; its sound is one more."""
+    room, reads = 128 << 10, 1
+    while room < rs.SIZE[0] * rs.SIZE[1] * 4:
+        room, reads = room * 2, reads + 1
+    return 2 * rx.FPS * (reads + 1)
+
+
+def added_time(asked):
+    """Sets READ_US to what was asked for, or else to what this size and rate need, and says what that comes to."""
+    global READ_US
+    each = reads_a_second()
+    READ_US = int(asked) if asked else (AIM_MS * 1000 // each - SLEEP_US) // 100 * 100
+    sum_ms = each * (READ_US + SLEEP_US) / 1000
+    if READ_US and not LIMIT_MS < sum_ms <= MOST_MS:
+        raise SystemExit(f"FOLDERS_READ_US={READ_US} makes the {each} reads of a second take {sum_ms:.0f} ms, which must be over {LIMIT_MS} and at most {MOST_MS}. "
+                         "Without it the script takes the time that fits")
+    if READ_US:
+        print(f"NOTE {named()}: {each} reads a second are expected, {each // 2 // rx.FPS - 1} for a picture and 1 for its sound, "
+              f"each {READ_US / 1000:g} ms longer: {sum_ms:.0f} ms in each second", flush=True)
+
+
 def named():
     return rs.named("two", READ_US)
 
 
 def were_slow(d, begun):
     """How long the reads below the decks' folder took in each second of the play, by the shim's log."""
-    ms = [0.0] * (PLAY - 2)
+    ms, count = [0.0] * (PLAY - 2), [0] * (PLAY - 2)
     for op, _, start, end, path in rs.shim_calls(d):
         if op == "read" and path.startswith(f"/{rs.CAM}/") and 0 <= start - begun < len(ms):
             ms[int(start - begun)] += (end - start) * 1000
-    rx.check(f"{named()}: the reads of the decks took more than {LIMIT_MS} ms in each second", min(ms) > LIMIT_MS, [round(x) for x in ms])
+            count[int(start - begun)] += 1
+    rx.check(f"{named()}: the reads of the decks took more than {LIMIT_MS} ms in each second", min(ms) > LIMIT_MS,
+             f"{[round(x) for x in ms]} ms in {count} reads, and {reads_a_second()} were expected")
 
 
 def stored(folder):
@@ -177,6 +204,8 @@ def main():
     if not cases or set(cases) - {"one", "two"}:
         raise SystemExit("usage: replay_folders.py CASE...   CASE = one | two")
     rs.take(SHOW)
+    if "two" in cases:
+        added_time(os.environ.get("FOLDERS_READ_US", ""))
     timed = f"that two decks may read for more than {LIMIT_MS} ms in each second from a folder that is recorded"
     plain = "two decks that play from a folder that is recorded, and not how long they may read, for no read is made longer"
     what = [(named(), timed if READ_US else plain)] if "two" in cases else []

@@ -40,8 +40,6 @@ class Daemon(rs.Daemon):
             self.gate = mmap.mmap(f.fileno(), 16)
         more = dict(LD_PRELOAD=rx.WORK + "/slow_disk.so", SLOW_ROOT=self.slow, SLOW_SEE=self.slow, SLOW_GATE=self.dir + "/gate", SLOW_LOG=self.dir + "/calls",
                     SLOW_SPARE=self.slow + "/store/now")  # The show's own thread writes these; they are a case of the recorder's.
-        if rs.READ_US:
-            more["SLOW_READ"] = str(rs.READ_US)
         os.environ.update(more)
         try:
             super().launch()
@@ -124,7 +122,6 @@ def one(case):
             disk.join()
             d.stop()
             d.was_held(name, "all")
-            rs.were_longer(name, d, rs.READ_US, [(begun, begun + PLAY)])
             return pictures(case, d)
         time.sleep(0.5)
         done = lambda x: x[1] in ("completed", "failed", "cancelled", "Completed", "Failed", "Cancelled")
@@ -155,7 +152,6 @@ def one(case):
     if kind != "healthy":
         disk.join()
         d.was_held(name, kind)
-    rs.were_longer(name, d, rs.READ_US, [(begun, begun + PLAY)])
     calls = list(rs.shim_calls(d))
     for e in (first, third):
         synced = [end for op, _, _, end, path in calls if op == "sync" and f"/out/{e.name}.mp4" in path and ".json" not in path and ".edl" not in path]
@@ -203,7 +199,7 @@ def pictures(case, d):
 
 
 def main():
-    rs.take(os.environ.get("STALL_SHOW", ""), int(os.environ.get("STALL_READ_US", "0")))
+    rs.take(os.environ.get("STALL_SHOW", ""))
     judges = "exports, a cancel and the deck's pictures "
     holds = f"while the disk holds its {{}} for {STALL:g} s in every {EVERY:g} s"
     what = {"healthy": judges + "on a disk that is not held", "sync": judges + holds.format("flushes"), "all": "exports and a cancel, and not the pictures, " + holds.format("writes"),
