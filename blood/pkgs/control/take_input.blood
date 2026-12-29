@@ -6,6 +6,15 @@ namespace freemix.control
 priv fn take_input_plan(input: freemix.protocol.WireInputId, kind: Option<freemix.protocol.AutoTransitionKind>, duration_frames: u32,
     keep_preview: bool, show: freemix.engine.ShowState) -> Result<ControlCommandPlan, ControlRefusal> {
     let id = wire_input(input)?
+    // While a transition runs, the engine's Program is still the source that it leaves. `destination` names the one it goes to.
+    if show.switcher.mix(1) is .Some(main) && main.transition.is_some() {
+        if show.destination() is .Some(going) && going.desired_program == id && show.current_program() is .Some(shown) {
+            // It is going there already: accepted, and this command changes nothing.
+            return .Ok(ControlCommandPlan { commands: [.TakeInput { input: shown }] })
+        }
+        // Anything else, the source that it leaves too, is refused by the switcher: a transition is in progress.
+        return .Ok(ControlCommandPlan { commands: [.Cut] })
+    }
     if kind is .Some(effect) {
         return .Ok(ControlCommandPlan { commands: [.TakeWithTransition { input: id, kind: auto_transition_kind(effect), duration_frames }] })
     }
