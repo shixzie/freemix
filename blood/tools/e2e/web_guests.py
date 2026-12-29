@@ -1,5 +1,5 @@
 """The Guests page as an operator uses it. Every step is checked at the lobby itself."""
-import http.client, json, os, secrets, ssl, threading, time
+import http.client, itertools, json, os, secrets, ssl, threading, time
 import web_axe, web_cdp, web_daemon
 from web_cdp import Failed, check, story, wait
 
@@ -157,7 +157,8 @@ def run(browser, held):
         page.type(body)
         page.key("Enter")
     heard = lambda g: [m["body"] for m in g.chat]
-    # Every ten seconds the daemon folds the journal and keeps only the receipts, so it is read while the messages go.
+    # Every ten seconds the daemon folds the journal and keeps only the receipts, which have to say whom a message went to.
+    # It is read while the messages go too, for the words that no reading may have.
     logs = []
     def journal():
         with open(os.path.join(show.bundle, "journal", "journal.log")) as f:
@@ -192,11 +193,23 @@ def run(browser, held):
         lines += 1
     check("too many messages in ten seconds are refused, and the refused one stays in the field", lines < 6 and page.run(field) == "line %d" % lines, "after %d" % lines)
     wait("those that went out arrived, and no other", 10, lambda: heard(ana)[2:] == ["line %d" % n for n in range(lines)])
-    last = journal()
+    # The last reading comes after a fold that took both messages: until then their records stand there whole. The daemon
+    # folds together with an order, once ten seconds have gone, so there have to be orders.
+    names = itertools.count(1)
+    def folded():
+        show.ask("rename 2 Side %d" % next(names))
+        end = time.monotonic() + 1
+        while "Mutation" in journal():
+            if time.monotonic() > end:
+                return False
+            time.sleep(0.05)
+        return True
+    wait("the journal is folded", 40, folded)
+    last = logs[-1]
     words = ["guest_say_%d" % ana.id, "guest_say_group_1"]
     told = "read %d states; %s; in the last one: %s; it begins with sequence %s" % (len(logs), {w: sum(w in log for log in logs) for w in words},
         {w: w in last for w in words}, last[9:200].partition('"sequence":')[2].partition(",")[0])
-    check("the journal has the operator and whom they wrote to", all(any(w in log for log in logs) for w in words) and any("guest say result peer-" in log for log in logs), told)
+    check("the journal has the operator and whom they wrote to", all(w in last for w in words) and "guest say result peer-" in last, told)
     check("the journal never has the words", not any("on in ten" in log or "Stand by" in log for log in logs), told)
     check("speaking is left to the intercom", page.run("!!document.querySelector('#desk a[href^=\"/listen\"]')") and "On no intercom channel" in text(at(ana)))
 
