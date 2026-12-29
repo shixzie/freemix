@@ -117,10 +117,11 @@ def begun(pictures):
     return pictures[next((i for i, p in enumerate(pictures) if p), len(pictures)):]
 
 
-def in_order(pictures):
-    """Whether they are numbered pictures of the movie, each after the one before or held once more."""
+def in_order(pictures, behind=0):
+    """Whether they are numbered pictures of the movie, each after the one before or held once more. A picture that a slot held for some
+    ticks because its encoder was behind is followed by one that is as much further on."""
     got = [p[1] for p in pictures if p]
-    return len(got) == len(pictures) > 0 and all(0 <= b - a <= 2 for a, b in zip(got, got[1:])) and len(set(got)) > len(got) * 0.8
+    return len(got) == len(pictures) > 0 and all(0 <= b - a <= 2 + behind for a, b in zip(got, got[1:])) and len(set(got)) > len(got) * 0.8
 
 
 def left_out(judge, got):
@@ -131,6 +132,23 @@ def left_out(judge, got):
     return [(n, want.count(n), have.count(n)) for n in sorted(set(want + have)) if want.count(n) != have.count(n)]
 
 
+def alone(judge, got, rows):
+    """Of the numbers that `left_out` found, those that no repeat explains. A slot that is behind holds one picture for as many ticks as
+    it then leaves pictures out: in that stretch, whichever slot it was, as many are there too often as are missing. A picture that is
+    really missing spoils the sum. A stretch at an edge of the file may have its other half outside."""
+    odd, first, last = {n: have - want for n, want, have in rows}, min(p[1] for p in got), max(p[1] for p in got)
+    out, run, inside = [], [], False
+    # The first and the last number are never odd, so each stretch ends within the loop.
+    for n in sorted({p[1] for p in judge + got if p and first <= p[1] <= last}):
+        if n in odd:
+            run.append(n)
+            continue
+        if run and inside and n != last and sum(odd[m] for m in run):
+            out += run
+        run, inside = [], n != first
+    return out
+
+
 def held_back(rows):
     """Pictures that the slots repeated because an encoder was behind, by the daemon's own count. Each slot has its own encoder, so one
     can repeat where the other does not. The silent ones are ticks that the show skipped, which both repeat alike."""
@@ -139,20 +157,22 @@ def held_back(rows):
 
 def like_the_judge(judge, parts, files, room, behind):
     """The pictures of each file of slot 2 against those of slot 1. What lies between two files is `between`'s. A picture that a slot
-    repeated is there once too often, and the one in whose place it stands once too seldom: `behind` of each are excused."""
+    repeated is there once too often, and the one in whose place it stands once too seldom: `behind` of each are excused, side by side."""
     names = [os.path.relpath(path, room + "/..") for path in files]
-    check("the judge's own pictures are the show's, in order", in_order(begun(judge)), (len(begun(judge)), "without a number: %s" % unnumbered(begun(judge))[:6]))
+    check("the judge's own pictures are the show's, in order", in_order(begun(judge), behind), (len(begun(judge)), "without a number: %s" % unnumbered(begun(judge))[:6]))
     early = len(parts[0]) - len(begun(parts[0]))
     check("before the playlist b.mov has no more pictures than the judge", early <= len(judge) - len(begun(judge)), (early, len(judge) - len(begun(judge))))
     firsts = [begun(p)[:1] for p in (judge, parts[0])]
     check("b.mov begins with the picture that the judge begins with", all(firsts) and abs(firsts[0][0][1] - firsts[1][0][1]) <= behind, (firsts, "repeated: %d" % behind))
-    wrong = []
+    wrong, single = [], []
     for name, got in zip(names, [begun(parts[0])] + parts[1:]):
-        if check("%s: its pictures are the show's, in order" % name, in_order(got), (len(got), "without a number: %s" % unnumbered(got)[:6])):
-            wrong += [(name,) + row for row in left_out(judge, got)]
+        if check("%s: its pictures are the show's, in order" % name, in_order(got, behind), (len(got), "without a number: %s" % unnumbered(got)[:6])):
+            rows = left_out(judge, got)
+            wrong += [(name,) + row for row in rows]
+            single += [(name, n) for n in alone(judge, got, rows)]
     less, more = (sum(max(0, sign * (want - have)) for _, _, want, have in wrong) for sign in (1, -1))
     check("inside the files no picture of the judge is missing or there too often, but for those that the daemon tells as repeated",
-          less <= behind and more <= behind, "missing %d, too often %d, repeated %d%s" % (less, more, behind, ", (file, number, judge, file's): %s" % wrong[:6] if wrong else ""))
+          less <= behind and more <= behind and not single, "missing %d, too often %d, repeated %d%s" % (less, more, behind, ", (file, number, judge, file's): %s" % wrong[:6] if wrong else "") + ("; no repeat explains %s" % single[:6] if single else ""))
 
 
 def session_rows(folders):
