@@ -54,7 +54,7 @@ priv fn refusal_list(text: str) -> RefusalList fails { Invalid } {
 
 /// One line of the list, as its head explains it.
 priv fn refusal_row(mut list: RefusalList, c: Vec<str>, line: u64) fails { Invalid } {
-    if c.any { cell => cell.trim().is_empty() } { fail Invalid { detail: "${REFUSALS_LIST}:${line}: an empty field" } }
+    if c.any({ cell => cell.trim().is_empty() }) { fail Invalid { detail: "${REFUSALS_LIST}:${line}: an empty field" } }
     let named = list.pages.any { p => c.len() > 1 && p.name == c[1] }
     match c[0] {
         "dir" if c.len() == 2 => list.dirs.push(c[1].clone()),
