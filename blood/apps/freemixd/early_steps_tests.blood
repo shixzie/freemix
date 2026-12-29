@@ -309,7 +309,7 @@ test "early cue steps: a MIDI key pressed before a step that comes before it doe
     }
 }
 
-test "early cue steps: a key of a control surface is carried out although somebody else has changed the show while it was held" {
+test "early cue steps: a key of a control surface is carried out although somebody else changes the show on every picture" {
     let surfaces = su_config()?
     provide { SuWire, SuCables, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, LaneByHand } {
         let project = est_project(.Take { input: est_input(3) })?
@@ -325,15 +325,16 @@ test "early cue steps: a key of a control surface is carried out although somebo
                 }
                 let disk = freemix.persistence.JournalWriter.new()
                 freemix.persistence.JournalLane.begin()
-                // No list runs. An edit waits for the disk, and the key is pressed.
+                // No list runs. An edit waits for the disk, the key is pressed, and other edits follow.
                 assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("Other"))) is .Err(.Pending)
                 SuMidi.play(b"\x90\x3D\x7F\x90\x3D\x00")
                 for frame in 21..=23u64 {
                     let _ = DaemonMaintenance.tick(frame, frame * 33)
                     ControlSurface.poll_once(frame * 33)
+                    if frame < 23 { assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("Other ${frame}"))) is .Err(.Pending) }
                     est_settle(mut disk)
                 }
-                assert DaemonMaintenance.revision() == 2 && ls_level(ll_strip(2)).muted
+                assert DaemonMaintenance.revision() == 4 && ls_level(ll_strip(2)).muted
                 freemix.persistence.JournalLane.close()
                 freemix.persistence.JournalLane.end()
             }
