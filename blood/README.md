@@ -248,7 +248,7 @@ dist/freemixd serve studio.freemix --sim --port 19090 --diagnostic-stop-after 10
 # secrets, host names and key-like words masked. Read a bundle before you send it.
 # While a saved list of blocked chat authors is unread, each approval leaves a line on the daemon's standard error:
 # "freemixd: social: TIME: principal-N approved message ID of SOURCE ...". An installed daemon's is in
-# `journalctl -u freemix`. The support bundle leaves these lines out.
+# `journalctl -u freemix`, or `journalctl --user -u freemix` for the service of one user. The support bundle leaves these lines out.
 # While it is running, from another shell with the same variables:
 #   curl -H "Authorization: Bearer $FREEMIX_OPERATOR_TOKEN" http://127.0.0.1:19090/api/status
 #   dist/freemix-studio --url http://127.0.0.1:19090
