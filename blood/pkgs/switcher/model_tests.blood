@@ -8,6 +8,20 @@ priv fn push_invariants(s: SwitcherState, mut broken: Vec<verify.FailureId>) {
     }
 }
 
+/// How a search ended, in words, so that a red test says whether it met a counterexample or only its bound.
+priv fn ended<A>(verdict: verify.Proof<A>) -> str {
+    match verdict {
+        .Proved { .. } => "proved",
+        .Bounded { states, edges, depth, .. } => "stopped at its bound: states=${states} edges=${edges} depth=${depth}",
+        .Sampled { .. } => "sampled only",
+        .Violated { id, detail, .. } => match id.kind {
+            .Custom(name) => "violated ${name}: ${detail}",
+            _ => "violated: ${detail}",
+        },
+        .Unknown { detail, .. } => "unknown: ${detail}",
+    }
+}
+
 priv fn applied_or_none(next: SwitcherOutcome) -> Option<SwitcherState> {
     match next.result {
         .Applied { .. } => .Some(next.state.clone()),
@@ -454,26 +468,27 @@ impl verify.Named<StingerAct> for StingerModel {
 test "model: mix bank transitions, T-bar, and routing cycles preserve invariants" {
     let sp = verify.spec<MixModel, SwitcherState, MixAct>(MixModel {})
     let found = sp.try_explore(.{ name: "switcher-mix", max_states: .Some(50_000) })
-    assert found.verdict is verify.Proof.Proved { .. }
+    assert ended(found.verdict) == "proved"
 }
 
 test "model: fade-to-black and overlay FIFO channels preserve invariants" {
     let sp = verify.spec<AuxModel, SwitcherState, AuxAct>(AuxModel {})
-    // 92,520 states: a fade that turns round starts at the opacity of now, so channel 2 can stand at almost any opacity.
+    // 92,520 states = 90 states of the rest x (511 x 2 + 6) of channel 2. The 2 is the length of its fade in frames: one
+    // that turns round starts at the opacity of now, so the channel is met at all 256 opacities, in both directions.
     let found = sp.try_explore(.{ name: "switcher-aux", max_states: .Some(150_000) })
-    assert found.verdict is verify.Proof.Proved { .. }
+    assert ended(found.verdict) == "proved"
 }
 
 test "model: logical outputs, streams, and recorders preserve invariants" {
     let sp = verify.spec<RouteModel, SwitcherState, RouteAct>(RouteModel {})
     let found = sp.try_explore(.{ name: "switcher-route", max_states: .Some(50_000) })
-    assert found.verdict is verify.Proof.Proved { .. }
+    assert ended(found.verdict) == "proved"
 }
 
 test "model: stinger preload and playback phases preserve invariants" {
     let sp = verify.spec<StingerModel, SwitcherState, StingerAct>(StingerModel {})
     let found = sp.try_explore(.{ name: "switcher-stinger", max_states: .Some(50_000) })
-    assert found.verdict is verify.Proof.Proved { .. }
+    assert ended(found.verdict) == "proved"
 }
 
 // ---------------------------------------------------------------------------
@@ -785,16 +800,16 @@ impl verify.Sut<ConformState, ConformAct> for DriftSut {
 test "conformance: compact spec matches the real switcher reducer on every edge" {
     let sp = verify.spec<ConformModel, ConformState, ConformAct>(ConformModel {})
     let found = sp.try_explore(.{ name: "switcher-conform", max_states: .Some(50_000) })
-    assert found.verdict is verify.Proof.Proved { .. }
+    assert ended(found.verdict) == "proved"
     let sut: RealSwitcherSut = RealSwitcherSut { state: conform_real_init() }
     let result: verify.Proof<ConformAct> = sp.try_conform(found.space, mut sut, .{ name: "switcher-conform" })
-    assert result is verify.Proof.Proved { .. }
+    assert ended(result) == "proved"
 }
 
 test "conformance: a drifting observer is caught on its shortest edge" {
     let sp = verify.spec<ConformModel, ConformState, ConformAct>(ConformModel {})
     let found = sp.try_explore(.{ name: "switcher-drift", max_states: .Some(50_000) })
-    assert found.verdict is verify.Proof.Proved { .. }
+    assert ended(found.verdict) == "proved"
     let sut: DriftSut = DriftSut { state: conform_real_init(), drift: false }
     let result: verify.Proof<ConformAct> = sp.try_conform(found.space, mut sut, .{ name: "switcher-drift" })
     match result {
