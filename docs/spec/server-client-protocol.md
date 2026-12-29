@@ -6047,6 +6047,12 @@ implementation). Each part adds its sentence here when it lands.
   `desired_program` names the destination from the start of a transition, and
   `realized_program` changes when the transition swaps the pictures.
 
+Protocol 2.202 adds one word:
+
+- A row of `recorded` in `replay_status` may have `stopped` `clock_jumped`
+  (OR-016). A client of 2.201 refuses a word that it does not know, so 2.201 is
+  refused.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 
