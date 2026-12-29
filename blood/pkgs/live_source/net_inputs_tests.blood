@@ -113,6 +113,8 @@ test "net inputs: MPEG-TS over RTP and over TCP plays, says why it stopped, and 
             let got = collect(id, 25, 30_000)?
             assert all_came(got, 25, id, first)?
             assert "${kind} ${got.ticks} ${got.images}" == "${kind} 25 25" && got.loud > 15
+            // The loss itself begins the next generation, so it is read before it.
+            let before = Sources.status(id)?.generation
             freemix.process.Processes.abort(first)?
             // UDP says nothing of a sender that is gone, and a TCP connection does.
             let until = std.sys.Clock.now() + 12_000 * NS_PER_MS
@@ -123,7 +125,6 @@ test "net inputs: MPEG-TS over RTP and over TCP plays, says why it stopped, and 
                 if Sources.status(id)?.state is .Recovering { error, .. } { why = .Some(error) }
             }
             if kind == "rtp" { assert why == .Some(.Stalled) } else { assert why == .Some(.Disconnected) || why == .Some(.Unreachable) }
-            let before = Sources.status(id)?.generation
             let second = background("ffmpeg", args, root)?
             let more = collect(id, 25, 30_000)?
             assert all_came(more, 25, id, second)?
