@@ -49,14 +49,23 @@ def film_parts(path):
     return [row["path"] for row in film_rows(path)]
 
 
+# What a person does next. The manifest cannot tell a busy machine from a daemon that starves its encoder.
+BEHIND = "the encoder fell behind: the machine was too busy, or the daemon starved it; repeat on a quiet machine"
+WORDS = {"next_file": BEHIND, "fell_behind": BEHIND, "ffmpeg_exited": "the encoder ended by itself; see the daemon's log"}
+
+
+def in_words(reason):
+    return "%s (%s)" % (reason, WORDS[reason]) if reason in WORDS else str(reason)
+
+
 def film_fault(path):
     film, name = film_rows(path), os.path.basename(os.fspath(path))
     if len(film) > 1:
         return "%s is one of %d files of its recording, so no judge of one file is right: %s; the first ended with %s" % (
-            name, len(film), ", ".join(os.path.basename(row["path"]) for row in film), film[0]["reason"])
+            name, len(film), ", ".join(os.path.basename(row["path"]) for row in film), in_words(film[0]["reason"]))
     # No reason yet, or `interrupted`: the daemon was killed, and the script knows that.
     if film[0]["reason"] not in (None, "stopped", "interrupted"):
-        return "%s ended with %s and not with a stop, so it lacks a part of the show" % (name, film[0]["reason"])
+        return "%s ended with %s and not with a stop, so it lacks a part of the show" % (name, in_words(film[0]["reason"]))
     return ""
 
 

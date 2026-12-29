@@ -1,8 +1,8 @@
 """The cases of unsafe_disk.sh.
 
 "The start tells ... once" is counted as soon as the lines are in the log, while the daemon still runs, and that is meant: it is a claim about the
-start alone. Counted after the daemon's end it would also cover the export and the saved surface file, about which it says nothing. What must
-never stand in a log is another matter, and is judged after the end (daemon_log.py)."""
+start alone. Counted after the daemon's end it would also cover the export and the saved surface file, about which it says nothing. A line that
+must NOT be there is another matter: it can still be on its way, so it is looked for again after the daemon's end (daemon_log.py)."""
 import json, os, shutil, subprocess, sys, time
 
 sys.path.insert(0, "tools/e2e")
@@ -116,6 +116,10 @@ def case(kind, place):
     if kind != "msdos":
         check(f"{kind}: the file is whole", len([x for x in rx.pictures(f"{out}/one.mp4") if x]) >= 50, sorted(os.listdir(out)))
     check(f"{kind}: the daemon ends in order", d.stop() == 0)
+    said = open(d.log, encoding="utf-8", errors="replace").read()
+    for safe, folder in ((links or swaps, out), (swaps, place)):
+        if safe:
+            check(f"{kind}: nothing was ever said against {folder}", f"{folder}: {UNSAFE}" not in said)
     for tag, text in (("en", UNSAFE), ("es", "este disco no puede sustituir un archivo con seguridad"), ("ar", "لا يستطيع هذا القرص استبدال ملف بأمان")):
         r = subprocess.run([BIN + "/freemix-cli", "--lang", tag, "--locale-dir", "locale", "doctor", "--state-dir", place], capture_output=True, text=True)
         check(f"{kind}: doctor, {tag}", (text in r.stdout) == (not swaps), [x for x in r.stdout.split("\n") if place in x or text[:12] in x])

@@ -884,6 +884,12 @@ class ProgramFilm(unittest.TestCase):
             self.session("1", 1, ("air.mkv", 1, 1, why))
             self.assertEqual(bool(self.film.film_fault(os.path.join(self.dir, "air.mkv"))), wrong, why)
 
+    def test_the_reason_comes_with_what_to_do(self):
+        for why, words in (("next_file", "repeat on a quiet machine"), ("fell_behind", "repeat on a quiet machine"), ("ffmpeg_exited", "see the daemon's log"), ("low_space", "low_space")):
+            for rows in ([("air.mkv", 1, 1, why)], [("air.mkv", 1, 1, why), ("air-002.mkv", 1, 2, "stopped")]):
+                self.session("1", 1, *rows)
+                self.assertRegex(self.film.film_fault(os.path.join(self.dir, "air.mkv")), why + ".*" + words if words != why else why)
+
     def test_the_order_is_that_of_the_takes_and_a_file_that_is_gone_is_a_failure(self):
         self.session("1", 1, ("air-002.mkv", 1, 2, "stopped"), ("air.mkv", 1, 1, "next_file"))
         self.assertEqual(self.parts("air.mkv"), ["air.mkv", "air-002.mkv"])

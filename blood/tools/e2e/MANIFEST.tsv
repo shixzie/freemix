@@ -199,7 +199,7 @@ replay_vmx.sh	freemixd,freemix-cli	-	900	IN-019,OR-016	replay	check	quiet
 replay_vmx_long.sh	freemixd,freemix-cli	-	900	OR-016	replay	check	quiet
 restart_daemon.sh	freemixd,freemix-cli	peer:mediamtx	240	OR-001,OR-004,OR-007	daemon	check	quiet
 schedule_late.sh	freemixd,freemix-cli	-	300	OR-015	schedule	check	-
-stinger_paging.sh	freemixd,freemix-cli	-	50	SW-003	switcher	check	-
+stinger_paging.sh	freemixd,freemix-cli	-	50	SW-003	switcher	check	quiet
 stinger_replay.sh	freemixd,freemix-cli	peer:mediamtx	900	SW-003,OR-013	switcher	check	quiet,cores32
 vet_daemon.sh	freemixd,freemix-cli	-	80	-	hostile	check	-
 confine_hostile.sh	freemix-confine-probe	-	60	-	hostile	check	root
