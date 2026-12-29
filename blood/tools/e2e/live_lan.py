@@ -6,13 +6,16 @@ that keeps up and for the sum of all, 15 % for the slow one, whose segment is st
 it to the system.
 
 seats: over loopback the system takes a whole segment at once from the daemon, however slowly the client reads. With small
-packets and a small receive buffer it cannot, so the daemon sees the slow client's bytes move for as long as it reads."""
-import http.client, json, os, re, signal, socket, subprocess, sys, threading, time
+packets and a small receive buffer it cannot, so the daemon sees the slow client's bytes move for as long as it reads.
+
+page: Program shows noise first and then one colour. How long the browser goes on showing noise after the cut is the delay."""
+import http.client, json, os, re, signal, socket, subprocess, sys, threading, time, urllib.request
 
 BIN, WORK, OPERATOR, VIEWER = (os.environ[k] for k in ("FM_BIN", "FM_WORK", "OPERATOR", "VIEWER"))
 SECONDS = int(os.environ.get("FM_SECONDS", "40"))
 MODE = sys.argv[1]
-PLACES = {"rates": 4, "seats": 32}[MODE]
+PLACES = {"rates": 4, "seats": 32, "page": 4}[MODE]
+PIN = "48261507" if MODE == "page" else ""
 SLOW = 0.45                                     # of the stream's own rate
 stop = threading.Event()
 
@@ -57,8 +60,8 @@ class Viewer(threading.Thread):
         finally:
             c.close()
 
-    def join(self):
-        status, body, headers = self.ask("POST", "/v1/live/session", "pin=")
+    def join(self, pin=PIN):
+        status, body, headers = self.ask("POST", "/v1/live/session", "pin=" + pin)
         if status == 204:
             self.cookie = headers["Set-Cookie"].split(";")[0]
         return status, body
@@ -347,6 +350,169 @@ def seats(line, rows, text):
     return tuple(crowd) + (slow, late), text
 
 
+# What a person at the browser sees. `spread` is how far the brightest and the darkest place of the picture lie apart.
+LOOK = """(()=>{const v=document.getElementById('v'),q=v.getVideoPlaybackQuality();let spread=-1;
+if(v.videoWidth){const c=document.createElement('canvas');c.width=64;c.height=36;const g=c.getContext('2d');g.drawImage(v,0,0,64,36);
+const d=g.getImageData(0,0,64,36).data;let a=255,b=0;for(let i=0;i<d.length;i+=4){a=Math.min(a,d[i]);b=Math.max(b,d[i])}spread=b-a}
+return {at:v.currentTime,wide:v.videoWidth,high:v.videoHeight,frames:q.totalVideoFrames,spread,hidden:v.hidden,said:document.getElementById('m').textContent,form:!document.getElementById('f').hidden}})()"""
+
+
+class Known:
+    """Only so that its cookie is looked for in what the daemon says."""
+
+    def __init__(self, cookie):
+        self.cookie = cookie
+
+
+def cut():
+    """To Preview, where the one colour waits."""
+    q = urllib.request.Request("http://127.0.0.1:%d/api/switch/cut" % HTTP, data=b'{"idempotency_key":"lan-cut"}', method="POST",
+                               headers={"Authorization": "Bearer " + OPERATOR, "Content-Type": "application/json"})
+    urllib.request.urlopen(q, timeout=10).read()
+
+
+class Holders:
+    """Eighty connections from twenty addresses that never ask for anything. One that ends is opened again."""
+
+    def __init__(self):
+        self.done, self.opened, self.early = threading.Event(), 0, 0
+        self.threads = [threading.Thread(target=self.hold, args=("127.0.3.%d" % (1 + n % 20),), daemon=True) for n in range(80)]
+        for t in self.threads:
+            t.start()
+
+    def hold(self, address):
+        while not self.done.is_set():
+            s, began = socket.socket(), None
+            try:
+                s.bind((address, 0))
+                s.settimeout(1)
+                s.connect(("127.0.0.1", LAN))
+                began = time.monotonic()
+                self.opened += 1
+                while not self.done.is_set():
+                    try:
+                        if not s.recv(100):
+                            break
+                    except socket.timeout:
+                        continue
+                # The daemon waits 5 s for a request. Sooner means that the place was needed.
+                self.early += not self.done.is_set() and time.monotonic() - began < 4
+            except OSError:
+                self.early += began is not None
+            finally:
+                s.close()
+            self.done.wait(0.2)
+
+    def stop(self):
+        self.done.set()
+        for t in self.threads:
+            t.join(5)
+
+
+def page(line, rows, text):
+    """The viewer page in a real Chromium: a wrong PIN, the right one, the picture and its delay, and then many addresses."""
+    import web_cdp
+    browser = web_cdp.Browser()
+    try:
+        return page_story(browser, web_cdp)
+    except web_cdp.Failed as why:
+        check("the browser's part", False, why)
+    finally:
+        browser.close()
+
+
+def page_story(browser, web_cdp):
+    first = browser.page(browser.context(), 800, 600, False)
+    look = lambda p=first: p.safe(LOOK) or {}
+    until = lambda name, seconds, ready, p=first: web_cdp.wait(name, seconds, lambda: ready(look(p)), 0.05)
+    first.open("http://127.0.0.1:%d/?lang=en" % LAN)
+    until("the page asks for the PIN", 10, lambda s: s.get("form") and s["said"] == "Enter the PIN to watch." and s["hidden"])
+    first.type("11111111")
+    first.press("#watch")
+    until("a wrong PIN is refused in words", 10, lambda s: s.get("said") == "That PIN is not right.")
+    s = look()
+    media = [u for _, _, u in first.requests if "/live/" in u and "/v1/" not in u]
+    check("a wrong PIN is refused, and the page asks again without a picture", s["form"] and s["hidden"] and not media, s)
+    r = status()
+    check("and nobody watches", r[1]["viewers"] == "0", r[3].splitlines()[0])
+
+    first.type(PIN)
+    first.press("#watch")
+    until("the right PIN shows the picture", 30, lambda s: s.get("frames", 0) > 0 and not s["hidden"] and s["spread"] > 60)
+    a = look()
+    time.sleep(10)
+    b = look()
+    check("the picture plays on: at least 8 s of it and 200 pictures in 10 s", b["at"] - a["at"] >= 8 and b["frames"] - a["frames"] >= 200 and b["wide"] == 640 and b["high"] == 360 and b["said"] == "",
+          "%.1f s, %d pictures, %dx%d, %r" % (b["at"] - a["at"], b["frames"] - a["frames"], b["wide"], b["high"], b["said"]))
+    wait("one viewer watches", 10, lambda s: s[1].get("viewers") == "1")
+    cut()
+    began = time.monotonic()
+    until("the browser shows the new picture", 30, lambda s: 0 <= s.get("spread", -1) < 12)
+    took = time.monotonic() - began
+    check("a cut on Program is seen in the browser after 15 s at most, and not at once", 0.5 < took <= 15, "%.1f s" % took)
+
+    # Somebody who knows the PIN, before the strangers come.
+    friend = Viewer(1)
+    check("a friend knows the PIN", friend.join()[0] == 204)
+    other = browser.page(browser.context(), 800, 600, False)
+    other.open("http://127.0.0.1:%d/?lang=en" % LAN)
+    said = ""
+    for _ in range(6):
+        until("the page asks for the PIN", 10, lambda s: s.get("form") and s["said"], other)
+        before = len(other.responses), sum(m == "POST" for _, m, _ in other.requests)
+        other.type("22222222")
+        other.press("#watch")
+        web_cdp.wait("an answer", 10, lambda: sum(m == "POST" for _, m, _ in other.requests) > before[1])
+        time.sleep(0.5)
+        said = look(other).get("said", "")
+        if said.startswith("Too many"):
+            break
+    m = re.match(r"Too many wrong PINs\. Seconds to wait: (\d+)$", said)
+    check("after five wrong PINs the page says how long to wait", m and 50 <= int(m[1]) <= 60, said)
+
+    # Each address tries twice, so that none of them is locked out by itself.
+    tried, got = 0, None
+    for n in range(1, 41):
+        v = Viewer(n)
+        v.address = "127.0.2.%d" % n
+        for _ in range(2):
+            got = v.ask("POST", "/v1/live/session", "pin=33333333")
+            tried += got[0] == 401
+        if got[0] == 429:
+            break
+    check("all addresses together get 60 wrong PINs a minute", got[0] == 429 and 50 <= tried <= 56, "%d more after six or so, then %d" % (tried, got[0]))
+    stranger = Viewer(9)
+    got = stranger.ask("POST", "/v1/live/session", "pin=" + PIN)
+    check("then a new address is not asked, whatever its PIN", got[0] == 429 and 1 <= int(got[2]["Retry-After"]) <= 60, (got[0], got[2]["Retry-After"]))
+    check("and a friend who knew the PIN gets in", Viewer(1).join()[0] == 204)
+    _, line, _, text = wait("the status counts the wrong PINs", 10, lambda s: int(s[1].get("wrong_pins", 0)) >= 55)
+    saw = text
+
+    holders = Holders()
+    time.sleep(3)
+    a, answers = look(), []
+    began = time.monotonic()
+    while time.monotonic() < began + 10:
+        t = time.monotonic()
+        try:
+            code = Viewer(20).ask("GET", "/")[0]
+        except (OSError, http.client.HTTPException) as e:
+            code = repr(e)
+        answers.append((code, time.monotonic() - t))
+        time.sleep(0.5)
+    b = look()
+    holders.stop()
+    good = [t for code, t in answers if code == 200 and t < 2]
+    check("the eighty silent connections were real, and the daemon ended some to make room", holders.opened > 100 and holders.early > 20, "%d opened, %d ended early" % (holders.opened, holders.early))
+    check("a new viewer still reaches the page", len(good) == len(answers), [x for x in answers if x[0] != 200 or x[1] >= 2][:3] or "%d of %d, at most %.2f s" % (len(good), len(answers), max(good)))
+    check("and the one who watches goes on", b["at"] - a["at"] >= 8 and b["said"] == "", "%.1f s, %r" % (b["at"] - a["at"], b["said"]))
+    faults = [m for p in (first, other) for m in p.logs if m[0] != "network"] + [s for p in (first, other) for s in p.seen if "csp" in s]
+    check("no script error and nothing against the page's own policy", not faults, faults[:3])
+    cookies = [c for p in (first,) for c in p.call("Network.getCookies")["cookies"]]
+    check("the browser holds a cookie that scripts cannot read", cookies and all(c["httpOnly"] and c["sameSite"] == "Strict" for c in cookies), [c["name"] for c in cookies])
+    return tuple([friend] + [Known("%s=%s" % (c["name"], c["value"])) for c in cookies]), saw
+
+
 bundle = WORK + "/show.freemix"
 subprocess.run([BIN + "/freemix-cli", "new", bundle], check=True, stdout=subprocess.DEVNULL)
 os.makedirs(bundle + "/assets")
@@ -358,7 +524,9 @@ p = whole["project"]
 next(i for i in p["inputs"] if i["id"]["value"] == 1)["kind"] = {"Media": {"asset_uri": "asset://noise.mp4"}}
 p["main_mix"] = {"desired_program": {"value": 1}, "desired_preview": {"value": 2}}
 p["settings"]["video"]["dims"] = {"width": 640, "height": 360}
-p["live_lan"] = {"enabled": True, "source": None, "max_viewers": PLACES, "pin": None}
+p["live_lan"] = {"enabled": True, "source": None, "max_viewers": PLACES, "pin": PIN or None}
+if MODE == "page":
+    next(i for i in p["inputs"] if i["id"]["value"] == 2)["kind"] = "Color"
 with open(bundle + "/project.json", "w") as f:
     json.dump(whole, f)
 held = [socket.socket() for _ in range(3)]
@@ -372,7 +540,7 @@ daemon = subprocess.Popen([BIN + "/freemixd", "serve", bundle, "--port", str(HTT
                           stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=dict(os.environ, FREEMIX_OPERATOR_TOKEN=OPERATOR, FREEMIX_VIEWER_TOKEN=VIEWER))
 try:
     _, line, rows, text = wait("LiveLAN goes live", 90, lambda s: s[1].get("state") == "live")
-    watched, saw = {"rates": rates, "seats": seats}[MODE](line, rows, text)
+    watched, saw = {"rates": rates, "seats": seats, "page": page}[MODE](line, rows, text)
 finally:
     stop.set()
     daemon.send_signal(signal.SIGTERM)
@@ -385,5 +553,5 @@ check("the daemon ends cleanly", code == 0, code)
 log.close()
 said = saw + open(WORK + "/log").read()
 secrets = [v.cookie.split("=")[1] for v in watched]
-check("no status, answer or log line has a viewer's address or cookie", "127.0.1." not in said and not any(s in said for s in secrets))
+check("no status, answer or log line has a viewer's address or cookie, or the PIN", not re.search(r"127\.0\.[1-9]\.", said) and (not PIN or PIN not in said) and not any(s in said for s in secrets))
 print("live_lan %s: all checks passed" % MODE)

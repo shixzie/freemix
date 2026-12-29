@@ -180,6 +180,7 @@ slides_daemon.sh	freemixd,freemix-cli	-	900	IN-009	playback	check	quiet
 delay_daemon.sh	freemixd,freemix-cli	-	900	IN-022	playback	check	quiet
 live_lan.sh	freemixd,freemix-cli	-	900	OR-017	outputs	check	quiet
 live_lan.sh seats	freemixd,freemix-cli	-	900	OR-017	outputs	check	-
+live_lan.sh page	freemixd,freemix-cli	chromium	900	OR-017	outputs	check	chromium
 delay_load.sh	freemixd,freemix-cli	-	900	IN-022	performance	bench	quiet
 ltc_tools.sh	-	gcc,libsndfile1-dev,ltc-tools-source	30	-	timecode	survey	-
 ltc_files.sh	freemix-ltc-probe	-	40	SW-013	timecode	check	-
