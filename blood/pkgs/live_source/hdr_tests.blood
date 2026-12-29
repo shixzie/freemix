@@ -89,7 +89,7 @@ priv fn end_table(child: u64, data: Vec<u8>, code: u8 = 0, said: str = "") needs
     let args = ScreenScript.args(child)
     let file: str = args[args.len() - 1].clone()
     assert file.starts_with("file:/tmp/freemix-hdr-") && args.contains("-n") && args.contains("rgb48le")
-    if !data.is_empty() { std.sys.Fs.write(file[5..], data)? }
+    if !data.is_empty() { std.sys.Fs.write(file[5..].clone(), data)? }
     ScreenScript.finish(child, said, code)
     for _ in 0..3 { Sources.poll(0) }
 }
