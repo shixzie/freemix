@@ -430,7 +430,8 @@ priv fn stall_story(mut w: Worker) -> Vec<str>
     show_goes_on(mut w, 0, 5, 20)
     DiskGate.shut(second_disk(), .All)
     show_goes_on(mut w, 5, 13, 100)
-    see(mut wrong, DiskGate.held() == 1, "the disk stands still")
+    // A picture, and the end mark of the segment before it, which the writer flushes.
+    see(mut wrong, gate_holds_calls(2), "the disk stands still for both: ${DiskGate.held()}")
     DiskGate.open_all()
     show_goes_on(mut w, 13, 20, 20)
     see(mut wrong, stored_in_time(mut w, 0, 20, 5_000) && stored_in_time(mut w, 1, 20, 5_000), "both have all")
@@ -554,16 +555,18 @@ priv fn stop_story(mut w: Worker) -> Vec<str>
     needs { ReplayDesk, ReplayFeed, CameraLanes, DiskGate, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
     let wrong: Vec<str> = []
     show_goes_on(mut w, 0, 5, 20)
-    see(mut wrong, stored_in_time(mut w, 1, 5, 5_000), "both are recorded")
+    see(mut wrong, stored_in_time(mut w, 0, 5, 5_000) && !did(mut w, .SaveLast { seconds: 1, name: "early", angles: [cam(1)] }), "half a second holds no whole one")
+    show_goes_on(mut w, 5, 12, 20)
+    see(mut wrong, stored_in_time(mut w, 0, 12, 5_000) && stored_in_time(mut w, 1, 12, 5_000), "both are recorded")
     see(mut wrong, did(mut w, .SaveLast { seconds: 1, name: "goal", angles: [cam(1)] }), "an event is saved")
     DiskGate.shut(second_disk(), .All)
-    show_goes_on(mut w, 5, 35, 0)
+    show_goes_on(mut w, 12, 42, 0)
     let began = std.sys.Clock.now()
     // Whether this counts as a success is not the question here, but that it ends.
     if (try stop_worker_beside(mut w)).is_err() { ReplayFeed.fault("not all is safe") }
     see(mut wrong, std.sys.Clock.now() - began < 15_000_000_000, "the store is closed in time")
     see(mut wrong, CameraLanes.hanging() == [1u64].to_vec(), "the disk still hangs, and nobody waited")
-    see(mut wrong, ReplayDesk.health().cameras[0].stored == 35, "the other camera's queue is written out: ${ReplayDesk.health().cameras[0].stored}")
+    see(mut wrong, ReplayDesk.health().cameras[0].stored == 42, "the other camera's queue is written out: ${ReplayDesk.health().cameras[0].stored}")
     wrong
 }
 
@@ -573,7 +576,7 @@ test "camera lanes: a disk that begins to hang in the drain costs the other came
         for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
         assert beside_lanes(.Stop, two_disks()) == "[]"
         let back = freemix.replay_io.mount_replay(two_disks().store)?
-        assert frames_of_camera(back.store, 1) == 35 && frames_of_camera(back.store, 2) >= 5 && back.store.state.events.events.len() == 1
+        assert frames_of_camera(back.store, 1) == 42 && frames_of_camera(back.store, 2) >= 12 && back.store.state.events.events.len() == 1
     }
 }
 
@@ -582,6 +585,8 @@ priv fn eight_dirs() -> Vec<str> { ["/d1", "/d2", "/d3", "/d4", "/d5", "/d6", "/
 priv fn eight_disks() -> LiveReplayConfig {
     let c = test_config("/t")
     c.drain_ms = 200
+    // Two segments for each of eight cameras.
+    c.store.max_bytes = 64_000_000
     c.store.cameras = []
     for dir in eight_dirs() {
         let camera = cam(c.store.cameras.len() + 1)
@@ -612,9 +617,12 @@ priv fn stop_of_eight_story(mut w: Worker) -> Vec<str>
 
 test "camera lanes: three of eight disks hang at the stop, and the store closes in time with all pictures of the five others" {
     let c = eight_disks()
+    let small = c.clone()
+    small.store.max_bytes -= 1
     provide { std.tasks.PoolTasks, std.sys.Clock.Live, std.sys.MemFs, NoSinks, DiskGate.Live, freemix.live_sink.Volume.Unavailable, CameraLanes.Live(8),
         ReplayDesk.Live(c.clone()) } {
         for dir in eight_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        assert (try mount_worker(small)) is .Err(e) && "${e}".contains("two segments per camera")
         assert beside_lanes(.StopOfEight, c) == "[]"
         let back = freemix.replay_io.mount_replay(c.store)?
         for n in [1u64, 3, 4, 6, 7] { assert frames_of_camera(back.store, n) == 25 }
