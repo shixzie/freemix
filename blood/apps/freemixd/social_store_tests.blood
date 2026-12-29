@@ -290,10 +290,84 @@ test "social pictures: a start that is too busy to check them keeps their files,
         provide { VtBad(.Picture, .TooSlow), SocialDesk.Live(launch) } {
             assert sst_changed("x-slow", resume_social(SST_ROOT, launch).get()?) == 1
         }
-        // A folder under the name of a picture is none that we wrote.
+        // A file that others may open and one that is too long are none that we wrote.
+        let good = sst_files()[0].clone()
+        provide { Vetting.Off } {
+            assert (try social_store_picture(folder, good)) is .Ok(.Some(_))
+            let odd: Vec<(u16, u64)> = [(0o100644, 0), (0o100600, SOCIAL_STORE_FILE_BYTES)]
+            for (mode, more) in odd {
+                provide { SstOdd(mode, more) } { assert (try social_store_picture(folder, good)) is .Ok(.None) }
+            }
+        }
+        // Nor is a folder, or a link, even to a good one.
         let other = std.text.repeat("a", 64)
         std.sys.Fs.make_dir_all(freemix.persistence.join_path(folder, "${other}.png"))?
-        provide { Vetting.Off } { assert (try social_store_picture(folder, other)) is .Ok(.None) }
+        let link = std.text.repeat("b", 64)
+        std.sys.Fs.symlink(freemix.persistence.join_path(folder, "${good}.png"), freemix.persistence.join_path(folder, "${link}.png"))?
+        provide { Vetting.Off } { for name in [other, link] { assert (try social_store_picture(folder, name)) is .Ok(.None) } }
+    }
+}
+
+/// Saves a desk with `n` approved messages and a picture of each. Their keys, in the order of the file.
+priv fn sst_many(n: u64) -> Vec<str> needs { SocialDesk, std.sys.Fs } fails { SocialRefusal, std.sys.IoError, freemix.persistence.PersistenceError } {
+    let messages: Vec<freemix.social.IncomingMessage> = []
+    let rows: Vec<freemix.social.KeptPicture> = []
+    let fresh: Vec<(str, freemix.social.Picture)> = []
+    for i in 0..n {
+        messages.push(pic_message("m${i}", "p${i}", ""))
+        let rgba: Vec<u8> = []
+        for _ in 0..4u64 { for byte in [i.to_u8(), 7u8, 7, 255] { rgba.push(byte) } }
+        let picture = freemix.social.Picture { width: 2, height: 2, rgba }
+        let key = freemix.social.picture_key(picture)
+        rows.push(freemix.social.KeptPicture { account: "sky", source: .Url("https://cdn.bsky.app/p${i}"), key: key.clone() })
+        fresh.push((key, picture))
+    }
+    SocialDesk.open(1_900_000_000_000, 0)
+    SocialDesk.take(0, freemix.social.SocialRead { messages }, 0)
+    for i in 0..n { SocialDesk.act(social_caller(.Operator), pic_do("approve", "m${i}"), 10)? }
+    let .Some(keep) = SocialDesk.keep([]) else { return [] }
+    let stored: Vec<str> = []
+    save_social_store(SST_ROOT, SocialKeep { archive: freemix.social.SocialArchive { pictures: rows, ..keep.archive.clone() }, fresh }, mut stored)?
+    let out: Vec<str> = []
+    for row in rows { out.push(row.key.clone()) }
+    out
+}
+
+test "social pictures: files that fail their check at every start do not hide the others for good" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let keys: Vec<str> = []
+        provide { SocialDesk.Live(launch) } { keys = sst_many(6)? }
+        assert keys.len() == 6 && sst_files().len() == 6
+        let bad: Vec<Vec<u8>> = []
+        for i in 0..5u64 { bad.push(std.sys.Fs.read(freemix.persistence.join_path(social_store_folder(SST_ROOT), "${keys[i]}.png"))?) }
+        // A start gives up after two in vain, so five hide the sixth from 5 / 2 starts. Every later one reads it.
+        for start in 1..7u64 {
+            provide { SstStuck(bad.clone()), SocialDesk.Live(launch) } {
+                let stored = resume_social(SST_ROOT, launch).get()?
+                assert stored.len() == if start <= 5 / SOCIAL_JOIN_SLOW { 0u64 } else { 1u64 }
+                assert stored.is_empty() || stored[0] == keys[5]
+                assert social_store_once(SST_ROOT, mut stored) && sst_files().len() == 6
+            }
+        }
+    }
+}
+
+test "social pictures: a start that takes blocks from an older file and is killed then keeps the pictures that it could not check" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        provide { Vetting.Off, SocialDesk.Live(launch) } { let _ = su_older(launch)? }
+        std.sys.Fs.rename(su_path("desk.private"), su_path("desk.damaged"))?
+        provide { SocialDesk.Live(launch) } { assert sst_many(2)?.len() == 2 }
+        let before = std.sys.Fs.read(su_path("desk.private"))?
+        // Nothing is saved after the start, as if it had been killed.
+        provide { VtBad(.Picture, .Busy), SocialDesk.Live(launch) } { assert resume_social(SST_ROOT, launch).get()?.is_empty() }
+        assert std.sys.Fs.exists(su_path("desk.taken-in"))? && std.sys.Fs.read(su_path("desk.private"))? != before
+        provide { Vetting.Off, SocialDesk.Live(launch) } {
+            assert resume_social(SST_ROOT, launch).get()?.len() == 2
+            SocialDesk.open(1_900_000_060_000, 0)
+            assert SocialDesk.view(social_caller(.Graphics), 0, 20)?.blocked.len() == 1
+        }
     }
 }
 

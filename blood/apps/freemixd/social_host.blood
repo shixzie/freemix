@@ -422,8 +422,12 @@ priv fn social_resume(mut m: SocialState, launch: SocialLaunch, kept: SocialKept
     // Saved without waiting for a change, so that the file has the blocks again, and the next start another order of pictures.
     if !m.restored.is_empty() || !m.tried.is_empty() { m.changes += 1 }
     for row in kept.archive.pictures {
-        for (key, picture) in kept.pictures { if key == row.key { let _ = m.pictures.restore(row, picture) } }
-        if !m.kept.contains(row.key) { m.kept.push(row.key.clone()) }
+        // An unjudged row has no pixels to give back.
+        for (key, picture) in kept.pictures {
+            if key != row.key { continue }
+            let _ = m.pictures.restore(row, picture)
+            if !m.kept.contains(key) { m.kept.push(key.clone()) }
+        }
     }
     if launch.title is .Some(link) && kept.archive.title is .Some(title) && title.input == link.input.value
         && title.template == link.template_uri && title.pictures.len() == link.pictures.len() {
@@ -442,17 +446,27 @@ priv fn social_kept_title(m: SocialState, launch: SocialLaunch) -> Option<freemi
     })
 }
 
-/// A start checks the pictures in the order of the file and gives up after a few checks in vain. Those go last, so that the next
-/// start reaches the others first.
-priv fn social_tried_last(rows: Vec<freemix.social.KeptPicture>, tried: Vec<str>) -> Vec<freemix.social.KeptPicture> {
-    let out = rows.filter { row => !tried.contains(row.key) }
+/// The order in the file, in which the next start checks: what this start could read, then what it did not reach, in the order that
+/// the file had, then what it checked in vain. A start gives up after a few checks in vain, so files that fail every time would
+/// otherwise hide those behind them for good.
+priv fn social_next_order(rows: Vec<freemix.social.KeptPicture>, unjudged: Vec<freemix.social.KeptPicture>, tried: Vec<str>) -> Vec<freemix.social.KeptPicture> {
+    if unjudged.is_empty() { return rows.clone() }
+    let place: Map<str, u64> = Map.new()
+    for i in 0..unjudged.len() { if !place.contains(unjudged[i].key) { place.insert(unjudged[i].key.clone(), i) } }
+    let out = rows.filter { row => !place.contains(row.key) && !tried.contains(row.key) }
+    let ahead = rows.filter { row => place.contains(row.key) && !tried.contains(row.key) }
+    ahead.sort_by { (a: freemix.social.KeptPicture, b: freemix.social.KeptPicture) -> std.Ordering =>
+        let (first, second) = (place.lookup(a.key) ?? 0, place.lookup(b.key) ?? 0)
+        if first < second { .Less } else if first > second { .Greater } else { .Equal }
+    }
+    for row in ahead { out.push(row.clone()) }
     for row in rows { if tried.contains(row.key) { out.push(row.clone()) } }
     out
 }
 
 /// A copy, so that the text is made outside the lock.
 priv fn social_keep(mut m: SocialState, launch: SocialLaunch, stored: [str]) -> SocialKeep {
-    let pictures = social_tried_last(m.pictures.keepers(m.desk, m.unjudged), m.tried)
+    let pictures = social_next_order(m.pictures.keepers(m.desk, m.unjudged), m.unjudged, m.tried)
     let kept: Vec<str> = []
     let fresh: Vec<(str, freemix.social.Picture)> = []
     for row in pictures {

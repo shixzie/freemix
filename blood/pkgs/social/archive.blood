@@ -60,15 +60,13 @@ pub fn ModerationDesk.kept_messages(desk: ModerationDesk) -> Vec<SocialMessage> 
     out
 }
 
-priv fn unjudged_key(unjudged: Vec<KeptPicture>, account: str, source: PictureSource) -> Option<str> {
-    for row in unjudged { if row.account == account && row.source == source { return .Some(row.key.clone()) } }
-    .None
-}
-
 /// The pictures to keep now, within both limits. `unjudged` are on disk, but nobody could check them in this run: each stays
-/// until its message goes or its address has been read again. Their size is not known, so it does not count.
+/// until its message goes or its address has been read again. Their size is not known, so it does not count. A start that finds
+/// more than KEPT_MAX_BYTES then drops the last ones unread.
 pub fn PictureCache.keepers(c: PictureCache, desk: ModerationDesk, unjudged: Vec<KeptPicture>) -> Vec<KeptPicture> {
     let out: Vec<KeptPicture> = []
+    let left: Map<str, str> = Map.new()
+    for row in unjudged { left.insert(picture_id(row.account, row.source), row.key.clone()) }
     let ids: Set<str> = Set.new()
     let keys: Set<str> = Set.new()
     let bytes: u64 = 0
@@ -80,9 +78,9 @@ pub fn PictureCache.keepers(c: PictureCache, desk: ModerationDesk, unjudged: Vec
         for source in sources {
             if out.len() >= ARCHIVE_MAX_ROWS { return out }
             let (key, size) = match c.known(account, source) {
-                .Some((name, bytes)) => (name.clone(), bytes)
+                .Some((name, held)) => (name.clone(), held)
                 .None => {
-                    let .Some(name) = unjudged_key(unjudged, account, source) else { continue }
+                    let .Some(name) = left.lookup(picture_id(account, source)) else { continue }
                     (name, 0u64)
                 }
             }

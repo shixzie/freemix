@@ -28,7 +28,7 @@ pub struct SocialKeep {
     fresh: Vec<(str, freemix.social.Picture)> = []
 }
 
-/// What was read back. Rows whose file was missing or changed are left out.
+/// What was read back. Rows whose file was missing or changed are left out; those of `unjudged` are in `archive` too.
 pub struct SocialKept {
     archive: freemix.social.SocialArchive
     pictures: Vec<(str, freemix.social.Picture)> = []
@@ -87,7 +87,7 @@ priv fn load_social_store(root: str, base: freemix.social.ModerationDesk) -> Opt
 }
 
 /// The pictures of a desk that was read. Each check that ends badly may cost its whole time, 10 s, before the show starts. After
-/// SOCIAL_JOIN_SLOW of those the others wait for the next start, which tries them first: see `social_tried_last`.
+/// SOCIAL_JOIN_SLOW of those the others wait for the next start, in the order of `social_next_order`.
 priv fn social_store_pictures(folder: str, archive: freemix.social.SocialArchive) -> SocialKept needs { std.sys.Fs, Vetting } {
     let kept = SocialKept { archive: archive.clone() }
     let read: Vec<str> = []
@@ -121,7 +121,8 @@ priv fn social_store_pictures(folder: str, archive: freemix.social.SocialArchive
         }
     }
     kept.unjudged = archive.pictures.filter { row => unjudged.contains(row.key) }
-    kept.archive.pictures.retain { row => kept.pictures.any { p => p.0 == row.key } }
+    // The unjudged stay in the list, for `social_older_blocks` may write it before the desk runs.
+    kept.archive.pictures.retain { row => kept.pictures.any { p => p.0 == row.key } || unjudged.contains(row.key) }
     kept
 }
 
