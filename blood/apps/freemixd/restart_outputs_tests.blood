@@ -16,6 +16,14 @@ test "restart outputs: takes go on after the highest number, in place only where
     assert hls_number(foreign, 1) == 2 && hls_number(foreign, 2) == 3
 }
 
+test "restart outputs: an HLS directory is left to a killed show's encoders until none of them can be there any more" {
+    let own = match (freemix.process.ProcSpec { program: "ffmpeg" }.orphan) {
+        .End { terminate_ms } => terminate_ms,
+        .Keep => 86_400_000,
+    }
+    assert HLS_LEFT_MS > freemix.process.orphan_gone_ms(own)
+}
+
 test "restart outputs: the same launch is accepted again and names files and streams after the old ones" {
     provide { RtmHost, RtmSpace } { provide { RendCalls(RendTrouble {}) } {
         std.sys.Fs.make_dir_all("/live")?

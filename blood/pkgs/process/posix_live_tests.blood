@@ -336,6 +336,102 @@ test "orphans: runaways end when their daemon is killed" {
     }
 }
 
+/// A `PATH` whose `name` is the shell script `text`; everything else is the system's.
+priv fn live_tool(dir: str, name: str, text: str) -> str
+    needs { std.os.Libc, std.sys.ProcSys, SpawnDirSys, std.sys.Clock, std.sys.Fs } fails { ProcError, std.sys.IoError } {
+    let at = "${dir}/slow-${name}"
+    std.sys.Fs.make_dir_all(at)?
+    std.sys.Fs.write("${at}/${name}", std.bytes.of_str("#!/bin/sh\n${text}\n"))?
+    provide { Processes.Posix } {
+        let id = Processes.start(ProcSpec { program: "chmod", args: ["755", "${at}/${name}"] })?
+        let _ = finish(id)?
+    }
+    "${at}:/usr/bin:/bin"
+}
+
+/// A guard with its tools from `path`, and a child in its group that ignores the request to end. Both are ours.
+/// Its runaway tells its number in `dir`/away. The answer: guard, child, runaway, and the guard's lifeline.
+priv fn live_deaf(dir: str, path: str, terminate_ms: u64) -> (i32, i32, i32, i32)
+    needs { std.os.Libc, std.sys.ProcSys, SpawnDirSys, std.sys.Clock, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, std.Malformed } {
+    let line = -1
+    let guard = spawn_guard(terminate_ms, 1, mut line, path)?
+    let deaf = live_sh("trap '' TERM; (${LIVE_RUNAWAY}) > \"$$1/part\"; mv \"$$1/part\" \"$$1/away\"; while :; do sleep 1; done", [dir.clone()])
+    let child = spawn_child(deaf, "${guard}-1.", Ends {}, guard, false)?
+    let away = 0
+    for _ in 0..4_000 {
+        if std.sys.Fs.exists("${dir}/away")? {
+            away = live_pid(std.sys.Fs.read_text("${dir}/away")?.trim())
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    std.sys.Fs.remove("${dir}/away")?
+    let _ = std.os.Libc.write(line, std.bytes.of_str("${child}\n"))?
+    (guard, child, away, line)
+}
+
+test "orphans: a child that ignores the request is gone at the fixed time, however long its guard looks and searches" {
+    if !(std.os.target() is .Linux) { return }
+    provide { LiveRig } {
+        let dir = std.test.TempDir.with_prefix("fmdeaf")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = std.test.TempDir.path(dir).clone()
+        // A machine without a free processor, but only for the guard: a look, or a search, that takes 25 s.
+        let looks = live_tool(at, "sleep", "[ \"$$1\" = 0.1 ] && exec /bin/sleep 25; exec /bin/sleep \"$$1\"")?
+        let searches = live_tool(at, "grep", "/bin/sleep 25; exec /usr/bin/grep \"$$@\"")?
+        for path in ["/usr/bin:/bin", looks, searches] {
+            let (guard, child, away, line) = live_deaf(at, path, 300)?
+            assert away > 1 && live_runs(away) && live_runs(child)
+            let since = std.sys.Clock.now()
+            shut(mut line)
+            let exit: Option<ProcExit> = .None
+            while exit.is_none() && live_ms(since) < 20_000 {
+                exit = reap_pid(child, guard)
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            let gone_ms = live_ms(since)
+            // 300 ms are its own, and 2 s after the daemon the clock kills it. The rest is for this machine.
+            std.test.assert_msg(exit == .Some(.Signal { number: 9 }) && gone_ms >= 300 && gone_ms < 12_000, "${path}: ${exit} after ${gone_ms} ms")
+            let ended = false
+            while !ended && live_ms(since) < 20_000 {
+                ended = collected(guard)
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            std.test.assert_msg(ended && live_ms(since) < 12_000, "${path}: the guard ended ${ended} after ${live_ms(since)} ms")
+            // With searches that slow nothing finds the runaway before the clock runs out.
+            if path == searches { let _ = std.sys.ProcSys.kill(away, std.sys.SIGKILL) }
+            assert live_dies(away)
+        }
+    }
+}
+
+test "orphans: what left the group is found as soon as the daemon is gone, while the child still has its time" {
+    if !(std.os.target() is .Linux) { return }
+    provide { LiveRig } {
+        let dir = std.test.TempDir.with_prefix("fmaway")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let at = std.test.TempDir.path(dir).clone()
+        for path in ["/usr/bin:/bin", live_tool(at, "sleep", "[ \"$$1\" = 0.1 ] && exec /bin/sleep 25; exec /bin/sleep \"$$1\"")?] {
+            let (guard, child, away, line) = live_deaf(at, path, 30_000)?
+            assert away > 1 && live_runs(away)
+            shut(mut line)
+            let found = live_dies_late(away)
+            let spared = live_runs(child) && live_runs(guard)
+            let _ = std.sys.ProcSys.kill(0 - guard, std.sys.SIGKILL)
+            assert found && spared
+            assert live_dies(child) && live_dies(guard)
+            let _ = reap_pid(child, guard)
+            let _ = collected(guard)
+        }
+    }
+}
+
+test "orphans: the time after which nothing is left is in whole seconds and one more, and the usual one has a name" {
+    for (own, gone) in [(0u64, 1_000u64), (1, 2_000), (300, 2_000), (1_000, 2_000), (2_000, 3_000), (6_000, 7_000)] { assert orphan_gone_ms(own) == gone }
+    assert orphan_gone_ms(PROC_ORPHAN_MS) == PROC_ORPHAN_GONE_MS
+    assert ProcSpec { program: "ffmpeg" }.orphan == .End { terminate_ms: PROC_ORPHAN_MS }
+}
+
 test "posix live: failed and finished spawns leak no descriptor and no zombie" {
     provide { LiveRig } { provide { Processes.Posix } {
         let codes: Vec<i32> = []

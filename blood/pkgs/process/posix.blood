@@ -33,6 +33,11 @@ priv const MARK_NAME: str = "FREEMIX_CHILD="
 /// protects; the last filter is for the search itself.
 priv const SWEEP: str = "m() { if [ -r /proc/self/environ ]; then grep -lsF -e \"$$k\" /proc/[0-9]*/environ | tr -dc '0-9\\n'; else ps -axEww -o pid= -o command= | grep -F -e \"$$k\" | grep -vF 'grep -F' | awk '{print $$1}'; fi; }; e() { i=0; while [ $$i -lt 5 ]; do l=$$(m); [ -n \"$$l\" ] || break; kill -s KILL $$l; i=$$((i+1)); sleep 0.01 || break; done; }; "
 
+/// Defines `f`: one search that kills what left the group of this shell and nothing in it, because the
+/// child is still asked to end by itself. `o` tells who is outside. A process that has gone meanwhile has
+/// no group and is left alone. After the name in /proc, which may hold anything, come state, parent and group.
+priv const STRAYS: str = "o() { if [ -r /proc/self/stat ]; then read -r s < \"/proc/$$1/stat\" || return 1; s=$${s##*) }; set -- $$s; s=$$3; else s=$$(ps -o pgid= -p \"$$1\"); s=$${s##* }; fi; [ -n \"$$s\" ] && [ \"$$s\" != $$$$ ]; }; f() { for q in $$(m); do o $$q && kill -s KILL $$q; done; }; "
+
 /// The guard of one child, run by /bin/sh. It leads the child's process group and holds nothing but
 /// the lifeline, whose other end only this process has. Whatever ends this process closes that end.
 ///
@@ -42,7 +47,13 @@ priv const SWEEP: str = "m() { if [ -r /proc/self/environ ]; then grep -lsF -e \
 /// the group's number from being reused for as long as it lives. It ignores the asking signals. They
 /// are also blocked when it starts, for a shell that keeps its mask (dash does not) until the trap
 /// is set.
-priv const GUARD: str = "trap '' HUP INT QUIT PIPE ALRM TERM; t=$$1; k=\"FREEMIX_CHILD=$$$$-$$2.\"; read -r p; read -r x; kill -s TERM 0; i=0; while [ $$i -lt $$t ]; do [ -z \"$$p\" ] || kill -0 $$p || break; sleep 0.1 || sleep 1; i=$$((i+1)); done; e; kill -s KILL 0"
+///
+/// All that counts looks and searches, and each of them takes as long as the machine lets it. So one more
+/// process, started once the daemon is gone, kills the group after `$3` seconds, whatever the guard is
+/// doing then. It names no number: it is in that group, which therefore still exists and is still the
+/// same one. The guard's searches are in it too, so none of them outlasts it. What left the group is out
+/// of its reach, and is looked for at once, beside the child's own time, not only after it.
+priv const GUARD: str = "trap '' HUP INT QUIT PIPE ALRM TERM; t=$$1; k=\"FREEMIX_CHILD=$$$$-$$2.\"; read -r p; read -r x; kill -s TERM 0; (sleep $$3 && kill -s KILL 0) & f & i=0; while [ $$i -lt $$t ]; do [ -z \"$$p\" ] || kill -0 $$p || break; sleep 0.1 || sleep 1; i=$$((i+1)); done; e; kill -s KILL 0"
 
 priv struct Child {
     id: u64
@@ -310,14 +321,16 @@ priv fn spawn_child(spec: ProcSpec, mark: str, e: Ends, group: i32, blocked: boo
     }
 }
 
-/// Starts the guard of a child that is yet to come, so that no moment is left without one.
-priv fn spawn_guard(terminate_ms: u64, id: u64, mut line: i32) -> i32
+/// Starts the guard of a child that is yet to come, so that no moment is left without one. `path` is
+/// where its tools are.
+priv fn spawn_guard(terminate_ms: u64, id: u64, mut line: i32, path: str = "/usr/bin:/bin") -> i32
     needs { std.os.Libc, std.sys.ProcSys, SpawnDirSys } fails { std.os.Errno } {
     let mine = -1
     let theirs = -1
     let tenths = (std.num.min<u64>(terminate_ms, 86_400_000) + 99) / 100
+    let seconds = orphan_gone_ms(terminate_ms) / 1000
     let spec = ProcSpec {
-        program: "/bin/sh", args: ["-c", "${SWEEP}${GUARD}", "freemix-guard", "${tenths}", "${id}"], env: .Some(["PATH=/usr/bin:/bin"])
+        program: "/bin/sh", args: ["-c", "${SWEEP}${STRAYS}${GUARD}", "freemix-guard", "${tenths}", "${id}", "${seconds}"], env: .Some(["PATH=${path}"])
     }
     let got: Result<i32, i32> = try {
         open_pipe(mut theirs, mut mine, false)?
@@ -381,11 +394,12 @@ priv fn collected(pid: i32) -> bool needs { std.sys.ProcSys } {
 /// Takes child `i`, which has ended, out of the table.
 priv fn forget(mut t: Table, i: u64) needs { std.os.Libc, std.sys.ProcSys, SpawnDirSys } {
     close_child(mut t.children[i])
-    shut(mut t.children[i].line)
+    // Its guard first: one that sees its lifeline end takes this process for gone and starts its clock.
     let guard = t.children[i].guard
+    drop_guard(mut t, guard)
+    shut(mut t.children[i].line)
     let mark = t.children[i].mark.clone()
     let _ = t.children.try_remove(i)
-    drop_guard(mut t, guard)
     sweep_marked(mut t, [mark])
     sweep(mut t)
 }
@@ -429,8 +443,8 @@ priv fn start_child(mut t: Table, asked: ProcSpec) -> u64
     match got {
         .Err(code) => {
             close_ends(mut e)
-            shut(mut line)
             drop_guard(mut t, guard)
+            shut(mut line)
             let program = if guarding { "/bin/sh" } else { spec.program.clone() }
             fail ProcError.SpawnFailed { program, code }
         }
@@ -751,8 +765,8 @@ priv fn end_all(state: std.sync.Mutex<Table>) needs { std.os.Libc, std.sys.ProcS
             close_child(mut c)
             // The guard of a child that could not be ended goes on: it closes its line only with us.
             if exited(c) && c.guard > 1 && ours(c.guard) {
-                shut(mut c.line)
                 let _ = std.sys.ProcSys.kill(c.guard, std.sys.SIGKILL)
+                shut(mut c.line)
                 t.guards.push(c.guard)
             }
         }

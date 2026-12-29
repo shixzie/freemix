@@ -81,9 +81,9 @@ priv fn hls_number(p: HlsPlace, take: u64) -> u64 {
     if p.first { std.num.max<u64>(p.used, 1) + take - 1 } else { p.used + take }
 }
 
-/// The encoders of a killed show have this long to end what they were writing (`PROC_ORPHAN_MS`), and until then
-/// the directory is theirs.
-priv const HLS_LEFT_MS: u64 = freemix.process.PROC_ORPHAN_MS + 300
+/// The encoders of a killed show end what they were writing, or are killed, by `PROC_ORPHAN_GONE_MS`, and until
+/// then the directory is theirs. The rest is for a machine that lets their guard's clock wait for a processor.
+priv const HLS_LEFT_MS: u64 = freemix.process.PROC_ORPHAN_GONE_MS + 1000
 
 /// The time of the first call.
 priv fn first_tick(mut since: Option<u64>, now_ms: u64) -> u64 {
