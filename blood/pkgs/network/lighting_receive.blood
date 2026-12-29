@@ -27,7 +27,10 @@ pub fn LightingPacket.universe(p: LightingPacket) -> u64 {
 @derive(Copy, Eq, Show)
 pub enum LightingEvent {
     Learned { index: u64, coarse: u64 }
+    /// Several channels moved at once.
     Ambiguous { index: u64 }
+    /// The named fine channel moved first, or another one than it moved second.
+    WrongFine { index: u64 }
     Change { index: u64, previous: u16, value: u16, top: u16 }
 }
 
@@ -52,11 +55,15 @@ pub enum LightingHandover {
     Rank
 }
 
+/// Gestures that teach nothing are told once until there was none for so long.
+priv const LIGHTING_UNCLEAR_MS: u64 = 1_000
+
 priv struct LightingWatch {
     width: DmxWidth
     binding: Option<DmxBinding> = .None
     gesture: Option<DmxLearn> = .None
-    ambiguous: bool = false
+    /// When a gesture last taught nothing.
+    unclear_ms: Option<u64> = .None
     previous: Option<u16> = .None
 }
 
@@ -165,8 +172,8 @@ pub fn LightingReceiver.offer(mut r: LightingReceiver, packet: LightingPacket, n
     }
 }
 
-priv fn lighting_learn(mut w: LightingWatch, frame: Option<DmxLevels>, index: u64) -> Option<LightingEvent> {
-    if w.ambiguous { return .None }
+/// After a gesture that taught nothing the control is armed again by the next look, as after a change of the source.
+priv fn lighting_learn(mut w: LightingWatch, frame: Option<DmxLevels>, index: u64, now_ms: u64) -> Option<LightingEvent> {
     if w.gesture.take() is .Some(arm) {
         match (try arm.observe(frame)) {
             .Ok(.Some(binding)) => {
@@ -178,9 +185,13 @@ priv fn lighting_learn(mut w: LightingWatch, frame: Option<DmxLevels>, index: u6
                 w.gesture = .Some(move arm)
                 return .None
             }
-            .Err(_) => {
-                w.ambiguous = true
-                return .Some(.Ambiguous { index })
+            .Err(why) => {
+                // Else the desk only sends another number of channels now.
+                if why != .Ambiguous && why != .WrongFine { return .None }
+                let last = w.unclear_ms
+                w.unclear_ms = .Some(now_ms)
+                if last is .Some(at) && now_ms - at < LIGHTING_UNCLEAR_MS { return .None }
+                return if why == .Ambiguous { .Some(.Ambiguous { index }) } else { .Some(.WrongFine { index }) }
             }
         }
     }
@@ -201,8 +212,8 @@ priv fn lighting_unused(watches: [LightingWatch], index: u64, frame: Option<DmxL
     .Some(move out)
 }
 
-/// Controls learn one after another, in the order of the grant. One that was ambiguous stops those behind it: the
-/// next gesture may still be meant for it.
+/// Controls learn one after another, in the order of the grant. While one has learned nothing, those behind it
+/// wait: the next gesture may still be meant for it.
 pub fn LightingReceiver.poll(mut r: LightingReceiver, now_ms: u64) -> Vec<LightingEvent> {
     let out: Vec<LightingEvent> = []
     if now_ms < r.now_ms { return [] }
@@ -214,7 +225,7 @@ pub fn LightingReceiver.poll(mut r: LightingReceiver, now_ms: u64) -> Vec<Lighti
             if learning { continue }
             learning = true
             let unused = lighting_unused(r.watches, index, frame)
-            if lighting_learn(mut r.watches[index], unused, index) is .Some(event) { out.push(event) }
+            if lighting_learn(mut r.watches[index], unused, index, now_ms) is .Some(event) { out.push(event) }
             continue
         }
         let raw = binding.read(frame)

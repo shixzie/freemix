@@ -35,7 +35,40 @@ test "lighting learn: what was learned is in the file afterwards, but never over
         let old = LightingSaved { path: LN_PATH, text: LN_FILE }
         lighting_save(mut old, [ln_found(2, 3)])
         assert ln_read()? == mine && old.text == LN_FILE
-        assert std.sys.Stdio.Capture.stderr_text()? == "freemixd: lighting universe 20 control 3: channel 3 is not saved, because somebody changed the lighting file meanwhile. It works until the daemon ends. To keep it, write \"coarse\": 3 in place of \"learn\": true\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "freemixd: lighting universe 20 control 3: channel 3 is not saved in the lighting file, because somebody changed or removed the file after the daemon had read it. It works until the daemon ends. To keep it, write \"coarse\": 3 in place of \"learn\": true\n"
+    }
+}
+
+/// The new file is in its place, but the disk does not confirm the folder.
+priv layer LnUnsure: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.io(.Denied, "no sync") }
+    ..
+}
+
+/// Nothing can take the place of a file.
+priv layer LnShut: std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(_from: str, _to: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, "no exchange") }
+    fn rename(_from: str, _to: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, "no rename") }
+    ..
+}
+
+test "lighting learn: each reason is the one that was seen, and a file that is new only without the disk's word counts as saved" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/etc/fm")?
+        std.sys.Fs.write_atomic(LN_PATH, std.bytes.of_str(LN_FILE))?
+        let saved = LightingSaved { path: LN_PATH, text: LN_FILE }
+        let end = "It works until the daemon ends. To keep it, write \"coarse\": 8 in place of \"learn\": true\n"
+        provide { LnShut } { lighting_save(mut saved, [ln_found(1, 8)]) }
+        assert ln_read()? == LN_FILE && saved.text == LN_FILE
+        assert std.sys.Stdio.Capture.stderr_text()? == "freemixd: lighting universe 20 control 2: channel 8 is not saved in the lighting file, because the file could not be written. ${end}"
+        std.sys.Stdio.Capture.clear_stderr()
+        provide { LnUnsure } { lighting_save(mut saved, [ln_found(1, 8), ln_found(2, 3)]) }
+        assert ln_read()? == saved.text && !saved.text.contains("learn")
+        let note = "is saved in the lighting file, but the disk has not confirmed it: a power cut now may bring the old file back"
+        assert std.sys.Stdio.Capture.stderr_text()? == "freemixd: lighting universe 20 control 2: channel 8 ${note}\nfreemixd: lighting universe 20 control 3: channel 3 ${note}\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        lighting_save(mut saved, [ln_found(1, 8)])
+        assert std.sys.Stdio.Capture.stderr_text()? == "freemixd: lighting universe 20 control 2: channel 8 is not saved in the lighting file, because the daemon does not find the \"learn\" of this control in the file. ${end}"
     }
 }
 
@@ -46,7 +79,7 @@ test "lighting learn: the desk's gesture reaches the writer with the control's p
     doc.ports[1].peer = "127.0.0.1:6465"
     doc.ports[1].receive[0].universe = 21
     let plan = lighting_plan(doc, rend_project()?, [], .None)?
-    assert plan.ports[1].desks[0].row == (1, 0)
+    assert plan.ports[1].desks[0].row == (1u64, 0u64)
     let peer = std.sys.SocketAddr.localhost(6_465)
     provide { std.sys.Stdio.Capture, LightingQueue.Live } {
         // The coarse channel 4 moves first, then the fine one that the file names.

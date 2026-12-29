@@ -80,7 +80,14 @@ test "vj lighting: a learn gesture consumes the coarse and fine turns without fi
     assert bad.offer(received_art(1, 0, 0), 1) && bad.poll(1).is_empty()
     assert bad.offer(received_art(2, 1, 2), 2)
     assert bad.poll(2) == [LightingEvent.Ambiguous { index: 0 }].to_vec()
+    // Armed again: this packet is where the next gesture starts.
     assert bad.offer(received_art(3, 2, 2), 3) && bad.poll(3).is_empty()
+    assert bad.offer(received_art(4, 3, 2), 4)
+    assert bad.poll(4) == [LightingEvent.Learned { index: 0, coarse: 1 }].to_vec()
+    let pair = LightingReceiver.new(.ArtNet, 1, [LightingChannel { learn: true, fine: .Some(2) }])?
+    assert pair.offer(received_art(1, 0, 0), 1) && pair.poll(1).is_empty()
+    assert pair.offer(received_art(2, 0, 1), 2)
+    assert pair.poll(2) == [LightingEvent.WrongFine { index: 0 }].to_vec()
 }
 
 priv fn learned_art(seq: u8, slots: [u8]) -> LightingPacket {
@@ -105,11 +112,19 @@ test "vj lighting: controls learn one after another, and never a channel that an
     assert r.poll(6) == [LightingEvent.Change { index: 2, previous: 5, value: 6, top: 255 }].to_vec()
 }
 
-test "vj lighting: an ambiguous gesture binds nothing, also not to the control behind it" {
+test "vj lighting: an ambiguous gesture binds nothing, is told once, and the control behind it waits until the next one has taught" {
     let learn = LightingChannel { learn: true }
     let r = LightingReceiver.new(.ArtNet, 1, [learn, learn])?
     assert r.offer(learned_art(1, [0, 0]), 1) && r.poll(1).is_empty()
     assert r.offer(learned_art(2, [1, 1]), 2) && r.poll(2) == [LightingEvent.Ambiguous { index: 0 }].to_vec()
-    assert r.offer(learned_art(3, [2, 1]), 3) && r.poll(3).is_empty()
-    assert r.offer(learned_art(4, [3, 1]), 4) && r.poll(4).is_empty()
+    // The same ride of two faders goes on.
+    assert r.offer(learned_art(3, [2, 2]), 3) && r.poll(3).is_empty()
+    assert r.offer(learned_art(4, [3, 3]), 4) && r.poll(4).is_empty()
+    // After a rest it is told again.
+    assert r.poll(1_500).is_empty()
+    assert r.offer(learned_art(5, [4, 4]), 1_501) && r.poll(1_501) == [LightingEvent.Ambiguous { index: 0 }].to_vec()
+    assert r.poll(1_502).is_empty()
+    assert r.offer(learned_art(6, [4, 5]), 1_503) && r.poll(1_503) == [LightingEvent.Learned { index: 0, coarse: 2 }].to_vec()
+    assert r.poll(1_504).is_empty()
+    assert r.offer(learned_art(7, [5, 5]), 1_505) && r.poll(1_505) == [LightingEvent.Learned { index: 1, coarse: 1 }].to_vec()
 }

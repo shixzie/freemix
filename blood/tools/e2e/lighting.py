@@ -400,6 +400,10 @@ def run():
             if desk is not None:
                 desk.ended.set()
                 desk.join()
+            # Nobody has read for some seconds. A full buffer would drop the last packets, and those are judged below.
+            while waiting := select.select([a, s], [], [], 0)[0]:
+                for peer in waiting:
+                    peer.recv(2048)
             stop(daemon)
         assert daemon.returncode == 0, daemon.returncode
         for peer in (a, s):
@@ -425,7 +429,7 @@ def run():
             assert settles(lambda: type(muted()), bool, 20) is bool, log.read_text()[-2000:]
             desk.start()
             sequence = 0
-            for slots, on in ((b"\0\0", None), (b"\0\xff", True), (b"\0\0", False)):
+            for slots, on in ((b"\0\xff", None), (b"\0\0", False), (b"\0\xff", True)):
                 # One packet more: the first of a new source moves nothing.
                 for _ in range(2):
                     sequence += 1

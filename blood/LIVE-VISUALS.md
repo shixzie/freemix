@@ -339,9 +339,18 @@ right to write the file and its folder, and it never writes over a change
 that somebody made meanwhile. Several controls of a universe learn one after
 another, in the order of the file, each starting with the first packet
 after the one before it. A channel that another control has is never learned
-again. Move one channel only: if two move at once the control learns
-nothing, and it and those behind it wait for the next start of the daemon.
-To learn a control anew, write `"learn": true` again. To teach it is to
+again. Stop running effects and fades at the desk first, and then move one
+fader alone. If several channels move at once the control learns nothing, the
+daemon's standard error says so, and the control waits for the next movement;
+those behind it wait too. The first channel that moves alone is taken and
+saved, whoever or whatever moved it: an effect or a fade can teach a wrong
+channel, and so can one master that moves several, because their levels do not
+all change in the same packet. A 16-bit fader on a control without `"fine"`
+teaches its fine channel when it is moved slowly. With `"fine"` the coarse
+channel must move alone before the fine one, which many 16-bit faders do not
+do: write both channels by hand for them. So read the line about each control
+before you teach the next one. To learn a control anew, write `"learn": true`
+again and start the daemon again. To teach it is to
 trust the network at that moment: whoever can send as the desk can teach a
 wrong channel, though never another target.
 
