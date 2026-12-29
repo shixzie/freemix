@@ -81,8 +81,8 @@ def judge(work, new_block, read_piece):
     if missing[1] - missing[0] > new_block + read_piece:
         bad.append("the change cost more than PipeWire's new block and a piece of FFmpeg's, %d + %d frames" % (new_block, read_piece))
     if missing[2] != missing[1]:
-        bad.append("the device ran dry with 2,048 frames, later than 3 s after the change")
-    # 400 ms are 19,200 frames, of which the reserve and a delivery may cover up to 5,000.
+        bad.append("the device ran dry with 2,048 frames, later than 4 s after the change")
+    # 400 ms are 19,200 frames. What waited covers a part of them; the script says how much is known of this limit.
     if missing[3] - missing[2] < 13000:
         bad.append("the report does not tell of the whole stop")
     if not kept or not dry:

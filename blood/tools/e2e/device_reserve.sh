@@ -1,11 +1,17 @@
 #!/bin/sh
 # Sound of a device in the real daemon (IN-005, AU-001): a tone goes through a PipeWire sink, whose monitor is an input.
 # It must be in the recording without a hole while PipeWire's block is 1,024 and then 2,048 frames; only the change itself
-# may cost sound: in the 3 s after it, at most a new block and a piece that FFmpeg reads. The device's sound comes later by
+# may cost sound: in the 4 s after it, at most a new block and a piece that FFmpeg reads. The device's sound comes later by
 # itself then; what our clock adds to that is judged in pkgs/live_source, device_change_tests. Then its reader is stopped
 # for 400 ms: the whole hole must be in the media report, and in the session file at its place and length.
 # FFmpeg reads the device in pieces of its own length, whatever the block is. So the reported delivery is judged against
 # both, and that check does not tell the two blocks apart: the ranges overlap.
+# 4 s, because blocks of 2,048 and pieces of 2,400 meet in the same way only every 3.2 s: the latest piece can come that late.
+# The range of the delivery holds for PipeWire before 1.2, where the daemon reads such a device through FFmpeg. From 1.2 on
+# freemix-desktop reads it, block by block, and "no delivery that fits" would then be red on a product that is right.
+# "Does not tell of the whole stop": less than 13,000 of the 19,200 frames were counted as missing. What waited when the reader
+# was stopped covers the rest. No run has tested that limit; in a model a right product went below it in 5 of 1,800 runs,
+# by 326 frames at most. So red there by a few hundred frames is no proof of a fault, and red by thousands is one.
 # FM_DRY_NOSTOP=1 leaves the stop out: the script must fail then.
 . tools/e2e/lib.sh
 . tools/e2e/pipewire_lib.sh
@@ -51,8 +57,8 @@ sleep 12; delivery 1024
 report "True" || fail "no report"; cp "$FM_WORK/body" "$FM_WORK/first.json"
 piece 2048
 # The window in which the change may cost sound. After it nothing may be missing.
-sleep 3; report "True" || fail "no report after the change"; cp "$FM_WORK/body" "$FM_WORK/changed.json"
-sleep 17; delivery 2048
+sleep 4; report "True" || fail "no report after the change"; cp "$FM_WORK/body" "$FM_WORK/changed.json"
+sleep 16; delivery 2048
 cp "$FM_WORK/body" "$FM_WORK/before.json"
 READER=$(pgrep -P "$DAEMON" -f 'freemix-desktop|parec|pulse' | head -1); [ -n "$READER" ] || fail "no reader of the device was found"
 echo "  the reader: $(tr '\0' ' ' <"/proc/$READER/cmdline" | cut -c1-120)"
