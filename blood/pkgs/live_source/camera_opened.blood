@@ -6,6 +6,11 @@ namespace freemix.live_source
 //
 //     Stream #0:0: Video: mjpeg (Baseline) (MJPG / 0x47504A4D), yuvj422p(pc, bt470bg/unknown/unknown), 1280x720, 30 fps, 30 tbr, 1000k tbn
 //     Stream #0:0: Video: rawvideo (YUY2 / 0x32595559), yuyv422, 640x480, 147456 kb/s, 30 fps, 30 tbr, 1000k tbn
+//
+// When the driver gives no rate, FFmpeg warns of it and then guesses one from the first pictures, in the same place.
+
+/// Before the stream's line: the rate there is a guess.
+priv const NO_RATE: str = "Time per frame unknown"
 
 /// The mode that a camera gives.
 @derive(Copy, Eq, Show)
@@ -16,6 +21,7 @@ pub struct CameraOpened {
     pub rate: Option<freemix.types.FrameRate> = .None
     /// `Other` for a packing without a name here, such as grey pictures.
     pub pixels: freemix.devices.CameraPixels = .Other
+    /// The one that was asked for. What the driver sends is not told.
     pub scan: freemix.types.ScanMode = .Progressive
     /// The mode saved with the input, where the camera gives another.
     pub saved: Option<freemix.devices.VideoMode> = .None
@@ -78,7 +84,7 @@ priv fn camera_told(log: str) -> Option<CameraOpened> {
                     out.width = width
                     out.height = height
                 }
-            } else if words.len() == 2 && words[1] == "fps" { out.rate = told_rate(words[0]) }
+            } else if words.len() == 2 && words[1] == "fps" { out.rate = if log.contains(NO_RATE) { .None } else { told_rate(words[0]) } }
         }
         if out.width == 0 { return .None }
         return .Some(out)

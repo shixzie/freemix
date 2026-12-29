@@ -9,7 +9,7 @@ test "input camera: the snapshot and the report say the mode of a camera, also f
     assert seen.opened.text() == "1280x720@29.97 mjpeg" && seen.saved is .Some(saved) && saved.text() == "1920x1080@60"
     assert wire_camera(.None).is_none()
     let still = freemix.live_source.CameraOpened { width: 640, height: 480 }
-    assert wire_camera(.Some(still)) is .Some(plain) && plain.saved.is_none() && plain.opened.text() == "640x480 other"
+    assert wire_camera(.Some(still)) is .Some(plain) && plain.saved.is_none() && plain.opened.token() == "640x480:other"
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let p = default_demo_project()?
         p.input_lifecycle[2].lifecycle.closed = true

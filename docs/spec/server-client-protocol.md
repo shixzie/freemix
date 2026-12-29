@@ -5951,9 +5951,10 @@ implementation). Each part adds its sentence here when it lands.
   `lifecycle` while it is open: `opened`, the mode it gives (`width`, `height`,
   `rate_num`, `rate_den`, `format`), and `saved`, the mode of the project, only
   where the camera gives another. A rate of 0/1 is one that the driver does not
-  say; no `format` under `saved` is one that nobody chose. A reader takes any
-  `format` of up to 16 small letters and digits. `InputAvailability.cameras`
-  lists these inputs, each once, as `{ input, camera }`. No command carries it.
+  say (FFmpeg's guess is not taken for it); no `format` under `saved` is one that
+  nobody chose. A reader takes any `format` of up to 16 small letters and digits.
+  `InputAvailability.cameras` lists these inputs, each once, as
+  `{ input, camera }`. No command carries it.
 - A field of a mapping that is added while the daemon runs takes two optional
   members: `fallback`, the text shown when the value is missing, or wrong under
   `format` or `date`, and `rule`, the rule of the title data file with the same

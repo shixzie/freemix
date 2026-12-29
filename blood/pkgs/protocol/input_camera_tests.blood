@@ -11,6 +11,8 @@ test "input camera: a mode is written alike in every language, and as one word f
     let camera = camera_seen()
     assert camera.opened.text() == "1280x720@29.97 mjpeg" && camera.opened.token() == "1280x720@29.97:mjpeg"
     assert camera.saved is .Some(saved) && saved.text() == "1920x1080@60" && saved.token() == "1920x1080@60"
+    let grey = WireCameraMode { width: 640, height: 480, rate_num: 30, rate_den: 1, format: "other" }
+    assert grey.text() == "640x480@30" && grey.token() == "640x480@30:other"
     for (num, den, text) in [(15u32, 2u32, "7.5"), (25, 1, "25"), (0, 1, ""), (24_000, 1001, "23.98"), (501, 100, "5.01")] {
         assert WireCameraMode { width: 8, height: 8, rate_num: num, rate_den: den }.rate_text() == text
     }

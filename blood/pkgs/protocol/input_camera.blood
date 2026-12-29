@@ -37,14 +37,18 @@ pub fn WireCameraMode.rate_text(m: WireCameraMode) -> str {
     "${hundredths / 100}.${if rest < 10 { "0" } else { "" }}${rest}"
 }
 
-/// For people, in every language: `1280x720@29.97 mjpeg`.
-pub fn WireCameraMode.text(m: WireCameraMode) -> str {
+priv fn WireCameraMode.size_text(m: WireCameraMode) -> str {
     let rate = m.rate_text()
-    "${m.width}x${m.height}${if rate.is_empty() { "" } else { "@${rate}" }}${if m.format.is_empty() { "" } else { " ${m.format}" }}"
+    "${m.width}x${m.height}${if rate.is_empty() { "" } else { "@${rate}" }}"
+}
+
+/// For people, in every language: `1280x720@29.97 mjpeg`. A packing without a name says nothing to them.
+pub fn WireCameraMode.text(m: WireCameraMode) -> str {
+    "${m.size_text()}${if m.format.is_empty() || m.format == "other" { "" } else { " ${m.format}" }}"
 }
 
 /// For a row, without a blank: `1280x720@29.97:mjpeg`.
-pub fn WireCameraMode.token(m: WireCameraMode) -> str { std.text.replace(m.text(), " ", ":") }
+pub fn WireCameraMode.token(m: WireCameraMode) -> str { "${m.size_text()}${if m.format.is_empty() { "" } else { ":${m.format}" }}" }
 
 priv fn WireCameraMode.valid(m: WireCameraMode) -> bool {
     if m.width == 0 || m.width > 65_535 || m.height == 0 || m.height > 65_535 || m.rate_den == 0 || m.format.len() > 16 { return false }

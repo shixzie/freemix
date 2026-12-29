@@ -13,7 +13,7 @@ priv fn say_sources(mut live: MediaState) needs { std.sys.Stdio } {
 }
 
 /// The capture report of a camera that FFmpeg reads. `format` is the mode it opened in, or the one it was asked for
-/// until FFmpeg has described it.
+/// until FFmpeg has described it. Its last letter, the scan, is always the one asked for.
 priv fn camera_report(mut feed: Feed, block: freemix.live_source.Block, status: freemix.live_source.SourceStatus) {
     if feed.status.kind != std.text.show(freemix.devices.Kind.Camera) { return }
     let report = feed.status.capture.take() ?? CaptureReport { signal: "starting" }

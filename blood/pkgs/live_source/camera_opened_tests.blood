@@ -30,6 +30,27 @@ test "camera opened: half a line, a line without a size and the line of the outp
     assert camera_told("Output #0, rawvideo, to 'pipe:1':\n  Stream #0:0: Video: rawvideo (RGBA / 0x41424752), rgba(pc), 64x64, q=2-31, 25 fps, 25 tbn\n").is_none()
 }
 
+test "camera opened: a rate that FFmpeg guessed is none, so nobody is told that it is not the saved one" {
+    let guessed = "mjpeg (Baseline) (MJPG / 0x47504A4D), yuvj422p(pc, bt470bg/unknown/unknown), 640x480, 28.57 fps, 30 tbr, 1000k tbn"
+    let saved = freemix.devices.VideoMode { width: 640, height: 480, fps: 30 }
+    let .Some(told) = camera_told(camera_words(guessed, "[video4linux2,v4l2 @ 0x1] Time per frame unknown\n")) else { assert false; return }
+    assert told.token() == "640x480@0/1:mjpeg:p" && !camera_differs(told, saved)
+    let .Some(said) = camera_told(camera_words(guessed)) else { assert false; return }
+    assert said.rate.is_some() && camera_differs(said, saved)
+}
+
+test "camera opened: the description changes no filter of a camera's pictures" {
+    let spec = camera_spec("/dev/video0")?
+    for look in [Picture {}, Picture { plain: true }, Picture { fields: .TopFirst, deinterlacer: .Bwdif }] {
+        let args = decode_args(spec, 0, whole_span(spec, 0, 0), true, false, 2, look)?
+        assert args.contains("info") && args.contains("-nostats")
+        let chain = chain_of(args)
+        // Motion JPEG is full range. To call it limited would cut off its blacks and whites.
+        assert !chain.contains("showinfo") && !chain.contains("setparams")
+        assert chain == "${deinterlace_filter(look)}fps=25/1:start_time=0,${fit_filter(look, SMALL, false)}${layout_filter(look, "64:64")}"
+    }
+}
+
 test "camera opened: another mode is one of another size, rate or chosen packing" {
     let saved = freemix.devices.VideoMode { width: 1920, height: 1080, fps: 30 }
     let same = CameraOpened { width: 1920, height: 1080, rate: .Some(freemix.types.FPS_30), pixels: .Mjpeg }
