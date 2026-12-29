@@ -427,8 +427,16 @@ priv fn tb_unsure(mut s: TbState) {
     }
 }
 
+/// The sheet without the numbers that go on by themselves while the show runs.
+priv fn tb_still(sheet: freemix.protocol.TriggerEditSheet) -> freemix.protocol.TriggerEditSheet {
+    let out = sheet.clone()
+    for row in mut out.rows { row.missed = .None }
+    out
+}
+
 priv fn tb_follow(mut s: TbState, view: freemix.ui.TriggerDeskView) {
-    let same = s.view is .Some(old) && old.sheet == view.sheet
+    // A rule that missed an item is no reason to turn the page or to forget a first press.
+    let same = s.view is .Some(old) && tb_still(old.sheet) == tb_still(view.sheet)
     s.view = .Some(view.clone())
     if same { return }
     if s.draft is .Some(draft) {

@@ -296,3 +296,27 @@ test "trigger board: a rule that only counts from the start asks for the list to
         assert tb_run_text(r.port.data, r.sheet.rows[0]).en.ends_with("skips 2 items")
     }
 }
+
+test "trigger board: a missed item moves its number and neither the page of rules nor a first press" {
+    let rules: Vec<freemix.protocol.TriggerEditRule> = []
+    for id in 1..=9u64 { rules.push(freemix.protocol.TriggerEditRule { rule: id, event: .PlaybackRemaining { frames: 50 }, shortcut: 3 }) }
+    let sheet = tbt_sheet(rules, true)
+    let data = tbt_data(.Admin, sheet)
+    let s = tbt_state(data)
+    // Eight rules on a page: the ninth is alone on the second, and the chosen one is on the first.
+    assert tbt_press(mut s, data, TB_NEXT).is_none() && s.page == 1 && s.rule == 1
+    assert tbt_press(mut s, data, TB_REMOVE).is_none() && s.again == TB_REMOVE
+    sheet.rows[8].missed = .Some(1)
+    let later = tbt_data(.Admin, sheet)
+    tb_sync(mut s, later, 2_000)
+    assert s.page == 1 && s.rule == 1 && s.again == TB_REMOVE
+    assert tb_rows_shown(s).len() == 1 && tb_run_text(later, tb_rows_shown(s)[0]).en.contains("did NOT fire 1 time")
+    // The second press counts as the second.
+    assert tbt_command(tbt_press(mut s, later, TB_REMOVE)) is .Some(gone) && gone.operation is .Remove { rule: 1 }
+    // An edit still turns the page to the chosen rule.
+    let fresh = tbt_state(data)
+    assert tbt_press(mut fresh, data, TB_NEXT).is_none() && fresh.page == 1
+    rules[8].delay_frames = 5
+    tb_sync(mut fresh, tbt_data(.Admin, tbt_sheet(rules, true), 6), 2_000)
+    assert fresh.page == 0
+}
