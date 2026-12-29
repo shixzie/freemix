@@ -9,11 +9,27 @@ test "script inputs: a number past the list is told that scripts count places, a
     let show = ok(ShowState.demo(), us_add(50)).show
     let counts = "a script counts places in the input list, and the list has 5."
     std.test.assert_eq("place 5", sip_found(show, .Number(5)), "ID 50")
-    std.test.assert_eq("an ID", sip_found(show, .Number(50)), "there is no input at place 50: ${counts} The input with the ID 50 is at place 5. A name in quotes works too")
-    std.test.assert_eq("no ID", sip_found(show, .Number(6)), "there is no input at place 6: ${counts} A name in quotes works too")
+    std.test.assert_eq("an ID", sip_found(show, .Number(50)), "there is no input at place 50: ${counts} The input with the ID 50 is at place 5: write id 50 for it, or its name in quotes")
+    std.test.assert_eq("no ID", sip_found(show, .Number(6)), "there is no input at place 6: ${counts} A name in quotes works too, or id and the input's ID")
     // The longest that it can be fits in a line of a trial, `MAX_SCRIPT_TRIAL_TEXT` of the protocol.
     let most = std.u32.MAX
     assert sip_found(ok(show, us_add(most.to_u64())).show, .Number(most)).len() <= 240
+}
+
+test "script inputs: an ID means the same input after the list and the names change, and nothing once it is removed" {
+    let show = ok(ok(ShowState.demo(), us_add(20)).show, us_add(21)).show
+    // The place 5 and the ID 5 are two things: no input has the ID 5.
+    assert sip_found(show, .Number(5)) == "ID 20" && sip_found(show, .Id(5)) == "there is no input with the ID 5"
+    assert sip_found(show, .Id(20)) == "ID 20" && sip_found(show, .Id(21)) == "ID 21"
+    let moved = ok(show, .ReorderInputs { inputs: [tee_in(21), input1(), input2(), input3(), input4(), tee_in(20)] }).show
+    let named = ok(moved, .RenameInput { input: tee_in(21), name: "Guest" }).show
+    assert sip_found(named, .Id(21)) == "ID 21" && sip_found(named, .Name("In 21")) == "input named In 21 does not exist"
+    let fewer = ok(named, .RemoveInput { input: tee_in(20) }).show
+    // It says this and nothing else: no place and no name of another input.
+    assert sip_found(fewer, .Id(20)) == "there is no input with the ID 20" && sip_found(fewer, .Id(21)) == "ID 21"
+    for none in [0u64, 6, std.u64.MAX] { assert sip_found(fewer, .Id(none)) == "there is no input with the ID ${none}" }
+    // What a trial tells of it.
+    assert script_action_input(fewer, .TitleOff(.Id(21))) == .Some(tee_in(21)) && script_action_input(fewer, .TitleOff(.Id(20))).is_none()
 }
 
 test "script inputs: places move when the list changes, and names do not" {

@@ -38,7 +38,7 @@ test "script trial names: a script in text says why it fails, and its log keeps 
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let core = sw_core()?
         // 0 is what `program` and `preview` are when no input is there.
-        let zero = "there is no input at place 0: a script counts places in the input list from 1. A name in quotes works too"
+        let zero = "there is no input at place 0: a script counts places in the input list from 1. A name in quotes works too, or id and the input's ID"
         let cases: Vec<(u64, str, str, str)> = [
             (1, "let secret = 0\ncut 4\npreview secret\n", "script_failed:runtime:3:9", zero),
             (2, "cut 4\npreview hidden\n", "script_failed:runtime:2:9", "hidden is not defined"),

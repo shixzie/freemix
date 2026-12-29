@@ -352,6 +352,7 @@ test "script page: a tag, title, help and reason for every control" {
     for row in scripts_page_menu() { assert guide_menu_title(es, row.title, row.tag) != row.title }
     assert guide_menu_title(es, "Scripts", 0) == "Guiones"
     // The line of help in the window is cut at its end, so the warning comes first.
-    assert guide_fields().any { e => e.id == "scripts.file" && e.what.en.starts_with("In a script, cut 4 puts input 5 on air and nothing is refused") && e.what.es.starts_with("En un guion, cut 4 pone al aire la entrada 5 y nada se rechaza") }
+    assert guide_fields().any { e => e.id == "scripts.file" && e.what.en.starts_with("In a script, cut 4 puts input 5 on air and nothing is refused") && e.what.es.starts_with("En un guion, cut 4 pone al aire la entrada 5 y nada se rechaza") &&
+        e.what.en.contains("cut id 5 puts input 5 on air") && e.what.es.contains("cut id 5 pone al aire la entrada 5") }
     assert t_options(["--project", "a.freemix", "--scripts"].to_vec())?.page == .Scripts
 }

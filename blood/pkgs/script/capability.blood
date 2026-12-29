@@ -206,7 +206,7 @@ priv fn collect_reads(expr: Expr, mut out: Vec<(Call, Span)>) {
             collect_reads(left.view(), mut out)
             collect_reads(right.view(), mut out)
         },
-        .Int(_) | .Str(_) | .Bool(_) | .Var(_) => {},
+        .Int(_) | .Str(_) | .Bool(_) | .Var(_) | .InputId(_) => {},
     }
 }
 

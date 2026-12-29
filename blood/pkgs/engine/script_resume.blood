@@ -109,6 +109,8 @@ priv fn script_state_to_save(run: ShowScriptRun, waiting: freemix.script.Suspens
             .Int(value) => .Number { value },
             .Bool(value) => .Flag { value },
             .Str(value) => .Text { value: value.clone() },
+            // Only an argument of a command.
+            .InputId(_) => continue,
         }
         variables.push(freemix.model.ScriptResumeVariable { name: name.clone(), value })
     }

@@ -90,7 +90,7 @@ def main():
     Daemon.make_title(show)
     path = os.path.join(WORK, "ends.wat")
     open(path, "w").write(MODULE)
-    show.script("script", "create", str(TEXT), "Text", "text:cut 2\nwait 12\ncut 3\nwait 200\ncut 1\n", "--as-admin")
+    show.script("script", "create", str(TEXT), "Text", "text:cut 2\nwait 12\ncut id 3\nwait 200\ncut 1\n", "--as-admin")
     show.script("script", "create", str(REFUSED), "Refused", "text:cut 2\nwait 5\nmute 1\npreview 99\n", "--as-admin")
     for n, name in ((CUTTER, "cutter"), (SPIN, "spin")): show.script("script", "create", "--wasm", module(name), str(n), name, "--as-admin")
     show.script("script", "create", "--wat", path, str(ENDS), "Ends", "--as-admin")
@@ -123,7 +123,7 @@ def main():
     expect(files(show) == before, "files changed: %s" % sorted(k for k in set(before) | set(files(show)) if before.get(k) != files(show).get(k)))
     expect((now["revision"], now["realized_program"]) == (at["revision"], at["realized_program"]), "the show changed: %s" % now)
     expect(all(show.run_state(n) == "idle" and not show.log_of(n) for n in range(1, GUARDED + 1)), "a trial left a run or a log")
-    expect(text["state"] == "done" and commands(text) == [(0, "cut 2"), (12, "cut 3"), (212, "cut 1")] and text["waits"] == 2, "text: %s" % text)
+    expect(text["state"] == "done" and commands(text) == [(0, "cut 2"), (12, "cut id 3"), (212, "cut 1")] and text["waits"] == 2, "text: %s" % text)
     expect([r["input"]["id"] for r in text["lines"] if r["kind"] == "command"] == [2, 3, 1] and all(r["input"]["name"] for r in text["lines"] if r["kind"] == "command"),
            "the inputs that the text would take: %s" % text)
     expect(not [r for r in refused["lines"] + retry["lines"] if r.get("verdict") == "refused" and "input" in r], "a refused command names an input: %s %s" % (refused, retry))
@@ -142,7 +142,7 @@ def main():
         end = show.status()["revision"]
         watch.read(lambda: '"revision": %d' % end in json.dumps(watch.batches))
         cuts = programs(watch.batches)
-        expect(cuts == [int(t.split()[1]) for _, t in commands(trial)], "the run cut to %s, the trial listed %s" % (cuts, commands(trial)))
+        expect(cuts == [int(t.split()[-1]) for _, t in commands(trial)], "the run cut to %s, the trial listed %s" % (cuts, commands(trial)))
         watch.close()
     expect(module_ends["state"] == "failed" and commands(module_ends, "refused")[0][1] == "cut 99", "module: %s" % module_ends)
     passed("run for real, a module and a text did what their trials listed: the same cuts on the same frames, the same words and the same end")
@@ -156,7 +156,7 @@ def main():
     expect(trial["state"] == "failed" and trial["issue"] == "permission_denied" and not trial["lines"], "an operator tried what it may not run: %s" % trial)
     said = show.script("script", "try", str(TEXT), key="viewer", fails=True)
     got = show.agent("scripts.try", {"script": str(TEXT)})
-    expect(got["state"] == "done" and [r["text"] for r in got["lines"] if r.get("verdict") == "accepted"] == ["cut 2", "cut 3", "cut 1"], "an agent: %s" % got)
+    expect(got["state"] == "done" and [r["text"] for r in got["lines"] if r.get("verdict") == "accepted"] == ["cut 2", "cut id 3", "cut 1"], "an agent: %s" % got)
     passed("who may not run a script may not try it (%s), and an agent reads the same trial" % said.strip()[-90:])
 
     # The frame clock with four people who try endless modules.

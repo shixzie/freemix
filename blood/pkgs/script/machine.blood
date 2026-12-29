@@ -577,6 +577,7 @@ priv fn Machine.eval(mut m: Machine, expression: Expr) -> Result<ScriptValue, Sc
     match expression.kind {
         .Int(value) => Result.Ok(ScriptValue.Int(value)),
         .Bool(value) => Result.Ok(ScriptValue.Bool(value)),
+        .InputId(id) => Result.Ok(ScriptValue.InputId(id)),
         .Str(value) => m.string(value.clone(), at),
         .Var(name) => {
             let i: u64 = 0
@@ -694,6 +695,7 @@ priv fn value_as_text(value: ScriptValue) -> str {
         .Str(text) => text.clone(),
         .Int(number) => "${number}",
         .Bool(flag) => if flag { "true" } else { "false" },
+        .InputId(id) => "id ${id}",
     }
 }
 
@@ -866,15 +868,16 @@ priv fn input_of(verb: str, value: ScriptValue, at: Span) -> Result<InputRef, Sc
     match value {
         .Int(number) => {
             if number <= 0i64 || number > std.u32.MAX.to_i64() {
-                Result.Err(runtime(at, "there is no input at place ${number}: a script counts places in the input list from 1. A name in quotes works too"))
+                Result.Err(runtime(at, "there is no input at place ${number}: a script counts places in the input list from 1. A name in quotes works too, or id and the input's ID"))
             } else {
                 Result.Ok(InputRef.Number(number.to_u32()))
             }
         }
         .Str(name) => Result.Ok(InputRef.Name(name.clone())),
+        .InputId(id) => Result.Ok(InputRef.Id(id)),
         .Bool(_) => Result.Err(runtime(
             at,
-            "${verb} needs an input's place in the list or its name, not true or false",
+            "${verb} needs an input's place in the list, its name, or id and its ID, not true or false",
         )),
     }
 }
@@ -898,6 +901,7 @@ priv fn Arguments.text(mut args: Arguments) -> Result<str, ScriptFailure> {
                 pair.1,
                 "${verb} needs text, not true or false",
             )),
+            .InputId(_) => Result.Err(runtime(pair.1, "${verb} needs text, not an input's ID")),
         },
     }
 }

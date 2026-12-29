@@ -1,0 +1,21 @@
+namespace freemix.control
+
+test "script input ids: a saved script puts the same input on air after the list has changed, and a trial says so" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        let source = "cut id 4\nwait 7\npreview id 9\n"
+        assert sw_do(mut core, .Admin, "a", sw_set(1, source))? == "accepted"
+        let moved: freemix.protocol.CommandPayload = .ReorderInputs { inputs: [pc_id(1), pc_id(2), pc_id(4), pc_id(3)] }
+        let before = tr_whole(mut core, .Operator, 1, 0)?
+        assert sw_do(mut core, .Admin, "b", moved)? == "accepted"
+        let after = tr_whole(mut core, .Operator, 1, 0)?
+        for trial in [before, after] {
+            trial.validate()?
+            assert trial.state == "failed" && trial.message == .Some("there is no input with the ID 9")
+            assert tn_named(trial) == ["+0 cut id 4 = 4 Camera 4", "+7 preview id 9 = none"]
+        }
+        assert sw_do(mut core, .Operator, "run", .RunScript { script: 1 })? == "accepted"
+        let _ = sp_tick(mut core, 1)
+        assert sw_program(core) == 4
+    }
+}

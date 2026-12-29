@@ -640,10 +640,23 @@ MCP client entry (the token comes from the client's environment, never from a to
   end
   ```
 
-  A number is an input's place in the input list, counted from 1, and not its ID, which the command line, cues and
-  shortcuts take. Places move when an input is removed or moved, so a saved script can then mean another input without
-  a refusal: with the inputs 1, 2, 4 and 5, `cut 4` puts input 5 on air. An exact name in quotes does not move:
-  `preview "Camera 3"`. `program` and `preview` as values are places too, and 0 when there is none.
+  A script can name an input in three ways:
+
+  | You write | It means | Use it for |
+  |---|---|---|
+  | `cut 3` | the third input in the list, whichever that is now | "the third camera on the desk today" |
+  | `cut "Camera 3"` | the input with exactly this name; refused once it is renamed | a saved script that people read |
+  | `cut id 3` | the input with the ID 3, which the command line, cues and shortcuts take; refused once it is removed | a saved script that must outlive a rename |
+
+  Places move when an input is removed or moved, so a saved script with a place can then mean another input without a
+  refusal: with the inputs 1, 2, 4 and 5, `cut 4` puts input 5 on air and `cut id 4` puts input 4 there. An ID is not
+  given to another input later. `id` has this meaning only before a number written out, as an argument of a command;
+  a variable may still be called `id`. In a WebAssembly module an ID is the number with a length of -1.
+
+  `program` and `preview` as values are places too, and 0 when there is none. They hold for the list as it is in that
+  moment, so use them before the next `wait`. A script cannot turn one into a name or an ID: one that keeps the value
+  over a `wait`, or compares it with a number, can mean another input after the list has changed.
+
   **Try script**, `script try` and `scripts.try` name the input that each command would take now: `cut 4 ("Camera 5")`.
   A refused command names none. When a script fails they also say why.
 

@@ -124,6 +124,8 @@ pub enum ScriptValue {
     Int(i64),
     Bool(bool),
     Str(str),
+    /// An input's ID as an argument of a command. No variable holds one.
+    InputId(u64),
 }
 
 pub fn ScriptValue.type_name(v: ScriptValue) -> str {
@@ -131,20 +133,23 @@ pub fn ScriptValue.type_name(v: ScriptValue) -> str {
         .Int(_) => "a number",
         .Bool(_) => "true or false",
         .Str(_) => "a string",
+        .InputId(_) => "an input's ID",
     }
 }
 
-/// An input an action names: its 1-based position in the project or its exact name.
+/// An input an action names: its 1-based position in the project, its exact name or its ID.
 @derive(Eq, Hash, Show)
 pub enum InputRef {
     Number(u32),
     Name(str),
+    Id(u64),
 }
 
 pub fn InputRef.describe(input: InputRef) -> str {
     match input {
         .Number(number) => "input ${number}",
         .Name(name) => "input \"${name}\"",
+        .Id(id) => "the input with the ID ${id}",
     }
 }
 

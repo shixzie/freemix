@@ -42,6 +42,7 @@ pub fn Expr.format(expr: Expr) -> str {
         .Str(value) => quote_string(value),
         .Bool(value) => if value { "true" } else { "false" },
         .Var(name) => name.clone(),
+        .InputId(id) => "id ${id}",
         .Builtin(Builtin.Program) => "program",
         .Builtin(Builtin.Preview) => "preview",
         .Unary(UnaryOp.Not, operand) => {

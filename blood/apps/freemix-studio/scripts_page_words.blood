@@ -256,8 +256,8 @@ priv fn scripts_page_guides(mut o: Vec<GuideEntry>) {
 priv fn scripts_page_fields(mut o: Vec<GuideEntry>) {
     guide_field(mut o, "scripts.script", .Open, "Script to look at", "Guion que se mira", "Its state, its rights and its log are below.", "Abajo están su estado, sus permisos y su registro.")
     guide_field(mut o, "scripts.name", .Edit, "Name of the script", "Nombre del guion", "It is saved with either Save button.", "Se guarda con cualquiera de los dos botones de guardar.")
-    guide_field(mut o, "scripts.file", .Edit, "File to save as a script", "Archivo que se guarda como guion", "In a script, cut 4 puts input 5 on air and nothing is refused when the inputs are 1, 2, 4 and 5: a number is an input's place in the list, not its ID. Places move when an input is removed or moved; a name in quotes does not. This field takes the full path on this computer of a text script or a .wasm module.",
-        "En un guion, cut 4 pone al aire la entrada 5 y nada se rechaza cuando las entradas son 1, 2, 4 y 5: un número es el puesto de una entrada en la lista, no su ID. Los puestos cambian al quitar o mover una entrada; un nombre entre comillas, no. Este campo lleva la ruta completa en este ordenador de un guion de texto o un módulo .wasm.")
+    guide_field(mut o, "scripts.file", .Edit, "File to save as a script", "Archivo que se guarda como guion", "In a script, cut 4 puts input 5 on air and nothing is refused when the inputs are 1, 2, 4 and 5: a number is an input's place in the list, not its ID. Places move when an input is removed or moved; a name in quotes and an ID do not: cut id 5 puts input 5 on air. This field takes the full path on this computer of a text script or a .wasm module.",
+        "En un guion, cut 4 pone al aire la entrada 5 y nada se rechaza cuando las entradas son 1, 2, 4 y 5: un número es el puesto de una entrada en la lista, no su ID. Los puestos cambian al quitar o mover una entrada; un nombre entre comillas y un ID, no: cut id 5 pone al aire la entrada 5. Este campo lleva la ruta completa en este ordenador de un guion de texto o un módulo .wasm.")
 }
 
 priv fn scripts_page_menu() -> Vec<MenuRow> {

@@ -2,9 +2,10 @@
  *
  * Declare only what you call: every import is a right the script asks for.
  * Text is an address and a length in bytes, without a final zero. An input is
- * a name, or its place in the input list, from 1 and not its ID: FM_INPUT(3).
- * Places move when an input is removed or moved, names do not. FM_ANY leaves
- * an input out, where that is allowed.
+ * a name, its place in the input list, from 1: FM_INPUT(3), or its ID:
+ * FM_ID(50). Places move when an input is removed or moved, names and IDs do
+ * not. fm_program_input and fm_preview_input give places. FM_ANY leaves an
+ * input out, where that is allowed.
  *
  * Every action has two forms. fm_cut ends the script when the show refuses
  * it. fm_try_cut returns 1 when the show accepted it and 0 when the show is
@@ -24,6 +25,7 @@ typedef struct { int at; int len; } fm_text;
     __attribute__((import_module("freemix_v1"), import_name(#name))) extern void fm_##name(__VA_ARGS__); \
     __attribute__((import_module("freemix_v1"), import_name("try_" #name))) extern int fm_try_##name(__VA_ARGS__)
 #define FM_INPUT(n) (n), 0
+#define FM_ID(n) (int)(n), -1
 #define FM_ANY 0, 0
 #define FM_TEXT(s) (int)(s), (int)(sizeof(s) - 1)
 #define FM_RUN __attribute__((export_name("run"))) void run(void)

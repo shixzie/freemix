@@ -25,12 +25,13 @@ pub struct ScriptRunResult {
 /// A script counts places, and everything around it takes IDs, so the number may be one.
 priv fn no_input_at(show: ShowState, number: u32) -> freemix.command.Rejection {
     let id = freemix.types.InputId { value: number.to_u64() }
-    let there = if show.has_input(id) { " The input with the ID ${number} is at place ${show.input_number(id)}." } else { "" }
+    let more = if show.has_input(id) { "The input with the ID ${number} is at place ${show.input_number(id)}: write id ${number} for it, or its name in quotes" }
+        else { "A name in quotes works too, or id and the input's ID" }
     reject_not_found("input", "unknown_input",
-        "there is no input at place ${number}: a script counts places in the input list, and the list has ${show.inputs.len()}.${there} A name in quotes works too")
+        "there is no input at place ${number}: a script counts places in the input list, and the list has ${show.inputs.len()}. ${more}")
 }
 
-/// The one way from what a script writes to an input: its place in the list, from 1, or its exact name.
+/// The one way from what a script writes to an input: its place in the list, from 1, its exact name or its ID.
 fn resolve_script_input(
     show: ShowState,
     reference: freemix.script.InputRef,
@@ -44,10 +45,14 @@ fn resolve_script_input(
             .Some(id) => .Ok(id),
             .None => .Err(reject_not_found("input", "unknown_input", "input named ${name} does not exist")),
         },
+        .Id(number) => {
+            let id = freemix.types.InputId { value: number }
+            if show.has_input(id) { .Ok(id) } else { .Err(reject_not_found("input", "unknown_input", "there is no input with the ID ${number}")) }
+        },
     }
 }
 
-/// The input that the place or name in `action` finds. None if the action names
+/// The input that the place, name or ID in `action` finds. None if the action names
 /// no input, as `cut` alone, which takes Preview, or one that is not there.
 fn script_action_input(show: ShowState, action: freemix.script.ScriptAction) -> Option<freemix.types.InputId> {
     let named: Option<freemix.script.InputRef> = match action {

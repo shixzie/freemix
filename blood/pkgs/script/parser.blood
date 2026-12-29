@@ -36,6 +36,8 @@ pub enum ExprKind {
     Bool(bool),
     Var(str),
     Builtin(Builtin),
+    /// `id 50`, an input by its ID. Only a whole argument of a command is one.
+    InputId(u64),
     Unary(UnaryOp, Box<Expr>),
     Binary(BinaryOp, Box<Expr>, Box<Expr>),
 }
@@ -417,7 +419,7 @@ priv fn action_statement(verb: Verb, at: Span, rest: [Token], answer: Option<str
             fallback: at,
         }
         while true {
-            arguments.push(cursor.expression()?)
+            arguments.push(cursor.argument()?)
             match cursor.peek() {
                 .None => break,
                 .Some(token) => match token.tok.clone() {
@@ -530,6 +532,17 @@ priv fn Cursor.is_word(c: Cursor, word: str) -> bool {
         },
         .None => false,
     }
+}
+
+/// One argument of a command. `id` is no reserved word: alone, or before
+/// anything but a number, it is a variable as everywhere else.
+priv fn Cursor.argument(mut c: Cursor) -> Result<Expr, ScriptFailure> {
+    if c.is_word("id") && c.next + 1 < c.tokens.len() && c.tokens[c.next + 1].tok is .Int(id) {
+        let at = c.tokens[c.next].at
+        c.next += 2
+        return Result.Ok(Expr.leaf(ExprKind.InputId(id), at))
+    }
+    c.expression()
 }
 
 priv fn Cursor.expression(mut c: Cursor) -> Result<Expr, ScriptFailure> {

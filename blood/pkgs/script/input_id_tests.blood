@@ -1,0 +1,71 @@
+namespace freemix.script
+
+test "script input ids: every verb that takes an input takes an ID, and its line reads the same again" {
+    let lines = ["preview id 50", "cut id 50", "transition fade, 25, id 50", "stinger 1, 5, id 50", "overlay 2, id 50", "title_on id 50, 3",
+        "title_text id 50, 1, \"a\"", "title_number id 50, 1, 42", "title_add id 50, 1, -5", "title_off id 50", "gain id 50, -6000", "mute id 50",
+        "unmute id 50", "play id 50", "pause id 50", "restart id 50", "seek id 50, 120", "page_next id 50", "page_previous id 50", "page_first id 50",
+        "page_last id 50", "page_goto id 50, 4"]
+    let takes: u64 = 0
+    for verb in Verb.all() { if (wm_verb(verb).args().any { a => a is .Input | .MaybeInput }) { takes += 1 } }
+    assert lines.len() == takes
+    provide { ScriptHost.Memory } {
+        for line in lines {
+            ScriptHostControl.reset()
+            let _ = mt_expect_ok(line, Limits.default())
+            assert ScriptHostControl.actions().len() == 1 && ScriptHostControl.actions()[0].source() == line
+            assert must_parse(line).format() == line && must_parse("let ok = try ${line}").format() == "let ok = try ${line}"
+        }
+        // The largest number that a script can write.
+        ScriptHostControl.reset()
+        let _ = mt_expect_ok("cut id 18446744073709551615", Limits.default())
+        assert ScriptHostControl.actions() == [.Take { input: .Some(.Id(18_446_744_073_709_551_615)), effect: .Cut, frames: 0 }]
+    }
+}
+
+test "script input ids: id stays the name of a variable, and an ID is no value" {
+    provide { ScriptHost.Memory } {
+        let _ = mt_expect_ok("let id = 3\npreview id\ncut id 4\nmute id - 1\nif id == 3\ncut id\nend", Limits.default())
+        assert ScriptHostControl.actions() == [.Preview(.Number(3)), .Take { input: .Some(.Id(4)), effect: .Cut, frames: 0 },
+            .Mute { input: .Number(2), muted: true }, .Take { input: .Some(.Number(3)), effect: .Cut, frames: 0 }]
+        ScriptHostControl.reset()
+        // All of these were refused before there were IDs, and still are.
+        for line in ["let x = id 5", "wait id 5", "if id 5 == 5\nend", "cut id 5 + 1", "cut (id 5)", "cut -id 5", "cut id \"a\"", "cut id id 5", "cut id 5 5"] {
+            assert sk_fail(line).0 == .Syntax
+        }
+        for (line, why) in [("title_number 1, id 5, 3", "title_number needs a field number as a number, not an input's ID"),
+            ("overlay id 5, 1", "overlay needs an overlay channel as a number, not an input's ID"),
+            ("title_text 1, 1, id 5", "title_text needs text, not an input's ID"), ("clock id 5, \"start\"", "clock needs text, not an input's ID"),
+            ("cut id", "id is not defined")] {
+            std.r#test.assert_eq(line, mt_failure(mt_report(line, Limits.default())).message, why)
+        }
+        assert ScriptHostControl.actions().is_empty()
+    }
+}
+
+test "script input ids: a run that waits goes on with the same ID, and saves nothing of it" {
+    let source = "cut id 5\nwait 3\ncut id 5"
+    provide { ScriptHost.Memory } {
+        let first = mt_expect_ok(source, Limits.default())
+        let .Some(waiting) = first.suspension else { assert false; return }
+        assert waiting.state.variables.is_empty()
+        let last = resume(must_parse(source), waiting.state, Limits.default())
+        assert last.failure.is_none() && last.suspension.is_none()
+        let cut: ScriptAction = .Take { input: .Some(.Id(5)), effect: .Cut, frames: 0 }
+        assert ScriptHostControl.actions() == [cut.clone(), cut]
+    }
+}
+
+test "script input ids: in a module an ID is the number with a length of -1, for an input only" {
+    // cut(50, -1); title_off(-1, -1); preview(50, 0)
+    let code: Vec<u8> = [0x41, 50, 0x41, 0x7f, 0x10, 0, 0x41, 0x7f, 0x41, 0x7f, 0x10, 1, 0x41, 50, 0x41, 0, 0x10, 2]
+    let .Ok(script) = load_wasm_script(wm_module([wm_verb(.Cut), wm_verb(.TitleOff), wm_verb(.Preview)], code)) else { assert false; return }
+    // title_text(50, -1, 1, 0, -1): the text has no such form.
+    let text: Vec<u8> = [0x41, 50, 0x41, 0x7f, 0x42, 1, 0x41, 0, 0x41, 0x7f, 0x10, 0]
+    let .Ok(wrong) = load_wasm_script(wm_module([wm_verb(.TitleText)], text)) else { assert false; return }
+    provide { ScriptHost.Memory } {
+        assert wm_run(script).pause == .Done
+        assert ScriptHostControl.actions() == [.Take { input: .Some(.Id(50)), effect: .Cut, frames: 0 }, .TitleOff(.Id(4_294_967_295)), .Preview(.Number(50))]
+        ScriptHostControl.reset()
+        assert wm_run(wrong).pause is .Failed { kind: .Budget(.StringBytes), .. } && ScriptHostControl.actions().is_empty()
+    }
+}
