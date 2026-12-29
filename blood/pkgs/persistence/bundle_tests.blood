@@ -153,20 +153,12 @@ test "project file: a replay camera that shows the replay is refused by field, i
     }
 }
 
-test "project file: a network input with a time limit out of range is told by number, field and limits, and the file stays" {
+test "project file: a network input with a time limit below the least that a reader takes keeps nobody from opening it" {
     provide { std.sys.MemFs } {
-        std.sys.Fs.make_dir_all("show.freemix")?
-        let waits: Vec<(u32, bool)> = [(0, true), (100, true), (99, false), (1, false), (600_001, false)]
-        for (timeout_ms, good) in waits {
-            let project = t_project(1, "Remote show")
-            let config = freemix.model.NetworkStreamConfig { url: "rtp://192.0.2.1:5004" }
-            project.add_input(freemix.model.Input { id: freemix.types.InputId { value: 7 }, name: "Remote", kind: .NetworkStream { config }, required_capabilities: [] })?
-            project.inputs[0].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "rtp://192.0.2.1:5004", timeout_ms } }
-            let text = std.json.encode(freemix.model.ProjectDocument { schema_version: PROJECT_SCHEMA_VERSION, applied_sequence: 0, applied_revision: .None, project })
-            std.sys.Fs.write("show.freemix/project.json", std.bytes.of_str(text))?
-            let told = try { let _ = load_project_bundle("show.freemix")?; "opened" } catch { why => PersistenceError.message(why) }
-            assert told == if good { "opened" } else { "project is invalid (1 issue(s)): input 7: timeout_ms must be 0 (the usual ten seconds) or 100 to 600000 milliseconds" }
-            assert std.sys.Fs.read_text("show.freemix/project.json")? == text
-        }
+        let project = t_project(1, "Remote show")
+        let config = freemix.model.NetworkStreamConfig { url: "rtp://192.0.2.1:5004", timeout_ms: 50 }
+        project.add_input(freemix.model.Input { id: freemix.types.InputId { value: 7 }, name: "Remote", kind: .NetworkStream { config }, required_capabilities: [] })?
+        save_project_bundle("show.freemix", project.clone())?
+        assert load_project_bundle("show.freemix")? == project
     }
 }

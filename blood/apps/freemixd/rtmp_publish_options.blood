@@ -233,7 +233,7 @@ pub struct RtmpPublishPlan {
     pub ticket: InputTicket
     kind: freemix.model.InputKind
     pub canvas: freemix.live_source.Canvas
-    pub stall_ms: u64 = 10_000
+    pub stall_ms: u64
     pub loss_slate: bool = true
 }
 

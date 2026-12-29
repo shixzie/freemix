@@ -4,9 +4,9 @@ priv fn waiting(url: str, timeout_ms: u32) -> freemix.model.NetworkStreamConfig 
     freemix.model.NetworkStreamConfig { url: url.clone(), timeout_ms }
 }
 
-test "stall time: an input whose project says nothing waits ten seconds in every reader, and any other number is its own" {
+test "stall time: an input whose project says nothing waits ten seconds in every reader, and one that says less than the least waits that" {
     // The numbers are written out: the test of FFmpeg's joins over RTP goes by the reader's own, which is this one.
-    let cases: Vec<(u32, u64)> = [(0, 10_000), (100, 100), (2_000, 2_000), (600_000, 600_000)]
+    let cases: Vec<(u32, u64)> = [(0, 10_000), (1, 100), (50, 100), (100, 100), (2_000, 2_000), (600_000, 600_000)]
     provide { ReelHost } { provide { freemix.live_source.Sources.Ffmpeg } {
         let p = reel_project()?
         let show = freemix.engine.from_project(p)?
@@ -24,7 +24,7 @@ test "stall time: an input whose project says nothing waits ten seconds in every
 }
 
 test "stall time: an SRT input of our own listener waits ten seconds too, and never less than one" {
-    let cases: Vec<(u32, u64)> = [(0, 10_000), (100, 1_000), (20_000, 20_000)]
+    let cases: Vec<(u32, u64)> = [(0, 10_000), (50, 1_000), (100, 1_000), (20_000, 20_000)]
     for (timeout_ms, want) in cases {
         let p = srt_project(.Listener)?
         let net = waiting("srt://10.0.0.4:9000", timeout_ms)
@@ -32,6 +32,19 @@ test "stall time: an SRT input of our own listener waits ten seconds too, and ne
         net.passphrase = .Some(SRT_PASS.clone())
         p.inputs[2].kind = .NetworkStream { config: net }
         let plans = plan_srt_inputs(srt_args(["--srt-input", "3=listener:10.0.0.4:9000"])?, .Some(srt_native(p)), p)?
+        assert plans.len() == 1 && plans[0].stall_ms == want
+    }
+}
+
+test "stall time: an RTMP publisher waits ten seconds too, and never less than one" {
+    let cases: Vec<(u32, u64)> = [(0, 10_000), (50, 1_000), (100, 1_000), (20_000, 20_000)]
+    for (timeout_ms, want) in cases {
+        let p = rtmp_live_project()?
+        let net = waiting("rtmp://127.0.0.1:1935/live", timeout_ms)
+        net.mode = .Listener
+        p.inputs[2].kind = .NetworkStream { config: net }
+        let show = freemix.engine.from_project(p)?
+        let plans = plan_rtmp_publish_inputs(rtmp_live_plan(rtmp_live_text("", p.inputs[2].id.value))?, .Some(srt_native(p)), show, p)?
         assert plans.len() == 1 && plans[0].stall_ms == want
     }
 }

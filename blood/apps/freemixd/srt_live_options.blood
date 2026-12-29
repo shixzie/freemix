@@ -202,7 +202,7 @@ pub struct SrtInputPlan {
     pub link: freemix.network.SrtLiveLink
     pub canvas: freemix.live_source.Canvas
     /// Without media for this long, a connection is dropped and tried again.
-    pub stall_ms: u64 = 10_000
+    pub stall_ms: u64
     /// Of FFmpeg's libavformat, 0 if not known. It decides how the media is counted.
     pub avformat: u64 = 0
 }

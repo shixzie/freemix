@@ -15,21 +15,19 @@ priv fn impatient(url: str) -> SourceSpec {
     spec
 }
 
-test "patience: a project that says nothing waits ten seconds, and any other number is its own" {
-    assert stall_ms_of(0) == 10_000 && stall_ms_of(100) == 100 && stall_ms_of(600_000) == 600_000
+test "patience: a project that says nothing waits ten seconds, less than the least counts as that, and any other number is its own" {
+    assert stall_ms_of(0) == 10_000 && stall_ms_of(1) == 100 && stall_ms_of(99) == 100 && stall_ms_of(100) == 100 && stall_ms_of(101) == 101 && stall_ms_of(600_000) == 600_000
     assert url_spec("udp://h:1").stall_ms == 10_000
-    // The model and the reader refuse the same numbers.
     let limits: Vec<(u64, bool)> = [(99, false), (100, true), (600_000, true), (600_001, false)]
     for (ms, good) in limits {
         let spec = url_spec("udp://h:1")
         spec.stall_ms = ms
         assert (try check_spec(spec)).is_ok() == good
-        assert (try freemix.model.NetworkStreamConfig { url: "udp://h:1", timeout_ms: ms.to_u32() }.validate()).is_ok() == good
     }
 }
 
 test "patience: only a connection over RTP gets more time until its first media, and never less than the project says" {
-    let cases: Vec<(str, u64, u64)> = [("rtp://h:1", 100, 8_000), ("rtp://h:1", 7_999, 8_000), ("rtp://h:1", 20_000, 20_000), ("udp://h:1", 100, 100),
+    let cases: Vec<(str, u64, u64)> = [("rtp://h:1", 100, 10_000), ("rtp://h:1", 9_999, 10_000), ("rtp://h:1", 20_000, 20_000), ("udp://h:1", 100, 100),
         ("tcp://h:1", 100, 100), ("srt://h:1", 100, 100), ("rtsp://h/a", 100, 100), ("rtmp://h/a", 100, 100)]
     for (url, ms, want) in cases {
         let spec = url_spec(url)
@@ -62,19 +60,19 @@ test "patience: a stream over RTP that takes six seconds to begin plays at the f
     } }
 }
 
-test "patience: silence from the start ends RTP after eight seconds and every other address after the project's two" {
-    let cases: Vec<(str, u64)> = [("rtp://h:1", 9), ("udp://h:1", 3), ("tcp://h:1", 3), ("rtsp://h/a", 3)]
+test "patience: silence from the start ends RTP after ten seconds and every other address after the project's two" {
+    let cases: Vec<(str, u64)> = [("rtp://h:1", 11), ("udp://h:1", 3), ("tcp://h:1", 3), ("rtsp://h/a", 3)]
     for (url, want) in cases {
         provide { Told } { provide { Sources.Ffmpeg } {
             let id = Sources.open(impatient(url))?
             wide_later(1)
-            assert "${url} ${stalls_after(id, 12)?}" == "${url} ${want}"
+            assert "${url} ${stalls_after(id, 14)?}" == "${url} ${want}"
             Sources.close(id)?
         } }
     }
 }
 
-test "patience: a second connection over RTP has the same eight seconds as the first" {
+test "patience: a second connection over RTP has the same ten seconds as the first" {
     provide { Told } { provide { Sources.Ffmpeg } {
         let spec = impatient("rtp://h:1")
         spec.retries = 3
@@ -91,7 +89,7 @@ test "patience: a second connection over RTP has the same eight seconds as the f
         let second = ScreenScript.running("ffmpeg")
         assert second != 0 && second != first
         // The first one's pictures are not counted as its own.
-        for _ in 0..7 { wide_later(1000) }
+        for _ in 0..9 { wide_later(1000) }
         assert ScreenScript.running("ffmpeg") == second && Sources.status(id)?.reconnects == 1
         for _ in 0..2 { wide_later(1000) }
         assert Sources.status(id)?.reconnects == 2

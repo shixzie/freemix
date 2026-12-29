@@ -159,21 +159,6 @@ pub fn StreamMode.waits_for_peer(mode: StreamMode) -> bool {
     }
 }
 
-/// The limits of `NetworkStreamConfig.timeout_ms`, besides 0. The reader refuses the same.
-pub const MIN_STREAM_TIMEOUT_MS: u32 = 100
-pub const MAX_STREAM_TIMEOUT_MS: u32 = 600_000
-priv const STREAM_TIMEOUT_FIELD: str = "kind.network_stream.timeout_ms"
-
-/// The rule in words, for a project that breaks it: the input, the field and its limits.
-pub fn stream_timeout_rule(input: u64) -> str {
-    "input ${input}: timeout_ms must be 0 (the usual ten seconds) or ${MIN_STREAM_TIMEOUT_MS} to ${MAX_STREAM_TIMEOUT_MS} milliseconds"
-}
-
-/// The input whose `timeout_ms` this issue is about, or none if it is about something else.
-pub fn ValidationError.stream_timeout_input(fault: ValidationError) -> Option<u64> {
-    if fault.field == STREAM_TIMEOUT_FIELD && fault.entity is .Some(.Input { id }) { .Some(id) } else { .None }
-}
-
 /// Network stream receive configuration.
 @derive(Eq, Show, std.Default, std.Json)
 pub struct NetworkStreamConfig {
@@ -183,7 +168,6 @@ pub struct NetworkStreamConfig {
     pub jitter_ms: u32 = 0
     pub reconnect_attempts: u32 = 0
     pub reconnect_delay_ms: u32 = 100
-    /// After how long without media the input is connected anew. 0 is the usual time, ten seconds.
     pub timeout_ms: u32 = 0
     pub stream_id: Option<str> = Option.None
     pub stream_key: Option<str> = Option.None
@@ -264,8 +248,8 @@ pub fn NetworkStreamConfig.validate(config: NetworkStreamConfig) -> () fails { M
     if config.credential is .Some(name) && !credential_name_is_valid(name) {
         fail ModelError.OutOfRange { field: "kind.network_stream.credential" }
     }
-    if config.timeout_ms != 0 && (config.timeout_ms < MIN_STREAM_TIMEOUT_MS || config.timeout_ms > MAX_STREAM_TIMEOUT_MS) {
-        fail ModelError.OutOfRange { field: STREAM_TIMEOUT_FIELD.clone() }
+    if config.timeout_ms > 600_000 {
+        fail ModelError.OutOfRange { field: "kind.network_stream.timeout_ms" }
     }
 }
 

@@ -141,7 +141,7 @@ test "late text: without a description the filters are those of before, a moment
         assert late_until(quick, 0) == 300 * NS_PER_MS && late_until(spec, 7) == 9000 * NS_PER_MS + 7
         // A connection over RTP is given longer to begin, and its filters wait as long.
         quick.input = .Url("rtp://h:1")
-        assert late_until(quick, 0) == 7000 * NS_PER_MS
+        assert late_until(quick, 0) == 9000 * NS_PER_MS
     } }
 }
 

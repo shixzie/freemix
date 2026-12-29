@@ -1382,7 +1382,7 @@ Protocol 2.46 adds network stream inputs (IN-015).
   `udp`; anything but `auto` only for `rtsp://`), `jitter_ms`
   (40..=5000), `backoff_min_ms` and `backoff_max_ms` (100..=60000, minimum
   not above maximum), `give_up` (`never` or a canonical 1..=10000
-  attempt count), `timeout_ms` (0, or 100..=600000), and `stall` (`freeze` holds
+  attempt count), `timeout_ms` (0, or 100..=600000; a saved project may hold 1 to 99), and `stall` (`freeze` holds
   the last picture, `black` shows black; audio fades to silence either
   way). The URL is at most 512 bytes of printable ASCII with a host, and its
   scheme is `rtsp`, `rtp`, `udp`, `tcp`, `http`, or `https` (a `.m3u8`

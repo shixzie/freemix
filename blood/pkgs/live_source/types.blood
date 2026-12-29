@@ -143,7 +143,7 @@ pub struct SourceSpec {
     /// 2160p30 source holds four. For live inputs this bounds latency, but a URL
     /// whose media keeps coming in bursts holds up to two seconds for as long as it does.
     pub buffer_frames: u64 = 6
-    /// How long it may give nothing (100..=600000). A connection over RTP gets at least 8 s until its first media.
+    /// How long it may give nothing (100..=600000). A connection over RTP gets at least ten seconds until its first media.
     pub stall_ms: u64 = USUAL_STALL_MS
     /// Consecutive reconnects of a URL before it stays Failed. Delivered media resets the count. A login or a
     /// certificate that is refused before any media came is not tried again at all, and later no more than

@@ -662,7 +662,7 @@ priv fn check_spec(spec: SourceSpec) fails { SourceError } {
         if !url.starts_with("rtsp://") && !url.starts_with("rtsps://") { fail SourceError.InvalidSpec }
     }
     if spec.buffer_frames < 2 || spec.buffer_frames > MAX_BUFFER_FRAMES || spec.retries > 10_000 ||
-        spec.stall_ms < freemix.model.MIN_STREAM_TIMEOUT_MS.to_u64() || spec.stall_ms > freemix.model.MAX_STREAM_TIMEOUT_MS.to_u64() { fail SourceError.InvalidSpec }
+        spec.stall_ms < LEAST_STALL_MS || spec.stall_ms > MOST_STALL_MS { fail SourceError.InvalidSpec }
     if spec.video is .Some(c) {
         if c.width < 2 || c.height < 2 || c.width > 8192 || c.height > 8192 || c.width * c.height > 4096 * 2160 {
             fail SourceError.InvalidSpec

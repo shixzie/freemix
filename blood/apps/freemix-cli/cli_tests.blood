@@ -179,22 +179,6 @@ test "cli: a project whose replay records the replay is refused in words, in eac
     }
 }
 
-test "cli: a project whose network input has a time limit out of range is refused in words, in each language, and stays as it is" {
-    provide { freemix.catalog.Catalogs.BuiltIn, freemix.vetting.FileTrial.Off, std.sys.MemFs } {
-        assert run_cli(["new", "slow.freemix"].to_vec()).exit_code == 0u8
-        let doc = std.json.decode<freemix.model.ProjectDocument>(std.sys.Fs.read_text("slow.freemix/project.json")?)?
-        let id = doc.project.inputs[0].id.value
-        doc.project.inputs[0].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "rtp://192.0.2.1:5004", timeout_ms: 50 } }
-        let text = std.json.encode(doc)
-        std.sys.Fs.write("slow.freemix/project.json", std.bytes.of_str(text))?
-        let out = run_cli(["status", "slow.freemix"].to_vec())
-        assert out.exit_code == 1u8 && out.stderr.contains("input ${id}: timeout_ms must be 0 (the usual ten seconds) or 100 to 600000 milliseconds")
-        let spanish = cli_translate(out.stderr, "es")
-        assert spanish.contains("entrada ${id}: timeout_ms debe ser 0 (los diez segundos habituales) o de 100 a 600000 milisegundos") && !spanish.contains("must be")
-        assert std.sys.Fs.read_text("slow.freemix/project.json")? == text
-    }
-}
-
 test "cli: new rejects existing bundles and invalid roots, honors --name" {
     provide { freemix.vetting.FileTrial.Off, std.sys.MemFs } {
         assert run_cli(["new", "one.freemix"].to_vec()).exit_code == 0u8

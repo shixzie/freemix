@@ -149,9 +149,9 @@ test "net inputs: a stream over RTP that is on its way already plays at the firs
         let url = "rtp://127.0.0.1:${free_rtp_port()?}"
         let sender = background("ffmpeg", ["-nostdin", "-v", "error", "-re", "-i", "whole.ts", "-map", "0", "-c", "copy", "-f", "rtp_mpegts", url.clone()], root)?
         std.sys.Clock.sleep(std.time.millis(1_000))
-        // As the daemon opens it: with the usual patience, and with a short one. No join is done within 2 s.
-        for stall_ms in [USUAL_STALL_MS, USUAL_STALL_MS, 2_000] {
-            let id = Sources.open(SourceSpec { input: .Url(url.clone()), video: .Some(SMALL), audio: true, retries: 1000, stall_ms })?
+        for _ in 0..3 {
+            // As the daemon opens it: with the usual patience.
+            let id = Sources.open(SourceSpec { input: .Url(url.clone()), video: .Some(SMALL), audio: true, retries: 1000 })?
             let got = collect(id, 25, 20_000)?
             assert all_came(got, 25, id, sender)?
             assert Sources.status(id)?.reconnects == 0 && got.images == 25 && got.loud > 15
