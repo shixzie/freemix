@@ -2,6 +2,10 @@
 
 A new image is a new number, a line here and new lock files, reviewed like code. An image is never changed in place.
 
+## 7 (not built yet)
+- Blood 0.0.26, by checksum, is the only version, and the packages are those of its `package.lock`. Nothing else is meant to change.
+- Until it is built, machines of image 6 fetch 0.0.26 when they start (`toolchains`).
+
 ## 6 (26 Dec 2026)
 - Blood 0.0.23, by checksum, is the only version. A tree that pins another one is an error; `blood` downloads nothing by itself (`BLOOD_TOOLCHAIN_AUTO=0`).
 - The packages of `package.lock` are in the image; when the tree has a newer lock file, only what is new is fetched. A job server and a CI run copy them into the slot's cache folder (`BLOOD_CACHE_DIR`, `v1/pkgs`) when it has none, and
