@@ -7,6 +7,8 @@ pub struct ScreenStatus {
     pub state: str
     pub mode: Option<str> = .None
     pub mode_fallback: bool = false
+    pub mode_note: Option<str> = .None
+    pub mode_before: Option<str> = .None
     pub hdr: Option<str> = .None
     pub health: freemix.presenter.OutputHealth = .Waiting
     pub frames: u64 = 0
@@ -177,9 +179,30 @@ priv fn wire_hdr(state: freemix.io.HdrState) -> freemix.protocol.HdrState {
     }
 }
 
+priv fn wire_mode_note(note: freemix.io.DisplayModeNote) -> freemix.protocol.DisplayModeNote {
+    match note {
+        .Set => .Set,
+        .Found => .Found,
+        .Absent => .Absent,
+        .Beside => .Beside,
+        .Refused => .Refused,
+        .Changed => .Changed,
+        .Rotated => .Rotated,
+        .Scaled => .Scaled,
+        .Shared => .Shared,
+        .Fixed => .Fixed,
+    }
+}
+
 priv fn display_signal(row: freemix.presenter.OutputStatus, overridden: bool) -> freemix.protocol.DisplaySignalStatus {
+    let note: Option<freemix.protocol.DisplayModeNote> = .None
+    let before: Option<freemix.protocol.DisplayMode> = .None
+    if row.state is .Active(shown) {
+        if shown.mode_note is .Some(n) { note = .Some(wire_mode_note(n)) }
+        if shown.mode_before is .Some(m) { before = .Some(wire_display_mode(m)) }
+    }
     freemix.protocol.DisplaySignalStatus {
-        slot: wire_slot(row.output), source: wire_source(row.source), overridden,
+        slot: wire_slot(row.output), source: wire_source(row.source), overridden, mode_note: note, mode_before: before,
         signal: match row.state {
             .Waiting(reason) => .Waiting(wire_wait(reason)),
             .Active(a) => .Active {
@@ -245,6 +268,8 @@ priv fn report_display(row: freemix.presenter.OutputStatus) -> ScreenStatus need
         .Active(active) => {
             out.mode = .Some(active.mode.format())
             out.mode_fallback = active.mode_fallback
+            if active.mode_note is .Some(note) { out.mode_note = .Some(note.as_str()) }
+            if active.mode_before is .Some(old) { out.mode_before = .Some(old.format()) }
             out.hdr = .Some(active.hdr.as_str())
         },
         .Waiting(reason) => out.state = reason.as_str(),
@@ -297,6 +322,7 @@ priv fn display_inventory(enabled: bool, presenting: bool) -> freemix.protocol.D
                 .Sdr => .SdrDisplayNotCapable,
                 .Hdr => .Hdr,
             },
+            mode_fixed: if screen.fixed() is .Some(why) { .Some(wire_mode_note(why)) } else { .None },
         })
     }
     inventory

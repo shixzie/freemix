@@ -224,6 +224,17 @@ from a terminal of that desktop, or use the service of your own session, after
 Without them freemixd refuses to start and names the reason. With
 `--display-presenter-if-available` it starts anyway, without the displays.
 
+An output saved with an exact mode sets that mode on its display and puts the old one back
+at the end of the show. An output with the current mode changes nothing. If freemixd is
+killed or crashes, the display stays in the mode of the show, and freemixd cannot know the
+old one at its next start. The log of the show names it:
+
+    freemixd: display DP-1: mode set to 1920x1080 at 50 Hz, was 3840x2160 at 60 Hz
+
+Put it back in the settings of the desktop, or with the name of the socket from `xrandr`:
+
+    xrandr --output DP-1 --mode 3840x2160 --rate 60
+
 ## Web pages and memory
 
 Web pages used as inputs may take half of the machine's memory together, or half of

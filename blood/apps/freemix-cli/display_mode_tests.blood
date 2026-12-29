@@ -1,0 +1,27 @@
+namespace freemix_cli_main
+
+test "display modes: the list has a sentence below its rows, with a Spanish and an Arabic text" {
+    provide { LanguageDisk } {
+        let root = ""
+        for at in [".", "..", "../..", "../../..", "blood"] { if std.sys.Fs.exists("${at}/pkgs/catalog") ?? false { root = at.clone(); break } }
+        let arabic: Vec<str> = []
+        for e in freemix.catalog.read_po(std.sys.Fs.read_text("${root}/locale/ar.po")?)?.entries {
+            if !e.texts.is_empty() && !e.texts[0].is_empty() { arabic.push(e.id.clone()) }
+        }
+        let mode = freemix.protocol.DisplayMode { width: 1920, height: 1080, refresh_millihertz: 50_000 }
+        let row = freemix.protocol.DisplaySignalStatus { slot: .Secondary, source: .Program, signal: .Active { mode, mode_fallback: false, hdr: .Sdr, live: true } }
+        assert display_mode_sentences([row]).is_empty()
+        row.mode_note = .Some(.Set)
+        row.mode_before = .Some(freemix.protocol.DisplayMode { width: 3840, height: 2160, refresh_millihertz: 60_000 })
+        let said = display_mode_sentences([row])
+        assert said == "display 2  Display mode set by FreeMix: 1920x1080 at 50 Hz (was 3840x2160 at 60 Hz)\n"
+        assert cli_translate(said, "es") == "display 2  Modo puesto por FreeMix: 1920x1080 a 50 Hz (antes 3840x2160 a 60 Hz)\n"
+        assert arabic.contains(freemix.catalog.catalog_id("cli", "Display mode set by FreeMix: {size} at {rate} Hz (was {before} at {old} Hz)"))
+        for note in [freemix.protocol.DisplayModeNote.Found, .Absent, .Beside, .Refused, .Changed, .Rotated, .Scaled, .Shared, .Fixed] {
+            row.mode_note = .Some(note)
+            let words = freemix.ui.display_note_words(note)
+            assert cli_translate(display_mode_sentences([row]), "es") == "display 2  ${words.es}\n"
+            assert arabic.contains(freemix.catalog.catalog_id("cli", words.en))
+        }
+    }
+}

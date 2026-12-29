@@ -1,0 +1,29 @@
+namespace freemix.ui
+
+priv fn mode_row(note: Option<freemix.protocol.DisplayModeNote>, now: u32, before: Option<u32>) -> freemix.protocol.DisplaySignalStatus {
+    freemix.protocol.DisplaySignalStatus { slot: .Primary, source: .Program, mode_note: note,
+        signal: .Active { mode: freemix.protocol.DisplayMode { width: 1920, height: 1080, refresh_millihertz: now }, mode_fallback: false, hdr: .Sdr, live: true },
+        mode_before: if before is .Some(rate) { .Some(freemix.protocol.DisplayMode { width: 3840, height: 2160, refresh_millihertz: rate }) } else { .None } }
+}
+
+test "display modes: the row of an output names the mode that FreeMix set and the one before it, to two places" {
+    let said = display_mode_words(mode_row(.Some(.Set), 50_000, .Some(60_000)))
+    assert said is .Some(t) && t.en == "Display mode set by FreeMix: 1920x1080 at 50 Hz (was 3840x2160 at 60 Hz)"
+        && t.es == "Modo puesto por FreeMix: 1920x1080 a 50 Hz (antes 3840x2160 a 60 Hz)"
+    let close = display_mode_words(mode_row(.Some(.Set), 59_940, .Some(59_997)))
+    assert close is .Some(u) && u.en == "Display mode set by FreeMix: 1920x1080 at 59.94 Hz (was 3840x2160 at 60 Hz)"
+    let odd = display_mode_words(mode_row(.Some(.Set), 60_052, .Some(0)))
+    assert odd is .Some(v) && v.en == "Display mode set by FreeMix: 1920x1080 at 60.05 Hz (was 3840x2160 at ? Hz)"
+    assert display_mode_words(mode_row(.None, 50_000, .None)).is_none()
+    let waiting = freemix.protocol.DisplaySignalStatus { mode_note: .Some(.Beside), slot: .Primary, source: .Program, signal: .Waiting(.DisplayAbsent) }
+    assert display_mode_words(waiting).is_none()
+}
+
+test "display modes: every other note has a sentence of its own in both languages" {
+    let seen: Vec<str> = []
+    for note in [freemix.protocol.DisplayModeNote.Found, .Absent, .Beside, .Refused, .Changed, .Rotated, .Scaled, .Shared, .Fixed] {
+        let .Some(t) = display_mode_words(mode_row(.Some(note), 50_000, .None)) else { assert false; return }
+        assert t == display_note_words(note) && t.en != t.es && t.en.len() <= 90 && t.es.len() <= 90 && !seen.contains(t.en)
+        seen.push(t.en.clone())
+    }
+}

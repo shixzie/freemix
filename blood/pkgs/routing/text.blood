@@ -77,6 +77,8 @@ pub fn signal_text(row: freemix.protocol.DisplaySignalStatus) -> str {
             "${video} ${mode_text(mode)}${fallback} ${hdr.token()}"
         },
     }
+    if row.mode_note is .Some(note) { state = "${state} mode-note=${note.token()}" }
+    if row.mode_before is .Some(old) { state = "${state} mode-before=${mode_text(old)}" }
     let launch = if row.overridden { " (launch override)" } else { "" }
     "display ${row.slot.number()} ${row.source.token()} ${state}${launch}"
 }
@@ -97,7 +99,8 @@ pub fn inventory_text(inventory: freemix.protocol.DisplayInventory) -> str {
     for i in 0..inventory.displays.len() {
         let screen = inventory.displays[i]
         let modes = screen.modes.map { m => mode_text(m) }
-        text.push("index:${i} id:${screen.id} name:${screen.name} origin=${screen.x},${screen.y} current=${mode_text(screen.current_mode)} ${screen.hdr_capability.token()} modes=${std.text.join(modes, ",")}\n")
+        let fixed = if screen.mode_fixed is .Some(why) { " mode-fixed=${why.token()}" } else { "" }
+        text.push("index:${i} id:${screen.id} name:${screen.name} origin=${screen.x},${screen.y} current=${mode_text(screen.current_mode)} ${screen.hdr_capability.token()} modes=${std.text.join(modes, ",")}${fixed}\n")
     }
     if inventory.settings is .Some(settings) {
         text.push("revision=${settings.revision} overridden=${settings.overridden}\n")

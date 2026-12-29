@@ -102,6 +102,43 @@ shows "the desktop is not as it was" 5 bare
 see cursor 800 300 seen || fail "this script cannot see a pointer"
 pass "one display: the desktop and its pointer are back after the show"
 
+# ---- The mode of the display: Xvfb takes a smaller one.
+x xrandr --newmode fm50 36 1024 1040 1100 1200 576 577 580 600 && x xrandr --addmode screen fm50 || fail "Xvfb does not take another mode"
+mode_now() { x xrandr | awk '/\*/ { print $1; exit }'; }
+turned() { n=0; until [ "$(mode_now)" = "$2" ]; do n=$((n + 1)); [ $n -lt 50 ] || fail "$1: the display has $(mode_now)"; sleep 0.1; done; }
+OWN=$(mode_now)
+[ -n "$OWN" ] && [ "$OWN" != fm50 ] || fail "the mode of the bare screen"
+rm -rf "$BUNDLE"
+seated --display-output display=index:0,source=program,mode=1024x576@50
+until_display "the mode of the output" 1 "r['mode'] == '1024x576@50000' and r['mode_note'] == 'set' and r['mode_before'].startswith('1600x600@') and not r['mode_fallback']"
+turned "the output has its mode" fm50
+bus preview 2; bus cut; bus preview 3
+shows "Program does not fill the smaller mode" 10 small:2
+grep -q "mode set to 1024x576 at 50 Hz, was 1600x600" "$LOG" || fail "the old mode is not in the log"
+FREEMIX_CONTROL_TOKEN="$VIEWER" "$FM_BIN/freemix-cli" remote "$CONTROL" display list >"$FM_WORK/list" || fail "display list"
+grep -q "Display mode set by FreeMix: 1024x576 at 50 Hz (was 1600x600" "$FM_WORK/list" || { cat "$FM_WORK/list" >&2; fail "the command line does not say who set the mode"; }
+ends "an exact mode"
+turned "after the show" "$OWN"
+shows "the desktop is not as it was after a mode" 5 bare
+pass "an exact mode is set for the show, the row and the log name the old one, and it comes back"
+seated --display-output display=index:0,source=program,mode=1024x576@50
+turned "the second show" fm50
+x xrandr --output screen --mode "$OWN" || fail "the desktop cannot change the mode"
+until_display "a mode that the desktop changed" 1 "r['mode_note'] == 'changed' and r['mode_fallback']"
+sleep 3; [ "$(mode_now)" = "$OWN" ] || fail "the daemon fights over the mode"
+ends "a changed mode"
+turned "a changed mode after the show" "$OWN"
+pass "a mode that the desktop changes during the show stays, and the row says so"
+seated --display-output display=index:0,source=program,mode=1024x576@50
+turned "the show that crashes" fm50
+kill -KILL "$DAEMON"; wait "$DAEMON" 2>/dev/null || true; DAEMON=""
+seated --display-output display=index:0,source=program,mode=1024x576@50
+until_display "the mode of the show that crashed" 1 "r['mode_note'] == 'found' and r['mode_before'] is None and not r['mode_fallback']"
+ends "the show after a crash"
+[ "$(mode_now)" = fm50 ] || fail "a mode was put back that nobody can know"
+x xrandr --output screen --mode "$OWN" || fail "xrandr does not put the old mode back"
+pass "after a crash the display keeps the mode, the next show says that the one before is not known, and xrandr puts it back"
+
 # ---- Two displays.
 two_monitors
 rm -rf "$BUNDLE"

@@ -159,6 +159,8 @@ priv fn screen_modes(mut e: DisplayEditor, inventory: freemix.protocol.DisplayIn
         let row = inventory.displays[i]
         if projection_id(key) == .Some(row.id.clone()) { e.connected_mode = .Some(row.current_mode) }
         label = "${row.name}    ·    ${freemix.routing.mode_text(row.current_mode)}    ·    origin ${row.x},${row.y}    ·    ${row.hdr_capability.token()}"
+        // First, because it answers the question why the list beside it has one entry.
+        if row.mode_fixed is .Some(why) { label = "${freemix.ui.display_note_words(why).pick(e.edit.lang)}    ·    ${label}" }
         for mode in row.modes {
             if !(modes.any { pair => pair.0 == .Exact(mode) }) {
                 modes.push((.Exact(mode), freemix.routing.mode_text(mode)))
@@ -208,7 +210,8 @@ priv fn load_display(mut e: DisplayEditor, inventory: freemix.protocol.DisplayIn
     reset_edit(mut e.edit, revision)
 }
 
-priv fn public_screen(view: freemix.studio_admin.OutputView, number: u64) -> str {
+/// `whole` is for the tip. The line has room for the note only without the HDR state, and without a mode that the note names.
+priv fn public_screen(view: freemix.studio_admin.OutputView, number: u64, lang: freemix.ui.GuideLanguage, whole: bool) -> str {
     let saved = "Unassigned"
     for d in view.displays {
         if d.slot.number() == number { saved = freemix.routing.route_text(d) }
@@ -220,7 +223,11 @@ priv fn public_screen(view: freemix.studio_admin.OutputView, number: u64) -> str
                 .Active { mode, mode_fallback, hdr, live } => {
                     let fallback = if mode_fallback { " (fallback)" } else { "" }
                     let picture = if live { "Live" } else { "No picture" }
-                    "${picture}    ·    ${freemix.routing.mode_text(mode)}${fallback}    ·    ${hdr.token()}"
+                    let size = "    ·    ${freemix.routing.mode_text(mode)}${fallback}"
+                    let color = "    ·    ${hdr.token()}"
+                    let note = if freemix.ui.display_mode_words(s) is .Some(said) { "    ·    ${said.pick(lang)}" } else { "" }
+                    if whole || note.is_empty() { "${picture}${size}${color}${note}" }
+                    else if s.mode_note == .Some(.Set) { "${picture}${note}" } else { "${picture}${size}${note}" }
                 },
             }
             let label = if s.overridden { "Override" } else { "Display" }
@@ -254,7 +261,11 @@ priv fn show_public_route(mut e: DisplayEditor, view: freemix.studio_admin.Outpu
 
 priv fn paint_physical(mut e: DisplayEditor, view: freemix.studio_admin.OutputView, inventory: Option<freemix.protocol.DisplayInventory>,
     problem: str, now: u64) needs { OutputKit, StudioWords } {
-    for i in 0..2 { put(mut e.signals[i], public_screen(view, i + 1)) }
+    for i in 0..2 {
+        let line = public_screen(view, i + 1, e.edit.lang, false)
+        if e.signals[i].text != line { OutputKit.tip(e.signals[i].view, words(public_screen(view, i + 1, e.edit.lang, true))) }
+        put(mut e.signals[i], line)
+    }
     fill_picker(mut e.source, screen_sources(view))
     let slot = screen_slot(e)
     let live = view.online && view.can_inspect

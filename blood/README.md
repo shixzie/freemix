@@ -502,13 +502,27 @@ its own:
 On Linux this needs an X11 server: the daemon takes `DISPLAY` and `XAUTHORITY`
 from its environment, and says at the start which of them is missing or wrong.
 A display keeps its ID (`edid:...`, or `x11:` and the name of its socket) over
-a restart. The mode is the one that the desktop has set; another `mode=` is
-reported as `mode_fallback`. A display whose cable is out is `display-absent`,
-also when the desktop leaves its output on, and opens again with the cable. The
-desktop can then be seen for up to half a second. Of two mirrored screens neither
-is absent while one has its cable: the other keeps the ID that it had with its
-cable, and the log says that it is out. A display with two cables stays `active`
-with one of them out, though half of it is dark.
+a restart.
+
+With `mode=current`, the default, FreeMix leaves the display as the desktop has
+set it. An exact mode, such as `mode=1920x1080@50`, is set when the output
+takes the display, and the display gets its own mode back when the output
+leaves it (after two seconds) or the show ends. While it holds, the output's
+row says so and names the mode before. Of two rates the nearer one is taken. A
+mode is not set, and `mode_fallback` with a reason (`mode_note`) stands in the
+row, if the display does not offer it, if it would overlap the display beside
+it, if the server refuses it, or if the display is rotated, scaled, or a part
+or mirror of another. Interlaced modes are not offered. If the desktop changes
+the mode during the show, FreeMix leaves it so. While a screen changes its mode
+the X server may stand still, and with it the other display output; Program,
+recordings and streams go on.
+
+A display whose cable is out is `display-absent`, also when the desktop leaves
+its output on, and opens again with the cable. The desktop can then be seen for
+up to half a second. Of two mirrored screens neither is absent while one has
+its cable: the other keeps the ID that it had with its cable, and the log says
+that it is out. A display with two cables stays `active` with one of them out,
+though half of it is dark.
 The windows take no key and no click. There is no
 output on Wayland alone; under Xwayland the compositor decides what is seen.
 `tools/e2e/x11_output.sh` shows all of this on Xvfb.
