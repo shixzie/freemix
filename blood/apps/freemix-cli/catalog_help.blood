@@ -560,6 +560,8 @@ priv fn cli_help_phrases() -> Vec<(str, str)> {
             "pulsaciones de botones de superficies de control que esperaron demasiado o eran demasiadas"),
         ("T-bar pulls that waited too long, or Preview had changed; pull again from the end",
             "tirones de palanca que esperaron demasiado, o la vista previa había cambiado; tire otra vez desde el extremo"),
+        ("presses not carried out because Preview or the show had changed while they waited",
+            "pulsaciones no realizadas porque la vista previa o el programa habían cambiado mientras esperaban"),
         ("times the sound device got nothing from its player; one hole can count twice",
             "veces que el dispositivo de sonido no recibió nada de su reproductor; un mismo corte puede contar dos veces"),
         ("on-time frames in this 120-frame rehearsal",
