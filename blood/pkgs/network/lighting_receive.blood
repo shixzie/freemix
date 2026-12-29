@@ -27,10 +27,8 @@ pub fn LightingPacket.universe(p: LightingPacket) -> u64 {
 @derive(Copy, Eq, Show)
 pub enum LightingEvent {
     Learned { index: u64, coarse: u64 }
-    /// Several channels moved at once.
+    /// More than one channel moved, not counting the named fine one.
     Ambiguous { index: u64 }
-    /// The named fine channel moved first, or another one than it moved second.
-    WrongFine { index: u64 }
     /// The control waits for a still desk, and channels that no control has keep moving. `channel` moved last.
     KeepsMoving { index: u64, channel: u64 }
     Change { index: u64, previous: u16, value: u16, top: u16 }
@@ -245,7 +243,6 @@ priv fn lighting_learn(mut w: LightingWatch, frame: Option<DmxLevels>, index: u6
             .Ok(.None) => { w.gesture = .Some(move arm) }
             .Err(why) => {
                 if why == .Ambiguous { return .Some(.Ambiguous { index }) }
-                if why == .WrongFine { return .Some(.WrongFine { index }) }
                 // Else the desk only sends another number of channels now.
             }
         }
@@ -296,6 +293,12 @@ pub fn LightingReceiver.poll(mut r: LightingReceiver, now_ms: u64) -> Vec<Lighti
         }
     }
     move out
+}
+
+/// The fine channel that the grant names for this control.
+pub fn LightingReceiver.fine(r: LightingReceiver, index: u64) -> Option<u64> {
+    let fine = lighting_fine(r.watches[index].width)
+    if fine == 0 { .None } else { .Some(fine) }
 }
 
 /// Whether the source was lost or another took over since the last call. Nobody

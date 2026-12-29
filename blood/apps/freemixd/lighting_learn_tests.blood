@@ -91,6 +91,8 @@ test "lighting learn: the desk's gesture reaches the writer with the control's p
             let _ = lighting_controls(mut plan.ports, at)
             i += 1
         }
+        // Whether `fine` names the right one of the two only a person can see.
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("freemixd: lighting universe 21 control 2 learned channel 4, fine 9\n")
         LightingQueue.close()
         assert LightingQueue.to_save() == [LightingLearned { port: 1, row: 0, control: 1, universe: 21, coarse: 4 }].to_vec()
         assert LightingQueue.to_save().is_empty()

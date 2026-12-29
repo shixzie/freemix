@@ -38,25 +38,30 @@ test "vj learn pair significance follows coarse then fine in either slot order" 
     assert le.read(.Some(short)) is .None
 }
 
-test "vj learn rejects simultaneous changes at either stage and requires rearming" {
+test "vj learn rejects simultaneous changes, but not of the pair itself, and requires rearming" {
     let single = DmxLearn.arm(1, .Eight, learn_frame(0, 0))?
     assert (try single.observe(.Some(learn_frame(1, 1)))) is .Err(.Ambiguous)
     assert (try single.observe(.Some(learn_frame(1, 0)))) is .Err(.Closed)
     let pair = DmxLearn.arm(1, .Sixteen { fine: 2 }, learn_frame(0, 0))?
     assert pair.observe(.Some(learn_frame(1, 0)))? is .None
-    assert (try pair.observe(.Some(learn_frame(2, 1)))) is .Err(.Ambiguous)
+    // A real fader moves both channels in one packet.
+    assert pair.observe(.Some(learn_frame(2, 1)))? == .Some(DmxBinding { universe: 1, coarse: 1, width: .Sixteen { fine: 2 } })
     assert (try pair.observe(.Some(learn_frame(1, 1)))) is .Err(.Closed)
 }
 
-test "vj learn refuses fine first or any other slot instead of selected fine" {
+test "vj learn waits for the coarse channel when the fine one moves first, and never takes a third one" {
     let reversed = DmxLearn.arm(1, .Sixteen { fine: 1 }, learn_frame(0, 0))?
-    assert (try reversed.observe(.Some(learn_frame(1, 0)))) is .Err(.WrongFine)
+    assert reversed.observe(.Some(learn_frame(1, 0)))? is .None
+    // The fine wheel may be back where it was: it has moved.
+    assert reversed.observe(.Some(learn_frame(0, 7)))? == .Some(DmxBinding { universe: 1, coarse: 2, width: .Sixteen { fine: 1 } })
     let d = DmxLevels { universe: 1, slots: [0, 0, 0] }
+    // The file names channel 3 by mistake: the fader has channels 1 and 2. Its fine one moves first.
     let pair = DmxLearn.arm(1, .Sixteen { fine: 3 }, d)?
-    d.slots[0] = 1
+    d.slots[1] = 1
     assert pair.observe(.Some(d.clone()))? is .None
-    d.slots[1] = 2
-    assert (try pair.observe(.Some(d))) is .Err(.WrongFine)
+    d.slots[1] = 0
+    d.slots[0] = 1
+    assert (try pair.observe(.Some(d))) is .Err(.Ambiguous)
 }
 
 test "vj learn loss universe and frame size invalidate unfinished capture" {

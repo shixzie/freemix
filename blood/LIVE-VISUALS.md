@@ -350,14 +350,15 @@ standard error names the channel that moved last: stop what moves it. Whoever
 or whatever moves a channel alone teaches it, and it is saved. So an effect
 that rests for longer than a second between its steps can teach a wrong
 channel, and so can a slow fade that changes a level less than once a second.
-A 16-bit fader on a control without `"fine"`
-teaches its fine channel when it is moved slowly. With `"fine"` the coarse
-channel must move alone before the fine one, which many 16-bit faders do not
-do: write both channels by hand for them. So read the line about each control
-before you teach the next one. To learn a control anew, write `"learn": true`
-again and start the daemon again. To teach it is to
-trust the network at that moment: whoever can send as the desk can teach a
-wrong channel, though never another target.
+A 16-bit fader on a control without `"fine"` teaches its fine channel when it
+is moved slowly. With `"fine"` both channels must move, in any order or
+together: move the fader far enough. The daemon cannot notice when `"fine"`
+names the coarse channel by mistake: then the two are learned the wrong way
+round. So read the line about each control, which names both channels, before
+you teach the next one. To learn a control anew, write `"learn": true` again
+and start the daemon again. To teach it is to trust the network at that
+moment: whoever can send as the desk can teach a wrong channel, though never
+another target.
 
 The target `visual.SCENE.LAYER.KEY.CONTROL` lets a channel drive one control
 of an effect, from its lowest to its highest value. The name is the one that

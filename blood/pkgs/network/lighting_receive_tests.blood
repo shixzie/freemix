@@ -92,8 +92,11 @@ test "vj lighting: a learn gesture consumes the coarse and fine turns without fi
     assert bad.poll(2_255) == [LightingEvent.Learned { index: 0, coarse: 1 }].to_vec()
     let pair = LightingReceiver.new(.ArtNet, 1, [LightingChannel { learn: true, fine: .Some(2) }])?
     assert pair.offer(received_art(1, 0, 0), 1) && pair.poll(1).is_empty() && pair.poll(1_001).is_empty()
-    assert pair.offer(received_art(2, 0, 1), 1_002)
-    assert pair.poll(1_002) == [LightingEvent.WrongFine { index: 0 }].to_vec()
+    // Moved slowly, a 16-bit fader begins with its fine channel.
+    assert pair.offer(received_art(2, 0, 1), 1_002) && pair.poll(1_002).is_empty() && pair.poll(1_300).is_empty()
+    assert pair.offer(received_art(3, 1, 0), 1_350) && pair.poll(1_350).is_empty()
+    assert pair.poll(1_600) == [LightingEvent.Learned { index: 0, coarse: 1 }].to_vec()
+    assert pair.fine(0) == .Some(2) && bad.fine(0) is .None
 }
 
 priv fn learned_art(seq: u8, slots: [u8]) -> LightingPacket {

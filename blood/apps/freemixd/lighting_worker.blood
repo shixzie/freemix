@@ -63,14 +63,15 @@ priv fn lighting_events(mut desk: LightingDesk, place: u64, now_ms: u64, mut cha
     for event in desk.receiver.poll(now_ms) {
         match event {
             .Learned { index, coarse } => {
-                std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} learned channel ${coarse}")
+                let fine: str = if desk.receiver.fine(index) is .Some(slot) { ", fine ${slot}" } else { "" }
+                std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} learned channel ${coarse}${fine}")
                 let (port, row) = desk.row
                 LightingQueue.learned(LightingLearned { port, row, control: index, universe, coarse })
             },
-            .Ambiguous { index } =>
-                std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} has learned nothing, because several channels moved at once. Stop effects and fades at the desk, leave everything still for a second, then move one fader alone. Controls behind it that learn wait for it"),
-            .WrongFine { index } =>
-                std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} has learned nothing, because its fine channel did not move alone as the second one. Leave everything still for a second, move the coarse channel alone, then the fine one that the file names, or write \"coarse\" into the lighting file by hand. Controls behind it that learn wait for it"),
+            .Ambiguous { index } => {
+                let beside: str = if desk.receiver.fine(index) is .Some(slot) { " besides its fine channel ${slot}, if that is the right number" } else { "" }
+                std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} has learned nothing, because more than one channel moved${beside}. Stop effects and fades at the desk, leave everything still for a second, then move one fader alone. Controls behind it that learn wait for it")
+            },
             .KeepsMoving { index, channel } =>
                 std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} cannot learn yet, because something on the desk keeps moving, channel ${channel} last. Stop it, leave everything still for a second, then move one fader alone"),
             .Change { index, previous, value, top } => {
