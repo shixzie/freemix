@@ -1,0 +1,57 @@
+namespace freemix_cli_main
+
+/// Input 1 is a list with `count` items, at 25 frames a second.
+priv fn ats_show(count: u32) -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    show.frame_rate = freemix.types.FPS_25
+    let items: Vec<freemix.model.MediaListItem> = []
+    for i in 1..=count { items.push(freemix.model.MediaListItem { id: i, asset_uri: "asset://media/${i}.mp4" }) }
+    show.media_lists = [freemix.engine.ShowMediaList { input: freemix.types.InputId { value: 1 }, list: freemix.model.MediaList { items, active: 1 } }]
+    show
+}
+
+/// The file of item `item` is measured: `frames` at 25 a second.
+priv fn ats_file(item: u32, frames: u64) -> freemix.control.ListEditLength {
+    freemix.control.ListEditLength { input: freemix.types.InputId { value: 1 }, uri: "asset://media/${item}.mp4",
+        length: freemix.protocol.MediaListItemLength { frames, rate: freemix.types.FPS_25 } }
+}
+
+priv fn ats_rule(rule: u64, event: freemix.protocol.TriggerEditEvent) -> freemix.protocol.TriggerEditRule {
+    freemix.protocol.TriggerEditRule { rule, event: event.clone(), shortcut: 1 }
+}
+
+/// What the rule in this place skips, with commas between.
+priv fn ats_skips(answer: std.json.Value, at: u64) -> str fails { AgentError } {
+    let row = std.json.decode<AdTrigger>(gx_rows<std.json.Value>(answer, "rules", 64)?[at].encode()) catch { _ => fail agent_bad("rules") }
+    std.text.join(row.skips, ",")
+}
+
+test "agent triggers: a rule names the items of a media list in which it cannot fire" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(ats_show(3)) } {
+        // Item 1 plays for 100 frames and item 2 for 10. Nobody has measured item 3.
+        DtDaemon.set(.Rules([
+            ats_rule(1, .PlaybackRemaining { frames: 50 }), ats_rule(2, .PlaybackRemaining { frames: 9 }), ats_rule(3, .PlaybackRemaining { frames: 10 }),
+            ats_rule(4, .PlaybackTime { frames: 11 }), ats_rule(5, .PlaybackTime { frames: 10 }), ats_rule(6, .PlaybackRemaining { frames: 100 }), ats_rule(7, .Completed),
+        ], [ats_file(1, 100), ats_file(2, 10)]))
+        let shown = agt_ok(agt_call("triggers.get", r#"{"input":"1"}"#)?)?
+        let want: [str; 7] = ["2,3", "3", "2,3", "2", "", "1,2,3", ""]
+        for i in 0..want.len() { std.r#test.assert_eq("rule ${i + 1}", ats_skips(shown, i)?, want[i]) }
+        assert agent_text(shown, "fingerprint")?.len() > 0 && shown.encode().contains("\"nextRule\":\"99\"")
+        // Another input is no list, and its rules are shown as before.
+        let plain = agt_ok(agt_call("triggers.get", r#"{"input":"2"}"#)?)?
+        assert !plain.encode().contains("skips") && plain.encode().contains("playback_remaining")
+        // Somebody edits the show between the rules and the list.
+        DtDaemon.set(.Race)
+        let moved = agt_err(agt_call("triggers.get", r#"{"input":"1"}"#)?, "stale_page")?
+        assert agent_bool(moved, "retryable")? && agent_text(moved, "message")?.contains("Read them again")
+    }
+}
+
+test "agent triggers: a long list is read to its end on the same session" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(ats_show(256)) } {
+        DtDaemon.set(.Rules([ats_rule(1, .PlaybackRemaining { frames: 5 })], [ats_file(256, 100)]))
+        let shown = agt_ok(agt_call("triggers.get", r#"{"input":"1"}"#)?)?
+        let skipped = ats_skips(shown, 0)?.split(",")
+        assert skipped.len() == 255 && skipped[0] == "1" && skipped[254] == "255" && DtDaemon.counts() == (1, 1)
+    }
+}

@@ -355,7 +355,13 @@ priv fn agent_on_link(access: AgentAccess, spec: AgentSpec, args: std.json.Value
         fail AgentError { retryable: true, ..agent_error(AGENT_MOVED, "The control session ended before this change was sent.") }
     }
     // The most that one call sends: what a change reads first, and the change.
-    let price: u64 = match plan { .Snapshot | .Outputs | .Levels | .Console => 0, .Ask(_) => 1, .Change(_) => 2, .Page(_) => 8 }
+    let price: u64 = match plan {
+        .Snapshot | .Outputs | .Levels | .Console => 0
+        // The rules, and the pages of a media list.
+        .Ask(_) => if spec.path == "triggers.get" { 10 } else { 1 }
+        .Change(_) => 2
+        .Page(_) => 8
+    }
     let priced = try agent_pace(mut link, price)
     let fd = std.os.from_raw(link.raw)
     let done: Result<std.json.Value, AgentError> = match priced {
@@ -385,7 +391,8 @@ priv fn agent_answer(fd: std.os.Fd, mut wire: RemoteWire, access: AgentAccess, s
         .Levels => AgentReply { revision: snapshot.revision, data: agent_listen(fd, mut wire, server, args, until)? },
         .Ask(request) => {
             let first = agent_read_page(fd, mut wire, server, spec.path, args, id, request, snapshot.revision, until)?
-            if spec.path == "scripts.try" { agent_trial_wait(fd, mut wire, server, args, id, first, snapshot.revision, until)? } else { move first }
+            if spec.path == "scripts.try" { agent_trial_wait(fd, mut wire, server, args, id, first, snapshot.revision, until)? }
+                else if spec.path == "triggers.get" { ad_trigger_skips(fd, mut wire, server, id, first, snapshot.frame_rate, until)? } else { move first }
         }
         .Change(payload) => {
             if payload is .StopScript { .. } { agent_script_owns(fd, mut wire, server, args, id, snapshot.revision, until)? }
