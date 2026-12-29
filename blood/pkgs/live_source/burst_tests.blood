@@ -227,7 +227,17 @@ test "url transports: a playlist waits for its reader, so nothing of it is lost"
         // Nothing of it may be lost. How soon it comes is the machine's matter, so a tick without a picture costs only time.
         let ticks: u64 = 0
         let until = std.sys.Clock.now() + 120_000 * NS_PER_MS
-        while ticks < 120 && std.sys.Clock.now() < until && !(Sources.status(id)?.state is .Failed { .. }) { ticks += pace(id, 1)?.ticks }
+        let away = false
+        while ticks < 120 && std.sys.Clock.now() < until && !(Sources.status(id)?.state is .Failed { .. }) {
+            ticks += pace(id, 1)?.ticks
+            if ticks < 60 || away { continue }
+            // For a second and more the source goes on and nobody reads. A live stream drops pictures then.
+            away = true
+            for _ in 0..100 {
+                Sources.poll(0)
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+        }
         assert "${ticks} ${Sources.status(id)?.dropped}" == "120 0"
         Sources.close(id)?
         freemix.process.Processes.abort(server)?
