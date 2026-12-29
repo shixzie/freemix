@@ -1,0 +1,13 @@
+namespace freemix_cli_main
+
+/// One sentence for each camera that gives another mode than the saved one, to stand under the rows.
+priv fn camera_sentences(inputs: [freemix.protocol.InputStatus]) -> str {
+    let out = ""
+    for row in inputs {
+        let .Some(camera) = row.lifecycle.camera.clone() else { continue }
+        let .Some(saved) = camera.saved.clone() else { continue }
+        let id = row.input.value
+        out.push("Input ${id}: the camera opened in ${camera.opened.text()}, not in the saved ${saved.text()}.\n")
+    }
+    out
+}

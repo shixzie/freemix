@@ -236,6 +236,7 @@ priv fn status_of(s: Source) -> SourceStatus {
         tls_unchecked: s.spec.input is .Url(url) && (tls_unchecked(url) || (s.listed && url.starts_with("https://")))
         parked: s.parked
         camera: camera_mode(s)
+        camera_opened: s.camera.opened
     }
 }
 

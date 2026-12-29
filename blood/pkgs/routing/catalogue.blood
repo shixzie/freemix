@@ -175,6 +175,7 @@ pub fn catalogue_text(inputs: [freemix.protocol.InputStatus], groups: [freemix.p
         if s.without_sound == .Some(true) { out.push(" without_sound=true") }
         if s.hdr is .Some(word) { out.push(" hdr=${word}") }
         if s.hdr_reason is .Some(word) { out.push(" hdr_reason=${word}") }
+        if s.camera is .Some(camera) && camera.saved is .Some(saved) { out.push(" camera=${camera.opened.token()} camera_saved=${saved.token()}") }
         out.push("\n")
     }
     out

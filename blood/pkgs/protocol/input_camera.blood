@@ -1,0 +1,69 @@
+namespace freemix.protocol
+
+// The mode that a camera really gives. It is often not the saved one: the camera may not have that size, its driver may
+// take another, or it gave nothing in the chosen format and was opened without one.
+
+/// A size, a rate and a packing. No rate is 0/1, and an empty packing is one that nobody chose.
+@derive(Eq, Show, std.Json)
+pub struct WireCameraMode {
+    pub width: u32
+    pub height: u32
+    pub rate_num: u32
+    pub rate_den: u32
+    /// As the daemon's log names it, such as `mjpeg`; `other` for one without a name. A reader takes any word.
+    @std.Json(omit_empty: true) pub format: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InputCamera {
+    pub opened: WireCameraMode
+    /// The mode saved with the input, only where the camera gives another.
+    @std.Json(omit_empty: true) pub saved: Option<WireCameraMode> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InputCameraStatus {
+    pub input: WireInputId
+    pub camera: InputCamera
+}
+
+/// The rate as people write it: `30`, `29.97`. Empty when it is not known.
+pub fn WireCameraMode.rate_text(m: WireCameraMode) -> str {
+    if m.rate_num == 0 || m.rate_den == 0 { return "" }
+    let hundredths = (m.rate_num.to_u64() * 100 + m.rate_den.to_u64() / 2) / m.rate_den.to_u64()
+    let rest = hundredths % 100
+    if rest == 0 { return "${hundredths / 100}" }
+    if rest % 10 == 0 { return "${hundredths / 100}.${rest / 10}" }
+    "${hundredths / 100}.${if rest < 10 { "0" } else { "" }}${rest}"
+}
+
+/// For people, in every language: `1280x720@29.97 mjpeg`.
+pub fn WireCameraMode.text(m: WireCameraMode) -> str {
+    let rate = m.rate_text()
+    "${m.width}x${m.height}${if rate.is_empty() { "" } else { "@${rate}" }}${if m.format.is_empty() { "" } else { " ${m.format}" }}"
+}
+
+/// For a row, without a blank: `1280x720@29.97:mjpeg`.
+pub fn WireCameraMode.token(m: WireCameraMode) -> str { std.text.replace(m.text(), " ", ":") }
+
+priv fn WireCameraMode.valid(m: WireCameraMode) -> bool {
+    if m.width == 0 || m.width > 65_535 || m.height == 0 || m.height > 65_535 || m.rate_den == 0 || m.format.len() > 16 { return false }
+    for i in 0..m.format.len() {
+        let b = m.format.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9') { return false }
+    }
+    true
+}
+
+pub fn InputCamera.valid(c: InputCamera) -> bool {
+    if c.saved is .Some(saved) && !saved.valid() { return false }
+    c.opened.valid()
+}
+
+priv fn validate_cameras(rows: [InputCameraStatus]) fails { WireError } {
+    if rows.len() > MAX_LIST_ITEMS { fail catalogue_error("cameras") }
+    for i in 0..rows.len() {
+        if rows[i].input.value == 0 || !rows[i].camera.valid() { fail catalogue_error("cameras") }
+        for j in 0..i { if rows[j].input == rows[i].input { fail catalogue_error("cameras") } }
+    }
+}

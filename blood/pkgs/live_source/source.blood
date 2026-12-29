@@ -849,7 +849,7 @@ priv fn pump_filters(mut s: Source, child: u64, now: u64) -> bool
 priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
     needs { freemix.process.Processes } fails { SourceError } {
     let status = check_child(child)?
-    if !s.straight { s.messages = status.stderr_bytes }
+    if !s.straight { s.messages = status.stderr_bytes; hear_camera(mut s, child, status.stderr_bytes)? }
     else if status.stderr_bytes != s.heard {
         s.heard = status.stderr_bytes
         let tail = try { freemix.process.Processes.stderr(child)? } catch { _ => fail SourceError.Process }

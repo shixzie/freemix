@@ -49,6 +49,8 @@ pub struct FeedStatus {
     @std.Json(omit_empty: true) pub notice: Option<str> = .None
     /// Of a source with PQ or HLG pictures in a show that works in 8 bits.
     @std.Json(omit_empty: true) pub hdr: Option<freemix.protocol.InputHdr> = .None
+    /// The mode that a camera gives, and the saved one where that is another.
+    @std.Json(omit_empty: true) pub camera: Option<freemix.protocol.InputCamera> = .None
 }
 
 priv struct Feed {

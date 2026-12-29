@@ -60,6 +60,7 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
     let issues: Vec<freemix.protocol.InputIssue> = []
     let silent: Vec<freemix.protocol.WireInputId> = []
     let hdr: Vec<freemix.protocol.InputHdrStatus> = []
+    let cameras: Vec<freemix.protocol.InputCameraStatus> = []
     for row in show.inputs {
         if row.lifecycle.closed { continue }
         if input_issue(status.inputs, row.id.value) is .Some(issue) { issues.push(issue) }
@@ -67,10 +68,13 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
         if input_hdr(status.inputs, row.id.value) is .Some(view) {
             hdr.push(freemix.protocol.InputHdrStatus { input: freemix.protocol.WireInputId { value: row.id.value }, hdr: view })
         }
+        if input_camera(status.inputs, row.id.value) is .Some(camera) {
+            cameras.push(freemix.protocol.InputCameraStatus { input: freemix.protocol.WireInputId { value: row.id.value }, camera: move camera })
+        }
     }
     .Some(.InputAvailability(freemix.protocol.InputAvailabilityMessage {
         server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues, freezes: move freezes, hdr: move hdr,
-        without_sound: move silent,
+        without_sound: move silent, cameras: move cameras,
     }))
 }
 
@@ -105,6 +109,7 @@ priv fn alias_statuses(aliases: [AliasBinding], mut feeds: Vec<FeedStatus>) {
                 if !found { status.state = feeds[i].state.clone() }
                 if feeds[i].without_sound == .Some(true) { status.without_sound = .Some(true) }
                 if status.hdr.is_none() { status.hdr = feeds[i].hdr }
+                if status.camera.is_none() { status.camera = feeds[i].camera.clone() }
                 found = true
             }
             if !found { continue }

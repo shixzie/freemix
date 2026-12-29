@@ -1,0 +1,21 @@
+namespace freemix_cli_main
+
+test "input camera: the list says another mode than the saved one, in the row and in a sentence with a Spanish text" {
+    let row = freemix.protocol.InputStatus { input: freemix.protocol.WireInputId { value: 7 }, name: "Desk", lifecycle: freemix.protocol.InputLifecycleStatus {
+        category: "", color_label: "none", paused: false, closed: false, offline: .None } }
+    let opened = freemix.protocol.WireCameraMode { width: 1280, height: 720, rate_num: 30, rate_den: 1, format: "mjpeg" }
+    row.lifecycle.camera = .Some(freemix.protocol.InputCamera { opened: opened.clone() })
+    // Nothing to say while it is the saved mode.
+    assert camera_sentences([row.clone()]).is_empty() && !freemix.routing.catalogue_text([row.clone()], []).contains("camera")
+    row.lifecycle.camera = .Some(freemix.protocol.InputCamera { opened, saved: .Some(freemix.protocol.WireCameraMode { width: 1920, height: 1080, rate_num: 60, rate_den: 1 }) })
+    assert freemix.routing.catalogue_text([row.clone()], []).ends_with(" camera=1280x720@30:mjpeg camera_saved=1920x1080@60\n")
+    let said = camera_sentences([row])
+    assert said == "Input 7: the camera opened in 1280x720@30 mjpeg, not in the saved 1920x1080@60.\n"
+    provide { LanguageDisk } {
+        assert cli_translate(said, "es") == "Entrada 7: la cámara se abrió en 1280x720@30 mjpeg, no en el modo guardado 1920x1080@60.\n"
+        let root = ""
+        for at in [".", "..", "../..", "../../..", "blood"] { if std.sys.Fs.exists("${at}/pkgs/catalog") ?? false { root = at.clone(); break } }
+        let id = freemix.catalog.catalog_id("cli", "Input {id}: the camera opened in {opened}, not in the saved {saved}.")
+        assert freemix.catalog.read_po(std.sys.Fs.read_text("${root}/locale/ar.po")?)?.entries.any { e => e.id == id && !e.texts.is_empty() && !e.texts[0].is_empty() }
+    }
+}

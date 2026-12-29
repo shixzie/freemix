@@ -235,7 +235,7 @@ pub struct SourceStatus {
     pub underruns: u64
     pub reconnects: u64
     pub last_error: Option<SourceError>
-    /// Nonzero when FFmpeg reported problems in the current clip or connection.
+    /// Nonzero when FFmpeg reported problems in the current clip or connection. It also describes a camera, so there it always is.
     pub message_bytes: u64
     /// The current clip's own audio channel count, once known. Always None for live inputs.
     pub channels: Option<u64> = .None
@@ -247,8 +247,10 @@ pub struct SourceStatus {
     pub tls_unchecked: bool = false
     /// Probed, unchanged and ready to start. See `SourceSpec.parked`.
     pub parked: bool = false
-    /// The mode that a camera was opened in, when it was asked for a format.
+    /// The mode that a camera was asked for, when it was asked for a format.
     pub camera: Option<CameraOpen> = .None
+    /// The mode that a camera gives, once FFmpeg has described it, and the one asked for where that is another.
+    pub camera_opened: Option<CameraOpened> = .None
 }
 
 /// Media ingestion through FFmpeg children. Clips advance only as they are read, so neither

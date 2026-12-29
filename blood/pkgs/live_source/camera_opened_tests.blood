@@ -1,0 +1,89 @@
+namespace freemix.live_source
+
+/// As FFmpeg 7.1 writes it at `info`, with the lines around the one that counts.
+priv fn camera_words(video: str, first: str = "") -> str {
+    "${first}Input #0, video4linux2,v4l2, from '/dev/video0':\n  Duration: N/A, start: 4711.081516, bitrate: N/A\n  Stream #0:0: Video: ${video}\n"
+}
+
+priv const CAMERA_JPEG: str = "mjpeg (Baseline) (MJPG / 0x47504A4D), yuvj422p(pc, bt470bg/unknown/unknown), 320x240, 25 fps, 25 tbr, 1000k tbn"
+
+test "camera opened: the size, the rate and the packing are read from the line of the camera's stream" {
+    for (video, token) in [
+        (CAMERA_JPEG, "320x240@25/1:mjpeg:p"),
+        ("mjpeg (Baseline) (MJPG / 0x47504A4D), yuvj420p(pc, progressive), 1280x720 [SAR 1:1 DAR 16:9], 29.97 fps, 29.97 tbr, 1000k tbn", "1280x720@30000/1001:mjpeg:p"),
+        ("rawvideo (YUY2 / 0x32595559), yuyv422, 640x480, 147456 kb/s, 30 fps, 30 tbr, 1000k tbn", "640x480@30/1:yuyv:p"),
+        ("rawvideo (NV12 / 0x3231564E), nv12(tv, bt709), 1920x1080, 746496 kb/s, 59.94 fps, 60 tbr, 1000k tbn", "1920x1080@60000/1001:nv12:p"),
+        ("rawvideo (Y800 / 0x30303859), gray, 640x480, 7.50 fps, 7.50 tbr, 1000k tbn", "640x480@15/2:other:p"),
+        // Some drivers say nothing of the rate.
+        ("h264 (High), yuv420p(progressive), 1920x1080, 60 tbr, 1000k tbn", "1920x1080@0/1:h264:p"),
+    ] {
+        let .Some(told) = camera_told(camera_words(video)) else { assert false; return }
+        assert told.token() == token && told.saved.is_none()
+    }
+}
+
+test "camera opened: half a line, a line without a size and the line of the output say nothing" {
+    let whole = camera_words(CAMERA_JPEG, "[video4linux2,v4l2 @ 0x1] The V4L2 driver changed the video from 640x480 to 320x240\n")
+    assert camera_told(whole).is_some()
+    assert camera_told(whole[..whole.len() - 1]).is_none() && camera_told("").is_none()
+    assert camera_told(camera_words("mjpeg, none, 25 fps, 25 tbr, 1000k tbn")).is_none()
+    assert camera_told("Output #0, rawvideo, to 'pipe:1':\n  Stream #0:0: Video: rawvideo (RGBA / 0x41424752), rgba(pc), 64x64, q=2-31, 25 fps, 25 tbn\n").is_none()
+}
+
+test "camera opened: another mode is one of another size, rate or chosen packing" {
+    let saved = freemix.devices.VideoMode { width: 1920, height: 1080, fps: 30 }
+    let same = CameraOpened { width: 1920, height: 1080, rate: .Some(freemix.types.FPS_30), pixels: .Mjpeg }
+    assert !camera_differs(same, saved)
+    // A saved 29.97 is asked for as 30, and a camera that does not say its rate is not accused.
+    assert !camera_differs(CameraOpened { rate: .Some(freemix.types.FPS_2997), ..same }, saved) && !camera_differs(CameraOpened { rate: .None, ..same }, saved)
+    assert camera_differs(CameraOpened { rate: .Some(freemix.types.FPS_25), ..same }, saved) && camera_differs(CameraOpened { rate: .Some(freemix.types.FPS_60), ..same }, saved)
+    assert camera_differs(CameraOpened { width: 1600, ..same }, saved) && camera_differs(CameraOpened { height: 1088, ..same }, saved)
+    for (chosen, differs) in [(freemix.devices.CameraPixels.Other, false), (.Mjpeg, false), (.Nv12, true)] {
+        assert camera_differs(same, freemix.devices.VideoMode { pixels: chosen, ..saved }) == differs
+    }
+    assert !camera_differs(CameraOpened { pixels: .Bgr0, ..same }, freemix.devices.VideoMode { pixels: .Bgra, ..saved })
+}
+
+test "camera opened: a driver that takes another size is told beside the saved mode, read once and forgotten with the run" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = webcam_open()?
+        wide_later(1)
+        let child = ScreenScript.running("ffmpeg")
+        let args = ScreenScript.args(child)
+        assert args.contains("info") && args.contains("-nostats")
+        assert Sources.status(id)?.camera_opened.is_none()
+        ScreenScript.say(child, "[video4linux2,v4l2 @ 0x1] The V4L2 driver changed the video from 640x480 to 320x240")
+        wide_later(1)
+        assert Sources.status(id)?.camera_opened.is_none()
+        ScreenScript.say(child, camera_words(CAMERA_JPEG))
+        webcam_picture()
+        let status = Sources.status(id)?
+        let .Some(opened) = status.camera_opened else { assert false; return }
+        assert opened.token() == "320x240@25/1:mjpeg:p" && opened.saved == .Some(freemix.devices.VideoMode { width: 640, height: 480, fps: 50 })
+        assert status.camera is .Some(c) && c.token() == "640x480@50/1:mjpeg:p" && status.message_bytes > 0
+        // A camera that complains about every picture costs nothing more.
+        let looks = ScreenScript.looks()
+        for _ in 0..5 { ScreenScript.say(child, "[mjpeg @ 0x1] EOI missing, emulating"); wide_later(1) }
+        assert ScreenScript.looks() == looks
+        ScreenScript.finish(child, "ioctl(VIDIOC_STREAMON): Input/output error", 251)
+        wide_later(1)
+        assert Sources.status(id)?.camera_opened.is_none()
+        Sources.close(id)?
+    } }
+}
+
+test "camera opened: a camera opened without a format says what it gives, and one in its saved mode has nothing beside it" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = webcam_open()?
+        wide_later(1)
+        ScreenScript.finish(ScreenScript.running("ffmpeg"), NO_FORMAT, 234)
+        wide_later(1)
+        wide_later(200)
+        assert webcam_asked() == "none"
+        ScreenScript.say(ScreenScript.running("ffmpeg"), camera_words("rawvideo (YUY2 / 0x32595559), yuyv422, 640x480, 122880 kb/s, 50 fps, 50 tbr, 1000k tbn"))
+        webcam_picture()
+        let status = Sources.status(id)?
+        assert status.camera.is_none() && status.camera_opened is .Some(o) && o.token() == "640x480@50/1:yuyv:p" && o.saved.is_none()
+        Sources.close(id)?
+    } }
+}

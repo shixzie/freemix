@@ -608,6 +608,8 @@ pub struct InputLifecycleStatus {
     /// `hdr_mapped` or `hdr_unmapped`, and why it is the second. See `InputHdr`.
     @std.Json(omit_empty: true) pub hdr: Option<str> = .None,
     @std.Json(omit_empty: true) pub hdr_reason: Option<str> = .None,
+    /// Of a camera that is open: the mode it gives.
+    @std.Json(omit_empty: true) pub camera: Option<InputCamera> = .None,
 }
 
 @derive(Eq, Show, std.Json)
