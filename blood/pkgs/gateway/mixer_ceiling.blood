@@ -86,9 +86,11 @@ priv fn ceiling_wish(op: str, typed: str) -> Option<freemix.protocol.OutputCeili
     .Some(.Limit { millidb: level })
 }
 
-priv fn ceiling_holds(change: freemix.protocol.OutputCeilingChange, now: Option<freemix.protocol.OutputCeilingState>) -> bool {
+/// Whether the output is already as somebody wants it. An output that only lost its own row is not off: it follows its kind.
+priv fn ceiling_holds(kind: freemix.protocol.OutputCeilingKind, change: freemix.protocol.OutputCeilingChange, now: Option<freemix.protocol.OutputCeilingState>) -> bool {
     match (change, now) {
-        (.Follow | .Off, .None) => true,
+        (.Follow, .None) => true,
+        (.Off, .None) => kind.off_has_no_row(),
         (.Off, .Some(row)) => row.millidb.is_none(),
         (.Limit { millidb }, .Some(row)) => row.millidb == .Some(millidb),
         _ => false,
@@ -118,7 +120,7 @@ priv fn mixer_ceiling_action(ctx: Context, caller: freemix.ingress.CallerContext
         let .Some(page) = mixer_ask(caller, mixer_query(ctx.path == "/mixer/buses", 0)) else { return mixer_down(ctx) }
         if page.server != sent.server { return mixer_moved(ctx) }
         let now = page.ceilings.find { row => row.target == output }
-        if ceiling_holds(change, now) { return ceiling_done(ctx, output) }
+        if ceiling_holds(output.kind, change, now) { return ceiling_done(ctx, output) }
         if !fresh && !(now is .Some(row) && ceiling_seen(row.millidb) == field(form, "was")) {
             return ceiling_again(ctx, caller, token, .Some((one, typed)), 409, tr(es, "Nothing was changed: someone else changed this ceiling first. This is how it is now.",
                 "No se cambió nada: otra persona cambió antes este techo. Así está ahora."))?

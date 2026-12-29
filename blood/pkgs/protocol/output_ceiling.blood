@@ -19,6 +19,10 @@ pub struct OutputCeilingTarget {
     @std.Json(omit_empty: true) pub number: Option<u64> = Option.None
 }
 
+/// Whether one of this kind without a row has no ceiling. A stream, a recorder or an ISO input without a row of its own
+/// follows its kind instead.
+pub fn OutputCeilingKind.off_has_no_row(k: OutputCeilingKind) -> bool { k is .Omt | .Cards | .Virtual | .Intercom | .Returns }
+
 @derive(Copy, Eq, Show, std.Json)
 pub enum OutputCeilingChange {
     /// Thousandths of a dBTP.

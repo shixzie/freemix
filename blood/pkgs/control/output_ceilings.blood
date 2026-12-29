@@ -31,8 +31,7 @@ pub fn ceilings_after(target: freemix.protocol.OutputCeilingTarget, change: free
     match change {
         .Follow => freemix.model.forget_ceiling(rows, kind, target.number),
         .Off => {
-            let newer = target.kind is .Omt | .Cards | .Virtual | .Intercom | .Returns
-            if newer { freemix.model.forget_ceiling(rows, kind, target.number) } else {
+            if target.kind.off_has_no_row() { freemix.model.forget_ceiling(rows, kind, target.number) } else {
                 freemix.model.with_ceiling(rows, freemix.model.OutputCeiling { kind, number: target.number, millidb: .None })
             }
         },

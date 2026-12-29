@@ -1,0 +1,26 @@
+namespace freemix.gateway
+
+test "browser mixer: a page that is late does not say that a ceiling is off when the output follows its kind again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(3, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
+        let ctx = mix_ctx("/mixer")
+        let first = mix_read(mix_open(ctx, .Audio)?)
+        assert mix_send(ctx, mix_ceiling(first, "mixer-ceiling-set", "&output=iso&was=off&ceiling=-1"))?.status == 303
+        for kind in ["iso", "omt"] { assert mix_send(ctx, mix_ceiling(first, "mixer-ceiling-set", "&output-kind=${kind}&output-number=2&ceiling=-3"))?.status == 303 }
+        let page = mix_read(mix_open(ctx, .Audio)?)
+        assert page.contains("id='ceiling-iso:2'") && page.contains("id='ceiling-omt:2'")
+        // While it is open somebody else takes both rows away.
+        for (key, kind) in [("iso-away", freemix.protocol.OutputCeilingKind.Iso), ("omt-away", .Omt)] {
+            mix_other(key, .Ceiling { target: freemix.protocol.OutputCeilingTarget { kind, number: .Some(2) }, change: .Follow })?
+        }
+        let sent = MixerProbe.sent().len()
+        // The recording of input 2 has the -1 dBTP of all ISO recordings now.
+        let late = mix_send(ctx, mix_ceiling(page, "mixer-ceiling-off", "&output=iso:2&was=-3000"))?
+        assert late.status == 409 && mix_read(late).contains("someone else changed this ceiling first")
+        // A published input without a row is off.
+        assert mix_send(ctx, mix_ceiling(page, "mixer-ceiling-off", "&output=omt:2&was=-3000"))?.status == 303
+        assert MixerProbe.sent().len() == sent
+        let rows = MixerProbe.show().output_ceilings
+        assert freemix.model.ceiling_of(rows, .Iso, 2) == .Some(-1_000) && freemix.model.own_ceiling_of(rows, .Omt, 2).is_none()
+    }
+}
