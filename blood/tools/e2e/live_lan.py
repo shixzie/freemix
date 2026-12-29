@@ -514,6 +514,9 @@ def page_story(browser, web_cdp):
     time.sleep(5)
     line = status()[1]
     check("its old PIN is not sent again and counts as no guess", "wrong_pins" not in line and line.get("short_pin") == "true" and look()["said"].startswith("The PIN has changed"), line)
+    old, other_pin = (Viewer(n).ask("POST", "/v1/live/session", "pin=" + pin) for n, pin in ((201, PIN), (202, "33333333")))
+    check("a stranger hears the same of the old PIN as of any other", old[0] == 401 and old[:2] == other_pin[:2] and sorted(old[2].items()) == sorted(other_pin[2].items()), (old[:2], other_pin[:2]))
+    wait("and both of them count", 10, lambda s: s[1].get("wrong_pins") == "2")
     first.type("7305")
     first.press("#watch")
     until("the new PIN shows the picture again", 30, lambda s: not s.get("hidden", True) and s["said"] == "" and s["at"] > 0)

@@ -25,9 +25,24 @@ priv fn viewers_besieged(mut v: Viewers, address: std.sys.IpAddr, now: u64) -> O
     .Some((FAILURE_WINDOW_MS - now.saturating_sub(v.wrong[0]) + 999) / 1000)
 }
 
-/// Whether this is what an open page sends by itself after the PIN was set or changed. It is refused and not counted.
-priv fn viewers_outdated(v: Viewers, pin: str) -> bool {
+/// Ends the minute in which the PIN before that of now is no guess. It begins when the first one asks after the change.
+priv fn viewers_forget(mut v: Viewers, now: u64) {
+    let until = v.former_until ?? (now + FAILURE_WINDOW_MS)
+    v.former_until = .Some(until)
+    if now >= until {
+        v.former = .None
+        v.held.clear()
+    }
+}
+
+/// Whether a wrong PIN is what an open page sends by itself after the PIN was set or changed. It is refused like any
+/// other and not counted. To be asked only of who may try a PIN at all: before the limits it would let anybody look for
+/// the old PIN without one, and that is often a part of the new. For the same reason who never showed the old PIN is
+/// counted for it as for any other.
+priv fn viewers_outdated(v: Viewers, address: std.sys.IpAddr, pin: str) -> bool {
     if pin.is_empty() { return true }
+    let held = v.held.any { one => one == address }
+    if !held { return false }
     match v.former { .Some(old) => std.crypto.ct_eq(pin, old.text), .None => false }
 }
 

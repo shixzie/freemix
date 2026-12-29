@@ -57,20 +57,58 @@ test "livelan strangers: what open pages send by themselves after a new PIN is r
     let _ = viewers_set_access(mut v, on("4321", 32))
     for i in 0..32u64 { assert viewers_join(mut v, from(i), "", .None, "t", 10) == .Err(.Unauthorized) }
     assert viewers_load(v, 20).wrong_pins == 0 && v.failures.is_empty()
+    for i in 0..32u64 { assert viewers_join(mut v, from(i), "4321", .None, "s${i}", 20).is_ok() }
     // Off and on again with another one: each of them sends the old PIN once more.
     let _ = viewers_set_access(mut v, .None)
     let _ = viewers_set_access(mut v, on("876543", 32))
     for i in 0..32u64 { assert viewers_join(mut v, from(i), "4321", .None, "t", 30) == .Err(.Unauthorized) }
     assert viewers_load(v, 40).wrong_pins == 0 && v.failures.is_empty()
-    // Also while somebody guesses, so that the page asks for the new one.
-    for i in 0..60u64 { assert viewers_join(mut v, from(100 + i), "0000", .None, "t", 50) == .Err(.Unauthorized) }
-    assert viewers_join(mut v, from(1), "4321", .None, "t", 60) == .Err(.Unauthorized)
-    assert viewers_join(mut v, from(1), "876543", .None, "t", 60) is .Err(.RateLimited { .. })
     // The one before the old one is a guess again, and the old one is right once it is set again.
+    assert viewers_join(mut v, from(1), "876543", .None, "a", 50) == .Ok("a")
     let _ = viewers_set_access(mut v, on("4321", 32))
     assert viewers_join(mut v, from(1), "4321", .None, "a", 70) == .Ok("a")
     let _ = viewers_set_access(mut v, on("111111", 32))
     assert viewers_join(mut v, from(1), "876543", .None, "t", 80) == .Err(.Unauthorized) && viewers_load(v, 90).wrong_pins == 1
+}
+
+test "livelan strangers: whoever has to wait hears the same of the old PIN as of every other" {
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("4321", 4))
+    for i in 1..3u64 { assert viewers_join(mut v, from(i), "4321", .None, "s${i}", 0).is_ok() }
+    let _ = viewers_set_access(mut v, on("432165", 4))
+    // Its own limit of five.
+    for _ in 0..5 { assert viewers_join(mut v, from(1), "0000", .None, "t", 10) == .Err(.Unauthorized) }
+    for pin in ["4321", "0000", "432165", ""] { assert viewers_join(mut v, from(1), pin, .None, "t", 10) == .Err(.RateLimited { seconds: 60 }) }
+    // The limit of all together.
+    for i in 0..55u64 { assert viewers_join(mut v, from(100 + i), "0000", .None, "t", 10) == .Err(.Unauthorized) }
+    for pin in ["4321", "0000", "432165", ""] { assert viewers_join(mut v, from(2), pin, .None, "t", 10) == .Err(.RateLimited { seconds: 60 }) }
+}
+
+test "livelan strangers: the old PIN is no guess for a minute, and then nobody holds it any more" {
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("4321", 4))
+    for i in 1..3u64 { assert viewers_join(mut v, from(i), "4321", .None, "s${i}", 0).is_ok() }
+    let _ = viewers_set_access(mut v, on("432165", 4))
+    // The minute begins here, long after the change.
+    assert viewers_join(mut v, from(1), "4321", .None, "t", 500_000) == .Err(.Unauthorized)
+    assert viewers_join(mut v, from(2), "4321", .None, "t", 559_999) == .Err(.Unauthorized) && viewers_load(v, 559_999).wrong_pins == 0
+    assert viewers_join(mut v, from(2), "4321", .None, "t", 560_000) == .Err(.Unauthorized)
+    assert viewers_load(v, 560_000).wrong_pins == 1 && v.former.is_none() && v.held.is_empty()
+}
+
+test "livelan strangers: who never showed the old PIN cannot tell it from any other, not even in the first minute" {
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("4321", 4))
+    assert viewers_join(mut v, from(1), "4321", .None, "a", 0) == .Ok("a")
+    let _ = viewers_set_access(mut v, on("432165", 4))
+    assert viewers_join(mut v, from(1), "4321", .None, "t", 10) == .Err(.Unauthorized)
+    // Two strangers: one has the old PIN by luck, the other never. Each of their seven tries ends alike.
+    for i in 1..8u64 {
+        let lucky = viewers_join(mut v, from(50), "4321", .None, "t", 20)
+        assert lucky == viewers_join(mut v, from(51), "0000", .None, "t", 20)
+        assert (lucky == .Err(.Unauthorized)) == (i <= 5)
+    }
+    assert viewers_load(v, 30).wrong_pins == 10
 }
 
 test "livelan strangers: a full listener ends silent connections first, then the oldest being answered, never a viewer's" {
