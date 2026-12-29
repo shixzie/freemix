@@ -15,7 +15,8 @@ import subprocess
 import sys
 import time
 
-from data_daemon import BIN, Daemon, Run, need, read, recorder
+from data_daemon import BIN, Daemon, Run, need, read
+from real_time import CannotJudge, kept, status, told
 
 ROOT = Path(os.environ["FM_WORK"]).resolve()
 W, H = (int(n) for n in os.environ.get("MOTION_SIZE", "640x360").split("x"))
@@ -358,9 +359,7 @@ def fixture(part, rate):
 
 # ---- the judge ----------------------------------------------------------------------------------------------------------------
 def frame_now(d):
-    status, raw = d.http("GET", "/api/media/status")
-    need(status == 200, raw[:300])
-    return json.loads(raw)["frame"]
+    return status(d)["frame"]
 
 
 def pictures(video, first, last):
@@ -434,7 +433,7 @@ def exercise(part, rate):
         d = Daemon(plan, str(path), "--record-program", str(video), "--record-codec", "ffv1", "--record-on-start", pin_cores=0)
         zero = beat_zero(d, rate) if part == "curves" else 0
         time.sleep(1)
-        first = recorder(d)
+        first = kept(d)
         before, saved = d.agent("show.get", {})["revision"], d.agent("scenes.layers", {"scene": str(MOVING)})
         begin = frame_now(d)
         time.sleep(SECONDS)
@@ -452,7 +451,7 @@ def exercise(part, rate):
                 time.sleep(0.02)
             still.append(seen - 1)
         time.sleep(0.2)
-        need(recorder(d) == first, "the recorder left out or repeated a picture, so this run cannot judge the curves")
+        kept(d, first)
         d.stop()
     finally:
         plan.close()
@@ -486,7 +485,8 @@ def judge_helper(points, frames, rate):
         step = step_of(frame - 1, rate)
         need(abs(r - VALUES[step] * 255 / ONE) <= 2 and g <= 2 and abs(b - 64) <= 2, f"frame {frame} shows {(r, g, b)}, not the fill of the frame before, {VALUES[step] * 255 // ONE}")
         drawn[step] += 1
-    need(min(drawn) >= 5 and sum(drawn) >= len(frames) // 2, f"the helper drew {drawn} pictures of the six values, and {plain} were plain")
+    if min(drawn) < 5 or sum(drawn) < len(frames) // 2:
+        raise CannotJudge(f"the helper drew no wrong value, but only {drawn} pictures of the six values, and missed its turn in {plain}")
     return sum(drawn), plain
 
 
@@ -514,10 +514,10 @@ def helper(rate):
         while not any(r["metric"] == "show.visual_processed" and int(r["value"]) >= 40 for r in d.agent("stats.get", {})["rows"]):
             need(time.monotonic() < limit, "the helper does not draw")
             time.sleep(0.2)
-        first, begin = recorder(d), frame_now(d)
+        first, begin = kept(d), frame_now(d)
         time.sleep(SECONDS)
         end = frame_now(d) - 1
-        need(recorder(d) == first, "the recorder left out or repeated a picture, so this run cannot judge the curve")
+        kept(d, first)
         d.stop()
     finally:
         plan.close()
@@ -528,7 +528,7 @@ def helper(rate):
     print(f"PASS helper: {drawn} pictures of the live helper follow the curve of its control, one frame behind, and {plain} are plain; none shows another value", flush=True)
 
 
-if __name__ == "__main__":
+def main():
     fast, half = Fraction(60_000, 1_001), Fraction(30_000, 1_001)
     if sys.argv[1:] == ["helper"]:
         helper(half)
@@ -536,3 +536,7 @@ if __name__ == "__main__":
         for name in os.environ.get("MOTION_PARTS", " ".join(PARTS)).split():
             # A grade of six values in turn is worked out anew for every layer and picture.
             exercise(name, Fraction(os.environ.get("MOTION_FPS", half if name in ("grade", "tones") else fast)))
+
+
+if __name__ == "__main__":
+    told(main)

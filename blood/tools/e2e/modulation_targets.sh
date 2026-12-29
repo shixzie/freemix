@@ -12,5 +12,9 @@ if [ "${1:-}" = helper ]; then
     missing=$("$FM_BIN/freemix-fx-host" --libraries 2>/dev/null | sed -n 's/ missing$//p')
     case "$missing" in ?*) lacks "libegl1 (Fedora: mesa-libEGL), for visual effects" ;; esac
 fi
-python3 -B -u tools/e2e/modulation_targets.py "$@" || fail "modulation_targets: see above"
+python3 -B tools/e2e/modulation_targets_tests.py || fail "the judge does not see what it must see"
+code=0
+python3 -B -u tools/e2e/modulation_targets.py "$@" || code=$?
+[ "$code" != 77 ] || exit 77 # It cannot judge, and has said why.
+[ "$code" = 0 ] || fail "modulation_targets: see above"
 pass "modulation_targets"

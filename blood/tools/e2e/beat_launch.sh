@@ -8,5 +8,8 @@
 need python3 ffmpeg ffprobe
 need_binary freemixd
 need_binary freemix-cli
-python3 -B -u tools/e2e/beat_launch.py || fail "beat_launch: see above"
+code=0
+python3 -B -u tools/e2e/beat_launch.py || code=$?
+[ "$code" != 77 ] || exit 77 # It cannot judge, and has said why.
+[ "$code" = 0 ] || fail "beat_launch: see above"
 pass "beat_launch"
