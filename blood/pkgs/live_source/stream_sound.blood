@@ -1,0 +1,12 @@
+namespace freemix.live_source
+
+/// The filter that brings the sound of a stream to 48 kHz and keeps it at its pictures. Its first sample is number `first` of the
+/// stream's own clock. Every reader of a stream takes its sound through this one: cameras, playlists, the SRT and RTMP listeners
+/// and discs.
+///
+/// FFmpeg fills a gap or cuts an overlap only from `min_hard_comp` on, and that is 100 ms if nobody says otherwise. A lost AAC
+/// packet is 21 ms, so four of them would leave the sound 85 ms ahead of its pictures to the end.
+pub fn stream_sound(first: u64 = 0) -> str { "aresample=48000:async=1:first_pts=${first}:min_hard_comp=0.02" }
+
+/// The same for a file, in which no packet was lost: small steps in its times are faults of its times and not of its sound.
+priv fn file_sound() -> str { "aresample=48000:async=1:first_pts=0" }

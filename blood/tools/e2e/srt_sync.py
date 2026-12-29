@@ -1,5 +1,5 @@
 """The story of srt_sync.sh, with the publisher and the judge of rtmp_reconnect.py."""
-import bisect, json, os, secrets, signal, statistics, subprocess, sys, time
+import bisect, glob, json, math, os, secrets, signal, socket, statistics, subprocess, sys, threading, time
 
 import data_daemon
 import replay_export as rx
@@ -11,6 +11,10 @@ CALLS, LISTENS, HOLD = 101, 102, 8.0
 LIMIT = 0
 WORD = secrets.token_hex(12)
 FILM = rr.WORK + "/program.mp4"
+# A sender that falters: it stands still for PAUSE seconds, or four packets of its sound are lost, one a second (47 are a second).
+PAUSE, WATCH, CALM, APART = float(os.environ.get("SRT_PAUSE", "0.2")), 20.0, 6.0, 0.020
+LOST_AT = 18.0
+LOST = ["-bsf:a", "noise=drop='between(n,%d,%d)*not(mod(n-%d,47))'" % (LOST_AT * 47, LOST_AT * 47 + 141, LOST_AT * 47)]
 relays = []
 
 
@@ -28,7 +32,7 @@ class Show:
         with open(bundle + "/project.json", "w") as f: json.dump(whole, f)
         self.d = data_daemon.Daemon(rr.p, bundle, "--srt-input", "%d=caller:127.0.0.1:%d" % (CALLS, self.call), "--srt-input", "%d=listener:127.0.0.1:%d" % (LISTENS, self.door),
                                     "--record-program", FILM, "--record-on-start", wait=90)
-        self.clock, self.spans, self.alone, self.before = [], [], [], 0
+        self.clock, self.spans, self.alone, self.before, self.faltered = [], [], [], 0, []
         self.until("a recording", lambda m: self.accepted(m))
 
     @staticmethod
@@ -77,6 +81,102 @@ def listens(port):
     return any(int(line.split()[1].split(":")[1], 16) == port for line in list(open("/proc/net/udp"))[1:])
 
 
+class Wire(threading.Thread):
+    """Between an encoder and the program that brings its stream to the daemon. It knows when the encoder delivered, and how long
+    the processes of the sending side stood in line for a processor: that is a stall too, but one that nobody ordered."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.into, self.out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM), socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.into.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20); self.into.bind(("127.0.0.1", 0)); self.into.settimeout(0.05)
+        self.port, self.next = self.into.getsockname()[1], data_daemon.free_ports(1)[0]
+        self.came, self.waits, self.pids, self.over = [], [], [], False; self.start()
+
+    def queued(self):
+        """Nanoseconds that each process has waited for a processor so far, its slowest thread."""
+        out = {}
+        for pid in self.pids:
+            for path in glob.glob("/proc/%d/task/*/schedstat" % pid):
+                try: out[path] = int(open(path).read().split()[1])
+                except (OSError, IndexError): pass
+        return out
+
+    def run(self):
+        looked, before = time.monotonic(), {}
+        while not self.over:
+            try: self.out.sendto(self.into.recv(65536), ("127.0.0.1", self.next)); self.came.append(time.monotonic())
+            except socket.timeout: pass
+            except OSError: return
+            if time.monotonic() - looked > 0.1:
+                now = self.queued(); looked = time.monotonic()
+                self.waits.append((looked, max((v - before[k] for k, v in now.items() if k in before), default=0) / 1e9)); before = now
+
+    def late(self, begin, end, ordered):
+        """The longest time without a packet, and the longest wait for a processor, but for the pause that was ordered."""
+        spare = lambda t: ordered and ordered[0] - 0.05 <= t <= ordered[1] + 0.3
+        at = [t for t in self.came if begin <= t <= end]
+        return max((b - a for a, b in zip(at, at[1:]) if not spare(b)), default=math.inf), max((w for t, w in self.waits if begin <= t <= end and not spare(t)), default=0.0)
+
+    def close(self): self.over = True; self.join(1); self.into.close(); self.out.close()
+
+
+def falter(show, name, stands):
+    """An encoder whose stream falters while it is on Program. What was counted beside it tells which pictures went to give delay back."""
+    show.mark(LISTENS); wire = Wire(); encoder = rr.Publisher("udp://127.0.0.1:%d?pkt_size=1316" % wire.port, LISTENS, form="mpegts", gop=60, more=() if stands else LOST)
+    relay = subprocess.Popen(["srt-live-transmit", "-q", "udp://127.0.0.1:%d" % wire.next, "srt://127.0.0.1:%d?mode=caller&transtype=live&passphrase=%s" % (show.door, WORD)],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    relays.append(relay); wire.pids = [encoder.p.pid, relay.pid, os.getpid()]
+    show.playing(LISTENS); show.d.cut(LISTENS); show.hold(0.5); begin, since, counts, ordered = show.clock[-1][0], time.monotonic(), [], None
+
+    def watch(seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            m = show.look(); row = next(r for r in m["srt"]["inputs"] if r["input"] == LISTENS); now = (row["dropped"], row["underruns"])
+            if not counts or counts[-1][1] != now: counts.append((show.clock[-1][0], now, row["buffered"]))
+            time.sleep(0.1)
+
+    watch(CALM)
+    if stands:
+        turn = encoder.last; encoder.p.send_signal(signal.SIGSTOP); t = time.monotonic(); time.sleep(PAUSE); encoder.p.send_signal(signal.SIGCONT); ordered = (t, time.monotonic())
+    else:
+        # The numbers of the pictures are those of the clock, so this is when the first packet is left out.
+        turn = encoder.first + int(LOST_AT * rx.FPS); watch(max(0, rx.START + turn / rx.FPS - time.time()))
+    watch(WATCH); show.faltered.append((name, encoder, begin, show.clock[-1][0], turn, wire.late(since, time.monotonic(), ordered), counts))
+    encoder.kill(); relay.kill(); relay.wait(); wire.close(); show.until("lost", lambda m: show.row(m, LISTENS)["state"] != "playing")
+
+
+def turns(sound, seen, begin, end, first):
+    """(the picture, seconds that the sound is ahead of it) at each change of the tone, to a millisecond."""
+    level = lambda i, hz: math.hypot(*(sum(v * w for v, w in zip(sound[i:i + 480:4], wave)) for wave in zip(*rr.WAVES[hz])))
+    kinds, out = [rr.pitch(sound[i:i + 480]) for i in range(begin * 1600, min(end * 1600, len(sound)) - 480, 480)], []
+    for i in range(5, len(kinds) - 5):
+        a, b = kinds[i - 5:i - 1], kinds[i + 1:i + 5]
+        if kinds[i - 1] == kinds[i] or len(set(a)) != 1 or len(set(b)) != 1 or a[0] == b[0] or None in (a[0], b[0]): continue
+        rough = begin * 1600 + i * 480
+        at = max(range(rough - 720, rough + 721, 48), key=lambda s: level(s - 480, a[0]) + level(s, b[0])); place = at // 1600
+        # A picture that stands still says nothing of when its sound should be.
+        if not seen[place] or seen[place] in (seen[place - 1], seen[place + 1] if place + 1 < len(seen) else None): continue
+        picture = (seen[place][1] - first) / rx.FPS + (at % 1600) / 48000; second = rr.TONES.index(b[0])
+        out.append((seen[place][1], second + 8 * round((picture - second) / 8) - picture))
+    return out
+
+
+def judge(show, seen, sound):
+    """Whether a stream that faltered kept its sound. True when the sending side was too late itself for a verdict."""
+    late = False
+    for name, sender, begin, end, turn, (gap, queued), counts in show.faltered:
+        found = turns(sound, seen, begin, end, sender.first); calm, after = [x for n, x in found if n < turn], [x for n, x in found if n > turn]
+        print("info %s: nothing came from the encoder for %.0f ms at the most, and the sending side waited %.0f ms for a processor; Program's picture, (dropped, underruns), buffered: %s" % (
+            name, 1000 * gap, 1000 * queued, "; ".join("%d %s %d" % x for x in counts)), flush=True)
+        # What an encoder and the recording add is the same before and after.
+        base = statistics.median(calm) if len(calm) >= 3 else math.nan; apart = [x - base for x in after]
+        print("info %s: the sound is ahead by %.0f ms before; then, second by second: %s" % (name, 1000 * base, " ".join("%+.0f" % (1000 * x) for x in apart)), flush=True)
+        good = len(after) >= WATCH * 0.6 and all(abs(x) <= APART for x in apart) and abs(base) <= rr.APART
+        if not good and max(gap, queued) > PAUSE: late = True; print("info %s: NO VERDICT, the sending side was late by itself" % name, flush=True); continue
+        rr.check("%s: its sound stays within %.0f ms" % (name, 1000 * APART), good, "%d changes of the tone, %+.0f..%+.0f ms" % (len(apart), 1000 * min(apart, default=math.nan), 1000 * max(apart, default=math.nan)))
+    return late
+
+
 def story(show):
     stream = rr.Publisher("udp://127.0.0.1:%d?pkt_size=1316" % show.feed, CALLS, form="mpegts", gop=GOP); time.sleep(2)
     for k in range(JOINS):
@@ -99,6 +199,9 @@ def story(show):
     encoder.kill(); show.until("lost", lambda m: show.row(m, LISTENS)["state"] != "playing")
     encoder = rr.Publisher("srt://127.0.0.1:%d?mode=caller&transtype=live&passphrase=%s" % (show.door, WORD), LISTENS, form="mpegts", gop=60, stop=4)
     rr.lone(show, "a sender whose pictures stop", lambda: (lambda r: (r["state"], r.get("fault")))(show.row(show.look(), LISTENS)), "no_pictures"); encoder.kill()
+    show.until("lost", lambda m: show.row(m, LISTENS)["state"] != "playing")
+    falter(show, "a sender that stands still for %.0f ms" % (1000 * PAUSE), True)
+    falter(show, "a sender that loses four packets of its sound", False)
 
 
 def film(show):
@@ -114,13 +217,15 @@ def film(show):
     rr.check("on Program the sound of every SRT connection is within one picture of its pictures", len(rows) == JOINS + 1 and rr.in_step(rows), "ahead by " + rr.told(rows))
     rr.check("and the sound does not stop while one is on Program", rr.unbroken(rows), " ".join("%.1f%%" % (100 * r[4]) for r in rows) + " silent")
     rr.lone_heard(show, sound)
+    return judge(show, seen, sound)
 
 
 def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     try:
-        show = Show(); story(show); show.d.stop(); film(show)
+        show = Show(); story(show); show.d.stop(); late = film(show)
         if rr.BAD: rr.fail("%d of the checks above" % len(rr.BAD))
+        if late: print("NO VERDICT: a sender on this machine was late by itself", flush=True); sys.exit(75)
     except RuntimeError as why:
         print("FAIL %s" % why, flush=True); sys.exit(1)
     finally:

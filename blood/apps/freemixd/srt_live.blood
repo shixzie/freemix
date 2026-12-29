@@ -148,7 +148,7 @@ priv fn srt_decode_args(p: SrtInputPlan) -> Vec<str> {
     if p.grant.audio {
         // `pan` leaves a channel the stream lacks silent.
         let n = p.grant.channels
-        let filter = "aresample=48000:async=1:first_pts=0".clone()
+        let filter = freemix.live_source.stream_sound()
         if n != 2 {
             let map = "pan=${n}c".clone()
             for i in 0..n { map.push("|c${i}=c${i}") }
@@ -281,7 +281,6 @@ priv fn srt_drop_old_sound(mut r: SrtReader) {
 /// Samples of the next tick, and how far the sound is ahead of the pictures.
 priv fn srt_tick(r: SrtReader) -> u64 { srt_tick_at(r.plan, r.frames_out + 1) - srt_tick_at(r.plan, r.frames_out) }
 priv fn srt_ahead(r: SrtReader) -> i64 { r.samples_out.to_i64() - srt_tick_at(r.plan, r.frames_out).to_i64() }
-priv fn srt_owed(r: SrtReader) -> u64 { if r.plan.grant.audio { freemix.live_source.give_owed(srt_ahead(r), srt_tick(r)) } else { 0 } }
 
 /// Whole ticks that wait: pictures whose sound is there too.
 priv fn srt_waiting(r: SrtReader) -> u64 {
@@ -316,11 +315,12 @@ priv fn srt_give(mut r: SrtReader, n: u64) -> Option<freemix.live_source.Cut> {
     match r.pace.give.next(view) {
         .Wait => {}
         .Cut(cut) => return .Some(cut),
-        .Tick => {
+        .Tick(cut) => {
             let _ = r.frames.try_remove(0)
             r.frames_out += 1
             r.dropped += 1
             pace_lose(mut r.pace)
+            if cut.length > 0 { return .Some(cut) }
         }
     }
     .None
@@ -481,7 +481,7 @@ priv fn srt_take(mut r: SrtReader, samples: u64) -> Option<SrtTick> {
     if (video && r.frames.len() < need) || !heard {
         // Also while the reserve fills up again: the show did want these ticks.
         if r.pace.begun || (!video && r.samples_out > 0) { r.underruns += 1 }
-        pace_dry(mut r.pace, srt_owed(r))
+        pace_dry(mut r.pace)
         if video && r.primed {
             r.primed = false
             r.reserve = std.num.min<u64>(r.reserve + SRT_PRIME_FRAMES, r.room * 5 / 8)
@@ -511,7 +511,7 @@ priv fn srt_take(mut r: SrtReader, samples: u64) -> Option<SrtTick> {
             pts_ns: pts
             duration_ns: (c.rate.pts_ns(r.frames_out) - pts).to_u64()
         })
-        pace_note(mut r.pace, srt_waiting(r), r.reserve, c.rate, srt_owed(r))
+        pace_note(mut r.pace, srt_waiting(r), r.reserve, c.rate)
     }
     .Some(tick)
 }

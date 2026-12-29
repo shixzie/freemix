@@ -1,0 +1,43 @@
+namespace freemix.live_source
+
+test "stream sound: every address is read with the filter that closes the gap of a lost packet, and only a file is not" {
+    for url in ["rtsp://h/a", "rtsps://h/a", "rtmp://h/a/b", "rtmps://h/a/b", "srt://h:1", "udp://h:1", "http://h/live", "https://h/a.m3u8", "http://h/a.m3u8"] {
+        let spec = SourceSpec { input: .Url(url.clone()), video: .Some(SMALL), audio: true }
+        let args = decode_args(spec, 0, Span { at_us: 0 }, false, true, 2)?
+        let filters = 0u64
+        for a in args { if a.contains("aresample=") { filters += 1; assert a.ends_with(stream_sound()) } }
+        assert filters == 1
+    }
+    assert stream_sound().contains(":min_hard_comp=0.02") && stream_sound(48_000).contains(":first_pts=48000:")
+    // No packet of a file is lost, so a small step is a fault of its times. Filling it would break sound that is whole.
+    let file = decode_args(SourceSpec { input: clips(["a.mov"], false), video: .Some(SMALL), audio: true }, 0, Span { at_us: 0 }, false, true, 2)?
+    assert file.any { a => a.ends_with(file_sound()) } && !file.any { a => a.contains("min_hard_comp") }
+}
+
+/// Writes the sound of the file at `path` to `out` as the readers get it.
+priv fn heard_sound(path: str, out: str) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-i", path.clone(), "-map", "0:a:0", "-af", stream_sound(), "-ar", "48000", "-ac", "1", "-c:a", "pcm_f32le", "-f", "f32le", out.clone()])?
+}
+
+test "stream sound: real FFmpeg keeps the sound within 20 ms after four lost packets and after a hundred" {
+    provide { Host } { provide { freemix.process.Processes.Posix } {
+        let dir = std.test.TempDir.with_prefix("fmsound")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let (whole, holed, raw) = (std.path.join(root, "whole.ts"), std.path.join(root, "holed.ts"), std.path.join(root, "out.f32"))
+        if !run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "sine=r=48000", "-t", "40", "-c:a", "aac", "-f", "mpegts", whole.clone()])? {
+            assert std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
+            return
+        }
+        assert heard_sound(whole, raw)?
+        let all = std.sys.Fs.read(raw)?.len() / 4
+        assert all > 1_900_000
+        // At 21 ms each. The last ones of the stream stay, so that its length tells what was filled.
+        for drop in ["between(n,400,403)", "between(n,150,1649)*not(mod(n,15))"] {
+            assert run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-i", whole.clone(), "-c", "copy", "-copyts", "-bsf:a", "noise=drop='${drop}'", "-f", "mpegts", holed.clone()])?
+            assert heard_sound(holed, raw)?
+            let missing = all.to_i64() - (std.sys.Fs.read(raw)?.len() / 4).to_i64()
+            assert std.i64.abs(missing) <= 960
+        }
+    } }
+}

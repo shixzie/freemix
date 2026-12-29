@@ -296,10 +296,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, span: Span, video: bool, audio:
     if audio {
         let sound = if spec.audio_stream is .Some(index) { "${audio_input}:${index}" } else { "${audio_input}:a:0" }
         pair(mut args, "-map", sound)
-        // Without a limit of its own FFmpeg closes gaps of up to 100 ms, so each lost packet would put the
-        // sound of a network stream further ahead of its pictures.
-        let gaps = if spec.input is .Url(_) { ":min_hard_comp=0.02" } else { "" }
-        let filter = if spec.speed_basis_points == 10000 { "aresample=48000:async=1:first_pts=0${gaps}" }
+        let filter = if spec.speed_basis_points == 10000 { if spec.input is .Url(_) { stream_sound() } else { file_sound() } }
             else {
                 // 50 kHz is an integer multiple of 10000, so the intermediate
                 // clock is exact even for one-basis-point speed increments.

@@ -1,0 +1,143 @@
+namespace freemixd_main
+
+// Sound stays within 20 ms of its own picture on the queues behind the RTMP and SRT listeners when the stream falters:
+// while it stands still both wait, and what is given back afterwards goes from both. Every sample here says its own number.
+
+/// How a stream falters.
+@derive(Copy, Eq, Show)
+priv enum Falter {
+    /// The sender stands still for six ticks, 200 ms, and then sends all of it at once.
+    Pause
+    /// The pictures come five ticks late for two seconds, and the sound does not.
+    LatePictures
+    /// A hundred short pauses of one to three ticks.
+    Gaps
+}
+
+priv const FALTER_AT: u64 = 60
+priv const FALTER_TICKS: u64 = 2_100
+
+/// Pictures and ticks of sound that have come once tick `t` is over.
+priv fn falter_due(f: Falter, t: u64) -> (u64, u64) {
+    let all = t + 1
+    if t < FALTER_AT { return (all, all) }
+    let since = t - FALTER_AT
+    match f {
+        .Pause => if since < 6 { (FALTER_AT, FALTER_AT) } else { (all, all) },
+        .LatePictures => (if since < 60 { std.num.max<u64>(all - 5, FALTER_AT) } else { all }, all),
+        .Gaps => {
+            let (n, into) = (since / 12, since % 12)
+            if n < 100 && into < 1 + n % 3 { (t - into, t - into) } else { (all, all) }
+        }
+    }
+}
+
+/// Tick `n` of a sound whose every sample is its own number in units of 2^-22, which an `f32` holds exactly.
+priv fn falter_sound(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(1_600 * 8)
+    for i in n * 1_600..(n + 1) * 1_600 {
+        let bits = std.f32.to_bits(i.to_f32() / 4_194_304.0)
+        for _ in 0..2u64 { for b in 0..4u64 { out.push(((bits >> (b * 8).to_u32()) & 255).to_u8()) } }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+priv struct FalterSeen {
+    ticks: u64 = 0
+    /// Samples by which the sound was ahead where it was furthest from its picture, at the last tick, and ticks beyond 20 ms.
+    most: i64 = 0
+    last: i64 = 0
+    beyond: u64 = 0
+}
+
+/// The last sample of a tick is judged, for a piece that was cut out is blended at the beginning.
+priv fn falter_note(mut seen: FalterSeen, picture: [u8], sound: [f32]) {
+    let own = (picture[0].to_i64() + picture[1].to_i64() * 256 + 1) * 1_600 - 1
+    seen.last = std.f32.round(sound[sound.len() - 1] * 4_194_304.0).to_i64() - own
+    seen.ticks += 1
+    if std.i64.abs(seen.last) > std.i64.abs(seen.most) { seen.most = seen.last }
+    if std.i64.abs(seen.last) > 960 { seen.beyond += 1 }
+}
+
+/// Empty when all is well. Most ticks have a picture: the rest are the pauses, and what a queue that ran dry waits for.
+priv fn falter_words(f: Falter, seen: FalterSeen) -> str {
+    if seen.beyond == 0 && seen.ticks >= FALTER_TICKS * 3 / 4 { return "" }
+    "${std.text.show(f)}: ${seen.beyond} of ${seen.ticks} ticks beyond 20 ms, ${seen.most} samples ahead at the most, ${seen.last} at the end; "
+}
+
+priv fn falter_rtmp(plan: RtmpPublishPlan, f: Falter) -> FalterSeen {
+    let r = RtmpReader { plan: plan.clone(), most: rtmp_room(plan, 1), child: .Some(1) }
+    r.deck = RtmpDeck { video: true, audio: true }
+    let seen = FalterSeen {}
+    let (pictures, sounds) = (0u64, 0u64)
+    for t in 0..FALTER_TICKS {
+        let (p, s) = falter_due(f, t)
+        while pictures < p { rtmp_keep_picture(mut r, sync_picture(rtmp_frame_bytes(plan), pictures)); pictures += 1 }
+        while sounds < s { rtmp_keep_sound(mut r, falter_sound(sounds)); sounds += 1 }
+        rtmp_trim(mut r)
+        if rtmp_take(mut r, 1_600) is .Some(tick) {
+            if tick.picture is .Some(shown) { falter_note(mut seen, shown.data, tick.sound ?? []) }
+        }
+    }
+    seen
+}
+
+test "listener sync: an RTMP publisher that falters, once or a hundred times, never has its sound 20 ms from its picture" {
+    let p = rtmp_live_project()?
+    let show = freemix.engine.from_project(p)?
+    let plans = plan_rtmp_publish_inputs(rtmp_live_plan(rtmp_live_text("", p.inputs[2].id.value))?, .Some(srt_native(p)), show, p)?
+    let words = "".clone()
+    for f in [Falter.Pause, .LatePictures, .Gaps] { words.push(falter_words(f, falter_rtmp(plans[0], f))) }
+    assert words == ""
+}
+
+priv fn falter_srt(id: u64, f: Falter) -> FalterSeen needs { SrtFeeds, SrtStage } {
+    let seen = FalterSeen {}
+    let (pictures, sounds) = (0u64, 0u64)
+    for t in 0..FALTER_TICKS {
+        let (p, s) = falter_due(f, t)
+        let (come, heard): (Vec<u8>, Vec<u8>) = ([], [])
+        while pictures < p { come.push_bytes(sync_picture(srt_pixels(0).len(), pictures)); pictures += 1 }
+        while sounds < s { heard.push_bytes(falter_sound(sounds)); sounds += 1 }
+        SrtStage.give(1, come, heard)
+        SrtFeeds.pump_once(1 + t * 33)
+        if SrtFeeds.take(id, 1_600) is .Some(tick) {
+            if tick.picture is .Some(shown) { falter_note(mut seen, shown.data, tick.sound ?? []) }
+        }
+    }
+    seen
+}
+
+test "listener sync: an SRT sender that falters, once or a hundred times, never has its sound 20 ms from its picture" {
+    let words = "".clone()
+    for f in [Falter.Pause, .LatePictures, .Gaps] {
+        provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
+            let p = srt_project(.Listener)?
+            let id = p.inputs[2].id.value
+            let l = srt_args(["--srt-input", "${id}=listener:10.0.0.4:9000"])?
+            SrtFeeds.start(plan_srt_inputs(l, .Some(srt_native(p)), p)?, 0)?
+            SrtFeeds.pump_once(0)
+            words.push(falter_words(f, falter_srt(id, f)))
+        } }
+    }
+    assert words == ""
+}
+
+test "listener sync: both listeners and discs take their sound through the filter of a camera's address" {
+    let p = rtmp_live_project()?
+    let show = freemix.engine.from_project(p)?
+    let rtmp = plan_rtmp_publish_inputs(rtmp_live_plan(rtmp_live_text("", p.inputs[2].id.value))?, .Some(srt_native(p)), show, p)?
+    let q = srt_project(.Listener)?
+    let srt = plan_srt_inputs(srt_args(["--srt-input", "${q.inputs[2].id.value}=listener:10.0.0.4:9000"])?, .Some(srt_native(q)), q)?
+    let disc = freemix.live_source.Canvas { width: 1920, height: 1080, rate: freemix.types.FPS_30 }
+    let second = freemix.playback.DISC_ORIGIN / freemix.playback.DISC_CLOCK
+    for (args, filter) in [(rtmp_decode_args(rtmp[0], freemix.network.RtmpFlvShape { video: true, audio: true }), freemix.live_source.stream_sound()),
+        (srt_decode_args(srt[0]), freemix.live_source.stream_sound()),
+        // The clock of a disc begins later.
+        (disc_decode_args(disc, freemix.playback.disc_fit(1920, 1080, true), true), freemix.live_source.stream_sound(second * DISC_RATE))] {
+        let filters = 0u64
+        for a in args { if a.contains("aresample=") { filters += 1; assert a.ends_with(filter) } }
+        assert filters == 1 && filter.ends_with(":min_hard_comp=0.02")
+    }
+}

@@ -3,7 +3,7 @@ namespace freemix.live_source
 // Streams rarely arrive evenly. HLS comes in segments, many encoders pack most of a second of sound into
 // one packet, and TCP makes up for a loss in one go. A queue as short as `buffer_frames` would discard
 // most of such a burst and then run dry until the next one. So a URL's queue grows by what comes too early,
-// and gives the delay back once nothing needs it: a picture at a time, far apart, and its sound in short pieces
+// and gives the delay back once nothing needs it: a picture at a time, far apart, and with it a short piece of its sound,
 // where the wave repeats itself. See splice.blood.
 
 /// No URL is held longer than this, in sample frames: two seconds.
@@ -47,12 +47,10 @@ priv fn ahead(s: Source) -> i64 {
     if !s.spec.audio { 0 } else if has_video(s) { s.samples_out.to_i64() - tick_start(s, s.frames_out).to_i64() } else { s.burst.lone }
 }
 
-priv fn owed(s: Source) -> u64 { if s.spec.audio { give_owed(ahead(s), tick_sound(s)) } else { 0 } }
-
 /// The source ran dry: whatever waits is needed.
 priv fn note_gap(mut s: Source) {
     s.burst.low = 0
-    s.burst.give.debt = owed(s)
+    s.burst.give.debt = 0
 }
 
 /// Notes one delivered tick. After a window it is known how much delay nothing needed.
@@ -60,8 +58,7 @@ priv fn note_tick(mut s: Source, waiting: u64) {
     s.burst.low = std.num.min<u64>(s.burst.low, waiting)
     s.burst.seen += 1
     if s.burst.seen < BURST_WINDOW { return }
-    let unused = std.num.min<u64>(s.burst.room, s.burst.low.saturating_sub(BURST_MARGIN))
-    s.burst.give.debt = std.num.max<u64>(unused, owed(s))
+    s.burst.give.debt = std.num.min<u64>(s.burst.room, s.burst.low.saturating_sub(BURST_MARGIN))
     s.burst.seen = 0
     s.burst.low = std.u64.MAX
 }
@@ -116,10 +113,10 @@ priv fn warm(mut s: Source) -> bool {
 priv fn give_back(mut s: Source, n: u64) -> Option<Cut> {
     let view = GiveView { sound: s.sound, width: if s.spec.audio { bus_width(s.spec) } else { 0 }, samples: n, tick: tick_sound(s),
         ahead: ahead(s), spare: !has_video(s) || (s.burst.step == 0 && ready_frames(s) >= 2) }
-    match s.burst.give.next(view) {
+    let cut = match s.burst.give.next(view) {
         .Wait => return .None,
         .Cut(cut) => return .Some(cut),
-        .Tick => {}
+        .Tick(cut) => cut,
     }
     if has_video(s) {
         if s.frames.try_remove(0) is .Some(old) { keep_buffer(mut s, move old) }
@@ -127,7 +124,7 @@ priv fn give_back(mut s: Source, n: u64) -> Option<Cut> {
         note_loss(mut s)
     } else { s.burst.lone -= LONE_TICK.to_i64() }
     s.burst.room = s.burst.room.saturating_sub(1)
-    .None
+    if cut.length > 0 { .Some(cut) } else { .None }
 }
 
 /// Counts a picture that was dropped although nobody paused the source.

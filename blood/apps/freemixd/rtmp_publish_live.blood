@@ -145,7 +145,7 @@ priv fn rtmp_decode_args(p: RtmpPublishPlan, shape: freemix.network.RtmpFlvShape
     }
     if shape.audio {
         let n = p.grant.channels
-        let filter = "aresample=48000:async=1:first_pts=0".clone()
+        let filter = freemix.live_source.stream_sound()
         if n != 2 {
             // `pan` leaves a channel the stream lacks silent.
             let map = "pan=${n}c".clone()
@@ -361,7 +361,6 @@ priv fn rtmp_read_audio(mut r: RtmpReader, id: u64, now_ms: u64) needs { freemix
 /// Samples of the next tick, and how far the sound is ahead of the pictures.
 priv fn rtmp_tick(r: RtmpReader) -> u64 { rtmp_tick_at(r.plan, r.deck.frames_out + 1) - rtmp_tick_at(r.plan, r.deck.frames_out) }
 priv fn rtmp_ahead(r: RtmpReader) -> i64 { r.deck.samples_out.to_i64() - rtmp_tick_at(r.plan, r.deck.frames_out).to_i64() }
-priv fn rtmp_owed(r: RtmpReader) -> u64 { if r.deck.audio { freemix.live_source.give_owed(rtmp_ahead(r), rtmp_tick(r)) } else { 0 } }
 
 /// Whole ticks that wait: pictures whose sound is there too, unless it was given up.
 priv fn rtmp_waiting(r: RtmpReader) -> u64 {
@@ -399,12 +398,13 @@ priv fn rtmp_give(mut r: RtmpReader, n: u64) -> Option<freemix.live_source.Cut> 
     match r.pace.give.next(view) {
         .Wait => {}
         .Cut(cut) => return .Some(cut),
-        .Tick => {
+        .Tick(cut) => {
             let _ = r.deck.frames.pop_front()
             r.deck.frames_out += 1
             r.deck.room = std.num.max<u64>(r.deck.room - 1, RTMP_DECK_FRAMES)
             r.dropped += 1
             pace_lose(mut r.pace)
+            if cut.length > 0 { return .Some(cut) }
         }
     }
     .None
@@ -493,7 +493,7 @@ priv fn rtmp_run_dry(mut r: RtmpReader, video: bool) {
         r.deck.primed = false
         r.reserve = std.num.min<u64>(r.reserve + 2, r.most / 2)
     }
-    pace_dry(mut r.pace, rtmp_owed(r))
+    pace_dry(mut r.pace)
 }
 
 priv fn rtmp_take(mut r: RtmpReader, samples: u64) -> Option<RtmpPublishTick> {
@@ -535,7 +535,7 @@ priv fn rtmp_take(mut r: RtmpReader, samples: u64) -> Option<RtmpPublishTick> {
             pts_ns: pts
             duration_ns: (c.rate.pts_ns(r.deck.frames_out) - pts).to_u64()
         })
-        pace_note(mut r.pace, rtmp_waiting(r), r.reserve, c.rate, rtmp_owed(r))
+        pace_note(mut r.pace, rtmp_waiting(r), r.reserve, c.rate)
     }
     .Some(tick)
 }
