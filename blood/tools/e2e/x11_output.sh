@@ -92,7 +92,8 @@ pass "a daemon without display options does not touch the X server"
 
 # ---- One display.
 seated --display-output display=index:0,source=program
-bus preview 2; bus cut; bus preview 3
+# A new show has input 1 on Program and 2 on Preview, and refuses to put on Preview what is there (409).
+bus cut; bus preview 3
 shows "Program does not fill the display" 10 one:2
 see cursor 800 300 none || fail "a pointer lies over the output"
 display_is 1 "r['state'] == 'active' and r['health'] == 'Live' and r['mode'].startswith('1600x600')" || { cat "$FM_WORK/body" >&2; fail "the status of the output"; }
@@ -111,7 +112,7 @@ sleep 2
 ffmpeg -v error -y -i "$FM_WORK/body" -vf scale=800:450,format=rgb24 -f rawvideo "$FM_WORK/program.rgb" || fail "a Program picture that cannot be read"
 see program "$FM_WORK/program.rgb" || fail "colour bars differ from Program"
 pass "two displays: the colour bars on the screen are those of Program"
-bus preview 2; bus cut; bus preview 3
+bus cut; bus preview 3
 shows "two pictures" 10 "left:2 right:3"
 see cursor 400 300 none || fail "a pointer lies over the left output"
 see cursor 1200 300 none || fail "a pointer lies over the right output"
