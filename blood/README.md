@@ -506,8 +506,9 @@ a restart. The mode is the one that the desktop has set; another `mode=` is
 reported as `mode_fallback`. A display whose cable is out is `display-absent`,
 also when the desktop leaves its output on, and opens again with the cable. The
 desktop can then be seen for up to half a second. Of two mirrored screens neither
-is absent while one has its cable; a display with two cables stays `active` with
-one of them out, though half of it is dark.
+is absent while one has its cable: the other keeps the ID that it had with its
+cable, and the log says that it is out. A display with two cables stays `active`
+with one of them out, though half of it is dark.
 The windows take no key and no click. There is no
 output on Wayland alone; under Xwayland the compositor decides what is seen.
 `tools/e2e/x11_output.sh` shows all of this on Xvfb.

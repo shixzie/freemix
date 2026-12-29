@@ -83,6 +83,9 @@ pub struct X11Known {
     pub id: str
 }
 
+@derive(Eq, Show)
+pub struct X11Face { pub label: str, pub identity: X11Identity }
+
 @derive(Copy, Eq, Show)
 priv enum X11Memory { None, Asked, Ready, Refused }
 
@@ -119,6 +122,10 @@ pub struct X11Display {
     pub vast: Option<X11Rect> = .None
     /// Hand it to the next connection: the ids stay the same there.
     pub known: Vec<X11Known> = []
+    /// What the monitor at each socket said about itself when it last could. For the next connection too.
+    pub faces: Vec<X11Face> = []
+    /// Sockets whose cable is out and whose monitor is listed all the same, each with one that shows the same area.
+    pub kept: Vec<(str, str)> = []
     present: Vec<X11Known> = []
     /// Windows that are gone. Errors about them are expected.
     retired: Vec<u32> = []
@@ -423,12 +430,18 @@ priv fn X11Display.scanned(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, s
     // A picture's confirmation may still be on its way.
     if c.asked.any({ a => a.1 is .Modes | .Name(_) | .Output(_) | .Mirror(_) | .Identity(_) | .Mode(_) }) { return }
     c.scanning = false
+    c.recall()
     // A desktop may leave an output switched on after its cable was pulled. The server goes on listing it as a monitor,
     // but nobody sees it. One that shows its picture at two sockets is gone when both cables are out. Mirrored screens are
     // mostly two monitors in one place: while one of them has its cable, a window closed for the other would bare the desktop.
     let seen: Vec<X11Rect> = []
     for m in c.monitors { if !m.dark() { seen.push(m.rect) } }
     c.monitors = c.monitors.filter { m => !m.dark() || seen.any { r => r.meets(m.rect) } }
+    c.kept = []
+    for m in c.monitors {
+        if !m.dark() { continue }
+        for other in c.monitors { if !other.dark() && other.rect.meets(m.rect) { c.kept.push((m.label.clone(), other.label.clone())); break } }
+    }
     c.displays = c.inventory()
     c.fresh = true
     c.stage = .Ready
@@ -437,6 +450,29 @@ priv fn X11Display.scanned(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, s
 
 /// The cable is out at every socket.
 priv fn X11Monitor.dark(m: X11Monitor) -> bool { m.sockets > 0 && m.unplugged >= m.sockets }
+
+/// Whether the monitor at that socket is listed and has its cable.
+pub fn X11Display.plugged(c: X11Display, label: str) -> bool { c.monitors.any { m => m.label == label && !m.dark() } }
+
+// The EDID goes with the cable. A monitor without one is still the monitor that was there, and keeps its id and its name,
+// unless that very monitor has just come in at another socket.
+priv fn X11Display.recall(mut c: X11Display) {
+    let before = c.faces.clone()
+    for i in 0..c.monitors.len() {
+        if !c.monitors[i].dark() || c.monitors[i].identity.is_some() { continue }
+        let face = x11_face(before, c.monitors[i].label)
+        if face.is_none() { continue }
+        let moved = c.monitors.any { m => m.identity == face && x11_face(before, m.label) != face }
+        if !moved { c.monitors[i].identity = face.clone() }
+    }
+    c.faces = []
+    for m in c.monitors { if m.identity is .Some(d) { c.faces.push(X11Face { label: m.label.clone(), identity: d.clone() }) } }
+}
+
+priv fn x11_face(rows: [X11Face], label: str) -> Option<X11Identity> {
+    for row in rows { if row.label == label { return .Some(row.identity.clone()) } }
+    .None
+}
 
 priv fn X11Rect.meets(r: X11Rect, other: X11Rect) -> bool {
     r.x < other.x + other.width.to_i64() && other.x < r.x + r.width.to_i64() && r.y < other.y + other.height.to_i64() && other.y < r.y + r.height.to_i64()
