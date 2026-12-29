@@ -31,6 +31,14 @@ priv fn is_program(path: str) -> bool needs { std.sys.Fs } {
     st.kind == .File && (st.mode & 0o111) != 0
 }
 
+/// Whether `program` only starts a LibreOffice that lies elsewhere: its own `soffice` has `soffice.bin` beside it. Behind our
+/// filter the other one cannot be read. In the stores of Nix and Guix it can, and there it is always so.
+pub fn leads_elsewhere(program: str) -> bool needs { std.sys.Fs } {
+    let .Ok(whole) = (try std.sys.Fs.resolve(program)) else { return false }
+    if whole.starts_with("/nix/store/") || whole.starts_with("/gnu/store/") { return false }
+    !is_program(std.path.join(freemix.persistence.path_parent(whole), "soffice.bin"))
+}
+
 /// Whether a shell ends well with these words behind the wall, started in the way and with the limits that a converter is. A
 /// kernel or a policy may forbid namespaces, and `Filter` starts nothing before it was refused an internet socket itself.
 priv fn walled_shell(wall: NetworkWall, words: str) -> bool needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs, RenderStop } {

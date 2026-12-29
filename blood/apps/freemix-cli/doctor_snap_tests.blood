@@ -109,5 +109,8 @@ test "install: a process called freemixd and a named LibreOffice are told and ne
         let found: Vec<DoctorRow> = []
         doctor_slides(mut found)
         assert found[0].word == "ok" && Started.started().contains("/tmp/soffice")
+        // It lies alone, so it only leads to a LibreOffice, and behind the wall that one is closed to it.
+        for row in found { if row.id == "slides.starter" { assert row.text.contains("/tmp/soffice") && row.fix.contains("FREEMIX_SOFFICE") && cli_translate(row.text, "es") != row.text && cli_translate(row.fix, "es") != row.fix } }
+        assert found.any { row => row.id == "slides.starter" }
     }
 }

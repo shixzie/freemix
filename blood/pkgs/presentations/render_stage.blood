@@ -143,6 +143,14 @@ priv fn deck_of_drawn(count: u64, title: str) -> DeckPages {
     DeckPages { format: .Pdf, title: title.clone(), pages }
 }
 
+/// The reason that helps, if a converter failed.
+priv fn not_drawn(fault: RenderFault, tools: RenderTools) -> PlayoutError needs { std.sys.Fs } {
+    if fault == .Failed { step: .Office } && tools.files_closed {
+        if tools.office is .Some(program) && leads_elsewhere(program) { return .OfficeElsewhere { program: program.clone() } }
+    }
+    .Render { fault }
+}
+
 /// As [[stage_presentation]], and slides without a picture of their own are drawn by LibreOffice
 /// and a PDF tool, once per deck. `scratch` is an existing folder for temporary files, `own` as in [[find_render_tools]].
 pub fn stage_drawn_presentation(root: str, grant: DeckGrant, assets: Vec<str>, settings: PlayoutSettings,
@@ -175,7 +183,7 @@ pub fn stage_drawn_presentation(root: str, grant: DeckGrant, assets: Vec<str>, s
         let tools = find_render_tools(own)
         if tools.wall is .SettingsOnly { remarks.push(.NetworkOpen) }
         if !tools.files_closed { remarks.push(.FilesOpen) }
-        let drawn = draw_deck(grant.format, bytes.view_of(), scratch, tools, RenderLimits {}) catch { fault => fail PlayoutError.Render { fault } }
+        let drawn = draw_deck(grant.format, bytes.view_of(), scratch, tools, RenderLimits {}) catch { fault => fail not_drawn(fault, tools) }
         if drawn.len() != deck.pages.len() {
             if grant.format != .Pdf || !assets.is_empty() {
                 fail PlayoutError.Render { fault: .PageCount { drawn: drawn.len(), wanted: deck.pages.len() } }

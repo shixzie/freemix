@@ -71,6 +71,30 @@ test "presentation input: our own program is told which folder the converter may
     assert whole[whole.len() - 2] == "/usr/bin/soffice" && whole[whole.len() - 1] == "a b" && whole[whole.len() - 3] == words[2]
 }
 
+test "presentation input: a script that starts LibreOffice from another folder is named with the remedy, if the deck fails" {
+    provide { RenderRig } {
+        let tmp = std.test.TempDir.with_prefix("fm-wall")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        for folder in ["bin", "office/program"] { std.sys.Fs.make_dir_all("${dir}/${folder}")? }
+        let script = fake_program("${dir}/bin", "soffice", "exit 1")?
+        let whole = fake_program("${dir}/office/program", "soffice", "exit 1")?
+        let _ = fake_program("${dir}/office/program", "soffice.bin", "exit 1")?
+        std.sys.Fs.symlink(whole, "${dir}/bin/libreoffice")?
+        let office = RenderFault.Failed { step: .Office }
+        // The program, what failed, whether the files are closed to it, and whether the program is to blame.
+        let rows: Vec<(str, RenderFault, bool, bool)> = [
+            (script.clone(), office, true, true), (script.clone(), office, false, false), (script.clone(), .Failed { step: .Pages }, true, false), (script.clone(), .TimedOut { step: .Office }, true, false),
+            (whole.clone(), office, true, false), ("${dir}/bin/libreoffice", office, true, false), ("${dir}/gone", office, true, false),
+        ]
+        for (program, fault, files_closed, blamed) in rows {
+            let error = not_drawn(fault, RenderTools { office: .Some(program.clone()), pages: .None, files_closed })
+            assert error == (if blamed { PlayoutError.OfficeElsewhere { program: program.clone() } } else { .Render { fault } })
+            assert error.message().contains("${program} is not LibreOffice's own soffice") == blamed && error.message().contains("set FREEMIX_SOFFICE to") == blamed
+        }
+    }
+}
+
 test "presentation input: the socket that LibreOffice leaves is found by the name of its profile, and no other is touched" {
     // Two bytes of this digest are below 16, and LibreOffice writes them with one digit.
     let name = "OSL_PIPE_1000_SingleOfficeIPC_8141a33eb66484e5e9e38e897923999"

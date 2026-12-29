@@ -88,6 +88,8 @@ pub enum PlayoutError {
     Storage
     /// The deck needs pictures and the converters did not make them.
     Render { fault: RenderFault }
+    /// LibreOffice did not convert the deck, and `program` only leads to it, out of the folder that it may read.
+    OfficeElsewhere { program: str }
 }
 
 pub fn PictureGap.message(gap: PictureGap) -> str {
@@ -144,6 +146,7 @@ pub fn PlayoutError.message(e: PlayoutError) -> str {
         .Collision => "a different file already has a page's name"
         .Storage => "the pages could not be written"
         .Render { fault } => fault.message()
+        .OfficeElsewhere { program } => "LibreOffice could not convert the presentation. ${program} is not LibreOffice's own soffice, and FreeMix lets it read only its own folder: set FREEMIX_SOFFICE to the soffice in LibreOffice's folder program"
     }
 }
 

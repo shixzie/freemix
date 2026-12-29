@@ -9487,6 +9487,14 @@ msgctxt "cli.b68ad841a6da"
 msgid "converters read only the system's files and their own installation"
 msgstr "لا تقرأ برامج التحويل إلا ملفات النظام وملفات تثبيتها"
 
+msgctxt "cli.cde0048b5b4a"
+msgid "{a} is not LibreOffice's own soffice, and FreeMix lets it read only its own folder"
+msgstr "{a} ليس ملف soffice الخاص بـ LibreOffice، ولا يسمح له FreeMix إلا بقراءة مجلده"
+
+msgctxt "cli.39eb55ab8f8f"
+msgid "Set FREEMIX_SOFFICE to the soffice in LibreOffice's folder program."
+msgstr "اضبط FREEMIX_SOFFICE على ملف soffice الموجود في المجلد program الخاص بـ LibreOffice."
+
 msgctxt "cli.01563164747b"
 msgid "this system cannot keep LibreOffice and the PDF tools from this account's files"
 msgstr "لا يستطيع هذا النظام منع LibreOffice وأدوات PDF من فتح ملفات هذا الحساب"
