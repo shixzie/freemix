@@ -32,6 +32,8 @@ priv struct PeerCall {
     /// The initial gesture, including its original beat if it arms a launch.
     beat: Option<freemix.control.BeatArrival> = .None
     behind: Option<PeerLead> = .None
+    /// For a press that had to wait. A cue step may come before it.
+    early: Option<freemix.control.EarlyPress> = .None
 }
 
 /// The command right before this one in the queue, without which it is not carried out.
@@ -148,6 +150,8 @@ priv fn submit_scoped_peer(state: std.sync.Mutex<freemix.control.ControlCore>, m
             if !(done is .Err(.Pending)) { return done? }
         }
         call.caller = d.aimed(state, caller, cmd)
+        let aimed = call.caller.aimed.is_some()
+        call.early = state.with { core => core.early_press(cmd, aimed) }
         d.waiting.push(move call)
         d.taken += 1
         fail freemix.ingress.AuthorityError.Pending
@@ -172,9 +176,10 @@ fn PeerDesk.aimed(desk: PeerDesk, state: std.sync.Mutex<freemix.control.ControlC
     let book = state.with { core => core.previews() }
     for row in desk.waiting {
         if !row.caller.same(caller) { continue }
-        // What has just ended is in the show already.
+        // What has just ended is in the show already, and a mute changes no mix.
         let key = row.scoped.idempotency_key.clone()
-        if !(state.with { core => core.knows(key) && !core.in_flight(key) }) { book.follow(row.command.payload) }
+        let known = state.with { core => (core.knows(key) && !core.in_flight(key)) || core.leaves_mixes(row.command.payload) }
+        if !known { book.follow(row.command.payload) }
     }
     freemix.ingress.CallerContext { aimed: book.aim(cmd.payload), ..caller }
 }
@@ -191,8 +196,10 @@ priv fn follow_peer(state: std.sync.Mutex<freemix.control.ControlCore>, desk: st
         }
         let key = d.waiting[at - 1].scoped.idempotency_key.clone()
         let sender = d.aimed(state, caller, cmd)
+        let aimed = sender.aimed.is_some()
         d.waiting.push(PeerCall { caller: sender, command: cmd.clone(), scoped: freemix.control.peer_command(caller, cmd), lut: .None, importing: false,
-            zones: read_clock_zones(caller, cmd), beat: state.with { core => beat_stamp(core, cmd, when) }, behind: .Some(PeerLead { key }) })
+            zones: read_clock_zones(caller, cmd), beat: state.with { core => beat_stamp(core, cmd, when) }, behind: .Some(PeerLead { key }),
+            early: state.with { core => core.early_press(cmd, aimed) } })
         d.taken += 1
     }
 }
@@ -312,6 +319,7 @@ priv fn turn_peers(state: std.sync.Mutex<freemix.control.ControlCore>, media: st
                 return
             }
             d.end_first(done)
+            note_refused_press(state, media, call, done)
             let result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> = match done {
                 .Ok(answer) => .Ok(renamed_result(answer, call.scoped.id)),
                 .Err(error) => .Err(error.clone()),

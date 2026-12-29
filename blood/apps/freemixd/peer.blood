@@ -20,8 +20,14 @@ priv fn run_peer_on(mut core: freemix.control.ControlCore, media: std.sync.Mutex
     fails { freemix.ingress.AuthorityError } {
     let caller = call.caller
     // For the show that the command before it left. That one is on this show, which may be the one ahead.
+    let left: Option<u64> = .None
     if call.behind is .Some(lead) && call.before.is_none() && call.command.expected_revision.is_some() {
-        call.command.expected_revision = .Some(lead.revision ?? core.revision())
+        left = .Some(lead.revision ?? core.revision())
+        call.command.expected_revision = left
+        call.scoped.expected_revision = left
+    }
+    if call.early is .Some(press) && call.before.is_none() {
+        call.command.expected_revision = core.press_revision(press, call.command.payload, left)
         call.scoped.expected_revision = call.command.expected_revision
     }
     let cmd = call.command.clone()

@@ -221,6 +221,14 @@ pub struct ControlCore {
     /// Those that the writer got together with `flight`, in the order in which they come after it.
     priv followers: Vec<JournalFlight> = []
     priv ahead: Option<ShowAhead> = .None
+    /// Cue steps that the writer got before their picture. See early_steps.blood.
+    priv early: Option<EarlySteps> = .None
+    /// The last picture for which it was tried, and the last one that had early steps. No picture has the number 0.
+    priv early_tried: u64 = 0
+    priv early_shown: u64 = 0
+    /// The newest cue steps that were carried out, for presses that were made before one and are run after it.
+    priv cue_steps: Vec<PastCueStep> = []
+    priv surface_waits: bool = false
     /// The commits a checkpoint covers that the writer is still at.
     priv compacting: Option<u64> = .None
     /// The idle checkpoint whose rename the writer is still at.

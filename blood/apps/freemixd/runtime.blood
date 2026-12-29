@@ -161,6 +161,17 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         state.with { core => surface_view(core, media, targets) }
     }
     fn surface_counts(counts: Option<SurfaceCounts>) { media.with { mut live => live.surface = counts } }
+    fn missed_step(shortcut: u64, seen: u64) -> bool {
+        let payload = freemix.protocol.CommandPayload.Shortcut { operation: .Invoke { shortcut, selected: .None } }
+        let (missed, now_ms) = state.with { core => (core.missed_step(payload, seen), core.now_ms) }
+        let .Some(preview) = missed else { return false }
+        media.with { mut live => live.refused.note("a control surface", if preview { PressMiss.Preview } else { PressMiss.Show }, now_ms) }
+        true
+    }
+    fn presses_lost(count: u64) {
+        let now_ms = state.with { core => core.now_ms }
+        media.with { mut live => live.refused.note("a lighting desk", .Queue, now_ms, count) }
+    }
 
     fn camera_of(input: u64) -> Option<(u64, Option<freemix.protocol.WireCameraPlace>)> {
         state.with { core => surface_camera_of(core, input) }
@@ -190,6 +201,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn input_names(inputs: [freemix.types.InputId]) -> Vec<Option<str>> { state.with { core => surface_names(core, inputs) } }
+    fn input_waits(on: bool) { state.with { mut core => core.note_surface_waits(on) } }
 
     fn input_playback() -> Vec<freemix.server.InputPlayback> {
         state.with { core => freemix.api.vmix_show_playback(freemix.engine.authority_show_view(core.engine)) }
@@ -302,7 +314,10 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         if hold { settle_peers(state, media, desk, mark) } else { peers_past(state, desk, mark) }
     }
     fn journal_idle(wait_ms: u64) {
-        if (desk.with { d => d.waiting.is_empty() }) { return }
+        if (desk.with { d => d.waiting.is_empty() }) {
+            state.with { mut core => core.write_early() }
+            return
+        }
         let wait = wait_ms.to_i64() * 1_000_000
         freemix.persistence.ProjectPersistence.grant(wait)
         turn_peers(state, media, desk, wait)
@@ -965,6 +980,8 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         let fenced = state.with { core => core.append_uncertain() }
         let wall = StatisticsDesk.wall_ms()
         keep_lighting_rows(media)
+        let show_ms = state.with { core => core.now_ms }
+        media.with { mut live => live.refused.age(show_ms) }
         watch_health(media, health, first, last, now_ms, fenced, wall, timing)
     }
 

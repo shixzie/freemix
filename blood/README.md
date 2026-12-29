@@ -655,6 +655,15 @@ MCP client entry (the token comes from the client's environment, never from a to
   `freemix-cli remote HOST:PORT shortcut add 1 Dark do preview:4 overlay-off:2 to-black:25` (`from-black:25` comes back).
   An input that is on Preview already may be selected again. While a fade runs nothing can be selected: put
   a wait a few frames longer than the fade first. A cue that another cue fires does not see the Preview which that cue selected.
+  A shortcut that is pressed within the last picture before an automatic cue step, from a key, a control surface, a lighting
+  desk, OSC or the telestrator, comes after that step, as one that is pressed while the disk is late with it. It is refused if
+  the step changed what it depends on: a cut and a GO if Preview or Program changed, a GO also if any media list moved,
+  a GO, Back and Skip if that cue list moved, the next or previous clip if the step touched that input,
+  a step for the input on `preview` or `program` if that one changed, the way back from black if Program changed, and a
+  script always. Everything that names what it changes is carried out: a mute, a title, a take or a fade of a named or the
+  selected input, one point more, a stream on or off, and Stop and Reset of a cue list. The statistics count the refused
+  presses (`show.refused_presses`), also those of a lighting desk that came while another of its presses was still
+  waiting, and say for a minute whose press was not carried out and why (`show.press_notice`).
 - **`mixer.meters`** listens to the show's meters for 50 to 3,000 ms and gives peak and RMS levels of each strip.
 - **MCP has two tools.** `execute` runs a program. Its description has the rules, one line per namespace and the
   signatures of a few methods, 12 KiB at most. `search` finds the other methods, inside a program too, and answers

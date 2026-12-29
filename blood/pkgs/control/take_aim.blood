@@ -1,8 +1,9 @@
 namespace freemix.control
 
 /// What stands on the mixes now.
-pub fn ControlCore.previews(core: ControlCore) -> freemix.ingress.PreviewBook {
-    let show = freemix.engine.authority_show_view(core.engine)
+pub fn ControlCore.previews(core: ControlCore) -> freemix.ingress.PreviewBook { show_previews(freemix.engine.authority_show_view(core.engine)) }
+
+priv fn show_previews(show: freemix.engine.ShowState) -> freemix.ingress.PreviewBook {
     freemix.ingress.preview_book(desired_program_wire(show), desired_preview_wire(show), secondary_states(show))
 }
 

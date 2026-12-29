@@ -144,7 +144,7 @@ test "web room: a camera goes to a preset only from where the page saw it, and s
                 }
             }
             for metric in ["show.gap_max", "input.ticks_without_picture", "input.ticks_without_picture_rate", "input.pictures_waiting", "input.picture_bytes", "input.pictures_dropped", "input.largest_drop", "input.giving_back", "timecode.running_free", "timecode.jumps", "input.page_starts_again",
-                "surface.dropped_presses", "surface.dropped_pulls", "show.answers_held", "show.answer_hold_max", "show.answers_unknown", "gpu.busy",
+                "surface.dropped_presses", "surface.dropped_pulls", "show.refused_presses", "show.press_notice", "show.answers_held", "show.answer_hold_max", "show.answers_unknown", "gpu.busy",
                 "encoder.hardware_open", "encoder.hardware_active", "encoder.hardware_draining", "encoder.hardware_limit",
                 "sound.output_underruns", "sound.device_gaps", "sound.correction_ppm",
                 "texture.layers", "texture.frames", "texture.sustained", "texture.work_p99", "texture.marginal", "texture.estimate"] {

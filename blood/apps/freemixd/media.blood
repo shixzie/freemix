@@ -116,6 +116,7 @@ pub struct MediaState {
     timecode: TimecodeDesk = TimecodeDesk {}
     /// None without a control surface.
     surface: Option<SurfaceCounts> = .None
+    refused: RefusedPresses = RefusedPresses {}
     tempo_sender: freemix.tempo.MidiSender = freemix.tempo.MidiSender.new()
     beat_movie: Option<freemix.engine.MovieAhead> = .None
     delay_movie: Option<freemix.live_sink.SinkSpec> = .None

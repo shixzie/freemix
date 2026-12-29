@@ -3125,6 +3125,10 @@ msgctxt "cli.03e930d2f09f"
 msgid "T-bar pulls that waited too long, or Preview had changed; pull again from the end"
 msgstr "حركات ذراع T-bar التي انتظرت طويلًا أو تغيّرت المعاينة أثناءها؛ اسحب مرة أخرى من الطرف"
 
+msgctxt "cli.6a1e2f8162c0"
+msgid "presses not carried out because Preview or the show had changed while they waited"
+msgstr "ضغطات لم تُنفَّذ لأن المعاينة أو العرض تغيّر أثناء انتظارها"
+
 msgctxt "cli.8c0a5ae8a037"
 msgid "times the sound device got nothing from its player; one hole can count twice"
 msgstr "مرات لم يتلقَّ فيها جهاز الصوت شيئًا من مشغّله؛ وقد يُحسب الانقطاع الواحد مرتين"
@@ -11122,6 +11126,14 @@ msgstr "ضغطات على أسطح التحكم لم تُنفَّذ"
 msgctxt "web.79948e31f8a5"
 msgid "T-bar pulls on control surfaces not carried out"
 msgstr "حركات ذراع T-bar على أسطح التحكم لم تُنفَّذ"
+
+msgctxt "web.881a29e52d55"
+msgid "Presses refused because the show had just changed"
+msgstr "ضغطات رُفضت لأن العرض تغيّر للتو"
+
+msgctxt "web.8fec5cfc36b7"
+msgid "Not carried out:"
+msgstr "لم يُنفَّذ:"
 
 msgctxt "web.eba205da1ae1"
 msgid "Answers that held the show"

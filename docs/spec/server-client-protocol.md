@@ -5924,6 +5924,12 @@ implementation). Each part adds its sentence here when it lands.
   the slowest frame in a hundred is over, the scene that costs most, and the
   smallest thing to take out. The time over is measured; what one part takes of
   it is an estimate. It is null while no frame was measured.
+- After the first press that was refused because Preview or the show had changed
+  while it waited, the statistics have `show.refused_presses`, the count since
+  the start of the daemon, and for a minute `show.press_notice`: its subject is
+  a sentence of at most 240 bytes that says what kind of sender pressed and why
+  nothing happened, and its value is how many presses it speaks of. Presses less
+  than a second apart share one notice.
 - The answer to a handshake and every snapshot carry `receipts`: the log ID, the
   session, and how many receipts of the project and how many client messages
   there were until then. A client that sends changes again, with the same retry

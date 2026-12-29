@@ -9,6 +9,7 @@ pub const MAX_STATISTICS_ENCODERS: u64 = 64
 /// The subject of a row is a short name.
 pub const MAX_STATISTICS_SUBJECT: u64 = 32
 /// The subject of `show.visual_notice` is a sentence: a compile error with its place and words.
+/// So is that of `show.press_notice`.
 pub const MAX_VISUAL_NOTICE_BYTES: u64 = 240
 /// Alerts that the daemon remembers for this run.
 pub const MAX_ALERT_HISTORY: u64 = 200
@@ -356,7 +357,7 @@ pub fn StatisticsRow.correction_text(row: StatisticsRow) -> Option<str> {
 }
 
 priv fn subject_room(metric: str) -> u64 {
-    if metric == "show.visual_notice" { MAX_VISUAL_NOTICE_BYTES } else { MAX_STATISTICS_SUBJECT }
+    if metric is "show.visual_notice" | "show.press_notice" { MAX_VISUAL_NOTICE_BYTES } else { MAX_STATISTICS_SUBJECT }
 }
 
 priv fn validate_counter(row: StatisticsRow) fails { WireError } {

@@ -1,0 +1,125 @@
+namespace freemix.control
+
+// What a cue step costs the show thread on the largest show that a project can hold: 8 cue lists of 64 cues with 16
+// actions each, and 64 media lists of 256 items.
+
+/// The best of the rounds counts: a busy computer can only make one longer.
+priv const SCO_ROUNDS: u64 = 40
+priv const SCO_LISTS: u64 = freemix.model.MAX_CUE_LISTS
+/// For the comparisons alone, if all lists have a step on one picture. A picture at 60 a second has 16,667 us.
+priv const SCO_COMPARE_US: u64 = 100
+/// For the picture before such steps and their own together, less what the steps cost without the early write.
+priv const SCO_PICTURES_US: u64 = 100
+
+priv fn sco_uri(list: u64, item: u64) -> str { "asset://media/evening-show/part-${list}/clip-${item}.mp4" }
+
+priv fn sco_project() -> freemix.model.Project fails { freemix.model.ModelError } {
+    let project = pc_new_project()?
+    for list in 1..=freemix.model.MAX_MEDIA_LISTS {
+        let input = cw_in(100 + list)
+        project.add_input(freemix.model.Input { id: input, name: "Clips ${list}",
+            kind: .Media { asset_uri: sco_uri(list, 1), playback: freemix.model.MediaPlaybackSettings {} }, required_capabilities: [] })?
+        let items: Vec<freemix.model.MediaListItem> = []
+        for item in 1..=freemix.model.MAX_MEDIA_LIST_ITEMS { items.push(freemix.model.MediaListItem { id: item.to_u32(), asset_uri: sco_uri(list, item) }) }
+        project.media_lists.push(freemix.model.MediaListEntry { input, list: freemix.model.MediaList { items } })
+    }
+    for list in 1..=freemix.model.MAX_CUE_LISTS {
+        let cues: Vec<freemix.model.Cue> = []
+        for cue in 1..=freemix.model.MAX_CUES {
+            let actions: Vec<freemix.model.CueAction> = []
+            for n in 1..=freemix.model.MAX_CUE_ACTIONS { actions.push(if n % 2 == 1 { .Wait { frames: 2 } } else { .Take { input: cw_fix(1 + (n / 2 + list) % 4) } }) }
+            cues.push(cw_cue(cue, actions))
+        }
+        project.cue_lists.push(freemix.model.CueList { id: list, name: "List ${list}", cues })
+    }
+    project
+}
+
+test "cue step cost: what a step has changed is found quickly on the largest show" {
+    provide { CueClockTestHost } {
+        let core = ControlCore.from_project(cc_config(), sco_project()?)?
+        let before = core.show().clone()
+        assert before.media_lists.len() == 64 && before.media_lists[63].list.items.len() == 256 && before.cues.len() == 8
+        let after = before.clone()
+        // The last of each, so that nothing is found early.
+        after.media_lists[63].list.active = 2
+        after.media_lists[63].cue_generation += 1
+        after.cues[7].state.standby = .Some(9)
+        for n in 0..KEPT_CUE_STEPS { note_cue_step(mut core, n, StepChanges { lists: [1] }) }
+        let best: u64 = std.u64.MAX
+        for n in 0..SCO_ROUNDS {
+            let start = std.perf.now_ns()
+            for i in 0..SCO_LISTS { note_cue_step(mut core, KEPT_CUE_STEPS + n * SCO_LISTS + i, step_changes(before, after)) }
+            best = best.min(std.perf.now_ns() - start)
+        }
+        assert core.cue_steps.len() == KEPT_CUE_STEPS
+        assert core.cue_steps[KEPT_CUE_STEPS - 1].changes == StepChanges { lists: [8], clips: [cw_in(164)] }
+        if best > SCO_COMPARE_US * 1_000 { std.test.fail_msg("${best / SCO_LISTS} ns for one step, ${best} for eight") }
+    }
+}
+
+/// The show thread's best times in ns, with a disk that takes nothing of them: a picture without a step, the early write
+/// after the picture before the steps, and the steps' own picture with what brings their records in.
+@derive(Copy)
+priv struct ScoTimes { idle: u64 = std.u64.MAX, ahead: u64 = 0, step: u64 = std.u64.MAX }
+
+/// So many lists have a step on the same picture. Without the early write the disk takes one at a time: then only one can.
+priv fn sco_times(project: freemix.model.Project, early: bool, lists: u64) -> ScoTimes
+    needs { freemix.persistence.ProjectPersistence, freemix.persistence.JournalLane, freemix.auth.AuthGate, std.sys.Fs, std.test.Asserts }
+    fails { freemix.ingress.AuthorityError, freemix.model.ModelError } {
+    let core = ControlCore.from_project(cc_config(), project)?
+    let _ = save_control_project(mut core)?
+    let _ = tick_control(mut core, 1, 17)
+    for list in 1..=lists { assert cc_cue(mut core, list, .Go { cue: .None })? }
+    let disk = freemix.persistence.JournalWriter.new()
+    freemix.persistence.JournalLane.begin()
+    let out = ScoTimes {}
+    let ahead: u64 = std.u64.MAX
+    let steps: u64 = 0
+    for frame in 2..=16u64 {
+        let due = freemix.engine.next_cue_frame(core.show()) == .Some(frame)
+        let start = std.perf.now_ns()
+        if due && early { core.write_early() }
+        let given = std.perf.now_ns()
+        // The writer has its own thread in the daemon.
+        if due && early { jf_disk(mut disk, 1) }
+        let waited = freemix.persistence.ProjectPersistence.waited_ns()
+        let begun = std.perf.now_ns()
+        let _ = tick_control(mut core, frame, frame * 17)
+        let made = std.perf.now_ns() - (freemix.persistence.ProjectPersistence.waited_ns() - waited).to_u64()
+        if !due {
+            out.idle = out.idle.min(made - begun)
+            continue
+        }
+        steps += 1
+        let cost = made - begun
+        if early { ahead = ahead.min(given - start) } else {
+            jf_disk(mut disk, 1)
+            let landing = std.perf.now_ns()
+            core.land_journal(0)
+            cost += std.perf.now_ns() - landing
+        }
+        out.step = out.step.min(cost)
+    }
+    freemix.persistence.JournalLane.close()
+    // `cc_cue` sends a GO as an automatic step, and the record has it.
+    assert steps >= 5 && core.revision() == lists * (1 + steps) && core.cue_steps.len() == lists * (1 + steps)
+    if early { out.ahead = ahead }
+    out
+}
+
+priv fn sco_added(early: ScoTimes, plain: u64) -> u64 { (early.ahead + early.step).saturating_sub(plain) }
+
+test "cue step cost: the early write adds little to the two pictures of eight steps on the largest show" {
+    let project = sco_project()?
+    project.settings.frame_rate = freemix.types.FPS_60
+    let runs: Vec<ScoTimes> = []
+    for (early, lists) in [(false, 1u64), (true, 1), (true, SCO_LISTS)] { provide { SlowDisk } { runs.push(sco_times(project, early, lists)?) } }
+    let (plain, one, eight) = (runs[0], runs[1], runs[2])
+    // Eight in one picture, reckoned from one.
+    let plain_eight = plain.idle + plain.step.saturating_sub(plain.idle) * SCO_LISTS
+    let added = sco_added(eight, plain_eight)
+    if added > SCO_PICTURES_US * 1_000 {
+        std.test.fail_msg("ns more: ${sco_added(one, plain.step)} for one step, ${added} for eight. No step ${plain.idle}, one in one picture ${plain.step}; before one ${one.ahead}, with it ${one.step}; before eight ${eight.ahead}, with them ${eight.step}")
+    }
+}
