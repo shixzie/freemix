@@ -270,8 +270,7 @@ the same server, least of 7 runs, in ms for each picture:
 So a 2160p50 file of the last kind costs about one core for its color on
 FFmpeg 7.1 (20 ms a picture on one filter thread; FreeMix gives the filters
 two). Whether it holds its rate depends on the machine and was not measured.
-Turning such a file once, before the show, avoids the cost. Live inputs never
-pay this.
+Live inputs never pay this.
 
 Recordings, ISO files, replays and saved clips made by a FreeMix without this
 correction have centered chroma and do not say so. They are now read as
