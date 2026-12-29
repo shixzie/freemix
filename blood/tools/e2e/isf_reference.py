@@ -26,7 +26,7 @@ KNOWN_DIFFERENT = {}
 # Published files that FreeMix refuses and the other one draws, with the reason.
 KNOWN_REFUSED = {}
 # How many published files must be the same, those of one single colour left out. Until somebody has looked at the first run
-# and written it here, no run over a set gives a verdict.
+# and written it here, and SET_DIGEST too, no run over a set gives a verdict.
 SET_SAME = None
 
 
@@ -184,21 +184,36 @@ KNOCK = """(async address => {
 
 
 def filters(pid):
-    """How many system call filters a process has. A snap gives its programs one from the start."""
+    """How many system call filters a process has. A snap gives its programs one from the start. A process that has just
+    ended raises OSError."""
     with open(f"/proc/{pid}/status") as file:
         return int(re.search(r"^Seccomp_filters:\s*(\d+)", file.read(), re.M).group(1))
 
 
-def wall(first, processes):
+def wall(processes):
     """What Chromium's own sandbox lacks round the code of others, or nothing. `processes`: pid and command line. A process
     in it has more filters than the browser itself. One without a sandbox is no wall, whatever the options were."""
+    # What was started may stay beside the browser with the same words, outside the snap and without a filter.
+    own = [filters(pid) for pid, words in processes if "--type=" not in words and "--user-data-dir=" in words]
+    if not own:
+        return "the browser itself was not found"
     for kind, what in (("renderer", "runs the page"), ("gpu-process", "draws")):
         pids = [pid for pid, words in processes if f"--type={kind}" in words]
         if not pids:
             return f"no process that {what} was found"
-        if not all(filters(pid) > filters(first) for pid in pids):
+        if not all(filters(pid) > max(own) for pid in pids):
             return f"the process that {what} is not in it"
     return ""
+
+
+def wall_now(listed):
+    """wall() for the processes that `listed` gives. When one ends while it is looked at, all are listed again."""
+    for _ in range(5):
+        try:
+            return wall(listed())
+        except OSError:
+            time.sleep(0.1)
+    return "its processes end as fast as they are looked at"
 
 
 class Skip(Exception):
@@ -436,7 +451,7 @@ def published(page, host, probe, work, source, faults, open_questions):
 
 def verdict(whole_set, faults, open_questions):
     """The exit code, after everything that is wrong was printed. Only an open question can wait for somebody to look."""
-    unseen = whole_set and SET_SAME is None
+    unseen = whole_set and (SET_SAME is None or SET_DIGEST is None)
     for fault in faults:
         print("FAIL", plain(fault))
     for one in open_questions:
@@ -444,7 +459,7 @@ def verdict(whole_set, faults, open_questions):
     if faults or open_questions and not unseen:
         return 1
     if unseen:
-        print("NO VERDICT: nobody has looked yet at what differs in the published set, see SET_SAME in isf_reference.py")
+        print("NO VERDICT: nobody has looked yet at what differs in the published set: SET_SAME and SET_DIGEST in isf_reference.py")
         return 75
     return 0
 
@@ -484,7 +499,7 @@ def main():
             page = self.page(self.context(), 640, 480, False)
             if not page.run("!!document.createElement('canvas').getContext('webgl')"):
                 return "WebGL in this Chromium"
-            hole = wall(self.child.pid, self.processes())
+            hole = wall_now(self.processes)
             return hole and "a Chromium whose own sandbox holds: " + hole
 
         def knock(self):
@@ -561,7 +576,7 @@ def main():
             else:
                 own(browser, host, probe, folder, faults)
         # A process may have started a second time since.
-        hole = wall(browser.child.pid, browser.processes())
+        hole = wall_now(browser.processes)
         if hole:
             raise Fault("the wall fell while they drew: " + hole)
     except (Failed, Fault) as why:

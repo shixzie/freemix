@@ -142,7 +142,7 @@ class Published(unittest.TestCase):
             for leaf in self.TRUTH:
                 with open(os.path.join(source, leaf), "w") as out:
                     out.write('/*{"PASSES":[{"TARGET":"a"},{}]}*/ /*/%s/*/' % leaf)
-            with put(look=look, **names), contextlib.redirect_stdout(said):
+            with put(look=look, **{"SET_DIGEST": "known", **names}), contextlib.redirect_stdout(said):
                 v.published(Page(answer, self.TRUTH), "", "", work, source, faults, questions)
                 code = v.verdict(True, faults, questions)
         return code, faults, questions, said.getvalue()
@@ -150,6 +150,7 @@ class Published(unittest.TestCase):
     def test_a_set_that_agrees_waits_for_its_number_and_then_passes(self):
         self.assertEqual(self.run_set()[0], 75)
         self.assertEqual(self.run_set(SET_SAME=10)[0], 0)
+        self.assertEqual(self.run_set(SET_SAME=10, SET_DIGEST=None)[0], 75)
         self.assertEqual(self.run_set(SET_SAME=11)[:2], (1, ["10 published files are the same in both, and it must be 11"]))
 
     def test_nine_files_that_are_not_drawn_are_missed(self):
@@ -182,14 +183,27 @@ class Published(unittest.TestCase):
 
 class Wall(unittest.TestCase):
     def test_only_filters_of_its_own_are_a_wall(self):
-        page, gpu = "chromium --type=renderer", "chromium --type=gpu-process"
+        browser, page, gpu = "chromium --user-data-dir=/p", "chromium --type=renderer --user-data-dir=/p", "chromium --type=gpu-process"
         with put(filters={1: 1, 2: 1, 3: 2, 4: 2}.get):
-            self.assertEqual(v.wall(1, [(1, "chromium"), (3, gpu), (4, page)]), "")
-            self.assertIn("draws is not in it", v.wall(1, [(2, gpu), (4, page)]))
-            self.assertIn("draws is not in it", v.wall(1, [(3, gpu), (2, gpu), (4, page)]))
-            self.assertIn("runs the page is not in it", v.wall(1, [(3, gpu), (2, page)]))
-            self.assertIn("no process that draws", v.wall(1, [(4, page)]))
+            self.assertEqual(v.wall([(1, browser), (3, gpu), (4, page)]), "")
+            self.assertIn("draws is not in it", v.wall([(1, browser), (2, gpu), (4, page)]))
+            self.assertIn("draws is not in it", v.wall([(1, browser), (3, gpu), (2, gpu), (4, page)]))
+            self.assertIn("runs the page is not in it", v.wall([(1, browser), (3, gpu), (2, page)]))
+            self.assertIn("no process that draws", v.wall([(1, browser), (4, page)]))
+            self.assertIn("browser itself was not found", v.wall([(1, "chromium"), (3, gpu), (4, page)]))
+        # Two that a snap leaves outside: what was started has no filter, the browser and the one that draws have the snap's.
+        with put(filters={1: 0, 2: 2, 3: 3, 4: 2}.get):
+            started = "snap run --shell chromium --user-data-dir=/p"
+            self.assertIn("draws is not in it", v.wall([(1, started), (2, browser), (3, page), (4, gpu)]))
         self.assertGreaterEqual(v.filters(os.getpid()), 0)
+
+    def test_a_process_that_ends_meanwhile_is_no_verdict(self):
+        gone = subprocess.Popen(["true"])
+        gone.wait()
+        lists = [[(gone.pid, "chromium --user-data-dir=/p")], []]
+        self.assertEqual(v.wall_now(lambda: lists.pop(0)), "the browser itself was not found")
+        with put(time=type("Now", (), {"sleep": staticmethod(lambda s: None)})):
+            self.assertIn("end as fast", v.wall_now(lambda: [(gone.pid, "chromium --user-data-dir=/p")]))
 
     def test_chromium_starts_with_its_sandbox_and_ends_with_the_script(self):
         # A stand-in for Chromium that never answers, and a signal as `timeout` sends it.
@@ -221,8 +235,8 @@ class Wall(unittest.TestCase):
             finally:
                 script.kill()
                 script.wait()
-                with contextlib.suppress(OSError, ValueError):
-                    os.kill(int(open(noted).read()), signal.SIGKILL)
+                with contextlib.suppress(OSError, ValueError), open(noted) as text:
+                    os.kill(int(text.read()), signal.SIGKILL)
 
     def test_the_digest_of_a_set_sees_names_and_bytes_and_follows_no_link(self):
         with tempfile.TemporaryDirectory() as folder:
