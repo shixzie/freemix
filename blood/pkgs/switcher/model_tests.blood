@@ -459,7 +459,8 @@ test "model: mix bank transitions, T-bar, and routing cycles preserve invariants
 
 test "model: fade-to-black and overlay FIFO channels preserve invariants" {
     let sp = verify.spec<AuxModel, SwitcherState, AuxAct>(AuxModel {})
-    let found = sp.try_explore(.{ name: "switcher-aux", max_states: .Some(50_000) })
+    // 92,520 states: a fade that turns round starts at the opacity of now, so channel 2 can stand at almost any opacity.
+    let found = sp.try_explore(.{ name: "switcher-aux", max_states: .Some(150_000) })
     assert found.verdict is verify.Proof.Proved { .. }
 }
 
