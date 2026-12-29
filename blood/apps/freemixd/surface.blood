@@ -145,9 +145,8 @@ priv fn surface_open(mut s: SurfaceState, plan: freemix.automation.SurfacePlan)
     if !ports.is_empty() && !SurfaceMidi.open(ports) { fail SurfaceOpenError.Midi }
     // Without a device yet, to tell the operator which ones could be set up.
     if ports.is_empty() && SurfaceBook.enabled() { let _ = SurfaceMidi.watch() }
-    match (try surface_sockets(plan)) {
-        .Ok(sockets) => s.sockets = sockets
-        .Err(why) => {
+    s.sockets = surface_sockets(plan) catch {
+        why => {
             SurfaceMidi.close()
             fail why
         }
@@ -253,7 +252,7 @@ priv fn surface_send(sockets: SurfaceSockets, device: freemix.automation.Surface
     }
     let link = device.link.clone()
     if link.is_midi() { return SurfaceMidi.send(message.device, message.generation, message.bytes.view_of()) }
-    surface_datagram(sockets, link.addresses().view_of(), message.bytes.view_of())
+    surface_datagram(sockets, link.addresses().view_of(), link.leaves_from(), message.bytes.view_of())
 }
 
 /// The connection of a MIDI device and what it sent. A HUI counts as connected

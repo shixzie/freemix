@@ -110,3 +110,42 @@ test "net tally: nothing in the file may reach a port of this daemon" {
     assert (try check_surface_addresses(good, [8_900u16], .None)) is .Err(.OwnPort)
     check_surface_addresses(good, [8_901u16], .None)?
 }
+
+test "net tally: a group is reached through the interface that the file names" {
+    let core = su_core()
+    provide { NativeTestHost, SuCables, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let group = std.sys.Ipv4Addr.from_bits(0xEF4D_5863)
+        let loopback = std.sys.Ipv4Addr.from_bits(0x7F00_0001)
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.V4 { ip: group, port: 0 })?
+        let ready = try {
+            std.sys.Net.join_multicast_v4(fd, group, loopback)?
+            std.sys.Net.set_nonblocking(fd, true)?
+        }
+        let member = std.os.into_raw(move fd)
+        defer sn_close(member)
+        assert ready.is_ok()
+        // Without `from` the system sends it to the network, and nobody hears it on the loopback interface.
+        let text = "{\"version\":1,\"devices\":[],\"tally\":[{\"protocol\":\"tsl-3.1\",\"group\":true,\"from\":\"127.0.0.1\",\"send_to\":[\"239.77.88.99:${sn_port(member)?}\"],\"displays\":[{\"address\":1,\"input\":1}]}]}"
+        let config = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(text)?), run: 9 }
+        provide { SuAuthority(core) } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+                assert ControlSurface.open()? == 0
+                su_turn(1)
+                assert sn_read(member) == [b"\x81\x31ONE             ".to_vec()].to_vec()
+                ControlSurface.close()
+                assert sn_read(member) == [b"\x81\x30ONE             ".to_vec()].to_vec()
+            }
+        }
+    }
+}
+
+test "net tally: a file that names an address of another computer is refused at the start" {
+    let plan = (try freemix.automation.parse_surface_plan("{\"version\":1,\"devices\":[],\"tally\":[{\"protocol\":\"tsl-3.1\",\"group\":true,\"from\":\"10.0.0.8\",\"send_to\":[\"239.1.2.3:8900\"],\"displays\":[{\"address\":1,\"input\":1}]}]}"))
+    let .Ok(good) = plan else { assert false; return }
+    let here = std.sys.Ipv4Addr.from_bits(0x0A00_0008)
+    let other = std.sys.Ipv4Addr.from_bits(0x0A00_0009)
+    check_surface_from(good, .Some([other, here].to_vec()))?
+    assert (try check_surface_from(good, .Some([other].to_vec()))) is .Err(.From)
+    // When the system does not say which it has, the socket finds out.
+    check_surface_from(good, .None)?
+}

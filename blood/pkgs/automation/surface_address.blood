@@ -27,6 +27,17 @@ pub fn surface_address(text: str, group: bool) -> Option<std.sys.SocketAddr> {
     .Some(at)
 }
 
+/// The address of this computer that packets for a group leave by. None if the text is no such address, or if none of
+/// `to` is a group: then the system knows the way, and the word would do nothing.
+priv fn surface_from(text: str, to: [std.sys.SocketAddr]) -> Option<std.sys.Ipv4Addr> {
+    let found: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse(text)
+    let .Some(ip) = found else { return .None }
+    let first = ip.bits() >> 24
+    if ip.text() != text || first == 0 || first >= 224 || (ip.bits() & 0xFF) == 0xFF { return .None }
+    if !(to.any { at => surface_address_is_group(at) }) { return .None }
+    .Some(ip)
+}
+
 /// All of them, or nothing when one is not allowed or is repeated.
 priv fn surface_addresses(rows: [str], group: bool) -> Option<Vec<std.sys.SocketAddr>> {
     if rows.is_empty() || rows.len() > SURFACE_MAX_ADDRESSES { return .None }
@@ -52,3 +63,6 @@ pub fn SurfaceLink.addresses(link: SurfaceLink) -> Vec<std.sys.SocketAddr> {
         .OscTo { to, .. } => to.clone()
     }
 }
+
+/// The address that its packets for a group leave by. None lets the system choose.
+pub fn SurfaceLink.leaves_from(link: SurfaceLink) -> Option<std.sys.Ipv4Addr> { if link is .OscTo { from, .. } { from } else { .None } }

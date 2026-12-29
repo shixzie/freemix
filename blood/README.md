@@ -380,6 +380,28 @@ everything off and releases the bank. If a device is gone, the final
 level cannot be guaranteed. On reconnect, only fresh values apply.
 The daemon never waits on the device.
 
+## Tally displays on the network
+
+The rows of `tally` in the same file send names and lamps to displays that
+understand TSL UMD 3.1 or 5.0:
+
+```json
+{"protocol":"tsl-5.0","group":true,"send_to":["239.10.0.5:8900"],
+ "from":"192.168.10.4","displays":[{"address":1,"input":1}]}
+```
+
+`send_to` takes 1 to 8 numeric IPv4 addresses with ports. Broadcast and
+multicast addresses need `"group":true`. A computer with several network
+connections sends those by the one the system prefers, which may be the
+wrong one. `from` chooses: write this computer's own address on the network
+where the displays are. It works in the same way for a device with `send_to`,
+which gets OSC. It does not change the way to a single display.
+
+The daemon does not start if the computer does not have that address at that
+moment. So give the network connection a fixed address, and take `from` out
+if the show must start without that network. If the connection is lost later,
+the daemon goes on and sends again when it is back.
+
 ## vMix controllers: where `SetFader` differs from vMix
 
 The vMix function `SetFader` moves the T-bar of the main mix. If somebody
