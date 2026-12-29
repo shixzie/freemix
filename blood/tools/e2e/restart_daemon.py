@@ -227,6 +227,12 @@ BASE = "http://127.0.0.1:%d/" % web.server_port
 with open(DIR + "/mtx.yml", "w") as f:
     f.write(MTX)
 mtx = subprocess.Popen([os.environ["FM_WORK"] + "/mediamtx/mediamtx", DIR + "/mtx.yml"], stdout=open(DIR + "/mtx.log", "w"), stderr=subprocess.STDOUT)
+# A sender that finds no media server yet ends and never comes back, and on a busy machine the server takes a while.
+for _ in range(300):
+    with socket.socket() as knock:
+        if mtx.poll() is not None or not knock.connect_ex(("127.0.0.1", RTMP)):
+            break
+    time.sleep(0.1)
 cams = [subprocess.Popen(sender(hz) + ["rtmp://127.0.0.1:%d/cam%d" % (RTMP, cam)],
                          stderr=open("%s/cam%d.log" % (DIR, cam), "w")) for cam, hz in ((101, 440), (102, 660))]
 viewers, player, daemon, field = [], None, None, Publisher()
