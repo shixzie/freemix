@@ -340,12 +340,17 @@ that somebody made meanwhile. Several controls of a universe learn one after
 another, in the order of the file, each starting with the first packet
 after the one before it. A channel that another control has is never learned
 again. Stop running effects and fades at the desk first, and then move one
-fader alone. If several channels move at once the control learns nothing, the
-daemon's standard error says so, and the control waits for the next movement;
-those behind it wait too. The first channel that moves alone is taken and
-saved, whoever or whatever moved it: an effect or a fade can teach a wrong
-channel, and so can one master that moves several, because their levels do not
-all change in the same packet. A 16-bit fader on a control without `"fine"`
+fader alone. If several channels move at once the control learns nothing, and
+the daemon's standard error says so. It learns again when no channel of the
+universe has changed for one second, so the end of a movement of several
+faders teaches nothing. Those behind it wait too. If the desk still moves
+after 3 seconds, the daemon's standard error names the channel that moved
+last: stop what moves it. Otherwise the first channel that moves alone is
+taken and saved, whoever or whatever moved it. An effect or a fade that begins
+while a control is ready to learn can teach a wrong channel, and so can the
+beginning of a movement of several faders, because their levels do not all
+change in the same packet. So can a slow effect that rests for longer than a
+second between its steps. A 16-bit fader on a control without `"fine"`
 teaches its fine channel when it is moved slowly. With `"fine"` the coarse
 channel must move alone before the fine one, which many 16-bit faders do not
 do: write both channels by hand for them. So read the line about each control

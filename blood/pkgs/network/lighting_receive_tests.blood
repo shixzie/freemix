@@ -80,10 +80,12 @@ test "vj lighting: a learn gesture consumes the coarse and fine turns without fi
     assert bad.offer(received_art(1, 0, 0), 1) && bad.poll(1).is_empty()
     assert bad.offer(received_art(2, 1, 2), 2)
     assert bad.poll(2) == [LightingEvent.Ambiguous { index: 0 }].to_vec()
-    // Armed again: this packet is where the next gesture starts.
+    // The channel that moves on alone teaches nothing. After a still second it does.
     assert bad.offer(received_art(3, 2, 2), 3) && bad.poll(3).is_empty()
-    assert bad.offer(received_art(4, 3, 2), 4)
-    assert bad.poll(4) == [LightingEvent.Learned { index: 0, coarse: 1 }].to_vec()
+    assert bad.offer(received_art(4, 3, 2), 4) && bad.poll(4).is_empty()
+    assert bad.poll(1_003).is_empty() && bad.poll(1_004).is_empty()
+    assert bad.offer(received_art(5, 4, 2), 1_005)
+    assert bad.poll(1_005) == [LightingEvent.Learned { index: 0, coarse: 1 }].to_vec()
     let pair = LightingReceiver.new(.ArtNet, 1, [LightingChannel { learn: true, fine: .Some(2) }])?
     assert pair.offer(received_art(1, 0, 0), 1) && pair.poll(1).is_empty()
     assert pair.offer(received_art(2, 0, 1), 2)
@@ -112,19 +114,64 @@ test "vj lighting: controls learn one after another, and never a channel that an
     assert r.poll(6) == [LightingEvent.Change { index: 2, previous: 5, value: 6, top: 255 }].to_vec()
 }
 
-test "vj lighting: an ambiguous gesture binds nothing, is told once, and the control behind it waits until the next one has taught" {
+test "vj lighting: an ambiguous gesture binds nothing, and the end of a ride of three faders teaches nothing either" {
     let learn = LightingChannel { learn: true }
     let r = LightingReceiver.new(.ArtNet, 1, [learn, learn])?
-    assert r.offer(learned_art(1, [0, 0]), 1) && r.poll(1).is_empty()
-    assert r.offer(learned_art(2, [1, 1]), 2) && r.poll(2) == [LightingEvent.Ambiguous { index: 0 }].to_vec()
-    // The same ride of two faders goes on.
-    assert r.offer(learned_art(3, [2, 2]), 3) && r.poll(3).is_empty()
-    assert r.offer(learned_art(4, [3, 3]), 4) && r.poll(4).is_empty()
-    // After a rest it is told again.
-    assert r.poll(1_500).is_empty()
-    assert r.offer(learned_art(5, [4, 4]), 1_501) && r.poll(1_501) == [LightingEvent.Ambiguous { index: 0 }].to_vec()
-    assert r.poll(1_502).is_empty()
-    assert r.offer(learned_art(6, [4, 5]), 1_503) && r.poll(1_503) == [LightingEvent.Learned { index: 0, coarse: 2 }].to_vec()
-    assert r.poll(1_504).is_empty()
-    assert r.offer(learned_art(7, [5, 5]), 1_505) && r.poll(1_505) == [LightingEvent.Learned { index: 1, coarse: 1 }].to_vec()
+    assert r.offer(learned_art(1, [0, 0, 0]), 100) && r.poll(100).is_empty()
+    assert r.offer(learned_art(2, [1, 1, 1]), 150) && r.poll(150) == [LightingEvent.Ambiguous { index: 0 }].to_vec()
+    assert r.offer(learned_art(3, [2, 2, 2]), 200) && r.poll(200).is_empty()
+    // The third one goes on alone for 300 ms.
+    for i in 1..7u64 {
+        assert r.offer(learned_art((i + 3).to_u8(), [2, 2, (i + 2).to_u8()]), 200 + 50 * i) && r.poll(200 + 50 * i).is_empty()
+    }
+    // It moved last at 500. A desk that repeats what it sent is still, and until the second is over nothing is learned.
+    for i in 0..20u64 {
+        assert r.offer(learned_art((i + 10).to_u8(), [2, 2, 8]), 550 + 50 * i) && r.poll(550 + 50 * i).is_empty()
+    }
+    // One fader alone, after the still second. The control behind waited for that.
+    assert r.offer(learned_art(30, [2, 5, 8]), 1_550) && r.poll(1_550) == [LightingEvent.Learned { index: 0, coarse: 2 }].to_vec()
+    assert r.poll(1_600).is_empty()
+    assert r.offer(learned_art(31, [3, 5, 8]), 1_650) && r.poll(1_650) == [LightingEvent.Learned { index: 1, coarse: 1 }].to_vec()
+}
+
+test "vj lighting: a running effect keeps the control unarmed, and that is told once with the channel that moved last" {
+    let r = LightingReceiver.new(.ArtNet, 1, [LightingChannel { learn: true }, LightingChannel { coarse: .Some(4) }])?
+    assert r.offer(learned_art(1, [0, 0, 0, 0]), 50) && r.poll(50).is_empty()
+    let told: Vec<LightingEvent> = []
+    // Channels 1 and 2 begin, and then channel 2 changes alone every 100 ms, for 10 s.
+    for i in 1..101u64 {
+        let first: u8 = if i % 2 == 1 { 9 } else { 0 }
+        assert r.offer(learned_art(i.to_u8() + 1, [9, first, 0, 0]), 100 * i)
+        for event in r.poll(100 * i) { told.push(event) }
+        assert r.poll(100 * i + 50).is_empty()
+    }
+    assert told == [LightingEvent.Ambiguous { index: 0 }, LightingEvent.KeepsMoving { index: 0, channel: 2 }].to_vec()
+    // It stopped at 10_000. A fader of another control is a movement too, so the second begins once more.
+    assert r.offer(learned_art(102, [9, 0, 0, 7]), 10_900)
+    assert r.poll(10_900) == [LightingEvent.Change { index: 1, previous: 0, value: 7, top: 255 }].to_vec()
+    assert r.poll(11_050).is_empty()
+    assert r.offer(learned_art(103, [9, 0, 1, 7]), 11_100) && r.poll(11_100).is_empty()
+    assert r.poll(12_100).is_empty()
+    assert r.offer(learned_art(104, [9, 0, 2, 7]), 12_150) && r.poll(12_150) == [LightingEvent.Learned { index: 0, coarse: 3 }].to_vec()
+}
+
+priv fn rest_sacn(cid: u8, seq: u8, priority: u8, slots: [u8]) -> LightingPacket {
+    let p = lighting_sample()
+    p.cid[0] = cid
+    p.sequence = seq
+    p.priority = priority
+    p.levels = DmxLevels { universe: 1, slots: slots.to_vec() }
+    .Sacn(p)
+}
+
+test "vj lighting: a control that waits for a still desk waits the whole second again when another desk takes over" {
+    let r = LightingReceiver.new(.Sacn, 1, [LightingChannel { learn: true }])?
+    assert r.offer(rest_sacn(1, 1, 100, [0, 0]), 1) && r.poll(1).is_empty()
+    assert r.offer(rest_sacn(1, 2, 100, [5, 5]), 2) && r.poll(2) == [LightingEvent.Ambiguous { index: 0 }].to_vec()
+    // The same levels, from another source.
+    assert r.offer(rest_sacn(2, 1, 110, [5, 5]), 900) && r.poll(900).is_empty()
+    assert r.poll(1_100).is_empty()
+    assert r.offer(rest_sacn(2, 2, 110, [6, 5]), 1_200) && r.poll(1_200).is_empty()
+    assert r.poll(2_200).is_empty()
+    assert r.offer(rest_sacn(2, 3, 110, [7, 5]), 2_250) && r.poll(2_250) == [LightingEvent.Learned { index: 0, coarse: 1 }].to_vec()
 }

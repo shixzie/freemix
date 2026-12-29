@@ -31,6 +31,8 @@ pub enum LightingEvent {
     Ambiguous { index: u64 }
     /// The named fine channel moved first, or another one than it moved second.
     WrongFine { index: u64 }
+    /// The control waits for a still desk, and the desk keeps moving. `channel` moved last.
+    KeepsMoving { index: u64, channel: u64 }
     Change { index: u64, previous: u16, value: u16, top: u16 }
 }
 
@@ -55,15 +57,27 @@ pub enum LightingHandover {
     Rank
 }
 
-/// Gestures that teach nothing are told once until there was none for so long.
-priv const LIGHTING_UNCLEAR_MS: u64 = 1_000
+/// So long no channel may change before a control is armed again.
+priv const LIGHTING_STILL_MS: u64 = 1_000
+/// A desk that is not still after so long has more running than one ride.
+priv const LIGHTING_RESTLESS_MS: u64 = 3_000
+
+/// A control whose gesture taught nothing waits here until the desk is still. Else the end of a ride of several
+/// faders would teach the one that happens to move last.
+priv struct LightingRest {
+    waits: bool = false
+    began_ms: u64 = 0
+    moved_ms: u64 = 0
+    /// The whole universe, with the channels of the other controls. Empty after a change of the source.
+    slots: Vec<u8> = []
+    told: bool = false
+}
 
 priv struct LightingWatch {
     width: DmxWidth
     binding: Option<DmxBinding> = .None
     gesture: Option<DmxLearn> = .None
-    /// When a gesture last taught nothing.
-    unclear_ms: Option<u64> = .None
+    rest: LightingRest = LightingRest {}
     previous: Option<u16> = .None
 }
 
@@ -126,6 +140,8 @@ priv fn select_lighting(mut r: LightingReceiver, source: Option<LightingSource>,
     for watch in mut r.watches {
         watch.previous = .None
         watch.gesture = .None
+        // The new desk must be still for the whole time.
+        watch.rest.slots.clear()
     }
 }
 
@@ -172,8 +188,30 @@ pub fn LightingReceiver.offer(mut r: LightingReceiver, packet: LightingPacket, n
     }
 }
 
-/// After a gesture that taught nothing the control is armed again by the next look, as after a change of the source.
-priv fn lighting_learn(mut w: LightingWatch, frame: Option<DmxLevels>, index: u64, now_ms: u64) -> Option<LightingEvent> {
+/// Looks whether the desk moves. The event is told once for each wait.
+priv fn lighting_rest(mut w: LightingWatch, whole: DmxLevels, index: u64, now_ms: u64) -> Option<LightingEvent> {
+    let moved: u64 = 0
+    let same_size = w.rest.slots.len() == whole.slots.len()
+    if same_size {
+        for i in 0..whole.slots.len() { if whole.slots[i] != w.rest.slots[i] { moved = i + 1 } }
+        if moved == 0 { return .None }
+    }
+    w.rest.slots = whole.slots.clone()
+    w.rest.moved_ms = now_ms
+    if moved == 0 || w.rest.told || now_ms - w.rest.began_ms < LIGHTING_RESTLESS_MS { return .None }
+    w.rest.told = true
+    .Some(.KeepsMoving { index, channel: moved })
+}
+
+/// `frame` is without the channels of the other controls, `whole` with them.
+priv fn lighting_learn(mut w: LightingWatch, frame: Option<DmxLevels>, whole: Option<DmxLevels>, index: u64, now_ms: u64)
+    -> Option<LightingEvent> {
+    let .Some(all) = whole else { return .None }
+    if w.rest.waits {
+        let event = lighting_rest(mut w, all, index, now_ms)
+        if now_ms - w.rest.moved_ms < LIGHTING_STILL_MS { return event }
+        w.rest.waits = false
+    }
     if w.gesture.take() is .Some(arm) {
         match (try arm.observe(frame)) {
             .Ok(.Some(binding)) => {
@@ -188,9 +226,7 @@ priv fn lighting_learn(mut w: LightingWatch, frame: Option<DmxLevels>, index: u6
             .Err(why) => {
                 // Else the desk only sends another number of channels now.
                 if why != .Ambiguous && why != .WrongFine { return .None }
-                let last = w.unclear_ms
-                w.unclear_ms = .Some(now_ms)
-                if last is .Some(at) && now_ms - at < LIGHTING_UNCLEAR_MS { return .None }
+                w.rest = LightingRest { waits: true, began_ms: now_ms, moved_ms: now_ms, slots: all.slots.clone() }
                 return if why == .Ambiguous { .Some(.Ambiguous { index }) } else { .Some(.WrongFine { index }) }
             }
         }
@@ -225,7 +261,7 @@ pub fn LightingReceiver.poll(mut r: LightingReceiver, now_ms: u64) -> Vec<Lighti
             if learning { continue }
             learning = true
             let unused = lighting_unused(r.watches, index, frame)
-            if lighting_learn(mut r.watches[index], unused, index, now_ms) is .Some(event) { out.push(event) }
+            if lighting_learn(mut r.watches[index], unused, frame, index, now_ms) is .Some(event) { out.push(event) }
             continue
         }
         let raw = binding.read(frame)
