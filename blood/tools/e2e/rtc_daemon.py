@@ -272,8 +272,10 @@ def stall(held):
     asked = time.time()
     studio.cli("record", "start", "--wait")
     began = time.time()
-    time.sleep(10)
     me, rounds = int(ana.id), []
+    calm = breaks(studio)[me]
+    time.sleep(10)
+    calm = breaks(studio)[me] - calm
     # By the model of the queue 80 ms never break a voice at 25 pictures a second. 200 ms always do the first time; for a while after
     # it the voice is late and bears more, so the second may pass.
     for ms, times, rest in ((80, 5, 3), (200, 2, 40)):
@@ -299,14 +301,19 @@ def stall(held):
     studio.stop()
     # A time here is up to `early` later in the file.
     take, early = Take(studio.record), began - asked
-    level, silences, passed = listen(take, 2, 9)
-    check("without a stall her voice is whole in Program", level > 0.02 and not silences and not passed, "level %.3f, silences %s, %d pitches passed over" % (level, silences, passed))
+    judged = []
     for ms, spans, count, longest in rounds:
         # Late speech would have been cut within two seconds of a stall.
         heard = [listen(take, a - began - 0.5, b - began + early + 2.4) for a, b in spans]
         silences, passed = [x for _, row, _ in heard for x in row], sum(n for _, _, n in heard)
         print("  info %d stalls of %d ms (%.0f at most): the daemon counts %d, Program has silences of %s ms, %d pitches passed over"
               % (len(spans), ms, longest, count, silences or "no", passed), flush=True)
+        judged.append((ms, spans, count, longest, heard, silences, passed))
+    level, silences, passed = listen(take, 2, 9)
+    # Holes that the daemon did not count point to the browser or to this test's voice, which it may have taken for noise.
+    check("without a stall her voice is whole in Program", level > 0.02 and not silences and not passed,
+          "level %.3f, silences %s, %d pitches passed over; the daemon counts %d in these 10 s" % (level, silences, passed, calm))
+    for ms, spans, count, longest, heard, silences, passed in judged:
         if ms == 80 and longest > 100:
             print("  NOTE the line stood still for %.0f ms, so nothing is said about short stalls" % longest, flush=True)
             continue
