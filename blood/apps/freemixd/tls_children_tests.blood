@@ -208,9 +208,10 @@ priv fn tls_judge(ways: [str])
         let input = way.starts_with("input")
         let list = way.contains("list")
         let scheme = tls_scheme(way)
-        // Whether this FFmpeg cannot tell the server from another.
+        // Whether this FFmpeg cannot tell the server from another, and whether the show keeps back what is secret.
         let blind = !checks.allows("${scheme}://${tls_host(way)}/app")
         let secret = way.contains("login") || scheme == "rtmps"
+        let kept = secret && !checks.takes_login("${scheme}://${tls_host(way)}/app")
         let outcomes: Vec<TlsTold> = []
         for certificate in ["right", "wrong", "self", "old"] {
             let server = tls_serve(certificate, dir)?
@@ -219,7 +220,7 @@ priv fn tls_judge(ways: [str])
             outcomes.push(told.clone())
             let right = certificate == "right"
             let good = match told {
-                .NotStarted => !input || (blind && secret),
+                .NotStarted => !input || kept,
                 .Nothing => !right,
                 .HeardNoLogin => false,
                 // The show says that nobody checks. Who signed a certificate and until when it holds is checked by every
@@ -248,7 +249,8 @@ test "tls checks: no FFmpeg child tells an impostor a login or a stream key, and
     } }
 }
 
-// An FFmpeg 8 with OpenSSL knows no server by its number, so there every login above is refused and none is sent.
+// An FFmpeg 8 with OpenSSL knows no server by its number, so there every login above is refused and none is sent. Here it
+// sends those of https and rtmps; over rtsps a camera could redirect to a number, so that one is refused all the same.
 test "tls checks: a login for a server that is given by name reaches that server and no other" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
         provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), freemix.live_source.Sources.Ffmpeg, freemix.live_source.FileBirths.Unknown } {

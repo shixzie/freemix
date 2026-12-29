@@ -64,8 +64,8 @@ REST = [("rtmp token", M, query, [], None), ("rtmp no token", M, {}, [], "Denied
     # A server is not asked twice with a login that it refused, although it may be asked again for anything else.
     ("rtmp wrong token, with retries", M, {"query": "user=PLANTEDuser&pass=PLANTEDwrong"}, ["--retries", "5"], "Denied"),
     # This server hangs up without a word when there is no such stream. That is no refused login.
-    ("rtmp stream that nobody sends yet", M.replace("live", "later"), query, [], "Unreachable"), ("rtmps token, our authority", MS, {**query, **ca}, [], None),
-    ("rtmps token, unknown authority", MS, query, [], "Untrusted"), ("hls login", H, login, [], None), ("hls no login", H, {}, [], "Denied"),
+    ("rtmp stream that nobody sends yet", M.replace("live", "later"), query, [], "Unreachable"), ("rtmps token, our authority", MS, {**query, **ca, **loose}, [], None),
+    ("rtmps token, unknown authority", MS, {**query, **loose}, [], "Untrusted"), ("hls login", H, login, [], None), ("hls no login", H, {}, [], "Denied"),
     # This server has one answer for a wrong passphrase, a wrong login and a stream that nobody sends. It holds the one for
     # a login back for a random time, to slow guessing down, and SRT stops waiting after 3 s: then nothing was heard.
     ("srt login and passphrase", S, srt, [], None), ("srt wrong passphrase", S, {**srt, "passphrase": "PLANTEDwrongone"}, [], "NotFound"),

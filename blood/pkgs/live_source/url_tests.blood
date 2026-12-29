@@ -5,6 +5,8 @@ priv const URL_KEY: str = "k3y'S-ab12"
 
 priv fn url_run(url: str, transport: RtspTransport = .Auto) -> (Vec<str>, str) fails { SourceError } {
     let spec = SourceSpec { input: .Url(url.clone()), video: .Some(SMALL), audio: true, rtsp_transport: transport }
+    // The last word of such an address may be a key, so it opens only where FFmpeg checks the server.
+    if url.starts_with("rtmps://") { spec.access = .Some(Access { checks: CHECKS_ALL }) }
     check_spec(spec)?
     (decode_args(spec, 0, Span { at_us: 0 }, true, true)?, url_script(spec) ?? "")
 }

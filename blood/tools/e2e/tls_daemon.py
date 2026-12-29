@@ -1,5 +1,5 @@
 """One FFmpeg's half of tls_daemon.sh: WORKDIR DIRECTORY-OF-FFMPEG [rtsps, if that one must check RTSPS]. Linux only."""
-import glob, json, os, secrets, signal, socket, subprocess, sys, time, urllib.request
+import glob, json, os, re, secrets, signal, socket, subprocess, sys, time, urllib.request
 
 BIN, WORK, DIR, TOOLS = os.environ["FM_BIN"], os.environ["FM_WORK"], sys.argv[1], sys.argv[2]
 MUST_RTSPS = "rtsps" in sys.argv[3:]
@@ -151,7 +151,9 @@ try:
     print("FFmpeg: " + version.splitlines()[0] + (", OpenSSL" if "--enable-openssl" in version else ", GnuTLS" if "--enable-gnutls" in version else ""))
     servers = {c: Server(c) for c in ("good", "wrong", "self", "old")}
     # Whether this FFmpeg can check RTSPS is asked of the show, and must agree with what this run expects.
-    openssl = "--enable-openssl" in version
+    # Whether it takes a server given by IP address for what it says: with OpenSSL only from 9.1 on, which is libavformat 63.16.
+    number = [int(n) for n in re.search(r"^libavformat\s+(\d+)\.\s*(\d+)", version, re.M).groups()]
+    blind = "--enable-openssl" in version and number < [63, 16]
     where = DIR + "/ask"
     show(where, servers["good"])
     http, daemon = launch(where, True)
@@ -167,7 +169,7 @@ try:
         check("a refused launch makes no file", False)
     one("good", servers["good"], can)
     one("good", servers["good"], can, False)
-    # The same by IP address, where an OpenSSL one checks no name, not even in 8.1.
+    # The same by IP address, where an OpenSSL one checks no name, not even in 8.1; 9.1 does.
     # Either the launch is refused with the reason, or the server's certificate is, and either way it learns nothing.
     for way in ("copy", "stream"):
         where = "%s/address-%s" % (DIR, way)
@@ -180,9 +182,9 @@ try:
             state = [d["state"] for d in now["destinations"] if d["kind"] == "stream"] or [d["state"] for d in now["direct"]]
             daemon.send_signal(signal.SIGTERM)
             daemon.wait(60)
-            check("by address, a %s with an impostor does not come about" % way, not openssl and state[0] in ("failed", "waiting"), state)
+            check("by address, a %s with an impostor does not come about" % way, not blind and state[0] in ("failed", "waiting"), state)
         else:
-            check("by address, a %s is refused, as this FFmpeg would not look whose certificate it gets" % way, openssl and "given by IP address" in text(where + "/log"), text(where + "/log")[-250:])
+            check("by address, a %s is refused, as this FFmpeg would not look whose certificate it gets" % way, blind and "given by IP address" in text(where + "/log"), text(where + "/log")[-250:])
     check("by address, the impostor was not told the key", KEY not in text(servers["wrong"].log))
     for c in ("wrong", "self", "old"):
         one(c, servers[c], can)

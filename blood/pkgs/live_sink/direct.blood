@@ -272,8 +272,9 @@ pub fn DirectCopy.start(ffmpeg: str, source: DirectSource, move file: DirectFile
     let spec = direct_child(ffmpeg, source)?
     // A script's entry silently ignores an option its reader does not know, so
     // nothing would tell that the certificate went unchecked.
-    if tls_source(source.url) && !probe_tls(ffmpeg)?.allows(source.url) {
-        fail SinkError.Missing { what: freemix.types.tls_refusal(source.url) }
+    if tls_source(source.url) {
+        let checks = probe_tls(ffmpeg)?
+        if !checks.allows(source.url) { fail SinkError.Missing { what: freemix.types.tls_refusal(source.url, checks) } }
     }
     let child = freemix.process.Processes.start(spec) catch {
         freemix.process.ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => fail SinkError.Missing { what: "ffmpeg" },

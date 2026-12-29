@@ -8,9 +8,9 @@ namespace freemix.types
 //   rtsp.c). FFmpeg 8.0 declares the options on the reader and hands them on.
 // - Up to 7.1 a build with OpenSSL checks who signed the certificate but not
 //   whose it is, for every protocol (`tls_open` in tls_openssl.c). 8.0 does.
-// - Up to 8.1 a build with OpenSSL still does not when the address holds a
-//   number and not a name, as `rtsps://10.0.0.5/` does (`numerichost` there).
-//   9.0 does (`X509_VERIFY_PARAM_set1_ip`).
+// - Up to 8.1 a build with OpenSSL still does not when the address holds a number and not a name, as
+//   `rtsps://10.0.0.5/` does (`numerichost` in tls_openssl.c). 9.1 does. GnuTLS always did. mbedTLS did not up to
+//   9.0 (tls_mbedtls.c); it and every other library count as unchecked there, since nobody has measured them.
 //
 // All is read from what FFmpeg says of itself, and an answer that is not
 // understood counts as unchecked.
@@ -47,14 +47,12 @@ priv fn avformat_version(version: str) -> (u64, u64) {
 
 pub fn avformat_major(version: str) -> u64 { avformat_version(version).0 }
 
-/// Whether a build with OpenSSL compares a numeric address with the certificate. That came on 29 July 2026, five weeks
-/// after the number 63: into 9.0 before its release, whose own number is 63.1, and into the development line at 63.5. So
-/// a development build is believed from 63.6 on.
+/// Whether FFmpeg compares a numeric address with the certificate. With OpenSSL 9.1 is the first that was measured, and its
+/// number is 63.16. The check is older, but the numbers before were also in use without it.
 priv fn compares_addresses(version: str) -> bool {
     let (major, minor) = avformat_version(version)
-    if major != 63 { return major > 63 }
-    let line = version[..std.text.find(version, "\n") ?? version.len()]
-    minor >= 6 || (minor == 1 && (line.starts_with("ffmpeg version 9.") || line.starts_with("ffmpeg version n9.")) && !line.contains("-dev"))
+    if version.contains("--enable-openssl") { return major > 63 || (major == 63 && minor >= 16) }
+    major > 0 && version.contains("--enable-gnutls")
 }
 
 /// From `ffmpeg -version` and `ffmpeg -h demuxer=rtsp`.
@@ -62,7 +60,7 @@ pub fn tls_checks_of(version: str, rtsp_help: str) -> TlsChecks {
     let major = avformat_major(version)
     let openssl = version.contains("--enable-openssl")
     let names = major > 0 && (!openssl || major >= 62)
-    TlsChecks { names, addresses: major > 0 && (!openssl || compares_addresses(version)), rtsps: names && listed_option(rtsp_help, "-tls_verify") }
+    TlsChecks { names, addresses: names && compares_addresses(version), rtsps: names && listed_option(rtsp_help, "-tls_verify") }
 }
 
 /// Whether a line of an option listing starts with `name`.
@@ -102,10 +100,22 @@ pub fn TlsChecks.allows(c: TlsChecks, url: str) -> bool {
     c.rtsps || !url.starts_with("rtsps://")
 }
 
-/// What it would take instead. Never holds the address.
-pub fn tls_refusal(url: str) -> str {
-    if tls_playlist(url) { "an address that is not a playlist, whose parts FFmpeg fetches from servers it does not check" }
-    else if numeric_host(url) { "a certificate check for servers given by IP address: use the server's name, or an FFmpeg of 9.0 or newer, or one built with GnuTLS" }
-    else if url.starts_with("rtsps://") { "an FFmpeg that checks rtsps certificates (8.0 or newer)" }
-    else { "an FFmpeg that checks the server's name in its certificate (8.0 or newer, or built with GnuTLS)" }
+/// Whether a login may go to this address. A camera of `rtsps` can redirect to a number, and up to 8.1 FFmpeg sends it the
+/// login again, so there a check of names is not enough.
+pub fn TlsChecks.takes_login(c: TlsChecks, url: str) -> bool { c.allows(url) && (c.addresses || !url.starts_with("rtsps://")) }
+
+/// What it would take instead of an FFmpeg that checks `c`, for this address, with or without a `login`. Never holds the
+/// address.
+pub fn tls_refusal(url: str, c: TlsChecks, login: bool = false) -> str {
+    if tls_playlist(url) { return "an address that is not a playlist, whose parts FFmpeg fetches from servers it does not check" }
+    let numeric = numeric_host(url)
+    if url.starts_with("rtsps://") {
+        if login { return "an FFmpeg that checks rtsps servers and compares IP addresses too, as a camera may redirect to one (9.1 or newer built with OpenSSL, or 8.0 or newer built with GnuTLS)" }
+        if !numeric { return "an FFmpeg that checks rtsps certificates (8.0 or newer)" }
+        let other = "an FFmpeg that checks rtsps servers given by IP address (9.1 or newer built with OpenSSL, or 8.0 or newer built with GnuTLS)"
+        return if c.names && c.rtsps { "the server's name instead of its IP address, or ${other}" } else { other }
+    }
+    if !numeric { return "an FFmpeg that checks the server's name in its certificate (8.0 or newer, or built with GnuTLS)" }
+    let other = "an FFmpeg that checks servers given by IP address (9.1 or newer built with OpenSSL, or one built with GnuTLS)"
+    if c.names { "the server's name instead of its IP address, or ${other}" } else { other }
 }

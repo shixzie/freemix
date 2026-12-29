@@ -109,7 +109,7 @@ test "tls login: at the start and when it opens again, an input with a login to 
             live.roster.secrets = [tls_login(address, field, false)?]
             let refused = try open_network(mut live, id, net, false, canvas)
             assert refused is .Err(e) && preparation_reason(e) == .CertificateUntrusted && e.message.contains("allow_unchecked_tls") &&
-                e.message.contains("given by IP address") && !e.message.contains("PLANTED") && !e.message.contains("10.0.0.5")
+                e.message.contains("9.1 or newer") && !e.message.contains("PLANTED") && !e.message.contains("10.0.0.5")
             assert live.feeds.is_empty() && ReelLog.launched().is_empty()
             // With the operator's leave it opens, and says so.
             live.roster.secrets = [tls_login(address, field, true)?]

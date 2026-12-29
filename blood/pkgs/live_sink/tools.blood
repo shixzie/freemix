@@ -258,7 +258,7 @@ priv fn check_caps(caps: SinkCaps, spec: SinkSpec, secrets: bool) -> SinkAcceler
         .Rtmp { url, .. } => if url.starts_with("rtmps://") {
             require(caps.rtmps, "RTMPS output")?
             // The stream key is sent to whoever holds the certificate.
-            if caps.tls is .Some(tls) { require(tls.allows(url), freemix.types.tls_refusal(url))? }
+            if caps.tls is .Some(tls) { require(tls.allows(url), freemix.types.tls_refusal(url, tls))? }
         } else {
             require(caps.rtmp, "RTMP output")?
         }
