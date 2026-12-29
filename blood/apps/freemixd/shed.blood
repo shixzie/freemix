@@ -16,8 +16,9 @@ priv const SHED_BLOCK: u64 = 32
 /// Ticks between two steps while the show falls behind. The clock forgives `MAX_CATCH_UP_FRAMES`.
 priv const SHED_HURRY: u64 = 4
 priv const SHED_MOST_CALM: u64 = 64
-/// Ticks for which a browser that asked for a picture counts as looking at one.
-priv const SHED_LOOK: u64 = 64
+/// Ticks for which a browser that asked for a picture counts as looking at one. On the slowest steps a page asks again
+/// only after 1.44 s, which is 87 ticks at 60 a second.
+priv const SHED_LOOK: u64 = 128
 
 @derive(Copy, Eq)
 priv enum ShedKind { Always, Wall, Preview }

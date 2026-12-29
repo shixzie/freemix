@@ -101,6 +101,12 @@ test "deep: the pictures of a web room give way before Program does, and what th
         assert deepest <= 2
         assert changes <= 2
     }
+    // On the slowest steps a page asks seldom, and it still counts as looking until it asks again.
+    let seldom = Shed { step: 3 }
+    assert shed_glance(mut seldom) == 8
+    for _ in 0..87 { shed_tick(mut seldom, 1_000_000, 0, 16_666_666) }
+    assert seldom.step == 3
+    assert shed_line(seldom).contains("pictures for browsers are drawn 1 time in 8")
     // With time enough nothing gives way.
     let calm = Shed {}
     for _ in 0..300 {
