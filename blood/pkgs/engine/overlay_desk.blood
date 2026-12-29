@@ -197,6 +197,13 @@ priv fn overlay_desk_shown(mut show: ShowState, channel: u8, input: freemix.type
     events.push(.TitlePlaybackChanged { input, state: "in" })
 }
 
+priv fn overlay_not_on(input: freemix.types.InputId) -> freemix.command.Rejection {
+    reject_conflict("input", "overlay_not_on", "input ${input.value} is not on an overlay")
+}
+
+/// Refused only because the overlay to take off is off: a list of steps goes on.
+priv fn is_overlay_not_on(why: freemix.command.Rejection) -> bool { why.fields.any { f => f.code == "overlay_not_on" } }
+
 /// How many frames a channel that cuts stays up after Off, so that its title can
 /// play out. Zero when there is nothing to wait for. A channel with a transition
 /// of its own goes off with that one. Ask before the title is released.

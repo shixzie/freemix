@@ -431,12 +431,8 @@ priv fn cue_step_command(show: ShowState, list: u64, fired: freemix.automation.F
         }
         return .Err(reject_conflict("cue", "cue_changed", "the cue no longer has this action"))
     }
-    if fired.action is .Overlay { input, active } {
-        if active { return .Ok(.TakeOverlay { channel: cue_free_channel(show)?, source: input }) }
-        let .Some(channel) = show.overlay_channel_of(input) else {
-            return .Err(reject_conflict("input", "overlay_not_on", "input ${input.value} is not on an overlay"))
-        }
-        return .Ok(.OverlayOff { channel })
+    if fired.action is .Overlay { input, active } && active {
+        return .Ok(.TakeOverlay { channel: cue_free_channel(show)?, source: input })
     }
     automation_action_to_command(show, fired.action, frame)
 }
@@ -457,7 +453,10 @@ priv fn cue_takes_program(command: EngineCommand) -> bool {
 }
 
 priv fn cue_run_action(mut run: CueRun, list: u64, fired: freemix.automation.FiredCueAction) -> Result<(), freemix.command.Rejection> {
-    let command = cue_step_command(run.show, list, fired, run.frame, run.public_only)?
+    let command = match cue_step_command(run.show, list, fired, run.frame, run.public_only) {
+        .Ok(ready) => ready,
+        .Err(why) => return if is_overlay_not_on(why) { .Ok(()) } else { .Err(why) },
+    }
     run.ran.push(CueRan { list, cue: fired.cue, step: fired.step, frame: run.frame, input: cue_ran_input(run.show, list, fired) })
     if command is .CueControl { list: to, operation: .Go { cue }, .. } { return cue_run_go(mut run, to, cue) }
     let command = visible_cue_command(run.show, command, run.public_only)?

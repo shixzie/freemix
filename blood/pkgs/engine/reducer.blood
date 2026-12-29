@@ -2524,7 +2524,8 @@ pub fn automation_action_to_command(
         } else {
             match show.overlay_channel_of(input) {
                 .Some(channel) => .Ok(EngineCommand.OverlayOff { channel }),
-                .None => .Ok(EngineCommand.OverlayOff { channel: 1 }),
+                // What another channel shows is not its business.
+                .None => .Err(overlay_not_on(input)),
             }
         },
         .AudioGain { bus, gain_millidb } => .Ok(EngineCommand.SetBusGain { bus, gain_millidb }),
@@ -2621,6 +2622,11 @@ pub fn run_intents(
         let command = match intent_to_command(draft.clone(), intent, frame) {
             .Ok(command) => command,
             .Err(rejection) => {
+                // Off already is what the intent asks for: it is told, and the rest go on.
+                if is_overlay_not_on(rejection) {
+                    diagnostic = .Some(.RefusedWork { frame, detail: rejection.message.clone() })
+                    continue
+                }
                 failure = .Some(rejection.message.clone())
                 break
             }
@@ -2648,7 +2654,7 @@ fn firing_actions_to_commands(
     for fired in firing.actions {
         match automation_action_to_command(show.clone(), fired.action.clone(), frame) {
             .Ok(command) => commands.push(command),
-            .Err(rejection) => return .Err(rejection),
+            .Err(rejection) => if !is_overlay_not_on(rejection) { return .Err(rejection) },
         }
     }
     .Ok(commands)
