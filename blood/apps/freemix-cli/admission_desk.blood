@@ -280,7 +280,7 @@ priv fn source_remote_help() -> str {
     out.push("  admit, revoke, check and files need the station's own Admin token and a daemon started with --admissions FILE.\n")
     out.push("  Whoever may edit inputs then uses it as often as wanted: input add ID NAME admission:ID, or input replace ID admission:ID.\n")
     out.push("  omt sender=NAME looks the name up on the server of --omt-discovery once and keeps the address found there; the same name from elsewhere is refused later.\n")
-    out.push("  camera format=WORD takes that packing where the camera has it; scan=tff or scan=bff says that its pictures are interlaced, with the top or the bottom field first.\n")
+    out.push("  camera format=WORD takes that packing where the camera has it, on Linux; scan=tff or scan=bff says that its pictures are interlaced, with the top or the bottom field first.\n")
     out.push("  files admits media inside a folder of --admission-folder; add one with input import ID~-~/PATH.\n")
     out.push("  revoke takes a source away at once: its inputs stay in the show and go dark.\n")
     out.push("  batch reads CSV with the columns id,name,source,category,color, or a JSON list of objects with these names.\n")

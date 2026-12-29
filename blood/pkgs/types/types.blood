@@ -224,6 +224,10 @@ pub fn scan_from_word(word: str) -> Option<ScanMode> {
 
 /// How a camera can be asked to pack its pictures on the way to the computer. Where nobody chose, the daemon takes
 /// the packing that reaches the asked size and rate.
+///
+/// These words are in projects and in the station's admissions. A reader passes over a field it does not know, but
+/// refuses a word it does not know, and with it the whole file: one more word here needs a new number of the protocol
+/// and of the project format.
 @derive(Copy, Eq, Show, std.Json)
 pub enum CameraFormat { Yuyv422, Uyvy422, Nv12, Yuv420p, Mjpeg, H264 }
 

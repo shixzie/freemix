@@ -2153,9 +2153,9 @@ msgctxt "cli.cba0654e8135"
 msgid "omt sender=NAME looks the name up on the server of --omt-discovery once and keeps the address found there; the same name from elsewhere is refused later."
 msgstr "يبحث omt sender=NAME عن الاسم مرة واحدة في خادم --omt-discovery ويحفظ العنوان الذي يجده هناك؛ ويُرفض لاحقًا الاسم نفسه من مكان آخر."
 
-msgctxt "cli.82e0c9059598"
-msgid "camera format=WORD takes that packing where the camera has it; scan=tff or scan=bff says that its pictures are interlaced, with the top or the bottom field first."
-msgstr "يستخدم camera format=WORD هذا التنسيق إن كان لدى الكاميرا؛ ويعني scan=tff أو scan=bff أن صورها متشابكة، والحقل العلوي أو السفلي أولًا."
+msgctxt "cli.c332bb28a881"
+msgid "camera format=WORD takes that packing where the camera has it, on Linux; scan=tff or scan=bff says that its pictures are interlaced, with the top or the bottom field first."
+msgstr "يستخدم camera format=WORD هذا التنسيق إن كان لدى الكاميرا، على Linux؛ ويعني scan=tff أو scan=bff أن صورها متشابكة، والحقل العلوي أو السفلي أولًا."
 
 msgctxt "cli.97a7e018b335"
 msgid "files admits media inside a folder of --admission-folder; add one with input import ID~-~/PATH."

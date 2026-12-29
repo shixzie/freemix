@@ -168,7 +168,7 @@ pub fn camera_account(device: Device, target: VideoMode, plain: bool) -> str {
     let asked = "asked for ${target.width}x${target.height} at ${target.fps}${if target.pixels == .Other { "" } else { " in ${target.pixels.name()}" }}"
     let .Some(taken) = camera_choice(device, target, plain) else {
         return if device.ranges.is_empty() { "camera ${asked}; it lists no modes and opens as it is" }
-            else { "camera ${asked}; it opens as it is, as before, because nothing came in the chosen format" }
+            else { "camera ${asked}; it opens as it is, as before, because nothing came when it was asked for a mode" }
     }
     let offers: Vec<(CameraPixels, u64)> = []
     let passed = false
@@ -188,5 +188,9 @@ pub fn camera_account(device: Device, target: VideoMode, plain: bool) -> str {
         else if taken.pixels == .Other { "without a format" } else { "in ${taken.pixels.name()}" }
     let why = if !plain && target.pixels != .Other && camera_meets(taken.pixels, target.pixels) { ", the format saved with the input" }
         else if passed && taken.pixels != .H264 && taken.pixels != .Other { "; h264 passed over: ${taken.pixels.name()} reaches ${taken.fps}" } else { "" }
-    "camera ${asked}; it offers ${list} at ${taken.width}x${taken.height}; opens at ${taken.width}x${taken.height} at ${taken.fps} ${how}${why}"
+    // Each direction takes its own nearest. Within a hundredth it is the same shape to the eye, as with 1366x768.
+    let wide = taken.width * target.height
+    let tall = taken.height * target.width
+    let shape = if distance(wide, tall) * 100 > std.num.max<u64>(wide, tall) { "; that is another shape than the ${target.width}x${target.height} asked for" } else { "" }
+    "camera ${asked}; it offers ${list} at ${taken.width}x${taken.height}; opens at ${taken.width}x${taken.height} at ${taken.fps} ${how}${why}${shape}"
 }

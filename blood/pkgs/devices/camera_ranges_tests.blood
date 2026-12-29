@@ -11,12 +11,15 @@ test "camera ranges: a camera that takes any size is asked for the size and rate
     assert webcam_args(d, 1920, 1080, 30, .Mjpeg)? == "-f v4l2 -input_format mjpeg -video_size 1920x1080 -framerate 30 -i /dev/video0"
     // Larger than it can, smaller than it can, and between two steps.
     assert webcam_args(d, 3840, 2160, 25)?.contains("-video_size 3280x2160 ") && webcam_args(d, 16, 16, 25)?.contains("-video_size 32x32 ")
+    // The log has both sizes, and says it when the shape is not the asked one.
+    assert camera_account(d, VideoMode { width: 3840, height: 2160, fps: 25 }, false).ends_with("; opens at 3280x2160 at 25 in yuyv422; that is another shape than the 3840x2160 asked for")
+    for (width, height) in [(1920u64, 1080u64), (1281, 721)] { assert !camera_account(d, VideoMode { width, height, fps: 25 }, false).contains("shape") }
     assert webcam_args(d, 1281, 721, 25)?.contains("-video_size 1280x720 ")
     // When nothing came it is opened as it always was: with nothing asked.
     assert webcam_args(d, 1920, 1080, 30, .Other, true)? == "-f v4l2 -i /dev/video0"
     let target = VideoMode { width: 1920, height: 1080, fps: 30, pixels: .Mjpeg }
     assert camera_account(d, target, false) == "camera asked for 1920x1080 at 30 in mjpeg; it offers yuv420p at a rate it does not say, yuyv422 at a rate it does not say, mjpeg at a rate it does not say at 1920x1080; opens at 1920x1080 at 30 in mjpeg, the format saved with the input"
-    assert camera_account(d, target, true) == "camera asked for 1920x1080 at 30 in mjpeg; it opens as it is, as before, because nothing came in the chosen format"
+    assert camera_account(d, target, true) == "camera asked for 1920x1080 at 30 in mjpeg; it opens as it is, as before, because nothing came when it was asked for a mode"
 }
 
 test "camera ranges: steps count from the smallest size, and the largest counts only where a step reaches it" {
