@@ -529,9 +529,11 @@ title may have a `rule` that changes the value on its way, and a `fallback`:
   `source_offset`, are one hour wrong on air until `utc_offset` has its new value. For the file this needs a restart of
   the daemon. A mapping that an agent added is removed and added again with the new offset, without a restart.
 - A CSV or TSV cell without a rule goes on air as the file writes it: `08`, `1.50`, `1E3`, `2026-12-28`. The rules read it
-  as a number or a date.
+  as a number or a date. A field of the kind `number` still refuses `1E3`, and then the whole row is withheld from the title.
 - A title that follows a row by `key` finds the cell that reads exactly so: `8` finds neither `08` nor `8.0`. When more than
-  one row has the key, none is used, and the title data page and `feed status` say so.
+  one row has the key, none is used, and the title data page and `feeds --details` say so. Choosing one of those rows by its
+  number is refused too. Correct the source, choose a row whose key is unique, or follow another column that the title
+  shows, from the command line: `feed key ID VALUE column:NAME`.
 - An agent gives the same words to `data.map` (see Agents below), without a change of the file.
 
 A title of the file may also have `elements`. Each hides one element of the design by one cell of the row:

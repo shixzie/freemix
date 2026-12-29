@@ -423,6 +423,8 @@ priv fn production_remote_help() -> str {
     out.push("  script edit keeps the name or text you leave out. clock edit replaces every setting of the clock.\n")
     out.push("  feed preview shows what a title would get from a row, and changes nothing.\n")
     out.push("  feed row, next and the like last until the daemon restarts. feeds --details shows the revision for resume.\n")
+    out.push("  When more than one row has the key of a title, no row is used, and feeds --details says repeated_key. Correct the\n")
+    out.push("  source, choose a row whose key is unique, or follow another column that the title shows: feed key ID VALUE column:NAME.\n")
     out.push("  Each change reads the current state first and is sent once. If the show changed, nothing is applied.\n")
     out.push("  After exit code 3 a script or clock change prints the --repeat and --key that repeat exactly it; the\n")
     out.push("  daemon applies that only once. A feed change has no repeat: read feeds --details to see if it was taken.\n")

@@ -2437,6 +2437,14 @@ msgctxt "cli.2102dd21f8e2"
 msgid "feed row, next and the like last until the daemon restarts. feeds --details shows the revision for resume."
 msgstr "يدوم أثر feed row وnext وما شابههما حتى إعادة تشغيل الخادم. يعرض feeds --details المراجعة من أجل resume."
 
+msgctxt "cli.4c8f15c0479b"
+msgid "When more than one row has the key of a title, no row is used, and feeds --details says repeated_key. Correct the"
+msgstr "إذا كان مفتاح العنوان موجودًا في أكثر من صف فلا يُستخدم أي صف، ويعرض feeds --details الكلمة repeated_key. صحّح"
+
+msgctxt "cli.97d7587cd6b1"
+msgid "source, choose a row whose key is unique, or follow another column that the title shows: feed key ID VALUE column:NAME."
+msgstr "المصدر، أو اختر صفًا مفتاحه فريد، أو تتبّع عمودًا آخر يعرضه العنوان: feed key ID VALUE column:NAME."
+
 msgctxt "cli.78eee6d681f1"
 msgid "Each change reads the current state first and is sent once. If the show changed, nothing is applied."
 msgstr "يقرأ كل تغيير الحالة الحالية أولًا ويُرسل مرة واحدة. وإن تغير العرض فلا يُطبق شيء."
@@ -17614,6 +17622,14 @@ msgstr "، بلا صف"
 msgctxt "studio.fd063cbc7b97"
 msgid ", following a value"
 msgstr "، يتتبّع قيمة"
+
+msgctxt "studio.38d80e56307b"
+msgid " that MORE THAN ONE ROW HAS"
+msgstr " موجودة في أكثر من صف"
+
+msgctxt "studio.a84e2d08e567"
+msgid ". Correct the source, choose a row whose value is unique, or follow another column that the title shows, from the command line: feed key {mapping} VALUE column:NAME"
+msgstr ". صحّح المصدر، أو اختر صفًا قيمته فريدة، أو تتبّع عمودًا آخر يعرضه العنوان، من سطر الأوامر: feed key {mapping} VALUE column:NAME"
 
 msgctxt "studio.d098ab5e44b9"
 msgid "fresh"

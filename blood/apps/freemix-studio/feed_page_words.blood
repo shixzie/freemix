@@ -197,6 +197,11 @@ priv fn feed_page_place(s: FeedPageState, d: FeedPageData) -> freemix.ui.GuideTe
             en.push(", ${fields.en}")
             es.push(", ${fields.es}")
         }
+        // Last, since it is long: the page cuts the line, and its tip shows all of it.
+        if repeated > 0 {
+            en.push(". Correct the source, choose a row whose value is unique, or follow another column that the title shows, from the command line: feed key ${s.mapping} VALUE column:NAME")
+            es.push(". Corrige la fuente, elige una fila cuyo valor sea único o sigue otra columna que el título muestre, desde la línea de órdenes: feed key ${s.mapping} VALUE column:NAME")
+        }
     }
     freemix.ui.guide_text(en, es)
 }

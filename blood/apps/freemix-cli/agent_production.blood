@@ -124,7 +124,7 @@ priv fn agent_production_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_production_read("feeds.sources", "Read up to ${freemix.protocol.FEED_DESK_PAGE} title data sources and their health. Paths and addresses are left out. detail is null for sessions that may not edit.", .Operator, [
         agent_param("start", .Int { low: 0, high: freemix.protocol.MAX_FEED_SOURCES.to_i64() - 1 }, "Position of the first source, from next_start. Default 0.", true),
     ]))
-    out.push(agent_production_read("data.mappings", "Read up to ${freemix.protocol.FEED_DESK_PAGE} title data mappings with the detail that data.select and data.refresh need: generation, serial, row and problems. A problem with element: the title has no such element, and the row is written without it. Cell values are left out.", .Graphics, [
+    out.push(agent_production_read("data.mappings", "Read up to ${freemix.protocol.FEED_DESK_PAGE} title data mappings with the detail that data.select and data.refresh need: generation, serial, row and problems. A problem with element: the title has no such element, and the row is written without it. repeated_key with field 0: more than one row has the key that the mapping follows, so no row is used. Cell values are left out.", .Graphics, [
         agent_param("start", .Int { low: 0, high: freemix.protocol.MAX_FEED_MAPPINGS.to_i64() - 1 }, "Position of the first mapping, from next_start. Default 0.", true),
     ]))
     out.push(agent_production_read("data.sources", "Read how up to ${freemix.protocol.FEED_DESK_PAGE} title data sources are doing: age_ms since the last success, last_failure_ms, the last fault as a word with a hint, next_read_ms, and alarm when a title shows data that is too old.", .Graphics, [

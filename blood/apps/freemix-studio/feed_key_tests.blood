@@ -10,9 +10,9 @@ test "data feeds: Studio says that more than one row has the value it follows" {
     row.detail = .Some(detail.clone())
     let s = FeedPageState { mapping: "main" }
     let one = feed_page_place(s, FeedPageData { online: true, mappings: [row.clone()] })
-    std.test.assert_eq("English", one.en, "Source scores, no row, following a value that MORE THAN ONE ROW HAS")
-    std.test.assert_eq("Spanish", one.es, "Fuente scores, sin fila, siguiendo un valor que TIENEN VARIAS FILAS")
+    std.test.assert_eq("English", one.en, "Source scores, no row, following a value that MORE THAN ONE ROW HAS. Correct the source, choose a row whose value is unique, or follow another column that the title shows, from the command line: feed key main VALUE column:NAME")
+    std.test.assert_eq("Spanish", one.es, "Fuente scores, sin fila, siguiendo un valor que TIENEN VARIAS FILAS. Corrige la fuente, elige una fila cuyo valor sea único o sigue otra columna que el título muestre, desde la línea de órdenes: feed key main VALUE column:NAME")
     detail.problems.push(freemix.protocol.FeedDeskProblem { field: 2, status: "coercion" })
     row.detail = .Some(detail)
-    assert feed_page_place(s, FeedPageData { online: true, mappings: [row] }).en.ends_with(" HAS, 1 field with a problem")
+    assert feed_page_place(s, FeedPageData { online: true, mappings: [row] }).en.contains(" HAS, 1 field with a problem. Correct the source, ")
 }

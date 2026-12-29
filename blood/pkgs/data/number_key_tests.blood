@@ -76,3 +76,12 @@ test "feed desk: a key that two rows have chooses none, and the desk says why" {
     let none = p.desk(one.view_of(), 400)
     assert !none[0].repeated && none[0].row is .None
 }
+
+test "data provider: off_word is compared with the text of the file" {
+    let sheet = parse_source_payload(.Csv(CsvOptions.default()), "live,name\n1,Ana\n1.0,Bo\n01,Cy\n", .None)?
+    let rule = TitleHideRule { off_word: .Some("1") }
+    for (row, want) in [(0u64, TITLE_HIDE), (1, TITLE_SHOW), (2, TITLE_SHOW)] {
+        let .Some(cell) = DataTable.cell(sheet, row, 0) else { fail NotFound {} }
+        std.test.assert_eq("row ${row}", hr_word(rule, cell)?, want)
+    }
+}
