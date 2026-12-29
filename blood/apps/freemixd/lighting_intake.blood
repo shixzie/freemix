@@ -227,10 +227,12 @@ priv fn lighting_answer(mut port: LightingPort, now_ms: u64) needs { std.sys.Net
         let to = std.sys.SocketAddr.V4 { ip: port.callers[i].ip, port: port.bind.port() }
         let replies = lighting_replies(port, port.callers[i])
         let fd = std.os.from_raw(raw)
+        let all_left = true
         for bytes in replies {
             match (try std.sys.Net.send_to(fd, to, bytes.view_of())) {
                 .Ok(_) => { port.answered += 1 }
                 .Err(e) => {
+                    all_left = false
                     if port.callers[i].unsent_told { continue }
                     port.callers[i].unsent_told = true
                     std.sys.Stdio.eprintln("freemixd: lighting port ${port.bind.text()}: ${port.callers[i].ip.text()} asked who is there and the answer could not be sent (${lighting_unsent(e)}), so the desk may not list FreeMix and may send no levels, it is answered again whenever it asks")
@@ -238,6 +240,8 @@ priv fn lighting_answer(mut port: LightingPort, now_ms: u64) needs { std.sys.Net
             }
         }
         let _ = std.os.into_raw(move fd)
+        // It works again, so the next failure is news.
+        if all_left { port.callers[i].unsent_told = false }
     }
 }
 

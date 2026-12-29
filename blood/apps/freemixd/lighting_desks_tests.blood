@@ -390,7 +390,7 @@ priv layer DkDeaf: std.sys.Net needs { std.sys.Net, OscWire } {
     ..
 }
 
-test "lighting desks: an answer that cannot be sent is not counted, and is told once for each desk with the reason" {
+test "lighting desks: an answer that cannot be sent is not counted, and is told once for each desk with the reason, and again after it has worked" {
     let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
     let poll: Vec<u8> = [65, 114, 116, 45, 78, 101, 116, 0, 0, 0x20, 0, 14, 0, 0]
     plan.ports[1].socket = .Some(900)
@@ -426,6 +426,14 @@ test "lighting desks: an answer that cannot be sent is not counted, and is told 
                 index += 1
             }
             assert std.sys.Stdio.Capture.stderr_text()? == "${first}${second}"
+        }
+        // And shut once more: that is told again, and again only once.
+        provide { DkDeaf } {
+            for at in [9_000u64, 11_000] {
+                assert lighting_asked(mut plan.ports[1], dk_at(2, 6_454), poll, at)
+                lighting_answer(mut plan.ports[1], at + 250)
+                assert std.sys.Stdio.Capture.stderr_text()? == "${first}${second}${first}"
+            }
         }
     }
 }

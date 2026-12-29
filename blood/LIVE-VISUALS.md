@@ -398,9 +398,10 @@ port they send from, name them in the row:
   desk that sends only to the receivers it has found then sends no levels,
   and `lighting.live_desk` stays 0. If this computer could not send the
   answer, the daemon's standard error says so with the reason, once for each
-  desk. Without such a line look at `polls` and `peers`, and at the network
-  between the two. A desk in which you can enter a receiver by hand needs
-  no answer: enter the address of `bind`.
+  desk, and again if it fails after it has worked. Without such a line look
+  at `polls` and `peers`, and at the network between the two. A desk in which
+  you can enter a receiver by hand needs no answer: enter the address of
+  `bind`.
 - A synchronization address is ignored and the levels are used at once.
   sACN preview data is refused.
 - `freemix-cli remote ... stats` shows for each universe which desk is live, by
