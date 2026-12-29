@@ -164,7 +164,8 @@ pub struct RtmpDirect {
     pub pictured: bool = false
     /// Packets that came before a usable key frame and are in no file.
     pub skipped: u64 = 0
-    /// Sound that waited for pictures and then was given up, in milliseconds. What still waits is not in it.
+    /// Sound that waited for pictures and then was given up, in milliseconds. What still waits is not in it, nor are less than
+    /// two seconds before the first key frame.
     pub left_ms: u64 = 0
 }
 
@@ -186,6 +187,10 @@ priv fn rtmp_direct_forget(mut d: RtmpDirect) {
         let rate = rtmp_direct_rate(c.sample_rate_index)
         if rate > 0 { d.left_ms += d.held.len() * 1024 * 1000 / rate }
     }
+    d.drop_held()
+}
+
+priv fn RtmpDirect.drop_held(mut d: RtmpDirect) {
     d.held = []
     d.held_bytes = 0
 }
@@ -356,7 +361,10 @@ priv fn rtmp_direct_picture(mut d: RtmpDirect, now: u64, composition_ms: i64, da
         // A file with pictures begins with this one, and sound from before it belongs to no picture. Between two files it gets one
         // of its own: the pictures stopped and came back, and nothing else would say that it is missing.
         let n = d.held.len()
-        if d.filed && n > 0 && d.held[n - 1].0 >= d.since + RTMP_DIRECT_ALONE_MS { out = d.rest()? }
+        let long = n > 0 && d.held[n - 1].0 >= d.since + RTMP_DIRECT_ALONE_MS
+        if d.filed && long { out = d.rest()? }
+        // Every connection begins with a little of it. That is no loss, and must not add up to one over many connections.
+        if !d.filed && !long { d.drop_held() }
         rtmp_direct_forget(mut d)
         d.alone = false
         d.filed = true

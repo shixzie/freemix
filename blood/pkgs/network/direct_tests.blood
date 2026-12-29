@@ -152,3 +152,19 @@ test "direct ingest: sound that waited between two files gets one of its own bef
     let _ = d.accept(.Audio { timestamp: 31_010, packet: .SequenceHeader { config: RtmpAacConfig.lc(44_100, 2)? } })?
     assert d.left_ms == 127
 }
+
+test "direct ingest: sound before the first key frame counts as left out from two seconds on" {
+    // Packets 100 ms apart, each of 21.3 ms.
+    for (packets, left) in [(0u64, 0u64), (2, 0), (20, 0), (21, 448), (110, 2_346)] {
+        let d = RtmpDirect {}
+        let _ = d.accept(.Video { timestamp: 0, packet: .SequenceHeader { config: direct_config()? } })?
+        let _ = d.accept(.Audio { timestamp: 0, packet: .SequenceHeader { config: RtmpAacConfig.lc(48_000, 2)? } })?
+        for i in 0..packets { assert d.accept(direct_sound((i * 100).to_u32(), 1))?.is_empty() }
+        assert d.accept(direct_picture(11_000, true, [0x65, 1]))?.len() == 2
+        assert "${packets}: ${d.left_ms} ${d.skipped}" == "${packets}: ${left} ${packets}"
+        // The next wait of the same connection is one between two files, and counts whatever it is.
+        d.restart()
+        assert d.accept(direct_sound(11_100, 1))?.is_empty()
+        assert d.accept(direct_picture(11_200, true, [0x65, 1]))?.len() == 2 && d.left_ms == left + 21
+    }
+}

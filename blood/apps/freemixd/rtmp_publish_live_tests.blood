@@ -366,6 +366,29 @@ test "rtmp publisher: pictures that stay away for twenty seconds cost no sound" 
     }
 }
 
+test "rtmp publisher: a phone that connects again and again is not told that sound is missing" {
+    let row = RtmpRecordRow {
+        plan: RtmpRecordPlan { input: 3, path: "/rec/phone.mp4", recording: freemix.live_sink.RecordPlan {} }, report: RtmpRecordReport { input: 3 }
+    }
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        // Twelve times 0.2 s of sound before the first picture are 2.4 s in all.
+        for turn in 1..=12u64 {
+            rtmp_record_item(mut row, .Begin)
+            rtmp_record_item(mut row, .Packet { event: .Video { timestamp: 0, packet: rtmp_live_head()? } })
+            rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: 0, packet: .SequenceHeader { config: freemix.network.RtmpAacConfig.lc(48_000, 2)? } } })
+            for i in 0..60u64 {
+                let at = i * 1024 / 48
+                if i == 10 || i == 40 { rtmp_record_item(mut row, .Packet { event: rtmp_live_picture(at.to_u32(), true) }) }
+                rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: at.to_u32(), packet: .Raw { data: [1, 2, 3] } } })
+            }
+            rtmp_record_item(mut row, .End { revoked: false })
+            let told = rtmp_record_told(row)
+            assert told.files == turn && told.sound_left_out_ms is .None && told.note is .None
+        }
+    }
+}
+
 test "rtmp publisher: a camera that is away for two to fourteen seconds costs no picture that came, and no sound" {
     for away in [2_100u64, 5_000, 13_000] {
         let row = RtmpRecordRow {
