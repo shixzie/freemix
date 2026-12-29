@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import socket
 import subprocess
+import sys
 import threading
 import time
 
@@ -333,6 +335,8 @@ def judge(first, events):
 
 
 if __name__ == "__main__":
+    # Whoever ends this script, as beat_hour.sh does, ends its daemons too.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     prepare()
     plan = Plan()
     try:
