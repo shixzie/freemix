@@ -9,6 +9,9 @@ LIMIT = 6.0  # seconds; a node tries again after at most a few
 LONG = float(os.environ.get("FM_CROWD_SECONDS", "180"))
 # Of 30 pictures a second, over the whole flood. A stall of a second in three minutes is still inside it.
 RATE = 28.0
+# In the middle of all looks: three pictures at 30 a second. An operator sees a speaker's lips part from the sound by then.
+# Not seen by a run yet.
+LATE_MS = 100
 
 
 def first_words(show):
@@ -79,19 +82,22 @@ def long_flood(show, count):
             return False
         time.sleep(3)
         first, knocks, began = load.rows(show)[0], count[0], time.time()
-        late, away = [], 0
+        late, away, untold = [], 0, 0
         while time.time() < began + LONG:
             time.sleep(1)
             row = (load.rows(show) or [{}])[0]
             away += not row.get("live")
-            late.append(row.get("latency_us") or 0)
+            if row.get("latency_us") is None:
+                untold += 1
+            else:
+                late.append(row["latency_us"] / 1000)
         took, last = time.time() - began, load.rows(show)[0]
         # A new stream begins to count again, which gives a rate below zero or far too low.
         rate = (last["pictures"] - first["pictures"]) / took
-        late.sort()
-        print("  a flood of %.0f s, %d connections: %.1f pictures a second, %d lost, away in %d looks, opened %d times more, latency %.0f ms in the middle and %.0f ms at worst, round trip %.1f ms"
-              % (took, count[0] - knocks, rate, last["lost_pictures"] - first["lost_pictures"], away, last["opens"] - first["opens"],
-                 late[len(late) // 2] / 1000, late[-1] / 1000, (last["round_trip_us"] or 0) / 1000), flush=True)
+        late = sorted(late) or [float("inf")]
+        print("  a flood of %.0f s, %d connections: %.1f pictures a second, %d lost, away in %d looks, without a latency in %d, opened %d times more, latency %.0f ms in the middle and %.0f ms at worst, round trip %.1f ms"
+              % (took, count[0] - knocks, rate, last["lost_pictures"] - first["lost_pictures"], away, untold, last["opens"] - first["opens"],
+                 late[len(late) // 2], late[-1], (last["round_trip_us"] or 0) / 1000), flush=True)
     finally:
         child.terminate()
         child.wait(20)
@@ -103,7 +109,7 @@ def long_flood(show, count):
         child.terminate()
         child.wait(20)
     print("  after it: %s" % ("live after %.1f s" % again if again else "not live within 25 s"), flush=True)
-    return rate >= RATE and not away and last["opens"] == first["opens"] and again is not None and again < LIMIT and count[0] - knocks > 20 * LONG
+    return rate >= RATE and not away and not untold and late[len(late) // 2] <= LATE_MS and last["opens"] == first["opens"] and again is not None and again < LIMIT and count[0] - knocks > 20 * LONG
 
 
 def main():

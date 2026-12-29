@@ -49,3 +49,30 @@ test "relay latency: it is the picture's, compressed or not, whatever sound come
         }
     } }
 }
+
+test "relay latency: a source without pictures tells how late its sound is" {
+    provide { PicturesRig } { provide { RelayTestLink, RelayTestGate } {
+        let sound = RelaySound { sample_rate: 48_000, channels: 2 }
+        let n = RelayNode.new(relay_test_config("desk", RELAY_TEST_TOKEN), [RelayOffer { id: 1, source: .Screen, key: "screen:1", name: "Desk", formats: [], sound: .Some(sound) }])?
+        n.permit(.ScreenRecording, .Granted)
+        n.permit(.ApplicationAudio, .Granted)
+        n.start()
+        let d = relay_test_desk()?
+        d.choose(4, RelayChoice { node_id: "desk", key: "screen:1", target: freemix.io.capture_target(64, 64, freemix.types.FrameRate { num: 30, den: 1 }) })?
+        let p = PicturesPair { node: move n, desk: move d }
+        for _ in 0..100 {
+            p.turn()
+            let opened = relay_test_stream(mut p.node)
+            if opened != 0 { p.stream = opened }
+        }
+        let samples: Vec<f32> = Vec.filled(96, 0.25f32)
+        let clock = p.now_ms * 1_000_000 + RELAY_TEST_AHEAD
+        assert p.stream != 0 && p.node.sound(p.stream, 1_000, clock - 30_000_000, samples) is .Queued { .. }
+        for _ in 0..5 { p.turn() }
+        let .Some(report) = p.desk.report(4) else { assert false; return }
+        let latency = report.latency_us ?? 0
+        assert report.sounds == 1 && report.pictures == 0 && latency >= 30_000 && latency <= 40_000
+        p.node.stop(p.now_ms * 1_000_000)
+        p.desk.close()
+    } }
+}

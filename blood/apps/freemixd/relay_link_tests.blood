@@ -32,6 +32,11 @@ test "relay host: a node of another version is named beside its fault, and one t
     let report = freemix.capture_node.RelayReport { input: 1, node: .Version }
     relay_condition(mut bind, report, 1)
     assert bind.status.other_version == .Some(true) && bind.status.offline == .Some(.DeviceUnavailable) && bind.status.link.is_none()
+    // Its camera had failed before it was updated.
+    report.refused = .Some(.Source)
+    relay_condition(mut bind, report, 1)
+    assert bind.status.other_version == .Some(true) && bind.status.offline == .Some(.DeviceUnavailable) && bind.status.fault != .Some("node_version")
+    report.refused = .None
     report.node = .Revoked
     relay_condition(mut bind, report, 1)
     assert bind.status.other_version.is_none() && bind.status.fault == .Some("node_revoked")
