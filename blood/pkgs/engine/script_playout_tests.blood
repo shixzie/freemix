@@ -65,6 +65,19 @@ test "script playout: a failed part applies nothing and its report never quotes 
     }
 }
 
+test "script playout: with nothing on Program or Preview a script in text fails with a reason of its own, apart from what the log writes" {
+    for source in ["preview program\n", "cut preview\n"] {
+        let (show, grants) = sp_show([source.clone()])
+        // Program shows a mix and Preview is empty, so neither is an input.
+        show.switcher.mixes[0].program = .Mix(2)
+        show.switcher.mixes[0].preview = .None
+        assert show.current_program().is_none() && show.current_preview().is_none()
+        let part = sp_part(show, grants, 1, 11)
+        assert part.next is .Fault { detail } && detail.starts_with("script_failed:runtime:1:") && part.refused.is_none()
+        assert part.reason.starts_with("there is no input at place 0: ") && part.problem == ""
+    }
+}
+
 test "script playout: stopped, unknown and ungranted runs do nothing, and runs share one frame's actions" {
     let (show, grants) = sp_show(["repeat 40\nmute 1\nend\n", "repeat 40\nmute 2\nend\n", "cut 3\n"])
     assert sp_part(show, grants, 1, 11).actions.len() == 40

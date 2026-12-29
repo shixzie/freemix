@@ -86,6 +86,25 @@ test "script desk: contradictory rows and pages are refused" {
     assert first.next_page() == .Some(1) && sdp_message(.Detail { detail: good }).next_page() is .None
 }
 
+test "script desk: a line of a trial has an input only for a command that was not refused" {
+    let took = ScriptTrialInput { id: 5, name: "Camera 5" }
+    let line = ScriptTrialLine { at: 0, kind: "command", text: "cut 4", verdict: .Some("accepted"), input: .Some(took.clone()) }
+    let plain = ScriptTrialLine { input: .None, ..line.clone() }
+    let trial = ScriptTrialReport { trial: 1, script: 2, revision: 3, state: "done", lines: [line.clone(), plain.clone()], frames: 0, waits: 0, instructions: 1, memory: 0 }
+    trial.validate()?
+    assert std.json.decode<ScriptTrialReport>(std.json.encode(trial))? == trial
+    assert std.json.encode(line).contains("\"input\":{\"id\":5,\"name\":\"Camera 5\"}") && !std.json.encode(plain).contains("input")
+    ScriptTrialReport { lines: [ScriptTrialLine { verdict: .Some("dropped"), ..line.clone() }], ..trial.clone() }.validate()?
+    let bad: Vec<ScriptTrialLine> = [
+        ScriptTrialLine { verdict: .Some("refused"), code: .Some("conflict"), reason: .Some("no"), ..line.clone() },
+        ScriptTrialLine { kind: "said", verdict: .None, ..line.clone() }, ScriptTrialLine { kind: "waits", verdict: .None, ..line.clone() },
+        ScriptTrialLine { input: .Some(ScriptTrialInput { id: 0, ..took.clone() }), ..line.clone() },
+        ScriptTrialLine { input: .Some(ScriptTrialInput { name: "a\nb", ..took.clone() }), ..line.clone() },
+        ScriptTrialLine { input: .Some(ScriptTrialInput { name: "", ..took }), ..line },
+    ]
+    for wrong in bad { assert (try ScriptTrialReport { lines: [wrong.clone()], ..trial.clone() }.validate()).is_err() }
+}
+
 test "script desk: a full list fits one line" {
     let rows: Vec<ScriptDeskRow> = []
     let verbs: Vec<str> = []

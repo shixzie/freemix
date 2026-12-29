@@ -100,7 +100,7 @@ priv fn agent_answer_fields(path: str) -> str {
         "data.grants" => "run:digits, folders:[text], hosts:[text], secrets:[text], may_map:[text], sources:[text], mappings:[text], saved:flag",
         "data.test" => "source:text, ready:flag, fault:text?, hint:text?, columns:[text], more_columns:int, rows:digits, sample:[[text]]",
         "data.add" | "data.map" | "data.remove" => "name:text",
-        "scripts.try" => "script:digits, trial:digits, showRevision:digits, state:text, issue:text?, message:text?, lines:[{at:digits, kind:text, text:text, verdict:text?, code:text?, reason:text?}], frames:digits, waits:int, instructions:digits, memory:digits",
+        "scripts.try" => "script:digits, trial:digits, showRevision:digits, state:text, issue:text?, message:text?, lines:[{at:digits, kind:text, text:text, input:{id:digits, name:text}?, verdict:text?, code:text?, reason:text?}], frames:digits, waits:int, instructions:digits, memory:digits",
         "scripts.wat" => "script:digits, sha256:text, bytes:digits, wat:text",
         "scripts.send" => "sha256:text, received:digits, manifest:text?",
         "outputs.still" => "file:text",

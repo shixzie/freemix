@@ -57,6 +57,7 @@ priv fn pt_trial_report(state: str) -> freemix.protocol.ScriptTrialReport {
     for row in [("command", "cut 2", "accepted"), ("said", "on two", ""), ("waits", "30", ""), ("command", "mute 1", "dropped"), ("command", "preview 9", "refused")] {
         let line = freemix.protocol.ScriptTrialLine { at: if out.lines.len() < 3 { 0 } else { 30 }, kind: row.0.clone(), text: row.1.clone() }
         if !row.2.is_empty() { line.verdict = .Some(row.2.clone()) }
+        if row.1 == "cut 2" { line.input = .Some(freemix.protocol.ScriptTrialInput { id: 5, name: "Camera 5" }) }
         if row.2 == "refused" {
             line.code = .Some("unknown_input")
             line.reason = .Some("input number 9 does not exist")
@@ -77,9 +78,9 @@ test "script trials: the command line waits for the end, sends no command and sa
         provide { DtNet } {
             let out = dt_run("script try 1 seconds:20")?
             assert out.exit_code == 0 && DtDaemon.commands().is_empty()
-            assert out.stdout == "revision=5\n+0  would do: cut 2\n+0  says: on two\n+0  waits 30 frames\n+30  not done, because the run fails: mute 1\n+30  refused: preview 9  unknown_input  input number 9 does not exist\nIt fails: script_failed:refused:4:1  input number 9 does not exist\nIt took 30 frames, 1 waits, 70 instructions and 64 KiB of memory\nThis was tried on a copy of the show at revision 7. Nothing was changed\n"
+            assert out.stdout == "revision=5\n+0  would do: cut 2 (Camera 5)\n+0  says: on two\n+0  waits 30 frames\n+30  not done, because the run fails: mute 1\n+30  refused: preview 9  unknown_input  input number 9 does not exist\nIt fails: script_failed:refused:4:1  input number 9 does not exist\nIt took 30 frames, 1 waits, 70 instructions and 64 KiB of memory\nThis was tried on a copy of the show at revision 7. Nothing was changed\n"
             let es = cli_translate(out.stdout, "es")
-            assert es.contains("+0  haría: cut 2\n") && es.contains("+30  rechazado: preview 9  unknown_input") && es.contains("No se cambió nada")
+            assert es.contains("+0  haría: cut 2 (Camera 5)\n") && es.contains("+30  rechazado: preview 9  unknown_input") && es.contains("No se cambió nada")
             assert dt_run("script try 1 --json")?.stdout.contains("\"verdict\":\"dropped\"")
             let none = dt_run("script try 8")?
             assert none.exit_code == 1 && none.stderr.contains("the show has no script 8") && DtDaemon.commands().is_empty()
@@ -95,7 +96,8 @@ test "script trials: an agent starts one, goes on with it and reads every verdic
         request_id: "q", script: .Some(1), trial: .Some(freemix.protocol.ScriptTrialRequest { trial: 9 }) }))
     for bad in ["{\"script\":\"1\",\"seconds\":601}", "{\"script\":\"1\",\"trial\":\"9\",\"seconds\":5}", "{}"] { assert !apt_refused("scripts.try", bad).is_empty() }
     let read = apt_read("scripts.try", "{\"script\":\"1\"}", apt_scripts(.Trial { trial: pt_trial_report("failed") }))
-    assert read.contains("\"showRevision\":\"7\"") && read.contains("\"text\":\"preview 9\",\"verdict\":\"refused\",\"code\":\"unknown_input\"") && read.contains("\"memory\":\"65536\"")
+    assert read.contains("\"text\":\"cut 2\",\"input\":{\"id\":\"5\",\"name\":\"Camera 5\"},\"verdict\":\"accepted\"") && read.contains("\"text\":\"mute 1\",\"input\":null,")
+    assert read.contains("\"showRevision\":\"7\"") && read.contains("\"text\":\"preview 9\",\"input\":null,\"verdict\":\"refused\",\"code\":\"unknown_input\"") && read.contains("\"memory\":\"65536\"")
     assert apt_read("scripts.try", "{\"script\":\"2\"}", apt_scripts(.Trial { trial: pt_trial_report("done") })) == "error invalid_reply"
     assert apt_read("scripts.try", "{\"script\":\"2\"}", apt_scripts(.Unknown { script: 2 })) == "error not_found"
 }

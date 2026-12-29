@@ -134,6 +134,9 @@ pub struct ScriptPart {
     pub logs: Vec<str> = []
     /// What went wrong in a module, in fixed words.
     pub problem: str = ""
+    /// Why a script in text failed, in the words of the script machine. They may
+    /// name its variables and values, so a trial tells them and the log does not.
+    pub reason: str = ""
     /// Of a part that failed: what the show would have taken, and what it
     /// refused. None of it is submitted.
     pub dropped: Vec<freemix.script.ScriptAction> = []
@@ -321,6 +324,7 @@ pub fn plan_script_part(show: ShowState, grants: ScriptGrants, run: u64, frame: 
     let program = match freemix.script.parse(grant.source) {
         .Ok(program) => program,
         .Err(failure) => {
+            part.reason = failure.message.clone()
             part.next = .Fault { detail: script_failure_detail(failure.kind, failure.at) }
             return .Part(part)
         },
@@ -338,6 +342,7 @@ pub fn plan_script_part(show: ShowState, grants: ScriptGrants, run: u64, frame: 
     part.fuel = report.instructions.to_u64()
     if report.failure is .Some(failure) {
         if failure.kind is .Denied(needed) { part.denied = .Some(needed) }
+        part.reason = failure.message.clone()
         part.next = .Fault { detail: script_failure_detail(failure.kind, failure.at) }
         return .Part(part)
     }

@@ -122,7 +122,7 @@ priv fn script_trial_report(row: ControlTrial) -> freemix.protocol.ScriptTrialRe
     }
     let bytes: u64 = 0
     for line in trial.rows {
-        let next = script_trial_line(line)
+        let next = script_trial_line(trial, line)
         bytes += std.json.encode(next).len() + 1
         // Room for the rest of the answer.
         if bytes > freemix.protocol.MAX_SCRIPT_DESK_BYTES - 4_096 {
@@ -137,7 +137,7 @@ priv fn script_trial_report(row: ControlTrial) -> freemix.protocol.ScriptTrialRe
     out
 }
 
-priv fn script_trial_line(row: freemix.engine.ScriptTrialRow) -> freemix.protocol.ScriptTrialLine {
+priv fn script_trial_line(trial: freemix.engine.ScriptTrial, row: freemix.engine.ScriptTrialRow) -> freemix.protocol.ScriptTrialLine {
     match row.event {
         .Said { text } => freemix.protocol.ScriptTrialLine { at: row.at, kind: "said", text: script_trial_words(text) },
         .Waits { frames } => freemix.protocol.ScriptTrialLine { at: row.at, kind: "waits", text: "${frames}" },
@@ -150,7 +150,12 @@ priv fn script_trial_line(row: freemix.engine.ScriptTrialRow) -> freemix.protoco
                     out.verdict = .Some("refused")
                     out.code = .Some(code.clone())
                     out.reason = .Some(script_trial_words(message))
+                    // No input here: a reader could take it for the one that was meant.
+                    return out
                 },
+            }
+            if trial.input_of(action) is .Some(named) {
+                out.input = .Some(freemix.protocol.ScriptTrialInput { id: named.0.value, name: script_trial_words(named.1) })
             }
             out
         },

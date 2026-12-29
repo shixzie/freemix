@@ -137,7 +137,10 @@ priv fn agent_wat_reply(script: u64, msg: freemix.protocol.ScriptDeskMessage) ->
 // ---- Dry runs --------------------------------------------------------------
 
 @derive(std.Json)
-priv struct AgentTrialLine { at: str, kind: str, text: str, verdict: Option<str>, code: Option<str>, reason: Option<str> }
+priv struct AgentTrialInput { id: str, name: str }
+
+@derive(std.Json)
+priv struct AgentTrialLine { at: str, kind: str, text: str, input: Option<AgentTrialInput>, verdict: Option<str>, code: Option<str>, reason: Option<str> }
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
@@ -155,7 +158,8 @@ priv fn agent_trial_reply(script: u64, later: bool, msg: freemix.protocol.Script
     let out = AgentTrial { script: "${script}", trial: "${trial.trial}", show_revision: "${trial.revision}", state: trial.state.clone(), issue: trial.issue.clone(),
         message: trial.message.clone(), lines: [], frames: "${trial.frames}", waits: trial.waits, instructions: "${trial.instructions}", memory: "${trial.memory}" }
     for line in trial.lines {
-        out.lines.push(AgentTrialLine { at: "${line.at}", kind: line.kind.clone(), text: line.text.clone(), verdict: line.verdict.clone(), code: line.code.clone(), reason: line.reason.clone() })
+        let input: Option<AgentTrialInput> = if line.input is .Some(named) { .Some(AgentTrialInput { id: "${named.id}", name: named.name.clone() }) } else { .None }
+        out.lines.push(AgentTrialLine { at: "${line.at}", kind: line.kind.clone(), text: line.text.clone(), input, verdict: line.verdict.clone(), code: line.code.clone(), reason: line.reason.clone() })
     }
     AgentReply { revision: msg.revision, data: agent_value(out)? }
 }

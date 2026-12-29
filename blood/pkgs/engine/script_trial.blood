@@ -125,6 +125,14 @@ pub fn ScriptTrial.step(mut trial: ScriptTrial, modules: ScriptModules) {
     }
 }
 
+/// The input that a command of this trial means, with its name. No script adds,
+/// moves or renames an input, so the copy answers for every line of the trial.
+pub fn ScriptTrial.input_of(trial: ScriptTrial, action: freemix.script.ScriptAction) -> Option<(freemix.types.InputId, str)> {
+    let .Some(id) = script_action_input(trial.show, action) else { return .None }
+    let .Some(i) = trial.show.input_index(id) else { return .None }
+    .Some((id, trial.show.inputs[i].name.clone()))
+}
+
 priv fn ScriptTrial.note(mut trial: ScriptTrial, event: ScriptTrialEvent) {
     if trial.rows.len() < MAX_SCRIPT_TRIAL_ROWS { trial.rows.push(ScriptTrialRow { at: trial.frames, event: event.clone() }) }
     else if trial.end.is_none() { trial.end = .Some(.Cut { limit: "rows" }) }
@@ -159,7 +167,7 @@ priv fn ScriptTrial.part(mut trial: ScriptTrial, modules: ScriptModules, frame: 
     if part.next is .Fault { detail } {
         trial.commands(part.dropped, .Dropped, part.handled)
         for text in part.logs { trial.note(.Said { text: text.clone() }) }
-        let message = part.problem.clone()
+        let message = if part.problem.is_empty() { part.reason.clone() } else { part.problem.clone() }
         if part.refused is .Some(why) {
             trial.note(.Command { action: why.action.clone(), verdict: .Refused { code: why.code.clone(), message: why.message.clone() } })
             message = why.message.clone()

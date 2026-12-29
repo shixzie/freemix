@@ -1,0 +1,107 @@
+namespace freemix.control
+
+/// Every command of a trial with the input it would take.
+priv fn tn_named(report: freemix.protocol.ScriptTrialReport) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in report.lines {
+        if line.kind != "command" { continue }
+        let took = if line.input is .Some(input) { "${input.id} ${input.name}" } else { "none" }
+        out.push("+${line.at} ${line.text} = ${took}")
+    }
+    out
+}
+
+test "script trial names: a place that moved is not refused, and the line names the input it would take" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        let source = "cut 4\nmute \"Camera 1\"\nwait 7\ncut\nftb 10\n"
+        assert sw_do(mut core, .Admin, "a", sw_set(1, source))? == "accepted"
+        let before = tr_whole(mut core, .Operator, 1, 0)?
+        before.validate()?
+        assert before.state == "done"
+        assert tn_named(before) == ["+0 cut 4 = 4 Camera 4", "+0 mute \"Camera 1\" = 1 Camera 1", "+7 cut = none", "+7 ftb 10 = none"]
+        // The same saved text after somebody moved an input: nothing is refused, and another one goes on air.
+        let moved: freemix.protocol.CommandPayload = .ReorderInputs { inputs: [pc_id(1), pc_id(2), pc_id(4), pc_id(3)] }
+        assert sw_do(mut core, .Admin, "b", moved)? == "accepted"
+        let after = tr_whole(mut core, .Operator, 1, 0)?
+        after.validate()?
+        assert after.state == "done" && tr_done(after) == tr_done(before)
+        assert tn_named(after) == ["+0 cut 4 = 3 Camera 3", "+0 mute \"Camera 1\" = 1 Camera 1", "+7 cut = none", "+7 ftb 10 = none"]
+        // And the run does what the trial said.
+        assert sw_do(mut core, .Operator, "run", .RunScript { script: 1 })? == "accepted"
+        let _ = sp_tick(mut core, 1)
+        assert sw_program(core) == 3
+    }
+}
+
+test "script trial names: a script in text says why it fails, and its log keeps to the place" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        // 0 is what `program` and `preview` are when no input is there.
+        let zero = "there is no input at place 0: a script counts places in the input list from 1. A name in quotes works too"
+        let cases: Vec<(u64, str, str, str)> = [
+            (1, "let secret = 0\ncut 4\npreview secret\n", "script_failed:runtime:3:9", zero),
+            (2, "cut 4\npreview hidden\n", "script_failed:runtime:2:9", "hidden is not defined"),
+        ]
+        for (script, source, issue, why) in cases {
+            assert sw_do(mut core, .Admin, "set${script}", sw_set(script, source))? == "accepted"
+            let trial = tr_whole(mut core, .Operator, script, 0)?
+            trial.validate()?
+            assert "${trial.state} ${trial.issue ?? ""} ${trial.message ?? ""}" == "failed ${issue} ${why}"
+            // What was not done because of it still says which input it would have been.
+            assert tn_named(trial) == ["+0 cut 4 = 4 Camera 4"] && trial.lines[0].verdict == .Some("dropped")
+            assert sw_do(mut core, .Operator, "run${script}", .RunScript { script })? == "accepted"
+            let _ = sp_tick(mut core, script)
+            let log = sw_log(mut core, script)?
+            assert log.contains("failed ${issue}")
+            assert !(log.any { line => line.contains("place 0") || line.contains("not defined") || line.contains("hidden") || line.contains("secret") })
+        }
+    }
+}
+
+test "script trial names: a refused command names no input, handled or not" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        // Input 4 is there, but the fade that runs refuses it. Place 9 has nothing.
+        let source = "transition fade, 3, 3\nlet ok = try cut 4\nwait 6\nmute 2\npreview 9\n"
+        assert sw_do(mut core, .Admin, "a", sw_set(1, source))? == "accepted"
+        let trial = tr_whole(mut core, .Operator, 1, 0)?
+        trial.validate()?
+        assert tn_named(trial) == ["+0 transition fade, 3, 3 = 3 Camera 3", "+0 cut 4 = none", "+6 mute 2 = 2 Camera 2", "+6 preview 9 = none"]
+        assert trial.lines[1].verdict == .Some("refused") && trial.lines[4].verdict == .Some("refused") && trial.lines[4].reason == trial.message
+    }
+}
+
+test "script trial names: every verb that takes an input names it" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        // Input 2 is a title, 3 is on Preview. A command that this show refuses has no input to tell, so none is among these.
+        let lines: Vec<(str, u64)> = [("preview 4", 4), ("cut 3", 3), ("transition fade, 12, 3", 3), ("overlay 1, 3", 3), ("title_on 2, 1", 2),
+            ("title_text 2, 1, \"a\"", 2), ("title_add 2, 2, 5", 2), ("title_number 2, 2, 7", 2), ("gain 1, -6000", 1), ("mute 1", 1), ("unmute 4", 4)]
+        let wrong: Vec<str> = []
+        for i in 0..lines.len() {
+            let _ = sw_do(mut core, .Admin, "save${i}", sw_set(1, "${lines[i].0}\n"))?
+            let trial = tr_whole(mut core, .Admin, 1, 0)?
+            let took: u64 = if !trial.lines.is_empty() && trial.lines[0].input is .Some(input) { input.id } else { 0u64 }
+            if took != lines[i].1 { wrong.push("${lines[i].0} -> ${took}, ${trial.message ?? "no message"}") }
+        }
+        assert std.text.join(wrong, "\n") == ""
+    }
+}
+
+test "script trial names: the longest names and texts of a whole script in text fit one answer" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        let name = std.text.repeat("\"", freemix.engine.MAX_INPUT_NAME_BYTES)
+        assert sw_do(mut core, .Admin, "a", .RenameInput { input: pc_id(2), name: name.clone() })? == "accepted"
+        let quotes = std.text.repeat("\\\"", 110)
+        let source = "let t = \"${quotes}\"\nrepeat 64\ntitle_text 2, 1, t\nend\n"
+        assert sw_do(mut core, .Admin, "b", sw_set(1, source))? == "accepted"
+        let trial = tr_whole(mut core, .Admin, 1, 0)?
+        trial.validate()?
+        assert "${trial.state} ${trial.issue ?? ""} ${trial.message ?? ""}" == "done  "
+        // 64 is all that a script in text may do.
+        assert trial.lines.len() == 64 && (trial.lines.all { line => line.input is .Some(input) && input.name == name })
+        assert std.json.encode(trial).len() < freemix.protocol.MAX_SCRIPT_DESK_BYTES - 4_096
+    }
+}

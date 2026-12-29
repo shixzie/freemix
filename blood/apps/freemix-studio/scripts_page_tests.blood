@@ -299,7 +299,7 @@ test "script page: a trial sends no command, waits for its end and stands where 
         r.rows[0].run = srt_waiting(9, 500)
         let _ = srt_serve(mut r)?
         let failed = srt_trial("failed", [
-            freemix.protocol.ScriptTrialLine { at: 0, kind: "command", text: "cut 2", verdict: .Some("accepted") },
+            freemix.protocol.ScriptTrialLine { at: 0, kind: "command", text: "cut 2", verdict: .Some("accepted"), input: .Some(freemix.protocol.ScriptTrialInput { id: 5, name: "Camera 5" }) },
             freemix.protocol.ScriptTrialLine { at: 0, kind: "waits", text: "30" },
             freemix.protocol.ScriptTrialLine { at: 30, kind: "command", text: "cut", verdict: .Some("dropped") },
             freemix.protocol.ScriptTrialLine { at: 30, kind: "command", text: "cut 9", verdict: .Some("refused"), code: .Some("unknown_input"), reason: .Some("input number 9 does not exist") }])
@@ -309,7 +309,7 @@ test "script page: a trial sends no command, waits for its end and stands where 
         assert srt_press(mut r, SR_TRY) && !srt_press(mut r, SR_TRY)
         assert srt_serve(mut r, 30)?.is_empty() && !scripts_page_open(r.page.state)
         let shown = scripts_page_below(r.page.state, r.page.data, SCRIPTS_LOG_SHOWN)
-        assert shown.len() == 4 && shown[0].en == "+0  would do: cut 2" && shown[1].es == "+0  esperaría 30 fotogramas"
+        assert shown.len() == 4 && shown[0].en == "+0  would do: cut 2 (Camera 5)" && shown[0].es == "+0  haría: cut 2 (Camera 5)" && shown[1].es == "+0  esperaría 30 fotogramas"
         assert shown[2].en.contains("not done") && shown[3].es == "+30  RECHAZADO: cut 9 (en inglés: input number 9 does not exist)"
         assert r.page.state.note.en == "Tried: it FAILS after 30 frames: input number 9 does not exist. Nothing was changed."
         assert scripts_page_below(r.page.state, r.page.data, 3)[2].en == "2 more lines with: script try 1"

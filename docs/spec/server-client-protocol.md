@@ -6001,6 +6001,14 @@ implementation). Each part adds its sentence here when it lands.
   same word for `source`. The daemon reads the file again at growing intervals.
   `script_module_damaged` is left for a file that was read and is not the
   module.
+- A line of a script trial may have `input` (`id`, `name`): the input that the
+  place or name in the command finds in the show that was copied (RC-010). It is
+  left out of a refused command, whose number a reader could take for that ID,
+  and of a command that names no input. `text` is unchanged. The `message` of a
+  failed trial now has the sentence for a script in text too, as it had for a
+  module; the script log keeps to `script_failed:KIND:LINE:COLUMN` for those,
+  because the sentence can name variables and values that a reader of the log
+  may not see.
 - `Ceiling` has two more kinds of output, `Headphones` and `Patch` (words
   `headphones` and `patch`): the sound devices of the headphone bus and of the
   output patch (AU-005). Neither takes a number. The four kinds before them and

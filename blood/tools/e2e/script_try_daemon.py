@@ -124,6 +124,9 @@ def main():
     expect((now["revision"], now["realized_program"]) == (at["revision"], at["realized_program"]), "the show changed: %s" % now)
     expect(all(show.run_state(n) == "idle" and not show.log_of(n) for n in range(1, GUARDED + 1)), "a trial left a run or a log")
     expect(text["state"] == "done" and commands(text) == [(0, "cut 2"), (12, "cut 3"), (212, "cut 1")] and text["waits"] == 2, "text: %s" % text)
+    expect([r["input"]["id"] for r in text["lines"] if r["kind"] == "command"] == [2, 3, 1] and all(r["input"]["name"] for r in text["lines"] if r["kind"] == "command"),
+           "the inputs that the text would take: %s" % text)
+    expect(not [r for r in refused["lines"] + retry["lines"] if r.get("verdict") == "refused" and "input" in r], "a refused command names an input: %s %s" % (refused, retry))
     expect(cutter["state"] == "cut" and cutter["issue"] == "rows" and len(cutter["lines"]) == 128, "cutter: %s" % str(cutter)[:600])
     expect(endless["state"] == "failed" and endless["issue"].startswith("script_failed:instructions:") and endless["instructions"] > 10**6, "endless: %s" % endless)
     expect([at for at, _ in commands(module_ends)] == [0, 7, 15, 24] and commands(module_ends, "dropped") == [(34, "cut 1")], "the module: %s" % module_ends)

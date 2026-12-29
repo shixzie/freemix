@@ -197,6 +197,7 @@ priv fn scripts_page_tried(t: freemix.protocol.ScriptTrialReport) -> freemix.ui.
 
 priv fn scripts_page_trial_line(line: freemix.protocol.ScriptTrialLine) -> freemix.ui.GuideText {
     let text = scripts_page_plain(line.text)
+    if line.input is .Some(input) { text.push(" (${scripts_page_plain(input.name)})") }
     if line.kind == "waits" { return freemix.ui.guide_text("+${line.at}  would wait ${text} frames", "+${line.at}  esperaría ${text} fotogramas") }
     if line.kind == "said" { return freemix.ui.guide_text("+${line.at}  would say: ${text}", "+${line.at}  diría: ${text}") }
     match line.verdict ?? "" {

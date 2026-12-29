@@ -47,6 +47,28 @@ fn resolve_script_input(
     }
 }
 
+/// The input that the place or name in `action` finds. None if the action names
+/// no input, as `cut` alone, which takes Preview, or one that is not there.
+fn script_action_input(show: ShowState, action: freemix.script.ScriptAction) -> Option<freemix.types.InputId> {
+    let named: Option<freemix.script.InputRef> = match action {
+        .Take { input, .. } => input.clone(),
+        .Preview(input) => .Some(input.clone()),
+        .TitleOff(input) => .Some(input.clone()),
+        .OverlayOn { input, .. } => .Some(input.clone()),
+        .TitleOn { input, .. } => .Some(input.clone()),
+        .TitleText { input, .. } => .Some(input.clone()),
+        .TitleNumber { input, .. } => .Some(input.clone()),
+        .Gain { input, .. } => .Some(input.clone()),
+        .Mute { input, .. } => .Some(input.clone()),
+        .Media { input, .. } => .Some(input.clone()),
+        .Page { input, .. } => .Some(input.clone()),
+        .OverlayOff { .. } | .FadeToBlack { .. } | .PlaylistStart | .PlaylistStop | .Record { .. } | .Stream { .. } | .Clock { .. } => .None,
+    }
+    let .Some(reference) = named else { return .None }
+    let .Ok(id) = resolve_script_input(show, reference) else { return .None }
+    .Some(id)
+}
+
 fn script_effect_to_kind(effect: freemix.script.Effect) -> freemix.switcher.TransitionKind {
     match effect {
         .Fade => .Fade
