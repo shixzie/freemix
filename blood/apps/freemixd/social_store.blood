@@ -22,6 +22,10 @@ priv const SOCIAL_STORE_FILE_BYTES: u64 = 5_242_880
 priv const SOCIAL_STORE_GAP_MS: u64 = 1_000
 priv const SOCIAL_STORE_RETRY_MS: u64 = 10_000
 
+/// How long a start checks pictures, in all. By the clock and not by processor time, because the show waits for the clock. A check
+/// that began before this ends in its own time, 10 s at most.
+priv const SOCIAL_PICTURE_START_MS: u64 = 20_000
+
 /// What to write. `fresh` has the pixels of pictures not on disk yet.
 pub struct SocialKeep {
     archive: freemix.social.SocialArchive
@@ -36,6 +40,8 @@ pub struct SocialKept {
     unjudged: Vec<freemix.social.KeptPicture> = []
     /// The keys of those whose check began, in vain.
     tried: Vec<str> = []
+    /// The time for checks ran out before the last of them.
+    late: bool = false
 }
 
 priv fn social_store_folder(root: str) -> str { freemix.persistence.join_path(root, SOCIAL_STORE_FOLDER) }
@@ -77,7 +83,7 @@ priv fn social_store_text(path: str) -> Option<str> needs { std.sys.Fs, Vetting 
 
 /// The last run's desk, or `None` if there is none. A bad one is set aside.
 /// One that nobody could judge stays where it is, and must not be written over.
-priv fn load_social_store(root: str, base: freemix.social.ModerationDesk) -> Option<SocialKept> needs { std.sys.Fs, Vetting } fails { SocialStoreError } {
+priv fn load_social_store(root: str, base: freemix.social.ModerationDesk) -> Option<SocialKept> needs { std.sys.Fs, std.sys.Clock, Vetting } fails { SocialStoreError } {
     let folder = social_store_folder(root)
     let path = freemix.persistence.join_path(folder, SOCIAL_STORE_DESK)
     let found = social_store_text(path) catch { why => fail SocialStoreError.Unjudged { why } }
@@ -87,18 +93,21 @@ priv fn load_social_store(root: str, base: freemix.social.ModerationDesk) -> Opt
 }
 
 /// The pictures of a desk that was read. Each check that ends badly may cost its whole time, 10 s, before the show starts. After
-/// SOCIAL_JOIN_SLOW of those the others wait for the next start, in the order of `social_next_order`.
-priv fn social_store_pictures(folder: str, archive: freemix.social.SocialArchive) -> SocialKept needs { std.sys.Fs, Vetting } {
+/// SOCIAL_JOIN_SLOW of those, or after SOCIAL_PICTURE_START_MS, the others wait for the next start, in the order of
+/// `social_next_order`.
+priv fn social_store_pictures(folder: str, archive: freemix.social.SocialArchive) -> SocialKept needs { std.sys.Fs, std.sys.Clock, Vetting } {
     let kept = SocialKept { archive: archive.clone() }
     let read: Vec<str> = []
     let unjudged: Vec<str> = []
     let total: u64 = 0
     let slow: u64 = 0
+    let end = social_ms().saturating_add(SOCIAL_PICTURE_START_MS)
     for row in archive.pictures {
         if read.contains(row.key) { continue }
         read.push(row.key.clone())
         if read.len() > freemix.social.KEPT_MAX_PICTURES || total >= freemix.social.KEPT_MAX_BYTES { break }
-        if slow == SOCIAL_JOIN_SLOW {
+        if slow < SOCIAL_JOIN_SLOW && social_ms() >= end { kept.late = true }
+        if slow == SOCIAL_JOIN_SLOW || kept.late {
             unjudged.push(row.key.clone())
             continue
         }
@@ -241,7 +250,7 @@ priv fn social_store_lane(root: str, had: Option<Vec<str>>) needs { SocialDesk, 
 
 /// Hands the last run to the desk, before `open`. Answers the keys on disk, or
 /// `None` if the last run is still there unread: a save would write over it.
-priv fn resume_social(root: str, launch: SocialLaunch) -> Option<Vec<str>> needs { Vetting, SocialDesk, std.sys.Fs, std.sys.Stdio } {
+priv fn resume_social(root: str, launch: SocialLaunch) -> Option<Vec<str>> needs { Vetting, SocialDesk, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let fresh: str = ""
     let kept: Option<SocialKept> = load_social_store(root, launch.desk) catch {
         SocialStoreError.SetAside { name } => {

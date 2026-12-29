@@ -39,7 +39,7 @@ priv fn su_faults(words: str, spanish: str, code: str, file: str) -> Vec<str> ne
 priv fn su_approve(id: str) -> SocialAsk { SocialAsk { allow_unchecked_author: true, ..pic_do("approve", id) } }
 
 /// A start of the desk in which one message waits and one is approved. What `resume_social` said.
-priv fn su_start(launch: SocialLaunch) -> Option<Vec<str>> needs { Vetting, SocialDesk, std.sys.Fs, std.sys.Stdio } fails { SocialRefusal } {
+priv fn su_start(launch: SocialLaunch) -> Option<Vec<str>> needs { Vetting, SocialDesk, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { SocialRefusal } {
     let had = resume_social(SST_ROOT, launch)
     SocialDesk.open(1_900_000_060_000, 0)
     SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("n1", "", ""), pic_message("n2", "", "")] }, 0)
@@ -88,7 +88,7 @@ test "social list: a saved file that nobody may read is named with its reason" {
 priv fn su_path(name: str) -> str { freemix.persistence.join_path(social_store_folder(SST_ROOT), name) }
 
 /// Saves a desk that blocks the author `a-old`, and answers its file.
-priv fn su_older(launch: SocialLaunch) -> Vec<u8> needs { Vetting, SocialDesk, std.sys.Fs, std.sys.Stdio } fails { SocialRefusal, std.sys.IoError } {
+priv fn su_older(launch: SocialLaunch) -> Vec<u8> needs { Vetting, SocialDesk, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { SocialRefusal, std.sys.IoError } {
     let _ = resume_social(SST_ROOT, launch)
     let stored: Vec<str> = []
     SocialDesk.open(1_900_000_000_000, 0)

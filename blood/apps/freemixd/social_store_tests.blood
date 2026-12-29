@@ -353,6 +353,36 @@ test "social pictures: files that fail their check at every start do not hide th
     }
 }
 
+/// The check of a picture takes `ms` and passes.
+priv layer SstTakes(ms: u64): Vetting needs { std.sys.Clock.TestControl } {
+    fn check(kind: VetKind, bytes: [u8]) -> Option<freemix.vetting.VetFault> {
+        if kind == .Picture { std.sys.Clock.Test.advance(std.time.millis(ms.to_i64())) }
+        .None
+    }
+    fn counts() -> VetCounts { VetCounts {} }
+}
+
+test "social pictures: a start checks them for 20 s in all, and the next ones get through the rest" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
+        provide { SocialDesk.Live(launch) } { assert sst_many(freemix.social.KEPT_MAX_PICTURES)?.len() == 128 }
+        let seen: Set<str> = Set.new()
+        // At 1.5 s each the fourteenth begins after 19.5 s and is the last. Ten starts of 14 get through all 128.
+        for start in 1..11u64 {
+            provide { SstTakes(1_500), SocialDesk.Live(launch) } {
+                let before = social_ms()
+                let stored = resume_social(SST_ROOT, launch).get()?
+                assert social_ms() - before == 21_000 && stored.len() == 14
+                for key in stored { seen.insert(key.clone()) }
+                assert seen.len() == std.num.min<u64>(start * 14, 128)
+                // Saved without waiting for a change, and nothing is deleted for being late.
+                assert social_store_once(SST_ROOT, mut stored) && sst_files().len() == 128
+            }
+        }
+        assert su_count(std.sys.Stdio.CaptureControl.stderr_text()?, "could not be checked at this start: 114. ") == 10
+    }
+}
+
 test "social pictures: a start that takes blocks from an older file and is killed then keeps the pictures that it could not check" {
     let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
