@@ -179,6 +179,22 @@ test "producer panel: a press is for the guest and connection that was painted" 
     assert d.port.wish.talk.is_empty() && !d.port.note.is_empty()
 }
 
+test "producer panel: a line says how often the guest's voice broke, in every language, and nothing while it did not" {
+    let line = pat_status(pat_rig()).lines[0].clone()
+    for count in [Option<u64>.None, .Some(0)] {
+        line.voice_underruns = count
+        assert !producer_panel_line_text(line, [], false, false).contains("voice broke")
+    }
+    line.voice_underruns = .Some(1)
+    assert producer_panel_line_text(line, [], false, false).ends_with("   ·   voice broke once / la voz se cortó una vez")
+    line.voice_underruns = .Some(3)
+    let text = producer_panel_line_text(line, [], true, true)
+    assert text.ends_with("   ·   voice broke 3 times / la voz se cortó 3 veces")
+    // A loaded language keeps the number.
+    let speech = freemix.catalog.catalog_pairs_speech("de", "studio", [("voice broke {n} times", "{n} Aussetzer")])
+    assert speech.say(text).ends_with("   ·   3 Aussetzer")
+}
+
 test "producer panel: a monitor that may be a loudspeaker needs a confirmation of its own" {
     let d = ppt_desk()
     producer_panel_pick_ear(mut d, "coreaudio:room")

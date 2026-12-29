@@ -33815,6 +33815,14 @@ msgctxt "studio.2f63eaba9940"
 msgid "no input"
 msgstr "بلا مدخل"
 
+msgctxt "studio.6bbcc3b230d2"
+msgid "voice broke once"
+msgstr "انقطع الصوت مرة واحدة"
+
+msgctxt "studio.9b997c308cb1"
+msgid "voice broke {n} times"
+msgstr "عدد مرات انقطاع الصوت: {n}"
+
 msgctxt "studio.af8b64b09d8b.09a50b"
 msgid "macOS asks whether Studio may use the microphone."
 msgstr "يسألك macOS إن كنت تسمح لـ Studio باستخدام الميكروفون."

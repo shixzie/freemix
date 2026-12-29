@@ -85,6 +85,7 @@ priv fn agent_extra_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("guests.list", "Browser guests: who is waiting, who is admitted and with which rights, and open invitations without their codes. lobby is absent while the lobby is closed.", .Operator, "inspect", false))
     let admit: Vec<AgentParam> = [lobby.clone(), guest.clone()]
     for p in grant { admit.push(p.clone()) }
+    out.push(agent_spec("guests.voices", "The voice line of every connected guest: the input that carries it, its levels, whether the guest hears the producer, and breaks: how often the show ran out of this guest's voice since they connected, with the microphone on. One stall of the network counts once or twice. breaks is null when the daemon does not know.", .Operator, "inspect", false))
     out.push(agent_run_spec("guests.admit", "Lets a waiting guest in. Do it only for somebody the operator expects.", .Operator, "station", admit))
     out.push(agent_run_spec("guests.allow", "Replaces the rights of a guest.", .Operator, "station", admit))
     out.push(agent_run_spec("guests.remove", "Sends a guest away, or declines one who waits.", .Operator, "station", [lobby.clone(), guest.clone()]))
@@ -328,6 +329,7 @@ priv fn agent_extra_plan(path: str, args: std.json.Value, id: str) -> AgentPlan 
         return .Ask(.WebAccessRequest(freemix.protocol.WebAccessRequest { request_id: id.clone(), action }))
     }
     if path == "guests.list" { return .Ask(.GuestLobby(freemix.protocol.GuestLobbyRequest { request_id: id.clone(), action: .Status { after: 0 } })) }
+    if path == "guests.voices" { return .Ask(.Talkback(freemix.protocol.TalkbackRequest { request_id: id.clone(), action: .Status })) }
     if path.starts_with("guests.") {
         let request = freemix.protocol.GuestLobbyRequest { request_id: id.clone(), action: .Run { lobby: agent_id(args, "lobby")?, command: agent_guest_order(path, args)? } }
         request.validate() catch { _ => fail agent_bad(if path == "guests.say" { "text" } else { "guest" }) }
@@ -390,6 +392,10 @@ priv struct AgentInvite { invite: str, label: str, slot: Option<u8>, pin: bool, 
 priv struct AgentGuests { lobby: Option<str>, guests: Vec<AgentGuest>, invites: Vec<AgentInvite> }
 @derive(std.Json)
 priv struct AgentGuestDone { done: bool }
+@derive(std.Json)
+priv struct AgentVoice { guest: str, slot: u8, name: str, input: Option<str>, microphone: bool, gainMillidb: i64, muted: bool, hearsProducer: bool, producerListens: bool, delayMs: Option<u32>, breaks: Option<u64> }
+@derive(std.Json)
+priv struct AgentVoices { voices: Vec<AgentVoice> }
 
 @derive(std.Json)
 priv struct AgentTitleWarning { kind: str, element: Option<str> }
@@ -426,6 +432,12 @@ priv fn agent_guests(s: freemix.protocol.GuestLobbyStatus) -> AgentGuests {
     AgentGuests { lobby: agent_wide(s.lobby), guests: s.people.map { p => AgentGuest { guest: "${p.guest}", name: remote_clean(p.name), waiting: p.slot.is_none(), slot: p.slot, connected: p.connected,
             audio: p.grant.audio, video: p.grant.video, chat: p.grant.chat, screen: agent_wide(p.grant.screen), talkback: p.talkback, lagMs: p.lag_ms } },
         invites: s.invites.map { i => AgentInvite { invite: "${i.invite}", label: remote_clean(i.label), slot: i.slot, pin: i.pin, locked: i.locked, expiresInMs: i.expires_in_ms } } }
+}
+
+priv fn agent_voices(s: freemix.protocol.TalkDeskStatus) -> AgentVoices {
+    AgentVoices { voices: s.lines.map { l => AgentVoice { guest: "${l.guest.guest}", slot: l.guest.slot, name: remote_clean(l.name),
+        input: if l.input is .Some(row) { .Some("${row.input.value}") } else { .None }, microphone: l.microphone, gainMillidb: l.levels.gain_millidb, muted: l.levels.muted,
+        hearsProducer: l.talking, producerListens: l.listening, delayMs: l.delay_ms, breaks: l.voice_underruns } } }
 }
 
 priv fn agent_title_warnings(p: freemix.protocol.TitlePreviewPicture) -> Vec<AgentTitleWarning> {
@@ -485,6 +497,14 @@ priv fn agent_extra_reply(path: str, id: str, server: freemix.protocol.ServerIde
             .Refused { refusal } => fail agent_error("refused", "The daemon refused: ${freemix.routing.guest_board_words(refusal).0}"),
             _ => fail agent_foreign(),
         },
+        .Talkback(m) if m.request_id == id => {
+            if m.server != server { fail agent_foreign() }
+            match m.answer {
+                .Status(status) => agent_value(agent_voices(status))?,
+                .Refused(why) => fail agent_error("refused", "The daemon refused: ${why.message()}."),
+                .Sound(_) => fail agent_foreign(),
+            }
+        }
         _ => return .None,
     }
     .Some(AgentReply { revision: 0, data })

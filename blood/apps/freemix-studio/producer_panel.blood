@@ -500,6 +500,11 @@ priv fn producer_panel_line_text(line: freemix.protocol.TalkLine, names: Vec<(u6
     if !line.microphone { parts.push("mic blocked / micro bloqueado") }
     parts.push(if line.input is .Some(row) { "input / entrada ${row.input.value} ${producer_panel_name(names, row.input.value)}" } else { "no input / sin entrada" })
     if line.levels.muted { parts.push("muted / silenciado") }
+    // Since this connection. Beside a voice that sounds whole it is the network, not the guest.
+    if line.voice_underruns is .Some(n) && n > 0 {
+        // The number is in both halves and at the end of none, or a loaded language would lose it.
+        parts.push(if n == 1 { "voice broke once / la voz se cortó una vez" } else { "voice broke ${n} times / la voz se cortó ${n} veces" })
+    }
     std.text.join(parts, "   ·   ")
 }
 

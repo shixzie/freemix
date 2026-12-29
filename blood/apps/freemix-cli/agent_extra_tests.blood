@@ -171,6 +171,33 @@ test "agent extra: pairings are shown without a code, and a guest is told apart 
     assert aet_read("guests.list", .GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: "other", reply: .Done }), "q") == "none"
 }
 
+priv fn aet_voices(server: freemix.protocol.ServerIdentity, answer: freemix.protocol.TalkbackAnswer) -> str {
+    aet_read("guests.voices", .Talkback(freemix.protocol.TalkbackMessage { request_id: "q", server: server.clone(), answer: answer.clone() }))
+}
+
+test "agent extra: guests.voices says how often each voice broke, and null where nobody counts" {
+    assert aet_sent("guests.voices", "{}") == "ask"
+    let line = freemix.protocol.TalkLine {
+        guest: freemix.protocol.TalkGuest { slot: 2, guest: 7, generation: 1 }, name: "Ana", input: .Some(freemix.protocol.TalkInput { input: freemix.protocol.WireInputId { value: 5 }, generation: 3 }),
+        microphone: true, talking: true, listening: false, levels: freemix.protocol.TalkLevels { gain_millidb: -3_000, muted: false, talk_gain_millidb: 0, dim: true },
+        fault: .None, delay_ms: .Some(40), delay: .Healthy, echo: .Unknown, voice_underruns: .Some(3),
+    }
+    let old = line.clone()
+    old.guest = freemix.protocol.TalkGuest { slot: 3, guest: 8, generation: 1 }
+    old.input = .None
+    old.delay_ms = .None
+    old.voice_underruns = .None
+    let status = freemix.protocol.TalkDeskStatus { run: 1, held: false, lease: .None, expires_in_ms: 0, key: 0, lines: [line, old].to_vec(), inputs: [] }
+    let list = aet_voices(aet_server(), .Status(status.clone()))
+    for part in ["\"guest\":\"7\"", "\"input\":\"5\"", "\"gainMillidb\":-3000", "\"hearsProducer\":true", "\"delayMs\":40,\"breaks\":3", "\"guest\":\"8\"", "\"input\":null", "\"delayMs\":null,\"breaks\":null"] {
+        assert list.contains(part)
+    }
+    assert aet_voices(aet_server(), .Refused(.Forbidden)) == "error refused"
+    let other = aet_server()
+    other.state_epoch += 1
+    std.r#test.assert_eq("another show", aet_voices(other, .Status(status)).starts_with("error "), true)
+}
+
 test "agent extra: a still comes once all its parts are in, and its resource has one plain address" {
     assert mcp_title_uri("freemix://titles/12/preview") == .Some("12")
     for uri in ["freemix://titles/preview", "freemix://titles//preview", "freemix://titles/0/preview", "freemix://titles/012/preview", "freemix://titles/12", "freemix://titles/1/2/preview", "freemix://titles/12/preview/"] {
