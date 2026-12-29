@@ -79,7 +79,7 @@ test "iso timecode: a recording that moves to another disk keeps its timecode, c
         assert !recording_busy(path, [other.clone()]) && recorded_names(root) == ["program.mp4"]
         let .Some(movie) = recorded_movie(path, [other.clone()]) else { assert false; return }
         assert movie.finished && movie.lost == 0 && movie.pieces.len() == 2
-        assert movie.pieces[0].frames + movie.pieces[1].frames == 95 && movie.pieces[1].path == "${other}/program.mp4"
+        assert movie.pieces[0].frames + movie.pieces[1].frames == 95 && movie.pieces[1].path == "${other}/program-part002.mp4"
         let number = 1790u64
         for piece in movie.pieces {
             assert recorded_timecode(piece.path) == .Some(number)

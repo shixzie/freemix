@@ -52,8 +52,8 @@ test "managed MP4: a torn write retries the complete A/V fragment and exact side
         let frames = 0u64
         let audio: Vec<u8> = []
         let sequence = 0u32
-        for dir in [root.clone(), other.clone()] {
-            let bytes = std.sys.Fs.read("${dir}/program.mp4")?
+        for file in ["${root}/program", "${other}/program-part002"] {
+            let bytes = std.sys.Fs.read("${file}.mp4")?
             let scan = freemix.record.scan_fmp4(bytes)
             assert scan.error is .None && scan.fragments.len() > 0
             assert scan.boxes[scan.boxes.len() - 1].kind == "mfra"
@@ -61,8 +61,8 @@ test "managed MP4: a torn write retries the complete A/V fragment and exact side
                 sequence += 1
                 assert frag.sequence_number == sequence
             }
-            frames += decoded_video("${dir}/program.mp4")?.len() / (64 * 48 * 3)
-            audio.push_bytes(decoded_audio("${dir}/program.wav")?)
+            frames += decoded_video("${file}.mp4")?.len() / (64 * 48 * 3)
+            audio.push_bytes(decoded_audio("${file}.wav")?)
         }
         assert frames == 95 && audio.len() == report.status.accepted_samples * 4
         let start = 0u64
@@ -334,10 +334,88 @@ test "managed MP4: storage floor switches both files and restores the primary on
         }
         assert finish_record(mut w)
         assert w.switches == 2 && w.frames == 4
-        assert std.sys.Fs.exists("${dir}/primary-part002.wav")?
-        assert std.sys.Fs.exists("${dir}/primary-part002.mp4")?
-        assert std.sys.Fs.exists("${other}/primary.wav")?
-        assert w.book.finished && w.book.parts.len() == 3
+        for file in ["${dir}/primary", "${other}/primary-part002", "${dir}/primary-part003"] {
+            assert std.sys.Fs.exists("${file}.mp4")? && std.sys.Fs.exists("${file}.wav")?
+        }
+        // One folder can take all of them.
+        assert !std.sys.Fs.exists("${other}/primary.mp4")? && !std.sys.Fs.exists("${dir}/primary-part002.mp4")?
+        assert w.book.finished && w.book.parts.map({ part => part.number }) == [1, 2, 3]
+        let .Some(movie) = recorded_movie("${dir}/primary.mp4", [other.clone()]) else { assert false; return }
+        assert movie.lost == 0 && movie.pieces.map({ piece => piece.path.clone() }) ==
+            ["${dir}/primary.mp4", "${other}/primary-part002.mp4", "${dir}/primary-part003.mp4"]
+    } }
+}
+
+/// The first disk has no more room before the first picture is written.
+priv layer Volume.FullSoon: Volume {
+    let call: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn available(directory: str) -> Option<u64> {
+        if directory.ends_with("/reserve") { return .Some(1_000_000_000) }
+        call.with { mut i =>
+            i += 1
+            if i == 1 { .Some(1_000_000_000) } else { .Some(1) }
+        }
+    }
+}
+
+test "managed MP4: a disk that never got a picture leaves the plain name to the first file that does" {
+    provide { HostRig } { provide { Volume.FullSoon } {
+        let tmp = std.test.TempDir.with_prefix("full-soon")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let other = "${dir}/reserve"
+        std.sys.Fs.make_dir_all(other)?
+        let w = start_small(dir, .Some(other.clone()))?
+        assert queue_pcm(mut w, audio_of(1)) && consume_record(mut w, small_fragment(1)?)
+        assert finish_record(mut w)
+        assert w.frames == 1 && w.book.parts.len() == 2 && w.book.parts[0].video_bytes == 0
+        assert std.sys.Fs.exists("${other}/primary.mp4")? && std.sys.Fs.exists("${other}/primary.wav")?
+        assert !std.sys.Fs.exists("${dir}/primary.mp4")? && !std.sys.Fs.exists("${dir}/primary.wav")?
+        // One number in two folders is a book that can be read.
+        assert read_book(dir, manifest_name("primary.mp4")) == .Some(w.book.clone())
+    } }
+}
+
+test "managed MP4: a file that was left on either disk keeps its name, and the recording takes the next number" {
+    provide { HostRig } { provide { Volume.Cycling } {
+        let tmp = std.test.TempDir.with_prefix("left-there")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let other = "${dir}/reserve"
+        std.sys.Fs.make_dir_all(other)?
+        // A movie where the second file would go, and a sound on the other disk.
+        std.sys.write_text("${other}/primary-part002.mp4", "theirs")?
+        std.sys.write_text("${dir}/primary-part003.wav", "theirs too")?
+        let w = start_small(dir, .Some(other.clone()))?
+        for i in 1..=2 { assert queue_pcm(mut w, audio_of(i)) && consume_record(mut w, small_fragment(i.to_u32())?) }
+        assert finish_record(mut w)
+        assert w.backup && w.switches == 1 && w.frames == 2
+        assert w.book.parts.map({ part => part.number }) == [1, 4]
+        assert std.sys.Fs.exists("${other}/primary-part004.mp4")? && std.sys.Fs.exists("${other}/primary-part004.wav")?
+        assert std.sys.Fs.read_text("${other}/primary-part002.mp4")? == "theirs"
+        assert std.sys.Fs.read_text("${dir}/primary-part003.wav")? == "theirs too"
+    } }
+}
+
+test "managed MP4: a recording that an older FreeMix left open, with one name on both disks, is mended" {
+    provide { HostRig } { provide { Volume.Cycling } {
+        let tmp = std.test.TempDir.with_prefix("older-names")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let other = "${dir}/reserve"
+        std.sys.Fs.make_dir_all(other)?
+        let w = start_small(dir, .Some(other.clone()))?
+        for i in 1..=2 { assert queue_pcm(mut w, audio_of(i)) && consume_record(mut w, small_fragment(i.to_u32())?) }
+        assert w.backup && w.book.parts.len() == 2
+        for ending in ["mp4", "wav"] { std.sys.Fs.rename("${other}/primary-part002.${ending}", "${other}/primary.${ending}")? }
+        w.book.parts[1].number = 1
+        assert publish_book(mut w.book, mut w.roots)
+        unlock_roots(mut w.roots)
+        let done = recover_recordings(dir, .Some(other.clone()))
+        assert done.recovered == 1 && done.failed == 0 && done.elsewhere == 0
+        let .Some(movie) = recorded_movie("${dir}/primary.mp4", [other.clone()]) else { assert false; return }
+        assert movie.finished && movie.lost == 0 &&
+            movie.pieces.map({ piece => piece.path.clone() }) == ["${dir}/primary.mp4", "${other}/primary.mp4"]
     } }
 }
 

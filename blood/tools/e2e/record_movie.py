@@ -188,8 +188,8 @@ def faults(codec, name, encoder, room, spare):
             os.posix_fallocate(f.fileno(), 0, free - FLOOR + (20 << 20))
         d.until("the spare disk takes over", lambda: d.slot(2).get("storage_switches", 0) == 1, 15)
         time.sleep(4)
-        # The first file of the take on that disk, so it has the take's plain name.
-        files.append(spare + "/b-002.mov")
+        # The second file of this recording, on whichever disk it lies.
+        files.append(spare + "/b-002-part002.mov")
     row = d.slot(2)
     missing, disk_lost = row.get("missing", 0), row["recording"]["lost_frames"]
     cuts = re.findall(r"FREEMIXD_RECORDER_CUT\tv=1\tslot=2\t.*?reason=([a-z_]+)", d.said())

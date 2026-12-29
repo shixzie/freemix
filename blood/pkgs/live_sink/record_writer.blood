@@ -88,11 +88,34 @@ priv fn remove_empty_book(w: RecordWriter) needs { std.sys.Fs } {
     }
 }
 
+/// The number of the next file, which names it. No two files of a recording have one name, so that all of them can be put
+/// into one folder. A file that never got a picture leaves its number to the next one, unless it is still there or the next
+/// one lies in the same folder.
+priv fn next_number(w: RecordWriter, which: u64) -> u64 needs { std.sys.Fs } {
+    let number = 1u64
+    for part in w.book.parts {
+        if part.video_bytes > 0 || part.directory == w.roots[which].id { number = std.num.max<u64>(number, part.number + 1) }
+    }
+    // The first name was free in every folder when the recording began. A later one may have been left there by another.
+    while !w.book.parts.is_empty() && number <= PART_LIMIT && name_taken(w, number) { number += 1 }
+    number
+}
+
+priv fn name_taken(w: RecordWriter, number: u64) -> bool needs { std.sys.Fs } {
+    for root in w.roots {
+        // Not again and again on a disk that may hang. The first number is asked for only right after its file failed.
+        if root.disabled && number > 1 { continue }
+        let path = std.path.join(root.path, part_leaf(w.book.name, number))
+        if !absent(path) || (w.book.wav && !absent(wav_path(path))) { return true }
+    }
+    false
+}
+
 priv fn reserve_part(mut w: RecordWriter, which: u64) -> bool needs { std.sys.Fs } {
     if w.book.parts.len() >= PART_LIMIT || !writable(w.roots[which]) { return false }
     let id = w.roots[which].id
-    let number = 1u64
-    for part in w.book.parts { if part.directory == id { number += 1 } }
+    let number = next_number(w, which)
+    if number > PART_LIMIT { return false }
     let path = std.path.join(w.roots[which].path, part_leaf(w.book.name, number))
     let part = RecordedPart { directory: id, number }
     let i = w.book.parts.len()
