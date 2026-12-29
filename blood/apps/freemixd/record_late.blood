@@ -39,6 +39,15 @@ priv fn note_pipe(mut d: Destination, st: freemix.live_sink.SinkStatus) {
     d.news.push("FREEMIXD_RECORDER_PIPE\tv=1\tslot=${d.status.id}\tbytes=${st.pipe_bytes}\twanted=${st.pipe_wanted}\twords=the system allows the encoder only a small pipe; see fs.pipe-max-size and fs.pipe-user-pages-soft")
 }
 
+/// Files of one take can fail for different reasons, and the operator has to mend each of them.
+priv fn note_cause(mut s: DestinationStatus, failure: freemix.protocol.OutputFailure) {
+    let kept: Vec<freemix.protocol.OutputFailure> = []
+    for why in s.earlier_cuts { if why != failure { kept.push(why) } }
+    if s.cut_by is .Some(old) && old != failure && kept.len() < freemix.protocol.MAX_EARLIER_CUTS { kept.push(old) }
+    s.earlier_cuts = kept
+    s.cut_by = .Some(failure)
+}
+
 /// Counts what a file that failed was given and does not have, and says it once.
 priv fn note_cut(mut d: Destination, st: freemix.live_sink.SinkStatus, take: u64, reason: freemix.live_sink.SinkFailure) {
     // Its writer still works on the rest, which is reported by itself.
@@ -54,7 +63,7 @@ priv fn note_cut(mut d: Destination, st: freemix.live_sink.SinkStatus, take: u64
     d.status.cut += gone
     if take == d.take && gone > 0 {
         d.status.missing += gone
-        d.status.cut_by = .Some(failure)
+        note_cause(mut d.status, failure)
     }
     d.news.push(cut_line("RECORDER_CUT\tv=1\tslot=${d.status.id}", take, failure, gone, take == d.take && d.status.desired && !d.latched, words))
 }
@@ -106,7 +115,7 @@ priv fn pause_late(mut d: Destination, now_ms: u64) needs { freemix.live_sink.Si
     d.status.missing += 1
     d.status.fault = .Some("the encoder is far too slow for this recording")
     d.status.failure = .Some(freemix.protocol.OutputFailure.new(.FellBehind))
-    d.status.cut_by = d.status.failure
+    note_cause(mut d.status, freemix.protocol.OutputFailure.new(.FellBehind))
     d.status.state = "failed"
     d.retry_at = now_ms + PAUSE_LOOK_MS
     d.news.push("FREEMIXD_RECORDER_PAUSED\tv=1\tslot=${d.status.id}\ttake=${d.take}\treason=fell_behind\twords=the encoder is far too slow; the recording goes on in a new file as soon as it can")
@@ -166,6 +175,7 @@ priv fn fresh_take(mut d: Destination) {
     d.status.silent = 0
     d.status.missing = 0
     d.status.cut_by = .None
+    d.status.earlier_cuts = []
     d.status.recording = .None
     d.opened = false
     d.refused = .None

@@ -480,7 +480,7 @@ function draw(s,again){
     if(live&&r.elapsed_ms)line+=' '+clock(r.elapsed_ms);
     if(live&&r.bitrate_kbps)line+=' \u00b7 '+r.bitrate_kbps+' kbit/s';
     if(o.kind==='record'){
-      const count=(name,n,why)=>{if(n)line+=' \u00b7 '+name+': '+n+(why?' ('+why+')':'');},cut=r.cut_by?([...document.querySelectorAll('#cuts li')].find(x=>x.dataset.code===r.cut_by)||{}).textContent||r.cut_by:'';
+      const count=(name,n,why)=>{if(n)line+=' \u00b7 '+name+': '+n+(why?' ('+why+')':'');},cut=[...new Set([...(r.earlier_cuts||[]),r.cut_by])].filter(Boolean).map(code=>([...document.querySelectorAll('#cuts li')].find(x=>x.dataset.code===code)||{}).textContent||code).join('; ');
       count(t('Skipped ticks','Ciclos omitidos'),r.dropped,r.unconfirmed?'':cut);
       count(t('Unconfirmed frames','Fotogramas sin confirmar'),r.unconfirmed,cut);
       count(t('Frames lost to the slow disk','Fotogramas perdidos por el disco lento'),r.disk_lost,'');

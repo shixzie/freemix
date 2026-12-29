@@ -69,6 +69,7 @@ priv struct RoomSink {
     /// Of a recorder's take, as in `RecordingGaps`. `dropped` are those of them that no file was given.
     missing: u64 = 0
     cut_by: Option<freemix.protocol.OutputFailure> = .None
+    earlier_cuts: Vec<freemix.protocol.OutputFailure> = []
     recording: Option<freemix.protocol.RecordingTake> = .None
     decoded: Option<RoomDecoded> = .None
     elapsed_ms: u64 = 0
@@ -80,7 +81,7 @@ priv struct RoomSink {
 priv struct RoomMedia { destinations: Vec<RoomSink> = [], disk_free_bytes: Option<u64> = .None }
 
 @derive(Eq, Show, std.Json)
-priv struct RoomOut { kind: str, slot: u64, state: str, fault: str, over: str, dropped: u64, repeated: u64, unconfirmed: u64, cut_by: str, disk_lost: u64, elapsed_ms: u64, bitrate_kbps: u64, service: Option<freemix.protocol.StreamServiceStatus> }
+priv struct RoomOut { kind: str, slot: u64, state: str, fault: str, over: str, dropped: u64, repeated: u64, unconfirmed: u64, cut_by: str, earlier_cuts: Vec<str>, disk_lost: u64, elapsed_ms: u64, bitrate_kbps: u64, service: Option<freemix.protocol.StreamServiceStatus> }
 
 @derive(Eq, Show, std.Json)
 priv struct RoomState {
@@ -415,6 +416,7 @@ priv fn room_out(d: RoomSink) -> Option<RoomOut> {
     let kind = if d.kind == "recorder" { "record" } else if d.kind == "stream" { "stream" } else { return .None }
     .Some(RoomOut { kind, slot: d.id, state: d.state.clone(), fault: d.fault.clone() ?? "", over: room_over(d), dropped: d.dropped, repeated: d.repeated,
         unconfirmed: d.missing.saturating_sub(d.dropped), cut_by: if d.missing > 0 && d.cut_by is .Some(why) { why.code.token() } else { "" },
+        earlier_cuts: if d.missing > 0 { d.earlier_cuts.map({ why => why.code.token() }) } else { [] },
         disk_lost: if d.recording is .Some(take) { take.lost_frames } else { 0 },
         elapsed_ms: d.elapsed_ms, bitrate_kbps: d.bitrate_kbps.to_u64(), service: d.service.clone() })
 }

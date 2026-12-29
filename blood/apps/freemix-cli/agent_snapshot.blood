@@ -334,6 +334,8 @@ priv struct AgentRecorderView {
     skipped: Option<str> = .None
     unconfirmed: Option<str> = .None
     cutBy: Option<str> = .None
+    /// Other reasons in this take, the oldest first.
+    earlierCuts: Vec<str> = []
     /// Pictures written again in place of a late one, so the file keeps its length; `silent` ones have no sound.
     repeated: Option<str> = .None
     silent: Option<str> = .None
@@ -434,6 +436,7 @@ priv fn agent_recorder(mut r: AgentRecorderView, sample: freemix.protocol.Record
     r.repeated = .Some("${gaps.repeated}")
     r.silent = .Some("${gaps.silent}")
     if gaps.cut_by is .Some(why) { r.cutBy = .Some(why.token()) }
+    for why in sample.earlier_cuts { r.earlierCuts.push(why.token()) }
     if sample.take is .Some(take) { agent_take(mut r, take) }
 }
 

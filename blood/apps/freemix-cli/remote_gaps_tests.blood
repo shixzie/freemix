@@ -19,6 +19,18 @@ test "recording gaps: the status line tells pictures of a failed file, and why" 
     assert text.contains(" unconfirmed=40") && text.contains(" cut_by=fell_behind")
 }
 
+test "recording gaps: the status line and an agent read every reason of a take, the newest by itself" {
+    let sample = rt_gaps(0, freemix.protocol.RecordingGaps { repeated: 0, silent: 0, missing: 40, cut_by: .Some(freemix.protocol.OutputFailure.new(.FellBehind)) })
+    sample.earlier_cuts = [freemix.protocol.OutputFailure { code: .FfmpegExited, exit_status: .Some(137) }, freemix.protocol.OutputFailure.new(.FfmpegExited)]
+    assert sample.is_valid()
+    assert remote_recorder_text(sample).ends_with(" missing=40 cut_by=fell_behind earlier_cuts=ffmpeg_exited.137,ffmpeg_exited")
+    let server = freemix.control.ControlConfig.default_server()
+    let s = freemix.control.snapshot_from_show(freemix.engine.ShowState.demo(), 5, server.engine_identity())
+    let row = agent_output_data(s, RemoteReports { live_lan: .None, recorders: [sample], streams: [], seen: true })?.get("recorders")?.at(0)?
+    assert agent_text(row, "cutBy")? == "fell_behind" && row.get("earlierCuts")?.at(0)?.as_str() == .Some("ffmpeg_exited.137")
+    assert agent_answer_fields("outputs.get").contains("earlierCuts:")
+}
+
 test "recording gaps: an agent reads what is skipped, unconfirmed and repeated apart, and why" {
     let server = freemix.control.ControlConfig.default_server()
     let s = freemix.control.snapshot_from_show(freemix.engine.ShowState.demo(), 5, server.engine_identity())

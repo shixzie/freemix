@@ -28,6 +28,8 @@ pub struct DestinationStatus {
     /// slow, and the newest reason. What the disk was too slow for is in `recording`.
     pub missing: u64 = 0
     @std.Json(omit_empty: true) pub cut_by: Option<freemix.protocol.OutputFailure> = .None
+    /// Other reasons before it in this take, each once, the oldest first.
+    @std.Json(omit_empty: true) pub earlier_cuts: Vec<freemix.protocol.OutputFailure> = []
     /// Ticks that show the picture before them again, because the encoder was behind or the show itself
     /// skipped them. Of the current take for a recorder.
     pub repeated: u64 = 0

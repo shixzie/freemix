@@ -5702,7 +5702,9 @@ implementation). Each part adds its sentence here when it lands.
 - Recorder status can include `gaps` for the current take. Of `repeated`
   pictures, `silent` followed skipped show ticks. The rest repeated while
   the encoder was behind. `missing` counts omitted or unconfirmed frames
-  and optional `cut_by` identifies the latest file failure. A repeated
+  and optional `cut_by` identifies the latest file failure. Optional
+  `earlier_cuts`, beside `gaps`, has up to four other failures of the same
+  take, each once, the oldest first; it comes only with `cut_by`. A repeated
   frame can also belong to an interrupted file. Disk writer losses stay
   in `take.lost_frames`. `dropped_frames` less `repeated` is what no file
   was given; the rest of `missing` was given to a file that failed. A take

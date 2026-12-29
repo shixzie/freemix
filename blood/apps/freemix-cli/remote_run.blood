@@ -327,6 +327,7 @@ priv fn remote_gap_text(s: freemix.protocol.RecorderStatusSample) -> str {
         if s.unconfirmed_frames() > 0 { out.push(" unconfirmed=${s.unconfirmed_frames()}") }
         if g.missing > 0 { out.push(" missing=${g.missing}") }
         if g.cut_by is .Some(why) { out.push(" cut_by=${why.token()}") }
+        for i in 0..s.earlier_cuts.len() { out.push("${if i == 0 { " earlier_cuts=" } else { "," }}${s.earlier_cuts[i].token()}") }
         // These keep the file as long as the show. Some may be in a file that failed.
         if g.repeated > 0 { out.push(" repeated=${g.repeated}") }
         if g.silent > 0 { out.push(" silent=${g.silent}") }
