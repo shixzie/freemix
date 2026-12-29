@@ -11,7 +11,7 @@ packets and a small receive buffer it cannot, so the daemon sees the slow client
 page: Program shows noise first and then one colour. How long the browser goes on showing noise after the cut is the delay."""
 import http.client, json, os, re, signal, socket, subprocess, sys, threading, time, urllib.request
 
-BIN, WORK, OPERATOR, VIEWER = (os.environ[k] for k in ("FM_BIN", "FM_WORK", "OPERATOR", "VIEWER"))
+BIN, WORK, OPERATOR, VIEWER, ADMIN = (os.environ[k] for k in ("FM_BIN", "FM_WORK", "OPERATOR", "VIEWER", "ADMIN"))
 SECONDS = int(os.environ.get("FM_SECONDS", "40"))
 MODE = sys.argv[1]
 PLACES = {"rates": 4, "seats": 32, "page": 4}[MODE]
@@ -26,8 +26,8 @@ def check(name, good, detail=""):
         sys.exit(1)
 
 
-def cli(*args):
-    env = dict(os.environ, FREEMIX_CONTROL_TOKEN=OPERATOR)
+def cli(*args, token=OPERATOR, **more):
+    env = dict(os.environ, FREEMIX_CONTROL_TOKEN=token, **more)
     return subprocess.run([BIN + "/freemix-cli", *args], capture_output=True, text=True, env=env, timeout=60)
 
 
@@ -395,12 +395,13 @@ class Holders:
                             break
                     except socket.timeout:
                         continue
-                # The daemon waits 5 s for a request. Sooner means that the place was needed.
-                self.early += not self.done.is_set() and time.monotonic() - began < 4
             except OSError:
-                self.early += began is not None
+                pass
             finally:
                 s.close()
+            # The daemon waits 5 s for a request. Sooner means that the place was needed for somebody else, but a
+            # connection that ends at once was never let in, and says nothing about that.
+            self.early += began is not None and not self.done.is_set() and 0.2 <= time.monotonic() - began < 4
             self.done.wait(0.2)
 
     def stop(self):
@@ -506,6 +507,17 @@ def page_story(browser, web_cdp):
     check("the eighty silent connections were real, and the daemon ended some to make room", holders.opened > 100 and holders.early > 20, "%d opened, %d ended early" % (holders.opened, holders.early))
     check("a new viewer still reaches the page", len(good) == len(answers), [x for x in answers if x[0] != 200 or x[1] >= 2][:3] or "%d of %d, at most %.2f s" % (len(good), len(answers), max(good)))
     check("and the one who watches goes on", b["at"] - a["at"] >= 8 and b["said"] == "", "%.1f s, %r" % (b["at"] - a["at"], b["said"]))
+    # A short PIN, set by hand while somebody watches.
+    r = cli("remote", "127.0.0.1:%d" % CONTROL, "live-lan", "set", "--pin-env", token=ADMIN, FREEMIX_LIVE_LAN_PIN="7305")
+    check("a PIN of four digits is taken with a warning", r.returncode == 0 and "fewer than 6 digits" in r.stderr, r.stderr.strip()[-200:])
+    until("the open page asks for the new PIN by itself", 20, lambda s: s.get("form") and s["said"] == "The PIN has changed. Enter the new one." and s["hidden"])
+    time.sleep(5)
+    line = status()[1]
+    check("its old PIN is not sent again and counts as no guess", "wrong_pins" not in line and line.get("short_pin") == "true" and look()["said"].startswith("The PIN has changed"), line)
+    first.type("7305")
+    first.press("#watch")
+    until("the new PIN shows the picture again", 30, lambda s: not s.get("hidden", True) and s["said"] == "" and s["at"] > 0)
+
     faults = [m for p in (first, other) for m in p.logs if m[0] != "network"] + [s for p in (first, other) for s in p.seen if "csp" in s]
     check("no script error and nothing against the page's own policy", not faults, faults[:3])
     cookies = [c for p in (first,) for c in p.call("Network.getCookies")["cookies"]]
@@ -537,7 +549,7 @@ for s in held:
     s.close()
 log = open(WORK + "/log", "w")
 daemon = subprocess.Popen([BIN + "/freemixd", "serve", bundle, "--port", str(HTTP), "--control-listen", "127.0.0.1:%d" % CONTROL, "--native-media", "--live-lan-listen", "127.0.0.1:%d" % LAN],
-                          stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=dict(os.environ, FREEMIX_OPERATOR_TOKEN=OPERATOR, FREEMIX_VIEWER_TOKEN=VIEWER))
+                          stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=dict(os.environ, FREEMIX_OPERATOR_TOKEN=OPERATOR, FREEMIX_VIEWER_TOKEN=VIEWER, FREEMIX_ADMIN_TOKEN=ADMIN))
 try:
     _, line, rows, text = wait("LiveLAN goes live", 90, lambda s: s[1].get("state") == "live")
     watched, saw = {"rates": rates, "seats": seats, "page": page}[MODE](line, rows, text)
