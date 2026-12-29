@@ -327,7 +327,7 @@ test "chroma siting: a turn takes the chroma along, and back" {
     assert !siting_known(odd_angle.siting)
 }
 
-test "chroma siting: 10-bit 4:2:0 and 4:2:2 are moved to the left only when they lie elsewhere" {
+test "chroma siting: 10-bit 4:2:0 is moved to the left only when it lies elsewhere" {
     let straight = sited_chain(sited_probe("yuv420p10le", "left"), true)?
     assert !straight.contains("blend=") && straight.contains("in_h_chr_pos=0:in_v_chr_pos=128:out_h_chr_pos=0:out_v_chr_pos=128,format=yuv420p10le,")
     let disc = sited_chain(sited_probe("yuv420p10le", "topleft"), true)?
@@ -339,16 +339,19 @@ test "chroma siting: 10-bit 4:2:0 and 4:2:2 are moved to the left only when they
     // Two steps to the left and one down cannot be made in one.
     let both = sited_chain(sited_probe("yuv420p10le", "bottomleft", "TAG:rotate=180\n"), true)?
     assert both.split(THREE_PARTS).len() == 3 && !both.contains(HALF_EACH)
+    // What is scaled is moved by the scaler.
+    let found = sited_probe("yuv420p10le", "topleft")
+    let small = picture_of(found, Canvas { width: 1280, height: 720, rate: freemix.types.FPS_25, deep: true }, .Missing)
+    assert !small.fits && tight_seat(small).is_empty() && chroma_options(small, false).starts_with(":in_h_chr_pos=0:in_v_chr_pos=0:out_h_chr_pos=0:out_v_chr_pos=128")
+}
+
+test "chroma siting: 10-bit 4:2:2 is moved to the left only when it lies elsewhere" {
     // 4:2:2 has a place across alone. On its side it has become 4:4:4 before.
     let wide = sited_chain(sited_probe("yuv422p10le", "unspecified", "TAG:rotate=180\n"), true)?
     assert wide.contains("setsar=1,format=yuv422p10le,split[ca][cb];[cb]crop=iw-2:ih-0:0:0:exact=1,pad=iw+2:ih+0:2:0,fillborders=left=2:mode=smear[cs];[ca][cs]${HALF_EACH},scale=1920:1080:")
     assert wide.contains("decrease:in_h_chr_pos=0:out_h_chr_pos=0,format=yuv422p10le,")
     assert sited_chain(sited_probe("yuv422p10le", "center"), true)?.contains("fillborders=left=2:mode=smear[cs];[ca][cs]${THREE_PARTS},scale=1920:1080:")
     for turn in ["", "TAG:rotate=90\n"] { assert !sited_chain(sited_probe("yuv422p10le", "unspecified", turn), true)?.contains("blend=") }
-    // What is scaled is moved by the scaler.
-    let found = sited_probe("yuv420p10le", "topleft")
-    let small = picture_of(found, Canvas { width: 1280, height: 720, rate: freemix.types.FPS_25, deep: true }, .Missing)
-    assert !small.fits && tight_seat(small).is_empty() && chroma_options(small, false).starts_with(":in_h_chr_pos=0:in_v_chr_pos=0:out_h_chr_pos=0:out_v_chr_pos=128")
 }
 
 test "chroma siting: an FFmpeg without a filter that the show needs is a missing tool, not bad media" {
