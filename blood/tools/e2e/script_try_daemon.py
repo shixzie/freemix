@@ -5,7 +5,7 @@ from web_daemon import Daemon
 from frame_judge import Frames
 from wasm_daemon import Session, Show, expect, judge, module, pace, passed
 
-TEXT, CUTTER, SPIN, REFUSED, TITLE, ENDS, GUARDED = 1, 2, 3, 4, 5, 6, 7
+TEXT, CUTTER, SPIN, REFUSED, TITLE, ENDS, GUARDED, READS = 1, 2, 3, 4, 5, 6, 7, 8
 
 # Cuts four times with waits, says what it does, then asks for an input that is not there.
 MODULE = """(module
@@ -98,6 +98,9 @@ def main():
     # The first cut is refused by our own transition, independent of daemon timing.
     guarded = "transition fade, 3, 3\nlet ok = try cut 4\nif not ok\nmute 1\nwait 4\ncut 4\nend\n"
     show.script("script", "create", str(GUARDED), "Guarded", "text:" + guarded, "--as-admin")
+    # Reads an overlay that it put there itself, and a mix that this show does not have.
+    reads = "overlay 1, 3\nif overlay 1 == 3\npreview id of overlay 1\nend\nwait 5\nlet other = program 2\n"
+    show.script("script", "create", str(READS), "Reads", "text:" + reads, "--as-admin")
     # A title on Program: a picture that moves by itself would show nothing.
     show.switch("preview", {"input": 5})
     show.switch("cut")
@@ -116,25 +119,28 @@ def main():
     endless = tried(show, SPIN)
     refused = tried(show, REFUSED)
     retry = tried(show, GUARDED)
+    places = tried(show, READS)
     took = time.monotonic() - began
     seen, now = pictures.end(), show.status()
     expect(len(seen) == 1 and seen == start.seen, "the Program picture changed %d times" % (len(seen) - 1))
     expect("journal/journal.log" in before and "project.json" in before, "the files of the project: %s" % sorted(before))
     expect(files(show) == before, "files changed: %s" % sorted(k for k in set(before) | set(files(show)) if before.get(k) != files(show).get(k)))
     expect((now["revision"], now["realized_program"]) == (at["revision"], at["realized_program"]), "the show changed: %s" % now)
-    expect(all(show.run_state(n) == "idle" and not show.log_of(n) for n in range(1, GUARDED + 1)), "a trial left a run or a log")
+    expect(all(show.run_state(n) == "idle" and not show.log_of(n) for n in range(1, READS + 1)), "a trial left a run or a log")
     expect(text["state"] == "done" and commands(text) == [(0, "cut 2"), (12, "cut id 3"), (212, "cut 1")] and text["waits"] == 2, "text: %s" % text)
     expect([r["input"]["id"] for r in text["lines"] if r["kind"] == "command"] == [2, 3, 1] and all(r["input"]["name"] for r in text["lines"] if r["kind"] == "command"),
            "the inputs that the text would take: %s" % text)
     expect(not [r for r in refused["lines"] + retry["lines"] if r.get("verdict") == "refused" and "input" in r], "a refused command names an input: %s %s" % (refused, retry))
     expect(cutter["state"] == "cut" and cutter["issue"] == "rows" and len(cutter["lines"]) == 128 and cutter["unlisted"] == 1, "cutter: %s" % str(cutter)[:600])
-    expect(all(t["unlisted"] == 0 for t in (text, module_ends, endless, refused, retry)), "a short trial says that lines are missing")
+    expect(all(t["unlisted"] == 0 for t in (text, module_ends, endless, refused, retry, places)), "a short trial says that lines are missing")
     expect(endless["state"] == "failed" and endless["issue"].startswith("script_failed:instructions:") and endless["instructions"] > 10**6, "endless: %s" % endless)
     expect([at for at, _ in commands(module_ends)] == [0, 7, 15, 24] and commands(module_ends, "dropped") == [(34, "cut 1")], "the module: %s" % module_ends)
     expect(refused["state"] == "failed" and commands(refused, "dropped") == [(5, "mute 1")] and commands(refused, "refused") == [(5, "preview 99")], "refused: %s" % refused)
     expect(retry["state"] == "done" and commands(retry) == [(0, "transition fade, 3, 3"), (0, "mute 1"), (4, "cut 4")] and
            commands(retry, "refused") == [(0, "cut 4")] and retry["lines"][1].get("code") == "conflict", "guarded trial: %s" % retry)
-    passed("six scripts were tried in %.1f s: revision %d, %d files and %d reads of the Program picture are the same" % (took, at["revision"], len(before), pictures.count))
+    expect(commands(places) == [(0, "overlay 1, 3"), (0, "preview id 3")] and places["state"] == "failed" and
+           places["issue"].startswith("script_failed:runtime:6:"), "a script that reads an overlay and a mix: %s" % places)
+    passed("seven scripts were tried in %.1f s: revision %d, %d files and %d reads of the Program picture are the same" % (took, at["revision"], len(before), pictures.count))
 
     # The same scripts for real, on the same show.
     for script, trial in ((ENDS, module_ends), (TEXT, text)):

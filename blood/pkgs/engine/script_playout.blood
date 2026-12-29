@@ -261,6 +261,26 @@ priv fn finish_script_record(record: ScriptRecord, mut part: ScriptPart, failed:
     if failed { part.dropped = record.actions.clone() } else { part.actions = record.actions.clone() }
 }
 
+/// The place and the ID of what is on a mix or an overlay channel, both 0 when it is no input: nothing, or another mix.
+/// None when the show has no such mix. An overlay channel counts by where it goes: from `overlay` on it shows its input,
+/// from `overlay_off` on it shows none, however long the transition takes.
+priv fn script_bus(show: ShowState, which: freemix.script.Builtin) -> Option<(u32, u64)> {
+    let on: Option<freemix.types.InputId> = match which {
+        .Program => show.current_program(),
+        .Preview => show.current_preview(),
+        .Mix { number, preview } => {
+            let .Some(mix) = show.switcher.mix(number) else { return .None }
+            let source: Option<freemix.switcher.MixSource> = if preview { mix.preview } else { .Some(mix.program) }
+            if source is .Some(.Input(id)) { .Some(id) } else { .None }
+        },
+        .Overlay(channel) => match show.switcher.overlay_channel(channel) {
+            .Some(ch) => if overlay_desk_wanted(ch) { ch.source } else { .None },
+            .None => .None,
+        },
+    }
+    .Some(if on is .Some(id) { (show.input_number(id), id.value) } else { (0u32, 0u64) })
+}
+
 /// The only thing a running script can reach: a copy of the show.
 priv layer ScriptDraftHost(show: ShowState, frame: u64, used: u64, public_only: bool):
     freemix.script.ScriptHost, ScriptDraftDesk {
@@ -280,6 +300,10 @@ priv layer ScriptDraftHost(show: ShowState, frame: u64, used: u64, public_only: 
 
     fn preview_id() -> u64 {
         state.with { mut d => if d.show.current_preview() is .Some(id) { id.value } else { 0u64 } }
+    }
+
+    fn bus(which: freemix.script.Builtin) -> Option<(u32, u64)> {
+        state.with { mut d => script_bus(d.show, which) }
     }
 
     fn act(action: freemix.script.ScriptAction, guarded: bool) -> bool fails { freemix.script.ScriptRefusal } {

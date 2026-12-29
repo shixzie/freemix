@@ -1,0 +1,78 @@
+namespace freemix.script
+
+// The host of these tests gives an input ten times its place as its ID.
+
+priv fn rm_why(source: str) -> str needs { ScriptHost, std.test.Asserts } { mt_failure(mt_report(source, Limits.default())).describe() }
+
+test "script reads: a mix and an overlay channel are read by their number, as a place or as an ID" {
+    provide { ScriptHost.Memory } {
+        ScriptHostControl.configure(3, 4)
+        ScriptHostControl.set_bus(.Mix { number: 1, preview: false }, 3)
+        ScriptHostControl.set_bus(.Mix { number: 2, preview: false }, 5)
+        ScriptHostControl.set_bus(.Mix { number: 2, preview: true }, 6)
+        ScriptHostControl.set_bus(.Mix { number: 16, preview: false }, 0)
+        ScriptHostControl.set_bus(.Overlay(8), 7)
+        let source = "cut program 2\ncut id of program 2\nmute preview 2\nmute id of preview 2\nmute overlay 8\nmute id of overlay 8\npreview program 2 + 1\nif program 1 == program and overlay 1 == 0 and program 16 == 0\ncut 9\nend\nlet kept = id of overlay 8\nif kept == id 70\noverlay 8, program 2\nend"
+        let _ = mt_expect_ok(source, Limits.default())
+        let done: Vec<str> = []
+        for action in ScriptHostControl.actions() { done.push(action.source()) }
+        assert done == ["cut 5", "cut id 50", "mute 6", "mute id 60", "mute 7", "mute id 70", "preview 6", "cut 9", "overlay 8, 5"]
+    }
+}
+
+test "script reads: a number out of range is refused when the script is saved, an empty place is 0 and a mix that is not there stops the run" {
+    provide { ScriptHost.Memory } {
+        for (source, why) in [("let x = program 0", "line 1:17: syntax error: a mix has a number from 1 to 16"),
+            ("let x = preview 17", "line 1:17: syntax error: a mix has a number from 1 to 16"),
+            ("let x = id of program 256", "line 1:23: syntax error: a mix has a number from 1 to 16"),
+            ("let x = overlay 0", "line 1:17: syntax error: an overlay channel has a number from 1 to 8"),
+            ("let x = id of overlay 9", "line 1:23: syntax error: an overlay channel has a number from 1 to 8"),
+            ("let x = overlay", "line 1:9: syntax error: as a value overlay needs its channel, as in overlay 1"),
+            ("let x = id of overlay", "line 1:15: syntax error: as a value overlay needs its channel, as in overlay 1"),
+            ("let x = 1\ncut 1\nlet y = program 2", "line 3:9: runtime error: the show has no mix 2"),
+            ("let y = id of preview 3", "line 1:9: runtime error: the show has no mix 3"),
+            ("let y = id of overlay 4", "line 1:9: runtime error: there is no input on overlay 4, so there is no ID; overlay 4 is 0 then")] {
+            std.r#test.assert_eq(source, rm_why(source), why)
+        }
+        // The number is written out, and it belongs to the word before it.
+        for line in ["let n = 2\nlet x = program n", "let x = program 2 2", "let x = program -1", "let x = overlay (1)", "let x = program \"2\"", "let overlay = 1"] {
+            assert sk_fail(line).0 == .Syntax
+        }
+        let _ = mt_expect_ok("let x = overlay 4\nif x == 0\nmute 1\nend", Limits.default())
+        assert ScriptHostControl.actions().len() == 2
+    }
+}
+
+test "script reads: the text reads the same again, the right is state, and a module's list of functions is as it was" {
+    let source = "let back = id of overlay 1\nif (program 2 == overlay 1)\n  cut id of preview 2\nend\nif (not (back != id of program 16))\n  cut preview 1\nend"
+    assert must_parse(source).format() == source
+    assert must_parse(source).capabilities().words() == ["state", "switch"]
+    for word in ["program 2", "preview 2", "overlay 1"] {
+        assert sk_fail("needs switch\ncut ${word}").0 == .Undeclared(.State)
+        assert sk_fail("needs switch\ncut id of ${word}").0 == .Undeclared(.State)
+        provide { ScriptHost.Memory } {
+            ScriptHostControl.set_bus(.Mix { number: 2, preview: false }, 1)
+            ScriptHostControl.set_bus(.Mix { number: 2, preview: true }, 1)
+            ScriptHostControl.set_bus(.Overlay(1), 1)
+            let denied = run(must_parse("cut ${word}"), Limits.default(), CapabilitySet.of([.Switch]))
+            std.r#test.assert_eq(word, mt_failure(denied).describe(), "line 1:5: not allowed: this run may not use ${word}, which needs state")
+            assert ScriptHostControl.actions().is_empty()
+        }
+    }
+    let reads: Vec<str> = []
+    for call in Call.all() { if call is .Read(_) { reads.push(call.word()) } }
+    assert reads == ["program", "preview"]
+}
+
+test "script reads: a run that waits keeps what it read, and reads anew after the wait" {
+    let source = "let back = id of overlay 1\nwait 3\ncut back\ncut overlay 1"
+    provide { ScriptHost.Memory } {
+        ScriptHostControl.set_bus(.Overlay(1), 3)
+        let first = mt_expect_ok(source, Limits.default())
+        let .Some(waiting) = first.suspension else { assert false; return }
+        assert waiting.state.variables == [("back", ScriptValue.InputId(30))]
+        ScriptHostControl.set_bus(.Overlay(1), 4)
+        let last = resume(must_parse(source), waiting.state, Limits.default())
+        assert last.failure.is_none() && ScriptHostControl.actions() == [pi_cut(30), .Take { input: .Some(.Number(4)), effect: .Cut, frames: 0 }]
+    }
+}

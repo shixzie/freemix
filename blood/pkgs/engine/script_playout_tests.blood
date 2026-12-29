@@ -135,6 +135,35 @@ test "script playout: id of program and id of preview are IDs, and follow what t
         .Take { input: .None, effect: .Cut, frames: 0 }, .Mute { input: .Id(preview.value), muted: true }]
 }
 
+test "script playout: a script reads the other mixes and the overlay channels, and an overlay that leaves is gone at once" {
+    let source = "mute program 2\nmute id of preview 2\noverlay 1, id 3\nmute overlay 1\nmute id of overlay 1\noverlay_off 1\nif overlay 1 == 0\nmute 1\nend\n"
+    let (show, grants) = sp_show([source.clone(), "cut program 3\n", "let a = program 4\n", "let a = program 5\nif a == 0\nif preview 5 == 0\nmute 2\nend\nend\n"])
+    // No input stands at the place of its ID.
+    show = ok(show, .ReorderInputs { inputs: [input4(), input3(), input2(), input1()] }).show
+    show = ok(show, .SetSecondaryMix { number: 2, config: .Some(freemix.model.SecondaryMixConfig {
+        number: freemix.model.MixBankIndex(2), name: "Stage", program: .Input { input: input1() }, preview: .Some(.Input { input: input4() }) }) }).show
+    show = ok(show, .SetSecondaryMix { number: 3, config: .Some(freemix.model.SecondaryMixConfig {
+        number: freemix.model.MixBankIndex(3), name: "Lobby", mode: .OutputOnly, program: .Input { input: input2() }, preview: .None }) }).show
+    let part = sp_part(show, grants, 1, 11)
+    let done: Vec<str> = []
+    for action in part.actions { done.push(action.source()) }
+    assert part.next == .Done
+    assert done == ["mute 4", "mute id 4", "overlay 1, id 3", "mute 2", "mute id 3", "overlay_off 1", "mute 1"]
+    let lobby = sp_part(show, grants, 2, 11)
+    assert lobby.actions.len() == 1 && lobby.actions[0].source() == "cut 3"
+    assert sp_part(show, grants, 3, 11).next == .Fault { detail: "script_failed:runtime:1:9" }
+    // Mix 5 shows mix 2, which is no input, and has no preview.
+    show = ok(show, .SetSecondaryMix { number: 4, config: .Some(freemix.model.SecondaryMixConfig {
+        number: freemix.model.MixBankIndex(4), name: "Four", mode: .OutputOnly, program: .Input { input: input2() }, preview: .None }) }).show
+    show = ok(show, .SetSecondaryMix { number: 5, config: .Some(freemix.model.SecondaryMixConfig {
+        number: freemix.model.MixBankIndex(5), name: "Five", mode: .OutputOnly, program: .Mix { number: freemix.model.MixBankIndex(2) }, preview: .None }) }).show
+    let five = sp_part(show, grants, 4, 11)
+    assert five.next == .Done && five.actions.len() == 1
+    // The script's own numbers are those of the show.
+    assert freemix.script.MAX_SCRIPT_MIX.to_u64() == freemix.model.MAX_MIX_NUMBER
+    assert freemix.script.MAX_SCRIPT_OVERLAY.to_u64() == freemix.switcher.OVERLAY_CHANNEL_COUNT
+}
+
 test "script playout: stopped, unknown and ungranted runs do nothing, and runs share one frame's actions" {
     let (show, grants) = sp_show(["repeat 40\nmute 1\nend\n", "repeat 40\nmute 2\nend\n", "cut 3\n"])
     assert sp_part(show, grants, 1, 11).actions.len() == 40

@@ -1981,6 +1981,13 @@ stored in the project and run on the authority.
   every command that takes an input. A run that waits saves it as `Input` with
   `id`, beside `Number`, `Flag` and `Text`, and the script desk shows it so. A
   module has no such function.
+- `program N` and `preview N` (`N` from 1 to 16) are what mix `N` shows, and
+  `overlay N` (1 to 8) what an overlay channel shows, as places; `id of` before
+  each gives the ID. `N` is a number written out, and one out of range is a
+  syntax error. All need `state`. The place is 0 when nothing is there, when
+  the mix shows another mix, for the Preview of a mix that has none, and for an
+  overlay that is leaving. A mix that the show does not have fails the run. A
+  module has no such function.
 - `event=script_changed` carries `script`, `name`, and `source`;
   `event=script_removed` carries `script`; `event=script_ran` carries
   `script`, `frame`, `actions`, `instructions`, and the desired show state

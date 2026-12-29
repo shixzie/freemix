@@ -17,7 +17,7 @@ namespace freemix.script
 /// A closed set. Every built-in belongs to exactly one.
 @derive(Copy, Eq, Ord, Hash, Show)
 pub enum Capability {
-    /// Read which inputs are on Program and Preview.
+    /// Read which inputs are on Program and Preview of a mix and on the overlay channels.
     State
     /// Let show time pass.
     Wait
@@ -73,6 +73,7 @@ pub enum Call {
     Pause
 }
 
+/// Without the reads that have a number. A module imports from this list, and none of its functions takes one yet.
 pub fn Call.all() -> Vec<Call> {
     let out: Vec<Call> = [Call.Read(Builtin.Program), Call.Read(Builtin.Preview), Call.Pause]
     for verb in Verb.all() { out.push(Call.Act(verb)) }
@@ -82,8 +83,7 @@ pub fn Call.all() -> Vec<Call> {
 pub fn Call.word(call: Call) -> str {
     match call {
         .Act(verb) => verb.word(),
-        .Read(.Program) => "program",
-        .Read(.Preview) => "preview",
+        .Read(which) => which.word(),
         .Pause => "wait",
     }
 }
@@ -91,7 +91,7 @@ pub fn Call.word(call: Call) -> str {
 pub fn Call.capability(call: Call) -> Capability {
     match call {
         .Act(verb) => verb.capability(),
-        .Read(.Program) | .Read(.Preview) => .State,
+        .Read(.Program) | .Read(.Preview) | .Read(.Mix { .. }) | .Read(.Overlay(_)) => .State,
         .Pause => .Wait,
     }
 }
