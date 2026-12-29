@@ -1,0 +1,25 @@
+namespace freemix.protocol
+
+priv fn cropped(crop: Option<AdmissionCrop>) -> AdmissionSource { .Screen { screen: 2, window: "", fps: 30, cursor: true, audio: false, crop } }
+
+test "screen crop: an admission without one is the text it always was, and one with it says size and place" {
+    let plain = r#"{"Screen":{"screen":2,"window":"","fps":30,"cursor":true,"audio":false}}"#
+    assert std.json.encode(cropped(.None)) == plain
+    assert std.json.decode<AdmissionSource>(plain)? == cropped(.None)
+    let part = r#"{"Screen":{"screen":2,"window":"","fps":30,"cursor":true,"audio":false,"crop":{"width":1280,"height":720,"x":100,"y":50}}}"#
+    let some = cropped(.Some(AdmissionCrop { width: 1280, height: 720, x: 100, y: 50 }))
+    assert std.json.encode(some) == part && std.json.decode<AdmissionSource>(part)? == some
+    some.validate()?
+    for bad in [AdmissionCrop { width: 0, height: 720, x: 0, y: 0 }, AdmissionCrop { width: 1280, height: 1, x: 0, y: 0 },
+        AdmissionCrop { width: 65_536, height: 2, x: 0, y: 0 }, AdmissionCrop { width: 2, height: 2, x: 0, y: 65_536 }] {
+        assert (try cropped(.Some(bad)).validate()).is_err()
+    }
+}
+
+test "screen crop: the words of the command line and Studio are read whole or not at all" {
+    let .Some(crop) = admission_crop("1280x720+100+50") else { assert false; return }
+    assert crop == AdmissionCrop { width: 1280, height: 720, x: 100, y: 50 } && crop.text() == "1280x720+100+50"
+    assert admission_crop("65535x2+0+65535").is_some()
+    for bad in ["", "1280x720", "1280x720+100", "1280x720+100+50+1", "1280+100+50", "1280x720x3+1+1", "1280x720+-1+0", "1280x720-1-1", "1x720+0+0", "1280x720+0+65536",
+        " 1280x720+0+0", "99999999999999999999x2+0+0"] { assert admission_crop(bad).is_none() }
+}

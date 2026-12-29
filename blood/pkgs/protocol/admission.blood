@@ -21,6 +21,36 @@ pub struct CameraWishes {
     @std.Json(omit_empty: true) pub scan: Option<freemix.types.ScanMode> = .None
 }
 
+/// The part of a display or window that is shown, in its own pixels from its top left corner.
+@derive(Copy, Eq, Show, std.Json)
+pub struct AdmissionCrop { pub width: u32, pub height: u32, pub x: u32, pub y: u32 }
+
+/// X11 counts in 16 bits. A picture has at least two lines of two pixels.
+priv const MAX_CROP_EDGE: u32 = 65_535
+
+priv fn AdmissionCrop.fits(c: AdmissionCrop) -> bool {
+    c.width >= 2 && c.height >= 2 && c.width <= MAX_CROP_EDGE && c.height <= MAX_CROP_EDGE && c.x <= MAX_CROP_EDGE && c.y <= MAX_CROP_EDGE
+}
+
+/// WIDTHxHEIGHT+X+Y, as X11 writes a place on the screen.
+pub fn AdmissionCrop.text(c: AdmissionCrop) -> str { "${c.width}x${c.height}+${c.x}+${c.y}" }
+
+pub fn admission_crop(text: str) -> Option<AdmissionCrop> {
+    let parts = text.split("+")
+    if parts.len() != 3 { return .None }
+    let size = parts[0].split("x")
+    if size.len() != 2 { return .None }
+    let numbers: Vec<u32> = []
+    for part in [size[0].clone(), size[1].clone(), parts[1].clone(), parts[2].clone()] {
+        let read: Option<u64> = try std.num.parse_u64(part)
+        let .Some(n) = read else { return .None }
+        if n > MAX_CROP_EDGE.to_u64() { return .None }
+        numbers.push(n.to_u32())
+    }
+    let crop = AdmissionCrop { width: numbers[0], height: numbers[1], x: numbers[2], y: numbers[3] }
+    if crop.fits() { .Some(crop) } else { .None }
+}
+
 /// Exactly one kind of source.
 @derive(Eq, Show, std.Json)
 pub enum AdmissionSource {
@@ -37,8 +67,8 @@ pub enum AdmissionSource {
     /// `microphone` may be empty.
     Camera { key: str, width: u32, height: u32, rate_num: u32, rate_den: u32, microphone: str, @std.Json(omit_empty: true) wishes: Option<CameraWishes> = .None }
     Sound { key: str }
-    /// Counts displays from 1. A window wins over the display.
-    Screen { screen: u32, window: str, fps: u32, cursor: bool, audio: bool }
+    /// Counts displays from 1. A window wins over the display. Without `crop` all of it is shown.
+    Screen { screen: u32, window: str, fps: u32, cursor: bool, audio: bool, @std.Json(omit_empty: true) crop: Option<AdmissionCrop> = .None }
     /// One media file, or the media files in one folder.
     Files { path: str }
 }
@@ -136,9 +166,10 @@ pub fn AdmissionSource.validate(s: AdmissionSource) fails { WireError } {
             if width == 0 || height == 0 || width > 16_384 || height > 16_384 || rate_num == 0 || rate_den == 0 { fail bad_admission("mode") }
         }
         .Sound { key } => admission_text(key, "key", MAX_INPUT_SOURCE_BYTES)?
-        .Screen { screen, window, fps, .. } => {
+        .Screen { screen, window, fps, crop, .. } => {
             admission_text(window, "window", 1_024, true)?
             if (screen == 0 && window.trim().is_empty()) || fps == 0 || fps > 240 { fail bad_admission("screen") }
+            if crop is .Some(part) && !part.fits() { fail bad_admission("crop") }
         }
         .Files { path } => if !valid_import_path(path) { fail bad_admission("path") }
     }

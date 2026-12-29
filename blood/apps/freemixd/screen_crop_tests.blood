@@ -1,0 +1,18 @@
+namespace freemixd_main
+
+priv fn crop_kind(text: str) -> Option<freemix.model.InputKind> {
+    admission_kind(.Screen { screen: 0, window: "Deck", fps: 30, cursor: false, audio: false, crop: freemix.protocol.admission_crop(text) })
+}
+
+test "admission: the crop of a window reaches the project and its reader, and two crops of one window are two sources" {
+    let canvas = freemix.live_source.Canvas { width: 640, height: 360, rate: freemix.types.FrameRate { num: 30, den: 1 } }
+    let .Some(.ScreenCapture { config }) = crop_kind("300x200+40+20") else { assert false; return }
+    config.validate()?
+    assert config.crop == .Some(freemix.model.RectMask { x: 40, y: 20, width: 300, height: 200 })
+    let target: freemix.devices.ScreenTarget = .Window(screen_window(8, "Deck"))
+    assert screen_spec(config, target, canvas, false).crop == .Some(freemix.devices.ScreenRegion { x: 40, y: 20, width: 300, height: 200 })
+    // A grant holds for exactly the source that was admitted, so neither input can show the other's part.
+    assert crop_kind("300x200+40+20") == crop_kind("300x200+40+20") && crop_kind("300x200+40+20") != crop_kind("300x200+40+21")
+    let .Some(.ScreenCapture { config: whole }) = crop_kind("") else { assert false; return }
+    assert whole.crop.is_none() && screen_spec(whole, target, canvas, false).crop.is_none() && crop_kind("") != crop_kind("300x200+40+20")
+}

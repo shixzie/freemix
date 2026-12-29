@@ -12,6 +12,9 @@ test "admission: every kind has its words, and an address with a login in it is 
         source: .Camera { key: "cam-1", width: 1920, height: 1080, rate_num: 25, rate_den: 1, microphone: "",
             wishes: .Some(freemix.protocol.CameraWishes { format: .Some(.Mjpeg), scan: .Some(.InterlacedTff) }) } })
     assert adm_words("admit Desk screen 1 30 cursor")? is .Change(.Admit { source: .Screen { screen: 1, cursor: true, audio: false, .. }, .. })
+    assert adm_words("admit Desk screen 1 30 crop=1280x720+100+50 audio")? == .Change(.Admit { version: "check", name: "Desk",
+        source: .Screen { screen: 1, window: "", fps: 30, cursor: false, audio: true, crop: .Some(freemix.protocol.AdmissionCrop { width: 1280, height: 720, x: 100, y: 50 }) } })
+    assert adm_words("admit Deck window Slides 25 crop=640x360+0+0")? is .Change(.Admit { source: .Screen { screen: 0, crop: .Some(_), .. }, .. })
     assert adm_words("admit Guest omt 10.0.0.2:6400")? is .Change(.Admit { source: .Omt { .. }, .. })
     assert parse_source_words(["admit", "Guest", "omt", "sender=STUDIO-2 (Cam 1)"])? == .Change(.Admit { version: "check", name: "Guest", source: .OmtSender { sender: "STUDIO-2 (Cam 1)", address: "" } })
     assert (try parse_source_words(["admit", "Guest", "omt", "sender="])).is_err()
@@ -20,7 +23,7 @@ test "admission: every kind has its words, and an address with a login in it is 
     assert adm_words("admit Clips files /media/today")? is .Change(.Admit { source: .Files { .. }, .. })
     for bad in ["admit Van network srt://u:secret@10.0.0.2:9000", "admit Van network srt://10.0.0.2:9000?passphrase=secret", "admit Clips files today",
         "admit Cam camera key 1280x720@30 format=jpeg", "admit Cam camera key 1280x720@30 scan=i", "admit Cam camera key 1280x720@30 mjpeg",
-        "admit Clips files /media/../etc", "admit Cam camera key 1280", "admit Van", "revoke 0", "revoke", "admit Van browser http://x"] {
+        "admit Desk screen 1 30 crop=1280x720", "admit Desk screen 1 30 crop=1x1+0+0", "admit Desk screen 1 30 crop", "admit Clips files /media/../etc", "admit Cam camera key 1280", "admit Van", "revoke 0", "revoke", "admit Van browser http://x"] {
         assert (try adm_words(bad)) is .Err(e) && !e.message.contains("secret")
     }
 }
@@ -68,4 +71,11 @@ test "admission: the list says which format and scan were chosen for a camera, a
     assert admission_text(cam) == "cam-1 1920x1080@25/1 mic=mic-2"
     cam = .Camera { key: "cam-1", width: 1920, height: 1080, rate_num: 25, rate_den: 1, microphone: "", wishes: .Some(freemix.protocol.CameraWishes { format: .Some(.Yuyv422), scan: .Some(.InterlacedBff) }) }
     assert admission_text(cam) == "cam-1 1920x1080@25/1 format=yuyv422 scan=bff"
+}
+
+test "admission: the list says which part of a display or window was admitted, and nothing where it is all of it" {
+    let desk: freemix.protocol.AdmissionSource = .Screen { screen: 2, window: "", fps: 30, cursor: true, audio: false }
+    assert admission_text(desk) == "display 2 30 fps cursor"
+    desk = .Screen { screen: 0, window: "Slides", fps: 25, cursor: false, audio: true, crop: freemix.protocol.admission_crop("640x360+10+20") }
+    assert admission_text(desk) == "window \"Slides\" 25 fps audio crop=640x360+10+20"
 }

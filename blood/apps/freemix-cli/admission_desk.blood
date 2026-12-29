@@ -15,7 +15,7 @@ pub enum SourceCall {
     Batch { path: str, rows: Vec<freemix.routing.InputListRow> }
 }
 
-pub const SOURCE_DESK_USAGE: str = "source [list] | source files ID | source admit NAME network URL [login=NAME] [listen] [retries=N] | source admit NAME login FILE | source admit NAME omt IP:PORT|sender=NAME | source admit NAME camera KEY WIDTHxHEIGHT@FPS [mic=KEY] [format=yuyv422|uyvy422|nv12|yuv420p|mjpeg|h264] [scan=p|tff|bff] | source admit NAME sound KEY | source admit NAME screen NUMBER FPS [cursor] [audio] | source admit NAME window TITLE FPS [cursor] [audio] | source admit NAME files PATH | source revoke ID | source check ID"
+pub const SOURCE_DESK_USAGE: str = "source [list] | source files ID | source admit NAME network URL [login=NAME] [listen] [retries=N] | source admit NAME login FILE | source admit NAME omt IP:PORT|sender=NAME | source admit NAME camera KEY WIDTHxHEIGHT@FPS [mic=KEY] [format=yuyv422|uyvy422|nv12|yuv420p|mjpeg|h264] [scan=p|tff|bff] | source admit NAME sound KEY | source admit NAME screen NUMBER FPS [cursor] [audio] [crop=WIDTHxHEIGHT+X+Y] | source admit NAME window TITLE FPS [cursor] [audio] [crop=WIDTHxHEIGHT+X+Y] | source admit NAME files PATH | source revoke ID | source check ID"
 pub const INPUT_BATCH_USAGE: str = "input batch FILE"
 
 priv fn source_usage() -> CliUsageError { remote_usage(SOURCE_DESK_USAGE) }
@@ -71,10 +71,18 @@ priv fn admission_words(words: [str]) -> freemix.protocol.AdmissionSource fails 
         "screen" | "window" if words.len() >= 3 => {
             let cursor = false
             let audio = false
-            for word in words[3..] { match word { "cursor" => cursor = true, "audio" => audio = true, _ => fail source_usage() } }
+            let crop: Option<freemix.protocol.AdmissionCrop> = .None
+            for word in words[3..] {
+                if surface_value(word, "crop") is .Some(text) {
+                    crop = freemix.protocol.admission_crop(text)
+                    if crop.is_none() { fail source_usage() }
+                    continue
+                }
+                match word { "cursor" => cursor = true, "audio" => audio = true, _ => fail source_usage() }
+            }
             let fps = remote_number(words[2], "the frame rate", 1, 240)?.to_u32()
-            if words[0] == "screen" { .Screen { screen: remote_number(target, "the screen", 1, 64)?.to_u32(), window: "", fps, cursor, audio } }
-            else { .Screen { screen: 0, window: target, fps, cursor, audio } }
+            if words[0] == "screen" { .Screen { screen: remote_number(target, "the screen", 1, 64)?.to_u32(), window: "", fps, cursor, audio, crop } }
+            else { .Screen { screen: 0, window: target, fps, cursor, audio, crop } }
         }
         _ => fail source_usage(),
     }
@@ -213,7 +221,7 @@ priv fn admission_text(source: freemix.protocol.AdmissionSource) -> str {
             out
         }
         .Sound { key } => remote_clean(key)
-        .Screen { screen, window, fps, cursor, audio } => "${if window.is_empty() { "display ${screen}" } else { "window \"${remote_clean(window)}\"" }} ${fps} fps${if cursor { " cursor" } else { "" }}${if audio { " audio" } else { "" }}"
+        .Screen { screen, window, fps, cursor, audio, crop } => "${if window.is_empty() { "display ${screen}" } else { "window \"${remote_clean(window)}\"" }} ${fps} fps${if cursor { " cursor" } else { "" }}${if audio { " audio" } else { "" }}${if crop is .Some(c) { " crop=${c.text()}" } else { "" }}"
         .Files { path } => remote_clean(path)
     }
 }
@@ -281,6 +289,7 @@ priv fn source_remote_help() -> str {
     out.push("  Whoever may edit inputs then uses it as often as wanted: input add ID NAME admission:ID, or input replace ID admission:ID.\n")
     out.push("  omt sender=NAME looks the name up on the server of --omt-discovery once and keeps the address found there; the same name from elsewhere is refused later.\n")
     out.push("  camera format=WORD takes that packing where the camera has it, on Linux; scan=tff or scan=bff says that its pictures are interlaced, with the top or the bottom field first.\n")
+    out.push("  crop=WIDTHxHEIGHT+X+Y shows only that part of a display or window, in its own pixels from its top left corner.\n")
     out.push("  files admits media inside a folder of --admission-folder; add one with input import ID~-~/PATH.\n")
     out.push("  revoke takes a source away at once: its inputs stay in the show and go dark.\n")
     out.push("  batch reads CSV with the columns id,name,source,category,color, or a JSON list of objects with these names.\n")
