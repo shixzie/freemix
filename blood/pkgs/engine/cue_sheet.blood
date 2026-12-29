@@ -295,12 +295,15 @@ priv fn cue_bound(target: freemix.model.InputTarget, targets: Option<freemix.mod
     .Err(reject_invalid("input", "unbound_target", "this cue's dynamic input was not bound"))
 }
 
+/// The lowest channel that shows nothing. One that a step of this frame has put off is free too, so that a list which
+/// takes one title off and the next one on keeps its channel. One that began to go off earlier is still in the picture.
 priv fn cue_free_channel(show: ShowState) -> Result<u8, freemix.command.Rejection> {
-    let channel = show.free_overlay_channel()
-    if show.switcher.overlays[channel.to_u64() - 1].active {
-        return .Err(reject_conflict("channel", "no_free_overlay", "every overlay channel is in use"))
+    for i in 0..show.switcher.overlays.len() {
+        let ch = show.switcher.overlays[i].clone()
+        let left = ch.automatic is .Some(run) && !run.target_active && run.elapsed_frames == 0
+        if !ch.active || left { return .Ok((i + 1).to_u8()) }
     }
-    .Ok(channel)
+    .Err(reject_conflict("channel", "no_free_overlay", "every overlay channel is in use"))
 }
 
 /// Resolve as each step runs. Earlier steps may have changed another
@@ -336,7 +339,8 @@ priv fn apply_cue_step(mut show: ShowState, command: EngineCommand, mut events: 
     // An input that waits on Preview already is where the step wants it, as for a take.
     if command is .SelectPreview { input } && preview_rests_on(show, input) { return check_input_open(show, input) }
     let record = command is .EditSceneLayer { .. }
-    let _ = reduce_command(mut show, command, mut events, record)?
+    let .Some(step) = overlay_step(show, command)? else { return .Ok(()) }
+    let _ = reduce_command(mut show, step, mut events, record)?
     .Ok(())
 }
 
@@ -360,8 +364,7 @@ priv fn cue_rebind_preview(mut show: ShowState, list: u64, input: freemix.types.
     show.cues[at].targets = .Some(freemix.model.TargetBindings { preview: .Some(input), ..bound })
 }
 
-/// What the operator's Off button sends. The channel goes with its own
-/// transition, and one that is off already refuses the step.
+/// What the operator's Off button sends: the channel goes with its own transition.
 priv fn overlay_off_step(channel: u8) -> EngineCommand {
     .OverlayDesk { edit: OverlayDeskEdit { channel, change: .Off { cut: false } } }
 }
@@ -376,7 +379,8 @@ priv fn cue_saved_command(show: ShowState, action: freemix.model.CueAction, targ
             .Ok(.TakeWithTransition { input: cue_bound(input, targets)?, kind: .Fade, duration_frames }),
         .TitleOn { input } => {
             let id = cue_bound(input, targets)?
-            let shown: Option<u8> = if show.title_by_input(id) is .Some(title) { title.on_air_channel } else { .None }
+            // Where it is on, or still going off.
+            let shown = show.overlay_channel_of(id)
             .Ok(.TitleTake { input: id, channel: if shown is .Some(channel) { channel } else { cue_free_channel(show)? } })
         },
         .TitleOff { input } => .Ok(.TitleOffAir { input: cue_bound(input, targets)? }),

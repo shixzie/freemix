@@ -1,0 +1,164 @@
+namespace freemix.engine
+
+// Cues, shortcuts and scripts put an overlay on and off as the overlay desk does (SW-005). The title of `oot_show` is input
+// 4: 300 ms out and 400 ms in, at 40 ms a frame.
+
+/// The doors: a cue, a shortcut and a script, each with its overlay step (even) and with its title step (odd).
+priv const ODR_DOORS: u64 = 6
+
+/// The title is on channel 2, at rest. Channel 1 is free and set up like it.
+priv fn odr_show(kind: freemix.switcher.OverlayTransitionKind) -> ShowState {
+    let frames: u32 = if kind == .Cut { 1 } else { 12 }
+    ok(oot_show(kind, frames), .ConfigureOverlayTransition { channel: 1, transition: kind, duration_frames: frames }).show
+}
+
+/// Nothing is on, and nothing moves.
+priv fn odr_rest(kind: freemix.switcher.OverlayTransitionKind) -> ShowState {
+    let show = odr_show(kind)
+    assert odk_quiet(mut show, 2, .Off { cut: false }) == "ok"
+    let rest = oot_ticks(show, 40)
+    assert !rest.switcher.overlays[1].active && oot_state(rest) == .OffAir
+    rest
+}
+
+/// The channel that a door puts the title on. The title step of a cue or a shortcut names none and gets the lowest.
+priv fn odr_channel(door: u64) -> u8 { if door == 1 || door == 3 { 1 } else { 2 } }
+
+priv fn odr_by_cue(show: ShowState, actions: Vec<freemix.model.CueAction>) -> ShowState {
+    let next = show.clone()
+    next.cues = restore_cue_sheets(next, [cs_list(1, [cs_cue(1, actions)])], [])
+    let planned = plan_cue(next, 1, .Go { cue: .None }, 10)
+    assert cs_issue(planned) == ""
+    let .Ok(plan) = planned else { return next }
+    plan.show.clone()
+}
+
+priv fn odr_by_key(show: ShowState, actions: Vec<freemix.model.CueAction>) -> ShowState {
+    let out = step(cs_shortcut(show, .Actions { actions }), .FireShortcut { shortcut: 1, frame: 10 })
+    assert cs_refused(out) == "" && out.accepted()
+    out.show
+}
+
+/// Puts the title on, or takes it off, through one door.
+priv fn odr_do(show: ShowState, door: u64, on: bool) -> ShowState {
+    let titled = door % 2 == 1
+    if door >= 4 {
+        let input = freemix.script.InputRef.Number(4u32)
+        let line: freemix.script.ScriptAction = if titled {
+            if on { .TitleOn { input, channel: 2 } } else { .TitleOff(input) }
+        } else {
+            if on { .OverlayOn { channel: 2, input } } else { .OverlayOff { channel: 2 } }
+        }
+        let ran = run_script_actions(show, [line], 10)
+        assert ran.applied == 1 && ran.failure is .None
+        return ran.show
+    }
+    let does: freemix.model.CueAction = if titled {
+        if on { .TitleOn { input: cs_fix(4) } } else { .TitleOff { input: cs_fix(4) } }
+    } else {
+        if on { .Overlay { channel: 2, input: cs_fix(4) } } else { .OverlayOff { channel: 2 } }
+    }
+    if door < 2 { odr_by_cue(show, [does]) } else { odr_by_key(show, [does]) }
+}
+
+/// The overlay desk's own button.
+priv fn odr_hand(show: ShowState, channel: u8, on: bool) -> ShowState {
+    let next = show.clone()
+    let change: OverlayDeskChange = if on { .Take { source: odk_source(4), cut: false } } else { .Off { cut: false } }
+    assert odk_quiet(mut next, channel, change) == "ok"
+    next
+}
+
+/// What of two shows is the same: the switcher, and the titles with their poses.
+priv fn odr_same(a: ShowState, b: ShowState) -> (bool, bool) { (a.switcher == b.switcher, a.titles == b.titles) }
+
+test "overlay doors: on and off are what the overlay desk's own button does, whatever the channel is set up with" {
+    for kind in [freemix.switcher.OverlayTransitionKind.Fade, .Wipe, .Cut] {
+        for door in 0..ODR_DOORS {
+            let channel = odr_channel(door)
+            let at = (channel - 1).to_u64()
+            let rest = odr_rest(kind)
+            let on = odr_do(rest, door, true)
+            assert (kind, door, odr_same(on, odr_hand(rest, channel, true))) == (kind, door, (true, true))
+            assert (kind, door, on.switcher.overlays[at].is_transitioning()) == (kind, door, kind != .Cut)
+            assert oot_state(on) == .In && on.titles[0].on_air_channel == .Some(channel)
+            let shown = oot_ticks(on, 30)
+            let off = odr_do(shown, door, false)
+            assert (kind, door, odr_same(off, odr_hand(shown, channel, false))) == (kind, door, (true, true))
+            // Also on a channel that cuts: it stays until the title has played out.
+            assert (kind, door, off.switcher.overlays[at].active, oot_state(off)) == (kind, door, true, freemix.titles.RuntimeState.Out)
+            // Called back, it goes on from what is seen.
+            let leaving = oot_ticks(off, 3)
+            let back = odr_do(leaving, door, true)
+            assert (kind, door, odr_same(back, odr_hand(leaving, channel, true))) == (kind, door, (true, true))
+            assert back.titles[0].runtime.playback.phase_elapsed_ms == 120
+        }
+    }
+}
+
+test "overlay doors: a step for what is so already changes nothing, while it moves and when it rests" {
+    for kind in [freemix.switcher.OverlayTransitionKind.Fade, .Wipe, .Cut] {
+        for door in 0..ODR_DOORS {
+            for on in [true, false] {
+                let done = odr_do(if on { odr_rest(kind) } else { odr_show(kind) }, door, on)
+                for frames in [0u64, 3, 30] {
+                    let later = oot_ticks(done, frames)
+                    assert (kind, door, on, frames, odr_same(odr_do(later, door, on), later)) == (kind, door, on, frames, (true, true))
+                }
+            }
+        }
+    }
+}
+
+test "overlay doors: a list goes on past a step that has nothing to do" {
+    let rest = odr_rest(.Fade)
+    let steps: Vec<freemix.model.CueAction> = [.OverlayOff { channel: 5 }, .TitleOff { input: cs_fix(4) }, .AudioMute { input: cs_fix(3), muted: true }]
+    for after in [odr_by_cue(rest, steps), odr_by_key(rest, steps)] {
+        assert after.inputs[2].strip.muted && odr_same(after, rest) == (true, true)
+    }
+    let lines: Vec<freemix.script.ScriptAction> = [.OverlayOff { channel: 5 }, .TitleOff(.Number(4u32)), .Mute { input: .Number(3u32), muted: true }]
+    let ran = run_script_actions(rest, lines, 10)
+    assert ran.applied == 3 && ran.failure is .None && ran.show.inputs[2].strip.muted && ran.show.switcher == rest.switcher
+}
+
+test "overlay doors: a step meets the channel as the steps before it have left it" {
+    // Input 4 fades off channel 2, and input 3 comes on there: with the fade, although the channel was on at the press.
+    let show = odr_show(.Fade)
+    let steps: Vec<freemix.model.CueAction> = [.OverlayOff { channel: 2 }, .Overlay { channel: 2, input: cs_fix(3) }]
+    for after in [odr_by_cue(show, steps), odr_by_key(show, steps)] {
+        let ch = after.switcher.overlays[1].clone()
+        assert ch.source == .Some(input3()) && ch.opacity == 0 && overlay_desk_wanted(ch) && ch.is_transitioning()
+    }
+}
+
+test "overlay doors: one title off and the next one on in the same cue keep the channel, and a title that left earlier does not" {
+    let show = odr_show(.Fade)
+    // Input 3 is a title too. Channel 1 is taken.
+    let second = show.titles[0].clone()
+    second.input = input3()
+    second.on_air_channel = .None
+    show.inputs[2].source = .Title
+    show.titles.push(second)
+    show = ok(show, .TakeOverlay { channel: 1, source: input2() }).show
+    let swapped = odr_by_cue(show, [.TitleOff { input: cs_fix(4) }, .TitleOn { input: cs_fix(3) }])
+    assert swapped.titles[1].on_air_channel == .Some(2) && swapped.switcher.overlays[1].source == .Some(input3())
+    let left = oot_ticks(odr_by_cue(show, [.TitleOff { input: cs_fix(4) }]), 3)
+    let next = odr_by_cue(left, [.TitleOn { input: cs_fix(3) }])
+    assert next.titles[1].on_air_channel == .Some(3) && next.switcher.overlays[1] == left.switcher.overlays[1]
+}
+
+test "overlay doors: what the overlay desk refuses is still the plain step, with the refusal that it always had" {
+    // The title is on channel 2 and stays there. It is on channel 1 too, which cuts for it.
+    let show = odr_show(.Fade)
+    let twice = odr_by_cue(show, [.Overlay { channel: 1, input: cs_fix(4) }])
+    assert twice.switcher.overlays[0].opacity == 255 && !twice.switcher.overlays[0].is_transitioning()
+    assert twice.switcher.overlays[1] == show.switcher.overlays[1] && twice.titles[0].on_air_channel == .Some(2)
+    // A closed input is refused where it is on, too.
+    show.inputs[3].lifecycle.closed = true
+    for edit in [freemix.model.CueAction.Overlay { channel: 1, input: cs_fix(4) }, .Overlay { channel: 2, input: cs_fix(4) }] {
+        let out = step(cs_shortcut(show, .Actions { actions: [edit] }), .FireShortcut { shortcut: 1, frame: 10 })
+        assert cs_refused(out) == "input_closed"
+    }
+    let script = run_script_actions(ShowState.demo(), [freemix.script.ScriptAction.OverlayOff { channel: 9 }], 10)
+    assert script.applied == 0 && script.failure is .Some(_)
+}

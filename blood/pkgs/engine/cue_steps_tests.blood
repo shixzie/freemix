@@ -119,7 +119,7 @@ test "cue steps: a take before a selection never puts the old Preview on air" {
 
 test "cue steps: a step that is refused takes back all of its GO, and is told before the GO" {
     let before: Vec<freemix.model.CueAction> = [.Preview { input: cs_fix(3) }, .FadeToBlack { active: true, duration_frames: 5 }]
-    let rows: Vec<(freemix.model.CueAction, str)> = [(.OverlayOff { channel: 5 }, "overlay_off"), (.Preview { input: cs_fix(4) }, "input_closed")]
+    let rows: Vec<(freemix.model.CueAction, str)> = [(.Preview { input: cs_fix(1) }, "preview_equals_program"), (.Preview { input: cs_fix(4) }, "input_closed")]
     for (last, issue) in rows {
         let actions = before.clone()
         actions.push(last.clone())
@@ -135,13 +135,13 @@ test "cue steps: a step that is refused takes back all of its GO, and is told be
         assert cs_refused(pressed) == issue && pressed.show == keyed && pressed.events.is_empty()
     }
     // Behind a wait the GO runs, and the forecast has named the step that then fails.
-    let show = cst_one([.Preview { input: cs_fix(3) }, .Wait { frames: 2 }, .OverlayOff { channel: 5 }])
+    let show = cst_one([.Preview { input: cs_fix(3) }, .Wait { frames: 2 }, .Preview { input: cs_fix(1) }])
     let .Ok(seen) = forecast_cue(show, 1, .None, 10) else { assert false; return }
     let .Some((place, why)) = seen.fault else { assert false; return }
-    assert place.step == 2 && place.frame == 12 && why.fields[0].code == "overlay_off"
+    assert place.step == 2 && place.frame == 12 && why.fields[0].code == "preview_equals_program"
     let real = cs_go(show)?.show
     for frame in 11..=12u64 { cst_frame(mut real, frame) }
-    assert real.cues[0].fault_issue == .Some("overlay_off") && real.current_preview() == .Some(cs_in(3))
+    assert real.cues[0].fault_issue == .Some("preview_equals_program") && real.current_preview() == .Some(cs_in(3))
 }
 
 test "cue steps: the forecast ends where the GO ends, with black and the overlay in it" {

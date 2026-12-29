@@ -177,7 +177,8 @@ pub fn script_action_to_command(
 priv fn apply_script_action(mut show: ShowState, action: freemix.script.ScriptAction, frame: u64, mut events: Vec<EngineEvent>)
     -> Result<(), freemix.command.Rejection> {
     let command = script_action_to_command(show, action, frame)?
-    reduce_command(mut show, command, mut events, false)?
+    let .Some(step) = overlay_step(show, command)? else { return .Ok(()) }
+    reduce_command(mut show, step, mut events, false)?
     .Ok(())
 }
 

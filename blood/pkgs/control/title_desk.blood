@@ -138,18 +138,16 @@ pub fn title_plan(show: freemix.engine.ShowState, cmd: freemix.protocol.TitleCom
             if !updates.is_empty() {
                 commands.push(.SetTitleFields { input, expected_revision: base_revision, fields: updates })
             }
-            commands.push(.TitleTake { input, channel })
+            // With the transition that the channel is set up with, as the overlay desk takes it.
+            let generation: u64 = if show.input_by_id(input) is .Some(row) { row.generation } else { 0 }
+            let taken = overlay_played(show, channel, .Take { source: freemix.engine.OverlayDeskSource { input, generation }, cut: false })
+            commands.push(taken ?? freemix.engine.EngineCommand.TitleTake { input, channel })
             .Ok(ControlCommandPlan { commands })
         },
         .OffAir { .. } => {
             let channel = title_channel(show, input)?
-            // The engine's own off-air clears the channel the title was taken
-            // on. A plain overlay command may since have put the title on
-            // another channel, or another input on that one.
-            if show.titles[index].on_air_channel == .Some(channel) {
-                return .Ok(ControlCommandPlan { commands: [.TitleOffAir { input }] })
-            }
-            .Ok(ControlCommandPlan { commands: [.OverlayOff { channel }] })
+            // The desk lets go of the title whoever put it on the channel.
+            .Ok(ControlCommandPlan { commands: [.OverlayDesk { edit: freemix.engine.OverlayDeskEdit { channel, change: .Off { cut: false } } }] })
         },
         .Animate { out, .. } => .Ok(ControlCommandPlan { commands: [.TitleAnimate { input, out }] }),
     }

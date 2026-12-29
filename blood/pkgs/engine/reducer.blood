@@ -2430,7 +2430,7 @@ pub fn cue_action_to_command(
         }
         .TitleOn { input } => {
             let id = resolve_input_target(show, input, selected)?
-            .Ok(.TitleTake { input: id, channel: show.free_overlay_channel() })
+            .Ok(.TitleTake { input: id, channel: show.overlay_channel_of(id) ?? show.free_overlay_channel() })
         }
         .TitleOff { input } => {
             let id = resolve_input_target(show, input, selected)?

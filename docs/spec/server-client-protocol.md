@@ -5735,8 +5735,9 @@ implementation). Each part adds its sentence here when it lands.
   command of that name with its refusals and needs that command's right. Only
   `Preview` is milder: with a mix at rest, an input that is on Preview already
   is accepted and nothing changes. An
-  overlay goes with its channel's saved transition, and a channel that is off
-  already refuses the step (`overlay_off`) and with it the whole GO. For the
+  overlay comes and goes with its channel's saved transition, as by
+  `OverlayDesk`. A step whose overlay is on or off already as it asks
+  changes nothing, and the GO goes on. For the
   later steps of the same cue or shortcut the target `Preview` is the input
   the step selected. Shortcut summaries and previews of a GO use the steps
   `Preview`, `OverlayOff`, `ToBlack` and `FromBlack`. A previewed step can
