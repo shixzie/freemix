@@ -154,7 +154,7 @@ struct PlacedElement {
     element: Element
     pose: ElementPose
     rect: DrawRect
-    /// Clockwise degrees, from 0 up to 360.
+    /// Clockwise degrees, from 0 to 360. A turn that ends a hair below 0 gives 360 itself, drawn like any other turn.
     angle: f64
 }
 
