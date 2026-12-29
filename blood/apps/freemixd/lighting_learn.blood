@@ -1,0 +1,87 @@
+namespace freemixd_main
+
+// Channels that a desk has taught are written into the grant file, in place of `learn`. A worker of its own does it, so
+// that a slow disk holds up neither the lights nor the blackout gate.
+
+/// The grant file, and what was last read from it or written to it.
+priv struct LightingSaved {
+    path: str
+    text: str
+}
+
+/// A learned channel, by the place of its control in the file. From zero on.
+@derive(Copy, Eq, Show)
+pub struct LightingLearned {
+    port: u64
+    row: u64
+    control: u64
+    universe: u64
+    coarse: u64
+}
+
+priv fn lighting_learns(doc: LightingFile) -> bool {
+    doc.ports.any { port => port.receive.any { row => row.controls.any { c => c.channel.learn } } }
+}
+
+/// The file with this channel in place of `learn`. Everything else in it stays as somebody wrote it. None when the
+/// result would not say exactly that.
+priv fn lighting_with(text: str, found: LightingLearned) -> Option<str> {
+    (try lighting_rewritten(text, found)).ok() ?? Option<str>.None
+}
+
+priv fn lighting_rewritten(text: str, found: LightingLearned) -> Option<str> fails { std.json.Bad } {
+    let doc = std.json.decode<LightingFile>(text)?
+    let wanted = doc.ports[found.port].receive[found.row].controls[found.control].channel
+    if !wanted.learn { return .None }
+    wanted.learn = false
+    wanted.coarse = .Some(found.coarse)
+    let owned = std.bytes.of_str(text)
+    let bytes = owned.view_of()
+    let whole = std.json.Cursor.new(bytes)
+    let row = whole.field("ports")?.index(found.port)?.field("receive")?.index(found.row)?
+    let channel = row.field("controls")?.index(found.control)?.field("channel")?
+    let raw = channel.raw()?
+    // Only white space can stand between the cursor and its value.
+    let from = std.bytes.find(bytes, channel.offset(), bytes.len, raw)
+    if from + raw.len > bytes.len { return .None }
+    let fine: str = if wanted.fine is .Some(slot) { ", \"fine\": ${slot}" } else { "" }
+    let head: view str = text[0..from]
+    let tail: view str = text[from + raw.len..text.len()]
+    let next = "${head}{\"coarse\": ${found.coarse}${fine}}${tail}"
+    let again = std.json.decode<LightingFile>(next)?
+    if again.ports[found.port].receive[found.row].controls[found.control].channel != wanted { return .None }
+    .Some(next)
+}
+
+/// Writes what was learned, and says for each channel whether it is saved. What is not saved still works until the
+/// daemon ends.
+priv fn lighting_save(mut saved: LightingSaved, found: [LightingLearned]) needs { std.sys.Fs, std.sys.Stdio } {
+    for one in found {
+        let place = "universe ${one.universe} control ${one.control + 1}"
+        let ended: freemix.persistence.Replaced = .Failed
+        if lighting_with(saved.text, one) is .Some(next) {
+            ended = freemix.persistence.replace_unchanged(saved.path, std.bytes.of_str(saved.text), std.bytes.of_str(next))
+            if ended == .Done { saved.text = next.clone() }
+        }
+        let why = match ended {
+            .Done => {
+                std.sys.Stdio.eprintln("freemixd: lighting ${place}: channel ${one.coarse} is saved in the lighting file")
+                continue
+            },
+            .Changed => "somebody changed the lighting file meanwhile",
+            .Failed => "the lighting file could not be written",
+        }
+        std.sys.Stdio.eprintln("freemixd: lighting ${place}: channel ${one.coarse} is not saved, because ${why}. It works until the daemon ends. To keep it, write \"coarse\": ${one.coarse} in place of \"learn\": true")
+    }
+}
+
+/// Ends with the queue, after a last look at it.
+priv fn lighting_save_worker(learn: Option<LightingSaved>) needs { LightingQueue, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let .Some(given) = learn else { return }
+    let saved = given.clone()
+    while !LightingQueue.closed() {
+        let found = LightingQueue.to_save()
+        if found.is_empty() { std.sys.Clock.sleep(std.time.millis(100)) } else { lighting_save(mut saved, found) }
+    }
+    lighting_save(mut saved, LightingQueue.to_save())
+}

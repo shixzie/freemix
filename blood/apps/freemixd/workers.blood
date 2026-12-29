@@ -18,7 +18,7 @@ namespace freemixd_main
 @derive(Copy, Eq, Show)
 priv enum CrewLane {
     Camera, Uvc(u64), Direct, Publisher, Progress, Scripts, Inputs, Images, Stingers, Titles, Rooms, Grades,
-    Luts, FirstTrial, SecondTrial, Decks, GuestPictures, Phones, Imports, Lighting, Visuals
+    Luts, FirstTrial, SecondTrial, Decks, GuestPictures, Phones, Imports, Lighting, LightingFile, Visuals
 }
 
 priv struct CrewPlan {
@@ -56,6 +56,7 @@ priv fn crew_lanes(plan: CrewPlan) -> Vec<CrewLane> {
     if plan.sockets.is_some() { lanes.push(.Phones) }
     if plan.imports { lanes.push(.Imports) }
     if plan.lighting.run != 0 { lanes.push(.Lighting) }
+    if plan.lighting.learn.is_some() { lanes.push(.LightingFile) }
     if !plan.visuals.is_empty() { lanes.push(.Visuals) }
     lanes
 }
@@ -72,7 +73,7 @@ priv fn crew_watch(lane: CrewLane) -> DaemonWorker {
         .Titles | .Rooms | .Grades => .Preview,
         .Luts | .FirstTrial | .SecondTrial | .Decks | .Imports => .Import,
         .GuestPictures | .Phones => .Guest,
-        .Lighting => .Lighting,
+        .Lighting | .LightingFile => .Lighting,
         .Visuals => .Visuals,
     }
 }
@@ -99,6 +100,7 @@ priv fn crew_problem(lane: CrewLane) -> (str, str) {
         .GuestPictures => ("guest picture worker failed", ""),
         .Phones => ("guest SIP worker failed", ""),
         .Lighting => ("lighting worker failed", "check the lighting grant and fixture blackout"),
+        .LightingFile => ("lighting file writer failed", ""),
         .Visuals => ("visual effects worker failed", "visual effects worker did not shut down cleanly"),
     }
 }
@@ -135,6 +137,7 @@ priv fn crew_lane(lane: CrewLane, plan: CrewPlan, guest_returns: freemix.guest_m
         .Decks => provide { std.sys.Env.Snapshot, freemix.process.Processes.Posix, freemix.live_sink.Volume.Posix } { deck_worker(plan.root, plan.decks, converter_wall()) },
         .GuestPictures => guest_picture_worker(),
         .Lighting => { return lighting_worker(plan.lighting) },
+        .LightingFile => lighting_save_worker(plan.lighting.learn),
         .Visuals => { return freemix.live_effects.serve(plan.visuals.clone()) },
         .Phones => {
             if plan.sockets is .Some(sockets) {

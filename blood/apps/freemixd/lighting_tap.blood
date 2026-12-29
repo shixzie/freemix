@@ -187,6 +187,9 @@ pub shareable service LightingQueue default LightingQueue.Off {
     /// Nobody stands behind these orders any more. One that the show already took cannot be called back.
     fn withdraw(device: u64)
     fn troubles() -> Vec<str>
+    /// A control was taught its channel. It waits for the worker that writes the file.
+    fn learned(one: LightingLearned)
+    fn to_save() -> Vec<LightingLearned>
     /// What the worker tells `stats`, whole each time.
     fn report(move rows: Vec<freemix.protocol.StatisticsRow>)
     /// The last report, once.
@@ -213,6 +216,8 @@ pub layer LightingQueue.Off: LightingQueue {
     fn offer(move _orders: Vec<freemix.automation.SurfaceOrder>, now_ms: u64) {}
     fn withdraw(device: u64) {}
     fn troubles() -> Vec<str> { [] }
+    fn learned(one: LightingLearned) {}
+    fn to_save() -> Vec<LightingLearned> { [] }
     fn report(move _rows: Vec<freemix.protocol.StatisticsRow>) {}
     fn rows() -> Option<Vec<freemix.protocol.StatisticsRow>> { .None }
     fn take() -> Option<LightingImage> { .None }
@@ -257,6 +262,8 @@ priv struct LightingMailbox {
     /// Refused levels the operator was told of, and what is still to be told.
     told: Vec<(bool, freemix.automation.SurfaceFader)> = []
     troubles: Vec<str> = []
+    /// At most one for each granted control.
+    learned: Vec<LightingLearned> = []
     rows: Option<Vec<freemix.protocol.StatisticsRow>> = .None
 }
 
@@ -541,6 +548,8 @@ pub layer LightingQueue.Live: LightingQueue {
     }
 
     fn troubles() -> Vec<str> { state.with { mut s => std.mem.take(mut s.troubles) } }
+    fn learned(one: LightingLearned) { state.with { mut s => s.learned.push(one) } }
+    fn to_save() -> Vec<LightingLearned> { state.with { mut s => std.mem.take(mut s.learned) } }
     fn report(move rows: Vec<freemix.protocol.StatisticsRow>) { state.with { mut s => s.rows = .Some(move rows) } }
     fn rows() -> Option<Vec<freemix.protocol.StatisticsRow>> { state.with { mut s => s.rows.take() } }
     fn take() -> Option<LightingImage> { state.with { mut s => s.image.take() } }

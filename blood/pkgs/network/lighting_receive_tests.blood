@@ -23,7 +23,7 @@ test "vj lighting: unicast protocol and universe reject duplicate slots and inva
     }
     let fixed = LightingChannel { coarse: .Some(1) }
     assert (try LightingReceiver.new(.Sacn, 1, [fixed, fixed])).is_err()
-    assert (try LightingReceiver.new(.ArtNet, 1, [fixed, LightingChannel { learn: true }])).is_err()
+    assert (try LightingReceiver.new(.ArtNet, 1, [fixed, LightingChannel { learn: true, fine: .Some(1) }])).is_err()
     assert (try LightingReceiver.new(.ArtNet, 0, [fixed])).is_err()
     let bytes = lighting_sample().encode()?
     assert (try LightingProtocol.ArtNet.parse(bytes.view_of())).is_err()
@@ -81,4 +81,35 @@ test "vj lighting: a learn gesture consumes the coarse and fine turns without fi
     assert bad.offer(received_art(2, 1, 2), 2)
     assert bad.poll(2) == [LightingEvent.Ambiguous { index: 0 }].to_vec()
     assert bad.offer(received_art(3, 2, 2), 3) && bad.poll(3).is_empty()
+}
+
+priv fn learned_art(seq: u8, slots: [u8]) -> LightingPacket {
+    .Art(ArtDmx { physical: 1, sequence: seq, levels: DmxLevels { universe: 1, slots: slots.to_vec() } })
+}
+
+test "vj lighting: controls learn one after another, and never a channel that another control has" {
+    let learn = LightingChannel { learn: true }
+    let r = LightingReceiver.new(.ArtNet, 1, [learn, LightingChannel { coarse: .Some(1) }, learn])?
+    assert r.offer(learned_art(1, [0, 0, 0, 0]), 1) && r.poll(1).is_empty()
+    // The fixed control works meanwhile and is not taken for the gesture.
+    assert r.offer(learned_art(2, [9, 0, 0, 0]), 2)
+    assert r.poll(2) == [LightingEvent.Change { index: 1, previous: 0, value: 9, top: 255 }].to_vec()
+    assert r.offer(learned_art(3, [20, 0, 7, 0]), 3)
+    assert r.poll(3) == [LightingEvent.Learned { index: 0, coarse: 3 }, LightingEvent.Change { index: 1, previous: 9, value: 20, top: 255 }].to_vec()
+    // The next one begins with the next frame. The channel just learned moves its own control only.
+    assert r.offer(learned_art(4, [20, 0, 8, 0]), 4)
+    assert r.poll(4) == [LightingEvent.Change { index: 0, previous: 7, value: 8, top: 255 }].to_vec()
+    assert r.offer(learned_art(5, [20, 0, 9, 5]), 5)
+    assert r.poll(5) == [LightingEvent.Change { index: 0, previous: 8, value: 9, top: 255 }, LightingEvent.Learned { index: 2, coarse: 4 }].to_vec()
+    assert r.offer(learned_art(6, [20, 0, 9, 6]), 6)
+    assert r.poll(6) == [LightingEvent.Change { index: 2, previous: 5, value: 6, top: 255 }].to_vec()
+}
+
+test "vj lighting: an ambiguous gesture binds nothing, also not to the control behind it" {
+    let learn = LightingChannel { learn: true }
+    let r = LightingReceiver.new(.ArtNet, 1, [learn, learn])?
+    assert r.offer(learned_art(1, [0, 0]), 1) && r.poll(1).is_empty()
+    assert r.offer(learned_art(2, [1, 1]), 2) && r.poll(2) == [LightingEvent.Ambiguous { index: 0 }].to_vec()
+    assert r.offer(learned_art(3, [2, 1]), 3) && r.poll(3).is_empty()
+    assert r.offer(learned_art(4, [3, 1]), 4) && r.poll(4).is_empty()
 }

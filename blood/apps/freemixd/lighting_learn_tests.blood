@@ -1,0 +1,63 @@
+namespace freemixd_main
+
+// Written by hand, with spaces and orders of its own.
+priv const LN_FILE: str = "{\n  \"version\": 1,\n  \"ports\": [\n    {\"protocol\": \"ArtNet\", \"bind\": \"127.0.0.1:6454\", \"peer\": \"127.0.0.1:6455\", \"receive\": [\n      {\"universe\": 20, \"controls\": [\n        {\"channel\": {\"coarse\": 1}, \"target\": \"blackout\"},\n        {\"channel\": { \"learn\": true, \"fine\": 9 }, \"target\": \"gain.master\"},\n        {\"target\": \"mute.master\", \"channel\":   {\"learn\": true}}]}]}]}\n"
+priv const LN_PATH: str = "/etc/fm/desk.json"
+
+priv fn ln_found(control: u64, coarse: u64) -> LightingLearned { LightingLearned { port: 0, row: 0, control, universe: 20, coarse } }
+
+priv fn ln_read() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(LN_PATH)? }
+
+test "lighting learn: a learned channel takes the place of learn, and nothing else in the file changes" {
+    let .Some(first) = lighting_with(LN_FILE, ln_found(1, 8)) else { assert false; return }
+    assert first == std.text.replace(LN_FILE, "{ \"learn\": true, \"fine\": 9 }", "{\"coarse\": 8, \"fine\": 9}")
+    let .Some(both) = lighting_with(first, ln_found(2, 3)) else { assert false; return }
+    assert both == std.text.replace(first, "{\"learn\": true}", "{\"coarse\": 3}")
+    let doc = std.json.decode<LightingFile>(both)?
+    assert !lighting_learns(doc) && lighting_learns(std.json.decode<LightingFile>(LN_FILE)?)
+    // One with a channel of its own is never written over.
+    assert lighting_with(both, ln_found(2, 4)).is_none() && lighting_with(LN_FILE, ln_found(0, 4)).is_none()
+    assert lighting_with("{", ln_found(1, 8)).is_none()
+}
+
+test "lighting learn: what was learned is in the file afterwards, but never over somebody's own change" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/etc/fm")?
+        std.sys.Fs.write_atomic(LN_PATH, std.bytes.of_str(LN_FILE))?
+        let saved = LightingSaved { path: LN_PATH, text: LN_FILE }
+        lighting_save(mut saved, [ln_found(1, 8), ln_found(2, 3)])
+        let kept = ln_read()?
+        assert kept == saved.text && !kept.contains("learn")
+        assert std.sys.Stdio.Capture.stderr_text()? == "freemixd: lighting universe 20 control 2: channel 8 is saved in the lighting file\nfreemixd: lighting universe 20 control 3: channel 3 is saved in the lighting file\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        let mine = "${LN_FILE} "
+        std.sys.Fs.write_atomic(LN_PATH, std.bytes.of_str(mine))?
+        let old = LightingSaved { path: LN_PATH, text: LN_FILE }
+        lighting_save(mut old, [ln_found(2, 3)])
+        assert ln_read()? == mine && old.text == LN_FILE
+        assert std.sys.Stdio.Capture.stderr_text()? == "freemixd: lighting universe 20 control 3: channel 3 is not saved, because somebody changed the lighting file meanwhile. It works until the daemon ends. To keep it, write \"coarse\": 3 in place of \"learn\": true\n"
+    }
+}
+
+test "lighting learn: the desk's gesture reaches the writer with the control's place, also after the queue has closed" {
+    let doc = std.json.decode<LightingFile>(LN_FILE)?
+    doc.ports.push(doc.ports[0].clone())
+    doc.ports[1].bind = "127.0.0.1:6464"
+    doc.ports[1].peer = "127.0.0.1:6465"
+    doc.ports[1].receive[0].universe = 21
+    let plan = lighting_plan(doc, rend_project()?, [], .None)?
+    assert plan.ports[1].desks[0].row == (1, 0)
+    let peer = std.sys.SocketAddr.localhost(6_465)
+    provide { std.sys.Stdio.Capture, LightingQueue.Live } {
+        // The coarse channel 4 moves first, then the fine one that the file names.
+        for i in 0..3u64 {
+            let slots: Vec<u8> = [0, 0, 0, if i > 0 { 5 } else { 0 }, 0, 0, 0, 0, if i > 1 { 6 } else { 0 }, 0]
+            let packet = freemix.network.ArtDmx { sequence: (i + 1).to_u8(), physical: 0, levels: freemix.network.DmxLevels { universe: 21, slots: move slots } }
+            assert lighting_datagram(mut plan.ports[1], peer, packet.encode()?, 10 * (i + 1))
+            let _ = lighting_controls(mut plan.ports, 10 * (i + 1))
+        }
+        LightingQueue.close()
+        assert LightingQueue.to_save() == [LightingLearned { port: 1, row: 0, control: 1, universe: 21, coarse: 4 }].to_vec()
+        assert LightingQueue.to_save().is_empty()
+    }
+}

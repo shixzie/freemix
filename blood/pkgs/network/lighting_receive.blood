@@ -79,9 +79,7 @@ pub fn LightingReceiver.new(protocol: LightingProtocol, universe: u64, channels:
     let watches: Vec<LightingWatch> = []
     let used: Vec<u64> = []
     for row in channels {
-        // A learn gesture occupies its universe until resolved. Do not
-        // silently bind an already-live action to the same channel.
-        if row.learn == row.coarse.is_some() || (row.learn && channels.len() != 1) { fail DmxError.Slots }
+        if row.learn == row.coarse.is_some() { fail DmxError.Slots }
         for slot in [row.coarse, row.fine] {
             if slot is .Some(n) {
                 if n == 0 || n > 512 || used.contains(n) { fail DmxError.Slots }
@@ -190,14 +188,33 @@ priv fn lighting_learn(mut w: LightingWatch, frame: Option<DmxLevels>, index: u6
     .None
 }
 
+/// The frame without the channels that the other controls have, so that none of them is learned a second time.
+priv fn lighting_unused(watches: [LightingWatch], index: u64, frame: Option<DmxLevels>) -> Option<DmxLevels> {
+    let .Some(levels) = frame else { return .None }
+    let out = levels.clone()
+    for i in 0..watches.len() {
+        if i == index { continue }
+        let coarse: u64 = if watches[i].binding is .Some(binding) { binding.coarse } else { 0 }
+        let fine: u64 = if watches[i].width is .Sixteen(slot) { slot } else { 0 }
+        for n in [coarse, fine] { if n > 0 && n <= out.slots.len() { out.slots[n - 1] = 0 } }
+    }
+    .Some(move out)
+}
+
+/// Controls learn one after another, in the order of the grant. One that was ambiguous stops those behind it: the
+/// next gesture may still be meant for it.
 pub fn LightingReceiver.poll(mut r: LightingReceiver, now_ms: u64) -> Vec<LightingEvent> {
     let out: Vec<LightingEvent> = []
     if now_ms < r.now_ms { return [] }
     let frame = lighting_signal(mut r, now_ms)
     if frame.is_none() { return [] }
+    let learning = false
     for index in 0..r.watches.len() {
         let .Some(binding) = r.watches[index].binding else {
-            if lighting_learn(mut r.watches[index], frame, index) is .Some(event) { out.push(event) }
+            if learning { continue }
+            learning = true
+            let unused = lighting_unused(r.watches, index, frame)
+            if lighting_learn(mut r.watches[index], unused, index) is .Some(event) { out.push(event) }
             continue
         }
         let raw = binding.read(frame)

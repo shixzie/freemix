@@ -56,12 +56,15 @@ priv fn lighting_order(target: LightingTarget, device: u64, previous: u16, value
 
 /// Tells what one desk's controls have learned, and adds the orders of those that have moved.
 priv fn lighting_events(mut desk: LightingDesk, place: u64, now_ms: u64, mut changes: Vec<freemix.automation.SurfaceOrder>)
-    needs { std.sys.Stdio } {
+    needs { std.sys.Stdio, LightingQueue } {
     let universe = desk.receiver.universe
     for event in desk.receiver.poll(now_ms) {
         match event {
-            .Learned { index, coarse } =>
-                std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} learned channel ${coarse}"),
+            .Learned { index, coarse } => {
+                std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} learned channel ${coarse}")
+                let (port, row) = desk.row
+                LightingQueue.learned(LightingLearned { port, row, control: index, universe, coarse })
+            },
             .Ambiguous { index } =>
                 std.sys.Stdio.eprintln("freemixd: lighting universe ${universe} control ${index + 1} ambiguous, disarmed"),
             .Change { index, previous, value, top } => {

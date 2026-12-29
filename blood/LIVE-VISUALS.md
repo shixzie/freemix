@@ -329,6 +329,22 @@ a fresh low signal and returns to dark when that signal disappears.
 An sACN source is lost after 2.5 s without a packet. An Art-Net source is
 lost after 10 s, because Art-Net lets a desk at rest repeat its levels only
 about every 4 s. Until then the gate stays as the desk left it.
+
+A control with `"learn": true` in place of `"coarse"` takes the channel that
+you move at the desk. The daemon then writes the channel into the lighting
+file, and nothing else in that file changes. So the next start knows it, and
+learning needs no second visit. The daemon's standard error says that the
+channel is saved, or why not and what to write by hand: the daemon needs the
+right to write the file and its folder, and it never writes over a change
+that somebody made meanwhile. Several controls of a universe learn one after
+another, in the order of the file, each starting with the first packet
+after the one before it. A channel that another control has is never learned
+again. Move one channel only: if two move at once the control learns
+nothing, and it and those behind it wait for the next start of the daemon.
+To learn a control anew, write `"learn": true` again. To teach it is to
+trust the network at that moment: whoever can send as the desk can teach a
+wrong channel, though never another target.
+
 While a source is present, the last position of each granted fader and
 mute reaches the mixer, also when somebody else edits the show or its
 disk is slow. If a person sets the same fader or mute after the desk did,
