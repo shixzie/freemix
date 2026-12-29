@@ -35,7 +35,7 @@ priv fn trigger_list_frames(ms: u64, rate: freemix.types.FrameRate) -> u64 {
 
 priv fn trigger_list_clip(slot: ShowMediaList, rate: freemix.types.FrameRate) -> TriggerClip {
     let out = TriggerClip {
-        input: slot.input, cue: slot.cue_generation, active: slot.playing && !slot.ended, ended: slot.ended,
+        input: slot.input, cue: slot.cue_generation, item: slot.list.active, active: slot.playing && !slot.ended, ended: slot.ended,
         loops: 0, elapsed: 0, length: 0, complete: false, list: true, placed: false, gave_way: slot.gave_way,
     }
     let .Some(at) = slot.timing else { return out }
@@ -54,6 +54,26 @@ priv fn trigger_list_over(before: TriggerClip) -> TriggerClip {
     let out = before
     out.over = true
     out
+}
+
+/// Signals that are left free for matches: a full watch gives up what waits.
+priv const TRIGGER_MISSED_ROOM: u64 = 128
+
+/// Tells which rules waited in vain for a time in the item that is over at `last`. An operator who leaves an item early
+/// knows why its times did not come, so only its own end counts.
+priv fn InputTriggerWatch.item_over(mut watch: InputTriggerWatch, show: ShowState, last: TriggerClip) {
+    for i in 0..watch.rules.len() {
+        let rule = watch.rules[i].clone()
+        if !watch.bound[i] || rule.input != last.input || watch.signals.len() >= TRIGGER_MISSED_ROOM { continue }
+        let missed = match rule.event {
+            .PlaybackRemaining { frames } => !last.complete || frames.to_u64() >= last.length,
+            .PlaybackTime { frames } => frames.to_u64() > last.elapsed,
+            _ => false,
+        }
+        if missed && trigger_gate_open(show, rule) {
+            watch.push(.Missed { rule: rule.id, input: last.input, item: last.item, known: last.complete || rule.event is .PlaybackTime { .. } })
+        }
+    }
 }
 
 /// The list, if it has left the item with this cue.

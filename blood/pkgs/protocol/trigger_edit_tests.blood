@@ -109,3 +109,17 @@ test "guest triggers: new events and places survive the wire, bad places are ref
     let gated = TriggerEditRule { while_in: .Some(.Program), ..tep_rule(1) }
     assert trigger_edit_fingerprint([gated]) != trigger_edit_fingerprint([tep_rule(1)])
 }
+
+test "trigger edit: an armed rule says how many items it missed, and any other says nothing" {
+    let sheet = tep_sheet([tep_rule(1, .PlaybackRemaining { frames: 9 })])
+    assert !std.json.encode(sheet).contains("missed")
+    sheet.rows[0].state = .Armed
+    sheet.rows[0].missed = .Some(4)
+    sheet.validate()?
+    assert std.json.encode(sheet).contains("\"missed\":4") && std.json.decode<TriggerEditSheet>(std.json.encode(sheet))? == sheet
+    sheet.rows[0].missed = .Some(0)
+    assert (try sheet.validate()).is_err()
+    sheet.rows[0].missed = .Some(1)
+    sheet.rows[0].state = .Held
+    assert (try sheet.validate()).is_err()
+}

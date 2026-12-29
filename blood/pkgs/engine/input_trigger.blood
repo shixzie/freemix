@@ -23,6 +23,9 @@ pub enum InputTriggerSignal {
     Hit { rule: u64, input: freemix.types.InputId, generation: u64, frame: u64, depth: u64, cue: Option<u64> = .None }
     /// The state that a `while_active` rule waits on has ended.
     Ended { rule: u64 }
+    /// An item of a media list was played to its end, and the time that this rule waits for never came in it. `known` is
+    /// false if nobody knew how long the item is.
+    Missed { rule: u64, input: freemix.types.InputId, item: u32, known: bool }
     /// The project was replaced. Nothing that is still waiting belongs to it.
     Reset
 }
@@ -43,6 +46,8 @@ pub enum InputTriggerLaunchIssue {
 priv struct TriggerClip {
     input: freemix.types.InputId
     cue: u64
+    /// Of a media list.
+    item: u32 = 0
     active: bool
     ended: bool
     loops: u64
@@ -421,6 +426,7 @@ pub fn InputTriggerWatch.observe_media(mut watch: InputTriggerWatch, show: ShowS
         if before.cue != after.cue {
             if after.list && before.active && after.gave_way == .Some(before.cue) {
                 watch.report(show, frame, .Clip { before, after: trigger_list_over(before), completed: false })
+                watch.item_over(show, before)
             }
             continue
         }
@@ -434,6 +440,7 @@ pub fn InputTriggerWatch.observe_media(mut watch: InputTriggerWatch, show: ShowS
         if after.ended || after.elapsed > before.elapsed || after.loops != before.loops {
             watch.report(show, frame, .Clip { before, after, completed: after.ended })
         }
+        if after.list && after.ended { watch.item_over(show, after) }
     }
     watch.clips = move now
 }

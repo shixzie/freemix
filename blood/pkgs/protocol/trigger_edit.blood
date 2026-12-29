@@ -217,6 +217,8 @@ pub struct TriggerEditRow {
     pub state: TriggerEditState
     /// Why it cannot be armed, as a token.
     pub issue: Option<str> = .None
+    /// Items of a media list that ended without the time it waits for, since it was armed. Left out while there is none.
+    @std.Json(omit_empty: true) pub missed: Option<u32> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -294,6 +296,7 @@ pub fn TriggerEditSheet.validate(sheet: TriggerEditSheet) fails { WireError } {
         let row = sheet.rows[i]
         row.rule.validate()?
         if row.issue is .Some(issue) && !trigger_issue_is_valid(issue) { fail bad_trigger("issue") }
+        if row.missed is .Some(count) && (count == 0 || !(row.state is .Armed | .Stopped)) { fail bad_trigger("missed") }
         if (row.state is .Disabled) == row.rule.enabled { fail bad_trigger("state") }
         if row.rule.rule == sheet.next_rule { fail bad_trigger("next_rule") }
         for j in 0..i { if sheet.rows[j].rule.rule == row.rule.rule { fail bad_trigger("rules") } }

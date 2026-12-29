@@ -224,3 +224,26 @@ test "trigger authority list: a Next that is due after the list went on belongs 
         assert itl_item(core) == 2 && core.input_triggers.pending_len() == 0 && itl_fired(core) == [0]
     }
 }
+
+test "trigger authority list: a rule that an item is too short for says so once in the log and counts every item" {
+    provide { CueClockTestHost } {
+        let core = itl_core()?
+        // Rule 1 waits 3 frames from the start and rule 2 two before the end. Item 1 has two frames.
+        itl_play(mut core, 1, 2, .Some(66))
+        assert itl_leave(mut core, "a")
+        let said: Vec<str> = []
+        let frame = core.now_frame + 1
+        let tick = tick_control_in_place(mut core, frame, (frame - 1000) * 100 / 3)
+        for note in tick.diagnostics { if note is .RefusedWork { detail, .. } { said.push(detail.clone()) } }
+        assert said == ["input trigger 1 did not act in item 1 of input 2: the item is too short for its time. The Triggers page counts the next ones",
+            "input trigger 2 did not act in item 1 of input 2: the item is too short for its time. The Triggers page counts the next ones"]
+        assert trigger_missed(core, 1) == .Some(1) && trigger_missed(core, 2) == .Some(1) && trigger_missed(core, 9).is_none()
+        // The next item is long enough for the first rule, and nobody knows its length.
+        itl_play(mut core, 1, 9, .None)
+        assert itl_leave(mut core, "b")
+        frame = core.now_frame + 1
+        let quiet = tick_control_in_place(mut core, frame, (frame - 1000) * 100 / 3)
+        assert !(quiet.diagnostics.any { note => note is .RefusedWork { .. } })
+        assert trigger_missed(core, 1) == .Some(1) && trigger_missed(core, 2) == .Some(2) && itl_fired(core) == [1]
+    }
+}

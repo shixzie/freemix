@@ -181,6 +181,10 @@ priv fn tb_skips_text(data: TbData, row: freemix.protocol.TriggerEditRow, text: 
         let skips = freemix.ui.guide_count(never, "skips {n} item", "skips {n} items", "omite {n} elemento", "omite {n} elementos")
         out = tb_text("${out.en}   ·   ${skips.en}", "${out.es}   ·   ${skips.es}")
     }
+    if row.missed is .Some(times) {
+        let missed = freemix.ui.guide_count(times.to_u64(), "did NOT fire {n} time", "did NOT fire {n} times", "NO actuó {n} vez", "NO actuó {n} veces")
+        out = tb_text("${out.en}   ·   ${missed.en}", "${out.es}   ·   ${missed.es}")
+    }
     let count = tb_early(data, row)
     if count == 0 { return out }
     let early = freemix.ui.guide_count(count, "early in {n} item", "early in {n} items", "antes en {n} elemento", "antes en {n} elementos")

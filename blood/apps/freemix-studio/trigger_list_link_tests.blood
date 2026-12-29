@@ -265,3 +265,34 @@ test "trigger board: the line above the rules names the first one that some item
     data.lengths = [100, 81]
     assert tb_arming_text(s, data) == tb_arm_text(s)
 }
+
+test "trigger board: a rule that stayed silent on air says how often" {
+    let sheet = tbt_sheet([freemix.protocol.TriggerEditRule { rule: 1, event: .PlaybackRemaining { frames: 50 }, shortcut: 3 }], true)
+    let data = tbt_data(.Operator, sheet)
+    data.lengths = [40, 500]
+    assert !tb_run_text(data, sheet.rows[0]).en.contains("NOT")
+    sheet.rows[0].missed = .Some(1)
+    assert tb_run_text(data, sheet.rows[0]).en.ends_with("skips 1 item   ·   did NOT fire 1 time")
+    // The item is gone from the list, and what happened stays.
+    data.lengths = [500]
+    sheet.rows[0].missed = .Some(3)
+    let said = tb_run_text(data, sheet.rows[0])
+    assert said.en.ends_with("Lower third   ·   did NOT fire 3 times") && said.es.ends_with("NO actuó 3 veces")
+}
+
+test "trigger board: a rule that only counts from the start asks for the list too" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
+        let r = tblt_new([freemix.protocol.TriggerEditRule { rule: 1, event: .PlaybackTime { frames: 600 }, shortcut: 3 }])
+        tblt_pass(mut r)?
+        td_hello(.Operator)?
+        let _ = tblt_serve(mut r)?
+        assert !r.link.list.id.is_empty()
+        let sheet = lbt_sheet(lbt_rows([1, 2]))
+        sheet.input = 2
+        for row in mut sheet.rows { row.uri = .None }
+        tllt_reply(r.link.list.id, .Items { sheet })?
+        tblt_pass(mut r)?
+        // Two items of 500 frames.
+        assert tb_run_text(r.port.data, r.sheet.rows[0]).en.ends_with("skips 2 items")
+    }
+}
