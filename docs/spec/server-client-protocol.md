@@ -6156,7 +6156,8 @@ Every refusal of a route with a path under `/api`, and of `/v1/whoami`, is
 - `code`: as on a control session, and also `unauthorized`, `bad_request` and
   `unsupported`;
 - `reason`, where the show names one: which of the refusals with that code it is,
-  such as `transition_in_progress` for a take while another still runs;
+  such as `transition_in_progress` for a take while another still runs or while
+  somebody holds the T-bar (`detail` says which of the two);
 - `outcome`: `not_done` when nothing of the request was done, or `unknown` when it
   may have been done or may still be;
 - `retryable`: whether the same request may succeed later;

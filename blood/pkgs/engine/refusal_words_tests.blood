@@ -1,10 +1,29 @@
 namespace freemix.engine
 
 test "refusal words: a take during a transition is refused in a sentence for the operator, and by the same code as before" {
-    let refused = reject_switcher_refusal(.TransitionInProgress { mix: 1 })
+    let refused = reject_switcher_refusal(.TransitionInProgress { mix: 1 }, false)
     std.test.assert_eq_str("the sentence", refused.message, "a transition is in progress; wait for it to finish")
     std.test.assert_eq_str("the code", refused.fields[0].code, "transition_in_progress")
     std.test.assert_eq_str("the sentence of the field", refused.fields[0].message, refused.message)
     // The others still say their code.
-    std.test.assert_eq_str("no T-bar", reject_switcher_refusal(.NoTBar { mix: 1 }).message, "switcher refused: no_tbar")
+    std.test.assert_eq_str("no T-bar", reject_switcher_refusal(.NoTBar { mix: 1 }, false).message, "switcher refused: no_tbar")
+}
+
+/// The sentence of a refusal, after the code of its field.
+priv fn rw_said(show: ShowState, command: EngineCommand) -> str {
+    match h_refused(show, command).rejection { .Some(why) => "${why.fields[0].code}: ${why.message}", .None => "" }
+}
+
+test "refusal words: under a held T-bar nobody is told to wait for it, and the T-bar of another mix is not blamed" {
+    let held = h_ok(ShowState.demo(), .StartManualTransition { kind: .Fade }).show
+    let bar = "transition_in_progress: a manual T-bar transition is in progress"
+    std.test.assert_eq_str("a cut", rw_said(held, .Cut), bar)
+    std.test.assert_eq_str("a fade", rw_said(held, .Fade { duration_frames: 10 }), bar)
+    std.test.assert_eq_str("another Preview", rw_said(held, .SelectPreview { input: input3() }), bar)
+    // Mix 2 holds its T-bar while a fade runs on the main mix.
+    let both = h_ok(ShowState.demo(), .SetSecondaryMix { number: 2, config: .Some(bank_pair()) }).show
+    both = h_ok(both, .SecondaryMix { number: 2, action: .StartTBar(.Fade) }).show
+    both = h_ok(both, .Fade { duration_frames: 30 }).show
+    std.test.assert_eq_str("a cut on the main mix", rw_said(both, .Cut), "transition_in_progress: a transition is in progress; wait for it to finish")
+    std.test.assert_eq_str("a cut on mix 2", rw_said(both, .SecondaryMix { number: 2, action: .Cut }), bar)
 }

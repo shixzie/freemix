@@ -183,12 +183,18 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Shared<std.sync.Mute
     res
 }
 
-/// Whether the show refused a take because the one before it still runs.
-priv fn transition_runs(error: freemix.api.ApiError) -> bool { error is .CommandRejected { reason: .Some(why), .. } && why == "transition_in_progress" }
+/// What a page says, in English and in Spanish, of a take that the show refused because a transition runs or the T-bar is
+/// held. `None` for any other refusal.
+priv fn transition_said(error: freemix.api.ApiError) -> Option<(str, str)> {
+    let .CommandRejected { reason: .Some(why), message, .. } = error else { return .None }
+    if why != "transition_in_progress" { return .None }
+    let held = freemix.ui.switching_refusal_text(.ManualTransitionInFlight)
+    .Some(freemix.webui.room_reason(if message.contains(held) { held } else { freemix.ui.switching_refusal_text(.TransitionInFlight) }))
+}
 
 /// What a page says of a refusal beyond its status. "" where that is enough.
 priv fn refusal_said(es: bool, error: freemix.api.ApiError) -> str {
-    if transition_runs(error) { return tr(es, "A transition is running. Wait for it to end.", "Hay una transición en curso. Espera a que termine.") }
+    if transition_said(error) is .Some(words) { return tr(es, words.0, words.1) }
     look_words(es, error)
 }
 

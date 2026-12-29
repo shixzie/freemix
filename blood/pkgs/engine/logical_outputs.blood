@@ -21,7 +21,7 @@ priv fn step_output_fades(mut rows: Vec<ShowOutput>, command: freemix.switcher.S
                 let duration = row.fade_duration ?? duration_frames
                 match freemix.switcher.fade_to_black_request(row.fade, target, duration, code) {
                     .Ok((next, _)) => row.fade = next,
-                    .Err(reason) => return .Err(reject_switcher_refusal(reason)),
+                    .Err(reason) => return .Err(reject_switcher_refusal(reason, false)),
                 }
             }
         },

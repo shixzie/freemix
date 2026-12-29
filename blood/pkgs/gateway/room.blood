@@ -551,10 +551,7 @@ priv fn room_no(en: str, es: str) -> RoomReply { RoomReply { ok: false, why: "${
 
 /// A refusal by the show itself, never in its own words.
 priv fn room_refused(error: freemix.api.ApiError) -> RoomReply {
-    if transition_runs(error) {
-        let (en, es) = freemix.webui.room_reason(freemix.ui.switching_refusal_text(.TransitionInFlight))
-        return room_no(en, es)
-    }
+    if transition_said(error) is .Some(words) { return room_no(words.0, words.1) }
     match http.status_of(error) {
         401 | 403 => room_no("Your role may not do this.", "Tu rol no puede hacer esto."),
         409 => room_no("The show changed or does not allow this now. Look and try again.", "La producción ha cambiado o no permite esto ahora. Mira e inténtalo de nuevo."),
