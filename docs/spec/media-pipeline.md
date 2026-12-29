@@ -287,7 +287,7 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
   pictures is heard after two seconds, without a fault. `--rtmp-record` stores its sound in
   a file of its own, from the first packet on; so it does when announced pictures have not
   come for twelve seconds, or have stopped for that long. The next key frame begins a new
-  file, with both. Sound that waited two seconds or more between two files, because the pictures
+  file, with both; so does the first key frame after more than two seconds without a picture. Sound that waited two seconds or more between two files, because the pictures
   stopped and came back, is stored in a file of its own first; less than that is in no file.
   Up to 12 s of sound that waits for the pictures are also in no file if in that time the sound
   itself breaks off for more than two seconds, the encoder changes its sound settings, or the

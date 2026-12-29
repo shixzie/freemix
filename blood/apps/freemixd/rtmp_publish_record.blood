@@ -330,6 +330,8 @@ priv fn rtmp_record_media(mut row: RtmpRecordRow, mut d: DirectPush, items: Vec<
             if end is .Media { why } && why is .TooLarge && item is .Audio { dts_ms, data } && data.len() <= freemix.record.DIRECT_MAX_SOUND {
                 d.packets.hold(dts_ms, data)
             }
+            // The key frame after an outage begins the next file itself. The first picture of a file follows no other, so this ends.
+            if push_late(end) && (try d.packets.again(item)) is .Ok(more) { rtmp_record_media(mut row, mut d, more) }
         }
     }
 }

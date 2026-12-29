@@ -94,9 +94,12 @@ priv fn push_sound(mut m: freemix.record.DirectMuxer, dts_ms: u64, data: [u8]) -
     m.piece()
 }
 
+/// The packet is good, only its time does not follow what the file holds.
+priv fn push_late(end: freemix.live_sink.DirectEnd) -> bool { end is .Media { why } && (why is .Gap || why is .Backwards) }
+
 /// False once this recording is over; `last` then says why. A replaced or
 /// closed input is refused before its packet is looked at. After a broken
-/// clock the next key frame starts a new numbered file.
+/// clock a key frame starts a new numbered file, also the one that showed it.
 pub fn DirectPush.accept(mut d: DirectPush, show: freemix.engine.ShowState, event: freemix.network.RtmpIngestEvent) -> bool
     needs { std.sys.Fs, freemix.live_sink.Volume } {
     if d.ended { return false }
@@ -110,6 +113,10 @@ pub fn DirectPush.accept(mut d: DirectPush, show: freemix.engine.ShowState, even
             return false
         }
     }
+    push_items(mut d, items)
+}
+
+priv fn push_items(mut d: DirectPush, items: Vec<freemix.network.RtmpDirectMedia>) -> bool needs { std.sys.Fs, freemix.live_sink.Volume } {
     for item in items {
         if (try push_packet(mut d, item)) is .Err(end) {
             let again = direct_again(end) && !(end is .SourceEnded)
@@ -119,6 +126,7 @@ pub fn DirectPush.accept(mut d: DirectPush, show: freemix.engine.ShowState, even
                 return false
             }
             d.packets.restart()
+            if push_late(end) && (try d.packets.again(item)) is .Ok(more) && !push_items(mut d, more) { return false }
         }
     }
     true

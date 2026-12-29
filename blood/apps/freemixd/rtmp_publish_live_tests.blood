@@ -366,6 +366,36 @@ test "rtmp publisher: pictures that stay away for twenty seconds cost no sound" 
     }
 }
 
+test "rtmp publisher: a camera that is away for two to fourteen seconds costs no picture that came, and no sound" {
+    for away in [2_100u64, 5_000, 13_000] {
+        let row = RtmpRecordRow {
+            plan: RtmpRecordPlan { input: 3, path: "/rec/away.mp4", recording: freemix.live_sink.RecordPlan {} }, report: RtmpRecordReport { input: 3 }
+        }
+        provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+            std.sys.Fs.make_dir_all("/rec")?
+            rtmp_record_item(mut row, .Begin)
+            rtmp_record_item(mut row, .Packet { event: .Video { timestamp: 0, packet: rtmp_live_head()? } })
+            rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: 0, packet: .SequenceHeader { config: freemix.network.RtmpAacConfig.lc(48_000, 2)? } } })
+            // A key frame each second but for the outage, two before it and two after it, and sound all the time.
+            let keys: Vec<u64> = [0, 1_000, 1_000 + away, 2_000 + away]
+            let units = (3_000 + away) * 48 / 1024
+            let sent = 0u64
+            for i in 0..units {
+                let at = i * 1024 / 48
+                if sent < 4 && at >= keys[sent] {
+                    rtmp_record_item(mut row, .Packet { event: rtmp_live_picture(keys[sent].to_u32(), true) })
+                    sent += 1
+                }
+                rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: at.to_u32(), packet: .Raw { data: [1, 2, 3] } } })
+            }
+            rtmp_record_item(mut row, .End { revoked: false })
+            assert "${away}: ${row.report.files} files, ${row.report.pictures} pictures" == "${away}: 2 files, 4 pictures"
+            assert row.report.complete && row.report.sound_only is .None && row.report.sound_left_out_ms is .None
+            assert rtmp_live_units("/rec/away.mp4")? + rtmp_live_units("/rec/away-002.mp4")? == units + 4
+        }
+    }
+}
+
 test "rtmp publisher: a disk that refuses the first piece leaves no file, and the report claims none" {
     let row = RtmpRecordRow {
         plan: RtmpRecordPlan { input: 3, path: "/rec/none.mp4", recording: freemix.live_sink.RecordPlan {} }, report: RtmpRecordReport { input: 3 }

@@ -165,7 +165,7 @@ test "direct ingest: a publisher's packets are stored in process until its input
             assert d.accept(show, direct_event(at, at == 0 || at == 80))
             assert d.accept(show, .Audio { timestamp: at, packet: .Raw { data: [1, 2, 3] } })
         }
-        // Ten seconds are missing: the first file ends whole and a key frame starts the next.
+        // Ten seconds are missing: the first file ends whole, and the key frame that shows it starts the next.
         assert d.accept(show, direct_event(10_120, true))
         let first = d.last.clone().get()?
         assert first.end == .Some(.Media { why: .Gap }) && first.complete && first.pictures == 4
@@ -173,7 +173,7 @@ test "direct ingest: a publisher's packets are stored in process until its input
         show.inputs[i].generation += 1
         assert !d.accept(show, direct_event(10_240, true)) && !d.accept(show, .Ended)
         let last = d.last.clone().get()?
-        assert last.end == .Some(.Revoked) && last.complete && last.pictures == 2 && last.outputs == ["/rec/push-002.mp4"]
+        assert last.end == .Some(.Revoked) && last.complete && last.pictures == 3 && last.outputs == ["/rec/push-002.mp4"]
         let scan = freemix.record.scan_fmp4(std.sys.Fs.read("/rec/push.mp4")?)
         assert scan.error is .None && scan.fragments.len() == 2 && scan.tracks.len() == 2
         assert scan.tracks[0].width == 640 && scan.tracks[0].height == 360
