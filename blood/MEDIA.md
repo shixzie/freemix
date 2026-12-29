@@ -256,7 +256,7 @@ to.
 
 A 10-bit show or a linear one also moves the color of 10-bit files that need
 no scaling and whose color does not lie on the left: files that are turned by
-180 degrees, mirrored or centered, and in 4:2:0 also top left ones and those
+180 degrees, mirrored left to right or centered, and in 4:2:0 also top left ones and those
 turned by 90 degrees. Files with their color on the left, such as ProRes 422
 as a camera writes it, pay nothing. The filter alone, on one filter thread of
 the same server, least of 7 runs, in ms for each picture:
@@ -265,11 +265,15 @@ the same server, least of 7 runs, in ms for each picture:
 |---|---|---|---|---|
 | 10-bit 4:2:0, one move | 3.2 to 3.4 | 11.8 to 12.2 | 2.3 to 2.5 | 7.9 to 8.6 |
 | 10-bit 4:2:0, top left and also turned by 180 degrees | 6.5 | 24.4 | 4.7 | 17.1 |
-| 10-bit 4:2:2, turned by 180 degrees, mirrored or centered | 5.5 | 20.1 to 20.3 | 3.6 | 12.3 |
+| 10-bit 4:2:2, turned by 180 degrees, mirrored left to right or centered | 5.5 | 20.1 to 20.3 | 3.6 | 12.3 |
 
-So a 2160p50 file of the last kind costs about one core for its color on
-FFmpeg 7.1 (20 ms a picture on one filter thread; FreeMix gives the filters
-two). Whether it holds its rate depends on the machine and was not measured.
+So a 10-bit file whose color has to be moved costs processor time for it when
+it is not scaled. At 2160p50 on FFmpeg 7.1.5 that is about one core for 4:2:2
+that is turned by 180 degrees, mirrored left to right or centered (20 ms a
+picture on one filter thread; FreeMix gives the filters two), 0.6 of one for
+4:2:0, and 1.2 for 4:2:0 that is top left and also mirrored left to right or
+turned by 180 degrees or by 90 degrees clockwise. On 9.1 it is 0.4 to 0.9.
+Whether such a file holds its rate depends on the machine and was not measured.
 Live inputs never pay this.
 
 Recordings, ISO files, replays and saved clips made by a FreeMix without this

@@ -351,6 +351,9 @@ test "chroma siting: 10-bit 4:2:2 is moved to the left only when it lies elsewhe
     assert wide.contains("setsar=1,format=yuv422p10le,split[ca][cb];[cb]crop=iw-2:ih-0:0:0:exact=1,pad=iw+2:ih+0:2:0,fillborders=left=2:mode=smear[cs];[ca][cs]${HALF_EACH},scale=1920:1080:")
     assert wide.contains("decrease:in_h_chr_pos=0:out_h_chr_pos=0,format=yuv422p10le,")
     assert sited_chain(sited_probe("yuv422p10le", "center"), true)?.contains("fillborders=left=2:mode=smear[cs];[ca][cs]${THREE_PARTS},scale=1920:1080:")
+    // On the left already: nothing but what the scaler is told.
+    let plain = sited_chain(sited_probe("yuv422p10le", "unspecified"), true)?
+    assert plain.contains("scale=iw*sar:ih:in_h_chr_pos=0:out_h_chr_pos=0,setsar=1,scale=1920:1080:force_original_aspect_ratio=decrease:in_h_chr_pos=0:out_h_chr_pos=0,format=yuv422p10le,")
     for turn in ["", "TAG:rotate=90\n"] { assert !sited_chain(sited_probe("yuv422p10le", "unspecified", turn), true)?.contains("blend=") }
 }
 
