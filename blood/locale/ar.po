@@ -18079,9 +18079,21 @@ msgctxt "studio.b1a1e8e3cf7c"
 msgid "Offset"
 msgstr "الإزاحة"
 
+msgctxt "studio.fc613b4dfd67"
+msgid "master"
+msgstr "العام"
+
 msgctxt "studio.b1f51a511f1d"
 msgid "red"
 msgstr "أحمر"
+
+msgctxt "studio.ba4788b226aa"
+msgid "green"
+msgstr "أخضر"
+
+msgctxt "studio.16477688c0e0"
+msgid "blue"
+msgstr "أزرق"
 
 msgctxt "studio.2a6f594b8c09"
 msgid "Lift master"
