@@ -209,7 +209,9 @@ priv fn guest_echo(t: Tongue, tenths: u32) -> str {
 /// How many of the camera's pictures reach the show, and why some do not once that is worth knowing.
 priv fn guest_camera(t: Tongue, c: freemix.protocol.GuestCameraRate) -> str {
     let out = "<li>${say(t, "Camera pictures the show takes", "Imágenes de cámara que toma el programa")}: <bdi>${c.shown_per_s}/s</bdi></li>"
-    if c.skips() { out.push("<li>${say(t, "Left out", "Descartadas")}: <bdi>${c.skipped_per_s}/s</bdi> (${say(t, "too many cameras are on, or this computer is too busy", "hay demasiadas cámaras activas o este equipo está muy ocupado")})</li>") }
+    if !c.skips() { return out }
+    let why = if c.crowded() { say(t, "more cameras are on than the show can take in full", "hay más cámaras activas de las que el programa puede tomar completas") } else { say(t, "this computer is too busy, or the guest's line is uneven", "este equipo está muy ocupado o la conexión del invitado es irregular") }
+    out.push("<li>${say(t, "Left out", "Descartadas")}: <bdi>${c.skipped_per_s}/s</bdi> (${why})</li>")
     out
 }
 

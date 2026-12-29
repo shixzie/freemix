@@ -225,8 +225,11 @@ pub struct LobbyGuestView {
 @derive(Copy, Eq, Show)
 pub struct LobbyCamera {
     pub shown_per_s: u32
-    /// They arrived and were left out: this computer was too busy, or the cameras share what it may decode.
+    /// They arrived and were left out.
     pub skipped_per_s: u32
+    /// Of these, the ones left out because all cameras together have more than the show takes. The others came in bursts, or
+    /// this computer was too busy for them.
+    pub over_share_per_s: u32 = 0
 }
 
 @derive(Show)

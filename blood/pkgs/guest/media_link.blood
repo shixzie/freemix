@@ -145,10 +145,13 @@ priv struct MediaRow {
     told_ms: u64 = 0
     /// Camera pictures that came, also those that a newer one replaced. `pictures` are the ones that the show was given.
     arrived: u64 = 0
+    /// Of these, replaced before their turn, see `camera_dispatch`.
+    waited: u64 = 0
     /// Since when they are counted, and what both were then.
     rate_ms: u64
     rate_arrived: u64 = 0
     rate_pictures: u64 = 0
+    rate_waited: u64 = 0
 }
 
 priv struct MediaCore {
@@ -301,6 +304,7 @@ priv fn media_picture(mut row: MediaRow, rtc: bool, seq: u64, term: Option<u64>,
         else {
             if media_jpeg_size(jpeg).is_none() { fail LobbyRefusal.Malformed }
             // A picture nobody took yet is out of date.
+            if row.photo.is_some() && !row.camera.ready { row.waited += 1 }
             row.photo = .Some(jpeg.to_vec())
             row.rtc = rtc
             row.came = true
@@ -315,16 +319,21 @@ priv fn media_picture(mut row: MediaRow, rtc: bool, seq: u64, term: Option<u64>,
 
 priv fn media_each_second(n: u64, ms: u64) -> u32 { std.num.min((n * 1000 + ms / 2) / ms, 1000).to_u32() }
 
-/// The camera's figure, once for each stretch of `MEDIA_RATE_MS`.
-priv fn media_rate(mut row: MediaRow, now: u64) -> Option<LobbyCamera> {
+/// The camera's figure, once for each stretch of `MEDIA_RATE_MS`. `crowded`: the cameras' share is less than the show's rate.
+priv fn media_rate(mut row: MediaRow, crowded: bool, now: u64) -> Option<LobbyCamera> {
     let past = now.saturating_sub(row.rate_ms)
     if past < MEDIA_RATE_MS { return .None }
     let shown = row.pictures - row.rate_pictures
     let skipped = (row.arrived - row.rate_arrived).saturating_sub(shown)
+    // Without a crowd a picture is replaced before its turn only when two come close together.
+    let over = if crowded && row.rtc { std.num.min(row.waited - row.rate_waited, skipped) } else { 0 }
     row.rate_ms = now
     row.rate_pictures = row.pictures
     row.rate_arrived = row.arrived
-    .Some(LobbyCamera { shown_per_s: media_each_second(shown, past), skipped_per_s: media_each_second(skipped, past) })
+    row.rate_waited = row.waited
+    .Some(LobbyCamera {
+        shown_per_s: media_each_second(shown, past), skipped_per_s: media_each_second(skipped, past), over_share_per_s: media_each_second(over, past),
+    })
 }
 
 priv fn media_share(mut row: MediaRow, term: u64, jpeg: [u8], now: u64) fails { LobbyRefusal } {
@@ -506,7 +515,8 @@ priv fn media_heard_from(state: std.sync.Mutex<MediaCore>, guest: GuestId, gener
 /// Tells the lobby what became of the camera's pictures, when it is time.
 priv fn media_counted(state: std.sync.Mutex<MediaCore>, guest: GuestId, generation: u64, now: u64) needs { GuestLobby } {
     let figure: Option<LobbyCamera> = state.with { mut s =>
-        if media_row(s, guest, generation) is .Some(i) { media_rate(mut s.rows[i], now) } else { .None }
+        let crowded = camera_period(s) > s.show_us
+        if media_row(s, guest, generation) is .Some(i) { media_rate(mut s.rows[i], crowded, now) } else { .None }
     }
     if figure is .Some(camera) { GuestLobby.camera(guest, generation, camera) }
 }

@@ -49,3 +49,28 @@ test "guest camera: what the worker left out counts too" {
         assert cr_told()? == .Some(LobbyCamera { shown_per_s: 10, skipped_per_s: 20 })
     } } }
 }
+
+test "guest camera: what the share of eight cameras leaves out is told apart from a busy computer" {
+    // Twenty-five pictures a second from each, a show of the same rate that takes them at once, for five seconds.
+    let eight = LobbyCamera { shown_per_s: 12, skipped_per_s: 13, over_share_per_s: 13 }
+    let three = LobbyCamera { shown_per_s: 25, skipped_per_s: 0 }
+    for (cameras, figure) in [(8u64, eight), (3u64, three)] {
+        let s = camera_rig()?
+        s.show_us = 40_000
+        for i in 0..8 { s.rows[i].media.video_in = i < cameras }
+        for step in 0..1000 {
+            let now = step * 5
+            if now % 40 == 0 {
+                for i in 0..cameras { let _ = media_picture(mut s.rows[i], true, now / 40 + 1, .None, ml_jpeg(64, 36), now)? }
+            }
+            camera_dispatch(mut s, now * 1000)
+            for i in 0..8 {
+                if !s.rows[i].camera.ready { continue }
+                s.rows[i].camera.ready = false
+                s.rows[i].photo = .None
+            }
+        }
+        let crowded = camera_period(s) > s.show_us
+        for i in 0..cameras { assert media_rate(mut s.rows[i], crowded, 5_000) == .Some(figure) }
+    }
+}

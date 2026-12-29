@@ -163,7 +163,7 @@ priv fn wire_guest_status(desk: freemix.guest.LobbyDesk) -> freemix.protocol.Gue
             report: match p.report { .Some(r) => .Some(wire_guest_report(r)), .None => .None },
             report_age_ms: p.report_age_ms, lag_ms: p.lag_ms, media: p.media,
             camera: match p.camera {
-                .Some(c) => .Some(freemix.protocol.GuestCameraRate { shown_per_s: c.shown_per_s, skipped_per_s: c.skipped_per_s }),
+                .Some(c) => .Some(freemix.protocol.GuestCameraRate { shown_per_s: c.shown_per_s, skipped_per_s: c.skipped_per_s, over_share_per_s: c.over_share_per_s }),
                 .None => .None,
             },
         })

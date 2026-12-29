@@ -8143,9 +8143,13 @@ msgctxt "web.d9287c9fc2d4"
 msgid "Left out"
 msgstr "صور متروكة"
 
-msgctxt "web.95fc33a8d7cf"
-msgid "too many cameras are on, or this computer is too busy"
-msgstr "كاميرات كثيرة تعمل، أو هذا الحاسوب مشغول جدًا"
+msgctxt "web.74c5406708bf"
+msgid "more cameras are on than the show can take in full"
+msgstr "كاميرات تعمل أكثر مما يستطيع العرض أخذه كاملًا"
+
+msgctxt "web.b90642b73cdc"
+msgid "this computer is too busy, or the guest's line is uneven"
+msgstr "هذا الحاسوب مشغول جدًا، أو اتصال الضيف غير منتظم"
 
 msgctxt "web.96749a444056"
 msgid "Last word from the guest's page"

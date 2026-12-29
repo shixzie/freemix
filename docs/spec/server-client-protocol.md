@@ -6040,6 +6040,13 @@ implementation). Each part adds its sentence here when it lands.
   every `take_input` is refused so.
   `desired_program` names the destination from the start of a transition, and
   `realized_program` changes when the transition swaps the pictures.
+- A guest in the guest lobby's `Status` may carry `camera`: `shown_per_s`, the
+  camera pictures a second that the show took over the last five seconds, and
+  `skipped_per_s`, those that arrived and were left out. Of these,
+  `over_share_per_s` were left out because all cameras together have more
+  pictures than the show takes; the others came in bursts, or the server was
+  too busy. It is absent while the camera is off or not allowed, and when
+  nothing newer was counted for 12 seconds.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
