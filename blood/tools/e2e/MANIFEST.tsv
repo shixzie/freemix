@@ -85,7 +85,7 @@ web_conditions.sh	freemixd,freemix-cli,freemix-web-probe	chromium	420	RC-014	web
 web_firefox.sh	freemixd,freemix-cli,freemix-web-probe	firefox-esr	280	RC-007,RC-014,GX-006	web	check	-
 web_webkit.sh	freemixd,freemix-cli,freemix-web-probe	webkitgtk-webdriver,libwebkit2gtk-4.1-0,xvfb,xauth,libnss3-tools	50	RC-014,GX-006	web	check	-
 telestrator_chromium.sh	freemix-tele-probe	chromium	80	GX-007	web	check	chromium
-rtc_chromium.sh	freemix-rtc-probe	chromium	190	RC-001	guests	check	quiet,chromium
+rtc_chromium.sh	freemix-rtc-probe	chromium	240	RC-001	guests	check	quiet,chromium
 rtc_agreement.sh	freemix-rtc-probe	chromium,iproute2,util-linux	60	RC-001	guests	check	kernel,chromium
 rtc_daemon.sh	freemixd,freemix-cli	chromium	710	RC-001,RC-002,IN-027,IN-029	guests	check	quiet,chromium
 omt_interop.sh	freemix-omt-probe	clang,dotnet,libomtnet,libvmx,iproute2,avahi-daemon	170	IN-018,OR-009	omt	check	-

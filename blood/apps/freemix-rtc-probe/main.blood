@@ -6,7 +6,7 @@ namespace freemix_rtc_probe
 // test pattern and tone, `studio` does both. `lobby` is the whole guest path, see `lobby.blood`.
 
 
-priv const USAGE: str = "usage: freemix-rtc-probe --http PORT [--mode echo|decode|source|studio|lobby|agreement|climb] [--script PATH] [--codec vp8|h264] [--drop-in PERCENT] [--drop-out PERCENT] [--seconds N] [--show-sdp]"
+priv const USAGE: str = "usage: freemix-rtc-probe --http PORT [--mode echo|decode|source|studio|lobby|agreement|climb] [--script PATH] [--codec vp8|h264] [--drop-in PERCENT] [--drop-out PERCENT] [--seconds N] [--remove-at N] [--show-sdp]"
 
 @derive(Eq)
 priv struct Options {
@@ -22,6 +22,8 @@ priv struct Options {
     script: str = ""
     worklet: str = ""
     no_rtc: bool = false
+    /// In `lobby`: when the producer removes the guest, in ms after the link opened.
+    remove_ms: u64 = 13_000
 }
 
 priv fn read_options(args: Vec<str>) -> Option<Options> {
@@ -50,11 +52,12 @@ priv fn read_options(args: Vec<str>) -> Option<Options> {
             "--drop-in" => { o.drop_in = number ?? 100 }
             "--drop-out" => { o.drop_out = number ?? 100 }
             "--seconds" => { o.seconds = number ?? 0 }
+            "--remove-at" => { o.remove_ms = (number ?? 0) * 1000 }
             _ => return .None
         }
         i += 2
     }
-    if o.http == 0 || o.drop_in >= 100 || o.drop_out >= 100 || o.seconds == 0 { return .None }
+    if o.http == 0 || o.drop_in >= 100 || o.drop_out >= 100 || o.seconds == 0 || o.remove_ms < 13_000 { return .None }
     if o.mode != "echo" && o.mode != "decode" && o.mode != "source" && o.mode != "studio" && o.mode != "lobby" && !agreement_mode(o.mode) { return .None }
     if o.codec != "vp8" && o.codec != "h264" { return .None }
     .Some(o)

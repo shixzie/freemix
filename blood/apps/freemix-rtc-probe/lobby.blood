@@ -37,6 +37,9 @@ priv struct Producer {
     draw_ms: u64 = 0
     drawn: u64 = 0
     listed: bool = false
+    /// When the guest is removed. This page never asks the lobby for anything, so a longer stay than the lobby's
+    /// patience shows that sound and pictures keep the seat.
+    remove_ms: u64 = 13_000
     /// From the removal to the last line.
     gone_ms: Option<u64> = .None
     requests: u64 = 0
@@ -150,11 +153,11 @@ priv fn producer_step(mut p: Producer, returns: freemix.guest_media.ReturnDesk, 
     }
     if p.phase == 0 && at >= 5_000 { p.phase = 1; producer_allow(p, false) }
     else if p.phase == 1 && at >= 8_000 { p.phase = 2; producer_allow(p, true) }
-    else if p.phase == 2 && at >= 13_000 {
+    else if p.phase == 2 && at >= p.remove_ms {
         p.phase = 3
         let _ = try freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), p.lobby, .Remove { guest: p.guest })
     }
-    if p.phase == 3 && !p.listed && p.gone_ms is .None { p.gone_ms = .Some(at - 13_000) }
+    if p.phase == 3 && !p.listed && p.gone_ms is .None { p.gone_ms = .Some(at - p.remove_ms) }
 }
 
 priv fn producer_line(p: Producer) -> str {
@@ -232,11 +235,14 @@ priv const LOBBY_PAGE: str = """
       const m = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, video: { width: 640, height: 360, frameRate: 25 } });
       const tracks = { audio: m.getAudioTracks()[0], video: m.getVideoTracks()[0] };
       const notes = [], seen = { states: [], decoded: [], energy: 0, shown: 0, hidden: 0, changes: 0 };
-      let ended = "", last = null;
+      // `stuck`: from this second on, no request about the call gets through any more.
+      const opened = performance.now(), stuck = Number(new URLSearchParams(location.search).get("stuck") || Infinity) * 1000;
+      let ended = "", endedAt = 0, failed = 0, last = null;
       const session = await FreeMixGuestMedia.start({
         ticket: "t", generation: 1, language: "en", signal: stop.signal, tracks, view,
-        fetch: (path, init) => fetch(path, init), note: x => notes.push(x),
-        ended: x => { ended = x; stop.abort(); session.close(); },
+        fetch: (path, init) => performance.now() - opened > stuck && path.endsWith("/rtc/state") ? (failed++, Promise.reject(new TypeError("stuck"))) : fetch(path, init),
+        note: x => notes.push(x),
+        ended: x => { ended = x; endedAt = performance.now() - opened; stop.abort(); session.close(); },
       });
       const canvas = document.createElement("canvas"); canvas.width = canvas.height = 4;
       for (let i = 0; i < seconds * 4; i++) {
@@ -256,12 +262,13 @@ priv const LOBBY_PAGE: str = """
           last = now;
         }
         if (i === 12) seen.stats = session.stats();
-        // The guest turns the camera off for a second, and on again.
+        // The guest turns the camera off for a second, and on again. That needs the requests.
+        if (stuck !== Infinity) continue;
         if (i === 10) session.update({ audio: tracks.audio, video: null });
         if (i === 14) session.update(tracks);
       }
       seen.decoded = seen.decoded.length ? Math.max(...seen.decoded) : 0;
-      await report({ agent: navigator.userAgent, seen, notes, ended, errors });
+      await report({ agent: navigator.userAgent, seen, notes, ended, endedAt, failed, errors });
     }
     run().catch(e => report({ error: String(e && e.stack || e), errors }));
     </script>
@@ -273,6 +280,7 @@ priv fn lobby_serve(options: Options, mut http: HttpSide, port: u16, ending: std
     let script = std.sys.Fs.read_text(options.script) catch { _ => { std.sys.Stdio.eprintln("probe: no script"); return 2 } }
     let worklet = std.sys.Fs.read_text(options.worklet) catch { _ => { std.sys.Stdio.eprintln("probe: no worklet"); return 2 } }
     let p = producer_open() catch { e => { std.sys.Stdio.eprintln("probe: ${std.text.show(e)}"); return 1 } }
+    p.remove_ms = options.remove_ms
     let source = lobby_source() catch { _ => return 1 }
     let started = std.sys.Clock.now()
     let next: u64 = 0
