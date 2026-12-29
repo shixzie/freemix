@@ -180,7 +180,7 @@ def run(row, out, bin_dir, limit, keep):
         os.rename(log, "%s.%d" % (log, n))
     work = os.path.join(out, "work", short)
     shutil.rmtree(work, ignore_errors=True)
-    os.makedirs(work)
+    os.makedirs(work, mode=0o755)          # not for others to change, also with umask 0002: freemixd refuses files in such a folder
     env, called = dict(os.environ, FM_BIN=bin_dir, FM_WORK=work), ""
     if not may_install(name):
         called = traps(os.path.join(out, "traps"))

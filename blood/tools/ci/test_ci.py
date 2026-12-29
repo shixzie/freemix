@@ -1090,6 +1090,13 @@ class Traps(unittest.TestCase):
             self.assertEqual(said["result"], "FAIL", body)
             self.assertIn("it called an installer: ", said["reason"])
 
+    def test_the_work_folder_is_nobody_elses_to_change_whatever_the_umask(self):
+        """freemixd refuses a file whose folder others can change, and 0002 is the umask of a person on Ubuntu."""
+        old = os.umask(0o002)
+        try: said = self.run_script("""python3 -c 'import os; m = os.stat(os.environ["FM_WORK"]).st_mode & 0o777; print("FAIL" if m & 0o022 else "PASS", oct(m)); exit(m & 0o022 != 0)'""")
+        finally: os.umask(old)
+        self.assertEqual(said["result"], "PASS", said)
+
     @unittest.skipUnless(shutil.which("git"), "no git")
     def test_git_works_but_for_what_it_fetches(self):
         self.assertEqual(self.run_script("git --version && echo PASS x\n")["result"], "PASS")
