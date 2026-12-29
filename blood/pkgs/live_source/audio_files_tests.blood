@@ -43,11 +43,11 @@ priv fn make_sound(path: str, rate: u64, more: str) -> bool needs { freemix.proc
     run("ffmpeg", args)?
 }
 
-/// `length` and `click` may be off by `slack`; `delay` is what a format cannot tell its reader about.
-priv struct SoundFile { name: str, wants: str, rate: u64, options: str, slack: u64, delay: u64, extra: u64 }
+/// `length` and `click` may be off by `slack`; `extra` is what a format cannot tell its reader about.
+priv struct SoundFile { name: str, wants: str, rate: u64, options: str, slack: u64, extra: u64 }
 
-priv fn sound(name: str, wants: str, rate: u64, options: str, slack: u64, delay: u64 = 0, extra: u64 = 0) -> SoundFile {
-    SoundFile { name: name.clone(), wants: wants.clone(), rate, options: options.clone(), slack, delay, extra }
+priv fn sound(name: str, wants: str, rate: u64, options: str, slack: u64, extra: u64 = 0) -> SoundFile {
+    SoundFile { name: name.clone(), wants: wants.clone(), rate, options: options.clone(), slack, extra }
 }
 
 test "audio files: length and first click are exact, also after a seek, whatever the coder's own delay" {
@@ -69,8 +69,9 @@ test "audio files: length and first click are exact, also after a seek, whatever
             sound("b.mp3", "libmp3lame mp3", 44100, "-c:a libmp3lame -b:a 320k", 24)
             sound("a.m4a", "aac ipod", 48000, "-c:a aac -b:a 256k", 24)
             sound("b.m4a", "aac ipod", 44100, "-c:a aac -b:a 256k", 24)
-            // ADTS has no place to say how much of its start and end is the coder's.
-            sound("a.aac", "aac adts", 48000, "-c:a aac -b:a 256k", 24, 1024, 1280)
+            // ADTS has no place to say how much of its end is the coder's.
+            sound("a.aac", "aac adts", 48000, "-c:a aac -b:a 256k", 24, 256)
+            sound("b.aac", "aac adts", 44100, "-c:a aac -b:a 256k", 24, 966)
             sound("a.opus", "libopus opus", 48000, "-c:a libopus -b:a 256k", 24)
             sound("a.ogg", "libvorbis ogg", 48000, "-c:a libvorbis -q:a 8", 24)
             sound("b.ogg", "libvorbis ogg", 44100, "-c:a libvorbis -q:a 8", 24)
@@ -82,8 +83,8 @@ test "audio files: length and first click are exact, also after a seek, whatever
             if !make_sound(path, f.rate, f.options)? { bad += 1; let _ = try std.os.print("WRONG ${f.name} not written\n"); continue }
             let all = hear(path)?
             let later = hear(path, 1000)?
-            if !(all.state is .Ended) || !close_to(.Some(all.samples), 96_000 + f.extra, f.slack) || !close_to(all.click, 9_600 + f.delay, f.slack) ||
-                !close_to(.Some(later.samples), 48_000 + f.extra, f.slack) || !close_to(later.click, 19_200 + f.delay, f.slack + 1) {
+            if !(all.state is .Ended) || !close_to(.Some(all.samples), 96_000 + f.extra, f.slack) || !close_to(all.click, 9_600, f.slack) ||
+                !close_to(.Some(later.samples), 48_000 + f.extra, f.slack) || !close_to(later.click, 19_200, f.slack + 1) {
                 bad += 1
                 let _ = try std.os.print("WRONG ${f.name} ${all.samples} ${all.click} ${later.samples} ${later.click} ${all.state}\n")
             }
@@ -91,6 +92,32 @@ test "audio files: length and first click are exact, also after a seek, whatever
         assert bad == 0
         say_missing(w)
     } } }
+}
+
+/// What the filters and the input options of a file's sound are, `at_ms` into it, by what ffprobe said.
+priv fn sound_args(report: str, at_ms: u64) -> Vec<str> fails { SourceError } {
+    let spec = SourceSpec { input: clips(["a.bin"], false), audio: true }
+    let span = placed(Span { at_us: at_ms * 1000, len_us: .Some(500_000) }, parse_probe(report, .None), at_ms * 1000)
+    decode_args(spec, 0, span, false, true)?
+}
+
+priv fn after_word(args: Vec<str>, word: str) -> Option<str> {
+    for i in 1..args.len() { if args[i - 1] == word { return .Some(args[i].clone()) } }
+    .None
+}
+
+test "audio files: the coder's 1,024 samples leave a raw AAC file after decoding, and the place it is sought at stays" {
+    let raw = "index=0\ncodec_name=aac\ncodec_type=audio\nsample_rate=48000\nchannels=2\nDISPOSITION:attached_pic=0\nformat_name=aac\nduration=2.0\n"
+    let first = sound_args(raw, 0)?
+    assert after_word(first, "-ss") is .None && after_word(first, "-t") == .Some("0.521333")
+    assert after_word(first, "-af") is .Some(chain) && chain.starts_with("atrim=start=0.021333,asetpts=PTS-0.021333/TB,")
+    let later = sound_args(raw, 1500)?
+    assert after_word(later, "-ss") == .Some("1.500000") && after_word(later, "-af") is .Some(chain) && chain.starts_with("atrim=start=0.021333,")
+    assert after_word(sound_args(raw.replace("48000", "44100"), 0)?, "-af") is .Some(chain) && chain.starts_with("atrim=start=0.023219,")
+    // MP4 says it itself, MP3 has a delay of its own, and an unknown rate is left alone.
+    for other in [raw.replace("format_name=aac", "format_name=mov,mp4,m4a,3gp,3g2,mj2"), raw.replace("=aac", "=mp3"), raw.replace("48000", "N/A")] {
+        assert after_word(sound_args(other, 0)?, "-af") is .Some(chain) && !chain.contains("atrim")
+    }
 }
 
 test "audio files: every channel of 5.1, 8 and 16 arrives in its place" {
