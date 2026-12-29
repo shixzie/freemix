@@ -55,13 +55,17 @@ test "hostile: an RTMP, SRT or TCP input that is given by its name is opened wit
         let show = freemix.engine.from_project(p)?
         let live = test_roster(p)?
         live.roster.gate = name_gate()
-        for (url, judged) in [("rtmp://live.test/app/key", true), ("srt://cam.test:9000", true), ("tcp://enc.test:5000", true), ("srt://127.0.0.1:9000", false), ("rtmps://live.test/app/key", false), ("rtsp://cam.test/a", false)] {
+        for (url, judged) in [("rtmp://live.test/app/key", true), ("srt://cam.test:9000", true), ("tcp://enc.test:5000", true), ("srt://127.0.0.1:9000", false), ("rtmps://live.test/app", false), ("rtsp://cam.test/a", false)] {
             open_network(mut live, show.inputs[0].id, freemix.model.NetworkStreamConfig { url: url.clone() }, false, native_canvas(p)?)?
             let last = live.feeds.len() - 1
             let program = if live.feeds[last].sound.network is .Some(spec) { spec.name_judge.clone() } else { .Some("no address") }
             assert program.is_some() == judged && (program ?? "/test/freemixd") == "/test/freemixd"
             close_feed(mut live.feeds[last])
         }
+        // Without one FFmpeg would look the name up itself.
+        live.roster.gate = StreamGate {}
+        let shut = try open_network(mut live, show.inputs[0].id, freemix.model.NetworkStreamConfig { url: "rtmp://live.test/app/key" }, false, native_canvas(p)?)
+        assert shut is .Err(e) && e.message.contains("nobody judges") && !e.message.contains("live.test")
     } }
 }
 

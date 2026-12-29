@@ -117,6 +117,7 @@ layer_speed.sh	-	-	100	SW-019	color	bench	quiet
 omt_bench.sh	-	-	30	IN-019	omt	bench	quiet
 relay_bench.sh	-	-	30	IN-012	capture-node	bench	quiet
 mem_daemon.sh	-	-	270	-	daemon	check	-
+name_turns.sh	freemixd,freemix-cli	util-linux	900	IN-015,IN-017	network-inputs	check	-
 admit_sources.sh	freemixd,freemix-cli,freemix-omt-probe	-	60	IN-026	network-inputs	check	-
 agent_evaluation.sh	freemixd,freemix-cli	-	30	RC-008	agents	check	-
 pulse_channels.sh	freemixd	pulseaudio,pulseaudio-utils	60	IN-005,AU-003	audio	check	-

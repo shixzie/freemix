@@ -206,15 +206,17 @@ print("NOTE the name that leads to this computer: %s" % ("its host name" if near
 twin = lambda kind, name: ("--record-direct", "4=%s/%s-%s.mp4" % (WORK, kind, name)) if kind != "tcp" else ()
 SRT = " srt\n" in subprocess.run(["ffmpeg", "-v", "error", "-protocols"], capture_output=True, text=True).stdout.replace("\r", "")
 for kind, server, path in (("rtmp", Rtmp("0.0.0.0"), "/live/key"), ("srt", Srt("0.0.0.0"), ""), ("tcp", Tcp("0.0.0.0"), "")):
-    rows = ("an address in numbers opens %s on this computer" % kind, "a name that leads to this computer opens no %s there, and the log says so" % kind)
+    rows = ("an address in numbers opens %s on this computer" % kind, "a name that leads to this computer opens no %s there, and the log and the status say so" % kind)
     if kind == "srt" and not SRT: not_tried("this FFmpeg has no SRT", *rows); continue
     # Without this row the silence of the next one would prove nothing.
     state, log = play(kind + "-number", 9, url="%s://127.0.0.1:%d%s" % (kind, server.port, path), more=twin(kind, "number"))
     check(rows[0], server.calls > 1, (state, server.calls, log[-500:]))
     if kind == "rtmp": check("an RTMP server hears the address that the project names", set(server.targets) == {"rtmp://127.0.0.1:%d/live" % server.port}, server.targets)
     seen = server.calls
-    state, log = play(kind + "-turned", 9, url="%s://%s:%d%s" % (kind, near[0], server.port, path), more=twin(kind, "turned"))
-    check(rows[1], server.calls == seen and state != "playing" and "leads to this computer" in log, (state, server.calls - seen, log[-500:]))
+    faults = set()
+    state, log = play(kind + "-turned", 9, url="%s://%s:%d%s" % (kind, near[0], server.port, path), more=twin(kind, "turned"),
+                      also=lambda whole: faults.update(r.get("fault") for r in whole.get("inputs") or [] if str(r.get("id", r.get("input"))) == "4"))
+    check(rows[1], server.calls == seen and state != "playing" and "leads to this computer" in log and "NameRefused" in faults, (state, server.calls - seen, faults, log[-500:]))
     # A name of the studio's own network, where the machine has one. No row counts on it.
     lan = [n for n in (socket.gethostname(), socket.gethostname() + ".local") if any("." in a and not a.startswith(("127.", "169.254.")) for a in leads(n))]
     if kind != "rtmp" or not lan: continue

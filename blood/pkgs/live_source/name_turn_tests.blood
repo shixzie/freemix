@@ -47,7 +47,7 @@ test "hostile: a name that leads to this computer opens nothing, is said once, a
         let id = Sources.open(named_spec("srt://cam.test:9000"))?
         wide_later(1)
         assert name_answer("", freemix.types.NAME_KEPT)? == 0
-        assert Sources.status(id)?.state == (SourceState.Recovering { attempt: 1, error: .Unreachable })
+        assert Sources.status(id)?.state == (SourceState.Recovering { attempt: 1, error: .NameRefused })
         assert Sources.note(id) == .Some(NAME_TURNED.clone())
         wide_later(100)
         assert name_answer("", freemix.types.NAME_KEPT)? == 0 && Sources.note(id) is .None
@@ -106,6 +106,26 @@ test "name turn: the next address follows at once, and the one that worked comes
         assert ScreenScript.script(name_answer(both, 0)?).contains("198.51.100.7")
         // This server was reached and refused the login, so no other one is asked.
         assert told(id, refused_srt("BADSECRET", "Incorrect passphrase"), 251)? is .Recovering { error: .Denied, .. } && ScreenScript.live() == 0
+    } }
+}
+
+test "name turn: an address that says nothing makes way for the next one, and once for all" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = Sources.open(named_spec("rtmp://live.test/app/key"))?
+        wide_later(1)
+        let both = "2001:db8::5\n198.51.100.7\n"
+        let silent = name_answer(both, 0)?
+        assert ScreenScript.script(silent).contains("file 'rtmp://[2001:db8::5]/app/key'\n")
+        wide_later(9_000)
+        assert ScreenScript.running("ffmpeg") == silent
+        wide_later(2_000)
+        let next = ScreenScript.running("ffmpeg")
+        assert next > silent && ScreenScript.live() == 1 && ScreenScript.script(next).contains("198.51.100.7") && Sources.status(id)?.reconnects == 0
+        ScreenScript.send(next, [1u8, 2, 3, 4])
+        for _ in 0..3 { Sources.poll(0) }
+        let _ = told(id, cannot_reach(), 251)?
+        wide_later(100)
+        assert ScreenScript.script(name_answer(both, 0)?).contains("198.51.100.7")
     } }
 }
 

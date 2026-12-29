@@ -430,6 +430,8 @@ priv fn pump_direct_row(mut row: DirectRow, ffmpeg: str, closed: bool, rounds: u
             active = false
         }
         let status = c.status()
+        let place = c.place()
+        if !place.is_empty() && place != row.plan.from.good_place { row.plan.from.good_place = place }
         if !active {
             direct_settle(mut row, status, now_ms)
             return false

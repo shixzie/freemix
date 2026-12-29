@@ -8,7 +8,11 @@ priv service TurnBook {
     fn scripts() -> Vec<str>
 }
 
-/// The first child started gives the first answer, and so on. One without an answer never ends by itself.
+/// The first child started gives the first answer, and so on. One without an answer never ends by itself, nor does SILENT.
+priv const SILENT: u8 = 254
+
+priv fn turn_silent(answers: Vec<(Vec<u8>, u8)>, id: u64) -> bool { id > answers.len() || answers[id - 1].1 == SILENT }
+
 priv layer TurnKids(answers: Vec<(Vec<u8>, u8)>): freemix.process.Processes, TurnBook {
     let kids: std.sync.Mutex<Vec<TurnKid>> = std.sync.Mutex.new([])
     fn started() -> Vec<str> { kids.with { mut all => all.map { k => k.spec.clone() } } }
@@ -31,12 +35,12 @@ priv layer TurnKids(answers: Vec<(Vec<u8>, u8)>): freemix.process.Processes, Tur
             data
         }
         for i in 0..bytes.len() { into[i] = bytes[i] }
-        if !bytes.is_empty() { .Moved { bytes: bytes.len() } } else if id <= answers.len() { .Closed } else { .Blocked }
+        if !bytes.is_empty() { .Moved { bytes: bytes.len() } } else if turn_silent(answers, id) { .Blocked } else { .Closed }
     }
     fn poll_once(id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } {
         let code = kids.with { mut all => all[id - 1].code }
         freemix.process.ProcStatus {
-            id, pid: 1, phase: if id <= answers.len() { .Exited { exit: .Code { code } } } else { .Running },
+            id, pid: 1, phase: if turn_silent(answers, id) { .Running } else { .Exited { exit: .Code { code } } },
             stdin_open: false, stdout_open: true, extra_open: false, stderr_bytes: 0,
         }
     }
@@ -88,6 +92,28 @@ test "hostile: a direct copy asks for the server's name first and opens only wha
         provide { TurnKids([(b"203.0.113.5\n198.51.100.7\n".to_vec(), 0u8), (movie[0..movie.len() - 1].to_vec(), 1)]) } {
             let s = turn_run("/rec/b.mp4")?
             assert s.end == .Some(.Exited) && s.pictures == 2 && TurnBook.started().len() == 2
+        }
+    }
+}
+
+test "direct ingest: an address that says nothing makes way for the next one, and the next copy starts with the one that worked" {
+    let movie = direct_movie(3)?
+    let both = b"2001:db8::5\n198.51.100.7\n".to_vec()
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, DirectSpace(8_000_000_000) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let good = ""
+        for (name, answers, at) in [("a", [(both.clone(), 0u8), ([], SILENT), (movie.clone(), 0)].to_vec(), 2u64), ("b", [(both.clone(), 0u8), (movie.clone(), 0)].to_vec(), 1)] {
+            provide { TurnKids(answers) } {
+                let source = DirectSource { url: "rtmp://live.test/app/key", name_judge: .Some("/test/judge"), good_place: good.clone() }
+                let c = DirectCopy.start("ffmpeg", source, DirectFile.new("/rec/${name}.mp4", RecordPlan {})?)?
+                for _ in 0..30 {
+                    if !c.pump(2) { break }
+                    std.sys.Clock.Test.advance(std.time.millis(1_000))
+                }
+                assert c.status().pictures == 3 && TurnBook.scripts()[at].contains("file 'rtmp://198.51.100.7/app/key'\n") && TurnBook.started().len() == at + 1
+                good = c.place()
+                assert good == "198.51.100.7"
+            }
         }
     }
 }

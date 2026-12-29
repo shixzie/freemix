@@ -5,7 +5,7 @@ namespace freemix.live_source
 // up this source alone, and its answer is used for that one connection.
 
 /// Said once for each row of refusals. It names no address: the operator knows which input it is.
-priv const NAME_TURNED: str = "the name of its server leads to this computer or its link now, so it was not opened. For a server on this computer write localhost or 127.0.0.1"
+priv const NAME_TURNED: str = "the name of its server leads to this computer or to a link-local address now, so it was not opened. For a camera or server there write its address in numbers; for one on this computer 127.0.0.1 or localhost"
 
 priv struct NameTurn {
     /// The address for the run that comes next, or that runs. Empty where nothing is looked up.
@@ -66,7 +66,7 @@ priv fn pump_name(mut s: Source, child: u64, now: u64) -> bool needs { freemix.p
     s.probe = []
     if exit == (freemix.process.ProcExit.Code { code: freemix.types.NAME_KEPT }) {
         s.turn.kept = true
-        fail SourceError.Unreachable
+        fail SourceError.NameRefused
     }
     if exit == (freemix.process.ProcExit.Code { code: freemix.types.NAME_UNKNOWN }) { fail SourceError.Unreachable }
     if exit != (freemix.process.ProcExit.Code { code: 0 }) { fail SourceError.Process }
@@ -82,7 +82,8 @@ priv fn pump_name(mut s: Source, child: u64, now: u64) -> bool needs { freemix.p
 }
 
 /// Whether the run that failed with `e` never reached its server and the name has another address, which is then the
-/// next one. FFmpeg went through all of them itself while it had the name.
+/// next one. FFmpeg went through all of them itself while it had the name. It gives up an address that does not answer by
+/// itself, after 5 s over TCP and 3 s over SRT, so only one that answers and then says nothing costs `stall_ms`.
 priv fn next_address(mut s: Source, e: SourceError) -> bool {
     if s.stage != .Running || frames_in(s) != s.run_frames || samples_in(s) != s.run_samples { return false }
     if !(e == .Unreachable || e == .Stalled || e is .Decoder { .. }) { return false }

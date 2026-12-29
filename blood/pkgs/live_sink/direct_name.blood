@@ -13,6 +13,9 @@ priv struct DirectTurn {
     said: Vec<u8> = []
     /// Addresses of the answer that were not tried. Nothing is left once media came.
     places: Vec<str> = []
+    /// The address FFmpeg has now, and the one that gave media.
+    at: str = ""
+    good: str = ""
 }
 
 priv const DIRECT_ANSWER: u64 = 4_096
@@ -30,6 +33,7 @@ priv fn direct_next(mut c: DirectCopy) -> bool needs { freemix.process.Processes
     let turn = taken
     turn.asking = false
     let place = turn.places.try_remove(0)
+    turn.at = place.clone() ?? ""
     let script = if place is .Some(at) { direct_script(turn.source, at) } else { "" }
     let started: Option<u64> = if script.is_empty() { .None } else { (try freemix.process.Processes.start(turn.ffmpeg)).ok() }
     c.turn = .Some(move turn)
@@ -46,8 +50,18 @@ priv fn direct_arrived(mut c: DirectCopy) {
     if c.turn.take() is .Some(taken) {
         let turn = taken
         turn.places = []
+        if turn.good != turn.at { turn.good = turn.at.clone() }
         c.turn = .Some(move turn)
     }
+}
+
+/// An address that does not answer would cost every file of a recording its first seconds, so the one that worked before
+/// comes first.
+priv fn good_first(places: Vec<str>, good: str) -> Vec<str> {
+    if !places.contains(good) { return places.clone() }
+    let out: Vec<str> = [good.clone()]
+    for place in places { if place != good { out.push(place.clone()) } }
+    out
 }
 
 /// Moves the question on: the answer is read, and FFmpeg takes the child's place.
@@ -76,7 +90,9 @@ priv fn direct_ask(mut c: DirectCopy, id: u64) needs { freemix.process.Processes
             .None
         }
     }
-    if exit == .Some(.Code { code: 0 }) { turn.places = freemix.types.read_addresses(std.text.from_utf8_lossy(turn.said.view_of())) }
+    if exit == .Some(.Code { code: 0 }) {
+        turn.places = good_first(freemix.types.read_addresses(std.text.from_utf8_lossy(turn.said.view_of())), turn.source.good_place)
+    }
     if exit.is_some() { turn.said = [] }
     c.turn = .Some(move turn)
     if broken { c.abort(.Exited); return }

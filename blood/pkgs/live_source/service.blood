@@ -301,7 +301,7 @@ priv fn relieve(mut t: Table, now: u64) needs { freemix.process.Processes } {
         spec.retries = 0
         spec.paused = false
         let fresh = Source { id: t.next, spec, repeat: false, paused: false, probes: Map.new(), woven: true, listed: s.listed, silent: s.silent,
-            proven: s.proven, deinterlacer: s.deinterlacer, form: s.form, form_known: s.form_known,
+            proven: s.proven, turn: NameTurn { good: s.turn.good.clone() }, deinterlacer: s.deinterlacer, form: s.form, form_known: s.form_known,
             relief: .For { id: s.id, was: s.generation, since: 0, until: now + RELIEF_NS } }
         t.next += 1
         t.sources.push(move fresh)

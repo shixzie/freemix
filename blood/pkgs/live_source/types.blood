@@ -27,6 +27,8 @@ pub enum SourceError {
     Denied
     Busy
     Unreachable
+    /// The name of its server leads to this computer or its link now. See `name_turn.blood`.
+    NameRefused
     /// The media lacks the streams the spec asked for.
     MissingStream
     /// A disallowed container or protocol, or unreadable media.

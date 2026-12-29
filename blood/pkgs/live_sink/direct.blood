@@ -153,6 +153,8 @@ pub struct DirectSource {
     /// For rtmp and srt: the program that looks up the server's name before each copy and says which of its addresses
     /// may be opened. It answers `NAME_COMMAND` of `freemix.types`.
     pub name_judge: Option<str> = .None
+    /// The address that gave media to an earlier copy, from `DirectCopy.place`. It is tried first if it is still an answer.
+    pub good_place: str = ""
 }
 
 /// The protocols a source may use, itself and beneath it.
@@ -302,6 +304,9 @@ pub fn DirectCopy.start(ffmpeg: str, source: DirectSource, move file: DirectFile
 }
 
 pub fn DirectCopy.status(c: DirectCopy) -> DirectStatus { c.file.status.clone() }
+
+/// The address of the server that gave this copy its media; empty before, and where no name was looked up.
+pub fn DirectCopy.place(c: DirectCopy) -> str { if c.turn is .Some(t) { t.good.clone() } else { "" } }
 
 /// Kills the child. If the system will not end it yet, a later pump tries again.
 priv fn direct_kill(mut c: DirectCopy) needs { freemix.process.Processes } {
