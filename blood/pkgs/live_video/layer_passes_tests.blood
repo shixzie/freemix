@@ -1,0 +1,208 @@
+namespace freemix.live_video
+
+// A scene that is drawn in parts, because its pictures would not fit in memory together, against the same scene drawn at once.
+
+priv const LPS_WHOLE: u64 = W * H * 4
+priv const LPS_OTHER: freemix.types.SceneId = freemix.types.SceneId { value: 3 }
+
+/// The rig of the precompose tests with `count` layers of thirteen kinds, in another order for each seed.
+priv fn lps_rig(count: u64, seed: u64) -> ReuseRig fails { freemix.titles.InstantiateError } {
+    let r = sr_rig()?
+    r.show.scene_flatten.clear()
+    r.show.inputs[3].source = .Bars
+    r.sources = [noise_frame(20, W, H, false), noise_frame(22, W, H, true)].to_vec()
+    r.show.scenes[0].layers.clear()
+    for n in 0..count {
+        let layer = sr_layer(n + 1, .Input { id: vid(20 + n % 2 * 2) }, 0, 0, 64, 32)
+        match (n * 5 + seed) % 13 {
+            0 => {}
+            1 => layer = sr_layer(n + 1, .Input { id: vid(20) }, 11, 5, 23, 14)
+            2 => layer.key = .Some(lp_key(0, 0))
+            3 => layer.key = .Some(.Chroma(freemix.model.ChromaLayerKey { red: 40, green: 200, blue: 60, similarity: 60, smoothness: 90,
+                refinement: freemix.model.KeyRefinement { light_wrap: 200, light_wrap_width: 3 } }))
+            4 => layer.mask = .Some(freemix.model.RectMask { x: 4, y: 3, width: 32, height: 11, invert: true })
+            5 => layer.matte = .Some(freemix.model.LayerMatte { feather: 2, ..freemix.model.LayerMatte.inset(900) })
+            6 => layer.key = .Some(.Fill(freemix.model.FillLayerKey { key_input: vid(22) }))
+            7 => layer.source = .Scene { id: SR_CHILD }
+            8 => layer.source = .Input { id: vid(2) }
+            9 => layer.source = .Input { id: vid(3) }
+            10 => layer.geometry.tilt_millidegrees = 9_000
+            11 => layer.effects = [dbt_effect("blur", [2])]
+            _ => layer.source = .Input { id: vid(4) }
+        }
+        if n % 3 != 0 { layer.opacity = (90 + (n * 31 + seed) % 160).to_u8() }
+        if n % 4 == 1 {
+            r.show.grading.layers.push(freemix.model.LayerGradeAssignment { source: .Inline { values: freemix.model.GradeValues { saturation_milli: 300 + n.to_i64() * 40 } },
+                target: freemix.model.SceneLayerRef { scene: SR_SCENE, layer: layer.id } })
+        }
+        r.show.scenes[0].layers.push(move layer)
+    }
+    move r
+}
+
+/// The picture with room for so many bytes, and the passes it took beyond the first of each scene.
+priv fn lps_draw(r: ReuseRig, bus: Bus, room: u64) -> (freemix.types.RawVideo, u64) fails { VideoError } {
+    let cache = Cache.new()
+    cache.room = room
+    let f = render(mut cache, r.show, r.project, r.sources, bus, W, H)?
+    // Whatever was counted was let go again.
+    assert cache.held == 0
+    (move f, cache.passes)
+}
+
+/// `count` whole layers of one camera that let the ones below through.
+priv fn lps_stack(count: u64) -> Vec<freemix.model.Layer> {
+    let out: Vec<freemix.model.Layer> = []
+    for n in 0..count {
+        let l = sr_layer(n + 1, .Input { id: vid(20) }, 0, 0, 64, 32)
+        if n > 0 { l.opacity = (60 + n).to_u8() }
+        out.push(move l)
+    }
+    move out
+}
+
+/// A second scene, and inputs 30 and 31 that show the two.
+priv fn lps_pair(mut r: ReuseRig, move layers: Vec<freemix.model.Layer>) {
+    r.show.scenes.push(freemix.model.Scene { id: LPS_OTHER, layers: move layers })
+    r.show.inputs.push(freemix.engine.ShowInput.initial(vid(30), "First", .Scene { scene: SR_SCENE }))
+    r.show.inputs.push(freemix.engine.ShowInput.initial(vid(31), "Second", .Scene { scene: LPS_OTHER }))
+    r.show.switcher.mixes[0].program = .Input(vid(30))
+}
+
+priv fn lps_move(mut r: ReuseRig, kind: freemix.switcher.TransitionKind) {
+    let run = freemix.switcher.TransitionRun.for_mix(kind, .Input(vid(30)), .Input(vid(31)), 30)
+    run.elapsed_frames = 13
+    r.show.switcher.mixes[0].transition = .Some(run)
+}
+
+test "layers in passes: a scene drawn in parts has the bytes of one drawn at once, whatever its layers do to what is below them" {
+    let parts: u64 = 0
+    for seed in 0..13 {
+        let r = lps_rig(20, seed)?
+        r.show.scenes[0].background.alpha = ([255u8, 140, 0])[seed % 3]
+        let (want, once) = lps_draw(r, .Scene(SR_SCENE), HELD_ROOM)?
+        assert once == 0
+        for room in [1u64, 2, 3, 6, 11] {
+            let (got, passes) = lps_draw(r, .Scene(SR_SCENE), room * LPS_WHOLE)?
+            assert got == want
+            assert passes > 0 || room > 3
+            parts += passes
+        }
+    }
+    assert parts > 13 * 3
+}
+
+test "layers in passes: scenes in scenes, transitions and overlays keep their bytes with little room" {
+    let r = lps_rig(14, 4)?
+    let nested = lps_stack(9)
+    nested[3].source = .Scene { id: SR_SCENE }
+    nested[6].source = .Input { id: vid(30) }
+    lps_pair(mut r, move nested)
+    r.show.switcher.overlays[0].take(vid(31))
+    r.show.switcher.overlays[0].position = .TopLeft
+    r.show.switcher.overlays[1].take(vid(3))
+    r.show.switcher.overlays[1].opacity = 90
+    for kind in [freemix.switcher.TransitionKind.Fade, .AlphaFade, .Slide, .Fly] {
+        lps_move(mut r, kind)
+        let (want, once) = lps_draw(r, .Program, HELD_ROOM)?
+        assert once == 0
+        for room in [1u64, 3, 8] {
+            let (got, passes) = lps_draw(r, .Program, room * LPS_WHOLE)?
+            assert got == want && passes > 0
+        }
+    }
+}
+
+test "layers in passes: many frames from one cache with little room are those of new caches" {
+    let r = lps_rig(26, 7)?
+    let cache = Cache.new()
+    cache.room = 2 * LPS_WHOLE
+    for _ in 0..5 {
+        r.show.current_frame += 1
+        let got = render(mut cache, r.show, r.project, r.sources, .Scene(SR_SCENE), W, H)?
+        assert cache.passes > 0 && cache.held == 0
+        assert got == lps_draw(r, .Scene(SR_SCENE), HELD_ROOM)?.0
+        // The plain colour and the test pattern wait for the next frame.
+        assert cache.generated.len() >= 2
+    }
+}
+
+test "layers in passes: what fitted before is drawn at once, and more only from the 33rd picture on" {
+    let r = lps_rig(0, 0)?
+    lps_pair(mut r, lps_stack(13))
+    // 32 whole pictures are what there is room for at 1920x1080. With 29 layers a cut to a scene was the most that could be drawn.
+    let room = 32 * LPS_WHOLE
+    for (count, passes) in [(1u64, 0u64), (29, 0), (32, 0), (33, 1), (63, 1), (64, 2)] {
+        r.show.scenes[0].layers = lps_stack(count)
+        assert lps_draw(r, .Program, room)?.1 == passes
+    }
+    // During a fade the first picture is held while the second scene is drawn. 14 and 13 layers were the most.
+    r.show.scenes[0].layers = lps_stack(14)
+    lps_move(mut r, .Fade)
+    assert lps_draw(r, .Program, room)?.1 == 0
+    r.show.scenes[2].layers = lps_stack(32)
+    assert lps_draw(r, .Program, room)?.1 == 1
+}
+
+/// The same bytes everywhere. The colour, if so.
+priv fn lps_flat(f: freemix.types.RawVideo) -> Option<[u8; 4]> {
+    let first: [u8; 4] = [f.data[0], f.data[1], f.data[2], f.data[3]]
+    let at: u64 = 0
+    while at < f.data.len() {
+        for k in 0..4 { if f.data[at + k] != first[k] { return .None } }
+        at += 4
+    }
+    .Some(first)
+}
+
+test "layers in passes: 33 whole layers at 1920x1080, ten in UHD and a fade in UHD are drawn, in the colours of a small canvas" {
+    let show = freemix.engine.ShowState.demo()
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: W, height: H }
+    let r = ReuseRig { show, project, sources: [] }
+    r.show.scenes.push(freemix.model.Scene { id: SR_SCENE })
+    lps_pair(mut r, [])
+    for (width, height, first, second, passes) in [(1920u64, 1080u64, 33u64, 0u64, 1u64), (3840, 2160, 10, 0, 1), (3840, 2160, 2, 2, 0)] {
+        for (scene, count) in [(0u64, first), (1, second)] {
+            r.show.scenes[scene].layers.clear()
+            for n in 0..count {
+                let l = sr_layer(n + 1, .Input { id: vid(2 + (n + scene) % 3) }, 0, 0, 64, 32)
+                if n > 0 { l.opacity = (70 + n * 5).to_u8() }
+                r.show.scenes[scene].layers.push(move l)
+            }
+        }
+        r.show.switcher.mixes[0].transition = .None
+        if second > 0 { lps_move(mut r, .Fade) }
+        let small = render(mut Cache.new(), r.show, r.project, [], .Program, W, H)?
+        let cache = Cache.new()
+        let big = render(mut cache, r.show, r.project, [], .Program, width, height)?
+        assert big.data.len() == width * height * 4 && cache.passes == passes
+        assert lps_flat(small).is_some() && lps_flat(big) == lps_flat(small)
+    }
+}
+
+test "layers in passes: scenes inside one another keep a limit at every size" {
+    let show = freemix.engine.ShowState.demo()
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: W, height: H }
+    let first: Bus = .Scene(freemix.types.SceneId { value: 1 })
+    // Each scene shows the next one, and the last is empty.
+    for (deep, wide, fits) in [(32u64, 1u64, true), (33, 1, false), (8, 2, true), (10, 2, false)] {
+        show.scenes.clear()
+        for n in 1..=deep {
+            let layers: Vec<freemix.model.Layer> = []
+            if n < deep { for k in 0..wide { layers.push(sr_layer(k + 1, .Scene { id: freemix.types.SceneId { value: n + 1 } }, 0, 0, 64, 32)) } }
+            show.scenes.push(freemix.model.Scene { id: freemix.types.SceneId { value: n }, layers: move layers })
+        }
+        let drawn = try render(mut Cache.new(), show, project, [], first, W, H)
+        if fits { assert drawn.is_ok() } else { assert drawn is .Err(.GraphLimit) }
+    }
+    // The count of visits is the same in UHD. What may stay in memory is counted in bytes.
+    let cache = Cache.new()
+    let _ = begin(mut cache, show, project, 3840, 2160)?
+    assert cache.remaining == 512 && cache.held == 0
+    hold(mut cache, 2 * HELD_ROOM)?
+    assert (try hold(mut cache, 1)) is .Err(.GraphLimit)
+    let _ = begin(mut cache, show, project, 3840, 2160)?
+    assert cache.held == 0
+}

@@ -20,6 +20,8 @@ pub enum VideoError {
     /// A cyclic alias, or a crop or effect that does not fit its picture.
     InvalidAlias(u64)
     InvalidGrade
+    /// Too much inside one another: scenes in scenes, an output in itself, or
+    /// more held pictures than there is room for. Never the layers of a scene.
     GraphLimit
     Render(freemix.render.RenderError)
     Composite(freemix.compositor.CompositorError)
@@ -61,6 +63,12 @@ pub struct Cache {
     priv bars: Option<freemix.types.RawVideo>
     priv generated: Vec<GeneratedPicture> = []
     priv remaining: u64
+    /// Bytes of finished pictures that wait while more of this draw is made.
+    priv held: u64 = 0
+    /// With this much held a scene draws what it has before it goes on. Tests lower it.
+    priv room: u64 = HELD_ROOM
+    /// Passes of this draw beyond the first of each scene. Light wrap's are not counted.
+    priv passes: u64 = 0
     // Shared across consumers, even when their resolution-specific rasters
     // are swapped out. Only the frame clock advances this history.
     priv mixes: MixPictures = MixPictures {}
@@ -200,8 +208,11 @@ priv fn begin(
     cache.shape_warnings.clear()
     retire_scenes(mut cache.scenes, show, c.tick)
     // Bound recursive scene expansion, including acyclic graphs with shared
-    // subtrees. Count visits, not only depth, to bound retained layer buffers.
-    cache.remaining = std.num.min(512u64, 268_435_456u64 / (width * height * 4))
+    // subtrees: count visits, not only depth. What stays in memory meanwhile
+    // is counted on its own, by `hold`.
+    cache.remaining = 512
+    cache.held = 0
+    cache.passes = 0
     cache.titles.max_entries = std.num.min(8u64, 67_108_864u64 / (width * height * 4))
     if cache.titles.entries.len() > 0 {
         let d = cache.titles.entries[0].frame.format.dims
@@ -357,6 +368,19 @@ priv fn visit(mut cache: Cache, depth: u64) fails { VideoError } {
     if depth >= 32 || cache.remaining == 0 { fail VideoError.GraphLimit }
     cache.remaining -= 1
 }
+
+/// Pictures held at once before a scene draws them into one: 32 whole ones at 1920x1080, 8 at 3840x2160.
+priv const HELD_ROOM: u64 = 268_435_456
+
+/// Counts a picture that stays in memory while more is drawn. Each scene of a
+/// nest may keep one or two when the room is used up, so there is as much again
+/// for them. Only a nest of scenes or a virtual set can need more than that.
+priv fn hold(mut cache: Cache, bytes: u64) fails { VideoError } {
+    cache.held += bytes
+    if cache.held > cache.room + HELD_ROOM { fail VideoError.GraphLimit }
+}
+
+priv fn let_go(mut cache: Cache, bytes: u64) { cache.held = cache.held.saturating_sub(bytes) }
 
 priv fn solid(c: Canvas, r: u8, g: u8, b: u8, a: u8) -> freemix.types.RawVideo {
     let data = Vec.filled(c.width * c.height * 4, a)

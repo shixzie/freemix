@@ -107,6 +107,7 @@ pipewire_texture.sh	freemixd,freemix-cli,freemix-desktop	dbus,pipewire,pipewire-
 grade_bench.sh	-	-	30	SW-019	color	bench	quiet
 deep_speed.sh	-	-	100	SW-009	color	bench	quiet
 layer_speed.sh	-	-	100	SW-019	color	bench	quiet
+layer_speed.sh --passes	-	-	900	GX-011	color	bench	quiet
 omt_bench.sh	-	-	30	IN-019	omt	bench	quiet
 relay_bench.sh	-	-	30	IN-012	capture-node	bench	quiet
 mem_daemon.sh	-	-	270	-	daemon	check	-
@@ -133,6 +134,7 @@ multiview_walls.sh	freemixd,freemix-cli	-	900	SW-011	switcher	check	quiet
 wall_load.sh	freemixd,freemix-cli	-	600	SW-011	performance	check	quiet
 vertical_daemon.sh	freemixd,freemix-cli	-	240	SW-015,SW-014	switcher	check	-
 precompose_daemon.sh	freemixd,freemix-cli	-	60	SW-018	switcher	check	-
+layers_in_passes.sh	freemixd,freemix-cli	-	900	GX-011,SW-006	scenes	check	-
 layer_curve_daemon.sh	freemixd,freemix-cli	-	900	GX-011	titles	check	-
 modulation_daemon.sh	freemixd,freemix-cli	-	120	VJ-004,VJ-006	switcher	check	-
 grade_daemon.sh	freemixd,freemix-cli	python3-pyopencolorio	90	SW-019	color	check	-

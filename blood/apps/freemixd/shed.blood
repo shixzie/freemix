@@ -58,6 +58,9 @@ priv struct Shed {
     patience: u64 = 3
     /// Blocks since a rate last went up.
     raised: u64 = 1000
+    /// Nothing is left that may give way, and it is not enough. Blocks in a row with time over since.
+    spent: bool = false
+    rest: u64 = 0
     kept: Vec<ShedKept> = []
 }
 
@@ -133,7 +136,12 @@ priv fn shed_next(shed: Shed) -> Option<u64> {
 }
 
 priv fn shed_down(mut shed: Shed) {
-    let .Some(next) = shed_next(shed) else { return }
+    let .Some(next) = shed_next(shed) else {
+        shed.spent = true
+        shed.rest = 0
+        return
+    }
+    shed.spent = false
     // A rate that went up too early waits twice as long the next time.
     if shed.raised < 8 { shed.patience = std.num.min<u64>(shed.patience * 2, SHED_MOST_CALM) }
     shed.step = next
@@ -180,6 +188,10 @@ priv fn shed_tick(mut shed: Shed, work_ns: u64, behind_ns: u64, budget_ns: u64) 
         shed_restart(mut shed)
         return
     }
+    if shed.spent {
+        if mean < budget * 0.85 { shed.rest += 1 } else { shed.rest = 0 }
+        if shed.rest >= SHED_MOST_CALM { shed.spent = false }
+    }
     if shed.step > 0 {
         // What one drawing costs: ticks with one against ticks without.
         let lean = shed.ticks - shed.full
@@ -191,6 +203,7 @@ priv fn shed_tick(mut shed: Shed, work_ns: u64, behind_ns: u64, budget_ns: u64) 
         if then < budget * 0.85 { shed.calm += 1 } else { shed.calm = 0 }
         if shed.calm >= shed.patience {
             shed.step = before
+            shed.spent = false
             shed.calm = 0
             shed.raised = 0
             if shed.step == 0 { shed.kept.clear() }
@@ -206,11 +219,51 @@ priv fn shed_up(shed: Shed) -> u64 {
     shed.step - 1
 }
 
-/// For the operator, when the step changes.
-priv fn shed_line(shed: Shed) -> str {
+/// From so many layers on, what Program shows is named when the show is short of time.
+priv const SHED_LAYERS: u64 = 8
+
+/// Counts the layers that a scene draws, with those of the scenes in it. A count of 512 is not exact.
+priv fn count_layers(show: freemix.engine.ShowState, id: freemix.types.SceneId, mut count: u64) {
+    let .Some(i) = show.scene_index(id) else { return }
+    for layer in show.scenes[i].layers {
+        if !layer.enabled { continue }
+        if count >= 512 { return }
+        count += 1
+        match layer.source {
+            .Scene { id: child } => count_layers(show, child, mut count)
+            .Input { id: input } => if show.input_index(input) is .Some(k) && show.inputs[k].source is .Scene { scene } { count_layers(show, scene, mut count) }
+        }
+    }
+}
+
+/// Which input on Program has the most layers, for the end of `shed_line`. Both sides of a transition are drawn.
+priv fn program_layers(show: freemix.engine.ShowState) -> str {
+    let .Some(mix) = show.switcher.mix(1) else { return "" }
+    let sides = if mix.t_bar is .Some(bar) { [bar.from, bar.to].to_vec() } else if mix.transition is .Some(run) { [run.from, run.to].to_vec() }
+        else { [mix.program].to_vec() }
+    let (total, most, heaviest) = (0u64, 0u64, 0u64)
+    for side in sides {
+        let .Input(id) = side else { continue }
+        let .Some(i) = show.input_index(id) else { continue }
+        let .Scene { scene } = show.inputs[i].source else { continue }
+        let count: u64 = 0
+        count_layers(show, scene, mut count)
+        total += count
+        if count > most { most = count; heaviest = id.value }
+    }
+    if total < SHED_LAYERS { return "" }
+    if total == most { return ". Input ${heaviest} on Program is a scene of ${most} layers: fewer of them take less time" }
+    ". The transition on Program draws ${total} layers, ${most} of them in input ${heaviest}: a cut takes less time"
+}
+
+/// For the operator, when the step changes. `cause` is what `program_layers` says.
+priv fn shed_line(shed: Shed, cause: str = "") -> str {
     let (walls, previews) = SHED_STEPS[shed.step]
+    if shed.spent {
+        return "freemixd: the show is short of time and nothing is left that may be drawn less often; Program and recordings may repeat pictures${cause}"
+    }
     if shed.step == 0 { return "freemixd: the show has time again; every picture is drawn on every frame" }
     let words = if shed.walls_shown && walls > 1 { "MultiView is drawn on 1 frame in ${walls}" } else { "" }
     if previews > 1 { words = if words == "" { "Preview is drawn on 1 frame in ${previews}" } else { "${words} and Preview on 1 in ${previews}" } }
-    "freemixd: the show is short of time; ${words}; Program and recordings keep every frame"
+    "freemixd: the show is short of time; ${words}; Program and recordings keep every frame${cause}"
 }

@@ -40,7 +40,7 @@ test "deep: shedding neither swings nor starts where it cannot help" {
     // Half the walls fit and all of them do not: it stays at half, and does not try again and again.
     assert shed_play(mut shed, mut frame, mut behind, ShedCosts { always: 20_000, wall: 15_000, preview: 0 }, 9000, mut steps) == 0
     assert steps == [1u64].to_vec()
-    // A show without anything to shed is late as before, and says nothing.
+    // A show without anything to shed is late as before, and no step is taken.
     let (plain, at, late) = (Shed {}, 0u64, 0u64)
     let none: Vec<u64> = []
     assert shed_play(mut plain, mut at, mut late, ShedCosts { always: 40_000, wall: 0, preview: 0 }, 500, mut none) > 0
@@ -57,4 +57,59 @@ test "deep: shedding neither swings nor starts where it cannot help" {
     assert shed_repeat(mut small, .Preview, route, .None, 1, 0, dims) is .Some(_) && shed_repeat(mut small, .Preview, route, .None, 2, 0, dims) is .None
     assert shed_repeat(mut small, .Preview, route, .None, 1, 0, freemix.types.VideoDimensions { width: 32, height: 16 }) is .None
     assert shed_repeat(mut small, .Always, .Bus(.Program), .None, 1, 0, dims) is .None
+}
+
+priv fn shed_layers(count: u64) -> Vec<freemix.model.Layer> {
+    let out: Vec<freemix.model.Layer> = []
+    for k in 0..count { out.push(freemix.model.Layer { id: freemix.types.LayerId { value: k + 1 }, source: .Input { id: freemix.switcher.input(3) } }) }
+    move out
+}
+
+test "deep: a show with nothing left to give way says so once, and names the scene that takes the time" {
+    let (shed, frame, behind) = (Shed {}, 0u64, 0u64)
+    let steps: Vec<u64> = []
+    let _ = shed_play(mut shed, mut frame, mut behind, ShedCosts { always: 40_000, wall: 0, preview: 0 }, 500, mut steps)
+    assert shed.spent && shed.step == 0
+    assert shed_line(shed, ". Why") == "freemixd: the show is short of time and nothing is left that may be drawn less often; Program and recordings may repeat pictures. Why"
+    // A pause of a few seconds does not take it back: it would be said again and again.
+    let _ = shed_play(mut shed, mut frame, mut behind, ShedCosts { always: 5000, wall: 0, preview: 0 }, 300, mut steps)
+    assert shed.spent
+    let _ = shed_play(mut shed, mut frame, mut behind, ShedCosts { always: 5000, wall: 0, preview: 0 }, 3000, mut steps)
+    assert !shed.spent && steps.is_empty() && shed_line(shed).contains("has time again")
+
+    // With a MultiView and Preview the words come after the last step, and go when one is taken back.
+    let (busy, at, late) = (Shed {}, 0u64, 0u64)
+    let _ = shed_play(mut busy, mut at, mut late, ShedCosts { always: 40_000, wall: 6000, preview: 4000 }, 500, mut steps)
+    let lowest = busy.step
+    assert busy.spent && lowest > 0 && shed_next(busy) is .None
+    while busy.step == lowest && at < 5000 {
+        assert busy.spent
+        let _ = shed_play(mut busy, mut at, mut late, ShedCosts { always: 5000, wall: 6000, preview: 4000 }, 1, mut steps)
+    }
+    assert busy.step < lowest && !busy.spent
+
+    let show = freemix.engine.ShowState.demo()
+    let (wall, inner) = (freemix.types.SceneId { value: 7 }, freemix.types.SceneId { value: 8 })
+    show.scenes.push(freemix.model.Scene { id: wall, layers: shed_layers(5) })
+    show.scenes.push(freemix.model.Scene { id: inner, layers: shed_layers(4) })
+    show.inputs[0].source = .Scene { scene: wall }
+    show.switcher.mixes[0].program = .Input(freemix.switcher.input(1))
+    // Five layers are not worth a word. Six with a scene of four in the last one are ten.
+    assert program_layers(show) == ""
+    show.scenes[0].layers.push(freemix.model.Layer { id: freemix.types.LayerId { value: 6 }, source: .Scene { id: inner } })
+    assert program_layers(show) == ". Input 1 on Program is a scene of 10 layers: fewer of them take less time"
+    show.scenes[0].layers[0].enabled = false
+    show.inputs[1].source = .Scene { scene: inner }
+    show.switcher.mixes[0].transition = .Some(freemix.switcher.TransitionRun.for_mix(.Fade, .Input(freemix.switcher.input(1)), .Input(freemix.switcher.input(2)), 30))
+    assert program_layers(show) == ". The transition on Program draws 13 layers, 9 of them in input 1: a cut takes less time"
+    // A scene in itself is refused elsewhere. The count ends all the same.
+    show.scenes[1].layers[0].source = .Scene { id: inner }
+    assert program_layers(show).contains("layers")
+}
+
+test "daemon: a picture that is nested too deep is refused in words that fit a stream's detail" {
+    let words = picture_fault(.GraphLimit)
+    assert words == "scenes nested too deep, or too many paused inputs or mixes"
+    assert words.len() <= freemix.protocol.MAX_STREAM_DETAIL_BYTES
+    assert picture_fault(.MissingBus) == std.text.show(freemix.live_video.VideoError.MissingBus)
 }

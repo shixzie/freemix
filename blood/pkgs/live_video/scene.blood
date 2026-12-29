@@ -199,7 +199,9 @@ priv fn keyed_pixels(
         let (spec, refinement) = layer_key(c, key, layer.id)?
         if key is .Fill(k) {
             // A key input without a frame refuses like any other source.
+            hold(mut cache, f.data.len())?
             let picture = cropped_owned(source_frame(mut cache, c, show, project, sources, k.key_input, depth + 1)?, crop)
+            let_go(mut cache, f.data.len())
             key_code_rows(mut f.data, .Some(picture.data), w, h, spec, k.channel == .Alpha, .None, refinement, mask)
         } else {
             // A polygon has to go between the key and the effects. Leave
@@ -356,6 +358,61 @@ priv fn scene_layer(
     (spec, move f)
 }
 
+/// Layers of a scene that wait to be drawn over one another, the lowest first.
+priv struct LayerPass {
+    scene: freemix.compositor.SceneSpec
+    frames: Vec<freemix.types.RawVideo> = []
+    asked: Vec<Option<AskedGrade>> = []
+    lent: Vec<(u64, freemix.compositor.LayerPixels)> = []
+    titles: Vec<(u64, freemix.compositor.PictureKey)> = []
+    /// What `Cache.held` counts for `frames`.
+    bytes: u64 = 0
+}
+
+priv fn add_layer(
+    mut cache: Cache, mut p: LayerPass, spec: freemix.compositor.LayerSpec, move f: freemix.types.RawVideo, move ask: Option<AskedGrade>,
+) fails { VideoError } {
+    let size = f.data.len()
+    hold(mut cache, size)?
+    p.bytes += size
+    if spec.pixels is .Solid(_) | .Bars { .. } { p.lent.push((p.frames.len(), spec.pixels)) }
+    if spec.content is .Some(known) { p.titles.push((p.frames.len(), known)) }
+    p.scene.push_layer(spec)
+    p.frames.push(move f)
+    p.asked.push(move ask)
+}
+
+/// Draws the layers that wait. Rasters that they only read go back to their caches.
+priv fn draw_layers(mut cache: Cache, mut p: LayerPass, c: Canvas, program: Option<ProgramDraw> = .None)
+    -> freemix.types.RawVideo needs { Raster, Bands } fails { VideoError } {
+    let result = compose(p.scene, p.frames, program)?
+    let titles = std.mem.take(mut p.titles)
+    for (place, known) in titles {
+        let empty: Vec<u8> = []
+        cache.titles.give_back(known, freemix.types.RawVideo { data: std.mem.replace(mut p.frames[place].data, move empty), ..p.frames[place] })
+    }
+    let lent = std.mem.take(mut p.lent)
+    // From the end, so that the earlier places stay right.
+    for i in 0..lent.len() {
+        let (place, pixels) = lent[lent.len() - 1 - i]
+        if (try p.frames.remove(place)) is .Ok(frame) { give_back(mut cache, c, pixels, move frame) }
+    }
+    p.frames.clear()
+    p.asked.clear()
+    let_go(mut cache, p.bytes)
+    p.bytes = 0
+    move result
+}
+
+/// Later layers draw over `below`, premultiplied and as large as the canvas.
+/// The compositor keeps just such bytes between two layers, so a scene drawn in
+/// parts has the bytes of one drawn at once, whatever a layer does to what is under it.
+priv fn draw_over(mut cache: Cache, mut p: LayerPass, c: Canvas, move below: freemix.types.RawVideo) fails { VideoError } {
+    p.scene = new_scene(c, freemix.compositor.Rgba8.transparent())?
+    let base = freemix.compositor.LayerSpec { scale_width: c.width, scale_height: c.height, alpha_mode: .Premultiplied }
+    add_layer(mut cache, mut p, base, move below, .None)?
+}
+
 priv fn scene_frame(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.SceneId, depth: u64,
@@ -367,11 +424,9 @@ priv fn scene_frame(
     visit(mut cache, depth)?
     let .Some(index) = show.scene_index(id) else { fail VideoError.MissingScene(id.value) }
     let bg = show.scenes[index].background
-    let scene = new_scene(c, freemix.compositor.Rgba8.new(bg.red, bg.green, bg.blue, bg.alpha))?
-    let frames: Vec<freemix.types.RawVideo> = []
-    let lent: Vec<(u64, freemix.compositor.LayerPixels)> = []
-    let titles: Vec<(u64, freemix.compositor.PictureKey)> = []
-    let asked: Vec<Option<AskedGrade>> = []
+    let p = LayerPass { scene: new_scene(c, freemix.compositor.Rgba8.new(bg.red, bg.green, bg.blue, bg.alpha))? }
+    let canvas = c.width * c.height * 4
+    let parts = false
     let kept: Option<KeyedInput> = .None
     let top: Option<freemix.model.Layer> = .None
     let at: Option<freemix.animation.ClipPosition> =
@@ -379,52 +434,42 @@ priv fn scene_frame(
     for n in draw_order(cache.mixes.opacity, c, show, show.scenes[index]) {
         if !show.scenes[index].layers[n].enabled { continue }
         let .Some((layer, area)) = frame_layer(cache.mixes.opacity, c, show, show.scenes[index], show.scenes[index].layers[n], at)? else { continue }
-        let (spec, f) = scene_layer(mut cache, mut kept, c, area, show, project, sources, id, layer, frames.len(), depth)?
+        // The next layer may need a whole picture more. Below one of them there is nothing to gain.
+        if p.bytes > canvas && cache.held + canvas > cache.room {
+            settle_layers(mut cache, c, show.grading, mut p.scene, mut p.frames, mut p.asked)?
+            let below = draw_layers(mut cache, mut p, c)?
+            draw_over(mut cache, mut p, c, move below)?
+            cache.passes += 1
+            parts = true
+        }
+        let (spec, f) = scene_layer(mut cache, mut kept, c, area, show, project, sources, id, layer, p.frames.len(), depth)?
         let ask = asked_grade(cache.mixes.opacity, show, id, layer.id, .Some(c))?
         if layer.key is .Some(key) {
             let r = key.refinement()
             if r.light_wrap > 0 {
                 f = grade_now(mut cache, show.grading, ask, move f)?
-                settle_layers(mut cache, c, show.grading, mut scene, mut frames, mut asked)?
-                let below = compose(scene, frames)?
+                settle_layers(mut cache, c, show.grading, mut p.scene, mut p.frames, mut p.asked)?
+                let below = draw_layers(mut cache, mut p, c)?
                 let width = std.num.max(1u64, radius(c, r.light_wrap_width.to_u64()))
                 let base = wrap_layer(c, move below, spec, move f, r.light_wrap, width)?
-                // Later layers draw over this result as a full-canvas base.
-                scene = new_scene(c, freemix.compositor.Rgba8.transparent())?
-                scene.push_layer(freemix.compositor.LayerSpec {
-                    scale_width: c.width, scale_height: c.height, alpha_mode: .Premultiplied
-                })
-                frames = []
-                asked = [.None]
-                lent.clear()
-                titles.clear()
-                frames.push(move base)
+                draw_over(mut cache, mut p, c, move base)?
+                parts = true
                 continue
             }
         }
-        scene.push_layer(spec)
-        if spec.pixels is .Solid(_) | .Bars { .. } {
-            lent.push((frames.len(), spec.pixels))
-        }
-        if spec.content is .Some(known) { titles.push((frames.len(), known)) }
-        frames.push(move f)
-        asked.push(move ask)
+        add_layer(mut cache, mut p, spec, move f, move ask)?
         top = .Some(move layer)
     }
-    settle_layers(mut cache, c, show.grading, mut scene, mut frames, mut asked)?
-    if lent.is_empty() && titles.is_empty() && top is .Some(only) && top_is_all(c, only, scene, frames) {
-        if (try frames.pop()) is .Ok(whole) { return handed_through(move whole) }
+    settle_layers(mut cache, c, show.grading, mut p.scene, mut p.frames, mut p.asked)?
+    if p.lent.is_empty() && p.titles.is_empty() && top is .Some(only) && top_is_all(c, only, p.scene, p.frames) {
+        if (try p.frames.pop()) is .Ok(whole) {
+            let_go(mut cache, p.bytes)
+            return handed_through(move whole)
+        }
     }
-    let result = compose(scene, frames, matching_draw(program, id, frames.len()))?
-    for (place, known) in titles {
-        let empty: Vec<u8> = []
-        cache.titles.give_back(known, freemix.types.RawVideo { data: std.mem.replace(mut frames[place].data, move empty), ..frames[place] })
-    }
-    // From the end, so that the earlier places stay right.
-    for i in 0..lent.len() {
-        let (place, pixels) = lent[lent.len() - 1 - i]
-        if (try frames.remove(place)) is .Ok(frame) { give_back(mut cache, c, pixels, move frame) }
-    }
+    // A draw is known by the device pictures of a whole scene, never by a part of one.
+    let known = if parts { .None } else { matching_draw(program, id, p.frames.len()) }
+    let result = draw_layers(mut cache, mut p, c, known)?
     // The compositor returns premultiplied pixels. Sources and grades
     // consume straight RGBA, including when this is another scene's layer.
     if bg.alpha != 255 {

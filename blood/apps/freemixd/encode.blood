@@ -12,6 +12,15 @@ priv fn wants_output(d: Destination, show: freemix.engine.ShowState) -> bool {
     false
 }
 
+/// What an output says of a picture that could not be drawn. The renderer's own name for "too much at once" tells an operator nothing.
+/// A stream shows these words as its detail, which holds `MAX_STREAM_DETAIL_BYTES`.
+priv fn picture_fault(error: freemix.live_video.VideoError) -> str {
+    if error is .GraphLimit {
+        return "scenes nested too deep, or too many paused inputs or mixes"
+    }
+    std.text.show(error)
+}
+
 priv fn output_failed(mut d: Destination, fault: str, now_ms: u64, code: freemix.protocol.OutputFailureCode = .Unknown) {
     d.status.fault = .Some(fault.clone())
     d.status.failure = .Some(freemix.protocol.OutputFailure.new(code))
@@ -711,7 +720,7 @@ priv fn shared_output_tick(
                 .Err(.ProviderRequired(_)) if slot.handle is .None => slot.status.state = "waiting_for_source",
                 .Err(error) => {
                     finish_segment(mut slot, now_ms)
-                    output_failed(mut slot, std.text.show(error), now_ms)
+                    output_failed(mut slot, picture_fault(error), now_ms)
                 },
             }
         }
