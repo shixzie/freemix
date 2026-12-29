@@ -103,6 +103,10 @@ priv fn station_notice_failure(phase: freemix.devices.NotificationStatus) -> fre
     }
 }
 
+priv fn station_notice_name(event: freemix.protocol.HealthNotification) -> freemix.ui.GuideText {
+    if event.only_left_out() { freemix.ui.left_out_alert_name() } else { freemix.ui.station_rule_name(event.rule) }
+}
+
 /// UI thread only. All native calls return at once. Names and addresses from
 /// the production never appear in a notification, even on the lock screen.
 priv fn station_notice_turn(mut m: StationMount, lang: freemix.ui.GuideLanguage, now_ms: u64, closing: u64 = 0)
@@ -117,7 +121,7 @@ priv fn station_notice_turn(mut m: StationMount, lang: freemix.ui.GuideLanguage,
     if m.notices.phase == .Ready && freemix.ui.station_blocked(m.state, m.data).en.is_empty() {
         if station_notice_next(mut m.notices.watch, m.data, m.alert_at, now_ms) is .Some(event) {
             let grade = StudioWords.say(freemix.ui.station_severity_name(event.severity).pick(lang))
-            let rule = StudioWords.say(freemix.ui.station_rule_name(event.rule).pick(lang))
+            let rule = StudioWords.say(station_notice_name(event).pick(lang))
             m.notices.phase = freemix.devices.Notifications.post("FreeMix · ${grade}", rule)
         }
     }

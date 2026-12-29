@@ -65,9 +65,9 @@ priv fn agent_station_plan(path: str, args: std.json.Value, id: str) -> AgentPla
 // Rules, severities and kinds are the words that the parameters take, so that
 // a rule that was read can be sent back.
 @derive(std.Json)
-priv struct AgentAlert { rule: str, severity: str, since_ms: u64, value_milli: Option<i64>, acknowledged_until_ms: Option<u64> }
+priv struct AgentAlert { rule: str, severity: str, since_ms: u64, value_milli: Option<i64>, acknowledged_until_ms: Option<u64>, not_possible_here: u32 }
 @derive(std.Json)
-priv struct AgentNotice { sequence: u64, rule: str, severity: str, kind: str, at_ms: u64, value_milli: Option<i64> }
+priv struct AgentNotice { sequence: u64, rule: str, severity: str, kind: str, at_ms: u64, value_milli: Option<i64>, not_possible_here: u32 }
 @derive(std.Json)
 priv struct AgentPast { at_unix_ms: u64, rule: str, severity: str, kind: str, value_milli: Option<i64> }
 @derive(std.Json)
@@ -78,11 +78,11 @@ priv struct AgentAlerts { alerts: Vec<AgentAlert>, notifications: Vec<AgentNotic
 priv struct AgentRules { saved: bool, version: str, rules: Vec<AgentRule> }
 
 priv fn agent_alert_rows(rows: Vec<freemix.protocol.HealthAlert>) -> Vec<AgentAlert> {
-    rows.map { a => AgentAlert { rule: a.rule.token(), severity: a.severity.token(), since_ms: a.since_ms, value_milli: a.value_milli, acknowledged_until_ms: a.acknowledged_until_ms } }
+    rows.map { a => AgentAlert { rule: a.rule.token(), severity: a.severity.token(), since_ms: a.since_ms, value_milli: a.value_milli, acknowledged_until_ms: a.acknowledged_until_ms, not_possible_here: a.left_out } }
 }
 
 priv fn agent_notice_rows(rows: Vec<freemix.protocol.HealthNotification>) -> Vec<AgentNotice> {
-    rows.map { n => AgentNotice { sequence: n.sequence, rule: n.rule.token(), severity: n.severity.token(), kind: n.kind.token(), at_ms: n.at_ms, value_milli: n.value_milli } }
+    rows.map { n => AgentNotice { sequence: n.sequence, rule: n.rule.token(), severity: n.severity.token(), kind: n.kind.token(), at_ms: n.at_ms, value_milli: n.value_milli, not_possible_here: n.left_out } }
 }
 
 priv fn agent_past_rows(rows: Vec<freemix.protocol.PastAlert>) -> Vec<AgentPast> {

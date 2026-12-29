@@ -1,0 +1,24 @@
+namespace freemix.ui
+
+priv fn lou_lines(milli: i64, left_out: u32, more: u64 = 0) -> Vec<GuideText> {
+    let data = sat_data(more)
+    if data.alerts is .Some(page) {
+        page.health.alerts[0] = freemix.protocol.HealthAlert { rule: .OutputFailed, severity: .Critical, since_ms: 1, value_milli: .Some(milli),
+            acknowledged_until_ms: .None, left_out }
+        data.alerts = .Some(page)
+    }
+    station_alert_lines(data)
+}
+
+test "left out: Studio says that this server cannot make an output, and why, and not that it failed" {
+    let one = lou_lines(1_000, 1)
+    assert one.len() == 2 && one[0].en.starts_with("Critical: Output not possible on this server") && one[0].es.starts_with("Crítica: Salida imposible en este servidor")
+    assert one[1] == left_out_alert_cause(1) && one[1].en.contains("because its FFmpeg lacks what the output needs") && one[1].es.contains("a su FFmpeg le falta")
+    // Beside one that broke, both are said.
+    let both = lou_lines(3_000, 2)
+    assert both.len() == 2 && both[0].en.starts_with("Critical: Output failed") && both[1].en.starts_with("2 outputs cannot be made on this server")
+    assert lou_lines(1_000, 0).len() == 1
+    // It counts alerts, not lines.
+    let full = lou_lines(1_000, 1, 3)
+    assert full.len() == STATION_ALERTS && full[3].en == "and 2 more"
+}

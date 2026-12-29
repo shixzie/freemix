@@ -7,3 +7,10 @@ test "alert cause: the list of alerts gives the frame rate as the cause of missi
         health: freemix.protocol.DaemonHealth { uptime_ms: 10, cpu_permille: .None, gpu_permille: .None, alerts: [alert].to_vec(), notifications: [], silences: [] } }
     assert alert_page_text(page).contains("firing sound_stopped critical since_ms=1 value=2 cause=show_below_12_fps")
 }
+
+test "left out: the list of alerts says how many outputs this server cannot make" {
+    let alert = freemix.protocol.HealthAlert { rule: .OutputFailed, severity: .Critical, since_ms: 1, value_milli: .Some(2_000), acknowledged_until_ms: .None, left_out: 1 }
+    let page = freemix.protocol.AlertPage { rules: [], history: [], saved: true, webhook: freemix.protocol.AlertWebhookStatus {},
+        health: freemix.protocol.DaemonHealth { uptime_ms: 10, cpu_permille: .None, gpu_permille: .None, alerts: [alert].to_vec(), notifications: [], silences: [] } }
+    assert alert_page_text(page).contains("firing output_failed critical since_ms=1 value=2 cause=not_possible_on_this_server outputs=1")
+}

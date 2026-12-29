@@ -58,8 +58,18 @@ test "launch: a stream that this FFmpeg cannot make is left out alone, and one w
         assert live.destinations[2].news.len() == 1 && live.destinations[2].news[0].contains("uses its backup server alone")
         assert live.destinations[3].news.len() == 1 && live.destinations[3].news[0].contains("runs without its backup server")
         for d in live.destinations { for line in d.news { assert !line.contains("PLANTED") && !line.contains("192.0.2.1") } }
-        // Nobody wanted it yet, so nothing has gone wrong.
+        // Nobody wanted it yet, so nothing has gone wrong. But the operator is told before the show.
         assert service_outputs(mut live, false)
+        let statuses = live.destinations.map { d => d.status.clone() }
+        let readings: Vec<freemix.control.HealthReading> = []
+        output_readings(statuses.view_of(), mut readings)
+        assert readings[0] == freemix.control.HealthReading { rule: .OutputFailed, milli: 1_000, left_out: 1 }
+        // One that ran and broke is no such output.
+        statuses[2].state = "failed"
+        statuses[2].failure = .Some(freemix.protocol.OutputFailure.new(.ConnectionLost))
+        readings.clear()
+        output_readings(statuses.view_of(), mut readings)
+        assert readings[0] == freemix.control.HealthReading { rule: .OutputFailed, milli: 2_000, left_out: 1 }
 
         let all: Vec<freemix.engine.OutputRef> = [.Stream { target: 1 }, .Stream { target: 2 }, .Stream { target: 3 }, .Recorder { slot: 1 }]
         assert og_send(mut show, .Start, all)
@@ -275,4 +285,11 @@ test "launch: a display that is gone and an input that its reader refuses stay o
     let id = freemix.types.InputId { value: 3 }
     assert stays_offline(decoder_error(id, "network", .InvalidSpec))
     assert !stays_offline(input_error(id, "missing capture grant")) && !stays_offline(unsafe_asset(id))
+}
+
+test "left out: a webhook learns how many of the failed outputs this server cannot make" {
+    let notice = freemix.protocol.HealthNotification { sequence: 7, rule: .OutputFailed, severity: .Critical, kind: .Firing, at_ms: 1, value_milli: .Some(1_000), left_out: 1 }
+    assert alert_body(3, notice, 0).ends_with(",\"value_milli\":1000,\"left_out\":1}")
+    notice.left_out = 0
+    assert alert_body(3, notice, 0).ends_with(",\"value_milli\":1000}")
 }

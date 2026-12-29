@@ -102,3 +102,16 @@ pub fn stream_row_advice(sample: freemix.protocol.StreamStatusSample) -> GuideTe
     let first = stream_difference_words(service.differs[0])
     GuideText { en: "${line.en}: ${first.en}", es: "${line.es}: ${first.es}" }
 }
+
+/// The name of an alert that counts only outputs which this server cannot make. They never ran, so nothing failed.
+pub fn left_out_alert_name() -> GuideText { guide_text("Output not possible on this server", "Salida imposible en este servidor") }
+
+/// The line under an alert that counts such outputs, beside others or alone.
+pub fn left_out_alert_cause(count: u32) -> GuideText {
+    if count == 1 {
+        return guide_text("One output cannot be made on this server, because its FFmpeg lacks what the output needs. The server's log says what.",
+            "Una salida no puede hacerse en este servidor, porque a su FFmpeg le falta lo que necesita. El registro del servidor dice qué.")
+    }
+    guide_text("${count} outputs cannot be made on this server, because its FFmpeg lacks what they need. The server's log says what.",
+        "${count} salidas no pueden hacerse en este servidor, porque a su FFmpeg le falta lo que necesitan. El registro del servidor dice qué.")
+}
