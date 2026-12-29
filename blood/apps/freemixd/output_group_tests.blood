@@ -8,12 +8,15 @@ priv struct OgSink {
     dead: bool = false
     /// Asked to stop, it goes on until it is killed.
     deaf: bool = false
+    /// It was opened with another server at hand.
+    other_server: bool = false
 }
 
 priv service OgStage {
     fn refuse(port: u64)
     fn kill(name: str)
     fn deafen(name: str)
+    fn others() -> Vec<bool>
     fn sinks() -> Vec<str>
     fn stops() -> Vec<str>
 }
@@ -51,7 +54,7 @@ priv layer OgCalls: freemix.live_sink.Sinks, OgStage {
         let name = og_name(spec.target)
         let id = state.with { mut s =>
             if name == "srt:${s.refused}" { 0u64 } else {
-                s.rows.push(OgSink { name: name.clone() })
+                s.rows.push(OgSink { name: name.clone(), other_server: spec.other_server })
                 s.rows.len()
             }
         }
@@ -65,6 +68,7 @@ priv layer OgCalls: freemix.live_sink.Sinks, OgStage {
     }
     fn limited(handle: freemix.live_sink.SinkHandle, mut into: Vec<f32>) -> bool { false }
     fn set_ceilings(rows: [freemix.live_sink.SinkCeiling]) {}
+    fn others() -> Vec<bool> { state.with { s => s.rows.map { row => row.other_server } } }
     fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
     fn status(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } {
         state.with { s => og_answer(s.rows[handle.id - 1], handle) }

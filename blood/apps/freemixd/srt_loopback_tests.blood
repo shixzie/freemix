@@ -29,7 +29,7 @@ priv fn sl_spec(p: freemix.model.Project, mode: str, port: u64, words: [str]) ->
     move spec
 }
 
-/// The sender's own latency. Its send buffer has room for that, and not for a receiver that asks for more.
+/// The sender's own latency.
 priv fn sl_latency(mut spec: freemix.live_sink.SinkSpec, latency_ms: u32) {
     if spec.target is .Srt { host, port, mode, stream_id, passphrase, .. } {
         spec.target = .Srt { host: host.clone(), port, mode, latency_ms: latency_ms.to_u64(), stream_id: stream_id.clone(), passphrase: passphrase.clone() }

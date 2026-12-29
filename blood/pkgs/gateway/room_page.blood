@@ -168,6 +168,12 @@ priv fn room_sound_section(es: bool, sound: RoomSound) -> str {
     out
 }
 
+/// The words under a stream that our own send limit ended. The script puts the stream's numbers in for the letters.
+priv fn room_stalled(es: bool) -> str {
+    let words = freemix.ui.send_stall_words("{n}", "{ms}")
+    "<p id='stalled' hidden>${tr(es, words.en, words.es)}</p>"
+}
+
 priv fn room_outputs(es: bool, view: freemix.webui.RoomView) -> str {
     let out = "<section id='outputs'><h2>${tr(es, "Outputs", "Salidas")}</h2><p id='why-output' class='reason'></p>"
     for row in view.outputs {
@@ -185,7 +191,7 @@ priv fn room_outputs(es: bool, view: freemix.webui.RoomView) -> str {
         let text = freemix.ui.output_failure_advice(code)
         out.push("<li data-code='${code.token()}'>${tr(es, text.en, text.es)}</li>")
     }
-    out.push("</ul>${room_cuts(es)}<p id='disk'></p></section>")
+    out.push("</ul>${room_stalled(es)}${room_cuts(es)}<p id='disk'></p></section>")
     out
 }
 
@@ -491,6 +497,7 @@ function draw(s,again){
     text(n.querySelector('.now'),line);n.classList.toggle('hot',live);
     const word=(r.fault||'').split('.')[0],hint=word&&[...document.querySelectorAll('#advice li')].find(x=>x.dataset.code===word),of=r.service;
     let todo=hint?hint.textContent:'';
+    if(live&&r.stalls&&(!todo||word==='connection_lost'))todo=$('stalled').textContent.replace('{n}',r.stalls).replace('{ms}',r.latency_ms);
     if(!todo&&of){todo=of.name+', '+t('as published','seg\u00fan lo publicado el')+' '+of.published;if(of.unverified)todo+=', '+t('unverified','sin verificar');if((of.differs||[]).length)todo+=' \u00b7 '+t('This stream differs from what the service publishes.','Esta transmisi\u00f3n difiere de lo que publica el servicio.');}
     text(n.querySelector('.todo'),todo);
     n.querySelector('[data-op='+o.kind+']').hidden=live;n.querySelector('[data-op='+o.kind+'-stop]').hidden=!live;n.querySelector('[data-op='+o.kind+'-retry]').hidden=!bad;

@@ -106,6 +106,8 @@ pub struct SinkSpec {
     pub drain_ms: u64 = 15_000
     /// Bytes of AES key for an SRT target with a passphrase: 16, 24 or 32. The sender's choice holds.
     pub srt_key_bytes: u64 = 32
+    /// Another server takes over when this one is lost, so an SRT stream gives a silent one up sooner. See `srt_sending.blood`.
+    pub other_server: bool = false
     /// Timecode of the first frame of a `File`, as frames since midnight. See `freemix.record.timecode_text`.
     pub timecode: Option<u64> = .None
     /// One HLS encoder of an adaptive ladder.

@@ -7,9 +7,13 @@ test "stream delivery: SRT carries a constant rate and notices a silent receiver
     // 2500 and 160 kbit/s, 10 % and 100.
     assert has_pair(args.view_of(), "-muxrate", "3026k") && has_pair(args.view_of(), "-bufsize:v", "1250k")
     let url = args[args.len() - 1].clone()
-    assert url.contains("&snddropdelay=-1&sndbuf=188") && url.ends_with("&timeout=350000")
-    // Twice the delay needs room for more that is on its way.
-    assert srt_send_bytes(spec, 2_000) == 5 * srt_send_bytes(spec, 200) || srt_send_bytes(spec, 2_000) > 4 * srt_send_bytes(spec, 200)
+    // 2.25 s of 3026 kbit/s, as libsrt counts them.
+    assert url.contains("&snddropdelay=-1&sndbuf=941600&") && url.ends_with("&timeout=350000")
+    assert srt_send_bytes(spec, 20) == 941_600 && srt_send_bytes(spec, 2_000) == 941_600 && srt_send_bytes(spec, 4_000) > 941_600
+    // With another server at hand a silent one is given up sooner, unless the operator asked for more.
+    spec.other_server = true
+    assert sink_args(spec, .Some("/p"))?.any { a => a.contains("&sndbuf=188319&") }
+    assert srt_send_bytes(spec, 20) == 188_319 && srt_send_bytes(spec, 2_000) == 941_600
     // Nothing of this reaches a file or RTMP.
     for other in [rtmp_to("rtmp://h/a", "k"), SinkTarget.File { path: "/v/a.mp4", container: .Mp4, wav: .None }] {
         let plain = spec_for(other)

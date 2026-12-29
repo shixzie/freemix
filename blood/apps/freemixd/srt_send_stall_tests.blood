@@ -1,0 +1,174 @@
+namespace freemixd_main
+
+// What the daemon makes of an SRT output that its own send limit ended. No socket and no FFmpeg.
+
+/// The two sentences of FFmpeg 7.1 and 8.1 at that limit, as `stream_failure_tests.blood` has them for other ends.
+priv const ST_LIMIT: str = "[out#0/mpegts @ 0x1] Error muxing a packet\n[out#0/mpegts @ 0x1] Error writing trailer: Connection timed out"
+
+priv fn st_stream() -> Destination fails { MediaError } {
+    let d = local_test_recorder(1, "/safe", false)?
+    d.recorder = false
+    d.status.kind = "stream"
+    d.status.desired = true
+    d.take = 2
+    d.retries = 5
+    d.delay = 500
+    d.spec.target = .Srt { host: "192.0.2.1", port: 9000, mode: .Caller, latency_ms: 200, stream_id: .None, passphrase: .None }
+    d.status.srt = srt_stream_status(d.spec)
+    move d
+}
+
+/// An encoder that ended by itself.
+priv fn st_ended() -> freemix.live_sink.SinkStatus {
+    freemix.live_sink.SinkStatus {
+        handle: freemix.live_sink.SinkHandle { id: 1 }, phase: .Failed { reason: .Exited { exit: .Code { code: 146 } } }, ended: true, accepted_frames: 370,
+        accepted_samples: 0, dropped_frames: 0, repaired_values: 0, queued_frames: 0, queued_bytes: 0, encoded_frames: 360, encoded_us: 0, output_bytes: 0,
+    }
+}
+
+priv fn st_count(d: Destination) -> u32 { if d.status.srt is .Some(link) { link.send_stalls } else { 99 } }
+
+test "srt send limit: a connection that our own limit ended is counted, said once, and stays a lost connection" {
+    let d = st_stream()?
+    for (n, said) in [(1u32, ST_LIMIT.clone()), (2, "[out#0/mpegts @ 0x1] Error writing trailer: Operation timed out"), (3, ST_LIMIT.clone())] {
+        report_segment_end(mut d, st_ended(), 2, said, 1000)
+        assert st_count(d) == n && d.status.failure == .Some(freemix.protocol.OutputFailure.new(.ConnectionLost))
+        assert d.status.state == "waiting_to_reconnect" && d.status.reconnects == n.to_u64()
+    }
+    let told = d.news.filter { line => line.contains("could not send for longer than its limit") }
+    assert told.len() == 1 && told[0].contains("stream 1") && told[0].contains("200 ms") && !told[0].contains("192.0.2.1")
+}
+
+test "srt send limit: no other end is counted" {
+    let refused = "[out#0/mpegts @ 0x1] Error opening output srt://192.0.2.1:9000?mode=caller: Connection timed out"
+    let others = [
+        "[srt @ 0x1] Connection to srt://192.0.2.1:9000?mode=caller failed: Input/output error\n[out#0/mpegts @ 0x1] Error opening output: Input/output error",
+        "SRT.cn: @1: processConnectResponse: rejecting per reception of a rejection HS response: ERROR:BADSECRET\n${refused}",
+        "${refused}\n${ST_LIMIT}",
+        "[out#0/mpegts @ 0x1] Error muxing a packet\n[out#0/mpegts @ 0x1] Error writing trailer: Broken pipe",
+        // libsrt itself gave a silent peer up.
+        "[out#0/mpegts @ 0x1] Error muxing a packet\n[out#0/mpegts @ 0x1] Error writing trailer: Input/output error",
+        "Connection timed out", "",
+    ]
+    for said in others {
+        let d = st_stream()?
+        stream_broke(mut d, st_ended(), said, 1000)
+        assert st_count(d) == 0 && d.status.failure.is_some()
+    }
+    // The operator had stopped it.
+    let stopped = st_stream()?
+    stopped.status.desired = false
+    report_segment_end(mut stopped, st_ended(), 2, ST_LIMIT, 1000)
+    // An older take ends late.
+    let older = st_stream()?
+    report_segment_end(mut older, st_ended(), 1, ST_LIMIT, 1000)
+    // It ended in another way.
+    let hung = st_stream()?
+    let st = st_ended()
+    st.phase = .Failed { reason: .Stalled }
+    stream_broke(mut hung, st, ST_LIMIT, 1000)
+    let recorder = st_stream()?
+    recorder.recorder = true
+    stream_broke(mut recorder, st_ended(), ST_LIMIT, 1000)
+    let rtmp = st_stream()?
+    rtmp.spec.target = .Rtmp { url: "rtmp://live.test/app", key: freemix.live_sink.SinkSecret.new("key"), ca_file: .None }
+    stream_broke(mut rtmp, st_ended(), ST_LIMIT, 1000)
+    for d in [stopped, older, hung, recorder, rtmp] { assert st_count(d) == 0 }
+}
+
+test "srt send limit: the count stays while the stream is back and begins again with the next Start" {
+    provide { RtmHost, OgCalls, RtmSpace } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let p = og_project([og_target(1, .Srt, "srt://192.0.2.1:9001")])?
+        let show = og_show(p)
+        let live = og_live(mut show, p, "/rec/group.mp4")?
+        let stream: Vec<freemix.engine.OutputRef> = [.Stream { target: 1 }]
+        assert og_send(mut show, .Start, stream)
+        for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.0) }
+        for _ in 0..2 { note_send_stall(mut live.destinations[1]) }
+        for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.0) }
+        assert og_states(live) == "1r=off 1s=live" && st_count(live.destinations[1]) == 2
+        assert og_send(mut show, .Stop, stream)
+        for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.0) }
+        assert st_count(live.destinations[1]) == 2
+        assert og_send(mut show, .Start, stream)
+        for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.0) }
+        assert og_states(live) == "1r=off 1s=live" && st_count(live.destinations[1]) == 0
+    }
+}
+
+test "srt send limit: only an output that can go to another server gives a silent one up sooner" {
+    provide { RtmHost, OgCalls, RtmSpace } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let targets: Vec<freemix.model.StreamTarget> = []
+        for id in 1..=3 { targets.push(og_target(id, .Srt, "srt://192.0.2.1:${9_000 + id}")) }
+        targets[1].backup_endpoint = .Some("srt://192.0.2.2:9002")
+        targets[1].reconnect_attempts = 5
+        // It names another server, but may not try again.
+        targets[2].backup_endpoint = .Some("srt://192.0.2.2:9003")
+        let p = og_project(targets)?
+        let show = og_show(p)
+        let live = og_live(mut show, p, "/rec/group.mp4")?
+        let streams: Vec<freemix.engine.OutputRef> = [.Stream { target: 1 }, .Stream { target: 2 }, .Stream { target: 3 }]
+        assert og_send(mut show, .Start, streams)
+        for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.0) }
+        assert OgStage.sinks() == opt_strings(["srt:9001", "srt:9002", "srt:9003"]) && OgStage.others() == [false, true, false].to_vec()
+        // At the other server the first one is the other.
+        OgStage.kill("srt:9002")
+        for _ in 0..3 { rtm_tick(mut live, mut show, p, 0.0) }
+        assert live.destinations[2].status.backup && OgStage.others() == [false, true, false, true].to_vec()
+    }
+}
+
+// The receiver asks for ten times the sender's latency, which nobody tells the sender. A packet that never arrives then
+// holds everything back for two seconds, and the sender has to keep it.
+test "srt live: a receiver that asks for two seconds does not end a sender at the default latency when packets are lost" {
+    provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), SrtFeeds.Live } {
+            if !sl_able() { return }
+            let told: Vec<str> = []
+            let died = 0u64
+            // Again only where the test itself stood still for longer than a tenth of a second.
+            for n in 0..4 {
+                let port = SL_PORT + 70 + 2 * n
+                let id = sl_listen(port + 1, 2_000)?
+                let front = sl_socket(port)?
+                defer sn_close(front)
+                let back = sl_socket(0)?
+                defer sn_close(back)
+                let net = SlNet { front, back, to: std.sys.SocketAddr.localhost((port + 1).to_u16()) }
+                let spec = sl_spec(srt_project(.Listener)?, "caller", port, [])?
+                assert spec.target is .Srt { latency_ms, .. } && latency_ms == 200
+                let picture: Vec<u8> = Vec.filled(spec.width * spec.height * 4, 90u8)
+                let handle = freemix.live_sink.Sinks.open(spec)?
+                let sent = 0u64
+                assert st_until(mut net, id, handle, picture, mut sent, 30, false)?
+                net.stood_ms = 0
+                net.hole = 1
+                let goal = sent + 60
+                let came = st_until(mut net, id, handle, picture, mut sent, goal, true)?
+                let after = SrtFeeds.health(id, direct_now())
+                let log = freemix.live_sink.Sinks.log(handle)?
+                freemix.live_sink.Sinks.abort(handle)?
+                sl_close()
+                if came && after.generation == 1 { return }
+                if net.stood_ms <= 100 { died += 1 }
+                told.push("the test stood still for ${net.stood_ms} ms at most, ${after.damaged} damaged: ${log}")
+                if died == 2 { break }
+            }
+            std.test.assert_eq_str("no connection went on", std.text.join(told, " | "), "")
+        }
+    } }
+}
+
+/// `sl_until`, but over as soon as the sender has ended.
+priv fn st_until(mut net: SlNet, id: u64, handle: freemix.live_sink.SinkHandle, picture: [u8], mut sent: u64, pictures: u64, damage: bool) -> bool
+    needs { SrtFeeds, freemix.live_sink.Sinks, std.sys.Net, std.sys.Clock } fails { freemix.live_sink.SinkError } {
+    for _ in 0..6_000 {
+        let h = SrtFeeds.health(id, direct_now())
+        if h.pictures >= pictures && (!damage || h.damaged > 0) { return true }
+        if freemix.live_sink.Sinks.status(handle)?.ended { return false }
+        sl_net_turn(mut net, id, handle, picture, mut sent)?
+    }
+    false
+}

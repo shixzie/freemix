@@ -13,7 +13,8 @@ WORK, MTX, CERTS = sys.argv[1:4]
 FAILED = []
 # Seconds without a picture that a change of server may cost, by what is lost and over which protocol.
 # killed: RTMP hears of the closed connection at once. SRT closes nothing: a dead server is silent like an interruption, and one
-# of 0.6 s must be survived. It is noticed after 1 s, and the next server has it 0.9 s later: 1.7 to 2.1 s as measured.
+# of 0.3 s must be survived. It is noticed after 1 s, and the next server has it 0.9 s later: 1.7 to 2.1 s as measured. An output
+# without a backup waits longer (pkgs/live_sink/srt_sending.blood); every case here has one.
 # frozen, cut: nothing closes. RTMP's buffers, ours and a frozen server's own, fill for 4 to 6 s at 2.7 Mbit/s, and
 # 6 s without movement then end the stream. SRT as above.
 LIMIT = {"killed": {"rtmp": 2, "rtmps": 2, "srt": 2.5}, "frozen": {"rtmp": 14, "rtmps": 14, "srt": 2.5}, "cut": {"rtmp": 12, "rtmps": 12, "srt": 2.5}}

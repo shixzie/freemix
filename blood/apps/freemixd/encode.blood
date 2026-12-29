@@ -100,6 +100,8 @@ priv fn start_encoder(mut d: Destination, now_ms: u64) needs { freemix.live_sink
     if hls_waits(d) { return }
     let spec = d.spec.clone()
     if d.recorder { spec.timecode = d.timecode }
+    // Without retries nobody ever goes to the other one.
+    spec.other_server = d.alternate.is_some() && d.retries > 0
     if !d.finishing.is_empty() { spec.after = .Some(d.finishing[d.finishing.len() - 1].0) }
     if spec.target is .File { path, wav, .. } && d.used + d.status.generation > 0 {
         let next = file_target(path, wav is .Some(_), d.used + d.status.generation + 1) catch {
@@ -200,9 +202,7 @@ priv fn report_segment_end(mut d: Destination, st: freemix.live_sink.SinkStatus,
         note_peer_gone(mut d, st, take)
     } else if !d.recorder && d.take == take && !d.latched && d.spec.target is .Srt { .. } | .Rtmp { .. } &&
         st.phase is .Failed { reason } && reason is .Exited { .. } {
-        let failure = stream_failure(d, reason, said)
-        output_failed(mut d, failure.token(), now_ms, failure.code)
-        d.status.failure = .Some(failure)
+        stream_broke(mut d, st, said, now_ms)
     } else { segment_failed(mut d, st, take, now_ms) }
 }
 
@@ -299,11 +299,7 @@ priv fn refresh_encoder(mut d: Destination, now_ms: u64) needs { freemix.live_si
             recorder_ended(mut d, st, reason, now_ms)
             return
         }
-        let failure = if st.phase is .Failed { reason } { stream_failure(d, reason, said) } else {
-            freemix.protocol.OutputFailure.new(.FfmpegExited)
-        }
-        output_failed(mut d, failure.token(), now_ms, failure.code)
-        d.status.failure = .Some(failure)
+        stream_broke(mut d, st, said, now_ms)
         return
     }
     match st.phase {
@@ -360,6 +356,7 @@ priv fn set_desired(mut d: Destination, desired: bool, show: freemix.engine.Show
         d.status.local = .None
         d.confirmed = false
         if desired {
+            forget_send_stalls(mut d)
             fresh_take(mut d)
             d.latched = false
             d.status.fault = .None

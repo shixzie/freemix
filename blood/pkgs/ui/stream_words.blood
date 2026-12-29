@@ -92,9 +92,38 @@ pub fn stream_difference_words(token: str) -> GuideText {
     }
 }
 
+/// An SRT output that our own send limit ended. It says what was seen and gives both advices, as nobody can tell the
+/// causes apart from here. The numbers are text, so that a page can put its own in.
+pub fn send_stall_words(times: str, latency_ms: str) -> GuideText {
+    guide_text("Could not send for longer than its limit and lost the connection (${times}x since its start). Check the network and the server. If the receiver asks for a longer latency than this output's ${latency_ms} ms, set this output's to at least the receiver's.",
+        "No pudo enviar durante más tiempo que su límite y perdió la conexión (${times}x desde su inicio). Revisa la red y el servidor. Si el receptor pide una latencia mayor que los ${latency_ms} ms de esta salida, pon en esta salida al menos la del receptor.")
+}
+
+/// The words for a stream's send stalls, "" for none. A stopped stream keeps its count, but nobody has to act on it.
+pub fn stream_stall_words(sample: freemix.protocol.StreamStatusSample) -> GuideText {
+    let .Some(link) = sample.srt else { return GuideText { en: "", es: "" } }
+    if link.send_stalls == 0 || sample.realized == .Stopped { return GuideText { en: "", es: "" } }
+    send_stall_words("${link.send_stalls}", "${link.latency_ms}")
+}
+
+/// Which stream speaks first where only one line fits: 0 for a failure, 1 for one that lost its connection to our limit
+/// since its start, 2 for the rest.
+pub fn stream_urgency(sample: freemix.protocol.StreamStatusSample) -> u64 {
+    if sample.failure.is_some() { 0 } else if stream_stall_words(sample).en.is_empty() { 2 } else { 1 }
+}
+
+/// What to do about a stream that failed or lost its connection to our limit, "" for neither.
+pub fn stream_trouble_advice(sample: freemix.protocol.StreamStatusSample) -> GuideText {
+    // The count knows more than "the connection broke", and stays when the stream is back.
+    let stalled = stream_stall_words(sample)
+    let .Some(failure) = sample.failure else { return stalled }
+    if failure.code == .ConnectionLost && !stalled.en.is_empty() { stalled } else { output_failure_advice(failure.code) }
+}
+
 /// The one line for the stream rows: a failure first, then a difference, then the service. "" for neither.
 pub fn stream_row_advice(sample: freemix.protocol.StreamStatusSample) -> GuideText {
-    if sample.failure is .Some(failure) { return output_failure_advice(failure.code) }
+    let trouble = stream_trouble_advice(sample)
+    if !trouble.en.is_empty() { return trouble }
     let .Some(service) = sample.service else { return GuideText { en: "", es: "" } }
     let line = stream_service_words(service)
     if service.differs.is_empty() { return line }

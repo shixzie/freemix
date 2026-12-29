@@ -108,12 +108,13 @@ priv fn sg_until(mut net: SgNet, mut show: SgShow, pictures: u64, limit_ms: u64)
 }
 
 /// One connection from its start, with one interruption of 0.6 s. `way_ms` is half a round trip.
-priv fn sg_once(port: u64, way_ms: u64) -> SgRun
+priv fn sg_once(port: u64, way_ms: u64, other_server: bool) -> SgRun
     needs { SrtFeeds, freemix.live_sink.Sinks, std.sys.Net, std.sys.Clock }
     fails { BootError, MediaError, freemix.daemon_arguments.ArgError, freemix.live_sink.SinkError, std.sys.IoError } {
     let spec = sl_spec(srt_project(.Listener)?, "caller", port, [])?
     // Fast enough that the time the sender's buffer is made for decides its size, not its least size in bytes.
     spec.video_kbps = 2_500
+    spec.other_server = other_server
     // The receiver asks for no more than the sender has by itself.
     let latency_ms = if spec.target is .Srt { latency_ms, .. } { latency_ms } else { 0 }
     let id = sl_listen(port + 1, latency_ms.to_u32())?
@@ -146,25 +147,42 @@ priv fn sg_once(port: u64, way_ms: u64) -> SgRun
     run
 }
 
-// A round trip of 100 ms, as over the internet: there the connection is known to live. With the two ends on one
-// computer it ended in more than half of the runs of plain FFmpeg with these options, so that is not claimed here.
-// Best of three, because even at 100 ms one run of 31 ended on a busy computer; with half the buffer all eight did.
+/// Best of three. More only where the computer held the test up.
+priv fn sg_lives(port: u64, way_ms: u64, other_server: bool)
+    needs { SrtFeeds, freemix.live_sink.Sinks, std.sys.Net, std.sys.Clock, std.test.Asserts }
+    fails { BootError, MediaError, freemix.daemon_arguments.ArgError, freemix.live_sink.SinkError, std.sys.IoError } {
+    let lived = 0u64
+    let died = 0u64
+    let told: Vec<str> = []
+    for n in 0..8 {
+        if lived == 2 || died == 2 { break }
+        let run = sg_once(port + 2 * n, way_ms, other_server)?
+        if run.counts { if run.survived { lived += 1 } else { died += 1 } }
+        told.push("${if run.counts { "" } else { "(does not count) " }}${run.words}")
+    }
+    std.test.assert_eq("${way_ms} ms to the other end: ${lived} connections went on and ${died} ended: ${std.text.join(told, " | ")}", lived, 2)
+}
+
 // It judges only that pictures go on, not how large the buffer is or how a lost connection is reported.
-test "srt live: a sender with the default latency survives 0.6 s without a network" {
+// Without a round trip is the hard case: with the buffer of an output that has another server, 5 of 8 runs of plain
+// FFmpeg with these options ended there, and with this one none of 20.
+test "srt live: a sender with the default latency survives 0.6 s without a network, near and far" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
         provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), SrtFeeds.Live } {
             if !sl_able() { return }
-            let lived = 0u64
-            let died = 0u64
-            let told: Vec<str> = []
-            // More than three only where the computer held the test up.
-            for n in 0..8 {
-                if lived == 2 || died == 2 { break }
-                let run = sg_once(SG_PORT + 2 * n, 50)?
-                if run.counts { if run.survived { lived += 1 } else { died += 1 } }
-                told.push("${if run.counts { "" } else { "(does not count) " }}${run.words}")
-            }
-            std.test.assert_eq("${lived} connections went on and ${died} ended: ${std.text.join(told, " | ")}", lived, 2)
+            sg_lives(SG_PORT, 0, false)?
+            sg_lives(SG_PORT + 16, 50, false)?
+        }
+    } }
+}
+
+// Its buffer is smaller, so that viewers get the stream from the other server soon. At a round trip of 100 ms, as over the
+// internet, 30 of 31 went on; with half the buffer all eight ended. On one computer it is not claimed.
+test "srt live: a sender with another server at hand survives 0.6 s without a network over the internet" {
+    provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), SrtFeeds.Live } {
+            if !sl_able() { return }
+            sg_lives(SG_PORT + 32, 50, true)?
         }
     } }
 }

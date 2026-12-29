@@ -21,4 +21,7 @@ pub struct StreamSrtStatus {
     pub queued_ms: u32 = 0
     /// Audio tracks in the stream, the main mix included.
     pub audio_tracks: u32 = 1
+    /// How often since the operator's start the connection ended because this side could not send for longer than its limit.
+    /// It stays after the reconnect. The network, the server, or a receiver with a longer latency than this side's.
+    pub send_stalls: u32 = 0
 }

@@ -533,13 +533,14 @@ priv fn paint_controls(mut b: Board, view: freemix.studio_admin.OutputView, now:
         else if view.streams.is_empty() && view.recorders.is_empty() { "This show has no recorders or streams." }
         else if view.streams.is_empty() { "This show has no streams." }
         else if view.recorders.is_empty() { "This daemon has no recorders." } else { "" }
-    // The first stream in trouble says what to do; else the first that names its service.
+    // The first stream that failed says what to do; else the first that lost its connection to our own limit; else the first
+    // that names its service.
     let said = false
-    for failing in [true, false] {
+    for urgency in 0..3 {
         for row in view.streams {
             if said || !view.online || !extra.is_empty() { continue }
             let .Some(sample) = row.sample else { continue }
-            if sample.failure.is_some() != failing { continue }
+            if freemix.ui.stream_urgency(sample) != urgency { continue }
             let advice = freemix.ui.stream_row_advice(sample).pick(b.lang)
             if advice.is_empty() { continue }
             let name = if row.name.len() > 0 { row.name.clone() } else { guide_label("Stream ${row.target}", b.lang) }

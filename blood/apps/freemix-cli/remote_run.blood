@@ -349,7 +349,14 @@ priv fn remote_stream_text(s: freemix.protocol.StreamStatusSample) -> str {
     let out = "state=${s.realized.token()} uptime_ms=${s.uptime_ms} bitrate_kbps=${s.bitrate_kbps} dropped=${s.dropped_pairs} reconnects=${s.reconnects}"
     if s.local is .Some(local) { out.push(" segments=${local.segments} free_bytes=${local.free_bytes}") }
     if s.failure is .Some(f) { out.push(" failure=${f.token()}") }
+    if s.srt is .Some(link) && link.send_stalls > 0 { out.push(" send_stalls=${link.send_stalls}") }
     out
+}
+
+/// A line of words under a stream that our own send limit ended, or nothing.
+priv fn remote_stall_text(s: freemix.protocol.StreamStatusSample) -> str {
+    let words = freemix.ui.stream_stall_words(s).en
+    if words.is_empty() { "" } else { "  ${words}\n" }
 }
 
 priv fn remote_live_lan_text(s: freemix.protocol.LiveLanStatus) -> str {
@@ -391,6 +398,7 @@ pub fn remote_status_text(status: RemoteStatus) -> str {
         let runtime = match row.runtime.clone() { .Some(s) => remote_stream_text(s), .None => "state=unreported" }
         out.push("stream id=${row.target} name=\"${remote_clean(row.name)}\" requested=${remote_flag(row.desired_running)} ${runtime}\n")
         if row.runtime is .Some(s) {
+            out.push(remote_stall_text(s))
             for r in s.renditions {
                 out.push("  rendition ${r.rung} size=${if r.width == 0 { "sound" } else { "${r.width}x${r.height}" }} state=${r.state.token()} published=${r.published} bandwidth_bps=${r.bandwidth_bps} average_bps=${r.average_bps} restarts=${r.restarts}\n")
             }

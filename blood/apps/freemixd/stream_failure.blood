@@ -14,7 +14,7 @@ pub fn stream_failure_code(log: str) -> Option<freemix.protocol.OutputFailureCod
     if opened {
         // It was sending. Whether the other end closed, reset or fell silent is all the same loss.
         let sending = log.contains("Error muxing a packet") || log.contains("Error writing trailer")
-        let lost = log.contains("Broken pipe") || log.contains("Connection reset") || log.contains("Input/output error") || log.contains("Connection timed out") ||
+        let lost = log.contains("Broken pipe") || log.contains("Connection reset") || log.contains("Input/output error") || timed_out(log) ||
             log.contains("End of file")
         return if sending && lost { .Some(.ConnectionLost) } else { .None }
     }
@@ -30,6 +30,28 @@ pub fn stream_failure_code(log: str) -> Option<freemix.protocol.OutputFailureCod
     // The connection stood and the server ended it instead of letting the stream begin.
     if log.contains("output rtmp://") || log.contains("output rtmps://") { return .Some(.StreamKeyRejected) }
     .None
+}
+
+/// One number of the system's in the words of Linux and of macOS. The second is not from a run.
+priv fn timed_out(log: str) -> bool { log.contains("Connection timed out") || log.contains("Operation timed out") }
+
+/// Whether an SRT connection that stood was ended by the limit in `srt_sending.blood`. That limit is the only place where
+/// FFmpeg's srt protocol makes this error itself (libsrt.c of 7.1, 8.1 and 9.1). When libsrt gives a silent peer up,
+/// after five seconds, the words are "Input/output error". A stop with a silent receiver writes the same, and is no loss.
+priv fn send_stalled(d: Destination, reason: freemix.live_sink.SinkFailure, log: str) -> bool {
+    !d.recorder && d.status.desired && d.spec.target is .Srt { .. } && reason is .Exited { .. } && !log.contains("Error opening output") &&
+        (log.contains("Error muxing a packet") || log.contains("Error writing trailer")) && timed_out(log)
+}
+
+/// An output that is still wanted has ended by itself, and `said` is what its encoder wrote last.
+priv fn stream_broke(mut d: Destination, st: freemix.live_sink.SinkStatus, said: str, now_ms: u64) {
+    let failure = freemix.protocol.OutputFailure.new(.FfmpegExited)
+    if st.phase is .Failed { reason } {
+        failure = stream_failure(d, reason, said)
+        if send_stalled(d, reason, said) { note_send_stall(mut d) }
+    }
+    output_failed(mut d, failure.token(), now_ms, failure.code)
+    d.status.failure = .Some(failure)
 }
 
 /// What an ended encoder is reported as. Files and playlists keep FFmpeg's exit code.

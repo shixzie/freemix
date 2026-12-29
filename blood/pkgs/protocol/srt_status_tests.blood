@@ -1,0 +1,9 @@
+namespace freemix.protocol
+
+test "srt send limit: a status without the count is one without stalls, and a field of a newer server is skipped" {
+    let old = std.json.decode<StreamSrtStatus>(r#"{"role":"Caller","latency_ms":200,"encrypted":true,"queued_ms":40,"audio_tracks":2}"#)?
+    assert old.send_stalls == 0 && old.queued_ms == 40
+    let new = std.json.decode<StreamSrtStatus>(r#"{"role":"Listener","latency_ms":200,"encrypted":false,"send_stalls":3,"of_tomorrow":[1]}"#)?
+    assert new.send_stalls == 3 && new.role == .Listener
+    assert std.json.decode<StreamSrtStatus>(std.json.encode(new))? == new
+}

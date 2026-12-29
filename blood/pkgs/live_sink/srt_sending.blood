@@ -3,9 +3,18 @@ namespace freemix.live_sink
 // How a stream leaves over SRT: MPEG-TS at a constant rate, filled up with null packets, as contribution
 // receivers expect it, and a connection that notices a silent receiver.
 //
-// libsrt itself waits 5 s for a silent peer, and FFmpeg has no option for that. So the send buffer holds only
-// what is on its way in good times, nothing is dropped from it, and a write that finds no room for
-// 350 ms ends the stream. An interruption of 0.6 s is survived; with 200 ms it was not.
+// libsrt itself waits 5 s for a silent peer, and FFmpeg has no option for that. So the send buffer decides when a dead
+// server is noticed: nothing is dropped from it, and a write that finds no room for 350 ms ends the stream. It decides as
+// well what is survived. The two ends go by the longer of their latencies, which FFmpeg does not tell us, and until that
+// time is over the receiver confirms nothing behind a packet that never came. Figures of plain FFmpeg, 29 December 2026:
+//
+// - No other server: two seconds, or the output's own latency if that is longer, and a quarter. Interruptions of 0.6 s
+//   (20 of 20) and 1 s (3 of 3) are survived, and so is a loss at a receiver that asks for up to two seconds. A dead server
+//   is noticed after 2.5 to 3.1 s.
+// - Another server waits: the output's own latency, at least 200 ms, and a quarter of a second. A dead server is noticed
+//   after 1.0 to 1.4 s, and viewers get the stream from the other one. An interruption of 0.3 s is survived. One of 0.6 s is
+//   survived as a rule over the internet (30 of 31 at a round trip of 100 ms, 6 of 7 at 40 ms), and in fewer than half of the
+//   runs on one computer; else the stream goes on at the other server.
 
 /// Pictures, sound and what MPEG-TS adds: at most 6 % for headers, and its tables.
 pub fn srt_mux_kbps(spec: SinkSpec) -> u64 {
@@ -16,9 +25,12 @@ pub fn srt_mux_kbps(spec: SinkSpec) -> u64 {
 /// A larger key picture would not fit into a constant rate in time.
 priv fn srt_burst_kbits(spec: SinkSpec) -> u64 { std.num.max<u64>(spec.video_kbps / 2, 1) }
 
+/// The longest latency of a receiver that is expected without having been told.
+priv const SRT_RECEIVER_MS: u64 = 2_000
+
 /// libsrt counts a packet of 1316 bytes as 1456.
 priv fn srt_send_bytes(spec: SinkSpec, latency_ms: u64) -> u64 {
-    let ms = std.num.max<u64>(latency_ms, 200) + 250
+    let ms = std.num.max<u64>(latency_ms, if spec.other_server { 200 } else { SRT_RECEIVER_MS }) + 250
     std.num.max<u64>(srt_mux_kbps(spec) * ms / 8 * 1456 / 1316, 65_536)
 }
 

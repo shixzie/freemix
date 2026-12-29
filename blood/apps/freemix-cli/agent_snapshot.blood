@@ -464,10 +464,9 @@ priv fn agent_output_data(s: freemix.protocol.SnapshotMessage, reports: RemoteRe
             r.dropped = .Some("${sample.dropped_pairs}")
             r.reconnects = .Some("${sample.reconnects}")
             r.bitrateKbps = .Some(sample.bitrate_kbps)
-            if sample.failure is .Some(failure) {
-                r.failure = .Some(failure.token())
-                r.advice = .Some(freemix.ui.output_failure_advice(failure.code).en.clone())
-            }
+            if sample.failure is .Some(failure) { r.failure = .Some(failure.token()) }
+            let advice = freemix.ui.stream_trouble_advice(sample).en.clone()
+            if !advice.is_empty() { r.advice = .Some(advice) }
             if sample.service is .Some(service) { r.service = .Some(freemix.ui.stream_service_words(service).en.clone()) }
             for x in sample.renditions {
                 r.renditions.push(AgentRenditionView {

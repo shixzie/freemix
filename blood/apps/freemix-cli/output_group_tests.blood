@@ -97,3 +97,16 @@ test "abr ladder: the CLI and the agent show every rendition of a stream" {
     assert text.contains("\n  rendition 0 size=sound state=live published=true bandwidth_bps=150000 average_bps=97000 restarts=0\n")
     assert text.ends_with("\n  rendition 1 size=1280x720 state=returning published=false bandwidth_bps=0 average_bps=0 restarts=2\n")
 }
+
+priv fn ogx_status(sample: freemix.protocol.StreamStatusSample) -> str {
+    remote_status_text(RemoteStatus { show: "S", revision: 1, live_lan: .None, recorders: [], next_undo: .None, next_redo: .None,
+        streams: [RemoteStreamRow { target: 4, name: "Web", desired_running: true, runtime: .Some(sample.clone()) }] })
+}
+
+test "srt send limit: the CLI shows the count and says what to check" {
+    let sample = ogx_sample(4, .Live)
+    sample.srt = .Some(freemix.protocol.StreamSrtStatus { role: .Caller, latency_ms: 200, encrypted: false })
+    assert !ogx_status(sample).contains("send_stalls")
+    sample.srt = .Some(freemix.protocol.StreamSrtStatus { role: .Caller, latency_ms: 200, encrypted: false, send_stalls: 3 })
+    assert ogx_status(sample).contains(" send_stalls=3\n  ${freemix.ui.send_stall_words("3", "200").en}\n")
+}
