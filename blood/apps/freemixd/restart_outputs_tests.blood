@@ -76,7 +76,9 @@ test "restart outputs: a ladder goes on in its directory with the same numbers i
             let show = rend_show(rend_project()?, true)?
             let desk = rend_desk(rend_project()?)?
             desk.runs[0].place = hls_place("/live/main", false)
-            for i in 1..=140 {
+            // The second launch waits first, and has as many pictures after that.
+            let last = if launch == 1 { HLS_LEFT_MS / 33 + 70 } else { 140 }
+            for i in 1..=last {
                 let _ = rend_tick(mut desk, mut show, rend_good(), i * 33)
                 if launch == 1 && i * 33 < HLS_LEFT_MS { assert desk.runs[0].take == 0 }
             }
