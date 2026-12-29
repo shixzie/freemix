@@ -15,7 +15,7 @@ pub enum SourceCall {
     Batch { path: str, rows: Vec<freemix.routing.InputListRow> }
 }
 
-pub const SOURCE_DESK_USAGE: str = "source [list] | source files ID | source admit NAME network URL [login=NAME] [listen] [retries=N] | source admit NAME login FILE | source admit NAME omt IP:PORT|sender=NAME | source admit NAME camera KEY WIDTHxHEIGHT@FPS [mic=KEY] | source admit NAME sound KEY | source admit NAME screen NUMBER FPS [cursor] [audio] | source admit NAME window TITLE FPS [cursor] [audio] | source admit NAME files PATH | source revoke ID | source check ID"
+pub const SOURCE_DESK_USAGE: str = "source [list] | source files ID | source admit NAME network URL [login=NAME] [listen] [retries=N] | source admit NAME login FILE | source admit NAME omt IP:PORT|sender=NAME | source admit NAME camera KEY WIDTHxHEIGHT@FPS [mic=KEY] [format=yuyv422|uyvy422|nv12|yuv420p|mjpeg|h264] [scan=p|tff|bff] | source admit NAME sound KEY | source admit NAME screen NUMBER FPS [cursor] [audio] | source admit NAME window TITLE FPS [cursor] [audio] | source admit NAME files PATH | source revoke ID | source check ID"
 pub const INPUT_BATCH_USAGE: str = "input batch FILE"
 
 priv fn source_usage() -> CliUsageError { remote_usage(SOURCE_DESK_USAGE) }
@@ -50,14 +50,23 @@ priv fn admission_words(words: [str]) -> freemix.protocol.AdmissionSource fails 
         "omt" if words.len() == 2 => if surface_value(target, "sender") is .Some(sender) { .OmtSender { sender, address: "" } } else { .Omt { address: target } }
         "sound" if words.len() == 2 => .Sound { key: target }
         "files" if words.len() == 2 => .Files { path: target }
-        "camera" if words.len() == 3 || words.len() == 4 => {
+        "camera" if words.len() >= 3 => {
             let microphone = ""
-            if words.len() == 4 {
-                let .Some(key) = surface_value(words[3], "mic") else { fail source_usage() }
-                microphone = key
+            let wishes = freemix.protocol.CameraWishes {}
+            for word in words[3..] {
+                if surface_value(word, "mic") is .Some(key) { microphone = key; continue }
+                if surface_value(word, "format") is .Some(text) {
+                    wishes.format = freemix.types.camera_format_from_word(text)
+                    if wishes.format.is_some() { continue }
+                } else if surface_value(word, "scan") is .Some(text) {
+                    wishes.scan = freemix.types.scan_from_word(text)
+                    if wishes.scan.is_some() { continue }
+                }
+                fail source_usage()
             }
             let (width, height, rate_num, rate_den) = source_mode(words[2])?
-            .Camera { key: target, width, height, rate_num, rate_den, microphone }
+            let some = wishes.format.is_some() || wishes.scan.is_some()
+            .Camera { key: target, width, height, rate_num, rate_den, microphone, wishes: if some { .Some(wishes) } else { .None } }
         }
         "screen" | "window" if words.len() >= 3 => {
             let cursor = false
@@ -195,7 +204,14 @@ priv fn admission_text(source: freemix.protocol.AdmissionSource) -> str {
         .Login { file } => remote_clean(file)
         .Omt { address } => remote_clean(address)
         .OmtSender { sender, address } => "sender=${std.json.encode(remote_clean(sender))}${if address.is_empty() { "" } else { " ${remote_clean(address)}" }}"
-        .Camera { key, width, height, rate_num, rate_den, microphone } => "${remote_clean(key)} ${width}x${height}@${rate_num}/${rate_den}${if microphone.is_empty() { "" } else { " mic=${remote_clean(microphone)}" }}"
+        .Camera { key, width, height, rate_num, rate_den, microphone, wishes } => {
+            let out = "${remote_clean(key)} ${width}x${height}@${rate_num}/${rate_den}${if microphone.is_empty() { "" } else { " mic=${remote_clean(microphone)}" }}"
+            if wishes is .Some(w) {
+                if w.format is .Some(format) { out.push(" format=${format.word()}") }
+                if w.scan is .Some(scan) { out.push(" scan=${scan.word()}") }
+            }
+            out
+        }
         .Sound { key } => remote_clean(key)
         .Screen { screen, window, fps, cursor, audio } => "${if window.is_empty() { "display ${screen}" } else { "window \"${remote_clean(window)}\"" }} ${fps} fps${if cursor { " cursor" } else { "" }}${if audio { " audio" } else { "" }}"
         .Files { path } => remote_clean(path)
@@ -264,6 +280,7 @@ priv fn source_remote_help() -> str {
     out.push("  admit, revoke, check and files need the station's own Admin token and a daemon started with --admissions FILE.\n")
     out.push("  Whoever may edit inputs then uses it as often as wanted: input add ID NAME admission:ID, or input replace ID admission:ID.\n")
     out.push("  omt sender=NAME looks the name up on the server of --omt-discovery once and keeps the address found there; the same name from elsewhere is refused later.\n")
+    out.push("  camera format=WORD takes that packing where the camera has it; scan=tff or scan=bff says that its pictures are interlaced, with the top or the bottom field first.\n")
     out.push("  files admits media inside a folder of --admission-folder; add one with input import ID~-~/PATH.\n")
     out.push("  revoke takes a source away at once: its inputs stay in the show and go dark.\n")
     out.push("  batch reads CSV with the columns id,name,source,category,color, or a JSON list of objects with these names.\n")

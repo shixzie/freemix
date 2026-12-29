@@ -152,26 +152,38 @@ priv fn closest(modes: Vec<VideoMode>, target: VideoMode, plain: bool = false) -
     best
 }
 
+/// Keeps the highest rate of each format. 0: not known.
+priv fn camera_offer(mut offers: Vec<(CameraPixels, u64)>, pixels: CameraPixels, fps: u64) {
+    for i in 0..offers.len() {
+        if offers[i].0 != pixels { continue }
+        if fps > offers[i].1 { offers[i] = (pixels, fps) }
+        return
+    }
+    offers.push((pixels, fps))
+}
+
 /// For the operator: what was asked of the camera, what it offers at the size that was taken, and what was taken.
 /// Names no device.
 pub fn camera_account(device: Device, target: VideoMode, plain: bool) -> str {
     let asked = "asked for ${target.width}x${target.height} at ${target.fps}${if target.pixels == .Other { "" } else { " in ${target.pixels.name()}" }}"
-    let .Some(taken) = closest(device.modes, target, plain) else { return "camera ${asked}; it lists no modes and opens as it is" }
+    let .Some(taken) = camera_choice(device, target, plain) else {
+        return if device.ranges.is_empty() { "camera ${asked}; it lists no modes and opens as it is" }
+            else { "camera ${asked}; it opens as it is, as before, because nothing came in the chosen format" }
+    }
     let offers: Vec<(CameraPixels, u64)> = []
     let passed = false
     for m in device.modes {
         if m.width != taken.width || m.height != taken.height { continue }
         if m.pixels == .H264 && distance(m.fps, target.fps) <= distance(taken.fps, target.fps) { passed = true }
-        let known = false
-        for i in 0..offers.len() {
-            if offers[i].0 != m.pixels { continue }
-            known = true
-            if m.fps > offers[i].1 { offers[i] = (m.pixels, m.fps) }
-        }
-        if !known { offers.push((m.pixels, m.fps)) }
+        camera_offer(mut offers, m.pixels, m.fps)
+    }
+    for r in device.ranges {
+        if !r.holds(taken.width, taken.height) { continue }
+        if r.pixels == .H264 && distance(r.nearest(target).fps, target.fps) <= distance(taken.fps, target.fps) { passed = true }
+        camera_offer(mut offers, r.pixels, r.fastest)
     }
     let list = "".clone()
-    for (pixels, fps) in offers { list.push("${if list.is_empty() { "" } else { ", " }}${pixels.name()} up to ${fps}") }
+    for (pixels, fps) in offers { list.push("${if list.is_empty() { "" } else { ", " }}${pixels.name()}${if fps == 0 { " at a rate it does not say" } else { " up to ${fps}" }}") }
     let how = if plain { "without a format, as before, because nothing came in the chosen one" }
         else if taken.pixels == .Other { "without a format" } else { "in ${taken.pixels.name()}" }
     let why = if !plain && target.pixels != .Other && camera_meets(taken.pixels, target.pixels) { ", the format saved with the input" }

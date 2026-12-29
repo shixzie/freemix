@@ -1,0 +1,56 @@
+namespace freemix.devices
+
+/// A board camera as `v4l2-ctl` 1.26 prints it: ranges of sizes, and no rates.
+priv const BOARD: str = "\t[0]: 'YU12' (Planar YUV 4:2:0)\n\t\tSize: Stepwise 32x32 - 3280x2464 with step 2/2\n\t[1]: 'YUYV' (YUYV 4:2:2)\n\t\tSize: Stepwise 32x32 - 3280x2464 with step 2/2\n\t[2]: 'MJPG' (Motion-JPEG, compressed)\n\t\tSize: Stepwise 32x32 - 3280x2464 with step 2/2\n"
+
+test "camera ranges: a camera that takes any size is asked for the size and rate that were chosen" {
+    let d = webcam(BOARD)?
+    assert d.modes.is_empty() && d.ranges.len() == 3
+    assert d.ranges[1] == ModeRange { width: 32, height: 32, most_width: 3280, most_height: 2464, step_width: 2, step_height: 2, pixels: .Yuyv }
+    assert webcam_args(d, 1920, 1080, 30)? == "-f v4l2 -input_format yuyv422 -video_size 1920x1080 -framerate 30 -i /dev/video0"
+    assert webcam_args(d, 1920, 1080, 30, .Mjpeg)? == "-f v4l2 -input_format mjpeg -video_size 1920x1080 -framerate 30 -i /dev/video0"
+    // Larger than it can, smaller than it can, and between two steps.
+    assert webcam_args(d, 3840, 2160, 25)?.contains("-video_size 3280x2160 ") && webcam_args(d, 16, 16, 25)?.contains("-video_size 32x32 ")
+    assert webcam_args(d, 1281, 721, 25)?.contains("-video_size 1280x720 ")
+    // When nothing came it is opened as it always was: with nothing asked.
+    assert webcam_args(d, 1920, 1080, 30, .Other, true)? == "-f v4l2 -i /dev/video0"
+    let target = VideoMode { width: 1920, height: 1080, fps: 30, pixels: .Mjpeg }
+    assert camera_account(d, target, false) == "camera asked for 1920x1080 at 30 in mjpeg; it offers yuv420p at a rate it does not say, yuyv422 at a rate it does not say, mjpeg at a rate it does not say at 1920x1080; opens at 1920x1080 at 30 in mjpeg, the format saved with the input"
+    assert camera_account(d, target, true) == "camera asked for 1920x1080 at 30 in mjpeg; it opens as it is, as before, because nothing came in the chosen format"
+}
+
+test "camera ranges: steps count from the smallest size, and the largest counts only where a step reaches it" {
+    for (wanted, got) in [(0u64, 48u64), (48, 48), (55, 48), (56, 48), (57, 64), (64, 64), (95, 96), (100, 96), (5000, 96)] { assert step_to(48, 100, 16, wanted) == got }
+    assert step_to(1, 8192, 1, 1921) == 1921 && step_to(640, 640, 1, 1920) == 640
+}
+
+test "camera ranges: rates between two ends are kept to, with single sizes as with ranges of sizes" {
+    let sizes = "\t[0]: 'NV12' (x)\n\t\tSize: Discrete 1920x1080\n\t\t\tInterval: Continuous 0.033s - 1.000s (1.000-30.000 fps)\n\t\tSize: Discrete 1280x720\n\t\t\tInterval: Stepwise 0.017s - 0.200s with step 0.001s (5.000-59.940 fps)\n"
+    let d = webcam(sizes)?
+    assert d.modes.is_empty() && d.ranges.len() == 2 && d.ranges[1].slowest == 5 && d.ranges[1].fastest == 60
+    assert webcam_args(d, 1920, 1080, 25)? == "-f v4l2 -input_format nv12 -video_size 1920x1080 -framerate 25 -i /dev/video0"
+    assert webcam_args(d, 1920, 1080, 60)?.contains("-video_size 1920x1080 -framerate 30 ")
+    assert webcam_args(d, 1280, 720, 60)?.contains("-video_size 1280x720 -framerate 60 ") && webcam_args(d, 1280, 720, 2)?.contains("-framerate 5 ")
+    assert camera_account(d, VideoMode { width: 1920, height: 1080, fps: 25 }, false) == "camera asked for 1920x1080 at 25; it offers nv12 up to 30 at 1920x1080; opens at 1920x1080 at 25 in nv12"
+}
+
+test "camera ranges: single modes are chosen as before, and a range without rates comes last or by its format" {
+    let jpeg = webcam_format(0, "'MJPG' (x)", [("1920x1080", "30.000")])
+    let any = "\t[1]: 'YUYV' (x)\n\t\tSize: Continuous 48x48 - 4096x2160\n"
+    let d = webcam("${jpeg}${any}")?
+    assert d.modes.len() == 1 && d.ranges.len() == 1 && d.ranges[0].step_width == 1
+    // Raw pictures would win at an equal rate, but nobody knows this one.
+    assert webcam_args(d, 1920, 1080, 30)?.contains("-input_format mjpeg ")
+    assert webcam_args(d, 1920, 1080, 30, .Yuyv)?.contains("-input_format yuyv422 -video_size 1920x1080 -framerate 30 ")
+    assert webcam_args(d, 1920, 1080, 30, .Yuyv, true)? == "-f v4l2 -video_size 1920x1080 -framerate 30 -i /dev/video0"
+}
+
+test "camera ranges: a line that is no range is left out" {
+    for line in ["Size: Stepwise 32x32", "Size: Stepwise 64x64 - 32x32 with step 2/2", "Size: Stepwise 0x0 - 640x480 with step 2/2", "Size: Continuous 32x32 - 99999999999999999999x480", "Size: Unknown ",
+        "Interval: Continuous 0.017s - 1.000s (1.000-60.000 fps)", "Size: Discrete 640x480\nInterval: Continuous 0.1s - 1.0s (60.000-1.000 fps)"] {
+        let d = webcam("\t[0]: 'YUYV' (x)\n${line}\n")?
+        assert d.modes.is_empty() && d.ranges.is_empty() && webcam_args(d, 640, 480, 30)? == "-f v4l2 -i /dev/video0"
+    }
+    // A step of nothing is one of one.
+    assert webcam("\t[0]: 'YUYV' (x)\n\t\tSize: Stepwise 32x32 - 640x480 with step 0/0\n")?.ranges[0].step_height == 1
+}

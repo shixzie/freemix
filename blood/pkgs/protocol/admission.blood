@@ -11,6 +11,16 @@ pub const MAX_ADMISSION_FILES: u64 = 256
 pub const MAX_ADMISSION_FILE_PAGE: u64 = 32
 pub const MAX_ADMISSION_NAME: u64 = 64
 
+/// What is asked of a camera besides its size and rate. What is absent stays as it is without it. A later wish is a
+/// field here, so that nobody who reads an admission has to change for it.
+@derive(Eq, Show, std.Json)
+pub struct CameraWishes {
+    /// Taken where the camera has it, before size and rate.
+    @std.Json(omit_empty: true) pub format: Option<freemix.types.CameraFormat> = .None
+    /// How the camera's pictures are made, which it cannot say itself. Absent: whole pictures.
+    @std.Json(omit_empty: true) pub scan: Option<freemix.types.ScanMode> = .None
+}
+
 /// Exactly one kind of source.
 @derive(Eq, Show, std.Json)
 pub enum AdmissionSource {
@@ -25,7 +35,7 @@ pub enum AdmissionSource {
     /// takes this name from there only.
     OmtSender { sender: str, address: str }
     /// `microphone` may be empty.
-    Camera { key: str, width: u32, height: u32, rate_num: u32, rate_den: u32, microphone: str }
+    Camera { key: str, width: u32, height: u32, rate_num: u32, rate_den: u32, microphone: str, @std.Json(omit_empty: true) wishes: Option<CameraWishes> = .None }
     Sound { key: str }
     /// Counts displays from 1. A window wins over the display.
     Screen { screen: u32, window: str, fps: u32, cursor: bool, audio: bool }
@@ -120,7 +130,7 @@ pub fn AdmissionSource.validate(s: AdmissionSource) fails { WireError } {
             admission_text(address, "address", 64, true)?
             if sender != sender.trim() { fail bad_admission("sender") }
         }
-        .Camera { key, width, height, rate_num, rate_den, microphone } => {
+        .Camera { key, width, height, rate_num, rate_den, microphone, .. } => {
             admission_text(key, "key", MAX_INPUT_SOURCE_BYTES)?
             admission_text(microphone, "microphone", MAX_INPUT_SOURCE_BYTES, true)?
             if width == 0 || height == 0 || width > 16_384 || height > 16_384 || rate_num == 0 || rate_den == 0 { fail bad_admission("mode") }

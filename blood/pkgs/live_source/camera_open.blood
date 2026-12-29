@@ -50,8 +50,7 @@ pub struct CameraOpen {
 /// In the words that the capture report has for a mode, as in `1920x1080@30/1:mjpeg:p`.
 pub fn CameraOpen.token(c: CameraOpen) -> str {
     let pixels = match c.mode.pixels { .Yuyv => "yuyv", .Uyvy => "uyvy", _ => c.mode.pixels.name() }
-    let scan = match c.scan { .Progressive => "p", .InterlacedTff => "tff", .InterlacedBff => "bff" }
-    "${c.mode.width}x${c.mode.height}@${c.mode.fps}/1:${pixels}:${scan}"
+    "${c.mode.width}x${c.mode.height}@${c.mode.fps}/1:${pixels}:${c.scan.word()}"
 }
 
 priv fn camera_mode(s: Source) -> Option<CameraOpen> {

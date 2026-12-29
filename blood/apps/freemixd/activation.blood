@@ -92,6 +92,19 @@ priv fn camera_wish(saved: freemix.types.PixelFormat) -> freemix.devices.CameraP
     }
 }
 
+/// The format that was chosen for a camera, or what an older choice in `pixel_format` says.
+priv fn camera_asked(capture: freemix.model.CaptureConfig) -> freemix.devices.CameraPixels {
+    let .Some(format) = capture.camera_format else { return camera_wish(capture.pixel_format) }
+    match format {
+        .Yuyv422 => .Yuyv,
+        .Uyvy422 => .Uyvy,
+        .Nv12 => .Nv12,
+        .Yuv420p => .Yuv420,
+        .Mjpeg => .Mjpeg,
+        .H264 => .H264,
+    }
+}
+
 priv fn grant_index(roster: InputRoster, row: freemix.model.Input) -> Option<u64> {
     for i in 0..roster.grants.len() {
         let grant = roster.grants[i]
@@ -246,7 +259,7 @@ priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, p
                         fail input_error(id, "unexpected capture devices")
                     }
                     let mode = freemix.devices.VideoMode { width: capture.width, height: capture.height, fps: capture.frame_rate.fps_nominal(),
-                        pixels: camera_wish(capture.pixel_format) }
+                        pixels: camera_asked(capture) }
                     open_capture(mut live, id, device, canvas, .Some(mode), paused, capture.loss_slate, .Stereo, capture.scan)?
                     if mic is .Some(m) {
                         if m.kind != .Microphone || capture.audio_device != .Some(m.key.clone()) {

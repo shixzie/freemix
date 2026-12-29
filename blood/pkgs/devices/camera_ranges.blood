@@ -1,0 +1,134 @@
+namespace freemix.devices
+
+// A webcam lists each of its sizes. A board camera, a capture chip or a test driver often gives a range instead: any
+// size from this to that, in steps. The driver takes what it is asked for, so the asked size and rate can be had
+// exactly. Without a size FFmpeg takes whatever the last program left there.
+
+/// Sizes and rates between two ends, as a camera's driver gives them.
+@derive(Copy, Eq, Show)
+pub struct ModeRange {
+    pub width: u64
+    pub height: u64
+    pub most_width: u64
+    pub most_height: u64
+    pub step_width: u64 = 1
+    pub step_height: u64 = 1
+    /// Whole pictures a second. Both 0: `v4l2-ctl` prints no rates under a range of sizes.
+    pub slowest: u64 = 0
+    pub fastest: u64 = 0
+    pub pixels: CameraPixels = .Other
+}
+
+/// The nearest to `wanted` that can be had from `least` in steps, up to `most`. Of two as near the smaller.
+priv fn step_to(least: u64, most: u64, step: u64, wanted: u64) -> u64 {
+    if wanted <= least { return least }
+    let top = std.num.min<u64>(wanted, most)
+    let below = least + (top - least) / step * step
+    let above = below + step
+    if above <= most && above - top < top - below { above } else { below }
+}
+
+/// The mode in a range that is nearest to `target`. A rate that the camera does not say is taken for the asked one:
+/// the driver then gives what it can.
+priv fn ModeRange.nearest(r: ModeRange, target: VideoMode) -> VideoMode {
+    VideoMode {
+        width: step_to(r.width, r.most_width, r.step_width, target.width),
+        height: step_to(r.height, r.most_height, r.step_height, target.height),
+        fps: if r.fastest == 0 { target.fps } else { std.num.min<u64>(std.num.max<u64>(target.fps, r.slowest), r.fastest) },
+        pixels: r.pixels,
+    }
+}
+
+/// Whether this very size can be had.
+priv fn ModeRange.holds(r: ModeRange, width: u64, height: u64) -> bool {
+    step_to(r.width, r.most_width, r.step_width, width) == width && step_to(r.height, r.most_height, r.step_height, height) == height
+}
+
+/// What there is to choose from for `target`: the listed modes, and the nearest one of each range.
+///
+/// A range without rates comes last, since nobody knows what it gives: only when nothing else is listed, or when it
+/// alone has the wished format.
+priv fn camera_offers(device: Device, target: VideoMode) -> Vec<VideoMode> {
+    let out = device.modes.clone()
+    let silent: Vec<VideoMode> = []
+    for r in device.ranges {
+        let near = r.nearest(target)
+        if r.fastest == 0 { silent.push(near) } else if !out.contains(near) { out.push(near) }
+    }
+    if out.is_empty() { return silent }
+    if target.pixels != .Other && !(out.any { m => camera_mode_usable(m) && camera_meets(m.pixels, target.pixels) }) {
+        for m in silent { if camera_meets(m.pixels, target.pixels) { out.push(m) } }
+    }
+    out
+}
+
+/// The mode that a camera is asked for. None: it is opened as it is. `plain` is the way out when nothing came in the
+/// chosen format, so it asks for nothing that only a range promised.
+priv fn camera_choice(device: Device, target: VideoMode, plain: bool) -> Option<VideoMode> {
+    closest(if plain { device.modes.clone() } else { camera_offers(device, target) }, target, plain)
+}
+
+/// WIDTHxHEIGHT, or the two steps with `/` between them.
+priv fn range_pair(text: str, between: str) -> Option<(u64, u64)> {
+    let parts = text.split(between)
+    if parts.len() != 2 { return .None }
+    let first = std.num.parse_u64(parts[0]) ?? 0
+    let second = std.num.parse_u64(parts[1]) ?? 0
+    if first == 0 || second == 0 || first > 65_535 || second > 65_535 { return .None }
+    .Some((first, second))
+}
+
+/// The slowest and the fastest of `(1.000-60.000 fps)`.
+priv fn range_rates(line: str) -> Option<(u64, u64)> {
+    let parts = line.split("(")
+    if parts.len() != 2 { return .None }
+    let ends = parts[1].split(" ")[0].split("-")
+    if ends.len() != 2 { return .None }
+    let slow = std.num.parse_f64(ends[0]) ?? 0.0
+    let fast = std.num.parse_f64(ends[1]) ?? 0.0
+    // Some drivers give one picture an hour, or a million a second.
+    if !(slow >= 0.0 && slow <= 240.0 && fast >= 1.0 && fast >= slow) { return .None }
+    let most: u64 = if fast >= 240.0 { 240 } else { (fast + 0.5).to_u64() }
+    .Some((std.num.max<u64>((slow + 0.5).to_u64(), 1), most))
+}
+
+/// The ranges in the listing whose single modes `parse_modes` reads (`print_frmsize` and `print_frmival` in
+/// `utils/v4l2-ctl/v4l2-ctl.cpp` of v4l-utils 1.26):
+///
+///     Size: Stepwise 32x32 - 3280x2464 with step 2/2
+///     Size: Continuous 48x48 - 4096x2160
+///     Size: Discrete 1920x1080
+///         Interval: Continuous 0.017s - 1.000s (1.000-60.000 fps)
+///         Interval: Stepwise 0.017s - 1.000s with step 0.001s (1.000-60.000 fps)
+priv fn parse_ranges(text: str) -> Vec<ModeRange> fails { DeviceError } {
+    let out: Vec<ModeRange> = []
+    let pixels: CameraPixels = .Other
+    let single: Option<(u64, u64)> = .None
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        let found: Option<ModeRange> = .None
+        if line.starts_with("[") {
+            pixels = camera_pixels(line)
+            single = .None
+        } else if line.starts_with("Size:") {
+            single = .None
+            let parts = words(line)
+            if parts.len() == 3 && parts[1] == "Discrete" { single = range_pair(parts[2], "x") }
+            else if parts.len() >= 5 && (parts[1] == "Stepwise" || parts[1] == "Continuous") && parts[3] == "-" {
+                if range_pair(parts[2], "x") is .Some(least) && range_pair(parts[4], "x") is .Some(most) && least.0 <= most.0 && least.1 <= most.1 {
+                    let step: (u64, u64) = if parts.len() == 8 { range_pair(parts[7], "/") ?? (1, 1) } else { (1, 1) }
+                    found = .Some(ModeRange { width: least.0, height: least.1, most_width: most.0, most_height: most.1, step_width: step.0, step_height: step.1, pixels })
+                }
+            }
+        } else if (line.starts_with("Interval: Continuous ") || line.starts_with("Interval: Stepwise ")) && single is .Some(size) {
+            if range_rates(line) is .Some(rates) {
+                found = .Some(ModeRange { width: size.0, height: size.1, most_width: size.0, most_height: size.1, slowest: rates.0, fastest: rates.1, pixels })
+            }
+        }
+        let .Some(range) = found else { continue }
+        if out.contains(range) { continue }
+        if out.len() >= 1024 { fail DeviceError.Overflow }
+        out.push(range)
+    }
+    out
+}

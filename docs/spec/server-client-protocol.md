@@ -6040,6 +6040,13 @@ implementation). Each part adds its sentence here when it lands.
   every `take_input` is refused so.
   `desired_program` names the destination from the start of a transition, and
   `realized_program` changes when the transition swaps the pictures.
+- An admitted camera may carry `wishes`, left out when nothing was chosen:
+  `format` (`Yuyv422`, `Uyvy422`, `Nv12`, `Yuv420p`, `Mjpeg` or `H264`), the
+  packing taken where the camera has it, before size and rate, and `scan`
+  (`Progressive`, `InterlacedTff` or `InterlacedBff`), how its pictures are
+  made. An input made from it saves both: `camera_format` in the project's
+  capture settings, absent when nothing was chosen, and `scan`. An admission
+  or a project without them asks the camera for what it always asked.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

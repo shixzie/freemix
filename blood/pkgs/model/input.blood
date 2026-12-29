@@ -91,6 +91,8 @@ pub struct CaptureConfig {
     pub scan: freemix.types.ScanMode = freemix.types.ScanMode.Progressive
     pub audio_device: Option<str> = Option.None
     pub loss_slate: bool = true
+    /// The packing that somebody chose for this camera. It wins over `pixel_format`, which has no word for most of them.
+    @std.Json(omit_empty: true) pub camera_format: Option<freemix.types.CameraFormat> = Option.None
 }
 
 pub fn validate_alsa_device_name(device: str) -> bool {

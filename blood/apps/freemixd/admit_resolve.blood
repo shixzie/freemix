@@ -52,10 +52,17 @@ priv fn admission_kind(source: freemix.protocol.AdmissionSource) -> Option<freem
         } })
         .Omt { address } => .Some(.NetworkStream { config: freemix.model.NetworkStreamConfig { url: omt_admission_url(address) } })
         .OmtSender { address, .. } => if address.is_empty() { .None } else { .Some(.NetworkStream { config: freemix.model.NetworkStreamConfig { url: omt_admission_url(address) } }) }
-        .Camera { key, width, height, rate_num, rate_den, microphone } => .Some(.Device { stable_key: key.clone(), capture: freemix.model.CaptureConfig {
-            width: width.to_u64(), height: height.to_u64(), frame_rate: freemix.types.FrameRate { num: rate_num.to_u64(), den: rate_den.to_u64() },
-            audio_device: if microphone.is_empty() { .None } else { .Some(microphone.clone()) },
-        } })
+        .Camera { key, width, height, rate_num, rate_den, microphone, wishes } => {
+            let capture = freemix.model.CaptureConfig {
+                width: width.to_u64(), height: height.to_u64(), frame_rate: freemix.types.FrameRate { num: rate_num.to_u64(), den: rate_den.to_u64() },
+                audio_device: if microphone.is_empty() { .None } else { .Some(microphone.clone()) },
+            }
+            if wishes is .Some(w) {
+                capture.camera_format = w.format
+                capture.scan = w.scan ?? .Progressive
+            }
+            .Some(.Device { stable_key: key.clone(), capture })
+        }
         .Sound { key } => .Some(.SystemAudio { config: freemix.model.SystemAudioConfig { device: key.clone() } })
         .Screen { screen, window, fps, cursor, audio } => .Some(.ScreenCapture { config: freemix.model.ScreenCaptureConfig {
             screen: screen.to_u64(), window: window.clone(), fps, cursor, audio,

@@ -117,7 +117,7 @@ priv fn input(mut args: Vec<str>, device: Device, format: Format, plain: bool = 
             let .Video { mode, .. } = format else { fail DeviceError.InvalidFormat }
             if !node_path(device.source) { fail DeviceError.InvalidSelection }
             pair(mut args, "-f", "v4l2")
-            native_mode = closest(device.modes, mode, plain)
+            native_mode = camera_choice(device, mode, plain)
             if native_mode is .Some(m) {
                 if m.pixels != .Other { pair(mut args, "-input_format", m.pixels.name()) }
                 pair(mut args, "-video_size", "${m.width}x${m.height}")

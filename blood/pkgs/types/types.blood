@@ -213,6 +213,34 @@ pub enum PixelFormat { Rgba8, Bgra8, Argb8, Gray8, Nv12, I420, P010, Rgba16F, Rg
 @derive(Copy, Eq, Show, std.Json)
 pub enum ScanMode { Progressive, InterlacedTff, InterlacedBff }
 
+/// The words of the command line, and of the capture report.
+pub fn ScanMode.word(scan: ScanMode) -> str {
+    match scan { .Progressive => "p", .InterlacedTff => "tff", .InterlacedBff => "bff" }
+}
+
+pub fn scan_from_word(word: str) -> Option<ScanMode> {
+    match word { "p" => .Some(.Progressive), "tff" => .Some(.InterlacedTff), "bff" => .Some(.InterlacedBff), _ => .None }
+}
+
+/// How a camera can be asked to pack its pictures on the way to the computer. Where nobody chose, the daemon takes
+/// the packing that reaches the asked size and rate.
+@derive(Copy, Eq, Show, std.Json)
+pub enum CameraFormat { Yuyv422, Uyvy422, Nv12, Yuv420p, Mjpeg, H264 }
+
+pub const CAMERA_FORMATS: [CameraFormat; 6] = [.Yuyv422, .Uyvy422, .Nv12, .Yuv420p, .Mjpeg, .H264]
+
+/// As the daemon's log names it.
+pub fn CameraFormat.word(format: CameraFormat) -> str {
+    match format {
+        .Yuyv422 => "yuyv422", .Uyvy422 => "uyvy422", .Nv12 => "nv12", .Yuv420p => "yuv420p", .Mjpeg => "mjpeg", .H264 => "h264",
+    }
+}
+
+pub fn camera_format_from_word(word: str) -> Option<CameraFormat> {
+    for format in CAMERA_FORMATS { if format.word() == word { return .Some(format) } }
+    .None
+}
+
 @derive(Copy, Eq, Show, std.Json)
 pub struct VideoDimensions { pub width: u64, pub height: u64 }
 

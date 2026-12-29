@@ -8,6 +8,9 @@ test "admission: every kind has its words, and an address with a login in it is 
         source: .Network { endpoint: "srt://10.0.0.2:9000", login: "van", listener: true, retries: 5 } })
     assert adm_words("admit Cam camera v4l2:/dev/video0 1280x720@30000/1001 mic=pulse:mic")? == .Change(.Admit { version: "check", name: "Cam",
         source: .Camera { key: "v4l2:/dev/video0", width: 1280, height: 720, rate_num: 30_000, rate_den: 1_001, microphone: "pulse:mic" } })
+    assert adm_words("admit Cam camera cam-1 1920x1080@25 scan=tff format=mjpeg")? == .Change(.Admit { version: "check", name: "Cam",
+        source: .Camera { key: "cam-1", width: 1920, height: 1080, rate_num: 25, rate_den: 1, microphone: "",
+            wishes: .Some(freemix.protocol.CameraWishes { format: .Some(.Mjpeg), scan: .Some(.InterlacedTff) }) } })
     assert adm_words("admit Desk screen 1 30 cursor")? is .Change(.Admit { source: .Screen { screen: 1, cursor: true, audio: false, .. }, .. })
     assert adm_words("admit Guest omt 10.0.0.2:6400")? is .Change(.Admit { source: .Omt { .. }, .. })
     assert parse_source_words(["admit", "Guest", "omt", "sender=STUDIO-2 (Cam 1)"])? == .Change(.Admit { version: "check", name: "Guest", source: .OmtSender { sender: "STUDIO-2 (Cam 1)", address: "" } })
@@ -16,6 +19,7 @@ test "admission: every kind has its words, and an address with a login in it is 
     assert (try parse_source_words(["admit", "Guest", "network", "rtsp://a:b@h/x"])) is .Err(why) && why.message.contains(freemix.protocol.admission_bad_words())
     assert adm_words("admit Clips files /media/today")? is .Change(.Admit { source: .Files { .. }, .. })
     for bad in ["admit Van network srt://u:secret@10.0.0.2:9000", "admit Van network srt://10.0.0.2:9000?passphrase=secret", "admit Clips files today",
+        "admit Cam camera key 1280x720@30 format=jpeg", "admit Cam camera key 1280x720@30 scan=i", "admit Cam camera key 1280x720@30 mjpeg",
         "admit Clips files /media/../etc", "admit Cam camera key 1280", "admit Van", "revoke 0", "revoke", "admit Van browser http://x"] {
         assert (try adm_words(bad)) is .Err(e) && !e.message.contains("secret")
     }
@@ -57,4 +61,11 @@ test "admission: an agent reads sources without addresses, uses them, and has no
     let .Some(reply) = agent_sources_reply("x", server, .Admission(page))? else { assert false; return }
     let text = agt_shown("sources.list", reply.data)
     assert text.contains("Truck") && text.contains("\"9\"") && !text.contains("10.9.8.7")
+}
+
+test "admission: the list says which format and scan were chosen for a camera, and nothing where none was" {
+    let cam: freemix.protocol.AdmissionSource = .Camera { key: "cam-1", width: 1920, height: 1080, rate_num: 25, rate_den: 1, microphone: "mic-2" }
+    assert admission_text(cam) == "cam-1 1920x1080@25/1 mic=mic-2"
+    cam = .Camera { key: "cam-1", width: 1920, height: 1080, rate_num: 25, rate_den: 1, microphone: "", wishes: .Some(freemix.protocol.CameraWishes { format: .Some(.Yuyv422), scan: .Some(.InterlacedBff) }) }
+    assert admission_text(cam) == "cam-1 1920x1080@25/1 format=yuyv422 scan=bff"
 }

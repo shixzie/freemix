@@ -120,6 +120,8 @@ priv fn cli_help_phrases() -> Vec<(str, str)> {
             "Quien puede editar entradas la usa luego cuantas veces quiera: input add ID NAME admission:ID, o input replace ID admission:ID."),
         ("omt sender=NAME looks the name up on the server of --omt-discovery once and keeps the address found there; the same name from elsewhere is refused later.",
             "omt sender=NAME busca el nombre una vez en el servidor de --omt-discovery y guarda la dirección que encuentra; después se rechaza el mismo nombre desde otro sitio."),
+        ("camera format=WORD takes that packing where the camera has it; scan=tff or scan=bff says that its pictures are interlaced, with the top or the bottom field first.",
+            "camera format=WORD usa ese formato si la cámara lo tiene; scan=tff o scan=bff indica que sus imágenes son entrelazadas, con el campo superior o el inferior primero."),
         ("files admits media inside a folder of --admission-folder; add one with input import ID~-~/PATH.",
             "files admite archivos dentro de una carpeta de --admission-folder; añade uno con input import ID~-~/PATH."),
         ("revoke takes a source away at once: its inputs stay in the show and go dark.",

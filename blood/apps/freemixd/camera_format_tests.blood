@@ -46,3 +46,43 @@ test "source notes: a camera's status has the mode it was asked for, and its los
         assert live.feeds[0].status.capture is .Some(c) && c.format == .Some("1920x1080@30/1:mjpeg:p") && c.renegotiations == 0
     } }
 }
+
+test "input preparation: the format and scan mode of an admission reach the camera, and one without them is what it was" {
+    let bare: freemix.protocol.AdmissionSource = .Camera { key: "v4l2:usb-22#Desk Camera", width: 1920, height: 1080, rate_num: 25, rate_den: 1, microphone: "" }
+    assert admission_kind(bare) == .Some(.Device { stable_key: "v4l2:usb-22#Desk Camera", capture: freemix.model.CaptureConfig { frame_rate: freemix.types.FrameRate { num: 25, den: 1 } } })
+    // Any size, so the asked one is had.
+    let report = "Card type : Desk Camera\nBus info : usb-22\nDevice Caps : 0x1\n  Video Capture\n[0]: 'YUYV' (YUYV 4:2:2)\nSize: Stepwise 32x32 - 3280x2464 with step 2/2\n[1]: 'MJPG' (Motion-JPEG, compressed)\nSize: Stepwise 32x32 - 3280x2464 with step 2/2\n"
+    let .Some(device) = freemix.devices.camera_node("/dev/video0", report)? else { assert false; return }
+    // Before the camera of interlaced pictures is opened, FFmpeg is asked which deinterlacers it has.
+    for (scan, first) in [(freemix.types.ScanMode.Progressive, "-input_format mjpeg -video_size 1920x1080 -framerate 25 -i /dev/video0"), (.InterlacedTff, "-filters")] {
+        let chosen: freemix.protocol.AdmissionSource = .Camera { key: device.key.clone(), width: 1920, height: 1080, rate_num: 25, rate_den: 1, microphone: "",
+            wishes: .Some(freemix.protocol.CameraWishes { format: .Some(.Mjpeg), scan: .Some(scan) }) }
+        let .Some(kind) = admission_kind(chosen) else { assert false; return }
+        assert kind is .Device { capture, .. } && capture.scan == scan && capture.camera_format == .Some(.Mjpeg)
+        provide { ReelHost } { provide { freemix.live_source.Sources.Ffmpeg } {
+            let p = reel_project()?
+            p.inputs[0].kind = kind.clone()
+            let show = freemix.engine.from_project(p)?
+            let live = test_roster(p)?
+            live.roster.grants.push(BoundGrant { input: p.inputs[0].id, source: p.inputs[0].kind.clone() })
+            let _ = install_prepared(mut live, show, p, input_ticket(show.inputs[0]), .Capture { device: device.clone(), mic: .None })?
+            freemix.live_source.Sources.poll(0)
+            let started = ReelLog.launched()
+            assert started.len() >= 1
+            let args = "".clone()
+            for a in started[0].args { args.push("${a} ") }
+            assert args.contains(first)
+        } }
+    }
+}
+
+test "input preparation: a chosen format wins over an older choice in the project" {
+    let older = freemix.model.CaptureConfig { pixel_format: .Nv12 }
+    assert camera_asked(older) == .Nv12
+    for (format, pixels) in [(freemix.types.CameraFormat.Yuyv422, freemix.devices.CameraPixels.Yuyv), (.Uyvy422, .Uyvy), (.Nv12, .Nv12), (.Yuv420p, .Yuv420), (.Mjpeg, .Mjpeg), (.H264, .H264)] {
+        assert camera_asked(freemix.model.CaptureConfig { camera_format: .Some(format), ..older.clone() }) == pixels
+        // The daemon's log and the operator's choice use one word.
+        assert pixels.name() == format.word()
+    }
+    assert camera_asked(freemix.model.CaptureConfig {}) == .Other
+}

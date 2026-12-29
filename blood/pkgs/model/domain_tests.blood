@@ -231,3 +231,10 @@ test "input config validation and batch import planning" {
     let ahead = [TitleFieldEntry { id: TitleFieldId { value: 1 }, value: TitleFieldValue.Text { text: "A".clone() }, revision: 5 }]
     assert (try { validate_title_fields(1, ahead)?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
 }
+
+test "a camera's chosen format is in the project only where somebody chose one" {
+    let plain = std.json.encode(CaptureConfig {})
+    assert !plain.contains("camera_format") && std.json.decode<CaptureConfig>(plain)?.camera_format.is_none()
+    let chosen = std.json.encode(CaptureConfig { camera_format: .Some(.Mjpeg) })
+    assert chosen.contains("\"camera_format\":\"Mjpeg\"") && std.json.decode<CaptureConfig>(chosen)?.camera_format == .Some(.Mjpeg)
+}
