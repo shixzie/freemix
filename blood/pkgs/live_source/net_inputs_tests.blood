@@ -94,6 +94,11 @@ priv fn all_came(got: Got, ticks: u64, id: u64, sender: u64) -> bool
     false
 }
 
+/// Longer than a slow join takes, and short enough to wait for. Where a reader comes into a stream decides how long FFmpeg looks
+/// at it: 2.2 s, or 5.2 s if the first piece of MP2 sound is the rest of a frame. That is about half of all places in this
+/// stream, with FFmpeg 8.1 as with 9.1. A source that gives up before that may never play: each try can meet such a place.
+priv const JOIN_STALL_MS: u64 = 8_000
+
 test "net inputs: MPEG-TS over RTP and over TCP plays, says why it stopped, and plays again when the sender is back" {
     provide { Host, std.sys.Net.Live, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
         let dir = std.test.TempDir.with_prefix("fmnetin")?
@@ -107,7 +112,7 @@ test "net inputs: MPEG-TS over RTP and over TCP plays, says why it stopped, and 
             let args: Vec<str> = ["-nostdin", "-v", "error", "-re", "-i", "whole.ts", "-map", "0", "-c", "copy"]
             for a in send { args.push(a.clone()) }
             // Nobody sends yet.
-            let id = Sources.open(SourceSpec { input: .Url(url.clone()), video: .Some(SMALL), audio: true, retries: 1000, stall_ms: 4_000 })?
+            let id = Sources.open(SourceSpec { input: .Url(url.clone()), video: .Some(SMALL), audio: true, retries: 1000, stall_ms: JOIN_STALL_MS })?
             for _ in 0..40 { Sources.poll(5) }
             let first = background("ffmpeg", args, root)?
             let got = collect(id, 25, 30_000)?
@@ -117,7 +122,7 @@ test "net inputs: MPEG-TS over RTP and over TCP plays, says why it stopped, and 
             let before = Sources.status(id)?.generation
             freemix.process.Processes.abort(first)?
             // UDP says nothing of a sender that is gone, and a TCP connection does.
-            let until = std.sys.Clock.now() + 12_000 * NS_PER_MS
+            let until = std.sys.Clock.now() + (JOIN_STALL_MS + 8_000) * NS_PER_MS
             let why: Option<SourceError> = .None
             while why is .None && std.sys.Clock.now() < until {
                 Sources.poll(5)
@@ -132,6 +137,27 @@ test "net inputs: MPEG-TS over RTP and over TCP plays, says why it stopped, and 
             Sources.close(id)?
             freemix.process.Processes.abort(second)?
         }
+    } } }
+}
+
+test "net inputs: a stream over RTP that is on its way already plays at the first try, wherever the reader comes in" {
+    provide { Host, std.sys.Net.Live, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmjoin")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        if !make_stream(std.path.join(root, "whole.ts"), 60)? { return }
+        let url = "rtp://127.0.0.1:${free_rtp_port()?}"
+        let sender = background("ffmpeg", ["-nostdin", "-v", "error", "-re", "-i", "whole.ts", "-map", "0", "-c", "copy", "-f", "rtp_mpegts", url.clone()], root)?
+        std.sys.Clock.sleep(std.time.millis(1_000))
+        for _ in 0..3 {
+            // As the daemon opens it: with the usual patience.
+            let id = Sources.open(SourceSpec { input: .Url(url.clone()), video: .Some(SMALL), audio: true, retries: 1000 })?
+            let got = collect(id, 25, 20_000)?
+            assert all_came(got, 25, id, sender)?
+            assert Sources.status(id)?.reconnects == 0 && got.images == 25 && got.loud > 15
+            Sources.close(id)?
+        }
+        freemix.process.Processes.abort(sender)?
     } } }
 }
 
