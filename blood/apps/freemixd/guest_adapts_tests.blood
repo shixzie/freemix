@@ -4,7 +4,7 @@ namespace freemixd_main
 // `gm_*` and `tb_*` come from the tests beside this file. The same on the built
 // daemon: tools/e2e/guest_clock.sh (stalls) and rtc_daemon.sh (stall).
 
-test "guest adapts: a stall of up to about 250 ms that this guest's line has already shown within the last three minutes does not break the voice again" {
+test "guest adapts: a stall this line has shown within three minutes hardly ever breaks the voice again, up to about 200 ms over HTTPS and 250 over WebRTC" {
     for rate in [freemix.types.FPS_60, freemix.types.FPS_25] {
         for every in [60u64, 30] {
             for ms in [170u64, 200, 250] {
