@@ -18,6 +18,7 @@ class Camera:
         self.port, self.lock = self.wire.getsockname()[1], threading.Lock()
         self.place, self.speed, self.at = [0.0, 0.0], (0, 0, 0), time.monotonic()
         self.log = []          # (time, what, value), in the order of arrival
+        self.marks, self.read = 0, threading.Event()
         threading.Thread(target=self.serve, daemon=True).start()
 
     def settle(self):
@@ -38,6 +39,7 @@ class Camera:
     def serve(self):
         while True:
             packet, peer = self.wire.recvfrom(256)
+            if packet == b"mark%d" % self.marks: self.read.set(); continue
             kind, body, serial = packet[:2], packet[8:], packet[4:8]
 
             def say(payload, code=b"\x01\x11"): self.wire.sendto(code + len(payload).to_bytes(2, "big") + serial + payload, peer)
@@ -67,6 +69,13 @@ class Camera:
                 elif body[1:4] == b"\x01\x06\x02": self.go("place", (signed(body[6:10]), signed(body[10:14])), (signed(body[6:10]), signed(body[10:14])))
                 say(b"\x90\x41\xff")
                 say(b"\x90\x51\xff")
+
+    def caught_up(self):
+        """Waits until this model has read all that was sent to it before now. The daemon sends an order before it answers the
+        command, and one socket keeps the order of its packets, but on a busy computer the thread above reads them later."""
+        self.read.clear(); self.marks += 1
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s: s.sendto(b"mark%d" % self.marks, ("127.0.0.1", self.port))
+        if not self.read.wait(10): fail("the model camera does not read its socket")
 
     def moving(self):
         with self.lock: return self.speed != (0, 0, 0)
@@ -141,6 +150,7 @@ def wait(text, seconds, what):
 def cli(*words, role="operator", bad=False):
     r = subprocess.run([BIN + "/freemix-cli", *map(str, words)], capture_output=True, text=True, timeout=60, env=dict(BASE, FREEMIX_CONTROL_TOKEN=TOKENS[role]))
     if not bad: need(r.returncode == 0, "freemix-cli %s: %d %s%s" % (" ".join(map(str, words)), r.returncode, r.stdout, r.stderr))
+    camera.caught_up()
     return r
 
 
@@ -157,6 +167,7 @@ def ended(c, code, text):
     try: out, err = c.communicate(timeout=30)
     except subprocess.TimeoutExpired: fail(text + ": the command does not end")
     need(c.returncode == code, "%s: exit %d and not %d: %s%s" % (text, c.returncode, code, out, err))
+    camera.caught_up()
     return out + err
 
 
