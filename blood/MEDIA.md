@@ -202,14 +202,15 @@ moving it would take 2.3 ms a picture, and 4:2:0 files of odd width by about
 one pixel. An 8-bit 4:2:2 file whose color is centered, as in Motion JPEG, is
 right.
 
-SRT, UDP, RTMP and HLS inputs are read as left-sited. The exception is a
-stream that is marked as rotated. FFmpeg turns it before FreeMix's filters see
-it, and they cannot tell. After a half turn its color lies one pixel to the
-left. After a quarter turn it lies half a pixel to the left and, as before
-this correction, half a pixel up or down. A 4:2:0 stream that has to be scaled
-carries half as many lines of color as the canvas has, like any 4:2:0 picture
-of that size. RTSP and other web addresses are read as centered, because they
-can be Motion JPEG cameras.
+SRT, UDP, RTMP and HLS inputs are read as left-sited, which is wrong for two
+kinds of stream. A stream whose color is centered, whether it says so or not,
+lies half a pixel to the left. A stream that is marked as rotated is turned by
+FFmpeg before FreeMix's filters see it, and they cannot tell. After a half turn
+its color lies one pixel to the left. After a quarter turn it lies half a pixel
+to the left and, as before this correction, half a pixel up or down. A 4:2:0
+stream that has to be scaled carries half as many lines of color as the canvas
+has, like any 4:2:0 picture of that size. RTSP and other web addresses are read
+as centered, because they can be Motion JPEG cameras.
 
 What this costs, in ms of processor time for each picture on a canvas of
 1920x1080, without decoding. Measured on 28 December 2026 with FFmpeg 9.1 on
