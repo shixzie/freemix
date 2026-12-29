@@ -19,17 +19,17 @@ priv fn clock_page_reason(issue: str) -> freemix.ui.GuideText {
         "unknown_input" => freemix.ui.guide_text("The chosen input is no longer there.", "La entrada elegida ya no está."),
         "clock_expired" => freemix.ui.guide_text("The timer has run out. Reset or set it first.", "El temporizador terminó. Reinícialo o ajústalo antes."),
         "clock_not_a_timer" => freemix.ui.guide_text("This clock only shows a time.", "Este reloj solo muestra una hora."),
-        // Why no launch was armed or cancelled: the words of control/beat_launch.blood.
+        // Why no launch was armed or cancelled: the words of control/beat_launch.blood. The Clips sheet arms too, with a pad.
         // The daemon does not tell a closed input from a paused one, or from one that is no media file.
         "beat_clip" => freemix.ui.guide_text("This input is not a media file, or it is closed or paused. Open or resume it, or choose another.", "Esta entrada no es un archivo de medios, o está cerrada o en pausa. Ábrela, reanúdala o elige otra."),
         "beat_cue" => freemix.ui.guide_text("Choose an idle cue that does not follow on, with only takes, cuts, fades or restarts of open, unpaused media.", "Elige un cue en reposo que no continúe, solo con cortes, fundidos o reinicios de medios abiertos y sin pausa."),
         "beat_movies" => freemix.ui.guide_text("This would restart more than one movie. Choose something that restarts only one.", "Esto reiniciaría más de un vídeo. Elige algo que reinicie solo uno."),
-        "beat_target" => freemix.ui.guide_text("This cannot be launched on a beat now. Check what you typed, or choose something else.", "Esto no se puede lanzar ahora en un pulso. Revisa lo que escribiste o elige otra cosa."),
+        "beat_target" => freemix.ui.guide_text("This cannot be launched on a beat now. Check it, or choose something else.", "Esto no se puede lanzar ahora en un pulso. Revísalo o elige otra cosa."),
         "beat_stopped" => freemix.ui.guide_text("Start the beat clock first.", "Inicia primero el reloj del tempo."),
-        "beat_revoked" => freemix.ui.guide_text("Your rights changed before this was armed. If your role allows it again, press Arm again.", "Tus permisos cambiaron antes de prepararlo. Si tu rol lo permite de nuevo, pulsa Preparar otra vez."),
+        "beat_revoked" => freemix.ui.guide_text("Your rights changed before this was armed. If your role allows it again, arm it again.", "Tus permisos cambiaron antes de prepararlo. Si tu rol lo permite de nuevo, prepáralo otra vez."),
         // Also while an overlay or a title is still coming in or going out.
         "mix_busy" => freemix.ui.guide_text("A transition, overlay or title is still moving. Finish it or wait, then press Arm again.", "Una transición, superposición o título sigue en movimiento. Termínalo o espera y pulsa Preparar otra vez."),
-        "beat_missed" => freemix.ui.guide_text("The beat passed or the tempo changed before this was armed. Press Arm again.", "El pulso pasó o el tempo cambió antes de prepararlo. Pulsa Preparar otra vez."),
+        "beat_missed" => freemix.ui.guide_text("The beat passed or the tempo changed before this was armed. Arm it again.", "El pulso pasó o el tempo cambió antes de prepararlo. Prepáralo otra vez."),
         "already_armed" => freemix.ui.guide_text("Cancel the pending launch first.", "Cancela antes el lanzamiento pendiente."),
         "not_armed" => freemix.ui.guide_text("No launch is pending any more. The line “Last” says how it ended.", "Ya no hay ningún lanzamiento pendiente. La línea «Último» dice cómo terminó."),
         // A launch of a cue is asked these before any of the above: control/cue_desk.blood.
