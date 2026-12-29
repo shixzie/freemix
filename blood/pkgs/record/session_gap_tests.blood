@@ -42,3 +42,17 @@ test "session gaps: after a kill the gaps come from the disk" {
     gaps.retain { g => g.kind == .RecordingGap }
     assert gaps == [SessionGap { kind: .RecordingGap, start: 3, end: 5 }, SessionGap { kind: .RecordingGap, start: 22, end: 26 }]
 }
+
+test "hostile: a session whose file claims more frames than numbers hold is refused and ends nobody" {
+    let log = sg_log()
+    log.close(0, "stopped")
+    log.found(0, [SessionPiece { path: "/rec/a.mp4", frames: .Some(38), size: .Some(9) }], true, false, [])
+    let m = log.manifest("/rec", true)
+    check_session(m)?
+    // Two frames are missing in it. Together with them the sum has no room.
+    for frames in [std.u64.MAX, std.u64.MAX - 1, 39] {
+        let bad = m.clone()
+        bad.files[0].frames = .Some(frames)
+        assert (try decode_session(encode_session(bad))) is .Err(.Invalid { .. })
+    }
+}

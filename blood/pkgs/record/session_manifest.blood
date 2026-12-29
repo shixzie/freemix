@@ -306,7 +306,7 @@ pub fn check_session(m: SessionManifest) fails { SessionManifestError } {
         check_source_runs(f, m.fps_num, m.fps_den)?
         if f.end is .Some(end) {
             if end < start { wrong("a file ends before it starts")? }
-            if f.frames is .Some(n) && f.gaps_known_to >= end && n + session_missing(f.gaps, start, end) != end - start {
+            if f.frames is .Some(n) && f.gaps_known_to >= end && n.saturating_add(session_missing(f.gaps, start, end)) != end - start {
                 wrong("a file's length does not match its frames")?
             }
         }
