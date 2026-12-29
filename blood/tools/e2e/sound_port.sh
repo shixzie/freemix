@@ -25,7 +25,8 @@ grep -qE ' \+ [0-9]+ Output pipewire:fm_first .* fm_first é$' "$FM_WORK/watch" 
 seen "default" 'default Output pipewire:fm_first'
 T1=$(now); device fm_second Audio/Sink; seen "device that came" ' \+ [0-9]+ Output pipewire:fm_second '
 device fm_mic Audio/Source/Virtual; seen "microphone that came" ' \+ [0-9]+ Input pipewire:fm_mic '
-pw-metadata 0 default.configured.audio.sink '{ "name": "fm_second" }' >/dev/null; seen "new default" 'default Output pipewire:fm_second'
+# Without its type the session manager (WirePlumber 0.4.17) leaves the wish where it is.
+pw-metadata 0 default.configured.audio.sink '{ "name": "fm_second" }' Spa:String:JSON >/dev/null; seen "new default" 'default Output pipewire:fm_second'
 T2=$(now); pw-cli destroy "$(number fm_second)" >/dev/null; seen "device that went" ' - [0-9]+ pipewire:fm_second$'
 kill "$WP"; seen "end of the session manager" 'default Output none'
 kill -0 "$WATCH" 2>/dev/null || fail "the watch ended with the session manager"
