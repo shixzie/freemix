@@ -128,14 +128,23 @@ test "guest away: the desk's status has the seconds, and warns of them and of a 
         r.rig.t.paths[0].phone = .Some(freemix.guest.MediaPhone { still_ms: 5_400, limit_ms: 30_000 })
         let .Status(call) = td_ask(mut r, 9, .Status)? else { assert false; return }
         assert call.lines[0].voice_missing_s.is_none() && call.lines[0].phone_silent_s == .Some(5) && call.lines[0].voice_warning().is_none()
-        // Its reports still come: however long it is silent, it is not lost.
-        r.rig.t.paths[0].gone_ms = 90_000
-        let .Status(there) = td_ask(mut r, 9, .Status)? else { assert false; return }
-        assert there.lines[0].phone_silent_s == .Some(90) && there.lines[0].phone_ends_s.is_none() && there.lines[0].voice_warning().is_none()
-        // Neither sound nor reports for 10 s, and the last report came 4 s after the last sound.
-        r.rig.t.paths[0].gone_ms = 14_000
-        r.rig.t.paths[0].phone = .Some(freemix.guest.MediaPhone { still_ms: 10_000, limit_ms: 30_000 })
+        // Its reports still come, one of them was lost: however long it is silent, it is not told to end. From 30 s on it
+        // is a warning all the same.
+        r.rig.t.paths[0].phone = .Some(freemix.guest.MediaPhone { still_ms: 15_000, limit_ms: 30_000 })
+        for (ms, warning) in [(15_000u64, Option<freemix.protocol.TalkVoiceWarning>.None), (29_999, .None), (30_000, .Some(.Silent)), (900_000, .Some(.Silent))] {
+            r.rig.t.paths[0].gone_ms = ms
+            let .Status(there) = td_ask(mut r, 9, .Status)? else { assert false; return }
+            assert there.lines[0].phone_silent_s == .Some((ms / 1_000).to_u32()) && there.lines[0].phone_ends_s.is_none() && there.lines[0].voice_warning() == warning
+        }
+        // A caller on our hold: the gate gives nothing to count, see the test above.
+        r.rig.t.paths[0].gone_ms = 0
+        r.rig.t.paths[0].phone = .Some(freemix.guest.MediaPhone { still_ms: 0, limit_ms: 0 })
+        let .Status(held) = td_ask(mut r, 9, .Status)? else { assert false; return }
+        assert held.lines[0].phone_silent_s.is_none() && held.lines[0].phone_ends_s.is_none() && held.lines[0].voice_warning().is_none()
+        // Neither sound nor reports for 16 s, and the last report came 4 s after the last sound.
+        r.rig.t.paths[0].gone_ms = 20_000
+        r.rig.t.paths[0].phone = .Some(freemix.guest.MediaPhone { still_ms: 16_000, limit_ms: 30_000 })
         let .Status(lost) = td_ask(mut r, 9, .Status)? else { assert false; return }
-        assert lost.lines[0].phone_silent_s == .Some(14) && lost.lines[0].phone_ends_s == .Some(34) && lost.lines[0].voice_warning() == .Some(.Ending)
+        assert lost.lines[0].phone_silent_s == .Some(20) && lost.lines[0].phone_ends_s == .Some(34) && lost.lines[0].voice_warning() == .Some(.Ending)
     } }
 }

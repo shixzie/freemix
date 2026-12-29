@@ -167,10 +167,11 @@ priv fn guest_voice_missing(path: TalkPath) -> Option<u32> {
     if !path.audio_in || path.gone_ms < VOICE_MISSING_MS { .None } else { .Some((path.gone_ms / 1_000).to_u32()) }
 }
 
-priv const PHONE_WARNING_MS: u64 = 10_000
+/// Telephones report every 5 s or so, up to 7.5. One lost report leaves 15 s, and that is no reason to warn.
+priv const PHONE_WARNING_MS: u64 = 16_000
 
-/// After how many seconds without sound the call ends, once a telephone gave no sign of life for 10 s: neither sound nor
-/// one of the reports that many send every 5 s or so. Then this is the only notice before the caller is lost.
+/// After how many seconds without sound the call ends, once a telephone gave no sign of life for 16 s: neither sound nor
+/// a report. Then this is the only notice before the caller is lost.
 priv fn guest_phone_ends(path: TalkPath) -> Option<u32> {
     let .Some(phone) = path.phone else { return .None }
     if guest_voice_missing(path).is_none() || phone.still_ms < PHONE_WARNING_MS { return .None }

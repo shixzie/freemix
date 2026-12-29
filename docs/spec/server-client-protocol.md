@@ -5642,9 +5642,11 @@ implementation). Each part adds its sentence here when it lands.
   768 KiB of them waiting for each guest at 160 ms; and `voice_missing_s`: for how many seconds nothing at all has come from
   that microphone although it is on, absent below 2 and always a warning. A guest who says nothing sends silence and is not
   missing, nor is one who switched the microphone off. A telephone may send nothing while its owner is silent, and cannot say
-  that it is muted: its line has `phone_silent_s` instead, the same seconds and no warning by itself, and nothing while on hold. Once there was
-  no other sign of life either for 10 s, no report (RTCP), it also has `phone_ends_s`, a warning: at so many seconds without
-  sound the daemon ends the call, 30 after the last sign of life. A telephone that is silent but still reports is kept. A
+  that it is muted: its line has `phone_silent_s` instead, the same seconds, a warning only from 30 on, and nothing while on hold. Once there was
+  no other sign of life either for 16 s, no report (RTCP), it also has `phone_ends_s`, a warning: at so many seconds without
+  sound the daemon ends the call, 30 after the last sign of life. A telephone that is silent but still reports is kept. That
+  is a limit: a report is a sign that the telephone or its gateway is there, not that the caller is, and a gateway whose
+  caller is gone keeps the call, because it also answers the SIP question that the daemon asks every 30 s. A
   page is not missed during the first 6 s of its connection, nor after it said that the microphone is no longer shared. A row of the relay's
   `returns` in the media status may have `underruns`: how often the
   loudspeaker of that capture node found too little sound since the node began,
