@@ -122,7 +122,7 @@ priv fn rv_failure(trace: std.sync.Mutex<ReturnVideoTrace>, mode: u64) needs { s
     }
 }
 
-priv fn rv_live(desk: ReturnDesk) needs { freemix.av.Video, std.sys.Env, freemix.process.Processes, std.test.Asserts } {
+priv fn rv_live(desk: ReturnDesk) needs { freemix.av.CodecSys, freemix.av.Video, std.sys.Env, freemix.process.Processes, std.test.Asserts } {
     provide { GuestReturns.On(desk) } {
         let all = ReturnEncoders.new()
         GuestReturns.watch([rt_key(1)], [])
@@ -138,7 +138,8 @@ priv fn rv_live(desk: ReturnDesk) needs { freemix.av.Video, std.sys.Env, freemix
             let busy = return_step(mut all, at, 0)
             assert all.len() == 1
             if i == 0 && all.rows[0].backend == .Command {
-                assert std.sys.Env.var_non_empty("FM_REQUIRE_FFMPEG") is .None
+                // Where the product never loads the libraries, the `ffmpeg` program encodes: nothing is missing.
+                assert !freemix.av.libraries_here() || std.sys.Env.var_non_empty("FM_REQUIRE_FFMPEG") is .None
                 return_shutdown(mut all)
                 return
             }
