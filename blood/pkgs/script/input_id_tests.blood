@@ -15,10 +15,13 @@ test "script input ids: every verb that takes an input takes an ID, and its line
             assert ScriptHostControl.actions().len() == 1 && ScriptHostControl.actions()[0].source() == line
             assert must_parse(line).format() == line && must_parse("let ok = try ${line}").format() == "let ok = try ${line}"
         }
-        // The largest number that a script can write.
+        // The largest number that a script can write. An input may have a larger ID, but only if somebody chose it:
+        // the programs count on from the highest ID used. Such an input goes by its name or its place.
         ScriptHostControl.reset()
-        let _ = mt_expect_ok("cut id 18446744073709551615", Limits.default())
-        assert ScriptHostControl.actions() == [.Take { input: .Some(.Id(18_446_744_073_709_551_615)), effect: .Cut, frames: 0 }]
+        let _ = mt_expect_ok("cut id 9223372036854775808", Limits.default())
+        assert ScriptHostControl.actions() == [.Take { input: .Some(.Id(9_223_372_036_854_775_808)), effect: .Cut, frames: 0 }]
+        let larger = mt_failure(mt_report("cut id 9223372036854775809", Limits.default()))
+        assert larger.describe() == "line 1:8: syntax error: 9223372036854775809 is too large"
     }
 }
 

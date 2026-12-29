@@ -7,6 +7,10 @@
  * not. fm_program_input and fm_preview_input give places. FM_ANY leaves an
  * input out, where that is allowed.
  *
+ * For an input a length of -1 means an ID. If your search for a name gives -1
+ * for "not found" and you pass that on as the length, the address is taken as
+ * an ID and can reach an input. Check it first.
+ *
  * Every action has two forms. fm_cut ends the script when the show refuses
  * it. fm_try_cut returns 1 when the show accepted it and 0 when the show is
  * in the way, such as a transition that still runs; the script goes on. Then
