@@ -139,10 +139,12 @@ priv fn archive_picture(line: str) -> KeptPicture fails { DeskDocumentError } {
     KeptPicture { account, source, key }
 }
 
-/// The desk's own document decides who is blocked. A name alone blocks nobody.
-priv fn name_blocked(mut desk: ModerationDesk, names: Vec<(BlockedAuthor, str)>) {
+/// The desk's own document decides who is blocked. `to_document` writes a name only for somebody it blocks, so a name without
+/// its block means that the file lost that line or had it changed.
+priv fn name_blocked(mut desk: ModerationDesk, names: Vec<(BlockedAuthor, str)>) fails { DeskDocumentError } {
     for (author, name) in names {
-        if desk.social.blocked_authors.contains(author) { desk.social.blocked_names.insert(author.clone(), name.clone()) }
+        if !desk.social.blocked_authors.contains(author) { fail DeskDocumentError.Message }
+        desk.social.blocked_names.insert(author.clone(), name.clone())
     }
 }
 
@@ -187,7 +189,7 @@ pub fn SocialArchive.from_document(text: str, base: ModerationDesk) -> SocialArc
     if desk.rotation.len() > base.config.rotation_capacity { fail DeskDocumentError.TooManyRotation }
     desk.config = base.config
     desk.operators = base.operators.clone()
-    name_blocked(mut desk, names)
+    name_blocked(mut desk, names)?
     SocialArchive { desk, pictures, title }
 }
 

@@ -119,15 +119,20 @@ test "social list: a damaged file that is repaired where it lies gives its block
             SocialDesk.act(social_caller(.Graphics), pic_do("rotate", "n3"), 50)?
             assert social_store_once(SST_ROOT, mut stored)
         }
-        // Not repaired yet: the new list works, and the warning stays.
-        provide { SocialDesk.Live(launch) } {
-            assert resume_social(SST_ROOT, launch) is .Some(_)
-            SocialDesk.open(1_900_000_120_000, 0)
-            let seen = SocialDesk.view(social_caller(.Graphics), 0, 200)?
-            assert seen.blocked.len() == 1 && seen.blocked[0].author == "a-n2" && seen.approved.len() == 2
-            let page = su_page(.Graphics, false)?
-            assert page.contains(en) && page.contains(file) && su_count(page, SU_NOTE) == 2
-            assert page.contains("Blocked since then:") && page.contains("Unblock author") && !page.contains("Blocked authors (")
+        // Not repaired yet: the new list works, and the warning stays. A line break alone is no repair: `a` would be blocked for `a-old`.
+        let ended = good[0..good.len() - 9].to_vec()
+        ended.push(10)
+        for left in [good[0..good.len() - 9].to_vec(), ended] {
+            freemix.persistence.replace_private(su_path("desk.damaged"), left.view_of())?
+            provide { SocialDesk.Live(launch) } {
+                assert resume_social(SST_ROOT, launch) is .Some(_)
+                SocialDesk.open(1_900_000_120_000, 0)
+                let seen = SocialDesk.view(social_caller(.Graphics), 0, 200)?
+                assert seen.blocked.len() == 1 && seen.blocked[0].author == "a-n2" && seen.approved.len() == 2
+                let page = su_page(.Graphics, false)?
+                assert page.contains(en) && page.contains(file) && su_count(page, SU_NOTE) == 2
+                assert page.contains("Blocked since then:") && page.contains("Unblock author") && !page.contains("Blocked authors (")
+            }
         }
         freemix.persistence.replace_private(su_path("desk.damaged"), good.view_of())?
         // The first of these starts takes the blocks in. The second finds them saved, though nobody touched the desk between.
