@@ -369,11 +369,13 @@ for kind in ("cached", "live"):
     os.truncate(LOG, 0); camera, node = plug(kind, dark=dark, reason=reason)
     try: marked = all(v & 1 for v in flags(node, ("pan", "tilt")).values())
     except OSError: marked = False
-    tune(reason=reason); daemon = serve(node); rest(15, "a camera whose controls are marked"); ptz("goto", 1, 2, 1)
+    # Without a reason it is waited for as well, but only for 30 seconds.
+    daemon = serve(node); sleeps(); tune(dark=dark); time.sleep(3); need("last=uvc_not_ready" in line() and " lost" not in line(), "asleep without a reason: " + line())
+    tune(); rest(15, "a camera whose controls are marked"); ptz("goto", 1, 2, 1)
     at = rest(30, "it moves"); true = truth(); said = open(LOG, errors="replace").read().count("the kernel has marked controls")
     print("    this kernel %s; the daemon says %r, the motors stand at %r" % ("has marked pan and tilt as disabled" if marked else "marks nothing", at, true))
     need(at == (2, 1) and close(true, (2 * STEP, STEP), STEP / 2) and said == marked, "a marked camera: %r, %r, %d lines in the log" % (at, true, said))
     halt(daemon, 0); os.truncate(LOG, 0); unplug(camera)
-    ok("%s: a camera whose controls the kernel marks as disabled moves all the same" % kind)
+    ok("%s: a camera whose controls the kernel marks as disabled moves all the same, and one that sleeps without a reason is waited for" % kind)
 print("PASS uvc_ptz", flush=True)
 stop()

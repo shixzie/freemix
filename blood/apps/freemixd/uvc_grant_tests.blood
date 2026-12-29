@@ -41,10 +41,12 @@ test "UVC PTZ: a denied, relabelled, redirected or disabled device never gets a 
             UvcLab.fault(bad)
             assert (try uv_open(permit)) is .Err(.Identity)
         }
-        for bad in [UvcFault.Disabled, .BadId] {
-            UvcLab.fault(bad)
-            assert (try uv_open(permit)) is .Err(.Controls)
-        }
+        UvcLab.fault(.BadId)
+        assert (try uv_open(permit)) is .Err(.Controls)
+        // Its range might come later. How long that is waited for is in
+        // uvc_asleep_tests.blood.
+        UvcLab.fault(.Disabled)
+        assert (try uv_open(permit)).is_err()
         assert UvcLab.counts().0 == 6 && UvcLab.counts().1 == 6 && UvcLab.writes().is_empty()
     }
 }

@@ -27,15 +27,19 @@ priv struct UvcFixture {
     unready: i32 = 16
     deaf: bool = false
     // Asleep until `wakes`: every question for a control ends with this
-    // errno, after `drag` ms. Before Linux 6.15 a query does too (`old`),
+    // errno, after `drag` ms. Its first answers when awake take as long. Before Linux 6.15 a query does too (`old`),
     // later ones mark the control as disabled. `blank`: it has no range.
     asleep: i32 = 0
     wakes: u64 = 0
     drag: u64 = 0
     old: bool = false
-    // It falls asleep with this errno right after the next answer to a
-    // VIDIOC_TRY_EXT_CTRLS.
+    // It falls asleep with this errno between the two questions for its
+    // autofocus, the only control of which the first one can be answered
+    // without the range. `knows`: the kernel remembers that answer.
     nods: i32 = 0
+    knows: bool = false
+    // The errno with which it always refuses one control.
+    balks: [i32; 5] = [0; 5]
     flagged: [bool; 5] = [false; 5]
     blank: [bool; 5] = [false; 5]
     // The errno of the question for the active input.
@@ -51,10 +55,11 @@ priv fn uvc_mock_tried(b: [u8]) -> u32 {
 }
 
 /// What a camera that is asleep makes of a question for a control.
-priv fn uvc_mock_asleep(mut s: UvcFixture, request: u64, i: u64, mut b: [u8]) -> i32 {
+priv fn uvc_mock_asleep(mut s: UvcFixture, code: i32, request: u64, i: u64, mut b: [u8]) -> i32 {
     s.now += s.drag
+    if s.knows && i == 4 && request == 0xc0205649 { return 0 }
     // Of a focus the kernel first reads the autofocus, and stops there.
-    if request != 0xc0445624 || s.old || i == 3 { return s.asleep }
+    if request != 0xc0445624 || s.old || i == 3 { return code }
     s.flagged[i] = true
     std.bytes.store_u32_le_slice(mut b, 56, 0x1001)
     0
@@ -96,10 +101,11 @@ priv fn uvc_mock_control(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
         _ => return 22
     }
     if s.fault == .MissingLens && i >= 2 { return 22 }
-    if s.asleep != 0 { return uvc_mock_asleep(mut s, request, i, mut b) }
+    let code = if s.asleep != 0 { s.asleep } else { s.balks[i] }
+    if code != 0 { return uvc_mock_asleep(mut s, code, request, i, mut b) }
     if tried {
-        s.asleep = s.nods
-        s.nods = 0
+        s.now += s.drag
+        if i == 4 { s.asleep = s.nods; s.nods = 0 }
         return if s.fault == .ReadOnly && i == 2 { 13 } else { 0 }
     }
     if request == 0xc0445624 && b.len() == 68 {
@@ -109,11 +115,11 @@ priv fn uvc_mock_control(mut s: UvcFixture, request: u64, mut b: [u8]) -> i32 {
             3 => (0i32, 300i32, 1i32)
             _ => (0i32, 1i32, 1i32)
         }
-        if s.blank[i] || s.fault == .Disabled { low = 0; high = 0; step = 0 }
+        let none = s.blank[i] || s.fault == .Disabled
         std.bytes.store_u32_le_slice(mut b, 4, if i == 4 { 2 } else { 1 })
-        std.bytes.store_u32_le_slice(mut b, 40, low.to_u32())
-        std.bytes.store_u32_le_slice(mut b, 44, high.to_u32())
-        std.bytes.store_u32_le_slice(mut b, 48, step.to_u32())
+        std.bytes.store_u32_le_slice(mut b, 40, if none { 0 } else { low.to_u32() })
+        std.bytes.store_u32_le_slice(mut b, 44, if none { 0 } else { high.to_u32() })
+        std.bytes.store_u32_le_slice(mut b, 48, if none { 0 } else { step.to_u32() })
         std.bytes.store_u32_le_slice(mut b, 56, uvc_mock_flags(s, i))
         if s.fault == .BadId { b[0] = 4 }
         return 0
@@ -216,8 +222,10 @@ priv service UvcLab {
     fn pairs() -> u64
     /// Asleep until then, with this errno and `drag` ms for each question.
     fn doze(code: i32, until: u64, drag: u64)
-    /// Awake for one more VIDIOC_TRY_EXT_CTRLS, then asleep until then.
-    fn nod(code: i32, until: u64)
+    /// Asleep between the two questions for autofocus, until then.
+    fn nod(code: i32, until: u64, knows: bool)
+    /// Awake, but it refuses every question for this control.
+    fn balk(axis: u64, code: i32)
     /// A kernel that marks no control as disabled.
     fn older()
     /// Another program asked for this control while the camera was asleep.
@@ -247,7 +255,8 @@ priv layer UvcMemory: freemix.devices.V4l2Door, UvcLab, std.sys.Clock {
     fn unready(code: i32, deaf: bool) { state.with { mut s => s.fault = .NotReady; s.unready = code; s.deaf = deaf } }
     fn pairs() -> u64 { state.with { s => s.pairs } }
     fn doze(code: i32, until: u64, drag: u64) { state.with { mut s => s.asleep = code; s.wakes = until; s.drag = drag } }
-    fn nod(code: i32, until: u64) { state.with { mut s => s.nods = code; s.wakes = until } }
+    fn nod(code: i32, until: u64, knows: bool) { state.with { mut s => s.nods = code; s.wakes = until; s.knows = knows } }
+    fn balk(axis: u64, code: i32) { state.with { mut s => s.balks[axis] = code } }
     fn older() { state.with { mut s => s.old = true } }
     fn flag(axis: u64, blank: bool) { state.with { mut s => s.flagged[axis] = true; s.blank[axis] = blank } }
     fn selector(code: i32) { state.with { mut s => s.selector = code } }
