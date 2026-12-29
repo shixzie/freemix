@@ -121,6 +121,7 @@ priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, stat
         row.lifecycle.preparing = false
         row.lifecycle.without_sound = .None
         row.lifecycle.waits_for = .None
+        row.lifecycle.later = .None
         row.lifecycle.set_hdr(.None)
         if row.lifecycle.closed { continue }
         row.lifecycle.set_hdr(input_hdr(status.inputs, row.input.value))
@@ -130,7 +131,10 @@ priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, stat
                 row.lifecycle.preparing = true
                 row.lifecycle.waits_for = issue.waits_for
             }
-        } else if input_without_sound(status.inputs, row.input.value) { row.lifecycle.without_sound = .Some(true) }
+        } else {
+            row.lifecycle.later = input_later(status.inputs, row.input.value)
+            if input_without_sound(status.inputs, row.input.value) { row.lifecycle.without_sound = .Some(true) }
+        }
     }
     if !status.native { return }
     snapshot.display_output_status = status.display_output_status.clone()

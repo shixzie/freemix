@@ -33,3 +33,16 @@ test "inputs board: an input that gets pictures and does not play says what it w
     let model = studio_apply_api_status(freemix.ui.StudioModel.new(), status, 0)
     assert model.inputs[0].lifecycle.waits_for == .Some(.Unknown) && model.inputs[1].lifecycle.waits_for is .None
 }
+
+test "inputs board: an input that plays later than at its start says by how much, in both languages" {
+    let view = input_check_view()
+    assert !input_state_text(view, view.catalogue[0]).contains("later")
+    view.catalogue[0].lifecycle.later = .Some(freemix.protocol.InputLater { ms: 133, spells: 2 })
+    assert input_state_text(view, view.catalogue[0]).contains("133 ms later than at its start, after 2 dry spells")
+    view.catalogue[0].lifecycle.later = .Some(freemix.protocol.InputLater { ms: 67, spells: 1 })
+    assert input_state_text(view, view.catalogue[0], .Es).contains("67 ms más tarde que al principio, tras una interrupción")
+    let status = freemix.api.api_status_view(studio_demo_snapshot(4u64, 1u64, 2u64, false))
+    status.inputs[0].later = .Some(freemix.protocol.InputLater { ms: 67, spells: 1 })
+    let model = studio_apply_api_status(freemix.ui.StudioModel.new(), status, 0)
+    assert model.inputs[0].lifecycle.later is .Some(l) && l.ms == 67 && model.inputs[1].lifecycle.later is .None
+}

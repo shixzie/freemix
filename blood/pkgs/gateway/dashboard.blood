@@ -142,6 +142,14 @@ priv fn offline_reason(es: bool, reason: str) -> str {
     }
 }
 
+/// Of an input that plays later than at its start.
+priv fn later_note(es: bool, later: freemix.protocol.InputLater) -> str {
+    let ms = later.ms
+    let n = later.spells
+    if n == 1 { tr(es, "Plays ${ms} ms later than at its start, after one dry spell", "Se reproduce ${ms} ms más tarde que al principio, tras una interrupción") }
+    else { tr(es, "Plays ${ms} ms later than at its start, after ${n} dry spells", "Se reproduce ${ms} ms más tarde que al principio, tras ${n} interrupciones") }
+}
+
 /// Of an input that gets pictures and does not play.
 priv fn wait_note(es: bool, wait: freemix.protocol.InputWait) -> str {
     match wait {
@@ -185,6 +193,7 @@ priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, opera
         if item.preparing { out.push("<p>${tr(es, "Preparing", "Preparando")}</p>") }
         if item.waits_for is .Some(wait) { out.push("<p class='hot'>${wait_note(es, wait)}</p>") }
         if item.without_sound == .Some(true) { out.push("<p class='hot'>${tr(es, "Live without its sound", "En vivo sin su sonido")}</p>") }
+        if item.later is .Some(later) { out.push("<p class='hot'>${later_note(es, later)}</p>") }
         if item.offline is .Some(reason) {
             out.push("<p>${tr(es, "Offline", "Sin conexión")}</p>")
             let why = offline_reason(es, reason)

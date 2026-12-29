@@ -51,6 +51,8 @@ pub struct SrtInputHealth {
     pub blind: bool = false
     /// Of one that waits and should have pictures: what for.
     pub wait: Option<freemix.protocol.InputWait> = .None
+    /// Of one whose pictures play.
+    pub later: Option<freemix.protocol.InputLater> = .None
 }
 
 @derive(Eq, Show)
@@ -538,6 +540,7 @@ priv fn srt_health(r: SrtReader, now_ms: u64) -> SrtInputHealth {
         media_bytes: r.stats.media_bytes, bitrate_kbps: r.stats.bitrate_kbps, damaged: r.stats.damaged, latency_ms: r.plan.link.latency_ms,
         waits, blind: r.blind,
         wait: if waits && r.plan.grant.video && !r.blind { .Some(queue_wait(r.frames.len(), srt_waiting(r), r.reserve)) } else { .None },
+        later: if r.life.is_connected() && r.primed && r.plan.grant.video && !r.blind { pace_later(r.pace, r.reserve, SRT_PRIME_FRAMES, r.plan.canvas.rate) } else { .None },
     }
 }
 

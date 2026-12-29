@@ -1,0 +1,31 @@
+namespace freemix.protocol
+
+// A live input that is later on Program than it was at its start. Each time its pictures ran out it holds two more before it plays
+// on, so that the next stall is not seen; after a long time without one it holds fewer again. It is no fault, but somebody may
+// have mixed a sound against its first delay.
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct InputLater {
+    /// Beyond the delay of its first start.
+    pub ms: u32
+    /// How often its pictures ran out since it was last as early as at its start.
+    pub spells: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct InputLaterStatus { pub input: WireInputId, pub later: InputLater }
+
+/// For lists of plain words.
+pub fn InputLater.token(later: InputLater) -> str { "${later.ms}ms_after_${later.spells}" }
+
+priv fn later_valid(later: InputLater) -> bool { later.ms > 0 && later.spells > 0 }
+
+priv fn check_later(rows: [InputLaterStatus], issues: [InputIssue]) fails { WireError } {
+    if rows.len() > MAX_LIST_ITEMS { fail catalogue_error("input_availability") }
+    for i in 0..rows.len() {
+        let id = rows[i].input
+        // One that does not play has no delay.
+        if id.value == 0 || !later_valid(rows[i].later) || (issues.any { issue => issue.input == id }) { fail catalogue_error("input_availability") }
+        for j in 0..i { if rows[j].input == id { fail catalogue_error("input_availability") } }
+    }
+}

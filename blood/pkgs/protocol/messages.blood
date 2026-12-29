@@ -607,6 +607,8 @@ pub struct InputLifecycleStatus {
     @std.Json(omit_empty: true) pub without_sound: Option<bool> = .None,
     /// It gets pictures and has not played for some seconds. Only beside `preparing`.
     @std.Json(omit_empty: true) pub waits_for: Option<InputWait> = .None,
+    /// It plays, and later than at its start.
+    @std.Json(omit_empty: true) pub later: Option<InputLater> = .None,
     /// `hdr_mapped` or `hdr_unmapped`, and why it is the second. See `InputHdr`.
     @std.Json(omit_empty: true) pub hdr: Option<str> = .None,
     @std.Json(omit_empty: true) pub hdr_reason: Option<str> = .None,

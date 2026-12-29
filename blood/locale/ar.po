@@ -3609,6 +3609,14 @@ msgctxt "web.ff3f7cd731aa"
 msgid "Pictures arrive, but it does not play."
 msgstr "تصل الصور، لكن المدخل لا يعمل."
 
+msgctxt "web.11a75e0a2ed2"
+msgid "Plays {ms} ms later than at its start, after one dry spell"
+msgstr "يعمل متأخرًا {ms} مللي ثانية عمّا كان عند بدايته، بعد انقطاع واحد"
+
+msgctxt "web.5be960eccf68"
+msgid "Plays {ms} ms later than at its start, after {n} dry spells"
+msgstr "يعمل متأخرًا {ms} مللي ثانية عمّا كان عند بدايته، وعدد الانقطاعات {n}"
+
 msgctxt "web.5fdf30ead9ce"
 msgid "Live without its sound"
 msgstr "مباشر بلا صوته"
@@ -25650,6 +25658,14 @@ msgstr "تصل الصور، لكن المدخل ينتظر {need} ولديه {ha
 msgctxt "studio.a9e764290a2d"
 msgid "pictures arrive, but it does not play"
 msgstr "تصل الصور، لكن المدخل لا يعمل"
+
+msgctxt "studio.21644ea66b40"
+msgid "{ms} ms later than at its start, after one dry spell"
+msgstr "متأخر {ms} مللي ثانية عمّا كان عند بدايته، بعد انقطاع واحد"
+
+msgctxt "studio.b3e68fff8d08"
+msgid "{ms} ms later than at its start, after {n} dry spells"
+msgstr "متأخر {ms} مللي ثانية عمّا كان عند بدايته، وعدد الانقطاعات {n}"
 
 msgctxt "studio.6336f7882e6d"
 msgid "LIVE WITHOUT ITS SOUND"

@@ -52,6 +52,12 @@ priv fn input_without_sound(feeds: [FeedStatus], id: u64) -> bool {
     feeds.any { f => f.input == id && f.state != "closed" && f.without_sound == .Some(true) }
 }
 
+/// Of one that plays: a second source of the same row, such as its sound, has no delay of its own to tell.
+priv fn input_later(feeds: [FeedStatus], id: u64) -> Option<freemix.protocol.InputLater> {
+    for f in feeds { if f.input == id && f.state == "playing" && f.later.is_some() { return f.later } }
+    .None
+}
+
 priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>)
     -> Option<freemix.protocol.ServerMessage> {
     let show = freemix.engine.authority_show_view(core.engine)
@@ -62,17 +68,23 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
     let issues: Vec<freemix.protocol.InputIssue> = []
     let silent: Vec<freemix.protocol.WireInputId> = []
     let hdr: Vec<freemix.protocol.InputHdrStatus> = []
+    let later: Vec<freemix.protocol.InputLaterStatus> = []
     for row in show.inputs {
         if row.lifecycle.closed { continue }
         if input_issue(status.inputs, row.id.value) is .Some(issue) { issues.push(issue) }
-        else if input_without_sound(status.inputs, row.id.value) { silent.push(freemix.protocol.WireInputId { value: row.id.value }) }
+        else {
+            if input_without_sound(status.inputs, row.id.value) { silent.push(freemix.protocol.WireInputId { value: row.id.value }) }
+            if input_later(status.inputs, row.id.value) is .Some(more) {
+                later.push(freemix.protocol.InputLaterStatus { input: freemix.protocol.WireInputId { value: row.id.value }, later: more })
+            }
+        }
         if input_hdr(status.inputs, row.id.value) is .Some(view) {
             hdr.push(freemix.protocol.InputHdrStatus { input: freemix.protocol.WireInputId { value: row.id.value }, hdr: view })
         }
     }
     .Some(.InputAvailability(freemix.protocol.InputAvailabilityMessage {
         server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues, freezes: move freezes, hdr: move hdr,
-        without_sound: move silent,
+        without_sound: move silent, later: move later,
     }))
 }
 
@@ -106,6 +118,7 @@ priv fn alias_statuses(aliases: [AliasBinding], mut feeds: Vec<FeedStatus>) {
                 if feeds[i].input != source.value { continue }
                 if !found { status.state = feeds[i].state.clone() }
                 if feeds[i].without_sound == .Some(true) { status.without_sound = .Some(true) }
+                if feeds[i].later.is_some() { status.later = feeds[i].later }
                 if status.hdr.is_none() { status.hdr = feeds[i].hdr }
                 found = true
             }

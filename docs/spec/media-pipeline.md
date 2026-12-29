@@ -305,7 +305,9 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
   again it waits for two pictures more, up to ten for SRT and half a second for RTMP. After ten
   minutes of pictures without another it asks for two fewer, down to what it began with, and the
   delay is given back a picture at a time with the pitch of the sound kept. A new connection keeps
-  what was learned; the end of a connection teaches nothing.
+  what was learned; the end of a connection teaches nothing. While it holds more than at its
+  start its row says "N ms later than at its start, after M dry spells", as does `later` in
+  `/api/media/status`. N is what it now waits for; the pictures themselves follow within seconds.
 - **What the `media_bytes` of an SRT input count.** The compressed picture, or the sound if
   only that is taken, as it came out of the connection. Of a damaged stream they are what
   arrived: damaged packets count, without the part they lost. FFmpeg counts them by a copy

@@ -42,6 +42,8 @@ priv struct ListenerPace {
     most: u64 = 0
     /// Pictures shown since the last dry spell, in all connections.
     calm: u64 = 0
+    /// Dry spells since the reserve was last at rest.
+    spells: u64 = 0
     /// The queue ran dry and has not played since: the reserve before that.
     before: Option<u64> = .None
 }
@@ -50,7 +52,7 @@ priv struct ListenerPace {
 /// has learned nothing.
 priv fn pace_renew(mut p: ListenerPace, reserve: u64) -> u64 {
     let kept = p.before ?? reserve
-    p = ListenerPace { lost: p.lost, most: p.most, calm: p.calm }
+    p = ListenerPace { lost: p.lost, most: p.most, calm: p.calm, spells: p.spells }
     kept
 }
 
@@ -61,7 +63,17 @@ priv fn pace_raise(mut p: ListenerPace, reserve: u64, top: u64) -> u64 {
 }
 
 /// Pictures are shown.
-priv fn pace_back(mut p: ListenerPace) { if p.before.take() is .Some(_) { p.calm = 0 } }
+priv fn pace_back(mut p: ListenerPace) {
+    if p.before.take() is .None { return }
+    p.calm = 0
+    p.spells += 1
+}
+
+/// How much later a queue that plays is than at its first start.
+priv fn pace_later(p: ListenerPace, reserve: u64, first: u64, rate: freemix.types.FrameRate) -> Option<freemix.protocol.InputLater> {
+    if reserve <= first || rate.num == 0 { return .None }
+    .Some(freemix.protocol.InputLater { ms: ((reserve - first) * 1_000 * rate.den / rate.num).to_u32(), spells: std.num.clamp<u64>(p.spells, 1, 1_000_000).to_u32() })
+}
 
 /// The reserve after each picture shown, never under `first`. `pace_note` then finds what the queue holds beyond it, and gives
 /// that back.
@@ -69,7 +81,9 @@ priv fn pace_ease(mut p: ListenerPace, reserve: u64, first: u64, rate: freemix.t
     p.calm += 1
     if p.calm * rate.den < RESERVE_EASE_S * rate.num { return reserve }
     p.calm = 0
-    if reserve > first { std.num.max<u64>(reserve - RESERVE_STEP, first) } else { reserve }
+    if reserve > first + RESERVE_STEP { return reserve - RESERVE_STEP }
+    p.spells = 0
+    first
 }
 
 priv fn pace_view(p: ListenerPace) -> PaceView { PaceView { lost: p.lost, most: p.most, giving: p.give.debt } }

@@ -20,6 +20,8 @@ pub struct FeedStatus {
     @std.Json(omit_empty: true) pub without_sound: Option<bool> = .None
     /// It gets pictures and has not played for some seconds. Only beside `buffering`.
     @std.Json(omit_empty: true) pub waits_for: Option<freemix.protocol.InputWait> = .None
+    /// It plays, and later than at its start.
+    @std.Json(omit_empty: true) pub later: Option<freemix.protocol.InputLater> = .None
     pub settings: Option<freemix.model.MediaPlaybackSettings> = .None
     pub buffered: u64 = 0
     pub picture_bytes: u64 = 0

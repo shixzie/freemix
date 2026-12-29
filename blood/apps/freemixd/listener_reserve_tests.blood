@@ -170,7 +170,8 @@ test "listener reserve: it goes down by two after ten minutes of pictures withou
         reserve = pace_raise(mut p, reserve, 5)
         pace_back(mut p)
         for _ in 1..ticks { reserve = pace_ease(mut p, reserve, 4, rate) }
-        assert reserve == 5 && pace_ease(mut p, reserve, 4, rate) == 4
+        assert reserve == 5 && p.spells == 1 && pace_later(p, reserve, 4, rate) is .Some(l) && l.spells == 1
+        assert pace_ease(mut p, reserve, 4, rate) == 4 && p.spells == 0 && pace_later(p, 4, 4, rate) is .None
     }
 }
 
@@ -208,7 +209,7 @@ test "listener reserve: the end of an SRT connection teaches nothing, and the ne
             assert reserve_srt_play(mut r, mut dead, at + 90, 20, false) < 20 && r.reserve == 8
             SrtStage.end(r.child ?? 1, "")
             srt_pump(mut r, mut dead, 1, (at + 110) * RESERVE_TICK_MS)
-            assert r.reserve == 6 && r.pace.calm >= calm
+            assert r.reserve == 6 && r.pace.calm >= calm && r.pace.spells == 0
             at += 150
         }
     } }
@@ -226,4 +227,52 @@ test "listener reserve: an RTMP publisher gives back what it learned to wait for
         assert "${want}: ${r.reserve} ${r.deck.frames.len() <= want + 1}" == "${want}: ${want} true"
     }
     assert r.underruns == late
+}
+
+test "listener reserve: an SRT input says how much later it plays than at its start, in the media status, the snapshot and its alias" {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard } {
+        let r = reserve_srt(SRT_BURST_FRAMES, true)?
+        let dead: Vec<u64> = []
+        let live = new_media()
+        live.native = true
+        live.srt.feeds.push(SrtFeed { id: freemix.types.InputId { value: 40 }, owner: 1, channels: 2 })
+        live.roster.aliases = [AliasBinding { input: freemix.types.InputId { value: 50 }, source: .Some(freemix.types.InputId { value: 40 }) }].to_vec()
+        let at = 0u64
+        for spells in 0..3u32 {
+            assert reserve_srt_play(mut r, mut dead, at, 90, true) >= 30
+            live.srt.feeds[0].health = srt_health(r, at * RESERVE_TICK_MS)
+            let status = describe_media(live)
+            // Two pictures of 33.3 ms for each.
+            let want: Option<freemix.protocol.InputLater> = if spells == 0 { .None } else { .Some(freemix.protocol.InputLater { ms: spells * 200 / 3, spells }) }
+            for id in [40u64, 50] {
+                assert input_later(status.inputs, id) == want
+                assert status.inputs.any { row => row.input == id && row.state == "playing" && std.json.encode(row).contains("later") == want.is_some() }
+            }
+            // While it fills up again it does not play, and says only that.
+            assert reserve_srt_play(mut r, mut dead, at + 90, 20, false) < 20
+            live.srt.feeds[0].health = srt_health(r, at * RESERVE_TICK_MS)
+            assert input_later(describe_media(live).inputs, 40) is .None
+            at += 110
+        }
+        // It plays on. Then ten quiet minutes for each of the three steps, and it is as early as at its start.
+        assert reserve_srt_play(mut r, mut dead, at, 60, true) >= 30 && r.reserve == 8
+        at += 60
+        for _ in 0..3u64 {
+            r.pace.calm = RESERVE_EASE_S * 30
+            assert reserve_srt_play(mut r, mut dead, at, 60, true) >= 30
+            at += 60
+        }
+        assert r.reserve == SRT_PRIME_FRAMES && srt_health(r, at * RESERVE_TICK_MS).later is .None
+    } }
+}
+
+test "listener reserve: an RTMP publisher says how much later it plays than at its start" {
+    let r = reserve_rtmp(true)?
+    r.connected = true
+    for spells in 0..3u64 {
+        let _ = reserve_rtmp_play(mut r, 90, true, 0)
+        let later = pace_later(r.pace, r.reserve, RTMP_DECK_PRIME, r.plan.canvas.rate)
+        assert if later is .Some(l) { l.spells.to_u64() == spells && l.ms.to_u64() == spells * 200 / 3 } else { spells == 0 }
+        let _ = reserve_rtmp_play(mut r, 40, false, 0)
+    }
 }

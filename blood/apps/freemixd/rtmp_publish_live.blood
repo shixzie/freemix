@@ -33,6 +33,8 @@ pub struct RtmpPublishHealth {
     pub pace: PaceView = PaceView {}
     /// Of one that has not begun and should have pictures: what it waits for.
     pub wait: Option<freemix.protocol.InputWait> = .None
+    /// Of one whose pictures play.
+    pub later: Option<freemix.protocol.InputLater> = .None
 }
 
 @derive(Eq, Show)
@@ -670,6 +672,9 @@ pub layer RtmpInlets.Live: RtmpInlets needs { freemix.network.OmtLink, freemix.p
                     wait: if r.connected && !r.deck.primed && r.deck.video && !r.deck.blind {
                         .Some(queue_wait(r.deck.frames.len(), rtmp_waiting(r), r.reserve))
                     } else { .None },
+                    later: if r.connected && r.deck.primed && r.deck.video && !r.deck.blind {
+                        pace_later(r.pace, r.reserve, RTMP_DECK_PRIME, r.plan.canvas.rate)
+                    } else { .None },
                 }
             }
             RtmpPublishHealth {}
@@ -799,7 +804,7 @@ priv fn rtmp_publish_statuses(desk: RtmpPublishDesk, mut inputs: Vec<FeedStatus>
                 "starting" => "buffering",
                 _ => if h.generation > 0 { "recovering" } else { "buffering" },
             },
-            buffered: h.buffered, dropped: h.dropped, underruns: h.underruns, reconnects: h.generation.saturating_sub(1),
+            buffered: h.buffered, dropped: h.dropped, underruns: h.underruns, reconnects: h.generation.saturating_sub(1), later: h.later,
             sound_channels: if h.samples > 0 { feed.plan.grant.channels } else { 0 },
         }
         if feed.fault == .Some("missing_tool") {
