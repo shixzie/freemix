@@ -52,17 +52,27 @@ priv layer BankAuthority(bank: freemix.protocol.WireSecondaryMixState): freemix.
     }
 }
 
+/// Mix 2 with input 1 on Program, at rest or on its way to input 3.
+priv fn vt_bank(moving: bool, manual: bool) -> freemix.protocol.WireSecondaryMixState {
+    let bank = freemix.protocol.WireSecondaryMixState { number: freemix.protocol.WireMixNumber { number: 2 }, program: .Some(.Input(api_id(1))), preview: .None }
+    if moving {
+        bank.kind = .Some(.Fade)
+        bank.destination = .Some(.Input(api_id(3)))
+        bank.numerator = 2
+        bank.denominator = 9
+    }
+    bank.manual = manual
+    bank
+}
+
 test "vmix take: on another mix only the input that it goes on showing is left out, and not the one that a transition leaves" {
     let two = freemix.protocol.WireMixNumber { number: 2 }
-    let still = freemix.protocol.WireSecondaryMixState { number: two, program: .Some(.Input(api_id(1))), preview: .None }
-    let going = freemix.protocol.WireSecondaryMixState { kind: .Some(.Fade), destination: .Some(.Input(api_id(3))), numerator: 2, denominator: 9, ..still }
-    let held = freemix.protocol.WireSecondaryMixState { manual: true, ..going }
     let wrong: Vec<str> = []
-    for (name, bank, input, sent) in [("still, on Program", still, 1u64, false), ("still, another", still, 3, true),
-        ("fade, the one it leaves", going, 1, true), ("fade, the one it goes to", going, 3, false),
-        ("T-bar, the one below", held, 1, true), ("T-bar, the one above", held, 3, true)] {
+    for (name, moving, manual, input, sent) in [("still, on Program", false, false, 1u64, false), ("still, another", false, false, 3, true),
+        ("fade, the one it leaves", true, false, 1, true), ("fade, the one it goes to", true, false, 3, false),
+        ("T-bar, the one below", true, true, 1, true), ("T-bar, the one above", true, true, 3, true)] {
         for function in ["Cut", "ActiveInput"] {
-            provide { std.sys.Random.Live, BankAuthority(bank), ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+            provide { std.sys.Random.Live, BankAuthority(vt_bank(moving, manual)), ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
                 let _ = http.call(http.Method.Get, "/api?Function=${function}&Input=${input}&Mix=1", "Authorization: Bearer test-token")
                 let want: Vec<freemix.protocol.CommandPayload> = if sent {
                     [.Bank { operation: .SecondaryMixCutTo { number: two, source: .Input(api_id(input)) } }]
@@ -73,4 +83,60 @@ test "vmix take: on another mix only the input that it goes on showing is left o
         }
     }
     std.test.assert_eq_str("what mix 2 was sent", std.text.join(wrong, "; "), "")
+}
+
+/// The main mix as its snapshot says it: a fade from 1 names 2, where it goes, and a T-bar held between them names 1.
+priv fn vt_main(moment: str) -> freemix.protocol.SnapshotMessage {
+    let show = api_snapshot(7)
+    if moment == "fade" {
+        show.desired_program = api_id(2)
+        show.desired_preview = api_id(1)
+        show.transition_duration_frames = 15
+    }
+    if moment == "T-bar" {
+        show.desired_manual_transition = .Active { state: freemix.protocol.ManualTransitionState {
+            kind: .Fade, from: api_id(1), to: api_id(2),
+            interval_start: freemix.protocol.ManualTransitionPosition.start(), position: freemix.protocol.ManualTransitionPosition.start(),
+        } }
+    }
+    show
+}
+
+priv const VT_MAIN: [(str, u64, bool); 6] = [("rest", 1, false), ("rest", 3, true), ("fade", 1, true), ("fade", 2, false), ("T-bar", 1, true), ("T-bar", 2, true)]
+
+test "vmix take: on the main mix a held T-bar leaves nothing out, not even the input that Program shows" {
+    let wrong: Vec<str> = []
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        for (moment, input, sent) in VT_MAIN {
+            AuthorityProbe.set_snapshot(vt_main(moment))
+            for (function, keep_preview) in [("Cut", false), ("ActiveInput", true)] {
+                AuthorityProbe.clear()
+                let _ = http.call(http.Method.Get, "/api?Function=${function}&Input=${input}", "Authorization: Bearer test-token")
+                let got: Vec<freemix.protocol.CommandPayload> = []
+                for command in AuthorityProbe.commands() { got.push(command.payload.clone()) }
+                let want: Vec<freemix.protocol.CommandPayload> = if sent { [.TakeInput { input: api_id(input), kind: .None, duration_frames: 0, keep_preview }] } else { [] }
+                if got != want { wrong.push("${function}, ${moment}, input ${input}: ${std.text.show(got)}") }
+            }
+        }
+    }
+    std.test.assert_eq_str("what the main mix was sent", std.text.join(wrong, "; "), "")
+}
+
+test "vmix take: a replay for Program is sent while a T-bar is held, also when its deck is on Program" {
+    let status = freemix.protocol.ReplayStatusMessage {
+        server: freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "project", state_epoch: 1, log_id: "log" }, sequence: 1, request_id: .None,
+        feed: .Synthetic, settings: freemix.protocol.ReplaySettings.default(), root: "", live_frame: .None, mark_in: .None, mark_out: .None,
+        recorded: [], events: [], lists: [], players: [], storage: .None,
+    }
+    let wrong: Vec<str> = []
+    provide { RecordingAuthority } {
+        for (moment, input, sent) in VT_MAIN {
+            let show = vt_main(moment)
+            let job = VmixJob { caller: test_caller(), snapshot: show.clone(), state: snapshot_compat_state(show),
+                call: VmixCall { function: "", op: .Undo, parameters: [] }, id: "replay", now_ms: 0, revision: show.revision }
+            vmix_replay_to_program(mut job, status, api_id(input))?
+            if job.row.len() != (if sent { 1u64 } else { 0 }) { wrong.push("${moment}, input ${input}: ${job.row.len()} commands") }
+        }
+    }
+    std.test.assert_eq_str("what the main mix was sent for a replay", std.text.join(wrong, "; "), "")
 }

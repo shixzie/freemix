@@ -465,6 +465,12 @@ priv fn vmix_bank_shows(bank: freemix.protocol.WireSecondaryMixState) -> Option<
     if bank.destination.is_some() { bank.destination } else { bank.program }
 }
 
+/// Whether the main mix shows the input and goes on showing it. While a transition runs `desired_program` is the source that it
+/// goes to. While a T-bar is held it is the one that Program still shows, and the bar can end on either side: then no input counts.
+fn VmixJob.stays_on_main(job: VmixJob, input: freemix.protocol.WireInputId) -> bool {
+    job.snapshot.desired_manual_transition == .Inactive && job.snapshot.desired_program == input
+}
+
 /// What stood on Preview for the caller. None if nobody compares it.
 fn VmixJob.saw(job: VmixJob, mix: u8) -> Option<freemix.protocol.WireSecondaryMixSource> {
     if job.call.aimed is .Some(known) { known.preview(mix) } else { .None }
@@ -528,7 +534,7 @@ priv fn vmix_take(mut job: VmixJob, kind: Option<freemix.protocol.AutoTransition
         }
         if target is .Some(input) {
             // One command, so that it either happens or does not, whatever stands on Preview.
-            if job.snapshot.desired_program != input {
+            if !job.stays_on_main(input) {
                 job.send(.TakeInput { input, kind, duration_frames: if kind.is_some() { duration_frames } else { 0 }, keep_preview: keep })?
             }
             continue
