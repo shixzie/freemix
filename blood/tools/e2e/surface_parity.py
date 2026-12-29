@@ -3,9 +3,9 @@
 Three numbered movies run side by side, so a picture that is repeated or left out at a cut shows in its number, and one that
 is mixed shows in the grey of its lower part. What stands in the recording is held against the list of what was ordered.
 
-Which surface has what: all five cut and fade. The T-bar of the main mix is moved by an agent (mixes.tbar*),
-no route of its own below /api/switch and no step in a saved shortcut, which is all that OSC can fire. It is moved from a
-console key (vMix's SetFader), `freemix-cli remote mix tbar-*`, vMix over TCP and vMix's functions over HTTP."""
+Which surface has what: all five cut and fade. The T-bar of the main mix has no route of its own below
+/api/switch and no step in a saved shortcut, which is all that OSC can fire. It is moved by an agent (mixes.tbar*), from a
+console key (vMix's SetFader), with `freemix-cli remote mix tbar-*`, by vMix over TCP and by vMix's functions over HTTP."""
 import collections, re, sys, time, urllib.parse
 
 sys.path.insert(0, "tools/e2e")
