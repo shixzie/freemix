@@ -81,3 +81,33 @@ test "social list: over the API an approval on an unread list is refused with a 
         }
     }
 }
+
+test "social list: an approval on an unread list leaves one line in the log, without the text or the author's name" {
+    let launch = social_plan(social_text(SOCIAL_SOURCES, SOCIAL_TITLE))?
+    let first = std.time.format_rfc3339(std.time.Timestamp { ns: 1_900_000_000_000_000_000 })
+    let second = std.time.format_rfc3339(std.time.Timestamp { ns: 1_900_000_002_000_000_000 })
+    let end = "of yt (youtube) while a saved list of blocked authors was not loaded\n"
+    let lines = "freemixd: social: ${first}: principal-5 approved message \"m1\" ${end}freemixd: social: ${second}: principal-5 approved message \"m2\\nfreemixd: x\" ${end}"
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, DataFeeds.Off } {
+        // The second round has a loaded list and adds nothing.
+        for unread in [true, false] {
+            provide { SocialDesk.Live(launch) } {
+                if unread { SocialDesk.not_loaded(.SetAside, "desk.damaged", true) }
+                SocialDesk.open(1_900_000_000_000, 0)
+                let messages: Vec<freemix.social.IncomingMessage> = []
+                for id in ["m1", "m2\nfreemixd: x", "m3"] { messages.push(social_incoming(id, "Text", 1)) }
+                SocialDesk.take(0, freemix.social.SocialRead { messages }, 0)
+                // Refused, so it is no approval.
+                if unread { assert (try SocialDesk.act(social_caller(.Operator), social_ask("approve", "m1"), 10)) is .Err(.AuthorUnchecked) }
+                SocialDesk.act(social_caller(.Operator), sk_known("m1"), 40)?
+                SocialDesk.act(social_caller(.Operator), sk_known("m2\nfreemixd: x"), 2_999)?
+                SocialDesk.act(social_caller(.Operator), SocialAsk { op: "reject", ..sk_known("m3") }, 3_000)?
+                assert (try SocialDesk.act(social_caller(.Operator), sk_known("gone"), 3_100)) is .Err(.Gone)
+                SocialDesk.close()
+                social_store_lane(SST_ROOT, .None)
+                assert SocialDesk.unchecked_lines().is_empty()
+            }
+            assert std.sys.Stdio.CaptureControl.stderr_text()? == lines
+        }
+    }
+}

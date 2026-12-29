@@ -54,4 +54,5 @@ priv layer SocialDeskWhen(on: bool): SocialDesk needs { SocialDesk } {
     fn unsaved() { if on { SocialDesk.unsaved() } }
     fn not_loaded(why: SocialUnread, leaf: str, last: bool) { if on { SocialDesk.not_loaded(why, leaf, last) } }
     fn blocks_taken(count: u64, leaf: str) { if on { SocialDesk.blocks_taken(count, leaf) } }
+    fn unchecked_lines() -> Vec<str> { if on { SocialDesk.unchecked_lines() } else { [] } }
 }

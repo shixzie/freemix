@@ -150,6 +150,8 @@ priv struct SocialState {
     older: SocialOlder = SocialOlder {}
     /// Whom this start blocked from their saved names, until somebody unblocks them.
     restored: Vec<freemix.social.BlockedAuthor> = []
+    /// See `SocialDesk.unchecked_lines`.
+    unchecked: Vec<str> = []
 }
 
 pub shareable service SocialDesk default SocialDesk.Off {
@@ -197,6 +199,8 @@ pub shareable service SocialDesk default SocialDesk.Off {
     fn not_loaded(why: SocialUnread, leaf: str, last: bool)
     /// So many blocks came from an older file, which is called `leaf` now. Call it before `open`.
     fn blocks_taken(count: u64, leaf: str)
+    /// A line for the log for each approval that was given while a saved list of blocked authors was unread. Each comes once.
+    fn unchecked_lines() -> Vec<str>
 }
 
 pub layer SocialDesk.Off: SocialDesk {
@@ -230,6 +234,7 @@ pub layer SocialDesk.Off: SocialDesk {
     fn unsaved() {}
     fn not_loaded(why: SocialUnread, leaf: str, last: bool) {}
     fn blocks_taken(count: u64, leaf: str) {}
+    fn unchecked_lines() -> Vec<str> { [] }
 }
 
 /// Graphics decides what goes on a title, so it also decides here. An operator
@@ -470,6 +475,14 @@ priv fn social_unaware(m: SocialState, command: freemix.social.DeskCommand, ask:
     command is .Approve(_) && !ask.allow_unchecked_author && m.older.unread.is_some()
 }
 
+/// The desk's own record of an approval does not tell that the list was unread. Neither the text nor the author's name goes
+/// into the log. The identifier comes from the platform, so it is quoted.
+priv fn social_note_unchecked(mut m: SocialState, command: freemix.social.DeskCommand, ask: SocialAsk, who: u64, now: freemix.social.Timestamp) {
+    if !(command is .Approve(_)) || m.older.unread.is_none() { return }
+    let at = std.time.format_rfc3339(std.time.Timestamp { ns: (now.ms / 1_000).to_i64() * 1_000_000_000 })
+    m.unchecked.push("freemixd: social: ${at}: principal-${who} approved message ${std.json.encode(ask.message)} of ${ask.source} (${ask.platform}) while a saved list of blocked authors was not loaded")
+}
+
 pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
     let state: std.sync.Mutex<SocialState> = social_state(launch)
 
@@ -649,6 +662,7 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
                         // This desk has nothing on air then, and would leave the title alone.
                         if command is .ClearOnAir && social_title_unknown(m) { m.title.shown = SOCIAL_TITLE_STALE }
                         social_unmark(mut m, command)
+                        social_note_unchecked(mut m, command, ask, caller.principal_id, now)
                         social_chosen(mut m, launch, command, now_ms)
                         Option<SocialRefusal>.None
                     }
@@ -731,6 +745,8 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
     fn blocks_taken(count: u64, leaf: str) {
         state.with { mut m => if m.opened is .None { m.older.taken = .Some(SocialBlocksTaken { count, file: "${SOCIAL_STORE_FOLDER}/${leaf}" }) } }
     }
+
+    fn unchecked_lines() -> Vec<str> { state.with { mut m => std.mem.take(mut m.unchecked) } }
 }
 
 /// Pin the original input generation before a peer can edit the catalogue.

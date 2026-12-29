@@ -246,6 +246,9 @@ dist/freemixd serve studio.freemix --sim --port 19090 --diagnostic-stop-after 10
 # `--alerts FILE` keeps the last 100 announcements beside the file, in FILE.history, across restarts.
 # `freemix-cli support-bundle` adds the last 300 lines of the daemon's standard error as daemon.log, with known
 # secrets, host names and key-like words masked. Read a bundle before you send it.
+# While a saved list of blocked chat authors is unread, each approval leaves a line on the daemon's standard error:
+# "freemixd: social: TIME: principal-N approved message ID of SOURCE ...". An installed daemon's is in
+# `journalctl -u freemix`. The support bundle leaves these lines out.
 # While it is running, from another shell with the same variables:
 #   curl -H "Authorization: Bearer $FREEMIX_OPERATOR_TOKEN" http://127.0.0.1:19090/api/status
 #   dist/freemix-studio --url http://127.0.0.1:19090
