@@ -23,6 +23,8 @@ pub enum VideoError {
     /// Too much inside one another: scenes in scenes, an output in itself, or
     /// more held pictures than there is room for. Never the layers of a scene.
     GraphLimit
+    /// The pictures of a virtual set need more memory than there is room for.
+    SetLimit
     Render(freemix.render.RenderError)
     Composite(freemix.compositor.CompositorError)
     Transition(freemix.compositor.TransitionError)

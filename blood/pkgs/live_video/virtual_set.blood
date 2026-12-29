@@ -187,7 +187,7 @@ priv fn virtual_set_frame(
                 let number = parts.len() + 1
                 let d = picture.frame.format.dims
                 // The camera needs all of them at once: a set is not drawn in parts.
-                hold(mut cache, picture.frame.data.len())?
+                hold(mut cache, picture.frame.data.len()) catch { _ => fail VideoError.SetLimit }
                 parts.push(set_part(c, number, layer, row, picture.plane))
                 push_picture(mut pictures, freemix.types.InputId { value: number }, d.width, d.height, move picture.frame.data)?
             }

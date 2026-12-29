@@ -107,9 +107,9 @@ test "deep: a show with nothing left to give way says so once, and names the sce
     assert program_layers(show).contains("layers")
 }
 
-test "daemon: a picture that is nested too deep is refused in words that fit a stream's detail" {
-    let words = picture_fault(.GraphLimit)
-    assert words == "scenes nested too deep, or too many paused inputs or mixes"
-    assert words.len() <= freemix.protocol.MAX_STREAM_DETAIL_BYTES
+test "daemon: a picture that is nested too deep, and a set that is too large, are refused in words that fit a stream's detail" {
+    assert picture_fault(.GraphLimit) == "too many nested scenes, set layers, paused inputs or mixes"
+    assert picture_fault(.SetLimit) == "the virtual set has too many large layers for this picture size"
+    for error in [freemix.live_video.VideoError.GraphLimit, .SetLimit] { assert picture_fault(error).len() <= freemix.protocol.MAX_STREAM_DETAIL_BYTES }
     assert picture_fault(.MissingBus) == std.text.show(freemix.live_video.VideoError.MissingBus)
 }

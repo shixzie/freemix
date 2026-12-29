@@ -1,5 +1,15 @@
 """The run behind layers_in_passes.sh. A scene is one colour over the whole canvas, tiles that lie half under the next one, and a
-see-through colour over everything: every tile shows the ground's order, its own colour and the last layer's. All colours are flat."""
+see-through colour over everything: every tile shows the ground's order, its own colour and the last layer's. All colours are flat.
+
+Why 33 and 10. A plain colour is held as a picture of the whole canvas, however small its layer is: 1920 * 1080 * 4 = 8,294,400 bytes,
+3840 * 2160 * 4 = 33,177,600. A scene draws what it holds before the next picture could pass 268,435,456 bytes: that is room for
+32.4 pictures and for 8.1.
+  At rest: before layer 33 there are 32 and one more would be 33 > 32.4; before layer 9 there are 8, and 9 > 8.1. One more pass each.
+  In the fade the first scene's picture is held as well while the second is drawn: before its layer 32, 1 + 31 + 1 = 33 > 32.4, and
+  before its layer 8, 1 + 7 + 1 = 9 > 8.1. One more pass each, in both scenes.
+  30 and 6 layers would fit in one pass, also in the fade: 1 + 29 + 1 = 31 and 1 + 5 + 1 = 7.
+Before this was drawn in parts, a picture had min(512, 268,435,456 / canvas) = 32 and 8 visits, and Program at rest took 3 and one for
+each layer: 36 > 32 and 13 > 8. So both shows must fail there with GraphLimit, before the fade begins."""
 import copy, json, os, random, subprocess, sys, time
 
 COLS, ROWS = 8, 4
@@ -7,7 +17,7 @@ SMALL = (COLS * 12, ROWS * 12)                          # the recording is judge
 OFF, MIXED, RATE, FADE_MS = 8, 3, 10, 4000              # codes that a colour may be off; pictures inside the fade that must be there
 VEIL = 96                                               # the opacity of the last layer, of 255
 COLOURS = [(200, 40, 40), (40, 170, 60), (50, 70, 210), (220, 190, 40), (30, 160, 190), (170, 60, 180), (230, 230, 225), (60, 45, 35), (235, 120, 30)]
-SHOWS = {"1920x1080, 30 layers": (1920, 1080, 30), "3840x2160, 6 layers": (3840, 2160, 6)}
+SHOWS = {"1920x1080, 33 layers": (1920, 1080, 33), "3840x2160, 10 layers": (3840, 2160, 10)}
 
 
 def colour(scene, layer):

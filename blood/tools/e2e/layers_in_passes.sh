@@ -1,5 +1,5 @@
 #!/bin/sh
-# The daemon records two scenes of 30 layers at 1920x1080 and two of 6 in UHD, each on Program and through a fade. Their pictures do
+# The daemon records two scenes of 33 layers at 1920x1080 and two of 10 in UHD, each on Program and through a fade. Their pictures do
 # not fit in memory together, so they are drawn in parts. Every picture of the recording must have the colours of all layers.
 # With --self-test nothing is started: the judge has to tell right pictures from wrong ones.
 . tools/e2e/lib.sh

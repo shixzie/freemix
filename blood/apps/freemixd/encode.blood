@@ -15,10 +15,12 @@ priv fn wants_output(d: Destination, show: freemix.engine.ShowState) -> bool {
 /// What an output says of a picture that could not be drawn. The renderer's own name for "too much at once" tells an operator nothing.
 /// A stream shows these words as its detail, which holds `MAX_STREAM_DETAIL_BYTES`.
 priv fn picture_fault(error: freemix.live_video.VideoError) -> str {
-    if error is .GraphLimit {
-        return "scenes nested too deep, or too many paused inputs or mixes"
+    match error {
+        // A nested scene of a virtual set also ends here, when the layers of the set hold most of the room.
+        .GraphLimit => "too many nested scenes, set layers, paused inputs or mixes"
+        .SetLimit => "the virtual set has too many large layers for this picture size"
+        _ => std.text.show(error)
     }
-    std.text.show(error)
 }
 
 priv fn output_failed(mut d: Destination, fault: str, now_ms: u64, code: freemix.protocol.OutputFailureCode = .Unknown) {
