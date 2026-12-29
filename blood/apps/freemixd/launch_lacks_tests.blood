@@ -253,3 +253,26 @@ test "launch: a file that an earlier take left open is repaired although its dir
         assert left.recovered == 0 && left.failed == 0 && left.locked == 0
     }
 }
+
+test "launch: a display that is gone and an input that its reader refuses stay offline alone, and a missing grant still stops the start" {
+    provide { InputTestHost, CountedReader } {
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 16, height: 16 }
+        p.inputs[0].kind = .ScreenCapture { config: freemix.model.ScreenCaptureConfig { window: "Notes" } }
+        p.inputs[1].kind = .NetworkStream { config: camera("rtsp://10.0.0.8/cam", .None) }
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        let config = freemix.daemon_arguments.DaemonConfig.new("show")
+        config.capture_inputs = [p.inputs[0].id.value]
+        config.network_inputs = [p.inputs[1].id.value]
+        prepare_inputs(mut live, mut show, p, config)?
+        assert ReaderLog.opened() == 1 && live.feeds.len() == 1 && live.feeds[0].id == p.inputs[1].id
+        let screen = p.inputs[0].id.value
+        assert live.refused_inputs.len() == 1 && live.refused_inputs[0].contains("input ${screen}: ") && live.refused_inputs[0].contains("stays offline")
+        let report = describe_media(live)
+        assert report.inputs.any { row => row.input == screen && row.state == "failed" && row.offline.is_some() }
+    }
+    let id = freemix.types.InputId { value: 3 }
+    assert stays_offline(decoder_error(id, "network", .InvalidSpec))
+    assert !stays_offline(input_error(id, "missing capture grant")) && !stays_offline(unsafe_asset(id))
+}

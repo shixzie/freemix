@@ -59,3 +59,12 @@ priv fn copies_left_out(desk: DirectDesk) -> Vec<str> {
     }
     out
 }
+
+/// Whether only this input is at fault: its server, its device, its file or a saved value of its own. A grant, a login
+/// file and an asset outside the project have no such reason, and stop the start.
+priv fn stays_offline(error: MediaError) -> bool { error.offline.is_some() && !error.unsafe_asset }
+
+priv fn leave_out_input(mut live: MediaState, ticket: InputTicket, error: MediaError) {
+    leave_offline(mut live, ticket, error)
+    live.refused_inputs.push("freemixd: ${error.message}. This input stays offline; everything else runs")
+}
