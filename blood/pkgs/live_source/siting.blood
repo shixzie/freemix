@@ -168,8 +168,10 @@ priv fn square_siting(p: Picture, stream: bool) -> Siting {
 /// From the show's rate to the size of the canvas.
 priv fn fit_filter(p: Picture, c: Canvas, stream: bool) -> str {
     if stream && p.deep.is_none() { return stream_picture(c.width, c.height) }
-    let shape = "${found_siting(p, stream).options("in")}${square_siting(p, stream).options("out")}"
-    "${seat_filter(p)}scale=iw*sar:ih${shape},setsar=1,${tight_seat(p)}scale=${c.width}:${c.height}:force_original_aspect_ratio=decrease${chroma_options(p, stream)},"
+    // A stream can be RGB. Made half as wide or less, it is taken for left-sited by the FFmpeg that `stream_picture` names.
+    let full = if stream { ":flags=bicubic+full_chroma_inp" } else { "" }
+    let shape = "${full}${found_siting(p, stream).options("in")}${square_siting(p, stream).options("out")}"
+    "${seat_filter(p)}scale=iw*sar:ih${shape},setsar=1,${tight_seat(p)}scale=${c.width}:${c.height}${full}:force_original_aspect_ratio=decrease${chroma_options(p, stream)},"
 }
 
 /// Where the reader of P010 and P210 takes the chroma to be. None for any other pipe, which has it in full.
