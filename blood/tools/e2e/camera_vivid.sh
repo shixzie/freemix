@@ -3,6 +3,8 @@
 # of sizes, the other sends interlaced pictures. Both are admitted while the daemon runs, with a format and a scan mode.
 # Loads a kernel module, so it asks for consent: FM_E2E_SUDO_MODULE=1, and `sudo -n`. The module is removed on every way out but
 # SIGKILL; then `sudo modprobe -r vivid` does it. A vivid that is loaded already is somebody else's: the script ends.
+# The size and the format are read back from the driver. The RATE is judged only by the daemon's log line: `vivid` sends HDMI at
+# its own rate, whatever is asked.
 # The daemon finds cameras with `v4l2-ctl`. Without it only FFmpeg meets the driver, and the script ends with NEEDS.
 . tools/e2e/lib.sh
 need python3 ffmpeg
@@ -18,12 +20,13 @@ RUN=""
 unload() {
     code=$?
     trap - EXIT
-    trap '' INT TERM
+    trap '' HUP INT TERM
     # The judge ends its daemon and what that started. While one of them has a camera open, the module stays.
+    # run_all.py kills everything 15 s after its TERM: the judge gives its daemon 4 s then, and the tries below take about 8.
     if [ -n "$RUN" ]; then kill -TERM "$RUN" 2>/dev/null || true; wait "$RUN" 2>/dev/null || true; fi
     if [ -n "$LOADED" ]; then
         tries=0
-        while [ -d /sys/module/vivid ] && [ "$tries" -lt 50 ]; do
+        while [ -d /sys/module/vivid ] && [ "$tries" -lt 30 ]; do
             sudo -n modprobe -r vivid 2>"$FM_WORK/unload.err" || true
             [ ! -d /sys/module/vivid ] || sleep 0.2
             tries=$((tries + 1))
@@ -36,6 +39,8 @@ unload() {
     exit "$code"
 }
 trap unload EXIT
+# A closed terminal ends sh without the EXIT trap unless HUP has one of its own.
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 

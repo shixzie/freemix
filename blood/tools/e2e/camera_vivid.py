@@ -7,6 +7,7 @@ W, H, FPS = 720, 576, 25
 TOKENS = {r: secrets.token_hex(24) for r in ("OPERATOR", "VIEWER", "ADMIN")}
 SHOW, LOG = WORK + "/show.freemix", WORK + "/daemon.log"
 DAEMON = None
+ENDING = False
 
 
 def say(text):
@@ -123,10 +124,11 @@ def start():
 
 
 def stop():
+    """Ends the daemon, by force after a minute, or after 4 s when this script was told to end: then little time is left."""
     if DAEMON and DAEMON.poll() is None:
         DAEMON.send_signal(signal.SIGTERM)
         try:
-            DAEMON.wait(60)
+            DAEMON.wait(4 if ENDING else 60)
         except subprocess.TimeoutExpired:
             DAEMON.kill()
             DAEMON.wait()
@@ -255,9 +257,23 @@ def judge():
     return 0
 
 
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+def told_to_end(number, _):
+    """The first TERM or HUP counts. A second one must not break off the end of the daemon, which has the cameras open."""
+    global ENDING
+    ENDING = True
+    for each in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(each, signal.SIG_IGN)
+    sys.exit(128 + number)
+
+
+for each in (signal.SIGTERM, signal.SIGHUP):
+    signal.signal(each, told_to_end)
 try:
     code = judge()
 finally:
-    stop()
+    try:
+        stop()
+    except SystemExit:
+        stop()
+        raise
 sys.exit(code)
