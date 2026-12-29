@@ -60,12 +60,14 @@ def capture(node):
     return struct.unpack_from("<I", body, 88)[0] & 1
 
 
-def plug(kind):
+def plug(kind, **asleep):
+    """`asleep`: what motor.json says from the first moment."""
     before = set(nodes())
     os.makedirs(USB, exist_ok=True)
     for name in ("a.yuyv", "b.jpg"): open(USB + "/" + name, "wb").write(bytes(320 * 180 * 2))
-    for name in ("orders", "motor.json", "motors"):
+    for name in ("orders", "refused", "motor.json", "motors"):
         if os.path.exists(USB + "/" + name): os.unlink(USB + "/" + name)
+    if asleep: tune(**asleep)
     c = subprocess.Popen(["/usr/bin/python3", "-I", HERE + "/uvc_usbip.py", USB, kind], stdout=open(WORK + "/usb.log", "ab"), stderr=subprocess.STDOUT)
     children.append(c)
     end = time.monotonic() + 30
@@ -90,14 +92,14 @@ def truth():
     return tuple(json.load(open(USB + "/motors"))["0d"])
 
 
-def orders(): return [json.loads(x) for x in open(USB + "/orders")] if os.path.exists(USB + "/orders") else []
+def orders(name="orders"): return [json.loads(x) for x in open(USB + "/" + name)] if os.path.exists(USB + "/" + name) else []
 
 
-def flags(node):
+def flags(node, names=tuple(CONTROLS)):
     out = {}
     fd = os.open(node, os.O_RDWR | os.O_NONBLOCK)
-    for name, number in CONTROLS.items():
-        body = bytearray(68); struct.pack_into("<I", body, 0, number); fcntl.ioctl(fd, 0xC0445624, body)
+    for name in names:
+        body = bytearray(68); struct.pack_into("<I", body, 0, CONTROLS[name]); fcntl.ioctl(fd, 0xC0445624, body)
         out[name] = struct.unpack_from("<I", body, 56)[0]
     os.close(fd)
     return out
@@ -187,6 +189,15 @@ for kind in ("cached", "live"):
     need(close(true, [x * STEP for x in at], STEP), "the motors are elsewhere")
     ok("%s: a diagonal moves both axes" % kind)
 
+    # 2.5 degrees a second: the push ends before the motors have made its first degree. Judged by the order, not by the time.
+    tune(speed=9000); n = len(orders()); before = truth(); ptz("nudge", 1, -1000, -1000)
+    rest(20, "a diagonal of slow motors ends"); true = truth(); tune()
+    first = (orders()[n:] or [{"to": [None, None]}])[0]["to"]
+    print("    the same with slow motors, back: the motors went from %r to %r, the first order was %r" % (before, true, first))
+    need(first == [at[0] * STEP - STEP, at[1] * STEP - STEP], "the first order of the diagonal has one axis only: %r" % orders()[n:])
+    need(true[0] < before[0] and true[1] < before[1], "one axis of slow motors did not move: %r %r" % (before, true))
+    ok("%s: a short diagonal moves both axes of slow motors, with one order" % kind)
+
     ptz("goto", 1, 6, -4)
     at = rest(20, "a place is reached"); true = truth()
     need(at == (6, -4) and close(true, (6 * STEP, -4 * STEP), STEP / 2), "goto 6 -4: %r, motors at %r" % (at, true))
@@ -252,6 +263,63 @@ for kind in ("cached", "live"):
     tune()
     ok("%s: motors that rest between two steps have arrived" % kind)
 
+    # Standby. The camera stalls every order, two axes and then one, and names its state: "wrong state" or "power". It wakes after some
+    # orders, well before the 50 turns after which the daemon gives it up. The reason stays set until the last question is answered.
+    reason = {"cached": 2, "live": 3}[kind]
+    for x, y in ((-3, 5), (-3, -2)):
+        n, m = len(orders()), len(orders("refused"))
+        tune(asleep=True, reason=reason); ptz("goto", 1, x, y)
+        end = time.monotonic() + 10
+        while len(orders("refused")) < m + 3:
+            if time.monotonic() > end: fail("a sleeping camera is not asked again: " + line())
+            time.sleep(0.02)
+        slept = orders()[n:]; tune(reason=reason)
+        at = rest(30, "a camera that woke up"); true = truth(); tune()
+        print("    standby (reason %d): %d orders refused, then the daemon says %r, the motors stand at %r" % (reason, len(orders("refused")) - m, at, true))
+        need(not slept, "a sleeping camera got an order: %r" % slept)
+        need(at == (x, y) and close(true, (x * STEP, y * STEP), STEP / 2), "goto %d %d after standby" % (x, y))
+    ok("%s: a camera in standby is asked again, and moves when it wakes" % kind)
+
+    # Longer than the daemon waits. The order ends and says why, the next one is taken and ends as well, and the camera is kept.
+    n = len(orders()); tune(asleep=True, reason=reason)
+    for turn in (1, 2):
+        m = len(orders("refused")); ptz("goto", 1, -6, -6); end = time.monotonic() + 30
+        need(ptz("goto", 1, 9, 9, bad=True).returncode != 0, "a second order waits behind the first")
+        while len(orders("refused")) < m + 50 or " moving" in line():
+            if time.monotonic() > end or " lost" in line(): fail("an order to a sleeping camera does not end: " + line())
+            time.sleep(0.05)
+        need("last=uvc_not_ready" in line(), "nothing says why the order ended: " + line())
+        rest(10, "after an order that was given up")
+        print("    standby for longer than the limit: %d orders refused, then %s" % (len(orders("refused")) - m, line()))
+    need(len(orders()) == n, "a sleeping camera got an order: %r" % orders()[n:])
+    tune(reason=reason); ptz("goto", 1, -6, -6)
+    at = rest(30, "a camera that woke up late"); true = truth(); tune()
+    need(at == (-6, -6) and close(true, (-6 * STEP, -6 * STEP), STEP / 2) and "last=" not in line(), "the next order: %r, motors at %r, %s" % (at, true, line()))
+    ok("%s: a camera that sleeps on loses its orders one by one and is never lost itself" % kind)
+
+    # Only the questions of a `live` camera reach it: of the other kind the kernel repeats the last order.
+    if kind == "live":
+        tune(deaf=True, reason=2); end = time.monotonic() + 15
+        while "last=uvc_not_ready" not in line():
+            if time.monotonic() > end: fail("nothing says that the camera tells no place: " + line())
+            time.sleep(0.05)
+        time.sleep(2); n = len(orders()); said = ptz("goto", 1, 1, 1, bad=True)
+        need(" lost" not in line() and " pan=" not in line(), "the old place is still shown, or the camera is lost: " + line())
+        need(said.returncode != 0 and "privacy or standby" in said.stdout + said.stderr and len(orders()) == n, "an order without a place: %s%s" % (said.stdout, said.stderr))
+        tune(reason=2); at = rest(15, "a camera that tells its place again"); tune()
+        need(at == (-6, -6) and "last=" not in line(), "the place after standby: %r, %s" % (at, line()))
+        ok("%s: a camera that tells no place is kept without one, and takes no order until it does" % kind)
+
+    # A camera that stalls every order for two axes. It is asked once, and then each axis by itself. The kernel says EPIPE when the
+    # camera gives no reason, and EIO (EINVAL up to Linux 5.15) for the reason 7, "invalid request".
+    reason = {"cached": None, "live": 7}[kind]
+    m = len(orders("refused")); tune(apart=True, reason=reason); ptz("goto", 1, 7, 8)
+    at = rest(30, "one axis after the other"); true = truth(); tune()
+    print("    a camera that takes one axis at a time (reason %s): %d refused, the daemon says %r, the motors stand at %r" % (reason, len(orders("refused")) - m, at, true))
+    need(at == (7, 8) and close(true, (7 * STEP, 8 * STEP), STEP / 2), "goto 7 8, one axis at a time")
+    need(len(orders("refused")) == m + 1, "it was asked again: %r" % orders("refused")[m:])
+    ok("%s: a camera that refuses pan and tilt together is asked once, and reaches its place" % kind)
+
     # The place was reached and nothing moves any more.
     halt(daemon, 0)
     ok("%s: the daemon ends with 0 when its camera has come to rest" % kind)
@@ -271,5 +339,43 @@ for kind in ("cached", "live"):
     need("PTZ stop unconfirmed" in open(LOG, errors="replace").read(), "the daemon does not say that a stop is unconfirmed")
     os.truncate(LOG, 0); unplug(camera)
     ok("%s: the daemon ends with 1, because an unplugged camera never confirmed its stop" % kind)
+
+    # Asleep since it was plugged in: every question for a place or a range is stalled. The daemon keeps it, asks again every second and
+    # opens it when it wakes. The kernel has not been given a reason to mark a control as disabled.
+    reason = {"cached": 2, "live": 3}[kind]; dark = [0x81, 0x82, 0x83, 0x84, 0x87]
+
+    def sleeps():
+        end = time.monotonic() + 15
+        while "last=uvc_not_ready" not in line():
+            if time.monotonic() > end or " lost" in line(): fail("nothing says that the camera is asleep: " + line())
+            time.sleep(0.05)
+
+    camera, node = plug(kind, dark=dark, reason=reason)
+    daemon = serve(node); sleeps(); halt(daemon, 0)
+    ok("%s: the daemon ends with 0 while a camera sleeps that it never moved" % kind)
+    os.truncate(LOG, 0); daemon = serve(node); sleeps(); time.sleep(2.5); said = ptz("goto", 1, 1, 0, bad=True)
+    need(" lost" not in line() and said.returncode != 0 and "privacy or standby" in said.stdout + said.stderr, "a sleeping camera: %s; %s%s" % (line(), said.stdout, said.stderr))
+    tune(reason=reason); at = rest(15, "a camera that woke up for the first time")
+    need(at == (0, 0) and not orders() and "last=" not in line(), "it woke up: %r, %r, %s" % (at, orders(), line()))
+    ptz("goto", 1, 1, 0); at = rest(30, "its first order"); tune()
+    print("    asleep since it was plugged in (reason %d): then the daemon says %r after %r" % (reason, at, orders()))
+    need(at == (1, 0) and [o["to"] for o in orders()] == [[STEP, 0]], "its first order was not carried out once: %r" % orders())
+    need(open(LOG, errors="replace").read().count("is not ready (privacy or standby)") == 1, "the log does not say once that it slept")
+    seen = flags(node); need(all(v & 1 == 0 for v in seen.values()), "the kernel marks a control as disabled: %r" % seen)
+    halt(daemon, 0); unplug(camera)
+    ok("%s: a camera that slept when the daemon came is opened when it wakes, and its first order is carried out once" % kind)
+
+    # Another program asks for the range of pan and tilt meanwhile. Since Linux 6.15 the kernel then marks both as disabled for good.
+    os.truncate(LOG, 0); camera, node = plug(kind, dark=dark, reason=reason)
+    try: marked = all(v & 1 for v in flags(node, ("pan", "tilt")).values())
+    except OSError: marked = False
+    # Without a reason it is waited for as well, but only for 30 seconds.
+    daemon = serve(node); sleeps(); tune(dark=dark); time.sleep(3); need("last=uvc_not_ready" in line() and " lost" not in line(), "asleep without a reason: " + line())
+    tune(); rest(15, "a camera whose controls are marked"); ptz("goto", 1, 2, 1)
+    at = rest(30, "it moves"); true = truth(); said = open(LOG, errors="replace").read().count("the kernel has marked controls")
+    print("    this kernel %s; the daemon says %r, the motors stand at %r" % ("has marked pan and tilt as disabled" if marked else "marks nothing", at, true))
+    need(at == (2, 1) and close(true, (2 * STEP, STEP), STEP / 2) and said == marked, "a marked camera: %r, %r, %d lines in the log" % (at, true, said))
+    halt(daemon, 0); os.truncate(LOG, 0); unplug(camera)
+    ok("%s: a camera whose controls the kernel marks as disabled moves all the same, and one that sleeps without a reason is waited for" % kind)
 print("PASS uvc_ptz", flush=True)
 stop()

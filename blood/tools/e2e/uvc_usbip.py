@@ -9,7 +9,10 @@ Usage: uvc_usbip.py DIR [iso] [cached|live]. DIR holds a.yuyv and b.jpg; while D
 the plug. With `cached` or `live` the camera has motors for pan, tilt, zoom and focus. A `live` one tells the kernel that its values
 change by themselves, so each reading comes from the motor; of a `cached` one the kernel repeats the last value written. Orders go
 to DIR/orders and the motors' true places to DIR/motors, a line of JSON each. DIR/motor.json may set `speed` (the units a second of
-pan and tilt), `short` (they rest so many units before the place) and `answer_ms` (the time that each request takes).
+pan and tilt), `short` (they rest so many units before the place), `answer_ms` (the time that each request takes), `apart` (an
+order that sends pan and tilt both somewhere new is stalled, and goes to DIR/refused instead), `asleep` (the same for every order
+for pan and tilt), `deaf` (every question for their place is stalled), `dark` (the numbers of the requests that are stalled for all
+motors) and `reason` (the number that the camera gives when the kernel asks why it stalled; without it that question is stalled too).
 """
 import json, os, select, signal, socket, struct, sys, time
 
@@ -86,12 +89,19 @@ def motors(request, selector, data):
     if selector not in AXES: return None
     form, axes = AXES[selector]
     time.sleep(tuning("answer_ms", 0) / 1000)
+    if request in tuning("dark", []): return None
     if request == 1:
-        note("orders", {"selector": selector, "to": list(struct.unpack(form, data[:struct.calcsize(form)])), "from": [a.now() for a in axes]})
-        for axis, place in zip(axes, struct.unpack(form, data[:struct.calcsize(form)])): axis.go(place)
+        places = struct.unpack(form, data[:struct.calcsize(form)])
+        row = {"selector": selector, "to": list(places), "from": [a.now() for a in axes]}
+        # For an axis that it is not asked to move, the kernel sends the last order or the place that it has just read.
+        new = [min(abs(p - a.now()), abs(p - a.goal)) > a.step / 2 for a, p in zip(axes, places)]
+        if selector == 0x0D and (tuning("asleep", False) or all(new) and tuning("apart", False)): note("refused", row); return None
+        note("orders", row)
+        for axis, place in zip(axes, places): axis.go(place)
         return b""
     if request == 0x86: return bytes([3 | (8 if MOTORS == "live" else 0)])   # GET and SET, and "changes by itself"
     if request == 0x85: return struct.pack("<H", struct.calcsize(form))
+    if request == 0x81 and selector == 0x0D and tuning("deaf", False): return None
     pick = {0x81: Motor.now, 0x82: lambda a: a.low, 0x83: lambda a: a.high, 0x84: lambda a: a.step, 0x87: lambda a: a.first}.get(request)
     return struct.pack(form, *map(pick, axes)) if pick else None
 
@@ -106,6 +116,7 @@ def answer(kind, request, value, index, length, data):
         return None
     if kind & 0x60 == 0: return {0: b"\0\0", 8: b"\1", 10: b"\0"}.get(request, b"" if not kind & 0x80 else None)
     if kind & 0x60 == 0x20 and index == 0x0100: return motors(request, value >> 8, data)
+    if (kind, request, value, index) == (0xA1, 0x81, 0x0200, 0) and tuning("reason", None): return bytes([tuning("reason", None)])
     if kind & 0x60 == 0x20 and index & 255 == 1 and value >> 8 in (1, 2):
         if request == 1:
             if data[2] in FORMATS: chosen[0] = data[2]
