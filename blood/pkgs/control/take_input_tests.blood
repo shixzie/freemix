@@ -111,7 +111,7 @@ test "take input: during a transition only its destination is accepted, after th
             show.switcher.mixes[0].preview = .Some(.Input(if swapped { one } else { four }))
             show.switcher.mixes[0].transition = .Some(run)
             let .Ok(there) = take_input_plan(pc_id(4), kind, frames, false, show) else { assert false; return }
-            assert there.commands == [.TakeInput { input: if swapped { four } else { one } }]
+            assert there.commands == [.TakeUnderWay { input: four }]
             let out = freemix.engine.step(show, there.commands[0])
             assert out.accepted() && out.show.switcher == show.switcher
             for other in [1u64, 2] {

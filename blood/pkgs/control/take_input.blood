@@ -8,10 +8,10 @@ priv fn take_input_plan(input: freemix.protocol.WireInputId, kind: Option<freemi
     let id = wire_input(input)?
     // While a transition runs, the engine's Program is still the source that it leaves. `destination` names the one it goes to.
     if show.switcher.mix(1) is .Some(main) && (main.transition.is_some() || main.t_bar.is_some()) {
-        if show.destination() is .Some(going) && going.desired_program == id && show.current_program() is .Some(shown) {
-            // It is going there already: accepted, and this command changes nothing. It does so on this show only: when a slow
-            // disk has the record and the transition is over, it would be a take of the old source. `land_flight` plans anew.
-            return .Ok(ControlCommandPlan { commands: [.TakeInput { input: shown }] })
+        if show.destination() is .Some(going) && going.desired_program == id {
+            // It is going there already: accepted, and nothing changes. When a slow disk has the record the transition can be
+            // over, and this command would be refused then. `land_flight` plans anew.
+            return .Ok(ControlCommandPlan { commands: [.TakeUnderWay { input: id }] })
         }
         // Anything else, the source that it leaves too, is refused by the switcher, and every take while a T-bar is held:
         // a transition is in progress.

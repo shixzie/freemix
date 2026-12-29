@@ -6037,7 +6037,11 @@ implementation). Each part adds its sentence here when it lands.
   source already. While an automatic transition runs, only the input that it goes
   to is accepted, without a change; any other, the one that it leaves too, is
   refused with the field issue `transition_in_progress`. While a T-bar is held
-  every `take_input` is refused so.
+  every `take_input` is refused so. A take by a cue, a shortcut, a script or an
+  input trigger is refused in the same words, also for the input that the
+  transition goes to. Only after its cut does a stinger's new Program count as
+  taken. A timed cue step that is refused stops its list with that reason, and
+  `try` in a script answers false.
   `desired_program` names the destination from the start of a transition, and
   `realized_program` changes when the transition swaps the pictures.
 

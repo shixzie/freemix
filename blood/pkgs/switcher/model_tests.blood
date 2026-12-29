@@ -462,6 +462,129 @@ impl verify.Named<StingerAct> for StingerModel {
 }
 
 // ---------------------------------------------------------------------------
+// Exhaustive model 5: a take that was accepted is not lost.
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TakeAct {
+    Take1
+    Take2
+    Take3
+    SelectFade
+    SelectStinger
+    Auto
+    StartTBar
+    TBarEnd
+    CommitTBar
+    CancelTBar
+    Tick
+}
+
+/// `asked` is the source of the last accepted take, until another command is accepted. Time does not clear it.
+@derive(Eq, Hash)
+priv struct TakeState {
+    pub switcher: SwitcherState
+    pub asked: Option<freemix.types.InputId>
+}
+
+@derive(Copy)
+priv struct TakeModel {}
+
+priv fn take_init() -> TakeState {
+    let s = SwitcherState.initial()
+    for act in [StingerAct.Configure, .PreloadReady, .DurationThree] { s = step(s, stinger_act_command(act)).state }
+    TakeState { switcher: s, asked: .None }
+}
+
+/// A take in the order in which the engine makes one (`take_to_program`).
+priv fn take_source(s: SwitcherState, source: MixSource) -> Option<SwitcherState> {
+    let .Ok(done) = take_is_done(s, 1, source) else { return .None }
+    if done { return applied_or_none(SwitcherOutcome { state: s.clone(), result: .Applied { events: [] } }) }
+    let .Some(main) = s.mix(1) else { return .None }
+    if main.preview == .Some(source) { return applied_or_none(step(s, .Cut { mix: 1 })) }
+    let .Some(aimed) = applied_or_none(step(s, .SelectPreview { mix: 1, source })) else { return .None }
+    applied_or_none(step(aimed, .Cut { mix: 1 }))
+}
+
+priv fn take_wanted(a: TakeAct) -> Option<freemix.types.InputId> {
+    match a { .Take1 => .Some(input(1)), .Take2 => .Some(input(2)), .Take3 => .Some(input(3)), _ => .None }
+}
+
+priv fn take_act_command(a: TakeAct) -> SwitcherCommand {
+    match a {
+        .SelectFade => .SelectTransition { mix: 1, kind: .Fade },
+        .SelectStinger => .SelectTransition { mix: 1, kind: .Stinger { slot: 1 } },
+        .Auto => .Auto { mix: 1 },
+        .StartTBar => .StartTBar { mix: 1, kind: .Fade },
+        .TBarEnd => .SetTBarPosition { mix: 1, basis_points: 10_000 },
+        .CommitTBar => .CommitTBar { mix: 1 },
+        .CancelTBar => .CancelTBar { mix: 1 },
+        // The takes do not come here.
+        .Take1 | .Take2 | .Take3 | .Tick => .Tick,
+    }
+}
+
+priv fn take_act_name(a: TakeAct) -> str {
+    match a {
+        .Take1 => "take_1",
+        .Take2 => "take_2",
+        .Take3 => "take_3",
+        .SelectFade => "select_fade",
+        .SelectStinger => "select_stinger",
+        .Auto => "auto",
+        .StartTBar => "start_tbar",
+        .TBarEnd => "tbar_end",
+        .CommitTBar => "commit_tbar",
+        .CancelTBar => "cancel_tbar",
+        .Tick => "tick",
+    }
+}
+
+/// Where Program will be if nobody does anything more. None while a T-bar is held.
+priv fn program_to_be(s: SwitcherState) -> Option<MixSource> {
+    let .Some(main) = s.mix(1) else { return .None }
+    if main.t_bar.is_some() { return .None }
+    if main.transition is .Some(run) { .Some(run.to) } else { .Some(main.program) }
+}
+
+impl verify.Model<TakeState, TakeAct> for TakeModel {
+    fn init(_m: Self, mut out: Vec<TakeState>) {
+        out.push(take_init())
+    }
+    fn actions(_m: Self, _s: TakeState, mut out: Vec<TakeAct>) {
+        out.push(.Take1)
+        out.push(.Take2)
+        out.push(.Take3)
+        out.push(.SelectFade)
+        out.push(.SelectStinger)
+        out.push(.Auto)
+        out.push(.StartTBar)
+        out.push(.TBarEnd)
+        out.push(.CommitTBar)
+        out.push(.CancelTBar)
+        out.push(.Tick)
+    }
+    fn step(_m: Self, s: TakeState, a: TakeAct) -> Option<TakeState> {
+        if take_wanted(a) is .Some(wanted) {
+            let .Some(after) = take_source(s.switcher, .Input(wanted)) else { return .None }
+            return .Some(TakeState { switcher: after, asked: .Some(wanted) })
+        }
+        let .Some(after) = applied_or_none(step(s.switcher, take_act_command(a))) else { return .None }
+        .Some(TakeState { switcher: after, asked: if a == .Tick { s.asked } else { .None } })
+    }
+    fn check(_m: Self, s: TakeState, mut broken: Vec<verify.FailureId>) {
+        push_invariants(s.switcher, mut broken)
+        if s.asked is .Some(wanted) && program_to_be(s.switcher) != .Some(.Input(wanted)) {
+            broken.push(verify.FailureId.invariant("accepted_take_lost", verify.FailureKind.Custom("accepted_take_lost")))
+        }
+    }
+}
+
+impl verify.Named<TakeAct> for TakeModel {
+    fn action_name(_m: Self, a: TakeAct) -> str { take_act_name(a) }
+}
+
+// ---------------------------------------------------------------------------
 // Model tests: exhaustive proofs.
 // ---------------------------------------------------------------------------
 
@@ -489,6 +612,12 @@ test "model: stinger preload and playback phases preserve invariants" {
     let sp = verify.spec<StingerModel, SwitcherState, StingerAct>(StingerModel {})
     let found = sp.try_explore(.{ name: "switcher-stinger", max_states: .Some(50_000) })
     assert ended(found.verdict) == "proved"
+}
+
+test "model: an accepted take is where Program ends, through a fade, a stinger and a T-bar" {
+    let sp = verify.spec<TakeModel, TakeState, TakeAct>(TakeModel {})
+    let found = sp.try_explore(.{ name: "switcher-take", max_states: .Some(50_000) })
+    std.test.assert_eq_str("the search", ended(found.verdict), "proved")
 }
 
 // ---------------------------------------------------------------------------

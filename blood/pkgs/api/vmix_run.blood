@@ -458,6 +458,13 @@ fn VmixJob.bank(job: VmixJob, mix: u8) -> freemix.protocol.WireSecondaryMixState
     fail vmix_bad("mix ${mix - 1} is not set up")
 }
 
+/// What another mix shows and goes on showing. While a transition runs its Program is still the source that it leaves, so this
+/// is the one it goes to. None while a T-bar is held, for that can end on either side.
+priv fn vmix_bank_shows(bank: freemix.protocol.WireSecondaryMixState) -> Option<freemix.protocol.WireSecondaryMixSource> {
+    if bank.manual { return .None }
+    if bank.destination.is_some() { bank.destination } else { bank.program }
+}
+
 /// What stood on Preview for the caller. None if nobody compares it.
 fn VmixJob.saw(job: VmixJob, mix: u8) -> Option<freemix.protocol.WireSecondaryMixSource> {
     if job.call.aimed is .Some(known) { known.preview(mix) } else { .None }
@@ -504,7 +511,7 @@ priv fn vmix_take(mut job: VmixJob, kind: Option<freemix.protocol.AutoTransition
         if mix > 1 {
             let number = vmix_wire_mix(mix)
             let bank = job.bank(mix)?
-            if target is .Some(input) && bank.program == .Some(freemix.protocol.WireSecondaryMixSource.Input(input)) { continue }
+            if target is .Some(input) && vmix_bank_shows(bank) == .Some(freemix.protocol.WireSecondaryMixSource.Input(input)) { continue }
             // A mix with a Preview takes only what stands there.
             let aimed = target
             if bank.preview is .Some(_) && target is .Some(input) {
@@ -552,7 +559,7 @@ priv fn vmix_direct(mut job: VmixJob) needs { freemix.ingress.Authority } fails 
         let mix = mixes[i]
         if mix == 1 { continue }
         let bank = job.bank(mix)?
-        if bank.program == .Some(on) { continue }
+        if vmix_bank_shows(bank) == .Some(on) { continue }
         if bank.preview is .Some(source) && source != on {
             job.send(.Bank { operation: .SecondaryMixSelectPreview { number: vmix_wire_mix(mix), source } })?
         }

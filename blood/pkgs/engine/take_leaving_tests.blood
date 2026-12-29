@@ -1,0 +1,136 @@
+namespace freemix.engine
+
+// A take of what the main mix shows while it is on its way to another source. The doors of the engine are asked one by one.
+// The helpers `cs_` are in cue_sheet_tests, `odk_` in overlay_desk_tests, `sp_` in script_playout_tests.
+
+/// What the main mix does when the take comes. All of them begin with input 1 on Program and 2 on Preview.
+@derive(Copy, Eq, Show)
+priv enum TklMoment { Rest, Fade, Wipe, BeforeCut, AfterCut, Bar }
+
+/// Inputs 1 to 3 show scenes 1 to 3. For each of them there is a cue list, a list set by command (11 to 13) and a shortcut.
+priv fn tkl_show() -> ShowState {
+    let lists: Vec<freemix.model.CueList> = []
+    for n in 1..=3u64 { lists.push(cs_list(n, [cs_cue(1, [.Take { input: cs_fix(n) }])])) }
+    let show = cs_show(lists)
+    for n in 1..=3u64 {
+        let scene = freemix.types.SceneId { value: n }
+        show.scenes.push(freemix.model.Scene { id: scene, layers: [] })
+        show.inputs[n - 1].source = .Scene { scene }
+        let cue = freemix.automation.StackCue.new(1, "Old", [freemix.automation.CueStep.Action(.Program { input: cs_in(n) })], false)
+        show = ok(show, .SetCueList { list: 10 + n, cues: [cue] }).show
+        show = ok(show, .SetShortcut { shortcut: freemix.model.Shortcut { id: n, name: "Key ${n}", action: .Actions { actions: [.Take { input: cs_fix(n) }] } } }).show
+    }
+    let descriptor = freemix.switcher.StingerDescriptor { media_input: input4(), preload: true, cut_point_frames: 3, audio_policy: .Muted,
+        missing_media_fallback: .Cut }
+    show = ok(show, .ConfigureStinger { slot: 1, descriptor }).show
+    ok(show, .PreloadStinger { slot: 1, media_available: true }).show
+}
+
+/// The show at that moment, brought there by commands and frames. A transition takes 9 frames, and a stinger cuts at the third.
+priv fn tkl_at(base: ShowState, moment: TklMoment) -> ShowState {
+    let show = base.clone()
+    match moment {
+        .Rest => {},
+        .Fade => { show = ok(show, .TakeWithTransition { input: input2(), kind: .Fade, duration_frames: 9 }).show; odk_tick(mut show, 4) },
+        .Wipe => { show = ok(show, .TakeWithTransition { input: input2(), kind: .Wipe, duration_frames: 9 }).show; odk_tick(mut show, 4) },
+        .BeforeCut => { show = ok(show, .TakeWithTransition { input: input2(), kind: .Stinger { slot: 1 }, duration_frames: 9 }).show; odk_tick(mut show, 2) },
+        .AfterCut => { show = ok(show, .TakeWithTransition { input: input2(), kind: .Stinger { slot: 1 }, duration_frames: 9 }).show; odk_tick(mut show, 3) },
+        .Bar => { show = ok(ok(show, .StartManualTransition { kind: .Fade }).show, .MoveManualTransition { basis_points: 5_000 }).show },
+    }
+    assert show.current_program() == .Some(if moment == .AfterCut { input2() } else { input1() })
+    show
+}
+
+/// Every door of the engine that puts input `n` on Program.
+priv fn tkl_doors(n: u64) -> Vec<(str, EngineCommand)> {
+    [
+        ("take", .TakeInput { input: cs_in(n) }),
+        ("fade", .TakeWithTransition { input: cs_in(n), kind: .Fade, duration_frames: 5 }),
+        ("cue", .CueControl { list: n, operation: .Go { cue: .None }, frame: 10 }),
+        ("cue of a list set by command", .CueControl { list: 10 + n, operation: .Go { cue: .None }, frame: 10 }),
+        ("shortcut", .FireShortcut { shortcut: n, frame: 10 }),
+        ("scene", .ActivateScene { scene: freemix.types.SceneId { value: n }, to_program: true }),
+    ]
+}
+
+test "take leaving: no door says yes to the source that a transition leaves, and a refusal changes nothing" {
+    let base = tkl_show()
+    let wrong: Vec<str> = []
+    // Which of the inputs 1, 2 and 3 is accepted. After its cut a stinger has 2 on Program for good.
+    let rows: Vec<(TklMoment, Vec<bool>)> = [(.Rest, [true, true, true]), (.Fade, [false, false, false]), (.Wipe, [false, false, false]),
+        (.BeforeCut, [false, false, false]), (.AfterCut, [false, true, false]), (.Bar, [false, false, false])]
+    for (moment, taken) in rows {
+        let show = tkl_at(base, moment)
+        for n in 1..=3u64 {
+            for (door, command) in tkl_doors(n) {
+                let out = step(show, command)
+                let said = if out.accepted() { "accepted" } else { cs_refused(out) }
+                let want = if taken[n - 1] { "accepted" } else { "transition_in_progress" }
+                if said != want { wrong.push("${std.text.show(moment)}, ${door} ${n}: ${said}") }
+                if !out.accepted() && out.show != show { wrong.push("${std.text.show(moment)}, ${door} ${n}: refused, and the show changed") }
+                if out.accepted() && moment != .Rest && out.show.switcher != show.switcher { wrong.push("${std.text.show(moment)}, ${door} ${n}: the mix changed") }
+            }
+        }
+    }
+    std.test.assert_eq_str("doors with a wrong answer", std.text.join(wrong, "; "), "")
+}
+
+test "take leaving: at rest the source on Program is accepted and moves nothing, and another one gets there" {
+    let show = tkl_show()
+    let wrong: Vec<str> = []
+    for n in 1..=3u64 {
+        for (door, command) in tkl_doors(n) {
+            let after = step(show, command).show
+            if n == 1 && after.switcher != show.switcher { wrong.push("${door} 1 changed the mix") }
+            odk_tick(mut after, 5)
+            if after.current_program() != .Some(cs_in(n)) { wrong.push("${door} ${n} did not arrive") }
+        }
+    }
+    std.test.assert_eq_str("doors that failed at rest", std.text.join(wrong, "; "), "")
+}
+
+test "take leaving: a timed cue step that comes in the middle of a fade back stops its list and says why" {
+    let show = cs_one([.Fade { input: cs_fix(2), duration_frames: 9 }, .Wait { frames: 3 }, .Take { input: cs_fix(1) }])
+    show = cs_go(show)?.show
+    for _ in 0..3 { odk_tick(mut show, 1) }
+    let .Ok(late) = plan_cue(show, 1, .Advance, 13) else { assert false; return }
+    let row = late.show.cues[0].clone()
+    assert row.fault_issue == .Some("transition_in_progress") && row.state.fault is .Some(f) && f.cue == 1 && f.step == 2
+    assert row.next_due().is_none() && late.show.switcher == show.switcher
+    let ended = late.show
+    odk_tick(mut ended, 6)
+    assert ended.current_program() == .Some(input2()) && ended.switcher.mix(1) is .Some(main) && main.is_idle()
+    // With the wait as long as the fade the same cue goes back.
+    let right = cs_one([.Fade { input: cs_fix(2), duration_frames: 9 }, .Wait { frames: 9 }, .Take { input: cs_fix(1) }])
+    right = cs_go(right)?.show
+    odk_tick(mut right, 9)
+    let .Ok(back) = plan_cue(right, 1, .Advance, 19) else { assert false; return }
+    assert back.show.current_program() == .Some(input1()) && back.show.cues[0].fault_issue.is_none()
+}
+
+test "take leaving: a script is refused the way back during its own fade, and `try` answers false" {
+    let (show, grants) = sp_show(["transition fade, 9, 2\nlet back = try cut 1\nif not back\nmute 3\nend\n", "transition fade, 9, 2\ncut 1\nmute 3\n"])
+    let tried = sp_part(show, grants, 1, 11)
+    assert tried.handled is .Some(answer) && answer.after == 1 && answer.code == .Conflict
+    assert tried.refused.is_none() && tried.actions.len() == 2
+    let after = sp_commit(show, tried)
+    assert after.inputs[2].strip.muted && after.destination() is .Some(going) && going.desired_program == input2()
+    let plain = sp_part(show, grants, 2, 11)
+    assert plain.refused is .Some(why) && why.code == "transition_in_progress"
+    assert plain.actions.is_empty() && plain.dropped.len() == 1 && plain.next is .Fault { .. }
+}
+
+test "take leaving: a take under way is accepted only for the source that the transition goes to, and changes nothing" {
+    let base = tkl_show()
+    let wrong: Vec<str> = []
+    for moment in [TklMoment.Rest, .Fade, .Wipe, .BeforeCut, .AfterCut, .Bar] {
+        let show = tkl_at(base, moment)
+        for n in 1..=3u64 {
+            let out = step(show, .TakeUnderWay { input: cs_in(n) })
+            let want = n == 2 && moment != .Rest && moment != .Bar
+            if out.accepted() != want || out.show != show || !out.events.is_empty() { wrong.push("${std.text.show(moment)} ${n}: accepted ${out.accepted()}") }
+            if !want && cs_refused(out) != "take_not_under_way" { wrong.push("${std.text.show(moment)} ${n}: ${cs_refused(out)}") }
+        }
+    }
+    std.test.assert_eq_str("wrong answers", std.text.join(wrong, "; "), "")
+}

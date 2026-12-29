@@ -30,3 +30,47 @@ test "vmix take: a function whose first answer is unknown has not stopped half w
         assert SlowProbe.payloads() == [cut, direct].to_vec()
     }
 }
+
+/// Keeps what it is sent, as an accepted command. Mix 2 stands as `bank` says.
+priv layer BankAuthority(bank: freemix.protocol.WireSecondaryMixState): freemix.ingress.Authority, SlowProbe {
+    let taken: std.sync.Mutex<Vec<freemix.protocol.CommandPayload>> = std.sync.Mutex.new([])
+    fn payloads() -> Vec<freemix.protocol.CommandPayload> { taken.with { t => t.clone() } }
+    fn submit(_caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+        -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        taken.with { mut t => t.push(cmd.payload.clone()) }
+        .Accepted { id: cmd.id.clone(), revision: 8, scheduled_frame: .None, outputs: [] }
+    }
+    fn handshake(_caller: freemix.ingress.CallerContext, _req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
+        fails { freemix.ingress.AuthorityError } { fail freemix.ingress.AuthorityError.Pending }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
+        let now = api_snapshot(7)
+        now.secondary_mix_states = [bank.clone()]
+        now
+    }
+    fn events_page(_after_revision: u64, _max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
+        fail freemix.ingress.AuthorityError.Pending
+    }
+}
+
+test "vmix take: on another mix only the input that it goes on showing is left out, and not the one that a transition leaves" {
+    let two = freemix.protocol.WireMixNumber { number: 2 }
+    let still = freemix.protocol.WireSecondaryMixState { number: two, program: .Some(.Input(api_id(1))), preview: .None }
+    let going = freemix.protocol.WireSecondaryMixState { kind: .Some(.Fade), destination: .Some(.Input(api_id(3))), numerator: 2, denominator: 9, ..still }
+    let held = freemix.protocol.WireSecondaryMixState { manual: true, ..going }
+    let wrong: Vec<str> = []
+    for (name, bank, input, sent) in [("still, on Program", still, 1u64, false), ("still, another", still, 3, true),
+        ("fade, the one it leaves", going, 1, true), ("fade, the one it goes to", going, 3, false),
+        ("T-bar, the one below", held, 1, true), ("T-bar, the one above", held, 3, true)] {
+        for function in ["Cut", "ActiveInput"] {
+            provide { std.sys.Random.Live, BankAuthority(bank), ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+                let _ = http.call(http.Method.Get, "/api?Function=${function}&Input=${input}&Mix=1", "Authorization: Bearer test-token")
+                let want: Vec<freemix.protocol.CommandPayload> = if sent {
+                    [.Bank { operation: .SecondaryMixCutTo { number: two, source: .Input(api_id(input)) } }]
+                } else { [] }
+                let got = SlowProbe.payloads()
+                if got != want { wrong.push("${function}, ${name}: ${std.text.show(got)}") }
+            }
+        }
+    }
+    std.test.assert_eq_str("what mix 2 was sent", std.text.join(wrong, "; "), "")
+}

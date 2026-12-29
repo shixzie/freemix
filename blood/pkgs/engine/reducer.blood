@@ -285,20 +285,25 @@ fn check_preview_target_open(show: ShowState) -> Result<(), freemix.command.Reje
     }
 }
 
+/// Whether `input` is on Program and stays there. Every take of the engine asks this first, whoever sends it: a cue, a
+/// shortcut, a script, a trigger, a scene or a playlist.
+priv fn stays_on_program(show: ShowState, input: freemix.types.InputId) -> Result<bool, freemix.command.Rejection> {
+    match freemix.switcher.take_is_done(show.switcher, 1, .Input(input)) {
+        .Ok(done) => .Ok(done),
+        .Err(reason) => .Err(reject_switcher_refusal(reason)),
+    }
+}
+
 /// Takes an input directly to Program: selects it on Preview when needed and
-/// cuts. Already on Program is an accepted no-op.
+/// cuts. Already on Program is an accepted no-op, unless a transition is
+/// leaving that input: then it is refused, like every take of that moment.
 pub fn take_to_program(
     mut show: ShowState,
     input: freemix.types.InputId,
     mut events: Vec<EngineEvent>,
 ) -> Result<(), freemix.command.Rejection> {
     check_input_open(show, input)?
-    match program_input(show) {
-        .Some(current) => if current == input {
-            return .Ok(())
-        },
-        .None => {}
-    }
+    if stays_on_program(show, input)? { return .Ok(()) }
     match preview_input(show) {
         .Some(current) => if current == input {
             apply_switcher(mut show, freemix.switcher.SwitcherCommand.Cut { mix: 1 }, mut events)?
@@ -326,12 +331,7 @@ pub fn take_with_transition(
     if duration_frames == 0 {
         return .Err(reject_invalid("duration_frames", "zero_duration", "transition duration must be at least one frame"))
     }
-    match program_input(show) {
-        .Some(current) => if current == input {
-            return .Ok(())
-        },
-        .None => {}
-    }
+    if stays_on_program(show, input)? { return .Ok(()) }
     let matches_preview = match preview_input(show) {
         .Some(current) => current == input,
         .None => false,
@@ -574,6 +574,10 @@ fn apply_command_body(
         .TakeWithTransition { input, kind, duration_frames } => {
             take_with_transition(mut show, input, kind, duration_frames, mut events)?
             .Ok(.None)
+        }
+        .TakeUnderWay { input } => {
+            if show.destination() is .Some(going) && going.desired_program == input { return .Ok(.None) }
+            .Err(reject_conflict("input", "take_not_under_way", "no transition goes to input ${input.value}"))
         }
         .SetTransitionStyle { kind } => {
             apply_switcher(

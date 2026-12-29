@@ -614,6 +614,8 @@ pub enum EngineCommand {
     Transition { kind: freemix.switcher.TransitionKind, duration_frames: u32 }
     TakeInput { input: freemix.types.InputId }
     TakeWithTransition { input: freemix.types.InputId, kind: freemix.switcher.TransitionKind, duration_frames: u32 }
+    /// A take of the input that the running transition goes to. It changes nothing, and is refused if none goes there.
+    TakeUnderWay { input: freemix.types.InputId }
     SetTransitionStyle { kind: freemix.switcher.TransitionKind }
     SetTransitionDuration { duration_frames: u32 }
     StartManualTransition { kind: freemix.switcher.TransitionKind }
