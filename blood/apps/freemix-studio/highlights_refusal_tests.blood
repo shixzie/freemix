@@ -1,0 +1,59 @@
+namespace freemix_studio_main
+
+// `hbt_*` is the Highlights page and its session from their own tests.
+
+/// Saves a reel, or cues a clip on the deck, and says what the page tells after this refusal. The replay worker's word
+/// stands in the field `replay` (control/replay_actions.blood); without a word there is no field.
+priv fn hrt_hint(save: bool, code: str, word: str) -> freemix.ui.GuideText needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = hbt_open(if save { .Graphics } else { .Replay })?
+    if save { hbt_push(mut r, HB_REVERSE) }
+    hbt_push(mut r, if save { HB_SAVE } else { HB_CUE })
+    let command = hbt_one(hbt_serve(mut r)?)?
+    let fields: Vec<freemix.protocol.FieldIssue> = []
+    if !word.is_empty() { fields.push(freemix.protocol.FieldIssue.new("replay", word, "local-secret detail")) }
+    td_answer(.Rejected { id: command.id.clone(), code: code.clone(), message: "local-secret detail", fields, current_revision: 5, retryable: false, reason: .None })?
+    assert hbt_serve(mut r)?.is_empty()
+    assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && r.page.state.warn && highlights_unsaved(r.page.state) == save
+    hb_hint(r.page.state, r.page.data)
+}
+
+test "highlights refusal: each reason of the replay worker is said with what to do next" {
+    for (save, code, word, en, es) in [
+        (true, "conflict", "input_not_recorded", "The input of this angle is not recorded for replay. Choose another angle, or record it first.", "La entrada de este ángulo no se graba para repetición. Elige otro ángulo o grábala antes."),
+        (true, "conflict", "sound_missing", "An event has no sound of the input that gives the reel its sound. Turn off Clip sound for it.", "Un evento no tiene audio de la entrada que da el audio al resumen. Desactiva su Audio del clip."),
+        (true, "conflict", "dissolve_too_long", "A dissolve is longer than its clips allow, or the first clip has one. Shorten it.", "Un fundido dura más de lo que permiten sus clips, o lo tiene el primero. Acórtalo."),
+        (true, "conflict", "limit_reached", "The reel is too long. Trim clips, or play them faster.", "El resumen es demasiado largo. Recorta clips o reprodúcelos más rápido."),
+        (true, "conflict", "needs_editor", "This save would lose settings of the reel, as after a change of the show's frame rate. Make a new reel.", "Este guardado perdería ajustes del resumen, como tras cambiar los fotogramas por segundo. Haz un resumen nuevo."),
+        (false, "conflict", "nothing_cued", "Cue a clip on this deck first.", "Carga antes un clip en este reproductor."),
+        (false, "conflict", "no_replay_inputs", "No input is recorded for replay. Choose first which inputs to record.", "No se graba ninguna entrada para repetición. Elige antes qué entradas grabar."),
+        (true, "conflict", "reel_changed", "The reel or the show changed first, so nothing was saved. Look again.", "El resumen o el proyecto cambió antes, así que no se guardó nada. Revísalo."),
+        (true, "conflict", "unknown_clip", "The reel or the show changed first, so nothing was saved. Look again.", "El resumen o el proyecto cambió antes, así que no se guardó nada. Revísalo."),
+        (true, "conflict", "unknown_reel", "This reel is no longer there. Choose another.", "Este resumen ya no existe. Elige otro."),
+        (false, "conflict", "unknown_event", "An event that this needs is no longer there.", "Un evento que esto necesita ya no existe."),
+        (false, "conflict", "unknown_angle", "The event no longer has this angle. Choose another.", "El evento ya no tiene este ángulo. Elige otro."),
+        (true, "conflict", "trims_leave_nothing", "The trims leave nothing of a clip. Make them shorter.", "Los recortes no dejan nada de un clip. Acórtalos."),
+        (false, "conflict", "not_a_deck", "This input is no longer a replay deck. Choose the other deck.", "Esta entrada ya no es un reproductor de repeticiones. Elige el otro."),
+        (false, "conflict", "replay_off", "Replay is not running on the server.", "La repetición no está activa en el servidor."),
+        (false, "unavailable", "replay_busy", "Another replay change is being made. Wait a moment, then try again.", "Se está haciendo otro cambio de repetición. Espera un momento e inténtalo otra vez."),
+        (true, "conflict", "store_failed", "The server could not write its replay files. Check its disk.", "El servidor no pudo escribir sus archivos de repetición. Revisa su disco."),
+    ] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let hint = hrt_hint(save, code, word)?
+            std.test.assert_eq("${word}, English", hint.en, en)
+            std.test.assert_eq("${word}, Spanish", hint.es, es)
+        }
+    }
+}
+
+test "highlights refusal: without a word, or with one that the page does not know, the sentence of the code stays" {
+    for (save, word, en) in [
+        (true, "", "The server refused this reel; nothing was saved. It may have changed. Check trims, angles and dissolves."),
+        (true, "reel_invalid", "The server refused this reel; nothing was saved. It may have changed. Check trims, angles and dissolves."),
+        (false, "word_of_tomorrow", "The deck cannot do this now."),
+    ] {
+        provide { freemix.client.ClientTransport.Memory } {
+            std.test.assert_eq("${save} ${word}", hrt_hint(save, "conflict", word)?.en, en)
+        }
+    }
+}

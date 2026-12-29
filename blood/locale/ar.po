@@ -38026,3 +38026,91 @@ msgstr "ضُبط أحد المقاطع هنا على مدة أطول من فيل
 msgctxt "studio.4d3957661edf"
 msgid "There is no clip on this pad or in this column. Choose another, or put one there on the Clips sheet."
 msgstr "لا يوجد مقطع على هذا الزر أو في هذا العمود. اختر غيره أو ضع مقطعًا هناك في «المقاطع»."
+
+msgctxt "studio.9e8b6b7381cd"
+msgid "The output of the clip grid must be a colour input. Choose another input."
+msgstr "يجب أن يكون مخرج شبكة المقاطع مدخل لون. اختر مدخلًا آخر."
+
+msgctxt "studio.ce7fdf4d97cb"
+msgid "A pad cannot play this kind of input, such as a scene, a replay, a media list or a growing file. Choose another."
+msgstr "لا يمكن للزر تشغيل هذا النوع من المدخلات، مثل مشهد أو إعادة أو قائمة وسائط أو ملف لا يزال ينمو. اختر غيره."
+
+msgctxt "studio.56164872dfe2"
+msgid "This is playing. Stop its layer first, for example with stop 1."
+msgstr "هذا قيد التشغيل. أوقف طبقته أولًا، مثلًا بكتابة stop 1."
+
+msgctxt "studio.7707c300e7be"
+msgid "Choose the output first. A pad cannot play that output, and only a pad with a clip can be unbound."
+msgstr "اختر المخرج أولًا. لا يمكن للزر تشغيل ذلك المخرج، ولا يمكن إفراغ إلا زر عليه مقطع."
+
+msgctxt "studio.b48cdc29a0a5"
+msgid "This clip is not ready, or it is a still or live input, which has no place to jump to."
+msgstr "هذا المقطع غير جاهز، أو أنه صورة ثابتة أو مدخل مباشر ليس فيه موضع للانتقال إليه."
+
+msgctxt "studio.a800cdddb155"
+msgid "This frame is outside the clip on this pad. Choose another."
+msgstr "هذا الإطار خارج المقطع الموجود على هذا الزر. اختر إطارًا آخر."
+
+msgctxt "studio.582f3e2f44d1"
+msgid "The show has no tempo. Set one on the Tempo sheet first."
+msgstr "ليس للعرض إيقاع. اضبط إيقاعًا في صفحة «الإيقاع» أولًا."
+
+msgctxt "studio.3c45d89b8a78"
+msgid "The beat clock must run for this, and the tempo must stay from 20 to 300 BPM."
+msgstr "يتطلب هذا أن تكون ساعة الإيقاع قيد التشغيل، وأن يبقى الإيقاع بين 20 و300 BPM."
+
+msgctxt "studio.56ffd3e70fcb"
+msgid "Nothing plays on this layer. Start a clip on it first."
+msgstr "لا شيء قيد التشغيل على هذه الطبقة. شغّل مقطعًا عليها أولًا."
+
+msgctxt "studio.f21de1e3f78d"
+msgid "The input of this angle is not recorded for replay. Choose another angle, or record it first."
+msgstr "لا يُسجَّل مدخل هذه الزاوية للإعادة. اختر زاوية أخرى أو سجّله أولًا."
+
+msgctxt "studio.f03aac85d114"
+msgid "An event has no sound of the input that gives the reel its sound. Turn off Clip sound for it."
+msgstr "ليس لأحد الأحداث صوت من المدخل الذي يأخذ منه الشريط صوته. أوقف «صوت المقطع» له."
+
+msgctxt "studio.6647f00c1243"
+msgid "A dissolve is longer than its clips allow, or the first clip has one. Shorten it."
+msgstr "مدة أحد انتقالات التلاشي المتداخل أطول مما تسمح به مقاطعه، أو أنه على المقطع الأول. قصّره."
+
+msgctxt "studio.d6a9b2e67409"
+msgid "The reel is too long. Trim clips, or play them faster."
+msgstr "الشريط طويل جدًا. قصّ بعض المقاطع أو شغّلها بسرعة أكبر."
+
+msgctxt "studio.a563ef27fbb4"
+msgid "This save would lose settings of the reel, as after a change of the show's frame rate. Make a new reel."
+msgstr "سيؤدي هذا الحفظ إلى فقدان إعدادات من الشريط، كما يحدث بعد تغيير معدل إطارات العرض. أنشئ شريطًا جديدًا."
+
+msgctxt "studio.f2878088000d"
+msgid "No input is recorded for replay. Choose first which inputs to record."
+msgstr "لا يُسجَّل أي مدخل للإعادة. اختر أولًا المدخلات المطلوب تسجيلها."
+
+msgctxt "studio.0db235463f55"
+msgid "This reel is no longer there. Choose another."
+msgstr "لم يعد هذا الشريط موجودًا. اختر غيره."
+
+msgctxt "studio.884b95994a39"
+msgid "An event that this needs is no longer there."
+msgstr "لم يعد أحد الأحداث التي يحتاج إليها هذا موجودًا."
+
+msgctxt "studio.d25ee045cd73"
+msgid "The event no longer has this angle. Choose another."
+msgstr "لم تعد هذه الزاوية موجودة في الحدث. اختر غيرها."
+
+msgctxt "studio.1f1a852f3280"
+msgid "The trims leave nothing of a clip. Make them shorter."
+msgstr "لا يُبقي القص شيئًا من أحد المقاطع. قلّل القص."
+
+msgctxt "studio.d5ec8c20f4e0"
+msgid "This input is no longer a replay deck. Choose the other deck."
+msgstr "لم يعد هذا المدخل مشغّل إعادة. اختر المشغّل الآخر."
+
+msgctxt "studio.9b2384c68580"
+msgid "Another replay change is being made. Wait a moment, then try again."
+msgstr "يجري الآن تغيير آخر في الإعادة. انتظر لحظة ثم أعد المحاولة."
+
+msgctxt "studio.1b6c3eb10f8d"
+msgid "The server could not write its replay files. Check its disk."
+msgstr "لم يتمكن الخادم من كتابة ملفات الإعادة. افحص القرص لديه."

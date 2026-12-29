@@ -1,0 +1,54 @@
+namespace freemix_studio_main
+
+// `ckl_*` is the session of the Clocks page from its own tests.
+
+/// Types `bind 1 3 7` on the Clips sheet, applies it and says what the page tells after this refusal, built as the daemon sends it.
+priv fn ccr_hint(code: str, field: str, word: str) -> freemix.ui.GuideText needs { freemix.client.ClientTransport }
+    fails { freemix.studio_admin.AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let r = ckl_open(.Graphics)?
+    ckl_press(mut r, CK_GRID)
+    r.page.state.grid_text = "bind 1 3 7"
+    ckl_press(mut r, CK_GRID_APPLY)
+    let command = ckl_command(ckl_serve(mut r, 5)?)?
+    assert command.payload is .ProductionClock { operation } && operation is .Grid { .. }
+    td_answer(.Rejected { id: command.id.clone(), code: code.clone(), message: "local-secret detail",
+        fields: [freemix.protocol.FieldIssue.new(field, word, "local-secret detail")], current_revision: 5, retryable: false, reason: .None })?
+    ckl_pass(mut r)?
+    assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && r.page.state.warn
+    clock_page_hint(r.page.state, r.page.data)
+}
+
+test "clock clips: each reason of the clip grid and the live tempo is said with what to do next" {
+    // The codes, fields and words of engine/clip_grid.blood, grid_play.blood, tempo.blood and control/production_clock.blood.
+    for (code, field, word, en, es) in [
+        ("conflict", "input", "input_locked", "This input's padlock is closed.", "El candado de esta entrada está cerrado."),
+        ("invalid_command", "output", "grid_output", "The output of the clip grid must be a colour input. Choose another input.", "La salida de la cuadrícula de clips debe ser una entrada de color. Elige otra entrada."),
+        ("invalid_command", "input", "grid_source", "A pad cannot play this kind of input, such as a scene, a replay, a media list or a growing file. Choose another.", "Esta entrada no sirve aquí, como una escena, una repetición, una lista o un archivo que aún crece. Elige otra."),
+        ("conflict", "clip_grid", "playing_pad", "This is playing. Stop its layer first, for example with stop 1.", "Esto se está reproduciendo. Detén antes su capa, por ejemplo con stop 1."),
+        ("invalid_command", "grid", "invalid_grid", "Choose the output first. A pad cannot play that output, and only a pad with a clip can be unbound.", "Elige antes la salida. Un clip no puede usar esa salida, y solo se puede quitar un clip que exista."),
+        ("conflict", "input", "clip_not_ready", "This clip is not ready, or it is a still or live input, which has no place to jump to.", "Este clip no está listo, o es una imagen fija o una entrada en directo, sin posición a la que saltar."),
+        ("invalid_command", "frame", "clip_frame", "This frame is outside the clip on this pad. Choose another.", "Este fotograma queda fuera del clip. Elige otro."),
+        ("conflict", "beats", "tempo_off", "The show has no tempo. Set one on the Tempo sheet first.", "El proyecto no tiene tempo. Ajusta antes uno en la hoja Tempo."),
+        ("conflict", "press", "stale_press", "Use this layer’s current press ID.", "Usa el identificador de pulsación actual de esta capa."),
+        ("invalid_command", "tempo", "invalid_beat", "The beat clock must run for this, and the tempo must stay from 20 to 300 BPM.", "Para esto el reloj del tempo debe estar en marcha, y el tempo debe quedar entre 20 y 300 BPM."),
+        ("conflict", "layer", "empty_voice", "Nothing plays on this layer. Start a clip on it first.", "No se reproduce nada en esta capa. Inicia antes un clip en ella."),
+        ("conflict", "tempo", "tempo_external", "External MIDI controls the tempo.", "El MIDI externo controla el tempo."),
+        ("conflict", "clip_grid", "grid_off", "The clip grid has no output. Choose a colour input for it on the Clips sheet first.", "La cuadrícula de clips no tiene salida. Elige antes una entrada de color en la hoja Clips."),
+        ("conflict", "output", "grid_closed", "The input that shows the clip grid is closed or paused. Open or resume it first.", "La entrada que muestra la cuadrícula de clips está cerrada o en pausa. Ábrela o reanúdala antes."),
+        ("invalid_command", "length", "clip_length", "A clip here is set longer than its movie. Shorten it on the Clips sheet.", "Un clip dura aquí más que su vídeo. Acórtalo en la hoja Clips."),
+        ("conflict", "column", "empty_pad", "There is no clip on this pad or in this column. Choose another, or put one there on the Clips sheet.", "No hay ningún clip en este lugar o columna. Elige otro o pon uno en la hoja Clips."),
+    ] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let hint = ccr_hint(code, field, word)?
+            std.test.assert_eq("${word}, English", hint.en, en)
+            std.test.assert_eq("${word}, Spanish", hint.es, es)
+        }
+    }
+}
+
+test "clock clips: before the first picture of the show a pad says that the clocks are being read, and no refusal" {
+    let s = ckt_state(ckt_grid(.Operator))
+    s.sheet = .Grid
+    s.picture = .None
+    assert grid_play(s, .Press { column: 2, layer: .None }) is .Err(why) && why.en == "Reading the clocks." && why.es == "Leyendo los relojes."
+}

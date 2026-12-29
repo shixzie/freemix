@@ -100,7 +100,7 @@ priv fn grid_plan(s: ClockPageState, tag: i64) -> Result<freemix.protocol.ClockD
 // the corresponding button, including the pending launch interlock.
 priv fn grid_play(s: ClockPageState, action: freemix.types.ClipAction) -> Result<freemix.protocol.ClockDeskCommand, freemix.ui.GuideText> {
     if !clock_page_runs(s.role) { return .Err(clock_page_reason("permission_denied")) }
-    let .Some(p) = s.picture else { return .Err(clock_page_reason("stale_revision")) }
+    let .Some(p) = s.picture else { return .Err(freemix.ui.guide_text("Reading the clocks.", "Leyendo los relojes.")) }
     let .Some(status) = p.clip_grid else {
         return .Err(freemix.ui.guide_text("Choose a colour input as output first.", "Elige una entrada de color como salida."))
     }

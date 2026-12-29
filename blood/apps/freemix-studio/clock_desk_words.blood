@@ -19,6 +19,23 @@ priv fn clock_page_reason(issue: str) -> freemix.ui.GuideText {
         "unknown_input" => freemix.ui.guide_text("The chosen input is no longer there.", "La entrada elegida ya no está."),
         "clock_expired" => freemix.ui.guide_text("The timer has run out. Reset or set it first.", "El temporizador terminó. Reinícialo o ajústalo antes."),
         "clock_not_a_timer" => freemix.ui.guide_text("This clock only shows a time.", "Este reloj solo muestra una hora."),
+        // The clip grid and the live tempo: the words of engine/clip_grid.blood, grid_play.blood and tempo.blood.
+        "input_locked" => freemix.ui.guide_text("This input's padlock is closed.", "El candado de esta entrada está cerrado."),
+        "grid_output" => freemix.ui.guide_text("The output of the clip grid must be a colour input. Choose another input.", "La salida de la cuadrícula de clips debe ser una entrada de color. Elige otra entrada."),
+        "grid_source" => freemix.ui.guide_text("A pad cannot play this kind of input, such as a scene, a replay, a media list or a growing file. Choose another.", "Esta entrada no sirve aquí, como una escena, una repetición, una lista o un archivo que aún crece. Elige otra."),
+        "playing_pad" => freemix.ui.guide_text("This is playing. Stop its layer first, for example with stop 1.", "Esto se está reproduciendo. Detén antes su capa, por ejemplo con stop 1."),
+        "invalid_grid" => freemix.ui.guide_text("Choose the output first. A pad cannot play that output, and only a pad with a clip can be unbound.", "Elige antes la salida. Un clip no puede usar esa salida, y solo se puede quitar un clip que exista."),
+        "clip_not_ready" => freemix.ui.guide_text("This clip is not ready, or it is a still or live input, which has no place to jump to.", "Este clip no está listo, o es una imagen fija o una entrada en directo, sin posición a la que saltar."),
+        "clip_frame" => freemix.ui.guide_text("This frame is outside the clip on this pad. Choose another.", "Este fotograma queda fuera del clip. Elige otro."),
+        "tempo_off" => freemix.ui.guide_text("The show has no tempo. Set one on the Tempo sheet first.", "El proyecto no tiene tempo. Ajusta antes uno en la hoja Tempo."),
+        "stale_press" => freemix.ui.guide_text("Use this layer’s current press ID.", "Usa el identificador de pulsación actual de esta capa."),
+        "invalid_beat" => freemix.ui.guide_text("The beat clock must run for this, and the tempo must stay from 20 to 300 BPM.", "Para esto el reloj del tempo debe estar en marcha, y el tempo debe quedar entre 20 y 300 BPM."),
+        "empty_voice" => freemix.ui.guide_text("Nothing plays on this layer. Start a clip on it first.", "No se reproduce nada en esta capa. Inicia antes un clip en ella."),
+        "tempo_external" => freemix.ui.guide_text("External MIDI controls the tempo.", "El MIDI externo controla el tempo."),
+        "grid_off" => freemix.ui.guide_text("The clip grid has no output. Choose a colour input for it on the Clips sheet first.", "La cuadrícula de clips no tiene salida. Elige antes una entrada de color en la hoja Clips."),
+        "grid_closed" => freemix.ui.guide_text("The input that shows the clip grid is closed or paused. Open or resume it first.", "La entrada que muestra la cuadrícula de clips está cerrada o en pausa. Ábrela o reanúdala antes."),
+        "clip_length" => freemix.ui.guide_text("A clip here is set longer than its movie. Shorten it on the Clips sheet.", "Un clip dura aquí más que su vídeo. Acórtalo en la hoja Clips."),
+        "empty_pad" => freemix.ui.guide_text("There is no clip on this pad or in this column. Choose another, or put one there on the Clips sheet.", "No hay ningún clip en este lugar o columna. Elige otro o pon uno en la hoja Clips."),
         // Why no launch was armed or cancelled: the words of control/beat_launch.blood. The Clips sheet arms too, with a pad.
         // The daemon does not tell a closed input from a paused one, or from one that is no media file.
         "beat_clip" => freemix.ui.guide_text("This input is not a media file, or it is closed or paused. Open or resume it, or choose another.", "Esta entrada no es un archivo de medios, o está cerrada o en pausa. Ábrela, reanúdala o elige otra."),
@@ -57,11 +74,8 @@ priv fn clock_page_refusal(issue: str, target: str) -> freemix.ui.GuideText {
         "input_paused" => freemix.ui.guide_text("The input to restart is paused. Resume it, then press Arm again.", "La entrada que se reinicia está en pausa. Reanúdala y pulsa Preparar otra vez."),
         "playlist_paused" => freemix.ui.guide_text("The movie belongs to the playlist, which is paused. Resume the playlist first.", "El vídeo es de la lista de reproducción, que está en pausa. Reanuda antes la lista."),
         "conflicting_takes" => freemix.ui.guide_text("This cue changes Program more than once at the same moment. Leave one change, or choose another cue.", "Este cue cambia Programa más de una vez a la vez. Deja un solo cambio o elige otro."),
-        "grid_off" => freemix.ui.guide_text("The clip grid has no output. Choose a colour input for it on the Clips sheet first.", "La cuadrícula de clips no tiene salida. Elige antes una entrada de color en la hoja Clips."),
-        "grid_closed" => freemix.ui.guide_text("The input that shows the clip grid is closed or paused. Open or resume it first.", "La entrada que muestra la cuadrícula de clips está cerrada o en pausa. Ábrela o reanúdala antes."),
+        "grid_off" | "grid_closed" | "clip_length" | "empty_pad" => clock_page_reason(target),
         "clip_not_ready" => freemix.ui.guide_text("An input of this pad or column is not ready. The Clips sheet says which one, and why.", "Una entrada de este clip o columna no está lista. La hoja Clips dice cuál y por qué."),
-        "clip_length" => freemix.ui.guide_text("A clip here is set longer than its movie. Shorten it on the Clips sheet.", "Un clip dura aquí más que su vídeo. Acórtalo en la hoja Clips."),
-        "empty_pad" => freemix.ui.guide_text("There is no clip on this pad or in this column. Choose another, or put one there on the Clips sheet.", "No hay ningún clip en este lugar o columna. Elige otro o pon uno en la hoja Clips."),
         _ => clock_page_reason(issue),
     }
 }

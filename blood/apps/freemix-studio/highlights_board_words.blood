@@ -19,6 +19,30 @@ priv fn hb_reason(issue: str, save: bool) -> freemix.ui.GuideText {
     }
 }
 
+/// `reason` is the word of the refusal's field, or "". It says more than the code, which is `conflict` for all of these:
+/// the words of live_replay. A word that is not here leaves the sentence of the code.
+priv fn hb_refusal(issue: str, reason: str, save: bool) -> freemix.ui.GuideText {
+    match reason {
+        "input_not_recorded" => freemix.ui.guide_text("The input of this angle is not recorded for replay. Choose another angle, or record it first.", "La entrada de este ángulo no se graba para repetición. Elige otro ángulo o grábala antes."),
+        "sound_missing" => freemix.ui.guide_text("An event has no sound of the input that gives the reel its sound. Turn off Clip sound for it.", "Un evento no tiene audio de la entrada que da el audio al resumen. Desactiva su Audio del clip."),
+        "dissolve_too_long" => freemix.ui.guide_text("A dissolve is longer than its clips allow, or the first clip has one. Shorten it.", "Un fundido dura más de lo que permiten sus clips, o lo tiene el primero. Acórtalo."),
+        "limit_reached" => freemix.ui.guide_text("The reel is too long. Trim clips, or play them faster.", "El resumen es demasiado largo. Recorta clips o reprodúcelos más rápido."),
+        "needs_editor" => freemix.ui.guide_text("This save would lose settings of the reel, as after a change of the show's frame rate. Make a new reel.", "Este guardado perdería ajustes del resumen, como tras cambiar los fotogramas por segundo. Haz un resumen nuevo."),
+        "nothing_cued" => freemix.ui.guide_text("Cue a clip on this deck first.", "Carga antes un clip en este reproductor."),
+        "no_replay_inputs" => freemix.ui.guide_text("No input is recorded for replay. Choose first which inputs to record.", "No se graba ninguna entrada para repetición. Elige antes qué entradas grabar."),
+        "reel_changed" | "unknown_clip" => freemix.ui.guide_text("The reel or the show changed first, so nothing was saved. Look again.", "El resumen o el proyecto cambió antes, así que no se guardó nada. Revísalo."),
+        "unknown_reel" => freemix.ui.guide_text("This reel is no longer there. Choose another.", "Este resumen ya no existe. Elige otro."),
+        "unknown_event" => freemix.ui.guide_text("An event that this needs is no longer there.", "Un evento que esto necesita ya no existe."),
+        "unknown_angle" => freemix.ui.guide_text("The event no longer has this angle. Choose another.", "El evento ya no tiene este ángulo. Elige otro."),
+        "trims_leave_nothing" => freemix.ui.guide_text("The trims leave nothing of a clip. Make them shorter.", "Los recortes no dejan nada de un clip. Acórtalos."),
+        "not_a_deck" => freemix.ui.guide_text("This input is no longer a replay deck. Choose the other deck.", "Esta entrada ya no es un reproductor de repeticiones. Elige el otro."),
+        "replay_off" => freemix.ui.guide_text("Replay is not running on the server.", "La repetición no está activa en el servidor."),
+        "replay_busy" => freemix.ui.guide_text("Another replay change is being made. Wait a moment, then try again.", "Se está haciendo otro cambio de repetición. Espera un momento e inténtalo otra vez."),
+        "store_failed" => freemix.ui.guide_text("The server could not write its replay files. Check its disk.", "El servidor no pudo escribir sus archivos de repetición. Revisa su disco."),
+        _ => hb_reason(issue, save),
+    }
+}
+
 priv fn hb_name(names: Vec<(u64, str)>, id: freemix.protocol.WireInputId) -> str {
     for row in names { if row.0 == id.value { return row.1.clone() } }
     "${id.value}"

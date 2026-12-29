@@ -108,8 +108,8 @@ priv enum HbOutcome {
     Accepted
     /// Nothing was done, because the reel or the show changed first.
     Stale
-    /// `issue` is the daemon's code. Its message is never shown.
-    Refused { issue: str }
+    /// `issue` is the daemon's code and `reason` the word of its field. Its message is never shown.
+    Refused { issue: str, reason: str = "" }
     /// It never left this Mac.
     Unsent
     /// It may have been done.
@@ -745,10 +745,10 @@ priv fn hb_answer(mut s: HbState, token: u64, outcome: HbOutcome) -> bool {
             hb_say(mut s, "Saved. Undo brings the earlier clips back as a new draft.", "Guardado. Deshacer recupera los clips anteriores como borrador nuevo.", false)
         }
         .Stale => hb_say(mut s, "The reel or the show changed first, so nothing was saved. Look again.", "El resumen o el proyecto cambió antes, así que no se guardó nada. Revísalo."),
-        .Refused { issue } => {
+        .Refused { issue, reason } => {
             // Refused at the door, which says nothing about the first time.
             if again && issue != "conflict" { s.doubt = .Some(HbDoubt { operation: flight.operation.clone(), server: flight.server.clone() }) }
-            let why = hb_reason(issue, flight.operation.act is .Save { .. })
+            let why = hb_refusal(issue, reason, flight.operation.act is .Save { .. })
             hb_say(mut s, why.en, why.es)
         }
         .Unsent => {
