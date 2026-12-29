@@ -20,6 +20,8 @@ priv struct InputRoster {
     aliases: Vec<AliasBinding> = []
     /// Read once at launch.
     secrets: Vec<NetworkSecret> = []
+    /// Whether the installed FFmpeg checks the certificate of rtsps, asked once at launch. See `open_network`.
+    checks_rtsps: bool = false
     gate: StreamGate = StreamGate {}
     admitted: AdmissionMount = AdmissionMount {}
 }

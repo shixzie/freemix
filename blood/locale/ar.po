@@ -8931,9 +8931,9 @@ msgctxt "web.d1b918440734"
 msgid "The source's server refuses the login."
 msgstr "يرفض خادم المصدر بيانات تسجيل الدخول."
 
-msgctxt "web.ef69f2972369"
-msgid "The certificate of the source's server is not trusted."
-msgstr "شهادة خادم المصدر غير موثوقة."
+msgctxt "web.6e8e91b87a8e"
+msgid "The certificate of the source's server is not trusted, or it does not name the server's address."
+msgstr "شهادة خادم المصدر غير موثوقة، أو لا تذكر عنوان الخادم."
 
 msgctxt "web.c611758a6379"
 msgid "The source cannot be reached over the network."
