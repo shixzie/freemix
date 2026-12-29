@@ -1,8 +1,10 @@
 #!/bin/sh
 # Sound of a device in the real daemon (IN-005, AU-001): a tone goes through a PipeWire sink, whose monitor is an input.
-# It must be in the recording without a hole while the device hands over 1,024 and then 2,048 frames at a time; only
-# the change itself may cost up to one delivery. Then its reader is stopped for 400 ms: the whole hole must be in the
-# media report, and in the session file at its place and length.
+# It must be in the recording without a hole while PipeWire's block is 1,024 and then 2,048 frames; only the change itself
+# may cost up to one delivery. Then its reader is stopped for 400 ms: the whole hole must be in the media report, and in
+# the session file at its place and length.
+# FFmpeg reads the device in pieces of its own length, whatever the block is. So the reported delivery is judged against
+# both, and that check does not tell the two blocks apart: the ranges overlap.
 # FM_DRY_NOSTOP=1 leaves the stop out: the script must fail then.
 . tools/e2e/lib.sh
 . tools/e2e/pipewire_lib.sh
@@ -27,21 +29,29 @@ serve() { # ARGS...
         n=$((n + 1)); [ "$n" -lt 150 ] || fail "not ready within 30 seconds"; sleep 0.2
     done
 }
+delivery() { # BLOCK: the report names what the daemon is handed: pieces of FFmpeg's length, late by a part of a block
+    report "print('  blocks of $1, read by $READ:', r) or .95 * max($1, $READ) <= r['device_delivery_frames'] <= 1.02 * ($1 + $READ)" ||
+        fail "the report names no delivery that fits blocks of $1 frames read in pieces of $READ"
+}
 report() { # EXPRESSION over r, the input's row
     [ "$(api "$VIEWER" GET /api/media/status)" = 200 ] && /usr/bin/python3 -B tools/e2e/device_reserve.py row "$FM_WORK/body" "$1"
 }
+# What FFmpeg hands over at once, in frames: most of its packets, of two channels with 16 bits.
+READ=$(timeout 20 ffprobe -v error -f pulse -i fm_desk.monitor -show_entries packet=size -of csv=p=0 -read_intervals '%+#20' 2>"$FM_WORK/ffprobe.err" |
+    tr -d ',' | sort -n | uniq -c | sort -rn | awk 'NR == 1 { print int($2 / 4) }')
+[ "${READ:-0}" -gt 0 ] || { cat "$FM_WORK/ffprobe.err" >&2; fail "FFmpeg read nothing from the device"; }
 serve; stop_daemon TERM
 /usr/bin/python3 -B tools/e2e/device_reserve.py project "$BUNDLE/project.json"
 mkdir -p "$FM_WORK/rec"
 serve --allow-capture 1 --record-program "$FM_WORK/rec/show.mkv" --record-on-start --record-track Desk=strip:1 --record-track-codec pcm --allow-record-strip 1
 until_ok 150 "sound of the device" report "r['state'] == 'playing'"
 parec --raw --format=float32le --rate=48000 --channels=2 --device=fm_desk.monitor >"$FM_WORK/monitor.f32" 2>/dev/null & PIDS="$PIDS $!"
-sleep 12; report "print('  1,024 frames:', r) or 950 <= r['device_delivery_frames'] <= 1300" || fail "the report does not name a delivery of 1,024 frames"
+sleep 12; delivery 1024
 report "True" || fail "no report"; cp "$FM_WORK/body" "$FM_WORK/first.json"
 piece 2048
 # The change itself may cost a part of one delivery. After that nothing may be missing.
 sleep 8; report "True" || fail "no report after the change"; cp "$FM_WORK/body" "$FM_WORK/changed.json"
-sleep 12; report "print('  2,048 frames:', r) or 1900 <= r['device_delivery_frames'] <= 2500" || fail "the report does not name a delivery of 2,048 frames"
+sleep 12; delivery 2048
 cp "$FM_WORK/body" "$FM_WORK/before.json"
 READER=$(pgrep -P "$DAEMON" -f 'freemix-desktop|parec|pulse' | head -1); [ -n "$READER" ] || fail "no reader of the device was found"
 echo "  the reader: $(tr '\0' ' ' <"/proc/$READER/cmdline" | cut -c1-120)"
