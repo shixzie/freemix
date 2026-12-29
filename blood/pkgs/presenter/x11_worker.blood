@@ -35,6 +35,8 @@ priv struct X11Tale {
     at: u64 = 0
     closed_at: [u64; 2] = [0u64; 2]
     vast: Option<freemix.io.X11Rect> = .None
+    /// The displays whose mode an output has asked for.
+    holds: Vec<X11Hold> = []
 }
 
 /// Serves the outputs until `X11Desk.finish`, and looks for the server again after a loss: a desktop that starts anew
@@ -65,6 +67,8 @@ pub fn x11_stage_worker(seat: X11Seat)
         // Not on the bell: each picture of the show rings it.
         for _ in 0..20 { if !X11Desk.finished() { std.sys.Clock.sleep(std.time.millis(50)) } }
     }
+    // With the server the modes are gone too.
+    if tale.lost.is_none() { x11_say_left(tale.holds) }
 }
 
 // Not at the start: there the daemon says it, and may refuse to go on.
@@ -95,6 +99,7 @@ priv fn x11_session(seat: X11Seat, patience: u64, mut tale: X11Tale, mut known: 
     let c = freemix.io.x11_display(seat.screen, freemix.devices.x11_permission_in(seat.authority, seat.display))
     c.known = known.clone()
     c.faces = tale.faces.clone()
+    x11_reopen(mut tale.holds)
     // The windows, the memory and the wish to stay awake end with the connection.
     let ended = try x11_serve(port, patience, mut c, mut hands, mut tale)
     known = c.known.clone()
@@ -115,20 +120,21 @@ priv fn x11_serve(port: freemix.devices.PipewirePort, patience: u64, mut c: free
     while !X11Desk.finished() {
         let now = std.sys.Clock.now()
         if c.stage == .Ready {
-            x11_obey(mut c, mut hands, now)?
+            x11_obey(mut c, mut hands, mut tale, now)?
             if now >= checked + X11_SECOND_NS { checked = now; c.check(); x11_say_back(mut tale, now) }
         }
         let sent = x11_send(port, mut c)?
         if sent || !c.waiting() || c.answers != answers {
             heard = now
             answers = c.answers
-        } else if now > heard + (if tale.up { X11_ANSWER_NS } else { patience }) { fail X11Trouble.NoAnswer }
+        } else if now > heard + (if c.turning() { X11_TURN_NS } else if tale.up { X11_ANSWER_NS } else { patience }) { fail X11Trouble.NoAnswer }
         let rows = [freemix.devices.PipewireWait { fd: port.number(), write: c.outbox.len() > 0 },
             freemix.devices.PipewireWait { fd: bell }].to_vec()
         freemix.devices.pipewire_wait(mut rows, if bell < 0 { 5 } else { 250 }) catch { _ => fail X11Trouble.Broken }
         if rows[1].readable { let _ = freemix.devices.pipewire_signals(bell) }
         if rows[0].readable || rows[0].closed { x11_hear(port, mut c, mut hands, mut tale, now)? }
     }
+    x11_leave(port, mut c, mut hands, mut tale)?
 }
 
 priv fn x11_hear(port: freemix.devices.PipewirePort, mut c: freemix.io.X11Display, mut hands: [X11Hand; 2], mut tale: X11Tale, now: u64)
@@ -159,7 +165,7 @@ priv fn x11_hear(port: freemix.devices.PipewirePort, mut c: freemix.io.X11Displa
             if c.vast is .Some(r) { std.sys.Stdio.eprintln("freemixd: a monitor of ${r.width}x${r.height} is larger than a display output can be") }
         }
         x11_say_kept(mut tale, c)
-        X11Desk.report(.Up(c.displays.clone()))
+        X11Desk.report(.Up(x11_told(c.displays, tale.holds)))
         tale.up = true
         tale.ever = true
         x11_say_back(mut tale, now)
@@ -195,9 +201,10 @@ priv fn x11_send(port: freemix.devices.PipewirePort, mut c: freemix.io.X11Displa
     }
 }
 
-// One turn of orders: black first, then the windows, then the pictures.
-priv fn x11_obey(mut c: freemix.io.X11Display, mut hands: [X11Hand; 2], now: u64)
-    needs { X11Desk, freemix.devices.PipewireSys } fails { X11Trouble } {
+// One turn of orders: black first, then the windows, then the pictures. A mode comes last, with the black window over the
+// display; the window follows once the server has told of the change.
+priv fn x11_obey(mut c: freemix.io.X11Display, mut hands: [X11Hand; 2], mut tale: X11Tale, now: u64)
+    needs { X11Desk, freemix.devices.PipewireSys, std.sys.Stdio } fails { X11Trouble } {
     let orders = X11Desk.orders([!c.busy(0), !c.busy(1)])
     for i in 0..2 {
         // Before it moves: a picture for one display is never seen on another. A new window is black by itself.
@@ -236,6 +243,7 @@ priv fn x11_obey(mut c: freemix.io.X11Display, mut hands: [X11Hand; 2], now: u64
         if !hands[i].offered && c.shares(i) && !c.busy(i) { x11_offer(mut c, mut hands[i], i, size)? }
         if orders.pictures[i].take() is .Some(picture) { x11_show(mut c, mut hands[i], i, size, move picture) }
     }
+    if x11_modes(mut c, mut tale.holds, orders.targets, orders.modes, now, false) { X11Desk.report(.Up(x11_told(c.displays, tale.holds))) }
 }
 
 // Without memory to share, the requests carry the pictures.
