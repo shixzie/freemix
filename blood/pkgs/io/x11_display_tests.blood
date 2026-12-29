@@ -464,6 +464,25 @@ test "x11 display: mirrored monitors that cannot be told apart keep their ids wi
             assert xdt_mirror(mut c, a, b, [])? == ids
         }
     }
+    // A third one of a kind without numbers is not the one whose cable is out.
+    let (c, more) = (xdt_ready(true)?, xdt_edid(0, "A", ""))
+    let _ = xdt_mirror(mut c, .Some(more.clone()), .Some(more.clone()), [])?
+    assert xdt_mirror(mut c, .None, .Some(more.clone()), more)? == ["edid:DEL-41114-0@A", "edid:DEL-41114-0@B", "edid:DEL-41114-0@C"].to_vec()
+}
+
+test "x11 display: a monitor on two cables keeps its id and its name with either of them out" {
+    let c = xdt_ready(true)?
+    let own = xdt_edid(4711, "DELL U2720Q", "")
+    let id = "edid:DEL-41114-4711"
+    // The EDID is that of the first socket.
+    let wall = |one: u8, two: u8| -> Vec<XdtCable> { [XdtCable { name: "A", cables: [one, two], edid: if one == 0 { own.clone() } else { [] } }] }
+    for (one, two) in [(0u8, 0u8), (1, 0), (0, 0), (0, 1), (1, 0), (0, 0)] {
+        assert xdt_cables(mut c, wall(one, two))? == [id.clone()].to_vec() && c.displays[0].name == "DELL U2720Q (A)" && c.kept.is_empty()
+    }
+    assert xdt_cables(mut c, wall(1, 1))?.is_empty()
+    assert xdt_cables(mut c, wall(1, 0))? == [id.clone()].to_vec()
+    // Another monitor in the first socket says nothing about itself. The cable that is out is the second one's.
+    assert xdt_cables(mut c, [XdtCable { name: "A", cables: [0, 1], edid: [] }])? == ["x11:A"].to_vec()
 }
 
 test "x11 display: a monitor larger than any picture that a display takes is not listed, the others are" {
