@@ -113,6 +113,10 @@ pub enum DisplayModeNote {
     Held
     /// The mode before could not be written down on the server, so nobody could give it back after a crash.
     Unrecorded
+    /// These two stand with an output that takes the display as it is. An earlier show ended without giving the display its own
+    /// mode back: FreeMix has done so at this start, or the display is still in the mode that was left.
+    Returned
+    Leftover
     /// These four say why a display offers no other mode: turned, scaled, a part or a mirror of another one, or no way
     /// to ask for it.
     Rotated
@@ -131,6 +135,8 @@ pub fn DisplayModeNote.as_str(n: DisplayModeNote) -> str {
         .Changed => "changed",
         .Held => "held",
         .Unrecorded => "unrecorded",
+        .Returned => "returned",
+        .Leftover => "leftover",
         .Rotated => "rotated",
         .Scaled => "scaled",
         .Shared => "shared",
@@ -140,6 +146,9 @@ pub fn DisplayModeNote.as_str(n: DisplayModeNote) -> str {
 
 /// The wish is met.
 priv fn DisplayModeNote.holds(n: DisplayModeNote) -> bool { n == .Set || n == .Found }
+
+/// About a mode that an earlier show had left, and not about a wish.
+priv fn DisplayModeNote.gives(n: DisplayModeNote) -> bool { n == .Returned || n == .Leftover }
 
 /// The display offers no other mode.
 priv fn DisplayModeNote.fixes(n: DisplayModeNote) -> bool { n == .Rotated || n == .Scaled || n == .Shared || n == .Fixed }
@@ -635,7 +644,8 @@ pub struct DisplayInfo {
     /// Why there is one mode only, or what became of the last wish, and the mode before FreeMix set this one.
     pub note: Option<DisplayModeNote> = .None
     pub before: Option<DisplayMode> = .None
-    /// With `before`: the mode that a show had left on the display when it ended without giving the old one back.
+    /// The mode that a show had left on the display when it ended without giving the old one back. With `before` and without
+    /// a note it still stands there, and the start of this show has not come to it yet.
     pub left: Option<DisplayMode> = .None
 }
 
@@ -681,7 +691,10 @@ priv struct ModeAnswer {
 
 priv fn DisplayInfo.answer(info: DisplayInfo, request: ModeRequest) -> ModeAnswer {
     let now = info.current_mode
-    let .Exact { mode: requested } = request else { return ModeAnswer { mode: now } }
+    let .Exact { mode: requested } = request else {
+        if info.note is .Some(n) && n.gives() { return ModeAnswer { mode: now, note: .Some(n), before: info.before, left: info.left } }
+        return ModeAnswer { mode: now }
+    }
     let .Some(wanted) = info.supports(requested) else {
         let why = info.fixed() ?? .Absent
         return ModeAnswer { mode: now, fallback: true, note: .Some(why) }
@@ -689,7 +702,7 @@ priv fn DisplayInfo.answer(info: DisplayInfo, request: ModeRequest) -> ModeAnswe
     if !info.sets_modes { return ModeAnswer { mode: wanted } }
     let met = wanted == now
     // Between a change and the word about it the two do not fit together for a moment.
-    let note: Option<DisplayModeNote> = if info.note is .Some(n) && n.holds() == met && !(met && n.fixes()) { .Some(n) } else { .None }
+    let note: Option<DisplayModeNote> = if info.note is .Some(n) && !n.gives() && n.holds() == met && !(met && n.fixes()) { .Some(n) } else { .None }
     let ours = note == .Some(.Set)
     ModeAnswer { mode: now, fallback: !met, wanted: .Some(wanted), note, before: if ours { info.before } else { .None }, left: if ours { info.left } else { .None } }
 }
@@ -717,9 +730,9 @@ pub struct ActiveDisplay {
     /// The mode that the stage has to set, if the output wants another than the current one or insists on that.
     pub wanted: Option<DisplayMode> = .None
     pub mode_note: Option<DisplayModeNote> = .None
-    /// With `.Set`, the mode before it.
+    /// With `.Set` and `.Leftover`, the display's own mode.
     pub mode_before: Option<DisplayMode> = .None
-    /// With `mode_before`: what an earlier show had left on the display when it ended without giving that back.
+    /// With `.Set`, `.Returned` and `.Leftover`: what an earlier show had left there when it ended without giving the own mode back.
     pub mode_left: Option<DisplayMode> = .None
 }
 

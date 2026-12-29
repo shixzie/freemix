@@ -1231,9 +1231,14 @@ Protocol 2.42 makes fullscreen display outputs project configuration
   desktop during the show, or the display went when the mode was set and came
   back with another; not set again before the next edit), `Held` (another
   program looks after the display), `Unrecorded` (the mode before cannot be
-  written down on the X server), `Rotated`, `Scaled`, `Shared` (a part or a mirror of another
-  display) or `Fixed` (no way to change it). A display of the inventory may have
-  `mode_fixed` with one of the last four: why it offers its current mode only.
+  written down on the X server). An output with the current mode may have
+  `Returned` for a minute (an earlier show ended and had left `mode_left`; the
+  daemon has given the display its own mode back at its start) or `Leftover`
+  (that was refused or undone, and `mode_before` is the display's own mode).
+  The last four are about the display: `Rotated`, `Scaled`, `Shared` (a part or
+  a mirror of another display) or `Fixed` (no way to change it). A display of
+  the inventory may have `mode_fixed` with one of these: why it offers its
+  current mode only.
   All of these are left out when there is nothing to say.
 - `display_inventory_request` (`request_id`) is a read-only query. It names
   the server's displays, so it needs the `edit_project` permission (as

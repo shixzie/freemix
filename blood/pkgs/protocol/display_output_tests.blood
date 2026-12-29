@@ -101,6 +101,10 @@ test "display modes on the wire: a row and an inventory say why, an older text w
     row.mode_left = .Some(mode)
     validate_display_signals([row])?
     assert std.json.decode<DisplaySignalStatus>(std.json.encode(row))? == row
+    for note in [DisplayModeNote.Returned, .Leftover] {
+        row.mode_note = .Some(note)
+        assert std.json.decode<DisplaySignalStatus>(std.json.encode(row))? == row
+    }
     row.mode_left = .Some(DisplayMode { width: 0, ..mode })
     assert (try validate_display_signals([row])).is_err()
     row.mode_left = .None

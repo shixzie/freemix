@@ -6,10 +6,19 @@ namespace freemix.ui
 pub fn display_mode_words(row: freemix.protocol.DisplaySignalStatus) -> Option<GuideText> {
     let .Some(note) = row.mode_note else { return .None }
     let .Active { mode, .. } = row.signal else { return .None }
-    if note != .Set { return .Some(display_note_words(note)) }
+    let (size, rate) = ("${mode.width}x${mode.height}", display_rate(mode))
+    if note == .Returned && row.mode_left is .Some(stood) {
+        let (left, was) = ("${stood.width}x${stood.height}", display_rate(stood))
+        return .Some(guide_text("The display has its own mode back: ${size} at ${rate} Hz; a show that ended without giving it back had left ${left} at ${was} Hz",
+            "La pantalla vuelve a tener su propio modo: ${size} a ${rate} Hz; un programa que terminó sin devolverlo había dejado ${left} a ${was} Hz"))
+    }
+    if note != .Set && note != .Leftover { return .Some(display_note_words(note)) }
     let .Some(first) = row.mode_before else { return .None }
-    let (size, before) = ("${mode.width}x${mode.height}", "${first.width}x${first.height}")
-    let (rate, old) = (display_rate(mode), display_rate(first))
+    let (before, old) = ("${first.width}x${first.height}", display_rate(first))
+    if note == .Leftover {
+        return .Some(guide_text("The display is still in the mode of a show that ended without giving its own back: ${size} at ${rate} Hz (its own is ${before} at ${old} Hz). INSTALL.md says how to put it back",
+            "La pantalla sigue en el modo de un programa que terminó sin devolver el suyo: ${size} a ${rate} Hz (el suyo es ${before} a ${old} Hz). INSTALL.md dice cómo devolverlo"))
+    }
     if row.mode_left is .Some(stood) {
         let (left, was) = ("${stood.width}x${stood.height}", display_rate(stood))
         return .Some(guide_text("Display mode set by FreeMix: ${size} at ${rate} Hz (was ${before} at ${old} Hz; a show that ended without giving it back had left ${left} at ${was} Hz)",
@@ -44,6 +53,9 @@ pub fn display_note_words(note: freemix.protocol.DisplayModeNote) -> GuideText {
             "No se pone el modo elegido: otro programa se ocupa de esta pantalla"),
         .Unrecorded => guide_text("The chosen mode is not set: the desktop keeps no note of the mode before it",
             "No se pone el modo elegido: el escritorio no guarda nota del modo anterior"),
+        .Returned => guide_text("The display has its own mode back", "La pantalla vuelve a tener su propio modo"),
+        .Leftover => guide_text("The display is still in the mode that an earlier show had left",
+            "La pantalla sigue en el modo que dejó un programa anterior"),
         .Rotated => guide_text("This display is rotated: FreeMix does not change its mode",
             "Esta pantalla está girada: FreeMix no cambia su modo"),
         .Scaled => guide_text("This display is scaled: FreeMix does not change its mode",

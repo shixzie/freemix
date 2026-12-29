@@ -517,9 +517,14 @@ modes are not offered.
 
 Before it sets a mode, FreeMix writes the display's own one down on the X
 server, in a property of the root window (`_FREEMIX_MODE:` and the ID of the
-display). After a crash the next daemon that sets a mode there reads it, says
-so in the row, and gives the display its own mode back at the end. If the
-server does not keep the note, no mode is set.
+display). If the server does not keep the note, no mode is set. After a crash
+the next daemon that uses the displays of that desktop reads it, also if its
+outputs are on `mode=current` or on other displays. It gives the display its
+own mode back once, at the start and before any output opens, and the row says
+so for a minute (`mode_note` `returned`). If that is refused, or the desktop
+undoes it, the row says `leftover`, and nothing is tried again before the next
+start. An output that wants an exact mode there gets it instead, and the
+display its own at the end.
 
 If the desktop changes the mode during the show, or if the display goes for a
 moment when its mode is set and comes back with another, FreeMix leaves it so

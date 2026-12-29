@@ -87,6 +87,8 @@ pub enum X11Link {
 priv struct X11Board {
     link: X11Link = .Opening
     lanes: [X11Lane; 2] = [X11Lane {}, X11Lane {}]
+    /// The outputs of the show have their displays, or there are none.
+    decided: bool = false
     finished: bool = false
 }
 
@@ -102,6 +104,10 @@ pub shareable service X11Desk default X11Desk.Off {
     fn blank(output: u64)
     /// For the worker. A picture is handed out only for an output whose last one is done.
     fn orders(free: [bool; 2]) -> X11Orders
+    /// Every output was aimed at the display that it fills, if that is there.
+    fn decide()
+    /// The displays and modes that the outputs want first, once that is so.
+    fn decided() -> Option<X11Orders>
     /// Gives the memory of a picture back.
     fn done(output: u64, move bytes: Vec<u8>)
     /// The server has drawn that many more.
@@ -123,6 +129,8 @@ pub layer X11Desk.Off: X11Desk {
     }
     fn blank(output: u64) {}
     fn orders(free: [bool; 2]) -> X11Orders { X11Orders {} }
+    fn decide() {}
+    fn decided() -> Option<X11Orders> { .None }
     fn done(output: u64, move _bytes: Vec<u8>) {}
     fn confirm(output: u64, pictures: u64) {}
     fn landed(output: u64) -> u64 { 0 }
@@ -173,6 +181,11 @@ pub layer X11Desk.Live(on: bool): X11Desk needs { freemix.devices.PipewireSys } 
         freemix.devices.pipewire_signal(ringer)
     }
     fn orders(free: [bool; 2]) -> X11Orders { board.with { mut b => board_orders(mut b, free) } }
+    fn decide() {
+        let first = board.with { mut b => board_decide(mut b) }
+        if first { freemix.devices.pipewire_signal(ringer) }
+    }
+    fn decided() -> Option<X11Orders> { board.with { mut b => board_decided(b) } }
     fn done(output: u64, move bytes: Vec<u8>) { board.with { mut b => { b.lanes[output].spare = move bytes } } }
     fn confirm(output: u64, pictures: u64) { board.with { mut b => { b.lanes[output].landed += pictures } } }
     fn landed(output: u64) -> u64 { board.with { mut b => if output < 2 { b.lanes[output].landed } else { 0u64 } } }
@@ -202,6 +215,24 @@ priv fn board_aim(mut b: X11Board, output: u64, display: freemix.io.DisplayId, m
         board_drop(mut b, output)
     }
     true
+}
+
+// Without a list of displays nothing could be aimed.
+priv fn board_decide(mut b: X11Board) -> bool {
+    let up = b.link is .Up(_)
+    if b.decided || !up { return false }
+    b.decided = true
+    true
+}
+
+priv fn board_decided(b: X11Board) -> Option<X11Orders> {
+    if !b.decided { return .None }
+    let out = X11Orders {}
+    for i in 0..2 {
+        out.targets[i] = b.lanes[i].target.clone()
+        out.modes[i] = b.lanes[i].mode
+    }
+    .Some(move out)
 }
 
 priv fn board_spare(mut b: X11Board, output: u64) -> Option<Vec<u8>> {
@@ -272,6 +303,7 @@ pub layer Stage.X11(on: bool): Stage needs { Stage, X11Desk } {
     }
     fn blank(output: u64) { if on { X11Desk.blank(output) } else { Stage.blank(output) } }
     fn landed(output: u64) -> Option<u64> { if on { .Some(X11Desk.landed(output)) } else { Stage.landed(output) } }
+    fn decided() { if on { X11Desk.decide() } else { Stage.decided() } }
     fn pump() -> bool { if on { false } else { Stage.pump() } }
     fn end() { if on { for i in 0..2 { X11Desk.release(i) } } else { Stage.end() } }
 }

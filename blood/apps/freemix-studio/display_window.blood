@@ -227,7 +227,7 @@ priv fn public_screen(view: freemix.studio_admin.OutputView, number: u64, lang: 
                     let color = "    ·    ${hdr.token()}"
                     let note = if freemix.ui.display_mode_words(s) is .Some(said) { "    ·    ${said.pick(lang)}" } else { "" }
                     if whole || note.is_empty() { "${picture}${size}${color}${note}" }
-                    else if s.mode_note == .Some(.Set) { "${picture}${note}" } else { "${picture}${size}${note}" }
+                    else if s.mode_note == .Some(.Set) || s.mode_note == .Some(.Returned) || s.mode_note == .Some(.Leftover) { "${picture}${note}" } else { "${picture}${size}${note}" }
                 },
             }
             let label = if s.overridden { "Override" } else { "Display" }

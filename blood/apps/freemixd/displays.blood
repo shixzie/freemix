@@ -190,6 +190,8 @@ priv fn wire_mode_note(note: freemix.io.DisplayModeNote) -> freemix.protocol.Dis
         .Changed => .Changed,
         .Held => .Held,
         .Unrecorded => .Unrecorded,
+        .Returned => .Returned,
+        .Leftover => .Leftover,
         .Rotated => .Rotated,
         .Scaled => .Scaled,
         .Shared => .Shared,

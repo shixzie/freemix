@@ -5,7 +5,8 @@ namespace freemix.presenter
 //
 // The server does not undo a mode when a client ends, so the mode before is written down on the server itself before it is
 // changed, and the note is taken away when the display has its own mode again: see `pkgs/io/x11_record.blood`. A new
-// connection and the next daemon after a crash read it there. Where it cannot be written, no mode is set.
+// connection and the next daemon after a crash read it there. Where it cannot be written, no mode is set. What a crash has left
+// is given back at the start, before an output opens, whether or not an output of the new show wants that display.
 
 /// So long an output may be without its display, as with a loose cable or two outputs that change places, before the display
 /// gets its own mode back.
@@ -16,10 +17,28 @@ priv const X11_LEAVE_NS: u64 = 3_000_000_000
 priv const X11_TURN_NS: u64 = 15_000_000_000
 /// A display that goes so soon after its mode was set went because of it.
 priv const X11_DROP_NS: u64 = 10_000_000_000
+/// So long the row of an output says that its display got its own mode back at the start.
+priv const X11_GIVEN_NS: u64 = 60_000_000_000
 /// How often a mode is asked for if the server has news about the monitors each time.
 priv const X11_TRIES: u64 = 3
 
-/// One display that an output wants, or has changed.
+/// What an earlier show had left on a display, and becomes of it at the start of this one.
+@derive(Copy, Eq, Show)
+priv enum X11Gift {
+    No
+    /// Its own mode is to be given back.
+    Owed
+    /// It has it again, and `given` says since when.
+    Given
+    /// The mode that was left stands there still: the server refused the own one, or the desktop has taken it away again.
+    /// Once is enough, so nobody asks a second time. The record stays, for the next start.
+    Kept
+}
+
+@derive(Copy, Eq, Show)
+priv struct X11Given { own: freemix.io.DisplayMode, left: freemix.io.DisplayMode, at: u64 }
+
+/// One display that an output wants, or has changed, or that an earlier show has left changed.
 priv struct X11Hold {
     id: freemix.io.DisplayId
     name: str
@@ -53,6 +72,10 @@ priv struct X11Hold {
     read: bool = false
     /// Another program had the display, and was looked for once more.
     looked: bool = false
+    /// An output wants a mode here, or did when the display was last seen.
+    wished: bool = true
+    gift: X11Gift = .No
+    given: Option<X11Given> = .None
 }
 
 /// On a new connection nothing is on its way, and it may be another server.
@@ -62,14 +85,18 @@ priv fn x11_reopen(mut holds: Vec<X11Hold>) {
         holds[i].opened = false
         holds[i].read = false
         holds[i].looked = false
+        // The connection ended while the display was given its own mode.
+        if holds[i].gift == .Owed && holds[i].trying.is_some() { holds[i].stuck = true }
     }
 }
 
 /// Something has to be put back, on a display that is there.
 priv fn x11_owes(holds: [X11Hold]) -> bool { holds.any { h => !h.away && !h.stuck && (h.before.is_some() || h.trying.is_some()) } }
 
-/// The displays with what there is to say about their modes.
-priv fn x11_told(displays: [freemix.io.DisplayInfo], holds: [X11Hold]) -> Vec<freemix.io.DisplayInfo> {
+/// The displays with what there is to say about their modes. `left` is what an earlier show has written down, as long as
+/// nobody has done anything about it.
+priv fn x11_told(displays: [freemix.io.DisplayInfo], holds: [X11Hold], left: [(freemix.io.DisplayId, freemix.io.X11Record)])
+    -> Vec<freemix.io.DisplayInfo> {
     let out: Vec<freemix.io.DisplayInfo> = displays.to_vec()
     for i in 0..out.len() {
         for h in holds {
@@ -77,6 +104,14 @@ priv fn x11_told(displays: [freemix.io.DisplayInfo], holds: [X11Hold]) -> Vec<fr
             out[i].note = h.note
             out[i].before = h.before
             out[i].left = h.left
+            if h.note.is_some() { continue }
+            if h.gift == .Kept { out[i].note = .Some(.Leftover) }
+            if h.gift == .Given && h.given is .Some(g) { out[i].note = .Some(.Returned); out[i].left = .Some(g.left) }
+        }
+        for (id, record) in left {
+            if id != out[i].id || !record.stands(out[i].current_mode) { continue }
+            out[i].before = .Some(record.own)
+            out[i].left = .Some(out[i].current_mode)
         }
     }
     out
@@ -109,7 +144,7 @@ priv fn x11_modes(mut c: freemix.io.X11Display, mut holds: Vec<X11Hold>, targets
             if c.settled() { holds[k].opened = true; c.open_record(holds[k].id) }
             continue
         }
-        let old = holds[k].note
+        let (old, gift) = (holds[k].note, holds[k].gift)
         if holds[k].read { hold_review(mut holds[k], has, own, now) }
         else {
             holds[k].read = true
@@ -118,11 +153,13 @@ priv fn x11_modes(mut c: freemix.io.X11Display, mut holds: Vec<X11Hold>, targets
         let taken = false
         let wish: Option<freemix.io.DisplayMode> = .None
         for i in 0..2 { if targets[i] == .Some(holds[k].id.clone()) { taken = true; wish = wishes[i] } }
+        holds[k].wished = wish.is_some()
         holds[k].idle = if taken { 0 } else if holds[k].idle == 0 { now } else { holds[k].idle }
         let over = taken || leaving || now >= holds[k].idle + X11_LINGER_NS
         if c.settled() { hold_wish(mut holds[k], mut c, has, wish, over) }
+        hold_gift(mut holds[k], has, now)
         if c.settled() { hold_write(holds[k], mut c) }
-        if holds[k].note != old { fresh = true }
+        if holds[k].note != old || holds[k].gift != gift { fresh = true }
     }
     // One that was let go and owes nothing.
     for h in holds { if h.done() { c.release_record(h.id) } }
@@ -130,7 +167,35 @@ priv fn x11_modes(mut c: freemix.io.X11Display, mut holds: Vec<X11Hold>, targets
     fresh
 }
 
-priv fn X11Hold.done(h: X11Hold) -> bool { h.idle != 0 && h.asked.is_none() && h.before.is_none() && h.trying.is_none() }
+priv fn X11Hold.done(h: X11Hold) -> bool {
+    !h.wished && h.asked.is_none() && h.before.is_none() && h.trying.is_none() && (h.gift == .No || h.gift == .Kept)
+}
+
+// What became of a mode that an earlier show had left. After the first look nothing is owed any more if the record is gone, or
+// another program has the display.
+priv fn hold_gift(mut h: X11Hold, has: freemix.io.DisplayMode, now: u64) needs { std.sys.Stdio } {
+    match h.gift {
+        .No => (),
+        .Owed => if h.stuck && h.before is .Some(own) { hold_keep(mut h, own, has) } else if h.before.is_none() && h.trying.is_none() { h.gift = .No },
+        .Given => {
+            let .Some(g) = h.given else { h.gift = .No; return }
+            if now >= g.at + X11_GIVEN_NS || has != g.own && has != g.left { h.gift = .No; return }
+            if has == g.own { return }
+            // The desktop has taken it away again. The next start may try once more, so it is written down again.
+            h.mode = .Some(g.left)
+            h.before = .Some(g.own)
+            h.left = .Some(g.left)
+            h.stuck = true
+            hold_keep(mut h, g.own, g.left)
+        },
+        .Kept => if h.before.is_none() { h.gift = .No },
+    }
+}
+
+priv fn hold_keep(mut h: X11Hold, own: freemix.io.DisplayMode, left: freemix.io.DisplayMode) needs { std.sys.Stdio } {
+    h.gift = .Kept
+    std.sys.Stdio.eprintln("freemixd: display ${h.name} is still in the mode ${left.words()}, which a show that ended without giving it back had left; its own is ${own.words()}. INSTALL.md says how to put it back with xrandr")
+}
 
 // The display is not listed. One that goes when its mode is set, as some televisions do, comes back with the mode that the
 // desktop gives it, and would go again with the next one.
@@ -158,7 +223,10 @@ priv fn hold_adopt(mut h: X11Hold, has: freemix.io.DisplayMode, holder: freemix.
         h.room = r.room
         if !known {
             h.left = .Some(has)
-            std.sys.Stdio.eprintln("freemixd: display ${h.name}: a show that ended without giving it back had left the mode ${has.words()}; the display's own is ${r.own.words()}")
+            // A mode that is given back at once has its line when that is done.
+            if h.gift == .No {
+                std.sys.Stdio.eprintln("freemixd: display ${h.name}: a show that ended without giving it back had left the mode ${has.words()}; the display's own is ${r.own.words()}")
+            }
         }
         if trying is .Some(want) && want != r.own {
             if want == has { h.asked = .None; std.sys.Stdio.eprintln("freemixd: display ${h.name}: mode set to ${want.words()}, was ${r.own.words()}") }
@@ -175,6 +243,8 @@ priv fn hold_adopt(mut h: X11Hold, has: freemix.io.DisplayMode, holder: freemix.
         return
     }
     if trying is .Some(want) {
+        // It was given back all the same.
+        if h.gift == .Owed && want == has { hold_set(mut h, want, .None, now); return }
         if h.before != .Some(want) {
             if want == has { h.asked = .None } else { hold_cut(mut h, want) }
         }
@@ -242,7 +312,12 @@ priv fn hold_set(mut h: X11Hold, want: freemix.io.DisplayMode, room: Option<free
     h.tries = 0
     h.stuck = false
     if h.before == .Some(want) {
-        std.sys.Stdio.eprintln("freemixd: display ${h.name}: mode set back to ${want.words()}")
+        if h.gift == .Owed {
+            let left = h.left ?? old
+            std.sys.Stdio.eprintln("freemixd: display ${h.name}: given back ${want.words()}; a show that ended without giving it back had left ${left.words()}")
+            h.gift = .Given
+            h.given = .Some(X11Given { own: want, left, at: now })
+        } else { std.sys.Stdio.eprintln("freemixd: display ${h.name}: mode set back to ${want.words()}") }
         hold_forget(mut h)
         return
     }
@@ -279,6 +354,9 @@ priv fn hold_wish(mut h: X11Hold, mut c: freemix.io.X11Display, has: freemix.io.
     if wish is .Some(want) {
         if h.asked != wish {
             h.note = .None
+            // From here on it is the wish that counts, and the way back is asked for again after it.
+            if h.gift == .Kept { h.stuck = false }
+            h.gift = .No
             if want == has {
                 h.asked = wish
                 h.note = if h.mode.is_some() { .Some(.Set) } else { .Some(.Found) }
@@ -360,8 +438,8 @@ priv fn x11_leave(port: freemix.devices.PipewirePort, mut c: freemix.io.X11Displ
     let nobody: [Option<freemix.io.DisplayId>; 2] = [.None, .None]
     let nothing: [Option<freemix.io.DisplayMode>; 2] = [.None, .None]
     let until = std.sys.Clock.now() + X11_LEAVE_NS
-    // Once more, also where it was refused during the show.
-    for i in 0..tale.holds.len() { tale.holds[i].stuck = false }
+    // Once more, also where it was refused during the show. Not what an earlier show had left: that had its one try.
+    for i in 0..tale.holds.len() { if tale.holds[i].gift == .No { tale.holds[i].stuck = false } }
     while c.stage == .Ready && (x11_owes(tale.holds) || c.keeping()) {
         let now = std.sys.Clock.now()
         if now >= until { return }
@@ -376,8 +454,10 @@ priv fn x11_leave(port: freemix.devices.PipewirePort, mut c: freemix.io.X11Displ
 /// What could not be put back, for whoever wonders about the desktop.
 priv fn x11_say_left(holds: [X11Hold]) needs { std.sys.Stdio } {
     for h in holds {
+        // That was said at the start.
+        if h.gift == .Kept { continue }
         if h.mode is .Some(set) && h.before is .Some(old) {
-            std.sys.Stdio.eprintln("freemixd: display ${h.name} keeps the mode ${set.words()} of the show; its own is ${old.words()}. The next show that sets its mode gives it back")
+            std.sys.Stdio.eprintln("freemixd: display ${h.name} keeps the mode ${set.words()} of the show; its own is ${old.words()}. The next daemon that uses the displays of this desktop gives it back")
         }
     }
 }

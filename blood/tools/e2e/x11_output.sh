@@ -146,6 +146,19 @@ for next in 1024x576@50 800x450@25; do
     ! noted || fail "the note outlives the mode after a crash"
 done
 pass "after a crash the next show names the display's own mode, whatever it wants itself, and gives it back"
+for wish in "--display-output display=index:0,source=program" --display-presenter; do
+    seated --display-output display=index:0,source=program,mode=1024x576@50
+    turned "the show that crashes" fm50
+    kill -KILL "$DAEMON"; wait "$DAEMON" 2>/dev/null || true; DAEMON=""
+    seated $wish
+    turned "after a crash, $wish" "$OWN"
+    grep -q "given back 1600x600; a show that ended without giving it back had left 1024x576 at 50 Hz" "$LOG" || fail "after a crash, $wish: the log does not say what was given back"
+    [ "$wish" = --display-presenter ] || until_display "after a crash, $wish" 1 "r['mode'].startswith('1600x600@') and r['mode_note'] == 'returned' and r['mode_left'] == '1024x576@50000' and not r['mode_fallback']"
+    n=0; while noted; do n=$((n + 1)); [ $n -lt 50 ] || fail "after a crash, $wish: the note stays"; sleep 0.1; done
+    ends "after a crash, $wish"
+    turned "after a crash and a show, $wish" "$OWN"
+done
+pass "after a crash a start gives the display its own mode back, though no output wants a mode there"
 
 # ---- Two displays.
 two_monitors

@@ -839,7 +839,8 @@ pub struct DisplayOutputStatus {
 }
 
 /// What there is to say about the mode of a display. `Set` and `Found` go with a mode that is as wished, `Absent` to
-/// `Unrecorded` with one that is not, and the last four say why a display offers no other.
+/// `Unrecorded` with one that is not. `Returned` and `Leftover` go with an output that takes the display as it is: an earlier
+/// show had left another mode there. The last four say why a display offers no other.
 @derive(Copy, Eq, Hash, Show, std.Json)
 pub enum DisplayModeNote {
     Set,
@@ -850,6 +851,8 @@ pub enum DisplayModeNote {
     Changed,
     Held,
     Unrecorded,
+    Returned,
+    Leftover,
     Rotated,
     Scaled,
     Shared,
@@ -866,6 +869,8 @@ pub fn DisplayModeNote.token(note: DisplayModeNote) -> str {
         .Changed => "changed",
         .Held => "held",
         .Unrecorded => "unrecorded",
+        .Returned => "returned",
+        .Leftover => "leftover",
         .Rotated => "rotated",
         .Scaled => "scaled",
         .Shared => "shared",

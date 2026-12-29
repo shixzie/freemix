@@ -816,6 +816,14 @@ test "display modes: a stage that sets modes is believed about the current one, 
     // An output that takes the display as it is has nothing to say and wants nothing.
     let plain = look(d, .Current)
     assert plain.wanted.is_none() && plain.mode_note.is_none() && !plain.mode_fallback
+    // Unless an earlier show had left another mode there. That says nothing about a wish.
+    for note in [DisplayModeNote.Returned, .Leftover] {
+        d.note = .Some(note)
+        let taken = look(d, .Current)
+        assert taken.mode_note == .Some(note) && taken.mode_before == .Some(large) && taken.mode_left == .Some(half) && !taken.mode_fallback && taken.wanted.is_none()
+        for wish in [small, large] { assert look(d, .Exact { mode: wish }).mode_note.is_none() }
+    }
+    d.note = .Some(.Refused)
     // Not offered: because of the display, or because of the wish.
     assert look(d, .Exact { mode: DisplayMode.new(800, 600, 60_000) }).mode_note == .Some(.Absent)
     d.note = .Some(.Rotated)

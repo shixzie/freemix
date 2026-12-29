@@ -224,16 +224,23 @@ from a terminal of that desktop, or use the service of your own session, after
 Without them freemixd refuses to start and names the reason. With
 `--display-presenter-if-available` it starts anyway, without the displays.
 
-An output saved with an exact mode sets that mode on its display and puts the old one back
-at the end of the show. An output with the current mode changes nothing. If freemixd is
-killed or crashes, the display stays in the mode of the show. Start freemixd again on the
-same desktop with the same project: it finds the display's own mode, which it had written
-down on the X server, says so in the output's row, and gives it back when that show ends.
-A show whose output has the current mode does not.
+An output saved with an exact mode sets that mode on its display and puts the
+old one back at the end of the show. An output with the current mode sets none.
+If freemixd is killed or crashes, the display stays in the mode of the show.
+Start freemixd again on the same desktop: before its first output opens it
+gives the display its own mode back, which it had written down on the X server,
+whatever the outputs of the new show are. The log says so:
 
-The note ends with the X server. If that was restarted too and a display still has a wrong
-mode, or if no other show follows, put it back in the settings of the desktop, or with the
-name of the socket from `xrandr`:
+    freemixd: display DP-1: given back 3840x2160 at 60 Hz; a show that ended without giving it back had left 1920x1080 at 50 Hz
+
+If the new show wants an exact mode on that display, it is set instead, and the
+display gets its own mode back when that show ends. A start without any option
+for display outputs does not look at the displays.
+
+FreeMix tries once. If the desktop refuses or undoes it, the row of the output
+and the log say that the display is still in the mode that was left. The note
+also ends with the X server. In both cases put the mode back in the settings of
+the desktop, or with the name of the socket from `xrandr`:
 
     xrandr --output DP-1 --mode 3840x2160 --rate 60
 

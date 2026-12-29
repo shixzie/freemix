@@ -20,6 +20,15 @@ test "display modes: the list has a sentence below its rows, with a Spanish and 
         row.mode_left = .Some(freemix.protocol.DisplayMode { refresh_millihertz: 25_000, ..mode })
         assert cli_translate(display_mode_sentences([row]), "es") == "display 2  Modo puesto por FreeMix: 1920x1080 a 50 Hz (antes 3840x2160 a 60 Hz; un programa que terminó sin devolverlo había dejado 1920x1080 a 25 Hz)\n"
         assert arabic.contains(freemix.catalog.catalog_id("cli", "Display mode set by FreeMix: {size} at {rate} Hz (was {before} at {old} Hz; a show that ended without giving it back had left {left} at {was} Hz)"))
+        row.mode_note = .Some(.Returned)
+        assert cli_translate(display_mode_sentences([row]), "es") == "display 2  La pantalla vuelve a tener su propio modo: 1920x1080 a 50 Hz; un programa que terminó sin devolverlo había dejado 1920x1080 a 25 Hz\n"
+        row.mode_note = .Some(.Leftover)
+        assert cli_translate(display_mode_sentences([row]), "es") == "display 2  La pantalla sigue en el modo de un programa que terminó sin devolver el suyo: 1920x1080 a 50 Hz (el suyo es 3840x2160 a 60 Hz). INSTALL.md dice cómo devolverlo\n"
+        for words in ["The display has its own mode back: {size} at {rate} Hz; a show that ended without giving it back had left {left} at {was} Hz",
+            "The display is still in the mode of a show that ended without giving its own back: {size} at {rate} Hz (its own is {before} at {old} Hz). INSTALL.md says how to put it back"] {
+            assert arabic.contains(freemix.catalog.catalog_id("cli", words))
+        }
+        for note in [freemix.protocol.DisplayModeNote.Returned, .Leftover] { assert arabic.contains(freemix.catalog.catalog_id("cli", freemix.ui.display_note_words(note).en)) }
         for note in [freemix.protocol.DisplayModeNote.Found, .Absent, .Beside, .Refused, .Changed, .Held, .Unrecorded, .Rotated, .Scaled, .Shared, .Fixed] {
             row.mode_note = .Some(note)
             let words = freemix.ui.display_note_words(note)

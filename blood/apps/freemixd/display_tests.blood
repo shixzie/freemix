@@ -101,6 +101,7 @@ test "display: the row of an output has the note about its mode and the mode bef
     let http = report_display(row)
     assert http.mode_note == .Some("set") && http.mode_before == .Some("3840x2160@60000") && http.mode_left == .Some("1920x1080@25000") && http.mode == .Some("1920x1080@50000")
     for (note, word) in [(freemix.io.DisplayModeNote.Found, "found"), (.Absent, "absent"), (.Beside, "beside"), (.Refused, "refused"), (.Changed, "changed"), (.Held, "held"), (.Unrecorded, "unrecorded"),
+        (.Returned, "returned"), (.Leftover, "leftover"),
         (.Rotated, "rotated"), (.Scaled, "scaled"), (.Shared, "shared"), (.Fixed, "fixed")] { assert note.as_str() == word && wire_mode_note(note).token() == word }
 }
 

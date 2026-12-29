@@ -37983,6 +37983,22 @@ msgctxt "cli.5654230ca34e"
 msgid "The chosen mode is not set: the desktop keeps no note of the mode before it"
 msgstr "لم يُضبط الوضع المختار: لا يحتفظ سطح المكتب بملاحظة عن الوضع السابق"
 
+msgctxt "cli.a7e6bf69d942"
+msgid "The display has its own mode back: {size} at {rate} Hz; a show that ended without giving it back had left {left} at {was} Hz"
+msgstr "عادت الشاشة إلى وضعها: {size} عند {rate} Hz؛ وعرض انتهى دون إعادته ترك {left} عند {was} Hz"
+
+msgctxt "cli.5dea31ec9710"
+msgid "The display is still in the mode of a show that ended without giving its own back: {size} at {rate} Hz (its own is {before} at {old} Hz). INSTALL.md says how to put it back"
+msgstr "ما زالت الشاشة في وضع عرض انتهى دون إعادة وضعها: {size} عند {rate} Hz (وضعها هو {before} عند {old} Hz). يشرح INSTALL.md كيفية إعادته"
+
+msgctxt "cli.72f99c3176bd"
+msgid "The display has its own mode back"
+msgstr "عادت الشاشة إلى وضعها"
+
+msgctxt "cli.766d27ee9ec5"
+msgid "The display is still in the mode that an earlier show had left"
+msgstr "ما زالت الشاشة في الوضع الذي تركه عرض سابق"
+
 msgctxt "cli.b6db80ab4b06"
 msgid "The display does not offer the chosen mode"
 msgstr "لا توفر الشاشة الوضع المختار"
@@ -38034,6 +38050,22 @@ msgstr "لم يُضبط الوضع المختار: برنامج آخر يتول�
 msgctxt "studio.5654230ca34e"
 msgid "The chosen mode is not set: the desktop keeps no note of the mode before it"
 msgstr "لم يُضبط الوضع المختار: لا يحتفظ سطح المكتب بملاحظة عن الوضع السابق"
+
+msgctxt "studio.a7e6bf69d942"
+msgid "The display has its own mode back: {size} at {rate} Hz; a show that ended without giving it back had left {left} at {was} Hz"
+msgstr "عادت الشاشة إلى وضعها: {size} عند {rate} Hz؛ وعرض انتهى دون إعادته ترك {left} عند {was} Hz"
+
+msgctxt "studio.5dea31ec9710"
+msgid "The display is still in the mode of a show that ended without giving its own back: {size} at {rate} Hz (its own is {before} at {old} Hz). INSTALL.md says how to put it back"
+msgstr "ما زالت الشاشة في وضع عرض انتهى دون إعادة وضعها: {size} عند {rate} Hz (وضعها هو {before} عند {old} Hz). يشرح INSTALL.md كيفية إعادته"
+
+msgctxt "studio.72f99c3176bd"
+msgid "The display has its own mode back"
+msgstr "عادت الشاشة إلى وضعها"
+
+msgctxt "studio.766d27ee9ec5"
+msgid "The display is still in the mode that an earlier show had left"
+msgstr "ما زالت الشاشة في الوضع الذي تركه عرض سابق"
 
 msgctxt "studio.b6db80ab4b06"
 msgid "The display does not offer the chosen mode"

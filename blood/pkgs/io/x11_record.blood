@@ -46,6 +46,55 @@ priv struct X11Paper {
     written: bool = false
 }
 
+/// What is written down about one display, as a start finds it.
+priv struct X11Peek {
+    id: DisplayId
+    record: Option<X11Record> = .None
+    owned: bool = false
+    busy: bool = true
+}
+
+/// Looks for what an earlier show has written down about the displays that are listed now. Nothing is taken over and nothing
+/// is written. `leftovers` has the answer once `keeping` is over.
+pub fn X11Display.peek_records(mut c: X11Display) {
+    c.peeks = c.displays.map { d => X11Peek { id: d.id.clone() } }
+    // Only if the name has a number already: one that was never written down gets none by this.
+    for k in 0..c.peeks.len() { c.ask_name(.PeekName(k), 16, x11_record_name(c.peeks[k].id), 1) }
+}
+
+/// The displays with something written down about them, unless a program that lives looks after them.
+pub fn X11Display.leftovers(c: X11Display) -> Vec<(DisplayId, X11Record)> {
+    let out: Vec<(DisplayId, X11Record)> = []
+    for p in c.peeks {
+        if p.owned || p.busy { continue }
+        if p.record is .Some(r) && c.displays.any({ d => d.id == p.id }) { out.push((p.id.clone(), r)) }
+    }
+    out
+}
+
+/// A display in that mode still has what the show of this record has set. In any other mode somebody has changed it since, and
+/// the record is of no use any more.
+pub fn X11Record.stands(r: X11Record, now: DisplayMode) -> bool { now != r.own && (r.set == now || r.held == .Some(now)) }
+
+priv fn X11Display.peeked(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, size: u64) fails { X11Fault } {
+    match ask {
+        .PeekName(k) => {
+            let atom = if wrong { 0 } else { std.bytes.load_u32_le(c.inbox, 8) }
+            if atom == 0 { c.peeks[k].busy = false; return }
+            c.ask_words(.PeekOwner(k), 23, 0, [atom])
+            c.ask_words(.Peek(k), 20, 0, [c.root, atom, 0, 0, 64])
+        },
+        .PeekOwner(k) => c.peeks[k].owned = wrong || std.bytes.load_u32_le(c.inbox, 8) != 0,
+        .Peek(k) => {
+            c.peeks[k].busy = false
+            c.peeks[k].record = if wrong { .None } else { x11_record(c.inbox[0..size]) }
+        },
+        _ => fail X11Fault.Malformed,
+    }
+}
+
+priv fn x11_record_name(id: DisplayId) -> str { "_FREEMIX_MODE:${id.value}" }
+
 priv fn X11Display.paper(c: X11Display, id: DisplayId) -> Option<u64> {
     for k in 0..c.papers.len() { if c.papers[k].id == id { return .Some(k) } }
     .None
@@ -66,7 +115,7 @@ pub fn X11Display.open_record(mut c: X11Display, id: DisplayId) {
         c.keeper = own
     }
     c.papers[k].busy = true
-    if c.papers[k].atom == 0 { c.ask_name(.Paper(k), 16, "_FREEMIX_MODE:${id.value}") } else { c.ask_words(.Owner(k), 23, 0, [c.papers[k].atom]) }
+    if c.papers[k].atom == 0 { c.ask_name(.Paper(k), 16, x11_record_name(id)) } else { c.ask_words(.Owner(k), 23, 0, [c.papers[k].atom]) }
 }
 
 pub fn X11Display.holder(c: X11Display, id: DisplayId) -> X11Holder { if c.paper(id) is .Some(k) { c.papers[k].holder } else { .Unknown } }
@@ -74,7 +123,7 @@ pub fn X11Display.holder(c: X11Display, id: DisplayId) -> X11Holder { if c.paper
 pub fn X11Display.record(c: X11Display, id: DisplayId) -> Option<X11Record> { if c.paper(id) is .Some(k) { c.papers[k].record } else { .None } }
 
 /// A record is being read or written.
-pub fn X11Display.keeping(c: X11Display) -> bool { c.papers.any { p => p.busy } }
+pub fn X11Display.keeping(c: X11Display) -> bool { (c.papers.any { p => p.busy }) || (c.peeks.any { p => p.busy }) }
 
 /// Writes the record, or takes it away, and reads it again: a server that does not keep it makes the holder `Failed`.
 pub fn X11Display.write_record(mut c: X11Display, id: DisplayId, record: Option<X11Record>) {

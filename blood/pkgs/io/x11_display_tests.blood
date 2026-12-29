@@ -983,3 +983,32 @@ test "x11 record: what a crash has left is read, another owner is told apart, an
     xdt_paper(mut c, 0, ours, words[0..12])?
     assert c.record(id).is_none()
 }
+
+test "x11 record: a start looks for what a show has left without taking anything over, and leaves a living owner alone" {
+    for (owner, count) in [(0u32, 1u64), (0x999, 0)] {
+        let c = xdt_ready(true)?
+        let first = c.displays[0].id.clone()
+        c.peek_records()
+        // InternAtom, only if the name has a number.
+        let sent = xdt_requests(c.outbox)
+        assert c.keeping() && sent.len() == c.displays.len() && sent[0].0 == 16 && sent[0].1 == 1 && c.leftovers().is_empty()
+        c.outbox.clear()
+        for k in 0..sent.len() { c.inbox.push_bytes(x11t_reply(0, c.asked[k].0, [if k == 0 { 0x200u32 } else { 0 }], [])) }
+        c.advance()?
+        // Of the others there was never a record. Of this one: who has it, and what it says.
+        assert xdt_requests(c.outbox) == [(23u8, 0u8, 8u64), (20, 0, 24)].to_vec()
+        assert xdt_words(c.outbox, 4, 1) == [0x200u32].to_vec() && xdt_words(c.outbox, 12, 5) == [0x50fu32, 0x200, 0, 0, 64].to_vec()
+        let data: Vec<u8> = []
+        for word in xdt_record().words() { data.push_u32_le(word) }
+        c.inbox.push_bytes(x11t_reply(0, c.asked[0].0, [owner], []))
+        c.inbox.push_bytes(x11t_reply(32, c.asked[1].0, [6, 0, 13], data))
+        c.outbox.clear()
+        c.advance()?
+        let found = c.leftovers()
+        assert !c.keeping() && c.settled() && c.outbox.is_empty() && c.keeper == 0 && found.len() == count
+        assert count == 0 || found[0].0 == first && found[0].1 == xdt_record()
+    }
+    // What still stands there: the mode that was set, or the one before it if the show ended between the two.
+    let r = xdt_record()
+    assert r.stands(r.set) && r.stands(DisplayMode.new(1920, 1080, 50_000)) && !r.stands(r.own) && !r.stands(DisplayMode.new(1280, 720, 50_000))
+}

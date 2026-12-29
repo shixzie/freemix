@@ -161,6 +161,7 @@ priv layer DiagnosticStage(path: str): freemix.presenter.Stage, DisplayProbe nee
     fn blank(output: u64) { probe_blank(state, output) }
     fn sample(output: u64) -> Option<DisplaySample> { probe_sample(state, output) }
     fn landed(output: u64) -> Option<u64> { .None }
+    fn decided() {}
     fn pump() -> bool { false }
     fn end() { state.with { mut wall => wall = TestWall {} } }
 }
@@ -184,6 +185,7 @@ priv layer ChosenStage(path: Option<str>): freemix.presenter.Stage, DisplayProbe
     fn blank(output: u64) { if path.is_some() { probe_blank(state, output) } else { freemix.presenter.Stage.blank(output) } }
     fn sample(output: u64) -> Option<DisplaySample> { if path.is_some() { probe_sample(state, output) } else { .None } }
     fn landed(output: u64) -> Option<u64> { if path.is_some() { .None } else { freemix.presenter.Stage.landed(output) } }
+    fn decided() { if path.is_none() { freemix.presenter.Stage.decided() } }
     fn pump() -> bool { if path.is_some() { false } else { freemix.presenter.Stage.pump() } }
     fn end() { if path.is_some() { state.with { mut wall => wall = TestWall {} } } else { freemix.presenter.Stage.end() } }
 }

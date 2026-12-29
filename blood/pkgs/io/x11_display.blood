@@ -51,6 +51,10 @@ priv enum X11DisplayAsk {
     Owner(u64)
     Claimed(u64)
     Record(u64)
+    /// The same at a start, without taking the display over.
+    PeekName(u64)
+    PeekOwner(u64)
+    Peek(u64)
     /// What has no answer unless it is refused.
     Keep
     /// The segment that was offered.
@@ -200,6 +204,7 @@ pub struct X11Display {
     lines: Vec<(DisplayId, u64)> = []
     /// What is written down on the server about the displays, and the window that owns it.
     papers: Vec<X11Paper> = []
+    peeks: Vec<X11Peek> = []
     keeper: u32 = 0
     tile: u32 = 0
     present: Vec<X11Known> = []
@@ -260,13 +265,13 @@ priv fn X11Display.ask_words(mut c: X11Display, ask: X11DisplayAsk, opcode: u8, 
     c.asked.push((c.sequence, ask))
 }
 
-priv fn X11Display.ask_name(mut c: X11Display, ask: X11DisplayAsk, opcode: u8, name: str) {
+priv fn X11Display.ask_name(mut c: X11Display, ask: X11DisplayAsk, opcode: u8, name: str, detail: u8 = 0) {
     let body: Vec<u8> = []
     body.push_u16_le(name.len().to_u16())
     body.push_u16_le(0)
     body.push_bytes(std.bytes.of_str(name))
     x11_pad(mut body)
-    c.tell(opcode, 0, body)
+    c.tell(opcode, detail, body)
     c.asked.push((c.sequence, ask))
 }
 
@@ -432,6 +437,7 @@ priv fn X11Display.answer(mut c: X11Display, wrong: bool, size: u64) fails { X11
         .Turn => c.end_turn(if wrong { 3 } else { c.inbox[1] }),
         .Keep => if !wrong { fail X11Fault.Malformed },
         .Paper(_) | .Owner(_) | .Claimed(_) | .Record(_) => c.recorded(ask, wrong, size)?,
+        .PeekName(_) | .PeekOwner(_) | .Peek(_) => c.peeked(ask, wrong, size)?,
         .Drawn(w) => {
             if wrong || c.windows[w].pending == 0 { fail X11Fault.Unsupported }
             c.windows[w].pending -= 1
