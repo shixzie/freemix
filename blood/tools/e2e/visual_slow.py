@@ -173,6 +173,22 @@ def take_away(d):
     need(look_at(d)["look"]["sent"] == first, "the scene is still drawn, so nothing can wait")
 
 
+def back_on_air(d):
+    """In one step, see the head of visual_slow.sh. A refused one has drawn nothing, so it can be tried again."""
+    end, key = time.monotonic() + 15, None
+    while d.program() != 50:
+        if key is None:
+            d.serial += 1
+            key = f"back-{d.port}-{d.serial}"
+        status, raw = d.http("POST", "/api/switch/transition", dict(kind="fade", input=50, duration_ms=33, idempotency_key=key))
+        # 503 can also mean that it is still being done: the same key asks for that one again.
+        need(status in (200, 409, 503), (status, raw[:200]))
+        if status == 409:
+            key = None
+        need(time.monotonic() < end, f"the scene did not go back on the air: {status} {raw[:200]}")
+        time.sleep(0.1)
+
+
 def waiting_edit(d, shader):
     take_away(d)
     save(shader, solid(SKIPPED))
@@ -189,7 +205,7 @@ def waiting_edit(d, shader):
     save(shader, solid(NEW))
     until(d, lambda r: r["look"]["notice"] == WAITS, "the corrected edit does not wait")
     away = frame_now(d)
-    d.cut(50)
+    back_on_air(d)
     rows = until(d, lambda r: r["look"]["reloads"] == 1, "the edit was not used on the air")
     need(not rows["look"]["notice"] and rows["look"]["refused"] == 1, f"wrong end of the edit: {rows}")
     time.sleep(2)
@@ -230,6 +246,8 @@ def judge_slow(raw, at):
     back = late.index("effect") if "effect" in late else len(late)
     need(late[back:].count("effect") >= 25, "the effect did not come back on the air")
     need(back >= 50, f"shown again after {back} pictures, before 50 were in time")
+    gaps = late[back:].count("plain")
+    need(gaps <= 3, f"{gaps} plain pictures after it came back: it flickers")
     calm = names(raw, at["before"], at["back"], CENTRES[1], dict(plain=PLAIN, effect=CALM))
     need(calm.count("effect") + calm.count("plain") == len(calm), "the layer beside it showed something else")
     need(calm.count("effect") >= len(calm) * 0.9, f"the effect beside it had {calm.count('effect')} of {len(calm)} pictures")

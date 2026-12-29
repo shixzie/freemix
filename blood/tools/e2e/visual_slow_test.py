@@ -55,7 +55,18 @@ class Judge(unittest.TestCase):
     def test_an_effect_that_comes_back_too_early(self):
         for n in range(230, 255):
             paint(self.raw, n, 0, v.HEAVY)
-        self.refuse(v.judge_slow, SLOW, "after 30 pictures")
+        self.refuse(v.judge_slow, SLOW, "shown again after 30 pictures")
+
+    def test_a_return_that_flickers(self):
+        for n in range(256, 320, 2):
+            paint(self.raw, n, 0, v.PLAIN)
+        self.refuse(v.judge_slow, SLOW, "32 plain pictures after it came back")
+
+    def test_three_plain_pictures_after_the_return_are_allowed(self):
+        for n in (260, 280, 300):
+            paint(self.raw, n, 0, v.PLAIN)
+        with contextlib.redirect_stdout(io.StringIO()):
+            v.judge_slow(self.raw, SLOW)
 
     def test_the_effect_beside_it_suffers(self):
         for n in range(100, 150):
