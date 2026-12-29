@@ -226,14 +226,15 @@ test "url transports: a playlist waits for its reader, so nothing of it is lost"
         assert drain(id, 1920, 1)?.ticks == 1
         // Nothing of it may be lost. How soon it comes is the machine's matter, so a tick without a picture costs only time.
         let ticks: u64 = 0
-        let until = std.sys.Clock.now() + 120_000 * NS_PER_MS
+        let until = std.sys.Clock.now() + 60_000 * NS_PER_MS
         let away = false
         while ticks < 120 && std.sys.Clock.now() < until && !(Sources.status(id)?.state is .Failed { .. }) {
             ticks += pace(id, 1)?.ticks
             if ticks < 60 || away { continue }
-            // For a second and more the source goes on and nobody reads. A live stream drops pictures then.
+            // For three seconds the source goes on and nobody reads. A stream's queue holds two seconds and then drops. This
+            // playlist is finished, so what is not held back comes as fast as FFmpeg decodes it, and fills the queue sooner.
             away = true
-            for _ in 0..100 {
+            for _ in 0..300 {
                 Sources.poll(0)
                 std.sys.Clock.sleep(std.time.millis(10))
             }
