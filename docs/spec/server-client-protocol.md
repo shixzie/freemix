@@ -6036,7 +6036,8 @@ implementation). Each part adds its sentence here when it lands.
   `select_preview` and `transition`, and changes no picture if Program names the
   source already. While an automatic transition runs, only the input that it goes
   to is accepted, without a change; any other, the one that it leaves too, is
-  refused with the field issue `transition_in_progress`, as while a T-bar is held.
+  refused with the field issue `transition_in_progress`. While a T-bar is held
+  every `take_input` is refused so.
   `desired_program` names the destination from the start of a transition, and
   `realized_program` changes when the transition swaps the pictures.
 
