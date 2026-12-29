@@ -36,7 +36,7 @@ priv fn su_faults(words: str, spanish: str, code: str, file: str) -> Vec<str> ne
 }
 
 /// An approval by somebody who has read the warning.
-priv fn su_approve(id: str) -> SocialAsk { SocialAsk { unchecked: true, ..pic_do("approve", id) } }
+priv fn su_approve(id: str) -> SocialAsk { SocialAsk { allow_unchecked_author: true, ..pic_do("approve", id) } }
 
 /// A start of the desk in which one message waits and one is approved. What `resume_social` said.
 priv fn su_start(launch: SocialLaunch) -> Option<Vec<str>> needs { Vetting, SocialDesk, std.sys.Fs, std.sys.Stdio } fails { SocialRefusal } {

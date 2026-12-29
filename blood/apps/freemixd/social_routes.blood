@@ -40,7 +40,7 @@ priv fn social_status(refusal: SocialRefusal) -> u16 {
 }
 
 /// For whoever wrote the program that asked. The codes alone say what is wrong, not that there is a way on.
-priv const SOCIAL_UNAWARE: str = "The saved list of blocked authors is not loaded, and this author may be on it. Nothing was approved. To approve the message all the same, send the field unchecked as true."
+priv const SOCIAL_UNAWARE: str = "The saved list of blocked authors is not loaded, and this author may be on it. Nothing was approved. To approve the message all the same, look at the author first, then send the field allow_unchecked_author as true."
 
 priv fn social_refused(refusal: SocialRefusal) -> http.Response {
     if refusal == .AuthorUnchecked { return social_json(social_status(refusal), "{\"refusal\":\"${refusal.token()}\",\"reason\":\"${SOCIAL_UNAWARE}\"}") }
@@ -102,11 +102,17 @@ priv fn social_button(op: str, label: str, csrf: str, row: Option<SocialRow>) ->
     let target: str = ""
     let aware: str = ""
     if row is .Some(r) {
-        // Whoever presses it has read the warning, which stands above it: `social_unread_note`.
-        if op == "approve" && r.author_unchecked { aware = "<input type='hidden' name='unchecked' value='1'>" }
+        // `social_approve` says so on the button.
+        if op == "approve" && r.author_unchecked { aware = "<input type='hidden' name='allow_unchecked_author' value='1'>" }
         target = "<input type='hidden' name='platform' value='${social_esc(r.platform)}'><input type='hidden' name='source' value='${social_esc(r.source)}'><input type='hidden' name='message' value='${social_esc(r.message)}'>"
     }
     "<form method='post' action='/social/action?lang=${social_tr("en", "es")}'><input type='hidden' name='csrf' value='${csrf}'><input type='hidden' name='op' value='${op}'>${aware}${target}<button data-guide='social.${op}'>${label}</button></form>"
+}
+
+/// Beside every message of an unread list stands the same warning, so it is soon read past. The button is what a hand goes for.
+priv fn social_approve(row: SocialRow, csrf: str) -> str {
+    let label = if row.author_unchecked { social_tr("Approve, author not checked", "Aprobar sin comprobar al autor") } else { social_tr("Approve", "Aprobar") }
+    social_button("approve", label, csrf, .Some(row.clone()))
 }
 
 priv fn social_blocked_item(row: SocialBlockedRow, csrf: str) -> str {
@@ -139,7 +145,7 @@ priv fn social_page(view: SocialView, csrf: str, live: bool) -> str {
     out.push("<h2>${social_tr("Waiting (${view.waiting})", "En espera (${view.waiting})")}</h2>")
     if view.pending.is_empty() { out.push("<p>${social_tr("No messages are waiting.", "No hay mensajes en espera.")}</p>") }
     for row in view.pending {
-        let buttons = social_button("approve", social_tr("Approve", "Aprobar"), csrf, .Some(row.clone()))
+        let buttons = social_approve(row, csrf)
         buttons.push(social_button("reject", social_tr("Reject", "Rechazar"), csrf, .Some(row.clone())))
         buttons.push(social_button("block", social_tr("Block author", "Bloquear autor"), csrf, .Some(row.clone())))
         out.push(social_article(row, buttons))
@@ -239,7 +245,7 @@ priv fn social_marked(req: http.Request, path: str, key: Vec<u8>, tls: bool, lan
         let ask = SocialAsk {
             op: freemix.api.form_field(form, "op") ?? "", platform: freemix.api.form_field(form, "platform") ?? ""
             source: freemix.api.form_field(form, "source") ?? "", message: freemix.api.form_field(form, "message") ?? ""
-            author: freemix.api.form_field(form, "author") ?? "", unchecked: freemix.api.form_field(form, "unchecked") == .Some("1")
+            author: freemix.api.form_field(form, "author") ?? "", allow_unchecked_author: freemix.api.form_field(form, "allow_unchecked_author") == .Some("1")
         }
         match (try SocialDesk.act(who, ask, social_ms())) {
             .Ok(_) => return social_guard(http.Response.empty(303).with_header("Location", "${SOCIAL_PAGE}?lang=${lang}"))

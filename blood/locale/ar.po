@@ -5839,6 +5839,10 @@ msgctxt "web.f9b0fca31b03"
 msgid "Messages that were rejected or hidden before may wait here again, because that was noted in the file that was not loaded."
 msgstr "قد تعود إلى الانتظار رسائل رُفضت أو أُخفيت من قبل، لأن ذلك كان مسجلًا في الملف الذي لم يُحمَّل."
 
+msgctxt "web.8b2ccd3e3e77"
+msgid "Approve, author not checked"
+msgstr "موافقة دون التحقق من الكاتب"
+
 msgctxt "web.6dc8f1a45c4d"
 msgid "The saved list of blocked authors is not loaded, and this author may be on it. Go back and read the warning beside the message."
 msgstr "قائمة الكتّاب المحظورين المحفوظة غير محمَّلة، وقد يكون هذا الكاتب فيها. ارجع واقرأ التحذير بجانب الرسالة."

@@ -47,8 +47,8 @@ pub struct SocialAsk {
     message: str = ""
     /// For `unblock` only, in place of `message`.
     author: str = ""
-    /// For `approve` only: the caller knows that the saved list of blocked authors is not loaded.
-    unchecked: bool = false
+    /// For `approve` only: the caller permits it although the saved list of blocked authors is not loaded.
+    allow_unchecked_author: bool = false
 }
 
 /// Redacted: codes and counts, never an address, chat name or server text.
@@ -464,10 +464,10 @@ priv fn social_unmark(mut m: SocialState, command: freemix.social.DeskCommand) {
     m.restored.retain { a => a.provider_id != provider_id || a.account_id != account_id || a.author_id != author_id }
 }
 
-/// An approval by somebody who has not said that the list of blocked authors is unread. The page's form says it, because the
-/// warning stands beside its button.
+/// An approval by somebody who has not permitted it for an author who may be on the unread list. The page's button says so
+/// itself and sends the permission.
 priv fn social_unaware(m: SocialState, command: freemix.social.DeskCommand, ask: SocialAsk) -> bool {
-    command is .Approve(_) && !ask.unchecked && m.older.unread.is_some()
+    command is .Approve(_) && !ask.allow_unchecked_author && m.older.unread.is_some()
 }
 
 pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
