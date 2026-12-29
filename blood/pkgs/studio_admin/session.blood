@@ -178,6 +178,8 @@ pub struct OutputView {
     pub mix_numbers: Vec<u8> = []
     pub secondary_mixes: Vec<freemix.protocol.WireSecondaryMixConfig> = []
     pub secondary_mix_states: Vec<freemix.protocol.WireSecondaryMixState> = []
+    /// Mix 1 in the same form. Only its buses, its T-bar and whether it goes to black: the rest is in `main_mix_busy`.
+    pub main_mix: Option<freemix.protocol.WireSecondaryMixState> = .None
     pub stingers: Vec<freemix.protocol.StingerStatus> = []
     pub mix_frame: u64 = 0
     pub show_rate: freemix.types.FrameRate = freemix.types.FPS_30
@@ -286,7 +288,8 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
     let online = s.phase == .Live && m.connection == .Ready && m.has_view
     let gate = freemix.ui.studio_gate(m)
     let secondary = freemix.ui.ControlGate.new(m.connection, m.has_view, m.permissions)
-    let run: Option<str> = match gate.control_refusal(.Transition) {
+    // Not a transition of Main: an output starts and stops in the middle of one.
+    let run: Option<str> = match secondary.control_refusal(.Transition) {
         .Some(reason) => .Some(freemix.ui.switching_refusal_text(reason)),
         .None => .None,
     }
@@ -339,6 +342,7 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         audio_buses: m.audio_buses.map { row => OutputChoice { id: row.id.value, name: row.name.clone() } },
         mix_numbers: m.mix_numbers.clone(), routes: m.logical_outputs.clone(), fade_settings: m.fade_settings.clone(), project_guides: m.project_guides.clone(),
         secondary_mixes: m.secondary_mixes.clone(), secondary_mix_states: m.secondary_mix_states.clone(),
+        main_mix: freemix.ui.studio_main_mix(m),
         stingers: m.stingers.clone(), mix_frame: m.mix_frame,
         show_rate: m.show_rate, playlist: m.playlist_status.clone(),
         main_mix_busy: m.main_mix_busy, main_stinger: m.main_stinger,
@@ -645,11 +649,10 @@ priv fn install(mut s: OutputSession, snapshot: freemix.protocol.SnapshotMessage
         m = move result.model
     }
     m = freemix.ui.update(m, .ConnectionChanged { status: .Ready, reconnect: .None, error: .None }).model
-    // An in-flight Main take must not block independent output commands
-    // or Stop. Main occupancy is reported separately.
+    // A take of Main that runs is reported separately. Its held T-bar stays:
+    // this desk can move it. What was realized has no news here and would stay.
     m.realized_program = m.program
     m.realized_preview = m.preview
-    m.desired_manual_transition = .Inactive
     m.realized_manual_transition = .Inactive
     if same {
         // The same daemon: keep its last report until the next one, about a second later.
@@ -813,6 +816,17 @@ priv fn receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
     }
 }
 
+// The main mix takes the T-bar commands of the others.
+priv fn bank_label(operation: freemix.protocol.BankCommand) -> str {
+    let main = match operation {
+        .SecondaryMixStartTBar { number, .. } | .SecondaryMixSetTBarPosition { number, .. }
+            | .SecondaryMixCommitTBar { number } | .SecondaryMixCancelTBar { number } => number.is_main(),
+        _ => false,
+    }
+    let text = operation.token().replace("_", " ")
+    if main { text.replace("secondary mix", "main mix") } else { text }
+}
+
 priv fn label_of(action: OutputAction) -> str {
     match action {
         .Record { slot, on } => if on { "Start recorder ${slot}" } else { "Stop recorder ${slot}" },
@@ -826,7 +840,7 @@ priv fn label_of(action: OutputAction) -> str {
         .Route { slot, config, .. } => if config is .Some(_) { "Save route ${slot.number}" } else { "Clear route ${slot.number}" },
         .FadeSetting { .. } => "Fade to Black setting",
         .ProjectGuides { .. } => "Project guides",
-        .Bank { operation, .. } => operation.token().replace("_", " "),
+        .Bank { operation, .. } => bank_label(operation),
         .Inputs { operation, .. } => operation.token().replace("_", " "),
         .SetEditLock { scope, locked, .. } => match scope {
             .Project => if locked { "Lock project" } else { "Unlock project" },

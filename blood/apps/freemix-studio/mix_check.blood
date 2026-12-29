@@ -18,9 +18,50 @@ priv fn mix_check_view() -> freemix.studio_admin.OutputView {
         inputs: [freemix.studio_admin.OutputChoice { id: 1, name: "One" }, freemix.studio_admin.OutputChoice { id: 2, name: "One" },
             freemix.studio_admin.OutputChoice { id: 5000000000, name: "Cortinilla" }],
         mix_numbers: [1, 5, 16], secondary_mixes: cfg.clone(), stingers: [slot],
+        main_mix: .Some(freemix.protocol.WireSecondaryMixState {
+            number: freemix.protocol.WireMixNumber { number: 1 }, program: .Some(a), preview: .Some(b) }),
         secondary_mix_states: cfg.map { m => freemix.protocol.WireSecondaryMixState {
             number: m.number, program: .Some(m.program), preview: m.preview } },
     }
+}
+
+/// Main comes first in the list and has its T-bar here, and nothing else.
+priv fn check_main_bar(mut b: Board, view: freemix.studio_admin.OutputView) -> bool needs { OutputKit, StudioWords } {
+    OutputKit.choose(b.mixes.bank, 0)
+    paint_board(mut b, view, 6)
+    if b.mixes.number != 1 || !b.mixes.program.text.contains("1 · One") || !b.mixes.progress.text.contains("Main") { return false }
+    // Set Preview, Cut, Auto, black and live, then Start T-bar.
+    for i in 0..5 { if OutputKit.enabled(b.mixes.buttons[i]) { return false } }
+    if !OutputKit.enabled(b.mixes.buttons[5]) || OutputKit.enabled(b.mixes.bar) || OutputKit.enabled(b.mixes.edit.save) { return false }
+    if read_mix_edit(b.mixes) != b.mixes.initial { return false }
+    pick_value(b.mixes.style, freemix.protocol.AutoTransitionKind.Wipe)
+    OutputKit.click(b.mixes.buttons[5], .None)
+    let begun = take_input(mut b, view, 6)
+    if begun.actions.len() != 1 { return false }
+    let .Bank { revision: 9, operation: .SecondaryMixStartTBar { number, kind: .Wipe } } = begun.actions[0] else { return false }
+    if !number.is_main() { return false }
+    let held = main_bar_view(3111)
+    paint_board(mut b, held, 6)
+    if !OutputKit.enabled(b.mixes.bar) || OutputKit.integer(b.mixes.bar) != 3111 || OutputKit.enabled(b.mixes.buttons[5]) { return false }
+    OutputKit.set_integer(b.mixes.bar, 7201)
+    if mix_button(mut b.mixes, held, MIX_POSITION, 6).is_some() { return false }
+    let .Some(request) = bar_request(b.mixes.hand) else { return false }
+    b.mixes.hand = BarHand {}
+    request.intent == .Move(7201) && request.hold.number == 1 && request.hold.position == 3111
+}
+
+/// The same show while the T-bar of Main is held there.
+priv fn main_bar_view(position: u32) -> freemix.studio_admin.OutputView {
+    let view = mix_check_view()
+    let .Some(held) = view.main_mix.clone() else { return view }
+    held.manual = true
+    held.kind = .Some(.Wipe)
+    held.destination = held.preview
+    held.numerator = position
+    held.denominator = 10_000
+    view.main_mix = .Some(move held)
+    view.main_mix_busy = true
+    view
 }
 
 priv fn check_live_pages(mut b: Board, view: freemix.studio_admin.OutputView) -> bool needs { OutputKit, StudioWords } {
@@ -50,7 +91,8 @@ priv fn check_live_pages(mut b: Board, view: freemix.studio_admin.OutputView) ->
     paint_board(mut b, manual, 6)
     if OutputKit.integer(b.mixes.bar) != 7201 { return false }
     b.mixes.hand = BarHand {}
-    OutputKit.choose(b.mixes.bank, 14)
+    if !check_main_bar(mut b, view) { return false }
+    OutputKit.choose(b.mixes.bank, 15)
     paint_board(mut b, view, 7)
     if OutputKit.enabled(b.mixes.bar) || OutputKit.enabled(b.mixes.buttons[0]) || OutputKit.enabled(b.mixes.buttons[1]) { return false }
     pick_value(b.mixes.source, "mix:5")

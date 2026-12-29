@@ -349,7 +349,11 @@ freemix-cli remote 127.0.0.1:PORT mix tbar-cancel 1
 ```
 
 An agent does the same with `mixes.tbarFinish` and `mixes.tbarCancel`.
-Studio's Mixes window shows only the T-bars of mixes 2 to 16.
+In Studio, open the page Secondary Mixes and choose Main, the first in its list. It then
+has the T-bar of Program: Start T-bar with the chosen effect, drag or use
+the keys of the T-Bar menu, then Commit or Cancel. It also takes over a
+T-bar that somebody else left. Preview, Cut and AUTO of Program are not on
+that page.
 
 The web page `/room` shows every held T-bar with its effect, its place
 and who moved it last: a control surface, a web page, an agent, Studio

@@ -417,7 +417,7 @@ priv fn guide_label_board(mut b: Board, l: freemix.ui.GuideLanguage) needs { Out
     }
     guide_refill(b.panel.routes.slot, guide_count("Slot", 1, 4), l)
     guide_refill(b.panel.screens.slot, guide_count("Display", 1, 2), l)
-    guide_refill(b.mixes.bank, guide_count("Mix", 2, 16), l)
+    guide_refill(b.mixes.bank, bank_names(), l)
     guide_refill(b.mixes.channel, guide_count("Key", 1, 8), l)
     guide_refill(b.mixes.mode, ["Preview and Program", "Output only"], l)
     guide_refill(b.stingers.slot, guide_count("Slot", 1, 8), l)

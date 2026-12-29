@@ -242,10 +242,18 @@ priv fn guide_gate(need: GuideNeed, view: freemix.studio_admin.OutputView, audio
     if view.busy { "Waiting for the last command." } else { "" }
 }
 
+/// What only Main refuses, or "".
+priv fn guide_main_reason(tag: i64, busy: bool) -> str {
+    if !takes_main(tag) { return "For Main, this page has only the T-bar." }
+    if tag == MIX_START && busy { freemix.ui.switching_refusal_text(.TransitionInFlight) } else { "" }
+}
+
 /// Why `take_operation` has nothing to send for an online, permitted session.
 priv fn guide_mix_reason(view: freemix.studio_admin.OutputView, tag: i64, take: MixTake) -> str {
     let .Some(state) = mix_state_at(view, take.number) else { return "This mix does not exist yet. Save its settings first." }
     let frames = "Enter 1 to 3600 frames."
+    let main = if state.number.is_main() { guide_main_reason(tag, view.main_mix_busy && !state.manual) } else { "" }
+    if !main.is_empty() { return main }
     if tag == MIX_BLACK || tag == MIX_LIVE {
         if state.fade_to_black.target_active == (tag == MIX_BLACK) {
             return if tag == MIX_BLACK { "This mix is already black or going there." } else { "This mix is already live." }

@@ -86,3 +86,27 @@ test "mix controls: groups refuse partial target lists, busy buses, unready slot
     v.edit_refusal = .Some("project locked")
     assert inspected_bank(v, .Some(slot_settings(v.stingers[0]))).is_none()
 }
+
+test "mix controls: Main takes its T-bar here and no other command" {
+    let v = mix_check_view()
+    let n = freemix.protocol.WireMixNumber { number: 1 }
+    let source = freemix.protocol.WireSecondaryMixSource.Input(freemix.protocol.WireInputId { value: 5000000000 })
+    let take = MixTake { number: 1, kind: .Wipe, duration: .Some(30), source: .Some(source), position: 4957 }
+    for tag in [MIX_PREVIEW, MIX_CUT, MIX_AUTO, MIX_BLACK, MIX_LIVE, MIX_POSITION, MIX_COMMIT, MIX_CANCEL] { assert take_operation(v, tag, take).is_none() }
+    assert take_operation(v, MIX_START, take) == .Some(.SecondaryMixStartTBar { number: n, kind: .Wipe })
+    v.main_mix_busy = true
+    assert take_operation(v, MIX_START, take).is_none()
+    assert guide_mix_reason(v, MIX_START, take) == freemix.ui.switching_refusal_text(.TransitionInFlight)
+    let held = main_bar_view(3111)
+    for tag in [MIX_START, MIX_PREVIEW, MIX_CUT, MIX_AUTO, MIX_BLACK, MIX_LIVE] { assert take_operation(held, tag, take).is_none() }
+    assert take_operation(held, MIX_POSITION, take) == .Some(.SecondaryMixSetTBarPosition { number: n,
+        position: freemix.protocol.ManualTransitionPosition { basis_points: 4957 } })
+    assert take_operation(held, MIX_COMMIT, take) == .Some(.SecondaryMixCommitTBar { number: n })
+    assert take_operation(held, MIX_CANCEL, take) == .Some(.SecondaryMixCancelTBar { number: n })
+    assert guide_mix_reason(held, MIX_CUT, take).starts_with("For Main") && guide_mix_reason(held, MIX_START, take).starts_with("Commit or cancel")
+    v.main_mix = .None
+    assert take_operation(v, MIX_START, take).is_none()
+    assert gt_known("Main is always there and has no saved buses.")
+    let names = bank_names()
+    assert names.len() == 16 && names[0] == "Main" && names[1] == "Mix 2" && names[15] == "Mix 16"
+}

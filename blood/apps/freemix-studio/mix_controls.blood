@@ -27,9 +27,13 @@ priv fn mix_config_at(view: freemix.studio_admin.OutputView, n: u8) -> Option<fr
 }
 
 priv fn mix_state_at(view: freemix.studio_admin.OutputView, n: u8) -> Option<freemix.protocol.WireSecondaryMixState> {
+    if n == 1 { return view.main_mix.clone() }
     for s in view.secondary_mix_states { if s.number.number == n { return .Some(s.clone()) } }
     .None
 }
+
+/// The commands of a T-bar. Main takes no other of this page: Cut, AUTO, Preview and black of Main are the switcher's.
+priv fn takes_main(tag: i64) -> bool { tag == MIX_START || tag == MIX_POSITION || tag == MIX_COMMIT || tag == MIX_CANCEL }
 
 priv fn stinger_at(view: freemix.studio_admin.OutputView, n: u8) -> Option<freemix.protocol.StingerStatus> {
     for row in view.stingers { if row.slot.number == n { return .Some(row) } }
@@ -84,6 +88,7 @@ priv fn take_operation(view: freemix.studio_admin.OutputView, tag: i64, take: Mi
     }
     let .Some(state) = mix_state_at(view, take.number) else { return .None }
     let number = state.number
+    if number.is_main() && (!takes_main(tag) || (tag == MIX_START && view.main_mix_busy)) { return .None }
     let kind = take.kind
     let duration_frames = take.duration ?? 0
     if tag == MIX_BLACK || tag == MIX_LIVE {
