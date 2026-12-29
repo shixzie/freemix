@@ -86,6 +86,9 @@ pub layer DeckQueue.Live: DeckQueue {
 /// Ends a conversion when the daemon stops.
 priv layer DeckStop: freemix.presentations.RenderStop needs { DeckQueue } { fn asked() -> bool { DeckQueue.closed() } }
 
+/// What the project says of slides that were drawn before is a stranger's word, like the deck itself.
+priv layer DeckTrial: freemix.presentations.DrawnTrial needs { Vetting } { fn refuse(bytes: [u8]) -> bool { Vetting.check(.Drawn, bytes).is_some() } }
+
 // ---------------------------------------------------------------- the worker
 
 priv struct DeckLook {
@@ -114,7 +117,7 @@ priv fn offer_deck(root: str, launch: DeckLaunch, grant: freemix.presentations.D
     if vet_grant(grant) is .Some(why) { return DeckQueue.offer(DeckFresh { input: launch.input, staged: .Err(why) }) }
     let budget = freemix.persistence.ImportBudget { available: freemix.live_sink.Volume.available(root) ?? 0, reserve: IMPORT_RESERVE_BYTES }
     let settings = freemix.presentations.PlayoutSettings { hold_frames: launch.hold_frames, include_hidden: launch.hidden }
-    let made = provide { DeckStop } {
+    let made = provide { DeckStop, DeckTrial } {
         try freemix.presentations.stage_drawn_presentation(root, grant, launch.pages, settings, budget, deck_scratch(), own)
     }
     match move made {

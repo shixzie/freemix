@@ -1,0 +1,125 @@
+namespace freemixd_main
+
+// What earlier recordings left, where the checker is told what to fail on.
+
+/// Fails if all of `words` are in one pack, and counts how often it is asked.
+priv layer LoJudge(words: Vec<str>, fault: freemix.vetting.VetFault): Vetting {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn check(kind: VetKind, bytes: [u8]) -> Option<freemix.vetting.VetFault> {
+        if kind != .Leftovers { return .None }
+        let _ = asked.fetch_add(1, .Relaxed)
+        if (words.all { word => freemix.vetting.vet_contains(bytes, word) }) { .Some(fault) } else { .None }
+    }
+    fn counts() -> VetCounts { VetCounts { tried: asked.load(.Relaxed) } }
+}
+
+priv fn lo_leaf(i: u64) -> str { "${freemix.record.SESSION_PREFIX}s${1000 + i}${freemix.record.SESSION_SUFFIX}" }
+
+priv fn lo_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? { out.push(entry.name.clone()) }
+    out.sort()
+    out
+}
+
+/// 150 sessions, two of them bad, and beside them a movie, a sheet and a text that are not asked about or are good.
+priv fn lo_fill() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in ["/rec", "/spare"] { std.sys.Fs.make_dir_all(dir)? }
+    for i in 0..150u64 { std.sys.Fs.write_atomic("/rec/${lo_leaf(i)}", std.bytes.of_str(if i == 70 { "BAD-A" } else if i == 71 { "BAD-B" } else { "note ${i}" }))? }
+    std.sys.Fs.write_atomic("/rec/program.mp4", b"BAD-A BAD-B")?
+    std.sys.Fs.write_atomic("/rec/readme.txt", b"BAD-A BAD-B")?
+    std.sys.Fs.write_atomic("/spare/cam.mp4${freemix.record.ARRIVAL_SUFFIX}", b"{}")?
+    lo_names("/rec")?
+}
+
+test "recording notes: the file that ends the checker is found among many and gets another name, and nothing else is touched" {
+    let dirs: Vec<str> = ["/rec", "/spare", "/missing"]
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let before = lo_fill()?
+        // An earlier one has the name already.
+        std.sys.Fs.write_atomic("/rec/${lo_leaf(70)}.refused", b"older")?
+        provide { LoJudge(["BAD-A"], .Crashed) } {
+            check_note_folders(dirs)?
+            // 151 notes in three packs, and the halves of the one with the bad file.
+            assert Vetting.counts().tried == 15
+            let said = std.sys.Stdio.CaptureControl.stderr_text()?
+            let to = "/rec/${lo_leaf(70)}.refused-2"
+            assert std.sys.Fs.read_text(to)? == "BAD-A" && std.sys.Fs.read_text("/rec/${lo_leaf(70)}.refused")? == "older"
+            assert said.contains("freemixd: recording notes: /rec/${lo_leaf(70)} made the checker fail; it is called ${to} now and is not used.")
+            let after = lo_names("/rec")?
+            for name in before { assert after.contains(name) == (name != lo_leaf(70)) }
+            assert after.len() == before.len() + 1 && lo_names("/spare")?.len() == 1
+            // Under that name no reader takes it, so the next start is quiet.
+            assert freemix.record.list_sessions("/rec").len() == 149
+            check_note_folders(dirs)?
+            assert std.sys.Stdio.CaptureControl.stderr_text()? == said
+        }
+    }
+}
+
+test "recording notes: two files that end the checker only together are both kept from their readers" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, LoJudge(["BAD-A", "BAD-B"], .Crashed) } {
+        let before = lo_fill()?
+        check_note_folders(["/rec"])?
+        let left = freemix.record.list_sessions("/rec")
+        // Some neighbours go with them, but never more than one pack, and nothing is lost.
+        for i in [70u64, 71] { assert std.sys.Fs.exists("/rec/${lo_leaf(i)}.refused")? && !std.sys.Fs.exists("/rec/${lo_leaf(i)}")? }
+        assert left.len() >= 150 - LEFT_NOTES && lo_names("/rec")?.len() == before.len()
+        check_note_folders(["/rec"])?
+        assert freemix.record.list_sessions("/rec") == left
+    }
+}
+
+test "recording notes: a checker without a verdict stops the start and touches nothing, and slow files cannot hold it up for ever" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let before = lo_fill()?
+        for fault in [freemix.vetting.VetFault.Starved, .Busy, .NoChecker] {
+            provide { LoJudge(["BAD-A"], fault) } {
+                assert (try check_note_folders(["/rec"])) is .Err(.Persistence { detail }) && detail.contains("could not be checked: ${fault.message()}")
+            }
+        }
+        assert lo_names("/rec")? == before
+        // Every file is slow. The start ends all the same, and none of them may be read.
+        provide { LoJudge([], .TooSlow) } {
+            check_note_folders(["/rec"])?
+            assert Vetting.counts().tried == LEFT_BUDGET / LEFT_SLOW
+        }
+        assert freemix.record.list_sessions("/rec").is_empty() && lo_names("/rec")?.len() == before.len()
+        let said = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert said.contains("took the checker too long; it is called") && said.contains("was not tried, because others had used up the time for it; it is called")
+    }
+}
+
+test "recording notes: files that are slow only together are read, and none gets another name" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let before = lo_fill()?
+        provide { LoJudge(["BAD-A", "BAD-B"], .TooSlow) } { check_note_folders(["/rec"])? }
+        assert lo_names("/rec")? == before && std.sys.Stdio.CaptureControl.stderr_text()?.is_empty()
+    }
+}
+
+test "recording notes: the child reads them as a start does, whatever is in them" {
+    provide { std.sys.MemFs } {
+        let m = freemix.record.SessionManifest {
+            schema: freemix.record.SESSION_SCHEMA, session: "20261229T100000Z", state: .Recording, fps_num: 25, fps_den: 1, drop_frame: false,
+            start_timecode: "10:00:00:00", start_unix_ms: .None, utc_offset_s: .None, files: [], switches: [], switches_known_to: 0,
+        }
+        let good = freemix.record.encode_session(m)
+        let leaf = freemix.record.session_leaf(m.session)
+        let rows: Vec<(str, str)> = [("0/${leaf}", good.clone()), ("1/${leaf}", good.clone()), ("1/cam.mp4${freemix.record.ARRIVAL_SUFFIX}", "{}"), ("1/.freemix-record-a.mp4.fmr", "{\"body\":{},\"crc\":0}")]
+        let pack = std.bytes.Bytes.with_capacity(4096)
+        for (name, text) in rows { freemix.vetting.vet_put(mut pack, name, std.bytes.of_str(text).view_of()) }
+        assert try_input(.Leftovers, pack.view_of())? == freemix.vetting.VetWork.done("notes", 4)
+        assert (try try_input(.Leftovers, pack.view_of()[0..pack.len() - 1])).is_err()
+        // Cut anywhere, and with any one byte changed. Only that it comes back counts.
+        for at in 0..good.len() {
+            let bad = std.bytes.of_str(good).view_of().to_vec()
+            bad[at] = bad[at] ^ 1
+            for text in [bad.clone(), bad[0..at].to_vec()] {
+                let one = std.bytes.Bytes.with_capacity(4096)
+                freemix.vetting.vet_put(mut one, "0/${leaf}", text.view_of())
+                assert try_input(.Leftovers, one.view_of())?.taken
+            }
+        }
+    }
+}

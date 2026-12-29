@@ -306,7 +306,7 @@ priv fn serve_media(options: DaemonRuntimeOptions) -> u8 needs { freemix.av.Vide
             scope {
                 let first = fork { if on { omt_worker() } }
                 let second = fork { if on { omt_worker() } }
-                let code = match (try choose_project(options)) {
+                let code = match (try choose_checked(options)) {
                     .Ok(chosen) => serve_project(chosen, delivery),
                     .Err(error) => {
                         std.sys.Stdio.eprintln("freemixd: ${boot_error_message(error)}")

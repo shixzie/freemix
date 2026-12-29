@@ -255,9 +255,10 @@ longer than 256 KiB, it looks like any other asset, and the row says that the mo
 | Pictures, fonts and templates of titles; pictures of sequences, slideshows and stingers | daemon | yes, each |
 | Presentations | daemon | yes, each; pages that LibreOffice or poppler drew count as ours |
 | `assets/social/desk.private`, the messages the social desk kept, and their pictures | daemon | yes, the messages since 28 December. If the child has no verdict (killed, busy, too slow, not started), the file stays as it is and the desk runs without it and saves nothing. A file that the child read to its end and the daemon refuses is set aside as `desk.damaged`; each start tries it again, in the child first, and adds the blocks of one that reads to the list in use. While one of them is unread, the page and the API say beside every message that its author may be on the unread list of blocked authors |
-| Movies and sound | FFmpeg and ffprobe, in processes of their own (section 6) | no. What ffprobe says is parsed in the daemon: `hostile: 20000 damaged reports of ffprobe about a peer's stream are read` |
-| `assets/decks/.drawn-*.json`, up to 256 KiB, and the headers of the kept pages it names | **daemon, in process** | **no.** A damaged page has a test, a damaged list has none. Open, section 8 |
-| What a recording left beside its movie (manifest, session, arrival sheet, HLS list), if `--record-program` or another option names a place inside the project | **daemon, in process** | **no.** Torn files have tests, hostile ones have not. Open, section 8 |
+| Movies and sound | FFmpeg and ffprobe, in processes of their own (section 6) | no. What ffprobe says is parsed in the daemon: `hostile: 20000 damaged reports of ffprobe about a peer's stream are read`. It stays there: the text comes from our own ffprobe, is bounded in length, and of a file that grows it comes every second. `freemix-cli import-hap` does the same and reads nothing of the movie itself |
+| `assets/decks/.drawn-*.json`, up to 256 KiB, and the headers of the kept pages it names | daemon | yes, since 29 December: the list first, then the pages. If the child has no good verdict, the list counts for nothing and the deck is drawn anew |
+| What earlier recordings left beside their movies, in every folder that the start may record into: `freemix-session-*.json`, `.freemix-record-*.fmr`, `*.sync.json` | daemon, at the start and later for replay | yes, since 29 December, all of them before the first is read (`apps/freemixd/leftovers.blood`). A file that ends the child, or takes it too long, is renamed to `<file>.refused` and stays unchanged. If the child gives no verdict, or a folder cannot be listed, the daemon does not start. Not tried: what the daemon works out from a book and its movie together, for the child has no movies |
+| `index.m3u8` and `index.m3u8.notes` of an HLS output that goes on in its folder | **daemon, in process** | **no**, for the last encoder may still write there when the show starts. Up to 1 MiB, read line by line; since 29 December no number above 10^12 is taken. Before, a large `TARGETDURATION` could end the daemon |
 | Autosaves | nobody: the daemon only searches them for the names of files that it could delete | - |
 
 With `--recover-to-checkpoint` the daemon's child takes the steps of that option, which reads on after a bad line of the
@@ -393,14 +394,18 @@ that ignores case (macOS), and a verdict that was remembered for a journal which
 side read the project. The tests are in `pkgs/vetting/pack_tests.blood`, `pkgs/control/checked_modules_tests.blood` and
 `apps/freemixd/vetting_open_tests.blood`.
 
+**A note beside a recording that ends the daemon,** found on 29 December by reading. Blood ends a process whose sum does not fit into
+64 bits, and `check_session`, `recorded_movie` and the writer of HLS lists added or multiplied numbers as they stood in the file. Such a
+file in a folder that the daemon may record into ended it at every start. Nobody can send one over the network; it had to come with a
+project or a disk. The first two are read by a child now, the third has a limit. `vet_daemon.sh` has a case with such a session.
+
 Still open:
 
 - The program reads the named files again after the verdict. Whoever can change the folder at that moment is read without a
   child. For modules this is closed: they are known by their digests.
 - The list of the names, `vet_named` in `pack.blood`, must be kept in step with the readers by hand.
-- `.drawn-*.json` and what a recording leaves behind are parsed in the daemon without a child; see section 5.2.
+- The HLS lists of an output that goes on, and what ffprobe says, are parsed in the daemon without a child; see section 5.2.
 - The number of autosaves that the daemon searches at the start has no limit.
-- `freemix-cli import-hap` reads the structure of a foreign movie in its own process, without a child.
 
 ## 9. Never reviewed or tried
 

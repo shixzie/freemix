@@ -268,7 +268,7 @@ priv fn mount_decks(mut core: freemix.control.ControlCore, decks: Vec<DeckLaunch
             let clean = discard_decks(staged, 0)
             fail deck_fault("input ${id}: ${why}", clean, false)
         }
-        let made = provide { freemix.presentations.RenderStop.Never } {
+        let made = provide { freemix.presentations.RenderStop.Never, DeckTrial } {
             try freemix.presentations.stage_drawn_presentation(root, grants[i], decks[i].pages, settings, budget, deck_scratch(), own)
         }
         match move made {

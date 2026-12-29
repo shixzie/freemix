@@ -62,6 +62,9 @@ priv fn valid_movie_leaf(name: str) -> bool {
     true
 }
 
+/// Whether `leaf` is the name of such a book.
+pub fn is_recording_book(leaf: str) -> bool { leaf.starts_with(RECORD_PREFIX) && leaf.ends_with(RECORD_SUFFIX) }
+
 priv fn manifest_name(name: str) -> str { "${RECORD_PREFIX}${name}${RECORD_SUFFIX}" }
 
 priv fn part_leaf(name: str, number: u64) -> str {

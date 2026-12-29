@@ -14,7 +14,7 @@ priv fn try_input_command(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio, s
     }
     let project = what == .Project || what == .Checkpoint
     // The daemon reads these only before its show runs. Whoever checks one of them later must take it out here.
-    let first = project || what == .Social || what == .Catalogue
+    let first = project || what == .Social || what == .Catalogue || what == .Leftovers
     let .Some(bytes) = freemix.vetting.vet_input(project || what == .Font, what == .Feed, first) else { return .Some(3) }
     let work = try_input(what, bytes.view_of()) catch { _ => return .Some(freemix.vetting.VET_UNREADY) }
     freemix.vetting.vet_say(bytes.len(), work)
@@ -46,6 +46,8 @@ priv fn try_input(kind: VetKind, bytes: [u8]) -> freemix.vetting.VetWork needs {
         .Script => vet_script_file(bytes),
         .Catalogue => vet_catalogue(bytes),
         .Social => if vet_text(bytes) is .Some(text) { vet_social(text) } else { .None },
+        .Leftovers => vet_leftovers(bytes)?,
+        .Drawn => freemix.presentations.try_drawn(bytes),
         .Feed => freemix.data.try_provider_payload(bytes),
         .SelftestTrap => {
             freemix.vetting.vet_trap()
@@ -58,7 +60,7 @@ priv fn try_input(kind: VetKind, bytes: [u8]) -> freemix.vetting.VetWork needs {
 /// What `walked` counts.
 priv fn vet_unit(kind: VetKind) -> str {
     match kind {
-        .Project | .Checkpoint => "records", .Edit | .Template => "layers", .Playlist => "entries", .Lut => "colours", .Pdf => "pages", .Pptx | .Odp => "slides",
+        .Project | .Checkpoint => "records", .Edit | .Template => "layers", .Playlist => "entries", .Lut => "colours", .Pdf | .Drawn => "pages", .Leftovers => "notes", .Pptx | .Odp => "slides",
         .Font => "glyphs", .Picture => "pixels", .Module => "functions", .Script => "lines", .Catalogue | .Social => "messages", .Feed => "rows", .SelftestTrap => "nothing",
     }
 }

@@ -69,6 +69,23 @@ test "restart outputs: a killed or finished HLS stream goes on after its last se
     }
 }
 
+test "hostile: an HLS playlist with numbers that no output reaches is none, and its folder is used all the same" {
+    provide { std.sys.MemFs } {
+        let good = media_text(4, 2)
+        assert parse_listed(good).is_some()
+        for name in ["TARGETDURATION", "MEDIA-SEQUENCE", "DISCONTINUITY-SEQUENCE"] {
+            for n in ["18446744073709551615", "1000000000001"] {
+                // The reader takes the last such line.
+                let bad = good.replace("#EXT-X-INDEPENDENT-SEGMENTS\n", "#EXT-X-${name}:${n}\n")
+                assert parse_listed(bad).is_none()
+                stream_of("/h", 4, 2)?
+                put("/h/index.m3u8", bad)?
+                assert resume_hls(["/h"])? == HlsResume { next: 6, joined: false }
+            }
+        }
+    }
+}
+
 test "restart outputs: a damaged HLS playlist begins above every number it may have used" {
     provide { std.sys.MemFs } {
         for text in ["", "#EXTM3U\n", "garbage", "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\n0/index.m3u8\n", media_text(4, 2).replace("seg-000005", "seg-000009")] {

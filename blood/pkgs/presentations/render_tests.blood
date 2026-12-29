@@ -4,7 +4,7 @@ namespace freemix.presentations
 // Real LibreOffice, poppler and MuPDF run in tools/e2e/presentation_input.sh.
 
 priv bundle RenderRig = {
-    std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, RenderStop.Never,
+    std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv, RenderStop.Never, DrawnTrial.Off,
 }
 
 priv struct FakeTools { dir: str, tools: RenderTools }
@@ -173,7 +173,7 @@ priv fn use_tools(office: str, pages: str) needs { std.sys.Env.TestControl } {
 
 /// Next to the project, the scratch folder of [[fake_tools]].
 priv fn stage_talk(root: str, grant: DeckGrant) -> StagedPresentation
-    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop } fails { PlayoutError } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, freemix.process.Processes, RenderStop, DrawnTrial } fails { PlayoutError } {
     stage_drawn_presentation(root, grant, [], PlayoutSettings {}, DECK_ROOM, std.path.join(freemix.persistence.path_parent(root), "scratch"))?
 }
 
@@ -197,6 +197,54 @@ test "presentation input: a PDF has as many pages as were drawn, and the next st
             }
         }
     } }
+}
+
+/// Another process failed on what holds one of these.
+priv layer DrawnBad(pictures: bool): DrawnTrial {
+    // The first part is empty before pictures.
+    fn refuse(bytes: [u8]) -> bool { try_drawn(bytes).is_some() && (std.bytes.load_u64_le(bytes, 0) == 0) == pictures }
+}
+
+test "presentation input: a list of drawn slides, or a kept picture, that another process failed on is not read, and the deck is drawn anew" {
+    provide { RenderRig } {
+        provide { freemix.process.Processes.Posix } {
+        let tmp = std.test.TempDir.with_prefix("fm-draw")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        let _ = fake_tools(dir, "exit 9", GOOD_PAGES)?
+        let root = "${dir}/talk.freemix"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.write_atomic("${dir}/deck.pdf", b"%PDF-1.7 compressed")?
+        let grant = grant_deck("${dir}/deck.pdf")?
+        provide { std.sys.Env.Test } {
+            use_tools("/nowhere/soffice", "${dir}/pdftoppm")
+            assert stage_talk(root, grant)?.remarks.contains(.Drawn { pages: 3, kept: false })
+            for pictures in [false, true] {
+                provide { DrawnBad(pictures) } { assert stage_talk(root, grant)?.remarks.contains(.Drawn { pages: 3, kept: false }) }
+                // What was drawn is a good list again.
+                assert stage_talk(root, grant)?.remarks.contains(.Drawn { pages: 3, kept: true })
+            }
+        }
+    } }
+}
+
+test "hostile: a list of drawn slides and the pictures it names are read to their end, whatever is in them" {
+    let list = std.json.encode(DrawnList { version: DRAWN_VERSION, slides: 1, folder: "decks/a", pages: [DrawnPage { source: 0, file: page_leaf(0, "png"), sha256: "00" }] })
+    let good = std.bytes.Bytes.with_capacity(4096)
+    drawn_part(mut good, std.bytes.of_str(list).view_of())
+    assert try_drawn(good.view_of()) == .Some(1)
+    drawn_part(mut good, solid_png(60, 255).view_of())
+    assert try_drawn(good.view_of()) == .Some(2) && try_drawn([]) == .None
+    for at in 0..good.len() {
+        // At the end of the list it is whole.
+        assert (try_drawn(good.view_of()[0..at]) == .Some(1)) == (at == 8 + list.len())
+        let bad = good.view_of().to_vec()
+        for bit in [1u8, 128] {
+            bad[at] = bad[at] ^ bit
+            let _ = try_drawn(bad.view_of())
+            bad[at] = bad[at] ^ bit
+        }
+    }
 }
 
 test "presentation input: a program that is installed as a link is found, and a dangling link is not" {

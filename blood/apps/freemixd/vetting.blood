@@ -31,20 +31,24 @@ pub enum VetKind {
     Catalogue
     /// The messages that the social desk kept in the project.
     Social
+    /// What earlier recordings left beside their movies: see leftovers.blood.
+    Leftovers
+    /// The list of the slides that were drawn for a deck, or some of their pictures: see `freemix.presentations.try_drawn`.
+    Drawn
     /// A data feed's workbook, database file, XML, HTML or RSS, as `freemix.data.ProviderTrial` packs it.
     Feed
     /// Always traps. For the tests of the checker itself; nothing in the daemon asks for it.
     SelftestTrap
 }
 
-pub const VET_KINDS: [VetKind; 17] = [.Project, .Checkpoint, .Edit, .Template, .Playlist, .Lut, .Pdf, .Pptx, .Odp, .Font, .Picture,
-    .Module, .Script, .Catalogue, .Social, .Feed, .SelftestTrap]
+pub const VET_KINDS: [VetKind; 19] = [.Project, .Checkpoint, .Edit, .Template, .Playlist, .Lut, .Pdf, .Pptx, .Odp, .Font, .Picture,
+    .Module, .Script, .Catalogue, .Social, .Leftovers, .Drawn, .Feed, .SelftestTrap]
 
 priv fn vet_word(kind: VetKind) -> str {
     match kind {
         .Project => "project", .Checkpoint => "checkpoint", .Edit => "edit", .Template => "template", .Playlist => "playlist", .Lut => "lut",
         .Pdf => "pdf", .Pptx => "pptx", .Odp => "odp", .Font => "font", .Picture => "picture", .Module => "module",
-        .Script => "script", .Catalogue => "catalogue", .Social => "social", .Feed => "feed", .SelftestTrap => "selftest-trap",
+        .Script => "script", .Catalogue => "catalogue", .Social => "social", .Leftovers => "recording-note", .Drawn => "drawn-list", .Feed => "feed", .SelftestTrap => "selftest-trap",
     }
 }
 

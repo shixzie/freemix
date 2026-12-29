@@ -54,6 +54,15 @@ priv fn listed_us(text: str) -> Option<u64> {
     .Some(whole * 1_000_000 + us)
 }
 
+/// Far above every number that an output reaches, and low enough to go on counting from it.
+priv const LISTED_MOST: u64 = 1_000_000_000_000
+
+/// A playlist lies in a folder, where anybody may have written it.
+priv fn listed_number(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text) ?? return .None
+    if n > LISTED_MOST { .None } else { .Some(n) }
+}
+
 /// A media playlist of this program's or of its encoders, or None for any other text.
 priv fn parse_listed(text: str) -> Option<ListedStream> {
     if !text.starts_with("#EXTM3U\n") { return .None }
@@ -66,9 +75,9 @@ priv fn parse_listed(text: str) -> Option<ListedStream> {
     let parts: Vec<u64> = []
     for raw in std.text.split(text, "\n") {
         let line = std.text.trim(raw)
-        if line.starts_with("#EXT-X-MEDIA-SEQUENCE:") { first = try std.num.parse_u64(line[22..]) }
-        else if line.starts_with("#EXT-X-TARGETDURATION:") { out.target = std.num.parse_u64(line[22..]) ?? return .None }
-        else if line.starts_with("#EXT-X-DISCONTINUITY-SEQUENCE:") { out.cuts = std.num.parse_u64(line[30..]) ?? return .None }
+        if line.starts_with("#EXT-X-MEDIA-SEQUENCE:") { first = listed_number(line[22..]) }
+        else if line.starts_with("#EXT-X-TARGETDURATION:") { out.target = listed_number(line[22..]) ?? return .None }
+        else if line.starts_with("#EXT-X-DISCONTINUITY-SEQUENCE:") { out.cuts = listed_number(line[30..]) ?? return .None }
         else if line.starts_with("#EXT-X-PLAYLIST-TYPE:EVENT") { out.event = true }
         else if line.starts_with("#EXT-X-PROGRAM-DATE-TIME:") { at = line[25..].clone() }
         else if line.starts_with("#EXT-X-STREAM-INF") { return .None }
