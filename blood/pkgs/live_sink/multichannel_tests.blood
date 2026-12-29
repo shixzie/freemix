@@ -38,7 +38,7 @@ test "multichannel: each track names its layout and takes its own channels" {
     caps.require_spec(spec)?
     // Refused before FFmpeg starts: it would end the whole output, picture included.
     spec.tracks = .Some(rt_tracks(.Aac, [2, 8]))
-    assert (try caps.require_spec(spec)) is .Err(.Missing { what }) && what.contains("up to 6 channels")
+    assert (try caps.require_spec(spec)) is .Err(.Unfit { what }) && what.contains("up to 6 channels")
     caps.ts_aac_8 = true
     caps.require_spec(spec)?
 }
@@ -73,4 +73,45 @@ test "multichannel: a real FFmpeg keeps the layout of every track beside a priva
             std.test.assert_eq("${codec} ${widths}", std.text.join(rows, " "), want)
         }
     } } }
+}
+
+/// A tenth of real time, so that a busy machine cannot use up a trial's two seconds.
+priv layer SlowTime: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() / 10 }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(std.time.nanos(d.ns.to_u64() * 10)) }
+    ..
+}
+
+/// Answers the probe like an FFmpeg with this libavformat, and the two trials with these commands.
+priv fn stand_in(path: str, avformat: u64, wide: str, narrow: str) needs { std.sys.Fs, freemix.process.Processes } fails { std.sys.IoError, freemix.process.ProcError } {
+    std.sys.Fs.write(path, std.bytes.of_str("#!/bin/sh\ncase \"$*\" in\n*-version) echo 'libavformat ${avformat}. 1.100';;\n*cl=7.1*) ${wide};;\n*cl=5.1*) ${narrow};;\n*-encoders) printf ' V libx264 x\\n A aac x\\n';;\n*-muxers) printf ' E mpegts x\\n';;\n*-protocols) printf 'Output:\\n srt\\n';;\n*=*) exit 1;;\nesac\n"))?
+    let _ = tool("chmod", ["755", path.clone()])?
+}
+
+test "multichannel: an FFmpeg is said not to write 7.1 AAC only if it refuses that and nothing narrower" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } {
+        let tmp = std.test.TempDir.with_prefix("fmwide")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp).clone()
+        // Only a hang is cut short. The others get a minute, so that a busy machine cannot decide them.
+        let (short, long) = (300_000_000u64, 60_000_000_000u64)
+        // It refuses, hangs, fails for both widths, is killed, writes it, and hangs over the narrow one.
+        for (n, wide, narrow, limit, want) in [
+            (1u64, "exit 1", "exit 0", long, false), (2, "exec sleep 600", "exit 0", short, true), (3, "exit 1", "exit 1", long, true),
+            (4, "kill -9 $$$$", "exit 0", long, true), (5, "exit 0", "exit 0", long, true), (6, "exit 1", "exec sleep 600", short, true),
+        ] {
+            let fake = "${dir}/ffmpeg${n}"
+            stand_in(fake, 63, wide, narrow)?
+            std.test.assert_eq("7.1: ${wide}, 5.1: ${narrow}", puts_aac_8(fake, limit), want)
+        }
+        assert puts_aac_8("${dir}/nothing-here")
+        // Only from FFmpeg 9 on is it asked at all.
+        for (avformat, want) in [(63u64, false), (62, true)] {
+            let fake = "${dir}/ffmpeg-${avformat}"
+            stand_in(fake, avformat, "exit 1", "exit 0")?
+            provide { SlowTime } { provide { RecordDesk.Off, Sinks.Live(SinkConfig { ffmpeg: fake.clone(), secret_dir: .Some(dir.clone()) }) } {
+                std.test.assert_eq("libavformat ${avformat}", Sinks.probe()?.ts_aac_8, want)
+            } }
+        }
+    } }
 }

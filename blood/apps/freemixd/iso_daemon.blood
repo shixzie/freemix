@@ -86,7 +86,7 @@ priv struct IsoDesk {
 priv fn iso_sink_token(error: freemix.live_sink.SinkError) -> str {
     match error {
         .TooManySinks => "encoder_capacity",
-        .Missing { .. } => "encoder_unsupported",
+        .Missing { .. } | .Unfit { .. } => "encoder_unsupported",
         .Exists { .. } => "file_exists",
         .Io { .. } => "storage",
         .Process { .. } => "encoder_start",

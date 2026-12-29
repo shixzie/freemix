@@ -173,6 +173,8 @@ pub enum SinkError {
     TooManySinks
     /// The installed FFmpeg lacks something the target needs.
     Missing { what: str }
+    /// The installed FFmpeg cannot do what this one output asks for, and will not while the daemon runs. The show goes on without it.
+    Unfit { what: str }
     /// The output is already there and was left alone.
     Exists { path: str }
     Io { operation: str, path: str, kind: std.sys.IoKind }
@@ -330,7 +332,8 @@ pub struct SinkCaps {
     /// The filter and encoder that extra audio tracks use.
     pub audio_tracks: bool = false
     pub ac3: bool = false
-    /// 8-channel AAC goes into MPEG-TS. FFmpeg 9.1 has no name for that layout there, and ends the whole output.
+    /// 8-channel AAC goes into MPEG-TS. FFmpeg 9.1 has no name for that layout there, and ends the whole output. True where
+    /// the trial gave no clear answer: then the stream tries, and fails alone.
     pub ts_aac_8: bool = true
     /// The encoders that also take 10 bits.
     pub x264_ten: bool = false

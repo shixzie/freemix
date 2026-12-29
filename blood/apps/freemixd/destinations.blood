@@ -168,7 +168,7 @@ priv fn destination_error(id: u64, reason: str) -> MediaError {
 priv fn sink_error(error: freemix.live_sink.SinkError) -> str {
     match error {
         .InvalidSpec { detail } => detail.clone(),
-        .Missing { what } => "encoder lacks ${what}",
+        .Missing { what } | .Unfit { what } => "encoder lacks ${what}",
         .TooManySinks => "encoder capacity exhausted",
         .Exists { .. } => "destination already exists",
         .Io { .. } => "destination I/O error",
@@ -327,6 +327,17 @@ priv fn publishing_spec(p: freemix.model.Project, config: freemix.daemon_argumen
     move spec
 }
 
+/// Refuses the launch for what `spec` lacks. A stream that alone cannot work is told instead: the show goes on, and the
+/// stream is refused in the same words when it starts (`open_refused`).
+priv fn check_fit(mut d: Destination, caps: freemix.live_sink.SinkCaps, spec: freemix.live_sink.SinkSpec) fails { MediaError } {
+    caps.require_spec(spec) catch { error => {
+        let refusal = destination_error(d.status.id, sink_error(error))
+        if d.recorder || !(error is .Unfit { .. }) { fail refusal }
+        let line = "freemixd: ${refusal.message}. The show runs without this stream."
+        if !d.news.contains(line) { d.news.push(line) }
+    } }
+}
+
 priv fn prepare_destinations(
     mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project,
     config: freemix.daemon_arguments.DaemonConfig, cwd: str, srt: SrtLaunch, formats: RecorderFormats,
@@ -395,11 +406,12 @@ priv fn prepare_destinations(
     for slot in mut live.destinations {
         let id = slot.status.id
         select_video_encoder(mut slot, caps, p)?
-        caps.require_spec(slot.spec) catch { error => fail destination_error(id, sink_error(error)) }
-        if slot.alternate is .Some(other) {
-            let next = slot.spec.clone()
+        let next = slot.spec.clone()
+        let backup = slot.alternate.clone()
+        check_fit(mut slot, caps, next)?
+        if backup is .Some(other) {
             next.target = other.clone()
-            caps.require_spec(next) catch { error => fail destination_error(id, sink_error(error)) }
+            check_fit(mut slot, caps, next)?
         }
         match slot.spec.target {
             .File { path, wav, .. } => {
