@@ -64,6 +64,35 @@ test "net inputs: a missing filter with an unnamed option is a missing tool too,
     } }
 }
 
+/// A UDP port that is free with the one after it: RTP takes both. Where nobody has them at any address, as FFmpeg asks for them.
+priv fn free_rtp_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        let first = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
+        defer { std.sys.Net.close_quiet(move first) }
+        let port = std.sys.Net.local_port(first)?
+        if port == 65_535 { continue }
+        let next = try std.sys.bind_udp(std.sys.SocketAddr.unspecified(port + 1))
+        match next {
+            .Ok(second) => {
+                std.sys.Net.close_quiet(move second)
+                return port
+            }
+            .Err(e) => if tries >= 50 { fail e },
+        }
+    }
+}
+
+/// Why fewer than `ticks` came of a source, from what it and its sender say. Empty when all came.
+priv fn shortfall(got: Got, ticks: u64, id: u64, sender: u64) -> str
+    needs { freemix.process.Processes, Sources } fails { freemix.process.ProcError, SourceError } {
+    if got.ticks >= ticks { return "".clone() }
+    let s = Sources.status(id)?
+    let words = std.text.from_utf8_lossy(freemix.process.Processes.stderr(sender)?.bytes.view_of())
+    "${got.ticks} of ${ticks} ticks; the source: ${s.state}, reconnects ${s.reconnects}, last error ${s.last_error}, note ${Sources.note(id)}; its sender: ${freemix.process.Processes.poll_once(sender)?.phase}, says '${words}'"
+}
+
 test "net inputs: MPEG-TS over RTP and over TCP plays, says why it stopped, and plays again when the sender is back" {
     provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
         let dir = std.test.TempDir.with_prefix("fmnetin")?
@@ -71,7 +100,7 @@ test "net inputs: MPEG-TS over RTP and over TCP plays, says why it stopped, and 
         let root = std.test.TempDir.path(dir)
         if !make_stream(std.path.join(root, "whole.ts"), 30)? { return }
         for kind in ["rtp", "tcp"] {
-            let port = free_port()?
+            let port = if kind == "rtp" { free_rtp_port()? } else { free_port()? }
             let url = "${kind}://127.0.0.1:${port}"
             let send: Vec<str> = if kind == "rtp" { ["-f", "rtp_mpegts", url.clone()] } else { ["-f", "mpegts", "${url}?listen=1"] }
             let args: Vec<str> = ["-nostdin", "-v", "error", "-re", "-i", "whole.ts", "-map", "0", "-c", "copy"]
@@ -81,6 +110,7 @@ test "net inputs: MPEG-TS over RTP and over TCP plays, says why it stopped, and 
             for _ in 0..40 { Sources.poll(5) }
             let first = background("ffmpeg", args, root)?
             let got = collect(id, 25, 30_000)?
+            assert shortfall(got, 25, id, first)? == ""
             assert "${kind} ${got.ticks} ${got.images}" == "${kind} 25 25" && got.loud > 15
             freemix.process.Processes.abort(first)?
             // UDP says nothing of a sender that is gone, and a TCP connection does.
@@ -95,6 +125,7 @@ test "net inputs: MPEG-TS over RTP and over TCP plays, says why it stopped, and 
             let before = Sources.status(id)?.generation
             let second = background("ffmpeg", args, root)?
             let more = collect(id, 25, 30_000)?
+            assert shortfall(more, 25, id, second)? == ""
             assert "${kind} ${more.ticks} ${more.images}" == "${kind} 25 25" && more.loud > 15 && Sources.status(id)?.generation > before
             Sources.close(id)?
             freemix.process.Processes.abort(second)?
@@ -150,7 +181,7 @@ test "net inputs: RTP with a bare codec fails as unsupported, because only a des
         let root = std.test.TempDir.path(dir)
         // Says whether there is an FFmpeg at all.
         if !make_stream(std.path.join(root, "whole.ts"), 1)? { return }
-        let port = free_port()?
+        let port = free_rtp_port()?
         let sender = background("ffmpeg", ["-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25", "-c:v", "mpeg4", "-g", "10",
             "-f", "rtp", "rtp://127.0.0.1:${port}"], root)?
         let id = Sources.open(SourceSpec { input: .Url("rtp://127.0.0.1:${port}"), video: .Some(SMALL), retries: 0, stall_ms: 20_000 })?
