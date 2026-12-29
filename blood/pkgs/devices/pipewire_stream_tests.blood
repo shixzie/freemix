@@ -360,3 +360,28 @@ test "texture sharing: live port mappings in the scripted PipeWire server track 
         s.close()
     }
 }
+
+test "pipewire: a buffer that announces more than the cycle has is handed over whole, and the clock tells the cycle's length" {
+    if !std.os.linux() { return }
+    provide { PipewireSys, std.mem.Arena, std.sys.Unix.Live } {
+        let (s, server) = pws_pair(false)?
+        server.start(false, false)?
+        let _ = pws_serve(mut s)?
+        // 64 samples of silence in a cycle of 8, not marked as empty: what an output's monitor gives when nothing played in time.
+        let chunk = PWS_BUFFER + 1024
+        for i in 0..4 { server.map.store(chunk + i * 4, [0u32, 256, 4, 0][i]) }
+        server.map.store(PWS_POSITION + 84, 48_000)
+        server.map.store_wide(PWS_POSITION + 96, 8)
+        server.map.store(PWS_IO + 4, 1)
+        server.map.store(PWS_IO, 2)
+        server.trigger()
+        assert s.begin(1)
+        let blocks = s.take(0)
+        assert blocks.len() == 1 && blocks[0].bytes.len() == 256
+        // So whoever takes sound cuts it to this.
+        assert s.quantum() == (8u64, 48_000u64)
+        s.finish(2)
+        server.close()
+        s.close()
+    }
+}

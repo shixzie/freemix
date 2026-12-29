@@ -21,15 +21,37 @@ priv fn follow_default(mut s: freemix.devices.PipewireStream) {
     if found is .Some(id) { s.client.follow_settings(id) }
 }
 
-/// Floats of every link of one port, added up. A broken value is silence.
-priv fn mix_port(blocks: Vec<freemix.devices.PipewireChunk>, mut out: Vec<f32>, channel: u64) {
+/// The cycles of one output, put together in the order in which they come.
+priv struct SinkTap {
+    /// Samples of the cycle before.
+    last: u64 = 0
+}
+
+/// Floats of every link of one port, added up, at most `most` of each. A broken value is silence.
+priv fn mix_port(blocks: Vec<freemix.devices.PipewireChunk>, mut out: Vec<f32>, channel: u64, most: u64) {
     for b in blocks {
-        for i in 0..b.bytes.len() / 4 {
+        for i in 0..std.num.min<u64>(most, b.bytes.len() / 4) {
             while out.len() < (i + 1) * 2 { out.push(0.0) }
             let bits = std.bytes.load_u32_le(b.bytes, i * 4)
             if bits & 0x7f80_0000 != 0x7f80_0000 { out[i * 2 + channel] = out[i * 2 + channel] + std.f32.from_bits(bits) }
         }
     }
+}
+
+/// What both ports brought in a cycle of `count` samples. An output that was given nothing in time hands over its whole
+/// buffer as silence, 8,192 samples with PipeWire's own settings, and does not mark it as empty: only the length of the
+/// cycle tells how much of it is time. A node that is not waited for gets the block of the cycle before, which may have
+/// been longer.
+priv fn SinkTap.cycle(mut t: SinkTap, left: Vec<freemix.devices.PipewireChunk>, right: Vec<freemix.devices.PipewireChunk>, count: u64)
+    -> Vec<u8> {
+    let most = std.num.max<u64>(t.last, count)
+    t.last = count
+    let sound: Vec<f32> = []
+    mix_port(left, mut sound, 0, most)
+    mix_port(right, mut sound, 1, most)
+    let bytes: Vec<u8> = []
+    for v in sound { bytes.push_u32_le(v.to_bits()) }
+    bytes
 }
 
 priv fn tap_sound(wanted: str) needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock } fails { Ending } {
@@ -46,22 +68,20 @@ priv fn tap_sound(wanted: str) needs { freemix.devices.PipewireSys, std.sys.Unix
     s.client.create_node(spec) catch { _ => fail Ending.Broken }
     let links = Links { peer: sink }
     let pipe = Pipe {}
+    let tap = SinkTap {}
     loop {
         let rows = [freemix.devices.PipewireWait { fd: 1, read: false, write: pipe.busy() }].to_vec()
         let at = s.watch(mut rows)
         freemix.devices.pipewire_wait(mut rows, 1000) catch { _ => fail Ending.Broken }
         if rows[0].closed { return }
         if (s.served(rows, at) catch { t => fail trouble(t) }) && s.begin(std.sys.Clock.now()) {
-            let sound: Vec<f32> = []
-            mix_port(s.take(0), mut sound, 0)
-            mix_port(s.take(1), mut sound, 1)
-            let (_, rate) = s.quantum()
+            let left = s.take(0)
+            let right = s.take(1)
+            let (count, rate) = s.quantum()
             s.finish(std.sys.Clock.now())
             // The daemon expects 48 kHz. A server set to another rate gives other samples.
             if rate != 0 && rate != 48_000 { fail Ending.Unsupported }
-            let bytes: Vec<u8> = []
-            for v in sound { bytes.push_u32_le(v.to_bits()) }
-            pipe.append(bytes, SOUND_WAITING)
+            pipe.append(tap.cycle(left, right, count), SOUND_WAITING)
         }
         loop {
             let .Some(event) = (s.next() catch { t => fail trouble(t) }) else { break }
