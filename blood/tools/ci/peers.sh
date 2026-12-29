@@ -67,6 +67,9 @@ assemblyscript() {
     version=$(sed -n 's/^ASSEMBLYSCRIPT=//p' tools/e2e/wasm_tools.sh)
     fresh "assemblyscript-$version"; npm_into "$FM_PEERS/assemblyscript-$version" "assemblyscript@$version"
 }
+isf_js() { # the renderer of ISF's authors, for isf_reference.sh
+    fail "nobody has pinned a version of interactive-shader-format yet"
+}
 wasm_spec() { # the official test suite of WebAssembly, at the tags that wasm_spec.py names
     fresh wasm-spec
     python3 - "$FM_PEERS/wasm-spec" <<'P' || fail "wasm-spec"
@@ -140,12 +143,13 @@ root() { # SUITE SCRIPT: a Debian or Ubuntu of its own for the scripts that sour
     : >"$ROOT/ready"
 }
 
-[ $# -gt 0 ] || { echo "pptx otio mcp node-vmix companion assemblyscript wasm-spec ltc-tools mtc-tools guest-kernel old-kernel omt root-forky root-noble"; exit 0; }
+[ $# -gt 0 ] || { echo "pptx otio mcp node-vmix companion assemblyscript isf-js wasm-spec ltc-tools mtc-tools guest-kernel old-kernel omt root-forky root-noble"; exit 0; }
 for PEER in "$@"; do
     case "$PEER" in
         pptx | otio | mcp | companion) "$PEER" ;;
         node-vmix) node_vmix ;;
         assemblyscript*) assemblyscript ;;
+        isf-js) isf_js ;;
         wasm-spec) wasm_spec ;;
         ltc-tools) ltc_tools ;;
         mtc-tools) mtc_tools ;;
