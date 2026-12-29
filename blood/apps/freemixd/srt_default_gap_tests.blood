@@ -1,0 +1,170 @@
+namespace freemixd_main
+
+// What an SRT output survives at the latency that it has when nobody sets one. Real FFmpeg on both ends; the network
+// between them is this test's, with a way of its own length and an interruption that a clock ends.
+
+/// Ports from here on, two for each run.
+priv const SG_PORT: u64 = SL_PORT + 17
+priv const SG_GAP_NS: u64 = 600_000_000
+/// How long the test itself may stand still, or stretch the interruption, before a lost connection is no evidence.
+priv const SG_HELD_NS: u64 = 60_000_000
+
+priv struct SgDatagram {
+    due_ns: u64
+    forward: bool
+    data: std.bytes.Bytes
+}
+
+priv struct SgNet {
+    front: i32
+    back: i32
+    to: std.sys.SocketAddr
+    /// From one end to the other.
+    way_ns: u64
+    caller: Option<std.sys.SocketAddr> = .None
+    under_way: std.VecDeque<SgDatagram> = std.VecDeque.new()
+    /// When the interruption began, 0 before it. From then on nothing sets out, in either direction.
+    cut_ns: u64 = 0
+    /// How long it lasted in truth, 0 until it is over.
+    gap_ns: u64 = 0
+    turned_ns: u64 = 0
+    /// The longest time between two turns.
+    stood_ns: u64 = 0
+}
+
+priv struct SgRun {
+    survived: bool = false
+    /// Pictures arrived before the interruption, and the test did not make it harder than it says.
+    counts: bool = false
+    words: str
+}
+
+priv fn sg_pump(mut n: SgNet) needs { std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if n.turned_ns > 0 { n.stood_ns = std.num.max<u64>(n.stood_ns, now.saturating_sub(n.turned_ns)) }
+    n.turned_ns = now
+    if n.cut_ns > 0 && n.gap_ns == 0 && now >= n.cut_ns + SG_GAP_NS { n.gap_ns = now - n.cut_ns }
+    let cut = n.cut_ns > 0 && n.gap_ns == 0
+    let front = std.os.from_raw(n.front)
+    let back = std.os.from_raw(n.back)
+    for forward in [true, false] {
+        for _ in 0..400 {
+            let data = std.bytes.Bytes.new()
+            let got = if forward { try std.sys.Net.recv_from(front, mut data, 2_048) } else { try std.sys.Net.recv_from(back, mut data, 2_048) }
+            let .Ok(info) = got else { break }
+            if forward { n.caller = .Some(info.addr) }
+            if !cut { n.under_way.push_back(SgDatagram { due_ns: now + n.way_ns, forward, data: move data }) }
+        }
+    }
+    loop {
+        let due = n.under_way.front() is .Some(d) && d.due_ns <= now
+        if !due { break }
+        if n.under_way.pop_front() is .Some(d) {
+            if d.forward { let _ = try std.sys.Net.send_to(back, n.to, d.data.view_of()) }
+            else if n.caller is .Some(at) { let _ = try std.sys.Net.send_to(front, at, d.data.view_of()) }
+        }
+    }
+    let _ = std.os.into_raw(move front)
+    let _ = std.os.into_raw(move back)
+}
+
+/// The show's side: 30 pictures a second by the clock, and the network every few milliseconds.
+priv struct SgShow {
+    id: u64
+    handle: freemix.live_sink.SinkHandle
+    picture: Vec<u8>
+    sent: u64 = 0
+    next_ns: u64 = 0
+}
+
+priv fn sg_turn(mut net: SgNet, mut show: SgShow)
+    needs { SrtFeeds, freemix.live_sink.Sinks, std.sys.Net, std.sys.Clock } fails { freemix.live_sink.SinkError } {
+    sg_pump(mut net)
+    let now = std.sys.Clock.now()
+    if now >= show.next_ns {
+        if freemix.live_sink.Sinks.status(show.handle)?.queued_frames < 30 {
+            let _ = freemix.live_sink.Sinks.push(show.handle, show.picture, sl_sound(show.sent, 2, 0))?
+            show.sent += 1
+        }
+        let from = if now > show.next_ns + 100_000_000 { now } else { show.next_ns }
+        show.next_ns = from + 33_333_333
+        let _ = SrtFeeds.take(show.id, 1_600)
+    }
+    freemix.live_sink.Sinks.pump(2_000)?
+    SrtFeeds.pump_once(direct_now())
+    std.sys.Clock.sleep(std.time.millis(1))
+}
+
+/// Goes on until `pictures` have arrived in all. False if the sender ends first or `limit_ms` is over.
+priv fn sg_until(mut net: SgNet, mut show: SgShow, pictures: u64, limit_ms: u64) -> bool
+    needs { SrtFeeds, freemix.live_sink.Sinks, std.sys.Net, std.sys.Clock } fails { freemix.live_sink.SinkError } {
+    let end = direct_now() + limit_ms
+    while direct_now() < end {
+        if SrtFeeds.health(show.id, direct_now()).pictures >= pictures { return true }
+        if freemix.live_sink.Sinks.status(show.handle)?.ended { return false }
+        sg_turn(mut net, mut show)?
+    }
+    false
+}
+
+/// One connection from its start, with one interruption of 0.6 s. `way_ms` is half a round trip.
+priv fn sg_once(port: u64, way_ms: u64) -> SgRun
+    needs { SrtFeeds, freemix.live_sink.Sinks, std.sys.Net, std.sys.Clock }
+    fails { BootError, MediaError, freemix.daemon_arguments.ArgError, freemix.live_sink.SinkError, std.sys.IoError } {
+    let spec = sl_spec(srt_project(.Listener)?, "caller", port, [])?
+    // Fast enough that the time the sender's buffer is made for decides its size, not its least size in bytes.
+    spec.video_kbps = 2_500
+    // The receiver asks for no more than the sender has by itself.
+    let latency_ms = if spec.target is .Srt { latency_ms, .. } { latency_ms } else { 0 }
+    let id = sl_listen(port + 1, latency_ms.to_u32())?
+    let front = sl_socket(port)?
+    defer sn_close(front)
+    let back = sl_socket(0)?
+    defer sn_close(back)
+    let net = SgNet { front, back, to: std.sys.SocketAddr.localhost((port + 1).to_u16()), way_ns: way_ms * 1_000_000 }
+    let picture: Vec<u8> = Vec.filled(spec.width * spec.height * 4, 90u8)
+    let show = SgShow { id, handle: freemix.live_sink.Sinks.open(spec)?, picture: move picture }
+    let run = SgRun { words: "no 45 pictures before the interruption" }
+    if sg_until(mut net, mut show, 45, 20_000)? {
+        net.stood_ns = 0
+        let calm = direct_now() + 500
+        while direct_now() < calm { sg_turn(mut net, mut show)? }
+        let link = SrtFeeds.health(id, direct_now()).generation
+        net.cut_ns = std.sys.Clock.now()
+        while net.gap_ns == 0 { sg_turn(mut net, mut show)? }
+        // Far more than were under way when the network went: these can only have been sent afterwards.
+        let before = SrtFeeds.health(id, direct_now()).pictures
+        let came = sg_until(mut net, mut show, before + 45, 15_000)?
+        let after = SrtFeeds.health(id, direct_now())
+        run.survived = came && after.generation == link
+        // A sender that lived through more than 0.6 s has lived through 0.6 s.
+        run.counts = run.survived || (net.stood_ns <= SG_HELD_NS && net.gap_ns <= SG_GAP_NS + SG_HELD_NS)
+        run.words = "${if run.survived { "went on" } else { "ended" }} after ${net.gap_ns / 1_000_000} ms, the test stood still for ${net.stood_ns / 1_000_000} ms at most, ${after.pictures - before} pictures afterwards: ${freemix.live_sink.Sinks.log(show.handle)?}"
+    }
+    freemix.live_sink.Sinks.abort(show.handle)?
+    sl_close()
+    run
+}
+
+// A round trip of 100 ms, as over the internet: there the connection is known to live. With the two ends on one
+// computer it ended in more than half of the runs of plain FFmpeg with these options, so that is not claimed here.
+// Best of three, because even at 100 ms one run of 31 ended on a busy computer; with half the buffer all eight did.
+// It judges only that pictures go on, not how large the buffer is or how a lost connection is reported.
+test "srt live: a sender with the default latency survives 0.6 s without a network" {
+    provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
+        provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), SrtFeeds.Live } {
+            if !sl_able() { return }
+            let lived = 0u64
+            let died = 0u64
+            let told: Vec<str> = []
+            // More than three only where the computer held the test up.
+            for n in 0..8 {
+                if lived == 2 || died == 2 { break }
+                let run = sg_once(SG_PORT + 2 * n, 50)?
+                if run.counts { if run.survived { lived += 1 } else { died += 1 } }
+                told.push("${if run.counts { "" } else { "(does not count) " }}${run.words}")
+            }
+            std.test.assert_eq("${lived} connections went on and ${died} ended: ${std.text.join(told, " | ")}", lived, 2)
+        }
+    } }
+}
