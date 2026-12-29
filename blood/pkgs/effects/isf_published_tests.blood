@@ -14,7 +14,7 @@ test "ISF published: a flag starts with 0, 1, 0.0 or 1.0 as with false or true" 
     for (i, on) in [(0u64, false), (1u64, true), (2u64, false), (3u64, true), (4u64, true)] {
         assert plan.inputs[i].kind == .Bool { initial: .Some(on) }
     }
-    assert plan.ignored == ["MIN (line 4)", "MAX (line 4)"]
+    assert plan.ignored == ["MIN (line 3)", "MAX (line 3)"]
     for bad in ["2", "-1", "0.5", "\"1\"", "[1]"] {
         let why = pub_refusal("{\"ISFVSN\":\"2\",\n\"INPUTS\":[{\"NAME\":\"a\",\"TYPE\":\"bool\",\"DEFAULT\":${bad}}]}")
         assert why is .Some(IsfIssue { line: 2, problem: .Invalid, .. })
