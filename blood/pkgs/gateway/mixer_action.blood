@@ -30,7 +30,7 @@ priv fn mixer_wish(sent: MixerForm) -> Option<MixerWish> {
 /// Shows the desk as it is now, with `draft` on its control.
 priv fn mixer_again(ctx: Context, caller: freemix.ingress.CallerContext, token: str, draft: Option<MixerDraft>, status: u16, note: str)
     -> http.Response needs { http.App, freemix.api.ControlApi, freemix.ingress.Editors, std.sys.Random } fails { freemix.api.ApiError } {
-    let state = freemix.api.ControlApi.status(.Some("Bearer ${token}"))?
+    let state = freemix.api.page_status(.Some("Bearer ${token}"))?
     let .Some(page) = mixer_load(caller, ctx.path, ctx.offset) else { return mixer_down(ctx) }
     // Reloading by itself would drop both the message and the typed level.
     mixer_desk(Context { live: false, ..ctx.clone() }, state, page, audio_levels(token), draft, note, status)

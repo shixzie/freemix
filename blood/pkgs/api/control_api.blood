@@ -17,71 +17,72 @@ priv fn api_command_id(principal: u64, supplied: Option<str>) -> str needs { std
     "api-${nonce.text()}"
 }
 
-/// Typed HTTP control API over the narrow authority contract.
+/// Typed HTTP control API over the narrow authority contract. Each route fails with the whole answer, made by `api_refused`:
+/// of an error of its own the web server would send the status alone.
 @derive(http.Api)
 @http.Api(description: "FreeMix daemon HTTP control API")
 pub service ControlApi {
     @http.get(path: "/api/status")
     @http.headers(auth: "Authorization")
-    fn status(auth: Option<str>) -> ApiStatusView fails { ApiError }
+    fn status(auth: Option<str>) -> ApiStatusView fails { http.Answered }
 
     @http.get(path: "/api/inputs")
     @http.headers(auth: "Authorization")
-    fn inputs(auth: Option<str>) -> ApiInputsView fails { ApiError }
+    fn inputs(auth: Option<str>) -> ApiInputsView fails { http.Answered }
 
     @http.get(path: "/api/overlays")
     @http.headers(auth: "Authorization")
-    fn overlays(auth: Option<str>) -> ApiOverlaysView fails { ApiError }
+    fn overlays(auth: Option<str>) -> ApiOverlaysView fails { http.Answered }
 
     @http.post(path: "/api/switch/preview")
     @http.body(body)
     @http.headers(auth: "Authorization")
-    fn switch_preview(body: ApiPreviewRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+    fn switch_preview(body: ApiPreviewRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
     @http.post(path: "/api/switch/cut")
     @http.body(body)
     @http.headers(auth: "Authorization")
-    fn switch_cut(body: ApiCutRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+    fn switch_cut(body: ApiCutRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
     @http.post(path: "/api/switch/transition")
     @http.body(body)
     @http.headers(auth: "Authorization")
-    fn switch_transition(body: ApiTransitionRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+    fn switch_transition(body: ApiTransitionRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
     @http.post(path: "/api/overlays")
     @http.body(body)
     @http.headers(auth: "Authorization")
-    fn overlays_set(body: ApiOverlaySetRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+    fn overlays_set(body: ApiOverlaySetRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
     @http.post(path: "/api/record/start")
     @http.body(body)
     @http.headers(auth: "Authorization")
-    fn record_start(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+    fn record_start(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
     @http.post(path: "/api/record/stop")
     @http.body(body)
     @http.headers(auth: "Authorization")
-    fn record_stop(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+    fn record_stop(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
     @http.post(path: "/api/stream/start")
     @http.body(body)
     @http.headers(auth: "Authorization")
-    fn stream_start(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+    fn stream_start(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
     @http.post(path: "/api/stream/stop")
     @http.body(body)
     @http.headers(auth: "Authorization")
-    fn stream_stop(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+    fn stream_stop(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
     @http.post(path: "/api/media/control")
     @http.body(body)
     @http.headers(auth: "Authorization")
-    fn media_control(body: ApiMediaControlRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError }
+    fn media_control(body: ApiMediaControlRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered }
 
     @http.post(path: "/api/media/settings")
     @http.body(body)
     @http.headers(auth: "Authorization")
-    fn media_settings(body: ApiMediaSettingsRequest, auth: Option<str>) -> ApiMediaSettingsAck fails { ApiError }
+    fn media_settings(body: ApiMediaSettingsRequest, auth: Option<str>) -> ApiMediaSettingsAck fails { http.Answered }
 
     @http.get(path: "/api", kind: .Reply)
     @http.headers(auth: "Authorization")
@@ -95,7 +96,7 @@ pub service ControlApi {
 
     @http.get(path: "/v1/whoami")
     @http.headers(auth: "Authorization")
-    fn whoami(auth: Option<str>) -> ApiWhoAmI fails { ApiError }
+    fn whoami(auth: Option<str>) -> ApiWhoAmI fails { http.Answered }
 }
 
 priv fn api_transition_kind(kind: str) -> freemix.protocol.TransitionFavoriteEffect fails { ApiError } {
@@ -122,187 +123,252 @@ priv fn stinger_payload(body: ApiTransitionRequest, snapshot: freemix.protocol.S
     .Bank { operation: .Stinger { slot, duration_frames } }
 }
 
+priv fn typed_status(auth: Option<str>) -> ApiStatusView needs { freemix.ingress.Authority, TokenAuthenticator } fails { ApiError } {
+    let caller = require_caller(auth)?
+    let _ = caller
+    let snapshot = authority_snapshot()?
+    api_status_view(snapshot)
+}
+
+priv fn typed_inputs(auth: Option<str>) -> ApiInputsView needs { freemix.ingress.Authority, TokenAuthenticator } fails { ApiError } {
+    let caller = require_caller(auth)?
+    let _ = caller
+    let snapshot = authority_snapshot()?
+    api_inputs_view(snapshot)
+}
+
+priv fn typed_overlays(auth: Option<str>) -> ApiOverlaysView needs { freemix.ingress.Authority, TokenAuthenticator } fails { ApiError } {
+    let caller = require_caller(auth)?
+    let _ = caller
+    let snapshot = authority_snapshot()?
+    api_overlays_view(snapshot)
+}
+
+priv fn typed_switch_preview(body: ApiPreviewRequest, auth: Option<str>) -> ApiCommandAck needs { freemix.ingress.Authority, TokenAuthenticator, std.sys.Random } fails { ApiError } {
+    let caller = require_caller(auth)?
+    let input = require_input_id(body.input)?
+    let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
+    submit_api_command(
+        caller,
+        freemix.protocol.CommandPayload.SelectPreview { input },
+        cmd_id,
+        .None,
+    )?
+}
+
+priv fn typed_switch_cut(body: ApiCutRequest, auth: Option<str>) -> ApiCommandAck needs { freemix.ingress.Authority, TokenAuthenticator, std.sys.Random } fails { ApiError } {
+    let caller = require_caller(auth)?
+    let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
+    submit_api_command(
+        caller,
+        freemix.protocol.CommandPayload.Cut,
+        cmd_id,
+        body.expected_revision,
+    )?
+}
+
+priv fn typed_switch_transition(body: ApiTransitionRequest, auth: Option<str>) -> ApiCommandAck needs { freemix.ingress.Authority, TokenAuthenticator, std.sys.Random } fails { ApiError } {
+    let caller = require_caller(auth)?
+    let snapshot = authority_snapshot()?
+    let effect = api_transition_kind(body.kind)?
+    if effect is .Stinger(_) && body.input.is_some() {
+        fail ApiError.BadRequest { detail: "a Stinger takes Preview; select its source there first" }
+    }
+    let duration_ms = match body.duration_ms {
+        .Some(value) => value,
+        .None => DEFAULT_TRANSITION_MILLIS,
+    }
+    let duration_frames = api_ms_to_frames(duration_ms, snapshot.frame_rate)?
+    let named: Option<freemix.protocol.WireInputId> = match body.input {
+        .Some(raw) => .Some(require_input_id(raw)?),
+        .None => .None,
+    }
+    let payload = match effect {
+        .Cut => fail ApiError.BadRequest { detail: "use /api/switch/cut for an instant cut" },
+        .Mix(kind) => if named is .Some(input) {
+            freemix.protocol.CommandPayload.TakeInput { input, kind: .Some(kind), duration_frames }
+        } else if kind == .Fade {
+            freemix.protocol.CommandPayload.Fade { duration_frames }
+        } else {
+            freemix.protocol.CommandPayload.Transition { kind, duration_frames }
+        },
+        .Stinger(slot) => stinger_payload(body, snapshot, slot, duration_frames)?,
+    }
+    let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
+    submit_api_command(caller, payload, cmd_id, body.expected_revision)?
+}
+
+priv fn typed_overlays_set(body: ApiOverlaySetRequest, auth: Option<str>) -> ApiCommandAck needs { freemix.ingress.Authority, TokenAuthenticator, std.sys.Random } fails { ApiError } {
+    let caller = require_caller(auth)?
+    let channel = require_overlay_channel(body.channel)?
+    let source: Option<freemix.protocol.WireInputId> = match body.source {
+        .Some(raw) => .Some(require_input_id(raw)?),
+        .None => .None,
+    }
+    let snapshot = authority_snapshot()?
+    let duration_frames = match body.duration_ms {
+        .Some(ms) => api_ms_to_frames(ms, snapshot.frame_rate)?,
+        .None => 1u32,
+    }
+    let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
+    submit_api_command(
+        caller,
+        freemix.protocol.CommandPayload.SetOverlay {
+            channel,
+            source,
+            active: body.active,
+            duration_frames,
+        },
+        cmd_id,
+        .None,
+    )?
+}
+
+priv fn typed_record_start(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck needs { freemix.ingress.Authority, TokenAuthenticator, std.sys.Random } fails { ApiError } {
+    let caller = require_caller(auth)?
+    let recorder = require_recorder(body.recorder)?
+    let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
+    submit_api_command(
+        caller,
+        freemix.protocol.CommandPayload.RecordStart { recorder },
+        cmd_id,
+        .None,
+    )?
+}
+
+priv fn typed_record_stop(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck needs { freemix.ingress.Authority, TokenAuthenticator, std.sys.Random } fails { ApiError } {
+    let caller = require_caller(auth)?
+    let recorder = require_recorder(body.recorder)?
+    let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
+    submit_api_command(
+        caller,
+        freemix.protocol.CommandPayload.RecordStop { recorder },
+        cmd_id,
+        .None,
+    )?
+}
+
+priv fn typed_stream_start(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck needs { freemix.ingress.Authority, TokenAuthenticator, std.sys.Random } fails { ApiError } {
+    let caller = require_caller(auth)?
+    let target = require_stream_target(body.target)?
+    let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
+    submit_api_command(
+        caller,
+        freemix.protocol.CommandPayload.StreamStart { target },
+        cmd_id,
+        .None,
+    )?
+}
+
+priv fn typed_stream_stop(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck needs { freemix.ingress.Authority, TokenAuthenticator, std.sys.Random } fails { ApiError } {
+    let caller = require_caller(auth)?
+    let target = require_stream_target(body.target)?
+    let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
+    submit_api_command(
+        caller,
+        freemix.protocol.CommandPayload.StreamStop { target },
+        cmd_id,
+        .None,
+    )?
+}
+
+priv fn typed_media_control(body: ApiMediaControlRequest, auth: Option<str>) -> ApiCommandAck needs { freemix.ingress.Authority, TokenAuthenticator, std.sys.Random } fails { ApiError } {
+    let caller = require_caller(auth)?
+    let input = require_input_id(body.input)?
+    let operation = require_media_operation(body.operation, body.frame)?
+    let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
+    submit_api_command(
+        caller,
+        freemix.protocol.CommandPayload.Media { input, operation },
+        cmd_id,
+        body.expected_revision,
+    )?
+}
+
+priv fn typed_media_settings(body: ApiMediaSettingsRequest, auth: Option<str>) -> ApiMediaSettingsAck needs { freemix.ingress.Authority, TokenAuthenticator, std.sys.Random } fails { ApiError } {
+    let caller = require_caller(auth)?
+    let input = require_input_id(body.input)?
+    let patch = require_media_patch(body)?
+    let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
+    let ack = submit_api_command(
+        caller,
+        freemix.protocol.CommandPayload.ConfigureMedia { input, patch },
+        cmd_id,
+        body.expected_revision,
+    )?
+    // The settings are taken by now, so this is no refusal that may be repeated at will.
+    let snapshot = try { authority_snapshot()? } catch {
+        why => fail ApiError.OutcomeUnknown { detail: "the settings were accepted, but the show could not be read afterwards: ${why.message()}" }
+    }
+    ApiMediaSettingsAck {
+        accepted: ack.accepted,
+        id: ack.id.clone(),
+        revision: ack.revision,
+        reload_required: snapshot.media_reload.contains(input),
+    }
+}
+
+priv fn typed_whoami(auth: Option<str>) -> ApiWhoAmI needs { TokenAuthenticator } fails { ApiError } {
+    let caller = require_caller(auth)?
+    ApiWhoAmI {
+        kind: "token".clone(),
+        role: freemix.protocol.Role.token(caller.role),
+        principal_id: caller.principal_id,
+        session_id: caller.session_id,
+    }
+}
+
 pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAuthenticator, std.sys.Random } {
-    fn status(auth: Option<str>) -> ApiStatusView fails { ApiError } {
-        let caller = require_caller(auth)?
-        let _ = caller
-        let snapshot = authority_snapshot()?
-        api_status_view(snapshot)
+    fn status(auth: Option<str>) -> ApiStatusView fails { http.Answered } {
+        try { typed_status(auth)? } catch { why => fail api_refused(why) }
     }
 
-    fn inputs(auth: Option<str>) -> ApiInputsView fails { ApiError } {
-        let caller = require_caller(auth)?
-        let _ = caller
-        let snapshot = authority_snapshot()?
-        api_inputs_view(snapshot)
+    fn inputs(auth: Option<str>) -> ApiInputsView fails { http.Answered } {
+        try { typed_inputs(auth)? } catch { why => fail api_refused(why) }
     }
 
-    fn overlays(auth: Option<str>) -> ApiOverlaysView fails { ApiError } {
-        let caller = require_caller(auth)?
-        let _ = caller
-        let snapshot = authority_snapshot()?
-        api_overlays_view(snapshot)
+    fn overlays(auth: Option<str>) -> ApiOverlaysView fails { http.Answered } {
+        try { typed_overlays(auth)? } catch { why => fail api_refused(why) }
     }
 
-    fn switch_preview(body: ApiPreviewRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
-        let caller = require_caller(auth)?
-        let input = require_input_id(body.input)?
-        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
-        submit_api_command(
-            caller,
-            freemix.protocol.CommandPayload.SelectPreview { input },
-            cmd_id,
-            .None,
-        )?
+    fn switch_preview(body: ApiPreviewRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered } {
+        try { typed_switch_preview(body, auth)? } catch { why => fail api_refused(why) }
     }
 
-    fn switch_cut(body: ApiCutRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
-        let caller = require_caller(auth)?
-        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
-        submit_api_command(
-            caller,
-            freemix.protocol.CommandPayload.Cut,
-            cmd_id,
-            body.expected_revision,
-        )?
+    fn switch_cut(body: ApiCutRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered } {
+        try { typed_switch_cut(body, auth)? } catch { why => fail api_refused(why) }
     }
 
-    fn switch_transition(body: ApiTransitionRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
-        let caller = require_caller(auth)?
-        let snapshot = authority_snapshot()?
-        let effect = api_transition_kind(body.kind)?
-        if effect is .Stinger(_) && body.input.is_some() {
-            fail ApiError.BadRequest { detail: "a Stinger takes Preview; select its source there first" }
-        }
-        let duration_ms = match body.duration_ms {
-            .Some(value) => value,
-            .None => DEFAULT_TRANSITION_MILLIS,
-        }
-        let duration_frames = api_ms_to_frames(duration_ms, snapshot.frame_rate)?
-        let named: Option<freemix.protocol.WireInputId> = match body.input {
-            .Some(raw) => .Some(require_input_id(raw)?),
-            .None => .None,
-        }
-        let payload = match effect {
-            .Cut => fail ApiError.BadRequest { detail: "use /api/switch/cut for an instant cut" },
-            .Mix(kind) => if named is .Some(input) {
-                freemix.protocol.CommandPayload.TakeInput { input, kind: .Some(kind), duration_frames }
-            } else if kind == .Fade {
-                freemix.protocol.CommandPayload.Fade { duration_frames }
-            } else {
-                freemix.protocol.CommandPayload.Transition { kind, duration_frames }
-            },
-            .Stinger(slot) => stinger_payload(body, snapshot, slot, duration_frames)?,
-        }
-        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
-        submit_api_command(caller, payload, cmd_id, body.expected_revision)?
+    fn switch_transition(body: ApiTransitionRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered } {
+        try { typed_switch_transition(body, auth)? } catch { why => fail api_refused(why) }
     }
 
-    fn overlays_set(body: ApiOverlaySetRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
-        let caller = require_caller(auth)?
-        let channel = require_overlay_channel(body.channel)?
-        let source: Option<freemix.protocol.WireInputId> = match body.source {
-            .Some(raw) => .Some(require_input_id(raw)?),
-            .None => .None,
-        }
-        let snapshot = authority_snapshot()?
-        let duration_frames = match body.duration_ms {
-            .Some(ms) => api_ms_to_frames(ms, snapshot.frame_rate)?,
-            .None => 1u32,
-        }
-        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
-        submit_api_command(
-            caller,
-            freemix.protocol.CommandPayload.SetOverlay {
-                channel,
-                source,
-                active: body.active,
-                duration_frames,
-            },
-            cmd_id,
-            .None,
-        )?
+    fn overlays_set(body: ApiOverlaySetRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered } {
+        try { typed_overlays_set(body, auth)? } catch { why => fail api_refused(why) }
     }
 
-    fn record_start(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
-        let caller = require_caller(auth)?
-        let recorder = require_recorder(body.recorder)?
-        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
-        submit_api_command(
-            caller,
-            freemix.protocol.CommandPayload.RecordStart { recorder },
-            cmd_id,
-            .None,
-        )?
+    fn record_start(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered } {
+        try { typed_record_start(body, auth)? } catch { why => fail api_refused(why) }
     }
 
-    fn record_stop(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
-        let caller = require_caller(auth)?
-        let recorder = require_recorder(body.recorder)?
-        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
-        submit_api_command(
-            caller,
-            freemix.protocol.CommandPayload.RecordStop { recorder },
-            cmd_id,
-            .None,
-        )?
+    fn record_stop(body: ApiRecorderRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered } {
+        try { typed_record_stop(body, auth)? } catch { why => fail api_refused(why) }
     }
 
-    fn stream_start(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
-        let caller = require_caller(auth)?
-        let target = require_stream_target(body.target)?
-        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
-        submit_api_command(
-            caller,
-            freemix.protocol.CommandPayload.StreamStart { target },
-            cmd_id,
-            .None,
-        )?
+    fn stream_start(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered } {
+        try { typed_stream_start(body, auth)? } catch { why => fail api_refused(why) }
     }
 
-    fn stream_stop(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
-        let caller = require_caller(auth)?
-        let target = require_stream_target(body.target)?
-        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
-        submit_api_command(
-            caller,
-            freemix.protocol.CommandPayload.StreamStop { target },
-            cmd_id,
-            .None,
-        )?
+    fn stream_stop(body: ApiStreamRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered } {
+        try { typed_stream_stop(body, auth)? } catch { why => fail api_refused(why) }
     }
 
-    fn media_control(body: ApiMediaControlRequest, auth: Option<str>) -> ApiCommandAck fails { ApiError } {
-        let caller = require_caller(auth)?
-        let input = require_input_id(body.input)?
-        let operation = require_media_operation(body.operation, body.frame)?
-        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
-        submit_api_command(
-            caller,
-            freemix.protocol.CommandPayload.Media { input, operation },
-            cmd_id,
-            body.expected_revision,
-        )?
+    fn media_control(body: ApiMediaControlRequest, auth: Option<str>) -> ApiCommandAck fails { http.Answered } {
+        try { typed_media_control(body, auth)? } catch { why => fail api_refused(why) }
     }
 
-    fn media_settings(body: ApiMediaSettingsRequest, auth: Option<str>) -> ApiMediaSettingsAck fails { ApiError } {
-        let caller = require_caller(auth)?
-        let input = require_input_id(body.input)?
-        let patch = require_media_patch(body)?
-        let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
-        let ack = submit_api_command(
-            caller,
-            freemix.protocol.CommandPayload.ConfigureMedia { input, patch },
-            cmd_id,
-            body.expected_revision,
-        )?
-        let snapshot = authority_snapshot()?
-        ApiMediaSettingsAck {
-            accepted: ack.accepted,
-            id: ack.id.clone(),
-            revision: ack.revision,
-            reload_required: snapshot.media_reload.contains(input),
-        }
+    fn media_settings(body: ApiMediaSettingsRequest, auth: Option<str>) -> ApiMediaSettingsAck fails { http.Answered } {
+        try { typed_media_settings(body, auth)? } catch { why => fail api_refused(why) }
     }
 
     fn vmix_api(auth: Option<str>, req: http.Request) -> http.Response {
@@ -319,13 +385,7 @@ pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAut
         handle_vmix_http_route(auth, req, cmd_id)
     }
 
-    fn whoami(auth: Option<str>) -> ApiWhoAmI fails { ApiError } {
-        let caller = require_caller(auth)?
-        ApiWhoAmI {
-            kind: "token".clone(),
-            role: freemix.protocol.Role.token(caller.role),
-            principal_id: caller.principal_id,
-            session_id: caller.session_id,
-        }
+    fn whoami(auth: Option<str>) -> ApiWhoAmI fails { http.Answered } {
+        try { typed_whoami(auth)? } catch { why => fail api_refused(why) }
     }
 }

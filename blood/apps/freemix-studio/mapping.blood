@@ -184,6 +184,20 @@ priv fn studio_problem_fallback(response: StudioHttpResponse) -> str {
     }
 }
 
+/// What the daemon said of a refusal. An answer without its code, as from a proxy, is judged by its status.
+pub fn studio_rejection(response: StudioHttpResponse) -> StudioRejection {
+    let .Ok(said) = (try std.json.decode<freemix.api.ApiRefusal>(response.body)) else {
+        return studio_rejection_for_status(response.status, studio_problem_detail(response.clone()))
+    }
+    StudioRejection {
+        code: said.code.clone(),
+        message: said.problem.detail.clone(),
+        reason: freemix.protocol.RefusalCode.from_token(said.code),
+        // What may have been done is not simply sent again.
+        retryable: said.retryable && said.outcome == freemix.api.OUTCOME_NOT_DONE,
+    }
+}
+
 /// Maps an HTTP rejection status onto the `CommandResult.Rejected` vocabulary.
 pub fn studio_rejection_for_status(status: u16, detail: str) -> StudioRejection {
     match status {

@@ -131,7 +131,7 @@ priv fn mixer_ceiling_action(ctx: Context, caller: freemix.ingress.CallerContext
 
 priv fn ceiling_again(ctx: Context, caller: freemix.ingress.CallerContext, token: str, typed: Option<(str, str)>, status: u16, note: str)
     -> http.Response needs { http.App, freemix.api.ControlApi, freemix.ingress.Editors, std.sys.Random } fails { freemix.api.ApiError } {
-    let state = freemix.api.ControlApi.status(.Some("Bearer ${token}"))?
+    let state = freemix.api.page_status(.Some("Bearer ${token}"))?
     let .Some(page) = mixer_load(caller, ctx.path, ctx.offset) else { return mixer_down(ctx) }
     mixer_desk(Context { live: false, ..ctx.clone() }, state, page, audio_levels(token), .None, note, status, typed)
 }

@@ -524,8 +524,7 @@ priv fn studio_dispatch_command(
                         },
                     }
                 } else {
-                    let detail: str = studio_problem_detail(response.clone())
-                    let rejection = studio_rejection_for_status(response.status, detail)
+                    let rejection = studio_rejection(response)
                     studio_reject_command(
                         state,
                         command,

@@ -6150,6 +6150,22 @@ for the disk. After `outcome unknown` the change may still be carried out: read
 the state before you repeat the request. A request of `/api` with the same
 `idempotency_key` can be repeated and acts once.
 
+Every refusal of a route with a path under `/api`, and of `/v1/whoami`, is
+`application/problem+json` with `detail`, the reason in words, and:
+
+- `code`: as on a control session, and also `unauthorized`, `bad_request` and
+  `unsupported`;
+- `outcome`: `not_done` when nothing of the request was done, or `unknown` when it
+  may have been done or may still be;
+- `retryable`: whether the same request may succeed later;
+- `current_revision`, when the show itself refused.
+
+With `not_done` and `retryable` a client may simply send the request again. With
+`unknown` it repeats only with the same `idempotency_key`, or reads the state
+first; both come with status 503, so the status alone does not say which it is. A
+refusal without `outcome` came from the web server, before the show was asked: a
+body that is no valid JSON (422), a page of another site (403), a wrong path (404).
+
 This adapter is isolated from the native protocol and is not the basis of new
 features. FreeMix-only capabilities use a separate namespace and do not alter
 the compatibility surface.

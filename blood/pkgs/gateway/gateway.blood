@@ -203,12 +203,12 @@ priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerCon
     let back = if posting { origin_page(form, ctx.deck) } else { "/" }
     let auth = Option<str>.Some("Bearer ${session.token}")
     try {
-        let who = freemix.api.ControlApi.whoami(auth)?
+        let who = freemix.api.page_whoami(auth)?
         if ctx.path == "/whoami" { return identity(ctx, who) }
         if ctx.push { return tally_live_page(ctx, who.role == "operator" || who.role == "admin") }
         // The form names which of the two mixer pages it came from.
         if posting && ctx.path == "/mixer" { return mixer_action(ctx, caller, session.token, form)? }
-        let state = freemix.api.ControlApi.status(auth)?
+        let state = freemix.api.page_status(auth)?
         if posting && ctx.path == "/titles" { return title_action(ctx, caller, auth, form)? }
         if posting {
             let .Some(id) = nonce() else { return problem(503, es) }

@@ -301,7 +301,7 @@ priv fn title_editor(ctx: Context, caller: freemix.ingress.CallerContext, state:
 /// Shows the title as it is now, with the draft on top.
 priv fn title_again(ctx: Context, caller: freemix.ingress.CallerContext, auth: Option<str>, sent: TitleForm, status: u16, note: str)
     -> http.Response needs { freemix.api.ControlApi, freemix.ingress.Editors, std.sys.Random } fails { freemix.api.ApiError } {
-    let state = freemix.api.ControlApi.status(auth)?
+    let state = freemix.api.page_status(auth)?
     match title_load(caller, ctx.focus) {
         .Ready(desk) => {
             // Field numbers mean nothing in another project.

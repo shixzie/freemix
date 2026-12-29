@@ -402,7 +402,7 @@ priv layer RejoinTokens(state: std.sync.Mutex<RejoinState>): freemix.api.TokenAu
 
 /// The status also says that the controller is gone. The rest is unchanged.
 priv layer RejoinStatus(state: std.sync.Mutex<RejoinState>): freemix.api.ControlApi needs { freemix.api.ControlApi } {
-    fn status(auth: Option<str>) -> freemix.api.ApiStatusView fails { freemix.api.ApiError } {
+    fn status(auth: Option<str>) -> freemix.api.ApiStatusView fails { http.Answered } {
         let view = freemix.api.ControlApi.status(auth)?
         if (state.with { s => s.lost }) { view.controller_lost = .Some(true) }
         view

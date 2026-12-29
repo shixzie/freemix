@@ -194,7 +194,7 @@ priv fn mix_body(html: str, key: str, op: str, gain: str = "") -> str {
 
 priv fn mix_open(ctx: Context, role: freemix.protocol.Role) -> http.Response
     needs { http.App, freemix.api.ControlApi, freemix.ingress.Editors, std.sys.Random } fails { freemix.api.ApiError } {
-    mixer_page(ctx, mix_caller(role), freemix.api.ControlApi.status(.Some("Bearer mixer"))?, "mixer")
+    mixer_page(ctx, mix_caller(role), freemix.api.page_status(.Some("Bearer mixer"))?, "mixer")
 }
 
 priv fn mix_send(ctx: Context, body: str) -> http.Response

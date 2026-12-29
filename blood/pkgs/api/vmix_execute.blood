@@ -31,7 +31,7 @@ pub fn submit_api_command(
         let way = if cmd_id.starts_with("retry-") { "repeat the request with the same idempotency_key for its answer" }
             else if cmd_id.starts_with("web-") { LOOK_FIRST_WORDS.clone() }
             else { "${LOOK_FIRST_WORDS}; a request with an idempotency_key can be repeated and acts once" }
-        fail ApiError.Unavailable { detail: "outcome unknown: ${detail}; ${way}" }
+        fail ApiError.OutcomeUnknown { detail: "${detail}; ${way}" }
     }
     api_command_ack(said)?
 }

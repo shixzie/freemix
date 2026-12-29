@@ -347,7 +347,7 @@ priv fn board_press(token: str, caller: freemix.ingress.CallerContext, form: str
     }
     // Where the title is shown, first: the command names it, and the show
     // refuses the command if that has changed since.
-    let state = match (try freemix.api.ControlApi.status(.Some("Bearer ${token}"))) {
+    let state = match (try freemix.api.page_status(.Some("Bearer ${token}"))) {
         .Ok(found) => found,
         .Err(error) => return .Err(room_refused(error)),
     }
