@@ -455,8 +455,8 @@ priv fn check_period(seconds: u64, spec: SinkSpec) fails { SinkError } {
     if seconds % spec.keyframe_s != 0 { bad("segment seconds must be a multiple of keyframe_s")? }
 }
 
-/// Refuses anything the pipes, the encoder or the target could not honour.
-pub fn check_sink_spec(spec: SinkSpec) fails { SinkError } {
+/// Refuses a managed recording that its writer could not keep.
+priv fn check_recording(spec: SinkSpec) fails { SinkError } {
     if spec.recording is .Some(plan) {
         let .File { path, container, wav } = spec.target else {
             fail SinkError.InvalidSpec { detail: "managed recording requires fragmented MP4 or MOV" }
@@ -472,6 +472,11 @@ pub fn check_sink_spec(spec: SinkSpec) fails { SinkError } {
             if folder == (std.path.parent(path) ?? "") { bad("the two recording directories must be distinct")? }
         }
     }
+}
+
+/// Refuses anything the pipes, the encoder or the target could not honour.
+pub fn check_sink_spec(spec: SinkSpec) fails { SinkError } {
+    check_recording(spec)?
     between(spec.width, 16, 8192, "width")?
     between(spec.height, 16, 8192, "height")?
     if spec.width % 2 != 0 || spec.height % 2 != 0 { bad("width and height must be even")? }
