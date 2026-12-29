@@ -3173,6 +3173,10 @@ msgctxt "cli.48339ccee0ce"
 msgid "press sends one key after the other. A key that waits over 1.5 s behind a slow one is not sent, and press says so."
 msgstr "يرسل press المفاتيح واحدًا بعد الآخر. المفتاح الذي ينتظر أكثر من 1.5 ثانية خلف مفتاح بطيء لا يُرسل، ويخبرك press بذلك."
 
+msgctxt "cli.4147208c1a20"
+msgid "A take that names an input waits as long as the take before it, unless a later key changes Program. Only the last one is sent."
+msgstr "الإخراج على الهواء الذي يسمّي مدخلًا ينتظر بقدر ما ينتظر الإخراج الذي قبله، إلا إذا غيّر مفتاح لاحق البرنامج. ولا يُرسل إلا الأخير."
+
 msgctxt "cli.0011f2ca5bff"
 msgid "Keys, clicks and wheel of one console. Studio reads keymap.json beside its preferences and follows a change."
 msgstr "مفاتيح ونقرات وعجلة لوحة تحكم واحدة. يقرأ Studio الملف keymap.json بجانب تفضيلاته ويتابع أي تغيير."
