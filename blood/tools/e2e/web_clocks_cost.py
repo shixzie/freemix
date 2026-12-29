@@ -1,16 +1,20 @@
 """What a page of /guests and one of /clocks cost the show thread of the real freemixd.
 
-/clocks is measured with one clock and one title, where it shows the scoreboard, and then with 64 running clocks and 40 titles,
-which it lists. /guests is measured there too, with eight guests and 64 inputs. Twenty browsers ask, each over a connection of its
-own; the clocks run and the guests' own pages ask too. The time is the kernel's count of the show thread's processor time, beside
-rounds in which nobody asks, in the same show; the middle of three rounds counts.
-The show thread checks each sign-in and copies what the page shows, once in 250 ms for all readers of one role. The text is the web
-worker's: one that nobody has asked for yet is written, and the same one again is reused.
+/clocks is measured with one clock and one title, where it shows the scoreboard; with 64 running clocks and 40 titles, which it
+lists; and with 256 clocks, the most that a show can have. /guests is measured with eight guests and 64 inputs. Twenty browsers
+ask, each over a connection of its own; the clocks run and the guests' own pages ask too. The time is the kernel's count of the
+show thread's processor time, beside rounds in which nobody asks, in the same show; the middle of three rounds counts.
+The show thread checks each sign-in and copies what the page shows, once in 250 ms for all readers of one role: the clocks for
+every title together, each title by itself. The text is the web worker's: one that nobody has asked for yet is written, and the
+same one again is reused.
 Judged:
-- the cost of a page, at five times the pace of a real one: with one address, and apart from it with twelve, so that the worker writes;
-- the same where every request takes a copy: 40 titles in turn, each asked for again after more than 250 ms;
-- what the twenty together cost in a second, at the pace of the real page, which asks twice a second.
-Only told: the worker's cost, and the daemon's own times of its dearest page in a second.
+- the cost of a page, at many times the pace of a real one: with one address, and apart from it with twelve, so that the worker writes;
+- the same where every request takes a copy of its title: 40 titles in turn, each asked for again after more than 250 ms;
+- what the twenty together cost in a second, at the pace of the real page: /clocks asks twice a second, /guests once;
+- what ONE copy costs, which the figures above do not show where most pages take none. This is the daemon's own time of the
+  dearest page of a second, the middle of the seconds. It goes by the clock and so is never too low: under the limit it passes,
+  over it or never seen there is no verdict.
+Only told: the worker's cost, and the rest of the daemon's own times.
 usage: FM_BIN=... FM_WORK=... web_clocks_cost.py [PAGE]...
 """
 import http.client, itertools, json, os, re, secrets, statistics, sys, threading, time, urllib.parse
@@ -20,13 +24,17 @@ from web_cdp import Failed
 PAGES = sys.argv[1:] or ["/guests", "/clocks"]
 # Guests need native media, which takes a show of up to 64 inputs: the demo has four, and the rest are pictures and titles.
 GUESTS, PICTURES, TITLES, CLOCKS = 8, 20, 40, 64
-# The most that one page may cost the show thread, in ms, on an optimised daemon.
+# `MAX_PRODUCTION_CLOCKS` in pkgs/model.
+MOST_CLOCKS = 256
+# The most that one page may cost the show thread, and one copy of what it shows, in ms, on an optimised daemon.
 LIMIT = 2.0
 # The most that twenty browsers with the same page may cost the show thread in a second, in ms.
 CROWD_LIMIT = 80.0
 REPORT = {"camera": "Ready", "microphone": "Ready", "speaker": "Ready", "audio_on": True, "video_on": True,
           "round_trip_ms": 40, "echo_loss_db10": 300, "jitter_ms": 7, "loss_permille": 12, "send_kbps": 900, "receive_kbps": 800}
-SPAN, CROWD, ROUNDS, PACE, FAST, SLOWER, ADDRESSES = 8, 20, 3, 0.5, 0.1, 0.15, 12
+SPAN, CROWD, ROUNDS, FAST, SLOWER, ADDRESSES = 8, 20, 3, 0.1, 0.15, 12
+# Seconds between two questions of the real page, see `data-every` in pkgs/gateway/desk.blood.
+PACE = {"/guests": 1, "/clocks": 0.5}
 
 
 class Show(web_daemon.Daemon):
@@ -68,8 +76,8 @@ class Show(web_daemon.Daemon):
         self.start()
 
     def fill(self):
-        """The other titles and clocks."""
-        for n in range(2, TITLES + 1): self.design(200 + n, "Title %d" % n, "lower_third")
+        """The other titles, each with a scoreboard, and more clocks."""
+        for n in range(2, TITLES + 1): self.design(200 + n, "Title %d" % n, "score_bug")
         self.add_clocks([100 + n for n in range(2, CLOCKS + 1)])
 
     def design(self, number, name, preset):
@@ -78,7 +86,11 @@ class Show(web_daemon.Daemon):
     def add_clocks(self, numbers):
         for n in numbers:
             self.agent("clocks.create", {"clock": str(n), "name": "Clock %d" % n, "kind": "count_down", "format": "ms", "preset_ms": 3600000}, "edit")
-        prints = {int(c["clock"]): c["fingerprint"] for c in self.agent("clocks.list", {})["clocks"]}
+        prints, at = {}, 0
+        while at is not None:
+            page = self.agent("clocks.list", {"offset": at})
+            prints.update((int(c["clock"]), c["fingerprint"]) for c in page["clocks"])
+            at = page.get("next_offset")
         for n in numbers: self.agent("clocks.start", {"clock": str(n), "fingerprint": prints[n]}, "clocks")
 
     def own(self):
@@ -190,10 +202,10 @@ class Case:
         if titles:
             # Forty requests go by before a title comes again, by a browser of the same role.
             rows = [[first + "&input=%d" % titles[(i + CROWD * k) % len(titles)] for k in range(len(titles) // CROWD)] for i in range(CROWD)]
-            self.ways = [("another title each time", rows, SLOWER)]
+            self.ways = [("a copy for each request", rows, SLOWER)]
         else:
             self.ways = [("one address", [[first]] * CROWD, FAST), ("twelve addresses", [["%s&offset=%d" % (first, i % ADDRESSES)] for i in range(CROWD)], FAST),
-                         ("the real pace", [[first]] * CROWD, PACE)]
+                         ("the real pace", [[first]] * CROWD, PACE[page])]
         self.rounds = {way: [] for way, _, _ in self.ways}
 
 
@@ -286,10 +298,17 @@ def measure(cases):
         worker = max(rest, key=lambda t: price(rows, t, rest[t])[0])
         print("  INFO %s costs the web worker, with TLS: %s" % (case.name, ", ".join(
             "%.0f us (%s)" % (1000 * price(got, worker, rest[worker])[0], way) for way, got in case.rounds.items())), flush=True)
-        # Another request can be the dearest of every second, and then these times are not known.
         told = [one for got in case.rounds.values() for _, _, seen in got for one in seen]
-        print("  INFO the dearest %s of a second, by the daemon's own clock: %s" % (case.name, "%s us on the show thread, of that %s for the sign-in check and %s for the copy, middle of %d" % (
-            tuple("%.0f" % statistics.median(one[k] for one in told) for k in range(3)) + (len(told),)) if told else "never seen"), flush=True)
+        if not told:
+            print("  %s: the daemon never named it as the dearest page of a second, so nobody knows what one copy costs" % case.name, flush=True)
+            unsure.append("%s: what one copy costs was never seen" % case.name)
+            continue
+        whole, check, copy = (statistics.median(one[k] for one in told) for k in range(3))
+        print("  %s: one copy costs the show thread %.0f us, at worst %.0f, by the daemon's own clock, the middle of %d seconds" % (
+            case.name, copy, max(one[2] for one in told), len(told)), flush=True)
+        print("  INFO the whole of these dearest pages %.0f us, of that %.0f for the sign-in check" % (whole, check), flush=True)
+        if copy > 1000 * LIMIT: unsure.append("%s: one copy %.0f us by the clock, more than %.0f" % (case.name, copy, 1000 * LIMIT))
+        else: passed.append("%s: one copy %.0f us" % (case.name, copy))
 
 
 show, guests, passed, failed, unsure = Show(), [], [], [], []
@@ -301,13 +320,19 @@ try:
     # Graphics may not see the guests.
     jars = {page: [sign_in(show, role, page) for role in (("operator", "operator") if page == "/guests" else ("operator", "graphics"))] for page in PAGES}
     time.sleep(3)
-    clock, board, choice = b"data-op='clock-start'", b"data-row='board'", b"href='/clocks?lang=en&amp;live=0&amp;input="
-    measure([Case("/clocks", " with 1 clock and 1 title", ((clock, 1), (board, 1)))])
+    clock, board, score, choice = b"data-op='clock-start'", b"data-row='board'", b"id='now-home'", b"href='/clocks?lang=en&amp;live=0&amp;input="
+    measure([Case("/clocks", " with 1 clock and 1 title", ((clock, 1), (board, 1), (score, 1)))])
     show.fill()
-    full = " with %d clocks and %d titles" % (CLOCKS, TITLES)
+    titles = [show.title] + [200 + n for n in range(2, TITLES + 1)]
+
+    def clocks(count):
+        name = " with %d clocks and %d titles" % (count, TITLES)
+        return [Case("/clocks", name, ((clock, count), (choice, TITLES))),
+                Case("/clocks", name + ", another title each time", ((clock, count), (board, 1), (score, 1)), titles)]
     measure([Case("/guests", " with %d guests and 64 inputs" % GUESTS, ((b"data-op='guest-mic'", GUESTS), (b"value='input-", 64 * GUESTS))),
-             Case("/clocks", full, ((clock, CLOCKS), (choice, TITLES))),
-             Case("/clocks", full + ", a copy for each request", ((clock, CLOCKS), (board, 1)), [show.title] + [200 + n for n in range(2, TITLES + 1)])])
+             *clocks(CLOCKS)])
+    if "/clocks" in PAGES: show.add_clocks([100 + n for n in range(CLOCKS + 1, MOST_CLOCKS + 1)])
+    measure(clocks(MOST_CLOCKS))
     if failed: raise Failed("; ".join(failed))
     if unsure:
         print("NO VERDICT: %s" % "; ".join(unsure), flush=True)
