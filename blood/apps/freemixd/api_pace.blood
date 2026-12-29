@@ -1,0 +1,26 @@
+namespace freemixd_main
+
+/// Holds each signed-in client to the commands that `freemix.api.API_COMMANDS_PER_SECOND` allows under `/api` and `/vmix`.
+/// Mount right over `ControlApi.Http.App`: the routes of the pages, monitors and guests answer before it. Who has no valid
+/// token passes, uncounted, and is refused by the API itself; how often strangers may ask is not decided here.
+priv layer ApiPace: http.App needs { http.App, freemix.api.TokenAuthenticator, freemix.web_access.ClientAddress, std.sys.Clock, std.sys.Stdio } {
+    let book: std.sync.Mutex<freemix.api.ApiPaceBook> = std.sync.Mutex.new(freemix.api.ApiPaceBook.new())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        let query = std.bytes.to_str(req.query()) ?? ""
+        if !freemix.api.api_acts(req.method(), path, query) { return http.App.handle(mut req) }
+        let .Some(token) = freemix.api.bearer_token(req.header("Authorization")) else { return http.App.handle(mut req) }
+        let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(token) else { return http.App.handle(mut req) }
+        let address = freemix.web_access.ClientAddress.current()
+        let now_ms = std.sys.Clock.now() / 1_000_000
+        let wait: Option<u64> = book.with { mut b => b.count(caller, address, now_ms) }
+        let .Some(wait_ms) = wait else { return http.App.handle(mut req) }
+        if freemix.api.api_always_heard(path, query, std.bytes.to_str(req.body_bytes()) ?? "") { return http.App.handle(mut req) }
+        let line: Option<str> = book.with { mut b => b.refuse(caller, address, now_ms) }
+        if line is .Some(text) { std.sys.Stdio.eprintln("freemixd: ${text}") }
+        freemix.api.api_pace_answer(path, wait_ms)
+    }
+}

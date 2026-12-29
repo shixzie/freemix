@@ -122,6 +122,42 @@ for path, body in (("/api/switch/cut", {}), ("/api/switch/preview", {"input": 2}
         if got not in (401, 403, 404, 405): wrong.append((path, who, got))
 check("no viewer and no stranger acts over HTTP", not wrong, wrong)
 
+# ---------------------------------------------------------------- the version, and how many commands a client may send
+got = ask("GET", "/api/version")
+check("a stranger reads the number of the HTTP interface and nothing else", got[0] == 200 and json.loads(got[1]) == {"api": 1}, got[:2])
+got = ask("GET", "/api/version", None, bearer("VIEWER"))
+check("a viewer also reads the release, the protocol and the project format", got[0] == 200 and set(json.loads(got[1])) == {"api", "release", "protocol", "project_format", "vmix"}, got[:2])
+
+
+def press(link, target, method="GET"):
+    link.request(method, target, "{}" if method == "POST" else None, dict(bearer("OPERATOR"), Host=HOST, **{"Content-Type": "application/json"}))
+    r = link.getresponse()
+    return r.status, r.read(), r.headers
+
+
+# On one connection: a function that nobody knows is a command too, and changes nothing. First as a T-bar sends, then as fast as it goes.
+link = http.client.HTTPSConnection("127.0.0.1", WEB, timeout=10, context=loose, source_address=("127.0.11.1", 0))
+calm, begin = [], time.monotonic()
+for n in range(300):
+    time.sleep(max(0, begin + n / 60 - time.monotonic()))
+    calm.append(press(link, "/api?Function=Nope")[0])
+check("60 commands a second are all taken", set(calm) == {500}, sorted(set(calm)))
+begin, tries, over = time.monotonic(), 0, None
+while over is None and tries < 5000:
+    tries += 1
+    got = press(link, "/api?Function=Nope")
+    if got[0] == 429: over = got
+took = time.monotonic() - begin
+check("a flood of commands gets 429, a wait and the reason", over and over[2]["Retry-After"] == "1" and b"too many commands" in over[1], (tries, round(took, 1), over and over[:2]))
+check("and not before 300", tries > 300, tries)
+stops = []
+for n in range(20):
+    press(link, "/api?Function=Nope")
+    stops.append(press(link, "/api/stream/stop", "POST")[0])
+check("a stop is never answered 429", over and 429 not in stops, stops)
+check("the same token at another address goes on", ask("GET", "/api?Function=Nope", None, bearer("OPERATOR"), "127.0.11.2")[0] == 500)
+link.close()
+
 
 def cli(words, role, wait=30):
     env = {"PATH": os.environ["PATH"], "HOME": WORK, "FREEMIX_CONTROL_TOKEN": show.keys[role]}

@@ -21,6 +21,11 @@ priv fn api_command_id(principal: u64, supplied: Option<str>) -> str needs { std
 @derive(http.Api)
 @http.Api(description: "FreeMix daemon HTTP control API")
 pub service ControlApi {
+    /// The only route that answers without a token, and then with the number of this interface alone.
+    @http.get(path: "/api/version")
+    @http.headers(auth: "Authorization")
+    fn version(auth: Option<str>) -> ApiVersionView fails { ApiError }
+
     @http.get(path: "/api/status")
     @http.headers(auth: "Authorization")
     fn status(auth: Option<str>) -> ApiStatusView fails { ApiError }
@@ -123,6 +128,12 @@ priv fn stinger_payload(body: ApiTransitionRequest, snapshot: freemix.protocol.S
 }
 
 pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAuthenticator, std.sys.Random } {
+    fn version(auth: Option<str>) -> ApiVersionView fails { ApiError } {
+        // A wrong token is refused here as everywhere, and not answered like no token.
+        if auth.is_some() { let _ = require_caller(auth)? }
+        api_version_view(auth.is_some())
+    }
+
     fn status(auth: Option<str>) -> ApiStatusView fails { ApiError } {
         let caller = require_caller(auth)?
         let _ = caller

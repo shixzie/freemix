@@ -1,0 +1,120 @@
+namespace freemix.api
+
+// How many commands one signed-in client may send under `/api` and `/vmix`.
+//
+// Only commands count. A read, a request without a valid token and the forms of the web pages never come here: the
+// pages have limits of their own. What ends something or takes it off the air counts too, but it always goes through.
+
+/// As many a second as a control session may send. A T-bar or a fader that is sent 60 times a second stays below it.
+pub const API_COMMANDS_PER_SECOND: u64 = 100
+/// How many may come at once. A panel may set a whole show in one go.
+pub const API_COMMANDS_AT_ONCE: u64 = 300
+/// How many clients are told apart. One that has been quiet for as long as its burst takes to fill is forgotten.
+pub const API_PACED_CLIENTS: u64 = 256
+/// The log has one line of refused commands in this time at most.
+priv const API_PACE_LOG_MS: u64 = 10_000
+
+priv fn vmix_address(path: str) -> bool { path == "/api" || path == "/vmix" }
+
+/// Whether the request is a command. What only reads is not, and neither is a page under another address.
+pub fn api_acts(method: http.Method, path: str, query: str) -> bool {
+    if !vmix_address(path) { return method == .Post && path.starts_with("/api/") }
+    if method != .Get { return false }
+    // One without a function reads the state. One that cannot be read is refused by the parser, and costs as much.
+    match (try vmix_parse_parameters(query)) {
+        .Ok(parameters) => vmix_optional(parameters, "Function").is_some(),
+        .Err(_) => true,
+    }
+}
+
+/// Whether the function ends something, takes it off the air or stops a camera head. A button that starts and stops
+/// is one of them, since it may be the only stop that a panel has.
+pub fn VmixOp.always_heard(op: VmixOp) -> bool {
+    op is .FadeToBlack | .OverlayAllOff | .Overlay(_, .Out | .Off) | .Record(.Off | .Toggle) | .Stream(.Off | .Toggle)
+        | .MultiCorder(.Off | .Toggle) | .Srt(.Off | .Toggle) | .DelayRecord(.Off | .Toggle) | .Script(.Stop | .StopAll) | .PtzStop
+}
+
+/// Whether the command is carried out even when its client has sent too many. Asked only then.
+pub fn api_always_heard(path: str, query: str, body: str) -> bool {
+    if vmix_address(path) { return (try parse_http_query(query)) is .Ok(.Call(call)) && call.op.always_heard() }
+    if path == "/api/record/stop" || path == "/api/stream/stop" { return true }
+    path == "/api/overlays" && (try std.json.decode<ApiOverlaySetRequest>(body)) is .Ok(asked) && !asked.active
+}
+
+/// One client: a token at an address. The same token at two addresses is two, since several panels may share one.
+@derive(Eq, Show)
+priv struct ApiPaced {
+    principal: u64
+    address: str
+    limiter: ratelimit.Limiter
+    used_ms: u64
+}
+
+/// The commands of every client, and what the log was told of those that were refused.
+@derive(Eq, Show)
+pub struct ApiPaceBook {
+    priv clients: Vec<ApiPaced>
+    priv refused: u64
+    priv told_ms: Option<u64>
+}
+
+pub fn ApiPaceBook.new() -> ApiPaceBook { ApiPaceBook { clients: [], refused: 0, told_ms: .None } }
+
+/// Counts one command. `Some`: it is one too many, and the client may send the next one after so many milliseconds.
+pub fn ApiPaceBook.count(mut book: ApiPaceBook, caller: freemix.ingress.CallerContext, address: str, now_ms: u64) -> Option<u64> {
+    for i in 0..book.clients.len() {
+        if book.clients[i].principal != caller.principal_id || book.clients[i].address != address { continue }
+        book.clients[i].used_ms = now_ms
+        return api_wait(book.clients[i].limiter.check(freemix.server.ns_from_ms(now_ms)))
+    }
+    if book.clients.len() >= API_PACED_CLIENTS {
+        let full_ms = (API_COMMANDS_AT_ONCE / API_COMMANDS_PER_SECOND + 1) * 1_000
+        book.clients.retain { c => now_ms.saturating_sub(c.used_ms) <= full_ms }
+        // More at once than are told apart: the new one waits until another is quiet.
+        if book.clients.len() >= API_PACED_CLIENTS { return .Some(1_000) }
+    }
+    let rate = freemix.server.RateLimit { per_second: API_COMMANDS_PER_SECOND, burst: API_COMMANDS_AT_ONCE }
+    let limiter = ratelimit.Limiter.new(rate.to_limiter_config())
+    let wait = api_wait(limiter.check(freemix.server.ns_from_ms(now_ms)))
+    book.clients.push(ApiPaced { principal: caller.principal_id, address: address.clone(), limiter, used_ms: now_ms })
+    wait
+}
+
+priv fn api_wait(said: ratelimit.Decision) -> Option<u64> {
+    match said {
+        .Allowed => .None,
+        .Denied { retry_after_ns } => .Some(std.num.max<u64>(retry_after_ns.saturating_add(999_999) / 1_000_000, 1)),
+        .ExceedsBurst => .Some(1_000),
+    }
+}
+
+/// Counts a refusal. The line for the log, unless it had one shortly before.
+pub fn ApiPaceBook.refuse(mut book: ApiPaceBook, caller: freemix.ingress.CallerContext, address: str, now_ms: u64) -> Option<str> {
+    book.refused = book.refused.saturating_add(1)
+    if book.told_ms is .Some(at) && now_ms.saturating_sub(at) < API_PACE_LOG_MS { return .None }
+    book.told_ms = .Some(now_ms)
+    let place = if address == "unattributed" { "" } else { " at ${address}" }
+    .Some("web API: a client with ${freemix.protocol.Role.token(caller.role)} rights (principal ${caller.principal_id})${place} sends more than ${API_COMMANDS_PER_SECOND} commands a second; ${book.refused} refused since the start; stops and fade to black always go through")
+}
+
+/// The answer to one command too many, in the form that the address gives its other refusals.
+@derive(Eq, Show, std.Json)
+pub struct ApiPaceProblem {
+    @std.Json(flatten: true) pub problem: http.ProblemDetails
+    /// `resource_exhausted`, as on a control session.
+    pub code: str
+    pub retry_after_ms: u64
+}
+
+pub fn api_pace_answer(path: str, wait_ms: u64) -> http.Response {
+    let words = "too many commands: this client may send ${API_COMMANDS_PER_SECOND} a second; nothing was changed; send it again in ${wait_ms} ms"
+    let answer = if vmix_address(path) {
+        http.Response.text(429, "Error: ${words}").with_content_type("text/plain; charset=utf-8")
+    } else {
+        http.Response.problem_json(429, ApiPaceProblem {
+            problem: http.ProblemDetails { title: "Too Many Requests", status: .Some(429), detail: words }, code: "resource_exhausted", retry_after_ms: wait_ms,
+        })
+    }
+    // The header knows whole seconds only.
+    answer.with_header("Retry-After", "${std.num.max<u64>(wait_ms.saturating_add(999) / 1_000, 1)}").with_header("Cache-Control", "no-store")
+}

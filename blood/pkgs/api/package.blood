@@ -8,6 +8,8 @@ Package {
         Dep { name: "freemix.color" }
         Dep { name: "freemix.model" }
         Dep { name: "freemix.engine" }
+        Dep { name: "freemix.install" }
+        Dep { name: "ratelimit", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     test_deps: [

@@ -228,6 +228,33 @@ pub struct ApiStreamRequest {
     pub target: u8 = 1
 }
 
+/// The number of this HTTP interface. It goes up when a route or a field under `/api` goes away or changes its meaning.
+/// New routes and new fields leave it as it is, so a client ignores what it does not know.
+pub const API_VERSION: u32 = 1
+
+/// Answer of `/api/version`. Without a token it has `api` alone.
+@derive(Eq, Show, std.Json)
+pub struct ApiVersionView {
+    pub api: u32
+    /// The release of the program, for people. Two builds may share it, so nothing is decided by it.
+    @std.Json(omit_empty: true) pub release: Option<str> = .None
+    /// The protocol of `/v1/control` and of the control port. A client speaks exactly this one or none.
+    @std.Json(omit_empty: true) pub protocol: Option<str> = .None
+    /// The format in which this program saves projects.
+    @std.Json(omit_empty: true) pub project_format: Option<u64> = .None
+    /// The version of vMix that `/api` without a path and `/vmix` answer like.
+    @std.Json(omit_empty: true) pub vmix: Option<str> = .None
+}
+
+/// A stranger learns only which interface this is. The rest would tell which faults the program has.
+pub fn api_version_view(signed_in: bool) -> ApiVersionView {
+    if !signed_in { return ApiVersionView { api: API_VERSION } }
+    ApiVersionView {
+        api: API_VERSION, release: .Some(freemix.install.RELEASE), protocol: .Some(freemix.protocol.CURRENT_PROTOCOL_VERSION.text()),
+        project_format: .Some(freemix.model.CURRENT_SCHEMA_VERSION), vmix: .Some(VMIX_COMPAT_VERSION),
+    }
+}
+
 /// Answer of `/v1/whoami` for a bearer-authenticated caller.
 @derive(Eq, Show, std.Json)
 pub struct ApiWhoAmI {

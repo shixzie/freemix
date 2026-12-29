@@ -6150,6 +6150,27 @@ for the disk. After `outcome unknown` the change may still be carried out: read
 the state before you repeat the request. A request of `/api` with the same
 `idempotency_key` can be repeated and acts once.
 
+One client, that is one token at one address, may send 100 commands a second to
+`/api` and `/vmix` together, and 300 at once after a pause of three seconds. One
+more is answered `429` with `Retry-After` in whole seconds and changes nothing.
+The routes with a path under `/api` answer it as `application/problem+json` with
+`code` `resource_exhausted`, a `detail` in words and `retry_after_ms`; `/api` and
+`/vmix` themselves answer `Error: ` and the words. The request may be sent again
+with the same `idempotency_key`. Reads do not count. These are carried out however
+many came before: `/api/record/stop`, `/api/stream/stop`, `/api/overlays` with
+`active` false, and the functions that fade to black, take overlays off, stop a
+script or a camera head, or stop (or start and stop) a recording, a stream, an SRT
+output or the MultiCorder. Without TLS the daemon cannot tell addresses apart, so
+all programs with one token are one client there, also behind a proxy.
+
+`GET /api/version` says which interface this is. Without a token the answer is
+`{"api":1}`. With any valid token it also has `release` (for people),
+`protocol` (that of `/v1/control` and the control port, which accept this one
+alone), `project_format` (of the projects that this daemon saves) and `vmix` (the
+version that `/vmix` answers like). `api` goes up when a route or a field under
+`/api` goes away or changes its meaning. New routes and fields leave it as it is:
+a client ignores what it does not know. An older daemon answers `404`.
+
 This adapter is isolated from the native protocol and is not the basis of new
 features. FreeMix-only capabilities use a separate namespace and do not alter
 the compatibility surface.

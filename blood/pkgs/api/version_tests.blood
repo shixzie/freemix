@@ -1,0 +1,49 @@
+namespace freemix.api
+
+test "ControlApi version: a stranger learns the number of the interface alone, any token the rest, and a wrong one is refused" {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        // It says so while the show cannot answer, too.
+        AuthorityProbe.set_unavailable(true)
+        let stranger = http.call(.Get, "/api/version")
+        std.test.assert_eq("a stranger's status", stranger.status, 200)
+        std.test.assert_eq("what a stranger reads", response_body(stranger), "{\"api\":1}")
+        std.test.assert_eq("a wrong token", http.call(.Get, "/api/version", "Authorization: Bearer nobody").status, 401)
+        let known = http.call(.Get, "/api/version", "Authorization: Bearer test-token")
+        std.test.assert_eq("a client's status", known.status, 200)
+        let view = std.json.decode<ApiVersionView>(response_body(known))?
+        std.test.assert_eq("a client's view", view, ApiVersionView {
+            api: 1, release: .Some(freemix.install.RELEASE), protocol: .Some("${freemix.protocol.PROTOCOL_MAJOR}.${freemix.protocol.PROTOCOL_MINOR}"),
+            project_format: .Some(freemix.model.CURRENT_SCHEMA_VERSION), vmix: .Some("29.0.0.1"),
+        })
+        std.test.assert_eq("commands sent", AuthorityProbe.commands().len(), 0)
+    }
+}
+
+/// The routes of interface 1. Add a new one here. If one goes away or changes its meaning, raise `API_VERSION`.
+priv const API_1: [(http.Method, str); 16] = [
+    (.Get, "/api/status"), (.Get, "/api/inputs"), (.Get, "/api/overlays"), (.Post, "/api/switch/preview"), (.Post, "/api/switch/cut"), (.Post, "/api/switch/transition"),
+    (.Post, "/api/overlays"), (.Post, "/api/record/start"), (.Post, "/api/record/stop"), (.Post, "/api/stream/start"), (.Post, "/api/stream/stop"),
+    (.Post, "/api/media/control"), (.Post, "/api/media/settings"), (.Get, "/api"), (.Get, "/vmix"), (.Get, "/v1/whoami"),
+]
+
+test "ControlApi version: every route of interface 1 is there and asks for a token" {
+    std.test.assert_eq("the interface that the list is of", API_VERSION, 1)
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        for (method, path) in API_1 {
+            let body = match path {
+                "/api/switch/preview" => "{\"input\":1}"
+                "/api/switch/transition" => "{\"kind\":\"fade\"}"
+                "/api/overlays" => "{\"channel\":1}"
+                "/api/record/start" | "/api/record/stop" => "{\"recorder\":1}"
+                "/api/stream/start" | "/api/stream/stop" => "{\"target\":1}"
+                "/api/media/control" => "{\"input\":1,\"operation\":\"play\"}"
+                "/api/media/settings" => "{\"input\":1}"
+                _ => "{}"
+            }
+            let answer = if method == .Get { http.call(method, path) } else { http.call(method, path, "Content-Type: application/json", body) }
+            std.test.assert_eq("${path} without a token", answer.status, 401)
+        }
+        std.test.assert_eq("a route that is not there", http.call(.Get, "/api/nothing").status, 404)
+        std.test.assert_eq("commands sent", AuthorityProbe.commands().len(), 0)
+    }
+}

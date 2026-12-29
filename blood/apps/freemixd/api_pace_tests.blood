@@ -1,0 +1,50 @@
+namespace freemixd_main
+
+/// The API behind the limit. It keeps the paths that reached it.
+priv service AptSeen { fn paths() -> Vec<str> }
+priv layer AptInner: http.App, AptSeen {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for path in ["/api", "/api/status"] { b.add(.Get, path, b.len().to_u32())? }
+        for path in ["/api/switch/cut", "/api/record/stop", "/api/record/start"] { b.add(.Post, path, b.len().to_u32())? }
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        seen.with { mut s => s.push(path) }
+        http.Response.text(200, "reached")
+    }
+    fn paths() -> Vec<str> { seen.with { mut s => std.mem.take(mut s) } }
+}
+
+priv const APT_KEY: str = "Authorization: Bearer operator-key"
+
+priv fn apt_caller() -> freemix.ingress.CallerContext { freemix.ingress.CallerContext { principal_id: 2, session_id: 2, role: .Operator } }
+
+priv fn apt_cut(key: str = APT_KEY) -> u16 needs { http.App } { http.call(.Post, "/api/switch/cut", "${key}\r\nContent-Type: application/json", "{}").status }
+
+test "api pace: a client over its limit gets 429, but stops, fade to black, reads and strangers pass as before" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, freemix.api.TokenAuthenticator.Fixed("operator-key", apt_caller()), freemix.web_access.ClientAddress.Fixed("10.0.0.5"), AptInner } {
+        provide { ApiPace } {
+            // Reads and strangers use up nothing.
+            for _ in 0..400 { std.test.assert_eq("a read", http.call(.Get, "/api/status", APT_KEY).status, 200) }
+            for _ in 0..400 { std.test.assert_eq("a stranger's cut reaches the API, which refuses it", apt_cut("Authorization: Bearer guess"), 200) }
+            for i in 0..freemix.api.API_COMMANDS_AT_ONCE { std.test.assert_eq("cut ${i}", apt_cut(), 200) }
+            let _ = AptSeen.paths()
+            std.test.assert_eq("one cut too many", apt_cut(), 429)
+            std.test.assert_eq("a function too many", http.call(.Get, "/api?Function=Cut", APT_KEY).status, 429)
+            std.test.assert_eq("a start too many", http.call(.Post, "/api/record/start", APT_KEY, "{\"recorder\":1}").status, 429)
+            std.test.assert_eq("what reached the API of the three", AptSeen.paths().len(), 0)
+            std.test.assert_eq("the stop of a recording", http.call(.Post, "/api/record/stop", APT_KEY, "{\"recorder\":1}").status, 200)
+            std.test.assert_eq("fade to black", http.call(.Get, "/api?Function=FadeToBlack", APT_KEY).status, 200)
+            std.test.assert_eq("a read, still", http.call(.Get, "/api/status", APT_KEY).status, 200)
+            std.test.assert_eq("a stranger, still", apt_cut("Authorization: Bearer guess"), 200)
+            std.test.assert_eq("what reached the API then", AptSeen.paths(), ["/api/record/stop", "/api", "/api/status", "/api/switch/cut"].to_vec())
+            let log = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+            std.test.assert_eq("the log: ${log}", log.contains("principal 2) at 10.0.0.5 sends more than 100 commands a second; 1 refused") && !log.contains("operator-key"), true)
+            // One second later it has a hundred again.
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            for i in 0..freemix.api.API_COMMANDS_PER_SECOND { std.test.assert_eq("cut ${i} a second later", apt_cut(), 200) }
+            std.test.assert_eq("and no more", apt_cut(), 429)
+        }
+    }
+}

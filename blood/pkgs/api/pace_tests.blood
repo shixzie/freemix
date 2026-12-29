@@ -1,0 +1,99 @@
+namespace freemix.api
+
+priv fn pace_other() -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 43, ..test_caller() }
+}
+
+/// The first of `count` commands, one every `step_ms`, that has to wait.
+priv fn pace_first_wait(count: u64, step_ms: u64) -> Option<u64> {
+    let book = ApiPaceBook.new()
+    for i in 0..count { if book.count(test_caller(), "10.0.0.5", i * step_ms).is_some() { return .Some(i) } }
+    .None
+}
+
+test "api pace: 300 at once pass, the next is told how long to wait, and gets through after exactly that" {
+    let book = ApiPaceBook.new()
+    for i in 0..API_COMMANDS_AT_ONCE { std.test.assert_eq("command ${i} at once", book.count(test_caller(), "10.0.0.5", 50_000), .None) }
+    std.test.assert_eq("one more at once", book.count(test_caller(), "10.0.0.5", 50_000), .Some(10))
+    // A refused one costs nothing, however often it is tried.
+    for _ in 0..500 { let _ = book.count(test_caller(), "10.0.0.5", 50_000) }
+    std.test.assert_eq("1 ms too early", book.count(test_caller(), "10.0.0.5", 50_009), .Some(1))
+    std.test.assert_eq("after the wait", book.count(test_caller(), "10.0.0.5", 50_010), .None)
+    std.test.assert_eq("and one more", book.count(test_caller(), "10.0.0.5", 50_010), .Some(10))
+}
+
+test "api pace: a T-bar sent 60 times a second never waits, and 125 a second go on for twelve seconds" {
+    // Ten minutes. 16 ms is a little more than 60 a second.
+    std.test.assert_eq("60 a second", pace_first_wait(37_500, 16), .None)
+    std.test.assert_eq("100 a second", pace_first_wait(60_000, 10), .None)
+    // Each costs 10 ms and 8 have passed, so 2 ms of the burst's 3,000 go with each, and 1,496 commands fit.
+    std.test.assert_eq("125 a second", pace_first_wait(10_000, 8), .Some(1_496))
+}
+
+test "api pace: a client is a token at an address, and one uses up nothing of another" {
+    let book = ApiPaceBook.new()
+    for _ in 0..=API_COMMANDS_AT_ONCE { let _ = book.count(test_caller(), "10.0.0.5", 1_000) }
+    std.test.assert_eq("the busy one", book.count(test_caller(), "10.0.0.5", 1_000), .Some(10))
+    std.test.assert_eq("the same token elsewhere", book.count(test_caller(), "10.0.0.6", 1_000), .None)
+    std.test.assert_eq("another token there", book.count(pace_other(), "10.0.0.5", 1_000), .None)
+}
+
+test "api pace: the clients that are remembered stay bounded, and a busy one is not forgotten for a new one" {
+    let book = ApiPaceBook.new()
+    for _ in 0..API_COMMANDS_AT_ONCE { let _ = book.count(test_caller(), "busy", 1_000) }
+    for n in 1..API_PACED_CLIENTS { std.test.assert_eq("client ${n}", book.count(test_caller(), "quiet ${n}", 1_000), .None) }
+    std.test.assert_eq("one client too many", book.count(test_caller(), "late", 1_000), .Some(1_000))
+    std.test.assert_eq("the busy one is still known", book.count(test_caller(), "busy", 1_000), .Some(10))
+    // All are quiet for longer than their burst takes to fill.
+    std.test.assert_eq("later", book.count(test_caller(), "late", 5_001), .None)
+    std.test.assert_eq("clients remembered", book.clients.len(), 1)
+}
+
+test "api pace: only commands count, not what reads" {
+    for (method, path, query) in [(http.Method.Get, "/api/status", ""), (.Get, "/api/version", ""), (.Get, "/api", ""), (.Get, "/vmix", ""), (.Get, "/api", "XPath=vmix/active"),
+        (.Post, "/api", "Function=Cut"), (.Get, "/api/monitor/program", ""), (.Get, "/v1/whoami", ""), (.Post, "/action", ""), (.Post, "/v1/pair", "")] {
+        std.test.assert_eq("${path}?${query} is a command", api_acts(method, path, query), false)
+    }
+    for (method, path, query) in [(http.Method.Post, "/api/switch/cut", ""), (.Post, "/api/overlays", ""), (.Post, "/api/record/stop", ""), (.Get, "/api", "Function=Cut"),
+        (.Get, "/vmix", "function=SetFader&Value=100"), (.Get, "/api", "Function=Nope")] {
+        std.test.assert_eq("${path}?${query} is a command", api_acts(method, path, query), true)
+    }
+}
+
+test "api pace: what stops, ends or takes off the air is always heard, and what starts is not" {
+    for query in ["Function=FadeToBlack", "function=fadetoblack", "Function=StopRecording", "Function=StartStopRecording", "Function=StopStreaming", "Function=StartStopStreaming&Value=0",
+        "Function=StopMultiCorder", "Function=StopSRTOutput", "Function=OverlayInputAllOff", "Function=OverlayInput1Out", "Function=OverlayInput1Off", "Function=ScriptStopAll",
+        "Function=PTZMoveStop&Input=1"] {
+        for path in ["/api", "/vmix"] { std.test.assert_eq("${path}?${query} is always heard", api_always_heard(path, query, ""), true) }
+    }
+    for query in ["Function=Cut", "Function=StartRecording", "Function=StartStreaming", "Function=OverlayInput1In&Input=1", "Function=SetFader&Value=100", "Function=PTZMoveUp&Input=1", "Function=Nope", ""] {
+        std.test.assert_eq("/api?${query} is always heard", api_always_heard("/api", query, ""), false)
+    }
+    for (path, body, heard) in [("/api/record/stop", "{\"recorder\":1}", true), ("/api/stream/stop", "{\"target\":1}", true), ("/api/overlays", "{\"channel\":1,\"active\":false}", true),
+        ("/api/overlays", "{\"channel\":1,\"source\":2}", false), ("/api/overlays", "nonsense", false), ("/api/record/start", "{\"recorder\":1}", false), ("/api/switch/cut", "{}", false)] {
+        std.test.assert_eq("${path} ${body} is always heard", api_always_heard(path, "", body), heard)
+    }
+}
+
+test "api pace: a refusal has its code, its reason and its wait in the form of each address" {
+    let typed = api_pace_answer("/api/switch/cut", 10)
+    std.test.assert_eq("status", typed.status, 429)
+    std.test.assert_eq("Retry-After", typed.header("Retry-After"), .Some("1"))
+    std.test.assert_eq("type", typed.content_type, "application/problem+json")
+    let said = std.json.decode<ApiPaceProblem>(response_body(typed))?
+    std.test.assert_eq("code", said.code, "resource_exhausted")
+    std.test.assert_eq("wait", said.retry_after_ms, 10)
+    std.test.assert_eq("detail", said.problem.detail, "too many commands: this client may send 100 a second; nothing was changed; send it again in 10 ms")
+    let vmix = api_pace_answer("/vmix", 1_001)
+    std.test.assert_eq("vMix status", vmix.status, 429)
+    std.test.assert_eq("vMix Retry-After", vmix.header("Retry-After"), .Some("2"))
+    std.test.assert_eq("vMix words", response_body(vmix), "Error: too many commands: this client may send 100 a second; nothing was changed; send it again in 1001 ms")
+}
+
+test "api pace: the log names the client once in ten seconds, with how many were refused" {
+    let book = ApiPaceBook.new()
+    std.test.assert_eq("the first", book.refuse(test_caller(), "10.0.0.5", 0), .Some("web API: a client with operator rights (principal 42) at 10.0.0.5 sends more than 100 commands a second; 1 refused since the start; stops and fade to black always go through"))
+    for i in 1..1_000u64 { std.test.assert_eq("refusal ${i} is logged", book.refuse(test_caller(), "10.0.0.5", i * 9).is_some(), false) }
+    let later = book.refuse(test_caller(), "unattributed", 10_000) ?? ""
+    std.test.assert_eq("the next line: ${later}", later.contains("(principal 42) sends") && later.contains("; 1001 refused since the start;"), true)
+}
