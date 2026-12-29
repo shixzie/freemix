@@ -87,13 +87,13 @@ REST = [("rtmp token", M, query, [], None), ("rtmp no token", M, {}, [], "Denied
     # a login back for a random time, to slow guessing down, and SRT stops waiting after 3 s: then nothing was heard.
     ("srt login and passphrase", S, srt, [], None), ("srt wrong passphrase", S, {**srt, "passphrase": "PLANTEDwrongone"}, [], "NotFound"),
     ("srt passphrase, wrong login", S, {**srt, "stream_id": "#!::m=request,r=live,u=x,s=PLANTEDy"}, [], "NotFound|Unreachable")]
-good = total = 0
+good = total = wrong = 0
 
 
 # Many readers end within 30 ms, so looking at /proc now and then misses some. Each program that the reader starts by
 # this name writes down its own arguments and environment first, as the kernel gave them, and then becomes the real one.
 # TRUST stands for an authority in the computer's own list, which only root can change. FreeMix hands SSL_CERT_FILE to the
-# FFmpeg of an output and not to that of an input, so it is set here, behind FreeMix.
+# FFmpeg of an output and not to that of an input, so it is set here, behind FreeMix. Of the TLS libraries only OpenSSL reads it.
 RECORDER = """#!/bin/sh
 cat /proc/$$/cmdline /proc/$$/environ </dev/null | tr '\\0\\n' '  ' >>'STARTS'/$$ || exit 97
 echo >>'STARTS'/$$ || exit 97
@@ -147,7 +147,7 @@ def family(pid):
 
 
 def attempt(label, url, secret, options, want, known=None, trusted=False):
-    global good, total
+    global good, total, wrong
     total += 1
     with open("secret.json", "w") as f:
         json.dump(secret, f)
@@ -169,7 +169,8 @@ def attempt(label, url, secret, options, want, known=None, trusted=False):
     text = "".join(text)
     played = "ticks=45 images=45" in text
     if want is None:
-        right = played
+        # What is known to be wrong with an rtmps login is that nothing says so: with the notice it would be another fault.
+        right = played and not (known and url.startswith("rtmps") and "tls_unchecked=true" in text)
     elif want == "any":
         right = not played and "ticks=0" in text and "Failed" in text
     else:
@@ -186,23 +187,29 @@ def attempt(label, url, secret, options, want, known=None, trusted=False):
     print(f"{'PASS' if ok else 'FAIL'} {label}: {'played' if played else 'reason ' + said}, login visible nowhere: {clean}, readers started: {readers}"
         + (" tls_unchecked" if "tls_unchecked=true" in text else ""), flush=True)
     if known and ok:
+        wrong += 1
         print("    KNOWN: " + known, flush=True)
     if not ok:
         print("    " + text[-500:])
 
 
-log = open("send.log", "w")
+log, left = open("send.log", "w"), 0
 for method, cert, cases in (("basic", "other.pem", RTSP + OTHER), ("digest", "s.pem", RTSP + REST)):
     mtx = server(work, CONFIG.replace("METHOD", method).replace("USER", USER).replace("WORD", WORD).replace("SRTPASS", SRT).replace("RTMPCERT", cert))
     sender = Sender(FF + ["-re", "-i", "av.mp4", "-c", "copy", "-f", "flv", "rtmp://127.0.0.1:1935/live"], log)
     time.sleep(8 if REST[0] in cases else 3)
     try:
         for label, *case in cases:
-            attempt(f"rtsp {method}, {label}" if case[0].startswith("rtsp") else label, *case)
+            label = f"rtsp {method}, {label}" if case[0].startswith("rtsp") else label
+            if case[5:] == [True] and checks_rtsps and "--enable-openssl" not in says:
+                left += 1
+                print(f"NOT SHOWN {label}: the TLS library of this FFmpeg does not read SSL_CERT_FILE", flush=True)
+                continue
+            attempt(label, *case)
     finally:
         sender.stop()
         mtx.kill()
         mtx.wait()
     time.sleep(1)
-print(f"url_login: {good}/{total} cases passed")
+print(f"url_login: {good}/{total} cases passed" + (f", {wrong} of them KNOWN to be wrong" if wrong else "") + (f"; {left} not shown" if left else ""))
 sys.exit(0 if good == total else 1)
