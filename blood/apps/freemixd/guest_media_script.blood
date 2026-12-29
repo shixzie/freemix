@@ -181,7 +181,7 @@ async function start(host){
     host.view.hidden=!(flags&PICTURE);
   }
 
-  const ask=(path,body)=>host.fetch(PATH+path,{method:'POST',headers:{'Content-Type':'application/json',[KEY]:key},body:JSON.stringify(body)});
+  const ask=(path,body,more={})=>host.fetch(PATH+path,{method:'POST',headers:{'Content-Type':'application/json',[KEY]:key},body:JSON.stringify(body),...more});
 
   /// Tries WebRTC. Nothing is sent before `steer` attaches a track. `patience` is for the connection, in ms:
   /// while it is tried again, the guest is neither seen nor heard.
@@ -291,7 +291,7 @@ async function start(host){
       if(beat.readyState==='open'&&beat.bufferedAmount<16)try{beat.send('.');}catch(e){}
       let got=null,refusal='Network';
       try{
-        const r=await ask('rtc/state',{cut_sound:said.sound>0,cut_picture:said.picture>0,cut_share:said.share>0}),body=await r.json();
+        const r=await ask('rtc/state',{cut_sound:said.sound>0,cut_picture:said.picture>0,cut_share:said.share>0},{signal:AbortSignal.timeout(8000)}),body=await r.json();
         if(r.ok)got=body;else refusal=body.refusal||'Network';
       }catch(e){}
       if(over)return false;
@@ -317,7 +317,13 @@ async function start(host){
         if(got.connected){met=true;reached=now;}
         if(got.ended||(met&&!got.connected)||peer.connectionState==='failed'||now-came>QUIET||now-reached>QUIET)return true;
         if(rounds++%8===0)await measure().catch(()=>{});
-      }else if(refusal==='Network'||refusal==='RateLimited'){came=reached=now;}
+      }else if(refusal==='Network'||refusal==='RateLimited'){
+        came=reached=now;
+        // Only the requests are stuck while the other line brings something: the guest stays on air.
+        const n=await arrived().catch(()=>bytes);
+        if(over)return false;
+        if(n!==bytes){bytes=n;good=now;}
+      }
       if(!got&&((refusal!=='Network'&&refusal!=='RateLimited')||now-good>10000)){
         host.ended(refusal==='Network'?t('The connection failed. Try again.','Falló la conexión. Inténtalo de nuevo.'):t('The studio connection ended. You can connect again.','Terminó la conexión con el estudio. Puedes conectarte de nuevo.'));
         return false;

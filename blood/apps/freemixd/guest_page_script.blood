@@ -88,6 +88,8 @@ async function claim(){
 
 async function link(){
   const mine=++run;
+  // Otherwise the line would go on saying what is sent.
+  if(remote||pc)$('media').textContent=t('The studio connection ended. You can connect again.','Terminó la conexión con el estudio. Puedes conectarte de nuevo.');
   closeMedia();
   $('joining').hidden=true;$('elsewhere').hidden=true;
   say(t('Connecting…','Conectando…'));
