@@ -195,8 +195,10 @@ test "frame accuracy: MP4, Matroska and WebM play, seek, trim, loop and restart 
             golden("hevc.mkv", "libx265 flac matroska", "-c:v libx265 -x265-params log-level=none:keyint=50:bframes=3 -c:a flac", EXACT + 48)
             golden("vp9.webm", "libvpx-vp9 libopus webm", "-c:v libvpx-vp9 -deadline realtime -cpu-used 8 -g 50 -c:a libopus -b:a 192k", CODED)
             golden("vp9.mkv", "libvpx-vp9 libvorbis matroska", "-c:v libvpx-vp9 -deadline realtime -cpu-used 8 -g 50 -c:a libvorbis -q:a 6", CODED)
-            golden("av1.webm", "libsvtav1 libopus webm", "-c:v libsvtav1 -preset 12 -g 50 -c:a libopus -b:a 192k", CODED)
-            golden("av1.mkv", "libsvtav1 pcm_s16le matroska", "-c:v libsvtav1 -preset 12 -g 50 -c:a pcm_s16le", EXACT + 48)
+            // Not a faster preset: at 11 and 12 SVT-AV1 4.1 writes picture 8 again where picture 11 belongs, and its
+            // log warns of artifacts from 10 on. Preset 8 has the same hidden and shown-again frames.
+            golden("av1.webm", "libsvtav1 libopus webm", "-c:v libsvtav1 -preset 8 -g 50 -c:a libopus -b:a 192k", CODED)
+            golden("av1.mkv", "libsvtav1 pcm_s16le matroska", "-c:v libsvtav1 -preset 8 -g 50 -c:a pcm_s16le", EXACT + 48)
         ])?
     } } }
 }
