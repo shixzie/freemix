@@ -222,9 +222,10 @@ pub struct TalkLine {
     @std.Json(omit_empty: true) pub voice_missing_s: Option<u32> = .None
     /// The same for a caller, whose line never has `voice_missing_s`. Many
     /// telephones send nothing while their owner is silent or mutes them, and
-    /// that is no warning by itself. Absent while the call is on hold.
+    /// that is no warning by itself before `TALK_SILENT_WARNING_S`. Absent while
+    /// the call is on hold.
     @std.Json(omit_empty: true) pub phone_silent_s: Option<u32> = .None
-    /// The telephone gave no other sign of life either for 10 s, and once
+    /// The telephone gave no other sign of life either for 16 s, and once
     /// `phone_silent_s` gets here the daemon ends the call. A warning.
     @std.Json(omit_empty: true) pub phone_ends_s: Option<u32> = .None
 }
@@ -232,13 +233,20 @@ pub struct TalkLine {
 /// From here on lips and voice are plainly apart, and an operator is warned.
 pub const TALK_LATE_WARNING_MS: u32 = 300
 
-/// What an operator has to be warned of in a guest's voice.
+/// A telephone that is silent for so long is warned of, although its reports
+/// still come and the call goes on. They say that the telephone or its gateway
+/// is there, and not that the caller is.
+pub const TALK_SILENT_WARNING_S: u32 = 30
+
+/// What an operator has to be warned of in a guest's voice. `Ending` and
+/// `Silent` are a telephone's.
 @derive(Copy, Eq, Show)
-pub enum TalkVoiceWarning { Missing, Ending, Late }
+pub enum TalkVoiceWarning { Missing, Ending, Silent, Late }
 
 pub fn TalkLine.voice_warning(l: TalkLine) -> Option<TalkVoiceWarning> {
     if l.voice_missing_s.is_some() { return .Some(.Missing) }
     if l.phone_ends_s.is_some() { return .Some(.Ending) }
+    if (l.phone_silent_s ?? 0) >= TALK_SILENT_WARNING_S { return .Some(.Silent) }
     if (l.voice_late_ms ?? 0) >= TALK_LATE_WARNING_MS { .Some(.Late) } else { .None }
 }
 

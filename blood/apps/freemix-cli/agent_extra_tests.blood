@@ -194,6 +194,12 @@ test "agent extra: guests.voices says how often each voice broke, and null where
     for part in ["\"guest\":\"7\"", "\"input\":\"5\"", "\"gainMillidb\":-3000", "\"hearsProducer\":true", "\"delayMs\":40,\"breaks\":3,\"lateMs\":300,\"missingSeconds\":null,\"phoneSilentSeconds\":null,\"phoneEndsSeconds\":null,\"warning\":\"late\"", "\"guest\":\"8\"", "\"input\":null", "\"delayMs\":null,\"breaks\":null,\"lateMs\":null,\"missingSeconds\":5,\"phoneSilentSeconds\":null,\"phoneEndsSeconds\":null,\"warning\":\"missing\""] {
         assert list.contains(part)
     }
+    // A telephone that is silent and only reports, and one that does neither.
+    status.lines[1].voice_missing_s = .None
+    status.lines[1].phone_silent_s = .Some(30)
+    assert aet_voices(aet_server(), .Status(status.clone())).contains("\"phoneSilentSeconds\":30,\"phoneEndsSeconds\":null,\"warning\":\"silent\"")
+    status.lines[1].phone_ends_s = .Some(46)
+    assert aet_voices(aet_server(), .Status(status.clone())).contains("\"phoneSilentSeconds\":30,\"phoneEndsSeconds\":46,\"warning\":\"ending\"")
     assert aet_voices(aet_server(), .Refused(.Forbidden)) == "error refused"
     let other = aet_server()
     other.state_epoch += 1
