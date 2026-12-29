@@ -1,0 +1,49 @@
+namespace freemix.audio
+
+test "sync band time: the queue names the place of a sample, although the filter holds some back" {
+    for rate in [48_000u64, 64_000, 96_000, 192_000] {
+        let s = source_sync_default_config(rate, 48_000)
+        s.max_fill_frames = 8_000
+        let clock = SourceSyncState.new(s, 1)?
+        let sound = Vec.filled(1_500, 0.0f32)
+        sound[700] = 1.0
+        // The first few frames stay in the filter, and are told all the same.
+        let half = clock.band.half
+        let _ = clock.push_stamped(sound[0..10], 5_000)
+        assert clock.fill_frames() == 10
+        let report = clock.push_stamped(sound[10..1_500], 5_010)
+        assert report.fill_frames == 1_500 && clock.fill_frames() == 1_500 && clock.ring.len_frames() == 1_500 - half
+        let (place, most) = (0u64, 0.0f32)
+        for i in 0..clock.ring.len_frames() { if clock.ring.sample_at(i, 0) > most { most = clock.ring.sample_at(i, 0); place = i } }
+        // The oldest is the end less the fill, as OMT, nodes and microphones reckon.
+        assert 6_500 - clock.fill_frames() + place == 5_700 && most > 0.2
+    }
+}
+
+test "sync band time: a click at 96 kHz is heard with the same click at 48 kHz, and both queues are told alike" {
+    let slow = source_sync_default_config(48_000, 48_000)
+    let fast = source_sync_default_config(96_000, 48_000)
+    fast.target_fill_frames = 2_048
+    fast.min_fill_frames = 1_024
+    slow.drift_limit_ppm = 0
+    fast.drift_limit_ppm = 0
+    let a = SourceSyncState.new(slow, 1)?
+    let b = SourceSyncState.new(fast, 1)?
+    let heard: [(u64, f32); 2] = [(0, 0.0), (0, 0.0)]
+    let block = Vec.filled(480, 0.0f32)
+    for n in 0..30u64 {
+        let one = Vec.filled(480, 0.0f32)
+        let two = Vec.filled(960, 0.0f32)
+        if n == 12 { one[100] = 0.5; two[200] = 0.5 }
+        let _ = a.push_block(one)
+        let _ = b.push_block(two)
+        assert b.fill_frames() == 2 * a.fill_frames()
+        let x = a.pull_block(mut block[0..480])
+        for i in 0..480u64 { if block[i] > heard[0].1 { heard[0] = (n * 480 + i, block[i]) } }
+        let y = b.pull_block(mut block[0..480])
+        for i in 0..480u64 { if block[i] > heard[1].1 { heard[1] = (n * 480 + i, block[i]) } }
+        assert y.fill_frames == 2 * x.fill_frames && !x.fell_short() && !y.fell_short()
+        assert !a.is_primed() || b.target_frames() == 2 * a.target_frames()
+    }
+    assert heard[0].1 == 0.5 && heard[1].1 > 0.1 && heard[0].0 == heard[1].0
+}

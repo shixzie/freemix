@@ -81,7 +81,7 @@ test "sync band: the same sound however it is cut, with holes and repeats in it"
     assert hole.concealed_frames == 100 && hole.pushed_frames == 900
     let twice = cut.push_stamped(sound[2_960..6_000], 2_960)
     assert twice.trimmed_frames == 40 && twice.pushed_frames == 3_000
-    assert whole.fill_frames() == 6_000 && cut.fill_frames() == 6_000 && band_same(whole, cut, 6_000)
+    assert whole.fill_frames() == 6_000 && cut.fill_frames() == 6_000 && band_same(whole, cut, 5_969)
 }
 
 test "sync band: what is left out for want of room is still heard by the filter" {
@@ -93,7 +93,7 @@ test "sync band: what is left out for want of room is still heard by the filter"
     let small = SourceSyncState.new(source_sync_default_config(96_000, 48_000), 1)?
     let _ = small.push_stamped(sound[0..3_000], 0)
     let much = small.push_stamped(sound[3_000..9_000], 3_000)
-    assert !much.spliced && much.pushed_frames == 1_024 && small.fill_frames() == 1_024 && band_same(roomy, small, 1_024)
+    assert !much.spliced && much.pushed_frames == 1_024 && small.fill_frames() == 1_024 && band_same(roomy, small, 993)
     let next = small.push_stamped(band_noise(mut seed, 500), 9_000)
     assert next.pushed_frames == 500 && small.fill_frames() == 1_524
 }
@@ -104,7 +104,8 @@ test "sync band: after a jump nothing old is left, and a sample that is no numbe
     let _ = s.push_stamped(band_noise(mut seed, 2_000), 0)
     let jump = s.push_stamped(Vec.filled(1_000, 0.0f32), 50_000)
     assert jump.spliced && s.fill_frames() == 1_000
-    for i in 0..1_000u64 { assert s.ring.sample_at(i, 0) == 0.0 }
+    assert s.ring.len_frames() == 969
+    for i in 0..969u64 { assert s.ring.sample_at(i, 0) == 0.0 }
     let odd = band_noise(mut seed, 1_000)
     let plain = odd.clone()
     plain[500] = 0.0
@@ -114,6 +115,6 @@ test "sync band: after a jump nothing old is left, and a sample that is no numbe
         let b = band_state(96_000)?
         let _ = a.push_block(odd)
         let _ = b.push_block(plain)
-        assert band_same(a, b, 1_000)
+        assert band_same(a, b, 969)
     }
 }

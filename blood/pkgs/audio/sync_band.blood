@@ -5,13 +5,17 @@ namespace freemix.audio
 // The synchroniser takes the samples that it needs and leaves the others out,
 // so a tone of 28 kHz in a source at 96 kHz would come out at 20 kHz, as loud
 // as it was. This low-pass takes such tones away as the samples arrive, at the
-// source's own rate. The queue behind it, its clock and its fill do not know
-// of it.
+// source's own rate.
 //
 // It is flat within 0.002 dB to 20 kHz and 78 dB down from 28 kHz on (5/12 and
 // 7/12 of the output rate). What is between 24 and 28 folds to where nobody
-// hears it. It delays by its half, 0.32 ms at every rate. A source at up to 56
-// kHz has nothing above 28 and is left as it is, bit for bit.
+// hears it. A source at up to 56 kHz has nothing above 28 and is left as it is,
+// bit for bit.
+//
+// A sample comes out when the half of the filter behind it is there, 0.32 ms at
+// every rate. Those frames wait like the ones in the queue, so they count as
+// fill: the queue holds that much less, the source is no later than another
+// one, and what is told of its fill and its time stays true.
 
 /// Kaiser's window for 80 dB.
 priv const BAND_BETA: f64 = 7.857
@@ -24,6 +28,8 @@ priv struct BandFilter {
     /// The last `2 * half` samples; while it works also the new ones.
     line: Vec<f32> = []
     out: Vec<f32> = []
+    /// Frames that still come out from before the first sample, and are left out.
+    lead: u64 = 0
 }
 
 priv fn band_filter(input_hz: u64, output_hz: u64) -> BandFilter {
@@ -43,13 +49,19 @@ priv fn band_filter(input_hz: u64, output_hz: u64) -> BandFilter {
     }
     let taps: Vec<f32> = []
     for v in raw { taps.push((v / sum).to_f32()) }
-    BandFilter { half, taps: move taps, line: Vec.filled(2 * half, 0.0f32) }
+    BandFilter { half, taps: move taps, line: Vec.filled(2 * half, 0.0f32), lead: half }
 }
 
 /// After a jump in the source's time: what came before is no neighbour of what comes.
-priv fn BandFilter.forget(mut b: BandFilter) { for i in 0..b.line.len() { b.line[i] = 0.0 } }
+priv fn BandFilter.forget(mut b: BandFilter) {
+    for i in 0..b.line.len() { b.line[i] = 0.0 }
+    b.lead = b.half
+}
 
-/// `silent` frames of silence, then `samples`. As many frames are in `out` afterwards. What is no number is silence: it
+/// Samples that went in and have not come out.
+priv fn BandFilter.held(b: BandFilter) -> u64 { b.half - b.lead }
+
+/// `silent` frames of silence, then `samples`. What comes out is in `out` afterwards. What is no number is silence: it
 /// would take a millisecond of sound with it. A frame gets the same bits wherever a block begins.
 priv fn BandFilter.run(mut b: BandFilter, silent: u64, samples: [f32]) {
     let count = silent + samples.len()
@@ -60,6 +72,11 @@ priv fn BandFilter.run(mut b: BandFilter, silent: u64, samples: [f32]) {
     while b.out.len() < count + 3 { b.out.push(0.0f32) }
     band_convolve(b.taps, b.line, mut b.out, b.half, count)
     b.out.truncate(count)
+    if b.lead > 0 {
+        let early = min_u64(b.lead, count)
+        b.out.drop_front(early)
+        b.lead -= early
+    }
     let past = 2 * b.half
     for i in 0..past { b.line[i] = b.line[count + i] }
     b.line.truncate(past)

@@ -78,10 +78,15 @@ priv fn fit_step(step: u64, base: u64, fill: u64, phase: u64, frames: u64, limit
 /// The read step of the next pull, once for the whole block.
 priv fn pull_step(mut s: SourceSyncState, frames: u64) -> u64 {
     let c = s.config
+    // Only the queue can be read. What the filter before it holds is part of the fill to steer to.
+    let held = s.band.held()
+    c.target_fill_frames = c.target_fill_frames.saturating_sub(held)
+    c.max_fill_frames = c.max_fill_frames.saturating_sub(held)
     let fill = s.ring.len_frames()
-    s.steered = s.room.steer(c, fill, frames)
+    let steered = s.room.steer(c, fill, frames)
+    s.steered = steered + held
     let base = c.input_rate_hz * PHASE_ONE / c.output_rate_hz
-    let step = s.drift.step(base, fill, s.steered, c.drift_limit_ppm, c.drift_slew_ppm)
+    let step = s.drift.step(base, fill, steered, c.drift_limit_ppm, c.drift_slew_ppm)
     let fitted = fit_step(step, base, fill, s.phase_q24, frames, c.drift_limit_ppm)
     if fitted < step { s.stretched_pulls += 1 }
     fitted

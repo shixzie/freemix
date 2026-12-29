@@ -295,15 +295,16 @@ pub fn SourceSyncState.new(config: SourceSyncConfig, instance_id: u64) -> Source
     }
 }
 
-pub fn SourceSyncState.fill_frames(s: SourceSyncState) -> u64 { s.ring.len_frames() }
+/// What waits, in the queue and in the filter before it.
+pub fn SourceSyncState.fill_frames(s: SourceSyncState) -> u64 { s.ring.len_frames() + s.band.held() }
 
 pub fn SourceSyncState.correction_ppm(s: SourceSyncState) -> i64 { s.drift.ppm }
 
 pub fn SourceSyncState.is_primed(s: SourceSyncState) -> bool { s.primed }
 
 pub fn SourceSyncState.within_window(s: SourceSyncState) -> bool {
-    let fill = s.ring.len_frames()
-    fill <= s.config.max_fill_frames && (s.ring.len_frames() >= s.config.min_fill_frames || !s.primed)
+    let fill = s.fill_frames()
+    fill <= s.config.max_fill_frames && (fill >= s.config.min_fill_frames || !s.primed)
 }
 
 pub fn SourceSyncState.telemetry(s: SourceSyncState) -> SyncTelemetry {
@@ -356,11 +357,11 @@ pub fn SourceSyncState.push_stamped(mut s: SourceSyncState, samples: [f32], sour
     s.has_index = true
     let start = min_u64(samples.len(), overlap)
     let trimmed = start
+    let total = s.fill_frames().saturating_add(gap).saturating_add(samples.len() - start)
     // Before anything is left out for want of room, since every sample has a part in those after it.
     if s.band.half > 0 { s.band.run(gap, samples[start..samples.len()]) }
-    let total = s.ring.len_frames().saturating_add(gap).saturating_add(samples.len() - start)
     if total > s.config.max_fill_frames {
-        let keep = s.config.target_fill_frames
+        let keep = s.config.target_fill_frames.saturating_sub(s.band.held())
         start = std.num.max(start, samples.len().saturating_sub(keep))
         keep -= samples.len() - start
         gap = min_u64(gap, keep)
@@ -373,7 +374,10 @@ pub fn SourceSyncState.push_stamped(mut s: SourceSyncState, samples: [f32], sour
     }
     let concealed = gap
     let pushed = samples.len() - start
-    if s.band.half > 0 { let _ = s.ring.push_frames(s.band.out[s.band.out.len() - gap - pushed..s.band.out.len()]) } else {
+    if s.band.half > 0 {
+        let made = s.band.out.len()
+        let _ = s.ring.push_frames(s.band.out[made - min_u64(made, gap + pushed)..made])
+    } else {
         let _ = s.ring.push_silence(gap)
         let _ = s.ring.push_frames(samples[start..samples.len()])
     }
@@ -383,7 +387,7 @@ pub fn SourceSyncState.push_stamped(mut s: SourceSyncState, samples: [f32], sour
     s.concealed_frames = s.concealed_frames.saturating_add(concealed)
     SyncPushReport {
         pushed_frames: pushed, trimmed_frames: trimmed, concealed_frames: concealed,
-        spliced, fill_frames: s.ring.len_frames(),
+        spliced, fill_frames: s.fill_frames(),
     }
 }
 
@@ -403,7 +407,7 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
     let fade_applied: u64 = 0
     let f: u64 = 0
     if !s.primed {
-        if s.ring.len_frames() >= s.config.target_fill_frames {
+        if s.fill_frames() >= s.config.target_fill_frames {
             s.primed = true
             s.cursor = 0
             s.phase_q24 = 0
@@ -417,7 +421,7 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
                 underrun: false,
                 stretched: false,
                 fade_frames_applied: 0,
-                fill_frames: s.ring.len_frames(),
+                fill_frames: s.fill_frames(),
                 correction_ppm: s.drift.ppm,
                 within_window: true,
             }
@@ -469,7 +473,7 @@ pub fn SourceSyncState.pull_block(mut s: SourceSyncState, mut out: [f32]) -> Syn
         s.cursor = 0
     }
     s.pulls += 1
-    let fill_after = s.ring.len_frames()
+    let fill_after = s.fill_frames()
     SyncPullReport {
         requested_frames: requested,
         rendered_frames: rendered,
