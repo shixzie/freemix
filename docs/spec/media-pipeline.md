@@ -287,7 +287,10 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
   pictures is heard after two seconds, without a fault. `--rtmp-record` stores its sound in
   a file of its own, from the first packet on; so it does when announced pictures have not
   come for twelve seconds, or have stopped for that long. The next key frame begins a new
-  file, with both. A file of sound alone plays anywhere, but replay and the recording
+  file, with both. Sound that waited two seconds or more between two files, because the pictures
+  stopped and came back, is stored in a file of its own first; less than that is in no file.
+  Each input gets at most 99 files in one launch, and files of sound alone count among them:
+  after that nothing more of it is recorded, and its status says `storage`, as for a full disk. A file of sound alone plays anywhere, but replay and the recording
   session go by pictures and cannot use it: the media status counts such files in
   `publishers.recordings[].sound_only` and says so in `note`. A connection that left no file
   says why in `reason`: `keyframe` or `no_media`. A publisher that sends a picture

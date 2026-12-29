@@ -317,6 +317,10 @@ priv fn rtmp_record_media(mut row: RtmpRecordRow, mut d: DirectPush, items: Vec<
                 return
             }
             d.packets.restart()
+            // It was only too much for that file: the next one begins with it. A packet too large for any is dropped.
+            if end is .Media { why } && why is .TooLarge && item is .Audio { dts_ms, data } && data.len() <= freemix.record.DIRECT_MAX_SOUND {
+                d.packets.hold(dts_ms, data)
+            }
         }
     }
 }

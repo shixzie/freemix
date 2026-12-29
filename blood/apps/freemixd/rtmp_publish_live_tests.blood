@@ -331,6 +331,41 @@ test "rtmp publisher: sound without pictures is recorded, and the report says th
     }
 }
 
+/// Every sample of a recording that has pictures, sound or both.
+priv fn rtmp_live_units(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let units = 0u64
+    for f in freemix.record.scan_fmp4(std.sys.Fs.read(path)?).fragments { for run in f.tracks { units += run.sample_count.to_u64() } }
+    units
+}
+
+test "rtmp publisher: pictures that stay away for twenty seconds cost no sound" {
+    let row = RtmpRecordRow {
+        plan: RtmpRecordPlan { input: 3, path: "/rec/phone.mp4", recording: freemix.live_sink.RecordPlan {} }, report: RtmpRecordReport { input: 3 }
+    }
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        rtmp_record_item(mut row, .Begin)
+        rtmp_record_item(mut row, .Packet { event: .Video { timestamp: 0, packet: rtmp_live_head()? } })
+        rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: 0, packet: .SequenceHeader { config: freemix.network.RtmpAacConfig.lc(48_000, 2)? } } })
+        // Key frames at 0, 1 and 21 s, and sound all the time.
+        let keys: Vec<u32> = [0, 1_000, 21_000]
+        for i in 0..1_031u64 {
+            let at = (i * 1024 / 48).to_u32()
+            if !keys.is_empty() && at >= keys[0] {
+                rtmp_record_item(mut row, .Packet { event: rtmp_live_picture(keys[0], true) })
+                let _ = keys.try_remove(0)
+            }
+            rtmp_record_item(mut row, .Packet { event: .Audio { timestamp: at, packet: .Raw { data: [1, 2, 3] } } })
+        }
+        rtmp_record_item(mut row, .End { revoked: false })
+        assert row.report.files == 3 && row.report.sound_only == .Some(1) && row.report.pictures == 3 && row.report.complete
+        let units: Vec<u64> = []
+        for name in ["phone", "phone-002", "phone-003"] { units.push(rtmp_live_units("/rec/${name}.mp4")?) }
+        // The second file holds the sound from second 15 to 21.
+        assert units[1] > 200 && units[0] + units[1] + units[2] == 1_031 + 3
+    }
+}
+
 test "rtmp publisher: a connection that leaves no file says why, and shows with pictures report what they did" {
     let row = RtmpRecordRow {
         plan: RtmpRecordPlan { input: 3, path: "/rec/none.mp4", recording: freemix.live_sink.RecordPlan {} }, report: RtmpRecordReport { input: 3 }

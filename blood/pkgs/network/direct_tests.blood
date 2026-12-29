@@ -120,3 +120,27 @@ test "direct ingest: announced pictures have twelve seconds, and a short session
     let none = RtmpDirect {}
     assert none.accept(.Ended)? == [.Ended]
 }
+
+test "direct ingest: sound that waited between two files gets one of its own before the pictures come back" {
+    let base = 0x1_0000_0000u64
+    let d = RtmpDirect {}
+    let _ = d.accept(.Video { timestamp: 0, packet: .SequenceHeader { config: direct_config()? } })?
+    let _ = d.accept(.Audio { timestamp: 0, packet: .SequenceHeader { config: RtmpAacConfig.lc(48_000, 2)? } })?
+    assert d.accept(direct_picture(0, true, [0x65, 1]))?.len() == 2 && d.accept(direct_sound(10, 1))?.len() == 1
+    // The recorder ended that file and gives back the packet that was too much for it.
+    d.restart()
+    d.hold(base + 15_000, [2])
+    for at in [16_500u32, 18_000, 19_500, 21_000] { assert d.accept(direct_sound(at, 3))?.is_empty() }
+    let back = d.accept(direct_picture(21_010, true, [0x65, 1]))?
+    assert back.len() == 8 && d.skipped == 0
+    let .Format { format: alone } = back[0] else { assert false; return }
+    let .Format { format: both } = back[6] else { assert false; return }
+    assert alone.width == 0 && alone.avcc.is_empty() && both.width == 640 && both.sound == alone.sound
+    assert back[1] == .Audio { dts_ms: base + 15_000, data: [2] } && back[5] == .Audio { dts_ms: base + 21_000, data: [3] } && back[7] is .Video { sync: true, .. }
+    // The new file has both from here on.
+    assert d.accept(direct_sound(21_020, 4))? == [.Audio { dts_ms: base + 21_020, data: [4] }]
+    // Less than two seconds make no file.
+    d.restart()
+    for at in [22_000u32, 23_900] { assert d.accept(direct_sound(at, 5))?.is_empty() }
+    assert d.accept(direct_picture(23_950, true, [0x65, 1]))?.len() == 2 && d.skipped == 2
+}

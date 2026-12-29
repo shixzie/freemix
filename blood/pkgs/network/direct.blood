@@ -154,6 +154,8 @@ pub struct RtmpDirect {
     running: bool = false
     /// Sound goes without pictures, until the next key frame.
     alone: bool = false
+    /// This session has begun a file.
+    filed: bool = false
     /// The sound that waits, and since when.
     held: Vec<(u64, Vec<u8>)> = []
     held_bytes: u64 = 0
@@ -175,6 +177,15 @@ priv fn rtmp_direct_forget(mut d: RtmpDirect) {
     d.held_bytes = 0
 }
 
+/// Puts one packet behind the sound that waits. The recorder gives back the one that no longer fitted into a file.
+pub fn RtmpDirect.hold(mut d: RtmpDirect, dts_ms: u64, data: [u8]) {
+    if d.held.is_empty() { d.since = dts_ms }
+    // Until a file takes it.
+    d.skipped += 1
+    d.held_bytes += data.len()
+    d.held.push((dts_ms, data.to_vec()))
+}
+
 /// Keeps one packet of sound until it is known whether pictures come, or gives it with all before it as a file of sound alone.
 priv fn rtmp_direct_wait(mut d: RtmpDirect, now: u64, data: [u8]) -> Vec<RtmpDirectMedia> fails { RtmpDirectError } {
     let n = d.held.len()
@@ -183,11 +194,7 @@ priv fn rtmp_direct_wait(mut d: RtmpDirect, now: u64, data: [u8]) -> Vec<RtmpDir
         if now + RTMP_DIRECT_HOLE_MS < last || now > last + RTMP_DIRECT_HOLE_MS { rtmp_direct_forget(mut d) }
     }
     if d.held.len() >= RTMP_DIRECT_HELD || d.held_bytes + data.len() > RTMP_DIRECT_HELD_BYTES { rtmp_direct_forget(mut d) }
-    if d.held.is_empty() { d.since = now }
-    // Until a file takes it.
-    d.skipped += 1
-    d.held_bytes += data.len()
-    d.held.push((now, data.to_vec()))
+    d.hold(now, data)
     let patience = if d.picture is .Some(_) { RTMP_DIRECT_BLIND_MS } else { RTMP_DIRECT_ALONE_MS }
     if !d.alone && now < d.since + patience { return [] }
     d.rest()
@@ -204,6 +211,7 @@ pub fn RtmpDirect.rest(mut d: RtmpDirect) -> Vec<RtmpDirectMedia> fails { RtmpDi
     d.held_bytes = 0
     d.running = true
     d.alone = true
+    d.filed = true
     out
 }
 
@@ -332,9 +340,13 @@ priv fn rtmp_direct_picture(mut d: RtmpDirect, now: u64, composition_ms: i64, da
             d.skipped += 1
             return out
         }
-        // A file with pictures begins with this one. Sound from before it belongs to no picture.
+        // A file with pictures begins with this one, and sound from before it belongs to no picture. Between two files it gets one
+        // of its own: the pictures stopped and came back, and nothing else would say that it is missing.
+        let n = d.held.len()
+        if d.filed && n > 0 && d.held[n - 1].0 >= d.since + RTMP_DIRECT_ALONE_MS { out = d.rest()? }
         rtmp_direct_forget(mut d)
         d.alone = false
+        d.filed = true
         out.push(.Format { format: rtmp_direct_format(d, config)? })
         d.running = true
     }
