@@ -528,6 +528,8 @@ title may have a `rule` that changes the value on its way, and a `fallback`:
 - **Daylight saving is not followed.** When the clocks change, times that name an offset, and times with a
   `source_offset`, are one hour wrong on air until `utc_offset` has its new value. For the file this needs a restart of
   the daemon. A mapping that an agent added is removed and added again with the new offset, without a restart.
+- A CSV or TSV cell without a rule goes on air as the file has it: `08`, `1.50`, `2026-12-28`. A title that follows a
+  row by `key` finds exactly that text: `8` does not find `08`.
 - An agent gives the same words to `data.map` (see Agents below), without a change of the file.
 
 A title of the file may also have `elements`. Each hides one element of the design by one cell of the row:

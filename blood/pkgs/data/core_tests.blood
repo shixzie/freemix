@@ -165,8 +165,9 @@ test "schema inference picks bool, integer, decimal, timestamp and string" {
     assert schema.columns[3].column_type == .Bool
     assert schema.columns[4].column_type == .Timestamp
     let table = table_from_raw(raw, .None)?
-    assert DataTable.cell(table.clone(), 0u64, 1u64) == .Some(.Integer(7i64))
-    assert DataTable.cell(table.clone(), 1u64, 3u64) == .Some(.Bool(false))
+    // The types are only a guess, so the cells keep the text of the file.
+    assert DataTable.cell(table.clone(), 0u64, 1u64) == .Some(.String("7"))
+    assert DataTable.cell(table.clone(), 1u64, 3u64) == .Some(.String("false"))
     assert infer_text_type("1e3") == .Some(.Float)
     assert infer_text_type("hello") == .Some(.String)
     assert infer_text_type("   ") is .None

@@ -26,3 +26,23 @@ test "data provider: a key finds the number that reads the same, in JSON and in 
         std.test.assert_eq("json ${key}: ${std.text.show(in_json)}", in_json, want)
     }
 }
+
+test "data provider: numbers and flags of a CSV go on air as the file has them, and a key is that text" {
+    let table = "bib,name,score\n0,Ana,1\n00,Bo,2\n 08 ,Cy,3\n,Di,4\n"
+    for (key, want) in [("0", Option<u64>.Some(0)), ("00", .Some(1)), ("08", .Some(2)), ("8", .None)] {
+        let row = nkt_row(.Table(.Csv(CsvOptions.default())), table, key)?
+        std.test.assert_eq("key ${key}: ${std.text.show(row)}", row, want)
+    }
+    let sheet = parse_source_payload(.Csv(CsvOptions.default()), "bib,price,flag,big\n08,1.50, TRUE,1e3\n,2.25,FALSE,12345678901234567890\n", .None)?
+    let number = ff_number(1, .None, ',')
+    // Column, rule, what the title shows.
+    for (column, rule, want) in [(0u64, TitleFieldRule {}, "08"), (1, TitleFieldRule {}, "1.50"), (2, TitleFieldRule {}, "TRUE"), (0, number.clone(), "8,0"), (1, number.clone(), "1,5"), (3, number, "1000,0")] {
+        let .Some(cell) = DataTable.cell(sheet, 0, column) else { fail NotFound {} }
+        let got = ff_shown(rule, cell)?
+        std.test.assert_eq("column ${column}: ${got}", got, want)
+    }
+    assert DataTable.cell(sheet, 1, 0) == .Some(.Null) && DataTable.cell(sheet, 1, 3) == .Some(.String("12345678901234567890"))
+    // A number field and a hiding rule read the text as they read a number.
+    assert fr_map(TitleFieldRule {}, .Number, .String("08"), .None)?.0 == .Some(.Number(8))
+    assert hr_word(TitleHideRule {}, .String("FALSE"))? == TITLE_HIDE && hr_word(TitleHideRule {}, .String("TRUE"))? == TITLE_SHOW
+}

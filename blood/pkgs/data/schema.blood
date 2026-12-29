@@ -730,18 +730,23 @@ fn map_cell_error(error: CellCoercionError, row: u64, column: str, text: str) ->
 }
 
 /// Converts parsed raw text rows into a typed `DataTable` using `schema`
-/// (or inferred column types when `schema` is `None`). A column that only looks
-/// like dates stays text: a [[DataTimestamp]] no longer says whether the cell
-/// had a time or an offset, and a title would show its seconds.
+/// (or inferred column types when `schema` is `None`). An inferred type never
+/// changes what is read: a column that looks like numbers, flags or dates keeps
+/// the text of its cells, or `08`, `1.50` and `TRUE` would go on air as `8`,
+/// `1.5` and `true`, and a date as seconds. Its blank cells are missing values.
+/// Only numbers with an exponent come as numbers.
 pub fn table_from_raw(raw: RawCsv, schema: Option<TableSchema>) -> DataTable fails { TableSchemaError } {
     if schema is .Some(given) { return table_from_raw_with_schema(raw, given)? }
     let found = infer_table_schema(raw.headers.clone(), raw.rows.clone())
     let table = table_from_raw_with_schema(raw, found)?
     for column in 0..found.columns.len() {
-        if found.columns[column].column_type != .Timestamp { continue }
+        let kind = found.columns[column].column_type
+        if kind == .String { continue }
         for row in 0..table.rows.len() {
-            // A blank cell is still a missing value.
-            if !table.rows[row][column].is_null() { table.rows[row][column] = .String(raw.rows[row][column].clone()) }
+            if table.rows[row][column].is_null() { continue }
+            let text = std.text.trim(raw.rows[row][column])
+            if kind == .Float && (text.contains("e") || text.contains("E")) { continue }
+            table.rows[row][column] = .String(text)
         }
     }
     table
