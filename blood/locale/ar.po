@@ -2153,6 +2153,10 @@ msgctxt "cli.cba0654e8135"
 msgid "omt sender=NAME looks the name up on the server of --omt-discovery once and keeps the address found there; the same name from elsewhere is refused later."
 msgstr "يبحث omt sender=NAME عن الاسم مرة واحدة في خادم --omt-discovery ويحفظ العنوان الذي يجده هناك؛ ويُرفض لاحقًا الاسم نفسه من مكان آخر."
 
+msgctxt "cli.2f5f73edf862"
+msgid "window: without a compositor on the desktop, whatever covers the window is shown too."
+msgstr "window: بلا مدير تركيب على سطح المكتب، يظهر أيضًا ما يغطي النافذة."
+
 msgctxt "cli.97a7e018b335"
 msgid "files admits media inside a folder of --admission-folder; add one with input import ID~-~/PATH."
 msgstr "يقبل files الوسائط داخل مجلد من --admission-folder؛ أضف واحدًا باستخدام input import ID~-~/PATH."
@@ -3600,6 +3604,10 @@ msgstr "جارٍ التحضير"
 msgctxt "web.5fdf30ead9ce"
 msgid "Live without its sound"
 msgstr "مباشر بلا صوته"
+
+msgctxt "web.1969bb22432d"
+msgid "Whatever covers this window is shown too. Keep it uncovered, or start a compositor on that desktop."
+msgstr "يظهر أيضًا ما يغطي هذه النافذة. أبقِها مكشوفة، أو شغّل مدير تركيب على سطح المكتب هذا."
 
 msgctxt "web.a1794783aab7"
 msgid "Offline"
@@ -9503,6 +9511,18 @@ msgctxt "cli.25ad52ea974a"
 msgid "PipeWire does not answer as expected"
 msgstr "لا يستجيب PipeWire كما هو متوقع"
 
+msgctxt "cli.a7782e243df8"
+msgid "a compositor has announced itself on this X11 desktop"
+msgstr "أعلن مدير تركيب عن نفسه على سطح مكتب X11 هذا"
+
+msgctxt "cli.604803273c9a"
+msgid "no compositor has announced itself on this X11 desktop; a captured window may show whatever covers it"
+msgstr "لم يعلن أي مدير تركيب عن نفسه على سطح مكتب X11 هذا؛ وقد تُظهر النافذة الملتقطة ما يغطيها"
+
+msgctxt "cli.cd99db9807d6"
+msgid "Keep captured windows uncovered, or start a compositor such as picom."
+msgstr "أبقِ النوافذ الملتقطة مكشوفة، أو شغّل مدير تركيب مثل picom."
+
 msgctxt "cli.6533d30a51b8"
 msgid "Install xdg-desktop-portal with the part for this desktop: GNOME, KDE or wlroots."
 msgstr "ثبّت xdg-desktop-portal مع الجزء الخاص بسطح المكتب هذا: GNOME أو KDE أو wlroots."
@@ -11010,6 +11030,10 @@ msgstr "المدخل {id} بصيغة HDR ويُعرض دون تحويل، فيب
 msgctxt "cli.801dd068089c"
 msgid "Input {id} is HDR and is shown without conversion, so it looks flat and pale: its color coding is not supported."
 msgstr "المدخل {id} بصيغة HDR ويُعرض دون تحويل، فيبدو باهتًا وقليل التباين: ترميز ألوانه غير مدعوم."
+
+msgctxt "cli.3d71d94408c0"
+msgid "Input {id}: whatever covers this window is shown too. Keep it uncovered, or start a compositor on that desktop."
+msgstr "المدخل {id}: يظهر أيضًا ما يغطي هذه النافذة. أبقِها مكشوفة، أو شغّل مدير تركيب على سطح المكتب هذا."
 
 msgctxt "cli.9bb205e469a1"
 msgid "expected 48 kHz stereo audio"
@@ -25631,6 +25655,10 @@ msgctxt "studio.6336f7882e6d"
 msgid "LIVE WITHOUT ITS SOUND"
 msgstr "مباشر بلا صوته"
 
+msgctxt "studio.1969bb22432d"
+msgid "Whatever covers this window is shown too. Keep it uncovered, or start a compositor on that desktop."
+msgstr "يظهر أيضًا ما يغطي هذه النافذة. أبقِها مكشوفة، أو شغّل مدير تركيب على سطح المكتب هذا."
+
 msgctxt "studio.e159b06187d3"
 msgid "Paused"
 msgstr "متوقف مؤقتًا"
@@ -36147,9 +36175,9 @@ msgctxt "studio.3e04136e05da"
 msgid "Source: the number of the display, from 1."
 msgstr "المصدر: رقم الشاشة بدءًا من 1."
 
-msgctxt "studio.5af4301e3ebc"
-msgid "Source: words from the title of one window."
-msgstr "المصدر: كلمات من عنوان نافذة واحدة."
+msgctxt "studio.3b323c320954"
+msgid "Source: words from the title of one window. Without a compositor on the desktop, whatever covers the window is shown too."
+msgstr "المصدر: كلمات من عنوان نافذة واحدة. بلا مدير تركيب على سطح المكتب، يظهر أيضًا ما يغطي النافذة."
 
 msgctxt "studio.64489d12e428"
 msgid "Source: a file or folder inside a folder that the server was started with."

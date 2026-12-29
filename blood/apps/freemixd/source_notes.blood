@@ -10,6 +10,9 @@ priv fn say_sources(mut live: MediaState) needs { std.sys.Stdio } {
     for feed in mut live.feeds {
         if feed.said.take() is .Some(line) { std.sys.Stdio.eprintln("freemixd: input ${feed.id.value}: ${line}") }
     }
+    for track in mut live.screens.tracks {
+        if track.said.take() is .Some(line) { std.sys.Stdio.eprintln("freemixd: input ${track.ticket.input.value}: ${line}") }
+    }
 }
 
 /// The capture report of a camera that FFmpeg reads. `format` is the mode it was asked for, and is empty when FFmpeg

@@ -1,0 +1,43 @@
+namespace freemix.protocol
+
+test "input cover: a report names each covered window once, and one without any is what it was" {
+    let sample = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 100, issues: [] }
+    let before = encode_server_line(.InputAvailability(sample.clone()))?
+    assert !before.contains("cover") && decode_server_line(before)? == .InputAvailability(sample.clone())
+    sample.cover_shown = [id1(), id2()]
+    let line = encode_server_line(.InputAvailability(sample.clone()))?
+    assert line.contains("\"cover_shown\":[1,2]") && decode_server_line(line)? == .InputAvailability(sample.clone())
+    assert sample.matches(9, 99, [id1(), id2()]) && !sample.matches(9, 99, [id1()])
+    for bad in [[id1(), id1()].to_vec(), [WireInputId { value: 0 }].to_vec()] {
+        assert (try InputAvailabilityMessage { cover_shown: bad.clone(), ..sample.clone() }.validate()).is_err()
+    }
+    // An input without a picture shows nothing of anybody.
+    sample.issues = [InputIssue { input: id2(), reason: .None }]
+    assert (try sample.validate()).is_err()
+}
+
+test "input cover: a row has it only while it is live, an edit keeps it, and no command carries it" {
+    let message = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 100, issues: [], cover_shown: [id1()] }
+    let row = catalogue_row(1).row
+    let plain = row.clone()
+    assert !std.json.encode(row).contains("cover")
+    message.apply_row(id1(), mut row.lifecycle)
+    assert row.lifecycle.cover_shown == .Some(true)
+    validate_catalogue([row.clone()], [])?
+    assert std.json.decode<InputStatus>(std.json.encode(row))? == row
+    assert (try InputChange.Added { rows: [InputUpdate { row: row.clone() }], refused: [] }.validate()).is_err()
+    for fault in 0..3u64 {
+        let odd = row.clone()
+        if fault == 0 { odd.lifecycle.closed = true }
+        if fault == 1 { odd.lifecycle.preparing = true }
+        if fault == 2 { odd.lifecycle.offline = .Some("device_unavailable") }
+        assert (try validate_catalogue([odd], [])).is_err()
+    }
+    let shut = plain.clone()
+    shut.lifecycle.closed = true
+    message.apply_row(id1(), mut shut.lifecycle)
+    assert shut.lifecycle.cover_shown.is_none()
+    // The next report without it takes it away.
+    InputAvailabilityMessage { cover_shown: [], ..message.clone() }.apply_row(id1(), mut row.lifecycle)
+    assert row == plain
+}

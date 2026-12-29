@@ -180,6 +180,7 @@ priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, opera
             let why = offline_reason(es, reason)
             if !why.is_empty() { out.push("<p>${why}</p>") }
         }
+        if item.cover_shown == .Some(true) { out.push("<p class='hot'>${tr(es, "Whatever covers this window is shown too. Keep it uncovered, or start a compositor on that desktop.", "También se ve lo que tape esta ventana. Déjala descubierta o inicia un compositor en ese escritorio.")}</p>") }
         if item.hdr.is_some() { out.push("<p>${hdr_note(es, item.hdr_reason)}</p>") }
         let begin = "${start}${hidden("input", "${item.id}")}"
         if operate {

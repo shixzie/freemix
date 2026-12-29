@@ -50,6 +50,11 @@ priv fn input_without_sound(feeds: [FeedStatus], id: u64) -> bool {
     feeds.any { f => f.input == id && f.state != "closed" && f.without_sound == .Some(true) }
 }
 
+/// A live window whose picture holds whatever covers it.
+priv fn input_cover_shown(feeds: [FeedStatus], id: u64) -> bool {
+    input_issue(feeds, id).is_none() && feeds.any { f => f.input == id && f.state != "closed" && f.cover_shown == .Some(true) }
+}
+
 priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>)
     -> Option<freemix.protocol.ServerMessage> {
     let show = freemix.engine.authority_show_view(core.engine)
@@ -60,6 +65,7 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
     let issues: Vec<freemix.protocol.InputIssue> = []
     let silent: Vec<freemix.protocol.WireInputId> = []
     let hdr: Vec<freemix.protocol.InputHdrStatus> = []
+    let covered: Vec<freemix.protocol.WireInputId> = []
     for row in show.inputs {
         if row.lifecycle.closed { continue }
         if input_issue(status.inputs, row.id.value) is .Some(issue) { issues.push(issue) }
@@ -67,10 +73,12 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
         if input_hdr(status.inputs, row.id.value) is .Some(view) {
             hdr.push(freemix.protocol.InputHdrStatus { input: freemix.protocol.WireInputId { value: row.id.value }, hdr: view })
         }
+        if input_cover_shown(status.inputs, row.id.value) { covered.push(freemix.protocol.WireInputId { value: row.id.value }) }
     }
     .Some(.InputAvailability(freemix.protocol.InputAvailabilityMessage {
         server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues, freezes: move freezes, hdr: move hdr,
         without_sound: move silent,
+        cover_shown: move covered,
     }))
 }
 
@@ -105,6 +113,7 @@ priv fn alias_statuses(aliases: [AliasBinding], mut feeds: Vec<FeedStatus>) {
                 if !found { status.state = feeds[i].state.clone() }
                 if feeds[i].without_sound == .Some(true) { status.without_sound = .Some(true) }
                 if status.hdr.is_none() { status.hdr = feeds[i].hdr }
+                if feeds[i].cover_shown == .Some(true) { status.cover_shown = .Some(true) }
                 found = true
             }
             if !found { continue }

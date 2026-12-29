@@ -1,0 +1,19 @@
+namespace freemix_studio_main
+
+test "input cover: a row says in both languages that whatever covers the window is shown, and what to do" {
+    let view = input_check_view()
+    let row = view.catalogue[0].clone()
+    let before = input_state_text(view, row)
+    row.lifecycle.cover_shown = .Some(true)
+    assert input_state_text(view, row) == "${before}, Whatever covers this window is shown too. Keep it uncovered, or start a compositor on that desktop."
+    assert input_state_text(view, row, .Es).contains("También se ve lo que tape esta ventana. Déjala descubierta o inicia un compositor en ese escritorio.")
+    // Before the input is there, the page that admits a window says it.
+    assert sources_target_help("window").en.contains("Without a compositor on the desktop") && !sources_target_help("screen").en.contains("compositor")
+}
+
+test "input cover: the console keeps the word" {
+    let status = freemix.api.api_status_view(studio_demo_snapshot(4u64, 1u64, 2u64, false))
+    status.inputs[0].cover_shown = .Some(true)
+    let model = studio_apply_api_status(freemix.ui.StudioModel.new(), status, 0)
+    assert model.inputs[0].lifecycle.cover_shown == .Some(true) && model.inputs[1].lifecycle.cover_shown.is_none()
+}

@@ -608,6 +608,8 @@ pub struct InputLifecycleStatus {
     /// `hdr_mapped` or `hdr_unmapped`, and why it is the second. See `InputHdr`.
     @std.Json(omit_empty: true) pub hdr: Option<str> = .None,
     @std.Json(omit_empty: true) pub hdr_reason: Option<str> = .None,
+    /// A live window whose picture holds whatever covers it on its desktop.
+    @std.Json(omit_empty: true) pub cover_shown: Option<bool> = .None,
 }
 
 @derive(Eq, Show, std.Json)

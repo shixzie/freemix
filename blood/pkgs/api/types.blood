@@ -105,6 +105,8 @@ pub struct ApiInputView {
     /// `hdr_mapped` or `hdr_unmapped`, for an input that brings HDR into an 8-bit show, and why it is the second.
     @std.Json(omit_empty: true) pub hdr: Option<str> = .None
     @std.Json(omit_empty: true) pub hdr_reason: Option<str> = .None
+    /// A live window whose picture holds whatever covers it on its desktop.
+    @std.Json(omit_empty: true) pub cover_shown: Option<bool> = .None
     /// Frames that it is shown and heard late.
     pub delay_frames: u32 = 0
     /// Only of a virtual input, and then whole.
@@ -248,6 +250,7 @@ pub fn api_input_view(status: freemix.protocol.InputStatus) -> ApiInputView {
         paused: status.lifecycle.paused,
         closed: status.lifecycle.closed,
         hdr: status.lifecycle.hdr.clone(), hdr_reason: status.lifecycle.hdr_reason.clone(),
+        cover_shown: status.lifecycle.cover_shown,
         offline: status.lifecycle.offline.clone(),
         preparing: status.lifecycle.preparing,
         without_sound: status.lifecycle.without_sound,

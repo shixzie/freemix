@@ -11,6 +11,8 @@ priv const USAGE: str = "usage: freemix-desktop nodes
        freemix-desktop play SINK (CHANNELS|stereo)
        freemix-desktop screen (node NAME | portal SLOT) WxH FPS (cursor|bare) [X,Y,W,H]
        freemix-desktop x11 DISPLAY (root|WINDOW) WxH FPS (cursor|bare) X,Y,W,H
+       freemix-desktop cover DISPLAY WINDOW
+       freemix-desktop compositor DISPLAY
        freemix-desktop keys (x11 DISPLAY | portal) KEY[=MEANING]...
        freemix-desktop freemix-device-bridge VERSION
        freemix-desktop gpio PORT CHIP_NUMBER EXACT_LABEL LINE...  (Linux, active-high indicator lamps, local OSC)
@@ -218,6 +220,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
             let .Some(job) = picture_job(args[3..].to_vec()) else { std.sys.Stdio.eprintln(USAGE); return 2 }
             open_pipe(1)
             result = try show_x11(args[1], args[2], job)
+        } else if args.len() == 3 && args[0] == "cover" && number(args[2]) > 0 {
+            result = try tell_cover(args[1], number(args[2]))
+        } else if args.len() == 2 && args[0] == "compositor" {
+            result = try tell_cover(args[1], 0)
         } else if args.len() >= 4 && args[0] == "keys" && args[1] == "x11" && wanted_keys(args[3..]) is .Some(keys) {
             result = try keys_x11(args[2], keys)
         } else if args.len() >= 3 && args[0] == "keys" && args[1] == "portal" && wanted_keys(args[2..]) is .Some(keys) {

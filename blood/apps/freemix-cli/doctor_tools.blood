@@ -278,11 +278,27 @@ priv fn doctor_portals(said: DoctorSaid) -> Vec<DoctorRow> {
     rows
 }
 
-priv fn doctor_desktop(own: str, mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process } {
+/// Whether a compositor has announced itself. Only the captured window itself tells more, and its input's row says it then.
+/// None where that cannot be asked: no X11 display, or none that answers.
+priv fn doctor_compositor(said: DoctorSaid) -> Option<DoctorRow> {
+    let id = "desktop.compositor"
+    if said.code != .Some(0) { return .None }
+    match said.out.trim() {
+        "announced" => .Some(doctor_fine(id, "a compositor has announced itself on this X11 desktop")),
+        "unannounced" => .Some(DoctorRow { id, state: .Warning, word: "missing", text: "no compositor has announced itself on this X11 desktop; a captured window may show whatever covers it", fix: "Keep captured windows uncovered, or start a compositor such as picom." }),
+        _ => .None,
+    }
+}
+
+priv fn doctor_desktop(own: str, mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let helper = freemix.install.beside(own, "freemix-desktop")
     if !std.os.linux() || !(std.sys.Fs.exists(helper) ?? false) { return }
     out.push(doctor_pipewire(doctor_try(helper, ["nodes"])))
     for row in doctor_portals(doctor_try(helper, ["portals"])) { out.push(row.clone()) }
+    // Under Wayland no X11 window is captured.
+    let display = std.sys.Env.var("DISPLAY") ?? ""
+    if display.is_empty() || std.sys.Env.var("WAYLAND_DISPLAY") is .Some(_) { return }
+    if doctor_compositor(doctor_try(helper, ["compositor", display])) is .Some(row) { out.push(row.clone()) }
 }
 
 // -------------------------------------------------------------------- fonts

@@ -11,6 +11,9 @@ priv struct ScreenKid {
     gone: bool = false
 }
 
+/// The code of an answer that means: this program is not installed.
+priv const SCREEN_KID_MISSING: u8 = 127
+
 priv struct ScreenStage {
     kids: Vec<ScreenKid> = []
     looks: u64 = 0
@@ -71,7 +74,9 @@ priv layer ScreenKids: freemix.process.Processes, ScreenScript {
             n
         }
     }
-    fn start(spec: freemix.process.ProcSpec) -> u64 {
+    fn start(spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } {
+        let missing = stage.with { mut s => s.answers.lookup(spec.program) is .Some(found) && found.1 == SCREEN_KID_MISSING }
+        if missing { fail freemix.process.ProcError.SpawnFailed { program: spec.program.clone(), code: std.os.ENOENT } }
         stage.with { mut s =>
             let kid = ScreenKid { spec: spec.clone() }
             let key = if spec.args.contains("-root") { "root" } else { spec.program.clone() }

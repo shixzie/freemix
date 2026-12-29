@@ -84,6 +84,7 @@ pub struct ScreenStatus {
     pub generation: u64
     pub dropped: u64
     pub reopens: u64
+    pub cover: ScreenCover = .Unknown
 }
 
 pub service ScreenFeeds default ScreenFeeds.Off {
@@ -166,6 +167,11 @@ priv struct ScreenFeed {
     query: Option<ScreenCheck> = .None
     next_query: u64 = 0
     taps: Vec<ScreenTap> = []
+    cover: ScreenCover = .Unknown
+    asking: Option<ScreenCheck> = .None
+    next_cover: u64 = 0
+    /// freemix-desktop is not installed, so nobody can be asked.
+    unasked: bool = false
 }
 
 priv struct ScreenTable {
@@ -190,6 +196,7 @@ priv fn stop_taps(mut f: ScreenFeed, mut dead: Vec<u64>) needs { freemix.process
 /// before a doubt about the target is shown after it.
 priv fn stop_screen(mut f: ScreenFeed, mut dead: Vec<u64>) needs { freemix.process.Processes } {
     drop_check(mut f.check, mut dead)
+    drop_check(mut f.asking, mut dead)
     stop_taps(mut f, mut dead)
     if f.child.take() is .Some(child) { retire_child(child, mut dead) }
     f.input = .None
@@ -552,7 +559,10 @@ priv fn pump_screen(mut f: ScreenFeed, mut dead: Vec<u64>, now: u64)
             false
         }
     }
-    if result { pump_sound(mut f, mut dead, now) }
+    if result {
+        pump_sound(mut f, mut dead, now)
+        pump_cover(mut f, mut dead, now)
+    }
 }
 
 priv fn read_screen(mut f: ScreenFeed, n: u64) -> ScreenBlock fails { SourceError } {
@@ -605,6 +615,8 @@ priv fn restart_screen(mut f: ScreenFeed, mut dead: Vec<u64>) needs { freemix.pr
     stop_screen(mut f, mut dead)
     f.attempts = 0
     f.next_check = 0
+    f.cover = .Unknown
+    f.next_cover = 0
     f.state = .Opening
 }
 
@@ -666,7 +678,7 @@ pub layer ScreenFeeds.Tools: ScreenFeeds
             let f = t.feeds[screen_index(t, id)?]
             let (width, height) = if f.area is .Some(r) { (r.width, r.height) } else { (0u64, 0u64) }
             ScreenStatus { id, state: if f.paused { .Paused } else { f.state }, sound: f.sound, width, height,
-                generation: f.generation, dropped: f.dropped, reopens: f.reopens }
+                generation: f.generation, dropped: f.dropped, reopens: f.reopens, cover: f.cover }
         }
     }
 

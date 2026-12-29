@@ -1,0 +1,51 @@
+namespace freemix_desktop
+
+// Whether other windows can be in the picture of one X11 window, and whether a
+// compositor has announced itself. One question, one word on stdout, and the end:
+// the server gives back everything that a connection still holds when it closes.
+
+/// Below the daemon's own patience with a question, so that it reads the reason.
+priv const COVER_ANSWER_NS: u64 = 2_000_000_000
+
+priv fn cover_word(found: freemix.io.X11Cover) -> str {
+    match found {
+        .Own => "own", .Shared => "shared", .Full => "full", .Hidden => "hidden", .Announced => "announced", .Unannounced => "unannounced",
+    }
+}
+
+/// `window` 0 asks for the compositor alone.
+priv fn tell_cover(display: str, window: u64)
+    needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Ending } {
+    let .Some(place) = freemix.devices.x11_place(display) else { fail Ending.Unsupported }
+    if window > 0x7fff_ffff { fail Ending.Unsupported }
+    let fd = std.sys.Unix.connect(place.path) catch { _ => fail Ending.NoServer }
+    let raw = std.os.into_raw(move fd)
+    let port = freemix.devices.pipewire_port(raw) catch { _ => { freemix.devices.pipewire_close(raw); fail Ending.Broken } }
+    defer port.shut()
+    let c = freemix.io.x11_cover(place.screen, window.to_u32(), freemix.devices.x11_permission(place.display))
+    let until = std.sys.Clock.now() + COVER_ANSWER_NS
+    loop {
+        while c.outbox.len() > 0 {
+            let n = port.send(c.outbox, []) catch {
+                freemix.devices.PipewireSysError.Blocked => break,
+                _ => fail Ending.NoServer,
+            }
+            c.outbox.consume(n)
+        }
+        if c.found is .Some(found) {
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${cover_word(found)}\n"))
+            return
+        }
+        if std.sys.Clock.now() > until { fail Ending.TimedOut }
+        let rows = [freemix.devices.PipewireWait { fd: port.number(), write: c.outbox.len() > 0 }].to_vec()
+        freemix.devices.pipewire_wait(mut rows, 100) catch { _ => fail Ending.Broken }
+        if rows[0].readable || rows[0].closed {
+            let fds: Vec<i32> = []
+            let got = try port.receive(mut c.inbox, mut fds)
+            for left in fds { freemix.devices.pipewire_close(left) }
+            if got is .Err(e) && e != .Blocked { fail Ending.NoServer }
+            c.advance() catch { f => fail x11_ending(f) }
+        }
+        continue
+    }
+}

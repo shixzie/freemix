@@ -1,0 +1,7 @@
+namespace freemix_studio_main
+
+/// A window whose picture holds whatever covers it, in the words of its row.
+priv fn input_cover_text() -> freemix.ui.GuideText {
+    freemix.ui.guide_text("Whatever covers this window is shown too. Keep it uncovered, or start a compositor on that desktop.",
+        "También se ve lo que tape esta ventana. Déjala descubierta o inicia un compositor en ese escritorio.")
+}

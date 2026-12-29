@@ -1,0 +1,198 @@
+namespace freemix.io
+
+/// The windows of a small X server, and what it still holds for the client.
+priv struct CoverDesk {
+    /// Each window, the one that it lies in, and whether it is drawn into memory of its own.
+    tree: Vec<(u32, u32, bool)>
+    place: X11Rect = X11Rect { x: 100, y: 80, width: 320, height: 240 }
+    monitors: Vec<X11Rect> = []
+    /// Who calls itself the compositor.
+    owner: u32 = 0
+    composite: bool = true
+    randr: bool = true
+    shown: bool = true
+    /// The window goes out of sight as soon as its memory was asked for.
+    leaves: bool = false
+    sequence: u16 = 0
+    names: u64 = 0
+    held: Vec<u32> = []
+    /// Requests that came while the client still held a window's memory.
+    loose: u64 = 0
+    selections: u64 = 0
+}
+
+priv const CVR_ROOT: u32 = 0x50f
+priv const CVR_WINDOW: u32 = 0x20_0001
+
+/// A window in the frame of a window manager, which has a frame of its own.
+priv fn cvr_desk(frame_apart: bool) -> CoverDesk {
+    CoverDesk { tree: [(CVR_WINDOW, 0x30_0002, false), (0x30_0002, 0x30_0001, false), (0x30_0001, CVR_ROOT, frame_apart)] }
+}
+
+priv fn cvr_pair(low: i64, high: i64) -> u32 {
+    let a = if low < 0 { (low + 65_536).to_u32() } else { low.to_u32() }
+    let b = if high < 0 { (high + 65_536).to_u32() } else { high.to_u32() }
+    b << 16 | a
+}
+
+priv fn cvr_flag(there: bool, opcode: u32) -> u32 { if there { opcode << 8 | 1 } else { 0 } }
+
+priv fn CoverDesk.answer(mut d: CoverDesk, r: [u8]) -> Vec<u8> {
+    let word = if r.len() >= 8 { std.bytes.load_u32_le(r, 4) } else { 0u32 }
+    let n = d.sequence
+    if !d.held.is_empty() && r[0] != 54 { d.loose += 1 }
+    match r[0] {
+        3 => x11t_reply(0, n, [0, 0, 0, 0, if d.shown { 2u32 << 16 } else { 0 }], Vec.filled(12, 0u8)),
+        14 => {
+            let at = if word == CVR_ROOT { X11Rect { x: 0, y: 0, width: 800, height: 600 } } else { d.place }
+            x11t_reply(24, n, [CVR_ROOT, 0, cvr_pair(at.width.to_i64(), at.height.to_i64())], [])
+        },
+        15 => {
+            for (window, parent, _) in d.tree { if window == word { return x11t_reply(0, n, [CVR_ROOT, parent, 1], [9, 9, 9, 9]) } }
+            x11t_error(3, n)
+        },
+        16 => x11t_reply(0, n, [if d.owner == 0 { 0u32 } else { 77 }], []),
+        23 => {
+            d.selections += 1
+            x11t_reply(0, n, [d.owner], [])
+        },
+        40 => x11t_reply(1, n, [0, cvr_pair(d.place.x, d.place.y)], []),
+        54 => {
+            if !d.held.contains(word) { return x11t_error(4, n) }
+            d.held.clear()
+            []
+        },
+        98 => {
+            let name = std.text.from_utf8_lossy(r[8..8 + std.bytes.load_u16_le(r, 4).to_u64()])
+            x11t_reply(0, n, [if name == "Composite" { cvr_flag(d.composite, 140) } else { cvr_flag(name == "RANDR" && d.randr, 139) }], [])
+        },
+        139 => {
+            if r[1] == 0 { return x11t_reply(0, n, [1, 5], []) }
+            let rows: Vec<u8> = []
+            for m in d.monitors {
+                rows.push_u32_le(5)
+                rows.push_bytes([0, 0])
+                rows.push_u16_le(1)
+                rows.push_u32_le(cvr_pair(m.x, m.y))
+                rows.push_u32_le(cvr_pair(m.width.to_i64(), m.height.to_i64()))
+                for v in [500u32, 300, 66] { rows.push_u32_le(v) }
+            }
+            x11t_reply(0, n, [0, d.monitors.len().to_u32(), d.monitors.len().to_u32()], rows)
+        },
+        140 => {
+            if r[1] == 0 { return x11t_reply(0, n, [0, 4], []) }
+            if d.leaves { d.shown = false }
+            for (window, _, apart) in d.tree {
+                if window != word { continue }
+                if !apart || !d.shown { return x11t_error(8, n) }
+                d.names += 1
+                d.held.push(std.bytes.load_u32_le(r, 8))
+                return []
+            }
+            x11t_error(3, n)
+        },
+        _ => x11t_error(1, n),
+    }
+}
+
+/// Asks to the end, with everything that the server says in between.
+priv fn cvr_ask(mut d: CoverDesk, window: u32) -> X11Cover fails { X11Fault } {
+    let c = x11_cover(0, window, .None)
+    c.outbox.clear()
+    c.inbox.push_bytes(x11t_setup())
+    for _ in 0..200 {
+        c.advance()?
+        if c.found is .Some(found) {
+            if !c.outbox.is_empty() { fail X11Fault.Unsupported }
+            return found
+        }
+        let sent = c.outbox.clone()
+        c.outbox.clear()
+        let at = 0u64
+        while at < sent.len() {
+            let end = at + std.bytes.load_u16_le(sent, at + 2).to_u64() * 4
+            d.sequence += 1
+            let said = d.answer(sent[at..end])
+            c.inbox.push_bytes(said)
+            at = end
+        }
+    }
+    fail X11Fault.Malformed
+}
+
+test "x11 cover: a window whose frame a compositor draws apart is safe, and its memory is given back before anything else is asked" {
+    let d = cvr_desk(true)
+    assert cvr_ask(mut d, CVR_WINDOW)? == .Own
+    assert d.names == 1 && d.held.is_empty() && d.loose == 0
+    // The memory itself says so. Nobody has to call itself a compositor.
+    assert d.selections == 0
+    let bare = CoverDesk { tree: [(CVR_WINDOW, CVR_ROOT, true)] }
+    assert cvr_ask(mut bare, CVR_WINDOW)? == .Own && bare.names == 1 && bare.held.is_empty() && bare.loose == 0
+}
+
+test "x11 cover: a window that is drawn on the screen shares it, whoever calls itself a compositor" {
+    let d = cvr_desk(false)
+    assert cvr_ask(mut d, CVR_WINDOW)? == .Shared && d.names == 0 && d.held.is_empty()
+    d = cvr_desk(false)
+    d.owner = 9
+    d.monitors = [X11Rect { x: 0, y: 0, width: 800, height: 600 }]
+    assert cvr_ask(mut d, CVR_WINDOW)? == .Shared && d.selections == 1
+    // Without the extension no window has memory of its own.
+    d = cvr_desk(true)
+    d.composite = false
+    assert cvr_ask(mut d, CVR_WINDOW)? == .Shared && d.names == 0
+}
+
+test "x11 cover: a window that fills a display under a compositor is let be, and one a pixel short of it is not" {
+    let left = X11Rect { x: 0, y: 0, width: 400, height: 600 }
+    let right = X11Rect { x: 400, y: 0, width: 400, height: 600 }
+    for (place, owner, randr, want) in [
+        (right, 9u32, true, X11Cover.Full), (right, 0, true, .Shared), (right, 9, false, .Shared),
+        (X11Rect { x: 401, y: 0, width: 399, height: 600 }, 9, true, .Shared),
+        (X11Rect { x: -2, y: -2, width: 804, height: 604 }, 9, false, .Full),
+    ] {
+        let d = cvr_desk(false)
+        d.monitors = [left, right]
+        d.place = place
+        d.owner = owner
+        d.randr = randr
+        assert cvr_ask(mut d, CVR_WINDOW)? == want
+    }
+}
+
+test "x11 cover: a window out of sight has no answer, also when it goes while it is asked about" {
+    let d = cvr_desk(true)
+    d.shown = false
+    assert cvr_ask(mut d, CVR_WINDOW)? == .Hidden && d.names == 0
+    d = cvr_desk(true)
+    d.leaves = true
+    assert cvr_ask(mut d, CVR_WINDOW)? == .Hidden && d.held.is_empty()
+}
+
+test "x11 cover: without a window only the compositor's selection is asked" {
+    let d = cvr_desk(true)
+    assert cvr_ask(mut d, 0)? == .Unannounced && d.names == 0
+    d.sequence = 0
+    d.owner = 9
+    assert cvr_ask(mut d, 0)? == .Announced && d.names == 0
+}
+
+test "x11 cover: a closed window and a server that lies end the question" {
+    let d = CoverDesk { tree: [] }
+    assert (try cvr_ask(mut d, CVR_WINDOW)) is .Err(.Gone)
+    // Two windows, each inside the other.
+    d = CoverDesk { tree: [(CVR_WINDOW, 0x30_0001, false), (0x30_0001, CVR_WINDOW, false)] }
+    assert (try cvr_ask(mut d, CVR_WINDOW)) is .Err(.Malformed)
+    for (bytes, fault) in [(x11t_reply(0, 5, [], []), X11Fault.Malformed), (x11t_error(3, 1), .Gone), (x11t_error(2, 1), .Unsupported)] {
+        let c = x11_cover(0, CVR_WINDOW, .None)
+        c.inbox.push_bytes(x11t_setup())
+        c.inbox.push_bytes(bytes)
+        assert (try c.advance()) is .Err(e) && e == fault
+    }
+    let c = x11_cover(0, CVR_WINDOW, .None)
+    c.inbox.push_bytes(x11t_setup())
+    let huge = x11t_reply(0, 1, [], [])
+    huge.put_u32_le(4, 0xffff_ffff)
+    c.inbox.push_bytes(huge)
+    assert (try c.advance()) is .Err(.Oversized)
+}

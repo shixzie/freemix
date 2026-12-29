@@ -1,0 +1,19 @@
+namespace freemix.gateway
+
+test "input cover: the web page of inputs says in both languages what covers a window, and what to do" {
+    let lifecycle = freemix.protocol.InputLifecycleStatus { category: "", color_label: "none", paused: false, closed: false, offline: .None, cover_shown: .Some(true) }
+    let row = freemix.protocol.InputStatus { input: freemix.protocol.WireInputId { value: 1 }, name: "Slides", lifecycle }
+    let text = "{\"revision\":3,\"show_name\":\"Gala\",\"desired_program\":1,\"desired_preview\":2,\"realized_program\":1,\"realized_preview\":2,\"fade_to_black_active\":false,\"fade_to_black_numerator\":0,\"recording_active\":true,\"streaming_active\":false,\"undo_depth\":0,\"redo_depth\":0,\"frame_rate_num\":30,\"frame_rate_den\":1,\"inputs\":[],\"overlays\":[]}"
+    let state = std.json.decode<freemix.api.ApiStatusView>(text)?
+    state.inputs = [freemix.api.api_input_view(row)]
+    assert std.json.encode(state).contains("\"cover_shown\":true")
+    let plain = state.clone()
+    plain.inputs[0].cover_shown = .None
+    assert !std.json.encode(plain).contains("cover")
+    for es in [false, true] {
+        let ctx = Context { path: "/inputs", es, live: false, csrf: "c", paired: true, deck: false, focus: 0, offset: 0, done: false }
+        let words = if es { "También se ve lo que tape esta ventana. Déjala descubierta o inicia un compositor en ese escritorio." }
+            else { "Whatever covers this window is shown too. Keep it uncovered, or start a compositor on that desktop." }
+        assert inputs(ctx, state, "", false, false, []).contains(words) && !inputs(ctx, plain, "", false, false, []).contains(words)
+    }
+}
