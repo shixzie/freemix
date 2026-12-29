@@ -10327,9 +10327,9 @@ msgctxt "studio.bf2b19e8e9f4"
 msgid "the server refuses the login"
 msgstr "يرفض الخادم بيانات تسجيل الدخول"
 
-msgctxt "studio.61c8505ad1ca"
-msgid "the server's certificate is not trusted"
-msgstr "شهادة الخادم غير موثوقة"
+msgctxt "studio.8ff15523e91a"
+msgid "the server is not trusted, or FFmpeg cannot check it"
+msgstr "الخادم غير موثوق، أو لا يستطيع FFmpeg التحقق منه"
 
 msgctxt "studio.7fe29b992c67"
 msgid "The server did not accept the connection. Check the address and that the event is open there."

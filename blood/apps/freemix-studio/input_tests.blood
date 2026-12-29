@@ -213,7 +213,8 @@ test "inputs board: status text separates preparing, offline, closed and unknown
     assert input_state_text(view, view.catalogue[3]) == "OFFLINE: the server refuses the login"
     assert input_state_text(view, view.catalogue[3], .Es) == "SIN CONEXIÓN: el servidor rechaza las credenciales"
     view.catalogue[3].lifecycle.offline = .Some("certificate_untrusted")
-    assert input_state_text(view, view.catalogue[3]) == "OFFLINE: the server's certificate is not trusted"
+    assert input_state_text(view, view.catalogue[3]) == "OFFLINE: the server is not trusted, or FFmpeg cannot check it"
+    assert input_state_text(view, view.catalogue[3], .Es) == "SIN CONEXIÓN: el servidor no es de confianza, o FFmpeg no puede comprobarlo"
     view.catalogue[3].lifecycle.offline = .Some("needs_native_media")
     assert input_state_text(view, view.catalogue[3]) == "OFFLINE: title file not read; start the server with --native-media"
     assert input_state_text(view, view.catalogue[3], .Es) == "SIN CONEXIÓN: archivo de rótulo sin leer; inicie el servidor con --native-media"
