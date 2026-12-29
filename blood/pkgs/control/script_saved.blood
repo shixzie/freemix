@@ -107,9 +107,10 @@ priv fn script_log_gather(core: ControlCore) -> u64 {
 }
 
 /// What there is to write after this frame. The memory of a run is copied when
-/// it is new and never again, and one run is new in a frame. Only the first
-/// change after an opening hands over all that came from the file. `last` takes
-/// the lines of the log however few they are, and is for the daemon's end.
+/// it is new and never again, and one run is new in a frame, unless the disk
+/// refuses several at once. The first frame after an opening hands over all
+/// that came from the file. `last` takes the lines of the log however few they
+/// are, and is for the daemon's end.
 pub fn ControlCore.script_disk_work(mut core: ControlCore, last: bool = false) -> Option<ScriptDiskWork> {
     if core.bundle_root.is_none() { return .None }
     if last { core.tell_last_failures() }
@@ -241,9 +242,10 @@ pub fn ControlCore.open_script_files(mut core: ControlCore, runs: Vec<u8>, log: 
         if left is .Some(frames) {
             // From here on no time passes for it, over any number of restarts.
             let next = saved.clone()
-            if next.head.left != .Some(frames) { core.script_saves.changed = true }
             next.head.left = .Some(frames)
             core.script_saves.runs.push(next)
+            // The worker has none of this memory yet. It gets it on the first frame, and not when a run on air next waits.
+            core.script_saves.changed = true
         }
     }
     for lost in project.script_run.runs {

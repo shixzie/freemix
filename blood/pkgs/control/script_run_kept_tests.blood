@@ -297,3 +297,45 @@ test "kept runs: a button that only starts the script is refused like Run, and o
         assert sw_log(mut core, 1)?.contains("interrupted the script was started again while this run was kept for its module")
     }
 }
+
+test "kept runs: over sixty frames each memory is handed to the disk worker exactly once, and those of the file on the first" {
+    // This is what the worker gets. What a frame copies and throws away again it never sees, so no test here can count that.
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let first = sw_core(true)?
+        let source = sw_send(mut first, WASM_CUTTER)?
+        for script in 1..=3u64 { assert sw_do(mut first, .Admin, "set${script}", sw_set(script, source))? == "accepted" }
+        for script in 1..=2u64 { assert sw_do(mut first, .Admin, "run${script}", .RunScript { script })? == "accepted" }
+        let runs: Vec<u8> = []
+        let log: Vec<str> = []
+        let _ = sp_tick(mut first, 1)
+        for _ in 0..3 { sw_flush(mut first, mut runs, mut log) }
+        let saved: u64 = 0
+        for run in decode_saved_runs(runs) { saved += run.state.len() }
+        let once = recover_control_core(sw_config(), SW_ROOT)?
+        once.open_script_files(runs, log)
+        sw_flush(mut once, mut runs, mut log)
+        // The second opening without a change between. The wait that is left is in the file already.
+        let core = recover_control_core(sw_config(), SW_ROOT)?
+        core.open_script_files(runs, log)
+        let handed: u64 = 0
+        for run in srk_handed(mut core) { handed += run.state.len() }
+        assert saved > 0 && core.script_held.rows.len() == 2
+        std.test.assert_eq("bytes on the first frame", handed, saved)
+        assert sw_do(mut core, .Admin, "run3", .RunScript { script: 3 })? == "accepted"
+        let owed = saved
+        let waits: Vec<freemix.model.ScriptRun> = []
+        let start = core.now_frame
+        for turn in 1..=60u64 {
+            let _ = sp_tick(mut core, start + turn)
+            if turn % 15 == 0 { assert sw_do(mut core, .Admin, "edit${turn}", sw_set(4, "wait ${turn}"))? == "accepted" }
+            for run in srk_handed(mut core) { handed += run.state.len() }
+            for run in core.script_saves.runs {
+                if run.head.row.script != 3 || waits.contains(run.head.row) { continue }
+                waits.push(run.head.row)
+                owed += run.state.len()
+            }
+        }
+        if waits.len() < 10 { std.test.fail_msg("the running script came to only ${waits.len()} waits") }
+        std.test.assert_eq("bytes handed over", handed, owed)
+    }
+}
