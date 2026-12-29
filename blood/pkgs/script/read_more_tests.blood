@@ -35,9 +35,11 @@ test "script reads: a number out of range is refused when the script is saved, a
             std.r#test.assert_eq(source, rm_why(source), why)
         }
         // The number is written out, and it belongs to the word before it.
-        for line in ["let n = 2\nlet x = program n", "let x = program 2 2", "let x = program -1", "let x = overlay (1)", "let x = program \"2\"", "let overlay = 1"] {
+        for line in ["let n = 2\nlet x = program n", "let x = program 2 2", "let x = overlay (1)", "let x = program \"2\"", "let overlay = 1"] {
             assert sk_fail(line).0 == .Syntax
         }
+        // A minus begins no number of a mix: it is a sum, as it was.
+        assert must_parse("let x = program -1").format() == must_parse("let x = program - 1").format()
         let _ = mt_expect_ok("let x = overlay 4\nif x == 0\nmute 1\nend", Limits.default())
         assert ScriptHostControl.actions().len() == 2
     }

@@ -1986,8 +1986,11 @@ stored in the project and run on the authority.
   each gives the ID. `N` is a number written out, and one out of range is a
   syntax error. All need `state`. The place is 0 when nothing is there, when
   the mix shows another mix, for the Preview of a mix that has none, and for an
-  overlay that is leaving. A mix that the show does not have fails the run. A
-  module has no such function.
+  overlay that is leaving; one that is coming on is there at once. A mix is read
+  the other way: during a transition `program N` is still the scene that leaves
+  and `preview N` what was selected before, and both change when the transition
+  ends, with a Stinger at its cut. A mix that the show does not have fails the
+  run. A module has no such function.
 - `event=script_changed` carries `script`, `name`, and `source`;
   `event=script_removed` carries `script`; `event=script_ran` carries
   `script`, `frame`, `actions`, `instructions`, and the desired show state

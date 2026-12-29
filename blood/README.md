@@ -685,8 +685,13 @@ MCP client entry (the token comes from the client's environment, never from a to
   ```
 
   The number is written out, and one out of range is refused when the script is saved. The value is 0 when nothing is
-  there, when a mix shows another mix, and for the Preview of a mix that has none. An overlay that is on its way out
-  counts as gone. A mix that the show does not have stops the run: "the show has no mix 2". A FreeMix from before these
+  there, when a mix shows another mix, and for the Preview of a mix that has none.
+
+  Program and an overlay differ while something changes. During a transition `program N` is still the scene that leaves
+  and `preview N` what was selected before; both change when the transition ends, with a Stinger at its cut. An overlay
+  on its way out already counts as gone, and one on its way in as there.
+
+  A mix that the show does not have stops the run: "the show has no mix 2". A FreeMix from before these
   words opens a show whose scripts have them, and refuses to run those scripts with a syntax error and its line. A
   WebAssembly module cannot read them yet.
 
