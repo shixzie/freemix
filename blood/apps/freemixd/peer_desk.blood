@@ -32,7 +32,7 @@ priv struct PeerCall {
     /// The initial gesture, including its original beat if it arms a launch.
     beat: Option<freemix.control.BeatArrival> = .None
     behind: Option<PeerLead> = .None
-    /// For a press that had to wait for a cue step.
+    /// For a press that had to wait. A cue step may come before it.
     early: Option<freemix.control.EarlyPress> = .None
 }
 
@@ -150,7 +150,8 @@ priv fn submit_scoped_peer(state: std.sync.Mutex<freemix.control.ControlCore>, m
             if !(done is .Err(.Pending)) { return done? }
         }
         call.caller = d.aimed(state, caller, cmd)
-        call.early = state.with { core => core.early_press(cmd) }
+        let aimed = call.caller.aimed.is_some()
+        call.early = state.with { core => core.early_press(cmd, aimed) }
         d.waiting.push(move call)
         d.taken += 1
         fail freemix.ingress.AuthorityError.Pending
@@ -195,8 +196,10 @@ priv fn follow_peer(state: std.sync.Mutex<freemix.control.ControlCore>, desk: st
         }
         let key = d.waiting[at - 1].scoped.idempotency_key.clone()
         let sender = d.aimed(state, caller, cmd)
+        let aimed = sender.aimed.is_some()
         d.waiting.push(PeerCall { caller: sender, command: cmd.clone(), scoped: freemix.control.peer_command(caller, cmd), lut: .None, importing: false,
-            zones: read_clock_zones(caller, cmd), beat: state.with { core => beat_stamp(core, cmd, when) }, behind: .Some(PeerLead { key }) })
+            zones: read_clock_zones(caller, cmd), beat: state.with { core => beat_stamp(core, cmd, when) }, behind: .Some(PeerLead { key }),
+            early: state.with { core => core.early_press(cmd, aimed) } })
         d.taken += 1
     }
 }

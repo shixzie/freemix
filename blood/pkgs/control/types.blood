@@ -226,6 +226,8 @@ pub struct ControlCore {
     /// The last picture for which it was tried, and the last one that had early steps. No picture has the number 0.
     priv early_tried: u64 = 0
     priv early_shown: u64 = 0
+    /// The newest cue steps that were carried out, for presses that were made before one and are run after it.
+    priv cue_steps: Vec<PastCueStep> = []
     priv surface_waits: bool = false
     /// The commits a checkpoint covers that the writer is still at.
     priv compacting: Option<u64> = .None

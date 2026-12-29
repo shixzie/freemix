@@ -82,9 +82,12 @@ priv fn note_refused_press(state: std.sync.Mutex<freemix.control.ControlCore>, m
     done: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) {
     let .Ok(.Rejected { code, .. }) = done else { return }
     let aimed = code == freemix.ingress.PREVIEW_CHANGED_CODE
-    let press = call.command.payload is .Shortcut { operation: .Invoke { .. } } | .Cue { .. }
+    let (missed, now_ms) = state.with { core =>
+        let missed: Option<bool> = if call.early is .Some(press) { core.press_missed(press, call.command.payload) } else { .None }
+        (missed, core.now_ms)
+    }
+    let press = missed.is_some() || call.command.payload is .Shortcut { operation: .Invoke { .. } } | .Cue { .. }
     if !aimed && !(press && code == "revision_conflict") { return }
-    let preview = aimed || (call.early is .Some(early) && early.moves_preview())
-    let now_ms = state.with { core => core.now_ms }
+    let preview = aimed || (missed ?? false)
     media.with { mut live => live.refused.note(press_sender(call), if preview { PressMiss.Preview } else { PressMiss.Show }, now_ms) }
 }

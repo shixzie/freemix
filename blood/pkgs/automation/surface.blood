@@ -481,6 +481,9 @@ pub fn SurfaceDesk.waiting(d: SurfaceDesk) -> bool {
     d.queue.pending() > 0 || d.faders.any({ row => row.pending.is_some() }) || d.bars.any({ row => row.grip || row.raw != row.seen })
 }
 
+/// Whether presses or releases of its buttons wait.
+pub fn SurfaceDesk.keys_wait(d: SurfaceDesk) -> bool { d.queue.pending() > 0 }
+
 /// Before the levels, and beside their limit: a full frame of levels takes no
 /// place from a T-bar.
 priv fn surface_bar_orders(mut d: SurfaceDesk, view: SurfaceView, now_ms: u64, late: bool) -> Vec<SurfaceOrder> {

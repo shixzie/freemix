@@ -105,7 +105,8 @@ priv fn est_press(sender: str, shortcut: u64, mut heard: OscState) needs { freem
 test "early cue steps: a press is carried out after the step unless the step changed what it depends on" {
     let quiet = freemix.model.CueAction.AudioMute { input: est_input(1), muted: true }
     let take = freemix.model.CueAction.Take { input: est_input(3) }
-    for sender in ["osc", "lighting", "studio"] {
+    // `stalls`: the press comes when the step's picture is there and the disk is still at the step.
+    for (stalls, sender) in [(false, "osc"), (false, "lighting"), (false, "studio"), (true, "osc"), (true, "lighting"), (true, "studio")] {
         for (moves, shortcut, done) in [(false, 1u64, true), (false, 2, true), (false, 3, true), (false, 4, false), (false, 5, true),
             (false, 6, true), (false, 7, true), (true, 1, true), (true, 2, true), (true, 3, false), (true, 4, false), (true, 5, false), (true, 6, false),
             (true, 7, true)] {
@@ -126,14 +127,15 @@ test "early cue steps: a press is carried out after the step unless the step cha
                         for frame in 2..=3u64 { let _ = DaemonMaintenance.tick(frame, frame * 100 / 3) }
                         DaemonMaintenance.journal_idle(JOURNAL_IDLE_MS)
                         assert freemix.ingress.Authority.waiting().is_some()
+                        if stalls { let _ = DaemonMaintenance.tick(4, 133) }
                         est_press(sender, shortcut, mut heard)
-                        est_settle(mut disk)
-                        // Nothing of either before the step's picture.
+                        if !stalls { est_settle(mut disk) }
+                        // Nothing of either before the step's picture, or before the disk has it.
                         assert DaemonMaintenance.revision() == 1
-                        let _ = DaemonMaintenance.tick(4, 133)
+                        if !stalls { let _ = DaemonMaintenance.tick(4, 133) }
                         est_settle(mut disk)
                         let revision = DaemonMaintenance.revision()
-                        std.r#test.assert_eq("${sender}, shortcut ${shortcut}, Preview changed ${moves}", revision, if done { 3u64 } else { 2u64 })
+                        std.r#test.assert_eq("${sender}, shortcut ${shortcut}, Preview changed ${moves}, disk late ${stalls}", revision, if done { 3u64 } else { 2u64 })
                         if shortcut != 5 { assert ls_level(ll_strip(2)).muted == (done && shortcut is 1 | 6) }
                         if sender == "osc" {
                             osc_collect(mut heard, 150)
@@ -176,14 +178,16 @@ test "early cue steps: a cut before a step that takes is refused, also behind a 
                 // revision, as the telestrator's.
                 let mute = bun_command("mute", "mute", ltt_take(1))
                 let key = bun_command("key", "key", ltt_take(3))
-                for press in [mute.clone(), cut.clone(), key.clone(), edit.clone()] { assert (try freemix.ingress.Authority.submit(who, press)) is .Err(.Pending) }
+                // Behind that key nobody knows for which Preview this one is.
+                let blind = bun_command("blind", "blind", .Cut)
+                for press in [mute.clone(), cut.clone(), key.clone(), blind.clone(), edit.clone()] { assert (try freemix.ingress.Authority.submit(who, press)) is .Err(.Pending) }
                 est_settle(mut disk)
                 let _ = DaemonMaintenance.tick(4, 133)
                 est_settle(mut disk)
                 let .Ok(.Rejected { code, message, .. }) = (try freemix.ingress.Authority.submit(who, cut)) else { assert false; return }
                 assert code == "preview_changed" && message.contains("press again")
                 assert (try freemix.ingress.Authority.submit(who, mute)) is .Ok(.Accepted { revision: 3, .. })
-                for late in [key.clone(), edit.clone()] { assert (try freemix.ingress.Authority.submit(who, late)) is .Ok(.Rejected { code: "revision_conflict", .. }) }
+                for late in [key.clone(), blind.clone(), edit.clone()] { assert (try freemix.ingress.Authority.submit(who, late)) is .Ok(.Rejected { code: "revision_conflict", .. }) }
                 assert DaemonMaintenance.revision() == 3 && freemix.ingress.Authority.snapshot()?.desired_program.value == 3
                 freemix.persistence.JournalLane.close()
                 freemix.persistence.JournalLane.end()
@@ -236,6 +240,102 @@ test "early cue steps: a MIDI key gets its turn between steps on every picture, 
                     freemix.persistence.JournalLane.close()
                     freemix.persistence.JournalLane.end()
                 }
+            }
+        }
+    }
+}
+
+/// What the statistics that everybody reads say of refused presses: how many, and the sentence.
+priv fn est_told() -> (u64, str) needs { DaemonMaintenance, StatisticsDesk } {
+    DaemonMaintenance.observe_health(1, 1, 60_000, .None)
+    StatisticsDesk.measure()
+    let count: u64 = 0
+    let words = ""
+    let .Some(page) = StatisticsDesk.page() else { return (99, "no page") }
+    for row in page.rows {
+        if row.metric == "show.refused_presses" { count = row.value ?? 0 }
+        if row.metric == "show.press_notice" { words = row.subject.clone() }
+    }
+    (count, words)
+}
+
+test "early cue steps: a MIDI key pressed before a step that comes before it does what the operator saw, or nothing" {
+    for (takes, shortcut, done) in [(false, 1u64, true), (false, 2, true), (false, 3, true), (false, 4, false), (true, 1, true), (true, 2, true), (true, 3, false), (true, 4, false)] {
+        // `held`: the surface reads the key while the step is on its way to the disk. Else it comes right after that look, and
+        // the step was perhaps not early.
+        for (early, held) in [(true, true), (true, false), (false, false)] {
+            let surfaces = su_config()?
+            provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlertMemory(.Delivered) } { provide { SentSender, SuWire, SuCables, std.sys.MemFs, LaneByHand } {
+                let project = est_project(if takes { freemix.model.CueAction.Take { input: est_input(3) } } else { .AudioMute { input: est_input(1), muted: true } })?
+                // The key is on shortcut 1.
+                let action = project.shortcuts[shortcut - 1].action.clone()
+                project.shortcuts[0].action = move action
+                let config = control_config_for(daemon_options("held.freemix")?, project).with_checkpoint_cadence(0, 0)
+                provide { OscNet, freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+                    let core = freemix.control.ControlCore.from_project(config, project)?
+                    let _ = freemix.control.save_control_project(mut core)?
+                    // `DetachedWorkers` has the statistics off, so the live ones go inside.
+                    provide { DetachedWorkers } { provide { StatisticsDesk.Live(AlertLaunch {}, 7, []) } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
+                        DaemonControlLayer(core, new_media()), ControlSurface.Live(surfaces) } {
+                        let _ = ControlSurface.open()?
+                        for frame in [1u64, 20] {
+                            let _ = DaemonMaintenance.tick(frame, frame * 33)
+                            ControlSurface.poll_once(frame * 33)
+                        }
+                        assert (try freemix.ingress.Authority.submit(pdt_admin(), est_go())) is .Ok(.Accepted { revision: 1, .. })
+                        let disk = freemix.persistence.JournalWriter.new()
+                        freemix.persistence.JournalLane.begin()
+                        // The step belongs to picture 23 and is on its way from 22 on.
+                        for frame in 21..=24u64 {
+                            let _ = DaemonMaintenance.tick(frame, frame * 33)
+                            if early { DaemonMaintenance.journal_idle(JOURNAL_IDLE_MS) }
+                            if frame == 22 && held { SuMidi.play(b"\x90\x3D\x7F\x90\x3D\x00") }
+                            ControlSurface.poll_once(frame * 33)
+                            if frame == 22 && !held { SuMidi.play(b"\x90\x3D\x7F\x90\x3D\x00") }
+                            est_settle(mut disk)
+                            if frame == 22 { assert DaemonMaintenance.revision() == 1 }
+                        }
+                        std.r#test.assert_eq("shortcut ${shortcut}, takes ${takes}, early ${early}, held ${held}", DaemonMaintenance.revision(), if done { 3u64 } else { 2u64 })
+                        assert (freemix.ingress.Authority.snapshot()?.desired_program.value == 3) == takes || shortcut == 3
+                        let (count, words) = est_told()
+                        std.r#test.assert_eq("told of shortcut ${shortcut}, takes ${takes}, early ${early}, held ${held}", count, if done { 0u64 } else { 1u64 })
+                        if !done { assert words.starts_with("a press from a control surface was not carried out because ${if takes { "Preview" } else { "the show" }} had just changed") }
+                        freemix.persistence.JournalLane.close()
+                        freemix.persistence.JournalLane.end()
+                    } } }
+                }
+            } }
+        }
+    }
+}
+
+test "early cue steps: a key of a control surface is carried out although somebody else has changed the show while it was held" {
+    let surfaces = su_config()?
+    provide { SuWire, SuCables, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, LaneByHand } {
+        let project = est_project(.Take { input: est_input(3) })?
+        let config = control_config_for(daemon_options("others.freemix")?, project).with_checkpoint_cadence(0, 0)
+        provide { OscNet, freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.ControlCore.from_project(config, project)?
+            let _ = freemix.control.save_control_project(mut core)?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()), ControlSurface.Live(surfaces) } {
+                let _ = ControlSurface.open()?
+                for frame in [1u64, 20] {
+                    let _ = DaemonMaintenance.tick(frame, frame * 33)
+                    ControlSurface.poll_once(frame * 33)
+                }
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                // No list runs. An edit waits for the disk, and the key is pressed.
+                assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("Other"))) is .Err(.Pending)
+                SuMidi.play(b"\x90\x3D\x7F\x90\x3D\x00")
+                for frame in 21..=23u64 {
+                    let _ = DaemonMaintenance.tick(frame, frame * 33)
+                    ControlSurface.poll_once(frame * 33)
+                    est_settle(mut disk)
+                }
+                assert DaemonMaintenance.revision() == 2 && ls_level(ll_strip(2)).muted
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
             }
         }
     }

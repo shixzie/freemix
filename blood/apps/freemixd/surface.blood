@@ -60,6 +60,9 @@ pub service SurfaceShow {
     fn input_waits(_on: bool) {}
     /// For the alert and the statistics, whenever one of them changes. None without a control surface.
     fn surface_counts(counts: Option<SurfaceCounts>) {}
+    /// Whether an automatic cue step after revision `seen` has changed what this shortcut depends on. Then the press is
+    /// counted and must not be sent.
+    fn missed_step(_shortcut: u64, _seen: u64) -> bool { false }
     /// Presses of a lighting desk that were thrown away before they reached the show.
     fn presses_lost(_count: u64) {}
 }
@@ -124,6 +127,10 @@ priv struct SurfaceState {
     /// Rounds of full reads one after the other.
     full: u64 = 0
     late: bool = false
+    /// The show at the last look, and the one at the look before the first key that waits was read: what that key was
+    /// pressed on, or an older one.
+    looked: Option<u64> = .None
+    pressed: Option<u64> = .None
     /// What `SurfaceShow.input_waits` was told last.
     holds: bool = false
     next_request: u64 = 0
@@ -357,6 +364,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     let since_ms = s.since_ms ?? s.polled_ms ?? now_ms
     let heard: u64 = 0
     s.polled_ms = .Some(now_ms)
+    if !parts.desk.keys_wait() { s.pressed = s.looked }
     let waiting = false
     let connected: u64 = 0
     let learning = SurfaceBook.learning()
@@ -395,6 +403,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
 
     let view = SurfaceShow.read_surface(s.targets)
     parts.desk.saw(view)
+    s.looked = .Some(view.revision)
     // The reactor turns several times in a frame. Input waits and merges.
     if s.frame == .Some(view.frame) { return }
     s.frame = .Some(view.frame)
@@ -412,6 +421,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         view = surface_with_replay(view, replay)
     }
     let expected = view.revision
+    let pressed = s.pressed ?? view.revision
     let changed = false
     let room = freemix.automation.SURFACE_GAINS_PER_FRAME
     // Mixes whose T-bar gave no new revision in this frame. Nothing more is sent for them: a position after a start
@@ -423,9 +433,11 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
         s.next_request += 1
         if order.command is .Gain { .. } { room = room.saturating_sub(1) }
         let id = "surface:${run}:${s.next_request}"
-        let result = match order.command {
+        let result: Result<u64, SurfaceMiss> = match order.command {
             .Replay(command) => surface_press_replay(order, command, id, expected, now_ms)
-            .Shortcut { .. } | .Bar { .. } => surface_submit(order, id, .Some(expected))
+            // Of the show that the operator saw, and sent with the revision of now: others may have changed something else.
+            .Shortcut { shortcut } => if SurfaceShow.missed_step(shortcut, pressed) { .Err(.Refused) } else { surface_submit(order, id, .Some(expected)) }
+            .Bar { .. } => surface_submit(order, id, .Some(expected))
             .Visual { button } => surface_visual(parts.desk.layout, order.device, button, id, expected)
             _ => surface_submit(order, id, .None)
         }
@@ -452,6 +464,7 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     if changed {
         view = surface_with_replay(SurfaceShow.read_surface(s.targets), replay)
         parts.desk.saw(view)
+        s.looked = .Some(view.revision)
     }
     if SurfaceBook.refresh() { surface_send_all(mut parts) }
     let failed: Vec<u64> = []

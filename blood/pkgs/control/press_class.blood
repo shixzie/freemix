@@ -16,6 +16,8 @@ pub struct PressNeeds {
     pub lists: Vec<u64> = []
     /// Where the media lists of these inputs stand.
     pub clips: Vec<freemix.model.InputTarget> = []
+    /// Where any media list stands.
+    pub media: bool = false
 }
 
 pub fn press_needs(action: freemix.model.ShortcutAction) -> PressNeeds {
@@ -34,6 +36,7 @@ pub fn press_needs(action: freemix.model.ShortcutAction) -> PressNeeds {
                 out.all = out.all || more.all
                 out.preview = out.preview || more.preview
                 out.program = out.program || more.program
+                out.media = out.media || more.media
                 for list in more.lists { out.lists.push(list) }
                 for clip in more.clips { out.clips.push(clip) }
             }
@@ -51,8 +54,8 @@ priv fn desk_needs(operation: freemix.protocol.CueDeskCommand) -> PressNeeds {
     }
 }
 
-/// The cue on standby can be another one, and whatever it does was decided by looking at the mixer.
-priv fn go_needs(list: u64) -> PressNeeds { PressNeeds { preview: true, program: true, lists: [list] } }
+/// The cue on standby can be another one, and whatever it does was decided by looking at the mixer. It may play the next clip of a list.
+priv fn go_needs(list: u64) -> PressNeeds { PressNeeds { preview: true, program: true, lists: [list], media: true } }
 
 priv fn step_needs(action: freemix.model.CueAction) -> PressNeeds {
     match action {

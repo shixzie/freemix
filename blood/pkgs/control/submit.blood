@@ -898,6 +898,10 @@ priv fn publish_plan(mut core: ControlCore, cmd: Submission, plan: ControlComman
     let scheduled_frame = scheduled_frame_of_outcomes(acceptance.result)
     let cause = trigger_cause(core, cmd, plan)
     let bars = held_bars(core)
+    let found = core.revision()
+    let stepped: Option<StepChanges> = if cmd.origin is .CueClock { .. } {
+        .Some(step_changes(freemix.engine.authority_show_view(core.engine), draft.prepared.draft_view()))
+    } else { .None }
     // Commit staged draft in memory.
     let committed = try {
         freemix.engine.commit(mut core.engine, move draft.prepared)?
@@ -913,6 +917,7 @@ priv fn publish_plan(mut core: ControlCore, cmd: Submission, plan: ControlComman
             )
         }
     }
+    if stepped is .Some(changes) { note_cue_step(mut core, found, changes.clone()) }
     // The show's own record of an earlier launch changes nothing on the show.
     let recorded = cmd.origin is .BeatLaunch(_)
     if !recorded && (core.armed_beat.is_some() || plan.launch.is_some()) { publish_beat(mut core, plan) }

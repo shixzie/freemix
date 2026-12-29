@@ -161,6 +161,13 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         state.with { core => surface_view(core, media, targets) }
     }
     fn surface_counts(counts: Option<SurfaceCounts>) { media.with { mut live => live.surface = counts } }
+    fn missed_step(shortcut: u64, seen: u64) -> bool {
+        let payload = freemix.protocol.CommandPayload.Shortcut { operation: .Invoke { shortcut, selected: .None } }
+        let (missed, now_ms) = state.with { core => (core.missed_step(payload, seen), core.now_ms) }
+        let .Some(preview) = missed else { return false }
+        media.with { mut live => live.refused.note("a control surface", if preview { PressMiss.Preview } else { PressMiss.Show }, now_ms) }
+        true
+    }
     fn presses_lost(count: u64) {
         let now_ms = state.with { core => core.now_ms }
         media.with { mut live => live.refused.note("a lighting desk", .Queue, now_ms, count) }
