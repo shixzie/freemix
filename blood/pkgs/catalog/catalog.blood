@@ -276,19 +276,22 @@ pub layer Catalogs.BuiltIn: Catalogs {
     fn loaded() -> Vec<str> { [] }
 }
 
+priv fn catalog_tags(files: [Catalog]) -> Vec<str> {
+    let tags: Vec<str> = []
+    for c in files { tags.push(c.tag.clone()) }
+    tags.sort()
+    tags
+}
+
 pub layer Catalogs.Loaded(move files: Vec<Catalog>): Catalogs {
-    fn resolve(wanted: str) -> Option<str> {
-        let tags: Vec<str> = []
-        for c in files { tags.push(c.tag.clone()) }
-        catalog_choose(tags.view_of(), wanted)
-    }
-    fn text(tag: str, surface: str, en: str, es: str) -> str {
-        catalog_said(files.view_of(), tag, surface, en, es)
-    }
-    fn loaded() -> Vec<str> {
-        let tags: Vec<str> = []
-        for c in files { tags.push(c.tag.clone()) }
-        tags.sort()
-        tags
-    }
+    fn resolve(wanted: str) -> Option<str> { catalog_choose(catalog_tags(files.view_of()).view_of(), wanted) }
+    fn text(tag: str, surface: str, en: str, es: str) -> str { catalog_said(files.view_of(), tag, surface, en, es) }
+    fn loaded() -> Vec<str> { catalog_tags(files.view_of()) }
+}
+
+/// The same from files that somebody else keeps, for a moment.
+pub layer Catalogs.From(files: Vec<Catalog>): Catalogs {
+    fn resolve(wanted: str) -> Option<str> { catalog_choose(catalog_tags(files.view_of()).view_of(), wanted) }
+    fn text(tag: str, surface: str, en: str, es: str) -> str { catalog_said(files.view_of(), tag, surface, en, es) }
+    fn loaded() -> Vec<str> { catalog_tags(files.view_of()) }
 }

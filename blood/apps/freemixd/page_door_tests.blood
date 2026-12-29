@@ -58,7 +58,7 @@ test "page door: the show thread answers pages between ticks, with the request's
 }
 
 priv fn door_client(routes: http.RouterBuilder, said: std.sync.Mutex<str>) needs { PageDoor } {
-    provide { PagesBehindDoor(routes, PushDoors {}) } { provide { http.Exchange.FromApp } {
+    provide { PagesBehindDoor(routes, PushDoors {}, []) } { provide { http.Exchange.FromApp } {
         let .Ok(server) = (try http.TestServer.new()) else { return }
         let first = server.call(http.TestReq.post("/a").body_text("first"))
         let second = server.call(http.TestReq.post("/a").body_text("second"))
@@ -73,7 +73,7 @@ test "page door: a closed door answers 503 and nobody waits" {
         assert PageDoor.left() && PageDoor.next(1) is .None
         let routes = http.RouterBuilder.new()
         routes.add(.Post, "/a", 7)?
-        provide { PagesBehindDoor(routes, PushDoors {}) } { provide { http.Exchange.FromApp } {
+        provide { PagesBehindDoor(routes, PushDoors {}, []) } { provide { http.Exchange.FromApp } {
             assert http.TestServer.new()?.call(http.TestReq.post("/a").body_text("late")).status == 503
         } }
     }
@@ -97,4 +97,88 @@ test "page door: a signal stops the server, and ticks go on until it has ended" 
         watcher.close()?
         assert PageDoor.stopping()
     } }
+}
+
+/// What the show thread itself sent, before the server's worker had it.
+priv layer DoorEar: http.App needs { http.App, DoorSeen } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        let answer = http.App.handle(mut req)
+        if path == "/guests" || path == "/whoami" { DoorSeen.note("${path} ${if answer.body is .Text(text) && !text.is_empty() { "text" } else { "no text" }}") }
+        move answer
+    }
+    ..
+}
+
+/// What the statistics hear of each page.
+priv layer DoorCosts: StatisticsDesk needs { StatisticsDesk, DoorSeen } {
+    fn page_cost(move cost: PageCost) {
+        let parts = (cost.signin_ns ?? 0) + (cost.status_ns ?? 0)
+        DoorSeen.note("cost ${cost.page} ${cost.signin_ns.is_some()} ${cost.status_ns.is_some()} ${cost.show_ns > 0 && parts <= cost.show_ns}")
+    }
+    ..
+}
+
+/// Asks the door for one page and leaves its look where it is.
+priv layer DoorForgets(built: http.RouterBuilder): http.App needs { PageDoor, DoorSeen } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b = built.clone() }
+    fn handle(mut req: http.Request) -> http.Response {
+        let answer = PageDoor.ask(req.clone())
+        if (std.bytes.to_str(req.path()) ?? "") == "/whoami" { DoorSeen.note(if PageDoor.written([]) is .None { "nothing is left" } else { "an old page is left" }) }
+        move answer
+    }
+}
+
+priv fn door_reader(routes: http.RouterBuilder, said: std.sync.Mutex<Vec<str>>) needs { PageDoor, DoorSeen } {
+    let jar = ""
+    provide { PagesBehindDoor(routes, PushDoors {}, []) } { provide { http.Exchange.FromApp } {
+        let .Ok(server) = (try http.TestServer.new()) else { return }
+        jar = wtl_sign_in(server)
+        for path in ["/guests", "/whoami", "/guests?lang=es", "/clocks", "/none"] {
+            let res = server.call(http.TestReq.get(path).header("Cookie", jar))
+            said.with { mut s => s.push("${path} ${res.status} ${res.body_text() ?? ""}") }
+        }
+    } }
+    provide { DoorForgets(routes) } { provide { http.Exchange.FromApp } {
+        let .Ok(server) = (try http.TestServer.new()) else { return }
+        for path in ["/guests", "/whoami"] { let _ = server.call(http.TestReq.get(path).header("Cookie", jar)) }
+    } }
+}
+
+test "page door: the server's worker writes a desk page out of its look, and no other answer gets an old one" {
+    let sessions = freemix.gateway.session_table()
+    defer freemix.gateway.end_sessions(move sessions)
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs, std.sys.Signals.Test, std.tasks.PoolTasks, DoorSeen.Live, DataFeeds.Off, PageDoor.Live,
+        StatisticsDesk.Off, DoorCosts, freemix.control.ControlMemoryRig, GgfOne } {
+        provide { PagesAtDoor, freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App, freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared,
+            freemix.server.ShowHost.Unavailable, freemix.ingress.Editors.Unavailable, freemix.catalog.Catalogs.BuiltIn, freemix.gateway.TallyDesk.Off, freemix.gateway.WebPreviews.Off } {
+            provide { freemix.gateway.LocalizedBrowser(sessions), DoorEar, DoorIdle } {
+                let routes = http.RouterBuilder.new()
+                http.App.routes(mut routes)?
+                let watcher = std.sys.Signals.open([std.sys.Signal.Term])?
+                let said = std.sync.Mutex.new<Vec<str>>([])
+                scope {
+                    let web = fork {
+                        door_reader(routes, said)
+                        PageDoor.leave()
+                    }
+                    serve_door(watcher)
+                    assert std.tasks.Task.join(move web).is_ok()
+                }
+                watcher.close()?
+                let pages = std.sync.Mutex.into_inner(move said)
+                assert pages.len() == 5
+                assert pages[0].starts_with("/guests 200 <!doctype html><html lang='en'") && pages[0].contains("Guests are off, or the server has no TLS.") && pages[0].ends_with("</body></html>")
+                assert pages[1].starts_with("/whoami 200 <!doctype html>") && !pages[1].contains("Guests are off")
+                assert pages[2].starts_with("/guests?lang=es 200 <!doctype html><html lang='es'") && pages[2].contains("Los invitados están desactivados o falta TLS.")
+                assert pages[3].starts_with("/clocks 200 <!doctype html>") && pages[3].contains("data-page='/clocks'") && pages[4].starts_with("/none 404 ")
+                // The show thread sent no text of a desk page, and all of the other one.
+                let seen = DoorSeen.all()
+                assert seen.contains("/guests no text") && !seen.contains("/guests text") && seen.contains("/whoami text")
+                assert seen.contains("nothing is left") && !seen.contains("an old page is left")
+                // Both parts of a desk page are timed, and lie inside its time.
+                assert seen.contains("cost /guests true true true") && seen.contains("cost /whoami true false true") && seen.contains("cost other false false true")
+            }
+        }
+    }
 }

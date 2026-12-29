@@ -77,6 +77,15 @@ pub struct FrameTiming {
     pub budget_ns: u64
 }
 
+/// What one browser request held the show thread for, and its two parts where the page has them.
+pub struct PageCost {
+    /// From `freemix.gateway.page_name`.
+    pub page: str
+    pub show_ns: u64
+    pub signin_ns: Option<u64> = .None
+    pub status_ns: Option<u64> = .None
+}
+
 /// Taken from the show at one moment, for a bundle that is built elsewhere.
 pub struct SupportFacts {
     pub project: freemix.model.Project
@@ -100,6 +109,8 @@ pub shareable service StatisticsDesk default StatisticsDesk.Off {
     fn offer(move facts: ShowFacts)
     /// On the show thread: someone who gets one answer has it, after holding the show for `held_ns`.
     fn answered(held_ns: u64, unknown: bool)
+    /// On the show thread, after every browser request. The dearest one until the next measurement is kept.
+    fn page_cost(move cost: PageCost)
     fn signals() -> HostSignals
     fn certificate(until_ms: Option<u64>)
     fn page() -> Option<freemix.protocol.StatisticsPage>
@@ -146,6 +157,7 @@ pub layer StatisticsDesk.Off: StatisticsDesk {
     fn frames(timing: FrameTiming) {}
     fn offer(move facts: ShowFacts) {}
     fn answered(held_ns: u64, unknown: bool) {}
+    fn page_cost(move cost: PageCost) {}
     fn signals() -> HostSignals { HostSignals {} }
     fn certificate(until_ms: Option<u64>) {}
     fn page() -> Option<freemix.protocol.StatisticsPage> { .None }
@@ -246,6 +258,8 @@ priv struct DeskBoard {
     unsaid: Vec<str> = []
     unsaid_lost: u64 = 0
     answers: AnswerHolds = AnswerHolds {}
+    /// The web page that held the show thread longest since the last measurement.
+    dearest: Option<PageCost> = .None
     bundles: u64 = 0
     job: Option<SupportJob> = .None
     building: Option<u64> = .None
@@ -489,9 +503,19 @@ priv fn page_restart_row(input: u64, again: u64, fault: Option<str>, limit: u64,
     out.push(stat_row("input.page_starts_again", "count", .Value(again), plain_subject(subject)))
 }
 
+/// Three rows, or fewer where the page has no such part. None at all when no browser asked since the last measurement.
+priv fn page_cost_rows(dearest: Option<PageCost>) -> Vec<freemix.protocol.StatisticsRow> {
+    let .Some(cost) = dearest else { return [] }
+    let out = [stat_row("web.page_show_us", "microseconds", .Value(cost.show_ns / 1_000), cost.page)].to_vec()
+    if cost.signin_ns is .Some(ns) { out.push(stat_row("web.page_signin_us", "microseconds", .Value(ns / 1_000), cost.page)) }
+    if cost.status_ns is .Some(ns) { out.push(stat_row("web.page_status_us", "microseconds", .Value(ns / 1_000), cost.page)) }
+    out
+}
+
 /// The whole page. Inputs and interfaces are many and give way: what follows them has its rows kept free,
 /// and of that the sound outputs come first, then the web pages.
-priv fn desk_rows(host: freemix.daemon_statistics.HostSample, show: freemix.daemon_statistics.ShowPace, facts: ShowFacts, answers: AnswerHolds = AnswerHolds {}) -> Vec<freemix.protocol.StatisticsRow> {
+priv fn desk_rows(host: freemix.daemon_statistics.HostSample, show: freemix.daemon_statistics.ShowPace, facts: ShowFacts, answers: AnswerHolds = AnswerHolds {}, dearest: Option<PageCost> = .None) -> Vec<freemix.protocol.StatisticsRow> {
+    let web = page_cost_rows(dearest)
     let last = 0u64
     if facts.returns is .Some(r) { last += 1 + 2 * r.steps.len() }
     if facts.scenes.is_some() { last += 6 }
@@ -504,8 +528,9 @@ priv fn desk_rows(host: freemix.daemon_statistics.HostSample, show: freemix.daem
         if troubled >= PAGE_ROOM { break }
     }
     let sound = 2 * facts.sounds.len() + facts.shortages.len() + facts.corrections.len()
-    let rows = statistics_rows(host, show, facts, answers, sound + pages + last, sound + troubled)
+    let rows = statistics_rows(host, show, facts, answers, web.len() + sound + pages + last, web.len() + sound + troubled)
     sound_rows(facts.sounds, mut rows)
+    for row in web { if rows.len() < freemix.protocol.MAX_STATISTICS_ROWS { rows.push(row.clone()) } }
     for row in facts.shortages { if rows.len() < freemix.protocol.MAX_STATISTICS_ROWS { rows.push(row.clone()) } }
     for row in facts.corrections {
         if rows.len() >= freemix.protocol.MAX_STATISTICS_ROWS { break }
@@ -582,6 +607,13 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
     }
 
     fn answered(held_ns: u64, unknown: bool) { board.with { mut b => b.answers.note(held_ns, unknown) } }
+
+    fn page_cost(move cost: PageCost) {
+        board.with { mut b =>
+            let dearer = match b.dearest { .Some(last) => cost.show_ns > last.show_ns, .None => true }
+            if dearer { b.dearest = .Some(move cost) }
+        }
+    }
 
     fn offer(move facts: ShowFacts) {
         let now = std.sys.Clock.now()
@@ -733,7 +765,7 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
 
     fn measure() {
         let began = std.sys.Clock.now()
-        let (thread, answers, facts, at, pace) = board.with { b => (b.show_thread, b.answers, b.facts.clone(), b.facts_ns, b.pacer.clone()) }
+        let (thread, answers, facts, at, pace, dearest) = board.with { mut b => (b.show_thread, b.answers, b.facts.clone(), b.facts_ns, b.pacer.clone(), b.dearest.take()) }
         if began.saturating_sub(at) > PAGE_FRESH_NS {
             facts.hardware = .None
             facts.encoder_pids.clear()
@@ -754,7 +786,7 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
         }
         let fit = freemix.daemon_statistics.picture_fit(facts.costs, show.work_p99_us.get(), show.budget_us)
         let done = std.sys.Clock.now()
-        let rows = desk_rows(host, show, facts, answers)
+        let rows = desk_rows(host, show, facts, answers, dearest)
         let page = freemix.protocol.StatisticsPage {
             at_ms: 0, cost_us: (done - began) / 1_000, rows, encoders: encoder_rows(report.encoders),
             extra: freemix.protocol.ExtraEncodeRow { answer: report.extra.answer.token(), reason: report.extra.reason.token(),

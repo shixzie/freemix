@@ -123,6 +123,8 @@ pub service Authority default Authority.Unavailable {
     /// says so, on each of its turns, so that a call that is gone holds nobody up.
     fn kept_back(_oldest: u64) {}
     fn snapshot() -> freemix.protocol.SnapshotMessage fails { AuthorityError }
+    /// See `glance_now`. None: this authority has only the whole snapshot. A layer around another one must hand this on.
+    fn glance(_inputs: bool) -> Option<ShowGlance> { .None }
     fn events_page(after_revision: u64, max_batches: u64) -> EventPage fails { AuthorityError }
 }
 

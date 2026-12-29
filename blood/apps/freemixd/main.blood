@@ -1018,6 +1018,8 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
     let sessions = freemix.gateway.session_table()
     defer freemix.gateway.end_sessions(move sessions)
     let doors = push_doors()
+    // The pages read them on the show thread, and the HTTP worker writes the desk pages with them.
+    let words = page_catalogs(options.locales)
     provide {
         RejoinTokens(rejoin),
         freemix.web_access.DeviceTokens,
@@ -1028,7 +1030,8 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
         ScreenCatalog(!options.sim_mode, displays),
         ConfiguredCatalog,
         freemix.gateway.TallyDesk.Live,
-        freemix.catalog.Catalogs.Loaded(page_catalogs(options.locales)),
+        freemix.catalog.Catalogs.From(words),
+        PagesAtDoor,
         freemix.gateway.WebPreviews.Live,
         freemix.gateway.BrowserPreviews,
         RejoinDiagnostics(rejoin),
@@ -1071,7 +1074,7 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
                                                 provide { IdentityTicker(gateway, identity_files), DataPush, GuestMediaHost, GuestPage(guests), GuestRoutes(guests),
                                                     GuestMediaRoutes(guests), SocialRoutes(gateway.reach.tls()), TelestratorRoutes(gateway.reach.tls()), PageLanguages,
                                                     WebBoundary(gateway, options.port) } {
-                                                    provide { RejoinTicker(rejoin) } { provide { WorkerTicker } { serve_web(options, gateway, watcher, sessions, doors)? } }
+                                                    provide { RejoinTicker(rejoin) } { provide { WorkerTicker } { serve_web(options, gateway, watcher, sessions, doors, words)? } }
                                                 }
                                             }
                                         }

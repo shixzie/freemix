@@ -412,6 +412,15 @@ pub fn require_stream_target(target: u8) -> freemix.protocol.WireStreamTargetId 
     }
 }
 
+/// What a page needs of the show itself, without a copy of the rest. `inputs`: also their names.
+pub fn authority_glance(inputs: bool) -> freemix.ingress.ShowGlance needs { freemix.ingress.Authority } fails { ApiError } {
+    try {
+        freemix.ingress.glance_now(inputs)?
+    } catch {
+        error => fail api_error_from_authority(error)
+    }
+}
+
 pub fn authority_snapshot() -> freemix.protocol.SnapshotMessage needs { freemix.ingress.Authority } fails { ApiError } {
     try {
         freemix.ingress.Authority.snapshot()?

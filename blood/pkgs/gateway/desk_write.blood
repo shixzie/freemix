@@ -1,0 +1,99 @@
+namespace freemix.gateway
+
+// The text of a desk page out of its look. It needs nothing of the show, so any thread can write it. A page is
+// asked for again and again: what does not change is made once for each language, and two looks that are the
+// same have one text.
+
+/// How the texts of a content are written: finished, or with both languages in them for a loaded one.
+priv struct Tongue { es: bool, tag: str, spanish: bool, finished: bool }
+
+priv fn say(t: Tongue, en: str, es: str) -> str {
+    if t.finished { freemix.catalog.catalog_say(en, es, t.tag, t.spanish) } else { freemix.catalog.catalog_mark(en, es) }
+}
+
+/// Stand in the frame where the content and the reader's key go. The frame has no name from the show in it.
+priv const HOLE: str = "\u{4}"
+priv const KEY_HOLE: str = "\u{5}"
+
+/// A page without its content and without a key.
+priv struct DeskFrame {
+    place: DeskPlace
+    /// The finished head, cut where the key goes.
+    head: Vec<str>
+    page: freemix.catalog.PageFrame
+}
+
+/// A finished text from the content on. Nobody's key is in it.
+priv struct DeskText { page: DeskPage, rest: str }
+
+/// Each language of each page has a frame, and each title that a tablet names.
+priv const DESK_FRAMES: u64 = 16
+priv const DESK_TEXTS: u64 = 8
+
+/// What the writer of the pages keeps between two of them.
+pub struct DeskWriter {
+    priv frames: Vec<DeskFrame> = []
+    priv texts: Vec<DeskText> = []
+}
+
+pub fn desk_writer() -> DeskWriter { DeskWriter {} }
+
+/// Links of the page keep a tag that is not just `en` or `es`.
+priv fn keep_tag(text: str, place: DeskPlace) -> str {
+    let base = if freemix.catalog.catalog_language(place.tag) == "es" { "es" } else { "en" }
+    if place.tag == base { text.clone() } else { text.replace("?lang=${base}&amp;", "?lang=${place.tag}&amp;") }
+}
+
+priv fn desk_frame(place: DeskPlace) -> DeskFrame needs { freemix.catalog.Catalogs } {
+    let ctx = Context { path: place.path.clone(), es: place.es, live: false, csrf: KEY_HOLE.clone(), paired: place.paired, deck: true, focus: place.focus, offset: place.offset, done: place.done, plain: place.plain }
+    let parts = shell_body(ctx, desk_body(ctx, HOLE)).split(HOLE)
+    let page = freemix.catalog.page_frame("${document_top(place.es, title(place.path, place.es), "")}${parts[0]}", parts[1], web_guides(), place.tag, "web")
+    let head: Vec<str> = []
+    for piece in keep_tag(page.head, place).split(KEY_HOLE) { head.push(piece.clone()) }
+    DeskFrame { place: place.clone(), head, page }
+}
+
+/// Where the frame of `place` is, made now if it is new.
+priv fn desk_frame_at(mut w: DeskWriter, place: DeskPlace) -> u64 needs { freemix.catalog.Catalogs } {
+    for i in 0..w.frames.len() { if w.frames[i].place == place { return i } }
+    if w.frames.len() >= DESK_FRAMES { let _ = w.frames.try_remove(0) }
+    w.frames.push(desk_frame(place))
+    w.frames.len() - 1
+}
+
+priv fn desk_content(t: Tongue, frame: freemix.catalog.PageFrame, page: DeskPage) -> str {
+    match page.content {
+        .GuestsDenied => "<p class='note'>${say(t, "Guests need an operator.", "Los invitados requieren un operador.")}</p>",
+        .GuestsOff => "<p class='note'>${say(t, "Guests are off, or the server has no TLS.", "Los invitados están desactivados o falta TLS.")}</p>",
+        .Guests(look) => guests_text(t, look),
+        .Clocks(look) => clocks_text(t, frame, look, page.place.focus),
+    }
+}
+
+/// The whole page, with the key of its reader.
+pub fn desk_written(mut w: DeskWriter, look: DeskLook) -> str needs { freemix.catalog.Catalogs } {
+    let at = desk_frame_at(mut w, look.page.place)
+    let rest = ""
+    for known in w.texts { if rest.is_empty() && known.page == look.page { rest = known.rest.clone() } }
+    if rest.is_empty() {
+        let tag = look.page.place.tag.clone()
+        let t = Tongue { es: look.page.place.es, tag, spanish: freemix.catalog.catalog_language(tag) == "es", finished: freemix.catalog.catalog_built_in_only(tag) }
+        let content = desk_content(t, w.frames[at].page, look.page)
+        if !t.finished { content = freemix.catalog.catalog_page(content, t.tag, "web") }
+        content = keep_tag(content, look.page.place)
+        rest = freemix.catalog.page_frame_fill(mut w.frames[at].page, content)
+        rest.push("</body></html>")
+        if w.texts.len() >= DESK_TEXTS { let _ = w.texts.try_remove(0) }
+        w.texts.push(DeskText { page: look.page.clone(), rest: rest.clone() })
+    }
+    let out = ""
+    for i in 0..w.frames[at].head.len() {
+        if i > 0 { out.push(look.key) }
+        out.push(w.frames[at].head[i])
+    }
+    out.push(rest)
+    out
+}
+
+/// A reason that everyone sees, as `off_note`, finished.
+priv fn desk_note(frame: freemix.catalog.PageFrame, why: str) -> str { "<p class='note'>${freemix.catalog.page_frame_words(frame, "why.${why}")}</p>" }

@@ -1,0 +1,15 @@
+namespace freemix.control
+
+/// What `freemix.ingress.glance_of` takes out of a snapshot, without the snapshot.
+pub fn ControlCore.glance(core: ControlCore, inputs: bool) -> freemix.ingress.ShowGlance {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let program = desired_program_wire(show).value
+    let out = freemix.ingress.ShowGlance { desired_program: program, realized_program: if show.current_program() is .Some(id) { id.value } else { program },
+        locks: edit_locks_from_show(show), overlays: [], inputs: [] }
+    for i in 0..std.num.min(show.switcher.overlays.len(), 8) {
+        let source: Option<u64> = if show.switcher.overlays[i].source is .Some(id) { .Some(id.value) } else { .None }
+        out.overlays.push(freemix.ingress.GlanceOverlay { channel: (i + 1).to_u8(), source, active: show.switcher.overlays[i].active })
+    }
+    if inputs { for input in show.inputs { out.inputs.push(freemix.ingress.GlanceInput { id: input.id.value, name: input.name.clone(), closed: input.lifecycle.closed }) } }
+    out
+}

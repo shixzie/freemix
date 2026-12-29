@@ -1,0 +1,261 @@
+namespace freemix.gateway
+
+// The desk pages as the server sends them, against the writer of before in `desk_before_tests.blood`, byte for byte.
+
+/// Eight guests, five of them admitted, with every kind of report, return and message. `mode`: `empty`, `closed` or `off`.
+priv layer DwLobby(mode: str): freemix.ingress.Editors needs { freemix.ingress.Editors } {
+    fn page_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PagedPageRequest)
+        -> Option<Result<freemix.protocol.PagedPageMessage, freemix.protocol.CommandResult>> { .None }
+    fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer {
+        let .GuestLobby(request) = message else { return .Missing }
+        if mode == "off" || !(request.action is .Status { .. }) { return .Missing }
+        if !caller.web || !(caller.role is .Operator | .Admin) { return .Denied }
+        .Page(.GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: request.request_id.clone(), reply: .Status { status: dw_status(mode) } }))
+    }
+    ..
+}
+
+priv const DW_NAMES: [str; 8] = ["Ana's <b>\"mic\"</b> & co", "Bo", "a\u{1}Inputs\u{3}Entradas\u{2}b", "كاميرا <2>", "?lang=en&amp;x", "data-guide='op.x'", "Zoë", "<script>x</script>"]
+
+priv fn dw_status(mode: str) -> freemix.protocol.GuestLobbyStatus {
+    let out = gp_status(mode != "closed")
+    if mode == "closed" { return out }
+    let two = out.people.clone()
+    let rows = out.chat.rows.clone()
+    out.people = []
+    out.chat.rows = []
+    if mode == "empty" { return out }
+    for i in 0..DW_NAMES.len() {
+        let p = two[if i < 3 { 0 } else { 1 }].clone()
+        p.guest = i + 3
+        p.name = DW_NAMES[i].clone()
+        p.connected = i != 5
+        p.report_age_ms = .Some(i * 100)
+        if i >= 3 {
+            p.slot = .Some((i - 2).to_u8())
+            p.video = if i == 4 { .Program } else { .Input { input: freemix.protocol.WireInputId { value: i * 9 } } }
+            if p.report.clone() is .Some(report) {
+                report.echo_loss_db10 = .Some((i * 50).to_u32())
+                report.round_trip_ms = .Some(i.to_u32())
+                p.report = .Some(move report)
+            }
+        }
+        if i == 6 { p.report = .None }
+        out.people.push(move p)
+        let said = rows[i % 2].clone()
+        said.id = 20 - i
+        said.sender = i + 3
+        said.sender_name = DW_NAMES[i].clone()
+        if i == 4 { said.body = .None }
+        if i == 7 { said.to = .Guest { guest: 99 } }
+        out.chat.rows.push(move said)
+    }
+    out
+}
+
+/// Where two texts part, with what stands around it.
+priv fn dw_apart(now: str, was: str) -> str {
+    if now == was { return "" }
+    let at: u64 = 0
+    while at < now.len() && at < was.len() && now.byte(at) == was.byte(at) { at += 1 }
+    "at ${at}: now '${dw_near(now, at)}', before '${dw_near(was, at)}'"
+}
+
+priv fn dw_near(text: str, at: u64) -> str {
+    let bytes = std.bytes.of_str(text)
+    std.text.from_utf8_lossy(bytes[std.num.min(at.saturating_sub(40), bytes.len())..std.num.min(at + 60, bytes.len())])
+}
+
+/// The page now and as it was before. `query` begins with `&`.
+priv fn dw_same(server: http.TestServer, jar: str, token: str, path: str, wanted: str, query: str)
+    needs { http.Exchange, freemix.api.ControlApi, freemix.api.TokenAuthenticator, freemix.ingress.Editors, freemix.catalog.Catalogs, std.sys.Clock, std.test.Asserts } fails { freemix.api.ApiError } {
+    let html = server.call(get("${path}?lang=${wanted}${query}", jar)).body_text() ?? ""
+    let tag = freemix.catalog.Catalogs.resolve(wanted) ?? "en"
+    let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(token) else { wg_say(path, "no such token", false); return }
+    let web = freemix.ingress.CallerContext { web: true, ..caller }
+    let state = freemix.api.ControlApi.status(.Some("Bearer ${token}"))?
+    let ctx = Context { path: path.clone(), es: freemix.catalog.catalog_language(wanted) == "es", live: false, csrf: rm_key(html), paired: false, deck: true,
+        focus: if path == CLOCKS { std.num.parse_u64(field(query, "input")) ?? 0 } else { 0 }, offset: std.num.parse_u64(field(query, "offset")) ?? 0, done: field(query, "done") == "1" }
+    let was = localized(if path == CLOCKS { was_clocks_page(ctx, web, state) } else { was_guests_page(ctx, web, state) }, tag, "web")
+    let before = if was.body is .Text(text) { text.clone() } else { "" }
+    let what = dw_apart(html, before)
+    wg_say("${path} ${token} ${wanted}${query}", what, what.is_empty())
+    wg_say(path, "a page of ${html.len()} bytes with a key", html.len() > 5_000 && ctx.csrf.len() > 16)
+}
+
+/// English, Spanish, their regions, a loaded file and a language that is written from the right.
+priv const DW_TAGS: [str; 6] = ["en", "es", "en-GB", "es-MX", "de", "ar-XB"]
+
+test "desk pages: the Guests page has the bytes that it had, for each role, language and lobby" {
+    // Two closed inputs: guest 6 still has the second one as a picture, and only that list may offer it.
+    let show = mix_show(64, 2)
+    show.inputs[9].lifecycle.closed = true
+    show.inputs[26].lifecycle.closed = true
+    for mode in ["eight", "empty", "closed", "off"] {
+        let sessions = session_table()
+        defer end_sessions(move sessions)
+        provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+            MixerFixture(freemix.control.ControlConfig.demo().with_initial_show(show), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+            freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.catalog.Catalogs.Loaded(german()) } {
+            provide { DwLobby(mode) } { provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser(sessions) } { provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                for token in ["switch", "watch"] {
+                    let jar = extract(authenticate(server, token), COOKIE)
+                    for tag in DW_TAGS { dw_same(server, jar, token, GUESTS, tag, "")? }
+                    dw_same(server, jar, token, GUESTS, "es", "&done=1")?
+                    dw_same(server, jar, token, GUESTS, "en", "&offset=7&input=3")?
+                }
+            } } }
+        }
+    }
+}
+
+test "desk pages: the Clocks page has the bytes that it had, for each role, language and title" {
+    let locked = freemix.engine.step(ck_show(), .SetEditLock { scope: .Input(ck_input(2)), locked: true }).show
+    let none = ck_show()
+    none.titles = []
+    for config in [ck_config(), ck_config("overtime"), freemix.control.ControlConfig.demo().with_initial_show(locked), freemix.control.ControlConfig.demo().with_initial_show(none)] {
+        let sessions = session_table()
+        defer end_sessions(move sessions)
+        provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, CountedReads, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+            MixerFixture(config, ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+            freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.catalog.Catalogs.Loaded(german()) } {
+            provide { ClocksShow } { provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser(sessions) } { provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                for token in ["boss", "switch", "watch"] {
+                    let jar = extract(authenticate(server, token), COOKIE)
+                    for tag in DW_TAGS { dw_same(server, jar, token, CLOCKS, tag, "")? }
+                    for query in ["&input=2", "&input=3"] { dw_same(server, jar, token, CLOCKS, "es", query)? }
+                }
+            } } }
+        }
+    }
+}
+
+priv fn dw_look(key: str, content: DeskContent, focus: u64 = 0, tag: str = "en") -> DeskLook {
+    DeskLook { key: key.clone(), page: DeskPage { place: DeskPlace { path: GUESTS.clone(), tag: tag.clone(), es: tag == "es", paired: false, focus, offset: 0, done: false, plain: false }, content: content.clone() } }
+}
+
+test "desk pages: what is copied for a role has nothing in it that the role may not see" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedReads, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, MixerFixture(ck_config(), "") } {
+        provide { DwLobby("eight") } {
+            for role in [freemix.protocol.Role.Viewer, .Audio, .Replay, .Graphics] {
+                // The whole of the copy: this case holds no field.
+                assert guests_look(mix_caller(role))? == DeskContent.GuestsDenied
+            }
+            for role in [freemix.protocol.Role.Operator, .Admin] {
+                let .Guests(look) = guests_look(mix_caller(role))? else { assert false; return }
+                assert look.people.len() == 8 && look.chat.len() == 8 && look.inputs.len() == MixerProbe.show().inputs.len()
+                // What the page does not show is not copied, or it would keep two copies from being the same.
+                for p in look.people { assert !p.talkback && p.report_age_ms is .None && !(p.report is .Some(r) && r.round_trip_ms is .Some(_)) }
+                for row in look.chat { assert row.sent_at_ms == 0 }
+            }
+        }
+        provide { DwLobby("empty") } {
+            let .Guests(look) = guests_look(mix_caller(.Operator))? else { assert false; return }
+            assert look.inputs.is_empty() && look.links == 5
+        }
+        provide { ClocksShow } {
+            let .Clocks(viewer) = clocks_look(mix_caller(.Viewer), 0)? else { assert false; return }
+            assert viewer.board == BoardLook.Denied && !viewer.runs
+            for c in viewer.clocks ?? [] { assert c.start == "clock-role" && c.adjust == "clock-role" }
+            // An operator runs the clocks, and sees the score but not what changes it.
+            let .Clocks(operator) = clocks_look(mix_caller(.Operator), 0)? else { assert false; return }
+            assert operator.runs && operator.board is .Card(card) && card.numbers is .Some(n) && n.home_score == "8" && n.sport is .None && n.off == "score-role"
+            let .Clocks(graphics) = clocks_look(mix_caller(.Graphics), 0)? else { assert false; return }
+            assert !graphics.runs && graphics.board is .Card(card) && card.numbers is .Some(n) && n.sport is .Some(_) && n.off.is_empty()
+        }
+    }
+}
+
+test "desk pages: one text serves the readers of the same page, each with their own key, and a changed page gets another" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, MixerFixture(mix_config(4, 2), "") } {
+        provide { DwLobby("eight"), freemix.catalog.Catalogs.BuiltIn } {
+            let w = desk_writer()
+            let .Guests(look) = guests_look(mix_caller(.Operator))? else { assert false; return }
+            let first = desk_written(mut w, dw_look("first-key", .Guests(look)))
+            let second = desk_written(mut w, dw_look("second-key", .Guests(look)))
+            assert w.texts.len() == 1 && w.frames.len() == 1
+            assert first.contains("data-key='first-key'") && !second.contains("first-key") && second.replace("second-key", "first-key") == first
+            for t in w.texts { assert !t.rest.contains("-key") && !t.rest.contains(KEY_HOLE) }
+            assert !first.contains(HOLE) && !first.contains(KEY_HOLE)
+            let later = look.clone()
+            later.links = 6
+            let changed = desk_written(mut w, dw_look("first-key", .Guests(later)))
+            assert changed.contains("<bdi id='links'>6</bdi>") && w.texts.len() == 2 && w.frames.len() == 1
+            // The page of a role without guests is nobody else's.
+            let denied = desk_written(mut w, dw_look("viewer-key", .GuestsDenied))
+            assert !denied.contains("Zoë") && denied.contains("Guests need an operator.")
+            // Whoever asks for a thousand addresses keeps no more than this.
+            for i in 0..60u64 { let _ = desk_written(mut w, dw_look("k", .GuestsDenied, i, if i % 2 == 0 { "en" } else { "es" })) }
+            assert w.frames.len() == DESK_FRAMES && w.texts.len() == DESK_TEXTS
+            assert desk_written(mut w, dw_look("first-key", .Guests(look))) == first
+        }
+    }
+}
+
+/// Keeps the looks and answers without their text, as the show does for the daemon's server.
+priv service DwHands { fn looks() -> Vec<DeskLook>
+    fn parts() -> Vec<PagePart> }
+priv layer DwHand: PageHand, DwHands {
+    let looks: std.sync.Mutex<Vec<DeskLook>> = std.sync.Mutex.new<Vec<DeskLook>>([])
+    let parts: std.sync.Mutex<Vec<PagePart>> = std.sync.Mutex.new<Vec<PagePart>>([])
+    fn take(look: DeskLook) -> bool {
+        looks.with { mut l => l.push(look.clone()) }
+        true
+    }
+    fn spent(part: PagePart, ns: u64) { parts.with { mut p => p.push(part) } }
+    fn looks() -> Vec<DeskLook> { looks.with { l => l.clone() } }
+    fn parts() -> Vec<PagePart> { parts.with { p => p.clone() } }
+}
+
+test "desk pages: whoever takes the look gets an answer without text, and makes the page that would have been sent" {
+    let sessions = session_table()
+    defer end_sessions(move sessions)
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.catalog.Catalogs.BuiltIn, DwHand } {
+        provide { DwLobby("eight") } { provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser(sessions) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let before = DwHands.looks().len()
+            let answer = server.call(get("/guests", jar))
+            assert answer.status == 200 && (answer.body_text() ?? "").is_empty() && DwHands.looks().len() == before + 1
+            // The headers are the page's already: its scripts may run, and nobody keeps a copy.
+            assert (answer.header("Content-Security-Policy") ?? "").contains(script_hash(DESK_SCRIPT)) && answer.header("Cache-Control") == .Some("private, no-store")
+            assert (answer.header("Content-Type") ?? "").starts_with("text/html")
+            let parts = DwHands.parts()
+            assert parts[parts.len() - 2] == PagePart.SignIn && parts[parts.len() - 1] == PagePart.Status
+            let w = desk_writer()
+            let text = desk_written(mut w, DwHands.looks()[before])
+            wg_policy("guests", answer, text)
+            assert text.contains("data-page='/guests'") && text.contains("Zoë") && !rm_key(text).is_empty()
+            let filled = desk_filled(http.Response.status(200).with_header("X-Kept", "yes"), text)
+            assert filled.header("X-Kept") == .Some("yes") && filled.body is .Text(got) && got == text
+            // Without a sign-in nothing is handed over, and a page of another kind brings its own text.
+            assert !(server.get("/guests").body_text() ?? "").is_empty() && !(server.call(get("/inputs", jar)).body_text() ?? "").is_empty()
+            assert DwHands.looks().len() == before + 1
+        } } }
+    }
+}
+
+test "desk pages: the name of a page in the statistics is never one that a browser made up" {
+    for path in [GUESTS, CLOCKS, "/status", "/whoami"] { assert page_name(path) == path }
+    for path in ["/desk/do", "/api/audio/meters", "/secret/key", "", "/guests/<b>"] { assert !page_name(path).contains("secret") && !page_name(path).contains("<") && !page_name(path).is_empty() }
+}
+
+test "desk pages: the short look at the show says what the whole snapshot says" {
+    let shows = [freemix.engine.ShowState.demo(), mix_show(64, 2), ck_show()]
+    let mixing = freemix.engine.step(ck_show(), .TakeWithTransition { input: ck_input(3), kind: .Fade, duration_frames: 50 }).show
+    let locked = freemix.engine.step(ck_show(), .SetEditLock { scope: .Input(ck_input(2)), locked: true }).show
+    locked.inputs[2].lifecycle.closed = true
+    for show in [shows[0].clone(), shows[1].clone(), shows[2].clone(), mixing, locked] {
+        let core = freemix.control.control_state_from_config(freemix.control.ControlConfig.demo().with_initial_show(show))
+        let whole = freemix.control.control_snapshot(core)
+        for inputs in [true, false] {
+            let seen = core.with { c => c.glance(inputs) }
+            assert seen == freemix.ingress.glance_of(whole, inputs) && seen.inputs.is_empty() == !inputs
+        }
+        let _ = std.sync.Mutex.into_inner(move core)
+    }
+}
