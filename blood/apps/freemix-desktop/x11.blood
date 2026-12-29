@@ -5,32 +5,13 @@ namespace freemix_desktop
 
 priv const X11_ANSWER_NS: u64 = 5_000_000_000
 
-priv struct X11Place { path: str, display: u64, screen: u64 }
-
-/// Local servers only: `:1` or `:1.0`.
-priv fn x11_place(name: str) -> Option<X11Place> {
-    if !name.starts_with(":") { return .None }
-    let parts = name[1..].clone().split(".")
-    if parts.len() > 2 || parts[0].is_empty() || parts[0].len() > 5 { return .None }
-    let display = std.num.parse_u64(parts[0]) catch { _ => return .None }
-    let screen = if parts.len() == 2 { std.num.parse_u64(parts[1]) catch { _ => return .None } } else { 0u64 }
-    .Some(X11Place { path: "/tmp/.X11-unix/X${display}", display, screen })
-}
-
-priv fn x11_permission(display: u64) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
-    let path = std.sys.Env.var("XAUTHORITY") ?? "${std.sys.Env.var("HOME") ?? ""}/.Xauthority"
-    let file = std.sys.Fs.read(path) catch { _ => return .None }
-    let host = std.sys.Fs.read_text("/proc/sys/kernel/hostname") catch { _ => "" }
-    freemix.io.x11_cookie(file.view_of(), display, host.trim())
-}
-
 priv fn x11_ending(f: freemix.io.X11Fault) -> Ending {
     match f { .Refused => .Denied, .Unsupported => .Unsupported, .Gone => .Gone, .Malformed | .Oversized => .Broken }
 }
 
 priv fn show_x11(display: str, window: str, job: PictureJob)
     needs { freemix.devices.PipewireSys, std.sys.Unix, std.sys.Env, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Ending } {
-    let .Some(place) = x11_place(display) else { fail Ending.Unsupported }
+    let .Some(place) = freemix.devices.x11_place(display) else { fail Ending.Unsupported }
     let id = if window == "root" { 0u64 } else { number(window) }
     let .Some((x, y, width, height)) = job.crop else { fail Ending.Unsupported }
     if id == 0 && window != "root" || id > 0x7fff_ffff || x + width > 32_767 || y + height > 32_767 ||
@@ -39,7 +20,7 @@ priv fn show_x11(display: str, window: str, job: PictureJob)
     let raw = std.os.into_raw(move fd)
     let port = freemix.devices.pipewire_port(raw) catch { _ => { freemix.devices.pipewire_close(raw); fail Ending.Broken } }
     defer port.shut()
-    let c = freemix.io.x11_client(place.screen, id.to_u32(), freemix.io.X11Area { x, y, width, height }, job.cursor, x11_permission(place.display))
+    let c = freemix.io.x11_client(place.screen, id.to_u32(), freemix.io.X11Area { x, y, width, height }, job.cursor, freemix.devices.x11_permission(place.display))
     // The server has cut the area already.
     let whole = PictureJob { width: job.width, height: job.height, fps: job.fps, cursor: job.cursor }
     let shape = freemix.io.PipewireRawVideo { format: freemix.io.PW_VIDEO_BGRX, width, height }

@@ -49,12 +49,12 @@ priv fn build_display_editor(root: Ref, picks: Ref, mut faces: Vec<Face>) -> Dis
         "Auto reports the available capability. Presentation is SDR. / Auto informa de la capacidad. La salida es SDR.",
         528.0, 473.0, 135.0)
     fill_picker(mut hdr, [(freemix.protocol.HdrRequest.Off, "HDR off"), (.Auto, "HDR auto")].to_vec())
-    let detail = text_line(root, 20.0, 510.0, 392.0)
+    let detail = text_line(root, 20.0, 504.0, 392.0)
     let projection = picker<DisplayPicture>(root, "Projection",
-        "Map or align this display by ID only. / Mapear o alinear solo esta pantalla por ID.", 417.0, 506.0, 246.0)
+        "Map or align this display by ID only. / Mapear o alinear solo esta pantalla por ID.", 417.0, 500.0, 246.0)
     fill_picker(mut projection, [(DisplayPicture.Direct, "Direct picture"), (.Mapped, "Mapped picture"), (.Grid, "Alignment grid")].to_vec())
-    let edit = edit_buttons(root, picks, "Display", SAVE_SCREEN, 539.0)
-    face_at(root, mut faces, 20.0, 584.0, 640.0, "Saved assignments need a presenter grant. Launch overrides last until the daemon restarts.")
+    let edit = edit_buttons(root, picks, "Display", SAVE_SCREEN, 527.0)
+    face_at(root, mut faces, 20.0, 556.0, 640.0, "Saved assignments need a presenter grant. Launch overrides last until the daemon restarts.")
     DisplayEditor { presenter, signals, slot, screen, source, guides, mode, scaling, hdr, projection, detail, edit }
 }
 

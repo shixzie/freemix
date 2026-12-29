@@ -5,7 +5,8 @@ import bisect, datetime, glob, json, math, os, re, secrets, signal, socket, stat
 sys.path.insert(0, "tools/e2e")
 from url_lib import server
 
-BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
+# slow_disk.c knows a file by its real path, so a link in FM_WORK would let every call pass as if it were not ours.
+BIN, WORK = os.environ["FM_BIN"], os.path.realpath(os.environ["FM_WORK"])
 W, H, FPS, CELLS, CELL = 320, 180, 30, 20, 16
 RATE = (30, 1)
 CAMS = {101: 440, 102: 660, 103: 880}  # input: tone in Hz
@@ -68,6 +69,7 @@ def pictures(path, *before):
 
 
 SENT = []  # What FFmpeg does with the pictures before it sends them.
+EXTRA = ""  # What a camera's sound has besides its tone, as FFmpeg writes it.
 
 
 class Camera(threading.Thread):
@@ -77,7 +79,7 @@ class Camera(threading.Thread):
         super().__init__(daemon=True)
         self.cam, self.off = cam, False
         self.p = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{W}x{H}", "-r", "%d/%d" % RATE, "-i", "pipe:0",
-                                   "-re", "-f", "lavfi", "-i", f"aevalsrc={TONE_PEAK}*sin(2*PI*{CAMS[cam]}*t)|{TONE_PEAK}*sin(2*PI*{CAMS[cam]}*t):s=48000",
+                                   "-re", "-f", "lavfi", "-i", f"aevalsrc={TONE_PEAK}*sin(2*PI*{CAMS[cam]}*t){EXTRA}|{TONE_PEAK}*sin(2*PI*{CAMS[cam]}*t){EXTRA}:s=48000",
                                    *SENT, "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "16", "-g", "15", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
                                    "-f", "flv", f"rtmp://127.0.0.1:{RTMP_PORT}/cam{cam}"], stdin=subprocess.PIPE, stderr=open(f"{WORK}/cam{cam}.log", "w"))
         self.start()

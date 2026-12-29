@@ -1,0 +1,271 @@
+namespace freemix.engine
+
+// When a credit roll runs, through the real commands and the real tick. At 60
+// frames and 120 pixels a second it moves two pixels in every frame.
+
+priv fn rck_template(speed: u32 = 120) -> freemix.titles.TitleTemplate {
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(6), "Credits", 320, 180, freemix.titles.COLOR_TRANSPARENT)
+    let field = freemix.titles.FieldId.new(1)
+    template.fields.push(freemix.titles.FieldDefinition.new(field, "Credits", freemix.titles.FieldValue.Text("One\nTwo")))
+    template.elements.push(freemix.titles.Element.new_ticker(freemix.titles.ElementId.new(1), "Credits", freemix.titles.Bounds.new(0, 0, 320, 180),
+        freemix.titles.TickerSpec { field, direction: .UpOnce, pixels_per_second: speed, gap_px: 0, starts_at_ms: 0 },
+        freemix.titles.TextStyle.new("Sans", 20, freemix.titles.COLOR_WHITE)))
+    move template
+}
+
+/// Input 4 is a title with a roll, open for ten seconds. Program shows input
+/// 1 and Preview input 2, which is a scene with the title in it.
+priv fn rck_show(as_loaded: bool = true) -> ShowState {
+    let show = ShowState.demo()
+    show.frame_rate = freemix.types.FPS_60
+    let .Ok(runtime) = (try freemix.titles.TitleRuntime.load(rck_template(), freemix.titles.TitleId.new(1))) else { assert false; return show }
+    // A title that is read with its project plays from then on; a new one does not.
+    if as_loaded { runtime.take_air() }
+    show.inputs[3].source = .Title
+    show.titles.push(ShowTitle { input: input4(), runtime, template_id: 6, on_air_channel: .None })
+    show.inputs[1].source = .Scene { scene: ld_scene(1) }
+    show.scenes = [freemix.model.Scene { id: ld_scene(1), name: "Credits", layers: [ld_layer(1, .Input { id: input4() })] }]
+    ttm_run(mut show, 600)
+    move show
+}
+
+/// How far the roll has come.
+priv fn rck_px(show: ShowState) -> u64 {
+    let title = show.titles[0].runtime.clone()
+    let rolls = title.scene.moment(title.playback.scene_time_ms, .Hold, .None, title.playback.parts).rolls.clone()
+    assert rolls.len() == 1
+    rolls[0]
+}
+
+priv fn rck_named(show: ShowState) -> bool { titles_on_program(show).contains(input4()) }
+
+/// The next frame is the first that shows the title: its roll is at its start
+/// then and moves in each frame after it.
+priv fn rck_starts(mut show: ShowState) {
+    ttm_run(mut show, 1)
+    assert rck_named(show) && rck_px(show) == 0
+    for n in 1..=30u64 {
+        ttm_run(mut show, 1)
+        assert rck_px(show) == n * 2
+    }
+}
+
+/// It is off air and waits.
+priv fn rck_waits(mut show: ShowState) {
+    for _ in 0..5 {
+        ttm_run(mut show, 1)
+        assert !rck_named(show) && rck_px(show) == 0
+    }
+}
+
+test "roll clock: a title that was only opened, or is in Preview, stands at its start" {
+    for as_loaded in [true, false] {
+        let show = rck_show(as_loaded)
+        rck_waits(mut show)
+        // Its own time goes on where it did.
+        assert (show.titles[0].runtime.playback.scene_time_ms > 9_000) == as_loaded
+        show = ok(show, .SelectPreview { input: input4() }).show
+        rck_waits(mut show)
+    }
+}
+
+test "roll clock: an overlay take starts it, and off and on again starts it from the top" {
+    for as_loaded in [true, false] {
+        let show = ok(rck_show(as_loaded), .TitleTake { input: input4(), channel: 1 }).show
+        rck_starts(mut show)
+        show = ok(show, .TitleOffAir { input: input4() }).show
+        rck_waits(mut show)
+        show = ok(show, .TitleTake { input: input4(), channel: 2 }).show
+        rck_starts(mut show)
+        // Without a frame between, and by the desk instead of the title.
+        show = ok(show, .TitleOffAir { input: input4() }).show
+        show = ok(show, .TitleTake { input: input4(), channel: 3 }).show
+        rck_starts(mut show)
+        assert odk_quiet(mut show, 3, .Off { cut: true }) == "ok"
+        assert odk_quiet(mut show, 3, .Take { source: odk_source(4), cut: true }) == "ok"
+        rck_starts(mut show)
+        // The plain overlay command knows nothing of titles.
+        show = ok(show, .OverlayOff { channel: 3 }).show
+        rck_waits(mut show)
+        show = ok(show, .TakeOverlay { channel: 3, source: input4() }).show
+        rck_starts(mut show)
+    }
+}
+
+test "roll clock: a cut starts it, and a cut away and back starts it from the top" {
+    for as_loaded in [true, false] {
+        let show = ok(rck_show(as_loaded), .SelectPreview { input: input4() }).show
+        for _ in 0..2 {
+            ttm_run(mut show, 3)
+            show = ok(show, .Cut).show
+            rck_starts(mut show)
+            show = ok(show, .Cut).show
+            rck_waits(mut show)
+        }
+        show = ok(show, .TakeInput { input: input4() }).show
+        rck_starts(mut show)
+    }
+}
+
+test "roll clock: a fade starts it with its first picture and does not start it twice" {
+    let show = ok(rck_show(), .SelectPreview { input: input4() }).show
+    show = ok(show, .Fade { duration_frames: 20 }).show
+    rck_starts(mut show)
+    assert show.current_program() == .Some(input4())
+    // On the way out it goes on until the last picture that shows it.
+    show = ok(show, .Fade { duration_frames: 10 }).show
+    ttm_run(mut show, 9)
+    assert rck_named(show) && rck_px(show) == 78
+    ttm_run(mut show, 1)
+    rck_waits(mut show)
+}
+
+test "roll clock: the T-bar starts it when it leaves its end" {
+    let show = ok(rck_show(), .SelectPreview { input: input4() }).show
+    show = ok(show, .StartManualTransition { kind: .Fade }).show
+    rck_waits(mut show)
+    show = ok(show, .MoveManualTransition { basis_points: 100 }).show
+    rck_starts(mut show)
+    show = ok(show, .MoveManualTransition { basis_points: 10_000 }).show
+    show = ok(show, .CommitManualTransition).show
+    ttm_run(mut show, 1)
+    assert rck_named(show) && rck_px(show) == 62
+}
+
+test "roll clock: a cue starts it on the bus and on an overlay" {
+    for action in [freemix.model.CueAction.Take { input: cs_fix(4) }, .Overlay { channel: 2, input: cs_fix(4) }, .TitleOn { input: cs_fix(4) }] {
+        let show = rck_show()
+        show.cues = restore_cue_sheets(show, [cs_list(1, [cs_cue(1, [action.clone()])])], [])
+        let going = cs_go(show, 1, 601)?.show
+        rck_starts(mut going)
+    }
+}
+
+test "roll clock: a scene, another name of the title and a second bank take it to air too" {
+    // Preview holds the scene.
+    let show = ok(rck_show(), .Cut).show
+    rck_starts(mut show)
+    let named = rck_show()
+    named.inputs[2].saved_kind = .Some(.Alias { target: input4() })
+    named = ok(named, .TakeInput { input: input3() }).show
+    rck_starts(mut named)
+    let bank = rck_show()
+    bank.switcher.mixes.push(freemix.switcher.MixState.new(2, .OutputOnly { program: .Input(input4()) }))
+    rck_starts(mut bank)
+}
+
+test "roll clock: a multiview does not start it, and an output of its own does" {
+    let cases: Vec<(freemix.switcher.OutputSource, bool)> = [(.MultiView([.Input(input4()), .Preview]), false), (.Preview, false), (.Input(input4()), true)]
+    for row in cases {
+        let show = ok(rck_show(), .SelectPreview { input: input4() }).show
+        let route = freemix.switcher.LogicalOutputConfig.program(freemix.types.OutputId { value: 2 })
+        route.source = row.0.clone()
+        show.switcher.logical_outputs[1] = .Some(move route)
+        if row.1 { rck_starts(mut show) } else { rck_waits(mut show) }
+    }
+}
+
+test "roll clock: pause holds it and play goes on, on the bus as well, and seek moves it" {
+    for as_loaded in [true, false] {
+        let show = ok(rck_show(as_loaded), .TakeInput { input: input4() }).show
+        rck_starts(mut show)
+        show = ok(show, .TitlePause { input: input4() }).show
+        ttm_run(mut show, 40)
+        assert rck_px(show) == 60
+        show = ok(show, .TitlePlay { input: input4() }).show
+        ttm_run(mut show, 5)
+        assert rck_px(show) == 70
+        show = ok(show, .TitleSeek { input: input4(), time_ms: 1_000 }).show
+        assert rck_px(show) == 120
+        ttm_run(mut show, 5)
+        assert rck_px(show) == 130
+        show = ok(show, .TitleSetSpeed { input: input4(), speed_permille: 500 }).show
+        ttm_run(mut show, 10)
+        assert rck_px(show) == 140
+    }
+}
+
+/// The show after `command`. A refusal fails with its reason.
+priv fn rck_done(show: ShowState, command: EngineCommand) -> ShowState needs { std.test.Asserts } {
+    let out = step(show, command)
+    let why: str = if out.rejection is .Some(r) { "${r.code.as_str()}: ${r.message}" } else { "" }
+    std.test.assert_eq("refused", why, "")
+    out.show.clone()
+}
+
+/// Puts the same design with this template into input 6.
+priv fn rck_put(show: ShowState, template: freemix.titles.TitleTemplate) -> ShowState needs { std.test.Asserts } {
+    rck_done(show, .PutTitleDesign { input: input6(), put: TitleDesignPut { design: freemix.titles.TitleDesign.new(template) } })
+}
+
+/// Input 6 is a designed title whose roll is on air. It comes in by the real
+/// command: only a row that holds its design takes another one.
+priv fn rck_designed(rate: freemix.types.FrameRate, frames: u64) -> ShowState needs { std.test.Asserts } {
+    let show = ShowState.demo()
+    show.frame_rate = rate
+    show = rck_done(show, .CreateDesignedTitle { input: input6(), name: "Credits", design: freemix.titles.TitleDesign.new(rck_template()) })
+    show = rck_done(show, .TitleTake { input: input6(), channel: 1 })
+    // The first of these shows the start.
+    ttm_run(mut show, frames + 1)
+    move show
+}
+
+test "roll clock: another speed goes on from where the roll is, exact by the frames since" {
+    for rate in [freemix.types.FPS_25, freemix.types.FPS_2997, freemix.types.FPS_50, freemix.types.FPS_5994, freemix.types.FPS_60] {
+        // A minute at 120 pixels a second: 1,200 pixels would be lost at 100.
+        let start = 60 * rate.num / rate.den + 7
+        let aired = rck_designed(rate, start)
+        let from = start * 120 * rate.den / rate.num
+        assert rck_px(aired) == from
+        for speed in [100u32, 130, 480, 1] {
+            let show = rck_put(aired, rck_template(speed))
+            // Nothing moves by the edit itself.
+            assert rck_px(show) == from
+            for n in 1..=130u64 {
+                ttm_run(mut show, 1)
+                assert rck_px(show) == from + n * speed.to_u64() * rate.den / rate.num
+            }
+            let there = rck_px(show)
+            show = rck_done(show, .Undo { expected_edit: .None })
+            assert rck_px(show) == there
+            ttm_run(mut show, 90)
+            assert rck_px(show) == there + 90 * 120 * rate.den / rate.num
+        }
+    }
+}
+
+test "roll clock: an edit that leaves the speed alone changes no step, and a new take forgets the old speed" {
+    let show = rck_designed(freemix.types.FPS_5994, 100)
+    show = rck_put(show, rck_template(90))
+    ttm_run(mut show, 33)
+    let green = rck_template(90)
+    green.elements[0].style.color = freemix.titles.COLOR_GREEN
+    let edited = rck_put(show, green)
+    for _ in 0..70 {
+        assert rck_px(edited) == rck_px(show)
+        ttm_run(mut edited, 1)
+        ttm_run(mut show, 1)
+    }
+    assert !edited.titles[0].runtime.scene.roll_points.is_empty()
+    edited = rck_done(edited, .TitleTake { input: input6(), channel: 1 })
+    ttm_run(mut edited, 201)
+    assert rck_px(edited) == 200 * 90 * 1001 / 60_000 && edited.titles[0].runtime.scene.roll_points.is_empty()
+}
+
+test "roll clock: a roll that stood still does not make up for the time when it gets a speed" {
+    // A design cannot have the speed zero; the title's own speed can.
+    let show = rck_designed(freemix.types.FPS_60, 0)
+    for (speed, frames, px) in [(0u64, 600u64, 0u64), (1_000, 10, 20), (0, 600, 20), (500, 10, 30)] {
+        show = rck_done(show, .TitleSetSpeed { input: input6(), speed_permille: speed })
+        ttm_run(mut show, frames)
+        assert rck_px(show) == px
+    }
+    // The same with a new design while it stands.
+    show = rck_done(show, .TitleSetSpeed { input: input6(), speed_permille: 0 })
+    show = rck_put(show, rck_template(60))
+    ttm_run(mut show, 600)
+    assert rck_px(show) == 30
+    show = rck_done(show, .TitleSetSpeed { input: input6(), speed_permille: 1_000 })
+    ttm_run(mut show, 10)
+    assert rck_px(show) == 40
+}

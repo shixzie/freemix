@@ -428,7 +428,7 @@ test "reels: new from event, clip edits, rename, music and export planning" {
     assert reel.spec.name == "Reel 1"
     assert reel.spec.clips.len() == 1
     assert reel.spec.clips[0].speed_percent == 100
-    assert operation is .Set { .. }
+    assert operation is .Edit { edit } && edit.base == .New && edit.reel == 1
     let event2 = ReplayEventBrief {
         id: 2,
         name: "Event 2".clone(),

@@ -165,6 +165,7 @@ priv fn agent_sample(fd: std.os.Fd, mut wire: RemoteWire, server: freemix.protoc
                 if r.server != server { fail agent_foreign() }
                 reports.streams = r.samples.clone()
             }
+            .Server(.LiveLanStatus(r)) => reports.live_lan = .Some(r.clone()),
             _ => continue,
         }
         if !reports.seen {

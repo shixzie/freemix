@@ -1,0 +1,314 @@
+namespace freemixd_main
+
+// The true-peak ceiling of the headphones and the output patch (AU-005). What
+// `push_headphones` gave to the queues is still in `blocks`.
+
+/// A playing output without a player, at 25 pictures a second.
+priv fn hct_output(channels: u64, ceiling: Option<i64>) -> HeadphoneOutput needs { std.sys.Fs } fails { std.sys.IoError, MediaError, OutputFault } {
+    std.sys.Fs.write_atomic("pacat", b"fixture")?
+    let o = make_output("pulse:desk", HelperProgram { path: "pacat", stamp: std.sys.Fs.lstat("pacat")? }, freemix.types.FPS_25, channels)?
+    limit_output(mut o, ceiling)
+    begin_playing(mut o, 0)?
+    move o
+}
+
+/// One wave in `wave` samples, 1 kHz unless told; `turn` moves the peaks between the samples.
+priv fn hct_tone(i: u64, level: f64, turn: f64 = 0.0, wave: f64 = 48.0) -> f32 { (level * std.f64.sin(std.f64.TAU * i.to_f64() / wave + turn)).to_f32() }
+
+/// Pushes `x` in blocks of 1920 frames. Each channel as the queues got it.
+priv fn hct_push(mut o: HeadphoneOutput, x: [f32]) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = []
+    for _ in 0..o.channels { out.push([]) }
+    let at = 0u64
+    while at < x.len() {
+        let end = std.num.min<u64>(x.len(), at + 1920 * o.channels)
+        push_headphones(mut o, x[at..end])
+        for c in 0..o.channels { for f in 0..(end - at) / o.channels { out[c].push(o.blocks[c][f]) } }
+        at = end
+    }
+    out
+}
+
+/// The peak in dB with three places between two samples. It shares nothing with the limiter but the sinc.
+priv fn hct_peak_db(x: [f32]) -> f64 {
+    let peak: f64 = 0.0
+    for place in 0..4u64 {
+        let taps: Vec<f64> = []
+        for k in 0..32u64 {
+            let t = k.to_f64() - 16.0 + place.to_f64() / 4.0
+            let sinc: f64 = if std.f64.abs(t) < 1.0e-9 { 1.0 } else { std.f64.sin(std.f64.PI * t) / (std.f64.PI * t) }
+            taps.push(sinc * (0.5 + 0.5 * std.f64.cos(std.f64.PI * t / 16.0)))
+        }
+        for n in 31..x.len() {
+            let sum: f64 = 0.0
+            for k in 0..32u64 { sum += taps[k] * x[n - k].to_f64() }
+            peak = std.f64.max(peak, std.f64.abs(sum))
+        }
+    }
+    20.0 * std.f64.log10(peak)
+}
+
+/// The longest run of equal samples over half of full scale: a cut wave has one at every top.
+priv fn hct_flat(x: [f32]) -> u64 {
+    let longest = 0u64
+    let run = 1u64
+    for i in 1..x.len() {
+        run = if x[i] == x[i - 1] && std.f32.abs(x[i]) > 0.5 { run + 1 } else { 1 }
+        longest = std.num.max<u64>(longest, run)
+    }
+    longest
+}
+
+test "headphone output: a sine of +6 dBFS keeps its shape under a ceiling and is cut flat without one" {
+    provide { std.sys.MemFs } {
+        let x: Vec<f32> = []
+        for i in 0..19_200u64 {
+            x.push(hct_tone(i, 1.995, 0.7))
+            x.push(hct_tone(i, 1.995, 0.7))
+        }
+        let held = hct_output(2, .Some(-1_000))?
+        for side in hct_push(mut held, x) {
+            // From where the start of the tone is gone.
+            let peak = hct_peak_db(side[1_000..])
+            assert peak <= -0.9 && peak > -1.3 && hct_flat(side) <= 2
+        }
+        let cut = hct_output(2, .None)?
+        assert hct_flat(hct_push(mut cut, x)[0]) > 8
+    }
+}
+
+test "headphone output: a peak between the samples is held, though no sample is over the ceiling" {
+    provide { std.sys.MemFs } {
+        // 12 kHz. Each sample is 3 dB under the peak beside it, which is 1.2 dB over full scale.
+        let x: Vec<f32> = []
+        for i in 0..9_600u64 {
+            let v = hct_tone(i, 1.15, std.f64.PI / 4.0, 4.0)
+            assert std.f32.abs(v) < 0.8913
+            x.push(v)
+            x.push(v)
+        }
+        let o = hct_output(2, .Some(-1_000))?
+        for side in hct_push(mut o, x) {
+            let peak = hct_peak_db(side[1_000..])
+            assert peak <= -0.9 && peak > -1.3
+        }
+    }
+}
+
+test "headphone output: sound under the ceiling is the same bit for bit, 73 frames late" {
+    provide { std.sys.MemFs } {
+        let x: Vec<f32> = []
+        for i in 0..7_680u64 {
+            x.push(hct_tone(i, 0.5))
+            x.push(hct_tone(i, 0.1, 2.0))
+        }
+        let o = hct_output(2, .Some(-1_000))?
+        let out = hct_push(mut o, x)
+        for c in 0..2u64 {
+            for i in 0..73u64 { assert out[c][i] == 0.0 }
+            for i in 0..7_680u64 - 73 { assert out[c][i + 73].to_bits() == x[2 * i + c].to_bits() }
+        }
+    }
+}
+
+test "headphone output: without a row in the project it sounds as before, 73 frames late and cut at full scale" {
+    provide { std.sys.MemFs } {
+        let x: Vec<f32> = []
+        for i in 0..7_680u64 {
+            x.push(hct_tone(i, 1.995))
+            x.push(if i % 97 == 5 { std.f32.from_bits(0x7fc00000) } else if i % 97 == 6 { std.f32.from_bits(0x7f800000) } else if i % 97 == 7 { std.f32.from_bits(0xff800000) } else { 0.25f32 })
+        }
+        let o = hct_output(2, freemix.model.ceiling_of([freemix.model.OutputCeiling { kind: .Stream }], .Headphones, 0))?
+        let out = hct_push(mut o, x)
+        let full = false
+        for i in 0..7_680u64 - 73 {
+            assert out[0][i + 73].to_bits() == ear_sample(x[2 * i]).to_bits()
+            assert out[1][i + 73] == (if i % 97 >= 5 && i % 97 <= 7 { 0.0f32 } else { 0.25f32 })
+            if out[0][i + 73] == 1.0 { full = true }
+        }
+        assert full
+    }
+}
+
+test "headphone output: a ceiling that is set, moved and taken away on air glides, and the delay stays" {
+    provide { std.sys.MemFs } {
+        let x: Vec<f32> = []
+        for i in 0..72_000u64 {
+            x.push(hct_tone(i, 0.999))
+            x.push(hct_tone(i, 0.999))
+        }
+        let o = hct_output(2, .None)?
+        let _ = hct_push(mut o, x)
+        let level: f64 = 0.999
+        let steps: Vec<Option<i64>> = [.Some(-12_000), .Some(-3_000), .None]
+        for want in steps {
+            limit_output(mut o, want)
+            let out = hct_push(mut o, x)
+            for ms in 0..1_500u64 {
+                let peak: f64 = 0.0
+                for f in 0..48u64 { peak = std.f64.max(peak, std.f64.abs(out[0][ms * 48 + f].to_f64())) }
+                // Never 0.6 dB in a millisecond.
+                assert peak / level < 1.072 && peak / level > 0.933
+                level = peak
+            }
+            let goal: f64 = if want is .Some(v) { std.f64.pow(10.0, (v.to_f64() / 1000.0 - 0.1) / 20.0) } else { 0.999 }
+            assert std.f64.abs(level / goal - 1.0) < 0.01
+        }
+        let _ = hct_push(mut o, x)
+        let last = hct_push(mut o, x)
+        for i in 0..71_900u64 { assert last[1][i + 73].to_bits() == x[2 * i + 1].to_bits() }
+    }
+}
+
+test "audio patch: a loud channel turns down its own pair alone, and a third channel has its own ceiling" {
+    provide { std.sys.MemFs } {
+        for loud in [0u64, 2] {
+            let x: Vec<f32> = []
+            for i in 0..7_680u64 { for c in 0..3u64 { x.push(hct_tone(i, if c == loud { 1.995 } else { 0.5 }, c.to_f64())) } }
+            let o = hct_output(3, .Some(-1_000))?
+            let out = hct_push(mut o, x)
+            for c in 0..3u64 {
+                let same = true
+                for i in 0..7_680u64 - 73 { if out[c][i + 73].to_bits() != x[3 * i + c].to_bits() { same = false } }
+                assert same == (c / 2 != loud / 2) && hct_peak_db(out[c][1_000..]) <= -0.9
+            }
+        }
+    }
+}
+
+test "headphone output: after an unplug and a return nothing of the old sound is left" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, SpeakerPipes } {
+        let o = speaker_output()?
+        limit_output(mut o, .Some(-1_000))
+        let id = speaker_playing(mut o, 0)
+        assert speaker_run(mut o, id, stereo_level(1.9, 1.9), 25, 1000, 0) == 0
+        let (left, _) = SpeakerRoom.last(id)
+        assert left > 0.87 && left < 0.8913
+        SpeakerRoom.end(id)
+        pump_headphones(mut o, true, 1005)
+        assert describe_headphones(o).fault == .Some("lost")
+        let again = speaker_playing(mut o, 2000)
+        assert describe_headphones(o).state == "playing"
+        push_headphones(mut o, stereo_level(0.0, 0.0))
+        for c in 0..2u64 { for v in o.blocks[c][0..1600] { assert v == 0.0 } }
+        assert speaker_run(mut o, again, stereo_level(0.0, 0.0), 2025, 2525, 0) == 0 && !SpeakerRoom.loud(again)
+        // The new limiter begins at the ceiling and does not glide to it.
+        push_headphones(mut o, stereo_level(1.9, 1.9))
+        for v in o.blocks[0][0..1600] { assert v < 0.8913 }
+    }
+}
+
+/// One tick of the daemon with a tone of +6 dBFS on the first input. The left side as the device gets it.
+priv fn hct_tick(mut live: MediaState, mut show: freemix.engine.ShowState, project: freemix.model.Project) -> Vec<f32>
+    needs { freemix.process.Processes } {
+    show.current_frame += 1
+    sync_headphones(mut live, project, show.frame_rate)
+    follow_monitor(mut live, show)
+    let samples: Vec<f32> = []
+    for i in 0..1600u64 { for _ in 0..2u64 { samples.push(hct_tone((show.current_frame - 1) * 1600 + i, 1.995, 0.7)) } }
+    advance_media(mut live, show, project, [freemix.live_audio.SourceBlock { input: show.inputs[0].id, samples: move samples }])
+    if live.headphone_output is .Some(out) { out.blocks[0][0..1600].to_vec() } else { [] }
+}
+
+/// The left peak of the Monitor meter in this tick, and what is said of the device.
+priv fn hct_meter(live: MediaState, show: freemix.engine.ShowState) -> (u32, freemix.protocol.AudioMonitorOutputState) {
+    let .Some(m) = audio_sample(meter_server(), show, live) else { assert false; return (0, .Off) }
+    let .Some(monitor) = m.monitor else { assert false; return (0, .Off) }
+    assert monitor.solo && monitor.channels.len() == 2 && m.master[0].peak_millionths < 210_000
+    (monitor.channels[0].peak_millionths, monitor.output)
+}
+
+test "headphone output: a loud cue reaches the limiter uncut, and Monitor shows what is played" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, SpeakerPipes } {
+        let project = default_demo_project()?
+        let show = freemix.engine.from_project(project)?
+        // Master has the input 20 dB lower. The cue is heard before that fader.
+        show.inputs[0].strip.gain_millidb = -20_000
+        show.monitor = freemix.engine.MonitorDesk { cues: [freemix.engine.MonitorCue { input: show.inputs[0].id, generation: show.inputs[0].generation }] }
+        show.output_ceilings = [freemix.model.OutputCeiling { kind: .Headphones, millidb: .Some(-3_000) }].to_vec()
+        let live = new_media()
+        let o = speaker_output()?
+        let id = speaker_playing(mut o, 0)
+        install_headphones(mut live, project, HeadphoneGrant { device: .Some(HEADSET) }, move o)?
+        let heard: Vec<f32> = []
+        for i in 0..60u64 {
+            let left = hct_tick(mut live, mut show, project)
+            if i < 40 { continue }
+            assert live.listeners[0].cueing() && freemix.live_audio.stereo_peaks(live.listeners[0].block()).left > 1.9
+            for v in left { heard.push(v) }
+            let (peak, output) = hct_meter(live, show)
+            assert output == .Playing && peak < 708_000 && peak > 680_000
+        }
+        assert hct_peak_db(heard) <= -2.9 && hct_peak_db(heard) > -3.3 && hct_flat(heard) <= 2
+        // Without a ceiling the device cuts at full scale, and the meter shows just that.
+        show.output_ceilings = []
+        for _ in 0..40 { let _ = hct_tick(mut live, mut show, project) }
+        assert hct_meter(live, show) == (1_000_000, .Playing)
+        // A device that is gone plays nothing: the meter goes on with the bus, and says so.
+        SpeakerRoom.end(id)
+        service_headphones(mut live, 1005)
+        let _ = hct_tick(mut live, mut show, project)
+        let (bus, state) = hct_meter(live, show)
+        assert bus > 1_900_000 && state == .Failed
+        assert close_headphones(mut live)
+    }
+}
+
+test "audio patch: the device has the show's ceiling from its first block, also after another channel count" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, SpeakerPipes } {
+        std.sys.Fs.write_atomic("pacat", b"fixture")?
+        let slot: Option<PatchOutput> = .Some(PatchOutput { device: "pulse:desk", program: HelperProgram { path: "pacat", stamp: std.sys.Fs.lstat("pacat")? } })
+        let show = freemix.engine.from_project(default_demo_project()?)?
+        show.frame_rate = freemix.types.FPS_50
+        show.output_ceilings = [freemix.model.OutputCeiling { kind: .Patch }].to_vec()
+        let mixer = freemix.live_audio.LiveAudio.new(freemix.model.Project {}, show)?
+        let now = 0u64
+        let quiet = freemix.model.AudioPatchRoute { gain_millidb: -30_000, ..pot_route(0, false, 6) }
+        show.audio_patch = .Some(freemix.model.AudioPatch.new(8, [pot_route(0, false, 0), quiet])?)
+        pot_run(mut slot, mut mixer, mut show, mut now, 100, 8.0)?
+        assert mixer.program()[0] > 1.0 && SpeakerRoom.count() == 1
+        // Channel 7 carries the same bus 30 dB lower, beside no loud one: nothing turns it down.
+        let (seven, _) = SpeakerRoom.last(1)
+        assert seven > 0.01 && std.f32.abs(seven / mixer.program()[0] - 0.031_622_8) < 0.0001
+        show.audio_patch = .Some(freemix.model.AudioPatch.new(2, [pot_route(0, false, 0), pot_route(0, false, 1)])?)
+        for _ in 0..100 {
+            pot_run(mut slot, mut mixer, mut show, mut now, 1, 8.0)?
+            let .Some(p) = slot else { return assert false }
+            let .Some(out) = p.out else { return assert false }
+            assert out.channels == 2 && out.ceiling == .Some(-1_000)
+            for v in out.blocks[0][0..960] { assert std.f32.abs(v) < 0.8913 }
+        }
+        let (left, right) = SpeakerRoom.last(2)
+        assert left > 0.87 && right == left && close_patch(mut slot)
+    }
+}
+
+priv service HctTold {
+    fn put(rows: Vec<freemix.live_sink.SinkCeiling>)
+    fn rows() -> Vec<freemix.live_sink.SinkCeiling>
+}
+
+priv layer HctBook: HctTold {
+    let last: std.sync.Mutex<Vec<freemix.live_sink.SinkCeiling>> = std.sync.Mutex.new([])
+    fn put(rows: Vec<freemix.live_sink.SinkCeiling>) {
+        let next = rows.clone()
+        last.with { mut l => { l = next.clone() } }
+    }
+    fn rows() -> Vec<freemix.live_sink.SinkCeiling> { last.with { l => l.clone() } }
+}
+
+priv layer HctSinks: freemix.live_sink.Sinks needs { freemix.live_sink.Sinks, HctTold } {
+    fn set_ceilings(rows: [freemix.live_sink.SinkCeiling]) { HctTold.put(rows.to_vec()) }
+    ..
+}
+
+test "ceiling: the encoders are told their own rows and never those of a sound device" {
+    provide { KfCalls(KfTrouble {}), HctBook } { provide { HctSinks } {
+        let live = new_media()
+        let rows: Vec<freemix.model.OutputCeiling> = [freemix.model.OutputCeiling { kind: .Headphones }, freemix.model.OutputCeiling { kind: .Stream, number: .Some(3), millidb: .None },
+            freemix.model.OutputCeiling { kind: .Patch }, freemix.model.OutputCeiling { kind: .Replay, millidb: .Some(-2_000) }]
+        sync_ceilings(mut live, rows)
+        assert HctTold.rows() == [freemix.live_sink.SinkCeiling { kind: .Stream, number: .Some(3) }, freemix.live_sink.SinkCeiling { kind: .Replay, millidb: .Some(-2_000) }].to_vec()
+        assert live.ceilings == .Some(rows)
+    } }
+}

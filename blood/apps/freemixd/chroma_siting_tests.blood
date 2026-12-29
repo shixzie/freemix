@@ -1,0 +1,17 @@
+namespace freemixd_main
+
+test "chroma siting: NV12 for a device has its colour on the even columns" {
+    // Four red columns, then black. The sample on column 4 takes a quarter of its colour from column 3.
+    let fill: Vec<u8> = []
+    for _ in 0..16u64 { for x in 0..16u64 { fill.push_bytes([if x < 4 { 255u8 } else { 0u8 }, 0u8, 0u8, 255u8]) } }
+    let .Some(out) = lane_pixels(freemix.io.bridge_config("16x16@25:nv12")?, fill, .None) else { assert false; return }
+    let red: Vec<u8> = []
+    for i in 0..4u64 { red.push(out[256 + 2 * i + 1]) }
+    assert red == [240u8, 240, 156, 128]
+}
+
+test "chroma siting: a disc's pictures are scaled from left-sited chroma" {
+    let c = freemix.live_source.Canvas { width: 1920, height: 1080, rate: freemix.types.FPS_25 }
+    let words = disc_decode_args(c, freemix.playback.disc_fit(1920, 1080, true), false)
+    assert words.any { a => a.contains(",scale=1920:1080:in_h_chr_pos=0:in_v_chr_pos=128,setsar=1,format=rgba,") }
+}

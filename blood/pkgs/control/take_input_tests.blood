@@ -1,0 +1,246 @@
+namespace freemix.control
+
+priv const TIN_ROOT: str = "takes.freemix"
+
+/// 1 on Program, 2 on Preview, input 3 is a replay deck, and the show fades to replays.
+priv fn tin_core() -> ControlCore needs { freemix.persistence.ProjectPersistence } fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let project = pc_new_project()?
+    project.inputs[2].kind = .Replay
+    project.replay.transition_kind = .Fade
+    project.replay.transition_frames = 9
+    let core = ControlCore.from_project(pc_config(TIN_ROOT).with_checkpoint_cadence(0, 0), project)?
+    let _ = save_control_project(mut core)?
+    move core
+}
+
+priv fn tin_take(input: u64, kind: Option<freemix.protocol.AutoTransitionKind> = .None, frames: u32 = 0) -> freemix.protocol.CommandPayload {
+    .TakeInput { input: pc_id(input), kind, duration_frames: frames }
+}
+
+priv fn tin_buses(core: ControlCore) -> (u64, u64) {
+    let now = core.snapshot()
+    (now.desired_program.value, now.desired_preview.value)
+}
+
+/// Lets every action pass but one.
+priv layer TinWithout(refused: freemix.auth.Action): freemix.auth.AuthGate {
+    fn authenticate(token: str) -> freemix.auth.Principal fails { freemix.auth.AuthError } { fail freemix.auth.AuthError.InvalidToken }
+    fn authorize(p: freemix.auth.Principal, action: freemix.auth.Action) -> () fails { freemix.auth.AuthError } {
+        if action == refused { fail freemix.auth.AuthError.InvalidToken }
+    }
+}
+
+test "take input: a named source is on Program in one revision, and a replay cuts although the show fades to replays" {
+    provide { AatHost } {
+        let core = tin_core()?
+        let who = pc_caller(.Operator)
+        let _ = aat_commit(mut core, who, "deck", tin_take(3))?
+        assert core.show().switcher.mix(1) is .Some(main) && main.transition.is_none()
+        assert tin_buses(core) == (3, 1) && core.journal_sequence == 1
+        // On Preview already: the same.
+        let _ = aat_commit(mut core, who, "back", tin_take(1))?
+        assert tin_buses(core) == (1, 3)
+        // One batch for each, and a restart has the last one.
+        assert core.events_page(0, 16).batches.len() == 2
+        assert tin_buses(recover_control_core(pc_config(TIN_ROOT).with_checkpoint_cadence(0, 0), TIN_ROOT)?) == (1, 3)
+    }
+}
+
+priv fn tin_main(core: ControlCore) -> Option<freemix.switcher.MixState> { core.show().switcher.mix(1) }
+
+/// Sends a take that must be refused because a transition runs. A sender's own book of the buses follows what was accepted, as
+/// the daemon's does (`apps/freemixd/peer_desk.blood`), so it must say afterwards what the show says.
+priv fn tin_busy(mut core: ControlCore, key: str, payload: freemix.protocol.CommandPayload)
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
+    let before = core.snapshot()
+    let sent = core.events_page(0, 16).batches.len()
+    let written = core.journal_sequence
+    let book = core.previews()
+    let answer = control_submit_at(mut core, pc_caller(.Operator), pc_cmd(key, key, payload), 5)?
+    if answer is .Accepted { .. } { book.follow(payload) }
+    assert answer is .Rejected { code: "conflict", fields, .. } && fields[0].code == "transition_in_progress"
+    assert core.snapshot() == before
+    assert core.events_page(0, 16).batches.len() == sent && core.journal_sequence == written && !core.receipt_exists(key)
+    assert book.preview(1) == .Some(.Input(pc_id(1))) && book.aim(.Cut) == core.previews().aim(.Cut)
+}
+
+test "take input: a transition runs to the source, and nothing changes while one runs" {
+    provide { AatHost } {
+        let core = tin_core()?
+        let who = pc_caller(.Operator)
+        let _ = aat_commit(mut core, who, "wipe", tin_take(4, .Some(.Wipe), 12))?
+        let .Some(main) = tin_main(core) else { assert false; return }
+        assert main.transition is .Some(run) && run.to == .Input(freemix.types.InputId { value: 4 })
+        // The engine's Program is the old source until the end. Clients are told where it goes.
+        assert main.program == .Input(freemix.types.InputId { value: 1 })
+        assert tin_buses(core) == (4, 1)
+        tin_busy(mut core, "late-cut", tin_take(2))?
+        tin_busy(mut core, "late-fade", tin_take(3, .Some(.Fade), 5))?
+        // The source that it leaves is not on its way to Program, though the engine still names it there.
+        tin_busy(mut core, "back-cut", tin_take(1))?
+        tin_busy(mut core, "back-fade", tin_take(1, .Some(.Fade), 5))?
+        assert core.revision() == 1
+        // It is going there already.
+        let book = core.previews()
+        for (key, again) in [("again-cut", tin_take(4)), ("again-fade", tin_take(4, .Some(.Fade), 5))] {
+            let _ = aat_commit(mut core, who, key, again)?
+            book.follow(again)
+            assert tin_main(core) == .Some(main) && tin_buses(core) == (4, 1)
+            assert book.aim(.Cut) == core.previews().aim(.Cut)
+        }
+        for frame in 1..=13u64 { let _ = tick_control(mut core, frame, frame * 33) }
+        assert tin_main(core) is .Some(ended) && ended.transition.is_none() && ended.program == .Input(freemix.types.InputId { value: 4 })
+        assert tin_buses(core) == (4, 1) && core.revision() == 3
+        let _ = aat_commit(mut core, who, "home", tin_take(1))?
+        assert tin_buses(core) == (1, 4) && tin_main(core) is .Some(home) && home.transition.is_none()
+    }
+}
+
+test "take input: during a transition only its destination is accepted, after the cut of a stinger too, and none out of a whole mix" {
+    let one = freemix.types.InputId { value: 1 }
+    let four = freemix.types.InputId { value: 4 }
+    let show = freemix.engine.ShowState.demo()
+    let busy: Vec<freemix.engine.EngineCommand> = [.Cut]
+    for kind in [Option<freemix.protocol.AutoTransitionKind>.None, .Some(.Fade)] {
+        let frames = if kind.is_some() { 5u32 } else { 0 }
+        // Before a stinger's cut the engine names the old source, and after it the new one.
+        let run = freemix.switcher.TransitionRun.for_stinger(1, .Input(one), .Input(four), 20, 8)
+        for swapped in [false, true] {
+            run.swapped = swapped
+            show.switcher.mixes[0].program = .Input(if swapped { four } else { one })
+            show.switcher.mixes[0].preview = .Some(.Input(if swapped { one } else { four }))
+            show.switcher.mixes[0].transition = .Some(run)
+            let .Ok(there) = take_input_plan(pc_id(4), kind, frames, false, show) else { assert false; return }
+            assert there.commands == [.TakeInput { input: if swapped { four } else { one } }]
+            let out = freemix.engine.step(show, there.commands[0])
+            assert out.accepted() && out.show.switcher == show.switcher
+            for other in [1u64, 2] {
+                let .Ok(plan) = take_input_plan(pc_id(other), kind, frames, false, show) else { assert false; return }
+                assert plan.commands == busy && !freemix.engine.step(show, plan.commands[0]).accepted()
+            }
+        }
+        show.switcher.mixes[0].program = .Mix(2)
+        show.switcher.mixes[0].preview = .Some(.Input(four))
+        show.switcher.mixes[0].transition = .Some(freemix.switcher.TransitionRun.for_mix(.Fade, .Mix(2), .Input(four), 20))
+        let .Ok(plan) = take_input_plan(pc_id(4), kind, frames, false, show) else { assert false; return }
+        assert plan.commands == busy
+    }
+}
+
+test "take input: while a T-bar is held no take is accepted, wherever it stands" {
+    let show = freemix.engine.step(freemix.engine.ShowState.demo(), .StartManualTransition { kind: .Fade }).show
+    for place in [0u64, 5_000, 10_000] {
+        let held = freemix.engine.step(show, .MoveManualTransition { basis_points: place })
+        assert held.accepted() && held.show.switcher.mix(1) is .Some(main) && main.t_bar.is_some()
+        for input in 1..=3u64 {
+            for kind in [Option<freemix.protocol.AutoTransitionKind>.None, .Some(.Fade)] {
+                let .Ok(plan) = take_input_plan(pc_id(input), kind, if kind.is_some() { 5 } else { 0 }, false, held.show) else { assert false; return }
+                assert plan.commands.len() == 1 && !freemix.engine.step(held.show, plan.commands[0]).accepted()
+            }
+        }
+    }
+}
+
+/// A show in which a transition from 1 to 4 has just begun: a stinger of 8 frames that cuts at the third, or a fade of 5.
+priv fn tin_going(stinger: bool, config: ControlConfig) -> ControlCore
+    fails { freemix.model.ModelError, freemix.engine.EngineLoadError } {
+    let (from, to) = (freemix.switcher.MixSource.Input(tk_input(1)), freemix.switcher.MixSource.Input(tk_input(4)))
+    let project = pc_new_project()?
+    let show = freemix.engine.from_project(project)?
+    show.switcher.mixes[0].program = from
+    show.switcher.mixes[0].preview = .Some(to)
+    show.switcher.mixes[0].transition = .Some(if stinger { freemix.switcher.TransitionRun.for_stinger(1, from, to, 8, 3) }
+        else { freemix.switcher.TransitionRun.for_mix(.Fade, from, to, 5) })
+    let saved = project_from_show(project, show)
+    ControlCore.new(show, saved, config)
+}
+
+test "take input: a repeated take that the disk keeps changes nothing when it lands, whatever the transition did meanwhile" {
+    // The take is planned again on the show as it is when the disk has it. Each show is held against one that never got it.
+    let wrong: Vec<str> = []
+    for (stinger, waited, when) in [(false, 2u64, "fade runs"), (false, 6, "fade over"), (true, 1, "stinger before its cut"),
+        (true, 5, "stinger after its cut"), (true, 9, "stinger over")] {
+        for kind in [Option<freemix.protocol.AutoTransitionKind>.None, .Some(.Fade)] {
+            provide { SlowDisk } {
+                let config = pc_config(TIN_ROOT).with_checkpoint_cadence(0, 0)
+                let core = tin_going(stinger, config)?
+                let twin = tin_going(stinger, ControlConfig.demo())?
+                let _ = save_control_project(mut core)?
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                let again = tin_take(4, kind, if kind.is_some() { 5 } else { 0 })
+                assert jf_send(mut core, "again", again) is .Err(.Pending)
+                for frame in 1..=waited {
+                    let _ = tick_control(mut core, frame, frame * 33)
+                    let _ = tick_control(mut twin, frame, frame * 33)
+                }
+                assert tin_main(core) == tin_main(twin) && core.revision() == 0
+                jf_disk(mut disk, 1)
+                core.land_journal(0)
+                assert jf_send(mut core, "again", again) is .Ok(.Accepted { revision: 1, .. })
+                let landed = core.show().switcher == twin.show().switcher
+                for frame in waited + 1..=12 {
+                    let _ = tick_control(mut core, frame, frame * 33)
+                    let _ = tick_control(mut twin, frame, frame * 33)
+                }
+                let ended = tin_main(core) == tin_main(twin) && tin_buses(core) == (4, 1)
+                let back = provide { freemix.persistence.ProjectPersistence.Disk } { recover_control_core(config, TIN_ROOT)? }
+                let opened = tin_buses(back) == tin_buses(core) && back.revision() == core.revision()
+                freemix.persistence.JournalLane.close()
+                if !(landed && ended && opened) { wrong.push("${when}, ${if kind.is_some() { "fade" } else { "cut" }}: landed ${landed}, ended ${ended}, reopened ${opened}") }
+            }
+        }
+    }
+    std.test.assert_eq_str("takes that changed the show", std.text.join(wrong, "; "), "")
+}
+
+test "take input: a source on Program already is accepted and moves nothing, and one key takes once" {
+    provide { AatHost } {
+        let core = tin_core()?
+        let who = pc_caller(.Operator)
+        for (key, payload) in [("cut", tin_take(1)), ("fade", tin_take(1, .Some(.Fade), 8))] {
+            let _ = aat_commit(mut core, who, key, payload)?
+            assert tin_buses(core) == (1, 2) && core.show().switcher.mix(1) is .Some(main) && main.transition.is_none()
+        }
+        let first = aat_commit(mut core, who, "once", tin_take(4))?
+        let _ = aat_commit(mut core, who, "other", tin_take(2))?
+        assert control_submit_at(mut core, who, aat_cmd("once", .Some(2), tin_take(4))?, 9)? == first
+        assert core.revision() == 4 && tin_buses(core) == (2, 4)
+        // An input that is not there takes nothing, and Preview keeps its picture.
+        assert control_submit_at(mut core, who, pc_cmd("gone", "gone", tin_take(99)), 10)? is .Rejected { .. }
+        // One revision guards the whole of it.
+        assert control_submit_at(mut core, who, aat_cmd("old", .Some(3), tin_take(1))?, 11)? is .Rejected { reason: .Some(.RevisionConflict), .. }
+        assert core.revision() == 4 && tin_buses(core) == (2, 4)
+    }
+}
+
+test "take input: it needs both rights, and without either nothing changes" {
+    provide { AatHost } {
+        let core = tin_core()?
+        for role in [freemix.protocol.Role.Viewer, .Audio, .Graphics] {
+            assert !payload_permitted_for_role(role, tin_take(4))
+            assert control_submit_at(mut core, pc_caller(role), pc_cmd("no", "no", tin_take(4)), 1)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+        }
+        assert payload_permitted_for_role(.Operator, tin_take(4))
+        let rows: Vec<(freemix.auth.Action, freemix.protocol.CommandPayload)> = [(.SelectPreview, tin_take(4)), (.Cut, tin_take(4)),
+            (.SelectPreview, tin_take(4, .Some(.Fade), 5)), (.Fade, tin_take(4, .Some(.Fade), 5)), (.AutoTransition, tin_take(4, .Some(.Zoom), 5))]
+        for (missing, payload) in rows {
+            provide { TinWithout(missing) } {
+                assert control_submit_at(mut core, pc_caller(.Operator), pc_cmd("half", "half", payload), 2)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+            }
+        }
+        assert core.revision() == 0 && tin_buses(core) == (1, 2)
+    }
+}
+
+test "take input: a padlock on the project or on the input holds it as little as it holds a cut" {
+    provide { AatHost } {
+        let core = tin_core()?
+        let admin = pc_caller(.Admin)
+        let _ = aat_commit(mut core, admin, "input", lock_input(4, true))?
+        let _ = aat_commit(mut core, admin, "all", .SetEditLock { scope: .Project, locked: true })?
+        let _ = aat_commit(mut core, admin, "cut", .Cut)?
+        let _ = aat_commit(mut core, admin, "take", tin_take(4))?
+        assert tin_buses(core) == (4, 2)
+    }
+}

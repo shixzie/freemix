@@ -1,0 +1,25 @@
+namespace freemix.telestrator_web
+
+/// Says what the headers alone tell.
+priv layer DeviceTold: http.App needs { freemix.api.TokenAuthenticator } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/told", 0)? }
+    fn handle(mut req: http.Request) -> http.Response { http.Response.text(if ink_device(req) { 200 } else { 401 }, "") }
+}
+
+test "telestrator web: the headers alone tell a paired device" {
+    let known = "fmd1_${"a".repeat(43)}"
+    let gone = "fmd1_${"b".repeat(43)}"
+    let caller = freemix.ingress.CallerContext { principal_id: 1, session_id: 2, role: .Graphics }
+    provide { freemix.api.TokenAuthenticator.Memory([freemix.api.TokenBinding { token: known.clone(), caller }].to_vec()) } {
+        provide { DeviceTold } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            for (cookies, status) in [("${INK_COOKIE}=${known}", 200u16), ("a=b; ${INK_COOKIE}=${known}; c=d", 200u16), ("a=b", 401u16),
+                ("${INK_COOKIE}=${gone}", 401u16), ("${INK_COOKIE}=secret", 401u16), ("other=${known}", 401u16),
+                // Two of them say nothing.
+                ("${INK_COOKIE}=${known}; ${INK_COOKIE}=${known}", 401u16)] {
+                assert server.call(http.TestReq.get("/told").header("Cookie", cookies)).status == status
+            }
+            assert server.call(http.TestReq.get("/told")).status == 401
+        } }
+    }
+}

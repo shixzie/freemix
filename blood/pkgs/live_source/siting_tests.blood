@@ -1,0 +1,405 @@
+namespace freemix.live_source
+
+// Real files whose chroma sits in each of the usual places, played through the product's own chain. The clips
+// are sited by FFmpeg's scaler with stated positions, so what each file says about itself is true.
+
+/// Red and blue bars whose edges stand on even and on odd lines or columns in turn.
+priv fn sited_red(at: u64) -> bool { at % 25 < 12 }
+
+/// Along which side of the shown picture the bars follow each other, and from which end.
+@derive(Copy, Eq, Show)
+priv enum BarsRun { Right, Left, Down, Up }
+
+priv struct SitedClip {
+    name: str
+    /// The clip before any turn; the longer side has the bars.
+    width: u64 = 256
+    height: u64 = 64
+    pixel: str = "yuv420p"
+    /// Where the scaler puts the samples.
+    at: str = "out_h_chr_pos=0:out_v_chr_pos=128"
+    coder: str
+    rotate: u64 = 0
+    run: BarsRun = .Right
+    deep: bool = false
+    /// How much larger the canvas is.
+    zoom: u64 = 1
+    /// The file has 3 columns for 4 of the picture, and says so.
+    narrow: bool = false
+    /// Lines of the canvas that the picture leaves empty.
+    bars: u64 = 0
+    /// Half a pixel stays, and another half is the scaler's own for a picture of odd width.
+    loose: bool = false
+}
+
+/// How many pixels of the file late the edges of `seen` are, whose values run from `low` to `high`.
+priv fn edges_late(seen: [f64], low: f64, high: f64, backwards: bool, zoom: u64) -> f64 {
+    let n = seen.len()
+    let ideal: Vec<f64> = []
+    for i in 0..n { ideal.push(if sited_red((if backwards { n - 1 - i } else { i }) / zoom) { high } else { low }) }
+    let (total, edges) = (0.0f64, 0.0f64)
+    let reach = 6 * zoom - 1
+    for i in 8 * zoom..n - 8 * zoom {
+        let step = ideal[i] - ideal[i - 1]
+        if step == 0.0 { continue }
+        let missing = 0.0f64
+        for k in i - reach..i + reach { missing += ideal[k] - seen[k] }
+        total += missing / step
+        edges += 1.0
+    }
+    total / edges / zoom.to_f64()
+}
+
+priv fn make_sited(path: str, clip: SitedClip) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let flat = if clip.rotate == 0 { path.clone() } else { "${path}.flat.mov" }
+    let along = if clip.width > clip.height { "X" } else { "Y" }
+    let range = if clip.pixel.starts_with("yuvj") { "pc" } else { "tv" }
+    let stored = if clip.narrow { "scale=iw*3/4:ih:flags=bicubic,setsar=4/3," } else { "" }
+    let filter = "nullsrc=s=${clip.width}x${clip.height}:r=25:d=0.2,format=gbrp,geq=r='255*lt(mod(${along},25),12)':g=0:b='255*gte(mod(${along},25),12)',${stored}scale=flags=bilinear+full_chroma_inp:out_color_matrix=bt709:out_range=${range}:${clip.at},format=${clip.pixel},setparams=range=${range}:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", filter]
+    for word in clip.coder.split(" ") { args.push(word.clone()) }
+    args.push(flat.clone())
+    if !run("ffmpeg", args)? { return false }
+    if clip.rotate == 0 { return true }
+    run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-display_rotation:v:0", "${clip.rotate}", "-i", flat, "-c", "copy", path.clone()])?
+}
+
+/// The first picture as the show gets it.
+priv fn first_picture(path: str, c: Canvas) -> freemix.types.RawVideo needs { Sources, std.sys.Clock } fails { SourceError } {
+    let id = Sources.open(SourceSpec { input: clips([path.clone()], false), video: .Some(c) })?
+    for _ in 0..5000 {
+        Sources.poll(20)
+        let block = Sources.read(id, 0)?
+        if block.image is .Some(f) {
+            let shown = f.clone()
+            Sources.close(id)?
+            return shown
+        }
+        if block.state is .Ended | .Failed { .. } { break }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    Sources.close(id)?
+    fail SourceError.Stalled
+}
+
+test "chroma siting: every file shows its colour edges where they were, wherever its chroma sits and however it is turned" {
+    provide { Host, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        if !format_tools()? { return }
+        let dir = std.test.TempDir.with_prefix("fmsited")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let x264 = "-c:v libx264 -qp 0"
+        let prores = "-c:v prores_ks -profile:v 3"
+        let ffv1 = "-c:v ffv1"
+        let across = "out_h_chr_pos=0"
+        let disc = "out_h_chr_pos=0:out_v_chr_pos=0"
+        let clips_made: Vec<SitedClip> = [
+            SitedClip { name: "left.mp4", coder: x264.clone() },
+            SitedClip { name: "center.mp4", at: "out_h_chr_pos=128:out_v_chr_pos=128", coder: "${x264} -x264-params chromaloc=1" },
+            SitedClip { name: "topleft.mp4", width: 64, height: 256, at: "out_h_chr_pos=0:out_v_chr_pos=0", coder: "${x264} -x264-params chromaloc=2", run: .Down },
+            SitedClip { name: "small.mp4", coder: x264.clone(), zoom: 2 },
+            SitedClip { name: "half-width.mp4", pixel: "yuv422p", at: across.clone(), coder: x264.clone(), zoom: 2 },
+            // All these fill the canvas without scaling, some after their pixels were made square.
+            SitedClip { name: "phone.mp4", pixel: "yuvj420p", coder: x264.clone() },
+            SitedClip { name: "letterbox.mp4", coder: x264.clone(), bars: 32 },
+            SitedClip { name: "narrow.mp4", coder: x264.clone(), narrow: true },
+            SitedClip { name: "narrow-half-width.mp4", pixel: "yuv422p", at: across.clone(), coder: x264.clone(), narrow: true },
+            SitedClip { name: "odd-height.mkv", height: 65, coder: ffv1.clone() },
+            SitedClip { name: "odd-width.mkv", width: 257, coder: ffv1.clone(), loose: true },
+            SitedClip { name: "linear.mp4", coder: x264.clone(), deep: true },
+            SitedClip { name: "linear-narrow.mp4", coder: x264.clone(), narrow: true, deep: true },
+            SitedClip { name: "motion.avi", pixel: "yuvj420p", at: "out_h_chr_pos=128:out_v_chr_pos=128", coder: "-c:v mjpeg -q:v 1" },
+            SitedClip { name: "prores.mov", pixel: "yuv422p10le", at: across.clone(), coder: prores.clone() },
+            SitedClip { name: "half.mov", coder: x264.clone(), rotate: 180, run: .Left },
+            SitedClip { name: "quarter.mov", coder: x264.clone(), rotate: 270, run: .Down },
+            SitedClip { name: "three.mov", coder: x264.clone(), rotate: 90, run: .Up },
+            SitedClip { name: "prores-quarter.mov", pixel: "yuv422p10le", at: across.clone(), coder: prores.clone(), rotate: 270, run: .Down },
+            SitedClip { name: "deep.mov", pixel: "yuv422p10le", at: across.clone(), coder: prores.clone(), deep: true },
+            SitedClip { name: "deep-quarter.mov", pixel: "yuv422p10le", at: across.clone(), coder: prores.clone(), rotate: 270, run: .Down, deep: true },
+            SitedClip { name: "deep-left.mov", pixel: "yuv420p10le", coder: ffv1.clone(), deep: true },
+            SitedClip { name: "deep-turned.mov", pixel: "yuv420p10le", coder: ffv1.clone(), rotate: 90, run: .Up, deep: true },
+            // The scaler moves the chroma of what it scales. In these but the last it has nothing to scale.
+            SitedClip { name: "deep-center.mp4", pixel: "yuv420p10le", at: "out_h_chr_pos=128:out_v_chr_pos=128", coder: "${x264} -x264-params chromaloc=1", deep: true },
+            SitedClip { name: "deep-half-width-half.mov", pixel: "yuv422p10le", at: across.clone(), coder: prores.clone(), rotate: 180, run: .Left, deep: true },
+            SitedClip { name: "deep-half.mov", pixel: "yuv420p10le", coder: ffv1.clone(), rotate: 180, run: .Left, deep: true },
+            SitedClip { name: "deep-narrow-half.mov", pixel: "yuv420p10le", coder: ffv1.clone(), rotate: 180, run: .Left, narrow: true, deep: true },
+            SitedClip { name: "deep-topleft.mp4", width: 64, height: 256, pixel: "yuv420p10le", at: disc.clone(), coder: "${x264} -x264-params chromaloc=2", run: .Down, deep: true },
+            SitedClip { name: "deep-topleft-half.mov", pixel: "yuv420p10le", at: disc.clone(), coder: "${x264} -x264-params chromaloc=2", rotate: 180, run: .Left, deep: true },
+            SitedClip { name: "deep-topleft-half-tall.mov", width: 64, height: 256, pixel: "yuv420p10le", at: disc.clone(), coder: "${x264} -x264-params chromaloc=2", rotate: 180, run: .Up, deep: true },
+            SitedClip { name: "deep-topleft-large.mp4", width: 64, height: 256, pixel: "yuv420p10le", at: disc.clone(), coder: "${x264} -x264-params chromaloc=2", run: .Down, zoom: 2, deep: true },
+        ]
+        let late: Vec<str> = []
+        for clip in clips_made {
+            let path = std.path.join(std.test.TempDir.path(dir), clip.name)
+            if !make_sited(path, clip)? {
+                std.sys.Stdio.eprintln("chroma siting ${clip.name}: skipped, this FFmpeg cannot write it")
+                continue
+            }
+            let upright = clip.rotate % 180 == 0
+            let c = Canvas { width: (if upright { clip.width } else { clip.height }) * clip.zoom, height: (if upright { clip.height } else { clip.width }) * clip.zoom + clip.bars, rate: freemix.types.FPS_25, deep: clip.deep }
+            let f = first_picture(path, c)?
+            let line: Vec<f64> = []
+            let sideways = clip.run is .Right | .Left
+            // A linear show gets 8-bit files as RGBA too.
+            let coded = freemix.video.float_is_ycbcr(f.format.pixel)
+            assert coded == (clip.deep && clip.pixel.contains("10"))
+            let row: Vec<f32> = Vec.filled(c.width * 4, 0.0f32)
+            for i in 0..(if sideways { c.width } else { c.height }) {
+                let (x, y) = if sideways { (i, c.height / 2) } else { (c.width / 2, i) }
+                if coded {
+                    freemix.video.float_signal_row(f, y, f.format.color.range, .Left, mut row)?
+                    line.push(row[x * 4 + 2].to_f64())
+                } else {
+                    let at = (y * c.width + x) * 4
+                    line.push(f.data[at].to_f64() - f.data[at + 2].to_f64())
+                }
+            }
+            // Cr of pure red is 0.5 and of pure blue -0.0458 in Rec. 709.
+            let shift = if coded { edges_late(line, -0.0458, 0.5, clip.run is .Left | .Up, clip.zoom) } else { edges_late(line, -255.0, 255.0, clip.run is .Left | .Up, clip.zoom) }
+            std.sys.Stdio.eprintln("chroma siting ${clip.name}: ${f.format.pixel}, edges ${shift} pixels late")
+            if shift.abs() >= (if clip.loose { 1.05 } else { 0.05 }) { late.push(clip.name.clone()) }
+        }
+        assert late == Vec.new<str>()
+    } } }
+}
+
+priv fn sited_probe(pixel: str, location: str, turn: str = "") -> Streams {
+    let place = if location.is_empty() { "" } else { "chroma_location=${location}\n" }
+    parse_probe("index=0\ncodec_type=video\nwidth=1920\nheight=1080\nsample_aspect_ratio=1:1\npix_fmt=${pixel}\n${place}DISPOSITION:attached_pic=0\n${turn}", .None)
+}
+
+priv fn sited_chain(found: Streams, deep: bool) -> str fails { SourceError } {
+    let c = Canvas { width: 1920, height: 1080, rate: freemix.types.FPS_25, deep }
+    if turned_sideways(found.turn) { c = Canvas { width: 1080, height: 1920, rate: freemix.types.FPS_25, deep } }
+    let args = decode_args(SourceSpec { input: clips(["a.mov"], false), video: .Some(c) }, 0, Span { at_us: 0 }, true, false, 2, picture_of(found, c, .Missing))?
+    for i in 1..args.len() { if args[i - 1] == "-vf" { return args[i].clone() } }
+    ""
+}
+
+test "chroma siting: a clip's place is read from its probe and named to the scaler" {
+    for (pixel, location, across, down) in [
+        ("yuv420p", "left", 0u64, 128u64), ("yuv420p", "center", 128, 128), ("yuv420p10le", "topleft", 0, 0), ("nv12", "top", 128, 0),
+        ("p010le", "bottomleft", 0, 256), ("yuva420p", "bottom", 128, 256), ("yuv420p", "unspecified", 0, 128), ("yuv420p", "", 0, 128), ("yuvj420p", "unspecified", 128, 128),
+    ] { assert sited_probe(pixel, location).siting == (Siting { across: .Some(across), down: .Some(down) }) }
+    assert sited_probe("yuv422p10le", "unspecified").siting == (Siting { across: .Some(0), down: .None })
+    assert sited_probe("yuvj422p", "center").siting == (Siting { across: .Some(128), down: .None })
+    for pixel in ["yuv444p", "rgb24", "gbrp10le", "gray", "yuv411p", "pal8", ""] { assert !siting_known(sited_probe(pixel, "left").siting) }
+
+    // The scaler's quick way takes chroma for centred, so it is moved there first.
+    let quarter = "blend=c1_opacity=0.75:c2_opacity=0.75"
+    let left = sited_chain(sited_probe("yuv420p", "left"), false)?
+    assert left.contains(":start_time=0,split[ca][cb];[cb]crop=iw-2:ih-0:2:0:exact=1,pad=iw+2:ih+0:0:0,fillborders=right=2:mode=smear[cs];[ca][cs]${quarter},scale=iw*sar:ih:in_h_chr_pos=128:in_v_chr_pos=128:out_h_chr_pos=128:out_v_chr_pos=128,setsar=1,")
+    assert left.contains("decrease:in_h_chr_pos=128:in_v_chr_pos=128,format=rgba")
+    assert sited_chain(sited_probe("yuv420p", "topleft"), false)?.contains("crop=iw-2:ih-2:2:2:exact=1,pad=iw+2:ih+2:0:0,fillborders=right=2:bottom=2:mode=smear[cs]")
+    assert sited_chain(sited_probe("yuv420p", "bottomleft"), false)?.contains("crop=iw-2:ih-2:2:0:exact=1,pad=iw+2:ih+2:0:2,fillborders=right=2:top=2:mode=smear[cs]")
+    // Nothing to move, 4:2:2 (which is left where it is for its cost), or no quick way.
+    for (pixel, place) in [("yuvj420p", "center"), ("yuv420p", "center"), ("rgb24", ""), ("yuv444p", "left"), ("yuv422p", "left"), ("yuv420p10le", "left"), ("yuv422p10le", "")] {
+        assert !sited_chain(sited_probe(pixel, place), false)?.contains("blend")
+    }
+    // The scaler places the chroma where it scales anyway.
+    let small = sited_chain(sited_shape(1280, 720, 1, 1), false)?
+    assert !small.contains("blend") && small.contains("decrease:in_h_chr_pos=0:in_v_chr_pos=128,format=rgba")
+    // Squaring the pixels is scaling too, and what follows may be the quick way.
+    for wide in [sited_shape(1440, 1080, 4, 3), sited_shape(1920, 1080, 4, 3)] {
+        let chain = sited_chain(wide, false)?
+        assert !chain.contains("blend") && chain.contains("decrease:in_h_chr_pos=128:in_v_chr_pos=128,format=rgba")
+        assert chain.contains("scale=iw*sar:ih:in_h_chr_pos=0:in_v_chr_pos=128:out_h_chr_pos=128:out_v_chr_pos=128,setsar=1,")
+    }
+    // Bars are no scaling. `pad` cannot make an odd side.
+    for (w, h, moved) in [(1920u64, 800u64, true), (1440, 1080, true), (1920, 1079, false), (1919, 1080, false), (1440, 800, false)] {
+        assert sited_chain(sited_shape(w, h, 1, 1), false)?.contains("blend") == moved
+    }
+    // An 8-bit file comes as RGBA in a linear show as well.
+    assert sited_chain(sited_probe("yuv420p", "left"), true)?.contains("blend")
+    // A picture with chroma at full size is scaled as ever.
+    assert sited_chain(sited_probe("rgb24", ""), false)?.contains("scale=iw*sar:ih,setsar=1,scale=1920:1080:force_original_aspect_ratio=decrease,format=rgba")
+    // A stream says nothing before it is open. What carries it does, unless it can be a Motion JPEG camera.
+    for (url, sure) in [("srt://h:1", true), ("udp://h:1", true), ("rtmp://h/a/b", true), ("https://h/a.m3u8", true), ("http://h/video", false), ("rtsp://h/a", false)] {
+        let args = decode_args(SourceSpec { input: .Url(url.clone()), video: .Some(SMALL) }, 0, Span { at_us: 0 }, true, false)?
+        let fit = if sure { stream_picture(SMALL.width, SMALL.height) } else { "scale=iw*sar:ih,setsar=1,scale=" }
+        assert args.any { a => a.contains(":start_time=0,${fit}") && a.contains("chr_pos") == sure }
+        // A linear show asks for P010 first. The older FFmpeg have to be told there too.
+        let signal = url_signal(64)
+        signal.tight = .Some(.P010)
+        let deep = decode_args(SourceSpec { input: .Url(url.clone()), video: .Some(SMALL) }, 0, Span { at_us: 0 }, true, false, 2, Picture { deep: .Some(signal) })?
+        assert deep.any { a => a.contains("decrease:in_h_chr_pos=0:out_h_chr_pos=0:out_v_chr_pos=128,format=yuv420p10le,") == sure && a.contains("format=p010le") }
+        // It can be RGB too, whose colour no FFmpeg may move, whichever of the two makes it smaller.
+        assert deep.any { a => a.contains("scale=iw*sar:ih:flags=bicubic+full_chroma_inp:") && a.contains(":flags=bicubic+full_chroma_inp:force_original") } == sure
+    }
+}
+
+/// `sited_probe` of left-sited 4:2:0 with another size.
+priv fn sited_shape(width: u64, height: u64, num: u64, den: u64) -> Streams {
+    let out = sited_probe("yuv420p", "left")
+    out.width = width
+    out.height = height
+    out.sar_num = num
+    out.sar_den = den
+    out
+}
+
+test "chroma siting: a stream's colour edges are in place whatever its size and format, and full chroma is not touched" {
+    provide { Host, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } {
+        if !format_tools()? { return }
+        let dir = std.test.TempDir.with_prefix("fmsitedstream")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let out = std.path.join(std.test.TempDir.path(dir), "out.rgba")
+        // Stored size, shape of its pixels, and how much larger the canvas of 256 by 64 shows it.
+        let late: Vec<str> = []
+        for (name, stored, shape) in [("same", "256:64", "1"), ("letterbox", "256:48", "1"), ("narrow", "192:64", "4/3"), ("double", "512:128", "1"), ("half", "128:32", "1"), ("odd height", "256:63", "1"), ("thin", "768:64", "1/3")] {
+            for pixel in ["yuv420p", "yuvj420p", "yuv420p10le", "yuv422p", "yuv422p10le", "yuv444p", "yuv444p10le", "gbrp", "gbrp10le"] {
+                let range = if pixel.starts_with("yuvj") { "pc" } else { "tv" }
+                let down = if pixel.contains("420") { ":out_v_chr_pos=128" } else { "" }
+                let across = if pixel.contains("444") { "" } else { ":out_h_chr_pos=0" }
+                let coded = if pixel.starts_with("gbr") { ["", ""] } else { [":out_color_matrix=bt709:out_range=${range}${across}${down}", ",setparams=range=${range}:color_primaries=bt709:color_trc=bt709:colorspace=bt709"] }
+                // The bars are drawn in the canvas's size and then stored.
+                let source = "nullsrc=s=256x64:r=25:d=0.04,format=gbrp,geq=r='255*lt(mod(X,25),12)':g=0:b='255*gte(mod(X,25),12)',scale=${stored}:flags=bicubic,setsar=${shape},scale=flags=bilinear+full_chroma_inp${coded[0]},format=${pixel}${coded[1]}"
+                // What the reader of a linear show gets is made RGBA here, which moves nothing: its chroma is full by then.
+                for linear in [false, true] {
+                    let p = Picture { deep: if linear { .Some(url_signal(64)) } else { .None } }
+                    let chain = "${fit_filter(p, Canvas { width: 256, height: 64, rate: freemix.types.FPS_25, deep: linear }, true)}${layout_filter(p, "256:64")},format=rgba"
+                    let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", source.clone(), "-vf", chain, "-frames:v", "1", "-c:v", "rawvideo", "-f", "rawvideo", out.clone()]
+                    assert run("ffmpeg", args)?
+                    let data = std.sys.Fs.read(out)?
+                    assert data.len() == 256 * 64 * 4
+                    let line: Vec<f64> = []
+                    for x in 0..256u64 { let at = (32 * 256 + x) * 4; line.push(data[at].to_f64() - data[at + 2].to_f64()) }
+                    let shift = edges_late(line, -255.0, 255.0, false, 1)
+                    let show = if linear { "linear " } else { "" }
+                    std.sys.Stdio.eprintln("chroma siting ${show}stream ${name} ${pixel}: edges ${shift} pixels late")
+                    if shift.abs() >= 0.05 { late.push("${show}${name} ${pixel}") }
+                }
+            }
+        }
+        assert late == Vec.new<str>()
+        // Noise in 4:4:4 and RGB of the canvas's size comes out as it does without any of this.
+        for pixel in ["yuv444p", "gbrp", "yuv444p10le"] {
+            let seen: Vec<Vec<u8>> = []
+            for filter in [stream_picture(256, 64), "scale=iw*sar:ih,setsar=1,scale=256:64:force_original_aspect_ratio=decrease,"] {
+                assert run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=256x64:d=0.04,noise=alls=40:all_seed=7,format=${pixel}", "-vf", "${filter}format=rgba", "-frames:v", "1", "-c:v", "rawvideo", "-f", "rawvideo", out.clone()])?
+                seen.push(std.sys.Fs.read(out)?)
+            }
+            assert seen[0].len() == 256 * 64 * 4 && seen[0] == seen[1]
+        }
+    } }
+}
+
+test "chroma siting: the centre of a stream's chroma is named so that no FFmpeg moves full chroma" {
+    // FFmpeg 7.1 and from 9.0 on forgive a real place, so with those only the words tell.
+    let chain = stream_picture(256, 64)
+    assert chain.contains(":flags=bicubic+full_chroma_inp:in_h_chr_pos=0:out_h_chr_pos=-1,")
+    assert chain.ends_with("setsar=1,scale=in_h_chr_pos=-1,")
+    assert !chain.contains("chr_pos=128")
+}
+
+/// Red minus blue on the middle line of a picture whose left part is red and whose right part is blue, as a
+/// canvas of 256 by 64 shows it after `stream_picture`.
+priv fn stream_edge(pixel: str, out: str) -> Vec<f64> needs { freemix.process.Processes, std.sys.Fs, std.test.Asserts } fails { freemix.process.ProcError, std.sys.IoError } {
+    let place = if pixel.contains("444") { "" } else if pixel.contains("420") { ":out_h_chr_pos=0:out_v_chr_pos=128" } else { ":out_h_chr_pos=0" }
+    let source = "nullsrc=s=486x128:r=25:d=0.04,format=gbrp,geq=r='255*lt(X,240)':g=0:b='255*gte(X,240)',scale=flags=bilinear+full_chroma_inp:out_color_matrix=bt709:out_range=tv${place},format=${pixel},setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    assert run("ffmpeg", ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", source, "-vf",
+        "${stream_picture(256, 64)}format=rgba,pad=256:64:(ow-iw)/2:(oh-ih)/2:color=black@0", "-frames:v", "1", "-c:v", "rawvideo", "-f", "rawvideo", out.clone()])?
+    let data = std.sys.Fs.read(out)?
+    assert data.len() == 256 * 64 * 4
+    let line: Vec<f64> = []
+    for x in 0..256u64 { let at = (32 * 256 + x) * 4; line.push(data[at].to_f64() - data[at + 2].to_f64()) }
+    line
+}
+
+test "chroma siting: a stream that would be scaled to an odd width has its colour in place" {
+    provide { Host, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } {
+        if !format_tools()? { return }
+        let dir = std.test.TempDir.with_prefix("fmsitedodd")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let out = std.path.join(std.test.TempDir.path(dir), "out.rgba")
+        // 486 by 128 fits as 243 by 64. Full chroma shows where the edge is.
+        let whole = stream_edge("yuv444p", out)?
+        for pixel in ["yuv420p", "yuv420p10le", "yuv422p"] {
+            let seen = stream_edge(pixel, out)?
+            let missing = 0.0f64
+            for x in 100..154u64 { missing += whole[x] - seen[x] }
+            let shift = missing / -510.0
+            std.sys.Stdio.eprintln("chroma siting stream odd width ${pixel}: edge ${shift} pixels late")
+            assert shift.abs() < 0.05
+        }
+    } }
+}
+
+test "chroma siting: a turn takes the chroma along, and back" {
+    let s = Siting { across: .Some(0), down: .Some(128) }
+    for (turn, across, down) in [(Turn.None, 0u64, 128u64), (.FlipH, 256, 128), (.FlipV, 0, 128), (.Half, 256, 128), (.Clockwise, 128, 0), (.CounterClockwise, 128, 256), (.Transpose, 128, 0), (.AntiTranspose, 128, 256)] {
+        assert siting_turned(s, turn) == (Siting { across: .Some(across), down: .Some(down) })
+    }
+    let odd = Siting { across: .Some(0), down: .Some(256) }
+    for (turn, back) in [(Turn.FlipH, Turn.FlipH), (.FlipV, .FlipV), (.Half, .Half), (.Clockwise, .CounterClockwise), (.Transpose, .Transpose), (.AntiTranspose, .AntiTranspose)] {
+        assert siting_turned(siting_turned(odd, turn), back) == odd
+    }
+    let clockwise = "TAG:rotate=90\n"
+    assert sited_chain(sited_probe("yuv420p", "left", clockwise), false)?.contains("crop=iw-0:ih-2:0:2:exact=1,pad=iw+0:ih+2:0:0,fillborders=bottom=2:mode=smear[cs]")
+    // 4:2:2 becomes 4:4:4 before it is laid on its side.
+    let side = sited_chain(sited_probe("yuv422p10le", "unspecified", clockwise), true)?
+    assert side.starts_with("scale=in_h_chr_pos=0,transpose=clock,") && side.contains("decrease:out_h_chr_pos=0,format=yuv422p10le,")
+    // An angle that is no quarter turn leaves the chroma where only FFmpeg knows.
+    let odd_angle = picture_of(sited_probe("yuv420p", "left", matrix_text(1, 1, -1, 1)), SMALL, .Missing)
+    assert !siting_known(odd_angle.siting)
+}
+
+test "chroma siting: 10-bit 4:2:0 is moved to the left only when it lies elsewhere" {
+    let straight = sited_chain(sited_probe("yuv420p10le", "left"), true)?
+    assert !straight.contains("blend=") && straight.contains("in_h_chr_pos=0:in_v_chr_pos=128:out_h_chr_pos=0:out_v_chr_pos=128,format=yuv420p10le,")
+    let disc = sited_chain(sited_probe("yuv420p10le", "topleft"), true)?
+    // Down by half a line. The scaler is told that it lies in its place then.
+    assert disc.contains("setsar=1,format=yuv420p10le,split[ca][cb];[cb]crop=iw-0:ih-2:0:2:exact=1,pad=iw+0:ih+2:0:0,fillborders=bottom=2:mode=smear[cs];[ca][cs]${THREE_PARTS},scale=1920:1080:")
+    assert disc.contains("in_h_chr_pos=0:in_v_chr_pos=128:out_h_chr_pos=0:out_v_chr_pos=128,format=yuv420p10le,")
+    let half = sited_chain(sited_probe("yuv420p10le", "left", "TAG:rotate=180\n"), true)?
+    assert half.contains("crop=iw-2:ih-0:0:0:exact=1,pad=iw+2:ih+0:2:0,fillborders=left=2:mode=smear[cs];[ca][cs]${HALF_EACH},scale=1920:1080:")
+    // Two steps to the left and one down cannot be made in one.
+    let both = sited_chain(sited_probe("yuv420p10le", "bottomleft", "TAG:rotate=180\n"), true)?
+    assert both.split(THREE_PARTS).len() == 3 && !both.contains(HALF_EACH)
+    // What is scaled is moved by the scaler.
+    let found = sited_probe("yuv420p10le", "topleft")
+    let small = picture_of(found, Canvas { width: 1280, height: 720, rate: freemix.types.FPS_25, deep: true }, .Missing)
+    assert !small.fits && tight_seat(small).is_empty() && chroma_options(small, false).starts_with(":in_h_chr_pos=0:in_v_chr_pos=0:out_h_chr_pos=0:out_v_chr_pos=128")
+}
+
+test "chroma siting: 10-bit 4:2:2 is moved to the left only when it lies elsewhere" {
+    // 4:2:2 has a place across alone. On its side it has become 4:4:4 before.
+    let wide = sited_chain(sited_probe("yuv422p10le", "unspecified", "TAG:rotate=180\n"), true)?
+    assert wide.contains("setsar=1,format=yuv422p10le,split[ca][cb];[cb]crop=iw-2:ih-0:0:0:exact=1,pad=iw+2:ih+0:2:0,fillborders=left=2:mode=smear[cs];[ca][cs]${HALF_EACH},scale=1920:1080:")
+    assert wide.contains("decrease:in_h_chr_pos=0:out_h_chr_pos=0,format=yuv422p10le,")
+    assert sited_chain(sited_probe("yuv422p10le", "center"), true)?.contains("fillborders=left=2:mode=smear[cs];[ca][cs]${THREE_PARTS},scale=1920:1080:")
+    // On the left already: nothing but what the scaler is told.
+    let plain = sited_chain(sited_probe("yuv422p10le", "unspecified"), true)?
+    assert plain.contains("scale=iw*sar:ih:in_h_chr_pos=0:out_h_chr_pos=0,setsar=1,scale=1920:1080:force_original_aspect_ratio=decrease:in_h_chr_pos=0:out_h_chr_pos=0,format=yuv422p10le,")
+    for turn in ["", "TAG:rotate=90\n"] { assert !sited_chain(sited_probe("yuv422p10le", "unspecified", turn), true)?.contains("blend=") }
+}
+
+test "chroma siting: an FFmpeg without a filter that the show needs is a missing tool, not bad media" {
+    assert classify("[AVFilterGraph @ 0x1] No such filter: 'blend'\nError opening output files: Filter not found", 8) == .MissingTool
+}
+
+test "chroma siting: only FFmpeg itself can say that a filter is missing, not the address of a playlist's segment" {
+    // Opened, and lost later, so the whole log is judged.
+    let segment = "[hls @ 0x3] Failed to open segment 5 of playlist 0: http://h/No such filter: 'blend'.ts\n"
+    // What FFmpeg 7.1 printed for a filter that it does not have.
+    let missing = "[AVFilterGraph @ 0x3] No such filter: 'blend'\nError opening output file pipe:1.\nError opening output files: Filter not found\n"
+    let url = "http://h/a.m3u8"
+    let guess = judge_url(segment, 1, url)
+    assert guess.error == .MissingTool && !guess.sure
+    let certain = judge_url("${segment}${missing}", 8, url)
+    assert certain.error == .MissingTool && certain.sure
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = Sources.open(url_spec(url))?
+        wide_later(1)
+        assert told(id, segment, 1)? == .Recovering { attempt: 1, error: .MissingTool }
+        // It is asked again, but seldom.
+        wide_later(REFUSED_BACK_MS - 1)
+        assert ScreenScript.live() == 0
+        wide_later(1)
+        assert ScreenScript.live() == 1
+        // Trying again gives this FFmpeg no filter.
+        assert told(id, missing, 8)? == .Failed { error: .MissingTool }
+        wide_later(3_600_000)
+        assert ScreenScript.live() == 0
+        Sources.close(id)?
+    } }
+}

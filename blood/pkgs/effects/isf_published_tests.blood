@@ -1,0 +1,122 @@
+namespace freemix.effects
+
+// The forms that published files have. The headers here are our own.
+
+priv fn pub_plan(header: str) -> IsfPlan fails { IsfIssue } { parse_isf("/*${header}*/\nvoid main() {}", 320, 180)? }
+
+priv fn pub_refusal(header: str) -> Option<IsfIssue> { (try pub_plan(header)).err() }
+
+test "ISF published: a flag starts with 0, 1, 0.0 or 1.0 as with false or true" {
+    let plan = pub_plan(r#"{"ISFVSN":"2","INPUTS":[
+ {"NAME":"a","TYPE":"bool","DEFAULT":0},{"NAME":"b","TYPE":"bool","DEFAULT":1},
+ {"NAME":"c","TYPE":"bool","DEFAULT":0.0},{"NAME":"d","TYPE":"bool","DEFAULT":1.0,"MIN":0,"MAX":1},
+ {"NAME":"e","TYPE":"bool","DEFAULT":true}]}"#)?
+    for (i, on) in [(0u64, false), (1u64, true), (2u64, false), (3u64, true), (4u64, true)] {
+        assert plan.inputs[i].kind == .Bool { initial: .Some(on) }
+    }
+    assert plan.ignored == ["MIN (line 3)", "MAX (line 3)"]
+    for bad in ["2", "-1", "0.5", "\"1\"", "[1]"] {
+        let why = pub_refusal("{\"ISFVSN\":\"2\",\n\"INPUTS\":[{\"NAME\":\"a\",\"TYPE\":\"bool\",\"DEFAULT\":${bad}}]}")
+        assert why is .Some(IsfIssue { line: 2, problem: .Invalid, .. })
+    }
+}
+
+test "ISF published: fields without effect are listed with their lines and refuse nothing" {
+    let plan = pub_plan(r#"{"ISFVSN":"2","VSN":"3","KEYWORDS":["wash"],
+ "DESCRIPTION":"one","DESCRIPTION":"two",
+ "INPUTS":[{"NAME":"src","TYPE":"image","DEFAULT":"none"},
+  {"NAME":"tone","TYPE":"float","IDENTITY":0.0,"UNIT":"stop"},{"NAME":"kind","TYPE":"long","VALUES":[1,1],"LABELS":["a","b"],"IDENTITY":1}],
+ "PASSES":[{"TARGET":"halved","DESCRIPTION":"small",
+  "NOTE":1},{"DESCRIPTION":"output","FLOAT":true}],
+ "IMPORTED":{"card":{"PATH":"card.png",
+  "SIZE":4}}}"#)?
+    assert plan.ignored == ["KEYWORDS (line 1)", "DEFAULT (line 3)", "UNIT (line 4)", "NOTE (line 6)", "SIZE (line 8)"]
+    assert plan.inputs.len() == 3 && plan.inputs[2].kind is .Long { values, .. } && values == [1, 1]
+    // It has no target of its own, so a kind of storage says nothing.
+    assert plan.passes.len() == 2 && !plan.passes[1].floating && plan.targets() == 1
+    // A field that decides something may not be there twice.
+    for bad in ["\"ISFVSN\":\"2\"", "\"INPUTS\":[]", "\"PASSES\":[{},{}]"] {
+        assert pub_refusal("{\"ISFVSN\":\"2\",\"INPUTS\":[],\"PASSES\":[{}],\n${bad}}") is .Some(IsfIssue { line: 2, .. })
+    }
+    assert pub_refusal(r#"{"ISFVSN":"2","INPUTS":[{"NAME":"a","TYPE":"float",
+ "TYPE":"bool"}]}"#) is .Some(IsfIssue { line: 2, problem: .Invalid, .. })
+}
+
+test "ISF published: a long list of unknown fields is cut and still valid for the inventory" {
+    let more = ""
+    for i in 0..40 { more.push(",\"FIELD${i}\":1") }
+    let plan = pub_plan("{\"ISFVSN\":\"2\"${more}}")?
+    assert plan.ignored.len() == MAX_ISF_IGNORED && plan.ignored[31] == "FIELD31 (line 1)"
+    let info = FxInfo { format: "ISF", name: "a.fs", id: "", version: "2", role: "source", ignored: plan.ignored.clone() }
+    assert info.valid() && std.json.decode<FxInfo>(std.json.encode(info))? == info
+    info.ignored.push("one more")
+    assert !info.valid()
+    let long = ""
+    for _ in 0..96 { long.push("x") }
+    info.ignored = [long.clone()]
+    assert info.valid()
+    info.ignored = ["${long}x"]
+    assert !info.valid()
+}
+
+test "ISF published: every version 2 is taken, and a file without one is named as ISF 1" {
+    for version in ["\"2\"", "\"2.0\"", "\"2.1.1\"", "2", "2.0"] { assert pub_plan("{\"ISFVSN\":${version}}")?.passes.len() == 1 }
+    for version in ["\"1\"", "\"3\"", "\"20\"", "\"2.\"", "\"2.x\"", "1", "true"] {
+        assert pub_refusal("{\"ISFVSN\":${version}}") is .Some(IsfIssue { line: 1, .. })
+    }
+    assert pub_refusal("{\"INPUTS\":[]}") is .Some(IsfIssue { problem: .Unsupported, detail, .. }) && detail.contains("ISF 1 file")
+}
+
+test "ISF published: a last pass with a target keeps it beside the output" {
+    let plan = pub_plan(r#"{"ISFVSN":"2","PASSES":[{"TARGET":"tone"},{"TARGET":"history","PERSISTENT":1,"FLOAT":2.5}]}"#)?
+    let size = 320u64 * 180
+    assert plan.targets() == 2 && plan.passes[1].persistent && plan.passes[1].floating
+    // Both sides of the feedback in 16 bytes a pixel, the first pass and the output in 4.
+    assert plan.target_bytes == size * 4 + size * 32 + size * 4
+    // It reads its own picture of the frame before.
+    assert plan.passes[1].previous == [1u64] && plan.passes[1].current == [0u64]
+    let half = pub_plan(r#"{"ISFVSN":"2","PASSES":[{"TARGET":"shrunk","WIDTH":"$WIDTH/2","HEIGHT":"$HEIGHT/2"}]}"#)?
+    assert half.passes[0].width == 160 && half.passes[0].height == 90 && half.target_bytes == 160 * 90 * 4 + size * 4
+    // Without a target there is nothing to have another size.
+    assert pub_refusal(r#"{"ISFVSN":"2","PASSES":[{"TARGET":"a"},
+ {"WIDTH":100}]}"#) is .Some(IsfIssue { line: 2, problem: .Unsupported, .. })
+}
+
+test "ISF published: the output counts for the memory of a last pass that changes its size" {
+    let text = r#"/*{"ISFVSN":"2","INPUTS":[{"NAME":"k","TYPE":"float","DEFAULT":0.1}],
+ "PASSES":[{"TARGET":"big","WIDTH":"$WIDTH * $k","FLOAT":true}]}*/ void main() {}"#
+    let plan = parse_isf(text, 2816, 2816)?
+    // 121 MiB for the pass alone are allowed. With 30 MiB for the output they are not.
+    let full = plan.uniforms([FxValue { index: 0, value: 1.0 }])?
+    assert (try plan.sizes(full)) is .Err(IsfIssue { line: 2, problem: .Limit, .. })
+    assert plan.sizes(plan.uniforms([FxValue { index: 0, value: 0.5 }])?)?[0] == (1408u64, 2816u64)
+}
+
+test "ISF published: the names of the vertex shader's own functions are not for inputs" {
+    for name in ["isf_vertShaderInit", "vv_vertShaderInit", "vv_FragNormCoord"] {
+        assert pub_refusal("{\"ISFVSN\":\"2\",\n\"INPUTS\":[{\"NAME\":\"${name}\",\"TYPE\":\"event\"}]}") is .Some(IsfIssue { line: 2, .. })
+    }
+}
+
+test "effects: the vertex shader beside an approved ISF file is approved with it, by its name only" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/fx")?
+        for leaf in ["wash.fs", "wash.so", "wipe.isf", "other.vs", "real.vs"] { std.sys.Fs.write_atomic("/fx/${leaf}", b"first")? }
+        let alone = grant_effect("/fx", "wash.fs")?
+        assert alone.vertex.is_none()
+        std.sys.Fs.write_atomic("/fx/wash.vs", b"corner")?
+        let both = grant_effect("/fx", "wash.fs")?
+        assert both.vertex is .Some(file) && file.path == "/fx/wash.vs" && both != alone
+        // A native plug-in has none.
+        assert grant_effect("/fx", "wash.so")?.vertex.is_none()
+        std.sys.Fs.write_atomic("/fx/wash.vs", b"corners")?
+        assert grant_effect("/fx", "wash.fs")? != both
+        std.sys.Fs.write_atomic("/fx/wash.vs", Vec.zeroed_u8(ISF_SOURCE_BYTES + 1))?
+        assert (try grant_effect("/fx", "wash.fs")) is .Err(.Refused { .. })
+        std.sys.Fs.remove("/fx/wash.vs")?
+        assert grant_effect("/fx", "wash.fs")? == alone
+        // A link could name any file.
+        std.sys.Fs.symlink("/fx/real.vs", "/fx/wipe.vs")?
+        assert (try grant_effect("/fx", "wipe.isf")) is .Err(.Refused { .. })
+    }
+}

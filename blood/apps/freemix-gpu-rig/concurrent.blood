@@ -28,7 +28,7 @@ priv struct CpuFrame { ticket: freemix.gpu_client.Ticket, pixels: Vec<u8> }
 
 priv fn draw_shadow(h: Handoff, t: Trial, n: u64) -> CpuFrame needs { std.sys.Clock } fails { Failure } {
     let c = t.canvas
-    let inputs = [source(c, n + t.show, true), source(c, n + 17, false)]
+    let inputs = [source(c, n + t.show, true), inset_source(c, n + 17)]
     let plan = c.plan(freemix.gpu_job.Overlay {
         x: (n % 18 + 1).to_u32(), y: (n % 12 + 2).to_u32(), opacity: (3000 + 109 * n).to_u32(), smooth: false
     })

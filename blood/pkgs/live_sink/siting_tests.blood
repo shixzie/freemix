@@ -1,0 +1,126 @@
+namespace freemix.live_sink
+
+// Where the chroma of an encoded picture sits, measured as a player sees it. A player reads a stream that says
+// nothing as left-sited (H.264 and HEVC, E.2.1: `chroma_sample_loc_type` is taken as 0; 4:2:2 has no other
+// place): sample k belongs to column 2k, and the column after it lies midway to sample k + 1.
+
+priv const SITED_W: u64 = 256
+priv const SITED_H: u64 = 128
+
+/// Red and blue bars whose edges stand on even and on odd columns in turn.
+priv fn sited_red(x: u64) -> bool { x % 25 < 12 }
+
+priv fn sited_frame() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..SITED_H {
+        for x in 0..SITED_W { if sited_red(x) { out.push_bytes([255u8, 0, 0, 0]) } else { out.push_bytes([0u8, 0, 255, 0]) } }
+    }
+    out
+}
+
+priv fn sited_ideal(x: u64, zoom: u64) -> f64 { if sited_red(x / zoom) { 240.0 } else { 118.0 } }
+
+/// Cr of column `x` as a player makes it of left-sited samples.
+priv fn sited_seen(cr: [u8], x: u64) -> f64 {
+    let a = cr[x / 2].to_f64()
+    if x % 2 == 0 { a } else { (a + cr[x / 2 + 1].to_f64()) / 2.0 }
+}
+
+/// How far to the right of the source's edges the player sees those of Cr, in luma columns of the encoded
+/// picture, which is `zoom` times as wide. An edge between a and b that lies late by s leaves s * (b - a) too
+/// little in the sum of the columns around it.
+priv fn sited_shift(cr: [u8], zoom: u64) -> f64 {
+    let (total, edges) = (0.0f64, 0.0f64)
+    for x in 8..SITED_W * zoom - 8 {
+        let step = sited_ideal(x, zoom) - sited_ideal(x - 1, zoom)
+        if step == 0.0 { continue }
+        let missing = 0.0f64
+        for i in x - 5..x + 5 { missing += sited_ideal(i, zoom) - sited_seen(cr, i) }
+        total += missing / step
+        edges += 1.0
+    }
+    total / edges
+}
+
+test "chroma siting: what is recorded shows every colour edge where the show has it" {
+    provide { HostRig, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let caps = Sinks.probe()?
+        let tmp = std.test.TempDir.with_prefix("fmsited")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let frame = sited_frame()
+        let late: Vec<str> = []
+        for (encoder, zoom, container) in [
+            (SinkEncoder.X264, 1u64, SinkContainer.Mp4), (.X264, 2, .Mkv), (.X265, 1, .Mp4), (.X265, 2, .Mkv),
+            (.Ffv1Yuv422, 1, .Mkv), (.DnxhrHq, 1, .Mkv), (.Mpeg2Yuv422, 1, .Mkv),
+        ] {
+            if !caps.has_encoder(encoder) { continue }
+            let path = "${std.test.TempDir.path(tmp)}/${encoder.codec().token()}-${zoom}.${muxer_name(container)}"
+            let spec = spec_for(.File { path: path.clone(), container, wav: .None })
+            spec.width = SITED_W
+            spec.height = SITED_H
+            spec.encoder = encoder
+            spec.video_kbps = 20_000
+            if zoom != 1 { spec.picture = .Some(SinkPicture { width: SITED_W * zoom, height: SITED_H * zoom }) }
+            let h = Sinks.open(spec)?
+            for n in 0..6u64 {
+                for _ in 0..2000 {
+                    if Sinks.status(h)?.queued_frames < 4 { break }
+                    Sinks.pump(5000)?
+                }
+                assert Sinks.push(h, frame, audio_of(n).view_of())? == .Queued
+            }
+            Sinks.stop(h)?
+            let report = finish(h)?
+            assert report.log == "" && report.status.phase == .Finished
+            let (w, h) = (SITED_W * zoom, SITED_H * zoom)
+            // The stored samples, which nothing has moved.
+            let half = encoder.codec().editing()
+            let (pixel, rows) = if half { ("yuv422p", h) } else { ("yuv420p", h / 2) }
+            let raw = tool("ffmpeg", ["-nostdin", "-loglevel", "error", "-i", path.clone(), "-map", "0:v", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", pixel, "pipe:1"])?
+            assert raw.len() == w * h + w * rows
+            let row = w * h + w / 2 * rows + rows / 2 * (w / 2)
+            let cr = raw[row..row + w / 2]
+            let shift = sited_shift(cr, zoom)
+            std.sys.Stdio.eprintln("chroma siting ${encoder.codec().token()} x${zoom}: edges ${shift} columns late; Cr around column ${50 * zoom}: ${cr[25 * zoom - 4..25 * zoom + 4].to_vec()}")
+            if shift.abs() >= 0.1 { late.push("${encoder.codec().token()} x${zoom}") }
+            // As plain words: in CSV, FFmpeg up to 8.1 adds a comma for MPEG-2, whose stream has side data.
+            let said = text_of(tool("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=chroma_location", "-of", "default=nw=1:nk=1", path])?)
+            // Only a Matroska file of a new FFmpeg says it for the editing formats; MPEG-2 without it reads `topleft`.
+            assert said.trim() == "left" || half && (said.trim() == "topleft" || said.trim() == "unspecified")
+        }
+        assert late == Vec.new<str>()
+    } } }
+}
+
+test "chroma siting: every 8-bit 4:2:0 output names left siting, whatever its size, target and device" {
+    let sited = ":out_h_chr_pos=0:out_v_chr_pos=128,format="
+    for picture in [Option<SinkPicture>.None, .Some(SinkPicture { width: 1280, height: 720 }), .Some(SinkPicture { width: 1080, height: 1920, fit: .Fill }), .Some(SinkPicture { width: 1080, height: 1080 })] {
+        for encoder in [SinkEncoder.X264, .X265] {
+            for a in [SinkAcceleration.Software, .Nvenc, .Qsv, .Vaapi, .Amf, .VideoToolbox] {
+                let spec = pic_spec(picture, encoder)
+                spec.acceleration = a
+                let args = sink_args(spec, .None)?
+                let pixel = if a == .Software { "yuv420p" } else { "nv12" }
+                assert pic_after(args, "-vf").contains("${sited}${pixel},")
+                // x265 alone can write what it is.
+                assert pic_after(args, "-x265-params").contains(":chromaloc=0") == (encoder == .X265 && a == .Software)
+            }
+        }
+    }
+    let rung = spec_for(.Hls { dir: "/rec/hls", seconds: 1, window: 6 })
+    rung.rung = .Some(SinkRung {})
+    assert pic_after(sink_args(rung, .None)?, "-vf").contains(sited)
+    // 4:2:2 has a place across only.
+    for encoder in EDIT_ENCODERS {
+        let args = sink_args(edit_mkv(encoder), .None)?
+        assert pic_after(args, "-vf").contains(":out_h_chr_pos=0,format=yuv422p,") && has_pair(args, "-chroma_sample_location", "left")
+    }
+    // RGB has no chroma to place, and P010 comes left-sited from the show.
+    let whole = pic_spec(.None, .Ffv1)
+    whole.target = .File { path: "/tmp/a.mkv", container: .Mkv, wav: .None }
+    let plain = sink_args(whole, .None)?
+    assert !pic_after(plain, "-vf").contains("chr_pos") && !plain.contains("-chroma_sample_location")
+    let deep = sink_args(deep_spec(.X265, .Hlg), .None)?
+    assert !pic_after(deep, "-vf").contains("chr_pos") && pic_after(deep, "-x265-params").contains(":chromaloc=0")
+}

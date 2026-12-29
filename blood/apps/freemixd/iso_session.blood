@@ -151,7 +151,7 @@ priv fn session_path(path: str) -> str needs { std.sys.Fs } { iso_real_path(path
 
 priv fn session_video(spec: freemix.live_sink.SinkSpec) -> freemix.record.SessionVideo {
     let (width, height) = spec.encoded_size()
-    let codec = if spec.encoder.codec().editing() { spec.encoder.name() } else { spec.encoder.codec().token() }
+    let codec = if spec.encoder.codec().editing() { spec.encoder.stream_name() } else { spec.encoder.codec().token() }
     freemix.record.SessionVideo { codec, width, height }
 }
 

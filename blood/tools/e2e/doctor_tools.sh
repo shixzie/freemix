@@ -1,15 +1,13 @@
 #!/bin/sh
 # What `freemix-cli doctor` says of other programs: first of the real ones, all installed, then of each one
 # crippled on purpose, by its stable words. The last part asks the same as an agent does.
-# Needs freemix-cli, freemixd and freemix-desktop in $FM_BIN, root, and the network for packages.
+# Needs freemix-cli, freemixd and freemix-desktop in $FM_BIN, and root.
 . tools/e2e/lib.sh
 [ "$(id -u)" = 0 ] || fail "needs root"
 umask 022
 if ! command -v chromium >/dev/null || ! command -v soffice >/dev/null || ! command -v pdftoppm >/dev/null || ! command -v pipewire >/dev/null || ! command -v wireplumber >/dev/null || ! command -v fc-list >/dev/null ||
     ! command -v dbus-run-session >/dev/null || ! command -v runuser >/dev/null || [ -z "$(fc-list :lang=ja family)" ] || [ -z "$(fc-list :lang=hi family)" ] || [ -z "$(fc-list :lang=und-zsye family)" ]; then
-    apt-get update -qq >/dev/null 2>&1 || true
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends chromium libreoffice-impress poppler-utils pipewire wireplumber fontconfig dbus dbus-x11 util-linux \
-        fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji >"$FM_WORK/apt" 2>&1 || { tail -5 "$FM_WORK/apt"; fail "cannot install what doctor looks at"; }
+    lacks_packages chromium libreoffice-impress poppler-utils pipewire wireplumber fontconfig dbus dbus-x11 util-linux fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji
 fi
 need ffmpeg ffprobe chromium soffice pdftoppm pipewire fc-list dbus-run-session runuser python3 unshare mount
 need_binary freemix-cli
@@ -106,7 +104,8 @@ fake unshare 'echo "unshare: Operation not permitted" >&2; exit 1'
 fake fc-list 'case "$1" in :lang=ar | :lang=ja) ;; *) exec /usr/bin/fc-list "$@" ;; esac'
 look
 finds slides.office silent warning
-finds slides.wall blocked warning
+# Our own filter takes the place of the namespaces.
+finds slides.wall ok ok
 finds fonts.ar lacks warning
 finds fonts.ja lacks warning
 fake fc-list 'exit 1'
@@ -114,7 +113,7 @@ look
 finds fonts missing warning
 clear_fakes
 TRY_PATH=$PLAIN
-pass "a broken LibreOffice, forbidden namespaces and missing fonts are found"
+pass "a broken LibreOffice and missing fonts are found, and forbidden namespaces do not open the network to converters"
 
 # ---- Chromium lies at fixed places, so the stand-in is mounted over it, for doctor only
 PLACES=$(sed -n '/const CHROMIUM_PLACES/,/\]$/p' pkgs/browser/*.blood | grep -o '"/[^"]*"' | tr -d '"' | sort -u)

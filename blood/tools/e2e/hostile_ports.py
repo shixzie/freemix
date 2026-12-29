@@ -40,7 +40,8 @@ def bend(r, data, start=0):
 
 
 class Show:
-    def __init__(self):
+    def __init__(self, more=(), known=None):
+        """`more` are further words for the daemon, `known` further variables."""
         self.port = {n: free() for n in ("web", "control", "vmix", "vmixhttp", "status", "lan", "omt", "rtmp")}
         self.port.update(rtc=free(socket.SOCK_DGRAM), osc=free(socket.SOCK_DGRAM))
         self.keys = {role: secrets.token_hex(32) for role in ("OPERATOR", "VIEWER", "ADMIN")}
@@ -56,8 +57,9 @@ class Show:
                  "--record-program", self.record, "--record-on-start"]
         if "rtmp" in DOORS:
             words += ["--rtmp-publishers", WORK + "/rtmp.json"]
+        words += more
         self.log = open(WORK + "/daemon.log", "wb")
-        self.child = subprocess.Popen(words, stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log, env=dict(env, **{"FREEMIX_%s_TOKEN" % k: v for k, v in self.keys.items()}))
+        self.child = subprocess.Popen(words, stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log, env=dict(env, **(known or {}), **{"FREEMIX_%s_TOKEN" % k: v for k, v in self.keys.items()}))
         self.link, end = None, time.monotonic() + 60
         while True:
             try:

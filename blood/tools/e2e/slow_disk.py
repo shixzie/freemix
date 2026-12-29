@@ -1,6 +1,7 @@
 """The runs behind slow_disk.sh. Linux only.
 
 usage: slow_disk.py DAEMON SHIM WORK SECONDS CASE...     CASE = healthy|evenUS|sync|blink|all|recsync|recall|killed : edits per second : cuts per second [: calls per second]
+                                                         or web
 
 `sync` holds every sync of the project's files for 2 s, once every 5 s; `blink` for 200 ms, once every second.
 `even1000` makes each of them 1000 us longer and nothing else: with WORK in memory, a disk that is as fast in every run. `all` also holds writes, renames and creating
@@ -11,13 +12,15 @@ waits 100 ms for its answer. Above 50, journal_busy refusals are measured separa
 Other faults, such as missing answers, fail at any rate. `calls` adds two callers who get one answer each time, one over the vMix HTTP
 API and one over vMix TCP. Their answer polls cannot buy a second wait on top of the shared frame budget. The run fails if
 one such poll costs more than a quarter frame, if the daemon skips a frame, if it counts different unknown outcomes, or if a command that was
-accepted or left unknown is missing when the project reopens. The shim must actually stall a project write in the
+accepted or left unknown is missing when the project reopens. `web` adds an input on the Inputs page while one sync of 2 s holds the
+project: the page must say that nobody confirmed it, its link must lead back to the list with the input on it, and the same form sent again
+must be refused as a conflict and add nothing. The shim must actually stall a project write in the
 sync, blink and all caller cases. `killed` kills the daemon at a random moment and opens the
 project again: every accepted command must be there, and no more than one queue of others. Frame counters come from
 StatisticsRequest on the release daemon. Detailed per-tick timings are optional for instrumented builds. What a preload cannot model: a kernel that stalls inside other calls (reads, stat,
 memory reclaim), a slow device under the recording, and the order in which a real disk loses what was not synced.
 """
-import collections, json, mmap, os, random, re, secrets, shutil, signal, socket, struct, subprocess, sys, threading, time, urllib.request
+import collections, html, http.client, json, mmap, os, random, re, secrets, shutil, signal, socket, struct, subprocess, sys, threading, time, urllib.parse, urllib.request
 
 DAEMON, SHIM, WORK, SECONDS, CASES = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), sys.argv[5:]
 FPS, STALL, EVERY = 30, 2.0, 5.0
@@ -51,7 +54,7 @@ class Client:
         self.s.sendall(("Bearer %s\r\n" % KEY).encode())
         self.last = []
         self.sent, self.took, self.words, self.gone = {}, {}, collections.Counter(), None
-        self.ready, self.page, self.top = threading.Event(), None, 0
+        self.ready, self.page, self.top, self.access = threading.Event(), None, 0, None
         self.say({"Handshake": {"0": {"protocol": VERSION, "build": "0.1.0", "client_type": "Cli", "desired_role": "Admin", "resume_cursor": None}}})
         threading.Thread(target=self.read, daemon=True).start()
         if not self.ready.wait(5): raise SystemExit("FAIL no handshake: %s" % self.gone)
@@ -77,6 +80,7 @@ class Client:
                     self.say({"HeartbeatAcknowledgement": {"0": {"server": beat["server"], "heartbeat_sequence": beat["sequence"], "received_at_ms": int(time.time() * 1000)}}})
                     continue
                 if b"tatistics" in raw[:80]: self.page = raw
+                if b"WebAccess" in raw[:80]: self.access = raw
                 if b"ommandResult" not in raw[:80] and b"command_result" not in raw[:80]: continue
                 m = re.search(rb'"id":"([^"]+)"', raw)
                 if not m or m.group(1) not in self.sent: continue
@@ -136,6 +140,72 @@ class Caller(threading.Thread):
             time.sleep(max(0, at - time.monotonic()))
 
 
+def web(case, port, gate, desk):
+    """One form of the Inputs page on a project whose disk stands still, as a browser without a script sends it."""
+    jar, faults = {}, []
+
+    def check(what, good, seen):
+        print("   web: %s: %s" % (what, "yes" if good else "NO, " + str(seen)[:600]))
+        if not good: faults.append("%s: %s: %s" % (case, what, str(seen)[:600]))
+
+    def fetch(method, path, form=None):
+        link = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        link.request(method, path, urllib.parse.urlencode(form) if form else None, {"Cookie": "; ".join("%s=%s" % c for c in jar.items()),
+            "Origin": "http://127.0.0.1:%d" % port, "Content-Type": "application/x-www-form-urlencoded"})
+        answer = link.getresponse()
+        for line in answer.headers.get_all("Set-Cookie") or []:
+            name, value = line.split(";", 1)[0].split("=", 1)
+            jar[name] = value
+        body = answer.read().decode()
+        link.close()
+        return answer.status, body
+
+    # Only a paired device can have the role that may add inputs: the pages take no key of an administrator.
+    desk.say({"WebAccessRequest": {"0": {"request_id": "pair", "action": {"Pair": {"role": "Graphics"}}}}})
+    until = time.monotonic() + 5
+    while desk.access is None and time.monotonic() < until: time.sleep(0.02)
+    offer = re.search(rb'"link_code":"([^"]+)"', desk.access or b"")
+    if not offer:
+        check("a device can be paired", False, desk.access)
+        bad.extend(faults); return
+    rows = lambda page: re.findall(r"id='input-(\d+)'", page)
+    word = re.search(r"name='csrf' value='([0-9a-f]+)'", fetch("GET", "/inputs?lang=en")[1])
+    code, page = fetch("POST", "/login", {"csrf": word.group(1) if word else "", "page": "/inputs", "code": offer.group(1).decode(), "name": "slow disk"})
+    if code not in (302, 303):
+        check("the device signs in", False, (code, re.findall("<h1>(.*?)</h1>", page)))
+        bad.extend(faults); return
+    code, page = fetch("GET", "/inputs?lang=en")
+    adder = re.search(r"id='input-new'.*?</form>", page, re.S)
+    if not adder:
+        check("the Inputs page offers a new input", False, (code, page))
+        bad.extend(faults); return
+    before, name = rows(page), "Late %s" % secrets.token_hex(4)
+    form = {html.unescape(k): html.unescape(v) for k, v in re.findall(r"<input type='hidden' name='([^']*)' value='([^']*)'>", adder.group(0))}
+    form.update(op="input-add", source="bars", name=name)
+    gate[8:16] = struct.pack("=Q", 1)
+    gate[0:8] = struct.pack("=Q", int((time.monotonic() + STALL) * 1e9))
+    sent = time.monotonic()
+    code, told = fetch("POST", "/action?lang=en", form)
+    check("the answer comes while the disk stands still, and is 503", code == 503 and time.monotonic() - sent < STALL / 2, (code, time.monotonic() - sent, told))
+    check("it says that nobody confirmed the change", "<h1>The show did not confirm this. Look before you repeat it.</h1>" in told, told)
+    check("it does not ask for a repeat", "Try again later" not in told, told)
+    back = [html.unescape(x) for x in re.findall(r"<a href='([^']*)'", told)]
+    check("its link leads to the Inputs page", len(back) == 1 and urllib.parse.urlsplit(back[0]).path == "/inputs", back)
+    if len(back) == 1:
+        until = time.monotonic() + STALL + 5
+        while True:
+            code, page = fetch("GET", back[0])
+            if name in page or time.monotonic() > until: break
+            time.sleep(0.1)
+        after = rows(page)
+        check("the new input is there once the disk is back", code == 200 and name in page and len(after) == len(before) + 1, (code, before, after))
+        code, told = fetch("POST", "/action?lang=en", form)
+        check("the same form sent again is a conflict", code == 409, (code, told))
+        code, page = fetch("GET", back[0])
+        check("and adds no input", code == 200 and rows(page) == after, (code, after, rows(page)))
+    bad.extend(faults)
+
+
 def cpu():
     """What the machine's owner took from it so far, and all time, in ticks."""
     t = [int(x) for x in open("/proc/stat").readline().split()[1:9]]
@@ -143,7 +213,7 @@ def cpu():
 
 
 def run(case):
-    disk, edits, cuts, calls = (case.split(":") + ["0"])[:4]
+    disk, edits, cuts, calls = (case.split(":") + ["0"] * 3)[:4]
     edits, cuts, calls = float(edits), float(cuts), float(calls)
     d = "%s/%s" % (WORK, case.replace(":", "-"))
     shutil.rmtree(d, ignore_errors=True)
@@ -152,13 +222,13 @@ def run(case):
     with open(d + "/gate", "wb") as f: f.write(bytes(16))
     f = open(d + "/gate", "r+b")
     gate = mmap.mmap(f.fileno(), 16)
-    http, control, vmix, vmixhttp = ports(4)
+    http_port, control, vmix, vmixhttp = ports(4)
     stall, every = (0.2, 1.0) if disk == "blink" else (STALL, EVERY)
     env = dict(os.environ, HOME=d + "/home", FREEMIX_OPERATOR_TOKEN=DESK_KEY, FREEMIX_VIEWER_TOKEN=secrets.token_hex(32), FREEMIX_ADMIN_TOKEN=KEY)
-    subprocess.run([DAEMON, "serve", root, "--port", str(http), "--control-listen", "127.0.0.1:%d" % control, "--once"], env=env, check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=open(d + "/warm", "w"))
+    subprocess.run([DAEMON, "serve", root, "--port", str(http_port), "--control-listen", "127.0.0.1:%d" % control, "--once"], env=env, check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=open(d + "/warm", "w"))
     env.update(LD_PRELOAD=SHIM, SLOW_ROOT=d + "/rec" if disk.startswith("rec") else root, SLOW_SEE=d, SLOW_GATE=d + "/gate", SLOW_LOG=d + "/calls", SLOW_EVEN=disk[4:] if disk.startswith("even") else "0")
     log = open(d + "/log", "w")
-    p = subprocess.Popen([DAEMON, "serve", root, "--port", str(http), "--control-listen", "127.0.0.1:%d" % control, "--native-media",
+    p = subprocess.Popen([DAEMON, "serve", root, "--port", str(http_port), "--control-listen", "127.0.0.1:%d" % control, "--native-media",
                           "--record-program", d + "/rec/a.mp4", "--record-on-start"]
                          + (["--vmix-listen", "127.0.0.1:%d" % vmix, "--vmix-http-listen", "127.0.0.1:%d" % vmixhttp] if calls else []), stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
     try:
@@ -169,6 +239,12 @@ def run(case):
                 if time.time() > end or p.poll() is not None: raise SystemExit("FAIL the daemon does not start: " + open(d + "/log").read()[-800:])
                 time.sleep(0.1)
         time.sleep(3)
+        if disk == "web":
+            print("== web")
+            web(case, http_port, gate, c[0])
+            p.send_signal(signal.SIGTERM)
+            if p.wait(60): bad.append("web: daemon exited %s" % p.returncode)
+            return
         started, before = time.monotonic(), cpu()
         stop = started + (random.uniform(1, 6) if disk == "killed" else SECONDS)
         due = []
@@ -193,7 +269,7 @@ def run(case):
             open_ = sum(len(x.sent) - len(x.took) for x in c)
             p.kill(); p.wait()
             took = time.monotonic() - started
-            again = subprocess.run([DAEMON, "serve", root, "--port", str(http), "--control-listen", "127.0.0.1:%d" % control, "--once"], env=dict(env, LD_PRELOAD=""), timeout=60, capture_output=True, text=True)
+            again = subprocess.run([DAEMON, "serve", root, "--port", str(http_port), "--control-listen", "127.0.0.1:%d" % control, "--once"], env=dict(env, LD_PRELOAD=""), timeout=60, capture_output=True, text=True)
             opened = re.search(r"shutdown complete at revision (\d+)", again.stdout + again.stderr)
             top, taken = max(x.top for x in c), sum(x.words["accepted"] for x in c)
             print("== %s: killed after %.2f s with %d commands unanswered, %d accepted up to revision %d, opened again at %s" % (case, took, open_, taken, top, opened and opened.group(1)))
@@ -211,7 +287,7 @@ def run(case):
         if p.poll() is None: p.kill(); p.wait()
     judge(case, d, c, kinds, started, whole, stalls, code, p.pid, 100 * (after[0] - before[0]) / (after[1] - before[1]))
     if callers:
-        again = subprocess.run([DAEMON, "serve", root, "--port", str(http), "--control-listen", "127.0.0.1:%d" % control, "--once"],
+        again = subprocess.run([DAEMON, "serve", root, "--port", str(http_port), "--control-listen", "127.0.0.1:%d" % control, "--once"],
                                env=dict(env, LD_PRELOAD=""), timeout=60, capture_output=True, text=True)
         opened = re.search(r"shutdown complete at revision (\d+)", again.stdout + again.stderr)
         if again.returncode or not opened:

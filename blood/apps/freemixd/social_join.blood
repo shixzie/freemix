@@ -1,0 +1,64 @@
+namespace freemixd_main
+
+// A saved desk that was set aside is tried again at each start. One that reads by now, because somebody repaired it or
+// because it was never bad, gives its blocks to the list in use, so nobody has to put one file in the place of another.
+// Only blocks are taken: its messages are old, and what was approved then was approved for another day.
+
+/// Each file whose checker gives no verdict may cost its whole time, 10 s, before the show starts. After so many the others
+/// wait for the next start. One alone does not hold up those behind it.
+priv const SOCIAL_JOIN_SLOW: u64 = 2
+
+/// The blocks of the older desk `name`, with `into` around them, and how many are new.
+priv fn social_older_blocks(folder: str, name: str, base: freemix.social.ModerationDesk, into: freemix.social.SocialArchive) -> (freemix.social.SocialArchive, u64)
+    needs { Vetting, std.sys.Fs } fails { SocialUnread } {
+    let found = social_store_text(freemix.persistence.join_path(folder, name))?
+    let older = freemix.social.SocialArchive.from_document(found ?? "", base) catch { _ => fail SocialUnread.SetAside }
+    let out = into.clone()
+    let before = out.desk.on_air_generation()
+    let count = out.desk.add_blocks(older.desk) catch { _ => fail SocialUnread.NotSaved }
+    if out.desk.on_air_generation() != before && out.title.clone() is .Some(title) {
+        // Its message left the desk just now, so the title is written again.
+        out.title = .Some(freemix.social.KeptTitle { current: false, ..title.clone() })
+    }
+    // On the disk before the older file loses its name: until then that file is the only copy.
+    if count > 0 {
+        let text = out.to_document()
+        if text.len() > SOCIAL_STORE_DESK_BYTES { fail SocialUnread.NotSaved }
+        freemix.persistence.replace_private(freemix.persistence.join_path(folder, SOCIAL_STORE_DESK), std.bytes.of_str(text).view_of()) catch { _ => fail SocialUnread.NotSaved }
+    }
+    (out, count)
+}
+
+/// Adds the blocks of every older desk that reads to `archive`, and tells the desk about them and about the first that does not.
+/// `fresh` was set aside by this start, which has told so. Whether any was taken.
+priv fn social_store_join(root: str, base: freemix.social.ModerationDesk, fresh: str, mut archive: freemix.social.SocialArchive) -> bool
+    needs { Vetting, SocialDesk, std.sys.Fs, std.sys.Stdio } {
+    let folder = social_store_folder(root)
+    let count: u64 = 0
+    let last: str = ""
+    let told = !fresh.is_empty()
+    let slow: u64 = 0
+    for name in social_store_left(folder) {
+        if name == fresh { continue }
+        match (try social_older_blocks(folder, name, base, archive)) {
+            .Ok((joined, more)) => {
+                archive = joined.clone()
+                count += more
+                last = social_store_rename(folder, name, SOCIAL_STORE_TAKEN) ?? name.clone()
+                std.sys.Stdio.eprintln("freemixd: social: the blocks in the older file ${SOCIAL_STORE_FOLDER}/${name} were added to the list in use; new ones: ${more}. What those had sent since is hidden, and taken off air. Its messages were not taken. It is called ${last} now")
+            },
+            .Err(why) => {
+                if !told { SocialDesk.not_loaded(why, name, false) }
+                told = true
+                std.sys.Stdio.eprintln("freemixd: social: nobody on the older list of blocked people in ${SOCIAL_STORE_FOLDER}/${name} is blocked: ${why.message()}. Repair the file where it lies, and the next start takes its blocks into the list in use")
+                if why is .Check(fault) && fault != .Crashed {
+                    slow += 1
+                    if slow == SOCIAL_JOIN_SLOW { break }
+                }
+            },
+        }
+    }
+    if last.is_empty() { return false }
+    SocialDesk.blocks_taken(count, last)
+    true
+}

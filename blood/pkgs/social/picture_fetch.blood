@@ -31,8 +31,7 @@ priv fn picture_request_fault(kind: http.RequestError) -> PictureFault {
         .Timeout { .. } => .Timeout
         .Tls { .. } => .Tls
         .Insecure | .InvalidUrl { .. } => .NotAllowed
-        // Only the label rests on this text. The client has already refused.
-        .Connect { detail } => if detail.starts_with("private address") { .PrivateAddress } else { .Unreachable }
+        .PrivateAddress { .. } => .PrivateAddress
         _ => .Unreachable
     }
 }

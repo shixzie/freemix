@@ -43,6 +43,17 @@ priv fn hb_header(s: HbState, data: HbData) -> freemix.ui.GuideText {
         en.push("   ·   Backing track, view only")
         es.push("   ·   Pista de fondo, solo lectura")
     }
+    match draft.base.sound {
+        .Some(.Input { input }) => {
+            en.push("   ·   Sound of input ${input.value}")
+            es.push("   ·   Audio de la entrada ${input.value}")
+        }
+        .Some(.Off) => {
+            en.push("   ·   Reel sound off")
+            es.push("   ·   Resumen sin audio")
+        }
+        _ => {}
+    }
     freemix.ui.guide_text(en, es)
 }
 
@@ -62,6 +73,10 @@ priv fn hb_clip_text(s: HbState, clip: freemix.protocol.ReelClip, names: Vec<(u6
     if clip.dissolve_frames != 0 {
         en.push("   ·   dissolve ${clip.dissolve_frames}")
         es.push("   ·   fundido ${clip.dissolve_frames}")
+    }
+    if clip.sound == .Some(false) {
+        en.push("   ·   sound off")
+        es.push("   ·   sin audio")
     }
     freemix.ui.guide_text(en, es)
 }
@@ -156,6 +171,7 @@ priv fn hb_title(s: HbState, tag: i64) -> freemix.ui.GuideText {
         HB_SLOWER => freemix.ui.guide_text("Slower", "Más lento"),
         HB_FASTER => freemix.ui.guide_text("Faster", "Más rápido"),
         HB_REVERSE => freemix.ui.guide_text("Reverse", "Al revés"),
+        HB_SOUND => if hb_clip(s) is .Some(c) && c.sound == .Some(false) { freemix.ui.guide_text("Clip sound on", "Activar audio") } else { freemix.ui.guide_text("Clip sound off", "Quitar audio") },
         HB_START_LESS | HB_END_LESS | HB_MIX_LESS => freemix.ui.guide_text("−", "−"),
         HB_START_MORE | HB_END_MORE | HB_MIX_MORE => freemix.ui.guide_text("+", "+"),
         HB_BACK => freemix.ui.guide_text("‹", "‹"),
@@ -194,6 +210,7 @@ priv fn hb_help(tag: i64) -> freemix.ui.GuideText {
         HB_SLOWER => freemix.ui.guide_text("Play this clip 25 percent slower.", "Reproducir este clip un 25 por ciento más lento."),
         HB_FASTER => freemix.ui.guide_text("Play this clip 25 percent faster.", "Reproducir este clip un 25 por ciento más rápido."),
         HB_REVERSE => freemix.ui.guide_text("Play this clip backwards or forwards.", "Reproducir este clip hacia atrás o hacia delante."),
+        HB_SOUND => freemix.ui.guide_text("Turn this clip's own sound off or on in the exported reel.", "Quitar o activar el audio propio de este clip en el resumen exportado."),
         HB_START_LESS => freemix.ui.guide_text("Start this clip 5 frames earlier.", "Empezar este clip 5 fotogramas antes."),
         HB_START_MORE => freemix.ui.guide_text("Start this clip 5 frames later.", "Empezar este clip 5 fotogramas después."),
         HB_END_LESS => freemix.ui.guide_text("End this clip 5 frames later.", "Terminar este clip 5 fotogramas después."),
@@ -240,6 +257,7 @@ priv fn hb_guide_name(tag: i64) -> freemix.ui.GuideText {
         HB_NEXT => freemix.ui.guide_text("Next clips", "Clips siguientes"),
         HB_DECK => freemix.ui.guide_text("Other deck", "Otro reproductor"),
         HB_PLAY => freemix.ui.guide_text("Play deck", "Reproducir"),
+        HB_SOUND => freemix.ui.guide_text("Clip sound", "Audio del clip"),
         HB_STEP_BACK_TEN => freemix.ui.guide_text("Ten frames back", "Diez fotogramas atrás"),
         HB_STEP_BACK => freemix.ui.guide_text("One frame back", "Un fotograma atrás"),
         HB_STEP => freemix.ui.guide_text("One frame on", "Un fotograma adelante"),
@@ -261,9 +279,9 @@ priv fn highlights_menu(lang: freemix.ui.GuideLanguage) -> Vec<MenuRow> {
 }
 
 /// One name for each of HB_TAGS, in the same order.
-priv const HB_IDS: [str; 35] = ["refresh", "save", "undo", "redo", "discard", "keep", "earlier", "later", "angle", "slower", "faster", "reverse",
+priv const HB_IDS: [str; 36] = ["refresh", "save", "undo", "redo", "discard", "keep", "earlier", "later", "angle", "slower", "faster", "reverse",
     "start_less", "start_more", "end_less", "end_more", "dissolve_less", "dissolve_more", "back", "next", "above", "below", "repeat", "dismiss",
-    "deck", "cue", "play", "pause", "back_ten", "back_one", "on_one", "on_ten", "deck_angle", "live", "link"]
+    "deck", "cue", "play", "pause", "back_ten", "back_one", "on_one", "on_ten", "deck_angle", "live", "link", "sound"]
 
 /// For the window's Help. The page itself decides what is on.
 priv fn highlights_guides(mut o: Vec<GuideEntry>) {
@@ -273,7 +291,7 @@ priv fn highlights_guides(mut o: Vec<GuideEntry>) {
         let help = hb_help(tag)
         // Edits and saves need the edit right. Deck roles differ from every
         // `GuideNeed`, so `highlights_off` gives their reason.
-        let need: GuideNeed = if (tag >= HB_SAVE && tag <= HB_REDO) || (tag >= HB_KEEP && tag <= HB_MIX_MORE) || tag == HB_REPEAT { .Edit } else { .Open }
+        let need: GuideNeed = if (tag >= HB_SAVE && tag <= HB_REDO) || (tag >= HB_KEEP && tag <= HB_MIX_MORE) || tag == HB_REPEAT || tag == HB_SOUND { .Edit } else { .Open }
         guide_add(mut o, "highlights.${HB_IDS[i]}", tag, 1, need, title.en, title.es, help.en, help.es)
     }
     guide_add(mut o, "highlights.clip", HB_ROW, HB_ROWS.to_i64(), .Open, "Clip {n}", "Clip {n}", "Chooses this clip.", "Elige este clip.")

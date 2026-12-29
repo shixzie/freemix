@@ -218,7 +218,7 @@ priv fn supervise_joined(plan: LaunchPlan, instance: str, stop: std.sync.Channel
             let outcome = stop_joined(plan.bundle, instance)
             if outcome is .Unclean { .. } { LaunchHost.say("freemixd did not shut down cleanly; check the recordings and the last save") }
             if interrupted { let _ = reports.try_send(.Interrupted) }
-            else if !announced { let _ = reports.try_send(.Failed("supervision was cancelled")) }
+            else if !announced { let _ = reports.try_send(.Failed(launch_cancelled())) }
             return outcome
         }
         if !DaemonDoor.linked() {
@@ -226,7 +226,7 @@ priv fn supervise_joined(plan: LaunchPlan, instance: str, stop: std.sync.Channel
             LaunchHost.say("freemixd ended")
             if !join_wait(plan.bundle) {
                 LaunchHost.say("the project is still held, so no other daemon was started")
-                if !announced { let _ = reports.try_send(.Failed("the daemon ended while Studio joined it")) }
+                if !announced { let _ = reports.try_send(.Failed(launch_joined_ended())) }
                 return .Stranded
             }
             return supervise_child(plan, stop, reports)
@@ -240,7 +240,8 @@ priv fn supervise_joined(plan: LaunchPlan, instance: str, stop: std.sync.Channel
             // The show runs on. Only this Studio gives up.
             LaunchHost.end_probe()
             DaemonDoor.leave()
-            let _ = reports.try_send(.Failed("the daemon was joined but its control address does not answer; the show was left running"))
+            LaunchHost.say("the control address of the running freemixd does not answer; the show was left running")
+            let _ = reports.try_send(.Failed(launch_joined_silent()))
             return .Stranded
         }
     }
@@ -304,7 +305,7 @@ priv fn door_lock(bundle: str) -> DoorState needs { std.sys.Fs } {
     let fd: std.os.Fd = match move opened {
         .Ok(fd) => fd,
         // Any other fault is the daemon's to report, when it starts.
-        .Err(e) => return if e.kind == .Denied { .Foreign } else { .Free },
+        .Err(e) => return if e.kind == .Denied || e.kind == .NotPermitted { .Foreign } else { .Free },
     }
     let got = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
     std.sys.Fs.close_quiet(move fd)

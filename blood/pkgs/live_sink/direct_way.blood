@@ -1,0 +1,46 @@
+namespace freemix.live_sink
+
+// The way of a direct copy through the daemon's gate for web streams. The
+// gate judges every server that a camera names, which FFmpeg alone would open.
+
+/// For `rtsp` the way stands in the place of `rtsp://HOST:PORT`; for `rtsps`
+/// it is a web proxy. Other protocols name no further servers and have none.
+priv fn direct_way_fits(url: str, way: str) -> bool {
+    if way.is_empty() || way.len() > 2048 { return false }
+    for b in std.bytes.of_str(way) { if b <= 32 || b >= 127 || b == 39 { return false } }
+    (url.starts_with("rtsp://") && way.starts_with("rtsp://")) || (url.starts_with("rtsps://") && way.starts_with("http://"))
+}
+
+/// What FFmpeg opens.
+priv fn direct_address(s: DirectSource) -> str {
+    let .Some(way) = s.way else { return s.url.clone() }
+    if !way.starts_with("rtsp://") { return s.url.clone() }
+    let rest = s.url[7..].clone()
+    let slash: Option<u64> = (try std.text.find(rest, "/")).ok()
+    let at = slash ?? rest.len()
+    "${way}${rest[at..]}"
+}
+
+/// How media comes from the gate: over its connection, unless the camera has
+/// it by UDP only. `filter_src` then closes FFmpeg's ports to everybody else.
+priv fn direct_way_options(s: DirectSource) -> str {
+    if !s.url.starts_with("rtsp://") || s.way.is_none() { return "" }
+    match s.transport {
+        .Auto => "option rtsp_transport udp+tcp\noption rtsp_flags prefer_tcp+filter_src\n",
+        .Tcp => "",
+        .Udp => "option rtsp_flags filter_src\n",
+    }
+}
+
+/// FFmpeg's RTSP reader has no option for a proxy beneath TLS, which takes it
+/// from here. Only the user himself can read a process's environment.
+priv fn direct_way_env(s: DirectSource) -> Vec<str> {
+    if s.url.starts_with("rtsps://") && s.way is .Some(way) { ["http_proxy=${way}"].to_vec() } else { [] }
+}
+
+priv fn direct_child(ffmpeg: str, s: DirectSource) -> freemix.process.ProcSpec needs { std.sys.Env } fails { SinkError } {
+    let args = direct_args(s)?
+    let env = child_env()
+    for line in direct_way_env(s) { env.push(line.clone()) }
+    freemix.process.ProcSpec { program: ffmpeg.clone(), args, env: .Some(env), stdin: true, stdout: true }
+}

@@ -1,0 +1,12 @@
+namespace freemix.ui
+
+test "credit roll: Studio marks a title whose roll has run through until a sample no longer names it" {
+    let m = t_studio_ready()
+    let msg = freemix.protocol.InputAvailabilityMessage { server: t_server(), revision: 3, frame: 8, issues: [], ended_rolls: [wire_input(m.inputs[1].input)] }
+    let over = apply_server_message(m, .InputAvailability(msg.clone()), 1000).model
+    assert over.inputs[1].roll_over && !over.inputs[0].roll_over && over.revision == m.revision
+    msg.ended_rolls.clear()
+    msg.frame += 1
+    let again = apply_server_message(over, .InputAvailability(msg), 1010).model
+    assert again.inputs == m.inputs
+}

@@ -120,7 +120,7 @@ priv fn ptz_follow(mut desk: PtzDeskState, next: Option<u64>, cue: Option<Camera
     if c.on_air { desk.cue_due = .Some(due); return }
     if desk.cameras[i].grant.endpoint is .Uvc(_) {
         let .Some(s) = desk.cameras[i].local.seen else { return }
-        if !uvc_resting(desk.cameras[i]) || !uvc_place_valid(s, c.place) { return }
+        if !uvc_idle(desk.cameras[i]) || !uvc_place_valid(s, c.place) { return }
     }
     ptz_place(mut desk.cameras[i], c.place, .None, now, .None)
     if desk.cameras[i].grant.endpoint is .Uvc(_) { desk.cameras[i].local.cue = cue }
@@ -252,7 +252,7 @@ priv fn ptz_camera_status(camera: PtzCamera, who: PtzHolder) -> freemix.protocol
         generation: camera.generation ?? 0, epoch: camera.epoch, serial: camera.serial, state,
         resting: ptz_resting(camera), held: camera.holder.is_some(), yours: camera.holder == .Some(who),
         recalling: camera.link.recalling(), presets: camera.grant.presets, position, last,
-        settled: if state == .Ready && camera.link.settled { .Some(true) } else { .None },
+        settled: if state == .Ready && camera.link.settled && camera.link.resting() { .Some(true) } else { .None },
     }
     if camera.grant.endpoint is .Uvc(_) { uvc_status(camera.local, mut row) }
     move row

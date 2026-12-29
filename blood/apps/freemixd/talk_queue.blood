@@ -1,0 +1,109 @@
+namespace freemixd_main
+
+// The queue of the producer's microphone (AU-004, AU-008).
+//
+//   exchange --> TalkHold.waiting --> ready, lead, push_talk --> pull_talk_mic
+//
+// A client posts 20, 40 or 60 ms at a time. The queue is made for 20 ms, which
+// is what Studio posts, and keeps that size for it. For longer posts it is
+// sized by the longest one of the lease. The desk moves everything that came
+// since the last tick at once, so the length of a post is only known there: in
+// a show at 25 two posts of 20 ms arrive here together.
+//
+// One session talks at a time, and this queue is only its. What its posts cost
+// is paid by its own sound: a guest's voice has a queue of its own, made for
+// that guest's connection (`guest_voice`), and the next lease starts with a new
+// one.
+
+/// The first samples after silence that was added here rise from zero.
+priv const TALK_FADE: u64 = 240
+/// 5 ms more go first where a tick is longer than a post of 20 ms. There the
+/// first post had to wait for a second one and often a whole tick, and with 10
+/// ms alone posts that are later than that would find less room than before.
+priv const TALK_SLOW_SHOW: u64 = 240
+
+/// Frames of one tick at most, from the queue that `output_queue` made.
+priv fn talk_tick_frames(base: freemix.audio.SourceSyncConfig) -> u64 { base.target_fill_frames - OUTPUT_PACKET }
+
+priv fn talk_mic_config(base: freemix.audio.SourceSyncConfig, post: u64) -> freemix.audio.SourceSyncConfig {
+    if post <= TALK_PACKET { return base }
+    let config = base
+    config.target_fill_frames = freemix.audio.post_target_frames(post, talk_tick_frames(base))
+    config.max_fill_frames = config.target_fill_frames + OUTPUT_MOST
+    config.capacity_frames = config.max_fill_frames + OUTPUT_MOST
+    config
+}
+
+/// Before sound is moved on. A longer post than any before starts a new queue.
+/// `paused` tells that the client left a gap itself: then a pull that found
+/// too little was the end of the sound and no fault. How many frames fit.
+priv fn ready_talk_mic(mut t: Talkback, post: u64, paused: bool) -> u64 {
+    let .Some(seat) = t.seat.take() else { return 0 }
+    if !paused {
+        seat.short += seat.missed
+        t.mic_short += seat.missed
+    }
+    seat.missed = 0
+    if post > seat.post {
+        seat.post = post
+        let config = talk_mic_config(t.config, post)
+        if config != seat.mic.config {
+            match (try output_side(config)) { .Ok(mic) => seat.mic = move mic, .Err(_) => {} }
+        }
+    }
+    let room = std.num.min<u64>(seat.mic.config.max_fill_frames.saturating_sub(seat.mic.fill_frames()), TALK_MOST)
+    t.seat = .Some(move seat)
+    room
+}
+
+/// No first post waits for a second one: silence goes before it, just enough
+/// that the next may come 10 ms late, or 15 in a slow show. `sound` then rises.
+/// For posts of 20 ms this is more than the queue aims at, and the loop gives
+/// the rest back.
+priv fn lead_talk_mic(mut t: Talkback, mut sound: Vec<f32>) {
+    let .Some(seat) = t.seat.take() else { return }
+    if !seat.mic.is_primed() && seat.mic.fill_frames() == 0 {
+        let post = std.num.max<u64>(seat.post, TALK_PACKET)
+        let tick = talk_tick_frames(t.config)
+        let start = freemix.audio.post_start_frames(post, tick)
+        if post == TALK_PACKET && tick > post { start += TALK_SLOW_SHOW }
+        let silence = start.saturating_sub(sound.len())
+        if silence > 0 {
+            let _ = seat.mic.push_block(Vec.filled(silence, 0.0f32))
+            for i in 0..std.num.min<u64>(TALK_FADE, sound.len()) { sound[i] = sound[i] * (i.to_f32() / TALK_FADE.to_f32()) }
+        }
+    }
+    t.seat = .Some(move seat)
+}
+
+/// Moves on what the queue has room for; the rest waits in the desk.
+priv fn talk_feed_mic(mut d: TalkDesk, mut t: Talkback) {
+    if talk_idle(d.hold) {
+        d.hold.waiting.clear()
+        return
+    }
+    if d.hold.waiting.is_empty() { return }
+    let n = std.num.min<u64>(ready_talk_mic(mut t, d.hold.post, d.hold.paused), d.hold.waiting.len())
+    d.hold.paused = false
+    if n == 0 { return }
+    let sound = d.hold.waiting[0..n].to_vec()
+    d.hold.waiting.drop_front(n)
+    lead_talk_mic(mut t, mut sound)
+    // Long posts go one by one, or the queue would take what one tick brought
+    // for the length of a post. Those of 20 ms go together, as they always did.
+    let step = if d.hold.post > TALK_PACKET { d.hold.post } else { n }
+    let at = 0u64
+    while at < n {
+        let end = std.num.min<u64>(at + step, n)
+        let _ = push_talk(mut t, d.hold.session, sound[at..end])
+        at = end
+    }
+}
+
+/// One tick of the microphone. What falls short is held in `missed` until more
+/// sound of the same stretch shows that it was a hole and not the end.
+priv fn pull_talk_mic(mut seat: TalkSeat, frames: u64) -> Vec<f32> {
+    let (sound, short) = pull_talk_in(mut seat.mic, frames)
+    if short { seat.missed += 1 }
+    move sound
+}

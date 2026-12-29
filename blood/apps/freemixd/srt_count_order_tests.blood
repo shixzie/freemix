@@ -1,0 +1,66 @@
+namespace freemixd_main
+
+/// The arguments of an SRT input for an FFmpeg with this libavformat.
+priv fn srt_words(media: str, channels: str, avformat: u64) -> Vec<str> fails { BootError, MediaError, freemix.daemon_arguments.ArgError } {
+    let p = srt_project(.Listener)?
+    let id = p.inputs[2].id.value
+    let l = srt_args(["--srt-input", "${id}=listener:10.0.0.4:9000", "--srt-input-media", "${id}=${media}", "--srt-input-channels", "${id}=${channels}"])?
+    l.avformat = avformat
+    srt_decode_args(plan_srt_inputs(l, .Some(srt_native(p)), p)?[0])
+}
+
+/// Where the outputs begin: each has its own `-map`.
+priv fn srt_outputs(args: Vec<str>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for a in args {
+        if a == "-map" { out.push([]) }
+        if out.len() > 0 { out[out.len() - 1].push(a.clone()) }
+    }
+    out
+}
+
+test "srt feed: FFmpeg wakes only the first receiver of a stream, so its decoder is wired before the copy that counts it" {
+    // The fault is FFmpeg's (`unchoke_for_stream`, `fftools/ffmpeg_sched.c`, 8.1 to 9.1 and the master of December 2026): of
+    // all receivers of an input's stream it looks at `streams[i].dst` alone. Were the copy that one, as it was until FFmpeg 8,
+    // the decoder's filters could sleep for ever: a stream with 5 % of its packets lost stopped FFmpeg 9.1 for good, its process
+    // alive. The outputs' order on the command line is the receivers' order, and complex filters are wired after them all, so
+    // `-filter_complex` is no way out. When FFmpeg wakes every receiver, the order is free.
+    for (media, stream, decoded) in [("av", "0:V:0", 2u64), ("video", "0:V:0", 1), ("audio", "0:a:0", 1)] {
+        let outputs = srt_outputs(srt_words(media, "2", 63)?)
+        assert outputs.len() == decoded + 1 && outputs[0][1] == stream && !outputs[0].contains("copy")
+        assert outputs[decoded] == ["-map", stream.clone(), "-c", "copy", "-f", "framecrc", "-flush_packets", "1", "pipe:2"].to_vec()
+    }
+}
+
+test "srt feed: an FFmpeg before 8.0, or of unknown version, keeps the counting copy in front, where `-progress` counts it" {
+    for old in [0u64, 61] {
+        for (media, stream) in [("av", "0:V:0"), ("video", "0:V:0"), ("audio", "0:a:0")] {
+            let args = srt_words(media, "2", old)?
+            let first = srt_outputs(args)[0].clone()
+            assert first[1] == stream && first.contains("copy") && args.contains("-progress") && !args.contains("framecrc")
+        }
+    }
+}
+
+test "srt feed: only the counting differs between the two forms" {
+    for channels in ["2", "6"] {
+        let old = srt_outputs(srt_words("av", channels, 61)?)
+        let new = srt_outputs(srt_words("av", channels, 62)?)
+        assert old[1] == new[0] && old[2] == new[1]
+    }
+}
+
+test "srt feed: the log says at the start that FFmpeg did not tell its version, and only then" {
+    for (avformat, told) in [(0u64, true), (61, false), (63, false)] {
+        provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard, SrtFeeds.Live } {
+            let p = srt_project(.Listener)?
+            let show = freemix.engine.from_project(p)?
+            let launch = srt_args(["--srt-input", "${p.inputs[2].id.value}=listener:10.0.0.4:9000"])?
+            launch.avformat = avformat
+            let words = srt_version_words(prepare_srt(launch, show, p, .Some(srt_native(p)), 0)?)
+            assert words.is_some() == told && (words ?? "ffmpeg -version").contains("ffmpeg -version")
+        } }
+    }
+    // A show without such an input never asks.
+    assert srt_version_words(SrtDesk {}) is .None
+}

@@ -1,0 +1,23 @@
+namespace freemix.ingress
+
+priv fn pk_keep(input: u64) -> freemix.protocol.CommandPayload {
+    .TakeInput { input: pb_input(input), kind: .None, duration_frames: 0, keep_preview: true }
+}
+
+test "previews: a cut that keeps Preview leaves the one that its caller knows, and gives way only to its own input" {
+    let seen = preview_book(pb_input(1), pb_input(2), [])
+    assert !takes_preview(pk_keep(4)) && seen.aim(pk_keep(4)) is .None
+    let mine = seen.clone()
+    mine.follow(pk_keep(4))
+    assert mine.preview(1) == .Some(.Input(pb_input(2)))
+    // Program is 4 now. Input 2 leaves Preview, and only the old Program can go there.
+    mine.follow(pk_keep(2))
+    assert mine.preview(1) == .Some(.Input(pb_input(4)))
+    mine.follow(.Cut)
+    assert mine.preview(1) == .Some(.Input(pb_input(2)))
+    // A Preview that nobody knows is not known afterwards either.
+    let lost = seen.clone()
+    lost.follow(.Undo { expected_edit: 1 })
+    lost.follow(pk_keep(4))
+    assert lost.preview(1) is .None && lost.aim(.Cut) is .None
+}

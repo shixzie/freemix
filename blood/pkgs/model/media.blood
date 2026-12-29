@@ -769,6 +769,12 @@ pub enum CueAction {
     Delay { millis: u32 = 0 }
     Script { script: u64 = 1 }
     Cue { list: u64 = 1, cue: u64 = 1 }
+    /// Selects an input on Preview and takes nothing.
+    Preview { input: InputTarget = InputTarget.Fixed { input: freemix.types.InputId { value: 1 } } }
+    /// Takes the channel off with the transition it is saved with.
+    OverlayOff { channel: OverlayChannel }
+    /// `active` fades to black, otherwise back from it.
+    FadeToBlack { active: bool = true, duration_frames: u32 = 25 }
 }
 
 impl std.Default for CueAction {
@@ -779,7 +785,8 @@ pub fn CueAction.input(action: CueAction) -> Option<freemix.types.InputId> {
     match action {
         .Take { input } | .Fade { input, .. } | .TitleOn { input } | .TitleOff { input }
         | .TitleText { input, .. } | .TitleNumber { input, .. } | .Media { input, .. }
-        | .Page { input, .. } | .Overlay { input, .. } | .AudioMute { input, .. } | .AudioGain { input, .. } => input.fixed(),
+        | .Page { input, .. } | .Overlay { input, .. } | .AudioMute { input, .. } | .AudioGain { input, .. }
+        | .Preview { input } => input.fixed(),
         _ => Option.None,
     }
 }
@@ -788,7 +795,8 @@ pub fn CueAction.target(action: CueAction) -> Option<InputTarget> {
     match action {
         .Take { input } | .Fade { input, .. } | .TitleOn { input } | .TitleOff { input }
         | .TitleText { input, .. } | .TitleNumber { input, .. } | .Media { input, .. }
-        | .Page { input, .. } | .Overlay { input, .. } | .AudioMute { input, .. } | .AudioGain { input, .. } => Option.Some(input),
+        | .Page { input, .. } | .Overlay { input, .. } | .AudioMute { input, .. } | .AudioGain { input, .. }
+        | .Preview { input } => Option.Some(input),
         _ => Option.None,
     }
 }
@@ -858,10 +866,10 @@ pub fn CueList.position(list: CueList, id: u64) -> Option<u64> {
 /// Safe action: checks cue action structural bounds only.
 pub fn cue_action_is_valid(action: CueAction) -> bool {
     match action {
-        .Fade { duration_frames, .. } => duration_frames >= 1 && duration_frames <= 3_600,
+        .Fade { duration_frames, .. } | .FadeToBlack { duration_frames, .. } => duration_frames >= 1 && duration_frames <= 3_600,
         .Wait { frames } => frames >= 1 && frames <= MAX_CUE_WAIT_FRAMES,
         .Delay { millis } => millis <= 3_600_000,
-        .Overlay { channel, .. } => channel >= 1 && channel <= MAX_OVERLAY_CHANNELS,
+        .Overlay { channel, .. } | .OverlayOff { channel } => channel >= 1 && channel <= MAX_OVERLAY_CHANNELS,
         .AudioGain { gain_millidb, .. } => gain_millidb >= -96_000 && gain_millidb <= 12_000,
         .Visual { control: p } => p.is_valid(),
         .TitleText { text, .. } => text.len() <= MAX_CUE_TEXT_BYTES,
@@ -1787,7 +1795,7 @@ pub fn validate_animation_presets(library: AnimationPresetLibrary) -> () fails {
                 fail ModelError.DuplicateId { what: "animation_presets.id", id: preset.id }
             }
             if prior.name == preset.name {
-                fail ModelError.DuplicateName { what: "animation_presets.name", name: preset.name }
+                fail ModelError.DuplicateName { what: "animation_presets.name", name: preset.name.clone() }
             }
             j += 1
         }
@@ -2019,7 +2027,7 @@ pub fn ProjectGrading.validate(grading: ProjectGrading) -> () fails { ModelError
         while j < i {
             let prior = grading.luts[j]
             if prior.id == lut.id { fail ModelError.DuplicateId { what: "luts.id", id: lut.id } }
-            if prior.name == lut.name { fail ModelError.DuplicateName { what: "luts.name", name: lut.name } }
+            if prior.name == lut.name { fail ModelError.DuplicateName { what: "luts.name", name: lut.name.clone() } }
             j += 1
         }
         i += 1
@@ -2035,7 +2043,7 @@ pub fn ProjectGrading.validate(grading: ProjectGrading) -> () fails { ModelError
         while j < g {
             let prior = grading.grades[j]
             if prior.id == grade.id { fail ModelError.DuplicateId { what: "grades.id", id: grade.id } }
-            if prior.name == grade.name { fail ModelError.DuplicateName { what: "grades.name", name: grade.name } }
+            if prior.name == grade.name { fail ModelError.DuplicateName { what: "grades.name", name: grade.name.clone() } }
             j += 1
         }
         g += 1

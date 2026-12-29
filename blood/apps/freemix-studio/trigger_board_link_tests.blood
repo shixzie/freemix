@@ -9,7 +9,8 @@ namespace freemix_studio_main
 @derive(Eq, std.Json)
 priv struct TbltOrder { id: str, key: str, revision: u64, command: freemix.protocol.TriggerEditCommand }
 
-priv layer TriggerWire.Tape: TriggerWire {
+/// Under a plain name, because the tests of the lists use it as well: `TriggerWire.Tape` could only be provided in this file.
+priv layer TriggerWireTape: TriggerWire {
     fn ask(request: freemix.protocol.TriggerEditRequest) -> Option<str> { .Some("TBQ ${std.json.encode(request)}\n") }
     fn order(id: str, key: str, revision: u64, command: freemix.protocol.TriggerEditCommand) -> Option<str> {
         .Some("TBO ${std.json.encode(TbltOrder { id: id.clone(), key: key.clone(), revision, command: command.clone() })}\n")
@@ -139,7 +140,7 @@ priv fn tblt_break(mut r: TbltRig, role: freemix.protocol.Role) -> TbltSent need
 }
 
 test "trigger board: the session connects for the open page, reads names and rules, and leaves when hidden" {
-    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
         let idle = new_trigger_board_link("run0")
         trigger_board_link_step(mut idle, td_target()?, 1)
         assert !freemix.client.ClientTransport.is_connected()
@@ -163,7 +164,7 @@ test "trigger board: the session connects for the open page, reads names and rul
 }
 
 test "trigger board: a saved rule goes out once with all guards, is read back and arms nothing" {
-    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
         let r = tblt_open(.Admin)?
         tbt_delay(mut r.port.state, r.port.data, "10")
         tblt_press(mut r, TB_SAVE)
@@ -175,7 +176,7 @@ test "trigger board: a saved rule goes out once with all guards, is read back an
         r.revision = 6
         r.sheet = tbt_sheet([tbt_rule(1, 3, 10), tbt_rule(2)])
         td_inject(tblt_changed(6))?
-        td_answer(.Accepted { id: order.id, revision: 6, scheduled_frame: .None })?
+        td_answer(.Accepted { id: order.id.clone(), revision: 6, scheduled_frame: .None })?
         let after = tblt_serve(mut r)?
         assert after.orders.is_empty() && after.live.is_empty() && !trigger_board_unsaved(r.port) && r.port.data.current && !r.port.state.warn
         assert r.port.state.view is .Some(view) && view.revision == 6 && view.sheet == r.sheet && tb_enabled(r.port.state, r.port.data, TB_ARM)
@@ -183,7 +184,7 @@ test "trigger board: a saved rule goes out once with all guards, is read back an
 }
 
 test "trigger board: arming names the newest revision and only follows two presses" {
-    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
         let r = tblt_open(.Operator)?
         // Other work in the show moves the revision and reads nothing again.
         td_inject(td_program(6, 5))?
@@ -203,7 +204,7 @@ test "trigger board: arming names the newest revision and only follows two press
 }
 
 test "trigger board: a refusal to arm shows our own words and a changed show arms nothing" {
-    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
         for (issue, word) in [("shortcut_forbidden", "may not do"), ("revision_conflict", "changed first"), ("some_new_code", "refused")] {
             let r = tblt_open(.Admin)?
             tblt_press(mut r, TB_ARM)
@@ -229,7 +230,7 @@ test "trigger board: a refusal to arm shows our own words and a changed show arm
 }
 
 test "trigger board: a broken connection repeats nothing by itself, and Repeat sends the first edit again" {
-    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
         let r = tblt_open(.Admin)?
         tbt_delay(mut r.port.state, r.port.data, "10")
         tblt_press(mut r, TB_SAVE)
@@ -255,7 +256,7 @@ test "trigger board: a broken connection repeats nothing by itself, and Repeat s
 }
 
 test "trigger board: arming whose answer was lost is not sent again after a new connection" {
-    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
         let r = tblt_open(.Operator)?
         tblt_press(mut r, TB_ARM)
         tblt_press(mut r, TB_ARM)
@@ -273,7 +274,7 @@ test "trigger board: arming whose answer was lost is not sent again after a new 
 }
 
 test "trigger board: Disarm overtakes an arming that is still out and has the last word" {
-    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
         let r = tblt_open(.Admin)?
         tblt_press(mut r, TB_ARM)
         tblt_press(mut r, TB_ARM)
@@ -296,7 +297,7 @@ test "trigger board: Disarm overtakes an arming that is still out and has the la
 }
 
 test "trigger board: shortcut names follow their events, fires read nothing and unknown events start over" {
-    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
         let r = tblt_open(.Admin)?
         assert tb_run_text(r.port.data, r.sheet.rows[0]).en.contains("Shortcut 3")
         let row = freemix.protocol.ShortcutEntry { id: 3, name: "Lower third", run: .Script { script: 1 } }
@@ -326,7 +327,7 @@ test "trigger board: shortcut names follow their events, fires read nothing and 
 }
 
 test "trigger board: a reading that is ahead of the events waits for them" {
-    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
         let r = tblt_open(.Graphics)?
         r.revision = 6
         r.sheet = tbt_sheet([tbt_rule(1, 4), tbt_rule(2)])
@@ -340,7 +341,7 @@ test "trigger board: a reading that is ahead of the events waits for them" {
 }
 
 test "trigger board: other roles are told so and nothing is asked" {
-    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
         for role in [freemix.protocol.Role.Viewer, .Audio, .Replay] {
             let r = tblt_new([])
             tblt_pass(mut r)?
@@ -365,7 +366,7 @@ test "trigger board: a build without the messages says so" {
 }
 
 test "trigger board: refusals never show the server's words, and unclear ones leave the outcome unknown" {
-    provide { freemix.client.ClientTransport.Memory, TriggerWire.Tape } {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
         let r = tblt_open(.Graphics)?
         tbt_delay(mut r.port.state, r.port.data, "10")
         tblt_press(mut r, TB_SAVE)

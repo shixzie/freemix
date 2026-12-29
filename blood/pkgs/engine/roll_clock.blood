@@ -1,0 +1,78 @@
+namespace freemix.engine
+
+// Credit rolls start when their title begins to show on Program, whichever way
+// it gets there, and wait at their start everywhere else. The channels and the
+// buses are asked in every frame, so no way in can be forgotten.
+
+priv fn add_shown(mut out: Vec<freemix.types.InputId>, source: freemix.switcher.MixSource) {
+    if source is .Input(id) && !out.contains(id) { out.push(id) }
+}
+
+/// What the Program of a bank draws: of a transition both sides, but only
+/// while they are in the picture.
+priv fn add_bank(mut out: Vec<freemix.types.InputId>, show: ShowState, mix: freemix.switcher.MixState) {
+    let from = mix.program
+    let to = mix.program
+    let at: u32 = 0
+    let end: u32 = 0
+    // A Stinger changes the picture under its clip at one frame.
+    let cut: Option<u32> = .None
+    if mix.t_bar is .Some(bar) {
+        from = bar.from
+        to = bar.to
+        at = bar.mix_numerator()
+        end = bar.mix_denominator()
+        if bar.kind is .Stinger { slot } && show.switcher.stinger_slot(slot) is .Some(state) && state.descriptor is .Some(clip) {
+            cut = .Some(clip.cut_point_frames)
+        }
+    } else if mix.transition is .Some(run) {
+        from = run.from
+        to = run.to
+        at = run.mix_numerator()
+        end = run.duration_frames
+        if run.kind is .Stinger { .. } { cut = .Some(run.cut_point_frames) }
+    }
+    let past = at >= (cut ?? end)
+    if !past { add_shown(mut out, from) }
+    if past || (cut.is_none() && at > 0) { add_shown(mut out, to) }
+    // Main's own overlays are the channels of the switcher.
+    if mix.number == 1 { return }
+    for key in mix.keys { if key is .Some(layer) && layer.opacity > 0 { add_shown(mut out, layer.source) } }
+}
+
+/// The title inputs that a Program shows in this frame: on the bus of a bank,
+/// on an overlay, or routed to an output by themselves, also inside a scene or
+/// under another input's name. Every bank has a Program of its own, as for the
+/// rule that a source on air cannot be closed. Preview and multiviews do not
+/// count.
+pub fn titles_on_program(show: ShowState) -> Vec<freemix.types.InputId> {
+    let direct: Vec<freemix.types.InputId> = []
+    for mix in show.switcher.mixes { add_bank(mut direct, show, mix) }
+    for ch in show.switcher.overlays {
+        if ch.source is .Some(id) && ch.shows(id) && ch.opacity > 0 { add_shown(mut direct, .Input(id)) }
+    }
+    for slot in show.switcher.logical_outputs {
+        if slot is .Some(config) && config.source is .Input(id) { add_shown(mut direct, .Input(id)) }
+    }
+    let out: Vec<freemix.types.InputId> = []
+    for id in direct {
+        for source in active_sources(show, id) {
+            if source is .Input { id: found } && show.title_index(found).is_some() && !out.contains(found) { out.push(found) }
+        }
+    }
+    move out
+}
+
+/// One frame of every credit roll in the show, after all that this frame
+/// changes on the buses. A paused input holds its roll with the rest.
+priv fn tick_rolls(mut show: ShowState, frames: u64) {
+    if !(show.titles.any { t => t.runtime.scene.has_rolls() }) { return }
+    let shown = titles_on_program(show)
+    let rate = show.frame_rate
+    for i in 0..show.titles.len() {
+        if !show.titles[i].runtime.scene.has_rolls() { continue }
+        let input = show.titles[i].input
+        let passed: u64 = if show.provider_running(input) { frames } else { 0 }
+        show.titles[i].runtime.advance_rolls(shown.contains(input), passed, rate)
+    }
+}

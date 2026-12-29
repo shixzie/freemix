@@ -1,0 +1,262 @@
+namespace freemix.live_sink
+
+// What is left of a MOV when its encoder is killed, its last bytes are gone or its disk fails. Every test
+// counts the pictures that are found and those that are lost, and each picture says which one it is.
+
+priv const FAULT_ENCODERS: [SinkEncoder; 2] = [.Prores, .DnxhrHqx]
+
+/// The grey of picture `n`. The next one with the same grey comes 24 pictures later.
+priv fn grey_of(n: u64) -> u8 { (16 + n % 24 * 9).to_u8() }
+
+/// Whether the file has the pictures `first`, `first + 1` and so on, and how many.
+priv fn greys_from(path: str, first: u64) -> Option<u64> needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let video = decoded_video(path)?
+    if video.is_empty() || video.len() % MOV_FRAME != 0 { return .None }
+    let count = video.len() / MOV_FRAME
+    for n in 0..count {
+        if !close_to(video[n * MOV_FRAME + MOV_FRAME / 2].to_u64(), grey_of(first + n).to_u64(), 3) { return .None }
+    }
+    .Some(count)
+}
+
+/// How many pictures the file has from `first` on. If it is not such a file, the test ends with what is there.
+priv fn greys_told(path: str, first: u64) -> u64 needs { freemix.process.Processes, std.sys.Fs, std.test.Asserts }
+    fails { freemix.process.ProcError, std.sys.IoError } {
+    if greys_from(path, first)? is .Some(count) { return count }
+    let said = "${path} does not go on with picture ${first}, grey ${grey_of(first)}. Its folder has:"
+    for entry in std.sys.Fs.list(std.path.parent(path) ?? "/")? { said.push(" ${entry.name}") }
+    let video = decoded_video(path)?
+    said.push(". Read from it: ${video.len()} bytes, greys")
+    for n in 0..std.num.min<u64>(video.len() / MOV_FRAME, 24) { said.push(" ${video[n * MOV_FRAME + MOV_FRAME / 2]}") }
+    std.test.assert_msg(false, said)
+    0
+}
+
+priv fn fault_mov(encoder: SinkEncoder, dir: str) -> SinkSpec {
+    let spec = edit_mov(encoder)
+    spec.target = .File { path: "${dir}/cut.mov", container: .Mov, wav: .Some("${dir}/cut.wav") }
+    spec.timecode = .Some(108_000)
+    move spec
+}
+
+/// Pushes pictures at the encoder's pace and says how many were taken before it ended.
+priv fn send_greys(h: SinkHandle, count: u64) -> u64 needs { Sinks } fails { SinkError } {
+    let sound: Vec<f32> = Vec.filled(3200, 0.25f32)
+    for n in 0..count {
+        let taken = false
+        for _ in 0..4000 {
+            let s = Sinks.status(h)?
+            if s.ended { return n }
+            if s.queued_frames < 8 {
+                let frame: Vec<u8> = Vec.filled(320 * 180 * 4, grey_of(n))
+                taken = (try Sinks.push(h, frame, sound)) is .Ok(.Queued)
+                break
+            }
+            Sinks.pump(5000)?
+        }
+        if !taken { return n }
+        Sinks.pump(1000)?
+    }
+    count
+}
+
+/// Kills the encoder from outside, as a crash or the kernel does, once it has been given `pictures`.
+priv layer KilledEncoder(pictures: u64): freemix.process.Processes needs { freemix.process.Processes } {
+    let given: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer fails { freemix.process.ProcError } {
+        let moved = freemix.process.Processes.write(id, port, bytes)?
+        if port == .Stdin && moved is .Moved { bytes: n } {
+            let most = pictures * 320 * 180 * 4
+            let due = given.with { mut all =>
+                let before = all
+                all += n
+                before < most && all >= most
+            }
+            if due {
+                let pid = freemix.process.Processes.poll_once(id)?.pid
+                let _ = tool("kill", ["-KILL", "${pid}"])?
+            }
+        }
+        moved
+    }
+    ..
+}
+
+test "editing movie: a killed encoder leaves a MOV with every picture that was synced, and the rest is counted" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { KilledEncoder(60) } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let caps = Sinks.probe()?
+        // The layer kills once, so the other codec has the next test.
+        if !caps.prores || !caps.mov {
+            assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+            return
+        }
+        let tmp = std.test.TempDir.with_prefix("fmmovkill")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        check_killed(fault_mov(.Prores, root), root)?
+    } } } }
+}
+
+test "editing movie: the same for a killed DNxHR encoder" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { KilledEncoder(60) } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let caps = Sinks.probe()?
+        if !caps.dnxhr_hqx || !caps.mov {
+            assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+            return
+        }
+        let tmp = std.test.TempDir.with_prefix("fmmovkill")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        check_killed(fault_mov(.DnxhrHqx, root), root)?
+    } } } }
+}
+
+priv fn check_killed(spec: SinkSpec, root: str) needs { Sinks, freemix.process.Processes, std.sys.Fs, std.sys.Clock, std.test.Asserts }
+    fails { SinkError, freemix.process.ProcError } {
+    let h = Sinks.open(spec)?
+    let given = send_greys(h, 120)?
+    let report = finish(h)?
+    assert report.status.phase is .Failed { .. }
+    assert given >= 60 && given < 120 && report.status.accepted_frames >= given
+    let path = "${root}/cut.mov"
+    let .Some(found) = greys_from(path, 0)? else { assert false; return }
+    // 60 pictures went into the pipe. Those that the encoder still had, and those of the open fragment, are gone.
+    assert found >= 8 && found < 60
+    assert report.status.committed_frames == found
+    let .Some(movie) = recorded_movie(path, []) else { assert false; return }
+    assert movie.pieces.len() == 1 && movie.pieces[0].frames == found && movie.lost == 0 && movie.gaps.is_empty()
+    assert decoded_audio("${root}/cut.wav")?.len() == found * 1600 * 4
+    assert tc_labels(path, "01:00:00:00")?
+    // A launch after it finds nothing to lose and nothing to add.
+    let done = recover_recordings(root, .None)
+    assert done.failed == 0 && done.locked == 0 && done.truncated_bytes == 0
+    assert greys_from(path, 0)? == .Some(found)
+}
+
+test "editing movie: a torn tail costs the pictures of its last fragment and no other, and is mended once" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let caps = Sinks.probe()?
+        let tmp = std.test.TempDir.with_prefix("fmmovtorn")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        let mended = 0u64
+        for encoder in FAULT_ENCODERS {
+            if !caps.has_encoder(encoder) || !caps.mov {
+                assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                continue
+            }
+            let data = raw_mov(encoder)?
+            let whole = "${root}/${encoder.codec().token()}.mov"
+            std.sys.Fs.write_atomic(whole, data)?
+            let full = decoded_video(whole)?
+            assert full.len() == 45 * MOV_FRAME
+            let scan = freemix.record.scan_fmp4(data)
+            let last = scan.fragments[scan.fragments.len() - 1].clone()
+            let gone = 0u64
+            for run in last.tracks { if run.track_id == scan.tracks[0].track_id { gone += run.sample_count.to_u64() } }
+            assert gone > 0 && gone < 10
+            for (name, length) in [("head", last.offset + 4), ("moof", last.mdat_offset - 3), ("sample", last.mdat_payload_offset + last.mdat_payload_size / 2),
+                ("byte", last.offset + last.length - 1), ("nothing", last.offset + last.length)] {
+                let lost = if name == "nothing" { 0 } else { gone }
+                let dir = "${root}/${encoder.codec().token()}-${name}"
+                std.sys.Fs.make_dir_all(dir)?
+                let w = start_record(fault_mov(encoder, dir), RecordPlan {})?
+                let sound: Vec<f32> = Vec.filled(3200, 0.25f32)
+                for _ in 0..45 { assert queue_pcm(mut w, sound) }
+                let at = 0u64
+                while at < data.len() {
+                    let end = std.num.min<u64>(data.len(), at + 65_536)
+                    assert consume_record(mut w, data[at..end])
+                    at = end
+                }
+                assert w.frames == 45 && w.book.parts.len() == 1 && w.book.parts[0].video_bytes == data.len()
+                // The daemon dies here, and then the end of the file is gone.
+                unlock_roots(mut w.roots)
+                let path = "${dir}/cut.mov"
+                tear_file(path, length, false)?
+                let done = recover_recordings(dir, .None)
+                assert done.recovered == 1 && done.failed == 0 && done.locked == 0 && done.indexed == 1 && done.sidecars == 1
+                let .Some(movie) = recorded_movie(path, []) else { assert false; return }
+                assert movie.finished && movie.pieces.len() == 1 && movie.pieces[0].frames == 45 - lost
+                let video = decoded_video(path)?
+                assert video.len() == (45 - lost) * MOV_FRAME && video.view_of() == full[0..video.len()]
+                assert decoded_audio("${dir}/cut.wav")?.len() == (45 - lost) * 1600 * 4
+                let file = std.sys.Fs.read(path)?
+                let end = freemix.record.scan_fmp4(file)
+                assert end.error is .None && end.boxes[end.boxes.len() - 1].kind == "mfra"
+                assert recover_recordings(dir, .None) == (RecordRecovery {}) && std.sys.Fs.read(path)? == file
+                mended += 1
+            }
+        }
+        let codecs = 0u64
+        for encoder in FAULT_ENCODERS { if caps.has_encoder(encoder) && caps.mov { codecs += 1 } }
+        assert mended == codecs * 5
+    } } }
+}
+
+test "editing movie: a ProRes recording goes on on the second disk without losing a picture" {
+    provide { HostRig } { provide { TornFragment, freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let caps = Sinks.probe()?
+        // The layer fails one write only, so the other codec has the next test.
+        if !caps.prores || !caps.mov {
+            assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+            return
+        }
+        let tmp = std.test.TempDir.with_prefix("fmmovdisk")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        check_second_disk(.Prores, std.test.TempDir.path(tmp))?
+    } } }
+}
+
+test "editing movie: the same for a DNxHR recording" {
+    provide { HostRig } { provide { TornFragment, freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let caps = Sinks.probe()?
+        if !caps.dnxhr_hqx || !caps.mov {
+            assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+            return
+        }
+        let tmp = std.test.TempDir.with_prefix("fmmovdisk")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        check_second_disk(.DnxhrHqx, std.test.TempDir.path(tmp))?
+    } } }
+}
+
+priv fn check_second_disk(encoder: SinkEncoder, root: str)
+    needs { Sinks, freemix.process.Processes, std.sys.Fs, std.sys.Clock, std.test.Asserts }
+    fails { SinkError, freemix.process.ProcError, std.sys.IoError } {
+    let other = "${root}/second"
+    std.sys.Fs.make_dir_all(other)?
+    let spec = fault_mov(encoder, root)
+    spec.recording = .Some(RecordPlan { fallback: .Some(other.clone()) })
+    let h = Sinks.open(spec)?
+    assert send_greys(h, 45)? == 45
+    Sinks.stop(h)?
+    let report = finish(h)?
+    assert report.status.phase == .Finished && report.status.committed_frames == 45 && report.status.lost_frames == 0
+    assert report.status.storage_backup && report.status.storage_switches == 1 && report.outputs.len() == 4
+    let leaf = manifest_name("cut.mov")
+    let .Some(book) = read_book(root, leaf) else { assert false; return }
+    assert book.finished && book.parts.len() == 2 && read_book(other, leaf) == .Some(book.clone())
+    // Each folder counts its own files, so the first one of the second disk has the plain name too.
+    assert book.parts[0].number == 1 && book.parts[1].number == 1
+    let (one, two) = ("${root}/cut.mov", "${other}/cut.mov")
+    let first = greys_told(one, 0)?
+    let second = greys_told(two, first)?
+    // Half of the second fragment was written on the first disk. All of it is on the second one, and once.
+    assert first > 0 && second > 0 && first + second == 45
+    assert book.parts[0].frames == first && book.parts[1].frames == second
+    let sound = decoded_audio(wav_path(one))?.len() + decoded_audio(wav_path(two))?.len()
+    assert sound == 45 * 1600 * 4
+    assert recorded_timecode(one) == .Some(108_000) && recorded_timecode(two) == .Some(108_000 + first)
+    for path in [one.clone(), two.clone()] {
+        let scan = freemix.record.scan_fmp4(std.sys.Fs.read(path)?)
+        assert scan.error is .None && scan.boxes[scan.boxes.len() - 1].kind == "mfra"
+    }
+    let .Some(movie) = recorded_movie(one, [other.clone()]) else { assert false; return }
+    assert movie.finished && movie.lost == 0 && movie.pieces.len() == 2
+}

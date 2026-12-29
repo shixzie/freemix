@@ -1,0 +1,55 @@
+namespace freemix.control
+
+test "project guides: editors replace them, clients follow, undo works, the padlock holds and a restart keeps them" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "guides.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let p = pc_new_project()?
+        p.scenes = [freemix.model.Scene {}]
+        p.safe_area_guides = freemix.model.SafeAreaGuideSelection { outputs: true }
+        let core = ControlCore.from_project(cfg, p)?
+        let _ = save_control_project(mut core)?
+        let orig = core.snapshot()
+        let first = freemix.protocol.ProjectGuides { title: true }
+        assert orig.project_guides == first
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(orig)
+        let editor = pc_caller(.Graphics)
+        let tall = freemix.protocol.ProjectGuides { action: true, center_9_16: true,
+            custom: [freemix.protocol.ProjectGuideBox { x: 2_500, y: 2_000, width: 5_000, height: 6_000 }] }
+        let set = pc_cmd("a", "a", .SetProjectGuides { guides: tall.clone() })
+        for role in [freemix.protocol.Role.Operator, .Replay, .Audio, .Viewer] {
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), set, 1)?) == "forbidden"
+        }
+        assert pc_accepted_revision(control_submit_at(mut core, editor, pc_cmd("b", "b", .SetProjectGuides { guides: tall.clone() }), 2)?) == 1
+        assert core.snapshot().project_guides == tall
+        // The renderers read them from the project, and the old bit stays.
+        assert public_project_guides(core.project_template.safe_area_guides) == tall && core.project_template.safe_area_guides.outputs
+        assert recover_control_core(cfg, root)?.snapshot().project_guides == tall
+
+        let far = tall.clone()
+        far.custom[0].x = 9_000
+        assert control_submit_at(mut core, editor, pc_cmd("c", "c", .SetProjectGuides { guides: far }), 3)? is .Rejected { .. }
+
+        assert pc_accepted_revision(control_submit_at(mut core, editor, pc_cmd("u", "u", .Undo { expected_edit: 1 }), 4)?) == 2
+        assert core.snapshot().project_guides == first
+        let told: Vec<freemix.protocol.ProjectGuides> = []
+        for batch in core.events_page(0, 16).batches {
+            assert batch.events[0].event_type == "project_guides_changed"
+            let _ = freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))?
+            replica.apply_durable_batch(batch)?
+            if replica.snapshot is .Some(view) { told.push(view.project_guides.clone()) }
+        }
+        assert told == [tall.clone(), first.clone()]
+
+        // A padlock order must name the revision it was made from.
+        let lock = pc_cmd("l", "l", .SetEditLock { scope: .Project, locked: true })
+        lock.expected_revision = .Some(2)
+        assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Admin), lock, 5)?) == 3
+        let late = pc_cmd("d", "d", .SetProjectGuides { guides: tall })
+        assert zc_issue(control_submit_at(mut core, editor, late, 6)?) == "project_locked"
+        assert core.revision() == 3 && core.snapshot().project_guides == first
+        let _ = save_control_project(mut core)?
+        assert recover_control_core(cfg, root)?.snapshot().project_guides == first
+    }
+}

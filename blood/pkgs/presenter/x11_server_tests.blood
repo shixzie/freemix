@@ -1,0 +1,170 @@
+namespace freemix.presenter
+
+// The stage against a real X server without a monitor: Xvfb, whose one screen
+// `xrandr` divides into two. The picture is read back from the screen itself.
+// Skipped without Xvfb and xrandr, unless FM_REQUIRE_XVFB=1.
+
+priv fn xs_tools() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.test.Asserts } {
+    let there = std.sys.which("Xvfb", .BinaryOnly).is_some() && std.sys.which("xrandr", .BinaryOnly).is_some()
+    if !there { std.sys.Stdio.eprintln("SKIPPED: this test needs Xvfb and xrandr") }
+    assert there || std.sys.Env.var_non_empty("FM_REQUIRE_XVFB") is .None
+    there
+}
+
+priv fn xs_shell(script: str) -> str needs { std.sys.Process } {
+    let command = std.sys.command("sh")
+    command.args = ["-c", script.clone()]
+    command.timeout_ns = 60_000_000_000
+    let out = std.sys.Process.run(command) catch { _ => return "failed" }
+    out.stdout.trim()
+}
+
+/// Starts a server with a left and a right monitor of 800 x 600, and answers its process.
+priv fn xs_start(number: u64, options: str) -> u64 needs { std.sys.Process } {
+    let text = xs_shell("""
+        Xvfb :${number} -screen 0 1600x600x24 -nolisten tcp -noreset ${options} >/dev/null 2>&1 &
+        n=0
+        until xrandr -d :${number} >/dev/null 2>&1; do n=$$((n + 1)); [ $$n -lt 200 ] || break; sleep 0.1; done
+        xrandr -d :${number} --setmonitor LEFT 800/200x600/150+0+0 screen >/dev/null 2>&1
+        xrandr -d :${number} --setmonitor RIGHT 800/200x600/150+800+0 none >/dev/null 2>&1
+        echo $$!
+        """)
+    std.num.parse_u64(text) ?? 0
+}
+
+/// What is on the whole screen now, with the pointer if there is one: blue, green, red and an unused byte.
+priv fn xs_screen(seat: X11Seat, pointer: bool) -> Vec<u8> needs { freemix.devices.PipewireSys, std.sys.Clock } {
+    let raw = freemix.devices.pipewire_dial(seat.path) catch { _ => return [] }
+    let port = freemix.devices.pipewire_port(raw) catch { _ => return [] }
+    defer port.shut()
+    let c = freemix.io.x11_client(0, 0, freemix.io.X11Area { x: 0, y: 0, width: 1600, height: 600 }, pointer, .None)
+    let asked = false
+    for _ in 0..5_000 {
+        if c.stage == .Idle && !asked { asked = true; c.shoot() }
+        while !c.outbox.is_empty() {
+            let n = port.send(c.outbox, []) catch { _ => break }
+            c.outbox.consume(n)
+        }
+        let fds: Vec<i32> = []
+        while (try port.receive(mut c.inbox, mut fds)).is_ok() {}
+        if (try c.advance()).is_err() { return [] }
+        if c.picture.take() is .Some(picture) { return picture }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    []
+}
+
+priv fn xs_same(screen: [u8], left: u64, frame: freemix.types.RawVideo) -> bool {
+    let d = frame.format.dims
+    if screen.len() != 1600 * 600 * 4 { return false }
+    for y in 0..d.height {
+        for x in 0..d.width {
+            let at = (y * d.width + x) * 4
+            if xt_at(screen, 1600, left + x, y) != (frame.data[at], frame.data[at + 1], frame.data[at + 2]) { return false }
+        }
+    }
+    true
+}
+
+/// How long a step may take on a busy machine. Shorter than the runner's 120 s, which would end the test without a word.
+priv const XS_STEP_NS: u64 = 40_000_000_000
+
+/// Polls and presents until the screen shows `left` and `right`.
+priv fn xs_until(seat: X11Seat, left: freemix.types.RawVideo, right: Option<freemix.types.RawVideo>, mut now: u64) -> bool
+    needs { Presenter, freemix.devices.PipewireSys, std.sys.Clock } {
+    let end = std.sys.Clock.now() + XS_STEP_NS
+    while std.sys.Clock.now() < end {
+        now += 100
+        let _ = Presenter.poll(now)
+        let _ = try Presenter.present(0, .Program, left)
+        if right is .Some(frame) { let _ = try Presenter.present(1, .Program, frame) }
+        std.sys.Clock.sleep(std.time.millis(20))
+        let screen = xs_screen(seat, false)
+        if xs_same(screen, 0, left) && (right is .None || right is .Some(frame) && xs_same(screen, 800, frame)) { return true }
+    }
+    false
+}
+
+priv fn xs_story(seat: X11Seat, number: u64, options: str, mut server: u64) -> str
+    needs { Presenter, X11Desk, freemix.devices.PipewireSys, std.sys.Clock, std.sys.Process, std.sys.Fs } fails { PresenterError } {
+    let now = 0u64
+    x11_ready() catch { why => return why.message() }
+    let found = Presenter.inventory()?
+    if (found.map { d => d.id.value.clone() }) != ["x11:LEFT", "x11:RIGHT"].to_vec() { return "displays: ${std.text.show(found)}" }
+    let bare = xs_screen(seat, false)
+    // Xvfb puts the pointer in the middle and shows it over the empty desktop.
+    if xs_screen(seat, true) == bare { return "the test cannot see the pointer" }
+    Presenter.start([program_on(0), program_on(1)])?
+    let (one, two) = (xt_noise(800, 600, 1), xt_noise(800, 600, 2))
+    if !xs_until(seat, one, .Some(two.clone()), mut now) { return "two pictures" }
+    if xs_screen(seat, true) != xs_screen(seat, false) { return "a pointer lies over the output" }
+    let shares = (std.sys.Fs.read_text("/proc/${server}/maps") ?? "").contains("memfd:freemix")
+    if shares != options.is_empty() { return "shared memory: ${shares}" }
+    if !xs_until(seat, two, .Some(one.clone()), mut now) { return "a cut on both" }
+    let _ = xs_shell("xrandr -d :${number} --delmonitor RIGHT")
+    for _ in 0..600 {
+        now += 100
+        let _ = Presenter.poll(now)
+        if Presenter.status().outputs[1].health == .Waiting { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    if Presenter.status().outputs[1].health != .Waiting || Presenter.status().outputs[0].health == .Waiting { return "a monitor that is gone" }
+    let _ = xs_shell("xrandr -d :${number} --setmonitor RIGHT 800/200x600/150+800+0 none")
+    if !xs_until(seat, one, .Some(two.clone()), mut now) { return "a monitor that is back" }
+    // The whole server ends, and another one starts.
+    let _ = try std.sys.Process.kill(server, 9)
+    for _ in 0..600 {
+        now += 100
+        let _ = Presenter.poll(now)
+        if Presenter.status().error.is_some() { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    if Presenter.status().error != .Some(.InventoryFailed) { return "a server that is gone" }
+    server = xs_start(number, options)
+    if !xs_until(seat, two, .Some(one.clone()), mut now) { return "a new server" }
+    Presenter.shutdown()
+    let end = std.sys.Clock.now() + XS_STEP_NS
+    while std.sys.Clock.now() < end {
+        if xs_screen(seat, false) == bare { return "" }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    "the desktop is not as it was"
+}
+
+priv fn xs_run(options: str) -> str
+    needs { freemix.devices.PipewireSys, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    provide { FakeDesk.Memory } {
+        let number = 1_000 + std.sys.Clock.now() / 1_000 % 50_000
+        let server = xs_start(number, options)
+        assert server > 1
+        let seat = X11Seat { path: "/tmp/.X11-unix/X${number}", display: number, screen: 0, authority: "/nonexistent" }
+        let wrong = provide { X11Desk.Live(true), Stage.Fake } { provide { Stage.X11(true) } { provide { DirectPresenter } {
+            let said = ""
+            scope {
+                let worker = fork { x11_stage_worker(seat) }
+                said = xs_story(seat, number, options, mut server) catch { e => "a call failed: ${std.text.show(e)}" }
+                X11Desk.finish()
+                std.tasks.Task.join_ok(move worker)
+            }
+            said
+        } } }
+        let _ = try std.sys.Process.kill(server, 15)
+        wrong
+    }
+}
+
+test "x11 server: two outputs fill two monitors pixel by pixel, follow cuts, and survive the loss of a monitor and of the server" {
+    if !std.os.linux() { return }
+    provide { freemix.devices.PipewireSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        if !xs_tools() { return }
+        assert xs_run("") == ""
+    }
+}
+
+test "x11 server: without shared memory the same pictures arrive in the requests" {
+    if !std.os.linux() { return }
+    provide { freemix.devices.PipewireSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        if !xs_tools() { return }
+        assert xs_run("-extension MIT-SHM") == ""
+    }
+}

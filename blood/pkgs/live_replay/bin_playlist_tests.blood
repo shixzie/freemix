@@ -109,7 +109,7 @@ test "replay bin playlists: reels include the whole selection or refuse it befor
             assert kept.reels.len() == 1 && kept.reels[0].spec == made
             assert tell(mut w, .PlaylistFromBin { input: wid(11), bin: 20 }) == .Done(.Done)
             assert tell(mut w, .PlaylistPrev { input: wid(11) }) == .Done(.Done)
-            assert status_now(mut w)?.players[0].event == .Some(65)
+            assert status_now(mut w)?.players[0].event == .Some(257)
         }
     }
 }

@@ -38,7 +38,7 @@ priv fn guide_set_entries(mut o: Vec<GuideEntry>) {
     guide_add(mut o, "virtual.cut", VS_CUT, 1, .Take, "Cut camera", "Cortar cámara", "Live. Is at the chosen preset at once.", "En vivo. Salta al encuadre elegido.")
     guide_add(mut o, "virtual.hold", VS_HOLD, 1, .Take, "Hold camera", "Detener cámara", "Live. Stops the camera where it is.", "En vivo. Detiene la cámara donde está.")
     guide_add(mut o, "virtual.layer", VS_LAYER_ROW, VS_LAYER_ROWS.to_i64(), .Open, "Set layer {n}", "Capa {n} del set", "Chooses this layer.", "Elige esta capa.")
-    guide_add(mut o, "virtual.preset", VS_PRESET_ROW, VS_PRESET_ROWS.to_i64(), .Open, "Camera preset {n}", "Encuadre {n}", "Chooses this preset. The camera does not move.", "Elige este encuadre. La cámara no se mueve.")
+    guide_add(mut o, "virtual.preset", VS_PRESET_ROW, VS_PRESET_ROWS.to_i64(), .Open, "Set camera preset {n}", "Encuadre {n}", "Chooses this preset. The camera does not move.", "Elige este encuadre. La cámara no se mueve.")
 }
 
 priv fn guide_desk_page_fields(mut o: Vec<GuideEntry>) {

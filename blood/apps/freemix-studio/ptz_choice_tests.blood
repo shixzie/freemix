@@ -1,0 +1,136 @@
+namespace freemix_studio_main
+
+// Cameras 2, 3 and 4 of one daemon run.
+priv fn cct_page(id: str) -> freemix.protocol.PtzDeskStatus {
+    let page = camera_fixture(id)
+    for input in [3u64, 4] {
+        let more = page.cameras[0].clone()
+        more.input = deck_wire(input)
+        page.cameras.push(move more)
+    }
+    for i in 0..page.cameras.len() {
+        page.cameras[i].settled = .Some(true)
+        page.cameras[i].position = .Some(freemix.protocol.PtzDeskPosition { pan: 100, tilt: -5, zoom: .Some(7) })
+    }
+    page
+}
+
+test "PTZ window: a reconnect or a slow status keeps the chosen camera and its mark" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = camera_session(.Operator)?
+        let c = CameraChoice {}
+        s.ptz.page = .Some(cct_page("first"))
+        // A new window takes the first camera, and the operator another.
+        camera_follow(mut c, s, 0)
+        assert camera_chosen(c) == 2
+        camera_follow(mut c, s, 3)
+        assert camera_chosen(c) == 3
+        c.mark = camera_mark(s, 3, 4)
+        assert c.mark.is_some()
+        deck_offline(mut s, "Camera status timed out", 900)
+        assert s.ptz.page.is_none()
+        // Whatever the menu shows meanwhile, nothing is chosen from it.
+        for picked in [0u64, 2, 3] {
+            camera_follow(mut c, s, picked)
+            assert camera_chosen(c) == 3 && !c.gone && c.mark.is_some()
+        }
+        let back = cct_page("back")
+        back.cameras[1].epoch += 1
+        s.ptz.page = .Some(move back)
+        camera_follow(mut c, s, 3)
+        assert camera_chosen(c) == 3 && !c.gone
+        assert camera_return(c.mark, s, camera_chosen(c)) == .Some(.Goto { input: 3, pan: 100, tilt: -5, zoom: .Some(7) })
+        s.close()
+    }
+}
+
+test "PTZ window: a camera that is gone never becomes another one until the operator chooses" {
+    provide { freemix.client.ClientTransport.Memory } {
+        for cause in 0..3 {
+            let s = camera_session(.Operator)?
+            s.ptz.page = .Some(cct_page("first"))
+            let c = CameraChoice {}
+            camera_follow(mut c, s, 3)
+            c.mark = camera_mark(s, 3, 4)
+            assert c.mark.is_some()
+            let page = cct_page("next")
+            match cause {
+                0 => { let _ = page.cameras.try_remove(1) }
+                // The same number for another source, and of another daemon run.
+                1 => { page.cameras[1].generation += 1 }
+                _ => { page.run += 1 }
+            }
+            s.ptz.page = .Some(move page)
+            camera_follow(mut c, s, 3)
+            assert camera_chosen(c) == 0 && c.gone && c.mark.is_none()
+            // After a restart the same number is still listed.
+            let why = if cause == 2 { "The server restarted. Choose the camera again." } else { "The chosen camera is gone. Choose a camera." }
+            assert camera_missing_title(c, s, "Waiting for camera") == why
+            // The menu shows no item now, and stays so.
+            camera_follow(mut c, s, 0)
+            assert camera_chosen(c) == 0 && c.gone
+            camera_follow(mut c, s, 4)
+            assert camera_chosen(c) == 4 && !c.gone && c.mark.is_none()
+            s.close()
+        }
+    }
+}
+
+test "PTZ window: a mark goes with another choice, and a desk without its show yet loses no camera" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = camera_session(.Operator)?
+        let early = cct_page("early")
+        for i in 0..early.cameras.len() { early.cameras[i].generation = 0 }
+        s.ptz.page = .Some(move early)
+        let c = CameraChoice {}
+        camera_follow(mut c, s, 4)
+        s.ptz.page = .Some(cct_page("bound"))
+        camera_follow(mut c, s, 4)
+        assert camera_chosen(c) == 4 && !c.gone && c.target is .Some(t) && t.generation == 7
+        c.mark = camera_mark(s, 4, 4)
+        assert c.mark.is_some()
+        camera_follow(mut c, s, 2)
+        assert camera_chosen(c) == 2 && c.mark.is_none()
+        // A launch without cameras has nothing to choose and nothing gone.
+        let none = cct_page("none")
+        none.cameras = []
+        s.ptz.page = .Some(move none)
+        let fresh = CameraChoice {}
+        camera_follow(mut fresh, s, 0)
+        assert camera_chosen(fresh) == 0 && !fresh.gone
+        assert camera_missing_title(fresh, s, "No cameras granted at launch") == "No cameras granted at launch"
+        s.close()
+    }
+}
+
+test "PTZ window: the menu keeps the chosen camera through a break and shows none after a restart" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = camera_session(.Operator)?
+        let c = CameraChoice {}
+        s.ptz.page = .Some(cct_page("first"))
+        let menu = camera_menu_plan(mut c, s, [], -1)
+        assert menu.ids == [2u64, 3, 4].to_vec() && menu.at == 0 && menu.input == 2
+        // The operator chooses the third camera, and the network breaks.
+        menu = camera_menu_plan(mut c, s, menu.ids, 2)
+        assert menu.at == 2 && menu.input == 4
+        deck_offline(mut s, "Camera status timed out", 900)
+        menu = camera_menu_plan(mut c, s, menu.ids, menu.at)
+        assert menu.ids == [2u64, 3, 4].to_vec() && menu.at == 2 && menu.input == 4
+        // The camera keeps its number, not its place.
+        let back = cct_page("back")
+        let _ = back.cameras.try_remove(0)
+        s.ptz.page = .Some(move back)
+        menu = camera_menu_plan(mut c, s, menu.ids, menu.at)
+        assert menu.ids == [3u64, 4].to_vec() && menu.at == 1 && menu.input == 4 && !c.gone
+        let again = cct_page("again")
+        again.run += 1
+        s.ptz.page = .Some(move again)
+        for _ in 0..3 {
+            menu = camera_menu_plan(mut c, s, menu.ids, menu.at)
+            assert menu.ids == [2u64, 3, 4].to_vec() && menu.at == -1 && menu.input == 0 && c.gone
+        }
+        menu = camera_menu_plan(mut c, s, menu.ids, 2)
+        assert menu.at == 2 && menu.input == 4 && !c.gone
+        s.close()
+    }
+}

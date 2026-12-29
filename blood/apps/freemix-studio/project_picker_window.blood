@@ -159,8 +159,8 @@ priv fn picker_name_controls(mut w: ProjectPickerWindow, app: Ref, lang: freemix
         freemix.ui.guide_text("For the next new project or copy. Empty: a new project takes the name of its file, a copy keeps its name.",
             "Para el próximo proyecto o copia. Vacío: un proyecto nuevo toma el nombre del archivo y una copia conserva el suyo."), lang)
     picker_describe(w.video, freemix.ui.guide_text("Canvas and rate for a new show", "Lienzo y frecuencia para un programa nuevo"),
-        freemix.ui.guide_text("Leave blank for 1920x1080@30/1 or enter a size and exact frame rate. Templates keep their settings.",
-            "Vacío usa 1920x1080@30/1. Admite tamaño y frecuencia exacta. Las plantillas conservan sus ajustes."), lang)
+        freemix.ui.guide_text("Leave blank for 1920x1080@30/1 or enter a size and an exact rate from 12 to 240 frames per second. Templates keep their settings.",
+            "Vacío usa 1920x1080@30/1. Admite tamaño y frecuencia exacta de 12 a 240 fotogramas por segundo. Las plantillas conservan sus ajustes."), lang)
     picker_describe(w.recent.view, freemix.ui.guide_text("Recent projects", "Proyectos recientes"),
         freemix.ui.guide_text("Projects opened before, newest first.", "Proyectos abiertos antes, primero el más reciente."), lang)
     picker_describe(w.missing.view, freemix.ui.guide_text("Missing media", "Archivos ausentes"),

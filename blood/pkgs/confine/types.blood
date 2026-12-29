@@ -9,6 +9,10 @@ pub enum Profile {
     /// Becomes FFmpeg, or another tool that cannot confine itself: starts that one program and no other, reads and writes
     /// only what is named, and reaches the network only when `network` says so. See `become_confined`.
     Tool
+    /// Becomes a converter of documents, as LibreOffice, that starts programs of its own and talks to them. Neither it nor
+    /// any of them gets an internet socket. Nothing else is taken away: files and limits are for whoever starts it, so
+    /// the other fields do not count, and naming a right is a mistake. See `become_confined`.
+    Converter
 }
 
 /// What one helper may use. The parent makes it and hands it over as one argument, `word`; there are no secrets in it.

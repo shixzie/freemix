@@ -48,6 +48,8 @@ pub extern service KeyKit {
     priv fn hot_target() -> u64 = "GetApplicationEventTarget";
     priv fn hot_add(code: u32, modifiers: u32, id: u64, target: u64, options: u32, @ptr mut out: [u64]) -> i32 = "RegisterEventHotKey";
     priv fn hot_drop(key: u64) -> i32 = "UnregisterEventHotKey";
+    // Whether a key of the keyboard is down now. 0 is the state of this login.
+    priv fn key_down(state: i32, code: u16) -> u8 = "CGEventSourceKeyState";
 }
 
 priv fn window_responder(win: Ref) -> Responder needs { OutputKit, KeyKit } {

@@ -100,6 +100,33 @@ using mapped presentation time. Policies:
 Interlaced sources preserve field metadata until an output or effect requires
 deinterlacing. Supported policies include weave, bob, blend, and motion-adaptive
 backend when available. Tests cover field order and cadence.
+A file is probed for its field order, a camera's is the scan mode saved with the
+input, and a network stream says it with every picture. A stream that begins
+interlaced is opened again with a deinterlacer at once. One that turns
+interlaced later (a channel after a film, a camera after its slate) gets a
+second connection beside the first over SRT and over multicast UDP and RTP, and
+the first plays on until the other has pictures. Over HTTP (playlists too),
+RTSP, RTMP and TCP a second connection might start a recording again from its
+beginning, on air. So there, over unicast UDP and RTP, whose port only one
+reader can have, and where a server takes one reader only, the pictures stay
+combed until the next connection of the open input, which has the deinterlacer.
+A live stream has it at once when the operator closes and opens its input. That
+does not help a recording: it begins with its progressive part again, and is
+combed again after the turn. A progressive stream has no deinterlacer and none
+of its delay.
+
+A camera on Linux opens in one of the modes it lists: the nearest size to the
+saved one, then the nearest rate, then the best pixel format, raw before Motion
+JPEG. So a webcam that reaches 1080p30 only in Motion JPEG is opened in that,
+and not in raw pictures at 5 a second. A saved format that the camera has
+(`Nv12`, `I420`, `Bgra8`) comes before size and rate; `Rgba8`, the default,
+chooses none. Only formats that FFmpeg can be asked for by name take part.
+H.264 is taken only when no other format comes within 3 pictures a second of
+the asked rate, or above it, at that size; where the H.264 itself stays below
+the asked rate, its own rate counts. A camera that gives no picture in the
+chosen format is opened again at once without a format, and stays so until it
+is unplugged. The daemon's log says at each opening what was asked, offered and
+taken, and the capture report of the input has the mode.
 
 ## 5. Audio pipeline
 
@@ -263,6 +290,32 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
 | Windows capture | Missing | |
 | Hardware codecs and zero-copy paths | No evidence | Pictures go through main memory |
 
+- **SRT and RTMP inputs whose sound comes before its pictures.** The sound waits for its
+  own picture, up to about five seconds. Meanwhile the input is silent and keeps its last
+  picture, or shows nothing if it has had none, and its status is `buffering`. After that
+  the sound plays alone: the input is `playing` with the fault `no_pictures`. Pictures that
+  come later are shown in step, after a gap in the sound: less than a second, or one to two
+  if an RTMP publisher had sent no key frame until then, because its decoder starts again.
+  After such a wait pictures that stay more than two and a half seconds late are not shown. An RTMP publisher that announces no
+  pictures is heard after two seconds, without a fault; `--rtmp-record` keeps no file of
+  it, because a file begins with a key frame. A publisher that sends a picture
+  less often than every five seconds loses sound each time. An SRT sender may be heard only
+  after about eight seconds if the daemon joins long before its next key frame, because
+  FFmpeg looks at the stream first (8.0 s in one measurement). An SRT caller input that has
+  given nothing for `timeout_ms` (0 is ten seconds) is connected anew. Until its first media
+  it gets three seconds more in every attempt, the longest that it may be calling, because
+  FFmpeg does not say when it reached the sender; the daemon does not count from the
+  connection itself. A rendezvous gets the same three seconds, though it may call for up to
+  thirty: if the other side comes late, its attempt is still dropped and made again. So
+  for a sender with key frames more than five seconds apart leave it at 0 or set 10,000 or
+  more.
+- **What the `media_bytes` of an SRT input count.** The compressed picture, or the sound if
+  only that is taken, as it came out of the connection. Of a damaged stream they are what
+  arrived: damaged packets count, without the part they lost. FFmpeg counts them by a copy
+  of the stream. From FFmpeg 8.0 on that copy is the last output, because FFmpeg can stop
+  for good on a stream with losses if it is the first (seen on 9.1). Older releases, and one
+  that does not tell its version, keep it first: they would end the input's sound on
+  pictures without an early key frame, and 7.1.5 was not seen to stop.
 - **Pictures** are 8-bit RGBA by default. `--linear-video` asks for the linear float
   path. Both run on the CPU ([gpu-and-rendering.md](gpu-and-rendering.md) section 5).
 - **Replay** stores uncompressed RGBA8 and stereo sound, in one folder for all

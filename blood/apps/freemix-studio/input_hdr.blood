@@ -1,0 +1,11 @@
+namespace freemix_studio_main
+
+/// What becomes of an input's HDR pictures in a show that works in 8 bits, in the words of its row.
+priv fn input_hdr_text(hdr: freemix.protocol.InputHdr) -> freemix.ui.GuideText {
+    match hdr {
+        .Mapped => freemix.ui.guide_text("HDR, converted", "HDR, convertido"),
+        .FilterMissing => freemix.ui.guide_text("HDR not converted: the server's FFmpeg lacks a filter", "HDR sin convertir: al FFmpeg del servidor le falta un filtro"),
+        .TableFailed => freemix.ui.guide_text("HDR not converted: the server could not write the table for it", "HDR sin convertir: el servidor no pudo escribir la tabla"),
+        .CodingUnsupported => freemix.ui.guide_text("HDR not converted: its color coding is not supported", "HDR sin convertir: su codificación de color no es compatible"),
+    }
+}

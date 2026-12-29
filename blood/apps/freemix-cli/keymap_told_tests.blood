@@ -1,0 +1,15 @@
+namespace freemix_cli_main
+
+test "keymap: press tells what went wrong, not what was said last, and never that nothing can have changed" {
+    let bad = keymap_told("F1\tcut\n", 1, 0, "Cut: refused, no")
+    assert bad.exit_code == 1 && bad.stdout == "F1\tcut\n" && bad.stderr == "error: Cut: refused, no"
+    let good = keymap_told("F1\tcut\n", 0, 0, "Cut: refused, no")
+    assert good.exit_code == 0 && good.stderr == ""
+    assert keymap_told("F1\tnothing\n", 0, 1, "").stderr == "error: a key stands for nothing here"
+    assert keymap_untold(true, false, "") == "the show did not answer in time" && keymap_untold(false, false, "gone") == "gone"
+    assert keymap_untold(true, true, "").ends_with("may still be carried out, look before you press again")
+}
+
+test "keymap: press waits longer for a key than the daemon takes for its answer" {
+    assert freemix.session_io.KEY_ANSWER_MS + 500 <= KEYMAP_PRESS_MS
+}

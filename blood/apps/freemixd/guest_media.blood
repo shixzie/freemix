@@ -175,35 +175,41 @@ priv fn adopt_talk_path(mut t: Talkback, media: freemix.guest.LobbyMedia) -> boo
         }
         if !renewed.voice && t.paths[i].term == media.audio_term { return true }
     }
-    let .Ok(voice) = (try output_side(t.config)) else {
+    let hold = guest_voice_hold(t, freemix.guest.MEDIA_VOICE_START)
+    if talk_path(t, guest, media.generation) is .Some(i) { hold = std.num.max<u64>(hold, t.paths[i].hold) }
+    let .Ok(voice) = (try guest_voice_queue(t.config, hold)) else {
         t.paths.retain { p => p.guest != guest }
         return false
     }
     if talk_path(t, guest, media.generation) is .Some(i) {
         t.paths[i].voice = move voice
+        t.paths[i].hold = hold
         t.paths[i].term = media.audio_term
         return true
     }
     t.paths.retain { p => p.guest != guest }
-    t.paths.push(TalkPath { guest, generation: media.generation, audio_in: media.audio_in, term: media.audio_term, voice: move voice })
+    t.paths.push(TalkPath { guest, generation: media.generation, audio_in: media.audio_in, term: media.audio_term, voice: move voice, hold })
     true
 }
 
-/// Before `begin_talkback`, with the same `frames`. Takes one tick of every
-/// allowed microphone.
-priv fn pull_guest_sound(mut t: Talkback, frames: u64) needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks } {
-    t.linked.clear()
+/// Before `begin_talkback`. Moves all that came from every allowed microphone
+/// into the guest's queue, which is asked for the tick's frames there.
+priv fn pull_guest_sound(mut t: Talkback, _frames: u64) needs { freemix.guest.GuestLobby, freemix.guest.MediaLinks } {
+    let before = std.mem.replace(mut t.linked, [])
     for media in freemix.guest.MediaLinks.lines() {
         t.linked.push((media.guest.value, media.generation))
         if !adopt_talk_path(mut t, media) { continue }
-        let voice = freemix.guest.MediaLinks.take_voice(media.guest, media.generation, frames)
+        let heard = freemix.guest.MediaLinks.hear_voice(media.guest, media.generation)
+        let hold = guest_voice_hold(t, heard.hold)
+        if talk_path(t, media.guest.value, media.generation) is .Some(i) { hold_guest_voice(mut t.paths[i], hold) }
         let at = 0u64
-        while at < voice.len() {
-            let end = std.num.min(at + TALK_MOST, voice.len())
-            let _ = push_guest_voice(mut t, media.guest.value, media.generation, voice[at..end])
+        while at < heard.samples.len() {
+            let end = std.num.min(at + TALK_MOST, heard.samples.len())
+            let _ = push_guest_voice(mut t, media.guest.value, media.generation, heard.samples[at..end])
             at = end
         }
     }
+    end_guest_voices(mut t, before)
 }
 
 /// Keeps the newest `frames` of a queue.

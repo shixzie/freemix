@@ -4,12 +4,16 @@ priv struct ScreenKid {
     spec: freemix.process.ProcSpec
     out: Vec<u8> = []
     log: str = ""
+    /// What came through the pipe that `ProcSpec.note` asks for, and whether that was closed.
+    note: Vec<u8> = []
+    noted: bool = false
     exit: Option<u8> = .None
     gone: bool = false
 }
 
 priv struct ScreenStage {
     kids: Vec<ScreenKid> = []
+    looks: u64 = 0
     /// What each query prints from now on, by its program and last argument.
     answers: Map<str, (str, u8)>
 }
@@ -19,9 +23,15 @@ priv service ScreenScript {
     fn answer(key: str, text: str, code: u8)
     fn send(id: u64, data: [u8])
     fn finish(id: u64, log: str, code: u8)
+    /// Prints more on standard error and goes on.
+    fn say(id: u64, line: str)
+    /// How often that was read, of all children.
+    fn looks() -> u64
     /// The newest live child of a program, or zero.
     fn running(program: str) -> u64
     fn args(id: u64) -> Vec<str>
+    /// The text on the child's second input, once that has ended. None before, and for a child without one.
+    fn note(id: u64) -> Option<str>
     fn live() -> u64
 }
 
@@ -38,6 +48,8 @@ priv layer ScreenKids: freemix.process.Processes, ScreenScript {
             s.kids[id - 1].exit = .Some(code)
         }
     }
+    fn say(id: u64, line: str) { stage.with { mut s => s.kids[id - 1].log = "${s.kids[id - 1].log}${line}\n" } }
+    fn looks() -> u64 { stage.with { mut s => s.looks } }
     fn running(program: str) -> u64 {
         stage.with { mut s =>
             let found = 0u64
@@ -46,6 +58,12 @@ priv layer ScreenKids: freemix.process.Processes, ScreenScript {
         }
     }
     fn args(id: u64) -> Vec<str> { stage.with { mut s => s.kids[id - 1].spec.args.clone() } }
+    fn note(id: u64) -> Option<str> {
+        stage.with { mut s =>
+            let k = s.kids[id - 1]
+            if k.spec.note && k.noted { .Some(std.text.from_utf8_lossy(k.note.view_of())) } else { .None }
+        }
+    }
     fn live() -> u64 {
         stage.with { mut s =>
             let n = 0u64
@@ -78,22 +96,30 @@ priv layer ScreenKids: freemix.process.Processes, ScreenScript {
         if !bytes.is_empty() { .Moved { bytes: bytes.len() } } else if done { .Closed } else { .Blocked }
     }
     fn poll_once(id: u64) -> freemix.process.ProcStatus {
-        let exit = stage.with { mut s => s.kids[id - 1].exit }
+        let (exit, said) = stage.with { mut s => (s.kids[id - 1].exit, s.kids[id - 1].log.len()) }
         freemix.process.ProcStatus {
             id, pid: 9, phase: if exit is .Some(code) { .Exited { exit: .Code { code } } } else { .Running },
-            stdin_open: false, stdout_open: true, extra_open: false, stderr_bytes: 0,
+            stdin_open: false, stdout_open: true, extra_open: false, stderr_bytes: said,
         }
     }
     fn stderr(id: u64) -> freemix.process.StderrTail {
-        let log = stage.with { mut s => s.kids[id - 1].log.clone() }
+        let log = stage.with { mut s =>
+            s.looks += 1
+            s.kids[id - 1].log.clone()
+        }
         freemix.process.StderrTail { bytes: std.bytes.of_str(log), dropped: 0 }
     }
-    fn close(id: u64, port: freemix.process.ProcPort) {}
+    fn close(id: u64, port: freemix.process.ProcPort) { if port == .Note { stage.with { mut s => s.kids[id - 1].noted = true } } }
     fn stop(id: u64, policy: freemix.process.StopPolicy) {}
     fn release(id: u64) { stage.with { mut s => s.kids[id - 1].gone = true } }
     fn abort(id: u64) { stage.with { mut s => s.kids[id - 1].gone = true } }
     fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
-    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer { .Closed }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer {
+        if port != .Note { return .Closed }
+        let data = bytes.to_vec()
+        stage.with { mut s => s.kids[id - 1].note.push_bytes(data) }
+        .Moved { bytes: bytes.len() }
+    }
 }
 
 priv fn screen_process(pid: u64, parent: u64, started: u64) needs { std.sys.Fs } fails { std.sys.IoError } {

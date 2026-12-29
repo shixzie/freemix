@@ -40,7 +40,7 @@ pub fn refusal_status(code: str) -> u16 {
         "revision_conflict" => 409u16,
         "invalid_command" => 422u16,
         "not_found" => 404u16,
-        "conflict" => 409u16,
+        "conflict" | "preview_changed" | "tbar_replaced" | "tbar_moved" => 409u16,
         "unavailable" | "outcome_unknown" | "journal_busy" => 503u16,
         "resource_exhausted" => 429u16,
         "internal" => 500u16,
@@ -100,8 +100,17 @@ pub struct ApiInputView {
     pub closed: bool
     pub offline: Option<str>
     pub preparing: bool = false
+    /// Live, but the sound that it is set to have is not there.
+    @std.Json(omit_empty: true) pub without_sound: Option<bool> = .None
+    /// `hdr_mapped` or `hdr_unmapped`, for an input that brings HDR into an 8-bit show, and why it is the second.
+    @std.Json(omit_empty: true) pub hdr: Option<str> = .None
+    @std.Json(omit_empty: true) pub hdr_reason: Option<str> = .None
     /// Frames that it is shown and heard late.
     pub delay_frames: u32 = 0
+    /// Only of a virtual input, and then whole.
+    @std.Json(omit_empty: true) pub look: Option<freemix.protocol.WireInputLook> = .None
+    /// Only of a virtual input: the input whose source it shows in the end.
+    @std.Json(omit_empty: true) pub shows: Option<u64> = .None
 }
 
 /// One overlay channel in API answers.
@@ -145,9 +154,13 @@ pub struct ApiStatusView {
     pub inputs: Vec<ApiInputView>
     pub input_categories: Vec<freemix.protocol.InputCategoryStatus> = []
     pub overlays: Vec<ApiOverlayView>
+    /// The selection that `/api/monitor/guides` draws.
+    pub project_guides: freemix.protocol.ProjectGuides = freemix.protocol.ProjectGuides {}
     /// Present, and true, only while the program that controls the daemon has
     /// gone and the show runs on without it.
     @std.Json(omit_empty: true) pub controller_lost: Option<bool> = .None
+    /// The highest input number the show ever used. A removed input's number is refused.
+    pub top_input: u64 = 0
 }
 
 /// Input list served by `/api/inputs`.
@@ -183,7 +196,7 @@ pub struct ApiCutRequest {
 @derive(Eq, Show, std.Json)
 pub struct ApiTransitionRequest {
     pub idempotency_key: Option<str> = .None
-    /// Guards a single take of the existing Preview. Required for stinger_1..stinger_8.
+    /// Guards the take. Required for stinger_1..stinger_8, which take Preview and no `input`.
     @std.Json(omit_empty: true) pub expected_revision: Option<u64> = .None
     pub kind: str = "fade"
     pub duration_ms: Option<u32> = .None
@@ -197,6 +210,7 @@ pub struct ApiOverlaySetRequest {
     pub channel: u8
     pub source: Option<u64> = .None
     pub active: bool = true
+    /// The channel's new length, for a take. Its kind stays, but a channel that cuts becomes a fade.
     pub duration_ms: Option<u32> = .None
 }
 
@@ -233,8 +247,12 @@ pub fn api_input_view(status: freemix.protocol.InputStatus) -> ApiInputView {
         color_label: status.lifecycle.color_label.clone(),
         paused: status.lifecycle.paused,
         closed: status.lifecycle.closed,
+        hdr: status.lifecycle.hdr.clone(), hdr_reason: status.lifecycle.hdr_reason.clone(),
         offline: status.lifecycle.offline.clone(),
         preparing: status.lifecycle.preparing,
+        without_sound: status.lifecycle.without_sound,
+        look: status.look.clone(),
+        shows: if status.shows is .Some(input) { .Some(input.value) } else { .None },
     }
 }
 
@@ -322,6 +340,8 @@ pub fn api_status_view(snapshot: freemix.protocol.SnapshotMessage) -> ApiStatusV
         inputs,
         input_categories: snapshot.input_categories.clone(),
         overlays: snapshot_overlay_views(snapshot),
+        project_guides: snapshot.project_guides.clone(),
+        top_input: snapshot.top_input,
     }
 }
 

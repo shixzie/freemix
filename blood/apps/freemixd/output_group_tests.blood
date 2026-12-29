@@ -6,11 +6,14 @@ priv struct OgSink {
     pushes: u64 = 0
     stopped: bool = false
     dead: bool = false
+    /// Asked to stop, it goes on until it is killed.
+    deaf: bool = false
 }
 
 priv service OgStage {
     fn refuse(port: u64)
     fn kill(name: str)
+    fn deafen(name: str)
     fn sinks() -> Vec<str>
     fn stops() -> Vec<str>
 }
@@ -22,9 +25,10 @@ priv fn og_name(target: freemix.live_sink.SinkTarget) -> str {
 }
 
 priv fn og_answer(c: OgSink, handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus {
+    let done = c.stopped && !c.deaf
     freemix.live_sink.SinkStatus {
-        handle, phase: if c.dead { .Failed { reason: .Stalled } } else if c.stopped { .Finished } else { .Running },
-        ended: c.stopped || c.dead, accepted_frames: c.pushes, accepted_samples: 0, dropped_frames: 0, repaired_values: 0,
+        handle, phase: if c.dead { .Failed { reason: .Stalled } } else if done { .Finished } else if c.stopped { .Draining } else { .Running },
+        ended: done || c.dead, accepted_frames: c.pushes, accepted_samples: 0, dropped_frames: 0, repaired_values: 0,
         queued_frames: 0, queued_bytes: 0, encoded_frames: c.pushes, encoded_us: 0, output_bytes: 0,
     }
 }
@@ -34,6 +38,7 @@ priv layer OgCalls: freemix.live_sink.Sinks, OgStage {
     let state: std.sync.Mutex<OgState> = std.sync.Mutex.new(OgState {})
     fn refuse(port: u64) { state.with { mut s => s.refused = port } }
     fn kill(name: str) { state.with { mut s => { for row in mut s.rows { if row.name == name { row.dead = true } } } } }
+    fn deafen(name: str) { state.with { mut s => { for row in mut s.rows { if row.name == name { row.deaf = true } } } } }
     fn sinks() -> Vec<str> { state.with { s => s.rows.map { row => row.name.clone() } } }
     fn stops() -> Vec<str> { state.with { s => s.stops.clone() } }
     fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } {
@@ -202,6 +207,8 @@ test "output group: real FFmpeg records and publishes to four local playlists wh
             let p = og_project(targets)?
             let show = og_show(p)
             let live = og_live(mut show, p, "${dir}/show.mp4")?
+            // Nobody hangs here, so only a machine that is far too slow could meet a deadline.
+            for d in mut live.destinations { if d.status.id != 5 || d.recorder { d.spec.drain_ms = 300_000 } }
             assert og_send(mut show, .Start, og_all(true))
             for i in 0..600 {
                 if i >= 120 && live.destinations.any({ d => d.status.id == 5 && d.latched }) { break }
@@ -216,7 +223,7 @@ test "output group: real FFmpeg records and publishes to four local playlists wh
             }
             assert og_states(live) == "1r=recording 1s=live 2s=live 3s=live 4s=live 5s=failed"
             assert og_send(mut show, .Stop, og_all(true))
-            for _ in 0..2_000 {
+            for _ in 0..60_000 {
                 rtm_tick(mut live, mut show, p, 0.0)
                 if live.destinations.all({ d => d.handle.is_none() && d.finishing.is_empty() }) { break }
                 std.sys.Clock.sleep(std.time.millis(5))

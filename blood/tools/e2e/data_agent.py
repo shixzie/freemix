@@ -7,6 +7,13 @@ SECRET = "agent-feed-secret-0123456789"
 DESK, KEPT = WORK + "/desk", WORK + "/added/added.json"
 
 
+LATE = "team,points,start\nPuma,%s,2026-12-28T23:30:00Z\n"
+# The rules of `late`: a number with decimals and separators, and a time moved to another offset, over midnight.
+RULES = """[{ field: "1", column: "start", kind: "text", fallback: "TBC", rule: { date: { pattern: "%d.%m.%Y %H:%M", utc_offset: "+01:00" } } },
+ { field: "2", column: "points", kind: "text", fallback: "TBC", rule: { format: { decimals: 2, thousands: ".", point: "," } } }]"""
+STARTS, POINTS = "29.12.2026 00:30", "1.234,57"
+
+
 def passed(what): print("PASS " + what, flush=True)
 
 
@@ -97,7 +104,7 @@ def run():
     Show("show", media=("--native-media",)).stop()
     Show.fresh = False
     os.makedirs(DESK); os.makedirs(os.path.dirname(KEPT), mode=0o700)
-    put("scores.csv", "team,points\nÁguilas,3\nLynx,5\n"); put("late.csv", "team,points\nPuma,1\n")
+    put("scores.csv", "team,points\nÁguilas,3\nLynx,5\n"); put("late.csv", LATE % "1234.565")
     with open(WORK + "/outside.csv", "w") as f: f.write("team,points\nSecret,1\n")
     os.symlink(WORK + "/outside.csv", DESK + "/link.csv")
     feeds = WORK + "/feeds.json"
@@ -135,6 +142,7 @@ def run():
         a.call("data.add", dict(source, run=run), change=True)
         bind = {"mapping": "lower", "source": "scores", "input": "5", "run": run, "row": 0, "fields": [{"field": "1", "column": "team", "kind": "text"}, {"field": "2", "column": "points", "kind": "text"}]}
         a.call("data.map", dict(bind, fields=[{"field": "99", "column": "team", "kind": "text"}]), change=True, refused="bad_mapping")
+        a.call("data.map", dict(bind, fields=[{"field": "2", "column": "points", "kind": "text", "rule": {"format": {"decimals": 7}}}]), change=True, refused="bad_mapping")
         a.call("data.map", bind, change=True); a.shows(5, ("Águilas", "3"))
         a.call("data.map", dict(bind, mapping="second"), change=True, refused="input_taken")
         look = a.until("the preview", "data.preview", {"mapping": "lower", "row": 1}, lambda p: p["ready"])
@@ -168,11 +176,11 @@ return { run: g.run, ready: t.ready, rows: t.rows };"""
         good, got = a.tool("execute", {"code": """const now = await tools.show.get({});
 const g = await tools.data.grants({});
 await tools.data.add({ project: now.project, log: now.log, retryKey: "late.add.%d", run: g.run, source: "late", format: "csv", folder: "desk", path: "late.csv", interval_ms: 1000 });
-await tools.data.map({ project: now.project, log: now.log, retryKey: "late.map.%d", run: g.run, mapping: "late", source: "late", input: "6", key_column: "team", value: "Puma", fields: [{ field: "1", column: "team", kind: "text" }, { field: "2", column: "points", kind: "text" }] });
-return (await tools.data.grants({})).mappings;""" % (a.count, a.count)})
+await tools.data.map({ project: now.project, log: now.log, retryKey: "late.map.%d", run: g.run, mapping: "late", source: "late", input: "6", key_column: "team", value: "Puma", fields: %s });
+return (await tools.data.grants({})).mappings;""" % (a.count, a.count, RULES)})
         if not good or got["result"] != ["lower", "late"]: raise Failed("Code Mode: %r" % got)
-        a.shows(6, ("Puma", "1"))
-        passed("Code Mode: two programs test, add and map a second source, which follows its row by key")
+        a.shows(6, (STARTS, POINTS))
+        passed("Code Mode: two programs test, add and map a second source, which follows its row by key and writes a number and a date by their rules")
 
         a.until("the file of additions", "data.grants", {}, lambda g: g["saved"]); a.close()
         if stat.S_IMODE(os.stat(KEPT).st_mode) != 0o600 or SECRET in open(KEPT).read(): raise Failed("the file of additions")
@@ -180,7 +188,8 @@ return (await tools.data.grants({})).mappings;""" % (a.count, a.count)})
         good, got = b.one("data.test", source); b.close()
         if good or got["code"] not in ("permission_denied", "grant_required"): raise Failed("an operator tests a source: %r" % got)
         show.stop(); put("scores.csv", "team,points\nTigres,4\n"); show.start()
-        a = Agent(show, "edit", "graphics-read"); a.shows(5, ("Tigres", "4")); a.shows(6, ("Puma", "1"))
+        a = Agent(show, "edit", "graphics-read"); a.shows(5, ("Tigres", "4")); a.shows(6, (STARTS, POINTS))
+        put("late.csv", LATE % "n/a"); a.shows(6, (STARTS, "TBC"))
         run = a.call("data.grants")["run"]
         a.call("data.remove", {"run": run, "kind": "source", "name": "late"}, change=True, refused="in_use")
         for kind, name in (("mapping", "late"), ("source", "late"), ("mapping", "lower"), ("source", "scores")): a.call("data.remove", {"run": run, "kind": kind, "name": name}, change=True)
@@ -189,7 +198,7 @@ return (await tools.data.grants({})).mappings;""" % (a.count, a.count)})
         a.until("the file of additions", "data.grants", {}, lambda g: g["saved"]); a.close()
         kept = json.load(open(KEPT))
         if kept["sources"] or kept["mappings"]: raise Failed("the file still has %r" % kept)
-        passed("restart: both sources and mappings come back from the owner's file; an operator's key tests nothing; what is removed is gone from the file and writes no more")
+        passed("restart: both sources and mappings come back from the owner's file with their rules, and what is no number gives the fallback; an operator's key tests nothing; what is removed is gone from the file and writes no more")
         if SECRET in open(show.log.name, errors="replace").read(): raise Failed("a secret is in the log")
     except Failed:
         print(open(show.log.name).read()[-1500:]); raise

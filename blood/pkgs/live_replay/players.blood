@@ -244,9 +244,9 @@ priv fn plays_on(c: freemix.replay.ReplayChannel) -> bool {
     cued(c) is .Some(_) && c.transport == .Playing && is_replay_speed(c.rate.permille)
 }
 
-/// Moves decks that just reached the end of their event to the next playlist entry. Linked decks
+/// The playlist entries that decks go on with when they reach the end of their event. Linked decks
 /// that end together move on only if both can.
-priv fn settle_ends(mut w: Worker, a: bool, b: bool) {
+priv fn next_entries(w: Worker, a: bool, b: bool) -> (Option<u64>, Option<u64>) {
     // An event cued from outside the playlist does not lead into it.
     let next_a: Option<u64> = if a && w.player_a.playlist_index.is_some() { next_entry(w.store.state.events, w.player_a, true) } else { .None }
     let next_b: Option<u64> = if b && w.player_b.playlist_index.is_some() { next_entry(w.store.state.events, w.player_b, true) } else { .None }
@@ -254,6 +254,12 @@ priv fn settle_ends(mut w: Worker, a: bool, b: bool) {
         next_a = .None
         next_b = .None
     }
+    (next_a, next_b)
+}
+
+/// Moves decks that just reached the end of their event to the next playlist entry.
+priv fn settle_ends(mut w: Worker, a: bool, b: bool) {
+    let (next_a, next_b) = next_entries(w, a, b)
     if a {
         if next_a is .Some(i) { cue_entry(mut w, .A, i, true) } else { w.player_a.ended = true }
     }

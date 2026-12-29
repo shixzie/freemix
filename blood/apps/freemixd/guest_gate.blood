@@ -3,7 +3,9 @@ namespace freemixd_main
 // Requests are judged by their headers before any of the body is kept.
 // The routes check the same again once the body is there, since a permission
 // may end meanwhile. So this only decides how much a stranger can make the
-// daemon hold: nothing.
+// daemon hold: `STRANGER_BODY_BYTES`, and more only for what carries its proof
+// in the body, a signed push or a guest's invitation. SECURITY_REVIEW.md, 3.3,
+// has the bytes of each door.
 
 /// What anybody may send without a token, on paths with no limit of their own.
 priv const STRANGER_BODY_BYTES: u64 = 4_096
@@ -26,12 +28,21 @@ priv fn protocol_token(offered: str) -> Option<str> {
 }
 
 /// The refusal for a wrong bearer token of an address that has tried too many,
-/// or for a large body of a stranger. Guests have secrets of their own, a data
-/// feed signs its body, and forms are limited by their routes.
-priv fn stranger_gate(req: http.Request) -> Option<http.Response>
-    needs { freemix.api.TokenAuthenticator, freemix.web_access.WebAccess, freemix.web_access.ClientAddress } {
+/// or for a large body of somebody whose headers do not show who it is. That
+/// is a token, or for the forms of the web pages and the drawing page the
+/// cookie of a sign-in. Guests have secrets of their own, and a signed push is
+/// judged by [[push_gate]].
+priv fn stranger_gate(req: http.Request, sessions: std.sync.Shared<std.sync.Mutex<Vec<freemix.gateway.Session>>>, doors: PushDoors) -> Option<http.Response>
+    needs { freemix.api.TokenAuthenticator, freemix.web_access.WebAccess, freemix.web_access.ClientAddress, std.sys.Clock } {
     let path = std.bytes.to_str(req.path()) ?? ""
-    if guest_gate_key(path).is_some() || path.starts_with(FEED_PUSH_PATH) { return .None }
+    if guest_gate_key(path).is_some() { return .None }
+    let size = match req.header("Content-Length") { .Some(text) => std.num.parse_u64(text) ?? 0xffff_ffff, .None => 0u64 }
+    let small = size <= STRANGER_BODY_BYTES && req.header("Transfer-Encoding") is .None
+    // Only its route has the limit of a push. Another method or a longer path is a request like any other.
+    if req.match_status == 200 && push_door(path, doors) is .Some(door) {
+        // What is small goes to its route, which also counts it as refused for the operator.
+        return if small { .None } else { push_gate(req, door, zoom_clock().1) }
+    }
     let known = false
     if presented_token(req) is .Some(token) {
         known = freemix.api.TokenAuthenticator.authenticate(token).is_some()
@@ -39,9 +50,9 @@ priv fn stranger_gate(req: http.Request) -> Option<http.Response>
             return .Some(http.Response.status(429).with_header("Retry-After", "${wait}").with_header("Cache-Control", "no-store"))
         }
     }
-    if known || path == "/titles/action" || path == "/titles/preview" || path == "/desk/do" || path == freemix.telestrator_web.INK_POST { return .None }
-    let size = match req.header("Content-Length") { .Some(text) => std.num.parse_u64(text) ?? 0xffff_ffff, .None => 0u64 }
-    if size <= STRANGER_BODY_BYTES && req.header("Transfer-Encoding") is .None { return .None }
+    if known || small { return .None }
+    if freemix.gateway.large_form(path) && freemix.gateway.signed_in(req, sessions) { return .None }
+    if path == freemix.telestrator_web.INK_POST && freemix.telestrator_web.ink_device(req) { return .None }
     .Some(http.Response.status(401).with_header("Cache-Control", "no-store"))
 }
 
@@ -84,13 +95,40 @@ priv fn guest_gate(req: http.Request, tls: bool, hosts: Vec<str>, port: u16) -> 
     }
 }
 
+/// What the inner exchange says to the head alone.
+priv fn answer_to_head(meta: http.RequestMeta, req: http.Request) -> Option<http.Response> needs { http.Exchange } {
+    let bare = req.clone()
+    bare.body_span = std.bytes.Span { off: 0, len: 0 }
+    let outcome = http.Exchange.handle(meta, mut bare, .Empty)
+    match move outcome {
+        .Reply(page) => .Some(page.clone()),
+        _ => .None,
+    }
+}
+
+/// The answer to a refused head. A long form of nobody gets what a small one
+/// gets: the route's own page, which says in the reader's language to sign in
+/// again. A push is shown to [[unproven_push]], which counts it for its source.
+priv fn refused_head(meta: http.RequestMeta, req: http.Request, doors: PushDoors, blank: http.Response) -> http.Response needs { http.Exchange } {
+    let path = std.bytes.to_str(req.path()) ?? ""
+    if blank.status == 401 && freemix.gateway.large_form(path) {
+        if answer_to_head(meta, req) is .Some(page) && page.status == 401 { return page.clone() }
+    } else if blank.status != 403 && req.match_status == 200 && push_door(path, doors) is .Some(_) {
+        let _ = answer_to_head(meta, req)
+    }
+    blank.clone()
+}
+
 /// Mount it around the exchange that has the guest routes. `hosts` and `port`
 /// are those of `WebBoundary`, and `tls` is what the guest routes got.
-priv layer GuestGate(tls: bool, hosts: Vec<str>, port: u16): http.Exchange needs { http.Exchange, freemix.guest.MediaLinks,
-    freemix.api.TokenAuthenticator, freemix.web_access.WebAccess, freemix.web_access.ClientAddress } {
+/// `sessions` is the table of the layer that serves the pages. It and `doors`
+/// are values and no services, for the reason in page_door.blood.
+priv layer GuestGate(tls: bool, hosts: Vec<str>, port: u16, sessions: std.sync.Shared<std.sync.Mutex<Vec<freemix.gateway.Session>>>, doors: PushDoors): http.Exchange
+    needs { http.Exchange, freemix.guest.MediaLinks,
+        freemix.api.TokenAuthenticator, freemix.web_access.WebAccess, freemix.web_access.ClientAddress, std.sys.Clock } {
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
         if guest_gate(req, tls, hosts, port) is .Some(answer) { return .Reply(answer.clone()) }
-        if stranger_gate(req) is .Some(answer) { return .Reply(answer.clone()) }
+        if stranger_gate(req, sessions, doors) is .Some(answer) { return .Reply(refused_head(meta, req, doors, answer)) }
         http.Exchange.check_head(meta, req)
     }
     ..

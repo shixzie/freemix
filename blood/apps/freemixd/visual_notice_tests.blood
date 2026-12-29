@@ -1,0 +1,60 @@
+namespace freemixd_main
+
+priv fn vw_binding(n: u64) -> VisualBinding {
+    let id = freemix.types.InputId { value: 6 + n }
+    let target = freemix.model.SceneLayerRef { scene: freemix.types.SceneId { value: 1 }, layer: freemix.types.LayerId { value: n } }
+    VisualBinding { key: "wash", inputs: 1, source: VisualInput { id, owner: 0 },
+        link: freemix.live_video.VisualLink { target, input: id, width: 64, height: 32, generation: 1 } }
+}
+
+/// The notices of a whole page, as a control client gets it over the wire.
+priv fn vw_told(rack: VisualRack) -> Vec<str> fails { freemix.protocol.WireError } {
+    let page = freemix.protocol.StatisticsPage { at_ms: 1, cost_us: 2, rows: visual_rows(rack),
+        extra: freemix.protocol.ExtraEncodeRow { answer: "unknown", reason: "no_encoder" } }
+    let server = freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
+    let message = freemix.protocol.StatisticsMessage { server, request_id: "a", body: .Page(page) }
+    let line = freemix.protocol.encode_server_line(.Statistics(message))?
+    let out: Vec<str> = []
+    let decoded = freemix.protocol.decode_server_line(line)?
+    if decoded is .Statistics(back) && back.body is .Page(got) {
+        for row in got.rows { if row.metric == "show.visual_notice" { out.push(row.subject.clone()) } }
+    }
+    out
+}
+
+test "visual edits: a page with the longest notices reaches a control client whole" {
+    let rack = VisualRack {}
+    for n in 1..=4u64 { rack.slots.push(vw_binding(n)) }
+    let long = ""
+    for _ in 0..30 { long.push("ten bytes ") }
+    rack.slots[0].notice = .Some(freemix.live_effects.TOO_SLOW)
+    rack.slots[1].notice = .Some("ISF compile error at 0:31: no function with name 'missingInk'")
+    rack.slots[2].notice = .Some(long.clone())
+    let got = vw_told(rack)?
+    assert got.len() == 3 && got[0] == freemix.live_effects.TOO_SLOW
+    assert got[1] == "ISF compile error at 0:31: no function with name 'missingInk'"
+    // More than fits is cut, and the page still goes out.
+    assert got[2].len() == freemix.protocol.MAX_VISUAL_NOTICE_BYTES && long.starts_with(got[2])
+}
+
+test "visual edits: the statistics have the whole words of a compile error" {
+    let rack = VisualRack {}
+    rack.slots.push(vw_binding(1))
+    let told = "ISF compile error at 0:31: no function with name 'missingInk'"
+    let refused: Vec<freemix.live_effects.Edit> = [.Refused { detail: told.clone() }]
+    provide { VwEdits(refused) } {
+        let _ = visual_result(mut rack.slots[0], 0, 1)
+        assert vw_notices(rack) == [told.clone()] && rack.slots[0].refused == 1
+    }
+    provide { VwEdits([freemix.live_effects.Edit.Recovered, .Unavailable { detail: freemix.live_effects.TOO_SLOW }, .Recovered]) } {
+        // It takes back its own words only.
+        let _ = visual_result(mut rack.slots[0], 0, 2)
+        assert vw_notices(rack) == [told.clone()]
+        let _ = visual_result(mut rack.slots[0], 0, 3)
+        assert vw_notices(rack) == ["The effect is too slow: its layer is plain until it keeps up"]
+        let _ = visual_result(mut rack.slots[0], 0, 4)
+        assert vw_notices(rack).is_empty() && rack.slots[0].reloads == 0
+    }
+    // The names in other rows stay short.
+    assert plain_subject("0123456789012345678901234567890123456789").len() == 32
+}

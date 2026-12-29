@@ -1,0 +1,49 @@
+namespace freemix.daemon_arguments
+
+/// Every further line of the help, with the option it explains.
+priv const HELP_NOTES: [(str, str); 6] = [
+    ("--replay-camera-dir", "repeat for up to eight inputs and keep the same paths on restart"),
+    ("--replay-audio-channels", "set the input and deck channel maps to receive discrete channels"),
+    ("--replay-audio-channels", "missing channels are silent, movie exports use 1–2"),
+    ("--video-decoder", "Both require --native-media and default to software."),
+    ("--video-decoder", "Decode applies to local video clips. Only auto may"),
+    ("--video-decoder", "fall back to software. See apps/freemixd/VIDEO.md."),
+]
+
+/// The options a line of the help begins with: names, their values and commas, up to two spaces.
+priv fn help_heads(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !line.starts_with("  --") { return out }
+    let body = line[2..].clone()
+    let head = body.split("  ")[0].clone()
+    for word in head.split(" ") {
+        if word.starts_with("--") { out.push(if word.ends_with(",") { word[0..word.len() - 1].clone() } else { word.clone() }) }
+    }
+    out
+}
+
+test "help lines: every option is told once, is one the daemon knows, and its further lines stand under it" {
+    let help = help_text()
+    let begin = std.text.find(help, "Options:\n") ?? help.len()
+    assert begin < help.len()
+    let seen: Vec<str> = []
+    let under = ""
+    let notes = 0u64
+    let options = help[begin..].clone()
+    for line in options.split("\n") {
+        let heads = help_heads(line)
+        for name in heads {
+            assert !seen.contains(name)
+            assert !error_of(serve_words(["${name}="].to_vec())).starts_with("unknown option")
+            seen.push(name.clone())
+            under = name.clone()
+        }
+        if heads.is_empty() && line.starts_with("   ") {
+            let own = false
+            for (option, words) in HELP_NOTES { if words == line.trim() && option == under { own = true } }
+            assert own
+            notes += 1
+        }
+    }
+    assert notes == HELP_NOTES.len && seen.contains("--replay-camera-dir") && seen.contains("--recover-to-checkpoint")
+}

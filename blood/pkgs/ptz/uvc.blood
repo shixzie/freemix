@@ -21,8 +21,9 @@ pub struct UvcOrder {
 @derive(Copy, Eq, Show)
 pub enum UvcLoss { Identity, Controls, Unavailable, Unknown }
 
-/// The live readings are in whole driver steps, relative to zero for
-/// pan and tilt. A setpoint or a cached control is never an observation.
+/// The driver's latest answer in whole steps, relative to zero for pan and
+/// tilt. Of many cameras it is the last order, which the kernel or the
+/// firmware repeats while the motor still travels.
 @derive(Copy, Eq, Show)
 pub struct UvcReading {
     pub at: CameraStand
@@ -31,7 +32,13 @@ pub struct UvcReading {
     pub zoom: Option<AxisLimits> = .None
     pub focus: bool = false
     pub auto: Option<bool> = .None
+    /// No order waits, and the answers have stood still for a while.
     pub stable: bool = false
+    /// A motor slower than assumed may still carry out the last orders.
+    pub travels: bool = false
+    /// The answers have been seen to follow the motor on every axis that
+    /// was sent anywhere. Only then do they show that the camera rests.
+    pub told: bool = true
 }
 
 @derive(Copy)
@@ -84,8 +91,15 @@ priv fn uvc_ready(c: PtzCamera) -> bool {
     c.local.loss.is_none() && c.local.seen.is_some() && c.local.order.motion != .Stop
 }
 
-priv fn uvc_resting(c: PtzCamera) -> bool {
+/// Every order has been sent. The motor may still be on its way.
+priv fn uvc_idle(c: PtzCamera) -> bool {
     c.local.order.motion == .Idle && c.local.seen is .Some(reading) && reading.stable
+}
+
+/// Nothing is known to move any more. Whether the camera has shown that it
+/// rests is another question: [[UvcReading.told]].
+priv fn uvc_resting(c: PtzCamera) -> bool {
+    uvc_idle(c) && c.local.seen is .Some(reading) && !reading.travels
 }
 
 /// Called only after the ordinary authorization and target tests.
@@ -93,7 +107,7 @@ priv fn uvc_resting(c: PtzCamera) -> bool {
 priv fn uvc_order_allowed(c: PtzCamera, cmd: freemix.protocol.PtzCommand) -> Option<freemix.protocol.PtzFault> {
     let .Some(s) = c.local.seen else { return .Some(.Offline) }
     let driving = c.local.order.motion is .Drive { .. }
-    if !uvc_resting(c) && !(driving && cmd is .Drive { .. }) { return .Some(.Busy) }
+    if !uvc_idle(c) && !(driving && cmd is .Drive { .. }) { return .Some(.Busy) }
     match cmd {
         .Drive { zoom, focus, .. } => {
             if zoom != 0 && s.zoom.is_none() { return .Some(.Invalid) }
@@ -147,8 +161,12 @@ priv fn uvc_status(u: UvcChannel, mut row: freemix.protocol.PtzDeskCamera) {
             .Unknown => "uvc_outcome_unknown"
         })
     }
-    if row.state == .Ready && row.resting && u.seen is .Some(s) {
+    let .Some(s) = u.seen else { return }
+    // Until here `resting` only says that no order waits and that the time
+    // of a slow motor has passed.
+    if row.state == .Ready && row.resting {
         row.position = .Some(freemix.protocol.PtzDeskPosition { pan: s.at.pan, tilt: s.at.tilt, zoom: s.at.zoom })
         row.settled = .Some(true)
     }
+    row.resting = row.resting && s.told
 }

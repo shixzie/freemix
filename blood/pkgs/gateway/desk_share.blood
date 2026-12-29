@@ -1,0 +1,81 @@
+namespace freemix.gateway
+
+// Between two changes of the show, many tablets with the same page cost the show
+// thread one build of it, not one each. What a role sees of a page in one language
+// differs between its readers only in the key of their forms. So a page that was
+// just built goes to the next reader as it is, with that reader's own key in it.
+// Every change ends all copies: while a fader moves, each request is a build again.
+
+/// A copy counts while nothing was changed in the show, and this long at most, since clocks and
+/// transitions move without a change. A page asks every 500 ms, so one tablet alone always gets a new one.
+priv const DESK_COPY_MS: u64 = 250
+priv const DESK_COPIES: u64 = 16
+/// What else an address may name that changes a page. The Clocks page itself never sends it, so it gets no copy.
+priv const DESK_OTHERS: [str; 3] = ["offset", "done", "plain"]
+
+// Holds the form keys of sessions. No Show or JSON derives.
+priv struct DeskCopy {
+    /// All that the page depends on beside the show: role, language and the title's number. The show is
+    /// always the same one: a server has the project that it was started with, and copies end with it.
+    who: str
+    /// The form key of the reader it was built for.
+    key: str
+    revision: u64
+    at_ms: u64
+    html: str = ""
+}
+
+priv struct DeskCopies { rows: Vec<DeskCopy> = [] }
+
+priv fn desk_copies() -> std.sync.Mutex<DeskCopies> { std.sync.Mutex.new(DeskCopies {}) }
+
+/// The reader of a page that is shared, as a copy without its text. None for every other request, and for
+/// a browser that is not signed in now.
+priv fn desk_reader(req: http.Request, path: str, tag: str, store: std.sync.Shared<std.sync.Mutex<Vec<Session>>>) -> Option<DeskCopy>
+    needs { freemix.api.TokenAuthenticator, freemix.ingress.Authority, std.sys.Clock } {
+    if path != CLOCKS || req.method() != .Get { return .None }
+    let query = std.bytes.to_str(req.query()) ?? ""
+    let cookie_key = cookie(req, COOKIE)
+    if cookie_key.is_empty() { return .None }
+    for name in DESK_OTHERS { if !field(query, name).is_empty() { return .None } }
+    let es = freemix.catalog.catalog_language(field(query, "lang")) == "es"
+    let title = std.num.parse_u64(field(query, "input")) ?? 0
+    let .Some(session) = held_session(store, cookie_key, req.header("Host") ?? "", seconds()) else { return .None }
+    let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(session.token) else { return .None }
+    // No batches: only the number of the last change.
+    let .Ok(events) = (try freemix.ingress.Authority.events_page(0, 0)) else { return .None }
+    .Some(DeskCopy { who: "${std.text.show(caller.role)} ${tag} ${es} ${title}", key: session.csrf.clone(), revision: events.latest_revision, at_ms: std.sys.Clock.now() / 1_000_000 })
+}
+
+priv fn desk_fresh(row: DeskCopy, reader: DeskCopy) -> bool {
+    row.revision == reader.revision && reader.at_ms >= row.at_ms && reader.at_ms - row.at_ms < DESK_COPY_MS
+}
+
+priv fn desk_copy(copies: std.sync.Mutex<DeskCopies>, reader: Option<DeskCopy>) -> Option<http.Response> {
+    let .Some(asks) = reader else { return .None }
+    let found: Option<str> = copies.with { c =>
+        let html: Option<str> = .None
+        for i in 0..c.rows.len() {
+            if c.rows[i].who == asks.who && desk_fresh(c.rows[i], asks) { html = .Some(c.rows[i].html.replace(c.rows[i].key, asks.key)) }
+        }
+        html
+    }
+    let .Some(text) = found else { return .None }
+    .Some(http.Response.text(200, text.clone()).with_content_type("text/html; charset=utf-8"))
+}
+
+/// Keeps the page that was built for `reader`. Copies that no longer count go.
+priv fn desk_keep(copies: std.sync.Mutex<DeskCopies>, reader: Option<DeskCopy>, page: http.Response) {
+    let .Some(asks) = reader else { return }
+    if page.status != 200 { return }
+    let html = std.bytes.to_str(page.body.as_bytes()) ?? ""
+    // Only a page with the reader's key in it is one that another reader's key makes that reader's own.
+    if !html.contains(asks.key) { return }
+    copies.with { mut c =>
+        let i: u64 = 0
+        while i < c.rows.len() {
+            if c.rows[i].who == asks.who || !desk_fresh(c.rows[i], asks) || c.rows.len() >= DESK_COPIES { let _ = c.rows.try_remove(i) } else { i += 1 }
+        }
+        c.rows.push(DeskCopy { who: asks.who.clone(), key: asks.key.clone(), revision: asks.revision, at_ms: asks.at_ms, html: html.clone() })
+    }
+}

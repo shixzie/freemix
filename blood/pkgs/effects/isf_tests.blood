@@ -63,7 +63,7 @@ test "ISF: diagnostics locate the actual input and field on original lines" {
     assert isf_refusal(r#"{"ISFVSN":"2",
  "INPUTS":[{"NAME":"TIME","TYPE":"event"}]}"#, .Invalid, 2)
     assert isf_refusal(r#"{"ISFVSN":"2",
- "INPUTS":[{"NAME":"enabled","TYPE":"bool","DEFAULT":1}]}"#, .Invalid, 2)
+ "INPUTS":[{"NAME":"enabled","TYPE":"bool","DEFAULT":2}]}"#, .Invalid, 2)
     assert isf_refusal(r#"{"ISFVSN":"2",
  "INPUTS": [ ]
  "PASSES": [ {} ]}"#, .Invalid, 3)
@@ -81,7 +81,7 @@ test "ISF: unsupported resources, types and dimension expressions are explicit" 
 
 test "ISF: dimensions, target budget and shared names are checked before planning" {
     assert isf_refusal(r#"{"ISFVSN":"2","PASSES":[
- {"TARGET":"half","WIDTH":"$WIDTH/0"},{}]}"#, .Invalid, 2)
+ {"TARGET":"halved","WIDTH":"$WIDTH/0"},{}]}"#, .Invalid, 2)
     assert isf_refusal(r#"{"ISFVSN":"2","PASSES":[
  {"TARGET":"big","WIDTH":4096,"HEIGHT":4096,"FLOAT":true},{}]}"#, .Limit, 2)
     assert isf_refusal(r#"{"ISFVSN":"2","INPUTS":[{"NAME":"glow","TYPE":"float"}],

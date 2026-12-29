@@ -1,5 +1,5 @@
 """Judges a real freemixd that is fed input on which its checker traps, hangs or runs out of time."""
-import base64, hashlib, http.client, io, json, os, secrets, signal, socket, statistics, struct, subprocess, sys, threading, time, zipfile, zlib
+import base64, hashlib, http.client, io, json, os, secrets, shutil, signal, socket, statistics, struct, subprocess, sys, threading, time, zipfile, zlib
 
 BIN, WORK = sys.argv[1], sys.argv[2]
 MARK = "VET" + secrets.token_hex(6)
@@ -29,15 +29,42 @@ def tree(folder):
     return {k: v for k, v in out.items() if k != ".writer.lock"}
 
 
+def saved(show):
+    """The files of a running show that change only with an edit or a script. Beside them the daemon writes the position of the
+    show into journal/journal_progress once a second, through a file with a name of its own."""
+    lasting = ("journal.log", "script_runs", "script_log.1.jsonl", "script_log.jsonl")
+    out = {}
+    for at, _, names in os.walk(show):
+        for name in names:
+            path = os.path.relpath(os.path.join(at, name), show)
+            if path == ".writer.lock" or (path.startswith("journal/") and name not in lasting): continue
+            try:
+                with open(os.path.join(at, name), "rb") as f: out[path] = hashlib.sha256(f.read()).hexdigest()
+            # Some other file's copy that was just put in place.
+            except FileNotFoundError: pass
+    return out
+
+
+def at_rest(show):
+    """`saved`, once the daemon has written what it owes: an accepted change can make it write the journal and project.json anew a moment after its answer."""
+    for _ in range(20):
+        first = saved(show); time.sleep(1); then = saved(show)
+        if first == then: return then
+    raise SystemExit("FAIL the files of the show do not come to rest: %s" % differ(first, then))
+
+
+def differ(a, b): return sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+
+
 class Daemon:
     def __init__(self, bundle, mark=MARK, media=True, more=(), env_more={}):
         self.log = bundle + ".log"
         open(self.log, "w").close()
         self.http, control = free_port(), free_port()
         self.control = "127.0.0.1:%d" % control
-        self.admin, self.viewer = secrets.token_hex(32), secrets.token_hex(32)
+        self.admin, self.viewer, self.operator = (secrets.token_hex(32) for _ in range(3))
         env = {k: v for k, v in os.environ.items() if not k.startswith("FREEMIX")}
-        env.update(HOME=WORK, FREEMIX_OPERATOR_TOKEN=secrets.token_hex(32), FREEMIX_VIEWER_TOKEN=self.viewer, FREEMIX_ADMIN_TOKEN=self.admin)
+        env.update(HOME=WORK, FREEMIX_OPERATOR_TOKEN=self.operator, FREEMIX_VIEWER_TOKEN=self.viewer, FREEMIX_ADMIN_TOKEN=self.admin)
         if mark: env["FREEMIX_VET_SELFTEST"] = mark
         env.update(env_more)
         began = time.monotonic()
@@ -50,9 +77,9 @@ class Daemon:
             time.sleep(0.005)
         self.ready = time.monotonic() - began
 
-    def get(self, path):
+    def get(self, path, token=None):
         link = http.client.HTTPConnection("127.0.0.1", self.http, timeout=10)
-        link.request("GET", path, headers={"Authorization": "Bearer " + self.viewer})
+        link.request("GET", path, headers={"Authorization": "Bearer " + (token or self.viewer)})
         answer = link.getresponse()
         return json.loads(answer.read()) if answer.status == 200 else None
 
@@ -82,6 +109,46 @@ def runs(d, what):
 
 # ------------------------------------------------------------------ opening a project
 
+def nice(pid):
+    """As the kernel tells it."""
+    try:
+        with open("/proc/%s/stat" % pid) as f: return int(f.read().rsplit(")", 1)[1].split()[16])
+    except (OSError, IndexError): return None
+
+
+class Priorities(threading.Thread):
+    """The nice values of the children that try what a daemon reads at its start, by kind. Nobody knows that daemon's number yet.
+    A child of the kind `cut` is killed when it has been seen often enough, which saves the rest of its time."""
+
+    def __init__(self, cut=None):
+        super().__init__(daemon=True)
+        self.on, self.seen, self.cut = True, {}, cut
+        self.start()
+
+    def run(self):
+        while self.on:
+            for line in subprocess.run(["pgrep", "-a", "-f", "try-input (project|checkpoint|social|catalogue)$"], capture_output=True, text=True).stdout.splitlines():
+                pid, kind = line.split()[0], line.split()[-1]
+                try: ours = b"FREEMIX_VET_SELFTEST=" + MARK.encode() in open("/proc/%s/environ" % pid, "rb").read()
+                except OSError: continue
+                value = nice(pid) if ours else None
+                # None: it has ended since.
+                if value is None: continue
+                self.seen.setdefault(kind, []).append(value)
+                if kind == self.cut and len(self.seen[kind]) >= 10:
+                    try: os.kill(int(pid), signal.SIGKILL)
+                    except OSError: pass
+            time.sleep(0.2)
+
+    def judge(self, *kinds):
+        """Ends it. A check of some seconds is seen many times; its first moments, before the child could set anything, are not enough."""
+        self.on = False
+        self.join(5)
+        for kind in kinds:
+            seen = self.seen.get(kind, [])
+            check(len(seen) > 5 and set(seen[3:]) == {nice(os.getpid())}, "no show runs yet, so the check of a %s steps back behind nothing: %s" % (kind, seen[:20]))
+
+
 def opening():
     print("== opening a project")
     show = WORK + "/show.freemix"
@@ -89,13 +156,25 @@ def opening():
     name = d.status()["show_name"]
     d.end()
     os.makedirs(show + "/journal", exist_ok=True)
-    note = show + "/journal/note"
+    # A file that the daemon reads and that harms nothing without the switch: a bad line of the old log is skipped.
+    note = show + "/journal/script_log.1.jsonl"
     times = {}
     for word, reason, words in (("trap", "checker_failed", "it made the checker fail"), ("slow", "checker_too_slow", "it took the checker too long")):
         with open(note, "w") as f: f.write("%s-%s" % (MARK, word))
         before = tree(show)
         for turn in range(3 if word == "trap" else 1):
-            d = Daemon(show)
+            began, priorities = time.monotonic(), Priorities()
+            try: d = Daemon(show)
+            except RuntimeError as e:
+                priorities.judge()
+                # The child gets 20 s of processor time and 30 s on the clock. On a full machine the clock runs out first, which
+                # says nothing about the project: then there is no stand-in, and the daemon ends.
+                check(word == "slow" and "the project was not opened: the checker did not get enough processor time" in str(e), "opening/%s: %s" % (word, e))
+                check(tree(show) == before, "opening/%s: the project is as it was" % word)
+                print("   the machine was too busy for the check of 20 s, and the daemon said so")
+                times.setdefault(word, []).append(time.monotonic() - began)
+                continue
+            priorities.judge(*(["project"] if word == "slow" else []))
             s = runs(d, "opening/" + word)
             times.setdefault(word, []).append(d.ready)
             check(s["show_name"] == "NOT OPENED: show.freemix", "opening/%s: the desks are told: %s" % (word, s["show_name"]))
@@ -104,6 +183,13 @@ def opening():
             code = d.end()
             check(code == 0, "opening/%s: the stand-in ends well: %s" % (word, code))
             check(tree(show) == before, "opening/%s: the project is as it was" % word)
+    # The file that is slow to read is still there.
+    before, priorities = tree(show), Priorities(cut="checkpoint")
+    d = Daemon(show, more=("--recover-to-checkpoint",))
+    priorities.judge("checkpoint")
+    check(runs(d, "opening/checkpoint")["show_name"] == "NOT OPENED: show.freemix", "opening/checkpoint: a stand-in runs")
+    d.end()
+    check(tree(show) == before, "opening/checkpoint: nothing was given up of a project that was not opened")
     os.remove(note)
     d = Daemon(show)
     check(d.status()["show_name"] == name and "NOT OPENED" not in d.said(), "opening: the repaired project opens again")
@@ -117,6 +203,23 @@ def opening():
     os.remove(note)
     print("   ready after: plain %.0f ms, stand-in after a trap %.0f ms, after the time limit %.1f s" % (
         times["plain"][0] * 1000, statistics.median(times["trap"]) * 1000, times["slow"][0]))
+
+
+def bare():
+    """Without project.json there is nothing to give to a child. The daemon must not make a project around such files and read them itself."""
+    print("== a folder without project.json")
+    for name in ("script_runs", "script_log.jsonl", "script_log.1.jsonl", "journal_progress", "journal_timers", "journal.log"):
+        folder = WORK + "/bare-%s.freemix" % name
+        os.makedirs(folder + "/journal")
+        with open(folder + "/journal/" + name, "w") as f: f.write(MARK + "-trap")
+        before = tree(folder)
+        try:
+            d = Daemon(folder)
+            opened = d.said()
+            d.end()
+            check(False, "bare/%s: it was opened: %s" % (name, opened[-300:]))
+        except RuntimeError as e: check("ended with 1" in str(e) and "project.json is missing" in str(e), "bare/%s: refused with the reason: %s" % (name, str(e)[-300:]))
+        check(tree(folder) == before, "bare/%s: the folder is as it was" % name)
 
 
 # ------------------------------------------------------------------ what a child costs
@@ -343,14 +446,22 @@ VERSION = protocol()
 
 class Watch(threading.Thread):
     """Asks for the frame number all the time: it must go on, and the answers, which come from the loop that runs
-    the show, must not be late."""
+    the show, must not be late. With every answer it notes what the kernel counted for the show's thread, so that a
+    stand tells a show that waited for a processor from one that was held."""
 
     def __init__(self, d):
         super().__init__(daemon=True)
-        self.d, self.on, self.rows = d, True, []
+        self.d, self.on, self.rows, self.own = d, True, [], ""
+        self.skipped = d.get("/api/audio/meters")["skipped_ticks"]
         self.start()
 
+    def thread(self, path):
+        """Milliseconds on a processor and in line for one, since the thread began."""
+        with open(path) as f: ran, waited = f.read().split()[:2]
+        return int(ran) / 1e6, int(waited) / 1e6
+
     def run(self):
+        self.own = "/proc/self/task/%d/schedstat" % threading.get_native_id()
         link = http.client.HTTPConnection("127.0.0.1", self.d.http, timeout=10)
         while self.on:
             began = time.perf_counter()
@@ -359,17 +470,27 @@ class Watch(threading.Thread):
                 frame = json.loads(link.getresponse().read())["frame"]
             except (OSError, http.client.HTTPException, ValueError, KeyError): return
             now = time.perf_counter()
-            self.rows.append((now, frame, (now - began) * 1000))
+            try: spent = self.thread("/proc/%d/task/%d/schedstat" % (self.d.child.pid, self.d.child.pid)) + self.thread(self.own)
+            except OSError: return
+            self.rows.append((now, frame, (now - began) * 1000, spent, time.time()))
             time.sleep(0.002)
 
     def stop(self, what):
         """Milliseconds: the median answer, the worst one, and the longest time without a new frame."""
         self.on = False
         self.join(12)
-        held, last = 0.0, self.rows[0]
+        held, last, stand = 0.0, self.rows[0], (self.rows[0], self.rows[0])
         for row in self.rows:
             if row[1] != last[1]:
-                held, last = max(held, row[0] - last[0]), row
+                if row[0] - last[0] > held: held, stand = row[0] - last[0], (last, row)
+                last = row
+        first, end = self.rows[0], self.rows[-1]
+        frames, (a, b) = max(1, end[1] - first[1]), stand
+        ran, waited, own_ran, own_waited = (y - x for x, y in zip(a[3], b[3]))
+        print("   %s: %d frames in %.1f s, %d ticks left out; the show's thread ran %.1f ms and stood in line %.1f ms for each frame" % (what, frames,
+            end[0] - first[0], self.d.get("/api/audio/meters")["skipped_ticks"] - self.skipped, (end[3][0] - first[3][0]) / frames, (end[3][1] - first[3][1]) / frames))
+        print("   its longest stand, %.0f ms up to %.3f: the show's thread ran %.0f ms, stood in line %.0f ms, slept %.0f ms, and the frame number went on by %d; this watcher stood in line %.0f ms, its slowest answer in there took %.0f ms" % (
+            held * 1000, b[4], ran, waited, max(0, held * 1000 - ran - waited), b[1] - a[1], own_waited, max(x[2] for x in self.rows if a[0] < x[0] <= b[0]) if held else 0))
         ms = [r[2] for r in self.rows]
         check(self.d.child.poll() is None and held < 0.2 and self.rows[-1][1] > self.rows[0][1], what + ": the frame counter went on; longest stand %.0f ms" % (held * 1000))
         return statistics.median(ms), max(ms), held * 1000
@@ -465,7 +586,7 @@ def commands():
     accepted("a new title", c.ask(create(41, "First"), now()))
     accepted("a title edit", c.ask(edit(41, rename("Second")), now()))
     text = "%s-trap" % MARK
-    base, before, was = now(), tree(show), counts(d)
+    base, before, was = now(), at_rest(show), counts(d)
     key = "again-" + secrets.token_hex(4)
     refused("a title edit", c.ask(edit(41, rename(text)), base, key))
     refused("the same edit under the same key", c.ask(edit(41, rename(text)), base, key))
@@ -477,7 +598,8 @@ def commands():
     piece = {"sha256": hashlib.sha256(sent).hexdigest(), "bytes": len(sent)}
     c.request("TitleDesignRequest", {"query": {"input": 41, "part": "Overview", "offset": 0}, "piece": dict(piece, offset=0, data=base64.b64encode(sent).decode())})
     refused("a title edit in pieces", c.ask({"TitleDesign": {"operation": {"EditSent": dict(piece, input=41)}}}, base))
-    check(now() == base and tree(show) == before, "refused title edits leave the show, its journal and its files as they were")
+    after = saved(show)
+    check(now() == base and after == before, "refused title edits leave the show, its journal and its files as they were: revision %s then %s, changed %s" % (base, now(), differ(before, after)))
 
     options = {"auto_next": True, "auto_first": False, "loop_list": False, "shuffle_seed": None, "transition": {"kind": "Cut", "duration_frames": 1}}
     accepted("an input", c.ask({"Inputs": {"operation": {"Create": {"input": 40, "name": "Clips", "source": {"Media": {"uri": "asset://first.mp4"}}}}}}, now()))
@@ -496,29 +618,31 @@ def commands():
     check(answer[0] == "no" and SAID in answer[2] and now() == base, "a LUT: refused with the message: %s" % (answer,))
     accepted("a LUT", c.ask(lut("Good", "good.cube"), base))
 
-    before = tree(show)
+    before = at_rest(show)
     answer = json.dumps(send_module(c, module(text)))
-    check(SAID in answer and tree(show) == before, "a module: refused with the message, and no file is left: %s" % answer[:300])
+    after = saved(show)
+    check(SAID in answer and after == before, "a module: refused with the message, and no file is left: %s %s" % (differ(before, after), answer[:300]))
     answer = json.dumps(send_module(c, module("fine")))
     check('"problem": null' in answer and '"source": "' in answer, "a module: taken: %s" % answer[:300])
 
     script = lambda n, source: {"SetScript": {"script": n, "spec": {"name": "S%d" % n, "source": source}, "position": None}}
     refused("a script", c.ask(script(7, "# %s\ncut\n" % text), now()))
     accepted("a script", c.ask(script(7, "cut\n"), now()))
-    # A module that came in as an ordinary file and is first read when a script names it.
-    for name, good in (("fresh", True), (text, False)):
+    # A module that somebody puts into the folder while the show runs. No child had it when the show was opened, so the daemon
+    # does not read it. It has to be sent: a new start clears away what no script names, see below.
+    beside, script_of = {}, lambda digest, data: "# freemix-wasm 1 sha256=%s bytes=%d\nneeds none\nstop\n" % (digest, len(data))
+    for name in ("fresh", text):
         data = module(name)
         digest = hashlib.sha256(data).hexdigest()
         place = show + "/assets/" + digest[:2]
         os.makedirs(place, exist_ok=True)
         with open(place + "/" + digest, "wb") as f: f.write(data)
-        source = "# freemix-wasm 1 sha256=%s bytes=%d\nneeds none\nstop\n" % (digest, len(data))
-        answer = c.ask(script(8, source), now())
-        if good: accepted("a script with a harmless module on the disk", answer)
-        else:
-            refused("a script with a trapping module on the disk", answer)
-            # The word traps the reader of any file that is packed at a start. A real start reads only modules that a script names.
-            os.remove(place + "/" + digest)
+        beside[name] = (place + "/" + digest, script_of(digest, data))
+        answer = c.ask(script(8, beside[name][1]), now())
+        check(answer[0] == "no" and answer[1] == "not_found" and "send the module first" in answer[2], "a module put beside a running show is not read: %s" % (answer,))
+        check(d.child.poll() is None and SAID not in str(answer), "a module put beside a running show: nobody tried it, and the daemon runs")
+    # The word traps the reader of any file that is packed at a start.
+    os.remove(beside[text][0])
 
     # Files that a worker reads: only the input that uses one goes without it.
     for name, mark in (("good", ""), ("bad", text)):
@@ -554,7 +678,10 @@ def commands():
     run[0] = False
     looker.join()
     busy = [a for a in answers if a[1] == "checker_busy"]
-    slow = [a for a in answers if a[1] == "checker_too_slow"]
+    # Whichever limit came first: 5 s of processor time, or 10 s on the clock.
+    slow = [a for a in answers if a[1] in ("checker_too_slow", "checker_starved")]
+    check(all(a[3] == (a[1] == "checker_starved") for a in slow), "only one that was starved is worth another try: %s" % slow)
+    print("   used up their processor time: %d; did not get it: %d" % (sum(a[1] == "checker_too_slow" for a in slow), sum(a[1] == "checker_starved" for a in slow)))
     check(len(busy) == 12 and len(slow) == 8 and all(a[3] for a in busy), "eight are tried and twelve told to come again: %s" % [a[1] for a in answers])
     check(0 < most[0] <= 2 and counts(d)["most_at_once"] <= 2, "never more than two children: %d seen" % most[0])
     check(now() == base, "none of them changed the show")
@@ -568,12 +695,15 @@ def commands():
     until = time.monotonic() + 5
     while not child and time.monotonic() < until: child = subprocess.run("pgrep -P %d -f try-input" % d.child.pid, shell=True, capture_output=True, text=True).stdout.split()[:1]
     check(bool(child), "a child was there to freeze")
+    # The child asks for it before it reads anything.
+    while child and nice(child[0]) != 19 and time.monotonic() < until: time.sleep(0.005)
+    check(bool(child) and nice(child[0]) == 19 and nice(d.child.pid) == nice(os.getpid()), "the checker steps back behind the show: nice %s, the daemon %s" % (nice(child[0]) if child else None, nice(d.child.pid)))
     began = time.monotonic()
     if child: os.kill(int(child[0]), signal.SIGSTOP)
     answer = c.end(name, 60)
     took = time.monotonic() - began
     median, worst, held = watch.stop("a frozen checker")
-    check(answer[1] == "checker_too_slow" and now() == base, "a frozen checker: refused at its deadline: %s" % (answer,))
+    check(answer[1] == "checker_starved" and answer[3] and now() == base, "a frozen checker: refused at its deadline, and the file is not blamed: %s" % (answer,))
     print("   refused after %.1f s; answers of the show's loop: median %.1f ms, worst %.1f ms; longest time without a new frame %.0f ms" % (took, median, worst, held))
 
     print("== fifty checks against an idle show")
@@ -598,6 +728,9 @@ def commands():
     d = Daemon(show)
     check(d.status()["revision"] >= revision and "NOT OPENED" not in d.said(), "the show opens again")
     c = Control(d)
+    check(not os.path.exists(beside["fresh"][0]), "a module that nothing names is cleared away at a start")
+    send_module(c, module("fresh"))
+    accepted("a script with the same module, sent", c.ask(script(8, beside["fresh"][1]), now()))
     # A crash of the checker is no outcome that could be unknown: the same key asks again.
     refused("the first edit after a new start", c.ask(edit(41, rename(text)), d.status()["revision"], key))
     c = Control(d)
@@ -621,11 +754,30 @@ def starting():
     head = 'msgid ""\nmsgstr "Content-Type: text/plain; charset=UTF-8\\n"\n\nmsgid "a"\nmsgstr "b"\n'
     with open(folder + "/de.po", "w") as f: f.write(head)
     with open(folder + "/fr.po", "w") as f: f.write("# %s-trap\n" % MARK + head)
-    d = Daemon(WORK + "/show.freemix", env_more={"FREEMIX_LOCALE_DIR": folder})
-    runs(d, "language files")
+    with open(folder + "/it.po", "w") as f: f.write("# %s-slow\n" % MARK + head)
+    show, wall = WORK + "/show.freemix", WORK + "/social.json"
+    with open(wall, "w") as f: json.dump({"version": 1, "sources": [{"id": "chat", "irc": {"url": "wss://wall.example.test:6698/", "channel": "#show", "nick": "freemix"}}]}, f)
+    os.chmod(wall, 0o600)
+    os.makedirs(show + "/assets/social", mode=0o700)
+    desk = show + "/assets/social/desk.private"
+    with open(desk, "w") as f: f.write("freemix-social 1\n%s-slow\n" % MARK)
+    os.chmod(desk, 0o600)
+    before, priorities = tree(show + "/assets/social"), Priorities()
+    d = Daemon(show, more=("--social", wall), env_more={"FREEMIX_LOCALE_DIR": folder})
+    priorities.judge("social", "catalogue")
+    runs(d, "files of the start")
+    said = [l for l in d.said().splitlines() if "language file" in l and "it.po" in l]
+    check(len(said) == 1 and "the checker" in said[0], "language files: the slow one is left out: %s" % said)
+    check("the saved messages and the list of blocked people were not loaded: " in d.said(), "saved messages: the log tells: %s" % d.said()[-400:])
+    lost = (d.get("/v1/social/desk", d.operator) or {}).get("not_loaded") or {}
+    # A machine with no time to spare may have ended the check first.
+    check(lost.get("code") in ("checker_too_slow", "checker_starved") and lost.get("saving") is False and lost.get("file") == "assets/social/desk.private",
+          "saved messages: the desk's API tells that the list of blocked authors is not loaded: %s" % lost)
     said = [l for l in d.said().splitlines() if "language file" in l and SAID in l]
     check(len(said) == 1 and "fr.po" in said[0], "language files: only the bad one is left out: %s" % said)
     d.end()
+    check(tree(show + "/assets/social") == before, "saved messages: what nobody could judge is not written over")
+    shutil.rmtree(show + "/assets/social")
 
 
 
@@ -652,6 +804,7 @@ def decks():
 
 try:
     opening()
+    bare()
     starting()
     commands()
     decks()

@@ -5,7 +5,7 @@ namespace freemix.data
 priv fn my_query() -> SqlQuery {
     SqlQuery {
         user: "relay", database: "showdb", password: "relay-Password-1", statement: "SELECT id FROM game"
-        timeout_ms: 5_000, max_rows: 100, max_bytes: 65_536
+        timeout_ms: 5_000, max_rows: 100, max_bytes: 65_536, plain_login: true
     }
 }
 

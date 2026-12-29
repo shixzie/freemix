@@ -1,0 +1,137 @@
+namespace freemix.automation
+
+priv const SX_FILE: str = "{\"version\":1,\"devices\":[{\"id\":\"desk\",\"midi\":\"Desk\",\"role\":\"operator\"},{\"id\":\"pad\",\"midi\":\"Pad\",\"role\":\"graphics\"}],\"buttons\":[{\"device\":\"desk\",\"control\":\"note.1.10\",\"action\":\"camera.left.300.4\"},{\"device\":\"desk\",\"control\":\"cc.1.11\",\"action\":\"camera.up.200.4\"},{\"device\":\"desk\",\"control\":\"note.1.12\",\"action\":\"camera.recall.3.4\"},{\"device\":\"desk\",\"control\":\"note.1.13\",\"action\":\"mute.master\"},{\"device\":\"pad\",\"control\":\"note.1.10\",\"action\":\"camera.store.5\"}],\"lamps\":[{\"device\":\"desk\",\"output\":\"note.1.10\",\"shows\":\"program.4\"}]}"
+
+priv fn sx_refusal(from: str, to: str) -> Option<SurfaceConfigError> {
+    match (try parse_surface(std.text.replace(SX_FILE, from, to))) { .Ok(_) => .None, .Err(why) => .Some(why) }
+}
+
+priv fn sx_ready() -> SurfaceCameras fails { SurfaceConfigError } {
+    let c = SurfaceCameras.new(parse_surface(SX_FILE)?)
+    c.connection(0, .Some(1))
+    c.connection(1, .Some(1))
+    c
+}
+
+/// Gives the bytes to the buttons as the daemon does, with camera 4 behind every input.
+priv fn sx_play(mut c: SurfaceCameras, device: u64, bytes: [u8], now: u64) -> u64 {
+    let count: u64 = 0
+    for edge in c.receive(device, 1, bytes, now) {
+        count += 1
+        if edge.pressed { c.press(edge, 4, now) } else { c.release(edge) }
+    }
+    count
+}
+
+priv fn sx_told(mut c: SurfaceCameras, now: u64) -> bool {
+    let .Some(.Read(number)) = c.hands.next(now) else { return false }
+    sx_answer(mut c, number, now)
+}
+
+/// Whether nobody is told that the camera is lacking.
+priv fn sx_answer(mut c: SurfaceCameras, number: u64, now: u64) -> bool {
+    c.hands.told(number, [CameraNews { input: 4, aim: .Some(CameraAim { run: 1, generation: 1, epoch: 1, serial: 0 }), rests: true }].to_vec(), now).is_empty()
+}
+
+test "surface cameras: motion needs an operator's device and keeping a position a graphics one" {
+    assert parse_surface(SX_FILE)?.buttons.len() == 5
+    let refused = SurfaceConfigError.Button { row: 1, problem: .Permission }
+    for role in ["audio", "replay"] { assert sx_refusal("\"role\":\"operator\"", "\"role\":\"${role}\"") == .Some(refused) }
+    assert sx_refusal("camera.left.300.4", "camera.store.4") == .Some(refused)
+    for act in ["left.300", "stop", "home", "recall.1", "go"] {
+        assert sx_refusal("camera.store.5", "camera.${act}.5") == .Some(.Button { row: 5, problem: .Permission })
+    }
+    assert sx_refusal("camera.left.300.4", "camera.left.1001.4") == .Some(.Button { row: 1, problem: .Target })
+    assert !SurfaceCameras.new(parse_surface(SF_FILE)?).used()
+}
+
+test "surface cameras: a button moves while it is held, and the frame of the show has no part in it" {
+    let c = sx_ready()?
+    assert c.used() && sx_play(mut c, 0, [0x90, 10, 100], 0) == 1 && sx_told(mut c, 0)
+    assert c.hands.next(0) is .Some(.Drive { input: 4, pan: -300, tilt: 0, .. })
+    // A controller counts as a button from 64 on. Its pressure repeats nothing.
+    assert sx_play(mut c, 0, [0xB0, 11, 64], 5) == 1 && c.hands.next(5) is .Some(.Drive { pan: -300, tilt: 200, .. })
+    assert sx_play(mut c, 0, [0xB0, 11, 90, 0xB0, 11, 120], 6) == 0 && c.hands.next(6).is_none()
+    assert sx_play(mut c, 0, [0xB0, 11, 63], 7) == 1 && c.hands.next(7) is .Some(.Drive { pan: -300, tilt: 0, .. })
+    // Note-on without velocity is a release.
+    assert sx_play(mut c, 0, [0x90, 10, 0], 9) == 1 && c.hands.next(9) == .Some(.Stop { input: 4, why: .Released }) && c.hands.next(9).is_none()
+    // A press and its release in one read are a tap, in this order.
+    assert sx_play(mut c, 0, [0x90, 10, 9, 0x80, 10, 0], 1_000) == 2 && sx_told(mut c, 1_000)
+    assert c.hands.next(1_000) is .Some(.Drive { hold_ms: CAMERA_TAP_MS, .. })
+    // The daemon looks in every turn, so it sees that the tap has ended by itself. The next button needs no stop first.
+    assert c.hands.next(1_100).is_none()
+    // Other buttons and other devices are none of ours.
+    assert sx_play(mut c, 0, [0x90, 13, 100, 0x91, 10, 100], 2_000) == 0
+    assert c.receive(0, 2, [0x90, 10, 100], 2_000).is_empty()
+    assert sx_play(mut c, 0, [0x90, 12, 100, 0x80, 12, 0], 2_000) == 2
+    assert c.hands.next(2_000) == .Some(.Read(3))
+    assert sx_answer(mut c, 3, 2_000)
+    assert c.hands.next(2_000) is .Some(.Once { act: .Recall(3), kept: 4, .. })
+}
+
+test "surface cameras: a lamp that comes back presses nothing, and a release always counts" {
+    let c = sx_ready()?
+    let lamp = SurfaceMessage { device: 0, generation: 1, bytes: [0x90, 10, 127] }
+    c.sent(lamp, 0)
+    assert sx_play(mut c, 0, [0x90, 10, 127], 50) == 0 && c.stats.suppressed == 1 && c.hands.next(50).is_none()
+    // Once only, and not for long.
+    assert sx_play(mut c, 0, [0x90, 10, 127], 60) == 1 && sx_told(mut c, 60) && c.hands.next(60) is .Some(.Drive { .. })
+    c.sent(lamp, 70)
+    c.sent(SurfaceMessage { device: 0, generation: 1, bytes: [0x90, 10, 0] }, 70)
+    assert sx_play(mut c, 0, [0x80, 10, 0], 71) == 1 && c.hands.next(71) is .Some(.Stop { .. })
+    c.sent(lamp, 100)
+    assert sx_play(mut c, 0, [0x90, 10, 127], 201) == 1
+}
+
+test "surface cameras: a device that goes away lets go of its buttons and of no others" {
+    let c = sx_ready()?
+    assert sx_play(mut c, 0, [0x90, 10, 100], 0) == 1 && sx_told(mut c, 0) && c.hands.next(0) is .Some(.Drive { .. })
+    c.connection(1, .None)
+    assert c.hands.next(1).is_none()
+    c.connection(0, .None)
+    assert c.hands.next(2) == .Some(.Stop { input: 4, why: .Released }) && c.hands.next(2).is_none()
+    // Back again, the button was never pressed on this connection.
+    c.connection(0, .Some(2))
+    assert c.hands.next(3).is_none() && c.receive(0, 2, [0x80, 10, 0], 4).is_empty()
+    // The same for a cable that was out for less than a look.
+    let edges = c.receive(0, 2, [0x90, 10, 100], 1_000)
+    assert edges.len() == 1
+    c.press(edges[0], 4, 1_000)
+    assert sx_told(mut c, 1_000) && c.hands.next(1_000) is .Some(.Drive { .. })
+    c.connection(0, .Some(3))
+    assert c.hands.next(1_001) is .Some(.Stop { .. })
+}
+
+test "surface cameras: a press that waited while the daemon stood still moves nothing, but a release and a stop count" {
+    let c = sx_ready()?
+    assert sx_play(mut c, 0, [0x90, 10, 100], 0) == 1 && sx_told(mut c, 0) && c.hands.next(0) is .Some(.Drive { .. })
+    c.pace(true)
+    // The release of the move, then a preset and another move that were given up.
+    assert sx_play(mut c, 0, [0x80, 10, 0, 0x90, 12, 100, 0x80, 12, 0, 0xB0, 11, 127], 5_000) == 2 && c.stats.late == 2
+    assert c.hands.next(5_000) == .Some(.Stop { input: 4, why: .Released }) && c.hands.next(5_000).is_none() && !c.hands.busy(5_000)
+    // The rest of the same queue is as old. After it, a press counts again.
+    c.pace(false)
+    assert sx_play(mut c, 0, [0xB0, 11, 0, 0x90, 12, 100, 0x80, 12, 0], 5_001) == 2 && c.stats.late == 3 && c.hands.next(5_001).is_none()
+    // Another device can fill a whole round before it.
+    c.pace(false)
+    assert sx_play(mut c, 1, [0x90, 99, 1], 5_002) == 0
+    c.pace(false)
+    assert sx_play(mut c, 0, [0x90, 12, 100, 0x80, 12, 0], 5_003) == 1 && c.stats.late == 4 && c.hands.next(5_003).is_none()
+    c.pace(false)
+    c.pace(false)
+    assert sx_play(mut c, 0, [0x90, 12, 100], 5_010) == 1 && sx_told(mut c, 5_010) && c.hands.next(5_010) is .Some(.Once { act: .Recall(3), .. })
+    // A stop is never too late.
+    let stop = SurfaceCameras.new(parse_surface(std.text.replace(SX_FILE, "camera.recall.3.4", "camera.stop.4"))?)
+    stop.connection(0, .Some(1))
+    stop.pace(true)
+    assert sx_play(mut stop, 0, [0x90, 12, 100], 5_000) == 1 && stop.stats.late == 0 && stop.hands.next(5_000) is .Some(.Stop { input: 4, .. })
+}
+
+test "surface cameras: the desk of the other buttons leaves them alone" {
+    let d = SurfaceDesk.new(parse_surface(SX_FILE)?)?
+    d.connection(0, .Some(1), 0)
+    assert d.receive(0, 1, [0x90, 10, 100, 0x80, 10, 0], 0) && !d.waiting() && d.stats().events == 0
+    assert d.receive(0, 1, [0x90, 13, 100], 0) && d.waiting()
+    let orders = d.orders(sf_view(1), 0, false)
+    assert orders.len() == 1 && orders[0].command == .Mute { target: .Master, muted: true }
+}

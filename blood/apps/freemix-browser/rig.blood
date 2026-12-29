@@ -275,13 +275,12 @@ priv fn rig_weigh(ids: Vec<u64>, plan: freemix.browser.ChromiumPlan) -> bool nee
     let alone: u64 = 0
     let shared: u64 = 0
     for id in ids {
-        if proc_text("/proc/${id}/statm") is .Some(text) && freemix.browser.process_pages(text) is .Some((own, common)) {
+        if proc_text("/proc/${id}/status") is .Some(text) && freemix.browser.process_memory(text) is .Some((own, common)) {
             alone += own
             shared = std.num.max<u64>(shared, common)
         }
     }
-    // Linux on x86-64 and most ARM systems counts pages of 4 KiB here.
-    (alone + shared) / 256 > plan.memory_mib
+    (alone + shared) / 1024 > plan.memory_mib
 }
 
 /// With a control group the kernel counts, and ends them all at once. Then only its word is asked for.

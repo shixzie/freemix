@@ -268,6 +268,7 @@ priv fn ReplayExporter.render(mut e: ReplayExporter, mut s: ReplayStore, mut a: 
     }
     e.waiting = decode_needed(s, a.reel, chunk.resolved[0], e.settings.audio)
     if e.waiting is .Some(_) { return }
+    check_chosen_sound(s, a.reel, chunk.resolved[0], e.settings.audio)?
     render_video(s, chunk.resolved[0], e.settings.width, e.settings.height, mut e.raw, mut e.under, mut e.video)?
     if e.settings.audio.variable_speed == .PitchCorrect {
         render_pitched(s, a.reel, chunk.resolved[0], e.settings.audio, mut e.pitch, mut e.part, mut e.audio)?
@@ -320,8 +321,15 @@ pub fn ReplayExporter.step(mut e: ReplayExporter, mut s: ReplayStore, budget_us:
     let status = match worked {
         .Ok(x) => x,
         .Err(x) => {
+            let next = a.next
             e.active = .Some(move a)
+            // A replay disk did not answer in time. The same frame is tried again.
+            if x.is_late() { return .Rendering { job, frame: next, total } }
             e.drop_active(mut s)
+            // Said for the job first, so `give_up` finds it failed and only saves.
+            if x is .NoSound { event, input } {
+                let _ = try freemix.replay.RecordExportQueue.fail_sound(mut s.state.exports, job, event, input, mut s.state.catalog)
+            }
             return give_up(mut s, job, "${x}")?
         }
     }

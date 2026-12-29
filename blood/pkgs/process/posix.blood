@@ -14,6 +14,7 @@ priv const INHERIT_SCAN: u64 = 65_536
 priv const F_GETFD: i32 = 1
 /// Linux only.
 priv const F_SETPIPE_SZ: i32 = 1031
+priv const F_GETPIPE_SZ: i32 = 1032
 
 /// Milliseconds the end of a table waits for killed guards.
 priv const GUARD_LOOKS: u64 = 250
@@ -58,8 +59,10 @@ priv struct Child {
     stdout: i32 = -1
     errors: i32 = -1
     extra: i32 = -1
+    note: i32 = -1
     has_stdin: bool
     has_stdout: bool
+    has_note: bool
     extra_kind: ExtraPipe
     phase: ProcPhase = .Running
     deadline: u64 = 0
@@ -88,6 +91,8 @@ priv struct Ends {
     err_parent: i32 = -1
     extra_child: i32 = -1
     extra_parent: i32 = -1
+    note_child: i32 = -1
+    note_parent: i32 = -1
     /// Copies of `ProcSpec.share` for the start, at or above LIFT_MIN so that no action overwrites one.
     shared: [i32; 6] = [-1; 6]
 }
@@ -108,6 +113,7 @@ priv fn close_child_ends(mut e: Ends) needs { std.os.Libc } {
     shut(mut e.out_child)
     shut(mut e.err_child)
     shut(mut e.extra_child)
+    shut(mut e.note_child)
     for fd in mut e.shared { shut(mut fd) }
 }
 
@@ -117,6 +123,7 @@ priv fn close_ends(mut e: Ends) needs { std.os.Libc } {
     shut(mut e.out_parent)
     shut(mut e.err_parent)
     shut(mut e.extra_parent)
+    shut(mut e.note_parent)
 }
 
 /// Moves `fd` to a close-on-exec descriptor at or above LIFT_MIN, closing the original.
@@ -160,7 +167,11 @@ priv fn open_ends(spec: ProcSpec, mut e: Ends) needs { std.os.Libc, std.sys.Proc
     }
     if spec.stdout { open_pipe(mut e.out_parent, mut e.out_child, true)? }
     if spec.stdout && spec.stdout_bytes > 0 && std.os.linux() {
-        let _ = try std.os.Libc.fcntl(e.out_parent, F_SETPIPE_SZ, std.num.min<u64>(spec.stdout_bytes, 1_048_576).to_i32())
+        let want = std.num.min<u64>(spec.stdout_bytes, 1_073_741_824).to_i32()
+        // Past the system's limit the kernel changes nothing. The usual limit is tried before the usual size stays.
+        if (try std.os.Libc.fcntl(e.out_parent, F_SETPIPE_SZ, want)).is_err() && want > 1_048_576 {
+            let _ = try std.os.Libc.fcntl(e.out_parent, F_SETPIPE_SZ, 1_048_576)
+        }
     }
     open_pipe(mut e.err_parent, mut e.err_child, true)?
     match spec.extra {
@@ -168,6 +179,12 @@ priv fn open_ends(spec: ProcSpec, mut e: Ends) needs { std.os.Libc, std.sys.Proc
         .ToChild => open_pipe(mut e.extra_child, mut e.extra_parent, false)?,
         .FromChild => open_pipe(mut e.extra_parent, mut e.extra_child, true)?,
     }
+    if spec.note { open_pipe(mut e.note_child, mut e.note_parent, false)? }
+}
+
+priv fn pipe_bytes(fd: i32) -> u64 needs { std.os.Libc } {
+    if !std.os.linux() { return 0 }
+    match (try std.os.Libc.fcntl(fd, F_GETPIPE_SZ, 0)) { .Ok(n) => std.num.max<i32>(n, 0).to_u64(), .Err(_) => 0 }
 }
 
 /// The one call that std names for macOS only. Its own way round that on Linux provides a service inside, which no layer
@@ -226,6 +243,7 @@ priv fn fill_actions(spec: ProcSpec, e: Ends, mut a: std.sys.SpawnActions)
     }
     if e.extra_child >= 0 { checked(std.sys.ProcSys.actions_dup(mut a, e.extra_child, 3))? }
     for i in 0..spec.share.len() { checked(std.sys.ProcSys.actions_dup(mut a, e.shared[i], share_number(i)))? }
+    if e.note_child >= 0 { checked(std.sys.ProcSys.actions_dup(mut a, e.note_child, note_number(spec.share.len())))? }
     if spec.cwd is .Some(dir) {
         provide { std.mem.Arena } {
             let path = std.ffi.CStr.from_str(dir) catch { _ => fail std.os.Errno { code: std.os.EINVAL } }
@@ -424,8 +442,8 @@ priv fn start_child(mut t: Table, asked: ProcSpec) -> u64
             let id = t.next
             t.next += 1
             t.children.push(Child {
-                id, pid, group: if guard > 0 { guard } else { pid }, guard, mark, line, stdin: e.in_parent, stdout: e.out_parent, errors: e.err_parent, extra: e.extra_parent,
-                has_stdin: spec.stdin, has_stdout: spec.stdout, extra_kind: spec.extra, limit: spec.stderr_limit
+                id, pid, group: if guard > 0 { guard } else { pid }, guard, mark, line, stdin: e.in_parent, stdout: e.out_parent, errors: e.err_parent, extra: e.extra_parent, note: e.note_parent,
+                has_stdin: spec.stdin, has_stdout: spec.stdout, has_note: spec.note, extra_kind: spec.extra, limit: spec.stderr_limit
             })
             id
         }
@@ -445,12 +463,14 @@ priv fn port_fd(c: Child, port: ProcPort, writing: bool) -> i32 fails { ProcErro
         .Stdin => c.has_stdin && writing,
         .Stdout => c.has_stdout && !writing,
         .Extra => c.extra_kind == (if writing { ExtraPipe.ToChild } else { ExtraPipe.FromChild }),
+        .Note => c.has_note && writing,
     }
     if !valid { fail ProcError.WrongPort }
     match port {
         .Stdin => c.stdin,
         .Stdout => c.stdout,
         .Extra => c.extra,
+        .Note => c.note,
     }
 }
 
@@ -459,6 +479,7 @@ priv fn close_port(mut c: Child, port: ProcPort) needs { std.os.Libc } {
         .Stdin => shut(mut c.stdin),
         .Stdout => shut(mut c.stdout),
         .Extra => shut(mut c.extra),
+        .Note => shut(mut c.note),
     }
 }
 
@@ -466,6 +487,7 @@ priv fn close_ports(mut c: Child) needs { std.os.Libc } {
     shut(mut c.stdin)
     shut(mut c.stdout)
     shut(mut c.extra)
+    shut(mut c.note)
 }
 
 priv fn close_child(mut c: Child) needs { std.os.Libc } {
@@ -640,6 +662,7 @@ priv layer PosixExits(groups: Vec<(i32, i32)>): ChildExits needs { std.sys.ProcS
 
 priv fn close_inputs(mut c: Child) needs { std.os.Libc } {
     shut(mut c.stdin)
+    shut(mut c.note)
     if c.extra_kind == .ToChild { shut(mut c.extra) }
 }
 
@@ -831,6 +854,22 @@ pub layer Processes.Posix: Processes, ProcessShutdown needs { std.os.Libc, std.s
             let i = index_of(t, id)?
             close_port(mut t.children[i], port)
         }
+    }
+
+    fn take(id: u64, port: ProcPort) -> Option<TakenPipe> fails { ProcError } {
+        if !posix() { return .None }
+        let fd = state.with { mut t =>
+            let i = index_of(t, id)?
+            let own = port_fd(t.children[i], port, false)?
+            match port {
+                .Stdout => { t.children[i].stdout = -1 }
+                .Extra => { t.children[i].extra = -1 }
+                _ => ()
+            }
+            own
+        }
+        if fd < 0 { return .None }
+        .Some(TakenPipe { fd, bytes: pipe_bytes(fd) })
     }
 
     fn poll_once(id: u64) -> ProcStatus fails { ProcError } {

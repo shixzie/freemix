@@ -6,16 +6,8 @@ set -eu
 SOURCE=$PWD
 : "${FM_BIN:?set FM_BIN to the directory of built executables}"
 : "${FM_WORK:?set FM_WORK to an empty scratch directory}"
-add_packages() { # PACKAGES...
-    missing=""
-    for p in "$@"; do dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q 'ok installed' || missing="$missing $p"; done
-    [ -n "$missing" ] || return 0
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get -o DPkg::Lock::Timeout=180 update -qq >"$FM_WORK/apt.log" 2>&1 || true
-    # shellcheck disable=SC2086
-    apt-get -o DPkg::Lock::Timeout=180 install -y -qq --no-install-recommends $missing >>"$FM_WORK/apt.log" 2>&1 ||
-        { tail -n 5 "$FM_WORK/apt.log"; echo "FAIL these packages could not be installed:$missing"; exit 1; }
-}
+. tools/e2e/present.sh
+add_packages() { want_packages "$@"; } # PACKAGES...
 for tool in chromium ffmpeg python3; do command -v "$tool" >/dev/null 2>&1 || add_packages "$tool"; done
 for tool in chromium ffmpeg python3 setpriv getent; do command -v "$tool" >/dev/null || { echo "FAIL this script needs $tool"; exit 1; }; done
 for name in freemixd freemix-cli freemix-browser; do [ -x "$FM_BIN/$name" ] || { echo "FAIL $name is not built"; exit 1; }; done

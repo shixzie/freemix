@@ -65,9 +65,9 @@ test "ticker spec evaluates left and right directions with start delay" {
         gap_px: 20,
         starts_at_ms: 500,
     }
-    assert evaluate_ticker_position(spec_left, 0, 200, 50) == 200
-    assert evaluate_ticker_position(spec_left, 500, 200, 50) == 200
-    assert evaluate_ticker_position(spec_left, 1_500, 200, 50) == 100
+    assert crawl_place(spec_left, ticker_distance_px(spec_left, 0, MsPart {}), 200, 50) == 200
+    assert crawl_place(spec_left, ticker_distance_px(spec_left, 500, MsPart {}), 200, 50) == 200
+    assert crawl_place(spec_left, ticker_distance_px(spec_left, 1_500, MsPart {}), 200, 50) == 100
     let spec_right = TickerSpec {
         field: FieldId.new(1),
         direction: .Right,
@@ -75,10 +75,10 @@ test "ticker spec evaluates left and right directions with start delay" {
         gap_px: 20,
         starts_at_ms: 0,
     }
-    assert evaluate_ticker_position(spec_right, 0, 200, 50) == -50
-    assert evaluate_ticker_position(spec_right, 1_000, 200, 50) == 50
+    assert crawl_place(spec_right, ticker_distance_px(spec_right, 0, MsPart {}), 200, 50) == -50
+    assert crawl_place(spec_right, ticker_distance_px(spec_right, 1_000, MsPart {}), 200, 50) == 50
     // Wrap over viewport + content + gap = 270 px.
-    assert evaluate_ticker_position(spec_right, 2_700, 200, 50) == -50
+    assert crawl_place(spec_right, ticker_distance_px(spec_right, 2_700, MsPart {}), 200, 50) == -50
 }
 
 test "vertical roll starts below the viewport, moves up, and wraps" {

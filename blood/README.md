@@ -2,7 +2,7 @@
 
 FreeMix is a live production system targeting the
 vMix 29 Pro/Max feature surface, frozen at protocol **2.201** and project/preset schema
-**119** (exact current versions, no legacy migrations). Everything here is Blood `0.0.23`
+**119** (exact current versions, no legacy migrations). Everything here is Blood `0.0.26`
 (Anomaly, pre-alpha).
 
 For the architecture, the end-to-end flows and what is and is not covered, see [`../docs/blood-architecture.md`](../docs/blood-architecture.md).
@@ -14,7 +14,7 @@ What only people and real devices can prove is in [CERTIFICATION.md](CERTIFICATI
 - Blood toolchain on `PATH`:
   ```sh
   export PATH="$HOME/.blood/bin:$PATH"
-  blood --version   # 0.0.23, store vintage #ce5d0f30
+  blood --version   # 0.0.26, store vintage #33f2e756
   ```
 - Clang 16+ (platform linker/toolchain requirement).
 - `wasm-ld` only for the Wasm build: `/usr/bin/wasm-ld` on Linux, or set `BLOOD_WASM_LD`
@@ -52,8 +52,8 @@ blood/
 ```
 
 **Do not delete `pkgs/_deps`.** It is a non-library anchor package that keeps
-`package.lock` and the workspace `http` transitive grants
-(`schedule`/`tls.io`) valid. `tls` has no grant: packages list it themselves, with `caps: [.Fs]`. It is not workspace code you call, but removing it
+`package.lock` and the workspace's `http` grant (`schedule`) valid, and gives `tls` and `tls.io` their rights: a package
+that some member lists itself may have no grant. It is not workspace code you call, but removing it
 invalidates the dependency lock and capability grants. The compiler keeps stores and packages outside the
 tree, in `BLOOD_CACHE_DIR` or its default cache folder, and frees nothing there by itself unless `BLOOD_CACHE_MAX_GB` is
 set. With that limit the end of a build can delete the fetched packages too; fetch them again then. A `.blood/` in the tree is
@@ -143,6 +143,9 @@ dist/freemix-cli cut studio.freemix
 dist/freemix-cli fade studio.freemix 30
 dist/freemix-cli status studio.freemix --json
 dist/freemix-cli render studio.freemix program.ppm --width 640 --height 360
+# Another canvas and frame rate. A show runs at 12 to 240 pictures a second. A project file may hold 1 to 240;
+# below 12 it does not start with --native-media, at 11 or less it has no sound, and `new` refuses such a rate.
+dist/freemix-cli new portrait.freemix --video 1080x1920@60000/1001
 # Choose P6 PPM (691,215 bytes at 640x360), PNG or WebP by file extension.
 
 # Newsroom starter: four simulated sources, Program on 1 and Preview on 3.
@@ -235,6 +238,11 @@ dist/freemixd serve studio.freemix --sim --port 19090 --diagnostic-stop-after 10
 # file. The old example tokens `dev-token` and `dev-viewer-token` are refused.
 # Web streams (http, https, HLS) go through a gate in the daemon: a playlist or redirect reaches the input's own
 # server and public addresses only. `--allow-stream-host HOST:PORT` permits another server on a private network.
+# `rtsp://` goes the same way: media comes over that connection unless the project or the camera wants UDP. UDP works with
+# an IPv4 camera that sends from the port it names, or names none; packets from anybody else are dropped. Multicast is not
+# asked for. `rtsps://` passes it too, over the connection alone. `--record-direct` opens its camera in the same way: by TCP
+# first, not by multicast, and with `--allow-stream-host` for a redirect to another private server. FFmpeg 7.1 does not check
+# its certificate; 9.1 does, and wants the authority of a camera that signed itself in `ca_file`.
 # `--alerts FILE` keeps the last 100 announcements beside the file, in FILE.history, across restarts.
 # `freemix-cli support-bundle` adds the last 300 lines of the daemon's standard error as daemon.log, with known
 # secrets, host names and key-like words masked. Read a bundle before you send it.
@@ -286,7 +294,82 @@ lines. One absolute OSC float, zero or one, controls each lamp.
 }
 ```
 
-The daemon sends changes immediately. Local `osc` destinations may
+A fader of a MIDI controller can be the T-bar of a mix. Its device
+needs `"role":"operator"`, and the row goes into `faders`:
+
+```json
+{"device":"desk","control":"cc.1.7","target":"tbar.wipe"}
+```
+
+`tbar.EFFECT` is the main mix and `tbar.EFFECT.MIX` one of 2 to 16.
+Moving the fader away from the end where it rests starts the
+transition, the other end takes it, and going back cancels it. After a
+take the fader rests at the other end. If somebody else moves or ends
+the transition, the fader lets go and takes hold again only when it
+passes the place where the T-bar stands. Use a fader without a motor:
+nothing is sent to it, and many motor faders then return by themselves.
+
+The last 1/127 of the way counts as the end, on both sides, because many
+faders never send their very last value. After connecting, a fader whose
+first position is within 3/127 of an end counts as having rested there.
+One that is first heard farther in does nothing until it has been at an
+end or passes a T-bar that is held.
+
+A pull is made for the picture that stood on Preview when the fader left
+its end. If the show had to wait for the project's disk and Preview is
+another one by then, or more than a second has passed, nothing goes on
+air, and the fader starts again from an end. A take or a cancel that the
+show refuses is asked again, first at the next frame and later once a
+second, for as long as the fader lies at that end. After three seconds
+the daemon's log says that the T-bar cannot be ended, and the critical
+alert "T-bar stuck: finish or cancel it" (`tbar_stuck`) stands until the
+show holds no such T-bar any more. The statistics count the button
+presses and the pulls that came to nothing because they had waited too
+long (`surface.dropped_presses`, `surface.dropped_pulls`).
+
+Unplugging the fader in the middle leaves the transition held, and every
+Cut and Fade of that mix is refused until it is ended. Plug the fader in
+again, move it past the place where the T-bar stands and on to an end, or
+end it without the fader. `tbar-commit` finishes it with Preview on air
+and `tbar-cancel` goes back to Program:
+
+```sh
+freemix-cli remote 127.0.0.1:PORT mix tbar-commit 1
+freemix-cli remote 127.0.0.1:PORT mix tbar-cancel 1
+```
+
+An agent does the same with `mixes.tbarFinish` and `mixes.tbarCancel`.
+Studio's Mixes window shows only the T-bars of mixes 2 to 16.
+
+The web page `/room` shows every held T-bar with its effect, its place
+and who moved it last: a control surface, a web page, an agent, Studio
+or the command line. An operator can press Finish or Cancel there,
+whoever began the transition. Start T-bar on that page begins one on
+Program with the transition chosen beside Auto; the slider then mixes on
+air. Letting go of the slider ends nothing, not even at its end: press
+Finish or Cancel. If somebody else moves the T-bar meanwhile, the slider
+lets go and says so; take hold of it again to go on from the new place.
+
+No T-bar outlives the daemon. After a restart, also after a crash in the
+middle of one, Program is the whole picture from before it.
+
+A button can move a PTZ camera (`--ptz` or `--ptz-uvc`) while it is held:
+
+```json
+{"device":"desk","control":"note.1.10","action":"camera.left.300.2"}
+```
+
+300 is the speed, up to 1000, and 2 the input. `camera.recall.3.2`,
+`camera.home.2`, `camera.stop.2` and `camera.go.4` act at once; `go`
+returns to the position that virtual input 4 keeps, and `camera.store.4`
+keeps one. `store` needs a device with `"role":"graphics"`, the others
+`"role":"operator"`. USB cameras have no home and no presets.
+
+Set the button to momentary in the controller, so that it also sends when
+it goes up. One that latches moves the camera until it is pressed again,
+for a minute at most.
+
+The daemon sends lamp changes immediately. Local `osc` destinations may
 choose a `refresh_ms` between 500 and 5000. Use 500 here. The default
 5000 is too long for lamps. Silence for 1500 ms clears that line on
 the next poll. A backed-up queue is discarded until drained. The
@@ -296,6 +379,23 @@ arriving. On a failed write or ordinary shutdown it tries to switch
 everything off and releases the bank. If a device is gone, the final
 level cannot be guaranteed. On reconnect, only fresh values apply.
 The daemon never waits on the device.
+
+## vMix controllers: where `SetFader` differs from vMix
+
+The vMix function `SetFader` moves the T-bar of the main mix. If somebody
+else finishes or cancels that T-bar during a pull, the controller's next
+values are answered with OK and change nothing, and the daemon's log says
+so once. The controller counts again after it has sent 0 or 255, or after
+10 seconds without a value. That 0 or 255 changes nothing either, and
+the same value sent again counts only from 10 seconds after the first
+one. vMix, as far as we know, would mix back to the old picture there;
+we have not tried it on vMix itself.
+
+Two limits. After 10 seconds without a value, the next `SetFader` value
+acts on whatever T-bar is there, also on another operator's, and if none
+is held it begins to mix the old picture back in. And if the T-bar is
+cancelled and started again with the same effect and the same pictures,
+with no value in between, the controller moves the new one.
 
 ## Recording for editing
 
@@ -312,7 +412,8 @@ dist/freemixd serve studio.freemix --native-media --port 19090 \
 
 For all-intra MPEG-2 use `mpeg2-422` in either slot. All three
 profiles use software encoding, limited-range BT.709 at 8-bit
-4:2:2 and 24-bit stereo PCM. Check CPU load and free space at your show
+4:2:2 and 24-bit stereo PCM. For ProRes or 10-bit DNxHR name a `.mov`
+file and choose `prores-lt`, `prores`, `prores-hq` or `dnxhr-hqx`. Check CPU load and free space at your show
 size before using both slots. See [recording formats and recovery limits](apps/freemixd/VIDEO.md#recording-for-editing)
 and [offline MOV and WebM export](OFFLINE_EXPORT.md).
 
@@ -343,9 +444,14 @@ switches to a rendered recording. The OMT drop count includes discarded
 replay packets and blocks. Source packets must fit the replay segment
 and queue budgets. The existing deck and export renderer uses RGBA8.
 
-Each connection anchors its first accepted timestamp to the show clock.
-Subsequent timestamps must advance and stay within two seconds of that
-clock. Restart recording or reconnect after a sender clock reset.
+Each connection anchors its first accepted timestamp to the show clock
+and then follows the sender's. When the two clocks have drifted nearly
+one picture apart since then, one picture with its sound is left out or
+stored twice. That keeps the drift within about one picture and leaves
+no hole. A timestamp that repeats, runs backward or is more than two
+seconds from the show clock is refused. After one second of refused
+pictures replay counts a fault. Restart recording or reconnect after a
+sender clock reset.
 Restart with the same project, input, route and audio width. A changed
 route or recording format for a stored camera requires a separate store.
 A named route follows its approved discovery name and IP across port
@@ -382,6 +488,68 @@ timecode over this raw video path. A reference-capable adapter can
 report lock. For `:ref=external`, a missing or expired reading yields
 `reference_unknown` after three seconds even when pictures continue.
 See the [hardware checks](CERTIFICATION.md) for the physical tests.
+
+## Display outputs
+
+A daemon with `--native-media` fills up to two displays, each with a source of
+its own:
+
+    dist/freemixd serve show.freemix --native-media \
+        --display-output display=index:0,source=program \
+        --display-output display=index:1,source=preview,scaling=fit
+
+`--display-presenter` opens the outputs that the project has saved instead.
+On Linux this needs an X11 server: the daemon takes `DISPLAY` and `XAUTHORITY`
+from its environment, and says at the start which of them is missing or wrong.
+A display keeps its ID (`edid:...`, or `x11:` and the name of its socket) over
+a restart. The mode is the one that the desktop has set; another `mode=` is
+reported as `mode_fallback`. The windows take no key and no click. There is no
+output on Wayland alone; under Xwayland the compositor decides what is seen.
+`tools/e2e/x11_output.sh` shows all of this on Xvfb.
+## Title data: rules, numbers and dates
+
+`freemixd --data-feeds FILE` fills titles from files, web addresses, databases and pushes. In the file, a field of a
+title may have a `rule` that changes the value on its way, and a `fallback`:
+
+```json
+{"field": 2, "column": "votes", "kind": "text", "fallback": "–",
+ "rule": {"number": {"divide": 1000}, "format": {"decimals": 1, "thousands": ".", "point": ","}, "suffix": " k"}}
+{"field": 3, "column": "kickoff", "kind": "text", "fallback": "TBC",
+ "rule": {"date": {"pattern": "%d.%m. %H:%M", "utc_offset": "+01:00", "source_offset": "Z"}}}
+```
+
+- `format` writes 0 to 6 decimals. Halves round away from zero, unless `number` has the
+  `rounding` `truncate`, or `reject`, which shows the fallback instead. So does a value that is no number.
+- `date` reads `2026-12-28`, or with a time `2026-12-28T20:15:00+01:00`; with `"input": "seconds"` it reads seconds since
+  1970. `utc_offset` is the offset to show.
+  - A time that names its own offset is moved from that to `utc_offset`.
+  - A time without an offset has `source_offset`. Without `source_offset` it is shown as it is written.
+  - A date without a time is a day and is never moved. A spreadsheet cell at exactly midnight arrives as such a date.
+- **Daylight saving is not followed.** When the clocks change, times that name an offset, and times with a
+  `source_offset`, are one hour wrong on air until `utc_offset` has its new value. For the file this needs a restart of
+  the daemon. A mapping that an agent added is removed and added again with the new offset, without a restart.
+- An agent gives the same words to `data.map` (see Agents below), without a change of the file.
+
+A title of the file may also have `elements`. Each hides one element of the design by one cell of the row:
+
+```json
+"elements": [{"element": 4, "column": "live"},
+             {"element": 5, "column": "status", "hide_when": "on", "off_word": "no"}]
+```
+
+- A cell is off when it is empty, `false`, 0, an empty list, or `off_word`. A column that the source does not have is
+  empty, and names are exact (`Live` is not `live`): the preview of the row then says that the source has no such column.
+  `hide_when` `off` (the default) hides the element while the cell is off, `on` while it is not.
+- `element` is the number in the design. If the title does not have it, at the start or after a design edit, the row is
+  written without it and the mapping lists the element as `missing`. When undo brings it back, it follows the newest
+  row at once. `data.map` still refuses an element that the title does not have.
+- The design does not change: an element that a feed hides still works as a mask, and Studio's Templates page and
+  `designs.elements` name the mapping that hides it. It is no undo step.
+- Nobody can show a hidden element by hand, also not while the mapping is on hold or its source fails. Ways out: choose
+  another row, remove the mapping if an agent added it, restart without the rule, or duplicate the title, because the
+  copy shows everything. For a title from a template file only the preview of the mapping's row tells that it is hidden.
+- Holding the mapping, a source that fails and a restart keep the last state. Without the rule, the mapping or the
+  data feed file the daemon shows the element again.
 
 ## Live visuals
 
@@ -479,6 +647,14 @@ MCP client entry (the token comes from the client's environment, never from a to
   the run and drops this part’s changes. `scripts.try` lists the refusal in order and `scripts.log` counts it.
   In WebAssembly, import `try_preview` with the same parameters and right as `preview` and an extra
   `(result i32)`, which returns 1 for acceptance and 0 for a handled refusal.
+  `page_next 5`, `page_previous 5`, `page_first 5`, `page_last 5` and `page_goto 5, 2` turn a slideshow. Pages count
+  from 0 and a turn past either end stays there. Accepted means ordered: the page turns with the next picture, or once
+  the slideshow has loaded. After 300 frames, or if the input is closed or removed, the order is dropped: the daemon's log
+  and the presenter page say so. A restart does not turn a page again. An input that is no slideshow stops the run, also after `try`. A cue has a `page` step.
+  Cues and shortcuts can also select Preview, take an overlay off and fade to black or back. In a shortcut that is
+  `freemix-cli remote HOST:PORT shortcut add 1 Dark do preview:4 overlay-off:2 to-black:25` (`from-black:25` comes back).
+  An input that is on Preview already may be selected again. While a fade runs nothing can be selected: put
+  a wait a few frames longer than the fade first. A cue that another cue fires does not see the Preview which that cue selected.
 - **`mixer.meters`** listens to the show's meters for 50 to 3,000 ms and gives peak and RMS levels of each strip.
 - **MCP has two tools.** `execute` runs a program. Its description has the rules, one line per namespace and the
   signatures of a few methods, 12 KiB at most. `search` finds the other methods, inside a program too, and answers

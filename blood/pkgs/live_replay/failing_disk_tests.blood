@@ -1,0 +1,149 @@
+namespace freemix.live_replay
+
+priv fn split_live(dir: str) -> LiveReplayConfig needs { std.sys.Fs } fails { std.sys.IoError } {
+    let c = test_config(dir)
+    c.store.camera_dirs = [
+        freemix.replay_io.ReplayCameraDir { camera: cam(1), dir: "/one/disk" }
+        freemix.replay_io.ReplayCameraDir { camera: cam(2), dir: "/two/out" }
+    ]
+    std.sys.Fs.make_dir_all("/one/disk")?
+    std.sys.Fs.make_dir_all("/two/out")?
+    c
+}
+
+test "replay disks: a lost camera disk is told once by its input while the other camera records and saves" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks } { provide { FileVolume } {
+        let c = split_live("/t")?
+        c.minimum_free_bytes = 1_000_000
+        std.sys.Fs.write_atomic("/free", b"900000000")?
+        std.sys.Fs.write_atomic("/free-out", b"900000000")?
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            feed(mut w, 0, 5)
+            let disk = std.path.OsPath.from_str("/two/out")
+            let off = std.path.OsPath.from_str("/away")
+            std.sys.Fs.rename_os(disk, off)?
+            std.sys.Fs.remove("/free-out")?
+            measure_store(mut w)
+            for n in 5u64..40 {
+                assert record_frame(mut w, picture(1, n, n * FRAME)) == .Stored
+                assert record_frame(mut w, picture(2, n, n * FRAME)) == .Failed
+            }
+            let h = ReplayDesk.health()
+            assert h.faults == 1 && h.last_fault.contains("input 2") && !h.last_fault.contains("/two")
+            assert h.last_fault.contains("restart")
+            assert did(mut w, .SaveLast { seconds: 1, name: "goal", angles: [] })
+            // The status names the camera: its last picture stays behind the live one.
+            report_view(mut w, 0, true)
+            let rows = replay_status(wiring("/t"), server_id(), 1, .None, .None)
+            assert rows.recorded[0].last_frame == .Some(39) && rows.recorded[1].last_frame == .Some(4)
+            assert rows.live_frame is .Some(live) && live >= 39
+            // A disk that is there but cannot be measured stops all cameras, as ever.
+            std.sys.Fs.rename_os(off, disk)?
+            assert record_frame(mut w, picture(2, 40, 40 * FRAME)) == .Stored
+            measure_store(mut w)
+            assert record_frame(mut w, picture(1, 40, 40 * FRAME)) == .Full && w.floor.low
+            std.sys.Fs.write_atomic("/free-out", b"900000000")?
+            assert record_frame(mut w, picture(2, 41, 41 * FRAME)) == .Stored
+            stop_worker(mut w)?
+            assert freemix.replay_io.mount_replay(c.store)?.store.state.events.events.len() == 1
+        }
+    } }
+}
+
+/// The disk of camera 2 does not take a byte into a file. Which files are there is known by their numbers: a file of the
+/// library may be written after one of that disk was opened.
+priv layer BadSecondDisk: std.sys.Fs needs { std.sys.Fs } {
+    let there: std.sync.Mutex<Vec<i32>> = std.sync.Mutex.new([])
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        let file = fd.borrow().raw_fd()
+        there.with { mut x => {
+            x.retain { n => n != file }
+            if path.starts_with("/two/") { x.push(file) }
+        } }
+        move fd
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let file = fd.borrow().raw_fd()
+        if (there.with { x => x.contains(file) }) { fail std.sys.io(.Denied, "/two") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let file = fd.borrow().raw_fd()
+        if (there.with { x => x.contains(file) }) { fail std.sys.io(.Denied, "/two") }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+priv fn ask_worker(mut w: Worker, action: ReplayAction) -> ReplayAnswer
+    needs { ReplayDesk, ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
+    let ticket = ReplayDesk.submit(action)?
+    let _ = take_turn(mut w)
+    ReplayDesk.answer(ticket)
+}
+
+test "replay disks: a disk that fails every write is told once, and an answer says when its media is not safe" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = split_live("/t")?
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            ReplayFeed.enter(.Running)
+            feed(mut w, 0, 12)
+            provide { BadSecondDisk } {
+                // Both cameras have the last second, and one disk does not keep it.
+                assert ask_worker(mut w, .SaveLast { seconds: 1, name: "all", angles: [] })? is .Failed(.Unsaved { done: .Event(_), .. })
+                // Asked again the library is safe, and that disk still is not.
+                let again = ask_worker(mut w, .SaveLast { seconds: 1, name: "again", angles: [] })?
+                assert again is .Failed(.Unsaved { done: .Event(_), detail }) && detail.contains("input 2")
+                assert ask_worker(mut w, .SaveLast { seconds: 1, name: "one", angles: [cam(1)] })? is .Done(.Event(_))
+                report_view(mut w, 0, true)
+                assert ReplayDesk.health().view.unsaved
+                let before = ReplayDesk.health().faults
+                for n in 12u64..60 {
+                    assert record_frame(mut w, picture(1, n, n * FRAME)) == .Stored
+                    assert record_frame(mut w, picture(2, n, n * FRAME)) == .Failed
+                }
+                let h = ReplayDesk.health()
+                assert h.faults == before + 1 && h.last_fault.contains("input 2 is not recorded") && !h.last_fault.contains("restart")
+                assert (ReplayDesk.take_faults().filter { x => x.contains("input 2 is not recorded") }).len() == 1
+                assert ask_worker(mut w, .SaveLast { seconds: 1, name: "last", angles: [cam(1)] })? is .Done(.Event(_))
+            }
+            assert record_frame(mut w, picture(2, 60, 60 * FRAME)) == .Stored
+            w.retry_ns = 0
+            save_again(mut w, 0)
+            report_view(mut w, 0, true)
+            assert !ReplayDesk.health().view.unsaved
+            stop_worker(mut w)?
+            let back = freemix.replay_io.mount_replay(c.store)?
+            assert back.store.state.events.events.len() == 4 && back.report.state.events_missing_media.is_empty()
+        }
+    }
+}
+
+test "replay disks: the words of a fault are given once for the log, and a flood is counted" {
+    provide { ReplayDesk.Live(test_config("/t")) } {
+        for _ in 0..5 { ReplayFeed.fault("same") }
+        assert ReplayDesk.take_faults() == ["same"].to_vec() && ReplayDesk.health().faults == 5
+        for n in 0..40 { ReplayFeed.fault("fault ${n}") }
+        let told = ReplayDesk.take_faults()
+        assert told.len() == MAX_TOLD_FAULTS + 1 && told[0] == "fault 0" && told[MAX_TOLD_FAULTS] == "24 more faults"
+        assert ReplayDesk.take_faults().is_empty() && ReplayDesk.health().faults == 45
+    }
+}
+
+test "replay disks: a fault that comes again after it was over is told again" {
+    provide { ReplayDesk.Live(test_config("/t")) } {
+        for _ in 0..2 {
+            for _ in 0..3 { ReplayFeed.fault("input 2 hangs") }
+            assert ReplayDesk.take_faults() == ["input 2 hangs"].to_vec()
+            // Taken or not, it is the same fault until something else is told.
+            ReplayFeed.fault("input 2 hangs")
+            assert ReplayDesk.take_faults().is_empty()
+            ReplayFeed.tell("input 2 is recorded again")
+            assert ReplayDesk.take_faults() == ["input 2 is recorded again"].to_vec()
+        }
+        assert ReplayDesk.health().faults == 8 && ReplayDesk.health().last_fault == "input 2 hangs"
+    }
+}

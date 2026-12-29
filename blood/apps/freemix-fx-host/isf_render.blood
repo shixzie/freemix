@@ -2,20 +2,43 @@ namespace freemix_fx_host
 
 // Do not copy or search the source body. Header identifiers were checked
 // before insertion. #line restores the file's own lines in GL diagnostics.
-priv const SHADER_PRELUDE: str = r#"#version 410 core
+priv const FRAGMENT_PRELUDE: str = r#"#version 410 core
 out vec4 freemix_FragColor;
 #define gl_FragColor freemix_FragColor
-uniform float TIME, TIMEDELTA;
+"#
+
+// Without a vertex shader of its own every place follows from the pixel. This
+// is exact, and one triangle covers the picture.
+priv const PIXEL_PLACE: str = r#"#define isf_FragNormCoord (gl_FragCoord.xy / RENDERSIZE)
+#define IMG_THIS_PIXEL(img) IMG_PIXEL(img, gl_FragCoord.xy)
+"#
+
+// A vertex shader can move the corners, so the place comes from them.
+priv const CORNER_PLACE: str = r#"in vec2 isf_FragNormCoord;
+#define IMG_THIS_PIXEL(img) IMG_PIXEL(img, isf_FragNormCoord * RENDERSIZE)
+"#
+
+// Four corners as one strip. The file calls the function before it moves them.
+priv const VERTEX_PRELUDE: str = r#"#version 410 core
+out vec2 isf_FragNormCoord;
+void isf_vertShaderInit() {
+    isf_FragNormCoord = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+    gl_Position = vec4(isf_FragNormCoord * 2.0 - 1.0, 0.0, 1.0);
+}
+#define vv_vertShaderInit isf_vertShaderInit
+"#
+
+// For both. The names with vv_ are those of ISF 1, which some files kept.
+priv const SHARED_PRELUDE: str = r#"uniform float TIME, TIMEDELTA;
 uniform int FRAMEINDEX, PASSINDEX;
 uniform vec4 DATE;
 uniform vec2 RENDERSIZE;
 uniform float freemix_Level, freemix_Envelope, freemix_Bands[8];
 uniform bool freemix_Onset;
-#define isf_FragNormCoord (gl_FragCoord.xy / RENDERSIZE)
+#define vv_FragNormCoord isf_FragNormCoord
 #define IMG_SIZE(img) vec2(textureSize(img, 0))
 #define IMG_NORM_PIXEL(img, pos) texture(img, pos)
 #define IMG_PIXEL(img, pos) texture(img, vec2(pos) / IMG_SIZE(img))
-#define IMG_THIS_PIXEL(img) IMG_PIXEL(img, gl_FragCoord.xy)
 #define IMG_THIS_NORM_PIXEL(img) IMG_NORM_PIXEL(img, isf_FragNormCoord)
 "#
 
@@ -30,14 +53,69 @@ priv fn glsl_type(value: freemix.effects.IsfUniform) -> str {
     }
 }
 
-priv fn shader_body(text: str, plan: freemix.effects.IsfPlan, inputs: [freemix.effects.IsfUniform]) -> str {
-    let fragment = SHADER_PRELUDE
-    for i in 0..inputs.len() { fragment.push("uniform ${glsl_type(inputs[i])} ${plan.inputs[i].name};\n") }
-    for entry in plan.imports { fragment.push("uniform sampler2D ${entry.name};\n") }
-    for pass in plan.passes { if pass.target is .Some(name) { fragment.push("uniform sampler2D ${name};\n") } }
+/// A picture, with the two names that ISF hosts give its size beside `IMG_SIZE`.
+priv fn picture_name(mut out: str, name: str) {
+    out.push("uniform sampler2D ${name};\n")
+    out.push("#define _${name}_imgSize IMG_SIZE(${name})\n")
+    out.push("#define _${name}_imgRect vec4(vec2(0.0), IMG_SIZE(${name}))\n")
+}
+
+priv fn declarations(plan: freemix.effects.IsfPlan, inputs: [freemix.effects.IsfUniform]) -> str {
+    let out = ""
+    out.push(SHARED_PRELUDE)
+    for i in 0..inputs.len() {
+        let kind = glsl_type(inputs[i])
+        if kind == "sampler2D" { picture_name(mut out, plan.inputs[i].name) } else { out.push("uniform ${kind} ${plan.inputs[i].name};\n") }
+    }
+    for entry in plan.imports { picture_name(mut out, entry.name) }
+    for pass in plan.passes { if pass.target is .Some(name) { picture_name(mut out, name) } }
+    out
+}
+
+priv fn shader_body(text: str, plan: freemix.effects.IsfPlan, inputs: [freemix.effects.IsfUniform], corners: bool) -> str {
+    let fragment = ""
+    fragment.push(FRAGMENT_PRELUDE)
+    fragment.push(declarations(plan, inputs))
+    fragment.push(if corners { CORNER_PLACE } else { PIXEL_PLACE })
     fragment.push("#line ${plan.body_line}\n")
     fragment.push(text[plan.body_offset..text.len()])
     fragment
+}
+
+/// Source 1 in the driver's messages. The file with the header is source 0.
+priv fn vertex_body(text: str, plan: freemix.effects.IsfPlan, inputs: [freemix.effects.IsfUniform]) -> str {
+    let vertex = ""
+    vertex.push(VERTEX_PRELUDE)
+    vertex.push(declarations(plan, inputs))
+    vertex.push("#line 1 1\n")
+    vertex.push(text)
+    vertex
+}
+
+/// The vertex shader is among the pinned files if there is one.
+priv fn vertex_source(files: [Pinned]) -> Option<str> needs { std.sys.Fs } fails { Stuck } {
+    for file in files { if file.path.ends_with(".vs") { return .Some(shader_text(file)?) } }
+    .None
+}
+
+// A last pass with a target of its own ends in that target. This brings it to
+// the output, pixel by pixel where the sizes agree.
+priv const COPY_PASS: str = r#"#version 410 core
+uniform sampler2D from;
+uniform vec2 size;
+out vec4 colour;
+void main() {
+    colour = ivec2(size) == textureSize(from, 0) ? texelFetch(from, ivec2(gl_FragCoord.xy), 0) : texture(from, gl_FragCoord.xy / size);
+}"#
+
+@derive(Copy)
+priv struct CopyPass { program: u32 = 0, size: i32 = -1 }
+
+priv fn copy_pass(gl: Gl, c: Compiler, mut s: Scratch, unit: u64) -> CopyPass needs { FxSys } fails { Stuck } {
+    let program = link_fragment(c, mut s, COPY_PASS, .None)?
+    FxSys.gl_one(gl.program, program)
+    FxSys.gl_int(c.integer, FxSys.gl_location(c.location, program, s.text("from")?), unit.to_i32())
+    CopyPass { program, size: FxSys.gl_location(c.location, program, s.text("size")?) }
 }
 
 priv struct Shader {
@@ -48,6 +126,11 @@ priv struct Shader {
     defaults: Vec<freemix.effects.IsfUniform>
     locations: Vec<i32> = []
     images: u64
+    /// Passes with a target of their own. Their samplers come right after the input images.
+    named: u64
+    corners: bool
+    to: Sheet
+    copy: CopyPass = CopyPass {}
     imported: Vec<u32> = []
     audio: AudioInputs
     targets: Vec<(Sheet, Sheet)> = []
@@ -63,7 +146,7 @@ priv fn shader_controls(gl: Gl, mut sh: Shader, mut s: Scratch)
         match sh.defaults[i] {
             .Image => { FxSys.gl_int(c.integer, loc, image); image += 1 }
             .Audio { fft, maximum } => {
-                let unit = sh.images + sh.plan.passes.len() - 1 + sh.imported.len() + sh.audio.rows.len()
+                let unit = sh.images + sh.named + sh.imported.len() + sh.audio.rows.len()
                 if unit >= 16 { fail Stuck { what: "too many ISF image samplers" } }
                 FxSys.gl_int(c.integer, loc, unit.to_i32())
                 sh.audio.rows.push(AudioRow { unit, fft, maximum, texture: gl.fresh(gl.gen_textures)? })
@@ -106,12 +189,16 @@ priv fn build_shader(gl: Gl, mut s: Scratch, text: str, values: [freemix.effects
     let images = 0u64
     for input in inputs { if input == .Image { images += 1 } }
     if role is .Some(expected) && expected != images { fail Stuck { what: "ISF image count does not match the selected role" } }
-    if images + plan.passes.len() > 17 { fail Stuck { what: "too many ISF image samplers" } }
+    let named = plan.targets()
+    if images + named > 16 { fail Stuck { what: "too many ISF image samplers" } }
+    let corner_text = vertex_source(files)?
+    let corners = corner_text.is_some()
+    let vertex: Option<str> = if corner_text is .Some(own) { .Some(vertex_body(own, plan, inputs)) } else { .None }
     let c = compiler(gl, mut s)?
-    let program = link_fragment(c, mut s, shader_body(text, plan, inputs))?
+    let program = link_fragment(c, mut s, shader_body(text, plan, inputs, corners), vertex)?
     errdefer FxSys.gl_one(c.delete_program, program)
     FxSys.gl_one(gl.program, program)
-    let sh = Shader { program, images, plan: move plan, defaults: move inputs, values: values.to_vec(), vao: gl.fresh(c.gen_arrays)?, c: c.clone(), audio: audio_inputs(c, program, mut s)?,
+    let sh = Shader { program, images, named, corners, to, plan: move plan, defaults: move inputs, values: values.to_vec(), vao: gl.fresh(c.gen_arrays)?, c: c.clone(), audio: audio_inputs(c, program, mut s)?,
         time: FxSys.gl_location(c.location, program, s.text("TIME")?),
         delta: FxSys.gl_location(c.location, program, s.text("TIMEDELTA")?),
         date: FxSys.gl_location(c.location, program, s.text("DATE")?),
@@ -129,6 +216,7 @@ priv fn build_shader(gl: Gl, mut s: Scratch, text: str, values: [freemix.effects
             sh.targets.push((target, other))
         } else { sh.targets.push((to, Sheet {})) }
     }
+    if named == sh.targets.len() { sh.copy = copy_pass(gl, c, mut s, images + named - 1)? }
     if FxSys.gl_plain(gl.error) != 0 { fail Stuck { what: "OpenGL rejected ISF inputs or targets" } }
     sh
 }
@@ -171,9 +259,9 @@ priv fn render_shader(gl: Gl, sh: Shader, sources: [Sheet], t: ShaderTime, mut s
     }
     shader_sound(gl, sh, mut s, controls.audio)?
     for i in 0..sources.len() { bind_image(gl, i, sources[i].texture) }
-    for i in 0..sh.imported.len() { bind_image(gl, sh.images + sh.targets.len() - 1 + i, sh.imported[i]) }
+    for i in 0..sh.imported.len() { bind_image(gl, sh.images + sh.named + i, sh.imported[i]) }
     let even = t.index % 2 == 0
-    for i in 0..sh.targets.len() - 1 {
+    for i in 0..sh.named {
         let (a, b) = sh.targets[i]
         bind_image(gl, i + sh.images, if even || b.texture == 0 { b.texture } else { a.texture })
     }
@@ -185,8 +273,18 @@ priv fn render_shader(gl: Gl, sh: Shader, sources: [Sheet], t: ShaderTime, mut s
         FxSys.gl_view(gl.view, 0, 0, to.width.to_i32(), to.height.to_i32())
         FxSys.gl_pair(sh.c.pair, sh.size, to.width.to_f32(), to.height.to_f32())
         FxSys.gl_int(sh.c.integer, sh.pass, i.to_i32())
+        // One triangle that is larger than the picture, or a strip of its four corners. Corners that moved inwards leave a
+        // part of the picture free.
+        if sh.corners { clear_target(gl) }
+        if sh.corners { FxSys.gl_arrays(sh.c.draw, 5, 0, 4) } else { FxSys.gl_arrays(sh.c.draw, 4, 0, 3) }
+        if i < sh.named { bind_image(gl, i + sh.images, to.texture) }
+    }
+    if sh.copy.program != 0 {
+        FxSys.gl_one(gl.program, sh.copy.program)
+        FxSys.gl_two(gl.bind_frame, FRAME, sh.to.frame)
+        FxSys.gl_view(gl.view, 0, 0, sh.to.width.to_i32(), sh.to.height.to_i32())
+        FxSys.gl_pair(sh.c.pair, sh.copy.size, sh.to.width.to_f32(), sh.to.height.to_f32())
         FxSys.gl_arrays(sh.c.draw, 4, 0, 3)
-        if i + 1 < sh.targets.len() { bind_image(gl, i + sh.images, to.texture) }
     }
     if FxSys.gl_plain(gl.error) != 0 { fail Stuck { what: "OpenGL rejected ISF drawing" } }
 }

@@ -71,15 +71,25 @@ priv fn input_request(roster: InputRoster, show: freemix.engine.ShowState, row: 
 priv fn open_capture(
     mut live: MediaState, id: freemix.types.InputId, device: freemix.devices.Device,
     canvas: freemix.live_source.Canvas, mode: Option<freemix.devices.VideoMode>, paused: bool, loss_slate: bool,
-    sound: freemix.live_source.AudioChannels = .Stereo,
+    sound: freemix.live_source.AudioChannels = .Stereo, scan: freemix.types.ScanMode = .Progressive,
 ) needs { freemix.live_source.Sources } fails { MediaError } {
     let audio = device.kind == .Microphone || device.kind == .SystemAudio
     let spec = freemix.live_source.SourceSpec {
         input: .Device(device.clone()), video: if audio { .None } else { .Some(canvas) }, device_mode: mode, audio, paused,
-        audio_channels: if audio { sound } else { .Stereo },
+        audio_channels: if audio { sound } else { .Stereo }, scan,
     }
     let _ = open_feed(mut live, id, std.text.show(device.kind), spec, loss_slate)?
     if audio { live.feeds[live.feeds.len() - 1].sound.device = .Some(move spec) }
+}
+
+/// What the format saved with a camera asks of it. `Rgba8` is what a project holds when nobody chose one.
+priv fn camera_wish(saved: freemix.types.PixelFormat) -> freemix.devices.CameraPixels {
+    match saved {
+        .Nv12 => .Nv12,
+        .I420 => .Yuv420,
+        .Bgra8 => .Bgra,
+        _ => .Other,
+    }
 }
 
 priv fn grant_index(roster: InputRoster, row: freemix.model.Input) -> Option<u64> {
@@ -235,8 +245,9 @@ priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, p
                     if device.kind != .Camera || device.key != stable_key || mic.is_some() != capture.audio_device.is_some() {
                         fail input_error(id, "unexpected capture devices")
                     }
-                    let mode = freemix.devices.VideoMode { width: capture.width, height: capture.height, fps: capture.frame_rate.fps_nominal() }
-                    open_capture(mut live, id, device, canvas, .Some(mode), paused, capture.loss_slate)?
+                    let mode = freemix.devices.VideoMode { width: capture.width, height: capture.height, fps: capture.frame_rate.fps_nominal(),
+                        pixels: camera_wish(capture.pixel_format) }
+                    open_capture(mut live, id, device, canvas, .Some(mode), paused, capture.loss_slate, .Stereo, capture.scan)?
                     if mic is .Some(m) {
                         if m.kind != .Microphone || capture.audio_device != .Some(m.key.clone()) {
                             fail input_error(id, "unexpected microphone")

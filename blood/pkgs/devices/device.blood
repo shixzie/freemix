@@ -41,6 +41,8 @@ pub struct VideoMode {
     pub width: u64
     pub height: u64
     pub fps: u64
+    /// Of a camera's own mode: what it sends. Of a mode asked for: the format wanted, `Other` for whichever fits best.
+    pub pixels: CameraPixels = .Other
 }
 
 /// Keys and labels contain local metadata. Show only to the local operator.
@@ -53,6 +55,8 @@ pub struct Device {
     pub modes: Vec<VideoMode> = []
     pub width: u64 = 0
     pub height: u64 = 0
+    /// What tells this unit from another of its make, where it says so; else empty. Not part of the key.
+    pub serial: str = ""
     priv source: str
 }
 
@@ -117,7 +121,7 @@ priv fn invoke(program: str, args: Vec<str>, limit: u64, timeout_ms: u64) -> std
     } catch {
         std.sys.IoError { kind, .. } => {
             if kind is .TimedOut { fail DeviceError.TimedOut }
-            if kind is .Denied { fail DeviceError.Denied }
+            if kind is .Denied || kind is .NotPermitted { fail DeviceError.Denied }
             if kind is .NotFound { fail DeviceError.MissingTool }
             fail DeviceError.ProbeFailed
         }

@@ -1,0 +1,11 @@
+namespace freemix_cli_main
+
+test "scene curves: an agent sends the curve of a layer's number, and a curve without a number is refused" {
+    let .Some(.Animation { change }) = gxt_change("animation.setTracks",
+        "{'owner':'scene','id':'9','tracks':[{'target':'2','property':'x','keys':[[0,-50,7],[250,0,20],[300,9,0]]}]}") else {
+        assert false
+        return
+    }
+    assert change.owner == (.Scene { scene: 9 }) && change.tracks[0].keys == "0,-50,7;250,0,20;300,9,0"
+    assert gxt_refusal("animation.setTracks", "{'owner':'scene','id':'9','tracks':[{'target':'2','property':'x','keys':[[0,-50,21]]}]}") == "invalid_argument"
+}

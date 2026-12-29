@@ -1,0 +1,31 @@
+namespace freemix.gateway
+
+/// A show that takes every command and answers none in time.
+priv layer UnsureShow: freemix.ingress.Authority needs { freemix.ingress.Authority } {
+    fn submit(_caller: freemix.ingress.CallerContext, _cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } { fail freemix.ingress.AuthorityError.Pending }
+    fn linger(_caller: freemix.ingress.CallerContext, _cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult
+        fails { freemix.ingress.AuthorityError } { fail freemix.ingress.AuthorityError.Pending }
+    ..
+}
+
+test "web: a change that may still be carried out is not called refused, and nobody is asked to repeat it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.web_access.WebAccess.Off,
+        freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { UnsureShow } { provide { freemix.api.ControlApiLive } { provide { freemix.api.ControlApi.Http.App } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "boss"), COOKIE)
+            let key = csrf_value(server.call(get("/operator", jar)))
+            let revision = freemix.ingress.Authority.snapshot()?.revision
+            let told = server.call(post("/action", jar, "revision=${revision}&op=cut&csrf=${key}"))
+            let page = told.body_text()?
+            assert told.status == 503 && page.contains("The show did not confirm this. Look before you repeat it.") && !page.contains("Try again later")
+            assert server.call(post("/tally/do", jar, "csrf=${key}&op=cut")).status == 503
+        } } }
+        } } }
+    }
+    let script = freemix.webui.tally_page_script()
+    assert script.contains("status===503?t('The show did not confirm this. Look before you repeat it.'")
+}

@@ -3,6 +3,7 @@ import datetime
 import importlib.machinery
 import importlib.util
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -109,16 +110,23 @@ class Verdicts(unittest.TestCase):
 
 
 class Order(unittest.TestCase):
-    def ran(self, steps, fails=()):
-        """The order of starts and ends, without containers."""
+    def ran(self, steps, fails=(), together=()):
+        """The order of starts and ends, without containers. A step named in `together` ends only when all of them have started, or after five
+        seconds: a busy computer must not make two steps that do run together look like one after the other."""
         with tempfile.TemporaryDirectory() as folder:
             with open(folder + "/run.json", "w") as file:
                 fmci.json.dump(dict(slot="s", once=False, members=[]), file)
             run, seen = onhost.Run(folder), []
+            started = {name: threading.Event() for name in together}
 
             def step(s):
                 seen.append("+" + s["name"])
-                onhost.time.sleep(0.03)
+                if s["name"] in started:
+                    started[s["name"]].set()
+                    for other in started.values():
+                        other.wait(5)
+                else:
+                    onhost.time.sleep(0.03)
                 seen.append("-" + s["name"])
                 return dict(state="done", code=int(s["name"] in fails))
             run.step = step
@@ -130,7 +138,7 @@ class Order(unittest.TestCase):
     def test_steps_wait_for_each_other_for_memory_and_for_the_database(self):
         small = dict(weight=1)
         self.assertEqual(self.ran([dict(name="a", db="1", **small), dict(name="b", db="1", **small)])[0], ["+a", "-a", "+b", "-b"])
-        self.assertEqual(self.ran([dict(name="a", db="1", **small), dict(name="b", db="2", **small)])[0][:2], ["+a", "+b"])
+        self.assertEqual(sorted(self.ran([dict(name="a", db="1", **small), dict(name="b", db="2", **small)], together=("a", "b"))[0][:2]), ["+a", "+b"])
         self.assertEqual(self.ran([dict(name="a", db="1"), dict(name="b", db="2")])[0], ["+a", "-a", "+b", "-b"])   # No weight: alone.
         self.assertEqual(self.ran([dict(name="b", db="2", after=["a"], **small), dict(name="a", db="1", **small)])[0], ["+a", "-a", "+b", "-b"])
 
@@ -533,6 +541,11 @@ class Reading(unittest.TestCase):
         names = {s["name"] for s in plan.change(TREE, ["locale/ar.po"], plan.pipeline("change"))[0]}
         self.assertLessEqual({"catalogs_smoke.sh", "cli_languages_smoke.sh", "tests"}, names)
 
+    def test_the_judges_of_the_switcher_scripts_refuse_made_up_faults(self):
+        for name in ("surface_parity.py", "overlay_outputs.py", "multiview_walls.py", "wall_load.py"):
+            r = subprocess.run([sys.executable, "-B", "tools/e2e/" + name, "--self-test"], cwd=TREE, env=dict(os.environ, FM_BIN="-", FM_WORK="-"), capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_every_member_of_the_workspace_is_known(self):
         folders = {f for f, _ in plan.packages(TREE).values()}
         self.assertLessEqual({"pkgs/engine", "apps/freemixd", "vendor/psychoscript"}, folders)
@@ -586,6 +599,61 @@ class Reading(unittest.TestCase):
         for call in (("s", "test", ["a;b"]), ("s", "script", ["/etc/x.sh"]), ("s", "script", ["tools/../x.sh"]), ("S;", "check", []), ("s", "build", ["a b", "c"])):
             with self.assertRaises(plan.Wrong):
                 fmci.verb(*call)
+
+
+class Installers(unittest.TestCase):
+    """A script of tools/e2e runs on the machine of somebody who only wanted a test. It installs nothing: tools/e2e/present.sh."""
+    CALL = re.compile(r"""\b(?:apt-get|apt-cache|aptitude|debootstrap|npx|dotnet-install)\b|-m[\s"',]+(?:pip|venv|ensurepip)\b|\bpacman\s+-S|\bgo\s+install\b|\bgit\b[^|;&]*?\bclone\b|\b(?:docker|podman)\s+(?:pull|run|build)\b
+        |\b(?:apt|dnf|yum|zypper|brew|snap|pipx?[\d.]*|npm|pnpm|yarn|gem|cargo|rustup|apk|conda|uv)\b[\s"',]+(?:[^|;&]*?[\s"',])?(?:install|add|ci|update|upgrade|swap|download)\b""", re.X)
+    FETCH = re.compile(r"\b(?:curl|wget|tls_get)\b[^|;&]*https?://(?!127\.|localhost|\[::1\]|\$)")
+    # The subject of these is a package manager inside a system of their own, and none starts without FM_NETWORK=1.
+    GUESTS = {"install_smoke.sh": r'inside |debootstrap .* trixie "\$BASE" ', "systems_smoke.sh": r"quietly inside |ubuntu22\) oldest docker", "ubuntu_chromium.sh": None}
+    # A pinned archive, checked by its published sum before it is used. A new one belongs here only with such a check.
+    PINNED = {"data_lib.sh", "hls_low_latency.sh", "hls_player.sh", "srt_rendezvous.sh", "swf_reference.sh", "tls_lab.sh", "url_server.sh", "vmix_clients.sh", "vmix_lib.sh"}
+
+    def lines(self, text):
+        """The commands: without comments, and with a continued line as one."""
+        text = re.sub(r"\\\n\s*", " ", text)
+        return [l.strip() for l in text.split("\n") if l.strip() and not l.strip().startswith("#")]
+
+    def scripts(self):
+        folder = os.path.join(TREE, "tools/e2e")
+        for at, _, names in os.walk(folder):
+            for name in sorted(names):
+                if name.endswith((".sh", ".py")):
+                    with open(os.path.join(at, name), encoding="utf-8") as file:
+                        yield os.path.relpath(os.path.join(at, name), folder), file.read()
+
+    def test_no_script_installs_anything(self):
+        found, seen = [], 0
+        for name, text in self.scripts():
+            seen += 1
+            if name in self.GUESTS:
+                self.assertRegex(text, r"(?m)^asks_network ", name)
+                if self.GUESTS[name] is None:   # what the guest runs itself
+                    text = re.sub(r"(?ms)<<'I'\n.*?^I$", "", text)
+            for line in self.lines(text):
+                line = re.sub(r"\b(?:lacks|want)_packages\b[^|;&]*", "", line)
+                if self.CALL.search(line) and not (self.GUESTS.get(name) and re.match(self.GUESTS[name], line)):
+                    found.append("%s: %s" % (name, line[:160]))
+        self.assertGreater(seen, 300)
+        self.assertEqual(found, [], "tools/e2e/present.sh has what to write in their place")
+
+    def test_only_the_known_scripts_fetch_an_archive_and_each_checks_its_sum(self):
+        fetching = {name: text for name, text in self.scripts() if name not in self.GUESTS and any(self.FETCH.search(l) for l in self.lines(text))}
+        self.assertEqual(set(fetching), self.PINNED)
+        for name, text in fetching.items():
+            self.assertRegex(text, r"sha(?:256|512)sum", name)
+
+    def test_an_installer_call_is_recognised(self):
+        for line in ("apt-get -o DPkg::Lock::Timeout=180 install -y -qq chromium", "[ -x /bin/x ] || { apt update && apt install -y x; }", "sudo dnf -y install rpm", "snap install chromium", "pacman -Syu ffmpeg",
+                     "python3 -m pip install -q mido", '"$D/bin/pip" install x', "pip3 install x", 'subprocess.run(["pip", "install", "x"])', '[sys.executable, "-m", "pip", "install", "x"]', "npm install --silent x",
+                     "npx asc", "git clone -q https://x.example/y", 'git -C "$D" clone x', "cargo install x", "go install x@latest", "docker run x", "brew install x", "bash dotnet-install.sh", "debootstrap trixie x"):
+            self.assertRegex(line, self.CALL)
+        for line in ("install -d -m 700 x", "install_desktop dbus pipewire", "web_install ip iproute2", 'pass "dnf installs the package"', "git describe --tags", "go on until the add button", "systemd-run --pipe x", "ip addr add 10.0.0.1/8 dev lo"):
+            self.assertNotRegex(line, self.CALL)
+        self.assertRegex('curl -sfL -o x "https://example.org/x"', self.FETCH)
+        self.assertNotRegex('curl -s "http://127.0.0.1:80/x"', self.FETCH)
 
 
 if __name__ == "__main__":

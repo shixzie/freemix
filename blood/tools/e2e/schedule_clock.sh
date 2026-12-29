@@ -9,8 +9,7 @@ need_binary freemix-cli
 find_faketime() { FAKETIME_LIBRARY=$(find /usr/lib /usr/local/lib -name libfaketimeMT.so.1 2>/dev/null | head -1); export FAKETIME_LIBRARY; }
 find_faketime
 if [ -z "$FAKETIME_LIBRARY" ] || ! python3 -c 'import zoneinfo; zoneinfo.ZoneInfo("Europe/Madrid")' 2>/dev/null; then
-    { apt-get update -q && apt-get install -y -q faketime tzdata; } >"$FM_WORK/apt.log" 2>&1 || { tail -5 "$FM_WORK/apt.log"; fail "faketime and tzdata cannot be installed"; }
-    find_faketime
+    lacks_packages faketime tzdata
 fi
 [ -n "$FAKETIME_LIBRARY" ] || fail "libfaketime is missing"
 python3 -B tools/e2e/schedule_clock.py

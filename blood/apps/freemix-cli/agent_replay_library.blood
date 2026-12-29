@@ -87,7 +87,9 @@ priv fn agent_replay_library_specs(mut out: Vec<AgentSpec>) {
             agent_param("fade_in_ms", .Int { low: 0, high: fade }, "0 by default.", true), agent_param("fade_out_ms", .Int { low: 0, high: fade }, "1000 by default.", true)
             agent_param("repeat", .Flag, "Play it again until the reel ends.", true),
         ]))
-    out.push(agent_spec("reels.removeMusic", "Take the music from under a reel.", .Graphics, "replay", true, [reel, print]))
+    out.push(agent_spec("reels.removeMusic", "Take the music from under a reel.", .Graphics, "replay", true, [reel.clone(), print.clone()]))
+    out.push(agent_spec("reels.setSound", "Choose whose sound the clips of a reel play in its exports. The input must be an angle of the event of every clip whose sound is on.",
+        .Graphics, "replay", true, [reel, print, agent_param("sound", .Text { bytes: 20 }, "'angle' for each clip's own angle, an input ID for one input's sound, such as the commentary, or 'off'.")]))
 }
 
 priv fn agent_mark_colours() -> Vec<str> {
@@ -217,6 +219,10 @@ priv fn agent_reel_library(path: str, args: std.json.Value) -> Option<freemix.pr
         "reels.removeMusic" => .Music { edit: freemix.protocol.ReelMusicEdit {
             reel: agent_id(args, "reel")?, fingerprint: agent_counter(args, "fingerprint")?, music: .None
         } },
+        "reels.setSound" => {
+            let .Some(sound) = freemix.protocol.reel_sound_word(agent_text(args, "sound")?) else { fail agent_bad("sound") }
+            .Sound { edit: freemix.protocol.ReelSoundEdit { reel: agent_id(args, "reel")?, fingerprint: agent_counter(args, "fingerprint")?, sound } }
+        }
         _ => return .None,
     }
     if !operation.is_valid() { fail agent_error("invalid_argument", "These arguments do not fit together.") }

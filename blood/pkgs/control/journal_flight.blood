@@ -47,8 +47,10 @@ pub fn journal_budget_ns(rate: freemix.types.FrameRate) -> i64 {
     (250_000_000 * rate.den / rate.num).to_i64()
 }
 
-/// No change of the project can be appended now.
-pub fn ControlCore.journal_busy(core: ControlCore) -> bool {
+/// No change of the project can be appended now, or only that of a list whose turn it is.
+pub fn ControlCore.journal_busy(core: ControlCore) -> bool { core.list_next || journal_at_work(core) }
+
+priv fn journal_at_work(core: ControlCore) -> bool {
     core.flight.is_some() || core.deciding.is_some() || core.publishing.is_some() || core.checking.is_some() ||
         core.ahead is .Some(ahead) && !ahead.inside
 }
@@ -204,6 +206,14 @@ priv fn keep_landing(mut core: ControlCore, key: str, move result: Result<freemi
     core.landings.push(JournalLanding { key: key.clone(), result: move result })
 }
 
+/// A take of a named input goes by what is on Program, and a transition can have ended or cut since it was sent. What did
+/// nothing then can be a cut now, so it is planned again on the show that it lands on.
+priv fn landing_plan(core: ControlCore, flight: JournalFlight) -> ControlCommandPlan {
+    let .Peer(.TakeInput { input, kind, duration_frames, keep_preview }) = flight.cmd.origin else { return flight.plan.clone() }
+    let show = freemix.engine.authority_show_view(core.engine)
+    match take_input_plan(input, kind, duration_frames, keep_preview, show) { .Ok(plan) => plan, .Err(_) => flight.plan.clone() }
+}
+
 /// The disk has this one. `last` if it has nothing after it.
 priv fn land_flight(mut core: ControlCore, root: str, flight: JournalFlight, record: freemix.persistence.JournalMutation, last: bool)
     -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence } {
@@ -211,11 +221,12 @@ priv fn land_flight(mut core: ControlCore, root: str, flight: JournalFlight, rec
     if flight.release is .Some(release) { land_script_release(mut core, release) }
     // The show went on while the disk was busy. Make the same command again on the show as it is, for the frame
     // it was sent at. The disk has it, so a refusal now cannot undo it: then the first draft stands.
-    let again = draft_plan(mut core, flight.cmd, flight.plan, flight.now_ms)
+    let plan = landing_plan(core, flight)
+    let again = draft_plan(mut core, flight.cmd, plan, flight.now_ms)
     core.now_ms = now
     keep_append(mut core, root, flight.draft.project, record, now, last)
     let draft = match again { .Ok(fresh) => move fresh, .Err(_) => flight.draft.clone() }
-    let answer = publish_plan(mut core, flight.cmd, flight.plan, move draft, now)
+    let answer = publish_plan(mut core, flight.cmd, plan, move draft, now)
     if answer is .Accepted { .. } && flight.sender is .Some(sender) { grant_to_sender(mut core, sender) }
     answer
 }

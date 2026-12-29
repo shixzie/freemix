@@ -6,6 +6,9 @@ layer TrialBad(fault: freemix.vetting.VetFault): freemix.vetting.FileTrial {
     fn inspect(word: str, bytes: [u8]) -> Result<freemix.vetting.VetReport, freemix.vetting.VetFault> { .Err(fault) }
     fn noted(word: str, place: str, mark: freemix.vetting.VetMark) -> bool { false }
     fn note(word: str, place: str, mark: freemix.vetting.VetMark) {}
+    fn clock() -> u64 { 0 }
+    fn open(row: freemix.vetting.VetOpen) {}
+    fn opened() -> Vec<freemix.vetting.VetOpen> { [] }
 }
 
 test "foreign files: what the checker failed on is refused by every command, and nothing is written" {
@@ -17,7 +20,7 @@ test "foreign files: what the checker failed on is refused by every command, and
         std.sys.Fs.write_atomic("/s/a.svg", "<svg/>")?
         std.sys.Fs.write_atomic("/s/keys.json", "{}")?
         let before = std.sys.Fs.read("/s/a.freemix/project.json")?
-        for fault in [freemix.vetting.VetFault.Crashed, .TooSlow, .Busy, .NoChecker] {
+        for fault in [freemix.vetting.VetFault.Crashed, .TooSlow, .Starved, .Busy, .NoChecker] {
             provide { TrialBad(fault) } {
                 for args in [["status", "/s/a.freemix"].to_vec(), ["cut", "/s/a.freemix"].to_vec(), ["stream-services", "/s/a.freemix"].to_vec(),
                     ["svg-import", "/s/a.freemix", "/s/a.svg"].to_vec(), ["keymap", "/s/keys.json", "list"].to_vec()] {

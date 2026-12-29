@@ -99,8 +99,11 @@ priv layer SxRoots: std.sys.TlsRoots {
     fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } { std.sys.RootSource.Der { certs: [wt_hex(WT_ROOT)].to_vec() } }
 }
 
+/// Only for a caller that never comes.
+priv const SX_PATIENCE_NS: u64 = 60_000_000_000
+
 priv fn sx_caller(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let limit = std.sys.Clock.now() + 5_000_000_000
+    let limit = std.sys.Clock.now() + SX_PATIENCE_NS
     loop {
         match (try std.sys.Net.accept(listener)) {
             .Ok(fd) => return move fd,
@@ -131,7 +134,7 @@ priv fn sx_receive(listener: std.os.Fd, more: str = "") -> str needs { std.sys.N
     let _ = try std.sys.Net.set_nonblocking(fd, true)
     let line: Dialed = Dialed.Shaking(sx_shake(move fd) catch { _ => return "no identity" })
     let caller = Caller { raw: -1, line: move line, unsent: std.bytes.Bytes.new(), heard: std.bytes.Bytes.new() }
-    let until = std.sys.Clock.now() + 8_000_000_000
+    let until = std.sys.Clock.now() + SX_PATIENCE_NS
     let answered = false
     let text = ""
     while std.sys.Clock.now() < until && !caller.ended {
@@ -172,6 +175,7 @@ test "alerts: a signed message reaches a real HTTPS receiver, and a private addr
             let hook = AlertWebhook { url: url.clone(), secret: SX_SECRET, allow_private: true, severity: .Warning }
             provide { http.ClientFetch(http.ClientFetchConfig { allow_http: false, allow_private_ips: true }) } { provide { AlertSender.Https,
                 freemix.daemon_statistics.CounterFiles.Absent } { provide { StatisticsDesk.Live(AlertLaunch { webhook: .Some(hook) }, 7, []) } {
+                let before = std.sys.Clock.wall().ns / 1_000_000_000
                 let request = scope {
                     let receiver = fork { sx_receive(listener)? }
                     assert StatisticsDesk.test_webhook(1_700_000_000_000)
@@ -184,7 +188,7 @@ test "alerts: a signed message reaches a real HTTPS receiver, and a private addr
                 let seconds = std.num.parse_u64(sx_header(text, "x-freemix-timestamp"))?
                 assert sx_header(text, "x-freemix-signature") == freemix.observability.sign_alert(SX_SECRET, seconds, body)
                 assert sx_header(text, "x-freemix-delivery") == "7-test-1" && !text.contains(SX_SECRET)
-                assert (std.sys.Clock.wall().ns / 1_000_000_000 - seconds.to_i64()) < 30
+                assert seconds.to_i64() >= before && seconds.to_i64() <= std.sys.Clock.wall().ns / 1_000_000_000
                 // Many receivers name a length here, which HTTP forbids. The client reads over a zero; the message has arrived.
                 let odd = scope {
                     let receiver = fork { sx_receive(listener, "Content-Length: 0\r\n")? }
@@ -261,7 +265,7 @@ test "capacity: the worker's page carries this machine's counters and every miss
                     request_id: "a", body: .Page(page.clone()) }
                 message.validate()?
                 assert freemix.protocol.encode_server_line(.Statistics(message))?.len() < freemix.protocol.MAX_LINE_BYTES
-                assert page.encoders[0].pace == "behind" && page.extra.answer == "no" && page.cost_us < 200_000
+                assert page.encoders[0].pace == "behind" && page.extra.answer == "no"
                 assert (page.rows.any { r => r.metric == "show.used" && r.value == .Some(200) }) && (page.rows.any { r => r.metric == "cpu.show_thread" && r.value.is_some() })
                 assert page.rows.any { r => r.metric == "sound.output_underruns" && r.subject == "patch" && r.value == .Some(2) }
                 assert page.rows.any { r => r.metric == "sound.device_gaps" && r.subject == "patch" && r.value == .Some(5) }

@@ -134,3 +134,21 @@ test "media lists: stepping needs a player, follows play order and stops or wrap
     assert cued.media_lists[0].list.active == 4 && !cued.media_lists[0].playing
     let _ = refused(cued, .MediaControl { input: input5(), operation: .Advance { from: 4 } })
 }
+
+test "media settings: a new reader releases a freeze and says so, and other settings keep it" {
+    let show = ok(movie(), .FreezeInput { input: input5(), frozen: true }).show
+    let settings = freemix.model.MediaPlaybackSettings { speed_basis_points: 5_000 }
+    let slow = ok(show, .SetMediaPlayback { input: input5(), settings })
+    assert slow.show.inputs[4].frozen && !(slow.events.any { e => e is .InputFrozenChanged { .. } })
+    settings.live_edge_offset_frames = .Some(8)
+    settings.idle_completion_refreshes = 6
+    let released = EngineEvent.InputFrozenChanged { input: input5(), frozen: false }
+    let growing = ok(slow.show, .SetMediaPlayback { input: input5(), settings })
+    assert !growing.show.inputs[4].frozen && growing.events.contains(released)
+    let still = ok(growing.show, .FreezeInput { input: input5(), frozen: true }).show
+    let undone = ok(still, .Undo { expected_edit: .None })
+    assert !undone.show.inputs[4].frozen && undone.events.contains(released)
+    // Nothing was frozen, so there is nothing to say.
+    let redone = ok(undone.show, .Redo { expected_edit: .None })
+    assert !(redone.events.any { e => e is .InputFrozenChanged { .. } })
+}

@@ -6,10 +6,13 @@ namespace freemixd_main
 // therefore reaches http and https only through this proxy. It opens the
 // server that the input names, any public address, and what the operator
 // allowed with `--allow-stream-host`. A name is judged by what it resolves
-// to, and exactly that address is dialled.
+// to, and exactly that address is dialled. `rtsp` goes the same way, see
+// stream_gate_rtsp.blood. `rtsps` uses the proxy like https: once FFmpeg has
+// begun with TLS it opens every further address of a redirect with it too,
+// even an `rtsp:` one, and asks for media over that connection only.
 //
 // The proxy listens on this computer only. Its password is drawn at each start
-// and goes to FFmpeg's standard input with the address, never to an argument.
+// and goes to FFmpeg's standard input or environment, never to an argument.
 
 pub const STREAM_HOST_HELP: str = "  --allow-stream-host HOST:PORT  another server on a private network that a web stream's playlist or redirect\n                                may name (repeat up to 32). Public servers and the input's own need no permission\n"
 
@@ -17,6 +20,8 @@ priv const MAX_STREAM_HOSTS: u64 = 32
 priv const GATE_CONNECTIONS: u64 = 128
 priv const GATE_HEAD_BYTES: u64 = 16_384
 priv const GATE_PIPE_BYTES: u64 = 262_144
+/// A `HOST:PORT` that FFmpeg asks for with TLS is shorter than this. A longer one arrives cut, and a cut port is another.
+priv const GATE_TLS_PLACE: u64 = 120
 /// From a connection to its whole request.
 priv const GATE_HEAD_MS: u64 = 5_000
 /// For one address. A name may have several.
@@ -103,15 +108,32 @@ priv fn open_stream_gate(hosts: Vec<str>) -> StreamGate needs { std.sys.Net, std
 }
 
 /// The proxy FFmpeg gets for this address; None for other protocols. It names
-/// the input's own server beside the password.
+/// the input's own server beside the password. For `rtsp`, which knows no
+/// proxies, it is what stands in the place of the server.
 pub fn StreamGate.way(g: StreamGate, url: str) -> Option<str> {
     if g.raw < 0 { return .None }
-    let (rest, usual): (str, u16) = if url.starts_with("http://") { (url[7..].clone(), 80) } else if url.starts_with("https://") { (url[8..].clone(), 443) } else { return .None }
+    if url.starts_with("rtsp://") {
+        let rest = url[7..].clone()
+        // A server the gate cannot read is refused there.
+        let place = if gate_place(rest[..rtsp_host_end(rest)].clone(), RTSP_PORT) is .Some((host, port)) { "${host}:${port}" } else { "" }
+        return .Some("rtsp://127.0.0.1:${g.port}/${g.secret}${std.enc.hex_str(std.bytes.of_str(place).view_of())}")
+    }
+    let (rest, usual): (str, u16) = if url.starts_with("http://") { (url[7..].clone(), 80) } else if url.starts_with("https://") { (url[8..].clone(), 443) } else if url.starts_with("rtsps://") { (url[8..].clone(), 322) } else { return .None }
     let slash: Option<u64> = (try std.text.find(rest, "/")).ok()
     // A server the gate cannot read is refused there, never opened around it.
     let place = if gate_place(rest[..slash ?? rest.len()].clone(), usual) is .Some((host, port)) { "${host}:${port}" } else { "" }
-    let own = std.enc.hex_str(std.bytes.of_str(place).view_of())
-    .Some("http://freemix:${g.secret}${own}@127.0.0.1:${g.port}")
+    .Some("http://f:${gate_ticket(g.secret, place)}@127.0.0.1:${g.port}")
+}
+
+/// What stands for the password and for the input's own server in the proxy's address: 128 bits of the password, and a
+/// sum of the server's name that nobody can make without it.
+///
+/// It is short because FFmpeg writes `httpproxy://LOGIN@127.0.0.1:PORT/HOST:PORT` into 200 bytes for TLS and cuts off
+/// the rest. So 120 letters of `HOST:PORT` arrive, and one of that length may have lost its end: see `GATE_TLS_PLACE`.
+priv fn gate_ticket(secret: str, own: str) -> str {
+    if secret.len() != 64 { return "" }
+    let sum = freemix.persistence.sha256_text("${secret}\n${own}")
+    "${secret[..32]}${sum[..16]}"
 }
 
 @derive(Eq)
@@ -119,6 +141,8 @@ priv enum GateAsk {
     More
     /// Answer with this status and hang up.
     No(u16)
+    /// FFmpeg may have cut this name of a server.
+    Long(str)
     /// `head` is what the server gets first; empty for a tunnel.
     Go { host: str, port: u16, own: str, head: str }
 }
@@ -130,18 +154,20 @@ priv fn gate_ask(text: str, secret: str) -> GateAsk {
     let lines = std.text.split(text[..end].clone(), "\r\n")
     let words = std.text.split(lines[0], " ")
     if words.len() != 3 { return .No(400) }
-    let own: Option<str> = .None
+    let ticket: Option<str> = .None
     let head = ""
     for i in 1..lines.len() {
         let low = std.text.ascii_lower_str(lines[i])
-        if low.starts_with("proxy-authorization:") { own = gate_proof(lines[i][20..].clone(), secret); continue }
+        if low.starts_with("proxy-authorization:") { ticket = gate_proof(lines[i][20..].clone(), secret); continue }
         if low.starts_with("proxy-") || low.starts_with("connection:") { continue }
         head.push(lines[i])
         head.push("\r\n")
     }
-    let .Some(own) = own else { return .No(407) }
+    let .Some(ticket) = ticket else { return .No(407) }
     if words[0] == "CONNECT" {
+        if words[1].len() >= GATE_TLS_PLACE { return .Long(gate_letters(words[1])) }
         let .Some((host, port)) = gate_place(words[1], 0) else { return .No(400) }
+        let own = gate_named("${host}:${port}", secret, ticket)
         return .Go { host, port, own, head: "" }
     }
     if words[0] != "GET" || !words[1].starts_with("http://") { return .No(405) }
@@ -150,23 +176,48 @@ priv fn gate_ask(text: str, secret: str) -> GateAsk {
     let cut = slash ?? rest.len()
     let .Some((host, port)) = gate_place(rest[..cut].clone(), 80) else { return .No(400) }
     let path = if cut == rest.len() { "/" } else { rest[cut..].clone() }
+    let own = gate_named("${host}:${port}", secret, ticket)
     .Go { host, port, own, head: "GET ${path} HTTP/1.1\r\n${head}Connection: close\r\n\r\n" }
 }
 
-/// The input's own server, if the password is right.
+/// The begin of a server's name for the log, without letters that no name has.
+priv fn gate_letters(place: str) -> str {
+    let out = std.text.Builder.new()
+    for i in 0..std.num.min(place.len(), 60u64) {
+        let b = place.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' || b == '_' { out.push_byte(b) }
+    }
+    out.to_str()
+}
+
+/// `place` if the ticket was made for it, so that it is the input's own server, else nothing.
+priv fn gate_named(place: str, secret: str, ticket: str) -> str { if ticket == gate_ticket(secret, place) { place.clone() } else { "" } }
+
+/// The ticket of the proxy's address, if the password in it is right.
 priv fn gate_proof(value: str, secret: str) -> Option<str> {
     let text = std.text.trim(value)
     if !text.starts_with("Basic ") || secret.len() != 64 { return .None }
     let plain = std.enc.base64_decode_vec(std.bytes.of_str(text[6..]).view_of(), .Standard) catch { _ => return .None }
     let said = std.text.from_utf8_slice(plain.view_of()) catch { _ => return .None }
-    let user = "freemix:"
-    if said.len() < user.len() + 64 || !said.starts_with(user) || !said.is_char_boundary(user.len() + 64) { return .None }
+    if said.len() != 50 || !said.starts_with("f:") || !gate_same(said[2..].clone(), secret, 32) { return .None }
+    .Some(said[2..].clone())
+}
+
+/// Whether the first letters are the same, in a time that does not tell how many are.
+priv fn gate_same(said: str, secret: str, letters: u64) -> bool {
+    if said.len() < letters || secret.len() < letters { return false }
     let off: u8 = 0
-    for i in 0..64 { off |= std.text.byte(said, user.len() + i) ^ std.text.byte(secret, i) }
-    if off != 0 { return .None }
-    let own = std.enc.hex_decode_vec(said[user.len() + 64..]) catch { _ => return .None }
-    let place = std.text.from_utf8(own) catch { _ => return .None }
-    .Some(place)
+    for i in 0..letters { off |= std.text.byte(said, i) ^ std.text.byte(secret, i) }
+    off == 0
+}
+
+/// The server that is named behind the password.
+priv fn gate_own(said: str, secret: str) -> Option<str> {
+    if secret.len() != 64 || !gate_same(said, secret, 64) { return .None }
+    let raw: Option<Vec<u8>> = (try std.enc.hex_decode_vec(said[64..])).ok()
+    let .Some(own) = raw else { return .None }
+    let place: Option<str> = (try std.text.from_utf8(own)).ok()
+    place
 }
 
 /// The addresses FFmpeg may open for `place`; empty refuses it.
@@ -204,36 +255,46 @@ priv fn gate_near(ip: std.sys.IpAddr) -> bool {
 
 priv fn gate_near_v4(a: u8, b: u8) -> bool { a == 0 || a == 127 || (a == 169 && b == 254) }
 
-priv struct GateJob { id: u64, host: str, port: u16, own: str }
+/// `own` is the input's own server; empty when an http stream asks for another.
+/// `who` tells the inputs apart, see `GateLogged`.
+priv struct GateJob { id: u64, host: str, port: u16, own: str, who: str }
 /// `raw` is a socket, or -1 for a refusal and -2 for a server that did not answer.
-priv struct GateDone { id: u64, raw: i32 }
+/// `at` is its address if that is an IPv4 one, `kept` the server that `who` may not have.
+priv struct GateDone { id: u64, raw: i32, at: str = "", who: str = "", kept: Option<str> = .None }
 
-priv fn gate_dial(job: GateJob, hosts: Vec<str>) -> i32 needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+priv fn gate_dial(job: GateJob, hosts: Vec<str>) -> GateDone needs { std.sys.Net, std.sys.Dns } {
     let bare = if job.host.starts_with("[") { job.host[1..job.host.len() - 1].clone() } else { job.host.clone() }
-    let found = std.sys.Dns.resolve(bare) catch { _ => return -2 }
+    let found = std.sys.Dns.resolve(bare) catch { _ => return GateDone { id: job.id, raw: -2 } }
     let addresses: Vec<std.sys.IpAddr> = []
     for text in found { if (try std.sys.IpAddr.parse(text)) is .Ok(ip) { addresses.push(ip) } }
     let open = gate_allows("${job.host}:${job.port}", job.own, hosts, addresses)
-    if open.is_empty() {
-        // The server only: a path may be a key.
-        std.sys.Stdio.eprintln("freemixd: a web stream was kept from ${job.host}:${job.port}, which is not a public server (see --allow-stream-host)")
-        return -1
-    }
+    if open.is_empty() { return GateDone { id: job.id, raw: -1, who: job.who.clone(), kept: .Some("${job.host}:${job.port}") } }
     for i in 0..std.num.min(open.len(), 4u64) {
         let made: Option<i32> = try {
             let fd = std.sys.Net.connect(std.sys.SocketAddr.from_ip(open[i], job.port), .Some(std.os.Timespec { sec: GATE_DIAL_S, nsec: 0 }))?
             Option.Some(std.os.into_raw(move fd))
         } catch { _ => Option.None }
-        if made is .Some(raw) { return raw }
+        if made is .Some(raw) { return GateDone { id: job.id, raw, at: gate_spelled(open[i]) } }
     }
-    -2
+    GateDone { id: job.id, raw: -2 }
+}
+
+priv fn gate_spelled(ip: std.sys.IpAddr) -> str {
+    match ip {
+        .V4(a) => {
+            let o = a.octets()
+            "${o[0]}.${o[1]}.${o[2]}.${o[3]}"
+        },
+        .V6(_) => "",
+    }
 }
 
 priv fn gate_dialler(jobs: std.sync.Channel<GateJob>, done: std.sync.Channel<GateDone>, hosts: Vec<str>)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Stdio } {
+    needs { std.sys.Net, std.sys.Dns } {
     while (try jobs.recv()).ok() is .Some(job) {
-        let raw = gate_dial(job, hosts)
-        if done.try_send(GateDone { id: job.id, raw }).is_err() { gate_close(raw) }
+        let made = gate_dial(job, hosts)
+        let raw = made.raw
+        if done.try_send(move made).is_err() { gate_close(raw) }
     }
 }
 
@@ -255,6 +316,12 @@ priv struct GatePipe {
     leaving: bool = false
     /// The server it asked for, and whose the input is.
     job: Option<GateJob> = .None
+    /// Whose stream it is, once it has asked.
+    who: str = ""
+    /// The begin of a name that was too long, until it stands in the log.
+    long: Option<str> = .None
+    /// Set when FFmpeg speaks RTSP here.
+    rtsp: Option<RtspWay> = .None
 }
 
 /// Bytes read into `into`; None once the socket is finished.
@@ -285,6 +352,7 @@ priv fn gate_write(raw: i32, mut from: std.bytes.Bytes) -> Option<u64> needs { s
 }
 
 priv fn gate_answer(mut p: GatePipe, status: u16) {
+    if p.rtsp.is_some() { rtsp_refuse(mut p, status); return }
     let more = if status == 407 { "Proxy-Authenticate: Basic realm=\"freemix\"\r\n" } else { "" }
     p.down.push_str("HTTP/1.1 ${status} Refused\r\n${more}Content-Length: 0\r\nConnection: close\r\n\r\n")
     p.leaving = true
@@ -292,6 +360,12 @@ priv fn gate_answer(mut p: GatePipe, status: u16) {
 
 /// Moves one connection along. False ends it. `moved` rises with every byte.
 priv fn gate_step(mut p: GatePipe, secret: str, now_ms: u64, mut moved: u64) -> bool needs { std.sys.Net } {
+    if p.rtsp.take() is .Some(w) {
+        let way = w
+        let more = rtsp_step(mut p, mut way, secret, now_ms, mut moved)
+        p.rtsp = .Some(move way)
+        return more
+    }
     let before = moved
     if !p.near_ended && !p.leaving {
         if p.asked && !p.tunnel {
@@ -304,16 +378,36 @@ priv fn gate_step(mut p: GatePipe, secret: str, now_ms: u64, mut moved: u64) -> 
     }
     if !p.asked && !p.leaving {
         if p.near_ended || now_ms.saturating_sub(p.since_ms) >= GATE_HEAD_MS { return false }
-        match gate_ask(std.text.from_utf8_lossy(p.up.view_of()), secret) {
+        if rtsp_speaks(p.up.view_of()) {
+            let first = match rtsp_part(p.up.view_of(), 0) { .More => return true, .Message { head, .. } => head.first.clone(), _ => return false }
+            let .Some(opened) = rtsp_open(first, secret) else { return false }
+            let way = opened
+            let .Some((host, port)) = gate_place(way.own, 0) else { return false }
+            // An early refusal answers this very request.
+            if !rtsp_up(mut way, mut p.up, mut p.down, secret, "", false) { return false }
+            p.who = way.own.clone()
+            p.job = .Some(GateJob { id: p.id, host, port, own: way.own.clone(), who: way.own.clone() })
+            p.rtsp = .Some(move way)
+            p.asked = true
+            return true
+        }
+        let text = std.text.from_utf8_lossy(p.up.view_of())
+        match gate_ask(text, secret) {
             .More => (),
             .No(status) => gate_answer(mut p, status),
+            .Long(name) => {
+                p.who = gate_asker(text, secret)
+                p.long = .Some(name)
+                gate_answer(mut p, 414)
+            }
             .Go { host, port, own, head } => {
                 p.asked = true
                 p.tunnel = head.is_empty()
                 p.head = head
                 // FFmpeg waits for the answer before it says more.
                 p.up.clear()
-                p.job = .Some(GateJob { id: p.id, host, port, own })
+                p.who = gate_asker(text, secret)
+                p.job = .Some(GateJob { id: p.id, host, port, own, who: p.who.clone() })
             }
         }
     }
@@ -356,10 +450,11 @@ priv fn gate_accept(raw: i32) -> i32 needs { std.sys.Net } {
 }
 
 priv fn gate_pump(gate: StreamGate, jobs: std.sync.Channel<GateJob>, done: std.sync.Channel<GateDone>, ending: std.sync.Atomic<bool>)
-    needs { std.sys.Net, std.sys.Clock } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let pipes: Vec<GatePipe> = []
     // The servers being dialled. A silent one holds up one dialler, not all.
     let busy: Vec<(u64, str)> = []
+    let book = GateBook {}
     let next: u64 = 1
     while !ending.load(.Acquire) {
         let now = std.sys.Clock.now() / 1_000_000
@@ -373,18 +468,21 @@ priv fn gate_pump(gate: StreamGate, jobs: std.sync.Channel<GateJob>, done: std.s
         }
         while done.try_recv().ok() is .Some(got) {
             busy.retain { b => b.0 != got.id }
+            if got.kept is .Some(place) { gate_tell(mut book, got.who, gate_kept(place), now) }
             moved += 1
             let at: Option<u64> = .None
             for i in 0..pipes.len() { if pipes[i].id == got.id { at = .Some(i) } }
             let .Some(i) = at else { gate_close(got.raw); continue }
             if got.raw < 0 || !gate_quick(got.raw) {
                 gate_close(got.raw)
-                gate_answer(mut pipes[i], if got.raw == -1 { 403 } else { 502 })
+                // Not 403: that is a server refusing the login, and here nobody was asked.
+                gate_answer(mut pipes[i], if got.raw == -1 { 451 } else { 502 })
                 continue
             }
             pipes[i].far = got.raw
             pipes[i].open = true
             pipes[i].moved_ms = now
+            if pipes[i].rtsp.is_some() { rtsp_reached(mut pipes[i], got.at, "${gate.secret}:${got.id}:${now}"); continue }
             if pipes[i].tunnel { pipes[i].down.push_str("HTTP/1.1 200 Connection established\r\n\r\n") } else {
                 let head = pipes[i].head.clone()
                 pipes[i].up.push_str(head)
@@ -392,13 +490,20 @@ priv fn gate_pump(gate: StreamGate, jobs: std.sync.Channel<GateJob>, done: std.s
         }
         let i: u64 = 0
         while i < pipes.len() {
-            if !gate_step(mut pipes[i], gate.secret, now, mut moved) {
+            let goes_on = gate_step(mut pipes[i], gate.secret, now, mut moved)
+            rtsp_say_notes(mut pipes[i], mut book, now)
+            if pipes[i].long.take() is .Some(name) {
+                let text = "a web stream was not opened: the name of a server in TLS is too long for FFmpeg, which takes 119 letters with the port: ${name}..."
+                gate_tell(mut book, pipes[i].who, GateNote { kind: .LongName, text }, now)
+            }
+            if !goes_on {
                 if pipes.try_remove(i) is .Some(gone) { gate_close(gone.near); gate_close(gone.far) }
                 continue
             }
             if pipes[i].job is .Some(job) {
+                gate_know(mut book, job.who, job.own)
                 let place = "${job.host}:${job.port}"
-                if !(busy.any { b => b.1 == place }) && jobs.try_send(GateJob { id: job.id, host: job.host.clone(), port: job.port, own: job.own.clone() }).is_ok() {
+                if !(busy.any { b => b.1 == place }) && jobs.try_send(GateJob { id: job.id, host: job.host.clone(), port: job.port, own: job.own.clone(), who: job.who.clone() }).is_ok() {
                     busy.push((job.id, place))
                     pipes[i].job = .None
                 }
@@ -411,11 +516,13 @@ priv fn gate_pump(gate: StreamGate, jobs: std.sync.Channel<GateJob>, done: std.s
     gate_close(gate.raw)
 }
 
-/// Without the gate no web stream plays, so its loss ends the show like that of any worker.
+/// Without the gate no web stream plays, so its loss ends the show like that of any worker. The thread that carries the
+/// bytes of every web stream also writes the gate's lines, so it hands them over: with a standard error that is full
+/// and that nobody reads, one refused address would stop them all.
 priv fn watched_stream_gate(gate: StreamGate, ending: std.sync.Atomic<bool>)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, WorkerWatch } {
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Clock, StatisticsDesk, WorkerWatch } {
     defer WorkerWatch.left(.Input)
-    stream_gate_worker(gate, ending)
+    provide { StderrKept } { stream_gate_worker(gate, ending) }
 }
 
 /// Runs until `ending`.

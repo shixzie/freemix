@@ -1,0 +1,170 @@
+namespace freemix.live_sink
+
+// One stop for several encoders, one of which never goes away. Clock and children are stand-ins.
+
+priv struct EndingChild {
+    id: u64
+    deaf: bool
+    fed: u64 = 0
+    open: Vec<freemix.process.ProcPort> = [.Stdin, .Extra]
+    said: bool = false
+    stops: u64 = 0
+    phase: freemix.process.ProcPhase = .Running
+    deadline: u64 = 0
+}
+
+priv service EndingRoom {
+    fn add(id: u64)
+    /// The n-th encoder that was started, from 1.
+    fn kid(n: u64) -> EndingChild
+    fn feed(id: u64, bytes: u64)
+    /// What the encoder says at its end, once.
+    fn report(id: u64) -> str
+    fn close(id: u64, port: freemix.process.ProcPort)
+    fn stop(id: u64, until: u64)
+    /// The phase of an encoder, or None for another child.
+    fn look(id: u64, now: u64) -> Option<freemix.process.ProcPhase>
+}
+
+priv fn ending_step(mut c: EndingChild, now: u64) {
+    if !c.deaf && c.open.is_empty() { c.phase = .Exited { exit: .Code { code: 0 } } }
+    else if c.phase == .Draining && now >= c.deadline {
+        c.phase = .Terminating
+        c.deadline = now + END_ENCODER.terminate_ms * NS_PER_MS
+    } else if c.phase == .Terminating && now >= c.deadline { c.phase = .Killing }
+    else if c.phase == .Killing { c.phase = .Exited { exit: .Signal { number: 9 } } }
+}
+
+/// Encoders that count their pictures and end once both inputs are closed. The one numbered `deaf` stays, ignores
+/// SIGTERM and goes only when it is killed.
+priv layer EndingKids(deaf: u64): EndingRoom {
+    let kids: std.sync.Mutex<Vec<EndingChild>> = std.sync.Mutex.new([])
+
+    fn add(id: u64) {
+        kids.with { mut k =>
+            let n = k.len() + 1
+            k.push(EndingChild { id, deaf: n == deaf })
+        }
+    }
+    fn kid(n: u64) -> EndingChild { kids.with { k => k[n - 1].clone() } }
+    fn feed(id: u64, bytes: u64) { kids.with { mut k => { for c in mut k { if c.id == id { c.fed += bytes } } } } }
+    fn report(id: u64) -> str {
+        kids.with { mut k =>
+            let text = ""
+            for c in mut k {
+                if c.id == id && c.open.is_empty() && !c.said {
+                    c.said = true
+                    text = "frame=${c.fed / (FRAME_PIXELS * 4)}\n"
+                }
+            }
+            text
+        }
+    }
+    fn close(id: u64, port: freemix.process.ProcPort) {
+        kids.with { mut k =>
+            for c in mut k {
+                if c.id != id { continue }
+                let open = std.mem.replace(mut c.open, [])
+                c.open = open.filter { p => p != port }
+            }
+        }
+    }
+    fn stop(id: u64, until: u64) {
+        kids.with { mut k =>
+            for c in mut k {
+                if c.id != id { continue }
+                c.stops += 1
+                if c.phase == .Running {
+                    c.phase = .Draining
+                    c.deadline = until
+                }
+            }
+        }
+    }
+    fn look(id: u64, now: u64) -> Option<freemix.process.ProcPhase> {
+        kids.with { mut k =>
+            let seen: Option<freemix.process.ProcPhase> = .None
+            for c in mut k {
+                if c.id != id { continue }
+                ending_step(mut c, now)
+                seen = .Some(c.phase.clone())
+            }
+            seen
+        }
+    }
+}
+
+priv layer EndingChildren: freemix.process.Processes needs { freemix.process.Processes, EndingRoom, std.sys.Clock } {
+    fn start(spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } {
+        let id = freemix.process.Processes.start(spec)?
+        if spec.stdin { EndingRoom.add(id) }
+        id
+    }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer fails { freemix.process.ProcError } {
+        if port == .Stdin { EndingRoom.feed(id, bytes.len()) }
+        freemix.process.Processes.write(id, port, bytes)?
+    }
+    fn read(id: u64, port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer fails { freemix.process.ProcError } {
+        let report = if port == .Stdout { EndingRoom.report(id) } else { "" }
+        if report.is_empty() { return freemix.process.Processes.read(id, port, mut into)? }
+        let bytes = std.bytes.of_str(report)
+        for i in 0..bytes.len() { into[i] = bytes[i] }
+        .Moved { bytes: bytes.len() }
+    }
+    fn close(id: u64, port: freemix.process.ProcPort) fails { freemix.process.ProcError } { EndingRoom.close(id, port) }
+    fn stop(id: u64, policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } {
+        EndingRoom.stop(id, std.sys.Clock.now() + policy.drain_ms * NS_PER_MS)
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } {
+        let status = freemix.process.Processes.poll_once(id)?
+        if EndingRoom.look(id, std.sys.Clock.now()) is .Some(phase) { status.phase = phase.clone() }
+        status
+    }
+    ..
+}
+
+test "encoder stop: at one stop for all the others end without any wait, and the deaf one alone at its own deadline" {
+    provide { JamRig, PicTools(JAM_CODECS, "") } { provide { EndingKids(2), RecordDesk.Off } { provide { EndingChildren } {
+        std.sys.Fs.make_dir_all("/rec")?
+        provide { Sinks.Live(SinkConfig { secret_dir: .Some("/rec") }) } {
+            let all: Vec<SinkHandle> = []
+            for port in 9_001..9_004 {
+                let spec = jam_spec(port)
+                spec.drain_ms = 4_000
+                all.push(Sinks.open(spec)?)
+            }
+            all.push(Sinks.open(spec_for(.File { path: "/rec/program.mp4", container: .Mp4, wav: .None }))?)
+            for n in 0..3 {
+                for h in all { assert jam_tick(h, n)? == .Queued }
+                Sinks.pump(6_000)?
+            }
+            let asked = std.sys.Clock.now()
+            for h in all { Sinks.stop(h)? }
+            // One look closes the inputs, the next sees who has gone.
+            for _ in 0..2 { Sinks.pump(0)? }
+            assert std.sys.Clock.now() == asked
+            for i in [0u64, 2, 3] {
+                let done = Sinks.reap(all[i])?.status
+                assert done.phase == .Finished && done.accepted_frames == 3 && done.encoded_frames == 3 && EndingRoom.kid(i + 1).stops == 0
+            }
+            let deaf = all[1]
+            assert EndingRoom.kid(2).open.is_empty() && Sinks.status(deaf)?.phase == .Draining && !Sinks.status(deaf)?.ended
+
+            // Not one signal before its drain is over.
+            std.sys.Clock.Test.advance(std.time.millis(3_999))
+            Sinks.pump(0)?
+            assert EndingRoom.kid(2).stops == 0
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            for _ in 0..2 { Sinks.pump(0)? }
+            assert EndingRoom.kid(2).stops == 1 && EndingRoom.kid(2).phase == .Terminating
+            assert Sinks.status(deaf)?.phase == .Failed { reason: .DrainTimeout } && !Sinks.status(deaf)?.ended
+            std.sys.Clock.Test.advance(std.time.millis(999))
+            Sinks.pump(0)?
+            assert EndingRoom.kid(2).phase == .Terminating
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            for _ in 0..2 { Sinks.pump(0)? }
+            assert (std.sys.Clock.now() - asked) / NS_PER_MS == 5_000
+            assert Sinks.reap(deaf)?.status.phase == .Failed { reason: .DrainTimeout } && EndingRoom.kid(2).stops == 1
+        }
+    } } }
+}

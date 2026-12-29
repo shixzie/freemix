@@ -27,8 +27,9 @@ test "vetting pack: a project cut short is not taken for a whole one" {
         std.sys.Fs.make_dir_all("/s/a.freemix")?
         std.sys.Fs.write_atomic("/s/a.freemix/project.json", "{\"x\":1}")?
         let .Some(pack) = vet_pack("/s/a.freemix")? else { assert false; return }
-        assert vet_unpack(pack.view_of())?
-        for len in 1..pack.len() { assert !vet_unpack(pack.view_of()[0..len])? }
+        let bytes = pack.bytes.view_of()
+        assert vet_unpack(bytes)?
+        for len in 1..bytes.len() { assert !vet_unpack(bytes[0..len])? }
     }
 }
 
@@ -38,26 +39,257 @@ test "vetting limits: a refused one stops the child, but for address space on ma
     assert !vet_must_hold(5, false)
 }
 
-test "vetting notes: only the same files, read by the same program, count as read" {
+test "vetting pack: what lies beside the files of a project cannot keep them from the child" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/s/a.freemix/journal")?
-        std.sys.Fs.make_dir_all("/n")?
-        std.sys.Fs.write_atomic("/s/a.freemix/project.json", "{}")?
-        std.sys.Fs.write_atomic("/bin1", "one")?
-        std.sys.Fs.write_atomic("/bin2", "other")?
-        let .Some(mark) = vet_project_mark("/s/a.freemix") else { assert false; return }
-        assert !vet_noted(VetSubject { folder: "/n", program: "/bin1", word: "project", place: "/s/a.freemix" }, mark)
-        let .Some(text) = vet_note("/bin1", mark) else { assert false; return }
-        let whole = std.bytes.of_str(text).view_of()
-        let .Some(other) = vet_note("/bin2", mark) else { assert false; return }
-        assert text != other && whole.len > 0
-        assert vet_note("/gone", mark) == .None
-        std.sys.Fs.write_atomic("/s/a.freemix/project.json", "{ }")?
-        assert vet_project_mark("/s/a.freemix") != .Some(mark)
-        let .Some(now) = vet_project_mark("/s/a.freemix") else { assert false; return }
-        std.sys.Fs.write_atomic("/s/a.freemix/journal/x", "1")?
-        assert vet_project_mark("/s/a.freemix") != .Some(now)
+        std.sys.Fs.write_atomic("/s/a.freemix/project.json", "the-manifest")?
+        // Before the journal, also for a disk that lists by age.
+        for i in 0..300u64 { std.sys.Fs.write_atomic("/s/a.freemix/journal/a${i}", "x")? }
+        for name in ["journal.log", "journal_progress", "journal_timers", "script_runs", "script_log.1.jsonl", "script_log.jsonl"] {
+            std.sys.Fs.write_atomic("/s/a.freemix/journal/${name}", "the-${name}.")?
+        }
+        // "": nothing is shut.
+        for shut in ["", "/s/a.freemix/journal/a7", "/s/a.freemix/journal"] {
+            provide { VtShut(shut) } {
+                let .Some(pack) = vet_pack("/s/a.freemix")? else { assert false; return }
+                for name in ["manifest", "journal.log.", "journal_progress.", "journal_timers.", "script_runs.", "script_log.1.jsonl.", "script_log.jsonl."] {
+                    assert vet_contains(pack.bytes.view_of(), "the-${name}")
+                }
+            }
+        }
+        // The reader refuses this one too, but only after the manifest: so the manifest is tried all the same.
+        provide { VtShut("/s/a.freemix/journal/journal.log") } {
+            let .Some(pack) = vet_pack("/s/a.freemix")? else { assert false; return }
+            assert vet_contains(pack.bytes.view_of(), "the-manifest") && !vet_contains(pack.bytes.view_of(), "the-journal.log.")
+        }
+        provide { VtShut("/s/a.freemix/project.json") } { assert vet_pack("/s/a.freemix")? is .None }
     }
+}
+
+/// One file that cannot be opened or read, or one folder that cannot be listed.
+priv layer VtShut(shut: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == shut { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.open(path, how)?
+    }
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        if path == shut { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.read(path)?
+    }
+    fn list(path: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        if path == shut { fail std.sys.io(.Denied, path) }
+        std.sys.Fs.list(path)?
+    }
+    ..
+}
+
+priv const VT_ROOT: str = "/s/a.freemix"
+priv const VT_FILE: str = "/s/a.freemix/project.json"
+priv const VT_LOG: str = "/s/a.freemix/journal/journal.log"
+
+/// Every file was written at second 100, whatever is written to it: the worst that a coarse clock can do.
+priv layer VtOneTime: std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { vt_one_time(std.sys.Fs.stat(path)?) }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { vt_one_time(std.sys.Fs.stat_fd(fd)?) }
+    ..
+}
+
+priv fn vt_one_time(st: std.sys.Stat) -> std.sys.Stat {
+    let at = std.time.Timestamp { ns: 100_000_000_000 }
+    let mode: u16 = if st.kind == .File { 0o100600 } else { 0o040700 }
+    std.sys.Stat { modified: at, changed: at, inode: 7, inode_hi: 0, dev: 1, mode, ..st }
+}
+
+priv service VtTries { fn tries() -> u64 }
+
+/// `FileTrial.Live` with a child that only counts, and that fails on bytes with `bad` in them. The disk in memory has no
+/// permissions to set, so that the folder is private is shown by `vet_files.sh`.
+priv layer VtTrial(program: str, second: u64): FileTrial, VtTries needs { std.sys.Fs } {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let open_now: std.sync.Mutex<Vec<VetOpen>> = vet_opened()
+    fn refuse(word: str, bytes: [u8]) -> Option<VetFault> {
+        let _ = count.fetch_add(1, .Relaxed)
+        if vet_contains(bytes, "bad") { .Some(.Crashed) } else { .None }
+    }
+    fn inspect(word: str, bytes: [u8]) -> Result<VetReport, VetFault> { .Err(.NoChecker) }
+    fn noted(word: str, place: str, mark: VetMark) -> bool { vet_noted(vt_subject(program, word, place), mark) }
+    fn note(word: str, place: str, mark: VetMark) { vet_write_note(vt_subject(program, word, place), mark) }
+    fn clock() -> u64 { second * 1_000_000_000 }
+    fn open(row: VetOpen) { open_now.with { mut rows => vet_keep_open(mut rows, row) } }
+    fn opened() -> Vec<VetOpen> { open_now.with { mut rows => rows.clone() } }
+    fn tries() -> u64 { count.load(.Relaxed) }
+}
+
+priv fn vt_subject(program: str, word: str, place: str) -> VetSubject {
+    VetSubject { folder: "/n/checked", program: program.clone(), word: word.clone(), place: place.clone() }
+}
+
+priv fn vt_note_path() -> str { vet_note_path(vt_subject("", VET_PROJECT, VT_ROOT)) }
+
+priv fn vt_show() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/s/a.freemix/journal")?
+    std.sys.Fs.make_dir_all("/n/checked")?
+    std.sys.Fs.write_atomic(VT_FILE, "{}")?
+    std.sys.Fs.write_atomic(VT_LOG, "one")?
+    std.sys.Fs.write_atomic("/bin1", "one")?
+    std.sys.Fs.write_atomic("/bin2", "other")?
+}
+
+/// One run of a program that opens the project, and how many children it took.
+priv fn vt_run(program: str, second: u64) -> (Option<VetFault>, u64) needs { std.sys.Fs } {
+    provide { VtTrial(program, second) } { (refuse_project(VT_ROOT), VtTries.tries()) }
+}
+
+test "vetting notes: bytes that were read are known at once, though their files are young" {
+    provide { std.sys.MemFs } { provide { VtOneTime } {
+        vt_show()?
+        assert vt_run("/bin1", 100) == (.None, 1) && vt_run("/bin1", 100) == (.None, 0)
+        // And they stay known when the files have settled, now by the times too.
+        assert vt_run("/bin1", 200) == (.None, 0) && vt_run("/bin1", 200) == (.None, 0)
+    } }
+}
+
+test "vetting notes: another byte in a young file of the same time and length is not trusted" {
+    provide { std.sys.MemFs } { provide { VtOneTime } {
+        vt_show()?
+        assert vt_run("/bin1", 101) == (.None, 1)
+        std.sys.Fs.write_atomic(VT_LOG, "two")?
+        assert vt_run("/bin1", 101) == (.None, 1)
+        std.sys.Fs.write_atomic(VT_LOG, "bad")?
+        for _ in 0..2u64 { assert vt_run("/bin1", 101) == (.Some(.Crashed), 1) }
+        // A refusal leaves nothing, not even once the file has settled.
+        assert vt_run("/bin1", 200) == (.Some(.Crashed), 1)
+    } }
+}
+
+test "vetting notes: a new, a lost or a longer file is read by a child again" {
+    provide { std.sys.MemFs } { provide { VtOneTime } {
+        vt_show()?
+        assert vt_run("/bin1", 200) == (.None, 1) && vt_run("/bin1", 200) == (.None, 0)
+        // No program reads this one, so it does not count.
+        std.sys.Fs.write_atomic("/s/a.freemix/journal/.other", "")?
+        assert vt_run("/bin1", 200) == (.None, 0)
+        std.sys.Fs.write_atomic("/s/a.freemix/journal/script_runs", "")?
+        assert vt_run("/bin1", 200) == (.None, 1) && vt_run("/bin1", 200) == (.None, 0)
+        std.sys.Fs.remove("/s/a.freemix/journal/script_runs")?
+        assert vt_run("/bin1", 200) == (.None, 1)
+        std.sys.Fs.write_atomic(VT_LOG, "one more")?
+        assert vt_run("/bin1", 200) == (.None, 1)
+    } }
+}
+
+test "vetting notes: a file is young from its change on, and one from the future always is" {
+    provide { std.sys.MemFs } { provide { VtOneTime } {
+        vt_show()?
+        let .Some(pack) = vet_pack(VT_ROOT)? else { assert false; return }
+        for (second, settled) in [(99u64, false), (101, false), (102, true)] {
+            let .Some(seen) = vet_look(VT_ROOT, second * 1_000_000_000) else { assert false; return }
+            let .Some(read) = pack.mark(second * 1_000_000_000) else { assert false; return }
+            assert seen.settled == settled && read.settled == settled && seen.lines == read.lines && seen.names == read.names
+            assert !read.digest.is_empty() && seen.digest.is_empty()
+        }
+    } }
+}
+
+test "vetting notes: the note of another build does not count" {
+    provide { std.sys.MemFs } { provide { VtOneTime } {
+        vt_show()?
+        for second in [101u64, 200] {
+            assert vt_run("/bin1", second) == (.None, 1) || second == 200
+            assert vt_run("/bin1", second) == (.None, 0)
+            assert vt_run("/bin2", second) == (.None, 1)
+            // The note is the other's now.
+            assert vt_run("/bin1", second) == (.None, 1)
+        }
+        assert vt_run("/gone", 200) == (.None, 1) && vt_run("/gone", 200) == (.None, 1)
+    } }
+}
+
+test "hostile: a note that is cut short, longer or altered anywhere counts for nothing" {
+    provide { std.sys.MemFs } { provide { VtOneTime } {
+        vt_show()?
+        for second in [101u64, 200] {
+            let _ = vt_run("/bin1", second)
+            let .Some(good) = freemix.persistence.read_private(vt_note_path(), VET_NOTE_BYTES)? else { assert false; return }
+            // Asked by the files and by the bytes: neither may be taken for the other.
+            let .Some(seen) = vet_look(VT_ROOT, second * 1_000_000_000) else { assert false; return }
+            let .Some(pack) = vet_pack(VT_ROOT)? else { assert false; return }
+            let .Some(known) = pack.mark(second * 1_000_000_000) else { assert false; return }
+            let s = vt_subject("/bin1", VET_PROJECT, VT_ROOT)
+            assert vet_noted(s, known) && vet_noted(s, seen) == (second == 200)
+            for len in 0..good.len() {
+                freemix.persistence.replace_private(vt_note_path(), good.view_of()[0..len])?
+                assert !vet_noted(s, known) && !vet_noted(s, seen)
+            }
+            for at in 0..good.len() {
+                let bad = good.clone()
+                bad[at] = if bad[at] == '0' { '1' } else { '0' }
+                freemix.persistence.replace_private(vt_note_path(), bad.view_of())?
+                // The files are listed for the one question and the digest for the other. A note that is right for one of
+                // them was written so by someone who may write notes.
+                assert !(vet_noted(s, known) && vet_noted(s, seen))
+            }
+            let longer = good.clone()
+            for b in std.bytes.of_str("end\n") { longer.push(b) }
+            freemix.persistence.replace_private(vt_note_path(), longer.view_of())?
+            assert !vet_noted(s, known) && !vet_noted(s, seen)
+            freemix.persistence.replace_private(vt_note_path(), good.view_of())?
+            assert vet_noted(s, known)
+        }
+    } }
+}
+
+/// A command that changes the project after opening it, and then reads it back with `reader`.
+priv fn vt_command(text: str, reads: bool) -> (Option<VetFault>, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    provide { VtTrial("/bin1", 100) } {
+        let fault = refuse_project(VT_ROOT)
+        if fault.is_none() { std.sys.Fs.write_atomic(VT_LOG, text)? }
+        vet_wrote(VT_ROOT)
+        note_own_projects(|bytes| reads && vet_contains(bytes, text))
+        (fault, VtTries.tries())
+    }
+}
+
+test "vetting own work: a command after a command needs no child, and only for bytes that were read back" {
+    provide { std.sys.MemFs } { provide { VtOneTime } {
+        vt_show()?
+        assert vt_command("two", true)? == (.None, 1)
+        assert vt_command("three", true)? == (.None, 0) && vt_command("four", true)? == (.None, 0)
+        // Someone else's change after ours.
+        std.sys.Fs.write_atomic(VT_LOG, "f0ur")?
+        assert vt_command("five", true)? == (.None, 1)
+        // What our own reader does not take is no verdict.
+        assert vt_command("six", false)? == (.None, 0)
+        assert vt_command("seven", true)? == (.None, 1)
+    } }
+}
+
+test "vetting own work: only what we wrote ourselves is read without a child" {
+    provide { std.sys.MemFs } { provide { VtOneTime } {
+        vt_show()?
+        std.sys.Fs.write_atomic(VT_LOG, "bad")?
+        provide { VtTrial("/bin1", 200) } {
+            let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+            // The child failed on it.
+            assert refuse_project(VT_ROOT) == .Some(.Crashed) && FileTrial.opened().is_empty()
+            vet_wrote(VT_ROOT)
+            note_own_projects(|bytes| count.fetch_add(1, .Relaxed) == 0)
+            // Opened, and then changed by someone else only.
+            std.sys.Fs.write_atomic(VT_LOG, "ok")?
+            assert refuse_project(VT_ROOT) == .None && FileTrial.opened().len() == 1
+            std.sys.Fs.write_atomic(VT_LOG, "bad")?
+            note_own_projects(|bytes| count.fetch_add(1, .Relaxed) == 0)
+            assert count.load(.Relaxed) == 0
+            // Changed by us, and after us by someone else.
+            vet_wrote(VT_ROOT)
+            std.sys.Fs.write_atomic(VT_LOG, "worse")?
+            note_own_projects(|bytes| count.fetch_add(1, .Relaxed) == 0)
+            assert count.load(.Relaxed) == 0
+            vet_wrote(VT_ROOT)
+            note_own_projects(|bytes| count.fetch_add(1, .Relaxed) == 0)
+            assert count.load(.Relaxed) == 1
+        }
+    } }
 }
 
 test "file trial: without a checker nothing is vouched for, though readers may go on" {
@@ -73,5 +305,6 @@ test "file trial: a font gets the time and limits of a whole file, and other wor
     for word in ["project", "psd", "archived", "font"] { assert vet_is_whole(word) && trial_deadline_ms(word) == 30_000 }
     for word in ["svg", "inputs", "playlist", "keys", "shortcuts", "settings", "catalogue", "cdl", "surface", ""] {
         assert !vet_is_whole(word) && trial_deadline_ms(word) == 10_000
+        assert vet_processor_seconds(false, false) * 1000 < trial_deadline_ms(word) && vet_processor_seconds(true, false) * 1000 < trial_deadline_ms("project")
     }
 }

@@ -16,7 +16,7 @@ pub const SINK_MAX_TRACKS: u64 = freemix.record.MAX_RECORDER_TRACKS - 1
 pub enum SinkTrackCodec {
     /// Mono or stereo in a file. Over SRT also surround, up to 7.1.
     Aac
-    /// Lossless and up to 16 channels, only in Matroska.
+    /// Lossless and up to 16 channels, only in Matroska and QuickTime.
     Pcm24
     /// Up to 5.1, only over SRT.
     Ac3
@@ -61,9 +61,9 @@ pub fn check_sink_tracks(t: SinkTracks, target: SinkTarget, recording: Option<Re
         .Srt { .. } => .None
         _ => fail SinkError.InvalidSpec { detail: "audio tracks need a file recording or an SRT stream" }
     }
-    if t.codec == .Pcm24 && (container != .Some(.Mkv) || recording is .Some(_)) {
-        bad("PCM tracks need a Matroska recording")?
-    }
+    let pcm = container == .Some(.Mov) || (container == .Some(.Mkv) && recording is .None)
+    if t.codec == .Pcm24 && !pcm { bad("PCM tracks need a Matroska or QuickTime recording")? }
+    if t.codec == .Aac && container == .Some(.Mov) { bad("a .mov recording needs PCM audio tracks")? }
     if t.codec == .Ac3 && container.is_some() { bad("AC-3 tracks need an SRT stream")? }
     if t.tracks.is_empty() || t.tracks.len() > SINK_MAX_TRACKS { bad("an output has 1 to ${SINK_MAX_TRACKS} extra audio tracks")? }
     if !freemix.record.valid_track_name(t.main) { bad("an audio track name is empty, too long or has a control character")? }
@@ -135,6 +135,10 @@ priv fn add_track_codecs(mut args: Vec<str>, t: SinkTracks, audio_kbps: u64, pcm
         let track = t.tracks[i]
         let n = i + 1
         add(mut args, ["-filter:a:${n}", track_filter(first, track.channels, t.codec)])
+        // The `target` in a private preset asks for two channels (see `preset_text`), so a track names its own.
+        if t.codec != .Pcm24 && surround_layout(track.channels) is .Some(layout) {
+            add(mut args, ["-channel_layout:a:${n}", layout])
+        }
         match t.codec {
             .Aac => add(mut args, ["-c:a:${n}", "aac", "-b:a:${n}", "${track_kbps(track.channels, audio_kbps)}k"])
             .Pcm24 => add(mut args, ["-c:a:${n}", "pcm_s24le"])

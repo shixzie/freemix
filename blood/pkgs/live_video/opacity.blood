@@ -155,7 +155,7 @@ priv fn frame_layer(frame: OpacityFrame, c: Canvas, show: freemix.engine.ShowSta
     // A cropped alias changes only the source coordinates. The destination
     // always uses the project canvas, including on the monitor and in a key.
     let area = layer_area(c, show, layer)?
-    let .Some(pose) = posed_layer(area, scene, layer, at, sum, frame.adjustments[first..end])? else { return .None }
+    let .Some(pose) = posed_layer(c, area, scene, layer, at, sum, frame.adjustments[first..end])? else { return .None }
     if scene.reference is .Some(r) {
         if !place_on_canvas(mut pose.geometry, r, c.design)? { return .None }
         if !safe_canvas_tilt(c, pose) { fail VideoError.InvalidLayer(pose.id.value) }

@@ -1,0 +1,26 @@
+namespace freemix.session_io
+
+test "vmix park: a T-bar value that waited behind somebody else's Finish is answered and changes nothing" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles } {
+        provide { PtShow } {
+            provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_config(.Operator)) } {
+                let _ = SessionIo.open()?
+                let panel = pt_meet()
+                assert pt_show()? == (1u64, 2u64)
+                PtDisk.slow(true)
+                VwWire.say(panel, "FUNCTION SetFader Value=100\r\n")
+                let _ = SessionIo.poll_once(1)
+                assert PtDisk.waits() == 2 && PtDisk.land(2) == 0
+                let _ = SessionIo.poll_once(2)
+                assert vw_text(panel) == PT_OK
+                PtDisk.other("finish", .Bank { operation: .SecondaryMixCommitTBar { number: freemix.protocol.WireMixNumber { number: 1 } } })
+                VwWire.say(panel, "FUNCTION SetFader Value=200\r\n")
+                let _ = SessionIo.poll_once(3)
+                assert vw_text(panel) == "" && PtDisk.waits() == 1 && PtDisk.land(1) == 0
+                let _ = SessionIo.poll_once(4)
+                assert vw_text(panel) == PT_OK && PtDisk.waits() == 0 && PtDisk.carried() == 3 && pt_show()? == (2u64, 1u64)
+                SessionIo.close()
+            }
+        }
+    }
+}

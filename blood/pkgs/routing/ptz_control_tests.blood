@@ -37,6 +37,10 @@ test "ptz control: commands are bound to the state that was seen and a stop to n
     assert ptz_board_text(status) == "ptz input 3 ready resting presets=0-3 pan=-5 tilt=6 last=recalled\n"
     status.cameras[0].position = .Some(freemix.protocol.PtzDeskPosition { pan: -5, tilt: 6, zoom: .Some(70) })
     assert ptz_board_text(status).contains(" pan=-5 tilt=6 zoom=70 ")
+    status.cameras[0].resting = false
+    assert ptz_board_text(status).contains("ready unconfirmed ")
+    status.cameras[0].settled = .Some(true)
+    assert ptz_board_text(status).contains("ready settled ")
     status.cameras[0].held = true
     assert bind_ptz_board(status, nudge) == .Err(.Busy)
     status.cameras[0].state = .Lost

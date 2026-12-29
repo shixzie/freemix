@@ -185,7 +185,7 @@ priv fn vmix_iso(mut job: VmixJob, want: VmixWant) needs { freemix.server.ShowHo
     let id = job.next_id()
     let request = freemix.protocol.IsoControlRequest { request_id: id.clone(), idempotency_key: id, expected_revision: .None, deadline_ms: .None, command }
     match freemix.server.ShowHost.control_iso(job.caller, request, job.now_ms) {
-        .Pending => fail vmix_unavailable("outcome unknown: ${freemix.ingress.PENDING_WORDS}"),
+        .Pending => job.order = .Some(VmixOrder { caller: job.caller, key: request.idempotency_key.clone() }),
         .Answer(result) => job.settle(result)?,
         .Unavailable => fail vmix_unavailable("no ISO service"),
     }
@@ -651,7 +651,7 @@ priv fn vmix_ptz_place(mut job: VmixJob, act: VmixPtzPlace) needs { freemix.ingr
     let (camera, kept) = vmix_position(job, named)?
     if act is .Keep && camera == named { fail vmix_unavailable("only a virtual input keeps a camera position") }
     let (target, row) = job.camera(camera)?
-    if !row.resting || row.held { fail vmix_unavailable("the PTZ camera is still moving") }
+    if !row.idle() || row.held { fail vmix_unavailable("the PTZ camera is still moving") }
     if act is .Go {
         let .Some(.At { pan, tilt, zoom }) = kept else { fail vmix_unavailable("the input has no camera position; make one with PTZCreateVirtualInput") }
         return job.move_camera(.Place { target, pan, tilt, zoom })?

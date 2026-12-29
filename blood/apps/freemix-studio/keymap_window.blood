@@ -68,7 +68,8 @@ priv fn build_keymap_page(root: Ref, picks: Ref, extra: [MenuRow] = []) -> Keyma
     heading(root, mut faces, 394.0, "Action")
     let mode = picker<ActionMode>(root, "Shortcut action", "Keep the hidden saved action, or replace all of it. / Conservar o reemplazar.", 87.0, 390.0, 210.0)
     let kind = picker<StepKind>(root, "Step", "What this step does. / Qué hace este paso.", 16.0, 420.0, 150.0)
-    fill_picker(mut kind, [(StepKind.Cut, "Cut to Preview"), (.Take, "Take input"), (.Fade, "Fade to input"), (.Overlay, "Overlay on"),
+    fill_picker(mut kind, [(StepKind.Cut, "Cut to Preview"), (.Take, "Take input"), (.Fade, "Fade to input"), (.Preview, "Select on Preview"),
+        (.Overlay, "Overlay on"), (.OverlayOff, "Overlay off"), (.ToBlack, "Fade to black"), (.FromBlack, "Fade from black"),
         (.Title, "Title text"), (.Play, "Play media"), (.Pause, "Pause media"), (.Restart, "Restart media"), (.Seek, "Seek media"),
         (.Script, "Run script")].to_vec())
     let target = picker<str>(root, "Step input", "Input this step acts on. / Entrada del paso.", 168.0, 420.0, 200.0)

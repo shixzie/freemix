@@ -1,0 +1,27 @@
+namespace freemixd_main
+
+priv fn wl_refused(detail: str) -> freemix.engine.EngineDiagnostic { freemix.engine.EngineDiagnostic.RefusedWork { frame: 1, detail: detail.clone() } }
+
+test "work log: what a trigger could not do is in the daemon's log once a minute" {
+    provide { std.sys.Stdio.Capture } {
+        let log = WorkLog {}
+        let failed = wl_refused("input trigger journal append failed")
+        note_work(mut log, [failed.clone(), failed.clone()], 1_000)
+        tell_work(mut log)
+        tell_work(mut log)
+        assert std.sys.Stdio.Capture.stderr_text()? == "freemixd: input trigger journal append failed\n"
+        note_work(mut log, [failed.clone(), wl_refused("input trigger 1: not_found")], 60_999)
+        tell_work(mut log)
+        assert std.sys.Stdio.Capture.stderr_text()? == "freemixd: input trigger journal append failed\nfreemixd: input trigger 1: not_found\n"
+        note_work(mut log, [failed.clone()], 61_000)
+        assert log.waiting == ["input trigger journal append failed"]
+    }
+}
+
+test "work log: many different failures at once are cut off" {
+    let log = WorkLog {}
+    for run in 0..100u64 { note_work(mut log, [wl_refused("script run ${run} could not be saved")], run) }
+    assert log.waiting.len() == WORK_LINES && log.waiting[0] == "script run 0 could not be saved"
+    note_work(mut log, [wl_refused("script run 200 could not be saved")], WORK_AGAIN_MS + 100)
+    assert log.waiting.len() == WORK_LINES + 1
+}

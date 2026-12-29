@@ -141,8 +141,19 @@ pub fn mix_progress(s: freemix.protocol.WireSecondaryMixState) -> str {
 pub fn stinger_text(row: freemix.protocol.StingerStatus) -> str {
     let audio = match row.audio_policy { .Muted => "muted", .MixWithProgram => "mix-with-program", .StingerOnly => "stinger-only" }
     let fallback = match row.missing_media_fallback { .Cut => "cut", .Fade => "fade", .KeepProgram => "keep-program" }
-    let status = match row.readiness { .Ready => "ready", .Missing => "missing", .NotRequested => "not-requested" }
-    "stinger ${row.slot.number} input:${row.media_input.value} ${status} preload=${row.preload} cut=${row.cut_point_frames} audio=${audio} fallback=${fallback}"
+    let more = ""
+    let status = match row.stage() {
+        .Ready => "ready", .Missing => "missing", .NotRequested => "not-requested",
+        .Loading { percent } => {
+            if percent is .Some(n) { more = " loaded=${n}%" }
+            "loading"
+        }
+        .Refused { fault } => {
+            more = " fault=${fault.token()}"
+            "refused"
+        }
+    }
+    "stinger ${row.slot.number} input:${row.media_input.value} ${status} preload=${row.preload} cut=${row.cut_point_frames} audio=${audio} fallback=${fallback}${more}"
 }
 
 pub fn mixes_text(saved: [freemix.protocol.WireSecondaryMixConfig], states: [freemix.protocol.WireSecondaryMixState],

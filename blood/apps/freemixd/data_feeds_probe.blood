@@ -66,6 +66,10 @@ priv layer DataProbeDesk(core: freemix.control.ControlCore, move initial: MediaS
                 if kind is .Image { pictured = true }
                 line.push(" ${field.value}=${data_probe_value(show.titles[i].runtime.value(field))}")
             }
+            if !link.elements.is_empty() {
+                line.push(" hidden=")
+                for id in show.titles[i].runtime.scene.hidden { line.push("${id.value},") }
+            }
             let id = link.input.value
             if seen.with({ v => v.titles.get(id) ?? "" }) != line {
                 lines.push("title ${id} ${line}")
@@ -137,6 +141,9 @@ priv fn data_probe_show(launch: FeedLaunch) -> freemix.engine.ShowState {
             if kind is .Image {
                 template.elements.push(freemix.titles.Element.new_image(freemix.titles.ElementId.new(field.value), "Picture", freemix.titles.Bounds.new(0, 0, 64, 32), field, freemix.titles.COLOR_GREEN))
             }
+        }
+        for element in link.elements {
+            template.elements.push(freemix.titles.Element.new_shape(freemix.titles.ElementId.new(element.id), "Element ${element.id}", freemix.titles.Bounds.new(0, 0, 8, 8), freemix.titles.ShapeStyle.rect(freemix.titles.COLOR_WHITE)))
         }
         let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(link.input.value)) catch { _ => continue }
         show.titles.push(freemix.engine.ShowTitle { input: link.input, runtime, template_id: 1, on_air_channel: .None })

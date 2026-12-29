@@ -226,7 +226,7 @@ pub fn i420_to_rgba8(yuv: [u8], width: u32, height: u32, meta: freemix.types.Col
     out
 }
 
-/// Converts NV12 bytes to opaque tightly packed RGBA8.
+/// Converts left-sited NV12 bytes to opaque tightly packed RGBA8.
 pub fn nv12_to_rgba8(nv12: [u8], width: u32, height: u32, meta: freemix.types.ColorMetadata) -> Vec<u8> fails { VideoError } {
     if width % 2 == 0 {
         return camera_to_rgba(nv12, .Nv12, width.to_u64(), height.to_u64(), width.to_u64(), color_matrix_of(meta), color_range_of(meta))?
@@ -252,10 +252,9 @@ pub fn nv12_to_rgba8_scalar(nv12: [u8], width: u32, height: u32, meta: freemix.t
     while y < height.to_u64() {
         let x: u64 = 0
         while x < width.to_u64() {
-            let uv_index = (y / 2) * cw + x / 2
             let luma = nv12[y * width.to_u64() + x]
-            let u = nv12[luma_size + uv_index * 2]
-            let v = nv12[luma_size + uv_index * 2 + 1]
+            let u = chroma_at(nv12, luma_size + (y / 2) * cw * 2, 2, cw, x)
+            let v = chroma_at(nv12, luma_size + (y / 2) * cw * 2 + 1, 2, cw, x)
             let rgb = yuv_to_rgb(Yuv8 { y: luma, u, v }, matrix, range)
             let at = (y * width.to_u64() + x) * 4
             out[at] = rgb.r

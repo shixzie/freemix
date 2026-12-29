@@ -42,7 +42,6 @@ priv fn isf_components(j: IsfIndex, id: u64, key: str, count: u64) -> Vec<Option
 }
 
 priv fn isf_ranges(j: IsfIndex, id: u64, count: u64) -> IsfType fails { IsfIssue } {
-    isf_fields(j, id, ["NAME", "LABEL", "TYPE", "MIN", "MAX", "DEFAULT"])?
     let lows = isf_components(j, id, "MIN", count)?
     let highs = isf_components(j, id, "MAX", count)?
     let defaults = isf_components(j, id, "DEFAULT", count)?
@@ -67,14 +66,12 @@ priv fn isf_integer(j: IsfIndex, id: u64) -> i32 fails { IsfIssue } {
 }
 
 priv fn isf_long(j: IsfIndex, id: u64) -> IsfType fails { IsfIssue } {
-    isf_fields(j, id, ["NAME", "TYPE", "LABEL", "VALUES", "LABELS", "DEFAULT"])?
     let values: Vec<i32> = []
     let labels: Vec<str> = []
     if isf_member(j, id, "VALUES") is .Some(field) {
         for item in isf_array(j, field, 64)? {
-            let value = isf_integer(j, item)?
-            if values.contains(value) { fail issue(j.nodes[item].line, "duplicate long value") }
-            values.push(value)
+            // The format allows the same value under two labels.
+            values.push(isf_integer(j, item)?)
         }
         if values.is_empty() { fail issue(j.nodes[field].line, "empty VALUES") }
     }
@@ -91,28 +88,35 @@ priv fn isf_long(j: IsfIndex, id: u64) -> IsfType fails { IsfIssue } {
     .Long { values, labels, initial }
 }
 
+/// The fields that have an effect for this type.
+priv fn input_fields(spelling: str) -> Vec<str> {
+    let out: Vec<str> = ["NAME", "LABEL", "TYPE"]
+    if spelling == "float" || spelling == "point2D" || spelling == "color" { out.push("MIN"); out.push("MAX"); out.push("DEFAULT") }
+    if spelling == "long" { out.push("VALUES"); out.push("LABELS"); out.push("DEFAULT") }
+    if spelling == "bool" { out.push("DEFAULT") }
+    if spelling == "audio" || spelling == "audioFFT" { out.push("MAX") }
+    out
+}
+
 priv fn isf_input(j: IsfIndex, id: u64, mut names: Map<str, bool>) -> IsfInput fails { IsfIssue } {
     let name = isf_identifier(j, isf_required(j, id, "NAME")?, mut names)?
     let label = if isf_member(j, id, "LABEL") is .Some(field) { isf_text(j, field)? } else { name.clone() }
     let type_id = isf_required(j, id, "TYPE")?
     let spelling = isf_text(j, type_id)?
+    isf_fields(j, id, input_fields(spelling))?
     let kind: IsfType = match spelling {
         "float" => isf_ranges(j, id, 1)?
         "point2D" => isf_ranges(j, id, 2)?
         "color" => isf_ranges(j, id, 4)?
         "long" => isf_long(j, id)?
-        "event" | "image" => {
-            isf_fields(j, id, ["NAME", "TYPE", "LABEL"])?
-            if spelling == "event" { IsfType.Event } else { IsfType.Image }
-        }
+        "event" => IsfType.Event
+        "image" => IsfType.Image
         "bool" => {
-            isf_fields(j, id, ["NAME", "TYPE", "LABEL", "DEFAULT"])?
             let initial: Option<bool> = .None
             if isf_member(j, id, "DEFAULT") is .Some(field) { initial = .Some(isf_flag(j, field)?) }
             IsfType.Bool { initial }
         }
         "audio" | "audioFFT" => {
-            isf_fields(j, id, ["NAME", "TYPE", "LABEL", "MAX"])?
             let maximum: Option<u64> = .None
             if isf_member(j, id, "MAX") is .Some(field) {
                 let value = isf_integer(j, field)?

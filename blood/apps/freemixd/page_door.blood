@@ -21,6 +21,10 @@ pub shareable service PageDoor {
     fn stopping() -> bool
     /// The server's side: it has ended and asks nothing more.
     fn leave()
+    /// The server's side: it has refused a push for the data source at `at` by itself.
+    fn refuse(at: u64)
+    /// The show's side: how many since the last call, for each source.
+    fn refused() -> Vec<u64>
     /// The show's side: the next request, if one comes in time.
     fn next(wait_ms: u64) -> Option<http.Request>
     fn answer(move response: http.Response)
@@ -40,6 +44,7 @@ pub layer PageDoor.Live: PageDoor {
     let requests: std.sync.Channel<http.Request> = door_requests()
     let answers: std.sync.Channel<http.Response> = door_answers()
     let ending: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let refusals: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
     defer release_door(move requests, move answers)
 
     fn ask(move req: http.Request) -> http.Response {
@@ -52,6 +57,19 @@ pub layer PageDoor.Live: PageDoor {
         std.sync.Channel.close(requests)
         std.sync.Channel.close(answers)
     }
+    fn refuse(at: u64) {
+        refusals.with { mut r => {
+            while r.len() <= at { r.push(0) }
+            r[at] = r[at].saturating_add(1)
+        } }
+    }
+    fn refused() -> Vec<u64> {
+        refusals.with { mut r => {
+            let all = r.clone()
+            r = []
+            all
+        } }
+    }
     fn next(wait_ms: u64) -> Option<http.Request> { requests.recv_timeout(wait_ms * 1_000_000).ok() }
     fn answer(move response: http.Response) { let _ = answers.send(move response) }
     fn stop() { ending.store(true, .Release) }
@@ -59,9 +77,16 @@ pub layer PageDoor.Live: PageDoor {
 }
 
 /// The pages as the server sees them. `built` has their routes: a conflict shows before the server runs.
-priv layer PagesBehindDoor(built: http.RouterBuilder): http.App needs { PageDoor } {
+/// A push whose signature does not fit is refused here, so that nobody without a secret makes the show thread hash.
+priv layer PagesBehindDoor(built: http.RouterBuilder, doors: PushDoors): http.App needs { PageDoor } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b = built.clone() }
-    fn handle(mut req: http.Request) -> http.Response { PageDoor.ask(req.clone()) }
+    fn handle(mut req: http.Request) -> http.Response {
+        if unproven_push(req, doors) is .Some(no) {
+            if no.feed is .Some(at) { PageDoor.refuse(at) }
+            return no.answer.clone()
+        }
+        PageDoor.ask(req.clone())
+    }
 }
 
 priv layer DoorTicker: http.Ticker needs { PageDoor } {
@@ -71,7 +96,7 @@ priv layer DoorTicker: http.Ticker needs { PageDoor } {
 /// Ticks and pages on the show thread until the server has ended. As in the server's own loop, a tick
 /// that is due comes before the next request, and ticks go on while the server drains. A signal is read
 /// here, because its watcher belongs to this thread.
-priv fn serve_door(watcher: std.sys.SignalWatcher) needs { http.App, http.Ticker, PageDoor, std.sys.Clock, std.sys.Signals } {
+priv fn serve_door(watcher: std.sys.SignalWatcher) needs { http.App, http.Ticker, PageDoor, DataFeeds, std.sys.Clock, std.sys.Signals } {
     let due: u64 = 0
     while !PageDoor.left() {
         // The watcher has only the signals that end the daemon. One that cannot be read ends it too.
@@ -82,6 +107,7 @@ priv fn serve_door(watcher: std.sys.SignalWatcher) needs { http.App, http.Ticker
         let now = std.sys.Clock.now() / 1_000_000
         if now >= due {
             door_tick(now)
+            door_refusals()
             due = now + DEFAULT_TICK_MS
         }
         let wait = std.num.min(due.saturating_sub(std.sys.Clock.now() / 1_000_000), DOOR_WAIT_MS)
@@ -95,6 +121,13 @@ priv fn serve_door(watcher: std.sys.SignalWatcher) needs { http.App, http.Ticker
 @inline(never)
 priv fn door_tick(now_ms: u64) needs { http.Ticker, PageDoor } {
     if http.Ticker.on_tick(now_ms) is .Stop { PageDoor.stop() }
+}
+
+/// Tells the data feeds what the server has refused for them.
+@inline(never)
+priv fn door_refusals() needs { PageDoor, DataFeeds } {
+    let counts = PageDoor.refused()
+    for at in 0..counts.len() { if counts[at] > 0 { DataFeeds.refused_at_door(at, counts[at]) } }
 }
 
 @inline(never)

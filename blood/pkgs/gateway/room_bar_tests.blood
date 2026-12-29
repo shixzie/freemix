@@ -1,0 +1,172 @@
+namespace freemix.gateway
+
+// The T-bar in the control room, against the real control core and engine.
+
+priv fn rb_program() -> u64 needs { MixerProbe } {
+    if MixerProbe.show().switcher.mix(1) is .Some(main) && main.program is .Input(id) { id.value } else { 0 }
+}
+
+/// Program's T-bar as a page sees it now.
+priv fn rb_seen() -> RoomHand needs { MixerProbe } {
+    MixerProbe.bars().find { row => row.mix == 1 } ?? RoomHand { mix: 0, by: "", began: 0, moved: 0, at: 0 }
+}
+
+/// The page's order to the T-bar that it saw as `hand`.
+priv fn rb_form(op: str, hand: RoomHand, at: u64 = 0) -> str {
+    let form = "op=${op}&slot=1&began=${hand.began}"
+    if op == "bar-move" { "${form}&moved=${hand.moved}&at=${at}" } else { form }
+}
+
+test "web room: a T-bar mixes on air under the hand, ends only when somebody says so, and everybody sees whose it is" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let html = page_text(server, "/room", jar)
+            let key = rm_key(html)
+            assert std.text.count(html, "data-op='bar-start'") == 1 && std.text.count(html, "data-bar='1'") == 1
+            let .Some(before) = rm_state(server, jar) else { assert false; return }
+            let (program, preview) = (before.view.program, before.view.preview)
+            assert before.view.bars.is_empty() && before.hands.is_empty() && before.view.bar == 0 && rb_program() == program
+
+            let (_, begun) = rm_do(server, jar, key, 2, "op=bar-start&slot=1&kind=wipe")
+            let .Some(state) = begun.state.clone() else { assert false; return }
+            assert begun.ok && state.view.bars == [freemix.webui.RoomBar { mix: 1, kind: "wipe", to: preview, at: 0 }].to_vec()
+            assert state.hands == [rb_seen()].to_vec() && state.hands[0].by == "page" && state.view.why[state.view.cut].starts_with("Someone is moving the T-bar.|")
+            let hand = state.hands[0].clone()
+            for (n, at) in [(3u64, 5_000u64), (4, 10_000), (5, 0)] {
+                let asked = MixerProbe.asked()
+                let (_, moved) = rm_do(server, jar, key, n, rb_form("bar-move", hand, at))
+                // Neither end does anything by itself. The answer says where the T-bar is, and reads no show for it.
+                assert moved.ok && moved.state is .None && moved.hands == [rb_seen()].to_vec() && rb_seen().at == at && rb_program() == program && MixerProbe.asked() == asked
+                hand = moved.hands[0].clone()
+            }
+            let (_, cut) = rm_do(server, jar, key, 6, "op=cut")
+            assert !cut.ok && rb_program() == program
+            let (_, back) = rm_do(server, jar, key, 7, rb_form("bar-cancel", hand))
+            assert back.ok && back.state is .Some(rest) && rest.view.bars.is_empty() && rest.view.program == program && rest.view.preview == preview
+
+            let sent = MixerProbe.sent().len()
+            let (_, gone) = rm_do(server, jar, key, 8, rb_form("bar-move", hand, 100))
+            assert !gone.ok && gone.why.starts_with("No T-bar is held there any more.|") && MixerProbe.sent().len() == sent
+            for bad in ["op=bar-move&slot=1&began=3&moved=3&at=10001", "op=bar-move&slot=1&began=3&moved=3", "op=bar-move&slot=1&began=3&at=100", "op=bar-start&slot=1", "op=bar-start&slot=1&kind=nope",
+                "op=bar-commit&slot=1", "op=bar-cancel&began=3"] {
+                assert rm_do(server, jar, key, 9, bad).0 == 400
+            }
+            assert MixerProbe.sent().len() == sent && MixerProbe.all_web()
+        } } }
+    }
+}
+
+test "web room: a viewer sees a held T-bar and may neither begin, move, finish nor cancel one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let key = rm_key(page_text(server, "/room", jar))
+            let looking = extract(authenticate(server, "watch"), COOKIE)
+            let pass = rm_key(page_text(server, "/room", looking))
+            assert !rm_do(server, looking, pass, 1, "op=bar-start&slot=1&kind=wipe").1.ok && MixerProbe.sent().is_empty()
+            assert rm_do(server, jar, key, 2, "op=bar-start&slot=1&kind=wipe").1.ok
+            for (n, at) in [(3u64, 4_000u64), (4, 6_000)] {
+                assert rm_do(server, jar, key, n, rb_form("bar-move", rb_seen(), at)).1.ok
+                // All viewers share one look at the show for so long, also the one in the answer to a refused press.
+                std.sys.Clock.Test.advance(std.time.millis((ROOM_STATE_MS + 1).to_i64()))
+                let .Some(theirs) = rm_state(server, looking) else { assert false; return }
+                assert theirs.view.bars.len() == 1
+                assert theirs.view.bars[0].at == at
+                assert theirs.view.why[theirs.view.bars[0].off].starts_with("Your role may not switch the show or run outputs.|")
+                assert theirs.hands == [rb_seen()].to_vec()
+            }
+            let (hand, sent) = (rb_seen(), MixerProbe.sent().len())
+            for (n, op) in [(5u64, "bar-move"), (6, "bar-commit"), (7, "bar-cancel")] {
+                let (status, no) = rm_do(server, looking, pass, n, rb_form(op, hand, 9_000))
+                assert status == 200 && !no.ok && no.why.starts_with("Your role may not switch the show or run outputs.|")
+                assert MixerProbe.sent().len() == sent && rb_seen() == hand
+            }
+        } } }
+    }
+}
+
+test "web room: a movement from an older look moves nothing, also at the same place of a new T-bar with the same picture" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let key = rm_key(page_text(server, "/room", jar))
+            assert rm_do(server, jar, key, 1, "op=bar-start&slot=1&kind=wipe").1.ok
+            let start = rb_seen()
+            assert rm_do(server, jar, key, 2, rb_form("bar-move", start, 4_000)).1.ok
+            let first = rb_seen()
+            assert rm_do(server, jar, key, 3, rb_form("bar-move", first, 8_000)).1.ok
+            // The answer to the last one was lost, and the page sends the same press again: it is no second hand.
+            let hand = rb_seen()
+            let (_, same) = rm_do(server, jar, key, 3, rb_form("bar-move", first, 8_000))
+            // The page goes on from the place in this answer.
+            assert same.ok && same.hands == [hand.clone()].to_vec() && rb_seen() == hand
+            let sent = MixerProbe.sent().len()
+            // It was on its way for long. The hand has gone on since.
+            let (_, late) = rm_do(server, jar, key, 4, rb_form("bar-move", start, 2_000))
+            assert !late.ok && late.why == room_let_go().why && MixerProbe.sent().len() == sent && rb_seen() == hand
+            assert late.state is .Some(now) && now.view.bars[0].at == 8_000 && now.hands == [hand.clone()].to_vec()
+            // Back at a place where it has been, an older movement is still an older one.
+            assert rm_do(server, jar, key, 5, rb_form("bar-move", hand, 4_000)).1.ok && rb_seen().at == first.at
+            assert !rm_do(server, jar, key, 6, rb_form("bar-move", first, 9_000)).1.ok && rb_seen().at == 4_000
+
+            let last = rb_seen()
+            assert rm_do(server, jar, key, 7, rb_form("bar-cancel", last)).1.ok && rm_do(server, jar, key, 8, "op=bar-start&slot=1&kind=wipe").1.ok
+            let (next, count) = (rb_seen(), MixerProbe.sent().len())
+            assert next.at == start.at && next.began != start.began
+            // Also the last press sent once more is for its own T-bar only.
+            let (_, twice) = rm_do(server, jar, key, 5, rb_form("bar-move", hand, 4_000))
+            assert !twice.ok && twice.why == room_other_bar().why && MixerProbe.sent().len() == count && rb_seen() == next
+            for (n, op) in [(9u64, "bar-move"), (10, "bar-commit"), (11, "bar-cancel")] {
+                let (_, no) = rm_do(server, jar, key, n, rb_form(op, start, 6_000))
+                assert !no.ok && no.why == room_other_bar().why && MixerProbe.sent().len() == count && rb_seen() == next
+            }
+        } } }
+    }
+}
+
+test "web room: of two hands on a T-bar the one that saw less lets go, and whoever looks at it may end it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(6, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, RoomShots } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "switch"), COOKIE)
+            let key = rm_key(page_text(server, "/room", jar))
+            let other = extract(authenticate(server, "boss"), COOKIE)
+            let pass = rm_key(page_text(server, "/room", other))
+            let .Some(before) = rm_state(server, jar) else { assert false; return }
+            let (program, preview) = (before.view.program, before.view.preview)
+            assert rm_do(server, jar, key, 1, "op=bar-start&slot=1&kind=wipe").1.ok
+            // Both take hold of what both see. The first movement wins, and the other page's next ones go nowhere.
+            let (mine, theirs) = (rb_seen(), rb_seen())
+            for (n, at) in [(2u64, 1_000u64), (4, 2_000), (6, 3_000)] {
+                let (_, moved) = rm_do(server, jar, key, n, rb_form("bar-move", mine, at))
+                assert moved.ok && moved.hands.len() == 1
+                mine = moved.hands[0].clone()
+                let sent = MixerProbe.sent().len()
+                let (_, no) = rm_do(server, other, pass, n + 1, rb_form("bar-move", theirs, 9_000))
+                assert !no.ok && no.why == room_let_go().why && MixerProbe.sent().len() == sent && rb_seen() == mine
+            }
+            // It takes hold again from where the T-bar is now, and then the first hand lets go.
+            assert rm_do(server, other, pass, 8, rb_form("bar-move", rb_seen(), 3_500)).1.ok && rb_seen().at == 3_500
+            assert !rm_do(server, jar, key, 9, rb_form("bar-move", mine, 3_100)).1.ok && rb_seen().at == 3_500
+            // An end is for the T-bar and not for a place: it needs no newest look.
+            let (_, done) = rm_do(server, jar, key, 10, rb_form("bar-commit", mine))
+            assert done.ok && done.state is .Some(after) && after.view.program == preview && after.view.preview == program && after.view.bars.is_empty() && rb_program() == preview
+            // Its answer was lost. The T-bar is gone by this very press, so the same press is no refusal, and a new one is.
+            let (_, done_again) = rm_do(server, jar, key, 10, rb_form("bar-commit", mine))
+            assert done_again.ok && done_again.revision == done.revision && rb_program() == preview
+            assert rm_do(server, jar, key, 11, rb_form("bar-commit", mine)).1.why == room_no_bar().why && rb_program() == preview
+        } } }
+    }
+}

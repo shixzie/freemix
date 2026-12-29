@@ -72,6 +72,13 @@ pub enum WireDesignShape { Rectangle, Ellipse }
 @derive(Copy, Eq, Show, std.Json)
 pub enum WireDesignClockFormat { MinutesSeconds, MinutesSecondsTenths, MinutesSecondsCompact }
 
+/// Shows the ticker's one field, so at most `MAX_TITLE_FIELD_CHARS` characters.
+@derive(Copy, Eq, Show, std.Json)
+pub struct WireDesignRoll {
+    /// Runs through one time and leaves the box empty, instead of repeating.
+    pub once: bool = false
+}
+
 @derive(Eq, Show, std.Json)
 pub enum WireDesignKind {
     /// The value of `field`, or else `runs`.
@@ -80,7 +87,15 @@ pub enum WireDesignKind {
     Shape { shape: WireDesignShape, fill: WireDesignColor, stroke: WireDesignColor, stroke_width: u32, radius: u32 }
     /// Title time, or the named production clock.
     Clock { production: Option<str>, down: bool, start_ms: u64, at_ms: u64, format: WireDesignClockFormat }
-    Ticker { field: u64, right: bool, speed: u32, gap: u32, at_ms: u64 }
+    Ticker {
+        field: u64
+        right: bool
+        speed: u32
+        gap: u32
+        at_ms: u64
+        /// A credit roll: upward, wrapped at the box. `right` is then false.
+        @std.Json(omit_empty: true) roll: Option<WireDesignRoll> = .None
+    }
     /// A still SVG drawing, scaled into the element's box.
     Drawing { svg: str }
 }
@@ -188,7 +203,8 @@ priv fn WireDesignElement.check(element: WireDesignElement) fails { WireError } 
             check_design_count("runs", runs.len(), MAX_DESIGN_RUNS)?
             if field == .Some(0) { fail bad_design("elements") }
         },
-        .Image { field, .. } | .Ticker { field, .. } => if field == 0 { fail bad_design("elements") },
+        .Image { field, .. } => if field == 0 { fail bad_design("elements") },
+        .Ticker { field, right, roll, .. } => if field == 0 || (right && roll.is_some()) { fail bad_design("elements") },
         .Clock { production: .Some(name), .. } => if !valid_label(name, MAX_DESIGN_NAME_BYTES) { fail bad_design("elements") },
         .Drawing { svg } => check_design_drawing(svg)?,
         .Clock { .. } | .Shape { .. } => {},
@@ -325,7 +341,13 @@ pub struct TitleDesignOverview {
 @derive(Eq, Show, std.Json)
 pub enum TitleDesignReply {
     Overview { overview: TitleDesignOverview }
-    Elements { offset: u32, rows: Vec<WireDesignElement> }
+    /// `hidden`: those of the rows that a data feed hides now, and the name of its mapping. `visible` is what the design says.
+    Elements {
+        offset: u32
+        rows: Vec<WireDesignElement>
+        @std.Json(omit_empty: true) hidden: Vec<u64> = []
+        @std.Json(omit_empty: true) hidden_by: Option<str> = .None
+    }
     Fields { offset: u32, rows: Vec<WireDesignField> }
     Groups { offset: u32, rows: Vec<WireDesignGroup> }
     UnknownTitle
@@ -368,9 +390,12 @@ pub fn TitleDesignMessage.validate(msg: TitleDesignMessage) fails { WireError } 
             check_design_count("fields", o.fields.to_u64(), MAX_TITLE_FIELDS)?
             check_design_count("groups", o.groups.to_u64(), MAX_DESIGN_GROUPS)?
         },
-        .Elements { rows, .. } => {
+        .Elements { rows, hidden, hidden_by, .. } => {
             check_design_count("elements", rows.len(), MAX_DESIGN_ELEMENTS)?
             for row in rows { row.check()? }
+            for id in hidden { if !(rows.any { row => row.id == id }) { fail bad_design("hidden") } }
+            if hidden.len() > rows.len() || hidden.is_empty() != hidden_by.is_none() { fail bad_design("hidden") }
+            if hidden_by is .Some(name) && !valid_label(name, MAX_DESIGN_NAME_BYTES) { fail bad_design("hidden") }
         },
         .Fields { rows, .. } => {
             check_design_count("fields", rows.len(), MAX_TITLE_FIELDS)?
@@ -396,6 +421,9 @@ pub struct TitleDesignSheet {
     pub elements: Vec<WireDesignElement> = []
     pub fields: Vec<WireDesignField> = []
     pub groups: Vec<WireDesignGroup> = []
+    /// Elements that a data feed hides now, and the name of its mapping.
+    pub hidden: Vec<u64> = []
+    pub hidden_by: Option<str> = .None
     /// The title has no design to edit.
     pub refused: bool = false
 }
@@ -461,9 +489,11 @@ pub fn TitleDesignSheet.install(mut sheet: TitleDesignSheet, msg: TitleDesignMes
     let .Some(o) = sheet.overview.clone() else { return false }
     if msg.revision != sheet.revision { return false }
     match msg.reply {
-        .Elements { offset, rows } => {
+        .Elements { offset, rows, hidden, hidden_by } => {
             if !next_design_page(sheet.elements.len(), o.elements, offset, rows.len())? { return false }
             for row in rows { sheet.elements.push(row.clone()) }
+            for id in hidden { sheet.hidden.push(id) }
+            if hidden_by.is_some() { sheet.hidden_by = hidden_by.clone() }
         },
         .Fields { offset, rows } => {
             if !next_design_page(sheet.fields.len(), o.fields, offset, rows.len())? { return false }

@@ -18,11 +18,11 @@ RUN set -eu; want=$(sed 's/#.*//' /opt/fm/packages.txt); \
 
 # Blood and bandage: release assets, by checksum.
 RUN set -eu; cd /tmp; \
-    curl -fsSL --retry 5 -o blood.tgz https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz; \
-    echo "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  blood.tgz" | sha256sum -c -; \
-    mkdir -p /root/.blood/toolchains/v0.0.23 /root/.blood/bin /root/fm/bin; \
-    tar xzf blood.tgz --no-same-owner -C /root/.blood/toolchains/v0.0.23; \
-    ln -s toolchains/v0.0.23 /root/.blood/default; \
+    curl -fsSL --retry 5 -o blood.tgz https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz; \
+    echo "48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6  blood.tgz" | sha256sum -c -; \
+    mkdir -p /root/.blood/toolchains/v0.0.26 /root/.blood/bin /root/fm/bin; \
+    tar xzf blood.tgz --no-same-owner -C /root/.blood/toolchains/v0.0.26; \
+    ln -s toolchains/v0.0.26 /root/.blood/default; \
     ln -s ../default/blood /root/.blood/bin/blood; ln -s ../default/blood-dev /root/.blood/bin/blood-dev; \
     curl -fsSL --retry 5 -o bandage.tgz https://github.com/anveld-dev/bandage/releases/download/v0.1.0/bandage-linux-x86_64.tar.gz; \
     echo "6e3ced5c453a59a0716a24108e5bd47bfafc7e3ab083a3d884ad153323651270  bandage.tgz" | sha256sum -c -; \

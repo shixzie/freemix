@@ -1,0 +1,18 @@
+namespace freemix.session_io
+
+test "vmix buttons: a transition button keeps its effect, an unknown one changes nothing, and a button set to Cut cuts" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles,
+        freemix.server.SessionServer.Memory, freemix.server.NoMediaHost, SessionIo.Live(vmix_config(.Operator)) } {
+        let _ = SessionIo.open()?
+        let desk = pt_meet()
+        let before = pt_show()?
+        let effect = "XMLTEXT vmix/transitions/transition"
+        VwWire.say(desk, "FUNCTION SetTransitionEffect2 Value=Slide\r\nFUNCTION SetTransitionEffect2 Value=Sideways\r\n${effect}[2]/@effect\r\n")
+        for now in 1..=3 { let _ = SessionIo.poll_once(now) }
+        assert vw_text(desk) == "${PT_OK}FUNCTION ER unknown transition\r\nXMLTEXT OK Slide\r\n" && pt_show()? == before
+        VwWire.say(desk, "FUNCTION SetTransitionEffect2 Value=Cut\r\n${effect}[2]/@effect\r\n${effect}[3]/@effect\r\nFUNCTION Transition2\r\n")
+        for now in 4..=6 { let _ = SessionIo.poll_once(now) }
+        assert vw_text(desk) == "${PT_OK}XMLTEXT OK Cut\r\nXMLTEXT OK Wipe\r\n${PT_OK}" && pt_show()? == (before.1, before.0)
+        SessionIo.close()
+    }
+}

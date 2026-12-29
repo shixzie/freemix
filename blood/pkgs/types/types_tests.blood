@@ -28,12 +28,51 @@ test "timecode round trips across ten minutes" (seed: u64, mut t: std.Tape) {
 
 priv fn same_float(a: f64, b: f64) -> bool { a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()) }
 
-test "float remainders are those of the standard library, bit for bit" {
+/// The rule of `wrap_f64` and `wrap_f32`: the remainder of C's `fmod`, and one modulus more if that is negative.
+priv fn wrap_rule_f64(x: f64, y: f64) -> f64 {
+    let r = x % y
+    if r < 0.0 { r + y.abs() } else { r }
+}
+
+priv fn wrap_rule_f32(x: f32, y: f32) -> f32 {
+    let r = x % y
+    if r < 0.0 { r + y.abs() } else { r }
+}
+
+// This is what `rem_euclid` gave until Blood 0.0.23; 0.0.26 gives 0 where the sum rounds to the modulus, so the library is not asked.
+test "float remainders are those of fmod, and wrapped ones add the modulus to a negative remainder, bit for bit" {
+    // (x, y, the wrapped value) as bits. In the first three of each table the sum rounds to the modulus itself.
+    let doubles: Vec<(u64, u64, u64)> = [
+        (0x8000000000000001, 0x3FF0000000000000, 0x3FF0000000000000), // -5e-324 in 1.0 is 1.0
+        (0xBBC79CA10C924223, 0x4076800000000000, 0x4076800000000000), // -1e-20 in 360.0 is 360.0
+        (0xBC90000000000000, 0x3FF0000000000000, 0x3FF0000000000000), // -2^-54 in 1.0 is 1.0
+        (0xBCA0000000000000, 0x3FF0000000000000, 0x3FEFFFFFFFFFFFFF), // -2^-53 in 1.0 is the number before 1.0
+        (0xC056800000000000, 0x4076800000000000, 0x4070E00000000000), // -90.0 in 360.0 is 270.0
+        (0xBFF0000000000000, 0xC008000000000000, 0x4000000000000000), // -1.0 in -3.0 is 2.0
+        (0x401C000000000000, 0xC008000000000000, 0x3FF0000000000000), // 7.0 in -3.0 is 1.0
+        (0xBFF0000000000000, 0x3FF0000000000000, 0x8000000000000000), // -1.0 in 1.0 is -0.0
+    ]
+    for (x, y, wrapped) in doubles {
+        assert wrap_f64(std.f64.from_bits(x), std.f64.from_bits(y)).to_bits() == wrapped
+    }
+    let singles: Vec<(u32, u32, u32)> = [
+        (0x80000001, 0x3F800000, 0x3F800000), // -1.4e-45 in 1.0 is 1.0
+        (0x9E3CE508, 0x43B40000, 0x43B40000), // -1e-20 in 360.0 is 360.0
+        (0xB3000000, 0x3F800000, 0x3F800000), // -2^-25 in 1.0 is 1.0
+        (0xB3800000, 0x3F800000, 0x3F7FFFFF), // -2^-24 in 1.0 is the number before 1.0
+        (0xC2B40000, 0x43B40000, 0x43870000), // -90.0 in 360.0 is 270.0
+        (0xBF800000, 0xC0400000, 0x40000000), // -1.0 in -3.0 is 2.0
+        (0x40E00000, 0xC0400000, 0x3F800000), // 7.0 in -3.0 is 1.0
+        (0xBF800000, 0x3F800000, 0x80000000), // -1.0 in 1.0 is -0.0
+    ]
+    for (x, y, wrapped) in singles {
+        assert wrap_f32(std.f32.from_bits(x), std.f32.from_bits(y)).to_bits() == wrapped
+    }
     let edges: Vec<f64> = [0.0, -0.0, 1.0, -1.0, 360.0, 6.283185307179586, 5e-324, -5e-324, 1.5e-323, 2.2250738585072014e-308, 1.7976931348623157e308, -1.7976931348623157e308, std.f64.INFINITY, std.f64.NAN, 0.1, 3.0]
     for x in edges { for y in edges {
-        assert same_float(wrap_f64(x, y), std.f64.rem_euclid(x, y))
+        assert same_float(wrap_f64(x, y), wrap_rule_f64(x, y))
         assert same_float(float_rem(x, y), x % y)
-        assert same_float(wrap_f32(x.to_f32(), y.to_f32()).to_f64(), std.f32.rem_euclid(x.to_f32(), y.to_f32()).to_f64())
+        assert same_float(wrap_f32(x.to_f32(), y.to_f32()).to_f64(), wrap_rule_f32(x.to_f32(), y.to_f32()).to_f64())
     } }
     let seed: u64 = 0x9E3779B97F4A7C15
     for _ in 0..20_000 {
@@ -47,9 +86,9 @@ test "float remainders are those of the standard library, bit for bit" {
         let x = std.f64.from_bits(pair[0])
         let y = std.f64.from_bits(pair[1])
         assert same_float(float_rem(x, y), x % y)
-        assert same_float(wrap_f64(x, y), std.f64.rem_euclid(x, y))
+        assert same_float(wrap_f64(x, y), wrap_rule_f64(x, y))
         let a = std.f32.from_bits((pair[0] >> 32).to_u32())
         let b = std.f32.from_bits((pair[1] >> 32).to_u32())
-        assert same_float(wrap_f32(a, b).to_f64(), std.f32.rem_euclid(a, b).to_f64())
+        assert same_float(wrap_f32(a, b).to_f64(), wrap_rule_f32(a, b).to_f64())
     }
 }
