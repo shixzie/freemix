@@ -16,6 +16,8 @@ Package {
         Dep { name: "ratelimit", source: .Blood }
         Dep { name: "metrics", source: .Blood }
         Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
         Dep { name: "toml", source: .Blood }
     ]
     test_deps: [

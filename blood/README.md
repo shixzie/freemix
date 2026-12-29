@@ -52,8 +52,8 @@ blood/
 ```
 
 **Do not delete `pkgs/_deps`.** It is a non-library anchor package that keeps
-`package.lock` and the workspace `http` transitive grants
-(`schedule`/`tls.io`) valid. `tls` has no grant: packages list it themselves, with `caps: [.Fs]`. It is not workspace code you call, but removing it
+`package.lock` and the workspace's `http` grant (`schedule`) valid, and gives `tls` and `tls.io` their rights: a package
+that some member lists itself may have no grant. It is not workspace code you call, but removing it
 invalidates the dependency lock and capability grants. The compiler keeps stores and packages outside the
 tree, in `BLOOD_CACHE_DIR` or its default cache folder, and frees nothing there by itself unless `BLOOD_CACHE_MAX_GB` is
 set. With that limit the end of a build can delete the fetched packages too; fetch them again then. A `.blood/` in the tree is
