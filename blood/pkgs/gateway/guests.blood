@@ -147,82 +147,82 @@ priv fn guest_messages(rows: [freemix.protocol.GuestChatRow]) -> Vec<freemix.pro
     out
 }
 
-priv fn guest_chat(es: bool, people: [freemix.protocol.GuestPerson], rows: [freemix.protocol.GuestChatRow]) -> str {
-    let out = "<section data-row='chat' aria-labelledby='chat-head'><h2 id='chat-head'>${tr(es, "Messages", "Mensajes")}</h2><div class='row'>"
-    out.push("<label>${tr(es, "To", "Para")} <select name='to' data-guide='desk.guest-to'><option value=''>${tr(es, "Choose", "Elegir")}</option>")
-    if people.any({ p => p.slot.is_some() }) { out.push("<option value='everyone'>${tr(es, "Everyone admitted", "Todos los admitidos")}</option>") }
+priv fn guest_chat(t: Tongue, people: [freemix.protocol.GuestPerson], rows: [freemix.protocol.GuestChatRow]) -> str {
+    let out = "<section data-row='chat' aria-labelledby='chat-head'><h2 id='chat-head'>${say(t, "Messages", "Mensajes")}</h2><div class='row'>"
+    out.push("<label>${say(t, "To", "Para")} <select name='to' data-guide='desk.guest-to'><option value=''>${say(t, "Choose", "Elegir")}</option>")
+    if people.any({ p => p.slot.is_some() }) { out.push("<option value='everyone'>${say(t, "Everyone admitted", "Todos los admitidos")}</option>") }
     for p in people { out.push("<option dir='auto' value='guest-${p.guest}'>${esc(p.name)}</option>") }
-    out.push("</select></label><label>${tr(es, "Message", "Mensaje")} <input name='body' data-guide='desk.guest-body' maxlength='${freemix.protocol.MAX_GUEST_CHAT_BYTES}' dir='auto' autocomplete='off'></label>")
-    out.push("${desk_button("guest-say", tr(es, "Send", "Enviar"))}</div><div id='chat' role='log' aria-labelledby='chat-head'>")
-    if rows.is_empty() { out.push("<p>${tr(es, "No messages yet", "Aún no hay mensajes")}</p>") }
+    out.push("</select></label><label>${say(t, "Message", "Mensaje")} <input name='body' data-guide='desk.guest-body' maxlength='${freemix.protocol.MAX_GUEST_CHAT_BYTES}' dir='auto' autocomplete='off'></label>")
+    out.push("${desk_button("guest-say", say(t, "Send", "Enviar"))}</div><div id='chat' role='log' aria-labelledby='chat-head'>")
+    if rows.is_empty() { out.push("<p>${say(t, "No messages yet", "Aún no hay mensajes")}</p>") }
     for row in rows {
-        let name = tr(es, "a guest who left", "un invitado que se fue")
+        let name = say(t, "a guest who left", "un invitado que se fue")
         if row.to is .Guest { guest } { for p in people { if p.guest == guest { name = "<bdi>${esc(p.name)}</bdi>" } } }
-        let from = if row.sender == freemix.protocol.GUEST_PRODUCER_ID { tr(es, "Production", "Producción") } else { "<bdi>${esc(row.sender_name)}</bdi>" }
+        let from = if row.sender == freemix.protocol.GUEST_PRODUCER_ID { say(t, "Production", "Producción") } else { "<bdi>${esc(row.sender_name)}</bdi>" }
         let to = match row.to {
-            .Group { group } => if group == freemix.protocol.GUEST_EVERYONE_ID { tr(es, "everyone", "todos") } else { tr(es, "a group", "un grupo") },
-            .Guest { guest } => if guest == freemix.protocol.GUEST_PRODUCER_ID { tr(es, "production", "producción") } else { name },
+            .Group { group } => if group == freemix.protocol.GUEST_EVERYONE_ID { say(t, "everyone", "todos") } else { say(t, "a group", "un grupo") },
+            .Guest { guest } => if guest == freemix.protocol.GUEST_PRODUCER_ID { say(t, "production", "producción") } else { name },
         }
-        let body = if row.body is .Some(text) { "<span dir='auto'>${esc(text)}</span>" } else { "<em>${tr(es, "withdrawn", "retirado")}</em>" }
-        out.push("<p data-row='say-${row.id}'><strong>${from}</strong> <span>${tr(es, "to", "para")} ${to}:</span> ${body}</p>")
+        let body = if row.body is .Some(text) { "<span dir='auto'>${esc(text)}</span>" } else { "<em>${say(t, "withdrawn", "retirado")}</em>" }
+        out.push("<p data-row='say-${row.id}'><strong>${from}</strong> <span>${say(t, "to", "para")} ${to}:</span> ${body}</p>")
     }
     out.push("</div></section>")
     out
 }
 
 /// The channels with this guest's voice. Speaking on one is the intercom's.
-priv fn guest_channel_line(es: bool, p: freemix.protocol.GuestPerson) -> str {
-    if p.channels.is_empty() { return "<p>${tr(es, "On no intercom channel", "En ningún canal de intercomunicación")}</p>" }
-    let out = "<p>${tr(es, "Intercom channels", "Canales de intercomunicación")}:"
+priv fn guest_channel_line(t: Tongue, p: freemix.protocol.GuestPerson) -> str {
+    if p.channels.is_empty() { return "<p>${say(t, "On no intercom channel", "En ningún canal de intercomunicación")}</p>" }
+    let out = "<p>${say(t, "Intercom channels", "Canales de intercomunicación")}:"
     for c in p.channels {
-        out.push(" <span class='channel'><bdi>${c.number} · ${esc(c.name)}</bdi>${if c.muted { " (${tr(es, "muted", "silenciado")})" } else { "" }}</span>")
+        out.push(" <span class='channel'><bdi>${c.number} · ${esc(c.name)}</bdi>${if c.muted { " (${say(t, "muted", "silenciado")})" } else { "" }}</span>")
     }
     out.push("</p>")
     out
 }
 
-priv fn guest_device(es: bool, name: str, device: freemix.protocol.GuestDevice) -> str {
+priv fn guest_device(t: Tongue, name: str, device: freemix.protocol.GuestDevice) -> str {
     let state = match device {
-        .Unknown => tr(es, "not known", "sin datos"),
-        .Ready => tr(es, "ready", "listo"),
-        .Disabled => tr(es, "switched off", "apagado"),
-        .PermissionDenied => tr(es, "not allowed by the browser", "sin permiso del navegador"),
-        .Unavailable => tr(es, "missing", "no disponible"),
+        .Unknown => say(t, "not known", "sin datos"),
+        .Ready => say(t, "ready", "listo"),
+        .Disabled => say(t, "switched off", "apagado"),
+        .PermissionDenied => say(t, "not allowed by the browser", "sin permiso del navegador"),
+        .Unavailable => say(t, "missing", "no disponible"),
     }
     "<li>${name}: ${state}</li>"
 }
 
 /// How much of the guest's return is gone from their microphone, and what that means.
-priv fn guest_echo(es: bool, tenths: u32) -> str {
+priv fn guest_echo(t: Tongue, tenths: u32) -> str {
     let means = match freemix.types.echo_grade_db10(tenths) {
-        .Little => tr(es, "little echo", "poco eco"),
-        .Audible => tr(es, "some echo", "algo de eco"),
-        .Strong => tr(es, "strong echo, headphones would help", "mucho eco, ayudarían unos auriculares"),
+        .Little => say(t, "little echo", "poco eco"),
+        .Audible => say(t, "some echo", "algo de eco"),
+        .Strong => say(t, "strong echo, headphones would help", "mucho eco, ayudarían unos auriculares"),
     }
     // Not in the summary: the help of the page repeats that, and would keep one guest's old figure.
-    let out = "<li>${tr(es, "Echo", "Eco")}: ${means} (<bdi>${tenths / 10}.${tenths % 10} dB</bdi>)<details><summary data-guide='desk.guest-echo'>${tr(es, "What this figure means", "Qué significa esta cifra")}</summary><p>"
-    out.push(tr(es, "The more dB, the less comes back of what this guest hears. The guest's browser measures it.", "Cuantos más dB, menos vuelve de lo que oye este invitado. Lo mide el navegador del invitado."))
+    let out = "<li>${say(t, "Echo", "Eco")}: ${means} (<bdi>${tenths / 10}.${tenths % 10} dB</bdi>)<details><summary data-guide='desk.guest-echo'>${say(t, "What this figure means", "Qué significa esta cifra")}</summary><p>"
+    out.push(say(t, "The more dB, the less comes back of what this guest hears. The guest's browser measures it.", "Cuantos más dB, menos vuelve de lo que oye este invitado. Lo mide el navegador del invitado."))
     out.push("</p></details></li>")
     out
 }
 
 /// What the server measured, then what the guest's browser reports.
-priv fn guest_health(es: bool, p: freemix.protocol.GuestPerson) -> str {
-    let out = "<ul class='health'><li>${if p.connected { tr(es, "Connected", "Conectado") } else { tr(es, "Not connected", "Sin conexión") }}</li>"
-    if p.slot is .Some(_) { out.push("<li>${if p.media { tr(es, "Picture and sound arrive", "Llegan imagen y sonido") } else { tr(es, "No picture or sound arrives", "No llega imagen ni sonido") }}</li>") }
-    if p.lag_ms is .Some(n) { out.push("<li>${tr(es, "Delay", "Retardo")}: <bdi>${n} ms</bdi></li>") }
+priv fn guest_health(t: Tongue, p: freemix.protocol.GuestPerson) -> str {
+    let out = "<ul class='health'><li>${if p.connected { say(t, "Connected", "Conectado") } else { say(t, "Not connected", "Sin conexión") }}</li>"
+    if p.slot is .Some(_) { out.push("<li>${if p.media { say(t, "Picture and sound arrive", "Llegan imagen y sonido") } else { say(t, "No picture or sound arrives", "No llega imagen ni sonido") }}</li>") }
+    if p.lag_ms is .Some(n) { out.push("<li>${say(t, "Delay", "Retardo")}: <bdi>${n} ms</bdi></li>") }
     if p.report is .Some(r) {
-        out.push(guest_device(es, tr(es, "Camera", "Cámara"), r.camera))
-        out.push(guest_device(es, tr(es, "Microphone", "Micrófono"), r.microphone))
-        out.push(guest_device(es, tr(es, "Speaker", "Altavoz"), r.speaker))
-        if !r.audio_on { out.push("<li>${tr(es, "The guest muted the microphone", "El invitado silenció su micrófono")}</li>") }
-        if !r.video_on { out.push("<li>${tr(es, "The guest switched the camera off", "El invitado apagó su cámara")}</li>") }
-        if r.loss_permille is .Some(n) { out.push("<li>${tr(es, "Lost packets", "Paquetes perdidos")}: <bdi>${n / 10}.${n % 10} %</bdi></li>") }
-        if r.echo_loss_db10 is .Some(n) { out.push(guest_echo(es, n)) }
-        if r.jitter_ms is .Some(n) { out.push("<li>${tr(es, "Jitter", "Fluctuación")}: <bdi>${n} ms</bdi></li>") }
-        if r.send_kbps is .Some(n) { out.push("<li>${tr(es, "Sends", "Envía")}: <bdi>${n} kbit/s</bdi></li>") }
-        if r.receive_kbps is .Some(n) { out.push("<li>${tr(es, "Receives", "Recibe")}: <bdi>${n} kbit/s</bdi></li>") }
-    } else { out.push("<li>${tr(es, "No report from the guest's browser yet", "El navegador del invitado aún no informa")}</li>") }
+        out.push(guest_device(t, say(t, "Camera", "Cámara"), r.camera))
+        out.push(guest_device(t, say(t, "Microphone", "Micrófono"), r.microphone))
+        out.push(guest_device(t, say(t, "Speaker", "Altavoz"), r.speaker))
+        if !r.audio_on { out.push("<li>${say(t, "The guest muted the microphone", "El invitado silenció su micrófono")}</li>") }
+        if !r.video_on { out.push("<li>${say(t, "The guest switched the camera off", "El invitado apagó su cámara")}</li>") }
+        if r.loss_permille is .Some(n) { out.push("<li>${say(t, "Lost packets", "Paquetes perdidos")}: <bdi>${n / 10}.${n % 10} %</bdi></li>") }
+        if r.echo_loss_db10 is .Some(n) { out.push(guest_echo(t, n)) }
+        if r.jitter_ms is .Some(n) { out.push("<li>${say(t, "Jitter", "Fluctuación")}: <bdi>${n} ms</bdi></li>") }
+        if r.send_kbps is .Some(n) { out.push("<li>${say(t, "Sends", "Envía")}: <bdi>${n} kbit/s</bdi></li>") }
+        if r.receive_kbps is .Some(n) { out.push("<li>${say(t, "Receives", "Recibe")}: <bdi>${n} kbit/s</bdi></li>") }
+    } else { out.push("<li>${say(t, "No report from the guest's browser yet", "El navegador del invitado aún no informa")}</li>") }
     out.push("</ul>")
     out
 }
@@ -231,70 +231,70 @@ priv fn guest_option(value: str, label: str, now: str) -> str {
     "<option dir='auto' value='${value}'${if value == now { " selected" } else { "" }}>${label}</option>"
 }
 
-priv fn guest_returns(es: bool, p: freemix.protocol.GuestPerson, inputs: [freemix.api.ApiInputView]) -> str {
+/// An input as each guest's list of pictures has it.
+priv struct PictureChoice { value: str, label: str, closed: bool }
+
+priv fn guest_returns(t: Tongue, p: freemix.protocol.GuestPerson, pictures: [PictureChoice]) -> str {
     let picture = guest_picture_word(p.video)
     let sound = guest_sound_word(p.audio)
-    let out = "<details><summary data-guide='desk.guest-returns'>${tr(es, "What the guest sees and hears", "Lo que ve y oye el invitado")}</summary>"
-    out.push("<label>${tr(es, "Picture", "Imagen")} <select name='picture' data-guide='desk.guest-picture'>")
-    out.push(guest_option("none", tr(es, "No picture", "Sin imagen"), picture))
-    out.push(guest_option("program", tr(es, "Program", "Programa"), picture))
-    out.push(guest_option("preview", tr(es, "Preview", "Vista previa"), picture))
-    for item in inputs { if !item.closed || picture == "input-${item.id}" { out.push(guest_option("input-${item.id}", "#${item.id} · ${esc(item.name)}", picture)) } }
-    out.push("</select></label><label>${tr(es, "Sound", "Sonido")} <select name='sound' data-guide='desk.guest-sound'>")
-    out.push(guest_option("master", tr(es, "Master without the guest's own voice", "Master sin la voz del propio invitado"), sound))
-    out.push(guest_option("headphones", tr(es, "Headphones", "Auriculares"), sound))
-    for n in 1..5 { out.push(guest_option("output-${n}", "${tr(es, "Output", "Salida")} ${n}", sound)) }
-    for n in 1..8 { out.push(guest_option("aux-${n}", "${tr(es, "Bus", "Bus")} ${["A", "B", "C", "D", "E", "F", "G"][n - 1]}", sound)) }
-    out.push("</select></label>${desk_button("guest-return", tr(es, "Use this return", "Usar este retorno"))}</details>")
+    let out = "<details><summary data-guide='desk.guest-returns'>${say(t, "What the guest sees and hears", "Lo que ve y oye el invitado")}</summary>"
+    out.push("<label>${say(t, "Picture", "Imagen")} <select name='picture' data-guide='desk.guest-picture'>")
+    out.push(guest_option("none", say(t, "No picture", "Sin imagen"), picture))
+    out.push(guest_option("program", say(t, "Program", "Programa"), picture))
+    out.push(guest_option("preview", say(t, "Preview", "Vista previa"), picture))
+    for item in pictures { if !item.closed || picture == item.value { out.push(guest_option(item.value, item.label, picture)) } }
+    out.push("</select></label><label>${say(t, "Sound", "Sonido")} <select name='sound' data-guide='desk.guest-sound'>")
+    out.push(guest_option("master", say(t, "Master without the guest's own voice", "Master sin la voz del propio invitado"), sound))
+    out.push(guest_option("headphones", say(t, "Headphones", "Auriculares"), sound))
+    for n in 1..5 { out.push(guest_option("output-${n}", "${say(t, "Output", "Salida")} ${n}", sound)) }
+    for n in 1..8 { out.push(guest_option("aux-${n}", "${say(t, "Bus", "Bus")} ${["A", "B", "C", "D", "E", "F", "G"][n - 1]}", sound)) }
+    out.push("</select></label>${desk_button("guest-return", say(t, "Use this return", "Usar este retorno"))}</details>")
     out
 }
 
-priv fn guest_card(es: bool, p: freemix.protocol.GuestPerson, inputs: [freemix.api.ApiInputView]) -> str {
+priv fn guest_card(t: Tongue, p: freemix.protocol.GuestPerson, pictures: [PictureChoice]) -> str {
     let id = "guest-${p.guest}"
     let out = "<section data-row='${id}' data-guest='${p.guest}' role='group' aria-labelledby='${id}'><h3 id='${id}' dir='auto'>${esc(p.name)}</h3>"
     if p.slot is .Some(slot) {
-        out.push("<p>${tr(es, "Place", "Lugar")} ${slot} · ${if p.grant.audio || p.grant.video { tr(es, "May be on air", "Puede salir al aire") } else { tr(es, "On hold", "En espera") }}</p><div class='row'>")
-        out.push(desk_switch("guest-mic", tr(es, "Microphone", "Micrófono"), p.grant.audio))
-        out.push(desk_switch("guest-camera", tr(es, "Camera", "Cámara"), p.grant.video))
-        out.push(desk_switch("guest-chat", tr(es, "Chat", "Chat"), p.grant.chat))
+        out.push("<p>${say(t, "Place", "Lugar")} ${slot} · ${if p.grant.audio || p.grant.video { say(t, "May be on air", "Puede salir al aire") } else { say(t, "On hold", "En espera") }}</p><div class='row'>")
+        out.push(desk_switch("guest-mic", say(t, "Microphone", "Micrófono"), p.grant.audio))
+        out.push(desk_switch("guest-camera", say(t, "Camera", "Cámara"), p.grant.video))
+        out.push(desk_switch("guest-chat", say(t, "Chat", "Chat"), p.grant.chat))
         let held = !p.grant.audio && !p.grant.video && p.grant.screen is .None
-        out.push("${desk_button("guest-hold", tr(es, "Hold", "Poner en espera"), "", if held { "held" } else { "" })}</div>")
-        out.push(guest_returns(es, p, inputs))
-        out.push(guest_channel_line(es, p))
+        out.push("${desk_button("guest-hold", say(t, "Hold", "Poner en espera"), "", if held { "held" } else { "" })}</div>")
+        out.push(guest_returns(t, p, pictures))
+        out.push(guest_channel_line(t, p))
     } else {
-        out.push("<p>${tr(es, "Waits to be admitted", "Espera ser admitido")}</p><div class='row'>")
-        out.push(desk_button("guest-admit", tr(es, "Admit", "Admitir"), "class='main'"))
-        out.push("${desk_button("guest-admit-hold", tr(es, "Admit on hold", "Admitir en espera"))}</div>")
+        out.push("<p>${say(t, "Waits to be admitted", "Espera ser admitido")}</p><div class='row'>")
+        out.push(desk_button("guest-admit", say(t, "Admit", "Admitir"), "class='main'"))
+        out.push("${desk_button("guest-admit-hold", say(t, "Admit on hold", "Admitir en espera"))}</div>")
     }
-    out.push("<details><summary data-guide='desk.guest-names'>${tr(es, "Rename", "Cambiar nombre")}</summary><label>${tr(es, "Name", "Nombre")} ")
-    out.push("<input name='name' data-guide='desk.guest-name' maxlength='128' dir='auto' autocomplete='off' value='${esc(p.name)}'></label>${desk_button("guest-rename", tr(es, "Save name", "Guardar nombre"))}</details>")
-    out.push("<details><summary data-guide='desk.guest-removal'>${tr(es, "Remove", "Quitar")}</summary>${desk_button("guest-remove", tr(es, "Remove this guest now", "Quitar a este invitado ahora"))}</details>")
-    out.push("${guest_health(es, p)}</section>")
+    out.push("<details><summary data-guide='desk.guest-names'>${say(t, "Rename", "Cambiar nombre")}</summary><label>${say(t, "Name", "Nombre")} ")
+    out.push("<input name='name' data-guide='desk.guest-name' maxlength='128' dir='auto' autocomplete='off' value='${esc(p.name)}'></label>${desk_button("guest-rename", say(t, "Save name", "Guardar nombre"))}</details>")
+    out.push("<details><summary data-guide='desk.guest-removal'>${say(t, "Remove", "Quitar")}</summary>${desk_button("guest-remove", say(t, "Remove this guest now", "Quitar a este invitado ahora"))}</details>")
+    out.push("${guest_health(t, p)}</section>")
     out
 }
 
-priv fn guests_page(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView) -> http.Response needs { freemix.ingress.Editors, std.sys.Clock } {
-    let es = ctx.es
-    if !guests_allowed(caller) { return desk_shell(ctx, "<p class='note'>${tr(es, "Guests need an operator.", "Los invitados requieren un operador.")}</p>") }
-    let .Some(.Status { status }) = guests_ask(caller, .Status { after: freemix.protocol.GUEST_CHAT_NEWEST }, std.sys.Clock.now() / 1_000_000) else {
-        return desk_shell(ctx, "<p class='note'>${tr(es, "Guests are off, or the server has no TLS.", "Los invitados están desactivados o falta TLS.")}</p>")
-    }
-    let made = "<p>${tr(es, "An administrator opens the lobby and makes invitation links in Studio, on the Guests page, or on this station's command line. Links are never shown here.", "Un administrador abre la sala y crea los enlaces de invitación en Studio, en la página Invitados, o en la línea de comandos de esta estación. Los enlaces nunca se muestran aquí.")}</p>"
-    let .Some(lobby) = status.lobby else { return desk_shell(ctx, "<section data-row='lobby'><h2>${tr(es, "The lobby is closed", "La sala está cerrada")}</h2>${made}</section>") }
-    let out = "<section data-row='lobby'><h2>${tr(es, "The lobby is open", "La sala está abierta")}</h2><p>${tr(es, "Links that still work", "Enlaces que aún funcionan")}: <bdi id='links'>${status.open_invites}</bdi></p>${made}</section>"
-    let talk = "<p>${tr(es, "Speaking to a guest goes through the intercom in Studio.", "Para hablar con un invitado se usa la intercomunicación en Studio.")} <a data-guide='desk.listen' href='${esc(url(LISTEN, es, false))}'>${tr(es, "Listen to the intercom", "Escuchar la intercomunicación")}</a></p>"
-    out.push("<div data-row='people' data-lobby='${lobby}'>${guest_chat(es, status.people, guest_messages(status.chat.rows))}${talk}")
+priv fn guests_text(t: Tongue, look: GuestsLook) -> str {
+    let made = "<p>${say(t, "An administrator opens the lobby and makes invitation links in Studio, on the Guests page, or on this station's command line. Links are never shown here.", "Un administrador abre la sala y crea los enlaces de invitación en Studio, en la página Invitados, o en la línea de comandos de esta estación. Los enlaces nunca se muestran aquí.")}</p>"
+    let .Some(lobby) = look.lobby else { return "<section data-row='lobby'><h2>${say(t, "The lobby is closed", "La sala está cerrada")}</h2>${made}</section>" }
+    let out = "<section data-row='lobby'><h2>${say(t, "The lobby is open", "La sala está abierta")}</h2><p>${say(t, "Links that still work", "Enlaces que aún funcionan")}: <bdi id='links'>${look.links}</bdi></p>${made}</section>"
+    let talk = "<p>${say(t, "Speaking to a guest goes through the intercom in Studio.", "Para hablar con un invitado se usa la intercomunicación en Studio.")} <a data-guide='desk.listen' href='${esc(url(LISTEN, t.es, false))}'>${say(t, "Listen to the intercom", "Escuchar la intercomunicación")}</a></p>"
+    out.push("<div data-row='people' data-lobby='${lobby}'>${guest_chat(t, look.people, guest_messages(look.chat))}${talk}")
+    let pictures: Vec<PictureChoice> = []
+    for item in look.inputs { pictures.push(PictureChoice { value: "input-${item.id}", label: "#${item.id} · ${esc(item.name)}", closed: item.closed }) }
     for waiting in [true, false] {
         let rows: Vec<freemix.protocol.GuestPerson> = []
-        for p in status.people { if p.slot.is_none() == waiting { rows.push(p.clone()) } }
-        let (kind, head) = if waiting { ("waiting", tr(es, "In the lobby", "En la sala")) } else { ("admitted", tr(es, "Admitted", "Admitidos")) }
+        for p in look.people { if p.slot.is_none() == waiting { rows.push(p.clone()) } }
+        let (kind, head) = if waiting { ("waiting", say(t, "In the lobby", "En la sala")) } else { ("admitted", say(t, "Admitted", "Admitidos")) }
         out.push("<div data-row='${kind}'><h2>${head}</h2>")
-        if rows.is_empty() { out.push("<p>${tr(es, "Nobody", "Nadie")}</p>") }
-        for p in rows { out.push(guest_card(es, p, state.inputs)) }
+        if rows.is_empty() { out.push("<p>${say(t, "Nobody", "Nadie")}</p>") }
+        for p in rows { out.push(guest_card(t, p, pictures.view_of())) }
         out.push("</div>")
     }
     out.push("</div>")
-    desk_shell(ctx, out)
+    out
 }
 
 // ------------------------------ explanations ------------------------------

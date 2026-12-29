@@ -60,6 +60,7 @@ priv layer PageAuthority: freemix.ingress.Authority needs { freemix.ingress.Auth
     fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
         freemix.ingress.Authority.snapshot()?
     }
+    fn glance(inputs: bool) -> Option<freemix.ingress.ShowGlance> { freemix.ingress.Authority.glance(inputs) }
     fn events_page(after_revision: u64, max_batches: u64)
         -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
         freemix.ingress.Authority.events_page(after_revision, max_batches)?

@@ -44,6 +44,7 @@ pub service DaemonMaintenance {
     /// Goes on with the commands that wait, for at most `wait_ms`. For the time between two frames.
     fn journal_idle(_wait_ms: u64) {}
     fn show_snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError }
+    fn show_glance(inputs: bool) -> Option<freemix.ingress.ShowGlance>
     fn show_events(after_revision: u64, max_batches: u64)
         -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError }
     fn revision() -> u64
@@ -324,6 +325,8 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { show_snapshot_of(state, media) }
     fn show_snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { show_snapshot_of(state, media) }
+    fn glance(inputs: bool) -> Option<freemix.ingress.ShowGlance> { .Some(state.with { core => core.glance(inputs) }) }
+    fn show_glance(inputs: bool) -> Option<freemix.ingress.ShowGlance> { .Some(state.with { core => core.glance(inputs) }) }
 
     fn events_page(
         after_revision: u64,

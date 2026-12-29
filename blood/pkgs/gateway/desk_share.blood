@@ -1,81 +1,116 @@
 namespace freemix.gateway
 
-// Between two changes of the show, many tablets with the same page cost the show
-// thread one build of it, not one each. What a role sees of a page in one language
-// differs between its readers only in the key of their forms. So a page that was
-// just built goes to the next reader as it is, with that reader's own key in it.
-// Every change ends all copies: while a fader moves, each request is a build again.
+// Many browsers with the same desk page cost the show thread one copy of what it shows in 250 ms, and not one each: a show
+// can have 256 clocks. A copy goes only to readers of the role that it was made for, so nobody gets one with more in it than
+// they may see. The clocks are shared apart from the scoreboard, since they are the same for every title: a reader who
+// chooses another title costs that title and no clock. Each part has its own age, so no page shows anything older than this.
+//
+// Only a press on one of these two pages ends the copies, so whoever pressed sees at once what became of it. A change from
+// Studio, the control room, the mixer or the API does not, or a moving fader would make every request a copy. That does no
+// harm: each press is checked against the show as it is then, and one from an old page is refused.
+// A daemon serves one project until it ends, and its copies end with it.
 
-/// A copy counts while nothing was changed in the show, and this long at most, since clocks and
-/// transitions move without a change. A page asks every 500 ms, so one tablet alone always gets a new one.
+/// `/clocks` asks twice a second and `/guests` once, so one browser alone always gets a new copy. With others of its role
+/// `/clocks` can be 0.75 s behind the show and `/guests` 1.25 s, and the network comes on top.
 priv const DESK_COPY_MS: u64 = 250
-priv const DESK_COPIES: u64 = 16
-/// What else an address may name that changes a page. The Clocks page itself never sends it, so it gets no copy.
-priv const DESK_OTHERS: [str; 3] = ["offset", "done", "plain"]
+/// Of scoreboards. More of them can only come from addresses with titles that nobody shows. The oldest goes first.
+priv const DESK_BOARDS: u64 = 16
 
-// Holds the form keys of sessions. No Show or JSON derives.
-priv struct DeskCopy {
-    /// All that the page depends on beside the show: role, language and the title's number. The show is
-    /// always the same one: a server has the project that it was started with, and copies end with it.
-    who: str
-    /// The form key of the reader it was built for.
-    key: str
-    revision: u64
-    at_ms: u64
-    html: str = ""
+/// What can be shared by itself.
+@derive(Copy, Eq)
+priv enum DeskPart {
+    Guests
+    Clocks
+    /// `title` is the one that the address names, or 0.
+    Board { title: u64 }
 }
 
+/// All that a copy depends on beside the show. The desks behind these pages know a browser by its role and nothing else.
+/// Language, form key and the rest of the address belong to the text, which is not made here.
+@derive(Copy, Eq)
+priv struct DeskReader {
+    part: DeskPart
+    role: freemix.protocol.Role
+}
+
+priv enum DeskShared {
+    Guests(DeskContent)
+    Clocks(Option<Vec<ClockLook>>)
+    Board(BoardLook)
+}
+
+priv struct DeskCopy { who: DeskReader, at_ms: u64, content: DeskShared }
+
+/// At most `DESK_BOARDS` scoreboards, and the guests and the clocks once for each role.
 priv struct DeskCopies { rows: Vec<DeskCopy> = [] }
 
 priv fn desk_copies() -> std.sync.Mutex<DeskCopies> { std.sync.Mutex.new(DeskCopies {}) }
 
-/// The reader of a page that is shared, as a copy without its text. None for every other request, and for
-/// a browser that is not signed in now.
-priv fn desk_reader(req: http.Request, path: str, tag: str, store: std.sync.Shared<std.sync.Mutex<Vec<Session>>>) -> Option<DeskCopy>
-    needs { freemix.api.TokenAuthenticator, freemix.ingress.Authority, std.sys.Clock } {
-    if path != CLOCKS || req.method() != .Get { return .None }
-    let query = std.bytes.to_str(req.query()) ?? ""
-    let cookie_key = cookie(req, COOKIE)
-    if cookie_key.is_empty() { return .None }
-    for name in DESK_OTHERS { if !field(query, name).is_empty() { return .None } }
-    let es = freemix.catalog.catalog_language(field(query, "lang")) == "es"
-    let title = std.num.parse_u64(field(query, "input")) ?? 0
-    let .Some(session) = held_session(store, cookie_key, req.header("Host") ?? "", seconds()) else { return .None }
-    let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(session.token) else { return .None }
-    // No batches: only the number of the last change.
-    let .Ok(events) = (try freemix.ingress.Authority.events_page(0, 0)) else { return .None }
-    .Some(DeskCopy { who: "${std.text.show(caller.role)} ${tag} ${es} ${title}", key: session.csrf.clone(), revision: events.latest_revision, at_ms: std.sys.Clock.now() / 1_000_000 })
-}
+priv fn desk_fresh(row: DeskCopy, now_ms: u64) -> bool { now_ms >= row.at_ms && now_ms - row.at_ms < DESK_COPY_MS }
 
-priv fn desk_fresh(row: DeskCopy, reader: DeskCopy) -> bool {
-    row.revision == reader.revision && reader.at_ms >= row.at_ms && reader.at_ms - row.at_ms < DESK_COPY_MS
-}
-
-priv fn desk_copy(copies: std.sync.Mutex<DeskCopies>, reader: Option<DeskCopy>) -> Option<http.Response> {
-    let .Some(asks) = reader else { return .None }
-    let found: Option<str> = copies.with { c =>
-        let html: Option<str> = .None
-        for i in 0..c.rows.len() {
-            if c.rows[i].who == asks.who && desk_fresh(c.rows[i], asks) { html = .Some(c.rows[i].html.replace(c.rows[i].key, asks.key)) }
-        }
-        html
+priv fn desk_copy(copies: std.sync.Mutex<DeskCopies>, who: DeskReader, now_ms: u64) -> Option<DeskShared> {
+    copies.with { c =>
+        let found: Option<DeskShared> = .None
+        for row in c.rows { if row.who == who && desk_fresh(row, now_ms) { found = .Some(row.content.clone()) } }
+        found
     }
-    let .Some(text) = found else { return .None }
-    .Some(http.Response.text(200, text.clone()).with_content_type("text/html; charset=utf-8"))
 }
 
-/// Keeps the page that was built for `reader`. Copies that no longer count go.
-priv fn desk_keep(copies: std.sync.Mutex<DeskCopies>, reader: Option<DeskCopy>, page: http.Response) {
-    let .Some(asks) = reader else { return }
-    if page.status != 200 { return }
-    let html = std.bytes.to_str(page.body.as_bytes()) ?? ""
-    // Only a page with the reader's key in it is one that another reader's key makes that reader's own.
-    if !html.contains(asks.key) { return }
+/// Keeps `content` for the next readers of the same role. Copies that no longer count go.
+priv fn desk_keep(copies: std.sync.Mutex<DeskCopies>, who: DeskReader, now_ms: u64, content: DeskShared) {
     copies.with { mut c =>
         let i: u64 = 0
+        let boards: u64 = 0
+        let oldest: u64 = 0
         while i < c.rows.len() {
-            if c.rows[i].who == asks.who || !desk_fresh(c.rows[i], asks) || c.rows.len() >= DESK_COPIES { let _ = c.rows.try_remove(i) } else { i += 1 }
+            if c.rows[i].who == who || !desk_fresh(c.rows[i], now_ms) { let _ = c.rows.try_remove(i) } else {
+                if c.rows[i].who.part is .Board { .. } {
+                    if boards == 0 { oldest = i }
+                    boards += 1
+                }
+                i += 1
+            }
         }
-        c.rows.push(DeskCopy { who: asks.who.clone(), key: asks.key.clone(), revision: asks.revision, at_ms: asks.at_ms, html: html.clone() })
+        // A new title never costs anybody the clocks.
+        if boards >= DESK_BOARDS && who.part is .Board { .. } { let _ = c.rows.try_remove(oldest) }
+        c.rows.push(DeskCopy { who, at_ms: now_ms, content: content.clone() })
     }
+}
+
+/// After a press: what it changed is on every page that is asked for from now on.
+priv fn desk_forget(copies: std.sync.Mutex<DeskCopies>) { copies.with { mut c => c.rows = [] } }
+
+priv fn guests_shown(copies: std.sync.Mutex<DeskCopies>, caller: freemix.ingress.CallerContext, now_ms: u64) -> DeskContent
+    needs { freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } fails { freemix.api.ApiError } {
+    let who = DeskReader { part: .Guests, role: caller.role }
+    if desk_copy(copies, who, now_ms) is .Some(.Guests(known)) { return known }
+    let made = guests_look(caller)?
+    desk_keep(copies, who, now_ms, .Guests(made.clone()))
+    made
+}
+
+priv fn clocks_shown(copies: std.sync.Mutex<DeskCopies>, caller: freemix.ingress.CallerContext, now_ms: u64) -> Option<Vec<ClockLook>>
+    needs { freemix.ingress.Editors } {
+    let who = DeskReader { part: .Clocks, role: caller.role }
+    if desk_copy(copies, who, now_ms) is .Some(.Clocks(known)) { return known }
+    let made = clocks_look(caller, now_ms)
+    desk_keep(copies, who, now_ms, .Clocks(made.clone()))
+    made
+}
+
+priv fn board_shown(copies: std.sync.Mutex<DeskCopies>, title: u64, caller: freemix.ingress.CallerContext, now_ms: u64) -> BoardLook
+    needs { freemix.ingress.Authority, freemix.ingress.Editors } fails { freemix.api.ApiError } {
+    let who = DeskReader { part: .Board { title }, role: caller.role }
+    if desk_copy(copies, who, now_ms) is .Some(.Board(known)) { return known }
+    let made = board_look(caller, title)?
+    desk_keep(copies, who, now_ms, .Board(made.clone()))
+    made
+}
+
+/// What the page shows to `caller`, no part of it more than 250 ms old.
+priv fn desk_shown(copies: std.sync.Mutex<DeskCopies>, path: str, title: u64, caller: freemix.ingress.CallerContext, now_ms: u64) -> DeskContent
+    needs { freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } fails { freemix.api.ApiError } {
+    if path == GUESTS { return guests_shown(copies, caller, now_ms)? }
+    let board = board_shown(copies, title, caller, now_ms)?
+    .Clocks(ClocksLook { runs: caller.role.allows_transition(), clocks: clocks_shown(copies, caller, now_ms), board })
 }

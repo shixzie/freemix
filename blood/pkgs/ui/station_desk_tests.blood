@@ -92,6 +92,12 @@ test "counters: Studio says unavailable and why, never zero" {
     let hold = freemix.protocol.StatisticsRow { metric: "show.answer_hold_max", unit: "microseconds", value: .Some(100_000) }
     assert station_row_text(hold).en == "Longest hold for an answer: 100.0 ms"
     assert station_row_text(hold).es == "Retención más larga por una respuesta: 100.0 ms"
+    let web = freemix.protocol.StatisticsRow { metric: "web.page_show_us", unit: "microseconds", subject: "/guests", value: .Some(700) }
+    assert station_row_text(web).en == "Show thread's time for the dearest web page /guests: 0.7 ms"
+    for metric in ["web.page_show_us", "web.page_signin_us", "web.page_status_us"] {
+        web.metric = metric.clone()
+        assert !station_row_text(web).en.starts_with("web.") && station_row_text(web).en != station_row_text(web).es
+    }
     let page = freemix.protocol.StatisticsRow { metric: "input.page_starts_again", unit: "count", subject: "3", value: .Some(0) }
     assert station_row_text(page).en == "Web page started again after a fault, input 3: 0"
     page.subject = "3.page_hung"
