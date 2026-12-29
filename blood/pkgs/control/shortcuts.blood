@@ -326,12 +326,16 @@ priv fn include_shortcuts(mut snapshot: freemix.protocol.SnapshotMessage, show: 
     if show.shortcuts.is_empty() { return }
     snapshot.shortcut_count = show.shortcuts.len().to_u16()
     snapshot.shortcuts = public_shortcuts(show)
-    // Input availability is added later. Leave room for its longest reason.
+    if !snapshot_fits(snapshot) { snapshot.shortcuts.clear() }
+}
+
+/// Input availability is added later. Leaves room for its longest reason.
+priv fn snapshot_fits(snapshot: freemix.protocol.SnapshotMessage) -> bool {
     let full = snapshot.clone()
     for row in mut full.inputs {
         if !row.lifecycle.closed { row.lifecycle.offline = .Some("network_unavailable") }
     }
-    if (try freemix.protocol.encode_server_line(.Snapshot(full))).is_err() { snapshot.shortcuts.clear() }
+    (try freemix.protocol.encode_server_line(.Snapshot(full))).is_ok()
 }
 
 /// Do not let an edit be the reason the list stops fitting.

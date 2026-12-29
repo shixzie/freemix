@@ -1,0 +1,79 @@
+namespace freemix.control
+
+// What undo and redo say that they need.
+
+priv fn hn_words(command: freemix.engine.EngineCommand) -> str { std.text.join(command_needs(hn_show(), command), " ") }
+
+/// Shortcut 5 cuts and starts script 3.
+priv fn hn_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    show.shortcuts = [freemix.model.Shortcut { id: 5, name: "Five", action: .Actions { actions: [.Cut, .Script { script: 3 }] } }]
+    show
+}
+
+priv fn hn_cue(actions: Vec<freemix.model.CueAction>, auto_follow: bool = false) -> freemix.model.Cue {
+    freemix.model.Cue { id: 1, name: "One", actions: actions.clone(), auto_follow }
+}
+
+priv fn hn_cues(change: freemix.engine.CueListChange) -> freemix.engine.EngineCommand { .EditCues { edit: freemix.engine.CueListEdit { change: change.clone() } } }
+
+priv fn hn_script(source: str) -> freemix.engine.EngineCommand { .SetScript { script: 7, name: "Seven", source: source.clone() } }
+
+test "history needs: each step names the grants of what it brings back" {
+    let one = freemix.types.InputId { value: 1 }
+    let stream = freemix.model.CueAction.Stream { target: 1, on: true }
+    let quiet = freemix.model.CueAction.AudioMute { input: .Fixed { input: one }, muted: true }
+    let start = freemix.model.TimedStart { id: 1, zone: "UTC", at: freemix.clock.WallTarget { hour: 20, minute: 0 } }
+    let rule = freemix.model.InputTriggerRule { id: 1, input: one, event: .Completed, shortcut: 5 }
+    let rows: Vec<(freemix.engine.EngineCommand, str)> = [
+        (hn_cues(.PutCue { list: 1, cue: hn_cue([.Wait { frames: 5 }, stream.clone()]) }), "stream"),
+        (hn_cues(.Replace { list: freemix.model.CueList { id: 1, name: "L", cues: [hn_cue([.Cut]), hn_cue([quiet.clone(), .Cut], true)] } }), "switch audio automation"),
+        (hn_cues(.Create { list: freemix.model.CueList { id: 1, name: "L", cues: [] } }), ""),
+        (hn_cues(.MoveCue { list: 1, cue: 1, index: 0 }), "automation"), (hn_cues(.RemoveCue { list: 1, cue: 1 }), "automation"),
+        (hn_cues(.Remove { list: 1 }), ""), (hn_cues(.Reorder { lists: [2, 1] }), ""),
+        (.SetShortcut { shortcut: freemix.model.Shortcut { id: 6, name: "Six", action: .Script { script: 4 } } }, "script:4"),
+        (.SetShortcut { shortcut: hn_show().shortcuts[0].clone() }, "switch script:3"), (.RemoveShortcut { shortcut: 5 }, ""),
+        (.SetPlaylistTimes { times: .Some(freemix.model.PlaylistTimes { starts: [start] }), utc_ms: 0 }, "automation"),
+        (.SetPlaylistTimes { times: .None, utc_ms: 0 }, ""), (.SetPlaylist { entries: [], loop_mode: .Off }, ""),
+        (.EditProductionClock { edit: .Timecode { setup: .None } }, "automation"), (.EditProductionClock { edit: .Remove { clock: 1 } }, ""),
+        (.SetInputTriggers { edit: freemix.engine.InputTriggerEdit { input: one, generation: 1, rules: [rule] } }, "automation script:3"),
+        (.SetInputTriggers { edit: freemix.engine.InputTriggerEdit { input: one, generation: 1, rules: [] } }, ""),
+        (.SetDrawBoard { board: freemix.model.DrawBoard { input: one, buttons: [freemix.model.DrawButton { slot: 1, action: .Shortcut { shortcut: 5 } },
+            freemix.model.DrawButton { slot: 2, action: .Clear }] } }, "automation script:3 media"),
+        // `play` and `playlist_start` are the same word in a script's needs, and not here.
+        (hn_script("cut 1\nplaylist_start\n"), "script:7 switch automation"), (hn_script("title_text 2, 1, \"A\"\n"), "script:7"),
+        (hn_script("no such call"), "script:7 none"), (.RemoveScript { script: 7 }, "script:7"),
+        (.DisableLogicalOutput { slot: 1 }, "switch"), (.SetFadeToBlackOutput { output: freemix.types.OutputId { value: 1 }, affected: false }, "switch"),
+        (.StripGroup { group: 1, change: .Delete }, "audio"), (.StripGroup { group: 1, change: .Name { name: "Choir" } }, ""),
+        (.SetReplaySettings { settings: freemix.model.ReplaySettings { auto_return_frames: .Some(5) } }, "record switch"),
+        (.RemoveStream { target: 1 }, "stream"), (.RenameInput { input: one, name: "Left" }, ""),
+        // Never in the history, and so unknown here.
+        (.SetMasterMute { muted: true }, "none"),
+    ]
+    for i in 0..rows.len() { std.r#test.assert_eq("row ${i}", hn_words(rows[i].0), rows[i].1) }
+}
+
+test "history needs: the snapshot tells of the next undo and the next redo, and of no step says nothing" {
+    let engine = pc_server().engine_identity()
+    let show = hn_show()
+    assert snapshot_from_show(show, 0, engine).history_needs.is_none()
+    let saved = freemix.engine.step(show, .SetShortcut { shortcut: freemix.model.Shortcut { id: 6, name: "Six", action: .Actions { actions: [.Cut] } } })
+    assert saved.rejection.is_none()
+    assert snapshot_from_show(saved.show, 1, engine).history_needs == .Some(freemix.protocol.HistoryNeeds {})
+    let back = freemix.engine.step(saved.show, .Undo { expected_edit: .None })
+    assert back.rejection.is_none()
+    let snapshot = snapshot_from_show(back.show, 2, engine)
+    assert snapshot.history_needs == .Some(freemix.protocol.HistoryNeeds { redo: ["switch"] })
+    // Over the wire and back.
+    let line = freemix.protocol.encode_server_line(.Snapshot(snapshot.clone()))?
+    assert line.contains("\"history_needs\":{\"redo\":[\"switch\"]}")
+    assert freemix.protocol.decode_server_line(line)? is .Snapshot(read) && read.history_needs == snapshot.history_needs
+}
+
+test "history needs: more than any launch holds is said in one word" {
+    let actions: Vec<freemix.model.CueAction> = []
+    for script in 1..=(freemix.protocol.MAX_HISTORY_GRANTS + 1) { actions.push(.Script { script }) }
+    assert command_needs(hn_show(), .SetShortcut { shortcut: freemix.model.Shortcut { id: 6, name: "Six", action: .Actions { actions: actions.clone() } } }) == ["none"]
+    let _ = actions.pop()
+    assert command_needs(hn_show(), .SetShortcut { shortcut: freemix.model.Shortcut { id: 6, name: "Six", action: .Actions { actions } } }).len() == freemix.protocol.MAX_HISTORY_GRANTS
+}

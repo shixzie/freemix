@@ -1,0 +1,151 @@
+namespace freemix.control
+
+// What undo and redo bring back, said as the launch grants with which an agent
+// saves the same thing by itself (`freemix-cli agent`). The daemon knows no
+// launch and refuses nothing here: it only tells, and the agent's side checks.
+// A step holds the exact command that will run, so nothing has to be tried out.
+
+/// No launch grant covers the step.
+pub const NEEDS_NO_GRANT: str = "none"
+
+priv fn need(mut out: Vec<str>, grant: str) { if !out.contains(grant) { out.push(grant.clone()) } }
+
+/// The grant of the agents' method that does the same as this call. No default arm: a new call has to say what it needs.
+/// `play` and `playlist_start` differ here, though a script asks for both by the one word `playback`.
+pub fn script_call_grant(call: freemix.script.Call) -> str {
+    match call {
+        .Read(_) | .Pause => "edit",
+        .Act(verb) => match verb {
+            .Preview | .Cut | .Transition | .Stinger | .Ftb | .FtbOff | .Overlay | .OverlayOff | .TitleOn | .TitleOff => "switch",
+            .TitleText | .TitleNumber | .TitleAdd => "edit",
+            .Gain | .Mute | .Unmute => "audio",
+            .PlaylistStart | .PlaylistStop => "automation",
+            .Play | .Pause | .Seek | .Restart | .PageNext | .PagePrevious | .PageFirst | .PageLast | .PageGoto => "media",
+            .RecordStart | .RecordStop => "record",
+            .StreamStart | .StreamStop => "stream",
+            .Clock => "clocks",
+        },
+    }
+}
+
+priv fn need_action(mut out: Vec<str>, action: freemix.model.CueAction) {
+    match action {
+        .Take { .. } | .Cut | .Fade { .. } | .Preview { .. } | .TitleOn { .. } | .TitleOff { .. } => need(mut out, "switch"),
+        .Overlay { .. } | .OverlayOff { .. } | .FadeToBlack { .. } => need(mut out, "switch"),
+        .Media { .. } | .Page { .. } => need(mut out, "media"),
+        .Stream { .. } => need(mut out, "stream"),
+        .AudioMute { .. } | .AudioGain { .. } => need(mut out, "audio"),
+        .Script { script } => need(mut out, "script:${script}"),
+        .Cue { .. } => need(mut out, "automation"),
+        // An edit, which `history` itself allows, or time alone.
+        .TitleText { .. } | .TitleNumber { .. } | .Visual { .. } | .Wait { .. } | .Delay { .. } => {},
+    }
+}
+
+priv fn need_cue(mut out: Vec<str>, cue: freemix.model.Cue) {
+    for action in cue.actions { need_action(mut out, action) }
+    if cue.auto_follow { need(mut out, "automation") }
+}
+
+priv fn need_shortcut(mut out: Vec<str>, action: freemix.model.ShortcutAction) {
+    match action {
+        .Actions { actions } => { for one in actions { need_action(mut out, one) } },
+        .Cue { .. } => need(mut out, "automation"),
+        .Script { script } => need(mut out, "script:${script}"),
+    }
+}
+
+/// A shortcut that something else fires: `automation`, and each script that it starts by name.
+priv fn need_firing(mut out: Vec<str>, show: freemix.engine.ShowState, shortcut: u64) {
+    need(mut out, "automation")
+    for row in show.shortcuts {
+        if row.id != shortcut { continue }
+        let inside: Vec<str> = []
+        need_shortcut(mut inside, row.action)
+        for grant in inside { if grant.starts_with("script:") { need(mut out, grant) } }
+    }
+}
+
+/// Beside `history`, which covers what `edit` covers. A command that this table does not know is covered by nothing.
+priv fn command_needs(show: freemix.engine.ShowState, command: freemix.engine.EngineCommand) -> Vec<str> {
+    let out: Vec<str> = []
+    match command {
+        // What may go off later.
+        .SetShortcut { shortcut } => need_shortcut(mut out, shortcut.action),
+        .EditCues { edit } => match edit.change {
+            .Create { list, .. } | .Replace { list, .. } => { for cue in list.cues { need_cue(mut out, cue) } },
+            .PutCue { cue, .. } => need_cue(mut out, cue),
+            // Another cue then follows one that goes on by itself.
+            .MoveCue { .. } | .RemoveCue { .. } => need(mut out, "automation"),
+            .Rename { .. } | .Remove { .. } | .Reorder { .. } => {},
+        },
+        .SetPlaylist { entries, .. } => { if !entries.is_empty() { need(mut out, "switch") } },
+        .SetPlaylistTimes { times, .. } => { if times is .Some(rows) && !rows.starts.is_empty() { need(mut out, "automation") } },
+        .SetZoneRules { .. } => need(mut out, "automation"),
+        .EditProductionClock { edit } => { if edit is .Timecode { .. } { need(mut out, "automation") } },
+        .SetInputTriggers { edit } => { for rule in edit.rules { need_firing(mut out, show, rule.shortcut) } },
+        .SetDrawBoard { board } => { for button in board.buttons {
+            match button.action {
+                .Shortcut { shortcut } => need_firing(mut out, show, shortcut),
+                _ => need(mut out, "media"),
+            }
+        } },
+        .SetScript { script, source, .. } => {
+            // The text behind a number that somebody may have named.
+            need(mut out, "script:${script}")
+            match freemix.script.parse(source) {
+                .Ok(program) => { for (call, _) in program.calls() {
+                    let grant = script_call_grant(call)
+                    if grant != "edit" { need(mut out, grant) }
+                } },
+                .Err(_) => need(mut out, NEEDS_NO_GRANT),
+            }
+        },
+        .RemoveScript { script } => need(mut out, "script:${script}"),
+
+        // What goes to an output or a mix, at once.
+        .SetSecondaryMix { .. } | .SetLogicalOutput { .. } | .SetLogicalOutputSource { .. } | .SetLogicalOutputOverlays { .. }
+        | .SetLogicalOutputAudio { .. } | .DisableLogicalOutput { .. } | .SetDisplayOutput { .. } | .SetFadeToBlackOutput { .. }
+        | .OverlayDesk { .. } | .OverlayQueue { .. } => need(mut out, "switch"),
+        .StripGroup { change, .. } => { if !(change is .Name { .. }) { need(mut out, "audio") } },
+        .SetOutputCeilings { .. } => need(mut out, "audio"),
+        .SetInputPlugins { .. } => need(mut out, "plugins"),
+        .SetLiveLan { .. } | .AddStream { .. } | .RemoveStream { .. } => need(mut out, "stream"),
+        .SetReplaySettings { settings } => {
+            need(mut out, "record")
+            // Program then goes back by itself after a replay.
+            if settings.auto_return_frames.is_some() { need(mut out, "switch") }
+        },
+
+        // Agents make these with `edit` alone.
+        .SceneLifecycle { .. } | .RenameInput { .. } | .ReorderInputs { .. } | .AddInput { .. } | .Catalogue { .. } | .RemoveInput { .. }
+        | .SetInputLifecycle { .. } | .SetInputVideoDelay { .. } | .SetInputChannelMap { .. } | .SetMicAutomix { .. } | .SetMediaPlayback { .. }
+        | .SetMultiview { .. } | .EditSceneLayer { .. } | .AddSceneLayer { .. } | .UpdateSceneLayer { .. } | .RemoveSceneLayer { .. }
+        | .SetSceneFlatten { .. } | .SetSceneReference { .. } | .SetSceneAnimation { .. } | .SetVirtualSet { .. } | .SetTitleAnimation { .. }
+        | .Grade { .. } | .AddTitle { .. } | .CreateDesignedTitle { .. } | .PutTitleDesign { .. } | .ConfigureStinger { .. } | .RemoveStinger { .. }
+        | .ConfigureOverlayTransition { .. } | .ConfigureOverlayAppearance { .. } | .SetFadeToBlackCurve { .. } | .SetFadeToBlackOutputDuration { .. }
+        | .SetProjectGuides { .. } | .RemoveShortcut { .. } | .StripDsp { .. } | .BusDsp { .. } | .EditMediaList { .. } | .SetAudioPatch { .. }
+        | .Intercom { .. } | .SetAuxBus { change: .Name { .. }, .. } | .SetShowName { .. } => {},
+        _ => need(mut out, NEEDS_NO_GRANT),
+    }
+    // Nobody has a launch like that, and the record has a limit.
+    if out.len() > freemix.protocol.MAX_HISTORY_GRANTS { out = [NEEDS_NO_GRANT.clone()] }
+    out
+}
+
+/// Of the next undo and the next redo. None without either.
+pub fn history_needs_from_show(show: freemix.engine.ShowState) -> Option<freemix.protocol.HistoryNeeds> {
+    let (undo, redo) = (show.history.undo.len(), show.history.redo.len())
+    if undo == 0 && redo == 0 { return .None }
+    .Some(freemix.protocol.HistoryNeeds {
+        undo: if undo > 0 { command_needs(show, show.history.undo[undo - 1].inverse) } else { [] }
+        redo: if redo > 0 { command_needs(show, show.history.redo[redo - 1].forward) } else { [] }
+    })
+}
+
+/// An existing show must always admit a session, so words that do not fit are left out. An agent then undoes nothing.
+priv fn include_history_needs(mut snapshot: freemix.protocol.SnapshotMessage, show: freemix.engine.ShowState) {
+    let .Some(needs) = history_needs_from_show(show) else { return }
+    snapshot.history_needs = .Some(needs.clone())
+    if (!needs.undo.is_empty() || !needs.redo.is_empty()) && !snapshot_fits(snapshot) { snapshot.history_needs = .None }
+}
