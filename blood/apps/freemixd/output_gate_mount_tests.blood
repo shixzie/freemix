@@ -69,8 +69,8 @@ test "omt ceiling: sound that nobody waited for does not reach the next receiver
     provide { OmtBook.Memory, OgmEar.Memory } { provide { OmtScripted } { provide { OgmPeers, freemix.metal.MetalCompositor.Unavailable } { provide { PictureRenderer.Local } {
         let p = iso_project()?
         let show = freemix.engine.from_project(p)?
-        show.output_ceilings = ogm_row(.Omt)
         let id = p.inputs[2].id
+        show.output_ceilings = [freemix.model.OutputCeiling { kind: .Omt, number: .Some(id.value), millidb: .Some(-6_000) }].to_vec()
         let .Ok(launch) = omt_args(["--omt-output", "input-${id.value}=127.0.0.1:6400"]) else { assert false; return }
         let desk = prepare_omt(launch, show, p, .Some(publish_native()))?
         let key = OmtSource.Input { id: id.value }.key()

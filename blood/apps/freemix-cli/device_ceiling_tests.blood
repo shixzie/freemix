@@ -1,7 +1,7 @@
 namespace freemix_cli_main
 
 test "output-ceiling: the headphones and the output patch take a level and off, and never a number" {
-    for (word, kind) in [("headphones", freemix.protocol.OutputCeilingKind.Headphones), ("patch", .Patch), ("omt", .Omt), ("cards", .Cards), ("virtual", .Virtual), ("intercom", .Intercom), ("returns", .Returns)] {
+    for (word, kind) in [("headphones", freemix.protocol.OutputCeilingKind.Headphones), ("patch", .Patch), ("cards", .Cards), ("virtual", .Virtual), ("intercom", .Intercom), ("returns", .Returns)] {
         let target = freemix.protocol.OutputCeilingTarget { kind }
         assert ceiling_edit([word.clone(), "-2.5"])? == CeilingEdit { target, change: .Limit { millidb: -2_500 } }
         assert parse_mixer(["mixer", "ceiling", word.clone(), "off"])? == .Run(.Ceiling { target, change: .Off })

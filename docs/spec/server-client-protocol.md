@@ -6004,9 +6004,9 @@ implementation). Each part adds its sentence here when it lands.
   without a row for them cuts what is over full scale, as before. The sound to
   both devices is 73 samples later than in 2.200, with a ceiling or without, and
   `in_flight_frames` of the media status counts them.
-- `Ceiling` has five more kinds, after `Patch` and without numbers (AU-005):
-  `Omt` (`omt`), every OMT source; `Cards` (`cards`), every video card and named
-  video output; `Virtual` (`virtual`), the sound of the virtual cameras;
+- `Ceiling` has five more kinds, after `Patch` (AU-005): `Omt` (`omt`), every OMT
+  source that the show mixes; `Cards` (`cards`), every video card and named video
+  output; `Virtual` (`virtual`), the sound of the virtual cameras;
   `Intercom` (`intercom`), the intercom channels as a page hears them; and
   `Returns` (`returns`), what guests, telephones, capture nodes and the producer
   hear. Without a row these outputs have no limiter and are not late: OMT sends
@@ -6016,7 +6016,12 @@ implementation). Each part adds its sentence here when it lands.
   earlier, so it stays with its picture. A card's and a virtual camera's row of
   the media status then has `limiter_frames`, by which the sound is later than
   the picture; `queued_ms` of a guest's return counts it. A row that is set or
-  lifted on air crosses over within two blocks. The limiter comes before any
+  lifted on air crosses over within two blocks. An input that OMT
+  publishes by itself is passed on as it came and never follows `omt`: only a row
+  of its own (`Omt` with the input's ID as number, `omt:3`) limits it. The other
+  four take no number. `Off` removes the row of these five kinds, which is the
+  same as off, so a show without one can be opened by an older program; one with
+  such a row, as every new show has, is refused there. The limiter comes before any
   codec: AAC, Opus and a telephone line can pass the ceiling after it.
 - `monitor` of `audio_meters` is the sound that the headphones play: after their
   ceiling or, without one, after the cut at full scale. A mix 6 dB over full

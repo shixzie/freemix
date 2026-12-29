@@ -23,13 +23,19 @@ pub fn ceiling_states(rows: [freemix.model.OutputCeiling]) -> Vec<freemix.protoc
     move out
 }
 
-/// The saved rows after one change.
+/// The saved rows after one change. The row of a kind that older programs do not know goes when it is turned off: no row is
+/// off too, and a program that is older can then open the show.
 pub fn ceilings_after(target: freemix.protocol.OutputCeilingTarget, change: freemix.protocol.OutputCeilingChange, rows: [freemix.model.OutputCeiling])
     -> Vec<freemix.model.OutputCeiling> {
     let kind = ceiling_kind(target.kind)
     match change {
         .Follow => freemix.model.forget_ceiling(rows, kind, target.number),
-        .Off => freemix.model.with_ceiling(rows, freemix.model.OutputCeiling { kind, number: target.number, millidb: .None }),
+        .Off => {
+            let newer = target.kind is .Omt | .Cards | .Virtual | .Intercom | .Returns
+            if newer { freemix.model.forget_ceiling(rows, kind, target.number) } else {
+                freemix.model.with_ceiling(rows, freemix.model.OutputCeiling { kind, number: target.number, millidb: .None })
+            }
+        },
         .Limit { millidb } => freemix.model.with_ceiling(rows, freemix.model.OutputCeiling { kind, number: target.number, millidb: .Some(millidb.to_i64()) }),
     }
 }
@@ -39,10 +45,10 @@ priv fn ceiling_plan(target: freemix.protocol.OutputCeilingTarget, change: freem
     -> Result<freemix.engine.EngineCommand, ControlRefusal> {
     let known = match target.kind {
         .Stream => target.number is .None || (show.switcher.streams.any { s => target.number == .Some(s.target) }),
-        .Iso => target.number is .None || (show.inputs.any { i => target.number == .Some(i.id.value) }),
+        .Iso | .Omt => target.number is .None || (show.inputs.any { i => target.number == .Some(i.id.value) }),
         _ => true,
     }
     // What is left of an output that is gone can still be taken away.
-    if !known && !(change is .Follow) { return .Err(mixer_refusal(.NotFound, "number", "unknown_output", "the show has no such output")) }
+    if !known && !(change is .Follow) && !(change is .Off && target.kind == .Omt) { return .Err(mixer_refusal(.NotFound, "number", "unknown_output", "the show has no such output")) }
     .Ok(.SetOutputCeilings { rows: ceilings_after(target, change, show.output_ceilings) })
 }

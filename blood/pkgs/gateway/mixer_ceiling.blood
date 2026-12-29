@@ -24,9 +24,12 @@ priv fn ceiling_name(es: bool, target: freemix.protocol.OutputCeilingTarget) -> 
         .Stream => "${tr(es, "Stream", "Transmisión")} ${n}",
         .Recording => "${tr(es, "Recorder", "Grabador")} ${n}",
         .Iso => "${tr(es, "ISO of input", "ISO de la entrada")} ${n}",
-        .Replay | .Headphones | .Patch | .Omt | .Cards | .Virtual | .Intercom | .Returns => "",
+        .Omt => "${omt_input_name(es)} ${n}",
+        .Replay | .Headphones | .Patch | .Cards | .Virtual | .Intercom | .Returns => "",
     }
 }
+
+priv fn omt_input_name(es: bool) -> str { tr(es, "OMT source of input", "Fuente OMT de la entrada") }
 
 priv fn ceiling_value(es: bool, millidb: Option<i32>) -> str {
     if millidb is .Some(v) { "${mixer_db(es, v)} dBTP" } else { tr(es, "off", "sin techo") }
@@ -56,16 +59,17 @@ priv fn mixer_ceilings_part(ctx: Context, page: MixerPage, start: str, typed: Op
             out.push("${ceiling_field(es, text)}${mixer_button("mixer-ceiling-set", tr(es, "Set ceiling", "Fijar techo"), name)}")
         }
         if row.millidb.is_some() { out.push(mixer_button("mixer-ceiling-off", tr(es, "Ceiling off", "Quitar techo"), name)) }
-        if row.target.number.is_some() { out.push(mixer_button("mixer-ceiling-follow", tr(es, "Follow all of its kind", "Seguir a los de su tipo"), name)) }
+        // An input that OMT publishes follows no kind.
+        if row.target.number.is_some() && row.target.kind != .Omt { out.push(mixer_button("mixer-ceiling-follow", tr(es, "Follow all of its kind", "Seguir a los de su tipo"), name)) }
         out.push("</form></section>")
     }
     out.push("</div>")
     if !ctx.live {
         let name = tr(es, "One output of its own", "Una salida con el suyo")
         out.push("<section class='row' id='new-ceiling'>${start}${hidden("target", "desk")}${hidden("seen", "0")}<label>${name} <select name='output-kind'>")
-        for kind in [freemix.protocol.OutputCeilingKind.Stream, .Recording, .Iso] {
+        for kind in [freemix.protocol.OutputCeilingKind.Stream, .Recording, .Iso, .Omt] {
             let target = freemix.protocol.OutputCeilingTarget { kind }
-            out.push("<option value='${target.word()}'>${ceiling_name(es, target)}</option>")
+            out.push("<option value='${target.word()}'>${if kind == .Omt { omt_input_name(es) } else { ceiling_name(es, target) }}</option>")
         }
         out.push("</select></label> <label>${tr(es, "Number", "Número")} <input name='output-number' inputmode='numeric' maxlength='20' size='6' required></label>")
         out.push("${ceiling_field(es, "-1")}${mixer_button("mixer-ceiling-set", tr(es, "Set ceiling", "Fijar techo"), name)}</form></section>")
@@ -84,7 +88,7 @@ priv fn ceiling_wish(op: str, typed: str) -> Option<freemix.protocol.OutputCeili
 
 priv fn ceiling_holds(change: freemix.protocol.OutputCeilingChange, now: Option<freemix.protocol.OutputCeilingState>) -> bool {
     match (change, now) {
-        (.Follow, .None) => true,
+        (.Follow | .Off, .None) => true,
         (.Off, .Some(row)) => row.millidb.is_none(),
         (.Limit { millidb }, .Some(row)) => row.millidb == .Some(millidb),
         _ => false,

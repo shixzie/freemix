@@ -5,6 +5,7 @@ from decklink_fixture import standin
 
 BIN, WORK, OPERATOR, VIEWER, PACAT = (os.environ[k] for k in ("FM_BIN", "FM_WORK", "OPERATOR", "VIEWER", "PACAT"))
 PART, PAUSE, HEAR = 1.0, 0.5, 14   # one round of the six sounds is 9 s
+ROUND = 6 * (PART + PAUSE) * RATE * 0.9
 KINDS = ("omt", "cards", "virtual", "intercom", "returns")
 # What the way behind the limiter may add. OMT carries the samples; the card and the page round them to 16 bits; PipeWire and
 # the node follow the clock of a sound device.
@@ -123,7 +124,9 @@ class Page(threading.Thread):
                     raise OSError("status %d" % r.status)
                 for at in range(0, len(body), 1936):
                     serial, _ = struct.unpack_from("<QQ", body, at)
-                    self.lost += serial - after - 1 if after else 0
+                    lost = serial - after - 1 if after else 0
+                    self.lost += lost
+                    self.left.extend([0.0] * (960 * min(lost, 20)))   # a hole, for `clean`
                     after = serial
                     self.left.extend(v / 32768 for v in struct.unpack_from("<960h", body, at + 16))
                 time.sleep(0.02)
@@ -161,6 +164,22 @@ def whole(x):
     quiet = [max(map(abs, x[i:i + size]), default=1) < 0.0005 for i in range(0, len(x) - size, size)]
     still = [i for i in range(len(quiet) - 10) if all(quiet[i:i + 10])]
     return x[(still[0] + 5) * size:(still[-1] + 5) * size] if still else x[:0]
+
+
+def clean(x):
+    """The longest whole stretch in which nothing ran dry, and how many holes there are. A tone that breaks off where PipeWire, the
+    node or the daemon had no sound rings up to 1.1 dB over its peak, which is no fault of the ceiling. A hole is a silence of
+    a millisecond or more that is shorter than the pauses between the sounds, which have none in them."""
+    cuts, still = [0], 0
+    for i, v in enumerate(x):
+        if abs(v) < 0.0005:
+            still += 1
+            continue
+        if RATE // 1000 <= still < 0.9 * PAUSE * RATE and still < i:
+            cuts += [i - still, i]
+        still = 0
+    cuts.append(len(x))
+    return max((whole(x[a:b]) for a, b in zip(cuts[::2], cuts[1::2])), key=len), len(cuts) // 2 - 1
 
 
 def peak(name, x):
@@ -260,12 +279,17 @@ def run(name, sounds, ceiling):
     ready = lambda s: card(s).get("state") == "running" and camera(s).get("state") == "live" and returns(s).get("blocks", 0) > 20 and \
         mic in subprocess.run(["pactl", "list", "short", "sources"], capture_output=True, text=True).stdout
     check("%s: the card, the virtual camera and the node play" % name, until(lambda: ready(state()), 60), json.dumps([card(state()), camera(state()), returns(state())]) + text(d)[-300:] + text(node)[-300:])
-    ears = {"omt": Omt(omt), "virtual": Device(mic), "returns": Device("fm_speaker.monitor"), "intercom": Page(web)}
-    time.sleep(HEAR)
-    now = state()
-    got = {kind: ear.close() for kind, ear in ears.items()}
-    for kind, ear in ears.items():
-        check("%s: %s was heard to the end" % (name, kind), not ear.why, ear.why or "")
+    for turn in range(1, 4):
+        ears = {"omt": Omt(omt), "virtual": Device(mic), "returns": Device("fm_speaker.monitor"), "intercom": Page(web)}
+        time.sleep(HEAR)
+        now = state()
+        got = {kind: ear.close() for kind, ear in ears.items()}
+        for kind, ear in ears.items():
+            check("%s: %s was heard to the end" % (name, kind), not ear.why, ear.why or "")
+        dry = ["%s %d holes" % (kind, clean(x)[1]) for kind, x in got.items() if len(clean(x)[0]) < ROUND]
+        if not dry:
+            break
+        print("info %s: turn %d had no whole round without a hole: %s" % (name, turn, ", ".join(dry)), flush=True)
     stamps = ears["omt"].stamps
     for p, what in ((node, "the node"), (d, "the daemon")):
         p.send_signal(signal.SIGTERM)
@@ -289,8 +313,9 @@ for n in range(1, int(os.environ.get("FM_RUNS", "3")) + 1):
         got, card, camera, stamps = run(name, sounds, ceiling)
         print("info %s: card %s; camera %s" % (name, json.dumps(card), json.dumps(camera)))
         for kind in KINDS:
-            x = whole(got[kind])
-            check("%s: %s got a whole round of the sounds" % (name, kind), len(x) >= 6 * (PART + PAUSE) * RATE * 0.9, "%.1f s of %.1f s" % (len(x) / RATE, len(got[kind]) / RATE))
+            x, holes = clean(got[kind])
+            check("%s: %s got a whole round of the sounds without a hole (a red here is the load or a source that runs dry, not the ceiling)" % (name, kind),
+                  len(x) >= ROUND, "%.1f s of %.1f s, %d holes" % (len(x) / RATE, len(got[kind]) / RATE, holes))
             found, at = peak("%s-%s" % (name, kind), x)
             if ceiling is None:
                 check("%s: without a ceiling %s sounds as before" % (name, kind), found > 1.0, "%.2f dBTP" % found)

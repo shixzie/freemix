@@ -7,7 +7,7 @@ test "browser mixer: OMT, cards, cameras and the lines of people each have a cei
         let html = mix_read(mix_open(ctx, .Audio)?)
         for (word, name) in [("omt", "OMT outputs"), ("cards", "Video cards"), ("virtual", "Virtual cameras"), ("intercom", "Intercom pages"),
             ("returns", "Returns to guests, telephones and nodes")] {
-            assert html.contains("<section class='row' id='ceiling-${word}'><h3>${name}</h3>") && !html.contains("<option value='${word}'>")
+            assert html.contains("<section class='row' id='ceiling-${word}'><h3>${name}</h3>") && html.contains("<option value='${word}'>") == (word == "omt")
         }
         let spanish = mix_read(mix_open(mix_ctx("/mixer", true), .Audio)?, true)
         for name in ["Salidas OMT", "Tarjetas de vídeo", "Cámaras virtuales", "Páginas de intercomunicación", "Retornos a invitados, teléfonos y nodos"] {

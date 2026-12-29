@@ -1,0 +1,63 @@
+namespace freemixd_main
+
+// What a show has in its file decides alone which outputs have a true-peak ceiling (AU-005).
+
+/// The rows that a new show got before OMT, cards, virtual cameras, intercom pages and returns had ceilings.
+priv fn csv_rows() -> Vec<freemix.model.OutputCeiling> {
+    [freemix.model.OutputCeiling { kind: .Stream }, freemix.model.OutputCeiling { kind: .Recording }, freemix.model.OutputCeiling { kind: .Replay },
+        freemix.model.OutputCeiling { kind: .Headphones }, freemix.model.OutputCeiling { kind: .Patch }].to_vec()
+}
+
+test "saved ceilings: a show with the five older rows goes through the daemon's load and save with those and no other" {
+    provide { std.sys.MemFs } {
+        let p = default_demo_project()?
+        p.add_starter_outputs()
+        p.output_ceilings = csv_rows()
+        freemix.persistence.save_project_bundle("old.freemix", p)?
+        for _ in 0..2 {
+            let ready = ensure_daemon_bundle("old.freemix")?
+            assert ready.status == .LoadedExisting && ready.project.output_ceilings == csv_rows()
+            let show = freemix.engine.from_project(ready.project)?
+            assert show.output_ceilings == csv_rows()
+            for kind in [freemix.model.CeilingKind.Omt, .Cards, .Virtual, .Intercom, .Returns] {
+                assert freemix.model.ceiling_of(show.output_ceilings, kind, 0).is_none()
+            }
+            freemix.persistence.save_project_bundle("old.freemix", freemix.control.project_from_show(ready.project, show))?
+        }
+        let text = std.sys.Fs.read_text("old.freemix/project.json")?
+        assert text.contains("\"Patch\"")
+        for word in ["Omt", "Cards", "Virtual", "Intercom", "Returns"] { assert !text.contains("\"kind\":\"${word}\"") && !text.contains("\"kind\": \"${word}\"") }
+    }
+}
+
+test "omt ceiling: a new show holds its mixed sources and passes a published input on as it came" {
+    provide { OmtBook.Memory, OgmEar.Memory } { provide { OmtScripted } { provide { OgmPeers, freemix.metal.MetalCompositor.Unavailable } { provide { PictureRenderer.Local } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[2].id
+        let .Ok(launch) = omt_args(["--omt-output", "input-${id.value}=127.0.0.1:6400", "--omt-output", "master=127.0.0.1:6401"]) else { assert false; return }
+        let input = OmtSource.Input { id: id.value }.key()
+        let loud = freemix.live_audio.SourceBlock { input: id, samples: Vec.filled(1_600, 2.0f32), channels: 1 }
+        // The row of the kind, then one of the input's own beside it.
+        for own in [false, true] {
+            show.output_ceilings = ogm_row(.Omt)
+            if own { show.output_ceilings.push(freemix.model.OutputCeiling { kind: .Omt, number: .Some(id.value), millidb: .Some(-6_000) }) }
+            let desk = prepare_omt(launch, show, p, .Some(publish_native()))?
+            let live = new_media()
+            render_audio(mut live, show, p, [])?
+            OmtBook.want([(input, false, true), (OmtSource.Master.key(), false, true)])
+            for _ in 0..4 {
+                omt_note_sound(mut desk, [loud.clone()])
+                omt_send_tick(mut desk, mut live, show, p)
+            }
+            let heard = 0u64
+            for (output, samples, _, _) in OgmEar.take() {
+                if output != input { continue }
+                heard += 1
+                if own { for v in samples { assert v <= 0.5012 } } else { assert ogm_all(samples, 2.0) }
+            }
+            assert heard == 4
+            for send in desk.sends { assert send.gate.late() == (if send.output != input || own { 73u64 } else { 0u64 }) }
+        }
+    } } } }
+}

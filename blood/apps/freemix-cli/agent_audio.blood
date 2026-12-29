@@ -102,15 +102,15 @@ priv fn agent_audio_mixer_specs(mut out: Vec<AgentSpec>) {
         agent_param("name", .Text { bytes: freemix.protocol.MAX_MIXER_AUX_NAME_BYTES }, "New name, without control characters.")]))
 
     let output = agent_param("output", .Choice(["stream", "recording", "replay", "headphones", "patch", "omt", "cards", "virtual", "intercom", "returns", "iso"]),
-        "Kind of output. replay is exported and live-delay clips. headphones and patch are the daemon's sound devices, cards are video cards and named video outputs, virtual is the virtual cameras' sound, returns go to guests, telephones and capture nodes.")
-    let number = "a stream target's ID, recorder 1 or 2, or for iso the input ID."
-    let only = agent_param("number", .Id, "Only this one: ${number} Without it, every output of the kind that has no ceiling of its own. Only stream, recording and iso have numbers.", true)
+        "Kind of output. replay is exported and live-delay clips. headphones and patch are the daemon's sound devices, cards are video cards and named video outputs, virtual is the virtual cameras' sound, returns go to guests, telephones and capture nodes. omt leaves out an input that OMT publishes by itself; its input ID as number gives it one.")
+    let number = "a stream target's ID, recorder 1 or 2, or for iso and omt the input ID."
+    let only = agent_param("number", .Id, "Only this one: ${number} Without it, every output of the kind that has no ceiling of its own. Only stream, recording, iso and omt have numbers.", true)
     out.push(agent_spec("mixer.ceiling_set", "Set the true-peak ceiling of outputs, also on air: it glides there within 250 ms. See ceilings in mixer.get. It holds for the sound given to the codec or to the sound device; a lossy codec can decode to peaks above it. destinations[].decoded in the daemon's media status says so for finished recordings. omt, cards, virtual, intercom and returns get 1.5 ms later when they had none.",
         .Audio, "audio", true, [output.clone(), only.clone(),
             agent_param("ceiling_millidb", .Int { low: freemix.protocol.LOWEST_OUTPUT_CEILING_MILLIDB.to_i64(), high: 0 }, "Thousandths of a dBTP. -1000 is usual.")]))
     out.push(agent_spec("mixer.ceiling_off", "Turn the true-peak ceiling of outputs off, also on air. Loud peaks can then clip; everything but a codec and OMT cuts them at full scale.", .Audio, "audio", true, [output, only]))
     out.push(agent_spec("mixer.ceiling_follow", "Remove one output's own ceiling, so that it follows its kind again.", .Audio, "audio", true,
-        [agent_param("output", .Choice(["stream", "recording", "iso"]), "Kind of output. Only these have ceilings of their own."),
+        [agent_param("output", .Choice(["stream", "recording", "iso"]), "Kind of output. An input's own OMT source has no kind to follow: turn its ceiling off."),
             agent_param("number", .Id, "Which one: ${number}")]))
 
     agent_audio_group_specs(mut out)

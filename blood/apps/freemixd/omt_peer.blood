@@ -448,8 +448,9 @@ priv fn omt_begin_send(mut desk: OmtDesk, live: MediaState, show: freemix.engine
             send.fault = .Some("source_closed")
             continue
         }
-        send.gate.set_ceiling(ceiling)
         let source = omt_source(send.output)
+        // An input goes out as it came in, unless it has a ceiling of its own.
+        send.gate.set_ceiling(if source is .Input { id } { freemix.model.own_ceiling_of(show.output_ceilings, .Omt, id) } else { ceiling })
         if source is .Guest { id } { omt_follow_guest(mut send, omt_guest_view(live, id)) }
         if source is .Program || source is .Output { .. } { let _ = omt_send_sound(mut send, live, turn.pts_ns) }
         else if advance > 0 { omt_source_sound(mut send, live, advance, turn.pts_ns) }

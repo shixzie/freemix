@@ -1,0 +1,31 @@
+namespace freemix.control
+
+priv fn co_target(word: str) -> freemix.protocol.OutputCeilingTarget fails { freemix.model.ModelError } {
+    let .Some(t) = freemix.protocol.output_ceiling_target(word) else { fail freemix.model.ModelError.Invalid { field: "word", detail: word.clone() } }
+    t
+}
+
+test "ceiling off: a kind that older programs do not know leaves the show without a trace, the older kinds keep their row" {
+    let show = freemix.engine.ShowState.demo()
+    let before = show.output_ceilings.clone()
+    for word in ["omt", "omt:1", "cards", "virtual", "intercom", "returns"] {
+        let target = co_target(word)?
+        let (limited, _) = mk_run(show, .Ceiling { target, change: .Limit { millidb: -3_000 } })
+        assert limited.output_ceilings.len() == before.len() + 1
+        let (off, _) = mk_run(limited, .Ceiling { target, change: .Off })
+        assert off.output_ceilings == before
+    }
+    let (patch, _) = mk_run(show, .Ceiling { target: co_target("patch")?, change: .Off })
+    assert patch.output_ceilings.len() == before.len() + 1
+    // Only an input of the show can be named.
+    assert mixer_plan(.Ceiling { target: co_target("omt:99")?, change: .Limit { millidb: -3_000 } }, show) is .Err(_)
+}
+
+test "ceiling off: an input that OMT publishes takes its own row and never that of its kind" {
+    let show = freemix.engine.ShowState.demo()
+    let (all, _) = mk_run(show, .Ceiling { target: co_target("omt")?, change: .Limit { millidb: -1_000 } })
+    assert freemix.model.ceiling_of(all.output_ceilings, .Omt, 0) == .Some(-1_000) && freemix.model.own_ceiling_of(all.output_ceilings, .Omt, 1).is_none()
+    let (one, _) = mk_run(all, .Ceiling { target: co_target("omt:1")?, change: .Limit { millidb: -6_000 } })
+    assert freemix.model.own_ceiling_of(one.output_ceilings, .Omt, 1) == .Some(-6_000) && freemix.model.own_ceiling_of(one.output_ceilings, .Omt, 2).is_none()
+    assert freemix.model.ceiling_of(one.output_ceilings, .Omt, 0) == .Some(-1_000)
+}

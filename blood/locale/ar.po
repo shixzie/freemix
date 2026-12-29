@@ -10659,17 +10659,17 @@ msgctxt "cli.ca61f460b935"
 msgid "transition says how one item comes in; list goes back to the list's own. select cues an item now and needs an Operator token."
 msgstr "‏transition يحدد كيف يدخل عنصر واحد؛ list يعيد انتقال القائمة. select يجهّز عنصرًا الآن ويحتاج إلى رمز Operator."
 
-msgctxt "cli.68f9333431be"
-msgid "OUTPUT = stream|stream:ID|recording|recording:1|recording:2|iso|iso:INPUT|replay|headphones|patch|omt|cards|virtual|intercom|returns. replay is exported and live-delay clips, headphones and patch are the daemon's sound devices, cards are video cards and named video outputs, virtual is the virtual cameras' sound, returns go to guests, telephones and capture nodes; follow gives one output its kind's limit again."
-msgstr "OUTPUT = stream|stream:ID|recording|recording:1|recording:2|iso|iso:INPUT|replay|headphones|patch|omt|cards|virtual|intercom|returns. replay هي المقاطع المصدّرة ومقاطع التأخير المباشر، وheadphones وpatch هما جهازا الصوت في الخادم، وcards هي بطاقات الفيديو ومخارج الفيديو المسمّاة، وvirtual هو صوت الكاميرات الافتراضية، وreturns يذهب إلى الضيوف والهواتف وعُقد الالتقاط؛ وfollow يعيد إلى مخرج واحد حدّ نوعه."
+msgctxt "cli.97c7abb35b0c"
+msgid "OUTPUT = stream|stream:ID|recording|recording:1|recording:2|iso|iso:INPUT|replay|headphones|patch|omt|omt:INPUT|cards|virtual|intercom|returns. replay is exported and live-delay clips, headphones and patch are the daemon's sound devices, cards are video cards and named video outputs, virtual is the virtual cameras' sound, omt:INPUT is an input that OMT publishes, which omt leaves alone, returns go to guests, telephones and capture nodes; follow gives one output its kind's limit again."
+msgstr "OUTPUT = stream|stream:ID|recording|recording:1|recording:2|iso|iso:INPUT|replay|headphones|patch|omt|omt:INPUT|cards|virtual|intercom|returns. replay هي المقاطع المصدّرة ومقاطع التأخير المباشر، وheadphones وpatch هما جهازا الصوت في الخادم، وcards هي بطاقات الفيديو ومخارج الفيديو المسمّاة، وvirtual هو صوت الكاميرات الافتراضية، وomt:INPUT هو إدخال ينشره OMT ولا يشمله omt، وreturns يذهب إلى الضيوف والهواتف وعُقد الالتقاط؛ وfollow يعيد إلى مخرج واحد حدّ نوعه."
 
-msgctxt "cli.a9bb8cd8ca2c"
-msgid "No true peak of the output's sound goes over it, before the codec or on the sound device, from the next start of freemixd. off lets every peak pass; all but the codecs and OMT then cut at full scale. omt, cards, virtual, intercom and returns are 1.5 ms later with a limit. A running show: remote mixer ceiling. A new show has -1 dBTP; ISO recordings, intercom and returns have none."
-msgstr "لا تتجاوزه أي ذروة حقيقية في صوت المخرج، قبل الترميز أو في جهاز الصوت، ابتداءً من التشغيل التالي لـ freemixd. وoff يترك كل الذروات تمر، وعندها يقطع كل ما عدا الترميز وOMT عند أقصى مستوى رقمي. ومع وجود حدّ يتأخر omt وcards وvirtual وintercom وreturns بمقدار 1.5 مللي ثانية. لعرض قيد التشغيل: remote mixer ceiling. للعرض الجديد ‎-1 dBTP، ولا حدّ لتسجيلات ISO ولا لـ intercom وreturns."
+msgctxt "cli.cbb6448e3fcb"
+msgid "No true peak of the output's sound goes over it, before the codec or on the sound device, from the next start of freemixd. off lets every peak pass; all but the codecs and OMT then cut at full scale. omt, cards, virtual, intercom and returns are 1.5 ms later with a limit. A running show: remote mixer ceiling. A new show has -1 dBTP; ISO recordings, published inputs, intercom and returns have none."
+msgstr "لا تتجاوزه أي ذروة حقيقية في صوت المخرج، قبل الترميز أو في جهاز الصوت، ابتداءً من التشغيل التالي لـ freemixd. وoff يترك كل الذروات تمر، وعندها يقطع كل ما عدا الترميز وOMT عند أقصى مستوى رقمي. ومع وجود حدّ يتأخر omt وcards وvirtual وintercom وreturns بمقدار 1.5 مللي ثانية. لعرض قيد التشغيل: remote mixer ceiling. للعرض الجديد ‎-1 dBTP، ولا حدّ لتسجيلات ISO ولا للإدخالات المنشورة ولا لـ intercom وreturns."
 
-msgctxt "cli.1a84e72495f7"
-msgid "the output is stream, stream:ID, recording, recording:1, recording:2, iso, iso:INPUT, replay, headphones, patch, omt, cards, virtual, intercom or returns"
-msgstr "المخرج هو stream أو stream:ID أو recording أو recording:1 أو recording:2 أو iso أو iso:INPUT أو replay أو headphones أو patch أو omt أو cards أو virtual أو intercom أو returns"
+msgctxt "cli.89fa6c8cd2fe"
+msgid "the output is stream, stream:ID, recording, recording:1, recording:2, iso, iso:INPUT, replay, headphones, patch, omt, omt:INPUT, cards, virtual, intercom or returns"
+msgstr "المخرج هو stream أو stream:ID أو recording أو recording:1 أو recording:2 أو iso أو iso:INPUT أو replay أو headphones أو patch أو omt أو omt:INPUT أو cards أو virtual أو intercom أو returns"
 
 msgctxt "cli.6f2430dbf714"
 msgid "the limit is off, follow or -20 to 0 dBTP"
@@ -10722,6 +10722,10 @@ msgstr "الصوت المرتجع إلى الضيوف والهواتف والع�
 msgctxt "web.21e013d129ff"
 msgid "ISO of input"
 msgstr "تسجيل ISO للإدخال"
+
+msgctxt "web.df5b436a36d9"
+msgid "OMT source of input"
+msgstr "مصدر OMT للإدخال"
 
 msgctxt "web.b4dc66dde806"
 msgid "off"
