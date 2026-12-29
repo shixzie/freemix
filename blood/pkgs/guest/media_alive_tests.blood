@@ -1,0 +1,115 @@
+namespace freemix.guest
+
+// How long a guest stays whose page is silent. Test clock and the real lobby. No socket or device.
+
+/// Asks the producer's side, so nothing here is a sign of life.
+priv fn ma_here() -> bool needs { GuestLobby } fails { LobbyRefusal } {
+    GuestLobby.desk(lobby_operator_grants(), 0)?.people[0].connected
+}
+
+test "guest media: a guest whose sound arrives stays while the page is silent, and leaves 15 s after both" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        let g = MediaLinks.lines()[0].generation
+        // Twice as long as a silent page is waited for.
+        for seq in 1..31 {
+            lt_wait(1000)
+            assert ml_sound(key, seq, 960).is_none()
+        }
+        assert ma_here()? && lt_media(link.guest, g).is_none()
+        // The same connection is still theirs when the page comes back.
+        assert lt_poll(link).is_none()
+        lt_wait(1000)
+        assert ml_sound(key, 31, 960).is_none()
+        lt_wait(LOBBY_SILENCE_MS - 1)
+        assert ma_here()?
+        lt_wait(1)
+        assert !ma_here()?
+        assert lt_media(link.guest, g) == .Some(.StaleMedia)
+    } } }
+}
+
+test "guest media: a camera alone, or a shared screen alone, keeps its guest" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        for seq in 1..21 {
+            lt_wait(1000)
+            assert ml_picture(key, seq, ml_jpeg(64, 36)).is_none()
+        }
+        assert ma_here()?
+        let screen = LobbyAllows { screen: .Some(freemix.types.InputId { value: 20 }) }
+        assert lt_do(lobby, .Allow { guest: link.guest, allows: screen }).is_none()
+        for seq in 21..41 {
+            lt_wait(1000)
+            // As the worker asks for a guest without a microphone: this keeps the media link, not the seat.
+            assert ml_sound(key, seq, 0).is_none()
+            let term = MediaLinks.lines()[0].share_term
+            assert MediaLinks.receive_share(key, term, ml_jpeg(64, 36))?.share_in.is_some()
+        }
+        assert ma_here()?
+    } } }
+}
+
+test "guest media: what the show may not use keeps nobody" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        assert lt_do(lobby, .Allow { guest: link.guest, allows: LobbyAllows {} }).is_none()
+        // Neither empty requests nor sound and pictures without permission.
+        for seq in 1..15 {
+            lt_wait(1000)
+            assert ml_sound(key, seq, if seq % 2 == 0 { 0 } else { 960 }).is_none()
+            assert ml_picture(key, seq, if seq % 2 == 0 { [] } else { ml_jpeg(64, 36) }).is_none()
+        }
+        assert ma_here()?
+        lt_wait(1000)
+        assert ml_sound(key, 15, 960) == .Some(.StaleMedia)
+        assert !ma_here()?
+    } } }
+}
+
+test "guest media: sound from before a permission ended keeps nobody" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        let old = MediaLinks.lines()[0].audio_term
+        assert lt_do(lobby, .Allow { guest: link.guest, allows: LobbyAllows {} }).is_none()
+        assert lt_do(lobby, .Allow { guest: link.guest, allows: LobbyAllows { audio: true } }).is_none()
+        for seq in 1..15 {
+            lt_wait(1000)
+            let back = MediaLinks.receive_sound(key, MediaStamp { seq, term: old }, Vec.filled(960, 0.5f32))?
+            assert back.media.audio_in && back.media.audio_term != old
+        }
+        lt_wait(1000)
+        assert !ma_here()?
+    } } }
+}
+
+test "guest lobby: only the open path of the present connection keeps a guest, and brings nobody back" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, token) = lt_live(lobby, "Ana")?
+        let first = GuestLobby.ticket(link)?
+        let _ = GuestLobby.redeem(first.token)?
+        let second = GuestLobby.ticket(link)?
+        lt_wait(LOBBY_SILENCE_MS - 1)
+        // Over by the newer ticket, and not open yet.
+        GuestLobby.heard(link.guest, first.generation)
+        GuestLobby.heard(link.guest, second.generation)
+        assert ma_here()?
+        lt_wait(1)
+        assert !ma_here()?
+        let back = GuestLobby.connect(token)?
+        let third = GuestLobby.ticket(back)?
+        let _ = GuestLobby.redeem(third.token)?
+        lt_wait(LOBBY_SILENCE_MS - 1)
+        GuestLobby.heard(back.guest, third.generation)
+        lt_wait(LOBBY_SILENCE_MS - 1)
+        assert ma_here()?
+        lt_wait(1)
+        GuestLobby.heard(back.guest, third.generation)
+        assert !ma_here()?
+    } }
+}

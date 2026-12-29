@@ -21,7 +21,7 @@ pub const MAX_LOBBY_INVITE_MS: u64 = 86_400_000
 pub const MAX_LOBBY_PIN_FAILURES: u32 = 5
 /// How long a claim may be repeated when its answer was lost.
 pub const LOBBY_CLAIM_RETRY_MS: u64 = 60_000
-/// Silence after which a connection counts as lost.
+/// Silence after which a connection counts as lost: no request of the page, and no sound or picture that the show may use.
 pub const LOBBY_SILENCE_MS: u64 = 15_000
 /// How long a lost guest keeps the seat.
 pub const LOBBY_RECONNECT_MS: u64 = 60_000
