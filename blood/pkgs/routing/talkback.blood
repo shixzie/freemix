@@ -145,7 +145,8 @@ pub fn talk_board_text(status: freemix.protocol.TalkDeskStatus) -> str {
         if line.voice_late_ms is .Some(ms) { out.push(" voice_late=${ms}ms") }
         if line.voice_missing_s is .Some(s) { out.push(" voice_missing=${s}s") }
         if line.phone_silent_s is .Some(s) { out.push(" phone_silent=${s}s") }
-        if line.voice_warning() is .Some(why) { out.push(match why { .Missing => " warning=voice_missing", .Late => " warning=voice_late" }) }
+        if line.phone_ends_s is .Some(s) { out.push(" phone_ends=${s}s") }
+        if line.voice_warning() is .Some(why) { out.push(match why { .Missing => " warning=voice_missing", .Ending => " warning=phone_ending", .Late => " warning=voice_late" }) }
         out.push(" echo=${talk_health(line.echo)}\n")
     }
     for row in status.inputs {

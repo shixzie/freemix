@@ -74,7 +74,9 @@ test "guest media: a microphone that is on and gives nothing at all is told, and
         let (link, _, key) = ml_open(lobby, "Ana")?
         let line = MediaLinks.lines()[0]
         let g = line.generation
-        // Nobody has heard her yet, and she is waited for from the start.
+        // Nobody has heard her yet, and she has some time to find a way.
+        lt_wait(MEDIA_JOIN_MS)
+        assert MediaLinks.hear_voice(link.guest, g).gone_ms == 0
         lt_wait(700)
         assert MediaLinks.hear_voice(link.guest, g).gone_ms == 700
         mh_say(key, 1, 2_880)?
@@ -104,5 +106,32 @@ test "guest media: a microphone that is on and gives nothing at all is told, and
         assert lt_do(lobby, .Allow { guest: link.guest, allows: LobbyAllows { audio: true, video: true } }).is_none()
         lt_wait(400)
         assert MediaLinks.hear_voice(link.guest, g).gone_ms == 400
+    } } }
+}
+
+test "guest media: a microphone that the page no longer shares is not missed, though its report still says on" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        let g = MediaLinks.lines()[0].generation
+        mh_say(key, 1, 2_880)?
+        // The page says it with its next request, and goes on asking.
+        let _ = MediaLinks.receive_sound(key, MediaStamp { seq: 2, term: 1, cut: true }, [])?
+        for seq in 3..8 {
+            lt_wait(1_000)
+            mh_say(key, seq, 0)?
+            assert MediaLinks.lines()[0].audio_in && MediaLinks.hear_voice(link.guest, g).gone_ms == 0
+        }
+        // Sound in the new term: from here on it is missed again.
+        mh_say(key, 8, 2_880)?
+        lt_wait(2_500)
+        assert MediaLinks.hear_voice(link.guest, g).gone_ms == 2_500
+        // The same over WebRTC, which tells the lobby. This time a report says that the microphone is on.
+        GuestLobby.withdraw(link.guest, g, true, false)?
+        lt_wait(1_000)
+        assert MediaLinks.hear_voice(link.guest, g).gone_ms == 0
+        GuestLobby.report(link, lt_report(true, false))?
+        lt_wait(2_500)
+        assert MediaLinks.hear_voice(link.guest, g).gone_ms == 2_500
     } } }
 }

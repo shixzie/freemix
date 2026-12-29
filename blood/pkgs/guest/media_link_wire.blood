@@ -60,8 +60,12 @@ pub struct MediaStamp {
     /// tell: it makes up what is missing, or the microphone rests. Never read from the page.
     pub gone_ms: Option<u64> = .None
     /// Internal only. The microphone is a telephone's, which may send nothing while its owner says nothing.
-    pub phone: bool = false
+    pub phone: Option<MediaPhone> = .None
 }
+
+/// How long there was no sign of life from a caller, neither sound nor a report, and after how much of it the call ends.
+@derive(Copy, Eq, Show)
+pub struct MediaPhone { pub still_ms: u64, pub limit_ms: u64 }
 
 /// `None` for another format.
 pub fn media_request(body: [u8]) -> Option<MediaStamp> {

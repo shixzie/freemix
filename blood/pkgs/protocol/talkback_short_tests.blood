@@ -30,5 +30,7 @@ test "talkback desk: an operator is warned of a voice that is missing, and of on
     line.voice_late_ms = .None
     line.phone_silent_s = .Some(9)
     assert line.voice_warning().is_none() && std.json.encode(line).contains("\"phone_silent_s\":9")
+    line.phone_ends_s = .Some(30)
+    assert line.voice_warning() == .Some(.Ending)
     assert std.json.decode<TalkLine>(std.json.encode(line))? == line
 }

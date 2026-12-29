@@ -29,4 +29,7 @@ test "talkback board: a voice that is missing or very late is a warning, and a s
     status.lines[0].voice_missing_s = .None
     status.lines[0].phone_silent_s = .Some(5)
     assert talk_board_text(status).contains(" phone_silent=5s echo=")
+    status.lines[0].phone_silent_s = .Some(12)
+    status.lines[0].phone_ends_s = .Some(30)
+    assert talk_board_text(status).contains(" phone_silent=12s phone_ends=30s warning=phone_ending echo=")
 }

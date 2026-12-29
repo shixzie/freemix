@@ -14,6 +14,8 @@ priv struct TkWorld {
     /// Of a hundred: sound lost, and signalling lost.
     drop_sound: u64 = 0
     drop_signal: u64 = 0
+    /// The second side sends no sound, but still its reports.
+    still: bool = false
     noise: u64 = 88_172_645_463_325_252
     tcp: bool = false
     tls: bool = false
@@ -60,7 +62,7 @@ priv fn tk_post(mut w: TkWorld, side: u64, out: SipOut) {
         .Sound { place, rtcp, to, bytes } => {
             if w.raw.len() >= 50 { w.raw.drop_front(1) }
             if !rtcp { w.raw.push(bytes.clone()) }
-            if tk_chance(mut w, 100) < w.drop_sound || to.port() < TK_MEDIA { return }
+            if tk_chance(mut w, 100) < w.drop_sound || to.port() < TK_MEDIA || (w.still && side == 1 && !rtcp) { return }
             let slot = (to.port() - TK_MEDIA).to_u64()
             let from = tk_at(side).with_port(TK_MEDIA + place.to_u16() * 2 + if rtcp { 1u16 } else { 0u16 })
             w.air.push(TkFlight { due_ms: due, side: other, arrival: .Sound { place: slot / 2, rtcp: slot % 2 == 1, from, bytes: bytes.clone() } })
@@ -304,6 +306,24 @@ test "sip: a caller that vanishes is gone after the silence limit" {
     assert tk_state(w, 0) is .None && tk_has(w, 0, .Ended { id: here, why: .Lost })
     tk_run(mut w, 70_000)
     assert w.sides[0].status(0).remembered == 0
+}
+
+test "sip: a caller who sends no sound but still reports is kept, and one who does neither is gone" {
+    let w = tk_world()
+    let (here, _) = tk_call(mut w)
+    tk_run(mut w, 1_000)
+    w.still = true
+    tk_run(mut w, 100_000)
+    assert tk_state(w, 0) == .Some(.Talking)
+    assert (w.sides[0].gone_ms(here, w.now) ?? 0) > 95_000
+    let .Some((still, limit)) = w.sides[0].loss(here, w.now) else { assert false; return }
+    assert still < 10_000 && limit == 30_000
+    w.drop_sound = 100
+    tk_run(mut w, 20_000)
+    let .Some((longer, _)) = w.sides[0].loss(here, w.now) else { assert false; return }
+    assert longer >= 20_000 && tk_state(w, 0) == .Some(.Talking)
+    tk_run(mut w, 11_000)
+    assert tk_state(w, 0) is .None && tk_has(w, 0, .Ended { id: here, why: .Lost })
 }
 
 test "sip: over TCP nothing but the 200 is repeated, and every place says so" {

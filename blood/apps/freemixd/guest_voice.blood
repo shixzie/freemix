@@ -86,12 +86,22 @@ priv const VOICE_MISSING_MS: u64 = 2_000
 
 /// For how many whole seconds nothing at all has come from a microphone that is on, from 2 on.
 ///
-/// Such a guest is told from one who switched it off by the lobby alone, which makes `audio_in` false: the page says so in a
+/// Such a guest is told from one who switched it off by the lobby: the page says so with its sound at once, and in a
 /// report of its own, over HTTPS and WebRTC. A telephone has no such word. While its owner is silent or mutes it, it may
-/// send silence, or nothing at all, which looks like a dead line. So for a telephone the desk says it in words of its own,
-/// and warns of nothing. One on hold does not come here: the call says that.
+/// send silence, or nothing at all, which looks like a dead line. So for a telephone the desk says it in words of its own.
+/// One on hold does not come here: the call says that.
 priv fn guest_voice_missing(path: TalkPath) -> Option<u32> {
     if !path.audio_in || path.gone_ms < VOICE_MISSING_MS { .None } else { .Some((path.gone_ms / 1_000).to_u32()) }
+}
+
+priv const PHONE_WARNING_MS: u64 = 10_000
+
+/// After how many seconds without sound the call ends, once a telephone gave no sign of life for 10 s: neither sound nor
+/// one of the reports that many send every 5 s or so. Then this is the only notice before the caller is lost.
+priv fn guest_phone_ends(path: TalkPath) -> Option<u32> {
+    let .Some(phone) = path.phone else { return .None }
+    if guest_voice_missing(path).is_none() || phone.still_ms < PHONE_WARNING_MS { return .None }
+    .Some(((path.gone_ms + phone.limit_ms).saturating_sub(phone.still_ms) + 500).to_u32() / 1_000)
 }
 
 /// `before` are the connections of the last tick. One that is gone takes its

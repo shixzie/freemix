@@ -12,7 +12,7 @@ priv struct SipKey { info: bool, digit: str, at_ms: u64 }
 
 pub struct SipSetup {
     pub agent: SipConfig
-    /// A caller who should be sending and does not for this long is gone.
+    /// A caller who should be sending is gone after this long without sound and without a report.
     pub silence_ms: u64 = 30_000
     /// The same while they hold us, when they may be silent.
     pub held_ms: u64 = 600_000
@@ -257,9 +257,7 @@ pub fn SipSwitch.receive(mut s: SipSwitch, now_ms: u64, arrival: SipArrival) {
 
 pub fn SipSwitch.tick(mut s: SipSwitch, now_ms: u64) {
     for i in 0..s.legs.len() {
-        if !s.legs[i].quiet && s.legs[i].line.silent_ms(now_ms) > s.silence_ms { s.agent.lose(now_ms, s.legs[i].id) }
-        // Our own hold has no limit: the operator wanted it, and OPTIONS tells whether they are there.
-        else if s.legs[i].quiet && !s.legs[i].held && s.legs[i].line.quiet_ms(now_ms) > s.held_ms { s.agent.lose(now_ms, s.legs[i].id) }
+        if s.loss(s.legs[i].id, now_ms) is .Some((still, limit)) && still > limit { s.agent.lose(now_ms, s.legs[i].id) }
         for d in s.legs[i].line.sends(now_ms) { s.outs.push(.Sound { place: s.legs[i].place, rtcp: d.rtcp, to: d.to, bytes: d.bytes.clone() }) }
         let place = s.legs[i].place + s.places
         for l in mut s.legs[i].sight { for d in l.sends(now_ms) { s.outs.push(.Sound { place, rtcp: d.rtcp, to: d.to, bytes: d.bytes.clone() }) } }
@@ -313,6 +311,15 @@ pub fn SipSwitch.hear(mut s: SipSwitch, id: u64, frames: u64) -> Vec<f32> {
     let .Some(i) = leg_of(s, id) else { return [] }
     let out = s.legs[i].line.hear(frames)
     if leg_mute(s.legs[i]) { Vec.filled(out.len(), 0.0f32) } else { out }
+}
+
+/// How long there was no sign of life from this caller, and after how much of it the call ends. None where nothing is
+/// expected. Our own hold has no limit: the operator wanted it, and OPTIONS tells whether they are there.
+pub fn SipSwitch.loss(s: SipSwitch, id: u64, now_ms: u64) -> Option<(u64, u64)> {
+    let .Some(i) = leg_of(s, id) else { return .None }
+    let still = s.legs[i].line.still_ms(now_ms)
+    if s.legs[i].quiet { return if s.legs[i].held { .None } else { .Some((still, s.held_ms)) } }
+    if s.legs[i].line.media().sends { .Some((still, s.silence_ms)) } else { .None }
 }
 
 /// How long nothing has come from this caller, who should be sending. None while the call is on hold or they do not send,

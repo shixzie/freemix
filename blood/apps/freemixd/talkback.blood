@@ -39,7 +39,7 @@ priv struct TalkPath {
     generation: u64
     audio_in: bool
     /// The microphone is a telephone's.
-    phone: bool = false
+    phone: Option<freemix.guest.MediaPhone> = .None
     /// The `audio_term` that the sound in `voice` was sent in.
     term: u64
     voice: freemix.audio.SourceSyncState
