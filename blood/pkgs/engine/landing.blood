@@ -1,0 +1,25 @@
+namespace freemix.engine
+
+// A command that a slow disk has kept is made a second time, on the show as it is when its record is written. The disk
+// has it, so it is not refused any more. Of a command that holds several parts (a cue, a shortcut, a part of a script)
+// each part that the show refuses now is left out, and the others are carried out: the same part was accepted when it was
+// sent, so only what ended or changed meanwhile can refuse it. `ShowState.landing` says that such a command is being made.
+
+/// The show and its events before a part.
+priv struct PartStart {
+    show: ShowState
+    told: u64
+}
+
+/// What `leave_part_out` goes back to. None, and without a copy of the show, when a refusal is for the whole command.
+priv fn part_start(show: ShowState, events: Vec<EngineEvent>) -> Option<PartStart> {
+    if show.landing { .Some(PartStart { show: show.clone(), told: events.len() }) } else { .None }
+}
+
+/// Takes a refused part back. False: this is no landing, and the whole command is refused.
+priv fn leave_part_out(mut show: ShowState, mut events: Vec<EngineEvent>, start: Option<PartStart>) -> bool {
+    let .Some(before) = start else { return false }
+    show = before.show.clone()
+    events.truncate(before.told)
+    true
+}

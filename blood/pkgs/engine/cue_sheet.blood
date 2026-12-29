@@ -480,7 +480,12 @@ priv fn cue_run_firing(mut run: CueRun, list: u64, firing: freemix.automation.Cu
                 why: reject_conflict("cue", "cue_budget", "the cue runs too many actions on one frame") })
         }
         run.used += 1
-        if cue_run_action(mut run, list, fired) is .Err(why) { return .Err(CueStop { why, cue: fired.cue, step: fired.step }) }
+        // At a landing the disk has the list past this step. A step that is refused now is left out and the list goes on.
+        let before: Option<CueRun> = if run.show.landing { .Some(run.clone()) } else { .None }
+        if cue_run_action(mut run, list, fired) is .Err(why) {
+            let .Some(kept) = before else { return .Err(CueStop { why, cue: fired.cue, step: fired.step }) }
+            run = kept.clone()
+        }
     }
     for cue in firing.fired { run.events.push(.CueFired { list, cue }) }
     run.events.push(.CueStateChanged { list })

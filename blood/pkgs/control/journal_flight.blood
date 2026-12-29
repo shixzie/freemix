@@ -222,18 +222,49 @@ priv fn landing_plan(core: ControlCore, flight: JournalFlight) -> ControlCommand
     match take_input_plan(input, kind, duration_frames, keep_preview, show) { .Ok(plan) => plan, .Err(_) => flight.plan.clone() }
 }
 
+/// Whether a landing is one act that is carried out whole or not at all. The steps of a named take are: Preview must not
+/// move for a cut that does not come. So is a timed cue step or a part of a script that the record itself says has failed:
+/// it fails here too, and only what the disk has as carried out goes on without the part that is refused now.
+priv fn lands_whole(core: ControlCore, flight: JournalFlight) -> bool {
+    match flight.cmd.origin {
+        .Peer(.TakeInput { .. }) | .SurfaceTake(_) => true,
+        .ScriptClock(_) => flight.draft.prepared.events().any { event => event.payload is .ScriptFault { .. } },
+        .CueClock { list, .. } => {
+            let show = freemix.engine.authority_show_view(core.engine)
+            let made = flight.draft.prepared.draft_view()
+            let (.Some(now), .Some(then)) = (show.cue_list_index(list), made.cue_list_index(list)) else { return false }
+            made.cues[then].state.fault.is_some() && made.cues[then].state.fault != show.cues[now].state.fault
+        },
+        _ => false,
+    }
+}
+
+/// For a command of which the show takes nothing any more: what it asked for is there already, or its moment is over. The
+/// disk has it, so it keeps its receipt, its revision and its events, told of the show as it is, and the show stays so.
+/// The first draft holds the whole show of the moment at which the command was sent, so that never comes back.
+priv fn kept_draft(core: ControlCore, flight: JournalFlight) -> PlanDraft {
+    let .Some(prepared) = freemix.engine.keep_show(core.engine, flight.draft.prepared) else { return flight.draft.clone() }
+    let first = flight.draft
+    // It has room for them, because the first draft had.
+    let told = plain_batch(core, prepared.draft_view(), prepared.events(), first.revision, flight.cmd.actor)
+    // An earlier beat launch is told with the next revision, unless the first draft's own events have it.
+    let (batch, tells_beat) = match told { .Ok(fresh) => (fresh.clone(), false), .Err(_) => (first.batch.clone(), first.tells_beat) }
+    PlanDraft { prepared: move prepared, project: first.project.clone(), batch: move batch, revision: first.revision,
+        target_frame: first.target_frame, audit: first.audit.clone(), group: first.group.clone(), tells_beat }
+}
+
 /// The disk has this one. `last` if it has nothing after it.
 priv fn land_flight(mut core: ControlCore, root: str, flight: JournalFlight, record: freemix.persistence.JournalMutation, last: bool)
     -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence } {
     let now = core.now_ms
     if flight.release is .Some(release) { land_script_release(mut core, release) }
     // The show went on while the disk was busy. Make the same command again on the show as it is, for the frame
-    // it was sent at. The disk has it, so a refusal now cannot undo it: then the first draft stands.
+    // it was sent at. The disk has it, so a refusal now cannot undo it: what is refused is left out.
     let plan = landing_plan(core, flight)
-    let again = draft_plan(mut core, flight.cmd, plan, flight.now_ms)
+    let again = draft_plan(mut core, flight.cmd, plan, flight.now_ms, !lands_whole(core, flight))
     core.now_ms = now
     keep_append(mut core, root, flight.draft.project, record, now, last)
-    let draft = match again { .Ok(fresh) => move fresh, .Err(_) => flight.draft.clone() }
+    let draft = match again { .Ok(fresh) => move fresh, .Err(_) => kept_draft(core, flight) }
     let answer = publish_plan(mut core, flight.cmd, plan, move draft, now)
     if answer is .Accepted { .. } && flight.sender is .Some(sender) { grant_to_sender(mut core, sender) }
     answer

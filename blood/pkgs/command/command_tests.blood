@@ -1083,3 +1083,48 @@ test "runtime update changes state without advancing durable counters" {
     assert commands.revision() == Revision.new(0)
     assert commands.event_sequence() == EventSequence.new(0)
 }
+
+test "a batch that is on the disk already leaves out what is rejected now, and is rejected when nothing is left" {
+    let commands: CommandState<TestState, Vec<i32>> =
+        CommandState.new(TestState { value: 5 }, StateEpoch.new(1))
+    let mixed: Vec<BatchCommand> = [BatchCommand.FailAfterSetting(13), BatchCommand.Set(8), BatchCommand.FailAfterSetting(21)].to_vec()
+    let some: PrepareOutcome<TestState, Vec<i32>, TestEvent> =
+        commands.prepare_transaction(tx_envelope("some", move mixed)?, 0, { state, command => prepare_batch(state, command) }, true)
+    let prepared = some.prepared().get()?
+    // Neither the value nor the event of a rejected one stays.
+    assert prepared.draft().value == 8 && prepared.event_count() == 2
+    let wanted: Vec<i32> = [8i32].to_vec()
+    assert prepared.receipt().accepted().get()?.result == wanted
+    let rejected: Vec<BatchCommand> = [BatchCommand.FailAfterSetting(13), BatchCommand.FailAfterSetting(21)].to_vec()
+    let none: PrepareOutcome<TestState, Vec<i32>, TestEvent> =
+        commands.prepare_transaction(tx_envelope("none", move rejected)?, 0, { state, command => prepare_batch(state, command) }, true)
+    let nothing = none.prepared().get()?
+    assert nothing.draft().value == 5 && nothing.event_count() == 0
+    assert nothing.receipt().rejected().get()?.rejection.code == RejectionCode.Conflict
+}
+
+test "a decision that keeps the state has its own receipt and events under the next revision, and goes stale like any other" {
+    let commands: CommandState<TestState, i32> =
+        CommandState.new(TestState { value: 1 }, StateEpoch.new(4))
+    let first: PrepareOutcome<TestState, i32, TestEvent> = commands.prepare(envelope("first", 2), 0, { state, value => set_value(state, value) })
+    let made = first.prepared().get()?
+    // The state went on by itself in the meantime.
+    commands.runtime_update { mut state => state.value = 7 }
+    let kept = commands.keep_state(made).get()?
+    assert kept.draft().value == 7 && kept.receipt() == made.receipt() && kept.events() == made.events()
+    let other = commands.keep_state(made).get()?
+    let applied: ApplyOutcome<i32, TestEvent> = commands.commit(kept)?
+    assert applied.events.len() == 2 && !applied.replayed
+    assert commands.state().value == 7 && commands.revision() == Revision.new(1) && commands.event_sequence() == EventSequence.new(2)
+    // Made again after another commit it follows that one; the older one is refused.
+    let after: PrepareOutcome<TestState, i32, TestEvent> = commands.prepare(envelope("second", 9), 0, { state, value => set_value(state, value) })
+    let _second: ApplyOutcome<i32, TestEvent> = commands.commit(after.prepared().get()?)?
+    let again = commands.keep_state(made).get()?
+    assert again.events()[0].sequence == EventSequence.new(5) && again.base_revision() == Revision.new(2)
+    // The same key has its receipt already.
+    let replay: ApplyOutcome<i32, TestEvent> = commands.commit(other)?
+    assert replay.replayed && commands.state().value == 9
+    // What was rejected is not kept.
+    let refused: PrepareOutcome<TestState, i32, TestEvent> = commands.prepare(envelope("same", 9), 0, { state, value => set_value(state, value) })
+    assert commands.keep_state(refused.prepared().get()?).is_none()
+}

@@ -182,7 +182,8 @@ priv fn apply_script_action(mut show: ShowState, action: freemix.script.ScriptAc
 }
 
 /// Applies `actions` sequentially against a cloned draft with the per-tick
-/// action budget. The first refused command stops the batch and is reported.
+/// action budget. The first refused command stops the batch and is reported,
+/// but at a landing it is left out.
 pub fn apply_script_action_batch(
     mut show: ShowState,
     _run: u64,
@@ -202,12 +203,15 @@ pub fn apply_script_action_batch(
             })
             break
         }
+        let start = part_start(show, events)
         match apply_script_action(mut show, action, frame, mut events) {
             .Ok(_) => {
                 applied += 1
                 show.action_budget_used += 1
             }
             .Err(rejection) => {
+                // The disk has this part as carried out, so the script goes on.
+                if leave_part_out(mut show, mut events, start) { continue }
                 failure = .Some(rejection.message.clone())
                 break
             }

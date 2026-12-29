@@ -1,0 +1,349 @@
+namespace freemix.control
+
+// What the show does with a command that a slow disk has taken and that the show refuses by then. Each show is held against
+// a twin that never got the command and had the same pictures. `jf_`, `tk_`, `cw_`, `sq_`, `sp_` and `pc_` are in other tests.
+
+/// The title of `tk_show` (input 2) is on channel 1 and plays its outro of `out_ms`; input 4 is fading out of channel 2.
+priv fn lrf_show(lists: Vec<Vec<freemix.model.Cue>> = [], out_ms: u64 = 100) -> freemix.engine.ShowState {
+    let show = tk_show()
+    let saved: Vec<freemix.model.CueList> = []
+    for i in 0..lists.len() { saved.push(freemix.model.CueList { id: i + 1, name: "List ${i + 1}", cues: lists[i].clone() }) }
+    show.cues = freemix.engine.restore_cue_sheets(show, saved, [])
+    show.titles[0].runtime.playback.out_duration_ms = out_ms
+    let steps: [freemix.engine.EngineCommand] = [
+        .TitleTake { input: tk_input(2), channel: 1 },
+        .TakeOverlay { channel: 2, source: tk_input(4) },
+        .ConfigureOverlayTransition { channel: 2, transition: .Fade, duration_frames: 3 },
+        .OverlayDesk { edit: freemix.engine.OverlayDeskEdit { channel: 2, change: .Off { cut: false } } },
+        .TitleAnimate { input: tk_input(2), out: true },
+    ]
+    for i in 0..steps.len {
+        let out = freemix.engine.step(show, steps[i])
+        std.test.assert_eq_str("step ${i} at the start", if out.rejection() is .Some(why) { why.message } else { "" }, "")
+        show = out.show
+    }
+    show
+}
+
+/// What moves one step a picture, so that an older show can be seen: a wipe, a stinger that cuts at its third picture, or a
+/// fade to black. None of them needs a command to end.
+@derive(Copy, Eq)
+priv enum LrfMove { Wipe, Stinger, Black }
+
+priv fn lrf_moving(show: freemix.engine.ShowState, how: LrfMove) -> freemix.engine.ShowState {
+    let next = show.clone()
+    let (from, to) = (freemix.switcher.MixSource.Input(tk_input(1)), freemix.switcher.MixSource.Input(tk_input(3)))
+    match how {
+        .Wipe => next.switcher.mixes[0].transition = .Some(freemix.switcher.TransitionRun.for_mix(.Wipe, from, to, 9)),
+        .Stinger => next.switcher.mixes[0].transition = .Some(freemix.switcher.TransitionRun.for_stinger(1, from, to, 8, 3)),
+        .Black => {
+            let out = freemix.engine.step(next, .SetFadeToBlack { active: true, duration_frames: 9 })
+            assert out.accepted()
+            next = out.show
+        },
+    }
+    next
+}
+
+priv fn lrf_core(show: freemix.engine.ShowState, config: ControlConfig) -> ControlCore fails { freemix.model.ModelError } {
+    ControlCore.new(show, project_from_show(pc_new_project()?, show), config)
+}
+
+/// Sends engine commands as one command of a console. Its payload stands only for the journal's words.
+priv fn lrf_send(mut core: ControlCore, key: str, commands: Vec<freemix.engine.EngineCommand>)
+    -> Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError> needs { freemix.persistence.ProjectPersistence } {
+    let intent = Submission { id: key.clone(), idempotency_key: key.clone(), expected_revision: .None, origin: .Peer(.Cut) }
+    let now = core.now_ms
+    try submit_plan(mut core, intent, ControlCommandPlan { commands: commands.clone() }, now)
+}
+
+priv fn lrf_ticks(mut core: ControlCore, from: u64, to: u64) needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    for frame in from..=to { let _ = tick_control(mut core, frame, frame * 33) }
+}
+
+priv fn lrf_code(answer: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>) -> str {
+    match answer {
+        .Ok(.Accepted { revision, .. }) => "accepted at ${revision}",
+        .Ok(.Rejected { code, message, .. }) => "refused: ${code}, ${message}",
+        .Err(.Pending) => "still waiting",
+        .Err(why) => authority_error_words(why),
+    }
+}
+
+/// What differs between two shows of what the audience sees, in words; "" when nothing of the show does.
+priv fn lrf_differs(shown: freemix.engine.ShowState, wanted: freemix.engine.ShowState) -> str {
+    if shown == wanted { return "" }
+    let out: Vec<str> = []
+    if shown.current_frame != wanted.current_frame { out.push("frame ${shown.current_frame}, not ${wanted.current_frame}") }
+    if shown.switcher.mixes[0] != wanted.switcher.mixes[0] { out.push("the mix") }
+    if shown.switcher.overlays != wanted.switcher.overlays { out.push("the overlays") }
+    if shown.titles != wanted.titles { out.push("the titles") }
+    if shown.clocks != wanted.clocks { out.push("the clocks") }
+    if out.is_empty() { out.push("something else") }
+    std.text.join(out, ", ")
+}
+
+/// Sends `commands` on a disk that has them only after `waited` pictures, when the show refuses them. What went wrong, or "".
+priv fn lrf_nothing_left(start: freemix.engine.ShowState, commands: Vec<freemix.engine.EngineCommand>, waited: u64) -> str
+    fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    provide { SlowDisk } {
+        let config = jf_config()
+        let core = lrf_core(start, config)?
+        let twin = lrf_core(start, ControlConfig.demo())?
+        let _ = save_control_project(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        let sent = lrf_send(mut core, "door", commands)
+        if !(sent is .Err(.Pending)) { freemix.persistence.JournalLane.close(); return "sent: ${lrf_code(sent)}" }
+        lrf_ticks(mut core, 1, waited)
+        lrf_ticks(mut twin, 1, waited)
+        // Without this the case would prove nothing.
+        let now = freemix.engine.authority_show_view(core.engine)
+        let refused = !commands.is_empty() && commands.all { command => !freemix.engine.step(now, command).accepted() }
+        jf_disk(mut disk, 1)
+        core.land_journal(0)
+        let told = lrf_code(lrf_send(mut core, "door", commands))
+        let landed = lrf_differs(core.show(), twin.show())
+        lrf_ticks(mut core, waited + 1, waited + 15)
+        lrf_ticks(mut twin, waited + 1, waited + 15)
+        let ended = lrf_differs(core.show(), twin.show())
+        let batches = core.batches.len()
+        freemix.persistence.JournalLane.close()
+        let wrong: Vec<str> = []
+        if !refused { wrong.push("the show still takes the command, so nothing was tried") }
+        if told != "accepted at 1" { wrong.push("told ${told}") }
+        if !landed.is_empty() { wrong.push("landed with another show: ${landed}") }
+        if !ended.is_empty() { wrong.push("ended with another show: ${ended}") }
+        if batches != 1 || core.revision() != 1 { wrong.push("${batches} batches, revision ${core.revision()}") }
+        std.text.join(wrong, "; ")
+    }
+}
+
+priv fn lrf_off() -> freemix.engine.EngineCommand { .TitleOffAir { input: tk_input(2) } }
+priv fn lrf_mute(input: u64) -> freemix.engine.EngineCommand { .SetStripMute { input: tk_input(input), muted: true } }
+priv fn lrf_muted(core: ControlCore, input: u64) -> bool { core.show().inputs[input - 1].strip.muted }
+
+test "landing refused: a wipe, a stinger and a fade to black go on where they are when a title that is off already lands" {
+    // After 5 pictures they still run, after 14 they have ended.
+    for (name, how) in [("wipe", LrfMove.Wipe), ("stinger", LrfMove.Stinger), ("fade to black", LrfMove.Black)] {
+        for waited in [5u64, 14] {
+            let said = lrf_nothing_left(lrf_moving(lrf_show(), how), [lrf_off()], waited)?
+            std.test.assert_eq_str("${name} after ${waited}", said, "")
+        }
+    }
+}
+
+test "landing refused: an overlay's new picture and a hard off are left out when the channel has gone off by itself" {
+    let show = lrf_moving(lrf_show(), .Wipe)
+    let source = freemix.engine.OverlayDeskSource { input: tk_input(4), generation: show.inputs[3].generation }
+    let update = freemix.engine.EngineCommand.OverlayDesk { edit: freemix.engine.OverlayDeskEdit { channel: 1, change: .Update { source } } }
+    std.test.assert_eq_str("new picture", lrf_nothing_left(show, [update], 6)?, "")
+    let cut = freemix.engine.EngineCommand.OverlayDesk { edit: freemix.engine.OverlayDeskEdit { channel: 2, change: .Off { cut: true } } }
+    std.test.assert_eq_str("hard off", lrf_nothing_left(show, [cut], 6)?, "")
+}
+
+test "landing refused: the start of a timer that has just run out leaves it at its end" {
+    let show = lrf_moving(lrf_show(), .Wipe)
+    show.clocks = freemix.engine.restore_production_clocks(
+        [freemix.model.ProductionClock { id: 1, name: "T", kind: .ShowElapsed }],
+        [freemix.model.ProductionClockSetup { clock: 1, direction: .Down, preset_ms: 100 }])
+    let start = freemix.engine.EngineCommand.ControlClock { name: "T", operation: .Start }
+    let running = freemix.engine.step(show, start)
+    assert running.accepted()
+    std.test.assert_eq_str("timer", lrf_nothing_left(running.show, [start], 6)?, "")
+}
+
+/// Sends `commands`, of which the show can only take the muting of input 1 by the time the disk has them. The show must then
+/// be the twin's with that alone, and the project that a restart opens must be the one that the show goes on from.
+priv fn lrf_part_left(start: freemix.engine.ShowState, commands: Vec<freemix.engine.EngineCommand>) -> str
+    fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    provide { SlowDisk } {
+        let config = jf_config()
+        let core = lrf_core(start, config)?
+        let twin = lrf_core(start, ControlConfig.demo())?
+        let _ = save_control_project(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        let sent = lrf_send(mut core, "door", commands)
+        if !(sent is .Err(.Pending)) { freemix.persistence.JournalLane.close(); return "sent: ${lrf_code(sent)}" }
+        lrf_ticks(mut core, 1, 6)
+        lrf_ticks(mut twin, 1, 6)
+        jf_disk(mut disk, 1)
+        core.land_journal(0)
+        let wrong: Vec<str> = []
+        let told = lrf_code(lrf_send(mut core, "door", commands))
+        if told != "accepted at 1" { wrong.push("told ${told}") }
+        if !lrf_muted(core, 1) { wrong.push("input 1 is not muted") }
+        let (now, still) = (core.show(), twin.show())
+        if now.current_frame != still.current_frame || now.switcher != still.switcher || now.titles != still.titles {
+            wrong.push("another show: ${lrf_differs(now, still)}")
+        }
+        // The next command writes the show as it is, and nothing old over the project.
+        if !(lrf_send(mut core, "next", [lrf_mute(3)]) is .Err(.Pending)) { wrong.push("the next command found no place") }
+        jf_disk(mut disk, 1)
+        core.land_journal(0)
+        if !(lrf_muted(core, 1) && lrf_muted(core, 3)) || core.revision() != 2 { wrong.push("after the next command: revision ${core.revision()}") }
+        let back = jf_after_crash(config)?
+        if back.project_template != core.project_template || back.revision() != 2 { wrong.push("a restart opens another project") }
+        if !(back.show().inputs[0].strip.muted && back.show().inputs[2].strip.muted) { wrong.push("a restart has lost a mute") }
+        freemix.persistence.JournalLane.close()
+        std.text.join(wrong, "; ")
+    }
+}
+
+test "landing refused: a cue GO, a shortcut and a command of two parts carry out what still can be done" {
+    let both: Vec<freemix.model.CueAction> = [.TitleOff { input: cw_fix(2) }, .AudioMute { input: cw_fix(1), muted: true }]
+    let show = lrf_moving(lrf_show([[cw_cue(1, both), cw_cue(2, [.AudioMute { input: cw_fix(4), muted: true }])]]), .Wipe)
+    sq_add(mut show, sq_steps(both))
+    let go = freemix.engine.EngineCommand.CueControl { list: 1, operation: .Go { cue: .None }, frame: 0 }
+    std.test.assert_eq_str("cue", lrf_part_left(show, [go])?, "")
+    std.test.assert_eq_str("shortcut", lrf_part_left(show, [.FireShortcut { shortcut: 1, frame: 0 }])?, "")
+    std.test.assert_eq_str("two parts", lrf_part_left(show, [lrf_off(), lrf_mute(1)])?, "")
+    std.test.assert_eq_str("two parts, the refused one last", lrf_part_left(show, [lrf_mute(1), lrf_off()])?, "")
+}
+
+test "landing refused: a cue GO that has lost a step stands at the next cue, and the next GO does not repeat it" {
+    provide { SlowDisk } {
+        let both: Vec<freemix.model.CueAction> = [.TitleOff { input: cw_fix(2) }, .AudioMute { input: cw_fix(1), muted: true }]
+        let core = lrf_core(lrf_show([[cw_cue(1, both), cw_cue(2, [.AudioMute { input: cw_fix(4), muted: true }])]]), jf_config())?
+        let _ = save_control_project(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        for (key, frame) in [("first", 0u64), ("second", 7)] {
+            assert lrf_send(mut core, key, [.CueControl { list: 1, operation: .Go { cue: .None }, frame }]) is .Err(.Pending)
+            lrf_ticks(mut core, frame + 1, frame + 6)
+            jf_disk(mut disk, 1)
+            core.land_journal(0)
+            assert core.show().cues[0].state.fault.is_none()
+            assert lrf_muted(core, 1) && lrf_muted(core, 4) == (key == "second")
+        }
+        assert core.revision() == 2
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+/// A list that waits one picture, puts the title off with input 1 muted, waits and mutes input 3. The disk has the timed step
+/// only after the outro, if `late`; the title is off before the step is made at all otherwise.
+priv fn lrf_timed_cue(late: bool) -> (str, bool, bool) fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    provide { SlowDisk } {
+        let steps: Vec<freemix.model.CueAction> = [.Wait { frames: 1 }, .TitleOff { input: cw_fix(2) }, .AudioMute { input: cw_fix(1), muted: true },
+            .Wait { frames: 2 }, .AudioMute { input: cw_fix(3), muted: true }]
+        // 300 ms are 9 pictures.
+        let core = lrf_core(lrf_show([[cw_cue(1, steps)]], if late { 300 } else { 33 }), jf_config())?
+        let _ = save_control_project(mut core)?
+        let begin = if late { 0u64 } else { 4 }
+        lrf_ticks(mut core, 1, begin)
+        assert lrf_send(mut core, "go", [.CueControl { list: 1, operation: .Go { cue: .None }, frame: begin }]) is .Ok(.Accepted { .. })
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        lrf_ticks(mut core, begin + 1, begin + 14)
+        assert core.revision() == 1
+        for round in 0u64..4 {
+            jf_disk(mut disk, if core.append_under_way() { 1 } else { 0 })
+            lrf_ticks(mut core, begin + 15 + round * 3, begin + 17 + round * 3)
+        }
+        freemix.persistence.JournalLane.close()
+        (if core.show().cues[0].state.fault.is_some() { "stopped" } else { "went on" }, lrf_muted(core, 1), lrf_muted(core, 3))
+    }
+}
+
+test "landing refused: a timed cue step that the disk has carried out does not stop its list, and one that failed does" {
+    let (late, first, last) = lrf_timed_cue(true)?
+    std.test.assert_eq_str("a step refused at the landing", "${late} ${first} ${last}", "went on true true")
+    // The title was off when the step was due, so the record says that the list has stopped.
+    let (failed, none, never) = lrf_timed_cue(false)?
+    std.test.assert_eq_str("a step refused when it was due", "${failed} ${none} ${never}", "stopped false false")
+}
+
+/// The same for a script. A run that failed is gone at once, so only what it did is looked at.
+priv fn lrf_script(late: bool) -> (bool, bool) needs { std.test.Asserts } fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, std.sys.Clock.Live, freemix.persistence.JournalLane.Live } {
+        let core = lrf_core(lrf_show([], if late { 300 } else { 33 }), jf_config())?
+        let _ = save_control_project(mut core)?
+        let begin = if late { 0u64 } else { 4 }
+        lrf_ticks(mut core, 1, begin)
+        sp_start(mut core, 1, "title_off 2\nmute 1\nwait 2\nmute 3\n")?
+        let base = core.revision()
+        provide { freemix.persistence.ProjectPersistence.Behind } {
+            let disk = freemix.persistence.JournalWriter.new()
+            freemix.persistence.JournalLane.begin()
+            lrf_ticks(mut core, begin + 1, begin + 14)
+            assert core.revision() == base && core.journal_busy()
+            for round in 0u64..4 {
+                jf_disk(mut disk, if core.append_under_way() { 1 } else { 0 })
+                lrf_ticks(mut core, begin + 15 + round * 3, begin + 17 + round * 3)
+            }
+            freemix.persistence.JournalLane.close()
+            (lrf_muted(core, 1), lrf_muted(core, 3))
+        }
+    }
+}
+
+test "landing refused: a part of a script that the disk has carried out does not stop its script, and one that failed does" {
+    let (first, last) = lrf_script(true)?
+    std.test.assert_eq_str("a part refused at the landing", "${first} ${last}", "true true")
+    let (none, never) = lrf_script(false)?
+    std.test.assert_eq_str("a part refused when it was due", "${none} ${never}", "false false")
+}
+
+test "landing refused: commands that went to the writer together land in order when the first is refused" {
+    provide { SlowDisk } {
+        let config = jf_config()
+        let start = lrf_moving(lrf_show(), .Wipe)
+        let core = lrf_core(start, config)?
+        let twin = lrf_core(start, ControlConfig.demo())?
+        let _ = save_control_project(mut core)?
+        let disk = freemix.persistence.JournalWriter.new()
+        freemix.persistence.JournalLane.begin()
+        assert core.begin_together()
+        for (key, command) in [("off", lrf_off()), ("one", lrf_mute(1)), ("three", lrf_mute(3))] {
+            core.ahead_turn()
+            assert lrf_send(mut core, key, [command]) is .Err(.Pending)
+            core.ahead_turn()
+        }
+        core.end_together()
+        lrf_ticks(mut core, 1, 6)
+        lrf_ticks(mut twin, 1, 6)
+        jf_disk(mut disk, 1)
+        core.land_journal(0)
+        for (key, at) in [("off", 1u64), ("one", 2), ("three", 3)] {
+            std.test.assert_eq_str(key, lrf_code(lrf_send(mut core, key, [])), "accepted at ${at}")
+        }
+        assert core.revision() == 3 && core.batches.len() == 3 && lrf_muted(core, 1) && lrf_muted(core, 3)
+        assert core.show().switcher == twin.show().switcher && core.show().titles == twin.show().titles
+        assert jf_after_crash(config)?.project_template == core.project_template
+        freemix.persistence.JournalLane.close()
+    }
+}
+
+test "landing refused: undo and redo land as they were pressed while everything that moves comes to its end" {
+    // No refusal of an undo can come while it waits: this pins it for two kinds of edit.
+    for (name, edit) in [("name", freemix.engine.EngineCommand.RenameInput { input: tk_input(4), name: "Late" }),
+        ("overlay", .ConfigureOverlayTransition { channel: 3, transition: .Fade, duration_frames: 20 })] {
+        for how in [LrfMove.Wipe, LrfMove.Stinger, LrfMove.Black] {
+            provide { SlowDisk } {
+                let start = lrf_moving(lrf_show(), how)
+                let made = freemix.engine.step(start, edit)
+                assert made.accepted()
+                let core = lrf_core(made.show, jf_config())?
+                let twin = lrf_core(made.show, ControlConfig.demo())?
+                let _ = save_control_project(mut core)?
+                let disk = freemix.persistence.JournalWriter.new()
+                freemix.persistence.JournalLane.begin()
+                let at: u64 = 0
+                for (key, back) in [("undo", freemix.engine.EngineCommand.Undo { expected_edit: .None }), ("redo", .Redo { expected_edit: .None })] {
+                    assert lrf_send(mut core, key, [back]) is .Err(.Pending)
+                    lrf_ticks(mut core, at + 1, at + 14)
+                    lrf_ticks(mut twin, at + 1, at + 14)
+                    jf_disk(mut disk, 1)
+                    core.land_journal(0)
+                    // The twin gets it now.
+                    assert lrf_send(mut twin, key, [back]) is .Ok(.Accepted { .. })
+                    std.test.assert_eq_str("${key} of ${name}", lrf_differs(core.show(), twin.show()), "")
+                    at += 14
+                }
+                freemix.persistence.JournalLane.close()
+            }
+        }
+    }
+}

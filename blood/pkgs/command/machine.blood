@@ -556,6 +556,21 @@ priv fn CommandState.finish_accepted<S: Clone + std.Storable, R, E>(
     }
 }
 
+/// An accepted decision for a state that stays as it is now: the receipt and the events of `prepared` under the next
+/// revision, without its draft. For a command that is on the disk already and that the state no longer takes.
+/// None if `prepared` was refused.
+pub fn CommandState.keep_state<S: Clone + std.Storable, R: Clone, E: Clone>(
+    state: CommandState<S, R>,
+    prepared: PreparedCommit<S, R, E>,
+) -> Option<PreparedCommit<S, R, E>> {
+    let .Accepted { command_id, acceptance } = prepared.receipt() else { return .None }
+    let draft = state.state.clone()
+    let payloads: Vec<E> = []
+    for event in prepared.events { payloads.push(event.payload.clone()) }
+    let result = acceptance.result.clone()
+    .Some(state.finish_accepted(command_id, prepared.idempotency_key, move draft, move payloads, move result))
+}
+
 /// Commits a prepared decision if its authority snapshot is still current.
 pub fn CommandState.commit<S: Clone + std.Storable, R: Clone, E>(
     mut state: CommandState<S, R>,
@@ -677,11 +692,14 @@ pub fn CommandState.runtime_update<S, R>(
 /// Prepares a transaction by applying each command to the same isolated draft.
 /// Commands and their events retain transaction order. Any rejection discards
 /// every draft mutation, event, and result from the batch.
+/// With `leave_out` a rejected command is discarded alone and the others are kept,
+/// unless all are rejected. For a batch that is on the disk already.
 pub fn CommandState.prepare_transaction<S: Clone + std.Storable, R: Clone, C, E, M: Mutation<S, E, R> + std.Storable>(
     state: CommandState<S, Vec<R>>,
     move envelope: CommandEnvelope<Transaction<C>>,
     now_millis: u64,
     prepare: (S, C) -> Result<M, Rejection>,
+    leave_out: bool = false,
 ) -> PrepareOutcome<S, Vec<R>, E> {
     match state.receipts.get(envelope.idempotency_key) {
         .Some(receipt) => return PrepareOutcome.Replayed {
@@ -718,19 +736,29 @@ pub fn CommandState.prepare_transaction<S: Clone + std.Storable, R: Clone, C, E,
     let payloads: Vec<E> = []
     let results: Vec<R> = []
     let commands = command.into_commands()
+    let refused: Option<Rejection> = .None
     for item in move commands {
-        let mutation = match prepare(draft, item) {
-            .Ok(mutation) => mutation,
-            .Err(rejection) => return PrepareOutcome.Prepared {
-                prepared: state.prepared_rejection(id, idempotency_key, rejection),
-            },
+        let before: Option<S> = if leave_out { .Some(draft.clone()) } else { .None }
+        let told = payloads.len()
+        let made = prepare(draft, item)
+        let done: Result<R, Rejection> = match move made {
+            .Ok(mutation) => Mutation.apply(move mutation, mut draft, mut payloads),
+            .Err(rejection) => .Err(rejection),
         }
-        match Mutation.apply(move mutation, mut draft, mut payloads) {
+        match done {
             .Ok(result) => results.push(result),
-            .Err(rejection) => return PrepareOutcome.Prepared {
-                prepared: state.prepared_rejection(id, idempotency_key, rejection),
+            .Err(rejection) => {
+                let .Some(kept) = before else {
+                    return PrepareOutcome.Prepared { prepared: state.prepared_rejection(id, idempotency_key, rejection) }
+                }
+                draft = kept.clone()
+                payloads.truncate(told)
+                refused = .Some(rejection)
             },
         }
+    }
+    if refused is .Some(rejection) && results.is_empty() {
+        return PrepareOutcome.Prepared { prepared: state.prepared_rejection(id, idempotency_key, rejection) }
     }
     PrepareOutcome.Prepared {
         prepared: state.finish_accepted(id, idempotency_key, move draft, move payloads, move results),

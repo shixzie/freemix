@@ -13,6 +13,8 @@ namespace freemix.engine
 /// Mutation applied by CommandState.prepare to an isolated ShowState draft.
 pub struct EngineMutation {
     pub command: EngineCommand
+    /// The disk has the command already. See `landing.blood`.
+    pub landing: bool = false
 }
 
 impl freemix.command.Mutation<ShowState, EngineEvent, Vec<EngineOutcome>> for EngineMutation {
@@ -21,7 +23,7 @@ impl freemix.command.Mutation<ShowState, EngineEvent, Vec<EngineOutcome>> for En
         mut state: ShowState,
         mut events: Vec<EngineEvent>,
     ) -> Result<Vec<EngineOutcome>, freemix.command.Rejection> {
-        let outcome = reduce_engine(mut state, mutation.command, mut events)?
+        let outcome = reduce_engine(mut state, mutation.command, mut events, mutation.landing)?
         let results: Vec<EngineOutcome> = [outcome]
         .Ok(results)
     }
@@ -31,6 +33,7 @@ impl freemix.command.Mutation<ShowState, EngineEvent, Vec<EngineOutcome>> for En
 /// produces one EngineOutcome which the machine collects into Vec<R>).
 pub struct EngineBatchMutation {
     pub command: EngineCommand
+    pub landing: bool = false
 }
 
 impl freemix.command.Mutation<ShowState, EngineEvent, EngineOutcome> for EngineBatchMutation {
@@ -39,22 +42,24 @@ impl freemix.command.Mutation<ShowState, EngineEvent, EngineOutcome> for EngineB
         mut state: ShowState,
         mut events: Vec<EngineEvent>,
     ) -> Result<EngineOutcome, freemix.command.Rejection> {
-        reduce_engine(mut state, mutation.command, mut events)
+        reduce_engine(mut state, mutation.command, mut events, mutation.landing)
     }
 }
 
 fn prepare_engine_mutation(
     _state: ShowState,
     command: EngineCommand,
+    landing: bool = false,
 ) -> Result<EngineMutation, freemix.command.Rejection> {
-    .Ok(EngineMutation { command: command.clone() })
+    .Ok(EngineMutation { command: command.clone(), landing })
 }
 
 fn prepare_batch_mutation(
     _state: ShowState,
     command: EngineCommand,
+    landing: bool = false,
 ) -> Result<EngineBatchMutation, freemix.command.Rejection> {
-    .Ok(EngineBatchMutation { command: command.clone() })
+    .Ok(EngineBatchMutation { command: command.clone(), landing })
 }
 
 pub fn new_authority(
@@ -131,12 +136,14 @@ pub fn authority_receipts_taken(state: freemix.command.CommandState<ShowState, V
 /// Side-effect-free preparation: validates deadline, expected_revision,
 /// idempotency replay and the domain reducer against a cloned draft. The
 /// committed ShowState is not modified until commit.
+/// `landing`: the disk has the command already, and a part of it that is refused now is left out.
 pub fn prepare(
     state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>,
     move envelope: freemix.command.CommandEnvelope<EngineCommand>,
     now_ms: u64,
+    landing: bool = false,
 ) -> freemix.command.PrepareOutcome<ShowState, Vec<EngineOutcome>, EngineEvent> {
-    state.prepare(move envelope, now_ms, { state, command => prepare_engine_mutation(state, command) })
+    state.prepare(move envelope, now_ms, { state, command => prepare_engine_mutation(state, command, landing) })
 }
 
 /// Commits a prepared decision if its authority snapshot is still current;
@@ -159,17 +166,29 @@ pub fn apply(
 
 /// Atomic transaction: all commands apply to one isolated draft under ONE
 /// durable revision; any rejection discards every draft change and event.
+/// At a `landing` only the refused command is discarded, unless all are.
 pub fn prepare_batch(
     state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>,
     move envelope: freemix.command.CommandEnvelope<freemix.command.Transaction<EngineCommand>>,
     now_ms: u64,
+    landing: bool = false,
 ) -> freemix.command.PrepareOutcome<ShowState, Vec<EngineOutcome>, EngineEvent> {
     freemix.command.CommandState.prepare_transaction(
         state,
         move envelope,
         now_ms,
-        { state, command => prepare_batch_mutation(state, command) },
+        { state, command => prepare_batch_mutation(state, command, landing) },
+        landing,
     )
+}
+
+/// A prepared command whose record is on the disk, for a show that refuses it now: the show stays as it is, and the
+/// command keeps its events and its result. None if it was refused when it was prepared.
+pub fn keep_show(
+    state: freemix.command.CommandState<ShowState, Vec<EngineOutcome>>,
+    prepared: freemix.command.PreparedCommit<ShowState, Vec<EngineOutcome>, EngineEvent>,
+) -> Option<freemix.command.PreparedCommit<ShowState, Vec<EngineOutcome>, EngineEvent>> {
+    state.keep_state(prepared)
 }
 
 pub fn apply_batch(

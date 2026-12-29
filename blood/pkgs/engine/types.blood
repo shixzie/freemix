@@ -1085,6 +1085,8 @@ pub struct ShowState {
     /// starts `action_budget_used` again, so timers count here.
     pub cue_budget_frame: u64 = 0
     pub cue_budget_used: u64 = 0
+    /// Only while `reduce_engine` makes a command again whose record is on the disk. See `landing.blood`.
+    pub landing: bool = false
 }
 
 /// A project output exists independently of the four switcher routes.

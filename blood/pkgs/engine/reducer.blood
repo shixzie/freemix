@@ -45,12 +45,16 @@ pub fn step(show: ShowState, command: EngineCommand) -> StepOutcome {
     }
 }
 
+/// `landing`: the disk has the command already. See `landing.blood`.
 pub fn reduce_engine(
     mut show: ShowState,
     command: EngineCommand,
     mut events: Vec<EngineEvent>,
+    landing: bool = false,
 ) -> Result<EngineOutcome, freemix.command.Rejection> {
     show.action_budget_used = 0
+    // Whoever gets an `Err` drops this show.
+    show.landing = landing
     note_id_marks(mut show)
     let picked = picked_ids(show)
     let before = events.len()
@@ -63,6 +67,7 @@ pub fn reduce_engine(
     // Another project comes with its own numbers.
     if command is .ReplaceProject { .. } { note_picked(mut show, picked_ids(show)) }
     else { settle_picked_ids(mut show, picked, command is .Undo { .. } | .Redo { .. })? }
+    show.landing = false
     let produced = events.len() - before
     .Ok(EngineOutcome {
         class: meta.class
@@ -2648,7 +2653,7 @@ fn firing_actions_to_commands(
     for fired in firing.actions {
         match automation_action_to_command(show.clone(), fired.action.clone(), frame) {
             .Ok(command) => commands.push(command),
-            .Err(rejection) => return .Err(rejection),
+            .Err(rejection) => if !show.landing { return .Err(rejection) },
         }
     }
     .Ok(commands)
@@ -2687,7 +2692,10 @@ fn apply_cue_control(
                     break
                 }
                 show.action_budget_used += 1
-                let _ = reduce_command(mut show, command, mut events, false)?
+                let start = part_start(show, events)
+                if reduce_command(mut show, command, mut events, false) is .Err(why) {
+                    if !leave_part_out(mut show, mut events, start) { return .Err(why) }
+                }
             }
             for fired in firing.fired {
                 events.push(EngineEvent.CueFired { list, cue: fired })
@@ -2744,7 +2752,10 @@ fn apply_cue_control(
                     break
                 }
                 show.action_budget_used += 1
-                let _ = reduce_command(mut show, command, mut events, false)?
+                let start = part_start(show, events)
+                if reduce_command(mut show, command, mut events, false) is .Err(why) {
+                    if !leave_part_out(mut show, mut events, start) { return .Err(why) }
+                }
             }
             for fired in next.fired {
                 events.push(EngineEvent.CueFired { list, cue: fired })
@@ -2758,6 +2769,27 @@ fn apply_cue_control(
 // ---------------------------------------------------------------------------
 // Shortcuts and scripts.
 // ---------------------------------------------------------------------------
+
+/// One step of a shortcut. `ready` is what it does, unless only the steps before it settle that.
+fn apply_shortcut_step(
+    mut show: ShowState,
+    ready: Option<EngineCommand>,
+    action: freemix.model.CueAction,
+    frame: u64,
+    selected: Option<freemix.types.InputId>,
+    mut events: Vec<EngineEvent>,
+    public_only: bool,
+) -> Result<(), freemix.command.Rejection> {
+    let command = match ready {
+        .Some(known) => known.clone(),
+        .None => cue_action_to_command(show, action.clone(), frame, selected)?,
+    }
+    // Guard in execution order. A field's existence must never
+    // change which earlier failing step a browser hears about.
+    let allowed = visible_cue_command(show, command, public_only)?
+    apply_cue_step(mut show, allowed, mut events)?
+    .Ok(())
+}
 
 fn apply_shortcut_fire(
     mut show: ShowState,
@@ -2781,23 +2813,35 @@ fn apply_shortcut_fire(
             // edits must see the results of earlier steps on that layer.
             let commands: Vec<Option<EngineCommand>> = []
             let bound = show.clone()
-            for action in actions {
-                if action is .Visual { .. } { commands.push(.None); continue }
-                let command = cue_action_to_command(bound, action.clone(), frame, selected)?
-                // For the steps after it Preview is the input it selects. If that is refused, so is the whole press.
-                if command is .SelectPreview { input } { bind_preview(mut bound, input) }
-                commands.push(.Some(command))
+            // At a landing a step that is refused is left out. If all are, the press is.
+            let left_out: Vec<u64> = []
+            let refused: Option<freemix.command.Rejection> = .None
+            for i in 0..actions.len() {
+                if actions[i] is .Visual { .. } { commands.push(.None); continue }
+                match cue_action_to_command(bound, actions[i].clone(), frame, selected) {
+                    .Ok(command) => {
+                        // For the steps after it Preview is the input it selects. If that is refused, so is the whole press.
+                        if command is .SelectPreview { input } { bind_preview(mut bound, input) }
+                        commands.push(.Some(command))
+                    },
+                    .Err(why) => {
+                        if !show.landing { return .Err(why) }
+                        left_out.push(i)
+                        refused = .Some(why)
+                        commands.push(.None)
+                    },
+                }
             }
             for i in 0..commands.len() {
-                let command = match commands[i] {
-                    .Some(ready) => ready.clone(),
-                    .None => cue_action_to_command(show, actions[i].clone(), frame, selected)?,
+                if left_out.contains(i) { continue }
+                let start = part_start(show, events)
+                if apply_shortcut_step(mut show, commands[i], actions[i], frame, selected, mut events, public_only) is .Err(why) {
+                    if !leave_part_out(mut show, mut events, start) { return .Err(why) }
+                    left_out.push(i)
+                    refused = .Some(why)
                 }
-                // Guard in execution order. A field's existence must never
-                // change which earlier failing step a browser hears about.
-                let allowed = visible_cue_command(show, command, public_only)?
-                apply_cue_step(mut show, allowed, mut events)?
             }
+            if refused is .Some(why) && left_out.len() == actions.len() { return .Err(why) }
         }
         .Cue { list, operation } => {
             let mapped: CueOperation = match operation {
