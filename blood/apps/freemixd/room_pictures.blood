@@ -223,10 +223,11 @@ priv fn room_worker() needs { RoomPictures } { while room_step() {} }
 /// Answers `ROOM_PATH`, whose caller was checked.
 priv fn room_image(query: str) -> http.Response needs { DaemonMaintenance, RoomPictures, std.sys.Clock } {
     if !RoomPictures.enabled() { return http.Response.status(404) }
-    let began = std.sys.Clock.now()
-    let now = began / 1_000_000
+    let now = std.sys.Clock.now() / 1_000_000
     let every = DaemonMaintenance.glance_every()
     if RoomPictures.due(now, every) {
+        // The drawing alone: whatever this request waits for is not the show's work.
+        let began = std.sys.Clock.now()
         let sheet = DaemonMaintenance.room_sheet(now)
         DaemonMaintenance.glance_took(std.sys.Clock.now().saturating_sub(began))
         if !RoomPictures.offer(move sheet) { RoomPictures.give_up() }
