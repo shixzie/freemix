@@ -18,3 +18,31 @@ test "hostile: a label is looked for only as far as replay keeps frames, whateve
         assert r.time_at(at + 100) > r.zero_ns
     }
 }
+
+test "hostile: a session whose frame rate leaves no room for a time is refused before a time is worked out" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let c = test_config("/t")
+        c.store.recordings = ["/rec"]
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            // The rate, and why nothing is captured: the good ones get as far as looking for an input.
+            let rows: Vec<(u64, u64, str)> = [
+                (24_000, 1_001, "input_not_recorded"), (50, 1, "input_not_recorded"), (240, 1, "input_not_recorded"),
+                (1_000_000, 999_999, "session_unusable"), (25_050, 1_002, "session_unusable"), (240_241, 1_001, "session_unusable"),
+            ]
+            for (num, den, code) in rows {
+                let log = freemix.record.SessionLog.begin("a", 0, 1_000_000, 0, num, den) ?? { assert false; return }
+                log.start_at(0)
+                std.sys.Fs.write_atomic("/rec/freemix-session-a.json", std.bytes.of_str(freemix.record.encode_session(log.manifest("/rec", true))))?
+                let range = freemix.protocol.RecordedRange {
+                    session: "a", in_timecode: freemix.record.timecode_text(0, num, den) ?? "", out_timecode: freemix.record.timecode_text(1, num, den) ?? ""
+                }
+                let got = try act_on(mut w, .CaptureRecorded { event: RecordedEvent { range, inputs: [], name: .None } })
+                let why = if got is .Err(.Refused { code, .. }) { code.clone() } else { "captured" }
+                if why != code { std.test.assert_eq("${num}/${den}", why, code) }
+            }
+            stop_worker(mut w)?
+        }
+    }
+}

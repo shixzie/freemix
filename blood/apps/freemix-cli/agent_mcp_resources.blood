@@ -270,7 +270,7 @@ priv const MCP_REPLAY_REASONS: [(str, str); 37] = [
     ("not_recorded_yet", "The recorder has not reached the out timecode. Try again shortly."),
     ("timecode_invalid", "Check both timecodes against the session's frame rate and the longest event."),
     ("unknown_session", "Read the session ID from its manifest or edit list."),
-    ("session_unusable", "The session does not say when it began, so replay cannot use it."),
+    ("session_unusable", "The session does not say when it began, or replay cannot use its frame rate. The message says which."),
     ("no_recordings", "The session has no recordings that replay may use."),
     ("direct_delay_needed", "Give this input's delay in direct_delays."),
     ("direct_uncertain", "The direct recording's place in time is too uncertain. Use an ISO recording."),
