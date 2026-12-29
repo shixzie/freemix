@@ -4270,10 +4270,10 @@ Protocol 2.106 adds instant replay (OR-012, schema 82): the
   error, or its free space cannot be measured) or `disk_slow` (it takes pictures
   slower than they come). The other inputs are not affected. It is absent as
   soon as every picture is stored again. If the input sends none, it is absent
-  some seconds after a disk that did not answer, was gone or was full is well;
-  after an error, or a disk that was too slow, it takes a stored picture. A disk
-  that stops and goes on more than twice in a minute keeps a word until it was
-  well for ten seconds.
+  some seconds after a disk that only did not answer, or had too little free
+  space, is well; once a picture could not be written, or the disk was too slow,
+  it takes a stored picture. A disk that stops and goes on more than twice in a
+  minute keeps a word until it was well for thirty seconds.
 - A shortcut key's `scope` may also name the `replay` panel, as in
   `F9@replay`; it answers only while the Replay panel has the console's focus.
 - Durability (schema 82): `project.json` gains `replay` (`sources`,

@@ -643,14 +643,14 @@ test "paper lanes: a disk that stands still while the queue holds its pictures i
     }
 }
 
-test "paper lanes: a disk that stops and goes on again and again is told as that, and its word stays until ten good seconds" {
+test "paper lanes: a disk that stops and goes on again and again is told as that, and its word stays until thirty good seconds" {
     provide { std.sys.MemFs, NoSinks, freemix.live_sink.Volume.Unavailable, ReplayDesk.Live(two_disks()), PaperSender, PaperTime.Live, PaperClock, PaperLanes(2),
         PaperWriter.Live } {
         for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
         provide { CameraDisks(lane_dirs(), false), CameraVolumes(lane_dirs()) } {
             let w = open_show(two_disks())?
             ReplayFeed.disk_writer(true)
-            PaperShow.send(w.host_ns, 0, 2_200, FRAME / 2)
+            PaperShow.send(w.host_ns, 0, 2_600, FRAME / 2)
             paper_rounds(mut w, 1_000)
             let told: Vec<str> = []
             // Longer than the minute for which an end counts, so that the ends in between must count too.
@@ -663,8 +663,8 @@ test "paper lanes: a disk that stops and goes on again and again is told as that
             assert ReplayDesk.health().cameras[1].dropped_queue > 0 && ReplayDesk.health().cameras[0].dropped_queue == 0
             assert told_with(told, "is not recorded for replay") == 2 && told_with(told, "is recorded for replay again") == 2
             assert told_with(told, "again and again") == 1 && told_with(told, "waits for its replay disk") == 1 && told.len() == 6
-            paper_rounds(mut w, 5_000)
-            assert stop_words(mut w) == second_word(.DiskSlow)
+            paper_rounds(mut w, 25_000)
+            assert stop_words(mut w) == second_word(.DiskSlow) && ReplayDesk.take_faults().is_empty()
             paper_rounds(mut w, 8_000)
             assert stop_words(mut w) == no_words()
             assert ReplayDesk.take_faults() == ["every picture of input 2 is recorded for replay again"].to_vec()
@@ -742,7 +742,7 @@ test "paper lanes: a disk that stands still again and again and loses nothing is
         provide { CameraDisks(lane_dirs(), false), CameraVolumes(lane_dirs()) } {
             let w = open_show(two_disks())?
             ReplayFeed.disk_writer(true)
-            PaperShow.send(w.host_ns, 0, 200, FRAME * 2)
+            PaperShow.send(w.host_ns, 0, 300, FRAME * 2)
             paper_rounds(mut w, 1_000)
             // 3.6 s each, with 18 pictures in a queue of 40.
             for n in 0u64..4 {
@@ -753,11 +753,67 @@ test "paper lanes: a disk that stands still again and again and loses nothing is
             assert ReplayDesk.health().cameras[1].lost() == 0 && told_with(told, "loses pictures") == 0
             assert told_with(told, "does not answer. Nothing is lost yet") == 3 && told_with(told, "is well again") == 2
             assert told_with(told, "again and again. Nothing is lost yet") == 1 && told.len() == 6
-            paper_rounds(mut w, 12_000)
+            paper_rounds(mut w, 31_000)
             assert stop_words(mut w) == no_words() && ReplayDesk.take_faults() == ["the replay disk of input 2 is well again"].to_vec()
             ReplayFeed.disk_writer(false)
             stop_worker_beside(mut w)?
         }
+    }
+}
+
+/// Its queue is full, and the disk takes 3 % less than the camera sends, so that seconds pass between two losses.
+test "paper lanes: a disk that is a little too slow keeps its word as long as its queue is full" {
+    provide { std.sys.MemFs, NoSinks, freemix.live_sink.Volume.Unavailable, ReplayDesk.Live(two_disks()), PaperSender, PaperTime.Live, PaperClock, PaperLanes(2),
+        PaperWriter.Live } {
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        provide { CameraDisks(lane_dirs(), false), CameraVolumes(lane_dirs()) } {
+            let w = open_show(two_disks())?
+            ReplayFeed.disk_writer(true)
+            // 198 ms a picture and 33 ms a second for the look, and five pictures a second come after the first 45.
+            PaperTime.slow(2, 33_000_000)
+            PaperShow.send(w.host_ns, 0, 45, 10_000_000)
+            paper_rounds(mut w, 500)
+            PaperShow.send(w.host_ns, 45, 345, FRAME * 2)
+            paper_rounds(mut w, 59_000)
+            assert ReplayDesk.health().cameras[1].dropped_queue > 5 && stop_words(mut w) == second_word(.DiskSlow)
+            let told = ReplayDesk.take_faults().filter { x => x.contains("input 2") }
+            assert told.len() == 1 && told[0].contains("loses pictures in replay")
+            // The camera stops, and the queue is written.
+            paper_rounds(mut w, 15_000)
+            assert stop_words(mut w) == no_words()
+            assert ReplayDesk.take_faults() == ["every picture of input 2 is recorded for replay again"].to_vec()
+            ReplayFeed.disk_writer(false)
+            stop_worker_beside(mut w)?
+        }
+    }
+}
+
+/// The write hangs, pictures are lost, and then it and all others fail, which is still told as the hang. Looks at the folder
+/// are good all the time.
+test "paper lanes: a disk whose last write failed is not well by a look, whatever it was told as" {
+    provide { std.sys.MemFs, NoSinks, freemix.live_sink.Volume.Unavailable, ReplayDesk.Live(two_disks()), PaperSender, PaperTime.Live, PaperClock } {
+        provide { PaperBadDisk } { provide { PaperLanes(2), PaperWriter.Live } {
+            for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+            provide { CameraDisks(lane_dirs(), false), CameraVolumes(lane_dirs()) } {
+                let w = open_show(two_disks())?
+                ReplayFeed.disk_writer(true)
+                PaperShow.send(w.host_ns, 0, 100, FRAME / 2)
+                paper_rounds(mut w, 1_000)
+                PaperTime.refuse(true)
+                paper_pause(mut w, 500_000_000, 4_500)
+                assert stop_words(mut w) == second_word(.DiskHangs) && ReplayDesk.health().cameras[1].failed > 0
+                let _ = ReplayDesk.take_faults()
+                // The camera sends nothing more.
+                paper_rounds(mut w, 40_000)
+                assert stop_words(mut w) == second_word(.DiskHangs) && told_with(ReplayDesk.take_faults(), "again") == 0
+                PaperTime.refuse(false)
+                PaperShow.send(w.host_ns, 100, 120, FRAME / 2)
+                paper_rounds(mut w, 2_000)
+                assert stop_words(mut w) == no_words() && told_with(ReplayDesk.take_faults(), "is recorded for replay again") == 1
+                ReplayFeed.disk_writer(false)
+                stop_worker_beside(mut w)?
+            }
+        } }
     }
 }
 

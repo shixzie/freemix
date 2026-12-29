@@ -14,6 +14,9 @@ priv struct StopNote {
     stopped: bool
     /// That it stands still again and again was told.
     again: bool = false
+    /// A picture could not be written there, or came too fast for it, and none was stored since. The word may be another
+    /// one, which came first or came after.
+    failed: bool = false
     /// Proof since `seen_ns`: when a picture was last stored there, and when the folder last gave a good answer.
     stored_ns: Option<u64> = .None
     answered_ns: Option<u64> = .None
@@ -174,6 +177,7 @@ priv fn note_stop(mut w: Worker, camera: freemix.replay.CameraId, why: CameraSto
     if stop_note(w, camera) is .Some(old) {
         next.lost = old.lost || lost
         next.stopped = old.stopped || stopped
+        next.failed = old.failed || old.why == .Slow || old.why == .Fails
         news = old.why != why || (lost && !old.lost)
         if old.why == why {
             next.since_ns = old.since_ns
@@ -195,19 +199,28 @@ priv fn note_stop(mut w: Worker, camera: freemix.replay.CameraId, why: CameraSto
 //                                                  any more, and the queue has dropped nothing (`end_wait`)
 //   "is recorded for replay again"                 a picture was stored after the loss (`end_stop`)
 //   "every picture ... is recorded ... again"      the same, and for the whole calm time nothing was lost; the last
-//                                                  picture was stored after that time, or none waits (`ease_stops`)
-//   "is well again"                                a picture was stored and none was lost, or, for a disk that did not
-//                                                  answer, was gone or full, a good look after the calm time
-// A disk that failed or was too slow proves nothing by a look. If its camera sends nothing it keeps its word.
+//                                                  picture was stored after that time, or none waits; and the queue is
+//                                                  not a quarter full, or the next loss is only a matter of time
+//                                                  (`ease_stops`)
+//   "is well again"                                a picture was stored and none was lost, or a good look after the calm
+//                                                  time, if no picture had failed there
+// Once a picture could not be written, or came too fast, a look proves nothing, whatever the word is by then. If the camera
+// sends nothing its disk keeps the word.
 //
 // A disk that stops and goes on again and again must not fill the log, nor make the status blink. The first two ends within
-// a minute are told at once, because most troubles come once. After them a word ends only when the disk was well for ten
-// seconds. Ends that are held back count too, or the third minute would begin like the first.
+// a minute are told at once, because most troubles come once. After them a word ends only when the disk was well for thirty
+// seconds. Every end counts, also one that is held back, or the third minute would begin like the first.
 // Who knows that pictures are lost hears another reason ten seconds after the last at the earliest.
 
 priv const STOP_ENDS_AT_ONCE: u64 = 2
 priv const STOP_MINUTE_NS: u64 = 60_000_000_000
+/// So long a disk that stops often has to be well. With ten seconds one that stops every fifteen would end its word each
+/// time. More than thirty gains nothing, because two ends within a minute make it "often".
+priv const STOP_OFTEN_CALM_NS: u64 = 30_000_000_000
+/// A hang of this length is told as one, whatever the disk is known for, and another reason for a known loss waits as long.
 priv const STOP_CALM_NS: u64 = 10_000_000_000
+/// Of 1000. With more than that in its queue a camera's disk has not caught up.
+priv const STOP_BEHIND: u64 = 250
 
 /// Its disk has stopped and gone on too often lately.
 priv fn stops_often(w: Worker, camera: freemix.replay.CameraId) -> bool {
@@ -244,6 +257,7 @@ priv fn end_stop(mut w: Worker, camera: freemix.replay.CameraId) needs { ReplayF
     let often = stops_often(w, camera)
     if s.stopped { count_end(mut w, camera) }
     s.stopped = false
+    s.failed = false
     s.stored_ns = .Some(w.seen_ns)
     // That says nothing of a disk that takes some of them.
     let keeps = often || s.why == .Slow
@@ -290,23 +304,25 @@ priv const STOP_KEPT_NS: u64 = 3_000_000_000
 priv fn ease_stops(mut w: Worker) needs { ReplayFeed, std.sys.Fs } {
     for s in w.stops.clone() {
         let camera = s.camera
-        let calm_ns = s.seen_ns + (if stops_often(w, camera) { STOP_CALM_NS } else { STOP_KEPT_NS })
-        if w.seen_ns < calm_ns || !disk_well(w, camera) { continue }
+        let calm_ns = s.seen_ns + (if stops_often(w, camera) { STOP_OFTEN_CALM_NS } else { STOP_KEPT_NS })
+        if w.seen_ns < calm_ns || !disk_well(w, camera) || ReplayFeed.filled(camera) >= STOP_BEHIND { continue }
         let stored = if s.stored_ns is .Some(at) { at >= calm_ns || !has_waiting(w, camera) } else { false }
         if !stored && !answer_proves(w, s, calm_ns) {
             // Nobody waits for the pictures of a camera that is switched off, so its word goes and nothing is said.
             if !w.recording.contains(camera) { w.stops.retain { x => x.camera != camera } }
             continue
         }
-        if s.stopped { count_end(mut w, camera) }
+        count_end(mut w, camera)
         w.stops.retain { x => x.camera != camera }
-        ReplayFeed.tell(if stored && s.lost { "every picture of input ${camera.input()} is recorded for replay again" } else { "the replay disk of input ${camera.input()} is well again" })
+        ReplayFeed.tell(if stored && s.lost { "every picture of input ${camera.input()} is recorded for replay again" } else {
+            "the replay disk of input ${camera.input()} is well again"
+        })
     }
 }
 
 /// Whether the folder's own answer shows that this trouble is over, without a picture.
 priv fn answer_proves(w: Worker, s: StopNote, calm_ns: u64) -> bool {
-    if s.why == .Slow || s.why == .Fails { return false }
+    if s.failed || s.why == .Slow || s.why == .Fails { return false }
     // Without threads `disk_well` has just asked it.
     if own_index(w, s.camera).is_none() { return true }
     if s.answered_ns is .Some(at) { at >= calm_ns } else { false }
@@ -332,6 +348,8 @@ priv fn tell_frame_fault(mut w: Worker, camera: freemix.replay.CameraId, e: Live
         .Fails | .Slow => "its replay disk fails (${live_words(e)}). Every new picture is tried",
     }
     tell_stop(mut w, camera, stop, why, "${e}")
+    // Also if it is told as something else, now or later.
+    for i in 0..w.stops.len() { if w.stops[i].camera == camera { w.stops[i].failed = true } }
 }
 
 priv fn tell_stop(mut w: Worker, camera: freemix.replay.CameraId, stop: CameraStop, why: str, raw: str = "") needs { ReplayFeed } {
