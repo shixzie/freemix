@@ -1,4 +1,8 @@
-"""The cases of unsafe_disk.sh."""
+"""The cases of unsafe_disk.sh.
+
+"The start tells ... once" is counted as soon as the lines are in the log, while the daemon still runs, and that is meant: it is a claim about the
+start alone. Counted after the daemon's end it would also cover the export and the saved surface file, about which it says nothing. What must
+never stand in a log is another matter, and is judged after the end (daemon_log.py)."""
 import json, os, shutil, subprocess, sys, time
 
 sys.path.insert(0, "tools/e2e")
