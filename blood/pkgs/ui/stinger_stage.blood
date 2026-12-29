@@ -31,8 +31,8 @@ pub fn input_wait_text(wait: freemix.protocol.InputWait) -> GuideText {
 pub fn input_later_text(later: freemix.protocol.InputLater) -> GuideText {
     let ms = later.ms
     let n = later.spells
-    if n == 1 { guide_text("${ms} ms later than at its start, after one dry spell", "${ms} ms más tarde que al principio, tras una interrupción") }
-    else { guide_text("${ms} ms later than at its start, after ${n} dry spells", "${ms} ms más tarde que al principio, tras ${n} interrupciones") }
+    if n == 1 { guide_text("about ${ms} ms later than at its start, after one dry spell", "unos ${ms} ms más tarde que al principio, tras una interrupción") }
+    else { guide_text("about ${ms} ms later than at its start, after ${n} dry spells", "unos ${ms} ms más tarde que al principio, tras ${n} interrupciones") }
 }
 
 /// The state of a slot as a list shows it.

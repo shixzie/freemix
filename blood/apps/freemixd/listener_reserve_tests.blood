@@ -239,7 +239,9 @@ test "listener reserve: an SRT input says how much later it plays than at its st
         live.roster.aliases = [AliasBinding { input: freemix.types.InputId { value: 50 }, source: .Some(freemix.types.InputId { value: 40 }) }].to_vec()
         let at = 0u64
         for spells in 0..3u32 {
-            assert reserve_srt_play(mut r, mut dead, at, 90, true) >= 30
+            // Nothing is said until the queue was judged again.
+            assert reserve_srt_play(mut r, mut dead, at, 60, true) >= 30 && srt_health(r, at * RESERVE_TICK_MS).later is .None
+            assert reserve_srt_play(mut r, mut dead, at + 60, 260, true) == 260
             live.srt.feeds[0].health = srt_health(r, at * RESERVE_TICK_MS)
             let status = describe_media(live)
             // Two pictures of 33.3 ms for each.
@@ -249,10 +251,10 @@ test "listener reserve: an SRT input says how much later it plays than at its st
                 assert status.inputs.any { row => row.input == id && row.state == "playing" && std.json.encode(row).contains("later") == want.is_some() }
             }
             // While it fills up again it does not play, and says only that.
-            assert reserve_srt_play(mut r, mut dead, at + 90, 20, false) < 20
+            assert reserve_srt_play(mut r, mut dead, at + 320, 20, false) < 20
             live.srt.feeds[0].health = srt_health(r, at * RESERVE_TICK_MS)
             assert input_later(describe_media(live).inputs, 40) is .None
-            at += 110
+            at += 340
         }
         // It plays on. Then ten quiet minutes for each of the three steps, and it is as early as at its start.
         assert reserve_srt_play(mut r, mut dead, at, 60, true) >= 30 && r.reserve == 8
@@ -270,9 +272,53 @@ test "listener reserve: an RTMP publisher says how much later it plays than at i
     let r = reserve_rtmp(true)?
     r.connected = true
     for spells in 0..3u64 {
-        let _ = reserve_rtmp_play(mut r, 90, true, 0)
+        let _ = reserve_rtmp_play(mut r, 320, true, 0)
         let later = pace_later(r.pace, r.reserve, RTMP_DECK_PRIME, r.plan.canvas.rate)
         assert if later is .Some(l) { l.spells.to_u64() == spells && l.ms.to_u64() == spells * 200 / 3 } else { spells == 0 }
         let _ = reserve_rtmp_play(mut r, 40, false, 0)
     }
+}
+
+test "listener reserve: what comes at once after a stall counts as delay until it is given back" {
+    for sound in [true, false] {
+        let r = reserve_rtmp(sound)?
+        let _ = reserve_rtmp_play(mut r, 90, true, 0)
+        // Seven tenths of a second of nothing, and then all of it.
+        let _ = reserve_rtmp_play(mut r, 21, false, 0)
+        let _ = reserve_rtmp_play(mut r, 1, true, 0, 22)
+        assert r.reserve == RTMP_DECK_PRIME + RESERVE_STEP
+        let said: Vec<u64> = []
+        let held: Vec<u64> = []
+        for (ticks, known) in [(30u64, false), (290, true), (750, true)] {
+            assert reserve_rtmp_play(mut r, ticks, true, 0) == ticks
+            let later = pace_later(r.pace, r.reserve, RTMP_DECK_PRIME, r.plan.canvas.rate)
+            assert later.is_some() == known
+            if later is .Some(l) {
+                said.push(l.ms.to_u64())
+                // One picture is taken before it is counted.
+                held.push((r.deck.frames.len() + 1 - RTMP_DECK_PRIME) * 100 / 3)
+            }
+        }
+        assert "${sound}: over half a second ${said[0] > 500}, then less ${said[1] + 150 < said[0]}" == "${sound}: over half a second true, then less true"
+        for i in 0..2u64 { assert said[i] <= held[i] + 70 && held[i] <= said[i] + 70 }
+    }
+}
+
+test "listener reserve: an SRT input that gets no sound is not later after a stall, and is not said to be" {
+    provide { SrtPipes, std.sys.Env.Empty, WardNotes } { provide { ReaderWard } {
+        let r = reserve_srt(SRT_BURST_FRAMES, true)?
+        let dead: Vec<u64> = []
+        let waited: Vec<u64> = []
+        for part in 0..2u64 {
+            for t in part * 420..part * 420 + 400 {
+                if r.child is .Some(id) { SrtStage.give(id, srt_pixels(1), []) }
+                srt_pump(mut r, mut dead, 1, t * RESERVE_TICK_MS)
+                let _ = srt_take(mut r, 1_600)
+            }
+            assert r.primed && r.reserve == SRT_PRIME_FRAMES * (part + 1) && srt_health(r, (part * 420 + 400) * RESERVE_TICK_MS).later is .None
+            waited.push(r.frames.len())
+            assert reserve_srt_play(mut r, mut dead, part * 420 + 400, 20, false) < 20
+        }
+        assert waited[0] == waited[1]
+    } }
 }

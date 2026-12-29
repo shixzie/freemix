@@ -25,8 +25,8 @@ test "input wait: the web page of inputs says in both languages how much later a
     let row = freemix.protocol.InputStatus { input: freemix.protocol.WireInputId { value: 1 }, name: "Stage", lifecycle }
     let text = "{\"revision\":3,\"show_name\":\"Gala\",\"desired_program\":1,\"desired_preview\":2,\"realized_program\":1,\"realized_preview\":2,\"fade_to_black_active\":false,\"fade_to_black_numerator\":0,\"recording_active\":true,\"streaming_active\":false,\"undo_depth\":0,\"redo_depth\":0,\"frame_rate_num\":30,\"frame_rate_den\":1,\"inputs\":[],\"overlays\":[]}"
     let state = std.json.decode<freemix.api.ApiStatusView>(text)?
-    for (spells, en, spanish) in [(1u32, "133 ms later than at its start, after one dry spell", "133 ms más tarde que al principio, tras una interrupción"),
-        (3, "133 ms later than at its start, after 3 dry spells", "133 ms más tarde que al principio, tras 3 interrupciones")] {
+    for (spells, en, spanish) in [(1u32, "Plays about 133 ms later than at its start, after one dry spell", "Se reproduce unos 133 ms más tarde que al principio, tras una interrupción"),
+        (3, "Plays about 133 ms later than at its start, after 3 dry spells", "Se reproduce unos 133 ms más tarde que al principio, tras 3 interrupciones")] {
         for es in [false, true] {
             let ctx = Context { path: "/inputs", es, live: false, csrf: "c", paired: true, deck: false, focus: 0, offset: 0, done: false }
             row.lifecycle.later = .None

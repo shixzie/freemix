@@ -532,6 +532,8 @@ priv fn srt_fault_word(r: SrtReader) -> Option<str> {
 
 priv fn srt_health(r: SrtReader, now_ms: u64) -> SrtInputHealth {
     let waits = r.life.is_connected() && !r.primed
+    // Without the sound it was promised it plays from a full queue, whatever its reserve.
+    let deaf = r.plan.grant.audio && srt_waiting(r) == 0 && r.frames.len() + 1 >= r.room
     SrtInputHealth {
         state: r.life.state(), fault: srt_fault_word(r),
         generation: r.life.connections, retries: r.life.retries, connected_ms: r.life.connected_ms(now_ms),
@@ -540,7 +542,7 @@ priv fn srt_health(r: SrtReader, now_ms: u64) -> SrtInputHealth {
         media_bytes: r.stats.media_bytes, bitrate_kbps: r.stats.bitrate_kbps, damaged: r.stats.damaged, latency_ms: r.plan.link.latency_ms,
         waits, blind: r.blind,
         wait: if waits && r.plan.grant.video && !r.blind { .Some(queue_wait(r.frames.len(), srt_waiting(r), r.reserve)) } else { .None },
-        later: if r.life.is_connected() && r.primed && r.plan.grant.video && !r.blind { pace_later(r.pace, r.reserve, SRT_PRIME_FRAMES, r.plan.canvas.rate) } else { .None },
+        later: if r.life.is_connected() && r.primed && r.plan.grant.video && !r.blind && !deaf { pace_later(r.pace, r.reserve, SRT_PRIME_FRAMES, r.plan.canvas.rate) } else { .None },
     }
 }
 

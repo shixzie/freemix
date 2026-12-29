@@ -44,6 +44,8 @@ priv struct ListenerPace {
     calm: u64 = 0
     /// Dry spells since the reserve was last at rest.
     spells: u64 = 0
+    /// Looks at the queue until it is known again what it holds too much. The first after a dry spell still sees the empty queue.
+    unsure: u64 = 0
     /// The queue ran dry and has not played since: the reserve before that.
     before: Option<u64> = .None
 }
@@ -69,10 +71,11 @@ priv fn pace_back(mut p: ListenerPace) {
     p.spells += 1
 }
 
-/// How much later a queue that plays is than at its first start.
+/// About how much later a queue that plays is than at its first start: what it waits for, and what came at once after a stall and
+/// is still to give back. Somebody may mix a sound against it, so nothing is said for the five to ten seconds until that is known.
 priv fn pace_later(p: ListenerPace, reserve: u64, first: u64, rate: freemix.types.FrameRate) -> Option<freemix.protocol.InputLater> {
-    if reserve <= first || rate.num == 0 { return .None }
-    .Some(freemix.protocol.InputLater { ms: ((reserve - first) * 1_000 * rate.den / rate.num).to_u32(), spells: std.num.clamp<u64>(p.spells, 1, 1_000_000).to_u32() })
+    if reserve <= first || rate.num == 0 || p.unsure > 0 { return .None }
+    .Some(freemix.protocol.InputLater { ms: ((reserve + p.give.debt - first) * 1_000 * rate.den / rate.num).to_u32(), spells: std.num.clamp<u64>(p.spells, 1, 1_000_000).to_u32() })
 }
 
 /// The reserve after each picture shown, never under `first`. `pace_note` then finds what the queue holds beyond it, and gives
@@ -99,6 +102,7 @@ priv fn pace_lose(mut p: ListenerPace, n: u64 = 1) {
 /// The queue ran dry: whatever waits is needed.
 priv fn pace_dry(mut p: ListenerPace, owed: u64) {
     p.least = 0
+    if p.begun { p.unsure = 2 }
     p.give.debt = owed
 }
 
@@ -111,6 +115,7 @@ priv fn pace_note(mut p: ListenerPace, waiting: u64, margin: u64, rate: freemix.
     p.give.debt = std.num.max<u64>(p.least.saturating_sub(margin), owed)
     p.ticks = 0
     p.least = std.u64.MAX
+    p.unsure = p.unsure.saturating_sub(1)
 }
 
 /// Decoder threads. Decoding by pictures side by side holds back one for each thread but the first, and FFmpeg takes a thread

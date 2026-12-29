@@ -6,7 +6,7 @@ namespace freemix.protocol
 
 @derive(Copy, Eq, Show, std.Json)
 pub struct InputLater {
-    /// Beyond the delay of its first start.
+    /// About how much beyond the delay of its first start.
     pub ms: u32
     /// How often its pictures ran out since it was last as early as at its start.
     pub spells: u32
