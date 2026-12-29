@@ -5119,7 +5119,8 @@ One frame draws at most two walls for clients, each size once, and fewer while
 the show is short of time. The rest wait their turn, oldest first; until then a
 client keeps the last picture it got, whose number says how old it is. A
 session that asks for the same wall again while it waits is answered for its
-newest request only.
+newest request only. A session may ask for 12 walls in a second and for three
+at once; one more is refused with `resource_exhausted`.
 
 Protocol 2.185 adds multiview click/touch-to-Preview dispatch and explicit
 multiview request authorization (SW-011): `multiview_request` gains
