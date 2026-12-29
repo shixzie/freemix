@@ -74,8 +74,16 @@ priv fn step_changes(before: freemix.engine.ShowState, after: freemix.engine.Sho
         if old.program(mix) != next.program(mix) { out.program = true }
     }
     for row in after.cues { if !(before.cues.any { was => was.list == row.list && was.state == row.state }) { out.lists.push(row.list) } }
-    for row in after.media_lists { if !before.media_lists.contains(row) { out.clips.push(row.input) } }
+    for i in 0..after.media_lists.len() {
+        if i >= before.media_lists.len() || !same_place(before.media_lists[i], after.media_lists[i]) { out.clips.push(after.media_lists[i].input) }
+    }
     out
+}
+
+/// A step starts, stops or moves a media list. It leaves the items, of which a show can have thousands.
+priv fn same_place(a: freemix.engine.ShowMediaList, b: freemix.engine.ShowMediaList) -> bool {
+    a.input == b.input && a.cue_generation == b.cue_generation && a.list.active == b.list.active && a.list.cycle == b.list.cycle &&
+        a.playing == b.playing && a.ended == b.ended
 }
 
 priv fn note_cue_step(mut core: ControlCore, base: u64, move changes: StepChanges) {

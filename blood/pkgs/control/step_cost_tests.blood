@@ -1,0 +1,118 @@
+namespace freemix.control
+
+// What a cue step costs the show thread on the largest show that a project can hold: 8 cue lists of 64 cues with 16
+// actions each, and 64 media lists of 256 items.
+
+/// The best of the rounds counts: a busy computer can only make one longer.
+priv const SCO_ROUNDS: u64 = 40
+/// For the comparison alone. A picture at 60 a second has 16,667 us.
+priv const SCO_COMPARE_US: u64 = 100
+/// For the picture before the step and the step's own together, less what the step costs without the early write.
+priv const SCO_PICTURES_US: u64 = 100
+
+priv fn sco_uri(list: u64, item: u64) -> str { "asset://media/evening-show/part-${list}/clip-${item}.mp4" }
+
+priv fn sco_project() -> freemix.model.Project fails { freemix.model.ModelError } {
+    let project = pc_new_project()?
+    for list in 1..=freemix.model.MAX_MEDIA_LISTS {
+        let input = cw_in(100 + list)
+        project.add_input(freemix.model.Input { id: input, name: "Clips ${list}",
+            kind: .Media { asset_uri: sco_uri(list, 1), playback: freemix.model.MediaPlaybackSettings {} }, required_capabilities: [] })?
+        let items: Vec<freemix.model.MediaListItem> = []
+        for item in 1..=freemix.model.MAX_MEDIA_LIST_ITEMS { items.push(freemix.model.MediaListItem { id: item.to_u32(), asset_uri: sco_uri(list, item) }) }
+        project.media_lists.push(freemix.model.MediaListEntry { input, list: freemix.model.MediaList { items } })
+    }
+    for list in 1..=freemix.model.MAX_CUE_LISTS {
+        let cues: Vec<freemix.model.Cue> = []
+        for cue in 1..=freemix.model.MAX_CUES {
+            let actions: Vec<freemix.model.CueAction> = []
+            for n in 1..=freemix.model.MAX_CUE_ACTIONS { actions.push(if n % 2 == 1 { .Wait { frames: 2 } } else { .Take { input: cw_fix(1 + n / 2 % 4) } }) }
+            cues.push(cw_cue(cue, actions))
+        }
+        project.cue_lists.push(freemix.model.CueList { id: list, name: "List ${list}", cues })
+    }
+    project
+}
+
+test "cue step cost: what a step has changed is found quickly on the largest show" {
+    provide { CueClockTestHost } {
+        let core = ControlCore.from_project(cc_config(), sco_project()?)?
+        let before = core.show().clone()
+        assert before.media_lists.len() == 64 && before.media_lists[63].list.items.len() == 256 && before.cues.len() == 8
+        let after = before.clone()
+        // The last of each, so that nothing is found early.
+        after.media_lists[63].list.active = 2
+        after.media_lists[63].cue_generation += 1
+        after.cues[7].state.standby = .Some(9)
+        for n in 0..KEPT_CUE_STEPS { note_cue_step(mut core, n, StepChanges { lists: [1] }) }
+        let best: u64 = std.u64.MAX
+        for n in 0..SCO_ROUNDS {
+            let start = std.perf.now_ns()
+            note_cue_step(mut core, KEPT_CUE_STEPS + n, step_changes(before, after))
+            best = best.min(std.perf.now_ns() - start)
+        }
+        assert core.cue_steps.len() == KEPT_CUE_STEPS
+        assert core.cue_steps[KEPT_CUE_STEPS - 1].changes == StepChanges { lists: [8], clips: [cw_in(164)] }
+        if best > SCO_COMPARE_US * 1_000 { std.test.fail_msg("${best} ns for one step") }
+    }
+}
+
+/// The show thread's best times in ns, with a disk that takes nothing of them: a picture without a step, the early write
+/// after the picture before a step, and the step's own picture with what brings its record in.
+@derive(Copy)
+priv struct ScoTimes { idle: u64 = std.u64.MAX, ahead: u64 = 0, step: u64 = std.u64.MAX }
+
+priv fn sco_times(project: freemix.model.Project, early: bool) -> ScoTimes
+    needs { freemix.persistence.ProjectPersistence, freemix.persistence.JournalLane, freemix.auth.AuthGate, std.sys.Fs }
+    fails { freemix.ingress.AuthorityError, freemix.model.ModelError } {
+    let core = ControlCore.from_project(cc_config(), project)?
+    let _ = save_control_project(mut core)?
+    let _ = tick_control(mut core, 1, 17)
+    let went = cc_cue(mut core, 1, .Go { cue: .None })?
+    let disk = freemix.persistence.JournalWriter.new()
+    freemix.persistence.JournalLane.begin()
+    let out = ScoTimes {}
+    let ahead: u64 = std.u64.MAX
+    let steps: u64 = 0
+    for frame in 2..=16u64 {
+        let due = freemix.engine.next_cue_frame(core.show()) == .Some(frame)
+        let start = std.perf.now_ns()
+        if due && early { core.write_early() }
+        let given = std.perf.now_ns()
+        // The writer has its own thread in the daemon.
+        if due && early { jf_disk(mut disk, 1) }
+        let waited = freemix.persistence.ProjectPersistence.waited_ns()
+        let begun = std.perf.now_ns()
+        let _ = tick_control(mut core, frame, frame * 17)
+        let made = std.perf.now_ns() - (freemix.persistence.ProjectPersistence.waited_ns() - waited).to_u64()
+        if !due {
+            out.idle = out.idle.min(made - begun)
+            continue
+        }
+        steps += 1
+        let cost = made - begun
+        if early { ahead = ahead.min(given - start) } else {
+            jf_disk(mut disk, 1)
+            let landing = std.perf.now_ns()
+            core.land_journal(0)
+            cost += std.perf.now_ns() - landing
+        }
+        out.step = out.step.min(cost)
+    }
+    freemix.persistence.JournalLane.close()
+    assert went && steps >= 5 && core.revision() == 1 + steps && core.cue_steps.len() == steps
+    if early { out.ahead = ahead }
+    out
+}
+
+test "cue step cost: the early write adds little to the two pictures of a step on the largest show" {
+    let project = sco_project()?
+    project.settings.frame_rate = freemix.types.FPS_60
+    let both: Vec<ScoTimes> = []
+    for early in [false, true] { provide { SlowDisk } { both.push(sco_times(project, early)?) } }
+    let (plain, early) = (both[0], both[1])
+    let added = (early.ahead + early.step).saturating_sub(plain.step)
+    if added > SCO_PICTURES_US * 1_000 {
+        std.test.fail_msg("${added} ns more; a picture without a step ${early.idle}, before a step ${early.ahead}, with it ${early.step}, all of it in one picture ${plain.step}")
+    }
+}
