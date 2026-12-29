@@ -233,7 +233,7 @@ pub fn plan_srt_inputs(l: SrtLaunch, native: Option<freemix.daemon_arguments.Dae
             e => fail input_error(id, srt_reason(e))
         }
         link.key_bytes = g.key_bytes
-        let stall = if net.timeout_ms == 0 { 10_000u64 } else { std.num.max<u64>(net.timeout_ms.to_u64(), 1_000) }
+        let stall = std.num.max<u64>(freemix.live_source.stall_ms_of(net.timeout_ms), 1_000)
         plans.push(SrtInputPlan { grant: g.clone(), link, canvas, stall_ms: stall, avformat: l.avformat })
     }
     plans

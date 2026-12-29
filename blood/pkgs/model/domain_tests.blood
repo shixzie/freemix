@@ -199,6 +199,11 @@ test "input config validation and batch import planning" {
     let stream = NetworkStreamConfig { url: "srt://ingest.example.com:9000".clone(), passphrase: Option.Some("short".clone()), ..NetworkStreamConfig {} }
     assert (try { stream.validate()?; false } catch { ModelError.OutOfRange { .. } => true, _ => false })
     assert (try { NetworkStreamConfig { url: "ftp://example.com/a".clone(), ..NetworkStreamConfig {} }.validate()?; false } catch { ModelError.FormatMismatch { .. } => true, _ => false })
+    let waits: Vec<(u32, bool)> = [(0, true), (1, false), (99, false), (100, true), (600_000, true), (600_001, false)]
+    for (timeout_ms, good) in waits {
+        let told = try { NetworkStreamConfig { url: "udp://h:1", timeout_ms }.validate()?; "good" } catch { ModelError.OutOfRange { field } => "${field}", _ => "another" }
+        assert told == if good { "good" } else { "kind.network_stream.timeout_ms" }
+    }
     assert validate_asset_uri("asset://clips/a.mp4".clone(), 1024)
     assert !validate_asset_uri("asset://clips/../a.mp4".clone(), 1024)
     assert !validate_asset_uri("file:///a.mp4".clone(), 1024)

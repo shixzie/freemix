@@ -1,0 +1,26 @@
+namespace freemix.live_source
+
+// How long a source may give nothing before it is Stalled.
+
+/// What `timeout_ms` 0 of a project's network input means. The daemon has no number of its own for it.
+pub const USUAL_STALL_MS: u64 = 10_000
+
+/// What a connection over RTP gets at least until its first media. FFmpeg needs up to 5.9 s to join MPEG-TS over RTP
+/// whose sound is MP2, at about every second place of the stream (measured with 8.1.2 and 9.1). The same
+/// stream over UDP, and one with AAC over RTP, never took that long.
+priv const RTP_JOIN_MS: u64 = 8_000
+
+/// `SourceSpec.stall_ms` for the `timeout_ms` of a project's network input.
+pub fn stall_ms_of(timeout_ms: u32) -> u64 { if timeout_ms == 0 { USUAL_STALL_MS } else { timeout_ms.to_u64() } }
+
+/// The patience with a connection that has given nothing yet.
+priv fn join_ms(spec: SourceSpec) -> u64 {
+    if spec.input is .Url(url) && scheme_of(url) == "rtp" { std.num.max<u64>(spec.stall_ms, RTP_JOIN_MS) } else { spec.stall_ms }
+}
+
+/// The patience with this run now: `stall_ms` as soon as it has given a picture or sound.
+priv fn patience_ns(s: Source) -> u64 {
+    let empty = frames_in(s) == s.run_frames && samples_in(s) == s.run_samples
+    let ms = if empty { join_ms(s.spec) } else { s.spec.stall_ms }
+    ms * NS_PER_MS
+}

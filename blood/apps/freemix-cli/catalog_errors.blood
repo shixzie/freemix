@@ -273,6 +273,8 @@ priv fn cli_error_phrases() -> Vec<(str, str)> {
             "la escena {a} se mostraría a sí misma, directamente o a través de otra ({b})"),
         ("input {a} would show itself, directly or through another one ({b})",
             "la entrada {a} se mostraría a sí misma, directamente o a través de otra ({b})"),
+        ("input {a}: timeout_ms must be 0 (the usual ten seconds) or {b} to {c} milliseconds",
+            "entrada {a}: timeout_ms debe ser 0 (los diez segundos habituales) o de {b} a {c} milisegundos"),
         ("a mix cannot show itself",
             "una mezcla no puede mostrarse a sí misma"),
         ("default project is invalid: {a}",

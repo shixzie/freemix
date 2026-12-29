@@ -296,6 +296,11 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
   thirty: if the other side comes late, its attempt is still dropped and made again. So
   for a sender with key frames more than five seconds apart leave it at 0 or set 10,000 or
   more.
+- **How long a network input may give nothing.** After `timeout_ms` without media it is connected
+  anew, or fails if it has no attempts left. 0 is ten seconds; otherwise it is 100 to 600,000,
+  and a project with another number does not open. A connection over RTP gets at least eight
+  seconds until its first media, because FFmpeg needs up to six to join MPEG-TS over RTP with
+  MP2 sound (5.9 s at most in our measurements).
 - **What the `media_bytes` of an SRT input count.** The compressed picture, or the sound if
   only that is taken, as it came out of the connection. Of a damaged stream they are what
   arrived: damaged packets count, without the part they lost. FFmpeg counts them by a copy

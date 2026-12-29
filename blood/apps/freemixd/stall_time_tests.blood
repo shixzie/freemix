@@ -1,0 +1,37 @@
+namespace freemixd_main
+
+priv fn waiting(url: str, timeout_ms: u32) -> freemix.model.NetworkStreamConfig {
+    freemix.model.NetworkStreamConfig { url: url.clone(), timeout_ms }
+}
+
+test "stall time: an input whose project says nothing waits ten seconds in every reader, and any other number is its own" {
+    // The numbers are written out: the test of FFmpeg's joins over RTP goes by the reader's own, which is this one.
+    let cases: Vec<(u32, u64)> = [(0, 10_000), (100, 100), (2_000, 2_000), (600_000, 600_000)]
+    provide { ReelHost } { provide { freemix.live_source.Sources.Ffmpeg } {
+        let p = reel_project()?
+        let show = freemix.engine.from_project(p)?
+        let id = show.inputs[0].id
+        for (timeout_ms, want) in cases {
+            for url in ["rtp://127.0.0.1:9000", "udp://127.0.0.1:9000", "rtsp://127.0.0.1:9000/a"] {
+                let live = test_roster(p)?
+                open_network(mut live, id, waiting(url, timeout_ms), false, native_canvas(p)?)?
+                assert live.feeds[0].sound.network is .Some(spec) && spec.stall_ms == want
+                close_feed(mut live.feeds[0])
+            }
+            assert direct_source(id, waiting("rtsp://127.0.0.1:9000/a", timeout_ms))?.stall_ms == want
+        }
+    } }
+}
+
+test "stall time: an SRT input of our own listener waits ten seconds too, and never less than one" {
+    let cases: Vec<(u32, u64)> = [(0, 10_000), (100, 1_000), (20_000, 20_000)]
+    for (timeout_ms, want) in cases {
+        let p = srt_project(.Listener)?
+        let net = waiting("srt://10.0.0.4:9000", timeout_ms)
+        net.mode = .Listener
+        net.passphrase = .Some(SRT_PASS.clone())
+        p.inputs[2].kind = .NetworkStream { config: net }
+        let plans = plan_srt_inputs(srt_args(["--srt-input", "3=listener:10.0.0.4:9000"])?, .Some(srt_native(p)), p)?
+        assert plans.len() == 1 && plans[0].stall_ms == want
+    }
+}

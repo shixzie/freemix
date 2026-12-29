@@ -328,6 +328,9 @@ test "project picker: every control and fault speaks both languages" {
     let camera = picker_fault_text(freemix.studio.LauncherFault { kind: .Refused, message: "project is invalid (1 issue(s)): ${freemix.model.replay_camera_rule(21)}" })
     assert camera.en.contains("replay.sources lists input 21, which shows the replay") && camera.es.contains("replay.sources contiene la entrada 21, que muestra la repetición")
     assert picker_replay_camera("replay.sources lists input 21, or something else").is_none()
+    let slow = picker_fault_text(freemix.studio.LauncherFault { kind: .Refused, message: "project is invalid (1 issue(s)): ${freemix.model.stream_timeout_rule(7)}" })
+    assert slow.en.contains("timeout_ms of input 7 must be 0 (the usual ten seconds) or 100 to 600000 milliseconds") && slow.es.contains("timeout_ms de la entrada 7 debe ser 0")
+    assert picker_time_limit("project is invalid (1 issue(s)): input 7: something else").is_none()
     // Text from a file cannot add lines or turn the sentence around.
     let odd = picker_fault_text(freemix.studio.LauncherFault { kind: .Failed, message: "a\nb\u{202e}c" })
     assert odd.en == "Failed: a b c." && odd.es == "Error: a b c."

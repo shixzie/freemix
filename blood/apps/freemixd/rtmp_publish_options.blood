@@ -280,7 +280,7 @@ pub fn plan_rtmp_publish_inputs(
         if net.mode != .Listener || !rtmp_publish_same_place(net.url, listen, g.app) {
             fail input_error(id, "the project's mode, numeric address and app do not match the RTMP publisher file")
         }
-        let stall = if net.timeout_ms == 0 { 10_000u64 } else { std.num.min<u64>(std.num.max<u64>(net.timeout_ms.to_u64(), 1_000), 600_000) }
+        let stall = std.num.min<u64>(std.num.max<u64>(freemix.live_source.stall_ms_of(net.timeout_ms), 1_000), 600_000)
         plans.push(RtmpPublishPlan {
             grant: g.clone(), ticket: input_ticket(show.inputs[i]), kind: row.kind.clone(), canvas, stall_ms: stall, loss_slate: net.loss_slate,
         })

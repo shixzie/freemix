@@ -185,8 +185,9 @@ pub fn open_project_bundle(root: str) -> LoadedBundle needs { std.sys.Fs } fails
     LoadedBundle { root: root.clone(), project }
 }
 
-/// A loop is told in a sentence: whoever edited the file can find it by the number.
+/// A loop, and a time limit that is out of range, are told in a sentence: whoever edited the file can find it by the number.
 priv fn project_fault(fault: freemix.model.ValidationError) -> str {
+    if fault.stream_timeout_input() is .Some(id) { return freemix.model.stream_timeout_rule(id) }
     if fault.kind != .Cycle { return std.text.show(fault) }
     let who = match fault.entity {
         .Some(.Input { id }) if fault.field == "replay.sources" => return freemix.model.replay_camera_rule(id),

@@ -31,9 +31,10 @@ priv struct LateText {
 priv fn late_file() -> str { "/dev/fd/${freemix.process.note_number()}" }
 
 /// When the filters are written at the latest. No description took longer than 9 s on a busy machine, and a stream
-/// that says nothing for `stall_ms` is given up anyway, so this ends just before that.
+/// that says nothing for `join_ms` is given up anyway, so this ends just before that.
 priv fn late_until(spec: SourceSpec, now: u64) -> u64 {
-    now + (spec.stall_ms - std.num.min<u64>(spec.stall_ms / 4, 1000)) * NS_PER_MS
+    let patience = join_ms(spec)
+    now + (patience - std.num.min<u64>(patience / 4, 1000)) * NS_PER_MS
 }
 
 /// Takes the filters out of the command `args` and has FFmpeg read them from the pipe. Without `info` it would not

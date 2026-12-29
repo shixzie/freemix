@@ -154,7 +154,7 @@ priv fn direct_source(id: freemix.types.InputId, net: freemix.model.NetworkStrea
             .Udp => if rtsp { .Udp } else { .Auto },
             .Auto => .Auto,
         },
-        stall_ms: if net.timeout_ms == 0 { 10_000 } else { net.timeout_ms.to_u64() },
+        stall_ms: freemix.live_source.stall_ms_of(net.timeout_ms),
     }
     out.check() catch { _ => fail input_error(id, "this source protocol cannot be recorded directly") }
     out

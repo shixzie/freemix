@@ -977,7 +977,7 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
         if moved && s.stage == .Running { prepare_loop(mut s, mut dead) }
         // Only a starved reader is a stall; a full buffer or a paused source is not.
         if moved || (s.stage == .Running && tick_ready(s)) { s.moved_at = now }
-        else if now > s.moved_at + s.spec.stall_ms * NS_PER_MS { fail SourceError.Stalled }
+        else if now > s.moved_at + patience_ns(s) { fail SourceError.Stalled }
         moved || watched
     } catch {
         e => {
