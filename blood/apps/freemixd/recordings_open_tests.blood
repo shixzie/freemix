@@ -15,7 +15,7 @@ priv fn ro_agree(options: DaemonRuntimeOptions, open: u64, given_up: u64) needs 
     if given_up > 0 { lines.push("FREEMIXD_RECORDING_RECOVERY\tv=1\tstatus=given_up\tcount=${given_up}\n") }
     provide { std.sys.Stdio.Capture } {
         report_open_recordings(options)
-        assert (std.sys.Stdio.Capture.stderr_text() ?? "?") == lines
+        assert (try std.sys.Stdio.Capture.stderr_text()) == .Ok(lines)
     }
     StatisticsDesk.offer(ShowFacts {})
     StatisticsDesk.measure()
