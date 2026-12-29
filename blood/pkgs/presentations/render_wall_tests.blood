@@ -151,14 +151,14 @@ test "presentation input: fonts are asked for before our filter only, with the c
         let tmp = std.test.TempDir.with_prefix("fm-font")?
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
-        // The office ends well only if the word of the wall names the folder of the font.
+        // The wall writes down whether it was told the folder of the font, and the one of this conversion.
         let f = fake_tools(dir, GOOD_OFFICE, GOOD_PAGES)?
         for folder in ["fc", "own", "mute"] { std.sys.Fs.make_dir_all("${dir}/${folder}")? }
         std.sys.Fs.write_atomic("${dir}/own/a.ttf", b"x")?
         let _ = fake_program("${dir}/fc", "fc-list", "[ \"$$1 $$2\" = '--format %{file}\\n' ] || exit 1\necho \"$$HOME $$FONTCONFIG_FILE\" >> ${dir}/asked\necho ${dir}/own/a.ttf")?
         let _ = fake_program("${dir}/fc", "fc-conflist", "exit 0")?
         let _ = fake_program("${dir}/mute", "fc-list", "exit 1")?
-        let wall = fake_program(dir, "wall", "case \"$$2\" in *'\"${dir}/own\"'*) echo shown >> ${dir}/words ;; *) echo not >> ${dir}/words ;; esac\nshift 2\nexec \"$$@\"")?
+        let wall = fake_program(dir, "wall", "case \"$$2\" in *'\"${dir}/own\"'*) said=shown ;; *) said=not ;; esac\ncase \"$$2\" in *'\"${dir}/scratch/freemix-deck-'*) ;; *) said=homeless ;; esac\necho $$said >> ${dir}/words\nshift 2\nexec \"$$@\"")?
         provide { std.sys.Env.Test } {
             std.sys.Env.TestControl.set("FONTCONFIG_FILE", "/srv/x.conf")
             for (place, closed, words, asked) in [("fc", true, "shown\nshown\n", true), ("fc", false, "not\nnot\n", false), ("mute", true, "not\nnot\n", false)] {
