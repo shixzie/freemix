@@ -2,9 +2,15 @@ namespace freemixd_main
 
 // Every FFmpeg child that opens an address over TLS, against a real TLS server that notes what it is told. A
 // server that is not who it should be must not even learn the address: it is part of what is sent first, and
-// may hold a stream key. The way each child is started is the show's own.
+// may hold a stream key. Where the installed FFmpeg cannot see whose certificate it got, an input without a login
+// may still play, but the show has to say so, and one with a login is not started. The way each child is started
+// is the show's own.
 
 priv const TLS_KEY: str = "KEY-SECRET"
+
+/// An authority for `openssl ca`, which dates certificates in every version; `openssl x509` does since 3.4 alone.
+priv const TLS_AUTHORITY: str =
+    "[ca]\ndefault_ca=c\n[c]\ndatabase=ca.index\nnew_certs_dir=.\ndefault_md=sha256\npolicy=p\nrand_serial=yes\n[p]\ncommonName=supplied\n"
 
 priv fn tls_tool(program: str, args: [str], dir: str) -> bool needs { freemix.process.Processes, std.sys.Clock } fails { freemix.process.ProcError } {
     let id = freemix.process.Processes.start(freemix.process.ProcSpec { program: program.clone(), args: args.to_vec(), cwd: .Some(dir.clone()) })?
@@ -27,11 +33,13 @@ priv fn tls_run(line: str, dir: str) -> bool needs { freemix.process.Processes, 
 /// `right` belongs to 127.0.0.1. `wrong` is another host's, `old` ran out in 2020, and nobody vouches for `self`.
 priv fn tls_certificates(dir: str) -> bool needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs } fails { freemix.process.ProcError, std.sys.IoError } {
     if !tls_run("req -x509 -newkey rsa:2048 -nodes -days 2 -keyout ca.key -out ca.pem -subj /CN=fm-test-authority", dir)? { return false }
+    std.sys.Fs.write("${dir}/ca.cnf", std.bytes.of_str(TLS_AUTHORITY))?
+    std.sys.Fs.write("${dir}/ca.index", b"")?
     for (name, host) in [("right", "IP:127.0.0.1"), ("wrong", "DNS:impostor.test"), ("old", "IP:127.0.0.1")] {
         std.sys.Fs.write("${dir}/${name}.ext", std.bytes.of_str("subjectAltName=${host}\nbasicConstraints=CA:FALSE\n"))?
-        let when = if name == "old" { "-not_before 20200101000000Z -not_after 20200201000000Z" } else { "-days 2" }
+        let when = if name == "old" { "-startdate 20200101000000Z -enddate 20200201000000Z" } else { "-days 2" }
         if !tls_run("req -newkey rsa:2048 -nodes -keyout ${name}.key -out ${name}.csr -subj /CN=${name}", dir)? ||
-            !tls_run("x509 -req -in ${name}.csr -CA ca.pem -CAkey ca.key -CAcreateserial ${when} -extfile ${name}.ext -out ${name}.pem", dir)? { return false }
+            !tls_run("ca -batch -notext -config ca.cnf -cert ca.pem -keyfile ca.key ${when} -extfile ${name}.ext -in ${name}.csr -out ${name}.pem", dir)? { return false }
     }
     tls_run("req -x509 -newkey rsa:2048 -nodes -days 2 -keyout self.key -out self.pem -subj /CN=self -addext subjectAltName=IP:127.0.0.1", dir)?
 }
@@ -84,12 +92,30 @@ priv const TLS_LOOK_MS: u64 = 2_500
 /// Ends as soon as something is heard, so only a busy machine needs more than a moment of it.
 priv const TLS_HEAR_MS: u64 = 60_000
 
+/// With `login`, the key is no part of the address.
+priv fn tls_input(url: str, ca: str, login: bool, allow_unchecked: bool) -> freemix.live_source.SourceSpec {
+    let rtmp = url.starts_with("rtmps://")
+    freemix.live_source.SourceSpec {
+        input: .Url(url.clone()), retries: 0
+        video: .Some(freemix.live_source.Canvas { width: 64, height: 64, rate: freemix.types.FPS_25 })
+        access: if url.starts_with("rtsps://") { .None } else {
+            .Some(freemix.live_source.Access {
+                ca_file: .Some(ca.clone()), allow_unchecked
+                key: if login && rtmp { .Some(TLS_KEY.clone()) } else { .None }
+                query: if login && !rtmp { .Some("token=${TLS_KEY}") } else { .None }
+            })
+        }
+    }
+}
+
 priv fn tls_way(way: str, mut server: TlsServer, dir: str) -> TlsTold
     needs { freemix.process.Processes, freemix.live_sink.Sinks, freemix.live_source.Sources, freemix.live_sink.Volume, std.sys.Env, std.sys.Clock, std.sys.Fs }
     fails { freemix.process.ProcError, freemix.live_sink.SinkError, freemix.live_source.SourceError } {
     let ca = "${dir}/ca.pem"
-    let scheme = if way.ends_with("rtsps") { "rtsps" } else if way.ends_with("rtmps") { "rtmps" } else { "https" }
-    let tail = if way.ends_with("list") { "/${TLS_KEY}/a.m3u8" } else if scheme == "rtmps" { "/app/${TLS_KEY}" } else { "/${TLS_KEY}/a.ts" }
+    let login = way.ends_with("login")
+    let scheme = if way.contains("rtsps") { "rtsps" } else if way.contains("rtmps") { "rtmps" } else { "https" }
+    let tail = if way.ends_with("list") { "/${TLS_KEY}/a.m3u8" } else if scheme != "rtmps" { "/${TLS_KEY}/a.ts" }
+        else if login { "/app" } else { "/app/${TLS_KEY}" }
     let url = "${scheme}://127.0.0.1:${server.port}${tail}"
     let until = std.sys.Clock.now() + (if way == "input rtsps" { TLS_LOOK_MS } else { server.look_ms }) * 1_000_000
     if way.starts_with("direct") {
@@ -128,9 +154,15 @@ priv fn tls_way(way: str, mut server: TlsServer, dir: str) -> TlsTold
         let _ = freemix.live_sink.Sinks.reap(h)?
         return if server.heard.is_empty() { .Nothing } else { .Heard }
     }
-    let spec = freemix.live_source.SourceSpec { input: .Url(url), video: .Some(freemix.live_source.Canvas { width: 64, height: 64, rate: freemix.types.FPS_25 }), retries: 0 }
-    if scheme != "rtsps" { spec.access = .Some(freemix.live_source.Access { ca_file: .Some(ca) }) }
-    let id = freemix.live_source.Sources.open(spec)?
+    let id = freemix.live_source.Sources.open(tls_input(url, ca, login, false)) catch {
+        other => {
+            if !login { fail other }
+            // Refused for who may read the login, and for nothing else.
+            let anyway = freemix.live_source.Sources.open(tls_input(url, ca, true, true))?
+            freemix.live_source.Sources.close(anyway)?
+            return .NotStarted
+        }
+    }
     while std.sys.Clock.now() < until && server.heard.is_empty() {
         freemix.live_source.Sources.poll(5)
         tls_listen(mut server)?
@@ -153,8 +185,15 @@ test "tls checks: no FFmpeg child tells an impostor its address, whatever is wro
                 std.test.assert_eq("this machine must have ffmpeg and openssl", std.sys.Env.var("FM_REQUIRE_FFMPEG") ?? "", "")
                 return
             }
-            let version = caps?.version
-            for way in ["direct rtsps", "direct rtmps", "stream rtmps", "input rtsps", "input rtmps", "input https", "input https list"] {
+            let ffmpeg = caps?
+            let version = ffmpeg.version.clone()
+            // Every server here is given by its IP address.
+            let blind = !(ffmpeg.tls ?? freemix.live_sink.TlsChecks {}).allows("rtmps://127.0.0.1/app")
+            let faults: Vec<str> = []
+            for way in [
+                "direct rtsps", "direct rtmps", "stream rtmps", "input rtsps", "input rtmps", "input https", "input https list",
+                "input rtmps login", "input https login",
+            ] {
                 let outcomes: Vec<TlsTold> = []
                 for certificate in ["right", "wrong", "self", "old"] {
                     let server = tls_serve(certificate, dir)?
@@ -162,18 +201,21 @@ test "tls checks: no FFmpeg child tells an impostor its address, whatever is wro
                     freemix.process.Processes.abort(server.child)?
                     outcomes.push(told.clone())
                     let good = match told {
-                        .NotStarted => way == "direct rtsps" || way.ends_with("rtmps"),
+                        .NotStarted => !way.starts_with("input") || (blind && way.ends_with("login")),
                         .Nothing => certificate != "right" || way == "input rtsps",
-                        // The input's own check is known to be missing, and the operator is told so.
-                        .Flagged => way == "input rtsps" || (certificate == "right" && way.ends_with("list")),
+                        // The input's own check is known to be missing, and the operator is told so. Who signed a
+                        // certificate and until when it holds is checked by every FFmpeg but in its rtsps.
+                        .Flagged => way == "input rtsps" || (certificate == "right" && way.ends_with("list")) ||
+                            (blind && !way.ends_with("login") && (certificate == "right" || certificate == "wrong")),
                         .Heard => certificate == "right",
                     }
-                    std.test.assert_eq("${version}: ${way}, certificate ${certificate}: ${told}", good, true)
+                    if !good { faults.push("${way}, certificate ${certificate}: ${told}") }
                 }
                 // One start that is refused is a refusal of that FFmpeg, not of a certificate.
                 let started = outcomes.filter { o => o != .NotStarted }
-                std.test.assert_eq("${version}: ${way}: ${outcomes}", started.is_empty() || started.len() == 4, true)
+                if !started.is_empty() && started.len() != 4 { faults.push("${way}: ${outcomes}") }
             }
+            std.test.assert_eq("${version}: ${std.text.join(faults, "; ")}", faults.is_empty(), true)
         }
     } }
 }
