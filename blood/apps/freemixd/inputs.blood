@@ -346,6 +346,10 @@ priv fn open_network(
         stall_ms: if net.timeout_ms == 0 { 10_000 } else { net.timeout_ms.to_u64() },
     }
     spec.access = network_access(roster_secrets(live.roster).view_of(), id, net)?
+    // FFmpeg up to 7.1 takes the authority and accepts every certificate all the same. Whoever names one expects a check.
+    if net.url.starts_with("rtsps://") && !live.roster.checks_rtsps && spec.access is .Some(a) && a.ca_file.is_some() {
+        fail input_error(id, "the ca_file of its login needs an FFmpeg that checks rtsps certificates (8.0 or newer)")
+    }
     spec.srt_listener = listens
     spec.web_proxy = live.roster.gate.way(net.url)
     let _ = open_feed(mut live, id, "network", spec, net.loss_slate)?

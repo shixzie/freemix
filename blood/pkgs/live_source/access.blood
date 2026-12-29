@@ -19,7 +19,8 @@ pub struct Access {
     /// srt, 10 to 79 characters.
     pub passphrase: Option<str> = .None
     pub stream_id: Option<str> = .None
-    /// Certificates to trust instead of the system's: an absolute path of a PEM file.
+    /// Certificates to trust instead of the system's: an absolute path of a PEM file. With rtsps an FFmpeg up to 7.1 takes it
+    /// and checks nothing, so whoever opens such a source asks `TlsChecks.rtsps` of `freemix.live_sink` first.
     pub ca_file: Option<str> = .None
     /// Send the login although `tls_unchecked` holds, so to whoever answers.
     pub allow_unchecked: bool = false
@@ -65,7 +66,7 @@ pub fn access_fits(url: str, a: Access) -> bool {
     if a.key is .Some(k) && (!visible(k, 512) || k.contains("#") || k.contains("?") || k.contains("/") || !rtmp) { return false }
     if a.passphrase is .Some(p) && (!visible(p, 79) || p.len() < 10 || scheme != "srt") { return false }
     if a.stream_id is .Some(i) && (!visible(i, 512) || scheme != "srt") { return false }
-    if a.ca_file is .Some(f) && (!clean(f, 4096) || !f.starts_with("/") || !(scheme == "https" || scheme == "rtmps")) { return false }
+    if a.ca_file is .Some(f) && (!clean(f, 4096) || !f.starts_with("/") || !(scheme == "https" || scheme == "rtmps" || scheme == "rtsps")) { return false }
     let login = a.user.is_some() || a.bearer.is_some() || a.query.is_some()
     !login || a.allow_unchecked || !tls_unchecked(url)
 }

@@ -242,7 +242,11 @@ dist/freemixd serve studio.freemix --sim --port 19090 --diagnostic-stop-after 10
 # an IPv4 camera that sends from the port it names, or names none; packets from anybody else are dropped. Multicast is not
 # asked for. `rtsps://` passes it too, over the connection alone. `--record-direct` opens its camera in the same way: by TCP
 # first, not by multicast, and with `--allow-stream-host` for a redirect to another private server. FFmpeg 7.1 does not check
-# its certificate; 9.1 does, and wants the authority of a camera that signed itself in `ca_file`.
+# its certificate; 8.0 and later do, and want the authority of a camera that signed itself in `ca_file` of its
+# `--network-secret` file. An FFmpeg that does not check refuses such a file instead of ignoring it. The
+# certificate must name the camera as the input's address does. For a camera reached by IP address that means the IP
+# address, but FFmpeg up to 8.1 with OpenSSL does not look at it: there, give the camera's own certificate in
+# `ca_file`, or an authority that signs for no other device.
 # `--alerts FILE` keeps the last 100 announcements beside the file, in FILE.history, across restarts.
 # `freemix-cli support-bundle` adds the last 300 lines of the daemon's standard error as daemon.log, with known
 # secrets, host names and key-like words masked. Read a bundle before you send it.

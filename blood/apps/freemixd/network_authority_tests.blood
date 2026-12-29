@@ -1,0 +1,42 @@
+namespace freemixd_main
+
+// The certificate authority that the login of an rtsps input names.
+
+priv const CAMERA_AUTHORITY: str = "{\"version\":1,\"address\":\"rtsps://127.0.0.1:9000\",\"ca_file\":\"/etc/PLANTED-ca.pem\"}"
+
+test "url authority: an rtsps input whose login names one opens only with an FFmpeg that checks" {
+    provide { ReelHost } { provide { freemix.live_source.Sources.Ffmpeg } {
+        let p = reel_project()?
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        let id = show.inputs[0].id
+        live.roster.secrets = [parse_network_secret("cam-1", std.bytes.of_str(CAMERA_AUTHORITY))?]
+        let refused = try open_network(mut live, id, camera("rtsps://127.0.0.1:9000/6.ts"), false, native_canvas(p)?)
+        assert refused is .Err(e) && e.message.contains("needs an FFmpeg that checks rtsps certificates") && !e.message.contains("PLANTED") && !e.message.contains("127.0.0.1")
+        assert live.feeds.is_empty()
+        live.roster.checks_rtsps = true
+        open_network(mut live, id, camera("rtsps://127.0.0.1:9000/6.ts"), false, native_canvas(p)?)?
+        assert live.feeds.len() == 1
+        live.feeds[0].owner = show.inputs[0].generation
+        live.audio = .Some(freemix.live_audio.LiveAudio.new(p, show)?)
+        let _ = reel_turn(mut live, mut show, p)?
+        let scripts = ReelLog.scripts()
+        assert scripts.any { s => s.contains("option tls_verify '1'\n") && s.contains("option ca_file '/etc/PLANTED-ca.pem'\n") }
+        for run in ReelLog.launched() { assert !"${run}".contains("PLANTED") }
+        assert !std.json.encode(describe_media(live)).contains("PLANTED")
+        close_feed(mut live.feeds[0])
+        live.roster.checks_rtsps = false
+        // Without an authority nothing has changed: the input opens and says that nobody checks.
+        open_network(mut live, id, camera("rtsps://127.0.0.1:9000/6.ts", .None), false, native_canvas(p)?)?
+        assert live.feeds.len() == 2 && live.feeds[1].status.notice == .Some("tls_unchecked")
+        close_feed(mut live.feeds[1])
+    } }
+}
+
+test "url authority: another protocol's authority asks nothing of rtsps, and FFmpeg is asked only where one may come" {
+    let camera_file = [parse_network_secret("a", std.bytes.of_str(CAMERA_AUTHORITY))?]
+    let web = [parse_network_secret("a", std.bytes.of_str("{\"address\":\"https://h\",\"ca_file\":\"/ca.pem\"}"))?]
+    let login = [parse_network_secret("a", std.bytes.of_str("{\"address\":\"rtsps://h\",\"user\":\"u\",\"password\":\"p\",\"allow_unchecked_tls\":true}"))?]
+    assert rtsps_authority_possible(camera_file, false) && !rtsps_authority_possible(web, false) && !rtsps_authority_possible(login, false) && !rtsps_authority_possible([], false)
+    assert rtsps_authority_possible([], true)
+}
