@@ -209,6 +209,27 @@ test "managed MP4: a replaced primary directory cannot receive media or metadata
     }
 }
 
+test "managed MP4: a pass over another folder with the same fallback leaves an open recording to its own pass and calls it no failure" {
+    provide { HostRig } {
+        let tmp = std.test.TempDir.with_prefix("shared-fallback")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let (own, other, spare) = ("${base}/own", "${base}/other", "${base}/spare")
+        for folder in [own, other, spare] { std.sys.Fs.make_dir_all(folder)? }
+        let w = start_small(own, .Some(spare.clone()))?
+        assert queue_pcm(mut w, audio_of(0)) && consume_record(mut w, small_fragment(1)?)
+        unlock_roots(mut w.roots)
+        let leaf = manifest_name("primary.mp4")
+        let before = read_book(spare, leaf)
+        assert before is .Some(_)
+        assert recover_recordings(other, .Some(spare.clone())) == (RecordRecovery { elsewhere: 1 })
+        assert read_book(spare, leaf) == before && read_book(own, leaf) == before && read_book(other, leaf) is .None
+        let done = recover_recordings(own, .Some(spare.clone()))
+        assert done.recovered == 1 && done.failed == 0 && done.elsewhere == 0
+        assert recover_recordings(other, .Some(spare.clone())) == (RecordRecovery {})
+    }
+}
+
 test "managed MP4: equal names on independent volumes do not authorize merging or overwriting either manifest" {
     provide { HostRig } {
         let tmp = std.test.TempDir.with_prefix("recording-names")?

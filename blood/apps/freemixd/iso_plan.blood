@@ -270,8 +270,8 @@ priv fn recover_iso(launch: IsoLaunch, cwd: str) needs { std.sys.Fs, std.sys.Std
         if seen.contains(dir) { continue }
         let r = freemix.live_sink.recover_recordings(dir, real.fallback)
         seen.push(dir)
-        if r.recovered + r.locked + r.failed > 0 {
-            std.sys.Stdio.eprintln("FREEMIXD_ISO_RECOVERY\tv=1\trecovered=${r.recovered}\tlocked=${r.locked}\tfailed=${r.failed}")
+        if r.recovered + r.locked + r.failed + r.elsewhere > 0 {
+            std.sys.Stdio.eprintln("FREEMIXD_ISO_RECOVERY\tv=1\trecovered=${r.recovered}\tlocked=${r.locked}\tfailed=${r.failed}\telsewhere=${r.elsewhere}")
         }
     }
 }
