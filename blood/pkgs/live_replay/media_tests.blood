@@ -34,15 +34,13 @@ priv fn tone_from(samples: [f32], from: u64) -> bool {
     false
 }
 
-priv fn silent_at(samples: [f32], i: u64) -> bool { std.f32.abs(samples[2*i]) < 0.0001 && std.f32.abs(samples[2*i+1]) < 0.0001 }
-
 /// One tick of a deck that plays an event. Its sound comes up in the first 20 ms of the event and goes down in the last.
 priv fn event_tone(blocks: [freemix.live_audio.SourceBlock], id: u64, begins: bool, ends: bool) -> bool {
     for block in blocks {
         if block.input.value != id { continue }
         if block.samples.len() != 4800 || !tone_from(block.samples.view_of(), freemix.replay_io.SOUND_EDGE) { return false }
-        let start = if begins { silent_at(block.samples.view_of(), 0) } else { tone_from(block.samples.view_of(), 0) }
-        return start && (!ends || silent_at(block.samples.view_of(), 2399))
+        // A tone begins with nothing by itself, so the whole first and last millisecond are asked for.
+        return tone_from(block.samples.view_of(), 0) != begins && tone_from(block.samples.view_of(), 2352) != ends
     }
     false
 }
