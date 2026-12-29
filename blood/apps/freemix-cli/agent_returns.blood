@@ -85,7 +85,7 @@ priv fn agent_answer_fields(path: str) -> str {
         "relay.nodes" | "relay.approve" | "relay.revoke" => "studio_code:text, nodes:[{node:text, code:text, camera:flag, screen:flag, application_audio:flag, paired_at_ms:int, online:flag, name:text, offers:int}], waiting:[{code:text, seen_at_ms:int}], revoked:[text]",
         "telestrator.list" => "run:digits, boards:[{input:digits, state:text, shown:flag, width:int, height:int, pointer_ms:int, buttons:[{slot:int, label:text, action:text, shortcut:text?, ready:flag}]}]",
         "telestrator.people" => "run:digits, boards:[{input:digits, people:[{principal:digits, drawing:flag, marks:int}]}]",
-        "shortcuts.list" => "items:[{shortcut:digits, name:text, enabled:flag, key:text?, osc:text?, runs:text, needsSelection:flag, needsEdit:flag, needsAudio:flag}], total:int",
+        "shortcuts.list" => "items:[{shortcut:digits, name:text, enabled:flag, key:text?, osc:text?, runs:text, needsSelection:flag, needsEdit:flag, needsAudio:flag, scripts?:[digits]}], total:int",
         "ptz.list" => "run:digits, closing:flag, cameras:[{input:digits, generation:digits, epoch:digits, serial:digits, state:text, resting:flag, held:flag, recalling:int?, presets:int, pan:int?, tilt:int?, zoom:int?, settled:flag, last:text?}]",
         "keys.list" => "version:text, keys:[{keys:text, does:text, page:text, tile:flag, name:text, repeats:flag, enabled:flag}], conflicts:[text], notes:[text]",
         "installation.check" => "ok:flag, release:text, failed:int, warnings:int, next:text, checks:[{check:text, state:text, finding:text, detail:text, fix:text}]",

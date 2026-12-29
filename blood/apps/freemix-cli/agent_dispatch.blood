@@ -167,6 +167,7 @@ priv fn agent_near(catalogue: Vec<AgentSpec>, access: AgentAccess, path: str) ->
 priv fn agent_guards(access: AgentAccess, spec: AgentSpec, args: std.json.Value) fails { AgentError } {
     agent_validate_values(agent_parameters(spec), args) catch { e => fail agent_taught(e, [spec.clone()]) }
     agent_script_guard(access, spec, args)?
+    agent_shortcut_guard(access, spec, args)?
     if agent_edits_by_shortcut(spec, args)? && !agent_holds(access, "edit") {
         fail agent_error("grant_required", "A shortcut that needs editing rights needs the 'edit' launch grant as well. Ask the operator before changing access.")
     }

@@ -427,6 +427,29 @@ def main():
     show.script("script", "stop", "all")
     passed("an agent runs and stops only the script it was granted, by its run; log and journal say it was an agent")
 
+    # Nor does a shortcut carry an agent past its grants, neither one it saves nor one it finds.
+    def agent_shortcut(method, key, grants, refused="", **more):
+        now = show.agent("show.get", {})
+        args = {"project": now["project"], "log": now["log"], "revision": now["revision"], "retryKey": key, "shortcut": "61", **more}
+        try: show.cli("agent", "call", method, json.dumps(args), "--control", "127.0.0.1:%d" % show.control, "--project", now["project"], "--grant", grants)
+        except Failed as why:
+            expect(refused and "grant_required" in str(why) and refused in str(why), "%s with %s: %s" % (method, grants, why))
+            return
+        expect(not refused, "%s was accepted with %s" % (method, grants))
+    named, looks = "script:%d" % CUTTER, "preview:%s" % show.agent("show.get", {})["program"]
+    saved = {"create": True, "name": "Cutter", "enabled": True, "steps": [looks, named]}
+    agent_shortcut("shortcuts.save", "sc-1", "edit,switch", "Step 2 (%s)" % named, **saved)
+    agent_shortcut("shortcuts.save", "sc-2", "edit," + named, "Step 1 (preview)", **saved)
+    agent_shortcut("shortcuts.save", "sc-3", "edit,switch," + named, **saved)
+    at = show.status()["revision"]
+    agent_shortcut("shortcuts.run", "sc-4", "automation,edit,switch", "Step 2 of shortcut 61 starts script %d" % CUTTER)
+    expect(show.status()["revision"] == at and show.run_state(CUTTER) == "idle", "a refused shortcut did something")
+    agent_shortcut("shortcuts.run", "sc-5", "automation," + named)
+    show.until("the shortcut's script waits", lambda: show.run_state(CUTTER) == "waiting")
+    show.script("script", "stop", str(CUTTER))
+    agent_shortcut("shortcuts.remove", "sc-6", "edit")
+    passed("a shortcut starts a script for an agent, and takes one from it, only with that script's grant")
+
     actors(show)
     automation(show)
     from_catalogue(show)
