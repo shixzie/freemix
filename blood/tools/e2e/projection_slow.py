@@ -27,6 +27,8 @@ def ask(port, path):
     try:
         with urllib.request.urlopen(call, timeout=30) as r: body = r.read()
     except urllib.error.HTTPError as e:
+        # A press that waits too long has its own status; a wrong address or a wrong right would test nothing.
+        if e.code in (400, 401, 403, 404, 405): raise OSError("%s answered %d" % (path, e.code))
         body = e.read()
     return body, sent, time.monotonic()
 
@@ -47,7 +49,7 @@ class Presses(threading.Thread):
         n = 0
         while self.on:
             n += 1
-            try: _, sent, got = ask(self.port, "/api/?Function=SetVolume&Input=1&Value=%d" % (20 + n % 60))
+            try: _, sent, got = ask(self.port, "/api?Function=SetVolume&Input=1&Value=%d" % (20 + n % 60))
             except OSError as e: self.odd = str(e); return
             self.took.append((sent, got - sent))
             # Room for the status call.
