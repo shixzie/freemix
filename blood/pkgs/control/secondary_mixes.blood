@@ -79,6 +79,10 @@ priv fn bank_plan(payload: freemix.protocol.BankCommand) -> Result<ControlComman
                 },
             } },
         .RemoveStinger { slot } => .RemoveStinger { slot: slot.number },
+        .StingerTo { targets, source, slot, duration_frames } => .ApplyMixEffect {
+            targets: targets.map { n => n.number },
+            effect: .StingerTo { slot: slot.number, source: live_source(source), duration_frames },
+        },
     }
     .Ok(ControlCommandPlan { commands: [move command] })
 }

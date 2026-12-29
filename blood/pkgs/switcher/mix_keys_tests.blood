@@ -168,3 +168,85 @@ test "secondary keys: every bank path agrees with a bounded walk across sparse a
     }
     assert !paths.connected(0, 1) && !paths.connected(255, 2)
 }
+
+/// Two mixes with a Preview, one without, and slot 1 ready with a cut after two pictures.
+priv fn named_stinger_show(available: bool = true) -> SwitcherState {
+    let slot = StingerDescriptor { media_input: input(3), preload: true, cut_point_frames: 2,
+        audio_policy: .Muted, missing_media_fallback: .Cut }
+    let configured = step(with_secondary_mixes(), .ConfigureStinger { slot: 1, descriptor: slot })
+    if !available { return configured.state }
+    step(configured.state, .PreloadStinger { slot: 1, media_available: true }).state
+}
+
+priv fn named_stinger(targets: Vec<u8>, value: u64) -> SwitcherCommand {
+    .ApplyMixEffect { targets: targets.clone(), effect: .StingerTo { slot: 1, source: .Input(input(value)), duration_frames: 4 } }
+}
+
+test "named Stinger: the source goes on air on every target together, whatever stands on Preview and also without one" {
+    let state = named_stinger_show()
+    // 4 stands on Preview of mix 2 only. Mix 3 has no Preview.
+    let live = step(state, named_stinger([1, 2, 3], 4))
+    assert live.accepted() && clean(live.state)
+    let before = [input(1), input(3)]
+    for i in 1..=4 {
+        live = step(live.state, .Tick)
+        assert clean(live.state)
+        for k in 0..2 {
+            assert live.state.mixes[k].program == .Input(if i < 2 { before[k] } else { input(4) })
+            assert live.state.mixes[k].preview == .Some(.Input(if i < 2 { input(4) } else { before[k] }))
+        }
+        assert live.state.mixes[2].program == (if i < 2 { MixSource.Mix(2) } else { .Input(input(4)) }) && live.state.mixes[2].preview is .None
+        for k in 0..3 { assert live.state.mixes[k].is_idle() == (i == 4) }
+    }
+    // Without the clip its fallback does the same at once.
+    let cut = step(named_stinger_show(false), named_stinger([3, 1], 4))
+    assert cut.accepted() && clean(cut.state)
+    assert cut.state.mixes[0].program == .Input(input(4)) && cut.state.mixes[0].preview == .Some(.Input(input(1)))
+    assert cut.state.mixes[2].program == .Input(input(4))
+}
+
+test "named Stinger: a source that is there or on its way is accepted without a change, and any other waits for the end" {
+    let state = named_stinger_show()
+    let there = step(state, named_stinger([1], 1))
+    assert there.accepted() && there.state.mixes == state.mixes
+    // Pressed twice: the second press changes nothing, before the cut and after it.
+    let live = step(state, named_stinger([1], 4))
+    for _ in 0..3 {
+        let again = step(live.state, named_stinger([1], 4))
+        assert again.accepted() && again.state.mixes == live.state.mixes
+        for other in [2u64, 3] {
+            let late = step(live.state, named_stinger([1], other))
+            assert refused_with(late, .TransitionInProgress { mix: 1 }) && late.state == live.state
+        }
+        live = step(live.state, .Tick)
+    }
+    // The source that it leaves is still on Program and not done.
+    let leaving = step(state, named_stinger([1], 4)).state
+    assert refused_with(step(leaving, named_stinger([1], 1)), .TransitionInProgress { mix: 1 })
+    // One mix has it already, the other one takes it.
+    let half = step(state, named_stinger([2, 1], 3))
+    assert half.accepted() && half.state.mixes[1] == state.mixes[1] && half.state.mixes[0].transition is .Some(_)
+    // A held T-bar can end on either side.
+    let held = step(state, .StartTBar { mix: 1, kind: .Fade }).state
+    for value in [1u64, 2, 4] { assert refused_with(step(held, named_stinger([1], value)), .TransitionInProgress { mix: 1 }) }
+}
+
+test "named Stinger: a refusal on the last target leaves Preview and Program of all of them" {
+    let state = named_stinger_show()
+    assert refused_with(step(state, named_stinger([1, 2, 7], 4)), .UnknownMix { mix: 7 })
+    let bad: Vec<MixEffect> = [
+        // Mix 3 shows mix 2, so mix 2 cannot show mix 3.
+        .StingerTo { slot: 1, source: .Mix(3), duration_frames: 4 },
+        .StingerTo { slot: 1, source: .Input(input(99)), duration_frames: 4 },
+        .StingerTo { slot: 2, source: .Input(input(4)), duration_frames: 4 },
+        // Shorter than the cut point.
+        .StingerTo { slot: 1, source: .Input(input(4)), duration_frames: 1 },
+    ]
+    for effect in bad {
+        let out = step(state, .ApplyMixEffect { targets: [2], effect })
+        assert !out.accepted() && out.state == state
+    }
+    let busy = step(state, .StartTBar { mix: 2, kind: .Fade }).state
+    let out = step(busy, named_stinger([1, 2], 4))
+    assert refused_with(out, .TransitionInProgress { mix: 2 }) && out.state == busy
+}

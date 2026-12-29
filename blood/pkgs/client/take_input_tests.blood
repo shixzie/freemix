@@ -7,3 +7,14 @@ test "take input: an older choice for Preview is no longer shown once a named so
     let _ = session.queue_command(.TakeInput { input: ts_id(2), kind: .None, duration_frames: 0 }, .None, .None, 11)?
     assert session.replica.optimistic_preview is .None && session.replica.optimistic_command_id is .None
 }
+
+test "take input: a Stinger that names its source on the main mix ends an older choice for Preview, and one on another mix does not" {
+    let session = ts_ready_session(5)?
+    let slot = freemix.protocol.WireStingerSlotId { number: 1 }
+    let _ = session.queue_command(.SelectPreview { input: ts_id(1) }, .None, .None, 10)?
+    for (number, kept) in [(2u8, true), (1, false)] {
+        let targets = [freemix.protocol.WireMixNumber { number }]
+        let _ = session.queue_command(.Bank { operation: .StingerTo { targets, source: .Input(ts_id(2)), slot, duration_frames: 5 } }, .None, .None, 11)?
+        assert session.replica.optimistic_preview.is_some() == kept && session.replica.optimistic_command_id.is_some() == kept
+    }
+}

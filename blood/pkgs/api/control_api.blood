@@ -105,7 +105,8 @@ priv fn api_transition_kind(kind: str) -> freemix.protocol.TransitionFavoriteEff
 }
 
 priv fn stinger_payload(body: ApiTransitionRequest, snapshot: freemix.protocol.SnapshotMessage,
-    slot: freemix.protocol.WireStingerSlotId, duration_frames: u32) -> freemix.protocol.CommandPayload fails { ApiError } {
+    slot: freemix.protocol.WireStingerSlotId, duration_frames: u32, named: Option<freemix.protocol.WireInputId>)
+    -> freemix.protocol.CommandPayload fails { ApiError } {
     let .Some(revision) = body.expected_revision else {
         fail ApiError.BadRequest { detail: "a Stinger requires expected_revision" }
     }
@@ -118,6 +119,10 @@ priv fn stinger_payload(body: ApiTransitionRequest, snapshot: freemix.protocol.S
         }
     } else if revision > snapshot.revision || body.idempotency_key.is_none() {
         fail ApiError.Conflict { detail: "check Preview and the current Stinger slot" }
+    }
+    if named is .Some(input) {
+        let main = freemix.protocol.WireMixNumber { number: 1 }
+        return .Bank { operation: .StingerTo { targets: [main], source: .Input(input), slot, duration_frames } }
     }
     .Bank { operation: .Stinger { slot, duration_frames } }
 }
@@ -171,9 +176,6 @@ pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAut
         let caller = require_caller(auth)?
         let snapshot = authority_snapshot()?
         let effect = api_transition_kind(body.kind)?
-        if effect is .Stinger(_) && body.input.is_some() {
-            fail ApiError.BadRequest { detail: "a Stinger takes Preview; select its source there first" }
-        }
         let duration_ms = match body.duration_ms {
             .Some(value) => value,
             .None => DEFAULT_TRANSITION_MILLIS,
@@ -192,7 +194,7 @@ pub layer ControlApiLive: ControlApi needs { freemix.ingress.Authority, TokenAut
             } else {
                 freemix.protocol.CommandPayload.Transition { kind, duration_frames }
             },
-            .Stinger(slot) => stinger_payload(body, snapshot, slot, duration_frames)?,
+            .Stinger(slot) => stinger_payload(body, snapshot, slot, duration_frames, named)?,
         }
         let cmd_id = api_command_id(caller.principal_id, body.idempotency_key)?
         submit_api_command(caller, payload, cmd_id, body.expected_revision)?

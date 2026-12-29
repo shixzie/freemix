@@ -120,3 +120,15 @@ test "secondary: a restored Stinger is unarmed until media arrives and a group f
     let again = h_ok(swapped, .FireStinger { slot: 8, duration_frames: 4 }).show
     assert again.switcher.mixes[0].transition.is_some() && again.switcher.mixes[0].t_bar.is_none()
 }
+
+test "secondary: a Stinger to a closed input is refused, and to an open one it asks nothing of the closed Preview" {
+    let show = h_ok(ShowState.demo(), .SetSecondaryMix { number: 2, config: .Some(bank_pair()) }).show
+    let slot = freemix.model.StingerConfig { slot: 8, media_input: input4(), preload: true, cut_point_frames: 2, missing_media_fallback: .Cut }
+    let ready = h_ok(show, .ConfigureStinger { slot: 8, descriptor: stinger_descriptor(slot) }).show
+    // It stands on Preview of mix 2.
+    let closed = h_ok(ready, .SetInputLifecycle { edit: .SetClosed { input: input3(), closed: true } }).show
+    let _ = h_refused(closed, .ApplyMixEffect { targets: [2], effect: .Stinger { slot: 8, duration_frames: 4 } })
+    let _ = h_refused(closed, .ApplyMixEffect { targets: [1, 2], effect: .StingerTo { slot: 8, source: .Input(input3()), duration_frames: 4 } })
+    let taken = h_ok(closed, .ApplyMixEffect { targets: [1, 2], effect: .StingerTo { slot: 8, source: .Input(input4()), duration_frames: 4 } }).show
+    assert taken.current_program() == .Some(input4()) && taken.switcher.mixes[1].program == .Input(input4())
+}

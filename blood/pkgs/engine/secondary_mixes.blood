@@ -137,6 +137,7 @@ priv fn apply_effect(mut show: ShowState, targets: [u8], effect: freemix.switche
     }
     if effect is .Overlay { source: .Some(source), .. } { source_open(show, source)? }
     if effect is .Stinger { .. } { for n in targets { check_pair(show, n)? } }
+    if effect is .StingerTo { source, .. } { source_open(show, source)? }
     apply_switcher(mut show, .ApplyMixEffect { targets: targets.to_vec(), effect }, mut events)
 }
 

@@ -205,7 +205,7 @@ pub fn authorize_payload(
     principal: freemix.auth.Principal,
     payload: freemix.protocol.CommandPayload,
 ) -> bool needs { freemix.auth.AuthGate } {
-    if payload is .TakeInput { input, .. } && !authorize_payload(principal, .SelectPreview { input }) { return false }
+    if payload.names_its_picture() && (try freemix.auth.AuthGate.authorize(principal, .SelectPreview)).is_err() { return false }
     let action = if payload is .Grade { .. } && principal.has_role(.Operator) {
         freemix.auth.Action.AutoTransition
     } else { command_required_action(payload) }

@@ -747,9 +747,10 @@ pub fn payload_permitted_for_role(
         .Some(value) => value,
         .None => return false,
     }
-    if payload is .TakeInput { input, .. } && !payload_permitted_for_role(role, .SelectPreview { input }) { return false }
+    let policy = freemix.auth.Policy.production()
+    if payload.names_its_picture() && !policy.can_role(auth_role, .SelectPreview, freemix.auth.AccessContext.local()) { return false }
     let action = payload_required_action(payload)
-    freemix.auth.Policy.production().can_role(
+    policy.can_role(
         auth_role,
         action,
         freemix.auth.AccessContext.local(),

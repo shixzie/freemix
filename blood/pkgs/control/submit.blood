@@ -157,7 +157,7 @@ fn authorize_submit(
         return .Err(trigger_forbidden())
     }
     // It changes both buses, and nothing may be left half done.
-    if payload is .TakeInput { .. } { authorize_action(caller, .SelectPreview)? }
+    if payload.names_its_picture() { authorize_action(caller, .SelectPreview)? }
     authorize_action(caller, payload_required_action(payload))
 }
 

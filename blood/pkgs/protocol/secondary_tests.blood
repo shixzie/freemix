@@ -112,3 +112,38 @@ test "secondary wire: the full fifteen-bank roster with eight keys each fits one
     batch.events[0].event_type = "secondary_mix_changed"
     assert (try batch.validate()).is_err()
 }
+
+test "secondary wire: the exact words of a Stinger that names its source, and what it may not name" {
+    let slot = WireStingerSlotId { number: 8 }
+    let to = CommandPayload.Bank { operation: .StingerTo { targets: [wire_bank(1), wire_bank(16)], source: .Input(WireInputId { value: 5_000_000_000 }), slot, duration_frames: 30 } }
+    let text = "{\"Bank\":{\"operation\":{\"StingerTo\":{\"targets\":[1,16],\"source\":{\"Input\":5000000000},\"slot\":8,\"duration_frames\":30}}}}"
+    assert std.json.encode(to) == text && std.json.decode<CommandPayload>(text)? == to
+    let message = ClientMessage.Command(media_command(to))
+    assert decode_client_line(encode_client_line(message)?)? == message
+    // It names its picture as a take of an input does. The Stinger that takes Preview does not, and its words are the old ones.
+    let plain = CommandPayload.Bank { operation: .Stinger { slot, duration_frames: 30 } }
+    assert to.names_its_picture() && CommandPayload.TakeInput { input: id1(), kind: .None, duration_frames: 0 }.names_its_picture() && !plain.names_its_picture()
+    assert std.json.encode(plain) == "{\"Bank\":{\"operation\":{\"Stinger\":{\"slot\":8,\"duration_frames\":30}}}}"
+    let source = WireSecondaryMixSource.Input(id1())
+    let bad: Vec<BankCommand> = [
+        .StingerTo { targets: [], source, slot, duration_frames: 3 }, .StingerTo { targets: [wire_bank(2), wire_bank(2)], source, slot, duration_frames: 3 },
+        .StingerTo { targets: [wire_bank(17)], source, slot, duration_frames: 3 }, .StingerTo { targets: [wire_bank(1)], source: .Mix(wire_bank(2)), slot, duration_frames: 3 },
+        .StingerTo { targets: [wire_bank(2)], source: .Mix(wire_bank(2)), slot, duration_frames: 3 },
+        .StingerTo { targets: [wire_bank(1)], source: .Input(WireInputId { value: 0 }), slot, duration_frames: 3 },
+        .StingerTo { targets: [wire_bank(1)], source, slot: WireStingerSlotId { number: 9 }, duration_frames: 3 },
+        .StingerTo { targets: [wire_bank(1)], source, slot, duration_frames: 0 }, .StingerTo { targets: [wire_bank(1)], source, slot, duration_frames: 3601 },
+    ]
+    for cmd in bad { assert (try media_command(.Bank { operation: cmd.clone() }).validate()).is_err() }
+}
+
+test "secondary wire: a Stinger may run on a mix without a Preview, and with one it still goes there" {
+    let run = WireSecondaryMixState { number: wire_bank(2), program: .Some(.Input(id1())), preview: .None,
+        kind: .Some(.Stinger { slot: WireStingerSlotId { number: 8 }, duration_frames: 4 }), destination: .Some(.Input(id2())),
+        numerator: 1, denominator: 4 }
+    validate_states([run.clone()])?
+    // Behind its cut the source is on Program.
+    validate_states([WireSecondaryMixState { program: run.destination, numerator: 3, ..run.clone() }])?
+    let elsewhere = WireSecondaryMixState { preview: .Some(.Mix(wire_bank(1))), ..run.clone() }
+    assert (try validate_states([elsewhere])).is_err()
+    validate_states([WireSecondaryMixState { preview: run.destination, ..run.clone() }])?
+}

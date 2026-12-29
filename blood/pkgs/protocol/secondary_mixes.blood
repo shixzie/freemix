@@ -22,6 +22,14 @@ pub enum BankCommand {
     ConfigureStinger { slot: WireStingerSlotId, media_input: WireInputId, preload: bool, cut_point_frames: u32,
         audio_policy: StingerAudioPolicy, missing_media_fallback: StingerMissingMediaFallback }
     RemoveStinger { slot: WireStingerSlotId }
+    /// Names its picture: `source` goes on air on every target in one revision, whatever stands on Preview there.
+    StingerTo { targets: Vec<WireMixNumber>, source: WireSecondaryMixSource, slot: WireStingerSlotId, duration_frames: u32 }
+}
+
+/// Whether the command puts a source that it names on Program and can move Preview for it. It needs the right to select Preview
+/// too, and it is good on every Preview.
+pub fn CommandPayload.names_its_picture(payload: CommandPayload) -> bool {
+    payload is .TakeInput { .. } | .Bank { operation: .StingerTo { .. } }
 }
 
 pub fn BankCommand.token(cmd: BankCommand) -> str {
@@ -43,6 +51,7 @@ pub fn BankCommand.token(cmd: BankCommand) -> str {
         .Stinger { .. } => "stinger",
         .ConfigureStinger { .. } => "stinger_configure",
         .RemoveStinger { .. } => "stinger_remove",
+        .StingerTo { .. } => "stinger_to",
     }
 }
 
@@ -57,7 +66,7 @@ pub fn BankCommand.action(cmd: BankCommand) -> BankAction {
         .SecondaryMixFadeToBlack { .. } => .FadeToBlack,
         .SecondaryMixTransition { .. } | .SecondaryMixTransitionTo { .. } | .SecondaryMixStartTBar { .. }
         | .SecondaryMixSetTBarPosition { .. } | .SecondaryMixCommitTBar { .. } | .SecondaryMixCancelTBar { .. }
-        | .Stinger { .. } | .MixStinger { .. } => .Transition,
+        | .Stinger { .. } | .MixStinger { .. } | .StingerTo { .. } => .Transition,
         .SetMixOverlay { source, .. } => if source.is_some() { .OverlayOn } else { .OverlayOff },
     }
 }
@@ -197,6 +206,8 @@ pub fn BankCommand.validate(cmd: BankCommand) fails { WireError } {
         .ConfigureStinger { slot, media_input, cut_point_frames, .. } =>
             WireStingerSlotId.new(slot.number).is_some() && media_input.value != 0 && cut_point_frames <= 3600,
         .RemoveStinger { slot } => WireStingerSlotId.new(slot.number).is_some(),
+        .StingerTo { targets, source, slot, duration_frames } => valid_targets(targets, .Some(source)) &&
+            WireStingerSlotId.new(slot.number).is_some() && bank_duration(duration_frames),
     }
     if !valid { fail bad_bank() }
 }
@@ -276,8 +287,8 @@ priv fn validate_states(states: [WireSecondaryMixState]) fails { WireError } {
             } else {
                 if !bank_duration(s.denominator) { fail bad_bank() }
                 if kind is .Stinger { slot, duration_frames } {
-                    if s.preview.is_none() || WireStingerSlotId.new(slot.number).is_none() || duration_frames != s.denominator ||
-                        (s.destination != s.preview && s.destination != s.program) { fail bad_bank() }
+                    if WireStingerSlotId.new(slot.number).is_none() || duration_frames != s.denominator ||
+                        (s.preview.is_some() && s.destination != s.preview && s.destination != s.program) { fail bad_bank() }
                 } else if s.destination == s.program || (s.preview.is_some() && s.destination != s.preview) { fail bad_bank() }
             }
         } else if s.manual || s.destination.is_some() || s.numerator != 0 || s.denominator != 1 { fail bad_bank() }
