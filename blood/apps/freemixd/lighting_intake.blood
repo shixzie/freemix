@@ -35,6 +35,21 @@ priv struct LightingCount {
     cut: u64 = 0
 }
 
+/// What became of the levels that a port sends. The system says only what it did not take: what is lost on the way, and a
+/// cable that is out, look like success.
+priv struct LightingSent {
+    /// Packets that it did not take, since the start and since the last good line.
+    failed: u64 = 0
+    fresh: u64 = 0
+    /// Of the last one.
+    why: str = ""
+    /// Since when everything has left. None after a failure.
+    good_ms: Option<u64> = .None
+    /// The operator knows that something does not leave.
+    told: bool = false
+    line_ms: Option<u64> = .None
+}
+
 /// A desk that has asked who is there.
 priv struct LightingCaller {
     ip: std.sys.Ipv4Addr
@@ -334,6 +349,27 @@ priv fn lighting_watch(mut desk: LightingDesk, peer: std.sys.SocketAddr, now_ms:
     desk.shown = LightingShown { live, rival, at_ms: .Some(now_ms) }
 }
 
+/// Tells when levels do not leave, at most once in ten seconds for each port, and when they have left again for a second.
+priv fn lighting_tell_sends(mut ports: Vec<LightingPort>, now_ms: u64) needs { std.sys.Stdio } {
+    for port in mut ports {
+        if port.lost { port.sent.good_ms = .None } else if port.sent.good_ms.is_none() { port.sent.good_ms = .Some(now_ms) }
+        let start = "freemixd: lighting port ${port.bind.text()}: levels for ${port.peer.text()}"
+        if port.sent.told {
+            let .Some(good) = port.sent.good_ms else { continue }
+            if now_ms.saturating_sub(good) < LIGHTING_SAY_MS { continue }
+            std.sys.Stdio.eprintln("${start} leave again. Packets lost in between: ${port.sent.fresh}")
+            port.sent.told = false
+            port.sent.fresh = 0
+            continue
+        }
+        if port.sent.fresh == 0 { continue }
+        if port.sent.line_ms is .Some(last) && now_ms.saturating_sub(last) < LIGHTING_TALLY_MS { continue }
+        std.sys.Stdio.eprintln("${start} could not be sent (${port.sent.why}). The lights keep their last picture or do what they do without a signal. After each failure one black picture is sent, so they can go dark for a moment")
+        port.sent.told = true
+        port.sent.line_ms = .Some(now_ms)
+    }
+}
+
 /// Tells of packets that were thrown away, at most once in ten seconds for each port. Two habits of a desk that
 /// are no fault are told once in all.
 priv fn lighting_tally(mut port: LightingPort, now_ms: u64) needs { std.sys.Stdio } {
@@ -369,6 +405,7 @@ priv fn lighting_tally(mut port: LightingPort, now_ms: u64) needs { std.sys.Stdi
 priv fn lighting_rows(ports: [LightingPort]) -> Vec<freemix.protocol.StatisticsRow> {
     let out: Vec<freemix.protocol.StatisticsRow> = []
     for i in 0..ports.len() {
+        if !ports[i].sends.is_empty() { out.push(stat_row("lighting.sends_failed", "count", .Value(ports[i].sent.failed), "${i + 1}")) }
         if ports[i].desks.is_empty() { continue }
         for desk in ports[i].desks {
             let place = "${i + 1}.${desk.receiver.universe}"

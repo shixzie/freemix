@@ -148,7 +148,12 @@ priv fn lighting_send_port(mut port: LightingPort, black: bool) -> bool needs { 
     let ok = true
     for i in 0..port.sends.len() {
         let .Ok(bytes) = try lighting_bytes(port, i, black) else { ok = false; continue }
-        if (try std.sys.Net.send_to(fd, port.peer, bytes.view_of())) != .Ok(bytes.len()) { ok = false }
+        let taken = try std.sys.Net.send_to(fd, port.peer, bytes.view_of())
+        if taken == .Ok(bytes.len()) { continue }
+        ok = false
+        port.sent.why = if taken is .Err(e) { lighting_unsent(e) } else { "only a part was taken" }
+        port.sent.failed += 1
+        port.sent.fresh += 1
     }
     let _ = std.os.into_raw(move fd)
     // Require a clean blackout on every granted universe after a send
@@ -199,11 +204,13 @@ priv fn lighting_worker(grant: LightingLaunch) -> bool
             let at = std.sys.Clock.now() / 1_000_000
             if LightingQueue.closed() { break }
             let _ = lighting_send(mut plan.ports, black || at >= valid_until)
+            lighting_tell_sends(mut plan.ports, at)
             next_send = at.saturating_add(plan.interval_ms)
         }
         std.sys.Clock.sleep(std.time.millis(5))
     }
     let dark = lighting_send(mut plan.ports, true)
+    lighting_tell_sends(mut plan.ports, std.sys.Clock.now() / 1_000_000)
     lighting_close(mut plan.ports)
     dark
 }
