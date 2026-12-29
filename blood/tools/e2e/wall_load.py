@@ -9,7 +9,8 @@ SECONDS, INPUTS = int(os.environ.get("WALL_SECONDS", "60")), range(1, 9)
 SIZES = {1: (640, 360), 2: (320, 180)}          # what Studio asks for: a wall by itself, and a small one
 TALLY = 100                                     # SW-011: milliseconds from the order of a cut to its tally on the wall
 STUDIO = 4 + 10                                 # of them, for the turns of Studio's session and of its window, which no panel here has
-GAP, RUSH, VIEWERS, RATE = 0.1, 0.6, 18, 12     # Studio's PICTURE_GAP_MS and PICTURE_RUSH_MS; as many viewers, and pictures a second for each, as the daemon admits
+GAP, COST, HUNGRY = 0.1, 0.087, 2.0             # Studio's PICTURE_GAP_MS, PICTURE_COST_MS and PICTURE_HUNGRY_MS
+VIEWERS, RATE = 18, 12                          # as many viewers, and pictures a second for each, as the daemon admits
 QUIET = 0.1                                     # the share of a quiet computer that other programs may use
 
 
@@ -27,8 +28,9 @@ def stats(d):
 
 
 class Panel(threading.Thread):
-    """Asks as Studio does (pkgs/studio_admin/wall.blood): one request at a time, none sooner than GAP after the last, the views in turn.
-    When it hears of another Program or Preview it asks for the wall at once, but no more than once in RUSH out of its turn."""
+    """Asks as Studio does (pkgs/studio_admin/wall.blood): the views in turn, none sooner than GAP after the last, and none while one is
+    on its way. When it hears of another Program or Preview it asks for the wall at once, and what was on its way is still taken. It
+    counts what it uses of the daemon's rate, and the usual request leaves one for a change."""
 
     def __init__(self, d, slot, views=("Multiview",)):
         super().__init__(daemon=True)
@@ -36,25 +38,33 @@ class Panel(threading.Thread):
         self.seen, self.refused, self.early, self.on, self.why = {v: [] for v in views}, 0, 0, True, None
 
     def run(self):
-        s, turn, next_at, rush_at, lit, changed, waiting, parts, count = self.session, 0, 0, 0, None, False, None, [], 0
+        s, turn, next_at, owed, lit, changed, count = self.session, 0, 0, 0, None, False, 0
+        asked, aside, others = None, None, time.monotonic()                      # a request: [its name, view, time, parts]
         try:
             while self.on:
                 now = time.monotonic()
                 if (s.program, s.preview) != lit:
                     lit, changed = (s.program, s.preview), True
-                if waiting is None and (now >= next_at or changed and now >= rush_at):
-                    if now < next_at:
-                        rush_at, self.early = now + RUSH, self.early + 1
-                    turn, count = 0 if changed else turn, count + 1
-                    view, name, parts = self.views[turn % len(self.views)], "p%d" % count, []
-                    turn, changed, next_at, waiting = turn + 1, False, now + GAP, (name, view, now)
+                if len(self.views) < 2:
+                    others = now
+                hungry = now >= others + HUNGRY
+                urgent = changed and not hungry
+                ready_at = max(owed - (COST if urgent or hungry else 0), 0 if urgent else next_at)
+                if (asked is None or urgent) and now >= ready_at:
+                    self.early += now < next_at
+                    turn, count = 0 if urgent else turn, count + 1
+                    first, view = turn % len(self.views) == 0, self.views[turn % len(self.views)]
+                    aside = asked or aside
+                    asked, turn, next_at, owed = ["p%d" % count, view, now, []], turn + 1, now + GAP, max(owed, now) + COST
+                    changed = changed and not first
                     width, height = SIZES[self.slot]
                     s.raw(json.dumps({"Client": {"0": {"MultiviewFrameRequest": {"0": {
-                        "protocol": version(), "request_id": name, "slot": self.slot, "view": view, "width": width, "height": height}}}}}).encode() + b"\n")
-                if waiting and now > waiting[2] + 20:
+                        "protocol": version(), "request_id": asked[0], "slot": self.slot, "view": view, "width": width, "height": height}}}}}).encode() + b"\n")
+                    continue
+                if asked and now > asked[2] + 20:
                     raise TimeoutError("no picture of wall %d in 20 s" % self.slot)
                 try:
-                    message = s.line(now + 0.05 if waiting else min(now + 0.05, max(next_at, now + 0.001)))
+                    message = s.line(min(now + 0.05, max(ready_at, now + 0.001)) if asked is None or urgent else now + 0.05)
                 except TimeoutError:
                     continue
                 said = message.get("Server", {}).get("0")
@@ -64,16 +74,21 @@ class Panel(threading.Thread):
                 body = said[kind].get("0") if isinstance(said[kind], dict) else None
                 if kind in ("Snapshot", "DurableEventBatch"):
                     s.heard(kind, body)
-                elif waiting and kind == "Error" and body.get("request_id") == waiting[0]:
+                    continue
+                if kind not in ("Error", "MultiviewFrame"):
+                    continue
+                mine = next((r for r in (aside, asked) if r and r[0] == body.get("request_id")), None)
+                if mine and kind == "Error":
                     must("the daemon gives the picture of wall %d" % self.slot, "resource_exhausted" in json.dumps(body), body)
-                    self.refused, waiting = self.refused + 1, None
-                    next_at = rush_at = time.monotonic() + 1      # Studio's PICTURE_RETRY_MS
-                elif waiting and kind == "MultiviewFrame" and body["request_id"] == waiting[0]:
-                    parts.append(body["data"])
-                    if len(parts) == body["parts"]:
-                        whole = b"".join(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)) for p in parts)
-                        self.seen[waiting[1]].append((body["frame"], time.monotonic(), whole))
-                        waiting = None
+                    self.refused, asked, aside, next_at = self.refused + 1, None, None, time.monotonic() + 1      # Studio's PICTURE_RETRY_MS
+                    owed = max(owed, next_at + COST)
+                elif mine:
+                    mine[3].append(body["data"])
+                    if len(mine[3]) == body["parts"]:
+                        whole = b"".join(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)) for p in mine[3])
+                        self.seen[mine[1]].append((body["frame"], time.monotonic(), whole))
+                        others = others if mine[1] == self.views[0] else time.monotonic()
+                        asked, aside = None if mine is asked else asked, None if mine is aside else aside
         except BaseException as why:
             self.why = why
 
@@ -222,16 +237,23 @@ def load(name, bundle, panels, viewers, fps=30):
     readers = [Panel(d, *panel) for panel in panels] + [Viewer(d, n) for n in range(viewers)]
     for r in readers:
         r.start()
-    first, rows, cuts, program, twice = stats(d), [], [], 1, 0
+    first, rows, cuts, chosen, program, preview, twice, turn = stats(d), [], [], [], 1, 2, 0, 0
     end = time.monotonic() + SECONDS
     while time.monotonic() < end:
         time.sleep(1.1 + 0.013 * (len(cuts) % 8))     # at another moment of a frame and of Studio's gap each time
-        program, asked, before = 3 - program, time.monotonic(), d.again.get("HTTP", 0)
+        before, turn = d.again.get("HTTP", 0), turn + 1
+        if turn % 2 == 0:                       # the ordinary work at a desk: choose the next camera, then cut to it
+            preview = next(n for n in (*INPUTS[turn // 2 % 6 + 2:], *INPUTS) if n not in (program, preview))
+            began = time.monotonic()
+            d.post("/api/switch/preview", input=preview)
+            time.sleep(max(0, began + 0.15 + 0.4 * (turn // 2 * 3 % 11) / 10 - time.monotonic()))
+        program, preview, asked = preview, program, time.monotonic()
         d.post("/api/switch/cut")
         if d.again.get("HTTP", 0) != before:
             twice += 1                          # the project's disk was slow, and this script waited 200 ms before it asked again
             continue
         cuts.append((asked, time.monotonic(), program))
+        chosen.append(turn % 2 == 0)
         if len(cuts) % 8 == 0:
             rows.append(stats(d))
     rows.append(stats(d))
@@ -247,7 +269,7 @@ def load(name, bundle, panels, viewers, fps=30):
         came = sum(map(len, r.seen.values())) if isinstance(r, Panel) else len(r.got)
         got["pictures"] += came
         got["asked"] += came if isinstance(r, Panel) else r.asked
-    got["cuts"], got["twice"], got["refused"] = cuts, twice, sum(r.refused for r in readers if isinstance(r, Panel))
+    got["cuts"], got["chosen"], got["twice"], got["refused"] = cuts, chosen, twice, sum(r.refused for r in readers if isinstance(r, Panel))
     got["early"] = sum(r.early for r in readers if isinstance(r, Panel))
     got["lags"] = {(r.slot, view): lags(cuts, seen, r.slot) for r in readers if isinstance(r, Panel) for view, seen in r.seen.items()}
     budget = 1000 / fps
@@ -293,13 +315,16 @@ def main():
     note("other programs used %.0f %% of this computer before the start and %.0f %% after the end; a sleeping program had to wait %d times" % (100 * before, 100 * after, len(waits)))
     for fps, got in ((30, panels), (25, slower)):
         for (slot, view), times in got["lags"].items():
-            what = "at %d pictures a second, the time from a cut to the tally of wall %d%s" % (fps, slot, "" if view == "Multiview" else ", its view of the inputs alone")
-            if view != "Multiview":
-                # Studio asks for it after the wall, so 100 ms are not to be had: OPEN in SW-011, and no check.
-                note("MEASURED %s: %s" % (what, tally(times, [False] * len(times), False)[1]))
-                continue
-            shaken = [any(a < asked + (x or 0) and b > asked for a, b in waits) for (asked, _, _), x in zip(got["cuts"], times)]
-            judge_tally("%s is at most %d ms" % (what, TALLY), times, shaken, max(before, after) > QUIET)
+            for before_it, how in ((False, "a cut"), (True, "a cut 150 to 550 ms after its Preview was chosen")):
+                mine = [i for i, x in enumerate(got["chosen"]) if x == before_it]
+                own = [times[i] for i in mine]
+                what = "at %d pictures a second, the time from %s to the tally of wall %d%s" % (fps, how, slot, "" if view == "Multiview" else ", its view of the inputs alone")
+                if view != "Multiview":
+                    # Studio asks for it after the wall, so 100 ms are not to be had: OPEN in SW-011, and no check.
+                    note("MEASURED %s: %s" % (what, tally(own, [False] * len(own), False)[1]))
+                    continue
+                shaken = [any(a < got["cuts"][i][0] + (times[i] or 0) and b > got["cuts"][i][0] for a, b in waits) for i in mine]
+                judge_tally("%s is at most %d ms" % (what, TALLY), own, shaken, max(before, after) > QUIET)
     note("MEASURED beside the show without a panel, the usual tick: %+.1f ms with two panels, %+.1f with %d viewers" % (panels["p50"] - plain["p50"], viewers["p50"] - plain["p50"], VIEWERS))
 
 
