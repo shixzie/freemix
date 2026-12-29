@@ -131,16 +131,28 @@ def left_out(judge, got):
     return [(n, want.count(n), have.count(n)) for n in sorted(set(want + have)) if want.count(n) != have.count(n)]
 
 
-def like_the_judge(judge, parts, files, room):
-    """The pictures of each file of slot 2 against those of slot 1. What lies between two files is `between`'s."""
+def held_back(rows):
+    """Pictures that the slots repeated because an encoder was behind, by the daemon's own count. Each slot has its own encoder, so one
+    can repeat where the other does not. The silent ones are ticks that the show skipped, which both repeat alike."""
+    return sum(r.get("repeated", 0) - r.get("silent", 0) for r in rows)
+
+
+def like_the_judge(judge, parts, files, room, behind):
+    """The pictures of each file of slot 2 against those of slot 1. What lies between two files is `between`'s. A picture that a slot
+    repeated is there once too often, and the one in whose place it stands once too seldom: `behind` of each are excused."""
+    names = [os.path.relpath(path, room + "/..") for path in files]
+    check("the judge's own pictures are the show's, in order", in_order(begun(judge)), (len(begun(judge)), "without a number: %s" % unnumbered(begun(judge))[:6]))
     early = len(parts[0]) - len(begun(parts[0]))
     check("before the playlist b.mov has no more pictures than the judge", early <= len(judge) - len(begun(judge)), (early, len(judge) - len(begun(judge))))
     firsts = [begun(p)[:1] for p in (judge, parts[0])]
-    check("b.mov begins with the picture that the judge begins with", firsts[0] == firsts[1] != [], firsts)
-    for path, got in zip(files, [begun(parts[0])] + parts[1:]):
-        if check("%s: its pictures are the show's, in order" % os.path.relpath(path, room + "/.."), in_order(got), (len(got), "without a number: %s" % unnumbered(got)[:6])):
-            wrong = left_out(judge, got)
-            check("%s: and none of the judge's is missing inside it" % os.path.relpath(path, room + "/.."), not wrong, "" if not wrong else "(number, judge, file): %s" % wrong[:6])
+    check("b.mov begins with the picture that the judge begins with", all(firsts) and abs(firsts[0][0][1] - firsts[1][0][1]) <= behind, (firsts, "repeated: %d" % behind))
+    wrong = []
+    for name, got in zip(names, [begun(parts[0])] + parts[1:]):
+        if check("%s: its pictures are the show's, in order" % name, in_order(got), (len(got), "without a number: %s" % unnumbered(got)[:6])):
+            wrong += [(name,) + row for row in left_out(judge, got)]
+    less, more = (sum(max(0, sign * (want - have)) for _, _, want, have in wrong) for sign in (1, -1))
+    check("inside the files no picture of the judge is missing or there too often, but for those that the daemon tells as repeated",
+          less <= behind and more <= behind, "missing %d, too often %d, repeated %d%s" % (less, more, behind, ", (file, number, judge, file's): %s" % wrong[:6] if wrong else ""))
 
 
 def session_rows(folders):
@@ -211,6 +223,7 @@ def faults(codec, name, encoder, room, spare):
         # The first file of the take on that disk, so it has the take's plain name.
         files.append(spare + "/b-002.mov")
     row = d.slot(2)
+    behind = held_back([d.slot(1), row])
     missing, disk_lost = row.get("missing", 0), row["recording"]["lost_frames"]
     cuts = re.findall(r"FREEMIXD_RECORDER_CUT\tv=1\tslot=2\t.*?reason=([a-z_]+)", d.said())
     check("one cut, with its reason, and the disk left nothing out", cuts == ["ffmpeg_exited"] and disk_lost == 0, (cuts, disk_lost))
@@ -254,7 +267,7 @@ def faults(codec, name, encoder, room, spare):
         return
     parts = [read_pictures(p) for p in files]
     judge = read_pictures(d.record)
-    like_the_judge(judge, parts, files, room)
+    like_the_judge(judge, parts, files, room, behind)
     lost = between(judge, parts[0], parts[1])
     note("%s: %s pictures found; lost: %s with the killed encoder (told %d), %s at the change of disks, %d with the torn tail" % (
         codec, [len(p) for p in parts], lost, missing, between(judge, parts[1], parts[2]) if SMALL else "none", had - len(parts[-1])))
