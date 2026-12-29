@@ -158,7 +158,42 @@ If a disk did not come up or came back read-only, mend that and start again
 with the same recording options. A disk that comes back with another device
 number, and a folder that was copied or restored, count as another disk:
 FreeMix does not close those files, whatever the options, and `status=open`
-stays.
+stays until you give them up.
+
+### Recordings that stay open
+
+While the daemon runs, the statistics page counts the same recordings about
+once a minute as `disk.recordings_open`, and the alert "Recordings still open
+after a crash" (`recordings_open`) stands from one on. See which they are on
+the computer that has the folders:
+
+```
+freemix-cli recordings list /rec /spare
+```
+
+Give every folder that a take may have used. For each recording the list has
+its state, its files in the order of the take with their folders, and the
+folders that hold its manifest. `missing` are pictures whose file is not in
+these folders. `--all` lists the finished ones too, and `--json` is for
+scripts. The list changes nothing and leaves no file. A recording that is
+being made now is `in_use`; if another container makes it, it may show as
+`open`. One whose manifest is damaged is `unreadable` and is not counted.
+
+If a disk will not come back, stop counting its recording:
+
+```
+freemix-cli recordings give-up /spare cut.mov
+freemix-cli recordings take-back /spare cut.mov
+```
+
+`give-up` renames the manifest in that one folder to
+`.freemix-record-cut.mov.fmr.given-up` and touches no movie or sound file.
+The next launch then no longer tries to repair what lies there, and says
+`status=given_up count=N` instead. If several folders have the manifest, give
+it up in each. It is refused for a recording that is in use or finished, and
+for one that the next launch can repair in that folder. `take-back` undoes it.
+If the lost disk turns up after all, it has its own manifest, and a launch
+with it repairs what lies on it.
 
 The file is a **fragmented** MOV: its pictures and sound lie in many short
 pieces, each with its own index. FFmpeg reads and decodes it whole. **No

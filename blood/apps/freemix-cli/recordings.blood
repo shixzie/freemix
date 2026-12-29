@@ -1,0 +1,161 @@
+namespace freemix_cli_main
+
+// `recordings`: what a crash left open in the folders of recordings, and the way to stop counting one whose disk is gone.
+// It works on this computer's folders and asks no daemon.
+
+pub const RECORDINGS_WORD: str = "recordings"
+pub const RECORDINGS_LIST_USAGE: str = "recordings list [--all] [--json] FOLDER [FOLDER...]"
+pub const RECORDINGS_GIVE_UP_USAGE: str = "recordings give-up FOLDER NAME"
+pub const RECORDINGS_TAKE_BACK_USAGE: str = "recordings take-back FOLDER NAME"
+
+@derive(Eq, Show)
+pub enum RecordingsCli {
+    List { folders: Vec<str>, all: bool, json: bool }
+    GiveUp { folder: str, name: str }
+    TakeBack { folder: str, name: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RecordingFileRow { pub path: Option<str>, pub pictures: u64, pub left_out_before: u64 }
+
+@derive(Eq, Show, std.Json)
+pub struct RecordingManifestRow { pub folder: str, pub state: str }
+
+@derive(Eq, Show, std.Json)
+pub struct RecordingRow {
+    pub name: str
+    pub state: str
+    pub pictures: u64
+    pub missing: u64
+    pub files: Vec<RecordingFileRow>
+    pub manifests: Vec<RecordingManifestRow>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RecordingList { pub recordings: Vec<RecordingRow> }
+
+priv fn recordings_help() -> str {
+    let out: str = "  freemix-cli ${RECORDINGS_LIST_USAGE}\n"
+    out.push("  Lists the recordings in these folders that are still open after a crash, and those that were given up. Changes nothing.\n")
+    out.push("  Give every folder of a recording, also that of --record-fallback-dir. --all lists the finished ones too.\n")
+    out.push("  freemix-cli ${RECORDINGS_GIVE_UP_USAGE}\n")
+    out.push("  Stops counting one open recording whose disk will not come back. Deletes no file.\n")
+    out.push("  freemix-cli ${RECORDINGS_TAKE_BACK_USAGE}\n")
+    out.push("  Counts a recording again that was given up. The next launch tries to repair it.\n")
+    out
+}
+
+/// `args[0]` is `recordings`.
+priv fn parse_recordings(args: [str]) -> RecordingsCli fails { CliUsageError } {
+    if args.len() < 2 || !(args[1] is "list" | "give-up" | "take-back") { fail CliUsageError { message: "recordings needs list, give-up or take-back" } }
+    let words: Vec<str> = []
+    let all = false
+    let json = false
+    for arg in args[2..] {
+        if args[1] == "list" && arg == "--all" {
+            all = true
+        } else if args[1] == "list" && arg == "--json" {
+            json = true
+        } else if arg.starts_with("--") {
+            fail CliUsageError { message: "unknown option `${remote_clean(arg)}`" }
+        } else if arg.is_empty() {
+            fail CliUsageError { message: "a folder or a name is empty" }
+        } else { words.push(arg.clone()) }
+    }
+    if args[1] == "list" {
+        if words.is_empty() { fail CliUsageError { message: "recordings list needs a folder" } }
+        return .List { folders: words, all, json }
+    }
+    if words.len() != 2 { fail CliUsageError { message: "recordings ${args[1]} needs a folder and a name" } }
+    if args[1] == "give-up" { return .GiveUp { folder: words[0].clone(), name: words[1].clone() } }
+    .TakeBack { folder: words[0].clone(), name: words[1].clone() }
+}
+
+priv fn recording_state(state: freemix.live_sink.RecordingState) -> str {
+    match state { .Open => "open", .GivenUp => "given_up", .InUse => "in_use", .Finished => "finished", .Unreadable => "unreadable" }
+}
+
+/// Without links in it, as the recorder itself uses it.
+priv fn recordings_folder(folder: str) -> str needs { std.sys.Fs } fails { CliFailure } {
+    let real = std.sys.Fs.resolve(folder) catch { _ => fail CliFailure.domain("${remote_clean(folder)} is not a folder") }
+    if !((try std.sys.Fs.lstat(real)) is .Ok(st) && st.kind == .Dir) { fail CliFailure.domain("${remote_clean(folder)} is not a folder") }
+    real
+}
+
+priv fn recording_row(r: freemix.live_sink.FoundRecording) -> RecordingRow {
+    let row = RecordingRow { name: r.name.clone(), state: recording_state(r.state), pictures: r.pictures, missing: r.missing, files: [], manifests: [] }
+    for f in r.files { row.files.push(RecordingFileRow { path: f.path.clone(), pictures: f.pictures, left_out_before: f.before }) }
+    for m in r.manifests {
+        row.manifests.push(RecordingManifestRow { folder: m.folder.clone(), state: if m.given_up { "given_up" } else { recording_state(r.state) } })
+    }
+    row
+}
+
+priv fn recordings_text(rows: [RecordingRow]) -> str {
+    if rows.is_empty() { return "no recordings\n" }
+    let out: str = ""
+    for r in rows {
+        out.push("recording ${remote_clean(r.name)} state=${r.state} pictures=${r.pictures} missing=${r.missing}\n")
+        for i in 0..r.files.len() {
+            let f = r.files[i]
+            if f.left_out_before > 0 { out.push("  left out: ${f.left_out_before} pictures\n") }
+            out.push("  ${i + 1}. ${if f.path is .Some(path) { remote_clean(path) } else { "missing" }} pictures=${f.pictures}\n")
+        }
+        for m in r.manifests { out.push("  manifest ${remote_clean(m.folder)} state=${m.state}\n") }
+    }
+    out
+}
+
+/// As a shell takes it back for one word.
+priv fn shell_word(text: str) -> str {
+    let clean = remote_clean(text)
+    for b in std.bytes.of_str(clean) {
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == '.' || b == '-' || b == '_') {
+            return "'${clean.replace("'", "'\\''")}'"
+        }
+    }
+    clean
+}
+
+/// `folder` and `name` as they were typed.
+priv fn recordings_refusal(why: freemix.live_sink.GiveUpRefusal, folder: str, name: str) -> CliFailure {
+    let at = remote_clean(folder)
+    let who = remote_clean(name)
+    match why {
+        .NoFolder => CliFailure.domain("${at} is not a folder"),
+        .NotAName => CliFailure.domain("${who} is not the name of a recording; use the name that recordings list shows"),
+        .NoRecording => CliFailure.domain("no recording ${who} in ${at}"),
+        .InUse => CliFailure.domain("${who} is being recorded or repaired now"),
+        .Finished => CliFailure.domain("${who} is finished; there is nothing to give up"),
+        .Repairable => CliFailure.domain("${who} can still be repaired in ${at}; start freemixd with this folder and it does so"),
+        .AlreadyGivenUp => CliFailure.domain("${who} was given up already"),
+        .NotGivenUp => CliFailure.domain("${who} was not given up"),
+        .Unreadable => CliFailure.domain("the manifest of ${who} cannot be read, or is not a file of its own"),
+        .Taken { path } => CliFailure.domain("${remote_clean(path)} is there already and was not replaced"),
+        .NotWritable => CliFailure.domain("cannot write in ${at}"),
+    }
+}
+
+priv fn run_recordings(call: RecordingsCli) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    match call {
+        .List { folders, all, json } => {
+            let real: Vec<str> = []
+            for folder in folders {
+                let dir = recordings_folder(folder)?
+                if (try std.sys.Fs.list(dir)).is_err() { fail CliFailure.domain("cannot read ${remote_clean(folder)}") }
+                real.push(dir)
+            }
+            let rows: Vec<RecordingRow> = []
+            for r in freemix.live_sink.found_recordings(real) { if all || r.state != .Finished { rows.push(recording_row(r)) } }
+            CliOutcome.success(if json { "${std.json.encode(RecordingList { recordings: rows })}\n" } else { recordings_text(rows) })
+        },
+        .GiveUp { folder, name } => {
+            freemix.live_sink.give_up_recording(recordings_folder(folder)?, name) catch { e => fail recordings_refusal(e, folder, name) }
+            CliOutcome.success("given up: ${remote_clean(name)} in ${remote_clean(folder)}\nto undo it: freemix-cli recordings take-back ${shell_word(folder)} ${shell_word(name)}\n")
+        },
+        .TakeBack { folder, name } => {
+            freemix.live_sink.take_back_recording(recordings_folder(folder)?, name) catch { e => fail recordings_refusal(e, folder, name) }
+            CliOutcome.success("taken back: ${remote_clean(name)} in ${remote_clean(folder)}; the next launch tries to repair it\n")
+        },
+    }
+}

@@ -10799,6 +10799,106 @@ msgctxt "cli.ef9ded55061f"
 msgid "A lossy codec can add peaks to a stream or recording. freemixd reads a finished recording again and logs FREEMIXD_RECORDER_PEAK."
 msgstr "قد يضيف الترميز الفاقد ذروات إلى البث أو التسجيل. يقرأ freemixd التسجيل المكتمل مرة أخرى ويسجّل FREEMIXD_RECORDER_PEAK."
 
+msgctxt "cli.764616e91ab5"
+msgid "recordings needs list, give-up or take-back"
+msgstr "تحتاج recordings إلى list أو give-up أو take-back"
+
+msgctxt "cli.a82537be6ca5"
+msgid "a folder or a name is empty"
+msgstr "المجلد أو الاسم فارغ"
+
+msgctxt "cli.f36844d22c33"
+msgid "recordings list needs a folder"
+msgstr "تحتاج recordings list إلى مجلد"
+
+msgctxt "cli.bdfc5ae013f3"
+msgid "recordings {a} needs a folder and a name"
+msgstr "تحتاج recordings {a} إلى مجلد واسم"
+
+msgctxt "cli.54a9375760fe"
+msgid "{a} is not a folder"
+msgstr "{a} ليس مجلدًا"
+
+msgctxt "cli.f20c9f08dc4f"
+msgid "cannot read {a}"
+msgstr "تتعذر قراءة {a}"
+
+msgctxt "cli.052397794520"
+msgid "{a} is not the name of a recording; use the name that recordings list shows"
+msgstr "{a} ليس اسم تسجيل؛ استخدم الاسم الذي يعرضه recordings list"
+
+msgctxt "cli.3df63a884486"
+msgid "no recording {a} in {b}"
+msgstr "لا يوجد تسجيل {a} في {b}"
+
+msgctxt "cli.d3183d1706fb"
+msgid "{a} is being recorded or repaired now"
+msgstr "يجري الآن تسجيل {a} أو إصلاحه"
+
+msgctxt "cli.6da4a34b1297"
+msgid "{a} is finished; there is nothing to give up"
+msgstr "اكتمل {a}؛ لا يوجد ما يُتخلى عنه"
+
+msgctxt "cli.041a405061c0"
+msgid "{a} can still be repaired in {b}; start freemixd with this folder and it does so"
+msgstr "ما زال يمكن إصلاح {a} في {b}؛ شغّل freemixd مع هذا المجلد ليصلحه"
+
+msgctxt "cli.ae6c426a408b"
+msgid "{a} was given up already"
+msgstr "سبق التخلي عن {a}"
+
+msgctxt "cli.54468414aa5d"
+msgid "{a} was not given up"
+msgstr "لم يُتخلَّ عن {a}"
+
+msgctxt "cli.ec2ff5a0a4ef"
+msgid "the manifest of {a} cannot be read, or is not a file of its own"
+msgstr "تتعذر قراءة بيان {a}، أو أنه ليس ملفًا مستقلًا"
+
+msgctxt "cli.667c26ad7214"
+msgid "{a} is there already and was not replaced"
+msgstr "{a} موجود من قبل ولم يُستبدل"
+
+msgctxt "cli.3e8568c21f8b"
+msgid "cannot write in {a}"
+msgstr "تتعذر الكتابة في {a}"
+
+msgctxt "cli.eab7144effed"
+msgid "Lists the recordings in these folders that are still open after a crash, and those that were given up. Changes nothing."
+msgstr "يعرض التسجيلات التي ما زالت مفتوحة في هذه المجلدات بعد عطل، والتي جرى التخلي عنها. لا يغيّر شيئًا."
+
+msgctxt "cli.6ff1a4988dd3"
+msgid "Give every folder of a recording, also that of --record-fallback-dir. --all lists the finished ones too."
+msgstr "اذكر كل مجلدات التسجيل، ومنها مجلد --record-fallback-dir. يعرض --all المكتملة أيضًا."
+
+msgctxt "cli.45475b1b642f"
+msgid "Stops counting one open recording whose disk will not come back. Deletes no file."
+msgstr "يتوقف عن احتساب تسجيل مفتوح لن يعود قرصه. لا يحذف أي ملف."
+
+msgctxt "cli.20410284279b"
+msgid "Counts a recording again that was given up. The next launch tries to repair it."
+msgstr "يعيد احتساب تسجيل جرى التخلي عنه. يحاول التشغيل التالي إصلاحه."
+
+msgctxt "cli.a8ef4a3d8c4f"
+msgid "no recordings"
+msgstr "لا توجد تسجيلات"
+
+msgctxt "cli.4260788eff90"
+msgid "left out: {a} pictures"
+msgstr "لم تُسجَّل: {a} صورة"
+
+msgctxt "cli.249c5fc06203"
+msgid "given up: {a} in {b}"
+msgstr "جرى التخلي: {a} في {b}"
+
+msgctxt "cli.cf376727ec74"
+msgid "to undo it: {a}"
+msgstr "للتراجع: {a}"
+
+msgctxt "cli.2bfc5ce44e6c"
+msgid "taken back: {a} in {b}; the next launch tries to repair it"
+msgstr "استُعيد: {a} في {b}؛ يحاول التشغيل التالي إصلاحه"
+
 msgctxt "cli.bd876206eb31"
 msgid "freemix-cli import-hap INPUT [--format auto|hap|alpha|q] [--plan]"
 msgstr "freemix-cli import-hap مصدر [--format auto|hap|alpha|q] [--plan]"
@@ -11150,6 +11250,10 @@ msgstr "لا يمكن للمزيج أن يعرض نفسه"
 msgctxt "studio.62510a5bdded"
 msgid "This project was not opened or changed: replay.sources lists input {input}, which shows the replay. A camera of the replay may not show the replay: not as a copy, in a scene or as a key input."
 msgstr "لم يُفتح هذا المشروع ولم يتغيّر: يتضمن replay.sources المدخل {input} الذي يعرض الإعادة. لا يجوز لكاميرا الإعادة أن تعرض الإعادة: لا كنسخة ولا في مشهد ولا كمدخل مفتاح."
+
+msgctxt "web.bdb220526c1a"
+msgid "Recordings still open after a crash"
+msgstr "تسجيلات ما زالت مفتوحة بعد عطل"
 
 msgctxt "web.b8881c8a2f9d"
 msgid "T-bar stuck: finish or cancel it"
@@ -11630,6 +11734,10 @@ msgstr "التسجيل ينتظر القرص"
 msgctxt "studio.c3deffc92f39"
 msgid "Frames missing in a recording"
 msgstr "إطارات مفقودة في تسجيل"
+
+msgctxt "studio.bdb220526c1a"
+msgid "Recordings still open after a crash"
+msgstr "تسجيلات ما زالت مفتوحة بعد عطل"
 
 msgctxt "studio.b8881c8a2f9d"
 msgid "T-bar stuck: finish or cancel it"

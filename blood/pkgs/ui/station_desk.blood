@@ -99,6 +99,7 @@ pub fn station_rule_name(rule: freemix.protocol.HealthAlertRule) -> GuideText {
         .RecordingGap => guide_text("Frames missing in a recording", "Faltan fotogramas en una grabación"),
         .SoundStopped => guide_text("Sound does not get through", "El sonido no llega"),
         .TBarStuck => guide_text("T-bar stuck: finish or cancel it", "Palanca atascada: termínala o cancélala"),
+        .RecordingsOpen => guide_text("Recordings still open after a crash", "Grabaciones abiertas tras un fallo"),
     }
 }
 
@@ -480,6 +481,7 @@ priv fn station_metric_name(metric: str) -> GuideText {
         "disk.written" => guide_text("Disk writing", "Escritura de disco"),
         "disk.busy" => guide_text("Disk busy", "Disco ocupado"),
         "disk.full_in" => guide_text("Disk full in", "Disco lleno en"),
+        "disk.recordings_open" => guide_text("Recordings still open after a crash", "Grabaciones abiertas tras un fallo"),
         _ => texture_metric_name(metric),
     }
 }

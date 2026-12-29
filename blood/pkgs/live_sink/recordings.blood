@@ -1,0 +1,264 @@
+namespace freemix.live_sink
+
+// What a person can see and settle about the recordings in some folders.
+// Looking takes no lock and leaves no file. Giving one up renames its manifest.
+
+priv const GIVEN_UP_SUFFIX: str = ".given-up"
+priv const LOCK_TABLE_LIMIT: u64 = 4_194_304
+
+@derive(Copy, Eq, Show)
+pub enum RecordingState { Open, GivenUp, InUse, Finished, Unreadable }
+
+/// One file of a take, in the order of the take.
+@derive(Eq, Show)
+pub struct FoundFile {
+    /// `None` if it is not in the folders, or is another file by now.
+    pub path: Option<str>
+    pub pictures: u64
+    /// Left out between the file before and this one.
+    pub before: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct FoundManifest { pub folder: str, pub given_up: bool }
+
+@derive(Eq, Show)
+pub struct FoundRecording {
+    pub name: str
+    pub state: RecordingState
+    /// Of all files, also of those that are missing.
+    pub pictures: u64 = 0
+    pub missing: u64 = 0
+    pub files: Vec<FoundFile> = []
+    pub manifests: Vec<FoundManifest> = []
+}
+
+@derive(Eq, Show)
+pub enum GiveUpRefusal {
+    NoFolder
+    NotAName
+    NoRecording
+    InUse
+    Finished
+    Repairable
+    AlreadyGivenUp
+    NotGivenUp
+    Unreadable
+    Taken { path: str }
+    NotWritable
+}
+
+priv struct SeenManifest { name: str, dir: str, id: Stamp, given_up: bool, book: Option<RecordBook> = .None, held: bool = false }
+
+/// The kernel's list of locks. `None` where there is none.
+priv fn lock_table() -> Option<str> needs { std.sys.Fs } {
+    let .Ok(fd) = (try std.sys.Fs.open("/proc/locks", .ReadNonBlockNoFollow)) else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.with_capacity(65_536)
+    loop {
+        let .Ok(n) = (try std.sys.Fs.read_some(fd, mut bytes)) else { return .None }
+        if n == 0 { break }
+        if bytes.len() > LOCK_TABLE_LIMIT { return .None }
+    }
+    let .Ok(text) = (try bytes.to_str()) else { return .None }
+    .Some(text)
+}
+
+/// Whether the table has a writer's lock on this file: `None` if only its number fits, because some file systems show another
+/// device there than in the file's own status.
+priv fn table_holds(table: str, id: Stamp) -> Option<bool> {
+    let near = false
+    for line in table.split("\n") {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 6 || words[1] != "FLOCK" || words[3] != "WRITE" { continue }
+        let place = words[5].split(":")
+        if place.len() != 3 || place[2] != "${id.inode}" { continue }
+        let (at, next) = (0u64, 0u64)
+        let .Ok(major) = (try std.bytes.parse_u64(std.bytes.of_str(place[0]), 16, mut at)) else { continue }
+        let .Ok(minor) = (try std.bytes.parse_u64(std.bytes.of_str(place[1]), 16, mut next)) else { continue }
+        if major > 0xffffffff || minor > 0xffffffff { continue }
+        if std.os.linux_makedev(major.to_u32(), minor.to_u32()) == id.dev { return .Some(true) }
+        near = true
+    }
+    if near { .None } else { .Some(false) }
+}
+
+/// Whether a writer or a repair holds the recording in this folder. Without an answer from the table a shared lock is asked
+/// for, for an instant, on the file that is there. None is ever made.
+priv fn lock_held(dir: str, leaf: str, table: Option<str>) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(dir, "${leaf}.lock")
+    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return false }
+    if st.kind != .File { return false }
+    if table is .Some(text) && table_holds(text, stamp(st)) is .Some(held) { return held }
+    let .Ok(fd) = (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.Fs.lock(fd, .SharedNonBlocking)) is .Err(std.sys.IoError { kind: .WouldBlock, .. })
+}
+
+/// Where the file of a part is, if it is still the one its writer made.
+priv fn part_file(dirs: [(str, Stamp)], book: RecordBook, part: RecordedPart) -> Option<(str, std.sys.Stat)> needs { std.sys.Fs } {
+    for (dir, id) in dirs {
+        if id != part.directory { continue }
+        let path = std.path.join(dir, part_leaf(book.name, part.number))
+        let .Ok(st) = (try std.sys.Fs.lstat(path)) else { continue }
+        if st.kind == .File && part.video == .Some(stamp(st)) { return .Some((path, st)) }
+    }
+    .None
+}
+
+/// The recordings in `dirs`, by name. Two of the same name that have nothing to do with each other are two.
+pub fn found_recordings(dirs: [str]) -> Vec<FoundRecording> needs { std.sys.Fs } {
+    let folders: Vec<(str, Stamp)> = []
+    let seen: Vec<SeenManifest> = []
+    for dir in dirs {
+        let .Ok(st) = (try std.sys.Fs.lstat(dir)) else { continue }
+        if st.kind != .Dir || (folders.any { f => f.1 == stamp(st) }) { continue }
+        folders.push((dir.clone(), stamp(st)))
+        for given_up in [false, true] {
+            for name in manifest_names(dir, if given_up { "${RECORD_SUFFIX}${GIVEN_UP_SUFFIX}" } else { RECORD_SUFFIX }) {
+                seen.push(SeenManifest { name: name.clone(), dir: dir.clone(), id: stamp(st), given_up })
+            }
+        }
+    }
+    // In this order: a recording takes its lock before it has a manifest, and finishes the manifest before it lets go.
+    let table = lock_table()
+    for one in mut seen { one.held = lock_held(one.dir, manifest_name(one.name), table) }
+    for one in mut seen {
+        let leaf = manifest_name(one.name)
+        one.book = read_book_file(one.dir, if one.given_up { "${leaf}${GIVEN_UP_SUFFIX}" } else { leaf.clone() }, leaf)
+    }
+    let out: Vec<FoundRecording> = []
+    let done: Vec<u64> = []
+    for i in 0..seen.len() {
+        if done.contains(i) { continue }
+        let own: Vec<u64> = [i].to_vec()
+        if seen[i].book is .Some(first) {
+            for j in i + 1..seen.len() {
+                if seen[j].name == seen[i].name && seen[j].book is .Some(other) && other.origin == first.origin { own.push(j) }
+            }
+        }
+        for j in own { done.push(j) }
+        out.push(describe_recording(seen, own, folders))
+    }
+    out.sort_by_key({ r => r.name.clone() })
+    out
+}
+
+priv fn describe_recording(seen: [SeenManifest], own: [u64], folders: [(str, Stamp)]) -> FoundRecording needs { std.sys.Fs } {
+    let r = FoundRecording { name: seen[own[0]].name.clone(), state: .GivenUp }
+    let live = own.any { j => !seen[j].given_up }
+    let held = false
+    let best: Option<RecordBook> = .None
+    for j in own {
+        let one = seen[j]
+        r.manifests.push(FoundManifest { folder: one.dir.clone(), given_up: one.given_up })
+        if one.given_up && live { continue }
+        if one.held { held = true }
+        let .Some(book) = one.book else { continue }
+        if best is .Some(old) && old.generation >= book.generation { continue }
+        best = .Some(book.clone())
+    }
+    if live && held { r.state = .InUse }
+    let .Some(book) = best else {
+        if r.state != .InUse { r.state = .Unreadable }
+        return r
+    }
+    if live && !held { r.state = if book.finished { .Finished } else { .Open } }
+    let first = 0u64
+    for part in book.parts {
+        if part.frames == 0 { continue }
+        let end = first + part.frames
+        let (before, _) = gaps_around(book, first, end)
+        first = end
+        let path = match part_file(folders, book, part) { .Some((at, _)) => .Some(at.clone()), .None => .None }
+        r.pictures += part.frames
+        if path is .None { r.missing += part.frames }
+        r.files.push(FoundFile { path, pictures: part.frames, before })
+    }
+    r
+}
+
+/// How many recordings in `dirs` are still open. Asked after the last repair of a launch, it is what nobody has mended: a pass
+/// over one folder cannot tell another destination's file from one whose disk came back as another.
+pub fn open_recordings(dirs: [str]) -> u64 needs { std.sys.Fs } {
+    found_recordings(dirs).count { r => r.state == .Open }
+}
+
+/// The two names of a manifest in `dir`: as it is, and given up.
+priv fn manifest_paths(dir: str, name: str) -> (str, str) needs { std.sys.Fs } fails { GiveUpRefusal } {
+    if !valid_movie_leaf(name) { fail GiveUpRefusal.NotAName }
+    let .Ok(st) = (try std.sys.Fs.lstat(dir)) else { fail GiveUpRefusal.NoFolder }
+    if st.kind != .Dir { fail GiveUpRefusal.NoFolder }
+    let path = std.path.join(dir, manifest_name(name))
+    (path.clone(), "${path}${GIVEN_UP_SUFFIX}")
+}
+
+/// Renames without ever replacing a file.
+priv fn move_manifest(dir: str, from: str, to: str) needs { std.sys.Fs } fails { GiveUpRefusal } {
+    match (try std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))) {
+        .Ok(_) => if (try std.sys.Fs.remove(from)).is_err() {
+            let _ = try std.sys.Fs.remove(to)
+            fail GiveUpRefusal.NotWritable
+        },
+        .Err(_) => {
+            let same = (try std.sys.Fs.lstat(from)) is .Ok(a) && (try std.sys.Fs.lstat(to)) is .Ok(b) && stamp(a) == stamp(b)
+            // One file under both names: an earlier call ended between its two steps.
+            if !same && !absent(to) { fail GiveUpRefusal.Taken { path: to.clone() } }
+            // Some disks have no links. The recording's lock keeps other FreeMix programs away meanwhile.
+            let moved = if same { try std.sys.Fs.remove(from) } else { try std.sys.Fs.rename(from, to) }
+            if moved.is_err() { fail GiveUpRefusal.NotWritable }
+        },
+    }
+    let _ = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))
+}
+
+/// Whether the next launch would mend a part in this folder: the repair itself says so.
+priv fn repair_waits(root: RecordRoot, book: RecordBook) -> bool needs { std.sys.Fs } fails { GiveUpRefusal } {
+    for i in 0..book.parts.len() {
+        let part = book.parts[i]
+        if part.closed || part.directory != root.id { continue }
+        let path = std.path.join(root.path, part_leaf(book.name, part.number))
+        let unused = RecordRecovery {}
+        match (try repair_part(path, book, part, i + 1 == book.parts.len(), mut unused, true)) {
+            .Ok(_) => return true,
+            // The daemon may be allowed what this person is not.
+            .Err(e) => if e.kind == .Denied { fail GiveUpRefusal.NotWritable },
+        }
+    }
+    false
+}
+
+/// Stops counting one open recording whose disk will not come back. No movie or sound file is touched.
+pub fn give_up_recording(dir: str, name: str) needs { std.sys.Fs } fails { GiveUpRefusal } {
+    let (path, away) = manifest_paths(dir, name)?
+    if absent(path) && absent(away) { fail GiveUpRefusal.NoRecording }
+    if absent(path) { fail GiveUpRefusal.AlreadyGivenUp }
+    let roots: Vec<RecordRoot> = []
+    let locked = lock_root(mut roots, dir, manifest_name(name), false) catch { _ => fail GiveUpRefusal.InUse }
+    if !locked { fail GiveUpRefusal.NotWritable }
+    let done = try {
+        let .Some(book) = read_book(dir, manifest_name(name)) else { fail GiveUpRefusal.Unreadable }
+        if book.finished { fail GiveUpRefusal.Finished }
+        if repair_waits(roots[0], book)? { fail GiveUpRefusal.Repairable }
+        move_manifest(dir, path, away)?
+    }
+    unlock_roots(mut roots)
+    done?
+}
+
+/// Undoes `give_up_recording`. The next launch tries to mend the recording again.
+pub fn take_back_recording(dir: str, name: str) needs { std.sys.Fs } fails { GiveUpRefusal } {
+    let (path, away) = manifest_paths(dir, name)?
+    if absent(path) && absent(away) { fail GiveUpRefusal.NoRecording }
+    if absent(away) { fail GiveUpRefusal.NotGivenUp }
+    let leaf = manifest_name(name)
+    let roots: Vec<RecordRoot> = []
+    let locked = lock_root(mut roots, dir, leaf, false) catch { _ => fail GiveUpRefusal.InUse }
+    if !locked { fail GiveUpRefusal.NotWritable }
+    let done = try {
+        if read_book_file(dir, "${leaf}${GIVEN_UP_SUFFIX}", leaf) is .None { fail GiveUpRefusal.Unreadable }
+        move_manifest(dir, away, path)?
+    }
+    unlock_roots(mut roots)
+    done?
+}

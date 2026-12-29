@@ -1,0 +1,51 @@
+namespace freemixd_main
+
+priv fn ro_row() -> Option<u64> needs { StatisticsDesk } {
+    let .Some(page) = StatisticsDesk.page() else { return .None }
+    for row in page.rows { if row.metric == "disk.recordings_open" { return row.value } }
+    .None
+}
+
+/// What the log of a launch, the page's row, the alert's reading and `recordings list` say of the same folders.
+priv fn ro_agree(options: DaemonRuntimeOptions, open: u64, given_up: u64) needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, StatisticsDesk } {
+    let found = freemix.live_sink.found_recordings(recording_folders(options))
+    assert (found.count { r => r.state == .Open }) == open && (found.count { r => r.state == .GivenUp }) == given_up
+    let lines = ""
+    if open > 0 { lines.push("FREEMIXD_RECORDING_RECOVERY\tv=1\tstatus=open\tcount=${open}\n") }
+    if given_up > 0 { lines.push("FREEMIXD_RECORDING_RECOVERY\tv=1\tstatus=given_up\tcount=${given_up}\n") }
+    provide { std.sys.Stdio.Capture } {
+        report_open_recordings(options)
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "?") == lines
+    }
+    StatisticsDesk.offer(ShowFacts {})
+    StatisticsDesk.measure()
+    assert ro_row() == .Some(open)
+    assert host_readings(StatisticsDesk.signals(), 0).any { r => r.rule == .RecordingsOpen && r.milli == milli_of(open) }
+}
+
+/// `spare` holds nothing but the manifests of recordings whose own disk is gone.
+priv fn ro_check(options: DaemonRuntimeOptions, spare: str) needs { std.sys.Process, std.sys.Fs, std.sys.FsSys, std.sys.Stdio, std.os.Libc } {
+    let names = freemix.live_sink.recorded_names(spare)
+    let count = names.len()
+    assert count > 0
+    provide { WardNotes, SentAlertMemory(.Delivered), freemix.daemon_statistics.CounterFiles.Absent } { provide { SentSender, WardClock } {
+        provide { StatisticsDesk.Live(AlertLaunch {}, 7, []) } {
+            WardBook.nap(1_000_000_000)
+            StatisticsDesk.offer(ShowFacts {})
+            StatisticsDesk.measure()
+            // Not before the launch has repaired what it can: until then every crash would raise the alert.
+            assert ro_row() is .None && StatisticsDesk.signals().recordings_open is .None
+            StatisticsDesk.recordings(recording_folders(options))
+            ro_agree(options, count, 0)
+            for name in names { assert (try freemix.live_sink.give_up_recording(spare, name)).is_ok() }
+            StatisticsDesk.measure()
+            // Counted once a minute, without another launch.
+            assert ro_row() == .Some(count)
+            WardBook.nap(RECORDINGS_STEP_NS.to_i64())
+            ro_agree(options, 0, count)
+            for name in names { assert (try freemix.live_sink.take_back_recording(spare, name)).is_ok() }
+            WardBook.nap(RECORDINGS_STEP_NS.to_i64())
+            ro_agree(options, count, 0)
+        }
+    } }
+}

@@ -35,6 +35,7 @@ fn dispatch(invocation: CliInvocation) -> CliOutcome needs { freemix.vetting.Fil
         .Keymap { call } => run_keymap(call)?
         .Ceiling { call } => run_ceiling(call)?
         .DelayEstimate { call } => run_delay_estimate(call)?
+        .Recordings { call } => run_recordings(call)?
         .New { path, name, newsroom, font, font_bold, video } => cmd_new(path, name, newsroom, font, font_bold, video)?
         .Status { path, json } => cmd_status(path, json)?
         .Routing { path, action, json, expected, key, following } => local_routing(path, action, json, expected, key, following)?

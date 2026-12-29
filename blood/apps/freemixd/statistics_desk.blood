@@ -13,6 +13,8 @@ pub struct ShowFacts {
     pub encoder_pids: Vec<u64> = []
     /// Folders of recordings, the same order from one second to the next.
     pub volumes: Vec<str> = []
+    /// Recordings that a crash left open. Counted by the worker, not by the show; `None` until the launch has repaired what it can.
+    pub recordings_open: Option<u64> = .None
     /// The studio's pictures for guests over WebRTC; `None` without guests.
     pub returns: Option<freemix.guest_media.ReturnTallies> = .None
     /// Scenes marked to be drawn once.
@@ -64,6 +66,7 @@ pub struct HostSignals {
     pub filling_known: bool = false
     pub encoder_behind: Option<bool> = .None
     pub certificate_until_ms: Option<u64> = .None
+    pub recordings_open: Option<u64> = .None
 }
 
 /// One wake that ran frames.
@@ -131,6 +134,8 @@ pub shareable service StatisticsDesk default StatisticsDesk.Off {
     fn file_folder() -> Option<str>
     /// What the disk of that folder has free. `None` leaves the last answer.
     fn file_space(free: Option<u64>)
+    /// Where recordings may lie that a crash left open. Said after the last repair of a launch; from then on they are counted.
+    fn recordings(folders: Vec<str>)
     fn closed() -> bool
     fn measure()
     fn errand() -> bool
@@ -164,6 +169,7 @@ pub layer StatisticsDesk.Off: StatisticsDesk {
     fn kept_file(order: freemix.server.KeptFile) -> Option<Result<(), str>> { .None }
     fn file_folder() -> Option<str> { .None }
     fn file_space(free: Option<u64>) {}
+    fn recordings(folders: Vec<str>) {}
     fn closed() -> bool { true }
     fn unsaid() -> (Vec<str>, u64) { ([], 0) }
     fn measure() {}
@@ -211,6 +217,7 @@ priv const LOG_LINE_BYTES: u64 = 600
 /// Lines that wait while standard error takes none.
 priv const LOG_WAITING: u64 = 2_000
 priv const ALERT_FILE_STEP_NS: u64 = 5_000_000_000
+priv const RECORDINGS_STEP_NS: u64 = 60_000_000_000
 /// A bundle nobody fetches is forgotten.
 priv const SUPPORT_KEEP_NS: u64 = 600_000_000_000
 
@@ -258,6 +265,10 @@ priv struct DeskBoard {
     kept: Vec<(str, str, u64)> = []
     files_gone: freemix.ingress.ReceiptsGone = freemix.ingress.ReceiptsGone {}
     limits: StationLimits = StationLimits {}
+    /// Of recordings, once the launch has repaired what it can.
+    folders: Option<Vec<str>> = .None
+    /// How many of those are open, and when that was counted.
+    open: Option<(u64, u64)> = .None
     /// Since the start.
     for_clients: StationUse = StationUse {}
     for_stills: StationUse = StationUse {}
@@ -380,6 +391,7 @@ priv fn statistics_rows(h: freemix.daemon_statistics.HostSample, show: freemix.d
         stat_row("show.answers_held", "count", .Value(answers.held)), stat_row("show.answer_hold_max", "microseconds", .Value(answers.longest_ns / 1_000)),
         stat_row("show.answers_unknown", "count", .Value(answers.unknown)),
     ].to_vec()
+    if facts.recordings_open is .Some(n) { out.push(stat_row("disk.recordings_open", "count", .Value(n))) }
     if facts.timecode is .Some((free, jumps)) {
         out.push(stat_row("timecode.running_free", "seconds", .Value(free)))
         out.push(stat_row("timecode.jumps", "count", .Value(jumps)))
@@ -727,6 +739,8 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
         if asked { launch.files.clone() } else { .None }
     }
 
+    fn recordings(folders: Vec<str>) { board.with { mut b => b.folders = .Some(folders.clone()) } }
+
     fn file_space(free: Option<u64>) { if free.is_some() { board.with { mut b => b.file_free = free } } }
 
     fn closed() -> bool { board.with { b => b.closed } }
@@ -741,6 +755,15 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
             facts.texture.clear()
             facts.corrections.clear()
         }
+        // Read by this worker: a folder can be slow, and may hold many manifests.
+        let (folders, open) = board.with { b => (b.folders.clone(), b.open) }
+        if folders is .Some(dirs) {
+            if open is .None || open is .Some((_, counted)) && began.saturating_sub(counted) >= RECORDINGS_STEP_NS {
+                open = .Some((freemix.live_sink.open_recordings(dirs), began))
+                board.with { mut b => b.open = open }
+            }
+        }
+        if open is .Some((count, _)) { facts.recordings_open = .Some(count) }
         let show = pace.pace(std.sys.Clock.now())
         let (host, report) = sampler.with { mut s =>
             s.host.follow(thread)
@@ -763,6 +786,7 @@ pub layer StatisticsDesk.Live(launch: AlertLaunch, run: u64, homes: Vec<str>): S
             picture: if fit is .Some(f) { .Some(fit_row(f)) } else { .None },
         }
         let signals = host_signals(host, report)
+        signals.recordings_open = facts.recordings_open
         board.with { mut b =>
             page.at_ms = began.saturating_sub(b.began_ns) / 1_000_000
             signals.certificate_until_ms = b.signals.certificate_until_ms

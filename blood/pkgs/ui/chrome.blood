@@ -322,6 +322,7 @@ pub fn health_rule_rank(rule: freemix.protocol.HealthAlertRule) -> u8 {
         .RecordingGap => 23,
         .SoundStopped => 24,
         .TBarStuck => 25,
+        .RecordingsOpen => 26,
     }
 }
 

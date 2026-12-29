@@ -23,8 +23,18 @@ test "alerts: sound that stops has one word on the wire and one in the alert fil
 
 test "alerts: a stuck T-bar is a count that fires at one, at once, and resolves at none" {
     let .Some(rule) = HealthAlertRule.from_token("tbar_stuck") else { assert false; return }
-    assert rule == .TBarStuck && HealthAlertRule.all()[HEALTH_ALERT_RULE_COUNT - 1] == .TBarStuck
+    assert rule == .TBarStuck
     assert default_alert_rule(rule) == AlertRuleConfig { rule, severity: .Critical, trigger_milli: 1_000, clear_milli: 0, hold_ms: 0 }
+}
+
+test "alerts: open recordings are a warning from one on, at once, that resolves at none, with one word on the wire and one in the alert file" {
+    let rule = HealthAlertRule.RecordingsOpen
+    assert rule.token() == "recordings_open" && HealthAlertRule.from_token("recordings_open") == .Some(rule)
+    assert default_alert_rule(rule) == AlertRuleConfig { rule, severity: .Warning, trigger_milli: 1_000, clear_milli: 0, hold_ms: 0 }
+    let request: ClientMessage = .StatisticsRequest(StatisticsRequest { request_id: "r", action: .ResetRule { rule } })
+    let line = encode_client_line(request)?
+    assert line.contains("\"RecordingsOpen\"") && decode_client_line(line)? == request
+    assert (try decode_client_line(line.replace("RecordingsOpen", "RecordingOpen"))).is_err() && HealthAlertRule.from_token("recording_open") is .None
 }
 
 test "alerts: statistics cross the wire whole and a value never hides a missing counter" {

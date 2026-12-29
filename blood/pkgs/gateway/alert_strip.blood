@@ -80,5 +80,6 @@ priv fn alert_name(es: bool, rule: freemix.protocol.HealthAlertRule) -> str {
         .RecordingGap => tr(es, "Frames missing in a recording", "Faltan fotogramas en una grabación"),
         .SoundStopped => tr(es, "Sound does not get through", "El sonido no llega"),
         .TBarStuck => tr(es, "T-bar stuck: finish or cancel it", "Palanca atascada: termínala o cancélala"),
+        .RecordingsOpen => tr(es, "Recordings still open after a crash", "Grabaciones abiertas tras un fallo"),
     }
 }

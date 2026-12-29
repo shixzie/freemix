@@ -1,0 +1,209 @@
+namespace freemix.live_sink
+
+/// Everything that a look could change: names, sizes, times and the files themselves, of the folder too.
+priv fn folder_facts(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths = [dir.clone()].to_vec()
+    for file in std.sys.Fs.list(dir)? { paths.push(std.path.join(dir, file.name)) }
+    let out: Vec<str> = []
+    for path in paths {
+        let st = std.sys.Fs.lstat(path)?
+        out.push("${path} ${st.len} ${st.modified.ns} ${st.changed.ns} ${st.inode} ${st.nlink}")
+    }
+    out.sort()
+    out
+}
+
+priv fn set_mode(dir: str, mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let raw = std.os.into_raw(std.sys.Fs.open(dir, .Read)?)
+    let done = try std.os.fchmod(raw, mode)
+    std.sys.Fs.close_quiet(std.os.from_raw(raw))
+    done?
+}
+
+/// A take of `count` fragments whose daemon died, in `own` with a manifest in `spare` too.
+priv fn died(own: str, spare: Option<str>, count: u64) needs { std.sys.Fs, Volume } fails { SinkError, freemix.record.RecError } {
+    let w = start_small(own, spare)?
+    for i in 1..=count { assert queue_pcm(mut w, audio_of(i)) && consume_record(mut w, small_fragment(i.to_u32())?) }
+    unlock_roots(mut w.roots)
+}
+
+priv fn refusal(r: Result<(), GiveUpRefusal>) -> Option<GiveUpRefusal> { match r { .Ok(_) => .None, .Err(e) => .Some(e.clone()) } }
+
+test "recordings: a look changes no name, size or time in the folder, also where nobody may write, and says what is in use" {
+    provide { HostRig } {
+        let tmp = std.test.TempDir.with_prefix("recordings look")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let (open, busy) = ("${base}/open", "${base}/busy")
+        for dir in [open.clone(), busy.clone()] { std.sys.Fs.make_dir_all(dir)? }
+        died(open, .None, 2)?
+        // A manifest that was copied here has no lock file, and gets none.
+        std.sys.Fs.remove("${open}/${manifest_name("primary.mp4")}.lock")?
+        let w = start_small(busy, .None)?
+        assert queue_pcm(mut w, audio_of(0)) && consume_record(mut w, small_fragment(1)?)
+        for mode in [0o755u32, 0o555] {
+            for dir in [open.clone(), busy.clone()] { set_mode(dir, mode)? }
+            let before = (folder_facts(open)?, folder_facts(busy)?)
+            let found = found_recordings([open.clone(), busy.clone()])
+            let count = open_recordings([open.clone(), busy.clone()])
+            let after = (folder_facts(open)?, folder_facts(busy)?)
+            for dir in [open.clone(), busy.clone()] { set_mode(dir, 0o755)? }
+            assert after == before && count == 1 && found.len() == 2
+            assert found[0].state == .Open && found[0].pictures == 2 && found[0].missing == 0
+            assert found[0].files == [FoundFile { path: .Some("${open}/primary.mp4"), pictures: 2 }].to_vec()
+            assert found[1].state == .InUse && found[1].manifests == [FoundManifest { folder: busy.clone(), given_up: false }].to_vec()
+        }
+        // The look has not hindered the one that records.
+        assert queue_pcm(mut w, audio_of(1)) && consume_record(mut w, small_fragment(2)?) && finish_record(mut w)
+        assert found_recordings([busy.clone()])[0].state == .Finished
+    }
+}
+
+test "recordings: the kernel's table answers for the very file, and asks for a second look where only the number fits" {
+    let id = Stamp { dev: std.os.linux_makedev(8, 17), inode: 77, high: 0 }
+    let line = |place: str| -> str { "1: FLOCK  ADVISORY  WRITE 4242 ${place} 0 EOF\n" }
+    assert table_holds(line("08:11:77"), id) == .Some(true)
+    assert table_holds(line("08:12:77"), id) == .None && table_holds("${line("08:12:77")}${line("08:11:77")}", id) == .Some(true)
+    assert table_holds(line("08:11:78"), id) == .Some(false) && table_holds("", id) == .Some(false)
+    // Who waits, reads or locks in another way does not hold it.
+    assert table_holds("1: -> FLOCK  ADVISORY  WRITE 4242 08:11:77 0 EOF\n", id) == .Some(false)
+    assert table_holds("1: FLOCK  ADVISORY  READ 4242 08:11:77 0 EOF\n", id) == .Some(false)
+    assert table_holds("1: POSIX  ADVISORY  WRITE 4242 08:11:77 0 EOF\n", id) == .Some(false)
+}
+
+test "recordings: the files of a take are in its order with their folders, and one that is gone is missing in its place" {
+    provide { HostRig } { provide { Volume.Cycling } {
+        let tmp = std.test.TempDir.with_prefix("recordings order")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let other = "${dir}/reserve"
+        std.sys.Fs.make_dir_all(other)?
+        died(dir, .Some(other.clone()), 4)?
+        let both = [dir.clone(), other.clone()].to_vec()
+        let found = found_recordings(both)
+        assert found.len() == 1 && found[0].state == .Open && found[0].pictures == 4 && found[0].missing == 0
+        assert found[0].manifests.len() == 2
+        assert found[0].files == [FoundFile { path: .Some("${dir}/primary.mp4"), pictures: 1 }, FoundFile { path: .Some("${other}/primary.mp4"), pictures: 2 },
+            FoundFile { path: .Some("${dir}/primary-part002.mp4"), pictures: 1 }].to_vec()
+        // The same folder twice is one folder.
+        assert found_recordings([dir.clone(), dir.clone(), other.clone()]) == found
+        let half = found_recordings([dir.clone()])
+        assert half.len() == 1 && half[0].missing == 2 && half[0].files[1] == (FoundFile { path: .None, pictures: 2 })
+        // Another file under the name is not the take's.
+        let bytes = std.sys.Fs.read("${other}/primary.mp4")?
+        std.sys.Fs.rename("${other}/primary.mp4", "${other}/kept")?
+        std.sys.Fs.write_atomic("${other}/primary.mp4", bytes)?
+        assert found_recordings(both)[0].missing == 2
+    } }
+}
+
+test "recordings: giving up renames one manifest and nothing else, taking back undoes it, and the disk that comes back is mended" {
+    provide { HostRig } {
+        let tmp = std.test.TempDir.with_prefix("recordings give up")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let (own, spare) = ("${base}/own", "${base}/spare")
+        for dir in [own.clone(), spare.clone()] { std.sys.Fs.make_dir_all(dir)? }
+        died(own, .Some(spare.clone()), 2)?
+        std.sys.Fs.rename(own, "${base}/away")?
+        std.sys.Fs.make_dir_all(own)?
+        let given = [own.clone(), spare.clone()].to_vec()
+        let leaf = manifest_name("primary.mp4")
+        let bytes = std.sys.Fs.read("${spare}/${leaf}")?
+        let movie = std.sys.Fs.read("${base}/away/primary.mp4")?
+        assert open_recordings(given) == 1
+
+        give_up_recording(spare, "primary.mp4")?
+        assert open_recordings(given) == 0 && absent("${spare}/${leaf}") && std.sys.Fs.read("${spare}/${leaf}.given-up")? == bytes
+        let found = found_recordings(given)
+        assert found.len() == 1 && found[0].state == .GivenUp && found[0].missing == 2
+        assert found[0].manifests == [FoundManifest { folder: spare.clone(), given_up: true }].to_vec()
+        assert recover_recordings(own, .Some(spare.clone())) == (RecordRecovery {})
+        assert refusal((try give_up_recording(spare, "primary.mp4"))) == .Some(.AlreadyGivenUp)
+        // Its name stays taken: the lost disk may come back with its files.
+        assert (try start_small(own, .Some(spare.clone()))) is .Err(_) && (std.sys.Fs.list(own)?.all { f => f.name.ends_with(".lock") })
+
+        take_back_recording(spare, "primary.mp4")?
+        assert open_recordings(given) == 1 && std.sys.Fs.read("${spare}/${leaf}")? == bytes && absent("${spare}/${leaf}.given-up")
+        assert refusal((try take_back_recording(spare, "primary.mp4"))) == .Some(.NotGivenUp)
+
+        // The disk brings its own manifest: a launch mends the recording there, whatever was given up elsewhere.
+        give_up_recording(spare, "primary.mp4")?
+        std.sys.Fs.rename(own, "${base}/empty")?
+        std.sys.Fs.rename("${base}/away", own)?
+        assert std.sys.Fs.read("${own}/primary.mp4")? == movie
+        let whole = found_recordings(given)
+        assert whole.len() == 1 && whole[0].state == .Open && whole[0].manifests.len() == 2
+        assert recover_recordings(own, .Some(spare.clone())).recovered == 1
+        assert found_recordings(given)[0].state == .Finished && std.sys.Fs.read("${spare}/${leaf}.given-up")? == bytes
+    }
+}
+
+test "recordings: what the next launch can mend, is in use, is finished or is no recording is not given up" {
+    provide { HostRig } {
+        let tmp = std.test.TempDir.with_prefix("recordings refuse")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let leaf = manifest_name("primary.mp4")
+        for name in ["", "primary", ".mp4", "../primary.mp4", "a\nb.mp4"] { assert refusal((try give_up_recording(dir, name))) == .Some(.NotAName) }
+        assert refusal((try give_up_recording("${dir}/none", "primary.mp4"))) == .Some(.NoFolder)
+        for back in [false, true] {
+            let r = if back { (try take_back_recording(dir, "primary.mp4")) } else { (try give_up_recording(dir, "primary.mp4")) }
+            assert refusal(r) == .Some(.NoRecording) && std.sys.Fs.list(dir)?.is_empty()
+        }
+        let w = start_small(dir, .None)?
+        assert queue_pcm(mut w, audio_of(0)) && consume_record(mut w, small_fragment(1)?)
+        assert refusal((try give_up_recording(dir, "primary.mp4"))) == .Some(.InUse)
+        unlock_roots(mut w.roots)
+        let movie = std.sys.Fs.read("${dir}/primary.mp4")?
+        assert refusal((try give_up_recording(dir, "primary.mp4"))) == .Some(.Repairable)
+        assert std.sys.Fs.read("${dir}/primary.mp4")? == movie && open_recordings([dir.clone()]) == 1
+
+        // Without its sound the repair fails at every launch, so it can be given up.
+        std.sys.Fs.rename("${dir}/primary.wav", "${dir}/kept.wav")?
+        assert recover_recordings(dir, .None).failed == 1
+        give_up_recording(dir, "primary.mp4")?
+        assert std.sys.Fs.read("${dir}/primary.mp4")? == movie
+
+        // Neither way replaces a file, and the refusal names it.
+        std.sys.Fs.write_atomic("${dir}/${leaf}", b"foreign")?
+        assert refusal((try take_back_recording(dir, "primary.mp4"))) == .Some(GiveUpRefusal.Taken { path: "${dir}/${leaf}" })
+        assert refusal((try give_up_recording(dir, "primary.mp4"))) == .Some(.Unreadable)
+        assert std.sys.Fs.read("${dir}/${leaf}")? == b"foreign" && open_recordings([dir.clone()]) == 0
+        std.sys.Fs.remove("${dir}/${leaf}")?
+        std.sys.Fs.symlink("${dir}/${leaf}.given-up", "${dir}/${leaf}")?
+        assert refusal((try give_up_recording(dir, "primary.mp4"))) == .Some(.Unreadable)
+        std.sys.Fs.remove("${dir}/${leaf}")?
+
+        // An end between the two steps of a rename leaves both names, and the same call finishes it.
+        std.sys.Fs.link_os(std.path.OsPath.from_str("${dir}/${leaf}.given-up"), std.path.OsPath.from_str("${dir}/${leaf}"))?
+        give_up_recording(dir, "primary.mp4")?
+        assert absent("${dir}/${leaf}")
+        take_back_recording(dir, "primary.mp4")?
+        std.sys.Fs.write_atomic("${dir}/${leaf}.given-up", b"foreign")?
+        assert refusal((try give_up_recording(dir, "primary.mp4"))) == .Some(GiveUpRefusal.Taken { path: "${dir}/${leaf}.given-up" })
+        std.sys.Fs.remove("${dir}/${leaf}.given-up")?
+
+        std.sys.Fs.rename("${dir}/kept.wav", "${dir}/primary.wav")?
+        assert recover_recordings(dir, .None).recovered == 1
+        assert refusal((try give_up_recording(dir, "primary.mp4"))) == .Some(.Finished)
+    }
+}
+
+test "recordings: two takes of one name that have nothing to do with each other are two, and are counted as two" {
+    provide { HostRig } {
+        let tmp = std.test.TempDir.with_prefix("recordings twins")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = std.test.TempDir.path(tmp)
+        let both = ["${base}/one", "${base}/two"].to_vec()
+        for dir in both {
+            std.sys.Fs.make_dir_all(dir)?
+            died(dir, .None, 1)?
+        }
+        let found = found_recordings(both)
+        assert found.len() == 2 && open_recordings(both) == 2 && (found.all { r => r.missing == 0 && r.manifests.len() == 1 })
+        // A manifest that cannot be read is shown, and not counted: nobody can say what it is.
+        std.sys.write_text("${both[1]}/${manifest_name("primary.mp4")}", "torn")?
+        assert open_recordings(both) == 1 && (found_recordings(both).count { r => r.state == .Unreadable }) == 1
+    }
+}

@@ -78,19 +78,14 @@ pub fn recorded_movie(path: str, others: [str]) -> Option<RecordedMovie> needs {
         let end = first + part.frames
         let (before, inside) = gaps_around(book, first, end)
         first = end
-        let found = false
-        for (dir, id) in dirs {
-            if id != part.directory { continue }
-            let file = std.path.join(dir, part_leaf(book.name, part.number))
-            let .Ok(st) = (try std.sys.Fs.lstat(file)) else { continue }
-            if st.kind != .File || part.video != .Some(stamp(st)) { continue }
-            found = true
-            movie.pieces.push(RecordedPiece {
-                path: file.clone(), wav: if book.wav { .Some(wav_path(file)) } else { .None },
-                frames: part.frames, span: part.frames + inside, before, size: st.len, sha256: part.sha256.clone(),
-            })
+        let .Some((file, st)) = part_file(dirs, book, part) else {
+            movie.lost += part.frames
+            continue
         }
-        if !found { movie.lost += part.frames }
+        movie.pieces.push(RecordedPiece {
+            path: file.clone(), wav: if book.wav { .Some(wav_path(file)) } else { .None },
+            frames: part.frames, span: part.frames + inside, before, size: st.len, sha256: part.sha256.clone(),
+        })
     }
     .Some(move movie)
 }
@@ -110,22 +105,6 @@ pub fn recording_busy(path: str, others: [str]) -> bool needs { std.sys.Fs } {
     }
     unlock_roots(mut roots)
     busy
-}
-
-/// How many recordings in `dirs` are still open, each name once. Asked after the last repair of a launch, it is what nobody has
-/// mended: a pass over one folder cannot tell another destination's file from one whose disk came back as another.
-pub fn open_recordings(dirs: [str]) -> u64 needs { std.sys.Fs } {
-    let open: Vec<str> = []
-    for dir in dirs {
-        for name in recorded_names(dir) {
-            if open.contains(name) { continue }
-            let path = std.path.join(dir, name)
-            // One that is being recorded now is no fault. Asked first: it may end before the next line.
-            if recording_busy(path, dirs) { continue }
-            if recorded_movie(path, dirs) is .Some(movie) && !movie.finished { open.push(name.clone()) }
-        }
-    }
-    open.len()
 }
 
 /// The timecode number stored in a movie file, read from its first fragment.
@@ -151,14 +130,16 @@ pub fn recorded_timecode(path: str) -> Option<u64> needs { std.sys.Fs } {
 }
 
 /// First-file names of the managed recordings in `dir`.
-pub fn recorded_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+pub fn recorded_names(dir: str) -> Vec<str> needs { std.sys.Fs } { manifest_names(dir, RECORD_SUFFIX) }
+
+priv fn manifest_names(dir: str, suffix: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let .Ok(files) = (try std.sys.Fs.list(dir)) else { return move out }
     for file in files {
         let leaf = file.name
-        if file.kind != .File || !leaf.starts_with(RECORD_PREFIX) || !leaf.ends_with(RECORD_SUFFIX) ||
-            leaf.len() <= RECORD_PREFIX.len() + RECORD_SUFFIX.len() { continue }
-        let name = leaf[RECORD_PREFIX.len()..leaf.len() - RECORD_SUFFIX.len()].clone()
+        if file.kind != .File || !leaf.starts_with(RECORD_PREFIX) || !leaf.ends_with(suffix) ||
+            leaf.len() <= RECORD_PREFIX.len() + suffix.len() { continue }
+        let name = leaf[RECORD_PREFIX.len()..leaf.len() - suffix.len()].clone()
         if valid_movie_leaf(name) { out.push(name) }
     }
     out.sort()

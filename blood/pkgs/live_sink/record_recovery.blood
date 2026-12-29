@@ -58,7 +58,8 @@ priv fn missing_before(fragment: freemix.record.Fmp4ParsedFragment, tracks: [fre
 /// Recover only whole video fragments with enough matching PCM. The
 /// manifest preserves the exact phase at a normal commit boundary. A cut
 /// within that last commit can only be estimated to the nearest sample.
-priv fn disk_prefix(fd: std.os.Fd, length: u64, part: RecordedPart, book: RecordBook, capacity: u64)
+/// A `check` ends at the first fragment that can be kept.
+priv fn disk_prefix(fd: std.os.Fd, length: u64, part: RecordedPart, book: RecordBook, capacity: u64, check: bool)
     -> Prefix needs { std.sys.Fs } fails { std.sys.IoError } {
     let prefix = Prefix {}
     let framer = freemix.record.Fmp4Framer {}
@@ -92,6 +93,7 @@ priv fn disk_prefix(fd: std.os.Fd, length: u64, part: RecordedPart, book: Record
                 }
                 prefix.index.note(frag, prefix.bytes)
                 prefix.frames = frames
+                if check { return move prefix }
             }
             prefix.bytes += unit.bytes.len()
         }
@@ -99,7 +101,8 @@ priv fn disk_prefix(fd: std.os.Fd, length: u64, part: RecordedPart, book: Record
     move prefix
 }
 
-priv fn repair_part(path: str, book: RecordBook, part: RecordedPart, last: bool, mut report: RecordRecovery)
+/// A `check` says whether the repair would succeed, and changes nothing.
+priv fn repair_part(path: str, book: RecordBook, part: RecordedPart, last: bool, mut report: RecordRecovery, check: bool = false)
     -> RecordedPart needs { std.sys.Fs } fails { std.sys.IoError } {
     let done = part.clone()
     done.closed = true
@@ -110,6 +113,7 @@ priv fn repair_part(path: str, book: RecordBook, part: RecordedPart, last: bool,
     defer std.sys.Fs.close_quiet(move fd)
     let length = std.sys.Fs.size(fd)?
     if length == 0 && part.video_bytes == 0 {
+        if check { return done }
         discard_empty(path, part.video)
         if book.wav { discard_empty(wav_path(path), part.audio) }
         return done
@@ -118,8 +122,9 @@ priv fn repair_part(path: str, book: RecordBook, part: RecordedPart, last: bool,
     // A failed root may have a partial duplicate of a unit replayed on the
     // next root. Adopt an extra complete fragment only on the last part.
     let limit = if last { length } else { std.num.min<u64>(length, part.video_bytes) }
-    let prefix = disk_prefix(fd, limit, part, book, capacity)?
+    let prefix = disk_prefix(fd, limit, part, book, capacity, check)?
     if prefix.frames == 0 || prefix.index.fragments == 0 { fail record_io(.Invalid) }
+    if check { return done }
     let tail = prefix.index.trailer()
     let _ = std.sys.Fs.write_at(fd, prefix.bytes, tail)?
     std.sys.Fs.truncate(fd, prefix.bytes + tail.len())?

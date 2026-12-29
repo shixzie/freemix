@@ -5915,6 +5915,11 @@ implementation). Each part adds its sentence here when it lands.
   take or cancel from the fader of a control surface has been refused for three
   seconds. It resolves when the show holds none of them any more, whoever ended
   them; unplugging the fader does not resolve it.
+- The health rule `RecordingsOpen` (`recordings_open`) is a warning and counts
+  the recordings in the folders of this launch that a crash left open and that
+  nothing has repaired or given up. The statistics have the same number as
+  `disk.recordings_open`, without a subject, counted about once a minute from
+  the last repair of the launch on; before that the row is left out.
 - With a control surface the statistics have two more counts since the start of
   the daemon: `surface.dropped_presses` are button presses that were not carried
   out because they had waited too long or were too many, `surface.dropped_pulls`

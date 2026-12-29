@@ -278,6 +278,7 @@ priv fn host_readings(s: HostSignals, wall_ms: u64) -> Vec<freemix.control.Healt
     // A volume that is not filling has all the time there is.
     if s.filling_known { out.push(freemix.control.HealthReading { rule: .DiskFilling, milli: milli_of(s.full_in_seconds ?? 1_000_000_000) }) }
     if s.encoder_behind is .Some(behind) { out.push(freemix.control.HealthReading { rule: .EncoderSaturated, milli: if behind { 1_000 } else { 0 } }) }
+    if s.recordings_open is .Some(n) { out.push(freemix.control.HealthReading { rule: .RecordingsOpen, milli: milli_of(n) }) }
     if s.certificate_until_ms is .Some(until) && wall_ms > 0 {
         out.push(freemix.control.HealthReading { rule: .CertificateExpiring, milli: std.num.min<u64>(until.saturating_sub(wall_ms), std.i64.MAX.to_u64()).to_i64() })
     }
