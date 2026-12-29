@@ -153,7 +153,9 @@ test "social list: a damaged file that is repaired where it lies gives its block
 
 test "social list: a block that the file had lost comes back from the saved name, marked, and the file heals by itself" {
     let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
-    let (en, es) = ("Blocked again from the saved name, because the file had lost this block.", "Bloqueado de nuevo a partir del nombre guardado, porque el archivo había perdido este bloqueo.")
+    let en = "The file had lost this block. It was put back from the saved name. If somebody had unblocked this author in the file, unblock them here. An entry without a name whose identifier is only the beginning of this one probably comes from the damage: unblock that one instead."
+    let es = "El archivo había perdido este bloqueo. Se recuperó a partir del nombre guardado. Si alguien había desbloqueado a este autor en el archivo, desbloquéalo aquí. Una entrada sin nombre cuyo identificador es solo el principio de este procede probablemente del daño: desbloquea esa en su lugar."
+    let top = "1 block was put back from a saved name."
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Vetting.Off } {
         let good: Vec<u8> = []
         provide { SocialDesk.Live(launch) } { good = su_older(launch)? }
@@ -180,6 +182,8 @@ test "social list: a block that the file had lost comes back from the saved name
                 assert seen.approved.len() == if older { 0u64 } else { 1u64 }
                 let page = su_page(.Graphics, false)?
                 assert su_count(page, en) == 1 && su_count(page, "Unblock author") == 2 && su_count(su_page(.Graphics, true)?, es) == 1
+                // Told at the top too, to whoever sees the list.
+                assert su_count(page, top) == 1 && su_count(su_page(.Operator, false)?, top) == 0
                 // Nobody has touched the desk, and the block has its line again.
                 assert social_store_once(SST_ROOT, mut stored)
                 let saved = std.sys.Fs.read_text(su_path("desk.private"))?
@@ -191,7 +195,7 @@ test "social list: a block that the file had lost comes back from the saved name
                 one.author_id = freemix.social.AuthorId.new("a-old")
                 SocialDesk.take(0, freemix.social.SocialRead { messages: [one] }, 230)
                 SocialDesk.act(social_caller(.Operator), pic_do("block", "n9"), 240)?
-                assert su_count(su_page(.Graphics, false)?, en) == 0
+                assert su_count(su_page(.Graphics, false)?, en) == 0 && su_count(su_page(.Graphics, false)?, top) == 0
                 assert social_store_once(SST_ROOT, mut stored)
             }
             assert su_count(std.sys.Stdio.Capture.stderr_text() ?? "", "because the file had lost their blocks: 1. They are marked on the page /social") == starts
