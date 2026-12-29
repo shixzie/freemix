@@ -134,9 +134,15 @@ for hum in (50, 60):
         judge("hum of %d Hz, %+d dB to the signal" % (hum, db), src, [32767 * 0.3 * (x + a * math.sin(2 * math.pi * hum * n / 48000)) for n, x in enumerate(unit)], places, 48000, 0.97)
 for times in (2, 10, 100):
     judge("clipped, %d times too loud" % times, src, [max(-32767, min(32767, x * 32767 * times)) for x in unit], places, 48000, 0.97)
-for db in (26, 20, 14, 10):
+for db in (26, 20, 14, 10, 6):
     rms = (sum(x * x for x in unit) / len(unit)) ** 0.5
-    judge("white noise %d dB below" % db, src, [16000 * (x + random.gauss(0, rms * 10 ** (-db / 20))) for x in unit], places, 48000, 0.97 if db >= 14 else 0)
+    judge("white noise %d dB below" % db, src, [16000 * (x + random.gauss(0, rms * 10 ** (-db / 20))) for x in unit], places, 48000, 0.97 if db >= 10 else 0.9)
+# The same noise on another speed and on an old tape. A click is one sample, three times too loud, 48 of them a second.
+for name, speed in (("50 %", lambda t: 0.5), ("300 %", lambda t: 3.0), ("wow 5 % and flutter 2 %", lambda t: 1 + 0.05 * math.sin(math.pi * t) + 0.02 * math.sin(20 * math.pi * t))):
+    data, there = bent(src, speed, 8, 48000)
+    rms = (sum(x * x for x in data) / len(data)) ** 0.5
+    judge("white noise 10 dB below, %s" % name, src, [16000 / src.peak * (x + random.gauss(0, rms * 10 ** -0.5)) for x in data], there, 48000, 0.95)
+judge("clicks", src, [8000 * (x + (random.choice((-3, 3)) if random.random() < 0.001 else 0)) for x in unit], places, 48000, 0.95)
 # What a narrow line or a small loudspeaker leaves of it.
 for graph, name in (("lowpass=f=4000", "low-pass 4 kHz"), ("lowpass=f=2500", "low-pass 2.5 kHz"), ("highpass=f=300", "high-pass 300 Hz"), ("highpass=f=1000", "high-pass 1 kHz")):
     save(WORK + "/in.wav", [x * 16000 for x in unit], 48000)
