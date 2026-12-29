@@ -185,8 +185,8 @@ priv fn door_refusals() needs { PageDoor, DataFeeds } {
 
 @inline(never)
 priv fn door_page(request: http.Request) needs { http.App, PageDoor, StatisticsDesk, std.sys.Clock } {
-    let req = request.clone()
     let began = std.sys.Clock.now()
+    let req = request.clone()
     PageDoor.answer(http.App.handle(mut req))
     let show_ns = std.sys.Clock.now().saturating_sub(began)
     let (signin_ns, status_ns) = PageDoor.parts()
