@@ -41,7 +41,8 @@ pub fn ControlCore.write_early(mut core: ControlCore) needs { freemix.persistenc
 /// Whether a control surface has input that it holds back while a record is under way.
 pub fn ControlCore.note_surface_waits(mut core: ControlCore, on: bool) { core.surface_waits = on }
 
-/// More than can be carried out while one press waits.
+/// Of eight lists that all have a step on every picture, more than two seconds at 60 pictures a second. A press waits for
+/// about one. At higher rates it can be older than all of them: see `missed_step`.
 priv const KEPT_CUE_STEPS: u64 = 1_024
 
 /// What a cue step has changed of all that a press can depend on.
@@ -80,10 +81,17 @@ priv fn step_changes(before: freemix.engine.ShowState, after: freemix.engine.Sho
     out
 }
 
-/// A step starts, stops or moves a media list. It leaves the items, of which a show can have thousands.
+/// A step changes a media list only through `apply_list_control` (pkgs/engine/media.blood), by the action `Media`. That one
+/// writes `playing`, `ended`, `cue_generation`, `list.active` and `list.cycle`, and `timing` only with a new `cue_generation`
+/// (`gave_way` belongs to the reader's own `Advance`). It leaves the items, of which a show can have thousands, and the options.
 priv fn same_place(a: freemix.engine.ShowMediaList, b: freemix.engine.ShowMediaList) -> bool {
     a.input == b.input && a.cue_generation == b.cue_generation && a.list.active == b.list.active && a.list.cycle == b.list.cycle &&
         a.playing == b.playing && a.ended == b.ended
+}
+
+/// What steps could have changed that nobody has a record of.
+priv fn every_change(show: freemix.engine.ShowState) -> StepChanges {
+    StepChanges { preview: true, program: true, lists: show.cues.map { row => row.list }, clips: show.media_lists.map { row => row.input } }
 }
 
 priv fn note_cue_step(mut core: ControlCore, base: u64, move changes: StepChanges) {
@@ -113,6 +121,9 @@ pub fn ControlCore.early_press(core: ControlCore, cmd: freemix.protocol.CommandM
 /// Whether an automatic cue step after revision `seen` has changed what the press depends on. None: no. Else whether Preview was changed.
 pub fn ControlCore.missed_step(core: ControlCore, payload: freemix.protocol.CommandPayload, seen: u64) -> Option<bool> {
     let missed: Option<bool> = .None
+    // The record is full and begins after the press: a step between them may be gone from it.
+    if core.cue_steps.len() >= KEPT_CUE_STEPS && core.cue_steps[0].base > seen &&
+        !press_holds(core, every_change(freemix.engine.authority_show_view(core.engine)), payload) { missed = .Some(true) }
     for step in core.cue_steps {
         if step.base >= seen && !press_holds(core, step.changes, payload) { missed = .Some((missed ?? false) || step.changes.preview) }
     }

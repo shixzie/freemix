@@ -234,3 +234,20 @@ test "early cue steps: a press that comes while the disk stalls past the step's 
         }
     }
 }
+
+test "early cue steps: a press that is older than the record of the steps counts as missed, unless it is good on every show" {
+    let keys: Vec<freemix.model.ShortcutAction> = [prc_steps([.AudioMute { input: cw_fix(2), muted: true }]), prc_steps([.Media { input: cw_fix(2), operation: .Next }])]
+    provide { CueClockTestHost } {
+        let core = prc_core(.Cut, keys)?
+        let bound: Vec<freemix.protocol.CommandPayload> = [prc_desk(.Go { list: 1, cue: .None, selected: .None }), prc_desk(.Hold { list: 2 }), prc_key(2), .Cut]
+        let free: Vec<freemix.protocol.CommandPayload> = [prc_desk(.Stop { list: 1 }), prc_desk(.Reset { list: 2 }), prc_key(1), .RenameInput { input: pc_id(1), name: "Edit" }]
+        // Steps from revision 10 on, of a list that none of the presses is for.
+        for n in 0..KEPT_CUE_STEPS - 1 { note_cue_step(mut core, 10 + n, StepChanges { lists: [8] }) }
+        // One less than it holds: there was none before the first.
+        for payload in bound { assert prc_good(core, payload, 9) }
+        note_cue_step(mut core, 10 + KEPT_CUE_STEPS, StepChanges { lists: [8] })
+        assert core.cue_steps.len() == KEPT_CUE_STEPS && core.cue_steps[0].base == 10
+        for payload in bound { std.r#test.assert_eq("${payload}", (core.missed_step(payload, 9), core.missed_step(payload, 10)), (.Some(true), .None)) }
+        for payload in free { assert prc_good(core, payload, 9) }
+    }
+}

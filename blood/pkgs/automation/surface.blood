@@ -481,7 +481,7 @@ pub fn SurfaceDesk.waiting(d: SurfaceDesk) -> bool {
     d.queue.pending() > 0 || d.faders.any({ row => row.pending.is_some() }) || d.bars.any({ row => row.grip || row.raw != row.seen })
 }
 
-/// Whether presses or releases of its buttons wait.
+/// Whether presses or releases of its buttons wait, or movements of its faders: they stand in one queue until the next orders.
 pub fn SurfaceDesk.keys_wait(d: SurfaceDesk) -> bool { d.queue.pending() > 0 }
 
 /// Before the levels, and beside their limit: a full frame of levels takes no

@@ -127,8 +127,9 @@ priv struct SurfaceState {
     /// Rounds of full reads one after the other.
     full: u64 = 0
     late: bool = false
-    /// The show at the last look, and the one at the look before the first key that waits was read: what that key was
-    /// pressed on, or an older one.
+    /// The show at the last look, and the one at the look before the first input that waits was read: what a key was
+    /// pressed on, or an older one. A fader movement that waits holds it as a key does. A key behind it can then be refused
+    /// for a step that its operator saw, but never let through for one that nobody saw.
     looked: Option<u64> = .None
     pressed: Option<u64> = .None
     /// What `SurfaceShow.input_waits` was told last.
