@@ -55,6 +55,8 @@ pub enum PlayoutNote {
     Drawn { pages: u64, kept: bool }
     /// The converters ran without a network wall around them. Their settings refuse links.
     NetworkOpen
+    /// The converters ran with every file of the account open to them.
+    FilesOpen
 }
 
 @derive(Eq, Show)
@@ -114,6 +116,7 @@ pub fn PlayoutNote.message(note: PlayoutNote) -> str {
         .CaptionsShortened => "page captions were shortened"
         .Drawn { pages, kept } => if kept { "${pages} pages come from an earlier conversion" } else { "${pages} pages were drawn by the installed converters" }
         .NetworkOpen => "this system offers no network wall for converters; only their settings refuse links"
+        .FilesOpen => "this system cannot keep LibreOffice and the PDF tools from this account's files; open only presentations that you trust"
     }
 }
 

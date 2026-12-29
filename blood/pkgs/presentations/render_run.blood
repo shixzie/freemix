@@ -31,10 +31,10 @@ priv fn is_program(path: str) -> bool needs { std.sys.Fs } {
     st.kind == .File && (st.mode & 0o111) != 0
 }
 
-/// Whether a program starts behind the wall, in the way and with the limits that a converter does. A kernel or a policy may
-/// forbid namespaces, and `Filter` starts nothing before it was refused an internet socket itself.
-priv fn wall_works(wall: NetworkWall) -> bool needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs, RenderStop } {
-    let spec = freemix.process.ProcSpec { program: "/bin/sh", args: walled_args(wall, "/bin/sh", ["-c", "exit 0"]), env: .Some([]) }
+/// Whether a shell ends well with these words behind the wall, started in the way and with the limits that a converter is. A
+/// kernel or a policy may forbid namespaces, and `Filter` starts nothing before it was refused an internet socket itself.
+priv fn walled_shell(wall: NetworkWall, words: str) -> bool needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs, RenderStop } {
+    let spec = freemix.process.ProcSpec { program: "/bin/sh", args: walled_args(wall, "/bin/sh", ["-c", words.clone()]), env: .Some([]) }
     (try run_step(spec, .Pages, 5_000, .None)).is_ok()
 }
 
@@ -57,7 +57,7 @@ pub fn find_render_tools(own: Option<str> = .None) -> RenderTools needs { std.sy
         walls.push(.Namespace { program: program.clone(), user: true })
         walls.push(.Namespace { program, user: false })
     }
-    for wall in walls { if wall_works(wall) { return RenderTools { office, pages, wall: wall.clone() } } }
+    for wall in walls { if walled_shell(wall, "exit 0") { return RenderTools { office, pages, wall: wall.clone(), files_closed: walled_shell(wall, FILES_CLOSED) } } }
     RenderTools { office, pages }
 }
 

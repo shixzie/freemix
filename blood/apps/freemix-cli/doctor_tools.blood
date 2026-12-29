@@ -303,7 +303,26 @@ priv fn doctor_slides(mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Proce
     if pages.is_none() { pages = freemix.presentations.find_program(std.sys.Env.var(freemix.presentations.MUTOOL_ENV), ["mutool"], path.clone(), |p| doctor_runs(p)) }
     if pages is .Some(tool) { out.push(doctor_fine("slides.pages", "PDF pages are drawn by ${tool}")) }
     else { out.push(DoctorRow { id: "slides.pages", state: .Warning, word: "missing", text: "neither pdftoppm nor mutool; PDF files and presentations cannot be inputs", fix: "Install the system's package poppler-utils." }) }
-    if !std.os.linux() { return }
+    doctor_slide_walls(path, mut out)
+}
+
+/// Whether a shell ends well with these words behind the wall.
+priv fn doctor_behind(wall: freemix.presentations.NetworkWall, words: str) -> bool needs { std.sys.Process } {
+    doctor_try("/bin/sh", freemix.presentations.walled_args(wall, "/bin/sh", ["-c", words.clone()]).view_of()).code == .Some(0)
+}
+
+/// Said here always, for the daemon says it only when it draws slides.
+priv fn doctor_slide_files(closed: bool) -> DoctorRow {
+    if closed { return doctor_fine("slides.files", "converters read only the system's files and their own installation") }
+    DoctorRow { id: "slides.files", state: .Warning, word: "open", text: "this system cannot keep LibreOffice and the PDF tools from this account's files", fix: "Open only presentations that you trust. Linux 5.13 or newer with Landlock switched on keeps them apart." }
+}
+
+/// What keeps converters from the network and from the account's files.
+priv fn doctor_slide_walls(path: Option<str>, mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Process } {
+    if !std.os.linux() {
+        out.push(doctor_slide_files(false))
+        return
+    }
     let walls: Vec<freemix.presentations.NetworkWall> = []
     // As the daemon does it, with this program in the daemon's place.
     let own: Option<str> = try std.sys.Process.self_path()
@@ -311,13 +330,11 @@ priv fn doctor_slides(mut out: Vec<DoctorRow>) needs { std.sys.Fs, std.sys.Proce
     if freemix.presentations.find_program(.None, ["unshare"], path, |p| doctor_runs(p)) is .Some(program) {
         for user in [true, false] { walls.push(.Namespace { program: program.clone(), user }) }
     }
-    let walled = false
-    for wall in walls {
-        if walled { break }
-        let words = freemix.presentations.walled_args(wall, "/bin/sh", ["-c", "exit 0"])
-        walled = doctor_try("/bin/sh", words.view_of()).code == .Some(0)
-    }
-    if walled { out.push(doctor_fine("slides.wall", "converters run without any network")) }
+    let found: Option<freemix.presentations.NetworkWall> = .None
+    for wall in walls { if found.is_none() && doctor_behind(wall, "exit 0") { found = .Some(wall.clone()) } }
+    let closed = if found is .Some(wall) { doctor_behind(wall, freemix.presentations.FILES_CLOSED) } else { false }
+    out.push(doctor_slide_files(closed))
+    if found.is_some() { out.push(doctor_fine("slides.wall", "converters run without any network")) }
     else { out.push(DoctorRow { id: "slides.wall", state: .Warning, word: "blocked", text: "this system forbids network namespaces; only the converters' own settings keep them off the network", fix: "Allow this user network namespaces, or open only presentations that you trust." }) }
 }
 

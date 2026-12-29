@@ -72,7 +72,13 @@ pub struct RenderTools {
     pub office: Option<str>
     pub pages: Option<PageTool>
     pub wall: NetworkWall = NetworkWall.SettingsOnly
+    /// The converters open no file of the account. It was tried, for `Filter` needs a kernel with Landlock for it.
+    pub files_closed: bool = false
 }
+
+/// Words for `/bin/sh -c`, behind a wall: status 0 if the first folder of all cannot be listed. Everybody may do that, so only a
+/// rule about files forbids it. The shell leaves a pattern as it is where it sees no names.
+pub const FILES_CLOSED: str = "set -- /*; [ \"$$1\" = '/*' ]"
 
 /// `explicit` must be a program when given. Otherwise the first match on `path` counts.
 pub fn find_program(explicit: Option<str>, names: Vec<str>, path: Option<str>, probe: |str| -> bool) -> Option<str> {

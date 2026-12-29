@@ -101,12 +101,13 @@ test "install: a process called freemixd and a named LibreOffice are told and ne
         std.sys.Env.TestControl.set("FREEMIX_SOFFICE", "/tmp/soffice")
         let slides: Vec<DoctorRow> = []
         doctor_slides(mut slides)
-        assert Started.started().is_empty()
+        // The system's shell tries the wall around the converters.
+        assert Started.started().all { program => program == "/bin/sh" }
         assert slides[0].id == "slides.office" && slides[0].word == "untried" && slides[0].text.contains("/tmp/soffice")
         // One that PATH finds as well is asked for its version as before.
         std.sys.Env.TestControl.set("PATH", "/tmp")
         let found: Vec<DoctorRow> = []
         doctor_slides(mut found)
-        assert found[0].word == "ok" && Started.started().len() == 1 && Started.started()[0] == "/tmp/soffice"
+        assert found[0].word == "ok" && Started.started().contains("/tmp/soffice")
     }
 }

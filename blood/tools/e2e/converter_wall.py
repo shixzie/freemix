@@ -198,6 +198,7 @@ over.set(); log = open(d.log).read()
 d.stop()
 if "40 pages were drawn by the installed converters" not in log or "2 pages were drawn by the installed converters" not in log: fail("the decks were not drawn:\n" + log[-1500:])
 if "no network wall" in log: fail("the converters had no network wall:\n" + log[-1500:])
+if "from this account's files" in log: fail("the converters had the account's files:\n" + log[-1500:])
 if Web.asked: fail("a deck of the daemon reached the listener: %r" % Web.asked)
 ours = status("self")[2]
 if "soffice.bin" not in seen: fail("LibreOffice was never seen at work, so its rules are unknown: %r" % seen)
@@ -210,6 +211,6 @@ passed("freemixd without namespaces: both decks are drawn, the kernel holds the 
 
 # ---- doctor says the same
 r = subprocess.run([BIN + "/freemix-cli", "doctor", "--json"], env=dict(plain(), PATH=shut["PATH"]), capture_output=True, text=True, timeout=120)
-row = [c for c in json.loads(r.stdout)["checks"] if c["check"] == "slides.wall"]
-if len(row) != 1 or row[0]["state"] != "ok": fail("doctor says %r" % row)
-passed("doctor: " + row[0]["detail"])
+row = [c for c in json.loads(r.stdout)["checks"] if c["check"] in ("slides.wall", "slides.files")]
+if len(row) != 2 or any(c["state"] != "ok" for c in row): fail("doctor says %r" % row)
+passed("doctor: " + "; ".join(c["detail"] for c in row))

@@ -9483,6 +9483,18 @@ msgctxt "cli.7bf676339e69"
 msgid "converters run without any network"
 msgstr "تعمل برامج التحويل من دون أي شبكة"
 
+msgctxt "cli.b68ad841a6da"
+msgid "converters read only the system's files and their own installation"
+msgstr "لا تقرأ برامج التحويل إلا ملفات النظام وملفات تثبيتها"
+
+msgctxt "cli.01563164747b"
+msgid "this system cannot keep LibreOffice and the PDF tools from this account's files"
+msgstr "لا يستطيع هذا النظام منع LibreOffice وأدوات PDF من فتح ملفات هذا الحساب"
+
+msgctxt "cli.5ef31adb832c"
+msgid "Open only presentations that you trust. Linux 5.13 or newer with Landlock switched on keeps them apart."
+msgstr "افتح العروض التقديمية التي تثق بها فقط. يمنع Linux 5.13 أو أحدث ذلك عند تفعيل Landlock."
+
 msgctxt "cli.fa14e627ee54"
 msgid "this system forbids network namespaces; only the converters' own settings keep them off the network"
 msgstr "يمنع هذا النظام نطاقات أسماء الشبكة؛ لا يبعد برامج التحويل عن الشبكة إلا إعداداتها"

@@ -588,7 +588,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
                 std.sys.Stdio.eprintln("freemixd: input ${deck.input}: ${deck.pages.len()} pages, ${deck.remarks.len()} notices (${std.text.show(deck.mount)})")
                 shown_decks.push(deck_playing(deck))
                 for remark in deck.remarks {
-                    if remark is .Drawn { .. } | .NetworkOpen { std.sys.Stdio.eprintln("freemixd: input ${deck.input}: ${remark.message()}") }
+                    if remark is .Drawn { .. } | .NetworkOpen | .FilesOpen { std.sys.Stdio.eprintln("freemixd: input ${deck.input}: ${remark.message()}") }
                 }
             }
         }
