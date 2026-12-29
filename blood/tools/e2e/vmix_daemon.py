@@ -260,7 +260,8 @@ def recorded(daemon):
     lines[0].ask("FUNCTION StopRecording", DONE)
     seconds = time.monotonic() - begun
     # The file can be read while it still grows, and is short then.
-    until("the end of the encoder", lambda: not below(daemon.p.pid) - others, 30)
+    # The guard of a child that has ended is dead too (state Z) and is collected when the daemon starts its next one.
+    until("the end of the encoder", lambda: not {p for p in below(daemon.p.pid) - others if processes().get(p, "??Z")[2] != "Z"}, 30)
 
     def whole():
         done = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v", "-show_entries", "stream=nb_read_packets,duration", "-of", "json",
