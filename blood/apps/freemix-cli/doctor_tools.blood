@@ -119,7 +119,7 @@ priv fn doctor_playlists(release: str) -> Option<DoctorRow> {
         if !bare.starts_with(version) { continue }
         if bare.len() > version.len() && bare.byte(version.len()) >= '0' && bare.byte(version.len()) <= '9' { continue }
         return .Some(DoctorRow { id: "media.ffmpeg.playlists", state: .Warning, word: "old", text: "FFmpeg 7.1.5 does not play playlists (HLS) whose sound is MP2, and 7.1.4 has the same code; this is ${release}",
-            fix: "Install a newer FFmpeg, or have the sender encode the sound as AAC." })
+            fix: "If such a playlist does not play, install a newer FFmpeg, or have the sender encode the sound as AAC." })
     }
     .None
 }

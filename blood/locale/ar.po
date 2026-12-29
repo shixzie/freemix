@@ -9415,9 +9415,9 @@ msgctxt "cli.910c3bcc8bf2"
 msgid "FFmpeg 7.1.5 does not play playlists (HLS) whose sound is MP2, and 7.1.4 has the same code; this is {a}"
 msgstr "لا يشغّل FFmpeg 7.1.5 قوائم التشغيل (HLS) التي صوتها MP2، وفي 7.1.4 الشيفرة نفسها؛ والإصدار هنا هو {a}"
 
-msgctxt "cli.e054cfe14ecf"
-msgid "Install a newer FFmpeg, or have the sender encode the sound as AAC."
-msgstr "ثبِّت إصدارًا أحدث من FFmpeg، أو اجعل المرسل يرمّز الصوت بصيغة AAC."
+msgctxt "cli.38353f0fdcd8"
+msgid "If such a playlist does not play, install a newer FFmpeg, or have the sender encode the sound as AAC."
+msgstr "إذا لم تعمل قائمة تشغيل كهذه، فثبِّت إصدارًا أحدث من FFmpeg، أو اجعل المرسل يرمّز الصوت بصيغة AAC."
 
 msgctxt "cli.9bf034df2a1a"
 msgid "FFmpeg encodes picture and sound"
