@@ -72,10 +72,16 @@ priv fn pace_back(mut p: ListenerPace) {
 }
 
 /// About how much later a queue that plays is than at its first start: what it waits for, and what came at once after a stall and
-/// is still to give back. Somebody may mix a sound against it, so nothing is said for the five to ten seconds until that is known.
+/// is still to give back. Somebody may mix a sound against it, so for the five to ten seconds until that is known only the least is
+/// said: it did wait for the whole reserve.
 priv fn pace_later(p: ListenerPace, reserve: u64, first: u64, rate: freemix.types.FrameRate) -> Option<freemix.protocol.InputLater> {
-    if reserve <= first || rate.num == 0 || p.unsure > 0 { return .None }
-    .Some(freemix.protocol.InputLater { ms: ((reserve + p.give.debt - first) * 1_000 * rate.den / rate.num).to_u32(), spells: std.num.clamp<u64>(p.spells, 1, 1_000_000).to_u32() })
+    if reserve <= first || rate.num == 0 { return .None }
+    let known = p.unsure == 0
+    let more = reserve - first + if known { p.give.debt } else { 0 }
+    .Some(freemix.protocol.InputLater {
+        ms: (more * 1_000 * rate.den / rate.num).to_u32(), spells: std.num.clamp<u64>(p.spells, 1, 1_000_000).to_u32()
+        least: if known { .None } else { .Some(true) }
+    })
 }
 
 /// The reserve after each picture shown, never under `first`. `pace_note` then finds what the queue holds beyond it, and gives

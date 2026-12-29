@@ -146,6 +146,10 @@ priv fn offline_reason(es: bool, reason: str) -> str {
 priv fn later_note(es: bool, later: freemix.protocol.InputLater) -> str {
     let ms = later.ms
     let n = later.spells
+    if later.least == .Some(true) {
+        return if n == 1 { tr(es, "Plays at least ${ms} ms later than at its start, after one dry spell", "Se reproduce al menos ${ms} ms más tarde que al principio, tras una interrupción") }
+            else { tr(es, "Plays at least ${ms} ms later than at its start, after ${n} dry spells", "Se reproduce al menos ${ms} ms más tarde que al principio, tras ${n} interrupciones") }
+    }
     if n == 1 { tr(es, "Plays about ${ms} ms later than at its start, after one dry spell", "Se reproduce unos ${ms} ms más tarde que al principio, tras una interrupción") }
     else { tr(es, "Plays about ${ms} ms later than at its start, after ${n} dry spells", "Se reproduce unos ${ms} ms más tarde que al principio, tras ${n} interrupciones") }
 }

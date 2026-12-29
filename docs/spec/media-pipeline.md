@@ -308,10 +308,11 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
   what was learned; the end of a connection teaches nothing. While it holds more than at its
   start its row says "about N ms later than at its start, after M dry spells", as does `later` in
   `/api/media/status`. N is what it now waits for and what came at once after the stall and is
-  still to give back, which takes three seconds and more for each picture. It is not said until the
-  queue was judged again, five to ten seconds after the stall. It is too small by up to the group
-  less one picture if pictures arrive several at a time, and by two pictures for up to five
-  seconds after the input asks for fewer. An SRT input that is to have sound and gets none
+  still to give back, which takes three seconds and more for each picture. Until the queue was
+  judged again, five to ten seconds after the stall, the row says "at least N ms", N being what it
+  waits for alone, and `later` has `least`. "About N" is too small by up to
+  the group less one picture if pictures arrive several at a time, and by two pictures for up to
+  five seconds after the input asks for fewer. An SRT input that is to have sound and gets none
   always plays from a full queue: it is not later, and says nothing.
 - **What the `media_bytes` of an SRT input count.** The compressed picture, or the sound if
   only that is taken, as it came out of the connection. Of a damaged stream they are what

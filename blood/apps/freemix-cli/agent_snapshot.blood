@@ -68,7 +68,7 @@ priv struct AgentInputView {
     waitsFor: Option<str>
     /// Its picture is live, and the sound that it is set to have is not there.
     withoutSound: bool
-    /// It plays later than at its start: 133ms_after_2, and how often its pictures ran out.
+    /// It plays later than at its start: 133ms_after_2, or at_least_133ms_after_2 for some seconds after its pictures ran out, and how often its pictures ran out.
     later: Option<str>
     frozen: bool
     freeze: str

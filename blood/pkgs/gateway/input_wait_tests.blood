@@ -35,6 +35,9 @@ test "input wait: the web page of inputs says in both languages how much later a
             row.lifecycle.later = .Some(freemix.protocol.InputLater { ms: 133, spells })
             state.inputs = [freemix.api.api_input_view(row)]
             assert inputs(ctx, state, "", false, false, []).contains(if es { spanish } else { en })
+            row.lifecycle.later = .Some(freemix.protocol.InputLater { ms: 133, spells, least: .Some(true) })
+            state.inputs = [freemix.api.api_input_view(row)]
+            assert inputs(ctx, state, "", false, false, []).contains(if es { spanish.replace("unos", "al menos") } else { en.replace("about", "at least") })
         }
     }
 }

@@ -3609,6 +3609,14 @@ msgctxt "web.ff3f7cd731aa"
 msgid "Pictures arrive, but it does not play."
 msgstr "تصل الصور، لكن المدخل لا يعمل."
 
+msgctxt "web.f3659470c7ec"
+msgid "Plays at least {ms} ms later than at its start, after one dry spell"
+msgstr "يعمل متأخرًا {ms} مللي ثانية على الأقل عمّا كان عند بدايته، بعد انقطاع واحد"
+
+msgctxt "web.5dfc455358ab"
+msgid "Plays at least {ms} ms later than at its start, after {n} dry spells"
+msgstr "يعمل متأخرًا {ms} مللي ثانية على الأقل عمّا كان عند بدايته، وعدد الانقطاعات {n}"
+
 msgctxt "web.fea60029f95c"
 msgid "Plays about {ms} ms later than at its start, after one dry spell"
 msgstr "يعمل متأخرًا نحو {ms} مللي ثانية عمّا كان عند بدايته، بعد انقطاع واحد"
@@ -25658,6 +25666,14 @@ msgstr "تصل الصور، لكن المدخل ينتظر {need} ولديه {ha
 msgctxt "studio.a9e764290a2d"
 msgid "pictures arrive, but it does not play"
 msgstr "تصل الصور، لكن المدخل لا يعمل"
+
+msgctxt "studio.026ba76fc23d"
+msgid "at least {ms} ms later than at its start, after one dry spell"
+msgstr "متأخر {ms} مللي ثانية على الأقل عمّا كان عند بدايته، بعد انقطاع واحد"
+
+msgctxt "studio.5eec57d91327"
+msgid "at least {ms} ms later than at its start, after {n} dry spells"
+msgstr "متأخر {ms} مللي ثانية على الأقل عمّا كان عند بدايته، وعدد الانقطاعات {n}"
 
 msgctxt "studio.988ff51ddf54"
 msgid "about {ms} ms later than at its start, after one dry spell"

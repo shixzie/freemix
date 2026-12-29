@@ -239,8 +239,10 @@ test "listener reserve: an SRT input says how much later it plays than at its st
         live.roster.aliases = [AliasBinding { input: freemix.types.InputId { value: 50 }, source: .Some(freemix.types.InputId { value: 40 }) }].to_vec()
         let at = 0u64
         for spells in 0..3u32 {
-            // Nothing is said until the queue was judged again.
-            assert reserve_srt_play(mut r, mut dead, at, 60, true) >= 30 && srt_health(r, at * RESERVE_TICK_MS).later is .None
+            // Until the queue was judged again it says the least.
+            assert reserve_srt_play(mut r, mut dead, at, 60, true) >= 30
+            let least: Option<freemix.protocol.InputLater> = if spells == 0 { .None } else { .Some(freemix.protocol.InputLater { ms: spells * 200 / 3, spells, least: .Some(true) }) }
+            assert srt_health(r, at * RESERVE_TICK_MS).later == least
             assert reserve_srt_play(mut r, mut dead, at + 60, 260, true) == 260
             live.srt.feeds[0].health = srt_health(r, at * RESERVE_TICK_MS)
             let status = describe_media(live)
@@ -292,8 +294,9 @@ test "listener reserve: what comes at once after a stall counts as delay until i
         for (ticks, known) in [(30u64, false), (290, true), (750, true)] {
             assert reserve_rtmp_play(mut r, ticks, true, 0) == ticks
             let later = pace_later(r.pace, r.reserve, RTMP_DECK_PRIME, r.plan.canvas.rate)
-            assert later.is_some() == known
-            if later is .Some(l) {
+            let .Some(l) = later else { assert false; return }
+            assert l.least == if known { .None } else { .Some(true) }
+            if !known { assert l.ms == 66 } else {
                 said.push(l.ms.to_u64())
                 // One picture is taken before it is counted.
                 held.push((r.deck.frames.len() + 1 - RTMP_DECK_PRIME) * 100 / 3)
@@ -321,4 +324,18 @@ test "listener reserve: an SRT input that gets no sound is not later after a sta
         }
         assert waited[0] == waited[1]
     } }
+}
+
+test "listener reserve: an input that stalls every few seconds is never silent about being later" {
+    let r = reserve_rtmp(true)?
+    let _ = reserve_rtmp_play(mut r, 90, true, 0)
+    for spells in 1..=12u64 {
+        let _ = reserve_rtmp_play(mut r, 20, false, 0)
+        // Four seconds, too short for two looks at the queue.
+        assert reserve_rtmp_play(mut r, 120, true, 0) >= 100
+        let .Some(l) = pace_later(r.pace, r.reserve, RTMP_DECK_PRIME, r.plan.canvas.rate) else { assert false; return }
+        let reserve = std.num.min<u64>(RTMP_DECK_PRIME + spells * RESERVE_STEP, r.most / 2)
+        assert "${spells}: ${l.ms} ${l.least == .Some(true)}" == "${spells}: ${(reserve - RTMP_DECK_PRIME) * 100 / 3} true"
+        assert (r.deck.frames.len() + 1 - RTMP_DECK_PRIME) * 100 / 3 >= l.ms.to_u64()
+    }
 }
