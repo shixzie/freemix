@@ -84,17 +84,18 @@ priv fn free_rtp_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
     }
 }
 
-/// Why fewer than `ticks` came of a source, from what it and its sender say. Empty when all came.
-priv fn shortfall(got: Got, ticks: u64, id: u64, sender: u64) -> str
-    needs { freemix.process.Processes, Sources } fails { freemix.process.ProcError, SourceError } {
-    if got.ticks >= ticks { return "".clone() }
+/// Whether `ticks` came of a source. If not, prints why, from what it and its sender say: an assertion would cut the text.
+priv fn all_came(got: Got, ticks: u64, id: u64, sender: u64) -> bool
+    needs { freemix.process.Processes, Sources, std.sys.Stdio } fails { freemix.process.ProcError, SourceError } {
+    if got.ticks >= ticks { return true }
     let s = Sources.status(id)?
     let words = std.text.from_utf8_lossy(freemix.process.Processes.stderr(sender)?.bytes.view_of())
-    "${got.ticks} of ${ticks} ticks; the source: ${s.state}, reconnects ${s.reconnects}, last error ${s.last_error}, note ${Sources.note(id)}; its sender: ${freemix.process.Processes.poll_once(sender)?.phase}, says '${words}'"
+    std.sys.Stdio.eprintln("${got.ticks} of ${ticks} ticks; the source: ${s.state}, reconnects ${s.reconnects}, last error ${s.last_error}, note ${Sources.note(id)}; its sender: ${freemix.process.Processes.poll_once(sender)?.phase}, says '${words}'")
+    false
 }
 
 test "net inputs: MPEG-TS over RTP and over TCP plays, says why it stopped, and plays again when the sender is back" {
-    provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+    provide { Host, std.sys.Net.Live, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
         let dir = std.test.TempDir.with_prefix("fmnetin")?
         defer std.test.TempDir.close_quiet(move dir)
         let root = std.test.TempDir.path(dir)
@@ -110,7 +111,7 @@ test "net inputs: MPEG-TS over RTP and over TCP plays, says why it stopped, and 
             for _ in 0..40 { Sources.poll(5) }
             let first = background("ffmpeg", args, root)?
             let got = collect(id, 25, 30_000)?
-            assert shortfall(got, 25, id, first)? == ""
+            assert all_came(got, 25, id, first)?
             assert "${kind} ${got.ticks} ${got.images}" == "${kind} 25 25" && got.loud > 15
             // The loss itself begins the next generation, so it is read before it.
             let before = Sources.status(id)?.generation
@@ -126,7 +127,7 @@ test "net inputs: MPEG-TS over RTP and over TCP plays, says why it stopped, and 
             if kind == "rtp" { assert why == .Some(.Stalled) } else { assert why == .Some(.Disconnected) || why == .Some(.Unreachable) }
             let second = background("ffmpeg", args, root)?
             let more = collect(id, 25, 30_000)?
-            assert shortfall(more, 25, id, second)? == ""
+            assert all_came(more, 25, id, second)?
             assert "${kind} ${more.ticks} ${more.images}" == "${kind} 25 25" && more.loud > 15 && Sources.status(id)?.generation > before
             Sources.close(id)?
             freemix.process.Processes.abort(second)?

@@ -146,23 +146,24 @@ priv struct Inbox {
     answers: std.VecDeque<Answered>
     faults: u64 = 0
     last_fault: str = ""
-    /// For `take_faults`, and how many had no place there.
+    /// For `take_faults`, the newest of them also after they were taken, and how many had no place there.
     told: Vec<str> = []
+    last_told: str = ""
     untold: u64 = 0
 }
 
 priv const MAX_TOLD_FAULTS: u64 = 16
 
 priv fn tell_host(mut b: Inbox, detail: str) {
+    b.last_told = detail.clone()
     if b.told.len() < MAX_TOLD_FAULTS { b.told.push(detail.clone()) } else { b.untold += 1 }
 }
 
+/// The same words in a row are told once. After others, as that a disk is well again, they are news.
 priv fn note_fault(mut b: Inbox, detail: str) {
     b.faults += 1
-    let again = b.last_fault == detail
     b.last_fault = detail.clone()
-    if again { return }
-    tell_host(mut b, detail)
+    if b.last_told != detail { tell_host(mut b, detail) }
 }
 
 priv struct Answered { ticket: u64, answer: ReplayAnswer }
