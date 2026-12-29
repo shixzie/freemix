@@ -6,11 +6,14 @@ priv struct OgSink {
     pushes: u64 = 0
     stopped: bool = false
     dead: bool = false
+    /// Asked to stop, it goes on until it is killed.
+    deaf: bool = false
 }
 
 priv service OgStage {
     fn refuse(port: u64)
     fn kill(name: str)
+    fn deafen(name: str)
     fn sinks() -> Vec<str>
     fn stops() -> Vec<str>
 }
@@ -22,9 +25,10 @@ priv fn og_name(target: freemix.live_sink.SinkTarget) -> str {
 }
 
 priv fn og_answer(c: OgSink, handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus {
+    let done = c.stopped && !c.deaf
     freemix.live_sink.SinkStatus {
-        handle, phase: if c.dead { .Failed { reason: .Stalled } } else if c.stopped { .Finished } else { .Running },
-        ended: c.stopped || c.dead, accepted_frames: c.pushes, accepted_samples: 0, dropped_frames: 0, repaired_values: 0,
+        handle, phase: if c.dead { .Failed { reason: .Stalled } } else if done { .Finished } else if c.stopped { .Draining } else { .Running },
+        ended: done || c.dead, accepted_frames: c.pushes, accepted_samples: 0, dropped_frames: 0, repaired_values: 0,
         queued_frames: 0, queued_bytes: 0, encoded_frames: c.pushes, encoded_us: 0, output_bytes: 0,
     }
 }
@@ -34,6 +38,7 @@ priv layer OgCalls: freemix.live_sink.Sinks, OgStage {
     let state: std.sync.Mutex<OgState> = std.sync.Mutex.new(OgState {})
     fn refuse(port: u64) { state.with { mut s => s.refused = port } }
     fn kill(name: str) { state.with { mut s => { for row in mut s.rows { if row.name == name { row.dead = true } } } } }
+    fn deafen(name: str) { state.with { mut s => { for row in mut s.rows { if row.name == name { row.deaf = true } } } } }
     fn sinks() -> Vec<str> { state.with { s => s.rows.map { row => row.name.clone() } } }
     fn stops() -> Vec<str> { state.with { s => s.stops.clone() } }
     fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } {
