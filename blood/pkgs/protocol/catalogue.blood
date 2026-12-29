@@ -280,6 +280,8 @@ pub fn InputOfflineReason.from_token(value: str) -> Option<InputOfflineReason> {
 pub struct InputIssue {
     pub input: WireInputId
     pub reason: Option<InputOfflineReason>
+    /// Of a row without a fault that gets pictures and has not played for some seconds.
+    @std.Json(omit_empty: true) pub waits_for: Option<InputWait> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -314,6 +316,7 @@ pub fn InputAvailabilityMessage.validate(msg: InputAvailabilityMessage) fails { 
     validate_hdr(msg.hdr)?
     for i in 0..msg.issues.len() {
         if msg.issues[i].input.value == 0 { fail catalogue_error("input_availability") }
+        if msg.issues[i].waits_for.is_some() && msg.issues[i].reason.is_some() { fail catalogue_error("input_availability") }
         for j in 0..i {
             if msg.issues[j].input == msg.issues[i].input { fail catalogue_error("input_availability") }
         }
@@ -340,6 +343,7 @@ pub fn InputAvailabilityMessage.apply_row(msg: InputAvailabilityMessage, id: Wir
     state.offline = .None
     state.preparing = false
     state.without_sound = .None
+    state.waits_for = .None
     state.set_hdr(.None)
     if state.closed { return }
     for row in msg.hdr { if row.input == id { state.set_hdr(.Some(row.hdr)) } }
@@ -347,7 +351,10 @@ pub fn InputAvailabilityMessage.apply_row(msg: InputAvailabilityMessage, id: Wir
     for issue in msg.issues {
         if issue.input != id { continue }
         if issue.reason is .Some(reason) { state.offline = .Some(reason.token()) }
-        else { state.preparing = true }
+        else {
+            state.preparing = true
+            state.waits_for = issue.waits_for
+        }
         break
     }
 }
@@ -362,6 +369,7 @@ priv fn validate_public_row(row: InputStatus) fails { WireError } {
     if row.look is .Some(look) && !look_valid(look) { fail catalogue_error("look") }
     if state.without_sound == .Some(true) && (state.closed || state.preparing || state.offline.is_some()) { fail catalogue_error("input_availability") }
     if state.preparing && (state.closed || state.offline.is_some()) { fail catalogue_error("input_availability") }
+    if state.waits_for.is_some() && !state.preparing { fail catalogue_error("input_availability") }
     if state.offline is .Some(reason) && (state.closed || InputOfflineReason.from_token(reason).is_none()) {
         fail catalogue_error("input_availability")
     }
@@ -394,7 +402,7 @@ pub fn validate_catalogue(inputs: [InputStatus], categories: [InputCategoryStatu
 priv fn check_public_update(update: InputUpdate) fails { WireError } {
     validate_public_row(update.row)?
     if update.delay > MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES || update.row.lifecycle.offline.is_some() || update.row.lifecycle.preparing ||
-        update.row.lifecycle.without_sound.is_some() ||
+        update.row.lifecycle.without_sound.is_some() || update.row.lifecycle.waits_for.is_some() ||
         update.row.lifecycle.hdr.is_some() {
         fail catalogue_error("input_lifecycle")
     }
@@ -464,12 +472,14 @@ pub fn InputChange.apply(change: InputChange, mut inputs: Vec<InputStatus>, mut 
                 let offline = current.lifecycle.offline.clone()
                 let preparing = current.lifecycle.preparing
                 let without_sound = current.lifecycle.without_sound
+                let waits_for = current.lifecycle.waits_for
                 let hdr = current.lifecycle.hdr_view()
                 current = row.row.clone()
                 if !replaced && !current.lifecycle.closed {
                     current.lifecycle.offline = offline
                     current.lifecycle.preparing = preparing
                     current.lifecycle.without_sound = without_sound
+                    current.lifecycle.waits_for = waits_for
                     current.lifecycle.set_hdr(hdr)
                 }
                 found = true

@@ -49,6 +49,8 @@ pub struct SrtInputHealth {
     /// Connected, but nothing of it plays now; and it plays without the pictures it should have.
     pub waits: bool = false
     pub blind: bool = false
+    /// Of one that waits and should have pictures: what for.
+    pub wait: Option<freemix.protocol.InputWait> = .None
 }
 
 @derive(Eq, Show)
@@ -525,13 +527,15 @@ priv fn srt_fault_word(r: SrtReader) -> Option<str> {
 }
 
 priv fn srt_health(r: SrtReader, now_ms: u64) -> SrtInputHealth {
+    let waits = r.life.is_connected() && !r.primed
     SrtInputHealth {
         state: r.life.state(), fault: srt_fault_word(r),
         generation: r.life.connections, retries: r.life.retries, connected_ms: r.life.connected_ms(now_ms),
         pictures: r.pictures, samples: r.sound_bytes / srt_stride(r.plan), dropped: r.dropped, underruns: r.underruns, buffered: r.frames.len(),
         pace: pace_view(r.pace),
         media_bytes: r.stats.media_bytes, bitrate_kbps: r.stats.bitrate_kbps, damaged: r.stats.damaged, latency_ms: r.plan.link.latency_ms,
-        waits: r.life.is_connected() && !r.primed, blind: r.blind,
+        waits, blind: r.blind,
+        wait: if waits && r.plan.grant.video && !r.blind { .Some(queue_wait(r.frames.len(), srt_waiting(r), r.reserve)) } else { .None },
     }
 }
 

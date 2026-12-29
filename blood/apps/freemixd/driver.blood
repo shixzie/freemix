@@ -72,6 +72,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
     for status in move describe_browser(live.browser) { inputs.push(move status) }
     telestrator_status(live.telestrator, mut inputs)
     for item in live.images.inputs { inputs.push(item.status.clone()) }
+    tell_waits(live.waits, mut inputs)
     alias_statuses(live.roster.aliases, mut inputs)
     let buffers = live.stingers.loads.map { item => item.report.clone() }
     for report in sting_image_reports(live.sting_images) { buffers.push(report.clone()) }
@@ -119,12 +120,16 @@ priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, stat
         row.lifecycle.offline = .None
         row.lifecycle.preparing = false
         row.lifecycle.without_sound = .None
+        row.lifecycle.waits_for = .None
         row.lifecycle.set_hdr(.None)
         if row.lifecycle.closed { continue }
         row.lifecycle.set_hdr(input_hdr(status.inputs, row.input.value))
         if input_issue(status.inputs, row.input.value) is .Some(issue) {
             if issue.reason is .Some(reason) { row.lifecycle.offline = .Some(reason.token()) }
-            else { row.lifecycle.preparing = true }
+            else {
+                row.lifecycle.preparing = true
+                row.lifecycle.waits_for = issue.waits_for
+            }
         } else if input_without_sound(status.inputs, row.input.value) { row.lifecycle.without_sound = .Some(true) }
     }
     if !status.native { return }
@@ -449,6 +454,7 @@ priv fn update_feed_status(mut feed: Feed, block: freemix.live_source.Block, sta
     feed.status.hdr = wire_hdr_view(status.hdr)
     feed.status.duration_ms = status.duration_ms
     feed.status.buffered = status.buffered_frames
+    feed.lacks_sound = status.lacks_sound
     feed.status.picture_bytes = status.picture_bytes
     feed.status.underruns = status.underruns
     feed.status.dropped = status.dropped
@@ -797,6 +803,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         update_publications(mut live, now_ms)
         // Once every output has its picture, and inside the time that `note_shed` counts.
         answer_walls(mut live, show, project, walls_now(live.shed.step, show, now_ms))
+        watch_waits(mut live, now_ms)
         note_shed(mut live, show, began, now_ms)
         say_page_turns(mut live.images)
         move delivered

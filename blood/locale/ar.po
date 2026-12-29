@@ -3597,6 +3597,18 @@ msgctxt "web.cf1aa6cc5951"
 msgid "Preparing"
 msgstr "جارٍ التحضير"
 
+msgctxt "web.2ea399b84ec1"
+msgid "Pictures arrive, but it waits for their sound."
+msgstr "تصل الصور، لكن المدخل ينتظر صوتها."
+
+msgctxt "web.5f3da2199bbc"
+msgid "Pictures arrive, but it waits for {need} and has {have}."
+msgstr "تصل الصور، لكن المدخل ينتظر {need} ولديه {have}."
+
+msgctxt "web.ff3f7cd731aa"
+msgid "Pictures arrive, but it does not play."
+msgstr "تصل الصور، لكن المدخل لا يعمل."
+
 msgctxt "web.5fdf30ead9ce"
 msgid "Live without its sound"
 msgstr "مباشر بلا صوته"
@@ -25626,6 +25638,18 @@ msgstr "مغلق"
 msgctxt "studio.cf1aa6cc5951"
 msgid "Preparing"
 msgstr "جارٍ التحضير"
+
+msgctxt "studio.e921b42bcdda"
+msgid "pictures arrive, but it waits for their sound"
+msgstr "تصل الصور، لكن المدخل ينتظر صوتها"
+
+msgctxt "studio.5bdf29397ebc"
+msgid "pictures arrive, but it waits for {need} and has {have}"
+msgstr "تصل الصور، لكن المدخل ينتظر {need} ولديه {have}"
+
+msgctxt "studio.a9e764290a2d"
+msgid "pictures arrive, but it does not play"
+msgstr "تصل الصور، لكن المدخل لا يعمل"
 
 msgctxt "studio.6336f7882e6d"
 msgid "LIVE WITHOUT ITS SOUND"

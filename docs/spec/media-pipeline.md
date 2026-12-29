@@ -296,6 +296,11 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
   thirty: if the other side comes late, its attempt is still dropped and made again. So
   for a sender with key frames more than five seconds apart leave it at 0 or set 10,000 or
   more.
+- **A network input that gets pictures and does not play says what it waits for.** After eight
+  seconds of `buffering` during which pictures kept arriving, its row, `waits_for` in
+  `/api/media/status` and one line in the log for each connection name it: the sound, or how many
+  pictures it needs at once and how many it had then. A URL input can name only the sound. An
+  input without pictures says nothing more than `buffering`.
 - **What the `media_bytes` of an SRT input count.** The compressed picture, or the sound if
   only that is taken, as it came out of the connection. Of a damaged stream they are what
   arrived: damaged packets count, without the part they lost. FFmpeg counts them by a copy

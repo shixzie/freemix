@@ -1,0 +1,23 @@
+namespace freemix.protocol
+
+// A live input that is connected, gets pictures and does not play. It says so once that has lasted for some seconds, and what it
+// waits for as far as the reader knows it. It is no fault: the input is still `preparing`.
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum InputWait {
+    /// The pictures are there, and their sound is not.
+    Sound,
+    /// It starts with `need` pictures at once and holds `have`, as it was when this was first said.
+    Pictures { need: u32, have: u32 }
+    /// The reader does not know.
+    Unknown,
+}
+
+/// For lists of plain words.
+pub fn InputWait.token(wait: InputWait) -> str {
+    match wait {
+        .Sound => "sound",
+        .Pictures { need, have } => "pictures_${have}_of_${need}",
+        .Unknown => "unknown",
+    }
+}

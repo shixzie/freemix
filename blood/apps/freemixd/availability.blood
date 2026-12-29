@@ -32,6 +32,7 @@ priv fn network_reason(error: freemix.live_source.SourceError) -> freemix.protoc
 /// either wins over buffering, with only one record per catalogue row.
 priv fn input_issue(feeds: [FeedStatus], id: u64) -> Option<freemix.protocol.InputIssue> {
     let pending = false
+    let wait: Option<freemix.protocol.InputWait> = .None
     let input = freemix.protocol.WireInputId { value: id }
     for feed in feeds {
         if feed.input != id || feed.state == "closed" { continue }
@@ -40,8 +41,9 @@ priv fn input_issue(feeds: [FeedStatus], id: u64) -> Option<freemix.protocol.Inp
             return .Some(freemix.protocol.InputIssue { input, reason: .Some(reason) })
         }
         if feed.state == "buffering" || feed.state == "preparing" { pending = true }
+        if feed.waits_for.is_some() { wait = feed.waits_for }
     }
-    if pending { return .Some(freemix.protocol.InputIssue { input, reason: .None }) }
+    if pending { return .Some(freemix.protocol.InputIssue { input, reason: .None, waits_for: wait }) }
     .None
 }
 
@@ -111,6 +113,7 @@ priv fn alias_statuses(aliases: [AliasBinding], mut feeds: Vec<FeedStatus>) {
             if input_issue(feeds[0..count], source.value) is .Some(issue) {
                 status.offline = issue.reason
                 status.state = if issue.reason.is_some() { "failed" } else { "buffering" }
+                status.waits_for = issue.waits_for
             }
         } else {
             status.state = "failed"

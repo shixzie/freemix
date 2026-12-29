@@ -31,6 +31,8 @@ pub struct RtmpPublishHealth {
     pub underruns: u64 = 0
     pub buffered: u64 = 0
     pub pace: PaceView = PaceView {}
+    /// Of one that has not begun and should have pictures: what it waits for.
+    pub wait: Option<freemix.protocol.InputWait> = .None
 }
 
 @derive(Eq, Show)
@@ -661,6 +663,9 @@ pub layer RtmpInlets.Live: RtmpInlets needs { freemix.network.OmtLink, freemix.p
                     fault: r.fault.clone(), generation: r.generation, decoders: r.decoders, pictures: r.pictures,
                     samples: r.sound_bytes / rtmp_stride(r.plan), dropped: r.dropped, underruns: r.underruns, buffered: r.deck.frames.len(),
                     pace: pace_view(r.pace),
+                    wait: if r.connected && !r.deck.primed && r.deck.video && !r.deck.blind {
+                        .Some(queue_wait(r.deck.frames.len(), rtmp_waiting(r), r.reserve))
+                    } else { .None },
                 }
             }
             RtmpPublishHealth {}

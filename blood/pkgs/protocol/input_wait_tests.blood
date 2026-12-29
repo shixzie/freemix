@@ -1,0 +1,28 @@
+namespace freemix.protocol
+
+test "input availability: an input that gets pictures and does not play says what it waits for, and only while it is preparing" {
+    let sample = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 100, issues: [InputIssue { input: id1(), reason: .None }] }
+    assert !encode_server_line(.InputAvailability(sample.clone()))?.contains("waits_for")
+    let state = InputLifecycleStatus { category: "", color_label: "none", paused: false, closed: false, offline: .None }
+    let waits: Vec<InputWait> = [.Sound, .Pictures { need: 10, have: 8 }, .Unknown]
+    for wait in waits {
+        sample.issues[0].waits_for = .Some(wait)
+        assert decode_server_line(encode_server_line(.InputAvailability(sample.clone()))?)? == .InputAvailability(sample.clone())
+        sample.apply_row(id1(), mut state)
+        assert state.preparing && state.waits_for == .Some(wait)
+    }
+    assert waits[0].token() == "sound" && waits[1].token() == "pictures_8_of_10" && waits[2].token() == "unknown"
+    let row = catalogue_row(3)
+    row.row.lifecycle.preparing = true
+    row.row.lifecycle.waits_for = .Some(.Sound)
+    validate_catalogue([row.row.clone()], [])?
+    row.row.lifecycle.preparing = false
+    assert (try validate_catalogue([row.row.clone()], [])).is_err()
+    // Only the media side says so, never an edit.
+    assert (try InputChange.Added { rows: [row], refused: [] }.validate()).is_err()
+    InputAvailabilityMessage { issues: [], ..sample.clone() }.apply_row(id1(), mut state)
+    assert !state.preparing && state.waits_for is .None
+    // A fault says more.
+    sample.issues[0].reason = .Some(.NetworkUnavailable)
+    assert (try sample.validate()).is_err()
+}

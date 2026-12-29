@@ -18,3 +18,18 @@ test "inputs board: the console keeps the word of a camera without its sound" {
     let model = studio_apply_api_status(freemix.ui.StudioModel.new(), status, 0)
     assert model.inputs[0].lifecycle.without_sound == .Some(true) && model.inputs[1].lifecycle.without_sound.is_none()
 }
+
+test "inputs board: an input that gets pictures and does not play says what it waits for, in both languages" {
+    let view = input_check_view()
+    view.catalogue[0].lifecycle.preparing = true
+    assert !input_state_text(view, view.catalogue[0]).contains("pictures arrive")
+    view.catalogue[0].lifecycle.waits_for = .Some(.Pictures { need: 10, have: 8 })
+    assert input_state_text(view, view.catalogue[0]).contains("Preparing, pictures arrive, but it waits for 10 and has 8")
+    view.catalogue[0].lifecycle.waits_for = .Some(.Sound)
+    assert input_state_text(view, view.catalogue[0], .Es).contains("llegan imágenes, pero espera su sonido")
+    let status = freemix.api.api_status_view(studio_demo_snapshot(4u64, 1u64, 2u64, false))
+    status.inputs[0].preparing = true
+    status.inputs[0].waits_for = .Some(.Unknown)
+    let model = studio_apply_api_status(freemix.ui.StudioModel.new(), status, 0)
+    assert model.inputs[0].lifecycle.waits_for == .Some(.Unknown) && model.inputs[1].lifecycle.waits_for is .None
+}

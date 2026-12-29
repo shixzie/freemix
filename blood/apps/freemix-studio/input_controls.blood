@@ -138,7 +138,10 @@ priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.pro
     if s.closed { parts.push(freemix.ui.guide_text("Closed", "Cerrada").pick(lang)) }
     else if s.offline is .Some(reason) {
         parts.push("${freemix.ui.guide_text("OFFLINE", "SIN CONEXIÓN").pick(lang)}: ${freemix.ui.input_offline_text(reason).pick(lang)}")
-    } else if s.preparing { parts.push(freemix.ui.guide_text("Preparing", "Preparando").pick(lang)) }
+    } else if s.preparing {
+        parts.push(freemix.ui.guide_text("Preparing", "Preparando").pick(lang))
+        if s.waits_for is .Some(wait) { parts.push(freemix.ui.input_wait_text(wait).pick(lang)) }
+    }
     else if s.without_sound == .Some(true) { parts.push(freemix.ui.guide_text("LIVE WITHOUT ITS SOUND", "EN VIVO SIN SU SONIDO").pick(lang)) }
     if s.paused { parts.push(freemix.ui.guide_text("Paused", "En pausa").pick(lang)) }
     if s.hdr_view() is .Some(hdr) { parts.push(input_hdr_text(hdr).pick(lang)) }

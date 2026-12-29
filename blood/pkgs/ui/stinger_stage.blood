@@ -18,6 +18,15 @@ pub fn input_offline_text(reason: str) -> GuideText {
     }
 }
 
+/// Of an input that gets pictures and does not play.
+pub fn input_wait_text(wait: freemix.protocol.InputWait) -> GuideText {
+    match wait {
+        .Sound => guide_text("pictures arrive, but it waits for their sound", "llegan imágenes, pero espera su sonido"),
+        .Pictures { need, have } => guide_text("pictures arrive, but it waits for ${need} and has ${have}", "llegan imágenes, pero espera ${need} y tiene ${have}"),
+        .Unknown => guide_text("pictures arrive, but it does not play", "llegan imágenes, pero no se reproduce"),
+    }
+}
+
 /// The state of a slot as a list shows it.
 pub fn stinger_stage_text(row: freemix.protocol.StingerStatus) -> GuideText {
     match row.stage() {
