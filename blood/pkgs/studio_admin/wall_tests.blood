@@ -98,3 +98,80 @@ test "wall: one picture is outstanding, parts are strict and failures back off" 
         assert s.picture() is .None && s.view().picture_problem.contains("invalid") && t_sent()? is .None
     }
 }
+
+/// The pictures that are asked for at `now`.
+priv fn t_views(mut s: OutputSession, now: u64) -> Vec<freemix.protocol.MultiviewFrameRequest> needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError } {
+    s.step(target()?, now)
+    let out: Vec<freemix.protocol.MultiviewFrameRequest> = []
+    while t_sent()? is .Some(message) { if message is .MultiviewFrameRequest(request) { out.push(request) } }
+    out
+}
+
+/// The daemon draws what was asked for.
+priv fn t_drawn(request: freemix.protocol.MultiviewFrameRequest) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    inject(.MultiviewFrame(freemix.protocol.MultiviewFrameMessage {
+        server: identity(), request_id: request.request_id.clone(), slot: request.slot, view: request.view, frame: 9,
+        width: request.width, height: request.height, part: 0, parts: 1, data: freemix.protocol.MonitorBytes { raw: [1u8, 2] },
+    }))?
+}
+
+test "wall: a cut asks for the wall at once, before its turn, and never above the daemon's rate" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Viewer)?
+        let grid = t_grid()
+        grid.sources = [.Input(freemix.protocol.WireInputId { value: 1 }), .Input(freemix.protocol.WireInputId { value: 2 })]
+        grid.confidence = .InputsOnly
+        s.watch([WallTarget { slot: 1, view: .Multiview }, WallTarget { slot: 1, view: .Confidence }].to_vec())
+        inject(batch(6, .MultiviewChanged { slots: [freemix.protocol.WireMultiviewSlot { slot: 1, definition: grid }] }))?
+        let first = t_views(mut s, 10)?
+        assert first.len() == 1 && first[0].view == .Multiview
+        t_drawn(first[0])?
+        assert t_views(mut s, 60)?.is_empty()
+        // It would be the turn of the other view, 40 ms from now.
+        inject(batch(7, ks_switch(2, 1)))?
+        let cut = t_views(mut s, 70)?
+        assert cut.len() == 1 && cut[0].view == .Multiview
+        // While that one is on its way there is no second.
+        inject(batch(8, ks_switch(1, 2)))?
+        assert t_views(mut s, 80)?.is_empty()
+        t_drawn(cut[0])?
+        // The next early one is 600 ms away, so this cut has the usual gap. It still goes before the other view.
+        assert t_views(mut s, 90)?.is_empty() && t_views(mut s, 169)?.is_empty()
+        let next = t_views(mut s, 170)?
+        assert next.len() == 1 && next[0].view == .Multiview
+        t_drawn(next[0])?
+        let other = t_views(mut s, 270)?
+        assert other.len() == 1 && other[0].view == .Confidence
+        t_drawn(other[0])?
+        // Somebody cuts all the time, and the daemon answers at once: 12 in a second at most, and two at once.
+        let asked: Vec<u64> = []
+        for i in 0..3_000u64 {
+            if i % 20 == 0 { inject(batch(9 + i / 20, ks_switch(1 + i / 20 % 2, 2 - i / 20 % 2)))? }
+            for request in t_views(mut s, 1_000 + i)? {
+                asked.push(i)
+                t_drawn(request)?
+            }
+        }
+        assert asked.len() >= 33 && asked.len() <= 36
+        for i in 0..asked.len() {
+            for k in i + 1..asked.len() { assert (k - i + 1 - 2) * 1_000 <= 12 * (asked[k] - asked[i]) }
+        }
+    }
+}
+
+test "wall: after a refusal a cut does not ask early" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Viewer)?
+        s.watch([WallTarget { slot: 1, view: .Multiview }].to_vec())
+        t_saved(mut s, 6, 3)?
+        let .Some(.MultiviewFrameRequest(first)) = t_sent()? else { assert false; return }
+        inject(.Error(freemix.protocol.ErrorMessage { request_id: .Some(first.request_id.clone()), current_revision: .None,
+            error: freemix.protocol.StructuredError.new("resource_exhausted", "picture rate exceeded", true) }))?
+        assert t_views(mut s, 20)?.is_empty() && !s.view().picture_problem.is_empty()
+        inject(batch(7, ks_switch(2, 1)))?
+        assert t_views(mut s, 30)?.is_empty() && t_views(mut s, 1_019)?.is_empty()
+        assert t_views(mut s, 1_020)?.len() == 1
+    }
+}

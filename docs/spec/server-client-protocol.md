@@ -5777,7 +5777,9 @@ implementation). Each part adds its sentence here when it lands.
 - HTTP Program and Preview PNGs carry `X-FreeMix-Input`, the realized
   input ID in decimal at capture time (the requested ID for an input
   still), alongside `X-FreeMix-Frame` and `X-FreeMix-Revision`. A
-  transition can swap inputs without advancing the revision.
+  transition can swap inputs without advancing the revision. After a change
+  of the show the answer waits for the next frame, for 100 ms at most, so
+  that the picture is the one that the outputs had on the frame it names.
 - A highlight reel holds up to 256 clips (64 before); the longest fits one
   line. `ReelClip.sound` is `false` when the clip's own sound is off, and
   absent in a status otherwise. In `Edit` and in the clip change `Replace`,

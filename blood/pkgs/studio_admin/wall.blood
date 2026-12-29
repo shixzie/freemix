@@ -2,12 +2,15 @@ namespace freemix.studio_admin
 
 // Multiview grids and live multiview pictures over the same control session.
 // Pictures are pulled: one request is outstanding at a time, below the
-// daemon's per-session rate, and only for the views a surface is showing.
+// daemon's per-session rate, and only for the views a surface is showing. A
+// change of Program or Preview is asked for at once: its tally cannot wait.
 
 pub const PICTURE_W: u16 = 640
 pub const PICTURE_H: u16 = 360
 
 priv const PICTURE_GAP_MS: u64 = 100
+/// Between two requests that did not keep that gap. The daemon takes 12 in a second and two at once: 10 and these are less.
+priv const PICTURE_RUSH_MS: u64 = 600
 priv const PICTURE_RETRY_MS: u64 = 1_000
 priv const PICTURE_WAIT_MS: u64 = 3_000
 
@@ -35,6 +38,11 @@ priv struct WallFeed {
     turn: u64 = 0
     serial: u64 = 0
     next_at: u64 = 0
+    /// Program and Preview when a picture was last asked for or due, and whether one is due for their change.
+    lit: (u64, u64) = (0, 0)
+    changed: bool = false
+    /// When a request may again come before `next_at`.
+    rush_at: u64 = 0
     asked: Option<Asked> = .None
     reader: freemix.protocol.MultiviewAssembler = freemix.protocol.MultiviewAssembler.new()
     ready: Option<WallPicture> = .None
@@ -47,6 +55,12 @@ priv fn reset_wall(mut feed: WallFeed, problem: str) {
     feed.ready = .None
     feed.reader = freemix.protocol.MultiviewAssembler.new()
     feed.problem = problem.clone()
+}
+
+/// After a refusal or a silence nothing is asked for a while, whatever changes.
+priv fn rest_wall(mut feed: WallFeed, now_ms: u64) {
+    feed.next_at = now_ms + PICTURE_RETRY_MS
+    feed.rush_at = std.num.max(feed.rush_at, feed.next_at)
 }
 
 /// The saved grid of one slot.
@@ -73,12 +87,20 @@ pub fn OutputSession.picture(mut s: OutputSession) -> Option<WallPicture> { s.wa
 
 priv fn ask_picture(mut s: OutputSession, now_ms: u64) needs { freemix.client.ClientTransport } {
     if s.phase != .Live { return }
+    let lit = (s.model.program.value, s.model.preview.value)
+    if lit != s.wall.lit {
+        s.wall.lit = lit
+        s.wall.changed = true
+    }
     if s.wall.asked is .Some(asked) {
         if now_ms < asked.at + PICTURE_WAIT_MS { return }
         reset_wall(mut s.wall, "The daemon did not send the picture in time")
-        s.wall.next_at = now_ms + PICTURE_RETRY_MS
+        rest_wall(mut s.wall, now_ms)
     }
-    if now_ms < s.wall.next_at || s.wall.watch.is_empty() { return }
+    let early = now_ms < s.wall.next_at
+    if (early && !(s.wall.changed && now_ms >= s.wall.rush_at)) || s.wall.watch.is_empty() { return }
+    // The first view is the wall itself. It does not wait for the turn of another one.
+    if s.wall.changed { s.wall.turn = 0 }
     // A view without a grid is not requested: the daemon has no picture of it.
     for _ in 0..s.wall.watch.len() {
         let target = s.wall.watch[s.wall.turn % s.wall.watch.len()]
@@ -93,6 +115,8 @@ priv fn ask_picture(mut s: OutputSession, now_ms: u64) needs { freemix.client.Cl
         })) catch { _ => return s.wall.problem = "Invalid picture request" }
         s.wall.asked = .Some(Asked { id, target, grid, at: now_ms })
         s.wall.next_at = now_ms + PICTURE_GAP_MS
+        if early { s.wall.rush_at = now_ms + PICTURE_RUSH_MS }
+        s.wall.changed = false
         if !deliver(mut s, line) { offline(mut s, "the control connection was lost", now_ms) }
         return
     }
@@ -116,7 +140,7 @@ priv fn take_part(mut s: OutputSession, part: freemix.protocol.MultiviewFrameMes
 
 priv fn drop_picture(mut s: OutputSession, now_ms: u64) {
     reset_wall(mut s.wall, "The daemon sent an invalid picture")
-    s.wall.next_at = now_ms + PICTURE_RETRY_MS
+    rest_wall(mut s.wall, now_ms)
 }
 
 priv fn pointed(mut s: OutputSession, answer: freemix.protocol.MultiviewResponse) {
@@ -145,7 +169,7 @@ priv fn refused_request(mut s: OutputSession, message: freemix.protocol.ErrorMes
     }
     if s.wall.asked is .Some(asked) && asked.id == id {
         reset_wall(mut s.wall, "Picture unavailable: ${why}")
-        s.wall.next_at = now_ms + PICTURE_RETRY_MS
+        rest_wall(mut s.wall, now_ms)
         return
     }
     if s.sent is .Some(sent) && sent.id == id {

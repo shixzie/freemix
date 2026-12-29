@@ -200,6 +200,7 @@ pub layer MediaDriver.Generated: MediaDriver {
         let steps: Vec<MediaStep> = []
         stinger_changes(live, show, project, mut steps)
         answer_walls(mut live, show, project, WALLS_A_TICK)
+        answer_page(mut live, show, project, now_ms)
         move steps
     }
 
@@ -798,6 +799,8 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         // Once every output has its picture, and inside the time that `note_shed` counts.
         answer_walls(mut live, show, project, walls_now(live.shed.step, show, now_ms))
         note_shed(mut live, show, began, now_ms)
+        // A page's picture gives no way and takes none: as before, its time is not held against the outputs.
+        answer_page(mut live, show, project, now_ms)
         say_page_turns(mut live.images)
         move delivered
     }

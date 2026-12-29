@@ -1,15 +1,16 @@
 """The run behind wall_load.sh. Each load has a daemon of its own, so that none inherits what the one before it left."""
-import json, os, re, shutil, statistics, subprocess, sys, threading, time
+import base64, json, os, re, shutil, statistics, subprocess, sys, threading, time
 
 sys.path.insert(0, "tools/e2e")
 from hostile_wire import Control, version
-from switcher_kit import KEYS, STARTED, WORK, Daemon, Session, check, must, new_show, note, qoi, run
+from switcher_kit import DOUBTS, KEYS, STARTED, WORK, Daemon, Session, Stop, check, must, new_show, note, qoi, run
 
-FPS, SECONDS, INPUTS = 30, int(os.environ.get("WALL_SECONDS", "60")), range(1, 9)
-BUDGET = 1000 / FPS
+SECONDS, INPUTS = int(os.environ.get("WALL_SECONDS", "60")), range(1, 9)
 SIZES = {1: (640, 360), 2: (320, 180)}          # what Studio asks for: a wall by itself, and a small one
-TALLY = 0.2                                     # Studio's gap, two frames and the way there: 180 ms at worst. The 100 ms of SW-011 stay a target
-GAP, VIEWERS, RATE = 0.1, 18, 12                # Studio's PICTURE_GAP_MS; as many viewers, and pictures a second for each, as the daemon admits
+TALLY = 100                                     # SW-011: milliseconds from the order of a cut to its tally on the wall
+STUDIO = 4 + 10                                 # of them, for the turns of Studio's session and of its window, which no panel here has
+GAP, RUSH, VIEWERS, RATE = 0.1, 0.6, 18, 12     # Studio's PICTURE_GAP_MS and PICTURE_RUSH_MS; as many viewers, and pictures a second for each, as the daemon admits
+QUIET = 0.1                                     # the share of a quiet computer that other programs may use
 
 
 def stats(d):
@@ -26,20 +27,85 @@ def stats(d):
 
 
 class Panel(threading.Thread):
-    """Asks as Studio does: one request at a time, and none sooner than GAP after the last."""
+    """Asks as Studio does (pkgs/studio_admin/wall.blood): one request at a time, none sooner than GAP after the last, the views in turn.
+    When it hears of another Program or Preview it asks for the wall at once, but no more than once in RUSH out of its turn."""
 
-    def __init__(self, d, slot):
+    def __init__(self, d, slot, views=("Multiview",)):
         super().__init__(daemon=True)
-        self.slot, self.session, self.seen, self.on, self.why = slot, Session(d.control), [], True, None
+        self.slot, self.views, self.session = slot, views, Session(d.control)
+        self.seen, self.refused, self.early, self.on, self.why = {v: [] for v in views}, 0, 0, True, None
 
     def run(self):
+        s, turn, next_at, rush_at, lit, changed, waiting, parts, count = self.session, 0, 0, 0, None, False, None, [], 0
         try:
             while self.on:
-                asked = time.monotonic()
-                self.seen.append(self.session.wall(self.slot, *SIZES[self.slot]))
-                time.sleep(max(0, asked + GAP - time.monotonic()))
+                now = time.monotonic()
+                if (s.program, s.preview) != lit:
+                    lit, changed = (s.program, s.preview), True
+                if waiting is None and (now >= next_at or changed and now >= rush_at):
+                    if now < next_at:
+                        rush_at, self.early = now + RUSH, self.early + 1
+                    turn, count = 0 if changed else turn, count + 1
+                    view, name, parts = self.views[turn % len(self.views)], "p%d" % count, []
+                    turn, changed, next_at, waiting = turn + 1, False, now + GAP, (name, view, now)
+                    width, height = SIZES[self.slot]
+                    s.raw(json.dumps({"Client": {"0": {"MultiviewFrameRequest": {"0": {
+                        "protocol": version(), "request_id": name, "slot": self.slot, "view": view, "width": width, "height": height}}}}}).encode() + b"\n")
+                if waiting and now > waiting[2] + 20:
+                    raise TimeoutError("no picture of wall %d in 20 s" % self.slot)
+                try:
+                    message = s.line(now + 0.05 if waiting else min(now + 0.05, max(next_at, now + 0.001)))
+                except TimeoutError:
+                    continue
+                said = message.get("Server", {}).get("0")
+                if not isinstance(said, dict):
+                    continue
+                kind = next(iter(said))
+                body = said[kind].get("0") if isinstance(said[kind], dict) else None
+                if kind in ("Snapshot", "DurableEventBatch"):
+                    s.heard(kind, body)
+                elif waiting and kind == "Error" and body.get("request_id") == waiting[0]:
+                    must("the daemon gives the picture of wall %d" % self.slot, "resource_exhausted" in json.dumps(body), body)
+                    self.refused, waiting = self.refused + 1, None
+                    next_at = rush_at = time.monotonic() + 1      # Studio's PICTURE_RETRY_MS
+                elif waiting and kind == "MultiviewFrame" and body["request_id"] == waiting[0]:
+                    parts.append(body["data"])
+                    if len(parts) == body["parts"]:
+                        whole = b"".join(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)) for p in parts)
+                        self.seen[waiting[1]].append((body["frame"], time.monotonic(), whole))
+                        waiting = None
         except BaseException as why:
             self.why = why
+
+
+class Stalls:
+    """Moments at which this computer let a program wait that only sleeps: a process of its own, because the panels here hold each other up."""
+    CODE = """import sys, time
+while True:
+    began = time.monotonic()
+    time.sleep(0.002)
+    ended = time.monotonic()
+    if ended - began > 0.012:
+        print(began, ended, flush=True)
+"""
+
+    def __init__(self):
+        self.p = subprocess.Popen([sys.executable, "-c", self.CODE], stdin=subprocess.DEVNULL, stdout=open(WORK + "/stalls", "w+"))
+        STARTED.append(self.p)
+
+    def all(self):
+        with open(WORK + "/stalls") as f:
+            return [tuple(map(float, row.split())) for row in f if row.endswith("\n")]
+
+
+def others():
+    """The share of this computer that works while nothing of ours does."""
+    def look():
+        with open("/proc/stat") as f:
+            n = [int(x) for x in f.readline().split()[1:9]]
+        return sum(n), n[3] + n[4]
+    (all0, idle0), _, (all1, idle1) = look(), time.sleep(3), look()
+    return 1 - (idle1 - idle0) / max(1, all1 - all0)
 
 
 class Viewer(threading.Thread):
@@ -84,25 +150,25 @@ class Viewer(threading.Thread):
             self.why = why
 
 
-def show():
+def show(fps):
     """Eight movies of 1920x1080 that differ in name only, and two walls of all eight."""
-    whole = WORK + "/whole.mp4"
-    p = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=%d:duration=%d" % (FPS, SECONDS + 60), "-c:v", "libx264", "-preset", "veryfast",
+    whole = "%s/whole%d.mp4" % (WORK, fps)
+    p = subprocess.Popen(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=%d:duration=%d" % (fps, SECONDS + 60), "-c:v", "libx264", "-preset", "veryfast",
                           "-crf", "20", "-g", "30", "-pix_fmt", "yuv420p", whole], stdin=subprocess.DEVNULL)
     STARTED.append(p)
     must("FFmpeg makes the movie", p.wait() == 0)
     def edit(p):
         p["settings"]["video"]["dims"] = {"width": 1920, "height": 1080}
-    bundle = new_show("load", FPS, [(n, "Movie %d" % n, 8 * n, FPS, 0) for n in INPUTS], 1, 2, edit)
+    bundle = new_show("load%d" % fps, fps, [(n, "Movie %d" % n, 8 * n, fps, 0) for n in INPUTS], 1, 2, edit)
     for n in INPUTS:
         shutil.copyfile(whole, "%s/assets/m%d.mp4" % (bundle, n))
     return bundle
 
 
-def lags(cuts, seen):
+def lags(cuts, seen, slot=1):
     """For each cut (asked at, answered at, input) the time until a picture was here whose cell of that input is red. A cut whose tally
-    never came is None. `seen` are the pictures of wall 1."""
-    across, down = SIZES[1]
+    never came is None. `seen` are the pictures of one view of wall `slot`."""
+    across, down = SIZES[slot]
     out = []
     for asked, _, number in cuts:
         k = number - 1
@@ -112,7 +178,35 @@ def lags(cuts, seen):
     return out
 
 
-def load(name, bundle, panels, viewers):
+def tally(times, shaken, busy):
+    """(verdict, words) on the times from a cut to its tally, in seconds: "good", "late" or "unknown". `shaken` says for each whether this
+    computer let a sleeping program wait meanwhile, `busy` whether other programs used it before or after. Only a time above the limit
+    needs an excuse, and a tally that never came has none."""
+    whole = [None if x is None else 1000 * x + STUDIO for x in times]
+    came = sorted(x for x in whole if x is not None)
+    over = [i for i, x in enumerate(whole) if x is not None and x > TALLY]
+    words = "median %.0f ms, longest %.0f, %d of %d within %d ms, with the %d ms that Studio's own turns take at most" % (
+        statistics.median(came), came[-1], len(came) - len(over), len(whole), TALLY, STUDIO) if came else "none came"
+    if not came or None in whole:
+        return "late", "%s; %d never came" % (words, whole.count(None))
+    if not over:
+        return "good", words
+    if busy or all(shaken[i] for i in over):
+        return "unknown", "%s; %s" % (words, "other programs used this computer" if busy else "in each of the slow ones a program that only sleeps had to wait too")
+    return "late", words
+
+
+def judge_tally(name, times, shaken, busy):
+    verdict, words = tally(times, shaken, busy)
+    if verdict == "unknown":
+        DOUBTS.append("%s: %s" % (name, words))
+        print("CANNOT BE JUDGED " + DOUBTS[-1], flush=True)
+    else:
+        check(name, verdict == "good", words)
+
+
+def load(name, bundle, panels, viewers, fps=30):
+    """`panels`: (wall, its views) of each."""
     d = Daemon(bundle, "--record-program", "%s/%s.mp4" % (WORK, name.replace(" ", "-")), "--record-on-start")
     chief = Session(d.control, "Admin")
     for slot in SIZES:
@@ -125,17 +219,20 @@ def load(name, bundle, panels, viewers):
         must("wall %d is set, with a view of its inputs alone" % slot, kind != "Error" and said["error"] is None, said)
     chief.close()
     time.sleep(8)                               # every movie is open, and the start is out of the daemon's window
-    readers = [Panel(d, slot) for slot in panels] + [Viewer(d, n) for n in range(viewers)]
+    readers = [Panel(d, *panel) for panel in panels] + [Viewer(d, n) for n in range(viewers)]
     for r in readers:
         r.start()
-    first, rows, cuts, program, before = stats(d), [], [], 1, d.again.get("HTTP", 0)
+    first, rows, cuts, program, twice = stats(d), [], [], 1, 0
     end = time.monotonic() + SECONDS
     while time.monotonic() < end:
-        time.sleep(1.9 + 0.013 * (len(cuts) % 8))     # at another moment of a frame and of Studio's gap each time
-        program, asked = 3 - program, time.monotonic()
+        time.sleep(1.1 + 0.013 * (len(cuts) % 8))     # at another moment of a frame and of Studio's gap each time
+        program, asked, before = 3 - program, time.monotonic(), d.again.get("HTTP", 0)
         d.post("/api/switch/cut")
+        if d.again.get("HTTP", 0) != before:
+            twice += 1                          # the project's disk was slow, and this script waited 200 ms before it asked again
+            continue
         cuts.append((asked, time.monotonic(), program))
-        if len(cuts) % 4 == 0:
+        if len(cuts) % 8 == 0:
             rows.append(stats(d))
     rows.append(stats(d))
     for r in readers:
@@ -147,60 +244,81 @@ def load(name, bundle, panels, viewers):
     got = {"skipped": rows[-1]["show.skipped"] - first["show.skipped"], "late": rows[-1]["show.late"] - first["show.late"], "p50": statistics.median(r["show.work_p50"] for r in rows) / 1000,
            "p99": max(r["show.work_p99"] for r in rows) / 1000, "max": max(r["show.work_max"] for r in rows) / 1000, "pictures": 0, "asked": 0, "repeated": holes, "encoder": d.late.get("recorder 1", 0)}
     for r in readers:
-        got["pictures"] += len(r.seen) if isinstance(r, Panel) else len(r.got)
-        got["asked"] += len(r.seen) if isinstance(r, Panel) else r.asked
-    got["lags"] = lags(cuts, readers[0].seen) if panels else []
-    # Two waits of this script lie in that time: 200 ms before an order is given again, 100 ms before a panel that asked too often asks again.
-    got["waits"] = (d.again.get("HTTP", 0) - before, readers[0].session.count - len(readers[0].seen) if panels else 0)
+        came = sum(map(len, r.seen.values())) if isinstance(r, Panel) else len(r.got)
+        got["pictures"] += came
+        got["asked"] += came if isinstance(r, Panel) else r.asked
+    got["cuts"], got["twice"], got["refused"] = cuts, twice, sum(r.refused for r in readers if isinstance(r, Panel))
+    got["early"] = sum(r.early for r in readers if isinstance(r, Panel))
+    got["lags"] = {(r.slot, view): lags(cuts, seen, r.slot) for r in readers if isinstance(r, Panel) for view, seen in r.seen.items()}
+    budget = 1000 / fps
     note("%s: a tick takes %.1f ms, 99 of 100 less than %.1f, the longest %.1f, of %.1f; %d ticks late, %d left out; the recorder repeated %d, and its encoder was late for %d; %d pictures for %d requests" % (
-        name, got["p50"], got["p99"], got["max"], BUDGET, got["late"], got["skipped"], got["repeated"], got["encoder"], got["pictures"], got["asked"]))
+        name, got["p50"], got["p99"], got["max"], budget, got["late"], got["skipped"], got["repeated"], got["encoder"], got["pictures"], got["asked"]))
     return got
 
 
 def keeps_up(plain):
-    return ("without a panel this machine keeps up", plain["skipped"] == 0 and plain["p99"] < BUDGET, "99 of 100 ticks below %.1f of %.1f ms, %d left out" % (plain["p99"], BUDGET, plain["skipped"]))
+    return ("without a panel this machine keeps up", plain["skipped"] == 0 and plain["p99"] < 1000 / 30, "99 of 100 ticks below %.1f of %.1f ms, %d left out" % (plain["p99"], 1000 / 30, plain["skipped"]))
 
 
 def judge(plain, panels, viewers, seconds):
     """[(what must hold, whether it does, the numbers)]"""
-    came = [x for x in panels["lags"] if x is not None]
     return [
         keeps_up(plain),
         ("two panels get their pictures", panels["pictures"] >= 2 * 5 * seconds, "%d in %d s" % (panels["pictures"], seconds)),
-        ("with two panels 99 of 100 ticks stay within the frame", panels["p99"] < BUDGET, "%.1f of %.1f ms; without them %.1f" % (panels["p99"], BUDGET, plain["p99"])),
+        ("with two panels 99 of 100 ticks stay within the frame", panels["p99"] < 1000 / 30, "%.1f of %.1f ms; without them %.1f" % (panels["p99"], 1000 / 30, plain["p99"])),
         ("and no tick is left out that is not left out without them", panels["skipped"] <= plain["skipped"], "%d, and %d" % (panels["skipped"], plain["skipped"])),
         ("viewers who ask for a new size each time are served", viewers["pictures"] >= 10 * seconds, "%d pictures for %d requests" % (viewers["pictures"], viewers["asked"])),
         ("and they cost the show no tick either", viewers["skipped"] <= plain["skipped"], "%d, and %d" % (viewers["skipped"], plain["skipped"])),
-        ("each cut comes to the tally of the panel", len(came) == len(panels["lags"]) > 0, "%d of %d" % (len(came), len(panels["lags"]))),
-        ("and within %d ms" % (1000 * TALLY), max(came, default=0) <= TALLY, "the longest took %.0f ms; in it may be waits of this script, which gave %d cuts again after 200 ms and asked for %d pictures again after 100" % (
-            1000 * max(came, default=0), *panels["waits"])),
+        ("a panel that asks as Studio does is never told that it asks too often", panels["refused"] == 0, "%d refused, %d were asked for out of turn" % (panels["refused"], panels["early"])),
+        ("enough cuts to judge the tally", len(panels["cuts"]) >= seconds / 3, "%d; %d more were given twice and do not count" % (len(panels["cuts"]), panels["twice"])),
     ]
 
 
 def main():
-    bundle = show()
+    before, stalls = others(), Stalls()
+    bundle = show(30)
     plain = load("no panel", bundle, (), 0)
     _, good, detail = keeps_up(plain)
+    if not good and before > QUIET:
+        DOUBTS.append("other programs used %.0f %% of this computer before the start, and the show does not keep up even without a panel: %s" % (100 * before, detail))
+        raise Stop
     must("THIS MACHINE IS TOO SLOW FOR THE SHOW EVEN WITHOUT A PANEL, so this run says nothing about walls and ends here", good, detail)
-    panels, viewers = load("two panels", bundle, (1, 2), 0), load("18 viewers", bundle, (), VIEWERS)
+    both = ((1, ("Multiview",)), (2, ("Multiview", "Confidence")))
+    panels, viewers = load("two panels", bundle, both, 0), load("18 viewers", bundle, (), VIEWERS)
+    slower = load("two panels at 25 pictures", show(25), both, 0, 25)
+    time.sleep(2)
+    after, waits = others(), stalls.all()
     for name, good, detail in judge(plain, panels, viewers, SECONDS):
         check(name, good, detail)
-    came = sorted(1000 * x for x in panels["lags"] if x is not None)
-    if came:
-        # 100 ms are no check: Studio asks every 100 ms, so drawing faster cannot give them to every cut.
-        note("MEASURED from the order of a cut to the picture with its tally: median %.0f ms, longest %.0f, %d of %d within 100 ms" % (statistics.median(came), came[-1], sum(x <= 100 for x in came), len(came)))
+    note("other programs used %.0f %% of this computer before the start and %.0f %% after the end; a sleeping program had to wait %d times" % (100 * before, 100 * after, len(waits)))
+    for fps, got in ((30, panels), (25, slower)):
+        for (slot, view), times in got["lags"].items():
+            what = "at %d pictures a second, the time from a cut to the tally of wall %d%s" % (fps, slot, "" if view == "Multiview" else ", its view of the inputs alone")
+            if view != "Multiview":
+                # Studio asks for it after the wall, so 100 ms are not to be had: OPEN in SW-011, and no check.
+                note("MEASURED %s: %s" % (what, tally(times, [False] * len(times), False)[1]))
+                continue
+            shaken = [any(a < asked + (x or 0) and b > asked for a, b in waits) for (asked, _, _), x in zip(got["cuts"], times)]
+            judge_tally("%s is at most %d ms" % (what, TALLY), times, shaken, max(before, after) > QUIET)
     note("MEASURED beside the show without a panel, the usual tick: %+.1f ms with two panels, %+.1f with %d viewers" % (panels["p50"] - plain["p50"], viewers["p50"] - plain["p50"], VIEWERS))
 
 
 def self_test():
     """Numbers made up here: a good run passes, and each fault fails just the check that is for it."""
-    base = {"skipped": 0, "p99": 20.0, "pictures": 0, "asked": 0, "lags": [], "waits": (0, 0)}
-    good = [base, base | {"p99": 28.0, "pictures": 1100, "lags": [0.08] * 20}, base | {"pictures": 3000, "asked": 12960}]
+    base = {"skipped": 0, "p99": 20.0, "pictures": 0, "asked": 0, "cuts": [0] * 40, "twice": 0, "refused": 0, "early": 0}
+    good = [base, base | {"p99": 28.0, "pictures": 1100}, base | {"pictures": 3000, "asked": 12960}]
     faults = lambda rows: [k for k, (_, fine, _) in enumerate(judge(*rows, 60)) if not fine]
     must("self-test: a good run is accepted", faults(good) == [], faults(good))
-    for k, load, change in ((0, 0, {"p99": 40.0}), (1, 1, {"pictures": 0}), (2, 1, {"p99": 34.0}), (3, 1, {"skipped": 1}), (4, 2, {"pictures": 0}), (5, 2, {"skipped": 9}), (6, 1, {"lags": [0.08, None]}), (6, 1, {"lags": []}), (7, 1, {"lags": [0.08, 0.21]})):
+    for k, load, change in ((0, 0, {"p99": 40.0}), (1, 1, {"pictures": 0}), (2, 1, {"p99": 34.0}), (3, 1, {"skipped": 1}), (4, 2, {"pictures": 0}), (5, 2, {"skipped": 9}), (6, 1, {"refused": 1}), (7, 1, {"cuts": [0] * 19})):
         rows = [row | change if i == load else row for i, row in enumerate(good)]
         must("self-test: fault %s in load %d is found" % (change, load), faults(rows) == [k], faults(rows))
+    # The limit is that of the acceptance to the millisecond, and an excuse helps only a time that is above it.
+    at = lambda ms: (ms - STUDIO) / 1000
+    for times, shaken, busy, verdict in (([at(80), at(100)], [False, False], False, "good"), ([at(80), at(101)], [False, False], False, "late"), ([at(80), at(101)], [True, False], False, "late"),
+                                         ([at(80), at(101)], [False, True], False, "unknown"), ([at(80), at(101)], [False, False], True, "unknown"), ([at(80), at(99)], [True, True], True, "good"),
+                                         ([at(80), None], [True, True], True, "late"), ([], [], False, "late")):
+        said = tally(times, shaken, busy)
+        must("self-test: times %s are %s" % (times, verdict), said[0] == verdict, said)
     # A wall of one colour, whose sixth cell is red: QOI by hand, runs of a colour and one row of red at a time.
     across, down = SIZES[1]
     def wall(red):

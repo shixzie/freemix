@@ -7,7 +7,8 @@ namespace freemixd_main
 //
 // There is one picture for all viewers and none while nobody asks. The show's
 // thread draws the small cells between two frames, a few inputs in turn, and a
-// worker encodes them.
+// worker encodes them. If the show has changed since the last frame, the next
+// one draws them: the picture, its lights and its number belong together.
 
 priv const ROOM_PATH: str = "/api/monitor/room"
 /// Shortest time between two pictures: five in a second.
@@ -218,11 +219,12 @@ priv fn room_step() -> bool needs { RoomPictures } {
 priv fn room_worker() needs { RoomPictures } { while room_step() {} }
 
 /// Answers `ROOM_PATH`, whose caller was checked.
-priv fn room_image(query: str) -> http.Response needs { DaemonMaintenance, RoomPictures, std.sys.Clock } {
+priv fn room_image(query: str) -> http.Response needs { DaemonMaintenance, freemix.ingress.Authority, RoomPictures, std.sys.Clock } {
     if !RoomPictures.enabled() { return http.Response.status(404) }
     let now = std.sys.Clock.now() / 1_000_000
     if RoomPictures.due(now) {
-        let sheet = DaemonMaintenance.room_sheet(now)
+        let waited: Option<RoomSheet> = if page_waited(.Room) { DaemonMaintenance.page_sheet() } else { .None }
+        let sheet = match move waited { .Some(drawn) => move drawn, .None => DaemonMaintenance.room_sheet(now) }
         if !RoomPictures.offer(move sheet) { RoomPictures.give_up() }
     }
     let .Some(shot) = RoomPictures.look(std.num.parse_u64(freemix.api.form_field(query, "after") ?? "") ?? 0, now) else { return http.Response.no_content() }

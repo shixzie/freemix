@@ -65,6 +65,86 @@ test "multiview: a wall asked for between a cut and the next tick is that of the
     }
 }
 
+/// The middle of Program in the sheet of the web room: whether it is red.
+priv fn red_sheet(sheet: RoomSheet) -> bool {
+    let at = (90 * freemix.gateway.ROOM_SHEET_WIDTH + freemix.gateway.ROOM_SHEET_WIDTH * 3 / 4) * 4
+    sheet.picture.pixels[at] == 200 && sheet.picture.pixels[at + 1] == 40 && sheet.picture.pixels[at + 2] == 40
+}
+
+test "web pictures: one asked for between a cut and the next tick is that of the frame it names" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "pages.freemix"
+        let ready = ensure_daemon_bundle(root)?
+        let config = control_config_for(daemon_options(root)?, ready.project)
+        let core = freemix.control.recover_control_core(config, root)?
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+            let mark = freemix.ingress.ShowMark { commands: 0, appends: 0, pictures: true }
+            let _ = DaemonMaintenance.tick(1, 33)
+            for n in 2..=7 {
+                // Nothing has changed since the tick: the picture is drawn now, and has its number.
+                assert DaemonMaintenance.page_sight(.Room) && DaemonMaintenance.page_sight(.Bus(.Program))
+                let before = DaemonMaintenance.monitor(.Program)?
+                assert before.frame == n - 1 && red_sheet(DaemonMaintenance.room_sheet(n * 33)) == red_middle(before.png)
+                assert freemix.ingress.Authority.settled(mark, false)
+                assert freemix.ingress.Authority.submit(bun_operator(), bun_command("cut-${n}", "cut-${n}", .Cut))? is .Accepted { .. }
+                // The cut is on no output yet, so there is no picture of it, and none with the old number.
+                let room = n % 2 == 0
+                let ask: PageSight = if room { .Room } else { .Bus(.Program) }
+                assert !DaemonMaintenance.page_sight(ask) && !freemix.ingress.Authority.settled(mark, true)
+                let _ = DaemonMaintenance.tick(n, n * 33)
+                assert freemix.ingress.Authority.settled(mark, true)
+                let shot = DaemonMaintenance.page_shot()
+                let sheet = DaemonMaintenance.page_sheet()
+                assert shot.is_some() != room && sheet.is_some() == room
+                if shot is .Some(image) { assert image.frame == n && red_middle(image.png) != red_middle(before.png) }
+                if sheet is .Some(drawn) { assert drawn.frame == n && red_sheet(drawn) != red_middle(before.png) }
+                assert DaemonMaintenance.page_shot().is_none() && DaemonMaintenance.page_sheet().is_none()
+            }
+            // A page that does not come back leaves no work behind.
+            assert freemix.ingress.Authority.submit(bun_operator(), bun_command("last", "last", .Cut))? is .Accepted { .. }
+            assert !DaemonMaintenance.page_sight(.Room) && DaemonMaintenance.page_sheet().is_none()
+            assert freemix.ingress.Authority.settled(mark, false)
+        }
+    }
+}
+
+/// Plays one tick whenever a page waits, as the door does while the show goes on.
+priv layer TickForPages(frame: u64): freemix.ingress.Authority needs { freemix.ingress.Authority, DaemonMaintenance } {
+    fn settled(mark: freemix.ingress.ShowMark, hold: bool) -> bool {
+        if freemix.ingress.Authority.settled(mark, false) { return true }
+        let _ = DaemonMaintenance.tick(frame, frame * 33)
+        freemix.ingress.Authority.settled(mark, false)
+    }
+    ..
+}
+
+test "web pictures: over HTTP the answer after a cut is the picture of the next frame, and without a frame that of now" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live } {
+        let project = default_demo_project()?
+        let options = daemon_options("late.freemix")?
+        let core = freemix.control.ControlCore.from_project(control_config_for(options, project), project)?
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, DetachedWorkers, freemix.live_replay.ReplayDesk.Off,
+            MediaDriver.Generated, DaemonControlLayer(core, new_media()), StaticTokens(options.keys), PublicTokens, freemix.api.ControlApiLive,
+            freemix.api.ControlApi.Http.App } {
+            let _ = DaemonMaintenance.tick(1, 33)
+            provide { TickForPages(2), RoomPictures.Off, MonitorRoutes, http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                assert server.call(monitor_request("/api/monitor/program")).header("X-FreeMix-Frame") == .Some("1")
+                assert freemix.ingress.Authority.submit(bun_operator(), bun_command("cut", "cut", .Cut))? is .Accepted { .. }
+                let after = server.call(monitor_request("/api/monitor/program"))
+                assert after.status == 200 && after.header("X-FreeMix-Frame") == .Some("2") && after.header("X-FreeMix-Input") == .Some("2")
+            }
+            provide { RoomPictures.Off, MonitorRoutes, http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                assert freemix.ingress.Authority.submit(bun_operator(), bun_command("back", "back", .Cut))? is .Accepted { .. }
+                let now = server.call(monitor_request("/api/monitor/program"))
+                assert now.status == 200 && now.header("X-FreeMix-Frame") == .Some("2") && now.header("X-FreeMix-Input") == .Some("1")
+                assert server.call(monitor_request("/api/monitor/preview?input=99")).status == 404
+            }
+        }
+    }
+}
+
 test "multiview: one tick answers everybody who waits, each session's newest request and nobody twice" {
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let root = "asks.freemix"
