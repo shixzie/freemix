@@ -31,7 +31,7 @@ priv fn lane_inputs(options: DaemonRuntimeOptions) -> Vec<u64> {
 }
 
 /// So many threads, each in a scope of its own. False if one of them failed.
-priv fn hold_lanes(threads: u64) -> bool needs { freemix.live_replay.CameraLanes, freemix.live_sink.VolumeSys, std.tasks.Tasks, std.sys.Fs } {
+priv fn hold_lanes(threads: u64) -> bool needs { freemix.live_replay.CameraLanes, freemix.live_sink.VolumeSys, std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
     if threads == 0 { return true }
     scope {
         let one = fork { provide { freemix.live_sink.Volume.Posix } { freemix.live_replay.run_camera_lane() } }
