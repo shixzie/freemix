@@ -623,9 +623,13 @@ def places(more, ids):
         return [got[by[n][2]] for n in wanted]
     say("the limit of what follows: a grade that is 1 % off in one channel, or in its saturation, passes; 3 % off in one channel does not")
     after = [want for _, want in plan[1:]] + [None]
+    # Here a fault of the product looks like the next sample: Program's grade in place of the others, and an input that does
+    # not follow the library. So these two are judged as they are; a recording that is too slow shows in the samples around them.
+    alike = {"the input's, the layer's and Program's", "the same after the library's values changed"}
+    need(alike <= {name for name, _ in plan}, "a sample has another name now: %r" % sorted(alike))
     for (name, want), later, picture in zip(plan, after, shots(clip, range(kept))):
         # The third picture of a sample is judged, and the next grade comes 0.35 s after its marker.
-        need(later is None or off(picture, want)[0] <= MEAN or off(picture, later)[0] > MEAN,
+        need(later is None or name in alike or off(picture, want)[0] <= MEAN or off(picture, later)[0] > MEAN,
              "no verdict on the product: the picture of \"%s\" has the grade of the next sample already. Fewer than about 9 pictures a second were recorded; run this row alone" % name)
         say("%s: mean %.3f, at most %.2f from the formula" % ((name,) + judge(name, picture, want)))
     for name, want, picture in zip(("after a restart", "after a restart and another change of the library"), (in_turn(c, a), in_turn(b, a)), shots(again, (kept, kept + 1))):
