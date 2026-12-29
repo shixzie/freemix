@@ -1,8 +1,9 @@
 #!/bin/sh
 # Sound of a device in the real daemon (IN-005, AU-001): a tone goes through a PipeWire sink, whose monitor is an input.
 # It must be in the recording without a hole while PipeWire's block is 1,024 and then 2,048 frames; only the change itself
-# may cost up to one delivery. Then its reader is stopped for 400 ms: the whole hole must be in the media report, and in
-# the session file at its place and length.
+# may cost sound: in the 3 s after it, at most a new block and a piece that FFmpeg reads. The device's sound comes later by
+# itself then; what our clock adds to that is judged in pkgs/live_source, device_change_tests. Then its reader is stopped
+# for 400 ms: the whole hole must be in the media report, and in the session file at its place and length.
 # FFmpeg reads the device in pieces of its own length, whatever the block is. So the reported delivery is judged against
 # both, and that check does not tell the two blocks apart: the ranges overlap.
 # FM_DRY_NOSTOP=1 leaves the stop out: the script must fail then.
@@ -49,9 +50,9 @@ parec --raw --format=float32le --rate=48000 --channels=2 --device=fm_desk.monito
 sleep 12; delivery 1024
 report "True" || fail "no report"; cp "$FM_WORK/body" "$FM_WORK/first.json"
 piece 2048
-# The change itself may cost a part of one delivery. After that nothing may be missing.
-sleep 8; report "True" || fail "no report after the change"; cp "$FM_WORK/body" "$FM_WORK/changed.json"
-sleep 12; delivery 2048
+# The window in which the change may cost sound. After it nothing may be missing.
+sleep 3; report "True" || fail "no report after the change"; cp "$FM_WORK/body" "$FM_WORK/changed.json"
+sleep 17; delivery 2048
 cp "$FM_WORK/body" "$FM_WORK/before.json"
 READER=$(pgrep -P "$DAEMON" -f 'freemix-desktop|parec|pulse' | head -1); [ -n "$READER" ] || fail "no reader of the device was found"
 echo "  the reader: $(tr '\0' ' ' <"/proc/$READER/cmdline" | cut -c1-120)"
@@ -61,7 +62,7 @@ stop_daemon TERM; [ "$STOPPED" = 0 ] || fail "the daemon stopped with $STOPPED"
 FILE=$(find "$FM_WORK/rec" -name 'show*.mkv' | head -1); [ -n "$FILE" ] || fail "no recording"
 ffmpeg -nostdin -v error -i "$FILE" -map 0:a:1 -c:a pcm_f32le -f f32le -y "$FM_WORK/desk.f32" || fail "the track does not decode"
 set +e
-/usr/bin/python3 -B tools/e2e/device_reserve.py judge "$FM_WORK"; code=$?
+/usr/bin/python3 -B tools/e2e/device_reserve.py judge "$FM_WORK" 2048 "$READ"; code=$?
 set -e
 [ "$code" != 75 ] || exit 75
 [ "$code" = 0 ] || { keep_sound "$FM_WORK/desk.f32"; fail "the sound of the device"; }

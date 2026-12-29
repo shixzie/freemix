@@ -49,7 +49,7 @@ def holes(path):
     return [(a + 1, b - a - 1) for a, b in zip(loud, loud[1:]) if b - a > 16 + 2], loud[-1] - loud[0]
 
 
-def judge(work):
+def judge(work, new_block, read_piece):
     first, changed, before, after = [row_of("%s/%s.json" % (work, n)) for n in ("first", "changed", "before", "after")]
     missing = [r.get("device_missing_frames") for r in (first, changed, before, after)]
     if None in missing:
@@ -78,10 +78,10 @@ def judge(work):
     bad = []
     if missing[0] != 0:
         bad.append("the device ran dry with 1,024 frames")
-    if missing[1] - missing[0] > 2048:
-        bad.append("the change cost more than one delivery")
+    if missing[1] - missing[0] > new_block + read_piece:
+        bad.append("the change cost more than PipeWire's new block and a piece of FFmpeg's, %d + %d frames" % (new_block, read_piece))
     if missing[2] != missing[1]:
-        bad.append("the device ran dry with 2,048 frames")
+        bad.append("the device ran dry with 2,048 frames, later than 3 s after the change")
     # 400 ms are 19,200 frames, of which the reserve and a delivery may cover up to 5,000.
     if missing[3] - missing[2] < 13000:
         bad.append("the report does not tell of the whole stop")
@@ -111,4 +111,4 @@ if __name__ == "__main__":
     elif what == "row":
         sys.exit(0 if eval(sys.argv[3], {"r": row_of(sys.argv[2]), "print": print}) else 1)
     elif what == "judge":
-        sys.exit(judge(sys.argv[2]))
+        sys.exit(judge(sys.argv[2], int(sys.argv[3]), int(sys.argv[4])))

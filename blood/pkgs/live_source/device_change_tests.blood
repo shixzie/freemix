@@ -1,0 +1,125 @@
+namespace freemix.live_source
+
+// Real arrivals of a device while PipeWire changed its block from 1,024 to 2,048 frames, five seconds before the change
+// and five after it. FFmpeg read the monitor of a PipeWire sink without the daemon, on 29 December 2026 on a loaded
+// machine, and each read was stamped with the clock. The sound then came up to 4,000 frames later than before, in the
+// second of them up to 6,400. A device that gets later than all that waits must be silent; how long is no choice of the show.
+// What the show's own clock adds to that is judged here, which no recording of a show can tell apart.
+
+/// Frames of the clock from one read to the next, the first from the start.
+priv const RSV_CHANGE: [u64; 200] = [
+    2_004, 3_070, 2_054, 2_045, 3_071, 2_047, 2_049, 3_074, 2_052, 2_041, 3_072, 2_048, 2_058, 3_060, 2_055, 2_042,
+    3_074, 2_051, 2_045, 3_070, 2_051, 2_049, 3_072, 2_045, 2_047, 3_075, 2_048, 2_045, 3_075, 2_047, 3_074, 2_046,
+    2_058, 3_060, 2_054, 2_045, 3_071, 2_049, 2_047, 3_072, 2_052, 2_043, 3_072, 2_049, 2_050, 3_071, 2_050, 2_043,
+    3_073, 2_051, 2_047, 3_075, 2_044, 2_049, 3_072, 2_046, 2_048, 3_076, 2_045, 2_051, 3_069, 2_049, 3_073, 2_046,
+    2_048, 3_070, 2_051, 2_048, 3_072, 2_046, 2_049, 3_074, 2_061, 2_032, 3_071, 2_051, 2_047, 3_075, 2_050, 2_044,
+    3_070, 2_049, 2_047, 3_072, 2_049, 2_048, 3_073, 2_046, 2_049, 3_073, 2_048, 2_047, 3_070, 2_050, 3_072, 2_068,
+    2_027, 3_072, 2_059, 2_038, 6_667, 2_046, 2_051, 2_058, 2_040, 2_047, 4_095, 6, 2_044, 2_048, 2_048, 2_046,
+    2_050, 4_093, 2_050, 2_057, 2_039, 2_049, 2_042, 4_100, 2_048, 2_048, 2_052, 2_041, 2_051, 4_094, 2_049, 2_049,
+    2_046, 2_049, 4_112, 2_032, 2_050, 2_094, 2_006, 2_046, 4_093, 2_051, 2_053, 2_107, 2_162, 1_990, 3_978, 2_039,
+    2_228, 1_872, 2_046, 2_293, 3_843, 2_059, 2_093, 1_997, 2_082, 2_021, 4_102, 2_059, 2_030, 2_085, 2_075, 4_040,
+    2_044, 2_042, 2_051, 2_048, 2_048, 4_126, 2_019, 2_046, 2_050, 2_046, 2_048, 4_093, 2_053, 2_051, 2_041, 2_049,
+    2_071, 4_072, 2_050, 2_045, 2_052, 2_047, 2_045, 4_098, 2_047, 2_047, 2_053, 2_046, 2_047, 4_094, 2_071, 2_028,
+    2_045, 2_053, 4_090, 2_067, 2_033, 2_045, 2_048, 2_049,
+]
+/// The reads that did not have 2,400 frames, and what they had.
+priv const RSV_CHANGE_SIZES: [(u64, u64); 2] = [(106, 2_432), (107, 4_828)]
+priv const RSV_CHANGE_LATER: [u64; 199] = [
+    2_048, 2_052, 2_044, 3_072, 2_050, 3_071, 2_048, 2_048, 3_085, 2_035, 2_051, 3_070, 2_047, 2_047, 3_071, 2_052,
+    2_045, 3_087, 2_034, 2_048, 3_072, 2_046, 2_048, 3_075, 2_050, 2_043, 3_072, 2_050, 2_050, 3_071, 2_063, 2_033,
+    3_070, 2_063, 2_033, 3_072, 2_060, 3_072, 2_038, 2_051, 3_068, 2_047, 2_049, 3_072, 2_047, 2_053, 3_068, 2_050,
+    2_052, 3_064, 2_049, 2_051, 3_071, 2_046, 2_049, 3_072, 2_052, 2_062, 3_059, 2_042, 2_052, 3_069, 2_046, 2_055,
+    3_072, 2_048, 2_053, 3_071, 2_045, 3_076, 2_048, 2_038, 3_070, 2_057, 2_041, 3_089, 2_043, 2_058, 3_072, 2_041,
+    2_050, 3_070, 2_047, 2_043, 3_079, 2_041, 2_056, 3_071, 2_039, 2_041, 3_071, 2_046, 2_052, 3_075, 2_049, 2_041,
+    3_075, 2_061, 2_038, 3_067, 4_629, 4_116, 2_066, 2_111, 1_945, 2_049, 2_051, 4_094, 2_051, 2_043, 2_052, 2_061,
+    2_029, 4_102, 2_056, 2_039, 2_067, 2_048, 2_028, 4_092, 2_051, 2_046, 2_052, 2_046, 2_052, 4_093, 2_046, 2_046,
+    2_052, 2_045, 2_050, 4_093, 2_050, 2_053, 2_046, 2_044, 4_110, 2_032, 2_052, 2_044, 2_050, 2_052, 4_094, 2_049,
+    2_043, 2_049, 2_052, 2_045, 4_099, 2_045, 2_050, 2_051, 2_059, 2_032, 4_095, 2_048, 2_074, 2_019, 2_051, 2_052,
+    4_094, 2_051, 2_045, 2_049, 2_049, 4_093, 2_052, 2_166, 1_925, 2_284, 1_874, 4_037, 2_051, 4_741, 1_505, 1_932,
+    2_071, 4_078, 2_051, 2_045, 2_081, 2_022, 2_060, 4_434, 1_721, 2_206, 1_865, 2_046, 2_045, 4_122, 2_022, 2_051,
+    2_050, 8, 2_039, 2_090, 4_066, 2_033, 2_047,
+]
+priv const RSV_CHANGE_LATER_SIZES: [(u64, u64); 2] = [(192, 2_432), (193, 4_815)]
+priv const RSV_CHANGE_LONG: [u64; 199] = [
+    1_000, 2_050, 2_042, 3_106, 2_015, 2_044, 3_077, 2_047, 3_076, 2_052, 2_057, 3_059, 2_085, 2_644, 2_435, 2_045,
+    2_051, 3_115, 2_012, 2_040, 3_081, 2_137, 2_008, 3_022, 2_046, 2_051, 3_066, 2_050, 2_050, 3_074, 2_047, 2_052,
+    3_069, 2_049, 2_045, 3_074, 2_048, 2_046, 3_073, 2_077, 4_090, 2_023, 2_048, 3_072, 2_048, 2_049, 3_075, 2_047,
+    2_050, 3_071, 2_047, 2_047, 3_074, 2_050, 2_045, 3_070, 2_050, 2_049, 3_072, 2_045, 2_049, 3_076, 2_045, 2_048,
+    3_070, 2_052, 2_047, 3_072, 2_046, 2_051, 3_071, 2_048, 3_072, 2_047, 2_049, 3_072, 2_050, 2_043, 3_079, 2_044,
+    2_050, 3_069, 2_048, 2_054, 3_067, 2_049, 2_045, 3_075, 2_047, 2_048, 3_072, 2_046, 2_049, 3_074, 2_048, 2_045,
+    3_072, 2_101, 1_997, 3_070, 4_593, 2_065, 4_078, 2_079, 2_042, 2_016, 2_085, 4_069, 2_041, 2_051, 2_079, 2_399,
+    1_670, 4_179, 1_973, 2_049, 2_031, 2_063, 2_061, 4_070, 2_049, 2_044, 2_056, 2_039, 2_052, 4_117, 2_028, 2_060,
+    2_134, 1_962, 2_517, 3_611, 2_055, 2_044, 2_048, 2_048, 4_095, 2_048, 2_051, 2_096, 2_034, 2_011, 4_097, 2_047,
+    2_050, 2_070, 2_028, 2_069, 4_073, 2_048, 2_051, 2_046, 2_050, 2_063, 4_095, 2_087, 2_019, 2_024, 2_095, 2_035,
+    4_060, 2_045, 2_050, 2_049, 2_046, 2_050, 4_093, 2_051, 2_048, 2_046, 2_050, 4_095, 2_051, 2_046, 2_046, 2_049,
+    2_050, 4_094, 2_072, 2_032, 2_040, 2_051, 2_043, 4_099, 2_046, 2_049, 2_049, 2_047, 2_048, 4_096, 2_049, 2_048,
+    2_046, 2_051, 2_048, 4_095, 2_049, 2_045, 2_050,
+]
+priv const RSV_CHANGE_LONG_SIZES: [(u64, u64); 1] = [(110, 7_330)]
+
+/// So much more than unavoidable the clock may be silent. It was 76 frames at most in a model of 24 recorded changes.
+priv const RSV_OWN: u64 = 96
+
+@derive(Copy)
+priv struct RsvChange {
+    /// Silent before the change, and after it.
+    before: u64 = 0
+    after: u64 = 0
+    /// How much later the sound came than ever in the three seconds before, less the least that waited then.
+    unavoidable: u64 = 0
+}
+
+/// The show looks `shift` frames after the reads' own clock.
+priv fn rsv_change(gaps: [u64], sizes: [(u64, u64)], shift: u64, num: u64) -> RsvChange {
+    let r = RsvRig {}
+    let next: u64 = 0
+    let due = gaps[0]
+    let made: u64 = 0
+    let before: u64 = 0
+    let was = -(RATE * 10).to_i64()
+    let later = was
+    let least = DEVICE_CAP
+    for i in 1..10 * num - num / 4 {
+        let at = i * (RATE / num)
+        while next < gaps.len() && due <= at + shift {
+            let size: u64 = 2_400
+            for (k, frames) in sizes { if k == next { size = frames } }
+            made += size
+            next += 1
+            if next < gaps.len() { due += gaps[next] }
+        }
+        rsv_arrive(mut r, at, made, RESERVE)
+        rsv_pull(mut r, RATE / num, RESERVE)
+        let late = (at + shift).to_i64() - made.to_i64()
+        // The clock settles for two seconds.
+        if at >= 5 * RATE { later = std.num.max<i64>(later, late) } else if at >= 2 * RATE {
+            was = std.num.max<i64>(was, late)
+            least = std.num.min<u64>(least, r.fill)
+            before = r.silent
+        }
+    }
+    assert r.begun && r.clock.missing == r.silent
+    let gap = later - was - least.to_i64()
+    RsvChange { before, after: r.silent - before, unavoidable: if gap > 0 { gap.to_u64() } else { 0 } }
+}
+
+/// The longest silence after the change, over the frame rates and the moments at which the show looks.
+priv fn rsv_changes(gaps: [u64], sizes: [(u64, u64)]) -> u64 {
+    let most: u64 = 0
+    for num in [30u64, 60] {
+        for k in 0..16u64 {
+            let c = rsv_change(gaps, sizes, k * (RATE / num) / 16, num)
+            assert c.before == 0
+            assert c.after <= c.unavoidable + RSV_OWN
+            most = std.num.max<u64>(most, c.after)
+        }
+    }
+    most
+}
+
+test "device change: when a real device gets later at once, the show is silent for no longer than that made unavoidable" {
+    // Each of them has a real hole, or this proved nothing.
+    assert rsv_changes(RSV_CHANGE.to_vec(), RSV_CHANGE_SIZES.to_vec()) > 1_500
+    assert rsv_changes(RSV_CHANGE_LATER.to_vec(), RSV_CHANGE_LATER_SIZES.to_vec()) > 1_500
+    assert rsv_changes(RSV_CHANGE_LONG.to_vec(), RSV_CHANGE_LONG_SIZES.to_vec()) > 1_500
+}
