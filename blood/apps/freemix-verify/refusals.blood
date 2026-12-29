@@ -161,7 +161,7 @@ priv fn refusal_problems(root: str, mut list: RefusalList) -> (Vec<str>, str) ne
             if !said.contains(word) && !refusal_left(mut list, page.name, word) {
                 bad.push("${page.name}: `${word}` (${place}) has no sentence and no reason to stay general")
             }
-            known.push(word)
+            known.push(word.clone())
         }
         for word in said { known.push(word.clone()) }
     }
