@@ -73,6 +73,11 @@ priv fn social_decode(bytes: [u8]) -> freemix.social.Picture needs { Vetting } f
     if bytes.len() > freemix.social.PICTURE_MAX_BYTES { fail freemix.social.PictureFault.TooLarge }
     // Strangers choose these, so nothing here reads them before a child has.
     if Vetting.check(.Picture, bytes).is_some() { fail freemix.social.PictureFault.Damaged }
+    social_decode_tried(bytes)?
+}
+
+/// Only for bytes that a child has read.
+priv fn social_decode_tried(bytes: [u8]) -> freemix.social.Picture fails { freemix.social.PictureFault } {
     let limits = freemix.video.StillDecodeLimits.default()
     limits.max_encoded_bytes = freemix.social.PICTURE_MAX_BYTES
     limits.max_width = SOCIAL_PICTURE_MAX_SIDE

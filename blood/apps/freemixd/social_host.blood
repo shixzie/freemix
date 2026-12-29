@@ -152,6 +152,10 @@ priv struct SocialState {
     restored: Vec<freemix.social.BlockedAuthor> = []
     /// See `SocialDesk.unchecked_lines`.
     unchecked: Vec<str> = []
+    /// Pictures on disk that this start could not have checked. See `SocialKept`.
+    unjudged: Vec<freemix.social.KeptPicture> = []
+    /// The keys of those whose check began, in vain.
+    tried: Vec<str> = []
 }
 
 pub shareable service SocialDesk default SocialDesk.Off {
@@ -413,8 +417,10 @@ priv fn social_resume(mut m: SocialState, launch: SocialLaunch, kept: SocialKept
     m.desk = kept.archive.desk.clone()
     m.stamp = m.desk.last_time().ms
     m.restored = kept.archive.restored.clone()
-    // Saved without waiting for a change, so that the file has the blocks again.
-    if !m.restored.is_empty() { m.changes += 1 }
+    m.unjudged = kept.unjudged.clone()
+    m.tried = kept.tried.clone()
+    // Saved without waiting for a change, so that the file has the blocks again, and the next start another order of pictures.
+    if !m.restored.is_empty() || !m.tried.is_empty() { m.changes += 1 }
     for row in kept.archive.pictures {
         for (key, picture) in kept.pictures { if key == row.key { let _ = m.pictures.restore(row, picture) } }
         if !m.kept.contains(row.key) { m.kept.push(row.key.clone()) }
@@ -436,9 +442,17 @@ priv fn social_kept_title(m: SocialState, launch: SocialLaunch) -> Option<freemi
     })
 }
 
+/// A start checks the pictures in the order of the file and gives up after a few checks in vain. Those go last, so that the next
+/// start reaches the others first.
+priv fn social_tried_last(rows: Vec<freemix.social.KeptPicture>, tried: Vec<str>) -> Vec<freemix.social.KeptPicture> {
+    let out = rows.filter { row => !tried.contains(row.key) }
+    for row in rows { if tried.contains(row.key) { out.push(row.clone()) } }
+    out
+}
+
 /// A copy, so that the text is made outside the lock.
 priv fn social_keep(mut m: SocialState, launch: SocialLaunch, stored: [str]) -> SocialKeep {
-    let pictures = m.pictures.keepers(m.desk)
+    let pictures = social_tried_last(m.pictures.keepers(m.desk, m.unjudged), m.tried)
     let kept: Vec<str> = []
     let fresh: Vec<(str, freemix.social.Picture)> = []
     for row in pictures {

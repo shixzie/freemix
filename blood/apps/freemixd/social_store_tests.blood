@@ -215,6 +215,88 @@ test "social pictures: without a verdict the saved desk stays where it is, start
     }
 }
 
+/// The checks of these files never end in time. All others pass.
+priv layer SstStuck(bad: Vec<Vec<u8>>): Vetting {
+    fn check(kind: VetKind, bytes: [u8]) -> Option<freemix.vetting.VetFault> {
+        for one in bad { if one == bytes.to_vec() { return .Some(.Starved) } }
+        .None
+    }
+    fn counts() -> VetCounts { VetCounts {} }
+}
+
+/// Something new is on the desk, so it is saved. How many files of pictures are left.
+priv fn sst_changed(id: str, had: Vec<str>) -> u64 needs { SocialDesk, std.sys.Fs, std.test.Asserts } {
+    let stored = had.clone()
+    SocialDesk.open(1_900_000_060_000, 0)
+    SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message(id, "", "")] }, 10)
+    std.test.assert_eq("saved", social_store_once(SST_ROOT, mut stored), true)
+    sst_files().len()
+}
+
+test "social pictures: a start that is too busy to check them keeps their files, and the next one shows them" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    let note = "freemixd: social: saved pictures that could not be checked at this start: "
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        for (name, red) in [("one", 203u8), ("two", 37), ("three", 90)] { sst_serve(name, red) }
+        provide { Vetting.Off } { provide { SocialDesk.Live(launch) } {
+            let stored: Vec<str> = []
+            SocialDesk.open(1_900_000_000_000, 0)
+            SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("m1", "one", ""), pic_message("m2", "two", ""), pic_message("m3", "three", "")] }, 0)
+            for id in ["m1", "m2", "m3"] { SocialDesk.act(social_caller(.Operator), pic_do("approve", id), 10)? }
+            sst_read_all(launch)
+            assert social_store_once(SST_ROOT, mut stored) && sst_files().len() == 3 && http.ClientStubCtrl.requests().len() == 3
+        } }
+        for fault in [freemix.vetting.VetFault.Busy, .Starved, .NoChecker, .Crashed] {
+            provide { VtBad(.Picture, fault), SocialDesk.Live(launch) } {
+                let had = resume_social(SST_ROOT, launch).get()?
+                assert had.is_empty() && sst_changed("x-${fault.code()}", had) == 3
+                for row in SocialDesk.view(social_caller(.Graphics), 0, 20)?.approved { assert row.pictures.avatar is .Some(face) && face.state == "pending" }
+            }
+        }
+        assert su_count(std.sys.Stdio.CaptureControl.stderr_text()?, "${note}3. ") == 4
+        // The first two of the file never end in time, and two are enough before a show. The third is not tried, though it would
+        // pass. The next start begins with it: the new order is saved without waiting for a change.
+        let folder = social_store_folder(SST_ROOT)
+        let text = std.bytes.to_str(std.sys.Fs.read(freemix.persistence.join_path(folder, SOCIAL_STORE_DESK))?.view_of()) ?? ""
+        let order = freemix.social.SocialArchive.from_document(text, launch.desk)?.pictures
+        let bad: Vec<Vec<u8>> = []
+        for i in 0..2u64 { bad.push(std.sys.Fs.read(freemix.persistence.join_path(folder, "${order[i].key}.png"))?) }
+        for turn in 0..2u64 {
+            provide { SstStuck(bad.clone()), SocialDesk.Live(launch) } {
+                let stored = resume_social(SST_ROOT, launch).get()?
+                assert stored.len() == turn && (turn == 0 || stored[0] == order[2].key)
+                assert social_store_once(SST_ROOT, mut stored) && sst_files().len() == 3
+            }
+            assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("${note}${3 - turn}. ")
+        }
+        // All that time nobody asked the platform again.
+        provide { Vetting.Off, SocialDesk.Live(launch) } {
+            let had = resume_social(SST_ROOT, launch).get()?
+            assert had.len() == 3 && sst_changed("x-good", had) == 3
+            assert su_count(std.sys.Stdio.CaptureControl.stderr_text()?, note) == 6
+            let seen = SocialDesk.view(social_caller(.Graphics), 0, 20)?
+            assert seen.approved.len() == 3 && http.ClientStubCtrl.requests().len() == 3
+            for row in seen.approved { assert row.pictures.avatar is .Some(face) && face.state == "ready" }
+        }
+        // Read again from its address in the run that could not check it, a picture is saved like any other.
+        provide { SocialDesk.Live(launch) } {
+            let stored = provide { VtBad(.Picture, .Busy) } { resume_social(SST_ROOT, launch).get()? }
+            SocialDesk.open(1_900_000_060_000, 0)
+            assert SocialDesk.view(social_caller(.Graphics), 0, 20)?.approved.len() == 3
+            provide { Vetting.Off } { sst_read_all(launch) }
+            assert http.ClientStubCtrl.requests().len() == 6 && social_store_once(SST_ROOT, mut stored) && stored.len() == 3 && sst_files().len() == 3
+        }
+        // Those that used up their own processor time were judged. After two of them the third was not tried.
+        provide { VtBad(.Picture, .TooSlow), SocialDesk.Live(launch) } {
+            assert sst_changed("x-slow", resume_social(SST_ROOT, launch).get()?) == 1
+        }
+        // A folder under the name of a picture is none that we wrote.
+        let other = std.text.repeat("a", 64)
+        std.sys.Fs.make_dir_all(freemix.persistence.join_path(folder, "${other}.png"))?
+        provide { Vetting.Off } { assert (try social_store_picture(folder, other)) is .Ok(.None) }
+    }
+}
+
 /// One whole run of the desk, in which `id` is approved. What `resume_social` said.
 priv fn sst_start(launch: SocialLaunch, id: str) -> Option<Vec<str>>
     needs { Vetting, SocialDesk, DataFeeds, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { SocialRefusal } {

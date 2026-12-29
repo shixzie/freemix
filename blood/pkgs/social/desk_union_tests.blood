@@ -118,3 +118,22 @@ test "social desk: a block whose line was lost, changed or cut comes back from t
         assert (try SocialArchive.from_document(short, base)).is_err() && (try SocialArchive.from_document("${short}\n", base)).is_err()
     }
 }
+
+test "social desk: a picture that nobody could check is kept while its message is, and until it is read again" {
+    let desk = ModerationDesk.new(aggregator(10), DeskConfig.default(), oid("alice"))?
+    let one = incoming("bluesky", "sky", "m1", "bob", "text", 20)
+    one.pictures.avatar = .Some(pic_url(1))
+    let _ = desk.ingest(one, ts(20))?
+    let row = KeptPicture { account: "sky", source: pic_url(1), key: std.text.repeat("a", 64) }
+    // Of a message that is gone, and the same address at another source.
+    let others = [KeptPicture { account: "sky", source: pic_url(2), key: std.text.repeat("b", 64) }, KeptPicture { account: "far", source: pic_url(1), key: std.text.repeat("c", 64) }]
+    let unjudged = [others[0].clone(), others[1].clone(), row.clone()].to_vec()
+    let cache = PictureCache.new(PictureLimits {})
+    // Nobody has decided about the message yet.
+    assert cache.keepers(desk, unjudged).is_empty()
+    desk.execute(oid("alice"), .Approve(mkey("bluesky", "sky", "m1")), ts(41))?
+    assert cache.keepers(desk, unjudged) == [row.clone()].to_vec() && cache.keepers(desk, others.to_vec()).is_empty()
+    let key = pic_load(mut cache, 1, 2, 0)
+    let now = cache.keepers(desk, unjudged)
+    assert now.len() == 1 && now[0].key == key && key != row.key
+}

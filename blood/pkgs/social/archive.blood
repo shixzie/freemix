@@ -60,8 +60,14 @@ pub fn ModerationDesk.kept_messages(desk: ModerationDesk) -> Vec<SocialMessage> 
     out
 }
 
-/// The pictures to keep now, within both limits.
-pub fn PictureCache.keepers(c: PictureCache, desk: ModerationDesk) -> Vec<KeptPicture> {
+priv fn unjudged_key(unjudged: Vec<KeptPicture>, account: str, source: PictureSource) -> Option<str> {
+    for row in unjudged { if row.account == account && row.source == source { return .Some(row.key.clone()) } }
+    .None
+}
+
+/// The pictures to keep now, within both limits. `unjudged` are on disk, but nobody could check them in this run: each stays
+/// until its message goes or its address has been read again. Their size is not known, so it does not count.
+pub fn PictureCache.keepers(c: PictureCache, desk: ModerationDesk, unjudged: Vec<KeptPicture>) -> Vec<KeptPicture> {
     let out: Vec<KeptPicture> = []
     let ids: Set<str> = Set.new()
     let keys: Set<str> = Set.new()
@@ -73,9 +79,13 @@ pub fn PictureCache.keepers(c: PictureCache, desk: ModerationDesk) -> Vec<KeptPi
         for photo in message.pictures.photos { sources.push(photo.clone()) }
         for source in sources {
             if out.len() >= ARCHIVE_MAX_ROWS { return out }
-            let .Some(found) = c.known(account, source) else { continue }
-            let key: str = found.0.clone()
-            let size = found.1
+            let (key, size) = match c.known(account, source) {
+                .Some((name, bytes)) => (name.clone(), bytes)
+                .None => {
+                    let .Some(name) = unjudged_key(unjudged, account, source) else { continue }
+                    (name, 0u64)
+                }
+            }
             if !keys.contains(key) {
                 if keys.len() >= KEPT_MAX_PICTURES || bytes + size > KEPT_MAX_BYTES { continue }
                 keys.insert(key.clone())
