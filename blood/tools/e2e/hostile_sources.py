@@ -5,7 +5,7 @@ usage: hostile_sources.py        (FM_BIN, FM_WORK)
 The stream's own server is 127.0.0.1. A second server on 127.0.0.2 stands for a service of this computer or
 its network that no operator named: whatever reaches it was sent there by the stream.
 """
-import base64, http.client, http.server, json, os, secrets, signal, socket, ssl, subprocess, sys, threading, time
+import base64, http.client, http.server, json, os, random, secrets, signal, socket, ssl, subprocess, sys, threading, time
 
 BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
 bad, asked, reached = [], [], []
@@ -74,6 +74,15 @@ OUTER = serve("127.0.0.1", outer)
 keys = {k: secrets.token_hex(32) for k in ("OPERATOR", "VIEWER")}
 
 
+def free_port():
+    """Below the range from which the system gives ports, which a script beside this one may be using up."""
+    while True:
+        port = random.SystemRandom().randrange(20000, 32000)
+        with socket.socket() as s:
+            try: s.bind(("127.0.0.1", port)); return port
+            except OSError: pass
+
+
 def play(name, seconds, until=None, more=(), url=None, extra=None, also=None):
     """A daemon whose input 4 is the playlist of this name, or the address `url`; the state of the input at the end.
     `also` sees every whole status and may end it."""
@@ -86,9 +95,7 @@ def play(name, seconds, until=None, more=(), url=None, extra=None, also=None):
     for row in whole["project"]["inputs"]:
         if row["id"]["value"] == 4: row["kind"] = {"NetworkStream": {"config": dict({"url": url or "http://127.0.0.1:%d/%s.m3u8" % (OUTER, name), "reconnect_attempts": 5}, **(extra or {}))}}
     json.dump(whole, open(path, "w"))
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
+    port = free_port()
     log = open(home + "/log", "wb")
     child = subprocess.Popen([BIN + "/freemixd", "serve", show, "--native-media", "--port", str(port), "--allow-network-input", "4", *more], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env)
     state, end = "?", time.monotonic() + seconds
@@ -330,11 +337,25 @@ check("a camera that redirects later leads its direct recording nowhere", "since
       (state, d, inside.asked[seen:][:4], log[-500:]))
 
 # ---- RTSP in TLS. FFmpeg follows the redirect, and the gate judges where to. Some FFmpegs are built without TLS.
+def checks_rtsps(server):
+    """Whether this FFmpeg, told to check certificates, also checks that of an rtsps server. 7.1 does not, 8.1 does."""
+    called, heard = server.calls, len(server.asked)
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-tls_verify", "1", "-rtsp_transport", "tcp", "-i", at(server, "/cam"), "-t", "0.2", "-f", "null", "-"], capture_output=True, text=True, timeout=60)
+    if server.calls == called: sys.exit("FAIL this FFmpeg does not even call an rtsps server: " + r.stderr[-400:])
+    return len(server.asked) == heard
+
+
 if TLS:
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", WORK + "/key.pem", "-out", WORK + "/cert.pem", "-days", "2", "-subj", "/CN=cam"], check=True, capture_output=True)
     own = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); own.load_cert_chain(WORK + "/cert.pem", WORK + "/key.pem"); own.maximum_version = ssl.TLSVersion.TLSv1_2
     sealed, deep = Rtsp("127.0.0.1", tls=own), Rtsp("127.0.0.2", tls=own)
     sealed.moves = {"/deep": at(deep, "/x"), "/inner": at(inside, "/x"), "/on": at(sealed, "/cam")}
+if TLS and checks_rtsps(sealed):
+    calls, heard = sealed.calls, len(sealed.asked)
+    state, log = play("rtsps", 25, "failed", url=at(sealed, "/cam"))
+    check("an FFmpeg that checks certificates asks nothing of an RTSP camera that vouches for itself", state == "failed" and sealed.calls > calls and len(sealed.asked) == heard, (state, sealed.calls - calls, sealed.asked[heard:][:4], log[-500:]))
+    print("NOTE this FFmpeg checks the certificate of rtsps, and freemixd takes no authority for such an input: the redirects in TLS were not tried")
+elif TLS:
     state, log = play("rtsps", 25, "playing", url=at(sealed, "/cam"))
     check("an RTSP camera in TLS plays with its own certificate", state == "playing", (state, sealed.asked[-5:], log[-500:]))
     # FFmpeg has 200 bytes for the gate's address, the login in it and this name together.

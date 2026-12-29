@@ -205,7 +205,8 @@ def attack(show, door, seed, until, count):
                 if count["sent"] % 64 == 0: time.sleep(0.002)
                 continue
             # The web port allows each address a few connections; a crowd has many addresses.
-            where = "127.0.%d.%d" % (r.randint(1, 250), r.randint(1, 250)) if kind in ("tls", "ws") or door == "tls" else "127.0.0.1"
+            # Never 127.0.0.1: each connection keeps its port for a minute after its end, and the scripts beside this one take theirs there.
+            where = "127.0.%d.%d" % (r.randint(1, 250), r.randint(1, 250)) if kind in ("tls", "ws") or door == "tls" else "127.0.0.2"
             s = socket.create_connection(("127.0.0.1", port), timeout=3, source_address=(where, 0))
             try:
                 if kind in ("tls", "ws"): s = loose.wrap_socket(s, server_hostname="mixer.local")
@@ -251,6 +252,9 @@ def watch(show, door):
         longest = max(longest, time.monotonic() - moved)
         time.sleep(0.02)
     for t in noise: t.join(10)
+    # The number and the time belong together: the time since the last one read in the loop is this program's, and it may be long.
+    try: last = show.status()["frame"]
+    except (OSError, http.client.HTTPException, ValueError): lost += 1
     rate = (last - first) / (time.monotonic() - began)
     time.sleep(3)
     after, quiet = show.size(), time.monotonic()
