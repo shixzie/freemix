@@ -1,0 +1,77 @@
+namespace freemix.live_audio
+
+// The sound of another mix, one picture late, at 59.94 and 29.97: neighbouring blocks differ by a frame.
+
+/// One block of a tone, the same on both sides but for the sign, half of full scale.
+priv fn mxp_tone(hz: u64, frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(frames * 2)
+    for i in 0..frames {
+        let v = (std.f64.sin(std.f64.PI * 2.0 * (i * hz % 48_000).to_f64() / 48_000.0) * 0.5).to_f32()
+        out.push(v)
+        out.push(-v)
+    }
+    out
+}
+
+/// How deep and how high the level of one side goes in 2 ms, in dB of the tone.
+priv fn mxp_levels(sound: [f32], side: u64) -> (f64, f64) {
+    let (least, most) = (100.0f64, -100.0f64)
+    let from = 0u64
+    while from + 96 <= sound.len() / 2 {
+        let power = 0.0f64
+        for i in from..from + 96 { power += sound[2 * i + side].to_f64() * sound[2 * i + side].to_f64() }
+        let db = 10.0 * std.f64.log10(power / 12.0 + 1.0e-20)
+        least = std.f64.min(least, db)
+        most = std.f64.max(most, db)
+        from += 16
+    }
+    (least, most)
+}
+
+/// What a mix hears that carries mix 2, whose last block had `held` frames, in a block of `frames`.
+priv fn mxp_heard(sound: [f32], frames: u64, gain: Ramp) -> Vec<f32> {
+    let bank = BankSound { number: 2, samples: sound.to_vec(), length: sound.len() }
+    let mix = Mix { minus: .None, samples: [], processors: [], racks: [], changes: [], previous: [move bank], last_frame: .Some(4) }
+    let lane = make_lane(.Mix(1), .None, frames * 2)
+    tap_previous(mut lane, [move mix], 2, gain, frames * 2, 5)
+    lane.samples.clone()
+}
+
+test "mix points: a mix inside another keeps its treble when two blocks differ by a frame" {
+    for (held, frames) in [(1_601u64, 1_602u64), (1_602, 1_601), (800, 801), (801, 800)] {
+        for (hz, line) in [(1_000u64, -0.015f64), (10_000, -1.9), (16_000, -5.8)] {
+            let sound = mxp_tone(hz, held)
+            let heard = mxp_heard(sound, frames, Ramp {})
+            assert heard.len() == frames * 2
+            for side in 0..2u64 {
+                let (least, most) = mxp_levels(heard, side)
+                assert least > -0.05 && most < 0.05
+            }
+            // From the first frame to the last, each at its place in the block before.
+            for i in 0..frames {
+                let place = (i * (held - 1)).to_f64() / (frames - 1).to_f64()
+                let want = std.f64.sin(std.f64.PI * 2.0 * hz.to_f64() * place / 48_000.0) * 0.5
+                assert std.f64.abs(heard[2 * i].to_f64() - want) < 0.001 && std.f64.abs(heard[2 * i + 1].to_f64() + want) < 0.001
+            }
+            // The same block on straight lines from frame to frame, as it was: it fails by this much.
+            let old: Vec<f32> = Vec.with_capacity(frames * 2)
+            for i in 0..frames {
+                let at = i * (held - 1)
+                let k = at / (frames - 1)
+                let to = (at % (frames - 1)).to_f32() / (frames - 1).to_f32()
+                let next = std.num.min<u64>(k + 1, held - 1)
+                for side in 0..2u64 { old.push(sound[2 * k + side] + (sound[2 * next + side] - sound[2 * k + side]) * to) }
+            }
+            assert mxp_levels(old, 0).0 < line
+        }
+    }
+}
+
+test "mix points: blocks of one length pass to the bit, and a fade ends where it should in a longer block" {
+    let sound = mxp_tone(10_000, 1_600)
+    assert mxp_heard(sound, 1_600, Ramp {}) == sound
+    let steady = Vec.filled(3_202, 0.5f32)
+    let out = mxp_heard(steady, 1_602, Ramp { from: 0.0, to: 1.0 })
+    assert out[3_202] == 0.5 && out[3_203] == 0.5 && std.f32.abs(out[1_601] - 0.25) < 0.001
+    for i in 2..3_204u64 { assert out[i] > out[i - 2] }
+}

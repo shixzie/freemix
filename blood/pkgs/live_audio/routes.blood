@@ -56,6 +56,8 @@ priv struct Lane {
     turn: FadeTurn = FadeTurn {}
     gains: Vec<Ramp>
     samples: Vec<f32>
+    /// For the sound of another mix, when its block is a frame longer or shorter.
+    reader: freemix.audio.SoundReader = freemix.audio.SoundReader.new()
 }
 
 priv fn make_lane(feed: Feed, minus: Option<Exclusion>, n: u64) -> Lane {

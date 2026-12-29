@@ -6,24 +6,35 @@ priv struct BankSound {
     length: u64
 }
 
+/// Samples of one side that are read at once.
+priv const TAP_STEP: u64 = 256
+
 // Each bank sees exactly one previous picture's worth of stereo. At a
-// fractional rate neighbouring blocks can differ by one sample frame. Map
-// their endpoints to the current interval without carrying a rounding error.
-@budget(max_heap_allocs: 0)
-priv fn add_delayed(src: [f32], gain: Ramp, mut dst: [f32]) {
+// fractional rate neighbouring blocks can differ by one sample frame. Then
+// the old one is read that little faster or slower, from its first frame to
+// its last, without carrying a rounding error. It stands by itself: near its
+// ends the places lie next to its samples, so what is beyond hardly counts.
+priv fn add_delayed(src: [f32], gain: Ramp, mut dst: [f32], mut reader: freemix.audio.SoundReader) {
     if src.len() == dst.len() { accumulate_ramp(src, gain, mut dst); return }
     let frames = dst.len() / 2
     let last = src.len() / 2 - 1
     let den = std.num.max(1u64, frames - 1)
-    for i in 0..frames {
-        let at = i * last
-        let lo = at / den
-        let hi = std.num.min(lo + 1, last)
-        let f = (at % den).to_f32() / den.to_f32()
-        let g = if i + 1 == frames { gain.to } else { gain.from + (gain.to - gain.from) * (i+1).to_f32() / frames.to_f32() }
-        for ch in 0..2 {
-            let start = src[lo * 2 + ch]
-            dst[2*i + ch] += (start + (src[hi * 2 + ch] - start) * f) * g
+    let whole = last * freemix.audio.PHASE_ONE
+    let part: [f32; 256] = [0.0f32; 256]
+    reader.forget()
+    for ch in 0..2u64 {
+        reader.open(ch)
+        for i in 0..=last { reader.put(src[2 * i + ch]) }
+        let done = 0u64
+        while done < frames {
+            let count = std.num.min<u64>(TAP_STEP, frames - done)
+            reader.read(done * whole / den, whole / den, count, mut part[0..count])
+            for k in 0..count {
+                let i = done + k
+                let g = if i + 1 == frames { gain.to } else { gain.from + (gain.to - gain.from) * (i+1).to_f32() / frames.to_f32() }
+                dst[2 * i + ch] += part[k] * g
+            }
+            done += count
         }
     }
 }
@@ -34,7 +45,7 @@ priv fn tap_previous(mut lane: Lane, groups: [Mix], number: u8, gain: Ramp, n: u
         if group.minus != lane.minus || group.last_frame != .Some(frame - 1) { continue }
         for held in group.previous {
             if held.number == number {
-                add_delayed(held.samples[0..held.length], gain, mut lane.samples[0..n])
+                add_delayed(held.samples[0..held.length], gain, mut lane.samples[0..n], mut lane.reader)
                 return
             }
         }
