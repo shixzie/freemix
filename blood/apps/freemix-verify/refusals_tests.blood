@@ -1,0 +1,63 @@
+namespace freemix_verify
+
+priv const RFT_LIST: str = "# a comment\ndir\tpkgs/engine\npage\tClocks\tapps/studio/page.blood:reason\tpkgs/engine/grid.blood\nalso\tClocks\tfrom_a_variable\twhy.token()\ngeneral\tClocks\tgrid_cue\tNobody can meet it.\ntable\tapps/studio/page.blood:other\nopen\tnobody_yet\tThe status line shows the message.\n"
+
+priv fn rft_put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text).view_of().to_vec())?
+}
+
+/// A tree in which everything is in order, but for this list and this file of the daemon.
+priv fn rft_told(list: str, more: str = "") -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("r/blood/pkgs/engine")?
+    std.sys.Fs.make_dir_all("r/blood/apps/studio")?
+    rft_put("r/blood/refusal_words.tsv", list)?
+    rft_put("r/blood/pkgs/engine/refusal.blood", "fn no(field: str, issue: str) {}\n")?
+    rft_put("r/blood/pkgs/engine/grid.blood", "fn a() {\n    no(\"f\", \"grid_off\")\n    no(\"f\", \"grid_cue\")\n${more}}\n")?
+    rft_put("r/blood/pkgs/engine/show.blood", "fn b() { no(\"f\", \"title_off\"); no(\"f\", \"nobody_yet\") }\n")?
+    rft_put("r/blood/pkgs/engine/show_tests.blood", "fn c() { no(\"f\", \"only_a_test\") }\n")?
+    rft_put("r/blood/apps/studio/page.blood", "fn reason(w: str) { match w { \"grid_off\" | \"from_a_variable\" => 1, _ => 0 } }\nfn other(w: str) { match w { \"title_off\" => 1, _ => 0 } }\n")?
+    match (try refusals(["r"])) { .Ok(told) => told, .Err(e) => e.detail.clone() }
+}
+
+test "refusals: a list that explains every word passes and says how much stays open" {
+    provide { std.sys.MemFs } {
+        std.test.assert_eq("in order", rft_told(RFT_LIST)?, "Checked 4 refusal words of 2 files: 1 pages followed, 1 words general there, 1 open.\n")
+    }
+}
+
+test "refusals: a new word of a page's file, or of any other file, fails with the place that makes it" {
+    provide { std.sys.MemFs } {
+        let told = rft_told(RFT_LIST, "    no(\"f\", \"grid_new\")\n")?
+        assert told.starts_with("1 refusal words need a look") && told.ends_with("\nClocks: `grid_new` (pkgs/engine/grid.blood:4) has no sentence and no reason to stay general")
+        let open = rft_told(RFT_LIST.replace("open\tnobody_yet\tThe status line shows the message.\n", ""))?
+        assert open.ends_with("\n`nobody_yet` (pkgs/engine/show.blood:1) belongs to no page")
+        let variable = rft_told(RFT_LIST.replace("from_a_variable", "another_variable"))?
+        assert variable.ends_with("\nClocks: `another_variable` (blood/refusal_words.tsv) has no sentence and no reason to stay general")
+    }
+}
+
+test "refusals: a line that explains nothing any more, gives no reason or names no such place fails" {
+    provide { std.sys.MemFs } {
+        for (from, to, end) in [
+            ("open\tnobody_yet\t", "open\tnobody_yet title_off\t", "blood/refusal_words.tsv:7: `title_off` is not made there any more, or has a sentence now"),
+            ("general\tClocks\tgrid_cue\tNobody can meet it.", "general\tClocks\tgrid_cue\t ", "blood/refusal_words.tsv:5: an empty field"),
+            ("general\tClocks\tgrid_cue\tNobody can meet it.", "general\tClocks\tgrid_cue", "blood/refusal_words.tsv:5: not a line of this list, or its page is not named before it"),
+            ("general\tClocks\tgrid_cue\t", "general\tClocks\tgrid_cue grid_cue\t", "blood/refusal_words.tsv:5: grid_cue stands there twice"),
+            ("page.blood:other", "page.blood:gone", "there is no function apps/studio/page.blood:gone"),
+            ("\tpkgs/engine/grid.blood\n", "\tpkgs/engine/grid.blood pkgs/engine/refusal.blood\n", "Clocks: pkgs/engine/refusal.blood makes no refusal; its place in the list is out of date"),
+        ] {
+            assert RFT_LIST.contains(from)
+            let told = rft_told(RFT_LIST.replace(from, to))?
+            std.test.assert_eq(told, told.ends_with(end), true)
+        }
+        assert (try refusals(["--help"])) is .Err(e) && e.detail.contains("It is an alarm and no proof")
+    }
+}
+
+test "refusals: the list of this tree is up to date" {
+    provide { std.sys.SystemFs } {
+        // The tests of this package run in blood/.
+        let told = match (try refusals([".."])) { .Ok(told) => told, .Err(e) => e.detail.clone() }
+        std.test.assert_eq(told, told.starts_with("Checked "), true)
+    }
+}

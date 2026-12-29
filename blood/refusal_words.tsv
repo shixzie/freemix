@@ -1,0 +1,92 @@
+# The words that the daemon refuses with, and the pages that have a sentence for them.
+# `freemix-verify refusals` reads this list. It is an alarm, no proof; `freemix-verify refusals --help` says what it cannot see.
+# Fields are separated by tabs, words and files by spaces.
+#   dir      a folder of the daemon whose files are searched
+#   page     a page that is followed word by word: its functions with sentences, and the daemon files that answer its orders
+#   also     words that reach the page through a variable, and how
+#   general  words of these files that keep the general sentence of the page, and why
+#   table    a function with sentences of a page that is not followed word by word yet
+#   open     words that no page has a sentence for, and what the operator sees
+
+dir	pkgs/engine
+dir	pkgs/control
+dir	pkgs/live_replay
+dir	pkgs/server
+dir	pkgs/ingress
+dir	pkgs/switcher
+dir	apps/freemixd
+
+page	Clocks	apps/freemix-studio/clock_desk_words.blood:clock_page_reason apps/freemix-studio/clock_desk_words.blood:clock_page_refusal apps/freemix-studio/clock_desk_link.blood:clock_link_outcome	pkgs/engine/clip_grid.blood pkgs/engine/grid_play.blood pkgs/engine/tempo.blood pkgs/engine/production_clock.blood pkgs/engine/house_timecode.blood pkgs/control/production_clock.blood pkgs/control/production_clock_zone.blood pkgs/control/beat_launch.blood pkgs/control/cue_desk.blood
+also	Clocks	input_closed input_paused playlist_paused conflicting_takes	The trial of a launch (beat_launch.blood) passes on the word that the engine gives, in the field `target`.
+also	Clocks	input_locked	The padlock of the grid output: reject_input_locked in engine/refusal.blood.
+also	Clocks	invalid_list missing_input missing_stream missing_cue cue_loop script_unsupported not_a_slideshow invalid_delay	A launch of a cue asks cue_blocked(issue) in cue_desk.blood.
+general	Clocks	beat_arm grid_action grid_cell invalid_tempo	The page builds the order by the same limits, so it cannot send one that is refused for this.
+general	Clocks	grid_cue grid_stop	No way to meet it was found by reading; nothing the operator could do is known.
+general	Clocks	grid_rate	A pad's speed is checked by the page. Whether a rate of the show can be refused was not found out.
+general	Clocks	grid_reference	Answers the removal or replacement of an input, which the Clocks page does not send.
+general	Clocks	invalid_timecode live_authority clock_mismatch	Answers an order that the page does not send: the house timecode, a beat order outside the live service, a setup of another clock.
+general	Clocks	invalid_cue_command invalid_cue_query invalid_rate no_cue_on_standby nothing_held	Answers an order or a read of the Cues page. A launch always names its cue.
+
+page	Highlights	apps/freemix-studio/highlights_board_words.blood:hb_refusal apps/freemix-studio/highlights_board_words.blood:hb_reason	pkgs/live_replay/actions.blood pkgs/live_replay/disk.blood pkgs/live_replay/library.blood pkgs/live_replay/players.blood pkgs/live_replay/reel_clips.blood pkgs/live_replay/reel_edit.blood pkgs/live_replay/session.blood pkgs/live_replay/wire.blood
+also	Highlights	trims_leave_nothing dissolve_too_long replay_off replay_rule replay_settings	reel_code, replay_error_code and replay_refusal of live_replay choose the word by the kind of error.
+general	Highlights	reel_invalid	The sentence of the code says to check trims, angles and dissolves, which is what helps.
+general	Highlights	invalid_value	The page keeps names, trims, speeds and steps inside the limits before it sends.
+general	Highlights	replay_rule replay_settings	The word covers several rules at once, so no sentence would be true for all. The page sends no settings.
+general	Highlights	clip_place last_clip reel_exists ids_exhausted	Answers an edit of one clip or a new object; the page saves whole reels that are there.
+general	Highlights	event_on_deck marks_missing marks_reversed nothing_recorded media_missing media_gone playlist_end unknown_list	Answers marking, capturing or deleting events, or a playlist, for which the page has no button.
+general	Highlights	export_active export_ended export_exists unknown_export library_changed name_taken no_match no_music_directory unknown_bin unknown_music	Answers exports, bins, music or the undo of the replay library, for which the page has no button.
+
+table	apps/freemix-studio/scripts_page_words.blood:scripts_page_issue
+table	apps/freemix-studio/dsp_board_words.blood:dsp_board_reason
+table	apps/freemix-studio/list_board_words.blood:lb_reason
+table	apps/freemix-studio/titledesk.blood:title_desk_reason
+table	apps/freemix-studio/template_board_link.blood:tps_reason
+table	apps/freemix-studio/grade_board_session.blood:gbs_reason
+table	apps/freemix-studio/virtual_set_session.blood:vss_reason
+table	apps/freemix-studio/plugin_desk_words.blood:plugin_desk_reason
+table	apps/freemix-studio/cue_author_words.blood:ca_reason
+table	apps/freemix-studio/mixerdesk.blood:mixer_desk_reason
+table	apps/freemix-studio/channel_patch.blood:channel_patch_refused
+table	apps/freemix-studio/overlay_board_words.blood:ob_reason
+table	apps/freemix-studio/trigger_board_words.blood:tb_reason
+table	apps/freemix-studio/mic_board_words.blood:mic_board_reason
+table	apps/freemix-studio/scoreboard_desk_words.blood:score_page_reason
+table	apps/freemix-studio/intercom_page_words.blood:ir_issue
+table	pkgs/routing/cueboard.blood:cue_board_words
+table	pkgs/studio_admin/editor_session.blood:title_refusal_text
+table	pkgs/ui/browser_control.blood:browser_desk_reason
+table	pkgs/ui/station_desk.blood:station_answer
+
+open	invalid_lut	To be done, rare: the Grade page has no sentence.
+open	no_active_item	To be done, rare: the Lists page has no sentence.
+open	invalid_drawing invalid_piece	To be done, rare: the Title design page has no sentence for a drawing or a piece that is refused.
+open	duplicate_virtual_set_entry invalid_virtual_desk_command invalid_virtual_set scene_mismatch	To be done, rare: the Virtual set page shows the daemon's message, in English only.
+open	bounds_exceeded	To be done: no table of any page has it. Which page can make so large a change was not found out.
+open	cue_changed cue_refused not_a_media_list nothing_due seek_out_of_range unknown_media visual_changed	To be done: the Cues page has no sentence. GO, and "THEN FAILS", say only that the daemon refused.
+open	export_storage_full no_recordings session_unusable storage_full timecode_invalid unknown_session	To be done: the Highlights page does not capture; the Replay deck shows the daemon's message, in English only.
+open	syntax_error too_many_runs too_many_scripts undeclared_capability unknown_script unknown_script_run	To be done: the Scripts page has no sentence. It shows the word itself, without the line of the fault.
+open	too_many_bus_racks	To be done: the page Strip processing has no sentence for a ninth bus.
+open	invalid_animation_query invalid_design_query invalid_dsp_query invalid_grade_desk_query invalid_list_query invalid_mixer_query invalid_overlay_desk_query invalid_scene_query invalid_title_query invalid_virtual_desk_query unreadable_audio_routes unreadable_dsp	Answers a read, which the page or program builds itself.
+open	unreadable_grade unreadable_list unreadable_overlays unreadable_virtual_set	Answers a read, which the page or program builds itself.
+open	action_unsupported bad_mapping beat_authority blank_name camera_granted category_in_use clock_reference clock_unavailable custom_action_unsupported cycle_limit designs_too_large disabled	No table of sentences has it. Studio's status line and the command line show the daemon's own message, in English, and agents get the word. Not followed page by page.
+open	display_in_use dsp_changed duplicate_layer duplicate_name duplicate_output duplicate_scene duplicate_start empty_cycle empty_name empty_playlist entry_disabled history_conflict	No table of sentences has it. Studio's status line and the command line show the daemon's own message, in English, and agents get the word. Not followed page by page.
+open	history_ended history_only input_reference input_referenced invalid_board invalid_catalogue invalid_categories invalid_ceiling invalid_channel_map invalid_crop invalid_cue_list invalid_display	No table of sentences has it. Studio's status line and the command line show the daemon's own message, in English, and agents get the word. Not followed page by page.
+open	invalid_draw invalid_effect invalid_fade_duration invalid_fade_settings invalid_field_update invalid_geometry invalid_guides invalid_input_id invalid_key invalid_layer invalid_lifecycle_transition invalid_limit	No table of sentences has it. Studio's status line and the command line show the daemon's own message, in English, and agents get the word. Not followed page by page.
+open	invalid_look invalid_mark invalid_mask invalid_matte invalid_media invalid_mix invalid_mix_command invalid_modulation invalid_multiview invalid_operation invalid_order invalid_output_group	No table of sentences has it. Studio's status line and the command line show the daemon's own message, in English, and agents get the word. Not followed page by page.
+open	invalid_overlay_channel invalid_pin invalid_plugin_restart invalid_project invalid_replay invalid_return invalid_scene invalid_scene_edit invalid_scene_id invalid_scene_reference invalid_script_id invalid_script_name	No table of sentences has it. Studio's status line and the command line show the daemon's own message, in English, and agents get the word. Not followed page by page.
+open	invalid_script_source invalid_secondary_mix invalid_settings invalid_shortcut invalid_slot invalid_start invalid_template invalid_title_command invalid_visual_parameter layer_animated layer_grade_limit layer_graded	No table of sentences has it. Studio's status line and the command line show the daemon's own message, in English, and agents get the word. Not followed page by page.
+open	layer_in_virtual_set layer_mismatch layer_reference main_busy mask_outside media_list_operation media_list_settings missing_replay_grant mix_minus_reference movie_not_ready movie_reloading movie_unavailable	No table of sentences has it. Studio's status line and the command line show the daemon's own message, in English, and agents get the word. Not followed page by page.
+open	multiview_reference name_too_long no_accepted_items no_inputs no_next_entry no_preview no_previous_entry no_scene_input not_a_list_edit not_admitted not_due not_history	No table of sentences has it. Studio's status line and the command line show the daemon's own message, in English, and agents get the word. Not followed page by page.
+open	not_in_batch not_on_air not_paused not_playing not_replaceable not_virtual nothing_to_redo nothing_to_undo output_reference outputs_unknown overlay_not_on playlist_frame	No table of sentences has it. Studio's status line and the command line show the daemon's own message, in English, and agents get the word. Not followed page by page.
+open	playlist_media playlist_navigation playlist_running playlist_start rate_out_of_range refused replay_feedback replay_reference return_stale run_ids_exhausted runtime_unsupported saved_cue_list	No table of sentences has it. Studio's status line and the command line show the daemon's own message, in English, and agents get the word. Not followed page by page.
+open	scene_animated scene_graded scene_has_virtual_set scene_on_air scope_unsupported script_run_ended secondary_mix_reference settings_do_not_fit_source shortcut_reference source_cycle source_granted speed_out_of_range	No table of sentences has it. Studio's status line and the command line show the daemon's own message, in English, and agents get the word. Not followed page by page.
+open	stale_advance stale_field stale_take start_over stinger_slot take_limit timecode_reference timed_entry title_not_animated too_many_elements too_many_enabled_layers too_many_fields	No table of sentences has it. Studio's status line and the command line show the daemon's own message, in English, and agents get the word. Not followed page by page.
+open	too_many_inputs too_many_layers too_many_modulations too_many_players too_many_scenes too_many_starts trigger_reference unclassified_action unknown_category unknown_playlist_entry unknown_preset unknown_start	No table of sentences has it. Studio's status line and the command line show the daemon's own message, in English, and agents get the word. Not followed page by page.
+open	unknown_stream_target unsaved_cue wait_is_not_an_action zero_duration	No table of sentences has it. Studio's status line and the command line show the daemon's own message, in English, and agents get the word. Not followed page by page.
+open	authority_required empty_plan handshake_required invalid_heartbeat invalid_principal invalid_recorder_slot invalid_route invalid_session invalid_step invalid_stream_target invalid_transaction local_only	Only a program meets it: a wrong identifier, an order that this connection does not take, or a message out of turn.
+open	missing_overlay_source needs_plan needs_server not_an_edit paged_unsupported playlist_edit preview_feed_unsupported program_feed_unsupported reel_unsupported replay_event_operation_unsupported replay_speed_unsupported script_position_unsupported	Only a program meets it: a wrong identifier, an order that this connection does not take, or a message out of turn.
+open	typed_source unexpected_message unsupported	Only a program meets it: a wrong identifier, an order that this connection does not take, or a message out of turn.
+open	invalid_animation invalid_animation_change no_such_color no_such_grade too_many_keys unknown_owner unknown_target unknown_track unsupported_animation	The Animation page shows the daemon's message, in English only.
+open	capability_not_permitted	The Scripts page has a sentence for it in its link, not in its table (scripts_page_link.blood).
+open	trials_busy	The Scripts page shows the daemon's message for a trial.
+open	deadline_exceeded	The camera panel has a sentence for it; it reads the code of the refusal.

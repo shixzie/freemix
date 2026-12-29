@@ -6,6 +6,7 @@ From `blood/`:
 blood build --db "$TMPDIR/freemix-verify-db" freemix_verify.main -o "$TMPDIR/freemix-verify"
 "$TMPDIR/freemix-verify" check ..
 "$TMPDIR/freemix-verify" deps ..
+"$TMPDIR/freemix-verify" refusals ..
 "$TMPDIR/freemix-verify" climb .. > "$TMPDIR/freemix-climb.html"
 "$TMPDIR/freemix-verify" run .. "$TMPDIR/freemix-evidence-db" SW-012 AU-002
 ```
@@ -36,6 +37,16 @@ each command to ten minutes and 4 MiB of output.
 Use a trusted checkout and toolchain: selected tests execute local code and
 can exercise FFmpeg, temporary files and loopback sockets. Exit codes: 0
 success, 1 validation or execution failure, 2 usage error.
+
+`refusals` compares the words that the daemon refuses with to the words for
+which a page has a sentence, by the list `blood/refusal_words.tsv`, whose head
+explains its lines. It fails for a word of a followed page without a sentence
+or a reason to stay general, for a word that belongs to no page, and for a line
+that is out of date. When it names a word, write the sentence and its test on
+the page, or a line with the reason. It is an alarm and no proof: it does not
+see a word that comes out of a variable, a refusal that arrives through `?`
+from a file the list does not name, or a page that never reads the field. The
+test per page, which sends the refusal as the daemon builds it, stays needed.
 
 `blood/features.toml` is the product contract: one row per feature, and the
 owners and profiles that rows may name. Each `[[features]]` in

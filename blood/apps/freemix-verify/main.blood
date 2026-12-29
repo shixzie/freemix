@@ -60,9 +60,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     if mode == "studio-bundle" { return studio_bundle(args[1..]) }
     if mode == "catalogs" { return finish(try catalogs(args[1..])) }
+    if mode == "refusals" { return finish(try refusals(args[1..])) }
     if (mode == "run" && (args.len() < 4 || args.len() > 19)) ||
         (mode != "run" && (args.len() > 2 || (mode != "check" && mode != "matrix" && mode != "deps" && mode != "climb"))) {
-        std.sys.Stdio.eprintln("usage: freemix-verify [check|matrix|deps|climb] [repository-root]\n       freemix-verify run repository-root absolute-db-path FEATURE-ID... (1 to 16)\n       freemix-verify studio-bundle (without options, shows its usage)\n       freemix-verify catalogs export|check DIR [repository-root]")
+        std.sys.Stdio.eprintln("usage: freemix-verify [check|matrix|deps|climb] [repository-root]\n       freemix-verify run repository-root absolute-db-path FEATURE-ID... (1 to 16)\n       freemix-verify studio-bundle (without options, shows its usage)\n       freemix-verify catalogs export|check DIR [repository-root]\n       freemix-verify refusals [repository-root]")
         return 2
     }
     let root = args.get_cloned(1) ?? "."

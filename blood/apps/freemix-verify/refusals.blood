@@ -1,0 +1,190 @@
+namespace freemix_verify
+
+// `freemix-verify refusals [ROOT]` compares the words that the daemon refuses
+// with to the words for which a page has a sentence, by blood/refusal_words.tsv.
+// It is an alarm for a word that nobody thought of. It is no proof that a page
+// says the right thing: each word needs a test on its page.
+
+priv const REFUSALS_LIST: str = "blood/refusal_words.tsv"
+
+priv const REFUSALS_USAGE: str = r#"usage: freemix-verify refusals [repository-root]
+
+Reads blood/refusal_words.tsv and the source, and fails for
+  - a word that the daemon files of a page make, that has no sentence there and is not listed as general;
+  - a word made anywhere in the daemon that no page has and that is not listed as open;
+  - a line of the list that is out of date or gives no reason.
+
+It is an alarm and no proof. It does NOT see
+  - a word that comes out of a variable, as in cue_blocked(issue), why.token() or "${field}_in_use":
+    the list names those by hand, in its `also` lines;
+  - a refusal that reaches a page through `?` from a file that the page's line does not name;
+  - a file that began to answer a page's orders after the line was written;
+  - whether the page reads the field at all, and whether its sentence is right.
+Only a test of the page that sends the refusal as the daemon builds it shows that.
+"#
+
+priv struct RefusalPage { name: str, tables: Vec<str>, files: Vec<str> }
+
+/// A line of the list that lets words be: `page` is "" for an open one. `used` counts what it still explains.
+priv struct RefusalLeft { page: str, word: str, line: u64, used: bool = false }
+
+priv struct RefusalList {
+    dirs: Vec<str> = []
+    pages: Vec<RefusalPage> = []
+    tables: Vec<str> = []
+    /// Page, words: made through a variable.
+    also: Vec<(str, Vec<str>)> = []
+    left: Vec<RefusalLeft> = []
+}
+
+priv struct RefusalSource { path: str, words: Vec<(str, u64)> }
+
+priv fn refusal_list(text: str) -> RefusalList fails { Invalid } {
+    let out = RefusalList {}
+    let line: u64 = 0
+    for row in text.split("\n") {
+        line += 1
+        if !row.is_empty() && !row.starts_with("#") { refusal_row(mut out, row.split("\t"), line)? }
+    }
+    move out
+}
+
+/// One line of the list, as its head explains it.
+priv fn refusal_row(mut list: RefusalList, c: Vec<str>, line: u64) fails { Invalid } {
+    if c.any { cell => cell.trim().is_empty() } { fail Invalid { detail: "${REFUSALS_LIST}:${line}: an empty field" } }
+    let named = list.pages.any { p => c.len() > 1 && p.name == c[1] }
+    match c[0] {
+        "dir" if c.len() == 2 => list.dirs.push(c[1].clone()),
+        "table" if c.len() == 2 => list.tables.push(c[1].clone()),
+        "page" if c.len() == 4 && !named => list.pages.push(RefusalPage { name: c[1].clone(), tables: refusal_cells(c[2]), files: refusal_cells(c[3]) }),
+        "also" if c.len() == 4 && named => list.also.push((c[1].clone(), refusal_cells(c[2]))),
+        "general" if c.len() == 4 && named => refusal_leave(mut list, c[1], refusal_cells(c[2]), line)?,
+        "open" if c.len() == 3 => refusal_leave(mut list, "", refusal_cells(c[1]), line)?,
+        _ => fail Invalid { detail: "${REFUSALS_LIST}:${line}: not a line of this list, or its page is not named before it" },
+    }
+}
+
+priv fn refusal_cells(cell: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in cell.split(" ") { if !part.is_empty() { out.push(part.clone()) } }
+    out
+}
+
+priv fn refusal_leave(mut list: RefusalList, page: str, words: Vec<str>, line: u64) fails { Invalid } {
+    for word in words {
+        let twice = list.left.any { l => l.page == page && l.word == word }
+        if twice { fail Invalid { detail: "${REFUSALS_LIST}:${line}: ${word} stands there twice" } }
+        list.left.push(RefusalLeft { page: page.clone(), word: word.clone(), line })
+    }
+}
+
+/// The words that these functions, each `FILE:NAME`, have a sentence for.
+priv fn refusal_sentences(root: str, tables: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { Invalid } {
+    let out: Vec<str> = []
+    for table in tables {
+        let parts = table.split(":")
+        if parts.len() != 2 { fail Invalid { detail: "${REFUSALS_LIST}: ${table} is not FILE:FUNCTION" } }
+        let .Some(words) = freemix.catalog.refusal_arms(read("${root}/blood/${parts[0]}")?, parts[1]) else {
+            fail Invalid { detail: "${REFUSALS_LIST}: there is no function ${table}" }
+        }
+        for word in words { if !out.contains(word) { out.push(word.clone()) } }
+    }
+    out
+}
+
+priv fn refusal_sources(root: str, dirs: Vec<str>) -> Vec<RefusalSource> needs { std.sys.Fs } fails { Invalid } {
+    let files: Vec<(str, str)> = []
+    let makers: Vec<freemix.catalog.RefusalMaker> = []
+    for dir in dirs {
+        let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${root}/blood/${dir}")
+        let .Some(rows) = listed else { fail Invalid { detail: "cannot list ${root}/blood/${dir}" } }
+        for row in rows {
+            if row.name == ".blood" || !row.name.ends_with(".blood") || row.name.ends_with("_tests.blood") || row.name == "package.blood" { continue }
+            let text = read("${root}/blood/${dir}/${row.name}")?
+            for maker in freemix.catalog.refusal_makers(text) { if !makers.contains(maker) { makers.push(maker.clone()) } }
+            files.push(("${dir}/${row.name}", text))
+        }
+    }
+    let out: Vec<RefusalSource> = []
+    for file in files {
+        let words = freemix.catalog.refusal_words(file.1, makers.view_of())
+        if !words.is_empty() { out.push(RefusalSource { path: file.0.clone(), words }) }
+    }
+    out
+}
+
+/// Whether the list lets this word be, on this page or, for "", anywhere.
+priv fn refusal_left(mut list: RefusalList, page: str, word: str) -> bool {
+    for i in 0..list.left.len() {
+        if list.left[i].page == page && list.left[i].word == word {
+            list.left[i].used = true
+            return true
+        }
+    }
+    false
+}
+
+/// Each word that can answer the orders of this page, once, and where it is made.
+priv fn refusal_made(list: RefusalList, page: RefusalPage, sources: Vec<RefusalSource>, mut bad: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for path in page.files {
+        let .Some(at) = refusal_place(sources, path) else {
+            bad.push("${page.name}: ${path} makes no refusal; its place in the list is out of date")
+            continue
+        }
+        for row in sources[at].words { refusal_once(mut out, row.0, "${path}:${row.1}") }
+    }
+    for row in list.also {
+        if row.0 != page.name { continue }
+        for word in row.1 { refusal_once(mut out, word, REFUSALS_LIST) }
+    }
+    out
+}
+
+priv fn refusal_once(mut out: Vec<(str, str)>, word: str, place: str) {
+    if !(out.any { row => row.0 == word }) { out.push((word.clone(), place.clone())) }
+}
+
+/// What is wrong, one line each, and what was looked at.
+priv fn refusal_problems(root: str, mut list: RefusalList) -> (Vec<str>, str) needs { std.sys.Fs } fails { Invalid } {
+    let bad: Vec<str> = []
+    let sources = refusal_sources(root, list.dirs)?
+    // Words that some page has, or that a page's own check has judged.
+    let known = refusal_sentences(root, list.tables)?
+    let pages = list.pages.clone()
+    for page in pages {
+        let said = refusal_sentences(root, page.tables)?
+        for (word, place) in refusal_made(list, page, sources, mut bad) {
+            if !said.contains(word) && !refusal_left(mut list, page.name, word) {
+                bad.push("${page.name}: `${word}` (${place}) has no sentence and no reason to stay general")
+            }
+            known.push(word)
+        }
+        for word in said { known.push(word.clone()) }
+    }
+    let all: Vec<(str, str)> = []
+    for source in sources { for row in source.words { refusal_once(mut all, row.0, "${source.path}:${row.1}") } }
+    for row in all {
+        if !known.contains(row.0) && !refusal_left(mut list, "", row.0) { bad.push("`${row.0}` (${row.1}) belongs to no page") }
+    }
+    for l in list.left {
+        if !l.used { bad.push("${REFUSALS_LIST}:${l.line}: `${l.word}` is not made there any more, or has a sentence now") }
+    }
+    let open = list.left.filter { l => l.page.is_empty() }.len()
+    let general = list.left.len() - open
+    (bad, "Checked ${all.len()} refusal words of ${sources.len()} files: ${pages.len()} pages followed, ${general} words general there, ${open} open.\n")
+}
+
+priv fn refusal_place(sources: Vec<RefusalSource>, path: str) -> Option<u64> {
+    for i in 0..sources.len() { if sources[i].path == path { return .Some(i) } }
+    .None
+}
+
+priv fn refusals(args: [str]) -> str needs { std.sys.Fs } fails { Invalid } {
+    if args.len > 1 || (args.len == 1 && args[0].starts_with("-")) { fail Invalid { detail: REFUSALS_USAGE.clone() } }
+    let root = if args.len == 1 { args[0].clone() } else { "." }
+    let list = refusal_list(read("${root}/${REFUSALS_LIST}")?)?
+    let (bad, told) = refusal_problems(root, mut list)?
+    if !bad.is_empty() { fail Invalid { detail: "${bad.len()} refusal words need a look (freemix-verify refusals --help):\n${std.text.join(bad, "\n")}" } }
+    told
+}
