@@ -434,6 +434,16 @@ test "lighting desks: an answer that cannot be sent is not counted, and is told 
                 lighting_answer(mut plan.ports[1], at + 250)
                 assert std.sys.Stdio.Capture.stderr_text()? == "${first}${second}${first}"
             }
+            // A question for universes 81 to 91 only has no answer, so it does not say that the way is free.
+            let elsewhere: Vec<u8> = [65, 114, 116, 45, 78, 101, 116, 0, 0, 0x20, 0, 14, 0x20, 0, 0, 90, 0, 80]
+            let tries = OscWire.view().3
+            assert lighting_asked(mut plan.ports[1], dk_at(2, 6_454), elsewhere, 13_000)
+            lighting_answer(mut plan.ports[1], 13_250)
+            assert OscWire.view().3 == tries
+            assert lighting_asked(mut plan.ports[1], dk_at(2, 6_454), poll, 15_000)
+            lighting_answer(mut plan.ports[1], 15_250)
+            assert OscWire.view().3 == tries + 2
+            assert std.sys.Stdio.Capture.stderr_text()? == "${first}${second}${first}"
         }
     }
 }

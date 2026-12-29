@@ -227,7 +227,8 @@ priv fn lighting_answer(mut port: LightingPort, now_ms: u64) needs { std.sys.Net
         let to = std.sys.SocketAddr.V4 { ip: port.callers[i].ip, port: port.bind.port() }
         let replies = lighting_replies(port, port.callers[i])
         let fd = std.os.from_raw(raw)
-        let all_left = true
+        // A desk that asks for universes we do not have gets no answer, and that proves nothing.
+        let all_left = !replies.is_empty()
         for bytes in replies {
             match (try std.sys.Net.send_to(fd, to, bytes.view_of())) {
                 .Ok(_) => { port.answered += 1 }
