@@ -21,7 +21,7 @@ priv fn ccr_hint(code: str, field: str, word: str) -> freemix.ui.GuideText needs
 test "clock clips: each reason of the clip grid and the live tempo is said with what to do next" {
     // The codes, fields and words of engine/clip_grid.blood, grid_play.blood, tempo.blood and control/production_clock.blood.
     for (code, field, word, en, es) in [
-        ("conflict", "input", "input_locked", "This input's padlock is closed.", "El candado de esta entrada está cerrado."),
+        ("conflict", "input", "input_locked", "The input that shows the clip grid is padlocked. Open its padlock first.", "La entrada que muestra la cuadrícula de clips tiene el candado cerrado. Ábrelo antes."),
         ("invalid_command", "output", "grid_output", "The output of the clip grid must be a colour input. Choose another input.", "La salida de la cuadrícula de clips debe ser una entrada de color. Elige otra entrada."),
         ("invalid_command", "input", "grid_source", "A pad cannot play this kind of input, such as a scene, a replay, a media list or a growing file. Choose another.", "Esta entrada no sirve aquí, como una escena, una repetición, una lista o un archivo que aún crece. Elige otra."),
         ("conflict", "clip_grid", "playing_pad", "This is playing. Stop its layer first, for example with stop 1.", "Esto se está reproduciendo. Detén antes su capa, por ejemplo con stop 1."),

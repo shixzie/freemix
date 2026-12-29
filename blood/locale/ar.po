@@ -10605,7 +10605,7 @@ msgstr "نسخة Chromium هذه snap، ولا يمكن أن تعمل بالطر
 
 msgctxt "cli.c7a3a4925a59"
 msgid "keys on lets the telephone keys of an invited caller set off the armed triggers of the caller's input, until the"
-msgstr "يسمح keys on لمفاتيح هاتف المتصل المدعوّ بتشغيل المشغّلات المسلّحة لمدخله، حتى"
+msgstr "يسمح keys on لمفاتيح هاتف المتصل المدعوّ بتشغيل المشغّلات المهيّأة لمدخله، حتى"
 
 msgctxt "cli.6625c39af3ca"
 msgid "call ends. It is off for every new call. A caller who was not invited needs keys CALL anyone."
@@ -12901,7 +12901,7 @@ msgstr "متابعة"
 
 msgctxt "studio.d5cb968264a5.edbadf"
 msgid "Arm"
-msgstr "تسليح"
+msgstr "تهيئة"
 
 msgctxt "studio.19766ed6ccb2"
 msgid "Cancel"
@@ -12957,11 +12957,11 @@ msgstr "استأنف من النبضة التي توقفت عندها."
 
 msgctxt "studio.f85941acecd5"
 msgid "Arm a cut, fade, cue or clip for the next beat, bar or phrase."
-msgstr "سلّح قطعًا أو تلاشيًا أو إشارة أو مقطعًا للنبضة أو المازورة أو الجملة التالية."
+msgstr "هيّئ قطعًا أو تلاشيًا أو إشارة أو مقطعًا للنبضة أو المازورة أو الجملة التالية."
 
 msgctxt "studio.b4491dbc7aef"
 msgid "Disarm the pending launch."
-msgstr "ألغِ تسليح الإطلاق المعلّق."
+msgstr "ألغِ تهيئة الإطلاق المعلّق."
 
 msgctxt "studio.0db79e63c517"
 msgid "playing"
@@ -13017,7 +13017,7 @@ msgstr "أدخل beat أو bar أو phrase ثم cut أو fade FRAMES أو cue LI
 
 msgctxt "studio.a0b239baf5e4"
 msgid "Armed {name} · frame {scheduled_frame}"
-msgstr "تم تسليح {name} · الإطار {scheduled_frame}"
+msgstr "تمت تهيئة {name} · الإطار {scheduled_frame}"
 
 msgctxt "studio.d9c8479b5d56"
 msgid "Last {name} · {state} · frame {frame}"
@@ -15157,7 +15157,7 @@ msgstr "أُطلقت الإشارة."
 
 msgctxt "studio.797d47bdd114"
 msgid "Cue armed."
-msgstr "سُلّحت الإشارة."
+msgstr "هُيّئت الإشارة."
 
 msgctxt "studio.727a0e534222"
 msgid "Stopped. Program stays as it is."
@@ -15201,7 +15201,7 @@ msgstr "في الانتظار"
 
 msgctxt "studio.dc083dbe056a"
 msgid "armed"
-msgstr "مسلّحة"
+msgstr "مهيّأة"
 
 msgctxt "studio.b4dc66dde806.f7f5a5"
 msgid "off"
@@ -15221,7 +15221,7 @@ msgstr "لم تُحدّد إشارة. اضغط رقمًا لاختيار إشا�
 
 msgctxt "studio.c209de1b3895"
 msgid "Press Stop again to drop the waiting steps, the armed cue and held timers."
-msgstr "اضغط «إيقاف» مرة أخرى لإلغاء الخطوات المنتظرة والإشارة المسلّحة والمؤقتات الموقوفة مؤقتًا."
+msgstr "اضغط «إيقاف» مرة أخرى لإلغاء الخطوات المنتظرة والإشارة المهيّأة والمؤقتات الموقوفة مؤقتًا."
 
 msgctxt "studio.23b4128dc781"
 msgid "Press Reset again to start the list over and drop its timers."
@@ -15249,7 +15249,7 @@ msgstr "مدخل الإشارات التي تستخدم المدخل المحد�
 
 msgctxt "studio.bafcda334472"
 msgid "Sent with GO and Arm when the cue uses the selected input."
-msgstr "يُرسل مع GO و«تسليح» عندما تستخدم الإشارة المدخل المحدد."
+msgstr "يُرسل مع GO و«تهيئة» عندما تستخدم الإشارة المدخل المحدد."
 
 msgctxt "studio.146e4dc6f727"
 msgid "Fire the cue on standby."
@@ -15273,7 +15273,7 @@ msgstr "أطلق الإشارة المستعدّة بعد هذه المدة."
 
 msgctxt "studio.dea16a42c493.2c5963"
 msgid "Seconds until the armed cue fires"
-msgstr "الثواني المتبقية حتى إطلاق الإشارة المسلّحة"
+msgstr "الثواني المتبقية حتى إطلاق الإشارة المهيّأة"
 
 msgctxt "studio.3767e2077f4c"
 msgid "0.001 to 86400 seconds."
@@ -15285,11 +15285,11 @@ msgstr "شغّل المؤقتات الموقوفة مؤقتًا. قد تُنفّ
 
 msgctxt "studio.b89b702fb09a"
 msgid "Stop the waiting step and the armed cue where they are."
-msgstr "أوقف الخطوة المنتظرة والإشارة المسلّحة عند موضعهما الحالي."
+msgstr "أوقف الخطوة المنتظرة والإشارة المهيّأة عند موضعهما الحالي."
 
 msgctxt "studio.7a231fc90b48.1ad9a5"
 msgid "Press twice. Drops waiting steps, the armed cue and held timers."
-msgstr "اضغط مرتين. يلغي الخطوات المنتظرة والإشارة المسلّحة والمؤقتات الموقوفة مؤقتًا."
+msgstr "اضغط مرتين. يلغي الخطوات المنتظرة والإشارة المهيّأة والمؤقتات الموقوفة مؤقتًا."
 
 msgctxt "studio.4be17ab5b375.2f9ce1"
 msgid "Press twice. Starts the list over."
@@ -20665,7 +20665,7 @@ msgstr "بدء قائمة التشغيل"
 
 msgctxt "studio.f56c8fc1c5eb"
 msgid "Starts now, or arms the chosen start time."
-msgstr "يبدأ الآن أو يسلّح البدء للموعد المحدد."
+msgstr "يبدأ الآن أو يهيّئ البدء للموعد المحدد."
 
 msgctxt "studio.31c150c06146"
 msgid "Pause or resume playlist"
@@ -20705,7 +20705,7 @@ msgstr "إيقاف قائمة التشغيل"
 
 msgctxt "studio.e34ecfea626a"
 msgid "Stops or disarms the list. Program keeps its picture."
-msgstr "يوقف القائمة أو يلغي تسليحها. يحتفظ البرنامج بصورته."
+msgstr "يوقف القائمة أو يلغي تهيئتها. يحتفظ البرنامج بصورته."
 
 msgctxt "studio.e5e18267c198"
 msgid "Save entry"
@@ -21545,7 +21545,7 @@ msgstr "يطلق الإشارة المستعدّة ويلغي الخطوات ا�
 
 msgctxt "studio.11450406c4c5"
 msgid "Arm cue"
-msgstr "تسليح الإشارة"
+msgstr "تهيئة الإشارة"
 
 msgctxt "studio.2a2e6be6fdc5"
 msgid "Fires the cue on standby after the time on the right."
@@ -21581,7 +21581,7 @@ msgstr "إيقاف قائمة الإشارات"
 
 msgctxt "studio.7a231fc90b48.b97c9b"
 msgid "Press twice. Drops waiting steps, the armed cue and held timers."
-msgstr "اضغط مرتين. يلغي الخطوات المنتظرة والإشارة المسلّحة والمؤقتات الموقوفة مؤقتًا."
+msgstr "اضغط مرتين. يلغي الخطوات المنتظرة والإشارة المهيّأة والمؤقتات الموقوفة مؤقتًا."
 
 msgctxt "studio.e053aa5b0902"
 msgid "Reset cue list"
@@ -21605,7 +21605,7 @@ msgstr "تعليق مؤقتات الإشارات"
 
 msgctxt "studio.a168071cc047"
 msgid "Stops the waiting step and the armed cue where they are, until you confirm."
-msgstr "يوقف الخطوة المنتظرة والإشارة المسلّحة عند موضعهما الحالي حتى تؤكّد."
+msgstr "يوقف الخطوة المنتظرة والإشارة المهيّأة عند موضعهما الحالي حتى تؤكّد."
 
 msgctxt "studio.9ea3249effd4"
 msgid "Shows the cues before."
@@ -22553,11 +22553,11 @@ msgstr "مدخل الإشارات التي تستخدم المدخل المحد�
 
 msgctxt "studio.525616880abd"
 msgid "GO and Arm send it when the cue needs it."
-msgstr "يرسله GO و«تسليح» عندما تحتاجه الإشارة."
+msgstr "يرسله GO و«تهيئة» عندما تحتاجه الإشارة."
 
 msgctxt "studio.dea16a42c493.ac7a1c"
 msgid "Seconds until the armed cue fires"
-msgstr "الثواني المتبقية حتى إطلاق الإشارة المسلّحة"
+msgstr "الثواني المتبقية حتى إطلاق الإشارة المهيّأة"
 
 msgctxt "studio.e9fae1ad7041"
 msgid "0.001 to 86400."
@@ -22905,7 +22905,7 @@ msgstr "تخطّي"
 
 msgctxt "studio.d5cb968264a5.152b08"
 msgid "Arm"
-msgstr "تسليح"
+msgstr "تهيئة"
 
 msgctxt "studio.c64c6d14adb0"
 msgid "Confirm timers"
@@ -36553,7 +36553,7 @@ msgstr "اختر فيديو أو صورة ثابتة أو عنوانًا أو م
 
 msgctxt "studio.4aa51e030c92"
 msgid "Arm the slot before taking it."
-msgstr "سلّح الخانة قبل إخراجها على الهواء."
+msgstr "هيّئ الخانة قبل إخراجها على الهواء."
 
 msgctxt "studio.83c8fa5b85f8"
 msgid "Swap at this frame, starting at zero."
@@ -36669,7 +36669,7 @@ msgstr "إطلاق GO"
 
 msgctxt "studio.836020bcecb6"
 msgid "Arm Cue"
-msgstr "تسليح الإشارة"
+msgstr "تهيئة الإشارة"
 
 msgctxt "studio.0a30caace8b5"
 msgid "Put Chosen Cue on Standby"
@@ -37961,15 +37961,15 @@ msgstr "لا يمكن إطلاق هذا على نبضة الآن. راجعه أ�
 
 msgctxt "studio.8328496d531f"
 msgid "Your rights changed before this was armed. If your role allows it again, arm it again."
-msgstr "تغيّرت صلاحياتك قبل تسليح هذا. إذا سمح دورك بذلك مجددًا، فسلّحه مرة أخرى."
+msgstr "تغيّرت صلاحياتك قبل تهيئة هذا. إذا سمح دورك بذلك مجددًا، فهيّئه مرة أخرى."
 
 msgctxt "studio.3b8473e6563e"
 msgid "A transition, overlay or title is still moving. Finish it or wait, then press Arm again."
-msgstr "لا يزال هناك انتقال أو طبقة أو عنوان في حالة حركة. أنهِه أو انتظر، ثم اضغط تسليح مرة أخرى."
+msgstr "لا يزال هناك انتقال أو طبقة أو عنوان في حالة حركة. أنهِه أو انتظر، ثم اضغط «تهيئة» مرة أخرى."
 
 msgctxt "studio.e701c5f6e7ed"
 msgid "The beat passed or the tempo changed before this was armed. Arm it again."
-msgstr "مرّت النبضة أو تغيّر الإيقاع قبل تسليح هذا. سلّحه مرة أخرى."
+msgstr "مرّت النبضة أو تغيّر الإيقاع قبل تهيئة هذا. هيّئه مرة أخرى."
 
 msgctxt "studio.af760c5a4c5e"
 msgid "No launch is pending any more. The line “Last” says how it ended."
@@ -37993,11 +37993,11 @@ msgstr "تعمل هذه الإشارة على المدخل المحدد، ولا
 
 msgctxt "studio.f1f232421d33"
 msgid "An input that this needs is closed. Open it, then press Arm again."
-msgstr "هناك مدخل مغلق يحتاج إليه هذا. افتحه، ثم اضغط تسليح مرة أخرى."
+msgstr "هناك مدخل مغلق يحتاج إليه هذا. افتحه، ثم اضغط «تهيئة» مرة أخرى."
 
 msgctxt "studio.b67b23bd6ff1"
 msgid "The input to restart is paused. Resume it, then press Arm again."
-msgstr "المدخل المطلوب إعادة تشغيله متوقف مؤقتًا. استأنفه، ثم اضغط تسليح مرة أخرى."
+msgstr "المدخل المطلوب إعادة تشغيله متوقف مؤقتًا. استأنفه، ثم اضغط «تهيئة» مرة أخرى."
 
 msgctxt "studio.2f4b6123173c"
 msgid "The movie belongs to the playlist, which is paused. Resume the playlist first."
@@ -38114,3 +38114,7 @@ msgstr "يجري الآن تغيير آخر في الإعادة. انتظر لح
 msgctxt "studio.1b6c3eb10f8d"
 msgid "The server could not write its replay files. Check its disk."
 msgstr "لم يتمكن الخادم من كتابة ملفات الإعادة. افحص القرص لديه."
+
+msgctxt "studio.af0f3539156b"
+msgid "The input that shows the clip grid is padlocked. Open its padlock first."
+msgstr "المدخل الذي يعرض شبكة المقاطع مقفل. افتح قفله أولًا."

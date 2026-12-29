@@ -541,6 +541,19 @@ class Reading(unittest.TestCase):
         names = {s["name"] for s in plan.change(TREE, ["locale/ar.po"], plan.pipeline("change"))[0]}
         self.assertLessEqual({"catalogs_smoke.sh", "cli_languages_smoke.sh", "tests"}, names)
 
+    def test_the_alarm_for_refusal_words_runs_when_anything_that_it_reads_changes(self):
+        read = {"refusal_words.tsv"}
+        with open(os.path.join(TREE, "refusal_words.tsv"), encoding="utf-8") as file:
+            for cells in (l.rstrip("\n").split("\t") for l in file):
+                if cells[0] == "dir":
+                    read.add(cells[1] + "/new.blood")
+                if cells[0] in ("page", "table"):
+                    read |= {t.split(":")[0] for t in cells[2 if cells[0] == "page" else 1].split()}
+        self.assertGreater(len(read), 20)
+        for file in sorted(read):
+            steps = plan.change(TREE, [file], plan.pipeline("change"))[0]
+            self.assertIn("apps/freemix-verify", [m for s in steps for m in s.get("members", [])], file)
+
     def test_the_judges_of_the_switcher_scripts_refuse_made_up_faults(self):
         for name in ("surface_parity.py", "overlay_outputs.py", "multiview_walls.py", "wall_load.py"):
             r = subprocess.run([sys.executable, "-B", "tools/e2e/" + name, "--self-test"], cwd=TREE, env=dict(os.environ, FM_BIN="-", FM_WORK="-"), capture_output=True, text=True)

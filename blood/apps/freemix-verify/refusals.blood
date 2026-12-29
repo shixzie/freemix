@@ -14,6 +14,9 @@ Reads blood/refusal_words.tsv and the source, and fails for
   - a word made anywhere in the daemon that no page has and that is not listed as open;
   - a line of the list that is out of date or gives no reason.
 
+The last line counts the open words: "to be done" for a page that needs a sentence, "not judged" for a
+word that nobody has looked at. Both numbers should fall.
+
 It is an alarm and no proof. It does NOT see
   - a word that comes out of a variable, as in cue_blocked(issue), why.token() or "${field}_in_use":
     the list names those by hand, in its `also` lines;
@@ -26,7 +29,7 @@ Only a test of the page that sends the refusal as the daemon builds it shows tha
 priv struct RefusalPage { name: str, tables: Vec<str>, files: Vec<str> }
 
 /// A line of the list that lets words be: `page` is "" for an open one. `used` counts what it still explains.
-priv struct RefusalLeft { page: str, word: str, line: u64, used: bool = false }
+priv struct RefusalLeft { page: str, word: str, why: str, line: u64, used: bool = false }
 
 priv struct RefusalList {
     dirs: Vec<str> = []
@@ -58,8 +61,8 @@ priv fn refusal_row(mut list: RefusalList, c: Vec<str>, line: u64) fails { Inval
         "table" if c.len() == 2 => list.tables.push(c[1].clone()),
         "page" if c.len() == 4 && !named => list.pages.push(RefusalPage { name: c[1].clone(), tables: refusal_cells(c[2]), files: refusal_cells(c[3]) }),
         "also" if c.len() == 4 && named => list.also.push((c[1].clone(), refusal_cells(c[2]))),
-        "general" if c.len() == 4 && named => refusal_leave(mut list, c[1], refusal_cells(c[2]), line)?,
-        "open" if c.len() == 3 => refusal_leave(mut list, "", refusal_cells(c[1]), line)?,
+        "general" if c.len() == 4 && named => refusal_leave(mut list, c[1], refusal_cells(c[2]), c[3], line)?,
+        "open" if c.len() == 3 => refusal_leave(mut list, "", refusal_cells(c[1]), c[2], line)?,
         _ => fail Invalid { detail: "${REFUSALS_LIST}:${line}: not a line of this list, or its page is not named before it" },
     }
 }
@@ -70,11 +73,11 @@ priv fn refusal_cells(cell: str) -> Vec<str> {
     out
 }
 
-priv fn refusal_leave(mut list: RefusalList, page: str, words: Vec<str>, line: u64) fails { Invalid } {
+priv fn refusal_leave(mut list: RefusalList, page: str, words: Vec<str>, why: str, line: u64) fails { Invalid } {
     for word in words {
         let twice = list.left.any { l => l.page == page && l.word == word }
         if twice { fail Invalid { detail: "${REFUSALS_LIST}:${line}: ${word} stands there twice" } }
-        list.left.push(RefusalLeft { page: page.clone(), word: word.clone(), line })
+        list.left.push(RefusalLeft { page: page.clone(), word: word.clone(), why: why.clone(), line })
     }
 }
 
@@ -172,7 +175,16 @@ priv fn refusal_problems(root: str, mut list: RefusalList) -> (Vec<str>, str) ne
     }
     let open = list.left.filter { l => l.page.is_empty() }.len()
     let general = list.left.len() - open
-    (bad, "Checked ${all.len()} refusal words of ${sources.len()} files: ${pages.len()} pages followed, ${general} words general there, ${open} open.\n")
+    let due = refusal_because(list, "To be done")
+    let blind = refusal_because(list, "Not judged")
+    (bad, "Checked ${all.len()} refusal words of ${sources.len()} files: ${pages.len()} pages followed, ${general} words general there, ${open} open: ${due} to be done, ${blind} not judged.\n")
+}
+
+/// How many open words have a reason that begins like this.
+priv fn refusal_because(list: RefusalList, start: str) -> u64 {
+    let n: u64 = 0
+    for l in list.left { if l.page.is_empty() && l.why.starts_with(start) { n += 1 } }
+    n
 }
 
 priv fn refusal_place(sources: Vec<RefusalSource>, path: str) -> Option<u64> {

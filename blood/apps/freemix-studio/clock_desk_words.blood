@@ -20,7 +20,8 @@ priv fn clock_page_reason(issue: str) -> freemix.ui.GuideText {
         "clock_expired" => freemix.ui.guide_text("The timer has run out. Reset or set it first.", "El temporizador terminó. Reinícialo o ajústalo antes."),
         "clock_not_a_timer" => freemix.ui.guide_text("This clock only shows a time.", "Este reloj solo muestra una hora."),
         // The clip grid and the live tempo: the words of engine/clip_grid.blood, grid_play.blood and tempo.blood.
-        "input_locked" => freemix.ui.guide_text("This input's padlock is closed.", "El candado de esta entrada está cerrado."),
+        // Only the output of the clip grid is asked for its padlock here, also when an order names another input.
+        "input_locked" => freemix.ui.guide_text("The input that shows the clip grid is padlocked. Open its padlock first.", "La entrada que muestra la cuadrícula de clips tiene el candado cerrado. Ábrelo antes."),
         "grid_output" => freemix.ui.guide_text("The output of the clip grid must be a colour input. Choose another input.", "La salida de la cuadrícula de clips debe ser una entrada de color. Elige otra entrada."),
         "grid_source" => freemix.ui.guide_text("A pad cannot play this kind of input, such as a scene, a replay, a media list or a growing file. Choose another.", "Esta entrada no sirve aquí, como una escena, una repetición, una lista o un archivo que aún crece. Elige otra."),
         "playing_pad" => freemix.ui.guide_text("This is playing. Stop its layer first, for example with stop 1.", "Esto se está reproduciendo. Detén antes su capa, por ejemplo con stop 1."),

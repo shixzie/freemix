@@ -21,7 +21,11 @@ priv fn rft_told(list: str, more: str = "") -> str needs { std.sys.Fs } fails { 
 
 test "refusals: a list that explains every word passes and says how much stays open" {
     provide { std.sys.MemFs } {
-        std.test.assert_eq("in order", rft_told(RFT_LIST)?, "Checked 4 refusal words of 2 files: 1 pages followed, 1 words general there, 1 open.\n")
+        std.test.assert_eq("in order", rft_told(RFT_LIST)?, "Checked 4 refusal words of 2 files: 1 pages followed, 1 words general there, 1 open: 0 to be done, 0 not judged.\n")
+        let more = RFT_LIST.replace("general\tClocks\tgrid_cue\tNobody", "general\tClocks\tgrid_cue\tNot judged: nobody") + "open\tone two\tTo be done: no sentence.\nopen\tthree\tNot judged, because no page was followed.\n"
+        std.sys.Fs.make_dir_all("r/blood/pkgs/more")?
+        rft_put("r/blood/pkgs/more/more.blood", "fn e() { no(\"f\", \"one\"); no(\"f\", \"two\"); no(\"f\", \"three\") }\n")?
+        assert rft_told("dir\tpkgs/more\n${more}")?.ends_with(" 1 words general there, 4 open: 2 to be done, 1 not judged.\n")
     }
 }
 
