@@ -146,6 +146,8 @@ test "early cue steps: a press is refused only if the step changed what it depen
         (.Preview { input: cw_fix(3) }, [false, false, false, true, true, false, false, true, false, true, true, true]),
         // The step is on the same media list.
         (.Media { input: cw_fix(2), operation: .Next }, [false, false, false, true, true, true, true, true, true, true, true, false]),
+        // It goes on being the same item at the same place, and stands.
+        (.Media { input: cw_fix(2), operation: .Pause }, [false, false, false, true, true, true, true, true, true, true, true, false]),
     ]
     for (step, good) in rows {
         provide { CueClockTestHost } {
@@ -241,7 +243,8 @@ test "early cue steps: a press that is older than the record of the steps counts
         let core = prc_core(.Cut, keys)?
         let bound: Vec<freemix.protocol.CommandPayload> = [prc_desk(.Go { list: 1, cue: .None, selected: .None }), prc_desk(.Hold { list: 2 }), prc_key(2), .Cut]
         let free: Vec<freemix.protocol.CommandPayload> = [prc_desk(.Stop { list: 1 }), prc_desk(.Reset { list: 2 }), prc_key(1), .RenameInput { input: pc_id(1), name: "Edit" }]
-        // Steps from revision 10 on, of a list that none of the presses is for.
+        // Steps from revision 10 on, of a list that none of the presses is for. Without the GO of `prc_core`, which counts as one.
+        core.cue_steps = []
         for n in 0..KEPT_CUE_STEPS - 1 { note_cue_step(mut core, 10 + n, StepChanges { lists: [8] }) }
         // One less than it holds: there was none before the first.
         for payload in bound { assert prc_good(core, payload, 9) }
