@@ -687,10 +687,11 @@ priv fn xdt_screens(mut c: X11Display, rows: [XdtScreen]) fails { X11Fault } {
     event[0] = 90
     c.inbox.push_bytes(event)
     c.advance()?
-    xdt_answer_screens(mut c, rows)?
+    xdt_answer_screens(mut c, rows, [])?
 }
 
-priv fn xdt_answer_screens(mut c: X11Display, rows: [XdtScreen]) fails { X11Fault } {
+/// `tiles` are the places of those whose output is one part of a monitor.
+priv fn xdt_answer_screens(mut c: X11Display, rows: [XdtScreen], tiles: [u64]) fails { X11Fault } {
     let data: Vec<u8> = []
     for i in 0..rows.len() {
         for word in [300 + i.to_u32(), 1u32 << 16, rows[i].x, rows[i].height << 16 | rows[i].width, 600, 340, 0x60 + i.to_u32()] { data.push_u32_le(word) }
@@ -714,6 +715,11 @@ priv fn xdt_answer_screens(mut c: X11Display, rows: [XdtScreen]) fails { X11Faul
                 let width = if s.scaled > 0 { s.scaled } else { s.width }
                 let place = if s.own > 0 { s.own } else { s.x }
                 c.inbox.push_bytes(x11t_reply(0, sequence, [9, place, s.height << 16 | width, s.mode, s.turned.to_u32(), s.outputs.to_u32()], []))
+            },
+            .Tile(i) if tiles.contains(i) => {
+                let group: Vec<u8> = []
+                for word in [1u32, 1, 2, 1, 1, 0, 1920, 1080] { group.push_u32_le(word) }
+                c.inbox.push_bytes(x11t_reply(32, sequence, [19, 0, 8], group))
             },
             _ => c.inbox.push_bytes(x11t_reply(0, sequence, [], [])),
         }
@@ -775,7 +781,7 @@ test "x11 modes: a mode is set once with the server's own numbers, and the monit
     c.inbox.push_bytes(x11t_reply(0, c.sequence, [10], []))
     c.advance()?
     assert c.switched == .Some(X11Switched { id: xdt_dp(0), mode: small, result: .Done }) && !c.turning() && !c.settled() && !c.fresh
-    xdt_answer_screens(mut c, [XdtScreen { width: 1280, height: 720, mode: 3, ..xdt_first() }])?
+    xdt_answer_screens(mut c, [XdtScreen { width: 1280, height: 720, mode: 3, ..xdt_first() }], [])?
     assert c.settled() && c.fresh && c.displays[0].current_mode == small
 }
 
@@ -818,7 +824,7 @@ test "x11 modes: a refusal gives the desktop its size back, a late question is t
         // The question behind the size, and then the monitors, if they are read.
         c.inbox.push_bytes(x11t_reply(0, if scans { c.sequence - 2 } else { c.sequence }, [], []))
         c.advance()?
-        if scans { xdt_answer_screens(mut c, [xdt_first()])? }
+        if scans { xdt_answer_screens(mut c, [xdt_first()], [])? }
         assert c.settled() && c.asked.is_empty()
     }
     // The monitors change between the two questions: nothing is asked with an old time.
@@ -850,12 +856,32 @@ test "x11 modes: the way back takes the very mode, also an interlaced one, and g
             c.inbox.push_bytes(x11t_reply(0, c.sequence - 2, [], []))
             c.advance()?
         }
-        xdt_answer_screens(mut c, [XdtScreen { mode: 5, ..xdt_first() }])?
+        xdt_answer_screens(mut c, [XdtScreen { mode: 5, ..xdt_first() }], [])?
         assert c.settled()
     }
     // Without its number an interlaced mode is not taken for the usual one.
     xdt_screens(mut c, [XdtScreen { width: 3840, height: 2160, mode: 4, offers: [3, 5], ..xdt_first() }])?
     assert c.turn(xdt_dp(0), own, 0, .None) == .Some(.Absent)
+}
+
+test "x11 modes: a part of a tiled monitor offers its own mode only, whether or not the desktop has joined the parts" {
+    let c = xdt_ready(true)?
+    let half = XdtScreen { x: 1920, ..xdt_first() }
+    c.tile = 0x123
+    let event: Vec<u8> = Vec.filled(32, 0u8)
+    event[0] = 90
+    c.inbox.push_bytes(event)
+    c.advance()?
+    let rows = [xdt_first(), half]
+    c.outbox.clear()
+    xdt_answer_screens(mut c, rows, [1])?
+    // RRGetOutputProperty of the second one: its output, the property, any type, eight words.
+    let asked = xdt_requests(c.outbox)
+    assert asked[asked.len() - 1] == (XDT_RANDR, 15u8, 28u64)
+    assert xdt_words(c.outbox, c.outbox.len() - 24, 6) == [0x61u32, 0x123, 0, 0, 8, 0].to_vec()
+    assert c.displays[0].fixed().is_none() && c.displays[0].modes.len() == 4
+    assert c.displays[1].fixed() == .Some(.Shared) && c.displays[1].modes.len() == 1
+    assert c.turn(xdt_dp(1), DisplayMode.new(1280, 720, 50_000), 0, .None) == .Some(.Fixed)
 }
 
 /// Answers the questions about a record: the number of its name is 0x200, `owner` has it, and `held` stands there.

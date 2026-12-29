@@ -43,6 +43,9 @@ priv enum X11DisplayAsk {
     Mirror(u64)
     Identity(u64)
     Mode(u64)
+    /// Whether an output that offers modes is one part of a monitor: the number of the property's name, and the property.
+    TileName(u64)
+    Tile(u64)
     /// The mode before FreeMix, in `x11_record.blood`: the number of its name, who owns it, the owner once more, and the record.
     Paper(u64)
     Owner(u64)
@@ -85,6 +88,8 @@ priv struct X11Monitor {
     code: u32 = 0
     /// Why its mode is left alone.
     fixed: Option<DisplayModeNote> = .Some(.Fixed)
+    /// Its output says that it is one part of a larger monitor, whether or not the desktop has joined them.
+    tiled: bool = false
 }
 
 priv struct X11Mode {
@@ -196,6 +201,7 @@ pub struct X11Display {
     /// What is written down on the server about the displays, and the window that owns it.
     papers: Vec<X11Paper> = []
     keeper: u32 = 0
+    tile: u32 = 0
     present: Vec<X11Known> = []
     /// Windows that are gone. Errors about them are expected.
     retired: Vec<u32> = []
@@ -507,11 +513,21 @@ priv fn X11Display.scanned(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, s
             for one in c.modes { if one.code == mode { c.monitors[i].refresh = one.mode.refresh_millihertz } }
             c.monitors[i].code = mode
             c.monitors[i].fixed = c.pinned(i, mode)
+            // Only where there is something to choose.
+            if c.monitors[i].fixed.is_none() && c.monitors[i].offers.any({ code => code != mode }) {
+                if c.tile == 0 { c.ask_name(.TileName(i), 16, "TILE") } else { c.ask_tile(i) }
+            }
         },
+        .TileName(i) => if !wrong {
+            c.tile = std.bytes.load_u32_le(c.inbox, 8)
+            if c.tile != 0 { c.ask_tile(i) }
+        },
+        // The property is there only for a monitor that the graphics card drives in parts.
+        .Tile(i) => if !wrong && c.inbox[1] != 0 && std.bytes.load_u32_le(c.inbox, 16) != 0 { c.monitors[i].tiled = true },
         _ => fail X11Fault.Malformed,
     }
     // A picture's confirmation may still be on its way.
-    if c.asked.any({ a => a.1 is .Modes | .Name(_) | .Output(_) | .Mirror(_) | .Identity(_) | .Mode(_) }) { return }
+    if c.asked.any({ a => a.1 is .Modes | .Name(_) | .Output(_) | .Mirror(_) | .Identity(_) | .Mode(_) | .TileName(_) | .Tile(_) }) { return }
     c.scanning = false
     c.recall()
     // A desktop may leave an output switched on after its cable was pulled. The server goes on listing it as a monitor,
@@ -627,6 +643,8 @@ priv fn X11Display.offered(c: X11Display, i: u64, now: DisplayMode) -> Vec<Displ
     }
     out
 }
+
+priv fn X11Display.ask_tile(mut c: X11Display, i: u64) { c.ask_words(.Tile(i), c.randr, 15, [c.monitors[i].output, c.tile, 0, 0, 8, 0]) }
 
 /// The monitors are read, and neither a mode nor a record is on its way: `displays` is how it stands.
 pub fn X11Display.settled(c: X11Display) -> bool { c.stage == .Ready && !c.scanning && c.switch.is_none() && !c.keeping() }
@@ -831,7 +849,7 @@ priv fn X11Display.inventory(mut c: X11Display) -> Vec<DisplayInfo> {
         info.x = rect.x
         info.y = rect.y
         info.sets_modes = true
-        info.note = c.monitors[i].fixed
+        info.note = if c.monitors[i].tiled { .Some(.Shared) } else { c.monitors[i].fixed }
         for j in 0..c.monitors.len() { if j != i && c.monitors[j].rect.meets(rect) { info.note = .Some(.Shared) } }
         if info.note.is_none() {
             info.modes = c.offered(i, mode)
