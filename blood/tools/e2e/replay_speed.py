@@ -1,5 +1,5 @@
 """The cases of replay_speed.sh."""
-import collections, glob, json, os, shutil, socket, sys, threading, time, urllib.request
+import collections, contextlib, glob, json, os, re, shutil, socket, sys, threading, time, urllib.request
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
@@ -8,9 +8,65 @@ from url_lib import server
 LAUNCHES = int(os.environ.get("SPEED_LAUNCHES", "12"))
 STORED = (101, 102)  # The worker that plays has these to store at the same time, as in a show.
 SIZE = (1280, 720)
+READ_US = 0  # So much longer slow_disk.c makes each read of the store.
+LARGER = ((1280, 720, 30), (1920, 1080, 60))  # Shows of which a smaller one proves nothing.
 DECK, CAM = 120, 101
 MARK, MARK_WITHIN = b'FMXEND01', 2  # First bytes of a segment's end mark (pkgs/replay_io/format.blood), and the bound in seconds.
 SPEEDS = ((100, 1, 1), (50, 2, 1), (200, 1, 2))  # percent, times each picture is shown, step between pictures
+
+
+# ------------------------------------------------------------------ what a run is
+# Two raw cameras of 1280x720 at 30 are 222 MB/s, which not every disk takes. A run may be smaller, and then says so.
+
+def take(show, read_us=0):
+    """`show` is WIDTHxHEIGHT@RATE, or empty for the size and rate that the script has by itself."""
+    global SIZE, READ_US
+    if show:
+        found = re.fullmatch(r"(\d+)x(\d+)@(\d+)", show)
+        if not found:
+            raise SystemExit(f"a show is WIDTHxHEIGHT@RATE, such as 640x360@30, not {show}")
+        width, height, rate = map(int, found.groups())
+        SIZE, rx.FPS, rx.RATE = (width, height), rate, (rate, 1)
+    READ_US = read_us
+
+
+def named(case, read_us=None):
+    """The name of a case with the size, the rate and the added time that it is run with."""
+    us = READ_US if read_us is None else read_us
+    return f"{case} {SIZE[0]}x{SIZE[1]}@{rx.FPS}" + (f" +{us / 1000:g}ms" if us else "")
+
+
+def writes(width, height, rate, cameras):
+    """MB/s of raw pictures and two channels of sound."""
+    return (width * height * 4 * rate + 48000 * 2 * 4) * cameras / 1e6
+
+
+def note(rows):
+    """Says what a run judges and what it does not. `rows` are (name, what it judges[, (width, height, rate, cameras)])."""
+    for name, judges, *form in rows:
+        width, height, rate, cameras = form[0] if form else (*SIZE, rx.FPS, len(STORED))
+        mine = writes(width, height, rate, cameras)
+        larger = [f"{w}x{h}@{r} ({writes(w, h, r, cameras):.0f} MB/s)" for w, h, r in LARGER if writes(w, h, r, cameras) > mine]
+        print(f"NOTE {name}: judges {judges}. {cameras} stored camera{'s' * (cameras > 1)} write{'s' * (cameras == 1)} {mine:.0f} MB/s"
+              + (f"; this says nothing of {' or '.join(larger)}." if larger else "."), flush=True)
+    with open(f"{rx.WORK}/form", "w") as f:  # The script's last line has it too.
+        f.write("; ".join(row[0] for row in rows))
+
+
+@contextlib.contextmanager
+def longer_reads(d, below, read_us):
+    """A daemon that is started in this has slow_disk.c in front of its reads below that folder."""
+    more = {}
+    if read_us:
+        with open(d.dir + "/gate", "wb") as f:
+            f.write(bytes(16))
+        more = dict(LD_PRELOAD=rx.WORK + "/slow_disk.so", SLOW_ROOT=below, SLOW_SEE=below, SLOW_GATE=d.dir + "/gate", SLOW_LOG=d.dir + "/calls", SLOW_READ=str(read_us))
+    os.environ.update(more)
+    try:
+        yield
+    finally:
+        for k in more:
+            del os.environ[k]
 
 
 class Daemon(rx.Daemon):
@@ -30,7 +86,8 @@ class Daemon(rx.Daemon):
             json.dump(whole, open(path, "w"))
             self.tcp, = rx.ports(1)
             self.args += ["--vmix-listen", f"127.0.0.1:{self.tcp}", "--vmix-tcp-role", "operator", "--allow-replay", "102", "--replay-max-mib", "10240", "--record-program", f"{self.dir}/rec/program.mp4", "--record-on-start"]
-        super().launch()
+        with longer_reads(self, f"{self.dir}/store", READ_US):
+            super().launch()
 
     def switch(self, what, **body):
         ask = urllib.request.Request(f"http://127.0.0.1:{self.http}/api/switch/{what}", json.dumps(dict(body, idempotency_key=f"speed-{what}")).encode(),
@@ -111,7 +168,7 @@ def judge(shown, live, times, step):
 def one(turn):
     if shutil.disk_usage(rx.WORK).free < 14 << 30:
         raise SystemExit("replay_speed needs 14 GiB of free disk")
-    d, marks = Daemon(f"speed{turn}"), None
+    d, marks, name = Daemon(turn), None, named(turn)
     try:
         time.sleep(4)
         end = time.time() + 40
@@ -139,14 +196,14 @@ def one(turn):
             saved = time.time()
             d.do("replay", "capture-last", 5)
             now = {e["id"] for e in d.status()["events"]}
-            rx.check(f"{turn}: an event saved during the play at {percent} % is there when the answer comes", len(now - known) == 1, f"{len(known)} before, {len(now)} after")
+            rx.check(f"{name}: an event saved during the play at {percent} % is there when the answer comes", len(now - known) == 1, f"{len(known)} before, {len(now)} after")
             known = now
             saves.append(time.time() - saved)
             time.sleep(max(0, begun + 5 * 100 / percent + 0.7 - time.time()))
         marks.stop()
-        rx.check(f"{turn}: every stored segment has its end mark within {MARK_WITHIN} s, also during a play", len(marks.lags) >= 26 and not marks.open and max(marks.lags.values()) <= MARK_WITHIN,
+        rx.check(f"{name}: every stored segment has its end mark within {MARK_WITHIN} s, also during a play", len(marks.lags) >= 26 and not marks.open and max(marks.lags.values()) <= MARK_WITHIN,
                  f"{len(marks.lags)} segments, longest {max(marks.lags.values(), default=0):.3f} s; an event saved and listed meanwhile took {max(saves) * 1000:.0f} ms at most, with two starts of the CLI")
-        rx.check(f"{turn}: the daemon ends in order", d.stop() == 0)
+        rx.check(f"{name}: the daemon ends in order", d.stop() == 0)
         m = d.session()
     finally:
         if marks:
@@ -164,26 +221,33 @@ def one(turn):
             if program[i - 1] > program[begin]:
                 plays.append(program[begin:i])
             begin = i
-    if not rx.check(f"{turn}: Program has all three plays", len(plays) == len(SPEEDS), f"{[len(p) for p in plays]}"):
+    if not rx.check(f"{name}: Program has all three plays", len(plays) == len(SPEEDS), f"{[len(p) for p in plays]}"):
         return
     for shown, (percent, times, step) in zip(plays, SPEEDS):
         count, odd, same = judge(shown, live, times, step)
-        rx.check(f"{turn}: at {percent} % every picture is shown as often as it should", same and count > 60 * times // step,
+        rx.check(f"{name}: at {percent} % every picture is shown as often as it should", same and count > 2 * rx.FPS * times // step,
                  f"{count} compared; {sum(h > w for _, h, w in odd)} too often, {sum(h < w for _, h, w in odd)} too seldom {odd[:6]}")
 
 
+JUDGES = "the pictures of plays at 50, 100 and 200 %, an event saved during each and the segments' end marks"
+
+
 def main():
+    take(os.environ.get("SPEED_SHOW", ""), int(os.environ.get("SPEED_READ_US", "0")))
+    what = [(named("speed"), JUDGES)]
+    note(what)
     os.makedirs(f"{rx.WORK}/music", exist_ok=True)
     mtx = server(rx.WORK, rx.CONFIG)
     cams = [rx.Camera(c) for c in rx.CAMS]
     try:
         time.sleep(3)
         for turn in range(1, LAUNCHES + 1):
-            one(turn)
+            one(f"speed{turn}")
     finally:
         for c in cams:
             c.stop()
         mtx.kill()
+    note(what)
     if rx.FAILED:
         print(f"{len(rx.FAILED)} failed")
         raise SystemExit(1)

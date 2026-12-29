@@ -1,5 +1,5 @@
 """The cases of replay_folders.sh. usage: replay_folders.py CASE...   CASE = one | two"""
-import glob, json, os, re, shutil, struct, sys, time
+import glob, json, os, shutil, struct, sys, time
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
@@ -9,7 +9,7 @@ from url_lib import server
 LAUNCHES = int(os.environ.get("FOLDERS_LAUNCHES", "3"))
 OTHER, PLAY = 121, 10  # The second deck, and seconds of their play.
 SHOW = os.environ.get("FOLDERS_SHOW", "")
-READ_US = int(os.environ.get("FOLDERS_READ_US", "0" if SHOW else "4000"))  # So much longer each read takes for both.
+READ_US = int(os.environ.get("FOLDERS_READ_US", "0" if SHOW else "4000"))  # So much longer each read takes for both in `two`.
 LIMIT_MS = 440  # More than the 400 ms that the worker may wait for one folder in a second while it is behind.
 
 
@@ -49,17 +49,8 @@ class TwoDecks(Daemon):
         p["inputs"].append(row)
         p["input_audio_strips"].append(strip)
         json.dump(whole, open(path, "w"))
-        more, disks = {}, f"{self.dir}/disks"
-        if READ_US:
-            with open(self.dir + "/gate", "wb") as f:
-                f.write(bytes(16))
-            more = dict(LD_PRELOAD=rx.WORK + "/slow_disk.so", SLOW_ROOT=disks, SLOW_SEE=disks, SLOW_GATE=self.dir + "/gate", SLOW_LOG=self.dir + "/calls", SLOW_READ=str(READ_US))
-        os.environ.update(more)
-        try:
+        with rs.longer_reads(self, f"{self.dir}/disks", READ_US):
             super().launch()
-        finally:
-            for k in more:
-                del os.environ[k]
 
     def show(self, deck):
         # The keys of replay_speed.py's own switch are good for one use.
@@ -80,6 +71,10 @@ def plays_in(numbers):
     return plays
 
 
+def named():
+    return rs.named("two", READ_US)
+
+
 def were_slow(d, begun):
     """How long the reads below the decks' folder took in each second of the play, by the shim's log."""
     ms = [0.0] * (PLAY - 2)
@@ -89,7 +84,7 @@ def were_slow(d, begun):
             second = int(word[2]) / 1e9 - begun
             if 0 <= second < len(ms):
                 ms[int(second)] += int(word[3]) / 1e3
-    rx.check(f"two: the reads of the decks took more than {LIMIT_MS} ms in each second", min(ms) > LIMIT_MS, [round(x) for x in ms])
+    rx.check(f"{named()}: the reads of the decks took more than {LIMIT_MS} ms in each second", min(ms) > LIMIT_MS, [round(x) for x in ms])
 
 
 def stored(folder):
@@ -117,7 +112,7 @@ def none_lost(d):
         rows = stored(f"{d.disks}/{c}")
         rows = [r for r in rows if r[0] > rows[-1][0] - PLAY * 10**9]
         lost = sum(b[1] - a[1] - 1 for a, b in zip(rows, rows[1:]))
-        rx.check(f"two: camera {c} was recorded meanwhile without losing a picture", lost == 0 and len(rows) >= (PLAY - 1) * rx.FPS, f"{len(rows)} pictures, {lost} missing")
+        rx.check(f"{named()}: camera {c} was recorded meanwhile without losing a picture", lost == 0 and len(rows) >= (PLAY - 1) * rx.FPS, f"{len(rows)} pictures, {lost} missing")
 
 
 def two():
@@ -146,7 +141,7 @@ def two():
         time.sleep(PLAY / 2)
         d.show(OTHER)
         time.sleep(PLAY / 2 + 0.7)
-        rx.check("two: the daemon ends in order", d.stop() == 0)
+        rx.check(f"{named()}: the daemon ends in order", d.stop() == 0)
         m = d.session()
         none_lost(d)
     finally:
@@ -155,17 +150,17 @@ def two():
             d.p.wait()
         shutil.rmtree(f"{d.dir}/store", ignore_errors=True)
         shutil.rmtree(d.disks, ignore_errors=True)
-    no_blame("two", d)
+    no_blame(named(), d)
     if READ_US:
         were_slow(d, begun)
     files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): f"{d.dir}/rec/{f['file']}" for f in m["files"]}
     live = [n[1] for n in rx.file_numbers(files[rs.CAM]) if n]
     plays = plays_in([n[1] for n in rx.file_numbers(files["Program"]) if n and n[0] == rs.CAM])
-    if not rx.check("two: Program has both plays", len(plays) == 2, f"{[len(p) for p in plays]}"):
+    if not rx.check(f"{named()}: Program has both plays", len(plays) == 2, f"{[len(p) for p in plays]}"):
         return
     for name, shown in zip(("the first deck", "the second deck"), plays):
         count, odd, same = rs.judge(shown, live, 1, 1)
-        rx.check(f"two: {name} shows every picture once", same and count > (PLAY / 2 - 1.5) * rx.FPS,
+        rx.check(f"{named()}: {name} shows every picture once", same and count > (PLAY / 2 - 1.5) * rx.FPS,
                  f"{count} compared; {sum(h > w for _, h, w in odd)} too often, {sum(h < w for _, h, w in odd)} too seldom {odd[:6]}")
 
 
@@ -176,16 +171,19 @@ def one(turn):
         rs.one(f"folders{turn}")
     finally:
         shutil.rmtree(Daemon.last_one.disks, ignore_errors=True)  # As much as the store.
-    no_blame(f"folders{turn}", Daemon.last_one)
+    no_blame(rs.named(f"folders{turn}"), Daemon.last_one)
 
 
 def main():
     cases = sys.argv[1:]
-    if not cases or set(cases) - {"one", "two"} or (SHOW and cases != ["two"]):
-        raise SystemExit("usage: replay_folders.py CASE...   CASE = one | two. FOLDERS_SHOW goes with two alone")
-    if SHOW:
-        width, height, rate = map(int, re.fullmatch(r"(\d+)x(\d+)@(\d+)", SHOW).groups())
-        rs.SIZE, rx.FPS, rx.RATE = (width, height), rate, (rate, 1)
+    if not cases or set(cases) - {"one", "two"}:
+        raise SystemExit("usage: replay_folders.py CASE...   CASE = one | two")
+    rs.take(SHOW)
+    timed = f"that two decks may read for more than {LIMIT_MS} ms in each second from a folder that is recorded"
+    plain = "two decks that play from a folder that is recorded, and not how long they may read, for no read is made longer"
+    what = [(named(), timed if READ_US else plain)] if "two" in cases else []
+    what += [(rs.named("one"), rs.JUDGES + ", with a folder for each camera")] if "one" in cases else []
+    rs.note(what)
     os.makedirs(f"{rx.WORK}/music", exist_ok=True)
     mtx = server(rx.WORK, rx.CONFIG)
     cams = [rx.Camera(c) for c in rx.CAMS]
@@ -199,6 +197,7 @@ def main():
         for c in cams:
             c.stop()
         mtx.kill()
+    rs.note(what)
     if rx.FAILED:
         print(f"{len(rx.FAILED)} failed")
         raise SystemExit(1)
