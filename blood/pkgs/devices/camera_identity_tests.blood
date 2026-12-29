@@ -1,0 +1,72 @@
+namespace freemix.devices
+
+priv fn cam(place: str, serial: str = "", model: str = "Cam") -> Device {
+    Device { backend: .V4l2, kind: .Camera, key: "v4l2:usb-0000:00:14.0-${place}#${model}", label: model.clone(), source: "/dev/video0", serial: serial.clone() }
+}
+
+priv fn saved(place: str, serial: str = "") -> SavedCamera { SavedCamera { key: cam(place).key, serial: serial.clone() } }
+
+test "camera identity: a serial number finds its unit behind a hub, in another connector and beside others" {
+    let ours = cam("2.4", "7F2A")
+    assert camera_same(saved("1", "7F2A"), ours, [ours.clone()]) == .Same
+    // Another unit is where the project says. The number wins over the place.
+    assert camera_same(saved("1", "7F2A"), ours, [ours.clone(), cam("1", "9C01")]) == .Same
+    assert camera_same(saved("1", "7F2A"), ours, [ours.clone(), cam("1")]) == .Same
+    assert camera_same(saved("1", "7F2A"), cam("1", "9C01"), [ours.clone(), cam("1", "9C01")]) == .Other
+    // Two nodes of one camera are one unit.
+    assert camera_same(saved("1", "7F2A"), ours, [ours.clone(), ours.clone()]) == .Same
+    // The same number on another model is another maker's.
+    assert camera_same(saved("1", "7F2A"), ours, [ours.clone(), cam("3", "7F2A", "Bigcam")]) == .Same
+    assert camera_same(saved("1", "7F2A"), cam("1", "7F2A", "Bigcam"), []) == .Other
+}
+
+test "camera identity: without a serial number a camera is never called the same, and is another one while its place is taken" {
+    // A hub was put in between, or the camera is in another connector.
+    let moved = cam("1.2")
+    assert camera_same(saved("1"), moved, [moved.clone()]) == .Unknown
+    assert camera_same(saved("1", "7F2A"), moved, [moved.clone()]) == .Unknown
+    assert camera_same(saved("1"), cam("1.2", "7F2A"), [cam("1.2", "7F2A")]) == .Unknown
+    // A second one of its model sits where the project says.
+    assert camera_same(saved("1"), moved, [moved.clone(), cam("1")]) == .Other
+    // One of another model there says nothing, nor does a neighbour whose place only begins alike.
+    assert camera_same(saved("1"), moved, [moved.clone(), cam("1", "", "Bigcam"), cam("1.3"), cam("11")]) == .Unknown
+    // Two that changed places cannot be told: each is in the other's.
+    let (a, b) = (cam("1"), cam("2"))
+    assert camera_same(saved("1"), a, [a.clone(), b.clone()]) == .Unknown
+    assert camera_same(saved("2"), b, [a.clone(), b.clone()]) == .Unknown
+    // The one in the project's place has a number, and not the project's.
+    assert camera_same(saved("1", "7F2A"), moved, [moved.clone(), cam("1", "9C01")]) == .Unknown
+    assert camera_same(saved("1"), cam("1", "", "Bigcam"), []) == .Other
+}
+
+test "camera identity: a number that every unit has tells nothing" {
+    // Two connected ones share it, whatever it is.
+    let ours = cam("2", "AB12")
+    assert camera_same(saved("3", "AB12"), ours, [ours.clone(), cam("4", "AB12")]) == .Unknown
+    assert camera_same(saved("1", "AB12"), ours, [ours.clone(), cam("1", "AB12")]) == .Other
+    // Known ones tell nothing even where only one is connected, in what was saved as in what is seen.
+    for number in ["", "0", "00000000", "SN0001", "${"x".repeat(38)}y"] {
+        assert !camera_serial_tells(number)
+        assert camera_same(saved("1", number), cam("2", number), [cam("2", number)]) == .Unknown
+        assert camera_same(saved("1", number), cam("2", "7F2A"), [cam("2", "7F2A")]) == .Unknown
+    }
+    for number in ["7F2A", "00000001", "SN0002", "${"x".repeat(37)}y"] { assert camera_serial_tells(number) }
+}
+
+test "camera identity: Apple's ID proves nothing, and a name without one tells the model" {
+    let mac = Device { backend: .AvFoundation, kind: .Camera, key: "av:video:uid:0x1420000046d0825", label: "Cam", source: "uid:0x1420000046d0825" }
+    assert camera_same(SavedCamera { key: mac.key.clone() }, mac, [mac.clone()]) == .Unknown
+    assert camera_same(SavedCamera { key: "av:video:Cam" }, mac, [mac.clone()]) == .Unknown
+    assert camera_same(SavedCamera { key: "av:video:Bigcam" }, mac, [mac.clone()]) == .Other
+}
+
+test "camera identity: two of one model look alike unless a number of their own tells them apart" {
+    let bare = cam("1")
+    assert !camera_looks_alike(bare, [bare.clone(), bare.clone(), cam("2", "", "Bigcam")])
+    assert camera_looks_alike(bare, [bare.clone(), cam("2")])
+    assert camera_looks_alike(cam("1", "SN0001"), [cam("2", "SN0001")])
+    assert camera_looks_alike(cam("1", "AB12"), [cam("2", "AB12")])
+    assert !camera_looks_alike(cam("1", "AB12"), [cam("2", "AB13")])
+    assert !camera_looks_alike(cam("1", "AB12"), [cam("2")])
+    assert !camera_looks_alike(bare, [cam("2", "AB12")])
+}

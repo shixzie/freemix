@@ -1,0 +1,78 @@
+namespace freemix.devices
+
+// Whether a connected camera is the one that a project means. Nothing here touches a device: it compares what the
+// project saved with what is connected.
+//
+// A project names its camera by the place where it is plugged in and its model. Another connector, or a hub in
+// between, is another place, and two units of one model that change places are each taken for the other. Only a serial
+// number tells units apart, and only one that a single connected camera of its model has.
+
+/// What a project knows of its camera. No serial number: the camera has none, or nobody has saved it yet.
+pub struct SavedCamera {
+    pub key: str
+    pub serial: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum SameCamera {
+    /// The same unit, wherever it is plugged in.
+    Same
+    /// Another model or another unit.
+    Other
+    /// Nothing tells.
+    Unknown
+}
+
+/// The kernel keeps 39 bytes of a serial number. One of that length may be cut, and the rest is what differs.
+priv const KERNEL_SERIAL_BYTES: u64 = 39
+/// Some makers put one number into every unit.
+priv const SHARED_SERIALS: [str; 7] = ["SN0001", "200901010001", "01.00.00", "12345678", "123456789", "1234567890", "0123456789ABCDEF"]
+
+/// Whether a serial number can tell one unit from another. An empty one cannot, nor one character over and over.
+pub fn camera_serial_tells(serial: str) -> bool {
+    if serial.len() < 2 || serial.len() >= KERNEL_SERIAL_BYTES { return false }
+    for known in SHARED_SERIALS { if known == serial { return false } }
+    for i in 1..serial.len() { if serial.byte(i) != serial.byte(0) { return true } }
+    false
+}
+
+/// Where a key says that its camera is, and its model. Empty where the key does not say it: Apple's ID is the
+/// system's own, and without one the key holds the name alone.
+priv fn camera_place(key: str) -> (str, str) {
+    if freemix.io.v4l2_key_parse(key) is .Some(k) { return (k.bus.clone(), k.card.clone()) }
+    if key.starts_with("av:video:") && !key.starts_with("av:video:uid:") { return ("", key[9..].clone()) }
+    ("", "")
+}
+
+/// Another connected camera of the same model. Two nodes of one camera have one key.
+priv fn camera_sibling(a: Device, b: Device) -> bool { b.kind == .Camera && a.label == b.label && a.key != b.key }
+
+/// Whether `seen` is the camera that was saved. `connected` are all cameras of this computer, `seen` among them or not.
+///
+/// The serial number decides where it can. Without it the place decides, and only against: a camera of this model that
+/// is still where the project says is the project's, so `seen` in another place is not.
+pub fn camera_same(saved: SavedCamera, seen: Device, connected: Vec<Device>) -> SameCamera {
+    let (place, model) = camera_place(saved.key)
+    if !model.is_empty() && model != seen.label { return .Other }
+    let known = camera_serial_tells(saved.serial)
+    if known && camera_serial_tells(seen.serial) {
+        if saved.serial != seen.serial { return .Other }
+        // Two units with one number: it tells nothing.
+        if !(connected.any { d => camera_sibling(seen, d) && d.serial == seen.serial }) { return .Same }
+    }
+    if place.is_empty() { return .Unknown }
+    for d in connected {
+        if !camera_sibling(seen, d) || camera_place(d.key).0 != place { continue }
+        // Its own number says that it is not the project's: somebody plugged it in there.
+        if known && camera_serial_tells(d.serial) && d.serial != saved.serial { continue }
+        return .Other
+    }
+    .Unknown
+}
+
+/// Whether another connected camera of this model differs from this one by nothing but its connector. Where only one of
+/// the two has a number of its own, that tells them apart.
+pub fn camera_looks_alike(seen: Device, connected: Vec<Device>) -> bool {
+    let own = camera_serial_tells(seen.serial)
+    connected.any { d => camera_sibling(seen, d) && camera_serial_tells(d.serial) == own && (!own || d.serial == seen.serial) }
+}
