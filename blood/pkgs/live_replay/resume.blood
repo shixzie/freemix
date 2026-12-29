@@ -150,7 +150,7 @@ priv fn keep_decks(mut w: Worker, mode: std.os.SyncMode) needs { std.sys.Fs } fa
 priv fn keep_decks_later(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } {
     if now_ns < w.decks_ns { return }
     w.decks_ns = now_ns + DECKS_SAVE_NS
-    if (try keep_decks(mut w, .Ordered)) is .Err(e) { ReplayFeed.fault("save decks: ${e}") }
+    if (try keep_decks(mut w, .Ordered)) is .Err(e) { ReplayFeed.fault_of("the replay decks are not saved: ${freemix.replay_io.disk_words(e.kind)}", "save decks: ${e}") }
 }
 
 /// A place as it is valid now, or nothing if its event is gone. An angle the event does not have

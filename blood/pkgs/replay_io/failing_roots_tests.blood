@@ -90,6 +90,9 @@ test "replay roots: a camera disk that cannot flush fails one save, and later on
         assert s.save_state(s.save_number()) is .Failed { .. }
         let told = s.take_trouble()
         assert told.len() == 1 && "${told[0]}".contains("input 2")
+        assert !told[0].words().contains("/second") && !told[0].words().contains("ReplayIoError")
+        let details = s.take_details()
+        assert details.len() == 1 && details[0].contains("/second") && s.take_details().is_empty()
         for _ in 0..3 {
             s.save()?
             for job in s.take_jobs() { assert s.job_done(job.run()) }

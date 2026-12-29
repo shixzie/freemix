@@ -107,6 +107,7 @@ test "replay disks: a disk that fails every write is told once, and an answer sa
                 }
                 let h = ReplayDesk.health()
                 assert h.faults == before + 1 && h.last_fault.contains("input 2 is not recorded") && !h.last_fault.contains("restart")
+                assert !h.last_fault.contains("ReplayIoError") && !h.last_fault.contains("/two")
                 assert (ReplayDesk.take_faults().filter { x => x.contains("input 2 is not recorded") }).len() == 1
                 assert ask_worker(mut w, .SaveLast { seconds: 1, name: "last", angles: [cam(1)] })? is .Done(.Event(_))
             }
@@ -145,5 +146,19 @@ test "replay disks: a fault that comes again after it was over is told again" {
             assert ReplayDesk.take_faults() == ["input 2 is recorded again"].to_vec()
         }
         assert ReplayDesk.health().faults == 8 && ReplayDesk.health().last_fault == "input 2 hangs"
+    }
+}
+
+test "replay disks: a fault has plain words, and the log has the path in a line of its own" {
+    provide { ReplayDesk.Live(test_config("/t")) } {
+        let e = freemix.replay_io.ReplayIoError.Io { operation: "take back a frame", path: "/two/media/c2-s4.fmr", kind: .TimedOut }
+        assert e.words() == "the disk did not answer in time"
+        assert freemix.replay_io.ReplayIoError.Io { operation: "save", path: "/two", kind: .Other { code: 28 } }.words() == "the disk is full"
+        assert !live_words(LiveReplayError.Edge { detail: "/two/edge.json: Denied" }).contains("/")
+        for _ in 0..3 { ReplayFeed.fault_of("deck picture: ${e.words()}", "${e}") }
+        let told = ReplayDesk.take_faults()
+        assert told.len() == 2 && told[0] == "deck picture: the disk did not answer in time"
+        assert told[1].starts_with("detail of the line before: ") && told[1].contains("/two/media/c2-s4.fmr")
+        assert ReplayDesk.health().faults == 3 && ReplayDesk.health().last_fault == told[0]
     }
 }

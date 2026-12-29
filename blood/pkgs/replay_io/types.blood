@@ -151,6 +151,32 @@ pub fn ReplayIoError.is_full(e: ReplayIoError) -> bool {
     code == 28 || code == (if std.os.target() is .MacOs { 69 } else { 122 })
 }
 
+/// Why, in plain words for the operator. Neither a path nor a name of this program is in it; `"${e}"` has both.
+pub fn ReplayIoError.words(e: ReplayIoError) -> str {
+    match e {
+        .InvalidConfig { detail } | .InvalidFrame { detail } | .State { detail } => detail.clone(),
+        .Replay { .. } => "the replay library does not take it",
+        .Io { kind, .. } => if e.is_full() { "the disk is full" } else { disk_words(kind) },
+        .Busy => "another program uses the replay folder",
+        .NoMedia { .. } => "nothing was recorded there",
+        .NotReady { .. } => "that recording is not decoded so far yet",
+        .Corrupt { .. } => "a stored picture is damaged",
+        .NoSound { input, .. } => "the sound of input ${input} was not recorded there",
+    }
+}
+
+pub fn disk_words(kind: std.sys.IoKind) -> str {
+    match kind {
+        .TimedOut => "the disk did not answer in time",
+        .NotFound => "a file or folder is not there any more",
+        .Denied | .NotPermitted => "the daemon may not write or read there",
+        .UnexpectedEof => "a file is shorter than it should be",
+        // EIO and EROFS.
+        .Other { code } => if code == 5 { "the disk reports an error" } else if code == 30 { "the disk takes no changes" } else { "the disk refuses it, error ${code}" },
+        _ => "the disk refuses it",
+    }
+}
+
 priv fn io_error(operation: str, e: std.sys.IoError) -> ReplayIoError {
     ReplayIoError.Io { operation: operation.clone(), path: e.path.clone(), kind: e.kind }
 }

@@ -1,5 +1,17 @@
 namespace freemix.live_replay
 
+/// Why a camera is not recorded whole, which was told.
+@derive(Copy, Eq, Show)
+priv struct StopNote {
+    camera: freemix.replay.CameraId
+    why: CameraStop
+    /// When that was last seen, and since when it is this word.
+    seen_ns: u64
+    since_ns: u64
+    /// Pictures were lost. A disk may also stand still while all of them wait in memory.
+    lost: bool
+}
+
 priv struct Worker {
     config: LiveReplayConfig
     recording: Vec<freemix.replay.CameraId>
@@ -22,8 +34,9 @@ priv struct Worker {
     owed_b: u64 = 0
     led_a: bool = false
     led_b: bool = false
-    /// Cameras whose own disk does not take their pictures, which was told, and when that was last seen.
-    stops: Vec<(freemix.replay.CameraId, CameraStop, u64)> = []
+    /// Cameras whose own disk does not take their pictures, and when such a word last ended, for a minute.
+    stops: Vec<StopNote> = []
+    ends: Vec<(freemix.replay.CameraId, u64)> = []
     /// The cameras' own folders while they have threads, in the order of `camera_dirs`. See folders.blood.
     own: Vec<OwnFolder> = []
     /// Then the next second of their waiting begins.
@@ -136,24 +149,67 @@ priv fn note_sequence(mut w: Worker, f: ReplayInput) needs { ReplayFeed } fails 
     }
 }
 
-priv fn stop_of(w: Worker, camera: freemix.replay.CameraId) -> Option<CameraStop> {
-    for (id, why, _) in w.stops { if id == camera { return .Some(why) } }
+priv fn stop_note(w: Worker, camera: freemix.replay.CameraId) -> Option<StopNote> {
+    for s in w.stops { if s.camera == camera { return .Some(s) } }
     .None
 }
 
+priv fn stop_of(w: Worker, camera: freemix.replay.CameraId) -> Option<CameraStop> {
+    if stop_note(w, camera) is .Some(s) { .Some(s.why) } else { .None }
+}
+
 /// Notes why a camera is not recorded. True if that is news.
-priv fn note_stop(mut w: Worker, camera: freemix.replay.CameraId, why: CameraStop) -> bool {
-    let news = stop_of(w, camera) != .Some(why)
-    w.stops.retain { s => s.0 != camera }
-    w.stops.push((camera, why, w.seen_ns))
+priv fn note_stop(mut w: Worker, camera: freemix.replay.CameraId, why: CameraStop, lost: bool = true) -> bool {
+    let next = StopNote { camera, why, seen_ns: w.seen_ns, since_ns: w.seen_ns, lost }
+    let news = true
+    if stop_note(w, camera) is .Some(old) {
+        if old.why == why {
+            next.since_ns = old.since_ns
+            next.lost = old.lost || lost
+            news = lost && !old.lost
+        }
+    }
+    w.stops.retain { s => s.camera != camera }
+    w.stops.push(next)
     news
+}
+
+// A disk that stops and goes on again and again must not fill the log, nor make the status blink. The first two ends within
+// a minute are told at once, because most troubles come once. After them a word ends only when the disk was well for ten
+// seconds, and until then the camera "loses pictures".
+// Another reason is told ten seconds after the last at the earliest.
+
+priv const STOP_ENDS_AT_ONCE: u64 = 2
+priv const STOP_MINUTE_NS: u64 = 60_000_000_000
+priv const STOP_CALM_NS: u64 = 10_000_000_000
+
+/// Its disk has stopped and gone on too often lately.
+priv fn stops_often(w: Worker, camera: freemix.replay.CameraId) -> bool {
+    let n: u64 = 0
+    for (id, at) in w.ends { if id == camera && w.seen_ns < at + STOP_MINUTE_NS { n += 1 } }
+    n >= STOP_ENDS_AT_ONCE
+}
+
+priv fn drop_stop(mut w: Worker, camera: freemix.replay.CameraId) {
+    w.stops.retain { s => s.camera != camera }
+    let now = w.seen_ns
+    w.ends.retain { e => now < e.1 + STOP_MINUTE_NS }
+    w.ends.push((camera, now))
 }
 
 /// A picture is on the camera's disk again. That says nothing of a disk that takes some of them.
 priv fn end_stop(mut w: Worker, camera: freemix.replay.CameraId) needs { ReplayFeed } {
-    if stop_of(w, camera).is_none() || stop_of(w, camera) == .Some(.Slow) { return }
-    w.stops.retain { s => s.0 != camera }
-    ReplayFeed.tell("input ${camera.input()} is recorded for replay again")
+    let .Some(s) = stop_note(w, camera) else { return }
+    if s.why == .Slow { return }
+    if stops_often(w, camera) {
+        // Another reason than a hang keeps its word until `ease_stops`.
+        if s.why == .Hangs && note_stop(mut w, camera, .Slow) {
+            ReplayFeed.fault("input ${camera.input()} loses pictures in replay again and again: its replay disk stands still for seconds at a time. The other inputs are not affected")
+        }
+        return
+    }
+    drop_stop(mut w, camera)
+    ReplayFeed.tell(if s.lost { "input ${camera.input()} is recorded for replay again" } else { "the replay disk of input ${camera.input()} is well again" })
 }
 
 /// So long after the last picture that its disk refused or lost a camera keeps its word, if the disk is well.
@@ -161,10 +217,12 @@ priv const STOP_KEPT_NS: u64 = 3_000_000_000
 
 /// A camera that sends nothing, or is no longer recorded, stores no picture that would show that its disk is well.
 priv fn ease_stops(mut w: Worker) needs { ReplayFeed, std.sys.Fs } {
-    for (camera, why, seen) in w.stops.clone() {
-        if w.seen_ns < seen + STOP_KEPT_NS || !disk_well(w, camera) { continue }
-        w.stops.retain { s => s.0 != camera }
-        ReplayFeed.tell(if why == .Slow { "every picture of input ${camera.input()} is recorded for replay again" } else { "the replay disk of input ${camera.input()} is well again" })
+    for s in w.stops.clone() {
+        let camera = s.camera
+        let kept = if stops_often(w, camera) { STOP_CALM_NS } else { STOP_KEPT_NS }
+        if w.seen_ns < s.seen_ns + kept || !disk_well(w, camera) { continue }
+        drop_stop(mut w, camera)
+        ReplayFeed.tell(if s.why == .Slow { "every picture of input ${camera.input()} is recorded for replay again" } else { "the replay disk of input ${camera.input()} is well again" })
     }
 }
 
@@ -177,20 +235,33 @@ priv fn disk_well(w: Worker, camera: freemix.replay.CameraId) -> bool needs { st
 /// A camera's own disk that fails is told once, until it takes a picture again. With every picture it would hide
 /// all other faults.
 priv fn tell_frame_fault(mut w: Worker, camera: freemix.replay.CameraId, e: LiveReplayError) needs { ReplayFeed, std.sys.Fs } {
-    if !(e is .Store { .. }) || e is .Store { error: .InvalidFrame { .. } } || !w.store.has_own_disk(camera) { return ReplayFeed.fault("${e}") }
+    if !(e is .Store { .. }) || e is .Store { error: .InvalidFrame { .. } } || !w.store.has_own_disk(camera) {
+        return ReplayFeed.fault_of("a picture of input ${camera.input()} is not recorded for replay: ${live_words(e)}", "${e}")
+    }
     let stop = disk_stop(w, camera, e)
     let why = match stop {
         .Gone => "its replay disk is gone or was exchanged. Connect that disk and restart the daemon, which does not start replay without it",
         .Hangs => HANG_TEXT,
-        .Full => "its replay disk has no room (${e}). It is tried again every ten seconds",
-        .Fails | .Slow => "its replay disk fails (${e}). Every new picture is tried",
+        .Full => "its replay disk has no room (${live_words(e)}). It is tried again every ten seconds",
+        .Fails | .Slow => "its replay disk fails (${live_words(e)}). Every new picture is tried",
     }
-    tell_stop(mut w, camera, stop, why)
+    tell_stop(mut w, camera, stop, why, "${e}")
 }
 
-priv fn tell_stop(mut w: Worker, camera: freemix.replay.CameraId, stop: CameraStop, why: str) needs { ReplayFeed } {
+priv fn tell_stop(mut w: Worker, camera: freemix.replay.CameraId, stop: CameraStop, why: str, raw: str = "") needs { ReplayFeed } {
+    if stop_waits(w, camera, stop) {
+        // What it was told as goes on.
+        let _ = note_stop(mut w, camera, stop_of(w, camera) ?? stop)
+        return
+    }
     if !note_stop(mut w, camera, stop) { return }
-    ReplayFeed.fault("input ${camera.input()} is not recorded for replay: ${why}. The other inputs are not affected")
+    ReplayFeed.fault_of("input ${camera.input()} is not recorded for replay: ${why}. The other inputs are not affected", raw)
+}
+
+/// Another word was told less than ten seconds ago. A disk that is gone takes somebody's hands, so that is told at once.
+priv fn stop_waits(w: Worker, camera: freemix.replay.CameraId, stop: CameraStop) -> bool {
+    let .Some(old) = stop_note(w, camera) else { return false }
+    old.why != stop && stop != .Gone && w.seen_ns < old.since_ns + STOP_CALM_NS
 }
 
 priv fn disk_stop(w: Worker, camera: freemix.replay.CameraId, e: LiveReplayError) -> CameraStop needs { std.sys.Fs } {
@@ -261,6 +332,9 @@ priv fn refuse_picture(mut w: Worker, camera: freemix.replay.CameraId, at_ns: u6
     }
 }
 
+/// After so long a deck asks again for a picture that its disk did not give in time.
+priv const PICTURE_AGAIN_NS: u64 = 250_000_000
+
 priv fn desk_position(c: freemix.replay.ReplayChannel, p: ReplayPlayer) -> DeckPosition {
     if p.live { return DeckPosition { live: .Some(c.angle), live_audio: sound_camera(c), live_gain: c.audio.gain_milli_db } }
     if cued(c) is .Some((event, _)) {
@@ -295,22 +369,28 @@ priv fn play_deck(mut w: Worker, id: freemix.replay.ReplayChannelId, count: u64,
     }
     let heard = if id == .A { try deck_audio(w.store, c, clip, mut p, mut w.voice_a, count, mut out.audio, ends) }
         else { try deck_audio(w.store, c, clip, mut p, mut w.voice_b, count, mut out.audio, ends) }
-    if heard is .Err(e) { ReplayFeed.fault("deck audio: ${e}") }
+    if heard is .Err(e) { ReplayFeed.fault_of("deck audio: ${e.words()}", "${e}") }
     if picture {
         // Reading the same picture again, or the same broken one, would only load the disk.
         let shown = match (try freemix.replay.SourceTimeline.resolve(w.store.timeline, c.angle, c.cursor_ns)) {
             .Ok(o) => o.synchronized_at_ns,
             .Err(_) => c.cursor_ns,
         }
-        if p.seen != .Some((c.angle.value, shown)) {
+        let news = p.seen != .Some((c.angle.value, shown))
+        // Except one that only came too late: a deck that stands still would never get it.
+        if news || (p.again_ns ?? std.u64.MAX) <= w.seen_ns {
             p.seen = .Some((c.angle.value, shown))
+            p.again_ns = .None
             let raw = std.bytes.Bytes.new()
             match (try w.store.frame_at(c.angle, c.cursor_ns, mut raw)) {
                 .Ok(frame) => {
                     w.picture_bytes = frame.width * frame.height * 4
                     out.picture = .Some(ReplayPicture { frame, rgba: std.bytes.Bytes.into_vec(move raw) })
                 }
-                .Err(e) => ReplayFeed.fault("deck picture: ${e}"),
+                .Err(e) => {
+                    if e.is_late() { p.again_ns = .Some(w.seen_ns + PICTURE_AGAIN_NS) }
+                    if news { ReplayFeed.fault_of("deck picture: ${e.words()}", "${e}") }
+                }
             }
         }
     }
@@ -540,7 +620,7 @@ priv fn export_some(mut w: Worker) -> bool
         .Err(e) => {
             w.unsaved = true
             w.stale = true
-            ReplayFeed.fault("export: ${e}")
+            ReplayFeed.fault_of("export: ${e.words()}", "${e}")
             false
         }
         .Ok(step) => {
@@ -565,7 +645,7 @@ priv fn save_again(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } 
         w.retry_ns = now_ns + RISK_RETRY_NS
         if (try w.store.save_library()) is .Err(e) {
             w.unsaved = true
-            ReplayFeed.fault("save: ${e}")
+            ReplayFeed.fault_of("the replay library is not saved: ${e.words()}", "${e}")
         }
         return
     }
@@ -574,7 +654,7 @@ priv fn save_again(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } 
     match (try w.store.save()) {
         // The writer's result tells.
         .Ok(_) => { if !w.away { w.unsaved = false } },
-        .Err(e) => ReplayFeed.fault("save: ${e}"),
+        .Err(e) => ReplayFeed.fault_of("the replay library is not saved: ${e.words()}", "${e}"),
     }
 }
 
@@ -658,7 +738,7 @@ priv fn tidy_when_idle(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.F
     if now_ns < w.tidy_ns || has_export(w) || w.unsaved || w.store.is_saving() || !w.captures.is_empty() { return }
     if cued(w.decks.a) is .Some(_) || cued(w.decks.b) is .Some(_) { return }
     if (try w.store.tidy_library(20_000)) is .Err(e) {
-        ReplayFeed.fault("library: ${e}")
+        ReplayFeed.fault_of("the replay library is not written anew: ${e.words()}", "${e}")
         w.tidy_ns = now_ns + 60_000_000_000
     }
 }
@@ -684,7 +764,7 @@ priv fn stop_worker_beside(mut w: Worker)
         w.store.hand_off(false)
         w.away = false
         // A movie that got its name meanwhile is saved as completed.
-        if (try w.exporter.follow_landing(mut w.store)) is .Err(e) { ReplayFeed.fault("export: ${e}") }
+        if (try w.exporter.follow_landing(mut w.store)) is .Err(e) { ReplayFeed.fault_of("export: ${e.words()}", "${e}") }
     }
     ReplayFeed.clear(.A)
     ReplayFeed.clear(.B)
@@ -773,7 +853,7 @@ pub fn run_live_replay_quad()
     ReplayFeed.abandon()
     ReplayFeed.disk_close()
     if done is .Err(e) {
-        ReplayFeed.fault("${e}")
+        ReplayFeed.fault_of("replay has ended: ${live_words(e)}", "${e}")
         ReplayFeed.enter(.Failed)
         fail e.clone()
     }

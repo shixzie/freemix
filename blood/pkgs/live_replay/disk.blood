@@ -65,7 +65,7 @@ priv fn note_flown(mut w: Worker, d: freemix.replay_io.DiskDone, now_ns: u64) ne
         let _ = w.disk.flying.try_remove(i)
         break
     }
-    if d.error is .Some(e) && !w.store.tells(d) { ReplayFeed.fault("disk: ${store_text(e)}") }
+    if d.error is .Some(e) && !w.store.tells(d) { ReplayFeed.fault_of("disk: ${e.words()}", "${e}") }
     for e in d.left { ReplayFeed.fault("disk: ${store_text(e)}") }
 }
 
@@ -98,7 +98,16 @@ priv fn follow_disk(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs, 
 
 /// What the store met by itself, each once.
 priv fn tell_trouble(mut w: Worker) needs { ReplayFeed } {
-    for e in w.store.take_trouble() { ReplayFeed.fault("replay store: ${store_text(e)}") }
+    let details = std.text.join(w.store.take_details(), "; ")
+    for e in w.store.take_trouble() {
+        let raw = "${e}"
+        // Its words are all that it has, so the first of these brings what stands behind them.
+        if e is .State { .. } {
+            raw = details.clone()
+            details = ""
+        }
+        ReplayFeed.fault_of("replay store: ${e.words()}", raw)
+    }
 }
 
 priv fn store_took(mut w: Worker, d: freemix.replay_io.DiskDone) -> bool needs { ReplayFeed } {
@@ -113,7 +122,7 @@ priv fn store_took(mut w: Worker, d: freemix.replay_io.DiskDone) -> bool needs {
 priv fn unsaved_answer(mut w: Worker, done: ReplayDone, detail: str) -> ReplayAnswer needs { ReplayFeed } {
     let .Export(job) = done else { return .Failed(.Unsaved { done, detail: detail.clone() }) }
     // It has not begun, so it can simply not be there.
-    if (try w.store.withdraw_export(job)) is .Err(e) { ReplayFeed.fault("export ${job.value} could not be taken back: ${e}") }
+    if (try w.store.withdraw_export(job)) is .Err(e) { ReplayFeed.fault_of("export ${job.value} could not be taken back", "${e}") }
     .Failed(.Refused { code: "store_failed", detail: detail.clone() })
 }
 

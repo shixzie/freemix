@@ -595,3 +595,96 @@ test "paper lanes: a deck that plays from a slow disk costs the other camera no 
         }
     }
 }
+
+/// Every call of the second folder takes `ns` for half a second, so that one picture there takes six times that.
+priv fn paper_pause(mut w: Worker, ns: u64, rest_ms: u64)
+    needs { ReplayFeed, CameraLanes, PaperTime, PaperWriter, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    PaperTime.slow(2, ns)
+    paper_rounds(mut w, 500)
+    PaperTime.slow(2, 3_000_000)
+    paper_rounds(mut w, rest_ms)
+}
+
+priv fn told_with(told: Vec<str>, words: str) -> u64 { told.filter { x => x.contains("input 2") && x.contains(words) }.len() }
+
+test "paper lanes: a disk that stands still while the queue holds its pictures is told as a wait, and as nothing worse" {
+    provide { std.sys.MemFs, NoSinks, freemix.live_sink.Volume.Unavailable, ReplayDesk.Live(two_disks()), PaperSender, PaperTime.Live, PaperClock, PaperLanes(2),
+        PaperWriter.Live } {
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        provide { CameraDisks(lane_dirs(), false), CameraVolumes(lane_dirs()) } {
+            let w = open_show(two_disks())?
+            ReplayFeed.disk_writer(true)
+            // Twenty pictures a second, and the queue holds 40.
+            PaperShow.send(w.host_ns, 0, 200, FRAME / 2)
+            paper_rounds(mut w, 1_000)
+            // 1.2 s, three times within a minute.
+            for _ in 0..3 {
+                paper_pause(mut w, 200_000_000, 2_000)
+                assert stop_words(mut w) == no_words()
+            }
+            paper_rounds(mut w, 3_000)
+            let h = ReplayDesk.health()
+            assert h.cameras[0].stored == 200 && h.cameras[1].stored == 200 && h.faults == 0
+            let told = ReplayDesk.take_faults()
+            assert told.len() == 2 && told[0].contains("input 2 waits for its replay disk") && told[1].contains("input 2 goes on, and nothing was lost")
+            ReplayFeed.disk_writer(false)
+            stop_worker_beside(mut w)?
+        }
+    }
+}
+
+test "paper lanes: a disk that stops and goes on again and again is told as that, and its word stays until ten good seconds" {
+    provide { std.sys.MemFs, NoSinks, freemix.live_sink.Volume.Unavailable, ReplayDesk.Live(two_disks()), PaperSender, PaperTime.Live, PaperClock, PaperLanes(2),
+        PaperWriter.Live } {
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        provide { CameraDisks(lane_dirs(), false), CameraVolumes(lane_dirs()) } {
+            let w = open_show(two_disks())?
+            ReplayFeed.disk_writer(true)
+            PaperShow.send(w.host_ns, 0, 1_100, FRAME / 2)
+            paper_rounds(mut w, 1_000)
+            let told: Vec<str> = []
+            for n in 0u64..8 {
+                paper_pause(mut w, 433_000_000, 4_000)
+                for x in ReplayDesk.take_faults() { told.push(x) }
+                // The first two ends are told at once.
+                assert stop_words(mut w) == (if n < 2 { no_words() } else { second_word(.DiskSlow) })
+            }
+            assert ReplayDesk.health().cameras[1].dropped_queue > 0 && ReplayDesk.health().cameras[0].dropped_queue == 0
+            assert told_with(told, "is not recorded for replay") == 3 && told_with(told, "is recorded for replay again") == 2
+            assert told_with(told, "again and again") == 1 && told_with(told, "waits for its replay disk") == 1 && told.len() == 7
+            paper_rounds(mut w, 5_000)
+            assert stop_words(mut w) == second_word(.DiskSlow)
+            paper_rounds(mut w, 8_000)
+            assert stop_words(mut w) == no_words()
+            assert ReplayDesk.take_faults() == ["every picture of input 2 is recorded for replay again"].to_vec()
+            ReplayFeed.disk_writer(false)
+            stop_worker_beside(mut w)?
+        }
+    }
+}
+
+test "paper lanes: a deck that is cued while its disk stands still gets its picture once the disk goes on" {
+    provide { std.sys.MemFs, NoSinks, freemix.live_sink.Volume.Unavailable, ReplayDesk.Live(two_disks()), PaperSender, PaperTime.Live, PaperClock, PaperLanes(2),
+        PaperWriter.Live } {
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        provide { CameraDisks(lane_dirs(), false), CameraVolumes(lane_dirs()) } {
+            let w = open_show(two_disks())?
+            ReplayFeed.disk_writer(true)
+            PaperShow.send(w.host_ns, 0, 200, FRAME)
+            paper_rounds(mut w, 10_500)
+            assert did(mut w, .SaveLast { seconds: 10, name: "goal", angles: [cam(2)] })
+            let _ = ReplayDesk.take_faults()
+            // One picture takes 3 s from now on.
+            PaperTime.slow(2, 500_000_000)
+            paper_rounds(mut w, 600)
+            assert did(mut w, .Cue { deck: .A, event: freemix.replay.EventId { value: 1 } })
+            assert paper_show(mut w, 700).0 == 0
+            PaperTime.slow(2, 3_000_000)
+            assert paper_show(mut w, 4_000).0 == 1
+            // The words of it once, however often it was asked for.
+            assert deck_faults().len() == 1
+            ReplayFeed.disk_writer(false)
+            stop_worker_beside(mut w)?
+        }
+    }
+}
