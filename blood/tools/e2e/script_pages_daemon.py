@@ -3,7 +3,7 @@ import json, os, struct, subprocess, time, zlib
 from web_cdp import BIN, WORK, Failed
 from wasm_daemon import Session, Show, expect, judge, passed
 
-DECK, BARS, PAGES = 50, 1, 5
+DECK, BARS, PAGES = 50, 1, 5     # IDs. A script names an input by its place in the list instead, and the deck is the fifth.
 WALK, ENDS, WRONG, MODULE = 1, 2, 3, 4      # script numbers
 
 TURNS = """(module
@@ -13,8 +13,8 @@ TURNS = """(module
   (memory 1)
   (data (i32.const 0) "back")
   (func (export "run")
-    (call $goto (i32.const 50) (i32.const 0) (i64.const 3))
-    (if (call $back (i32.const 50) (i32.const 0)) (then (call $log (i32.const 0) (i32.const 4))))))
+    (call $goto (i32.const 5) (i32.const 0) (i64.const 3))
+    (if (call $back (i32.const 5) (i32.const 0)) (then (call $log (i32.const 0) (i32.const 4))))))
 """
 
 
@@ -71,10 +71,10 @@ class Deck(Show):
 
 def main():
     show = Deck("pages", media=("--native-media",))
-    walk = "page_next 50\npage_next 50\nwait 5\npage_next 50\n"
+    walk = "page_next 5\npage_next 5\nwait 5\npage_next 5\n"
     show.script("script", "create", str(WALK), "Walk", "text:" + walk, "--as-admin")
-    show.script("script", "create", str(ENDS), "Ends", "text:page_last 50\npage_next 50\nwait 10\npage_first 50\npage_previous 50\n", "--as-admin")
-    show.script("script", "create", str(WRONG), "Wrong", "text:page_goto 50, 4\nlet ok = try page_next %d\n" % BARS, "--as-admin")
+    show.script("script", "create", str(ENDS), "Ends", "text:page_last 5\npage_next 5\nwait 10\npage_first 5\npage_previous 5\n", "--as-admin")
+    show.script("script", "create", str(WRONG), "Wrong", "text:page_goto 5, 4\nlet ok = try page_next %d\n" % BARS, "--as-admin")
     path = os.path.join(WORK, "turns.wat")
     open(path, "w").write(TURNS)
     show.script("script", "create", "--wat", path, str(MODULE), "Module", "--as-admin")
@@ -82,7 +82,7 @@ def main():
 
     trial = show.asked("script", "try", str(WALK))["trial"]
     lines = [(r["at"], r["text"]) for r in trial["lines"] if r.get("verdict") == "accepted"]
-    expect(trial["state"] == "done" and lines == [(0, "page_next 50"), (0, "page_next 50"), (5, "page_next 50")], "the trial: %s" % trial)
+    expect(trial["state"] == "done" and lines == [(0, "page_next 5"), (0, "page_next 5"), (5, "page_next 5")], "the trial: %s" % trial)
     show.at(1, "after a trial")
     passed("a trial lists three page turns as accepted and the show stands on page 1")
 
@@ -95,7 +95,8 @@ def main():
     passed("a script turned the pages it named, two on one frame, and both ends held")
 
     said = show.runs(WRONG)
-    expect(said[-1][0] == "failed" and show.run_state(WRONG) == "faulted", "a turn of bars ended with %s" % said)
+    # At line 2, the turn of the bars. Line 1 is good: with a wrong input it would be refused there.
+    expect(said[-1] == ("failed", "script_failed:refused:2:1") and show.run_state(WRONG) == "faulted", "a turn of bars ended with %s" % said)
     show.at(1, "after a part that was dropped")
     passed("a turn of an input without pages stops the script, also after try, and the part before it turns nothing")
 
@@ -106,7 +107,7 @@ def main():
 
     steps = [{"kind": "page", "input": str(DECK), "page": 4}, {"kind": "wait", "frames": 200}, {"kind": "page", "input": str(DECK), "page": 1}]
     show.agent("cuesheets.create", {"list": "1", "name": "Talk", "cues": [{"cue": "1", "name": "A", "autoFollow": False, "steps": steps}]}, "edit")
-    read = show.agent("cuesheets.get", {"list": "1"})
+    read = json.loads(show.cli("agent", "call", "cuesheets.get", '{"list": "1"}', "--control", "127.0.0.1:%d" % show.control, "--grant", "graphics-read"))
     expect('"page": 4' in json.dumps(read), "the saved cue: %s" % read)
     show.script("cue", "go", "1", "1")
     show.until("the cue shows page 5", lambda: show.page() == 5)
