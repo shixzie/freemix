@@ -369,11 +369,12 @@ priv fn rtmp_waiting(r: RtmpReader) -> u64 {
     std.num.min<u64>(r.deck.frames.len(), r.deck.sound.len() / (rtmp_stride(r.plan) * rtmp_tick(r)))
 }
 
-/// Once both pipes were read. A queue over its room grows while its pictures only wait for their sound, and for a burst
-/// once it plays; `rtmp_give` shortens it again. Only the backlog of a new connection is dropped, and what exceeds `most`.
+/// Once both pipes were read. A queue over its room grows while a start needs more than it holds, and for a burst once it
+/// plays; `rtmp_give` shortens it again. Only the backlog of a new connection is dropped, and what exceeds `most`.
 priv fn rtmp_trim(mut r: RtmpReader) {
     if r.deck.frames.len() <= r.deck.room { return }
-    if r.pace.begun || (r.deck.audio && !r.deck.deaf && rtmp_waiting(r) < r.reserve) { r.deck.room = std.num.min<u64>(r.deck.frames.len(), r.most) }
+    // The picture that makes the reserve full must stay too, or the start waits for it for ever.
+    if r.pace.begun || rtmp_waiting(r) <= r.reserve { r.deck.room = std.num.min<u64>(r.deck.frames.len(), r.most) }
     while r.deck.frames.len() > r.deck.room {
         rtmp_drop_tick(mut r)
         r.pace.opening.ran_over()

@@ -76,3 +76,57 @@ test "listener reserve: an SRT input plays on each new connection, however often
         }
     }
 }
+
+priv fn reserve_rtmp(sound: bool) -> RtmpReader fails { MediaError, BootError, RtmpPublishFileError, freemix.engine.EngineLoadError } {
+    let p = rtmp_live_project()?
+    let show = freemix.engine.from_project(p)?
+    let plan = plan_rtmp_publish_inputs(rtmp_live_plan(rtmp_live_text("", p.inputs[2].id.value))?, .Some(srt_native(p)), show, p)?[0].clone()
+    let most = rtmp_room(plan, 1)
+    let r = RtmpReader { plan: move plan, most, child: .Some(1) }
+    r.deck = RtmpDeck { video: true, audio: sound }
+    r
+}
+
+/// As `reserve_srt_play`. The sound comes `late` ticks after its picture.
+priv fn reserve_rtmp_play(mut r: RtmpReader, ticks: u64, comes: bool, late: u64) -> u64 {
+    let shown = 0u64
+    let bytes = rtmp_frame_bytes(r.plan)
+    for t in 0..ticks {
+        if comes {
+            rtmp_keep_picture(mut r, Vec.zeroed_u8(bytes))
+            if r.deck.audio && t >= late { rtmp_keep_sound(mut r, srt_tone(1_600, 0.5)) }
+        }
+        rtmp_trim(mut r)
+        if rtmp_take(mut r, 1_600) is .Some(_) { shown += 1 }
+    }
+    shown
+}
+
+test "listener reserve: an RTMP publisher plays at each new start of its decoder, however often it ran dry before" {
+    for sound in [true, false] {
+        let r = reserve_rtmp(sound)?
+        assert r.most >= 24
+        for spells in 0..RESERVE_SPELLS {
+            let name = "sound ${sound}, ${spells} spells"
+            r.deck = RtmpDeck { video: true, audio: sound }
+            pace_renew(mut r.pace)
+            let shown = reserve_rtmp_play(mut r, 90, true, 0)
+            assert "${name}: starts ${shown >= 60}" == "${name}: starts true"
+            assert reserve_rtmp_play(mut r, 40, false, 0) < 40
+            assert r.reserve == std.num.min<u64>(RTMP_DECK_PRIME + 2 * (spells + 1), r.most / 2)
+            let again = reserve_rtmp_play(mut r, 60, true, 0)
+            assert "${name}: goes on ${again >= 40}" == "${name}: goes on true"
+        }
+    }
+}
+
+test "listener reserve: an RTMP publisher whose sound comes later than its pictures starts although no picture is ever late" {
+    for late in [3u64, 5, 9, 15] {
+        for reserve in [RTMP_DECK_PRIME, 10] {
+            let r = reserve_rtmp(true)?
+            r.reserve = reserve
+            let shown = reserve_rtmp_play(mut r, 120, true, late)
+            assert "${late} ${reserve}: ${shown >= 80}" == "${late} ${reserve}: true"
+        }
+    }
+}
