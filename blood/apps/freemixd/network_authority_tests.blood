@@ -13,6 +13,8 @@ test "url authority: an rtsps input whose login names one opens only with an FFm
         live.roster.secrets = [parse_network_secret("cam-1", std.bytes.of_str(CAMERA_AUTHORITY))?]
         let refused = try open_network(mut live, id, camera("rtsps://127.0.0.1:9000/6.ts"), false, native_canvas(p)?)
         assert refused is .Err(e) && e.message.contains("needs an FFmpeg that checks rtsps certificates") && !e.message.contains("PLANTED") && !e.message.contains("127.0.0.1")
+        // What the page of a running daemon says of it, instead of "unsupported".
+        assert refused is .Err(e) && preparation_reason(e) == .CertificateUntrusted
         assert live.feeds.is_empty()
         live.roster.checks_rtsps = true
         open_network(mut live, id, camera("rtsps://127.0.0.1:9000/6.ts"), false, native_canvas(p)?)?
@@ -31,6 +33,46 @@ test "url authority: an rtsps input whose login names one opens only with an FFm
         assert live.feeds.len() == 2 && live.feeds[1].status.notice == .Some("tls_unchecked")
         close_feed(mut live.feeds[1])
     } }
+}
+
+/// An FFmpeg that says `known` of its TLS, or none that answers.
+priv layer AuthorityProbe(answers: bool, known: Option<freemix.live_sink.TlsChecks>): freemix.live_sink.Sinks {
+    fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } {
+        if !answers { fail .TooManySinks }
+        freemix.live_sink.SinkCaps { version: "script", x264: true, videotoolbox: true, aac: true, files: true,
+            segments: true, hls: true, rtmp: true, rtmps: true, srt: true, private_options: true, tls: known }
+    }
+    fn open(_spec: freemix.live_sink.SinkSpec) -> freemix.live_sink.SinkHandle fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+    fn push(_handle: freemix.live_sink.SinkHandle, _rgba: [u8], _master: [f32]) -> freemix.live_sink.PushOutcome fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+    fn limited(_handle: freemix.live_sink.SinkHandle, mut into: Vec<f32>) -> bool { false }
+    fn set_ceilings(_rows: [freemix.live_sink.SinkCeiling]) {}
+    fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
+    fn status(_handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+    fn log(_handle: freemix.live_sink.SinkHandle) -> str fails { freemix.live_sink.SinkError } { "" }
+    fn stop(_handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {}
+    fn abort(_handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {}
+    fn reap(_handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkReport fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+}
+
+/// What the daemon keeps after it asked such an FFmpeg. `before` stands for an answer from another time.
+priv fn authority_answer(answers: bool, known: Option<freemix.live_sink.TlsChecks>, before: bool) -> bool fails { NetworkSecretError } {
+    provide { AuthorityProbe(answers, known) } {
+        let roster = InputRoster { secrets: [parse_network_secret("cam-1", std.bytes.of_str(CAMERA_AUTHORITY))?], checks_rtsps: before }
+        ask_rtsps(mut roster, false)
+        roster.checks_rtsps
+    }
+}
+
+test "url authority: only an FFmpeg that says it checks rtsps is believed, and no answer means no" {
+    for before in [false, true] {
+        assert authority_answer(true, .Some(freemix.live_sink.TlsChecks { names: true, rtsps: true }), before)?
+        // One that checks names and addresses of other protocols, one that says nothing of TLS, one that does not run.
+        assert !authority_answer(true, .Some(freemix.live_sink.TlsChecks { names: true, addresses: true, rtsps: false }), before)?
+        assert !authority_answer(true, .Some(freemix.live_sink.TlsChecks {}), before)?
+        assert !authority_answer(true, .None, before)?
+        assert !authority_answer(false, .None, before)?
+    }
+    assert !(InputRoster {}).checks_rtsps
 }
 
 test "url authority: another protocol's authority asks nothing of rtsps, and FFmpeg is asked only where one may come" {
