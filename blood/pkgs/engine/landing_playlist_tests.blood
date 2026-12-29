@@ -1,0 +1,55 @@
+namespace freemix.engine
+
+// For which frame a playlist step is made that lands late. `playlist_fixture`, `transport`, `r_` and `lw_` are in other tests.
+
+test "landing playlist: what begins an item counts from the first picture, and what leaves it on air stops short of its end" {
+    // On air from frame 2 for 7 frames. The clock has got to frame 5.
+    let on = transport(playlist_fixture(.Off), .Start, 2)
+    observe_playlist_position(mut on.playlist, 5)
+    assert on.playlist.due_frame() == .Some(9) && on.playlist.observed_frame == 5
+    let steps: [(PlaylistOperation, u64, u64, u64)] = [
+        (.Stop, 4, 7, 7), (.Stop, 4, 12, 12), (.Next, 4, 12, 12), (.Previous, 4, 12, 12), (.Jump { entry: 50 }, 4, 12, 12),
+        (.MediaEnded { take: 1 }, 4, 12, 12), (.TimedStart { start: 1, at_ms: 0, late_frames: 0 }, 4, 12, 12),
+        (.Pause, 4, 7, 7), (.Pause, 4, 12, 8), (.Pause, 8, 20, 8), (.Resume, 4, 12, 8), (.TimedWait { start: 1, at_ms: 0 }, 4, 12, 8),
+        (.Advance, 9, 14, 9),
+        // The clock never goes back.
+        (.Stop, 4, 0, 5),
+    ]
+    for (operation, sent, shown, wanted) in steps {
+        assert playlist_landing_frame(on, operation, sent) == sent
+        let late = on.clone()
+        late.landing = .Some(shown)
+        std.test.assert_eq("${operation} sent for ${sent}, first seen on ${shown}", playlist_landing_frame(late, operation, sent), wanted)
+    }
+    // Before the time that it waits for, a start that is brought forward counts from its first picture.
+    let armed = transport(playlist_fixture(.Off), .Schedule { start_frame: 150, from: .None }, 100)
+    armed.landing = .Some(115)
+    std.test.assert_eq("brought forward", playlist_landing_frame(armed, .Advance, 111), 115)
+    // A command that nobody has on a disk is still held to the clock.
+    let _ = refused(on, .PlaylistControl { operation: .Stop, frame: 4 })
+}
+
+test "landing playlist: a stinger between two items shows the first picture of its clip, however late the step lands" {
+    let desc = freemix.switcher.StingerDescriptor { media_input: r_input(4), preload: true,
+        cut_point_frames: 0, audio_policy: .Muted, missing_media_fallback: .KeepProgram }
+    let s = playlist_fixture(.Off)
+    s.playlist.entries[1].transition = freemix.model.PlaylistTransition { kind: .Stinger, duration_frames: 5, stinger_slot: .Some(6) }
+    s.switcher.stinger_on_next_tick = true
+    s = r_ok(s, .ConfigureStinger { slot: 6, descriptor: desc })
+    s = r_ok(s, .PreloadStinger { slot: 6, media_available: true })
+    s = transport(s, .Schedule { start_frame: 10, from: .None }, 3)
+    s = tick_frame(s, EngineRuntime.new(), 9, 300).show
+    // `shown` is 10 if the step lands in the tick that sent it.
+    for shown in [10u64, 11, 14] {
+        let now = s.clone()
+        now.current_frame = if shown == 10 { 10 } else { shown - 1 }
+        now = lw_land(now, .PlaylistControl { operation: .Advance, frame: 10 }, shown)
+        for frame in shown..shown + 5 {
+            if frame > now.current_frame { now = tick_frame(now, EngineRuntime.new(), frame, frame * 33).show }
+            let .Some(run) = now.switcher.mixes[0].transition else { std.test.fail_msg("first seen on ${shown}: no stinger on picture ${frame}"); return }
+            assert run.kind == .Stinger { slot: 6 } && !run.first_picture_pending
+            std.test.assert_eq("first seen on ${shown}: clip picture on ${frame}", run.elapsed_frames.to_u64(), frame - shown)
+        }
+        assert now.playlist.state == .Playing { entry: 42, take: 1, cycle: 0, started_frame: 10 }
+    }
+}

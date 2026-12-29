@@ -24,6 +24,19 @@ priv fn part_start(show: ShowState, events: Vec<EngineEvent>) -> Option<PartStar
 /// The first picture that shows what a command for `frame` does.
 priv fn first_picture(show: ShowState, frame: u64) -> u64 { std.num.max(frame, show.landing ?? frame) }
 
+/// The frame that a playlist step sent for `frame` is made for. At a landing the playlist's clock has gone on, and that is no
+/// reason to refuse a step that the disk has. What begins an item or ends the list counts from the first picture that shows
+/// it, so the item keeps its length. What leaves the item on air stops short of its end, as the playlist's own clock does: a
+/// Pause pressed just before the end must not put the next item on air.
+priv fn playlist_landing_frame(show: ShowState, operation: PlaylistOperation, frame: u64) -> u64 {
+    if show.landing.is_none() { return frame }
+    let shown = first_picture(show, frame)
+    if (operation is .Pause | .Resume | .Advance | .TimedWait { .. }) && show.playlist.due_frame() is .Some(due) {
+        shown = std.num.max(frame, std.num.min(shown, due.saturating_sub(1)))
+    }
+    std.num.max(shown, show.playlist.observed_frame)
+}
+
 /// After a part of a script was carried out.
 priv fn settle_script_part(mut show: ShowState, run: u64, acted: bool, frame: u64, mut events: Vec<EngineEvent>) {
     let shown = first_picture(show, frame)
