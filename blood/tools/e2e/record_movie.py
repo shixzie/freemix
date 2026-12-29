@@ -100,6 +100,23 @@ def between(whole, before, after):
     return inside + whole.count(end) - before.count(end) + whole.count(begin) - after.count(begin)
 
 
+def unnumbered(pictures):
+    """Where the pictures without a number lie: (first, last) of each run of them."""
+    out = []
+    for i, p in enumerate(pictures):
+        if not p:
+            if out and out[-1][1] == i - 1:
+                out[-1][1] = i
+            else:
+                out.append([i, i])
+    return out
+
+
+def begun(pictures):
+    """Without what Program showed before the playlist began. Both slots record from the launch on."""
+    return pictures[next((i for i, p in enumerate(pictures) if p), len(pictures)):]
+
+
 def in_order(pictures):
     """Whether they are numbered pictures of the movie, each after the one before or held once more."""
     got = [p[1] for p in pictures if p]
@@ -112,7 +129,8 @@ def session_rows(folders):
         for path in glob.glob(folder + "/freemix-session*.json"):
             with open(path) as f:
                 for row in json.load(f)["files"]:
-                    out[os.path.basename(row["file"])] = row
+                    # Relative to the manifest. Two disks can each have a file of the same name.
+                    out[os.path.normpath(folder + "/" + row["file"])] = row
     return out
 
 
@@ -170,7 +188,8 @@ def faults(codec, name, encoder, room, spare):
             os.posix_fallocate(f.fileno(), 0, free - FLOOR + (20 << 20))
         d.until("the spare disk takes over", lambda: d.slot(2).get("storage_switches", 0) == 1, 15)
         time.sleep(4)
-        files.append(spare + "/b-002-part002.mov")
+        # The first file of the take on that disk, so it has the take's plain name.
+        files.append(spare + "/b-002.mov")
     row = d.slot(2)
     missing, disk_lost = row.get("missing", 0), row["recording"]["lost_frames"]
     cuts = re.findall(r"FREEMIXD_RECORDER_CUT\tv=1\tslot=2\t.*?reason=([a-z_]+)", d.said())
@@ -198,7 +217,11 @@ def faults(codec, name, encoder, room, spare):
     after = Daemon(*asked)
     lines = re.findall(r"FREEMIXD_RECORDING_RECOVERY\tv=1\tstatus=(\w+)\tcount=(\d+)(.*)", after.said())
     note("recovery: %s" % lines)
-    check("the launch mends the recordings and none fails", bool(lines) and all(s == "recovered" for s, _, _ in lines) and
+    note("manifests: %s" % sorted(os.path.relpath(p, WORK) for d in (WORK, room, spare) for p in glob.glob(d + "/.freemix-record-*.fmr")))
+    # The judge's file and the last one of slot 2. Slot 1's pass meets the manifest of slot 2 on the spare disk, which both have: it
+    # mends a part that lies there, and leaves one in slot 2's own folder to slot 2's pass.
+    check("the launch mends the recordings and none fails", {s for s, _, _ in lines} <= {"recovered", "elsewhere"} and
+          sum(int(n) for s, n, _ in lines if s == "recovered") == 2 and
           any(int(n) > 0 for n in re.findall(r"\ttruncated_bytes=(\d+)", " ".join(x for _, _, x in lines))), lines)
     after.until("the new launch records into a file of its own", lambda: after.slot(2)["state"] == "recording", 20)
     time.sleep(3)
@@ -211,8 +234,10 @@ def faults(codec, name, encoder, room, spare):
         return
     parts = [read_pictures(p) for p in files]
     judge = read_pictures(d.record)
-    for path, got in zip(files, parts):
-        check("%s: its pictures are the show's, in order" % os.path.basename(path), in_order(got), len(got))
+    early = len(parts[0]) - len(begun(parts[0]))
+    check("before the playlist b.mov has no more pictures than the judge", early <= len(judge) - len(begun(judge)), (early, len(judge) - len(begun(judge))))
+    for path, got in zip(files, [begun(parts[0])] + parts[1:]):
+        check("%s: its pictures are the show's, in order" % os.path.relpath(path, room + "/.."), in_order(got), (len(got), "without a number: %s" % unnumbered(got)[:6]))
     lost = between(judge, parts[0], parts[1])
     note("%s: %s pictures found; lost: %s with the killed encoder (told %d), %s at the change of disks, %d with the torn tail" % (
         codec, [len(p) for p in parts], lost, missing, between(judge, parts[1], parts[2]) if SMALL else "none", had - len(parts[-1])))
@@ -222,7 +247,7 @@ def faults(codec, name, encoder, room, spare):
         check("the change of disks cost none", between(judge, parts[1], parts[2]) == 0)
     check("the torn tail cost the pictures of one fragment and no other", len(parts[-1]) == had - gone and 0 < gone <= 9 and parts[-1] == held[:had - gone], (had, gone, len(parts[-1])))
     rows = session_rows([room, spare])
-    mine = [rows.get(os.path.basename(p), {}) for p in files]
+    mine = [rows.get(os.path.normpath(p), {}) for p in files]
     check("the session has the files with their pictures and their codec",
           [(r.get("frames"), (r.get("video") or {}).get("codec")) for r in mine] == [(len(p), name) for p in parts] and all(r["state"] != "Recording" for r in mine),
           [(r.get("file"), r.get("frames"), r.get("state"), r.get("video")) for r in mine])
