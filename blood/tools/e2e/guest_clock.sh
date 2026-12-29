@@ -4,7 +4,7 @@
 # At 60; FM_RATES="60 24" for the slowest show too. By the model nothing breaks at any show rate with 0.2 per cent, as
 # long as the network does not stall.
 # Then, at 60, four guests with true clocks behind a line that stands still (held_line.py): 80 ms may not be heard, 150 and
-# 200 ms break a voice once each and leave nothing out, and the daemon's count of breaks is what a listener hears.
+# 200 ms break a voice once at most and leave nothing out, and the daemon's count of breaks is what a listener hears.
 # FM_GUEST_STORIES="clocks" or "stalls" runs one of the two.
 # At the end one guest closes the connection while speaking and an operator removes the other one: Program's recording may
 # not have what still waited in the show then (RC-002). Without the drop it has all that was sent.

@@ -329,9 +329,10 @@ def clocks(held):
 
 
 # By the model of the queue, at 60 pictures a second and with posts of 60 ms: 80 ms never break a voice, 150 ms two times in
-# three and for 60 ms at most, 200 ms always and for 105 ms at most. Between two long ones the queue gives back some of what
-# it holds more after a break.
-STALLS = [(80, 5, 3), (150, 4, 20), (200, 2, 20)]     # ms, how often, seconds after each
+# three and for 77 ms at most, 200 ms always and for 131 ms at most. After a break the voice is late by up to 130 ms, half
+# of it after 20 s and a tenth after a minute, and bears the next stall better. So only the first stall of a kind is sure,
+# and the long ones wait until that is over.
+STALLS = [(80, 5, 3, 0, 0), (150, 4, 20, 0, 1), (200, 2, 20, 60, 3)]     # ms, how often, seconds after each, seconds before the first, breaks at least
 # A break fades out and in, 5 ms each, and is measured in steps of 5 ms.
 EDGES = 15
 
@@ -393,18 +394,25 @@ def stalls(held):
     # The queues come to rest, and what broke while the guests came does not count.
     time.sleep(20)
     start, first, rounds = time.time(), breaks(studio), []
-    for ms, times, rest in STALLS:
+    for ms, times, rest, pause, _ in STALLS:
+        time.sleep(pause)
         before, spans = breaks(studio), []
         for _ in range(times):
             spans.append(line.hold(ms))
             time.sleep(rest)
         after = breaks(studio)
         rounds.append((ms, spans, {guest: after[guest] - before[guest] for guest in before}))
+    late = {name: (caller.line(caller.slot) or {}).get("voice_late_ms") for name, caller, _ in people}
+    print("  late, 20 s after the last stall: %s" % ", ".join("%s %s ms" % (name, ms or 0) for name, ms in late.items()), flush=True)
     for name, caller, listener in people:
         if caller.why or listener.why:
             raise Failed("%s or the listener broke off: %s %s" % (name, caller.why, listener.why))
     bad, heard = [], {name: silences(name, listener, start) for name, _, listener in people}
-    for ms, spans, counted in rounds:
+    if not any(late.values()):
+        bad.append("no voice is said to be late 20 s after a stall that breaks every voice")
+    if max(ms or 0 for ms in late.values()) > 300:
+        bad.append("a voice is %s ms late" % max(ms or 0 for ms in late.values()))
+    for (ms, spans, counted), (_, _, _, _, least) in zip(rounds, STALLS):
         lengths = []
         for name, caller, _ in people:
             mine = 0
@@ -422,10 +430,11 @@ def stalls(held):
         chances, held_ms = len(spans) * len(people), max((b - a) * 1000 for a, b in spans)
         print("  stalls of %d ms (%.0f at most): %d of %d break a voice, by the daemon's count %d; silences of %s ms"
               % (ms, held_ms, len(lengths), chances, sum(counted.values()), " ".join(map(str, sorted(lengths))) or "-"), flush=True)
-        if ms <= 80 and (lengths or sum(counted.values())):
+        if ms <= 80 and held_ms > 100:
+            print("  NOTE the line stood still for %.0f ms instead of %d, so nothing is said about short stalls" % (held_ms, ms), flush=True)
+        elif ms <= 80 and (lengths or sum(counted.values())):
             bad.append("stalls of %d ms are heard" % ms)
-        # A quarter is far below what the model says, and enough to show that the count and the stalls are real.
-        if ms > 80 and len(lengths) * 4 < chances * (1 if ms < 200 else 3):
+        if len(lengths) < least:
             bad.append("only %d of %d stalls of %d ms break a voice, so nothing is proved about the count" % (len(lengths), chances, ms))
         if lengths and max(lengths) > held_ms - 80 + EDGES + 20:
             bad.append("a stall of %d ms is heard for %d ms" % (ms, max(lengths)))
