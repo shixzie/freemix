@@ -293,6 +293,9 @@ test "net tally: a device that something else still reaches stays connected with
     assert surface_link_turn(sockets, link) == .Some(2) && surface_link_turn(sockets, alone) == .Some(2)
 }
 
+/// Whether the first device is reachable, and how many addresses are waited for.
+priv fn sn_stands(page: freemix.protocol.SurfaceDeskMessage) -> (bool, u64) { (!page.devices.is_empty() && page.devices[0].connected, page.waiting.len()) }
+
 test "net tally: the first question after a long pause gets the state of now, whichever way it went" {
     let config = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(SN_AWAY)?), run: 9 }
     let core = su_core()
@@ -303,17 +306,26 @@ test "net tally: the first question after a long pause gets the state of now, wh
                 provide { ControlSurface.Live(config) } {
                     assert ControlSurface.open()? == 1
                     // Nobody has asked before, and no turn has run.
-                    assert sb_ask(.List { from: 0 }, 1)?.waiting.len() == 1
+                    assert sn_stands(sb_ask(.List { from: 0 }, 1)?) == (false, 1u64)
                     su_turn(1)
                     // The questions are 6.6 seconds apart, and each state is a second old.
                     SnPlace.put(true)
                     su_turn(168)
                     su_turn(200)
-                    assert sb_ask(.List { from: 0 }, 6_601)?.waiting.is_empty()
+                    assert sn_stands(sb_ask(.List { from: 0 }, 6_601)?) == (true, 0u64)
                     SnPlace.put(false)
                     su_turn(368)
                     su_turn(400)
-                    assert sb_ask(.List { from: 0 }, 13_201)?.waiting.len() == 1
+                    let away = sb_ask(.List { from: 0 }, 13_201)?
+                    assert sn_stands(away) == (false, 1u64)
+                    // The answer to an edit comes before the surfaces run with it, and tells what is true as well.
+                    let lamp = freemix.protocol.SurfaceDeskRow { device: "wall", kind: "lamp", control: "/b", target: "program.2" }
+                    let bound = sb_ask(.Bind { version: away.version.clone(), row: lamp }, 13_202)?
+                    assert sn_stands(bound) == (false, 1u64)
+                    SnPlace.put(true)
+                    su_turn(432)
+                    let gone = freemix.protocol.SurfaceDeskAction.Unbind { version: bound.version.clone(), device: "wall", kind: "lamp", control: "/b" }
+                    assert sn_stands(sb_ask(gone, 14_257)?) == (true, 0u64)
                     ControlSurface.close()
                 }
             }
@@ -355,5 +367,26 @@ test "net tally: the system's own word for a broadcast address is understood" {
     provide { NativeTestHost } {
         assert surface_is_broadcast(std.sys.Ipv4Addr.from_bits(0x7FFF_FFFF))
         assert !surface_is_broadcast(std.sys.Ipv4Addr.from_bits(0x7F00_0001))
+    }
+}
+
+test "net tally: a wait that no device shows is told after a pause as well" {
+    let text = "{\"version\":1,\"devices\":[],\"tally\":[{\"protocol\":\"tsl-3.1\",\"group\":true,\"from\":\"192.0.2.5\",\"send_to\":[\"239.1.2.3:8900\"],\"displays\":[{\"address\":1,\"input\":1}]}]}"
+    let config = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(text)?), run: 9 }
+    let core = su_core()
+    provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuPostBox, SnPlaceSwitch, SuAuthority(core) } { provide { SuNet } { provide { SnPlaceNet } {
+            provide { SurfaceBook.Live(.Some(SB_PATH)) } {
+                SurfaceBook.begin(freemix.automation.SurfaceDocument.read(text)?, text, [])
+                provide { ControlSurface.Live(config) } {
+                    assert ControlSurface.open()? == 0
+                    assert sb_ask(.List { from: 0 }, 1)?.waiting.len() == 1
+                    SnPlace.put(true)
+                    su_turn(200)
+                    assert sb_ask(.List { from: 0 }, 6_601)?.waiting.is_empty()
+                    ControlSurface.close()
+                }
+            }
+        } } }
     }
 }

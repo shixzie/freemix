@@ -300,3 +300,39 @@ test "surface profiles: presses that came to nothing stay counted when another f
         } }
     }
 }
+
+/// The names of the system's MIDI devices, and whether the file's first one is reachable.
+priv fn sb_here(page: freemix.protocol.SurfaceDeskMessage) -> (Vec<str>, bool) { (page.ports.clone() ?? [], page.devices[0].connected) }
+
+test "surface profiles: the first question after a long pause tells which controllers are plugged in now" {
+    let text = "{\"version\":1,\"devices\":[{\"id\":\"desk\",\"midi\":\"X-Touch\"}],\"faders\":[{\"device\":\"desk\",\"control\":\"cc.1.7\",\"target\":\"master\"}]}"
+    let document = freemix.automation.SurfaceDocument.read(text)?
+    let config = SurfaceConfig { layout: .Some(document.plan()?), run: 9 }
+    let core = su_core()
+    provide { SuWire, MidiSystem.Sim, std.sys.Clock.Test, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { SurfaceBook.Live(.Some(SB_PATH)) } { provide { OscNet, SuAuthority(core), SurfaceMidi.Live } {
+            SurfaceBook.begin(document, text, [])
+            provide { ControlSurface.Live(config) } {
+                sb_plug("X-Touch")
+                assert ControlSurface.open()? == 1
+                su_turn(1)
+                assert sb_here(sb_ask(.List { from: 0 }, 34)?) == (["X-Touch"].to_vec(), true)
+                // Each question comes 6.6 seconds after the last one, and the cable was moved meanwhile.
+                MidiSim.plug([])
+                std.sys.Clock.Test.advance(std.time.millis(6_600))
+                su_turn(200)
+                assert sb_here(sb_ask(.List { from: 0 }, 6_634)?) == (Vec<str>.new(), false)
+                sb_plug("X-Touch")
+                std.sys.Clock.Test.advance(std.time.millis(6_600))
+                su_turn(400)
+                assert sb_here(sb_ask(.List { from: 0 }, 13_234)?) == (["X-Touch"].to_vec(), true)
+                // One that the file does not name changes nothing else.
+                MidiSim.plug([MidiEndpoint { id: 1, name: "X-Touch", input: true }, MidiEndpoint { id: 2, name: "X-Touch", input: false }, MidiEndpoint { id: 3, name: "Pad", input: true }])
+                std.sys.Clock.Test.advance(std.time.millis(6_600))
+                su_turn(600)
+                assert sb_here(sb_ask(.List { from: 0 }, 19_834)?) == (["X-Touch", "Pad"].to_vec(), true)
+                ControlSurface.close()
+            }
+        } }
+    }
+}

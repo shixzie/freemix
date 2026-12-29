@@ -7,8 +7,6 @@ namespace freemixd_main
 
 /// Learning ends this long after the last question about it.
 priv const SURFACE_LEARN_MS: u64 = 30_000
-/// Devices are looked for this long after the last question.
-priv const SURFACE_ASKED_MS: u64 = 5_000
 
 /// A code of the protocol and a sentence without anything from the file.
 @derive(Eq, Show)
@@ -22,6 +20,10 @@ pub struct SurfaceBookPage { pub page: freemix.protocol.SurfaceDeskMessage }
 
 @derive(Copy, Eq, Show)
 priv enum SurfaceBookFile { Saved, Writing, Failed, Conflict }
+
+/// A device of the file as it was when the surfaces last told, and whether it was reachable. An answer to an edit comes
+/// before they run with it, so its place in the list says nothing.
+priv struct SurfaceBookHere { id: str, midi: str, connected: bool }
 
 priv struct SurfaceBookState {
     document: freemix.automation.SurfaceDocument
@@ -40,8 +42,9 @@ priv struct SurfaceBookState {
     /// Learning a device that is not in the file has added it to the plan.
     guest: bool = false
     asked_ms: Option<u64> = .None
+    /// None until the surfaces have looked for the first time.
     ports: Option<Vec<str>> = .None
-    connected: Vec<bool> = []
+    here: Vec<SurfaceBookHere> = []
     waiting: Vec<freemix.protocol.SurfaceDeskWait> = []
     running: bool = true
     closed: bool = false
@@ -60,11 +63,11 @@ pub shareable service SurfaceBook default SurfaceBook.Off {
     /// Whether somebody asked since the last time that every lamp is sent again.
     fn refresh() -> bool
     fn heard(bytes: [u8], now_ms: u64)
-    /// Whether somebody looks at the page.
-    fn asked(now_ms: u64) -> bool
-    fn tell(ports: Option<Vec<str>>, connected: Vec<bool>, running: bool)
-    /// What has no way out now. Told at once, whether somebody looks or not: the first look after a pause must be right.
-    fn waits(waiting: Vec<freemix.protocol.SurfaceDeskWait>)
+    /// The MIDI devices of the system now.
+    fn tell(ports: Vec<str>)
+    /// Which devices are reachable, what has no way out, and whether the surfaces run. Told in one step and as soon as it
+    /// changes, whether somebody looks or not: the first look after a pause must be right, and no part may be older.
+    fn stands(connected: [bool], waiting: Vec<freemix.protocol.SurfaceDeskWait>, running: bool)
 
     // For the worker.
     /// Writes what is due; `false` when nothing was.
@@ -87,9 +90,8 @@ pub layer SurfaceBook.Off: SurfaceBook {
     fn learning() -> Option<str> { .None }
     fn refresh() -> bool { false }
     fn heard(bytes: [u8], now_ms: u64) {}
-    fn asked(now_ms: u64) -> bool { false }
-    fn tell(ports: Option<Vec<str>>, connected: Vec<bool>, running: bool) {}
-    fn waits(waiting: Vec<freemix.protocol.SurfaceDeskWait>) {}
+    fn tell(ports: Vec<str>) {}
+    fn stands(connected: [bool], waiting: Vec<freemix.protocol.SurfaceDeskWait>, running: bool) {}
     fn store() -> bool { false }
     fn close() {}
     fn closed() -> bool { true }
@@ -187,7 +189,7 @@ priv fn surface_book_page(s: SurfaceBookState, from: u32) -> freemix.protocol.Su
     let devices = s.document.devices()
     for i in 0..devices.len() {
         out.devices.push(freemix.protocol.SurfaceDeskDevice { id: devices[i].id.clone(), midi: devices[i].midi.clone(), role: devices[i].role.clone(),
-            connected: !s.due && i < s.connected.len() && s.connected[i] })
+            connected: s.here.any { was => was.connected && was.id == devices[i].id && was.midi == devices[i].midi } })
     }
     let rows = s.document.rows()
     out.total = rows.len().to_u32()
@@ -254,15 +256,21 @@ pub layer SurfaceBook.Live(path: Option<str>): SurfaceBook needs { std.sys.Fs } 
     fn refresh() -> bool { state.with { mut s => std.mem.replace(mut s.refresh, false) } }
     fn learning() -> Option<str> { state.with { s => s.learning.clone() } }
     fn heard(bytes: [u8], now_ms: u64) { state.with { mut s => s.learner.feed(bytes, now_ms) } }
-    fn asked(now_ms: u64) -> bool { state.with { s => s.asked_ms is .Some(last) && now_ms.saturating_sub(last) <= SURFACE_ASKED_MS } }
-    fn tell(ports: Option<Vec<str>>, connected: Vec<bool>, running: bool) {
+    fn tell(ports: Vec<str>) { state.with { mut s => s.ports = .Some(ports.clone()) } }
+    fn stands(connected: [bool], waiting: Vec<freemix.protocol.SurfaceDeskWait>, running: bool) {
         state.with { mut s =>
-            if ports.is_some() { s.ports = ports.clone() }
-            s.connected = connected.clone()
+            // After an edit they open again and tell, and until then these are the devices of the old file.
+            if s.due { return }
+            let devices = s.document.devices()
+            let here: Vec<SurfaceBookHere> = []
+            for i in 0..devices.len() {
+                here.push(SurfaceBookHere { id: devices[i].id.clone(), midi: devices[i].midi.clone(), connected: i < connected.len && connected[i] })
+            }
+            s.here = here
+            s.waiting = waiting.clone()
             s.running = running
         }
     }
-    fn waits(waiting: Vec<freemix.protocol.SurfaceDeskWait>) { state.with { mut s => s.waiting = waiting.clone() } }
 
     fn store() -> bool {
         let work: Option<(str, str)> = state.with { s => if s.file == .Writing { .Some((s.document.text(), s.stored.clone())) } else { .None } }

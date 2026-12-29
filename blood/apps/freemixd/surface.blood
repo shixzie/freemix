@@ -115,6 +115,9 @@ priv struct SurfaceState {
     looked_ms: Option<u64> = .None
     absent: Vec<std.sys.Ipv4Addr> = []
     news: Vec<str> = []
+    /// Which devices the book knows to be reachable, and whether an address came or went since it was told.
+    there: Vec<bool> = []
+    moved: bool = false
     links: Vec<SurfaceDeckLink> = []
     report: SurfaceReport = SurfaceReport {}
     frame: Option<u64> = .None
@@ -141,8 +144,8 @@ pub service ControlSurface {
     fn close()
 }
 
-/// A line for each address that came or went since the last look, and the state for the page.
-priv fn surface_tell_ways(mut s: SurfaceState) needs { SurfaceBook } {
+/// A line for each address that came or went since the last look.
+priv fn surface_tell_ways(mut s: SurfaceState) {
     let absent: Vec<std.sys.Ipv4Addr> = []
     let lines: Vec<str> = []
     for way in s.sockets.named {
@@ -155,12 +158,12 @@ priv fn surface_tell_ways(mut s: SurfaceState) needs { SurfaceBook } {
         } else { "freemixd: control surface: address ${way.from.text()} is there. Tally and OSC for ${groups} leave now" })
     }
     s.absent = absent
-    SurfaceBook.waits(surface_waits(s.sockets))
+    if !lines.is_empty() { s.moved = true }
     for line in lines { s.news.push(line.clone()) }
 }
 
 /// Looks once a second. What waited for an address is told everything again: devices by their new connection.
-priv fn surface_look(mut s: SurfaceState, mut parts: SurfaceParts, now_ms: u64) needs { std.sys.Net, std.os.Libc, SurfaceBook } {
+priv fn surface_look(mut s: SurfaceState, mut parts: SurfaceParts, now_ms: u64) needs { std.sys.Net, std.os.Libc } {
     if s.sockets.named.is_empty() || (s.looked_ms is .Some(last) && now_ms.saturating_sub(last) < SURFACE_LOOK_MS) { return }
     s.looked_ms = .Some(now_ms)
     let back = surface_look_ways(mut s.sockets)
@@ -168,6 +171,15 @@ priv fn surface_look(mut s: SurfaceState, mut parts: SurfaceParts, now_ms: u64) 
         if parts.tallies.rows[i].from is .Some(ip) && back.contains(ip) { parts.tallies.unsent(i) }
     }
     surface_tell_ways(mut s)
+}
+
+/// Hands over what the page says about the devices, all of it from the same moment.
+priv fn surface_stands(mut s: SurfaceState, there: Vec<bool>) needs { SurfaceBook } {
+    SurfaceBook.stands(there.view_of(), surface_waits(s.sockets), true)
+    s.there = there.clone()
+    s.moved = false
+    // A controller that came or went is in the system's list too.
+    s.told_ms = .None
 }
 
 priv fn surface_open(mut s: SurfaceState, plan: freemix.automation.SurfacePlan)
@@ -197,6 +209,10 @@ priv fn surface_open(mut s: SurfaceState, plan: freemix.automation.SurfacePlan)
     let huis: Vec<Option<freemix.automation.HuiLink>> = []
     for device in layout.devices { huis.push(if device.hui { .Some(freemix.automation.HuiLink.new()) } else { .None }) }
     s.report.devices = layout.devices.len()
+    // For whoever asks before the first turn, which looks for the controllers.
+    let there: Vec<bool> = []
+    for device in layout.devices { there.push(!device.link.is_midi() && surface_link_turn(s.sockets, device.link).is_some()) }
+    surface_stands(mut s, there)
     if !plan.wheels.is_empty() && s.links.is_empty() { s.links = [SurfaceDeckLink {}, SurfaceDeckLink {}] }
     s.parts = .Some(SurfaceParts {
         cameras: freemix.automation.SurfaceCameras.new(layout),
@@ -422,7 +438,8 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     surface_camera_turn(mut parts.cameras, run, mut s.next_request, now_ms)
     s.report.cameras = parts.cameras.stats
     s.report.connected = connected
-    surface_tell(mut s, there, now_ms)
+    if s.moved || there != s.there { surface_stands(mut s, there) }
+    surface_tell(mut s, now_ms)
 
     let view = SurfaceShow.read_surface(s.targets)
     parts.desk.saw(view)
@@ -503,16 +520,16 @@ priv fn surface_poll(mut s: SurfaceState, mut parts: SurfaceParts, run: u64, now
     s.report.turns = parts.knobs.stats()
 }
 
-/// Tells whoever sets up the surfaces what is plugged in, twice a second.
-priv fn surface_tell(mut s: SurfaceState, there: Vec<bool>, now_ms: u64) needs { SurfaceMidi, SurfaceBook } {
-    if !SurfaceBook.asked(now_ms) { return }
+/// Tells the page which MIDI devices the system has, twice a second and whoever asks: an agent asks only once.
+priv fn surface_tell(mut s: SurfaceState, now_ms: u64) needs { SurfaceMidi, SurfaceBook } {
+    if !SurfaceBook.enabled() { return }
     if s.told_ms is .Some(last) && now_ms.saturating_sub(last) < 500 { return }
     s.told_ms = .Some(now_ms)
     let ports: Vec<str> = []
     for name in SurfaceMidi.names() {
         if ports.len() < freemix.protocol.MAX_SURFACE_DESK_PORTS && name.len() <= freemix.protocol.MAX_SURFACE_DESK_NAME { ports.push(name.clone()) }
     }
-    SurfaceBook.tell(.Some(ports), there, true)
+    SurfaceBook.tell(ports)
 }
 
 /// Name displays, knob lights and coloured pads, after the motors and lamps.
@@ -550,10 +567,7 @@ priv fn surface_reopen(mut s: SurfaceState, plan: freemix.automation.SurfacePlan
     s.earlier.pulls += s.report.input.dropped_pulls
     s.report.input = freemix.automation.SurfaceStats {}
     s.told_ms = .None
-    if (try surface_open(mut s, plan)).is_err() {
-        SurfaceBook.tell(.None, [], false)
-        SurfaceBook.waits([])
-    }
+    if (try surface_open(mut s, plan)).is_err() { SurfaceBook.stands([], [], false) }
 }
 
 /// One try for each lamp, and none after a device has failed.
