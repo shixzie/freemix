@@ -4,22 +4,28 @@ namespace freemix.gateway
 // 2 is a scoreboard on overlay 1 with 8 to 6 in Q1, clock 1 a countdown of a
 // minute and clock 2 a time of day.
 
-/// How often the clocks were read, which each copy for a page does once.
+/// How often the clocks were read, which each copy of them does once, and how often a title or their list was.
 priv shareable service ClockReads {
     fn add()
     fn total() -> u64
+    fn add_title()
+    fn titles() -> u64
 }
 
 priv layer CountedReads: ClockReads {
     let reads: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     fn add() { reads.with { mut n => n += 1 } }
     fn total() -> u64 { reads.with { n => n } }
+    let asked: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn add_title() { asked.with { mut n => n += 1 } }
+    fn titles() -> u64 { asked.with { n => n } }
 }
 
 /// Reads the core that `MixerFixture` keeps, as the daemon's desks would.
 priv layer ClocksShow: freemix.ingress.Editors needs { freemix.ingress.Editors, MixerProbe, ClockReads } {
     fn title_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.TitleDeskRequest) -> Option<freemix.protocol.TitleDeskMessage> {
         if !caller.role.allows_edit() && !caller.role.allows_transition() { return .None }
+        ClockReads.add_title()
         match freemix.control.title_query_reply(MixerProbe.show(), freemix.control.ControlConfig.default_server(), MixerProbe.revision(), request, caller.web) {
             .Ok(reply) => .Some(reply.clone()),
             .Err(_) => .None,
@@ -260,6 +266,7 @@ test "web clocks: readers of one role share a copy of the show for 250 ms, each 
             let operator = extract(authenticate(server, "switch"), COOKIE)
             let first = page_text(server, "/clocks", one)
             assert ClockReads.total() == 1
+            let asked = ClockReads.titles()
             let second = page_text(server, "/clocks", two)
             assert rm_key(second) != rm_key(first) && !second.contains(rm_key(first)) && second.replace(rm_key(second), rm_key(first)) == first
             wg_policy("clocks", server.call(get("/clocks", two)), second)
@@ -268,7 +275,7 @@ test "web clocks: readers of one role share a copy of the show for 250 ms, each 
                 assert page_text(server, "/clocks?offset=${i}&more=${i}", if i % 2 == 0 { one } else { two }).contains("Hawks")
                 assert page_text(server, "/clocks?lang=es", if i % 2 == 0 { one } else { two }).contains(">Relojes y marcador</a>")
             }
-            assert ClockReads.total() == 1
+            assert ClockReads.total() == 1 && ClockReads.titles() == asked
             // Each other role has a copy of its own, without what it may not see, and leaves the first one as it is.
             for _ in 0..2 {
                 assert !page_text(server, "/clocks", viewer).contains("Hawks")
@@ -276,21 +283,53 @@ test "web clocks: readers of one role share a copy of the show for 250 ms, each 
                 assert page_text(server, "/clocks", two) == second
             }
             assert ClockReads.total() == 3
-            // So has each title.
-            assert page_text(server, "/clocks?input=3", two).contains("no longer a title") && ClockReads.total() == 4
+            // So has each title, and the clocks that are there serve all of them.
+            let before = ClockReads.titles()
+            assert page_text(server, "/clocks?input=3", two).contains("no longer a title") && ClockReads.titles() > before && ClockReads.total() == 3
             // The other tablet's press is on the next answer, without a wait. The role that sees least asks first now.
             assert ck_press(server, two, second, "score-home", "2", "sport=basketball", 1).ok
-            assert !page_text(server, "/clocks", viewer).contains("Hawks") && ClockReads.total() == 5
-            assert page_text(server, "/clocks", one).contains("id='now-home' dir='auto'>10</b>") && ClockReads.total() == 6
+            assert !page_text(server, "/clocks", viewer).contains("Hawks") && ClockReads.total() == 4
+            assert page_text(server, "/clocks", one).contains("id='now-home' dir='auto'>10</b>") && ClockReads.total() == 5
             // A copy is 249 ms old at most.
             std.sys.Clock.Test.advance(std.time.millis(249))
             for _ in 0..20 { let _ = page_text(server, "/clocks", two) }
-            assert ClockReads.total() == 6
+            assert ClockReads.total() == 5
             std.sys.Clock.Test.advance(std.time.millis(1))
             for _ in 0..20 { let _ = page_text(server, "/clocks", two) }
-            assert ClockReads.total() == 7
+            assert ClockReads.total() == 6
             // Without a sign-in nothing is read, and no copy is shown.
-            assert !server.get("/clocks").body_text()?.contains("Hawks") && ClockReads.total() == 7
+            assert !server.get("/clocks").body_text()?.contains("Hawks") && ClockReads.total() == 6
+        } } }
+    }
+}
+
+test "web clocks: another title costs that title and no clock, however many are asked for, and no part gets older than 250 ms" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, CountedReads, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(ck_config(), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, TallyDesk.Off, WebPreviews.Off } {
+        provide { MixerMeters, ClocksShow } { provide { PairedBrowser } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let jar = extract(authenticate(server, "boss"), COOKIE)
+            assert page_text(server, "/clocks", jar).contains("Game &lt;u&gt;") && ClockReads.total() == 1
+            // More titles than are kept, twice round: each is read again, and the clocks are not.
+            for round in 0..2u64 {
+                for i in 0..DESK_BOARDS + 4 {
+                    let before = ClockReads.titles()
+                    let html = page_text(server, "/clocks?input=${100 + i}", jar)
+                    assert html.contains("no longer a title") && html.contains("Game &lt;u&gt;") && ClockReads.titles() > before
+                }
+                assert ClockReads.total() == 1
+            }
+            // A scoreboard that was read late does not keep the clocks beside it, nor they the scoreboard.
+            std.sys.Clock.Test.advance(std.time.millis(200))
+            assert page_text(server, "/clocks?input=2", jar).contains("Hawks") && ClockReads.total() == 1
+            let before = ClockReads.titles()
+            std.sys.Clock.Test.advance(std.time.millis(50))
+            assert page_text(server, "/clocks?input=2", jar).contains("Hawks") && ClockReads.total() == 2 && ClockReads.titles() == before
+            std.sys.Clock.Test.advance(std.time.millis(200))
+            assert page_text(server, "/clocks?input=2", jar).contains("Hawks") && ClockReads.total() == 2 && ClockReads.titles() > before
+            // What the page says of its own age, in the language of its reader.
+            assert page_text(server, "/clocks", jar).contains("up to 0.75 s behind the show") && page_text(server, "/clocks?lang=es", jar).contains("hasta 0,75 s por detrás")
         } } }
     }
 }

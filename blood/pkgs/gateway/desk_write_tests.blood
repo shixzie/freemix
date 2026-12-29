@@ -136,6 +136,15 @@ priv fn dw_look(key: str, content: DeskContent, focus: u64 = 0, tag: str = "en")
     DeskLook { key: key.clone(), page: DeskPage { place: DeskPlace { path: GUESTS.clone(), tag: tag.clone(), es: tag == "es", paired: false, focus, offset: 0, done: false, plain: false }, content: content.clone() } }
 }
 
+/// The Clocks page's content for this role, with nothing shared.
+priv fn dw_clocks(role: freemix.protocol.Role) -> DeskContent
+    needs { freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } fails { freemix.api.ApiError } {
+    let copies = desk_copies()
+    let made = (try desk_shown(copies, CLOCKS, 0, mix_caller(role), std.sys.Clock.now() / 1_000_000))
+    let _ = std.sync.Mutex.into_inner(move copies)
+    made?
+}
+
 test "desk pages: what is copied for a role has nothing in it that the role may not see" {
     provide { std.sys.MemFs, std.sys.Clock.Test, CountedReads, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, MixerFixture(ck_config(), "") } {
         provide { DwLobby("eight") } {
@@ -156,13 +165,13 @@ test "desk pages: what is copied for a role has nothing in it that the role may 
             assert look.inputs.is_empty() && look.links == 5
         }
         provide { ClocksShow } {
-            let .Clocks(viewer) = clocks_look(mix_caller(.Viewer), 0)? else { assert false; return }
+            let .Clocks(viewer) = dw_clocks(.Viewer)? else { assert false; return }
             assert viewer.board == BoardLook.Denied && !viewer.runs
             for c in viewer.clocks ?? [] { assert c.start == "clock-role" && c.adjust == "clock-role" }
             // An operator runs the clocks, and sees the score but not what changes it.
-            let .Clocks(operator) = clocks_look(mix_caller(.Operator), 0)? else { assert false; return }
+            let .Clocks(operator) = dw_clocks(.Operator)? else { assert false; return }
             assert operator.runs && operator.board is .Card(card) && card.numbers is .Some(n) && n.home_score == "8" && n.sport is .None && n.off == "score-role"
-            let .Clocks(graphics) = clocks_look(mix_caller(.Graphics), 0)? else { assert false; return }
+            let .Clocks(graphics) = dw_clocks(.Graphics)? else { assert false; return }
             assert !graphics.runs && graphics.board is .Card(card) && card.numbers is .Some(n) && n.sport is .Some(_) && n.off.is_empty()
         }
     }
@@ -203,22 +212,33 @@ test "desk pages: readers of the Guests page share a copy for 250 ms, and anothe
     }
 }
 
-test "desk pages: a copy is found only for the page, role and title that it was made for, and few are kept" {
+test "desk pages: a copy is found only for the part, role and title that it was made for, and few are kept" {
     let copies = desk_copies()
     let roles = [freemix.protocol.Role.Viewer, .Audio, .Replay, .Graphics, .Operator, .Admin]
+    let parts: Vec<(DeskPart, DeskShared)> = [(.Guests, .Guests(.GuestsOff)), (.Clocks, .Clocks(.None)), (.Board { title: 0 }, .Board(.Denied)), (.Board { title: 7 }, .Board(.Missing))]
     for made in roles {
-        desk_forget(copies)
-        desk_keep(copies, DeskReader { path: GUESTS.clone(), role: made, title: 0 }, 1_000, .GuestsOff)
-        for asks in roles { assert desk_copy(copies, DeskReader { path: GUESTS.clone(), role: asks, title: 0 }, 1_000).is_some() == (asks == made) }
-        assert desk_copy(copies, DeskReader { path: CLOCKS.clone(), role: made, title: 0 }, 1_000).is_none()
-        assert desk_copy(copies, DeskReader { path: GUESTS.clone(), role: made, title: 7 }, 1_000).is_none()
-        // Too old, and from a clock that went back.
-        for now in [1_250u64, 999] { assert desk_copy(copies, DeskReader { path: GUESTS.clone(), role: made, title: 0 }, now).is_none() }
+        for m in 0..parts.len() {
+            desk_forget(copies)
+            desk_keep(copies, DeskReader { part: parts[m].0, role: made }, 1_000, parts[m].1)
+            for asks in roles {
+                for a in 0..parts.len() { assert desk_copy(copies, DeskReader { part: parts[a].0, role: asks }, 1_000).is_some() == (asks == made && a == m) }
+            }
+            // Too old, and from a clock that went back.
+            for now in [1_250u64, 999] { assert desk_copy(copies, DeskReader { part: parts[m].0, role: made }, now).is_none() }
+        }
     }
-    for i in 0..60u64 { desk_keep(copies, DeskReader { path: CLOCKS.clone(), role: .Admin, title: i }, 1_001, .GuestsOff) }
-    assert copies.with({ c => c.rows.len() }) == DESK_COPIES && desk_copy(copies, DeskReader { path: CLOCKS.clone(), role: .Admin, title: 59 }, 1_001).is_some()
+    // Any number of titles leaves the guests and the clocks where they are.
+    desk_forget(copies)
+    for role in roles {
+        desk_keep(copies, DeskReader { part: .Guests, role }, 1_000, .Guests(.GuestsOff))
+        desk_keep(copies, DeskReader { part: .Clocks, role }, 1_000, .Clocks(.None))
+    }
+    for i in 0..60u64 { desk_keep(copies, DeskReader { part: .Board { title: i }, role: .Admin }, 1_001, .Board(.Missing)) }
+    assert copies.with({ c => c.rows.len() }) == 2 * roles.len() + DESK_BOARDS
+    for role in roles { assert desk_copy(copies, DeskReader { part: .Clocks, role }, 1_001).is_some() && desk_copy(copies, DeskReader { part: .Guests, role }, 1_001).is_some() }
+    for i in 0..60u64 { assert desk_copy(copies, DeskReader { part: .Board { title: i }, role: .Admin }, 1_001).is_some() == (i >= 60 - DESK_BOARDS) }
     // The next copy takes those along that no longer count.
-    desk_keep(copies, DeskReader { path: CLOCKS.clone(), role: .Admin, title: 1 }, 2_000, .GuestsOff)
+    desk_keep(copies, DeskReader { part: .Board { title: 1 }, role: .Admin }, 2_000, .Board(.Missing))
     assert copies.with({ c => c.rows.len() }) == 1
     let _ = std.sync.Mutex.into_inner(move copies)
 }

@@ -96,7 +96,9 @@ priv fn clocks_part(t: Tongue, frame: freemix.catalog.PageFrame, look: ClocksLoo
     let out = if look.runs { "" } else { desk_note(frame, "clock-role") }
     out.push("<div class='grid'>")
     for row in rows { out.push(clock_card(t, look.runs, row)) }
-    out.push("</div>")
+    // `DESK_COPY_MS` beside the half second between two questions of the page.
+    out.push("</div><p>${say(t, "The clocks and the scoreboard are read twice a second and can be up to 0.75 s behind the show. Do not count an air time off them.",
+        "Los relojes y el marcador se leen dos veces por segundo y pueden ir hasta 0,75 s por detrás de la producción. No cuentes con ellos un tiempo en emisión.")}</p>")
     out
 }
 

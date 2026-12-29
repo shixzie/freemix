@@ -8423,6 +8423,10 @@ msgctxt "web.ab6ae57b0b7f"
 msgid "This show has no clocks. They are made in Studio, on the Clocks page."
 msgstr "لا توجد ساعات في هذا العرض. تُنشأ في Studio، في صفحة الساعات."
 
+msgctxt "web.66c5b23aa9bd"
+msgid "The clocks and the scoreboard are read twice a second and can be up to 0.75 s behind the show. Do not count an air time off them."
+msgstr "تُقرأ الساعات ولوحة النتائج مرتين في الثانية وقد تتأخر عن العرض حتى 0.75 ثانية. لا تحسب بها وقتًا على الهواء."
+
 msgctxt "web.3530d1806b6a"
 msgid "Basketball"
 msgstr "كرة السلة"

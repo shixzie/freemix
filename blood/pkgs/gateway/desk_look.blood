@@ -1,8 +1,8 @@
 namespace freemix.gateway
 
 // What a desk page shows, as values. The show thread checks the sign-in and copies this for the role that asks: what the
-// role may not see is not in it, rather than left out later. Readers of one role share it, see `desk_share.blood`. `desk_write.blood` makes the text, on another thread
-// if somebody takes the copy.
+// role may not see is not in it, rather than left out later. Readers of one role share it, see `desk_share.blood`.
+// `desk_write.blood` makes the text, on another thread if somebody takes the copy.
 
 /// All that the page depends on beside its content and the reader's form key.
 @derive(Eq)
@@ -191,16 +191,12 @@ priv fn board_look(caller: freemix.ingress.CallerContext, focus: u64) -> BoardLo
     }
 }
 
-priv fn clocks_look(caller: freemix.ingress.CallerContext, focus: u64) -> DeskContent
-    needs { freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } fails { freemix.api.ApiError } {
-    let board = board_look(caller, focus)?
-    let out = ClocksLook { runs: caller.role.allows_transition(), clocks: .None, board }
-    if clock_rows(caller, std.sys.Clock.now() / 1_000_000) is .Some(rows) {
-        let clocks: Vec<ClockLook> = []
-        for row in rows { clocks.push(clock_look(caller, row)) }
-        out.clocks = .Some(move clocks)
-    }
-    .Clocks(move out)
+/// Every clock of the show for this role, or None if they cannot be read now.
+priv fn clocks_look(caller: freemix.ingress.CallerContext, now_ms: u64) -> Option<Vec<ClockLook>> needs { freemix.ingress.Editors } {
+    let .Some(rows) = clock_rows(caller, now_ms) else { return .None }
+    let out: Vec<ClockLook> = []
+    for row in rows { out.push(clock_look(caller, row)) }
+    .Some(out)
 }
 
 // --------------------------------- hand-over ---------------------------------
