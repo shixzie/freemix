@@ -1,9 +1,10 @@
 namespace freemix.api
 
-// How many commands one signed-in client may send under `/api` and `/vmix`.
+// How many commands one signed-in client may send under `/api` and `/vmix` of the web address.
 //
 // Only commands count. A read, a request without a valid token and the forms of the web pages never come here: the
-// pages have limits of their own. What ends something or takes it off the air counts too, but it always goes through.
+// pages have limits of their own. What stops or ends something has an allowance of its own, of the same size, so no
+// number of other commands can use up a stop.
 
 /// As many a second as a control session may send. A T-bar or a fader that is sent 60 times a second stays below it.
 pub const API_COMMANDS_PER_SECOND: u64 = 100
@@ -14,39 +15,62 @@ pub const API_PACED_CLIENTS: u64 = 256
 /// The log has one line of refused commands in this time at most.
 priv const API_PACE_LOG_MS: u64 = 10_000
 
+/// What a request is to the limit.
+@derive(Copy, Eq, Show)
+pub enum ApiAct {
+    /// Not counted.
+    Reads
+    Acts
+    /// It stops or ends something, or takes it off the air. Counted apart from the others.
+    Ends
+}
+
 priv fn vmix_address(path: str) -> bool { path == "/api" || path == "/vmix" }
 
-/// Whether the request is a command. What only reads is not, and neither is a page under another address.
-pub fn api_acts(method: http.Method, path: str, query: str) -> bool {
-    if !vmix_address(path) { return method == .Post && path.starts_with("/api/") }
-    if method != .Get { return false }
-    // One without a function reads the state. One that cannot be read is refused by the parser, and costs as much.
-    match (try vmix_parse_parameters(query)) {
-        .Ok(parameters) => vmix_optional(parameters, "Function").is_some(),
-        .Err(_) => true,
+/// Reads the request only as far as the limit needs it. A page under another address is no command.
+pub fn api_act(method: http.Method, path: str, query: str, body: str) -> ApiAct {
+    if vmix_address(path) {
+        if method != .Get { return .Reads }
+        return match (try parse_http_query(query)) {
+            .Ok(.Call(call)) => if call.ends() { .Ends } else { .Acts },
+            .Err(.MissingFunction) => .Reads,
+            // One that cannot be read, or that nobody knows, is refused by the parser and costs as much.
+            _ => .Acts,
+        }
+    }
+    if method != .Post || !path.starts_with("/api/") { return .Reads }
+    if path == "/api/record/stop" || path == "/api/stream/stop" { return .Ends }
+    if path == "/api/overlays" && (try std.json.decode<ApiOverlaySetRequest>(body)) is .Ok(asked) && !asked.active { return .Ends }
+    .Acts
+}
+
+/// Whether the function stops or ends something, takes it off the air or stops a camera head. A button that switches on
+/// and off is one of them, since it may be the only "off" that a panel has. So is a T-bar or a fader at its end: a T-bar
+/// that stays short of it keeps two pictures on Program and every take refused. A cut is not, nor a value between.
+fn VmixCall.ends(call: VmixCall) -> bool {
+    if call.op is .FadeToBlack | .OverlayAllOff | .Overlay(_, .Out | .Off | .Toggle | .Last) | .Record(.Off | .Toggle) | .Stream(.Off | .Toggle)
+        | .MultiCorder(.Off | .Toggle) | .Srt(.Off | .Toggle) | .DelayRecord(.Off | .Toggle) | .Script(.Stop | .StopAll) | .PlayList(.Stop) | .PtzStop {
+        return true
+    }
+    let value = vmix_optional(call.parameters, "Value") ?? ""
+    match call.op {
+        .Fader => vmix_at_end(value, 255),
+        .Volume | .BusVolume(_) | .HeadphoneVolume => vmix_at_end(value, 100),
+        // These two may have the bus or the channel in front.
+        .SendVolume(_) | .ChannelVolume(_) => vmix_at_end(if std.text.find(value, ",") is .Some(at) { value[at + 1..value.len()].clone() } else { value }, 100),
+        _ => false,
     }
 }
 
-/// Whether the function ends something, takes it off the air or stops a camera head. A button that starts and stops
-/// is one of them, since it may be the only stop that a panel has.
-pub fn VmixOp.always_heard(op: VmixOp) -> bool {
-    op is .FadeToBlack | .OverlayAllOff | .Overlay(_, .Out | .Off) | .Record(.Off | .Toggle) | .Stream(.Off | .Toggle)
-        | .MultiCorder(.Off | .Toggle) | .Srt(.Off | .Toggle) | .DelayRecord(.Off | .Toggle) | .Script(.Stop | .StopAll) | .PtzStop
-}
-
-/// Whether the command is carried out even when its client has sent too many. Asked only then.
-pub fn api_always_heard(path: str, query: str, body: str) -> bool {
-    if vmix_address(path) { return (try parse_http_query(query)) is .Ok(.Call(call)) && call.op.always_heard() }
-    if path == "/api/record/stop" || path == "/api/stream/stop" { return true }
-    path == "/api/overlays" && (try std.json.decode<ApiOverlaySetRequest>(body)) is .Ok(asked) && !asked.active
-}
+priv fn vmix_at_end(value: str, top: i64) -> bool { vmix_decimal(value) is .Some(at) && (at == 0 || at == top * 1_000_000) }
 
 /// One client: a token at an address. The same token at two addresses is two, since several panels may share one.
 @derive(Eq, Show)
 priv struct ApiPaced {
     principal: u64
     address: str
-    limiter: ratelimit.Limiter
+    acts: ratelimit.Limiter
+    ends: ratelimit.Limiter
     used_ms: u64
 }
 
@@ -54,29 +78,37 @@ priv struct ApiPaced {
 @derive(Eq, Show)
 pub struct ApiPaceBook {
     priv clients: Vec<ApiPaced>
+    /// The stops of all clients that are more than are told apart, together.
+    priv others_ends: ratelimit.Limiter
     priv refused: u64
     priv told_ms: Option<u64>
 }
 
-pub fn ApiPaceBook.new() -> ApiPaceBook { ApiPaceBook { clients: [], refused: 0, told_ms: .None } }
+pub fn ApiPaceBook.new() -> ApiPaceBook { ApiPaceBook { clients: [], others_ends: api_limiter(), refused: 0, told_ms: .None } }
 
-/// Counts one command. `Some`: it is one too many, and the client may send the next one after so many milliseconds.
-pub fn ApiPaceBook.count(mut book: ApiPaceBook, caller: freemix.ingress.CallerContext, address: str, now_ms: u64) -> Option<u64> {
+priv fn api_limiter() -> ratelimit.Limiter {
+    let rate = freemix.server.RateLimit { per_second: API_COMMANDS_PER_SECOND, burst: API_COMMANDS_AT_ONCE }
+    ratelimit.Limiter.new(rate.to_limiter_config())
+}
+
+/// Counts one command. `Some`: it is one too many of its kind, and the client may send the next one after so many milliseconds.
+pub fn ApiPaceBook.count(mut book: ApiPaceBook, caller: freemix.ingress.CallerContext, address: str, act: ApiAct, now_ms: u64) -> Option<u64> {
+    if act == .Reads { return .None }
+    let now_ns = freemix.server.ns_from_ms(now_ms)
     for i in 0..book.clients.len() {
         if book.clients[i].principal != caller.principal_id || book.clients[i].address != address { continue }
         book.clients[i].used_ms = now_ms
-        return api_wait(book.clients[i].limiter.check(freemix.server.ns_from_ms(now_ms)))
+        return api_wait(if act == .Ends { book.clients[i].ends.check(now_ns) } else { book.clients[i].acts.check(now_ns) })
     }
     if book.clients.len() >= API_PACED_CLIENTS {
         let full_ms = (API_COMMANDS_AT_ONCE / API_COMMANDS_PER_SECOND + 1) * 1_000
         book.clients.retain { c => now_ms.saturating_sub(c.used_ms) <= full_ms }
-        // More at once than are told apart: the new one waits until another is quiet.
-        if book.clients.len() >= API_PACED_CLIENTS { return .Some(1_000) }
+        // More at once than are told apart: the new one waits until another is quiet, but it can stop things.
+        if book.clients.len() >= API_PACED_CLIENTS { return if act == .Ends { api_wait(book.others_ends.check(now_ns)) } else { .Some(1_000) } }
     }
-    let rate = freemix.server.RateLimit { per_second: API_COMMANDS_PER_SECOND, burst: API_COMMANDS_AT_ONCE }
-    let limiter = ratelimit.Limiter.new(rate.to_limiter_config())
-    let wait = api_wait(limiter.check(freemix.server.ns_from_ms(now_ms)))
-    book.clients.push(ApiPaced { principal: caller.principal_id, address: address.clone(), limiter, used_ms: now_ms })
+    let client = ApiPaced { principal: caller.principal_id, address: address.clone(), acts: api_limiter(), ends: api_limiter(), used_ms: now_ms }
+    let wait = api_wait(if act == .Ends { client.ends.check(now_ns) } else { client.acts.check(now_ns) })
+    book.clients.push(client)
     wait
 }
 
@@ -89,12 +121,18 @@ priv fn api_wait(said: ratelimit.Decision) -> Option<u64> {
 }
 
 /// Counts a refusal. The line for the log, unless it had one shortly before.
-pub fn ApiPaceBook.refuse(mut book: ApiPaceBook, caller: freemix.ingress.CallerContext, address: str, now_ms: u64) -> Option<str> {
+pub fn ApiPaceBook.refuse(mut book: ApiPaceBook, caller: freemix.ingress.CallerContext, address: str, act: ApiAct, now_ms: u64) -> Option<str> {
     book.refused = book.refused.saturating_add(1)
     if book.told_ms is .Some(at) && now_ms.saturating_sub(at) < API_PACE_LOG_MS { return .None }
     book.told_ms = .Some(now_ms)
     let place = if address == "unattributed" { "" } else { " at ${address}" }
-    .Some("web API: a client with ${freemix.protocol.Role.token(caller.role)} rights (principal ${caller.principal_id})${place} sends more than ${API_COMMANDS_PER_SECOND} commands a second; ${book.refused} refused since the start; stops and fade to black always go through")
+    .Some("web API: refused a command of a client with ${freemix.protocol.Role.token(caller.role)} rights (principal ${caller.principal_id})${place}: ${api_pace_rule(act)}; ${book.refused} refused since the start")
+}
+
+/// The rule that a refused command met. It is the same for a client that is one more than are told apart.
+priv fn api_pace_rule(act: ApiAct) -> str {
+    if act == .Ends { return "a client may send ${API_COMMANDS_PER_SECOND} commands a second that stop or end something" }
+    "a client may send ${API_COMMANDS_PER_SECOND} commands a second, and as many again that stop or end something"
 }
 
 /// The answer to one command too many, in the form that the address gives its other refusals.
@@ -106,8 +144,8 @@ pub struct ApiPaceProblem {
     pub retry_after_ms: u64
 }
 
-pub fn api_pace_answer(path: str, wait_ms: u64) -> http.Response {
-    let words = "too many commands: this client may send ${API_COMMANDS_PER_SECOND} a second; nothing was changed; send it again in ${wait_ms} ms"
+pub fn api_pace_answer(path: str, act: ApiAct, wait_ms: u64) -> http.Response {
+    let words = "too many commands: ${api_pace_rule(act)}; nothing was changed; send it again in ${wait_ms} ms"
     let answer = if vmix_address(path) {
         http.Response.text(429, "Error: ${words}").with_content_type("text/plain; charset=utf-8")
     } else {

@@ -6151,20 +6151,31 @@ the state before you repeat the request. A request of `/api` with the same
 `idempotency_key` can be repeated and acts once.
 
 One client, that is one token at one address, may send 100 commands a second to
-`/api` and `/vmix` together, and 300 at once after a pause of three seconds. One
-more is answered `429` with `Retry-After` in whole seconds and changes nothing.
-The routes with a path under `/api` answer it as `application/problem+json` with
-`code` `resource_exhausted`, a `detail` in words and `retry_after_ms`; `/api` and
-`/vmix` themselves answer `Error: ` and the words. The request may be sent again
-with the same `idempotency_key`. Reads do not count. These are carried out however
-many came before: `/api/record/stop`, `/api/stream/stop`, `/api/overlays` with
-`active` false, and the functions that fade to black, take overlays off, stop a
-script or a camera head, or stop (or start and stop) a recording, a stream, an SRT
-output or the MultiCorder. Without TLS the daemon cannot tell addresses apart, so
-all programs with one token are one client there, also behind a proxy.
+`/api` and `/vmix` of the web address together, and 300 at once after a pause of
+three seconds. What stops or ends something is counted apart and has an allowance
+of the same size: other commands never use up a stop. One more of either kind is
+answered `429` with `Retry-After` in whole seconds and changes nothing, now or
+later. The routes with a path under `/api` answer it as `application/problem+json`
+with `code` `resource_exhausted`, a `detail` in words and `retry_after_ms`; `/api`
+and `/vmix` themselves answer `Error: ` and the words. The request may be sent
+again with the same `idempotency_key`.
+
+Counted as stops are `/api/record/stop`, `/api/stream/stop`, `/api/overlays` with
+`active` false, and these functions: fade to black; an overlay off, or the button
+that switches it on and off; the stop of a recording or a stream, or the button
+that starts and stops it; the stop of the playlist or of all scripts; and
+`SetFader` with 0 or 255 and a volume of 0 or 100, the two ends of a T-bar and a
+fader. A cut is an ordinary command.
+
+Not counted at all: reads, `POST /api/monitor/room/desk`,
+`/api/monitor/replay/a` and `/api/monitor/replay/b`, and whatever comes in through
+the vMix listeners (HTTP and TCP), which take the same tokens. Without TLS the
+daemon cannot tell addresses apart, so all programs with one token are one client
+there, also behind a proxy.
 
 `GET /api/version` says which interface this is. Without a token the answer is
-`{"api":1}`. With any valid token it also has `release` (for people),
+`{"api":1}`. With any token that the web address takes (it refuses the Admin's with
+`401`, as everywhere) it also has `release` (for people),
 `protocol` (that of `/v1/control` and the control port, which accept this one
 alone), `project_format` (of the projects that this daemon saves) and `vmix` (the
 version that `/vmix` answers like). `api` goes up when a route or a field under

@@ -154,7 +154,7 @@ stops = []
 for n in range(20):
     press(link, "/api?Function=Nope")
     stops.append(press(link, "/api/stream/stop", "POST")[0])
-check("a stop is never answered 429", over and 429 not in stops, stops)
+check("a stop passes while other commands are over the limit", over and 429 not in stops, stops)
 check("the same token at another address goes on", ask("GET", "/api?Function=Nope", None, bearer("OPERATOR"), "127.0.11.2")[0] == 500)
 link.close()
 

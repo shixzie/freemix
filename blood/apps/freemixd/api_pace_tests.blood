@@ -22,7 +22,7 @@ priv fn apt_caller() -> freemix.ingress.CallerContext { freemix.ingress.CallerCo
 
 priv fn apt_cut(key: str = APT_KEY) -> u16 needs { http.App } { http.call(.Post, "/api/switch/cut", "${key}\r\nContent-Type: application/json", "{}").status }
 
-test "api pace: a client over its limit gets 429, but stops, fade to black, reads and strangers pass as before" {
+test "api pace: a client over its limit gets 429, but its stops, reads and strangers pass as before" {
     provide { std.sys.Clock.Test, std.sys.Stdio.Capture, freemix.api.TokenAuthenticator.Fixed("operator-key", apt_caller()), freemix.web_access.ClientAddress.Fixed("10.0.0.5"), AptInner } {
         provide { ApiPace } {
             // Reads and strangers use up nothing.
@@ -40,7 +40,10 @@ test "api pace: a client over its limit gets 429, but stops, fade to black, read
             std.test.assert_eq("a stranger, still", apt_cut("Authorization: Bearer guess"), 200)
             std.test.assert_eq("what reached the API then", AptSeen.paths(), ["/api/record/stop", "/api", "/api/status", "/api/switch/cut"].to_vec())
             let log = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
-            std.test.assert_eq("the log: ${log}", log.contains("principal 2) at 10.0.0.5 sends more than 100 commands a second; 1 refused") && !log.contains("operator-key"), true)
+            std.test.assert_eq("the log: ${log}", log.contains("principal 2) at 10.0.0.5 : a client may send 100 commands a second, and as many again that stop or end something; 1 refused since the start") && !log.contains("operator-key"), true)
+            // The stops have an end too: 298 more, with the two of before.
+            for i in 2..freemix.api.API_COMMANDS_AT_ONCE { std.test.assert_eq("stop ${i}", http.call(.Post, "/api/record/stop", APT_KEY, "{\"recorder\":1}").status, 200) }
+            std.test.assert_eq("one stop too many", http.call(.Post, "/api/record/stop", APT_KEY, "{\"recorder\":1}").status, 429)
             // One second later it has a hundred again.
             std.sys.Clock.Test.advance(std.time.seconds(1))
             for i in 0..freemix.api.API_COMMANDS_PER_SECOND { std.test.assert_eq("cut ${i} a second later", apt_cut(), 200) }
