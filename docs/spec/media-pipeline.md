@@ -118,7 +118,11 @@ of its delay.
 A camera on Linux opens in one of the modes it lists: the nearest size to the
 saved one, then the nearest rate, then the best pixel format, raw before Motion
 JPEG. So a webcam that reaches 1080p30 only in Motion JPEG is opened in that,
-and not in raw pictures at 5 a second. A saved format that the camera has
+and not in raw pictures at 5 a second. A size that gives less than half of the
+asked rate (of 30, where more is asked) is passed over for the nearest size that
+comes within 3 pictures a second of it and is at least half as wide: webcams
+list sizes for photographs at 2 a second. Without such a size it stays, and so
+does one whose saved rate is as low. A saved format that the camera has
 (`Nv12`, `I420`, `Bgra8`) comes before size and rate; `Rgba8`, the default,
 chooses none. Only formats that FFmpeg can be asked for by name take part.
 H.264 is taken only when no other format comes within 3 pictures a second of

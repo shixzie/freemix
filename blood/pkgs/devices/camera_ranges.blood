@@ -65,7 +65,11 @@ priv fn camera_offers(device: Device, target: VideoMode) -> Vec<VideoMode> {
 /// The mode that a camera is asked for. None: it is opened as it is. `plain` is the way out when nothing came in the
 /// chosen format, so it asks for nothing that only a range promised.
 priv fn camera_choice(device: Device, target: VideoMode, plain: bool) -> Option<VideoMode> {
-    closest(if plain { device.modes.clone() } else { camera_offers(device, target) }, target, plain)
+    closest(camera_pool(device, target, plain), target, plain)
+}
+
+priv fn camera_pool(device: Device, target: VideoMode, plain: bool) -> Vec<VideoMode> {
+    if plain { device.modes.clone() } else { camera_offers(device, target) }
 }
 
 /// WIDTHxHEIGHT, or the two steps with `/` between them.

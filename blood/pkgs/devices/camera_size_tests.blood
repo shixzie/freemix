@@ -1,0 +1,82 @@
+namespace freemix.devices
+
+// The lists of real cameras, as their owners published them, with the highest rate of each size.
+
+/// Logitech C920. Its two largest sizes are for photographs.
+priv fn photo_webcam() -> str {
+    let raw = webcam_format(0, "'YUYV' (YUYV 4:2:2)", [("640x480", "30.000"), ("960x720", "15.000"), ("1280x720", "10.000"), ("1600x896", "7.500"), ("1920x1080", "5.000"), ("2304x1296", "2.000"), ("2304x1536", "2.000")])
+    let jpeg = webcam_format(1, "'MJPG' (Motion-JPEG, compressed)", [("640x480", "30.000"), ("960x720", "30.000"), ("1024x576", "30.000"), ("1280x720", "30.000"), ("1600x896", "30.000"), ("1920x1080", "30.000")])
+    "${raw}${jpeg}"
+}
+
+/// Microsoft LifeCam HD-3000. It has 1280x800 in raw pictures only.
+priv fn small_webcam() -> str {
+    let raw = webcam_format(0, "'YUYV' (YUYV 4:2:2)", [("640x480", "30.000"), ("1280x720", "10.000"), ("960x544", "15.000"), ("800x448", "20.000"), ("1280x800", "10.000")])
+    let jpeg = webcam_format(1, "'MJPG' (Motion-JPEG, compressed)", [("640x480", "30.000"), ("1280x720", "30.000"), ("960x544", "30.000"), ("800x448", "30.000")])
+    "${raw}${jpeg}"
+}
+
+/// WIDTHxHEIGHT@RATE and the format that a camera is asked for.
+priv fn webcam_mode(d: Device, width: u64, height: u64, fps: u64, pixels: CameraPixels = .Other, plain: bool = false) -> str {
+    let .Some(m) = camera_choice(d, VideoMode { width, height, fps, pixels }, plain) else { return "as it is" }
+    "${m.width}x${m.height}@${m.fps} ${m.pixels.name()}"
+}
+
+test "camera size: a size for photographs is passed over where another one reaches the rate, in a show of any rate" {
+    let photo = webcam(photo_webcam())?
+    let small = webcam(small_webcam())?
+    for fps in [24u64, 25, 30, 50, 60] {
+        for (width, height) in [(2560u64, 1440u64), (3840, 2160)] { assert webcam_mode(photo, width, height, fps) == "1920x1080@30 mjpeg" }
+        for (width, height) in [(1920u64, 1080u64), (2560, 1440), (3840, 2160)] { assert webcam_mode(small, width, height, fps) == "1280x720@30 mjpeg" }
+        // Without a format, too: what FFmpeg opens must not be a photograph.
+        assert webcam_mode(photo, 3840, 2160, fps, .Other, true) == "1920x1080@30 other"
+    }
+    assert webcam_args(photo, 3840, 2160, 30)? == "-f v4l2 -input_format mjpeg -video_size 1920x1080 -framerate 30 -i /dev/video0"
+    assert camera_account(photo, VideoMode { width: 3840, height: 2160, fps: 30 }, false).ends_with("; opens at 1920x1080 at 30 in mjpeg; 2304x1536 is nearer in size, but gives only 2")
+    // What the camera has at the rate is taken as before, and the log has no more words for it.
+    assert webcam_mode(photo, 1920, 1080, 30) == "1920x1080@30 mjpeg" && webcam_mode(photo, 1280, 720, 60) == "1280x720@30 mjpeg"
+    assert !camera_account(photo, VideoMode { width: 1920, height: 1080, fps: 60 }, false).contains("nearer")
+}
+
+test "camera size: half of the rate is enough to stay, and so is a rate that was saved as low" {
+    let raw = webcam_format(0, "'YUYV' (x)", [("1920x1080", "15.000"), ("1280x720", "60.000")])
+    let half = webcam(raw)?
+    // Sharp pictures at half the rate are no slide show, and 60 are not needed for a smooth one.
+    assert webcam_mode(half, 1920, 1080, 30) == "1920x1080@15 yuyv" && webcam_mode(half, 1920, 1080, 60) == "1920x1080@15 yuyv"
+    let less = webcam(std.text.replace(raw, "15.000", "14.000"))?
+    assert webcam_mode(less, 1920, 1080, 30) == "1280x720@60 yuyv" && webcam_mode(less, 1920, 1080, 60) == "1280x720@60 yuyv"
+    assert webcam_mode(less, 1920, 1080, 25) == "1920x1080@14 yuyv" && webcam_mode(less, 1920, 1080, 14) == "1920x1080@14 yuyv"
+    let photo = webcam(photo_webcam())?
+    assert webcam_mode(photo, 2304, 1536, 2) == "2304x1536@2 yuyv" && webcam_mode(photo, 2304, 1536, 30) == "1920x1080@30 mjpeg"
+}
+
+test "camera size: a slow size stays where no other one of at least half its width reaches the rate" {
+    let still = webcam_format(0, "'YUYV' (x)", [("2592x1944", "2.000"), ("1920x1080", "5.000"), ("1280x720", "26.000"), ("640x480", "30.000")])
+    let d = webcam(still)?
+    // 26 do not reach 30, and 640 are not half of 1920.
+    assert webcam_mode(d, 1920, 1080, 30) == "1920x1080@5 yuyv" && webcam_mode(d, 2592, 1944, 30) == "2592x1944@2 yuyv"
+    assert webcam_mode(d, 1920, 1080, 25) == "1280x720@26 yuyv"
+    // Half of the smaller one of the two: what was asked for, and what is nearest to it.
+    let tiny = webcam(webcam_format(0, "'YUYV' (x)", [("1280x720", "5.000"), ("640x480", "30.000")]))?
+    assert webcam_mode(tiny, 1920, 1080, 30) == "640x480@30 yuyv" && webcam_mode(tiny, 1280, 720, 30) == "640x480@30 yuyv"
+    assert webcam_mode(tiny, 1280, 720, 10) == "1280x720@5 yuyv"
+}
+
+test "camera size: the rate brings in no other than the wished format, and H.264 or one without a name only at the last" {
+    let planar = webcam_format(0, "'NV12' (x)", [("1920x1080", "5.000")])
+    let jpeg = webcam_format(1, "'MJPG' (x)", [("1280x720", "30.000")])
+    let packed = webcam_format(2, "'H264' (x)", [("1600x896", "30.000")])
+    let grey = webcam_format(3, "'GREY' (x)", [("1600x896", "60.000")])
+    let d = webcam("${planar}${jpeg}${packed}${grey}")?
+    assert webcam_mode(d, 1920, 1080, 30, .Nv12) == "1920x1080@5 nv12"
+    assert webcam_mode(d, 1920, 1080, 30) == "1280x720@30 mjpeg"
+    assert webcam_mode(webcam("${planar}${packed}${grey}")?, 1920, 1080, 30) == "1600x896@30 h264"
+    // FFmpeg cannot be asked for grey pictures, so they do not count as long as there is a format with a name.
+    assert webcam_mode(webcam("${planar}${grey}")?, 1920, 1080, 30) == "1920x1080@5 nv12"
+}
+
+test "camera size: a range is judged by the rate that it gives" {
+    let sizes = "\t[0]: 'NV12' (x)\n\t\tSize: Discrete 2592x1944\n\t\t\tInterval: Continuous 0.500s - 1.000s (1.000-2.000 fps)\n\t\tSize: Discrete 1920x1080\n\t\t\tInterval: Continuous 0.033s - 1.000s (1.000-30.000 fps)\n"
+    let d = webcam(sizes)?
+    assert webcam_mode(d, 2560, 1440, 25) == "1920x1080@25 nv12" && webcam_mode(d, 2592, 1944, 2) == "2592x1944@2 nv12"
+}
