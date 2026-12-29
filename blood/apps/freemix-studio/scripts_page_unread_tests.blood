@@ -6,3 +6,8 @@ test "script page: a module that cannot be read now is not called gone or damage
     assert said != scripts_page_issue("script_module_missing") && said != scripts_page_issue("script_module_damaged")
     assert scripts_page_dropped("script_module_unread") == said
 }
+
+test "script page: a Run that is refused for a kept run says that the run is kept" {
+    let said = scripts_page_issue("script_run_kept")
+    assert said.en.contains("is kept until its module is back") && said.es.contains("Se conserva")
+}

@@ -2,7 +2,8 @@ namespace freemixd_main
 
 // The files about script runs, written by a worker of their own (RC-010,
 // RC-011). The reactor leaves its work in one slot and never waits: new lines
-// join the ones still there, and a newer set of runs takes the older's place.
+// join the ones still there, and a newer set of runs takes the older's place,
+// with the memory that it does not bring again.
 // The same worker reads the modules that the show asks for while it runs, and
 // leaves them in a second slot for the reactor.
 
@@ -43,7 +44,10 @@ pub layer ScriptDisk.Live: ScriptDisk {
     fn offer(move work: freemix.control.ScriptDiskWork) {
         slot.with { mut held =>
             if held.work.log.len() + work.log.len() <= MAX_WAITING_SCRIPT_LOG { held.work.log.push(work.log) }
-            if work.runs.is_some() { held.work.runs = work.runs.clone() }
+            if work.runs is .Some(next) {
+                let old = held.work.runs.take() ?? []
+                held.work.runs = .Some(freemix.control.join_saved_runs(mut old, next))
+            }
             for sha256 in work.modules { held.work.modules.push(sha256.clone()) }
             held.full = true
         }
@@ -74,11 +78,14 @@ pub layer ScriptDisk.Live: ScriptDisk {
 
 priv fn script_disk_worker(root: str) needs { std.sys.Fs, std.sys.Stdio, ScriptDisk } {
     let failed = false
+    let kept: Vec<freemix.control.SavedModuleRun> = []
     while ScriptDisk.next() is .Some(work) {
         // The runs first: a line in the log promises nothing.
         let bad = false
-        if work.runs is .Some(runs) {
-            bad = (try freemix.persistence.write_script_runs(root, freemix.control.encode_saved_runs(runs).view_of())).is_err()
+        if work.runs is .Some(next) {
+            let runs = freemix.control.join_saved_runs(mut kept, next)
+            kept = move runs
+            bad = (try freemix.persistence.write_script_runs(root, freemix.control.encode_saved_runs(kept).view_of())).is_err()
         }
         if (try freemix.persistence.append_script_log(root, work.log)).is_err() { bad = true }
         if bad && !failed { std.sys.Stdio.eprintln("FREEMIXD_SCRIPTS files=failed") }

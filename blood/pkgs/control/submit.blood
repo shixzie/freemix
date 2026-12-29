@@ -802,6 +802,7 @@ priv fn draft_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommandP
                     // Persist BEFORE commit: journal accepted record + receipt.
                     let draft_show = prepared.draft()
                     if draft_refusal(core, draft_show) is .Some(refusal) { return .Err(refused_result(cmd.id, refusal, core.revision())) }
+                    if kept_run_refusal(core, plan) is .Some(refusal) { return .Err(refused_result(cmd.id, refusal, core.revision())) }
                     let new_revision = acceptance.revision.value
                     let catalogue = prepared.events().any { e => e.payload is .InputAdded { .. } | .InputRemoved { .. } |
                         .InputRenamed { .. } | .InputsReordered | .InputLifecycleChanged { .. } | .InputFrozenChanged { .. } | .InputVideoDelayChanged { .. } | .CatalogueChanged { .. } }
@@ -926,6 +927,7 @@ priv fn publish_plan(mut core: ControlCore, cmd: Submission, plan: ControlComman
         observe_trigger_commit(mut core, cause, payloads)
     }
     check_trigger_grants(mut core)
+    tell_given_up_runs(mut core)
     core.script_held.prune(freemix.engine.authority_show_view(core.engine))
     let committed_receipt = committed.receipt
     let accepted_id = match committed_receipt {

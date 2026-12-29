@@ -2532,7 +2532,7 @@ a lower-third timer and a score update can run side by side.
   `"script_runs": {"last_run", "runs": [{"run", "script", "started_frame",
   "due_frame", "path", "variables", "instructions", "actions", "waits",
   "wait_frames"}], "faults": [{"run", "script", "frame", "failure", "line",
-  "column", "reason", "message"}]}`. Validation refuses more than 8 runs, a
+  "column", "reason", "message"}]}`. Validation refuses more than 16 runs, a
   run id of zero or past `last_run`, ids out of ascending order in either
   list or shared between them, and a script named twice across both; a
   restore refuses any run due further past the frame cursor than its waited
@@ -6013,7 +6013,10 @@ implementation). Each part adds its sentence here when it lands.
   or discards it as usual. A script that has not come to a `wait` fails as
   before, for it has done nothing. A run whose module is not there when the
   project opens is kept: its row has the `issue` of the module, and it is held
-  once the module can be read or is sent again.
+  once the module can be read or is sent again. Until then `RunScript`, and a
+  button that does nothing else, is refused with `script_run_kept` for
+  `script`. A cue or a button that does more starts the script all the same;
+  the kept run is then given up, and the script's log says so.
 - A line of a script trial may have `input` (`id`, `name`): the input that the
   place or name in the command finds in the show that was copied (RC-010). It is
   left out of a refused command, whose number a reader could take for that ID,

@@ -35283,6 +35283,10 @@ msgctxt "studio.3715b929056a"
 msgid "The script is not running."
 msgstr "البرنامج النصي لا يعمل."
 
+msgctxt "studio.9442f636eb42"
+msgid "A run of this script is kept until its module is back, so the script was not started. Save the same .wasm file again; then resume the run or discard it."
+msgstr "يُحتفظ بتنفيذ لهذا البرنامج النصي إلى أن تعود وحدته، لذلك لم يبدأ البرنامج النصي. احفظ ملف .wasm نفسه من جديد، ثم استأنف التنفيذ أو تجاهله."
+
 msgctxt "studio.7c368d143a62"
 msgid "No run is held."
 msgstr "لا يوجد تنفيذ معلّق."
