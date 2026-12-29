@@ -168,6 +168,8 @@ test "agent extra: pairings are shown without a code, and a guest is told apart 
     assert list.contains("\"guest\":\"7\",\"name\":\"Ana\",\"waiting\":true") && list.contains("\"guest\":\"8\",\"name\":\"Ana\",\"waiting\":false") && list.contains("\"lobby\":\"3\"")
     assert aet_read("guests.remove", .GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: "q", reply: .Done })) == "{\"done\":true}"
     assert aet_read("guests.remove", .GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: "q", reply: .Refused { refusal: .StaleLobby } })) == "error refused"
+    let often: freemix.protocol.ServerMessage = .GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: "q", reply: .Refused { refusal: .RateLimited } })
+    assert (try agent_extra_reply("guests.say", "q", aet_server(), often)) is .Err(e) && e.code == "resource_exhausted" && e.retryable && !e.unknown && e.message.contains("same retryKey")
     assert aet_read("guests.list", .GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: "other", reply: .Done }), "q") == "none"
 }
 

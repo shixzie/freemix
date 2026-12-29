@@ -323,5 +323,5 @@ test "remote production: a message to a guest that the show's journal did not ta
         assert gt_runs().len() == 2
     }
     let about = agent_catalogue().find { s => s.path == "guests.say" }
-    assert about is .Some(spec) && spec.about.contains("journal_busy") && spec.about.contains("not sent later")
+    assert about is .Some(spec) && spec.about.contains("journal_busy") && spec.about.contains("not sent later") && spec.about.contains("resource_exhausted") && spec.about.len() <= 700
 }

@@ -194,6 +194,7 @@ def run(browser, held):
     check("too many messages in ten seconds are refused, and the refused one stays in the field", lines < 6 and page.run(field) == "line %d" % lines, "after %d" % lines)
     wait("those that went out arrived, and no other", 10, lambda: heard(ana)[2:] == ["line %d" % n for n in range(lines)])
     # The command line writes to guests as well, by the same record in the journal. Nobody else writes to Bo alone.
+    # Its key is the administrator's, so the page's operator, who has just written too much, does not count for it.
     show.lobby("guest", "say", str(bo.id), "From the desk")
     wait("Bo reads what the command line wrote", 10, lambda: journal() and heard(bo)[-1:] == ["From the desk"])
     # The last reading comes after a fold that took these messages: until then their records stand there whole. The daemon

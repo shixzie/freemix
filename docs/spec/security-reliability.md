@@ -102,7 +102,8 @@ A message that an operator or an agent writes to guests, from the web page, Stud
 the command line or MCP, is in the show's journal: who sent it, to which guest or
 group, and how it ended, never its words. It goes out only after the journal has
 it. If the disk does not take it within two seconds (eight for the web page), it is
-not sent and its sender is told. What guests write themselves is not in the journal,
+not sent and its sender is told. One operator or agent may send five in ten seconds,
+from all their programs together. What guests write themselves is not in the journal,
 which is therefore no record of the whole chat.
 
 When a guest withdraws the microphone or is muted or removed, when the room is

@@ -7,8 +7,9 @@ namespace freemixd_main
 /// A message that has waited this long for its reservation is never sent. An agent gives up after three seconds, the
 /// command line after five and Studio after eight, so each of them hears it from the show and does not guess.
 priv const SESSION_SAY_MS: u64 = 2_000
-/// How many of one operator or agent may wait. The rest of the desk is for the recorders, the delays and the others.
-priv const SESSION_SAYS: u64 = 8
+/// How many of one operator or agent may wait. The desk goes in order and each needs two records, so these stand before
+/// everybody else's.
+priv const SESSION_SAYS: u64 = 4
 /// Sessions that wait for the same message. More than one only if a request is repeated before its answer.
 priv const SAY_ASKS: u64 = 4
 
@@ -45,6 +46,10 @@ priv fn say_from_session(media: std.sync.Mutex<MediaState>, mut core: freemix.co
     }
     if say_where(desk, key, caller, request.request_id, now_ms) is .Some(known) { return known }
     if !action_room(desk, key) || desk.with({ d => says_of(d, caller.principal_id) }) >= SESSION_SAYS { return .Answer(.Unsent) }
+    // A daemon without guests: the server says so itself.
+    if media.with({ live => live.guests.is_none() }) { return .Direct }
+    // As often as the Guests page, and counted together with it. Nothing is written for one too many.
+    if !(media.with { mut live => guest_say_allowed(mut live, caller.principal_id, now_ms) }) { return .Answer(.Reply(.Refused { refusal: .RateLimited })) }
     let action = DeskAction.SayStart { ticket, request: request.clone(), until_ms: now_ms + SESSION_SAY_MS }
     match begin_action(media, mut core, desk, receipts, ActionRow { caller, key: key.clone(), action }, now_ms) {
         .Some(.Said(reply)) => return .Answer(.Reply(reply)),

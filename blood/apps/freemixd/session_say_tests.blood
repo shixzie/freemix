@@ -83,6 +83,52 @@ test "guest messages from a session: the journal has who wrote and to whom and n
     } }
 }
 
+test "guest messages from a session: a sixth within ten seconds is refused and not written, and nobody else pays for it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, GuestDice, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off,
+        freemix.playback.LiveClips.Off } { provide { freemix.guest.GuestLobby.Live } {
+        provide { freemix.guest.MediaLinks.Live } { provide { LobbyGuests } { provide { GuestStudio.Live } {
+            let s = gs_stage()?
+            let core = freemix.control.ControlCore.demo(freemix.control.ControlConfig.demo().with_bundle(SSAY_ROOT))
+            let _ = freemix.control.save_control_project(mut core)?
+            let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move s.live)
+            defer { let _ = std.sync.Mutex.into_inner(move media) }
+            let desk = action_desk()
+            defer { let _ = std.sync.Mutex.into_inner(move desk) }
+            let receipts = media.with { live => delay_receipts(live) }
+            defer { let _ = std.sync.Mutex.into_inner(move receipts) }
+            let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+            let (ana, _) = gm_join(lobby, "Ana")?
+            let who = ana.guest.value
+            let agent = freemix.protocol.agent_principal(6)
+            let from = core.journal_sequence
+            for number in 1..6u64 {
+                assert ssay_start(say_from_session(media, mut core, desk, receipts, ssay_caller(agent, number), ssay_say("n", .Some("key-${number}"), lobby, who, "line ${number}"), 1_000)) == "done"
+            }
+            // Another session of the same agent counts as the same.
+            let sixth = ssay_say("sixth", .Some("key-6"), lobby, who, "line 6")
+            let again = freemix.ingress.CallerContext { session_id: 77, ..ssay_caller(agent, 6) }
+            for at in [1_000u64, 10_999] {
+                assert say_from_session(media, mut core, desk, receipts, again, sixth, at) is .Answer(.Reply(.Refused { refusal: .RateLimited }))
+            }
+            assert core.journal_sequence == from + 10 && wdh_heard(ana)?.len() == 5 && desk.with({ d => d.rows.is_empty() })
+            // To ask again how an earlier one ended is no message.
+            assert ssay_start(say_from_session(media, mut core, desk, receipts, ssay_caller(agent, 7), ssay_say("n", .Some("key-1"), lobby, who, "line 1"), 1_000)) == "done"
+            // The person whose key the agent has, and everybody else, may still write.
+            for person in [6u64, 5] {
+                assert ssay_start(say_from_session(media, mut core, desk, receipts, ssay_caller(person, 8), ssay_say("p", .None, lobby, who, "from ${person}"), 1_000)) == "done"
+            }
+            assert ssay_start(say_from_session(media, mut core, desk, receipts, again, sixth, 11_000)) == "done"
+            assert wdh_heard(ana)?.len() == 8 && core.journal_sequence == from + 16
+
+            // A daemon without guests has not had too many: the server asks the lobby, and says that there is none.
+            let bare: std.sync.Mutex<MediaState> = std.sync.Mutex.new(new_media())
+            defer { let _ = std.sync.Mutex.into_inner(move bare) }
+            assert ssay_start(say_from_session(bare, mut core, desk, receipts, ssay_caller(4, 9), ssay_say("none", .None, lobby, who, "x"), 1_000)) == "direct"
+            assert core.journal_sequence == from + 16
+        } } }
+    } }
+}
+
 test "guest messages from a session: on a slow disk each is answered within two seconds, and what was called not sent never goes out" {
     provide { std.sys.MemFs, std.sys.Clock.Live, GuestDice, freemix.persistence.JournalLane.Live, freemix.auth.AuthGate.Memory, GuestPictureQueue.Off,
         freemix.playback.LiveClips.Off } { provide { freemix.persistence.ProjectPersistence.Behind } {
@@ -148,20 +194,20 @@ test "guest messages from a session: on a slow disk each is answered within two 
             core.land_journal(0)
             assert turn_actions(media, mut core, desk, receipts, 6_200, false).is_empty() && desk.with({ d => d.rows.is_empty() }) && wdh_heard(ana)?.len() == 2
 
-            // One caller takes no more than their part of the desk.
+            // One caller takes no more than their part of the desk. The messages above no longer count.
             for number in 0..SESSION_SAYS {
-                assert ssay_start(say_from_session(media, mut core, desk, receipts, ssay_caller(5, 10 + number), ssay_say("n${number}", .None, lobby, who, "many"), 7_000)) == "later"
+                assert ssay_start(say_from_session(media, mut core, desk, receipts, ssay_caller(5, 10 + number), ssay_say("n${number}", .None, lobby, who, "many"), 17_000)) == "later"
             }
-            assert ssay_start(say_from_session(media, mut core, desk, receipts, ssay_caller(5, 30), ssay_say("full", .None, lobby, who, "many"), 7_000)) == "unsent"
-            assert ssay_start(say_from_session(media, mut core, desk, receipts, ssay_caller(6, 31), ssay_say("other", .None, lobby, who, "one"), 7_000)) == "later"
-            assert turn_actions(media, mut core, desk, receipts, 9_000, false).is_empty() && ssay_told(desk).len() == SESSION_SAYS + 1 && wdh_heard(ana)?.len() == 2
+            assert ssay_start(say_from_session(media, mut core, desk, receipts, ssay_caller(5, 30), ssay_say("full", .None, lobby, who, "many"), 17_000)) == "unsent"
+            assert ssay_start(say_from_session(media, mut core, desk, receipts, ssay_caller(6, 31), ssay_say("other", .None, lobby, who, "one"), 17_000)) == "later"
+            assert turn_actions(media, mut core, desk, receipts, 19_000, false).is_empty() && ssay_told(desk).len() == SESSION_SAYS + 1 && wdh_heard(ana)?.len() == 2
             // Their outcomes are written one after the other, and none of them goes out.
             let step: u64 = 0
             while step < 2 * SESSION_SAYS && !desk.with({ d => d.rows.is_empty() }) {
                 step += 1
                 assert disk.turn()
                 core.land_journal(0)
-                assert turn_actions(media, mut core, desk, receipts, 9_100 + step, false).is_empty() && ssay_told(desk).is_empty()
+                assert turn_actions(media, mut core, desk, receipts, 19_100 + step, false).is_empty() && ssay_told(desk).is_empty()
             }
             assert desk.with({ d => d.rows.is_empty() }) && wdh_heard(ana)?.len() == 2
             freemix.persistence.JournalLane.close()
