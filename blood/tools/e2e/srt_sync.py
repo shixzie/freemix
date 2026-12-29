@@ -5,10 +5,12 @@ import data_daemon
 import replay_export as rx
 import rtmp_reconnect as rr
 
-JOINS, GOP = int(os.environ.get("SRT_JOINS", "4")), int(os.environ.get("SRT_GOP", "120"))
+JOINS, GOP = int(os.environ.get("SRT_JOINS", "6")), int(os.environ.get("SRT_GOP", "120"))
 CALLS, LISTENS, HOLD = 101, 102, 8.0
 # The default limit: a caller that waits for a distant key frame (SRT_GOP=300) must not be dropped by it.
 LIMIT = 0
+DRIES, DRY = 4, 0.7  # Of the sender. Each empties the daemon's queue once, which then asks for two pictures more, up to eight.
+SLOWER = 0.1  # Seconds that a join may be later on Program than the first. A guess until a run has shown the spread.
 WORD = secrets.token_hex(12)
 FILM = rr.WORK + "/program.mp4"
 relays = []
@@ -77,9 +79,16 @@ def listens(port):
     return any(int(line.split()[1].split(":")[1], 16) == port for line in list(open("/proc/net/udp"))[1:])
 
 
+def pauses(show, sender):
+    for _ in range(DRIES):
+        show.hold(2); dry = show.count(show.look(), CALLS, "underruns")
+        sender.p.send_signal(signal.SIGSTOP); time.sleep(DRY); sender.p.send_signal(signal.SIGCONT)
+        show.until("a dry spell", lambda m: show.count(m, CALLS, "underruns") > dry); show.mark(CALLS); show.playing(CALLS)
+
+
 def story(show):
     stream = rr.Publisher("udp://127.0.0.1:%d?pkt_size=1316" % show.feed, CALLS, form="mpegts", gop=GOP); time.sleep(2)
-    for k in range(JOINS):
+    for k in range(JOINS + 1):
         show.mark(CALLS)
         # With key frames far apart it joins right behind one, which is the longest wait for the next.
         if GOP > 5 * rx.FPS: time.sleep(-(time.time() - rx.START - stream.first / rx.FPS) % (GOP / rx.FPS) + 0.2)
@@ -91,6 +100,7 @@ def story(show):
         show.playing(CALLS); show.on_air("joined %d" % (k + 1), CALLS, stream)
         lost = show.count(show.look(), CALLS, "retries") - lost
         rr.check("joined %d: the first connection lasts" % (k + 1), lost == 0, "%d lost" % lost)
+        if k + 1 == JOINS: pauses(show, stream)
         relay.kill(); relay.wait(); show.until("lost", lambda m: show.row(m, CALLS)["state"] == "recovering")
         # Where between two key frames the next one joins is left to chance; this keeps two from joining at the same place.
         time.sleep(0.9 * (k + 1))
@@ -111,7 +121,11 @@ def film(show):
         rows.append(rr.measured(name, sound, seen, at, sender.first))
         late.append(statistics.median(show.wall(i) - rx.START - seen[i][1] / rx.FPS for i in at))
     print("info a picture is on Program this long after it was made: %s s" % " ".join("%.2f" % x for x in late), flush=True)
-    rr.check("on Program the sound of every SRT connection is within one picture of its pictures", len(rows) == JOINS + 1 and rr.in_step(rows), "ahead by " + rr.told(rows))
+    rr.check("on Program the sound of every SRT connection is within one picture of its pictures", len(rows) == JOINS + 2 and rr.in_step(rows), "ahead by " + rr.told(rows))
+    more = [x - late[0] for x in late[1:JOINS + 1]]
+    rr.check("no join is later on Program than the first, and the one after %d pauses by no more than eight pictures" % DRIES,
+             len(late) == JOINS + 2 and max(more[:-1], default=0) <= SLOWER and more[-1] <= SLOWER + 8 / rx.FPS, " ".join("%+.2f" % x for x in more) + " s")
+    rr.check("no input had pictures and did not play", "gets pictures but has not played" not in open(show.d.log).read())
     rr.check("and the sound does not stop while one is on Program", rr.unbroken(rows), " ".join("%.1f%%" % (100 * r[4]) for r in rows) + " silent")
     rr.lone_heard(show, sound)
 

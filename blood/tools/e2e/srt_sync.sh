@@ -2,7 +2,9 @@
 # Sound and pictures of SRT inputs on Program (IN-017). The daemon calls a stream that runs all the time and so joins it between
 # two key frames, where the sound comes long before the first picture; and one encoder calls the daemon's own listener. The
 # recording of Program is judged as in rtmp_reconnect.sh: numbered pictures, and a tone that changes on each second.
-#   SRT_JOINS=4              times that the daemon joins the running stream
+# Then the sender is paused four times, and the daemon must still join it once more: each time its queue runs dry it asks for
+# more pictures before it starts. The delay of each join is judged against the first.
+#   SRT_JOINS=6              times that the daemon joins the running stream before the pauses
 #   SRT_GOP=120              pictures from one key frame to the next, 4 s as with an encoder left to itself; 300 lets the daemon
 #                            wait for a key frame longer than its sound waits for pictures
 #   RTMP_BREAK=sound         sends the sound 200 ms early: the run must then fail
