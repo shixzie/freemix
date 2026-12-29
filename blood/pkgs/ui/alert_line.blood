@@ -1,0 +1,139 @@
+namespace freemix.ui
+
+// The alerts that a Studio window shows in the row under the show's name, on
+// every page. The daemon sends its health to every native session: at once
+// when an alert fires, ends or is seen, else every ten seconds. Nothing is
+// asked for.
+
+/// How long the row says that an alert ended.
+pub const ALERT_ENDED_MS: u64 = 5_000
+
+@derive(Copy, Eq, Show)
+pub struct AlertMark {
+    pub rule: freemix.protocol.HealthAlertRule
+    pub severity: freemix.protocol.HealthSeverity
+    pub since_ms: u64
+}
+
+/// What a window shows.
+@derive(Eq, Show)
+pub struct AlertBoard {
+    /// Firing and seen by nobody yet, the most severe first. Never one that is only information.
+    pub active: Vec<AlertMark> = []
+    /// Ended a moment ago, and worse than everything that is active.
+    pub ended: Option<AlertMark> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum AlertTone { Quiet, Warning, Critical }
+
+/// What a session keeps between two reports.
+pub struct AlertWatch {
+    board: AlertBoard = AlertBoard {}
+    sequence: Option<u64> = .None
+    ended_until: u64 = 0
+}
+
+priv fn alert_before(a: AlertMark, b: AlertMark) -> bool {
+    let left = health_severity_rank(a.severity)
+    let right = health_severity_rank(b.severity)
+    if left != right { left > right } else { health_rule_rank(a.rule) < health_rule_rank(b.rule) }
+}
+
+/// Alerts that somebody has seen or silenced do not count, and neither do those that only inform.
+priv fn alert_marks(health: freemix.protocol.DaemonHealth) -> Vec<AlertMark> {
+    let out: Vec<AlertMark> = []
+    for a in health.alerts {
+        if a.severity == .Info || a.acknowledged_until_ms.is_some() || health.silence(a.rule).is_some() { continue }
+        let mark = AlertMark { rule: a.rule, severity: a.severity, since_ms: a.since_ms }
+        let at: u64 = 0
+        while at < out.len() && alert_before(out[at], mark) { at += 1 }
+        let _ = try out.insert(at, mark)
+    }
+    out
+}
+
+/// Takes a report. One that was made before the last one changes nothing.
+pub fn AlertWatch.hear(mut w: AlertWatch, status: freemix.protocol.HealthStatusMessage, now_ms: u64) {
+    if w.sequence is .Some(last) && status.sequence <= last { return }
+    w.sequence = .Some(status.sequence)
+    let next = alert_marks(status.health)
+    // Seen or silenced is not ended: the rule still fires then.
+    let before = w.board.active.clone()
+    for old in before {
+        if status.health.alert(old.rule).is_some() { continue }
+        if w.board.ended is .Some(shown) && alert_before(shown, old) { continue }
+        w.board.ended = .Some(old)
+        w.ended_until = now_ms.saturating_add(ALERT_ENDED_MS)
+    }
+    if w.board.ended is .Some(shown) {
+        let back = status.health.alert(shown.rule).is_some()
+        // What still goes on is worth more than what is over.
+        let covered = !next.is_empty() && health_severity_rank(next[0].severity) >= health_severity_rank(shown.severity)
+        if back || covered { w.board.ended = .None }
+    }
+    w.board.active = next
+}
+
+/// Call it now and then: the word that an alert ended goes away by itself.
+pub fn AlertWatch.tick(mut w: AlertWatch, now_ms: u64) {
+    if w.board.ended.is_some() && now_ms >= w.ended_until { w.board.ended = .None }
+}
+
+/// The connection is gone. The alerts stay for the same show, since the next
+/// report can take ten seconds; a restarted daemon counts its reports anew.
+pub fn AlertWatch.lost(mut w: AlertWatch) {
+    w.sequence = .None
+    w.board.ended = .None
+}
+
+/// Another daemon or show.
+pub fn AlertWatch.forget(mut w: AlertWatch) {
+    w.lost()
+    w.board.active = []
+}
+
+pub fn AlertWatch.board(w: AlertWatch) -> AlertBoard { w.board.clone() }
+
+pub fn AlertBoard.tone(b: AlertBoard) -> AlertTone {
+    if b.active.is_empty() { return .Quiet }
+    if b.active[0].severity == .Critical { .Critical } else { .Warning }
+}
+
+priv fn alert_more(n: u64) -> GuideText { guide_count(n, "{n} more", "{n} more", "y {n} más", "y {n} más") }
+
+/// "Critical: Output failed   ·   2 more". None: the row says what it always said.
+pub fn AlertBoard.text(b: AlertBoard) -> Option<GuideText> {
+    let rest = b.active.len()
+    let out = if b.ended is .Some(over) {
+        let name = station_rule_name(over.rule)
+        guide_text("Ended: ${name.en}", "Terminó: ${name.es}")
+    } else {
+        if rest == 0 { return .None }
+        rest -= 1
+        let name = station_rule_name(b.active[0].rule)
+        let grade = station_severity_name(b.active[0].severity)
+        guide_text("${grade.en}: ${name.en}", "${grade.es}: ${name.es}")
+    }
+    if rest > 0 {
+        let more = alert_more(rest)
+        out = guide_text("${out.en}   ·   ${more.en}", "${out.es}   ·   ${more.es}")
+    }
+    .Some(out)
+}
+
+/// How many firings a window remembers as said.
+priv const ALERT_SAID: u64 = 64
+
+/// The critical alerts that `said` does not know yet, and learns here. A
+/// firing is said once, also when the connection or a mark comes between.
+pub fn AlertBoard.unsaid(b: AlertBoard, mut said: Vec<AlertMark>) -> Vec<AlertMark> {
+    let out: Vec<AlertMark> = []
+    for a in b.active {
+        if a.severity != .Critical || (said.any { old => old.rule == a.rule && old.since_ms == a.since_ms }) { continue }
+        if said.len() >= ALERT_SAID { let _ = said.try_remove(0) }
+        said.push(a)
+        out.push(a)
+    }
+    out
+}
