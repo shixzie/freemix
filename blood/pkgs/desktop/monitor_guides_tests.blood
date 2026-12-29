@@ -281,3 +281,64 @@ test "monitor guides: scopes put levels, channels and hues where an operator exp
     let (w, h, small) = thin(px, 4, 2, 2)
     assert w == 2 && h == 1 && small[0] == 255 && small[4] == 0 && small[6] == 255
 }
+
+/// White, yellow, cyan, green, magenta, red, blue and black: bit 2 lights red, bit 1 green, bit 0 blue.
+priv const SCOPE_BARS: [u64; 8] = [7, 6, 3, 2, 5, 4, 1, 0]
+
+/// Y', Cb and Cr of the bars at 100 %, by BT.709 in 10 bits, and at 75 %, as SMPTE RP 219 has them.
+priv const SCOPE_BARS_100: [[u64; 3]; 8] = [
+    [940, 512, 512], [877, 64, 553], [754, 615, 64], [691, 167, 105], [313, 857, 919], [250, 409, 960], [127, 960, 471], [64, 512, 512],
+]
+priv const SCOPE_BARS_75: [[u64; 3]; 8] = [
+    [721, 512, 512], [674, 176, 543], [581, 589, 176], [534, 253, 207], [251, 771, 817], [204, 435, 848], [111, 848, 481], [64, 512, 512],
+]
+
+test "monitor guides: standard colour bars at 100 % and 75 % stand on the charts where a calibrated scope has them" {
+    let wrong: Vec<str> = []
+    for (percent, top, codes) in [(100u64, 255u8, SCOPE_BARS_100), (75, 191, SCOPE_BARS_75)] {
+        // Sixteen columns and eight lines for each bar.
+        let pixels: Vec<u8> = []
+        for _ in 0..8 {
+            for x in 0..128u64 {
+                let bits = SCOPE_BARS[x / 16]
+                pixels.push(if bits & 4 != 0 { top } else { 0u8 })
+                pixels.push(if bits & 2 != 0 { top } else { 0u8 })
+                pixels.push(if bits & 1 != 0 { top } else { 0u8 })
+                pixels.push(255)
+            }
+        }
+        let px = pixels.view_of()
+        let wave = chart(px, 128, 8, 1)?
+        let parade = chart(px, 128, 8, 2)?
+        let vector = chart(px, 128, 8, 3)?
+        assert wave.width == 128 && parade.width == 392 && vector.width == 128 && vector.height == 128
+        // Every trace is as bright as it gets, and nothing else on these charts is.
+        let spots: Vec<(u64, u64)> = []
+        for i in 0..16_384u64 { if vector.rgba[i * 4 + 1] == 255 { spots.push((i % 128, i / 128)) } }
+        if spots.len() != 7 { wrong.push("vectorscope ${percent} %: ${spots.len()} spots, not 7") }
+        for b in 0..8u64 {
+            let x = b * 16 + 8
+            let luma = (codes[b][0].to_f64() - 64.0) / 876.0
+            let rows: Vec<u64> = []
+            for y in 0..128u64 { if wave.rgba[(y * 128 + x) * 4 + 1] == 255 { rows.push(y) } }
+            // One line of 128 is 0.8 % of the scale.
+            let near = rows.len() == 1 && (rows[0].to_f64() - (127.0 - 127.5 * luma)).abs() < 1.0
+            if !near { wrong.push("waveform ${percent} %, bar ${b}: ${rows.len()} lines, the first ${if rows.is_empty() { 999u64 } else { rows[0] }}, for ${luma}") }
+            for c in 0..3u64 {
+                let lit = SCOPE_BARS[b] & (4u64 >> c) != 0
+                let y = if !lit { 127u64 } else if percent == 100 { 0 } else { 32 }
+                if parade.rgba[(y * 392 + c * 132 + x) * 4 + c] != 255 { wrong.push("parade ${percent} %, bar ${b}, channel ${c}: nothing on line ${y}") }
+            }
+            let across = 63.75 + 127.5 * (codes[b][1].to_f64() - 512.0) / 896.0
+            let up = 63.75 + 127.5 * (codes[b][2].to_f64() - 512.0) / 896.0
+            let hit = false
+            for (u, y) in spots { if (u.to_f64() - across).abs() < 1.0 && (127.0 - y.to_f64() - up).abs() < 1.0 { hit = true } }
+            if !hit { wrong.push("vectorscope ${percent} %, bar ${b}: no spot at ${across}, ${up} from below") }
+            // The sampler names luma in whole percent.
+            let point = take_sample(px, 128, 8, false, Inquiry { sample: true, x: 625 + b * 1250, y: 5000 })
+            if point is .Some(s) && (s.luma.to_f64() - luma * 100.0).abs() < 1.0 { continue }
+            wrong.push("sampler ${percent} %, bar ${b}: ${point} for ${luma}")
+        }
+    }
+    assert wrong == Vec.new<str>()
+}

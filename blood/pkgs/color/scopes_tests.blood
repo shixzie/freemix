@@ -248,6 +248,72 @@ test "scopes: vectorscope neutral binning, conservation, and chroma polar" {
     assert polar_lim.angle_degrees.abs() < 1.0e-3 && (polar_lim.radius - 0.25).abs() < 1.0e-3
 }
 
+/// White, yellow, cyan, green, magenta, red, blue and black: bit 2 lights red, bit 1 green, bit 0 blue.
+priv const T_BARS: [u64; 8] = [7, 6, 3, 2, 5, 4, 1, 0]
+
+/// Y', Cb and Cr of the bars at 100 %, by BT.709 in 10 bits.
+priv const T_BARS_100: [[u64; 3]; 8] = [
+    [940, 512, 512], [877, 64, 553], [754, 615, 64], [691, 167, 105], [313, 857, 919], [250, 409, 960], [127, 960, 471], [64, 512, 512],
+]
+
+/// The same at 75 %, as SMPTE RP 219 has them.
+priv const T_BARS_75: [[u64; 3]; 8] = [
+    [721, 512, 512], [674, 176, 543], [581, 589, 176], [534, 253, 207], [251, 771, 817], [204, 435, 848], [111, 848, 481], [64, 512, 512],
+]
+
+/// Whether an 8-bit code is less than one code away from a 10-bit one.
+priv fn t_beside(eight: u64, ten: u64) -> bool { if eight * 4 > ten { eight * 4 - ten < 4 } else { ten - eight * 4 < 4 } }
+
+test "scopes: standard colour bars at 100 % and 75 % stand at the codes of BT.709 on every scope" {
+    let wrong: Vec<str> = []
+    // 75 % is 191.25. The quarter that is lost is at most two of 1,023 codes.
+    for (percent, top, codes) in [(100u64, 255u8, T_BARS_100), (75, 191, T_BARS_75)] {
+        // Sixteen columns and four lines for each bar.
+        let pixels: Vec<u8> = []
+        for _ in 0..4 {
+            for x in 0..128u64 {
+                let bits = T_BARS[x / 16]
+                pixels.push(if bits & 4 != 0 { top } else { 0u8 })
+                pixels.push(if bits & 2 != 0 { top } else { 0u8 })
+                pixels.push(if bits & 1 != 0 { top } else { 0u8 })
+                pixels.push(255)
+            }
+        }
+        let wave = luma_waveform_rgba(pixels, 128, 4, WaveformConfig { horizontal_bins: 8, color: freemix.types.BT709_LIMITED })?
+        let parade = rgb_parade_rgba(pixels, 128, 4, ParadeConfig { horizontal_bins: 8, color: freemix.types.BT709_LIMITED })?
+        let channels: [RgbChannel; 3] = [RgbChannel.Red, RgbChannel.Green, RgbChannel.Blue]
+        for b in 0..8u64 {
+            // Each bar is one line on the waveform, all 64 samples of it.
+            for level in 0..256u64 {
+                let count = wave.bin(b, level) ?? 0u32
+                if count == 0 { continue }
+                if count != 64 || !t_beside(level, codes[b][0]) { wrong.push("waveform ${percent} %, bar ${b}: ${count} at ${level}, not 64 at ${codes[b][0]} / 4") }
+            }
+            for c in 0..3u64 {
+                let lit = T_BARS[b] & (4u64 >> c) != 0
+                let want = if lit { top.to_u64() } else { 0u64 }
+                let count = parade.bin(channels[c], b, want) ?? 0u32
+                if count != 64 { wrong.push("parade ${percent} %, bar ${b}, channel ${c}: ${count} at ${want}, not 64") }
+            }
+        }
+        // Six points and, for white and black together, the middle.
+        let scope = vectorscope_rgba(pixels, 128, 4, VectorscopeConfig { bins: 256, color: freemix.types.BT709_LIMITED })?
+        let seen: Vec<u64> = Vec.filled(8, 0u64)
+        for v in 0..256u64 {
+            for u in 0..256u64 {
+                let count = scope.bin(u, v) ?? 0u32
+                if count == 0 { continue }
+                let bar = 8u64
+                for b in 0..8u64 { if bar == 8 && t_beside(u, codes[b][1]) && t_beside(v, codes[b][2]) { bar = b } }
+                if bar == 8 { wrong.push("vectorscope ${percent} %: ${count} at ${u}, ${v}, where no bar is") } else { seen[bar] += count.to_u64() }
+            }
+        }
+        let want: Vec<u64> = [128, 64, 64, 64, 64, 64, 64, 0]
+        for b in 0..8u64 { if seen[b] != want[b] { wrong.push("vectorscope ${percent} %, bar ${b}: ${seen[b]} samples, not ${want[b]}") } }
+    }
+    assert wrong == Vec.new<str>()
+}
+
 test "scopes: pixel probe, false color bands, and bounds errors" {
     let p: Vec<u8> = [10u8, 20, 30, 255, 200, 100, 50, 128, 0, 0, 0, 255, 255, 255, 255, 255]
     let probe = pixel_probe_rgba(p, 2, 2, 1, 0, freemix.types.BT709_LIMITED)?
