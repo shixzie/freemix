@@ -1,0 +1,61 @@
+namespace freemix.gateway
+
+// Many browsers with the same desk page cost the show thread one copy of what it shows in 250 ms, and not one each: a show
+// can have 256 clocks. A copy goes only to readers of the role that it was made for, so nobody gets one with more in it than
+// they may see. Changes of the show do not end it, or a moving fader would make every request a copy. A press from a desk
+// page does, so whoever pressed sees at once what became of it.
+
+/// A page asks twice a second, so one browser alone always gets a new copy.
+priv const DESK_COPY_MS: u64 = 250
+/// More of them can only come from addresses with titles that nobody shows. The oldest goes first.
+priv const DESK_COPIES: u64 = 16
+
+/// All that a copy depends on beside the show. The desks behind these pages know a browser by its role and nothing else.
+/// Language, form key and the rest of the address belong to the text, which is not made here.
+@derive(Eq)
+priv struct DeskReader {
+    path: str
+    role: freemix.protocol.Role
+    /// The title that the address names, or 0.
+    title: u64
+}
+
+priv struct DeskCopy { who: DeskReader, at_ms: u64, content: DeskContent }
+
+priv struct DeskCopies { rows: Vec<DeskCopy> = [] }
+
+priv fn desk_copies() -> std.sync.Mutex<DeskCopies> { std.sync.Mutex.new(DeskCopies {}) }
+
+priv fn desk_fresh(row: DeskCopy, now_ms: u64) -> bool { now_ms >= row.at_ms && now_ms - row.at_ms < DESK_COPY_MS }
+
+priv fn desk_copy(copies: std.sync.Mutex<DeskCopies>, who: DeskReader, now_ms: u64) -> Option<DeskContent> {
+    copies.with { c =>
+        let found: Option<DeskContent> = .None
+        for row in c.rows { if row.who == who && desk_fresh(row, now_ms) { found = .Some(row.content.clone()) } }
+        found
+    }
+}
+
+/// Keeps `content` for the next readers of the same role. Copies that no longer count go.
+priv fn desk_keep(copies: std.sync.Mutex<DeskCopies>, who: DeskReader, now_ms: u64, content: DeskContent) {
+    copies.with { mut c =>
+        let i: u64 = 0
+        while i < c.rows.len() {
+            if c.rows[i].who == who || !desk_fresh(c.rows[i], now_ms) || c.rows.len() >= DESK_COPIES { let _ = c.rows.try_remove(i) } else { i += 1 }
+        }
+        c.rows.push(DeskCopy { who: DeskReader { path: who.path.clone(), role: who.role, title: who.title }, at_ms: now_ms, content: content.clone() })
+    }
+}
+
+/// After a press: what it changed is on every page that is asked for from now on.
+priv fn desk_forget(copies: std.sync.Mutex<DeskCopies>) { copies.with { mut c => c.rows = [] } }
+
+/// What the page shows to `caller`, at most 250 ms old.
+priv fn desk_shown(copies: std.sync.Mutex<DeskCopies>, path: str, title: u64, caller: freemix.ingress.CallerContext, now_ms: u64) -> DeskContent
+    needs { freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } fails { freemix.api.ApiError } {
+    let who = DeskReader { path: path.clone(), role: caller.role, title }
+    if desk_copy(copies, who, now_ms) is .Some(known) { return known }
+    let made = if path == GUESTS { guests_look(caller)? } else { clocks_look(caller, title)? }
+    desk_keep(copies, who, now_ms, made)
+    made
+}

@@ -1,7 +1,7 @@
 namespace freemix.gateway
 
 // What a desk page shows, as values. The show thread checks the sign-in and copies this for the role that asks: what the
-// role may not see is not in it, rather than left out later. `desk_write.blood` makes the text, on another thread
+// role may not see is not in it, rather than left out later. Readers of one role share it, see `desk_share.blood`. `desk_write.blood` makes the text, on another thread
 // if somebody takes the copy.
 
 /// All that the page depends on beside its content and the reader's form key.
@@ -227,10 +227,10 @@ pub layer PageHand.None: PageHand {
 }
 
 /// Answers a desk page for a session that was checked.
-priv fn desk_answer(ctx: Context, caller: freemix.ingress.CallerContext, tag: str) -> http.Response
+priv fn desk_answer(ctx: Context, copies: std.sync.Mutex<DeskCopies>, caller: freemix.ingress.CallerContext, tag: str) -> http.Response
     needs { freemix.ingress.Authority, freemix.ingress.Editors, freemix.catalog.Catalogs, PageHand, std.sys.Clock } fails { freemix.api.ApiError } {
     let began = std.sys.Clock.now()
-    let content = if ctx.path == GUESTS { guests_look(caller)? } else { clocks_look(caller, ctx.focus)? }
+    let content = desk_shown(copies, ctx.path, ctx.focus, caller, began / 1_000_000)?
     let place = DeskPlace { path: ctx.path.clone(), tag: tag.clone(), es: ctx.es, paired: ctx.paired, focus: ctx.focus, offset: ctx.offset, done: ctx.done, plain: ctx.plain }
     let look = DeskLook { key: ctx.csrf.clone(), page: DeskPage { place, content } }
     PageHand.spent(.Status, std.sys.Clock.now().saturating_sub(began))

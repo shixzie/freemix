@@ -168,6 +168,61 @@ test "desk pages: what is copied for a role has nothing in it that the role may 
     }
 }
 
+/// Counts what the pages ask the desks for.
+priv layer DwCount: freemix.ingress.Editors needs { freemix.ingress.Editors, ClockReads } {
+    fn web_desk(caller: freemix.ingress.CallerContext, message: freemix.protocol.ClientMessage, now_ms: u64) -> freemix.ingress.WebDeskAnswer {
+        ClockReads.add()
+        freemix.ingress.Editors.web_desk(caller, message, now_ms)
+    }
+    ..
+}
+
+test "desk pages: readers of the Guests page share a copy for 250 ms, and another role never gets it" {
+    let sessions = session_table()
+    defer end_sessions(move sessions)
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, CountedReads, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(4, 2), ""), freemix.api.TokenAuthenticator.Memory(rm_crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable, freemix.catalog.Catalogs.BuiltIn } {
+        provide { DwLobby("eight") } { provide { DwCount } { provide { TallyDesk.Off, WebPreviews.Off, LocalizedBrowser(sessions) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let one = extract(authenticate(server, "switch"), COOKIE)
+            let two = extract(authenticate(server, "switch"), COOKIE)
+            let viewer = extract(authenticate(server, "watch"), COOKIE)
+            // The viewer asks first, in between and last.
+            for round in 0..3u64 {
+                assert page_text(server, "/guests", viewer).contains("Guests need an operator.") && !page_text(server, "/guests", viewer).contains("Zoë")
+                for jar in [one, two] {
+                    assert page_text(server, "/guests", jar).contains("Zoë") && page_text(server, "/guests?lang=es&offset=${round}", jar).contains("Mensajes")
+                }
+                assert ClockReads.total() == 1
+            }
+            std.sys.Clock.Test.advance(std.time.millis(250))
+            for jar in [one, two, one] { assert page_text(server, "/guests", jar).contains("Zoë") }
+            assert ClockReads.total() == 2
+        } } } }
+    }
+}
+
+test "desk pages: a copy is found only for the page, role and title that it was made for, and few are kept" {
+    let copies = desk_copies()
+    let roles = [freemix.protocol.Role.Viewer, .Audio, .Replay, .Graphics, .Operator, .Admin]
+    for made in roles {
+        desk_forget(copies)
+        desk_keep(copies, DeskReader { path: GUESTS.clone(), role: made, title: 0 }, 1_000, .GuestsOff)
+        for asks in roles { assert desk_copy(copies, DeskReader { path: GUESTS.clone(), role: asks, title: 0 }, 1_000).is_some() == (asks == made) }
+        assert desk_copy(copies, DeskReader { path: CLOCKS.clone(), role: made, title: 0 }, 1_000).is_none()
+        assert desk_copy(copies, DeskReader { path: GUESTS.clone(), role: made, title: 7 }, 1_000).is_none()
+        // Too old, and from a clock that went back.
+        for now in [1_250u64, 999] { assert desk_copy(copies, DeskReader { path: GUESTS.clone(), role: made, title: 0 }, now).is_none() }
+    }
+    for i in 0..60u64 { desk_keep(copies, DeskReader { path: CLOCKS.clone(), role: .Admin, title: i }, 1_001, .GuestsOff) }
+    assert copies.with({ c => c.rows.len() }) == DESK_COPIES && desk_copy(copies, DeskReader { path: CLOCKS.clone(), role: .Admin, title: 59 }, 1_001).is_some()
+    // The next copy takes those along that no longer count.
+    desk_keep(copies, DeskReader { path: CLOCKS.clone(), role: .Admin, title: 1 }, 2_000, .GuestsOff)
+    assert copies.with({ c => c.rows.len() }) == 1
+    let _ = std.sync.Mutex.into_inner(move copies)
+}
+
 test "desk pages: one text serves the readers of the same page, each with their own key, and a changed page gets another" {
     provide { std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, MixerFixture(mix_config(4, 2), "") } {
         provide { DwLobby("eight"), freemix.catalog.Catalogs.BuiltIn } {

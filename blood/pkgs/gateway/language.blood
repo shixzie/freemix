@@ -75,6 +75,7 @@ pub layer LocalizedBrowser(store: std.sync.Shared<std.sync.Mutex<Vec<Session>>>)
     freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ShowHost, TallyDesk, WebPreviews, PageHand
 } {
     let room: std.sync.Mutex<RoomDesk> = room_desk()
+    let copies: std.sync.Mutex<DeskCopies> = desk_copies()
     let rules: std.sync.Mutex<ScriptRules> = script_rules()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -88,7 +89,7 @@ pub layer LocalizedBrowser(store: std.sync.Shared<std.sync.Mutex<Vec<Session>>>)
         if spoken_page(path) && language_wanted(req) is .Some(first) { return first }
         let tag = freemix.catalog.Catalogs.resolve(page_wanted(req)) ?? "en"
         // A desk page is finished already, or somebody else writes it: there is nothing left to do for its language.
-        let page = localized(serve(req, path, tag, store, room, true), tag, "web")
+        let page = localized(serve(req, path, tag, store, room, copies, true), tag, "web")
         protect_by(move page, script_rule(rules, freemix.web_access.WebAccess.enabled(), path))
     }
 }
