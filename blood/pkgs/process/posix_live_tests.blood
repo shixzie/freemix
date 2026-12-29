@@ -356,7 +356,7 @@ priv fn live_deaf(dir: str, path: str, terminate_ms: u64, act: str = "") -> (i32
     needs { std.os.Libc, std.sys.ProcSys, SpawnDirSys, std.sys.Clock, std.sys.Fs } fails { std.os.Errno, std.sys.IoError, std.Malformed } {
     let line = -1
     let guard = spawn_guard(terminate_ms, 1, mut line, path)?
-    let deaf = live_sh("trap '${act}' TERM; (${LIVE_RUNAWAY}) > \"$$1/part\"; read -r a < \"$$1/part\"; mv \"$$1/part\" \"$$1/away\"; while :; do sleep 1 & wait; done", [dir.clone()])
+    let deaf = live_sh("trap '${act}' TERM; (${LIVE_RUNAWAY}) > \"$$1/part\"; until read -r a < \"$$1/part\"; do sleep 0.02; done; mv \"$$1/part\" \"$$1/away\"; while :; do sleep 1 & wait; done", [dir.clone()])
     let child = spawn_child(deaf, "${guard}-1.", Ends {}, guard, false)?
     let away = 0
     for _ in 0..4_000 {
