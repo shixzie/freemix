@@ -330,6 +330,9 @@ test "net tally: a bind alone does not make an address this computer's own, and 
         // Neither has a socket, so nothing leaves by another way. The start with a missing address goes on.
         assert surface_waits(surface_sockets(fine)?).is_empty()
         for plan in [gone.clone(), cast.clone()] { assert surface_waits(surface_sockets(plan)?).len() == 1 }
+        // The look once a second does not open one either, when the network has come later and the bind works.
+        let late = surface_sockets(cast)?
+        assert surface_look_ways(mut late).is_empty() && surface_waits(late).len() == 1
         check_surface_ways(fine, mine)?
         check_surface_ways(gone, mine)?
         assert (try check_surface_ways(cast, mine)) == .Err(.Config(.File(.Device { row: 1, problem: .From })))
