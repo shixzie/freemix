@@ -398,7 +398,16 @@ priv fn prepare_inputs(
         // Startup only creates reel ownership. No decode job can be queued
         // until the foreground driver and its worker are mounted together.
         let inspect = provide { TimedImageQueue.Off } {
-            register_input(mut live, show, row, ticket, canvas, p.settings.video)?
+            register_input(mut live, show, row, ticket, canvas, p.settings.video) catch {
+                error => {
+                    // Whether a server can be checked depends on the FFmpeg that is installed, and not on the show or the
+                    // command line. An update of either program must not keep the rest of the show off the air.
+                    if error.offline != .Some(.CertificateUntrusted) { fail error }
+                    leave_offline(mut live, ticket, error)
+                    live.refused_inputs.push("freemixd: ${error.message}. This input stays offline; everything else runs")
+                    false
+                }
+            }
         }
         if !inspect { continue }
         let request = input_request(live.roster, show, row, ticket, canvas, p.settings.video)

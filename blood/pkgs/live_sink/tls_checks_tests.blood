@@ -9,7 +9,7 @@ test "tls verify: an RTMPS output with a stream key is refused where names go un
         version: "v", x264: true, videotoolbox: false, aac: true, files: true, segments: true, hls: true, rtmp: true, rtmps: true, srt: true,
         private_options: true, tls: .Some(freemix.types.TlsChecks {}),
     }
-    assert (try caps.require_spec(spec)) is .Err(.Missing { what }) && what.contains("name in its certificate")
+    assert (try caps.require_spec(spec)) is .Err(.Missing { what }) && what.starts_with("a check of this server's certificate. It needs an FFmpeg that checks the server's name")
     caps.tls = .Some(freemix.types.TlsChecks { names: true })
     caps.require_spec(spec)?
 }

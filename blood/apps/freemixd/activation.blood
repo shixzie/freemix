@@ -107,6 +107,12 @@ priv fn offline_status(id: freemix.types.InputId, kind: str, reason: freemix.pro
         fault: .Some(if reason == .SourceMissing { "NotFound" } else { reason.token() }) }
 }
 
+/// A source that cannot start keeps its reason and is not tried again until it has a new generation.
+priv fn leave_offline(mut live: MediaState, ticket: InputTicket, error: MediaError) {
+    if !live.roster.owners.contains(ticket) { live.roster.owners.push(ticket) }
+    live.inactive_inputs.push(offline_status(ticket.input, "source", preparation_reason(error)))
+}
+
 /// Admit only the exact launch-time configuration for a device or socket.
 /// The auth check in control is repeated here at the actual effect boundary.
 /// True means the row needs a worker; opening a network descriptor only

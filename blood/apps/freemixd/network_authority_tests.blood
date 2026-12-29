@@ -151,3 +151,36 @@ test "tls login: an rtmps address whose last word may be a key is refused withou
     assert network_access(leave, id, camera("rtmps://10.0.0.5/app/PLANTED"), AT_CHECKS)? is .Some(a) && a.allow_unchecked
     assert network_access(none, id, camera("rtmps://10.0.0.5/app", .None), AT_CHECKS)? is .Some(_) && network_access(none, id, camera("rtmp://10.0.0.5/app/PLANTED", .None), AT_CHECKS)? is .None
 }
+
+test "tls login: at launch such an input alone stays offline and says why once, and the show starts" {
+    provide { InputTestHost, CountedReader } {
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 16, height: 16 }
+        // A login for a server that FFmpeg cannot check, a word that may be a key, and a camera that needs no check.
+        p.inputs[0].kind = .NetworkStream { config: camera("https://10.0.0.5/6.ts") }
+        p.inputs[1].kind = .NetworkStream { config: camera("rtmps://10.0.0.6/app/PLANTED", .None) }
+        p.inputs[2].kind = .NetworkStream { config: camera("rtsp://10.0.0.7/cam", .None) }
+        let ids = [p.inputs[0].id.value, p.inputs[1].id.value, p.inputs[2].id.value].to_vec()
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        let config = freemix.daemon_arguments.DaemonConfig.new("show")
+        config.network_inputs = ids.clone()
+        live.roster.tls = AT_CHECKS
+        live.roster.secrets = [tls_login("https://10.0.0.5", "\"bearer\":\"PLANTED\"", false)?]
+        prepare_inputs(mut live, mut show, p, config)?
+        assert ReaderLog.opened() == 1 && live.feeds.len() == 1 && live.feeds[0].id == p.inputs[2].id
+        let report = describe_media(live)
+        for id in [ids[0], ids[1]] { assert report.inputs.any { row => row.input == id && row.state == "failed" && row.offline == .Some(.CertificateUntrusted) } }
+        assert live.refused_inputs.len() == 2 && live.refused_inputs[0].contains("input ${ids[0]}: its login") && live.refused_inputs[1].contains("input ${ids[1]}: the last word")
+        for words in live.refused_inputs { assert words.contains("allow_unchecked_tls") && words.contains("stays offline") && !words.contains("PLANTED") && !words.contains("10.0.0.") }
+        // It is not tried again by itself, and the log has said it.
+        refresh_roster(mut live, show, p, native_canvas(p)?)
+        assert ReaderLog.opened() == 1 && live.refused_inputs.len() == 2 && (live.inactive_inputs.filter { row => row.input == ids[0] }).len() == 1
+        // A login file for another address is a fault of the command line, and still stops the start.
+        let next = test_roster(p)?
+        next.roster.tls = AT_CHECKS
+        next.roster.secrets = [tls_login("https://10.0.0.9", "\"bearer\":\"PLANTED\"", false)?]
+        let again = freemix.engine.from_project(p)?
+        assert (try prepare_inputs(mut next, mut again, p, config)) is .Err(e) && e.message.contains("belongs to another address")
+    }
+}

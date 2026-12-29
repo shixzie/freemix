@@ -249,10 +249,10 @@ dist/freemixd serve studio.freemix --sim --port 19090 --diagnostic-stop-after 10
 # authority and can answer at the camera's address then passes as the camera, and FreeMix cannot ask it for more. So give
 # the camera's own certificate if the camera signed it itself, or an authority that signs for no other device.
 # A login (user, password, bearer, query or stream_key of a `--network-secret` file) goes over `https://`, `rtmps://` and
-# `rtsps://` only to a server that FFmpeg checks. Otherwise the input is refused and says what would help. FFmpeg with GnuTLS
-# checks (`rtsps://` from 8.0 on). With OpenSSL 7.1 checks no server, 8.0 to 9.0 those given by name, and 9.1 also those
-# given by IP address; as a camera can redirect to an IP address, a login over `rtsps://` needs 9.1 too. None checks the
-# servers of an HLS playlist. A `bearer` goes along with every redirect of an `https://` server, whatever FFmpeg it is.
+# `rtsps://` only to a server that FFmpeg checks. Otherwise the input is refused: at the start it alone stays offline, and
+# the log says once what would help. FFmpeg with GnuTLS checks (`rtsps://` from 8.0 on). With OpenSSL 7.1 checks no server,
+# 8.0 to 9.0 those given by name, and 9.1 also those given by IP address; as a camera can redirect to an IP address, a
+# login over `rtsps://` needs 9.1 too. None checks the servers of an HLS playlist. A `bearer` goes along with every redirect of an `https://` server, whatever FFmpeg it is.
 # `allow_unchecked_tls` in the file sends the login all the same, for every input that names the file. The file is read when
 # the daemon starts, or when the login is admitted; a running input keeps what it was opened with.
 # An input without a login plays, with the notice `tls_unchecked` in its status where the server is not checked.

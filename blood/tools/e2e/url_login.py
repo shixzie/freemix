@@ -58,8 +58,18 @@ srt = {"stream_id": f"#!::m=request,r=live,u={USER},s={WORD}", "passphrase": SRT
 R, RS, M, MS = "rtsp://127.0.0.1:8554/live", "rtsps://127.0.0.1:8322/live", "rtmp://127.0.0.1:1935/live", "rtmps://127.0.0.1:1936/live"
 H, S = "http://127.0.0.1:8888/live/index.m3u8", "srt://127.0.0.1:8890"
 # (name, address, login, probe options, what must happen: a picture, or this reason)
+
+
+def takes_rtsps_login():
+    """Whether this FFmpeg compares a server given by number with its certificate over rtsps too, as pkgs/types/tls_checks.blood has it."""
+    says = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True).stdout
+    number = [int(n) for n in re.search(r"^libavformat\s+(\d+)\.\s*(\d+)", says, re.M).groups()]
+    return number >= [63, 16] if "--enable-openssl" in says else "--enable-gnutls" in says and number >= [62, 0]
+
+
 RTSP = [("login", R, login, ["--tcp"], None), ("no login", R, {}, ["--tcp"], "Denied"), ("wrong login", R, {**login, "password": "PLANTEDwrong"}, ["--tcp"], "Denied"),
-    ("rtsps login", RS, {**login, **loose}, ["--tcp"], None), ("rtsps login without consent", RS, login, ["--tcp"], "InvalidSpec")]
+    ("rtsps login", RS, {**login, **ca, **loose}, ["--tcp"], None),
+    ("rtsps login without consent", RS, {**login, **ca}, ["--tcp"], None if takes_rtsps_login() else "InvalidSpec")]
 REST = [("rtmp token", M, query, [], None), ("rtmp no token", M, {}, [], "Denied"),
     # A server is not asked twice with a login that it refused, although it may be asked again for anything else.
     ("rtmp wrong token, with retries", M, {"query": "user=PLANTEDuser&pass=PLANTEDwrong"}, ["--retries", "5"], "Denied"),

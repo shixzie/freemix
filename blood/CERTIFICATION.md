@@ -102,7 +102,7 @@ pass. Use it to plan a sitting. It does not sign off a device or a release.
 ### 0.7 Known faults that would spoil a judgement
 
 - **Replay at 100 % repeated and skipped pictures** in `828aee5d`. The ledger now records 108 exact plays at 50, 100 and 200 % (`replay_speed.sh`, three passes on an optimised daemon). Judge replay motion with an optimised build only.
-- **An RTMPS or HTTPS input given by IP address, through an FFmpeg built with OpenSSL,** is not checked against its certificate. Use names.
+- **An RTMPS or HTTPS input given by IP address, through an FFmpeg before 9.1 built with OpenSSL,** is not checked against its certificate: with a login it is refused, without one it plays with the notice `tls_unchecked`. Use names.
 - **The capture node's `--speaker`** has run on Linux only. On a Mac it is type-checked and met a simulated device.
 
 ---
