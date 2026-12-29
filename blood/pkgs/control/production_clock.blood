@@ -171,35 +171,47 @@ priv fn clock_state(phase: freemix.engine.ProductionClockPhase) -> freemix.proto
     }
 }
 
+/// `row` is one of the show's clocks. None if an operation made it up: only saved ones are on the desk.
+priv fn clock_desk_row(show: freemix.engine.ShowState, row: freemix.engine.ShowClock, utc_ms: Option<i64>) -> Option<freemix.protocol.ClockDeskRow> {
+    let .Some(definition) = clock_desk_definition(row) else { return .None }
+    let .Some(read) = freemix.engine.read_production_clock(show, row.name, utc_ms) else { return .None }
+    .Some(freemix.protocol.ClockDeskRow {
+        fingerprint: definition.fingerprint(), definition, state: clock_state(read.phase),
+        value_ms: read.value_ms, text: read.text.clone(), expired: read.expired,
+    })
+}
+
 /// Every saved clock now, in the project's order.
 pub fn clock_desk_rows(show: freemix.engine.ShowState, utc_ms: Option<i64>) -> Vec<freemix.protocol.ClockDeskRow> {
     let out: Vec<freemix.protocol.ClockDeskRow> = []
     for row in show.clocks {
-        let .Some(definition) = clock_desk_definition(row) else { continue }
-        let .Some(read) = freemix.engine.read_production_clock(show, row.name, utc_ms) else { continue }
-        out.push(freemix.protocol.ClockDeskRow {
-            fingerprint: definition.fingerprint(), definition, state: clock_state(read.phase),
-            value_ms: read.value_ms, text: read.text.clone(), expired: read.expired,
-        })
+        let .Some(made) = clock_desk_row(show, row, utc_ms) else { continue }
+        out.push(made)
     }
     out
 }
 
-/// Answers one page. `utc_ms` is the host's Unix time, not the tick's.
+/// Answers one page. `utc_ms` is the host's Unix time, not the tick's. Only the rows of this page are made, since each is
+/// encoded and hashed and a show can have 256; `total` and the offsets count every saved clock.
 pub fn clock_desk_response(request: freemix.protocol.ClockDeskRequest, show: freemix.engine.ShowState, revision: u64, utc_ms: Option<i64>,
     zones_now: Vec<freemix.clock.ZoneRules> = [], launches: Option<freemix.types.BeatLaunches> = .None) -> Result<freemix.protocol.ClockDeskResponse, ControlRefusal> {
     if (try request.validate()).is_err() {
         return .Err(ControlRefusal.invalid("request", "invalid_production_clock", "the production clock request is invalid"))
     }
-    let rows = clock_desk_rows(show, utc_ms)
     let maximum = if show.clip_grid.is_some() { 32u64 } else { freemix.protocol.MAX_CLOCK_DESK_PAGE }
     let page: Vec<freemix.protocol.ClockDeskRow> = []
-    for i in 0..rows.len() {
-        if i >= request.offset && page.len() < maximum { page.push(rows[i].clone()) }
+    let total: u64 = 0
+    for row in show.clocks {
+        if row.saved.is_none() { continue }
+        if total >= request.offset && page.len() < maximum {
+            let .Some(made) = clock_desk_row(show, row, utc_ms) else { continue }
+            page.push(made)
+        }
+        total += 1
     }
     .Ok(freemix.protocol.ClockDeskResponse {
         protocol: request.protocol, request_id: request.request_id.clone(), current_revision: revision,
-        frame: show.current_frame, offset: request.offset, total: rows.len(), clocks: move page, zone_changes: zone_changes(show, zones_now),
+        frame: show.current_frame, offset: request.offset, total, clocks: move page, zone_changes: zone_changes(show, zones_now),
         timecode: house_timecode_status(show),
         tempo: freemix.engine.tempo_status(show), launches: launches.clone(),
         clip_grid: freemix.engine.clip_status(show),
