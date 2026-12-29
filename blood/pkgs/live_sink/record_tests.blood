@@ -397,6 +397,42 @@ test "managed MP4: a file that was left on either disk keeps its name, and the r
     } }
 }
 
+test "managed MP4: a file with pictures keeps its number when its disk is gone" {
+    provide { HostRig } {
+        let tmp = std.test.TempDir.with_prefix("disk-gone")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let other = "${dir}/reserve"
+        std.sys.Fs.make_dir_all(other)?
+        let w = start_small(dir, .Some(other.clone()))?
+        assert queue_pcm(mut w, audio_of(1)) && consume_record(mut w, small_fragment(1)?)
+        assert w.book.parts.len() == 1 && w.book.parts[0].number == 1 && w.book.parts[0].video_bytes > 0
+        // Nobody finds the file any more, so only the book can say that the name is used.
+        for ending in ["mp4", "wav"] { std.sys.Fs.rename("${dir}/primary.${ending}", "${dir}/away.${ending}")? }
+        w.roots[0].disabled = true
+        assert next_number(w, 1) == 2
+        unlock_roots(mut w.roots)
+    }
+}
+
+test "managed MP4: a later file that never got a picture keeps its number on the disk that failed" {
+    provide { HostRig } { provide { Volume.Cycling } {
+        let tmp = std.test.TempDir.with_prefix("torn-later")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let other = "${dir}/reserve"
+        std.sys.Fs.make_dir_all(other)?
+        let w = start_small(dir, .Some(other.clone()))?
+        for i in 1..=2 { assert queue_pcm(mut w, audio_of(i)) && consume_record(mut w, small_fragment(i.to_u32())?) }
+        assert w.backup && w.book.parts.map({ part => part.number }) == [1, 2]
+        // As if the second disk had failed before the first picture was counted there.
+        w.book.parts[1].video_bytes = 0
+        w.roots[1].disabled = true
+        assert next_number(w, 0) == 3
+        unlock_roots(mut w.roots)
+    } }
+}
+
 test "managed MP4: a recording that an older FreeMix left open, with one name on both disks, is mended" {
     provide { HostRig } { provide { Volume.Cycling } {
         let tmp = std.test.TempDir.with_prefix("older-names")?

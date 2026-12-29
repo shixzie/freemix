@@ -89,12 +89,12 @@ priv fn remove_empty_book(w: RecordWriter) needs { std.sys.Fs } {
 }
 
 /// The number of the next file, which names it. No two files of a recording have one name, so that all of them can be put
-/// into one folder. A file that never got a picture leaves its number to the next one, unless it is still there or the next
-/// one lies in the same folder.
+/// into one folder. Only the first name goes to the next file when its own never got a picture, unless that is still there or
+/// the next one lies in the same folder. A later number is not given twice: its file may come back with a disk that failed.
 priv fn next_number(w: RecordWriter, which: u64) -> u64 needs { std.sys.Fs } {
     let number = 1u64
     for part in w.book.parts {
-        if part.video_bytes > 0 || part.directory == w.roots[which].id { number = std.num.max<u64>(number, part.number + 1) }
+        if part.video_bytes > 0 || part.number > 1 || part.directory == w.roots[which].id { number = std.num.max<u64>(number, part.number + 1) }
     }
     // The first name was free in every folder when the recording began. A later one may have been left there by another.
     while !w.book.parts.is_empty() && number <= PART_LIMIT && name_taken(w, number) { number += 1 }
