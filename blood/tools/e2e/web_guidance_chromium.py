@@ -216,16 +216,22 @@ def run(browser, held):
         # The probe has two events; here the first input makes them.
         probe.cli("remote", "127.0.0.1:%d" % probe.control, "replay", "set", "--sources", "1")
 
-        def capture(n):
+        def replay(*words):
+            return probe.cli("remote", "127.0.0.1:%d" % probe.control, "replay", *words)
+
+        def there(n):
+            return len(json.loads(replay("status", "--json")).get("events") or []) >= n
+
+        def order():
             try:
-                return probe.cli("remote", "127.0.0.1:%d" % probe.control, "replay", "capture-last", "5")
-            except Failed:
-                # Five seconds must have been recorded first. On a slow disk the answer can be "outcome unknown; inspect status":
-                # the event may be there, and another command would make a second one.
-                events = json.loads(probe.cli("remote", "127.0.0.1:%d" % probe.control, "replay", "status", "--json")).get("events") or []
-                return len(events) >= n
+                return replay("capture-last", "5")
+            except Failed as why:
+                # On a slow disk the answer can be "outcome unknown; inspect status": the event may still come, and another order would
+                # make a second one. Any other refusal means that five seconds are not recorded yet.
+                return "outcome unknown" in str(why) or "outcome is unknown" in str(why)
         for n in (1, 2):
-            wait("replay has event %d" % n, 30, lambda: capture(n), 0.5)
+            wait("the order for replay event %d" % n, 30, order, 0.5)
+            wait("replay has event %d" % n, 30, lambda: there(n), 0.5)
     # A wide window, where the pages show everything at once.
     def desk(role=None):
         page = browser.page(browser.context(), 1280, 900, False)
