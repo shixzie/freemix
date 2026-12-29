@@ -216,8 +216,8 @@ pub struct GuestCameraRate {
     pub skipped_per_s: u32
     /// Of the skipped: all cameras together have more pictures than the show takes.
     pub over_share_per_s: u32
-    /// Of the skipped: they came in bursts, or the server was too busy. The rest are the difference of two clocks, as of a
-    /// faster camera than the show.
+    /// Of the skipped: they came in bursts, or the server was too busy. The cause of the rest is not known. A faster
+    /// camera than the show is the usual one.
     pub late_per_s: u32
 }
 

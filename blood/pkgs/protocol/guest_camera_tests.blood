@@ -13,7 +13,7 @@ test "guest lobby: a camera's figure has exact text, and warns from a tenth that
     // Shown, skipped, over the share, late; whether that is worth a warning, and whether fewer cameras would help.
     for (shown, skipped, over, late, warns, crowded) in [
         (27u32, 3u32, 3u32, 0u32, true, true), (28u32, 3u32, 3u32, 0u32, false, true), (0u32, 1u32, 0u32, 1u32, true, false),
-        // A camera of 30 in a show of 25: many are left out, for no cause that anybody could remove.
+        // A camera of 30 in a show of 25: many are left out, and nobody is told a cause that is not known.
         (21u32, 9u32, 0u32, 0u32, false, false), (12u32, 13u32, 6u32, 6u32, true, true), (12u32, 13u32, 6u32, 7u32, true, false),
     ] {
         let rate = GuestCameraRate { shown_per_s: shown, skipped_per_s: skipped, over_share_per_s: over, late_per_s: late }

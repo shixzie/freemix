@@ -9,7 +9,7 @@ test "web guests: left out pictures and a silent page are told in both languages
     p.camera = .Some(freemix.protocol.GuestCameraRate { shown_per_s: 25, skipped_per_s: 3, over_share_per_s: 0, late_per_s: 0 })
     p.report_age_ms = .Some(9_999)
     let well = guest_health(t, p)
-    // A camera a little faster than the show is no fault.
+    // As of a camera a little faster than the show: no cause is known, so nothing is said.
     assert well == plain
     p.camera = .Some(freemix.protocol.GuestCameraRate { shown_per_s: 12, skipped_per_s: 13, over_share_per_s: 13, late_per_s: 0 })
     p.report_age_ms = .Some(10_000)

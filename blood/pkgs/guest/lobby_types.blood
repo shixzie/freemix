@@ -230,7 +230,7 @@ pub struct LobbyCamera {
     /// Of these, the ones left out because all cameras together have more than the show takes.
     pub over_share_per_s: u32 = 0
     /// Of these, the ones that a newer one had overtaken before this computer came to them: they came in bursts, or it is too
-    /// busy. What is in neither count is only the difference of two clocks, as of a faster camera than the show.
+    /// busy. The cause of the rest is not known. A faster camera than the show is the usual one.
     pub late_per_s: u32 = 0
 }
 

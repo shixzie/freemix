@@ -6045,8 +6045,8 @@ implementation). Each part adds its sentence here when it lands.
   `skipped_per_s`, those that arrived and were left out. Of these,
   `over_share_per_s` were left out because all cameras together have more
   pictures than the show takes, and `late_per_s` because they came in bursts
-  or the server was too busy. The rest are the difference of two clocks, as
-  of a faster camera than the show, and no fault. It is absent while the camera is off or not allowed, and when
+  or the server was too busy. The cause of the rest is not known; a faster
+  camera than the show is the usual one. It is absent while the camera is off or not allowed, and when
   nothing newer was counted for 12 seconds.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.

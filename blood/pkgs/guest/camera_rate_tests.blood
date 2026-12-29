@@ -50,11 +50,13 @@ test "guest camera: what the worker left out counts too" {
     } } }
 }
 
-test "guest camera: what the share of eight cameras leaves out is told apart from a busy computer" {
-    // Twenty-five pictures a second from each, a show of the same rate that takes them at once, for five seconds.
+test "guest camera: what the share of five or eight cameras leaves out is told apart from a busy computer" {
+    // Twenty-five pictures a second from each and a show of the same rate, for five seconds. It takes what is ready at once, or
+    // 20 ms after the pictures come: then most are replaced after their turn, and the share is still why.
     let eight = LobbyCamera { shown_per_s: 12, skipped_per_s: 13, over_share_per_s: 13 }
     let three = LobbyCamera { shown_per_s: 25, skipped_per_s: 0 }
-    for (cameras, figure) in [(8u64, eight), (3u64, three)] {
+    let five = LobbyCamera { shown_per_s: 19, skipped_per_s: 6, over_share_per_s: 6 }
+    for (cameras, later, figure) in [(8u64, false, eight), (3u64, false, three), (5u64, true, five)] {
         let s = camera_rig()?
         s.show_us = 40_000
         for i in 0..8 { s.rows[i].media.video_in = i < cameras }
@@ -64,18 +66,19 @@ test "guest camera: what the share of eight cameras leaves out is told apart fro
                 for i in 0..cameras { let _ = media_picture(mut s.rows[i], true, now / 40 + 1, .None, ml_jpeg(64, 36), now)? }
             }
             camera_dispatch(mut s, now * 1000)
+            if later && now % 40 != 20 { continue }
             for i in 0..8 {
                 if !s.rows[i].camera.ready { continue }
                 s.rows[i].camera.ready = false
                 s.rows[i].photo = .None
             }
         }
-        let crowded = camera_period(s) > s.show_us
-        for i in 0..cameras { assert media_rate(mut s.rows[i], crowded, 5_000) == .Some(figure) }
+        let share = camera_period(s)
+        for i in 0..cameras { assert media_rate(mut s.rows[i], share, 40_000, 5_000) == .Some(figure) }
     }
 }
 
-test "guest camera: a faster camera than the show loses pictures for neither cause, and a new permission counts anew" {
+test "guest camera: a faster camera than the show loses pictures for no known cause, and a new permission counts anew" {
     let s = camera_rig()?
     s.show_us = 40_000
     for i in 1..8 { s.rows[i].media.video_in = false }
@@ -88,11 +91,11 @@ test "guest camera: a faster camera than the show loses pictures for neither cau
             s.rows[0].photo = .None
         }
     }
-    let crowded = camera_period(s) > s.show_us
-    let .Some(figure) = media_rate(mut s.rows[0], crowded, 5_000) else { assert false; return }
+    let share = camera_period(s)
+    let .Some(figure) = media_rate(mut s.rows[0], share, 40_000, 5_000) else { assert false; return }
     assert figure.skipped_per_s > 0 && figure.over_share_per_s == 0 && figure.late_per_s == 0
     let next = s.rows[0].media
     next.video_term += 1
     media_apply(mut s.rows[0], next)
-    assert media_rate(mut s.rows[0], crowded, 60_000).is_none()
+    assert media_rate(mut s.rows[0], share, 40_000, 60_000).is_none()
 }
