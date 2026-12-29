@@ -20,6 +20,7 @@ test "multichannel: each track names its layout and takes its own channels" {
     assert has_pair(args, "-filter:a:1", "pan=5.1|c0=c2|c1=c3|c2=c4|c3=c5|c4=c6|c5=c7")
     assert has_pair(args, "-filter:a:2", "pan=7.1|c0=c8|c1=c9|c2=c10|c3=c11|c4=c12|c5=c13|c6=c14|c7=c15")
     assert has_pair(args, "-b:a:1", "480k") && has_pair(args, "-b:a:2", "640k")
+    assert has_pair(args, "-channel_layout:a:1", "5.1") && has_pair(args, "-channel_layout:a:2", "7.1")
     args.clear()
     add_track_codecs(mut args, rt_tracks(.Ac3, [6]), 160)
     assert has_pair(args, "-c:a:0", "aac") && has_pair(args, "-c:a:1", "ac3") && has_pair(args, "-b:a:1", "448k")
@@ -32,4 +33,35 @@ test "multichannel: each track names its layout and takes its own channels" {
     assert (try caps.require_spec(spec)) is .Err(.Missing { .. })
     caps.ac3 = true
     caps.require_spec(spec)?
+}
+
+test "multichannel: a real FFmpeg keeps the layout of every track beside a private preset" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { RecordDesk.Off, Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let tmp = std.test.TempDir.with_prefix("fmlayout")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp).clone()
+        // As a stream with a passphrase gets it from this FFmpeg: with a `target`, where only that hands secrets on.
+        let preset = write_private(dir, preset_text("muxrate=3000000\n", Sinks.probe()?.preset_target))?
+        // Not 7.1: FFmpeg 9.1 writes no AAC of that width into MPEG-TS.
+        for (codec, widths, want) in [
+            (SinkTrackCodec.Aac, [1u64, 6, 3].to_vec(), "2,stereo 1,mono 6,5.1 3,3.0"),
+            (.Aac, [4u64, 5, 2].to_vec(), "2,stereo 4,4.0 5,5.0 2,stereo"),
+            (.Ac3, [6u64, 1].to_vec(), "2,stereo 6,5.1(side) 1,mono"),
+        ] {
+            if codec == .Ac3 && !Sinks.probe()?.ac3 { continue }
+            let tracks = rt_tracks(codec, widths)
+            let sound = "aevalsrc=0.1".clone()
+            for _ in 1..tracks.channels() { sound.push("|0.1") }
+            let args: Vec<str> = ["-nostdin", "-loglevel", "error", "-f", "lavfi", "-i", "${sound}:s=48000:d=1", "-fpre", preset.clone(), "-map", "0:a:0"]
+            for _ in tracks.tracks { add(mut args, ["-map", "0:a:0"]) }
+            add_track_codecs(mut args, tracks, 160)
+            add(mut args, ["-f", "mpegts", "-y", "${dir}/sound.ts"])
+            let _ = tool("ffmpeg", args)?
+            let seen = text_of(tool("ffprobe", ["-v", "error", "-show_entries", "program=:stream=channels,channel_layout", "-of", "csv=p=0", "${dir}/sound.ts"])?)
+            let rows: Vec<str> = []
+            for row in std.text.split_whitespace(seen) { if rows.len() <= tracks.tracks.len() { rows.push(row.clone()) } }
+            std.test.assert_eq("${codec}", std.text.join(rows, " "), want)
+        }
+    } } }
 }

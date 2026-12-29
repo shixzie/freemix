@@ -28,7 +28,7 @@ priv fn hidden_of(target: SinkTarget) -> Hidden {
 /// protocol options in a global that only `target` hands to the output, so there the file ends with
 /// one. Others (7.1 and 8.0) hand the options over by themselves and refuse a preset that holds
 /// `target`. `probe_tools` finds out which kind is installed.
-/// The size, rate and formats that `target` sets are overridden by the arguments after `-fpre`.
+/// The size, rate, formats and channels that `target` sets are overridden by the arguments after `-fpre`.
 priv fn preset_text(lines: str, target: bool) -> str {
     if target { "${lines}target=film-dv\n" } else { lines.clone() }
 }
