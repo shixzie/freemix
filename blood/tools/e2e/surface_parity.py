@@ -3,7 +3,7 @@
 Three numbered movies run side by side, so a picture that is repeated or left out at a cut shows in its number, and one that
 is mixed shows in the grey of its lower part. What stands in the recording is held against the list of what was ordered.
 
-Which surface has what: all five cut and fade. The T-bar of the main mix has no agent method (mixes.tbar* takes mixes 2 to 16),
+Which surface has what: all five cut and fade. The T-bar of the main mix is moved by an agent (mixes.tbar*),
 no route of its own below /api/switch and no step in a saved shortcut, which is all that OSC can fire. It is moved from a
 console key (vMix's SetFader), `freemix-cli remote mix tbar-*`, vMix over TCP and vMix's functions over HTTP."""
 import collections, re, sys, time, urllib.parse
@@ -133,6 +133,13 @@ class Desk:
             code, said = d.http("GET", "/api?" + urllib.parse.urlencode({"Function": "SetFader", "Value": fader}))
             if code != 200:
                 raise Refused("%d %s" % (code, said[:200]))
+        elif door == "agent":
+            if not d.agent("show.get", key="viewer")["manual"]:
+                d.order("mixes.tbarStart", "switch", "operator", mix=1, effect="fade")
+            if fader in (0, 255):
+                d.order("mixes.tbarFinish" if fader else "mixes.tbarCancel", "switch", "operator", mix=1)
+            else:
+                d.order("mixes.tbarMove", "switch", "operator", mix=1, position=fader * 10000 // 255)
         else:
             word = {0: ["tbar-cancel", "1"], 255: ["tbar-commit", "1"]}.get(fader, ["tbar-position", "1", str(fader * 10000 // 255)])
             if not d.agent("show.get", key="viewer")["manual"]:
@@ -182,7 +189,11 @@ class Desk:
             a, b = self.at
             self.d.post("/api/switch/transition", kind="fade", duration_ms=1000 * LONG_FADE // FPS)
             for door in [d for d in DOORS if d not in refused]:
-                before = self.d.status()
+                before, begins = self.d.status(), time.monotonic() + 5
+                # Until its first picture a fade that runs is 0 frames old. A quick machine is asked again before that.
+                while before["transition_duration_frames"] and before["transition_elapsed_frames"] == 0 and time.monotonic() < begins:
+                    time.sleep(0.02)
+                    before = self.d.status()
                 if not 0 < before["transition_elapsed_frames"] < LONG_FADE - 5 * FPS:
                     break
                 if door == "OSC":
@@ -373,7 +384,7 @@ def main():
         desk.fade(door)
     check("a fade of %d frames from each surface ends in the same state everywhere" % FADE, True)
     bars = ["key", "remote CLI", "vMix", "vMix over HTTP"]
-    for door in bars:
+    for door in bars + ["agent"]:
         desk.bar([door], [0.25, 0.5, 0.75, 1])
     desk.bar(bars, [0.25, 0.5, 0.75, 1])
     # Another surface ended that move, so the daemon ignores the values of the keys and of vMix over TCP until ten seconds pass without
@@ -384,14 +395,14 @@ def main():
         desk.reads()
         time.sleep(0.5)
     desk.bar(bars[::-1], [0.25, 0.5, 0.25, 0])
-    check("the T-bar from each of %s, and one move shared by all four: every surface follows" % ", ".join(bars), True)
+    check("the T-bar from each of %s and agent, and two moves shared by the first four: every surface follows" % ", ".join(bars), True)
     lacking = {}
-    for name, order in (("agent", lambda: d.order("mixes.tbarStart", "switch", "operator", mix=1, effect="fade")), ("HTTP", lambda: d.post("/api/switch/tbar", position=5000))):
+    for name, order in (("HTTP", lambda: d.post("/api/switch/tbar", position=5000)),):
         try:
             order()
         except Refused as why:
             lacking[name] = (re.search(r'"code":"\w+"|: \d\d\d', str(why)) or [str(why)[-60:]])[0].strip(": ")
-    note("no T-bar of the main mix: agent and HTTP refuse (%s); a saved shortcut, and so OSC, has no step for it" % "; ".join("%s: %s" % x for x in lacking.items()))
+    note("no T-bar of the main mix: HTTP refuses (%s); a saved shortcut, and so OSC, has no step for it" % "; ".join("%s: %s" % x for x in lacking.items()))
     desk.busy()
     must("the orders are done before the movies end", d.status()["frame"] < LENGTH - 5 * FPS, "frame %d of %d" % (d.status()["frame"], LENGTH))
     d.stop()
@@ -409,7 +420,7 @@ def main():
     note("of recorder 1 the daemon counts %d ticks left out and %d pictures late; movies without a picture: %s" % (holes, d.late.get("recorder 1", 0), d.starved or "none"))
     judged("the recording has %d of %d cuts on one frame: no picture mixed, repeated or left out" % (cuts, ROUNDS * 5), wrong or off == 0 and cuts != ROUNDS * 5, off, counted, "%d pictures, the first %d of them black as no movie was decoded yet; the show left out %d ticks" % (len(seen), black, holes))
     judged("every fade is a straight line of the same length from every surface", wrong or off == 0 and (sorted(fades) != sorted(DOORS) or sum(fades.values()) != 5 + desk.long_fades), off, counted, fades)
-    judged("the T-bar's stops are in the recording, taken and let go", bars != 6, 0, True, bars)
+    judged("the T-bar's stops are in the recording, taken and let go", bars != 7, 0, True, bars)
     judged("and nothing else is in it, from the first picture to the last", wrong, off, counted)
 
 
