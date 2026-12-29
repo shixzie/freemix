@@ -568,8 +568,8 @@ pub layer LightingQueue.Live: LightingQueue {
     }
 }
 
-/// `Waits`: the show has it and will carry it out. `Later`: the disk did not take it, or nobody can tell.
-priv enum LightingReply { Taken(u64), Waits, Later, Refused(str) }
+/// `Waits`: the show has it and will carry it out. `Full`: there was no place for it or the disk took nothing. `Later`: nobody can tell.
+priv enum LightingReply { Taken(u64), Waits, Full, Later, Refused(str) }
 
 /// Only a press is bound to the show it was made on. A level keeps its number when it is sent again, so that one
 /// that was carried out after all is not made twice.
@@ -586,7 +586,8 @@ priv fn lighting_submit(item: LightingPending, run: u64) -> LightingReply needs 
         .Ok(.Rejected { code, .. }) => .Refused(code.clone()),
         .Err(.OutcomeUnknown { detail }) if detail == freemix.ingress.PENDING_WORDS => .Waits,
         .Err(.Pending) => .Waits,
-        .Err(.OutcomeUnknown { .. }) | .Err(.Busy) | .Err(.Unavailable { .. }) => .Later,
+        .Err(.Busy) | .Err(.Unavailable { .. }) => .Full,
+        .Err(.OutcomeUnknown { .. }) => .Later,
         .Err(.Internal { detail }) => .Refused(detail.clone()),
         .Err(.SessionInvalid { reason }) => .Refused(reason.clone()),
     }
@@ -669,6 +670,11 @@ priv layer LightingSurface(run: u64): ControlSurface
         match lighting_submit(item, run) {
             .Taken(accepted) => LightingQueue.answer(item.revision, .Some(accepted)),
             .Waits => LightingQueue.again(now_ms),
+            .Full => {
+                // A level is sent again, a press is not.
+                if item.is_press() { SurfaceShow.presses_lost(1) }
+                LightingQueue.again(now_ms.saturating_add(LIGHTING_RETRY_MS))
+            }
             .Later => LightingQueue.again(now_ms.saturating_add(LIGHTING_RETRY_MS)),
             .Refused(why) => LightingQueue.refuse(why),
         }

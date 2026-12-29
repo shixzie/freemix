@@ -334,27 +334,28 @@ test "refused presses: five cuts from a lighting desk before a step that takes a
 }
 
 test "refused presses: a button that a lighting desk loses before the show has it is in the statistics that everybody reads" {
-    provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlertMemory(.Delivered) } { provide { SentSender, std.sys.MemFs } {
+    // `full`: nobody changes the show, and the disk takes nothing when the button is sent.
+    for full in [false, true] { provide { std.sys.Host, std.os.Libc, freemix.daemon_statistics.CounterFiles.Absent, SentAlertMemory(.Delivered) } { provide { SentSender, std.sys.MemFs } {
         provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
             let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), default_demo_project()?)?
             // `DetachedWorkers` has both desks off, so the live ones go inside.
             provide { DetachedWorkers } { provide { LightingQueue.Live, StatisticsDesk.Live(AlertLaunch {}, 7, []) } { provide { freemix.live_replay.ReplayDesk.Off,
-                MediaDriver.Generated, DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(81) } {
+                MediaDriver.Generated, DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingDisk } { provide { LightingSurface(81) } {
                 let _ = DaemonMaintenance.tick(1, 33)
                 ControlSurface.poll_once(33)
                 LightingQueue.offer([ll_press()], 34)
                 // Somebody changes the show before the button is read.
-                assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("Other"))) is .Ok(.Accepted { .. })
+                if full { LightingFault.refuse(1) } else { assert (try freemix.ingress.Authority.submit(pdt_admin(), pdt_name("Other"))) is .Ok(.Accepted { .. }) }
                 for now_ms in [40u64, 45] { ControlSurface.poll_once(now_ms) }
                 DaemonMaintenance.observe_health(1, 1, 1_000, .None)
                 StatisticsDesk.measure()
                 let .Some(page) = StatisticsDesk.page() else { return assert false }
                 assert page.rows.any { r => r.metric == "show.refused_presses" && r.value == .Some(1) }
                 assert page.rows.any { r => r.metric == "show.press_notice" && r.value == .Some(1) &&
-                    r.subject.starts_with("a press from a lighting desk was not carried out because the show had just changed or another press") }
-            } } } }
+                    r.subject.starts_with("a press from a lighting desk was not carried out because the show had just changed, another press") }
+            } } } } }
         }
-    } }
+    } } }
 }
 
 test "refused presses: presses of one second share a notice, it goes after a minute, and the count stays" {
@@ -365,7 +366,7 @@ test "refused presses: presses of one second share a notice, it goes after a min
     r.note("an OSC sender", .Show, 10_900)
     assert r.rows()[1].subject.starts_with("2 presses from an OSC sender were not carried out because the show had just changed")
     r.note("a lighting desk", .Queue, 11_800, 2)
-    assert r.rows()[1].subject == "4 presses from several senders were not carried out because the show had just changed or another press was still waiting; look and press again"
+    assert r.rows()[1].subject == "4 presses from several senders were not carried out because the show had just changed, another press was still waiting or no more commands were taken; look and press again"
     assert r.rows()[1].value == .Some(4)
     r.note("a lighting desk", .Preview, 12_800)
     assert r.rows()[1].subject.starts_with("a press from a lighting desk") && r.rows()[0].value == .Some(5)

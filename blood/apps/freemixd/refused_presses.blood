@@ -9,7 +9,7 @@ priv const PRESS_NOTICE_GAP_MS: u64 = 1_000
 priv const PRESS_NOTICE_MS: u64 = 60_000
 
 /// What had changed. `Queue`: a lighting desk's press that never got into the show's queue, because the show changed
-/// before it was read or because another one of the desk was still waiting.
+/// before it was read, another one of the desk was still waiting, or the queue or the disk was full.
 @derive(Copy, Eq, Show)
 pub enum PressMiss { Preview, Show, Queue }
 
@@ -51,7 +51,7 @@ priv fn press_notice_words(n: PressNotice) -> str {
     let what = match n.why {
         .Preview => "Preview had just changed",
         .Show => "the show had just changed",
-        .Queue => "the show had just changed or another press was still waiting",
+        .Queue => "the show had just changed, another press was still waiting or no more commands were taken",
     }
     if n.count == 1 { return "a press from ${who} was not carried out because ${what}; look and press again" }
     "${n.count} presses from ${who} were not carried out because ${what}; look and press again"
