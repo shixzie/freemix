@@ -348,6 +348,23 @@ At start the journal is replayed over `project.json`. An action that cannot be r
 such as a Cut, leaves a receipt and is not done again. `freemix-cli` uses the same code on
 a project that no daemon holds.
 
+`assets/social/desk.private` is what the social desk keeps between runs: its messages, what
+is on air and who is blocked. It is text, one entry to a line, with names and identifiers in
+hexadecimal. A blocked author has up to two lines:
+
+```text
+author <platform> <source> <author> <name>        only if the name is known
+blocked-author <platform> <source> <author>
+```
+
+Unblock people on the page `/social`; that removes both lines. By hand it takes a stopped
+daemon, and **both** lines must go. FreeMix never writes the first without the second, so a
+name without its block counts as a block whose line was lost: the next start blocks that
+author again, says so on the page and writes the line back. Keep the line break at the end
+of the file, without which it counts as cut off, and its mode 600. A file that does not read
+is set aside as `desk.damaged`; once it is repaired there, the next start adds its blocks to
+the list in use and renames it to `desk.taken-in`.
+
 ### 5.3 A tick of the show
 
 One thread, the *show thread*, advances the show at the rate of its clock. It takes the
