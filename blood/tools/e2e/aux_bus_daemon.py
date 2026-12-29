@@ -1,5 +1,6 @@
 """See aux_bus_daemon.sh."""
 import array, atexit, copy, glob, json, math, os, signal, socket, subprocess, sys, time, urllib.request
+from take_position import recorded_seconds
 
 BIN, WORK, OPERATOR, VIEWER, ADMIN = (os.environ[k] for k in ("FM_BIN", "FM_WORK", "OPERATOR", "VIEWER", "ADMIN"))
 RATE, LETTERS, SECONDS = 48000, "ABCDEFG", 240
@@ -134,9 +135,9 @@ class Show:
                                        env=dict(os.environ, FREEMIX_OPERATOR_TOKEN=OPERATOR, FREEMIX_VIEWER_TOKEN=VIEWER, FREEMIX_ADMIN_TOKEN=ADMIN))
         Show.running = self
         end = time.monotonic() + 90
-        while self.recorded() < 4 and time.monotonic() < end and self.daemon.poll() is None:
+        while (now := self.recorded()) < 4 and time.monotonic() < end and self.daemon.poll() is None:
             time.sleep(0.3)
-        check("%s: the daemon records" % name, self.recorded() >= 4, "" if self.daemon.poll() is None else self.tail())
+        check("%s: the daemon records" % name, now >= 4, "" if self.daemon.poll() is None else self.tail())
 
     def tail(self):
         return open(self.out + "/daemon.log").read()[-900:]
@@ -150,9 +151,9 @@ class Show:
             return None
 
     def recorded(self):
-        """Seconds of sound that the encoder has."""
+        """How long the file is, in seconds, or 0 without an answer."""
         now = self.status()
-        return now[1]["samples"] / RATE if now else 0
+        return recorded_seconds(now[1]) if now else 0
 
     def lost(self):
         """What the daemon says it did not get done: (holes in the sound so far, what puts all later sound out of its place)."""
@@ -184,17 +185,21 @@ class Show:
     def listen(self, what):
         """A second of the take that begins a second and a half after the last change, and ends before the next one."""
         before, _ = self.lost()
-        start = self.recorded() + 1.5
+        end = time.monotonic() + 30
+        while not (now := self.recorded()) and time.monotonic() < end:      # no answer is no time: the wrong second would be judged
+            time.sleep(0.1)
+        check("%s: the media report tells the time" % self.name, now > 0)
+        start = now + 1.5
         end = time.monotonic() + 120
         paused = not PAUSE or len(self.marks) != 1
-        while self.recorded() < start + 1.5 and time.monotonic() < end and self.daemon.poll() is None:
-            if not paused and self.recorded() >= start + 0.2:
+        while (now := self.recorded()) < start + 1.5 and time.monotonic() < end and self.daemon.poll() is None:
+            if not paused and now >= start + 0.2:
                 self.daemon.send_signal(signal.SIGSTOP)
                 time.sleep(1)
                 self.daemon.send_signal(signal.SIGCONT)
                 paused = True
             time.sleep(0.1)
-        check("%s: the take goes on" % self.name, self.recorded() >= start + 1.5)
+        check("%s: the take goes on" % self.name, now >= start + 1.5)
         holes, moved = self.lost()
         why = ["%d %s" % (n - before[k], k) for k, n in holes.items() if n > before[k]] + ["%d %s" % (n, k) for k, n in moved.items() if n]
         if start + 12 > SECONDS:
@@ -259,10 +264,12 @@ class Show:
                 continue
             if bad:
                 check(bad[0][0], False, bad[0][1])
+            if why:
+                UNHEARD.append("%s (%s)" % (what, ", ".join(why)))
             check("%s: %d tones at their calculated level, everything else silent" % (what, heard), heard >= 8, "at most %.3f dB off, the loudest wrong tone at %.1f dBFS" % (worst, loudest))
 
 
-UNJUDGED = []
+UNJUDGED, UNHEARD = [], []       # windows without a verdict, and those that passed though the daemon reports lost sound
 
 
 def gain_of(line):
@@ -368,6 +375,7 @@ again.agrees("after the undo in the new daemon")
 again.listen("the new daemon moves the same faders on")
 again.stop()
 again.judge()
+print("  info the daemon reports lost sound in %d windows that passed%s" % (len(UNHEARD), ": " + "; ".join(UNHEARD) if UNHEARD else ""), flush=True)
 if UNJUDGED:
     print("NO VERDICT: %d of %d windows were short of sound, all else passed: %s" % (len(UNJUDGED), len(show.marks) + len(again.marks), "; ".join(UNJUDGED)[:1500]), flush=True)
     sys.exit(75)
