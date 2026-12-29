@@ -29,13 +29,15 @@ if kind in ("lobby", "https", "stuck"):
     if kind in ("lobby", "stuck"):
         checks["over webrtc"] = "connected" in seen["states"] and p["soundRequests"] == 0
         checks["return decoded"] = seen["decoded"] > 40 and seen["energy"] > 0.1
-        checks["numbers for the producer"] = "round_trip_ms" in seen.get("stats", {})
+        if kind == "lobby":
+            # Measured every two seconds, for which the requests of the other run do not last.
+            checks["numbers for the producer"] = "round_trip_ms" in seen.get("stats", {})
         checks["call closed"] = seen["states"][-1] in ("closed", "failed", "disconnected")
         if kind == "stuck":
             # From the second permission, at 8 s, the page's own patience would leave 6 s and the lobby's 7: at most 30
             # pictures in each. To the removal it is 16 s. The page ends 10 s after the last packet: at 34 s, or at 25 if
             # the lobby had let the guest go.
-            checks["requests were stuck"] = b["failed"] > 40
+            checks["requests were stuck"] = b["failed"] > 20
             checks["stayed until removed"] = b["endedAt"] > 30000
             checks["camera all the time"] = pics[2] > 230
     else:

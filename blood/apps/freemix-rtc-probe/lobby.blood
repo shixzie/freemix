@@ -235,12 +235,20 @@ priv const LOBBY_PAGE: str = """
       const m = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }, video: { width: 640, height: 360, frameRate: 25 } });
       const tracks = { audio: m.getAudioTracks()[0], video: m.getVideoTracks()[0] };
       const notes = [], seen = { states: [], decoded: [], energy: 0, shown: 0, hidden: 0, changes: 0 };
-      // `stuck`: from this second on, no request about the call gets through any more.
+      // `stuck`: this many seconds after the first answer, no request about the call gets through any more. Early, so that
+      // the page does not hear of the permission that ends at 5 s: it could not hear either that it came back.
       const opened = performance.now(), stuck = Number(new URLSearchParams(location.search).get("stuck") || Infinity) * 1000;
-      let ended = "", endedAt = 0, failed = 0, last = null;
+      let ended = "", endedAt = 0, failed = 0, answered = Infinity, last = null;
+      const ask = async (path, init) => {
+        if (!path.endsWith("/rtc/state")) return fetch(path, init);
+        if (performance.now() - answered > stuck) { failed++; throw new TypeError("stuck"); }
+        const r = await fetch(path, init);
+        if (r.ok) answered = Math.min(answered, performance.now());
+        return r;
+      };
       const session = await FreeMixGuestMedia.start({
         ticket: "t", generation: 1, language: "en", signal: stop.signal, tracks, view,
-        fetch: (path, init) => performance.now() - opened > stuck && path.endsWith("/rtc/state") ? (failed++, Promise.reject(new TypeError("stuck"))) : fetch(path, init),
+        fetch: ask,
         note: x => notes.push(x),
         ended: x => { ended = x; endedAt = performance.now() - opened; stop.abort(); session.close(); },
       });

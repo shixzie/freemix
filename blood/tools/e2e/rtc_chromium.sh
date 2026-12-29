@@ -67,8 +67,8 @@ P
 page="--mode lobby --script $FM_WORK/script.js --worklet $FM_WORK/audio.js"
 { run lobby 18 media=both $page && judge lobby lobby; } || bad=$((bad + 1))
 { run lobby-https 18 media=both $page --no-rtc && judge lobby-https https; } || bad=$((bad + 1))
-# The page's requests get stuck after 4 s and the call goes on: the lobby's patience is 15 s, and the page's own 10. Nobody
+# The page's requests get stuck 1 s after the first answer and the call goes on: the lobby's patience is 15 s, and the page's own 10. Nobody
 # can tell this page of the removal, so it notices 10 s after the last packet.
-{ run lobby-stuck 40 "media=both&stuck=4" $page --remove-at 24 && judge lobby-stuck stuck; } || bad=$((bad + 1))
+{ run lobby-stuck 40 "media=both&stuck=1" $page --remove-at 24 && judge lobby-stuck stuck; } || bad=$((bad + 1))
 [ "$bad" -eq 0 ] || { echo "FAIL $bad run(s)"; exit 1; }
 echo "PASS all runs"
