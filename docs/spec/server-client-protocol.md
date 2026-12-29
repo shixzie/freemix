@@ -5983,8 +5983,10 @@ implementation). Each part adds its sentence here when it lands.
   again (IN-013). An operator's own starts do not count.
 - An input's offline reason may be `LoginRefused` (`login_refused` in a
   catalogue row) or `CertificateUntrusted` (`certificate_untrusted`): the server
-  of a network source refuses the login, or shows a certificate that nobody this
-  station trusts vouches for (IN-015).
+  of a network source refuses the login; or it is not trusted, because nobody
+  this station trusts vouches for its certificate, or because the installed
+  FFmpeg cannot check that it is the right server and the input has a login or a
+  key to send (IN-015).
 - `FadeToBlackSettings { operation }` sets what Fade to Black does, and
   `FadeToBlackSettingsChanged { settings }` (`fade_to_black_settings_changed`)
   and `fade_to_black_settings` in every snapshot tell it whole: `excluded_outputs`
