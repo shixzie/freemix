@@ -759,6 +759,19 @@ priv fn refresh_screens(mut live: MediaState, p: freemix.model.Project, unavaila
     }
 }
 
+/// Asks one output to end with the daemon. False if it should have run and had nothing open.
+priv fn drain_output(mut slot: Destination, now_ms: u64) -> bool needs { freemix.live_sink.Sinks } {
+    // Stopped before its first frame, an output has lost nothing.
+    let untried = slot.status.generation == 0 && slot.status.fault is .None
+    let ok = !slot.status.desired || slot.handle.is_some() || untried
+    // The last tick was shown and is part of the hole.
+    let end = slot.tick + 1
+    if slot.status.desired { note_open_hole(mut slot, end) }
+    slot.status.desired = false
+    finish_segment(mut slot, now_ms)
+    ok
+}
+
 priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
     needs { freemix.live_sink.Sinks, std.sys.Clock } {
     if live.destinations.is_empty() && live.renditions.runs.is_empty() && live.iso.plans.is_empty() && live.key_fill.plan.is_none() { return true }
@@ -766,14 +779,7 @@ priv fn service_outputs(mut live: MediaState, draining: bool) -> bool
     let ok = true
     if draining {
         for slot in mut live.destinations {
-            // Stopped before its first frame, an output has lost nothing.
-            let untried = slot.status.generation == 0 && slot.status.fault is .None
-            if slot.status.desired && slot.handle is .None && !untried { ok = false }
-            // The last tick was shown and is part of the hole.
-            let end = slot.tick + 1
-            if slot.status.desired { note_open_hole(mut slot, end) }
-            slot.status.desired = false
-            finish_segment(mut slot, start)
+            if !drain_output(mut slot, start) { ok = false }
         }
         request_iso(mut live.iso, false, start)
         request_key_fill(mut live.key_fill, false, start)
