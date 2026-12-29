@@ -19,11 +19,38 @@ priv struct VmixDesk {
     unheard: Vec<ParkedFunction> = []
     /// Presses of console keys that wait, in the order in which they came.
     presses: Vec<KeyPress> = []
+    /// Who asked for something since the show was last told, and when that was.
+    heard: Vec<freemix.ingress.CallerContext> = []
+    heard_ms: Option<u64> = .None
+}
+
+/// Different clients between two looks. Each access token is one.
+priv const MAX_VMIX_HEARD: u64 = 16
+
+fn VmixDesk.hear(mut desk: VmixDesk, caller: Option<freemix.ingress.CallerContext>) {
+    let .Some(known) = caller else { return }
+    // As the functions of vMix send their commands.
+    let sender = freemix.ingress.CallerContext { via: .Some(.Vmix), ..known }
+    if desk.heard.len() < MAX_VMIX_HEARD && !desk.heard.contains(sender) { desk.heard.push(sender) }
+}
+
+/// Once a second. A connection over TCP counts while it is open, since a client may only listen; over HTTP a request does.
+priv fn tell_vmix_heard(mut desk: VmixDesk, peers: Vec<Peer>, config: Config, now: u64) needs { freemix.ingress.Authority } {
+    if desk.heard_ms is .Some(last) && now.saturating_sub(last) < 1_000 { return }
+    desk.heard_ms = .Some(now)
+    if peers.any({ peer => peer.kind == .Vmix }) {
+        desk.hear(config.trusted_vmix)
+        desk.hear(config.trusted_vmix_also)
+    }
+    if desk.heard.is_empty() { return }
+    freemix.ingress.Authority.heard(std.mem.replace(mut desk.heard, []))
 }
 
 /// `also` is the second role of a caller, which sees what the first may not.
 fn VmixDesk.state(mut desk: VmixDesk, caller: freemix.ingress.CallerContext, also: Option<freemix.ingress.CallerContext>,
     snapshot: freemix.protocol.SnapshotMessage, detail: bool) -> freemix.api.VmixCompatState needs { freemix.api.VmixHost } {
+    desk.hear(.Some(caller))
+    desk.hear(also)
     // What one caller may read another may not.
     if desk.caller != .Some(caller) || desk.also != also {
         desk.caller = .Some(caller)

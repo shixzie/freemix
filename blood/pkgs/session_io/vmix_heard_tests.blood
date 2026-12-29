@@ -1,0 +1,108 @@
+namespace freemix.session_io
+
+// Who counts as still there of the clients that speak vMix's protocol.
+
+priv struct VhSaid {
+    sent: Vec<freemix.ingress.CallerContext> = []
+    heard: Vec<freemix.ingress.CallerContext> = []
+}
+
+priv layer VhShow(said: std.sync.Shared<std.sync.Mutex<VhSaid>>): freemix.ingress.Authority needs { freemix.ingress.Authority } {
+    fn submit(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage) -> freemix.protocol.CommandResult fails { freemix.ingress.AuthorityError } {
+        said.with_mutex { mut s => s.sent.push(caller) }
+        freemix.ingress.Authority.submit(caller, cmd)?
+    }
+    fn heard(callers: Vec<freemix.ingress.CallerContext>) { said.with_mutex { mut s => { for c in callers { s.heard.push(c) } } } }
+    ..
+}
+
+priv fn vh_heard(said: std.sync.Shared<std.sync.Mutex<VhSaid>>) -> Vec<freemix.ingress.CallerContext> {
+    said.with_mutex { mut s => std.mem.replace(mut s.heard, []) }
+}
+
+test "vmix clients: an open connection is there though it says nothing, and gone when it hangs up" {
+    let said = std.sync.Shared.new_mutex<VhSaid>(VhSaid {})
+    defer std.sync.Shared.release_mutex(move said)
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles } { provide { VhShow(said) } {
+        provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost } { provide { SessionIo.Live(vmix_config(.Operator)) } {
+            let _ = SessionIo.open()?
+            let desk = vw_meet(VW_LISTENER)
+            VwWire.say(desk, "FUNCTION Cut\r\n")
+            let _ = SessionIo.poll_once(500)
+            let _ = vh_heard(said)
+            let _ = SessionIo.poll_once(1_000)
+            let here = vh_heard(said)
+            let sender = said.with_mutex { s => s.sent[0] }
+            assert here.len() == 1 && here[0].via == .Some(.Vmix) && freemix.ingress.CallerContext.same(here[0], sender)
+            let _ = SessionIo.poll_once(1_999)
+            assert vh_heard(said).is_empty()
+            let _ = SessionIo.poll_once(2_000)
+            assert vh_heard(said) == here
+            VwWire.say(desk, "QUIT\r\n")
+            let _ = SessionIo.poll_once(2_500)
+            assert VwWire.closed(desk)
+            let _ = SessionIo.poll_once(3_000)
+            let _ = vh_heard(said)
+            for t in 4..8u64 { let _ = SessionIo.poll_once(t * 1_000) }
+            assert vh_heard(said).is_empty()
+            SessionIo.close()
+        } }
+    } }
+}
+
+test "vmix clients: over HTTP each request counts, for the token that made it" {
+    let said = std.sync.Shared.new_mutex<VhSaid>(VhSaid {})
+    defer std.sync.Shared.release_mutex(move said)
+    let config = vmix_config(.Operator)
+    config.ports = Ports { vmix_http: .Some(0) }
+    provide { VmixRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } { provide { VhShow(said) } {
+        provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost } { provide { SessionIo.Live(config) } {
+            let _ = SessionIo.open()?
+            let _ = SessionIo.poll_once(0)
+            let web = VwWire.dial(VW_LISTENER)
+            VwWire.say(web, "GET /api/?Function=Cut HTTP/1.1\r\nAuthorization: Bearer operator\r\n\r\n")
+            let _ = SessionIo.poll_once(400)
+            assert vw_text(web).starts_with("HTTP/1.1 200")
+            for t in [1_000u64, 2_000, 3_000] { let _ = SessionIo.poll_once(t) }
+            let here = vh_heard(said)
+            let sender = said.with_mutex { s => s.sent[0] }
+            assert here.len() == 1 && here[0].via == .Some(.Vmix) && freemix.ingress.CallerContext.same(here[0], sender)
+            SessionIo.close()
+        } }
+    } }
+}
+
+test "vmix clients: a session whose console key moved a T-bar is there under the name of that movement while it answers heartbeats" {
+    let said = std.sync.Shared.new_mutex<VhSaid>(VhSaid {})
+    defer std.sync.Shared.release_mutex(move said)
+    let config = Config { ports: Ports { control: .Some(0) } }
+    provide { std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles } {
+        provide { VhShow(said) } { provide { freemix.server.SessionServer.Memory, freemix.server.NoMediaHost } { provide { SessionIo.Live(config) } {
+            let _ = freemix.server.SessionServer.mark_ready()?
+            let ports = SessionIo.open()?
+            defer SessionIo.close()
+            let operator = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+            defer std.sys.Net.close_quiet(move operator)
+            send_text(operator, "Bearer operator\n${hello(.None)?}")?
+            let first = collect(operator, 1, 2)?
+            assert first.len() == 2
+            let .HandshakeResponse(welcome) = freemix.protocol.decode_server_line(first[0])? else { assert false; return }
+            send_text(operator, ask_functions("k1", ["SetFader Value=100"].to_vec())?)?
+            assert result_of(operator, 2)? is .Some(.Accepted { .. })
+            let sender = said.with_mutex { s => s.sent[0] }
+            assert sender.via == .Some(.Vmix)
+            // The press itself counts once. After that only the session can say that somebody is there.
+            for t in 1..=3u64 { let _ = SessionIo.poll_once(t * 1_100) }
+            let _ = vh_heard(said)
+            let _ = SessionIo.poll_once(4_400)
+            assert vh_heard(said).is_empty()
+            send_text(operator, freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(freemix.protocol.HeartbeatAcknowledgementMessage {
+                server: welcome.server.clone(), heartbeat_sequence: 1, received_at_ms: 0,
+            }))?)?
+            for _ in 0..500 { let _ = SessionIo.poll_once(4_500) }
+            let _ = SessionIo.poll_once(5_500)
+            let here = vh_heard(said)
+            assert here.any({ c => freemix.ingress.CallerContext.same(c, sender) })
+        } } }
+    }
+}

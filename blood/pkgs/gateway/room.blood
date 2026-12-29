@@ -480,6 +480,12 @@ priv fn room_bars(token: str) -> Option<Vec<RoomHand>> needs { http.App } {
     .Some(crew.bars.clone())
 }
 
+/// A page that is open and visible asks again and again. Its slider sends as this very caller, so while it asks, a T-bar that it holds still is
+/// not left; another page does not count for it.
+priv fn room_heard(caller: freemix.ingress.CallerContext, state: RoomState) needs { freemix.ingress.Authority } {
+    if !state.view.bars.is_empty() { freemix.ingress.Authority.heard([caller]) }
+}
+
 /// `fresh` never answers from what another page was told.
 priv fn room_state(room: std.sync.Mutex<RoomDesk>, caller: freemix.ingress.CallerContext, token: str, fresh: bool, aux: u64) -> Option<RoomState>
     needs { http.App, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Clock } {
@@ -491,7 +497,10 @@ priv fn room_state(room: std.sync.Mutex<RoomDesk>, caller: freemix.ingress.Calle
             for k in desk.kept { if k.role == role && k.aux == aux && room_within(now, k.made_ms, ROOM_STATE_MS) { found = .Some(k.state.clone()) } }
             found
         }
-        if kept is .Some(state) { return .Some(state) }
+        if kept is .Some(state) {
+            room_heard(caller, state)
+            return .Some(state)
+        }
     }
     let (model, snapshot) = room_read(caller)?
     let status = freemix.api.api_status_view(snapshot)
@@ -514,6 +523,7 @@ priv fn room_state(room: std.sync.Mutex<RoomDesk>, caller: freemix.ingress.Calle
     let (cameras, stats) = room_crew(room, role, token, now)
     let state = RoomState { at: now, shape: "", view: freemix.webui.room_view(model, snapshot, lit, cued), sound: room_sound(caller, token, aux), outs, free, cues: room_cues(caller), cameras, stats, guides: snapshot.project_guides.line() }
     state.shape = room_shape(state, role)
+    room_heard(caller, state)
     if !state.view.bars.is_empty() { state.hands = room_bars(token) ?? [] }
     room.with { mut desk =>
         desk.kept.retain { k => (k.role != role || k.aux != aux) && room_within(now, k.made_ms, ROOM_OUTPUT_MS) }

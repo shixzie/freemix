@@ -34,3 +34,35 @@ test "t-bar: whoever moved a held one last is known by kind, until it is gone, a
         assert core.revision() > began && core.bar_hands() == [BarHand { began: core.revision(), moved: core.revision(), ..first }].to_vec()
     }
 }
+
+test "t-bar: one that lies still for thirty seconds is left once its last mover is gone, and stays so until it is moved or ended" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        let number = freemix.protocol.WireMixNumber { number: 1 }
+        let person = acr_caller(.Person)
+        let page = freemix.ingress.CallerContext { web: true, ..person }
+        assert core.bars_left(1_000).is_empty()
+        assert sc_issue(recovery_submit(mut core, person, pc_cmd("a", "a", .Bank { operation: .SecondaryMixStartTBar { number, kind: .Fade } }))?) == "accepted"
+        // Whoever began it is there, and does nothing for two minutes.
+        for t in 10..=130u64 {
+            assert core.bars_left(t * 1_000).is_empty()
+            core.bars_heard([freemix.ingress.CallerContext { request: t, ..person }])
+        }
+        // Then only somebody else is. The look at 131 seconds still finds them.
+        for t in 131..=160u64 {
+            assert core.bars_left(t * 1_000).is_empty()
+            core.bars_heard([page])
+        }
+        assert core.bars_left(161_000) == core.bar_hands() && core.bar_hands().len() == 1
+        // Coming back is no movement.
+        core.bars_heard([person])
+        assert core.bars_left(162_000).len() == 1 && core.bars_left(163_000).len() == 1
+        // A movement by anybody is, and from then on it is that one who has to stay.
+        assert sc_issue(recovery_submit(mut core, page, pc_cmd("b", "b", bh_at(1_000)))?) == "accepted"
+        assert core.bars_left(164_000).is_empty()
+        core.bars_heard([person])
+        assert core.bars_left(193_999).is_empty() && core.bars_left(194_000).len() == 1
+        assert sc_issue(recovery_submit(mut core, person, pc_cmd("c", "c", .Bank { operation: .SecondaryMixCancelTBar { number } }))?) == "accepted"
+        assert core.bars_left(195_000).is_empty()
+    }
+}

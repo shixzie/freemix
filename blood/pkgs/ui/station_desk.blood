@@ -100,6 +100,7 @@ pub fn station_rule_name(rule: freemix.protocol.HealthAlertRule) -> GuideText {
         .SoundStopped => guide_text("Sound does not get through", "El sonido no llega"),
         .TBarStuck => guide_text("T-bar stuck: finish or cancel it", "Palanca atascada: termínala o cancélala"),
         .RecordingsOpen => guide_text("Recordings still open after a crash", "Grabaciones abiertas tras un fallo"),
+        .TBarLeft => guide_text("T-bar left: finish or cancel it", "Palanca abandonada: termínala o cancélala"),
     }
 }
 

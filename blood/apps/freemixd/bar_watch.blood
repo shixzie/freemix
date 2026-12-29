@@ -1,0 +1,48 @@
+namespace freemixd_main
+
+// The log line of a held T-bar that was left. The alert says that there is one; which it is stands here and in the web room.
+
+priv fn bar_left_hand(hand: freemix.control.BarHand) -> str {
+    let by = room_hand(hand)
+    match by {
+        "surface" => "a control surface",
+        "vmix" => "a vMix client",
+        "osc" => "an OSC client",
+        "automation" => "an automation",
+        "page" => "a web page",
+        "agent" => "an agent",
+        "person" => "a person",
+        _ => "somebody unknown",
+    }
+}
+
+priv fn bar_left_line(hand: freemix.control.BarHand) -> str {
+    "freemixd: the T-bar of mix ${hand.mix} has been held at ${hand.at / 100} % for ${freemix.control.BAR_LEFT_MS / 1_000} seconds without a move, and ${bar_left_hand(hand)} that moved it last is gone; no Cut or Fade of that mix works until it is ended. End it in the web control room, or with `freemix-cli remote 127.0.0.1:PORT mix tbar-commit ${hand.mix}` or `mix tbar-cancel ${hand.mix}`"
+}
+
+priv struct BarsTold {
+    looked_ms: Option<u64> = .None
+    bars: Vec<freemix.control.BarHand> = []
+}
+
+/// One line for each time that a T-bar is left. The numbers of its last movement tell two times apart.
+priv layer BarTicker: http.Ticker needs { http.Ticker, DaemonMaintenance, std.sys.Stdio } {
+    let told: std.sync.Mutex<BarsTold> = std.sync.Mutex.new(BarsTold {})
+
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        let action = http.Ticker.on_tick(now_ms)
+        if action is .Continue {
+            let due = told.with { mut t =>
+                let due = !(t.looked_ms is .Some(last) && now_ms.saturating_sub(last) < 1_000)
+                if due { t.looked_ms = .Some(now_ms) }
+                due
+            }
+            if due {
+                let left = DaemonMaintenance.bars_left(now_ms)
+                let before = told.with { mut t => std.mem.replace(mut t.bars, left.clone()) }
+                for hand in left { if !before.contains(hand) { std.sys.Stdio.eprintln(bar_left_line(hand)) } }
+            }
+        }
+        action
+    }
+}

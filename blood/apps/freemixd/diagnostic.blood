@@ -47,6 +47,8 @@ priv struct DiagnosticWatch {
     announced: u64 = 0
     pushed: u64 = 0
     pushed_ms: Option<u64> = .None
+    /// Held T-bars whose last mover is gone, at the last wake.
+    bars_left: u64 = 0
     inputs: freemix.daemon_statistics.InputMeter = freemix.daemon_statistics.InputMeter.new()
 }
 
@@ -409,6 +411,7 @@ priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<D
         let restarts = note_helpers(mut watch, starts, helpers, now_ms)
         let extra = show_readings(mut watch, status, fenced, restarts, now_ms)
         extra.push(freemix.control.HealthReading { rule: .TBarStuck, milli: milli_of(stuck) })
+        extra.push(freemix.control.HealthReading { rule: .TBarLeft, milli: milli_of(watch.bars_left) })
         // Without a source nothing is wrong, and what fired resolves.
         extra.push(freemix.control.HealthReading { rule: .TimecodeLost, milli: std.num.min<u64>(clock.free_ms, 86_400_000).to_i64() })
         extra.push(freemix.control.HealthReading { rule: .TimecodeJump, milli: std.num.min<u64>(clock.jump_milli, 1_000_000_000_000).to_i64() })

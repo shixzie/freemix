@@ -16,6 +16,36 @@ pub struct BarHand {
     pub at: u16 = 0
 }
 
+/// How long a held T-bar lies still, and whoever moved it last says nothing, before it counts as left.
+pub const BAR_LEFT_MS: u64 = 30_000
+
+/// One connection or client. Two that share an access token over HTTP are one.
+@derive(Copy, Eq, Show)
+priv struct BarSender {
+    principal: u64
+    session: u64
+    via: Option<freemix.protocol.Adapter>
+    web: bool
+}
+
+priv fn bar_sender(caller: freemix.ingress.CallerContext) -> BarSender {
+    BarSender { principal: caller.principal_id, session: caller.session_id, via: caller.via, web: caller.web }
+}
+
+/// Whether whoever moved a held T-bar last is still there.
+@derive(Copy, Eq, Show)
+priv struct BarWatch {
+    mix: u8
+    /// None for what the station did by itself. It counts only when it moves the T-bar.
+    sender: Option<BarSender>
+    /// It moved the T-bar, or was heard, since the last look.
+    fresh: bool = true
+    /// The last look that found it fresh.
+    since_ms: u64 = 0
+    /// Stays until somebody moves or ends the T-bar, also if the sender comes back.
+    left: bool = false
+}
+
 priv fn held_bars(core: ControlCore) -> Vec<(u8, freemix.switcher.TBarState)> {
     let out: Vec<(u8, freemix.switcher.TBarState)> = []
     for mix in freemix.engine.authority_show_view(core.engine).switcher.mixes { if mix.t_bar is .Some(bar) { out.push((mix.number, bar)) } }
@@ -28,6 +58,7 @@ priv fn same_bar(a: freemix.switcher.TBarState, b: freemix.switcher.TBarState) -
 priv fn note_bars(mut core: ControlCore, before: Vec<(u8, freemix.switcher.TBarState)>, cmd: Submission, revision: u64) {
     let now = held_bars(core)
     core.bar_hands.retain { hand => now.any { row => row.0 == hand.mix } }
+    core.bar_watch.retain { watch => now.any { row => row.0 == watch.mix } }
     for (mix, bar) in now {
         // Where its last picture began says nothing.
         if before.any({ row => row.0 == mix && same_bar(row.1, bar) && row.1.position == bar.position }) { continue }
@@ -37,11 +68,38 @@ priv fn note_bars(mut core: ControlCore, before: Vec<(u8, freemix.switcher.TBarS
         }
         core.bar_hands.retain { hand => hand.mix != mix }
         core.bar_hands.push(BarHand { mix, actor: cmd.actor, web: cmd.web, began, moved: revision, at: bar.position })
+        core.bar_watch.retain { watch => watch.mix != mix }
+        core.bar_watch.push(BarWatch { mix, sender: cmd.sender })
     }
 }
 
 /// One for each T-bar that is held and whose last movement this daemon saw.
 pub fn ControlCore.bar_hands(core: ControlCore) -> Vec<BarHand> { core.bar_hands.clone() }
+
+/// These callers are still there, whatever they do.
+pub fn ControlCore.bars_heard(mut core: ControlCore, callers: Vec<freemix.ingress.CallerContext>) {
+    for watch in mut core.bar_watch {
+        let .Some(sender) = watch.sender else { continue }
+        if callers.any({ caller => bar_sender(caller) == sender }) { watch.fresh = true }
+    }
+}
+
+/// The held T-bars that nobody has moved for `BAR_LEFT_MS` and whose last mover was not heard for as long. Only the
+/// caller's clock counts, so it must look about once a second.
+pub fn ControlCore.bars_left(mut core: ControlCore, now_ms: u64) -> Vec<BarHand> {
+    let gone: Vec<u8> = []
+    for watch in mut core.bar_watch {
+        if watch.fresh {
+            watch.fresh = false
+            watch.since_ms = now_ms
+        }
+        if now_ms.saturating_sub(watch.since_ms) >= BAR_LEFT_MS { watch.left = true }
+        if watch.left { gone.push(watch.mix) }
+    }
+    let out: Vec<BarHand> = []
+    for hand in core.bar_hands { if gone.contains(hand.mix) { out.push(hand) } }
+    out
+}
 
 /// The refusal of an order that was given to another T-bar than the one that is held now, or to another place of it. None
 /// also if none is held: the show has its own refusal for that. As with a take, the disk is asked first.

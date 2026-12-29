@@ -47,11 +47,13 @@ pub enum HealthAlertRule {
     TBarStuck,
     /// Recordings in the folders of this launch that a crash left open and nothing has repaired or given up.
     RecordingsOpen,
+    /// Held T-bars that nobody has moved for thirty seconds and whose last mover is gone.
+    TBarLeft,
 }
 
-pub const HEALTH_ALERT_RULE_COUNT: u64 = 27
+pub const HEALTH_ALERT_RULE_COUNT: u64 = 28
 
-pub fn HealthAlertRule.all() -> [HealthAlertRule; 27] {
+pub fn HealthAlertRule.all() -> [HealthAlertRule; 28] {
     [
         .CpuSaturated,
         .DiskLow,
@@ -80,6 +82,7 @@ pub fn HealthAlertRule.all() -> [HealthAlertRule; 27] {
         .SoundStopped,
         .TBarStuck,
         .RecordingsOpen,
+        .TBarLeft,
     ]
 }
 
@@ -112,6 +115,7 @@ pub fn HealthAlertRule.token(rule: HealthAlertRule) -> str {
         .SoundStopped => "sound_stopped",
         .TBarStuck => "tbar_stuck",
         .RecordingsOpen => "recordings_open",
+        .TBarLeft => "tbar_left",
     }
 }
 

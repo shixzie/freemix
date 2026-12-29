@@ -47,6 +47,8 @@ pub struct ServerCore {
     pub requests: u64 = 0,
     /// Commands the authority has taken and not yet answered, oldest first.
     pub unanswered: Vec<UnansweredCommand> = [],
+    /// When the authority was last told which sessions are there.
+    pub heard_ms: Option<u64> = .None,
 }
 
 pub fn ServerCore.new(config: ServerConfig) -> ServerCore fails { ConfigError } {

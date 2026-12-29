@@ -37,6 +37,12 @@ test "alerts: open recordings are a warning from one on, at once, that resolves 
     assert (try decode_client_line(line.replace("RecordingsOpen", "RecordingOpen"))).is_err() && HealthAlertRule.from_token("recording_open") is .None
 }
 
+test "alerts: a T-bar that was left is a warning that fires at one, at once, and is the last rule" {
+    let .Some(rule) = HealthAlertRule.from_token("tbar_left") else { assert false; return }
+    assert rule == .TBarLeft && HealthAlertRule.all()[HEALTH_ALERT_RULE_COUNT - 1] == .TBarLeft
+    assert default_alert_rule(rule) == AlertRuleConfig { rule, severity: .Warning, trigger_milli: 1_000, clear_milli: 0, hold_ms: 0 }
+}
+
 test "alerts: statistics cross the wire whole and a value never hides a missing counter" {
     let row = StatisticsRow { metric: "memory.container_used", unit: "bytes", value: .Some(5) }
     let page = StatisticsPage { at_ms: 1, cost_us: 2, rows: [row.clone(), StatisticsRow { metric: "gpu.busy", unit: "permille", missing: .Some("no_reader") }].to_vec(),
