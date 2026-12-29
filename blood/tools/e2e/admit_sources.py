@@ -286,11 +286,12 @@ def show():
     st.cli("record", "stop", "1", "--wait", "--timeout-ms", "30000")
     time.sleep(1)
     # ---- the login, everywhere, before a clean stop folds the journal into project.json
-    seen, journal = {}, b""
+    # The daemon may have written its journal anew before that; the changes up to then are in project.json already, and only their receipts are left here.
+    seen, places = {}, []
     for folder, _, found in os.walk(st.show):
         for name in found:
             seen[name] = open(folder + "/" + name, "rb").read()
-            journal += seen[name] if name != "project.json" else b""
+            if b"Truck copy" in seen[name]: places.append(name)
     for pid in tree(st.proc.pid)[4] + [st.proc.pid]:
         for name in ("cmdline", "environ"):
             try:
@@ -303,7 +304,7 @@ def show():
     for role in ("ADMIN", "OPERATOR"):
         r = st.cli("source", "--json", role=role)
         seen["sources for " + role] = (r.stdout + r.stderr).encode()
-    need(b"Truck copy" in journal and len(seen) > 12, "the journal and %d more places are read" % len(seen))
+    need("journal.log" in seen and set(places) & {"journal.log", "project.json"} and len(seen) > 12, "the journal and %d more places are read; the copied input is in %s" % (len(seen) - 1, " and ".join(sorted(places)) or "none"))
     need(not [n for n, d in seen.items() if PLANTED.encode() in d], "the passphrase of a login is in none of them", [n for n, d in seen.items() if PLANTED.encode() in d])
     need(b"srt://" not in seen["sources for OPERATOR"] and b"srt://" in seen["sources for ADMIN"], "only the Admin sees an address in the list", [seen["sources for OPERATOR"][:700], seen["sources for ADMIN"][:900]])
     # ---- the recording

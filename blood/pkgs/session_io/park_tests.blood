@@ -408,12 +408,15 @@ test "vmix park: what was sent goes on to its end when its client hangs up or is
                     operation: .Appearance { position: .TopLeft, border: .None } } })
                 // Zoomed out, the listener has to remember where the overlay was, and zoomed back that it is there.
                 for late in [false, true] {
-                    let start: u64 = if late { 100_000 } else { 10 }
+                    // Both clients are greeted at 0. One that says nothing for `VMIX_SILENT_MS` is hung up on.
+                    let start: u64 = if late { 30_000 } else { 10 }
+                    assert start + PARK_MS + 1 < VMIX_SILENT_MS
                     let first = pt_meet()
                     PtDisk.slow(true)
                     VwWire.say(first, "FUNCTION OverlayInput1Zoom\r\n")
                     let _ = SessionIo.poll_once(start)
-                    assert PtDisk.waits() == 1 && vw_text(first) == ""
+                    std.test.assert_eq("commands at the disk, late ${late}", PtDisk.waits(), 1u64)
+                    std.test.assert_eq_str("said before the disk answers", vw_text(first), "")
                     if late {
                         let _ = SessionIo.poll_once(start + PARK_MS)
                         assert vw_text(first).starts_with("FUNCTION ER outcome unknown")
@@ -427,7 +430,7 @@ test "vmix park: what was sent goes on to its end when its client hangs up or is
                     let next = pt_meet()
                     VwWire.say(next, "FUNCTION OverlayInput1Zoom\r\n")
                     let _ = SessionIo.poll_once(start + PARK_MS + 1)
-                    std.test.assert_eq_str("zoomed back", vw_text(next), PT_OK)
+                    std.test.assert_eq_str("zoomed back, late ${late}", vw_text(next), PT_OK)
                     std.test.assert_eq_str("said to the first one once more", vw_text(first), "")
                     let shown = freemix.ingress.Authority.snapshot()?
                     assert shown.overlays.any { row => row.channel == channel && row.position is .TopLeft }

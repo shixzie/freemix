@@ -18,10 +18,12 @@ namespace freemix.live_source
 
 priv const THREE_PARTS: str = "blend=c1_opacity=0.75:c2_opacity=0.75"
 
-/// Moves 4:2:0 chroma by a quarter of a sample towards the neighbour that `across` and `down` name. The
+priv const HALF_EACH: str = "blend=c1_opacity=0.5:c2_opacity=0.5"
+
+/// Moves chroma by a quarter of a sample, or by half a sample with `HALF_EACH`, towards the neighbour that `across` and `down` name. The
 /// neighbours are the same picture seen two pixels further; at the edge, where there is none, the last
 /// sample stands for it. Both sides of the picture must be even, because `pad` makes them so.
-priv fn chroma_seat(across: i64, down: i64) -> str {
+priv fn chroma_seat(across: i64, down: i64, blend: str = THREE_PARTS) -> str {
     let w: i64 = if across == 0 { 0 } else { 2 }
     let h: i64 = if down == 0 { 0 } else { 2 }
     let x: i64 = if across < 0 { 2 } else { 0 }
@@ -29,7 +31,7 @@ priv fn chroma_seat(across: i64, down: i64) -> str {
     let edges = if across < 0 { "right=2:" } else if across > 0 { "left=2:" } else { "" }
     if down < 0 { edges.push("bottom=2:") }
     if down > 0 { edges.push("top=2:") }
-    "split[ca][cb];[cb]crop=iw-${w}:ih-${h}:${x}:${y}:exact=1,pad=iw+${w}:ih+${h}:${w - x}:${h - y},fillborders=${edges}mode=smear[cs];[ca][cs]${THREE_PARTS},"
+    "split[ca][cb];[cb]crop=iw-${w}:ih-${h}:${x}:${y}:exact=1,pad=iw+${w}:ih+${h}:${w - x}:${h - y},fillborders=${edges}mode=smear[cs];[ca][cs]${blend},"
 }
 
 /// Fits a stream whose chroma is left-sited (H.264, HEVC, MPEG-2) into the canvas. `format=rgba` comes next.
@@ -44,15 +46,20 @@ priv fn chroma_seat(across: i64, down: i64) -> str {
 /// or the first two by nothing if the scaler did it or if chroma has full width (`hsub` is 1). Widths are
 /// even, because the scaler's quick way puts the colour of an odd one half a pixel off.
 ///
+/// The centre is written as -1, which the scaler of every FFmpeg reads as "the centre if there are fewer samples
+/// of chroma, and nothing to do if there are as many as of luma". With 128, FFmpeg up to 7.0, 8.0 and 8.1 move the
+/// colour of 4:4:4 and of RGB by half a pixel. `full_chroma_inp` is for RGB made half as large or smaller, which
+/// those take for left-sited too; it changes nothing for Y'CbCr.
+///
 /// A stream that says it is turned has been turned by FFmpeg before it comes here, and nothing in a filter tells.
 /// Its colour lies one pixel early after a half turn, and half a pixel early and up or down after a quarter turn.
 pub fn stream_picture(width: u64, height: u64) -> str {
     let keeps = "eq(sar,1)*eq(min(${width}/w,${height}/h),1)*(eq(w,${width})+eq(mod(w,2),0))"
-    let fit = "scale=w='if(eq(sar,1),iw,min(${width},2*round(${height}*dar/2000)))':h='if(eq(sar,1),ih,min(${height},round(${width}*1000/dar)))':in_h_chr_pos=0:out_h_chr_pos=128,"
+    let fit = "scale=w='if(eq(sar,1),iw,min(${width},2*round(${height}*dar/2000)))':h='if(eq(sar,1),ih,min(${height},round(${width}*1000/dar)))':flags=bicubic+full_chroma_inp:in_h_chr_pos=0:out_h_chr_pos=-1,"
     let moved = "gt(hsub,1)*eq(sar,1)"
     let k = "if(${moved},2*floor(iw/2)-2,2)"
     let seat = "split=3[ca][cb][cc];[ca]crop='${k}':ih:0:0:exact=1[cd];[cb]crop='${k}':ih:'2*${moved}':0:exact=1[ce];[cc]crop='iw-${k}':ih:'${k}':0:exact=1[cf];[cd][ce]${THREE_PARTS}[cg];[cg][cf]hstack,"
-    "setsar='if(${keeps},1,sar*1000)':max=1000000,${fit}${seat}setsar=1,scale=in_h_chr_pos=128,"
+    "setsar='if(${keeps},1,sar*1000)':max=1000000,${fit}${seat}setsar=1,scale=in_h_chr_pos=-1,"
 }
 
 /// From the first pixel of a pair, in 1/256 of a pixel. None along a side where chroma has full size, or
@@ -162,29 +169,42 @@ priv fn square_siting(p: Picture, stream: bool) -> Siting {
 priv fn fit_filter(p: Picture, c: Canvas, stream: bool) -> str {
     if stream && p.deep.is_none() { return stream_picture(c.width, c.height) }
     let shape = "${found_siting(p, stream).options("in")}${square_siting(p, stream).options("out")}"
-    "${seat_filter(p)}scale=iw*sar:ih${shape},setsar=1,${reseat_filter(p)}scale=${c.width}:${c.height}:force_original_aspect_ratio=decrease${chroma_options(p, stream)},"
+    "${seat_filter(p)}scale=iw*sar:ih${shape},setsar=1,${tight_seat(p)}scale=${c.width}:${c.height}:force_original_aspect_ratio=decrease${chroma_options(p, stream)},"
 }
 
-/// What the reader of P010 and P210 takes for granted.
-priv const TIGHT_SITING: Siting = Siting { across: .Some(0), down: .Some(128) }
+/// Where the reader of P010 and P210 takes the chroma to be. None for any other pipe, which has it in full.
+priv fn tight_place(p: Picture) -> Option<Siting> {
+    let .Some(deep) = p.deep else { return .None }
+    match deep.tight {
+        .Some(.P010) => .Some(Siting { across: .Some(0), down: .Some(128) })
+        .Some(.P210) => .Some(Siting { across: .Some(0), down: .None })
+        _ => .None
+    }
+}
 
-/// The scaler does nothing to a picture that has the wanted size and format already, wherever its chroma lies.
-/// Two more bits are a reason to do it; no luma code changes on the way there and back.
-priv fn reseat_filter(p: Picture) -> str {
-    let tight: Option<freemix.types.PixelFormat> = if p.deep is .Some(d) { d.tight } else { .None }
+/// Whether 10-bit 4:2:0 or 4:2:2 goes into the pipe without scaling, from another place than its reader expects.
+priv fn reseated(p: Picture) -> bool {
+    let .Some(place) = tight_place(p) else { return false }
     let s = upright_siting(p)
-    if tight == .Some(.P010) && siting_known(s) && s != TIGHT_SITING { "format=yuv420p12le," } else { "" }
+    p.fits && siting_known(s) && s != place
+}
+
+/// The scaler moves the chroma of a picture that it scales. One that has its size already it leaves alone. Before
+/// FFmpeg 9.1 it did so even when a change of format came with it. So that one is moved here, whatever the FFmpeg.
+/// A half turn puts left-sited chroma at the far end of its pair, which is two quarters of a sample away.
+priv fn tight_seat(p: Picture) -> str {
+    if !reseated(p) { return "" }
+    let s = upright_siting(p)
+    let form = if s.down.is_none() { "yuv422p10le" } else { "yuv420p10le" }
+    let (across, down) = ((s.across ?? 0) / 128, seat_step(s.down))
+    let moved = if across < 2 { chroma_seat(across.to_i64(), down) } else if down == 0 { chroma_seat(1, 0, HALF_EACH) } else { "${chroma_seat(1, down)}${chroma_seat(1, 0)}" }
+    "format=${form},${moved}"
 }
 
 /// For the step that makes the canvas's size and the pipe's format.
 priv fn chroma_options(p: Picture, stream: bool) -> str {
-    let s = square_siting(p, stream)
-    let known = stream || siting_known(p.siting)
-    let from = s.options("in")
-    let tight: Option<freemix.types.PixelFormat> = if p.deep is .Some(d) { d.tight } else { .None }
-    match tight {
-        .Some(.P010) if known => "${from}${TIGHT_SITING.options("out")}"
-        .Some(.P210) if known => "${from}:out_h_chr_pos=0"
-        _ => from
-    }
+    let place = tight_place(p)
+    let s = if reseated(p) { place ?? Siting {} } else { square_siting(p, stream) }
+    let to = if stream || siting_known(p.siting) { place ?? Siting {} } else { Siting {} }
+    "${s.options("in")}${to.options("out")}"
 }
