@@ -18147,6 +18147,22 @@ msgctxt "studio.c69375bcd4dc"
 msgid "Offset blue"
 msgstr "إزاحة الأزرق"
 
+msgctxt "studio.3978db7c31a7"
+msgid "Gamma master"
+msgstr "غاما العامة"
+
+msgctxt "studio.451fb868ae20"
+msgid "Gamma red"
+msgstr "غاما الأحمر"
+
+msgctxt "studio.e1d71aa6841b"
+msgid "Gamma green"
+msgstr "غاما الأخضر"
+
+msgctxt "studio.c9ca808c3fa8"
+msgid "Gamma blue"
+msgstr "غاما الأزرق"
+
 msgctxt "studio.9580c34b3532"
 msgid "Hue by hue"
 msgstr "درجة اللون حسب درجة اللون"
@@ -18214,10 +18230,6 @@ msgstr "نسبة تطبيق جدول LUT من 0 إلى 100 بالمئة."
 msgctxt "studio.fd982fb9631c"
 msgid "The text is too long."
 msgstr "النص طويل جدًا."
-
-msgctxt "studio.a8ab3d5805c9"
-msgid "Gamma"
-msgstr "غاما"
 
 msgctxt "studio.baccc74b8fcd"
 msgid "Saturation of the wheels, percent"
