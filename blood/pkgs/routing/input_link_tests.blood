@@ -1,0 +1,14 @@
+namespace freemix.routing
+
+test "input link: the listing tells the delay, the round trip and the other version" {
+    let row = freemix.protocol.InputStatus { input: freemix.protocol.WireInputId { value: 3 }, name: "Stage", lifecycle: freemix.protocol.InputLifecycleStatus {
+        category: "", color_label: "none", paused: false, closed: false, offline: .None } }
+    let plain = catalogue_text([row.clone()], [])
+    assert !plain.contains("delay") && !plain.contains("version")
+    row.lifecycle.link = .Some(freemix.protocol.InputLink { delay_ms: 84, round_trip_ms: 13 })
+    assert catalogue_text([row.clone()], []).ends_with(" capture_delay_ms=84 round_trip_ms=13\n")
+    row.lifecycle.link = .None
+    row.lifecycle.offline = .Some("device_unavailable")
+    row.lifecycle.other_version = .Some(true)
+    assert catalogue_text([row], []).ends_with(" offline=device_unavailable other_version=true\n")
+}

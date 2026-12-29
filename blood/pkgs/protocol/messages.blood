@@ -608,6 +608,10 @@ pub struct InputLifecycleStatus {
     /// `hdr_mapped` or `hdr_unmapped`, and why it is the second. See `InputHdr`.
     @std.Json(omit_empty: true) pub hdr: Option<str> = .None,
     @std.Json(omit_empty: true) pub hdr_reason: Option<str> = .None,
+    /// How late it comes from its capture node. Only while it is live, and not before it was measured.
+    @std.Json(omit_empty: true) pub link: Option<InputLink> = .None,
+    /// It is offline because its capture node runs another version of FreeMix.
+    @std.Json(omit_empty: true) pub other_version: Option<bool> = .None,
 }
 
 @derive(Eq, Show, std.Json)

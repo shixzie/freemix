@@ -1,0 +1,57 @@
+namespace freemix.protocol
+
+// What the studio measures of an input whose source is on another machine, a capture node.
+
+/// The most that is said. A node's clock can claim anything, so this means "that or more".
+pub const MAX_INPUT_LINK_MS: u32 = 600_000
+
+/// Both in milliseconds, rounded up. Absent until the first picture was measured, and again after each new start.
+@derive(Copy, Eq, Show, std.Json)
+pub struct InputLink {
+    /// From capture on the node until the picture is ready in the studio, or the sound of a source without pictures.
+    /// The wait for lip sync and the input's own delay come after it and are not in it.
+    pub delay_ms: u32
+    /// The least time seen for a question to the node and its answer.
+    pub round_trip_ms: u32
+}
+
+pub fn InputLink.from_us(delay_us: u64, round_trip_us: u64) -> InputLink {
+    InputLink { delay_ms: link_ms(delay_us), round_trip_ms: link_ms(round_trip_us) }
+}
+
+priv fn link_ms(us: u64) -> u32 {
+    let ms = us / 1_000 + (if us % 1_000 > 0 { 1u64 } else { 0u64 })
+    std.num.min<u64>(ms, MAX_INPUT_LINK_MS.to_u64()).to_u32()
+}
+
+/// How far `delay_ms` may be off, either way. The two clocks are compared by a question and its answer, and nobody
+/// knows which of the two took longer.
+pub fn InputLink.error_ms(link: InputLink) -> u32 { link.round_trip_ms / 2 + link.round_trip_ms % 2 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct InputLinkStatus {
+    pub input: WireInputId
+    pub link: InputLink
+}
+
+priv fn link_valid(link: InputLink) -> bool { link.delay_ms <= MAX_INPUT_LINK_MS && link.round_trip_ms <= MAX_INPUT_LINK_MS }
+
+/// Only a source that is there has a delay, and only one that is not can be missing for its version.
+priv fn validate_links(msg: InputAvailabilityMessage) fails { WireError } {
+    if msg.links.len() > MAX_LIST_ITEMS || msg.other_version.len() > MAX_LIST_ITEMS { fail catalogue_error("input_availability") }
+    for i in 0..msg.links.len() {
+        let row = msg.links[i]
+        if row.input.value == 0 || !link_valid(row.link) || (msg.issues.any { issue => issue.input == row.input }) { fail catalogue_error("input_availability") }
+        for j in 0..i { if msg.links[j].input == row.input { fail catalogue_error("input_availability") } }
+    }
+    for i in 0..msg.other_version.len() {
+        let id = msg.other_version[i]
+        if !(msg.issues.any { issue => issue.input == id && issue.reason.is_some() }) { fail catalogue_error("input_availability") }
+        for j in 0..i { if msg.other_version[j] == id { fail catalogue_error("input_availability") } }
+    }
+}
+
+priv fn row_link_valid(state: InputLifecycleStatus) -> bool {
+    if state.link is .Some(link) { if state.closed || state.preparing || state.offline.is_some() || !link_valid(link) { return false } }
+    state.other_version != .Some(true) || (!state.closed && state.offline.is_some())
+}

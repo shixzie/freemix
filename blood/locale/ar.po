@@ -37962,3 +37962,19 @@ msgstr "يستبدل Guides set كل خطوط الإرشاد، حتى ما ضب�
 msgctxt "cli.725ed2e1a36a"
 msgid "refused if the show has changed since revision N of guides list."
 msgstr "يُرفض الأمر إذا تغيّر العرض منذ المراجعة N التي أظهرها guides list."
+
+msgctxt "web.a0bda9726d00"
+msgid "Arrives {delay} ms after capture, ±{off} ms (round trip {trip} ms)"
+msgstr "يصل بعد {delay} ms من الالتقاط، ±{off} ms (ذهابًا وإيابًا {trip} ms)"
+
+msgctxt "web.e94ee11518b1"
+msgid "Its node runs another version of FreeMix. Both must be the same."
+msgstr "تعمل عقدته بإصدار آخر من FreeMix. يجب أن يكون الإصداران متطابقين."
+
+msgctxt "studio.a0bda9726d00"
+msgid "Arrives {delay} ms after capture, ±{off} ms (round trip {trip} ms)"
+msgstr "يصل بعد {delay} ms من الالتقاط، ±{off} ms (ذهابًا وإيابًا {trip} ms)"
+
+msgctxt "studio.e94ee11518b1"
+msgid "Its node runs another version of FreeMix. Both must be the same."
+msgstr "تعمل عقدته بإصدار آخر من FreeMix. يجب أن يكون الإصداران متطابقين."

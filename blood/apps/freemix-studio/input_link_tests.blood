@@ -1,0 +1,25 @@
+namespace freemix_studio_main
+
+test "inputs board: a node's input tells its delay and what it may be off by, or the other version, in both languages" {
+    let view = input_check_view()
+    let before = input_state_text(view, view.catalogue[0])
+    view.catalogue[0].lifecycle.link = .Some(freemix.protocol.InputLink { delay_ms: 84, round_trip_ms: 13 })
+    assert input_state_text(view, view.catalogue[0]) == "${before}, Arrives 84 ms after capture, ±7 ms (round trip 13 ms)"
+    assert input_state_text(view, view.catalogue[0], .Es).contains("Llega 84 ms después de la captura, ±7 ms (ida y vuelta 13 ms)")
+    // Input 4 is offline already.
+    let away = input_state_text(view, view.catalogue[3])
+    view.catalogue[3].lifecycle.other_version = .Some(true)
+    assert input_state_text(view, view.catalogue[3]) == "${away}, Its node runs another version of FreeMix. Both must be the same."
+    assert input_state_text(view, view.catalogue[3], .Es).contains("Su nodo usa otra versión de FreeMix.")
+}
+
+test "inputs board: the console keeps the delay and the other version" {
+    let status = freemix.api.api_status_view(studio_demo_snapshot(4u64, 1u64, 2u64, false))
+    let link = freemix.protocol.InputLink { delay_ms: 84, round_trip_ms: 13 }
+    status.inputs[0].link = .Some(link)
+    status.inputs[1].offline = .Some("device_unavailable")
+    status.inputs[1].other_version = .Some(true)
+    let model = studio_apply_api_status(freemix.ui.StudioModel.new(), status, 0)
+    assert model.inputs[0].lifecycle.link == .Some(link) && model.inputs[0].lifecycle.other_version.is_none()
+    assert model.inputs[1].lifecycle.link.is_none() && model.inputs[1].lifecycle.other_version == .Some(true)
+}

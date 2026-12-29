@@ -105,6 +105,10 @@ pub struct ApiInputView {
     /// `hdr_mapped` or `hdr_unmapped`, for an input that brings HDR into an 8-bit show, and why it is the second.
     @std.Json(omit_empty: true) pub hdr: Option<str> = .None
     @std.Json(omit_empty: true) pub hdr_reason: Option<str> = .None
+    /// How late a live input comes from its capture node, once that was measured.
+    @std.Json(omit_empty: true) pub link: Option<freemix.protocol.InputLink> = .None
+    /// Offline because its capture node runs another version of FreeMix.
+    @std.Json(omit_empty: true) pub other_version: Option<bool> = .None
     /// Frames that it is shown and heard late.
     pub delay_frames: u32 = 0
     /// Only of a virtual input, and then whole.
@@ -251,6 +255,8 @@ pub fn api_input_view(status: freemix.protocol.InputStatus) -> ApiInputView {
         offline: status.lifecycle.offline.clone(),
         preparing: status.lifecycle.preparing,
         without_sound: status.lifecycle.without_sound,
+        link: status.lifecycle.link,
+        other_version: status.lifecycle.other_version,
         look: status.look.clone(),
         shows: if status.shows is .Some(input) { .Some(input.value) } else { .None },
     }

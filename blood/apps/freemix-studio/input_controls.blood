@@ -140,6 +140,7 @@ priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.pro
         parts.push("${freemix.ui.guide_text("OFFLINE", "SIN CONEXIÓN").pick(lang)}: ${freemix.ui.input_offline_text(reason).pick(lang)}")
     } else if s.preparing { parts.push(freemix.ui.guide_text("Preparing", "Preparando").pick(lang)) }
     else if s.without_sound == .Some(true) { parts.push(freemix.ui.guide_text("LIVE WITHOUT ITS SOUND", "EN VIVO SIN SU SONIDO").pick(lang)) }
+    if input_link_text(s) is .Some(words) { parts.push(words.pick(lang)) }
     if s.paused { parts.push(freemix.ui.guide_text("Paused", "En pausa").pick(lang)) }
     if s.hdr_view() is .Some(hdr) { parts.push(input_hdr_text(hdr).pick(lang)) }
     let freeze = freeze_state_text(input_freeze_state(view, row.input.value))

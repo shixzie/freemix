@@ -1,0 +1,28 @@
+namespace freemix_cli_main
+
+test "input link: agents read the delay, the round trip and the other version, and null before the first measurement" {
+    let server = freemix.control.ControlConfig.default_server()
+    let s = freemix.control.snapshot_from_show(dt_show(), 5, server.engine_identity())
+    s.inputs[0].lifecycle.link = .Some(freemix.protocol.InputLink { delay_ms: 84, round_trip_ms: 13 })
+    s.inputs[1].lifecycle.offline = .Some("device_unavailable")
+    s.inputs[1].lifecycle.other_version = .Some(true)
+    let p = freemix.protocol.PlaylistStatus {}
+    let items = agent_snapshot_data("inputs.list", asw_json("{}")?, s, p)?.get("items")?
+    let first = agent_snapshot_data("inputs.get", asw_json("{\"input\":\"${s.inputs[0].input.value}\"}")?, s, p)?
+    for row in [items.at(0)?, first] {
+        let text = std.json.encode(row)
+        assert text.contains("\"captureDelayMs\":84") && text.contains("\"roundTripMs\":13") && !agent_bool(row, "otherVersion")?
+    }
+    let second = std.json.encode(items.at(1)?)
+    assert second.contains("\"captureDelayMs\":null") && second.contains("\"roundTripMs\":null") && second.contains("\"otherVersion\":true")
+}
+
+test "input link: agents read in the list of capture nodes which one another version keeps away" {
+    let server = freemix.control.ControlConfig.default_server()
+    let node = freemix.protocol.RelayDeskNode { node: "edit", code: "c", sources: [.Camera], paired_at_ms: 9, online: false }
+    let page = freemix.protocol.RelayDeskMessage { server: server.clone(), request_id: "q", code: "s", nodes: [node.clone(), node.clone()] }
+    page.nodes[1].other_version = .Some(true)
+    let .Some(reply) = agent_relay_reply("q", server, .RelayDesk(page))? else { assert false; return }
+    let nodes = reply.data.get("nodes")?
+    assert !agent_bool(nodes.at(0)?, "other_version")? && agent_bool(nodes.at(1)?, "other_version")?
+}

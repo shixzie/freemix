@@ -49,6 +49,10 @@ pub struct FeedStatus {
     @std.Json(omit_empty: true) pub notice: Option<str> = .None
     /// Of a source with PQ or HLG pictures in a show that works in 8 bits.
     @std.Json(omit_empty: true) pub hdr: Option<freemix.protocol.InputHdr> = .None
+    /// Of a live source on a capture node, once measured.
+    @std.Json(omit_empty: true) pub link: Option<freemix.protocol.InputLink> = .None
+    /// Offline because its capture node runs another version.
+    @std.Json(omit_empty: true) pub other_version: Option<bool> = .None
 }
 
 priv struct Feed {

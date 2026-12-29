@@ -1,0 +1,12 @@
+namespace freemix_studio_main
+
+/// What the studio knows of an input's capture node: how late it comes, or that its version keeps it away. Nothing
+/// is said before the first picture was measured.
+priv fn input_link_text(s: freemix.protocol.InputLifecycleStatus) -> Option<freemix.ui.GuideText> {
+    if s.link is .Some(link) {
+        let (delay, off, trip) = (link.delay_ms, link.error_ms(), link.round_trip_ms)
+        return .Some(freemix.ui.guide_text("Arrives ${delay} ms after capture, ±${off} ms (round trip ${trip} ms)", "Llega ${delay} ms después de la captura, ±${off} ms (ida y vuelta ${trip} ms)"))
+    }
+    if s.other_version != .Some(true) { return .None }
+    .Some(freemix.ui.guide_text("Its node runs another version of FreeMix. Both must be the same.", "Su nodo usa otra versión de FreeMix. Ambas deben ser iguales."))
+}

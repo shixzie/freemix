@@ -119,7 +119,7 @@ priv fn agent_relay_specs(mut out: Vec<AgentSpec>) {
     let node = agent_param("node", .Text { bytes: 64 }, "Name of the node: letters, digits, - and _.")
     let code = agent_param("code", .Text { bytes: freemix.protocol.RELAY_CODE_BYTES },
         "The whole code, eight groups of eight digits. Ask the operator to read it from the node itself; the list alone proves nothing.")
-    out.push(agent_spec("relay.nodes", "Capture nodes that may send pictures to this studio, with codes, sources and whether they are online; nodes that wait; revoked codes.", .Admin, "pairing", false))
+    out.push(agent_spec("relay.nodes", "Capture nodes that may send pictures to this studio, with codes, sources and whether they are online or kept away by another version of FreeMix; nodes that wait; revoked codes.", .Admin, "pairing", false))
     out.push(agent_run_spec("relay.approve", "Pair a node that waits, or change what a paired one may send. Do it only after the operator compared the code on the node with the one in relay.nodes.", .Admin, "pairing", [
         node.clone(), code.clone(), agent_param("camera", .Flag, "It may send cameras and microphones."), agent_param("screen", .Flag, "It may send screens and windows."),
         agent_param("application_audio", .Flag, "It may send an application's sound.", true),
@@ -148,7 +148,7 @@ priv fn agent_relay_plan(path: str, args: std.json.Value, id: str) -> AgentPlan 
 }
 
 @derive(std.Json)
-priv struct AgentRelayNode { node: str, code: str, camera: bool, screen: bool, application_audio: bool, paired_at_ms: u64, online: bool, name: str, offers: u32 }
+priv struct AgentRelayNode { node: str, code: str, camera: bool, screen: bool, application_audio: bool, paired_at_ms: u64, online: bool, name: str, offers: u32, other_version: bool }
 
 /// What a node may send has the names that relay.approve takes.
 @derive(std.Json)
@@ -167,6 +167,7 @@ priv fn agent_relay_reply(id: str, server: freemix.protocol.ServerIdentity, msg:
     if page.server != server { fail agent_foreign() }
     .Some(AgentReply { revision: 0, data: agent_value(AgentRelayNodes {
         studio_code: page.code.clone(), nodes: page.nodes.map { n => AgentRelayNode { node: n.node.clone(), code: n.code.clone(), camera: n.sources.contains(.Camera),
-            screen: n.sources.contains(.Screen), application_audio: n.sources.contains(.ApplicationAudio), paired_at_ms: n.paired_at_ms, online: n.online, name: n.name.clone(), offers: n.offers } }, waiting: page.waiting.clone(), revoked: page.revoked.clone(),
+            screen: n.sources.contains(.Screen), application_audio: n.sources.contains(.ApplicationAudio), paired_at_ms: n.paired_at_ms, online: n.online, name: n.name.clone(), offers: n.offers,
+            other_version: n.other_version == .Some(true) } }, waiting: page.waiting.clone(), revoked: page.revoked.clone(),
     })? })
 }

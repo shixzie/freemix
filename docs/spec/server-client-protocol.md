@@ -6040,6 +6040,22 @@ implementation). Each part adds its sentence here when it lands.
   every `take_input` is refused so.
   `desired_program` names the destination from the start of a transition, and
   `realized_program` changes when the transition swaps the pictures.
+- A live input whose source is on a capture node carries `link` in its
+  `lifecycle`: `{ delay_ms, round_trip_ms }`, whole milliseconds, rounded up, at
+  most 600000. `delay_ms` runs from capture on the node until the picture is
+  ready in the studio (of a source without pictures: its sound). It holds
+  neither the wait for lip sync nor the input's own delay. `round_trip_ms` is the
+  least time seen for a question to the node and its answer. The clocks of both
+  machines are compared by that question, so `delay_ms` may be off by up to half
+  of `round_trip_ms`, either way. `link` is absent until the first picture was
+  measured, after every new start of the stream again, and while the input is
+  offline, preparing, paused or closed. `InputAvailability.links` lists these
+  inputs, each once, as `{ input, link }`.
+- An offline input whose capture node was turned away, because node and studio
+  run different versions of FreeMix, carries `other_version: true` in its
+  `lifecycle` beside `offline: "device_unavailable"`. `InputAvailability.other_version`
+  lists these inputs. Both fields are left out where there is nothing to say,
+  come from the media side alone, and are refused in a change of an input.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

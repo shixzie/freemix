@@ -1,0 +1,29 @@
+namespace freemix.gateway
+
+test "input link: the web page of inputs tells the delay and what it may be off by, or the other version, in both languages" {
+    let lifecycle = freemix.protocol.InputLifecycleStatus { category: "", color_label: "none", paused: false, closed: false, offline: .None }
+    let row = freemix.protocol.InputStatus { input: freemix.protocol.WireInputId { value: 1 }, name: "Stage", lifecycle }
+    let plain = freemix.api.api_input_view(row)
+    let old = std.json.encode(plain)
+    assert !old.contains("link") && !old.contains("other_version")
+    row.lifecycle.link = .Some(freemix.protocol.InputLink { delay_ms: 84, round_trip_ms: 13 })
+    let live = freemix.api.api_input_view(row)
+    assert std.json.encode(live).contains("\"link\":{\"delay_ms\":84,\"round_trip_ms\":13}")
+    row.lifecycle.link = .None
+    row.lifecycle.offline = .Some("device_unavailable")
+    row.lifecycle.other_version = .Some(true)
+    let away = freemix.api.api_input_view(row)
+    assert std.json.encode(away).contains("\"other_version\":true")
+    for (es, delay, version) in [
+        (false, "Arrives 84 ms after capture, ±7 ms (round trip 13 ms)", "Its node runs another version of FreeMix."),
+        (true, "Llega 84 ms después de la captura, ±7 ms (ida y vuelta 13 ms)", "Su nodo usa otra versión de FreeMix."),
+    ] {
+        assert link_note(es, plain) == ""
+        assert link_note(es, live).contains(delay) && link_note(es, away).contains(version)
+    }
+    let text = "{\"revision\":3,\"show_name\":\"Gala\",\"desired_program\":1,\"desired_preview\":2,\"realized_program\":1,\"realized_preview\":2,\"fade_to_black_active\":false,\"fade_to_black_numerator\":0,\"recording_active\":true,\"streaming_active\":false,\"undo_depth\":0,\"redo_depth\":0,\"frame_rate_num\":30,\"frame_rate_den\":1,\"inputs\":[],\"overlays\":[]}"
+    let state = std.json.decode<freemix.api.ApiStatusView>(text)?
+    state.inputs = [live]
+    let ctx = Context { path: "/inputs", es: false, live: false, csrf: "c", paired: true, deck: false, focus: 0, offset: 0, done: false }
+    assert inputs(ctx, state, "", false, false, []).contains("Arrives 84 ms after capture")
+}

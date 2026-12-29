@@ -1,0 +1,16 @@
+namespace freemix.studio_admin
+
+test "input link: a new delay or another version is no edit of the inputs, and a new name is" {
+    let row = freemix.ui.UiInputEntry { input: freemix.types.InputId { value: 1 }, name: "Stage" }
+    let old = freemix.ui.StudioModel.new()
+    old.inputs = [row.clone()]
+    let next = old.clone()
+    next.inputs[0].lifecycle.link = .Some(freemix.protocol.InputLink { delay_ms: 84, round_trip_ms: 13 })
+    assert !catalogue_differs(old, next) && !catalogue_differs(next, old)
+    next.inputs[0].lifecycle.link = .None
+    next.inputs[0].lifecycle.offline = .Some("device_unavailable")
+    next.inputs[0].lifecycle.other_version = .Some(true)
+    assert !catalogue_differs(old, next)
+    next.inputs[0].name = "Desk"
+    assert catalogue_differs(old, next)
+}

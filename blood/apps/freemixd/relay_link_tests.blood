@@ -1,0 +1,80 @@
+namespace freemixd_main
+
+test "relay host: a node's delay is told once its first picture was measured, and goes with the stream and with a pause" {
+    provide { MemoryRelay } { provide { freemix.capture_node.RelayGate.Table(relay_test_launch()?.grants) } {
+        let r = relay_rig(RELAY_SECRET)?
+        for _ in 0..6 { relay_step(mut r) }
+        assert r.stream != 0 && relay_test_state(r).link.is_none()
+        assert !std.json.encode(relay_test_state(r)).contains("\"link\"")
+        relay_play(mut r, 12, 77, 0.25)
+        let live = relay_test_state(r)
+        let .Some(link) = live.link else { assert false; return }
+        // Every step of this clock is 11.1 ms, and nothing here waits longer than a few.
+        assert live.state == "playing" && link.round_trip_ms > 0 && link.round_trip_ms <= 60 && link.delay_ms <= 100
+        assert std.json.encode(live).contains("\"link\":{\"delay_ms\":")
+
+        if r.host.take() is .Some(h) {
+            relay_rest(mut h.binds[0].status, "paused")
+            assert h.binds[0].status.link.is_none() && h.binds[0].status.other_version.is_none()
+            r.host = .Some(move h)
+        }
+        RelayCable.cut()
+        for _ in 0..3 { relay_step(mut r) }
+        assert relay_test_state(r).link.is_none()
+        close_relay(mut r.host)
+    } }
+}
+
+test "relay host: a node of another version is named beside its fault, and one that is only away is not" {
+    let project = relay_test_project()?
+    let .Device { stable_key, capture } = project.inputs[0].kind else { assert false; return }
+    let bind = relay_bind(relay_test_launch()?, project.inputs[0], stable_key, capture)?
+    let report = freemix.capture_node.RelayReport { input: 1, node: .Version }
+    relay_condition(mut bind, report, 1)
+    assert bind.status.other_version == .Some(true) && bind.status.offline == .Some(.DeviceUnavailable) && bind.status.link.is_none()
+    report.node = .Revoked
+    relay_condition(mut bind, report, 1)
+    assert bind.status.other_version.is_none() && bind.status.fault == .Some("node_revoked")
+    // The clock of the node is known, and no picture was timed yet.
+    report.round_trip_us = .Some(12_001)
+    assert relay_link(report).is_none()
+    report.latency_us = .Some(84_000)
+    assert relay_link(report) == .Some(freemix.protocol.InputLink { delay_ms: 84, round_trip_ms: 13 })
+}
+
+test "input availability: a node's delay and its other version reach the snapshot, the sample and an alias alike" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let p = default_demo_project()?
+        let config = control_config_for(bun_options("volatile.freemix")?, p)
+        let core = freemix.control.ControlCore.from_project(config, p)?
+        let link = freemix.protocol.InputLink { delay_ms: 84, round_trip_ms: 13 }
+        let live = new_media()
+        live.native = true
+        live.inactive_inputs = [
+            FeedStatus { kind: "relay", input: 1, state: "playing", link: .Some(link) },
+            FeedStatus { kind: "relay", input: 2, state: "failed", offline: .Some(.DeviceUnavailable), fault: .Some("node_version"), other_version: .Some(true) },
+            // Buffering again: the old figure says nothing now.
+            FeedStatus { kind: "relay", input: 3, state: "buffering", link: .Some(link) },
+        ]
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
+            let snap = freemix.ingress.Authority.snapshot()?
+            let .Some(.InputAvailability(sample)) = DaemonMaintenance.availability_sample() else { assert false; return }
+            assert sample.links == [freemix.protocol.InputLinkStatus { input: freemix.protocol.WireInputId { value: 1 }, link }]
+            assert sample.other_version == [freemix.protocol.WireInputId { value: 2 }]
+            sample.validate()?
+            assert snap.inputs[0].lifecycle.link == .Some(link) && snap.inputs[1].lifecycle.other_version == .Some(true)
+            assert snap.inputs[2].lifecycle.link.is_none() && snap.inputs[2].lifecycle.preparing
+            for row in snap.inputs {
+                let state = row.lifecycle.clone()
+                sample.apply_row(row.input, mut state)
+                assert state == row.lifecycle
+            }
+        }
+        for away in [false, true] {
+            let feeds = [if away { FeedStatus { kind: "relay", input: 1, state: "failed", offline: .Some(.DeviceUnavailable), other_version: .Some(true) } }
+                else { FeedStatus { kind: "relay", input: 1, state: "playing", link: .Some(link) } }].to_vec()
+            alias_statuses([AliasBinding { input: freemix.types.InputId { value: 9 }, source: .Some(freemix.types.InputId { value: 1 }) }], mut feeds)
+            assert feeds.len() == 2 && feeds[1].input == 9 && feeds[1].link == feeds[0].link && feeds[1].other_version == feeds[0].other_version
+        }
+    }
+}

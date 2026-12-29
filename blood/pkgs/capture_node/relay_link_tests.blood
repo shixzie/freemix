@@ -1,0 +1,51 @@
+namespace freemix.capture_node
+
+/// A picture captured 40 ms before it is sent, and after it sound that was captured at the moment of sending.
+priv fn link_late_picture(pictures: RelayPictures) -> RelayReport needs { RelayLink, RelayGate, std.tasks.Tasks, std.sys.Fs, std.test.Asserts } fails { RelayFault } {
+    // Asking the real system makes this run as machine code: it moves many bytes.
+    let _ = try std.sys.Fs.exists("/")
+    let f = pictures_format(64, 64, .Bgra)
+    let config = relay_test_config("desk", RELAY_TEST_TOKEN)
+    config.pictures = pictures
+    let n = RelayNode.new(move config, [RelayOffer { id: 1, source: .Screen, key: "screen:1", name: "Desk", formats: [f], sound: .Some(RelaySound { sample_rate: 48_000, channels: 2 }) }])?
+    n.permit(.ScreenRecording, .Granted)
+    n.permit(.ApplicationAudio, .Granted)
+    n.start()
+    let d = relay_test_desk()?
+    d.choose(4, RelayChoice { node_id: "desk", key: "screen:1", target: freemix.io.capture_target(f.width, f.height, f.rate) })?
+    let p = PicturesPair { node: move n, desk: move d }
+    for _ in 0..100 {
+        p.turn()
+        let opened = relay_test_stream(mut p.node)
+        if opened != 0 { p.stream = opened }
+    }
+    assert p.stream != 0 && p.desk.report(4) is .Some(before) && before.live && before.latency_us.is_none()
+    let samples: Vec<f32> = Vec.filled(96, 0.25f32)
+    let clock = p.now_ms * 1_000_000 + RELAY_TEST_AHEAD
+    assert p.node.sound(p.stream, 1_000, clock, samples) is .Queued { .. }
+    for _ in 0..5 { p.turn() }
+    // Sound alone says nothing about how late the pictures of this source are.
+    assert p.desk.report(4) is .Some(heard) && heard.sounds == 1 && heard.pictures == 0 && heard.latency_us.is_none()
+    clock = p.now_ms * 1_000_000 + RELAY_TEST_AHEAD
+    assert p.node.picture(p.stream, 2_000, clock - 40_000_000, pictures_bgra(64, 64, 3, 0)) is .Queued { .. }
+    for i in 0..20u64 {
+        let now = p.now_ms * 1_000_000 + RELAY_TEST_AHEAD
+        assert p.node.sound(p.stream, 3_000 + (i * 1_000).to_i64(), now, samples) is .Queued { .. }
+        p.turn()
+    }
+    let .Some(report) = p.desk.report(4) else { fail RelayFault.Closed }
+    assert report.pictures == 1 && report.sounds >= 15
+    p.node.stop(p.now_ms * 1_000_000)
+    p.desk.close()
+    report
+}
+
+test "relay latency: it is the picture's, compressed or not, whatever sound comes after it" {
+    provide { PicturesRig } { provide { RelayTestLink, RelayTestGate } {
+        for (pictures, coding) in [(RelayPictures.Raw, RelayCoding.Raw), (.Compressed, .Vmx)] {
+            let report = link_late_picture(pictures)?
+            let latency = report.latency_us ?? 0
+            assert report.coding == coding && latency >= 40_000 && latency <= 50_000 && report.round_trip_us.is_some()
+        }
+    } }
+}

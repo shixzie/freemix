@@ -155,6 +155,16 @@ priv fn hdr_note(es: bool, reason: Option<str>) -> str {
     "${flat}: ${more}"
 }
 
+/// What the studio knows of an input's capture node: how late it comes, or that its version keeps it away.
+priv fn link_note(es: bool, item: freemix.api.ApiInputView) -> str {
+    if item.link is .Some(link) {
+        let (delay, off, trip) = (link.delay_ms, link.error_ms(), link.round_trip_ms)
+        return "<p>${tr(es, "Arrives ${delay} ms after capture, ±${off} ms (round trip ${trip} ms)", "Llega ${delay} ms después de la captura, ±${off} ms (ida y vuelta ${trip} ms)")}</p>"
+    }
+    if item.other_version != .Some(true) { return "" }
+    "<p class='hot'>${tr(es, "Its node runs another version of FreeMix. Both must be the same.", "Su nodo usa otra versión de FreeMix. Ambas deben ser iguales.")}</p>"
+}
+
 priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, operate: bool, edit: bool, choices: [InputChoice]) -> str {
     let es = ctx.es
     let out = "<h2>${title("/inputs", es)} · ${state.inputs.len()}</h2><div class='grid'>"
@@ -180,6 +190,7 @@ priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, opera
             let why = offline_reason(es, reason)
             if !why.is_empty() { out.push("<p>${why}</p>") }
         }
+        out.push(link_note(es, item))
         if item.hdr.is_some() { out.push("<p>${hdr_note(es, item.hdr_reason)}</p>") }
         let begin = "${start}${hidden("input", "${item.id}")}"
         if operate {

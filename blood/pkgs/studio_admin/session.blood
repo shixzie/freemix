@@ -678,6 +678,8 @@ priv fn catalogue_differs(a: freemix.ui.StudioModel, b: freemix.ui.StudioModel) 
         old.offline = b.inputs[i].lifecycle.offline.clone()
         old.preparing = b.inputs[i].lifecycle.preparing
         old.without_sound = b.inputs[i].lifecycle.without_sound
+        old.link = b.inputs[i].lifecycle.link
+        old.other_version = b.inputs[i].lifecycle.other_version
         old.set_hdr(b.inputs[i].lifecycle.hdr_view())
         if a.inputs[i].input != b.inputs[i].input || a.inputs[i].name != b.inputs[i].name ||
             a.inputs[i].movie != b.inputs[i].movie || old != b.inputs[i].lifecycle || a.inputs[i].look != b.inputs[i].look ||

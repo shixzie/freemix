@@ -79,7 +79,7 @@ pub struct RelayReport {
     pub coding: RelayCoding = .Raw
     /// Bytes of pictures as they travelled.
     pub picture_bytes: u64 = 0
-    /// From capture until the picture is ready here. None until measured.
+    /// From capture until the picture is ready here, or the sound of a source without pictures. None until measured.
     pub latency_us: Option<u64> = .None
     /// The least round trip seen. Latency may be off by up to half of it.
     pub round_trip_us: Option<u64> = .None
@@ -769,7 +769,9 @@ priv fn relay_media(mut d: RelayDesk, conn: u64, move record: RelayRecord, now_n
     let last = if h.kind == .Picture { d.wants[i].picture_pts } else { d.wants[i].sound_pts }
     if last is .Some(old) { if h.pts_ns <= old { fail RelayFault.Protocol } }
     let input = d.wants[i].input
-    if h.kind == .Sound || d.wants[i].report.coding == .Raw { relay_measure(mut d, i, h.captured_ns, now_ns) }
+    // A picture's own sound comes sooner and would hide how late the picture is. A compressed one counts once it is decoded.
+    let timed = if h.kind == .Sound { d.wants[i].format.is_none() } else { d.wants[i].report.coding == .Raw }
+    if timed { relay_measure(mut d, i, h.captured_ns, now_ns) }
     let RelayRecord { body, .. } = move record
     if h.kind == .Picture {
         let .Some(f) = d.wants[i].format else { fail RelayFault.Protocol }

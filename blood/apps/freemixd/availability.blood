@@ -50,6 +50,16 @@ priv fn input_without_sound(feeds: [FeedStatus], id: u64) -> bool {
     feeds.any { f => f.input == id && f.state != "closed" && f.without_sound == .Some(true) }
 }
 
+/// Its node was turned away for its version.
+priv fn input_other_version(feeds: [FeedStatus], id: u64) -> bool {
+    feeds.any { f => f.input == id && f.state != "closed" && f.other_version == .Some(true) }
+}
+
+priv fn input_link(feeds: [FeedStatus], id: u64) -> Option<freemix.protocol.InputLink> {
+    for f in feeds { if f.input == id && f.state != "closed" && f.link.is_some() { return f.link } }
+    .None
+}
+
 priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>)
     -> Option<freemix.protocol.ServerMessage> {
     let show = freemix.engine.authority_show_view(core.engine)
@@ -60,17 +70,25 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
     let issues: Vec<freemix.protocol.InputIssue> = []
     let silent: Vec<freemix.protocol.WireInputId> = []
     let hdr: Vec<freemix.protocol.InputHdrStatus> = []
+    let links: Vec<freemix.protocol.InputLinkStatus> = []
+    let other_version: Vec<freemix.protocol.WireInputId> = []
     for row in show.inputs {
         if row.lifecycle.closed { continue }
-        if input_issue(status.inputs, row.id.value) is .Some(issue) { issues.push(issue) }
-        else if input_without_sound(status.inputs, row.id.value) { silent.push(freemix.protocol.WireInputId { value: row.id.value }) }
+        let input = freemix.protocol.WireInputId { value: row.id.value }
+        if input_issue(status.inputs, row.id.value) is .Some(issue) {
+            if issue.reason.is_some() && input_other_version(status.inputs, row.id.value) { other_version.push(input) }
+            issues.push(issue)
+        } else {
+            if input_without_sound(status.inputs, row.id.value) { silent.push(input) }
+            if input_link(status.inputs, row.id.value) is .Some(link) { links.push(freemix.protocol.InputLinkStatus { input, link }) }
+        }
         if input_hdr(status.inputs, row.id.value) is .Some(view) {
             hdr.push(freemix.protocol.InputHdrStatus { input: freemix.protocol.WireInputId { value: row.id.value }, hdr: view })
         }
     }
     .Some(.InputAvailability(freemix.protocol.InputAvailabilityMessage {
         server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues, freezes: move freezes, hdr: move hdr,
-        without_sound: move silent,
+        without_sound: move silent, links: move links, other_version: move other_version,
     }))
 }
 
@@ -105,6 +123,8 @@ priv fn alias_statuses(aliases: [AliasBinding], mut feeds: Vec<FeedStatus>) {
                 if !found { status.state = feeds[i].state.clone() }
                 if feeds[i].without_sound == .Some(true) { status.without_sound = .Some(true) }
                 if status.hdr.is_none() { status.hdr = feeds[i].hdr }
+                if status.link.is_none() { status.link = feeds[i].link }
+                if feeds[i].other_version == .Some(true) { status.other_version = .Some(true) }
                 found = true
             }
             if !found { continue }
