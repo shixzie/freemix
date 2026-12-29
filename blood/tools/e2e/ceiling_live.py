@@ -238,10 +238,11 @@ for n in range(1, int(os.environ.get("FM_RUNS", "3")) + 1):
     rack = rack.get("data", rack)
     check("%s: the limiter is as it always was" % show.name, rack["rack"]["limiter"]["truePeak"] is False)
     show.agent("dsp.setLimiter", dict(args, fingerprint=rack["fingerprint"], truePeak=True))
-    show.settle(1.5)
-    two = show.settle(3)
+    show.settle(4.5)
     wav, _ = show.close()
     x = samples(wav)
-    before, after = quarter_peak(x, one - 2.5, 2), quarter_peak(x, two - 2.5, 2)
+    # The status does not count the silence that a recorder which cannot keep up fills in, so the file runs ahead of it. What was
+    # counted before the change lies before it in the file all the same, and the change is looked for from the end.
+    before, after = quarter_peak(x, one - 2.5, 2), quarter_peak(x, len(x) / RATE - 2, 1.9)
     check("%s: Master's limiter at -3 dB lets the peaks between the samples pass until true peak is on" % show.name, abs(before - FULL) < 0.1 and -3.4 < after <= -3.0, "%.2f and %.2f dBTP" % (before, after))
 print("PASS ceiling_live")
