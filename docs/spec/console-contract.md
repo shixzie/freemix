@@ -294,7 +294,9 @@ Unless a section says otherwise: no question is asked before an action, the gate
   the web server's address one request waits about 100 ms: when the disk is slower, `AllOff`
   names the first channel without an answer "and those after it". They may still go off, so
   look at the show before you repeat it. vMix's own listeners wait for the answers. On the
-  mixes 2 to 16 all of them cut.
+  mixes 2 to 16 `OverlayInputN`, `In`, `Last` and `Out` fade over the length of a channel
+  that is set to fade; one that is set to a wipe or another motion cuts there. `Off` cuts
+  there too, also in the middle of a fade. `AllOff` takes no mix and is for Main.
 - **Controls:** take, update, off (with or without a transition), next; add, move and
   remove in the queue; transition and length; position; border; outputs.
 - **Shows:** wanted and confirmed state for each channel. Confirmed means the state of

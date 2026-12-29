@@ -608,6 +608,12 @@ priv fn vmix_overlay_shown(job: VmixJob, channel: freemix.protocol.WireOverlayCh
     shown
 }
 
+/// How long an overlay of another mix fades. Those mixes can only fade, so a channel with a wipe or another motion cuts there.
+priv fn vmix_overlay_frames(job: VmixJob, channel: freemix.protocol.WireOverlayChannelId) -> u32 {
+    for row in job.snapshot.overlays { if row.channel == channel && row.transition == .Fade { return row.duration_frames } }
+    1
+}
+
 priv fn vmix_overlay(mut job: VmixJob, number: u8, act: VmixOverlayAct) needs { freemix.ingress.Authority } fails { ApiError } {
     let channel = freemix.protocol.WireOverlayChannelId { number }
     let at = number.to_u64() - 1
@@ -615,6 +621,14 @@ priv fn vmix_overlay(mut job: VmixJob, number: u8, act: VmixOverlayAct) needs { 
     for mix in job.mixes()? {
         if mix == 1 && act is .Off {
             if job.state.overlays[at].is_some() { vmix_overlay_cut(mut job, channel, false)? }
+            continue
+        }
+        // Off cuts here too, also what is fading out already.
+        if act is .Off {
+            let bank = job.bank(mix)?
+            if (bank.overlays.any { row => row.channel == channel }) {
+                job.send(.Bank { operation: .SetMixOverlay { targets: [vmix_wire_mix(mix)], channel, source: .None, duration_frames: 1 } })?
+            }
             continue
         }
         let shown = vmix_overlay_shown(job, channel, mix)?
@@ -629,7 +643,8 @@ priv fn vmix_overlay(mut job: VmixJob, number: u8, act: VmixOverlayAct) needs { 
         if want == shown { continue }
         if mix > 1 {
             let source: Option<freemix.protocol.WireSecondaryMixSource> = match want { .Some(id) => .Some(.Input(id)), .None => .None }
-            job.send(.Bank { operation: .SetMixOverlay { targets: [vmix_wire_mix(mix)], channel, source, duration_frames: 1 } })?
+            let duration_frames = vmix_overlay_frames(job, channel)
+            job.send(.Bank { operation: .SetMixOverlay { targets: [vmix_wire_mix(mix)], channel, source, duration_frames } })?
         } else {
             // One frame keeps the transition that the channel is set up with.
             job.send(.SetOverlay { channel, source: want, active: want.is_some(), duration_frames: 1 })?

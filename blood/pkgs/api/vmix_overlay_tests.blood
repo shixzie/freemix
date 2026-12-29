@@ -51,6 +51,45 @@ test "vmix overlay: In and Out leave the transition to the channel, Off and AllO
     }
 }
 
+/// Mix 2 shows input 3 on overlay 2, or takes it off just now.
+priv fn vot_mix_show(kind: freemix.protocol.OverlayTransitionKind, on: bool) -> freemix.protocol.SnapshotMessage {
+    let show = vot_show(kind)
+    show.secondary_mix_states = [freemix.protocol.WireSecondaryMixState {
+        number: freemix.protocol.WireMixNumber { number: 2 }, program: .Some(.Input(api_id(1))), preview: .None,
+        overlays: [freemix.protocol.WireMixOverlay { channel: freemix.protocol.WireOverlayChannelId { number: 2 },
+            source: .Input(api_id(3)), opacity: 200, target_active: on }],
+    }]
+    show
+}
+
+priv fn vot_mix(number: u8, input: Option<u64>, frames: u32) -> freemix.protocol.CommandPayload {
+    let source: Option<freemix.protocol.WireSecondaryMixSource> = if input is .Some(id) { .Some(.Input(api_id(id))) } else { .None }
+    .Bank { operation: .SetMixOverlay { targets: [freemix.protocol.WireMixNumber { number: 2 }],
+        channel: freemix.protocol.WireOverlayChannelId { number }, source, duration_frames: frames } }
+}
+
+test "vmix overlay: on another mix a channel that is set to fade fades over its length, a motion cuts, and Off cuts also in the middle" {
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        for row in [(freemix.protocol.OverlayTransitionKind.Fade, 12u32), (.Wipe, 1), (.Cut, 1)] {
+            let (kind, frames) = row
+            let cases: Vec<(bool, str, Vec<freemix.protocol.CommandPayload>)> = [
+                (true, "OverlayInput2Out", [vot_mix(2, .None, frames)]), (true, "OverlayInput2&Input=Logo", [vot_mix(2, .None, frames)]),
+                (true, "OverlayInput2Last", [vot_mix(2, .None, frames)]), (true, "OverlayInput2In&Input=Logo", []),
+                (true, "OverlayInput5In&Input=Logo", [vot_mix(5, .Some(3), frames)]), (true, "OverlayInput2Off", [vot_mix(2, .None, 1)]),
+                // It is fading out: the next press brings it back, and Off ends it.
+                (false, "OverlayInput2&Input=Logo", [vot_mix(2, .Some(3), frames)]), (false, "OverlayInput2In&Input=Logo", [vot_mix(2, .Some(3), frames)]),
+                (false, "OverlayInput2Out", []), (false, "OverlayInput2Off", [vot_mix(2, .None, 1)]), (false, "OverlayInput5Off", []),
+            ]
+            for c in cases {
+                AuthorityProbe.set_snapshot(vot_mix_show(kind, c.0))
+                let answer = response_body(http.call(http.Method.Get, "/api?Function=${c.1}&Mix=1", "Authorization: Bearer test-token"))
+                assert (kind, c.0, c.1, answer) == (kind, c.0, c.1, "OK")
+                assert (kind, c.0, c.1, vot_sent()) == (kind, c.0, c.1, c.2)
+            }
+        }
+    }
+}
+
 test "vmix overlay: a channel that is going off is brought back by a second press, In and Last, left alone by Out and cut by Off" {
     provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
         let back = [vot_set(2, .Some(3))].to_vec()
