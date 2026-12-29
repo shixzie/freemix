@@ -158,12 +158,13 @@ async function draw(){
     fail('unavailable');
   }catch(e){if(mine===turn){img.hidden=true;say(t('No connection.','Sin conexi\u00f3n.'));}}
 }
-// The server reads a long form only from somebody who is signed in, so ask before this page is left with one.
+// The server reads a form above 4096 bytes only from somebody who is signed in, so ask before this page is left with one.
+// A line break counts three here and is sent as six, so what counts less than half of that is short enough.
 let sure=false,asking=false;
 form.addEventListener('submit',async e=>{
   if(sure)return;
   const by=e.submitter;
-  if(new URLSearchParams(new FormData(form,by)).toString().length<4000)return;
+  if(new URLSearchParams(new FormData(form,by)).toString().length<2048)return;
   e.preventDefault();
   if(asking)return;
   asking=true;

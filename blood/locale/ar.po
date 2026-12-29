@@ -37987,9 +37987,9 @@ msgctxt "web.69ea1b4193b8"
 msgid "Nothing was sent. You are signed in as {role} now, and this was typed under another sign-in, perhaps by somebody else. Check it first."
 msgstr "لم يُرسل شيء. أنت الآن مسجّل الدخول بدور {role}، وقد كُتب هذا في تسجيل دخول آخر، وربما كتبه شخص آخر. راجعه أولًا."
 
-msgctxt "web.4343c39bb23c"
-msgid "The show changed before this was saved. Saving it now replaces the look that this input has now."
-msgstr "تغيّر العرض قبل حفظ هذا. حفظه الآن يستبدل المظهر الحالي لهذا المدخل."
+msgctxt "web.7531fba6cb22"
+msgid "The show may have changed since this was typed. Saving it now replaces the look that this input has now."
+msgstr "ربما تغيّر العرض منذ كتابة هذا. حفظه الآن يستبدل المظهر الحالي لهذا المدخل."
 
 msgctxt "web.f72eaea56244"
 msgid "Opens the sign-in beside this page. What is typed here stays."
@@ -37999,9 +37999,9 @@ msgctxt "web.25dbb07eb526"
 msgid "Shows this look in its form again once you have signed in. Saves nothing."
 msgstr "يعرض هذا المظهر في نموذجه من جديد بعد تسجيل الدخول. لا يحفظ شيئًا."
 
-msgctxt "web.4f6d8a7a9f49"
-msgid "This sign-in has ended. What you typed is still here. Sign in in a new tab."
-msgstr "انتهى تسجيل الدخول هذا. ما كتبته ما زال هنا. سجّل الدخول في علامة تبويب جديدة."
+msgctxt "web.d8f013727845"
+msgid "This sign-in has ended. What you typed is kept. Sign in in a new tab."
+msgstr "انتهى تسجيل الدخول هذا. ما كتبته محفوظ. سجّل الدخول في علامة تبويب جديدة."
 
 msgctxt "web.40ed93938817"
 msgid "This is another sign-in. Check what is typed here before you send it."
@@ -38010,3 +38010,7 @@ msgstr "هذا تسجيل دخول آخر. راجع المكتوب هنا قبل
 msgctxt "web.7f136da08bdb"
 msgid "This sign-in has ended. Nothing was sent. Sign in in a new tab, then press again. Your text stays here."
 msgstr "انتهى تسجيل الدخول هذا. لم يُرسل شيء. سجّل الدخول في علامة تبويب جديدة ثم اضغط مرة أخرى. يبقى نصك هنا."
+
+msgctxt "web.80c6e7caffee"
+msgid "Signed out"
+msgstr "انتهى تسجيل الدخول"

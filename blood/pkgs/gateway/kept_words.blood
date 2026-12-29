@@ -104,7 +104,7 @@ priv fn ended_form(path: str, query: str, form: str, es: bool, deck: bool) -> ht
         words = typed_section(es, title_words(sent))
         if input != 0 {
             there.push("&input=${input}")
-            on = title_draft(es, input, "", sent, tr(es, "Go on with these words", "Seguir con este texto"))
+            on = title_draft_form(es, input, "", sent, tr(es, "Go on with these words", "Seguir con este texto"))
         }
     } else if look_order(field(form, "op")) { on = look_carried(es, form) }
     let more = "${words}<p>${tr(es, "Sign in in a new tab and leave this page open. Nothing is sent by itself.", "Inicia sesión en una pestaña nueva y deja esta página abierta. Nada se envía por sí solo.")}</p>"
@@ -142,10 +142,12 @@ priv fn look_again(ctx: Context, caller: freemix.ingress.CallerContext, auth: Op
     let id = std.num.parse_u64(field(form, "input")) ?? 0
     if caller.role.allows_edit() && (try freemix.api.ControlApi.status(auth)) is .Ok(state) && rename_off(state, id).is_empty() {
         if saved_look(state, id) is .Some(saved) {
-            // Whoever saves after somebody else's change must have been told that there was one.
-            let revision = if status == 409 { "${state.revision}" } else { field(form, "revision") }
+            // Another edit, or another sign-in: the look may be somebody else's by now, and the number that the form
+            // carries may be of an earlier run of the server. So it is told, and the next press counts from now.
+            let older = status == 409 || status == 403
+            let revision = if older { "${state.revision}" } else { field(form, "revision") }
             let begin = "<form method='post' action='${esc(url("/action", es, false))}'>${hidden("csrf", ctx.csrf)}${hidden("page", "/inputs")}${hidden("live", field(form, "live"))}${hidden("revision", revision)}${hidden("input", "${id}")}"
-            let warned = if status == 409 { "<p>${tr(es, "The show changed before this was saved. Saving it now replaces the look that this input has now.", "La producción cambió antes de guardar esto. Si lo guardas ahora, reemplaza el aspecto que tiene ahora esta entrada.")}</p>" } else { "" }
+            let warned = if older { "<p>${tr(es, "The show may have changed since this was typed. Saving it now replaces the look that this input has now.", "La producción puede haber cambiado desde que se escribió esto. Si lo guardas ahora, reemplaza el aspecto que tiene ahora esta entrada.")}</p>" } else { "" }
             more = "<section id='again'><h2>${tr(es, "Look", "Aspecto")} · ${source(state, id)}</h2>${warned}${look_form(es, begin, look_typed(form, look_text(saved)))}</section>"
         }
     }

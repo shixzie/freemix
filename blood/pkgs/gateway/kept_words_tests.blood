@@ -24,13 +24,16 @@ test "web words: every order with a typed field gives it back when its sign-in h
         ("/mixer/action", "/mixer", "mixer-ceiling-set", "output-number=2&ceiling=-3", "Ceiling (dBTP): ${tkt_typed("-3")}", "Techo (dBTP): ${tkt_typed("-3")}"),
     ] {
         for (spanish, words) in [(false, en), (true, es)] {
-            let res = ended_form(path, "", "page=${page.replace("/", "%2F")}&op=${op}&${typed}", spanish, true)
+            // No secret comes back, whatever a form carries: only the fields that are named for the order do.
+            let secrets = "token=hush1&code=hush2&password=hush3&pin=hush4&csrf=hush5"
+            let res = ended_form(path, "", "page=${page.replace("/", "%2F")}&op=${op}&${typed}&${secrets}", spanish, true)
             let html = mix_read(res, spanish)
             std.test.assert_eq("${op}, status", res.status, 401u16)
             std.test.assert_eq("${op} in ${html}", html.contains("<p>${words}</p>") && !html.contains("<script>alert"), true)
             std.test.assert_eq("${op}, said", html.contains(if spanish { "<h1>Esta sesión ha terminado. No se envió nada.</h1>" } else { "<h1>This sign-in has ended. Nothing was sent.</h1>" }), true)
             // The way to sign in stands beside the words and leads to their page.
             std.test.assert_eq("${op}, link", html.contains("<a target='_blank' rel='noopener'") && html.contains(" href='${page}?lang=${if spanish { "es" } else { "en" }}&amp;live=0'"), true)
+            std.test.assert_eq("${op}, secrets", html.contains("hush"), false)
             std.test.assert_eq("${op}, orders", std.text.count(html, "name='op'"), 0u64)
         }
     }
@@ -39,7 +42,7 @@ test "web words: every order with a typed field gives it back when its sign-in h
         let html = mix_read(ended_form("/action", "", form, false, true))
         assert html.contains("Check your token or sign in again.") && !html.contains("This is what you typed")
     }
-    for path in ["/logout", "/room/do", "/desk/do", "/titles/preview"] { assert !holds_words(path, "op=rename&name=a") }
+    for path in ["/login", "/logout", "/room/do", "/desk/do", "/titles/preview"] { assert !holds_words(path, "op=rename&name=a") }
 }
 
 test "web words: a title outlasts its sign-in, and only a later press of Save sends it" {
@@ -100,14 +103,16 @@ test "web words: a form of an earlier sign-in is never carried out, and what it 
             assert server.call(post("/action", jar, "csrf=${key}&${now}&op=rename&input=${id}&name=a", "https://evil.test")).body_text()?.contains("Access denied")
 
             // A look comes back into its form, for whoever may save it.
-            let look = "${now}&op=input-look&input=${small}&opacity=77&crop-x=1&crop-y=2&crop-width=30&crop-height=40"
+            // Its number is an old one: the page carries the present one and says what a Save would replace.
+            let look = "page=%2Finputs&revision=0&op=input-look&input=${small}&opacity=77&crop-x=1&crop-y=2&crop-width=30&crop-height=40"
             assert !kw_answer(act(server, jar, key, look), 403).contains("value='input-look'")
             let second = extract(authenticate(server, "editor"), COOKIE)
             let page = kw_answer(act(server, second, key, look), 403)
             assert page.contains("You are signed in as Graphics now") && page.contains("name='opacity' type='number' min='0' max='255' required value='77'") && page.contains("value='input-look'")
             assert freemix.ingress.Authority.snapshot()?.inputs == before.inputs && freemix.ingress.Authority.snapshot()?.revision == before.revision
             let mine = csrf_value(server.call(get("/inputs", second)))
-            assert scrape(page, "csrf") == mine && scrape(page, "revision") == "${before.revision}"
+            assert scrape(page, "csrf") == mine && scrape(page, "revision") == "${before.revision}" && before.revision > 0
+            assert page.contains("The show may have changed since this was typed. Saving it now replaces the look that this input has now.")
             std.test.assert_eq("saved", act(server, second, mine, "${now}&op=input-look&input=${small}&${look_sent(page)}").status, 303u16)
             let saved = freemix.ingress.Authority.snapshot()?
             assert saved.inputs[saved.inputs.len() - 1].look is .Some(l) && l.opacity == .Some(77) && l.crop == .Some(freemix.protocol.WireLayerCrop { x: 1, y: 2, width: 30, height: 40 })
@@ -115,6 +120,7 @@ test "web words: a form of an earlier sign-in is never carried out, and what it 
             // Ended: the look waits in hidden fields behind a button that is no order.
             let ended = kw_answer(act(server, "", key, look), 401)
             assert ended.contains("value='input-look-review'") && ended.contains("<input type='hidden' name='crop-width' value='30'>") && ended.contains("Crop, Width: ${tkt_typed("30")}")
+            assert !ended.contains(key)
             for shown in [page, ended] { let _ = wg_check("kept words", shown) }
         } }
     }
@@ -165,7 +171,10 @@ test "web words: a page with a script waits beside its words instead of loading 
     // The page itself is not asked for meanwhile: each sign-in form that is served makes the one in the other tab useless.
     assert DESK_SCRIPT.contains("if(lapsed&&(await get('/titles/preview/state?id=0')).status===401)return;")
     assert std.text.count(DESK_SCRIPT, "location.reload()") == 2 && std.text.count(DESK_SCRIPT, "typing()") == 3
-    assert PREVIEW_SCRIPT.contains(".length<4000)return;") && SMALL_FORM_BYTES > 4_000
+    assert PREVIEW_SCRIPT.contains(".length<2048)return;") && SMALL_FORM_BYTES == 2 * 2_048
+    // Nobody reads the guests, their messages or the words before somebody has signed in, and no press blames the connection.
+    assert DESK_SCRIPT.contains("lapsed=true;root.hidden=true;") && DESK_SCRIPT.contains("fit(root,next);") && DESK_SCRIPT.contains("if(lapsed){lapsed=root.hidden=false;")
+    assert DESK_SCRIPT.contains("if(lapsed){ended();return;}\n  if(root.dataset.link==='wait')") && DESK_SCRIPT.contains(":lapsed?t('Signed out',")
     let ctx = Context { path: CLOCKS.clone(), es: false, live: false, csrf: "k", paired: true, deck: true, focus: 0, offset: 0, done: false }
     let html = mix_read(desk_shell(ctx, ""))
     assert html.contains(" id='again' hidden") && html.contains("href='/clocks?lang=en&amp;live=0'") && std.text.count(html, "rel='noopener'") == 1

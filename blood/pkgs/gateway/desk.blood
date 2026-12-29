@@ -122,12 +122,13 @@ function fit(old,now){
   if(mine)old.value=chosen;
   else if(field&&old.value!==now.value)old.value=now.value;
 }
-function live(on){root.dataset.link=on?'live':'wait';text($('link'),on?t('Live','En directo'):t('No connection','Sin conexi\u00f3n'));}
-// What is typed outlasts the sign-in: then this page is not loaded again, and waits for a sign-in beside it.
+function live(on){root.dataset.link=on?'live':'wait';text($('link'),on?t('Live','En directo'):lapsed?t('Signed out','Sesi\u00f3n terminada'):t('No connection','Sin conexi\u00f3n'));}
+// What is typed outlasts the sign-in: then this page is not loaded again, and waits for a sign-in beside it. Until
+// then it shows nothing of the show, no guest, no message and no word that was typed.
 const typing=()=>[...touched].some(n=>n.isConnected&&n.matches('input')&&n.value.trim()!=='');
 function ended(before){
-  lapsed=true;live(false);$('again').hidden=false;
-  say((before?before+' ':'')+t('This sign-in has ended. What you typed is still here. Sign in in a new tab.','Esta sesi\u00f3n ha terminado. Lo que escribiste sigue aqu\u00ed. Inicia sesi\u00f3n en una pesta\u00f1a nueva.'));
+  lapsed=true;root.hidden=true;live(false);$('again').hidden=false;
+  say((before?before+' ':'')+t('This sign-in has ended. What you typed is kept. Sign in in a new tab.','Esta sesi\u00f3n ha terminado. Lo que escribiste se conserva. Inicia sesi\u00f3n en una pesta\u00f1a nueva.'));
 }
 async function look(){
   // Not with the page itself: each sign-in form that is served makes the one in the other tab useless.
@@ -143,7 +144,7 @@ async function look(){
   if(f&&f!==document.activeElement&&f.isConnected)f.focus({preventScroll:true});
   for(const n of touched)if(!n.isConnected)touched.delete(n);
   heard=Date.now();live(true);root.dataset.round=++round;
-  if(lapsed){lapsed=false;$('again').hidden=true;say('');}
+  if(lapsed){lapsed=root.hidden=false;$('again').hidden=true;say('');}
   // The words may be somebody else's.
   if(root.dataset.key!==was&&typing())say(t('This is another sign-in. Check what is typed here before you send it.','Esta es otra sesi\u00f3n. Comprueba lo escrito aqu\u00ed antes de enviarlo.'));
 }
@@ -161,6 +162,7 @@ async function follow(){
 // least nine after the first answer. For the rest, whether it was done is on the page a moment later.
 async function press(b){
   if(b.getAttribute('aria-disabled')==='true'){say(b.title);return;}
+  if(lapsed){ended();return;}
   if(root.dataset.link==='wait'){say(t('No connection. Nothing was sent.','Sin conexi\u00f3n. No se envi\u00f3 nada.'));return;}
   const talk=b.dataset.op==='guest-say',pauses=[250,750];
   if(talk&&telling){say(t('The message before this one has no answer yet. This one was not sent.','El mensaje anterior a\u00fan no tiene respuesta. Este no se envi\u00f3.'));return;}
