@@ -165,7 +165,7 @@ priv fn sg_lives(port: u64, way_ms: u64, other_server: bool)
 
 // It judges only that pictures go on, not how large the buffer is or how a lost connection is reported.
 // Without a round trip is the hard case: with the buffer of an output that has another server, 5 of 8 runs of plain
-// FFmpeg with these options ended there, and with this one none of 20.
+// FFmpeg with these options ended there, and with this one none of 7. At 40 and 100 ms none of 13 did.
 test "srt live: a sender with the default latency survives 0.6 s without a network, near and far" {
     provide { NativeTestHost } { provide { freemix.process.Processes.Posix } {
         provide { freemix.live_sink.RecordDesk.Off, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), SrtFeeds.Live } {
