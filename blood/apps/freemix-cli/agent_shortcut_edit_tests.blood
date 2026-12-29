@@ -1,0 +1,31 @@
+namespace freemix_cli_main
+
+test "agent shortcut: one that writes into a title runs with needsEdit, both grants and an administrator's token" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let _ = agt_ok(aot_call("shortcuts.save", r#","shortcut":"7","create":true,"name":"Goal","enabled":true,"steps":["title:2:1:GOAL"]"#, 5, "edit")?)?
+        let rows = agt_ok(agt_call("shortcuts.list")?)?.get("items")?
+        let told = false
+        for i in 0..rows.len() { if agent_text(rows.at(i)?, "shortcut")? == "7" { told = agent_bool(rows.at(i)?, "needsEdit")? } }
+        assert told
+
+        // As before the session is an operator's, and now the refusal says what to do.
+        let refused = agt_err(aot_call("shortcuts.run", r#","shortcut":"7""#, 6, "automation,edit")?, "permission_denied")?
+        assert DtDaemon.role() == .Operator && agent_text(refused, "hint")?.contains("needsEdit: true")
+        // Without the second grant nothing is sent at all.
+        let before = DtDaemon.counts()
+        let bare = agt_err(aot_call("shortcuts.run", r#","shortcut":"7","needsEdit":true"#, 6, "automation")?, "grant_required")?
+        assert agent_text(bare, "message")?.contains("'edit'") && DtDaemon.counts() == before
+        let _ = agt_err(aot_call("shortcuts.run", r#","shortcut":"7","needsEdit":true"#, 6, "edit")?, "grant_required")?
+        assert DtDaemon.counts() == before && DtDaemon.revision() == 6
+
+        let _ = agt_ok(aot_call("shortcuts.run", r#","shortcut":"7","needsEdit":true"#, 6, "automation,edit")?)?
+        assert DtDaemon.role() == .Admin && DtDaemon.revision() == 7
+        // `false` is as good as nothing.
+        let _ = agt_err(aot_call("shortcuts.run", r#","shortcut":"7","needsEdit":false"#, 7, "automation,edit")?, "permission_denied")?
+        assert DtDaemon.role() == .Operator
+
+        DtDaemon.set(.Max(.Operator))
+        let weak = agt_err(aot_call("shortcuts.run", r#","shortcut":"7","needsEdit":true"#, 7, "automation,edit")?, "permission_denied")?
+        assert agent_text(weak, "message")?.contains("'admin' role") && DtDaemon.revision() == 7
+    }
+}

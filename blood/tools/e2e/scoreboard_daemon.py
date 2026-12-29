@@ -59,7 +59,7 @@ class Board(web_daemon.Daemon):
         raise Failed("%s %s: %r" % (method, key, why))
 
     def run_shortcut(self, shortcut, key, revision):
-        """The command line as an administrator: `agent call` runs shortcuts as an operator, who may not write into titles."""
+        """The command line as an administrator, who may write into titles."""
         r = subprocess.run([BIN + "/freemix-cli", "remote", "127.0.0.1:%d" % self.control, "shortcut", "run", str(shortcut), "--as-admin", "--key", key,
                             "--expect-revision", revision, "--json"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, env=self.env(FREEMIX_CONTROL_TOKEN=self.keys["admin"]))
         return r.returncode, json.loads(r.stdout)["revision"] if r.returncode == 0 else r.stderr
@@ -198,6 +198,9 @@ def run():
                     check("%d presses count %d" % (n, n), False, now)
                 landed = now[1] == 1000 + row
         check("row %d came onto the title among the presses, and %d presses count %d" % (row, n, n), True)
+    # An agent presses too. The shortcut writes into a title, so it says so and has both grants.
+    board.edit("shortcuts.run", {"shortcut": str(FREE), "needsEdit": True}, "automation,edit", "agent-press-1")
+    n += 1
     if WRONG == "count":
         board.press(FREE)
     last = 1000 + ROUNDS

@@ -106,6 +106,7 @@ project, the daemon or the access token. Only the operator can start it again wi
 - `--project ID` pins the show, using the ID from `show.get`. Every grant that allows changes needs it.
 - `--grant NAME[,NAME...]` allows one area each. There is no wildcard.
 - `--grant script:ID` allows running and stopping that one script, and not replacing it.
+- A shortcut that writes into a title needs the grants `automation` and `edit` and an administrator's access token.
 - The access token must also allow the role that a method needs. If not, the error is `permission_denied`.
 - A method without its grant fails with `grant_required`, and nothing is sent.
 - Every change has its own `retryKey`. A program leaves it out and the host makes one from the run and the number of the call; a single `agent call` must supply it. The same key with the same arguments returns the first receipt.

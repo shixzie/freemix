@@ -15,8 +15,9 @@ priv fn agent_operate_owns(path: str) -> bool {
 priv fn agent_operate_specs(mut out: Vec<AgentSpec>) {
     let shortcut = agent_param("shortcut", .Id, "Shortcut ID from shortcuts.list.")
     out.push(agent_spec("shortcuts.list", "Saved shortcuts (macros): ID, name, key, the kinds of their steps, and whether they need a selected input, editing or audio rights. Never the title text a step writes.", .Viewer, "inspect", false))
-    out.push(agent_spec("shortcuts.run", "Runs a saved shortcut now, as its key would. It can take inputs to air. Refused if it is off, or needs editing or audio rights that this role lacks.",
-        .Operator, "automation", true, [shortcut.clone(), agent_param("selected", .Id, "Input that the shortcut acts on, if shortcuts.list says needsSelection.", true)]))
+    out.push(agent_spec("shortcuts.run", "Runs a saved shortcut now, as its key would. It can take inputs to air. Refused if it is off. One that writes into a title or counts a score has needsEdit in shortcuts.list: send needsEdit true with it.",
+        .Operator, "automation", true, [shortcut.clone(), agent_param("selected", .Id, "Input that the shortcut acts on, if shortcuts.list says needsSelection.", true),
+            agent_param("needsEdit", .Flag, "True if shortcuts.list says needsEdit. It also takes the 'edit' launch grant and an administrator's access token.", true)]))
     out.push(agent_spec("shortcuts.save", "Creates a shortcut under an unused ID, or replaces the name, state and steps of a saved one; its key stays. It runs nothing.",
         .Graphics, "edit", true, [agent_param("shortcut", .Id, "Unused ID for a new shortcut, or the ID of a saved one."),
             agent_param("create", .Flag, "True for a new shortcut, false to replace a saved one."),

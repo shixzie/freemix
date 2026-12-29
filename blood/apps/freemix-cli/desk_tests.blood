@@ -117,7 +117,15 @@ priv fn DtState.command(mut s: DtState, c: freemix.protocol.CommandMessage) -> s
         s.race = false
         s.revision += 1
     }
-    let result: freemix.protocol.CommandResult = if c.payload is .Replay { .. } | .Reel { .. } && s.replay_no is .Some((word, text)) {
+    let barred = c.payload is .Shortcut { operation: .Invoke { shortcut, .. } } && !s.role.allows_edit() &&
+        freemix.control.shortcut_required_actions(s.show, shortcut).contains(.SetTitleFields)
+    let result: freemix.protocol.CommandResult = if barred {
+        .Rejected {
+            id: c.id.clone(), code: "forbidden", message: "caller role is not authorized for an action of this shortcut"
+            fields: [freemix.protocol.FieldIssue.new("shortcut", "permission_denied", "caller role is not authorized for an action of this shortcut")]
+            current_revision: s.revision, retryable: false, reason: .Some(.PermissionDenied)
+        }
+    } else if c.payload is .Replay { .. } | .Reel { .. } && s.replay_no is .Some((word, text)) {
         .Rejected {
             id: c.id.clone(), code: "conflict", message: text.clone(), fields: [freemix.protocol.FieldIssue.new("replay", word, text)]
             current_revision: s.revision, retryable: false, reason: .Some(.Conflict)
