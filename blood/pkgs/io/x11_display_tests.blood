@@ -665,3 +665,195 @@ test "hostile: 6000 damaged servers of a display output end the connection or li
     }
     hz_done(m, 200, 6_000)
 }
+
+/// A monitor of the tests about modes: its CRTC is 0x40 and its place, its output 0x60 and its place.
+priv struct XdtScreen { x: u32, width: u32, height: u32, mode: u32, offers: Vec<u32> = [], turned: u16 = 1, outputs: u16 = 1, scaled: u32 = 0, own: u32 = 0 }
+
+/// 1: 1920x1080 at 60. 2: the same at 59.94. 3: 1280x720 at 50. 4: 3840x2160 at 30. 5: like 1, interlaced. 6: like 3, with
+/// every line twice. 7: a mode without a clock.
+priv fn xdt_table() -> Vec<u8> {
+    let data: Vec<u8> = []
+    for (code, w, h, clock, flags) in [(1u32, 1920u32, 1080u32, 148_500_000u32, 0u32), (2, 1920, 1080, 148_351_648, 0), (3, 1280, 720, 74_250_000, 0),
+        (4, 3840, 2160, 297_000_000, 0), (5, 1920, 1080, 74_250_000, 0x10), (6, 1280, 720, 148_500_000, 0x20), (7, 800, 600, 0, 0)] {
+        let (across, down) = match code { 3 | 6 => (1980u32, 750u32), 4 => (4400, 2250), _ => (2200, 1125) }
+        for word in [code, h << 16 | w, clock, 0, across, 0, down, flags] { data.push_u32_le(word) }
+    }
+    data
+}
+
+/// The server tells of a change and answers every question. Its configuration has the time 9.
+priv fn xdt_screens(mut c: X11Display, rows: [XdtScreen]) fails { X11Fault } {
+    let event: Vec<u8> = Vec.filled(32, 0u8)
+    event[0] = 90
+    c.inbox.push_bytes(event)
+    c.advance()?
+    xdt_answer_screens(mut c, rows)?
+}
+
+priv fn xdt_answer_screens(mut c: X11Display, rows: [XdtScreen]) fails { X11Fault } {
+    let data: Vec<u8> = []
+    for i in 0..rows.len() {
+        for word in [300 + i.to_u32(), 1u32 << 16, rows[i].x, rows[i].height << 16 | rows[i].width, 600, 340, 0x60 + i.to_u32()] { data.push_u32_le(word) }
+    }
+    c.inbox.push_bytes(x11t_reply(0, c.sequence - 1, [6, rows.len().to_u32(), 0], data))
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [6, 9, 0, 7], xdt_table()))
+    c.advance()?
+    while !c.asked.is_empty() {
+        let (sequence, ask) = (c.asked[0].0, c.asked[0].1)
+        match ask {
+            .Name(i) => c.inbox.push_bytes(x11t_reply(0, sequence, [4], [('D'), 'P', '-', ('1') + i.to_u8()])),
+            .Output(i) => {
+                // The numbers of one CRTC stand before those of the modes.
+                let more: Vec<u8> = []
+                for word in [0u32, 0x40 + i.to_u32()] { more.push_u32_le(word) }
+                for code in rows[i].offers { more.push_u32_le(code) }
+                c.inbox.push_bytes(x11t_reply(0, sequence, [9, 0x40 + i.to_u32(), 0, 0, 1u32 << 16, rows[i].offers.len().to_u32()], more))
+            },
+            .Mode(i) => {
+                let s = rows[i]
+                let width = if s.scaled > 0 { s.scaled } else { s.width }
+                let place = if s.own > 0 { s.own } else { s.x }
+                c.inbox.push_bytes(x11t_reply(0, sequence, [9, place, s.height << 16 | width, s.mode, s.turned.to_u32(), s.outputs.to_u32()], []))
+            },
+            _ => c.inbox.push_bytes(x11t_reply(0, sequence, [], [])),
+        }
+        c.advance()?
+    }
+}
+
+priv fn xdt_first() -> XdtScreen { XdtScreen { x: 0, width: 1920, height: 1080, mode: 1, offers: [1, 2, 3, 4, 5, 6, 7, 2, 99] } }
+
+priv fn xdt_dp(i: u64) -> DisplayId { DisplayId { value: "x11:DP-${i + 1}" } }
+
+test "x11 modes: a display offers its own modes once, and only those that a mode's name can tell apart" {
+    let c = xdt_ready(true)?
+    xdt_screens(mut c, [xdt_first(), XdtScreen { x: 1920, width: 1280, height: 720, mode: 3, offers: [3, 1] }])?
+    let (hd, slow, small, large) = (DisplayMode.new(1920, 1080, 60_000), DisplayMode.new(1920, 1080, 59_940), DisplayMode.new(1280, 720, 50_000), DisplayMode.new(3840, 2160, 30_000))
+    assert c.displays[0].modes == [hd, slow, small, large].to_vec() && c.displays[0].current_mode == hd
+    assert c.displays[1].modes == [small, hd].to_vec() && c.displays[1].sets_modes && c.displays[1].fixed().is_none()
+    // An interlaced one that is set already is listed, as it is what the display has.
+    xdt_screens(mut c, [XdtScreen { mode: 5, offers: [3, 5], ..xdt_first() }])?
+    assert c.displays[0].modes == [hd, small].to_vec()
+}
+
+test "x11 modes: a display that is turned, scaled, shared or without a CRTC offers its own mode only and says why" {
+    let c = xdt_ready(true)?
+    let one = xdt_first()
+    for (screen, why) in [(XdtScreen { turned: 2, ..one.clone() }, DisplayModeNote.Rotated), (XdtScreen { turned: 17, ..one.clone() }, .Rotated),
+        (XdtScreen { scaled: 1536, ..one.clone() }, .Scaled), (XdtScreen { outputs: 2, ..one.clone() }, .Shared), (XdtScreen { own: 960, ..one.clone() }, .Shared)] {
+        xdt_screens(mut c, [screen])?
+        assert c.displays[0].fixed() == .Some(why) && c.displays[0].modes.len() == 1
+        assert c.turn(xdt_dp(0), DisplayMode.new(1280, 720, 50_000), 0, .None) == .Some(.Fixed) && c.settled()
+    }
+    // Two monitors in one place.
+    xdt_screens(mut c, [one.clone(), one.clone()])?
+    assert c.displays[0].fixed() == .Some(.Shared) && c.displays[1].fixed() == .Some(.Shared)
+    xdt_screens(mut c, [one])?
+    assert c.displays[0].fixed().is_none() && c.displays[0].modes.len() == 4
+}
+
+/// What the server gets with the answer about the size of the desktop.
+priv fn xdt_size(mut c: X11Display, w: u32, h: u32) -> Vec<(u8, u8, u64)> fails { X11Fault } {
+    c.outbox.clear()
+    c.inbox.push_bytes(x11t_reply(24, c.sequence, [0x50f, 0, h << 16 | w], []))
+    c.advance()?
+    xdt_requests(c.outbox)
+}
+
+test "x11 modes: a mode is set once with the server's own numbers, and the monitors are read again before it counts" {
+    let c = xdt_ready(true)?
+    xdt_screens(mut c, [xdt_first(), XdtScreen { x: 1920, width: 1280, height: 720, mode: 3, offers: [3] }])?
+    c.fresh = false
+    c.outbox.clear()
+    let small = DisplayMode.new(1280, 720, 50_000)
+    assert c.code(xdt_dp(0)) == 1 && c.turn(xdt_dp(0), small, 0, .None).is_none() && c.turning() && !c.settled()
+    // GetGeometry of the root window.
+    assert xdt_requests(c.outbox) == [(14u8, 0u8, 8u64)].to_vec() && std.bytes.load_u32_le(c.outbox, 4) == 0x50f
+    // Smaller: the desktop keeps its size. The CRTC, now, the time of the configuration, the place, the mode, not turned, the output.
+    assert xdt_size(mut c, 3200, 1080)? == [(XDT_RANDR, 21u8, 32u64)].to_vec()
+    assert xdt_words(c.outbox, 4, 7) == [0x40u32, 0, 9, 0, 3, 1, 0x60].to_vec()
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [10], []))
+    c.advance()?
+    assert c.switched == .Some(X11Switched { id: xdt_dp(0), mode: small, result: .Done }) && !c.turning() && !c.settled() && !c.fresh
+    xdt_answer_screens(mut c, [XdtScreen { width: 1280, height: 720, mode: 3, ..xdt_first() }])?
+    assert c.settled() && c.fresh && c.displays[0].current_mode == small
+}
+
+test "x11 modes: a mode that would reach over the display beside it, or that is not offered, is not asked for" {
+    let c = xdt_ready(true)?
+    let right = XdtScreen { x: 1920, width: 1920, height: 1080, mode: 1, offers: [1, 4] }
+    xdt_screens(mut c, [xdt_first(), right])?
+    c.outbox.clear()
+    let large = DisplayMode.new(3840, 2160, 30_000)
+    assert c.turn(xdt_dp(0), large, 0, .None) == .Some(.Beside)
+    assert c.turn(xdt_dp(1), DisplayMode.new(1280, 720, 50_000), 0, .None) == .Some(.Absent)
+    assert c.turn(xdt_dp(7), large, 0, .None) == .Some(.Fixed)
+    assert c.outbox.is_empty() && c.settled()
+    // The one on the right has room, once the desktop is larger: 5760 x 2160, as many millimetres to a pixel as before.
+    assert c.turn(xdt_dp(1), large, 0, .None).is_none()
+    assert xdt_size(mut c, 3840, 1080)? == [(XDT_RANDR, 7u8, 20u64), (XDT_RANDR, 21, 32)].to_vec()
+    assert xdt_words(c.outbox, 4, 4) == [0x50fu32, 2160u32 << 16 | 5760, 1440, 540].to_vec()
+    assert xdt_words(c.outbox, 24, 7) == [0x41u32, 0, 9, 1920, 4, 1, 0x61].to_vec()
+    c.inbox.push_bytes(x11t_reply(0, c.sequence, [10], []))
+    c.advance()?
+    assert c.switched is .Some(s) && s.room == .Some(X11Room { from: (3840, 1080), to: (5760, 2160) })
+}
+
+test "x11 modes: a refusal gives the desktop its size back, a late question is told apart, and the connection lives" {
+    let c = xdt_ready(true)?
+    let large = DisplayMode.new(3840, 2160, 30_000)
+    for (detail, wrong, want, scans) in [(3u8, false, X11Turned.Refused, false), (0, true, .Refused, false), (1, false, .Stale, true), (2, false, .Stale, true)] {
+        xdt_screens(mut c, [xdt_first()])?
+        assert c.turn(xdt_dp(0), large, 0, .None).is_none()
+        let _ = xdt_size(mut c, 1920, 1080)?
+        // The larger desktop is refused as well in the second round.
+        if wrong { c.inbox.push_bytes(x11t_error(8, c.sequence - 1)); c.inbox.push_bytes(x11t_error(8, c.sequence)) }
+        else { c.inbox.push_bytes(x11t_reply(detail, c.sequence, [10], [])) }
+        c.outbox.clear()
+        c.advance()?
+        assert c.switched is .Some(s) && s.result == want && s.room.is_none()
+        let sent = xdt_requests(c.outbox)
+        assert sent[0..2].to_vec() == [(XDT_RANDR, 7u8, 20u64), (43, 0, 4)].to_vec() && c.scanning == scans
+        assert std.bytes.load_u32_le(c.outbox, 8) == 1080u32 << 16 | 1920
+        // The question behind the size, and then the monitors, if they are read.
+        c.inbox.push_bytes(x11t_reply(0, if scans { c.sequence - 2 } else { c.sequence }, [], []))
+        c.advance()?
+        if scans { xdt_answer_screens(mut c, [xdt_first()])? }
+        assert c.settled() && c.asked.is_empty()
+    }
+    // The monitors change between the two questions: nothing is asked with an old time.
+    assert c.turn(xdt_dp(0), large, 0, .None).is_none()
+    let size = c.sequence
+    let event: Vec<u8> = Vec.filled(32, 0u8)
+    event[0] = 90
+    c.inbox.push_bytes(event)
+    c.outbox.clear()
+    c.inbox.push_bytes(x11t_reply(24, size, [0x50f, 0, 1080u32 << 16 | 1920], []))
+    c.advance()?
+    assert c.switched is .Some(late) && late.result == .Stale && xdt_requests(c.outbox) == [(XDT_RANDR, 42u8, 12u64), (XDT_RANDR, 25, 8)].to_vec()
+}
+
+test "x11 modes: the way back takes the very mode, also an interlaced one, and gives back a desktop that is still ours" {
+    let c = xdt_ready(true)?
+    let (own, room) = (DisplayMode.new(1920, 1080, 60_000), X11Room { from: (1920, 1080), to: (3840, 2160) })
+    for (sides, after) in [((3840u32, 2160u32), [(XDT_RANDR, 7u8, 20u64), (43, 0, 4)].to_vec()), ((4000, 2160), Vec<(u8, u8, u64)>.new())] {
+        xdt_screens(mut c, [XdtScreen { width: 3840, height: 2160, mode: 4, ..xdt_first() }])?
+        assert c.turn(xdt_dp(0), own, 5, .Some(room)).is_none()
+        assert xdt_size(mut c, sides.0, sides.1)? == [(XDT_RANDR, 21u8, 32u64)].to_vec() && std.bytes.load_u32_le(c.outbox, 20) == 5
+        c.outbox.clear()
+        c.inbox.push_bytes(x11t_reply(0, c.sequence, [10], []))
+        c.advance()?
+        let sent = xdt_requests(c.outbox)
+        assert sent[0..sent.len() - 2].to_vec() == after
+        if !after.is_empty() {
+            assert std.bytes.load_u32_le(c.outbox, 8) == 1080u32 << 16 | 1920
+            c.inbox.push_bytes(x11t_reply(0, c.sequence - 2, [], []))
+            c.advance()?
+        }
+        xdt_answer_screens(mut c, [XdtScreen { mode: 5, ..xdt_first() }])?
+        assert c.settled()
+    }
+    // Without its number an interlaced mode is not taken for the usual one.
+    xdt_screens(mut c, [XdtScreen { width: 3840, height: 2160, mode: 4, offers: [3, 5], ..xdt_first() }])?
+    assert c.turn(xdt_dp(0), own, 0, .None) == .Some(.Absent)
+}

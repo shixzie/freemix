@@ -760,3 +760,63 @@ test "fake display inventory connects disconnects and fails" {
     inv.replace([d1, d2])
     assert inv.enumerate()?.len() == 2
 }
+
+test "display modes: of two rates less than 1 Hz from the wish the nearer one is taken, whichever is set" {
+    let (even, film, half) = (DisplayMode.new(1920, 1080, 60_000), DisplayMode.new(1920, 1080, 59_940), DisplayMode.new(1920, 1080, 30_000))
+    for now in [even, film, half] {
+        let d = DisplayInfo.new(DisplayId { value: "a" }, "A", now)
+        d.modes = [now, half, film, even]
+        assert d.supports(DisplayMode.new(1920, 1080, 60_000)) == .Some(even) && d.supports(DisplayMode.new(1920, 1080, 59_900)) == .Some(film)
+        // Without a rate the current one is good enough.
+        assert d.supports(DisplayMode.new(1920, 1080, 0)) == .Some(now) && d.supports(DisplayMode.new(1920, 1080, 50_000)).is_none()
+    }
+    let one = DisplayInfo.new(DisplayId { value: "a" }, "A", film)
+    assert one.supports(even) == .Some(film) && one.fixed() == .Some(.Fixed)
+    assert film.words() == "1920x1080 at 59.94 Hz" && even.words() == "1920x1080 at 60 Hz" && DisplayMode.new(800, 600, 0).words() == "800x600"
+    assert DisplayMode.new(800, 600, 60_052).words() == "800x600 at 60.05 Hz"
+}
+
+/// What the output on that display gets for its wish.
+priv fn look(shown: DisplayInfo, wish: ModeRequest) -> ActiveDisplay {
+    let config = DisplayOutputConfig.program_on(DisplaySelector.Id { id: shown.id.clone() })
+    config.mode = wish
+    let t = DisplayOutputTracker.empty(false)
+    let _ = t.configure(0, .Some(config))
+    let _ = t.reconcile([shown.clone()])
+    if t.state(0) is .Some(state) && state.active() is .Some(active) { return active.clone() }
+    ActiveDisplay { id: DisplayId { value: "none" }, name: "", x: 0, y: 0, mode: DisplayMode.new(0, 0, 0), mode_fallback: false, hdr: .Sdr }
+}
+
+test "display modes: a stage that sets modes is believed about the current one, and the reason stands beside a fallback" {
+    let (large, small) = (DisplayMode.new(3840, 2160, 60_000), DisplayMode.new(1920, 1080, 50_000))
+    let d = DisplayInfo.new(DisplayId { value: "a" }, "A", large)
+    d.sets_modes = true
+    d.modes = [large, small]
+    // Asked for, and not there yet.
+    let first = look(d, .Exact { mode: small })
+    assert first.wanted == .Some(small) && first.mode == large && first.mode_fallback && first.mode_note.is_none()
+    for why in [DisplayModeNote.Beside, .Refused, .Changed] {
+        d.note = .Some(why)
+        let left = look(d, .Exact { mode: small })
+        assert left.mode_note == .Some(why) && left.mode_fallback && left.mode == large
+    }
+    // A word about a mode that holds does not stand beside one that does not, and the other way round.
+    d.note = .Some(.Set)
+    d.before = .Some(large)
+    assert look(d, .Exact { mode: small }).mode_note.is_none()
+    d.current_mode = small
+    let set = look(d, .Exact { mode: small })
+    assert set.mode == small && !set.mode_fallback && set.mode_note == .Some(.Set) && set.mode_before == .Some(large)
+    d.note = .Some(.Refused)
+    let met = look(d, .Exact { mode: small })
+    assert met.mode_note.is_none() && met.mode_before.is_none() && !met.mode_fallback
+    // An output that takes the display as it is has nothing to say and wants nothing.
+    let plain = look(d, .Current)
+    assert plain.wanted.is_none() && plain.mode_note.is_none() && !plain.mode_fallback
+    // Not offered: because of the display, or because of the wish.
+    assert look(d, .Exact { mode: DisplayMode.new(800, 600, 60_000) }).mode_note == .Some(.Absent)
+    d.note = .Some(.Rotated)
+    d.modes = [small]
+    let turned = look(d, .Exact { mode: large })
+    assert turned.mode_note == .Some(.Rotated) && turned.wanted.is_none() && look(d, .Exact { mode: small }).mode_note.is_none()
+}

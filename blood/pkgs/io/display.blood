@@ -75,9 +75,68 @@ pub fn DisplayMode.matches(m: DisplayMode, other: DisplayMode) -> bool {
     diff < 1_000
 }
 
+/// How far the rates are apart. A rate that is not known fits any.
+priv fn DisplayMode.away(m: DisplayMode, other: DisplayMode) -> u64 {
+    let (a, b) = (m.refresh_millihertz, other.refresh_millihertz)
+    if a == 0 || b == 0 { 0 } else if a > b { a - b } else { b - a }
+}
+
 pub fn DisplayMode.format(m: DisplayMode) -> str {
     "${m.width}x${m.height}@${m.refresh_millihertz}"
 }
+
+/// For the log: "1920x1080 at 59.94 Hz".
+pub fn DisplayMode.words(m: DisplayMode) -> str {
+    if m.refresh_millihertz == 0 { return "${m.width}x${m.height}" }
+    let hundredths = (m.refresh_millihertz + 5) / 10
+    let rest = hundredths % 100
+    let rate = if rest == 0 { "${hundredths / 100}" } else { "${hundredths / 100}.${rest / 10}${rest % 10}" }
+    "${m.width}x${m.height} at ${rate} Hz"
+}
+
+/// What there is to say about the mode of a display that an output fills.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DisplayModeNote {
+    /// FreeMix set it, and knows the mode before it.
+    Set
+    /// The display had it when the output took it. An earlier run may have left it there, so the mode before FreeMix is
+    /// not known.
+    Found
+    /// The display does not offer the wish.
+    Absent
+    /// The wish would reach over the display beside it.
+    Beside
+    Refused
+    /// Somebody else changed the mode during the show.
+    Changed
+    /// These four say why a display offers no other mode: turned, scaled, a part or a mirror of another one, or no way
+    /// to ask for it.
+    Rotated
+    Scaled
+    Shared
+    Fixed
+}
+
+pub fn DisplayModeNote.as_str(n: DisplayModeNote) -> str {
+    match n {
+        .Set => "set",
+        .Found => "found",
+        .Absent => "absent",
+        .Beside => "beside",
+        .Refused => "refused",
+        .Changed => "changed",
+        .Rotated => "rotated",
+        .Scaled => "scaled",
+        .Shared => "shared",
+        .Fixed => "fixed",
+    }
+}
+
+/// The wish is met.
+priv fn DisplayModeNote.holds(n: DisplayModeNote) -> bool { n == .Set || n == .Found }
+
+/// The display offers no other mode.
+priv fn DisplayModeNote.fixes(n: DisplayModeNote) -> bool { n == .Rotated || n == .Scaled || n == .Shared || n == .Fixed }
 
 priv fn display_parse_refresh(text: str) -> Option<u64> {
     if text.len() == 0 { return .None }
@@ -564,6 +623,12 @@ pub struct DisplayInfo {
     pub current_mode: DisplayMode
     pub modes: Vec<DisplayMode>
     pub hdr: HdrCapability
+    /// The stage sets modes itself, and `current_mode` is what the display really has. Without it a mode of the list
+    /// counts as set.
+    pub sets_modes: bool = false
+    /// Why there is one mode only, or what became of the last wish, and the mode before FreeMix set this one.
+    pub note: Option<DisplayModeNote> = .None
+    pub before: Option<DisplayMode> = .None
 }
 
 pub fn DisplayInfo.new(id: DisplayId, name: str, current_mode: DisplayMode) -> DisplayInfo {
@@ -578,12 +643,45 @@ pub fn DisplayInfo.new(id: DisplayId, name: str, current_mode: DisplayMode) -> D
     }
 }
 
+/// The mode of that size with the nearest rate, less than 1 Hz away. The current one goes before an equal one.
 pub fn DisplayInfo.supports(info: DisplayInfo, mode: DisplayMode) -> Option<DisplayMode> {
-    if info.current_mode.matches(mode) { return .Some(info.current_mode) }
+    let best: Option<DisplayMode> = if info.current_mode.matches(mode) { .Some(info.current_mode) } else { .None }
     for known in info.modes {
-        if known.matches(mode) { return .Some(known) }
+        if !known.matches(mode) { continue }
+        if best is .Some(b) && b.away(mode) <= known.away(mode) { continue }
+        best = .Some(known)
     }
+    best
+}
+
+/// Why the display offers no other mode.
+pub fn DisplayInfo.fixed(info: DisplayInfo) -> Option<DisplayModeNote> {
+    if info.note is .Some(n) && n.fixes() { return .Some(n) }
+    if !info.sets_modes && info.modes.len() <= 1 { return .Some(.Fixed) }
     .None
+}
+
+/// What an output gets for its wish.
+priv struct ModeAnswer {
+    mode: DisplayMode
+    fallback: bool = false
+    wanted: Option<DisplayMode> = .None
+    note: Option<DisplayModeNote> = .None
+    before: Option<DisplayMode> = .None
+}
+
+priv fn DisplayInfo.answer(info: DisplayInfo, request: ModeRequest) -> ModeAnswer {
+    let now = info.current_mode
+    let .Exact { mode: requested } = request else { return ModeAnswer { mode: now } }
+    let .Some(wanted) = info.supports(requested) else {
+        let why = info.fixed() ?? .Absent
+        return ModeAnswer { mode: now, fallback: true, note: .Some(why) }
+    }
+    if !info.sets_modes { return ModeAnswer { mode: wanted } }
+    let met = wanted == now
+    // Between a change and the word about it the two do not fit together for a moment.
+    let note: Option<DisplayModeNote> = if info.note is .Some(n) && n.holds() == met && !(met && n.fixes()) { .Some(n) } else { .None }
+    ModeAnswer { mode: now, fallback: !met, wanted: .Some(wanted), note, before: if note == .Some(.Set) { info.before } else { .None } }
 }
 
 pub fn sort_displays(displays: Vec<DisplayInfo>) -> Vec<DisplayInfo> {
@@ -606,6 +704,11 @@ pub struct ActiveDisplay {
     pub mode: DisplayMode
     pub mode_fallback: bool
     pub hdr: HdrState
+    /// The mode that the stage has to set, if the output wants another than the current one or insists on that.
+    pub wanted: Option<DisplayMode> = .None
+    pub mode_note: Option<DisplayModeNote> = .None
+    /// With `.Set`, the mode before it.
+    pub mode_before: Option<DisplayMode> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -886,15 +989,7 @@ pub fn DisplayOutputTracker.reconcile(
                         id: display.id.clone(),
                         name: display.name.clone(),
                     })
-                    let resolved_mode: (DisplayMode, bool) = match tracked.config.mode {
-                        .Current => (display.current_mode, false),
-                        .Exact { mode: requested } => {
-                            match display.supports(requested) {
-                                .Some(m) => (m, false),
-                                .None => (display.current_mode, true),
-                            }
-                        }
-                    }
+                    let answer = display.answer(tracked.config.mode)
                     let hdr = HdrState.resolve(
                         tracked.config.hdr,
                         display.hdr,
@@ -905,9 +1000,12 @@ pub fn DisplayOutputTracker.reconcile(
                         name: display.name.clone(),
                         x: display.x,
                         y: display.y,
-                        mode: resolved_mode.0,
-                        mode_fallback: resolved_mode.1,
+                        mode: answer.mode,
+                        mode_fallback: answer.fallback,
                         hdr,
+                        wanted: answer.wanted,
+                        mode_note: answer.note,
+                        mode_before: answer.before,
                     })
                 }
             }

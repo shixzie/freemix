@@ -17,6 +17,8 @@ priv const X11_MOST_SOCKETS: u64 = 8
 /// 8192 x 4320, the largest picture that a display takes today, in any shape: a wall of 15360 x 2160 fits too. Each output
 /// holds two pictures of its display's size, so a server that lies about it must not decide how much memory that is.
 pub const X11_MOST_PIXELS: u64 = 35_389_440
+/// As many modes of one display as an inventory on the wire may have.
+priv const X11_MOST_MODES: u64 = 128
 priv const X11_KEYS_AND_BUTTONS: u32 = 0x204f
 
 @derive(Copy, Eq, Show)
@@ -44,6 +46,10 @@ priv enum X11DisplayAsk {
     /// The segment that was offered.
     Attach(u32)
     Detach
+    /// The size of the desktop, before a mode is set; a new size for it, which has no answer unless it is refused; the mode.
+    Size
+    Room
+    Turn
     Drawn(u64)
     /// Nothing but the sign that everything before it was done.
     Quiet
@@ -66,6 +72,53 @@ priv struct X11Monitor {
     label: str = ""
     refresh: u64 = 0
     identity: Option<X11Identity> = .None
+    /// What shows it, the modes that it offers and the one it has, by the server's numbers.
+    crtc: u32 = 0
+    offers: Vec<u32> = []
+    code: u32 = 0
+    /// Why its mode is left alone.
+    fixed: Option<DisplayModeNote> = .Some(.Fixed)
+}
+
+priv struct X11Mode {
+    code: u32
+    mode: DisplayMode
+    /// Neither interlaced nor with every line twice: `DisplayMode` cannot tell those from the usual ones.
+    plain: bool
+}
+
+/// The desktop became larger for a mode: its sides before and since.
+@derive(Copy, Eq, Show)
+pub struct X11Room { pub from: (u64, u64), pub to: (u64, u64) }
+
+@derive(Copy, Eq, Show)
+pub enum X11Turned {
+    Done
+    Refused
+    /// The server has news about the monitors that this side did not know. They are being read.
+    Stale
+}
+
+/// What became of `turn`.
+@derive(Eq, Show)
+pub struct X11Switched {
+    pub id: DisplayId
+    pub mode: DisplayMode
+    pub result: X11Turned
+    pub room: Option<X11Room> = .None
+}
+
+priv struct X11Switch {
+    id: DisplayId
+    crtc: u32
+    output: u32
+    x: u64
+    y: u64
+    mode: DisplayMode
+    code: u32
+    /// Give this back afterwards.
+    room: Option<X11Room>
+    grown: Option<X11Room> = .None
 }
 
 /// What a monitor says about itself in its EDID.
@@ -128,12 +181,19 @@ pub struct X11Display {
     pub faces: Vec<X11Face> = []
     /// Sockets whose cable is out and whose monitor is listed all the same, each with one that shows the same area.
     pub kept: Vec<(str, str)> = []
+    /// Set with the answer to `turn`. The reader clears it.
+    pub switched: Option<X11Switched> = .None
+    switch: Option<X11Switch> = .None
+    /// The displays whose mode can change, each with its place in `monitors`.
+    lines: Vec<(DisplayId, u64)> = []
     present: Vec<X11Known> = []
     /// Windows that are gone. Errors about them are expected.
     retired: Vec<u32> = []
     screen: u64
     root: u32 = 0
     whole: X11Rect = X11Rect { x: 0, y: 0, width: 0, height: 0 }
+    /// The sides of the desktop in millimetres, as large as `whole`.
+    span: (u64, u64) = (0, 0)
     /// The most bytes of one request.
     most: u64 = 0
     base: u32 = 0
@@ -152,7 +212,7 @@ pub struct X11Display {
     scanning: bool = false
     dirty: bool = false
     monitors: Vec<X11Monitor> = []
-    modes: Vec<(u32, u64)> = []
+    modes: Vec<X11Mode> = []
     /// The last answer about the monitors, to compare the next one with.
     seen: Vec<u8> = []
     stamp: u32 = 0
@@ -231,6 +291,7 @@ priv fn X11Display.begin(mut c: X11Display, size: u64) fails { X11Fault } {
     let at = x11_screen_at(c.inbox[0..size], c.screen)?
     c.root = std.bytes.load_u32_le(c.inbox, at)
     c.whole = X11Rect { x: 0, y: 0, width: std.bytes.load_u16_le(c.inbox, at + 20).to_u64(), height: std.bytes.load_u16_le(c.inbox, at + 22).to_u64() }
+    c.span = (std.bytes.load_u16_le(c.inbox, at + 24).to_u64(), std.bytes.load_u16_le(c.inbox, at + 26).to_u64())
     c.base = std.bytes.load_u32_le(c.inbox, 12)
     c.room = std.bytes.load_u32_le(c.inbox, 16)
     c.most = std.bytes.load_u16_le(c.inbox, 26).to_u64() * 4
@@ -301,10 +362,10 @@ priv fn X11Display.answer(mut c: X11Display, wrong: bool, size: u64) fails { X11
     }
     let ask = c.asked[place].1
     for i in 0..place {
-        // Only these two go well without a word.
+        // Only these go well without a word.
         match c.asked[i].1 {
             .Attach(segment) => c.settle(segment, .Ready),
-            .Detach => (),
+            .Detach | .Room => (),
             _ => fail X11Fault.Malformed,
         }
     }
@@ -349,6 +410,10 @@ priv fn X11Display.answer(mut c: X11Display, wrong: bool, size: u64) fails { X11
         // It was never attached.
         .Detach => if !wrong { fail X11Fault.Malformed },
         .Quiet => if wrong { fail X11Fault.Unsupported },
+        .Size => c.make_room(wrong),
+        // The mode that needs the room is refused too, and says so.
+        .Room => if !wrong { fail X11Fault.Malformed },
+        .Turn => c.end_turn(if wrong { 3 } else { c.inbox[1] }),
         .Drawn(w) => {
             if wrong || c.windows[w].pending == 0 { fail X11Fault.Unsupported }
             c.windows[w].pending -= 1
@@ -397,7 +462,7 @@ priv fn X11Display.scanned(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, s
             let at = 32 + (std.bytes.load_u16_le(c.inbox, 16).to_u64() + std.bytes.load_u16_le(c.inbox, 18).to_u64()) * 4
             let count = std.bytes.load_u16_le(c.inbox, 20).to_u64()
             if at + count * 32 > size { fail X11Fault.Malformed }
-            for i in 0..count { c.modes.push((std.bytes.load_u32_le(c.inbox, at + i * 32), x11_refresh(c.inbox[at + i * 32..at + i * 32 + 32]))) }
+            for i in 0..count { c.modes.push(x11_mode(c.inbox[at + i * 32..at + i * 32 + 32])) }
             for i in 0..c.monitors.len() {
                 c.ask_words(.Name(i), 17, 0, [c.monitors[i].atom])
                 if c.monitors[i].output == 0 { continue }
@@ -415,6 +480,8 @@ priv fn X11Display.scanned(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, s
         .Output(i) => if !wrong {
             c.monitors[i].faceless = c.count_cable(i)
             let crtc = std.bytes.load_u32_le(c.inbox, 12)
+            c.monitors[i].crtc = crtc
+            c.monitors[i].offers = x11_offers(c.inbox[0..size])
             if crtc != 0 { c.ask_words(.Mode(i), c.randr, 20, [crtc, c.stamp]) }
         },
         .Mirror(i) => if !wrong { let _ = c.count_cable(i) },
@@ -425,7 +492,9 @@ priv fn X11Display.scanned(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, s
         },
         .Mode(i) => if !wrong {
             let mode = std.bytes.load_u32_le(c.inbox, 20)
-            for (id, refresh) in c.modes { if id == mode { c.monitors[i].refresh = refresh } }
+            for one in c.modes { if one.code == mode { c.monitors[i].refresh = one.mode.refresh_millihertz } }
+            c.monitors[i].code = mode
+            c.monitors[i].fixed = c.pinned(i, mode)
         },
         _ => fail X11Fault.Malformed,
     }
@@ -507,6 +576,132 @@ priv fn X11Display.event(mut c: X11Display) {
     for w in 0..X11_WINDOWS { if c.windows[w].id == window && window != 0 { c.windows[w].covered = c.inbox[8] != 0 } }
 }
 
+priv fn x11_mode(b: [u8]) -> X11Mode {
+    let mode = DisplayMode.new(std.bytes.load_u16_le(b, 4).to_u64(), std.bytes.load_u16_le(b, 6).to_u64(), x11_refresh(b))
+    X11Mode { code: std.bytes.load_u32_le(b, 0), mode,
+        plain: std.bytes.load_u32_le(b, 28) & 0x30 == 0 && mode.is_valid() && mode.refresh_millihertz != 0 }
+}
+
+// The modes of an output: behind 36 bytes and the numbers of its CRTCs. None from an answer that does not hold them.
+priv fn x11_offers(b: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if b.len() < 36 { return out }
+    let at = 36 + std.bytes.load_u16_le(b, 26).to_u64() * 4
+    let count = std.bytes.load_u16_le(b, 28).to_u64()
+    if at + count * 4 > b.len() { return out }
+    for i in 0..count { out.push(std.bytes.load_u32_le(b, at + i * 4)) }
+    out
+}
+
+// Why that monitor keeps its mode, from the answer about its CRTC. A monitor that somebody has made up from a part of the
+// screen, or from several outputs, has another place than its CRTC.
+priv fn X11Display.pinned(c: X11Display, i: u64, code: u32) -> Option<DisplayModeNote> {
+    let own = X11Rect { x: x11_short(c.inbox, 12), y: x11_short(c.inbox, 14),
+        width: std.bytes.load_u16_le(c.inbox, 16).to_u64(), height: std.bytes.load_u16_le(c.inbox, 18).to_u64() }
+    if c.monitors[i].sockets != 1 || std.bytes.load_u16_le(c.inbox, 28) != 1 { return .Some(.Shared) }
+    if std.bytes.load_u16_le(c.inbox, 24) != 1 { return .Some(.Rotated) }
+    if !(c.modes.any { one => one.code == code && one.mode.width == own.width && one.mode.height == own.height }) { return .Some(.Scaled) }
+    if own != c.monitors[i].rect { .Some(.Shared) } else { .None }
+}
+
+// The current mode, and then in the server's order, which has the monitor's own choice first.
+priv fn X11Display.offered(c: X11Display, i: u64, now: DisplayMode) -> Vec<DisplayMode> {
+    let out: Vec<DisplayMode> = [now]
+    for code in c.monitors[i].offers {
+        for one in c.modes {
+            if one.code != code || !one.plain || one.mode.width * one.mode.height > X11_MOST_PIXELS || out.contains(one.mode) { continue }
+            if out.len() < X11_MOST_MODES { out.push(one.mode) }
+        }
+    }
+    out
+}
+
+/// The monitors are read and no mode is on its way: `displays` is how it stands.
+pub fn X11Display.settled(c: X11Display) -> bool { c.stage == .Ready && !c.scanning && c.switch.is_none() }
+
+/// A mode is on its way. The server may stand still while the monitor changes.
+pub fn X11Display.turning(c: X11Display) -> bool { c.switch.is_some() }
+
+/// The server's number of the mode that a display has now, for the way back to it. 0 if it is not known.
+pub fn X11Display.code(c: X11Display, id: DisplayId) -> u32 {
+    for (own, at) in c.lines { if own == id { return c.monitors[at].code } }
+    0
+}
+
+/// Asks for a mode of `displays`, or for the one with that number. `switched` has the answer; the monitors are read again
+/// before `settled`. Or says at once why it does not ask. Call it only when `settled`. `room` is given back with it.
+pub fn X11Display.turn(mut c: X11Display, id: DisplayId, mode: DisplayMode, code: u32, room: Option<X11Room>) -> Option<DisplayModeNote> {
+    let place: Option<u64> = .None
+    for (own, at) in c.lines { if own == id { place = .Some(at) } }
+    let .Some(i) = place else { return .Some(.Fixed) }
+    let old = c.monitors[i].rect
+    if old.x < 0 || old.y < 0 { return .Some(.Fixed) }
+    // The other displays stay where they are. Below a smaller mode a gap stays, too.
+    let next = X11Rect { width: mode.width, height: mode.height, ..old }
+    if c.monitors.any({ m => m.rect != old && m.rect.meets(next) }) { return .Some(.Beside) }
+    let number = 0u32
+    for one in c.modes {
+        if one.mode != mode || !c.monitors[i].offers.contains(one.code) { continue }
+        if one.code == code || number == 0 && one.plain { number = one.code }
+    }
+    if number == 0 { return .Some(.Absent) }
+    // Not if another monitor stands in it by now.
+    let back = if room is .Some(r) && !(c.monitors.any { m => m.rect != old && !m.rect.within(r.from) }) && next.within(r.from) { room } else { .None }
+    c.switch = .Some(X11Switch { id: id.clone(), crtc: c.monitors[i].crtc, output: c.monitors[i].output, x: old.x.to_u64(), y: old.y.to_u64(),
+        mode, code: number, room: back })
+    c.ask_words(.Size, 14, 0, [c.root])
+    .None
+}
+
+priv fn X11Rect.within(r: X11Rect, sides: (u64, u64)) -> bool {
+    r.x + r.width.to_i64() <= sides.0.to_i64() && r.y + r.height.to_i64() <= sides.1.to_i64()
+}
+
+// The answer about the desktop's size. A mode that reaches over its edge needs a larger one first.
+priv fn X11Display.make_room(mut c: X11Display, wrong: bool) {
+    let .Some(s) = c.switch.take() else { return }
+    let have = (std.bytes.load_u16_le(c.inbox, 16).to_u64(), std.bytes.load_u16_le(c.inbox, 18).to_u64())
+    let step = s
+    if wrong || c.scanning {
+        c.switched = .Some(X11Switched { id: step.id.clone(), mode: step.mode, result: if wrong { .Refused } else { .Stale } })
+        return
+    }
+    // The desktop was made larger or smaller by somebody else: it is no longer ours to give back.
+    if step.room is .Some(r) && r.to != have { step.room = .None }
+    let need = (std.num.max<u64>(have.0, step.x + step.mode.width), std.num.max<u64>(have.1, step.y + step.mode.height))
+    if need != have {
+        step.grown = .Some(X11Room { from: have, to: need })
+        c.resize(need)
+    }
+    // As the monitors were at `stamp`; not turned; the one output.
+    c.ask_words(.Turn, c.randr, 21, [step.crtc, 0, c.stamp, step.x.to_u32() | step.y.to_u32() << 16, step.code, 1, step.output])
+    c.switch = .Some(move step)
+}
+
+priv fn X11Display.end_turn(mut c: X11Display, status: u8) {
+    let .Some(s) = c.switch.take() else { return }
+    // 1 and 2: the times are not those of the server.
+    let result: X11Turned = if status == 0 { .Done } else if status < 3 { .Stale } else { .Refused }
+    let give = if result == .Done { s.room } else { s.grown }
+    if give is .Some(r) {
+        c.resize(r.from)
+        // A question that is always answered: by then a refusal has come.
+        c.ask_words(.Quiet, 43, 0, [])
+    }
+    c.switched = .Some(X11Switched { id: s.id.clone(), mode: s.mode, result, room: if result == .Done { s.grown } else { .None } })
+    if result != .Refused { c.scan() }
+}
+
+priv fn X11Display.resize(mut c: X11Display, sides: (u64, u64)) {
+    let (w, h) = sides
+    c.ask_words(.Room, c.randr, 7, [c.root, w.to_u32() | h.to_u32() << 16, x11_span(w, c.whole.width, c.span.0), x11_span(h, c.whole.height, c.span.1)])
+}
+
+// Millimetres, with as many to a pixel as before, or 96 pixels to an inch.
+priv fn x11_span(pixels: u64, whole: u64, span: u64) -> u32 {
+    std.num.max<u64>(1, if whole == 0 || span == 0 { pixels * 254 / 960 } else { pixels * span / whole }).to_u32()
+}
+
 // Thousandths of a hertz from the clock and the raster with its blanking. 0 if the server does not say.
 priv fn x11_refresh(b: [u8]) -> u64 {
     let raster = std.bytes.load_u16_le(b, 16).to_u64() * std.bytes.load_u16_le(b, 24).to_u64()
@@ -585,6 +780,7 @@ priv fn X11Display.inventory(mut c: X11Display) -> Vec<DisplayInfo> {
         ids[i] = id
     }
     c.present = []
+    c.lines = []
     c.vast = .None
     let out: Vec<DisplayInfo> = []
     for i in 0..ids.len() {
@@ -605,6 +801,13 @@ priv fn X11Display.inventory(mut c: X11Display) -> Vec<DisplayInfo> {
         let info = DisplayInfo.new(DisplayId { value: id }, name, mode)
         info.x = rect.x
         info.y = rect.y
+        info.sets_modes = true
+        info.note = c.monitors[i].fixed
+        for j in 0..c.monitors.len() { if j != i && c.monitors[j].rect.meets(rect) { info.note = .Some(.Shared) } }
+        if info.note.is_none() {
+            info.modes = c.offered(i, mode)
+            c.lines.push((info.id.clone(), i))
+        }
         out.push(info)
     }
     out
