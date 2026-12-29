@@ -17,6 +17,8 @@ priv fn kc_start(role: freemix.protocol.Role) -> OutputSession needs { freemix.c
     near.look = .Some(freemix.protocol.WireInputLook { camera: .Some(.At { pan: 10, tilt: -20, zoom: .Some(30) }) })
     let wide = es_input(4)
     wide.shows = .Some(camera)
+    // The daemon sends a look with every virtual input, and Studio knows one by it.
+    wide.look = .Some(freemix.protocol.WireInputLook { opacity: .Some(255) })
     data.inputs = [es_input(1), es_input(2), near, wide]
     let s = OutputSession.new("run1")
     s.scrub = false
@@ -149,10 +151,18 @@ test "camera keys session: a USB camera's own way ends for the next key, and wha
         let s = kc_start(.Admin)?
         assert s.act(kc_ask("camera left 300 2", .Down(1))?, 10)
         kc_status(mut s, 8, 11, false, .Ready, true, true)?
-        assert kc_order()?.command == kc_stop()
+        let first = kc_order()?
+        assert first.command == kc_stop()
         kc_status(mut s, 9, 12)?
-        assert kc_order()?.command == kc_push(9, 1, -300, 500)
-        assert s.act(kc_ask("camera left 300 2", .Up(1))?, 13) && kc_order()?.command == kc_stop()
+        let push = kc_order()?
+        assert push.command == kc_push(9, 1, -300, 500)
+        assert s.act(kc_ask("camera left 300 2", .Up(1))?, 13)
+        let stop = kc_order()?
+        assert stop.command == kc_stop() && ks_none()
+        // Until each has its answer, the session is busy with them.
+        for id in [first.request_id, push.request_id, stop.request_id] { kc_yes(id)? }
+        s.step(target()?, 14)
+        assert !s.camera_keys_busy(14)
         let cases: [(str, freemix.protocol.PtzFault, str); 2] = [("camera home 2", .Invalid, "no home position"), ("camera recall 1 2", .Slot, "no presets")]
         for (text, fault, words) in cases {
             assert s.act(kc_ask(text)?, 100)
@@ -217,7 +227,8 @@ test "camera keys session: what cannot be done is said, and nothing is sent" {
             assert s.view().tone == .Warn && s.view().note.contains("not sent")
         }
         s = kc_start(.Operator)?
-        for (text, why) in [("camera go 4", "keeps no camera position"), ("camera store 2", "only a virtual input"), ("camera left 300 9", "camera left 300 9")] {
+        // To keep a position is an edit, which this role may not make.
+        for (text, why) in [("camera go 4", "keeps no camera position"), ("camera store 4", "edit_project"), ("camera left 300 9", "camera left 300 9")] {
             assert !s.act(kc_ask(text, .Down(1))?, 10) && ks_none() && s.view().tone == .Warn && s.view().note.contains(why)
         }
         // An input without a camera is found out by the desk's list.
@@ -234,6 +245,8 @@ test "camera keys session: what cannot be done is said, and nothing is sent" {
             if !s.camera_keys_busy(now) { break }
         }
         assert now <= 2_600 && ks_none() && s.view().note.contains("not ready in time")
+        s = kc_start(.Admin)?
+        assert !s.act(kc_ask("camera store 2")?, 10) && ks_none() && s.view().tone == .Warn && s.view().note.contains("only a virtual input")
     }
 }
 
