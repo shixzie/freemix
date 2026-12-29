@@ -3,6 +3,7 @@ Package {
     name: "freemix.sip"
     deps: [
         Dep { name: "freemix.types" }
+        Dep { name: "freemix.audio", caps: [.Fs] }
         Dep { name: "freemix.network", caps: [.Fs] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]

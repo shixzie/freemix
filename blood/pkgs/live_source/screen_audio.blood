@@ -5,6 +5,7 @@ namespace freemix.live_source
 priv struct ScreenAudio {
     held: Vec<f32> = []
     clock: DeviceClock = DeviceClock {}
+    reader: freemix.audio.SoundReader = freemix.audio.SoundReader.new()
 }
 
 priv fn bound_screen_audio(mut q: ScreenAudio) {
@@ -45,6 +46,8 @@ priv fn mix_screen_pcm(mut q: ScreenAudio, n: u64, p: ClockPull, mut block: Scre
     let queued = std.mem.take(mut q.held)
     if p.taken * 2 < queued.len() { q.held = queued[p.taken * 2..].to_vec() }
     if p.got == 0 { return }
+    let level = p.step == ONE && p.phase % ONE == 0
+    if level { pass_sound(mut q.reader, queued[p.phase / ONE * 2..], 2, p.got) }
     if p.got == n && !p.back && p.step == ONE && p.phase == 0 && block.audio.is_none() {
         // Hand over the first tap's samples directly. Only its reserve
         // stays in the queue. Other taps can sum into this same block.
@@ -52,14 +55,17 @@ priv fn mix_screen_pcm(mut q: ScreenAudio, n: u64, p: ClockPull, mut block: Scre
         block.audio = .Some(move queued)
         return
     }
-    let own: Vec<f32> = Vec.with_capacity(p.got * 2)
-    if p.step == ONE && p.phase % ONE == 0 {
+    let own: Vec<f32> = Vec.filled(p.got * 2, 0.0f32)
+    if level {
         let begin = p.phase / ONE * 2
-        for i in 0..p.got * 2 { own.push(queued[begin + i]) }
+        for i in 0..p.got * 2 { own[i] = queued[begin + i] }
     } else {
-        for frame in 0..p.got {
-            let (at, frac) = clock_point(p, frame, 2)
-            for c in 0..2u64 { own.push(clock_blend(queued[at + c], queued[at + c + 2], frac)) }
+        let need = freemix.audio.sound_needed(p.phase, p.step, p.got, queued.len() / 2)
+        for c in 0..2u64 {
+            q.reader.open(c)
+            for i in 0..need { q.reader.put(queued[i * 2 + c]) }
+            q.reader.read(p.phase, p.step, p.got, mut own, c, 2)
+            q.reader.keep(c, p.taken)
         }
     }
     if p.back { soften(mut own, 2, p.got, false) }
@@ -71,6 +77,7 @@ priv fn mix_screen_pcm(mut q: ScreenAudio, n: u64, p: ClockPull, mut block: Scre
 
 priv fn screen_audio(mut q: ScreenAudio, n: u64, mut block: ScreenBlock) {
     let fill = q.held.len() / 2
+    if !q.clock.primed { q.reader.forget() }
     if capture_pull(mut q.clock, n, fill, TAP_LEAD) is .Some(p) { mix_screen_pcm(mut q, n, p, mut block) }
     note_screen_clock(mut block, q)
 }

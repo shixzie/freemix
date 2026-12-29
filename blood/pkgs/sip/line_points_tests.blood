@@ -1,0 +1,26 @@
+namespace freemix.sip
+
+/// A tone at the telephone's 8 kHz, half of full scale, `place` samples after its start.
+priv fn lpt_tone(hz: f64, place: f64) -> f64 { std.f64.sin(std.f64.PI * 2.0 * hz * place / 8_000.0) * 0.5 }
+
+test "line points: a caller hears the same tone when a frame takes a sample more or less" {
+    for hz in [1_000.0f64, 3_000.0] {
+        let media = SipMedia { codec: .Pcmu, kind: 0, at: tk_at(1).with_port(6_000), digits: .None, sends: true, hears: true, keys: 0 }
+        let l = SipLine.new(media, tk_at(1), [5u8; 32][..], 0)
+        for i in 0..1_000u64 { l.back.push(lpt_tone(hz, i.to_f64()).to_f32()) }
+        let at = 0u64
+        // So much waits that two frames take one more, then three are in step, then too little waits.
+        for (n, count) in [(0u64, 161u64), (1, 161), (2, 160), (3, 160), (4, 160), (5, 159)] {
+            let frame = line_frame(mut l)
+            assert frame.len() == 160 && l.back.len() == 1_000 - at - count
+            for i in 0..160u64 {
+                let place = at.to_f64() + (i * count).to_f64() / 160.0
+                let off = std.f64.abs(frame[i].to_f64() - lpt_tone(hz, place))
+                // A straight line from sample to sample is off by 0.29 at 3 kHz. Before the first frame there was nothing.
+                assert off < if n == 0 { 0.003 } else { 0.000_6 }
+                if count == 160 { assert frame[i] == lpt_tone(hz, place).to_f32() }
+            }
+            at += count
+        }
+    }
+}

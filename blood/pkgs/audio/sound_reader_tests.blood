@@ -1,0 +1,152 @@
+namespace freemix.audio
+
+// What a source sounds like whose clock or rate is not the show's. The figures
+// are of the reader with its table of 33 rows and the way straight between
+// them. With the nearest row alone the rest at 16 kHz would be -34 dB, and -52 dB
+// with 256 rows: neither passes here.
+
+/// One channel of `sound`, all of it read in pulls of `sizes` samples.
+priv fn reader_run(sound: [f32], step: u64, sizes: [u64]) -> Vec<f32> {
+    let r = SoundReader.new()
+    let all: Vec<f32> = []
+    let (at, phase) = (0u64, 0u64)
+    for n in sizes {
+        let out = Vec.filled(n, 0.0f32)
+        r.open(0)
+        for i in at..at + sound_needed(phase, step, n, sound.len() - at) { r.put(sound[i]) }
+        r.read(phase, step, n, mut out)
+        let end = phase + step * n
+        r.keep(0, end / PHASE_ONE)
+        at += end / PHASE_ONE
+        phase = end % PHASE_ONE
+        for v in out { all.push(v) }
+    }
+    all
+}
+
+test "sound reader: a level stays to the bit, a ramp stays straight, and pulls of any length give the same sound" {
+    let step = PHASE_ONE * 147 / 160
+    let level = reader_run(Vec.filled(600, 0.3f32), step, [100, 1, 7, 392])
+    for v in level { assert v == 0.3 }
+    let ramp: Vec<f32> = Vec.with_capacity(600)
+    for i in 0..600u64 { ramp.push(i.to_f32() / 1_024.0) }
+    let read = reader_run(ramp, step, [500])
+    // The first few look back to where nothing was.
+    for i in 9..500u64 { assert std.f64.abs(read[i].to_f64() * 1_024.0 - (i * step).to_f64() / PHASE_ONE.to_f64()) < 0.001 }
+    let seed: u64 = 3
+    let noise: Vec<f32> = Vec.with_capacity(600)
+    for _ in 0..600u64 {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+        noise.push(((seed >> 40).to_f64() / 8_388_608.0 - 1.0).to_f32())
+    }
+    let whole = reader_run(noise, step, [500])
+    assert whole != reader_run(noise, PHASE_ONE, [500])
+    for sizes in [[1u64, 2, 497], [3, 5, 492], [160, 160, 180], [7, 8, 485]] { assert reader_run(noise, step, sizes) == whole }
+}
+
+test "sound reader: the end of a queue counts as going on, and a sample that is no number is silence" {
+    // Four samples wait. The places between the third and the fourth can be read, as on a straight line.
+    let r = SoundReader.new()
+    let out = Vec.filled(4, 0.0f32)
+    r.open(0)
+    for v in [0.5f32, 0.5, 0.5, 0.5] { r.put(v) }
+    r.read(PHASE_ONE * 2 + 1, PHASE_ONE / 4, 4, mut out)
+    for v in out { assert v == 0.5 }
+    let clean = Vec.filled(40, 0.25f32)
+    clean[20] = 0.0
+    for bits in [0x7fc0_0000u32, 0x7f80_0000, 0xff80_0000] {
+        let odd = clean.clone()
+        odd[20] = std.f32.from_bits(bits)
+        assert reader_run(odd, PHASE_ONE * 9 / 10, [30]) == reader_run(clean, PHASE_ONE * 9 / 10, [30])
+    }
+}
+
+test "sound reader: two channels side by side do not hear each other" {
+    let r = SoundReader.new()
+    let out = Vec.filled(200, 9.0f32)
+    for pull in 0..3u64 {
+        for c in 0..2u64 {
+            r.open(c)
+            for _ in 0..120 { r.put(if c == 0 { 0.5 } else { -0.25 }) }
+            r.read(PHASE_ONE / 3, PHASE_ONE, 100, mut out, c, 2)
+            r.keep(c, 100)
+        }
+        for i in 0..100u64 { assert out[2 * i] == 0.5 && out[2 * i + 1] == -0.25 }
+    }
+    // Forgotten, the first sample stands for what was before it.
+    r.forget()
+    r.open(0)
+    for _ in 0..120 { r.put(1.0) }
+    r.read(PHASE_ONE / 3, PHASE_ONE, 100, mut out)
+    assert out[0] == 1.0
+}
+
+test "sound reader: a source at 44.1, 88.2 or 176.4 kHz keeps 10 and 16 kHz and gets no distortion" {
+    for (hz, rest) in [(1_000u64, -81.0f64), (5_000, -72.5), (10_000, -69.0), (16_000, -60.0)] {
+        let r = read_tone(synced(hz, 44_100, 0)?, hz, 48_000)
+        assert near(r.gain_db, 0.0, 0.02) && r.rest_db <= rest
+    }
+    for rate in [88_200u64, 176_400] {
+        for hz in [1_000u64, 10_000, 16_000, 20_000] {
+            let r = read_tone(synced(hz, rate, 0)?, hz, 48_000)
+            assert near(r.gain_db, 0.0, 0.01) && r.rest_db <= -65.0
+        }
+    }
+}
+
+test "sound reader: a clock 100 ppm off does not make the treble come and go" {
+    for hz in [10_000u64, 16_000] {
+        let s = SourceSyncState.new(source_sync_default_config(48_000, 48_000), 1)?
+        let out = Vec.filled(480, 0.0f32)
+        let _ = s.push_block(tone_block(hz, 48_000, 0, 544))
+        let made = 544u64
+        let (least, most) = (1.0e9f64, 0.0f64)
+        // 20 seconds for the loop to settle, then 4, in which the place walks past 19 samples.
+        for n in 1..=2_400u64 {
+            let due = 544 + n * 480_048 / 1_000
+            let _ = s.push_block(tone_block(hz, 48_000, made, due - made))
+            made = due
+            assert !s.pull_block(mut out).fell_short()
+            if n <= 2_000 { continue }
+            let power = 0.0f64
+            for v in out { power += v.to_f64() * v.to_f64() }
+            least = std.f64.min(least, power)
+            most = std.f64.max(most, power)
+        }
+        assert std.i64.abs(s.correction_ppm() - 100) <= 10
+        // A straight line goes down by 2 dB at 10 kHz and 6 dB at 16 kHz.
+        assert level_db(least / 60.0) > -0.05 && level_db(most / 60.0) < 0.05
+    }
+}
+
+test "sound reader: what is heard is where the queue says that it is, so nothing is later than before" {
+    // Each sample says its own number. The first of a pull lies at the end of what came less the fill, and the phase
+    // after it: OMT, nodes and microphones reckon the time of their sound so.
+    for rate in [44_100u64, 48_000, 88_200] {
+        for ppm in [-100i64, 100] {
+            let c = source_sync_default_config(rate, 48_000)
+            c.target_fill_frames = 2_000
+            c.max_fill_frames = 8_000
+            let s = SourceSyncState.new(c, 1)?
+            let out = Vec.filled(480, 0.0f32)
+            // The filter of a faster source rounds this ramp by up to an eighth of a sample. It holds 29 of them.
+            let by = if s.band.half > 0 { 0.25f64 } else { 0.05 }
+            let made = 0u64
+            for n in 1..=300u64 {
+                let due = 2_000 + (n * 480 * rate).to_i64() * (1_000_000 + ppm) / 48_000_000_000
+                let block: Vec<f32> = Vec.with_capacity(due.to_u64() - made)
+                for i in made..due.to_u64() { block.push(i.to_f32() / 1_048_576.0) }
+                let _ = s.push_block(block)
+                made = due.to_u64()
+                let place = (made - s.fill_frames()).to_f64() + s.phase_q24.to_f64() / PHASE_ONE.to_f64()
+                let r = s.pull_block(mut out)
+                assert !r.fell_short()
+                // The first pull rises from silence.
+                if n > 1 { assert std.f64.abs(out[0].to_f64() * 1_048_576.0 - place) < by }
+                let next = (made - s.fill_frames()).to_f64() + s.phase_q24.to_f64() / PHASE_ONE.to_f64()
+                let step = (next - place) / 480.0
+                if n > 1 { assert std.f64.abs(out[479].to_f64() * 1_048_576.0 - next + step) < by }
+            }
+        }
+    }
+}

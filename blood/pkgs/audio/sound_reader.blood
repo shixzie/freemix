@@ -1,0 +1,176 @@
+namespace freemix.audio
+
+// The one reader of sound between two samples.
+//
+// A queue whose clock is not the show's, or whose rate is another, is read at places that lie between its samples. A
+// straight line from one sample to the next takes 2 dB at 10 kHz and 6 dB at 16 kHz in the middle between them and nothing
+// on them, so the treble came and went as the place moved, and at 44.1 kHz there was distortion as well. This reader
+// weighs 16 samples, 8 on each side: a sinc under a Kaiser window (beta 6). By calculation it changes no tone up to
+// 16 kHz by more than 0.02 dB, and what it adds is at least 60 dB below the tone. At 20 kHz it takes 0.7 dB at the most
+// from sound at 48 kHz and 1.6 dB from sound at 44.1.
+//
+// It adds no delay. The place that is read stays the one that the clock says; only samples around it are looked at. The
+// 7 before it are kept when they leave the queue. Of the 8 after it, those that have not come yet count as equal to the
+// newest, so a queue can be read as far as with a straight line and runs dry no earlier.
+//
+// Silence, a steady level and a place on a sample come out to the bit, and a straight ramp stays straight.
+
+/// Samples before the place that take part, and samples after it.
+pub const SOUND_BEHIND: u64 = 7
+pub const SOUND_AHEAD: u64 = 8
+priv const SOUND_POINTS: u64 = 16
+/// The table has this many places between two samples. Between two of its rows the weights go straight over.
+priv const SOUND_ROW: u64 = PHASE_ONE / 32
+
+/// The weights for the places 0/32 to 32/32, the oldest sample first. Each row has the sum 1 and no first moment. Written
+/// out, so that every machine reads the same bits.
+priv const SOUND_WEIGHTS: [f32; 528] = [
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    -0.000286077382, 0.000833891798, -0.0018539544, 0.00370620796, -0.00684145, 0.0128528327, -0.0288998373, 0.998408377,
+    0.0309311766, -0.0134069053, 0.00710699661, -0.00385668152, 0.00194100791, -0.000882051303, 0.000308882067, -6.23983287e-05,
+    -0.00054788898, 0.00161244138, -0.00360737066, 0.00722923083, -0.0133627858, 0.0250530522, -0.0556752719, 0.993526936,
+    0.0637846589, -0.0272602569, 0.0144201657, -0.00782832596, 0.00395403057, -0.00180410629, 0.000638761965, -0.00013327667,
+    -0.000784012489, 0.00233028806, -0.00524666719, 0.0105408533, -0.0195119549, 0.036511831, -0.0802455693, 0.985385478,
+    0.0984313786, -0.0414437763, 0.0218730289, -0.0118783405, 0.00602072105, -0.00275800889, 0.000987071078, -0.000212330749,
+    -0.000993433525, 0.00298302853, -0.00676003471, 0.0136160925, -0.0252424125, 0.047150597, -0.102546982, 0.974033773,
+    0.134727076, -0.0558332577, 0.029395178, -0.0159678906, 0.00812131166, -0.00373481354, 0.00135082332, -0.000299082603,
+    -0.0011755341, 0.00356721669, -0.00813748688, 0.016433334, -0.0305133946, 0.0569013581, -0.122532874, 0.959541321,
+    0.172513142, -0.0702973828, 0.0369128287, -0.0200562291, 0.0102347778, -0.00472484948, 0.00172662688, -0.0003928761,
+    -0.0013300773, 0.0040803561, -0.00937089231, 0.0189744271, -0.0352901071, 0.0657069534, -0.140173718, 0.941996694,
+    0.2116175, -0.0846986026, 0.0443494543, -0.0241010394, 0.0123390136, -0.00571779674, 0.00211070315, -0.000492874766,
+    -0.00145718723, 0.00452087866, -0.0104539813, 0.0212247483, -0.0395438634, 0.073521167, -0.155456945, 0.921506882,
+    0.251855701, -0.0988941193, 0.0516264513, -0.0280588362, 0.0144110294, -0.00670277653, 0.00249891123, -0.000598062703,
+    -0.00155732606, 0.00488811405, -0.0113823358, 0.0231732037, -0.0432521403, 0.0803087428, -0.168386668, 0.898196518,
+    0.29303205, -0.112736925, 0.0586638339, -0.0318853594, 0.0164271742, -0.00766844628, 0.00288677891, -0.000707248109,
+    -0.0016312676, 0.00518225227, -0.0121533554, 0.0248122271, -0.0463985913, 0.0860453472, -0.178983271, 0.872206986,
+    0.334940881, -0.126076892, 0.0653810054, -0.0355360173, 0.0183633659, -0.00860310905, 0.00326953898, -0.000819069915,
+    -0.00168006797, 0.005404294, -0.0127662094, 0.026137704, -0.0489729866, 0.0907173678, -0.187282875, 0.843695045,
+    0.377367795, -0.138761938, 0.0716975108, -0.0389663279, 0.0201953314, -0.00949483179, 0.00364217348, -0.000932007271,
+    -0.00170503499, 0.00555599807, -0.0132217677, 0.0271488987, -0.0509710982, 0.0943216756, -0.193336666, 0.812832117,
+    0.420091271, -0.150639236, 0.0775338635, -0.0421323925, 0.0218988769, -0.0103315692, 0.00399946095, -0.00104439212,
+    -0.00170769496, 0.00563981943, -0.0135225207, 0.0278483201, -0.0523945242, 0.0968652591, -0.197210222, 0.77980262,
+    0.462883979, -0.161556408, 0.0828123242, -0.0449913703, 0.0234501492, -0.0111012943, 0.00433603115, -0.00115442509,
+    -0.00168975943, 0.00565884449, -0.0136724766, 0.0282415729, -0.0532504655, 0.09836483, -0.198982567, 0.744802654,
+    0.505514383, -0.171362847, 0.0874577835, -0.0475019589, 0.024825912, -0.011792141, 0.00464642514, -0.00126019318,
+    -0.00165309059, 0.00561671983, -0.0136770597, 0.0283371806, -0.0535514615, 0.0988463089, -0.198745266, 0.708038747,
+    0.547748446, -0.179910958, 0.0913985372, -0.0496248715, 0.0260038227, -0.0123925423, 0.00492515741, -0.00135969196,
+    -0.00159966701, 0.00551758008, -0.0135429818, 0.0281463787, -0.0533150695, 0.0983442515, -0.196601421, 0.669726253,
+    0.589350998, -0.187057421, 0.0945671499, -0.0513233319, 0.0269627217, -0.0128913783, 0.00516678393, -0.00145084888,
+    -0.00153154973, 0.00536597334, -0.0132781202, 0.0276828986, -0.052563522, 0.0969012305, -0.192664534, 0.630087614,
+    0.630087614, -0.192664534, 0.0969012305, -0.052563522, 0.0276828986, -0.0132781202, 0.00536597334, -0.00153154973,
+    -0.00145084888, 0.00516678393, -0.0128913783, 0.0269627217, -0.0513233319, 0.0945671499, -0.187057421, 0.589350998,
+    0.669726253, -0.196601421, 0.0983442515, -0.0533150695, 0.0281463787, -0.0135429818, 0.00551758008, -0.00159966701,
+    -0.00135969196, 0.00492515741, -0.0123925423, 0.0260038227, -0.0496248715, 0.0913985372, -0.179910958, 0.547748446,
+    0.708038747, -0.198745266, 0.0988463089, -0.0535514615, 0.0283371806, -0.0136770597, 0.00561671983, -0.00165309059,
+    -0.00126019318, 0.00464642514, -0.011792141, 0.024825912, -0.0475019589, 0.0874577835, -0.171362847, 0.505514383,
+    0.744802654, -0.198982567, 0.09836483, -0.0532504655, 0.0282415729, -0.0136724766, 0.00565884449, -0.00168975943,
+    -0.00115442509, 0.00433603115, -0.0111012943, 0.0234501492, -0.0449913703, 0.0828123242, -0.161556408, 0.462883979,
+    0.77980262, -0.197210222, 0.0968652591, -0.0523945242, 0.0278483201, -0.0135225207, 0.00563981943, -0.00170769496,
+    -0.00104439212, 0.00399946095, -0.0103315692, 0.0218988769, -0.0421323925, 0.0775338635, -0.150639236, 0.420091271,
+    0.812832117, -0.193336666, 0.0943216756, -0.0509710982, 0.0271488987, -0.0132217677, 0.00555599807, -0.00170503499,
+    -0.000932007271, 0.00364217348, -0.00949483179, 0.0201953314, -0.0389663279, 0.0716975108, -0.138761938, 0.377367795,
+    0.843695045, -0.187282875, 0.0907173678, -0.0489729866, 0.026137704, -0.0127662094, 0.005404294, -0.00168006797,
+    -0.000819069915, 0.00326953898, -0.00860310905, 0.0183633659, -0.0355360173, 0.0653810054, -0.126076892, 0.334940881,
+    0.872206986, -0.178983271, 0.0860453472, -0.0463985913, 0.0248122271, -0.0121533554, 0.00518225227, -0.0016312676,
+    -0.000707248109, 0.00288677891, -0.00766844628, 0.0164271742, -0.0318853594, 0.0586638339, -0.112736925, 0.29303205,
+    0.898196518, -0.168386668, 0.0803087428, -0.0432521403, 0.0231732037, -0.0113823358, 0.00488811405, -0.00155732606,
+    -0.000598062703, 0.00249891123, -0.00670277653, 0.0144110294, -0.0280588362, 0.0516264513, -0.0988941193, 0.251855701,
+    0.921506882, -0.155456945, 0.073521167, -0.0395438634, 0.0212247483, -0.0104539813, 0.00452087866, -0.00145718723,
+    -0.000492874766, 0.00211070315, -0.00571779674, 0.0123390136, -0.0241010394, 0.0443494543, -0.0846986026, 0.2116175,
+    0.941996694, -0.140173718, 0.0657069534, -0.0352901071, 0.0189744271, -0.00937089231, 0.0040803561, -0.0013300773,
+    -0.0003928761, 0.00172662688, -0.00472484948, 0.0102347778, -0.0200562291, 0.0369128287, -0.0702973828, 0.172513142,
+    0.959541321, -0.122532874, 0.0569013581, -0.0305133946, 0.016433334, -0.00813748688, 0.00356721669, -0.0011755341,
+    -0.000299082603, 0.00135082332, -0.00373481354, 0.00812131166, -0.0159678906, 0.029395178, -0.0558332577, 0.134727076,
+    0.974033773, -0.102546982, 0.047150597, -0.0252424125, 0.0136160925, -0.00676003471, 0.00298302853, -0.000993433525,
+    -0.000212330749, 0.000987071078, -0.00275800889, 0.00602072105, -0.0118783405, 0.0218730289, -0.0414437763, 0.0984313786,
+    0.985385478, -0.0802455693, 0.036511831, -0.0195119549, 0.0105408533, -0.00524666719, 0.00233028806, -0.000784012489,
+    -0.00013327667, 0.000638761965, -0.00180410629, 0.00395403057, -0.00782832596, 0.0144201657, -0.0272602569, 0.0637846589,
+    0.993526936, -0.0556752719, 0.0250530522, -0.0133627858, 0.00722923083, -0.00360737066, 0.00161244138, -0.00054788898,
+    -6.23983287e-05, 0.000308882067, -0.000882051303, 0.00194100791, -0.00385668152, 0.00710699661, -0.0134069053, 0.0309311766,
+    0.998408377, -0.0288998373, 0.0128528327, -0.00684145, 0.00370620796, -0.0018539544, 0.000833891798, -0.000286077382,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+]
+
+/// What a queue keeps for its reader: the samples that were played last, for each channel. One pull goes channel by
+/// channel: `open`, `put` for every sample that waits and can take part, `read`, `keep`.
+pub struct SoundReader {
+    /// `SOUND_BEHIND` samples for each channel. Empty when nothing was played before.
+    priv past: Vec<f32> = []
+    /// One channel in a row: what was before, then the queue from its oldest sample on.
+    priv line: Vec<f32> = []
+    /// Nothing was played before the first sample of `line`.
+    priv bare: bool = false
+}
+
+pub fn SoundReader.new() -> SoundReader { SoundReader {} }
+
+/// What comes next does not go on from what was played.
+pub fn SoundReader.forget(mut r: SoundReader) { r.past.clear() }
+
+pub fn SoundReader.open(mut r: SoundReader, channel: u64) {
+    r.line.clear()
+    let from = channel * SOUND_BEHIND
+    r.bare = r.past.len() < from + SOUND_BEHIND
+    for i in from..from + SOUND_BEHIND { r.line.push(if r.bare { 0.0f32 } else { r.past[i] }) }
+}
+
+/// The next sample of the queue. What is no number is silence, or it would take 16 samples with it.
+@inline(always)
+pub fn SoundReader.put(mut r: SoundReader, v: f32) { r.line.push(if freemix.types.f32_is_finite(v) { v } else { 0.0f32 }) }
+
+/// How many samples of a queue have to be `put` for a pull, of `waiting`: up to the last that takes part.
+pub fn sound_needed(phase: u64, step: u64, count: u64, waiting: u64) -> u64 {
+    min_u64(waiting, (phase + step * count) / PHASE_ONE + SOUND_AHEAD + 1)
+}
+
+/// Reads `count` samples, the first at `phase` behind the oldest one that was put and each `step` after the one before,
+/// to `out[first]`, `out[first + apart]` and so on.
+pub fn SoundReader.read(mut r: SoundReader, phase: u64, step: u64, count: u64, mut out: [f32], first: u64 = 0, apart: u64 = 1) {
+    if count == 0 || r.line.len() <= SOUND_BEHIND { return }
+    let held = r.line.len()
+    // Where there was nothing before, the oldest sample stands for it.
+    if r.bare { for i in 0..SOUND_BEHIND { r.line[i] = r.line[SOUND_BEHIND] } }
+    let newest = r.line[held - 1]
+    let need = (phase + step * (count - 1)) / PHASE_ONE + SOUND_POINTS
+    while r.line.len() < need { r.line.push(newest) }
+    sound_weigh(SOUND_WEIGHTS, r.line, phase, step, count, mut out, first, apart)
+    r.line.truncate(held)
+}
+
+/// `gone` samples of this channel leave the queue. The last of them are what was before the next pull.
+pub fn SoundReader.keep(mut r: SoundReader, channel: u64, gone: u64) {
+    let from = channel * SOUND_BEHIND
+    while r.past.len() < from + SOUND_BEHIND { r.past.push(0.0f32) }
+    if r.line.len() <= SOUND_BEHIND { return }
+    if r.bare { for i in 0..SOUND_BEHIND { r.line[i] = r.line[SOUND_BEHIND] } }
+    let at = min_u64(gone, r.line.len() - SOUND_BEHIND)
+    for i in 0..SOUND_BEHIND { r.past[from + i] = r.line[at + i] }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sound_weigh(weights: [f32], line: [f32], phase: u64, step: u64, count: u64, mut out: [f32], first: u64, apart: u64) {
+    let place = phase
+    let to = first
+    for _ in 0..count {
+        let at = place / PHASE_ONE
+        let part = place % PHASE_ONE
+        let row = part / SOUND_ROW * SOUND_POINTS
+        let over = std.simd.f32x4.splat((part % SOUND_ROW).to_f32() / SOUND_ROW.to_f32())
+        // What the others differ from the sample before the place, so that a steady level comes out to the bit.
+        let here = line[at + SOUND_BEHIND]
+        let base = std.simd.f32x4.splat(here)
+        let sum = std.simd.f32x4.splat(0.0)
+        let k = 0u64
+        while k < SOUND_POINTS {
+            let near = std.simd.f32x4.load_slice(weights, row + k)
+            let next = std.simd.f32x4.load_slice(weights, row + SOUND_POINTS + k)
+            sum = sum + (near + (next - near) * over) * (std.simd.f32x4.load_slice(line, at + k) - base)
+            k += 4
+        }
+        out[to] = here + std.simd.f32x4.reduce_add(sum)
+        place += step
+        to += apart
+    }
+}
