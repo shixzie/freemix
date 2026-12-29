@@ -4,6 +4,8 @@ namespace freemixd_main
 // While the page is waiting, keep running the very same media clock, without
 // dispatching another page or taking a second copy of the press. The writer
 // gets only the time the normal ticker would give it between pictures.
+// The ticker here is the show's clock with the display windows, and no more: the sockets, desks and lamps wait with the page.
+// A picture that goes through a worker, as one with projection correction does, reaches its window only in the ticker's poll.
 priv const PAGE_REPLY_MS: u64 = 100
 
 priv fn page_caught_up(mark: freemix.ingress.ShowMark) -> bool

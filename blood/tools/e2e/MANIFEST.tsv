@@ -268,6 +268,7 @@ sip_daemon.sh	freemixd,freemix-cli	baresip,linphone,kamailio	900	IN-029,RC-002	g
 sip_door.sh	freemixd,freemix-cli	baresip,linphone,kamailio,iptables	900	IN-029	guests	check	-
 sip_video.sh	freemixd,freemix-cli	baresip,baresip-ffmpeg	900	IN-029	guests	check	-
 slow_disk.sh	freemixd	gcc	900	RC-012	persistence	check	quiet
+projection_slow.sh	freemixd	gcc	900	VJ-007	persistence	check	quiet
 social_feed.sh	freemixd,freemix-cli,freemix-web-probe	inspircd	900	GX-010	data-feeds	check	-
 source_load.sh	freemixd,freemix-cli,freemix-capture-node	mediamtx,linux-perf	900	IN-015,IN-017	performance	check	quiet
 srt_latency.sh	freemixd,freemix-cli	-	900	IN-017	network-inputs	check	quiet

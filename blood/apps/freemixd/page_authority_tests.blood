@@ -62,3 +62,40 @@ test "page authority: the same press is confirmed between ticks or remains pendi
         }
     }
 }
+
+/// A display desk on which the operator presses Escape at the third poll.
+priv layer EscapeAt(at: u64): freemix.presenter.Presenter needs { freemix.presenter.Presenter } {
+    let polls: std.sync.Mutex<u64> = std.sync.Mutex.new(0)
+    fn poll(now_ms: u64) -> freemix.presenter.PollReport {
+        let n = polls.with { mut seen => seen += 1; seen }
+        freemix.presenter.PollReport { stop_requested: n == at }
+    }
+    ..
+}
+
+test "page authority: the display windows are served at every tick while a page waits for the disk" {
+    // `serve_listeners` provides these three in this order. A window's picture can wait for such a poll.
+    provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, std.sys.Stdio.Capture, freemix.persistence.JournalLane.Live } {
+        let ready = ensure_daemon_bundle("page.freemix")?
+        let config = control_config_for(daemon_options("page.freemix")?, ready.project).with_checkpoint_cadence(0, 0)
+        provide { freemix.persistence.ProjectPersistence.Behind, freemix.auth.AuthGate.Memory } {
+            let core = freemix.control.recover_control_core(config, "page.freemix")?
+            provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()), PageDoor.Live,
+                freemix.presenter.Presenter.Off } {
+                freemix.persistence.JournalLane.begin()
+                freemix.persistence.ProjectPersistence.frame(0)
+                let sent = std.sys.Clock.now()
+                provide { EscapeAt(3), PageClock(false, false), DisplayTicker(true), PageAuthority } {
+                    assert (try freemix.ingress.submit_now(pdt_admin(), pdt_name("a"))) is .Err(.OutcomeUnknown { .. })
+                    // The third poll came with the third tick, long before the wait would have ended by itself.
+                    assert PageDoor.stopping() && std.sys.Clock.now() - sent == 2 * DEFAULT_TICK_MS * 1_000_000
+                }
+                let disk = freemix.persistence.JournalWriter.new()
+                assert disk.turn()
+                let _ = DaemonMaintenance.journal_turn(false)
+                freemix.persistence.JournalLane.close()
+                freemix.persistence.JournalLane.end()
+            }
+        }
+    }
+}

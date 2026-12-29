@@ -1063,11 +1063,12 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
                             announce_delivery(delivery)
                             let started_ms = tell_time()
                             let web: Result<(), str> = try {
+                                // What the audience sees comes before `PageAuthority`: its wait runs only the tickers above it.
                                 provide { DaemonTicker(timebase, started_ms, options.stop_after_ms, DaemonMaintenance.meters().frame),
-                                    PageAuthority, PublicTokens, freemix.api.ControlApiLive, RejoinStatus(rejoin), freemix.api.ControlApi.Http.App } {
+                                    DisplayTicker(displays), PageAuthority, PublicTokens, freemix.api.ControlApiLive, RejoinStatus(rejoin), freemix.api.ControlApi.Http.App } {
                                     provide { freemix.web_access.PairingApi, PhonePlaces } { provide { SessionTicker(server) } {
                                         provide { SurfaceTicker, TimecodeTicker(options.tempo_midi.is_some()), OscTicker, QuadRoutes(SPACE_FLOOR), MonitorRoutes, PageViewRoutes, DiscoveryTicker(gateway.reach, gateway.advertised_host) } {
-                                            provide { freemix.gateway.LocalizedBrowser(sessions), DisplayTicker(displays), freemix.gateway.TallyTicker } {
+                                            provide { freemix.gateway.LocalizedBrowser(sessions), freemix.gateway.TallyTicker } {
                                                 provide { IdentityTicker(gateway, identity_files), DataPush, GuestMediaHost, GuestPage(guests), GuestRoutes(guests),
                                                     GuestMediaRoutes(guests), SocialRoutes(gateway.reach.tls()), TelestratorRoutes(gateway.reach.tls()), PageLanguages,
                                                     WebBoundary(gateway, options.port) } {
