@@ -42,12 +42,12 @@ test "camera size: half of the rate is enough to stay, and so is a rate that was
     let raw = webcam_format(0, "'YUYV' (x)", [("1920x1080", "15.000"), ("1280x720", "60.000")])
     let half = webcam(raw)?
     // Sharp pictures at half the rate are no slide show, and 60 are not needed for a smooth one.
-    assert webcam_mode(half, 1920, 1080, 30) == "1920x1080@15 yuyv" && webcam_mode(half, 1920, 1080, 60) == "1920x1080@15 yuyv"
+    assert webcam_mode(half, 1920, 1080, 30) == "1920x1080@15 yuyv422" && webcam_mode(half, 1920, 1080, 60) == "1920x1080@15 yuyv422"
     let less = webcam(std.text.replace(raw, "15.000", "14.000"))?
-    assert webcam_mode(less, 1920, 1080, 30) == "1280x720@60 yuyv" && webcam_mode(less, 1920, 1080, 60) == "1280x720@60 yuyv"
-    assert webcam_mode(less, 1920, 1080, 25) == "1920x1080@14 yuyv" && webcam_mode(less, 1920, 1080, 14) == "1920x1080@14 yuyv"
+    assert webcam_mode(less, 1920, 1080, 30) == "1280x720@60 yuyv422" && webcam_mode(less, 1920, 1080, 60) == "1280x720@60 yuyv422"
+    assert webcam_mode(less, 1920, 1080, 25) == "1920x1080@14 yuyv422" && webcam_mode(less, 1920, 1080, 14) == "1920x1080@14 yuyv422"
     let photo = webcam(photo_webcam())?
-    assert webcam_mode(photo, 2304, 1536, 2) == "2304x1536@2 yuyv" && webcam_mode(photo, 2304, 1536, 30) == "1920x1080@30 mjpeg"
+    assert webcam_mode(photo, 2304, 1536, 2) == "2304x1536@2 yuyv422" && webcam_mode(photo, 2304, 1536, 30) == "1920x1080@30 mjpeg"
 }
 
 test "camera size: a camera is held to its own best rate, not to the show's" {
@@ -59,18 +59,18 @@ test "camera size: a camera is held to its own best rate, not to the show's" {
     assert webcam_mode(stick, 1920, 1080, 60) == "1920x1080@25 mjpeg"
     // Raw pictures only: of those that are not slow the nearest, and not the fastest.
     let raw = webcam(webcam_format(0, "'YUYV' (x)", [("1920x1080", "5.000"), ("1280x720", "10.000"), ("800x600", "20.000"), ("640x480", "30.000")]))?
-    assert webcam_mode(raw, 1280, 720, 30) == "800x600@20 yuyv" && webcam_mode(raw, 1280, 720, 10) == "1280x720@10 yuyv"
-    assert webcam_mode(raw, 1920, 1080, 30) == "1920x1080@5 yuyv"
+    assert webcam_mode(raw, 1280, 720, 30) == "800x600@20 yuyv422" && webcam_mode(raw, 1280, 720, 10) == "1280x720@10 yuyv422"
+    assert webcam_mode(raw, 1920, 1080, 30) == "1920x1080@5 yuyv422"
 }
 
 test "camera size: a slow size stays where no other one of at least half its width is more than twice as fast" {
     // 640 are not half of 1920.
     let d = webcam(webcam_format(0, "'YUYV' (x)", [("1920x1080", "5.000"), ("640x480", "30.000")]))?
-    assert webcam_mode(d, 1920, 1080, 30) == "1920x1080@5 yuyv" && webcam_mode(d, 3840, 2160, 30) == "1920x1080@5 yuyv"
+    assert webcam_mode(d, 1920, 1080, 30) == "1920x1080@5 yuyv422" && webcam_mode(d, 3840, 2160, 30) == "1920x1080@5 yuyv422"
     // Half of the smaller one of the two: what was asked for, and what is nearest to it.
     let tiny = webcam(webcam_format(0, "'YUYV' (x)", [("1280x720", "5.000"), ("640x480", "30.000")]))?
-    assert webcam_mode(tiny, 1920, 1080, 30) == "640x480@30 yuyv" && webcam_mode(tiny, 1280, 720, 30) == "640x480@30 yuyv"
-    assert webcam_mode(tiny, 1280, 720, 10) == "1280x720@5 yuyv"
+    assert webcam_mode(tiny, 1920, 1080, 30) == "640x480@30 yuyv422" && webcam_mode(tiny, 1280, 720, 30) == "640x480@30 yuyv422"
+    assert webcam_mode(tiny, 1280, 720, 10) == "1280x720@5 yuyv422"
 }
 
 test "camera size: the rate brings in no other than the wished format, and H.264 or one without a name only at the last" {
@@ -140,16 +140,21 @@ test "camera size: the nearest of a shape goes by the width, then to the larger 
 
 test "camera size: the shape costs no rate, brings in no H.264 and leaves a wished format" {
     let tall = webcam_format(0, "'MJPG' (x)", [("1280x960", "30.000")])
-    for (rate, mode) in [("30.000", "1280x720@30 yuyv"), ("27.000", "1280x720@27 yuyv"), ("26.000", "1280x960@30 mjpeg"), ("10.000", "1280x960@30 mjpeg")] {
+    for (rate, mode) in [("30.000", "1280x720@30 yuyv422"), ("27.000", "1280x720@27 yuyv422"), ("26.000", "1280x960@30 mjpeg"), ("10.000", "1280x960@30 mjpeg")] {
         let raw = webcam_format(1, "'YUYV' (x)", [("1280x720", rate.clone())])
         assert webcam_mode(webcam("${tall}${raw}")?, 1920, 1080, 30) == mode
         // The asked rate is enough.
-        assert webcam_mode(webcam("${tall}${raw}")?, 1920, 1080, 25) == (if rate == "10.000" { "1280x960@30 mjpeg" } else { "1280x720@${rate[0..2]} yuyv" })
+        assert webcam_mode(webcam("${tall}${raw}")?, 1920, 1080, 25) == (if rate == "10.000" { "1280x960@30 mjpeg" } else { "1280x720@${rate[0..2]} yuyv422" })
     }
     // It is measured by what the other choice gives, not by the show.
-    for (rate, mode) in [("15.000", "1280x720@15 yuyv"), ("12.000", "1280x720@12 yuyv"), ("11.000", "1280x960@15 yuyv")] {
+    for (rate, mode) in [("15.000", "1280x720@15 yuyv422"), ("12.000", "1280x720@12 yuyv422"), ("11.000", "1280x960@15 yuyv422")] {
         assert webcam_mode(webcam(webcam_format(0, "'YUYV' (x)", [("1280x960", "15.000"), ("1280x720", rate.clone())]))?, 1920, 1080, 30) == mode
     }
+    // 30 are enough for the shape in a show of any rate, as they are for the size.
+    let fast = webcam(webcam_format(0, "'MJPG' (x)", [("1280x960", "60.000"), ("1280x720", "30.000")]))?
+    for fps in [25u64, 30, 50, 60] { assert webcam_mode(fast, 1920, 1080, fps) == "1280x720@30 mjpeg" }
+    let less = webcam(webcam_format(0, "'MJPG' (x)", [("1280x960", "60.000"), ("1280x720", "26.000")]))?
+    assert webcam_mode(less, 1920, 1080, 60) == "1280x960@60 mjpeg" && webcam_mode(less, 1920, 1080, 25) == "1280x720@26 mjpeg"
     let packed = webcam_format(1, "'H264' (x)", [("1280x720", "30.000"), ("1280x960", "30.000")])
     let d = webcam("${tall}${packed}")?
     assert webcam_mode(d, 1920, 1080, 30) == "1280x960@30 mjpeg" && webcam_mode(d, 1920, 1080, 30, .H264) == "1280x720@30 h264"
@@ -163,7 +168,7 @@ test "camera size: rate and shape together, and a camera that gives another size
     let raw = webcam_format(0, "'YUYV' (YUYV 4:2:2)", [("2592x1944", "5.000"), ("1920x1080", "9.000"), ("1600x1200", "10.000"), ("1280x960", "10.000"), ("1280x800", "10.000"), ("1280x720", "10.000")])
     let jpeg = webcam_format(1, "'MJPG' (Motion-JPEG, compressed)", [("3264x2448", "15.000"), ("2592x1944", "15.000"), ("1920x1080", "30.000"), ("1600x1200", "30.000"), ("1280x800", "30.000"), ("1280x720", "30.000"), ("640x480", "30.000")])
     let d = webcam("${raw}${jpeg}")?
-    assert webcam_mode(d, 1280, 960, 30) == "1600x1200@30 mjpeg" && webcam_mode(d, 3840, 2160, 30) == "1920x1080@30 mjpeg"
+    assert webcam_mode(d, 1280, 960, 30) == "1600x1200@30 mjpeg" && webcam_mode(d, 3840, 2160, 30) == "1920x1080@30 mjpeg" && webcam_mode(d, 2560, 1440, 30) == "1920x1080@30 mjpeg"
     let slow = CameraNearer { mode: VideoMode { width: 1280, height: 960, fps: 10, pixels: .Yuyv }, slow: true }
     assert camera_passed(d, VideoMode { width: 1280, height: 960, fps: 30 }, 1600, 1200, false) == .Some(slow)
     let large = VideoMode { width: 3840, height: 2160, fps: 30 }

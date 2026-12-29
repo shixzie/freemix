@@ -104,7 +104,8 @@ priv fn camera_geometry(m: VideoMode, target: VideoMode) -> u64 { distance(m.wid
 /// Pictures a second that a mode may stay below a rate and still count as reaching it.
 priv const RATE_SLACK: u64 = 3
 
-/// A camera at this rate is smooth in a show of any rate. A size is not left for a faster one because it stays below 60.
+/// A camera at this rate is smooth in a show of any rate, so no rate counts for more. A size is not left for a faster one
+/// because it stays below 60, and a shape is not given up for it.
 priv const SMOOTH: u64 = 30
 
 /// The nearest among the formats with a name, or among those of them that `wished` allows. With `instead`, what
@@ -213,10 +214,10 @@ priv fn nearer_width(a: VideoMode, b: VideoMode, target: VideoMode) -> bool {
 }
 
 /// `near`, unless it has another shape than the asked size, and one of that shape and at least half its width is there.
-/// The shape costs no rate, and it brings no H.264 with its delay in: then the bars are the smaller evil.
+/// The shape costs no rate below `SMOOTH`, and it brings no H.264 with its delay in: then the bars are the smaller evil.
 priv fn shaped_mode(modes: Vec<VideoMode>, near: VideoMode, best: u64, target: VideoMode, plain: bool) -> VideoMode {
     if same_shape(near, target) { return near }
-    let rate = std.num.min<u64>(target.fps, near.fps)
+    let rate = std.num.min<u64>(std.num.min<u64>(target.fps, near.fps), SMOOTH)
     let shaped: Vec<VideoMode> = modes.filter { m =>
         stands_in(m, near, target, plain) && same_shape(m, target) && m.width * 2 >= target.width && (m.pixels != .H264 || near.pixels == .H264) &&
             m.fps + RATE_SLACK >= rate && !crawls(m, best)

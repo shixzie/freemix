@@ -118,24 +118,25 @@ of its delay.
 A camera on Linux opens in one of the modes it lists: the nearest size to the
 saved one, then the nearest rate, then the best pixel format, raw before Motion
 JPEG. So a webcam that reaches 1080p30 only in Motion JPEG is opened in that,
-and not in raw pictures at 5 a second. A size that is slow is passed over for the
-nearest one that is not: slow is less than half of the best rate that the camera
-gives in any size at least half as wide, counted up to the asked rate and up to
-30. Webcams list sizes for photographs at 2 a second. A size whose saved rate is
-as low stays. A size of another shape than the saved one is passed over for the
-nearest in width that has its shape within a fiftieth (of two as near the
-larger), if that is at least half as wide, no more than 3 pictures a second
-slower, and not in H.264 where the other is not. So a webcam with 1280x960 and
-1280x720 fills a show of 1920x1080 with its 1280x720, and has no bars. The log
-and the input's row name the size that was passed over and why. A saved format
-that the camera has (`Nv12`, `I420`, `Bgra8`) comes before size and rate;
-`Rgba8`, the default, chooses none. Only formats that FFmpeg can be asked for by
-name take part. H.264 is taken only when no other format comes within 3 pictures
-a second of the asked rate, or above it, at that size; where the H.264 itself
-stays below the asked rate, its own rate counts. A camera that gives no picture
-in the chosen format is opened again at once without a format, and stays so
-until it is unplugged. The daemon's log says at each opening what was asked,
-offered and taken. What the camera then gives is read from FFmpeg's description
+and not in raw pictures at 5 a second. A size that is slow is passed over for
+the nearest one that is not: slow is less than half of the best rate that the
+camera gives in any size at least half as wide, counted up to the asked rate and
+up to 30. Webcams list sizes for photographs at 2 a second. A size whose saved
+rate is as low stays. A size of another shape than the saved one is passed over
+for the nearest in width that has its shape within a fiftieth (of two as near
+the larger), if that is at least half as wide, no more than 3 pictures a second
+slower (both counted up to 30), and not in H.264 where the other is not. So a
+webcam with 1280x960 and 1280x720 fills a show of 1920x1080 with its 1280x720,
+and has no bars. The log and the input's row name the size that was passed over
+and why. A saved format that the camera has (`Nv12`, `I420`, `Bgra8`) comes
+before size and rate; `Rgba8`, the default, chooses none. Only formats that
+FFmpeg can be asked for by name take part. H.264 is taken only when no other
+format comes within 3 pictures a second of the asked rate, or above it, at that
+size; where the H.264 itself stays below the asked rate, its own rate counts. A
+camera that gives no picture in the chosen format is opened again at once
+without a format, and stays so until it is unplugged. The daemon's log says at
+each opening what was asked, offered and taken, and whether the camera came back
+with another list. What the camera then gives is read from FFmpeg's description
 of it, since a driver may take another size without a word: the capture report
 has that mode, and Studio and `freemix-cli input list` say it where it is not
 the saved one. A rate within a hundredth of the saved one is the same, as 29.97

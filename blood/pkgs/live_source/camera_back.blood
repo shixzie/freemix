@@ -75,6 +75,7 @@ priv fn pump_search(mut s: Source, child: u64, now: u64) -> bool needs { freemix
         }
         if nodes.is_empty() {
             let .Some(back) = search.found else { fail SourceError.NotFound }
+            s.camera.relisted = back.modes != lost.modes || back.ranges != lost.ranges
             s.spec.input = .Device(back)
             return true
         }
