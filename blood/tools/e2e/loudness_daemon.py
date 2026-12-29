@@ -24,11 +24,18 @@ def call(port, path, body=None, token=VIEWER):
 
 def take(port, number):
     for kind, body in (("preview", {"input": number}), ("cut", {})):
+        at, was = time.monotonic(), call(port, "/api/status")["revision"]
         try:
             call(port, "/api/switch/" + kind, dict(body, idempotency_key="loud-" + secrets.token_hex(8)), OPERATOR)
         except urllib.error.HTTPError as e:
             if e.code != 409 or kind != "preview":   # a cut swaps the buses, so it may be there already
-                check("%s of input %d" % (kind, number), False, "%d %s" % (e.code, e.read()[:200]))
+                # The answer gives no reason. One that came at once was refused, one after seconds waited in vain; and the
+                # revision shows whether the command was carried out all the same.
+                took, end = time.monotonic() - at, time.monotonic() + 5
+                while (now := call(port, "/api/status")["revision"]) == was and time.monotonic() < end:
+                    time.sleep(0.05)
+                check("%s of input %d" % (kind, number), False, "%d %s after %.2f s, %s; revision %s before, %s now, %.2f s after the request"
+                      % (e.code, e.read()[:200], took, dict(e.headers), was, now, time.monotonic() - at))
 
 
 def ffmpeg(*words):
