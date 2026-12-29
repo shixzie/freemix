@@ -16,6 +16,8 @@ priv struct Prefix {
     bytes: u64 = 0
     frames: u64 = 0
     pcm: u64 = 0
+    /// It has no track of pictures at all, as a publisher's sound alone.
+    alone: bool = false
     index: freemix.record.Fmp4Index = freemix.record.Fmp4Index {}
 }
 
@@ -52,6 +54,8 @@ priv fn missing_before(fragment: freemix.record.Fmp4ParsedFragment, tracks: [fre
     (first ?? 0, 0u64)
 }
 
+priv fn without_pictures(tracks: [freemix.record.Fmp4TrackInfo]) -> bool { !(tracks.any { t => t.handler == "vide" }) }
+
 /// Recover only whole video fragments with enough matching PCM. The
 /// manifest preserves the exact phase at a normal commit boundary. A cut
 /// within that last commit can only be estimated to the nearest sample.
@@ -72,6 +76,7 @@ priv fn disk_prefix(fd: std.os.Fd, length: u64, part: RecordedPart, book: Record
         loop {
             let next = framer.next() catch { _ => return move prefix }
             let .Some(unit) = next else { break }
+            prefix.alone = without_pictures(framer.tracks)
             if unit.fragment is .Some(frag) {
                 let frames = prefix.frames + unit.video_frames
                 let (start, lost) = missing_before(frag, framer.tracks, first, prefix.frames + missing, book)
@@ -116,7 +121,7 @@ priv fn repair_part(path: str, book: RecordBook, part: RecordedPart, last: bool,
     // next root. Adopt an extra complete fragment only on the last part.
     let limit = if last { length } else { std.num.min<u64>(length, part.video_bytes) }
     let prefix = disk_prefix(fd, limit, part, book, capacity)?
-    if prefix.frames == 0 || prefix.index.fragments == 0 { fail record_io(.Invalid) }
+    if (prefix.frames == 0 && !prefix.alone) || prefix.index.fragments == 0 { fail record_io(.Invalid) }
     let tail = prefix.index.trailer()
     let _ = std.sys.Fs.write_at(fd, prefix.bytes, tail)?
     std.sys.Fs.truncate(fd, prefix.bytes + tail.len())?

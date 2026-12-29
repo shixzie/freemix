@@ -49,6 +49,8 @@ priv fn push_open(mut d: DirectPush, format: freemix.network.RtmpDirectFormat)
     let path = d.path.clone()
     if (try file_target(d.path, false, d.take)) is .Ok(.File { path: next, .. }) { path = next.clone() }
     let f = freemix.live_sink.DirectFile.new(path, d.recording) catch { _ => fail freemix.live_sink.DirectEnd.Storage }
+    // Pictures or none was decided by the packets, so the file takes either.
+    f.allow_sound_alone()
     let _ = f.append(init)
     d.muxer = .Some(move m)
     d.file = .Some(move f)
@@ -89,7 +91,7 @@ priv fn push_packet(mut d: DirectPush, item: freemix.network.RtmpDirectMedia)
 
 priv fn push_sound(mut m: freemix.record.DirectMuxer, dts_ms: u64, data: [u8]) -> Vec<u8> fails { freemix.record.DirectBreak } {
     m.audio(dts_ms, data)?
-    []
+    m.piece()
 }
 
 /// False once this recording is over; `last` then says why. A replaced or

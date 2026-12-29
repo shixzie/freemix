@@ -284,8 +284,13 @@ QR/audio-loop measurement fixtures validate true glass-to-glass latency.
   come later are shown in step, after a gap in the sound: less than a second, or one to two
   if an RTMP publisher had sent no key frame until then, because its decoder starts again.
   After such a wait pictures that stay more than two and a half seconds late are not shown. An RTMP publisher that announces no
-  pictures is heard after two seconds, without a fault; `--rtmp-record` keeps no file of
-  it, because a file begins with a key frame. A publisher that sends a picture
+  pictures is heard after two seconds, without a fault. `--rtmp-record` stores its sound in
+  a file of its own, from the first packet on; so it does when announced pictures have not
+  come for twelve seconds, or have stopped for that long. The next key frame begins a new
+  file, with both. A file of sound alone plays anywhere, but replay and the recording
+  session go by pictures and cannot use it: the media status counts such files in
+  `publishers.recordings[].sound_only` and says so in `note`. A connection that left no file
+  says why in `reason`: `keyframe` or `no_media`. A publisher that sends a picture
   less often than every five seconds loses sound each time. An SRT sender may be heard only
   after about eight seconds if the daemon joins long before its next key frame, because
   FFmpeg looks at the stream first (8.0 s in one measurement). An SRT caller input that has

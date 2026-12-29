@@ -70,3 +70,53 @@ test "direct ingest: changed settings need a new format and unsafe streams are r
     assert (try d.accept(.Audio { timestamp: 0, packet: .SequenceHeader { config: main } })) is .Err(.Sound)
     assert (try d.accept(.Audio { timestamp: 0, packet: .SequenceHeader { config: RtmpAacConfig.new(2, 0, 2)? } })) is .Err(.Sound)
 }
+
+priv fn direct_sound(at: u32, data: u8) -> RtmpIngestEvent { .Audio { timestamp: at, packet: .Raw { data: [data] } } }
+
+test "direct ingest: sound that no picture joins gets a file of its own with all of it, until a key frame comes" {
+    let d = RtmpDirect {}
+    let _ = d.accept(.Audio { timestamp: 0, packet: .SequenceHeader { config: RtmpAacConfig.lc(48_000, 2)? } })?
+    for at in [0u32, 1000, 1999] { assert d.accept(direct_sound(at, 7))?.is_empty() }
+    assert d.skipped == 3
+    let begun = d.accept(direct_sound(2000, 8))?
+    assert begun.len() == 5 && d.skipped == 0 && !d.pictured
+    let sound = RtmpDirectSound { rate: 48_000, channels: 2, config: [0x11, 0x90] }
+    assert begun[0] == .Format { format: RtmpDirectFormat { width: 0, height: 0, avcc: [], sound: .Some(sound.clone()) } }
+    let base = 0x1_0000_0000u64
+    assert begun[1] == .Audio { dts_ms: base, data: [7] } && begun[4] == .Audio { dts_ms: base + 2000, data: [8] }
+    assert d.accept(direct_sound(2021, 9))? == [.Audio { dts_ms: base + 2021, data: [9] }]
+    // After a broken clock or a full disk queue it goes on at once: nobody waits for pictures any more.
+    d.restart()
+    let again = d.accept(direct_sound(9000, 1))?
+    assert again.len() == 2 && again[0] is .Format { .. }
+    // Pictures are announced, but only one that can be shown ends the sound's file.
+    assert d.accept(.Video { timestamp: 9010, packet: .SequenceHeader { config: direct_config()? } })?.is_empty()
+    assert d.accept(direct_picture(9020, false, [0x41, 1]))?.is_empty() && d.accept(direct_sound(9021, 2))?.len() == 1
+    let shown = d.accept(direct_picture(9060, true, [0x65, 1]))?
+    let .Format { format } = shown[0] else { assert false; return }
+    assert shown.len() == 2 && format.width == 640 && format.sound == .Some(sound)
+    assert d.accept(direct_sound(9070, 3))? == [.Audio { dts_ms: base + 9070, data: [3] }]
+}
+
+test "direct ingest: announced pictures have twelve seconds, and a short session keeps the sound that waited" {
+    let head = RtmpIngestEvent.Audio { timestamp: 0, packet: .SequenceHeader { config: RtmpAacConfig.lc(48_000, 2)? } }
+    let d = RtmpDirect {}
+    let _ = d.accept(.Video { timestamp: 0, packet: .SequenceHeader { config: direct_config()? } })?
+    let _ = d.accept(head.clone())?
+    for at in 0..12u32 { assert d.accept(direct_sound(at * 1000, 1))?.is_empty() }
+    assert d.accept(direct_sound(12_000, 1))?.len() == 14
+    // A key frame within that time: what waited belongs to no picture, as ever.
+    let e = RtmpDirect {}
+    let _ = e.accept(.Video { timestamp: 0, packet: .SequenceHeader { config: direct_config()? } })?
+    let _ = e.accept(head.clone())?
+    for at in 0..11u32 { assert e.accept(direct_sound(at * 1000, 1))?.is_empty() }
+    assert e.accept(direct_picture(10_500, true, [0x65, 1]))?.len() == 2 && e.skipped == 11
+    // A hole begins the wait again, and the end of a session gives what there is.
+    let f = RtmpDirect {}
+    let _ = f.accept(head)?
+    for at in [0u32, 1500, 60_000, 61_000] { assert f.accept(direct_sound(at, 1))?.is_empty() }
+    let rest = f.accept(.Ended)?
+    assert rest.len() == 4 && rest[0] is .Format { .. } && rest[1] is .Audio { dts_ms, .. } && dts_ms == 0x1_0000_0000 + 60_000 && rest[3] == .Ended
+    let none = RtmpDirect {}
+    assert none.accept(.Ended)? == [.Ended]
+}
