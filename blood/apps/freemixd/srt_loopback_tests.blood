@@ -70,7 +70,9 @@ test "srt live: a real caller and listener carry a show over loopback and count 
                 url: "srt://${place}", mode: .Listener, passphrase: .Some(SL_PASS.clone()),
             } }
             let id = p.inputs[2].id.value
-            let plans = plan_srt_inputs(srt_args(["--srt-input", "${id}=listener:${place}"])?, .Some(srt_native(p)), p)?
+            let launch = srt_args(["--srt-input", "${id}=listener:${place}"])?
+            launch.avformat = freemix.live_sink.Sinks.avformat()
+            let plans = plan_srt_inputs(launch, .Some(srt_native(p)), p)?
             let zero = direct_now()
             SrtFeeds.start(plans, zero)?
             for _ in 0..100 {
@@ -197,14 +199,17 @@ priv fn ses_stream(path: str, which: str) -> str needs { std.sys.Process } fails
 }
 
 /// Input 3 of a show as a listener on `port`, already waiting for its caller.
-priv fn sl_listen(port: u64, latency_ms: u32) -> u64 needs { SrtFeeds, std.sys.Clock }
+priv fn sl_listen(port: u64, latency_ms: u32) -> u64 needs { SrtFeeds, freemix.live_sink.Sinks, std.sys.Clock }
     fails { BootError, MediaError, freemix.daemon_arguments.ArgError } {
     let p = srt_project(.Listener)?
     p.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig {
         url: "srt://127.0.0.1:${port}", mode: .Listener, passphrase: .Some(SL_PASS.clone()), jitter_ms: latency_ms, reconnect_attempts: 5,
     } }
     let id = p.inputs[2].id.value
-    SrtFeeds.start(plan_srt_inputs(srt_args(["--srt-input", "${id}=listener:127.0.0.1:${port}"])?, .Some(srt_native(p)), p)?, direct_now())?
+    let launch = srt_args(["--srt-input", "${id}=listener:127.0.0.1:${port}"])?
+    // As the daemon does. With the order of outputs that suits only old ones, a new FFmpeg can stop for good on a loss.
+    launch.avformat = freemix.live_sink.Sinks.avformat()
+    SrtFeeds.start(plan_srt_inputs(launch, .Some(srt_native(p)), p)?, direct_now())?
     for _ in 0..100 {
         SrtFeeds.pump_once(direct_now())
         std.sys.Clock.sleep(std.time.millis(10))
