@@ -2,7 +2,9 @@ namespace freemix_studio_main
 
 // Media lists on the Triggers page (IN-006, IN-027). A rule that waits for a
 // time before the end cannot fire in an item whose length is not known, such
-// as a network stream or a file still being measured. Where the transition to
+// as a network stream or a file still being measured, nor in one that is not
+// longer than that time. A time from the start does not come in an item that
+// is shorter. Where the transition to
 // the next item is longer than that time, it fires when the list goes on, which
 // is sooner. The page reads the list as the Media Lists page does: all rows
 // once, and then only the sums, which tell when the rows are to be read again.
@@ -21,6 +23,8 @@ priv struct TblList {
     desk: Option<freemix.ui.ListEditDesk> = .None
     // Of the last rows that were whole.
     unknown: u32 = 0
+    // Playing times of the others, in milliseconds.
+    lengths: Vec<u64> = []
     blends: Vec<u32> = []
 }
 
@@ -33,8 +37,20 @@ priv fn tbl_list_unread(mut list: TblList) {
 /// Whether the rule counts back from an end.
 priv fn tb_before_end(row: freemix.protocol.TriggerEditRow) -> bool { row.rule.event is .PlaybackRemaining { .. } && !(row.state is .Disabled) }
 
-/// Items of the shown input in which such a rule cannot fire.
+/// Whether it waits for a time in an item, so that the items' lengths matter.
+priv fn tb_timed(row: freemix.protocol.TriggerEditRow) -> bool {
+    row.rule.event is .PlaybackRemaining { .. } | .PlaybackTime { .. } && !(row.state is .Disabled)
+}
+
+/// Items of the shown input in which a rule before the end cannot fire, because nobody knows where that is.
 priv fn tbl_endless(s: TbLink) -> u32 { if s.list.input == s.focus { s.list.unknown } else { 0 } }
+
+/// How long the other items play, in frames of the show, rounded as the show does for its rules.
+priv fn tbl_lengths(s: TbLink) -> Vec<u64> {
+    let unit = s.rate.den.saturating_mul(1_000)
+    if s.list.input != s.focus || unit == 0 { return [] }
+    s.list.lengths.map { ms => ms.saturating_mul(s.rate.num).saturating_add(unit / 2) / unit }
+}
 
 priv fn tbl_blends(s: TbLink) -> Vec<u32> { if s.list.input == s.focus { s.list.blends.clone() } else { [] } }
 
@@ -65,7 +81,7 @@ priv fn tbl_list_ask(mut s: TbLink, now_ms: u64) needs { freemix.client.ClientTr
     if s.phase != .Live || !s.wanted || s.focus == 0 || !lb_reader(s.role) { return }
     if s.list.input != s.focus { s.list = TblList { input: s.focus } }
     if now_ms < s.list.next_at { return }
-    let counts = if s.view is .Some(view) { view.sheet.input == s.focus && (view.sheet.rows.any { row => tb_before_end(row) }) } else { false }
+    let counts = if s.view is .Some(view) { view.sheet.input == s.focus && (view.sheet.rows.any { row => tb_timed(row) }) } else { false }
     if !counts { return }
     s.serial += 1
     let id = "${s.nonce}-trigger-list-${s.serial}"
@@ -89,6 +105,7 @@ priv fn tbl_list_take(mut s: TbLink, msg: freemix.protocol.ListEditMessage, now_
     s.list.id = ""
     if s.list.input != s.focus || s.server != .Some(msg.server.clone()) || !msg.safe_for(role, false) { return }
     let unknown: u32 = 0
+    let lengths: Vec<u64> = []
     let blends: Vec<u32> = []
     match msg.reply {
         .Items { sheet } => {
@@ -113,6 +130,7 @@ priv fn tbl_list_take(mut s: TbLink, msg: freemix.protocol.ListEditMessage, now_
                 return
             }
             unknown = sheet.unknown
+            for row in desk.rows { if row.played_ms is .Some(ms) { lengths.push(ms) } }
             blends = tbl_list_blends(desk)
         }
         .NoList { .. } => {
@@ -121,11 +139,30 @@ priv fn tbl_list_take(mut s: TbLink, msg: freemix.protocol.ListEditMessage, now_
         }
         _ => return,
     }
-    if unknown == s.list.unknown && blends == s.list.blends { return }
+    if unknown == s.list.unknown && lengths == s.list.lengths && blends == s.list.blends { return }
     s.list.unknown = unknown
+    s.list.lengths = lengths
     s.list.blends = blends
     s.changed = true
 }
+
+/// In how many items of known length the rule cannot fire. The show fires nothing before the end on an item's first
+/// picture. An item exactly as long as a time from its start may reach it, so it is not counted.
+priv fn tb_short(data: TbData, row: freemix.protocol.TriggerEditRow) -> u64 {
+    if !tb_timed(row) { return 0 }
+    let count: u64 = 0
+    for length in data.lengths {
+        let never = match row.rule.event {
+            .PlaybackRemaining { frames } => frames.to_u64() >= length,
+            .PlaybackTime { frames } => frames.to_u64() > length,
+            _ => false,
+        }
+        if never { count += 1 }
+    }
+    count
+}
+
+priv fn tb_unknown(data: TbData, row: freemix.protocol.TriggerEditRow) -> u64 { if tb_before_end(row) { data.endless.to_u64() } else { 0 } }
 
 /// In how many items the list goes on before the rule's own frame, or with `on_time` not after it.
 priv fn tb_early(data: TbData, row: freemix.protocol.TriggerEditRow, on_time: bool = false) -> u64 {
@@ -139,8 +176,9 @@ priv fn tb_early(data: TbData, row: freemix.protocol.TriggerEditRow, on_time: bo
 /// Beside a rule, which has little room. `tb_arming_text` says why.
 priv fn tb_skips_text(data: TbData, row: freemix.protocol.TriggerEditRow, text: freemix.ui.GuideText) -> freemix.ui.GuideText {
     let out = text.clone()
-    if data.endless != 0 && tb_before_end(row) {
-        let skips = freemix.ui.guide_count(data.endless.to_u64(), "skips {n} item", "skips {n} items", "omite {n} elemento", "omite {n} elementos")
+    let never = tb_unknown(data, row) + tb_short(data, row)
+    if never != 0 {
+        let skips = freemix.ui.guide_count(never, "skips {n} item", "skips {n} items", "omite {n} elemento", "omite {n} elementos")
         out = tb_text("${out.en}   ·   ${skips.en}", "${out.es}   ·   ${skips.es}")
     }
     let count = tb_early(data, row)
@@ -153,13 +191,13 @@ priv fn tb_skips_text(data: TbData, row: freemix.protocol.TriggerEditRow, text: 
 /// refusal and what holds a rule back come first.
 priv fn tb_arming_text(s: TbState, data: TbData) -> freemix.ui.GuideText {
     let text = tb_arm_text(s)
-    if (data.endless == 0 && data.blends.is_empty()) || !s.online || !s.live_note.en.is_empty() { return text }
+    if (data.endless == 0 && data.lengths.is_empty() && data.blends.is_empty()) || !s.online || !s.live_note.en.is_empty() { return text }
     let armed: u64 = 0
     let why = tb_fine()
     for row in tb_rows(s) {
         if row.issue.is_some() && !(row.state is .Disabled) { return text }
         if row.state is .Armed { armed += 1 }
-        if why.en.is_empty() && data.endless != 0 && tb_before_end(row) { why = tb_never_text(row.rule.rule, data.endless.to_u64()) }
+        if why.en.is_empty() { why = tb_never_text(row.rule.rule, tb_unknown(data, row), tb_short(data, row)) }
     }
     if why.en.is_empty() {
         for row in tb_rows(s) {
@@ -171,7 +209,18 @@ priv fn tb_arming_text(s: TbState, data: TbData) -> freemix.ui.GuideText {
     if armed == 0 { why } else { tb_text("${armed} ARMED. ${why.en}", "${armed} ARMADAS. ${why.es}") }
 }
 
-priv fn tb_never_text(rule: u64, count: u64) -> freemix.ui.GuideText {
+/// Nothing if the rule can fire in every item.
+priv fn tb_never_text(rule: u64, unknown: u64, short: u64) -> freemix.ui.GuideText {
+    if unknown + short == 0 { return tb_fine() }
+    if unknown == 0 {
+        return freemix.ui.guide_count(short, "Rule ${rule} cannot fire in {n} item: it is too short.", "Rule ${rule} cannot fire in {n} items: they are too short.",
+            "La regla ${rule} no puede actuar en {n} elemento: es demasiado corto.", "La regla ${rule} no puede actuar en {n} elementos: son demasiado cortos.")
+    }
+    if short != 0 {
+        return tb_text("Rule ${rule} cannot fire in ${unknown + short} items: too short, or their length is not known.",
+            "La regla ${rule} no puede actuar en ${unknown + short} elementos: son demasiado cortos o no se conoce su duración.")
+    }
+    let count = unknown
     freemix.ui.guide_count(count, "Rule ${rule} cannot fire in {n} item: its length is not known.", "Rule ${rule} cannot fire in {n} items: their length is not known.",
         "La regla ${rule} no puede actuar en {n} elemento: no se conoce su duración.", "La regla ${rule} no puede actuar en {n} elementos: no se conoce su duración.")
 }

@@ -217,3 +217,51 @@ test "trigger board: after an edit of the list its rows are read again, though i
         assert r.port.data.blends == [15, 15, 15]
     }
 }
+
+test "trigger board: a rule says in how many items it cannot fire because they are too short" {
+    provide { freemix.client.ClientTransport.Memory, TriggerWireTape } {
+        // 25 frames a second: a list with items of 100, 50, 49 and 500 frames and one that nobody has measured.
+        let rules: Vec<freemix.protocol.TriggerEditRule> = [tbt_rule(1), freemix.protocol.TriggerEditRule { rule: 2, event: .PlaybackRemaining { frames: 50 }, shortcut: 3 },
+            freemix.protocol.TriggerEditRule { rule: 3, event: .PlaybackTime { frames: 50 }, shortcut: 3 }]
+        let r = tblt_new(rules)
+        tblt_pass(mut r)?
+        td_hello(.Operator)?
+        let _ = tblt_serve(mut r)?
+        let rows = lbt_rows([1, 2, 3, 4, 5])
+        for (i, ms) in [(0u64, 4_000u64), (1, 2_000), (2, 1_960)] { rows[i].played_ms = .Some(ms) }
+        rows[4].played_ms = .None
+        for row in mut rows { row.uri = .None }
+        let sheet = lbt_sheet(rows)
+        sheet.input = 2
+        sheet.unknown = 1
+        tllt_reply(r.link.list.id, .Items { sheet })?
+        tblt_pass(mut r)?
+        assert r.port.data.lengths == [100, 50, 49, 500] && r.port.data.endless == 1
+        let said = r.sheet.rows.map { row => tb_run_text(r.port.data, row) }
+        // An item of exactly 50 frames is too short for 50 before its end, and may reach 50 from its start.
+        assert !said[0].en.contains("skips") && said[1].en.ends_with("skips 3 items") && said[1].es.ends_with("omite 3 elementos") && said[2].en.ends_with("skips 1 item")
+        assert tb_arming_text(r.port.state, r.port.data).en == "Rule 2 cannot fire in 3 items: too short, or their length is not known."
+        // Another input has other items.
+        trigger_board_link_job(mut r.link, .Focus { input: 5 }, r.now)
+        assert trigger_board_link_frame(r.link).data.lengths.is_empty()
+    }
+}
+
+test "trigger board: the line above the rules names the first one that some item is too short for" {
+    let rules: Vec<freemix.protocol.TriggerEditRule> = [freemix.protocol.TriggerEditRule { rule: 1, event: .PlaybackTime { frames: 60 }, shortcut: 3 },
+        freemix.protocol.TriggerEditRule { rule: 2, event: .PlaybackRemaining { frames: 80 }, shortcut: 3 }]
+    let sheet = tbt_sheet(rules, true)
+    let data = tbt_data(.Admin, sheet)
+    let s = tbt_state(data)
+    data.lengths = [100, 60]
+    let one = tb_arming_text(s, data)
+    assert one.en == "2 ARMED. Rule 2 cannot fire in 1 item: it is too short." && one.es == "2 ARMADAS. La regla 2 no puede actuar en 1 elemento: es demasiado corto."
+    data.lengths = [100, 60, 59, 10]
+    assert tb_arming_text(s, data).en == "2 ARMED. Rule 1 cannot fire in 2 items: they are too short."
+    assert tb_short(data, sheet.rows[0]) == 2 && tb_short(data, sheet.rows[1]) == 3
+    // One that is switched off skips nothing, and long items leave the line as it was.
+    rules[0].enabled = false
+    assert tb_short(data, tbt_sheet(rules).rows[0]) == 0
+    data.lengths = [100, 81]
+    assert tb_arming_text(s, data) == tb_arm_text(s)
+}
