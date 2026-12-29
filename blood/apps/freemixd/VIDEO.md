@@ -123,7 +123,10 @@ its pictures, as it does for a managed `.mp4`.
 - When the daemon or the machine dies, the next launch cuts off the last
   incomplete fragment and writes the file's index. No synced fragment is lost.
 - With `--record-fallback-dir` the take goes on in that folder when the disk
-  fails or runs low.
+  fails or runs low. Each folder counts its own files, so the first file
+  there has the same name as the first one of the take, `cut.mov`, and its
+  `cut.wav` too. Rename one before you put both into one folder, or it
+  replaces the other. The timecode in the files gives their order.
 
 The launch mends the managed recordings of an earlier run folder by folder and
 says on standard error what it did. For the folders of the two Program
