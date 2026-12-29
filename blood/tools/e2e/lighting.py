@@ -52,6 +52,50 @@ def master(cli):
     return query(cli, "agent", "call", "mixer.get", "{}", "--control", os.environ["CONTROL"])["master"]
 
 
+def person(cli, gain):
+    """Somebody else sets the Master fader, with a command of their own."""
+    show = query(cli, "agent", "call", "show.get", "{}", "--control", os.environ["CONTROL"])
+    args = dict(gain_millidb=gain, project=show["project"], log=show["log"], revision=show["revision"], retryKey="person-%d" % time.time_ns())
+    query(cli, "agent", "call", "mixer.master_gain", json.dumps(args), "--control", os.environ["CONTROL"],
+          "--project", show["project"], "--grant", "audio")
+
+
+def settles(read, wanted, seconds=5):
+    """What `read` gives as soon as it is `wanted`, or the last answer after so many seconds."""
+    until = time.monotonic() + seconds
+    while True:
+        try:
+            now = read()
+        except (subprocess.SubprocessError, OSError) as fault:
+            now = fault
+        if now == wanted or time.monotonic() >= until:
+            return now
+        time.sleep(0.05)
+
+
+def spent(daemon, seconds=5):
+    """Processor time of the daemon's own process, in ms for each second of the clock."""
+    def ticks():
+        fields = Path("/proc/%d/stat" % daemon.pid).read_text().rsplit(")", 1)[1].split()
+        return int(fields[11]) + int(fields[12])
+    began, first = time.monotonic(), ticks()
+    time.sleep(seconds)
+    return (ticks() - first) * 1000 / os.sysconf("SC_CLK_TCK") / (time.monotonic() - began)
+
+
+class Held(threading.Thread):
+    """A desk that repeats where its fader stands, 20 times a second, as desks do."""
+
+    def __init__(self, socket, target, sequence):
+        super().__init__(daemon=True)
+        self.socket, self.target, self.sequence, self.gain, self.ended = socket, target, sequence, 0, threading.Event()
+
+    def run(self):
+        while not self.ended.wait(0.05):
+            self.sequence = (self.sequence + 1) % 256
+            self.socket.sendto(sacn(42, self.sequence, PACK(">BH", 0, self.gain), bytes([1]) * 16, 100, b"Test console"), self.target)
+
+
 def missed(cli):
     rows = query(cli, "remote", os.environ["CONTROL"], "stats", "--json")["rows"]
     counters = {r["metric"]: r.get("value") for r in rows}
@@ -264,6 +308,7 @@ def run():
         a_bind.close()
         s_bind.close()
         daemon = serve(stack, root, work, bundle, doc)
+        desk = None
 
         def read(peer):
             raw, sender = peer.recvfrom(2048)
@@ -336,7 +381,25 @@ def run():
             s.sendto(console(5), targets[s])
             expect(True)
             print("PASS both packet formats, bounded rate, sACN priority, failover, loss blackout and recovery")
+            gain = lambda: master(cli)["gain_millidb"]
+            desk = Held(s, targets[s], 5)
+            desk.start()
+            for turn in range(4):
+                # The desk moves last, and then the person. Whoever does not move takes nothing back.
+                person(cli, -12000 - turn)
+                assert settles(gain, -12000 - turn) == -12000 - turn, (turn, gain())
+                desk.gain = 16384 if turn % 2 == 0 else 32768
+                moved = -45000 if turn % 2 == 0 else -30000
+                assert settles(gain, moved) == moved, (turn, gain())
+                person(cli, -6000 - turn)
+                time.sleep(0.5)
+                assert gain() == -6000 - turn, (turn, gain())
+            print("PASS a desk and another client on one fader: whoever moves it last has it, and a desk at rest takes nothing back")
+            with_pictures = spent(daemon)
         finally:
+            if desk is not None:
+                desk.ended.set()
+                desk.join()
             stop(daemon)
         assert daemon.returncode == 0, daemon.returncode
         for peer in (a, s):
@@ -345,6 +408,42 @@ def run():
                 last = read(peer)
             assert last is False, "expected final blackout on shutdown"
         print("PASS last datagram on each granted output is blackout")
+
+        # The channel that the first run learned is in the file, and nothing else has changed there.
+        said, saved = log.read_text(), json.loads((home / "lighting.json").read_text())
+        assert "channel 2 is saved in the lighting file" in said, said[-2000:]
+        doc["ports"][0]["receive"][0]["controls"][0]["channel"] = dict(coarse=2)
+        assert saved == doc, saved
+        # The second run takes the file as it was saved, but for the pictures: the difference is what they cost.
+        del saved["picture"], saved["ports"][1]["cid"]
+        for port in saved["ports"]:
+            del port["send"]
+        daemon = serve(stack, root, work, bundle, saved)
+        desk = Held(s, targets[s], desk.sequence)
+        try:
+            muted = lambda: master(cli)["muted"]
+            assert settles(lambda: type(muted()), bool, 20) is bool, log.read_text()[-2000:]
+            desk.start()
+            sequence = 0
+            for slots, on in ((b"\0\0", None), (b"\0\xff", True), (b"\0\0", False)):
+                # One packet more: the first of a new source moves nothing.
+                for _ in range(2):
+                    sequence += 1
+                    a.sendto(art(20, sequence, slots), targets[a])
+                    time.sleep(0.1)
+                if on is not None:
+                    assert settles(muted, on) is on, (slots, muted())
+            assert "learned channel" not in log.read_text()
+            print("PASS the learned channel is saved in the lighting file and works after a restart without learning")
+            without = spent(daemon)
+            print("two pixel outputs of 16 pixels at 20 Hz, sampled from one input: %.0f ms of processor time a second, %.0f with them and %.0f without"
+                  % (with_pictures - without, with_pictures, without))
+        finally:
+            desk.ended.set()
+            if desk.ident is not None:
+                desk.join()
+            stop(daemon)
+        assert daemon.returncode == 0, daemon.returncode
 
 
 if __name__ == "__main__":
