@@ -104,7 +104,7 @@ test "phone calls: agents read freely and act only with the calls grant and a re
         let done = agt_ok(agt_call("sip.answer", r#"{"project":"1","log":"log-1","call":"4","input":"5","retryKey":"a"}"#, "calls")?)?
         assert agent_text(done, "call")? == "4" && PhtDesk.asked()[1].action == .Answer { call: 4, input: .Some(5) } && PhtDesk.asked()[1].key.is_some()
         // An agent never asks for the keys of a caller whom nobody vouches for.
-        let _ = agt_ok(agt_call("sip.keys", r#"{"project":"1","log":"log-1","call":"4","on":true,"retryKey":"c"}"#, "calls")?)?
+        let _ = agt_ok(agt_call("sip.keys", r#"{"project":"1","log":"log-1","call":"4","on":true,"retryKey":"c"}"#, "calls,automation")?)?
         assert PhtDesk.asked()[2].action == .Keys { call: 4, on: true, anyone: false } && PhtDesk.asked()[2].agent == .Some(true)
         let _ = agt_err(agt_call("sip.dial", r#"{"project":"1","log":"log-1","target":"9","retryKey":"b"}"#, "calls")?, "conflict")?
     } } } }

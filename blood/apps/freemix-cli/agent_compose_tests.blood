@@ -5,7 +5,7 @@ namespace freemix_cli_main
 /// The guard's answer for `path` with these grants and arguments, "ok" or the code of the refusal.
 priv fn acm_guard(grants: Vec<str>, path: str, more: str) -> str {
     let guard = if path.starts_with("keys.") { r#""project":"1","retryKey":"c.1""# } else { r#""project":"1","log":"log-1","revision":"5","retryKey":"c.1""# }
-    ags_guard(grants, path, "{${guard},${more}}")
+    ags_guard(grants, path, if more.is_empty() { "{${guard}}" } else { "{${guard},${more}}" })
 }
 
 /// `more` goes through with `base` and `grant`, and not with every other grant together.
@@ -68,7 +68,115 @@ test "agent compose: a playlist, its start times, buttons and rules need the gra
     let rule = r#""input":"2","generation":"4","fingerprint":"9","rule":"1","event":"completed","shortcut":"7","enabled":true"#
     acm_needs("edit", "triggers.add", rule, "automation")
     acm_needs("edit", "triggers.replace", rule, "automation")
-    acm_needs("edit", "triggers.move", r#""input":"2","generation":"4","fingerprint":"9","rule":"1","index":3"#, "edit")
+    acm_needs("edit", "triggers.move", r#""input":"2","generation":"4","fingerprint":"9","rule":"1","index":3"#, "automation")
+}
+
+test "agent compose: what a mix or an output shows, when the playlist starts and which group a strip is in need more than edit" {
+    acm_needs("edit", "mixes.configure", r#""mix":2,"name":"Stage","program":"3""#, "switch")
+    acm_needs("edit", "outputs.setRoute", r#""slot":1,"output":"2","source":"3","overlays":"clean","audio":"master""#, "switch")
+    acm_needs("edit", "outputs.clearRoute", r#""slot":1"#, "switch")
+    acm_needs("edit", "outputs.setDisplay", r#""slot":"primary","display":"d1","source":"program","scaling":"fit""#, "switch")
+    acm_needs("edit", "outputs.clearDisplay", r#""slot":"primary""#, "switch")
+    acm_needs("edit", "outputs.setFade", r#""output":"2","fades":false"#, "switch")
+    acm_needs("edit", "overlayDesk.setOutput", r#""channel":1,"output":"2","included":true"#, "switch")
+    acm_needs("edit", "telestrator.setRoute", r#""channel":2,"output":"2","included":true"#, "switch")
+    // Program goes back by itself after an operator's replay.
+    acm_needs("record", "replay.configure", r#""sources":["1"],"retentionSeconds":600,"transition":"cut","autoReturnFrames":5"#, "switch")
+    acm_needs("record", "replay.configure", r#""sources":["1"],"retentionSeconds":600,"transition":"cut""#, "record")
+    acm_needs("stream", "outputs.group", r#""action":"stop","outputs":["stream:1","recorder:1"]"#, "record")
+    acm_needs("stream", "outputs.group", r#""action":"start","outputs":["stream:1"]"#, "stream")
+    // A start that is due by the new time happens at once.
+    acm_needs("edit", "clocks.setTimecode", r#""zone":"UTC","output_bus":"a""#, "automation")
+    acm_needs("edit", "clocks.clearTimecode", "", "automation")
+    acm_needs("edit", "clocks.refreshZones", r#""zones":["Europe/Madrid"]"#, "automation")
+    // A muted group silences the strip, and leaving it is heard.
+    for path in ["mixer.group_add", "mixer.group_remove"] { acm_needs("edit", path, r#""group":1,"input":"2""#, "audio") }
+    acm_needs("edit", "mixer.group_delete", r#""group":1"#, "audio")
+    acm_needs("edit", "mixer.group_name", r#""group":1,"name":"Choir""#, "edit")
+    // How something looks stays an edit, also on air.
+    acm_needs("edit", "inputs.rename", r#""input":"2","name":"Left""#, "edit")
+}
+
+test "agent compose: undo and redo bring back only what the launch could save by itself" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
+        let step = agent_text(agt_ok(acm_saved_and_undone(5)?)?, "nextRedo")?
+        assert DtDaemon.revision() == 7
+        // Without the word of the shortcut's step, though every other grant is there.
+        for less in ["history", "history,edit,media,audio,stream,automation,record,clocks,script:1"] {
+            let no = agt_err(aot_call("history.redo", ",\"edit\":\"${step}\"", 7, less)?, "grant_required")?
+            std.r#test.assert_eq(less, agent_text(no, "message")?, "This redo brings back something that needs the launch grant switch, as saving it would. Nothing was changed. Ask the operator to do it.")
+            assert DtDaemon.commands().is_empty()
+        }
+        let _ = agt_ok(aot_call("history.redo", ",\"edit\":\"${step}\"", 7, "history,switch")?)?
+        assert DtDaemon.revision() == 8
+
+        // The text behind a number, taken away and brought back.
+        let wat = agent_text(std.json.Value.parse(agent_wat_example())?, "wat")?
+        let _ = agt_ok(aot_call("scripts.put", ",\"script\":\"9\",\"name\":\"A\",\"wat\":${std.json.encode(wat)}", 8, "edit")?)?
+        let top = agent_text(agt_ok(agt_call("show.get")?)?, "nextUndo")?
+        let no = agt_err(aot_call("history.undo", ",\"edit\":\"${top}\"", 9, "history,edit,switch,automation,script:8")?, "grant_required")?
+        assert agent_text(no, "message")?.contains("the launch grant script:9,")
+        let _ = agt_ok(aot_call("history.undo", ",\"edit\":\"${top}\"", 9, "history,script:9")?)?
+        let _ = agt_err(aot_call("history.redo", ",\"edit\":\"${top}\"", 10, "history,edit")?, "grant_required")?
+        let _ = agt_ok(aot_call("history.redo", ",\"edit\":\"${top}\"", 10, "history,script:9")?)?
+        // An edit of the look needs `history` alone.
+        let _ = agt_ok(aot_call("inputs.rename", r#","input":"2","name":"Left""#, 11, "edit")?)?
+        let last = agent_text(agt_ok(agt_call("show.get")?)?, "nextUndo")?
+        let _ = agt_ok(aot_call("history.undo", ",\"edit\":\"${last}\"", 12, "history")?)?
+        assert DtDaemon.revision() == 13
+    }
+}
+
+/// Saves a shortcut that cuts, takes it back with `history` alone, and gives show.get.
+priv fn acm_saved_and_undone(revision: u64) -> CliOutcome needs { DtDaemon, std.tasks.Tasks, std.sys.Clock, std.r#test.Asserts } fails { std.Malformed, AgentError } {
+    let _ = agt_ok(aot_call("shortcuts.save", r#","shortcut":"7","create":true,"name":"Opening","enabled":true,"steps":["cut"]"#, revision, "edit,switch")?)?
+    let step = agent_text(agt_ok(agt_call("show.get")?)?, "nextUndo")?
+    let _ = agt_ok(aot_call("history.undo", ",\"edit\":\"${step}\"", revision + 1, "history")?)?
+    agt_call("show.get")?
+}
+
+test "agent compose: undo is refused if the daemon does not say what it brings back, or no grant covers it" {
+    let server = freemix.control.ControlConfig.default_server()
+    let snapshot = freemix.control.snapshot_from_show(dt_show(), 5, server.engine_identity())
+    let access = AgentAccess { project: "1", grants: ["history", "edit", "switch"] }
+    let .Some(undo) = agent_catalogue().find({ s => s.path == "history.undo" }) else { assert false; return }
+    let .Some(redo) = agent_catalogue().find({ s => s.path == "history.redo" }) else { assert false; return }
+    // Nothing to undo: the daemon says so itself.
+    agent_history_guard(access, undo, snapshot)?
+    snapshot.edit_history.undo_depth = 1
+    snapshot.edit_history.next_undo = .Some(4)
+    let .Err(silent) = (try agent_history_guard(access, undo, snapshot)) else { assert false; return }
+    assert silent.code == "unavailable" && silent.message.contains("does not say")
+    snapshot.history_needs = .Some(freemix.protocol.HistoryNeeds { undo: ["switch", freemix.control.NEEDS_NO_GRANT.clone()], redo: ["stream"] })
+    let .Err(none) = (try agent_history_guard(access, undo, snapshot)) else { assert false; return }
+    assert none.code == "grant_required" && none.message.contains("no launch grant covers")
+    // The words of the other direction do not count.
+    snapshot.history_needs = .Some(freemix.protocol.HistoryNeeds { undo: ["switch"], redo: ["stream"] })
+    agent_history_guard(access, undo, snapshot)?
+    snapshot.edit_history.redo_depth = 1
+    assert (try agent_history_guard(access, redo, snapshot)).is_err()
+}
+
+test "agent compose: a key gets a shortcut only if the launch names the scripts that the daemon says it starts" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(asg_show()) } {
+        // Past the check, the made-up version of the key file is refused.
+        for (does, grants, code) in [("shortcut 12", "automation,script:1", "grant_required"), ("shortcut 12", "automation,script:1,script:3", "revision_conflict"),
+            ("shortcut 10", "automation", "grant_required"), ("shortcut 13", "automation", "revision_conflict")] {
+            let before = DtDaemon.counts().0
+            let no = agt_err(acm_key(does, grants)?, code)?
+            if code == "grant_required" { assert agent_text(no, "message")?.contains("Nothing was saved.") }
+            std.r#test.assert_eq("${does} with ${grants}: sessions", DtDaemon.counts().0, before + 1)
+        }
+        // What is no shortcut needs no daemon.
+        let before = DtDaemon.counts().0
+        let _ = agt_err(acm_key("cut", "automation,switch")?, "revision_conflict")?
+        assert DtDaemon.counts().0 == before && DtDaemon.commands().is_empty()
+    }
+}
+
+priv fn acm_key(does: str, grants: str) -> CliOutcome needs { DtDaemon, std.tasks.Tasks, std.sys.Clock } fails { std.Malformed } {
+    agt_run(["agent", "call", "keys.set", "-", "--control", AGT_LOCAL, "--project", "1", "--grant", grants.clone(), "--keymap", KDT_FILE],
+        "{\"project\":\"1\",\"retryKey\":\"k.1\",\"version\":\"made-up\",\"keys\":\"F9\",\"does\":\"${does}\"}")?
 }
 
 test "agent compose: a control of a surface needs the grant of what it moves" {
@@ -88,7 +196,26 @@ test "agent compose: a control of a surface needs the grant of what it moves" {
     let wide = "${layout.replace("PROFILE", "x-touch")},\"operator\":true"
     for less in [["media", "audio", "replay"], ["media", "audio", "automation"], ["media", "replay", "automation"]] { assert acm_guard(less.clone(), "surfaces.profile", wide) == "grant_required" }
     assert acm_guard(["media", "audio", "replay", "automation"], "surfaces.profile", wide) == "ok"
+
+    // The rights of a device are those of every control that it has already.
+    let device = r#""version":"v1","device":"desk","midi":"X-Touch","access":"ROLE""#
+    acm_needs("media", "surfaces.device", device.replace("ROLE", "audio"), "audio")
+    acm_needs("media", "surfaces.device", device.replace("ROLE", "replay"), "replay")
+    for less in ["audio", "replay", "switch", "automation"] {
+        let grants: Vec<str> = ["media"]
+        for name in ["audio", "replay", "switch", "automation"] { if name != less { grants.push(name.clone()) } }
+        std.r#test.assert_eq("operator access without ${less}", acm_guard(grants, "surfaces.device", device.replace("ROLE", "operator")), "grant_required")
+    }
+    assert acm_guard(["media", "audio", "replay", "switch", "automation"], "surfaces.device", device.replace("ROLE", "operator")) == "ok"
 }
+
+test "agent compose: a caller's keys set off trigger rules only with automation" {
+    let keys = r#""call":"4","on":true"#
+    assert acr_calls(["calls"], keys) == "grant_required" && acr_calls(["calls", "automation"], keys) == "ok"
+    assert acr_calls(["calls"], keys.replace("true", "false")) == "ok"
+}
+
+priv fn acr_calls(grants: Vec<str>, more: str) -> str { ags_guard(grants, "sip.keys", "{\"project\":\"1\",\"log\":\"log-1\",\"retryKey\":\"c.1\",${more}}") }
 
 test "agent compose: a key of the console needs the grant of its action, and none covers vMix functions" {
     let rows: [(str, str); 14] = [
@@ -115,11 +242,11 @@ test "agent compose: every call of a script needs the grant of the method that d
     let said: Vec<str> = []
     for (word, grant) in rows { said.push("${word} ${grant}") }
     for verb in freemix.script.Verb.all() {
-        let line = "${verb.word()} ${agent_call_grant(.Act(verb))}"
+        let line = "${verb.word()} ${freemix.control.script_call_grant(.Act(verb))}"
         std.r#test.assert_eq(line, said.contains(line), true)
     }
     // Reading the show, saying something and waiting do nothing.
-    for call in [freemix.script.Call.Read(freemix.script.Builtin.Program), freemix.script.Call.Read(freemix.script.Builtin.Preview), freemix.script.Call.Pause] { assert agent_call_grant(call) == "edit" }
+    for call in [freemix.script.Call.Read(freemix.script.Builtin.Program), freemix.script.Call.Read(freemix.script.Builtin.Preview), freemix.script.Call.Pause] { assert freemix.control.script_call_grant(call) == "edit" }
 
     // The manifest of a module that cuts.
     let .Ok(script) = freemix.script.load_wasm_script(std.enc.base64_decode_vec(SWT_CUTTER, .Standard) ?? []) else { assert false; return }
@@ -181,6 +308,9 @@ test "agent compose: a shortcut goes on a button, a rule or a surface only if th
     }
     assert (try agent_surface_scripts(access, profile, std.json.Value.parse(r#"{"operator":true}"#)?, snapshot)).is_err()
     agent_surface_scripts(access, profile, std.json.Value.parse("{}")?, snapshot)?
+    let .Some(device) = catalogue.find({ s => s.path == "surfaces.device" }) else { assert false; return }
+    assert (try agent_surface_scripts(access, device, std.json.Value.parse(r#"{"access":"operator"}"#)?, snapshot)).is_err()
+    agent_surface_scripts(access, device, std.json.Value.parse(r#"{"access":"audio"}"#)?, snapshot)?
     access.grants.push("script:3")
     agent_surface_scripts(access, profile, std.json.Value.parse(r#"{"operator":true}"#)?, snapshot)?
 }
@@ -199,5 +329,7 @@ test "agent compose: an agent fires the operator's own cue and shortcut with aut
     }
     // And the help says so where the grant is given.
     let sentence = "may press every shortcut and fire every cue of the show, whatever they contain (a stream start too)"
-    assert AGENT_HELP.contains("automation: ${sentence}.") && MCP_GRANTS_HEAD.contains("`automation`: ${sentence}.")
+    assert AGENT_HELP.contains("automation: ${sentence},\n  except scripts: a script step runs only if the launch names it with script:ID.")
+    assert MCP_GRANTS_HEAD.contains("`automation`: ${sentence}, except\n  scripts: a script step runs only if the launch names it with `script:ID`.")
+    assert AGENT_HELP.contains("script:ID allows a number, whatever stands there") && MCP_GRANTS_HEAD.contains("`--grant script:ID` allows a number, whatever stands there")
 }

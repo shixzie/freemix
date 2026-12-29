@@ -151,7 +151,7 @@ priv fn agent_phones_specs(mut out: Vec<AgentSpec>) {
         [agent_param("target", .Text { bytes: freemix.protocol.MAX_PHONE_TARGET }, "A number for the phone system, or sip:who@address."), input].to_vec()))
     out.push(agent_run_spec("sip.press", "Press telephone keys in a call, for a menu or a conference PIN.", .Operator, "calls",
         [call.clone(), agent_param("digits", .Text { bytes: freemix.protocol.MAX_PHONE_DIGITS }, "0 to 9, *, # and A to D.")].to_vec()))
-    out.push(agent_run_spec("sip.keys", "Let the telephone keys of a caller set off the armed key_pressed triggers of the caller's input, or stop that. Off for every new call. Only for callers with an invitation and those you called; for others the operator has to allow it.", .Operator, "calls",
+    out.push(agent_run_spec("sip.keys", "Let the telephone keys of a caller set off the armed key_pressed triggers of the caller's input, or stop that. Off for every new call. Only for callers with an invitation and those you called; for others the operator has to allow it. To allow it needs the launch grant automation as well.", .Operator, "calls",
         [call.clone(), agent_param("on", .Flag, "True to allow, false to stop.")].to_vec()))
     out.push(agent_run_spec("sip.music", "Let the show hear what a caller's phone sends while it holds the call, which is mostly music, or stop that. Off for every new call.", .Operator, "calls",
         [call, agent_param("on", .Flag, "True to let it be heard, false for silence.")].to_vec()))

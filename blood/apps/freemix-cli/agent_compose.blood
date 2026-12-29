@@ -4,6 +4,11 @@ namespace freemix_cli_main
 // agent's launch does not have. So everything inside needs, at the save, the
 // grant that it needs by itself. Shortcuts are in agent_operate.blood. The
 // daemon cannot check any of it: it does not know the grants of a launch.
+//
+// The rule is about what the show would do after the change, not about the words
+// of the call: at once, at a time, at an event or at somebody's later press.
+// How an input, a scene or a title looks, wherever it shows, is `edit`. Which
+// picture goes to Program, a mix, an output or an overlay is `switch`.
 
 priv const AGENT_STEP_GRANTS: str = "A step needs the launch grant that it needs by itself: switch, media, audio, stream, or automation for a cue."
 
@@ -34,6 +39,17 @@ priv fn agent_compose_guard(access: AgentAccess, spec: AgentSpec, args: std.json
             agent_need(access, if action == "shortcut" { "automation" } else { "media" }, "A button that does ${action}")?
         },
         "triggers.add" | "triggers.replace" => agent_need(access, "automation", "The shortcut of a rule")?,
+        "triggers.move" => agent_need(access, "automation", "Another order of rules, which changes what runs first,")?,
+        // A start that is due by the new time happens at once.
+        "clocks.setTimecode" | "clocks.clearTimecode" | "clocks.refreshZones" => agent_need(access, "automation", "Another time for the playlist's starts")?,
+        // On the picture at once, as a cut would be.
+        "mixes.configure" | "outputs.setRoute" | "outputs.clearRoute" | "outputs.setDisplay" | "outputs.clearDisplay" | "outputs.setFade" | "overlayDesk.setOutput" | "telestrator.setRoute" =>
+            agent_need(access, "switch", "What a mix or an output shows")?,
+        "replay.configure" => {
+            if agent_has(args, "autoReturnFrames") { agent_need(access, "switch", "autoReturnFrames, which takes Program back after a replay,")? }
+        },
+        // The group's fader, mute and solo apply to the strip, or no longer do.
+        "mixer.group_add" | "mixer.group_remove" | "mixer.group_delete" => agent_need(access, "audio", "Another group for a strip, which changes its level at once,")?,
         "surfaces.bind" => {
             if agent_surface_grant(agent_text(args, "kind")?, agent_text(args, "target")?)? is .Some(grant) { agent_need(access, grant, "This target")? }
         },
@@ -43,6 +59,20 @@ priv fn agent_compose_guard(access: AgentAccess, spec: AgentSpec, args: std.json
             if wide || profile.role(false) == "audio" { agent_need(access, "audio", "A layout with faders")? }
             if wide || profile.role(false) == "replay" { agent_need(access, "replay", "A layout for the replay desk")? }
             if wide { agent_need(access, "automation", "A layout with shortcuts")? }
+        },
+        "outputs.group" => {
+            if output_group_args(args)?.outputs.any { output => output.token().starts_with("recorder:") } { agent_need(access, "record", "A recorder in the group")? }
+        },
+        // What the bindings that are there already may reach from now on.
+        "surfaces.device" => {
+            let reach = agent_text(args, "access")?
+            for grant in ["audio", "replay", "switch", "automation"] {
+                if reach == "operator" || reach == grant { agent_need(access, grant, "A device with ${reach} access")? }
+            }
+        },
+        // A caller's keys then fire what the operator armed.
+        "sip.keys" => {
+            if agent_bool(args, "on")? { agent_need(access, "automation", "To let a caller set off trigger rules")? }
         },
         "keys.set" => {
             // Words that say nothing are refused with their field further on.
@@ -82,27 +112,10 @@ priv fn agent_cue_guard(access: AgentAccess, cue: freemix.protocol.CueEditCue) f
 
 // ---- Scripts -------------------------------------------------------------
 
-/// The grant of the method that does the same by itself. No default arm: a new call has to say what it needs.
-priv fn agent_call_grant(call: freemix.script.Call) -> str {
-    match call {
-        .Read(_) | .Pause => "edit",
-        .Act(verb) => match verb {
-            .Preview | .Cut | .Transition | .Stinger | .Ftb | .FtbOff | .Overlay | .OverlayOff | .TitleOn | .TitleOff => "switch",
-            .TitleText | .TitleNumber | .TitleAdd => "edit",
-            .Gain | .Mute | .Unmute => "audio",
-            .PlaylistStart | .PlaylistStop => "automation",
-            .Play | .Pause | .Seek | .Restart | .PageNext | .PagePrevious | .PageFirst | .PageLast | .PageGoto => "media",
-            .RecordStart | .RecordStop => "record",
-            .StreamStart | .StreamStop => "stream",
-            .Clock => "clocks",
-        },
-    }
-}
-
 /// A module's manifest has every call that the module imports. The daemon refuses one that does not match the module.
 priv fn agent_script_calls(access: AgentAccess, manifest: str) fails { AgentError } {
     let .Ok(program) = freemix.script.parse(manifest) else { fail agent_bad("manifest") }
-    for (call, _) in program.calls() { agent_need(access, agent_call_grant(call), "The script's call ${call.word()}")? }
+    for (call, _) in program.calls() { agent_need(access, freemix.control.script_call_grant(call), "The script's call ${call.word()}")? }
 }
 
 /// A launch that does not name the script may only make a new one, and not under an ID that a shortcut starts already.
@@ -129,6 +142,31 @@ priv fn agent_script_new(fd: std.os.Fd, mut wire: RemoteWire, access: AgentAcces
         .Err(e) => {
             if e.code != "not_found" { fail e.clone() }
         },
+    }
+}
+
+// ---- Undo and redo -------------------------------------------------------
+
+/// The step at the end of the history may be anybody's. The daemon says what it brings back.
+priv fn agent_history_guard(access: AgentAccess, spec: AgentSpec, snapshot: freemix.protocol.SnapshotMessage) fails { AgentError } {
+    let (step, depth) = match spec.path {
+        "history.undo" => ("undo", snapshot.edit_history.undo_depth),
+        "history.redo" => ("redo", snapshot.edit_history.redo_depth),
+        _ => return,
+    }
+    // The daemon refuses that by itself.
+    if depth == 0 { return }
+    let .Some(needs) = snapshot.history_needs.clone() else {
+        fail agent_error("unavailable", "The daemon does not say what this ${step} brings back. Nothing was changed. Ask the operator to do it.")
+    }
+    let wanted = if step == "undo" { needs.undo.clone() } else { needs.redo.clone() }
+    for grant in wanted {
+        if agent_holds(access, grant) { continue }
+        if grant == freemix.control.NEEDS_NO_GRANT {
+            fail agent_error("grant_required", "This ${step} brings back something that no launch grant covers. Nothing was changed. Ask the operator to do it.")
+        }
+        fail agent_error("grant_required",
+            "This ${step} brings back something that needs the launch grant ${grant}, as saving it would. Nothing was changed. Ask the operator to do it.")
     }
 }
 
@@ -169,7 +207,12 @@ priv fn agent_surface_scripts(access: AgentAccess, spec: AgentSpec, args: std.js
     if spec.path == "surfaces.bind" && agent_text(args, "kind")? == "button" {
         if freemix.automation.surface_action(agent_text(args, "target")?) is .Some(.Shortcut(id)) { agent_shortcut_scripts(access, snapshot, id, "saved")? }
     }
-    if spec.path == "surfaces.profile" && agent_optional_flag(args, "operator")? {
+    let wide = match spec.path {
+        "surfaces.profile" => agent_optional_flag(args, "operator")?,
+        "surfaces.device" => agent_text(args, "access")? == "operator",
+        _ => false,
+    }
+    if wide {
         // The first one tells about a show that is too large, whatever its ID.
         agent_shortcut_scripts(access, snapshot, 0, "saved")?
         for row in snapshot.shortcuts { agent_shortcut_scripts(access, snapshot, row.id, "saved")? }

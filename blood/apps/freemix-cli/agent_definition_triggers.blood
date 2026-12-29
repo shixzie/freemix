@@ -102,7 +102,7 @@ priv fn ad_trigger_specs(mut out: Vec<AgentSpec>) {
     let replace: Vec<AgentParam> = [rule.clone()]
     for p in ad_trigger_rule_params() { replace.push(p.clone()) }
     out.push(ad_trigger_write("triggers.replace", "Replaces a rule whole, where it stands, and disarms it if it changed. ${held}", replace))
-    out.push(ad_trigger_write("triggers.move", "Moves a rule, which changes the order in which rules run.", [rule.clone(),
+    out.push(ad_trigger_write("triggers.move", "Moves a rule, which changes the order in which rules run. Needs the launch grant automation as well.", [rule.clone(),
         agent_param("index", .Int { low: 0, high: most - 1 }, "Place afterwards, from 0.")]))
     out.push(ad_trigger_write("triggers.remove", "Removes a rule. If it was armed, it stops acting.", [rule]))
 }

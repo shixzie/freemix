@@ -145,7 +145,7 @@ class Operator:
 
     def other_mix(self, n):
         asked = time.monotonic()
-        self.d.order("mixes.configure", mix=2, name="Two", program=str(n))
+        self.d.order("mixes.configure", "edit,switch", mix=2, name="Two", program=str(n))
         self.done((*self.state[:2], n), asked, "mix 2 shows input %d" % n)
 
 
@@ -153,7 +153,7 @@ def main():
     pick = random.Random(int(os.environ.get("FM_SEED", "11")))
     bundle = new_show("walls", 15, [(n, "In %d" % n, MARK[n], LENGTH, TONE.get(n, 0)) for n in INPUTS], 1, 2)
     d = Daemon(bundle, "--record-program", CLIP, "--record-on-start")
-    d.order("mixes.configure", mix=2, name="Two", program="4")
+    d.order("mixes.configure", "edit,switch", mix=2, name="Two", program="4")
     d.order("multiview.set", slot=1, name="One", columns=4, rows=2, cells=WALLS[1], labels=True, tally=True, clocks=True, meters=sorted(METERS))
     d.order("multiview.set", slot=2, name="Two", columns=4, rows=2, cells=WALLS[2], labels=False, tally=True, clocks=False)
     op, first = Operator(d), Session(d.control)

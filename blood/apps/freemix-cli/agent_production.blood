@@ -99,7 +99,7 @@ priv fn agent_production_specs(mut out: Vec<AgentSpec>) {
         agent_param("offset", .Int { low: 0, high: freemix.protocol.MAX_CLOCK_DESK_CLOCKS.to_i64() }, "Position of the first clock, from next_offset. Default 0. Start again when the revision changes between pages.", true),
         agent_param("check_zones", .Flag, "True reads the server's time zone files again. zone_changes lists the zones whose rules changed since the show saved them. Needs a Graphics or Admin token.", true),
     ]))
-    out.push(agent_spec("clocks.refreshZones", "Save the server's present time zone rules for every clock and timed playlist start of these zones, as one undoable edit. Clock values and start times can move.",
+    out.push(agent_spec("clocks.refreshZones", "Save the server's present time zone rules for every clock and timed playlist start of these zones, as one undoable edit. Clock values and start times can move. Needs the launch grant automation as well.",
         .Graphics, "edit", true, [agent_param("zones", .Array { limit: freemix.protocol.MAX_CLOCK_DESK_ZONES }, "Zone names, such as those in zone_changes of clocks.list.")]))
     agent_timecode_specs(mut out)
     agent_tempo_specs(mut out)

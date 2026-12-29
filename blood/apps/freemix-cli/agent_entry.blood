@@ -18,10 +18,11 @@ Agents:
   Options: --timeout-ms 50..10000 (per call), --project ID, --grant NAME[,NAME...].
   Grant names: graphics-read, switch, edit, media, audio, plugins, clocks, automation,
   record, stream, replay, history, station, pairing, calls. Every write grant needs --project.
-  automation: may press every shortcut and fire every cue of the show, whatever they contain (a stream start too).
-  Only a script in a shortcut needs script:ID as well.
-  What an agent saves into a shortcut, cue, script, playlist, button or key needs the grant of each action in it.
-  script:ID lets the session run, stop, replace and remove that one script.
+  automation: may press every shortcut and fire every cue of the show, whatever they contain (a stream start too),
+  except scripts: a script step runs only if the launch names it with script:ID.
+  What an agent changes needs the grant of each action that the show then does, at once, at a time, at an event or at a later press.
+  script:ID allows a number, whatever stands there: to run, stop, replace and remove that one script, also as another launch wrote it.
+  history undoes and redoes anybody's edits, but brings back nothing that this launch could not save by itself.
   --program-calls 1..1000, --program-calls-per-second 1..100, --program-compute-ms 10..2000: less for each program.
   Each program runs in a process of its own. On Linux it has no file, no network and no other process, and gives way to the show.
   Programs are kept for a day in ~/.local/state/freemix/programs (or under XDG_STATE_HOME), sealed with the secret in seal.key there.

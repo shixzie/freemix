@@ -378,7 +378,7 @@ def keys():
     except Failed as why:
         refused = str(why)
     check("a caller without an invitation is refused", "permission_denied" in refused, refused)
-    status, got, why = d.agent("sip.keys", {"call": str(e_call["call"]), "on": True, "retryKey": "e1"}, "--grant", "calls", "--project", str(deep(d.seen, "project")))
+    status, got, why = d.agent("sip.keys", {"call": str(e_call["call"]), "on": True, "retryKey": "e1"}, "--grant", "calls,automation", "--project", str(deep(d.seen, "project")))
     check("for an agent too", status and "permission_denied" in str(got) + why, (got, why))
     press(eve, e_call, "1")
     check("so the keys do nothing", d.program() == 1, d.program())

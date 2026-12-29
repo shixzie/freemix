@@ -115,7 +115,7 @@ test "agent catalogue: a receipt never repeats typed text, not even when the dae
 
 test "agent operate: a mix, a Stinger slot and a multiview are set up and read back" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
-        let _ = agt_ok(aot_call("mixes.configure", r#","mix":2,"name":"Stage","program":"3","preview":"4""#, 5, "edit")?)?
+        let _ = agt_ok(aot_call("mixes.configure", r#","mix":2,"name":"Stage","program":"3","preview":"4""#, 5, "edit,switch")?)?
         let mixes = agt_ok(agt_call("mixes.list")?)?.get("items")?
         assert mixes.len() == 2 && agent_text(mixes.at(1)?, "program")? == "3"
         let _ = agt_ok(aot_call("mixes.setOverlay", r#","mix":2,"channel":1,"source":"1","frames":0"#, 6, "switch")?)?

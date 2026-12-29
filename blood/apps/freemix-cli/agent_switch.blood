@@ -77,7 +77,7 @@ priv fn agent_switch_specs(mut out: Vec<AgentSpec>) {
     ]))
     out.push(output_group_spec())
     for op in ["undo", "redo"] {
-        out.push(agent_spec("history.${op}", "Apply ${op} to the next shared project history entry. Can change other operators' edits.", .Graphics, "history", true, [
+        out.push(agent_spec("history.${op}", "Apply ${op} to the next shared project history entry. Can change other operators' edits. Refused if the step brings back what this launch could not save by itself, such as a cue with a stream start; the refusal names the grant.", .Graphics, "history", true, [
             agent_param("edit", .Id, "Exact next edit ID returned by show.get."),
         ]))
     }

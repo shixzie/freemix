@@ -138,10 +138,10 @@ def main():
     d = Daemon(P, BUNDLE, "--record-program", CLIP, "--record-program-2", LOBBY, "--record-output-2", "2", "--record-on-start")
     time.sleep(2)
     # First output 2 is left out, then it fades in a length of its own.
-    d.agent("outputs.setFade", {"output": "2", "fades": False}, "edit")
+    d.agent("outputs.setFade", {"output": "2", "fades": False}, "edit,switch")
     need(told(d) == (False, None, "program", "linear"), "output 2 is not told as left out: %r" % (told(d),))
     black_and_back(d, LONG)
-    d.agent("outputs.setFade", {"output": "2", "fades": True}, "edit")
+    d.agent("outputs.setFade", {"output": "2", "fades": True}, "edit,switch")
     d.agent("outputs.setFadeLength", {"output": "2", "frames": OWN}, "edit")
     need(told(d) == (True, OWN, "program", "linear"), "the length of output 2 is not told: %r" % (told(d),))
     black_and_back(d, OWN)

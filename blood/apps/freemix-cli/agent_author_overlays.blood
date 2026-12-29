@@ -120,7 +120,7 @@ priv fn au_overlay_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("overlayDesk.setAppearance", "Sets where a channel sits and its border. Seen at once if the channel is on air.",
         .Graphics, GX_EDIT, true, [au_channel_param(), agent_param("position", .Choice(positions), "Place in the picture."),
             agent_param("border", .Choice(borders), "Border.")]))
-    out.push(agent_spec("overlayDesk.setOutput", "Assigns a channel to one project output, or takes it back. The other outputs stay as they are.",
+    out.push(agent_spec("overlayDesk.setOutput", "Assigns a channel to one project output, or takes it back. The other outputs stay as they are. Needs the launch grant switch as well.",
         .Graphics, GX_EDIT, true, [au_channel_param(), agent_param("output", .Id, "Output ID from overlayDesk.outputs."),
             agent_param("included", .Flag, "True assigns the channel, false takes it back.")]))
 }

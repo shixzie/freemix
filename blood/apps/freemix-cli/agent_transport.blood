@@ -399,6 +399,7 @@ priv fn agent_answer(fd: std.os.Fd, mut wire: RemoteWire, access: AgentAccess, s
             if agent_counter(args, "revision")? == snapshot.revision {
                 if payload is .Shortcut { operation: .Invoke { shortcut, .. } } { agent_shortcut_scripts(access, snapshot, shortcut)? }
                 if agent_bound_shortcut(spec, args)? is .Some(shortcut) { agent_shortcut_scripts(access, snapshot, shortcut, "saved")? }
+                agent_history_guard(access, spec, snapshot)?
                 if payload is .SetScript { .. } { agent_script_new(fd, mut wire, access, server, args, id, snapshot, until)? }
             }
             if payload is .StopScript { .. } { agent_script_owns(fd, mut wire, server, args, id, snapshot.revision, until)? }

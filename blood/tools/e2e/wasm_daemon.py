@@ -466,7 +466,12 @@ def main():
     agent_save("scripts.remove", "co-3", "edit", "does not name script 14", script="14")
     agent_save("scripts.module", "co-4", "edit,script:14", **again)
     expect(show.row(14)["name"] == "Other", "the named script was not replaced: %s" % show.row(14))
-    passed("an agent saves no stream start without the grant stream, and replaces and removes only the script that its launch names")
+    # Undo would swap the text behind the number just as well.
+    step = show.agent("show.get", {})["nextUndo"]
+    agent_save("history.undo", "co-5", "history,edit,switch,automation", "needs the launch grant script:14", edit=step)
+    agent_save("history.undo", "co-6", "history,script:14", edit=step)
+    expect(show.row(14)["name"] != "Other", "the undo did not bring the script back: %s" % show.row(14))
+    passed("an agent saves no stream start without the grant stream, and replaces, removes and undoes only the script that its launch names")
     passed("a shortcut starts a script for an agent, and takes one from it, only with that script's grant")
 
     actors(show)

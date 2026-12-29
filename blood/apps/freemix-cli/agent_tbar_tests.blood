@@ -21,7 +21,7 @@ test "agent t-bar: the main mix is moved, shown and ended like any other" {
 
 test "agent t-bar: a held bar of a secondary mix shows its effect and its place" {
     provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(dt_show()) } {
-        let _ = agt_ok(aot_call("mixes.configure", r#","mix":2,"name":"Stage","program":"3","preview":"4""#, 5, "edit")?)?
+        let _ = agt_ok(aot_call("mixes.configure", r#","mix":2,"name":"Stage","program":"3","preview":"4""#, 5, "edit,switch")?)?
         let _ = agt_ok(aot_call("mixes.tbarStart", r#","mix":2,"effect":"slide""#, 6, "switch")?)?
         let _ = agt_ok(aot_call("mixes.tbarMove", r#","mix":2,"position":10000"#, 7, "switch")?)?
         let items = agt_ok(agt_call("mixes.list")?)?.get("items")?

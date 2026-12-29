@@ -238,7 +238,7 @@ priv fn agent_surface_specs(mut out: Vec<AgentSpec>) {
         agent_param("touch", .Text { bytes: 32 }, "Touch sensor of a fader.", true), agent_param("motor", .Flag, "The fader has a motor.", true),
         agent_param("style", .Choice(["twos-complement", "offset", "sign-bit", "absolute"]), "How an encoder or wheel counts, as learned.", true)]))
     out.push(agent_spec("surfaces.unbind", "Remove one binding.", .Operator, "media", true, [version.clone(), device.clone(), kind, control]))
-    out.push(agent_spec("surfaces.device", "Add a MIDI device, or change the name or role of one.", .Operator, "media", true, [version.clone(), device.clone(), midi.clone(),
+    out.push(agent_spec("surfaces.device", "Add a MIDI device, or change the name or role of one. Its access needs the same launch grant as well, and operator needs audio, replay, switch and automation.", .Operator, "media", true, [version.clone(), device.clone(), midi.clone(),
         agent_param("access", .Choice(["audio", "replay", "operator"]), "What its controls may reach: the mixer, the replay decks, or both, shortcuts and PTZ cameras.")]))
     out.push(agent_spec("surfaces.brightness", "Set the brightness of a Stream Deck.", .Operator, "media", true, [version.clone(), device.clone(),
         agent_param("percent", .Int { low: 1, high: 100 }, "Percent of full brightness.")]))

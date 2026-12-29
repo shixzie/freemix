@@ -414,11 +414,11 @@ priv fn agent_audio_group_specs(mut out: Vec<AgentSpec>) {
     out.push(agent_spec("mixer.group_create", "Create a strip group: one fader, mute and solo over several strips, which keep their own values. Take a number whose used is false in mixer.get.",
         .Graphics, "edit", true, [group.clone(), name.clone()]))
     out.push(agent_spec("mixer.group_name", "Rename a strip group. A project edit.", .Graphics, "edit", true, [group.clone(), name]))
-    out.push(agent_spec("mixer.group_add", "Put a strip into a strip group. The group's fader, mute and solo then apply to it at once. Refused if the strip is in another group: remove it there first.",
+    out.push(agent_spec("mixer.group_add", "Put a strip into a strip group. The group's fader, mute and solo then apply to it at once. Refused if the strip is in another group: remove it there first. Needs the launch grant audio as well.",
         .Graphics, "edit", true, [group.clone(), input.clone()]))
-    out.push(agent_spec("mixer.group_remove", "Take a strip out of its strip group. It then sounds at its own level, also if the group is muted.",
+    out.push(agent_spec("mixer.group_remove", "Take a strip out of its strip group. It then sounds at its own level, also if the group is muted. Needs the launch grant audio as well.",
         .Graphics, "edit", true, [group.clone(), input]))
-    out.push(agent_spec("mixer.group_delete", "Delete a strip group. Its strips stay and sound at their own levels, also if the group was muted.", .Graphics, "edit", true, [group.clone()]))
+    out.push(agent_spec("mixer.group_delete", "Delete a strip group. Its strips stay and sound at their own levels, also if the group was muted. Needs the launch grant audio as well.", .Graphics, "edit", true, [group.clone()]))
     out.push(agent_spec("mixer.group_gain", "Set the fader of a strip group. It is added to the level of each of its strips, whose own faders do not move.", .Audio, "audio", true, [group.clone(),
         agent_audio_gain_param("gain_millidb", "Thousandths of a dB. 0 changes nothing.", freemix.protocol.MAX_MIXER_GAIN_MILLIDB)]))
     out.push(agent_spec("mixer.group_mute", "Mute or unmute a strip group. All of its strips leave every mix together, within 5 ms; their own mutes do not change.", .Audio, "audio", true, [group.clone(),
