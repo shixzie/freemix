@@ -19,6 +19,19 @@ priv fn greys_from(path: str, first: u64) -> Option<u64> needs { freemix.process
     .Some(count)
 }
 
+/// How many pictures the file has from `first` on. If it is not such a file, the test ends with what is there.
+priv fn greys_told(path: str, first: u64) -> u64 needs { freemix.process.Processes, std.sys.Fs, std.test.Asserts }
+    fails { freemix.process.ProcError, std.sys.IoError } {
+    if greys_from(path, first)? is .Some(count) { return count }
+    let said = "${path} does not go on with picture ${first}, grey ${grey_of(first)}. Its folder has:"
+    for entry in std.sys.Fs.list(std.path.parent(path) ?? "/")? { said.push(" ${entry.name}") }
+    let video = decoded_video(path)?
+    said.push(". Read from it: ${video.len()} bytes, greys")
+    for n in 0..std.num.min<u64>(video.len() / MOV_FRAME, 24) { said.push(" ${video[n * MOV_FRAME + MOV_FRAME / 2]}") }
+    std.test.assert_msg(false, said)
+    0
+}
+
 priv fn fault_mov(encoder: SinkEncoder, dir: str) -> SinkSpec {
     let spec = edit_mov(encoder)
     spec.target = .File { path: "${dir}/cut.mov", container: .Mov, wav: .Some("${dir}/cut.wav") }
@@ -229,9 +242,11 @@ priv fn check_second_disk(encoder: SinkEncoder, root: str)
     let leaf = manifest_name("cut.mov")
     let .Some(book) = read_book(root, leaf) else { assert false; return }
     assert book.finished && book.parts.len() == 2 && read_book(other, leaf) == .Some(book.clone())
-    let (one, two) = ("${root}/cut.mov", "${other}/${part_leaf("cut.mov", 2)}")
-    let .Some(first) = greys_from(one, 0)? else { assert false; return }
-    let .Some(second) = greys_from(two, first)? else { assert false; return }
+    // Each folder counts its own files, so the first one of the second disk has the plain name too.
+    assert book.parts[0].number == 1 && book.parts[1].number == 1
+    let (one, two) = ("${root}/cut.mov", "${other}/cut.mov")
+    let first = greys_told(one, 0)?
+    let second = greys_told(two, first)?
     // Half of the second fragment was written on the first disk. All of it is on the second one, and once.
     assert first > 0 && second > 0 && first + second == 45
     assert book.parts[0].frames == first && book.parts[1].frames == second

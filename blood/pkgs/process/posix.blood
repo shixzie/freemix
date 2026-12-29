@@ -123,6 +123,7 @@ priv fn close_ends(mut e: Ends) needs { std.os.Libc } {
     shut(mut e.out_parent)
     shut(mut e.err_parent)
     shut(mut e.extra_parent)
+    shut(mut e.note_parent)
 }
 
 /// Moves `fd` to a close-on-exec descriptor at or above LIFT_MIN, closing the original.

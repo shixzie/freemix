@@ -3,21 +3,19 @@ namespace freemixd_main
 // A group stop while one encoder will not go away. When each is ended is judged with a clock of its own in
 // pkgs/live_sink/stop_order_tests.blood, and in real time by tools/e2e/output_stop.sh.
 
-/// Sink `deaf` is asked to stop and does not end, until `OgStage.kill`.
-priv layer OghDeaf(deaf: u64): freemix.live_sink.Sinks needs { freemix.live_sink.Sinks } {
-    fn status(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } {
-        let st = freemix.live_sink.Sinks.status(handle)?
-        if handle.id == deaf && st.phase == .Finished {
-            st.phase = .Draining
-            st.ended = false
-        }
-        st
-    }
-    ..
+priv fn ogh_are(when: str, live: MediaState, want: str) needs { std.test.Asserts } {
+    let got = og_states(live)
+    std.test.assert_eq("${when}: ${got}, and not ${want}", got == want, true)
+}
+
+/// How many outputs were asked to stop, and in which order.
+priv fn ogh_asked(when: str) needs { OgStage, std.test.Asserts } {
+    let got = std.text.join(OgStage.stops(), " ")
+    std.test.assert_eq("${when}, asked to stop: ${got}", got == "srt:9001 srt:9002 srt:9003 file", true)
 }
 
 test "output group: at a stop the others end on the next pictures while one encoder hangs, and nobody asks it twice" {
-    provide { RtmHost, OgCalls, RtmSpace } { provide { OghDeaf(2) } {
+    provide { RtmHost, OgCalls, RtmSpace } {
         std.sys.Fs.make_dir_all("/rec")?
         let targets: Vec<freemix.model.StreamTarget> = []
         for id in 1..=3 { targets.push(og_target(id, .Srt, "srt://192.0.2.1:${9_000 + id}")) }
@@ -27,25 +25,33 @@ test "output group: at a stop the others end on the next pictures while one enco
         let all: Vec<freemix.engine.OutputRef> = [.Stream { target: 1 }, .Stream { target: 2 }, .Stream { target: 3 }, .Recorder { slot: 1 }]
         assert og_send(mut show, .Start, all)
         for _ in 0..3 { rtm_tick(mut live, mut show, p, 0.0) }
-        std.test.assert_eq("all run", og_states(live), "1r=recording 1s=live 2s=live 3s=live")
+        ogh_are("three pictures after the start", live, "1r=recording 1s=live 2s=live 3s=live")
+        // By its address: the recorder opens before the streams, so the numbers of the encoders are not those of the streams.
+        OgStage.deafen("srt:9002")
         assert og_send(mut show, .Stop, all)
         for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.0) }
-        std.test.assert_eq("only the deaf one is left", og_states(live), "1r=off 1s=off 2s=draining 3s=off")
+        ogh_are("two pictures after the stop", live, "1r=off 1s=off 2s=draining 3s=off")
+        ogh_asked("two pictures after the stop")
         // As long as it takes: the show goes on, and the hung one is waited for and not asked again.
         for _ in 0..300 { rtm_tick(mut live, mut show, p, 0.0) }
-        assert og_states(live) == "1r=off 1s=off 2s=draining 3s=off" && OgStage.stops().len() == 4
+        ogh_are("300 pictures later", live, "1r=off 1s=off 2s=draining 3s=off")
+        ogh_asked("300 pictures later")
         for d in live.destinations {
-            assert d.handle.is_none()
-            if d.status.id == 2 { assert d.finishing.len() == 1 && d.status.finalized == 0 }
-            else { assert d.finishing.is_empty() && d.status.finalized == 1 && d.status.fault.is_none() }
+            let hung = !d.recorder && d.status.id == 2
+            let seen = "300 pictures later ${d.status.id} recorder=${d.recorder} open=${d.handle.is_some()} finishing=${d.finishing.len()} finalized=${d.status.finalized} fault=${d.status.fault ?? "-"}"
+            let good = if hung { d.finishing.len() == 1 && d.status.finalized == 0 }
+                else { d.finishing.is_empty() && d.status.finalized == 1 && d.status.fault.is_none() }
+            std.test.assert_eq(seen, good && d.handle.is_none(), true)
         }
         OgStage.kill("srt:9002")
         for _ in 0..2 { rtm_tick(mut live, mut show, p, 0.0) }
         for d in live.destinations {
-            assert d.finishing.is_empty()
-            if d.status.id == 2 { assert d.status.finalized == 0 && d.status.fault is .Some(_) }
+            let hung = !d.recorder && d.status.id == 2
+            let seen = "after the kill ${d.status.id} recorder=${d.recorder} finishing=${d.finishing.len()} finalized=${d.status.finalized} fault=${d.status.fault ?? "-"}"
+            let good = if hung { d.status.finalized == 0 && d.status.fault is .Some(_) } else { d.status.finalized == 1 && d.status.fault.is_none() }
+            std.test.assert_eq(seen, good && d.finishing.is_empty(), true)
         }
-    } }
+    }
 }
 
 /// Real FFmpeg for every output. The one for `web2` ignores SIGTERM and SIGINT, and a helper of its own keeps it

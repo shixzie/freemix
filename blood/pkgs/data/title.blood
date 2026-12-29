@@ -108,12 +108,14 @@ fn title_check_length(text: str, policy: CoercionPolicy) -> () fails { CoercionE
     }
 }
 
+/// Characters first: a text over both limits is refused for its characters, as everywhere else.
 fn title_check_text(text: str, policy: CoercionPolicy) -> () fails { CoercionError } {
+    if text.len() > policy.max_text_chars {
+        let chars: u64 = 0
+        for _c: u32 in text.chars() { chars += 1 }
+        if chars > policy.max_text_chars { fail CoercionError.TooManyCharacters { limit: policy.max_text_chars, actual: chars } }
+    }
     title_check_length(text.clone(), policy)?
-    if text.len() <= policy.max_text_chars { return }
-    let chars: u64 = 0
-    for _c: u32 in text.chars() { chars += 1 }
-    if chars > policy.max_text_chars { fail CoercionError.TooManyCharacters { limit: policy.max_text_chars, actual: chars } }
 }
 
 fn signed_from_magnitude(magnitude: u64, negative: bool) -> i64 fails { CoercionError } {

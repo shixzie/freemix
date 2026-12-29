@@ -5,6 +5,14 @@ namespace freemix.process
 
 priv bundle LiveRig = { std.os.Libc, std.sys.ProcSys, SpawnDirSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv }
 
+/// A tenth of real time. The windows of a shutdown are then ten times as long, and a busy machine cannot
+/// use one up while a child does what the test says it does.
+priv layer SlowTime: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() / 10 }
+    fn sleep(d: std.time.Duration) { std.sys.Clock.sleep(std.time.nanos(d.ns.to_u64() * 10)) }
+    ..
+}
+
 /// `sh -c script sh args...`. A script with a TERM trap idles in `sleep & wait`: a shell runs the trap
 /// only after a foreground command, and a `sleep` still being started misses the group's signal.
 priv fn live_sh(script: str, args: Vec<str>) -> ProcSpec {
@@ -545,7 +553,7 @@ priv fn abort_counted(mut e: Ending, pid: i32, group: i32, hits: std.sync.Mutex<
 }
 
 test "posix live: shutdown ends every kind of child under one deadline and lets finalizers finish" {
-    provide { LiveRig } {
+    provide { LiveRig } { provide { SlowTime } {
         let dir = std.test.TempDir.with_prefix("fmlive")?
         defer std.test.TempDir.close_quiet(move dir)
         let file = std.path.join(std.test.TempDir.path(dir), "saved")
@@ -591,7 +599,7 @@ test "posix live: shutdown ends every kind of child under one deadline and lets 
             assert std.text.from_utf8_lossy(Processes.stderr(saver)?.bytes.view_of()).ends_with("stopping\n")
             assert ProcessShutdown.finish() == 0
         }
-    }
+    } }
 }
 
 /// The real system calls, except that `spared` gets no signal, as if the system could not end it.
@@ -872,15 +880,15 @@ test "posix live: descriptors far above a thousand are not inherited either" {
 }
 
 test "posix live: the finish lets a slow write end in time and tells the truth about one that does not" {
-    provide { LiveRig } {
+    provide { LiveRig } { provide { SlowTime } {
         let dir = std.test.TempDir.with_prefix("fmslow")?
         defer std.test.TempDir.close_quiet(move dir)
         let at = std.test.TempDir.path(dir).clone()
         provide { Processes.Posix } {
-            // `$2` is how long the disk takes for the rest of the file.
+            // `$2` is how many real seconds the disk takes for the rest of the file. The window is five.
             let script = "trap 'printf half > \"$$1\"; sleep $$2; echo trailer >> \"$$1\"; exit 0' TERM; echo ready; while :; do sleep 1 & wait; done"
             let quick = Processes.start(live_sh(script, ["${at}/quick", "0.2"]))?
-            let slow = Processes.start(live_sh(script, ["${at}/slow", "1.5"]))?
+            let slow = Processes.start(live_sh(script, ["${at}/slow", "10"]))?
             assert live_line(quick)? == "ready" && live_line(slow)? == "ready"
             let pid = Processes.poll_once(slow)?.pid
             let since = std.sys.Clock.now()
@@ -892,8 +900,8 @@ test "posix live: the finish lets a slow write end in time and tells the truth a
             assert Processes.poll_once(slow)?.phase == .Exited { exit: .Signal { number: 9 } }
             assert live_reaped(pid)?
             // Whoever wrote it is gone too, so the half file stays as it is.
-            std.sys.Clock.sleep(std.time.millis(1300))
+            std.sys.Clock.sleep(std.time.millis(600))
             assert std.sys.Fs.read_text("${at}/slow")? == "half"
         }
-    }
+    } }
 }

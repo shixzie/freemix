@@ -87,6 +87,8 @@ test "agent audio: the catalogue is unique, granted and callable from a script" 
 test "agent audio: every method takes both ends of its ranges and makes a valid message" {
     for s in aa_specs() {
         for high in [false, true] {
+            // The message names the argument that was refused.
+            std.test.assert_eq("${s.path} with the ${if high { "high" } else { "low" }} end of every range", aa_message(s.path, aa_args(s, high)), "")
             match agent_audio_plan(s.path, aa_json(aa_args(s, high)), AA_ID)? {
                 .Ask(message) => {
                     assert !s.write
@@ -109,6 +111,23 @@ test "agent audio: every method takes both ends of its ranges and makes a valid 
             }
         }
     }
+}
+
+test "agent audio: every output that a ceiling method offers is one that it takes" {
+    let tried: u64 = 0
+    for s in aa_specs() {
+        if !s.path.starts_with("mixer.ceiling_") { continue }
+        for p in s.params {
+            let .Choice(words) = p.kind else { continue }
+            for i in 0..words.len() {
+                // An output's own ceiling needs its number, and some kinds have none.
+                let skip: str = if s.path == "mixer.ceiling_follow" { "" } else { "number" }
+                std.test.assert_eq("${s.path} ${words[i]}", aa_message(s.path, aa_args(s, false, skip, p.name, std.json.encode(words[i]))), "")
+                tried += 1
+            }
+        }
+    }
+    assert tried == 15
 }
 
 test "agent audio: a missing, mistyped or out of range argument is refused by name" {

@@ -17,6 +17,10 @@ msgctxt "cli.6da2f35d8ccf"
 msgid "--as-admin applies only to cue commands"
 msgstr "لا ينطبق --as-admin إلا على أوامر cue"
 
+msgctxt "cli.28b402cc1860"
+msgid "--as-admin applies only to shortcut run here"
+msgstr "لا ينطبق --as-admin هنا إلا على shortcut run"
+
 msgctxt "cli.f8435a462aa0"
 msgid "--bind does not fit this command; nothing was changed"
 msgstr "لا يناسب --bind هذا الأمر؛ لم يتغير شيء"
@@ -629,9 +633,9 @@ msgctxt "cli.10b409a0ee31"
 msgid "pan and balance go from -100 (left) to 100 (right) percent"
 msgstr "تتراوح قيم pan وbalance من -100 (يسار) إلى 100 (يمين) بالمئة"
 
-msgctxt "cli.d0ccfdf97b9a"
-msgid "playlist needs set, clear or list"
-msgstr "يحتاج playlist إلى set أو clear أو list"
+msgctxt "cli.c84eadcae06b"
+msgid "playlist needs set, clear, list or bin"
+msgstr "يحتاج playlist إلى set أو clear أو list أو bin"
 
 msgctxt "cli.017b3142dc63"
 msgid "playlist set needs 1 to 16 entries"
@@ -3172,6 +3176,10 @@ msgstr "يبقى المفتاح الموجود في الملف كما هو إل�
 msgctxt "cli.48339ccee0ce"
 msgid "press sends one key after the other. A key that waits over 1.5 s behind a slow one is not sent, and press says so."
 msgstr "يرسل press المفاتيح واحدًا بعد الآخر. المفتاح الذي ينتظر أكثر من 1.5 ثانية خلف مفتاح بطيء لا يُرسل، ويخبرك press بذلك."
+
+msgctxt "cli.4147208c1a20"
+msgid "A take that names an input waits as long as the take before it, unless a later key changes Program. Only the last one is sent."
+msgstr "الإخراج على الهواء الذي يسمّي مدخلًا ينتظر بقدر ما ينتظر الإخراج الذي قبله، إلا إذا غيّر مفتاح لاحق البرنامج. ولا يُرسل إلا الأخير."
 
 msgctxt "cli.0011f2ca5bff"
 msgid "Keys, clicks and wheel of one console. Studio reads keymap.json beside its preferences and follows a change."
@@ -18181,6 +18189,22 @@ msgctxt "studio.c69375bcd4dc"
 msgid "Offset blue"
 msgstr "إزاحة الأزرق"
 
+msgctxt "studio.3978db7c31a7"
+msgid "Gamma master"
+msgstr "غاما العامة"
+
+msgctxt "studio.451fb868ae20"
+msgid "Gamma red"
+msgstr "غاما الأحمر"
+
+msgctxt "studio.e1d71aa6841b"
+msgid "Gamma green"
+msgstr "غاما الأخضر"
+
+msgctxt "studio.c9ca808c3fa8"
+msgid "Gamma blue"
+msgstr "غاما الأزرق"
+
 msgctxt "studio.9580c34b3532"
 msgid "Hue by hue"
 msgstr "درجة اللون حسب درجة اللون"
@@ -18248,10 +18272,6 @@ msgstr "نسبة تطبيق جدول LUT من 0 إلى 100 بالمئة."
 msgctxt "studio.fd982fb9631c"
 msgid "The text is too long."
 msgstr "النص طويل جدًا."
-
-msgctxt "studio.a8ab3d5805c9"
-msgid "Gamma"
-msgstr "غاما"
 
 msgctxt "studio.baccc74b8fcd"
 msgid "Saturation of the wheels, percent"

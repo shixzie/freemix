@@ -42,10 +42,13 @@ test "project guides: editors replace them, clients follow, undo works, the padl
         }
         assert told == [tall.clone(), first.clone()]
 
+        // A padlock order must name the revision it was made from.
         let lock = pc_cmd("l", "l", .SetEditLock { scope: .Project, locked: true })
+        lock.expected_revision = .Some(2)
         assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Admin), lock, 5)?) == 3
         let late = pc_cmd("d", "d", .SetProjectGuides { guides: tall })
-        assert control_submit_at(mut core, editor, late, 6)? is .Rejected { .. }
+        assert zc_issue(control_submit_at(mut core, editor, late, 6)?) == "project_locked"
+        assert core.revision() == 3 && core.snapshot().project_guides == first
         let _ = save_control_project(mut core)?
         assert recover_control_core(cfg, root)?.snapshot().project_guides == first
     }
