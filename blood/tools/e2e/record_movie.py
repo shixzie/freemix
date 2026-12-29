@@ -123,6 +123,26 @@ def in_order(pictures):
     return len(got) == len(pictures) > 0 and all(0 <= b - a <= 2 for a, b in zip(got, got[1:])) and len(set(got)) > len(got) * 0.8
 
 
+def left_out(judge, got):
+    """Numbers between the first and the last one of `got` that it has less or more often than the judge. A picture that is held at
+    an edge is partly in the file beside it, so the edges are `between`'s."""
+    first, last = min(p[1] for p in got), max(p[1] for p in got)
+    want, have = ([p[1] for p in some if p and first < p[1] < last] for some in (judge, got))
+    return [(n, want.count(n), have.count(n)) for n in sorted(set(want + have)) if want.count(n) != have.count(n)]
+
+
+def like_the_judge(judge, parts, files, room):
+    """The pictures of each file of slot 2 against those of slot 1. What lies between two files is `between`'s."""
+    early = len(parts[0]) - len(begun(parts[0]))
+    check("before the playlist b.mov has no more pictures than the judge", early <= len(judge) - len(begun(judge)), (early, len(judge) - len(begun(judge))))
+    firsts = [begun(p)[:1] for p in (judge, parts[0])]
+    check("b.mov begins with the picture that the judge begins with", firsts[0] == firsts[1] != [], firsts)
+    for path, got in zip(files, [begun(parts[0])] + parts[1:]):
+        if check("%s: its pictures are the show's, in order" % os.path.relpath(path, room + "/.."), in_order(got), (len(got), "without a number: %s" % unnumbered(got)[:6])):
+            wrong = left_out(judge, got)
+            check("%s: and none of the judge's is missing inside it" % os.path.relpath(path, room + "/.."), not wrong, "" if not wrong else "(number, judge, file): %s" % wrong[:6])
+
+
 def session_rows(folders):
     out = {}
     for folder in folders:
@@ -234,10 +254,7 @@ def faults(codec, name, encoder, room, spare):
         return
     parts = [read_pictures(p) for p in files]
     judge = read_pictures(d.record)
-    early = len(parts[0]) - len(begun(parts[0]))
-    check("before the playlist b.mov has no more pictures than the judge", early <= len(judge) - len(begun(judge)), (early, len(judge) - len(begun(judge))))
-    for path, got in zip(files, [begun(parts[0])] + parts[1:]):
-        check("%s: its pictures are the show's, in order" % os.path.relpath(path, room + "/.."), in_order(got), (len(got), "without a number: %s" % unnumbered(got)[:6]))
+    like_the_judge(judge, parts, files, room)
     lost = between(judge, parts[0], parts[1])
     note("%s: %s pictures found; lost: %s with the killed encoder (told %d), %s at the change of disks, %d with the torn tail" % (
         codec, [len(p) for p in parts], lost, missing, between(judge, parts[1], parts[2]) if SMALL else "none", had - len(parts[-1])))
