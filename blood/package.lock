@@ -8,7 +8,6 @@ Lock {
       commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
       hash: "blake3:29300753598b7b2ed59578eaa5fb46863b027a5ff465fd2a8732e2ff4b8557e7"
       path: "pkg/audio"
-      caps: [.Fs]
     }
     LockedDep {
       name: "cache"
