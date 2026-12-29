@@ -189,7 +189,7 @@ def web(case, port, gate, desk):
     check("the answer comes while the disk stands still, and is 503", code == 503 and time.monotonic() - sent < STALL / 2, (code, time.monotonic() - sent, told))
     check("it says that nobody confirmed the change", "<h1>The show did not confirm this. Look before you repeat it.</h1>" in told, told)
     check("it does not ask for a repeat", "Try again later" not in told, told)
-    back = [html.unescape(x) for x in re.findall(r"<a href='([^']*)'", told)]
+    back = [html.unescape(x) for x in re.findall(r"<a [^>]*?\bhref='([^']*)'", told)]
     check("its link leads to the Inputs page", len(back) == 1 and urllib.parse.urlsplit(back[0]).path == "/inputs", back)
     if len(back) == 1:
         until = time.monotonic() + STALL + 5
