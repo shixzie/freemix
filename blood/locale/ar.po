@@ -37962,3 +37962,21 @@ msgstr "يستبدل Guides set كل خطوط الإرشاد، حتى ما ضب�
 msgctxt "cli.725ed2e1a36a"
 msgid "refused if the show has changed since revision N of guides list."
 msgstr "يُرفض الأمر إذا تغيّر العرض منذ المراجعة N التي أظهرها guides list."
+
+msgctxt "studio.e34c75cc6d4f"
+msgid "Somebody is guessing the PIN: nobody new gets in"
+msgstr "يحاول أحدهم تخمين رمز PIN: لا يدخل أحد جديد"
+
+msgctxt "studio.8f99e4146fd0"
+msgid "Full without a PIN: a PIN keeps strangers out"
+msgstr "ممتلئ وبلا رمز PIN: رمز PIN يُبقي الغرباء خارجًا"
+
+msgctxt "studio.3c8db4ec2a2c"
+msgid "{n} wrong PIN in a minute"
+msgid_plural "{n} wrong PINs in a minute"
+msgstr[0] "لا رمز PIN خاطئًا في دقيقة ({n})"
+msgstr[1] "رمز PIN خاطئ واحد في دقيقة ({n})"
+msgstr[2] "رمزا PIN خاطئان في دقيقة ({n})"
+msgstr[3] "{n} رموز PIN خاطئة في دقيقة"
+msgstr[4] "{n} رمز PIN خاطئًا في دقيقة"
+msgstr[5] "{n} رمز PIN خاطئ في دقيقة"

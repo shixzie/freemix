@@ -1,0 +1,48 @@
+namespace freemix.live_web
+
+// What many addresses together could do that one alone cannot: guess the PIN, and hold every connection. Against both
+// the PIN has to stay a defence, for without one nothing tells a crowd of viewers from one machine with many addresses.
+
+/// Wrong PINs that all addresses together may try in a minute. Four digits then last for more than an hour on average,
+/// six for most of a week. After that only those who have shown the right one before are asked.
+pub const WEB_MAX_WRONG_PINS: u64 = 60
+/// Addresses remembered for the right PIN. Only whoever knows it can fill this.
+priv const MAX_KNOWN: u64 = 256
+
+priv fn viewers_wrong(v: Viewers, now: u64) -> u64 {
+    let n: u64 = 0
+    for at in v.wrong { if now.saturating_sub(at) < FAILURE_WINDOW_MS { n += 1 } }
+    n
+}
+
+/// Seconds until this address may try a PIN, if it has to wait for the wrong ones of others.
+priv fn viewers_besieged(mut v: Viewers, address: std.sys.IpAddr, now: u64) -> Option<u64> {
+    v.wrong.retain { at => now.saturating_sub(at) < FAILURE_WINDOW_MS }
+    if v.wrong.len() < WEB_MAX_WRONG_PINS { return .None }
+    for known in v.known { if known == address { return .None } }
+    .Some((FAILURE_WINDOW_MS - now.saturating_sub(v.wrong[0]) + 999) / 1000)
+}
+
+priv fn viewers_guessed(mut v: Viewers, now: u64) {
+    if v.wrong.len() < WEB_MAX_WRONG_PINS { v.wrong.push(now) }
+}
+
+priv fn viewers_know(mut v: Viewers, address: std.sys.IpAddr) {
+    for known in v.known { if known == address { return } }
+    if v.known.len() >= MAX_KNOWN { let _ = v.known.try_remove(0) }
+    v.known.push(address)
+}
+
+/// When LiveLAN has no connection left: ends the oldest that serves no viewer, so that a newcomer can ask. Whoever only
+/// holds connections open loses them, and a viewer never does. One that came in this very turn is left to be read first.
+priv fn make_room(mut conns: Vec<Conn>, now: u64) -> bool {
+    let oldest: Option<u64> = .None
+    for i in 0..conns.len() {
+        if !conns[i].lan || conns[i].phase == .Gone || conns[i].viewer != 0 || conns[i].came >= now { continue }
+        let older = match oldest { .Some(j) => conns[i].came < conns[j].came, .None => true }
+        if older { oldest = .Some(i) }
+    }
+    let .Some(i) = oldest else { return false }
+    conns[i].phase = .Gone
+    true
+}

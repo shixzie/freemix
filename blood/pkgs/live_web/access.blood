@@ -65,6 +65,10 @@ priv struct Viewers {
     stream: u64
     sessions: Vec<Session>
     failures: Vec<Failures>
+    /// When the wrong PINs of the last minute were tried, by anybody.
+    wrong: Vec<u64>
+    /// Addresses that have shown the PIN of now.
+    known: Vec<std.sys.IpAddr>
     /// The number of the last viewer.
     last_number: u64
     /// Who found the house full since LiveLAN was switched on.
@@ -75,6 +79,7 @@ priv struct Viewers {
 priv fn viewers_new() -> Viewers {
     Viewers {
         access: .None, media: .None, published: .None, stream: 0, sessions: [], failures: [],
+        wrong: [], known: [],
         last_number: 0, turned: [], window: window_new(),
     }
 }
@@ -104,6 +109,8 @@ priv fn viewers_set_access(mut v: Viewers, access: Option<LiveLanAccess>) -> boo
     if !keep {
         v.sessions.clear()
         v.failures.clear()
+        v.wrong.clear()
+        v.known.clear()
         v.window = window_new()
     }
     if v.access is .None { v.turned.clear() }
@@ -265,14 +272,18 @@ priv fn viewers_join(
         if at is .Some(j) {
             let left = v.failures[j].locked_until.saturating_sub(now)
             if left > 0 { return .Err(.RateLimited { seconds: (left + 999) / 1000 }) }
-        } else if v.failures.len() >= MAX_FAILURE_ADDRESSES {
+        }
+        if viewers_besieged(mut v, address, now) is .Some(seconds) { return .Err(.RateLimited { seconds }) }
+        if at is .None && v.failures.len() >= MAX_FAILURE_ADDRESSES {
             // Guesses that cannot be counted are not allowed.
             return .Err(.RateLimited { seconds: FAILURE_WINDOW_MS / 1000 })
         }
         if !std.crypto.ct_eq(pin, expected.text) {
             viewers_failed(mut v, at, address, now)
+            viewers_guessed(mut v, now)
             return .Err(.Unauthorized)
         }
+        viewers_know(mut v, address)
     }
     if viewers_again(mut v, address, current, access.max_viewers, now) is .Some(answer) { return answer }
     if viewers_full(mut v, access.max_viewers, address, now) { return .Err(.Full) }

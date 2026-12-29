@@ -49,7 +49,8 @@ Every door that a network can reach shall have limits that hold before sign-in. 
   address that have said nothing.
 - Five different wrong tokens a minute from one address make it wait.
 - RTMP publishing takes 16 connections, 8 of them without a proven key.
-- Wrong LiveLAN PINs lead to a lockout of 60 s that grows to an hour.
+- Wrong LiveLAN PINs lead to a lockout of 60 s that grows to an hour. All addresses
+  together may try 60 wrong ones a minute; then only those that knew the PIN get in.
 
 OMT and vMix over TCP have no sign-in in their protocols. vMix TCP is open on the
 local machine only. OMT outputs can be watched by anybody who reaches them.

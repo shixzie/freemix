@@ -357,6 +357,7 @@ priv fn remote_live_lan_text(s: freemix.protocol.LiveLanStatus) -> str {
     if !s.url.is_empty() { out.push(" url=${remote_clean(s.url)}") }
     if s.load is .Some(load) {
         out.push(" sent_kbps=${load.sent_kbps} window_ms=${load.window_ms} planned_seat_kbps=${load.planned_seat_kbps} planned_full_kbps=${load.planned_full_kbps} turned_away=${load.turned_away}")
+        if load.wrong_pins is .Some(n) { out.push(" wrong_pins=${n}") }
     }
     out
 }

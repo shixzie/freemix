@@ -19,6 +19,8 @@ priv struct Conn {
     peer: std.sys.IpAddr
     phase: Phase
     since: u64
+    /// When it was accepted.
+    came: u64
     progress: u64
     rx: std.bytes.Bytes
     tx: std.bytes.Bytes
@@ -45,7 +47,7 @@ priv fn most_requests(lan: bool) -> u64 { if lan { 15 } else { 1000 } }
 
 priv fn new_conn(raw: i32, lan: bool, peer: std.sys.IpAddr, now: u64) -> Conn {
     Conn {
-        raw, lan, peer, phase: .Reading, since: now, progress: now,
+        raw, lan, peer, phase: .Reading, since: now, came: now, progress: now,
         rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0,
         file: -1, offset: 0, length: 0, target: "",
     }

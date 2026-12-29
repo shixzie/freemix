@@ -1771,7 +1771,12 @@ pub struct LiveLanLoad {
     /// Addresses that found every place taken since LiveLAN was switched on.
     pub turned_away: u32
     pub viewers: Vec<LiveLanViewer> = []
+    /// Wrong PINs of the last minute, from all addresses together. Left out when there are none.
+    @std.Json(omit_empty: true) pub wrong_pins: Option<u32> = .None
 }
+
+/// With so many wrong PINs in a minute nobody gets in who has not shown the right one before.
+pub const MAX_LIVE_LAN_WRONG_PINS: u32 = 60
 
 pub fn LiveLanLoad.validate(load: LiveLanLoad) fails { WireError } {
     if load.viewers.len() > MAX_LIVE_LAN_VIEWERS.to_u64() {

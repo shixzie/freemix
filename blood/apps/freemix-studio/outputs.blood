@@ -156,15 +156,35 @@ pub fn lan_load_text(view: freemix.studio_admin.OutputView, lang: freemix.ui.Gui
         "${places} puestos ocupados: ${full} Mbit/s, ${seat} cada uno (calculado)").pick(lang)
 }
 
-/// Whether somebody gets too little already. It has a line of its own, so that nothing cuts it off.
+/// What strangers do to LiveLAN, and what helps. Empty while nothing is wrong.
+priv fn lan_strangers_text(view: freemix.studio_admin.OutputView, status: freemix.protocol.LiveLanStatus,
+    load: freemix.protocol.LiveLanLoad, lang: freemix.ui.GuideLanguage) -> str {
+    let wrong = load.wrong_pins ?? 0
+    if wrong >= freemix.protocol.MAX_LIVE_LAN_WRONG_PINS {
+        return freemix.ui.guide_text("Somebody is guessing the PIN: nobody new gets in", "Alguien prueba PIN: no entra nadie nuevo").pick(lang)
+    }
+    if wrong > 0 {
+        return freemix.ui.guide_count(wrong.to_u64(), "{n} wrong PIN in a minute", "{n} wrong PINs in a minute",
+            "{n} PIN incorrecto en un minuto", "{n} PIN incorrectos en un minuto").pick(lang)
+    }
+    if view.live_lan.has_pin || load.turned_away == 0 || status.viewers < view.live_lan.max_viewers { return "" }
+    freemix.ui.guide_text("Full without a PIN: a PIN keeps strangers out", "Completo y sin PIN: un PIN deja fuera a los extraños").pick(lang)
+}
+
+/// Whether somebody gets too little already, or strangers are at the door. It has a line of its own, so that nothing cuts it off.
 pub fn lan_missed_text(view: freemix.studio_admin.OutputView, lang: freemix.ui.GuideLanguage = .En) -> str {
     if !view.online { return "" }
     let .Some(status) = view.live_lan_status else { return "" }
     let .Some(load) = status.load else { return "" }
     let missed = load.viewers.filter({ row => row.skipped > 0 }).len()
-    if missed == 0 { return "" }
-    freemix.ui.guide_count(missed, "{n} viewer missed pictures", "{n} viewers missed pictures",
-        "{n} espectador con cortes", "{n} espectadores con cortes").pick(lang)
+    let parts: Vec<str> = []
+    if missed > 0 {
+        parts.push(freemix.ui.guide_count(missed, "{n} viewer missed pictures", "{n} viewers missed pictures",
+            "{n} espectador con cortes", "{n} espectadores con cortes").pick(lang))
+    }
+    let strangers = lan_strangers_text(view, status, load, lang)
+    if !strangers.is_empty() { parts.push(strangers) }
+    std.text.join(parts, " · ")
 }
 
 /// After this long without a request or a byte, a viewer's line says so. The page asks twice a second.

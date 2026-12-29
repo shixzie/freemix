@@ -5617,6 +5617,12 @@ implementation). Each part adds its sentence here when it lands.
   256. `viewers` has at most 32 rows of `number` (nonzero, never used twice
   while the daemon runs), `sent_kbps`, `skipped` (segments the viewer jumped
   over) and `quiet_ms`. No address, cookie or PIN is in any of them.
+  `wrong_pins`, left out when there are none, counts the wrong PINs of the last
+  minute from all addresses together. At 60 an address that has not shown the
+  right PIN before gets `429` for any PIN, until the first of them is a minute
+  old. A new PIN begins both counts again.
+- LiveLAN takes 64 connections. When all are taken, a new one ends the oldest
+  that serves no viewer; a viewer's connection is never ended for another.
 - `BrowserOrder.Controls { device, enabled }` names a live page by run, input,
   source generation and nonzero page number. An operator or administrator
   outside the web interface may disable or restore `Keyboard` or `Mouse` only

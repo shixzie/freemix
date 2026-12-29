@@ -32,3 +32,33 @@ test "livelan load: Studio tells measured from calculated, says that the house i
     view.live_lan_status = .Some(move status)
     assert lan_state_text(view) == "LIVE, 2 of 3 viewers, 5900 kbps" && lan_load_text(view).is_empty()
 }
+
+test "livelan strangers: Studio says what strangers do and what helps, in both languages, and nothing while all is well" {
+    let load = freemix.protocol.LiveLanLoad { window_ms: 10_000, sent_kbps: 0, planned_seat_kbps: 1, planned_full_kbps: 2, turned_away: 3 }
+    let status = freemix.protocol.LiveLanStatus { state: .Live, url: "http://192.168.1.20:8080/", viewers: 2, egress_kbps: 0, load: .Some(load.clone()) }
+    let view = freemix.studio_admin.OutputView {
+        show: "Evening", role: "operator", online: true, live_lan_status: .Some(status.clone()),
+        live_lan: freemix.protocol.LiveLanEntry { enabled: true, max_viewers: 2, has_pin: false },
+    }
+    assert lan_missed_text(view) == "Full without a PIN: a PIN keeps strangers out"
+    assert lan_missed_text(view, .Es) == "Completo y sin PIN: un PIN deja fuera a los extraños"
+    view.live_lan.max_viewers = 3
+    assert lan_missed_text(view).is_empty()
+    view.live_lan = freemix.protocol.LiveLanEntry { enabled: true, max_viewers: 2, has_pin: true }
+    assert lan_missed_text(view).is_empty()
+    for (count, en, es) in [
+        (1u32, "1 wrong PIN in a minute", "1 PIN incorrecto en un minuto"), (59, "59 wrong PINs in a minute", "59 PIN incorrectos en un minuto"),
+        (60, "Somebody is guessing the PIN: nobody new gets in", "Alguien prueba PIN: no entra nadie nuevo"),
+    ] {
+        load.wrong_pins = .Some(count)
+        status.load = .Some(load.clone())
+        view.live_lan_status = .Some(status.clone())
+        assert lan_missed_text(view) == en && lan_missed_text(view, .Es) == es
+    }
+    load.viewers = [freemix.protocol.LiveLanViewer { number: 7, sent_kbps: 1_910, skipped: 9, quiet_ms: 0 }]
+    status.load = .Some(load)
+    view.live_lan_status = .Some(status)
+    assert lan_missed_text(view) == "1 viewer missed pictures · Somebody is guessing the PIN: nobody new gets in"
+    view.online = false
+    assert lan_missed_text(view).is_empty()
+}

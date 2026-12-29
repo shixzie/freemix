@@ -1,0 +1,65 @@
+namespace freemix.live_web
+
+priv fn from(n: u64) -> std.sys.IpAddr { .V4(std.sys.Ipv4Addr.from_bits(1000 + n.to_u32())) }
+
+test "livelan strangers: many addresses together get sixty wrong PINs a minute, and who knew the PIN still gets in" {
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("4321", 4))
+    assert viewers_join(mut v, v4(1), "4321", .None, "a", 0) == .Ok("a")
+    // Two from each, so that no address is locked out by itself.
+    for i in 0..30u64 {
+        for _ in 0..2 { assert viewers_join(mut v, from(i), "0000", .None, "t", 1_000 + i * 100) == .Err(.Unauthorized) }
+    }
+    assert viewers_load(v, 4_000).wrong_pins == 60
+    // The right one is not looked at either: the answer would tell a stranger that it is right.
+    assert viewers_join(mut v, from(99), "4321", .None, "t", 4_000) == .Err(.RateLimited { seconds: 57 })
+    assert viewers_join(mut v, from(99), "0000", .None, "t", 4_000) == .Err(.RateLimited { seconds: 57 })
+    assert viewers_join(mut v, v4(1), "4321", .None, "b", 4_000) == .Ok("b")
+    // An address that knew the PIN keeps its own limit of five.
+    for _ in 0..5 { assert viewers_join(mut v, v4(1), "0000", .None, "t", 5_000) == .Err(.Unauthorized) }
+    assert viewers_join(mut v, v4(1), "4321", .None, "t", 5_000) == .Err(.RateLimited { seconds: 60 })
+    // A minute after the first wrong ones two more may be tried, and not sixty.
+    for _ in 0..2 { assert viewers_join(mut v, from(50), "0000", .None, "t", 61_000) == .Err(.Unauthorized) }
+    assert viewers_join(mut v, from(51), "4321", .None, "t", 61_000) == .Err(.RateLimited { seconds: 1 })
+    assert viewers_load(v, 130_000).wrong_pins == 0 && viewers_join(mut v, from(51), "4321", .None, "c", 130_000) == .Ok("c")
+}
+
+test "livelan strangers: a new PIN forgets who knew the old one and what was guessed, and no PIN counts nothing" {
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("4321", 4))
+    assert viewers_join(mut v, v4(1), "4321", .None, "a", 0).is_ok()
+    for i in 0..60u64 { let _ = viewers_join(mut v, from(i), "0000", .None, "t", 10) }
+    assert viewers_join(mut v, v4(2), "4321", .None, "b", 20) is .Err(.RateLimited { .. })
+    let _ = viewers_set_access(mut v, on("8765", 4))
+    assert viewers_load(v, 30).wrong_pins == 0 && viewers_join(mut v, v4(2), "8765", .None, "b", 30) == .Ok("b")
+    for i in 0..60u64 { let _ = viewers_join(mut v, from(i), "4321", .None, "t", 40) }
+    // This one knew only the old PIN.
+    assert viewers_join(mut v, v4(1), "8765", .None, "c", 50) is .Err(.RateLimited { .. })
+    let _ = viewers_set_access(mut v, on("", 4))
+    for i in 0..100u64 { assert viewers_join(mut v, from(i), "0000", .None, "s${i}", 60).is_ok() }
+    assert viewers_load(v, 70).wrong_pins == 0 && v.known.is_empty()
+}
+
+test "livelan strangers: those who know the PIN are remembered up to a bound, the oldest goes first" {
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("4321", 4))
+    for i in 0..257u64 { assert viewers_join(mut v, from(i), "4321", .None, "s${i}", 0).is_ok() }
+    assert v.known.len() == 256
+    for i in 0..60u64 { let _ = viewers_join(mut v, from(1_000 + i), "0000", .None, "t", 10) }
+    assert viewers_join(mut v, from(0), "4321", .None, "x", 20) is .Err(.RateLimited { .. })
+    assert viewers_join(mut v, from(1), "4321", .None, "y", 20) == .Ok("y")
+}
+
+test "livelan strangers: a full listener ends the oldest connection that serves nobody, and never a viewer's" {
+    let conns: Vec<Conn> = []
+    for i in 0..4u64 { conns.push(new_conn(-1, true, from(i), 100 + i)) }
+    // The oldest is a viewer's, and one of the other listener is older still.
+    conns[0].viewer = 7
+    conns.push(new_conn(-1, false, from(9), 1))
+    assert make_room(mut conns, 200) && conns[1].phase == .Gone
+    assert make_room(mut conns, 200) && conns[2].phase == .Gone
+    // What came in this turn has not been read yet.
+    assert !make_room(mut conns, 103)
+    assert make_room(mut conns, 200) && conns[3].phase == .Gone
+    assert !make_room(mut conns, 200) && conns[0].phase == .Reading && conns[4].phase == .Reading
+}

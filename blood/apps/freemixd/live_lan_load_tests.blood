@@ -44,3 +44,10 @@ test "livelan load: the figures come with a live stream and go with it" {
         } } }
     }
 }
+
+test "livelan strangers: wrong PINs reach the status, none are left out, and both sides mean the same limit" {
+    let quiet = viewer_load(freemix.live_web.LiveWebLoad {}, 1, 1)
+    assert quiet.wrong_pins.is_none() && !std.json.encode(quiet).contains("wrong_pins")
+    assert viewer_load(freemix.live_web.LiveWebLoad { wrong_pins: 60 }, 1, 1).wrong_pins == .Some(60)
+    assert freemix.live_web.WEB_MAX_WRONG_PINS == freemix.protocol.MAX_LIVE_LAN_WRONG_PINS.to_u64()
+}

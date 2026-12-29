@@ -224,11 +224,11 @@ priv fn accept_on(mut w: Web, listener: i32, lan: bool, now: u64) needs { std.sy
         let same: u64 = 0
         let all: u64 = 0
         for c in w.conns {
-            if c.lan != lan { continue }
+            if c.lan != lan || c.phase == .Gone { continue }
             all += 1
             if peer == .Some(c.peer) { same += 1 }
         }
-        let room = if lan { all < MAX_LAN_CONNECTIONS && same < MAX_PEER_CONNECTIONS } else { all < MAX_HLS_CONNECTIONS }
+        let room = if lan { same < MAX_PEER_CONNECTIONS && (all < MAX_LAN_CONNECTIONS || make_room(mut w.conns, now)) } else { all < MAX_HLS_CONNECTIONS }
         match peer {
             .Some(ip) if room => w.conns.push(new_conn(raw, lan, ip, now)),
             _ => close_raw(raw),

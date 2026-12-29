@@ -83,6 +83,7 @@ priv fn viewers_load(v: Viewers, now: u64) -> LiveWebLoad {
     }
     LiveWebLoad {
         window_ms: span, sent_kbps: all * 8 / std.num.max<u64>(span, 1000), turned_away: v.turned.len(), viewers: rows,
+        wrong_pins: viewers_wrong(v, now),
     }
 }
 
