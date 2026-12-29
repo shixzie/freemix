@@ -180,7 +180,7 @@ test "agent extra: guests.voices says how often each voice broke, and null where
     let line = freemix.protocol.TalkLine {
         guest: freemix.protocol.TalkGuest { slot: 2, guest: 7, generation: 1 }, name: "Ana", input: .Some(freemix.protocol.TalkInput { input: freemix.protocol.WireInputId { value: 5 }, generation: 3 }),
         microphone: true, talking: true, listening: false, levels: freemix.protocol.TalkLevels { gain_millidb: -3_000, muted: false, talk_gain_millidb: 0, dim: true },
-        fault: .None, delay_ms: .Some(40), delay: .Healthy, echo: .Unknown, voice_underruns: .Some(3), voice_late_ms: .Some(160),
+        fault: .None, delay_ms: .Some(40), delay: .Healthy, echo: .Unknown, voice_underruns: .Some(3), voice_late_ms: .Some(300),
     }
     let old = line.clone()
     old.guest = freemix.protocol.TalkGuest { slot: 3, guest: 8, generation: 1 }
@@ -188,9 +188,10 @@ test "agent extra: guests.voices says how often each voice broke, and null where
     old.delay_ms = .None
     old.voice_underruns = .None
     old.voice_late_ms = .None
+    old.voice_missing_s = .Some(5)
     let status = freemix.protocol.TalkDeskStatus { run: 1, held: false, lease: .None, expires_in_ms: 0, key: 0, lines: [line, old].to_vec(), inputs: [] }
     let list = aet_voices(aet_server(), .Status(status.clone()))
-    for part in ["\"guest\":\"7\"", "\"input\":\"5\"", "\"gainMillidb\":-3000", "\"hearsProducer\":true", "\"delayMs\":40,\"breaks\":3,\"lateMs\":160", "\"guest\":\"8\"", "\"input\":null", "\"delayMs\":null,\"breaks\":null,\"lateMs\":null"] {
+    for part in ["\"guest\":\"7\"", "\"input\":\"5\"", "\"gainMillidb\":-3000", "\"hearsProducer\":true", "\"delayMs\":40,\"breaks\":3,\"lateMs\":300,\"missingSeconds\":null,\"warning\":\"late\"", "\"guest\":\"8\"", "\"input\":null", "\"delayMs\":null,\"breaks\":null,\"lateMs\":null,\"missingSeconds\":5,\"warning\":\"missing\""] {
         assert list.contains(part)
     }
     assert aet_voices(aet_server(), .Refused(.Forbidden)) == "error refused"

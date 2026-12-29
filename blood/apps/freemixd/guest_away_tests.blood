@@ -1,0 +1,128 @@
+namespace freemixd_main
+
+// A microphone that is on and gives nothing, on the way that a guest's sound
+// takes. `gk_*`, `gv_*`, `pg_*`, `pm_*`, `td_*` and `tb_*` come from the tests
+// beside this file. The same on the built daemon: tools/e2e/guest_clock.sh
+// (stalls) and rtc_daemon.sh (stall).
+
+priv fn ga_missing(rig: TalkRig) -> Option<u32> { guest_voice_missing(rig.t.paths[0]) }
+
+test "guest away: a microphone that is on and gives nothing is told after two seconds, and no longer once it speaks" {
+    for every in [60u64, 30] {
+        provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+            let rig = tb_rig()?
+            let f = gk_guest(mut rig, freemix.types.FPS_60, every)?
+            assert ga_missing(rig).is_none()
+            // The page, or the seat of a call, goes on asking without sound.
+            f.off = true
+            gk_run(mut rig, mut f, 1_800)?
+            assert ga_missing(rig).is_none()
+            gk_run(mut rig, mut f, 500)?
+            assert ga_missing(rig) == .Some(2)
+            gk_run(mut rig, mut f, 5_000)?
+            assert ga_missing(rig) == .Some(7) && rig.t.paths[0].short == 0
+            f.off = false
+            gk_run(mut rig, mut f, 1_000)?
+            // Then it was a break after all, and it counts.
+            assert ga_missing(rig).is_none() && rig.t.paths[0].short >= 1 && rig.t.paths[0].short <= 2
+        } } }
+    }
+}
+
+test "guest away: a line that stands still for three seconds is told as well" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let f = gk_guest(mut rig, freemix.types.FPS_25, 60)?
+        gk_stall(mut f, 3_000)
+        gk_run(mut rig, mut f, 2_600)?
+        assert ga_missing(rig) == .Some(2)
+        gk_run(mut rig, mut f, 1_400)?
+        assert ga_missing(rig).is_none()
+    } } }
+}
+
+test "guest away: neither a guest who says nothing nor one who switched the microphone off is missed" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let f = gk_guest(mut rig, freemix.types.FPS_60, 60)?
+        for _ in 0..100 {
+            gm_wait(60)
+            f.guest.seq += 1
+            let term = freemix.guest.MediaLinks.lines()[0].audio_term
+            let _ = freemix.guest.MediaLinks.receive_sound(f.guest.key, freemix.guest.MediaStamp { seq: f.guest.seq, term }, Vec.filled(2_880, 0.0f32))?
+            pull_guest_sound(mut rig.t, 2_880)
+            let _ = begin_talkback(mut rig.t, rig.project, freemix.types.FPS_60, 2_880)
+            assert ga_missing(rig).is_none()
+        }
+        gv_report(f, false)?
+        for _ in 0..80 {
+            gm_wait(50)
+            pull_guest_sound(mut rig.t, 2_400)
+            let _ = begin_talkback(mut rig.t, rig.project, freemix.types.FPS_60, 2_400)
+            assert ga_missing(rig).is_none()
+        }
+        // Switched on again, it is waited for from then on.
+        gv_report(f, true)?
+        for _ in 0..30 {
+            gm_wait(50)
+            pull_guest_sound(mut rig.t, 2_400)
+            let _ = begin_talkback(mut rig.t, rig.project, freemix.types.FPS_60, 2_400)
+        }
+        assert ga_missing(rig).is_none()
+        for _ in 0..20 {
+            gm_wait(50)
+            pull_guest_sound(mut rig.t, 2_400)
+            let _ = begin_talkback(mut rig.t, rig.project, freemix.types.FPS_60, 2_400)
+        }
+        assert ga_missing(rig) == .Some(2)
+    } } }
+}
+
+/// The gate goes on, and nothing of the telephone arrives any more.
+priv fn ga_cut_off(ms: u64) needs { PhoneGate, freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl } {
+    for _ in 0..ms / 10 {
+        let _ = phone_round_of(PhoneRound {})
+        std.sys.Clock.Test.advance(std.time.millis(10))
+    }
+}
+
+test "guest away: a telephone in G.711 whose packets stop is told, though its sound is made up, and one on hold is not" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } { provide { PhoneGate.Live(pg_launch(), "", [9u8; 32].to_vec()) } {
+        let p = pg_phone(2)
+        let _ = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        pg_dial(mut p, "1")
+        pg_run(mut p, 50)
+        let call = pg_list().calls[0].call
+        let _ = pg_ok(.Answer { call, input: .None })
+        pg_run(mut p, 200)
+        let id = p.phone.status(0).calls[0].call.id
+        for _ in 0..17 { let _ = pm_say(mut p, id, 0.5) }
+        let line = freemix.guest.MediaLinks.lines()[0]
+        assert freemix.guest.MediaLinks.hear_voice(line.guest, line.generation).gone_ms < 200
+        ga_cut_off(2_500)
+        let heard = freemix.guest.MediaLinks.hear_voice(line.guest, line.generation)
+        assert !heard.samples.is_empty() && heard.gone_ms >= 2_300 && heard.gone_ms < 2_700
+        for _ in 0..5 { let _ = pm_say(mut p, id, 0.5) }
+        assert freemix.guest.MediaLinks.hear_voice(line.guest, line.generation).gone_ms < 200
+        let _ = pg_ok(.Hold { call, on: true }, "hold")
+        pg_run(mut p, 200)
+        ga_cut_off(2_500)
+        assert freemix.guest.MediaLinks.hear_voice(line.guest, line.generation).gone_ms < 200
+    } } } }
+}
+
+test "guest away: the desk's status has the seconds, and warns of them and of a voice that is very late" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, freemix.auth.AuthGate.Memory } { provide { freemix.guest.GuestLobby.Live } {
+        let r = td_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (_, token) = tb_join(lobby, "Bo")?
+        let _ = tb_open(mut r.rig, token)?
+        td_tick(mut r)?
+        r.rig.t.paths[0].gone_ms = 1_999
+        let .Status(good) = td_ask(mut r, 9, .Status)? else { assert false; return }
+        assert good.lines[0].voice_missing_s.is_none() && good.lines[0].voice_warning().is_none()
+        r.rig.t.paths[0].gone_ms = 5_400
+        let .Status(status) = td_ask(mut r, 9, .Status)? else { assert false; return }
+        assert status.lines[0].voice_missing_s == .Some(5) && status.lines[0].voice_warning() == .Some(.Missing)
+    } }
+}

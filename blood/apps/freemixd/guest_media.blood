@@ -206,6 +206,7 @@ priv fn pull_guest_sound(mut t: Talkback, _frames: u64) needs { freemix.guest.Gu
         if talk_path(t, media.guest.value, media.generation) is .Some(i) {
             hold_guest_voice(mut t.paths[i], hold, heard.samples.len())
             cut = t.paths[i].voice.telemetry().overruns
+            t.paths[i].gone_ms = heard.gone_ms
         }
         let at = 0u64
         while at < heard.samples.len() {

@@ -133,11 +133,13 @@ priv fn paint_producer(mut p: ProducerPane, mut g: GuestDeskPane, mut d: Produce
         if i >= lines.len() {
             put(mut p.rows[i].name, if i == 0 { "No open lines" } else { "" })
             tool_line(mut p.rows[i].text, if i == 0 { "Admit a guest first. / Admite antes a un invitado." } else { "" })
+            OutputKit.ink(p.rows[i].text.view, OutputKit.plain_color(c))
             continue
         }
         let l = lines[i].clone()
         put(mut p.rows[i].name, "${l.guest.slot}   ${l.name}")
         tool_line(mut p.rows[i].text, producer_panel_line_text(l, names, producer_panel_talking(d, l), producer_panel_listening(d, l)))
+        OutputKit.ink(p.rows[i].text.view, if l.voice_warning().is_some() { OutputKit.orange(c) } else { OutputKit.plain_color(c) })
     }
 
     fill_picker(mut p.lines, producer_panel_guests(d))

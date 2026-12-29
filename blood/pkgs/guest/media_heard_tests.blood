@@ -63,3 +63,46 @@ test "guest media: speech that was left out before or here is told once, with wh
         assert most.samples.len() < 18 * 2_880 && most.cuts == 1 && MediaLinks.status(lobby_operator_grants())?[0].dropped > 0
     } } }
 }
+
+priv fn mh_say(key: str, seq: u64, n: u64, gone_ms: Option<u64> = .None) needs { MediaLinks } fails { LobbyRefusal } {
+    let _ = MediaLinks.receive_sound(key, MediaStamp { seq, term: MediaLinks.lines()[0].audio_term, gone_ms }, Vec.filled(n, 0.0f32))?
+}
+
+test "guest media: a microphone that is on and gives nothing at all is told, and neither silence nor one that is off" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        let line = MediaLinks.lines()[0]
+        let g = line.generation
+        // Nobody has heard her yet, and she is waited for from the start.
+        lt_wait(700)
+        assert MediaLinks.hear_voice(link.guest, g).gone_ms == 700
+        mh_say(key, 1, 2_880)?
+        assert MediaLinks.hear_voice(link.guest, g).gone_ms == 0
+        // Requests without sound are no sound.
+        for seq in 2..6 {
+            lt_wait(500)
+            mh_say(key, seq, 0)?
+        }
+        assert MediaLinks.hear_voice(link.guest, g).gone_ms == 2_000
+        // A host that makes up sound says since when, and one whose caller rests that nothing is missing.
+        lt_wait(100)
+        mh_say(key, 6, 2_880, .Some(1_500))?
+        assert MediaLinks.hear_voice(link.guest, g).gone_ms == 1_500
+        mh_say(key, 7, 0, .Some(0))?
+        assert MediaLinks.hear_voice(link.guest, g).gone_ms == 0
+        // Later it does not go back behind that.
+        lt_wait(300)
+        mh_say(key, 8, 0, .Some(9_000))?
+        assert MediaLinks.hear_voice(link.guest, g).gone_ms == 300
+
+        assert lt_do(lobby, .Allow { guest: link.guest, allows: LobbyAllows {} }).is_none()
+        for _ in 0..4 {
+            lt_wait(1_000)
+            assert MediaLinks.hear_voice(link.guest, g).gone_ms == 0
+        }
+        assert lt_do(lobby, .Allow { guest: link.guest, allows: LobbyAllows { audio: true, video: true } }).is_none()
+        lt_wait(400)
+        assert MediaLinks.hear_voice(link.guest, g).gone_ms == 400
+    } } }
+}

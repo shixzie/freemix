@@ -315,6 +315,14 @@ pub fn SipSwitch.hear(mut s: SipSwitch, id: u64, frames: u64) -> Vec<f32> {
     if leg_mute(s.legs[i]) { Vec.filled(out.len(), 0.0f32) } else { out }
 }
 
+/// How long nothing has come from this caller, who should be sending. None while the call is on hold or they do not send,
+/// for then nothing is missing. `hear` tells nothing of it: it makes up what is missing.
+pub fn SipSwitch.gone_ms(s: SipSwitch, id: u64, now_ms: u64) -> Option<u64> {
+    let .Some(i) = leg_of(s, id) else { return .None }
+    if leg_mute(s.legs[i]) || !s.legs[i].line.media().sends { return .None }
+    .Some(s.legs[i].line.quiet_ms(now_ms))
+}
+
 /// Opus frames from the caller since the last time, none while the call is on hold.
 pub fn SipSwitch.take_frames(mut s: SipSwitch, id: u64) -> Vec<SipFrame> {
     let .Some(i) = leg_of(s, id) else { return [] }

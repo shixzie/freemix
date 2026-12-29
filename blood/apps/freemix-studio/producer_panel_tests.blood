@@ -215,6 +215,21 @@ test "producer panel: a line says how late the guest's voice is, in every langua
     assert speech.say(text).ends_with("   ·   Ton 160 ms zu spät")
 }
 
+test "producer panel: a missing or very late voice is a warning at the start of the line, in every language" {
+    let line = pat_status(pat_rig()).lines[0].clone()
+    line.voice_late_ms = .Some(299)
+    assert !producer_panel_line_text(line, [], true, true).contains("WARNING")
+    line.voice_late_ms = .Some(650)
+    let late = producer_panel_line_text(line, [], true, true)
+    assert late.starts_with("WARNING: voice 650 ms late / AVISO: voz con 650 ms de retraso   ·   ") && std.text.count(late, "650 ms late") == 1
+    line.voice_late_ms = .None
+    line.voice_missing_s = .Some(5)
+    let gone = producer_panel_line_text(line, [], true, true)
+    assert gone.starts_with("WARNING: no voice for 5 s / AVISO: 5 s sin voz   ·   ")
+    let speech = freemix.catalog.catalog_pairs_speech("de", "studio", [("WARNING: no voice for {seconds} s", "ACHTUNG: seit {seconds} s kein Ton"), ("WARNING: voice {ms} ms late", "ACHTUNG: Ton {ms} ms zu spät")])
+    assert speech.say(gone).starts_with("ACHTUNG: seit 5 s kein Ton   ·   ") && speech.say(late).starts_with("ACHTUNG: Ton 650 ms zu spät   ·   ")
+}
+
 test "producer panel: a monitor that may be a loudspeaker needs a confirmation of its own" {
     let d = ppt_desk()
     producer_panel_pick_ear(mut d, "coreaudio:room")

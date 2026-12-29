@@ -52,6 +52,8 @@ priv struct TalkPath {
     /// a guest who switches the microphone off has no break, and the word of
     /// that comes after the last sound.
     away: u64 = 0
+    /// How long nothing at all has come from the guest's microphone, which is on.
+    gone_ms: u64 = 0
     out: TalkOut = TalkOut {}
 }
 
