@@ -61,7 +61,7 @@ priv fn surface_named(from: std.sys.Ipv4Addr) -> i32 needs { std.sys.Net, std.os
 
 /// Whether `machine`, the list of this computer's addresses, has it. All of 127.x is here without being listed, and
 /// without a list the bind alone decides.
-priv fn surface_has(ip: std.sys.Ipv4Addr, machine: Option<Vec<std.sys.Ipv4Addr>>) -> bool {
+priv fn surface_machine_has(ip: std.sys.Ipv4Addr, machine: Option<Vec<std.sys.Ipv4Addr>>) -> bool {
     if (ip.bits() >> 24) == 127 { return true }
     let .Some(mine) = machine else { return true }
     mine.any { one => one == ip }
@@ -72,7 +72,7 @@ priv fn surface_has(ip: std.sys.Ipv4Addr, machine: Option<Vec<std.sys.Ipv4Addr>>
 priv fn surface_new_way(from: std.sys.Ipv4Addr) -> i32 needs { std.sys.Net, std.os.Libc } fails { SurfaceOpenError } {
     let raw = surface_named(from)?
     let machine: Option<Vec<std.sys.Ipv4Addr>> = try std.sys.Net.local_addrs()
-    if surface_has(from, machine) { return raw }
+    if surface_machine_has(from, machine) { return raw }
     std.sys.Net.close_quiet(std.os.from_raw(raw))
     fail SurfaceOpenError.Absent
 }
