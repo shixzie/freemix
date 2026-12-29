@@ -21,7 +21,7 @@ pub enum VetFault {
     Starved
     /// Too many others wait. Nothing was tried.
     Busy
-    /// The child could not be started or fed. Nothing was tried.
+    /// The child could not be started or fed, or could not make itself ready. Nothing was tried.
     NoChecker
     /// A file of the project failed while it was read for the child. Nothing was tried.
     Unreadable
@@ -165,6 +165,8 @@ priv fn vet_ended(id: u64, exit: freemix.process.ProcExit, sent: u64) -> Result<
 priv fn vet_verdict(exit: freemix.process.ProcExit, said: [u8], sent: u64) -> Result<VetReport, VetFault> {
     match exit {
         .Code { code: 0 } => if VetReport.read_from(said) is .Some(report) && report.bytes == sent { .Ok(report) } else { .Err(.Crashed) },
+        // `VET_UNREADY`: no reader has had the bytes, so the file is not to blame, and may pass another time.
+        .Code { code: 4 } => .Err(.NoChecker),
         // SIGXCPU: the limit of processor time.
         .Signal { number: 24 } => .Err(.TooSlow),
         _ => .Err(.Crashed),

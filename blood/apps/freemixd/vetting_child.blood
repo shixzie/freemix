@@ -16,16 +16,18 @@ priv fn try_input_command(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio, s
     // The daemon reads these only before its show runs. Whoever checks one of them later must take it out here.
     let first = project || what == .Social || what == .Catalogue
     let .Some(bytes) = freemix.vetting.vet_input(project || what == .Font, what == .Feed, first) else { return .Some(3) }
-    freemix.vetting.vet_say(bytes.len(), try_input(what, bytes.view_of()))
+    let work = try_input(what, bytes.view_of()) catch { _ => return .Some(freemix.vetting.VET_UNREADY) }
+    freemix.vetting.vet_say(bytes.len(), work)
     .Some(0)
 }
 
 /// Reads as the daemon reads, and counts what it went through. What a parser refuses is dropped: only its survival counts.
-priv fn try_input(kind: VetKind, bytes: [u8]) -> freemix.vetting.VetWork needs { std.sys.Fs } {
+/// It fails if the parser was never reached through a fault of this child's own.
+priv fn try_input(kind: VetKind, bytes: [u8]) -> freemix.vetting.VetWork needs { std.sys.Fs } fails { freemix.vetting.VetUnready } {
     let unit = vet_unit(kind)
     let walked: Option<u64> = match kind {
-        .Project => vet_project(bytes, false),
-        .Checkpoint => vet_project(bytes, true),
+        .Project => vet_project(bytes, false)?,
+        .Checkpoint => vet_project(bytes, true)?,
         .Edit => vet_edit(bytes),
         .Template => if vet_text(bytes) is .Some(text) { vet_template(text) } else { .None },
         .Playlist => if vet_text(bytes) is .Some(text) && (try freemix.playback.parse_m3u(text)) is .Ok(rows) { .Some(rows.len()) } else { .None },
@@ -148,12 +150,15 @@ priv fn vet_template(text: str) -> Option<u64> {
 
 /// The start of a project as `serve_approved` makes it, on a copy in memory.
 /// Counts the inputs, the records of the journal, the functions of the modules, the lines of the script log and the saved runs.
-priv fn vet_project(bytes: [u8], discard: bool) -> Option<u64> needs { std.sys.Fs } {
+///
+/// Its first two steps are the child's own. The daemon never takes them, so nothing of its own would fail there and stop it
+/// from reading what no child has read.
+priv fn vet_project(bytes: [u8], discard: bool) -> Option<u64> needs { std.sys.Fs } fails { freemix.vetting.VetUnready } {
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
-        if !((try freemix.vetting.vet_unpack(bytes)) is .Ok(true)) { return .None }
+        if !((try freemix.vetting.vet_unpack(bytes)) is .Ok(true)) { fail freemix.vetting.VetUnready {} }
         // Also those that no script names now: an edit can bring one back, and nobody tries it then.
         let functions: u64 = 0
-        let modules = freemix.persistence.list_assets(freemix.vetting.VET_ROOT) catch { _ => return .None }
+        let modules = freemix.persistence.list_assets(freemix.vetting.VET_ROOT) catch { _ => fail freemix.vetting.VetUnready {} }
         for asset in modules {
             let .Ok(module) = (try freemix.persistence.load_asset(freemix.vetting.VET_ROOT, asset.hash)) else { continue }
             functions += vet_module(module.view_of()) ?? 0

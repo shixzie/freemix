@@ -53,7 +53,7 @@ test "foreign files: every word has a reader, and the refusal is in both languag
     provide { std.sys.MemFs } {
         for word in ["project", "svg", "cdl", "surface", "keys", "settings", "catalogue"] {
             assert !trial_unit(word).is_empty()
-            for text in ["{}", "<", "\u{0}"] { let _ = trial_read(word, std.bytes.of_str(text).view_of()) }
+            for text in ["{}", "<", "\u{0}"] { let _ = try trial_read(word, std.bytes.of_str(text).view_of()) }
         }
         assert trial_unit("").is_empty()
     }

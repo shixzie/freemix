@@ -37,10 +37,10 @@ test "foreign files: every word has a reader, and an unknown one has none" {
     provide { std.sys.MemFs } {
         for word in ["project", "psd", "svg", "archived", "inputs", "playlist", "keys", "shortcuts", "settings", "catalogue", "font"] {
             assert !trial_unit(word).is_empty()
-            for text in ["{}", "<", "\u{0}", "8BPS"] { let _ = trial_read(word, std.bytes.of_str(text).view_of()) }
+            for text in ["{}", "<", "\u{0}", "8BPS"] { let _ = try trial_read(word, std.bytes.of_str(text).view_of()) }
         }
         assert trial_unit("").is_empty() && trial_unit("lut").is_empty()
-        assert trial_read("inputs", std.bytes.of_str("name,source\nTruck,admission:1\nVan,admission:2\n").view_of()) == .Some(2)
+        assert trial_read("inputs", std.bytes.of_str("name,source\nTruck,admission:1\nVan,admission:2\n").view_of())? == .Some(2)
     }
 }
 
@@ -59,8 +59,8 @@ priv fn trial_face() -> Vec<u8> {
 test "foreign files: a font is taken only if its face can be read" {
     let face = trial_face()
     assert trial_unit("font") == "face_bytes"
-    assert trial_read("font", face.view_of()) == .Some(face.len())
-    for text in ["", "not a font", "wOFF", "wOF2"] { assert trial_read("font", std.bytes.of_str(text).view_of()) == .None }
+    assert trial_read("font", face.view_of())? == .Some(face.len())
+    for text in ["", "not a font", "wOFF", "wOF2"] { assert trial_read("font", std.bytes.of_str(text).view_of())? == .None }
     // Cut off within its table directory, or without the tables that the directory names.
-    for len in [4u64, 12, 100] { assert trial_read("font", face.view_of()[0..len]) == .None }
+    for len in [4u64, 12, 100] { assert trial_read("font", face.view_of()[0..len])? == .None }
 }

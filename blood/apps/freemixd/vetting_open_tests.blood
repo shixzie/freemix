@@ -189,7 +189,7 @@ test "vetting open: the child reads the saved script runs, both script logs and 
 
 priv fn vo_walked() -> u64 needs { std.sys.Fs } fails { freemix.vetting.VetFault } {
     let .Some(pack) = freemix.vetting.vet_pack_modules(VO_ROOT)? else { return 0 }
-    let work = try_input(.Project, pack.bytes.view_of())
+    let work = try_input(.Project, pack.bytes.view_of()) catch { _ => fail freemix.vetting.VetFault.NoChecker }
     if work.taken { work.walked } else { 0 }
 }
 
@@ -201,7 +201,7 @@ test "vetting open: the social desk reads no saved messages that its checker fai
         freemix.persistence.ensure_dir(folder)?
         let text = freemix.social.SocialArchive { desk: launch.desk.clone(), pictures: [], title: .None }.to_document()
         // The child takes the same file as the daemon.
-        assert try_input(.Social, std.bytes.of_str(text).view_of()).taken && !try_input(.Social, b"freemix-social 9\n").taken
+        assert try_input(.Social, std.bytes.of_str(text).view_of())?.taken && !try_input(.Social, b"freemix-social 9\n")?.taken
         provide { Vetting.Off } {
             freemix.persistence.replace_private(desk, std.bytes.of_str(text).view_of())?
             assert load_social_store(SST_ROOT, launch.desk)? is .Some(_)
@@ -226,7 +226,7 @@ test "hostile: 3000 damaged files of saved messages are read or refused by the c
     let good = std.bytes.of_str(text).view_of().to_vec()
     let state: u64 = 88_172_645_463_325_252
     provide { std.sys.MemFs } {
-        assert try_input(.Social, good.view_of()).taken
+        assert try_input(.Social, good.view_of())?.taken
         for turn in 0..3000u64 {
             let bad = good.clone()
             // Three faults seldom leave the last rows to be read, and those are the blocked authors.
@@ -238,7 +238,7 @@ test "hostile: 3000 damaged files of saved messages are read or refused by the c
                 let at = (state >> 11) % bad.len()
                 match state % 3 { 0 => { bad[at] = ((state >> 40) & 0xff).to_u8() }, 1 => { bad[at] = '9' }, _ => { bad.truncate(at + 1) } }
             }
-            let _ = try_input(.Social, bad.view_of())
+            let _ = try try_input(.Social, bad.view_of())
         }
     }
 }

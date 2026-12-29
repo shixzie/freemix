@@ -57,6 +57,14 @@ pub fn vet_input(whole: bool, brief: bool = false, first: bool = false) -> Optio
     .Some(move bytes)
 }
 
+/// What a child does before its readers get a byte failed, such as laying out the files of a project in its memory. Then no
+/// reader has seen the input, and a report would vouch for nothing. The child ends with `VET_UNREADY` and says nothing.
+@derive(Copy, Eq, Show)
+pub struct VetUnready {}
+
+/// The status of such an end. `vet_verdict` in child.blood knows it.
+pub const VET_UNREADY: u8 = 4
+
 /// The last thing a child does.
 pub fn vet_say(bytes: u64, work: VetWork) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(VetReport { bytes, unit: work.unit.clone(), walked: work.walked, taken: work.taken }.line())

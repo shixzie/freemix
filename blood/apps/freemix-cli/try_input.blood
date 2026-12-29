@@ -12,7 +12,7 @@ priv fn try_input_command(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio, s
         return .Some(2)
     }
     let .Some(bytes) = freemix.vetting.vet_input(freemix.vetting.vet_is_whole(word)) else { return .Some(3) }
-    let walked = trial_read(word, bytes.view_of())
+    let walked = trial_read(word, bytes.view_of()) catch { _ => return .Some(freemix.vetting.VET_UNREADY) }
     freemix.vetting.vet_say(bytes.len(), if walked is .Some(n) { freemix.vetting.VetWork.done(unit, n) } else { freemix.vetting.VetWork.refused(unit) })
     .Some(0)
 }
@@ -26,10 +26,10 @@ priv fn trial_unit(word: str) -> str {
     }
 }
 
-/// None if the reader refuses it.
-priv fn trial_read(word: str, bytes: [u8]) -> Option<u64> {
+/// None if the reader refuses it. It fails if the reader was never reached through a fault of this child's own.
+priv fn trial_read(word: str, bytes: [u8]) -> Option<u64> fails { freemix.vetting.VetUnready } {
     match word {
-        "project" => trial_project(bytes),
+        "project" => trial_project(bytes)?,
         "psd" => {
             let walked: Option<u64> = .None
             for text in [freemix.titles.PsdTextMode.Editable, .Picture] {
@@ -97,9 +97,9 @@ priv fn trial_font(bytes: [u8]) -> Option<u64> {
 }
 
 /// `load_session`, on a copy in memory. Counts the inputs and the records of the journal.
-priv fn trial_project(bytes: [u8]) -> Option<u64> {
+priv fn trial_project(bytes: [u8]) -> Option<u64> fails { freemix.vetting.VetUnready } {
     provide { std.sys.MemFs } {
-        if !((try freemix.vetting.vet_unpack(bytes)) is .Ok(true)) { return .None }
+        if !((try freemix.vetting.vet_unpack(bytes)) is .Ok(true)) { fail freemix.vetting.VetUnready {} }
         let .Ok(session) = (try open_session(freemix.vetting.VET_ROOT, false, .None)) else { return .None }
         let _ = stream_targets_report(session.project)
         let records = if (try freemix.persistence.scan_journal(freemix.vetting.VET_ROOT)) is .Ok(journal) { journal.records.len() } else { 0 }
