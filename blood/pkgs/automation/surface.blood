@@ -88,6 +88,8 @@ pub struct SurfaceOrder {
     pub command: SurfaceCommand
     /// From a device that reaches only the replay desk.
     pub replay: bool = false
+    /// The value for the effect control `Visual`, when a level drives it. A press has its value in the layout.
+    pub millionths: Option<i64> = .None
 }
 
 /// For one connection of one device; the host must not send it to a later one.

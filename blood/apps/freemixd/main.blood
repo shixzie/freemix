@@ -819,7 +819,7 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
                 let served = if !refused.is_empty() {
                     Result<(), str>.Err(refused.clone())
                 } else if mounted {
-                    provide { LightingSurface(lighting.run) } {
+                    provide { LightingSurface(lighting.run, lighting.effects.clone()) } {
                         run_reactor(options, core.server, timebase, gateway, delivery, displays, import_files, job, publisher_job, guest_returns,
                             lighting, visuals.approvals, uvc)
                     }

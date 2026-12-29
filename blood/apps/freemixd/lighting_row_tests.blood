@@ -17,7 +17,7 @@ test "lighting row: the desk's mute stands that came after an unmute inside a ro
             let core = freemix.control.recover_control_core(config, "rowfirst.freemix")?
             // `DetachedWorkers` has the queue off, so the live one goes inside.
             provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
-                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(91) } {
+                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(91, []) } {
                 let disk = freemix.persistence.JournalWriter.new()
                 freemix.persistence.JournalLane.begin()
                 let now: u64 = 5
@@ -65,7 +65,7 @@ test "lighting row: a mute inside a row of vMix steps stands that came after the
             let core = freemix.control.recover_control_core(config, "rowlast.freemix")?
             // `DetachedWorkers` has the queue off, so the live one goes inside.
             provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
-                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(92) } {
+                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(92, []) } {
                 let disk = freemix.persistence.JournalWriter.new()
                 freemix.persistence.JournalLane.begin()
                 let now: u64 = 5
@@ -104,7 +104,7 @@ test "lighting row: the desk's mute stands also when the row came through the la
             let core = freemix.control.recover_control_core(config, "rowshow.freemix")?
             // `DetachedWorkers` has the queue off, so the live one goes inside.
             provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
-                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(93) } {
+                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(93, []) } {
                 let disk = freemix.persistence.JournalWriter.new()
                 freemix.persistence.JournalLane.begin()
                 let now: u64 = 5

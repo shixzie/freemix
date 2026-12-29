@@ -1,6 +1,6 @@
 namespace freemixd_main
 
-priv const LIGHTING_HELP: str = "  --lighting FILE                Local Art-Net and sACN grants for --native-media. Use a protected absolute\n                                JSON file outside projects. Omit to leave lighting off. Version 1 has rate\n                                (1–40 Hz), picture (program, preview, input:N, scene:N, mix:N, output:N)\n                                and ports. Each port names protocol ArtNet or Sacn, bind and peer (IPv4:port),\n                                receive and send. Send rows name universe, slots and pixels {slot,order,rect}.\n                                Order is Rgb, Grb or Rgbw. Supply a 16-byte cid for sACN output. Receive rows\n                                name universe and controls {channel,target}. Set channel.coarse or learn=true,\n                                plus optional fine. A learned channel is written into FILE. A receive row with\n                                peers hears one to four desks by IPv4 address from any port, best first;\n                                multicast=true also joins its sACN group on the bind interface. Without peers\n                                only the port's peer is heard, address and port. polls names the broadcast\n                                address on which granted desks ask for an Art-Net reply. Targets include\n                                shortcut.N, mute.master, gain.strip.N and blackout. Blackout requires a live\n                                low channel to pass the picture. Missing pictures and shutdown send zero\n                                on the granted slots only.\n"
+priv const LIGHTING_HELP: str = "  --lighting FILE                Local Art-Net and sACN grants for --native-media. Use a protected absolute\n                                JSON file outside projects. Omit to leave lighting off. Version 1 has rate\n                                (1–40 Hz), picture (program, preview, input:N, scene:N, mix:N, output:N)\n                                and ports. Each port names protocol ArtNet or Sacn, bind and peer (IPv4:port),\n                                receive and send. Send rows name universe, slots and pixels {slot,order,rect}.\n                                Order is Rgb, Grb or Rgbw. Supply a 16-byte cid for sACN output. Receive rows\n                                name universe and controls {channel,target}. Set channel.coarse or learn=true,\n                                plus optional fine. A learned channel is written into FILE. A receive row with\n                                peers hears one to four desks by IPv4 address from any port, best first;\n                                multicast=true also joins its sACN group on the bind interface. Without peers\n                                only the port's peer is heard, address and port. polls names the broadcast\n                                address on which granted desks ask for an Art-Net reply. Targets include\n                                shortcut.N, mute.master, gain.strip.N, visual.SCENE.LAYER.KEY.CONTROL and\n                                blackout. Blackout requires a live low channel to pass the picture. Missing\n                                pictures and shutdown send zero on the granted slots only.\n"
 
 priv fn checked_lighting_file(path: Option<str>, native: bool) -> Option<str> fails { freemix.daemon_arguments.ArgError } {
     if path is .Some(file) && (!native || !valid_data_feeds_path(file)) {
@@ -60,6 +60,8 @@ priv enum LightingTarget {
     Mute(freemix.automation.SurfaceFader)
     Shortcut(u64)
     Blackout
+    /// By its place in `LightingLaunch.effects`.
+    Effect(u64)
 }
 
 priv struct LightingDesk {
@@ -114,6 +116,8 @@ priv struct LightingLaunch {
     ports: Vec<LightingPort> = []
     /// The grant file as it was read, if channels are to be learned into it.
     learn: Option<LightingSaved> = .None
+    /// The effect controls that channels drive. The value in each is not used.
+    effects: Vec<freemix.types.VisualParameter> = []
 }
 
 priv const LIGHTING_MAX_UNIVERSES: u64 = 8
@@ -125,6 +129,7 @@ priv struct LightingLimits {
     channels: u64 = freemix.automation.SURFACE_GAINS_PER_FRAME
     universes: u64 = LIGHTING_MAX_UNIVERSES
     samples: u64 = freemix.video.MAX_LIGHTING_SAMPLES
+    effects: Vec<freemix.types.VisualParameter> = []
 }
 
 priv fn lighting_error(reason: str) -> MediaError { MediaError { message: "lighting: ${reason}" } }
@@ -157,6 +162,12 @@ priv fn lighting_target(name: str) -> Option<LightingTarget> {
         .Shortcut(id) => .Some(.Shortcut(id)),
         .Replay(_) | .Visual(_) | .Camera { .. } => .None,
     }
+}
+
+/// `visual.SCENE.LAYER.KEY.CONTROL`, as a surface names it, and without the value: that is the channel's.
+priv fn lighting_effect(name: str) -> Option<freemix.types.VisualParameter> {
+    let words = std.text.split("${name}.0", ".")
+    freemix.types.visual_shortcut(words.view_of())
 }
 
 /// A desk by its address alone.
@@ -194,8 +205,13 @@ priv fn lighting_desk(row: LightingInput, protocol: freemix.network.LightingProt
     let targets: Vec<LightingTarget> = []
     let channels: Vec<freemix.network.LightingChannel> = []
     for c in row.controls {
-        targets.push(lighting_target(c.target) ?? fail lighting_error("unknown control target"))
         channels.push(c.channel)
+        if lighting_effect(c.target) is .Some(control) {
+            targets.push(.Effect(left.effects.len()))
+            left.effects.push(control.clone())
+            continue
+        }
+        targets.push(lighting_target(c.target) ?? fail lighting_error("unknown control target"))
     }
     let receiver = freemix.network.LightingReceiver.new(protocol, row.universe, channels) catch {
         _ => fail lighting_error("invalid receive universe or channel assignment")
@@ -294,6 +310,7 @@ priv fn lighting_plan(doc: LightingFile, project: freemix.model.Project, own: [u
         let source = doc.picture ?? fail lighting_error("choose a picture for the pixel outputs")
         plan.route = .Some(lighting_route(source, project) ?? fail lighting_error("unknown picture"))
     } else if doc.picture.is_some() { fail lighting_error("a receive-only grant cannot request pictures") }
+    plan.effects = left.effects.clone()
     move plan
 }
 

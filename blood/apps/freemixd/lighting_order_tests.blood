@@ -10,7 +10,7 @@ test "lighting order: the desk's mute stands that came after a console's unmute,
             let core = freemix.control.recover_control_core(config, "first.freemix")?
             // `DetachedWorkers` has the queue off, so the live one goes inside.
             provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
-                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(81) } {
+                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(81, []) } {
                 let disk = freemix.persistence.JournalWriter.new()
                 freemix.persistence.JournalLane.begin()
                 let now: u64 = 5
@@ -55,7 +55,7 @@ test "lighting order: a new source's value stands that came after the last order
             let core = freemix.control.recover_control_core(config, "taken.freemix")?
             // `DetachedWorkers` has the queue off, so the live one goes inside.
             provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
-                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(82) } {
+                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(82, []) } {
                 let disk = freemix.persistence.JournalWriter.new()
                 freemix.persistence.JournalLane.begin()
                 let now: u64 = 5
@@ -93,7 +93,7 @@ test "lighting order: a console's mute stands that came last, though it equals t
             let core = freemix.control.recover_control_core(config, "same.freemix")?
             // `DetachedWorkers` has the queue off, so the live one goes inside.
             provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
-                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(83) } {
+                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(83, []) } {
                 let disk = freemix.persistence.JournalWriter.new()
                 freemix.persistence.JournalLane.begin()
                 let now: u64 = 5
@@ -132,7 +132,7 @@ test "lighting order: a console's unmute that waits keeps its place, however man
             let core = freemix.control.recover_control_core(config, "full.freemix")?
             // `DetachedWorkers` has the queue off, so the live one goes inside.
             provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
-                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(84) } {
+                DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(84, []) } {
                 let disk = freemix.persistence.JournalWriter.new()
                 freemix.persistence.JournalLane.begin()
                 let now: u64 = 5

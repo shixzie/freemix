@@ -61,3 +61,83 @@ test "lighting learn: the desk's gesture reaches the writer with the control's p
         assert LightingQueue.to_save().is_empty()
     }
 }
+
+priv fn le_order(row: u64, value: u16) -> freemix.automation.SurfaceOrder { lighting_order(.Effect(row), 1, 0, value, 255) ?? ll_press() }
+
+priv fn le_control(key: str) -> freemix.types.VisualParameter {
+    freemix.types.VisualParameter { scene: 1, layer: 1, key: key.clone(), index: 0, millionths: 0 }
+}
+
+/// What the last command left in the show, as the clients hear of it.
+priv fn le_last() -> str needs { freemix.ingress.Authority } fails { freemix.ingress.AuthorityError } {
+    let page = freemix.ingress.Authority.events_page(freemix.ingress.Authority.snapshot()?.revision - 1, 1)?
+    if page.batches.is_empty() || page.batches[0].events.is_empty() { return "" }
+    page.batches[0].events[0].payload.clone()
+}
+
+test "lighting effect: the file names a control without a value, and learning works for it as for a fader" {
+    assert lighting_effect("visual.1.2.glow.3") == .Some(freemix.types.VisualParameter { scene: 1, layer: 2, key: "glow", index: 3, millionths: 0 })
+    for name in ["visual.1.2.glow", "visual.0.2.glow.3", "visual.1.2.glow.3.500000", "gain.master"] { assert lighting_effect(name).is_none() }
+    let doc = std.json.decode<LightingFile>(std.text.replace(LN_FILE, "gain.master", "visual.1.2.glow.3"))?
+    let plan = lighting_plan(doc, rend_project()?, [], .None)?
+    assert plan.effects == [freemix.types.VisualParameter { scene: 1, layer: 2, key: "glow", index: 3, millionths: 0 }].to_vec()
+    assert plan.ports[0].desks[0].targets[1] == .Effect(0) && plan.ports[0].desks[0].targets[2] == .Mute(.Master)
+    assert le_order(0, 0).millionths == .Some(0) && le_order(0, 128).millionths == .Some(501_960) && le_order(0, 255).millionths == .Some(1_000_000)
+    doc.ports[0].receive[0].controls[1].target = "visual.1.2.glow.3.500000"
+    assert (try lighting_plan(doc, rend_project()?, [], .None)).is_err()
+}
+
+test "lighting effect: only the newest value waits, it is no press, and what is sent again is another command of the same ride" {
+    provide { LightingQueue.Live } {
+        assert LightingQueue.exchange(0, 1, .None, false).is_none()
+        LightingQueue.offer([le_order(0, 10), le_order(1, 20)], 1)
+        LightingQueue.offer([le_order(0, 30)], 2)
+        // Another revision ends the presses only.
+        let .Some(first) = LightingQueue.exchange(3, 2, .None, false) else { assert false; return }
+        assert first.order == le_order(0, 30) && !first.is_press() && first.serial == 1 && first.ride == 1
+        LightingQueue.again(3)
+        let .Some(second) = LightingQueue.exchange(4, 2, .None, false) else { assert false; return }
+        assert second.order == le_order(1, 20) && second.serial == 2 && second.ride == 2
+        LightingQueue.answer(2, .Some(3))
+        let .Some(third) = LightingQueue.exchange(5, 3, .None, false) else { assert false; return }
+        assert third.order == le_order(0, 30) && third.serial == 3 && third.ride == 1
+        LightingQueue.answer(3, .Some(4))
+        // At rest for more than a second: a new ride.
+        LightingQueue.offer([le_order(0, 40)], 1_100)
+        assert LightingQueue.exchange(1_106, 4, .None, false) is .Some(item) && item.serial == 4 && item.ride == 4
+        assert LightingQueue.exchange(1_107, 5, .None, false).is_none()
+    }
+}
+
+test "lighting effect: a channel drives the control in the show, one ride is one undo step, and one that is gone is told once" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let show = visual_test_show()
+        visual_test_edit(mut show, true, true, 0, .Master)
+        let settings = freemix.control.ControlConfig.demo()
+        let core = freemix.control.ControlCore.new(show, settings.project_template.clone(), settings)
+        // `DetachedWorkers` has the queue off, so the live one goes inside.
+        provide { DetachedWorkers } { provide { LightingQueue.Live } { provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated,
+            DaemonControlLayer(core, new_media()), LightingAlone } { provide { LightingSurface(95, [le_control("wash"), le_control("old")]) } {
+            ControlSurface.poll_once(5)
+            let start = DaemonMaintenance.revision()
+            let steps = freemix.ingress.Authority.snapshot()?.edit_history.undo_depth
+            LightingQueue.offer([le_order(0, 64)], 6)
+            LightingQueue.offer([le_order(0, 128)], 7)
+            ControlSurface.poll_once(10)
+            assert DaemonMaintenance.revision() == start + 1 && le_last()?.contains("\"millionths\":501960")
+            LightingQueue.offer([le_order(0, 255)], 60)
+            ControlSurface.poll_once(65)
+            assert DaemonMaintenance.revision() == start + 2 && le_last()?.contains("\"millionths\":1000000")
+            assert freemix.ingress.Authority.snapshot()?.edit_history.undo_depth == steps + 1
+            LightingQueue.offer([le_order(0, 0)], 2_000)
+            ControlSurface.poll_once(2_005)
+            assert le_last()?.contains("\"millionths\":0") && freemix.ingress.Authority.snapshot()?.edit_history.undo_depth == steps + 2
+            for at in [2_100u64, 2_200] {
+                LightingQueue.offer([le_order(1, at.to_u16() / 10)], at)
+                ControlSurface.poll_once(at + 5)
+            }
+            assert DaemonMaintenance.revision() == start + 3
+            assert LightingQueue.troubles() == ["effect control refused: visual.1.1.old.0: that layer does not have this effect or control"]
+        } } } }
+    }
+}

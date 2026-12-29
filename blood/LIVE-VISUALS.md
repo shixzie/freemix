@@ -345,6 +345,18 @@ To learn a control anew, write `"learn": true` again. To teach it is to
 trust the network at that moment: whoever can send as the desk can teach a
 wrong channel, though never another target.
 
+The target `visual.SCENE.LAYER.KEY.CONTROL` lets a channel drive one control
+of an effect, from its lowest to its highest value. The name is the one that
+a surface button uses, without the value at its end. Such a channel can be
+learned too. Each movement is an edit of the layer: it is saved with the
+project, and what is moved without a rest of a second is one undo step. If
+the layer no longer has the effect or the control, the daemon's standard
+error says so once. While the project's disk is slow the value waits until
+nothing else does, and then the newest one is set. Which of two people was
+later is judged for faders and mutes only: if a person sets the same effect
+control while the desk's value waits, the desk's value comes last. T-bars,
+replay and cameras cannot be driven by a lighting desk.
+
 While a source is present, the last position of each granted fader and
 mute reaches the mixer, also when somebody else edits the show or its
 disk is slow. If a person sets the same fader or mute after the desk did,

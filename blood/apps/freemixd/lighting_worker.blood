@@ -49,9 +49,11 @@ priv fn lighting_order(target: LightingTarget, device: u64, previous: u16, value
         .Gain(fader) => .Gain { target: fader, gain_millidb: freemix.automation.surface_gain(value, top, -60_000, 0) },
         .Mute(fader) if changed => .Mute { target: fader, muted: high },
         .Shortcut(id) if changed && high => .Shortcut { shortcut: id },
+        .Effect(row) => .Visual { button: row },
         _ => return .None,
     }
-    .Some(freemix.automation.SurfaceOrder { device, command, operator: target is .Shortcut(_) })
+    let millionths: Option<i64> = if target is .Effect(_) { .Some(value.to_i64() * freemix.types.MOD_UNIT / top.to_i64()) } else { .None }
+    .Some(freemix.automation.SurfaceOrder { device, command, operator: target is .Shortcut(_), millionths })
 }
 
 /// Tells what one desk's controls have learned, and adds the orders of those that have moved.
