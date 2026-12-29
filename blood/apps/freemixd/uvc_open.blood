@@ -49,7 +49,7 @@ priv fn uvc_vague(code: i32) -> Option<UvcAnswer> {
 
 /// None: the camera answers for this control, or a query tells the rest.
 /// VIDIOC_TRY_EXT_CTRLS moves nothing, and a refusal costs nothing.
-priv fn uvc_refusal(fd: i32, c: freemix.io.V4l2Control) -> Option<UvcAnswer> needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
+priv fn uvc_unanswered(fd: i32, c: freemix.io.V4l2Control) -> Option<UvcAnswer> needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
     let probe = freemix.io.v4l2_control_try(c)
     if (try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_TRY_EXT_CTRLS, mut probe)) is .Err(e) {
         if uvc_not_ready(e.code) {
@@ -70,7 +70,7 @@ priv fn uvc_refusal(fd: i32, c: freemix.io.V4l2Control) -> Option<UvcAnswer> nee
 /// in again (seen with Linux 7.0). Once it has told its range, the kernel
 /// answers from memory.
 priv fn uvc_range(fd: i32, c: freemix.io.V4l2Control) -> UvcAnswer needs { freemix.devices.V4l2Door } fails { freemix.ptz.UvcLoss } {
-    if uvc_refusal(fd, c)? is .Some(answer) { return answer }
+    if uvc_unanswered(fd, c)? is .Some(answer) { return answer }
     let body = freemix.io.v4l2_query_control(c)
     if (try freemix.devices.V4l2Door.ask(fd, freemix.io.V4L2_QUERYCTRL, mut body)) is .Err(e) {
         if uvc_not_ready(e.code) { return .Asleep }
