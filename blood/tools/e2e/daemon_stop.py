@@ -65,8 +65,10 @@ def left_over(children, directory):
     has until GONE_S. Prints when each of them ended: one that ends by itself was slow, one that stays is a fault however
     busy the computer is."""
     began, late, guards = time.time(), {}, {p for p in children if cleans(p)}
+    before, looked = {}, 0
     while True:
-        t, now = table(), time.time() - began
+        # The time first: what the table has was there then, however long the reading takes.
+        now, t = time.time() - began, table()
         here = {p: start for p, start in children.items() if p in t and t[p][1] == start and t[p][2] != "Z"}
         # What a guard has started since then is in its group.
         here.update({p: row[1] for p, row in t.items() if row[3] in guards and row[2] != "Z"})
@@ -78,17 +80,25 @@ def left_over(children, directory):
                         here[pid] = t[pid][1]
             except OSError:
                 pass
+        if looked < OBEYS_S <= now:
+            # On a busy computer a look can take a second, and nobody knows when these ended.
+            for pid in set(before) - set(here) - guards:
+                done = time.time() - began
+                if done - OBEYS_S > 0.2:
+                    print("  NOT SEEN whether %d ended in time: it was there after %.1f s and gone after %.1f s" % (pid, looked, done), flush=True)
+        before, looked = here, now
         if now >= OBEYS_S:
             for pid, start in here.items():
                 if (pid, start) not in late:
-                    late[pid, start] = [name_of(pid, t), None, cleans(pid) or helps(pid, t, guards)]
+                    late[pid, start] = [name_of(pid, t), None, cleans(pid) or helps(pid, t, guards), now]
+                late[pid, start][3] = now
         for (pid, start), row in late.items():
             if row[1] is None and here.get(pid) != start:
                 row[1] = now
-                if now >= GONE_S or not row[2]:
+                if row[3] >= GONE_S or not row[2]:
                     print("  %s was slow: %s ended %.1f s after the daemon" % ("a guard" if row[2] else "a child", row[0], now), flush=True)
         slow = sum(not row[2] for row in late.values())
-        over = sum(row[1] is None or row[1] >= GONE_S for row in late.values())
+        over = sum(row[3] >= GONE_S for row in late.values())
         if not here:
             return slow, over, 0
         if now >= FOLLOW_S:
