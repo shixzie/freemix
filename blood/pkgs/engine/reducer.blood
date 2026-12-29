@@ -523,6 +523,11 @@ priv fn take_input_to_program(
     take_to_program(mut show, input, mut events)
 }
 
+priv fn take_under_way(show: ShowState, input: freemix.types.InputId) -> Result<Option<u64>, freemix.command.Rejection> {
+    if show.destination() is .Some(going) && going.desired_program == input { return .Ok(.None) }
+    .Err(reject_conflict("input", "take_not_under_way", "no transition goes to input ${input.value}"))
+}
+
 fn apply_command_body(
     mut show: ShowState,
     command: EngineCommand,
@@ -575,10 +580,7 @@ fn apply_command_body(
             take_with_transition(mut show, input, kind, duration_frames, mut events)?
             .Ok(.None)
         }
-        .TakeUnderWay { input } => {
-            if show.destination() is .Some(going) && going.desired_program == input { return .Ok(.None) }
-            .Err(reject_conflict("input", "take_not_under_way", "no transition goes to input ${input.value}"))
-        }
+        .TakeUnderWay { input } => take_under_way(show, input),
         .SetTransitionStyle { kind } => {
             apply_switcher(
                 mut show,
