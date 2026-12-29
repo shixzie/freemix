@@ -86,13 +86,9 @@ priv fn title_notice(ctx: Context, status: u16, message: str) -> http.Response {
     shell(ctx, "<section role='alert'><h2>${message}</h2></section>${all}", status)
 }
 
-priv fn title_unavailable(ctx: Context, load: TitleLoad) -> http.Response {
-    let es = ctx.es
-    match load {
-        .Missing => title_notice(ctx, 404, tr(es, "This input is no longer a title.", "Esta entrada ya no es un título.")),
-        .NotReady => title_notice(ctx, 409, tr(es, "This title’s template is not loaded.", "La plantilla de este título no está cargada.")),
-        _ => title_notice(ctx, 503, tr(es, "Titles are not available right now. Try again later.", "Los títulos no están disponibles ahora. Inténtalo más tarde.")),
-    }
+priv fn title_unavailable(ctx: Context, load: TitleLoad, closed: bool = false) -> http.Response {
+    let (status, why) = title_missing(ctx.es, load, closed)
+    title_notice(ctx, status, why)
 }
 
 priv fn title_page(ctx: Context, caller: freemix.ingress.CallerContext, state: freemix.api.ApiStatusView) -> http.Response
@@ -104,7 +100,7 @@ priv fn title_page(ctx: Context, caller: freemix.ingress.CallerContext, state: f
     if ctx.focus == 0 { return title_list(ctx, caller, state) }
     match title_load(caller, ctx.focus) {
         .Ready(desk) => title_editor(ctx, caller, state, desk, .None, "", 200),
-        other => title_unavailable(ctx, other),
+        other => title_unavailable(ctx, other, title_closed(state, ctx.focus)),
     }
 }
 
@@ -124,7 +120,8 @@ priv fn title_list(ctx: Context, caller: freemix.ingress.CallerContext, state: f
         out.push("<section><h2>#${id} · ${named(row.name)}</h2><p>${title_badges(es, state, id)}</p>")
         if row.ready {
             out.push("<p>${tr(es, "Fields", "Campos")}: ${row.fields}</p><a data-guide='title.open' href='${esc(title_link(es, id))}'>${tr(es, "Open", "Abrir")} #${id}</a>")
-        } else { out.push("<p>${tr(es, "Template not loaded", "Plantilla no cargada")}</p>") }
+        } else if title_closed(state, id) { out.push("<p>${tr(es, "Closed", "Cerrada")}</p>") }
+        else { out.push("<p>${tr(es, "Template not loaded", "Plantilla no cargada")}</p>") }
         out.push("</section>")
     }
     out.push("</div>")
@@ -298,27 +295,39 @@ priv fn title_editor(ctx: Context, caller: freemix.ingress.CallerContext, state:
 
 // --------------------------------- actions ---------------------------------
 
-/// Shows the title as it is now, with the draft on top.
+/// Shows the title as it is now, with the draft on top. Sends no order.
 priv fn title_again(ctx: Context, caller: freemix.ingress.CallerContext, auth: Option<str>, sent: TitleForm, status: u16, note: str)
     -> http.Response needs { freemix.api.ControlApi, freemix.ingress.Editors, std.sys.Random } fails { freemix.api.ApiError } {
-    let state = freemix.api.ControlApi.status(auth)?
+    let state = match (try freemix.api.ControlApi.status(auth)) {
+        .Ok(found) => found,
+        .Err(_) => return title_lost(ctx, caller, auth, sent, .Down, note),
+    }
     match title_load(caller, ctx.focus) {
         .Ready(desk) => {
             // Field numbers mean nothing in another project.
-            if desk.server != sent.server { return problem(409, ctx.es, "/titles") }
+            if desk.server != sent.server { return title_kept(ctx, sent, 409, title_other_show(ctx.es), false) }
             let text = note.clone()
-            for edit in sent.edits {
-                if title_edited(edit) && !title_has(desk.state, edit) {
-                    if !text.is_empty() { text.push(" ") }
-                    text.push(tr(ctx.es, "A field you changed is no longer available; that change was dropped.", "Un campo que cambiaste ya no está disponible; ese cambio se descartó."))
-                    break
-                }
+            let dropped: str = ""
+            for edit in sent.edits { if title_edited(edit) && !title_has(desk.state, edit) { dropped.push(" ${title_typed(edit)}") } }
+            if !dropped.is_empty() {
+                if !text.is_empty() { text.push(" ") }
+                text.push(tr(ctx.es, "A field you changed is no longer available; that change was dropped.", "Un campo que cambiaste ya no está disponible; ese cambio se descartó."))
+                text.push(dropped)
             }
             title_editor(ctx, caller, state, desk, .Some(sent.clone()), text, status)
         }
-        other => title_unavailable(ctx, other),
+        other => title_lost(ctx, caller, auth, sent, other, note),
     }
 }
+
+/// Field numbers mean nothing in another project, so what was typed is only shown.
+priv fn title_other_show(es: bool) -> str {
+    tr(es, "Another project is open now, so your changes were not saved.", "Ahora hay otro proyecto abierto, así que tus cambios no se guardaron.")
+}
+
+priv fn title_untouched(es: bool) -> str { tr(es, "Nothing was changed.", "No se cambió nada.") }
+
+priv fn title_denied(es: bool) -> str { tr(es, "Your role may not do this.", "Tu rol no puede hacer esto.") }
 
 priv fn title_conflict(es: bool) -> str {
     tr(es, "Nothing was changed: the title or the show is not as this page showed it. Check the current values and try again.",
@@ -330,7 +339,7 @@ priv fn title_conflict(es: bool) -> str {
 priv fn title_refusal_words(es: bool, word: str, taking: bool) -> str {
     match word {
         "" | "revision_conflict" | "title_revision_conflict" | "title_on_program" | "title_on_air" | "title_not_on_air" | "title_on_several_channels"
-            | "unknown_title" | "unknown_field" => title_conflict(es),
+            | "unknown_field" => title_conflict(es),
         "input_locked" => {
             let held = tr(es, "Nothing was changed: this title’s padlock is closed, so its fields cannot be edited. The padlock is opened in Studio.",
                 "No se cambió nada: el candado de este título está cerrado, así que no se pueden editar sus campos. El candado se abre en Studio.")
@@ -354,19 +363,20 @@ priv fn title_action(ctx: Context, caller: freemix.ingress.CallerContext, auth: 
         "title-take" | "title-off-air" => caller.role.allows_transition(),
         _ => return problem(400, es, "/titles"),
     }
-    if !allowed { return problem(403, es, "/titles") }
-    let .Some(sent) = title_form(form) else { return problem(400, es, "/titles") }
+    let .Some(sent) = title_form(form) else { return problem(if allowed { 400 } else { 403 }, es, "/titles") }
     if ctx.focus == 0 { return problem(400, es, "/titles") }
+    // The role may have been taken away since the page was sent.
+    if !allowed { return title_kept(ctx, sent, 403, title_denied(es), false) }
     if op == "title-review" { return title_again(ctx, caller, auth, sent, 200, "")? }
     let desk = match title_load(caller, ctx.focus) {
         .Ready(found) => found,
-        other => return title_unavailable(ctx, other),
+        other => return title_lost(ctx, caller, auth, sent, other, title_untouched(es)),
     }
-    if desk.server != sent.server { return problem(409, es, "/titles") }
+    if desk.server != sent.server { return title_kept(ctx, sent, 409, title_other_show(es), false) }
     let input = freemix.protocol.WireInputId { value: ctx.focus }
     let edited = false
     for edit in sent.edits { if title_edited(edit) { edited = true } }
-    if edited && !caller.role.allows_edit() { return problem(403, es, "/titles") }
+    if edited && !caller.role.allows_edit() { return title_kept(ctx, sent, 403, title_denied(es), false) }
 
     if op == "title-off-air" {
         // Must work while others keep switching, so it names no revision.
@@ -450,11 +460,14 @@ priv fn title_refused(ctx: Context, caller: freemix.ingress.CallerContext, auth:
     -> http.Response needs { freemix.api.ControlApi, freemix.ingress.Editors, std.sys.Random } fails { freemix.api.ApiError } {
     let es = ctx.es
     let status = http.status_of(refusal.error.clone())
-    if status == 401 || status == 403 { return problem(status, es, "/titles") }
-    let note = match status {
+    if status == 401 { return title_kept(ctx, sent, status, tr(es, "Check your token or sign in again.", "Comprueba tu token o vuelve a iniciar sesión."), false) }
+    if status == 403 { return title_kept(ctx, sent, status, title_denied(es), false) }
+    // Closed or removed between the look at it and the order: the page that follows says which.
+    let left = refusal.word == "title_not_ready" || refusal.word == "unknown_title"
+    let note = if left { title_untouched(es) } else { match status {
         404 | 409 => title_refusal_words(es, refusal.word, taking),
         400 | 422 => tr(es, "The title refused these changes. Check the values.", "El título rechazó estos cambios. Revisa los valores."),
         _ => tr(es, "The server could not confirm this action. Check the current values before trying again.", "El servidor no pudo confirmar esta acción. Revisa los valores actuales antes de volver a intentarlo."),
-    }
+    } }
     title_again(ctx, caller, auth, sent, status, note)?
 }

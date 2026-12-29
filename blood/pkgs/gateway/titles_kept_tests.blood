@@ -1,0 +1,122 @@
+namespace freemix.gateway
+
+// The fixture of `titles_tests.blood`. A form was filled in, and then the editor cannot be shown any more.
+
+/// Markup, both quotes and an ampersand, as a form sends them and as a page must show them.
+priv const TKT_SENT: str = "%3Cscript%3Ealert(%221%22)%3C%2Fscript%3E+Ana%27s+%26+Bo"
+priv const TKT_TEXT: str = "<script>alert(\"1\")</script> Ana's & Bo"
+priv const TKT_SAFE: str = "&lt;script&gt;alert(&quot;1&quot;)&lt;/script&gt; Ana&#39;s &amp; Bo"
+
+priv fn tkt_typed(text: str) -> str { "<span class='value' dir='auto'>${text}</span>" }
+
+/// Closes or opens input 3 in the show itself.
+priv fn tkt_press(server: http.TestServer, jar: str, op: str) -> u16 needs { http.Exchange } {
+    let page = page_text(server, "/operator", jar)
+    act(server, jar, scrape(page, "csrf"), "revision=${scrape(page, "revision")}&op=${op}&input=3").status
+}
+
+test "browser title: a closed title says so, and what was typed waits in the form until its own button is pressed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let jar = extract(authenticate(server, "director"), COOKIE)
+                let old = page_text(server, "/titles?input=3", jar)
+                std.test.assert_eq("closed", tkt_press(server, jar, "input-close"), 303)
+                TitleProbe.lose("unloaded")
+                let changes: Vec<(u64, str)> = [(1, TKT_SENT.clone()), (4, "%2300ff00&a4=7")]
+
+                let html: str = ""
+                for op in ["title-save", "title-take", "title-off-air"] {
+                    let refused = title_send(server, jar, "${title_body(old, op, changes)}&channel=2")
+                    std.test.assert_eq(op, refused.status, 409)
+                    html = refused.body_text()?
+                    assert html.contains("<h2>Nothing was changed. This title is closed. Open it on the Inputs page or in Studio.</h2>")
+                    // As text to read, and as text in the form; never as markup.
+                    assert html.contains(tkt_typed(TKT_SAFE)) && html.contains(tkt_typed("#00ff00 / 7")) && html.contains("name='v1' value='${TKT_SAFE}'")
+                    assert !html.contains("<script>") && !html.contains("alert(\"1\")") && !html.contains("Ana's")
+                    // One button, and it is no order.
+                    assert html.contains("value='title-review'>Refresh and keep my changes") && std.text.count(html, "name='op'") == 1
+                }
+
+                // Pressed too early, the same page comes back with the same text.
+                let early = title_send(server, jar, "${title_body(html, "title-review", changes)}&channel=2")
+                std.test.assert_eq("early", early.status, 409)
+                let still = early.body_text()?
+                assert still.contains("<h2>This title is closed. Open it on the Inputs page or in Studio.</h2>") && still.contains(tkt_typed(TKT_SAFE))
+                let looked = server.call(get("/titles?input=3&lang=es", jar))
+                std.test.assert_eq("looked", looked.status, 409)
+                assert looked.body_text()?.contains("Este título está cerrado. Ábrelo en la página Entradas o en Studio.")
+                assert page_text(server, "/titles", jar).contains("<p>Closed</p>")
+
+                // Open again: the button shows the draft in the editor and sends nothing. Save does.
+                std.test.assert_eq("opened", tkt_press(server, jar, "input-open"), 303)
+                TitleProbe.lose("")
+                let back = title_send(server, jar, "${title_body(still, "title-review", changes)}&channel=2")
+                std.test.assert_eq("back", back.status, 200)
+                let editor = back.body_text()?
+                assert editor.contains(">\n${TKT_SAFE}</textarea>") && editor.contains("value='#00ff00'") && editor.contains("value='title-save'")
+                assert editor.contains("<option value='2' selected>") && !editor.contains("<script>")
+                assert TitleProbe.sent().is_empty() && stage_text(1) != TKT_TEXT
+                std.test.assert_eq("saved", title_send(server, jar, title_body(editor, "title-save", changes)).status, 303)
+                assert TitleProbe.sent().len() == 1 && stage_text(1) == TKT_TEXT
+            }
+        }
+    }
+}
+
+test "browser title: what was typed is shown whatever keeps the editor away" {
+    for (how, token, op, status, said, again) in [
+        ("gone", "director", "title-save", 404u16, "Nothing was changed. This input is no longer a title.", false),
+        ("unloaded", "director", "title-take", 409u16, "Nothing was changed. This title’s template is not loaded.", true),
+        ("silent", "director", "title-save", 503u16, "Nothing was changed. Titles are not available right now. Try again later.", true),
+        ("project", "director", "title-take", 409u16, "Another project is open now, so your changes were not saved.", false),
+        ("project", "director", "title-review", 409u16, "Another project is open now, so your changes were not saved.", false),
+        // The page was sent to somebody who could take titles.
+        ("role", "editor", "title-take", 403u16, "Your role may not do this.", false),
+        ("order", "director", "title-save", 403u16, "Your role may not do this.", false),
+    ] {
+        let mode = if how == "order" { "refuse permission_denied" } else { "" }
+        provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(mode),
+            freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+            freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
+            provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
+                provide { http.Exchange.FromApp } {
+                    let server = http.TestServer.new()?
+                    let jar = extract(authenticate(server, token), COOKIE)
+                    let body = "${title_body(page_text(server, "/titles?input=3", jar), op, [(1, TKT_SENT.clone())])}&channel=2"
+                    if how == "project" { TitleProbe.new_project() } else if how != "role" && how != "order" { TitleProbe.lose(how) }
+                    let res = title_send(server, jar, body)
+                    std.test.assert_eq("${how} ${op}", res.status, status)
+                    let html = res.body_text()?
+                    std.test.assert_eq("${how} ${op}, said", html.contains("<h2>${said}</h2>"), true)
+                    std.test.assert_eq("${how} ${op}, typed", html.contains(tkt_typed(TKT_SAFE)) && !html.contains("<script>"), true)
+                    std.test.assert_eq("${how} ${op}, again", html.contains("value='title-review'"), again)
+                    assert TitleProbe.sent().is_empty() && stage_text(1) != TKT_TEXT
+                }
+            }
+        }
+    }
+}
+
+test "browser title: a field that is gone gives its text back beside the rest of the draft" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let jar = extract(authenticate(server, "director"), COOKIE)
+                let old = page_text(server, "/titles?input=3", jar)
+                TitleProbe.hide(6)
+                let res = title_send(server, jar, title_body(old, "title-save", [(1, "Kept"), (6, TKT_SENT.clone())]))
+                std.test.assert_eq("status", res.status, 409)
+                let html = res.body_text()?
+                assert html.contains("that change was dropped. ${tkt_typed(TKT_SAFE)}</p>") && html.contains(">\nKept</textarea>") && !html.contains("<script>")
+                assert TitleProbe.sent().is_empty()
+            }
+        }
+    }
+}

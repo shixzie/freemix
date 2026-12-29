@@ -1,0 +1,64 @@
+namespace freemix.gateway
+
+// What was typed into a title form that the editor cannot show again. The gateway keeps no draft: the answer to the form
+// carries it, as text to copy and, when the title may come back, as the same form once more.
+
+/// Why there is no editor, and the status of that answer.
+priv fn title_missing(es: bool, load: TitleLoad, closed: bool) -> (u16, str) {
+    match load {
+        .Missing => (404u16, tr(es, "This input is no longer a title.", "Esta entrada ya no es un título.")),
+        .NotReady if closed => (409u16, tr(es, "This title is closed. Open it on the Inputs page or in Studio.", "Este título está cerrado. Ábrelo en la página Entradas o en Studio.")),
+        .NotReady => (409u16, tr(es, "This title’s template is not loaded.", "La plantilla de este título no está cargada.")),
+        _ => (503u16, tr(es, "Titles are not available right now. Try again later.", "Los títulos no están disponibles ahora. Inténtalo más tarde.")),
+    }
+}
+
+/// A closed title is not loaded either, but opening it helps.
+priv fn title_closed(state: freemix.api.ApiStatusView, input: u64) -> bool {
+    for item in state.inputs { if item.id == input { return item.closed } }
+    false
+}
+
+/// `note` says what became of the order. It is empty when there was none.
+priv fn title_lost(ctx: Context, caller: freemix.ingress.CallerContext, auth: Option<str>, sent: TitleForm, load: TitleLoad, note: str) -> http.Response
+    needs { freemix.api.ControlApi } {
+    let closed = match (try freemix.api.ControlApi.status(auth)) {
+        .Ok(state) => title_closed(state, ctx.focus),
+        .Err(_) => false,
+    }
+    let back = load is .NotReady | .Down
+    let (status, why) = title_missing(ctx.es, load, closed)
+    title_kept(ctx, sent, status, if note.is_empty() { why } else { "${note} ${why}" }, back && caller.role.allows_edit())
+}
+
+/// `message` must already be escaped. With `again` the form comes too; its one button shows the draft and sends no order.
+priv fn title_kept(ctx: Context, sent: TitleForm, status: u16, message: str, again: bool) -> http.Response {
+    let es = ctx.es
+    let typed: str = ""
+    let form: str = ""
+    for edit in sent.edits {
+        if !title_edited(edit) { continue }
+        typed.push("<p>${title_typed(edit)}</p>")
+        form.push("${hidden("s${edit.id}", edit.seen)}${hidden("v${edit.id}", edit.text)}")
+        if title_edit_kind(edit) == "c" { form.push(hidden("a${edit.id}", edit.alpha)) }
+    }
+    let out = "<section role='alert'><h2>${message}</h2></section>"
+    if !typed.is_empty() {
+        out.push("<section id='typed'><h2>${tr(es, "Not saved. This is what you typed:", "Sin guardar. Esto es lo que escribiste:")}</h2>${typed}")
+        if again {
+            out.push("<form method='post' autocomplete='off' action='${esc("${url("/titles/action", es, false)}&input=${ctx.focus}")}'>")
+            out.push("${hidden("csrf", ctx.csrf)}${hidden("page", "/titles")}${hidden("revision", "${sent.revision}")}${hidden("base", "${sent.base}")}")
+            out.push("${hidden("server", sent.server)}${hidden("once", sent.once)}${hidden("channel", "${sent.channel}")}${form}")
+            out.push("${button("title-review", tr(es, "Refresh and keep my changes", "Actualizar y conservar mis cambios"))}</form>")
+        }
+        out.push("</section>")
+    }
+    out.push("<p><a data-guide='title.all' href='${esc(url("/titles", es, false))}'>${tr(es, "All titles", "Todos los títulos")}</a></p>")
+    shell(ctx, out, status)
+}
+
+/// The words of one field as they were typed. Already escaped.
+priv fn title_typed(edit: TitleEdit) -> str {
+    let text = if title_edit_kind(edit) == "c" { "${edit.text} / ${edit.alpha}" } else { edit.text.clone() }
+    "<span class='value' dir='auto'>${esc(text)}</span>"
+}

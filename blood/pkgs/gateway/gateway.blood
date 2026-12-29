@@ -208,8 +208,9 @@ priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerCon
         if ctx.push { return tally_live_page(ctx, who.role == "operator" || who.role == "admin") }
         // The form names which of the two mixer pages it came from.
         if posting && ctx.path == "/mixer" { return mixer_action(ctx, caller, session.token, form)? }
-        let state = freemix.api.ControlApi.status(auth)?
+        // Before the show is read: a title form is answered with what was typed, also when the show does not answer.
         if posting && ctx.path == "/titles" { return title_action(ctx, caller, auth, form)? }
+        let state = freemix.api.ControlApi.status(auth)?
         if posting {
             let .Some(id) = nonce() else { return problem(503, es) }
             let rev = try { std.num.parse_u64(field(form, "revision"))? } catch { _ => return problem(400, es) }

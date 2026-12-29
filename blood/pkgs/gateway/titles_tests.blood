@@ -29,6 +29,8 @@ priv struct TitleStage {
     /// Every query and command so far was marked as a browser's.
     web: bool
     log: str
+    /// What `lose` was told.
+    lost: str = ""
 }
 
 priv service TitleProbe {
@@ -40,6 +42,8 @@ priv service TitleProbe {
     fn rival(id: u64, text: str)
     fn hide(id: u64)
     fn new_project()
+    /// From now on title 3 is `unloaded`, `gone` or, for "", back; `silent`: the show does not answer for titles.
+    fn lose(how: str)
 }
 
 priv fn stage_field(id: u64, name: str, exposed: bool, value: freemix.protocol.WireTitleValue) -> freemix.protocol.TitleFieldState {
@@ -111,7 +115,7 @@ priv layer TitleFixture(mode: str): freemix.ingress.Editors, freemix.ingress.Aut
         }
         if mode.starts_with("refuse ") {
             return .Rejected {
-                id: cmd.id.clone(), code: "conflict", message: "field 2 is hidden-value",
+                id: cmd.id.clone(), code: if mode == "refuse permission_denied" { "forbidden" } else { "conflict" }, message: "field 2 is hidden-value",
                 fields: [freemix.protocol.FieldIssue.new("input", mode[7..].clone(), "field 2 is hidden-value")],
                 current_revision: now, retryable: false, reason: .Some(.Conflict),
             }
@@ -167,19 +171,19 @@ priv layer TitleFixture(mode: str): freemix.ingress.Editors, freemix.ingress.Aut
             if !caller.web { s.web = false }
             s.clone()
         }
-        if mode == "down" { return .None }
+        if mode == "down" || seen.lost == "silent" { return .None }
         let reply: freemix.protocol.TitleReply = match request.query {
             .Index { offset } => {
                 let titles: Vec<freemix.protocol.TitleSummary> = []
                 for i in offset.to_u64()..std.num.min(70, offset.to_u64() + 64) {
-                    let ready = i != 1
+                    let ready = i != 1 && !(i == 0 && !seen.lost.is_empty())
                     titles.push(freemix.protocol.TitleSummary {
                         input: wire(i + 3), name: "Lower <${i}>", ready, field_revision: if ready { 5 } else { 0 }, fields: if ready { 5 } else { 0 },
                     })
                 }
                 .Index { offset, total: 70, titles }
             }
-            .Title { input, offset } => if input.value == 3 {
+            .Title { input, offset } => if input.value == 3 && seen.lost.is_empty() {
                 let fields: Vec<freemix.protocol.TitleFieldState> = []
                 for f in seen.fields { if f.exposed || mode == "leak" { fields.push(f.clone()) } }
                 let state = freemix.protocol.TitleState {
@@ -187,7 +191,7 @@ priv layer TitleFixture(mode: str): freemix.ingress.Editors, freemix.ingress.Aut
                 }
                 .Title { state: state.page(offset) }
             } else {
-                .Unavailable { input, fault: if input.value == 4 { .NotReady } else { .UnknownTitle } }
+                .Unavailable { input, fault: if input.value == 4 || seen.lost == "unloaded" { .NotReady } else { .UnknownTitle } }
             }
         }
         .Some(freemix.protocol.TitleDeskMessage {
@@ -214,6 +218,7 @@ priv layer TitleFixture(mode: str): freemix.ingress.Editors, freemix.ingress.Aut
         }
     }
     fn new_project() { stage.with { mut s => s.log = "log-2" } }
+    fn lose(how: str) { stage.with { mut s => s.lost = how.clone() } }
 }
 
 priv fn staff() -> Vec<freemix.api.TokenBinding> {
@@ -428,7 +433,10 @@ test "browser title: invalid values, hidden fields and other projects send nothi
                 }
                 TitleProbe.new_project()
                 let moved = title_send(server, jar, title_body(html, "title-save", [(1, "Kept")]))
-                assert moved.status == 409 && !std.text.contains(moved.body_text()?, "Kept")
+                assert moved.status == 409
+                // The text is there to copy; no form carries it into the other project.
+                let copy = moved.body_text()?
+                assert std.text.contains(copy, "<span class='value' dir='auto'>Kept</span>") && !std.text.contains(copy, "name='v1'")
                 assert TitleProbe.sent().is_empty()
             }
         }

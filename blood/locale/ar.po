@@ -37950,3 +37950,19 @@ msgstr "لإخراجه على الهواء كما هو، افتحه مرة أخ�
 msgctxt "web.a1d1089802e4"
 msgid "Nothing was changed: the server refused this. Trying again may not help. Look at the title in Studio."
 msgstr "لم يتغير شيء: رفض الخادم هذا. قد لا تفيد المحاولة مرة أخرى. راجع العنوان في Studio."
+
+msgctxt "web.24a97facd78b"
+msgid "This title is closed. Open it on the Inputs page or in Studio."
+msgstr "هذا العنوان مغلق. افتحه من صفحة المدخلات أو في Studio."
+
+msgctxt "web.b74c32e7e336"
+msgid "Not saved. This is what you typed:"
+msgstr "لم يُحفظ. هذا ما كتبته:"
+
+msgctxt "web.6c252880e50f"
+msgid "Another project is open now, so your changes were not saved."
+msgstr "هناك مشروع آخر مفتوح الآن، لذلك لم تُحفظ تغييراتك."
+
+msgctxt "web.54ca5460e942"
+msgid "Nothing was changed."
+msgstr "لم يتغير شيء."
