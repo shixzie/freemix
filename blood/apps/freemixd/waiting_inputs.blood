@@ -27,7 +27,10 @@ priv struct WaitSeen {
     since_ms: u64
     first: u64
     moved_ms: u64
-    told: Option<freemix.protocol.InputWait> = .None
+    /// The log has it.
+    told: bool = false
+    /// What the row says, while pictures come.
+    says: Option<freemix.protocol.InputWait> = .None
 }
 
 /// What a queue of pictures waits for: `held` came, `waiting` of them have their sound, and it starts with `need`.
@@ -35,6 +38,11 @@ priv fn queue_wait(held: u64, waiting: u64, need: u64) -> freemix.protocol.Input
     if waiting < held && (waiting == 0 || held >= need) { return .Sound }
     if waiting < need { return .Pictures { need: need.to_u32(), have: waiting.to_u32() } }
     .Unknown
+}
+
+priv fn srt_wait_look(input: u64, h: SrtInputHealth) -> Option<WaitLook> {
+    let .Some(wait) = h.wait else { return .None }
+    .Some(WaitLook { input, run: (h.generation, 0), held: h.buffered, came: h.buffered + h.dropped, wait })
 }
 
 priv fn waiting_inputs(live: MediaState) -> Vec<WaitLook> {
@@ -46,8 +54,7 @@ priv fn waiting_inputs(live: MediaState) -> Vec<WaitLook> {
             wait: if feed.lacks_sound { .Sound } else { .Unknown } })
     }
     for feed in live.srt.feeds {
-        let h = feed.health
-        if h.wait is .Some(wait) { out.push(WaitLook { input: feed.id.value, run: (h.generation, 0), held: h.buffered, came: h.buffered + h.dropped, wait }) }
+        if srt_wait_look(feed.id.value, feed.health) is .Some(look) { out.push(look) }
     }
     for feed in live.publishers.feeds {
         let h = feed.health
@@ -67,13 +74,22 @@ priv fn follow_waits(mut seen: Vec<WaitSeen>, now: [WaitLook], now_ms: u64) -> V
         for old in seen {
             if old.look.input != look.input || old.look.run != look.run { continue }
             row = old
-            if look.came != old.look.came { row.moved_ms = now_ms }
+            if look.came != old.look.came {
+                // After a silence the wait begins again: a sender that comes back needs a moment, however long it was away.
+                if now_ms.saturating_sub(old.moved_ms) >= WAIT_QUIET_MS {
+                    row.since_ms = now_ms
+                    row.first = old.look.came
+                }
+                row.moved_ms = now_ms
+            }
             row.look = look
         }
         let lasts = now_ms.saturating_sub(row.since_ms) >= WAIT_TOLD_MS && now_ms.saturating_sub(row.moved_ms) < WAIT_QUIET_MS
-        if row.told is .None && lasts && look.held > 0 && look.came > row.first {
-            row.told = .Some(look.wait)
-            said.push((look.input, look.wait))
+        if !lasts || look.came <= row.first { row.says = .None }
+        else if row.says is .None && look.held > 0 {
+            row.says = .Some(look.wait)
+            if !row.told { said.push((look.input, look.wait)) }
+            row.told = true
         }
         next.push(row)
     }
@@ -99,7 +115,7 @@ priv fn watch_waits(mut live: MediaState, now_ms: u64) needs { std.sys.Stdio } {
 /// Before the aliases follow their sources.
 priv fn tell_waits(waits: [WaitSeen], mut inputs: Vec<FeedStatus>) {
     for seen in waits {
-        if seen.told is .None { continue }
-        for row in mut inputs { if row.input == seen.look.input && row.state == "buffering" { row.waits_for = seen.told } }
+        if seen.says is .None { continue }
+        for row in mut inputs { if row.input == seen.look.input && row.state == "buffering" { row.waits_for = seen.says } }
     }
 }
