@@ -37983,9 +37983,9 @@ msgctxt "studio.c4c45c3a6372"
 msgid "There is no such cue. Check the list and the cue number."
 msgstr "لا توجد إشارة كهذه. راجع رقم القائمة ورقم الإشارة."
 
-msgctxt "studio.6918796aa176"
-msgid "This cue is turned off. Turn it on, or choose another."
-msgstr "هذه الإشارة معطّلة. فعّلها أو اختر غيرها."
+msgctxt "studio.4964a972cbe5"
+msgid "This cue is turned off. Choose another."
+msgstr "هذه الإشارة معطّلة. اختر غيرها."
 
 msgctxt "studio.786c21436a2e"
 msgid "This cue acts on the selected input, and a launch has none. Choose another cue."

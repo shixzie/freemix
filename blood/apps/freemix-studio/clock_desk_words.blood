@@ -35,9 +35,11 @@ priv fn clock_page_reason(issue: str) -> freemix.ui.GuideText {
         // A launch of a cue is asked these before any of the above: control/cue_desk.blood.
         "unknown_cue_list" => freemix.ui.guide_text("There is no such cue list. Check its number.", "No existe esa lista de cues. Revisa su número."),
         "unknown_cue" => freemix.ui.guide_text("There is no such cue. Check the list and the cue number.", "No existe ese cue. Revisa el número de la lista y el del cue."),
-        "cue_disabled" => freemix.ui.guide_text("This cue is turned off. Turn it on, or choose another.", "Este cue está desactivado. Actívalo o elige otro."),
+        "cue_disabled" => freemix.ui.guide_text("This cue is turned off. Choose another.", "Este cue está desactivado. Elige otro."),
         "unbound" => freemix.ui.guide_text("This cue acts on the selected input, and a launch has none. Choose another cue.", "Este cue usa la entrada elegida, y un lanzamiento no tiene ninguna. Elige otro cue."),
-        "invalid_list" | "unsaved_list" | "invalid_cursor" | "missing_input" | "missing_stream" | "missing_cue" | "cue_loop" | "script_unsupported" | "not_a_slideshow" | "invalid_delay" | "nested_selection" => {
+        // This page has a Reset too, but it is the timer's.
+        "invalid_cursor" => freemix.ui.guide_text("Its place was lost. Reset it on the Cues page.", "Se perdió su posición. Reiníciala en la página Cues."),
+        "invalid_list" | "unsaved_list" | "missing_input" | "missing_stream" | "missing_cue" | "cue_loop" | "script_unsupported" | "not_a_slideshow" | "invalid_delay" | "nested_selection" => {
             let said = freemix.routing.cue_board_words(issue)
             freemix.ui.guide_text(said.0, said.1)
         },
