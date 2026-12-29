@@ -32,6 +32,14 @@ test "multichannel: each track names its layout and takes its own channels" {
     spec.tracks = .Some(rt_tracks(.Ac3, [6]))
     assert (try caps.require_spec(spec)) is .Err(.Missing { .. })
     caps.ac3 = true
+    caps.ts_aac_8 = false
+    caps.require_spec(spec)?
+    spec.tracks = .Some(rt_tracks(.Aac, [6, 2]))
+    caps.require_spec(spec)?
+    // Refused before FFmpeg starts: it would end the whole output, picture included.
+    spec.tracks = .Some(rt_tracks(.Aac, [2, 8]))
+    assert (try caps.require_spec(spec)) is .Err(.Missing { what }) && what.contains("up to 6 channels")
+    caps.ts_aac_8 = true
     caps.require_spec(spec)?
 }
 
@@ -43,11 +51,12 @@ test "multichannel: a real FFmpeg keeps the layout of every track beside a priva
         let dir = std.test.TempDir.path(tmp).clone()
         // As a stream with a passphrase gets it from this FFmpeg: with a `target`, where only that hands secrets on.
         let preset = write_private(dir, preset_text("muxrate=3000000\n", Sinks.probe()?.preset_target))?
-        // Not 7.1: FFmpeg 9.1 writes no AAC of that width into MPEG-TS.
         for (codec, widths, want) in [
             (SinkTrackCodec.Aac, [1u64, 6, 3].to_vec(), "2,stereo 1,mono 6,5.1 3,3.0"),
             (.Aac, [4u64, 5, 2].to_vec(), "2,stereo 4,4.0 5,5.0 2,stereo"),
             (.Ac3, [6u64, 1].to_vec(), "2,stereo 6,5.1(side) 1,mono"),
+            // Nothing at all from an FFmpeg that is known not to write it.
+            (.Aac, [8u64].to_vec(), if Sinks.probe()?.ts_aac_8 { "2,stereo 8,7.1" } else { "" }),
         ] {
             if codec == .Ac3 && !Sinks.probe()?.ac3 { continue }
             let tracks = rt_tracks(codec, widths)
@@ -61,7 +70,7 @@ test "multichannel: a real FFmpeg keeps the layout of every track beside a priva
             let seen = text_of(tool("ffprobe", ["-v", "error", "-show_entries", "program=:stream=channels,channel_layout", "-of", "csv=p=0", "${dir}/sound.ts"])?)
             let rows: Vec<str> = []
             for row in std.text.split_whitespace(seen) { if rows.len() <= tracks.tracks.len() { rows.push(row.clone()) } }
-            std.test.assert_eq("${codec}", std.text.join(rows, " "), want)
+            std.test.assert_eq("${codec} ${widths}", std.text.join(rows, " "), want)
         }
     } } }
 }

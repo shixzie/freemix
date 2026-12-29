@@ -161,6 +161,14 @@ priv fn preset_works(program: str, dir: str, target: bool) -> bool
     if tried is .Ok(run) { run.ok } else { false }
 }
 
+/// One short run: whether FFmpeg writes 7.1 AAC into MPEG-TS.
+priv fn puts_aac_8(program: str) -> bool needs { freemix.process.Processes, std.sys.Env, std.sys.Clock } {
+    let tried = try query(program, [
+        "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=7.1:d=0.05", "-c:a", "aac", "-f", "mpegts", "pipe:1",
+    ])
+    if tried is .Ok(run) { run.ok } else { false }
+}
+
 priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
     needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs }
     fails { SinkError } {
@@ -215,6 +223,7 @@ priv fn probe_tools(config: SinkConfig, dir: str) -> SinkCaps
         scaling: rgb_yuv && ["crop", "pad", "setsar"].to_vec().all { name => listed(filters, name) }
         audio_tracks: track_tools(filters, encoders.text)
         ac3: listed(encoders.text, "ac3")
+        ts_aac_8: freemix.types.avformat_major(version.text) < 63 || puts_aac_8(config.ffmpeg)
         x264_ten: listed(encoders.text, "libx264") && encodes_format(config.ffmpeg, "libx264", "yuv420p10le")
         x265_ten: listed(encoders.text, "libx265") && encodes_format(config.ffmpeg, "libx265", "yuv420p10le")
         hevc_videotoolbox_ten: hardware.contains(SinkHardware { acceleration: .VideoToolbox, codec: .Hevc, ten: true })
@@ -247,6 +256,9 @@ priv fn check_caps(caps: SinkCaps, spec: SinkSpec, secrets: bool) -> SinkAcceler
     if spec.tracks is .Some(tracks) {
         require(caps.audio_tracks, "the filter and encoder for extra audio tracks")?
         if tracks.codec == .Ac3 { require(caps.ac3, "the ac3 encoder")? }
+        else if spec.target is .Srt { .. } && (tracks.tracks.any { track => track.channels == 8 }) {
+            require(caps.ts_aac_8, "8-channel AAC tracks for SRT: use up to 6 channels a track, or FFmpeg 8.1")?
+        }
     }
     match spec.target {
         .File { container, .. } => {

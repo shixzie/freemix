@@ -330,6 +330,8 @@ pub struct SinkCaps {
     /// The filter and encoder that extra audio tracks use.
     pub audio_tracks: bool = false
     pub ac3: bool = false
+    /// 8-channel AAC goes into MPEG-TS. FFmpeg 9.1 has no name for that layout there, and ends the whole output.
+    pub ts_aac_8: bool = true
     /// The encoders that also take 10 bits.
     pub x264_ten: bool = false
     pub x265_ten: bool = false
