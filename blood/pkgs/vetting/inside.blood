@@ -59,12 +59,19 @@ pub fn vet_input(whole: bool, brief: bool = false, first: bool = false) -> Optio
 
 /// The last thing a child does.
 pub fn vet_say(bytes: u64, work: VetWork) needs { std.sys.Stdio } {
+    if !work.note.is_empty() { std.sys.Stdio.eprintln("FREEMIX_NOTE\t${work.note}") }
     std.sys.Stdio.eprintln(VetReport { bytes, unit: work.unit.clone(), walked: work.walked, taken: work.taken }.line())
 }
 
 /// What a reader did. A refusal is as good an end as any.
 @derive(Eq, Show)
-pub struct VetWork { pub unit: str, pub walked: u64 = 0, pub taken: bool = false }
+pub struct VetWork {
+    pub unit: str
+    pub walked: u64 = 0
+    pub taken: bool = false
+    /// What a person who runs the checker by hand should know of a file that was taken. The daemon passes over it.
+    pub note: str = ""
+}
 
 pub fn VetWork.done(unit: str, walked: u64) -> VetWork { VetWork { unit: unit.clone(), walked, taken: true } }
 pub fn VetWork.refused(unit: str) -> VetWork { VetWork { unit: unit.clone() } }

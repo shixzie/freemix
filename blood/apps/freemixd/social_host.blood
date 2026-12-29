@@ -80,7 +80,14 @@ pub struct SocialRow {
 }
 
 @derive(std.Json)
-pub struct SocialBlockedRow { platform: str, source: str, author: str, name: str }
+pub struct SocialBlockedRow {
+    platform: str
+    source: str
+    author: str
+    name: str
+    /// This start blocked them from their saved name, because the file had lost the block.
+    restored: bool = false
+}
 
 @derive(std.Json)
 pub struct SocialView {
@@ -139,6 +146,8 @@ priv struct SocialState {
     /// Keys of the pictures on disk or on their way there.
     kept: Vec<str> = []
     older: SocialOlder = SocialOlder {}
+    /// Whom this start blocked from their saved names, until somebody unblocks them.
+    restored: Vec<freemix.social.BlockedAuthor> = []
 }
 
 pub shareable service SocialDesk default SocialDesk.Off {
@@ -281,12 +290,12 @@ priv fn social_rows(rows: Vec<freemix.social.DeskRow>, pictures: Vec<SocialPictu
     out
 }
 
-priv fn social_blocked(rows: Vec<freemix.social.BlockedRow>) -> Vec<SocialBlockedRow> {
+priv fn social_blocked(rows: Vec<freemix.social.BlockedRow>, restored: Vec<freemix.social.BlockedAuthor>) -> Vec<SocialBlockedRow> {
     let out: Vec<SocialBlockedRow> = []
     for row in rows {
         out.push(SocialBlockedRow {
             platform: row.author.provider_id.as_str(), source: row.author.account_id.as_str()
-            author: row.author.author_id.as_str(), name: row.name.clone()
+            author: row.author.author_id.as_str(), name: row.name.clone(), restored: restored.contains(row.author)
         })
     }
     out
@@ -396,6 +405,9 @@ priv fn social_state(launch: SocialLaunch) -> std.sync.Mutex<SocialState> {
 priv fn social_resume(mut m: SocialState, launch: SocialLaunch, kept: SocialKept) {
     m.desk = kept.archive.desk.clone()
     m.stamp = m.desk.last_time().ms
+    m.restored = kept.archive.restored.clone()
+    // Saved without waiting for a change, so that the file has the blocks again.
+    if !m.restored.is_empty() { m.changes += 1 }
     for row in kept.archive.pictures {
         for (key, picture) in kept.pictures { if key == row.key { let _ = m.pictures.restore(row, picture) } }
         if !m.kept.contains(row.key) { m.kept.push(row.key.clone()) }
@@ -442,6 +454,12 @@ priv fn social_chosen(mut m: SocialState, launch: SocialLaunch, command: freemix
         _ => return
     }
     if m.desk.social().message(key) is .Some(message) { let _ = social_want(mut m, launch, message, false, now_ms) }
+}
+
+/// Whoever is unblocked loses the mark of a restored block. Blocked again, they are blocked like anybody else.
+priv fn social_unmark(mut m: SocialState, command: freemix.social.DeskCommand) {
+    let .Unblock { provider_id, account_id, author_id } = command else { return }
+    m.restored.retain { a => a.provider_id != provider_id || a.account_id != account_id || a.author_id != author_id }
 }
 
 pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
@@ -621,6 +639,7 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
                         m.changes += 1
                         // This desk has nothing on air then, and would leave the title alone.
                         if command is .ClearOnAir && social_title_unknown(m) { m.title.shown = SOCIAL_TITLE_STALE }
+                        social_unmark(mut m, command)
                         social_chosen(mut m, launch, command, now_ms)
                         Option<SocialRefusal>.None
                     }
@@ -650,12 +669,12 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
             (social_reports(m, launch, now_ms), social_title_token(launch, m.title), from, count,
                 queue, decided, barred, queue_pictures, decided_pictures)
         }
-        let (not_loaded, blocks_taken) = state.with { m => (social_not_loaded(m), m.older.taken.clone()) }
+        let (not_loaded, blocks_taken, restored) = state.with { m => (social_not_loaded(m), m.older.taken.clone(), m.restored.clone()) }
         let unread = not_loaded.is_some()
         SocialView {
             sources, title, offset: start, waiting, pending: social_rows(pending, waiting_pictures, unread)
             approved: social_rows(approved, approved_pictures, unread)
-            blocked: social_blocked(blocked), moderate: true, produce, not_loaded, blocks_taken
+            blocked: social_blocked(blocked, restored), moderate: true, produce, not_loaded, blocks_taken
         }
     }
 

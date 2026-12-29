@@ -34,6 +34,8 @@ pub struct SocialArchive {
     pub desk: ModerationDesk
     pub pictures: Vec<KeptPicture> = []
     pub title: Option<KeptTitle> = .None
+    /// Who is blocked only because their name was saved: the document had lost their blocks. Not written.
+    pub restored: Vec<BlockedAuthor> = []
 }
 
 /// Messages whose pictures are worth keeping, the most important first: on
@@ -139,13 +141,15 @@ priv fn archive_picture(line: str) -> KeptPicture fails { DeskDocumentError } {
     KeptPicture { account, source, key }
 }
 
-/// The desk's own document decides who is blocked. `to_document` writes a name only for somebody it blocks, so a name without
-/// its block means that the file lost that line or had it changed.
-priv fn name_blocked(mut desk: ModerationDesk, names: Vec<(BlockedAuthor, str)>) fails { DeskDocumentError } {
+/// `to_document` writes a name only for somebody it blocks. So a name without its block shows that the line of the block was
+/// lost, changed or cut, and says all that the line said: that author is blocked too. Who those are.
+priv fn name_blocked(mut desk: ModerationDesk, names: Vec<(BlockedAuthor, str)>) -> Vec<BlockedAuthor> {
+    let restored: Vec<BlockedAuthor> = []
     for (author, name) in names {
-        if !desk.social.blocked_authors.contains(author) { fail DeskDocumentError.Message }
+        if desk.social.blocked_authors.insert(author.clone()) { restored.push(author.clone()) }
         desk.social.blocked_names.insert(author.clone(), name.clone())
     }
+    restored
 }
 
 priv fn take_author(mut names: Vec<(BlockedAuthor, str)>, line: str) fails { DeskDocumentError } {
@@ -189,8 +193,8 @@ pub fn SocialArchive.from_document(text: str, base: ModerationDesk) -> SocialArc
     if desk.rotation.len() > base.config.rotation_capacity { fail DeskDocumentError.TooManyRotation }
     desk.config = base.config
     desk.operators = base.operators.clone()
-    name_blocked(mut desk, names)?
-    SocialArchive { desk, pictures, title }
+    let restored = name_blocked(mut desk, names)
+    SocialArchive { desk, pictures, title, restored }
 }
 
 /// The time the desk last saw. Its clock must not go back behind it.

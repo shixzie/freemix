@@ -32,7 +32,7 @@ priv fn du_names(desk: ModerationDesk) -> Vec<str> {
     out
 }
 
-test "social desk: a saved desk keeps what blocked authors called themselves, and a name alone blocks nobody" {
+test "social desk: a saved desk keeps what blocked authors called themselves, and a name alone blocks its author" {
     let base = ModerationDesk.new(aggregator(10), DeskConfig.default(), oid("alice"))?
     let desk = du_desk([("n1", "bob"), ("n2", "eve"), ("n3", "ann")], ["n1", "n2"], ["n3"])?
     let text = SocialArchive { desk: desk.clone() }.to_document()
@@ -46,10 +46,14 @@ test "social desk: a saved desk keeps what blocked authors called themselves, an
     for line in text.split("\n") { if !line.starts_with("author ") { plain.push(line.clone()) } }
     assert plain.len() + 2 == text.split("\n").len()
     assert du_names(SocialArchive.from_document(std.text.join(plain, "\n"), base)?.desk) == ["bob", "eve"].to_vec()
-    // `bob` of `channel` at `fake` is blocked, `zed` is not.
-    let more = text.replace("freemix-social 1\n", "freemix-social 1\nauthor 66616b65 6368616e6e656c 626f62 5a6564\n")
-    assert more != text && SocialArchive.from_document(more, base)?.to_document() == text
-    for bad in ["author 66616b65 6368616e6e656c 7a6564 5a6564", "author 66616b65 6368616e6e656c 626f62", "author 66616b65 6368616e6e656c 626f62 5a6564 5a", "author 66616b65 6368616e6e656c 626f62 5"] {
+    // `zed` of `channel` at `fake` has a name and no block.
+    let more = text.replace("freemix-social 1\n", "freemix-social 1\nauthor 66616b65 6368616e6e656c 7a6564 5a6564\n")
+    let healed = SocialArchive.from_document(more, base)?
+    assert du_names(healed.desk) == ["Author bob", "Author eve", "Zed"].to_vec() && healed.restored.len() == 1 && healed.restored[0].author_id.as_str() == "zed"
+    // Saved once, the block has its line again.
+    let again = SocialArchive.from_document(healed.to_document(), base)?
+    assert again.restored.is_empty() && du_names(again.desk) == du_names(healed.desk) && back.restored.is_empty()
+    for bad in ["author 66616b65 6368616e6e656c 7a6564", "author 66616b65 6368616e6e656c 7a6564 5a6564 5a", "author 66616b65 6368616e6e656c 7a6564 5"] {
         assert (try SocialArchive.from_document(text.replace("freemix-social 1\n", "freemix-social 1\n${bad}\n"), base)).is_err()
     }
 }
@@ -75,19 +79,42 @@ test "social desk: a saved desk whose last line lost its end is refused at every
     }
 }
 
-test "social desk: a saved name without its block means that the file lost something" {
+priv fn du_blocked(archive: SocialArchive) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in archive.desk.blocked_page() { out.push(row.author.author_id.as_str()) }
+    out
+}
+
+test "social desk: a block whose line was lost, changed or cut comes back from the saved name" {
     let base = ModerationDesk.new(aggregator(10), DeskConfig.default(), oid("alice"))?
     let text = SocialArchive { desk: du_desk([("n1", "bob"), ("n2", "eve"), ("n3", "ann")], ["n1", "n2"], ["n3"])? }.to_document()
     let row = "blocked-author 66616b65 6368616e6e656c"
     // Bob's line is lost from the middle, or names `boc`. Eve's is the last one.
-    for (whole, bad) in [("${row} 626f62\n", ""), ("${row} 626f62\n", "${row} 626f63\n"), ("${row} 657665\n", "")] {
-        assert text.contains(whole)
-        if (try SocialArchive.from_document(text.replace(whole, bad), base)).is_ok() { std.test.assert_eq("with \"${bad}\" for \"${whole}\"", "read", "refused") }
+    let rows: Vec<(str, str, str)> = [("626f62", "", "bob"), ("626f62", "${row} 626f63\n", "bob"), ("657665", "", "eve")]
+    for (id, bad, who) in rows {
+        assert text.contains("${row} ${id}\n")
+        let read = SocialArchive.from_document(text.replace("${row} ${id}\n", bad), base)?
+        let blocked = du_blocked(read)
+        assert blocked.contains("bob") && blocked.contains("eve") && blocked.contains("boc") == !bad.is_empty()
+        assert read.restored.len() == 1 && read.restored[0].author_id.as_str() == who && read.desk.shown_page(9).len() == 1
     }
-    // Cut anywhere in the last line and ended by hand with a line break.
-    assert text.ends_with("${row} 657665\n") && SocialArchive.from_document(text, base)?.to_document() == text
+    // Cut in the last line and ended by hand with a line break: refused, or Eve is blocked all the same.
+    assert text.ends_with("${row} 657665\n")
+    let loaded: u64 = 0
     for cut in 2..row.len() + 9 {
-        let ended = "${freemix.types.text_between(text, 0, text.len() - cut)}\n"
-        if (try SocialArchive.from_document(ended, base)).is_ok() { std.test.assert_eq("ended by hand without ${cut} bytes", "read", "refused") }
+        if (try SocialArchive.from_document("${freemix.types.text_between(text, 0, text.len() - cut)}\n", base)) is .Ok(read) {
+            loaded += 1
+            let blocked = du_blocked(read)
+            if !blocked.contains("eve") || !blocked.contains("bob") { std.test.assert_eq("ended by hand without ${cut} bytes", "eve is not blocked", "blocked") }
+        }
+    }
+    // Two cuts leave an identifier that reads: `ev` and `e`.
+    assert loaded == 2
+    // Cut in the last row of a name: the desk itself is gone, with a line break or without.
+    let names = text.split("freemix-social-desk 5")[0].clone()
+    assert names.contains("\nauthor ") && names.ends_with("\n")
+    for cut in 0..40u64 {
+        let short: str = freemix.types.text_between(names, 0, names.len() - cut)
+        assert (try SocialArchive.from_document(short, base)).is_err() && (try SocialArchive.from_document("${short}\n", base)).is_err()
     }
 }

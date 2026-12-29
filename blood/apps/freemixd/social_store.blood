@@ -218,6 +218,8 @@ priv fn resume_social(root: str, launch: SocialLaunch) -> Option<Vec<str>> needs
     let had = kept.is_some()
     let whole = kept ?? SocialKept { archive: freemix.social.SocialArchive { desk: launch.desk.clone() } }
     let taken = social_store_join(root, launch.desk, fresh, mut whole.archive)
+    let restored = whole.archive.restored.len()
+    if restored > 0 { std.sys.Stdio.eprintln("freemixd: social: blocked from their saved names, because the file had lost their blocks: ${restored}. They are marked on the page /social, where they can be unblocked") }
     let keys: Vec<str> = []
     for (key, _) in whole.pictures { keys.push(key.clone()) }
     if had || taken { SocialDesk.resume(whole) }

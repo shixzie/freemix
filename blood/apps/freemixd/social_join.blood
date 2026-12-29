@@ -15,6 +15,9 @@ priv fn social_older_blocks(folder: str, name: str, base: freemix.social.Moderat
     let older = freemix.social.SocialArchive.from_document(found ?? "", base) catch { _ => fail SocialUnread.SetAside }
     let out = into.clone()
     let before = out.desk.on_air_generation()
+    for author in older.restored {
+        if !into.desk.social().is_author_blocked(author.provider_id, author.account_id, author.author_id) { out.restored.push(author.clone()) }
+    }
     let count = out.desk.add_blocks(older.desk) catch { _ => fail SocialUnread.NotSaved }
     if out.desk.on_air_generation() != before && out.title.clone() is .Some(title) {
         // Its message left the desk just now, so the title is written again.

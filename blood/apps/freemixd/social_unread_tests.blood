@@ -119,20 +119,15 @@ test "social list: a damaged file that is repaired where it lies gives its block
             SocialDesk.act(social_caller(.Graphics), pic_do("rotate", "n3"), 50)?
             assert social_store_once(SST_ROOT, mut stored)
         }
-        // Not repaired yet: the new list works, and the warning stays. A line break alone is no repair: `a` would be blocked for `a-old`.
-        let ended = good[0..good.len() - 9].to_vec()
-        ended.push(10)
-        for left in [good[0..good.len() - 9].to_vec(), ended] {
-            freemix.persistence.replace_private(su_path("desk.damaged"), left.view_of())?
-            provide { SocialDesk.Live(launch) } {
-                assert resume_social(SST_ROOT, launch) is .Some(_)
-                SocialDesk.open(1_900_000_120_000, 0)
-                let seen = SocialDesk.view(social_caller(.Graphics), 0, 200)?
-                assert seen.blocked.len() == 1 && seen.blocked[0].author == "a-n2" && seen.approved.len() == 2
-                let page = su_page(.Graphics, false)?
-                assert page.contains(en) && page.contains(file) && su_count(page, SU_NOTE) == 2
-                assert page.contains("Blocked since then:") && page.contains("Unblock author") && !page.contains("Blocked authors (")
-            }
+        // Not repaired yet: the new list works, and the warning stays.
+        provide { SocialDesk.Live(launch) } {
+            assert resume_social(SST_ROOT, launch) is .Some(_)
+            SocialDesk.open(1_900_000_120_000, 0)
+            let seen = SocialDesk.view(social_caller(.Graphics), 0, 200)?
+            assert seen.blocked.len() == 1 && seen.blocked[0].author == "a-n2" && seen.approved.len() == 2
+            let page = su_page(.Graphics, false)?
+            assert page.contains(en) && page.contains(file) && su_count(page, SU_NOTE) == 2
+            assert page.contains("Blocked since then:") && page.contains("Unblock author") && !page.contains("Blocked authors (")
         }
         freemix.persistence.replace_private(su_path("desk.damaged"), good.view_of())?
         // The first of these starts takes the blocks in. The second finds them saved, though nobody touched the desk between.
@@ -152,6 +147,61 @@ test "social list: a damaged file that is repaired where it lies gives its block
                 assert page.contains("What they had sent since is hidden, and taken off air.") == (turn == 0)
             }
             assert !std.sys.Fs.exists(su_path("desk.damaged"))? && std.sys.Fs.read(su_path("desk.taken-in"))? == good
+        }
+    }
+}
+
+test "social list: a block that the file had lost comes back from the saved name, marked, and the file heals by itself" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    let (en, es) = ("Blocked again from the saved name, because the file had lost this block.", "Bloqueado de nuevo a partir del nombre guardado, porque el archivo había perdido este bloqueo.")
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Vetting.Off } {
+        let good: Vec<u8> = []
+        provide { SocialDesk.Live(launch) } { good = su_older(launch)? }
+        // Cut in the last line and ended by hand: it blocks `a` now, and only the name still tells of `a-old`.
+        let ended = good[0..good.len() - 9].to_vec()
+        ended.push(10)
+        assert try_input(.Social, good.view_of()).note.is_empty()
+        freemix.vetting.vet_say(ended.len(), try_input(.Social, ended.view_of()))
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("FREEMIX_NOTE\trestored_blocks=1\nFREEMIX_TRIED\t")
+        let starts: u64 = 0
+        // Once it is the list in use, once an older file beside none.
+        for name in ["desk.private", "desk.damaged"] {
+            let older = name == "desk.damaged"
+            if older { std.sys.Fs.remove(su_path("desk.private"))? }
+            freemix.persistence.replace_private(su_path(name), ended.view_of())?
+            starts += 1
+            provide { SocialDesk.Live(launch) } {
+                let stored = resume_social(SST_ROOT, launch).get()?
+                SocialDesk.open(1_900_000_120_000, 0)
+                let seen = SocialDesk.view(social_caller(.Graphics), 0, 200)?
+                assert seen.not_loaded is .None && seen.blocked.len() == 2 && (seen.blocked.any { row => row.author == "a" && !row.restored })
+                assert seen.blocked.any { row => row.author == "a-old" && row.name == "Ana" && row.restored }
+                // What was approved in the list in use stays.
+                assert seen.approved.len() == if older { 0u64 } else { 1u64 }
+                let page = su_page(.Graphics, false)?
+                assert su_count(page, en) == 1 && su_count(page, "Unblock author") == 2 && su_count(su_page(.Graphics, true)?, es) == 1
+                // Nobody has touched the desk, and the block has its line again.
+                assert social_store_once(SST_ROOT, mut stored)
+                let saved = std.sys.Fs.read_text(su_path("desk.private"))?
+                assert saved.split("\n").any { line => line.starts_with("blocked-author ") && line.ends_with(" 612d6f6c64") }
+                // The wrong one is unblocked. The other is too, and blocked again by hand: then the mark is gone.
+                for author in ["a", "a-old"] { SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "unblock", platform: "bluesky", source: "sky", author: author.clone() }, 210)? }
+                assert SocialDesk.view(social_caller(.Graphics), 0, 220)?.blocked.is_empty()
+                let one = pic_message("n9", "", "")
+                one.author_id = freemix.social.AuthorId.new("a-old")
+                SocialDesk.take(0, freemix.social.SocialRead { messages: [one] }, 230)
+                SocialDesk.act(social_caller(.Operator), pic_do("block", "n9"), 240)?
+                assert su_count(su_page(.Graphics, false)?, en) == 0
+                assert social_store_once(SST_ROOT, mut stored)
+            }
+            assert su_count(std.sys.Stdio.Capture.stderr_text() ?? "", "because the file had lost their blocks: 1. They are marked on the page /social") == starts
+            provide { SocialDesk.Live(launch) } {
+                assert resume_social(SST_ROOT, launch) is .Some(_)
+                SocialDesk.open(1_900_000_180_000, 0)
+                let seen = SocialDesk.view(social_caller(.Graphics), 0, 200)?
+                assert seen.blocked.len() == 1 && seen.blocked[0].author == "a-old" && !seen.blocked[0].restored
+            }
+            assert su_count(std.sys.Stdio.Capture.stderr_text() ?? "", "because the file had lost their blocks") == starts
         }
     }
 }

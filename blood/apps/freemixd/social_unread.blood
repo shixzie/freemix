@@ -112,6 +112,7 @@ priv fn social_unread_notice(view: SocialView) -> str {
         else { social_tr("The saved messages and the list of blocked authors were not loaded.", "No se cargaron los mensajes guardados ni la lista de autores bloqueados.") }
     out.push("<p role='alert'><strong>${what}</strong> ${social_unread_words(lost.code)} <bdi>${social_esc(lost.file)}</bdi></p>")
     out.push("<p>${social_tr("Nobody on that list is blocked. Look at the author before you approve a message.", "Nadie de esa lista está bloqueado. Fíjate en el autor antes de aprobar un mensaje.")}</p>")
+    out.push("<p>${social_tr("Messages that were rejected or hidden before may wait here again, because that was noted in the file that was not loaded.", "Los mensajes que se rechazaron u ocultaron antes pueden volver a la espera, porque eso constaba en el archivo que no se cargó.")}</p>")
     if lost.saving {
         out.push("<p>${social_tr("Messages and authors you block now are saved in a new list. Repair the file where it lies. The next start of FreeMix then adds its blocks to the new list. If you move the file away, its blocks are given up.", "Los mensajes y los autores que bloquees ahora se guardan en una lista nueva. Repara el archivo donde está. El próximo inicio de FreeMix añadirá sus bloqueos a la lista nueva. Si mueves el archivo a otro sitio, renuncias a sus bloqueos.")}</p>")
     } else {

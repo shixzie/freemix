@@ -5817,6 +5817,14 @@ msgctxt "web.b5d3b58685d4"
 msgid "If the last line of the file has no line break, its end may have been cut off. Adding only the line break can block the wrong author: after the next start, check the blocked authors on this page and block the right one again."
 msgstr "إذا لم ينتهِ آخر سطر في الملف بفاصل أسطر، فقد تكون نهايته مفقودة. وإضافة فاصل الأسطر وحده قد تحظر كاتبًا غير المقصود: بعد التشغيل التالي، راجع الكتّاب المحظورين في هذه الصفحة واحظر الكاتب الصحيح من جديد."
 
+msgctxt "web.f1eff24592e5"
+msgid "Blocked again from the saved name, because the file had lost this block. Unblock the author if that is wrong."
+msgstr "حُظر من جديد استنادًا إلى الاسم المحفوظ، لأن الملف فقد هذا الحظر. ألغِ حظر الكاتب إن كان ذلك خطأ."
+
+msgctxt "web.f9b0fca31b03"
+msgid "Messages that were rejected or hidden before may wait here again, because that was noted in the file that was not loaded."
+msgstr "قد تعود إلى الانتظار رسائل رُفضت أو أُخفيت من قبل، لأن ذلك كان مسجلًا في الملف الذي لم يُحمَّل."
+
 msgctxt "web.f60f4735bf99"
 msgid "The file could not be read."
 msgstr "تعذّرت قراءة الملف."
