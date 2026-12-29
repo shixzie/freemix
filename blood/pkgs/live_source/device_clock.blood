@@ -164,18 +164,25 @@ priv fn lack(mut c: DeviceClock, n: u64) {
     c.hole += n
 }
 
+/// From one sound to another, `to` of the way. Never between two samples of one sound: `SoundReader` reads there.
 @inline(always)
-priv fn clock_point(p: ClockPull, frame: u64, width: u64) -> (u64, f32) {
-    let phase = p.phase + frame * p.step
-    (phase / ONE * width, (phase % ONE).to_f32() / ONE.to_f32())
-}
+priv fn sound_over(from: f32, to: f32, part: f32) -> f32 { from * (1.0 - part) + to * part }
 
-@inline(always)
-priv fn clock_blend(a: f32, b: f32, fraction: f32) -> f32 { a * (1.0 - fraction) + b * fraction }
+/// `frames` of `sound` were handed over as they are. The reader keeps the last of them: the next pull may lie between two samples.
+priv fn pass_sound(mut r: freemix.audio.SoundReader, sound: [f32], width: u64, frames: u64) {
+    let from = frames.saturating_sub(freemix.audio.SOUND_BEHIND)
+    for c in 0..width {
+        r.open(c)
+        for i in from..frames { r.put(sound[i * width + c]) }
+        r.keep(c, frames - from)
+    }
+}
 
 priv fn device_pull(mut s: Source, mut c: DeviceClock, n: u64) -> Option<Vec<f32>> {
     let before = c.underruns
+    let fresh = !c.primed
     let p = capture_pull(mut c, n, held(s), RESERVE)?
+    if fresh { s.sound_reader.forget() }
     s.underruns += c.underruns - before
     if p.cut > 0 {
         splice_sound(mut s, p.cut)
@@ -191,16 +198,17 @@ priv fn device_pull(mut s: Source, mut c: DeviceClock, n: u64) -> Option<Vec<f32
     if p.step == ONE && p.phase % ONE == 0 {
         if skipped > 0 { discard_sound(mut s, skipped) }
         out = take_sound(mut s, p.got)
+        pass_sound(mut s.sound_reader, out, width, p.got)
         if p.taken > skipped + p.got { discard_sound(mut s, p.taken - skipped - p.got) }
     } else {
+        out = Vec.filled(p.got * width, 0.0f32)
         out.reserve(n * width)
-        for frame in 0..p.got {
-            let (at, frac) = clock_point(p, frame, width)
-            for i in at..at + width {
-                let a = queued_sample(s.sound, i)
-                let b = queued_sample(s.sound, i + width)
-                out.push(clock_blend(a, b, frac))
-            }
+        let need = freemix.audio.sound_needed(p.phase, p.step, p.got, held(s))
+        for c in 0..width {
+            s.sound_reader.open(c)
+            for i in 0..need { s.sound_reader.put(queued_sample(s.sound, i * width + c)) }
+            s.sound_reader.read(p.phase, p.step, p.got, mut out, c, width)
+            s.sound_reader.keep(c, p.taken)
         }
         discard_sound(mut s, p.taken)
     }

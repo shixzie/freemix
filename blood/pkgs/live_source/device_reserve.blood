@@ -199,7 +199,7 @@ priv fn splice_floats(mut held: Vec<f32>, width: u64, gone: u64) {
     for i in 0..most {
         for c in 0..width {
             let to = (gone + i) * width + c
-            held[to] = clock_blend(held[i * width + c], held[to], i.to_f32() / most.to_f32())
+            held[to] = sound_over(held[i * width + c], held[to], i.to_f32() / most.to_f32())
         }
     }
 }
@@ -211,7 +211,7 @@ priv fn splice_sound(mut s: Source, gone: u64) {
     for i in 0..most {
         for c in 0..width {
             let to = (gone + i) * width + c
-            let v = clock_blend(queued_sample(s.sound, i * width + c), queued_sample(s.sound, to), i.to_f32() / most.to_f32())
+            let v = sound_over(queued_sample(s.sound, i * width + c), queued_sample(s.sound, to), i.to_f32() / most.to_f32())
             std.bytes.store_u32_le_slice(mut s.sound, to * 4, v.to_bits())
         }
     }
