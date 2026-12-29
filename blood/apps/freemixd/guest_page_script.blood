@@ -129,7 +129,7 @@ async function poll(mine){
     wait=3000;
     // Nobody on air may take themselves for alone.
     say(remote&&remote.session&&remote.session.stands&&remote.session.stands()
-      ?t('The studio page does not answer. Your call goes on, and you may be on air.','La página del estudio no responde. Tu llamada sigue y puedes estar en el aire.')
+      ?t('The studio page does not answer, but your call goes on. What you share still goes out, and you may be on air.','La página del estudio no responde, pero tu llamada sigue. Lo que compartes sigue saliendo y puedes estar en el aire.')
       :t('No connection. Trying again…','Sin conexión. Reintentando…'));
   }
   setTimeout(()=>{if(mine===run)poll(mine);},wait);
