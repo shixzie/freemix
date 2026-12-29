@@ -1,0 +1,7 @@
+# The renderer of ISF's authors, a package of npm that isf_reference.sh compares FreeMix with. `sh tools/ci/peers.sh isf-js`
+# fetches it, and nothing runs while it does. integrity: npm's own for the archive; build-sha256: of the file that is used.
+package interactive-shader-format
+version -
+integrity -
+build dist/build.js
+build-sha256 -

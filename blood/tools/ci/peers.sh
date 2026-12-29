@@ -68,7 +68,11 @@ assemblyscript() {
     fresh "assemblyscript-$version"; npm_into "$FM_PEERS/assemblyscript-$version" "assemblyscript@$version"
 }
 isf_js() { # the renderer of ISF's authors, for isf_reference.sh
-    fail "nobody has pinned a version of interactive-shader-format yet"
+    lock=tools/e2e/isf_renderer.lock; of() { sed -n "s/^$1 //p" $lock; }
+    [ "$(of version)" != - ] || fail "nobody has pinned a version in $lock yet"
+    fresh isf-js; npm_into "$FM_PEERS/isf-js" "$(of package)@$(of version)"
+    grep -qF "\"$(of integrity)\"" "$FM_PEERS/isf-js/package-lock.json" || fail "the archive is not the one of $lock"
+    echo "$(of build-sha256)  $FM_PEERS/isf-js/node_modules/$(of package)/$(of build)" | sha256sum --quiet -c - || fail "the build is not the one of $lock"
 }
 wasm_spec() { # the official test suite of WebAssembly, at the tags that wasm_spec.py names
     fresh wasm-spec

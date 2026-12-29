@@ -5,17 +5,20 @@ isf_reference.py set HOST PROBE RENDERER DIR    every .fs file in DIR with more 
 
 RENDERER is the build of the package interactive-shader-format. It runs in a headless Chromium that reaches no network, in
 WebGL, so the parser, the order of the passes, the buffers, the sizes and the compiler are all others than ours.
-DIR is not trusted: it is only read, and freemix-fx-host gets copies below FM_WORK.
+DIR is not trusted: it is only read, and freemix-fx-host gets copies below FM_WORK. The browser gets text and pictures over
+DevTools and opens no file. The wall round it is printed: see wall().
 """
-import base64, json, os, re, shutil, sys, tempfile, time
+import base64, hashlib, json, os, re, shutil, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from isf_published import HEIGHT, WIDTH, card_pixel, look, plain, regular, source_pixel, write_card
+from isf_published import HEIGHT, WIDTH, card_pixel, digest, look, plain, regular, source_pixel, write_card
 
 PICTURES = (1, 2, 6)
 # One step of 8 bits for each of the two that round, and one for a filter.
 SLACK = 3
 # A renderer may put the edge of a shape one pixel further. This share of the places of a published file has to agree.
 SHARE = 0.99
+# The set at the commit that isf_published.py names, by digest(). Until it is known the row only prints what it got.
+SET_DIGEST = None
 # Published files that differ, with the reason that somebody found. A reason names who is right and why.
 KNOWN_DIFFERENT = {}
 # Until somebody has looked at the first run over the set, no run over it gives a verdict.
@@ -139,6 +142,37 @@ PAGE = r"""
     return typeof interactiveShaderFormat === 'object' && typeof interactiveShaderFormat.Renderer === 'function';
 })()
 """
+
+
+# No name is found, everything else goes to a proxy that is not there, also what is meant for this computer, and WebRTC too.
+CLOSED = ["--host-resolver-rules=MAP * ~NOTFOUND", "--proxy-server=http://127.0.0.1:9", "--proxy-bypass-list=<-loopback>",
+          "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
+# What a page can try, against a door of this script. No answer counts: the door says whether anybody came.
+KNOCK = """(async address => {
+    const soon = new Promise(r => setTimeout(r, 1500)), tries = [fetch('http://' + address + '/a', {mode: 'no-cors'}).catch(() => 0)];
+    const picture = new Image(); picture.src = 'http://' + address + '/b';
+    try { new WebSocket('ws://' + address + '/c') } catch (e) {}
+    await Promise.all([soon, ...tries]);
+})"""
+
+
+def filters(pid):
+    """How many system call filters a process has. A snap gives its programs one from the start."""
+    with open(f"/proc/{pid}/status") as file:
+        return int(re.search(r"^Seccomp_filters:\s*(\d+)", file.read(), re.M).group(1))
+
+
+def wall(first, processes, sandbox, room):
+    """What stands round the shaders, in words. `processes` are the browser's: pid and command line."""
+    out = ["a network of its own" if room else "THE WEAKER WALL: only flags keep it from the network, no network namespace"]
+    drawing = [pid for pid, words in processes if "--type=gpu-process" in words]
+    if not sandbox:
+        out.append("without Chromium's own sandbox")
+    elif drawing and all(filters(pid) > filters(first) for pid in drawing):
+        out.append("inside Chromium's own sandbox, also the process that draws")
+    else:
+        out.append("inside Chromium's own sandbox, BUT NOT the process that draws")
+    return "; ".join(out)
 
 
 class Skip(Exception):
@@ -342,14 +376,49 @@ def published(page, host, probe, work, source):
 def main():
     if len(sys.argv) not in (5, 6) or sys.argv[1] != ("own" if len(sys.argv) == 5 else "set"):
         sys.exit(__doc__)
+    from chromium_start import BASE
     from web_cdp import WORK, Browser, Failed
 
     class Reference(Browser):
         """The other renderer, in pages that reach nothing."""
         def __init__(self, build):
+            self.build, self.at, self.sandbox = build, None, True
             # There is no graphics card. Newer Chromiums draw WebGL in software only when they are told to.
-            self.begin("isf", ["--host-resolver-rules=MAP * ~NOTFOUND", "--enable-unsafe-swiftshader"], None)
-            self.build, self.at = build, None
+            words = CLOSED + ["--enable-unsafe-swiftshader"]
+            try:
+                self.begin("isf", words, None, [w for w in BASE if w != "--no-sandbox"])
+            except (Failed, OSError) as why:
+                self.close()
+                with open(os.path.join(WORK, "isf.log"), errors="replace") as file:
+                    print("Chromium does not start with its own sandbox:", plain(str(why)), "|", plain(file.read()[-300:]))
+                self.sandbox = False
+                self.begin("isf", words, None)
+
+        def close(self):
+            super().close()
+            shutil.rmtree(os.path.join(WORK, "isf.home"), ignore_errors=True)
+
+        def processes(self):
+            """Those of its own group."""
+            listed = subprocess.run(["ps", "-ww", "-eo", "pid=,pgid=,args="], capture_output=True, text=True, check=True).stdout
+            rows = [line.split(None, 2) for line in listed.splitlines()]
+            return [(int(r[0]), r[2]) for r in rows if len(r) == 3 and int(r[1]) == self.child.pid]
+
+        def knock(self):
+            """How often a page of this browser reaches a door on this computer. It must not."""
+            came = []
+            with socket.create_server(("127.0.0.1", 0)) as door:
+                def watch():
+                    while True:
+                        try:
+                            came.append(door.accept()[0].close())
+                        except OSError:
+                            return
+                threading.Thread(target=watch, daemon=True).start()
+                socket.create_connection(door.getsockname(), 5).close()
+                page = self.page(self.context(), 640, 480, False)
+                page.run(KNOCK + "('127.0.0.1:%d')" % door.getsockname()[1])
+            return len(came) - 1
 
         def draw(self, order):
             if self.at is None:
@@ -368,12 +437,33 @@ def main():
                 raise Skip(f"the other renderer takes too long: {why}")
 
     host, probe = sys.argv[2:4]
-    with open(sys.argv[4], encoding="utf8") as file:
-        browser = Reference(file.read())
+    with open(sys.argv[4], "rb") as file:
+        build = file.read()
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "isf_renderer.lock"), encoding="utf8") as file:
+        lock = dict(line.split() for line in file if line.strip() and not line.startswith("#"))
+    if hashlib.sha256(build).hexdigest() != lock["build-sha256"]:
+        print("NEEDS the build of interactive-shader-format that isf_renderer.lock names, this one has other bytes")
+        sys.exit(77)
+    if len(sys.argv) == 6:
+        got = digest(sys.argv[5])
+        print("the set: sha256", got)
+        if SET_DIGEST and got != SET_DIGEST:
+            print("NEEDS the published set at the commit that isf_published.py names, this one has other bytes")
+            sys.exit(77)
+    browser = Reference(build.decode())
     try:
-        print("Chromium:", browser.version)
+        print("Chromium:", browser.version, "| interactive-shader-format:", lock["version"])
+        came = browser.knock()
+        room = os.environ.get("FM_ISF_ROOM") == "own"
+        stood = wall(browser.child.pid, browser.processes(), browser.sandbox, room)
+        print("wall:", stood)
+        if came:
+            sys.exit(f"FAIL the browser reached this computer {came} times; no shader was given to it")
         with tempfile.TemporaryDirectory(prefix="isf-", dir=os.path.realpath(WORK)) as folder:
             faults = own(browser, host, probe, folder) if len(sys.argv) == 5 else published(browser, host, probe, folder, sys.argv[5])
+        # The process that draws may have started late, or a second time.
+        if wall(browser.child.pid, browser.processes(), browser.sandbox, room) != stood:
+            print("wall at the end:", wall(browser.child.pid, browser.processes(), browser.sandbox, room))
     except Failed as why:
         faults = [str(why)]
     finally:

@@ -39,9 +39,9 @@ def prepare(work, name, words, trust=None):
     return profile, first + list(words) + ["--user-data-dir=" + profile, "--remote-debugging-port=0"], dict(os.environ, HOME=home)
 
 
-def start(work, name, words, trust=None):
-    """Starts it with BASE and `words` on an empty page. Gives the process, which leads a group of its own, and the profile."""
-    profile, command, env = prepare(work, name, BASE + list(words), trust)
+def start(work, name, words, trust=None, base=BASE):
+    """Starts it with `base` and `words` on an empty page. Gives the process, which leads a group of its own, and the profile."""
+    profile, command, env = prepare(work, name, base + list(words), trust)
     with open(os.path.join(work, name + ".log"), "ab") as log:
         return subprocess.Popen(command + ["about:blank"], env=env, stdout=subprocess.DEVNULL, stderr=log, start_new_session=True), profile
 

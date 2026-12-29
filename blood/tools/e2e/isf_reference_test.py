@@ -51,6 +51,34 @@ class Judge(unittest.TestCase):
         self.assertIn("99.0% of the places agree", words)
 
 
+class Wall(unittest.TestCase):
+    def test_the_wall_is_named_as_it_is(self):
+        real, counts = v.filters, {1: 1, 2: 1, 3: 2}
+        v.filters = counts.get
+        try:
+            gpu = "chromium --type=gpu-process"
+            self.assertIn("also the process that draws", v.wall(1, [(1, "chromium"), (3, gpu)], True, True))
+            for processes in ([(2, gpu)], [(3, gpu), (2, gpu)], [(3, "chromium --type=renderer")]):
+                self.assertIn("BUT NOT the process that draws", v.wall(1, processes, True, True))
+            words = v.wall(1, [(3, gpu)], False, False)
+            self.assertIn("WEAKER", words)
+            self.assertIn("without Chromium's own sandbox", words)
+        finally:
+            v.filters = real
+        self.assertGreaterEqual(v.filters(os.getpid()), 0)
+
+    def test_the_digest_of_a_set_sees_names_and_bytes_and_follows_no_link(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def put(name, text):
+                with open(os.path.join(folder, name), "w") as out:
+                    out.write(text)
+                return v.digest(folder)
+            seen = [put("a.fs", "1"), put("b.fs", "2"), put("b.fs", "3")]
+            self.assertEqual(len(set(seen)), 3)
+            os.symlink("/etc/passwd", os.path.join(folder, "c.fs"))
+            self.assertEqual(v.digest(folder), seen[-1])
+
+
 class Files(unittest.TestCase):
     def test_the_renderer_gets_the_picture_and_the_values_of_the_header(self):
         with tempfile.TemporaryDirectory() as folder:
