@@ -11,7 +11,7 @@ test "late words: pictures that the show skipped are not the recorder's fault" {
         let d = local_test_recorder(1, "/safe", false)?
         for t in [100u64, 101, 105] { eb_tick(mut d, t) }
         assert d.status.missing_by_show == 0
-        assert lw_lines(d.status) == ["freemixd: recorder 1: the show skipped 3 pictures; its file repeats the one before them there, in silence, and is as long as the show"].to_vec()
+        assert lw_lines(d.status) == ["freemixd: recorder 1: the show skipped 3 pictures; its file repeats the one before them there, in silence"].to_vec()
     }
 }
 
@@ -58,11 +58,10 @@ test "late words: a stream names both causes in two lines, one of them alone, or
     assert lw_lines(row) == ["freemixd: stream 2: could not keep up: 5 pictures repeated, 0 ticks lost"].to_vec()
     row.silent = 1
     assert lw_lines(row) == [
-        "freemixd: stream 2: the show skipped 1 picture; the stream repeats the one before them there, in silence, and is as long as the show",
+        "freemixd: stream 2: the show skipped 1 picture; the stream repeats the one before them there, in silence",
         "freemixd: stream 2: could not keep up: 4 pictures repeated, 0 ticks lost",
     ].to_vec()
-    // Shorter than the show, but through no fault of the show.
+    // Lost ticks that the show did not skip are the stream's.
     row.dropped = 7
-    assert lw_lines(row)[0].ends_with("; the stream repeats the one before them there, in silence")
-    assert lw_lines(row)[1].ends_with("4 pictures repeated, 7 ticks lost")
+    assert lw_lines(row)[1] == "freemixd: stream 2: could not keep up: 4 pictures repeated, 7 ticks lost"
 }

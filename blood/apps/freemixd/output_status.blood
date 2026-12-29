@@ -156,7 +156,7 @@ priv fn closing_lines(d: DestinationStatus) -> Vec<str> {
     let lost = before.dropped + d.dropped + d.cut
     let held = before.silent + d.silent
     let gone = before.missing_by_show + d.missing_by_show
-    if held + gone > 0 { out.push("${who}: ${show_skipped(d.kind, held, gone, lost > 0)}") }
+    if held + gone > 0 { out.push("${who}: ${show_skipped(d.kind, held, gone)}") }
     let late = (before.repeated + d.repeated).saturating_sub(held)
     let own = lost.saturating_sub(gone)
     if late + own > 0 { out.push("${who}: could not keep up: ${late} pictures repeated, ${own} ticks lost") }
@@ -164,13 +164,11 @@ priv fn closing_lines(d: DestinationStatus) -> Vec<str> {
 }
 
 /// The show stood still, and the output is not to blame: `held` pictures were repeated for it, and `gone` are in no file.
-/// `short`: ticks are missing, whoever lost them.
-priv fn show_skipped(kind: str, held: u64, gone: u64, short: bool) -> str {
+/// Not that the output is as long as the show: what a stream misses between two connections is in no count, and
+/// neither is what follows a failure for good.
+priv fn show_skipped(kind: str, held: u64, gone: u64) -> str {
     let all = held + gone
     let out = "the show skipped ${all} ${if all == 1 { "picture" } else { "pictures" }}; ${if kind == "recorder" { "its file" } else { "the stream" }}"
-    out.push(" repeats the one before them ")
-    if gone > 0 { out.push("for ${held} of them, in silence, and lacks ${gone}") }
-    else if short { out.push("there, in silence") }
-    else { out.push("there, in silence, and is as long as the show") }
+    out.push(" repeats the one before them ${if gone > 0 { "for ${held} of them, in silence, and lacks ${gone}" } else { "there, in silence" }}")
     out
 }
