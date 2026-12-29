@@ -17,10 +17,6 @@ msgctxt "cli.6da2f35d8ccf"
 msgid "--as-admin applies only to cue commands"
 msgstr "لا ينطبق --as-admin إلا على أوامر cue"
 
-msgctxt "cli.aacfc446c2a7"
-msgid "the message was not sent: the show's disk did not answer in time. Say it by talkback, or send it again"
-msgstr "لم تُرسل الرسالة: لم يستجب قرص العرض في الوقت المناسب. قلها عبر التخاطب الداخلي أو أرسلها مرة أخرى"
-
 msgctxt "cli.f8435a462aa0"
 msgid "--bind does not fit this command; nothing was changed"
 msgstr "لا يناسب --bind هذا الأمر؛ لم يتغير شيء"
@@ -1020,6 +1016,10 @@ msgstr "تغيرت ردهة الضيوف أثناء قراءتها؛ انظر م
 msgctxt "cli.68ac530934bc"
 msgid "the level must be {a} to {b} dB, with at most three decimals"
 msgstr "يجب أن يكون المستوى من {a} إلى {b} dB، بثلاث منازل عشرية على الأكثر"
+
+msgctxt "cli.aacfc446c2a7"
+msgid "the message was not sent: the show's disk did not answer in time. Say it by talkback, or send it again"
+msgstr "لم تُرسل الرسالة: لم يستجب قرص العرض في الوقت المناسب. قلها عبر التخاطب الداخلي أو أرسلها مرة أخرى"
 
 msgctxt "cli.ced8912d26a8"
 msgid "the map of input {a} has {b} channels, not {c}; nothing was changed"
@@ -13142,10 +13142,6 @@ msgstr "يستخدم العرض قواعد المنطقة الزمنية للخ�
 msgctxt "studio.b75ed7c95c89"
 msgid "Your settings are kept. Save sends them."
 msgstr "احتُفظ بإعداداتك. اضغط «حفظ» لإرسالها."
-
-msgctxt "studio.781807108541"
-msgid "Not sent: the show's disk did not answer in time. Say it by talkback, or send it again."
-msgstr "لم تُرسل: لم يستجب قرص العرض في الوقت المناسب. قلها عبر التخاطب الداخلي أو أرسلها مرة أخرى."
 
 msgctxt "studio.f2d88bee7dd5"
 msgid "The clocks changed. Look again before pressing."
@@ -30082,6 +30078,10 @@ msgstr "غيّرت جلسة أخرى هذه الشبكة. استعدها أو ا
 msgctxt "studio.b61848867736"
 msgid "There are no changes to save"
 msgstr "لا توجد تغييرات لحفظها"
+
+msgctxt "studio.781807108541"
+msgid "Not sent: the show's disk did not answer in time. Say it by talkback, or send it again."
+msgstr "لم تُرسل: لم يستجب قرص العرض في الوقت المناسب. قلها عبر التخاطب الداخلي أو أرسلها مرة أخرى."
 
 msgctxt "studio.d84179afe40d"
 msgid "Not sent: the session is busy; try again"
