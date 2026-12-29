@@ -1,3 +1,6 @@
 Package {
     name: "freemix.observability"
+    deps: [
+        Dep { name: "freemix.types" }
+    ]
 }

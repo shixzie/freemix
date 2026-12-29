@@ -93,14 +93,14 @@ priv const TLS_LOOK_MS: u64 = 2_500
 priv const TLS_HEAR_MS: u64 = 60_000
 
 /// With `login`, the key is no part of the address.
-priv fn tls_input(url: str, ca: str, login: bool, allow_unchecked: bool) -> freemix.live_source.SourceSpec {
+priv fn tls_input(url: str, ca: str, checks: freemix.types.TlsChecks, login: bool, allow_unchecked: bool) -> freemix.live_source.SourceSpec {
     let rtmp = url.starts_with("rtmps://")
     freemix.live_source.SourceSpec {
         input: .Url(url.clone()), retries: 0
         video: .Some(freemix.live_source.Canvas { width: 64, height: 64, rate: freemix.types.FPS_25 })
         access: if url.starts_with("rtsps://") { .None } else {
             .Some(freemix.live_source.Access {
-                ca_file: .Some(ca.clone()), allow_unchecked
+                checks, ca_file: .Some(ca.clone()), allow_unchecked
                 key: if login && rtmp { .Some(TLS_KEY.clone()) } else { .None }
                 query: if login && !rtmp { .Some("token=${TLS_KEY}") } else { .None }
             })
@@ -154,11 +154,13 @@ priv fn tls_way(way: str, mut server: TlsServer, dir: str) -> TlsTold
         let _ = freemix.live_sink.Sinks.reap(h)?
         return if server.heard.is_empty() { .Nothing } else { .Heard }
     }
-    let id = freemix.live_source.Sources.open(tls_input(url, ca, login, false)) catch {
+    // As the daemon does, which asks once at its start.
+    let checks = ffmpeg_checks()
+    let id = freemix.live_source.Sources.open(tls_input(url, ca, checks, login, false)) catch {
         other => {
             if !login { fail other }
             // Refused for who may read the login, and for nothing else.
-            let anyway = freemix.live_source.Sources.open(tls_input(url, ca, true, true))?
+            let anyway = freemix.live_source.Sources.open(tls_input(url, ca, checks, true, true))?
             freemix.live_source.Sources.close(anyway)?
             return .NotStarted
         }
@@ -188,7 +190,7 @@ test "tls checks: no FFmpeg child tells an impostor its address, whatever is wro
             let ffmpeg = caps?
             let version = ffmpeg.version.clone()
             // Every server here is given by its IP address.
-            let blind = !(ffmpeg.tls ?? freemix.live_sink.TlsChecks {}).allows("rtmps://127.0.0.1/app")
+            let blind = !(ffmpeg.tls ?? freemix.types.TlsChecks {}).allows("rtmps://127.0.0.1/app")
             let faults: Vec<str> = []
             for way in [
                 "direct rtsps", "direct rtmps", "stream rtmps", "input rtsps", "input rtmps", "input https", "input https list",

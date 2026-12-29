@@ -3,25 +3,25 @@ namespace freemix.live_source
 // A certificate authority that a login names (`ca_file`): which addresses take one, and what FFmpeg is told.
 
 test "url authority: https, rtmps and rtsps take a certificate authority, and no other scheme does" {
-    let ca = Access { ca_file: .Some("/etc/ca.pem") }
+    let ca = Access { checks: CHECKS_ALL, ca_file: .Some("/etc/ca.pem") }
     for scheme in ["rtsp", "rtsps", "rtmp", "rtmps", "srt", "udp", "http", "https", "tcp", "file", "tls", "httpproxy", ""] {
         let takes = scheme == "https" || scheme == "rtmps" || scheme == "rtsps"
         std.test.assert_eq(scheme, access_fits("${scheme}://h:9/a", ca), takes)
     }
     for url in ["RTSPS://h/a", "rtsps:/h/a", "rtspss://h/a", "x-rtsps://h/a"] { assert !access_fits(url, ca) }
-    for bad in ["", "ca.pem", "../ca.pem", "file:/ca.pem", "/ca\n.pem", "/ca\r.pem"] { assert !access_fits("rtsps://h/a", Access { ca_file: .Some(bad.clone()) }) }
+    for bad in ["", "ca.pem", "../ca.pem", "file:/ca.pem", "/ca\n.pem", "/ca\r.pem"] { assert !access_fits("rtsps://h/a", Access { checks: CHECKS_ALL, ca_file: .Some(bad.clone()) }) }
 }
 
-test "url authority: an authority permits no login over rtsps, which some FFmpegs leave unchecked" {
-    let login = Access { ca_file: .Some("/etc/ca.pem"), user: .Some("u"), password: .Some("p") }
-    assert !access_fits("rtsps://h/a", login) && tls_unchecked("rtsps://h/a")
+test "url authority: an authority permits no login over rtsps where FFmpeg leaves it unchecked" {
+    let login = Access { checks: freemix.types.TlsChecks { names: true, addresses: true }, ca_file: .Some("/etc/ca.pem"), user: .Some("u"), password: .Some("p") }
+    assert !access_fits("rtsps://h/a", login) && tls_unchecked("rtsps://h/a", login.checks)
     login.allow_unchecked = true
     assert access_fits("rtsps://h/a", login)
 }
 
 test "url authority: FFmpeg gets the file with the order to check, on its input alone" {
     let spec = SourceSpec { input: .Url("rtsps://cam:322/a"), video: .Some(SMALL), audio: true, rtsp_transport: .Tcp,
-        access: .Some(Access { ca_file: .Some("/etc/it's ca.pem") }) }
+        access: .Some(Access { checks: CHECKS_ALL, ca_file: .Some("/etc/it's ca.pem") }) }
     check_spec(spec)?
     std.test.assert_eq("the script", url_script(spec) ?? "", "ffconcat version 1.0\nfile 'rtsps://cam:322/a'\noption protocol_whitelist '${protocols("rtsps://cam:322/a") ?? ""}'\noption format_whitelist '${URL_FORMATS}'\noption tls_verify '1'\noption rtsp_transport 'tcp'\noption ca_file '/etc/it'\\''s ca.pem'\n")
     for a in decode_args(spec, 0, Span { at_us: 0 }, true, true)? { assert !a.contains("ca.pem") && !a.contains("cam:322") }

@@ -1,0 +1,75 @@
+namespace freemix.types
+
+priv const TLS_GNU_71: str = "ffmpeg version 7.1.6\nconfiguration: --enable-gpl --enable-gnutls --enable-libsrt\nlibavutil      59. 39.100 / 59. 39.100\nlibavformat    61.  7.103 / 61.  7.103\n"
+priv const TLS_RTSP_71: str = "Demuxer rtsp [RTSP input]:\nRTSP demuxer AVOptions:\n  -rtsp_transport    <flags>      .D......... set RTSP transport protocols\n"
+priv const TLS_RTSP_80: str = "RTSP demuxer AVOptions:\n  -rtsp_transport    <flags>      .D......... set\n  -tls_verify        <int>        .D......... Verify the peer certificate\n"
+
+test "tls verify: only an FFmpeg that says so is trusted with rtsps, and OpenSSL only since 8.0 with names" {
+    let old = tls_checks_of(TLS_GNU_71, TLS_RTSP_71)
+    assert old == TlsChecks { names: true, addresses: true, rtsps: false }
+    assert !old.allows("rtsps://cam/a") && old.allows("rtmps://live/app") && old.allows("rtsp://cam/a") && old.allows("srt://h:1")
+    let openssl = std.text.replace(TLS_GNU_71, "gnutls", "openssl")
+    assert tls_checks_of(openssl, TLS_RTSP_71) == TlsChecks {} && !TlsChecks {}.allows("rtmps://live/app")
+    let new = std.text.replace(openssl, "61.", "62.")
+    assert tls_checks_of(new, TLS_RTSP_80) == TlsChecks { names: true, rtsps: true }
+    // The option in another option's description is not the option, and no answer is no check.
+    assert !tls_checks_of(new, "  -other  <int> like -tls_verify\n").rtsps && tls_checks_of("", "") == TlsChecks {}
+}
+
+test "tls verify: an https playlist is never trusted, because its segments are fetched unchecked" {
+    let best = TlsChecks { names: true, rtsps: true }
+    assert best.allows("https://a.test/clip.ts") && !best.allows("https://a.test/live/INDEX.M3U8") && !best.allows("https://a.test/x.m3u?k=1")
+    assert !TlsChecks { rtsps: true }.allows("https://a.test/clip.ts")
+}
+
+test "tls verify: an OpenSSL FFmpeg up to 8.1 is trusted with names and never with an address, however it is written" {
+    let openssl = tls_checks_of(std.text.replace(std.text.replace(TLS_GNU_71, "gnutls", "openssl"), "61.", "62."), TLS_RTSP_80)
+    let gnu = tls_checks_of(std.text.replace(TLS_GNU_71, "61.", "62."), TLS_RTSP_80)
+    for host in ["10.0.0.5", "10.0.0.5:322", "[::1]:322", "10.5", "0x0a000005", "167772165", "10.0.0.5.", "me:pw@10.0.0.5", "cam.test@10.0.0.5"] {
+        for scheme in ["rtsps", "rtmps", "https"] {
+            for tail in ["/a", "?a=cam.test", ""] {
+                let url = "${scheme}://${host}${tail}"
+                std.test.assert_eq(url, [openssl.allows(url), gnu.allows(url)].to_vec(), [false, true].to_vec())
+                assert tls_refusal(url).contains("given by IP address") && !tls_refusal(url).contains("10")
+            }
+        }
+        assert openssl.allows("rtsp://${host}/a") && openssl.allows("srt://${host}")
+    }
+    for host in ["cam.test", "4cam.test:322", "localhost", "10.0.0.5.nip.test", "a.test."] { assert openssl.allows("rtsps://${host}/10.0.0.5") }
+}
+
+/// `ffmpeg -version` of a build with OpenSSL.
+priv fn openssl_build(name: str, format: str) -> str { "ffmpeg version ${name} Copyright (c) 2000-2026 the FFmpeg developers\nconfiguration: --enable-openssl\nlibavformat    ${format} / ${format}\n" }
+
+test "tls verify: an OpenSSL FFmpeg is trusted with an address from 9.0 on, and a development build once it surely has the check" {
+    let rows: Vec<(str, str, bool, bool)> = [
+        ("7.1.5-0+deb13u1", "61.  7.103", false, false), ("n7.1.5-12-g1fdbca85aa-20260731", "61.  7.103", false, false)
+        ("8.0", "62.  3.100", true, false), ("n8.1.2-34-g9b6c8969e0-20260731", "62. 12.100", true, false)
+        ("9.0", "63.  1.100", true, true), ("n9.0", "63.  1.100", true, true), ("9.1", "63. 16.100", true, true), ("10.0", "64.  0.100", true, true)
+        // The number 63 is older than the check.
+        ("n9.0-dev-812-g0123456789", "63.  1.100", true, false), ("N-120000-g0123456789", "63.  0.100", true, false)
+        ("N-120500-g0123456789", "63.  5.100", true, false), ("N-121500-g0123456789", "63.  6.100", true, true)
+        ("9.0", "", false, false)
+    ]
+    for (name, format, names, addresses) in rows {
+        let c = tls_checks_of(openssl_build(name, format), TLS_RTSP_80)
+        std.test.assert_eq("${name} ${format}", c, TlsChecks { names, addresses, rtsps: names })
+        for scheme in ["https", "rtmps", "rtsps"] {
+            assert c.allows("${scheme}://cam.test/a") == names && c.allows("${scheme}://10.0.0.5/a") == addresses
+        }
+    }
+}
+
+test "address secrets: a login before the host, a query and the last word of an RTMP address are found, and nothing else" {
+    let rows: Vec<(str, str, str)> = [
+        ("rtsp://u:p@h/a", "u:p", ""), ("https://u@v:w@h", "u@v:w", ""), ("https://h/a@b", "", ""), ("https://h?x=a@b", "", "")
+        ("rtmps://h/app/k3y", "", "k3y"), ("RTMP://u:p@h/app/x/k3y/", "u:p", "k3y"), ("rtmps://h/app", "", ""), ("https://h/app/k3y", "", "")
+        ("rtmps://h/app/k3y?x=1", "", "k3y"), ("h/a/b", "", ""), ("", "", "")
+    ]
+    for (url, login, key) in rows {
+        let at = std.text.find(url, "://") ?? url.len()
+        let shown = |r: Option<(u64, u64)>| -> str { if r is .Some(x) { url[x.0..x.1].clone() } else { "".clone() } }
+        std.test.assert_eq(url, [shown(address_login(url, at)), shown(address_key(url, at))].to_vec(), [login.clone(), key.clone()].to_vec())
+        assert holds_login(url) == (!login.is_empty() || url.contains("?"))
+    }
+}

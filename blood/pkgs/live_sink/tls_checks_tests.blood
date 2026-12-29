@@ -1,21 +1,5 @@
 namespace freemix.live_sink
 
-priv const TLS_GNU_71: str = "ffmpeg version 7.1.6\nconfiguration: --enable-gpl --enable-gnutls --enable-libsrt\nlibavutil      59. 39.100 / 59. 39.100\nlibavformat    61.  7.103 / 61.  7.103\n"
-priv const TLS_RTSP_71: str = "Demuxer rtsp [RTSP input]:\nRTSP demuxer AVOptions:\n  -rtsp_transport    <flags>      .D......... set RTSP transport protocols\n"
-priv const TLS_RTSP_80: str = "RTSP demuxer AVOptions:\n  -rtsp_transport    <flags>      .D......... set\n  -tls_verify        <int>        .D......... Verify the peer certificate\n"
-
-test "tls verify: only an FFmpeg that says so is trusted with rtsps, and OpenSSL only since 8.0 with names" {
-    let old = tls_checks_of(TLS_GNU_71, TLS_RTSP_71)
-    assert old == TlsChecks { names: true, addresses: true, rtsps: false }
-    assert !old.allows("rtsps://cam/a") && old.allows("rtmps://live/app") && old.allows("rtsp://cam/a") && old.allows("srt://h:1")
-    let openssl = std.text.replace(TLS_GNU_71, "gnutls", "openssl")
-    assert tls_checks_of(openssl, TLS_RTSP_71) == TlsChecks {} && !TlsChecks {}.allows("rtmps://live/app")
-    let new = std.text.replace(openssl, "61.", "62.")
-    assert tls_checks_of(new, TLS_RTSP_80) == TlsChecks { names: true, rtsps: true }
-    // The option in another option's description is not the option, and no answer is no check.
-    assert !tls_checks_of(new, "  -other  <int> like -tls_verify\n").rtsps && tls_checks_of("", "") == TlsChecks {}
-}
-
 test "tls verify: an RTMPS output with a stream key is refused where names go unchecked" {
     let spec = SinkSpec {
         target: .Rtmp { url: "rtmps://live.test/app", key: SinkSecret.new("k-SECRET"), ca_file: .None },
@@ -23,10 +7,10 @@ test "tls verify: an RTMPS output with a stream key is refused where names go un
     }
     let caps = SinkCaps {
         version: "v", x264: true, videotoolbox: false, aac: true, files: true, segments: true, hls: true, rtmp: true, rtmps: true, srt: true,
-        private_options: true, tls: .Some(TlsChecks {}),
+        private_options: true, tls: .Some(freemix.types.TlsChecks {}),
     }
     assert (try caps.require_spec(spec)) is .Err(.Missing { what }) && what.contains("name in its certificate")
-    caps.tls = .Some(TlsChecks { names: true })
+    caps.tls = .Some(freemix.types.TlsChecks { names: true })
     caps.require_spec(spec)?
 }
 
@@ -35,32 +19,10 @@ test "tls verify: the installed FFmpeg never records rtsps unless it checks the 
         if !std.sys.Fs.exists("/usr/bin/ffmpeg")? { return }
         let checks = probe_tls("/usr/bin/ffmpeg")?
         let version = query("/usr/bin/ffmpeg", ["-version"])?.text
-        assert avformat_of("/usr/bin/ffmpeg") == avformat_major(version) && avformat_of("/nowhere/ffmpeg") == 0
-        assert checks.addresses == (checks.names && !version.contains("--enable-openssl")) && checks.rtsps == (checks.names && avformat_major(version) >= 62)
+        assert avformat_of("/usr/bin/ffmpeg") == freemix.types.avformat_major(version) && avformat_of("/nowhere/ffmpeg") == 0
+        assert checks == freemix.types.TlsChecks { rtsps: checks.rtsps, ..freemix.types.tls_checks_of(version, "") } && checks.rtsps == (checks.names && freemix.types.avformat_major(version) >= 62)
         let file = DirectFile.new("/nowhere/a.mp4", RecordPlan {})?
         let begun = try DirectCopy.start("/usr/bin/ffmpeg", DirectSource { url: "rtsps://127.0.0.1:9/key-SECRET" }, move file)
         if !checks.rtsps || !checks.addresses { assert begun is .Err(.Missing { what }) && !what.contains("SECRET") }
     } }
-}
-
-test "tls verify: an https playlist is never trusted, because its segments are fetched unchecked" {
-    let best = TlsChecks { names: true, rtsps: true }
-    assert best.allows("https://a.test/clip.ts") && !best.allows("https://a.test/live/INDEX.M3U8") && !best.allows("https://a.test/x.m3u?k=1")
-    assert !TlsChecks { rtsps: true }.allows("https://a.test/clip.ts")
-}
-
-test "tls verify: an OpenSSL FFmpeg is trusted with names and never with an address, however it is written" {
-    let openssl = tls_checks_of(std.text.replace(std.text.replace(TLS_GNU_71, "gnutls", "openssl"), "61.", "62."), TLS_RTSP_80)
-    let gnu = tls_checks_of(std.text.replace(TLS_GNU_71, "61.", "62."), TLS_RTSP_80)
-    for host in ["10.0.0.5", "10.0.0.5:322", "[::1]:322", "10.5", "0x0a000005", "167772165", "10.0.0.5.", "me:pw@10.0.0.5", "cam.test@10.0.0.5"] {
-        for scheme in ["rtsps", "rtmps", "https"] {
-            for tail in ["/a", "?a=cam.test", ""] {
-                let url = "${scheme}://${host}${tail}"
-                std.test.assert_eq(url, [openssl.allows(url), gnu.allows(url)].to_vec(), [false, true].to_vec())
-                assert tls_refusal(url).contains("given by IP address") && !tls_refusal(url).contains("10")
-            }
-        }
-        assert openssl.allows("rtsp://${host}/a") && openssl.allows("srt://${host}")
-    }
-    for host in ["cam.test", "4cam.test:322", "localhost", "10.0.0.5.nip.test", "a.test."] { assert openssl.allows("rtsps://${host}/10.0.0.5") }
 }

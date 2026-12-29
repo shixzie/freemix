@@ -245,9 +245,7 @@ priv fn check_direct_tls(desk: DirectDesk) needs { freemix.live_sink.Sinks } fai
     for row in desk.rows {
         let url = row.plan.from.url.clone()
         if !url.starts_with("rtsps://") && !url.starts_with("rtmps://") { continue }
-        let checks = if (try freemix.live_sink.Sinks.probe()) is .Ok(caps) { caps.tls ?? freemix.live_sink.TlsChecks {} }
-            else { freemix.live_sink.TlsChecks {} }
-        if !checks.allows(url) { fail input_error(row.plan.source.input, "direct recording needs ${freemix.live_sink.tls_refusal(url)}") }
+        if !ffmpeg_checks().allows(url) { fail input_error(row.plan.source.input, "direct recording needs ${freemix.types.tls_refusal(url)}") }
     }
 }
 

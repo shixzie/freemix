@@ -45,7 +45,8 @@ pub struct FeedStatus {
     /// Why a channel map cannot be heard. The pictures are unaffected.
     pub sound_fault: Option<str> = .None
     /// File readers report their selected decoder or a hardware startup fallback.
-    /// `tls_unchecked`: part of this stream comes over TLS connections whose certificates nobody checks.
+    /// `tls_unchecked`: FFmpeg does not check that every server of this stream is the right one. A key written into the
+    /// address itself is then not protected; in the login file it is.
     @std.Json(omit_empty: true) pub notice: Option<str> = .None
     /// Of a source with PQ or HLG pictures in a show that works in 8 bits.
     @std.Json(omit_empty: true) pub hdr: Option<freemix.protocol.InputHdr> = .None
@@ -345,16 +346,16 @@ priv fn open_network(
         retries: net.reconnect_attempts.to_u64(), retry_delay_ms: net.reconnect_delay_ms.to_u64(),
         stall_ms: if net.timeout_ms == 0 { 10_000 } else { net.timeout_ms.to_u64() },
     }
-    spec.access = network_access(roster_secrets(live.roster).view_of(), id, net)?
+    spec.access = network_access(roster_secrets(live.roster).view_of(), id, net, live.roster.tls)?
     // FFmpeg up to 7.1 takes the authority and accepts every certificate all the same. Whoever names one expects a check.
-    if net.url.starts_with("rtsps://") && !live.roster.checks_rtsps && spec.access is .Some(a) && a.ca_file.is_some() {
+    if net.url.starts_with("rtsps://") && !live.roster.tls.rtsps && spec.access is .Some(a) && a.ca_file.is_some() {
         // A running daemon shows the reason alone, not the message.
         fail MediaError { message: "input ${id.value}: the ca_file of its login needs an FFmpeg that checks rtsps certificates (8.0 or newer)", offline: .Some(.CertificateUntrusted) }
     }
     spec.srt_listener = listens
     spec.web_proxy = live.roster.gate.way(net.url)
     let _ = open_feed(mut live, id, "network", spec, net.loss_slate)?
-    if freemix.live_source.tls_unchecked(net.url) { live.feeds[live.feeds.len() - 1].status.notice = .Some("tls_unchecked") }
+    if freemix.live_source.tls_unchecked(net.url, live.roster.tls) { live.feeds[live.feeds.len() - 1].status.notice = .Some("tls_unchecked") }
     live.feeds[live.feeds.len() - 1].sound.network = .Some(move spec)
 }
 

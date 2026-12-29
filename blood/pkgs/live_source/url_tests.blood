@@ -17,12 +17,12 @@ test "url secrecy: nothing of an address is on FFmpeg's command line, and the st
         assert script.starts_with("ffconcat version 1.0\nfile '${scheme}://media.example:9000/live/k3y'\\''S-ab12/a.ts'\n")
         assert script.contains("\noption protocol_whitelist '${protocols("${scheme}://h") ?? ""}'\noption format_whitelist 'rtsp,")
         assert !script.contains("pipe") && !script.contains("concat,") && script.contains("tls_verify '1'") == (scheme.ends_with("s") && scheme != "rtsp")
-        assert tls_unchecked("${scheme}://h/a.ts") == (scheme == "rtsps")
+        assert tls_unchecked("${scheme}://h/a.ts", freemix.types.TlsChecks { names: true, addresses: true }) == (scheme == "rtsps")
     }
     let (args, script) = url_run("https://media.example/${URL_KEY}/a.m3u8")?
     for a in args { for part in ["media.example", "k3y", "ab12", "m3u8", "://"] { assert !a.contains(part) } }
     assert args.contains("lavfi") && args.contains("pipe:0") && script.starts_with("movie=filename=https\\\\\\://media.example/k3y\\\\\\'S-ab12/a.m3u8:streams=")
-    assert !script.contains("pipe") && script.ends_with("[out0][out1]") && tls_unchecked("https://h/A.M3U8") && !tls_unchecked("http://h/a.m3u8")
+    assert !script.contains("pipe") && script.ends_with("[out0][out1]") && tls_unchecked("https://h/A.M3U8", CHECKS_ALL) && !tls_unchecked("http://h/a.m3u8", freemix.types.TlsChecks {})
     let (args, script) = url_run("rtsp://h/${URL_KEY}", .Tcp)?
     assert script.ends_with("option rtsp_transport 'tcp'\n") && !args.contains("-rtsp_transport")
     assert url_run("rtsp://h/a", .Udp)?.1.ends_with("option rtsp_transport 'udp'\n")

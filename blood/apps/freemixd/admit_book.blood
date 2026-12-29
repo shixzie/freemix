@@ -505,12 +505,12 @@ pub layer Admissions.Live(launch: AdmissionLaunch, secrets: Vec<NetworkSecretFil
 
 /// What a look needs from the launch.
 @derive(Eq)
-priv struct AdmissionPlace { folders: Vec<str>, bundle: str, mac: bool }
+priv struct AdmissionPlace { folders: Vec<str>, bundle: str, mac: bool, tls: freemix.types.TlsChecks }
 
 /// One look or one write. `false` when nothing was due.
 priv fn work_admissions(place: AdmissionPlace) -> bool needs { Admissions, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let .Some(look) = Admissions.look() else { return Admissions.save() }
-    let result = try resolve_admission(look.name, look.source, place.folders, look.secrets, place.bundle, place.mac)
+    let result = try resolve_admission(look.name, look.source, place.folders, look.secrets, place.bundle, place.mac, place.tls)
     Admissions.found(look, move result)
     true
 }

@@ -249,7 +249,7 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     live.roster.gate = options.stream_gate.clone()
     live.roster.secrets = load_network_secrets(options.network_secrets, options.bundle)?
     live.roster.admitted.set = admitted.clone()
-    ask_rtsps(mut live.roster, admitted.on)
+    ask_tls(mut live.roster, project, admitted.on)
     let omt_ids = omt_input_ids(options.omt)
     let srt_ids = srt_input_ids(options.srt)
     let publisher_ids = rtmp_publish_input_ids(publishers)
@@ -446,6 +446,9 @@ priv fn update_feed_status(mut feed: Feed, block: freemix.live_source.Block, sta
     feed.status.clip = block.clip
     if feed.movie.is_some() || feed.list.is_some() {
         feed.status.notice = decoder_notice(status.video_decoder, status.hardware_failed)
+    } else if status.tls_unchecked {
+        // Only the first answer of some addresses shows that they are playlists.
+        feed.status.notice = .Some("tls_unchecked")
     }
     feed.status.hdr = wire_hdr_view(status.hdr)
     feed.status.duration_ms = status.duration_ms

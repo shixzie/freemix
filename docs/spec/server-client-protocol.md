@@ -1032,7 +1032,11 @@ import, besides the existing add, remove, rename, and reorder):
   sends no stream but a page or a playlist: FFmpeg does not check the
   certificates of a playlist's further connections, so the login goes no
   further. The address of the stream itself helps, or for a playlist a name that
-  ends in `.m3u8` and `allow_unchecked_tls` in the login's file. How often a network source is tried again is its
+  ends in `.m3u8` and `allow_unchecked_tls` in the login's file.
+  `certificate_untrusted` is also said when a login would go over TLS to a server
+  that the installed FFmpeg cannot check: the input is refused before it connects,
+  unless the login's file has `allow_unchecked_tls`. A key written into the address
+  itself is not protected; it belongs into the login's file. How often a network source is tried again is its
   `reconnect_attempts`, 0 unless the project says otherwise (`source admit NAME
   network URL retries=N` in `freemix-cli`): then every one of these reasons
   stays until the input is closed and opened. Offline

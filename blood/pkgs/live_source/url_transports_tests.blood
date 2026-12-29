@@ -108,7 +108,7 @@ test "url transports: an HTTPS stream plays from an authority we trust and from 
         let refused = collect(stranger, 1, 20_000)?
         // Trying again cannot help.
         assert refused.state == .Failed { error: .Untrusted } && refused.ticks == 0 && Sources.status(stranger)?.reconnects == 0
-        spec.access = .Some(Access { ca_file: .Some(std.path.join(root, "ca.pem")) })
+        spec.access = .Some(Access { checks: CHECKS_ALL, ca_file: .Some(std.path.join(root, "ca.pem")) })
         let known = Sources.open(spec)?
         let got = collect(known, 10, 20_000)?
         assert got.ticks == 10 && got.images == 10 && got.loud > 5 && !Sources.status(known)?.tls_unchecked
@@ -127,7 +127,7 @@ test "url transports: SRT plays as caller and as listener with a passphrase, and
             let port = free_port()?
             let theirs = if ours == "listener" { "caller" } else { "listener" }
             let spec = SourceSpec { input: .Url("srt://127.0.0.1:${port}"), video: .Some(SMALL), audio: true, srt_listener: ours == "listener",
-                access: .Some(Access { passphrase: .Some(if ours == "wrong" { "not-the-secret" } else { "a'long-secret" }) }), retries: 50 }
+                access: .Some(Access { checks: CHECKS_ALL, passphrase: .Some(if ours == "wrong" { "not-the-secret" } else { "a'long-secret" }) }), retries: 50 }
             let id = Sources.open(spec)?
             if ours == "listener" { for _ in 0..100 { Sources.poll(5) } }
             let sender = background("ffmpeg", ["-nostdin", "-v", "error", "-re", "-i", "whole.ts", "-c", "copy", "-f", "mpegts",
@@ -196,9 +196,9 @@ test "url secrets: HTTP basic, bearer and query token logins open a real stream,
         let body = std.sys.Fs.read(std.path.join(root, "whole.ts"))?
         let bearer = "PLANTED-b34r3r".clone()
         let cases: Vec<(Option<Access>, str)> = [
-            (.Some(Access { user: .Some("cam"), password: .Some("PLANTED p@ss") }), "Authorization: Basic Y2FtOlBMQU5URUQgcEBzcw==")
-            (.Some(Access { bearer: .Some(bearer.clone()) }), "Authorization: Bearer ${bearer}")
-            (.Some(Access { query: .Some("token=PLANTED-t0k&x=%2F") }), "GET /PLANTED/live?token=PLANTED-t0k&x=%2F HTTP")
+            (.Some(Access { checks: CHECKS_ALL, user: .Some("cam"), password: .Some("PLANTED p@ss") }), "Authorization: Basic Y2FtOlBMQU5URUQgcEBzcw==")
+            (.Some(Access { checks: CHECKS_ALL, bearer: .Some(bearer.clone()) }), "Authorization: Bearer ${bearer}")
+            (.Some(Access { checks: CHECKS_ALL, query: .Some("token=PLANTED-t0k&x=%2F") }), "GET /PLANTED/live?token=PLANTED-t0k&x=%2F HTTP")
             (.None, "Authorization: Bearer ${bearer}")
         ]
         for (access, want) in cases {
@@ -246,9 +246,9 @@ test "url secrets: HTTP basic, bearer and query token logins open a real stream,
 }
 
 test "url transports: a playlist whose address does not say so plays, with and without its content type" {
-    let web = SourceSpec { input: .Url("https://h/live"), audio: true, access: .Some(Access { bearer: .Some("x") }) }
+    let web = SourceSpec { input: .Url("https://h/live"), audio: true, access: .Some(Access { checks: CHECKS_ALL, bearer: .Some("x") }) }
     assert may_be_playlist(web) && leaks_login(web) && !may_be_playlist(SourceSpec { input: .Url("https://h/a.m3u8"), audio: true })
-    assert !leaks_login(SourceSpec { input: .Url("http://h/live"), audio: true, access: .Some(Access { bearer: .Some("x") }) })
+    assert !leaks_login(SourceSpec { input: .Url("http://h/live"), audio: true, access: .Some(Access { checks: CHECKS_ALL, bearer: .Some("x") }) })
     provide { Host, std.sys.Net.Live } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
         let dir = std.test.TempDir.with_prefix("fmbare")?
         defer std.test.TempDir.close_quiet(move dir)

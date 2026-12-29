@@ -4,9 +4,10 @@ namespace freemix.protocol
 // English, on the wire and for the CLI; an app that shows them looks here. A
 // test of the daemon's holds every one of its reasons against this list.
 
-const ADMISSION_REASONS: [(str, str); 31] = [
+const ADMISSION_REASONS: [(str, str); 32] = [
     ("this address cannot be opened as a plain network source", "esta dirección no se puede abrir como fuente de red normal"),
     ("the login is not known here, or its file is missing, open to others, or for another address", "la credencial no se conoce aquí, o su archivo falta, otros pueden leerlo o es de otra dirección"),
+    ("the login would go to a server that FFmpeg cannot check: give the server's name instead of its number, install a newer FFmpeg, or allow it in the login's file", "la credencial iría a un servidor que FFmpeg no puede comprobar: indica el nombre del servidor en vez de su número, instala un FFmpeg más nuevo o permítelo en el archivo de la credencial"),
     ("an OMT source needs the numeric address and port of one machine", "una fuente OMT necesita la dirección numérica y el puerto de un equipo"),
     ("a sender is found by name only on the server of --omt-discovery; give its IP:PORT instead", "un emisor solo se busca por nombre en el servidor de --omt-discovery; indica su IP:PUERTO"),
     ("the discovery server lists no sender with this name", "el servidor de descubrimiento no tiene ningún emisor con este nombre"),

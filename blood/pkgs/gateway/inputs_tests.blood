@@ -7,7 +7,7 @@ test "web inputs: an input that is away says why, in words for a person and in b
     let who = freemix.api.ApiWhoAmI { kind: "session", principal_id: 2, session_id: 2, role: "viewer" }
     for (reason, english, spanish) in [
         ("login_refused", "The source's server refuses the login.", "El servidor de la fuente rechaza las credenciales.")
-        ("certificate_untrusted", "The certificate of the source's server is not trusted, or it does not name the server's address.", "El certificado del servidor de la fuente no es de confianza, o no nombra la dirección del servidor.")
+        ("certificate_untrusted", "The source's server is not trusted: nobody vouches for its certificate, it does not name the server's address, or FFmpeg cannot check that and a login was to be sent. allow_unchecked_tls in the login's file permits it.", "El servidor de la fuente no es de confianza: nadie avala su certificado, no nombra la dirección del servidor, o FFmpeg no puede comprobarlo y se iba a enviar una credencial. allow_unchecked_tls en el archivo de la credencial lo permite.")
         ("network_unavailable", "The source cannot be reached over the network.", "No se puede llegar a la fuente por la red.")
         ("source_missing", "The source was not found.", "No se ha encontrado la fuente.")
         ("unsupported", "The source's format is not supported.", "El formato de la fuente no es compatible.")

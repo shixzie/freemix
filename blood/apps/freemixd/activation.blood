@@ -20,8 +20,8 @@ priv struct InputRoster {
     aliases: Vec<AliasBinding> = []
     /// Read once at launch.
     secrets: Vec<NetworkSecret> = []
-    /// Whether the installed FFmpeg checks the certificate of rtsps, asked once at launch. See `open_network`.
-    checks_rtsps: bool = false
+    /// What the installed FFmpeg checks of a TLS server, asked once at launch. Nothing until it has been asked.
+    tls: freemix.types.TlsChecks = freemix.types.TlsChecks {}
     gate: StreamGate = StreamGate {}
     admitted: AdmissionMount = AdmissionMount {}
 }

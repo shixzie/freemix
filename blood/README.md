@@ -247,8 +247,13 @@ dist/freemixd serve studio.freemix --sim --port 19090 --diagnostic-stop-after 10
 # unchecked. The certificate must name the camera as the input's address does; for a camera reached by IP address that is
 # the IP address. FFmpeg up to 8.1 with OpenSSL does not look at that: anyone who holds a certificate and key from that
 # authority and can answer at the camera's address then passes as the camera, and FreeMix cannot ask it for more. So give
-# the camera's own certificate if the camera signed it itself, or an authority that signs for no other device. A camera
-# with a login needs `allow_unchecked_tls` in that file too, also with a `ca_file`.
+# the camera's own certificate if the camera signed it itself, or an authority that signs for no other device.
+# A login (user, password, bearer, query or stream_key of a `--network-secret` file) goes over `https://`, `rtmps://` and
+# `rtsps://` only to a server that FFmpeg checks. Otherwise the input is refused and says what would help. FFmpeg with GnuTLS
+# checks (`rtsps://` from 8.0 on). With OpenSSL 7.1 checks no server, 8.0 and 8.1 those given by name, and 9.0 also those
+# given by IP address. None checks the servers of an HLS playlist. `allow_unchecked_tls` in the file sends the login all the
+# same. An input without a login plays, with the notice `tls_unchecked` in its status where the server is not checked.
+# A key written into the address itself is not protected; put it into the login file.
 # `--alerts FILE` keeps the last 100 announcements beside the file, in FILE.history, across restarts.
 # `freemix-cli support-bundle` adds the last 300 lines of the daemon's standard error as daemon.log, with known
 # secrets, host names and key-like words masked. Read a bundle before you send it.

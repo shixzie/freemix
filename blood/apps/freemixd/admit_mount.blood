@@ -156,8 +156,9 @@ priv fn follow_admissions(media: std.sync.Mutex<MediaState>, mut core: freemix.c
     }
 }
 
-priv fn admission_place(options: DaemonRuntimeOptions, mac: bool) -> AdmissionPlace {
-    AdmissionPlace { folders: options.admissions.folders.clone(), bundle: options.bundle.clone(), mac }
+priv fn admission_place(options: DaemonRuntimeOptions, mac: bool) -> AdmissionPlace needs { freemix.live_sink.Sinks } {
+    let tls = if options.admissions.file.is_some() { ffmpeg_checks() } else { freemix.types.TlsChecks {} }
+    AdmissionPlace { folders: options.admissions.folders.clone(), bundle: options.bundle.clone(), mac, tls }
 }
 
 /// Runs the show with the station's admissions, if it has a file for them.
