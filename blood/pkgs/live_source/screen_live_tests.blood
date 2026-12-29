@@ -7,6 +7,8 @@ priv struct ScreenKid {
     /// What came through the pipe that `ProcSpec.note` asks for, and whether that was closed.
     note: Vec<u8> = []
     noted: bool = false
+    /// What was offered to its standard input. It takes nothing, as before.
+    offered: Vec<u8> = []
     exit: Option<u8> = .None
     gone: bool = false
 }
@@ -32,6 +34,8 @@ priv service ScreenScript {
     fn args(id: u64) -> Vec<str>
     /// The text on the child's second input, once that has ended. None before, and for a child without one.
     fn note(id: u64) -> Option<str>
+    /// The script that was offered on its standard input.
+    fn script(id: u64) -> str
     fn live() -> u64
 }
 
@@ -64,6 +68,7 @@ priv layer ScreenKids: freemix.process.Processes, ScreenScript {
             if k.spec.note && k.noted { .Some(std.text.from_utf8_lossy(k.note.view_of())) } else { .None }
         }
     }
+    fn script(id: u64) -> str { stage.with { mut s => std.text.from_utf8_lossy(s.kids[id - 1].offered.view_of()) } }
     fn live() -> u64 {
         stage.with { mut s =>
             let n = 0u64
@@ -115,8 +120,11 @@ priv layer ScreenKids: freemix.process.Processes, ScreenScript {
     fn abort(id: u64) { stage.with { mut s => s.kids[id - 1].gone = true } }
     fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
     fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer {
-        if port != .Note { return .Closed }
         let data = bytes.to_vec()
+        if port != .Note {
+            stage.with { mut s => s.kids[id - 1].offered.push_bytes(data) }
+            return .Closed
+        }
         stage.with { mut s => s.kids[id - 1].note.push_bytes(data) }
         .Moved { bytes: bytes.len() }
     }

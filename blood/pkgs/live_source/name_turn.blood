@@ -1,0 +1,102 @@
+namespace freemix.live_source
+
+// The server of an `rtmp://`, `srt://` or `tcp://` address that is given by its name. See `stream_name` of `freemix.types` for
+// why FFmpeg may not look the name up itself. A child of our own does before every connection, so a slow answer holds
+// up this source alone, and its answer is used for that one connection.
+
+/// Said once for each row of refusals. It names no address: the operator knows which input it is.
+priv const NAME_TURNED: str = "the name of its server leads to this computer or its link now, so it was not opened. For a server on this computer write localhost or 127.0.0.1"
+
+priv struct NameTurn {
+    /// The address for the run that comes next, or that runs. Empty where nothing is looked up.
+    at: str = ""
+    /// `at` is an answer that no run has used yet.
+    fresh: bool = false
+    /// The other addresses of the same answer.
+    rest: Vec<str> = []
+    /// The one from which media came last. It is tried first if it is still among the answers.
+    good: str = ""
+    /// The last answer was refused, and the operator has not been told.
+    kept: bool = false
+}
+
+/// The name to look up for a source, and the program that does.
+priv fn name_question(spec: SourceSpec) -> Option<(str, str)> {
+    let .Some(program) = spec.name_judge else { return .None }
+    let .Url(url) = spec.input else { return .None }
+    // A listener calls nobody: its address is one of this computer's own.
+    if spec.srt_listener { return .None }
+    let .Some(name) = freemix.types.stream_name(url) else { return .None }
+    .Some((program.clone(), name))
+}
+
+/// Whether the name of the server has to be looked up before the next run. Then that has begun.
+priv fn ask_name(mut s: Source) -> bool needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
+    let .Some((program, name)) = name_question(s.spec) else { return false }
+    if s.turn.fresh {
+        s.turn.fresh = false
+        return false
+    }
+    s.turn.at = ""
+    s.turn.rest = []
+    s.probe = []
+    s.child = .Some(spawn(program, [freemix.types.NAME_COMMAND, name], true, false)?)
+    s.stage = .Naming
+    true
+}
+
+/// Reads the answer. None of the failures here is for good: the next try asks again.
+priv fn pump_name(mut s: Source, child: u64, now: u64) -> bool needs { freemix.process.Processes } fails { SourceError } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let status = check_child(child)?
+    match read_port(child, .Stdout, mut buf)? {
+        .Blocked => return false,
+        .Moved { bytes } => {
+            s.moved_at = now
+            s.probe.push_bytes(buf[0..bytes])
+            if s.probe.len() > MAX_PROBE { fail SourceError.Process }
+            return true
+        }
+        .Closed => (),
+    }
+    let .Exited { exit } = status.phase else { return false }
+    release_child(child)?
+    s.child = .None
+    let said = std.text.from_utf8_lossy(s.probe.view_of())
+    s.probe = []
+    if exit == (freemix.process.ProcExit.Code { code: freemix.types.NAME_KEPT }) {
+        s.turn.kept = true
+        fail SourceError.Unreachable
+    }
+    if exit == (freemix.process.ProcExit.Code { code: freemix.types.NAME_UNKNOWN }) { fail SourceError.Unreachable }
+    if exit != (freemix.process.ProcExit.Code { code: 0 }) { fail SourceError.Process }
+    let found = freemix.types.read_addresses(said)
+    let first = 0u64
+    for i in 0..found.len() { if found[i] == s.turn.good { first = i } }
+    let .Some(at) = found.try_remove(first) else { fail SourceError.Process }
+    s.turn.at = at
+    s.turn.rest = move found
+    s.turn.fresh = true
+    s.stage = .Waiting { until: now }
+    true
+}
+
+/// Whether the run that failed with `e` never reached its server and the name has another address, which is then the
+/// next one. FFmpeg went through all of them itself while it had the name.
+priv fn next_address(mut s: Source, e: SourceError) -> bool {
+    if s.stage != .Running || frames_in(s) != s.run_frames || samples_in(s) != s.run_samples { return false }
+    if !(e == .Unreachable || e == .Stalled || e is .Decoder { .. }) { return false }
+    let .Some(at) = s.turn.rest.try_remove(0) else { return false }
+    s.turn.at = at
+    s.turn.fresh = true
+    true
+}
+
+/// Forgets what is left of an answer when a source gives up, and tells the operator of a refusal.
+priv fn end_turn(mut s: Source) {
+    s.turn.rest = []
+    s.turn.fresh = false
+    if !s.turn.kept { return }
+    s.turn.kept = false
+    tell(mut s, NAME_TURNED)
+}

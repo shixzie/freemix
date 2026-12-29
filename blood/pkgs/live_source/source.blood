@@ -19,6 +19,8 @@ priv enum Stage {
     Listing
     /// Asking where a lost camera is now.
     Finding
+    /// Asking where the name of the server leads now. See `ask_name`.
+    Naming
     Running
 }
 
@@ -138,6 +140,8 @@ priv struct Source {
     search: Option<Search> = .None
     /// See `camera_open.blood`.
     camera: CameraWay = CameraWay {}
+    /// See `name_turn.blood`.
+    turn: NameTurn = NameTurn {}
     /// Something for the operator's log that nobody has taken yet, and the last one, which is not repeated.
     note: Option<str> = .None
     noted: str = ""
@@ -358,6 +362,7 @@ priv fn give_up(mut s: Source, mut dead: Vec<u64>, e: SourceError, now: u64) nee
     if s.spec.input is .Url(_) {
         if s.attempts == 0 { s.noted = "" }
         if e == .Busy { note_port(mut s) }
+        end_turn(mut s)
         let .Some(ms) = url_wait(s, e) else { return }
         s.attempts += 1
         s.reconnects += 1
@@ -559,10 +564,12 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
         }
     }
     if weave_live(mut s, video, mut look)? { return }
+    // Last of all, so that no other question comes between the answer and the connection.
+    if ask_name(mut s)? { return }
     if s.spec.input is .Url(_) && video && s.spec.video is .Some(c) && c.deep { look.deep = .Some(url_signal(c.height, url_form(s, c))) }
     s.late = .None
     s.late_run = is_late(s, video, look)
-    let script = url_script(s.spec, s.listed, s.late_run, s.silent)
+    let script = url_script(s.spec, s.listed, s.late_run, s.silent, s.turn.at)
     s.straight = false
     s.device_latency = .None
     s.device_priority = .None
@@ -636,6 +643,8 @@ priv fn healthy(mut s: Source, now: u64) {
     s.fault = .None
     s.attempts = 0
     s.proven = true
+    if s.turn.good != s.turn.at { s.turn.good = s.turn.at.clone() }
+    if !s.turn.rest.is_empty() { s.turn.rest = [] }
 }
 
 /// The most a source reads of its pictures in a pass without a budget: well under a millisecond.
@@ -959,6 +968,7 @@ priv fn pump_stage(mut s: Source, child: u64, now: u64) -> bool needs { freemix.
     if s.stage == .Probing { return pump_probe(mut s, child, now)? }
     if s.stage == .Listing { return pump_filters(mut s, child, now)? }
     if s.stage == .Finding { return pump_search(mut s, child, now)? }
+    if s.stage == .Naming { return pump_name(mut s, child, now)? }
     pump_run(mut s, child, now)?
 }
 
@@ -1004,6 +1014,12 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
     } catch {
         e => {
             if hardware_gave_nothing(s, e) { retry_software(mut s, mut dead, now) }
+            else if next_address(mut s, e) {
+                drop_child(mut s, mut dead)
+                flush(mut s)
+                s.last_error = .Some(e)
+                s.stage = .Waiting { until: now }
+            }
             else if camera_goes_plain(mut s, e) {
                 drop_child(mut s, mut dead)
                 flush(mut s)
@@ -1018,7 +1034,7 @@ priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemi
 
 /// Whether waiting inside this poll would serve the reader.
 priv fn hungry(s: Source) -> bool {
-    if s.stage is .Probing | .Listing | .Finding { return true }
+    if s.stage is .Probing | .Listing | .Finding | .Naming { return true }
     if s.watch.child is .Some(_) && s.stage is .Waiting { .. } && !tick_ready(s) { return true }
     if s.stage != .Running { return false }
     if !tick_ready(s) { return true }

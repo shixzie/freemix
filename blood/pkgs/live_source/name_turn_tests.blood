@@ -1,0 +1,129 @@
+namespace freemix.live_source
+
+priv const JUDGE: str = "/test/judge"
+
+priv fn named_spec(url: str) -> SourceSpec {
+    let spec = url_spec(url)
+    spec.name_judge = .Some(JUDGE.clone())
+    spec
+}
+
+/// Answers the question that is open, and lets the source go on. The child that runs then, or zero.
+priv fn name_answer(text: str, code: u8) -> u64 needs { ScreenScript, Sources } fails { SourceError } {
+    let ask = ScreenScript.running(JUDGE)
+    if ask == 0 { fail SourceError.Process }
+    ScreenScript.send(ask, std.bytes.of_str(text).view_of())
+    ScreenScript.finish(ask, "", code)
+    for _ in 0..6 { Sources.poll(0) }
+    ScreenScript.running("ffmpeg")
+}
+
+priv fn cannot_reach() -> str { last_words("", "Connection refused") }
+
+test "hostile: FFmpeg gets the address that was judged, and every connection asks for the name again" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = Sources.open(named_spec("rtmp://live.test/app/key"))?
+        wide_later(1)
+        let ask = ScreenScript.running(JUDGE)
+        assert ask > 0 && ScreenScript.running("ffmpeg") == 0
+        // The path may be a stream key, which nobody else on the machine may read.
+        assert ScreenScript.args(ask) == [freemix.types.NAME_COMMAND, "live.test"]
+        let child = name_answer("203.0.113.5\n", 0)?
+        assert child > 0 && ScreenScript.running(JUDGE) == 0
+        let script = ScreenScript.script(child)
+        assert script.contains("file 'rtmp://203.0.113.5/app/key'\n") && script.contains("option rtmp_tcurl 'rtmp://live.test:1935/app'\n")
+        for a in ScreenScript.args(child) { assert !a.contains("203.0.113.5") && !a.contains("live.test") }
+        assert told(id, cannot_reach(), 251)? is .Recovering { attempt: 1, .. }
+        wide_later(100)
+        // The name leads elsewhere now, and the old answer is not used again.
+        assert ScreenScript.running("ffmpeg") == 0
+        let next = name_answer("198.51.100.7\n", 0)?
+        assert ScreenScript.script(next).contains("file 'rtmp://198.51.100.7/app/key'\n")
+    } }
+}
+
+test "hostile: a name that leads to this computer opens nothing, is said once, and is asked for again" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = Sources.open(named_spec("srt://cam.test:9000"))?
+        wide_later(1)
+        assert name_answer("", freemix.types.NAME_KEPT)? == 0
+        assert Sources.status(id)?.state == (SourceState.Recovering { attempt: 1, error: .Unreachable })
+        assert Sources.note(id) == .Some(NAME_TURNED.clone())
+        wide_later(100)
+        assert name_answer("", freemix.types.NAME_KEPT)? == 0 && Sources.note(id) is .None
+        wide_later(200)
+        let child = name_answer("192.168.1.20\n", 0)?
+        assert child > 0 && ScreenScript.script(child).contains("file 'srt://192.168.1.20:9000'\n") && !ScreenScript.script(child).contains("rtmp_tcurl")
+    } }
+}
+
+test "hostile: no answer, a strange one and a judge that fails all open nothing" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let cases: Vec<(str, u8, SourceError)> = [
+            ("", freemix.types.NAME_UNKNOWN, .Unreachable)
+            ("", 1, .Process)
+            ("", 0, .Process)
+            ("203.0.113.5\ncam.test\n", 0, .Process)
+        ]
+        for (text, code, error) in cases {
+            let id = Sources.open(named_spec("srt://cam.test:9000"))?
+            wide_later(1)
+            assert name_answer(text, code)? == 0
+            assert Sources.status(id)?.state == (SourceState.Recovering { attempt: 1, error }) && Sources.note(id) is .None
+            Sources.close(id)?
+        }
+        // One that never answers holds up its own source for as long as a silent stream may, and no longer.
+        let id = Sources.open(named_spec("srt://cam.test:9000"))?
+        wide_later(1)
+        wide_later(9_000)
+        assert ScreenScript.running(JUDGE) > 0 && ScreenScript.running("ffmpeg") == 0
+        wide_later(2_000)
+        assert ScreenScript.live() == 0 && Sources.status(id)?.state == (SourceState.Recovering { attempt: 1, error: .Stalled })
+    } }
+}
+
+test "name turn: the next address follows at once, and the one that worked comes first the next time" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let id = Sources.open(named_spec("srt://cam.test:9000"))?
+        wide_later(1)
+        let both = "203.0.113.5\n198.51.100.7\n"
+        let first = name_answer(both, 0)?
+        assert ScreenScript.script(first).contains("203.0.113.5")
+        // Not a new attempt, and no new question.
+        let _ = told(id, cannot_reach(), 251)?
+        let second = ScreenScript.running("ffmpeg")
+        assert second > first && ScreenScript.running(JUDGE) == 0 && ScreenScript.script(second).contains("198.51.100.7")
+        assert Sources.status(id)?.reconnects == 0
+        // Both failed: now it waits as for any server.
+        assert told(id, cannot_reach(), 251)? == (SourceState.Recovering { attempt: 1, error: .Unreachable }) && ScreenScript.live() == 0
+        wide_later(100)
+        let _ = name_answer(both, 0)?
+        let _ = told(id, cannot_reach(), 251)?
+        ScreenScript.send(ScreenScript.running("ffmpeg"), [1u8, 2, 3, 4])
+        for _ in 0..3 { Sources.poll(0) }
+        let _ = told(id, cannot_reach(), 251)?
+        wide_later(100)
+        assert ScreenScript.script(name_answer(both, 0)?).contains("198.51.100.7")
+        // This server was reached and refused the login, so no other one is asked.
+        assert told(id, refused_srt("BADSECRET", "Incorrect passphrase"), 251)? is .Recovering { error: .Denied, .. } && ScreenScript.live() == 0
+    } }
+}
+
+test "name turn: what needs no judge goes to FFmpeg as it stands" {
+    provide { Told } { provide { Sources.Ffmpeg } {
+        let listener = named_spec("srt://studio.test:9000")
+        listener.srt_listener = true
+        let specs = [named_spec("rtmp://127.0.0.1/app/key"), named_spec("srt://localhost:9000"), named_spec("tcp://127.0.0.1:5000"), named_spec("srt://[2001:db8::5]:9000"), move listener, url_spec("rtmp://live.test/app/key")]
+        for spec in specs {
+            let .Url(place) = spec.input else { assert false; return }
+            let id = Sources.open(spec)?
+            wide_later(1)
+            let script = ScreenScript.script(ScreenScript.running("ffmpeg"))
+            assert ScreenScript.running(JUDGE) == 0 && script.contains("file '${place}'\n") && !script.contains("rtmp_tcurl")
+            Sources.close(id)?
+        }
+    } }
+    for url in ["rtsp://cam.test/a", "rtmps://live.test/a/b", "http://cam.test/a.ts", "udp://239.0.0.1:5000"] {
+        assert (try check_spec(named_spec(url))) is .Err(.InvalidSpec)
+    }
+}

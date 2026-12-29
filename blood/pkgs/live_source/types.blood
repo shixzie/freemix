@@ -137,6 +137,9 @@ pub struct SourceSpec {
     /// (`http://user:password@127.0.0.1:port`). It decides where playlists and redirects may lead.
     /// For rtsp: what stands in the place of `rtsp://HOST:PORT`, see `proxy_fits`.
     pub web_proxy: Option<str> = .None
+    /// For rtmp, srt and tcp: the program that looks up the server's name before each connection and says which of its
+    /// addresses may be opened. It answers `NAME_COMMAND` of `freemix.types`. Without it FFmpeg asks for itself.
+    pub name_judge: Option<str> = .None
     /// Wait for the sender on the URL's address instead of calling it.
     pub srt_listener: bool = false
     pub device_mode: Option<freemix.devices.VideoMode> = .None

@@ -1,0 +1,102 @@
+namespace freemix.types
+
+// The server of an `rtmp://`, `srt://` or `tcp://` address, where the address names it. Whoever owns that name may let it lead to
+// this computer one day, and FFmpeg takes whatever answer it gets. So a program of ours asks for the name before each
+// connection and judges the answers. FFmpeg gets one of them in the place of the name: what it opens is what was judged,
+// and it asks nobody again. `rtsp`, `rtsps`, `http` and `https` pass a gate that does the same. `rtmps` does neither: its
+// certificate is checked against the name, which an address would take away.
+
+/// The first argument with which our own program is started to look a name up. The name is the second. It prints the
+/// addresses that may be opened, one on each line and in the order of the answer.
+pub const NAME_COMMAND: str = "look-up-stream"
+/// Its exit status when nobody knows the name, or when that leads nowhere that has an address.
+pub const NAME_UNKNOWN: u8 = 3
+/// Its exit status when every answer leads to this computer or its link.
+pub const NAME_KEPT: u8 = 4
+/// How many addresses of one name are tried.
+pub const NAME_PLACES: u64 = 8
+
+/// Where the server of `url` begins and ends, without its port; None for a protocol that is not judged this way.
+priv fn stream_server(url: str) -> Option<(u64, u64)> {
+    let from: u64 = if url.starts_with("rtmp://") { 7 } else if url.starts_with("srt://") || url.starts_with("tcp://") { 6 } else { return .None }
+    let to = from
+    let inside = from < url.len() && url.byte(from) == '['
+    while to < url.len() {
+        let b = url.byte(to)
+        if b == '/' || b == '?' || b == '#' || (b == ':' && !inside) { break }
+        to += 1
+        if b == ']' { break }
+    }
+    .Some((from, to))
+}
+
+/// Whether the server's name in such an address is looked up and judged by us.
+pub fn judges_name(url: str) -> bool { stream_server(url).is_some() }
+
+/// Whether this says where it leads and cannot say something else tomorrow. An address on the link has the name of a
+/// network device behind a `%`.
+priv fn is_literal(host: str) -> bool {
+    if host == "localhost" { return true }
+    let bare = if host.len() > 2 && host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    if bare.contains(":") && std.text.find(bare, "%") is .Some(at) { bare = bare[..at].clone() }
+    (try std.sys.IpAddr.parse(bare)).is_ok()
+}
+
+/// The name that has to be looked up before FFmpeg opens `url`, in lower case. None where there is nothing to look up:
+/// `localhost`, an address in numbers, and every other protocol. An odd spelling such as `127.1` counts as a name.
+pub fn stream_name(url: str) -> Option<str> {
+    let .Some((from, to)) = stream_server(url) else { return .None }
+    let name = std.text.ascii_lower_str(url[from..to])
+    if is_literal(name) { .None } else { .Some(name) }
+}
+
+/// `url` with `address` in the place of its server.
+pub fn url_at(url: str, address: str) -> str {
+    let .Some((from, to)) = stream_server(url) else { return url.clone() }
+    let host = if address.contains(":") { "[${address}]" } else { address.clone() }
+    "${url[..from]}${host}${url[to..]}"
+}
+
+/// What `NAME_COMMAND` printed. A line that is no address spoils the whole answer.
+pub fn read_addresses(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        if (try std.sys.IpAddr.parse(line)).is_err() { return [] }
+        out.push(line.clone())
+    }
+    out
+}
+
+/// FFmpeg writes this many letters of an address, of an application and of what it tells the server.
+priv const RTMP_WORDS: u64 = 1023
+
+/// The application in the path of an `rtmp://` address, as `rtmp_open` in FFmpeg's `rtmpproto.c` finds it.
+priv fn rtmp_application(path: str) -> str {
+    if path.is_empty() { return "" }
+    let next = path[1..].clone()
+    let query: Option<u64> = (try std.text.find(path, "?")).ok()
+    if query is .Some(at) && path[at..].contains("slist=") { return next }
+    if path.starts_with("/ondemand/") { return "ondemand" }
+    let slash: Option<u64> = (try std.text.find(next, "/")).ok()
+    let .Some(first) = slash else { return next }
+    let after = next[first + 1..].clone()
+    let second = std.text.find(after, "/") ?? after.len()
+    let colon = std.text.find(after, ":") ?? after.len()
+    // An application may have two parts. A colon before the second slash begins the stream.
+    if second == after.len() || colon < second { next[..first].clone() } else { next[..first + 1 + second].clone() }
+}
+
+/// What an RTMP server is told of the address that was asked for, as FFmpeg would by itself: `rtmp://NAME:PORT/APP`. A
+/// server with several names chooses by it, so it has to be said once FFmpeg gets a mere address. `url` may hold a login,
+/// which does not belong here, and a query, which does.
+pub fn rtmp_target(url: str) -> str {
+    let rest = if url.starts_with("rtmp://") { url[7..].clone() } else { return "" }
+    let end = rest.len()
+    for i in 0..rest.len() { if rest.byte(i) == '/' || rest.byte(i) == '?' || rest.byte(i) == '#' { end = i; break } }
+    let place = rest[..end].clone()
+    if std.text.find(place, "@") is .Some(at) { place = place[at + 1..].clone() }
+    if !place.contains(":") { place = "${place}:1935" }
+    let path = text_between(rest[end..], 0, RTMP_WORDS)
+    text_between("rtmp://${place}/${rtmp_application(path)}", 0, RTMP_WORDS)
+}

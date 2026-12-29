@@ -47,6 +47,7 @@ priv fn serve_statistics(options: DaemonRuntimeOptions, delivery: Delivery) -> u
             return 1
         }
     }
+    gated.stream_gate.program = freemix.vetting.vet_launch().program
     let streams_ending = std.sync.Atomic.new(false)
     let client = http.ClientFetchConfig { allow_http: false, allow_private_ips: launch.webhook is .Some(hook) && hook.allow_private }
     provide { http.DnsLookup, http.ClientFetch(client) } { provide { freemix.daemon_statistics.CounterFiles.Linux, AlertSender.Https } {

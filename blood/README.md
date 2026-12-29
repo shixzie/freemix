@@ -236,6 +236,9 @@ dist/freemixd serve studio.freemix --sim --port 19090 --diagnostic-stop-after 10
 # Without these variables the daemon makes its own tokens and prints the path of the file that holds them
 # (access-tokens.json in the web state directory, readable by its owner only). `--token-file FILE` reads such a
 # file. The old example tokens `dev-token` and `dev-viewer-token` are refused.
+# `rtmp://`, `srt://` and `tcp://` inputs may name their server. The daemon looks the name up before each connection and does not open
+# it when it leads to this computer or to a link-local address. For a server on this computer write 127.0.0.1 or localhost,
+# not its host name: many systems let that lead to 127.0.1.1.
 # Web streams (http, https, HLS) go through a gate in the daemon: a playlist or redirect reaches the input's own
 # server and public addresses only. `--allow-stream-host HOST:PORT` permits another server on a private network.
 # `rtsp://` goes the same way: media comes over that connection unless the project or the camera wants UDP. UDP works with

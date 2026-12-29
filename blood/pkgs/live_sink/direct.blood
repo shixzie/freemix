@@ -150,6 +150,9 @@ pub struct DirectSource {
     pub ca_file: Option<str> = .None
     /// The daemon's gate for this address. It holds a password: never in an argument, a message or a file.
     pub way: Option<str> = .None
+    /// For rtmp and srt: the program that looks up the server's name before each copy and says which of its addresses
+    /// may be opened. It answers `NAME_COMMAND` of `freemix.types`.
+    pub name_judge: Option<str> = .None
 }
 
 /// The protocols a source may use, itself and beneath it.
@@ -174,6 +177,7 @@ pub fn DirectSource.check(s: DirectSource) fails { SinkError } {
         if !tls_source(s.url) { bad("a certificate authority applies only to a source over TLS")? }
     }
     if s.way is .Some(way) && !direct_way_fits(s.url, way) { bad("the gate does not fit the source")? }
+    if s.name_judge.is_some() && !freemix.types.judges_name(s.url) { bad("this source names no server to look up")? }
     between(s.stall_ms, 100, 600_000, "stall_ms")?
 }
 
@@ -182,9 +186,12 @@ priv fn tls_source(url: str) -> bool { url.starts_with("rtsps://") || url.starts
 /// FFmpeg's `concat` script with the address and the options for its protocol.
 /// A path can hold a stream key, and every local user can read arguments, so
 /// this goes only down the child's standard input. FFmpeg does not hand its
-/// ordinary input options on to a script's entry.
-priv fn direct_script(s: DirectSource) -> str {
-    let out = "ffconcat version 1.0\nfile '${std.text.replace(direct_address(s), "'", "'\\''")}'\n"
+/// ordinary input options on to a script's entry. `at` is where the name of the server leads, or empty.
+priv fn direct_script(s: DirectSource, at: str = "") -> str {
+    let out = "ffconcat version 1.0\nfile '${std.text.replace(direct_address(s, at), "'", "'\\''")}'\n"
+    if !at.is_empty() && s.url.starts_with("rtmp://") {
+        out.push("option rtmp_tcurl '${std.text.replace(freemix.types.rtmp_target(s.url), "'", "'\\''")}'\n")
+    }
     if tls_source(s.url) { out.push("option tls_verify 1\n") }
     if s.ca_file is .Some(file) { out.push("option ca_file '${std.text.replace(file, "'", "'\\''")}'\n") }
     match s.transport {
@@ -232,6 +239,8 @@ pub struct DirectCopy {
     script: Vec<u8> = []
     script_open: bool = true
     arrivals: Vec<DirectArrival> = []
+    /// The name of the server, while that is looked up and after. See `direct_name.blood`.
+    turn: Option<DirectTurn> = .None
 }
 
 /// The movie's part before `media_ns` was here at `at_ns` of the machine's steady clock.
@@ -275,6 +284,13 @@ pub fn DirectCopy.start(ffmpeg: str, source: DirectSource, move file: DirectFile
     if tls_source(source.url) && !probe_tls(ffmpeg)?.allows(source.url) {
         fail SinkError.Missing { what: tls_refusal(source.url) }
     }
+    if direct_question(source) is .Some(ask) {
+        let asked = freemix.process.Processes.start(ask) catch { error => fail SinkError.Process { error } }
+        return DirectCopy {
+            child: .Some(asked), file: move file, stall_ns: source.stall_ms * NS_PER_MS, moved_ns: std.sys.Clock.now(),
+            script_open: false, turn: .Some(DirectTurn { source: source.clone(), ffmpeg: move spec }),
+        }
+    }
     let child = freemix.process.Processes.start(spec) catch {
         freemix.process.ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => fail SinkError.Missing { what: "ffmpeg" },
         error => fail SinkError.Process { error },
@@ -314,6 +330,18 @@ pub fn DirectCopy.stop(mut c: DirectCopy) needs { freemix.process.Processes, std
     if (try freemix.process.Processes.stop(id, policy)).is_err() { c.abort(.Stopped) }
 }
 
+/// The child has ended by itself. True if another address of the same server is tried now.
+priv fn direct_ended(mut c: DirectCopy, id: u64, exit: freemix.process.ProcExit) -> bool
+    needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs } {
+    let _ = try freemix.process.Processes.release(id)
+    c.child = .None
+    let whole = exit == (.Code { code: 0 })
+    if !whole && direct_elsewhere(mut c) { return true }
+    let end: DirectEnd = if c.stopping { .Stopped } else if whole { .SourceEnded } else { .Exited }
+    c.file.close(end)
+    false
+}
+
 /// Moves at most `rounds` reads of 64 KiB into the file. True while the child
 /// exists. Then `status` is final.
 pub fn DirectCopy.pump(mut c: DirectCopy, rounds: u64) -> bool
@@ -321,6 +349,11 @@ pub fn DirectCopy.pump(mut c: DirectCopy, rounds: u64) -> bool
     let .Some(id) = c.child else { return false }
     if c.file.status.end is .Some(_) {
         direct_kill(mut c)
+        return c.child is .Some(_)
+    }
+    let asking = if c.turn is .Some(t) { t.asking } else { false }
+    if asking {
+        direct_ask(mut c, id)
         return c.child is .Some(_)
     }
     if (try direct_feed(mut c, id)).is_err() {
@@ -340,6 +373,7 @@ pub fn DirectCopy.pump(mut c: DirectCopy, rounds: u64) -> bool
         match got {
             .Moved { bytes } => {
                 c.moved_ns = now
+                direct_arrived(mut c)
                 let stored = c.file.append(buf[0..bytes])
                 for media_ns in std.mem.take(mut c.file.marks) {
                     if c.arrivals.len() < DIRECT_MARKS { c.arrivals.push(DirectArrival { media_ns, at_ns: now }) }
@@ -362,14 +396,8 @@ pub fn DirectCopy.pump(mut c: DirectCopy, rounds: u64) -> bool
             return c.child is .Some(_)
         }
     }
-    if closed && state.phase is .Exited { exit } {
-        let _ = try freemix.process.Processes.release(id)
-        c.child = .None
-        let end: DirectEnd = if c.stopping { .Stopped } else if exit == (.Code { code: 0 }) { .SourceEnded } else { .Exited }
-        c.file.close(end)
-        return false
-    }
+    if closed && state.phase is .Exited { exit } { return direct_ended(mut c, id, exit) }
     // While stopping, the process service has its own deadlines.
-    if !c.stopping && now - c.moved_ns >= c.stall_ns { c.abort(.Stalled) }
+    if !c.stopping && now - c.moved_ns >= c.stall_ns && !direct_elsewhere(mut c) { c.abort(.Stalled) }
     c.child is .Some(_)
 }

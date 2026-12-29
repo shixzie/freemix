@@ -199,13 +199,14 @@ priv fn graph_word(value: str, levels: u64) -> str {
 /// A playlist of several qualities needs the `movie` filter: it opens the chosen streams alone, where
 /// `concat` would download every quality. `listed` says that the address is one whatever its name. FFmpeg does not say
 /// what is in such a stream, so with `described` its first picture is, see `shown_tags`. `silent` says that
-/// it has no sound: the filter refuses a stream that is not there.
-priv fn url_script(spec: SourceSpec, listed: bool = false, described: bool = false, silent: bool = false) -> Option<str> {
+/// it has no sound: the filter refuses a stream that is not there. `at` is where the name of the server leads, or empty.
+priv fn url_script(spec: SourceSpec, listed: bool = false, described: bool = false, silent: bool = false, at: str = "") -> Option<str> {
     let .Url(url) = spec.input else { return .None }
     let .Some(allowed) = protocols(url, spec.web_proxy) else { return .None }
-    let address = full_url(relayed(url, spec.web_proxy), spec.access)
+    let address = full_url(if at.is_empty() { relayed(url, spec.web_proxy) } else { freemix.types.url_at(url, at) }, spec.access)
     let playlist = listed || is_playlist(url)
     let options = url_options(url, spec, allowed, playlist)
+    if !at.is_empty() && url.starts_with("rtmp://") { options.push(("rtmp_tcurl".clone(), freemix.types.rtmp_target(full_url(url, spec.access)))) }
     if playlist {
         let sound = spec.audio && !silent
         let list = "".clone()

@@ -252,13 +252,15 @@ priv fn check_direct_tls(desk: DirectDesk) needs { freemix.live_sink.Sinks } fai
 }
 
 /// A camera can send FFmpeg to any server, so the copier opens it through
-/// `stream_gate.blood` as the input's own decoder does, or not at all.
+/// `stream_gate.blood` as the input's own decoder does, or not at all. The
+/// name of an RTMP or SRT server is looked up and judged for each file.
 priv fn gate_direct(mut desk: DirectDesk, gate: StreamGate) fails { MediaError } {
     for row in mut desk.rows {
         let url = row.plan.from.url.clone()
         let way = gate.way(url)
         if way.is_none() && url.starts_with("rtsp") { fail input_error(row.plan.source.input, "direct recording needs the gate for web streams, which is not open") }
         row.plan.from.way = way.clone()
+        row.plan.from.name_judge = gate.judge(url)
     }
 }
 
@@ -366,6 +368,9 @@ priv fn direct_start(mut row: DirectRow, ffmpeg: str)
     // `gate_direct` gives the way. A plan without one never reached it, and FFmpeg would follow the camera anywhere.
     if row.plan.from.url.starts_with("rtsp") && row.plan.from.way.is_none() {
         fail freemix.live_sink.SinkError.InvalidSpec { detail: "a camera is recorded through the gate alone" }
+    }
+    if freemix.types.stream_name(row.plan.from.url).is_some() && row.plan.from.name_judge.is_none() {
+        fail freemix.live_sink.SinkError.InvalidSpec { detail: "nobody judges where the server's name leads" }
     }
     let path = row.plan.path.clone()
     if (try file_target(row.plan.path, false, row.take + 1)) is .Ok(.File { path: next, .. }) { path = next.clone() }

@@ -1,0 +1,104 @@
+namespace freemix.live_sink
+
+priv struct TurnKid { spec: str, script: str = "", out: Vec<u8>, code: u8, gone: bool = false }
+
+/// What was started and what each child was told. It launches nothing.
+priv service TurnBook {
+    fn started() -> Vec<str>
+    fn scripts() -> Vec<str>
+}
+
+/// The first child started gives the first answer, and so on. One without an answer never ends by itself.
+priv layer TurnKids(answers: Vec<(Vec<u8>, u8)>): freemix.process.Processes, TurnBook {
+    let kids: std.sync.Mutex<Vec<TurnKid>> = std.sync.Mutex.new([])
+    fn started() -> Vec<str> { kids.with { mut all => all.map { k => k.spec.clone() } } }
+    fn scripts() -> Vec<str> { kids.with { mut all => all.map { k => k.script.clone() } } }
+    fn start(spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } {
+        let line = "${spec.program} ${std.text.join(spec.args, " ")}"
+        kids.with { mut all =>
+            let at = all.len()
+            let (out, code): (Vec<u8>, u8) = if at < answers.len() { (answers[at].0.clone(), answers[at].1) } else { ([], 255) }
+            all.push(TurnKid { spec: line.clone(), out: move out, code })
+            all.len()
+        }
+    }
+    fn read(id: u64, _port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer fails { freemix.process.ProcError } {
+        let room = into.len()
+        let bytes = kids.with { mut all =>
+            let n = std.num.min<u64>(room, all[id - 1].out.len())
+            let data = all[id - 1].out[0..n].to_vec()
+            all[id - 1].out.consume(n)
+            data
+        }
+        for i in 0..bytes.len() { into[i] = bytes[i] }
+        if !bytes.is_empty() { .Moved { bytes: bytes.len() } } else if id <= answers.len() { .Closed } else { .Blocked }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } {
+        let code = kids.with { mut all => all[id - 1].code }
+        freemix.process.ProcStatus {
+            id, pid: 1, phase: if id <= answers.len() { .Exited { exit: .Code { code } } } else { .Running },
+            stdin_open: false, stdout_open: true, extra_open: false, stderr_bytes: 0,
+        }
+    }
+    fn stop(_id: u64, _policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } {}
+    fn write(id: u64, _port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer fails { freemix.process.ProcError } {
+        let text = std.text.from_utf8_lossy(bytes)
+        kids.with { mut all => all[id - 1].script.push(text) }
+        .Moved { bytes: bytes.len() }
+    }
+    fn close(_id: u64, _port: freemix.process.ProcPort) fails { freemix.process.ProcError } {}
+    fn wait(_id: u64, _writes: bool, _timeout_ms: u64) -> freemix.process.ProcReady fails { freemix.process.ProcError } { freemix.process.ProcReady {} }
+    fn stderr(_id: u64) -> freemix.process.StderrTail fails { freemix.process.ProcError } { freemix.process.StderrTail { bytes: [], dropped: 0 } }
+    fn release(id: u64) fails { freemix.process.ProcError } { kids.with { mut all => all[id - 1].gone = true } }
+    fn abort(id: u64) fails { freemix.process.ProcError } { kids.with { mut all => all[id - 1].gone = true } }
+}
+
+priv fn turn_run(path: str) -> DirectStatus
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs, Volume } fails { SinkError } {
+    let source = DirectSource { url: "rtmp://live.test/app/key", name_judge: .Some("/test/judge") }
+    let c = DirectCopy.start("ffmpeg", source, DirectFile.new(path, RecordPlan {})?)?
+    for _ in 0..50 { if !c.pump(2) { break } }
+    c.status()
+}
+
+test "hostile: a direct copy asks for the server's name first and opens only what was answered" {
+    let movie = direct_movie(3)?
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, DirectSpace(8_000_000_000) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        // The first address does not answer, the second has the stream.
+        provide { TurnKids([(b"203.0.113.5\n198.51.100.7\n".to_vec(), 0u8), ([], 1), (movie.clone(), 0)]) } {
+            let s = turn_run("/rec/a.mp4")?
+            assert s.end == .Some(.SourceEnded) && s.complete && s.pictures == 3
+            let (started, scripts) = (TurnBook.started(), TurnBook.scripts())
+            assert started.len() == 3 && started[0] == "/test/judge ${freemix.types.NAME_COMMAND} live.test"
+            for i in 1..3 { assert started[i].starts_with("ffmpeg ") && !started[i].contains("live.test") && !started[i].contains("203.0.113.5") }
+            assert scripts[1].contains("file 'rtmp://203.0.113.5/app/key'\noption rtmp_tcurl 'rtmp://live.test:1935/app'\n")
+            assert scripts[2].contains("file 'rtmp://198.51.100.7/app/key'\n")
+        }
+        // Refused, unknown, and words that are no address.
+        let n = 0u64
+        for (text, code) in [("", freemix.types.NAME_KEPT), ("", freemix.types.NAME_UNKNOWN), ("live.test\n", 0u8)] {
+            n += 1
+            provide { TurnKids([(std.bytes.of_str(text), code)]) } {
+                let s = turn_run("/rec/no${n}.mp4")?
+                assert s.end == .Some(.Exited) && s.pictures == 0 && TurnBook.started().len() == 1
+            }
+        }
+        // Media came from the first one. Its loss ends the file, as ever.
+        provide { TurnKids([(b"203.0.113.5\n198.51.100.7\n".to_vec(), 0u8), (movie[0..movie.len() - 1].to_vec(), 1)]) } {
+            let s = turn_run("/rec/b.mp4")?
+            assert s.end == .Some(.Exited) && s.pictures == 2 && TurnBook.started().len() == 2
+        }
+    }
+}
+
+test "direct ingest: a judge fits only a source whose name it is asked for" {
+    for (url, fits) in [("rtmp://live.test/a/b", true), ("srt://cam.test:9000", true), ("rtsp://cam.test/a", false), ("rtmps://live.test/a/b", false)] {
+        assert (try DirectSource { url: url.clone(), name_judge: .Some("/test/judge") }.check()).is_ok() == fits
+    }
+    provide { std.sys.Env.Empty } {
+        assert direct_question(DirectSource { url: "srt://10.0.0.8:9000", name_judge: .Some("/test/judge") }) is .None
+        assert direct_question(DirectSource { url: "srt://cam.test:9000" }) is .None
+        assert direct_question(DirectSource { url: "srt://cam.test:9000", name_judge: .Some("/test/judge") }) is .Some(_)
+    }
+}

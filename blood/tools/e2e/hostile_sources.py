@@ -145,6 +145,85 @@ check("a playlist that names httpproxy: gets a bare CONNECT line at most, never 
 print("NOTE httpproxy: lines that reached the other address: %d" % len(reached[seen:]))
 
 
+# ---- RTMP, SRT and plain TCP pass no gate. The daemon looks the name of their server up before each connection and judges it.
+class Rtmp:
+    """A server that lets FFmpeg say what it came for, and then hangs up."""
+    def __init__(self, where):
+        self.calls, self.targets, self.door = 0, [], socket.create_server((where, 0)); self.port = self.door.getsockname()[1]
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            link, _ = self.door.accept(); self.calls += 1
+            threading.Thread(target=self.serve, args=(link,), daemon=True).start()
+
+    def serve(self, link):
+        try:
+            with link, link.makefile("rb") as words:
+                link.settimeout(5)
+                first = words.read(1537); link.sendall(b"\3" + bytes(1536) + first[1:]); words.read(1536)
+                said = b""
+                while b"tcUrl" not in said or len(said.split(b"tcUrl", 1)[1]) < 200:
+                    more = words.read1(4096)
+                    if not more: break
+                    said += more
+                # The name of the field, a 2 for a text, its length in two bytes, the text.
+                rest = said.split(b"tcUrl", 1)[1]
+                self.targets.append(rest[3:3 + int.from_bytes(rest[1:3], "big")].decode())
+        except (OSError, IndexError, ValueError): pass
+
+
+class Tcp:
+    """Counts who calls."""
+    def __init__(self, where):
+        self.calls, self.door = 0, socket.create_server((where, 0)); self.port = self.door.getsockname()[1]
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True: link, _ = self.door.accept(); self.calls += 1; link.close()
+
+
+class Srt:
+    """Counts what comes by UDP."""
+    def __init__(self, where):
+        self.calls, self.door = 0, socket.socket(socket.AF_INET, socket.SOCK_DGRAM); self.door.bind((where, 0)); self.port = self.door.getsockname()[1]
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True: self.door.recvfrom(2000); self.calls += 1
+
+
+def leads(name):
+    try: return {row[4][0] for row in socket.getaddrinfo(name, 1)}
+    except OSError: return set()
+
+
+# Debian gives its own host name 127.0.1.1. `127.1` is no address to the daemon, and every system reads it as 127.0.0.1.
+near = [n for n in (socket.gethostname(), "x.localhost", "127.1") if leads(n) and all(a == "::1" or a.startswith("127.") for a in leads(n))]
+if not near: sys.exit("FAIL no name leads to this computer, so these rows cannot be tried")
+print("NOTE the name that leads to this computer: %s" % ("its host name" if near[0] == socket.gethostname() else near[0]))
+# A direct recording of the input beside it, which plain TCP cannot have.
+twin = lambda kind, name: ("--record-direct", "4=%s/%s-%s.mp4" % (WORK, kind, name)) if kind != "tcp" else ()
+SRT = " srt\n" in subprocess.run(["ffmpeg", "-v", "error", "-protocols"], capture_output=True, text=True).stdout.replace("\r", "")
+for kind, server, path in (("rtmp", Rtmp("0.0.0.0"), "/live/key"), ("srt", Srt("0.0.0.0"), ""), ("tcp", Tcp("0.0.0.0"), "")):
+    rows = ("an address in numbers opens %s on this computer" % kind, "a name that leads to this computer opens no %s there, and the log says so" % kind)
+    if kind == "srt" and not SRT: not_tried("this FFmpeg has no SRT", *rows); continue
+    # Without this row the silence of the next one would prove nothing.
+    state, log = play(kind + "-number", 9, url="%s://127.0.0.1:%d%s" % (kind, server.port, path), more=twin(kind, "number"))
+    check(rows[0], server.calls > 1, (state, server.calls, log[-500:]))
+    if kind == "rtmp": check("an RTMP server hears the address that the project names", set(server.targets) == {"rtmp://127.0.0.1:%d/live" % server.port}, server.targets)
+    seen = server.calls
+    state, log = play(kind + "-turned", 9, url="%s://%s:%d%s" % (kind, near[0], server.port, path), more=twin(kind, "turned"))
+    check(rows[1], server.calls == seen and state != "playing" and "leads to this computer" in log, (state, server.calls - seen, log[-500:]))
+    # A name of the studio's own network, where the machine has one. No row counts on it.
+    lan = [n for n in (socket.gethostname(), socket.gethostname() + ".local") if any("." in a and not a.startswith(("127.", "169.254.")) for a in leads(n))]
+    if kind != "rtmp" or not lan: continue
+    seen = len(server.targets)
+    state, log = play("rtmp-lan", 15, url="rtmp://%s:%d/live/key" % (lan[0], server.port))
+    check("a server that is named hears its name and not the address", server.targets[seen:] and set(server.targets[seen:]) == {"rtmp://%s:%d/live" % (lan[0], server.port)}, (state, server.targets[seen:][:3], log[-500:]))
+if not lan: print("NOTE no name leads to another address of this computer, so what a named server hears was tried by the package tests alone")
+
+
 # ---- RTSP. FFmpeg follows a redirect by itself, so it may see none.
 # With sound: the daemon ends a network stream that has none.
 subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25", "-f", "lavfi", "-i", "sine=r=48000", "-t", "60", "-c:v", "mpeg2video", "-g", "5", "-pix_fmt", "yuv420p", "-c:a", "mp2", "-f", "mpegts", WORK + "/film.ts"], check=True)

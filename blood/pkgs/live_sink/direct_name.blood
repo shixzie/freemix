@@ -1,0 +1,100 @@
+namespace freemix.live_sink
+
+// A direct copy of an `rtmp://` or `srt://` source that is given by its name. As in `name_turn.blood` of
+// `freemix.live_source`, a child of our own looks the name up for each copy, and FFmpeg gets one of the addresses that
+// may be opened.
+
+/// The question about the server's name, and what follows from its answer.
+priv struct DirectTurn {
+    source: DirectSource
+    /// How FFmpeg is started once there is an address. That stands in its script alone.
+    ffmpeg: freemix.process.ProcSpec
+    asking: bool = true
+    said: Vec<u8> = []
+    /// Addresses of the answer that were not tried. Nothing is left once media came.
+    places: Vec<str> = []
+}
+
+priv const DIRECT_ANSWER: u64 = 4_096
+
+/// The child that looks the name up; None where FFmpeg gets the address as it stands.
+priv fn direct_question(s: DirectSource) -> Option<freemix.process.ProcSpec> needs { std.sys.Env } {
+    let .Some(program) = s.name_judge else { return .None }
+    let .Some(name) = freemix.types.stream_name(s.url) else { return .None }
+    .Some(freemix.process.ProcSpec { program: program.clone(), args: [freemix.types.NAME_COMMAND, name], env: .Some(child_env()), stdout: true })
+}
+
+/// Starts FFmpeg for the next address. False when there is none, or FFmpeg cannot be started.
+priv fn direct_next(mut c: DirectCopy) -> bool needs { freemix.process.Processes, std.sys.Clock } {
+    let .Some(taken) = c.turn.take() else { return false }
+    let turn = taken
+    turn.asking = false
+    let place = turn.places.try_remove(0)
+    let script = if place is .Some(at) { direct_script(turn.source, at) } else { "" }
+    let started: Option<u64> = if script.is_empty() { .None } else { (try freemix.process.Processes.start(turn.ffmpeg)).ok() }
+    c.turn = .Some(move turn)
+    if started.is_none() { return false }
+    c.child = started
+    c.script = std.bytes.of_str(script)
+    c.script_open = true
+    c.moved_ns = std.sys.Clock.now()
+    true
+}
+
+/// Media has come, so whatever ends this copy now is no matter of the address.
+priv fn direct_arrived(mut c: DirectCopy) {
+    if c.turn.take() is .Some(taken) {
+        let turn = taken
+        turn.places = []
+        c.turn = .Some(move turn)
+    }
+}
+
+/// Moves the question on: the answer is read, and FFmpeg takes the child's place.
+priv fn direct_ask(mut c: DirectCopy, id: u64) needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let now = std.sys.Clock.now()
+    let .Some(taken) = c.turn.take() else { return }
+    let turn = taken
+    let (closed, broken) = (false, false)
+    loop {
+        match (try freemix.process.Processes.read(id, .Stdout, mut buf)) {
+            .Ok(.Moved { bytes }) => {
+                c.moved_ns = now
+                turn.said.push_bytes(buf[0..bytes])
+                if turn.said.len() > DIRECT_ANSWER { broken = true; break }
+            }
+            .Ok(.Blocked) => break,
+            .Ok(.Closed) => { closed = true; break }
+            .Err(_) => { broken = true; break }
+        }
+    }
+    let exit: Option<freemix.process.ProcExit> = match (try freemix.process.Processes.poll_once(id)) {
+        .Ok(state) => if closed && state.phase is .Exited { exit } { .Some(exit) } else { .None },
+        .Err(_) => {
+            broken = true
+            .None
+        }
+    }
+    if exit == .Some(.Code { code: 0 }) { turn.places = freemix.types.read_addresses(std.text.from_utf8_lossy(turn.said.view_of())) }
+    if exit.is_some() { turn.said = [] }
+    c.turn = .Some(move turn)
+    if broken { c.abort(.Exited); return }
+    if exit.is_none() {
+        if !c.stopping && now - c.moved_ns >= c.stall_ns { c.abort(.Stalled) }
+        return
+    }
+    let _ = try freemix.process.Processes.release(id)
+    c.child = .None
+    if c.stopping { c.file.close(.Stopped); return }
+    if !direct_next(mut c) { c.file.close(.Exited) }
+}
+
+/// Whether the copy goes on with another address after its FFmpeg failed before it sent anything.
+priv fn direct_elsewhere(mut c: DirectCopy) -> bool needs { freemix.process.Processes, std.sys.Clock } {
+    if c.stopping || !(c.turn is .Some(t) && !t.places.is_empty()) { return false }
+    direct_kill(mut c)
+    // The system would not end it yet: that is the caller's to see to.
+    if c.child.is_some() { return false }
+    direct_next(mut c)
+}

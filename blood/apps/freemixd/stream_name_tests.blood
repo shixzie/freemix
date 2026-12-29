@@ -1,0 +1,82 @@
+namespace freemixd_main
+
+/// Lets `live.test` lead there, and says what the judge makes of it.
+priv fn judged_as(answers: Vec<str>) -> str needs { std.sys.Dns, std.sys.DnsTable } {
+    std.sys.DnsTable.set("live.test", answers)
+    let (found, kept) = judged_addresses("live.test")
+    if kept { found.push("refused") }
+    std.text.join(found, " ")
+}
+
+test "hostile: a name may lead to a private network, and never to this computer or its link" {
+    provide { std.sys.Dns.Memory } {
+        for near in ["127.0.0.1", "127.8.9.1", "0.0.0.0", "169.254.169.254", "::1", "::", "fe80::1", "::ffff:127.0.0.1"] {
+            assert judged_as([near.clone()]) == "refused"
+            // Another answer beside it is still good.
+            assert judged_as([near.clone(), "203.0.113.5"]) == "203.0.113.5 refused"
+        }
+        assert judged_as(["192.168.1.20", "2001:db8::5", "192.168.1.20"]) == "192.168.1.20 2001:db8::5"
+    }
+}
+
+test "hostile: a name that turns between two connections is judged by its answer of that moment" {
+    provide { std.sys.Dns.Memory } {
+        assert judged_as(["203.0.113.5"]) == "203.0.113.5"
+        assert judged_as(["127.0.0.1"]) == "refused"
+    }
+}
+
+test "hostile: look-up-stream says in its exit status why there is no address" {
+    provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("live.test", ["203.0.113.5", "2001:db8::5"])
+        std.sys.DnsTable.set("turned.test", ["127.0.0.1"])
+        let command = freemix.types.NAME_COMMAND.clone()
+        assert stream_name_command([command.clone(), "live.test"]) == .Some(0)
+        let printed = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert printed == "203.0.113.5\n2001:db8::5\n"
+        assert stream_name_command([command.clone(), "turned.test"]) == .Some(freemix.types.NAME_KEPT)
+        for odd in ["nobody.test", "", "live.test:80", "[live.test]", "[x", "live.test/x", "a b"] {
+            assert stream_name_command([command.clone(), odd.clone()]) == .Some(freemix.types.NAME_UNKNOWN)
+        }
+        assert stream_name_command([command.clone()]) == .Some(2) && stream_name_command([command, "a", "b"]) == .Some(2)
+        assert stream_name_command([]) is .None && stream_name_command(["serve", "live.test"]) is .None
+    }
+}
+
+priv fn name_gate() -> StreamGate {
+    let gate = dg_gate()
+    gate.program = "/test/freemixd"
+    gate
+}
+
+test "hostile: an RTMP, SRT or TCP input that is given by its name is opened with a judge" {
+    provide { ReelHost } { provide { freemix.live_source.Sources.Ffmpeg } {
+        let p = reel_project()?
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        live.roster.gate = name_gate()
+        for (url, judged) in [("rtmp://live.test/app/key", true), ("srt://cam.test:9000", true), ("tcp://enc.test:5000", true), ("srt://127.0.0.1:9000", false), ("rtmps://live.test/app/key", false), ("rtsp://cam.test/a", false)] {
+            open_network(mut live, show.inputs[0].id, freemix.model.NetworkStreamConfig { url: url.clone() }, false, native_canvas(p)?)?
+            let last = live.feeds.len() - 1
+            let program = if live.feeds[last].sound.network is .Some(spec) { spec.name_judge.clone() } else { .Some("no address") }
+            assert program.is_some() == judged && (program ?? "/test/freemixd") == "/test/freemixd"
+            close_feed(mut live.feeds[last])
+        }
+    } }
+}
+
+test "hostile: a direct recording asks for its server's name, and without a judge starts nothing" {
+    let p = dg_project()?
+    p.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "rtmp://live.test/app/key" } }
+    let show = freemix.engine.from_project(p)?
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+        for gated in [true, false] {
+            let said: std.sync.Mutex<str> = std.sync.Mutex.new("")
+            let ended = try dg_story(p, show, said, gated)
+            let heard = std.sync.Mutex.into_inner(move said)
+            // Neither FFmpeg nor the key in the path is there yet.
+            if gated { assert ended? is .None && heard == "arg ${freemix.types.NAME_COMMAND}\narg live.test\n" }
+            else { assert ended? == .Some("copier_start") && heard.is_empty() }
+        }
+    }
+}
