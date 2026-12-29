@@ -135,6 +135,10 @@ priv fn add_track_codecs(mut args: Vec<str>, t: SinkTracks, audio_kbps: u64, pcm
         let track = t.tracks[i]
         let n = i + 1
         add(mut args, ["-filter:a:${n}", track_filter(first, track.channels, t.codec)])
+        // The `target` in a private preset asks for two channels (see `preset_text`), so a track names its own.
+        if t.codec != .Pcm24 && surround_layout(track.channels) is .Some(layout) {
+            add(mut args, ["-channel_layout:a:${n}", layout])
+        }
         match t.codec {
             .Aac => add(mut args, ["-c:a:${n}", "aac", "-b:a:${n}", "${track_kbps(track.channels, audio_kbps)}k"])
             .Pcm24 => add(mut args, ["-c:a:${n}", "pcm_s24le"])
