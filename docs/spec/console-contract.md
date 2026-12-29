@@ -281,8 +281,8 @@ Unless a section says otherwise: no question is asked before an action, the gate
   channel that cuts plays in and out by itself.
 - **Turning round:** taking the same input while it goes off, or off while it comes on,
   goes on from the picture that is seen. A wipe or another motion goes back over its own
-  steps, a fade starts at the opacity of now, and a title goes back over its own poses
-  while its credit rolls run on. A title that is at rest, as one without a way out, stays whole.
+  steps. A fade starts at the opacity of now and takes the whole length of the channel from
+  there. A title goes back over its own poses while its credit rolls run on. A title that is at rest, as one without a way out, stays whole.
   Another input comes in from the beginning, and a channel that is set to cut meanwhile cuts.
 - **What cuts:** scripts, cues, saved shortcuts and triggers, and the title desk's take and
   off, whatever the channel is set up with. An overlay of several mixes at once
