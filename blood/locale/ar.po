@@ -9411,6 +9411,14 @@ msgctxt "cli.87221fc423d4"
 msgid "Update FFmpeg if greens and reds of such a stream look wrong. Everything else is unaffected."
 msgstr "حدِّث FFmpeg إذا بدت درجات الأخضر والأحمر في مثل هذا البث خاطئة. لا يتأثر أي شيء آخر."
 
+msgctxt "cli.c2944320d1c7"
+msgid "FFmpeg {a} does not play playlists (HLS) whose sound is MP2; the versions 7.1.4 and 7.1.5 have this fault"
+msgstr "لا يشغّل FFmpeg {a} قوائم التشغيل (HLS) التي صوتها MP2؛ وهذا عيب في الإصدارين 7.1.4 و7.1.5"
+
+msgctxt "cli.2a750471a09d"
+msgid "Install a newer FFmpeg, or have the sender encode the sound as AAC. Everything else is unaffected."
+msgstr "ثبِّت إصدارًا أحدث من FFmpeg، أو اجعل المرسل يرمّز الصوت بصيغة AAC. لا يتأثر أي شيء آخر."
+
 msgctxt "cli.9bf034df2a1a"
 msgid "FFmpeg encodes picture and sound"
 msgstr "يرمّز FFmpeg الصورة والصوت"
