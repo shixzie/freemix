@@ -141,6 +141,9 @@ pub struct ApiPaceProblem {
     @std.Json(flatten: true) pub problem: http.ProblemDetails
     /// `resource_exhausted`, as on a control session.
     pub code: str
+    /// Always `not_done`: the request may be sent again.
+    pub outcome: str
+    pub retryable: bool
     pub retry_after_ms: u64
 }
 
@@ -150,7 +153,7 @@ pub fn api_pace_answer(path: str, act: ApiAct, wait_ms: u64) -> http.Response {
         http.Response.text(429, "Error: ${words}").with_content_type("text/plain; charset=utf-8")
     } else {
         http.Response.problem_json(429, ApiPaceProblem {
-            problem: http.ProblemDetails { title: "Too Many Requests", status: .Some(429), detail: words }, code: "resource_exhausted", retry_after_ms: wait_ms,
+            problem: http.ProblemDetails { title: "Too Many Requests", status: .Some(429), detail: words }, code: "resource_exhausted", outcome: "not_done", retryable: true, retry_after_ms: wait_ms,
         })
     }
     // The header knows whole seconds only.

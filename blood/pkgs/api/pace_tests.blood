@@ -108,6 +108,7 @@ test "api pace: a refusal has its code, its reason and its wait in the form of e
     let said = std.json.decode<ApiPaceProblem>(response_body(typed))?
     std.test.assert_eq("code", said.code, "resource_exhausted")
     std.test.assert_eq("wait", said.retry_after_ms, 10)
+    std.test.assert_eq("nothing was done, and it may come again", (said.outcome, said.retryable), ("not_done", true))
     std.test.assert_eq("detail", said.problem.detail, "too many commands: a client may send 100 commands a second, and as many again that stop or end something; nothing was changed; send it again in 10 ms")
     let vmix = api_pace_answer("/vmix", .Ends, 1_001)
     std.test.assert_eq("vMix status", vmix.status, 429)

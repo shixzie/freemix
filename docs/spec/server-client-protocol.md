@@ -6156,7 +6156,8 @@ three seconds. What stops or ends something is counted apart and has an allowanc
 of the same size: other commands never use up a stop. One more of either kind is
 answered `429` with `Retry-After` in whole seconds and changes nothing, now or
 later. The routes with a path under `/api` answer it as `application/problem+json`
-with `code` `resource_exhausted`, a `detail` in words and `retry_after_ms`; `/api`
+with `code` `resource_exhausted`, a `detail` in words, `outcome` `not_done`,
+`retryable` true and `retry_after_ms`; `/api`
 and `/vmix` themselves answer `Error: ` and the words. The request may be sent
 again with the same `idempotency_key`.
 
