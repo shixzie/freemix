@@ -301,8 +301,11 @@ test "admission: only the admitted input gets a reader, and a revocation ends on
     }
 }
 
+priv fn at_key_login(address: str, allow: bool) -> NetworkSecret {
+    NetworkSecret { name: "cam-1", address: address.clone(), access: freemix.live_source.Access { checks: freemix.types.TlsChecks {}, key: .Some("PLANTED"), allow_unchecked: allow } }
+}
+
 test "tls login: an admitted input whose login would go to a server that FFmpeg cannot check is refused with the way out" {
-    let id = |address: str, allow: bool| -> NetworkSecret { NetworkSecret { name: "cam-1", address: address.clone(), access: freemix.live_source.Access { checks: freemix.types.TlsChecks {}, key: .Some("PLANTED"), allow_unchecked: allow } } }
     provide { AdmitRig } {
         at_disk()?
         for (address, allow, checks, state) in [
@@ -310,7 +313,7 @@ test "tls login: an admitted input whose login would go to a server that FFmpeg 
             ("rtmps://cam.test", false, freemix.types.TlsChecks {}, "failed"), ("rtmps://10.0.0.5", false, freemix.types.TlsChecks { names: true, addresses: true }, "ready")
         ] {
             let source = freemix.protocol.AdmissionSource.Network { endpoint: "${address}/app", login: "cam-1", listener: false, retries: 0 }
-            let found = try resolve_admission("Cam", source, [], [id(address, allow)], AT_SHOW, false, checks)
+            let found = try resolve_admission("Cam", source, [], [at_key_login(address, allow)], AT_SHOW, false, checks)
             std.test.assert_eq("${address} ${allow} ${checks}", if found is .Err(e) { assert e == .Unchecked; "failed" } else { "ready" }, state)
         }
         assert admission_fault_text(.Unchecked).contains("allow it in a login's file")

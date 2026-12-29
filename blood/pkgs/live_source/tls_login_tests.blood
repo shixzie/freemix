@@ -64,7 +64,7 @@ test "tls login: the last word of an rtmps address may be a key, so it goes only
     ] {
         std.test.assert_eq("${url} ${checks}", opens(url, Access { checks }), (first, true))
         // Who names no login has not said what FFmpeg checks either.
-        let bare = SourceSpec { input: .Url(url), video: .Some(SMALL), audio: true }
+        let bare = SourceSpec { input: .Url(url.clone()), video: .Some(SMALL), audio: true }
         std.test.assert_eq("${url}, not told", (try check_spec(bare)).is_ok(), !(url.starts_with("rtmps://") && url.contains("/word")))
     }
 }

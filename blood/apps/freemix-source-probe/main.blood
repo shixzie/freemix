@@ -157,7 +157,8 @@ priv fn play(p: Plan) needs { freemix.live_source.Sources, std.sys.Clock, std.sy
 pub fn main() -> u8 needs { std.sys.Host } {
     let .Some(p) = plan(std.os.args()) else { say(USAGE); return 2 }
     provide { std.os.Libc, std.sys.ProcSys, freemix.process.SpawnDirSys, freemix.live_source.FileBirths.System } { provide { freemix.process.Processes.Posix } { provide { freemix.live_source.Sources.Ffmpeg } {
-        if p.spec.input is .Url(url) && freemix.types.over_tls(url) {
+        let secure = p.spec.input is .Url(url) && freemix.types.over_tls(url)
+        if secure {
             let access = p.spec.access.clone() ?? freemix.live_source.Access { checks: freemix.types.TlsChecks {} }
             access.checks = freemix.live_sink.probe_tls("ffmpeg") catch { _ => freemix.types.TlsChecks {} }
             p.spec.access = .Some(move access)

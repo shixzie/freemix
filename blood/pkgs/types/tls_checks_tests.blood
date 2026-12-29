@@ -60,6 +60,8 @@ test "tls verify: an OpenSSL FFmpeg is trusted with an address from 9.0 on, and 
     }
 }
 
+priv fn shown_part(url: str, r: Option<(u64, u64)>) -> str { if r is .Some(x) { url[x.0..x.1].clone() } else { "".clone() } }
+
 test "address secrets: a login before the host, a query and the last word of an RTMP address are found, and nothing else" {
     let rows: Vec<(str, str, str)> = [
         ("rtsp://u:p@h/a", "u:p", ""), ("https://u@v:w@h", "u@v:w", ""), ("https://h/a@b", "", ""), ("https://h?x=a@b", "", "")
@@ -68,8 +70,7 @@ test "address secrets: a login before the host, a query and the last word of an 
     ]
     for (url, login, key) in rows {
         let at = std.text.find(url, "://") ?? url.len()
-        let shown = |r: Option<(u64, u64)>| -> str { if r is .Some(x) { url[x.0..x.1].clone() } else { "".clone() } }
-        std.test.assert_eq(url, [shown(address_login(url, at)), shown(address_key(url, at))].to_vec(), [login.clone(), key.clone()].to_vec())
+        std.test.assert_eq(url, [shown_part(url, address_login(url, at)), shown_part(url, address_key(url, at))].to_vec(), [login.clone(), key.clone()].to_vec())
         assert holds_login(url) == (!login.is_empty() || !key.is_empty() || url.contains("?"))
     }
 }
