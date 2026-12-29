@@ -162,7 +162,7 @@ token can do everything in the table, the operator token also what needs the vie
 | read title texts, scenes, grades, cue lists | `graphics-read` | admin; operator for `titles.takeable`, `sets.live` and `sets.cameras` |
 | cut, fade, overlays, titles on and off air | `switch` | operator |
 | change inputs, scenes, titles, playlists, routes, shortcuts, scripts, production clocks, fader groups | `edit` | admin |
-| change microphone groups, sound processing, intercom channels, the output patch | `edit` | operator |
+| change microphone groups, sound processing, intercom channels, the channels of a strip, the output patch | `edit` and `audio` | operator |
 | play and position clips, turn slides, move cameras | `media` | operator; admin to draw on the picture |
 | faders, mutes, buses, talkback | `audio` | operator |
 | plugin settings | `plugins` | operator |
@@ -179,7 +179,7 @@ token can do everything in the table, the operator token also what needs the vie
 | list paired devices, revoke them | `pairing` | admin |
 
 What an agent changes must not make the show do, at once, at a time, at an event or at anybody's later press, what its launch does
-not grant. So beside the grant of the method it needs the grant of each action; otherwise nothing is saved, and the refusal names
+not grant. So beside the grant of the method it needs the grant of each action; otherwise nothing is changed, and the refusal names
 the step and the grant:
 
 | What it changes | Grant beside its own |
@@ -189,7 +189,8 @@ the step and the grant:
 | start times of the playlist, the timecode or zone rules that they go by | `automation` |
 | trigger rules, a button with a shortcut, a cue that goes on by itself, the order of cues or rules | `automation` |
 | what a mix, an output, a display or an overlay's output shows; that Program goes back after a replay | `switch` |
-| which fader group a strip is in | `audio` |
+| which fader group a strip is in, and everything else that is heard at once | `audio` |
+| that an input is paused, which holds its picture also on air | `switch` |
 | a control of a surface or a key of a console | that of its action; no grant allows vMix functions |
 | what a surface may reach | the same as its access; for `operator` `audio`, `replay`, `switch` and `automation` |
 | that a caller's telephone keys set off trigger rules | `automation` |
@@ -202,6 +203,12 @@ other wrote. An agent replaces or removes a script only if its launch names it.
 `history` takes the newest step back, whoever made it. If that step would bring back something that the agent could not save by
 itself, such as a cue with a stream start or the text of a script, it is refused. So an agent cannot undo its own harmless edit
 while such a step of yours lies on top of it, nor the cue or the script that it just added, without `automation` or `script:ID`.
+To take back a cue that an agent just added, undo it yourself. Do not give the agent `automation` for that alone: that grant fires
+every cue and shortcut of the show.
+
+The grants are checked in `freemix-cli`, so update it together with `freemixd`. The show opens no agent's session for a program
+that does not know its rules: `agent_outdated`. The same holds for a program of your own that signs in with an agent key: it says
+`grants_level` in its handshake, and then has to check the grants itself. An access token is a person's and needs none of this.
 
 Two things stay possible, and you decide them with your own settings. An agent can cause the event that an armed trigger rule waits
 for, for example by playing a clip to its end: the rule then fires what you armed. And a step that you put into a shortcut or a cue

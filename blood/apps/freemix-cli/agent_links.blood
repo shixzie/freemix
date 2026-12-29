@@ -104,7 +104,7 @@ priv fn agent_dial(access: AgentAccess, role: freemix.protocol.Role, token: str,
     -> (AgentLink, freemix.protocol.SnapshotMessage)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { AgentError } {
     let addr = remote_address(access.endpoint) catch { _ => fail agent_error("endpoint", "A loopback control endpoint is required.") }
-    let (raw, wire, snapshot) = remote_open(addr, access.timeout_ms, token, role, [token.clone(), owner.clone()], repeats) catch { e => fail agent_role_error(e, role) }
+    let (raw, wire, snapshot) = remote_open(addr, access.timeout_ms, token, role, [token.clone(), owner.clone()], repeats, .Some(freemix.protocol.AGENT_GRANTS_LEVEL)) catch { e => fail agent_role_error(e, role) }
     (AgentLink { raw, role, wire: move wire, credit: LINK_BURST * 1_000, paced_ms: remote_now() }, snapshot)
 }
 

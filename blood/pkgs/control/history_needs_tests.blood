@@ -46,6 +46,8 @@ test "history needs: each step names the grants of what it brings back" {
         (.DisableLogicalOutput { slot: 1 }, "switch"), (.SetFadeToBlackOutput { output: freemix.types.OutputId { value: 1 }, affected: false }, "switch"),
         (.StripGroup { group: 1, change: .Delete }, "audio"), (.StripGroup { group: 1, change: .Name { name: "Choir" } }, ""),
         (.SetReplaySettings { settings: freemix.model.ReplaySettings { auto_return_frames: .Some(5) } }, "record switch"),
+        (.SetInputChannelMap { input: one, map: .None }, "audio"), (.SetAudioPatch { patch: .None }, "audio"),
+        (.SetInputLifecycle { edit: .SetPaused { input: one, paused: true } }, "switch"), (.SetInputLifecycle { edit: .SetClosed { input: one, closed: false } }, ""),
         (.RemoveStream { target: 1 }, "stream"), (.RenameInput { input: one, name: "Left" }, ""),
         // Never in the history, and so unknown here.
         (.SetMasterMute { muted: true }, "none"),

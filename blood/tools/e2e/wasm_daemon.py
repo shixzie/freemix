@@ -110,13 +110,15 @@ class Show(Daemon):
 
 class Session:
     """A control session by hand, which can write what no client of ours would."""
-    def __init__(self, show, token, role="Operator"):
+    def __init__(self, show, token, role="Operator", level=1):
         self.link = socket.create_connection(("127.0.0.1", show.control), 10)
         self.link.settimeout(10)
         self.text = self.link.makefile("rw", encoding="utf-8", newline="\n")
         self.batches, self.results = [], []
         self.text.write("Bearer " + token + "\n")
-        self.say("Handshake", {"protocol": VERSION, "build": "e2e", "client_type": "Cli", "desired_role": role, "resume_cursor": None})
+        hello = {"protocol": VERSION, "build": "e2e", "client_type": "Cli", "desired_role": role, "resume_cursor": None}
+        # An agent's program says which grant rules it applies. A person's never does.
+        self.say("Handshake", dict(hello, grants_level=level) if level and token.startswith("fmagent1_") else hello)
         self.read(lambda: self.snapshot)
 
     snapshot = False
@@ -131,6 +133,7 @@ class Session:
             line = self.text.readline()
             expect(line and time.monotonic() < end, "a session ended: %s" % line[:300])
             if line.startswith('{"kind":"command_result"'): self.results.append(json.loads(line)["result"])
+            if "HandshakeResponse" in line[:60]: expect('"Rejected"' not in line, "a session was refused: " + line[:900])
             if "DurableEventBatch" in line[:60]: self.batches.append(json.loads(line))
             if "Snapshot" in line[:60]: self.snapshot = True
             expect(not line.startswith('{"Server":{"0":{"Error"'), "the daemon refused a line: " + line[:400])
@@ -180,6 +183,9 @@ def actors(show):
         for client in (session, watch): expect(client.named(at) == [truth], "the event of %s names %s" % (truth, client.batches[-1:]))
         expect(session.cut(name) == at, "a retry was applied again")
         expect(journal_names(show, name) == [{"person": "peer", "agent": "agent"}[truth]], "the journal of %s: %s" % (truth, journal_names(show, name)))
+    # A program that does not apply the grant rules of this daemon is told so, and gets no session.
+    try: Session(show, key, level=0); raise AssertionError
+    except Failed as why: expect("agent_outdated" in str(why) and "update it" in str(why), "an old agent program: %s" % why)
     # The same key of a client is another command for another principal.
     first = agent.cut("shared")
     second = person.cut("shared")

@@ -57,6 +57,8 @@ pub struct CliFailure {
     pub unreadable: Option<str> = .None
     /// The daemon knows no such token. Nothing was sent.
     pub token_refused: bool = false
+    /// The daemon has rules about agents that this program does not apply. Nothing was sent.
+    pub agent_outdated: bool = false
 }
 
 pub fn CliFailure.domain(message: str) -> CliFailure {

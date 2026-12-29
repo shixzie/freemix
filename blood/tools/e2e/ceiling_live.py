@@ -117,7 +117,7 @@ class Show:
             else:
                 self.calls += 1
                 guards = dict(project=show["project"], log=show["log"], revision=show["revision"], retryKey="live-%d" % self.calls)
-                r = self.call(method, dict(args, **guards), "--grant", "audio" if method.startswith("mixer.") else "edit")
+                r = self.call(method, dict(args, **guards), "--grant", "audio" if method.startswith("mixer.") else "edit,audio")
             if r.returncode == 0:
                 break
         check("%s: agent %s" % (self.name, method), r.returncode == 0, r.stderr.strip()[-300:])

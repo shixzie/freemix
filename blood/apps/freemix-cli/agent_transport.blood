@@ -24,6 +24,9 @@ priv fn agent_link_error(fault: CliFailure) -> AgentError {
     if fault.token_refused {
         return agent_error("token_refused", "The daemon knows no agent key for this token. Use its operator, viewer or admin token, or the agent key that 'freemix-cli agent key' prints for one. The token of a paired browser is a person's and has no agent key.")
     }
+    if fault.agent_outdated {
+        return agent_error("agent_outdated", "This freemix-cli is older than the daemon and does not apply its rules about agents' grants. Nothing was sent. The operator must update it.")
+    }
     if fault.role_denied { return agent_error("permission_denied", "The token does not grant this method's role.") }
     if fault.retry_after_ms.is_some() {
         return AgentError { code: "session_limit", retryable: true,

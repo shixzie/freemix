@@ -108,7 +108,10 @@ priv fn command_needs(show: freemix.engine.ShowState, command: freemix.engine.En
         | .SetLogicalOutputAudio { .. } | .DisableLogicalOutput { .. } | .SetDisplayOutput { .. } | .SetFadeToBlackOutput { .. }
         | .OverlayDesk { .. } | .OverlayQueue { .. } => need(mut out, "switch"),
         .StripGroup { change, .. } => { if !(change is .Name { .. }) { need(mut out, "audio") } },
-        .SetOutputCeilings { .. } => need(mut out, "audio"),
+        .SetOutputCeilings { .. } | .SetInputChannelMap { .. } | .SetMicAutomix { .. } | .StripDsp { .. } | .BusDsp { .. }
+        | .SetAudioPatch { .. } | .Intercom { .. } => need(mut out, "audio"),
+        // A pause holds the picture, also on air.
+        .SetInputLifecycle { edit } => { if edit is .SetPaused { .. } { need(mut out, "switch") } },
         .SetInputPlugins { .. } => need(mut out, "plugins"),
         .SetLiveLan { .. } | .AddStream { .. } | .RemoveStream { .. } => need(mut out, "stream"),
         .SetReplaySettings { settings } => {
@@ -119,13 +122,13 @@ priv fn command_needs(show: freemix.engine.ShowState, command: freemix.engine.En
 
         // Agents make these with `edit` alone.
         .SceneLifecycle { .. } | .RenameInput { .. } | .ReorderInputs { .. } | .AddInput { .. } | .Catalogue { .. } | .RemoveInput { .. }
-        | .SetInputLifecycle { .. } | .SetInputVideoDelay { .. } | .SetInputChannelMap { .. } | .SetMicAutomix { .. } | .SetMediaPlayback { .. }
+        | .SetInputVideoDelay { .. } | .SetMediaPlayback { .. }
         | .SetMultiview { .. } | .EditSceneLayer { .. } | .AddSceneLayer { .. } | .UpdateSceneLayer { .. } | .RemoveSceneLayer { .. }
         | .SetSceneFlatten { .. } | .SetSceneReference { .. } | .SetSceneAnimation { .. } | .SetVirtualSet { .. } | .SetTitleAnimation { .. }
         | .Grade { .. } | .AddTitle { .. } | .CreateDesignedTitle { .. } | .PutTitleDesign { .. } | .ConfigureStinger { .. } | .RemoveStinger { .. }
         | .ConfigureOverlayTransition { .. } | .ConfigureOverlayAppearance { .. } | .SetFadeToBlackCurve { .. } | .SetFadeToBlackOutputDuration { .. }
-        | .SetProjectGuides { .. } | .RemoveShortcut { .. } | .StripDsp { .. } | .BusDsp { .. } | .EditMediaList { .. } | .SetAudioPatch { .. }
-        | .Intercom { .. } | .SetAuxBus { change: .Name { .. }, .. } | .SetShowName { .. } => {},
+        | .SetProjectGuides { .. } | .RemoveShortcut { .. } | .EditMediaList { .. }
+        | .SetAuxBus { change: .Name { .. }, .. } | .SetShowName { .. } => {},
         _ => need(mut out, NEEDS_NO_GRANT),
     }
     // Nobody has a launch like that, and the record has a limit.

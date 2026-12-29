@@ -164,6 +164,8 @@ pub struct HandshakeRequest {
     pub resume_cursor: Option<ResumeCursor>,
     /// This session sends changes again that were first sent after this mark.
     @std.Json(omit_empty: true) pub repeats_from: Option<ReceiptMark> = .None,
+    /// Only from an agent's program: the rules about launch grants that it applies, as `AGENT_GRANTS_LEVEL`.
+    @std.Json(omit_empty: true) pub grants_level: Option<u64> = .None,
 }
 
 /// How many receipts the daemon had given when it wrote this down, and for which session. A client keeps the mark before

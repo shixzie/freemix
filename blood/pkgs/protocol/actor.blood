@@ -135,3 +135,13 @@ pub fn agent_key(token: str) -> str {
 pub fn is_agent_key(token: str) -> bool {
     token.len() == AGENT_KEY_HEAD.len() + 64 && token.starts_with(AGENT_KEY_HEAD) && std.enc.is_lower_hex(token[AGENT_KEY_HEAD.len()..])
 }
+
+/// The daemon knows no launch and its grants: the agent's own program checks them. Raise this number with each new rule
+/// there, and a program that does not know the rule can no longer sign in as an agent.
+pub const AGENT_GRANTS_LEVEL: u64 = 1
+
+/// Why this session may not open. A person's session never says a level.
+pub fn agent_outdated(principal: u64, level: Option<u64>) -> Option<StructuredError> {
+    if !(principal_actor(principal) is .Agent) || (level ?? 0) >= AGENT_GRANTS_LEVEL { return .None }
+    .Some(StructuredError.new("agent_outdated", "this agent program is older than the server and does not apply its grant rules: update it", false))
+}

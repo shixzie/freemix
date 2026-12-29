@@ -19,7 +19,7 @@ priv const MCP_REPORTS: u64 = 16
 priv const MCP_REPORT_BYTES: u64 = 262144
 
 /// Every code an agent can be given, with what to do about it.
-priv const MCP_ERROR_CODES: [(str, str); 56] = [
+priv const MCP_ERROR_CODES: [(str, str); 57] = [
     ("outcome_unknown", "The change may or may not have been made; reason says what kept the daemon from telling, if anything did. receipt_gone: more changes came after it than the daemon keeps receipts for, and it was not made again. Read the state before anything else. Never repeat it with a new retryKey."),
     ("revision_conflict", "The show changed since you read it. Read it again and plan again; currentRevision is the revision now."),
     ("conflict", "The change does not fit the current state, or its retryKey was used before with other arguments."),
@@ -52,6 +52,7 @@ priv const MCP_ERROR_CODES: [(str, str); 56] = [
     ("connection_failed", "The control session failed before a change was sent."),
     ("credential", "The launching process has no access token. The operator must set it."),
     ("token_refused", "The daemon knows no agent key for the token of the launching process. A paired browser's token has none."),
+    ("agent_outdated", "This freemix-cli is older than the daemon and does not apply its rules about agents' grants. Nothing was sent. The operator must update it."),
     ("endpoint", "The launch option --control is not usable."),
     ("refused", "The daemon refused for another reason."),
     ("unsupported_protocol_version", "This freemix-cli speaks the protocol version in expected, the daemon the one in found. The operator must install both from the same release."),
@@ -109,7 +110,8 @@ project, the daemon or the access token. Only the operator can start it again wi
   scripts: a script step runs only if the launch names it with `script:ID`.
 - What you change needs the grant of each action that the show then does: at once, at a time, at an event or at anybody's later
   press. That holds for shortcuts, cues, scripts, the playlist, buttons, trigger rules, keys, and what a mix or an output shows.
-  The refusal names the step and the grant, and nothing is saved.
+  Wiring, sound processing and microphone groups need `audio` beside `edit`, for they are heard at once.
+  The refusal names the step and the grant, and nothing is changed.
 - `--grant script:ID` allows a number, whatever stands there: running, stopping, replacing and removing that one script, also as
   another launch wrote it. A new script needs an ID that is new.
 - `history` undoes and redoes anybody's edits, but brings back nothing that this launch could not save by itself.

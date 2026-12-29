@@ -224,6 +224,26 @@ test "handshake timeout sweep expires and removes stuck sessions" {
     assert core.metrics.sessions_closed_total == 1
 }
 
+test "handshake rejects an agent's program that does not say the present grant rules, and never a person's" {
+    let agent = freemix.protocol.agent_principal(7)
+    for (principal, level, fine) in [(7u64, Option<u64>.None, true), (agent, .None, false), (agent, .Some(freemix.protocol.AGENT_GRANTS_LEVEL - 1), false),
+        (agent, .Some(freemix.protocol.AGENT_GRANTS_LEVEL), true)] {
+        let core = ready_core(test_config())?
+        let admission = admit_session(mut core, .Some(RoleGrant { principal_id: principal, max_role: .Operator }), 0)?
+        let index = find_session_index(core, admission.session_id) ?? 0
+        let hello = freemix.protocol.HandshakeRequest { grants_level: level, ..test_handshake_request(.Operator) }
+        match prepare_handshake(mut core, index, hello, 10) {
+            .CallAuthority { request, .. } => assert fine && request.grants_level == level,
+            .Rejected { code, state } => {
+                assert !fine && code == "agent_outdated" && state is .Draining
+                let .HandshakeResponse(answer) = decode_server_message_line(take_outbound(mut core, admission.session_id).lines[0]) else { assert false; return }
+                assert answer.outcome is .Rejected { error } && error.message.contains("update it")
+            },
+            _ => assert false,
+        }
+    }
+}
+
 test "handshake rejects a non-current protocol without consulting the authority" {
     let core = ready_core(test_config())?
     let admission = admit_session(

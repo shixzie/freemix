@@ -8,14 +8,15 @@ namespace freemix_cli_main
 // The rule is about what the show would do after the change, not about the words
 // of the call: at once, at a time, at an event or at somebody's later press.
 // How an input, a scene or a title looks, wherever it shows, is `edit`. Which
-// picture goes to Program, a mix, an output or an overlay is `switch`.
+// picture goes to Program, a mix, an output or an overlay is `switch`. What is
+// heard at once is `audio`, under each of its names.
 
 priv const AGENT_STEP_GRANTS: str = "A step needs the launch grant that it needs by itself: switch, media, audio, stream, or automation for a cue."
 
-/// `what` is something that is about to be saved.
+/// `what` is something that this call saves or does.
 priv fn agent_need(access: AgentAccess, grant: str, what: str) fails { AgentError } {
     if agent_holds(access, grant) { return }
-    fail agent_error("grant_required", "${what} needs the launch grant ${grant}, here as by itself. Nothing was saved. Ask the operator before changing access.")
+    fail agent_error("grant_required", "${what} needs the launch grant ${grant}, here as by itself. Nothing was changed. Ask the operator before changing access.")
 }
 
 priv fn agent_compose_guard(access: AgentAccess, spec: AgentSpec, args: std.json.Value) fails { AgentError } {
@@ -48,6 +49,8 @@ priv fn agent_compose_guard(access: AgentAccess, spec: AgentSpec, args: std.json
         "replay.configure" => {
             if agent_has(args, "autoReturnFrames") { agent_need(access, "switch", "autoReturnFrames, which takes Program back after a replay,")? }
         },
+        // Holds the picture as inputs.freeze does, and silences the input besides.
+        "inputs.pause" => agent_need(access, "switch", "To pause an input, which holds its picture also on air,")?,
         // The group's fader, mute and solo apply to the strip, or no longer do.
         "mixer.group_add" | "mixer.group_remove" | "mixer.group_delete" => agent_need(access, "audio", "Another group for a strip, which changes its level at once,")?,
         "surfaces.bind" => {
@@ -78,8 +81,15 @@ priv fn agent_compose_guard(access: AgentAccess, spec: AgentSpec, args: std.json
             // Words that say nothing are refused with their field further on.
             if freemix.automation.keymap_action(agent_text(args, "does")?) is .Some(action) { agent_key_guard(access, action)? }
         },
-        _ => {},
+        _ => { if agent_heard_at_once(spec) { agent_need(access, "audio", "What is heard at once")? } },
     }
+}
+
+/// Wiring, sound processing and microphone groups, which silence a strip or an output as well as a mute does.
+priv fn agent_heard_at_once(spec: AgentSpec) -> bool {
+    if !spec.write { return false }
+    spec.path is "mixer.set_patch" | "mixer.route" | "mixer.unroute" | "mixer.reset_patch" ||
+        spec.path.starts_with("dsp.") || spec.path.starts_with("mic.") || spec.path.starts_with("audioRoutes.")
 }
 
 priv fn agent_rows(args: std.json.Value, name: str) -> u64 { if args.get_view(name) is .Some(rows) { rows.len() } else { 0 } }

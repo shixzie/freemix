@@ -51,7 +51,7 @@ test "agent compose: the refusal of a cue names the step, the cue and the grant"
     let cue = freemix.protocol.CueEditCue { id: 9, name: "Go live", auto_follow: true, steps: [.Cut, .Stream { target: 1, on: true }] }
     let .Err(no) = (try agent_cue_guard(access, cue)) else { assert false; return }
     std.r#test.assert_eq("message", no.message,
-        "Step 2 (stream) of cue 9 needs the launch grant stream, here as by itself. Nothing was saved. Ask the operator before changing access.")
+        "Step 2 (stream) of cue 9 needs the launch grant stream, here as by itself. Nothing was changed. Ask the operator before changing access.")
     access.grants.push("stream")
     let .Err(next) = (try agent_cue_guard(access, cue)) else { assert false; return }
     assert next.message.starts_with("autoFollow of cue 9, which fires the next cue, needs the launch grant automation,")
@@ -92,6 +92,27 @@ test "agent compose: what a mix or an output shows, when the playlist starts and
     // A muted group silences the strip, and leaving it is heard.
     for path in ["mixer.group_add", "mixer.group_remove"] { acm_needs("edit", path, r#""group":1,"input":"2""#, "audio") }
     acm_needs("edit", "mixer.group_delete", r#""group":1"#, "audio")
+    // Wiring without a route, a gate, an intercom channel on an output and a microphone out of its group all silence something.
+    let route = r#""input":"2","channels":2,"channel":1,"side":"left""#
+    acm_needs("edit", "mixer.set_patch", r#""input":"2","channels":2,"routes":[]"#, "audio")
+    acm_needs("edit", "mixer.route", "${route},\"gain_millidb\":0", "audio")
+    acm_needs("edit", "mixer.unroute", route, "audio")
+    acm_needs("edit", "mixer.reset_patch", r#""input":"2""#, "audio")
+    acm_needs("edit", "dsp.setGate", r#""bus":"master","generation":"1","fingerprint":"1","enabled":true,"thresholdMillidb":0,"rangeMillidb":80000,"attackUs":1000,"holdUs":0,"releaseUs":100000"#, "audio")
+    acm_needs("edit", "dsp.reset", r#""input":"2","generation":"1","fingerprint":"1""#, "audio")
+    acm_needs("edit", "audioRoutes.putChannel", r#""channel":2,"name":"Cameras","feed":"silent","feedGainMillidb":0,"talkGainMillidb":0,"dim":false,"members":[],"output":"2""#, "audio")
+    acm_needs("edit", "audioRoutes.clearPatch", "", "audio")
+    acm_needs("edit", "mic.assign", r#""fingerprint":"0","input":"5","group":2,"weight_milli":1500,"priority":2,"enabled":true"#, "audio")
+    // Every other change of these four, and none of their reads.
+    let count: u64 = 0
+    for spec in agent_catalogue() {
+        if !agent_heard_at_once(spec) { continue }
+        if spec.grant == "edit" { count += 1 }
+        assert spec.write && spec.grant is "edit" | "audio"
+    }
+    std.r#test.assert_eq("changes that are heard at once and were an edit", count, 26)
+    // The picture stands still, as with inputs.freeze.
+    acm_needs("edit", "inputs.pause", r#""input":"2","paused":true"#, "switch")
     acm_needs("edit", "mixer.group_name", r#""group":1,"name":"Choir""#, "edit")
     // How something looks stays an edit, also on air.
     acm_needs("edit", "inputs.rename", r#""input":"2","name":"Left""#, "edit")
@@ -313,6 +334,27 @@ test "agent compose: a shortcut goes on a button, a rule or a surface only if th
     agent_surface_scripts(access, device, std.json.Value.parse(r#"{"access":"audio"}"#)?, snapshot)?
     access.grants.push("script:3")
     agent_surface_scripts(access, profile, std.json.Value.parse(r#"{"operator":true}"#)?, snapshot)?
+}
+
+test "agent compose: the session itself refuses a rule, a button and a control whose shortcut starts a script that the launch does not name" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, DtMemory(asg_show()) } {
+        let rule = r#","input":"2","generation":"4","fingerprint":"9","rule":"1","event":"completed","shortcut":"12","enabled":true"#
+        for (path, more) in [("triggers.add", rule), ("triggers.replace", rule), ("telestrator.setButton", r#","input":"3","slot":1,"action":"shortcut","shortcut":"12""#)] {
+            let no = agt_err(aot_call(path, more, 5, "edit,automation,script:1")?, "grant_required")?
+            let message = agent_text(no, "message")?
+            std.r#test.assert_eq("${path}: ${message}", message.contains("Step 3 of shortcut 12 starts script 3,"), true)
+            assert DtDaemon.commands().is_empty()
+        }
+        let guard = r#""project":"1","log":"log-1","revision":"5","version":"v1","device":"desk""#
+        let bind = "{${guard},\"retryKey\":\"s.1\",\"kind\":\"button\",\"control\":\"note.1.60\",\"target\":\"shortcut.12\"}"
+        let no = agt_err(agt_call("surfaces.bind", bind, "media,automation,script:1")?, "grant_required")?
+        assert agent_text(no, "message")?.contains("Step 3 of shortcut 12 starts script 3,")
+        // Past the check, this daemon in memory has no desk that would answer.
+        let _ = agt_err(agt_call("surfaces.bind", bind, "media,automation,script:1,script:3")?, "outcome_unknown")?
+        let wide = "{${guard},\"retryKey\":\"s.2\",\"midi\":\"X-Touch\",\"access\":\"operator\"}"
+        let _ = agt_err(agt_call("surfaces.device", wide, "media,audio,replay,switch,automation,script:1")?, "grant_required")?
+        assert DtDaemon.revision() == 5
+    }
 }
 
 test "agent compose: an agent fires the operator's own cue and shortcut with automation alone" {

@@ -25,6 +25,23 @@ test "actor: agents have principals, receipts and scopes of their own" {
     for own in ["", "agent-1", "agent-x-${sha}", "agent-1-${sha}0", "mv-7", "automation:vmix", "automation:nobody-1-${sha}", "automation:script-1", "my-automation:vmix-1-${sha}", "script-clock-1-2-3", "my-agent-1-${sha}"] { assert journal_actor(own).is_none() }
 }
 
+test "actor: only an agent's session must say the level of its grant rules, and a higher one than ours is fine" {
+    let person = 1u64
+    for level in [Option<u64>.None, .Some(0), .Some(AGENT_GRANTS_LEVEL), .Some(AGENT_GRANTS_LEVEL + 1)] {
+        assert agent_outdated(person, level).is_none()
+        let refused = agent_outdated(agent_principal(person), level)
+        assert refused.is_some() == ((level ?? 0) < AGENT_GRANTS_LEVEL)
+        if refused is .Some(error) { assert error.code == "agent_outdated" && !error.retryable && error.message.contains("older than the server") && error.message.contains("update it") }
+    }
+    let plain = HandshakeRequest { protocol: CURRENT_PROTOCOL_VERSION, build: "b", client_type: .Cli, desired_role: .Viewer, resume_cursor: .None }
+    assert !encode_client_line(.Handshake(plain.clone()))?.contains("grants_level")
+    let line = encode_client_line(.Handshake(HandshakeRequest { grants_level: .Some(7), ..plain }))?
+    assert line.contains("\"grants_level\":7")
+    assert decode_client_line(line)? is .Handshake(back) && back.grants_level == .Some(7)
+    // As a daemon of before reads it: a field that it does not know is passed over.
+    assert decode_client_line(line.replace("grants_level", "later_field"))? is .Handshake(old) && old.grants_level.is_none()
+}
+
 test "actor: every kind of automation has one name, which the journal gives back" {
     let kinds: [Adapter] = [.Vmix, .Osc, .Surface, .Script(7), .Schedule, .Playlist, .Cue(2), .Trigger(3), .Feed(4), .Playout, .Launch]
     let seen: Vec<str> = []

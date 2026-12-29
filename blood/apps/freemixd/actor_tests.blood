@@ -58,6 +58,8 @@ test "actor: over TCP each session is what its key says, in the events that all 
                 let addr = std.sys.SocketAddr.localhost(ports.control ?? 0)
                 let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
                     protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0", client_type: .Studio, desired_role: .Operator, resume_cursor: .None,
+                    // Said by a person's session too, it changes nothing.
+                    grants_level: .Some(freemix.protocol.AGENT_GRANTS_LEVEL),
                 }))?
                 for row in [(ACT_OPERATOR, "agent-1", freemix.protocol.Actor.Person), (freemix.protocol.agent_key(ACT_OPERATOR), "peer-1", freemix.protocol.Actor.Agent)] {
                     let fd = std.sys.Net.connect(addr, .None)?

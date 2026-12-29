@@ -605,7 +605,8 @@ MCP client entry (the token comes from the client's environment, never from a to
   project edits, undo and most of `graphics-read`, therefore need the admin token. A paired device's token does not
   work here. The table in `tools/package/INSTALL.md` has the token for each grant.
 - **Give an agent its own key.** `freemix-cli agent key` prints the agent key of an access token. It has the
-  same rights, but the show records what it does as done by an agent.
+  same rights, but the show records what it does as done by an agent. The daemon opens a session with it only for a program that
+  says it applies the present rules about grants; `freemix-cli remote` and an older `freemix-cli` get none.
 - **Writes are guarded and repeatable.** A mutation names the revision it was planned against and a
   `retryKey`. The same key with the same arguments returns the first receipt; with other arguments it
   is a `conflict`. An error says whether it is `retryable` and whether the outcome is `unknown`.
