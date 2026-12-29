@@ -795,7 +795,7 @@ test "display modes: a stage that sets modes is believed about the current one, 
     // Asked for, and not there yet.
     let first = look(d, .Exact { mode: small })
     assert first.wanted == .Some(small) && first.mode == large && first.mode_fallback && first.mode_note.is_none()
-    for why in [DisplayModeNote.Beside, .Refused, .Changed] {
+    for why in [DisplayModeNote.Beside, .Refused, .Changed, .Held, .Unrecorded] {
         d.note = .Some(why)
         let left = look(d, .Exact { mode: small })
         assert left.mode_note == .Some(why) && left.mode_fallback && left.mode == large
@@ -806,10 +806,13 @@ test "display modes: a stage that sets modes is believed about the current one, 
     assert look(d, .Exact { mode: small }).mode_note.is_none()
     d.current_mode = small
     let set = look(d, .Exact { mode: small })
-    assert set.mode == small && !set.mode_fallback && set.mode_note == .Some(.Set) && set.mode_before == .Some(large)
+    assert set.mode == small && !set.mode_fallback && set.mode_note == .Some(.Set) && set.mode_before == .Some(large) && set.mode_left.is_none()
+    let half = DisplayMode.new(1920, 1080, 25_000)
+    d.left = .Some(half)
+    assert look(d, .Exact { mode: small }).mode_left == .Some(half)
     d.note = .Some(.Refused)
     let met = look(d, .Exact { mode: small })
-    assert met.mode_note.is_none() && met.mode_before.is_none() && !met.mode_fallback
+    assert met.mode_note.is_none() && met.mode_before.is_none() && met.mode_left.is_none() && !met.mode_fallback
     // An output that takes the display as it is has nothing to say and wants nothing.
     let plain = look(d, .Current)
     assert plain.wanted.is_none() && plain.mode_note.is_none() && !plain.mode_fallback

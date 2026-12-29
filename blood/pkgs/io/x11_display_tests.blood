@@ -857,3 +857,103 @@ test "x11 modes: the way back takes the very mode, also an interlaced one, and g
     xdt_screens(mut c, [XdtScreen { width: 3840, height: 2160, mode: 4, offers: [3, 5], ..xdt_first() }])?
     assert c.turn(xdt_dp(0), own, 0, .None) == .Some(.Absent)
 }
+
+/// Answers the questions about a record: the number of its name is 0x200, `owner` has it, and `held` stands there.
+priv fn xdt_paper(mut c: X11Display, owner: u32, claimed: u32, held: [u32]) fails { X11Fault } {
+    let data: Vec<u8> = []
+    for word in held { data.push_u32_le(word) }
+    while c.keeping() {
+        // What goes without an answer is passed over by the next one.
+        let at = 0u64
+        while c.asked[at].1 is .Keep { at += 1 }
+        let (sequence, ask) = (c.asked[at].0, c.asked[at].1)
+        match ask {
+            .Paper(_) => c.inbox.push_bytes(x11t_reply(0, sequence, [0x200], [])),
+            .Owner(_) => c.inbox.push_bytes(x11t_reply(0, sequence, [owner], [])),
+            .Claimed(_) => c.inbox.push_bytes(x11t_reply(0, sequence, [claimed], [])),
+            .Record(_) => c.inbox.push_bytes(if held.is_empty() { x11t_reply(0, sequence, [], []) } else { x11t_reply(32, sequence, [6, 0, held.len().to_u32()], data) }),
+            _ => c.inbox.push_bytes(x11t_reply(0, sequence, [], [])),
+        }
+        c.advance()?
+    }
+}
+
+/// 1920x1080 at 25 is on its way over 1920x1080 at 50; the display's own is 3840x2160 at 60, number 4.
+priv fn xdt_record() -> X11Record {
+    X11Record { set: DisplayMode.new(1920, 1080, 25_000), held: .Some(DisplayMode.new(1920, 1080, 50_000)), own: DisplayMode.new(3840, 2160, 60_000), code: 4,
+        room: .Some(X11Room { from: (3840, 2160), to: (5760, 2160) }) }
+}
+
+test "x11 record: it is taken over, written, read again and taken away, byte by byte" {
+    let c = xdt_ready(true)?
+    let (id, r) = (xdt_dp(0), xdt_record())
+    let words = [1u32, 1920, 1080, 25_000, 1920, 1080, 50_000, 3840, 2160, 60_000, 4, 2160u32 << 16 | 3840, 2160u32 << 16 | 5760].to_vec()
+    assert r.words() == words && c.holder(id) == .Unknown && c.record(id).is_none()
+    c.open_record(id)
+    assert c.keeping() && !c.settled()
+    // A window without a picture that is never shown, and the number of the name.
+    let sent = xdt_requests(c.outbox)
+    assert sent.len() == 2 && sent[0] == (1u8, 0u8, 32u64) && sent[1].0 == 16
+    assert xdt_words(c.outbox, 8, 6) == [0x50fu32, 0, 1u32 << 16 | 1, 2u32 << 16, 0, 0].to_vec()
+    assert std.text.from_utf8_lossy(c.outbox[40..40 + 22]) == "_FREEMIX_MODE:x11:DP-1"
+    let window = std.bytes.load_u32_le(c.outbox, 4)
+    c.outbox.clear()
+    xdt_paper(mut c, 0, window, [])?
+    // Who has it; we; is it so; the record.
+    assert xdt_requests(c.outbox) == [(23u8, 0u8, 8u64), (22, 0, 16), (23, 0, 8), (20, 0, 24)].to_vec()
+    assert xdt_words(c.outbox, 12, 3) == [window, 0x200, 0].to_vec() && xdt_words(c.outbox, 36, 5) == [0x50fu32, 0x200, 0, 0, 64].to_vec()
+    assert c.holder(id) == .Ours && c.record(id).is_none() && c.settled()
+    c.outbox.clear()
+    c.write_record(id, .Some(r))
+    // ChangeProperty: the root, the name, CARDINAL, 32 bits, 13 of them.
+    assert xdt_requests(c.outbox) == [(18u8, 0u8, 76u64), (20, 0, 24)].to_vec() && !c.settled()
+    assert xdt_words(c.outbox, 4, 5) == [0x50fu32, 0x200, 6, 32, 13].to_vec() && xdt_words(c.outbox, 24, 13) == words
+    xdt_paper(mut c, 0, 0, words)?
+    assert c.holder(id) == .Ours && c.record(id) == .Some(r) && c.settled()
+    c.outbox.clear()
+    c.write_record(id, .None)
+    assert xdt_requests(c.outbox) == [(19u8, 0u8, 12u64), (20, 0, 24)].to_vec()
+    xdt_paper(mut c, 0, 0, [])?
+    assert c.holder(id) == .Ours && c.record(id).is_none()
+    c.outbox.clear()
+    c.release_record(id)
+    assert xdt_requests(c.outbox) == [(22u8, 0u8, 16u64), (43, 0, 4)].to_vec() && xdt_words(c.outbox, 4, 3) == [0u32, 0x200, 0].to_vec() && c.holder(id) == .Unknown
+}
+
+test "x11 record: what a crash has left is read, another owner is told apart, and a server that keeps nothing is found out" {
+    let (id, words) = (xdt_dp(0), xdt_record().words())
+    let c = xdt_ready(true)?
+    c.open_record(id)
+    let ours = c.keeper
+    xdt_paper(mut c, 0, ours, words)?
+    assert c.holder(id) == .Ours && c.record(id) == .Some(xdt_record())
+    // Another program has it, or was faster.
+    for (owner, claimed) in [(0x999u32, 0u32), (0, 0x999)] {
+        c.open_record(id)
+        xdt_paper(mut c, owner, claimed, words)?
+        assert c.holder(id) == .Other && c.record(id).is_none() && c.settled()
+        c.outbox.clear()
+        c.write_record(id, .Some(xdt_record()))
+        assert c.outbox.is_empty()
+    }
+    // Written, and not there afterwards; or refused.
+    for refused in [false, true] {
+        c.open_record(id)
+        xdt_paper(mut c, 0, ours, [])?
+        c.write_record(id, .Some(xdt_record()))
+        if refused { c.inbox.push_bytes(x11t_error(11, c.asked[0].0)); c.advance()? }
+        xdt_paper(mut c, 0, 0, [])?
+        assert c.holder(id) == .Failed && c.settled()
+    }
+    // Any program can write there: a wrong form, length or mode is no record.
+    for (at, value) in [(0u64, 2u32), (1, 0), (7, 0), (8, 1_000_000)] {
+        let bad = words.clone()
+        bad[at] = value
+        c.open_record(id)
+        xdt_paper(mut c, 0, ours, bad)?
+        assert c.holder(id) == .Ours && c.record(id).is_none()
+    }
+    c.open_record(id)
+    xdt_paper(mut c, 0, ours, words[0..12])?
+    assert c.record(id).is_none()
+}

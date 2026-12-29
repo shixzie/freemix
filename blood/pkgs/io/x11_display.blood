@@ -43,6 +43,13 @@ priv enum X11DisplayAsk {
     Mirror(u64)
     Identity(u64)
     Mode(u64)
+    /// The mode before FreeMix, in `x11_record.blood`: the number of its name, who owns it, the owner once more, and the record.
+    Paper(u64)
+    Owner(u64)
+    Claimed(u64)
+    Record(u64)
+    /// What has no answer unless it is refused.
+    Keep
     /// The segment that was offered.
     Attach(u32)
     Detach
@@ -186,6 +193,9 @@ pub struct X11Display {
     switch: Option<X11Switch> = .None
     /// The displays whose mode can change, each with its place in `monitors`.
     lines: Vec<(DisplayId, u64)> = []
+    /// What is written down on the server about the displays, and the window that owns it.
+    papers: Vec<X11Paper> = []
+    keeper: u32 = 0
     present: Vec<X11Known> = []
     /// Windows that are gone. Errors about them are expected.
     retired: Vec<u32> = []
@@ -365,7 +375,7 @@ priv fn X11Display.answer(mut c: X11Display, wrong: bool, size: u64) fails { X11
         // Only these go well without a word.
         match c.asked[i].1 {
             .Attach(segment) => c.settle(segment, .Ready),
-            .Detach | .Room => (),
+            .Detach | .Room | .Keep => (),
             _ => fail X11Fault.Malformed,
         }
     }
@@ -414,6 +424,8 @@ priv fn X11Display.answer(mut c: X11Display, wrong: bool, size: u64) fails { X11
         // The mode that needs the room is refused too, and says so.
         .Room => if !wrong { fail X11Fault.Malformed },
         .Turn => c.end_turn(if wrong { 3 } else { c.inbox[1] }),
+        .Keep => if !wrong { fail X11Fault.Malformed },
+        .Paper(_) | .Owner(_) | .Claimed(_) | .Record(_) => c.recorded(ask, wrong, size)?,
         .Drawn(w) => {
             if wrong || c.windows[w].pending == 0 { fail X11Fault.Unsupported }
             c.windows[w].pending -= 1
@@ -616,8 +628,8 @@ priv fn X11Display.offered(c: X11Display, i: u64, now: DisplayMode) -> Vec<Displ
     out
 }
 
-/// The monitors are read and no mode is on its way: `displays` is how it stands.
-pub fn X11Display.settled(c: X11Display) -> bool { c.stage == .Ready && !c.scanning && c.switch.is_none() }
+/// The monitors are read, and neither a mode nor a record is on its way: `displays` is how it stands.
+pub fn X11Display.settled(c: X11Display) -> bool { c.stage == .Ready && !c.scanning && c.switch.is_none() && !c.keeping() }
 
 /// A mode is on its way. The server may stand still while the monitor changes.
 pub fn X11Display.turning(c: X11Display) -> bool { c.switch.is_some() }
@@ -628,23 +640,40 @@ pub fn X11Display.code(c: X11Display, id: DisplayId) -> u32 {
     0
 }
 
-/// Asks for a mode of `displays`, or for the one with that number. `switched` has the answer; the monitors are read again
-/// before `settled`. Or says at once why it does not ask. Call it only when `settled`. `room` is given back with it.
-pub fn X11Display.turn(mut c: X11Display, id: DisplayId, mode: DisplayMode, code: u32, room: Option<X11Room>) -> Option<DisplayModeNote> {
-    let place: Option<u64> = .None
-    for (own, at) in c.lines { if own == id { place = .Some(at) } }
-    let .Some(i) = place else { return .Some(.Fixed) }
+priv fn X11Display.line(c: X11Display, id: DisplayId) -> Option<u64> {
+    for (own, at) in c.lines { if own == id { return .Some(at) } }
+    .None
+}
+
+/// Why `turn` would not ask for that mode as the displays stand now.
+pub fn X11Display.stops(c: X11Display, id: DisplayId, mode: DisplayMode, code: u32) -> Option<DisplayModeNote> {
+    let .Some(i) = c.line(id) else { return .Some(.Fixed) }
     let old = c.monitors[i].rect
     if old.x < 0 || old.y < 0 { return .Some(.Fixed) }
     // The other displays stay where they are. Below a smaller mode a gap stays, too.
     let next = X11Rect { width: mode.width, height: mode.height, ..old }
     if c.monitors.any({ m => m.rect != old && m.rect.meets(next) }) { return .Some(.Beside) }
+    if c.numbered(i, mode, code) == 0 { .Some(.Absent) } else { .None }
+}
+
+// The server's number of a mode that the monitor offers: `code` if that is it, or the first plain one. 0 without any.
+priv fn X11Display.numbered(c: X11Display, i: u64, mode: DisplayMode, code: u32) -> u32 {
     let number = 0u32
     for one in c.modes {
         if one.mode != mode || !c.monitors[i].offers.contains(one.code) { continue }
         if one.code == code || number == 0 && one.plain { number = one.code }
     }
-    if number == 0 { return .Some(.Absent) }
+    number
+}
+
+/// Asks for a mode of `displays`, or for the one with that number. `switched` has the answer; the monitors are read again
+/// before `settled`. Or says at once why it does not ask. Call it only when `settled`. `room` is given back with it.
+pub fn X11Display.turn(mut c: X11Display, id: DisplayId, mode: DisplayMode, code: u32, room: Option<X11Room>) -> Option<DisplayModeNote> {
+    if c.stops(id, mode, code) is .Some(why) { return .Some(why) }
+    let .Some(i) = c.line(id) else { return .Some(.Fixed) }
+    let old = c.monitors[i].rect
+    let next = X11Rect { width: mode.width, height: mode.height, ..old }
+    let number = c.numbered(i, mode, code)
     // Not if another monitor stands in it by now.
     let back = if room is .Some(r) && !(c.monitors.any { m => m.rect != old && !m.rect.within(r.from) }) && next.within(r.from) { room } else { .None }
     c.switch = .Some(X11Switch { id: id.clone(), crtc: c.monitors[i].crtc, output: c.monitors[i].output, x: old.x.to_u64(), y: old.y.to_u64(),

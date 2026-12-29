@@ -1,0 +1,175 @@
+namespace freemix.io
+
+// The mode that a display had before FreeMix, written down on the X server itself: a property of the root window for each
+// display. It outlives a daemon that is killed and ends with the server, exactly as the mode does. So the next daemon can
+// tell a mode that a show has left there from one that the desktop has chosen.
+//
+// The name of the property is a selection too. Whoever owns it looks after the display. A selection ends with the connection
+// of its owner, so a record without an owner is what a crash has left.
+
+/// Words of a record: its form, three modes of three words, the number of the own mode, and two sizes of the desktop.
+priv const X11_RECORD_WORDS: u64 = 13
+priv const X11_RECORD_FORM: u32 = 1
+priv const X11_CARDINAL: u32 = 6
+
+@derive(Copy, Eq, Show)
+pub struct X11Record {
+    /// The mode that FreeMix has set, or is about to set.
+    pub set: DisplayMode
+    /// While `set` is on its way, the mode that FreeMix had set until then.
+    pub held: Option<DisplayMode> = .None
+    /// The display's own mode, and the server's number of it.
+    pub own: DisplayMode
+    pub code: u32 = 0
+    pub room: Option<X11Room> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum X11Holder {
+    /// `open_record` was not called on this connection, or `release_record` was.
+    Unknown
+    Ours
+    /// Another program looks after this display.
+    Other
+    /// The server does not keep what is written down.
+    Failed
+}
+
+priv struct X11Paper {
+    id: DisplayId
+    atom: u32 = 0
+    holder: X11Holder = .Unknown
+    record: Option<X11Record> = .None
+    /// Questions about it are on their way.
+    busy: bool = false
+    /// `record` was written, and the next answer has to be the same.
+    written: bool = false
+}
+
+priv fn X11Display.paper(c: X11Display, id: DisplayId) -> Option<u64> {
+    for k in 0..c.papers.len() { if c.papers[k].id == id { return .Some(k) } }
+    .None
+}
+
+/// Takes the display over, if no other program has it, and reads its record. `holder` and `record` have the answer once the
+/// connection is `settled` again.
+pub fn X11Display.open_record(mut c: X11Display, id: DisplayId) {
+    if c.paper(id).is_none() { c.papers.push(X11Paper { id: id.clone() }) }
+    let .Some(k) = c.paper(id) else { return }
+    c.papers[k].holder = .Unknown
+    c.papers[k].record = .None
+    c.papers[k].written = false
+    if c.keeper == 0 {
+        let own = c.fresh_id() catch { _ => { c.papers[k].holder = .Failed; return } }
+        // It owns the selections. Without a picture, and never shown.
+        c.tell_words(1, 0, [own, c.root, 0, 1u32 << 16 | 1, 2u32 << 16, 0, 0])
+        c.keeper = own
+    }
+    c.papers[k].busy = true
+    if c.papers[k].atom == 0 { c.ask_name(.Paper(k), 16, "_FREEMIX_MODE:${id.value}") } else { c.ask_words(.Owner(k), 23, 0, [c.papers[k].atom]) }
+}
+
+pub fn X11Display.holder(c: X11Display, id: DisplayId) -> X11Holder { if c.paper(id) is .Some(k) { c.papers[k].holder } else { .Unknown } }
+
+pub fn X11Display.record(c: X11Display, id: DisplayId) -> Option<X11Record> { if c.paper(id) is .Some(k) { c.papers[k].record } else { .None } }
+
+/// A record is being read or written.
+pub fn X11Display.keeping(c: X11Display) -> bool { c.papers.any { p => p.busy } }
+
+/// Writes the record, or takes it away, and reads it again: a server that does not keep it makes the holder `Failed`.
+pub fn X11Display.write_record(mut c: X11Display, id: DisplayId, record: Option<X11Record>) {
+    let .Some(k) = c.paper(id) else { return }
+    if c.papers[k].holder != .Ours { return }
+    let atom = c.papers[k].atom
+    // Neither has an answer unless it is refused. What is read then says so.
+    if record is .Some(r) {
+        let words: Vec<u32> = [c.root, atom, X11_CARDINAL, 32, X11_RECORD_WORDS.to_u32()]
+        for word in r.words() { words.push(word) }
+        c.ask_words(.Keep, 18, 0, words)
+    } else { c.ask_words(.Keep, 19, 0, [c.root, atom]) }
+    c.papers[k].record = record
+    c.papers[k].written = true
+    c.papers[k].busy = true
+    c.read_record(k)
+}
+
+/// Another program may look after the display from now on.
+pub fn X11Display.release_record(mut c: X11Display, id: DisplayId) {
+    let .Some(k) = c.paper(id) else { return }
+    if c.papers[k].holder != .Ours { return }
+    c.papers[k].holder = .Unknown
+    c.ask_words(.Keep, 22, 0, [0, c.papers[k].atom, 0])
+    // A question that is always answered: by then a refusal has come.
+    c.ask_words(.Quiet, 43, 0, [])
+}
+
+priv fn X11Display.read_record(mut c: X11Display, k: u64) { c.ask_words(.Record(k), 20, 0, [c.root, c.papers[k].atom, 0, 0, 64]) }
+
+priv fn X11Display.recorded(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, size: u64) fails { X11Fault } {
+    match ask {
+        .Paper(k) => {
+            c.papers[k].atom = if wrong { 0 } else { std.bytes.load_u32_le(c.inbox, 8) }
+            if c.papers[k].atom == 0 { c.papers[k].holder = .Failed; c.papers[k].busy = false; return }
+            c.ask_words(.Owner(k), 23, 0, [c.papers[k].atom])
+        },
+        .Owner(k) => {
+            let owner = std.bytes.load_u32_le(c.inbox, 8)
+            if wrong || owner != 0 && owner != c.keeper {
+                c.papers[k].holder = if wrong { .Failed } else { .Other }
+                c.papers[k].busy = false
+                return
+            }
+            c.ask_words(.Keep, 22, 0, [c.keeper, c.papers[k].atom, 0])
+            // Another program may have been faster.
+            c.ask_words(.Claimed(k), 23, 0, [c.papers[k].atom])
+            c.read_record(k)
+        },
+        .Claimed(k) => {
+            let owner = if wrong { 0 } else { std.bytes.load_u32_le(c.inbox, 8) }
+            c.papers[k].holder = if owner == c.keeper { .Ours } else if owner == 0 { .Failed } else { .Other }
+        },
+        .Record(k) => {
+            c.papers[k].busy = false
+            if c.papers[k].holder != .Ours { return }
+            let found: Option<X11Record> = if wrong { .None } else { x11_record(c.inbox[0..size]) }
+            if wrong || c.papers[k].written && found != c.papers[k].record { c.papers[k].holder = .Failed }
+            c.papers[k].written = false
+            c.papers[k].record = found
+        },
+        _ => fail X11Fault.Malformed,
+    }
+}
+
+priv fn X11Record.words(r: X11Record) -> Vec<u32> {
+    let out: Vec<u32> = [X11_RECORD_FORM]
+    for m in [r.set, r.held ?? DisplayMode.new(0, 0, 0), r.own] {
+        for v in [m.width, m.height, m.refresh_millihertz] { out.push(v.to_u32()) }
+    }
+    out.push(r.code)
+    let none = X11Room { from: (0, 0), to: (0, 0) }
+    let room = r.room ?? none
+    for sides in [room.from, room.to] { out.push(sides.0.to_u32() | sides.1.to_u32() << 16) }
+    out
+}
+
+priv fn x11_record_mode(b: [u8], word: u64) -> DisplayMode {
+    let at = 32 + word * 4
+    DisplayMode.new(std.bytes.load_u32_le(b, at).to_u64(), std.bytes.load_u32_le(b, at + 4).to_u64(), std.bytes.load_u32_le(b, at + 8).to_u64())
+}
+
+priv fn x11_record_sides(b: [u8], word: u64) -> (u64, u64) {
+    (std.bytes.load_u16_le(b, 32 + word * 4).to_u64(), std.bytes.load_u16_le(b, 34 + word * 4).to_u64())
+}
+
+// Any program of the desktop can write there. None for what is no record, and nobody trusts it further than that: a mode is
+// only asked for if the display offers it.
+priv fn x11_record(b: [u8]) -> Option<X11Record> {
+    if b[1] != 32 || std.bytes.load_u32_le(b, 8) != X11_CARDINAL || std.bytes.load_u32_le(b, 16).to_u64() != X11_RECORD_WORDS ||
+        b.len() < 32 + X11_RECORD_WORDS * 4 || std.bytes.load_u32_le(b, 32) != X11_RECORD_FORM { return .None }
+    let (set, held, own) = (x11_record_mode(b, 1), x11_record_mode(b, 4), x11_record_mode(b, 7))
+    if !set.is_valid() || !own.is_valid() { return .None }
+    let (from, to) = (x11_record_sides(b, 11), x11_record_sides(b, 12))
+    let sized = from.0 > 0 && from.1 > 0 && to.0 > 0 && to.1 > 0
+    .Some(X11Record { set, held: if held.is_valid() { .Some(held) } else { .None }, own, code: std.bytes.load_u32_le(b, 72),
+        room: if sized { .Some(X11Room { from, to }) } else { .None } })
+}

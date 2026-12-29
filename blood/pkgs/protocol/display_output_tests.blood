@@ -92,12 +92,18 @@ test "display modes on the wire: a row and an inventory say why, an older text w
     let mode = DisplayMode { width: 1920, height: 1080, refresh_millihertz: 50000 }
     let plain = DisplaySignalStatus { slot: .Primary, source: .Program, signal: .Active { mode, mode_fallback: false, hdr: .Sdr, live: true } }
     let old = std.json.encode(plain)
-    assert !old.contains("mode_note") && !old.contains("mode_before")
+    assert !old.contains("mode_note") && !old.contains("mode_before") && !old.contains("mode_left")
     assert std.json.decode<DisplaySignalStatus>(old)? == plain
     let row = DisplaySignalStatus { mode_note: .Some(.Set), mode_before: .Some(DisplayMode { width: 3840, height: 2160, ..mode }), ..plain }
     let message = ServerMessage.DisplayOutputStatus(DisplayStatusMessage { server: test_server(), sequence: 7, slots: [row] })
     let line = encode_server_line(message)?
     assert decode_server_line(line)? == message && line.contains("\"mode_note\":\"Set\"") && line.contains("\"mode_before\":{\"width\":3840")
+    row.mode_left = .Some(mode)
+    validate_display_signals([row])?
+    assert std.json.decode<DisplaySignalStatus>(std.json.encode(row))? == row
+    row.mode_left = .Some(DisplayMode { width: 0, ..mode })
+    assert (try validate_display_signals([row])).is_err()
+    row.mode_left = .None
     row.mode_before = .Some(DisplayMode { width: 0, ..mode })
     assert (try validate_display_signals([row])).is_err()
     let screen = DisplayInventoryEntry { id: "a", name: "A", x: 0, y: 0, current_mode: mode, modes: [mode], hdr_capability: .Sdr }

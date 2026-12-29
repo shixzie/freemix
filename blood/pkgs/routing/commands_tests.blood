@@ -25,6 +25,8 @@ test "display commands round trip private bindings and report overrides separate
     let set = freemix.protocol.DisplaySignalStatus { slot, source: .Program, signal: .Active { mode, mode_fallback: false, hdr: .Sdr, live: true },
         mode_note: .Some(.Set), mode_before: .Some(freemix.protocol.DisplayMode { width: 3840, height: 2160, refresh_millihertz: 59_940 }) }
     assert signal_text(set).ends_with("live 1920x1080@50 sdr mode-note=set mode-before=3840x2160@59.940")
+    set.mode_left = .Some(freemix.protocol.DisplayMode { refresh_millihertz: 25_000, ..mode })
+    assert signal_text(set).ends_with(" mode-before=3840x2160@59.940 mode-left=1920x1080@25")
     let screen = freemix.protocol.DisplayInventoryEntry { id: "a", name: "A", x: 0, y: 0, current_mode: mode, modes: [mode], hdr_capability: .Sdr, mode_fixed: .Some(.Scaled) }
     assert inventory_text(freemix.protocol.DisplayInventory { presenter: true, error: .None, displays: [screen] }).contains("modes=1920x1080@50 mode-fixed=scaled\n")
     assert parse(["display", "inventory"])?.role() == .Graphics && parse(["display", "list"])?.role() == .Viewer

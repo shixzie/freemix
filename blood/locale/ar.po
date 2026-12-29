@@ -37967,9 +37967,21 @@ msgctxt "cli.17fcd0a8c611"
 msgid "Display mode set by FreeMix: {size} at {rate} Hz (was {before} at {old} Hz)"
 msgstr "ضبط FreeMix وضع الشاشة: {size} عند {rate} Hz (كان {before} عند {old} Hz)"
 
-msgctxt "cli.16838c3b850c"
-msgid "The display had this mode already; the mode before FreeMix is not known"
-msgstr "كانت الشاشة في هذا الوضع أصلًا؛ والوضع السابق لـ FreeMix غير معروف"
+msgctxt "cli.9ed51be5b000"
+msgid "The display had this mode already; FreeMix did not set it"
+msgstr "كانت الشاشة في هذا الوضع أصلًا؛ ولم يضبطه FreeMix"
+
+msgctxt "cli.b2beb7f8757a"
+msgid "Display mode set by FreeMix: {size} at {rate} Hz (was {before} at {old} Hz; a show that ended without giving it back had left {left} at {was} Hz)"
+msgstr "ضبط FreeMix وضع الشاشة: {size} عند {rate} Hz (كان {before} عند {old} Hz؛ وعرض انتهى دون إعادته ترك {left} عند {was} Hz)"
+
+msgctxt "cli.88e7e67e0e79"
+msgid "The chosen mode is not set: another program looks after this display"
+msgstr "لم يُضبط الوضع المختار: برنامج آخر يتولى هذه الشاشة"
+
+msgctxt "cli.5654230ca34e"
+msgid "The chosen mode is not set: the desktop keeps no note of the mode before it"
+msgstr "لم يُضبط الوضع المختار: لا يحتفظ سطح المكتب بملاحظة عن الوضع السابق"
 
 msgctxt "cli.b6db80ab4b06"
 msgid "The display does not offer the chosen mode"
@@ -38007,9 +38019,21 @@ msgctxt "studio.17fcd0a8c611"
 msgid "Display mode set by FreeMix: {size} at {rate} Hz (was {before} at {old} Hz)"
 msgstr "ضبط FreeMix وضع الشاشة: {size} عند {rate} Hz (كان {before} عند {old} Hz)"
 
-msgctxt "studio.16838c3b850c"
-msgid "The display had this mode already; the mode before FreeMix is not known"
-msgstr "كانت الشاشة في هذا الوضع أصلًا؛ والوضع السابق لـ FreeMix غير معروف"
+msgctxt "studio.9ed51be5b000"
+msgid "The display had this mode already; FreeMix did not set it"
+msgstr "كانت الشاشة في هذا الوضع أصلًا؛ ولم يضبطه FreeMix"
+
+msgctxt "studio.b2beb7f8757a"
+msgid "Display mode set by FreeMix: {size} at {rate} Hz (was {before} at {old} Hz; a show that ended without giving it back had left {left} at {was} Hz)"
+msgstr "ضبط FreeMix وضع الشاشة: {size} عند {rate} Hz (كان {before} عند {old} Hz؛ وعرض انتهى دون إعادته ترك {left} عند {was} Hz)"
+
+msgctxt "studio.88e7e67e0e79"
+msgid "The chosen mode is not set: another program looks after this display"
+msgstr "لم يُضبط الوضع المختار: برنامج آخر يتولى هذه الشاشة"
+
+msgctxt "studio.5654230ca34e"
+msgid "The chosen mode is not set: the desktop keeps no note of the mode before it"
+msgstr "لم يُضبط الوضع المختار: لا يحتفظ سطح المكتب بملاحظة عن الوضع السابق"
 
 msgctxt "studio.b6db80ab4b06"
 msgid "The display does not offer the chosen mode"

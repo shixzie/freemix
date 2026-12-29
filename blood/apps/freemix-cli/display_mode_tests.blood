@@ -17,7 +17,10 @@ test "display modes: the list has a sentence below its rows, with a Spanish and 
         assert said == "display 2  Display mode set by FreeMix: 1920x1080 at 50 Hz (was 3840x2160 at 60 Hz)\n"
         assert cli_translate(said, "es") == "display 2  Modo puesto por FreeMix: 1920x1080 a 50 Hz (antes 3840x2160 a 60 Hz)\n"
         assert arabic.contains(freemix.catalog.catalog_id("cli", "Display mode set by FreeMix: {size} at {rate} Hz (was {before} at {old} Hz)"))
-        for note in [freemix.protocol.DisplayModeNote.Found, .Absent, .Beside, .Refused, .Changed, .Rotated, .Scaled, .Shared, .Fixed] {
+        row.mode_left = .Some(freemix.protocol.DisplayMode { refresh_millihertz: 25_000, ..mode })
+        assert cli_translate(display_mode_sentences([row]), "es") == "display 2  Modo puesto por FreeMix: 1920x1080 a 50 Hz (antes 3840x2160 a 60 Hz; un programa que terminó sin devolverlo había dejado 1920x1080 a 25 Hz)\n"
+        assert arabic.contains(freemix.catalog.catalog_id("cli", "Display mode set by FreeMix: {size} at {rate} Hz (was {before} at {old} Hz; a show that ended without giving it back had left {left} at {was} Hz)"))
+        for note in [freemix.protocol.DisplayModeNote.Found, .Absent, .Beside, .Refused, .Changed, .Held, .Unrecorded, .Rotated, .Scaled, .Shared, .Fixed] {
             row.mode_note = .Some(note)
             let words = freemix.ui.display_note_words(note)
             assert cli_translate(display_mode_sentences([row]), "es") == "display 2  ${words.es}\n"

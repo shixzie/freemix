@@ -14,6 +14,12 @@ test "display modes: the row of an output names the mode that FreeMix set and th
     assert close is .Some(u) && u.en == "Display mode set by FreeMix: 1920x1080 at 59.94 Hz (was 3840x2160 at 60 Hz)"
     let odd = display_mode_words(mode_row(.Some(.Set), 60_052, .Some(0)))
     assert odd is .Some(v) && v.en == "Display mode set by FreeMix: 1920x1080 at 60.05 Hz (was 3840x2160 at ? Hz)"
+    // A show that crashed had left another mode: the display's own stands first.
+    let row = mode_row(.Some(.Set), 25_000, .Some(60_000))
+    row.mode_left = .Some(freemix.protocol.DisplayMode { width: 1920, height: 1080, refresh_millihertz: 50_000 })
+    let after = display_mode_words(row)
+    assert after is .Some(w) && w.en == "Display mode set by FreeMix: 1920x1080 at 25 Hz (was 3840x2160 at 60 Hz; a show that ended without giving it back had left 1920x1080 at 50 Hz)"
+        && w.es.contains("(antes 3840x2160 a 60 Hz; un programa que terminó sin devolverlo había dejado 1920x1080 a 50 Hz)")
     assert display_mode_words(mode_row(.None, 50_000, .None)).is_none()
     let waiting = freemix.protocol.DisplaySignalStatus { mode_note: .Some(.Beside), slot: .Primary, source: .Program, signal: .Waiting(.DisplayAbsent) }
     assert display_mode_words(waiting).is_none()
@@ -21,7 +27,7 @@ test "display modes: the row of an output names the mode that FreeMix set and th
 
 test "display modes: every other note has a sentence of its own in both languages" {
     let seen: Vec<str> = []
-    for note in [freemix.protocol.DisplayModeNote.Found, .Absent, .Beside, .Refused, .Changed, .Rotated, .Scaled, .Shared, .Fixed] {
+    for note in [freemix.protocol.DisplayModeNote.Found, .Absent, .Beside, .Refused, .Changed, .Held, .Unrecorded, .Rotated, .Scaled, .Shared, .Fixed] {
         let .Some(t) = display_mode_words(mode_row(.Some(note), 50_000, .None)) else { assert false; return }
         assert t == display_note_words(note) && t.en != t.es && t.en.len() <= 90 && t.es.len() <= 90 && !seen.contains(t.en)
         seen.push(t.en.clone())

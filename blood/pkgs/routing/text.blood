@@ -79,6 +79,7 @@ pub fn signal_text(row: freemix.protocol.DisplaySignalStatus) -> str {
     }
     if row.mode_note is .Some(note) { state = "${state} mode-note=${note.token()}" }
     if row.mode_before is .Some(old) { state = "${state} mode-before=${mode_text(old)}" }
+    if row.mode_left is .Some(left) { state = "${state} mode-left=${mode_text(left)}" }
     let launch = if row.overridden { " (launch override)" } else { "" }
     "display ${row.slot.number()} ${row.source.token()} ${state}${launch}"
 }

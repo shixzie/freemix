@@ -45,6 +45,8 @@ pub struct DisplaySignalStatus {
     @std.Json(omit_empty: true) pub mode_note: Option<DisplayModeNote> = .None
     /// With `Set`, the mode that the display had before FreeMix.
     @std.Json(omit_empty: true) pub mode_before: Option<DisplayMode> = .None
+    /// With `mode_before`, if an earlier show ended without giving that back: the mode that it had left on the display.
+    @std.Json(omit_empty: true) pub mode_left: Option<DisplayMode> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -133,7 +135,8 @@ pub fn validate_display_signals(slots: [DisplaySignalStatus]) fails { WireError 
     let last = 0u64
     for row in slots {
         if row.slot.number() <= last || !display_source_valid(row.source) ||
-            (row.signal is .Active { mode, .. } && !mode.is_valid()) || (row.mode_before is .Some(old) && !old.is_valid()) { fail invalid_display() }
+            (row.signal is .Active { mode, .. } && !mode.is_valid()) || (row.mode_before is .Some(old) && !old.is_valid()) ||
+            (row.mode_left is .Some(left) && !left.is_valid()) { fail invalid_display() }
         last = row.slot.number()
     }
 }

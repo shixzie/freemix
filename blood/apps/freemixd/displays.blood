@@ -9,6 +9,7 @@ pub struct ScreenStatus {
     pub mode_fallback: bool = false
     pub mode_note: Option<str> = .None
     pub mode_before: Option<str> = .None
+    pub mode_left: Option<str> = .None
     pub hdr: Option<str> = .None
     pub health: freemix.presenter.OutputHealth = .Waiting
     pub frames: u64 = 0
@@ -187,6 +188,8 @@ priv fn wire_mode_note(note: freemix.io.DisplayModeNote) -> freemix.protocol.Dis
         .Beside => .Beside,
         .Refused => .Refused,
         .Changed => .Changed,
+        .Held => .Held,
+        .Unrecorded => .Unrecorded,
         .Rotated => .Rotated,
         .Scaled => .Scaled,
         .Shared => .Shared,
@@ -197,12 +200,14 @@ priv fn wire_mode_note(note: freemix.io.DisplayModeNote) -> freemix.protocol.Dis
 priv fn display_signal(row: freemix.presenter.OutputStatus, overridden: bool) -> freemix.protocol.DisplaySignalStatus {
     let note: Option<freemix.protocol.DisplayModeNote> = .None
     let before: Option<freemix.protocol.DisplayMode> = .None
+    let left: Option<freemix.protocol.DisplayMode> = .None
     if row.state is .Active(shown) {
         if shown.mode_note is .Some(n) { note = .Some(wire_mode_note(n)) }
         if shown.mode_before is .Some(m) { before = .Some(wire_display_mode(m)) }
+        if shown.mode_left is .Some(m) { left = .Some(wire_display_mode(m)) }
     }
     freemix.protocol.DisplaySignalStatus {
-        slot: wire_slot(row.output), source: wire_source(row.source), overridden, mode_note: note, mode_before: before,
+        slot: wire_slot(row.output), source: wire_source(row.source), overridden, mode_note: note, mode_before: before, mode_left: left,
         signal: match row.state {
             .Waiting(reason) => .Waiting(wire_wait(reason)),
             .Active(a) => .Active {
@@ -270,6 +275,7 @@ priv fn report_display(row: freemix.presenter.OutputStatus) -> ScreenStatus need
             out.mode_fallback = active.mode_fallback
             if active.mode_note is .Some(note) { out.mode_note = .Some(note.as_str()) }
             if active.mode_before is .Some(old) { out.mode_before = .Some(old.format()) }
+            if active.mode_left is .Some(left) { out.mode_left = .Some(left.format()) }
             out.hdr = .Some(active.hdr.as_str())
         },
         .Waiting(reason) => out.state = reason.as_str(),

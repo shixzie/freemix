@@ -1224,13 +1224,17 @@ Protocol 2.42 makes fullscreen display outputs project configuration
 - An output with an exact mode sets it on its display, where the presenter
   can (X11). The row of an output may then have `mode_note`, and with `Set`
   also `mode_before`: `Set` (by the daemon; `mode_before` comes back at the
-  end), `Found` (the display had it already, so the mode before is not known),
-  and beside `mode_fallback` `Absent` (not offered), `Beside` (it would overlap
-  the display beside it), `Refused` (by the desktop), `Changed` (by the desktop
-  during the show), `Rotated`, `Scaled`, `Shared` (a part or a mirror of another
+  end; with `mode_left` an earlier show ended without giving that back, and
+  had left this other mode), `Found` (the display had it already, not from the
+  daemon), and beside `mode_fallback` `Absent` (not offered), `Beside` (it would
+  overlap the display beside it), `Refused` (by the desktop), `Changed` (by the
+  desktop during the show, or the display went when the mode was set and came
+  back with another; not set again before the next edit), `Held` (another
+  program looks after the display), `Unrecorded` (the mode before cannot be
+  written down on the X server), `Rotated`, `Scaled`, `Shared` (a part or a mirror of another
   display) or `Fixed` (no way to change it). A display of the inventory may have
   `mode_fixed` with one of the last four: why it offers its current mode only.
-  All three are left out when there is nothing to say.
+  All of these are left out when there is nothing to say.
 - `display_inventory_request` (`request_id`) is a read-only query. It names
   the server's displays, so it needs the `edit_project` permission (as
   configuring a display output does); any other session is answered with an

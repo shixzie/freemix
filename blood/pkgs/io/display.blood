@@ -99,16 +99,20 @@ pub fn DisplayMode.words(m: DisplayMode) -> str {
 pub enum DisplayModeNote {
     /// FreeMix set it, and knows the mode before it.
     Set
-    /// The display had it when the output took it. An earlier run may have left it there, so the mode before FreeMix is
-    /// not known.
+    /// The display had it when the output took it, and not from FreeMix.
     Found
     /// The display does not offer the wish.
     Absent
     /// The wish would reach over the display beside it.
     Beside
     Refused
-    /// Somebody else changed the mode during the show.
+    /// Somebody else changed the mode during the show, or the display went away when the mode was set and came back with
+    /// another. It is not set again until the operator asks.
     Changed
+    /// Another program, such as a second daemon, looks after the mode of this display.
+    Held
+    /// The mode before could not be written down on the server, so nobody could give it back after a crash.
+    Unrecorded
     /// These four say why a display offers no other mode: turned, scaled, a part or a mirror of another one, or no way
     /// to ask for it.
     Rotated
@@ -125,6 +129,8 @@ pub fn DisplayModeNote.as_str(n: DisplayModeNote) -> str {
         .Beside => "beside",
         .Refused => "refused",
         .Changed => "changed",
+        .Held => "held",
+        .Unrecorded => "unrecorded",
         .Rotated => "rotated",
         .Scaled => "scaled",
         .Shared => "shared",
@@ -629,6 +635,8 @@ pub struct DisplayInfo {
     /// Why there is one mode only, or what became of the last wish, and the mode before FreeMix set this one.
     pub note: Option<DisplayModeNote> = .None
     pub before: Option<DisplayMode> = .None
+    /// With `before`: the mode that a show had left on the display when it ended without giving the old one back.
+    pub left: Option<DisplayMode> = .None
 }
 
 pub fn DisplayInfo.new(id: DisplayId, name: str, current_mode: DisplayMode) -> DisplayInfo {
@@ -668,6 +676,7 @@ priv struct ModeAnswer {
     wanted: Option<DisplayMode> = .None
     note: Option<DisplayModeNote> = .None
     before: Option<DisplayMode> = .None
+    left: Option<DisplayMode> = .None
 }
 
 priv fn DisplayInfo.answer(info: DisplayInfo, request: ModeRequest) -> ModeAnswer {
@@ -681,7 +690,8 @@ priv fn DisplayInfo.answer(info: DisplayInfo, request: ModeRequest) -> ModeAnswe
     let met = wanted == now
     // Between a change and the word about it the two do not fit together for a moment.
     let note: Option<DisplayModeNote> = if info.note is .Some(n) && n.holds() == met && !(met && n.fixes()) { .Some(n) } else { .None }
-    ModeAnswer { mode: now, fallback: !met, wanted: .Some(wanted), note, before: if note == .Some(.Set) { info.before } else { .None } }
+    let ours = note == .Some(.Set)
+    ModeAnswer { mode: now, fallback: !met, wanted: .Some(wanted), note, before: if ours { info.before } else { .None }, left: if ours { info.left } else { .None } }
 }
 
 pub fn sort_displays(displays: Vec<DisplayInfo>) -> Vec<DisplayInfo> {
@@ -709,6 +719,8 @@ pub struct ActiveDisplay {
     pub mode_note: Option<DisplayModeNote> = .None
     /// With `.Set`, the mode before it.
     pub mode_before: Option<DisplayMode> = .None
+    /// With `mode_before`: what an earlier show had left on the display when it ended without giving that back.
+    pub mode_left: Option<DisplayMode> = .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -1006,6 +1018,7 @@ pub fn DisplayOutputTracker.reconcile(
                         wanted: answer.wanted,
                         mode_note: answer.note,
                         mode_before: answer.before,
+                        mode_left: answer.left,
                     })
                 }
             }

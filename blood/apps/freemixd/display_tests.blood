@@ -93,13 +93,14 @@ test "display guides: one saved display can mark the shared Program without alte
 test "display: the row of an output has the note about its mode and the mode before it, on the wire and over HTTP" {
     let (large, small) = (freemix.io.DisplayMode.new(3840, 2160, 60_000), freemix.io.DisplayMode.new(1920, 1080, 50_000))
     let shown = freemix.io.ActiveDisplay { id: freemix.io.DisplayId { value: "desk" }, name: "Desk", x: 0, y: 0, mode: small, mode_fallback: false,
-        hdr: .Sdr, wanted: .Some(small), mode_note: .Some(.Set), mode_before: .Some(large) }
+        hdr: .Sdr, wanted: .Some(small), mode_note: .Some(.Set), mode_before: .Some(large), mode_left: .Some(freemix.io.DisplayMode.new(1920, 1080, 25_000)) }
     let row = freemix.presenter.OutputStatus { output: 0, source: .Program, state: .Active(shown), health: .Live, frames: 1, rejected: 0, last_pts_ns: .None }
     let wire = display_signal(row, false)
     assert wire.mode_note == .Some(.Set) && wire.mode_before is .Some(m) && m.width == 3840 && m.refresh_millihertz == 60_000
+    assert wire.mode_left is .Some(left) && left.refresh_millihertz == 25_000
     let http = report_display(row)
-    assert http.mode_note == .Some("set") && http.mode_before == .Some("3840x2160@60000") && http.mode == .Some("1920x1080@50000")
-    for (note, word) in [(freemix.io.DisplayModeNote.Found, "found"), (.Absent, "absent"), (.Beside, "beside"), (.Refused, "refused"), (.Changed, "changed"),
+    assert http.mode_note == .Some("set") && http.mode_before == .Some("3840x2160@60000") && http.mode_left == .Some("1920x1080@25000") && http.mode == .Some("1920x1080@50000")
+    for (note, word) in [(freemix.io.DisplayModeNote.Found, "found"), (.Absent, "absent"), (.Beside, "beside"), (.Refused, "refused"), (.Changed, "changed"), (.Held, "held"), (.Unrecorded, "unrecorded"),
         (.Rotated, "rotated"), (.Scaled, "scaled"), (.Shared, "shared"), (.Fixed, "fixed")] { assert note.as_str() == word && wire_mode_note(note).token() == word }
 }
 

@@ -10,6 +10,11 @@ pub fn display_mode_words(row: freemix.protocol.DisplaySignalStatus) -> Option<G
     let .Some(first) = row.mode_before else { return .None }
     let (size, before) = ("${mode.width}x${mode.height}", "${first.width}x${first.height}")
     let (rate, old) = (display_rate(mode), display_rate(first))
+    if row.mode_left is .Some(stood) {
+        let (left, was) = ("${stood.width}x${stood.height}", display_rate(stood))
+        return .Some(guide_text("Display mode set by FreeMix: ${size} at ${rate} Hz (was ${before} at ${old} Hz; a show that ended without giving it back had left ${left} at ${was} Hz)",
+            "Modo puesto por FreeMix: ${size} a ${rate} Hz (antes ${before} a ${old} Hz; un programa que terminó sin devolverlo había dejado ${left} a ${was} Hz)"))
+    }
     .Some(guide_text("Display mode set by FreeMix: ${size} at ${rate} Hz (was ${before} at ${old} Hz)",
         "Modo puesto por FreeMix: ${size} a ${rate} Hz (antes ${before} a ${old} Hz)"))
 }
@@ -25,8 +30,8 @@ priv fn display_rate(mode: freemix.protocol.DisplayMode) -> str {
 pub fn display_note_words(note: freemix.protocol.DisplayModeNote) -> GuideText {
     match note {
         .Set => guide_text("Display mode set by FreeMix", "Modo de pantalla puesto por FreeMix"),
-        .Found => guide_text("The display had this mode already; the mode before FreeMix is not known",
-            "La pantalla ya tenía este modo; no se sabe cuál había antes de FreeMix"),
+        .Found => guide_text("The display had this mode already; FreeMix did not set it",
+            "La pantalla ya tenía este modo; no lo puso FreeMix"),
         .Absent => guide_text("The display does not offer the chosen mode",
             "La pantalla no ofrece el modo elegido"),
         .Beside => guide_text("The chosen mode is not set: it would overlap the display beside it",
@@ -35,6 +40,10 @@ pub fn display_note_words(note: freemix.protocol.DisplayModeNote) -> GuideText {
             "El escritorio rechazó el modo elegido"),
         .Changed => guide_text("The desktop changed the mode during the show; FreeMix leaves it",
             "El escritorio cambió el modo durante el programa; FreeMix lo deja así"),
+        .Held => guide_text("The chosen mode is not set: another program looks after this display",
+            "No se pone el modo elegido: otro programa se ocupa de esta pantalla"),
+        .Unrecorded => guide_text("The chosen mode is not set: the desktop keeps no note of the mode before it",
+            "No se pone el modo elegido: el escritorio no guarda nota del modo anterior"),
         .Rotated => guide_text("This display is rotated: FreeMix does not change its mode",
             "Esta pantalla está girada: FreeMix no cambia su modo"),
         .Scaled => guide_text("This display is scaled: FreeMix does not change its mode",

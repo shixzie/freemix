@@ -511,10 +511,21 @@ leaves it (after two seconds) or the show ends. While it holds, the output's
 row says so and names the mode before. Of two rates the nearer one is taken. A
 mode is not set, and `mode_fallback` with a reason (`mode_note`) stands in the
 row, if the display does not offer it, if it would overlap the display beside
-it, if the server refuses it, or if the display is rotated, scaled, or a part
-or mirror of another. Interlaced modes are not offered. If the desktop changes
-the mode during the show, FreeMix leaves it so. While a screen changes its mode
-the X server may stand still, and with it the other display output; Program,
+it, if the server refuses it, if another program looks after the display, or if
+the display is rotated, scaled, or a part or mirror of another. Interlaced
+modes are not offered.
+
+Before it sets a mode, FreeMix writes the display's own one down on the X
+server, in a property of the root window (`_FREEMIX_MODE:` and the ID of the
+display). After a crash the next daemon that sets a mode there reads it, says
+so in the row, and gives the display its own mode back at the end. If the
+server does not keep the note, no mode is set.
+
+If the desktop changes the mode during the show, or if the display goes for a
+moment when its mode is set and comes back with another, FreeMix leaves it so
+until the output's mode is edited or the output leaves the display for more
+than two seconds. While a screen changes its mode the X server may stand still,
+and with it the other display output and a capture of that desktop; Program,
 recordings and streams go on.
 
 A display whose cable is out is `display-absent`, also when the desktop leaves

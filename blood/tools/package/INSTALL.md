@@ -226,18 +226,20 @@ Without them freemixd refuses to start and names the reason. With
 
 An output saved with an exact mode sets that mode on its display and puts the old one back
 at the end of the show. An output with the current mode changes nothing. If freemixd is
-killed or crashes, the display stays in the mode of the show, and freemixd cannot know the
-old one at its next start. The log of the show names it:
+killed or crashes, the display stays in the mode of the show. Start freemixd again on the
+same desktop with the same project: it finds the display's own mode, which it had written
+down on the X server, says so in the output's row, and gives it back when that show ends.
+A show whose output has the current mode does not.
 
-    freemixd: display DP-1: mode set to 1920x1080 at 50 Hz, was 3840x2160 at 60 Hz
-
-Put it back in the settings of the desktop, or with the name of the socket from `xrandr`:
+The note ends with the X server. If that was restarted too and a display still has a wrong
+mode, or if no other show follows, put it back in the settings of the desktop, or with the
+name of the socket from `xrandr`:
 
     xrandr --output DP-1 --mode 3840x2160 --rate 60
 
-Do that before the next show. The mode that the crash left is all that freemixd can see then:
-if that show sets yet another mode, the row says "was" with the left mode, and that one is
-put back at its end, not the display's own.
+The log of the show names the old mode in its first line about that display:
+
+    freemixd: display DP-1: mode set to 1920x1080 at 50 Hz, was 3840x2160 at 60 Hz
 
 ## Web pages and memory
 
