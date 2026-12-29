@@ -127,7 +127,7 @@ def show(held):
 HANG = """globalThis.__hung=[];{const real=fetch;globalThis.fetch=(u,o={})=>{
   const path=new URL(u,location.origin).pathname;
   if(!path.startsWith('/v1/guest/'))return real(u,o);
-  const one={path,from:performance.now(),to:null};__hung.push(one);
+  const one={path,body:o.body,kept:!!o.keepalive,from:performance.now(),to:null};__hung.push(one);
   return new Promise((_,no)=>{const s=o.signal,end=()=>{one.to=performance.now();no(s.reason);};
     if(s)if(s.aborted)end();else s.addEventListener('abort',end);});};}0"""
 GOES_ON = "The studio page does not answer, but your call goes on."
@@ -172,11 +172,12 @@ def stuck(held):
     ana.page.press("#leave")
     wait("Leave switches both off at once", 1, lambda: not live(), 0.02)
     left, told = now(), ana.look()
-    asks = hung("/v1/guest/act")
-    check("while the lobby has not answered", len(asks) == 1 and asks[0][1] is None, asks)
+    # The page also reports its devices there every 5 s, and those requests are given up after 10 s.
+    leaves = lambda: ana.page.run("__hung.filter(x=>x.path==='/v1/guest/act'&&JSON.parse(x.body).act==='Leave').map(x=>[x.to,x.kept])")
+    check("while the lobby has not answered, asked once and also for a tab that is closed now", leaves() == [[None, True]], leaves())
     check("the call is over and the page says so", told["state"] == "closed" and told["status"].startswith("You left."), ana.told())
     time.sleep(6)
-    check("and the request still hangs", hung("/v1/guest/act")[0][1] is None)
+    check("and the request still hangs", leaves() == [[None, True]], leaves())
     quiet = left + 1.5, now()
     studio.cli("record", "stop", "--wait")
     time.sleep(1)

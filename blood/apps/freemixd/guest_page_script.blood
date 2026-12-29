@@ -53,16 +53,16 @@ let heard=false,tone=null,meter=null,stops=0;
 
 // ---- Requests ----
 
-async function post(path,body,auth){
+async function post(path,body,auth,more={}){
   const headers={'Content-Type':'application/json'};
   if(auth)headers.Authorization='Bearer '+auth;
   let r;
   try{
-    r=await fetch(path,{method:'POST',headers,body:JSON.stringify(body),cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(10000)});
+    r=await fetch(path,{method:'POST',headers,body:JSON.stringify(body),cache:'no-store',credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal:AbortSignal.timeout(10000),...more});
   }catch(e){return {refusal:'Network'};}
   try{return await r.json();}catch(e){return {refusal:'Network'};}
 }
-const act=what=>post('/v1/guest/act',{epoch,act:what},token);
+const act=(what,more)=>post('/v1/guest/act',{epoch,act:what},token,more);
 
 async function claim(){
   if(!claimKey){
@@ -515,8 +515,9 @@ $('heard').onclick=()=>{heard=true;$('heard').hidden=true;$('speakerstate').text
 $('connect').onclick=connect;
 $('chat').onsubmit=e=>{e.preventDefault();sendText();};
 $('here').onclick=link;
-// Whoever leaves is off at once, with the camera and its light, also when the answer takes long. Nothing here needs it.
-$('leave').onclick=()=>{act('Leave');end('Left');};
+// Whoever leaves is off at once, with the camera and its light, also when the answer takes long. Nothing here needs it,
+// and the request outlives a tab that is closed right after.
+$('leave').onclick=()=>{act('Leave',{keepalive:true});end('Left');};
 setInterval(()=>{if(state&&!$('room').hidden)report();},5000);
 
 refresh();
