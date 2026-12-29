@@ -5711,7 +5711,10 @@ implementation). Each part adds its sentence here when it lands.
   wait. What follows a failure for good is not counted. Ticks that the
   show skipped just before a stop are missing from no file. The media
   status of a recorder adds `earlier_takes` with `dropped`, `repeated`,
-  `silent` and `disk_lost` of the takes before this one.
+  `silent`, `disk_lost` and `missing_by_show` of the takes before this one.
+  `missing_by_show`, also in the row of each recorder and stream, counts
+  those of `dropped` that the show skipped in a stall too long to be made
+  up for. What an encoder with a full queue refused is not among them.
   Program format tokens `ffv1-422`, `dnxhr-hq` and
   `mpeg2-422` request 8-bit 4:2:2 video and 24-bit PCM in Matroska. The
   MPEG-2 profile uses independent progressive pictures. `prores-lt`,

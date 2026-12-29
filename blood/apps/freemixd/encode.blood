@@ -397,6 +397,8 @@ priv fn make_up(mut d: Destination, handle: freemix.live_sink.SinkHandle) needs 
     d.status.silent += done
     if d.recorder { d.status.missing += missed - done }
     d.status.dropped += missed - done
+    // What an output with a full queue refused before the limit is its own loss.
+    d.status.missing_by_show += missed - most
     d.missed = missed
     d.made_up = done
     d.held_by = handle.id

@@ -1,0 +1,68 @@
+namespace freemixd_main
+
+// Whom the closing lines blame: the show, which skipped pictures, or the output, which was late. The outputs are those of
+// `encode_backlog_tests.blood`.
+
+/// The lines that tell of a loss.
+priv fn lw_lines(d: DestinationStatus) -> Vec<str> { closing_lines(d).filter { line => !line.contains("frames recorded") } }
+
+test "late words: pictures that the show skipped are not the recorder's fault" {
+    provide { EbSinks(100_000, 0), StorageReadings([]) } {
+        let d = local_test_recorder(1, "/safe", false)?
+        for t in [100u64, 101, 105] { eb_tick(mut d, t) }
+        assert d.status.missing_by_show == 0
+        assert lw_lines(d.status) == ["freemixd: recorder 1: the show skipped 3 pictures; its file repeats the one before them there, in silence, and is as long as the show"].to_vec()
+    }
+}
+
+test "late words: of a long stall, what no file has is the show's too, in this take and in earlier ones" {
+    provide { EbSinks(100_000, 0), StorageReadings([]) } {
+        let d = local_test_recorder(1, "/safe", false)?
+        let most = 4 * d.spec.fps_num / d.spec.fps_den
+        eb_tick(mut d, 0)
+        // 30 more than are made up for.
+        eb_tick(mut d, most + 31)
+        assert d.status.silent == most && d.status.dropped == 30 && d.status.missing == 30 && d.status.missing_by_show == 30
+        let want = ["freemixd: recorder 1: the show skipped ${most + 30} pictures; its file repeats the one before them for ${most} of them, in silence, and lacks 30"].to_vec()
+        assert lw_lines(d.status) == want
+        fresh_take(mut d)
+        assert d.status.missing_by_show == 0
+        assert d.status.earlier_takes == .Some(EarlierTakes { dropped: 30, repeated: most, silent: most, missing_by_show: 30 })
+        assert lw_lines(d.status) == want
+        // The third take is as unlucky, and the sums are told.
+        for t in [1_000u64, 1_000 + most + 6] { eb_tick(mut d, t) }
+        fresh_take(mut d)
+        assert d.status.earlier_takes is .Some(sum) && sum.missing_by_show == 35 && sum.silent == 2 * most
+    }
+}
+
+test "late words: what a full encoder refuses of the pictures that the show skipped is the encoder's" {
+    provide { EbSinks(3, 2), StorageReadings([]) } {
+        let d = local_test_recorder(1, "/safe", false)?
+        let most = 4 * d.spec.fps_num / d.spec.fps_den
+        eb_tick(mut d, 0)
+        // The first file has room for two of them.
+        eb_tick(mut d, most + 31)
+        assert d.status.silent == 2 && d.status.dropped == most + 28 && d.status.missing_by_show == 30
+        assert lw_lines(d.status) == [
+            "freemixd: recorder 1: the show skipped 32 pictures; its file repeats the one before them for 2 of them, in silence, and lacks 30",
+            "freemixd: recorder 1: could not keep up: 0 pictures repeated, ${most - 2} ticks lost",
+        ].to_vec()
+    }
+}
+
+test "late words: a stream names both causes in two lines, one of them alone, or nothing" {
+    let row = DestinationStatus { kind: "stream", id: 2, output: .None, accepted: 100 }
+    assert lw_lines(row).is_empty()
+    row.repeated = 5
+    assert lw_lines(row) == ["freemixd: stream 2: could not keep up: 5 pictures repeated, 0 ticks lost"].to_vec()
+    row.silent = 1
+    assert lw_lines(row) == [
+        "freemixd: stream 2: the show skipped 1 picture; the stream repeats the one before them there, in silence, and is as long as the show",
+        "freemixd: stream 2: could not keep up: 4 pictures repeated, 0 ticks lost",
+    ].to_vec()
+    // Shorter than the show, but through no fault of the show.
+    row.dropped = 7
+    assert lw_lines(row)[0].ends_with("; the stream repeats the one before them there, in silence")
+    assert lw_lines(row)[1].ends_with("4 pictures repeated, 7 ticks lost")
+}

@@ -2,7 +2,13 @@ namespace freemixd_main
 
 /// What a recorder counted in the takes before the current one, for figures that are about the whole launch.
 @derive(Copy, Eq, Show, std.Json)
-pub struct EarlierTakes { pub dropped: u64 = 0, pub repeated: u64 = 0, pub silent: u64 = 0, pub disk_lost: u64 = 0 }
+pub struct EarlierTakes {
+    pub dropped: u64 = 0
+    pub repeated: u64 = 0
+    pub silent: u64 = 0
+    pub disk_lost: u64 = 0
+    pub missing_by_show: u64 = 0
+}
 
 /// Only this summary crosses the HTTP boundary. Encoder options, file names,
 /// child arguments, stream endpoints and credentials stay in the driver.
@@ -33,6 +39,8 @@ pub struct DestinationStatus {
     pub repeated: u64 = 0
     /// Those of `repeated` that the show skipped. They are silent, as nothing was mixed for them.
     pub silent: u64 = 0
+    /// Those of `dropped` that the show skipped in a stall too long to be made up for. The rest is the output's own loss.
+    pub missing_by_show: u64 = 0
     pub samples: u64 = 0
     pub finalized: u64 = 0
     pub failure: Option<freemix.protocol.OutputFailure> = .None

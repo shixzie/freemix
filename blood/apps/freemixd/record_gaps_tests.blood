@@ -85,7 +85,8 @@ test "recording gaps: the closing log counts every take since the launch, not th
         fresh_take(mut d)
         let lines = closing_lines(d.status)
         assert lines.contains("freemixd: recorder 1: ${d.status.accepted - 60} frames recorded")
-        assert lines.contains("freemixd: recorder 1: could not keep up: 6 pictures repeated, 2 of them silent, 110 ticks lost")
+        assert lines.contains("freemixd: recorder 1: the show skipped 2 pictures; its file repeats the one before them there, in silence")
+        assert lines.contains("freemixd: recorder 1: could not keep up: 4 pictures repeated, 110 ticks lost")
     }
 }
 
@@ -121,7 +122,7 @@ test "recording gaps: a daemon that ends during a pause counts the ticks up to i
         live.destinations.push(move d)
         let _ = service_outputs(mut live, true)
         assert live.destinations[0].status.dropped == 50 && live.destinations[0].status.missing == 50
-        assert closing_lines(live.destinations[0].status).contains("freemixd: recorder 1: could not keep up: 0 pictures repeated, 0 of them silent, 50 ticks lost")
+        assert closing_lines(live.destinations[0].status).contains("freemixd: recorder 1: could not keep up: 0 pictures repeated, 50 ticks lost")
         // Draining again adds nothing.
         let _ = service_outputs(mut live, true)
         assert live.destinations[0].status.dropped == 50
@@ -138,7 +139,7 @@ test "recording gaps: a stop and start between two frames counts the pause that 
         d.starts = 7
         set_desired(mut d, true, show, 350 * 40)
         assert d.take == 2 && d.status.dropped == 0 && d.status.earlier_takes == .Some(EarlierTakes { dropped: 50 })
-        assert closing_lines(d.status).contains("freemixd: recorder 1: could not keep up: 0 pictures repeated, 0 of them silent, 50 ticks lost")
+        assert closing_lines(d.status).contains("freemixd: recorder 1: could not keep up: 0 pictures repeated, 50 ticks lost")
     }
 }
 
@@ -156,7 +157,7 @@ test "recording gaps: a retry during the wait after a crash counts the ticks of 
         d.retries_seen = 7
         set_desired(mut d, true, show, 120 * 40)
         assert d.take == 2 && d.retry_at == 0 && d.status.earlier_takes == .Some(EarlierTakes { dropped: 20 })
-        assert closing_lines(d.status).contains("freemixd: recorder 1: could not keep up: 0 pictures repeated, 0 of them silent, 20 ticks lost")
+        assert closing_lines(d.status).contains("freemixd: recorder 1: could not keep up: 0 pictures repeated, 20 ticks lost")
         // One that had failed for good ended there: a retry later gives it no hole.
         let full = rl_slot()?
         for t in 0..10 { rl_tick(mut full, t) }
@@ -185,8 +186,8 @@ test "recording gaps: a whole file lacks nothing when the show skipped ticks jus
 test "recording gaps: the media report names what earlier takes lost, and only then" {
     let row = DestinationStatus { kind: "recorder", id: 1, output: .None }
     assert !std.json.encode(row).contains("earlier_takes")
-    row.earlier_takes = .Some(EarlierTakes { dropped: 50, repeated: 5, silent: 2, disk_lost: 11 })
-    assert std.json.encode(row).contains(r#","earlier_takes":{"dropped":50,"repeated":5,"silent":2,"disk_lost":11}"#)
+    row.earlier_takes = .Some(EarlierTakes { dropped: 50, repeated: 5, silent: 2, disk_lost: 11, missing_by_show: 30 })
+    assert std.json.encode(row).contains(r#","earlier_takes":{"dropped":50,"repeated":5,"silent":2,"disk_lost":11,"missing_by_show":30}"#)
 }
 
 test "recording gaps: a recorder that fails for good while it waits for its next file counts the wait, and nothing after it" {
@@ -207,6 +208,6 @@ test "recording gaps: a recorder that fails for good while it waits for its next
         d.tick = 200
         set_desired(mut d, false, show, 200 * 40)
         assert d.status.dropped == 26
-        assert closing_lines(d.status).contains("freemixd: recorder 1: could not keep up: 0 pictures repeated, 0 of them silent, 36 ticks lost")
+        assert closing_lines(d.status).contains("freemixd: recorder 1: could not keep up: 0 pictures repeated, 36 ticks lost")
     }
 }
