@@ -405,7 +405,8 @@ Still open:
   child. For modules this is closed: they are known by their digests.
 - The list of the names, `vet_named` in `pack.blood`, must be kept in step with the readers by hand.
 - The HLS lists of an output that goes on, and what ffprobe says, are parsed in the daemon without a child; see section 5.2.
-- The number of autosaves that the daemon searches at the start has no limit.
+- A start searches 64 autosaves at most, but it does so for each module that the project does not use, which is up to 256 MiB of
+  text for one module. A project from elsewhere with thousands of tiny modules still holds the start up.
 
 ## 9. Never reviewed or tried
 

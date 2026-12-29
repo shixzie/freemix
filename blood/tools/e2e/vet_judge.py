@@ -790,15 +790,16 @@ def leftovers():
     label, last = "10:00:00:00", 2 ** 64 - 1
     session = lambda name, **more: dict(schema=1, session=name, state="Complete", fps_num=25, fps_den=1, drop_frame=False, start_timecode=label, start_unix_ms=None,
                                         utc_offset_s=None, files=[], switches=[], switches_known_to=0, **more)
-    # Its own check adds the frames to the missing ones, and the sum does not fit.
+    # Its own check adds the frames to the missing ones, and the sum does not fit. That ended the daemon at every start; now it is a bad file.
     large = session("20261229T100002Z")
     large["files"] = [dict(take=1, part=1, role={"Program": {"recorder": 1}}, file="old.mp4", wav=None, reel="A", state="Complete", start_timecode=label, start=0, end=10,
                            frames=last, video=None, audio=None, size=None, sha256=None, gaps=[dict(kind="FramesMissing", start=2, end=4)], gaps_known_to=10)]
     texts = {"freemix-session-20261229T100000Z.json": json.dumps(session("20261229T100000Z")), "freemix-session-20261229T100001Z.json": MARK + "-trap",
-             "freemix-session-20261229T100002Z.json": json.dumps(large), "cam.mp4.sync.json": "{}", "old.mp4": MARK + "-trap"}
+             "freemix-session-20261229T100002Z.json": json.dumps(large), "cam.mp4.sync.json": "{}", "old.mp4": MARK + "-trap",
+             ".freemix-record-old.mp4.fmr": MARK + "-trap"}
     for name, text in texts.items():
         with open(rec + "/" + name, "w") as f: f.write(text)
-    bad = [name for name in texts if "100001Z" in name or "100002Z" in name]
+    bad = [name for name in texts if "100001Z" in name or name.endswith(".fmr")]
     before = tree(rec)
     d = Daemon(show, more=record)
     runs(d, "recording notes")
