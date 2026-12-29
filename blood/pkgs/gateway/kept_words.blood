@@ -1,0 +1,165 @@
+namespace freemix.gateway
+
+// What a person typed outlasts the answer that did not carry it out. The gateway keeps no draft: the answer holds the
+// words, as text to copy and, for a title and a look, as the form once more. Nothing here sends an order, and a form
+// that was filled in under another sign-in says so before anybody can send it.
+
+priv const LOOK_REVIEW: str = "input-look-review"
+
+priv fn look_order(op: str) -> bool { op == "input-look" || op == LOOK_REVIEW }
+
+/// The fields of an order that a person types into, with the labels of its page. Empty for an order that is only pressed.
+priv fn typed_fields(es: bool, op: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    match op {
+        "rename" | "input-add" | "replay-save" | "replay-event-name" => out.push(("name", tr(es, "Name", "Nombre"))),
+        "input-delay" => out.push(("delay", tr(es, "Delay in frames", "Retardo en fotogramas"))),
+        "fade" | "black" | "restore" => out.push(("ms", "${tr(es, "Duration", "Duración")} (ms)")),
+        "stream" | "stop-stream" => out.push(("slot", tr(es, "Target", "Destino"))),
+        "mixer-set" => out.push(("gain", tr(es, "Fader (dB)", "Fader (dB)"))),
+        "mixer-group-create" | "mixer-group-name" => out.push(("group-name", tr(es, "Group name", "Nombre del grupo"))),
+        "mixer-ceiling-set" => {
+            out.push(("output-number", tr(es, "Number", "Número")))
+            out.push(("ceiling", tr(es, "Ceiling (dBTP)", "Techo (dBTP)")))
+        }
+        _ => if look_order(op) { return look_fields(es) },
+    }
+    out
+}
+
+/// Every field of the form of a look.
+priv fn look_fields(es: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for what in ["crop", "place", "mask"] {
+        let legend = match what { "crop" => tr(es, "Crop", "Recorte"), "place" => tr(es, "Place in the picture", "Lugar en la imagen"), _ => tr(es, "Mask", "Máscara") }
+        for i in 0..4u64 { out.push(("${what}-${LOOK_BOX[i]}", "${legend}, ${look_box_name(es, i)}")) }
+    }
+    out.push(("mask-invert", tr(es, "Hide the inside", "Ocultar el interior")))
+    out.push(("opacity", tr(es, "Opacity", "Opacidad")))
+    let camera = tr(es, "Camera position", "Posición de la cámara")
+    out.push(("camera-pan", "${camera}, ${tr(es, "Pan", "Giro")}"))
+    out.push(("camera-tilt", "${camera}, ${tr(es, "Tilt", "Inclinación")}"))
+    out.push(("camera-zoom", "${camera}, ${tr(es, "Zoom", "Zoom")}"))
+    for n in 1..=freemix.protocol.MAX_SCENE_LAYER_EFFECTS {
+        let line = "${tr(es, "Effect", "Efecto")} ${n}"
+        out.push(("effect-${n}", line.clone()))
+        for v in 1..=2u64 { out.push(("effect-${n}-${v}", "${line}, ${tr(es, "Value", "Valor")} ${v}")) }
+    }
+    out
+}
+
+/// One value as it was typed. Already escaped.
+priv fn typed_value(es: bool, name: str, value: str) -> str {
+    if name == "mask-invert" { return tr(es, "On", "Sí") }
+    if name.starts_with("effect-") && look_effect(value).is_some() { return look_effect_name(es, value) }
+    esc(value)
+}
+
+/// The words of a form to read and copy, or "" when nothing was typed. Already escaped.
+priv fn typed_words(es: bool, form: str) -> str {
+    let rows: str = ""
+    for (name, label) in typed_fields(es, field(form, "op")) {
+        let value = field(form, name)
+        if !std.text.trim(value).is_empty() { rows.push("<p>${label}: <span class='value' dir='auto'>${typed_value(es, name, value)}</span></p>") }
+    }
+    if rows.is_empty() { "" } else { typed_section(es, rows) }
+}
+
+priv fn typed_section(es: bool, rows: str) -> str {
+    "<section id='typed'><h2>${tr(es, "This is what you typed:", "Esto es lo que escribiste:")}</h2>${rows}</section>"
+}
+
+/// The page that a form came from, also where its path says so and not the form.
+priv fn form_page(path: str, form: str, deck: bool) -> str {
+    if path == "/titles/action" { return "/titles" }
+    if path == "/mixer/action" { return if field(form, "page") == "/mixer/buses" { "/mixer/buses" } else { "/mixer" } }
+    origin_page(form, deck)
+}
+
+/// Whether the answer to a form that is not carried out must hold more than the refusal.
+priv fn holds_words(path: str, form: str) -> bool {
+    if path == "/titles/action" { return title_form(form) is .Some(sent) && sent.edits.any { edit => title_edited(edit) } }
+    (path == "/action" || path == "/mixer/action") && !typed_words(false, form).is_empty()
+}
+
+/// The form of a look as hidden fields, for a button that only shows it again.
+priv fn look_carried(es: bool, form: str) -> str {
+    let out = "<form method='post' action='${esc(url("/action", es, false))}'>"
+    for name in ["page", "live", "revision", "input"] { out.push(hidden(name, field(form, name))) }
+    for (name, _) in look_fields(es) { if freemix.api.form_field(form, name) is .Some(value) { out.push(hidden(name, value)) } }
+    "${out}${button(LOOK_REVIEW, tr(es, "Go on with these words", "Seguir con este texto"))}</form>"
+}
+
+/// The answer to a form whose sign-in has ended, or never was. The words are in it, and a way to sign in beside them:
+/// this page stays open, and its button brings a title or a look back into its form.
+priv fn ended_form(path: str, query: str, form: str, es: bool, deck: bool) -> http.Response {
+    if !holds_words(path, form) { return problem(401, es) }
+    let back = form_page(path, form, deck)
+    let words = typed_words(es, form)
+    let on: str = ""
+    let there = url(back, es, false)
+    if path == "/titles/action" {
+        let input = std.num.parse_u64(field(query, "input")) ?? 0
+        let .Some(sent) = title_form(form) else { return problem(401, es) }
+        words = typed_section(es, title_words(sent))
+        if input != 0 {
+            there.push("&input=${input}")
+            on = title_draft(es, input, "", sent, tr(es, "Go on with these words", "Seguir con este texto"))
+        }
+    } else if look_order(field(form, "op")) { on = look_carried(es, form) }
+    let more = "${words}<p>${tr(es, "Sign in in a new tab and leave this page open. Nothing is sent by itself.", "Inicia sesión en una pestaña nueva y deja esta página abierta. Nada se envía por sí solo.")}</p>"
+    more.push("<p>${sign_in_link(es, there)}</p>${on}")
+    problem(401, es, back, false, tr(es, "This sign-in has ended. Nothing was sent.", "Esta sesión ha terminado. No se envió nada."), more)
+}
+
+/// Opens beside the page, so that what is typed there stays.
+priv fn sign_in_link(es: bool, there: str, more: str = "") -> str {
+    "<a target='_blank' rel='noopener' data-guide='link.sign-in' href='${esc(there)}'${more}>${tr(es, "Sign in in a new tab", "Iniciar sesión en una pestaña nueva")}</a>"
+}
+
+/// A form that was filled in under another sign-in, perhaps by another person. It is never carried out.
+priv fn strange_form(ctx: Context, caller: freemix.ingress.CallerContext, auth: Option<str>, path: str, form: str) -> http.Response
+    needs { freemix.api.ControlApi, freemix.ingress.Editors, std.sys.Random } {
+    let es = ctx.es
+    let role = match (try freemix.api.ControlApi.whoami(auth)) { .Ok(who) => role_words(es, who.role), .Err(error) => return problem(http.status_of(error), es, "/", false, "", typed_words(es, form)) }
+    let note = tr(es, "Nothing was sent. You are signed in as ${role} now, and this was typed under another sign-in, perhaps by somebody else. Check it first.",
+        "No se envió nada. Ahora la sesión es de ${role} y esto se escribió en otra sesión, quizá por otra persona. Compruébalo antes.")
+    if path == "/titles/action" {
+        let .Some(sent) = title_form(form) else { return problem(403, es, "/titles") }
+        if ctx.focus == 0 || !caller.role.allows_edit() { return title_kept(ctx, sent, 403, note, false) }
+        return match (try title_again(ctx, caller, auth, sent, 403, note)) { .Ok(page) => page, .Err(_) => title_kept(ctx, sent, 403, note, true) }
+    }
+    if look_order(field(form, "op")) { return look_again(ctx, caller, auth, form, 403, note) }
+    problem(403, es, form_page(path, form, ctx.deck), false, note, typed_words(es, form))
+}
+
+/// A look that was not saved, in its form again with what was typed. Without a form where it could not be saved from it.
+/// `said` stands for the status when it is not empty.
+priv fn look_again(ctx: Context, caller: freemix.ingress.CallerContext, auth: Option<str>, form: str, status: u16, said: str) -> http.Response
+    needs { freemix.api.ControlApi } {
+    let es = ctx.es
+    let more = typed_words(es, form)
+    let id = std.num.parse_u64(field(form, "input")) ?? 0
+    if caller.role.allows_edit() && (try freemix.api.ControlApi.status(auth)) is .Ok(state) && rename_off(state, id).is_empty() {
+        if saved_look(state, id) is .Some(saved) {
+            // Whoever saves after somebody else's change must have been told that there was one.
+            let revision = if status == 409 { "${state.revision}" } else { field(form, "revision") }
+            let begin = "<form method='post' action='${esc(url("/action", es, false))}'>${hidden("csrf", ctx.csrf)}${hidden("page", "/inputs")}${hidden("live", field(form, "live"))}${hidden("revision", revision)}${hidden("input", "${id}")}"
+            let warned = if status == 409 { "<p>${tr(es, "The show changed before this was saved. Saving it now replaces the look that this input has now.", "La producción cambió antes de guardar esto. Si lo guardas ahora, reemplaza el aspecto que tiene ahora esta entrada.")}</p>" } else { "" }
+            more = "<section id='again'><h2>${tr(es, "Look", "Aspecto")} · ${source(state, id)}</h2>${warned}${look_form(es, begin, look_typed(form, look_text(saved)))}</section>"
+        }
+    }
+    problem(status, es, "/inputs", false, said, more)
+}
+
+/// The answer to a form of `/action` that was not carried out.
+priv fn refused_form(ctx: Context, caller: freemix.ingress.CallerContext, auth: Option<str>, form: str, status: u16, said: str) -> http.Response
+    needs { freemix.api.ControlApi } {
+    if look_order(field(form, "op")) { return look_again(ctx, caller, auth, form, status, said) }
+    problem(status, ctx.es, origin_page(form, ctx.deck), false, said, typed_words(ctx.es, form))
+}
+
+priv fn guide_kept_texts(mut o: Vec<freemix.catalog.PageGuide>) {
+    web_guide(mut o, "link.sign-in", "Opens the sign-in beside this page. What is typed here stays.", "Abre el inicio de sesión junto a esta página. Lo escrito aquí se conserva.")
+    web_guide(mut o, "op.input-look-review", "Shows this look in its form again once you have signed in. Saves nothing.", "Vuelve a mostrar este aspecto en su formulario cuando hayas iniciado sesión. No guarda nada.")
+}

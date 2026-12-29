@@ -34,27 +34,36 @@ priv fn title_lost(ctx: Context, caller: freemix.ingress.CallerContext, auth: Op
 /// `message` must already be escaped. With `again` the form comes too; its one button shows the draft and sends no order.
 priv fn title_kept(ctx: Context, sent: TitleForm, status: u16, message: str, again: bool) -> http.Response {
     let es = ctx.es
-    let typed: str = ""
-    let form: str = ""
-    for edit in sent.edits {
-        if !title_edited(edit) { continue }
-        typed.push("<p>${title_typed(edit)}</p>")
-        form.push("${hidden("s${edit.id}", edit.seen)}${hidden("v${edit.id}", edit.text)}")
-        if title_edit_kind(edit) == "c" { form.push(hidden("a${edit.id}", edit.alpha)) }
-    }
+    let typed = title_words(sent)
     let out = "<section role='alert'><h2>${message}</h2></section>"
     if !typed.is_empty() {
         out.push("<section id='typed'><h2>${tr(es, "This is what you typed:", "Esto es lo que escribiste:")}</h2>${typed}")
-        if again {
-            out.push("<form method='post' autocomplete='off' action='${esc("${url("/titles/action", es, false)}&input=${ctx.focus}")}'>")
-            out.push("${hidden("csrf", ctx.csrf)}${hidden("page", "/titles")}${hidden("revision", "${sent.revision}")}${hidden("base", "${sent.base}")}")
-            out.push("${hidden("server", sent.server)}${hidden("once", sent.once)}${hidden("channel", "${sent.channel}")}${form}")
-            out.push("${button("title-review", tr(es, "Refresh and keep my changes", "Actualizar y conservar mis cambios"))}</form>")
-        }
+        if again { out.push(title_draft(es, ctx.focus, ctx.csrf, sent, tr(es, "Refresh and keep my changes", "Actualizar y conservar mis cambios"))) }
         out.push("</section>")
     }
     out.push("<p><a data-guide='title.all' href='${esc(url("/titles", es, false))}'>${tr(es, "All titles", "Todos los títulos")}</a></p>")
     shell(ctx, out, status)
+}
+
+/// Every changed field as it was typed, or "" when there is none. Already escaped.
+priv fn title_words(sent: TitleForm) -> str {
+    let out: str = ""
+    for edit in sent.edits { if title_edited(edit) { out.push("<p>${title_typed(edit)}</p>") } }
+    out
+}
+
+/// The draft as a form with one button, which shows it in the editor and sends no order. `label` stands on it.
+priv fn title_draft(es: bool, input: u64, csrf: str, sent: TitleForm, label: str) -> str {
+    let out = "<form method='post' autocomplete='off' action='${esc("${url("/titles/action", es, false)}&input=${input}")}'>"
+    out.push("${hidden("csrf", csrf)}${hidden("page", "/titles")}${hidden("revision", "${sent.revision}")}${hidden("base", "${sent.base}")}")
+    out.push("${hidden("server", sent.server)}${hidden("once", sent.once)}${hidden("channel", "${sent.channel}")}")
+    for edit in sent.edits {
+        if !title_edited(edit) { continue }
+        out.push("${hidden("s${edit.id}", edit.seen)}${hidden("v${edit.id}", edit.text)}")
+        if title_edit_kind(edit) == "c" { out.push(hidden("a${edit.id}", edit.alpha)) }
+    }
+    out.push("${button("title-review", label)}</form>")
+    out
 }
 
 /// The words of one field as they were typed. Already escaped.

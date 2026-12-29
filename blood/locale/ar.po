@@ -37966,3 +37966,47 @@ msgstr "هناك مشروع آخر مفتوح الآن، لذلك لم تُحف�
 msgctxt "web.54ca5460e942"
 msgid "Nothing was changed."
 msgstr "لم يتغير شيء."
+
+msgctxt "web.0b067ad1a87e"
+msgid "This sign-in has ended. Nothing was sent."
+msgstr "انتهى تسجيل الدخول هذا. لم يُرسل شيء."
+
+msgctxt "web.731f0300c733"
+msgid "Sign in in a new tab and leave this page open. Nothing is sent by itself."
+msgstr "سجّل الدخول في علامة تبويب جديدة واترك هذه الصفحة مفتوحة. لا يُرسل شيء من تلقاء نفسه."
+
+msgctxt "web.dedab47bfff3"
+msgid "Sign in in a new tab"
+msgstr "تسجيل الدخول في علامة تبويب جديدة"
+
+msgctxt "web.b34dc2716b0d"
+msgid "Go on with these words"
+msgstr "المتابعة بهذا النص"
+
+msgctxt "web.69ea1b4193b8"
+msgid "Nothing was sent. You are signed in as {role} now, and this was typed under another sign-in, perhaps by somebody else. Check it first."
+msgstr "لم يُرسل شيء. أنت الآن مسجّل الدخول بدور {role}، وقد كُتب هذا في تسجيل دخول آخر، وربما كتبه شخص آخر. راجعه أولًا."
+
+msgctxt "web.4343c39bb23c"
+msgid "The show changed before this was saved. Saving it now replaces the look that this input has now."
+msgstr "تغيّر العرض قبل حفظ هذا. حفظه الآن يستبدل المظهر الحالي لهذا المدخل."
+
+msgctxt "web.f72eaea56244"
+msgid "Opens the sign-in beside this page. What is typed here stays."
+msgstr "يفتح تسجيل الدخول بجانب هذه الصفحة. يبقى ما كُتب هنا."
+
+msgctxt "web.25dbb07eb526"
+msgid "Shows this look in its form again once you have signed in. Saves nothing."
+msgstr "يعرض هذا المظهر في نموذجه من جديد بعد تسجيل الدخول. لا يحفظ شيئًا."
+
+msgctxt "web.4f6d8a7a9f49"
+msgid "This sign-in has ended. What you typed is still here. Sign in in a new tab."
+msgstr "انتهى تسجيل الدخول هذا. ما كتبته ما زال هنا. سجّل الدخول في علامة تبويب جديدة."
+
+msgctxt "web.40ed93938817"
+msgid "This is another sign-in. Check what is typed here before you send it."
+msgstr "هذا تسجيل دخول آخر. راجع المكتوب هنا قبل إرساله."
+
+msgctxt "web.7f136da08bdb"
+msgid "This sign-in has ended. Nothing was sent. Sign in in a new tab, then press again. Your text stays here."
+msgstr "انتهى تسجيل الدخول هذا. لم يُرسل شيء. سجّل الدخول في علامة تبويب جديدة ثم اضغط مرة أخرى. يبقى نصك هنا."

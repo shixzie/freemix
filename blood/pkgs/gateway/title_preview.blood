@@ -158,6 +158,26 @@ async function draw(){
     fail('unavailable');
   }catch(e){if(mine===turn){img.hidden=true;say(t('No connection.','Sin conexi\u00f3n.'));}}
 }
+// The server reads a long form only from somebody who is signed in, so ask before this page is left with one.
+let sure=false,asking=false;
+form.addEventListener('submit',async e=>{
+  if(sure)return;
+  const by=e.submitter;
+  if(new URLSearchParams(new FormData(form,by)).toString().length<4000)return;
+  e.preventDefault();
+  if(asking)return;
+  asking=true;
+  let status=0;
+  try{status=(await fetch('/titles/preview/state?id=0',{cache:'no-store',credentials:'same-origin',redirect:'error',signal:AbortSignal.timeout(4000)})).status;}catch(e){}
+  asking=false;
+  if(status===0||status===401){
+    clearTimeout(timer);turn++;
+    say(status?t('This sign-in has ended. Nothing was sent. Sign in in a new tab, then press again. Your text stays here.','Esta sesi\u00f3n ha terminado. No se envi\u00f3 nada. Inicia sesi\u00f3n en una pesta\u00f1a nueva y pulsa de nuevo. Tu texto sigue aqu\u00ed.'):t('No connection. Nothing was sent.','Sin conexi\u00f3n. No se envi\u00f3 nada.'));
+    note.scrollIntoView({block:'center'});
+    return;
+  }
+  sure=true;form.requestSubmit(by);sure=false;
+});
 box.hidden=false;
 $('preview-now').addEventListener('click',draw);
 form.addEventListener('input',()=>{img.classList.add('old');clearTimeout(timer);timer=setTimeout(draw,500);});

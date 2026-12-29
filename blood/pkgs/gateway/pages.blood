@@ -121,8 +121,8 @@ priv fn marked_start_page(ca: bool, es: bool) -> http.Response {
     protect(document(200, es, heading, "", body), false).with_header("Referrer-Policy", "no-referrer")
 }
 
-/// `said`, when there is one, names what to correct and stands for the status.
-priv fn problem(status: u16, es: bool, back: str = "/", everyone: bool = false, said: str = "") -> http.Response {
+/// `said`, when there is one, names what to correct and stands for the status. `more` follows it, already escaped.
+priv fn problem(status: u16, es: bool, back: str = "/", everyone: bool = false, said: str = "", more: str = "") -> http.Response {
     let msg = if !said.is_empty() { said.clone() } else { match status {
         401 => tr(es, "Check your token or sign in again.", "Comprueba tu token o vuelve a iniciar sesión."),
         403 => tr(es, "Access denied. Check your role and reload the page.", "Acceso denegado. Verifica tu rol y recarga la página."),
@@ -132,7 +132,7 @@ priv fn problem(status: u16, es: bool, back: str = "/", everyone: bool = false, 
         503 => tr(es, "Service unavailable. Try again later.", "Servicio no disponible. Inténtalo más tarde."),
         _ => tr(es, "Request rejected. Check your selection.", "Solicitud rechazada. Comprueba tu selección."),
     } }
-    document(status, es, msg, "", "<main class='narrow'><b>FreeMix / ${status}</b><div role='alert'><h1>${msg}</h1></div><a href='${esc(url(back, es, false))}'>${title(back, es)}</a></main>")
+    document(status, es, msg, "", "<main class='narrow'><b>FreeMix / ${status}</b><div role='alert'><h1>${msg}</h1></div>${more}<a href='${esc(url(back, es, false))}'>${title(back, es)}</a></main>")
 }
 
 priv fn hidden(key: str, value: str) -> str {
@@ -187,16 +187,21 @@ priv fn shell(ctx: Context, content: str, status: u16 = 200) -> http.Response {
     document(status, es, heading, if ctx.live && !ctx.push && ctx.path != "/whoami" { here(ctx, es, true) } else { "" }, out)
 }
 
-priv fn identity(ctx: Context, who: freemix.api.ApiWhoAmI) -> http.Response {
-    let es = ctx.es
-    let role = match who.role {
+/// The name of a role. Already escaped.
+priv fn role_words(es: bool, role: str) -> str {
+    match role {
         "viewer" => tr(es, "Viewer", "Espectador"),
         "operator" => tr(es, "Operator", "Operador"),
         "graphics" => tr(es, "Graphics", "Gráficos"),
         "admin" => tr(es, "Administrator", "Administrador"),
         "replay" => tr(es, "Replay", "Repetición"),
         "audio" => tr(es, "Audio", "Audio"),
-        _ => esc(who.role),
+        _ => esc(role),
     }
+}
+
+priv fn identity(ctx: Context, who: freemix.api.ApiWhoAmI) -> http.Response {
+    let es = ctx.es
+    let role = role_words(es, who.role)
     shell(ctx, "<section><h2>${tr(es, "Account", "Cuenta")} #${who.principal_id}</h2><p>${tr(es, "Role", "Rol")}: ${role}</p><p>${tr(es, "Authority session", "Sesión de control")}: ${who.session_id}</p></section>")
 }
