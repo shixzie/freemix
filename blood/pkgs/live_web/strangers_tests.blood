@@ -43,9 +43,9 @@ test "livelan strangers: a new PIN forgets who knew the old one and what was gue
 test "livelan strangers: those who know the PIN are remembered up to a bound, the oldest goes first" {
     let v = viewers_new()
     let _ = viewers_set_access(mut v, on("4321", 4))
-    for i in 0..257u64 { assert viewers_join(mut v, from(i), "4321", .None, "s${i}", 0).is_ok() }
-    assert v.known.len() == 256
-    for i in 0..60u64 { let _ = viewers_join(mut v, from(1_000 + i), "0000", .None, "t", 10) }
+    for i in 0..1_025u64 { assert viewers_join(mut v, from(i), "4321", .None, "s${i}", 0).is_ok() }
+    assert v.known.len() == 1_024
+    for i in 0..60u64 { let _ = viewers_join(mut v, from(2_000 + i), "0000", .None, "t", 10) }
     assert viewers_join(mut v, from(0), "4321", .None, "x", 20) is .Err(.RateLimited { .. })
     assert viewers_join(mut v, from(1), "4321", .None, "y", 20) == .Ok("y")
 }

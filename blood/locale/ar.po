@@ -21723,9 +21723,9 @@ msgctxt "studio.7fd78e0773d1"
 msgid "Remove the current PIN"
 msgstr "إزالة رمز PIN الحالي"
 
-msgctxt "studio.70c14c786e79"
-msgid "Lets anyone on this network watch once applied."
-msgstr "يسمح بعد التطبيق لكل من على هذه الشبكة بالمشاهدة."
+msgctxt "studio.47c1c3767683"
+msgid "Lets anyone on this network watch once applied. To change the PIN, only type the new one."
+msgstr "يسمح بعد التطبيق لكل من على هذه الشبكة بالمشاهدة. لتغيير رمز PIN، اكتب الرمز الجديد فقط."
 
 msgctxt "studio.622b308ca0e0"
 msgid "Choose Program or a specific input, even one off air. The show keeps running."

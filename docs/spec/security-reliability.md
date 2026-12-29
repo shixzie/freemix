@@ -57,6 +57,8 @@ Every door that a network can reach shall have limits that hold before sign-in. 
     like; those who watch go on. This is the side to fail on.
   - A viewer's cookie works on another phone too, and without TLS whoever listens on
     the network can copy it. Copies share one place.
+  - Set a new PIN directly. If the old one is removed first, it is forgotten at once,
+    and each page that still has it costs one of the 60 tries.
 
 OMT and vMix over TCP have no sign-in in their protocols. vMix TCP is open on the
 local machine only. OMT outputs can be watched by anybody who reaches them.

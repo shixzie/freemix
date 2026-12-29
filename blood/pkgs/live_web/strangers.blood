@@ -8,8 +8,10 @@ namespace freemix.live_web
 /// five with 11 % and six with 1 %. A lower or a growing limit would not save four digits and would let fewer addresses
 /// keep new viewers out: fifteen can do that now for as long as they like, with four tries a minute each.
 pub const WEB_MAX_WRONG_PINS: u64 = 60
-/// Addresses remembered for the right PIN. Only whoever knows it can fill this.
-priv const MAX_KNOWN: u64 = 256
+/// Addresses remembered for the right PIN: a full hall. Phones that wait for a place ask every five seconds, and must not
+/// push out those that watch. Only whoever knows the PIN can fill this. Some 20 KB, and as much again for a minute after
+/// a change of the PIN.
+priv const MAX_KNOWN: u64 = 1024
 
 priv fn viewers_wrong(v: Viewers, now: u64) -> u64 {
     let n: u64 = 0
