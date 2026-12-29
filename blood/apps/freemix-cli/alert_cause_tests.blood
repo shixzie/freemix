@@ -14,3 +14,11 @@ test "left out: the list of alerts says how many outputs this server cannot make
         health: freemix.protocol.DaemonHealth { uptime_ms: 10, cpu_permille: .None, gpu_permille: .None, alerts: [alert].to_vec(), notifications: [], silences: [] } }
     assert alert_page_text(page).contains("firing output_failed critical since_ms=1 value=2 cause=not_possible_on_this_server outputs=1")
 }
+
+test "left out: an agent reads how many outputs this server cannot make" {
+    let alert = freemix.protocol.HealthAlert { rule: .OutputFailed, severity: .Critical, since_ms: 1, value_milli: .Some(2_000), acknowledged_until_ms: .None, left_out: 1 }
+    let notice = freemix.protocol.HealthNotification { sequence: 7, rule: .OutputFailed, severity: .Critical, kind: .Firing, at_ms: 1, value_milli: .Some(1_000), left_out: 1 }
+    let rows = AgentAlerts { alerts: agent_alert_rows([alert].to_vec()), notifications: agent_notice_rows([notice].to_vec()) }
+    let shown = agt_shown("alerts.list", agent_value(rows)?)
+    assert shown.contains("\"acknowledged_until_ms\":null,\"not_possible_here\":1}") && shown.contains("\"value_milli\":1000,\"not_possible_here\":1}")
+}
