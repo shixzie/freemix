@@ -145,9 +145,10 @@ resource use quarantines only that plugin and activates bypass/fallback.
 
 **Processes are separated, but most are not sandboxed.** A native plugin is trusted
 code. FFmpeg runs as the daemon's own account, also for the video of guests, and can
-read what the daemon can read, the access tokens included. `freemix.confine` can
-limit a process with Landlock and passes its tests, but no program uses it yet. This
-is the most important open item.
+read what the daemon can read, the access tokens included. `freemix.confine` limits
+a process with Landlock and a filter of system calls. The effects host, the scripts
+of Code Mode and the slide converters run behind it; FFmpeg does not. That is the
+most important open item.
 
 ## 6. Project and media safety
 

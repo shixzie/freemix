@@ -42,11 +42,11 @@ priv const HOSTILE_CALLS: [(i32, i32); 27] = [
 ]
 
 /// Refused with EPERM to a helper that runs the libraries of others: some ask and go on without.
-priv const REFUSED_CALLS: [(i32, i32); 43] = [
+priv const REFUSED_CALLS: [(i32, i32); 44] = [
     // execveat, fork, vfork, unshare, personality, pidfd_open, pidfd_send_signal, acct, quotactl
     (322, 281), (57, -1), (58, -1), (272, 97), (135, 92), (434, 434), (424, 424), (163, 89), (179, 60),
-    // chmod, fchmod, fchmodat, fchmodat2, chown, fchown, lchown, fchownat: Landlock does not judge these
-    (90, -1), (91, 52), (268, 53), (452, 452), (92, -1), (93, 55), (94, -1), (260, 54),
+    // truncate, which Landlock judges since its version 3; chmod, fchmod, fchmodat, fchmodat2, chown, fchown, lchown, fchownat: never
+    (76, 45), (90, -1), (91, 52), (268, 53), (452, 452), (92, -1), (93, 55), (94, -1), (260, 54),
     // utime, utimes, futimesat, utimensat, setxattr, lsetxattr, fsetxattr, removexattr, lremovexattr, fremovexattr
     (132, -1), (235, -1), (261, -1), (280, 88), (188, 5), (189, 6), (190, 7), (197, 14), (198, 15), (199, 16),
     // inotify_init, inotify_init1, inotify_add_watch, fanotify_init, fanotify_mark
@@ -183,6 +183,13 @@ priv fn CallFilter.honest_open(mut f: CallFilter, call: (i32, i32), at: u32) {
     f.put(BPF_RETURN, 0, 0, CALL_ALLOW)
 }
 
+/// For every helper that opens files. openat2 hides its flags behind a pointer; a C library that misses it takes openat.
+priv fn CallFilter.honest_opens(mut f: CallFilter) {
+    f.honest_open((2, -1), 1)
+    f.honest_open((257, 56), 2)
+    f.answer((437, 437), NO_SUCH_CALL)
+}
+
 /// All that is not named is refused.
 priv fn CallFilter.program(mut f: CallFilter) {
     for call in PROGRAM_CALLS { f.answer(call, CALL_ALLOW) }
@@ -203,10 +210,7 @@ priv fn CallFilter.converter(mut f: CallFilter) {
     f.local_stream((53, 199))
     // connect: whoever listens on this machine takes it for the user. LibreOffice only looks for another one of itself.
     f.answer((42, 203), NO_ACCESS)
-    f.honest_open((2, -1), 1)
-    f.honest_open((257, 56), 2)
-    // openat2 hides its flags behind a pointer.
-    f.answer((437, 437), NO_SUCH_CALL)
+    f.honest_opens()
     for call in CONVERTER_REFUSED { f.answer(call, NOT_PERMITTED) }
     for call in CONVERTER_PRETENDED { f.answer(call, CALL_ERRNO) }
     for call in SHARED_CALLS { f.answer(call, NOT_PERMITTED) }
@@ -252,6 +256,7 @@ fn confine_filter(want: Confinement, arm: bool, pid: u32) -> std.bytes.Bytes {
             }
             // A tool is started by execve after this. Which program that can be is for Landlock to say.
             if profile is .Effects { f.answer((59, 221), NOT_PERMITTED) }
+            f.honest_opens()
             for call in REFUSED_CALLS { f.answer(call, NOT_PERMITTED) }
             for call in SHARED_CALLS { f.answer(call, NOT_PERMITTED) }
             // prctl: names of threads only. PR_SET_NAME is 15.
