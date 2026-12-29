@@ -222,10 +222,18 @@ priv fn repair_waits(root: RecordRoot, book: RecordBook) -> bool needs { std.sys
         match (try repair_part(path, book, part, i + 1 == book.parts.len(), mut unused, true)) {
             .Ok(_) => return true,
             // The daemon may be allowed what this person is not.
-            .Err(e) => if e.kind == .Denied { fail GiveUpRefusal.NotWritable },
+            .Err(e) => if e.kind == .Denied || e.kind == .NotPermitted { fail GiveUpRefusal.NotWritable },
         }
     }
     false
+}
+
+/// Under the recording's lock, which `root` holds.
+priv fn give_up_held(root: RecordRoot, name: str, path: str, away: str) needs { std.sys.Fs } fails { GiveUpRefusal } {
+    let .Some(book) = read_book(root.path, manifest_name(name)) else { fail GiveUpRefusal.Unreadable }
+    if book.finished { fail GiveUpRefusal.Finished }
+    if repair_waits(root, book)? { fail GiveUpRefusal.Repairable }
+    move_manifest(root.path, path, away)?
 }
 
 /// Stops counting one open recording whose disk will not come back. No movie or sound file is touched.
@@ -236,12 +244,7 @@ pub fn give_up_recording(dir: str, name: str) needs { std.sys.Fs } fails { GiveU
     let roots: Vec<RecordRoot> = []
     let locked = lock_root(mut roots, dir, manifest_name(name), false) catch { _ => fail GiveUpRefusal.InUse }
     if !locked { fail GiveUpRefusal.NotWritable }
-    let done = try {
-        let .Some(book) = read_book(dir, manifest_name(name)) else { fail GiveUpRefusal.Unreadable }
-        if book.finished { fail GiveUpRefusal.Finished }
-        if repair_waits(roots[0], book)? { fail GiveUpRefusal.Repairable }
-        move_manifest(dir, path, away)?
-    }
+    let done = try give_up_held(roots[0], name, path, away)
     unlock_roots(mut roots)
     done?
 }
@@ -255,10 +258,8 @@ pub fn take_back_recording(dir: str, name: str) needs { std.sys.Fs } fails { Giv
     let roots: Vec<RecordRoot> = []
     let locked = lock_root(mut roots, dir, leaf, false) catch { _ => fail GiveUpRefusal.InUse }
     if !locked { fail GiveUpRefusal.NotWritable }
-    let done = try {
-        if read_book_file(dir, "${leaf}${GIVEN_UP_SUFFIX}", leaf) is .None { fail GiveUpRefusal.Unreadable }
-        move_manifest(dir, away, path)?
-    }
+    // Read under the lock, so that nobody else is at it.
+    let done: Result<(), GiveUpRefusal> = if read_book_file(dir, "${leaf}${GIVEN_UP_SUFFIX}", leaf) is .None { .Err(.Unreadable) } else { try move_manifest(dir, away, path) }
     unlock_roots(mut roots)
     done?
 }

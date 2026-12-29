@@ -59,12 +59,13 @@ test "recordings: a look changes no name, size or time in the folder, also where
     }
 }
 
+priv fn lock_line(place: str) -> str { "1: FLOCK  ADVISORY  WRITE 4242 ${place} 0 EOF\n" }
+
 test "recordings: the kernel's table answers for the very file, and asks for a second look where only the number fits" {
     let id = Stamp { dev: std.os.linux_makedev(8, 17), inode: 77, high: 0 }
-    let line = |place: str| -> str { "1: FLOCK  ADVISORY  WRITE 4242 ${place} 0 EOF\n" }
-    assert table_holds(line("08:11:77"), id) == .Some(true)
-    assert table_holds(line("08:12:77"), id) == .None && table_holds("${line("08:12:77")}${line("08:11:77")}", id) == .Some(true)
-    assert table_holds(line("08:11:78"), id) == .Some(false) && table_holds("", id) == .Some(false)
+    assert table_holds(lock_line("08:11:77"), id) == .Some(true)
+    assert table_holds(lock_line("08:12:77"), id) == .None && table_holds("${lock_line("08:12:77")}${lock_line("08:11:77")}", id) == .Some(true)
+    assert table_holds(lock_line("08:11:78"), id) == .Some(false) && table_holds("", id) == .Some(false)
     // Who waits, reads or locks in another way does not hold it.
     assert table_holds("1: -> FLOCK  ADVISORY  WRITE 4242 08:11:77 0 EOF\n", id) == .Some(false)
     assert table_holds("1: FLOCK  ADVISORY  READ 4242 08:11:77 0 EOF\n", id) == .Some(false)
