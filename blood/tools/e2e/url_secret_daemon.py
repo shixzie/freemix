@@ -162,9 +162,15 @@ try:
     check("the daemon plays the protected camera", state == "playing" and served, f"state={state} served={served} {'' if state == 'playing' else media[:600]}")
     status = json.loads(api("GET", "/api/status")[1])
     other = [i["id"] for i in status["inputs"] if i["id"] not in (status["desired_program"], status["desired_preview"])][0]
+    codes = []
     for n, target in enumerate((camera, other, camera)):
         code, answer = api("POST", "/api/switch/preview", {"input": target, "idempotency_key": f"secret-{n}"})
         said += answer
+        codes.append(code)
+    # On a busy machine a command can be carried out after its answer.
+    end = time.time() + 10
+    while json.loads(api("GET", "/api/status")[1])["revision"] == status["revision"] and time.time() < end:
+        time.sleep(0.05)
     said += api("GET", "/api/status")[1] + api("GET", "/api/status", token=VIEWER)[1] + api("GET", "/api/media/status", token=VIEWER)[1]
     moved = json.loads(api("GET", "/api/status")[1])["revision"] - status["revision"]
     env = {"PATH": os.environ["PATH"], "HOME": home, "FREEMIX_CONTROL_TOKEN": OPERATOR}
@@ -182,7 +188,7 @@ try:
     daemon.kill()
     daemon.wait()
     leaks, count = files(show)
-    check("no project file or journal shows it after a crash", moved >= 1 and count >= 2 and not leaks, f"{moved} changes, {count} files {leaks}")
+    check("no project file or journal shows it after a crash", moved >= 1 and count >= 2 and not leaks, f"{moved} changes after the answers {codes}, {count} files {leaks}")
     # The same again with a wrong login: what FFmpeg says about it may repeat an address.
     with open(f"{WORK}/vault/gate.json", "w") as f:
         json.dump({"version": 1, "address": "rtsp://127.0.0.1:8554", "user": USER, "password": "PLANTEDwrong"}, f)
