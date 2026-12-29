@@ -9,6 +9,8 @@ pub fn browser_fault_words(word: str) -> GuideText {
         "unsandboxed" => guide_text("Its browser ran without its sandbox.", "Su navegador funcionaba sin su aislamiento."),
         "engine_ended" => guide_text("Its browser ended by itself.", "Su navegador terminó por sí solo."),
         "no_engine" => guide_text("No browser was found on the server.", "No se encontró ningún navegador en el servidor."),
+        "engine_snap" => guide_text("The browser on the server is a snap, which FreeMix cannot use. Install Google Chrome there, from google.com/chrome; INSTALL.md describes it.",
+            "El navegador del servidor es un snap, que FreeMix no puede usar. Instale allí Google Chrome, de google.com/chrome; INSTALL.md lo describe."),
         "engine_unfit" => guide_text("The browser on the server cannot be used.", "El navegador del servidor no se puede usar."),
         "start_engine_slow" => guide_text("The browser did not start in time.", "El navegador no arrancó a tiempo."),
         "start_proxy_slow" => guide_text("The network test before the start took too long.", "La prueba de red previa al arranque tardó demasiado."),

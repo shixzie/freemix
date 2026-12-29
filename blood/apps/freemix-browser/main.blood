@@ -38,7 +38,12 @@ pub fn main() -> u8 needs { std.sys.Host } {
         std.sys.Stdio.eprintln("freemix-browser: freemixd did not say where to work")
         return 2
     }
-    let .Some(engine) = find_engine(ready) else {
+    let found = freemix.browser.find_chromium(ready.engine)
+    if found is .Snap(path) {
+        std.sys.Stdio.eprintln("freemix-browser: ${path} is a snap, which cannot run here; install Google Chrome, as INSTALL.md says")
+        return freemix.browser.SNAP_EXIT
+    }
+    let .Program(engine) = found else {
         std.sys.Stdio.eprintln("freemix-browser: no Chromium found; name it with --browser-engine FILE")
         return 25
     }

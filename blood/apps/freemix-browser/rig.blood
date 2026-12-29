@@ -48,13 +48,6 @@ priv fn proc_text(path: str) -> Option<str> needs { std.sys.Fs } {
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
-/// The engine the host named, or the first that is installed.
-priv fn find_engine(plan: freemix.browser.ChromiumPlan) -> Option<str> needs { std.sys.Fs } {
-    if plan.engine is .Some(path) { return if (try std.sys.Fs.stat(path)).is_ok() { .Some(path.clone()) } else { .None } }
-    for path in freemix.browser.CHROMIUM_PLACES { if (try std.sys.Fs.stat(path)).is_ok() { return .Some(path.clone()) } }
-    .None
-}
-
 priv fn rig_listen(mut r: Rig) -> bool needs { std.sys.Net } {
     let made: Result<(i32, u16), std.sys.IoError> = try {
         let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: false })?

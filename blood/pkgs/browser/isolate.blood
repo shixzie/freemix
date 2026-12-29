@@ -46,6 +46,8 @@ pub enum BrowserFault {
     Display
     /// No browser engine is installed where the helper looks.
     NoEngine
+    /// The only engine there, or the one the host named, is a snap, which cannot run here.
+    Snap
     /// The engine lacks a control the helper depends on.
     EngineUnfit
     /// A test load did not go through the helper's proxy.
@@ -64,7 +66,7 @@ pub enum BrowserFault {
 priv fn browser_exit_fault(exit: freemix.process.ProcExit) -> BrowserFault {
     match exit {
         .Code { code } => match code {
-            20 | 21 => .Engine, 22 => .Hung, 23 => .Memory, 24 => .Unsandboxed, 25 => .NoEngine, 26 => .Display,
+            20 | 21 => .Engine, 22 => .Hung, 23 => .Memory, 24 => .Unsandboxed, 25 => .NoEngine, 26 => .Display, 27 => .Snap,
             30 => .Protocol, 31 => .Backlog, 32 => .EngineUnfit, 33 => .ProxyIgnored, 34 => .PageUnsafe,
             35 => .StartEngineSlow, 36 => .StartProxySlow, 37 => .StartPageSlow, 38 => .PictureSlow, 39 => .Approval,
             _ => .Exited,
@@ -95,7 +97,7 @@ pub fn BrowserFault.token(fault: BrowserFault) -> str {
         .Protocol => "protocol", .Handshake => "handshake", .Unsandboxed => "unsandboxed",
         .Approval => "approval_mode",
         .Unresponsive => "stalled", .Backlog => "backlog",
-        .Hung => "page_hung", .Memory => "page_memory", .Engine => "engine_ended", .NoEngine => "no_engine", .Display => "page_display",
+        .Hung => "page_hung", .Memory => "page_memory", .Engine => "engine_ended", .NoEngine => "no_engine", .Snap => "engine_snap", .Display => "page_display",
         .EngineUnfit => "engine_unfit", .ProxyIgnored => "proxy_ignored", .PageUnsafe => "page_unsafe",
         .StartEngineSlow => "start_engine_slow", .StartProxySlow => "start_proxy_slow", .StartPageSlow => "start_page_slow",
         .PictureSlow => "picture_slow",
