@@ -234,12 +234,13 @@ test "chroma siting: a stream's colour edges are in place whatever its size and 
         // Stored size, shape of its pixels, and how much larger the canvas of 256 by 64 shows it.
         let late: Vec<str> = []
         for (name, stored, shape) in [("same", "256:64", "1"), ("letterbox", "256:48", "1"), ("narrow", "192:64", "4/3"), ("double", "512:128", "1"), ("half", "128:32", "1"), ("odd height", "256:63", "1")] {
-            for pixel in ["yuv420p", "yuvj420p", "yuv420p10le", "yuv422p", "yuv422p10le", "yuv444p"] {
+            for pixel in ["yuv420p", "yuvj420p", "yuv420p10le", "yuv422p", "yuv422p10le", "yuv444p", "yuv444p10le", "gbrp", "gbrp10le"] {
                 let range = if pixel.starts_with("yuvj") { "pc" } else { "tv" }
                 let down = if pixel.contains("420") { ":out_v_chr_pos=128" } else { "" }
                 let across = if pixel.contains("444") { "" } else { ":out_h_chr_pos=0" }
+                let coded = if pixel.starts_with("gbr") { ["", ""] } else { [":out_color_matrix=bt709:out_range=${range}${across}${down}", ",setparams=range=${range}:color_primaries=bt709:color_trc=bt709:colorspace=bt709"] }
                 // The bars are drawn in the canvas's size and then stored.
-                let source = "nullsrc=s=256x64:r=25:d=0.04,format=gbrp,geq=r='255*lt(mod(X,25),12)':g=0:b='255*gte(mod(X,25),12)',scale=${stored}:flags=bicubic,setsar=${shape},scale=flags=bilinear+full_chroma_inp:out_color_matrix=bt709:out_range=${range}${across}${down},format=${pixel},setparams=range=${range}:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+                let source = "nullsrc=s=256x64:r=25:d=0.04,format=gbrp,geq=r='255*lt(mod(X,25),12)':g=0:b='255*gte(mod(X,25),12)',scale=${stored}:flags=bicubic,setsar=${shape},scale=flags=bilinear+full_chroma_inp${coded[0]},format=${pixel}${coded[1]}"
                 let args: Vec<str> = ["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", source, "-vf",
                     "${stream_picture(256, 64)}format=rgba,pad=256:64:(ow-iw)/2:(oh-ih)/2:color=black@0", "-frames:v", "1", "-c:v", "rawvideo", "-f", "rawvideo", out.clone()]
                 assert run("ffmpeg", args)?
@@ -263,6 +264,14 @@ test "chroma siting: a stream's colour edges are in place whatever its size and 
             assert seen[0].len() == 256 * 64 * 4 && seen[0] == seen[1]
         }
     } }
+}
+
+test "chroma siting: the centre of a stream's chroma is named so that no FFmpeg moves full chroma" {
+    // FFmpeg 7.1 and from 9.0 on forgive a real place, so with those only the words tell.
+    let chain = stream_picture(256, 64)
+    assert chain.contains(":flags=bicubic+full_chroma_inp:in_h_chr_pos=0:out_h_chr_pos=-1,")
+    assert chain.ends_with("setsar=1,scale=in_h_chr_pos=-1,")
+    assert !chain.contains("chr_pos=128")
 }
 
 /// Red minus blue on the middle line of a picture whose left part is red and whose right part is blue, as a

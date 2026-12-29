@@ -44,15 +44,20 @@ priv fn chroma_seat(across: i64, down: i64) -> str {
 /// or the first two by nothing if the scaler did it or if chroma has full width (`hsub` is 1). Widths are
 /// even, because the scaler's quick way puts the colour of an odd one half a pixel off.
 ///
+/// The centre is written as -1, which the scaler of every FFmpeg reads as "the centre if there are fewer samples
+/// of chroma, and nothing to do if there are as many as of luma". With 128, FFmpeg up to 7.0, 8.0 and 8.1 move the
+/// colour of 4:4:4 and of RGB by half a pixel. `full_chroma_inp` is for RGB made half as large or smaller, which
+/// those take for left-sited too; it changes nothing for Y'CbCr.
+///
 /// A stream that says it is turned has been turned by FFmpeg before it comes here, and nothing in a filter tells.
 /// Its colour lies one pixel early after a half turn, and half a pixel early and up or down after a quarter turn.
 pub fn stream_picture(width: u64, height: u64) -> str {
     let keeps = "eq(sar,1)*eq(min(${width}/w,${height}/h),1)*(eq(w,${width})+eq(mod(w,2),0))"
-    let fit = "scale=w='if(eq(sar,1),iw,min(${width},2*round(${height}*dar/2000)))':h='if(eq(sar,1),ih,min(${height},round(${width}*1000/dar)))':in_h_chr_pos=0:out_h_chr_pos=128,"
+    let fit = "scale=w='if(eq(sar,1),iw,min(${width},2*round(${height}*dar/2000)))':h='if(eq(sar,1),ih,min(${height},round(${width}*1000/dar)))':flags=bicubic+full_chroma_inp:in_h_chr_pos=0:out_h_chr_pos=-1,"
     let moved = "gt(hsub,1)*eq(sar,1)"
     let k = "if(${moved},2*floor(iw/2)-2,2)"
     let seat = "split=3[ca][cb][cc];[ca]crop='${k}':ih:0:0:exact=1[cd];[cb]crop='${k}':ih:'2*${moved}':0:exact=1[ce];[cc]crop='iw-${k}':ih:'${k}':0:exact=1[cf];[cd][ce]${THREE_PARTS}[cg];[cg][cf]hstack,"
-    "setsar='if(${keeps},1,sar*1000)':max=1000000,${fit}${seat}setsar=1,scale=in_h_chr_pos=128,"
+    "setsar='if(${keeps},1,sar*1000)':max=1000000,${fit}${seat}setsar=1,scale=in_h_chr_pos=-1,"
 }
 
 /// From the first pixel of a pair, in 1/256 of a pixel. None along a side where chroma has full size, or
