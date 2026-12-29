@@ -56,6 +56,30 @@ test "http refusal: every typed route says why in words and by code, and that no
     std.test.assert_eq_str("refusals that are not as they should be", std.text.join(wrong, "\n"), "")
 }
 
+/// Asked of the table that the web server is given, so a route that is added later, or comes in by a merge, cannot be left out.
+test "http refusal: no typed route is missing from these tests, and none answers a wrong token with a bare status" {
+    let wrong: Vec<str> = []
+    provide { std.sys.Random.Live, RecordingAuthority, ControlApiLive, ControlApi.Http.App, TokenAuthenticator.Fixed("test-token", test_caller()) } {
+        let table = http.compile_app()?
+        let reads = 0u64
+        for id in 0..table.len() {
+            let .Some(found) = table.route_pattern(id.to_u32()) else { wrong.push("route ${id} has no path"); continue }
+            let path = found.clone()
+            // These two answer in vMix's words.
+            if path == "/api" || path == "/vmix" { continue }
+            if http.call(.Get, path, "Authorization: Bearer guess").status == 405 {
+                if !TYPED_COMMANDS.any({ row => row.0 == path }) { wrong.push("${path}: a command that TYPED_COMMANDS does not name") }
+                continue
+            }
+            reads += 1
+            wrong.push(rf_wrong(path, rf_ask(.Get, path, key: "guess"), 401, "unauthorized", "unknown bearer token", "not_done", false))
+        }
+        std.test.assert_eq("reads found: at least ${TYPED_READS.len()}, not ${reads}", reads >= TYPED_READS.len(), true)
+    }
+    wrong.retain { text => !text.is_empty() }
+    std.test.assert_eq_str("routes that are not as they should be", std.text.join(wrong, "\n"), "")
+}
+
 /// The two that come with the same status, 503, and need the opposite from the client.
 test "http refusal: a client can tell a command that was not taken from one that may still be carried out" {
     let wrong: Vec<str> = []
