@@ -4,7 +4,8 @@ import atexit, glob, http.server, json, os, secrets, socket, subprocess, sys, th
 import data_daemon
 
 RUN, BIN = os.environ["RUN"], os.environ["FM_BIN"]
-WORD = json.dumps({"profile": "Converter", "written": [RUN]})
+SHOWN = os.path.dirname(RUN) + "/shown"
+WORD = json.dumps({"profile": "Converter", "written": [RUN], "shown": [SHOWN]})
 
 
 def fail(why): print("FAIL " + why); raise SystemExit(1)
@@ -63,6 +64,8 @@ def convert(name, wall):
     return list(Web.asked), time.monotonic() - began
 
 
+os.makedirs(SHOWN)
+
 # ---- the listener hears a linked picture without the wall, and nothing behind it
 deck(RUN + "/linked.odp", 2, "http://127.0.0.1:%d/outside.png" % web.server_port)
 heard, took = convert("open", False)
@@ -90,13 +93,13 @@ passed("a program that the converter starts opens no internet, netlink or VSOCK 
 
 # ---- a converter that was taken over: files of the account, and programs that listen on this machine
 OUT = os.path.dirname(RUN) + "/outside"; os.makedirs(OUT)
-with open(OUT + "/secret", "w") as f: f.write("a key")
+KEPT = ("secret", "old", "older", "oldest", "mode", "empty", "owner", "special")
 stream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); stream.bind(OUT + "/stream"); stream.listen(5)
 hidden = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); hidden.bind("\0fm-converter-%d" % os.getpid()); hidden.listen(5)
 letters = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM); letters.bind(OUT + "/letters")
 TAKEN = """
 import ctypes, os, socket, sys
-out, run, parent = sys.argv[1:]
+out, run, parent, shown = sys.argv[1:]
 def reach(kind, name):
     with socket.socket(socket.AF_UNIX, kind) as s: s.connect(name)
 def letter(pair):
@@ -110,31 +113,48 @@ def memory():
     libc.shmctl(made, 0, None)
 def write(path, mode="w"):
     with open(path, mode) as f: f.write("x")
+def special():
+    # Neither for reading nor for writing: Landlock asks for no right.
+    fd = os.open(out + "/special", 3); os.fchmod(fd, 0o666)
+def apart(act):
+    pid = os.fork()
+    if pid == 0:
+        try: act()
+        except OSError as e: os._exit(e.errno)
+        os._exit(0)
+    code = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    if code: raise OSError(code, "in the child")
 rows = [("read", lambda: open(out + "/secret").read()), ("list", lambda: os.listdir(out)), ("write", lambda: write(out + "/new")), ("change", lambda: write(out + "/old", "a")),
         ("remove", lambda: os.unlink(out + "/older")), ("move", lambda: os.rename(out + "/oldest", run + "/oldest")), ("temporary", lambda: os.listdir("/tmp")),
         ("environment", lambda: open("/proc/%s/environ" % parent).read()), ("stream", lambda: reach(socket.SOCK_STREAM, out + "/stream")),
         ("abstract", lambda: reach(socket.SOCK_STREAM, "\\0fm-converter-" + parent)), ("letter", lambda: letter(False)), ("pair", lambda: letter(True)), ("memory", memory),
+        ("mode", lambda: os.chmod(out + "/mode", 0o666)), ("empty", lambda: os.truncate(out + "/empty", 0)), ("owner", lambda: os.chown(out + "/owner", -1, os.getgid())),
+        ("special", special), ("session", lambda: apart(os.setsid)), ("group", lambda: apart(lambda: os.setpgid(0, 0))),
+        ("shown", lambda: open(shown + "/font").read()), ("blank", lambda: os.close(os.open(shown + "/font", os.O_RDONLY | os.O_TRUNC))),
         ("own", lambda: write(run + "/own")), ("system", lambda: open("/etc/passwd").read())]
 for name, act in rows:
     try: act(); print(name, "done")
     except OSError as e: print(name, e.errno)
 """
 def taken(wall):
-    for name in ("old", "older", "oldest"):
-        with open(OUT + "/" + name, "w") as f: f.write("kept")
-    words = ["/usr/bin/python3", "-I", "-c", TAKEN, OUT, RUN, str(os.getpid())]
+    for path in [OUT + "/" + name for name in KEPT] + [SHOWN + "/font"]:
+        with open(path, "w") as f: f.write("kept")
+        os.chmod(path, 0o600)
+    words = ["/usr/bin/python3", "-I", "-c", TAKEN, OUT, RUN, str(os.getpid()), SHOWN]
     r = subprocess.run(behind(*words) if wall else words, env=plain(), capture_output=True, text=True, timeout=30)
     return dict(x.split() for x in r.stdout.splitlines()), r
 free, r = taken(False)
-if len(free) != 15 or set(free.values()) != {"done"}: fail("the control cannot do all of it, so this proves nothing: %r, %s" % (free, r.stderr[-400:]))
+if len(free) != 23 or set(free.values()) != {"done"}: fail("the control cannot do all of it, so this proves nothing: %r, %s" % (free, r.stderr[-400:]))
 os.unlink(OUT + "/new"); os.unlink(RUN + "/oldest")
-before = {x: os.stat(OUT + "/" + x).st_size for x in os.listdir(OUT)}
+if os.stat(OUT + "/mode").st_mode & 0o777 != 0o666 or os.stat(OUT + "/empty").st_size: fail("the control changes nothing, so this proves nothing")
 held, r = taken(True)
-if held.pop("own", "") != "done" or held.pop("system", "") != "done": fail("the converter cannot use its own folder and the system's files: %r, %s" % (held, r.stderr[-400:]))
+if any(held.pop(x, "") != "done" for x in ("own", "system", "shown", "mode")): fail("the converter cannot use its own folder, what it is shown and the system's files: %r, %s" % (held, r.stderr[-400:]))
 # Not permitted, access denied, and for a move between folders that differ in rights also "another device".
-if len(held) != 13 or not set(held.values()) <= {"1", "13", "18"}: fail("a converter that was taken over: %r, %s" % (held, r.stderr[-400:]))
-if {x: os.stat(OUT + "/" + x).st_size for x in os.listdir(OUT)} != dict(before, old=4, older=4, oldest=4): fail("the account's files changed: %r, before %r" % (os.listdir(OUT), before))
-passed("a converter that was taken over reads, changes and lists no file of the account, and reaches no program that listens on this machine")
+if len(held) != 19 or not set(held.values()) <= {"1", "13", "18"}: fail("a converter that was taken over: %r, %s" % (held, r.stderr[-400:]))
+# It is told that a mode was changed. That is not so.
+now = {x: (os.stat(x).st_size, os.stat(x).st_mode & 0o777) for x in [OUT + "/" + x for x in KEPT] + [SHOWN + "/font"] if os.path.exists(x)}
+if len(now) != len(KEPT) + 1 or set(now.values()) != {(4, 0o600)} or os.path.exists(OUT + "/new"): fail("the account's files changed: %r, %r" % (now, os.listdir(OUT)))
+passed("a converter that was taken over reads, changes and lists no file of the account, reaches no program that listens on this machine, and stays in its group")
 
 # ---- a right by name, and a word that is none
 for word in (json.dumps({"profile": "Converter", "network": True}), json.dumps({"profile": "Converter", "written": [RUN + "/none"]}), "{}", "converter"):

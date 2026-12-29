@@ -62,6 +62,16 @@ priv const SHARED_CALLS: [(i32, i32); 10] = [
     (29, 194), (30, 196), (31, 195), (68, 186), (69, 189), (70, 188), (71, 187), (64, 190), (65, 193), (240, 180),
 ]
 
+/// What reaches a file by its name and is no reading or writing to Landlock: truncate, before its version 3, chown, lchown,
+/// fchownat, setxattr, lsetxattr, removexattr, lremovexattr. Then setpgid and setsid, which lead out of the group that is
+/// killed with the converter.
+priv const CONVERTER_REFUSED: [(i32, i32); 10] = [
+    (76, 45), (92, -1), (94, -1), (260, 54), (188, 5), (189, 6), (197, 14), (198, 15), (109, 154), (112, 157),
+]
+/// chmod, fchmodat, fchmodat2, utime, utimes, futimesat, utimensat. LibreOffice sets the mode of its own temporary files, and
+/// gives up if that fails. So it is told that it was done.
+priv const CONVERTER_PRETENDED: [(i32, i32); 7] = [(90, -1), (268, 53), (452, 452), (132, -1), (235, -1), (261, -1), (280, 88)]
+
 /// bind, connect, listen, accept, accept4, sendto, sendmmsg: for sockets that came from elsewhere.
 priv const NETWORK_CALLS: [(i32, i32); 7] = [(49, 200), (42, 203), (50, 201), (43, 202), (288, 242), (44, 206), (307, 269)]
 
@@ -153,6 +163,22 @@ priv fn CallFilter.local_stream(mut f: CallFilter, call: (i32, i32)) {
     f.put(BPF_RETURN, 0, 0, NO_ACCESS)
 }
 
+/// open and openat, whose flags are argument `at`. Access mode 3 is for neither reading nor writing, so Landlock asks for no right,
+/// and yet the file can be changed through it, and emptied before Landlock's version 3. Until then a file that may only be read
+/// is emptied by O_TRUNC too.
+priv fn CallFilter.honest_open(mut f: CallFilter, call: (i32, i32), at: u32) {
+    let .Some(n) = f.number(call) else { return }
+    f.put(BPF_EQUAL, 0, 7, n)
+    f.put(BPF_LOAD, 0, 0, 16 + 8 * at)
+    // The access mode, and O_TRUNC.
+    f.put(BPF_KEEP_BITS, 0, 0, 0x203)
+    f.put(BPF_EQUAL, 2, 0, 0x003)
+    f.put(BPF_EQUAL, 1, 0, 0x203)
+    f.put(BPF_EQUAL, 0, 1, 0x200)
+    f.put(BPF_RETURN, 0, 0, NOT_PERMITTED)
+    f.put(BPF_RETURN, 0, 0, CALL_ALLOW)
+}
+
 /// All that is not named is refused.
 priv fn CallFilter.program(mut f: CallFilter) {
     for call in PROGRAM_CALLS { f.answer(call, CALL_ALLOW) }
@@ -173,6 +199,12 @@ priv fn CallFilter.converter(mut f: CallFilter) {
     f.local_stream((53, 199))
     // connect: whoever listens on this machine takes it for the user. LibreOffice only looks for another one of itself.
     f.answer((42, 203), NO_ACCESS)
+    f.honest_open((2, -1), 1)
+    f.honest_open((257, 56), 2)
+    // openat2 hides its flags behind a pointer.
+    f.answer((437, 437), NO_SUCH_CALL)
+    for call in CONVERTER_REFUSED { f.answer(call, NOT_PERMITTED) }
+    for call in CONVERTER_PRETENDED { f.answer(call, CALL_ERRNO) }
     for call in SHARED_CALLS { f.answer(call, NOT_PERMITTED) }
     f.put(BPF_AT_LEAST, 0, 1, LAST_CALL + 1)
     f.put(BPF_RETURN, 0, 0, NO_SUCH_CALL)

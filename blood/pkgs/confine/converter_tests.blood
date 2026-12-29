@@ -17,7 +17,7 @@ test "hostile: a converter and what it starts can listen on this machine but rea
         // The numbers of a call, its first argument, and the answer.
         let rows: Vec<((u32, u32), u32, u32)> = [
             // clone for a process, execve, kill, connect, fchmodat, prctl
-            ((56, 220), 17, CALL_ALLOW), ((59, 221), 0, CALL_ALLOW), ((62, 129), 1, CALL_ALLOW), ((42, 203), 5, NO_ACCESS), ((268, 53), 0, CALL_ALLOW), ((157, 167), 4, CALL_ALLOW),
+            ((56, 220), 17, CALL_ALLOW), ((59, 221), 0, CALL_ALLOW), ((62, 129), 1, CALL_ALLOW), ((42, 203), 5, NO_ACCESS), ((268, 53), 0, CALL_ERRNO), ((157, 167), 4, CALL_ALLOW),
             // io_uring_setup, which opens sockets that no filter sees, and the limits of another process
             ((425, 425), 0, NO_SUCH_CALL), ((302, 261), 1, NOT_PERMITTED), ((302, 261), 0, CALL_ALLOW), ((500, 500), 0, NO_SUCH_CALL),
             // ptrace and pidfd_getfd, which take the sockets of another program
@@ -25,6 +25,32 @@ test "hostile: a converter and what it starts can listen on this machine but rea
         ]
         for row in rows { assert verdict(filter, arch, if arm { row.0.1 } else { row.0.0 }, [row.1, 0, 0, 0, 0, 0]) == row.2 }
         assert verdict(filter, if arm { X86 } else { ARM }, 0, [0, 0, 0, 0, 0, 0]) == CALL_KILL
+    }
+}
+
+test "hostile: a converter changes no file by its name or without a right, and starts nothing that leaves its group" {
+    for arm in [false, true] {
+        let filter = confine_filter(Confinement { profile: .Converter }, arm, 77)
+        // Name's numbers and the answer.
+        let rows: Vec<((i32, i32), u32)> = [
+            // truncate, chown, lchown, fchownat, setxattr, lsetxattr, removexattr, lremovexattr, setpgid, setsid
+            ((76, 45), NOT_PERMITTED), ((92, -1), NOT_PERMITTED), ((94, -1), NOT_PERMITTED), ((260, 54), NOT_PERMITTED), ((188, 5), NOT_PERMITTED), ((189, 6), NOT_PERMITTED),
+            ((197, 14), NOT_PERMITTED), ((198, 15), NOT_PERMITTED), ((109, 154), NOT_PERMITTED), ((112, 157), NOT_PERMITTED),
+            // chmod, fchmodat, fchmodat2, utime, utimes, futimesat, utimensat: not done, and said to be
+            ((90, -1), CALL_ERRNO), ((268, 53), CALL_ERRNO), ((452, 452), CALL_ERRNO), ((132, -1), CALL_ERRNO), ((235, -1), CALL_ERRNO), ((261, -1), CALL_ERRNO), ((280, 88), CALL_ERRNO),
+            // ftruncate and fchmod, for a file that it could open; openat2
+            ((77, 46), CALL_ALLOW), ((91, 52), CALL_ALLOW), ((437, 437), NO_SUCH_CALL),
+        ]
+        for (call, answer) in rows {
+            let n = if arm { call.1 } else { call.0 }
+            if n >= 0 { assert verdict(filter, if arm { ARM } else { X86 }, n.to_u32(), [0, 0, 0, 0, 0, 0]) == answer }
+        }
+        // Reading, writing, both, and making or emptying what it may write. Then the mode that asks for nothing, and reading that empties.
+        for (flags, open) in [(0u32, true), (0x8_0000, true), (1, true), (2, true), (0x241, true), (0x242, true), (3, false), (0x203, false), (0x243, false), (0x200, false), (0x8_0200, false)] {
+            let want = if open { CALL_ALLOW } else { NOT_PERMITTED }
+            assert verdict(filter, if arm { ARM } else { X86 }, if arm { 56 } else { 257 }, [0, 0, flags, 0, 0, 0]) == want
+            if !arm { assert verdict(filter, X86, 2, [0, flags, 0, 0, 0, 0]) == want }
+        }
     }
 }
 
