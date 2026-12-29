@@ -8939,6 +8939,10 @@ msgctxt "web.a98ec4557a3f"
 msgid "The source's format is not supported."
 msgstr "تنسيق المصدر غير مدعوم."
 
+msgctxt "web.8ecca48eaf49"
+msgid "The server cannot decode this source. Another format or a newer FFmpeg on the server may help."
+msgstr "لا يستطيع الخادم فك ترميز هذا المصدر. قد يفيد تنسيق آخر أو إصدار أحدث من FFmpeg على الخادم."
+
 msgctxt "web.915a7fcae721"
 msgid "The server lacks a media tool that this source needs."
 msgstr "تنقص الخادمَ أداة وسائط يحتاج إليها هذا المصدر."
