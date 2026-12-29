@@ -11,10 +11,12 @@ Judged:
 - the cost of a page, at many times the pace of a real one: with one address, and apart from it with twelve, so that the worker writes;
 - the same where every request takes a copy of its title: 40 titles in turn, each asked for again after more than 250 ms;
 - what the twenty together cost in a second, at the pace of the real page: /clocks asks twice a second, /guests once;
-- what ONE copy costs, which the figures above do not show where most pages take none. This is the daemon's own time of the
-  dearest page of a second, the middle of the seconds. It goes by the clock and so is never too low: under the limit it passes,
-  over it or never seen there is no verdict.
-Only told: the worker's cost, and the rest of the daemon's own times.
+- how long ONE request with a copy holds the show thread, which the figures above do not show where most pages take none. The
+  daemon tells the dearest request of each second by its own clock (web.page_show_us), from the request to the finished answer.
+  If that was another page, this one took no longer: at or under the limit that counts for it too, over it the second says
+  nothing. The middle of the seconds counts. It goes by the clock, so over the limit there is no verdict, and none either from
+  a program without these rows. If they are there and then missing for a whole case, that is a failure.
+Only told: the worker's cost, and the parts of the dearest requests.
 usage: FM_BIN=... FM_WORK=... web_clocks_cost.py [PAGE]...
 """
 import http.client, itertools, json, os, re, secrets, statistics, sys, threading, time, urllib.parse
@@ -26,10 +28,12 @@ PAGES = sys.argv[1:] or ["/guests", "/clocks"]
 GUESTS, PICTURES, TITLES, CLOCKS = 8, 20, 40, 64
 # `MAX_PRODUCTION_CLOCKS` in pkgs/model.
 MOST_CLOCKS = 256
-# The most that one page may cost the show thread, and one copy of what it shows, in ms, on an optimised daemon.
+# The most that one page may cost the show thread, and one request with a copy hold it, in ms, on an optimised daemon.
 LIMIT = 2.0
-# The most that twenty browsers with the same page may cost the show thread in a second, in ms.
-CROWD_LIMIT = 80.0
+# The most that twenty browsers with the same page may cost the show thread in a second, in ms. KNOWN TO BE TOO LOOSE: the old
+# code, which wrote each page there, took 61 for /guests and 46 for /clocks with 64 clocks. 20 and 35 are to stand here once
+# quiet rounds of the new code have shown its figures and how far they lie apart.
+CROWD_LIMIT = {"/guests": 80.0, "/clocks": 80.0}
 REPORT = {"camera": "Ready", "microphone": "Ready", "speaker": "Ready", "audio_on": True, "video_on": True,
           "round_trip_ms": 40, "echo_loss_db10": 300, "jitter_ms": 7, "loss_permille": 12, "send_kbps": 900, "receive_kbps": 800}
 SPAN, CROWD, ROUNDS, FAST, SLOWER, ADDRESSES = 8, 20, 3, 0.1, 0.15, 12
@@ -113,11 +117,20 @@ class Show(web_daemon.Daemon):
                 pass
         return out
 
-    def dearest(self, page):
-        """The daemon's own times of the dearest page of the last second, in us, if it was this one."""
+    def dearest(self):
+        """The dearest web request of the last second: its page and how many us it held the show thread, and of these the
+        sign-in check and the copy if it had them. None if the daemon tells of none."""
         rows = json.loads(self.cli("remote", "127.0.0.1:%d" % self.control, "stats", "--json"))["rows"]
-        got = {r["metric"]: r["value"] for r in rows if r["metric"].startswith("web.page_") and r.get("subject") == page}
-        return tuple(got[k] for k in ("web.page_show_us", "web.page_signin_us", "web.page_status_us")) if len(got) == 3 else None
+        got = {r["metric"]: r for r in rows if r["metric"].startswith("web.page_")}
+        whole = got.get("web.page_show_us")
+        return (whole["subject"], whole["value"]) + tuple(got[k]["value"] if k in got else None for k in ("web.page_signin_us", "web.page_status_us")) if whole else None
+
+    def tells(self):
+        """Whether this program has these rows at all. The guests' own pages ask all the time."""
+        for _ in range(8):
+            if self.dearest(): return True
+            time.sleep(0.5)
+        return False
 
 
 def sign_in(show, role, page):
@@ -232,14 +245,14 @@ def end(crowd, case):
 
 
 def look(case=None, way="", paths=(), pace=0):
-    """What each thread uses in ms a second, the pages answered in one, and the daemon's own times of its dearest in each."""
+    """What each thread uses in ms a second, the pages answered in one, and the dearest request of each by the daemon's own clock."""
     crowd = crowd_of(case, paths, pace) if case else []
     if not crowd: time.sleep(2)
     before, a, t, n, told = show.stats(), show.threads(), time.monotonic(), sum(c.asked for c in crowd), []
     # The rounds in which nobody asks have these questions too.
     for k in range(SPAN):
         time.sleep(max(0, t + k + 1 - time.monotonic()))
-        told.append(show.dearest(case.page if case else ""))
+        told.append(show.dearest())
     b, took, asked, after = show.threads(), time.monotonic() - t, sum(c.asked for c in crowd) - n, show.stats()
     if crowd: end(crowd, case)
     use = {k: (b[k] - a[k]) / 1e6 / took for k in b if k in a}
@@ -247,7 +260,7 @@ def look(case=None, way="", paths=(), pace=0):
     print("  %s: show thread %.1f ms a second, %d pages in %.1f s of up to %d bytes, slowest answer %.0f ms, frames late or left out %d" % (
         "%s, %s" % (case.name, way) if case else "nobody asks", use[show.child.pid], asked, took,
         max([c.size for c in crowd] or [0]), 1000 * max([c.slowest for c in crowd] or [0]), late), flush=True)
-    return use, asked / took, [one for one in told if one]
+    return use, asked / took, told
 
 
 def price(rows, thread, base):
@@ -291,24 +304,38 @@ def measure(cases):
             each = [use[main] - base for use, _, _ in real]
             total, noise = statistics.median(each), max(sway, max(each) - min(each))
             print("  %s costs the show thread %.1f ms a second for %d browsers at the real pace, at worst %.1f; it moves by up to %.1f" % (case.name, total, CROWD, max(each), noise), flush=True)
-            judge("%s: %d browsers" % (case.name, CROWD), total, noise, CROWD_LIMIT, "ms a second")
+            judge("%s: %d browsers" % (case.name, CROWD), total, noise, CROWD_LIMIT[case.page], "ms a second")
         # The web worker is the other thread that these pages make busy.
         rows = [row for got in case.rounds.values() for row in got]
         rest = {t: statistics.median(use.get(t, 0) for use in idle) for t in rows[0][0] if t != main}
         worker = max(rest, key=lambda t: price(rows, t, rest[t])[0])
         print("  INFO %s costs the web worker, with TLS: %s" % (case.name, ", ".join(
             "%.0f us (%s)" % (1000 * price(got, worker, rest[worker])[0], way) for way, got in case.rounds.items())), flush=True)
-        told = [one for got in case.rounds.values() for _, _, seen in got for one in seen]
-        if not told:
-            print("  %s: the daemon never named it as the dearest page of a second, so nobody knows what one copy costs" % case.name, flush=True)
-            unsure.append("%s: what one copy costs was never seen" % case.name)
-            continue
-        whole, check, copy = (statistics.median(one[k] for one in told) for k in range(3))
-        print("  %s: one copy costs the show thread %.0f us, at worst %.0f, by the daemon's own clock, the middle of %d seconds" % (
-            case.name, copy, max(one[2] for one in told), len(told)), flush=True)
-        print("  INFO the whole of these dearest pages %.0f us, of that %.0f for the sign-in check" % (whole, check), flush=True)
-        if copy > 1000 * LIMIT: unsure.append("%s: one copy %.0f us by the clock, more than %.0f" % (case.name, copy, 1000 * LIMIT))
-        else: passed.append("%s: one copy %.0f us" % (case.name, copy))
+        if rows_told: longest(case, [one for got in case.rounds.values() for _, _, seen in got for one in seen])
+
+
+def longest(case, told):
+    """How long one request with a copy held the show thread, by what the daemon told in each second."""
+    if not any(told):
+        failed.append("%s: the web.page_* rows are gone in all of %d seconds, and the daemon had them before" % (case.name, len(told)))
+        return
+    own = [one for one in told if one and one[0] == case.page]
+    # The dearest was another request: this page took no longer than that.
+    under = [one[1] for one in told if one and one[0] != case.page and one[1] <= 1000 * LIMIT]
+    print("  %s: dearest of its second in %d of %d, another request at or under the limit in %d, one over it in %d, none told in %d" % (
+        case.name, len(own), len(told), len(under), sum(1 for one in told if one) - len(own) - len(under), sum(1 for one in told if not one)), flush=True)
+    if own:
+        print("  INFO in those seconds, middle: %s" % ", ".join("%s %.0f us" % (name, statistics.median(one[k] for one in own if one[k] is not None))
+            for name, k in (("the whole", 1), ("sign-in check", 2), ("copy", 3)) if any(one[k] is not None for one in own)), flush=True)
+    known = [one[1] for one in own] + under
+    if not known:
+        unsure.append("%s: in every second another request held the show thread for longer than %.0f us" % (case.name, 1000 * LIMIT))
+        return
+    middle = statistics.median(known)
+    print("  %s: one request holds the show thread for %.0f us%s, at worst %.0f, the middle of %d seconds" % (
+        case.name, middle, "" if own else " at most", max(known), len(known)), flush=True)
+    if middle > 1000 * LIMIT: unsure.append("%s: one request %.0f us by the clock, more than %.0f" % (case.name, middle, 1000 * LIMIT))
+    else: passed.append("%s: one request %.0f us%s" % (case.name, middle, "" if own else " at most"))
 
 
 show, guests, passed, failed, unsure = Show(), [], [], [], []
@@ -320,6 +347,10 @@ try:
     # Graphics may not see the guests.
     jars = {page: [sign_in(show, role, page) for role in (("operator", "operator") if page == "/guests" else ("operator", "graphics"))] for page in PAGES}
     time.sleep(3)
+    rows_told = show.tells()
+    if not rows_told:
+        unsure.append("this program has no web.page_* rows, so nobody knows what one copy costs")
+        print("  %s" % unsure[0], flush=True)
     clock, board, score, choice = b"data-op='clock-start'", b"data-row='board'", b"id='now-home'", b"href='/clocks?lang=en&amp;live=0&amp;input="
     measure([Case("/clocks", " with 1 clock and 1 title", ((clock, 1), (board, 1), (score, 1)))])
     show.fill()

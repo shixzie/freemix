@@ -14,9 +14,9 @@ priv shareable service ClockReads {
 
 priv layer CountedReads: ClockReads {
     let reads: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    let asked: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     fn add() { reads.with { mut n => n += 1 } }
     fn total() -> u64 { reads.with { n => n } }
-    let asked: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
     fn add_title() { asked.with { mut n => n += 1 } }
     fn titles() -> u64 { asked.with { n => n } }
 }
@@ -329,7 +329,7 @@ test "web clocks: another title costs that title and no clock, however many are 
             std.sys.Clock.Test.advance(std.time.millis(200))
             assert page_text(server, "/clocks?input=2", jar).contains("Hawks") && ClockReads.total() == 2 && ClockReads.titles() > before
             // What the page says of its own age, in the language of its reader.
-            assert page_text(server, "/clocks", jar).contains("up to 0.75 s behind the show") && page_text(server, "/clocks?lang=es", jar).contains("hasta 0,75 s por detrás")
+            assert page_text(server, "/clocks", jar).contains("up to 0.75 s behind the show, and more on a slow network.") && page_text(server, "/clocks?lang=es", jar).contains("hasta 0,75 s por detrás de la producción, y más en una red lenta.")
         } } }
     }
 }

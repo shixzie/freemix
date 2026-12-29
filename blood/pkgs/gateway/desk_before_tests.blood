@@ -237,8 +237,8 @@ priv fn was_clocks_part(es: bool, caller: freemix.ingress.CallerContext) -> str 
     out.push("<div class='grid'>")
     for row in rows { out.push(was_clock_card(es, caller, row)) }
     // The one sentence that the page did not have.
-    out.push("</div><p>${tr(es, "The clocks and the scoreboard are read twice a second and can be up to 0.75 s behind the show. Do not count an air time off them.",
-        "Los relojes y el marcador se leen dos veces por segundo y pueden ir hasta 0,75 s por detrás de la producción. No cuentes con ellos un tiempo en emisión.")}</p>")
+    out.push("</div><p>${tr(es, "The clocks and the scoreboard are read twice a second and can be up to 0.75 s behind the show, and more on a slow network. Do not count an air time off them.",
+        "Los relojes y el marcador se leen dos veces por segundo y pueden ir hasta 0,75 s por detrás de la producción, y más en una red lenta. No cuentes con ellos un tiempo en emisión.")}</p>")
     out
 }
 
