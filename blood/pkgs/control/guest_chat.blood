@@ -3,7 +3,8 @@ namespace freemix.control
 // A browser operator's message to guests goes out of the building, so the
 // journal says who sent one and to whom: reserve, send, record the outcome.
 // The project's revision stays. The text is not in the journal, which travels
-// with the project: a digest tells a repeated press from another message.
+// with the project: a digest tells a repeated press from another message. When the
+// journal is folded only receipts stay, so whom it went to stands before that digest.
 
 /// A message that may go ahead. Nothing has been written for it yet.
 pub struct GuestSayTicket { priv permit: ReplayPermit }
@@ -23,7 +24,7 @@ pub fn guest_say_word(to: freemix.protocol.GuestAddress) -> str {
 pub fn check_guest_say(core: ControlCore, caller: freemix.ingress.CallerContext, key: str, lobby: u64, to: freemix.protocol.GuestAddress, body: str) -> GuestSayCheck {
     let word = guest_say_word(to)
     let permit = ReplayPermit {
-        id: key.clone(), fingerprint: "peer-${freemix.persistence.sha256_text("guest-say:${lobby}:${word}:${body}")}",
+        id: key.clone(), fingerprint: "${word}-${freemix.persistence.sha256_text("guest-say:${lobby}:${word}:${body}")}",
         digest: caller.scoped_key(key), operation: word, server: core.server.clone(),
     }
     for stage in ["result", "pending"] {
