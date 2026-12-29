@@ -347,7 +347,7 @@ test "lighting desks: a poll is answered to the granted address only, late and a
     let poll: Vec<u8> = [65, 114, 116, 45, 78, 101, 116, 0, 0, 0x20, 0, 14, 0, 0]
     plan.ports[1].socket = .Some(900)
     plan.ports[1].seed = 7_250
-    provide { DkWire, OscNet, SuPostBox } { provide { SuNet } {
+    provide { DkWire, OscNet, SuPostBox, std.sys.Stdio.Capture } { provide { SuNet } {
         assert !lighting_asked(mut plan.ports[1], dk_at(9, 6_454), poll, 1_000)
         // The port that sends sACN has no `polls`.
         assert !lighting_asked(mut plan.ports[0], dk_at(2, 6_454), poll, 1_000)
@@ -376,5 +376,56 @@ test "lighting desks: a poll is answered to the granted address only, late and a
         for (to, bytes) in other { assert to == dk_at(3, 6_454) && bytes[190] == 4 && bytes[211] == 1 }
         lighting_answer(mut plan.ports[1], 60_000)
         assert SuPost.take().is_empty()
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
     } }
+}
+
+/// Nothing leaves: a firewall stops what goes to the first desk, and no route leads to any other. Counts the tries.
+priv layer DkDeaf: std.sys.Net needs { std.sys.Net, OscWire } {
+    fn send_to(_fd: std.os.Fd, addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        OscWire.answered()
+        let code = if addr == dk_at(2, 6_454) { std.os.EPERM } else { std.os.ENETUNREACH }
+        fail std.sys.io_of(code, "")
+    }
+    ..
+}
+
+test "lighting desks: an answer that cannot be sent is not counted, and is told once for each desk with the reason" {
+    let plan = lighting_plan(dk_file()?, rend_project()?, [], .None)?
+    let poll: Vec<u8> = [65, 114, 116, 45, 78, 101, 116, 0, 0, 0x20, 0, 14, 0, 0]
+    plan.ports[1].socket = .Some(900)
+    plan.ports[1].seed = 250
+    let start = "freemixd: lighting port 127.0.0.1:6454: 127.0.0."
+    let end = "), so the desk may not list FreeMix and may send no levels, it is answered again whenever it asks\n"
+    let first = "${start}2 asked who is there and the answer could not be sent (this computer forbids it, look at its firewall${end}"
+    let second = "${start}3 asked who is there and the answer could not be sent (this computer has no way to that address${end}"
+    provide { DkWire, OscNet, SuPostBox, std.sys.Stdio.Capture } {
+        provide { DkDeaf } {
+            // Two universes, so two answers each time.
+            for at in [1_000u64, 3_000] {
+                assert lighting_asked(mut plan.ports[1], dk_at(2, 6_454), poll, at)
+                lighting_answer(mut plan.ports[1], at + 250)
+                assert std.sys.Stdio.Capture.stderr_text()? == first
+            }
+            assert lighting_asked(mut plan.ports[1], dk_at(3, 6_454), poll, 5_000)
+            lighting_answer(mut plan.ports[1], 5_250)
+            assert OscWire.view().3 == 5
+            assert std.sys.Stdio.Capture.stderr_text()? == "${first}${second}"
+            assert plan.ports[1].answered == 0
+        }
+        // The way is free again: the next question is answered, and the count in the answers begins at zero.
+        provide { SuNet } {
+            assert lighting_asked(mut plan.ports[1], dk_at(2, 6_454), poll, 7_000)
+            lighting_answer(mut plan.ports[1], 7_250)
+            let sent = SuPost.take()
+            assert sent.len() == 2 && plan.ports[1].answered == 2
+            let index: u8 = 0
+            for (to, bytes) in sent {
+                // The last digit of "#0001 [0000]".
+                assert to == dk_at(2, 6_454) && bytes[118] == 48 + index
+                index += 1
+            }
+            assert std.sys.Stdio.Capture.stderr_text()? == "${first}${second}"
+        }
+    }
 }

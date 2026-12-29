@@ -41,6 +41,8 @@ priv struct LightingCaller {
     poll: freemix.network.ArtPoll
     due_ms: Option<u64>
     told_ms: Option<u64> = .None
+    /// The operator knows that an answer to this desk did not leave.
+    unsent_told: bool = false
 }
 
 @derive(Copy)
@@ -202,7 +204,20 @@ priv fn lighting_replies(port: LightingPort, caller: LightingCaller) -> Vec<Vec<
     move out
 }
 
-priv fn lighting_answer(mut port: LightingPort, now_ms: u64) needs { std.sys.Net } {
+/// Why the system did not take an answer, for the operator.
+priv fn lighting_unsent(error: std.sys.IoError) -> str {
+    match error.kind {
+        .NotPermitted | .Denied => "this computer forbids it, look at its firewall",
+        .Other { code } => {
+            if code == std.os.ENETUNREACH || code == std.os.EHOSTUNREACH { "this computer has no way to that address" }
+            else { std.sys.IoKind.message(error.kind) }
+        }
+        _ => std.sys.IoKind.message(error.kind),
+    }
+}
+
+/// An answer that did not leave is not counted. The desk asks again by itself and is then answered again.
+priv fn lighting_answer(mut port: LightingPort, now_ms: u64) needs { std.sys.Net, std.sys.Stdio } {
     let .Some(raw) = port.socket else { return }
     for i in 0..port.callers.len() {
         let .Some(due) = port.callers[i].due_ms else { continue }
@@ -213,8 +228,14 @@ priv fn lighting_answer(mut port: LightingPort, now_ms: u64) needs { std.sys.Net
         let replies = lighting_replies(port, port.callers[i])
         let fd = std.os.from_raw(raw)
         for bytes in replies {
-            let _ = try std.sys.Net.send_to(fd, to, bytes.view_of())
-            port.answered += 1
+            match (try std.sys.Net.send_to(fd, to, bytes.view_of())) {
+                .Ok(_) => { port.answered += 1 }
+                .Err(e) => {
+                    if port.callers[i].unsent_told { continue }
+                    port.callers[i].unsent_told = true
+                    std.sys.Stdio.eprintln("freemixd: lighting port ${port.bind.text()}: ${port.callers[i].ip.text()} asked who is there and the answer could not be sent (${lighting_unsent(e)}), so the desk may not list FreeMix and may send no levels, it is answered again whenever it asks")
+                }
+            }
         }
         let _ = std.os.into_raw(move fd)
     }

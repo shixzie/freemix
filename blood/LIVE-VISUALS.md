@@ -394,6 +394,13 @@ port they send from, name them in the row:
   the show. Levels are not heard there: set an Art-Net desk to send them
   to the address of `bind` (unicast). The daemon's standard error names a
   desk that broadcasts them.
+- **An Art-Net desk that does not list FreeMix** did not get that answer. A
+  desk that sends only to the receivers it has found then sends no levels,
+  and `lighting.live_desk` stays 0. If this computer could not send the
+  answer, the daemon's standard error says so with the reason, once for each
+  desk. Without such a line look at `polls` and `peers`, and at the network
+  between the two. A desk in which you can enter a receiver by hand needs
+  no answer: enter the address of `bind`.
 - A synchronization address is ignored and the levels are used at once.
   sACN preview data is refused.
 - `freemix-cli remote ... stats` shows for each universe which desk is live, by
