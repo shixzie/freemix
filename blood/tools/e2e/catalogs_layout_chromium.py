@@ -56,12 +56,13 @@ BIDI = r"""(()=>{const names=%s,out={seen:0,bad:[]};
       if(Math.min(a.right,b.right)-Math.max(a.left,b.left)>1&&Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top)>Math.min(a.height,b.height)/2)out.bad.push(t.data+' overlaps '+o.data.slice(0,40));}}}
   return out})()"""
 
-# Words that stayed English on an Arabic page, without names, keys and units.
+# Words that stayed English on an Arabic page, without names, keys and units. The Arabic file writes "T-bar" in Latin letters
+# behind its own word for an arm, everywhere; "bar" alone is still a fault.
 LEFT = r"""(()=>{const skip=%s,out=new Set(),w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
   while(w.nextNode()){const e=w.currentNode.parentElement;if(e.closest('script,style,bdi,[dir=auto],kbd,code,option,noscript')||!e.checkVisibility())continue;
-    for(const x of w.currentNode.data.replace(/\w+_\w+|\u2068[^\u2069]*\u2069/g,'').match(/[A-Za-z]{3,}/g)||[])if(!skip.includes(x))out.add(x+' <'+e.tagName+'> '+w.currentNode.data.trim().slice(0,50));}
+    for(const x of w.currentNode.data.replace(/\w+_\w+|\u2068[^\u2069]*\u2069|\bT-bar\b/g,'').match(/[A-Za-z]{3,}/g)||[])if(!skip.includes(x))out.add(x+' <'+e.tagName+'> '+w.currentNode.data.trim().slice(0,50));}
   return [...out].slice(0,8)})()"""
-KEPT = ["FreeMix", "Studio", "Tab", "Enter", "Escape", "Esc", "Shift", "Español", "Espa", "English", "asset", "SHA", "HTTPS", "localhost", "iPhone", "iPad", "Android", "JavaScript", "PIN", "HDMI", "fps"]
+KEPT = ["FreeMix", "Studio", "Tab", "Enter", "Escape", "Esc", "Shift", "Español", "Espa", "English", "asset", "SHA", "HTTPS", "localhost", "iPhone", "iPad", "Android", "JavaScript", "PIN", "HDMI", "fps", "AAC", "ISO", "dBTP"]
 
 
 def po(tag, change, out):
