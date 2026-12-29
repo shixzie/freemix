@@ -124,3 +124,18 @@ test "replay disks: the words of a fault are given once for the log, and a flood
         assert ReplayDesk.take_faults().is_empty() && ReplayDesk.health().faults == 45
     }
 }
+
+test "replay disks: a fault that comes again after it was over is told again" {
+    provide { ReplayDesk.Live(test_config("/t")) } {
+        for _ in 0..2 {
+            for _ in 0..3 { ReplayFeed.fault("input 2 hangs") }
+            assert ReplayDesk.take_faults() == ["input 2 hangs"].to_vec()
+            // Taken or not, it is the same fault until something else is told.
+            ReplayFeed.fault("input 2 hangs")
+            assert ReplayDesk.take_faults().is_empty()
+            ReplayFeed.tell("input 2 is recorded again")
+            assert ReplayDesk.take_faults() == ["input 2 is recorded again"].to_vec()
+        }
+        assert ReplayDesk.health().faults == 8 && ReplayDesk.health().last_fault == "input 2 hangs"
+    }
+}
