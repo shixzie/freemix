@@ -51,6 +51,23 @@ class Selection(unittest.TestCase):
     def test_a_document_of_ci_does_not_select_everything(self):
         self.assertEqual(self.names("tools/ci/README.md")[0], ["check", "quality"])
 
+    def test_what_is_built_for_a_release_is_asked_for_its_glibc(self):
+        steps = {s["name"]: s for s in plan.change(TREE, ["pkgs/types/types.blood"], plan.pipeline("change"))[0]}
+        order, asked = list(steps), steps["glibc_promise.sh"]
+        self.assertLessEqual({"freemixd", "freemix-cli"}, set(asked["needs_programs"]))
+        for program in asked["needs_programs"]:
+            build = "freemixd, mem_daemon.sh" if program == "freemixd" else "build " + program
+            self.assertIn(build, asked["after"])
+            self.assertLess(order.index(build), order.index("glibc_promise.sh"))
+        self.assertLess(order.index("glibc_promise.sh"), order.index("daemon_smoke.sh"))
+        with open(os.path.join(TREE, "tools/package/programs.tsv"), encoding="utf-8") as file:
+            released = {line.split("\t")[0] for line in file if line.split("\t")[2:3] == ["yes"]}
+        self.assertLessEqual(set(asked["needs_programs"]), released)
+
+    def test_the_glibc_script_runs_once_when_it_changes(self):
+        names = self.names("tools/e2e/glibc_promise.sh")[0]
+        self.assertEqual([n for n in names if n in ("build freemix-cli", "glibc_promise.sh")], ["build freemix-cli", "glibc_promise.sh"])
+
     def test_heavy_steps_get_a_large_machine(self):
         self.assertEqual(plan.size(plan.change(TREE, [], plan.pipeline("change"))[0]), "large")
         for call, want in ((("test", ["apps/freemix-cli"]), "large"), (("test", ["-"]), "large"), (("test", ["pkgs/clock"]), "default"), (("script", ["tools/e2e/quality.sh"]), "large"),

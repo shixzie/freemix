@@ -1,7 +1,8 @@
 #!/bin/sh
 # Builds the programs of a release for Linux, always with the same settings:
 #   build.sh OUT [NAME ...]      the programs into OUT; without names, all of programs.tsv
-# Run it from blood/. Needs blood, and the clang and lld it uses. OUT/build-tools.tsv says which.
+# Run it from blood/. Needs blood, and the clang and lld it uses, and python3. OUT/build-tools.tsv says which.
+# Stops at the first program that needs a newer glibc than pkgs/install/release.blood promises.
 #
 # What would otherwise come from this machine:
 #   BLOOD_NO_RELR   by itself the compiler looks at this system's glibc and may pack
@@ -16,7 +17,7 @@ umask 022
 out=${1:?usage: build.sh OUT [NAME ...]}
 shift
 [ -f tools/package/programs.tsv ] || { echo "build.sh: run it from blood/" >&2; exit 2; }
-for tool in blood clang ld.lld; do command -v "$tool" >/dev/null || { echo "build.sh: needs $tool" >&2; exit 2; }; done
+for tool in blood clang ld.lld python3; do command -v "$tool" >/dev/null || { echo "build.sh: needs $tool" >&2; exit 2; }; done
 for name in $(env | sed -n 's/^\(BLOOD_[A-Z0-9_]*\)=.*/\1/p') CC CFLAGS CPPFLAGS LDFLAGS LD_LIBRARY_PATH LIBRARY_PATH CPATH C_INCLUDE_PATH; do
     # These say where and how fast to build, and change nothing in a program.
     case "$name" in BLOOD_JOBS | BLOOD_CACHE_DIR | BLOOD_CACHE_MAX_GB | BLOOD_PKG_CACHE | BLOOD_OBJ_CACHE) ;; *) unset "$name" ;; esac
@@ -40,6 +41,7 @@ for name in ${*:-$all}; do
     [ -n "$entry" ] || { echo "build.sh: $name is no program of the Linux release" >&2; exit 2; }
     blood build --db "$db" "$entry" -o "$out/$name" </dev/null >"$out/.log" 2>&1 || { cat "$out/.log" >&2; echo "build.sh: $name failed" >&2; exit 1; }
     grep -aq "LLD $linker" "$out/$name" || { echo "build.sh: $name was not linked by LLD $linker, which is what ld.lld is here" >&2; exit 1; }
+    python3 -B tools/package/package.py glibc "$out/$name" >"$out/.log" || exit 1
     echo "built $name"
 done
 rm -f "$out/.log"

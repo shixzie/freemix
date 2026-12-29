@@ -9,13 +9,16 @@
   package.py app BIN APP             adds to APP, made by `freemix-verify studio-bundle`, what else
                                      macos/layout.tsv lists
   package.py sums DIR                writes DIR/SHA256SUMS for the files directly in DIR
+  package.py glibc [--dev] PROGRAM...  refuses programs that need a newer glibc than release.blood
+                                     promises; --dev: packed relocations, as a build without
+                                     build.sh has them, are no finding
   package.py rights                  for macos/sign.sh: programs of the app and their rights
   package.py mac                     checks the data for the macOS app; builds nothing
 
 The same input gives the same bytes: entries are sorted, belong to root and carry
 SOURCE_DATE_EPOCH, or else a fixed time. Run it from blood/. It writes nothing but OUT.
 """
-import hashlib, io, json, lzma, os, plistlib, re, shutil, subprocess, sys, tarfile
+import hashlib, io, json, lzma, os, plistlib, re, shutil, struct, subprocess, sys, tarfile
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -309,19 +312,101 @@ def promised():
     return glibc[1], kernel[1] + "." + kernel[2]
 
 
+def asked_of_glibc(data, name):
+    """(version, symbol, library) for each version of glibc that the dynamic loader will look for. The symbol is "" where none carries the version,
+    as with the marks (GLIBC_ABI_...) that a linker sets. Read from the program itself: neither binutils nor the glibc of this machine has a part in it."""
+    if data[:6] != b"\x7fELF\x02\x01":
+        stop("%s is no 64-bit little-endian Linux program" % name)
+
+    def text(part, at):
+        start = part[4] + at
+        return data[start:data.index(b"\0", start)].decode("ascii", "replace")
+
+    try:
+        table = struct.unpack_from("<Q", data, 0x28)[0]
+        size, count = struct.unpack_from("<HH", data, 0x3A)
+        # name, type, flags, address, offset, size, link, info, alignment, size of an entry
+        parts = [struct.unpack_from("<IIQQQQIIQQ", data, table + n * size) for n in range(count)]
+        if not parts:
+            stop("%s has no section table, so nothing shows which glibc it needs" % name)
+        kinds = {part[1]: part for part in parts}
+        symbols, marks, needed = kinds.get(11), kinds.get(0x6FFFFFFF), kinds.get(0x6FFFFFFE)   # .dynsym, .gnu.version, .gnu.version_r
+        versions, carried = {}, {}
+        at = needed[4] if needed else 0
+        for _ in range(needed[7] if needed else 0):
+            held, library, first, step = struct.unpack_from("<HIII", data, at + 2)
+            entry = at + first
+            for _ in range(held):
+                index, version, following = struct.unpack_from("<HII", data, entry + 6)
+                versions[index] = (text(parts[needed[6]], version), text(parts[needed[6]], library))
+                entry += following
+            at += step
+        for n in range(symbols[5] // 24 if symbols and marks else 0):
+            index = struct.unpack_from("<H", data, marks[4] + 2 * n)[0] & 0x7FFF
+            symbol = struct.unpack_from("<I", data, symbols[4] + 24 * n)[0]
+            carried.setdefault(index, []).append(text(parts[symbols[6]], symbol))
+    except (struct.error, IndexError, ValueError):
+        stop("%s has a broken section table, so nothing shows which glibc it needs" % name)
+    return [(version, symbol, library) for index, (version, library) in sorted(versions.items()) if version.startswith("GLIBC_")
+            for symbol in sorted(carried.get(index, [""]))]
+
+
+# Where a symbol comes from, for those that a FreeMix program has brought in or can bring in unseen.
+SOURCES = {
+    "fmod": "It is `%` on f64 in Blood: use freemix.types.float_rem, or in vendor/psychoscript the engine's own remainder",
+    "fmodf": "It is `%` on f32 in Blood: use freemix.types.float_rem",
+    "__isoc23_": "It is in C code that was compiled with the headers of glibc 2.38 or newer",
+}
+
+
+def too_new(data, name, packed):
+    """One line for each thing that the program asks for and the oldest promised glibc has not. `packed`: packed relocations are no finding."""
+    said, lines = promised()[0], []
+    for version, symbol, library in asked_of_glibc(data, name):
+        number = re.fullmatch(r"GLIBC_(\d+)\.(\d+)(\.\d+)?", version)
+        if version == "GLIBC_ABI_DT_RELR":
+            if not packed:
+                lines.append("%s was linked with packed relocations, for glibc 2.36 and newer: build it with tools/package/build.sh" % name)
+        elif not number:
+            lines.append("%s asks for %s of %s, which no glibc %s promises" % (name, version, library, said))
+        elif (int(number[1]), int(number[2])) > tuple(map(int, said.split("."))):
+            source = next((". " + why for start, why in SOURCES.items() if symbol == start or start.endswith("_") and symbol.startswith(start)), "")
+            lines.append("%s needs glibc %s.%s for %s of %s, but pkgs/install/release.blood promises %s%s"
+                         % (name, number[1], number[2], symbol or "something without a name", library, said, source))
+    return lines
+
+
 def newest_glibc(tree):
     """The oldest C library that is promised, once no executable is found to ask for a newer one."""
-    top = (2, 0)
-    for name in os.listdir(os.path.join(tree, "bin")):
-        data = read(tree, "bin", name)
-        if b"\0GLIBC_ABI_DT_RELR\0" in data:
-            stop("%s was linked with packed relocations, for glibc 2.36 and newer: build it with tools/package/build.sh" % name)
-        for a, b in re.findall(rb"\0GLIBC_(\d+)\.(\d+)", data):
-            top = max(top, (int(a), int(b)))
-    said = promised()[0]
-    if top > tuple(map(int, said.split("."))):
-        stop("a program needs glibc %d.%d, but pkgs/install/release.blood promises %s" % (*top, said))
-    return said
+    lines = []
+    for name in sorted(os.listdir(os.path.join(tree, "bin"))):
+        lines += too_new(read(tree, "bin", name), name, False)
+    if lines:
+        stop("\n".join(lines))
+    return promised()[0]
+
+
+def glibc(*words):
+    """The same question about programs that were just built, wherever they lie."""
+    dev = words[0] == "--dev"
+    lines = []
+    for path in words[1:] if dev else words:
+        name = os.path.basename(path)
+        found = too_new(read(path), name, dev)
+        lines += found
+        if not found:
+            print("%s: nothing newer than glibc %s" % (name, promised()[0]))
+    # The linker takes the newest version of a symbol that it finds, so the same source can ask for more elsewhere.
+    print("Judged on %s. The same source, built where glibc is newer, can ask for more." % own_glibc())
+    if lines:
+        stop("\n".join(lines))
+
+
+def own_glibc():
+    try:
+        return os.confstr("CS_GNU_LIBC_VERSION") or "a system without glibc"
+    except (AttributeError, ValueError):
+        return "a system without glibc"
 
 
 def deb(tree, out):
@@ -509,6 +594,8 @@ def mac():
 
 if __name__ == "__main__":
     calls = {"layout": (layout, 3), "tar": (tar, 3), "deb": (deb, 2), "rpm": (rpm, 2), "sums": (sums, 1), "app": (app, 2), "rights": (rights, 0), "mac": (mac, 0)}
+    if sys.argv[1:2] == ["glibc"] and [a for a in sys.argv[2:] if a != "--dev"]:
+        calls["glibc"] = (glibc, len(sys.argv) - 2)
     if len(sys.argv) < 2 or sys.argv[1] not in calls or len(sys.argv) != 2 + calls[sys.argv[1]][1]:
         sys.exit(__doc__)
     calls[sys.argv[1]][0](*sys.argv[2:])

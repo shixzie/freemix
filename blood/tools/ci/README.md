@@ -26,6 +26,10 @@ needs a `large` machine, so every change run has one.
 **Tests that run out of time.** Blood gives a test 30 seconds. With the whole tree on 8 CPUs some heavy ones need more, so exactly those are tried again with 120 seconds, and
 the step is then `flaky`. A `hostile:` or persistence test that fails, not one that is late, gets no second try.
 
+**An older glibc.** The linker takes the newest version of a C function that it finds, so one `%` on fractions can make a program that does not start on the oldest
+system we promise (`OLDEST_GLIBC` in `pkgs/install/release.blood`, the one place that every tool reads). `glibc_promise.sh` asks every program of the Linux release that a change
+builds, right after the builds, and names the program, the symbol and both versions. By hand: `python3 -B tools/package/package.py glibc --dev dist/freemix-cli`.
+
 **A judgement without starting a machine:** `fmci change --pool 12 --tree DIR --base COMMIT` runs the same steps, with the same report, on machine 12 of the slots' pool. DIR is any
 folder that holds `blood/`: a worktree with or without changes, or a plain folder; then COMMIT is taken from the repository that holds this tool. Each step is a job in that
 machine's queue, in the slot `b12-fmci`, and nothing is started or stopped (`FMCI_POOL` says where the pool's list and key are). What differs from a CI machine:

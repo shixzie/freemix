@@ -313,6 +313,7 @@ stream_blocked.sh	freemixd,freemix-cli	mediamtx,nginx,srt-tools	900	OR-005,OR-00
 output_stop.sh	freemixd,freemix-cli	-	90	OR-006,OR-001	outputs	check	quiet
 web_stream_words.sh	freemixd,freemix-cli,freemix-web-probe	chromium	900	OR-005,RC-007	web	check	chromium
 package_linux.sh	freemixd,freemix-cli,freemix-capture-node,freemix-desktop,freemix-browser,freemix-dsp-host,freemix-plugin-host,freemix-verify	man-db	70	-	install	check	-
+glibc_promise.sh	freemix-cli	-	30	-	install	check	-
 install_smoke.sh	freemixd,freemix-cli	debootstrap,systemd-container	50	-	install	check	-
 systems_smoke.sh	freemixd,freemix-cli	systemd-container,rpm	900	-	install	check	-
 oldest_kernel.sh	freemixd,freemix-cli	qemu-system-x86,cpio,busybox-static	900	-	install	check	-
