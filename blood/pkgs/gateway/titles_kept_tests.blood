@@ -72,6 +72,7 @@ test "browser title: what was typed is shown whatever keeps the editor away" {
         ("gone", "director", "title-save", 404u16, "Nothing was changed. This input is no longer a title.", false),
         ("unloaded", "director", "title-take", 409u16, "Nothing was changed. This title’s template is not loaded.", true),
         ("silent", "director", "title-save", 503u16, "Nothing was changed. Titles are not available right now. Try again later.", true),
+        ("mute", "director", "title-save", 503u16, "Nothing was changed. Titles are not available right now. Try again later.", true),
         ("project", "director", "title-take", 409u16, "Another project is open now, so your changes were not saved.", false),
         ("project", "director", "title-review", 409u16, "Another project is open now, so your changes were not saved.", false),
         // The page was sent to somebody who could take titles.
@@ -116,6 +117,25 @@ test "browser title: a field that is gone gives its text back beside the rest of
                 let html = res.body_text()?
                 assert html.contains("that change was dropped. ${tkt_typed(TKT_SAFE)}</p>") && html.contains(">\nKept</textarea>") && !html.contains("<script>")
                 assert TitleProbe.sent().is_empty()
+            }
+        }
+    }
+}
+
+test "browser title: a form is carried out though the status of the show cannot be read" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture(""),
+        freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
+        provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let jar = extract(authenticate(server, "director"), COOKIE)
+                let old = page_text(server, "/titles?input=3", jar)
+                TitleProbe.lose("statusless")
+                std.test.assert_eq("the page", server.call(get("/titles?input=3", jar)).status, 503)
+                std.test.assert_eq("saved", title_send(server, jar, title_body(old, "title-save", [(1, TKT_SENT.clone())])).status, 303)
+                std.test.assert_eq("orders", TitleProbe.sent().len(), 1)
+                assert stage_text(1) == TKT_TEXT
             }
         }
     }

@@ -42,7 +42,8 @@ priv service TitleProbe {
     fn rival(id: u64, text: str)
     fn hide(id: u64)
     fn new_project()
-    /// From now on title 3 is `unloaded`, `gone` or, for "", back; `silent`: the show does not answer for titles.
+    /// From now on title 3 is `unloaded`, `gone` or, for "", back. `silent`: the show does not answer for titles,
+    /// `statusless`: it does not answer the read of its status, `mute`: neither.
     fn lose(how: str)
 }
 
@@ -100,7 +101,11 @@ priv layer TitleFixture(mode: str): freemix.ingress.Editors, freemix.ingress.Aut
 
     fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
         fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.handshake(caller, req)? }
-    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.snapshot()? }
+    fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
+        let how = stage.with { s => s.lost.clone() }
+        if how is "mute" | "statusless" { fail freemix.ingress.AuthorityError.Unavailable { detail: "no answer" } }
+        freemix.ingress.Authority.snapshot()?
+    }
     fn events_page(after_revision: u64, max_batches: u64) -> freemix.ingress.EventPage fails { freemix.ingress.AuthorityError } {
         freemix.ingress.Authority.events_page(after_revision, max_batches)?
     }
@@ -171,7 +176,8 @@ priv layer TitleFixture(mode: str): freemix.ingress.Editors, freemix.ingress.Aut
             if !caller.web { s.web = false }
             s.clone()
         }
-        if mode == "down" || seen.lost == "silent" { return .None }
+        if mode == "down" || (seen.lost is "silent" | "mute") { return .None }
+        if seen.lost == "statusless" { seen.lost = "" }
         let reply: freemix.protocol.TitleReply = match request.query {
             .Index { offset } => {
                 let titles: Vec<freemix.protocol.TitleSummary> = []
