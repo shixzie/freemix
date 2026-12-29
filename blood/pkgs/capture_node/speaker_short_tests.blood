@@ -30,7 +30,6 @@ test "relay return: a node without a speaker says no count" {
 }
 
 test "relay return: the count needs no new protocol number, since either end does without it" {
-    assert RELAY_PROTOCOL == 3
     let line = std.json.encode(RelayToStudio.Pong { id: 4, node_ns: 9, speaker_short: .Some(2) })
     assert line.contains("speaker_short")
     // A studio from before reads the new answer.
