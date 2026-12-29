@@ -364,10 +364,18 @@ author again, says so on the page and writes the line back. Keep the line break 
 of the file, without which it counts as cut off, and its mode 600.
 
 The first line is `freemix-social 1 <lines> <sha256>`: how many lines follow, and the SHA-256
-of all that follows its line break. After an edit by hand they no longer fit. The list loads
-all the same, the next start says on the page and in the log that the file was changed, and the
-next save counts anew. `freemix-social 1` alone is good too: nothing is counted then, as in a
-list from before December 2026.
+of all that follows its line break. After an edit by hand, or if the file was damaged, they no
+longer fit. The list loads all the same, for the blocks that are left are better than none. A
+line `changed <lines> <lines there should be>` then stands behind the first one, and every start
+warns on the page and in the log until somebody confirms the blocked authors there.
+
+`freemix-social 1` alone is a good first line too and stays one: whoever writes a list by hand
+need not count, and refusing it would unblock everybody on the lists of before. Nothing is
+checked then.
+
+A FreeMix from before this line sets such a list aside and blocks nobody on it. Before you go
+back to one, stop the daemon, make the first line `freemix-social 1` and delete a line
+`changed`. A release that does not know the `author` lines either needs them deleted too.
 
 A file that does not read, or on which its checker fails although an empty list passes,
 is set aside as `desk.damaged`; once it is repaired there, the next start adds its blocks to

@@ -40,7 +40,7 @@ pub fn SocialRefusal.token(r: SocialRefusal) -> str {
 @std.Json(deny_unknown_fields)
 pub struct SocialAsk {
     /// `approve`, `reject`, `block`, `hide`, `unhide`, `feature`, `rotate`,
-    /// `unrotate`, `unblock`, `clear` or `resume_title`.
+    /// `unrotate`, `unblock`, `clear`, `resume_title` or `confirm_blocked`.
     op: str
     platform: str = ""
     source: str = ""
@@ -109,7 +109,7 @@ pub struct SocialView {
     not_loaded: Option<SocialNotLoaded> = .None
     /// Set in the run whose start added blocks from an older file.
     blocks_taken: Option<SocialBlocksTaken> = .None
-    /// Set in the run that loaded a list which is not as it was saved.
+    /// Set from the start that loaded a list which was not as it had been saved, until somebody confirms the list.
     list_changed: Option<SocialListChanged> = .None
 }
 
@@ -208,7 +208,7 @@ pub shareable service SocialDesk default SocialDesk.Off {
     fn not_loaded(why: SocialUnread, leaf: str, last: bool)
     /// So many blocks came from an older file, which is called `leaf` now. Call it before `open`.
     fn blocks_taken(count: u64, leaf: str)
-    /// The list in the file `leaf` was loaded and is not as it was saved. The first one told stays. Call it before `open`.
+    /// The list in the file `leaf` was loaded and was not as it had been saved. The first one told stays. Call it before `open`.
     fn list_changed(change: freemix.social.ArchiveChange, leaf: str)
     /// A line for the log for each approval that was given while a saved list of blocked authors was unread. Each comes once.
     fn unchecked_lines() -> Vec<str>
@@ -428,8 +428,9 @@ priv fn social_resume(mut m: SocialState, launch: SocialLaunch, kept: SocialKept
     m.unjudged = kept.unjudged.clone()
     m.tried = kept.tried.clone()
     m.late = kept.late
-    // Saved without waiting for a change, so that the file has the blocks again, and the next start another order of pictures.
-    if !m.restored.is_empty() || !m.tried.is_empty() || m.late { m.changes += 1 }
+    // Saved without waiting for a change, so that the file has the blocks again and the word that it was changed, and the next
+    // start another order of pictures.
+    if kept.archive.changed.is_some() || !m.restored.is_empty() || !m.tried.is_empty() || m.late { m.changes += 1 }
     for row in kept.archive.pictures {
         // An unjudged row has no pixels to give back.
         for (key, picture) in kept.pictures {
@@ -490,6 +491,21 @@ priv fn social_shown_first(rows: Vec<freemix.social.KeptPicture>, shown: Vec<str
     out
 }
 
+priv fn social_kept_change(m: SocialState) -> Option<freemix.social.ArchiveChange> {
+    let .Some(found) = m.older.changed else { return .None }
+    .Some(freemix.social.ArchiveChange { lines: found.lines, saved_lines: found.saved_lines })
+}
+
+/// Whoever sees the blocked authors has looked at them, and ends the warning. A second press finds none, and that is fine.
+priv fn social_confirm(mut m: SocialState, role: freemix.social.Role) -> Option<SocialRefusal> {
+    if role < freemix.social.Role.Producer { return .Some(.Denied) }
+    if m.older.changed.is_some() {
+        m.older.changed = .None
+        m.changes += 1
+    }
+    .None
+}
+
 /// A copy, so that the text is made outside the lock.
 priv fn social_keep(mut m: SocialState, launch: SocialLaunch, stored: [str]) -> SocialKeep {
     let next = social_next_order(m.pictures.keepers(m.desk, m.unjudged), m.unjudged, m.tried, m.late)
@@ -505,7 +521,7 @@ priv fn social_keep(mut m: SocialState, launch: SocialLaunch, stored: [str]) -> 
     m.kept = kept
     social_pin(mut m)
     m.saved = m.changes
-    SocialKeep { archive: freemix.social.SocialArchive { desk: m.desk.clone(), pictures, title: social_kept_title(m, launch) }, fresh }
+    SocialKeep { archive: freemix.social.SocialArchive { desk: m.desk.clone(), pictures, title: social_kept_title(m, launch), changed: social_kept_change(m) }, fresh }
 }
 
 /// Reads the pictures of a message that was just chosen, so that they are
@@ -706,6 +722,8 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
                 m.title.slot = .Sealed { generation }
                 Option<SocialRefusal>.None
             }
+        } else if ask.op == "confirm_blocked" {
+            state.with { mut m => social_confirm(mut m, role) }
         } else {
             let .Some(command) = social_command(ask) else { fail SocialRefusal.Malformed }
             let who = freemix.social.OperatorId.new("principal-${caller.principal_id}")

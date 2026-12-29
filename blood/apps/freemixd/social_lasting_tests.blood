@@ -3,7 +3,7 @@ namespace freemixd_main
 // A saved list that is not as it was saved, one that its checker fails on at every start, and the picture on air whose file is
 // gone. The helpers are those of social_unread_tests.blood and social_store_tests.blood.
 
-priv const SLT_TOLD: str = "A saved list of blocked authors is not as FreeMix saved it."
+priv const SLT_TOLD: str = "A saved list of blocked authors was not as FreeMix had saved it."
 /// `a-old`, whom `su_older` blocks. It is in that list and in none that the desk makes by itself.
 priv const SLT_OLD: str = "612d6f6c64"
 
@@ -16,12 +16,15 @@ priv fn slt_put(leaf: str, text: str) needs { std.sys.Fs } fails { freemix.persi
     freemix.persistence.replace_private(su_path(leaf), std.bytes.of_str(text).view_of())?
 }
 
+/// The same list with the short first line, so that nothing is counted.
+priv fn slt_plain(text: str) -> str { "freemix-social 1\n${freemix.types.text_from(text, text.split("\n")[0].len() + 1)}" }
+
 /// A saved list that blocks `a-old` and has the message `said` approved.
 priv fn slt_saved(launch: SocialLaunch) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { SocialRefusal, std.sys.IoError } {
     provide { Vetting.Off } { provide { SocialDesk.Live(launch) } { slt_text(su_older(launch)?) } }
 }
 
-test "social list: one that lost whole lines loads, and the page, the API and the log tell until it is saved again" {
+test "social list: one that lost whole lines loads, and the page, the API and the log tell until somebody confirms the list" {
     let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Vetting.Off } {
         let good = slt_saved(launch)?
@@ -31,7 +34,7 @@ test "social list: one that lost whole lines loads, and the page, the API and th
         let count = good.split("\n").len() - 2
         assert left.len() == count
         slt_put("desk.private", lost)?
-        // A start alone writes nothing, so the second one tells it as well.
+        // The first start saves the list, which is whole again then, and still knows. So the second one tells it as well.
         for turn in 0..2u64 {
             provide { SocialDesk.Live(launch) } {
                 let stored = resume_social(SST_ROOT, launch).get()?
@@ -42,22 +45,30 @@ test "social list: one that lost whole lines loads, and the page, the API and th
                 assert api.contains("\"list_changed\":{\"file\":\"assets/social/desk.private\",\"lines\":${count - 2},\"saved_lines\":${count}}")
                 // Only whoever sees the blocked authors is told to check them.
                 let (page, other) = (su_page(.Graphics, false)?, su_page(.Operator, false)?)
-                assert page.contains(SLT_TOLD) && page.contains("<bdi>assets/social/desk.private</bdi>") && page.contains("Check the blocked authors on this page.")
+                assert page.contains(SLT_TOLD) && page.contains("<bdi>assets/social/desk.private</bdi>") && page.contains("Check the blocked authors on this page, then confirm them.")
+                assert su_count(page, "The blocked authors are right") == 1 && !other.contains("The blocked authors are right")
                 assert other.contains(SLT_TOLD) && other.contains("Look at the author before you approve a message.") && !other.contains("Check the blocked authors")
                 let spanish = su_page(.Graphics, true)?
-                assert spanish.contains("no está como FreeMix la guardó.") && !spanish.contains(SLT_TOLD)
-                assert social_store_once(SST_ROOT, mut stored) && std.sys.Fs.read_text(su_path("desk.private"))? == lost
+                assert spanish.contains("no estaba como FreeMix la había guardado.") && !spanish.contains(SLT_TOLD)
+                assert social_store_once(SST_ROOT, mut stored)
+                let saved = std.sys.Fs.read_text(su_path("desk.private"))?
+                assert saved != lost && saved.contains("\nchanged ${count - 2} ${count}\n")
+                // Any other change leaves the warning, and so does somebody who cannot see the list.
+                SocialDesk.act(social_caller(.Operator), pic_do(if turn == 0 { "hide" } else { "unhide" }, "said"), 60)?
+                assert (try SocialDesk.act(social_caller(.Operator), SocialAsk { op: "confirm_blocked" }, 70)) is .Err(.Denied)
+                assert SocialDesk.view(social_caller(.Graphics), 0, 80)?.list_changed.is_some()
                 if turn == 1 {
-                    SocialDesk.act(social_caller(.Operator), pic_do("hide", "said"), 60)?
-                    assert social_store_once(SST_ROOT, mut stored)
+                    // Pressed twice it does no harm.
+                    for _ in 0..2u64 { SocialDesk.act(social_caller(.Graphics), SocialAsk { op: "confirm_blocked" }, 90)? }
+                    assert SocialDesk.view(social_caller(.Graphics), 0, 100)?.list_changed is .None && !su_page(.Graphics, false)?.contains(SLT_TOLD)
                 }
+                assert social_store_once(SST_ROOT, mut stored)
             }
         }
-        assert su_count(std.sys.Stdio.CaptureControl.stderr_text()?, "the list in assets/social/desk.private is not as FreeMix saved it: ${count - 2} lines after the first, and there should be ${count}.") == 2
-        // Saved since, and then a list from before anything was counted: both say nothing.
-        let plain = "freemix-social 1\n${freemix.types.text_from(good, good.split("\n")[0].len() + 1)}"
+        assert su_count(std.sys.Stdio.CaptureControl.stderr_text()?, "the list in assets/social/desk.private was not as FreeMix had saved it: ${count - 2} lines after the first, and there should have been ${count}.") == 2
+        // Confirmed and saved, and then a list from before anything was counted: both say nothing.
         for turn in 0..2u64 {
-            if turn == 1 { slt_put("desk.private", plain)? }
+            if turn == 1 { slt_put("desk.private", slt_plain(good))? }
             provide { SocialDesk.Live(launch) } {
                 assert resume_social(SST_ROOT, launch) is .Some(_)
                 SocialDesk.open(1_900_000_240_000, 0)
@@ -65,7 +76,7 @@ test "social list: one that lost whole lines loads, and the page, the API and th
                 assert seen.list_changed is .None && seen.not_loaded is .None && seen.blocked.len() == turn && !su_page(.Graphics, false)?.contains(SLT_TOLD)
             }
         }
-        assert su_count(std.sys.Stdio.CaptureControl.stderr_text()?, "is not as FreeMix saved it") == 2
+        assert su_count(std.sys.Stdio.CaptureControl.stderr_text()?, "was not as FreeMix had saved it") == 2
     }
 }
 
@@ -86,7 +97,14 @@ test "social list: an older file with other characters gives its blocks, and is 
             assert seen.blocked.len() == 2 && seen.not_loaded is .None
             assert seen.list_changed is .Some(found) && found.file == "assets/social/desk.taken-in" && found.lines == count && found.saved_lines == count
         }
-        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("the list in assets/social/desk.taken-in is not as FreeMix saved it: characters in it are different.")
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("the list in assets/social/desk.taken-in was not as FreeMix had saved it: characters in it were different.")
+        // The next start tells it of the list in use, which has those blocks now.
+        assert std.sys.Fs.read_text(su_path("desk.private"))?.contains("\nchanged ${count} ${count}\n")
+        provide { SocialDesk.Live(launch) } {
+            assert resume_social(SST_ROOT, launch) is .Some(_)
+            SocialDesk.open(1_900_000_120_000, 0)
+            assert SocialDesk.view(social_caller(.Graphics), 0, 50)?.list_changed is .Some(found) && found.file == "assets/social/desk.private"
+        }
     }
 }
 

@@ -140,7 +140,13 @@ test "social desk: a saved desk that is not as it was saved loads as far as it r
     for line in lines { if line != "${row} 657665" && !(line.starts_with("author ") && line.contains(" 657665 ")) { left.push(line.clone()) } }
     let lost = SocialArchive.from_document(std.text.join(left, "\n"), base)?
     assert lost.changed == .Some(ArchiveChange { lines: count - 2, saved_lines: count }) && du_blocked(lost) == ["bob"].to_vec() && lost.desk.shown_page(9).len() == 1
-    assert SocialArchive.from_document(lost.to_document(), base)?.changed is .None
+    // Saved, it is whole again and still says so, until somebody takes the word away.
+    let saved = lost.to_document()
+    assert SocialArchive.from_document(saved, base)?.changed == lost.changed && SocialArchive.from_document(saved, base)?.to_document() == saved
+    assert SocialArchive.from_document(SocialArchive { changed: .None, ..lost.clone() }.to_document(), base)?.changed is .None
+    for bad in ["changed 1", "changed 1 x", "changed 1 2 3"] {
+        assert (try SocialArchive.from_document(du_plain(text).replace("freemix-social 1\n", "freemix-social 1\n${bad}\n"), base)).is_err()
+    }
     // Another person in her place.
     let other = SocialArchive.from_document(text.replace("${row} 657665\n", "${row} 657666\n"), base)?
     assert other.changed == .Some(ArchiveChange { lines: count, saved_lines: count }) && du_blocked(other).contains("evf")

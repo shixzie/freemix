@@ -23,6 +23,7 @@ priv fn social_older_blocks(folder: str, name: str, base: freemix.social.Moderat
         // Its message left the desk just now, so the title is written again.
         out.title = .Some(freemix.social.KeptTitle { current: false, ..title.clone() })
     }
+    if out.changed is .None { out.changed = older.changed }
     // On the disk before the older file loses its name: until then that file is the only copy.
     if count > 0 {
         let text = out.to_document()

@@ -5843,17 +5843,25 @@ msgctxt "web.946d5bf96bcc"
 msgid "Each one is marked below, in the list of blocked authors."
 msgstr "كل واحد منها معلَّم أدناه، في قائمة الكتّاب المحظورين."
 
-msgctxt "web.fa97bffff922"
-msgid "A saved list of blocked authors is not as FreeMix saved it."
-msgstr "قائمة محفوظة للكتّاب المحظورين ليست كما حفظها FreeMix."
+msgctxt "web.0c32a2276cb1"
+msgid "A saved list of blocked authors was not as FreeMix had saved it."
+msgstr "قائمة محفوظة للكتّاب المحظورين لم تكن كما حفظها FreeMix."
 
 msgctxt "web.47f00f0342f7"
 msgid "Somebody changed the file, or it was damaged. An author who should be blocked may not be, the wrong one may be, and old messages may appear again. Look at the author before you approve a message."
 msgstr "غيّر أحدهم الملف، أو أصابه تلف. قد لا يكون محظورًا كاتبٌ يجب حظره، وقد يكون المحظور كاتبًا غير المقصود، وقد تظهر رسائل قديمة من جديد. انظر إلى الكاتب قبل أن توافق على رسالة."
 
-msgctxt "web.810db9c4685c"
-msgid "Check the blocked authors on this page."
-msgstr "راجع الكتّاب المحظورين في هذه الصفحة."
+msgctxt "web.e63c64d90da9"
+msgid "Check the blocked authors on this page, then confirm them. Until then every start warns again."
+msgstr "راجع الكتّاب المحظورين في هذه الصفحة، ثم أكّدهم. وحتى ذلك الحين يتكرر التحذير عند كل تشغيل."
+
+msgctxt "web.fb54a53665d8"
+msgid "The blocked authors are right"
+msgstr "الكتّاب المحظورون صحيحون"
+
+msgctxt "web.7d098383ef5e"
+msgid "Ends the warning that the saved list was changed. It blocks and unblocks nobody."
+msgstr "ينهي التحذير من أن القائمة المحفوظة تغيّرت. لا يحظر أحدًا ولا يلغي حظر أحد."
 
 msgctxt "web.f9b0fca31b03"
 msgid "Messages that were rejected or hidden before may wait here again, because that was noted in the file that was not loaded."
