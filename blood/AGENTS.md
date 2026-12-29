@@ -112,13 +112,12 @@ Package {
 - Workspace internal deps: `Dep { name: "freemix.types" }`, `Dep { name: "freemix.caps" }` (no `source`, no `caps`). Some other `freemix.*` packages need `caps` on the edge, for example `freemix.api`; copy the line from a package that already depends on it.
 - Leave `caps` OFF your own `Package` header (so your `needs` are unrestricted) — only `Dep` edges need the exact `caps`/`allow_ffi` shown below.
 - Plain external deps (no `caps` field!):
-  `color`, `gpu`, `timeline`, `motion`, `math`, `rational`, `graph`, `cache`, `pool`, `ratelimit`, `metrics`, `toml`
+  `audio`, `color`, `gpu`, `timeline`, `motion`, `math`, `rational`, `graph`, `cache`, `pool`, `ratelimit`, `metrics`, `toml`
   -> `Dep { name: "color", source: .Blood }`
 - `verify`: ONLY in `test_deps` (never regular `deps`, so `verify` stays out of non-test production code): `Dep { name: "verify", source: .Blood }`
 - `tls`: `Dep { name: "tls", source: .Blood, caps: [.Fs] }` in every package that calls a method on one of its types and does not list `http`. Rights go upward: each `Dep` on such a package needs `caps: [.Fs]` too.
 - Special external deps (exact fields required or authority check rejects you):
   - `http`: `Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }`
-  - `audio`: `Dep { name: "audio", source: .Blood, caps: [.Fs] }`
   - `tls`: `Dep { name: "tls", source: .Blood, caps: [.Fs] }`
   - `log`: `Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }`
   - `image`: `Dep { name: "image", source: .Blood, allow_ffi: true }`
