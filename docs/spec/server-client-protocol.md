@@ -1972,10 +1972,15 @@ stored in the project and run on the authority.
   its exact name in quotes, or by its ID, as in `cut id 50`. Places move when
   an input is removed or reordered; names and IDs do not. An ID that no input
   has is refused with `unknown_input`. `id` is no reserved word: it has this
-  meaning only before a number written out, as an argument of a command. In a
+  meaning only before a number written out and before `of`. In a
   WebAssembly module a name is an address and a length, a place is the number
   and a length of 0, and an ID is the number and a length of -1. `program` and
-  `preview` as values are places, and nothing turns them into a name or an ID.
+  `preview` as values are places. `id of program` and `id of preview` give the
+  ID of the input that is there, and fail the run when there is none. An ID can
+  be kept in a variable, compared with `==` and `!=` to another ID, and used by
+  every command that takes an input. A run that waits saves it as `Input` with
+  `id`, beside `Number`, `Flag` and `Text`, and the script desk shows it so. A
+  module has no such function.
 - `event=script_changed` carries `script`, `name`, and `source`;
   `event=script_removed` carries `script`; `event=script_ran` carries
   `script`, `frame`, `actions`, `instructions`, and the desired show state

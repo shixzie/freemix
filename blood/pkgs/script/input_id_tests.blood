@@ -25,20 +25,21 @@ test "script input ids: every verb that takes an input takes an ID, and its line
     }
 }
 
-test "script input ids: id stays the name of a variable, and an ID is no value" {
+test "script input ids: id stays the name of a variable, and an ID is no number" {
     provide { ScriptHost.Memory } {
         let _ = mt_expect_ok("let id = 3\npreview id\ncut id 4\nmute id - 1\nif id == 3\ncut id\nend", Limits.default())
         assert ScriptHostControl.actions() == [.Preview(.Number(3)), .Take { input: .Some(.Id(4)), effect: .Cut, frames: 0 },
             .Mute { input: .Number(2), muted: true }, .Take { input: .Some(.Number(3)), effect: .Cut, frames: 0 }]
         ScriptHostControl.reset()
         // All of these were refused before there were IDs, and still are.
-        for line in ["let x = id 5", "wait id 5", "if id 5 == 5\nend", "cut id 5 + 1", "cut (id 5)", "cut -id 5", "cut id \"a\"", "cut id id 5", "cut id 5 5"] {
+        for line in ["cut id 5 + 1", "cut (id 5)", "if (id 5) == id 5\nend", "cut -id 5", "cut id \"a\"", "cut id id 5", "cut id 5 5"] {
             assert sk_fail(line).0 == .Syntax
         }
         for (line, why) in [("title_number 1, id 5, 3", "title_number needs a field number as a number, not an input's ID"),
             ("overlay id 5, 1", "overlay needs an overlay channel as a number, not an input's ID"),
             ("title_text 1, 1, id 5", "title_text needs text, not an input's ID"), ("clock id 5, \"start\"", "clock needs text, not an input's ID"),
-            ("cut id", "id is not defined")] {
+            ("wait id 5", "wait needs a number of frames, not an input's ID"), ("if id 5 == 5\nend", "cannot compare an input's ID with a number"),
+            ("if id 5 < id 6\nend", "cannot order an input's ID and an input's ID"), ("cut id", "id is not defined")] {
             std.r#test.assert_eq(line, mt_failure(mt_report(line, Limits.default())).message, why)
         }
         assert ScriptHostControl.actions().is_empty()

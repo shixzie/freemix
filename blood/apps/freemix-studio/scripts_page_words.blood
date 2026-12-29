@@ -137,7 +137,7 @@ priv fn scripts_page_held(s: ScriptsPageState, d: ScriptsPageData) -> freemix.ui
     if detail.row.module.is_some() { return freemix.ui.guide_text("The module goes on after its wait, with its memory as it was.", "El módulo sigue tras su espera, con su memoria tal como estaba.") }
     let out: Vec<str> = []
     for v in text.variables {
-        let value = match v.value { .Number { value } => "${value}", .Flag { value } => "${value}", .Text { value } => "“${feed_page_plain(value)}”" }
+        let value = match v.value { .Number { value } => "${value}", .Flag { value } => "${value}", .Text { value } => "“${feed_page_plain(value)}”", .Input { id } => "id ${id}" }
         out.push("${feed_page_plain(v.name)} = ${value}")
     }
     let more = if detail.pages > 1 { freemix.ui.guide_text(" · more with: script show ${s.script}", " · más con: script show ${s.script}") } else { freemix.ui.guide_text("", "") }

@@ -65,7 +65,8 @@ priv fn srt_serve(mut r: SrtRig, passes: u64 = 16) -> Vec<freemix.protocol.Comma
                     if row.script != script { continue }
                     let reads = r.link.role is .Some(role) && freemix.protocol.script_desk_reads_text(role, false)
                     let text: Option<freemix.protocol.ScriptDeskText> = if reads && !row.missing { .Some(freemix.protocol.ScriptDeskText { source: r.source.clone(),
-                        variables: if row.held.is_some() { [freemix.protocol.ScriptDeskVariable { name: "laps", value: .Number { value: 3 } }] } else { [] } }) } else { .None }
+                        variables: if row.held.is_some() { [freemix.protocol.ScriptDeskVariable { name: "laps", value: .Number { value: 3 } },
+                            freemix.protocol.ScriptDeskVariable { name: "back", value: .Input { id: 50 } }] } else { [] } }) } else { .None }
                     reply = .Detail { detail: freemix.protocol.ScriptDeskDetail { row: row.clone(), ticket: if row.held.is_some() { r.ticket.clone() } else { .None }, page: 0, pages: 1, text } }
                 }
             }
@@ -250,7 +251,7 @@ test "script page: a held run goes on only on the second press and with the tick
         let r = srt_open(.Admin, [held])?
         r.ticket = .Some("t-1")
         let _ = srt_serve(mut r)?
-        assert scripts_page_line(r.page.state, r.page.data).en.contains("HELD") && scripts_page_held(r.page.state, r.page.data).en == "Variables: laps = 3"
+        assert scripts_page_line(r.page.state, r.page.data).en.contains("HELD") && scripts_page_held(r.page.state, r.page.data).en == "Variables: laps = 3, back = id 50"
         assert !srt_press(mut r, SR_RUN) && !srt_press(mut r, SR_RESUME)
         // Another run is held under the same number between the presses.
         r.ticket = .Some("t-2")

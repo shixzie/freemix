@@ -1,0 +1,66 @@
+namespace freemix.script
+
+// The host of these tests gives an input ten times its place as its ID.
+
+priv fn pi_cut(id: u64) -> ScriptAction { .Take { input: .Some(.Id(id)), effect: .Cut, frames: 0 } }
+
+test "script place ids: a variable keeps the ID of what is on Program or Preview, and compares with others" {
+    provide { ScriptHost.Memory } {
+        ScriptHostControl.configure(3, 4)
+        let source = "let back = id of program\ncut id of preview\ncut back\nif back == id 30\npreview back\nend\nif back != id of preview\nmute back\nend\nif back == id of preview\nstop\nend\nlet fixed = id 7\nmute fixed"
+        let _ = mt_expect_ok(source, Limits.default())
+        assert ScriptHostControl.actions() == [pi_cut(40), pi_cut(30), .Preview(.Id(30)), .Mute { input: .Id(30), muted: true }, .Mute { input: .Id(7), muted: true }]
+        // Every command reads it as an argument written out.
+        ScriptHostControl.reset()
+        ScriptHostControl.configure(5, 0)
+        let _ = mt_expect_ok("let ok = try transition fade, 25, id of program\ntitle_text id of program, 1, \"a\"", Limits.default())
+        let done = ScriptHostControl.actions()
+        assert done.len() == 2 && done[0].source() == "transition fade, 25, id 50" && done[1].source() == "title_text id 50, 1, \"a\""
+    }
+}
+
+test "script place ids: an ID stands alone or beside == and !=, and what cannot be is refused when the script is saved" {
+    provide { ScriptHost.Memory } {
+        ScriptHostControl.configure(3, 0)
+        for line in ["let x = id of", "let x = id of 3", "let x = id of cut", "let x = id of program + 1", "let x = 1 + id of program", "cut (id of program)",
+            "cut id of program program", "let x = -id of program", "let x = id of id of program"] {
+            assert sk_fail(line).0 == .Syntax
+        }
+        std.r#test.assert_eq("", mt_failure(mt_report("let x = id of 3", Limits.default())).describe(), "line 1:12: syntax error: id of takes program or preview")
+        for (source, why) in [("let x = id of preview", "line 1:9: runtime error: there is no input on preview, so there is no ID; preview is 0 then"),
+            ("let x = id of program\nlet y = x + 1", "line 2:11: runtime error: + cannot combine an input's ID and a number"),
+            ("if id of program == program\nend", "line 1:18: runtime error: cannot compare an input's ID with a number"),
+            ("if id of program\nend", "line 1:4: runtime error: a condition must be true or false, not an input's ID")] {
+            std.r#test.assert_eq(source, mt_failure(mt_report(source, Limits.default())).describe(), why)
+        }
+        assert ScriptHostControl.actions().is_empty()
+        // Neither word is taken from anybody.
+        let _ = mt_expect_ok("let of = 3\nlet id = 2\npreview of\npreview id", Limits.default())
+        assert ScriptHostControl.actions() == [.Preview(.Number(3)), .Preview(.Number(2))]
+    }
+}
+
+test "script place ids: the text reads the same again, and reading the ID needs the right to read the place" {
+    let source = "let back = id of program\nif (back == id 30)\n  cut id of preview\nend\nif (not (id of preview != back))\n  cut back\nend"
+    assert must_parse(source).format() == source
+    assert must_parse(source).capabilities().words() == ["state", "switch"]
+    assert sk_fail("needs switch\ncut id of preview").0 == .Undeclared(.State)
+    provide { ScriptHost.Memory } {
+        ScriptHostControl.configure(3, 4)
+        let denied = run(must_parse("cut id of preview"), Limits.default(), CapabilitySet.of([.Switch]))
+        assert denied.failure is .Some(why) && why.kind == .Denied(.State) && ScriptHostControl.actions().is_empty()
+    }
+}
+
+test "script place ids: a run that waits keeps the ID, whatever is on Program afterwards" {
+    let source = "let back = id of program\ncut 4\nwait 3\ncut back"
+    provide { ScriptHost.Memory } {
+        ScriptHostControl.configure(3, 4)
+        let first = mt_expect_ok(source, Limits.default())
+        let .Some(waiting) = first.suspension else { assert false; return }
+        assert waiting.state.variables == [("back", ScriptValue.InputId(30))]
+        ScriptHostControl.configure(4, 1)
+        let last = resume(must_parse(source), waiting.state, Limits.default())
+        assert last.failure.is_none() && ScriptHostControl.actions() == [.Take { input: .Some(.Number(4)), effect: .Cut, frames: 0 }, pi_cut(30)]
+    }
+}

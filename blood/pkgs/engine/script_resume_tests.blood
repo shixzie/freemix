@@ -35,6 +35,7 @@ test "script resume: every state a script can stop in loads again and goes on as
         "let n = 0\nwhile n < 3\nlet n = n + 1\nif n == 2\nwait 4\nelif n == 1\nmute 1\nwait 2\nelse\nwait 3\nend\nunmute 1\nend\n",
         "repeat 2\nrepeat 2\nwait 1\nend\nend\npreview 4\n",
         "repeat 32\nwait 1\nend\n",
+        "let back = id of program\ncut 3\nwait 5\ncut back\nwait 2\nif back == id of program\nmute back\nend\n",
     ]
     for source in sources {
         let (straight, grants) = sp_show([source.clone()])
@@ -87,6 +88,29 @@ test "script resume: a held run is in no show, has no grant and never becomes du
 
 priv fn sr_point(statement: u32, branch: u64) -> freemix.model.ScriptResumePoint {
     freemix.model.ScriptResumePoint { statement, branch }
+}
+
+test "script resume: a variable that holds an input's ID means the same input after a restart and a changed list" {
+    // `last` keeps the place, and shows what the ID is for.
+    let (show, grants) = sr_wait("let back = id of program\nlet last = program\ncut 3\nwait 5\ncut last\ncut back\n", 11)
+    assert show.current_program() == .Some(input3())
+    let project = sr_saved(show, grants, ScriptHeld {}, 11)
+    let row = project.script_resume[0].clone()
+    assert row.variables == [freemix.model.ScriptResumeVariable { name: "back", value: .Input { id: input1().value } },
+        freemix.model.ScriptResumeVariable { name: "last", value: .Number { value: 1 } }]
+    let loaded = ok(sr_restarted(show), .ReorderInputs { inputs: [input4(), input2(), input3(), input1()] }).show
+    let held = hold_saved_scripts(project, "t")
+    assert held.refused.is_empty() && held.rows.len() == 1
+    let fresh = ScriptGrants {}
+    let started = start_held_run(mut loaded, mut fresh, held.rows[0], 20, false, freemix.script.CapabilitySet.full())
+    let .Ok(run) = started else { assert false; return }
+    let part = sp_part(loaded, fresh, run, loaded.script_runs[0].due_frame)
+    assert part.actions.len() == 2 && script_action_input(loaded, part.actions[0]) == .Some(input4()) && script_action_input(loaded, part.actions[1]) == .Some(input1())
+    assert sp_commit(loaded, part).current_program() == .Some(input1())
+    // No input has the ID 0.
+    let forged = project.clone()
+    forged.script_resume = [freemix.model.ScriptResume { variables: [freemix.model.ScriptResumeVariable { name: "back", value: .Input { id: 0 } }, row.variables[1].clone()], ..row }]
+    assert sr_issue(project) == "held" && sr_issue(forged) == "script_state_invalid"
 }
 
 test "script resume: a forged or stale state is dropped" {

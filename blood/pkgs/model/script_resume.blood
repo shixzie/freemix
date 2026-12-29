@@ -26,6 +26,8 @@ pub enum ScriptResumeValue {
     Number { value: i64 }
     Flag { value: bool }
     Text { value: str }
+    /// An input by its ID, which may be gone by now.
+    Input { id: u64 }
 }
 
 @derive(Eq, Show, std.Json)
@@ -102,8 +104,12 @@ pub fn validate_script_resume(rows: [ScriptResume]) -> () fails { ModelError } {
         }
         if row.variables.len() > MAX_SCRIPT_RESUME_VARIABLES { fail ModelError.OutOfRange { field: "script_resume.variables" } }
         for variable in row.variables {
-            let long = if variable.value is .Text { value } { value.len() > MAX_SCRIPT_RESUME_TEXT_BYTES } else { false }
-            if long || variable.name.is_empty() || variable.name.len() > MAX_SCRIPT_RESUME_NAME_BYTES {
+            let wrong = match variable.value {
+                .Text { value } => value.len() > MAX_SCRIPT_RESUME_TEXT_BYTES,
+                .Input { id } => id == 0,
+                .Number { .. } | .Flag { .. } => false,
+            }
+            if wrong || variable.name.is_empty() || variable.name.len() > MAX_SCRIPT_RESUME_NAME_BYTES {
                 fail ModelError.OutOfRange { field: "script_resume.variables" }
             }
         }

@@ -18,6 +18,8 @@ test "script resume: the project field is absent when empty, round trips and res
     project.script_resume = [srm_row(1)]
     let text = std.json.encode(project)
     assert std.json.decode<Project>(text)? == project
+    project.script_resume[0].variables.push(ScriptResumeVariable { name: "back", value: .Input { id: std.u64.MAX } })
+    assert std.json.decode<Project>(std.json.encode(project))? == project
     let silent = text.replace("\"public_only\":false,", "")
     assert silent != text && std.json.decode<Project>(silent)?.script_resume[0].public_only
 }
@@ -55,6 +57,7 @@ test "script resume: impossible rows make the project invalid and a stale one do
     let long = ""
     for _ in 0..257 { long.push("x") }
     bad.push(ScriptResume { variables: [ScriptResumeVariable { name: "a", value: .Text { value: long } }], ..srm_row(1) })
+    bad.push(ScriptResume { variables: [ScriptResumeVariable { name: "back", value: .Input { id: 0 } }], ..srm_row(1) })
     for row in bad {
         let project = Project { script_resume: [row.clone()], ..clean.clone() }
         assert project.validate().errors.len() == base + 1

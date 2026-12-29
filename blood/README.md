@@ -650,16 +650,30 @@ MCP client entry (the token comes from the client's environment, never from a to
 
   Places move when an input is removed or moved, so a saved script with a place can then mean another input without a
   refusal: with the inputs 1, 2, 4 and 5, `cut 4` puts input 5 on air and `cut id 4` puts input 4 there. An ID is not
-  given to another input later. `id` has this meaning only before a number written out, as an argument of a command;
+  given to another input later. `id` has this meaning only before a number written out and before `of`;
   a variable may still be called `id`. The largest number that a script can write is 9223372036854775808; an input
   with a larger ID goes by its name. In a WebAssembly module an ID is the number with a length of -1.
 
   `program` and `preview` as values are places too, and 0 when there is none. They hold for the list as it is in that
-  moment, so use them before the next `wait`. A script cannot turn one into a name or an ID: one that keeps the value
-  over a `wait`, or compares it with a number, can mean another input after the list has changed, and nothing is
-  refused. To go back to what was on air, use `cut` alone: a cut leaves the old Program on Preview, and that does not
-  depend on places, as long as the first cut did change Program (one to the input on air changes nothing) and nobody
-  takes or chooses something else meanwhile.
+  moment: a script that keeps the value over a `wait`, or compares it with a number, can mean another input after the
+  list has changed, and nothing is refused. To keep an input, take its ID:
+
+  ```text
+  needs switch, state, wait
+  let back = id of program
+  cut "Replay"
+  wait 100
+  cut back
+  if id of preview == id 3
+    preview back
+  end
+  ```
+
+  `id of program` and `id of preview` give the ID of the input that is there now. An ID goes into every command that
+  takes an input, and `==` and `!=` compare it with another ID. It is no number, so there are no sums with it. The
+  variable means the same input after the list has changed and after a restart, and a command with it is refused once
+  the input is removed. With no input there the script fails; `program` and `preview` are 0 then, so ask first where
+  that can be. A WebAssembly module has only the places.
 
   **Try script**, `script try` and `scripts.try` name the input that each command would take now: `cut 4 ("Camera 5")`.
   A refused command names none. When a script fails they also say why.

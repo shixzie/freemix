@@ -43,6 +43,8 @@ pub fn Expr.format(expr: Expr) -> str {
         .Bool(value) => if value { "true" } else { "false" },
         .Var(name) => name.clone(),
         .InputId(id) => "id ${id}",
+        .IdOf(Builtin.Program) => "id of program",
+        .IdOf(Builtin.Preview) => "id of preview",
         .Builtin(Builtin.Program) => "program",
         .Builtin(Builtin.Preview) => "preview",
         .Unary(UnaryOp.Not, operand) => {

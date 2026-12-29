@@ -117,6 +117,18 @@ test "script inputs: every verb that takes an input names it" {
     assert script_action_input(show, .Preview(.Name("Camera 4"))) == .Some(input4()) && script_action_input(show, .Preview(.Name("Camera 9"))).is_none()
 }
 
+test "script playout: id of program and id of preview are IDs, and follow what the script itself has done" {
+    let (show, grants) = sp_show(["mute id of program\nmute id of preview\ncut\nmute id of program\n"])
+    // No input stands at the place of its ID.
+    show = ok(show, .ReorderInputs { inputs: [input4(), input3(), input2(), input1()] }).show
+    let program = show.current_program() ?? input4()
+    let preview = show.current_preview() ?? input4()
+    assert program == input1() && preview != program && preview != input4()
+    let part = sp_part(show, grants, 1, 11)
+    assert part.next == .Done && part.actions == [.Mute { input: .Id(program.value), muted: true }, .Mute { input: .Id(preview.value), muted: true },
+        .Take { input: .None, effect: .Cut, frames: 0 }, .Mute { input: .Id(preview.value), muted: true }]
+}
+
 test "script playout: stopped, unknown and ungranted runs do nothing, and runs share one frame's actions" {
     let (show, grants) = sp_show(["repeat 40\nmute 1\nend\n", "repeat 40\nmute 2\nend\n", "cut 3\n"])
     assert sp_part(show, grants, 1, 11).actions.len() == 40

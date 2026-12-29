@@ -274,6 +274,14 @@ priv layer ScriptDraftHost(show: ShowState, frame: u64, used: u64, public_only: 
         state.with { mut d => if d.show.current_preview() is .Some(id) { d.show.input_number(id) } else { 0u32 } }
     }
 
+    fn program_id() -> u64 {
+        state.with { mut d => if d.show.current_program() is .Some(id) { id.value } else { 0u64 } }
+    }
+
+    fn preview_id() -> u64 {
+        state.with { mut d => if d.show.current_preview() is .Some(id) { id.value } else { 0u64 } }
+    }
+
     fn act(action: freemix.script.ScriptAction, guarded: bool) -> bool fails { freemix.script.ScriptRefusal } {
         let result = state.with { mut d => script_draft_act(mut d, action, guarded) }
         match result {

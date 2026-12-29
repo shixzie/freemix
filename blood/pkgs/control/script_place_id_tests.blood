@@ -1,0 +1,29 @@
+namespace freemix.control
+
+test "script place ids: a script goes back to what was on air after somebody changed the list, and a trial says so" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sw_core()?
+        assert sw_program(core) == 1
+        // Input 1 stands at place 4, so a place that is taken for an ID shows.
+        let turned: freemix.protocol.CommandPayload = .ReorderInputs { inputs: [pc_id(4), pc_id(2), pc_id(3), pc_id(1)] }
+        let plain: freemix.protocol.CommandPayload = .ReorderInputs { inputs: [pc_id(1), pc_id(2), pc_id(3), pc_id(4)] }
+        assert sw_do(mut core, .Admin, "a", turned.clone())? == "accepted"
+        assert sw_do(mut core, .Admin, "b", sw_set(1, "let back = id of program\ncut 3\nwait 4\ncut back\n"))? == "accepted"
+        // The same with the place, as it was before there was another way.
+        assert sw_do(mut core, .Admin, "c", sw_set(2, "let back = program\ncut 3\nwait 4\ncut back\n"))? == "accepted"
+        assert tn_named(tr_whole(mut core, .Operator, 1, 0)?) == ["+0 cut 3 = 3 Camera 3", "+4 cut id 1 = 1 Camera 1"]
+        assert sw_do(mut core, .Operator, "run", .RunScript { script: 1 })? == "accepted"
+        let _ = sp_tick(mut core, 1)
+        assert sw_program(core) == 3
+        assert sw_do(mut core, .Admin, "d", plain)? == "accepted"
+        for frame in 2..10u64 { let _ = sp_tick(mut core, frame) }
+        assert sw_program(core) == 1 && core.show().script_runs.is_empty()
+        // Place 1 is input 1 when the other script starts, and input 4 when it goes back.
+        assert sw_do(mut core, .Operator, "run2", .RunScript { script: 2 })? == "accepted"
+        let _ = sp_tick(mut core, 10)
+        assert sw_program(core) == 3
+        assert sw_do(mut core, .Admin, "e", turned)? == "accepted"
+        for frame in 11..20u64 { let _ = sp_tick(mut core, frame) }
+        assert sw_program(core) == 4
+    }
+}

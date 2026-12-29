@@ -123,3 +123,11 @@ test "script desk: the list keeps tickets back and hidden characters are written
     assert script_board_text(sb_message(.List { rows: [gone] })) == "script 4 \"Opening\" missing dropped=script_missing\n"
     assert script_board_text(sb_message(.List { rows: [] })) == "No scripts\n"
 }
+
+test "script desk: a held run shows a variable that holds an input's ID as the script would write it" {
+    let page = sb_page(sb_held(), "let back = id of program\nwait 5\ncut back\n")
+    let .Detail { detail } = page.reply else { assert false; return }
+    let held = detail.clone()
+    held.text = .Some(freemix.protocol.ScriptDeskText { source: "wait 5\n", variables: [freemix.protocol.ScriptDeskVariable { name: "back", value: .Input { id: 50 } }] })
+    assert script_board_text(sb_message(.Detail { detail: held })).contains("\n  back = id 50\n")
+}

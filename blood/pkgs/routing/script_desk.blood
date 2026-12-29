@@ -351,6 +351,7 @@ priv fn script_board_detail_text(detail: freemix.protocol.ScriptDeskDetail, fram
                 .Number { value } => "${value}",
                 .Flag { value } => "${value}",
                 .Text { value } => "\"${script_board_plain(value, true)}\"",
+                .Input { id } => "id ${id}",
             }
             out.push("  ${script_board_plain(variable.name, true)} = ${value}\n")
         }

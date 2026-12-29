@@ -8,9 +8,9 @@ pub struct ScriptRefusal {
 
 /// The host a script acts through: the only capabilities a script has.
 ///
-/// The interpreter only ever calls these three operations: the read-only
-/// Program and Preview input numbers, and `act`, which the engine implements
-/// by running an ordinary engine command. A script therefore cannot read
+/// The interpreter only ever calls these operations: which input is on Program
+/// and on Preview, read-only, and `act`, which the engine implements by
+/// running an ordinary engine command. A script therefore cannot read
 /// files, clocks, environment, or sockets: its entire authority is this
 /// service, and the interpreter's `needs { ScriptHost }` row is the boundary.
 pub service ScriptHost default ScriptHost.Memory {
@@ -18,6 +18,9 @@ pub service ScriptHost default ScriptHost.Memory {
     fn program() -> u32
     /// The Preview input's 1-based number, `0` when none.
     fn preview() -> u32
+    /// The same two by their IDs, `0` when none.
+    fn program_id() -> u64
+    fn preview_id() -> u64
     /// True means the draft accepted this command. Only a guarded command
     /// can return false. Authority and budget refusals always fail.
     fn act(action: ScriptAction, guarded: bool) -> bool fails { ScriptRefusal }
@@ -75,6 +78,15 @@ pub layer ScriptHost.Memory: ScriptHost, ScriptHostControl {
 
     fn preview() -> u32 {
         state.with { mut s => s.preview }
+    }
+
+    // Ten times the place, so that a mix-up shows.
+    fn program_id() -> u64 {
+        state.with { mut s => s.program.to_u64() * 10 }
+    }
+
+    fn preview_id() -> u64 {
+        state.with { mut s => s.preview.to_u64() * 10 }
     }
 
     fn act(action: ScriptAction, guarded: bool) -> bool fails { ScriptRefusal } {

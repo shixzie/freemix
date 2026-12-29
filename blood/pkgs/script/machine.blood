@@ -597,6 +597,15 @@ priv fn Machine.eval(mut m: Machine, expression: Expr) -> Result<ScriptValue, Sc
             m.permit(.Read(.Preview), at)?
             Result.Ok(ScriptValue.Int(ScriptHost.preview().to_u64().to_i64()))
         }
+        .IdOf(which) => {
+            m.permit(.Read(which), at)?
+            let (id, place) = match which {
+                .Program => (ScriptHost.program_id(), "program"),
+                .Preview => (ScriptHost.preview_id(), "preview"),
+            }
+            if id == 0 { return Result.Err(runtime(at, "there is no input on ${place}, so there is no ID; ${place} is 0 then")) }
+            Result.Ok(ScriptValue.InputId(id))
+        }
         .Unary(UnaryOp.Not, operand) => match m.eval(operand.view())? {
             .Bool(value) => Result.Ok(ScriptValue.Bool(!value)),
             other => Result.Err(runtime(
@@ -718,6 +727,7 @@ priv fn Machine.binary(
             (.Int(a), .Int(b)) => a == b,
             (.Bool(a), .Bool(b)) => a == b,
             (.Str(a), .Str(b)) => a == b,
+            (.InputId(a), .InputId(b)) => a == b,
             _ => {
                 return Result.Err(runtime(
                     at,

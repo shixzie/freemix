@@ -36,8 +36,10 @@ pub enum ExprKind {
     Bool(bool),
     Var(str),
     Builtin(Builtin),
-    /// `id 50`, an input by its ID. Only a whole argument of a command is one.
+    /// `id 50`, an input by its ID.
     InputId(u64),
+    /// `id of program`: the ID of the input that is there now.
+    IdOf(Builtin),
     Unary(UnaryOp, Box<Expr>),
     Binary(BinaryOp, Box<Expr>, Box<Expr>),
 }
@@ -419,7 +421,7 @@ priv fn action_statement(verb: Verb, at: Span, rest: [Token], answer: Option<str
             fallback: at,
         }
         while true {
-            arguments.push(cursor.argument()?)
+            arguments.push(cursor.expression()?)
             match cursor.peek() {
                 .None => break,
                 .Some(token) => match token.tok.clone() {
@@ -534,15 +536,23 @@ priv fn Cursor.is_word(c: Cursor, word: str) -> bool {
     }
 }
 
-/// One argument of a command. `id` is no reserved word: alone, or before
-/// anything but a number, it is a variable as everywhere else.
-priv fn Cursor.argument(mut c: Cursor) -> Result<Expr, ScriptFailure> {
-    if c.is_word("id") && c.next + 1 < c.tokens.len() && c.tokens[c.next + 1].tok is .Int(id) {
-        let at = c.tokens[c.next].at
+/// A whole value, or one side of a comparison. Only here is an input's ID
+/// read, so no sum can hold one. `id` is no reserved word: before anything but
+/// a number or `of` it is a variable as everywhere else.
+priv fn Cursor.operand(mut c: Cursor) -> Result<Expr, ScriptFailure> {
+    if !c.is_word("id") || c.next + 1 >= c.tokens.len() { return c.sum() }
+    let at = c.tokens[c.next].at
+    let after = c.tokens[c.next + 1].clone()
+    if after.tok is .Int(id) {
         c.next += 2
         return Result.Ok(Expr.leaf(ExprKind.InputId(id), at))
     }
-    c.expression()
+    if !(after.tok is .Ident("of")) { return c.sum() }
+    c.next += 2
+    let program = c.is_word("program")
+    if !program && !c.is_word("preview") { return Result.Err(syntax(after.at, "id of takes program or preview")) }
+    c.next += 1
+    Result.Ok(Expr.leaf(ExprKind.IdOf(if program { Builtin.Program } else { Builtin.Preview }), at))
 }
 
 priv fn Cursor.expression(mut c: Cursor) -> Result<Expr, ScriptFailure> {
@@ -593,7 +603,7 @@ priv fn Cursor.not(mut c: Cursor) -> Result<Expr, ScriptFailure> {
 }
 
 priv fn Cursor.comparison(mut c: Cursor) -> Result<Expr, ScriptFailure> {
-    let left = c.sum()?
+    let left = c.operand()?
     let token = match c.peek() {
         .None => return Result.Ok(left),
         .Some(token) => token,
@@ -614,7 +624,7 @@ priv fn Cursor.comparison(mut c: Cursor) -> Result<Expr, ScriptFailure> {
         _ => return Result.Ok(left),
     }
     c.next += 1u64
-    let right = c.sum()?
+    let right = c.operand()?
     make_binary(op, left, right, token.at)
 }
 
@@ -745,6 +755,8 @@ priv fn Cursor.atom(mut c: Cursor) -> Result<Expr, ScriptFailure> {
             c.enter(token.at)?
             let inner = c.or()?
             c.depth = saved
+            // A sum around it would not read the same without them.
+            if inner.kind is .InputId(_) | .IdOf(_) { return Result.Err(syntax(token.at, "an input's ID takes no parentheses")) }
             match c.peek() {
                 .Some(next) => match next.tok {
                     .RParen => {

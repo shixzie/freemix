@@ -92,6 +92,7 @@ priv fn script_state_from_saved(row: freemix.model.ScriptResume) -> freemix.scri
             .Number { value } => .Int(value),
             .Flag { value } => .Bool(value),
             .Text { value } => .Str(value.clone()),
+            .Input { id } => .InputId(id),
         }
         variables.push((saved.name.clone(), value))
     }
@@ -109,8 +110,7 @@ priv fn script_state_to_save(run: ShowScriptRun, waiting: freemix.script.Suspens
             .Int(value) => .Number { value },
             .Bool(value) => .Flag { value },
             .Str(value) => .Text { value: value.clone() },
-            // Only an argument of a command.
-            .InputId(_) => continue,
+            .InputId(id) => .Input { id },
         }
         variables.push(freemix.model.ScriptResumeVariable { name: name.clone(), value })
     }

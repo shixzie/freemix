@@ -200,7 +200,7 @@ priv fn collect_calls(statements: [Statement], mut out: Vec<(Call, Span)>) {
 
 priv fn collect_reads(expr: Expr, mut out: Vec<(Call, Span)>) {
     match expr.kind {
-        .Builtin(which) => out.push((Call.Read(which), expr.at)),
+        .Builtin(which) | .IdOf(which) => out.push((Call.Read(which), expr.at)),
         .Unary(_, operand) => collect_reads(operand.view(), mut out),
         .Binary(_, left, right) => {
             collect_reads(left.view(), mut out)

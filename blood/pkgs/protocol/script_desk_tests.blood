@@ -13,6 +13,7 @@ priv fn sdp_detail() -> ScriptDeskDetail {
     let variables: Vec<ScriptDeskVariable> = [
         ScriptDeskVariable { name: "who", value: .Text { value: "Ana\n\"x\"" } },
         ScriptDeskVariable { name: "n", value: .Number { value: -4 } }, ScriptDeskVariable { name: "on", value: .Flag { value: true } },
+        ScriptDeskVariable { name: "back", value: .Input { id: std.u64.MAX } },
     ]
     ScriptDeskDetail { row: sdp_held(1), ticket: .Some("1-2-3-1"), page: 0, pages: 1,
         text: .Some(ScriptDeskText { source: "cut 1\nwait 50\n", variables }) }

@@ -124,7 +124,7 @@ pub enum ScriptValue {
     Int(i64),
     Bool(bool),
     Str(str),
-    /// An input's ID as an argument of a command. No variable holds one.
+    /// An input's ID. It is no number: it can only be compared and handed on.
     InputId(u64),
 }
 
