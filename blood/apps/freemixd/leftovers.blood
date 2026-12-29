@@ -15,6 +15,8 @@ priv const LEFT_NOTE_BYTES: u64 = 67_108_864
 priv const LEFT_BUDGET: u64 = 256
 priv const LEFT_SLOW: u64 = 16
 priv const LEFT_NAMES: u64 = 100
+/// After a crash a machine is busy, and this check stands before every start. So a child that got no time is followed by others.
+priv const LEFT_TURNS: u64 = 3
 /// Where the child keeps them, in memory. Whole, for a manifest is compared with whole paths.
 priv const LEFT_ROOT: str = "/left"
 
@@ -73,7 +75,19 @@ priv fn left_pack(notes: [LeftNote]) -> std.bytes.Bytes needs { std.sys.Fs } fai
     out
 }
 
-/// Halves the notes until the file that ends the child is alone. It fails with a fault that says nothing about the files.
+/// What a child says of these notes. None: it read them. It fails with a fault that says nothing about the files.
+priv fn ask_of_notes(pack: [u8], mut run: LeftRun) -> Option<freemix.vetting.VetFault> needs { Vetting } fails { freemix.vetting.VetFault } {
+    for _ in 0..LEFT_TURNS {
+        let .Some(fault) = Vetting.check(.Leftovers, pack) else { return .None }
+        if fault == .Starved { continue }
+        if fault.passes_later() { fail fault }
+        run.spent += if fault == .TooSlow { LEFT_SLOW } else { 1 }
+        return .Some(fault)
+    }
+    fail freemix.vetting.VetFault.Starved
+}
+
+/// Halves the notes until the file that ends the child is alone. It fails as `ask_of_notes` does.
 priv fn try_notes(notes: [LeftNote], mut run: LeftRun) needs { Vetting, std.sys.Fs } fails { freemix.vetting.VetFault } {
     if notes.is_empty() { return }
     if run.spent >= LEFT_BUDGET {
@@ -81,9 +95,7 @@ priv fn try_notes(notes: [LeftNote], mut run: LeftRun) needs { Vetting, std.sys.
         return
     }
     let pack = left_pack(notes)?
-    let .Some(fault) = Vetting.check(.Leftovers, pack.view_of()) else { return }
-    if fault.passes_later() { fail fault }
-    run.spent += if fault == .TooSlow { LEFT_SLOW } else { 1 }
+    let .Some(fault) = ask_of_notes(pack.view_of(), mut run)? else { return }
     let before = run.refused.len()
     if notes.len() > 1 {
         let middle = notes.len() / 2
@@ -93,7 +105,10 @@ priv fn try_notes(notes: [LeftNote], mut run: LeftRun) needs { Vetting, std.sys.
         // though some may be good: which ones it takes is not looked for.
         if run.refused.len() > before || fault == .TooSlow { return }
     }
-    let why = if fault == .TooSlow { "took the checker too long" } else { "made the checker fail" }
+    // The system ends a child too, for want of memory, and that says nothing about a file. A bad one ends the next child as well.
+    let .Some(again) = ask_of_notes(pack.view_of(), mut run)? else { return }
+    if notes.len() > 1 && again == .TooSlow { return }
+    let why = if again == .TooSlow { "took the checker too long" } else { "made the checker fail" }
     for note in notes { run.refused.push((note.path.clone(), why.clone())) }
 }
 

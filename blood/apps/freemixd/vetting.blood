@@ -120,6 +120,8 @@ priv fn vet_remember(mut book: VetBook, kind: VetKind, digest: str, answer: Opti
     book.running -= 1
     if answer.is_some() { book.counts.refused += 1 }
     if !(answer is .None | .Some(.Crashed)) { return }
+    // The system may have ended the child, and these files get another name. So their reader asks twice, and needs two children.
+    if kind == .Leftovers && answer.is_some() { return }
     if book.known.len() >= VET_KNOWN { let _ = book.known.try_remove(0) }
     book.known.push(VetKnown { kind, digest: digest.clone(), crashed: answer.is_some() })
 }
