@@ -644,12 +644,13 @@ MCP client entry (the token comes from the client's environment, never from a to
   shortcuts take. Places move when an input is removed or moved, so a saved script can then mean another input without
   a refusal: with the inputs 1, 2, 4 and 5, `cut 4` puts input 5 on air. An exact name in quotes does not move:
   `preview "Camera 3"`. `program` and `preview` as values are places too, and 0 when there is none.
-  **Try script**, `script try` and `scripts.try` name the input that each command would take now: `cut 4 (Camera 5)`.
+  **Try script**, `script try` and `scripts.try` name the input that each command would take now: `cut 4 ("Camera 5")`.
   A refused command names none. When a script fails they also say why.
 
   The log of a real run does not say why a script in text failed. It has `script_failed:runtime:LINE:COLUMN` and no
-  more, on purpose: the sentence can name the script's variables and values ("secret is not defined"), an operator may
-  read the log but not a script's text or variables, and the log stays on the disk. Try the script to read the sentence.
+  more, on purpose: the sentence can name the script's variables and values ("secret is not defined"), and the log
+  stays on the disk and goes on after a restart, while the answer of a trial is gone once it was read. Try the script
+  to read the sentence.
 
   `true` means the draft accepted the command. Saving the part and completing playback happen separately.
   A handled conflict or unavailable action returns `false` and still costs one action. You can use a different

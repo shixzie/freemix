@@ -309,9 +309,9 @@ test "script page: a trial sends no command, waits for its end and stands where 
         assert srt_press(mut r, SR_TRY) && !srt_press(mut r, SR_TRY)
         assert srt_serve(mut r, 30)?.is_empty() && !scripts_page_open(r.page.state)
         let shown = scripts_page_below(r.page.state, r.page.data, SCRIPTS_LOG_SHOWN)
-        assert shown.len() == 4 && shown[0].en == "+0  would do: cut 2 (Camera 5)" && shown[0].es == "+0  haría: cut 2 (Camera 5)" && shown[1].es == "+0  esperaría 30 fotogramas"
+        assert shown.len() == 4 && shown[0].en == "+0  would do: cut 2 (\"Camera 5\")" && shown[0].es == "+0  haría: cut 2 (\"Camera 5\")" && shown[1].es == "+0  esperaría 30 fotogramas"
         assert shown[2].en.contains("not done") && shown[3].es == "+30  RECHAZADO: cut 9 (en inglés: input number 9 does not exist)"
-        assert r.page.state.note.en == "Tried: it FAILS after 30 frames: input number 9 does not exist. Nothing was changed."
+        assert r.page.state.note.en == "Tried: it FAILS after 30 frames: input number 9 does not exist. Nothing was changed. Names are as of this trial."
         assert scripts_page_below(r.page.state, r.page.data, 3)[2].en == "2 more lines with: script try 1"
         // Another script has its own log, not this trial.
         scripts_page_choose(mut r.page.state, r.page.data, 2)
@@ -323,6 +323,21 @@ test "script page: a trial sends no command, waits for its end and stands where 
         r.trials = []
         assert srt_press(mut r, SR_TRY) && srt_serve(mut r)?.is_empty() && r.page.state.note == scripts_page_issue("script_missing")
     }
+}
+
+test "script page: a trial says of when its names are, and no name imitates the rest of its line" {
+    for state in ["done", "failed", "cut"] {
+        let said = scripts_page_tried(srt_trial(state, []))
+        assert said.en.ends_with(" Names are as of this trial.") && said.es.ends_with(" Los nombres son los del momento de la prueba.")
+    }
+    for row in [(") refused: no such input", "\") refused: no such input\""), ("x)  refused: cut 4  no_input  gone", "\"x) refused: cut 4 no_input gone\""),
+        ("a\") REFUSED", "\"a\\\") REFUSED\"")] {
+        let line = scripts_page_trial_line(freemix.protocol.ScriptTrialLine { at: 0, kind: "command", text: "cut 4", verdict: .Some("accepted"),
+            input: .Some(freemix.protocol.ScriptTrialInput { id: 4, name: row.0.clone() }) })
+        assert line.en == "+0  would do: cut 4 (${row.1})" && line.es == "+0  haría: cut 4 (${row.1})"
+    }
+    // The two marks that this page let through and the command line did not.
+    assert scripts_page_plain("a\u{61c}b\u{ad}c") == "a b c"
 }
 
 test "script page: a tag, title, help and reason for every control" {

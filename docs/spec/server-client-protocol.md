@@ -6007,8 +6007,8 @@ implementation). Each part adds its sentence here when it lands.
   and of a command that names no input. `text` is unchanged. The `message` of a
   failed trial now has the sentence for a script in text too, as it had for a
   module; the script log keeps to `script_failed:KIND:LINE:COLUMN` for those,
-  because the sentence can name variables and values that a reader of the log
-  may not see.
+  because the sentence can name variables and values, and the log stays on the
+  disk while the answer of a trial does not.
 - `Ceiling` has two more kinds of output, `Headphones` and `Patch` (words
   `headphones` and `patch`): the sound devices of the headphone bus and of the
   output patch (AU-005). Neither takes a number. The four kinds before them and

@@ -78,9 +78,9 @@ test "script trials: the command line waits for the end, sends no command and sa
         provide { DtNet } {
             let out = dt_run("script try 1 seconds:20")?
             assert out.exit_code == 0 && DtDaemon.commands().is_empty()
-            assert out.stdout == "revision=5\n+0  would do: cut 2 (Camera 5)\n+0  says: on two\n+0  waits 30 frames\n+30  not done, because the run fails: mute 1\n+30  refused: preview 9  unknown_input  input number 9 does not exist\nIt fails: script_failed:refused:4:1  input number 9 does not exist\nIt took 30 frames, 1 waits, 70 instructions and 64 KiB of memory\nThis was tried on a copy of the show at revision 7. Nothing was changed\n"
+            assert out.stdout == "revision=5\n+0  would do: cut 2 (\"Camera 5\")\n+0  says: on two\n+0  waits 30 frames\n+30  not done, because the run fails: mute 1\n+30  refused: preview 9  unknown_input  input number 9 does not exist\nIt fails: script_failed:refused:4:1  input number 9 does not exist\nIt took 30 frames, 1 waits, 70 instructions and 64 KiB of memory\nThis was tried on a copy of the show at revision 7. Nothing was changed\n"
             let es = cli_translate(out.stdout, "es")
-            assert es.contains("+0  haría: cut 2 (Camera 5)\n") && es.contains("+30  rechazado: preview 9  unknown_input") && es.contains("No se cambió nada")
+            assert es.contains("+0  haría: cut 2 (\"Camera 5\")\n") && es.contains("+30  rechazado: preview 9  unknown_input") && es.contains("No se cambió nada")
             assert dt_run("script try 1 --json")?.stdout.contains("\"verdict\":\"dropped\"")
             let none = dt_run("script try 8")?
             assert none.exit_code == 1 && none.stderr.contains("the show has no script 8") && DtDaemon.commands().is_empty()
@@ -100,6 +100,24 @@ test "script trials: an agent starts one, goes on with it and reads every verdic
     assert read.contains("\"showRevision\":\"7\"") && read.contains("\"text\":\"preview 9\",\"input\":null,\"verdict\":\"refused\",\"code\":\"unknown_input\"") && read.contains("\"memory\":\"65536\"")
     assert apt_read("scripts.try", "{\"script\":\"2\"}", apt_scripts(.Trial { trial: pt_trial_report("done") })) == "error invalid_reply"
     assert apt_read("scripts.try", "{\"script\":\"2\"}", apt_scripts(.Unknown { script: 2 })) == "error not_found"
+}
+
+test "script trials: the name of an input cannot imitate a refusal, in either language or for an agent" {
+    provide { freemix.catalog.Catalogs.BuiltIn } {
+        for row in [(") refused: no such input", "\") refused: no such input\""), ("x)  refused: cut 4  no_input  gone", "\"x) refused: cut 4 no_input gone\"")] {
+            let trial = pt_trial_report("done")
+            trial.lines.push(freemix.protocol.ScriptTrialLine { at: 0, kind: "command", text: "cut 4", verdict: .Some("accepted"),
+                input: .Some(freemix.protocol.ScriptTrialInput { id: 4, name: row.0.clone() }) })
+            let msg = freemix.protocol.ScriptDeskMessage { request_id: "q", server: apt_server(), revision: 7, frame: 5, reply: .Trial { trial: trial.clone() } }
+            let en = freemix.routing.script_board_text(msg)
+            assert en.starts_with("+0  would do: cut 4 (${row.1})\nIt ends by itself\n")
+            // Two blanks would make a column of its own, which is translated as one of ours.
+            assert cli_translate(en, "es").starts_with("+0  haría: cut 4 (${row.1})\nTermina solo\n")
+            // An agent has the exact name in a field of its own, and the verdict in another.
+            let read = apt_read("scripts.try", "{\"script\":\"1\"}", apt_scripts(.Trial { trial }))
+            assert read.contains("\"text\":\"cut 4\",\"input\":{\"id\":\"4\",\"name\":\"${row.0}\"},\"verdict\":\"accepted\",\"code\":null,\"reason\":null")
+        }
+    }
 }
 
 test "wasm scripts: the command line takes a module by option or word, only where a script is saved" {

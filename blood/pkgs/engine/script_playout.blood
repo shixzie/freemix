@@ -135,7 +135,8 @@ pub struct ScriptPart {
     /// What went wrong in a module, in fixed words.
     pub problem: str = ""
     /// Why a script in text failed, in the words of the script machine. They may
-    /// name its variables and values, so a trial tells them and the log does not.
+    /// name its variables and values, and the log stays on the disk, so only a
+    /// trial tells them.
     pub reason: str = ""
     /// Of a part that failed: what the show would have taken, and what it
     /// refused. None of it is submitted.

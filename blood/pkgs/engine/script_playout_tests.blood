@@ -78,6 +78,45 @@ test "script playout: with nothing on Program or Preview a script in text fails 
     }
 }
 
+test "script inputs: every verb that takes an input names it" {
+    let show = ShowState.demo()
+    // Place 2 has another ID than 2, so a place that is taken for an ID shows.
+    show = ok(show, .ReorderInputs { inputs: [input1(), input4(), input3(), input2()] }).show
+    let at: freemix.script.InputRef = .Number(2u32)
+    let named: Vec<freemix.script.ScriptAction> = [
+        .Preview(at.clone()), .TitleOff(at.clone()),
+        .Take { input: .Some(at.clone()), effect: .Cut, frames: 0 }, .Take { input: .Some(at.clone()), effect: .Transition(.Fade), frames: 9 },
+        .Take { input: .Some(at.clone()), effect: .Stinger(1), frames: 9 }, .OverlayOn { channel: 1, input: at.clone() }, .TitleOn { input: at.clone(), channel: 1 },
+        .TitleText { input: at.clone(), field: 1, text: "a" }, .TitleNumber { input: at.clone(), field: 1, add: false, value: 1 },
+        .TitleNumber { input: at.clone(), field: 1, add: true, value: 1 }, .Gain { input: at.clone(), millidb: 0 },
+        .Mute { input: at.clone(), muted: true }, .Mute { input: at.clone(), muted: false },
+        .Media { input: at.clone(), operation: .Play }, .Media { input: at.clone(), operation: .Pause },
+        .Media { input: at.clone(), operation: .Seek(5) }, .Media { input: at.clone(), operation: .Restart },
+        .Page { input: at.clone(), operation: .Next }, .Page { input: at.clone(), operation: .Previous }, .Page { input: at.clone(), operation: .First },
+        .Page { input: at.clone(), operation: .Last }, .Page { input: at.clone(), operation: .Goto(1u32) },
+    ]
+    let plain: Vec<freemix.script.ScriptAction> = [
+        .OverlayOff { channel: 1 }, .FadeToBlack { active: true, frames: 9 }, .FadeToBlack { active: false, frames: 9 }, .PlaylistStart, .PlaylistStop,
+        .Record { recorder: 1, start: true }, .Record { recorder: 1, start: false }, .Stream { target: 1, start: true }, .Stream { target: 1, start: false },
+        .Clock { name: "a", operation: .Start },
+    ]
+    let seen: Vec<str> = []
+    for action in named {
+        assert script_action_input(show, action) == .Some(input4())
+        seen.push(std.text.split(action.source(), " ")[0].clone())
+    }
+    for action in plain {
+        assert script_action_input(show, action).is_none()
+        seen.push(std.text.split(action.source(), " ")[0].clone())
+    }
+    // A new verb belongs in one of the two lists.
+    for verb in freemix.script.Verb.all() { assert seen.contains(verb.word()) }
+    assert seen.len() == freemix.script.Verb.all().len()
+    let alone: freemix.script.ScriptAction = .Take { input: .None, effect: .Cut, frames: 0 }
+    assert script_action_input(show, alone).is_none() && script_action_input(show, .Preview(.Number(9u32))).is_none()
+    assert script_action_input(show, .Preview(.Name("Camera 4"))) == .Some(input4()) && script_action_input(show, .Preview(.Name("Camera 9"))).is_none()
+}
+
 test "script playout: stopped, unknown and ungranted runs do nothing, and runs share one frame's actions" {
     let (show, grants) = sp_show(["repeat 40\nmute 1\nend\n", "repeat 40\nmute 2\nend\n", "cut 3\n"])
     assert sp_part(show, grants, 1, 11).actions.len() == 40

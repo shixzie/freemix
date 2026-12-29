@@ -72,10 +72,11 @@ test "script trial names: a refused command names no input, handled or not" {
     }
 }
 
-test "script trial names: every verb that takes an input names it" {
+test "script trial names: a command that this show takes names its input, whatever the verb" {
     provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         let core = sw_core()?
-        // Input 2 is a title, 3 is on Preview. A command that this show refuses has no input to tell, so none is among these.
+        // Input 2 is a title, 3 is on Preview. This show refuses the other verbs, and a refused command names no input:
+        // `script inputs: every verb that takes an input names it` of pkgs/engine has all of them.
         let lines: Vec<(str, u64)> = [("preview 4", 4), ("cut 3", 3), ("transition fade, 12, 3", 3), ("overlay 1, 3", 3), ("title_on 2, 1", 2),
             ("title_text 2, 1, \"a\"", 2), ("title_add 2, 2, 5", 2), ("title_number 2, 2, 7", 2), ("gain 1, -6000", 1), ("mute 1", 1), ("unmute 4", 4)]
         let wrong: Vec<str> = []

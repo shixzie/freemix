@@ -277,7 +277,7 @@ pub fn script_board_order(action: ScriptBoardAction, seen: Option<freemix.protoc
 // ----------------------------------- text ----------------------------------
 
 /// Whether a character could hide or reorder what the operator must check.
-priv fn script_board_hidden(c: u32) -> bool {
+pub fn script_board_hidden(c: u32) -> bool {
     c < 32 || (c >= 0x7f && c < 0xa0) || c == 0xad || c == 0x61c || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) ||
         (c >= 0x2060 && c <= 0x206f) || c == 0xfeff
 }
@@ -294,6 +294,22 @@ priv fn script_board_plain(text: str, quoted: bool) -> str {
             std.text.push_scalar(mut out, c)
         }
     }
+    out
+}
+
+/// The name of an input beside the command of a trial. Whoever names inputs is
+/// not who reads this: the quotes cannot be closed from inside, and several
+/// blanks become one, because two part the columns of the command line.
+pub fn script_input_shown(name: str) -> str {
+    let out = "\""
+    let blank = false
+    let plain = script_board_plain(name, true)
+    for c in plain.chars() {
+        if c == ' ' && blank { continue }
+        blank = c == ' '
+        std.text.push_scalar(mut out, c)
+    }
+    out.push("\"")
     out
 }
 
@@ -352,7 +368,7 @@ priv fn script_board_trial_text(trial: freemix.protocol.ScriptTrialReport) -> st
     let out = ""
     for line in trial.lines {
         let text = script_board_plain(line.text, false)
-        if line.input is .Some(input) { text.push(" (${script_board_plain(input.name, false)})") }
+        if line.input is .Some(input) { text.push(" (${script_input_shown(input.name)})") }
         out.push("+${line.at}  ")
         out.push(match line.kind {
             "waits" => "waits ${text} frames",

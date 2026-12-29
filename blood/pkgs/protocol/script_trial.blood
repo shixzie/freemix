@@ -52,7 +52,8 @@ pub struct ScriptTrialReport {
     /// `rows`, `seconds` or `steps`.
     @std.Json(omit_empty: true) pub issue: Option<str> = .None
     /// Why it failed, in a sentence. The log of a real run has only `issue` for a
-    /// script in text, because the sentence may name its variables and values.
+    /// script in text: the sentence may name its variables and values, and the
+    /// log stays on the disk.
     @std.Json(omit_empty: true) pub message: Option<str> = .None
     /// Empty while it runs.
     pub lines: Vec<ScriptTrialLine>
