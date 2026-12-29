@@ -35691,9 +35691,9 @@ msgctxt "studio.431b437bd699"
 msgid "File to save as a script"
 msgstr "الملف المراد حفظه كبرنامج نصي"
 
-msgctxt "studio.e1c47661c9b3"
-msgid "The full path on this computer of a text script or a .wasm module. In a script a number is an input's place in the list, not its ID. Places move when an input is removed or moved; a name in quotes does not."
-msgstr "المسار الكامل على هذا الحاسوب لبرنامج نصي أو وحدة .wasm. الرقم في البرنامج النصي هو موضع المدخل في القائمة وليس معرّفه. تتغيّر المواضع عند إزالة مدخل أو نقله، ولا يتغيّر الاسم المكتوب بين علامتي اقتباس."
+msgctxt "studio.e6be99668bdb"
+msgid "In a script, cut 4 puts input 5 on air and nothing is refused when the inputs are 1, 2, 4 and 5: a number is an input's place in the list, not its ID. Places move when an input is removed or moved; a name in quotes does not. This field takes the full path on this computer of a text script or a .wasm module."
+msgstr "في البرنامج النصي يضع cut 4 المدخل 5 على الهواء دون أي رفض عندما تكون المدخلات 1 و2 و4 و5: الرقم هو موضع المدخل في القائمة وليس معرّفه. تتغيّر المواضع عند إزالة مدخل أو نقله، ولا يتغيّر الاسم المكتوب بين علامتي اقتباس. يأخذ هذا الحقل المسار الكامل على هذا الحاسوب لبرنامج نصي أو وحدة .wasm."
 
 msgctxt "studio.02b659269220"
 msgid "Preview first. Nothing changes until you apply."

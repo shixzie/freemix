@@ -642,7 +642,8 @@ MCP client entry (the token comes from the client's environment, never from a to
 
   A number is an input's place in the input list, counted from 1, and not its ID, which the command line, cues and
   shortcuts take. Places move when an input is removed or moved, so a saved script can then mean another input without
-  a refusal. An exact name in quotes does not move: `preview "Camera 3"`. `program` and `preview` as values are places too.
+  a refusal: with the inputs 1, 2, 4 and 5, `cut 4` puts input 5 on air. An exact name in quotes does not move:
+  `preview "Camera 3"`. `program` and `preview` as values are places too, and 0 when there is none.
 
   `true` means the draft accepted the command. Saving the part and completing playback happen separately.
   A handled conflict or unavailable action returns `false` and still costs one action. You can use a different

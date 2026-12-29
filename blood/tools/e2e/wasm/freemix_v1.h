@@ -2,8 +2,9 @@
  *
  * Declare only what you call: every import is a right the script asks for.
  * Text is an address and a length in bytes, without a final zero. An input is
- * a name, or a number: FM_INPUT(3). FM_ANY leaves an input out, where that
- * is allowed.
+ * a name, or its place in the input list, from 1 and not its ID: FM_INPUT(3).
+ * Places move when an input is removed or moved, names do not. FM_ANY leaves
+ * an input out, where that is allowed.
  *
  * Every action has two forms. fm_cut ends the script when the show refuses
  * it. fm_try_cut returns 1 when the show accepted it and 0 when the show is
