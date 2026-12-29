@@ -221,7 +221,7 @@ test "list board: an edit goes out once with the newest revision and is read bac
         r.revision = 7
         r.sheet.rows[0] = lbt_row(1, 0, "Opening")
         td_inject(lblt_edited(7))?
-        td_answer(.Accepted { id: order.id, revision: 7, scheduled_frame: .None })?
+        td_answer(.Accepted { id: order.id.clone(), revision: 7, scheduled_frame: .None })?
         assert lblt_serve(mut r)?.orders.is_empty() && !list_board_unsaved(r.port) && r.port.data.current && !r.port.state.warn
         assert lb_shown_form(r.port.state) is .Some(form) && form.title == "Opening"
     }
