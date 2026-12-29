@@ -70,3 +70,29 @@ test "camera identity: two of one model look alike unless a number of their own 
     assert !camera_looks_alike(cam("1", "AB12"), [cam("2")])
     assert !camera_looks_alike(bare, [cam("2", "AB12")])
 }
+
+test "camera identity: the unit that a project names is opened wherever it is, and no other in its place" {
+    let ours = cam("2.4", "7F2A")
+    let wanted = saved("1", "7F2A")
+    assert camera_pick(wanted, [cam("1", "7F2A"), cam("2")])?.key == cam("1").key
+    // Behind a hub now, and a spare in its place.
+    assert camera_pick(wanted, [cam("1", "9C01"), ours.clone()])?.key == ours.key
+    assert (try camera_pick(wanted, [cam("1", "9C01")])) == .Err(.Another { serial: "9C01" })
+    assert (try camera_pick(wanted, [cam("1")])) == .Err(.Another { serial: "" })
+    assert (try camera_pick(wanted, [cam("3", "9C01"), cam("1", "7F2A", "Bigcam")])) == .Err(.Device(.Lost))
+    // Two with one number: the place decides where it can.
+    assert camera_pick(wanted, [ours.clone(), cam("1", "7F2A")])?.key == cam("1").key
+    assert (try camera_pick(wanted, [ours.clone(), cam("3", "7F2A")])) == .Err(.Several)
+    assert (try camera_pick(wanted, [ours.clone(), ours.clone()])) == .Err(.Device(.Ambiguous))
+    let said = CameraMiss.Another { serial: "9C01" }.words("7F2A")
+    assert said.contains("9C01") && said.contains("expects serial number 7F2A")
+}
+
+test "camera identity: a project keeps a number only from the one camera that has it" {
+    let ours = cam("1", "7F2A")
+    assert camera_own_serial(ours.key, [cam("2", "9C01"), ours.clone()]) == "7F2A"
+    assert camera_own_serial(ours.key, [ours.clone(), cam("2", "7F2A")]) == ""
+    assert camera_own_serial(ours.key, [cam("1"), cam("2", "7F2A")]) == ""
+    assert camera_own_serial(ours.key, [cam("1", "00000000")]) == ""
+    assert camera_own_serial(ours.key, [cam("2", "7F2A")]) == ""
+}

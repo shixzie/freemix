@@ -343,6 +343,7 @@ priv fn sources_detail(s: SourcesPageState, data: SourcesPageData) -> (str, free
             if wishes is .Some(w) {
                 if w.format is .Some(format) { text.push("  ${format.word()}") }
                 if w.scan is .Some(scan) { text.push("  ${scan.word()}") }
+                if !w.serial.is_empty() { text.push("  serial ${w.serial}") }
             }
             text
         }

@@ -15,14 +15,14 @@ pub fn ControlCore.admit_sources(mut core: ControlCore, sources: Vec<AdmittedSou
 
 priv fn source_admitted(core: ControlCore, row: freemix.engine.ShowInput) -> bool {
     let .Some(kind) = row.saved_kind else { return false }
-    core.admitted.any { a => a.kind == kind }
+    core.admitted.any { a => a.kind.grants(kind) }
 }
 
 /// The open inputs that use a source, for the station's list.
 pub fn ControlCore.inputs_using(core: ControlCore, kind: freemix.model.InputKind) -> Vec<u64> {
     let out: Vec<u64> = []
     for row in freemix.engine.authority_show_view(core.engine).inputs {
-        if row.saved_kind == .Some(kind.clone()) { out.push(row.id.value) }
+        if row.saved_kind is .Some(used) && kind.grants(used) { out.push(row.id.value) }
     }
     out
 }

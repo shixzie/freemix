@@ -132,7 +132,7 @@ priv fn prepare_one(request: InputRequest) -> PreparedInput
             .Title { title: move loaded, assets: move assets }
         },
         .Device { stable_key, capture } => {
-            let device = probe_input(id, .Camera, stable_key)?
+            let device = probe_camera(id, stable_key, capture.serial)?
             let mic: Option<freemix.devices.Device> = .None
             if capture.audio_device is .Some(key) {
                 if !InputQueue.current(request.ticket) { fail input_error(id, "superseded") }
@@ -154,6 +154,15 @@ priv fn probe_input(id: freemix.types.InputId, kind: freemix.devices.Kind, key: 
     -> freemix.devices.Device needs { std.sys.Process, std.sys.Env } fails { MediaError } {
     freemix.devices.probe_capture(kind, key) catch { _ => fail MediaError {
         message: "input ${id.value}: device unavailable", offline: .Some(.DeviceUnavailable),
+    } }
+}
+
+/// The unit that is meant, where the project names one. Else whichever is in its place.
+priv fn probe_camera(id: freemix.types.InputId, key: str, serial: str) -> freemix.devices.Device
+    needs { std.sys.Process, std.sys.Env } fails { MediaError } {
+    if serial.is_empty() { return probe_input(id, .Camera, key)? }
+    freemix.devices.probe_saved_camera(freemix.devices.SavedCamera { key: key.clone(), serial: serial.clone() }) catch { miss => fail MediaError {
+        message: "input ${id.value}: ${miss.words(serial)}", offline: .Some(.DeviceUnavailable),
     } }
 }
 

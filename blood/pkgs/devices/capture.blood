@@ -214,6 +214,24 @@ pub fn probe_capture(kind: Kind, key: str) -> Device needs { std.sys.Process, st
     probe_linux(kind, key)?
 }
 
+/// Every camera of this computer. On Linux only: nothing tells units apart on a Mac.
+pub fn connected_cameras() -> Vec<Device> needs { std.sys.Process, std.sys.Env } fails { DeviceError } {
+    if !(std.os.target() is .Linux) { fail DeviceError.Unsupported }
+    linux_devices(.Camera)?
+}
+
+/// As `probe_capture`, for a camera whose serial number the project names.
+pub fn probe_saved_camera(saved: SavedCamera) -> Device needs { std.sys.Process, std.sys.Env } fails { CameraMiss } {
+    if !(std.os.target() is .Linux) || !camera_serial_tells(saved.serial) {
+        return probe_capture(.Camera, saved.key) catch { e => fail CameraMiss.Device(e) }
+    }
+    let connected = connected_cameras() catch { e => fail CameraMiss.Device(e) }
+    let device = camera_pick(saved, connected)?
+    let drivers = query("ffmpeg", ["-hide_banner", "-devices"]) catch { e => fail CameraMiss.Device(e) }
+    if !has_driver(drivers, "v4l2") { fail CameraMiss.Device(.MissingDriver) }
+    device
+}
+
 /// A capture grant identifies a physical display. Re-resolve its key
 /// before using a volatile AVFoundation ordinal or X11 screen rectangle.
 pub fn screen_still_bound(bound: Device, inventory: Vec<Device>) -> bool {

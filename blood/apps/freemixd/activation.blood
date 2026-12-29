@@ -63,7 +63,7 @@ priv fn activate_input(mut show: freemix.engine.ShowState, activation: InputActi
 
 priv fn input_request(roster: InputRoster, show: freemix.engine.ShowState, row: freemix.model.Input,
     ticket: InputTicket, canvas: freemix.live_source.Canvas, format: freemix.types.VideoFormat) -> InputRequest {
-    let request = InputRequest { ticket, root: roster.root.clone(), canvas, format, source: row.kind.clone() }
+    let request = InputRequest { ticket, root: roster.root.clone(), canvas, format, source: granted_kind(roster, row) }
     if show.media_list_index(row.id) is .Some(i) { request.list = .Some(show.media_lists[i].list.clone()) }
     move request
 }
@@ -108,7 +108,7 @@ priv fn camera_asked(capture: freemix.model.CaptureConfig) -> freemix.devices.Ca
 priv fn grant_index(roster: InputRoster, row: freemix.model.Input) -> Option<u64> {
     for i in 0..roster.grants.len() {
         let grant = roster.grants[i]
-        if grant.input == row.id && grant.source == row.kind { return .Some(i) }
+        if grant.input == row.id && grant.source.grants(row.kind) { return .Some(i) }
     }
     .None
 }
@@ -255,7 +255,10 @@ priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, p
             if !source_granted(live.roster, row) { fail input_error(id, "missing capture grant") }
             match row.kind {
                 .Device { stable_key, capture } => {
-                    if device.kind != .Camera || device.key != stable_key || mic.is_some() != capture.audio_device.is_some() {
+                    let serial = granted_serial(live.roster, row)
+                    // The unit itself, wherever it is plugged in now.
+                    let ours = device.key == stable_key || (!serial.is_empty() && device.serial == serial)
+                    if device.kind != .Camera || !ours || mic.is_some() != capture.audio_device.is_some() {
                         fail input_error(id, "unexpected capture devices")
                     }
                     let mode = freemix.devices.VideoMode { width: capture.width, height: capture.height, fps: capture.frame_rate.fps_nominal(),

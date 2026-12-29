@@ -37,6 +37,8 @@ priv struct AdmissionFound {
     screen: Option<freemix.devices.ScreenTarget> = .None
     secret: Option<NetworkSecret> = .None
     files: Vec<ImportFile> = []
+    /// Of a camera that is admitted now, if it tells the unit from others.
+    serial: str = ""
 }
 
 /// An OMT source is saved as a TCP address with this path, so that no other
@@ -60,6 +62,7 @@ priv fn admission_kind(source: freemix.protocol.AdmissionSource) -> Option<freem
             if wishes is .Some(w) {
                 capture.camera_format = w.format
                 capture.scan = w.scan ?? .Progressive
+                capture.serial = w.serial.clone()
             }
             .Some(.Device { stable_key: key.clone(), capture })
         }
@@ -69,6 +72,22 @@ priv fn admission_kind(source: freemix.protocol.AdmissionSource) -> Option<freem
         } })
         .Login { .. } | .Files { .. } => .None
     }
+}
+
+/// The serial number of the camera that is where an admission says. Empty if it names a unit already, or if the camera
+/// is not there, has none, or shares it with another one.
+priv fn admission_serial(source: freemix.protocol.AdmissionSource) -> str needs { std.sys.Process, std.sys.Env } {
+    let .Camera { key, wishes, .. } = source else { return "" }
+    if (wishes is .Some(w) && !w.serial.is_empty()) || freemix.io.v4l2_key_parse(key).is_none() { return "" }
+    let .Ok(connected) = (try freemix.devices.connected_cameras()) else { return "" }
+    freemix.devices.camera_own_serial(key, connected)
+}
+
+priv fn admission_with_serial(source: freemix.protocol.AdmissionSource, serial: str) -> freemix.protocol.AdmissionSource {
+    let .Camera { key, width, height, rate_num, rate_den, microphone, wishes } = source else { return source.clone() }
+    let all = wishes.clone() ?? freemix.protocol.CameraWishes {}
+    all.serial = serial.clone()
+    .Camera { key: key.clone(), width, height, rate_num, rate_den, microphone: microphone.clone(), wishes: .Some(all) }
 }
 
 /// `folder` itself or anything below it.
@@ -117,7 +136,8 @@ priv fn admitted_screen(config: freemix.model.ScreenCaptureConfig) -> freemix.de
 
 /// May read files and run the platform's listing tools: for a worker, or
 /// before the show starts.
-priv fn resolve_admission(name: str, source: freemix.protocol.AdmissionSource, folders: Vec<str>, secrets: Vec<NetworkSecret>, bundle: str, mac: bool) -> AdmissionFound
+priv fn resolve_admission(name: str, source: freemix.protocol.AdmissionSource, folders: Vec<str>, secrets: Vec<NetworkSecret>, bundle: str, mac: bool,
+    fresh: bool = false) -> AdmissionFound
     needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { AdmissionFault } {
     let found = AdmissionFound { kind: admission_kind(source) }
     let id = freemix.types.InputId { value: 1 }
@@ -145,6 +165,8 @@ priv fn resolve_admission(name: str, source: freemix.protocol.AdmissionSource, f
             let .Some(.Device { stable_key, capture }) = found.kind else { fail AdmissionFault.Camera }
             // Nodes of the capture relay and device ports have their own launch grants.
             if is_relay_key(stable_key) || (try freemix.io.capture_validate_stable_key(stable_key)).is_err() || (try capture.validate()).is_err() { fail AdmissionFault.Camera }
+            // Once, while somebody admits it. What was admitted before never learns a number by itself.
+            if fresh { found.serial = admission_serial(source) }
         }
         .Sound { .. } => {
             let .Some(.SystemAudio { config }) = found.kind else { fail AdmissionFault.Sound }

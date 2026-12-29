@@ -76,3 +76,56 @@ pub fn camera_looks_alike(seen: Device, connected: Vec<Device>) -> bool {
     let own = camera_serial_tells(seen.serial)
     connected.any { d => camera_sibling(seen, d) && camera_serial_tells(d.serial) == own && (!own || d.serial == seen.serial) }
 }
+
+/// The serial number of the one camera with this key, for a project to keep. Empty if there is no such camera, or if
+/// its number does not tell it from the others.
+pub fn camera_own_serial(key: str, connected: Vec<Device>) -> str {
+    for d in connected {
+        if d.kind != .Camera || d.key != key { continue }
+        if !camera_serial_tells(d.serial) || (connected.any { other => camera_sibling(d, other) && other.serial == d.serial }) { return "" }
+        return d.serial.clone()
+    }
+    ""
+}
+
+/// Why the unit that a project names is not opened.
+@derive(Eq, Show)
+pub enum CameraMiss {
+    Device(DeviceError)
+    /// One of its model is in its place, with this serial number or with none.
+    Another { serial: str }
+    /// Several of its model have its number, and none of them is in its place.
+    Several
+}
+
+pub fn CameraMiss.words(miss: CameraMiss, wanted: str) -> str {
+    let there = if miss is .Another { serial } && !serial.is_empty() { "serial number ${serial}" } else { "without a serial number" }
+    match miss {
+        .Device(.Lost) => "the camera with serial number ${wanted} is not connected"
+        .Device(_) => "device unavailable"
+        .Another { .. } => "another unit of this model is in its place, ${there}; the project expects serial number ${wanted}"
+        .Several => "two or more cameras of this model have serial number ${wanted}, and none of them is in its place"
+    }
+}
+
+/// The unit with this serial number: in its own place, or in any other if it is the only one. `saved.serial` must tell.
+pub fn camera_pick(saved: SavedCamera, connected: Vec<Device>) -> Device fails { CameraMiss } {
+    let here: Option<Device> = .None
+    let found: Option<Device> = .None
+    let keys: Vec<str> = []
+    let model = camera_place(saved.key).1
+    for d in connected {
+        if d.kind != .Camera || d.label != model { continue }
+        if d.key == saved.key { here = .Some(d.clone()) }
+        if d.serial != saved.serial { continue }
+        if !keys.contains(d.key) { keys.push(d.key.clone()) }
+        if d.key == saved.key || found.is_none() { found = .Some(d.clone()) }
+    }
+    let .Some(ours) = found else {
+        if here is .Some(other) { fail CameraMiss.Another { serial: other.serial.clone() } }
+        fail CameraMiss.Device(.Lost)
+    }
+    if keys.len() > 1 && ours.key != saved.key { fail CameraMiss.Several }
+    // Two nodes with pictures under one key: nobody said which.
+    resolve(connected, .Camera, ours.key) catch { e => fail CameraMiss.Device(e) }
+}

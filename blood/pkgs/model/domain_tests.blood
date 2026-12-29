@@ -238,3 +238,21 @@ test "a camera's chosen format is in the project only where somebody chose one" 
     let chosen = std.json.encode(CaptureConfig { camera_format: .Some(.Mjpeg) })
     assert chosen.contains("\"camera_format\":\"Mjpeg\"") && std.json.decode<CaptureConfig>(chosen)?.camera_format == .Some(.Mjpeg)
 }
+
+priv fn unit_kind(capture: CaptureConfig) -> InputKind { .Device { stable_key: "v4l2:usb-1#Cam", capture: capture.clone() } }
+
+test "a camera's serial number is in the project only where it is known, and keeps the input's permission" {
+    let plain = std.json.encode(CaptureConfig {})
+    assert !plain.contains("serial") && std.json.decode<CaptureConfig>(plain)?.serial.is_empty()
+    let known = CaptureConfig { serial: "7F2A" }
+    assert std.json.encode(known).contains("\"serial\":\"7F2A\"") && std.json.decode<CaptureConfig>(std.json.encode(known))? == known
+    known.validate()?
+    for wrong in ["7F\n2A", " 7F2A", "x".repeat(40)] { assert (try CaptureConfig { serial: wrong.clone() }.validate()).is_err() }
+    let (bare, ours, spare) = (unit_kind(CaptureConfig {}), unit_kind(known), unit_kind(CaptureConfig { serial: "9C01" }))
+    assert bare.grants(ours) && ours.grants(bare) && ours.grants(ours)
+    assert !ours.grants(spare) && !spare.grants(ours)
+    // Anything else that differs is another source.
+    assert !bare.grants(unit_kind(CaptureConfig { serial: "7F2A", width: 1280 }))
+    assert !bare.grants(.Device { stable_key: "v4l2:usb-2#Cam", capture: known.clone() })
+    assert !bare.grants(.SystemAudio { config: SystemAudioConfig { device: "v4l2:usb-1#Cam" } })
+}

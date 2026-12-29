@@ -20,7 +20,23 @@ priv fn runs_on_grant(kind: freemix.model.InputKind) -> bool {
 
 priv fn admitted_feed(roster: InputRoster, row: freemix.model.Input) -> Option<AdmittedFeed> {
     for feed in roster.admitted.set.feeds { if feed.kind == row.kind { return .Some(feed.clone()) } }
+    for feed in roster.admitted.set.feeds { if feed.kind.grants(row.kind) { return .Some(feed.clone()) } }
     .None
+}
+
+/// The serial number of the unit that this camera input may open. Empty: any of its name in its place. An admission
+/// that names a unit counts for an input that names none, or it would admit whatever is plugged in there.
+priv fn granted_serial(roster: InputRoster, row: freemix.model.Input) -> str {
+    let .Device { capture, .. } = row.kind else { return "" }
+    if !capture.serial.is_empty() || grant_index(roster, row).is_some() { return capture.serial.clone() }
+    let .Some(feed) = admitted_feed(roster, row) else { return "" }
+    let .Device { capture: granted, .. } = feed.kind else { return "" }
+    granted.serial.clone()
+}
+
+priv fn granted_kind(roster: InputRoster, row: freemix.model.Input) -> freemix.model.InputKind {
+    let .Device { stable_key, capture } = row.kind else { return row.kind.clone() }
+    .Device { stable_key: stable_key.clone(), capture: freemix.model.CaptureConfig { serial: granted_serial(roster, row), ..capture.clone() } }
 }
 
 /// Launch grants and admissions pass here, and nothing else opens a source.
@@ -131,7 +147,7 @@ priv fn omt_admissions(live: MediaState, show: freemix.engine.ShowState, word: O
         let said = match word { .Elsewhere => feed.fault == .Some(OMT_ELSEWHERE.clone()), .Delisted => feed.delisted, .Claimed => feed.claimed }
         if !said { continue }
         let .Some(i) = show.input_index(feed.id) else { continue }
-        for f in live.roster.admitted.set.feeds { if show.inputs[i].saved_kind == .Some(f.kind.clone()) && !out.contains(f.id) { out.push(f.id) } }
+        for f in live.roster.admitted.set.feeds { if show.inputs[i].saved_kind is .Some(used) && f.kind.grants(used) && !out.contains(f.id) { out.push(f.id) } }
     }
     out
 }

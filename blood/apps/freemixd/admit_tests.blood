@@ -166,6 +166,40 @@ test "admission: a sender's name is pinned to the one place where it was found, 
     assert (try request.validate()).is_err()
 }
 
+/// What a look at a camera finds that has a number of its own.
+priv fn at_unit(source: freemix.protocol.AdmissionSource) -> AdmissionFound { AdmissionFound { kind: admission_kind(source), serial: "7F2A" } }
+
+test "admission: a camera's serial number is kept when it is admitted, and never learned later" {
+    provide { AdmitRig } {
+        at_disk()?
+        let bare: freemix.protocol.AdmissionSource = .Camera { key: "v4l2:usb-1#Cam", width: 1280, height: 720, rate_num: 30, rate_den: 1, microphone: "" }
+        let known = admission_with_serial(bare, "7F2A")
+        provide { Admissions.Live(at_launch(), [], AT_SHOW) } {
+            begin_admissions("42", at_place())?
+            let id = match at_ask(.Admit { version: at_version(), name: "Cam", source: bare.clone() }) { .Ok(page) => page.changed ?? 0, .Err(e) => fail e }
+            let .Some(look) = Admissions.look() else { assert false; return }
+            assert look.fresh
+            Admissions.found(look, .Ok(at_unit(bare)))
+            while work_admissions(at_place()) {}
+            assert at_state(id) == "ready" && at_text().contains("\"serial\":\"7F2A\"")
+            assert at_ask(.List { from: 0 }) is .Ok(page) && page.rows[0].source == .Some(known.clone())
+            // Inputs made from it name the unit as well.
+            let set = Admissions.changed(0) ?? AdmissionSet {}
+            assert set.feeds.len() == 1 && set.feeds[0].kind is .Device { capture, .. } && capture.serial == "7F2A"
+            assert (try at_admit("Same", bare)) is .Err(why) && why.code == "conflict"
+        }
+        // One from before is looked at again at every start and stays as it is.
+        assert write_private(AT_FILE, std.text.replace(at_text(), ",\"wishes\":{\"serial\":\"7F2A\"}", ""))
+        provide { Admissions.Live(at_launch(), [], AT_SHOW) } {
+            Admissions.begin("42")?
+            let .Some(look) = Admissions.look() else { assert false; return }
+            assert !look.fresh && look.source == bare
+            Admissions.found(look, .Ok(at_unit(bare)))
+            assert at_ask(.List { from: 0 }) is .Ok(page) && page.rows[0].source == .Some(bare.clone())
+        }
+    }
+}
+
 test "admission: files come only from the folders of the launch, links included, and one look finds new ones" {
     provide { AdmitRig } {
         at_disk()?
