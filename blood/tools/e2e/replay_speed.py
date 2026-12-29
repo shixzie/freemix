@@ -69,6 +69,22 @@ def longer_reads(d, below, read_us):
             del os.environ[k]
 
 
+def shim_calls(d):
+    """(name, thread, begin, end, path) of every call that slow_disk.c logged, in seconds of the monotonic clock."""
+    for line in open(d.dir + "/calls", errors="replace"):
+        word = line.rstrip("\n").split(" ", 4)
+        if len(word) == 5 and word[2].isdigit() and word[3].isdigit():
+            yield word[0], word[1], int(word[2]) / 1e9, int(word[2]) / 1e9 + int(word[3]) / 1e6, word[4]
+
+
+def were_longer(name, d, read_us):
+    """A shim that does nothing makes a run on a quick disk look like one on a slow disk."""
+    if read_us:
+        took = [b - a for op, _, a, b, _ in shim_calls(d) if op == "read"]
+        rx.check(f"{name}: the shim made each read {read_us / 1000:g} ms longer", took and min(took) >= read_us / 1e6 - 1e-6,
+                 f"{len(took)} reads" + (f", the shortest {min(took) * 1000:.1f} ms" if took else ""))
+
+
 class Daemon(rx.Daemon):
     def launch(self):
         if "--record-program" not in self.args:
@@ -212,6 +228,7 @@ def one(turn):
             d.p.kill()
             d.p.wait()
         shutil.rmtree(f"{d.dir}/store", ignore_errors=True)  # 7 GB of pictures.
+    were_longer(name, d, READ_US)
     files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): f"{d.dir}/rec/{f['file']}" for f in m["files"]}
     live = [n[1] for n in rx.file_numbers(files[CAM]) if n]
     program = [n[1] for n in rx.file_numbers(files["Program"]) if n and n[0] == CAM]

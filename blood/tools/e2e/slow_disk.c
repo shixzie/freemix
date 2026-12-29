@@ -7,7 +7,9 @@
  *               1 = syncs only, 2 = also writes, renames, links, unlinks and creating files
  *   SLOW_EVEN   every sync takes this many microseconds longer, for a disk that is as fast in every run
  *   SLOW_READ   every read below SLOW_ROOT takes this many microseconds longer; without it reads are not logged
- *   SLOW_LOG    one line for each call: op, thread, start in ns, time in us, path */
+ *   SLOW_LOG    one line for each call: op, thread, start in ns, time in us, path
+ * Files are known by their real paths. With a link in SLOW_SEE or SLOW_ROOT no call would be held or logged, and the run would
+ * look like one on a quick disk, so the program does not start then. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -26,9 +28,20 @@ static char root[1024], see[1024], spare[1024];
 static size_t root_len, see_len, spare_len;
 static unsigned even, reads;
 
+static void real_or_end(const char *name, const char *path) {
+    char *whole = realpath(path, 0);
+    if (whole && strcmp(whole, path)) {
+        fprintf(stderr, "slow_disk.c: %s is %s, but its real path is %s: nothing would be held\n", name, path, whole);
+        _exit(97);
+    }
+    free(whole);
+}
+
 __attribute__((constructor)) static void begin(void) {
     const char *r = getenv("SLOW_ROOT"), *g = getenv("SLOW_GATE"), *l = getenv("SLOW_LOG"), *e = getenv("SLOW_SEE");
     if (!r || !g || !l || !e) return;
+    real_or_end("SLOW_ROOT", r);
+    real_or_end("SLOW_SEE", e);
     snprintf(see, sizeof see, "%s", e);
     snprintf(root, sizeof root, "%s", r);
     root_len = strlen(root);

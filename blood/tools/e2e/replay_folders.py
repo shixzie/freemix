@@ -78,12 +78,9 @@ def named():
 def were_slow(d, begun):
     """How long the reads below the decks' folder took in each second of the play, by the shim's log."""
     ms = [0.0] * (PLAY - 2)
-    for line in open(d.dir + "/calls", errors="replace"):
-        word = line.rstrip("\n").split(" ", 4)
-        if len(word) == 5 and word[0] == "read" and word[4].startswith(f"/{rs.CAM}/"):
-            second = int(word[2]) / 1e9 - begun
-            if 0 <= second < len(ms):
-                ms[int(second)] += int(word[3]) / 1e3
+    for op, _, start, end, path in rs.shim_calls(d):
+        if op == "read" and path.startswith(f"/{rs.CAM}/") and 0 <= start - begun < len(ms):
+            ms[int(start - begun)] += (end - start) * 1000
     rx.check(f"{named()}: the reads of the decks took more than {LIMIT_MS} ms in each second", min(ms) > LIMIT_MS, [round(x) for x in ms])
 
 
@@ -151,6 +148,7 @@ def two():
         shutil.rmtree(f"{d.dir}/store", ignore_errors=True)
         shutil.rmtree(d.disks, ignore_errors=True)
     no_blame(named(), d)
+    rs.were_longer(named(), d, READ_US)
     if READ_US:
         were_slow(d, begun)
     files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): f"{d.dir}/rec/{f['file']}" for f in m["files"]}

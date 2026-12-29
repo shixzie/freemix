@@ -25,7 +25,7 @@ class Daemon(rs.Daemon):
         return f"{self.dir}/slow"
 
     def __init__(self, name, folders):
-        self.folders = folders
+        self.folders, self.holds = folders, []
         super().__init__(name)
 
     def launch(self):
@@ -51,17 +51,23 @@ class Daemon(rs.Daemon):
 
     def hold(self, level, over):
         while not over.is_set():
+            until = time.monotonic() + STALL
             self.gate[8:16] = struct.pack("=Q", level)
-            self.gate[0:8] = struct.pack("=Q", int((time.monotonic() + STALL) * 1e9))
+            self.gate[0:8] = struct.pack("=Q", int(until * 1e9))
+            self.holds.append((time.monotonic(), until))
             over.wait(EVERY)
+        if self.holds:  # The last one may end here.
+            self.holds[-1] = (self.holds[-1][0], min(self.holds[-1][1], time.monotonic()))
         self.gate[8:16] = bytes(8)
 
-    def calls(self):
-        """(name, thread, begin, end, path) of every call on the slow folders, in seconds of the monotonic clock."""
-        for line in open(self.dir + "/calls", errors="replace"):
-            word = line.rstrip("\n").split(" ", 4)
-            if len(word) == 5 and word[2].isdigit() and word[3].isdigit():
-                yield word[0], word[1], int(word[2]) / 1e9, int(word[2]) / 1e9 + int(word[3]) / 1e6, word[4]
+    def was_held(self, name, kind):
+        """Every call that began in a hold must have lasted to its end, or this was a run on a quick disk."""
+        ops = ("sync",) if kind == "sync" else ("sync", "write", "rename", "unlink", "link", "create")
+        ends = [(end, until) for op, _, start, end, path in rs.shim_calls(self) if op in ops and not path.startswith("/store/now")
+                for since, until in self.holds if since <= start < until]
+        early = [round(until - end, 3) for end, until in ends if end < until - 0.002]
+        rx.check(f"{name}: the shim held the disk's {'flushes' if kind == 'sync' else 'writes'}", ends and not early,
+                 f"{len(ends)} calls in {len(self.holds)} holds, {len(early)} ended before the hold {early[:3]}")
 
 
 class Export:
@@ -114,7 +120,10 @@ def one(case):
         if idle:
             time.sleep(PLAY + 0.7)
             over.set()
+            disk.join()
             d.stop()
+            d.was_held(name, "all")
+            rs.were_longer(name, d, rs.READ_US)
             return pictures(case, d)
         time.sleep(0.5)
         done = lambda x: x[1] in ("completed", "failed", "cancelled", "Completed", "Failed", "Cancelled")
@@ -142,7 +151,11 @@ def one(case):
           f"told as cancelled after {cancelled * 1000:.0f} ms, first ended {ended and ended[0] - begun} s after the play began as {ended and ended[1]}")
     rx.check(f"{name}: two exports complete and one is cancelled", str(ended and ended[1]).lower() == "completed" and str(gone and gone[1]).lower() == "cancelled" and str(last and last[1]).lower() == "completed", (ended, gone, last))
     rx.check(f"{name}: a cancelled export is told so within {CANCEL_WITHIN} s", cancelled <= CANCEL_WITHIN, f"{cancelled:.3f} s")
-    calls = list(d.calls())
+    if kind != "healthy":
+        disk.join()
+        d.was_held(name, kind)
+    rs.were_longer(name, d, rs.READ_US)
+    calls = list(rs.shim_calls(d))
     for e in (first, third):
         synced = [end for op, _, _, end, path in calls if op == "sync" and f"/out/{e.name}.mp4" in path and ".json" not in path and ".edl" not in path]
         told = [t for t, state, _ in e.told if state.lower() == "completed"]
