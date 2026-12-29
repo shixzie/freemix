@@ -139,13 +139,136 @@ test "net tally: a group is reached through the interface that the file names" {
     }
 }
 
-test "net tally: a file that names an address of another computer is refused at the start" {
-    let plan = (try freemix.automation.parse_surface_plan("{\"version\":1,\"devices\":[],\"tally\":[{\"protocol\":\"tsl-3.1\",\"group\":true,\"from\":\"10.0.0.8\",\"send_to\":[\"239.1.2.3:8900\"],\"displays\":[{\"address\":1,\"input\":1}]}]}"))
-    let .Ok(good) = plan else { assert false; return }
-    let here = std.sys.Ipv4Addr.from_bits(0x0A00_0008)
-    let other = std.sys.Ipv4Addr.from_bits(0x0A00_0009)
-    check_surface_from(good, .Some([other, here].to_vec()))?
-    assert (try check_surface_from(good, .Some([other].to_vec()))) is .Err(.From)
-    // When the system does not say which it has, the socket finds out.
-    check_surface_from(good, .None)?
+/// Whether this computer has the address 192.0.2.5.
+priv shareable service SnPlace {
+    fn here() -> bool
+    fn put(on: bool)
+}
+
+priv layer SnPlaceSwitch: SnPlace {
+    let state: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn here() -> bool { state.with { on => on } }
+    fn put(on: bool) { state.with { mut s => s = on } }
+}
+
+priv layer SnPlaceNet: std.sys.Net needs { std.sys.Net, SnPlace } {
+    fn bind(fd: std.os.Fd, addr: std.sys.SocketAddr) fails { std.sys.IoError } {
+        if addr is .V4 { ip, .. } && ip.bits() == 0xC000_0205 && !SnPlace.here() {
+            fail std.sys.IoError { kind: .Other { code: std.os.EADDRNOTAVAIL }, path: "" }
+        }
+        std.sys.Net.bind(fd, addr)?
+    }
+    ..
+}
+
+priv const SN_AWAY: str = "{\"version\":1,\"devices\":[{\"id\":\"wall\",\"group\":true,\"from\":\"192.0.2.5\",\"send_to\":[\"239.1.2.3:9000\"]}],\"lamps\":[{\"device\":\"wall\",\"output\":\"/a\",\"shows\":\"program.1\"}],\"tally\":[{\"protocol\":\"tsl-3.1\",\"group\":true,\"from\":\"192.0.2.5\",\"send_to\":[\"239.1.2.3:8900\"],\"displays\":[{\"address\":1,\"input\":1}]},{\"protocol\":\"tsl-3.1\",\"send_to\":[\"10.0.0.9:8901\"],\"displays\":[{\"address\":1,\"input\":1}]}]}"
+
+/// The ports that something was sent to since the last time, in order.
+priv fn sn_ports() -> Vec<u16> needs { SuPost } {
+    let out: Vec<u16> = []
+    for (to, _) in SuPost.take() { out.push(to.port()) }
+    out
+}
+
+test "net tally: a missing address keeps only its own group waiting, is told everywhere, and the group is served again without a restart" {
+    let config = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(SN_AWAY)?), run: 9 }
+    let core = su_core()
+    let away = "freemixd: control surface: waiting for address 192.0.2.5. Tally and OSC for 239.1.2.3:9000, 239.1.2.3:8900 do not leave until this computer has it"
+    let there = "freemixd: control surface: address 192.0.2.5 is there. Tally and OSC for 239.1.2.3:9000, 239.1.2.3:8900 leave now"
+    provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuPostBox, SnPlaceSwitch, SuAuthority(core) } { provide { SuNet } { provide { SnPlaceNet } {
+            provide { SurfaceBook.Live(.Some(SB_PATH)) } {
+                SurfaceBook.begin(freemix.automation.SurfaceDocument.read(SN_AWAY)?, SN_AWAY, [])
+                provide { ControlSurface.Live(config) } {
+                    // The show starts, and the display at 10.0.0.9 is served.
+                    assert ControlSurface.open()? == 1 && ControlSurface.news() == [away.clone()].to_vec()
+                    let _ = sb_ask(.List { from: 0 }, 1)?
+                    su_turn(1)
+                    assert sn_ports() == [8_901u16].to_vec() && ControlSurface.report().connected == 0
+                    let page = sb_ask(.List { from: 0 }, 40)?
+                    assert page.waiting == [freemix.protocol.SurfaceDeskWait { from: "192.0.2.5", to: ["239.1.2.3:9000", "239.1.2.3:8900"] }].to_vec()
+                    assert !page.devices[0].connected
+                    // It is looked for once a second: at 33 ms, and then at 1,056.
+                    SnPlace.put(true)
+                    su_turn(10)
+                    assert sn_ports().is_empty() && ControlSurface.news().is_empty()
+                    su_turn(32)
+                    assert ControlSurface.news() == [there.clone()].to_vec() && ControlSurface.report().connected == 1
+                    assert sn_ports() == [9_000u16, 8_900].to_vec()
+                    let served = sb_ask(.List { from: 0 }, 1_060)?
+                    assert served.waiting.is_empty() && served.devices[0].connected
+                    // Gone in the middle of the show, and back once more.
+                    SnPlace.put(false)
+                    su_turn(64)
+                    assert ControlSurface.news() == [away.clone()].to_vec() && sn_ports() == [8_901u16].to_vec()
+                    su_turn(65)
+                    assert ControlSurface.news().is_empty()
+                    SnPlace.put(true)
+                    su_turn(96)
+                    assert ControlSurface.news() == [there.clone()].to_vec() && sn_ports() == [9_000u16, 8_900].to_vec()
+                    ControlSurface.close()
+                }
+            }
+        } } }
+    }
+}
+
+test "net tally: an edit while the address is missing leaves every other surface on, and a row with a single display beside the group is sent again" {
+    let row = "\"send_to\":[\"239.1.2.3:8900\"]"
+    let text = std.text.replace(std.text.replace(SN_AWAY, row, "\"refresh_ms\":60000,\"send_to\":[\"239.1.2.3:8900\",\"10.0.0.6:8902\"]"),
+        "\"devices\":[", "\"devices\":[{\"id\":\"desk\",\"midi\":\"Desk\"},")
+    let document = freemix.automation.SurfaceDocument.read(text)?
+    let config = SurfaceConfig { layout: .Some(document.plan()?), run: 9 }
+    let core = su_core()
+    provide { SuWire, SuCables, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        provide { OscNet, SuPostBox, SnPlaceSwitch, SuAuthority(core) } { provide { SuNet } { provide { SnPlaceNet } {
+            provide { SurfaceBook.Live(.Some(SB_PATH)) } {
+                SurfaceBook.begin(document, text, [])
+                provide { ControlSurface.Live(config) } {
+                    SuMidi.plug(.Some(1))
+                    assert ControlSurface.open()? == 2 && ControlSurface.news().len() == 1
+                    su_turn(1)
+                    assert sn_ports() == [8_902u16, 8_901].to_vec() && ControlSurface.report().connected == 1
+                    let lamp = freemix.protocol.SurfaceDeskRow { device: "wall", kind: "lamp", control: "/b", target: "program.2" }
+                    let version = sb_ask(.List { from: 0 }, 40)?.version
+                    let _ = sb_ask(.Bind { version, row: lamp }, 41)?
+                    su_turn(2)
+                    // The MIDI controller is still there, and what was told already is not told again.
+                    assert ControlSurface.report().devices == 2 && ControlSurface.report().connected == 1 && ControlSurface.news().is_empty()
+                    assert sn_ports().contains(8_902)
+                    SnPlace.put(true)
+                    su_turn(32)
+                    // Without that the group would wait for the row's next refresh, up to a minute.
+                    assert sn_ports() == [9_000u16, 9_000, 8_900, 8_902].to_vec() && ControlSurface.report().connected == 2
+                    ControlSurface.close()
+                }
+            }
+        } } }
+    }
+}
+
+test "net tally: the system's own word for a missing address is understood" {
+    let core = su_core()
+    provide { NativeTestHost, SuCables, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        // 192.0.2.0/24 is for documents, so no computer has it.
+        let config = SurfaceConfig { layout: .Some(freemix.automation.parse_surface_plan(std.text.replace(SN_AWAY, "10.0.0.9", "127.0.0.1"))?), run: 9 }
+        provide { SuAuthority(core) } {
+            provide { SurfaceBook.Off, ControlSurface.Live(config) } {
+                assert ControlSurface.open()? == 1
+                assert ControlSurface.news().len() == 1
+                ControlSurface.close()
+            }
+        }
+    }
+}
+
+test "net tally: a device that something else still reaches stays connected without the address, and starts over when it is back" {
+    let both = std.text.replace(SN_AWAY, "\"239.1.2.3:9000\"", "\"239.1.2.3:9000\",\"10.0.0.7:9000\"")
+    let link = freemix.automation.parse_surface_plan(both)?.layout.devices[0].link
+    let alone = freemix.automation.parse_surface_plan(SN_AWAY)?.layout.devices[0].link
+    let sockets = SurfaceSockets { named: [SurfaceWay { from: std.sys.Ipv4Addr.from_bits(0xC000_0205) }] }
+    assert surface_link_turn(sockets, link) == .Some(1) && surface_link_turn(sockets, alone).is_none()
+    sockets.named[0].socket = .Some(9)
+    sockets.named[0].turn = 2
+    assert surface_link_turn(sockets, link) == .Some(2) && surface_link_turn(sockets, alone) == .Some(2)
 }

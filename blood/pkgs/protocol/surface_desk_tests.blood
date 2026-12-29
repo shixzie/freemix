@@ -13,6 +13,11 @@ test "surface profiles: the control surface desk crosses the wire whole and refu
     let message = SurfaceDeskMessage { server, request_id: "a", version: "v", file: "saved", running: true, rows: [row], total: 1, ports: .Some(["X-Touch"]),
         learning: .Some("X-Touch"), heard: [SurfaceDeskHeard { control: "cc.1.16", kind: "encoder", style: "sign-bit", sure: true, seen: 4 }] }
     assert decode_server_line(encode_server_line(.SurfaceDesk(message.clone()))?)? == .SurfaceDesk(message.clone())
+    // Without a missing address the message is what it was.
+    assert !encode_server_line(.SurfaceDesk(message.clone()))?.contains("waiting")
+    let waits = SurfaceDeskMessage { waiting: [SurfaceDeskWait { from: "192.0.2.5", to: ["239.1.2.3:8900"] }], ..message.clone() }
+    assert decode_server_line(encode_server_line(.SurfaceDesk(waits.clone()))?)? == .SurfaceDesk(waits)
+    assert (try SurfaceDeskMessage { waiting: [SurfaceDeskWait { from: "a\nb", to: [] }], ..message.clone() }.validate()).is_err()
     assert (try SurfaceDeskMessage { file: "gone", ..message.clone() }.validate()).is_err()
     assert (try SurfaceDeskMessage { total: 0, ..message }.validate()).is_err()
 }
@@ -22,7 +27,8 @@ test "surface profiles: the longest page of rows fits on one line" {
     let ports: Vec<str> = []
     for _ in 0..MAX_SURFACE_DESK_PORTS { ports.push("\"".repeat(128)) }
     let message = SurfaceDeskMessage { server: ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }, request_id: "a", version: "v",
-        file: "saved", running: true, rows: Vec.filled(MAX_SURFACE_DESK_ROWS, row), total: 96, ports: .Some(ports) }
+        file: "saved", running: true, rows: Vec.filled(MAX_SURFACE_DESK_ROWS, row), total: 96, ports: .Some(ports),
+        waiting: Vec.filled(MAX_SURFACE_DESK_WAITS, SurfaceDeskWait { from: "192.168.100.200", to: Vec.filled(MAX_SURFACE_DESK_GROUPS, "239.200.200.200:65535") }) }
     assert encode_server_line(.SurfaceDesk(message))?.len() <= MAX_LINE_BYTES
 }
 

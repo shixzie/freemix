@@ -2,7 +2,21 @@ namespace freemixd_main
 
 // The sockets that OSC feedback and tally leave through. They are never read,
 // so nothing can be answered or reflected. An address reaches a socket only
-// from the surface file, and only the third socket may send to a group.
+// from the surface file, and only the third socket and the named ones may
+// send to a group.
+
+/// The way to groups by one address of this computer that the file names.
+priv struct SurfaceWay {
+    from: std.sys.Ipv4Addr
+    /// None while the computer does not have the address.
+    socket: Option<i32> = .None
+    /// Another one after each return.
+    turn: u64 = 1
+    to: Vec<std.sys.SocketAddr> = []
+}
+
+/// How often it is looked whether an address came or went.
+priv const SURFACE_LOOK_MS: u64 = 1_000
 
 priv struct SurfaceSockets {
     /// Bound to this machine's loopback address.
@@ -10,12 +24,17 @@ priv struct SurfaceSockets {
     lan: Option<i32> = .None
     /// Allowed to broadcast.
     group: Option<i32> = .None
-    /// The same, each bound to an address of this computer that the file names.
-    named: Vec<(std.sys.Ipv4Addr, i32)> = []
+    /// The same, each bound to its address.
+    named: Vec<SurfaceWay> = []
 }
 
 priv fn surface_socket(at: std.sys.SocketAddr, broadcast: bool) -> i32 needs { std.sys.Net, std.os.Libc } fails { SurfaceOpenError } {
-    let fd = std.sys.bind_udp(at) catch { _ => fail SurfaceOpenError.Socket }
+    let fd = std.sys.bind_udp(at) catch {
+        e => {
+            let absent = e.kind is .Other { code } && code == std.os.EADDRNOTAVAIL
+            fail if absent { SurfaceOpenError.Absent } else { SurfaceOpenError.Socket }
+        }
+    }
     let bad = (try std.sys.Net.set_nonblocking(fd, true)).is_err()
     if broadcast && !bad {
         // Not among the standard library's constants.
@@ -30,7 +49,7 @@ priv fn surface_socket(at: std.sys.SocketAddr, broadcast: bool) -> i32 needs { s
 }
 
 /// Bound to `from`, so that what it sends to a group leaves by the interface with that address. Linux needs no more for
-/// it, and finds the interface again when it was unplugged. Other systems must be told.
+/// it; other systems must be told. Fails with `Absent` when the computer does not have the address.
 priv fn surface_named(from: std.sys.Ipv4Addr) -> i32 needs { std.sys.Net, std.os.Libc } fails { SurfaceOpenError } {
     let raw = surface_socket(std.sys.SocketAddr.V4 { ip: from, port: 0 }, true)?
     if std.os.target() is .Linux { return raw }
@@ -46,7 +65,7 @@ priv fn surface_named(from: std.sys.Ipv4Addr) -> i32 needs { std.sys.Net, std.os
 
 priv fn surface_close(mut sockets: SurfaceSockets) needs { std.sys.Net } {
     for socket in [sockets.local, sockets.lan, sockets.group] { if socket is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) } }
-    for one in sockets.named { std.sys.Net.close_quiet(std.os.from_raw(one.1)) }
+    for way in sockets.named { if way.socket is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) } }
     sockets = SurfaceSockets {}
 }
 
@@ -55,8 +74,24 @@ priv fn surface_is_local(at: std.sys.SocketAddr) -> bool { at is .V4 { ip, .. } 
 /// The socket for a group.
 priv fn surface_leaves(sockets: SurfaceSockets, from: Option<std.sys.Ipv4Addr>) -> Option<i32> {
     let .Some(wanted) = from else { return sockets.group }
-    for one in sockets.named { if one.0 == wanted { return .Some(one.1) } }
+    for way in sockets.named { if way.from == wanted { return way.socket } }
     .None
+}
+
+/// An address that the computer does not have keeps nothing else from starting.
+priv fn surface_need_way(mut sockets: SurfaceSockets, from: std.sys.Ipv4Addr, to: std.sys.SocketAddr)
+    needs { std.sys.Net, std.os.Libc } fails { SurfaceOpenError } {
+    for way in mut sockets.named {
+        if way.from != from { continue }
+        if !way.to.contains(to) { way.to.push(to) }
+        return
+    }
+    let socket: Option<i32> = match (try surface_named(from)) {
+        .Ok(raw) => .Some(raw),
+        .Err(.Absent) => .None,
+        .Err(why) => fail why,
+    }
+    sockets.named.push(SurfaceWay { from, socket, to: [to] })
 }
 
 priv fn surface_need(mut sockets: SurfaceSockets, to: [std.sys.SocketAddr], from: Option<std.sys.Ipv4Addr>)
@@ -66,8 +101,8 @@ priv fn surface_need(mut sockets: SurfaceSockets, to: [std.sys.SocketAddr], from
         if surface_is_local(at) {
             if sockets.local.is_none() { sockets.local = .Some(surface_socket(std.sys.SocketAddr.localhost(0), false)?) }
         } else if freemix.automation.surface_address_is_group(at) {
-            if surface_leaves(sockets, from).is_some() { continue }
-            if from is .Some(ip) { sockets.named.push((ip, surface_named(ip)?)) } else { sockets.group = .Some(surface_socket(any, true)?) }
+            if from is .Some(ip) { surface_need_way(mut sockets, ip, at)? }
+            else if sockets.group.is_none() { sockets.group = .Some(surface_socket(any, true)?) }
         } else if sockets.lan.is_none() { sockets.lan = .Some(surface_socket(any, false)?) }
     }
 }
@@ -85,6 +120,56 @@ priv fn surface_sockets(plan: freemix.automation.SurfacePlan) -> SurfaceSockets 
         fail why
     }
     sockets
+}
+
+/// Stands for a network device's connection: None while nothing can reach it, and another number after each return, so
+/// that it is told everything again.
+priv fn surface_link_turn(sockets: SurfaceSockets, link: freemix.automation.SurfaceLink) -> Option<u64> {
+    let .Some(from) = link.leaves_from() else { return .Some(1) }
+    for way in sockets.named {
+        if way.from != from { continue }
+        let others = link.addresses().any { at => !freemix.automation.surface_address_is_group(at) }
+        return if way.socket.is_none() && !others { .None } else { .Some(way.turn) }
+    }
+    .Some(1)
+}
+
+priv fn surface_groups_text(way: SurfaceWay) -> Vec<str> {
+    let out: Vec<str> = []
+    for at in way.to { if out.len() < freemix.protocol.MAX_SURFACE_DESK_GROUPS { out.push(at.text()) } }
+    out
+}
+
+/// What has no way out now, for whoever looks at the surfaces.
+priv fn surface_waits(sockets: SurfaceSockets) -> Vec<freemix.protocol.SurfaceDeskWait> {
+    let out: Vec<freemix.protocol.SurfaceDeskWait> = []
+    for way in sockets.named {
+        if way.socket.is_some() || out.len() >= freemix.protocol.MAX_SURFACE_DESK_WAITS { continue }
+        out.push(freemix.protocol.SurfaceDeskWait { from: way.from.text(), to: surface_groups_text(way) })
+    }
+    out
+}
+
+/// Tries every address once: a bind without IP_FREEBIND is the look for it. A socket whose address was gone is closed and
+/// not used again, because macOS keeps the interface of that moment. One that has its address is kept. Returns the
+/// addresses that are back.
+priv fn surface_look_ways(mut sockets: SurfaceSockets) -> Vec<std.sys.Ipv4Addr> needs { std.sys.Net, std.os.Libc } {
+    let back: Vec<std.sys.Ipv4Addr> = []
+    for way in mut sockets.named {
+        match (try surface_named(way.from)) {
+            .Ok(raw) => {
+                if way.socket.is_some() { std.sys.Net.close_quiet(std.os.from_raw(raw)) } else {
+                    way.socket = .Some(raw)
+                    way.turn += 1
+                    back.push(way.from)
+                }
+            }
+            .Err(.Absent) => { if way.socket.take() is .Some(raw) { std.sys.Net.close_quiet(std.os.from_raw(raw)) } }
+            // Too many open files, for example, says nothing about the address.
+            .Err(_) => {}
+        }
+    }
+    back
 }
 
 /// One datagram to each address. False when no address took it.

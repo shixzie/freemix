@@ -42,6 +42,7 @@ priv struct SurfaceBookState {
     asked_ms: Option<u64> = .None
     ports: Option<Vec<str>> = .None
     connected: Vec<bool> = []
+    waiting: Vec<freemix.protocol.SurfaceDeskWait> = []
     running: bool = true
     closed: bool = false
     refresh: bool = false
@@ -61,7 +62,7 @@ pub shareable service SurfaceBook default SurfaceBook.Off {
     fn heard(bytes: [u8], now_ms: u64)
     /// Whether somebody looks at the page.
     fn asked(now_ms: u64) -> bool
-    fn tell(ports: Option<Vec<str>>, connected: Vec<bool>, running: bool)
+    fn tell(ports: Option<Vec<str>>, connected: Vec<bool>, waiting: Vec<freemix.protocol.SurfaceDeskWait>, running: bool)
 
     // For the worker.
     /// Writes what is due; `false` when nothing was.
@@ -85,7 +86,7 @@ pub layer SurfaceBook.Off: SurfaceBook {
     fn refresh() -> bool { false }
     fn heard(bytes: [u8], now_ms: u64) {}
     fn asked(now_ms: u64) -> bool { false }
-    fn tell(ports: Option<Vec<str>>, connected: Vec<bool>, running: bool) {}
+    fn tell(ports: Option<Vec<str>>, connected: Vec<bool>, waiting: Vec<freemix.protocol.SurfaceDeskWait>, running: bool) {}
     fn store() -> bool { false }
     fn close() {}
     fn closed() -> bool { true }
@@ -178,7 +179,7 @@ priv fn surface_book_page(s: SurfaceBookState, from: u32) -> freemix.protocol.Su
     let out = freemix.protocol.SurfaceDeskMessage {
         server: freemix.protocol.ServerIdentity { engine_id: "", project_id: "", state_epoch: 0, log_id: "" }, request_id: "",
         version: s.version.clone(), file: match s.file { .Saved => "saved", .Writing => "writing", .Failed => "failed", .Conflict => "conflict" },
-        running: s.running, from, ports: s.ports.clone(), learning: s.learning.clone(),
+        running: s.running, from, ports: s.ports.clone(), learning: s.learning.clone(), waiting: s.waiting.clone(),
     }
     let devices = s.document.devices()
     for i in 0..devices.len() {
@@ -251,10 +252,11 @@ pub layer SurfaceBook.Live(path: Option<str>): SurfaceBook needs { std.sys.Fs } 
     fn learning() -> Option<str> { state.with { s => s.learning.clone() } }
     fn heard(bytes: [u8], now_ms: u64) { state.with { mut s => s.learner.feed(bytes, now_ms) } }
     fn asked(now_ms: u64) -> bool { state.with { s => s.asked_ms is .Some(last) && now_ms.saturating_sub(last) <= SURFACE_ASKED_MS } }
-    fn tell(ports: Option<Vec<str>>, connected: Vec<bool>, running: bool) {
+    fn tell(ports: Option<Vec<str>>, connected: Vec<bool>, waiting: Vec<freemix.protocol.SurfaceDeskWait>, running: bool) {
         state.with { mut s =>
             if ports.is_some() { s.ports = ports.clone() }
             s.connected = connected.clone()
+            s.waiting = waiting.clone()
             s.running = running
         }
     }

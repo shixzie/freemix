@@ -212,7 +212,7 @@ test "net tally: a file may name the interface for a group, and only where that 
     // Studio writes the file again. The word stays, and a file without it does not get it.
     assert SurfaceDocument.read(named)?.text().contains("\"from\": \"192.0.2.5\"")
     assert !SurfaceDocument.read(TL_FILE)?.text().contains("from")
-    for bad in ["", "studio", "192.0.2.05", "192.0.2.5:40001", "0.0.0.0", "0.0.2.5", "239.1.2.3", "255.255.255.255", "192.0.2.255"] {
+    for bad in ["", "studio", "192.0.2.05", "192.0.2.5:40001", "0.0.0.0", "0.0.2.5", "239.1.2.3", "255.255.255.255"] {
         assert tl_edit(one, "${group},\"from\":\"${bad}\"") == tl_wrong(1, .From)
     }
     // Without a group the system chooses, and the word would do nothing.
@@ -223,7 +223,8 @@ test "net tally: a file may name the interface for a group, and only where that 
 test "net tally: OSC feedback may name the interface for a group too" {
     let text = "{\"version\":1,\"devices\":[{\"id\":\"wall\",\"group\":true,\"send_to\":[\"239.0.0.1:9000\"],\"from\":\"192.0.2.5\"}],\"lamps\":[{\"device\":\"wall\",\"output\":\"/a\",\"shows\":\"program.1\"}]}"
     assert parse_surface_plan(text)?.layout.devices[0].link.leaves_from() == .Some(std.sys.Ipv4Addr.from_bits(0xC000_0205))
-    let wrong: Option<SurfacePlanError> = .Some(.File(.Device { row: 1, problem: .Link }))
+    let wrong: Option<SurfacePlanError> = .Some(.File(.Device { row: 1, problem: .From }))
+    assert (wrong ?? SurfacePlanError.File(.Empty)).message().starts_with("control surface device 1: from needs")
     assert tl_problem(std.text.replace(text, "239.0.0.1", "192.168.10.30")) == wrong
     assert tl_problem(std.text.replace(text, "\"192.0.2.5\"", "\"lan\"")) == wrong
     assert tl_problem(std.text.replace(text, "\"group\":true,\"send_to\":[\"239.0.0.1:9000\"]", "\"osc\":\"127.0.0.1:9000\"")) == wrong

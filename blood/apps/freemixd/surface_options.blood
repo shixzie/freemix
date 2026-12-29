@@ -30,8 +30,6 @@ pub enum SurfaceFileError {
     OwnPort
     /// An OSC address in the file is one that fires shortcuts.
     TriggerAddress
-    /// This computer does not have the address that packets for a group shall leave by.
-    From
     Config(freemix.automation.SurfacePlanError)
 }
 
@@ -44,7 +42,6 @@ pub fn SurfaceFileError.message(e: SurfaceFileError) -> str {
         .Unprotected => "the control surface file or its folder can be changed by other users"
         .OwnPort => "the control surface file sends to a port of this daemon"
         .TriggerAddress => "the control surface file sends OSC to a shortcut address"
-        .From => "`from` in the control surface file is not an address of this computer now; look at the cable and the network settings, or correct the file"
         .Config(why) => why.message()
     }
 }
@@ -97,15 +94,6 @@ pub fn check_surface_addresses(plan: freemix.automation.SurfacePlan, own: [u16],
     for row in plan.tally { for at in row.to { if surface_reaches_daemon(at, own, machine) { fail SurfaceFileError.OwnPort } } }
 }
 
-/// Without the list of this machine's addresses, the socket finds out.
-pub fn check_surface_from(plan: freemix.automation.SurfacePlan, machine: Option<Vec<std.sys.Ipv4Addr>>) fails { SurfaceFileError } {
-    let .Some(mine) = machine else { return }
-    let named: Vec<std.sys.Ipv4Addr> = []
-    for device in plan.layout.devices { if device.link.leaves_from() is .Some(ip) { named.push(ip) } }
-    for row in plan.tally { if row.from is .Some(ip) { named.push(ip) } }
-    for ip in named { if (ip.bits() >> 24) != 127 && !(mine.any { one => one == ip }) { fail SurfaceFileError.From } }
-}
-
 /// The part of the check that needs no network.
 pub fn check_surface_ports(layout: freemix.automation.SurfaceLayout, own: [u16]) fails { SurfaceFileError } {
     for device in layout.devices {
@@ -137,7 +125,6 @@ pub fn load_surface(path: str, bundle: str, own: [u16]) -> freemix.automation.Su
             let plan = document.plan() catch { why => fail SurfaceFileError.Config(why) }
             check_surface_ports(plan.layout, own)?
             let machine: Option<Vec<std.sys.Ipv4Addr>> = try std.sys.Net.local_addrs()
-            check_surface_from(plan, machine)?
             check_surface_addresses(plan, own, machine)?
             SurfaceBook.begin(document, text, own)
             plan

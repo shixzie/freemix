@@ -5,8 +5,10 @@
 # Judged: 20 cuts, each with every lamp right within 100 ms of the command; right again within 2 s after the chip was away,
 # after the daemon was killed and after the helper was started late; dark within 2 s without a daemon; and a wrong label or a
 # bank that somebody else holds, which leave every lamp as it was.
-# Making the chip needs root. As another user, FM_E2E_SUDO_GPIO=1 lets this script ask `sudo -n` for that and nothing else;
-# the daemon and the helper never run with it. The module gpio-sim stays loaded, the chip goes away with the script.
+# Not judged: a lamp that is right and then flickers, and what a line does when the helper lets it go (gpio-sim puts it low).
+# Making the chip needs root. As another user, FM_E2E_SUDO_GPIO=1 lets this script ask `sudo -n` for that and nothing else, and
+# then the daemon and the helper do not run as root. If root runs the script they do. The module gpio-sim stays loaded, the
+# chip goes away with the script.
 . tools/e2e/lib.sh
 need_binary freemixd
 need_binary freemix-desktop

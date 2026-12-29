@@ -256,7 +256,6 @@ def run(chip):
     took = right(chip, set(), time.monotonic(), LIGHT_MS, "after the daemon ended")
     print("PASS the daemon ended: every lamp dark %.0f ms later" % took)
     pins.end()
-    check(chip.lit() == set(), "a helper that ends leaves the lamps dark", chip.lit())
 
 
 def main():

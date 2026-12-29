@@ -33,7 +33,7 @@ priv fn surface_from(text: str, to: [std.sys.SocketAddr]) -> Option<std.sys.Ipv4
     let found: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse(text)
     let .Some(ip) = found else { return .None }
     let first = ip.bits() >> 24
-    if ip.text() != text || first == 0 || first >= 224 || (ip.bits() & 0xFF) == 0xFF { return .None }
+    if ip.text() != text || first == 0 || first >= 224 { return .None }
     if !(to.any { at => surface_address_is_group(at) }) { return .None }
     .Some(ip)
 }
