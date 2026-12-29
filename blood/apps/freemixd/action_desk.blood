@@ -32,6 +32,8 @@ priv struct ActionRow {
     /// Which desk, and the caller's own key there.
     key: str
     action: DeskAction
+    /// Native sessions that wait to hear what became of a message to guests. A page asks again instead.
+    asks: Vec<SayAsk> = []
 }
 
 /// Answers that wait for a vMix caller. One that never asks loses its answer to a newer one.
@@ -46,6 +48,8 @@ priv struct ActionDesk {
     rows: Vec<ActionRow> = []
     /// For those who ask by the key: see `collect_order`.
     ended: Vec<EndedOrder> = []
+    /// For native sessions, until the next tick of the server takes them.
+    said: Vec<freemix.server.GuestSayReply> = []
 }
 
 priv enum ActionEnd {
@@ -198,6 +202,7 @@ priv fn turn_actions(media: std.sync.Mutex<MediaState>, mut core: freemix.contro
         let fresh = row.action is .IsoStart { .. } | .DelayStart { .. } | .SayStart { .. }
         if last && (fresh || row.action is .SayKept { .. }) { continue }
         let ended = if fresh { run_action(media, mut core, receipts, mut row, now_ms, true) } else { end_action(mut core, receipts, row, now_ms) }
+        tell_sessions(desk, mut row, ended)
         match ended {
             .Some(.Result(result)) => if row.caller.via is .Some(.Vmix) {
                 desk.with { mut d => keep_order_end(mut d, row.key, result) }

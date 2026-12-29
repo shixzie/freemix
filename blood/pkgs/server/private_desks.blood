@@ -37,7 +37,7 @@ priv fn guest_answer_fits(action: freemix.protocol.GuestLobbyAction, reply: free
 }
 
 priv fn dispatch_guest_lobby(mut core: ServerCore, index: u64, session: u64,
-    request: freemix.protocol.GuestLobbyRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    request: freemix.protocol.GuestLobbyRequest, now_ms: u64) -> SubmitReport needs { ProductionHost, ShowHost } {
     let id = request.request_id
     if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
         return dispatch_report(core, session, outcome, false)
@@ -48,6 +48,16 @@ priv fn dispatch_guest_lobby(mut core: ServerCore, index: u64, session: u64,
     let need = request.action.role()
     if caller.web || !(caller.role == .Admin || (caller.role == .Operator && need == .Operator)) {
         return media_refusal(mut core, index, session, id, "permission_denied", "guest lobby denied", now_ms)
+    }
+    if request.action is .Run { command: .Say { .. }, .. } {
+        match ShowHost.say_guests(caller, request, now_ms) {
+            .Direct => (),
+            .Later => return dispatch_report(core, session, .Handled, true),
+            .Answer(answer) => {
+                let outcome = tell_guest_say(mut core, index, id, answer, now_ms)
+                return dispatch_report(core, session, outcome, true)
+            }
+        }
     }
     // Only orders to people in the lobby. An answer with an invitation is never kept.
     let change: Option<DeskChange> = if request.action is .Run { command, .. } && command is .Admit { .. } | .Allow { .. } | .Remove { .. } | .Say { .. } {

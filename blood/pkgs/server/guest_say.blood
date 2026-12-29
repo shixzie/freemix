@@ -1,0 +1,70 @@
+namespace freemix.server
+
+// A message to guests from Studio, the command line or an agent. The host writes in the project's journal that it is
+// about to be sent, sends it, and writes how it ended. On a slow disk the answer comes later, and the session's other
+// requests go on.
+
+pub enum GuestSayStart {
+    /// There is no journal. The lobby is asked at once.
+    Direct
+    /// The answer comes with `ShowHost.finished_says`.
+    Later
+    Answer(GuestSayAnswer)
+}
+
+@derive(Eq, Show)
+pub enum GuestSayAnswer {
+    /// What the lobby said.
+    Reply(freemix.protocol.GuestLobbyReply)
+    /// The journal did not take it in time. It was not sent, and is not sent later.
+    Unsent
+    /// It was about to be sent when the journal's record of it ends.
+    Unknown
+    Refused(freemix.protocol.CommandResult)
+}
+
+@derive(Eq, Show)
+pub struct GuestSayReply {
+    pub caller: freemix.ingress.CallerContext
+    pub request_id: str
+    pub answer: GuestSayAnswer
+}
+
+pub const SAY_UNSENT_WORDS: str = "not sent: the show's journal did not answer in time; say it by talkback, or send it again"
+priv const SAY_UNKNOWN_WORDS: str = "the message may have gone out before the daemon stopped; read the chat before you write it again"
+
+priv fn tell_guest_say(mut core: ServerCore, index: u64, id: str, answer: GuestSayAnswer, now_ms: u64) -> SubmitOutcome {
+    match answer {
+        .Reply(reply) => {
+            // A message brings back no list of guests and no invitation.
+            if !(reply is .Done | .Refused { .. }) {
+                enqueue_error_message(mut core, index, .Some(id.clone()), "internal", "invalid guest lobby answer", false, now_ms)
+                return .Refused { code: "internal" }
+            }
+            let _ = enqueue_server_message_at(mut core, index, .GuestLobby(freemix.protocol.GuestLobbyMessage { request_id: id.clone(), reply: reply.clone() }), now_ms)
+            .Handled
+        }
+        .Unsent => {
+            enqueue_error_message(mut core, index, .Some(id.clone()), freemix.ingress.BUSY_CODE, SAY_UNSENT_WORDS, true, now_ms)
+            .Refused { code: freemix.ingress.BUSY_CODE.clone() }
+        }
+        .Unknown => {
+            let result = authority_error_result(id, .OutcomeUnknown { detail: SAY_UNKNOWN_WORDS.clone() }, core.sessions[index].current_revision)
+            let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+            .Handled
+        }
+        .Refused(result) => {
+            let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+            .Handled
+        }
+    }
+}
+
+/// Only to the very session, with the very rights, that wrote it.
+priv fn deliver_guest_says(mut core: ServerCore, replies: [GuestSayReply], now_ms: u64) {
+    for reply in replies {
+        let .Some(i) = find_session_index(core, reply.caller.session_id) else { continue }
+        if !core.sessions[i].state.accepts_commands() || !is_caller(core, i, reply.caller) { continue }
+        let _ = tell_guest_say(mut core, i, reply.request_id, reply.answer, now_ms)
+    }
+}

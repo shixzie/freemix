@@ -883,6 +883,13 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         }
     }
 
+    fn say_guests(caller: freemix.ingress.CallerContext, request: freemix.protocol.GuestLobbyRequest, now_ms: u64)
+        -> freemix.server.GuestSayStart {
+        state.with { mut core => say_from_session(media, mut core, actions, delay_answers, caller, request, now_ms) }
+    }
+
+    fn finished_says() -> Vec<freemix.server.GuestSayReply> { actions.with { mut d => std.mem.take(mut d.said) } }
+
     fn status(request_id: str, reels: bool) -> Option<freemix.protocol.ServerMessage> {
         state.with { core => replay_message(media, core, .Some(request_id.clone()), reels) }
     }

@@ -90,6 +90,8 @@ priv enum GuestDeskOutcome {
     Reply { reply: freemix.protocol.GuestLobbyReply }
     /// It never left this Mac.
     Unsent
+    /// The show's journal did not take a message in time, so the daemon did not send it.
+    Unkept
     /// It may have run.
     Lost
 }
@@ -478,6 +480,12 @@ priv fn guest_desk_answer(mut s: GuestDeskState, token: u64, outcome: GuestDeskO
         .Unsent => {
             s.flight = .None
             guest_desk_say(mut s, "Not sent. Nothing was done. / No se envió. No se hizo nada.")
+            return true
+        }
+        // The text stays in the field.
+        .Unkept => {
+            s.flight = .None
+            guest_desk_say(mut s, "Not sent: the show's disk did not answer in time. Say it by talkback, or send it again. / No se envió: el disco no respondió a tiempo. Dilo por el intercomunicador o envíalo otra vez.")
             return true
         }
         .Lost => {

@@ -93,6 +93,7 @@ priv fn guest_error(w: RemoteWire, frame: freemix.client.InboundFrame, id: str, 
     fail CliFailure.domain(match e.error.code {
         "permission_denied" => "the token's role may not do this"
         "unavailable" => "this daemon has no guests or no talkback"
+        "journal_busy" => "the message was not sent: the show's disk did not answer in time. Say it by talkback, or send it again"
         _ => "the daemon refused (${remote_text(w, e.error.code)}); nothing was changed"
     })
 }
