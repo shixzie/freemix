@@ -207,7 +207,7 @@ test "iso timecode: after a power cut the manifest is completed from what the fi
             let leaf = ".freemix-record-${name}.fmr"
             std.sys.Fs.write_atomic(std.path.join(spare, leaf), std.sys.Fs.read(std.path.join(dir, leaf))?)?
         }
-        let options = opt_serve(["serve", "${dir}/test.freemix", "--native-media"])?
+        let options = opt_serve(["serve", "${dir}/test.freemix", "--port", "8010", "--native-media"])?
         let count = freemix.live_sink.open_recordings([dir.clone()])
         assert count > 0
         options.direct = DirectLaunch { fallback: .Some(spare.clone()) }

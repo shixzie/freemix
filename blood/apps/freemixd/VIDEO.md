@@ -125,19 +125,37 @@ its pictures, as it does for a managed `.mp4`.
 - With `--record-fallback-dir` the take goes on in that folder when the disk
   fails or runs low.
 
-The launch says on standard error, in `FREEMIXD_RECORDING_RECOVERY` lines,
-what it did with the managed `.mp4` and `.mov` recordings of an earlier run:
+The launch mends the managed recordings of an earlier run folder by folder and
+says on standard error what it did. For the folders of the two Program
+recorders it prints `FREEMIXD_RECORDING_RECOVERY` lines, each with one
+`status=` and a `count=`. For the folders of the cameras' own files, of the
+direct and of the published recordings it prints `FREEMIXD_ISO_RECOVERY` lines
+with the same four words as numbers, `recovered=`, `locked=`, `failed=` and
+`elsewhere=`. A folder with nothing to mend gets no line.
 
-- `status=recovered`: closed, with their index.
-- `status=failed`: a file or its manifest is not what the recorder left. It
-  was not touched.
-- `status=elsewhere`: the open part lies in a folder that this step does not
-  have. Usually it is another recorder's with the same fallback folder, and a
-  later step closes it.
-- `status=open`, after the last step: nobody closed them. Look for the disk
-  that did not come back, came back read-only, or was copied to another
-  place, and start again with it and with the same recording options. The
-  files are as the crash left them and play up to their last whole fragment.
+- `recovered`: closed, with their index.
+- `locked`: another FreeMix is still recording them. They are left alone.
+- `failed`: a file or its manifest is not what the recorder left, the crash
+  came before the first whole fragment, or the manifest could not be
+  written. A file that was put in the place of the recorder's is never
+  changed, but other parts of the same recording may have been closed.
+- `elsewhere`: the open part lies on a disk that this step does not have.
+  Usually it is another recorder's with the same fallback folder, and a later
+  step closes it.
+
+After the last of these steps the launch counts what is still open, in all
+these folders together, and prints
+`FREEMIXD_RECORDING_RECOVERY status=open count=N`, or nothing if there is
+none. So most `failed` ones are counted here too; one without a readable
+manifest is not. A recording that is being made now is not counted. An open
+file keeps what the crash left. If it has a whole fragment, it plays up to
+the last one.
+
+If a disk did not come up or came back read-only, mend that and start again
+with the same recording options. A disk that comes back with another device
+number, and a folder that was copied or restored, count as another disk:
+FreeMix does not close those files, whatever the options, and `status=open`
+stays.
 
 The file is a **fragmented** MOV: its pictures and sound lie in many short
 pieces, each with its own index. FFmpeg reads and decodes it whole. **No

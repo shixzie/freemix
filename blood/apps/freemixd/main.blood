@@ -720,7 +720,6 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
             return 1u8
         }
     }
-    report_open_recordings(options)
     report_continued(initial)
     initial.lighting = LightingTap { route: lighting.route, interval_ms: lighting.interval_ms }
     initial.visuals = move visuals.rack
@@ -736,6 +735,8 @@ priv fn serve_approved(options: DaemonRuntimeOptions, delivery: Delivery, relay:
             return 1
         }
     }
+    // Not earlier: `prepare_copies` has just mended the direct and the published recordings.
+    report_open_recordings(options)
     let (watch, job) = direct_split(copies)
     for plan in publisher_job.plans {
         watch.shown.push(plan.input)
