@@ -286,7 +286,11 @@ Unless a section says otherwise: no question is asked before an action, the gate
   Another input comes in from the beginning, and a channel that is set to cut meanwhile cuts.
 - **Steps:** scripts, cues, saved shortcuts and triggers, and the title desk's take and off,
   put an overlay on and off as `OverlayDesk` does: with the transition that the channel is
-  set up with, and its title plays in and out. A channel that nobody has set up cuts. An
+  set up with, and its title plays in and out. A channel that is set to cut, or that nobody
+  has set up, comes on at once, and goes off when its title has played out (300 ms in the
+  newsroom designs). Until then the channel is in use: a list "title off, wait one frame,
+  title on" puts the next title on another channel, with that channel's place and border.
+  Without the wait it keeps the channel. A title that is only playing out is brought back. An
   input that is on the channel already, or a channel that is off or going off already,
   leaves the step of a script, cue, shortcut or trigger nothing to do: nothing changes and
   the list goes on. A cue or shortcut that puts a title on names no channel: it uses the one

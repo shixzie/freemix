@@ -379,8 +379,7 @@ priv fn cue_saved_command(show: ShowState, action: freemix.model.CueAction, targ
             .Ok(.TakeWithTransition { input: cue_bound(input, targets)?, kind: .Fade, duration_frames }),
         .TitleOn { input } => {
             let id = cue_bound(input, targets)?
-            // Where it is on, or still going off.
-            let shown = show.overlay_channel_of(id)
+            let shown = overlay_step_channel(show, id)
             .Ok(.TitleTake { input: id, channel: if shown is .Some(channel) { channel } else { cue_free_channel(show)? } })
         },
         .TitleOff { input } => .Ok(.TitleOffAir { input: cue_bound(input, targets)? }),

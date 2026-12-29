@@ -327,11 +327,8 @@ pub fn overlay_step(show: ShowState, command: EngineCommand) -> Result<Option<En
         },
         .TitleOffAir { input } => {
             let index = title_index_required(show, input)?
-            .Ok(if overlay_step_shows(show, input, show.titles[index].on_air_channel) is .Some(channel) {
-                overlay_step_off(show, channel, command)
-            } else {
-                .None
-            })
+            let .Some(channel) = overlay_step_shows(show, input, show.titles[index].on_air_channel) else { return .Ok(.None) }
+            .Ok(overlay_step_off(show, channel, command))
         }
         _ => .Ok(.Some(command.clone())),
     }
@@ -350,10 +347,29 @@ priv fn overlay_step_shows(show: ShowState, input: freemix.types.InputId, first:
     found
 }
 
+/// The channel for a title step that names none: where the title is on, else where it is still going off.
+priv fn overlay_step_channel(show: ShowState, input: freemix.types.InputId) -> Option<u8> {
+    let first: Option<u8> = if show.title_by_input(input) is .Some(title) { title.on_air_channel } else { .None }
+    if overlay_step_shows(show, input, first) is .Some(channel) { return .Some(channel) }
+    show.overlay_channel_of(input)
+}
+
+/// For a title that is on `channel` and plays out there by itself (`TitleAnimate`), after which the channel goes off: what
+/// brings it back. None if there is nothing to bring back.
+priv fn overlay_step_back(show: ShowState, channel: u8, input: freemix.types.InputId) -> Option<EngineCommand> {
+    let .Some(title) = show.title_by_input(input) else { return .None }
+    if title.on_air_channel != .Some(channel) || title.runtime.playback.state != .Out { return .None }
+    // Without a way in there is nothing to play back, and the title is whole at once.
+    if title.runtime.playback.in_duration_ms == 0 { return .Some(.TitleTake { input, channel }) }
+    .Some(.TitleAnimate { input, out: false })
+}
+
 priv fn overlay_step_on(show: ShowState, channel: u8, input: freemix.types.InputId, command: EngineCommand)
     -> Result<Option<EngineCommand>, freemix.command.Rejection> {
     check_input_open(show, input)?
-    if show.switcher.overlay_channel(channel) is .Some(ch) && ch.source == .Some(input) && overlay_desk_wanted(ch) { return .Ok(.None) }
+    if show.switcher.overlay_channel(channel) is .Some(ch) && ch.source == .Some(input) && overlay_desk_wanted(ch) {
+        return .Ok(overlay_step_back(show, channel, input))
+    }
     // A step names an input and not what was seen of it.
     let generation: u64 = if show.input_by_id(input) is .Some(row) { row.generation } else { 0 }
     .Ok(.Some(overlay_step_desk(show, channel, .Take { source: OverlayDeskSource { input, generation }, cut: false }, command)))
