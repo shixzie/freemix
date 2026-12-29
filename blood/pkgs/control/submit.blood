@@ -478,7 +478,9 @@ pub fn control_submit_at(
 /// finishes on another frame.
 priv fn submit_sender_plan(mut core: ControlCore, caller: freemix.ingress.CallerContext, intent: Submission, plan: ControlCommandPlan, now_ms: u64)
     -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } fails { freemix.ingress.AuthorityError } {
-    let sent = try submit_plan(mut core, intent, plan, now_ms)
+    let signed = intent.clone()
+    signed.sender = .Some(bar_sender(caller))
+    let sent = try submit_plan(mut core, signed, plan, now_ms)
     flight_of(mut core, intent.idempotency_key, plan_sender(caller))
     let answer = sent?
     if answer is .Accepted { .. } { grant_to_sender(mut core, plan_sender(caller)) }
@@ -620,6 +622,8 @@ priv struct Submission {
     origin: Origin
     actor: Option<freemix.protocol.Actor> = .None
     web: bool = false
+    /// Who may still have a hand on a T-bar after this.
+    sender: Option<BarSender> = .None
 }
 
 /// None unless the key has this caller's own scope. A key of another form

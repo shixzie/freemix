@@ -11167,6 +11167,10 @@ msgctxt "web.b8881c8a2f9d"
 msgid "T-bar stuck: finish or cancel it"
 msgstr "ذراع T-bar عالق: أكمله أو ألغِه"
 
+msgctxt "web.1c2238cbc561"
+msgid "T-bar left: finish or cancel it"
+msgstr "ذراع T-bar متروك: أكمله أو ألغِه"
+
 msgctxt "web.7c904dd1c62d"
 msgid "Sound does not get through"
 msgstr "الصوت لا يصل"
@@ -11646,6 +11650,10 @@ msgstr "إطارات مفقودة في تسجيل"
 msgctxt "studio.b8881c8a2f9d"
 msgid "T-bar stuck: finish or cancel it"
 msgstr "ذراع T-bar عالق: أكمله أو ألغِه"
+
+msgctxt "studio.1c2238cbc561"
+msgid "T-bar left: finish or cancel it"
+msgstr "ذراع T-bar متروك: أكمله أو ألغِه"
 
 msgctxt "studio.b00c482612f4"
 msgid "Presses on control surfaces not carried out"

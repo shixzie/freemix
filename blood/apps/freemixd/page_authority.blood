@@ -45,6 +45,7 @@ priv layer PageAuthority: freemix.ingress.Authority needs { freemix.ingress.Auth
         freemix.ingress.Authority.outcome(caller, cmd, last)?
     }
     fn takes(count: u64) -> bool { freemix.ingress.Authority.takes(count) }
+    fn heard(callers: Vec<freemix.ingress.CallerContext>) { freemix.ingress.Authority.heard(callers) }
     fn follow(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, after: str)
         -> Option<freemix.protocol.CommandResult> fails { freemix.ingress.AuthorityError } {
         freemix.ingress.Authority.follow(caller, cmd, after)?

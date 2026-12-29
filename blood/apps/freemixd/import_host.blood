@@ -14,6 +14,7 @@ priv layer ImportDesk(files: Vec<ImportFile>): freemix.server.ImportHost, freemi
         DaemonMaintenance.show_outcome(caller, cmd, last)?
     }
     fn takes(count: u64) -> bool { DaemonMaintenance.show_takes(count) }
+    fn heard(callers: Vec<freemix.ingress.CallerContext>) { DaemonMaintenance.show_heard(callers) }
     fn follow(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, after: str)
         -> Option<freemix.protocol.CommandResult> fails { freemix.ingress.AuthorityError } {
         if import_guard(caller, cmd) is .Some(refusal) { return .Some(refusal) }
