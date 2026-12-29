@@ -4,7 +4,7 @@ namespace freemixd_main
 //
 //   assets/social/<key>.png      a picture of a decided message, by content
 //   assets/social/desk.private   the messages, who is blocked, what is on air
-//   assets/social/desk.damaged   one of those that could not be read; each start tries it again
+//   assets/social/desk.damaged   one of those that did not read, or that its checker failed on; each start tries it again
 //   assets/social/desk.taken-in  one of those, after its blocks were added to `desk.private`
 //
 // Both hold what strangers wrote, so only the owner may read them. One worker
@@ -92,7 +92,7 @@ priv fn social_store_guilty(fault: freemix.vetting.VetFault, base: freemix.socia
 /// A file that its checker fails on at every start would stop all saving for good. Aside it loses nothing: each start tries it
 /// again, and takes its blocks as soon as it passes.
 priv fn social_store_unjudged(folder: str, base: freemix.social.ModerationDesk, why: SocialUnread) -> SocialStoreError needs { std.sys.Fs, Vetting } {
-    if why is .Check(fault) && social_store_guilty(fault, base) { return social_store_aside(folder) }
+    if why is .Check(fault) && social_store_guilty(fault, base) { return social_store_aside(folder, why) }
     SocialStoreError.Unjudged { why }
 }
 
@@ -103,7 +103,7 @@ priv fn load_social_store(root: str, base: freemix.social.ModerationDesk) -> Opt
     let path = freemix.persistence.join_path(folder, SOCIAL_STORE_DESK)
     let found = social_store_text(path) catch { why => fail social_store_unjudged(folder, base, why) }
     let .Some(text) = found else { return .None }
-    let archive = freemix.social.SocialArchive.from_document(text, base) catch { _ => fail social_store_aside(folder) }
+    let archive = freemix.social.SocialArchive.from_document(text, base) catch { _ => fail social_store_aside(folder, .SetAside) }
     .Some(social_store_pictures(folder, archive))
 }
 
@@ -153,8 +153,8 @@ priv fn social_store_pictures(folder: str, archive: freemix.social.SocialArchive
 
 @derive(Eq, Show)
 priv enum SocialStoreError {
-    /// It is bad, and has the name `name` now.
-    SetAside { name: str }
+    /// It has the name `name` now. Only with `SocialUnread.SetAside` is it known to be bad.
+    SetAside { name: str, why: SocialUnread }
     /// It is still in its place.
     Unjudged { why: SocialUnread }
 }
@@ -196,8 +196,10 @@ priv fn social_store_rename(folder: str, from: str, stem: str) -> Option<str> ne
     .None
 }
 
-priv fn social_store_aside(folder: str) -> SocialStoreError needs { std.sys.Fs } {
-    if social_store_rename(folder, SOCIAL_STORE_DESK, SOCIAL_STORE_BAD_DESK) is .Some(name) { .SetAside { name } } else { .Unjudged { why: .Stuck } }
+priv fn social_store_aside(folder: str, why: SocialUnread) -> SocialStoreError needs { std.sys.Fs } {
+    if social_store_rename(folder, SOCIAL_STORE_DESK, SOCIAL_STORE_BAD_DESK) is .Some(name) { return .SetAside { name, why } }
+    // A checker's fault stays what it is. It does not make the file a damaged one.
+    .Unjudged { why: if why == SocialUnread.SetAside { SocialUnread.Stuck } else { why } }
 }
 
 /// Pictures first, then the desk that names them, then the files that no
@@ -269,10 +271,10 @@ priv fn social_store_lane(root: str, had: Option<Vec<str>>) needs { SocialDesk, 
 priv fn resume_social(root: str, launch: SocialLaunch) -> Option<Vec<str>> needs { Vetting, SocialDesk, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let fresh: str = ""
     let kept: Option<SocialKept> = load_social_store(root, launch.desk) catch {
-        SocialStoreError.SetAside { name } => {
+        SocialStoreError.SetAside { name, why } => {
             fresh = name.clone()
-            SocialDesk.not_loaded(.SetAside, name, true)
-            std.sys.Stdio.eprintln("freemixd: social: the saved messages are damaged and were set aside as ${SOCIAL_STORE_FOLDER}/${name}; the show runs without them and without the list of blocked people. Repair the file where it lies, and the next start takes its blocks into the new list; ${SOCIAL_CUT_WORDS}")
+            SocialDesk.not_loaded(why, name, true)
+            std.sys.Stdio.eprintln(social_aside_line(why, name))
             Option<SocialKept>.None
         },
         SocialStoreError.Unjudged { why } => {

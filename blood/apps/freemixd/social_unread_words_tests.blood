@@ -21,6 +21,7 @@ test "guidance web: the moderation page explains itself while the list of blocke
             sources: [], title: "attached", offset: 0, waiting: 1, pending: [waiting], approved: [], blocked: [], moderate: true, produce,
             not_loaded: .Some(SocialNotLoaded { code: "damaged", reason: "x", file: "assets/social/<b>", saving, title_unknown: true })
             blocks_taken: .Some(SocialBlocksTaken { count: 2, file: "assets/social/<b>" })
+            list_changed: .Some(SocialListChanged { file: "assets/social/<b>", lines: 1, saved_lines: 2 })
         }
         for spanish in [false, true] {
             let page = freemix.catalog.catalog_unmark(social_shell(social_page(view, "k", false), false), spanish)

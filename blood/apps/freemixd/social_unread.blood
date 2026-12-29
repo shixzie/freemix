@@ -15,7 +15,7 @@ pub enum SocialUnread {
     Unreadable
     /// It is damaged and still has its name.
     Stuck
-    /// It is damaged and lies beside the list in use.
+    /// It does not read and lies beside the list in use.
     SetAside
     /// It reads, but the list in use could not be saved with its blocks.
     NotSaved
@@ -48,6 +48,23 @@ pub fn SocialUnread.code(why: SocialUnread) -> str {
         .Stuck => "damaged",
         .SetAside => "set_aside",
         .NotSaved => "not_saved",
+    }
+}
+
+/// What to do about a file that lies beside the list in use. A checker without a verdict has found no fault in it, and whoever
+/// repairs a good list by hand can only lose blocks.
+priv fn social_older_advice(why: SocialUnread) -> str {
+    match why {
+        .Check(_) => "The file may be fine: leave it as it is. Each start checks it again and, once it passes, takes its blocks into the list in use",
+        _ => "Repair the file where it lies, and the next start takes its blocks into the list in use",
+    }
+}
+
+/// For the log of the start that set the last run's list aside as `leaf`.
+priv fn social_aside_line(why: SocialUnread, leaf: str) -> str {
+    match why {
+        .Check(fault) => "freemixd: social: the saved messages and the list of blocked people were not loaded: ${fault.message()}. The file is called ${SOCIAL_STORE_FOLDER}/${leaf} now and is unchanged; the show runs without them and without the list of blocked people, and saves in a new list. ${social_older_advice(why)}",
+        _ => "freemixd: social: the saved messages are damaged and were set aside as ${SOCIAL_STORE_FOLDER}/${leaf}; the show runs without them and without the list of blocked people. Repair the file where it lies, and the next start takes its blocks into the new list; ${SOCIAL_CUT_WORDS}",
     }
 }
 
@@ -128,6 +145,14 @@ priv fn social_changed_notice(view: SocialView, csrf: str) -> str {
     "<p role='alert'><strong>${social_tr("A saved list of blocked authors was not as FreeMix had saved it.", "Una lista guardada de autores bloqueados no estaba como FreeMix la había guardado.")}</strong> <bdi>${social_esc(found.file)}</bdi></p><p>${social_tr("Somebody changed the file, or it was damaged. An author who should be blocked may not be, the wrong one may be, and old messages may appear again. Look at the author before you approve a message.", "Alguien cambió el archivo o está dañado. Puede que un autor que debería estar bloqueado no lo esté, que lo esté el equivocado y que vuelvan a aparecer mensajes antiguos. Fíjate en el autor antes de aprobar un mensaje.")}${check}</p>${confirm}"
 }
 
+/// What to do about a file beside the list in use, for people: `social_older_advice` in their words.
+priv fn social_aside_words(code: str) -> str {
+    if code.starts_with("checker_") {
+        return social_tr("Messages and authors you block now are saved in a new list. The file may be fine, so leave it as it is. Each start of FreeMix checks it again and, once it passes, adds its blocks to the new list. If you move the file away, its blocks are given up.", "Los mensajes y los autores que bloquees ahora se guardan en una lista nueva. Puede que el archivo esté bien, así que déjalo como está. Cada inicio de FreeMix lo comprueba de nuevo y, cuando pase, añade sus bloqueos a la lista nueva. Si mueves el archivo a otro sitio, renuncias a sus bloqueos.")
+    }
+    social_tr("Messages and authors you block now are saved in a new list. Repair the file where it lies. The next start of FreeMix then adds its blocks to the new list. If you move the file away, its blocks are given up.", "Los mensajes y los autores que bloquees ahora se guardan en una lista nueva. Repara el archivo donde está. El próximo inicio de FreeMix añadirá sus bloqueos a la lista nueva. Si mueves el archivo a otro sitio, renuncias a sus bloqueos.")
+}
+
 /// At the top of the page, for everyone who may approve.
 priv fn social_unread_notice(view: SocialView, csrf: str) -> str {
     let out: str = social_changed_notice(view, csrf)
@@ -146,7 +171,7 @@ priv fn social_unread_notice(view: SocialView, csrf: str) -> str {
     out.push("<p>${social_tr("Nobody on that list is blocked. Look at the author before you approve a message.", "Nadie de esa lista está bloqueado. Fíjate en el autor antes de aprobar un mensaje.")}</p>")
     out.push("<p>${social_tr("Messages that were rejected or hidden before may wait here again, because that was noted in the file that was not loaded.", "Los mensajes que se rechazaron u ocultaron antes pueden volver a la espera, porque eso constaba en el archivo que no se cargó.")}</p>")
     if lost.saving {
-        out.push("<p>${social_tr("Messages and authors you block now are saved in a new list. Repair the file where it lies. The next start of FreeMix then adds its blocks to the new list. If you move the file away, its blocks are given up.", "Los mensajes y los autores que bloquees ahora se guardan en una lista nueva. Repara el archivo donde está. El próximo inicio de FreeMix añadirá sus bloqueos a la lista nueva. Si mueves el archivo a otro sitio, renuncias a sus bloqueos.")}</p>")
+        out.push("<p>${social_aside_words(lost.code)}</p>")
     } else {
         out.push("<p>${social_tr("No messages are saved, and authors you block now are forgotten at the next start. Start FreeMix again to load the list. If that does not help, repair the file where it lies. If you move it away, a new list begins and its blocks are given up.", "No se guarda ningún mensaje, y los autores que bloquees ahora se olvidan en el próximo inicio. Inicia FreeMix de nuevo para cargar la lista. Si no sirve, repara el archivo donde está. Si lo mueves a otro sitio, empieza una lista nueva y renuncias a sus bloqueos.")}</p>")
     }

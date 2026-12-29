@@ -55,7 +55,7 @@ priv fn social_store_join(root: str, base: freemix.social.ModerationDesk, fresh:
             .Err(why) => {
                 if !told { SocialDesk.not_loaded(why, name, false) }
                 told = true
-                std.sys.Stdio.eprintln("freemixd: social: nobody on the older list of blocked people in ${SOCIAL_STORE_FOLDER}/${name} is blocked: ${why.message()}. Repair the file where it lies, and the next start takes its blocks into the list in use")
+                std.sys.Stdio.eprintln("freemixd: social: nobody on the older list of blocked people in ${SOCIAL_STORE_FOLDER}/${name} is blocked: ${why.message()}. ${social_older_advice(why)}")
                 if why is .Check(fault) && fault != .Crashed {
                     slow += 1
                     if slow == SOCIAL_JOIN_SLOW { break }

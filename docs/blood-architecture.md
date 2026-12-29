@@ -371,15 +371,18 @@ warns on the page and in the log until somebody confirms the blocked authors the
 
 `freemix-social 1` alone is a good first line too and stays one: whoever writes a list by hand
 need not count, and refusing it would unblock everybody on the lists of before. Nothing is
-checked then.
+checked then. So the count is no protection: whoever can write this file, which takes the
+account FreeMix runs in, can delete their own lines, write the short first line and be
+unblocked without a word.
 
 A FreeMix from before this line sets such a list aside and blocks nobody on it. Before you go
 back to one, stop the daemon, make the first line `freemix-social 1` and delete a line
 `changed`. A release that does not know the `author` lines either needs them deleted too.
 
 A file that does not read, or on which its checker fails although an empty list passes,
-is set aside as `desk.damaged`; once it is repaired there, the next start adds its blocks to
-the list in use and renames it to `desk.taken-in`.
+is set aside as `desk.damaged`. In the second case the name says too much, for nobody has found
+a fault in the file: leave it as it is. Each start tries it again; once it reads, or was
+repaired there, its blocks join the list in use and it is called `desk.taken-in`.
 
 ### 5.3 A tick of the show
 

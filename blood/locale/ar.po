@@ -5923,6 +5923,10 @@ msgctxt "web.b21629465c4c"
 msgid "A file with older messages and blocked authors was not loaded."
 msgstr "لم يُحمَّل ملف فيه رسائل وكتّاب محظورون من قبل."
 
+msgctxt "web.a22d06b640d4"
+msgid "Messages and authors you block now are saved in a new list. The file may be fine, so leave it as it is. Each start of FreeMix checks it again and, once it passes, adds its blocks to the new list. If you move the file away, its blocks are given up."
+msgstr "تُحفظ الرسائل والكتّاب الذين تحظرهم الآن في قائمة جديدة. قد يكون الملف سليمًا، فاتركه كما هو. يفحصه FreeMix من جديد عند كل تشغيل، وعندما يجتاز الفحص يضيف عمليات الحظر التي فيه إلى القائمة الجديدة. إن نقلت الملف إلى مكان آخر فستفقد عمليات الحظر التي فيه."
+
 msgctxt "web.670e5ca72174"
 msgid "Messages and authors you block now are saved in a new list. Repair the file where it lies. The next start of FreeMix then adds its blocks to the new list. If you move the file away, its blocks are given up."
 msgstr "تُحفظ الرسائل والكتّاب الذين تحظرهم الآن في قائمة جديدة. أصلح الملف في مكانه، وعندها يضيف التشغيل التالي لـ FreeMix عمليات الحظر التي فيه إلى القائمة الجديدة. إن نقلت الملف إلى مكان آخر فستفقد عمليات الحظر التي فيه."

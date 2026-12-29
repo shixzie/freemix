@@ -179,7 +179,7 @@ test "social pictures: damaged files are refused, and a desk that cannot be read
         let rows: Vec<(Vec<u8>, str)> = [(cut.clone(), "desk.damaged"), (std.bytes.of_str("freemix-social 9\n").view_of().to_vec(), "desk.damaged-2"), (none, "desk.damaged-3")]
         for (bad, aside) in rows {
             freemix.persistence.replace_private(desk, bad.view_of())?
-            assert (try load_social_store(SST_ROOT, launch.desk)) is .Err(.SetAside { name }) && name == aside && !std.sys.Fs.exists(desk)?
+            assert (try load_social_store(SST_ROOT, launch.desk)) is .Err(.SetAside { name, why }) && name == aside && why == SocialUnread.SetAside && !std.sys.Fs.exists(desk)?
             assert std.sys.Fs.read(freemix.persistence.join_path(folder, aside))? == bad
             assert load_social_store(SST_ROOT, launch.desk)? is .None
         }

@@ -111,14 +111,22 @@ test "social list: an older file with other characters gives its blocks, and is 
 test "social list: a file on which its checker fails at every start stops no saving, and gives its blocks once it passes" {
     let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
     for fault in [freemix.vetting.VetFault.Crashed, .TooSlow] {
-        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture } {
             let good = slt_saved(launch)?
             for turn in 0..2u64 {
                 provide { SuStuck(SLT_OLD, fault), SocialDesk.Live(launch) } {
                     let stored = resume_social(SST_ROOT, launch).get()?
                     SocialDesk.open(1_900_000_060_000 + turn * 60_000, 0)
                     let seen = SocialDesk.view(social_caller(.Graphics), 0, 50)?
-                    assert seen.not_loaded is .Some(lost) && lost.saving && lost.file == "assets/social/desk.damaged" && lost.code == if turn == 0 { "set_aside" } else { fault.code() }
+                    assert seen.not_loaded is .Some(lost) && lost.saving && lost.file == "assets/social/desk.damaged" && lost.code == fault.code()
+                    // Nobody has found a fault in the file, so nobody is sent to repair it: not at the start that moves it either.
+                    let (en, es) = (su_page(.Graphics, false)?, su_page(.Graphics, true)?)
+                    assert en.contains(if fault == .Crashed { "The check of the file ended without a result." } else { "The check of the file took too long." })
+                    assert en.contains("The file may be fine, so leave it as it is.") && es.contains("Puede que el archivo esté bien, así que déjalo como está.")
+                    assert !en.contains("The file is damaged") && !en.contains("Repair the file") && !en.contains("Adding only the line break")
+                    let said = std.sys.Stdio.CaptureControl.stderr_text()?
+                    assert su_count(said, "${fault.message()}. ") == turn + 1 && su_count(said, "The file may be fine: leave it as it is.") == turn + 1
+                    assert !said.contains("damaged and were set aside") && !said.contains("Repair the file")
                     // Whom the run before blocked is still blocked.
                     assert seen.blocked.len() == turn
                     SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("b${turn}", "", "")] }, 100)

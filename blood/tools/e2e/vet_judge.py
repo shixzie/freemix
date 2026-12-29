@@ -771,9 +771,11 @@ def starting():
     lost = (d.get("/v1/social/desk", d.operator) or {}).get("not_loaded") or {}
     # A machine with no time to spare may have ended the check first. That says nothing about the file, and it stays.
     starved = lost.get("code") == "checker_starved"
-    told = "the saved messages and the list of blocked people were not loaded: " if starved else "the saved messages are damaged and were set aside as assets/social/desk.damaged"
-    check(told in d.said(), "saved messages: the log tells: %s" % d.said()[-400:])
-    check(starved or lost.get("code") == "set_aside", "saved messages: the desk's API tells why the list of blocked authors is not loaded: %s" % lost)
+    if starved: print("   NOT SHOWN: the check of the saved messages got too little processor time, so nothing here proves that a slow file is set aside")
+    told = "the saved messages and the list of blocked people were not loaded: "
+    check(told in d.said() and "are damaged" not in d.said(), "saved messages: the log tells, and does not blame the file: %s" % d.said()[-400:])
+    check(starved or "The file is called assets/social/desk.damaged now" in d.said(), "saved messages: the log tells its new name: %s" % d.said()[-400:])
+    check(starved or lost.get("code") == "checker_too_slow", "saved messages: the desk's API tells why the list of blocked authors is not loaded: %s" % lost)
     check(lost.get("saving") is not starved and lost.get("file") == "assets/social/desk." + ("private" if starved else "damaged"),
           "saved messages: a file that is slow by itself stops no saving: %s" % lost)
     said = [l for l in d.said().splitlines() if "language file" in l and SAID in l]
