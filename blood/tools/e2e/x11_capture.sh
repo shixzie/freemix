@@ -65,6 +65,41 @@ record() { # NAME ARGS...
     CODE=0; "$PROBE" x11 "$kind" "$what" "$count" "$limit" "$FM_WORK/$name" "$@" >"$FM_WORK/$name.jsonl" 2>"$FM_WORK/$name.err" || CODE=$?
 }
 
+wait_crop() { # FILE WIDTH HEIGHT: until the newest picture was cut from an area of this size
+    n=0
+    until grep '"kind":"frame"' "$1" 2>/dev/null | tail -n 1 | grep -q "\"area_width\":$2,\"area_height\":$3,"; do n=$((n + 1)); [ $n -lt 200 ] || { tail -n 5 "$1" >&2; fail "no picture from an area of $2x$3"; }; sleep 0.1; done
+}
+
+# A crop is chosen to keep the rest of a window from being seen, so here every picture counts, from the first one on. The crop
+# lies in the yellow quarter: 240,180 with 60x40. A smaller window cuts it to 30x30, a larger one gives all of it back, and the
+# quarter is under it each time. Black is allowed after the first picture: it is the edge around the smaller part, and the
+# window's own ground until its program has drawn again. Red, green, blue and the desktop are what must not be seen.
+only_its_part() { # NAME WHAT
+    mkdir -p "$FM_WORK/$1"
+    "$PROBE" x11 window "Quad A" 100000 60000 "$FM_WORK/$1" 60x40 bare 240,180,60,40 >"$FM_WORK/$1.jsonl" 2>"$FM_WORK/$1.err" & P=$!; PIDS="$PIDS $P"
+    wait_line "$FM_WORK/$1.jsonl" '"index":5,'
+    quad size 270 210
+    wait_crop "$FM_WORK/$1.jsonl" 30 30
+    quad size 400 300
+    wait_crop "$FM_WORK/$1.jsonl" 60 40
+    sleep 1
+    kill "$P" 2>/dev/null || true; wait "$P" 2>/dev/null || true
+    n=0
+    while pgrep -f "x11grab.*$DISPLAY" >/dev/null || pgrep -f "freemix-desktop x11 $DISPLAY" >/dev/null; do n=$((n + 1)); [ $n -lt 50 ] || fail "a capture child is left"; sleep 0.1; done
+    quad size 320 240
+    judge "$2" "
+f = frames(lines(W + '/$1.jsonl')); sizes = []
+for x in f:
+    s = (x['area_width'], x['area_height'])
+    if not sizes or sizes[-1] != s: sizes.append(s)
+seen = [set(at(p, x, y) for y in range(40) for x in range(60)) for p in (ppm(x['file']) for x in f)]
+print('  ', len(f), 'pictures', sizes, 'black in', sum((0, 0, 0) in s for s in seen))
+wrong = [(f[i]['index'], sorted(s - {YELLOW, (0, 0, 0)})[:4]) for i, s in enumerate(seen) if s - {YELLOW, (0, 0, 0)}]
+assert not wrong, ('colours from outside the crop', wrong[:5])
+assert seen[0] == {YELLOW} and seen[-1] == {YELLOW}, (seen[0], seen[-1])
+assert sizes == [(60, 40), (30, 30), (60, 40)], sizes"
+}
+
 start_x 71
 xterm -geometry 40x10+450+330 -T "Term B" -e sleep 600 & PIDS="$PIDS $!"
 sleep 1.5
@@ -103,6 +138,8 @@ record windowcrop window "Quad A" 1 15000 40x20 bare 150,110,40,20
 judge "a window crop counts from the window's corner" "
 f = frames(lines(W + '/windowcrop.jsonl'))[0]; p = ppm(f['file'])
 assert at(p, 9, 9) == RED and at(p, 10, 9) == GREEN and at(p, 9, 10) == BLUE and at(p, 10, 10) == YELLOW"
+
+only_its_part cropped "no picture of a cropped window holds anything from outside the crop, over two changes of its size"
 
 quad warp 180 140
 record with window "Quad A" 2 15000 320x240 cursor
@@ -171,6 +208,7 @@ assert ppm(frames(lines(W + '/plaincrop.jsonl'))[-1]['file']) == ppm(frames(line
 a = ppm(frames(lines(W + '/plainwith.jsonl'))[-1]['file']); b = ppm(frames(lines(W + '/with.jsonl'))[-1]['file']); c = ppm(frames(lines(W + '/without.jsonl'))[-1]['file'])
 d = differing(a, b); print('   pointer pixels', len(differing(a, c)), 'of which differ by blending', len(d))
 assert set(differing(a, c)) == set(differing(b, c)) and all(abs(p - q) <= 2 for x, y in d for p, q in zip(at(a, x, y), at(b, x, y)))"
+only_its_part plaincropped "and none of the plain GetImage path does"
 XAUTHORITY=/nonexistent "$FM_BIN/freemix-desktop" x11 :72 root 64x48 5 bare 0,0,64,48 >"$FM_WORK/nocookie.raw" 2>"$FM_WORK/nocookie.err" && fail "no cookie was needed"
 grep -q 'Permission denied' "$FM_WORK/nocookie.err" && [ ! -s "$FM_WORK/nocookie.raw" ] || { cat "$FM_WORK/nocookie.err" >&2; fail "without the cookie"; }
 pass "without the server's cookie the capture is refused as not permitted"
