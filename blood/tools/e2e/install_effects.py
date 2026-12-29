@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from program_film import whole_film
 
 W, H = 320, 180
 SCENE = 45
@@ -86,4 +87,4 @@ def judge(want, path):
 
 if __name__ == "__main__":
     if sys.argv[1] == "show": show(sys.argv[2])
-    else: sys.exit(0 if judge(sys.argv[1], sys.argv[2]) else 1)
+    else: sys.exit(0 if judge(sys.argv[1], whole_film(sys.argv[2])) else 1)

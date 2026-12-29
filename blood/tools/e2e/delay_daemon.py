@@ -1,6 +1,7 @@
 """The cases of delay_daemon.sh. Every picture of the movie and of the stream says which one it is, and a beep starts at 0.25 s of
 each second of both (schedule_media.py), so a recording of Program tells how late a picture is and whether its sound came along."""
 import json, os, re, subprocess, sys, time
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
@@ -135,7 +136,7 @@ def exact():
     check("nothing was missed", lane["underruns"] == lane["refused"] == lane["skipped"] == 0, {k: lane[k] for k in ("underruns", "refused", "skipped", "repeats", "silent")})
     d.end()
 
-    got = read_pictures(d.record)
+    got = read_pictures(whole_film(d.record))
     rows = steady(got, 9)
     note("%d pictures; steady stretches (index, count, late): %s" % (len(got), rows))
     start = rows[0][2]
@@ -182,7 +183,7 @@ def network():
         time.sleep(3)
         lane = d.lane()
         d.end()
-        got = read_pictures(d.record)
+        got = read_pictures(whole_film(d.record))
         rows = steady(got, 12, 60)
         note("stream: %d pictures, stretches %s; repeats=%d silent=%d" % (len(got), rows, lane["repeats"], lane["silent"]))
         longest = [max((r for r in rows if lo <= r[2] - rows[0][2] <= hi), key=lambda r: r[1], default=None) for lo, hi in ((-10, 10), (140, 160))]

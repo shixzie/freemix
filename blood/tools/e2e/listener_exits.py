@@ -1,5 +1,7 @@
 """The runs behind listener_exits.sh. Linux only: it reads /proc."""
 import base64, glob, json, os, secrets, signal, socket, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # started with -I or -P
+from program_film import whole_film
 
 DAEMON, WORK, RUNS = sys.argv[1], sys.argv[2], int(sys.argv[3])
 TOKEN = secrets.token_hex(32)
@@ -149,7 +151,7 @@ def run(case, number):
     if left:
         bad.append("children left: %s" % left)
     if recording:
-        r = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", d + "/a.mp4"], capture_output=True, text=True)
+        r = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", whole_film(d + "/a.mp4")], capture_output=True, text=True)
         if r.returncode or r.stderr.strip() or not r.stdout.strip():
             bad.append("the recording is not whole: %s" % r.stderr[:200])
     if taken:

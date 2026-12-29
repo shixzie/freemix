@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
+from program_film import whole_film
 
 from schedule_media import header_cells, read_header
 
@@ -227,7 +228,7 @@ def exercise(size):
             d.agent("scenes.setAppearance", dict(scene=str(SCENE), layer=str(n), enabled=True, opacity=254), "edit")
             stages.append(observe(d, n, size))
         d.stop()
-        count = recording(path, size, stages)
+        count = recording(whole_film(path), size, stages)
         profile = "1080p60 operator proof" if size == FULL else "384x216 quick check only"
         print(f"PASS {profile}, {count} Program frames, 4 → 5 → 6 independent HAP Alpha layers, "
               f"forecast before sixth layer {stages[1].estimate or 'unavailable'}")

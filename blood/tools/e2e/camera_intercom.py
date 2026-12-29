@@ -3,6 +3,7 @@ With FM_WITHOUT_OMT there is no camera A: nobody comes from its place, and what 
 import copy, math, types
 from omt_show import *
 from intercom_daemon import Operator, tone
+from program_film import whole_film
 
 OPERATOR_HZ, A_HZ, B_HZ = 900, 250, 620   # FFmpeg makes B 3 dB softer when it doubles the one channel; the reference sends 250 Hz on the left and 500 Hz on the right
 FF = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error"]
@@ -125,7 +126,7 @@ def one(turn):
     for p in (a, b, back):
         if p:
             p.stop()
-    raw = subprocess.run(FF + ["-i", air, "-map", "0:a:0", "-f", "f32le", "-ac", "2", "-ar", "48000", "-"], capture_output=True).stdout
+    raw = subprocess.run(FF + ["-i", whole_film(air), "-map", "0:a:0", "-f", "f32le", "-ac", "2", "-ar", "48000", "-"], capture_output=True).stdout
     top = max(map(abs, memoryview(raw[:len(raw) // 4 * 4]).cast("f")), default=1.0)
     # Every look above waits 2.5 s: five of them, and with camera A one more and twenty seconds of its watching.
     check("nothing of all this was on air", len(raw) > (30 if OMT else 12.5) * 384000 and top < 0.0001, "%.6f at most in %d s" % (top, len(raw) // 384000))

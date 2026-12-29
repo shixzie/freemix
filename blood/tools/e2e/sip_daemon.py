@@ -1,5 +1,6 @@
 """Telephones in the real show: baresip and linphonec call freemixd, are answered, are heard on Program and hear it. See sip_daemon.sh."""
 import http.client, math, random, socket, ssl, sys
+from program_film import whole_film
 sys.argv, wanted = sys.argv[:1], sys.argv[1:]
 import sip_lib as S
 from sip_lib import Baresip, Kamailio, Link, Linphone, db, level, pitch, steady, until
@@ -101,7 +102,7 @@ class Desk(Studio):
     def finish(self):
         """What the recording holds."""
         self.cli("record", "stop", "--wait")
-        got = subprocess.run(["ffmpeg", "-v", "error", "-i", self.record, "-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", "48000", "-"], capture_output=True).stdout
+        got = subprocess.run(["ffmpeg", "-v", "error", "-i", whole_film(self.record), "-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", "48000", "-"], capture_output=True).stdout
         self.sound = [v / 32768 for (v,) in struct.iter_unpack("<h", got)]
 
     def heard(self, span, hz):

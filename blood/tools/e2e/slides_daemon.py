@@ -1,5 +1,6 @@
 """The cases of slides_daemon.sh. A picture's top band says which one it is (schedule_media.py); below it is one flat grey."""
 import json, os, re, socket, struct, subprocess, sys, time, zlib
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import hostile_wire
@@ -114,7 +115,7 @@ class Daemon(show.Daemon):
     def end(self):
         self.p.terminate()
         check("the daemon ends", self.p.wait(60) == 0, self.p.returncode)
-        return [p and p[0] << 12 | p[1] for p in read_pictures(self.record)]
+        return [p and p[0] << 12 | p[1] for p in read_pictures(whole_film(self.record))]
 
 
 def alone(pictures, frames):

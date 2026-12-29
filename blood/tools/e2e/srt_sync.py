@@ -1,5 +1,6 @@
 """The story of srt_sync.sh, with the publisher and the judge of rtmp_reconnect.py."""
 import bisect, json, os, secrets, signal, statistics, subprocess, sys, time
+from program_film import whole_film
 
 import data_daemon
 import replay_export as rx
@@ -102,7 +103,7 @@ def story(show):
 
 
 def film(show):
-    seen, sound = rx.pictures(FILM), rr.heard(FILM); rows, late = [], []
+    seen, sound = rx.pictures(whole_film(FILM)), rr.heard(FILM); rows, late = [], []
     for name, sender, begin, end in show.spans:
         at = [i for i in range(begin, min(end, len(seen))) if seen[i]]
         wrong = [seen[i] for i in at if not sender.owns(seen[i])]

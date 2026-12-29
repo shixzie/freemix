@@ -5,6 +5,7 @@ import json
 import shutil
 import time
 from pathlib import Path
+from program_film import whole_film
 
 from data_daemon import BIN, Daemon, Run, need, read, recorder
 from modulation_daemon import H, RATE, ROOT, SCENE, W, fixture, layers, levels
@@ -129,7 +130,7 @@ def center_rows(path):
 
 
 def check_pixels(out, first):
-    raw = center_rows(out / "visuals.mkv")
+    raw = center_rows(whole_film(out / "visuals.mkv"))
     wav, = out.glob("*.wav")
     pcm = array.array("f", read("ffmpeg", "-v", "error", "-i", wav, "-ac", "2", "-ar", str(RATE), "-f", "f32le", "-"))
     judge(raw, pcm, first)
@@ -249,7 +250,7 @@ def exercise_roles(plan):
     time.sleep(0.5)
     need(recorder(d) == first, "the switcher recording lost its origin")
     d.stop()
-    judge_roles(center_rows(video), first)
+    judge_roles(center_rows(whole_film(video)), first)
 
 
 def main():

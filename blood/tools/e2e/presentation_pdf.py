@@ -3,6 +3,7 @@
 FM_PDF_TOOLS names the tools that are here. What a page must look like is known from the colours that were put into it, so nothing but
 FFmpeg reads the pictures. FM_DECK_WRONG=page draws the third page in the colours of the fourth, and then the script must fail."""
 import glob, os, shutil, subprocess, time
+from program_film import film_parts
 
 import data_daemon
 from presentation_lib import *
@@ -105,8 +106,11 @@ def show():
 
     # Each picture of the recording is one of the eight pages or none; from page 1 on it must be one, and they must come in this order.
     names = {"%s %d" % (("old", "new")[deck], k + 1): areas(deck, k) for deck in (0, 1) for k in range(PAGES)}
-    seen, count, worst = [], 0, 0
-    for picture in pictures(film, "fps=20,"):
+    # A recorder that falls far behind goes on in a second file.
+    parts = film_parts(film)
+    seen, count, worst, black = [], 0, 0, 0
+    for picture in (one for part in parts for one in pictures(part, "fps=20,")):
+        if not seen: black += max(max(colour) for colour in picture) <= 24
         name, how = min(((n, off(picture, colours)) for n, colours in names.items()), key=lambda x: x[1])
         if how > 24:
             if seen: fail("Program shows something that is no page after %r (%d of 255 off the nearest, %s)" % (seen, how, name))
@@ -114,6 +118,7 @@ def show():
         count += 1; worst = max(worst, how)
         if seen[-1:] != [name]: seen.append(name)
     wanted = ["old 1", "old 2", "old 3", "old 4", "old 2", "new 2"]
+    print("info Program was black for %.1f s of the film before the first page, in %d file(s)" % (black / 20, len(parts)), flush=True)
     if seen != wanted: fail("Program shows %r, not %r" % (seen, wanted))
     passed("on Program in FFmpeg's recording the pages follow each other as turned, a changed file replaces the page on air without any other picture between, "
            "and a broken file changes nothing (%d pictures, at most %d of 255 off); it is told: %s" % (count, worst, now["notice"]))

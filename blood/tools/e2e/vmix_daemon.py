@@ -1,6 +1,8 @@
 """The runs behind vmix_daemon.sh. Usage: vmix_daemon.py COMPANION_DIST RUNS. An empty COMPANION_DIST leaves Companion out."""
 import collections, glob, json, os, re, secrets, signal, socket, subprocess, sys, threading, time, urllib.request
 import xml.etree.ElementTree as ET
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # started with -I or -P
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import vmix_client as vmix
@@ -264,7 +266,7 @@ def recorded(daemon):
 
     def whole():
         done = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v", "-show_entries", "stream=nb_read_packets,duration", "-of", "json",
-                               *glob.glob(daemon.dir + "/rec/*.mp4")[:1]], capture_output=True, text=True)
+                               whole_film(glob.glob(daemon.dir + "/rec/*.mp4")[0])], capture_output=True, text=True)
         return done.returncode == 0 and not done.stderr.strip() and json.loads(done.stdout)["streams"][0]
     movie = until("a whole recording", whole, 30)
     check(abs(float(movie["duration"]) - seconds) < 1.5, "the length of the recording", movie, seconds)

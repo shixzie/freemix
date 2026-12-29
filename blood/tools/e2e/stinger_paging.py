@@ -1,5 +1,6 @@
 """The cases of stinger_paging.sh."""
 import glob, json, os, secrets, signal, socket, subprocess, sys, time, urllib.request
+from program_film import whole_film
 
 BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
 DAEMON = f"{BIN}/freemixd"
@@ -249,7 +250,7 @@ def settled(d):
 def judge(d, takes):
     m = json.load(open(glob.glob(f"{d.dir}/rec/freemix-session-*.json")[0]))
     rec = next(f for f in m["files"] if f["file"].endswith("a.mp4"))
-    seen = read_recording(f"{d.dir}/rec/a.mp4")
+    seen = read_recording(whole_film(f"{d.dir}/rec/a.mp4"))
     # The manifest logs a Stinger on the frame where it switches the source.
     began = [s["at"] - rec["start"] - CUT for s in m["switches"] if s.get("effect")]
     check("the manifest has every take", len(began) == len(takes), f"{len(began)} of {len(takes)}, {len(seen)} pictures recorded")

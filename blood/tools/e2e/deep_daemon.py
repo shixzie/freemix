@@ -1,5 +1,7 @@
 """The runs behind deep_daemon.sh. Linux only."""
 import collections, glob, json, os, re, signal, socket, subprocess, sys, time, urllib.request
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # started with -I or -P
+from program_film import whole_film
 
 DAEMON, WORK, SECONDS = sys.argv[1], sys.argv[2], int(sys.argv[3])
 CPUS, CASES = sys.argv[4].split(), sys.argv[5:]
@@ -207,7 +209,7 @@ def run(w, h, fps, cpus):
     lost = re.findall(r"(recorder \d+): could not keep up: (\d+) pictures repeated, (\d+) of them silent, (\d+) ticks lost", text)
     probe = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=codec_name,pix_fmt,width,height", "-of", "json", d + "/rec/a.mp4"],
                                       capture_output=True, text=True).stdout or "{}").get("streams", [{}])[0]
-    files = [still(d + "/rec/" + n, fps * 2) for n in ("a.mp4", "wall.mp4")]
+    files = [still(whole_film(d + "/rec/" + n), fps * 2) for n in ("a.mp4", "wall.mp4")]
     cores = {k: (after[k][0] - before[k][0]) / length for k in after}
     linear = {k: v for k, v in (now.get("linear_video") or {}).items() if v}
     print("| %dx%d@%d | %d | %.1f | %.2f / %.2f | %s | %s | %.1f + %.1f + %.1f | %.0f + %.0f + %.0f, peak %.0f | %s %s | %s |" % (

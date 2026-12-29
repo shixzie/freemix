@@ -1,6 +1,7 @@
 """The scenarios of perf_show.py, one for each roadmap row. `shape` changes the project and the launch options before
 the daemon starts, `ready` waits for what must be loaded, `during` operates the show, `after` reads what is left."""
 import base64, glob, hashlib, http.client, json, os, re, socket, struct, subprocess, threading, time
+from program_film import film_fault
 
 import perf_media as media
 
@@ -352,6 +353,7 @@ def press_disk(show, stop):
 
 def second_file(show):
     show.remote("record", "stop", 2, "--wait", "--timeout-ms", "60000")
+    show.errors += [fault for fault in [film_fault(show.dir + "/second.mkv")] if fault]
     got = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v", "-show_entries", "stream=codec_name,width,height,nb_read_packets", "-of", "csv=p=0", show.dir + "/second.mkv"],
                          capture_output=True, text=True).stdout.strip()
     show.notes.append("second recording: " + got)

@@ -1,5 +1,6 @@
 """The case of replay_recorded.sh."""
 import json, os, sys, time
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
@@ -70,7 +71,7 @@ def heard(program, camera, start, first, frames):
 
 
 def judge(d):
-    files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): f"{d.dir}/rec/{f['file']}" for f in d.session()["files"]}
+    files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): whole_film(f"{d.dir}/rec/{f['file']}") for f in d.session()["files"]}
     live = [(i, n[1]) for i, n in enumerate(rx.file_numbers(files[CAM])) if n]
     seen = [(i, n[1]) for i, n in enumerate(rx.file_numbers(files["Program"])) if n and n[0] == CAM]
     shown = [n for _, n in seen]

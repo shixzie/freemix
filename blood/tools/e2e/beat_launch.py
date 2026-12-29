@@ -10,6 +10,7 @@ import socket
 import subprocess
 import threading
 import time
+from program_film import whole_film
 
 from data_daemon import BIN, Daemon, recorder
 
@@ -297,7 +298,7 @@ def crash(plan):
 
 def recorded_frames():
     # Use decoded pixels and PTS. No clock desk result counts as a picture.
-    raw = run("ffmpeg", "-nostdin", "-v", "error", "-i", RECORDING, "-map", "0:v:0",
+    raw = run("ffmpeg", "-nostdin", "-v", "error", "-i", whole_film(RECORDING), "-map", "0:v:0",
               "-fps_mode", "passthrough", "-vf", "crop=4:4,scale=1:1,format=rgb24", "-f", "rawvideo", "-", timeout=180)
     rgb = list(zip(raw[0::3], raw[1::3], raw[2::3]))
     pts = run("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pts_time",

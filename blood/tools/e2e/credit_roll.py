@@ -4,6 +4,7 @@ have an outline and a shadow, which reach out of the lines and must be gone at t
 import json, os, secrets, subprocess, sys, time
 from data_daemon import BIN, Daemon
 from hostile_wire import Control
+from program_film import whole_film
 
 ROOT = os.environ["FM_WORK"] + "/roll"
 W, H, TITLE, SPEED = 320, 180, 40, 120
@@ -150,7 +151,7 @@ def case(name, rate, roll):
         time.sleep(3)
         need(not ended(d), "%s: a roll that repeats is called ended" % name)
     d.stop()
-    print("PASS %s: %s" % (name, judge(name, pictures(path, rate), rate, roll)), flush=True)
+    print("PASS %s: %s" % (name, judge(name, pictures(whole_film(path), rate), rate, roll)), flush=True)
 
 
 def judge(name, seen, rate, roll):

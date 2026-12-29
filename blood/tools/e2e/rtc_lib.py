@@ -1,6 +1,7 @@
 """What the rtc_*.py scripts share: a daemon with guests over HTTPS and WebRTC, operated only
 through freemix-cli, and real Chromium guests on the daemon's own page. Linux only."""
 import json, math, os, re, secrets, shutil, signal, socket, struct, subprocess, sys, threading, time, urllib.request
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import web_cdp
@@ -431,7 +432,7 @@ def reds(rgb):
 class Take:
     """A finished recording, judged by the second."""
     def __init__(self, path, early=0):
-        self.early = early
+        path, self.early = whole_film(path), early
         self.w, self.h, self.rate = 64, 36, 25
         self.raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-map", "0:v:0", "-vf", "fps=25,scale=64:36", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
         sound = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-map", "0:a:0", "-f", "f32le", "-ac", "1", "-ar", "16000", "-"], capture_output=True).stdout

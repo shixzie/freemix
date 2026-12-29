@@ -117,7 +117,7 @@ pass "the same device plugged in again has every bus on its channel again"
 
 stop_daemon TERM; [ "$STOPPED" = 0 ] || { tail -n 5 "$LOG" >&2; fail "the daemon stopped with $STOPPED"; }
 [ -z "$(pgrep -f 'pulse_wide|client-name=FreeMix' || true)" ] || fail "a helper is left"
-FILE=$(find "$FM_WORK" -name 'band*.mkv' | head -1); [ -n "$FILE" ] || fail "no recording"
+FILE=$(film "$FM_WORK/band.mkv") || fail "the recording"
 ffprobe -v error -show_entries stream=codec_type,codec_name,channels:stream_tags=title -of compact "$FILE"
 ffmpeg -nostdin -v error -i "$FILE" -map 0:a:1 -c:a pcm_f32le -f f32le -y "$FM_WORK/band.f32" || fail "the track does not decode"
 WANT=$(/usr/bin/python3 -c "print({c: {300 + 100 * (15 - c): .1} for c in range(16)})")

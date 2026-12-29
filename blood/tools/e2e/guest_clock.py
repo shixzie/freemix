@@ -5,6 +5,7 @@ At the end each says a steady tone and leaves right after a post of 60 ms was ta
 much less than was sent as waited in the show, or all of it if that was played after the guest had gone."""
 import statistics
 from intercom_daemon import *
+from program_film import whole_film
 
 FPS, SECONDS = int(os.environ["FM_RTC_FPS"]), int(os.environ.get("FM_SECONDS", "170"))
 PIECE, HALF, SLICE, HZ = 2880, 24000, 240, 1000
@@ -263,7 +264,7 @@ def consent(studio, people):
         caller.on = False
     studio.cli("record", "stop", "--wait")
     time.sleep(1)
-    heard, bad = words(studio.record), []
+    heard, bad = words(whole_film(studio.record)), []
     if len(heard) != 2:
         return ["Program has %d stretches of sound instead of 2: %s" % (len(heard), heard[:6])]
     for (name, caller, sent, took), (_, length, hole) in zip(left, heard):

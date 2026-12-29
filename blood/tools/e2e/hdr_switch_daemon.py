@@ -1,6 +1,7 @@
 """The run behind hdr_switch_daemon.sh. Every picture of the movie says its number in the band of schedule_media.py. Below the
 band it is one grey, PQ of 203 cd/m2: 211 of 255 where it is converted (MEDIA.md), 148 where it is shown as it is."""
 import copy, json, os, struct, subprocess, sys, time
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
@@ -105,7 +106,7 @@ def look(level):
 
 def judge(d, first, wanted, limits):
     """The looks that Program had, in order, and each change: the picture before it stands, and the movie goes on from there."""
-    got = pictures(d.record)
+    got = pictures(whole_film(d.record))
     start = next((i for i, (n, _) in enumerate(got) if n is not None), len(got))
     got = got[start:]
     check("run %d: from its first picture on, Program always shows a whole picture of the movie" % d.number, len(got) > 5 * FPS and all(n is not None for n, _ in got),

@@ -105,7 +105,7 @@ hear fm_other "{}" "the default device plays nothing"
 stop_daemon TERM; [ "$STOPPED" = 0 ] || fail "the daemon stopped with $STOPPED"
 racks_saved "[False, True, False]" || fail "only bus 2 has a rack in the project"
 pass "the rack is saved with its bus, and the others have none"
-mv "$(find "$FM_WORK" -name 'program*.mkv' | head -1)" "$FM_WORK/first.mkv"
+FILE=$(film "$FM_WORK/program.mkv") || fail "the recording"; mv "$FILE" "$FM_WORK/first.mkv"
 run
 buses .1 .03162 .13162 "after a restart"
 rack dsp.setLimiter 2 '"enabled":false,"ceilingMillidb":-30000,"releaseUs":500000'

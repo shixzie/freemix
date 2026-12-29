@@ -1,5 +1,6 @@
 """The cases of browser_sound.sh."""
 import json, os, signal, struct, subprocess, sys, time
+from program_film import whole_film
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from browser_show import *
@@ -141,7 +142,7 @@ def case_control():
     finally:
         d.stop(signal.SIGKILL, 5)
     time.sleep(1)
-    offsets, flashes, tones, top = sync(take)
+    offsets, flashes, tones, top = sync(whole_film(take))
     ranked = sorted(offsets)
     check("control: the film played", len(offsets) >= 15, (len(flashes), len(tones), state))
     if ranked:
@@ -173,7 +174,7 @@ def case_sync():
         finally:
             d.stop(signal.SIGKILL, 5)
         time.sleep(1)
-        offsets, flashes, tones, top = sync(take)
+        offsets, flashes, tones, top = sync(whole_film(take))
         ranked = sorted(offsets)
         median = ranked[len(ranked) // 2] if ranked else 999
         worst = max(offsets, key=abs) if offsets else 999

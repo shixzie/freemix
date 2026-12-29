@@ -5,6 +5,7 @@ one recording, so what the feed put on air is judged against what a person would
 Of the sources only those in HERE are there: HTTPS, MySQL and MariaDB need a name, TLS and a public address.
 """
 import http.client, json, os, secrets, signal, socket, subprocess, time
+from program_film import whole_film
 
 BIN, W, H = os.environ["FM_BIN"], 1280, 720
 #       input, source, columns of the two text fields, the first row, the row after the restart
@@ -236,6 +237,7 @@ def level(png):
 
 def judge(p, record, order, pairs, what):
     """`order` are the titles as they went on Program, each between two stretches of bars: a busy machine stretches time, but keeps the order."""
+    record = whole_film(record)
     if subprocess.run(["ffprobe", "-v", "error", record], capture_output=True, text=True).stderr: p.fail("ffprobe refuses the recording")
     small = subprocess.run(["ffmpeg", "-v", "error", "-i", record, "-vf", "fps=20,scale=32:18", "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, check=True).stdout
     dark = [sum(small[i:i + 576]) / 576 < DARK for i in range(0, len(small), 576)]

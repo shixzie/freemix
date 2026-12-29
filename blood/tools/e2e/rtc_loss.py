@@ -4,6 +4,7 @@ Real daemon, real Chromium, and between them the routers of rtc_nat.py whose lin
   return  what the guest sees and hears of the studio: pictures by the browser, the sound as it leaves the browser
   camera  what the show has of the guest: pictures and sound of the recorded Program"""
 import os, re, signal, struct, subprocess, sys, time
+from program_film import whole_film
 
 os.environ.setdefault("FM_RTC_CANVAS", "1920x1080")
 os.environ.setdefault("FM_RTC_FPS", "30")
@@ -143,7 +144,7 @@ def camera_way(held):
     line(0, 0, 0)
     nat.in_studio(lambda: studio.cli("record", "stop", "--wait"))
     time.sleep(1)
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", studio.record, "-map", "0:v:0", "-vf", "fps=30,crop=iw:ih/20:0:ih/40,scale=%d:1:flags=area,format=gray" % (CELLS * 4), "-f", "rawvideo", "-"], capture_output=True).stdout
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", whole_film(studio.record), "-map", "0:v:0", "-vf", "fps=30,crop=iw:ih/20:0:ih/40,scale=%d:1:flags=area,format=gray" % (CELLS * 4), "-f", "rawvideo", "-"], capture_output=True).stdout
     shown = [number([(raw[at + 4 * i + 1] + raw[at + 4 * i + 2]) / 2 for i in range(CELLS)]) for at in range(0, len(raw) - CELLS * 4 + 1, CELLS * 4)]
     pcm = subprocess.run(["ffmpeg", "-v", "error", "-i", studio.record, "-map", "0:a:0", "-f", "s16le", "-ac", "1", "-ar", "16000", "-"], capture_output=True).stdout
     pcm = struct.unpack("<%dh" % (len(pcm) // 2), pcm)

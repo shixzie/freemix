@@ -1,5 +1,6 @@
 """The cases of browser_memory.sh."""
 import os, re, signal, sys, time
+from program_film import whole_film
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from browser_show import *
@@ -95,7 +96,7 @@ def storm(name, greedy, *words):
         check("%s: so do the statistics" % name, bool(told), [l for l in d.cli("remote", "127.0.0.1:%d" % d.control, "stats")[1].splitlines() if "page_starts" in l])
         until(lambda: os.path.exists(take), 20)
         time.sleep(2)
-        got = [recorded(take)]
+        got = [recorded(whole_film(take))]
         note(name + "_recording", "pictures=%d,longest_step=%.2f,seconds=%.1f,wall=%.1f" % (*got[0], spent))
         check("%s: the recording has no gap" % name, got[0][0] and got[0][1] <= 1.1 and abs(got[0][2] - spent) < 1.5, (got, spent))
         check("%s: SIGTERM ends the daemon" % name, d.stop() == 0)

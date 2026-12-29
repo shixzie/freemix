@@ -8,6 +8,7 @@ not judged. All that is said of the exports is judged in every case.
 `+folders` gives each camera a --replay-camera-dir on the same slow disk. Then the log must not name a refused read or a disk.
 """
 import mmap, os, shutil, struct, subprocess, sys, threading, time
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
@@ -160,7 +161,7 @@ def one(case):
 
 def pictures(case, d):
     m = d.session()
-    files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): f"{d.dir}/rec/{f['file']}" for f in m["files"]}
+    files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): whole_film(f"{d.dir}/rec/{f['file']}") for f in m["files"]}
     live = [n[1] for n in rx.file_numbers(files[rs.CAM]) if n]
     every = rx.file_numbers(files["Program"])
     program = [n[1] for n in every if n and n[0] == rs.CAM]

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import time
 import wave
+from program_film import whole_film
 
 from data_daemon import BIN, Daemon, Run, need, read, recorder
 
@@ -107,9 +108,9 @@ def levels(pcm, count, rate, first):
 
 
 def compare(out, rate, first, project_bus):
+    video = whole_film(out / "meter.mkv")
     wav, = out.glob("*.wav")
     pcm = array.array("f", read("ffmpeg", "-v", "error", "-i", wav, "-ac", "2", "-ar", str(RATE), "-f", "f32le", "-"))
-    video = out / "meter.mkv"
     # The square image is fitted inside each half. Sample the two
     # centres, clear of the black pillars and the resampling edges.
     frames = read("ffmpeg", "-v", "error", "-i", video, "-vf", f"format=rgb24,crop={W}:1:0:{H//2}", "-fps_mode", "passthrough", "-f", "rawvideo", "-")

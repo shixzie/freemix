@@ -3,6 +3,7 @@
 The timecode is hours away from the machine's clock, so nothing here can pass by the wrong clock. The recording has the
 timecode as it came in on one track and the show's own timecode output on another; ltcdump reads both."""
 import json, os, re, signal, subprocess, sys, time
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
@@ -161,7 +162,7 @@ def case(rate, name):
     d.p.send_signal(signal.SIGTERM)
     d.p.wait(30)
 
-    came, sent = read_ltc(d.record, 1, 1, rate), read_ltc(d.record, 2, 0, rate)
+    came, sent = read_ltc(whole_film(d.record), 1, 1, rate), read_ltc(d.record, 2, 0, rate)
     check("both timecodes are in the recording", len(came) > 15 * rate.count and len(sent) > 30 * rate.count, "%d frames came in, %d went out" % (len(came), len(sent)))
     if not came or not sent:
         return

@@ -1,5 +1,6 @@
 """One run of data_formats.sh. A title that a file fills must look on Program as its twin that was typed by hand."""
 import json, os, secrets, signal, subprocess, sys, time, types
+from program_film import whole_film
 
 import data_daemon
 
@@ -96,7 +97,7 @@ class Film:
     def pictures(self):
         places = sorted(set(self.shots.values()))
         chosen = "+".join("eq(n\\,%d)" % n for n in places)
-        raw = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", FILM, "-vf", "select=%s,scale=%d:%d" % (chosen, W, H), "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, check=True).stdout
+        raw = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", whole_film(FILM), "-vf", "select=%s,scale=%d:%d" % (chosen, W, H), "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, check=True).stdout
         if len(raw) != len(places) * W * H: fail("the recording has %d of the %d pictures asked for" % (len(raw) // (W * H), len(places)))
         at = {n: raw[i * W * H:(i + 1) * W * H] for i, n in enumerate(places)}
         return {key: at[n] for key, n in self.shots.items()}

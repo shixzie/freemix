@@ -4,6 +4,7 @@ A pseudo-terminal in raw mode stands in for /dev/snd/midiC1D0. It is not a MIDI 
 The chain of proof: the sender's own clock says which label is due when; the daemon's MIDI output is stamped with that
 clock as it arrives; the daemon's LTC output, which has the same count, is in the recording beside the pictures."""
 import json, os, random, signal, subprocess, sys, threading, time, tty
+from program_film import whole_film
 
 sys.path[:0] = ["tools/e2e", os.environ["MTC_TOOLS"]]
 import mido, mtc_reference
@@ -187,7 +188,7 @@ def case(rate, name):
     steps = [b[1] - a[1] for a, b in zip(steady, steady[1:])]
     check("its labels follow each other two frames apart", all(s == 2 for s in steps), sorted(set(steps)))
     check("a full-frame message says where it begins", any(x[2] for x in labels))
-    sent = read_ltc(d.record, 1, 0, rate)
+    sent = read_ltc(whole_film(d.record), 1, 0, rate)
     check("the show's time is in the recording", len(sent) > 30 * rate.count, len(sent))
     if not sent:
         return

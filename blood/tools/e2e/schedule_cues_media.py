@@ -1,5 +1,6 @@
 """The GOs of schedule_cues_media.sh. Every picture says which clip and frame it is (schedule_media.py)."""
 import json, os, subprocess, sys, time
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
@@ -122,7 +123,7 @@ def main():
     d.p.terminate()
     expect(d.p.wait(40) == 0, "the daemon ends with %s" % d.p.returncode)
 
-    got = pictures(d.record)
+    got = pictures(whole_film(d.record))
     # The unbroken stretches of one clip on Program: two for each GO.
     turns = []
     for i, (p, _) in enumerate(got):

@@ -4,6 +4,7 @@ Inputs 3, 5 and 6 play tones at three different faders and join a group; input 4
 Each has an aux output of its own behind its fader, and each of those is a track of one file. So the tracks say to
 the sample what the group did to each strip."""
 from mute_daemon import *
+from program_film import whole_film
 
 
 BAND = {3: (1000, 0), 5: (750, -6000), 6: (1500, -12000)}
@@ -111,7 +112,7 @@ def group_story(held):
     held.remove(studio.stop)
     studio.stop()
 
-    tracks = [samples(studio.record, n + 1) for n in range(4)]
+    tracks = [samples(whole_film(studio.record), n + 1) for n in range(4)]
     found = []
     for at, (number, (hz, millidb)) in enumerate(BAND.items()):
         # As if every fader stood at 0 dB, up to where the group's own fader moved.

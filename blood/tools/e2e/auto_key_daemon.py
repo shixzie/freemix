@@ -1,6 +1,7 @@
 """The run behind auto_key_daemon.sh."""
 import base64, json, os, random, secrets, struct, subprocess, sys, time, zlib
 from data_daemon import BIN, Daemon
+from program_film import whole_film
 
 W, H = 640, 360
 RUN = os.environ["FM_WORK"] + "/autokey"
@@ -207,7 +208,7 @@ def main():
     need(codes == ["conflict", "not_found"], "the refusals say %r" % codes)
     print("PASS a grey picture (%s) and a missing layer (%s) are refused" % tuple(codes), flush=True)
     d.stop()
-    judge("drawn once", marked); judge("its twin", plain); twins(marked, plain)
+    judge("drawn once", whole_film(marked)); judge("its twin", whole_film(plain)); twins(marked, plain)
 
 
 try: main()

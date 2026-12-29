@@ -3,6 +3,7 @@ import datetime
 import fcntl
 import importlib.machinery
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -819,6 +820,61 @@ class DaemonLog(unittest.TestCase):
             body = '. tools/e2e/lib.sh; trap - EXIT; sleep() { command sleep 0.01; [ "$1" != 0.2 ] || [ -s "$LOG" ] || command sleep 0.2; }; logged "outputs waiting" || exit 3; ! logged "[never]" || exit 4'
             done = subprocess.run(["sh", "-c", body], cwd=TREE, env=dict(os.environ, FM_BIN=root, FM_WORK=root), capture_output=True, text=True, timeout=120)
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+
+class ProgramFilm(unittest.TestCase):
+    """program_film.py, which every script asks that judges a recording."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        loader = importlib.machinery.SourceFileLoader("program_film", os.path.join(TREE, "tools/e2e/program_film.py"))
+        self.film = importlib.util.module_from_spec(importlib.util.spec_from_loader("program_film", loader))
+        loader.exec_module(self.film)
+
+    def session(self, name, began, *rows):
+        """`rows`: file, recorder, take, why it ended"""
+        files = [dict(file=file, role={"Program": {"recorder": recorder}}, take=take, part=1, reason=reason) for file, recorder, take, reason in rows]
+        with open(os.path.join(self.dir, "freemix-session-%s.json" % name), "w", encoding="utf-8") as out:
+            out.write(json.dumps(dict(start_unix_ms=began, files=files)))
+
+    def parts(self, name):
+        return [os.path.basename(p) for p in self.film.film_parts(os.path.join(self.dir, name))]
+
+    def test_a_film_that_went_on_in_another_file_is_never_judged_by_one(self):
+        self.session("1", 1, ("air.mkv", 1, 1, "next_file"), ("clean.mkv", 2, 2, "stopped"), ("air-002.mkv", 1, 3, "next_file"), ("air-003.mkv", 1, 4, "stopped"))
+        for name in ("air.mkv", "air-002.mkv", "air-003.mkv"):   # a dictionary made from the manifest has the last one
+            self.assertEqual(self.parts(name), ["air.mkv", "air-002.mkv", "air-003.mkv"])
+            with self.assertRaisesRegex(SystemExit, "FAIL .* air.mkv, air-002.mkv, air-003.mkv"):
+                self.film.whole_film(os.path.join(self.dir, name))
+        clean = os.path.join(self.dir, "clean.mkv")
+        self.assertEqual((self.film.whole_film(clean), self.film.film_fault(clean)), (clean, ""))
+
+    def test_a_stop_ends_a_film_and_a_full_disk_does_not(self):
+        self.session("1", 1, ("a.mp4", 1, 1, "stopped"), ("a-002.mp4", 1, 2, "stopped"))
+        self.assertEqual((self.parts("a.mp4"), self.parts("a-002.mp4")), (["a.mp4"], ["a-002.mp4"]))
+        self.session("2", 2, ("b.mp4", 1, 7, "disk_full"), ("spare/b-part002.mp4", 1, 7, "stopped"))
+        self.assertEqual(self.parts("b.mp4"), ["b.mp4", "b-part002.mp4"])
+
+    def test_the_newest_session_with_that_name_counts_and_none_is_a_failure(self):
+        self.session("1", 1, ("a.mp4", 1, 1, "next_file"), ("a-002.mp4", 1, 2, "stopped"))
+        self.session("2", 2, ("a.mp4", 1, 1, None))   # recorded again under the same name; its daemon was killed
+        self.assertEqual(self.parts("a.mp4"), ["a.mp4"])
+        with self.assertRaisesRegex(SystemExit, "no session manifest"):
+            self.parts("other.mp4")
+
+    def test_every_script_that_reads_its_recording_asks(self):
+        self.assertEqual(outside.wrong_films(TREE), [])
+        os.makedirs(os.path.join(self.dir, "tools/e2e"))
+        for name, text, wrong in (("a.py", 'run("--record-program", film)\njudge(film)\n', 1), ("a.py", 'run("--record-program", film)\njudge(whole_film(film))\n', 0),
+                                  ("a.py", "# --record-program\n", 0), ("a.py", "judge(d.record)\n", 1), ("a.py", "judge(whole_film(d.record))\n", 0),
+                                  ("a.sh", "serve --record-program \"$FM_WORK/a.mkv\"\nFILE=$(film \"$FM_WORK/a.mkv\")\n", 0), ("wall_load.py", "judge(1)\n", 1),
+                                  ("a.sh", "FILE=$(find \"$FM_WORK\" -name 'a*.mkv' | head -1)\n", 1)):
+            path = os.path.join(self.dir, "tools/e2e", name)
+            with open(path, "w", encoding="utf-8") as out:
+                out.write(text)
+            self.assertEqual(len(outside.wrong_films(self.dir)), wrong, text)
+            os.remove(path)
 
 
 class OutsideChanges(unittest.TestCase):

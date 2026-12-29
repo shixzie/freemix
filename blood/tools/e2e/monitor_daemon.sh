@@ -97,7 +97,7 @@ stop_daemon TERM; [ "$STOPPED" = 0 ] || { tail -n 5 "$LOG" >&2; fail "the daemon
 [ -z "$(pgrep -f 'client-name=FreeMix' || true)" ] || fail "a player is left"
 
 # Everything above, as Program was recorded: one steady tone on each side in every half second.
-FILE=$(find "$FM_WORK" -name 'program*.mkv' | head -1); [ -n "$FILE" ] || fail "no recording"
+FILE=$(film "$FM_WORK/program.mkv") || fail "the recording"
 ffmpeg -nostdin -v error -i "$FILE" -map 0:a:1 -c:a pcm_f32le -f f32le -y "$FM_WORK/program.f32" || fail "the recording does not decode"
 /usr/bin/python3 - "$FM_WORK/program.f32" <<'P' || fail "Program changed while the operator listened"
 import array, math, sys

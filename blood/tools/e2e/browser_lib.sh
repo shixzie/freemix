@@ -31,7 +31,7 @@ mkdir "$ROOM/bin" "$ROOM/work" "$ROOM/tools" "$ROOM/s"
 cp "$FM_BIN/freemixd" "$FM_BIN/freemix-cli" "$ROOM/bin/"
 # Another helper, to see that a check fails on it.
 cp "$FM_BIN/${BROWSER_HELPER:-freemix-browser}" "$ROOM/bin/freemix-browser"
-cp tools/e2e/browser_*.py "$ROOM/tools/"
+cp tools/e2e/browser_*.py tools/e2e/program_film.py "$ROOM/tools/"
 chmod 755 "$ROOM" "$ROOM/bin" "$ROOM/bin/"*
 chown -R root:root "$ROOM/bin"
 chown -R "$USER_NAME" "$ROOM/work" "$ROOM/s"

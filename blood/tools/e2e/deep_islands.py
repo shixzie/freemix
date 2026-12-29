@@ -1,5 +1,7 @@
 """The runs behind deep_islands.sh."""
 import json, os, signal, socket, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # started with -I or -P
+from program_film import whole_film
 
 DAEMON, WORK = sys.argv[1], sys.argv[2]
 TOKEN, W, H, FPS, DELAY = "operator-" * 5, 1280, 720, 25, 10
@@ -135,7 +137,8 @@ def run(codec, linear):
     good = code == 0 and saved
     for name in ("program", "fill", "key", "iso", "clip"):
         try:
-            good &= judge("%s/%s.mp4" % (d, name), linear, name == "clip")
+            path = "%s/%s.mp4" % (d, name)
+            good &= judge(whole_film(path) if name == "program" else path, linear, name == "clip")
         except (subprocess.SubprocessError, ValueError, KeyError, StopIteration) as error:
             print("  failed reading", name, error)
             good = False

@@ -2,6 +2,7 @@
 frame of the show, so each recorded picture says which frame it is; the other two follow curves."""
 import json, os, secrets, signal, struct, subprocess, sys, time, zlib
 from data_daemon import BIN, Daemon
+from program_film import whole_film
 
 ROOT = os.environ["FM_WORK"] + "/curves"
 W, H, RATE, SIDE = 640, 360, 30, 16
@@ -100,7 +101,7 @@ def main():
         time.sleep(.1)
     d.stop()
 
-    marks, eased, back = (places(clip, ROW[n]) for n in (MARK, EASED, BACK))
+    marks, eased, back = (places(whole_film(clip), ROW[n]) for n in (MARK, EASED, BACK))
     seen = {}
     for m, e, b in zip(marks, eased, back):
         # The marker stands still before its first key and after its last.

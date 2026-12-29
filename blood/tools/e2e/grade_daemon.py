@@ -1,6 +1,7 @@
 """The run behind grade_daemon.sh."""
 import base64, hashlib, json, math, os, random, re, secrets, struct, subprocess, sys, time, zlib
 from data_daemon import BIN, Daemon
+from program_film import whole_film
 
 # --large is four times the pixels, enough for the daemon to draw a whole grade by one table (grade_bake.blood).
 LARGE = "--large" in sys.argv
@@ -369,7 +370,7 @@ def main(linear):
     time.sleep((LAST + 30) / 30 - 1)
     d.stop()
     by_time = {}
-    for i, f, _ in recording(first): by_time.setdefault(f, i)
+    for i, f, _ in recording(whole_film(first)): by_time.setdefault(f, i)
     drawn = [f for f in range(F0, LAST) if f in by_time]
     say("%d of the %d keyed frames were drawn and recorded" % (len(drawn), LAST - F0))
     need(len(drawn) > .9 * (LAST - F0), "the daemon left out too many frames")
@@ -393,7 +394,7 @@ def main(linear):
     d.stop()
 
     by_sample = {}
-    for i, _, n in recording(clip):
+    for i, _, n in recording(whole_film(clip)):
         if n is not None: by_sample.setdefault(n, []).append(i)
     for n, (name, _) in enumerate(plan): need(len(by_sample.get(n, [])) >= 4, "sample %s is not in the recording" % name)
     keyed, got = patches(first, [by_time[f] for f in times]), patches(clip, [by_sample[n][2] for n in range(len(plan))])
@@ -518,7 +519,7 @@ def restarts(more, hashes, ids):
         need(names == sorted(set(LUTS) - {"one-2"}), "after the restart the show has %r" % names)
         d.stop()
         need(left == (keep if what != "gone" else [k for k in keep if k != hashes["three-33"]]), "%s: assets/luts holds %r" % (what, left))
-        length = int(ffmpeg_count(clip))
+        length = int(ffmpeg_count(whole_film(clip)))
         m, x = judge("the picture with the LUT file " + what, patches(clip, [length - 15])[length - 15], want)
         line = re.findall(r"the LUT %s is left out of the picture: .*" % hashes["three-33"], open(d.log).read())
         need(bool(line) == told and len(line) <= 1, "%s: the log says %r" % (what, line))

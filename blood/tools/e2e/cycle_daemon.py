@@ -1,5 +1,6 @@
 """The cases of cycle_daemon.sh. Inputs: 50 a numbered movie, 60 Program itself, 70 a full picture for the overlay, 80 the replay."""
 import copy, socket, json, os, shutil, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import inputs_daemon_kit as kit
@@ -227,7 +228,7 @@ def main():
     feed(d)
     d.p.terminate()
     check("the daemon ends", d.p.wait(40) == 0, d.p.returncode)
-    dirty_rows, clean_rows = kit.runs(p and p[0] for p in read_pictures(d.record)), kit.runs(p and p[0] for p in read_pictures(clean))
+    dirty_rows, clean_rows = kit.runs(p and p[0] for p in read_pictures(whole_film(d.record))), kit.runs(p and p[0] for p in read_pictures(whole_film(clean)))
     note("Program: " + " ".join("%sx%d" % tuple(r) for r in dirty_rows)[:400])
     note("clean:   " + " ".join("%sx%d" % tuple(r) for r in clean_rows)[:400])
     shown = [n for mark, n in dirty_rows if mark == CARD_MARK]

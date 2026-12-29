@@ -5,6 +5,7 @@ The judge knows only the clips, the list, the wall times of the starts and the m
 import json, os, secrets, signal, socket, statistics, subprocess, sys, time, urllib.request
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 from schedule_media import Clip, read_beeps, read_pictures
@@ -213,7 +214,7 @@ def place(entries, first, gone):
 
 
 def read_recording(d, entries):
-    pictures = read_pictures(d.record)
+    pictures = read_pictures(whole_film(d.record))
     d.beeps, d.sound = read_beeps(d.record)
     d.items, d.length = items_of(pictures), len(pictures) / FPS
     # Each answer of the daemon names the item on air and its place in it. That puts the recording on the wall clock.

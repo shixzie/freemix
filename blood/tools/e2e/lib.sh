@@ -120,6 +120,9 @@ logged() {
     until grep -qF -- "$1" "$LOG"; do looks=$((looks + 1)); [ "$looks" -lt 100 ] || return 1; sleep 0.2; done
 }
 
+# film PATH: that path again, a file that freemixd recorded. Fails with the reason if the recording went on in another file. After its end.
+film() { python3 -B tools/e2e/program_film.py "$1"; }
+
 # stop_daemon SIGNAL: leaves the exit code in STOPPED. A hung daemon is killed and reads as 137.
 stop_daemon() {
     kill "-$1" "$DAEMON" || fail "the daemon was already gone"

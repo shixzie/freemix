@@ -1,5 +1,7 @@
 """The rows of browser_mac.sh."""
 import os, signal, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # started with -I or -P
+from program_film import whole_film
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from browser_show import *
@@ -51,7 +53,7 @@ for name, most in (("moving", 0.5), ("still", 0.03)):
     until(lambda: os.path.exists(take), 20)
     time.sleep(2)
     if name == "moving":
-        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", take, "-vf", "scale=1920:1080,crop=1920:1:0:500,format=gray", "-f", "rawvideo", "-"], capture_output=True).stdout
+        raw = subprocess.run(["ffmpeg", "-v", "error", "-i", whole_film(take), "-vf", "scale=1920:1080,crop=1920:1:0:500,format=gray", "-f", "rawvideo", "-"], capture_output=True).stdout
         rows = [raw[i:i + 1920] for i in range(0, len(raw) - 1919, 1920)]
         stands = sum(1 for a, b in zip(rows, rows[1:]) if sum(abs(x - y) for x, y in zip(a[::4], b[::4])) < 200)
         check("moving page: at most 1 of 100 pictures repeats the one before", len(rows) > 850 and stands <= len(rows) / 100, "%d of %d" % (stands, len(rows)))

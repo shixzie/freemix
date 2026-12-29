@@ -1,5 +1,6 @@
 """The cases of browser_display.sh."""
 import os, signal, sys, time
+from program_film import whole_film
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from browser_show import *
@@ -69,7 +70,7 @@ def case_ways():
         check("colours and white ground are the page's", until(lambda: colours(d), 5), [d.pixel(350, 550), d.pixel(750, 550), d.pixel(1600, 900)])
         until(lambda: os.path.exists(take), 20)
         time.sleep(1)
-        total, blind, rate, rest = steps(take)
+        total, blind, rate, rest = steps(whole_film(take))
         note("change_of_way", "pictures=%d,unreadable=%d,rate=%.2f,longest_rest=%d" % (total, blind, rate, rest))
         check("the change of way is not seen: no picture is torn, black or late", total > 330 and blind == 0 and rest <= 5, (total, blind, rate, rest))
         code, _, err = d.page(3, "click", "1100", "500")
@@ -114,7 +115,7 @@ def case_rate():
             check("%s: SIGTERM ends the daemon" % pin, d.stop() == 0)
         finally:
             d.stop(signal.SIGKILL, 5)
-        total, blind, rate, rest = steps(take)
+        total, blind, rate, rest = steps(whole_film(take))
         note(pin, "pictures=%d,unreadable=%d,rate=%.2f,longest_rest=%d,cores=%.2f" % (total, blind, rate, rest, cores))
         check("%s: every picture is whole and the page moves" % pin, blind == 0 and rate > 25 and rest <= 4, (total, blind, rate, rest))
 

@@ -1,6 +1,7 @@
 """One run of presentation_input.sh. Every page is judged against LibreOffice's own PNG export of its slide."""
 import glob, http.server, io, json, os, shutil, socket, subprocess, threading, time
 import hostile_wire
+from program_film import whole_film
 
 import numpy
 from PIL import Image
@@ -182,7 +183,7 @@ def show():
 def look(film, marks, before, taken, old, new):
     """The recording at each mark, and every frame of the change: it shows the old page or the new one, never anything else."""
     w, h = 480, 270
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", film, "-vf", "fps=20,scale=%d:%d:flags=area+accurate_rnd+full_chroma_int" % (w, h), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", whole_film(film), "-vf", "fps=20,scale=%d:%d:flags=area+accurate_rnd+full_chroma_int" % (w, h), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
     frames = numpy.frombuffer(raw, dtype=numpy.uint8).reshape(-1, h, w, 3).astype(numpy.int16)
     ref = {x: gray(x, w, h) for x in {m[1] for m in marks} | {old, new}}
     start = next((i for i in range(len(frames)) if differ(frames[i], ref[marks[0][1]])[0] < 4), None)

@@ -1,6 +1,7 @@
 """The cases of record_movie.sh. Program is a movie whose every picture says its number. Slot 1 records it as H.264, which is the
 judge: it has a picture for every tick. Slot 2 records the codec that is tested and meets the faults."""
 import glob, json, os, re, shutil, signal, struct, subprocess, sys, time, urllib.request
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
@@ -210,7 +211,7 @@ def faults(codec, name, encoder, room, spare):
     if not all([plays(p, codec) for p in files]):
         return
     parts = [read_pictures(p) for p in files]
-    judge = read_pictures(d.record)
+    judge = read_pictures(whole_film(d.record))
     for path, got in zip(files, parts):
         check("%s: its pictures are the show's, in order" % os.path.basename(path), in_order(got), len(got))
     lost = between(judge, parts[0], parts[1])

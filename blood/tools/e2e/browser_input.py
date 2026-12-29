@@ -1,5 +1,6 @@
 """The cases of browser_input.sh."""
 import os, shutil, signal, subprocess, sys, threading, time
+from program_film import whole_film
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from browser_show import *
@@ -158,7 +159,7 @@ def case_show():
         check("no helper or Chromium is left", until(lambda: not left(), 5), left())
         check("no profile is left", not profiles(), profiles())
         check("the project holds nothing of its pages", not browser_files(path), browser_files(path))
-        rows = decode(take)
+        rows = decode(whole_film(take))
         seen = [r[0] for r in rows if r[0] is not None]
         steps = [(b - a) % (1 << BITS) for a, b in zip(seen, seen[1:])]
         rate = (seen[-1] - seen[0]) / max(1, len(rows) - 1) * 30 if seen else 0

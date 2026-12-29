@@ -1,6 +1,7 @@
 """The cases of recorder_late.sh. Program is a movie whose every picture says its number, with a beep at 0.25 s of each second, so
 each file tells which part of the show it holds and whether its sound belongs to its pictures."""
 import glob, json, os, re, signal, subprocess, sys, threading, time, urllib.request
+from program_film import whole_film
 
 # The daemon's times that the limits below stand on:
 #   8.5 s   a stopped encoder is refused more: SINK_BACKLOG_S of 8 s and a queue of half a second at 640x360. Limit here 20 s.
@@ -140,7 +141,7 @@ def judge(name, d, slot, log, quiet=True, whole=None):
     row = d.last[slot - 1]
     files = sorted(glob.glob(d.stem[slot - 1] + "*.mp4"), key=lambda p: (len(p), p))
     parts, pictures = [], []
-    held_by_all = read_pictures(whole) if whole else None
+    held_by_all = read_pictures(whole_film(whole)) if whole else None
     if slot == CAMERA:
         # A live input on a busy machine can itself be some frames off for a while, and Program then shows that too. srt_sync.sh judges
         # the input. This one judges the recorder, so by what Program's recording of the same show has.

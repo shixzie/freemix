@@ -6,6 +6,7 @@ The judge reads the show's frame number over one connection made before the nois
 frame number never stands still for long, the show keeps its rate, and the daemon keeps its memory and files.
 """
 import base64, http.client, json, os, random, secrets, signal, socket, ssl, struct, subprocess, sys, threading, time
+from program_film import whole_film
 
 BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
 SECONDS, DOORS = int((sys.argv + ["0"])[1]), sys.argv[2:]
@@ -273,7 +274,7 @@ def main():
     show.child.send_signal(signal.SIGTERM)
     try: code = show.child.wait(60)
     except subprocess.TimeoutExpired: show.child.kill(); code = "none within 60 s"
-    seen = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v", "-show_entries", "stream=nb_read_packets,avg_frame_rate", "-of", "csv=p=0", show.record], capture_output=True, text=True)
+    seen = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v", "-show_entries", "stream=nb_read_packets,avg_frame_rate", "-of", "csv=p=0", whole_film(show.record)], capture_output=True, text=True)
     frames = int((seen.stdout.strip().split(",") + ["0"])[1] or 0)
     want = (time.monotonic() - began) * FPS
     ok = code == 0 and not seen.stderr and frames > want * 0.95 - FPS * 5

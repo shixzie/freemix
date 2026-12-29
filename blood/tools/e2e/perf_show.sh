@@ -29,7 +29,7 @@ exec 9>"$HOME_OF/lock"
 flock -n 9 || fail "another run uses $HOME_OF; wait for it or set PERF_DIR"
 rm -rf "$HOME_OF/bin" "$HOME_OF/tools"; mkdir "$HOME_OF/bin" "$HOME_OF/tools"
 cp "$FM_BIN/freemixd" "$FM_BIN/freemix-cli" "$HOME_OF/bin/"
-cp tools/e2e/perf_*.py tools/e2e/soak_media.py "$HOME_OF/tools/"
+cp tools/e2e/perf_*.py tools/e2e/soak_media.py tools/e2e/program_film.py "$HOME_OF/tools/"
 [ -z "${PERF_PROFILE:-}" ] || command -v perf >/dev/null || lacks_packages linux-perf
 PERF_PROTOCOL_MINOR=$(sed -n 's/^pub const PROTOCOL_MINOR[^=]*= *\([0-9]*\).*/\1/p' pkgs/protocol/*.blood | head -1); export PERF_PROTOCOL_MINOR
 cat >"$HOME_OF/run.sh" <<'R'

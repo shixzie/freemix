@@ -7,6 +7,7 @@ for after its receipt."""
 import base64, faulthandler, random, struct
 import numpy as np
 from rtc_lib import *
+from program_film import whole_film
 
 MUTES, SEED = int(sys.argv[1]), int(sys.argv[2])
 RATE, FADE, BLOCK = 48000, 240, 1920        # 5 ms, and one picture at 25 a second
@@ -336,7 +337,7 @@ return JSON.stringify({packets:s.packetsReceived,lost:s.packetsLost,late:s.packe
         far.wait(10)
 
     print("  info the show is over, %.0f s of the guest's sound" % (len(b"".join(heard)) / 4 / RATE), flush=True)
-    tracks = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name:stream_tags=title", "-of", "csv=p=0", studio.record], capture_output=True, text=True).stdout.split("\n")
+    tracks = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_name:stream_tags=title", "-of", "csv=p=0", whole_film(studio.record)], capture_output=True, text=True).stdout.split("\n")
     print("  info tracks: " + ", ".join(t for t in tracks if t), flush=True)
     mix = exact("recorded mix", samples(studio.record, 1), TONE)
     exact("recorded aux before the fader", samples(studio.record, 2), TONE)

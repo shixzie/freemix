@@ -1,5 +1,6 @@
 """The cases of replay_size.sh. usage: replay_size.py CASE...   CASE = WIDTHxHEIGHTpFPSxCAMERAS, such as 1920x1080p60x1"""
 import glob, json, os, re, shutil, sys, time
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
@@ -95,7 +96,7 @@ def one(case):
             shutil.rmtree(f"{d.dir}/store", ignore_errors=True)
     if r.returncode != 0:
         return
-    files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): f"{d.dir}/rec/{f['file']}" for f in m["files"]}
+    files = {("Program" if "Program" in f["role"] else f["role"]["Iso"]["input"]): whole_film(f"{d.dir}/rec/{f['file']}") for f in m["files"]}
     live = [n[1] for n in rx.file_numbers(files[rs.CAM]) if n]
     program = [n[1] for n in rx.file_numbers(files["Program"]) if n and n[0] == rs.CAM]
     start = max((i for i in range(1, len(program)) if program[i] < program[i - 1] - fps), default=0)

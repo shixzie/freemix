@@ -1,5 +1,6 @@
 """The cases of agent_rundown.sh."""
 import itertools, json, os, re, select, socket, stat, subprocess, sys, threading, time
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 import replay_export as rx
@@ -493,7 +494,7 @@ def main():
         window(d, home, project)
         takeover(d, home, project)
         check("the daemon ends in order", d.stop() == 0)
-        judge(d.dir + "/out/program.mp4", CUES + CUES + CUES[:2] + [(102, 0.3), (103, 1.5)])
+        judge(whole_film(d.dir + "/out/program.mp4"), CUES + CUES + CUES[:2] + [(102, 0.3), (103, 1.5)])
     finally:
         for c in cams:
             c.stop()

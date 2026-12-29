@@ -45,6 +45,36 @@ MKTEMP = re.compile(r"\bmktemp\b(?P<args>[^)`;|&]*)")
 PYTHON = re.compile(r"""\btempfile\.(?:mkdtemp|mkstemp|TemporaryDirectory|NamedTemporaryFile)\((?![^)]*\bdir=)|\bopen\(\s*["'](?P<a>/(?:etc|tmp|var|root|opt|usr)/[^"']*)["']\s*,\s*["'][wa]
     |\b(?:makedirs|mkdir|rmtree|copy\w*|write_(?!text\b|bytes\b)\w+)\([^)\n]*["'](?P<b>/(?:etc|tmp|var|root|opt|usr)/[^"']*)["']
     |\bPath\(\s*["'](?P<c>/(?:etc|tmp|var|root|opt|usr)/[^"']*)["']\)\.(?:write_\w+|mkdir|touch|unlink|rmdir|rename|symlink_to|chmod)\(""", re.X)
+# A recording of Program can go on in another file, so whoever reads it asks program_film.py, or `film` of lib.sh.
+RECORDS = re.compile(r"""--record-program\b|\((?:self|d|show|studio)\.record\b|"-i", (?:self|d|show|studio)\.record\b|, (?:self|d|show|studio)\.record\]""")
+ASKS = re.compile(r"\b(?:whole_film|film_parts|film_fault)\(|\$\(film ")
+ONE_OF_SOME = re.compile(r"""-name ["'][^"']*\*\.(?:mkv|mp4|mov)["'][^\n]*\|\s*head -1""")
+# These need not ask, and why.
+FILMS = {
+    **dict.fromkeys(("admit_sources.py", "daemon_judge.py", "daemon_stop.py", "restart_daemon.py", "recorder_load.py", "soak_driver.py", "web_room_bar.py"), "judges every file, or fails if there are two"),
+    **dict.fromkeys(("automix_daemon.py", "aux_bus_daemon.py", "ceiling_daemon.py", "ceiling_live.py", "loudness_daemon.py", "strip_dsp_daemon.py", "plugin_daemon.sh", "record_movie_large.py",
+                     "studio_stop.py", "telestrator_show.py", "web_room_show.py"), "fails unless there is one file"),
+    "record_disk.py": "is about the files itself", "clock_daemon.py": "takes the longest of its files",
+    **dict.fromkeys(("capacity_daemon.py", "output_load.py", "picture_figures.py", "slow_disk.py", "wall_load.py"), "reads no film"),
+    "install_effects.sh": "install_effects.py asks", "clip_grid.py": "recorded_frames of beat_launch.py asks",
+    **dict.fromkeys(("rtc_daemon.py", "rtc_nat.py", "sip_video.py"), "Take of rtc_lib.py asks"), "replay_direct.py": "puts every file at its place in the session",
+}
+
+
+def wrong_films(tree):
+    """The scripts that would judge the first file of a recording that went on in a second one."""
+    out, needless = [], dict(FILMS)
+    for path in sorted(glob.glob(os.path.join(tree, "tools/e2e/*.sh")) + glob.glob(os.path.join(tree, "tools/e2e/*.py"))):
+        name = os.path.basename(path)
+        with open(path, encoding="utf-8", errors="replace") as file:
+            text = "\n".join(line for line in file.read().split("\n") if not line.lstrip().startswith("#"))
+        for hit in ONE_OF_SOME.finditer(text):
+            out.append("%s takes any one of the files: `%s`; `film` of lib.sh takes the right one" % (name, hit[0]))
+        if RECORDS.search(text) and not ASKS.search(text):
+            if name not in needless:
+                out.append("%s records Program and does not ask program_film.py whether the film is in one file" % name)
+            needless.pop(name, None)
+    return out + ["%s need not be in FILMS" % name for name in sorted(needless) if os.path.exists(os.path.join(tree, "tools/e2e", name))]
 
 
 def mark_of(path):

@@ -2,6 +2,7 @@
 the search for its secrets. For stream_receivers.py and stream_failover.py. Linux only."""
 import json, os, secrets, signal, subprocess, threading, time, urllib.request
 import stream_lab as lab
+from program_film import whole_film
 
 BIN = os.environ["FM_BIN"]
 
@@ -125,7 +126,7 @@ class Show:
 
     def program(self):
         """After end(): the daemon's own recording of Program."""
-        out = lab.Take(self.dir + "/program.mp4")
+        out = lab.Take(whole_film(self.dir + "/program.mp4"))
         if out.repeated:
             print("       Program itself repeated %d pictures; the daemon skipped %s ticks" % (out.repeated, self.skipped))
         return out

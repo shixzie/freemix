@@ -1,5 +1,7 @@
 """The cases of omt_daemon.sh. Each starts daemons and peers of its own."""
 import os, struct, subprocess, sys, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # started with -I or -P
+from program_film import whole_film
 
 sys.path.insert(0, "tools/e2e")
 from omt_show import *
@@ -95,7 +97,7 @@ def case_show():
     time.sleep(2)
     d.end("show")
     source.stop()
-    frames, stamped, missing, repeats, apart = recorded(WORK + "/take%d.mp4" % (Daemon.count - 1), 1280, 720, 30, 1)
+    frames, stamped, missing, repeats, apart = recorded(whole_film(WORK + "/take%d.mp4" % (Daemon.count - 1)), 1280, 720, 30, 1)
     check("Program's recording holds the sender's frames", frames > 300 and stamped == frames and missing <= 1, "frames %d missing %d repeats %d" % (frames, missing, repeats))
     check("the recording keeps picture and sound together", len(apart) >= 4 and abs(apart[len(apart) // 2]) <= 40, "ms late " + " ".join("%.1f" % a for a in apart))
     frames, stamped, missing, repeats, apart = recorded(WORK + "/iso%d.mp4" % (Daemon.count - 1), 1280, 720, 30, 1, settle=1)

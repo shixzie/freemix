@@ -48,7 +48,7 @@ echo "  the reader: $(tr '\0' ' ' <"/proc/$READER/cmdline" | cut -c1-120)"
 [ -n "${FM_DRY_NOSTOP:-}" ] || { kill -STOP "$READER"; sleep 0.4; kill -CONT "$READER"; }
 sleep 5; report "True" || fail "no report after the stop"; cp "$FM_WORK/body" "$FM_WORK/after.json"
 stop_daemon TERM; [ "$STOPPED" = 0 ] || fail "the daemon stopped with $STOPPED"
-FILE=$(find "$FM_WORK/rec" -name 'show*.mkv' | head -1); [ -n "$FILE" ] || fail "no recording"
+FILE=$(film "$FM_WORK/rec/show.mkv") || fail "the recording"
 ffmpeg -nostdin -v error -i "$FILE" -map 0:a:1 -c:a pcm_f32le -f f32le -y "$FM_WORK/desk.f32" || fail "the track does not decode"
 set +e
 /usr/bin/python3 -B tools/e2e/device_reserve.py judge "$FM_WORK"; code=$?
