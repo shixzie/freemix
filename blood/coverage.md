@@ -1,4 +1,4 @@
-# Blood coverage: 106 contract, 11 extension features, 150 packages
+# Blood coverage: 106 contract, 11 extension features, 149 packages
 
 Generated from [roadmap.toml](roadmap.toml). See [acceptance criteria](../docs/spec/feature-parity.md) and [how to run the linked tests](apps/freemix-verify/README.md).
 
