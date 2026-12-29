@@ -6052,7 +6052,8 @@ implementation). Each part adds its sentence here when it lands.
   in its own pixels and at most 65535. An input made from it saves the crop in
   the project's screen settings. What lies outside the display or window is cut
   off. One admission with a crop and one without are two sources, so the same
-  display can be admitted several times.
+  display can be admitted several times. The number is 2.202 since `crop`: a
+  daemon that does not know it would admit, and show, the whole display.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
