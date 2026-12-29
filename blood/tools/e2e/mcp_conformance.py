@@ -545,7 +545,9 @@ def every_answer(rows):
     write("sets.create", scene=scene)
     write("grades.addLibrary", name="Warm", exposure=0, contrast=1000, saturation=1000, temperature=5600, tint=0)
     write("clocks.create", clock="7", name="Countdown", kind="count_down", format="ms", preset_ms=300000)
-    write("cuesheets.create", list="7", name="Answers", cues=[{"cue": "1", "name": "A", "autoFollow": False, "steps": [{"kind": "cut"}]}])
+    write("cuesheets.create", list="7", name="Answers", cues=[{"cue": "1", "name": "A", "autoFollow": False, "steps": [
+        {"kind": "cut"}, {"kind": "page", "input": "preview", "page": 2},
+        {"kind": "visual", "scene": scene, "layer": "1", "key": "tint", "index": 0, "millionths": 500000}]}])
     write("shortcuts.save", shortcut="7", create=True, name="Answers", enabled=True, steps=["cut"])
 
     write("mixes.configure", mix=2, name="Stage", program="1", preview="2")

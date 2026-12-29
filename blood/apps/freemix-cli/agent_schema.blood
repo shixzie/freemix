@@ -112,6 +112,7 @@ priv fn agent_validate_values(params: Vec<AgentParam>, args: std.json.Value) fai
             if !p.optional { fail agent_bad(p.name) }
             continue
         }
+        if p.kind is .Array { limit } && v.is_array() && v.len() > limit { fail agent_many(p.name, limit) }
         let valid = match p.kind {
             .Id => agent_id(args, p.name)? > 0,
             .Counter => { let _ = agent_counter(args, p.name)?; true },
@@ -123,7 +124,7 @@ priv fn agent_validate_values(params: Vec<AgentParam>, args: std.json.Value) fai
             .Flag => v.is_bool(),
             .Choice(choices) => v.as_str() is .Some(s) && choices.contains(s),
             .Object => v.is_object(),
-            .Array { limit } => v.is_array() && v.len() <= limit,
+            .Array { .. } => v.is_array(),
         }
         if !valid { fail agent_bad(p.name) }
     }

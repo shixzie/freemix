@@ -70,8 +70,8 @@ priv fn ad_cue_specs(mut out: Vec<AgentSpec>) {
     let cue = agent_param("cue", .Id, "Cue ID from cuesheets.get.")
     let place = agent_param("index", .Int { low: 0, high: freemix.protocol.MAX_CUES.to_i64() - 1 }, "Place in the list, from 0. At the end without it.", true)
     let follow = agent_param("autoFollow", .Flag, "Whether the next cue fires after this one.")
-    let steps = agent_param("steps", .Array { limit: freemix.protocol.MAX_CUE_ACTIONS }, AD_STEPS)
-    let cues = "Rows {cue: ID, name, autoFollow, steps}, as cuesheets.get returns them."
+    let steps = agent_param("steps", .Array { limit: freemix.protocol.MAX_CUE_ACTIONS }, "At most ${freemix.protocol.MAX_CUE_ACTIONS} steps. ${AD_STEPS}")
+    let cues = "Rows {cue: ID, name, autoFollow, steps: at most ${freemix.protocol.MAX_CUE_ACTIONS} steps}, as cuesheets.get returns them."
     let busy = "Refused while a timer can still reach the list."
 
     out.push(agent_spec("cuesheets.get", "Reads what a cue list's cues do, with their title texts. cues.list has the list IDs. busyList is the list to stop before editing.",
