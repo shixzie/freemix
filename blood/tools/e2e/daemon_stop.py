@@ -75,7 +75,7 @@ def left_over(children, directory):
         if now >= 2:
             for pid, start in here.items():
                 if (pid, start) not in late:
-                    late[pid, start] = [name_of(pid), None]
+                    late[pid, start] = [name_of(pid, t), None]
         for (pid, start), row in late.items():
             if row[1] is None and here.get(pid) != start:
                 row[1] = now
@@ -84,18 +84,22 @@ def left_over(children, directory):
             return len(late), 0
         if now >= FOLLOW_S:
             for pid in here:
-                print("  A CHILD STAYS: %s is still there %.0f s after the daemon, state %s" % (name_of(pid), now, t[pid][2]), flush=True)
+                print("  A CHILD STAYS: %s is still there %.0f s after the daemon, state %s" % (name_of(pid, t), now, t[pid][2]), flush=True)
             return len(late), len(here)
         time.sleep(0.05 if now < 2 else 0.2)
 
 
-def name_of(pid):
+def name_of(pid, t):
+    """Its whole command line, its parent and its age: programs of ours may start with the same words."""
+    parent, start, _ = t[pid]
+    with open("/proc/uptime") as f:
+        age = float(f.read().split()[0]) - int(start) / os.sysconf("SC_CLK_TCK")
     try:
         with open("/proc/%d/cmdline" % pid, "rb") as f:
             words = f.read().replace(b"\0", b" ").decode(errors="replace").strip()
     except OSError:
         words = ""
-    return "%d (%s)" % (pid, words[:90] or "?")
+    return "%d (parent %d, %.1f s old: %s)" % (pid, parent, age, words or "?")
 
 
 def judge(directory):
