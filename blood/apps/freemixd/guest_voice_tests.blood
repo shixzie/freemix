@@ -41,8 +41,8 @@ test "guest voice: a stall of 80 ms is not heard, and one of 200 ms breaks the v
                         // A pull that is a few frames short is read slower and counts too, right before the one that breaks off.
                         assert count == 1 || count == 2
                     }
-                    // The queue waits for more after a large piece, so the silence is about as long as the stall.
-                    assert long.holes <= 1 && long.silent < 230 * 48
+                    // What came with the large piece is played at once, so the silence is far shorter than the stall.
+                    assert long.holes <= 1 && long.silent < 150 * 48
                 } } }
             }
         }
@@ -55,12 +55,12 @@ test "guest voice: the usual stall of 150 ms breaks the voice at 60 pictures a s
         for part in 0..4u64 {
             provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
                 let (heard, count) = gv_stall(freemix.types.FPS_60, every, 150, part * every / 4)?
-                assert heard.holes <= 1 && count >= heard.holes && count <= heard.holes + 1 && heard.silent < 160 * 48
+                assert heard.holes <= 1 && count >= heard.holes && count <= heard.holes + 1 && heard.silent < 100 * 48
                 holes += heard.holes
             } } }
         }
     }
-    // Everybody would have to wait 60 ms more to end that. See `guest_voice`.
+    // Only the first of a guest: see guest_adapts_tests.
     assert holes >= 3
 }
 

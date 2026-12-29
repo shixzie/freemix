@@ -13,14 +13,15 @@ test "guest media: a host with a queue of its own gets all that came, once, and 
         let row = MediaLinks.status(lobby_operator_grants())?[0]
         assert MediaLinks.hear_voice(link.guest, g).samples.is_empty() && row.voice_ms == 0 && row.gaps == 0
 
-        // Pieces of 100 ms need more, and what they need passes with them.
+        // Of a new connection nothing is known, so pieces of 100 ms get more at once.
         lt_wait(200)
         assert ml_sound(key, 2, 4_800).is_none()
         let large = MediaLinks.hear_voice(link.guest, g)
         assert large.samples.len() == 4_800 && large.hold == 7_200
-        for seq in 3..11 {
+        for seq in 3..23 {
             lt_wait(60)
             assert ml_sound(key, seq, 2_880).is_none()
+            assert MediaLinks.hear_voice(link.guest, g).samples.len() == 2_880
         }
         assert MediaLinks.hear_voice(link.guest, g).hold == MEDIA_VOICE_START
         assert media_voice_most(MEDIA_VOICE_START) == 14_400 && media_voice_most(9_600) == 19_200

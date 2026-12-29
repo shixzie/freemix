@@ -1,0 +1,114 @@
+namespace freemixd_main
+
+// What a guest's voice and picture do after the voice broke once. `gk_*`,
+// `gm_*` and `tb_*` come from the tests beside this file. The same on the built
+// daemon: tools/e2e/guest_clock.sh (stalls) and rtc_daemon.sh (stall).
+
+test "guest adapts: after its first break a voice bears the usual stall of 150 ms, again and again" {
+    for every in [60u64, 30] {
+        for part in 0..3u64 {
+            provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+                let rig = tb_rig()?
+                let f = gk_guest(mut rig, freemix.types.FPS_60, every)?
+                let usual = rig.t.paths[0].hold
+                gk_stall(mut f, 220)
+                gk_run(mut rig, mut f, 20_000)?
+                let (holes, short) = (f.holes, rig.t.paths[0].short)
+                assert holes == 1 && short >= 1 && rig.t.paths[0].hold == usual + VOICE_EXTRA
+                for _ in 0..4 {
+                    gk_stall(mut f, 150 + part * every / 3)
+                    gk_run(mut rig, mut f, 8_000)?
+                }
+                assert f.holes == holes && rig.t.paths[0].short == short && f.missing == 0
+            } } }
+        }
+    }
+}
+
+test "guest adapts: the 60 ms are given back after three minutes that did not need them, and not before" {
+    provide { std.sys.Clock.Test, GuestDice } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let f = gk_guest(mut rig, freemix.types.FPS_25, 30)?
+        let usual = rig.t.paths[0].hold
+        gk_stall(mut f, 300)
+        gk_run(mut rig, mut f, 100_000)?
+        let short = rig.t.paths[0].short
+        assert short >= 1 && rig.t.paths[0].extra == VOICE_EXTRA
+        // Without them this one would break the voice, so the minutes begin anew.
+        gk_stall(mut f, 170)
+        gk_run(mut rig, mut f, 100_000)?
+        assert rig.t.paths[0].short == short && rig.t.paths[0].extra == VOICE_EXTRA && rig.t.paths[0].hold == usual + VOICE_EXTRA
+        gk_run(mut rig, mut f, 100_000)?
+        assert rig.t.paths[0].extra == 0 && rig.t.paths[0].hold == usual && rig.t.paths[0].short == short && f.missing == 0
+    } } }
+}
+
+test "guest adapts: the camera waits as long as the voice is late, drops what would come too late, and forgets it all with the permission" {
+    provide { std.sys.Clock.Test, GuestDice, GuestPictureQueueAlone } { provide { freemix.guest.GuestLobby.Live } { provide { freemix.guest.MediaLinks.Live } {
+        let rig = tb_rig()?
+        let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
+        let (link, seat) = gm_join(lobby, "Ana")?
+        let key = freemix.guest.MediaLinks.open(seat, freemix.guest.GuestLobby.ticket(link)?.token)?.token.clone()
+        pull_guest_sound(mut rig.t, 960)
+        let _ = run_talkback(mut rig.t, 9, .Operator, .Voice { guest: link.guest, input: .Some(rig.show.inputs[0].id) })?
+        let g = new_guest_pictures()
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let format = rig.project.settings.video
+        // 300 ms late.
+        rig.t.paths[0].waits = guest_voice_hold(rig.t, freemix.guest.MEDIA_VOICE_START) + 14_400
+        let _ = freemix.guest.MediaLinks.picture(key, 1, gm_jpeg(200)?)?
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 1_000)
+        assert g.held.len() == 1 && g.decoding.is_empty()
+        gm_wait(200)
+        let _ = freemix.guest.MediaLinks.picture(key, 2, gm_jpeg(100)?)?
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 1_200)
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 1_299)
+        assert g.held.len() == 2 && g.decoding.is_empty()
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 1_300)
+        assert g.held.len() == 1 && g.decoding.len() == 1 && guest_picture_step()
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 1_310)
+        assert frames.len() == 1
+        let middle = (frames[0].frame.format.dims.height / 2 * frames[0].frame.format.dims.width + frames[0].frame.format.dims.width / 2) * 4
+        assert frames[0].frame.data[middle] > 190
+        // The voice breaks: how late it will be is not known, and the pictures keep their pace.
+        rig.t.paths[0].waits = 0
+        rig.t.paths[0].audio_in = true
+        rig.t.paths[0].away = 1
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 1_400)
+        assert g.held.len() == 1 && g.decoding.is_empty()
+        // It is back in time: only the newest is shown, at once, and after it nothing waits here.
+        rig.t.paths[0].away = 0
+        gm_wait(200)
+        let _ = freemix.guest.MediaLinks.picture(key, 3, gm_jpeg(150)?)?
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 1_410)
+        assert g.held.is_empty() && g.decoding.len() == 1 && guest_picture_step()
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 1_420)
+        assert frames[0].frame.data[middle] > 140 && frames[0].frame.data[middle] < 160 && !guest_photo_waits(g, link.guest.value)
+
+        rig.t.paths[0].waits = guest_voice_hold(rig.t, freemix.guest.MEDIA_VOICE_START) + 14_400
+        gm_wait(200)
+        let _ = freemix.guest.MediaLinks.picture(key, 4, gm_jpeg(200)?)?
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 1_700)
+        assert g.held.len() == 1
+        freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby, .Allow { guest: link.guest, allows: freemix.guest.LobbyAllows { audio: true } })?
+        guest_pictures_in(mut g, rig.t, rig.show, format, mut frames, 1_710)
+        assert g.held.is_empty() && frames.is_empty()
+        close_guest_pictures(mut g, mut frames)
+        GuestPictureQueue.close()
+    } } }
+}
+
+test "guest adapts: more pictures than fit wait no longer than they can, one guest's never in place of another's" {
+    let g = new_guest_pictures()
+    g.late.push((7, 5_000))
+    g.held.push(GuestHeld { guest: 8, generation: 1, term: 1, at_ms: 0, jpeg: [8u8].to_vec() })
+    for n in 0..MAX_GUEST_HELD {
+        assert due_guest_photo(mut g, 7, n * 33).is_none()
+        g.held.push(GuestHeld { guest: 7, generation: 1, term: 1, at_ms: n * 33, jpeg: [n.to_u8()].to_vec() })
+    }
+    assert due_guest_photo(mut g, 7, 800) == .Some([0u8].to_vec())
+    assert g.held.len() == MAX_GUEST_HELD && due_guest_photo(mut g, 7, 800).is_none()
+    // Of those that are due the newest, and the ones before it go.
+    assert due_guest_photo(mut g, 7, 5_066) == .Some([2u8].to_vec()) && g.held.len() == MAX_GUEST_HELD - 2
+    assert due_guest_photo(mut g, 8, 0) == .Some([8u8].to_vec())
+}

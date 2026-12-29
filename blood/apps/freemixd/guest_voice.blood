@@ -11,16 +11,18 @@ namespace freemixd_main
 // hides the drift until it is empty or full.
 //
 // So a stall of the network of 90 ms is hardly ever heard. One of 150 ms or more
-// breaks the voice more often than the older buffer did, which the clocks could
-// push to 300 ms, but for a shorter time. 200 ms would win both, and every guest
-// would answer that much later all the time. `guest_voice_tests` and the stories
-// `stalls` of guest_clock.sh and `stall` of rtc_daemon.sh hold it to that.
+// breaks the voice. 200 ms would end most of that, and every guest would answer
+// that much later all the time. So only a guest whose voice broke waits 60 ms
+// more, and gets them back after three minutes in which they were not needed:
+// then the usual stall of 150 ms is not heard again, and one of 200 sometimes.
+// `guest_voice_tests`, `guest_adapts_tests` and the stories `stalls` of
+// guest_clock.sh and `stall` of rtc_daemon.sh hold it to that.
 //
 // After a stall all that was said meanwhile comes at once. None of it is thrown
 // away: the most that may wait never falls below what waits, and the drift loop
 // takes the delay back at 5 ms a second at most, which nobody hears. Until then
-// the voice is late, also beside the guest's picture, and the producer reads by
-// how much. Only what was cut before it came here is gone: page, call and Opus
+// the voice is late, and the producer reads by how much. The guest's picture
+// waits as long, see `guest_lips`. Only what was cut before it came here is gone: page, call and Opus
 // telephone keep the newest 400 ms between two hand-overs, which is a stall of
 // the network of about 340 ms over HTTPS and 370 over WebRTC. That counts as a
 // break. A telephone in G.711 never breaks here: `SipPlayout` makes up what is
@@ -50,12 +52,18 @@ priv fn guest_voice_queue(base: freemix.audio.SourceSyncConfig, hold: u64) -> fr
 /// at 24 would have 42 ms less left for a network that stalls than it seems.
 priv fn guest_voice_hold(t: Talkback, link: u64) -> u64 { if link == 0 { 0 } else { link + talk_tick_frames(t.config) } }
 
-/// Sound that comes in larger pieces, or a slower show, needs more. What waits
-/// stays, and so do the `comes` frames that are pushed next: `hold` falls back
-/// within a second after a stall, long before what came with it is played. A
-/// second is the end, for a guest whose sound is faster than any clock.
-priv fn hold_guest_voice(mut path: TalkPath, hold: u64, comes: u64) {
-    if hold == 0 { return }
+/// 60 ms.
+priv const VOICE_EXTRA: u64 = 2_880
+/// Three minutes, in frames.
+priv const VOICE_CALM: u64 = 8_640_000
+
+/// Sound that always comes in larger pieces, or a slower show, needs more. What
+/// waits stays, and so do the `comes` frames that are pushed next. A second is
+/// the end, for a guest whose sound is faster than any clock.
+priv fn hold_guest_voice(mut path: TalkPath, asked: u64, comes: u64) {
+    if asked == 0 { return }
+    // A voice that is away comes back as soon as it can. The loop finds the rest later.
+    let hold = asked + (if path.voice.is_primed() { path.extra } else { 0 })
     let waits = std.num.min<u64>(path.voice.fill_frames() + comes, freemix.guest.MEDIA_VOICE_KEPT)
     let most = std.num.max<u64>(freemix.guest.media_voice_most(hold), waits)
     if hold == path.hold && most == path.voice.config.max_fill_frames { return }
@@ -71,6 +79,30 @@ priv fn watch_guest_voice(mut path: TalkPath) {
     }
     let fill = path.voice.fill_frames()
     path.waits = if path.waits == 0 { fill } else { (path.waits * 31 + fill) / 32 }
+}
+
+/// After a pull, which was `short` or not. A break counts once the voice is back, and from then on this guest has more room.
+priv fn judge_guest_voice(mut path: TalkPath, short: bool, frames: u64) {
+    if !path.audio_in {
+        path.away = 0
+        return
+    }
+    if short {
+        path.away += 1
+        return
+    }
+    if !path.voice.is_primed() { return }
+    if path.away > 0 {
+        path.short += path.away
+        path.away = 0
+        path.extra = VOICE_EXTRA
+        path.calm = 0
+        return
+    }
+    if path.extra == 0 { return }
+    // With less than the extra left, the voice would have broken without it.
+    path.calm = if path.voice.fill_frames() < path.extra { 0 } else { path.calm + frames }
+    if path.calm >= VOICE_CALM { path.extra = 0 }
 }
 
 /// How many ms later than usual the show has this guest's voice, from 20 on.

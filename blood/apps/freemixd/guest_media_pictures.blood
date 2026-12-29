@@ -234,6 +234,9 @@ priv struct GuestPictures {
     /// The same for guests over WebRTC, in their size.
     returns: freemix.live_video.Cache
     photos: Vec<GuestPhoto> = []
+    /// Camera pictures that wait for a late voice, and how many ms each late guest's voice is late.
+    held: Vec<GuestHeld> = []
+    late: Vec<(u64, u64)> = []
     places: Vec<GuestPlace> = []
     /// The inputs that may show guests now, as `confirm_guest_inputs` left them.
     open: Vec<u64> = []
@@ -310,10 +313,12 @@ priv fn collect_guest_pictures(mut g: GuestPictures, lines: [freemix.guest.Lobby
     let small = format
     small.dims = guest_box(format.dims, GUEST_PHOTO_SIDE)
     small.pixel = .Rgba8
+    hold_guest_photos(mut g, lines, now_ms)
     for media in lines {
         let guest = media.guest.value
         if !media.video_in || (g.decoding.any { job => job.guest == guest && !job.share }) || g.decoding.len() >= 2 * freemix.guest.MAX_GUEST_SESSIONS { continue }
-        let .Some(jpeg) = freemix.guest.MediaLinks.take_photo(media.guest, media.generation) else { continue }
+        let next = if guest_photo_waits(g, guest) { due_guest_photo(mut g, guest, now_ms) } else { freemix.guest.MediaLinks.take_photo(media.guest, media.generation) }
+        let .Some(jpeg) = move next else { continue }
         if GuestPictureQueue.offer(.Decode { guest, generation: media.generation, share: false, jpeg: move jpeg, format: small }) {
             g.decoding.push(GuestDecoding { guest, generation: media.generation, share: false, term: media.video_term })
         }
@@ -422,6 +427,7 @@ priv fn guest_pictures_in(mut g: GuestPictures, t: Talkback, show: freemix.engin
     mut frames: Vec<freemix.render.SourceFrame>, now_ms: u64) needs { freemix.guest.MediaLinks, GuestPictureQueue } {
     let lines = freemix.guest.MediaLinks.lines()
     freemix.guest.MediaLinks.camera_tick(format.rate.num, format.rate.den)
+    note_late_guests(mut g, t, lines)
     collect_guest_pictures(mut g, lines, format, now_ms)
     place_guest_pictures(mut g, t.desk.lines(), show, mut frames)
 }
@@ -533,6 +539,8 @@ priv fn close_guest_pictures(mut g: GuestPictures, mut frames: Vec<freemix.rende
     for place in g.places { clear_picture(mut frames, place.input) }
     g.places.clear()
     g.photos.clear()
+    g.held.clear()
+    g.late.clear()
     g.shares.clear()
     g.views.clear()
     freemix.guest.MediaLinks.shut()
