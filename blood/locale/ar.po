@@ -37942,3 +37942,35 @@ msgstr "يُرفض الأمر إذا تغيّر العرض منذ المراجع
 msgctxt "studio.05f11235f886"
 msgid "This script does something that your key may not do. Take that part out, or ask an administrator to save it."
 msgstr "يفعل هذا البرنامج النصي شيئًا لا يسمح به مفتاحك. أزِل ذلك الجزء، أو اطلب من مسؤول حفظه."
+
+msgctxt "studio.51044c7d70b1"
+msgid "This input is not an open media file. Open it, or choose another input."
+msgstr "هذا المدخل ليس ملف وسائط مفتوحًا. افتحه أو اختر مدخلًا آخر."
+
+msgctxt "studio.08a8bbbf0925"
+msgid "This cue cannot wait for a beat. Choose an idle one that only switches or restarts media and does not follow on."
+msgstr "لا يمكن لهذه الإشارة انتظار نبضة. اختر إشارة خاملة لا تفعل سوى تبديل المدخلات أو إعادة تشغيل الوسائط، ولا تتابع إلى التالية."
+
+msgctxt "studio.d737cad76670"
+msgid "This would restart more than one movie. Choose something that restarts only one."
+msgstr "سيعيد هذا تشغيل أكثر من فيلم واحد. اختر ما يعيد تشغيل فيلم واحد فقط."
+
+msgctxt "studio.5c20f0c786d4"
+msgid "This cannot be launched on a beat now. Check what you typed, or choose something else."
+msgstr "لا يمكن إطلاق هذا على نبضة الآن. راجع ما كتبته أو اختر شيئًا آخر."
+
+msgctxt "studio.9d06abb66cb6"
+msgid "Your rights changed before this was armed. If your role allows it again, press Arm again."
+msgstr "تغيّرت صلاحياتك قبل تسليح هذا. إذا سمح دورك بذلك مجددًا، فاضغط تسليح مرة أخرى."
+
+msgctxt "studio.3b8473e6563e"
+msgid "A transition, overlay or title is still moving. Finish it or wait, then press Arm again."
+msgstr "لا يزال هناك انتقال أو طبقة أو عنوان في حالة حركة. أنهِه أو انتظر، ثم اضغط تسليح مرة أخرى."
+
+msgctxt "studio.b541d7a97891"
+msgid "The beat passed or the tempo changed before this was armed. Press Arm again."
+msgstr "مرّت النبضة أو تغيّر الإيقاع قبل تسليح هذا. اضغط تسليح مرة أخرى."
+
+msgctxt "studio.af760c5a4c5e"
+msgid "No launch is pending any more. The line “Last” says how it ended."
+msgstr "لم يعد هناك إطلاق معلّق. يوضح السطر «الأخير» كيف انتهى."

@@ -1,0 +1,42 @@
+namespace freemix_studio_main
+
+// `cal_*` and `ckl_*` are the Tempo sheet and its session from their own tests.
+
+test "clock arm: each reason why the daemon arms or cancels no launch is said with what to do next" {
+    // The codes and words of control/beat_launch.blood.
+    for (code, issue, en, es) in [
+        ("unavailable", "beat_clip", "This input is not an open media file. Open it, or choose another input.", "Esta entrada no es un medio abierto. Ábrelo o elige otra entrada."),
+        ("unavailable", "beat_cue", "This cue cannot wait for a beat. Choose an idle one that only switches or restarts media and does not follow on.",
+            "Este cue no puede esperar un pulso. Elige uno en reposo que solo cambie de entrada o reinicie medios y no continúe con el siguiente."),
+        ("unavailable", "beat_movies", "This would restart more than one movie. Choose something that restarts only one.", "Esto reiniciaría más de un vídeo. Elige algo que reinicie solo uno."),
+        ("unavailable", "beat_target", "This cannot be launched on a beat now. Check what you typed, or choose something else.", "Esto no se puede lanzar ahora en un pulso. Revisa lo que escribiste o elige otra cosa."),
+        ("conflict", "beat_target", "This cannot be launched on a beat now. Check what you typed, or choose something else.", "Esto no se puede lanzar ahora en un pulso. Revisa lo que escribiste o elige otra cosa."),
+        ("unavailable", "beat_stopped", "Start the beat clock first.", "Inicia primero el reloj del tempo."),
+        ("permission_denied", "beat_revoked", "Your rights changed before this was armed. If your role allows it again, press Arm again.", "Tus permisos cambiaron antes de prepararlo. Si tu rol lo permite de nuevo, pulsa Preparar otra vez."),
+        ("conflict", "mix_busy", "A transition, overlay or title is still moving. Finish it or wait, then press Arm again.", "Una transición, superposición o título sigue en movimiento. Termínalo o espera y pulsa Preparar otra vez."),
+        ("conflict", "beat_missed", "The beat passed or the tempo changed before this was armed. Press Arm again.", "El pulso pasó o el tempo cambió antes de prepararlo. Pulsa Preparar otra vez."),
+        ("conflict", "already_armed", "Cancel the pending launch first.", "Cancela antes el lanzamiento pendiente."),
+        ("conflict", "not_armed", "No launch is pending any more. The line “Last” says how it ended.", "Ya no hay ningún lanzamiento pendiente. La línea «Último» dice cómo terminó."),
+    ] {
+        provide { freemix.client.ClientTransport.Memory } {
+            // Only Cancel can hear that nothing is armed, and only while the page still shows a launch.
+            let cancels = issue == "not_armed"
+            let shown = if cancels { cal_armed(.Cut) } else { cal_fired() }
+            let r = cal_open(shown)?
+            ckl_press(mut r, if cancels { CK_CANCEL_BEAT } else { CK_ARM_BEAT })
+            let command = ckl_command(cal_serve(mut r, 5, shown)?)?
+            assert command.payload is .ProductionClock { operation } && operation is .Beat { .. }
+            td_answer(ckl_rejected(command.id, code, issue))?
+            ckl_pass(mut r)?
+            let hint = clock_page_hint(r.page.state, r.page.data)
+            std.test.assert_eq("${code} ${issue}, English", hint.en, en)
+            std.test.assert_eq("${code} ${issue}, Spanish", hint.es, es)
+            assert r.page.state.flight.is_none() && r.page.state.doubt.is_none() && r.page.state.warn
+        }
+    }
+}
+
+test "clock arm: a reason that the page does not know still has the general sentence, without the daemon's words" {
+    let said = clock_page_reason("a word of tomorrow")
+    assert said.en == "The server refused this change." && said.es == "El servidor rechazó este cambio."
+}
