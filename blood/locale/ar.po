@@ -11021,11 +11021,11 @@ msgstr "المدخل {id}: فُتحت الكاميرا بالوضع {opened} و�
 
 msgctxt "cli.ac89811e70cc"
 msgid "Input {id}: {nearer} is nearer to the saved size, but has another shape."
-msgstr "المدخل {id}: الوضع {nearer} أقرب إلى الحجم المحفوظ، لكن نسبة أبعاده مختلفة."
+msgstr "المدخل {id}: الحجم {nearer} أقرب إلى الحجم المحفوظ، لكن نسبة أبعاده مختلفة."
 
-msgctxt "cli.869d53818a45"
-msgid "Input {id}: {nearer} is nearer to the saved size, but gives too few pictures a second."
-msgstr "المدخل {id}: الوضع {nearer} أقرب إلى الحجم المحفوظ، لكنه يعطي صورًا قليلة جدًا في الثانية."
+msgctxt "cli.a261d8653c85"
+msgid "Input {id}: {nearer} is nearer to the saved size, but gives only {rate} pictures a second."
+msgstr "المدخل {id}: الحجم {nearer} أقرب إلى الحجم المحفوظ، لكن عدد صوره في الثانية {rate} فقط."
 
 msgctxt "cli.9bb205e469a1"
 msgid "expected 48 kHz stereo audio"

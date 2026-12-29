@@ -15,20 +15,21 @@ test "input camera: the list says another mode than the saved one, in the row an
     camera.nearer = .Some(freemix.protocol.WireCameraMode { width: 1280, height: 960, rate_num: 30, rate_den: 1, format: "mjpeg" })
     row.lifecycle.camera = .Some(camera.clone())
     let shape = camera_sentences([row.clone()])
-    assert shape == "${said}Input 7: 1280x960@30 mjpeg is nearer to the saved size, but has another shape.\n"
+    assert shape == "${said}Input 7: 1280x960 is nearer to the saved size, but has another shape.\n"
+    camera.nearer = .Some(freemix.protocol.WireCameraMode { width: 1280, height: 960, rate_num: 15, rate_den: 2, format: "yuyv422" })
     camera.nearer_slow = true
     row.lifecycle.camera = .Some(camera)
     let slow = camera_sentences([row])
-    assert slow == "${said}Input 7: 1280x960@30 mjpeg is nearer to the saved size, but gives too few pictures a second.\n"
+    assert slow == "${said}Input 7: 1280x960 is nearer to the saved size, but gives only 7.5 pictures a second.\n"
     provide { LanguageDisk } {
         assert cli_translate(said, "es") == "Entrada 7: la cámara se abrió en 1280x720@30 mjpeg, no en el modo guardado 1920x1080@60.\n"
-        assert cli_translate(shape, "es").ends_with("\nEntrada 7: 1280x960@30 mjpeg se acerca más al tamaño guardado, pero tiene otra proporción.\n")
-        assert cli_translate(slow, "es").ends_with("\nEntrada 7: 1280x960@30 mjpeg se acerca más al tamaño guardado, pero da muy pocas imágenes por segundo.\n")
+        assert cli_translate(shape, "es").ends_with("\nEntrada 7: 1280x960 se acerca más al tamaño guardado, pero tiene otra proporción.\n")
+        assert cli_translate(slow, "es").ends_with("\nEntrada 7: 1280x960 se acerca más al tamaño guardado, pero solo da 7.5 imágenes por segundo.\n")
         let root = ""
         for at in [".", "..", "../..", "../../..", "blood"] { if std.sys.Fs.exists("${at}/pkgs/catalog") ?? false { root = at.clone(); break } }
         let arabic = freemix.catalog.read_po(std.sys.Fs.read_text("${root}/locale/ar.po")?)?
         for text in ["Input {id}: the camera opened in {opened}, not in the saved {saved}.", "Input {id}: {nearer} is nearer to the saved size, but has another shape.",
-            "Input {id}: {nearer} is nearer to the saved size, but gives too few pictures a second."] {
+            "Input {id}: {nearer} is nearer to the saved size, but gives only {rate} pictures a second."] {
             let id = freemix.catalog.catalog_id("cli", text)
             assert arabic.entries.any { e => e.id == id && !e.texts.is_empty() && !e.texts[0].is_empty() }
         }

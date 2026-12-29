@@ -104,7 +104,7 @@ priv fn camera_geometry(m: VideoMode, target: VideoMode) -> u64 { distance(m.wid
 /// Pictures a second that a mode may stay below a rate and still count as reaching it.
 priv const RATE_SLACK: u64 = 3
 
-/// A camera at this rate is smooth in a show of any rate.
+/// A camera at this rate is smooth in a show of any rate. A size is not left for a faster one because it stays below 60.
 priv const SMOOTH: u64 = 30
 
 /// The nearest among the formats with a name, or among those of them that `wished` allows. With `instead`, what
@@ -154,12 +154,6 @@ priv fn nearest_mode(modes: Vec<VideoMode>, target: VideoMode, plain: bool) -> O
     best
 }
 
-/// The rate that a camera is to reach for the asked one.
-priv fn rate_due(target: VideoMode) -> u64 { std.num.min<u64>(target.fps, SMOOTH) }
-
-/// Less than half of what is due: a row of stills, such as the sizes for photographs that webcams list at 2 a second.
-priv fn crawls(m: VideoMode, target: VideoMode) -> bool { m.fps * 2 < rate_due(target) }
-
 /// Whether `m` may be taken in the place of `near`: it has a name if `near` has one, and is in the wished format if
 /// `near` is.
 priv fn stands_in(m: VideoMode, near: VideoMode, target: VideoMode, plain: bool) -> bool {
@@ -169,12 +163,29 @@ priv fn stands_in(m: VideoMode, near: VideoMode, target: VideoMode, plain: bool)
     m.pixels != .Other
 }
 
-/// `near`, unless it crawls and another size reaches the rate. Then the nearest of those, H.264 only if there is no
-/// other. None of less than half the width counts: a sharp still says more than a tiny picture that moves.
-priv fn steady_mode(modes: Vec<VideoMode>, near: VideoMode, target: VideoMode, plain: bool) -> VideoMode {
-    if !crawls(near, target) { return near }
-    let width = std.num.min<u64>(target.width, near.width)
-    let steady: Vec<VideoMode> = modes.filter { m => stands_in(m, near, target, plain) && m.fps + RATE_SLACK >= rate_due(target) && m.width * 2 >= width }
+/// None of less than half the width takes the place of `near`: a sharp still says more than a tiny picture that moves.
+priv fn wide_enough(m: VideoMode, near: VideoMode, target: VideoMode) -> bool { m.width * 2 >= std.num.min<u64>(target.width, near.width) }
+
+/// The highest rate of a mode that may take the place of `near`, itself included, counted up to what is asked and to
+/// `SMOOTH`. So the camera is held to what it can do, and not to a show that is faster than all of its sizes.
+priv fn best_rate(modes: Vec<VideoMode>, near: VideoMode, target: VideoMode, plain: bool) -> u64 {
+    let best = 0u64
+    for m in modes {
+        if !stands_in(m, near, target, plain) || !wide_enough(m, near, target) { continue }
+        best = std.num.max<u64>(best, std.num.min<u64>(m.fps, std.num.min<u64>(target.fps, SMOOTH)))
+    }
+    best
+}
+
+/// Less than half of the camera's best: a row of stills, such as the sizes for photographs that webcams list at 2 a
+/// second.
+priv fn crawls(m: VideoMode, best: u64) -> bool { m.fps * 2 < best }
+
+/// `near`, unless it crawls. Then the nearest that does not, H.264 only if there is no other. There always is one: the
+/// mode that gave `best`.
+priv fn steady_mode(modes: Vec<VideoMode>, near: VideoMode, best: u64, target: VideoMode, plain: bool) -> VideoMode {
+    if !crawls(near, best) { return near }
+    let steady: Vec<VideoMode> = modes.filter { m => stands_in(m, near, target, plain) && wide_enough(m, near, target) && !crawls(m, best) }
     let light: Vec<VideoMode> = steady.filter { m => m.pixels != .H264 }
     nearest_mode(if light.is_empty() { steady } else { light }, target, plain) ?? near
 }
@@ -203,19 +214,19 @@ priv fn nearer_width(a: VideoMode, b: VideoMode, target: VideoMode) -> bool {
 
 /// `near`, unless it has another shape than the asked size, and one of that shape and at least half its width is there.
 /// The shape costs no rate, and it brings no H.264 with its delay in: then the bars are the smaller evil.
-priv fn shaped_mode(modes: Vec<VideoMode>, near: VideoMode, target: VideoMode, plain: bool) -> VideoMode {
+priv fn shaped_mode(modes: Vec<VideoMode>, near: VideoMode, best: u64, target: VideoMode, plain: bool) -> VideoMode {
     if same_shape(near, target) { return near }
     let rate = std.num.min<u64>(target.fps, near.fps)
     let shaped: Vec<VideoMode> = modes.filter { m =>
         stands_in(m, near, target, plain) && same_shape(m, target) && m.width * 2 >= target.width && (m.pixels != .H264 || near.pixels == .H264) &&
-            m.fps + RATE_SLACK >= rate && (!crawls(m, target) || crawls(near, target))
+            m.fps + RATE_SLACK >= rate && !crawls(m, best)
     }
-    let best: Option<VideoMode> = .None
+    let found: Option<VideoMode> = .None
     for m in shaped {
-        if best is .Some(b) && !nearer_width(m, b, target) { continue }
-        best = .Some(m)
+        if found is .Some(f) && !nearer_width(m, f, target) { continue }
+        found = .Some(m)
     }
-    let .Some(size) = best else { return near }
+    let .Some(size) = found else { return near }
     let there: Vec<VideoMode> = shaped.filter { m => m.width == size.width && m.height == size.height }
     nearest_mode(there, target, plain) ?? near
 }
@@ -224,7 +235,8 @@ priv fn shaped_mode(modes: Vec<VideoMode>, near: VideoMode, target: VideoMode, p
 /// where the asked one can be had. A camera with the asked size at a rate that moves is asked for just that.
 priv fn closest(modes: Vec<VideoMode>, target: VideoMode, plain: bool = false) -> Option<VideoMode> {
     let .Some(near) = nearest_mode(modes, target, plain) else { return .None }
-    .Some(shaped_mode(modes, steady_mode(modes, near, target, plain), target, plain))
+    let best = best_rate(modes, near, target, plain)
+    .Some(shaped_mode(modes, steady_mode(modes, near, best, target, plain), best, target, plain))
 }
 
 /// A mode that is nearer in size to the asked one than what was taken.
@@ -237,8 +249,9 @@ pub struct CameraNearer {
 
 /// Why a camera opens in a size that is not the nearest. None: it opens in the nearest.
 priv fn camera_nearer(device: Device, target: VideoMode, taken: VideoMode, plain: bool) -> Option<CameraNearer> {
-    let .Some(near) = nearest_mode(camera_pool(device, target, plain), target, plain) else { return .None }
-    if near.width == taken.width && near.height == taken.height { .None } else { .Some(CameraNearer { mode: near, slow: crawls(near, target) }) }
+    let modes = camera_pool(device, target, plain)
+    let .Some(near) = nearest_mode(modes, target, plain) else { return .None }
+    if near.width == taken.width && near.height == taken.height { .None } else { .Some(CameraNearer { mode: near, slow: crawls(near, best_rate(modes, near, target, plain)) }) }
 }
 
 /// The same for a camera that gives `width` x `height`. None also when that is not the size that it was asked for: then
