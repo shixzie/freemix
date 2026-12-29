@@ -11,8 +11,10 @@ trap 'exit 143' TERM
 mkdir -p "$FM_WORK/a" "$FM_WORK/b"
 FM_WORK="$FM_WORK/a" timeout --foreground 800 python3 tools/e2e/hostile_ports.py "${HOSTILE_SECONDS:-60}" tls web ws control lan vmix >"$FM_WORK/a.out" 2>&1 & A=$!
 FM_WORK="$FM_WORK/b" timeout --foreground 800 python3 tools/e2e/hostile_ports.py "${HOSTILE_SECONDS:-60}" rtc osc omt rtmp vmixhttp status >"$FM_WORK/b.out" 2>&1 & B=$!
-code=0
-wait "$A" || code=1
-wait "$B" || code=1
+code=0 none=0
+for half in "$A" "$B"; do
+    wait "$half" || case $? in 75) none=75 ;; *) code=1 ;; esac
+done
+[ "$code" -ne 0 ] || code=$none
 cat "$FM_WORK/a.out" "$FM_WORK/b.out"
 exit "$code"

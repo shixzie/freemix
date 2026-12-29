@@ -8,13 +8,18 @@ its network that no operator named: whatever reaches it was sent there by the st
 import base64, http.client, http.server, json, os, random, secrets, signal, socket, ssl, subprocess, sys, threading, time
 
 BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
-bad, asked, reached = [], [], []
+bad, untried, asked, reached = [], [], [], []
 TLS = " tls\n" in subprocess.run(["ffmpeg", "-v", "error", "-protocols"], capture_output=True, text=True).stdout.replace("\r", "")
 
 
 def check(name, ok, seen=""):
     print("%s %s%s" % ("PASS" if ok else "FAIL", name, "" if ok else ": %s" % str(seen)[:600]), flush=True)
     if not ok: bad.append(name)
+
+
+def not_tried(why, *names):
+    """A row that this machine cannot try is no pass: the script ends without a verdict then."""
+    for name in names: print("UNTRIED %s: %s" % (name, why), flush=True); untried.append(name)
 
 
 def serve(where, answer):
@@ -134,9 +139,9 @@ seen = len(reached)
 state, log = play("allowed", 9, more=("--allow-stream-host", "127.0.0.2:%d" % INNER))
 check("--allow-stream-host lets the playlist reach that server", "GET /allowed.ts" in reached[seen:], (state, reached[seen:][:4], log[-500:]))
 # FFmpeg opens `httpproxy:` itself, and TLS through the gate needs that protocol. See stream_gate.blood.
-seen = len(reached)
+before, seen = len(asked), len(reached)
 state, log = play("past", 9)
-check("a playlist that names httpproxy: gets a bare CONNECT line at most, never a request", not [r for r in reached[seen:] if not r.startswith("CONNECT ")], reached[seen:][:4])
+check("a playlist that names httpproxy: gets a bare CONNECT line at most, never a request", len(asked) > before and not [r for r in reached[seen:] if not r.startswith("CONNECT ")], (state, asked[before:][:3], reached[seen:][:4], log[-500:]))
 print("NOTE httpproxy: lines that reached the other address: %d" % len(reached[seen:]))
 
 
@@ -339,10 +344,19 @@ check("a camera that redirects later leads its direct recording nowhere", "since
 # ---- RTSP in TLS. FFmpeg follows the redirect, and the gate judges where to. Some FFmpegs are built without TLS.
 def checks_rtsps(server):
     """Whether this FFmpeg, told to check certificates, also checks that of an rtsps server. 7.1 does not, 8.1 does."""
-    called, heard = server.calls, len(server.asked)
-    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-tls_verify", "1", "-rtsp_transport", "tcp", "-i", at(server, "/cam"), "-t", "0.2", "-f", "null", "-"], capture_output=True, text=True, timeout=60)
-    if server.calls == called: sys.exit("FAIL this FFmpeg does not even call an rtsps server: " + r.stderr[-400:])
-    return len(server.asked) == heard
+    def asks(verify):
+        called, heard = server.calls, len(server.asked)
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-tls_verify", verify, "-rtsp_transport", "tcp", "-i", at(server, "/cam"), "-t", "0.2", "-f", "null", "-"], capture_output=True, text=True, timeout=60)
+        if server.calls == called: sys.exit("FAIL this FFmpeg does not even call an rtsps server: " + r.stderr[-400:])
+        return len(server.asked) > heard, r.stderr[-400:]
+    # Told not to check, it has to ask this camera something. Else its silence comes from a fault between the two and is no check.
+    heard, why = asks("0")
+    if not heard: sys.exit("FAIL this FFmpeg asks nothing of an rtsps server even when it is told not to check the certificate: " + why)
+    return not asks("1")[0]
+
+
+TLS_ROWS = ("an RTSP camera in TLS plays with its own certificate", "a server in TLS with a long name plays", "a redirect in TLS on the camera itself plays",
+            "a redirect in TLS to rtsps of another address is refused and named", "a redirect in TLS to rtsp of another address is refused and named")
 
 
 if TLS:
@@ -354,7 +368,7 @@ if TLS and checks_rtsps(sealed):
     calls, heard = sealed.calls, len(sealed.asked)
     state, log = play("rtsps", 25, "failed", url=at(sealed, "/cam"))
     check("an FFmpeg that checks certificates asks nothing of an RTSP camera that vouches for itself", state == "failed" and sealed.calls > calls and len(sealed.asked) == heard, (state, sealed.calls - calls, sealed.asked[heard:][:4], log[-500:]))
-    print("NOTE this FFmpeg checks the certificate of rtsps, and freemixd takes no authority for such an input: the redirects in TLS were not tried")
+    not_tried("this FFmpeg checks the certificate of rtsps, and freemixd takes no authority for such an input", *TLS_ROWS)
 elif TLS:
     state, log = play("rtsps", 25, "playing", url=at(sealed, "/cam"))
     check("an RTSP camera in TLS plays with its own certificate", state == "playing", (state, sealed.asked[-5:], log[-500:]))
@@ -367,6 +381,9 @@ elif TLS:
         before, seen = len(sealed.asked), server.calls
         state, log = play("rtsps" + path[1:], 9, url=at(sealed, path))
         check("a redirect in TLS to %s of another address is refused and named" % server.scheme, len(sealed.asked) > before and server.calls == seen and "kept from 127.0.0.2:%d" % server.port in log, (state, server.calls - seen, log[-500:]))
-else: print("NOTE this FFmpeg has no TLS: five rows about rtsps were not tried, and the https address was never asked for")
+else: not_tried("this FFmpeg has no TLS", *TLS_ROWS, "a playlist's https address, asked for in TLS")
 if bad: sys.exit("FAIL " + ", ".join(bad))
+if untried:
+    print("NO VERDICT: %d rows were not tried with this FFmpeg; every other one passed" % len(untried))
+    sys.exit(75)
 print("PASS hostile sources")
