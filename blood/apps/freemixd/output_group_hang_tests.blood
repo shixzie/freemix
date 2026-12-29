@@ -3,13 +3,13 @@ namespace freemixd_main
 // A group stop while one encoder will not go away. When each is ended is judged with a clock of its own in
 // pkgs/live_sink/stop_order_tests.blood, and in real time by tools/e2e/output_stop.sh.
 
-priv fn ogh_are(when: str, live: MediaState, want: str) {
+priv fn ogh_are(when: str, live: MediaState, want: str) needs { std.test.Asserts } {
     let got = og_states(live)
     std.test.assert_eq("${when}: ${got}, and not ${want}", got == want, true)
 }
 
 /// How many outputs were asked to stop, and in which order.
-priv fn ogh_asked(when: str) needs { OgStage } {
+priv fn ogh_asked(when: str) needs { OgStage, std.test.Asserts } {
     let got = std.text.join(OgStage.stops(), " ")
     std.test.assert_eq("${when}, asked to stop: ${got}", got == "srt:9001 srt:9002 srt:9003 file", true)
 }
