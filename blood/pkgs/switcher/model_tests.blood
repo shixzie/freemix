@@ -219,6 +219,24 @@ priv fn channel_queue_short(s: SwitcherState) -> bool {
     }
 }
 
+/// What a channel shows follows from its state: at rest all or nothing, under way the opacity of its step. A turn that
+/// itself moves the picture is a fault of the step and not of a state: overlay_turn_tests.blood has it.
+priv fn push_overlay_opacity(s: SwitcherState, mut broken: Vec<verify.FailureId>) {
+    for ch in s.overlays {
+        let name = match ch.automatic {
+            .None => if ch.opacity == (if ch.active { 255u8 } else { 0u8 }) { "" } else { "overlay_opacity_at_rest" },
+            .Some(run) => if !ch.active || run.target_opacity != (if run.target_active { 255u8 } else { 0u8 }) {
+                "overlay_wrong_end"
+            } else if run.duration_frames > 0 && ch.opacity != run.opacity_at(run.elapsed_frames) {
+                "overlay_opacity_of_step"
+            } else {
+                ""
+            },
+        }
+        if name != "" { broken.push(verify.FailureId.invariant(name, verify.FailureKind.Custom(name))) }
+    }
+}
+
 impl verify.Model<SwitcherState, AuxAct> for AuxModel {
     fn init(_m: Self, mut out: Vec<SwitcherState>) {
         out.push(aux_init())
@@ -245,6 +263,7 @@ impl verify.Model<SwitcherState, AuxAct> for AuxModel {
     }
     fn check(_m: Self, s: SwitcherState, mut broken: Vec<verify.FailureId>) {
         push_invariants(s, mut broken)
+        push_overlay_opacity(s, mut broken)
     }
 }
 

@@ -87,3 +87,60 @@ test "overlay turn: a channel that has been set to cut cuts, and one that was on
     held.request_take(input(3))
     assert held.active && held.automatic.is_none() && held.opacity == 255
 }
+
+test "overlay turn: from every opacity the order moves nothing, and each frame after it goes toward the end" {
+    for on in [true, false] {
+        for n in 0..=255 {
+            let from = n.to_u8()
+            // Under way in the other direction, and at this opacity now.
+            let ch = ott_on(.Fade, 12)
+            ch.opacity = from
+            ch.automatic = .Some(AutomaticOverlayTransition {
+                start_opacity: from, target_opacity: if on { 0u8 } else { 255u8 }, target_active: !on, duration_frames: 12,
+                elapsed_frames: 0, hold: false, motion: .None,
+            })
+            if on { ch.request_take(input(3)) } else { ch.request_off() }
+            assert (on, from, ch.opacity) == (on, from, from)
+            for frame in 1..=12 {
+                let before = ch.opacity
+                let _ = ch.advance()
+                let (low, high) = if on { (before, ch.opacity) } else { (ch.opacity, before) }
+                // A twelfth of the way is 22 at most.
+                assert (on, from, frame, low <= high && high - low <= 22) == (on, from, frame, true)
+            }
+            assert (on, from, ch.active, ch.opacity) == (on, from, on, if on { 255u8 } else { 0u8 })
+            assert ch.automatic.is_none()
+        }
+    }
+}
+
+test "overlay turn: the next of the queue turns round when it is the one that leaves, and what waits behind it stays" {
+    let state = SwitcherState.initial()
+    for command in [
+        SwitcherCommand.ConfigureOverlayTransition { channel: 2, transition: .Fade, duration_frames: 12 },
+        .TakeOverlay { channel: 2, source: input(3) },
+        .QueueOverlay { channel: 2, source: input(3) },
+        .QueueOverlay { channel: 2, source: input(4) },
+        .RequestOverlayOff { channel: 2 },
+        .Tick, .Tick, .Tick,
+    ] {
+        let out = step(state, command)
+        assert out.result is .Applied { .. }
+        state = out.state
+    }
+    let shown = state.overlays[1].opacity
+    assert shown == 192
+    state = step(state, .TakeNextOverlay { channel: 2 }).state
+    let ch = state.overlays[1].clone()
+    assert (ch.source, ch.active, ch.opacity) == (.Some(input(3)), true, shown)
+    assert ch.queue == [input(4)]
+    state = step(state, .Tick).state
+    assert state.overlays[1].opacity == 197
+    // The one behind it is another input: it comes in from nothing.
+    state = step(state, .TakeNextOverlay { channel: 2 }).state
+    ch = state.overlays[1].clone()
+    assert (ch.source, ch.active, ch.opacity) == (.Some(input(4)), true, 0u8)
+    assert ch.queue.is_empty()
+    state = step(state, .Tick).state
+    assert state.overlays[1].opacity == 21
+}
