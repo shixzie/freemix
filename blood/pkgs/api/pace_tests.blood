@@ -85,13 +85,14 @@ test "api pace: what stops, ends or takes off the air is counted apart, and what
     for query in ["Function=FadeToBlack", "function=fadetoblack", "Function=StopRecording", "Function=StartStopRecording", "Function=StopStreaming", "Function=StartStopStreaming&Value=0",
         "Function=StopMultiCorder", "Function=StopSRTOutput", "Function=OverlayInputAllOff", "Function=OverlayInput1Out", "Function=OverlayInput1Off", "Function=OverlayInput1&Input=1",
         "Function=OverlayInput8Last", "Function=ScriptStopAll", "Function=StopPlayList", "Function=PTZMoveStop&Input=1", "Function=SetFader&Value=0", "Function=SetFader&Value=255",
-        "function=setfader&value=255", "Function=SetMasterVolume&Value=0", "Function=SetMasterVolume&Value=100", "Function=SetBusAVolume&Value=0.0", "Function=SetVolume&Input=1&Value=0",
+        "function=setfader&value=255", "Function=SetMasterVolume&Value=0", "Function=SetBusAVolume&Value=0.0", "Function=SetVolume&Input=1&Value=0",
         "Function=SetHeadphonesVolume&Value=0", "Function=SetVolumeBusMixerA&Input=1&Value=0", "Function=SetVolumeBusMixer&Input=1&Value=A,0", "Function=SetVolumeChannelMixer&Input=1&Value=2,0"] {
         for path in ["/api", "/vmix"] { std.test.assert_eq("${path}?${query}", api_act(.Get, path, query, ""), .Ends) }
     }
     for query in ["Function=Cut", "Function=StartRecording", "Function=StartStreaming", "Function=OverlayInput1In&Input=1", "Function=StartPlayList", "Function=NextPlayListEntry", "Function=PTZMoveUp&Input=1",
         "Function=SetFader&Value=1", "Function=SetFader&Value=100", "Function=SetFader&Value=254", "Function=SetFader", "Function=SetFader&Value=", "Function=SetMasterVolume&Value=50", "Function=SetVolume&Input=1&Value=50",
-        "Function=SetVolumeBusMixer&Input=1&Value=A,50", "Function=SetBalance&Input=1&Value=0"] {
+        "Function=SetVolumeBusMixer&Input=1&Value=A,50",
+        "Function=SetMasterVolume&Value=100", "Function=SetVolume&Input=1&Value=100", "Function=SetVolumeBusMixer&Input=1&Value=A,100", "Function=SetBalance&Input=1&Value=0"] {
         std.test.assert_eq("/api?${query}", api_act(.Get, "/api", query, ""), .Acts)
     }
     for (path, body, act) in [("/api/record/stop", "{\"recorder\":1}", ApiAct.Ends), ("/api/stream/stop", "{\"target\":1}", .Ends), ("/api/overlays", "{\"channel\":1,\"active\":false}", .Ends),

@@ -45,8 +45,9 @@ pub fn api_act(method: http.Method, path: str, query: str, body: str) -> ApiAct 
 }
 
 /// Whether the function stops or ends something, takes it off the air or stops a camera head. A button that switches on
-/// and off is one of them, since it may be the only "off" that a panel has. So is a T-bar or a fader at its end: a T-bar
-/// that stays short of it keeps two pictures on Program and every take refused. A cut is not, nor a value between.
+/// and off is one of them, since it may be the only "off" that a panel has. So are a T-bar at either end, since one
+/// that stays short of it keeps two pictures on Program and every take refused, and a volume of 0. A cut is not, nor any
+/// other value.
 fn VmixCall.ends(call: VmixCall) -> bool {
     if call.op is .FadeToBlack | .OverlayAllOff | .Overlay(_, .Out | .Off | .Toggle | .Last) | .Record(.Off | .Toggle) | .Stream(.Off | .Toggle)
         | .MultiCorder(.Off | .Toggle) | .Srt(.Off | .Toggle) | .DelayRecord(.Off | .Toggle) | .Script(.Stop | .StopAll) | .PlayList(.Stop) | .PtzStop {
@@ -54,15 +55,15 @@ fn VmixCall.ends(call: VmixCall) -> bool {
     }
     let value = vmix_optional(call.parameters, "Value") ?? ""
     match call.op {
-        .Fader => vmix_at_end(value, 255),
-        .Volume | .BusVolume(_) | .HeadphoneVolume => vmix_at_end(value, 100),
+        .Fader => vmix_sets(value, 0) || vmix_sets(value, 255),
+        .Volume | .BusVolume(_) | .HeadphoneVolume => vmix_sets(value, 0),
         // These two may have the bus or the channel in front.
-        .SendVolume(_) | .ChannelVolume(_) => vmix_at_end(if std.text.find(value, ",") is .Some(at) { value[at + 1..value.len()].clone() } else { value }, 100),
+        .SendVolume(_) | .ChannelVolume(_) => vmix_sets(if std.text.find(value, ",") is .Some(at) { value[at + 1..value.len()].clone() } else { value }, 0),
         _ => false,
     }
 }
 
-priv fn vmix_at_end(value: str, top: i64) -> bool { vmix_decimal(value) is .Some(at) && (at == 0 || at == top * 1_000_000) }
+priv fn vmix_sets(value: str, whole: i64) -> bool { vmix_decimal(value) is .Some(at) && at == whole * 1_000_000 }
 
 /// One client: a token at an address. The same token at two addresses is two, since several panels may share one.
 @derive(Eq, Show)

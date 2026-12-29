@@ -6165,8 +6165,8 @@ Counted as stops are `/api/record/stop`, `/api/stream/stop`, `/api/overlays` wit
 `active` false, and these functions: fade to black; an overlay off, or the button
 that switches it on and off; the stop of a recording or a stream, or the button
 that starts and stops it; the stop of the playlist or of all scripts; and
-`SetFader` with 0 or 255 and a volume of 0 or 100, the two ends of a T-bar and a
-fader. A cut is an ordinary command.
+`SetFader` with 0 or 255, the two ends of a T-bar, and a volume of 0. A cut is an
+ordinary command.
 
 Not counted at all: reads, `POST /api/monitor/room/desk`,
 `/api/monitor/replay/a` and `/api/monitor/replay/b`, and whatever comes in through
