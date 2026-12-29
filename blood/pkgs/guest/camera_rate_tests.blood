@@ -1,0 +1,51 @@
+namespace freemix.guest
+
+// What the producer is told of a camera whose pictures do not all reach the show. Test clock and the real lobby.
+
+priv fn cr_told() -> Option<LobbyCamera> needs { GuestLobby } fails { LobbyRefusal } { GuestLobby.desk(lobby_operator_grants(), 0)?.people[0].camera }
+
+/// Ten pictures a second for five seconds. The show takes one after every `every`, and the worker left `skipped` out before each.
+priv fn cr_run(guest: GuestId, key: str, every: u64, skipped: u64) needs { GuestLobby, MediaLinks, std.sys.Clock.TestControl } fails { LobbyRefusal } {
+    let media = MediaLinks.lines()[0]
+    for seq in 1..51 {
+        lt_wait(100)
+        let _ = MediaLinks.receive_picture(key, MediaStamp { rtc: true, skipped, seq, term: media.video_term }, ml_jpeg(64, 36))?
+        if seq % every == 0 { assert MediaLinks.take_photo(guest, media.generation).is_some() }
+    }
+}
+
+test "guest camera: the producer is told how many pictures the show takes, while the camera is on" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        assert cr_told()?.is_none()
+        cr_run(link.guest, key, 1, 0)?
+        assert cr_told()? == .Some(LobbyCamera { shown_per_s: 10, skipped_per_s: 0 })
+        // Switched off, there is nothing to tell.
+        assert lt_do(lobby, .Allow { guest: link.guest, allows: LobbyAllows { audio: true } }).is_none()
+        assert cr_told()?.is_none()
+    } } }
+}
+
+test "guest camera: pictures that a newer one replaced are told as left out" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        cr_run(link.guest, key, 2, 0)?
+        assert cr_told()? == .Some(LobbyCamera { shown_per_s: 5, skipped_per_s: 5 })
+        // Nothing newer came: an old figure is not kept.
+        lt_wait(LOBBY_CAMERA_MS - 1)
+        assert cr_told()?.is_some()
+        lt_wait(1)
+        assert cr_told()?.is_none()
+    } } }
+}
+
+test "guest camera: what the worker left out counts too" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { GuestLobby.Live } { provide { MediaLinks.Live } {
+        let lobby = GuestLobby.open(lobby_admin_grants())?
+        let (link, _, key) = ml_open(lobby, "Ana")?
+        cr_run(link.guest, key, 1, 2)?
+        assert cr_told()? == .Some(LobbyCamera { shown_per_s: 10, skipped_per_s: 20 })
+    } } }
+}

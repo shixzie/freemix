@@ -1,0 +1,10 @@
+namespace freemix_studio_main
+
+test "guest studio: a camera's figure stands with the health, and what is left out in capitals" {
+    let p = gdt_person(2, .Some(1))
+    assert !guest_desk_stats(p).1.contains("Camera")
+    p.camera = .Some(freemix.protocol.GuestCameraRate { shown_per_s: 25, skipped_per_s: 1 })
+    assert guest_desk_stats(p).1.contains("Camera 25/s") && !guest_desk_stats(p).1.contains("SKIPS")
+    p.camera = .Some(freemix.protocol.GuestCameraRate { shown_per_s: 12, skipped_per_s: 13 })
+    assert guest_desk_stats(p).1.contains("SKIPS 13/s")
+}

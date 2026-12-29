@@ -78,6 +78,9 @@ test "guest lobby: text quotes what guests wrote and hides what was withdrawn" {
     assert text.contains("guest 3 name=\"Ana \\\"A\\\"\" waiting ready connected grant=mic,chat lag_ms=40 mic=on camera=off")
     assert text.contains("invite 2 name=\"Bo\" slot=4 pin minutes_left=2\n") && text.contains("group 1 1 3\n")
     assert text.contains("message 5 from=\"Ana\" to=guest:1 \"a\\nb\"\n") && text.contains("to=group:1 withdrawn\n")
+    let counted = gb_status()
+    counted.people[0].camera = .Some(freemix.protocol.GuestCameraRate { shown_per_s: 12, skipped_per_s: 13 })
+    assert !text.contains("pictures_per_s") && guest_board_text(counted).contains(" lag_ms=40 pictures_per_s=12 skipped_per_s=13 mic=on")
     let person = gb_status().people[0].clone()
     person.connected = false
     assert !guest_board_ready(person)

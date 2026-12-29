@@ -1,0 +1,17 @@
+namespace freemix.gateway
+
+test "web guests: left out pictures and a silent page are told in both languages, and only then" {
+    // With both languages in it, as for a loaded one.
+    let t = Tongue { es: false, tag: "de", spanish: false, finished: false }
+    let p = gp_status(true).people[0].clone()
+    let plain = guest_health(t, p)
+    assert !plain.contains("Camera pictures") && !plain.contains("Last word")
+    p.camera = .Some(freemix.protocol.GuestCameraRate { shown_per_s: 25, skipped_per_s: 1 })
+    p.report_age_ms = .Some(9_999)
+    let well = guest_health(t, p)
+    assert well.contains("<bdi>25/s</bdi>") && !well.contains("Left out") && !well.contains("Last word")
+    p.camera = .Some(freemix.protocol.GuestCameraRate { shown_per_s: 12, skipped_per_s: 13 })
+    p.report_age_ms = .Some(10_000)
+    let ill = guest_health(t, p)
+    for words in ["<bdi>12/s</bdi>", "<bdi>13/s</bdi>", "Left out", "Descartadas", "too many cameras", "demasiadas cámaras", "Last word", "Última señal", "<bdi>10 s</bdi>"] { assert ill.contains(words) }
+}

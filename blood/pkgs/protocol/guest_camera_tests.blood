@@ -1,0 +1,13 @@
+namespace freemix.protocol
+
+test "guest lobby: a camera's figure is left out without a camera, and a tenth is worth a warning" {
+    let person = gl_status().people[0].clone()
+    assert !std.json.encode(person).contains("skipped_per_s")
+    person.camera = .Some(GuestCameraRate { shown_per_s: 12, skipped_per_s: 13 })
+    let wire = std.json.encode(person)
+    assert wire.contains("\"camera\":{\"shown_per_s\":12,\"skipped_per_s\":13}")
+    assert std.json.decode<GuestPerson>(wire)? == person
+    for (shown, skipped, skips) in [(27u32, 3u32, true), (28u32, 3u32, false), (0u32, 1u32, true), (0u32, 0u32, false), (25u32, 0u32, false)] {
+        assert GuestCameraRate { shown_per_s: shown, skipped_per_s: skipped }.skips() == skips
+    }
+}

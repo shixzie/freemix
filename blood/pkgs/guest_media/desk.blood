@@ -64,6 +64,8 @@ pub struct RtcSeat {
     priv mark: Option<u64> = .None
     priv voice: Vec<f32> = []
     priv photo: Option<Vec<u8>> = .None
+    /// Camera pictures left out since the show was told.
+    priv skipped: u64 = 0
     /// Which of the shared return pictures they get, if their browser takes any.
     priv back: Vec<ReturnSeat> = []
     priv shares_ms: u64 = 0
@@ -398,15 +400,28 @@ priv fn seat_step(mut s: RtcSeat, mut route: VtRoute, now_ms: u64, mut sends: Ve
     seat_camera(mut s, here, turn, now_ms)
 }
 
+/// Keeps the newest picture that is not too large, and says how many were left out for it.
+priv fn seat_keep(mut photo: Option<Vec<u8>>, pictures: [Vec<u8>]) -> u64 {
+    let out: u64 = 0
+    for p in pictures {
+        if p.len() > freemix.guest.MAX_MEDIA_JPEG { out += 1; continue }
+        if photo.is_some() { out += 1 }
+        photo = .Some(p.clone())
+    }
+    out
+}
+
 priv fn seat_camera(mut s: RtcSeat, here: bool, turn: u64, now_ms: u64) -> bool
     needs { freemix.guest.MediaLinks, freemix.process.Processes } {
-    for p in s.call.pictures() { if p.len() <= freemix.guest.MAX_MEDIA_JPEG { s.photo = .Some(p.clone()) } }
+    let came = s.call.pictures()
+    s.skipped += s.call.take_skipped() + seat_keep(mut s.photo, came)
     if here && s.call.connected() && (s.photo.is_some() || now_ms >= s.picture_ms) {
         s.picture_ms = now_ms + EMPTY_PICTURE_MS
         let photo = s.photo.take() ?? []
-        let stamp = freemix.guest.MediaStamp { seq: turn, term: s.media.video_term, rtc: true }
+        let stamp = freemix.guest.MediaStamp { seq: turn, term: s.media.video_term, rtc: true, skipped: s.skipped }
         match (try freemix.guest.MediaLinks.receive_picture(s.token, stamp, photo)) {
             .Ok(back) => {
+                s.skipped = 0
                 seat_follow(mut s, back.media, now_ms)
             }
             .Err(.RateLimited) => if !photo.is_empty() { s.photo = .Some(move photo) }

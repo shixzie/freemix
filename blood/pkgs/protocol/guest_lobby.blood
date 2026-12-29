@@ -209,6 +209,16 @@ pub struct GuestChannel {
     pub page: bool
 }
 
+/// What became of a guest's camera pictures in the server, over the last seconds.
+@derive(Copy, Eq, Show, std.Json)
+pub struct GuestCameraRate {
+    pub shown_per_s: u32
+    pub skipped_per_s: u32
+}
+
+/// Whether so many are left out, a tenth or more, that an operator should know.
+pub fn GuestCameraRate.skips(c: GuestCameraRate) -> bool { c.skipped_per_s > 0 && c.skipped_per_s.to_u64() * 9 >= c.shown_per_s.to_u64() }
+
 @derive(Eq, Show, std.Json)
 pub struct GuestPerson {
     pub guest: u64
@@ -225,6 +235,8 @@ pub struct GuestPerson {
     /// Measured by the server, unlike the report.
     pub lag_ms: Option<u32>
     pub media: bool
+    /// Absent without a camera on air, and from a server that does not count.
+    @std.Json(omit_empty: true) pub camera: Option<GuestCameraRate> = .None
     @std.Json(omit_empty: true) pub channels: Vec<GuestChannel> = []
 }
 

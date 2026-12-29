@@ -206,11 +206,21 @@ priv fn guest_echo(t: Tongue, tenths: u32) -> str {
     out
 }
 
+/// How many of the camera's pictures reach the show, and why some do not once that is worth knowing.
+priv fn guest_camera(t: Tongue, c: freemix.protocol.GuestCameraRate) -> str {
+    let out = "<li>${say(t, "Camera pictures the show takes", "Imágenes de cámara que toma el programa")}: <bdi>${c.shown_per_s}/s</bdi></li>"
+    if c.skips() { out.push("<li>${say(t, "Left out", "Descartadas")}: <bdi>${c.skipped_per_s}/s</bdi> (${say(t, "too many cameras are on, or this computer is too busy", "hay demasiadas cámaras activas o este equipo está muy ocupado")})</li>") }
+    out
+}
+
 /// What the server measured, then what the guest's browser reports.
 priv fn guest_health(t: Tongue, p: freemix.protocol.GuestPerson) -> str {
     let out = "<ul class='health'><li>${if p.connected { say(t, "Connected", "Conectado") } else { say(t, "Not connected", "Sin conexión") }}</li>"
     if p.slot is .Some(_) { out.push("<li>${if p.media { say(t, "Picture and sound arrive", "Llegan imagen y sonido") } else { say(t, "No picture or sound arrives", "No llega imagen ni sonido") }}</li>") }
     if p.lag_ms is .Some(n) { out.push("<li>${say(t, "Delay", "Retardo")}: <bdi>${n} ms</bdi></li>") }
+    if p.camera is .Some(c) { out.push(guest_camera(t, c)) }
+    // Sound and picture can go on while the page's own requests are stuck.
+    if p.connected && (p.report_age_ms ?? 0) >= 10_000 { out.push("<li>${say(t, "Last word from the guest's page", "Última señal de la página del invitado")}: <bdi>${(p.report_age_ms ?? 0) / 1_000} s</bdi></li>") }
     if p.report is .Some(r) {
         out.push(guest_device(t, say(t, "Camera", "Cámara"), r.camera))
         out.push(guest_device(t, say(t, "Microphone", "Micrófono"), r.microphone))

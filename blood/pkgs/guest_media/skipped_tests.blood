@@ -1,0 +1,23 @@
+namespace freemix.guest_media
+
+// Pictures left out on the way to the show are counted. No decoder runs.
+
+test "guest media: decoded pictures nobody took in time are counted once, and the newest stay" {
+    let v = PictureIn.new(.Vp8, PictureShape { form: .Jpeg, width: 640, height: 640, rate: 30 })?
+    for n in 1..7u8 { picture_put(mut v, [n].to_vec()) }
+    assert v.take_skipped() == 2
+    assert v.take_skipped() == 0
+    assert v.take() == [[3u8].to_vec(), [4u8].to_vec(), [5u8].to_vec(), [6u8].to_vec()].to_vec()
+}
+
+test "guest media: of several pictures in one turn the newest goes on, and the others are counted" {
+    let photo: Option<Vec<u8>> = .None
+    assert seat_keep(mut photo, [[1u8].to_vec()].to_vec()) == 0
+    assert photo == .Some([1u8].to_vec())
+    // The first still waited.
+    assert seat_keep(mut photo, [[2u8].to_vec(), [3u8].to_vec()].to_vec()) == 2
+    assert photo == .Some([3u8].to_vec())
+    // One that is too large never goes on.
+    assert seat_keep(mut photo, [Vec.filled(freemix.guest.MAX_MEDIA_JPEG + 1, 0u8)].to_vec()) == 1
+    assert photo == .Some([3u8].to_vec())
+}

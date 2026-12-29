@@ -8135,6 +8135,22 @@ msgctxt "web.5ce90261899a"
 msgid "Lost packets"
 msgstr "الحزم المفقودة"
 
+msgctxt "web.df3c06ce986f"
+msgid "Camera pictures the show takes"
+msgstr "صور الكاميرا التي يأخذها العرض"
+
+msgctxt "web.d9287c9fc2d4"
+msgid "Left out"
+msgstr "صور متروكة"
+
+msgctxt "web.95fc33a8d7cf"
+msgid "too many cameras are on, or this computer is too busy"
+msgstr "كاميرات كثيرة تعمل، أو هذا الحاسوب مشغول جدًا"
+
+msgctxt "web.96749a444056"
+msgid "Last word from the guest's page"
+msgstr "آخر إشارة من صفحة الضيف"
+
 msgctxt "web.2a18adb7b380"
 msgid "What this figure means"
 msgstr "معنى هذا الرقم"

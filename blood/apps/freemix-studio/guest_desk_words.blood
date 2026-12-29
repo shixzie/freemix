@@ -124,6 +124,10 @@ priv fn guest_desk_stats(p: freemix.protocol.GuestPerson) -> (str, str) {
     let parts: Vec<str> = []
     if p.lag_ms is .Some(ms) { parts.push("Lag ${ms} ms") }
     parts.push(if p.media { "Media connected" } else { "No media" })
+    if p.camera is .Some(c) {
+        parts.push("Camera ${c.shown_per_s}/s")
+        if c.skips() { parts.push("SKIPS ${c.skipped_per_s}/s: too many cameras, or a busy server") }
+    }
     let .Some(r) = p.report else { return ("No device report yet. / Sin informe de dispositivos.", std.text.join(parts, "   ·   ")) }
     let devices = [guest_desk_health("Microphone", r.microphone), guest_desk_health("Speaker", r.speaker), guest_desk_health("Camera", r.camera),
         "Sharing ${if r.audio_on { if r.video_on { "sound and picture" } else { "sound" } } else if r.video_on { "picture" } else { "nothing" }}"].to_vec()
