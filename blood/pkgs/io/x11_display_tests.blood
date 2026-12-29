@@ -312,7 +312,8 @@ test "x11 display: a monitor keeps its id when its twin comes and goes, also ove
 
 /// A monitor, and what the server says about the cable at each of its sockets: 0 in, 1 out, 2 unknown. 9 is an error
 /// instead of an answer, and 8 an answer that has failed.
-priv struct XdtCable { name: str, cables: Vec<u8>, edid: Vec<u8> }
+/// Each stands to the right of the one before it, if `x` does not say where.
+priv struct XdtCable { name: str, cables: Vec<u8>, edid: Vec<u8>, x: Option<u32> = .None, width: u32 = 1920 }
 
 /// The server tells of a change and is asked. The ids that are listed then.
 priv fn xdt_cables(mut c: X11Display, rows: [XdtCable]) -> Vec<str> fails { X11Fault } {
@@ -322,7 +323,7 @@ priv fn xdt_cables(mut c: X11Display, rows: [XdtCable]) -> Vec<str> fails { X11F
     c.advance()?
     let data: Vec<u8> = []
     for i in 0..rows.len() {
-        for word in [300 + i.to_u32(), rows[i].cables.len().to_u32() << 16, i.to_u32() * 1920, 1080u32 << 16 | 1920, 600, 340] { data.push_u32_le(word) }
+        for word in [300 + i.to_u32(), rows[i].cables.len().to_u32() << 16, rows[i].x ?? i.to_u32() * 1920, 1080u32 << 16 | rows[i].width, 600, 340] { data.push_u32_le(word) }
         for k in 0..rows[i].cables.len() { data.push_u32_le((i * 256 + k + 1).to_u32()) }
     }
     c.inbox.push_bytes(x11t_reply(0, c.sequence - 1, [6, rows.len().to_u32(), 0], data))
@@ -389,6 +390,25 @@ test "x11 display: only a cable that is surely out at every socket of a monitor 
         (Vec.filled(8, 1u8), false), (Vec.filled(9, 1u8), true)] {
         assert xdt_cables(mut c, [XdtCable { name: "A", cables: cables.clone(), edid: [] }])?.len() == (if listed { 1u64 } else { 0 })
     }
+}
+
+test "x11 display: of two mirrored monitors neither leaves the list while one has its cable" {
+    let c = xdt_ready(true)?
+    let pair = |one: u8, two: u8, width: u32| -> Vec<XdtCable> {
+        [XdtCable { name: "A", cables: [one], edid: [], x: .Some(0) }, XdtCable { name: "B", cables: [two], edid: [], x: .Some(0), width },
+            XdtCable { name: "C", cables: [0], edid: [], x: .Some(1920) }]
+    }
+    let (all, last) = (["x11:A", "x11:B", "x11:C"].to_vec(), ["x11:C"].to_vec())
+    // The second one may also be smaller, and show a part of the first.
+    for width in [1920u32, 1280] {
+        for (one, two, listed) in [(0u8, 0u8, all.clone()), (1, 0, all.clone()), (0, 1, all.clone()), (1, 2, all.clone()), (1, 1, last.clone())] {
+            assert xdt_cables(mut c, pair(one, two, width))? == listed
+        }
+    }
+    // A monitor beside it is no mirror.
+    let beside = pair(1, 0, 1920)
+    beside[1].x = .Some(3840)
+    assert xdt_cables(mut c, beside)? == ["x11:B", "x11:C"].to_vec()
 }
 
 test "x11 display: a monitor larger than any picture that a display takes is not listed, the others are" {

@@ -424,12 +424,22 @@ priv fn X11Display.scanned(mut c: X11Display, ask: X11DisplayAsk, wrong: bool, s
     if c.asked.any({ a => a.1 is .Modes | .Name(_) | .Output(_) | .Mirror(_) | .Identity(_) | .Mode(_) }) { return }
     c.scanning = false
     // A desktop may leave an output switched on after its cable was pulled. The server goes on listing it as a monitor,
-    // but nobody sees it. One that shows its picture at two sockets is gone when both cables are out.
-    c.monitors = c.monitors.filter { m => m.sockets == 0 || m.unplugged < m.sockets }
+    // but nobody sees it. One that shows its picture at two sockets is gone when both cables are out. Mirrored screens are
+    // mostly two monitors in one place: while one of them has its cable, a window closed for the other would bare the desktop.
+    let seen: Vec<X11Rect> = []
+    for m in c.monitors { if !m.dark() { seen.push(m.rect) } }
+    c.monitors = c.monitors.filter { m => !m.dark() || seen.any { r => r.meets(m.rect) } }
     c.displays = c.inventory()
     c.fresh = true
     c.stage = .Ready
     if c.dirty { c.scan() }
+}
+
+/// The cable is out at every socket.
+priv fn X11Monitor.dark(m: X11Monitor) -> bool { m.sockets > 0 && m.unplugged >= m.sockets }
+
+priv fn X11Rect.meets(r: X11Rect, other: X11Rect) -> bool {
+    r.x < other.x + other.width.to_i64() && other.x < r.x + r.width.to_i64() && r.y < other.y + other.height.to_i64() && other.y < r.y + r.height.to_i64()
 }
 
 // Only a plain "disconnected" counts. Many drivers know nothing about the cable and say so: 2.
