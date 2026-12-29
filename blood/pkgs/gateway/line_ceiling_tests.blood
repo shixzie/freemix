@@ -1,0 +1,21 @@
+namespace freemix.gateway
+
+test "browser mixer: OMT, cards, cameras and the lines of people each have a ceiling with a name" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, MixerBytes, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        MixerFixture(mix_config(3, 1), ""), freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App } {
+        let ctx = mix_ctx("/mixer")
+        let html = mix_read(mix_open(ctx, .Audio)?)
+        for (word, name) in [("omt", "OMT outputs"), ("cards", "Video cards"), ("virtual", "Virtual cameras"), ("intercom", "Intercom pages"),
+            ("returns", "Returns to guests, telephones and nodes")] {
+            assert html.contains("<section class='row' id='ceiling-${word}'><h3>${name}</h3>") && !html.contains("<option value='${word}'>")
+        }
+        let spanish = mix_read(mix_open(mix_ctx("/mixer", true), .Audio)?, true)
+        for name in ["Salidas OMT", "Tarjetas de vídeo", "Cámaras virtuales", "Páginas de intercomunicación", "Retornos a invitados, teléfonos y nodos"] {
+            assert spanish.contains("<h3>${name}</h3>")
+        }
+        assert mix_send(ctx, mix_ceiling(html, "mixer-ceiling-set", "&output=returns&was=off&ceiling=-6"))?.status == 303
+        let rows = MixerProbe.show().output_ceilings
+        assert freemix.model.ceiling_of(rows, .Returns, 0) == .Some(-6_000) && freemix.model.ceiling_of(rows, .Intercom, 0).is_none()
+        assert mix_send(ctx, mix_ceiling(html, "mixer-ceiling-set", "&output=returns:2&was=off&ceiling=-6"))?.status == 400
+    }
+}

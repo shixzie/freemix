@@ -43,7 +43,7 @@ priv fn intercom_plan(c: freemix.model.IntercomChannel) -> ReturnPlan {
     let source: ReturnSource = match c.feed { .Silent => .Silent, .Master => .Master, .Aux { bus } => .Aux { bus: bus.to_u64() } }
     ReturnPlan {
         key: intercom_line(c.number), without: c.listener, source, gain_millidb: c.feed_gain_millidb,
-        talk_gain_millidb: c.talk_gain_millidb, dim: c.dim,
+        talk_gain_millidb: c.talk_gain_millidb, dim: c.dim, ceiling: .Some(.Intercom),
     }
 }
 
@@ -57,10 +57,10 @@ priv fn own_voice(a: LiveAudio, plan: ReturnPlan, k: u64) -> bool {
 
 /// The channel as this party hears it: also without the party's own voice, in
 /// the feed and among the talkers. That is a line of its own, unless the
-/// channel leaves out just that already.
+/// channel leaves out just that already. The party's own ceiling comes after it.
 priv fn party_channel_plan(a: LiveAudio, c: freemix.model.IntercomChannel, party: ReturnPlan) -> ReturnPlan {
     let line = intercom_plan(c)
-    let copy = ReturnPlan { key: INTERCOM_COPIES + party.key, epoch: party.epoch, own: party.own, hear_self: party.hear_self, ..line }
+    let copy = ReturnPlan { key: INTERCOM_COPIES + party.key, epoch: party.epoch, own: party.own, hear_self: party.hear_self, ceiling: .None, ..line }
     if left_out(a.channels, copy) == left_out(a.channels, line) { line } else { copy }
 }
 
@@ -150,7 +150,7 @@ priv fn carry_outputs(mut a: LiveAudio, show: freemix.engine.ShowState, r: Retur
         if at == a.carried.len() { a.carried.push(CarriedOutput { id, samples: zeros(a.block.len()) }) }
         if a.carried[at].samples.len() < a.length { a.carried[at].samples = zeros(a.block.len()) }
         for i in 0..a.length { a.carried[at].samples[i] = 0.0 }
-        if r.block(intercom_line(c.number), 0) is .Some(block) && block.len() == a.length {
+        if r.dry(intercom_line(c.number), 0) is .Some(block) && block.len() == a.length {
             for i in 0..a.length { a.carried[at].samples[i] = block[i] }
         }
         a.carried[at].fresh = true

@@ -77,6 +77,8 @@ priv struct BridgeLane {
     tick: Option<u64> = .None
     carry: Vec<f32> = []
     silent: u64 = 0
+    /// The show's true-peak ceiling, before `lane_mix` cuts at full scale.
+    gate: freemix.true_peak.OutputGate = freemix.true_peak.OutputGate.new()
     // Capture: one clock corrector per embedded channel.
     pictures: Vec<LanePicture> = []
     /// A loss and recovery can both arrive between two show ticks.
@@ -117,6 +119,8 @@ pub struct DeviceBridgeStatus {
     pub silent: u64 = 0
     pub retries: u64 = 0
     pub correction_ppm: i64 = 0
+    /// Frames by which an output's sound is later than its picture, for the look-ahead of its true-peak ceiling.
+    @std.Json(omit_empty: true) pub limiter_frames: Option<u64> = .None
     @std.Json(omit_empty: true) pub transport: Option<str> = .None
 }
 
@@ -212,6 +216,7 @@ priv fn lane_flush(mut l: BridgeLane) {
     l.sound.clear()
     l.heard_to = 0
     l.carry.clear()
+    l.gate.clear()
     l.tick = .None
 }
 
@@ -493,6 +498,7 @@ priv fn lane_mix(mut l: BridgeLane, tick: u64, count: u64, master: [f32]) -> Vec
     if l.config.channels == 0 { l.tick = .Some(tick); return [] }
     let follows = l.tick is .Some(old) && old + 1 == tick
     if !follows || l.carry.is_empty() && l.tick.is_none() {
+        l.gate.clear()
         l.carry.clear()
         l.carry.push(0.0)
         l.carry.push(0.0)
@@ -501,7 +507,12 @@ priv fn lane_mix(mut l: BridgeLane, tick: u64, count: u64, master: [f32]) -> Vec
     let n = master.len() / 2
     let sane = master.len() % 2 == 0 && n + 1 >= count && n <= count + 1
     for v in master { if !std.f32.is_finite(v) { sane = false } }
-    if sane { for v in master { l.carry.push(v) } } else {
+    if sane {
+        let from = l.carry.len()
+        for v in master { l.carry.push(v) }
+        l.gate.process(mut l.carry[from..])
+    } else {
+        l.gate.clear()
         if !master.is_empty() { l.silent += 1 }
         for _ in 0..count * 2 { l.carry.push(0.0) }
     }
@@ -715,6 +726,7 @@ priv fn describe_device_bridge(b: DeviceBridge) -> Vec<DeviceBridgeStatus> {
             s.lost = h.lost + l.skipped
             s.in_flight = h.in_flight()
             if !l.sound.is_empty() { s.correction_ppm = l.sound[0].correction_ppm() }
+            if l.output && l.config.channels > 0 && l.gate.late() > 0 { s.limiter_frames = .Some(l.gate.late()) }
         }
         out.push(move s)
     }

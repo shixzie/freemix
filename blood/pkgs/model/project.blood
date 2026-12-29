@@ -271,7 +271,9 @@ pub fn Project.new(id: freemix.types.ProjectId, name: str) -> Project fails { Mo
 /// first is routed initially. Unassigned pictures fall back to a black scene.
 /// This template never runs on load and grants no device or network access.
 /// Streams and recordings of a new show stay under -1 dBTP, as EBU R 128 asks,
-/// and so do its sound devices, which would cut what is over full scale.
+/// and so do its sound devices, OMT sources, video cards and virtual cameras,
+/// which would cut what is over full scale, or whose receiver would. Intercom
+/// pages and returns start without: there can be 48 of them, each 1.5 ms later.
 pub fn Project.add_starter_outputs(mut p: Project) {
     if !p.outputs.is_empty() || !p.logical_outputs.is_empty() || !p.scenes.is_empty() { return }
     if p.audio_buses.is_empty() { p.audio_buses.push(AudioBus { name: "Master" }) }
@@ -283,7 +285,8 @@ pub fn Project.add_starter_outputs(mut p: Project) {
     }
     p.logical_outputs.push(LogicalOutputConfig { slot: 1 })
     p.output_ceilings = [OutputCeiling { kind: .Stream }, OutputCeiling { kind: .Recording }, OutputCeiling { kind: .Replay },
-        OutputCeiling { kind: .Headphones }, OutputCeiling { kind: .Patch }].to_vec()
+        OutputCeiling { kind: .Headphones }, OutputCeiling { kind: .Patch }, OutputCeiling { kind: .Omt }, OutputCeiling { kind: .Cards },
+        OutputCeiling { kind: .Virtual }].to_vec()
 }
 
 pub fn validate_project_name(name: str) -> () fails { ModelError } {

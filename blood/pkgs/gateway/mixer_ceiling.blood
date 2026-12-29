@@ -13,13 +13,18 @@ priv fn ceiling_name(es: bool, target: freemix.protocol.OutputCeilingTarget) -> 
             .Replay => tr(es, "Replay clips", "Clips de repetición"),
             .Headphones => tr(es, "Headphones", "Auriculares"),
             .Patch => tr(es, "Output patch", "Conexionado de salida"),
+            .Omt => tr(es, "OMT outputs", "Salidas OMT"),
+            .Cards => tr(es, "Video cards", "Tarjetas de vídeo"),
+            .Virtual => tr(es, "Virtual cameras", "Cámaras virtuales"),
+            .Intercom => tr(es, "Intercom pages", "Páginas de intercomunicación"),
+            .Returns => tr(es, "Returns to guests, telephones and nodes", "Retornos a invitados, teléfonos y nodos"),
         }
     }
     match target.kind {
         .Stream => "${tr(es, "Stream", "Transmisión")} ${n}",
         .Recording => "${tr(es, "Recorder", "Grabador")} ${n}",
         .Iso => "${tr(es, "ISO of input", "ISO de la entrada")} ${n}",
-        .Replay | .Headphones | .Patch => "",
+        .Replay | .Headphones | .Patch | .Omt | .Cards | .Virtual | .Intercom | .Returns => "",
     }
 }
 
@@ -38,7 +43,7 @@ priv fn ceiling_field(es: bool, value: str) -> str {
 priv fn mixer_ceilings_part(ctx: Context, page: MixerPage, start: str, typed: Option<(str, str)>) -> str {
     let es = ctx.es
     if page.ceilings.is_empty() { return "" }
-    let out = "<h2 id='ceilings'>${tr(es, "Output ceilings", "Techos de las salidas")}</h2><p>${tr(es, "No true peak goes over it before the codec, nor on a sound device. A change glides in within a quarter of a second, also on air. AAC can add up to about 1 dB in ordinary sound: a finished recording is read again, and the control room says if it went over.", "Ningún pico real lo supera antes del códec ni en un dispositivo de sonido. Un cambio entra gradualmente en un cuarto de segundo, también al aire. AAC puede añadir hasta cerca de 1 dB en un sonido normal: una grabación terminada se vuelve a leer y la sala de control avisa si lo superó.")}</p><div class='grid'>"
+    let out = "<h2 id='ceilings'>${tr(es, "Output ceilings", "Techos de las salidas")}</h2><p>${tr(es, "No true peak goes over it before the codec, nor on a sound device. A change glides in within a quarter of a second, also on air. AAC can add up to about 1 dB in ordinary sound: a finished recording is read again, and the control room says if it went over. OMT, video cards, virtual cameras, intercom and returns are 1.5 ms later while they have one.", "Ningún pico real lo supera antes del códec ni en un dispositivo de sonido. Un cambio entra gradualmente en un cuarto de segundo, también al aire. AAC puede añadir hasta cerca de 1 dB en un sonido normal: una grabación terminada se vuelve a leer y la sala de control avisa si lo superó. OMT, las tarjetas de vídeo, las cámaras virtuales, la intercomunicación y los retornos van 1,5 ms más tarde mientras tienen uno.")}</p><div class='grid'>"
     for row in page.ceilings {
         let word = row.target.word()
         let name = ceiling_name(es, row.target)

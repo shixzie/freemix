@@ -6004,6 +6004,20 @@ implementation). Each part adds its sentence here when it lands.
   without a row for them cuts what is over full scale, as before. The sound to
   both devices is 73 samples later than in 2.200, with a ceiling or without, and
   `in_flight_frames` of the media status counts them.
+- `Ceiling` has five more kinds, after `Patch` and without numbers (AU-005):
+  `Omt` (`omt`), every OMT source; `Cards` (`cards`), every video card and named
+  video output; `Virtual` (`virtual`), the sound of the virtual cameras;
+  `Intercom` (`intercom`), the intercom channels as a page hears them; and
+  `Returns` (`returns`), what guests, telephones, capture nodes and the producer
+  hear. Without a row these outputs have no limiter and are not late: OMT sends
+  every sample as it is, the others cut what is over full scale, as before. A new
+  show holds the first three to -1 dBTP and starts without the last two. With a
+  row the sound leaves 73 samples (1.52 ms) late. OMT stamps it that much
+  earlier, so it stays with its picture. A card's and a virtual camera's row of
+  the media status then has `limiter_frames`, by which the sound is later than
+  the picture; `queued_ms` of a guest's return counts it. A row that is set or
+  lifted on air crosses over within two blocks. The limiter comes before any
+  codec: AAC, Opus and a telephone line can pass the ceiling after it.
 - `monitor` of `audio_meters` is the sound that the headphones play: after their
   ceiling or, without one, after the cut at full scale. A mix 6 dB over full
   scale under a ceiling of -1 dBTP reads about -1 dB. Master and the inputs are

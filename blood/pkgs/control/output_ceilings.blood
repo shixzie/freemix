@@ -5,6 +5,7 @@ namespace freemix.control
 priv fn ceiling_kind(kind: freemix.protocol.OutputCeilingKind) -> freemix.model.CeilingKind {
     match kind {
         .Stream => .Stream, .Recording => .Recording, .Iso => .Iso, .Replay => .Replay, .Headphones => .Headphones, .Patch => .Patch,
+        .Omt => .Omt, .Cards => .Cards, .Virtual => .Virtual, .Intercom => .Intercom, .Returns => .Returns,
     }
 }
 
@@ -13,6 +14,7 @@ pub fn ceiling_states(rows: [freemix.model.OutputCeiling]) -> Vec<freemix.protoc
     for row in rows {
         let kind: freemix.protocol.OutputCeilingKind = match row.kind {
             .Stream => .Stream, .Recording => .Recording, .Iso => .Iso, .Replay => .Replay, .Headphones => .Headphones, .Patch => .Patch,
+            .Omt => .Omt, .Cards => .Cards, .Virtual => .Virtual, .Intercom => .Intercom, .Returns => .Returns,
         }
         out.push(freemix.protocol.OutputCeilingState {
             target: freemix.protocol.OutputCeilingTarget { kind, number: row.number }, millidb: if row.millidb is .Some(v) { .Some(v.to_i32()) } else { .None },

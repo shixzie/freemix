@@ -713,7 +713,7 @@ pub enum EngineCommand {
     Monitor { edit: MonitorEdit }
     /// What the multichannel playback device carries.
     SetAudioPatch { patch: Option<freemix.model.AudioPatch> }
-    /// Every true-peak ceiling of streams, recordings and clips.
+    /// Every true-peak ceiling of the outputs.
     SetOutputCeilings { rows: Vec<freemix.model.OutputCeiling> }
     /// All microphone groups; `None` clears them. A padlocked, undoable
     /// project edit, though an audio operator's.

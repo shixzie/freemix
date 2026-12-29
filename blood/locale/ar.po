@@ -10659,17 +10659,17 @@ msgctxt "cli.ca61f460b935"
 msgid "transition says how one item comes in; list goes back to the list's own. select cues an item now and needs an Operator token."
 msgstr "‏transition يحدد كيف يدخل عنصر واحد؛ list يعيد انتقال القائمة. select يجهّز عنصرًا الآن ويحتاج إلى رمز Operator."
 
-msgctxt "cli.07358c72d6d1"
-msgid "OUTPUT = stream|stream:ID|recording|recording:1|recording:2|iso|iso:INPUT|replay|headphones|patch. replay is exported and live-delay clips, headphones and patch are the daemon's sound devices; follow gives one output its kind's limit again."
-msgstr "OUTPUT = stream|stream:ID|recording|recording:1|recording:2|iso|iso:INPUT|replay|headphones|patch. replay هي المقاطع المصدّرة ومقاطع التأخير المباشر، وheadphones وpatch هما جهازا الصوت في الخادم؛ وfollow يعيد إلى مخرج واحد حدّ نوعه."
+msgctxt "cli.68f9333431be"
+msgid "OUTPUT = stream|stream:ID|recording|recording:1|recording:2|iso|iso:INPUT|replay|headphones|patch|omt|cards|virtual|intercom|returns. replay is exported and live-delay clips, headphones and patch are the daemon's sound devices, cards are video cards and named video outputs, virtual is the virtual cameras' sound, returns go to guests, telephones and capture nodes; follow gives one output its kind's limit again."
+msgstr "OUTPUT = stream|stream:ID|recording|recording:1|recording:2|iso|iso:INPUT|replay|headphones|patch|omt|cards|virtual|intercom|returns. replay هي المقاطع المصدّرة ومقاطع التأخير المباشر، وheadphones وpatch هما جهازا الصوت في الخادم، وcards هي بطاقات الفيديو ومخارج الفيديو المسمّاة، وvirtual هو صوت الكاميرات الافتراضية، وreturns يذهب إلى الضيوف والهواتف وعُقد الالتقاط؛ وfollow يعيد إلى مخرج واحد حدّ نوعه."
 
-msgctxt "cli.893dd8303b03"
-msgid "No true peak of the output's sound goes over it, before the codec or on the sound device, from the next start of freemixd. off lets every peak pass; a sound device then cuts at full scale. A running show: remote mixer ceiling. A new show has -1 dBTP, ISO recordings none."
-msgstr "لا تتجاوزه أي ذروة حقيقية في صوت المخرج، قبل الترميز أو في جهاز الصوت، ابتداءً من التشغيل التالي لـ freemixd. وoff يترك كل الذروات تمر، وعندها يقطع جهاز الصوت عند أقصى مستوى رقمي. لعرض قيد التشغيل: remote mixer ceiling. للعرض الجديد ‎-1 dBTP، ولا حدّ لتسجيلات ISO."
+msgctxt "cli.a9bb8cd8ca2c"
+msgid "No true peak of the output's sound goes over it, before the codec or on the sound device, from the next start of freemixd. off lets every peak pass; all but the codecs and OMT then cut at full scale. omt, cards, virtual, intercom and returns are 1.5 ms later with a limit. A running show: remote mixer ceiling. A new show has -1 dBTP; ISO recordings, intercom and returns have none."
+msgstr "لا تتجاوزه أي ذروة حقيقية في صوت المخرج، قبل الترميز أو في جهاز الصوت، ابتداءً من التشغيل التالي لـ freemixd. وoff يترك كل الذروات تمر، وعندها يقطع كل ما عدا الترميز وOMT عند أقصى مستوى رقمي. ومع وجود حدّ يتأخر omt وcards وvirtual وintercom وreturns بمقدار 1.5 مللي ثانية. لعرض قيد التشغيل: remote mixer ceiling. للعرض الجديد ‎-1 dBTP، ولا حدّ لتسجيلات ISO ولا لـ intercom وreturns."
 
-msgctxt "cli.3e69615f922c"
-msgid "the output is stream, stream:ID, recording, recording:1, recording:2, iso, iso:INPUT, replay, headphones or patch"
-msgstr "المخرج هو stream أو stream:ID أو recording أو recording:1 أو recording:2 أو iso أو iso:INPUT أو replay أو headphones أو patch"
+msgctxt "cli.1a84e72495f7"
+msgid "the output is stream, stream:ID, recording, recording:1, recording:2, iso, iso:INPUT, replay, headphones, patch, omt, cards, virtual, intercom or returns"
+msgstr "المخرج هو stream أو stream:ID أو recording أو recording:1 أو recording:2 أو iso أو iso:INPUT أو replay أو headphones أو patch أو omt أو cards أو virtual أو intercom أو returns"
 
 msgctxt "cli.6f2430dbf714"
 msgid "the limit is off, follow or -20 to 0 dBTP"
@@ -10698,6 +10698,26 @@ msgstr "مقاطع الإعادة"
 msgctxt "web.05fded42ef70"
 msgid "Output patch"
 msgstr "توصيل المخارج"
+
+msgctxt "web.bcdf4f33cab2"
+msgid "OMT outputs"
+msgstr "مخارج OMT"
+
+msgctxt "web.442a49c874ec"
+msgid "Video cards"
+msgstr "بطاقات الفيديو"
+
+msgctxt "web.0cafe8b43b73"
+msgid "Virtual cameras"
+msgstr "الكاميرات الافتراضية"
+
+msgctxt "web.b65e775f1491"
+msgid "Intercom pages"
+msgstr "صفحات الاتصال الداخلي"
+
+msgctxt "web.758f7b092cc5"
+msgid "Returns to guests, telephones and nodes"
+msgstr "الصوت المرتجع إلى الضيوف والهواتف والعُقد"
 
 msgctxt "web.21e013d129ff"
 msgid "ISO of input"
@@ -10799,9 +10819,9 @@ msgctxt "cli.e172dc971c13"
 msgid "`page INPUT list` names the slides in list order, a folder's files as it is played now, at most 64 at a time."
 msgstr "‏`page INPUT list` يسمّي الشرائح بترتيب القائمة، وملفات المجلد كما يُعرض الآن، بحد أقصى 64 في كل مرة."
 
-msgctxt "web.aa91ebd6e0ed"
-msgid "No true peak goes over it before the codec, nor on a sound device. A change glides in within a quarter of a second, also on air. AAC can add up to about 1 dB in ordinary sound: a finished recording is read again, and the control room says if it went over."
-msgstr "لا تتجاوزه أي ذروة حقيقية قبل الترميز ولا في جهاز الصوت. ويدخل التغيير تدريجيًا خلال ربع ثانية، حتى على الهواء. قد يضيف AAC نحو 1 ديسيبل إلى الصوت العادي: يُقرأ التسجيل المكتمل مرة أخرى، وتنبّه غرفة التحكم إن تجاوز السقف."
+msgctxt "web.5ae10a57248c"
+msgid "No true peak goes over it before the codec, nor on a sound device. A change glides in within a quarter of a second, also on air. AAC can add up to about 1 dB in ordinary sound: a finished recording is read again, and the control room says if it went over. OMT, video cards, virtual cameras, intercom and returns are 1.5 ms later while they have one."
+msgstr "لا تتجاوزه أي ذروة حقيقية قبل الترميز ولا في جهاز الصوت. ويدخل التغيير تدريجيًا خلال ربع ثانية، حتى على الهواء. قد يضيف AAC نحو 1 ديسيبل إلى الصوت العادي: يُقرأ التسجيل المكتمل مرة أخرى، وتنبّه غرفة التحكم إن تجاوز السقف. ويتأخر OMT وبطاقات الفيديو والكاميرات الافتراضية والاتصال الداخلي والصوت المرتجع بمقدار 1.5 مللي ثانية ما دام لها سقف."
 
 msgctxt "web.d7f68e13cadc"
 msgid "Peaks after the codec go over the ceiling"
@@ -24862,6 +24882,26 @@ msgstr "سماعات الرأس dBTP"
 msgctxt "studio.6b0f3d66f729"
 msgid "Output patch dBTP"
 msgstr "توصيل المخارج dBTP"
+
+msgctxt "studio.ac617b7d8b57"
+msgid "OMT dBTP"
+msgstr "OMT dBTP"
+
+msgctxt "studio.1bfde6a5709e"
+msgid "Video cards dBTP"
+msgstr "بطاقات الفيديو dBTP"
+
+msgctxt "studio.f0beca1a80ad"
+msgid "Virtual cameras dBTP"
+msgstr "الكاميرات الافتراضية dBTP"
+
+msgctxt "studio.97eab1b8ecc7"
+msgid "Intercom dBTP"
+msgstr "الاتصال الداخلي dBTP"
+
+msgctxt "studio.3370f758416e"
+msgid "Returns dBTP"
+msgstr "الصوت المرتجع dBTP"
 
 msgctxt "studio.418c4b745e23"
 msgid "Pan %"

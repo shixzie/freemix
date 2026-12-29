@@ -1,0 +1,153 @@
+namespace freemix.true_peak
+
+/// Runs `x` in blocks of `size` frames, as the outputs do: a block that passes is not given to `process`.
+priv fn og_run(mut g: OutputGate, x: [f32], channels: u64, size: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let from = 0u64
+    while from < x.len() {
+        let end = std.num.min<u64>(x.len(), from + size * channels)
+        let block = x[from..end].to_vec()
+        if !g.passes() { g.process(mut block) }
+        for v in block { out.push(v) }
+        from = end
+    }
+    out
+}
+
+/// Both channels alike; `at` is the frame that it begins with.
+priv fn og_tone(at: u64, frames: u64, level: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in at..at + frames {
+        out.push(op_sine(i, level))
+        out.push(op_sine(i, level))
+    }
+    out
+}
+
+/// The first frame of the left side that is not `x` moved by `late` frames.
+priv fn og_apart(out: [f32], x: [f32], late: u64) -> Option<u64> {
+    for f in late..out.len() / 2 { if out[2 * f].to_bits() != x[2 * (f - late)].to_bits() { return .Some(f) } }
+    .None
+}
+
+test "output gate: without a ceiling nothing is touched, late or kept" {
+    let g = OutputGate.new()
+    let odd = std.f32.from_bits(0x7fc00000)
+    let x: Vec<f32> = [0.5f32, -3.0, odd, 1.5]
+    assert g.passes()
+    let block = x.clone()
+    g.process(mut block)
+    for i in 0..4u64 { assert block[i].to_bits() == x[i].to_bits() }
+    g.set_ceiling(.None)
+    g.clear()
+    assert g.passes() && g.late() == 0 && g.limiter.is_none() && g.planes.is_empty()
+}
+
+test "output gate: a ceiling from before the first block holds from the first sample, for any number of channels" {
+    let seed: u64 = 29
+    for channels in [1u64, 2, 3, 16] {
+        let x: Vec<f32> = []
+        for i in 0..2_400 * channels { x.push(if i % 7 == 0 { (ol_next(mut seed) * 2.5).to_f32() } else { (ol_next(mut seed) * 0.3).to_f32() }) }
+        let g = OutputGate.new(channels)
+        g.set_ceiling(.Some(-3_000))
+        let out = og_run(mut g, x, channels, 801)
+        let pairs = OutputPairs.new(.Some(-3.0), channels)
+        let planes = op_run(mut pairs, x, channels, 801)
+        assert g.late() == OUTPUT_LIMITER_DELAY && out.len() == x.len()
+        let same = true
+        for f in 0..2_400u64 { for c in 0..channels { if out[f * channels + c].to_bits() != planes[c][f].to_bits() { same = false } } }
+        assert same
+        for i in 0..OUTPUT_LIMITER_DELAY * channels { assert out[i] == 0.0 }
+    }
+}
+
+test "output gate: a ceiling set while sound runs comes in over one block, and goes the same way" {
+    // Far under the ceiling, so all that changes is the time.
+    let x = og_tone(0, 6 * 800, 0.25)
+    let g = OutputGate.new()
+    let part = 800 * 2u64
+    assert og_apart(og_run(mut g, x[0..part], 2, 800), x[0..part], 0).is_none()
+    g.set_ceiling(.Some(-1_000))
+    // This block only fills the limiter.
+    assert !g.passes() && og_apart(og_run(mut g, x[part..2 * part], 2, 800), x[part..2 * part], 0).is_none() && g.late() == 0
+    let over = og_run(mut g, x[2 * part..3 * part], 2, 800)
+    for f in 0..800u64 {
+        let i = 2 * part + 2 * f
+        let share = (f + 1).to_f32() / 800.0
+        let want = x[i] * (1.0f32 - share) + x[i - 2 * OUTPUT_LIMITER_DELAY] * share
+        assert std.f32.abs(over[2 * f] - want) < 0.000_01
+    }
+    assert g.late() == OUTPUT_LIMITER_DELAY
+    let on = og_run(mut g, x[3 * part..4 * part], 2, 800)
+    for f in 0..800u64 { assert on[2 * f].to_bits() == x[3 * part + 2 * f - 2 * OUTPUT_LIMITER_DELAY].to_bits() }
+    g.set_ceiling(.None)
+    let back = og_run(mut g, x[4 * part..5 * part], 2, 800)
+    for f in 0..800u64 {
+        let i = 4 * part + 2 * f
+        let share = (f + 1).to_f32() / 800.0
+        let want = x[i] * share + x[i - 2 * OUTPUT_LIMITER_DELAY] * (1.0f32 - share)
+        assert std.f32.abs(back[2 * f] - want) < 0.000_01
+    }
+    assert g.passes() && g.late() == 0 && g.limiter.is_none()
+    assert og_apart(og_run(mut g, x[5 * part..6 * part], 2, 800), x[5 * part..6 * part], 0).is_none()
+}
+
+test "output gate: set on air, no true peak is over the ceiling from the third block on" {
+    let taps = ol_reference()
+    let seed: u64 = 3
+    for kind in 0..3u64 {
+        let one = ol_signal(kind, mut seed, 6_400)
+        let x: Vec<f32> = []
+        for v in one {
+            x.push(v * 1.5)
+            x.push(v * 1.5)
+        }
+        let g = OutputGate.new()
+        let _ = og_run(mut g, x[0..1_600], 2, 800)
+        g.set_ceiling(.Some(-6_000))
+        let out = ol_side(og_run(mut g, x[1_600..], 2, 800), 0)
+        // The judge's window of 64 samples has left the block that went over.
+        let peak = ol_peak_db(taps, out[1_600 + 64..])
+        assert peak <= -5.95 && peak > -9.0
+    }
+}
+
+test "output gate: a choice that is taken back before it was heard leaves no trace" {
+    let x = og_tone(0, 4 * 800, 0.25)
+    let part = 800 * 2u64
+    let g = OutputGate.new()
+    let _ = og_run(mut g, x[0..part], 2, 800)
+    g.set_ceiling(.Some(-1_000))
+    let _ = og_run(mut g, x[part..2 * part], 2, 800)
+    g.set_ceiling(.None)
+    assert g.passes() && og_apart(og_run(mut g, x[2 * part..3 * part], 2, 800), x[2 * part..3 * part], 0).is_none()
+    // The other way round: it was heard, and goes on as if nothing had been said.
+    let h = OutputGate.new()
+    h.set_ceiling(.Some(-1_000))
+    let first = og_run(mut h, x[0..2 * part], 2, 800)
+    h.set_ceiling(.None)
+    h.set_ceiling(.Some(-1_000))
+    for v in og_run(mut h, x[2 * part..], 2, 800) { first.push(v) }
+    assert og_apart(first, x, OUTPUT_LIMITER_DELAY).is_none() && h.late() == OUTPUT_LIMITER_DELAY
+}
+
+test "output gate: after a gap nothing old is heard, with a ceiling at once" {
+    let g = OutputGate.new()
+    g.set_ceiling(.Some(-6_000))
+    let _ = og_run(mut g, og_tone(0, 800, 1.9), 2, 800)
+    g.clear()
+    let next = Vec.filled(1_600, 0.0f32)
+    for v in og_run(mut g, next, 2, 800) { assert v == 0.0 }
+    // It is another number of channels now: as after a gap.
+    g.fit(3)
+    let wide: Vec<f32> = Vec.filled(300 * 3, 0.125f32)
+    let out = og_run(mut g, wide, 3, 300)
+    assert out.len() == 900 && out[0] == 0.0 && out[3 * OUTPUT_LIMITER_DELAY - 1] == 0.0
+    for i in 3 * OUTPUT_LIMITER_DELAY..900 { assert out[i] == 0.125 }
+    // What was open stays open.
+    let h = OutputGate.new()
+    let _ = og_run(mut h, og_tone(0, 800, 1.9), 2, 800)
+    h.clear()
+    h.fit(1)
+    assert h.passes() && h.limiter.is_none()
+}

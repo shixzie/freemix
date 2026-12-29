@@ -151,5 +151,5 @@ test "output ceilings: each output has one spelling, and a kind without a row is
     for word in ["", "stream:", "stream:0", "stream:03", "stream:+3", "recording:3", "replay:1", "aux", "iso:1:2", "iso:18446744073709551616"] { assert output_ceiling_target(word).is_none() }
     let own = OutputCeilingState { target: OutputCeilingTarget { kind: .Stream, number: .Some(3) }, millidb: .Some(-3_000) }
     let rows = output_ceiling_rows([own])
-    assert rows.len() == 7 && rows[0].millidb.is_none() && rows[1] == own && rows[4].target.kind == .Replay
+    assert rows.len() == 12 && rows[0].millidb.is_none() && rows[1] == own && rows[4].target.kind == .Replay
 }

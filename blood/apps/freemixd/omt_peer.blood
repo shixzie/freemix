@@ -255,6 +255,9 @@ priv struct OmtSend {
     /// The published input's dry block of this tick.
     sound: Vec<f32> = []
     channels: u64 = 0
+    /// The show's true-peak ceiling and the block that comes out of it.
+    gate: freemix.true_peak.OutputGate = freemix.true_peak.OutputGate.new()
+    limited: Vec<f32> = []
 }
 
 /// One launch's OMT inputs and outputs, kept beside the driver's media state.
@@ -383,16 +386,40 @@ pub fn omt_receive_tick(
 // ---------------------------------------------------------------- outputs
 
 priv fn omt_send_sound(mut send: OmtSend, live: MediaState, pts_ns: i64) -> u64 needs { OmtPeers } {
-    if live.meters.error.is_some() { send.fault = .Some("no_audio_mix"); return 0 }
+    if live.meters.error.is_some() {
+        send.gate.clear()
+        send.fault = .Some("no_audio_mix")
+        return 0
+    }
     let .Some(mixer) = live.audio else { return 0 }
     let heard = if send.output == 0 { Option.Some(mixer.program()) }
         else { mixer.output(freemix.types.OutputId { value: send.output }) }
     let .Some(samples) = heard else {
+        send.gate.clear()
         send.fault = .Some("no_audio_mix")
         return 0
     }
-    if OmtPeers.wanted(send.output).1 && !OmtPeers.play(send.output, samples, pts_ns) { send.fault = .Some("sound_refused") }
+    if !OmtPeers.wanted(send.output).1 { send.gate.clear() }
+    else if omt_limit(mut send, samples, 2) {
+        if !OmtPeers.play(send.output, send.limited, omt_heard_at(send, pts_ns)) { send.fault = .Some("sound_refused") }
+    } else if !OmtPeers.play(send.output, samples, pts_ns) { send.fault = .Some("sound_refused") }
     samples.len() / 2
+}
+
+/// Whether the block goes out through the show's ceiling, from `limited`. Every block that is sent has to pass here.
+priv fn omt_limit(mut send: OmtSend, samples: [f32], channels: u64) -> bool {
+    send.gate.fit(channels)
+    if send.gate.passes() { return false }
+    send.limited.clear()
+    for v in samples { send.limited.push(v) }
+    send.gate.process(mut send.limited)
+    true
+}
+
+/// The limiter lets go of a sound a little after its picture. The stamp says when it belongs, so a receiver that follows
+/// the stamps has both in step. The outputs' clock starts at zero.
+priv fn omt_heard_at(send: OmtSend, pts_ns: i64) -> i64 {
+    std.num.max<i64>(0, pts_ns - (send.gate.late() * 1_000_000_000 / 48_000).to_i64())
 }
 
 /// What one show frame still owes the OMT receivers after its sound.
@@ -411,6 +438,7 @@ priv fn omt_begin_send(mut desk: OmtDesk, live: MediaState, show: freemix.engine
     turn.pts_ns = (desk.samples / 48_000 * 1_000_000_000 + desk.samples % 48_000 * 1_000_000_000 / 48_000).to_i64()
     omt_retire_sources(mut desk, show)
     // The mixer's block sets the pace of every output, whatever each sends.
+    let ceiling = freemix.model.ceiling_of(show.output_ceilings, .Omt, 0)
     let advance: u64 = 0
     if live.meters.error.is_none() && live.audio is .Some(mixer) { advance = mixer.master().len() / 2 }
     for send in mut desk.sends {
@@ -420,11 +448,15 @@ priv fn omt_begin_send(mut desk: OmtDesk, live: MediaState, show: freemix.engine
             send.fault = .Some("source_closed")
             continue
         }
+        send.gate.set_ceiling(ceiling)
         let source = omt_source(send.output)
         if source is .Guest { id } { omt_follow_guest(mut send, omt_guest_view(live, id)) }
         if source is .Program || source is .Output { .. } { let _ = omt_send_sound(mut send, live, turn.pts_ns) }
         else if advance > 0 { omt_source_sound(mut send, live, advance, turn.pts_ns) }
-        else { send.fault = .Some("no_audio_mix") }
+        else {
+            send.gate.clear()
+            send.fault = .Some("no_audio_mix")
+        }
         if omt_takes(send, send.route) && !turn.routes.contains(send.route) { turn.routes.push(send.route) }
     }
     let rate = show.frame_rate

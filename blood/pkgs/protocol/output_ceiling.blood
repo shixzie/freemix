@@ -6,11 +6,12 @@ pub const LOWEST_OUTPUT_CEILING_MILLIDB: i32 = -20_000
 pub const MAX_OUTPUT_CEILINGS: u64 = 64
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum OutputCeilingKind { Stream, Recording, Iso, Replay, Headphones, Patch }
+pub enum OutputCeilingKind { Stream, Recording, Iso, Replay, Headphones, Patch, Omt, Cards, Virtual, Intercom, Returns }
 
 /// Everything of one kind, or one of them: a stream target, recorder 1 or 2,
-/// or the input of an ISO recording. Replay clips,
-/// the headphones and the output patch have no numbers.
+/// or the input of an ISO recording. The other kinds have no numbers: replay
+/// clips, the headphones, the output patch, OMT sources, video cards, virtual
+/// cameras, intercom pages and the returns to guests, telephones and nodes.
 @derive(Copy, Eq, Show, std.Json)
 pub struct OutputCeilingTarget {
     pub kind: OutputCeilingKind
@@ -35,7 +36,10 @@ pub struct OutputCeilingState {
 
 pub fn OutputCeilingTarget.validate(t: OutputCeilingTarget) fails { WireError } {
     let .Some(n) = t.number else { return }
-    let known = match t.kind { .Stream | .Iso => n > 0, .Recording => n == 1 || n == 2, .Replay | .Headphones | .Patch => false }
+    let known = match t.kind {
+        .Stream | .Iso => n > 0, .Recording => n == 1 || n == 2,
+        .Replay | .Headphones | .Patch | .Omt | .Cards | .Virtual | .Intercom | .Returns => false,
+    }
     if !known { fail bad_mixer("number") }
 }
 
@@ -61,10 +65,11 @@ priv fn check_ceilings(rows: [OutputCeilingState]) fails { WireError } {
     }
 }
 
-/// `stream`, `stream:3`, `recording:1`, `iso:4`, `replay`, `headphones`, `patch`.
+/// `stream`, `stream:3`, `recording:1`, `iso:4`, `replay`, `headphones`, `patch`, `omt`, `cards`, `virtual`, `intercom`, `returns`.
 pub fn OutputCeilingTarget.word(t: OutputCeilingTarget) -> str {
     let kind: str = match t.kind {
         .Stream => "stream", .Recording => "recording", .Iso => "iso", .Replay => "replay", .Headphones => "headphones", .Patch => "patch",
+        .Omt => "omt", .Cards => "cards", .Virtual => "virtual", .Intercom => "intercom", .Returns => "returns",
     }
     if t.number is .Some(n) { "${kind}:${n}" } else { kind }
 }
@@ -75,6 +80,7 @@ pub fn output_ceiling_target(text: str) -> Option<OutputCeilingTarget> {
     if parts.len() > 2 || text.len() > 40 { return .None }
     let kind: OutputCeilingKind = match parts[0] {
         "stream" => .Stream, "recording" => .Recording, "iso" => .Iso, "replay" => .Replay, "headphones" => .Headphones, "patch" => .Patch,
+        "omt" => .Omt, "cards" => .Cards, "virtual" => .Virtual, "intercom" => .Intercom, "returns" => .Returns,
         _ => return .None,
     }
     let target = OutputCeilingTarget { kind }
@@ -87,10 +93,10 @@ pub fn output_ceiling_target(text: str) -> Option<OutputCeilingTarget> {
     .Some(target)
 }
 
-/// The six kinds, each before its own outputs. A kind without a row is off.
+/// The eleven kinds, each before its own outputs. A kind without a row is off.
 pub fn output_ceiling_rows(rows: [OutputCeilingState]) -> Vec<OutputCeilingState> {
     let out: Vec<OutputCeilingState> = []
-    for kind in [OutputCeilingKind.Stream, .Recording, .Iso, .Replay, .Headphones, .Patch] {
+    for kind in [OutputCeilingKind.Stream, .Recording, .Iso, .Replay, .Headphones, .Patch, .Omt, .Cards, .Virtual, .Intercom, .Returns] {
         let general = OutputCeilingState { target: OutputCeilingTarget { kind }, millidb: .None }
         for row in rows { if row.target == general.target { general = row } }
         out.push(general)

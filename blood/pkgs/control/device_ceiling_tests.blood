@@ -2,19 +2,19 @@ namespace freemix.control
 
 test "device ceilings: a command sets, lifts and saves the ceiling of the headphones and of the output patch" {
     let show = freemix.engine.ShowState.demo()
-    for word in ["headphones", "patch"] {
+    for word in ["headphones", "patch", "omt", "cards", "virtual", "intercom", "returns"] {
         let .Some(target) = freemix.protocol.output_ceiling_target(word) else { return assert false }
         let (next, _) = mk_run(show, .Ceiling { target, change: .Limit { millidb: -3_000 } })
         show = next
         assert mixer_plan(.Ceiling { target: freemix.protocol.OutputCeilingTarget { number: .Some(1), ..target }, change: .Off }, show) is .Err(_)
     }
-    assert show.output_ceilings.len() == 2
-    assert freemix.model.ceiling_of(show.output_ceilings, .Headphones, 0) == .Some(-3_000) && freemix.model.ceiling_of(show.output_ceilings, .Patch, 0) == .Some(-3_000)
+    assert show.output_ceilings.len() == 7
+    assert freemix.model.ceiling_of(show.output_ceilings, .Headphones, 0) == .Some(-3_000) && freemix.model.ceiling_of(show.output_ceilings, .Patch, 0) == .Some(-3_000) && freemix.model.ceiling_of(show.output_ceilings, .Returns, 0) == .Some(-3_000)
     let words: Vec<str> = []
     for row in ceiling_states(show.output_ceilings) { words.push(row.target.word()) }
-    assert words == ["headphones", "patch"].to_vec()
+    assert words == ["headphones", "patch", "omt", "cards", "virtual", "intercom", "returns"].to_vec()
     let (off, _) = mk_run(show, .Ceiling { target: freemix.protocol.OutputCeilingTarget { kind: .Patch }, change: .Off })
     let template = freemix.model.Project.new(freemix.types.ProjectId { value: 9 }, "Devices")?
     let saved = std.json.decode<freemix.model.Project>(std.json.encode(project_from_show(template, off)))?
-    assert saved.ceiling(.Headphones, 0) == .Some(-3_000) && saved.ceiling(.Patch, 0).is_none() && saved.output_ceilings.len() == 2
+    assert saved.ceiling(.Headphones, 0) == .Some(-3_000) && saved.ceiling(.Patch, 0).is_none() && saved.ceiling(.Intercom, 0) == .Some(-3_000) && saved.output_ceilings.len() == 7
 }

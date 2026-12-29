@@ -1,0 +1,207 @@
+namespace freemixd_main
+
+// The true-peak ceilings of OMT, video cards and virtual cameras (AU-005), as
+// each one hands its sound on. A steady 2.0 is +6 dBFS: without a ceiling the
+// cards and cameras cut it at 1.0, and OMT sends it as it is.
+
+priv service OgmEar {
+    fn hear(output: u64, samples: Vec<f32>, channels: u64, pts_ns: i64)
+    /// What was played since the last call.
+    fn take() -> Vec<(u64, Vec<f32>, u64, i64)>
+}
+
+priv layer OgmEar.Memory: OgmEar {
+    let heard: std.sync.Mutex<Vec<(u64, Vec<f32>, u64, i64)>> = std.sync.Mutex.new([])
+    fn hear(output: u64, samples: Vec<f32>, channels: u64, pts_ns: i64) { heard.with { mut h => h.push((output, samples.clone(), channels, pts_ns)) } }
+    fn take() -> Vec<(u64, Vec<f32>, u64, i64)> { heard.with { mut h => std.mem.replace<Vec<(u64, Vec<f32>, u64, i64)>>(mut h, []) } }
+}
+
+priv layer OgmPeers: OmtPeers needs { OmtPeers, OgmEar } {
+    fn play(output: u64, samples: [f32], pts_ns: i64) -> bool {
+        OgmEar.hear(output, samples.to_vec(), 2, pts_ns)
+        true
+    }
+    fn play_as(output: u64, samples: [f32], channels: u64, pts_ns: i64) -> bool {
+        OgmEar.hear(output, samples.to_vec(), channels, pts_ns)
+        true
+    }
+    ..
+}
+
+priv fn ogm_row(kind: freemix.model.CeilingKind) -> Vec<freemix.model.OutputCeiling> {
+    [freemix.model.OutputCeiling { kind, millidb: .Some(-6_000) }].to_vec()
+}
+
+/// -6 dBTP is 0.5012. What rings beside the first step of a steady level is 1.2 dB over it, so the limiter begins at
+/// 0.4347 and comes back over 200 ms.
+priv fn ogm_held(xs: [f32]) -> bool {
+    for v in xs { if v > 0.5012 || v < 0.42 { return false } }
+    !xs.is_empty()
+}
+
+priv fn ogm_all(xs: [f32], want: f32) -> bool {
+    for v in xs { if v != want { return false } }
+    !xs.is_empty()
+}
+
+test "omt ceiling: a source keeps under it with the stamp of its sound, and without one nothing changes" {
+    provide { OmtBook.Memory, OgmEar.Memory } { provide { OmtScripted } { provide { OgmPeers } {
+        let send = OmtSend { output: OmtSource.Input { id: 3 }.key(), route: .Bus(.Program), mode: .Opaque }
+        let loud: Vec<f32> = Vec.filled(1_600, 2.0f32)
+        // As before: every sample as it is, at its own time.
+        for n in 0..3 { omt_play(mut send, loud, 1, 33_333_333 * (n + 1).to_i64()) }
+        for (_, samples, channels, _) in OgmEar.take() { assert ogm_all(samples, 2.0) && channels == 1 }
+        send.gate.set_ceiling(.Some(-6_000))
+        for _ in 0..6 { omt_play(mut send, loud, 1, 1_000_000_000) }
+        let got = OgmEar.take()
+        assert got.len() == 6
+        // The first block fills the limiter: the old sound at the old time.
+        assert ogm_all(got[0].1, 2.0) && got[0].3 == 1_000_000_000
+        for i in 2..6u64 { assert ogm_held(got[i].1) }
+        // 73 frames are 1,520,833 ns.
+        for i in 1..6u64 { assert got[i].3 == 998_479_167 && got[i].1.len() == 1_600 }
+        // The clock of the outputs starts at zero, and a stamp never goes under it.
+        assert omt_heard_at(send, 0) == 0 && omt_heard_at(send, 1_520_833) == 0 && omt_heard_at(send, 1_520_834) == 1
+    } } }
+}
+
+test "omt ceiling: sound that nobody waited for does not reach the next receiver" {
+    provide { OmtBook.Memory, OgmEar.Memory } { provide { OmtScripted } { provide { OgmPeers, freemix.metal.MetalCompositor.Unavailable } { provide { PictureRenderer.Local } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        show.output_ceilings = ogm_row(.Omt)
+        let id = p.inputs[2].id
+        let .Ok(launch) = omt_args(["--omt-output", "input-${id.value}=127.0.0.1:6400"]) else { assert false; return }
+        let desk = prepare_omt(launch, show, p, .Some(publish_native()))?
+        let key = OmtSource.Input { id: id.value }.key()
+        let live = new_media()
+        render_audio(mut live, show, p, [])?
+        OmtBook.want([(key, false, true)])
+        let loud = freemix.live_audio.SourceBlock { input: id, samples: Vec.filled(1_600, 2.0f32), channels: 1 }
+        for _ in 0..4 {
+            omt_note_sound(mut desk, [loud.clone()])
+            omt_send_tick(mut desk, mut live, show, p)
+        }
+        let first = OgmEar.take()
+        // The ceiling was there before the first block: silence, then under it.
+        assert first.len() == 4 && ogm_all(first[0].1[0..73], 0.0) && ogm_held(first[3].1)
+        for (_, samples, _, _) in first { for v in samples { assert v <= 0.5012 } }
+        // The receiver leaves; another one comes while the input is silent.
+        OmtBook.want([])
+        omt_note_sound(mut desk, [])
+        omt_send_tick(mut desk, mut live, show, p)
+        assert OgmEar.take().is_empty()
+        OmtBook.want([(key, false, true)])
+        let still = freemix.live_audio.SourceBlock { input: id, samples: Vec.filled(1_600, 0.0f32), channels: 1 }
+        omt_note_sound(mut desk, [still.clone()])
+        omt_send_tick(mut desk, mut live, show, p)
+        let next = OgmEar.take()
+        assert next.len() == 1 && ogm_all(next[0].1, 0.0)
+    } } } }
+}
+
+test "device ceiling: a card's sound is held, or cut at full scale without a ceiling, and the status tells the delay" {
+    let rate = freemix.types.FPS_30
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(rig_ports(rate)) } {
+        let b = rig_open(["16x8@30:bgra:audio=2", "16x8@30:bgra:audio=8"], .None, rate)?
+        pump_device_bridge(mut b, 0)
+        // Only the first card's lane has a ceiling.
+        b.lanes[0].gate.set_ceiling(.Some(-6_000))
+        let loud: Vec<f32> = Vec.filled(3_200, 2.0f32)
+        for n in 0..6u64 {
+            let now = 10 + n * 33
+            for id in 1..3 { assert offer_device_output(mut b, id, 50 + n, rig_picture(rate, 90, 50 + n), .None, loud, now) == .Queued }
+            pump_device_bridge(mut b, now)
+            for id in 1..3 { BridgeRig.tick(id) }
+            pump_device_bridge(mut b, now)
+        }
+        let held = BridgeRig.shown(1)
+        let cut = BridgeRig.shown(2)
+        assert held.len() == 6 && cut.len() == 6
+        // One silent frame at the start of every lane, and 73 of the limiter.
+        assert ogm_all(held[0].sound[0..148], 0.0) && held[0].sound[148] > 0.0
+        for m in held { for v in m.sound { assert v <= 0.5012 } }
+        assert ogm_held(held[5].sound)
+        assert cut[0].sound[0] == 0.0 && cut[0].sound[8] == 1.0 && cut[5].sound[0] == 1.0 && cut[5].sound[1] == 1.0
+        assert rig_status(b, 0).limiter_frames == .Some(73) && rig_status(b, 1).limiter_frames.is_none()
+        assert !std.json.encode(rig_status(b, 1)).contains("limiter_frames")
+        // After skipped ticks nothing old comes.
+        let still: Vec<f32> = Vec.filled(3_200, 0.0f32)
+        assert offer_device_output(mut b, 1, 60, rig_picture(rate, 90, 60), .None, still, 400) == .Queued
+        pump_device_bridge(mut b, 400)
+        BridgeRig.tick(1)
+        pump_device_bridge(mut b, 400)
+        let after = BridgeRig.shown(1)
+        assert after.len() == 7 && ogm_all(after[6].sound, 0.0)
+        assert stop_device_bridge(mut b)
+    }
+}
+
+test "device ceiling: the show's row reaches every card and no capture" {
+    let rate = freemix.types.FPS_30
+    provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(rig_ports(rate)) } {
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let desk = DevicePorts { bridge: rig_open(["16x8@30:bgra:audio=2"], .Some("16x8@30:bgra:audio=2"), rate)? }
+        desk.outputs.push(DeviceOutputPort { id: 1, source: .Program })
+        show.output_ceilings = ogm_row(.Cards)
+        assert begin_port_tick(mut desk, show) && !desk.bridge.lanes[0].gate.passes() && desk.bridge.lanes[1].gate.passes()
+        // The same tick again changes nothing; the next one follows the show.
+        show.output_ceilings = ogm_row(.Virtual)
+        assert !begin_port_tick(mut desk, show) && !desk.bridge.lanes[0].gate.passes()
+        show.current_frame += 1
+        assert begin_port_tick(mut desk, show)
+        let block: Vec<f32> = Vec.filled(3_200, 0.0f32)
+        desk.bridge.lanes[0].gate.process(mut block)
+        assert desk.bridge.lanes[0].gate.passes()
+        assert stop_device_bridge(mut desk.bridge)
+    }
+}
+
+/// One show frame with 8.0 on the first input, to every camera on Program.
+priv fn ogm_frame(mut desk: VirtualDesk, mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project, frame: u64)
+    needs { std.sys.Fs, freemix.process.Processes, std.sys.Clock, VdRoom } fails { freemix.live_audio.RenderError } {
+    show.current_frame += 1
+    render_audio(mut live, show, p, [freemix.live_audio.SourceBlock { input: show.inputs[0].id, samples: stereo_level(8.0, 8.0) }])?
+    feed_virtual(mut desk, .Bus(.Program), .Some(iso_picture(16, 200)), live.audio, frame, 100 + frame * 33)
+    vd_pumps(mut desk, 100 + frame * 33, 4)
+    VdRoom.tick()
+    vd_pumps(mut desk, 104 + frame * 33, 8)
+}
+
+test "virtual ceiling: a camera's sound follows the show's row, each session from silence" {
+    provide { std.sys.MemFs, VdPipes, std.sys.Clock.Test } {
+        let p = vd_project()?
+        VdRoom.install(vd_ports(16, true))
+        let live = new_media()
+        let desk = vd_desk(p, ["1=program"])?
+        vd_open(mut desk, 0)
+        let show = freemix.engine.from_project(p)?
+        for n in 1..=20 { ogm_frame(mut desk, mut live, mut show, p, n)? }
+        assert live.audio is .Some(mixer) && mixer.program()[1_600] > 1.0
+        // Without a row it is cut at full scale, as before.
+        let (frame, _, before) = VdRoom.last(1)
+        assert frame == 20 && before == 1.0 && vd_row(desk, 0).limiter_frames.is_none()
+        for lane in mut desk.lanes { lane.gate.set_ceiling(.Some(-6_000)) }
+        for n in 21..=30 { ogm_frame(mut desk, mut live, mut show, p, n)? }
+        let (_, _, after) = VdRoom.last(1)
+        assert ogm_held([after]) && vd_row(desk, 0).limiter_frames == .Some(73)
+        assert stop_virtual(mut desk)
+    }
+}
+
+test "virtual ceiling: the desk hands the show's row to the cameras in every tick" {
+    provide { KfCalls(KfTrouble {}), HctBook, std.sys.MemFs } { provide { HctSinks } {
+        let live = new_media()
+        live.virtual_cameras = vd_desk(vd_project()?, ["1=program"])?
+        let rows = [freemix.model.OutputCeiling { kind: .Virtual }, freemix.model.OutputCeiling { kind: .Stream }].to_vec()
+        sync_ceilings(mut live, rows)
+        assert !live.virtual_cameras.lanes[0].gate.passes()
+        // The rows are the known ones now; a camera that was opened anew still gets its ceiling.
+        live.virtual_cameras.lanes[0].gate = freemix.true_peak.OutputGate.new()
+        sync_ceilings(mut live, rows)
+        assert !live.virtual_cameras.lanes[0].gate.passes()
+        // The encoders are told of their own row alone.
+        assert HctTold.rows() == [freemix.live_sink.SinkCeiling { kind: .Stream, millidb: .Some(-1_000) }].to_vec()
+    } }
+}

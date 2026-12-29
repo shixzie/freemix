@@ -7,13 +7,17 @@ namespace freemix.model
 // way: its fill has the sound. `Iso` is a recording of one input, by its ID.
 // `Replay` is every exported clip and every clip of the live delay.
 // `Headphones` and `Patch` are the sound devices of the headphone bus and of the
-// output patch. The project does not name them, so they have no numbers.
+// output patch. `Omt` is every OMT source, `Cards` every video card and named
+// video output, `Virtual` the sound of the virtual cameras. `Intercom` is the
+// channels as a page hears them, `Returns` what guests, telephones, capture nodes
+// and the producer hear. Launch options or people name these, not the project, so
+// they have no numbers.
 
 pub const DEFAULT_CEILING_MILLIDB: i64 = -1_000
 pub const LOWEST_CEILING_MILLIDB: i64 = -20_000
 
 @derive(Copy, Eq, Show, std.Json)
-pub enum CeilingKind { Stream, Recording, Iso, Replay, Headphones, Patch }
+pub enum CeilingKind { Stream, Recording, Iso, Replay, Headphones, Patch, Omt, Cards, Virtual, Intercom, Returns }
 
 @derive(Copy, Eq, Show, std.Json)
 pub struct OutputCeiling {
@@ -26,7 +30,10 @@ pub struct OutputCeiling {
 
 /// Whether `number` can name one output of the kind.
 priv fn ceiling_numbered(kind: CeilingKind, number: u64) -> bool {
-    match kind { .Stream | .Iso => number > 0, .Recording => number == 1 || number == 2, .Replay | .Headphones | .Patch => false }
+    match kind {
+        .Stream | .Iso => number > 0, .Recording => number == 1 || number == 2,
+        .Replay | .Headphones | .Patch | .Omt | .Cards | .Virtual | .Intercom | .Returns => false,
+    }
 }
 
 /// The ceiling of one output: its own row, or that of its kind.
