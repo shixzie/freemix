@@ -235,6 +235,10 @@ Put it back in the settings of the desktop, or with the name of the socket from 
 
     xrandr --output DP-1 --mode 3840x2160 --rate 60
 
+Do that before the next show. The mode that the crash left is all that freemixd can see then:
+if that show sets yet another mode, the row says "was" with the left mode, and that one is
+put back at its end, not the display's own.
+
 ## Web pages and memory
 
 Web pages used as inputs may take half of the machine's memory together, or half of
