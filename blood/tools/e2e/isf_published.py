@@ -75,16 +75,16 @@ void main() { gl_FragColor = vec4(a ? 1.0 : 0.2, b ? 0.4 : 1.0, c || !d ? 1.0 : 
  "KEYWORDS":["wash"],
  "INPUTS":[{"NAME":"tone","TYPE":"float","DEFAULT":0.4,"IDENTITY":0,
   "UNIT":"stop"},{"NAME":"kind","TYPE":"long","VALUES":[1,1],"LABELS":["One","Also one"],"DEFAULT":1,"IDENTITY":1}],
- "PASSES":[{"TARGET":"half","WIDTH":"$WIDTH/2","DESCRIPTION":"small"},{"DESCRIPTION":"the output","FLOAT":true,
+ "PASSES":[{"TARGET":"halved","WIDTH":"$WIDTH/2","DESCRIPTION":"small"},{"DESCRIPTION":"the output","FLOAT":true,
   "NOTE":1}]}*/
-void main() { gl_FragColor = PASSINDEX == 0 ? vec4(tone, float(kind) * 0.2, 0.0, 1.0) : IMG_THIS_NORM_PIXEL(half); }
+void main() { gl_FragColor = PASSINDEX == 0 ? vec4(tone, float(kind) * 0.2, 0.0, 1.0) : IMG_THIS_NORM_PIXEL(halved); }
 """,
     # The last pass keeps its own picture, so it has to be drawn into its target first.
     "last.fs": """/*{"ISFVSN":"2","PASSES":[{"TARGET":"tone"},{"TARGET":"history","PERSISTENT":1,"FLOAT":1}]}*/
 void main() { gl_FragColor = PASSINDEX == 0 ? vec4(10.0 / 255.0, 0.2, 0.0, 0.0)
     : vec4(IMG_THIS_PIXEL(history).r + IMG_THIS_PIXEL(tone).r, IMG_THIS_PIXEL(tone).g, 0.0, 1.0); }
 """,
-    "small.fs": """/*{"ISFVSN":"2","PASSES":[{"TARGET":"output","WIDTH":"$WIDTH/2","HEIGHT":"$HEIGHT/2"}]}*/
+    "small.fs": """/*{"ISFVSN":"2","PASSES":[{"TARGET":"shrunk","WIDTH":"$WIDTH/2","HEIGHT":"$HEIGHT/2"}]}*/
 void main() { gl_FragColor = vec4(RENDERSIZE / 255.0, 0.0, 1.0); }
 """,
     # The vertex shader sends a place of its own.

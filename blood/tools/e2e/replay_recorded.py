@@ -28,13 +28,17 @@ class Daemon(speed.Daemon):
         super().launch()
 
 
+def check(what, good, detail=""):
+    return rx.check(f"{speed.named('recorded')}: {what}", good, detail)
+
+
 def play(d):
     """Plays 5 s that ended 2 s ago, from the camera's file that is still being recorded."""
     m = d.session()
     at = rx.number(m["start_timecode"]) + round((time.time() - m["start_unix_ms"] / 1000 - SECONDS - 2) * rx.FPS)
     r = d.do("replay", "capture-recorded", m["session"], rx.label(at), rx.label(at + SECONDS * rx.FPS), "--inputs", CAM)
     events = d.status()["events"]
-    if not rx.check("an event is made of a file that is still being recorded", r.returncode == 0 and len(events) == 1, r.stderr[-200:]):
+    if not check("an event is made of a file that is still being recorded", r.returncode == 0 and len(events) == 1, r.stderr[-200:]):
         return False
     d.do("replay", "cue", DECK, events[0]["id"], "--angle", CAM)
     d.switch("preview", input=DECK)
@@ -47,7 +51,7 @@ def play(d):
         time.sleep(1)
         d.do("replay", "play", DECK, "--speed", 100)
     time.sleep(SECONDS + 1)
-    return rx.check("the deck plays it", good)
+    return check("the deck plays it", good)
 
 
 def heard(program, camera, start, first, frames):
@@ -74,25 +78,27 @@ def judge(d):
     live = [(i, n[1]) for i, n in enumerate(rx.file_numbers(files[CAM])) if n]
     seen = [(i, n[1]) for i, n in enumerate(rx.file_numbers(files["Program"])) if n and n[0] == CAM]
     shown = [n for _, n in seen]
-    if not rx.check("Program shows the play, and only forward", len(set(shown)) > 1 and shown == sorted(shown), f"{len(shown)} pictures"):
+    if not check("Program shows the play, and only forward", len(set(shown)) > 1 and shown == sorted(shown), f"{len(shown)} pictures"):
         return
     count, odd, same = speed.judge(shown, [n for _, n in live], 1, 1)
-    rx.check("every picture is shown once", same and count > (SECONDS - 1) * rx.FPS,
+    check("every picture is shown once", same and count > (SECONDS - 1) * rx.FPS,
              f"{count} compared; {sum(h > w for _, h, w in odd)} too often, {sum(h < w for _, h, w in odd)} too seldom {odd[:6]}")
     # From the last time that the deck showed its first picture to the first time that it showed its last one.
     start = next(a[0] for a, b in zip(seen, seen[1:]) if b[1] != shown[0])
     end = next(i for i, n in seen if n == shown[-1])
     got = heard(files["Program"], files[CAM], start, max(i for i, n in live if n == shown[0]), end - start)
-    if not rx.check("the play is heard", got is not None):
+    if not check("the play is heard", got is not None):
         return
     late, count, apart, least, other = got
-    rx.check("its sound begins with its pictures", abs(late) <= SOUND_APART_MS, f"{late:.0f} ms after them, at most {SOUND_APART_MS} apart")
-    rx.check("its sound is the file's, whole and as loud", apart < 0.02 and count > 40 * SECONDS,
+    check("its sound begins with its pictures", abs(late) <= SOUND_APART_MS, f"{late:.0f} ms after them, at most {SOUND_APART_MS} apart")
+    check("its sound is the file's, whole and as loud", apart < 0.02 and count > 40 * SECONDS,
              f"{count} pieces of 20 ms, differ by {apart:.4f} at most of {rx.TONE_PEAK}, least tone {least:.3f}")
-    rx.check("no other camera is heard in it", other < 0.005, f"{other:.4f}")
+    check("no other camera is heard in it", other < 0.005, f"{other:.4f}")
 
 
 def main():
+    what = [(speed.named("recorded"), "the pictures and the sound of a play from a camera's file that is still being recorded")]
+    speed.note(what)
     os.makedirs(f"{rx.WORK}/music", exist_ok=True)
     mtx = server(rx.WORK, rx.CONFIG)
     cams, d = [rx.Camera(c) for c in rx.CAMS], None
@@ -102,7 +108,7 @@ def main():
         # An input shows its first picture for a while and then catches up. That is not what is judged here.
         time.sleep(18)
         played = play(d)
-        ended = rx.check("the daemon ends in order", d.stop() == 0)
+        ended = check("the daemon ends in order", d.stop() == 0)
         if played and ended:
             judge(d)
     finally:
@@ -112,6 +118,7 @@ def main():
         for c in cams:
             c.stop()
         mtx.kill()
+    speed.note(what)
     if rx.FAILED:
         print("failed: " + ", ".join(rx.FAILED))
         raise SystemExit(1)

@@ -185,12 +185,26 @@ test "roll clock: pause holds it and play goes on, on the bus as well, and seek 
     }
 }
 
-/// Input 6 is a designed title whose roll is on air.
-priv fn rck_designed(rate: freemix.types.FrameRate, frames: u64) -> ShowState fails { freemix.model.ModelError } {
+/// The show after `command`. A refusal fails with its reason.
+priv fn rck_done(show: ShowState, command: EngineCommand) -> ShowState needs { std.test.Asserts } {
+    let out = step(show, command)
+    let why: str = if out.rejection is .Some(r) { "${r.code.as_str()}: ${r.message}" } else { "" }
+    std.test.assert_eq("refused", why, "")
+    out.show.clone()
+}
+
+/// Puts the same design with this template into input 6.
+priv fn rck_put(show: ShowState, template: freemix.titles.TitleTemplate) -> ShowState needs { std.test.Asserts } {
+    rck_done(show, .PutTitleDesign { input: input6(), put: TitleDesignPut { design: freemix.titles.TitleDesign.new(template) } })
+}
+
+/// Input 6 is a designed title whose roll is on air. It comes in by the real
+/// command: only a row that holds its design takes another one.
+priv fn rck_designed(rate: freemix.types.FrameRate, frames: u64) -> ShowState needs { std.test.Asserts } {
     let show = ShowState.demo()
     show.frame_rate = rate
-    let _ = tde_create(mut show, freemix.titles.TitleDesign.new(rck_template()))?
-    show = ok(show, .TitleTake { input: input6(), channel: 1 }).show
+    show = rck_done(show, .CreateDesignedTitle { input: input6(), name: "Credits", design: freemix.titles.TitleDesign.new(rck_template()) })
+    show = rck_done(show, .TitleTake { input: input6(), channel: 1 })
     // The first of these shows the start.
     ttm_run(mut show, frames + 1)
     move show
@@ -198,13 +212,13 @@ priv fn rck_designed(rate: freemix.types.FrameRate, frames: u64) -> ShowState fa
 
 test "roll clock: another speed goes on from where the roll is, exact by the frames since" {
     for rate in [freemix.types.FPS_25, freemix.types.FPS_2997, freemix.types.FPS_50, freemix.types.FPS_5994, freemix.types.FPS_60] {
+        // A minute at 120 pixels a second: 1,200 pixels would be lost at 100.
+        let start = 60 * rate.num / rate.den + 7
+        let aired = rck_designed(rate, start)
+        let from = start * 120 * rate.den / rate.num
+        assert rck_px(aired) == from
         for speed in [100u32, 130, 480, 1] {
-            // A minute at 120 pixels a second: 1,200 pixels would be lost at 100.
-            let start = 60 * rate.num / rate.den + 7
-            let show = rck_designed(rate, start)?
-            let from = start * 120 * rate.den / rate.num
-            assert rck_px(show) == from
-            show = ok(show, .PutTitleDesign { input: input6(), put: TitleDesignPut { design: freemix.titles.TitleDesign.new(rck_template(speed)) } }).show
+            let show = rck_put(aired, rck_template(speed))
             // Nothing moves by the edit itself.
             assert rck_px(show) == from
             for n in 1..=130u64 {
@@ -212,7 +226,7 @@ test "roll clock: another speed goes on from where the roll is, exact by the fra
                 assert rck_px(show) == from + n * speed.to_u64() * rate.den / rate.num
             }
             let there = rck_px(show)
-            show = ld_undo(show)
+            show = rck_done(show, .Undo { expected_edit: .None })
             assert rck_px(show) == there
             ttm_run(mut show, 90)
             assert rck_px(show) == there + 90 * 120 * rate.den / rate.num
@@ -221,37 +235,37 @@ test "roll clock: another speed goes on from where the roll is, exact by the fra
 }
 
 test "roll clock: an edit that leaves the speed alone changes no step, and a new take forgets the old speed" {
-    let show = rck_designed(freemix.types.FPS_5994, 100)?
-    show = ok(show, .PutTitleDesign { input: input6(), put: TitleDesignPut { design: freemix.titles.TitleDesign.new(rck_template(90)) } }).show
+    let show = rck_designed(freemix.types.FPS_5994, 100)
+    show = rck_put(show, rck_template(90))
     ttm_run(mut show, 33)
     let green = rck_template(90)
     green.elements[0].style.color = freemix.titles.COLOR_GREEN
-    let edited = ok(show, .PutTitleDesign { input: input6(), put: TitleDesignPut { design: freemix.titles.TitleDesign.new(green) } }).show
+    let edited = rck_put(show, green)
     for _ in 0..70 {
         assert rck_px(edited) == rck_px(show)
         ttm_run(mut edited, 1)
         ttm_run(mut show, 1)
     }
     assert !edited.titles[0].runtime.scene.roll_points.is_empty()
-    edited = ok(edited, .TitleTake { input: input6(), channel: 1 }).show
+    edited = rck_done(edited, .TitleTake { input: input6(), channel: 1 })
     ttm_run(mut edited, 201)
     assert rck_px(edited) == 200 * 90 * 1001 / 60_000 && edited.titles[0].runtime.scene.roll_points.is_empty()
 }
 
 test "roll clock: a roll that stood still does not make up for the time when it gets a speed" {
     // A design cannot have the speed zero; the title's own speed can.
-    let show = rck_designed(freemix.types.FPS_60, 0)?
+    let show = rck_designed(freemix.types.FPS_60, 0)
     for (speed, frames, px) in [(0u64, 600u64, 0u64), (1_000, 10, 20), (0, 600, 20), (500, 10, 30)] {
-        show = ok(show, .TitleSetSpeed { input: input6(), speed_permille: speed }).show
+        show = rck_done(show, .TitleSetSpeed { input: input6(), speed_permille: speed })
         ttm_run(mut show, frames)
         assert rck_px(show) == px
     }
     // The same with a new design while it stands.
-    show = ok(show, .TitleSetSpeed { input: input6(), speed_permille: 0 }).show
-    show = ok(show, .PutTitleDesign { input: input6(), put: TitleDesignPut { design: freemix.titles.TitleDesign.new(rck_template(60)) } }).show
+    show = rck_done(show, .TitleSetSpeed { input: input6(), speed_permille: 0 })
+    show = rck_put(show, rck_template(60))
     ttm_run(mut show, 600)
     assert rck_px(show) == 30
-    show = ok(show, .TitleSetSpeed { input: input6(), speed_permille: 1_000 }).show
+    show = rck_done(show, .TitleSetSpeed { input: input6(), speed_permille: 1_000 })
     ttm_run(mut show, 10)
     assert rck_px(show) == 40
 }

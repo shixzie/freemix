@@ -29,5 +29,6 @@ Package {
         Dep { name: "freemix.process", allow_ffi: true }
         Dep { name: "freemix.live_source", allow_ffi: true }
         Dep { name: "freemix.live_sink", allow_ffi: true }
+        Dep { name: "color", source: .Blood }
     ]
 }

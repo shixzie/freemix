@@ -3,7 +3,8 @@
 # the disk. Eight local inputs, each with a directory of its own; that of input 102 is on an ext4 image which is frozen
 # with fsfreeze, so that a write hangs in the kernel and no signal ends it, and that of 104 on another, which is filled.
 # About one minute, as root:
-#   fm-e2e sudo -n env FM_BIN=... FM_WORK=... sh tools/e2e/replay_disks.sh
+#   sudo -n unshare -m --propagation private env FM_BIN=... FM_WORK=... sh tools/e2e/replay_disks.sh
+# In a mount namespace of its own the machine's table never has these mounts. Script, keeper and daemon share it.
 #   1. frozen for ten seconds: the status says `disk_hangs` for 102 and nothing for the others, an event of the others is
 #      saved meanwhile, and after the thaw 102 is recorded again;
 #   2. the directory of 103 is replaced by a file and comes back: `disk_gone`, and it is recorded again;
@@ -21,6 +22,9 @@ need_binary freemix-cli
 
 # The keeper is the only one that cleans up, also when this script is killed: it lives on its own and watches the PID.
 # Thaw first, or the daemon's thread cannot end and the image cannot be unmounted.
+# The mount table has the real path: with a link in it, neither the keeper nor left_behind() would find the mounts.
+FM_WORK=$(cd "$FM_WORK" && pwd -P)
+export FM_WORK
 MNT="$FM_WORK/disk"
 MNT_FULL="$FM_WORK/full"
 export MNT MNT_FULL
@@ -65,6 +69,7 @@ disk() {
     truncate -s 1536M "$1.img"
     mkfs.ext4 -q -m 0 "$1.img"
     mount -o loop "$1.img" "$1"
+    grep -q " $1 " /proc/mounts || fail "the mount table does not name $1, so nobody could see that it was left behind"
     mkdir "$1/camera $2"
 }
 

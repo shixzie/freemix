@@ -82,8 +82,13 @@ test "recorder format: an unchanged size keeps the arguments of a plain one" {
     assert pic_after(plain, "-vf") ==
         "scale=flags=bilinear+full_chroma_inp:out_color_matrix=bt709:out_range=tv:out_h_chr_pos=0:out_v_chr_pos=128,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
     let words = std.text.join(plain, " ")
-    assert words.contains("-c:v libx264 -preset veryfast -sc_threshold 0 -threads:v 4 -profile:v high -b:v 6000k -maxrate:v 6000k -bufsize:v 12000k -g 60 ")
-    assert words.contains("-s 1920x1080 ") && !words.contains("-tag:v")
+    // One piece a line, so that a failure names it. Each begins with the end of the one before: nothing else comes between.
+    assert words.contains("-c:v libx264 -preset veryfast -sc_threshold 0 ")
+    assert words.contains("-sc_threshold 0 -threads:v 4 -profile:v high ")
+    assert words.contains("-profile:v high -chroma_sample_location left -b:v 6000k ")
+    assert words.contains("-b:v 6000k -maxrate:v 6000k -bufsize:v 12000k -g 60 ")
+    assert words.contains("-s 1920x1080 ")
+    assert !words.contains("-tag:v")
     assert sink_args(pic_spec(.Some(SinkPicture { width: 1920, height: 1080, fit: .Fill }), .X264), .None)? == plain
 }
 

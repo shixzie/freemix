@@ -529,6 +529,9 @@ priv layer DesktopFake: Desktop, FakeDesktop {
     fn close(feed: u64) { feeds.with { mut f => f.retain { w => w.id != feed } } }
 }
 
+// The node times each picture that it compresses with the real clock, which only
+// a program may ask; `Tasks.Deterministic` would send the test to the VM. The
+// time of the show is the bench's, and an encoder joins its parts in order.
 test "relay pictures: a Linux desktop shares its screen and a window without a helper until the window closes" {
     let args = bench_args()
     let linux: Vec<str> = []
@@ -546,7 +549,7 @@ test "relay pictures: a Linux desktop shares its screen and a window without a h
     assert (try freemix.capture_node.parse_relay_host(linux)) is .Err(.MissingOption { .. })
     let .Some(.Run { options }) = freemix.capture_node.parse_relay_host(linux, true)? else { assert false; return }
     assert options.pictures == .Compressed && options.picture_mbits == 20 && options.desktop_sound
-    provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(false), DesktopFake, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
+    provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(false), DesktopFake, std.sys.Clock.Live, std.tasks.PoolTasks, BenchLink,
         freemix.capture_node.RelayGate.Table(bench_grants()) } {
         let h = relay_host_new(options, BENCH_TOKEN)?
         h.node.start()

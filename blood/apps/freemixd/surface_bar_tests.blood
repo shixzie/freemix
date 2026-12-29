@@ -297,7 +297,7 @@ test "surface t-bar: a take that the journal refuses is made as soon as it can b
                 for frame in 440..450 { sub_tick(frame) }
                 assert sub_held() == .Some(0) && SuStage.counts() == .Some(SurfaceCounts { stuck: 1 })
                 left.with_mutex { mut n => n = 0 }
-                assert sub_other(.Commit, "by hand")
+                assert sub_other(.Commit, "by-hand")
                 sub_tick(450)
                 assert sub_program(2) && SuStage.counts() == .Some(SurfaceCounts {})
                 ControlSurface.close()

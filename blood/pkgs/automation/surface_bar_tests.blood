@@ -295,12 +295,21 @@ test "surface t-bar: a full frame of levels takes no place from it" {
     for i in 1..41u64 { rows.push(",{\"device\":\"desk\",\"control\":\"cc.2.${i}\",\"target\":\"strip.${i}\"}") }
     let r = sb_rig(SB_FILE.replace("\"tbar.fade\"}", "\"tbar.fade\"}${rows}"))?
     assert r.desk.layout.bars.len() == 1 && r.desk.layout.faders.len() == 40 && r.desk.targets().len() == 40
-    for i in 1..41u64 { r.view.levels.push(SurfaceLevel { target: .Strip(freemix.types.InputId { value: i }), gain_millidb: -60_000, muted: false }) }
-    let bytes: Vec<u8> = [0xB0u8, 7, 0]
-    for i in 1..41u64 { for value in [0u8, 100] { for b in [0xB1u8, i.to_u8(), value] { bytes.push(b) } } }
-    r.desk.receive(0, 1, bytes.view_of(), 10)
-    r.desk.receive(0, 1, [0xB0u8, 7, 20], 10)
-    let orders = r.desk.orders(r.view, 10, false)
+    for i in 1..41u64 { r.view.levels.push(SurfaceLevel { target: .Strip(freemix.types.InputId { value: i }), gain_millidb: SURFACE_OFF_MILLIDB, muted: false }) }
+    // A frame knows only the newest place of a fader, so each meets its level,
+    // silence at the bottom, in a frame before the one in which all are pulled.
+    let rest: Vec<u8> = [0xB0u8, 7, 0]
+    let pull: Vec<u8> = []
+    for i in 1..41u64 {
+        for b in [0xB1u8, i.to_u8(), 0] { rest.push(b) }
+        for b in [0xB1u8, i.to_u8(), 100] { pull.push(b) }
+    }
+    for b in [0xB0u8, 7, 20] { pull.push(b) }
+    sb_hear(mut r, rest.view_of())
+    let still = r.desk.orders(r.view, r.now, false)
+    assert still.is_empty()
+    sb_hear(mut r, pull.view_of())
+    let orders = r.desk.orders(r.view, r.now, false)
     assert orders.len() == 2 + SURFACE_GAINS_PER_FRAME
     assert orders[0].command is .Bar { change: .Start(_), .. } && orders[1].command is .Bar { change: .Move(_), .. }
     assert orders[2].command is .Gain { .. }

@@ -21,8 +21,11 @@ priv fn sound_bench_count(what: str) -> u64 needs { ToolBench } {
     n
 }
 
+// Ten seconds of show with a microphone are more steps than the VM allows, and
+// `Tasks.Deterministic` would send the test there. Its pictures travel raw, so
+// nothing is forked. The time is the bench's: no turn waits.
 test "relay app: the camera waits two seconds for the list of microphones, and a late, lost or new one never opens it again" {
-    provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, BenchLink,
+    provide { std.sys.MemFs, std.sys.Env.Empty, freemix.devices.ProducerAudio.Off, std.sys.Stdio.Capture, ToolBenchMemory, FixedAccess(true), DesktopNone, std.sys.Clock.Live, std.tasks.PoolTasks, BenchLink,
         freemix.capture_node.RelayGate.Table(bench_grants()) } {
         ToolBench.mics(.Mute)
         let h = bench_host()?

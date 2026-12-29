@@ -75,7 +75,10 @@ test "data feeds: a mapping added while the daemon runs writes numbers and dates
         ]
         for (rule, cell, want) in rows {
             let launch = fa_launch()?
-            provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } { std.test.assert_eq(cell, frl_shown(launch, rule, cell), want) }
+            provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+                let got = frl_shown(launch, rule, cell)
+                std.test.assert_eq("${cell} gave ${got}", got, want)
+            }
         }
     }
 }

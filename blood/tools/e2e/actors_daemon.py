@@ -35,6 +35,18 @@ class Panel:
 def journal(show): return open(show.bundle + "/journal/journal.log", errors="replace").read()
 
 
+def makers(show):
+    """{revision: key of the change that made it}, as the journal has it. The first change 10 s after the last checkpoint makes the daemon write its
+    journal anew: the records go, and it keeps their receipts. So a place in the file says nothing."""
+    keys = {}
+    for line in journal(show).splitlines():
+        entry = json.loads(line.split(" ", 1)[1])
+        for receipt in entry["Checkpoint"]["0"]["receipts"] if "Checkpoint" in entry else [entry["Mutation"]["0"].get("receipt")]:
+            made = receipt and receipt["outcome"].get("Accepted")
+            if made: keys[made["revision"]] = receipt["idempotency_key"]
+    return keys
+
+
 class Judge:
     def __init__(self, show):
         self.show = show
@@ -44,7 +56,7 @@ class Judge:
         self.settled()
         # A client that says nothing for long is let go, so each case has its own.
         watch = Session(self.show, self.show.keys["viewer"])
-        before, was = self.show.status()["revision"], journal(self.show)
+        before = self.show.status()["revision"]
         act()
         self.show.until("%s: %d changes" % (what, len(wanted)), lambda: self.show.status()["revision"] >= before + len(wanted), seconds)
         time.sleep(1.2)
@@ -53,9 +65,9 @@ class Judge:
         named = [watch.named(before + n + 1) for n in range(len(wanted))]
         expect(named == [[w] for w in wanted], "%s: the events name %s, not %s" % (what, named, wanted))
         watch.close()
-        new = journal(self.show)[len(was):]
-        for name in wanted:
-            if name.startswith("automation:"): expect(name + "-" in new, "%s: the journal does not name %s: %s" % (what, name, new[-600:]))
+        keys = makers(self.show)
+        for n, name in enumerate(wanted):
+            if name.startswith("automation:"): expect(keys.get(before + n + 1, "").startswith(name + "-"), "%s: the journal names %r for revision %d, not %s" % (what, keys.get(before + n + 1), before + n + 1, name))
         passed("%s: events and journal name %s" % (what, " then ".join(wanted)))
 
     def settled(self):

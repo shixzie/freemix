@@ -50,7 +50,7 @@ priv fn designer_cost(s: DesignerState, view: freemix.studio_admin.OutputView, s
     let bytes = freemix.types.PixelFormat.Rgba8.frame_bytes(size)
     let frame = freemix.ui.station_bytes(bytes)
     let cost = if lang == .Es { "8 bits ${frame} + fuentes" } else { "8-bit ${frame} + sources" }
-    if storage is .Some(sample) && s.server == .Some(sample.server) && now_ms >= sample.received_ms &&
+    if storage is .Some(sample) && s.server == .Some(sample.server.clone()) && now_ms >= sample.received_ms &&
         now_ms - sample.received_ms <= 6 * STATION_POLL_MS {
         let cap = freemix.ui.station_bytes(sample.limit)
         if bytes > sample.limit {

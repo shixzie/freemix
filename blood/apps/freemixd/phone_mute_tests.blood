@@ -4,12 +4,15 @@ namespace freemixd_main
 // `pg_*` and `gc_*` come from the tests beside this file: real lobby, links and
 // SIP agent on both sides, G.711.
 
-/// The caller says `level` for 20 ms. Returns the loudest sample that the show
-/// gets in that time.
+/// The caller says `level` for 60 ms. Returns the loudest sample that the show
+/// gets in that time. The gate hands sound over every 30 ms, so there are two
+/// handovers in it, wherever it begins. In 20 ms there may be none.
 priv fn pm_say(mut p: PgPhone, id: u64, level: f32) -> f32
     needs { PhoneGate, freemix.guest.GuestLobby, freemix.guest.MediaLinks, std.sys.Random, std.sys.Clock, std.sys.Clock.TestControl, std.test.Asserts } {
-    p.phone.speak(id, Vec.filled(1_920, level))
-    pg_run(mut p, 20)
+    for _ in 0..3 {
+        p.phone.speak(id, Vec.filled(1_920, level))
+        pg_run(mut p, 20)
+    }
     let loudest = 0.0f32
     for line in freemix.guest.MediaLinks.lines() {
         for v in freemix.guest.MediaLinks.hear_voice(line.guest, line.generation).samples { loudest = std.f32.max(loudest, std.f32.abs(v)) }
@@ -27,13 +30,13 @@ test "phone mute: what a caller said before a mute is not heard after it, howeve
         pg_run(mut p, 200)
         let id = p.phone.status(0).calls[0].call.id
         let before = 0.0f32
-        for _ in 0..50 { before = pm_say(mut p, id, 0.5) }
+        for _ in 0..17 { before = pm_say(mut p, id, 0.5) }
         assert before > 0.4
         // From the mute on the caller is silent, so every loud sample is older.
         gc_blink(lobby, freemix.guest.MediaLinks.lines()[0].guest)?
-        for _ in 0..50 { assert pm_say(mut p, id, 0.0) < 0.01 }
+        for _ in 0..17 { assert pm_say(mut p, id, 0.0) < 0.01 }
         let after = 0.0f32
-        for _ in 0..25 { after = pm_say(mut p, id, 0.5) }
+        for _ in 0..9 { after = pm_say(mut p, id, 0.5) }
         assert after > 0.4
     } } } }
 }

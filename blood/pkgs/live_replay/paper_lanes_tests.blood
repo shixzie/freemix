@@ -73,6 +73,7 @@ priv layer PaperClock: std.sys.Clock needs { PaperTime } {
 priv struct PaperCall {
     lane: u64
     until: u64
+    took: u64
     answer: LaneAnswer
 }
 
@@ -103,7 +104,7 @@ priv fn paper_lands(mut p: PaperTable, now: u64) -> Vec<i32> {
             continue
         }
         let lane = c.lane
-        if lane_answers(mut p.lanes, lane, move c.answer) is .Some(late) { if late is .File { file, .. } { files.push(file) } }
+        if lane_answers(mut p.lanes, lane, move c.answer, c.took) is .Some(late) { if late is .File { file, .. } { files.push(file) } }
         for _ in 0..2 { for f in lane_settles(mut p.lanes, lane) { files.push(f) } }
     }
     files
@@ -133,7 +134,7 @@ priv layer PaperLanes(folders: u64): CameraLanes needs { PaperTime, std.sys.Fs }
         let answer = provide { freemix.live_sink.Volume.Unavailable } { lane_answer(move job.call) }
         state.with { mut p => {
             p.lanes.slots[lane].begun = true
-            p.calls.push(PaperCall { lane, until, answer: move answer })
+            p.calls.push(PaperCall { lane, until, took: length, answer: move answer })
         } }
         true
     }
@@ -188,9 +189,10 @@ priv layer PaperLanes(folders: u64): CameraLanes needs { PaperTime, std.sys.Fs }
     }
 
     fn next() -> Option<LaneJob> { .None }
-    fn back(lane: u64, move answer: LaneAnswer) -> Option<LaneAnswer> { .None }
+    fn back(lane: u64, move answer: LaneAnswer, took_ns: u64) -> Option<LaneAnswer> { .None }
     fn settle(lane: u64) -> Vec<i32> { [] }
     fn busy() -> Vec<u64> { state.with { p => lanes_busy(p.lanes) } }
+    fn slow() -> Vec<u64> { state.with { p => p.lanes.slow.clone() } }
 
     fn hanging() -> Vec<u64> {
         state.with { p =>
@@ -543,6 +545,27 @@ test "paper lanes: a disk that takes 40 ms for every call costs the other camera
     }
 }
 
+test "paper lanes: a folder is too slow by the time its thread needed for the last picture, and by nothing else" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable, ReplayDesk.Live(test_config("/t")) } {
+        let w = mount_worker(test_config("/t"))?
+        let t = LaneTable { slots: [LaneSlot {}, LaneSlot {}, LaneSlot {}, LaneSlot {}], hangs: [false, false] }
+        let n: u64 = 0
+        for (took, slow) in [(FRAME, false), (FRAME + 1, true), (3_000_000u64, false)] {
+            let f = picture(2, n, n * FRAME)
+            let .Some(plan) = plan_picture(mut w, f, false)? else { assert false; return }
+            let written = write_picture(plan, f)
+            assert w.store.frame_written(plan, written)?.is_some()
+            assert lane_begins(mut t, 2, true)
+            assert lane_answers(mut t, 2, LaneAnswer.Pictured { plan: move plan, input: move f, written }, took).is_none()
+            assert t.slow.contains(1) == slow && !t.slow.contains(0)
+            // A look that takes long says nothing of its pictures.
+            assert lane_begins(mut t, 2, true) && lane_answers(mut t, 2, LaneAnswer.Done, PAPER_MINUTE).is_none()
+            assert t.slow.contains(1) == slow
+            n += 1
+        }
+    }
+}
+
 /// Each call is quicker than a turn, and those of one tick take longer than the tick.
 test "paper lanes: a deck that plays from a slow disk costs the other camera no picture, and the other deck few" {
     provide { std.sys.MemFs, NoSinks, freemix.live_sink.Volume.Unavailable, ReplayDesk.Live(two_disks()), PaperSender, PaperTime.Live, PaperClock, PaperLanes(2),
@@ -559,9 +582,11 @@ test "paper lanes: a deck that plays from a slow disk costs the other camera no 
             assert paper_plays(mut w, 1, 2)
             PaperTime.slow(2, 24_000_000)
             let (_, good) = paper_show(mut w, 9_000)
-            assert good >= 60 && !deck_faults().is_empty()
+            assert good >= 85 && !deck_faults().is_empty()
             let h = ReplayDesk.health()
             assert h.cameras[0].dropped_queue == 0 && h.cameras[0].stored >= 185
+            // The deck that reads from the slow disk does not take the time of the pictures that are stored there.
+            assert h.cameras[1].stored >= 145
             PaperTime.slow(2, 0)
             paper_rounds(mut w, 3_000)
             assert ReplayDesk.health().cameras[0].stored == 200

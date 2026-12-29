@@ -18,9 +18,12 @@ class Show(web_daemon.Daemon):
     def clock(self):
         return next(c for c in self.agent("clocks.list", {})["clocks"] if str(c["clock"]) == "7")
 
+    def bug(self):
+        """`agent` adds what an order needs to its values, which a question refuses."""
+        return json.loads(self.cli("agent", "call", "titles.get", json.dumps({"title": str(self.title)}), "--control", "127.0.0.1:%d" % self.control, "--grant", "graphics-read"))
+
     def fields(self):
-        rows = self.agent("titles.get", {"title": str(self.title)}, "graphics-read")["fields"]
-        return {r["name"]: r.get("number", r.get("text")) for r in rows}
+        return {r["name"]: r["text"] if r.get("number") is None else r["number"] for r in self.bug()["fields"]}
 
     def score(self):
         f = self.fields()
@@ -125,7 +128,7 @@ def run(browser, held):
     check("signs stand before their numbers in Arabic", arabic.run("document.documentElement.dir") == "rtl" and len(drawn) == 8 and all(ok for _, ok in drawn), drawn)
     bare = arabic.run(signs + "(true)")
     check("which they would not by themselves", not all(ok for _, ok in bare), bare)
-    got = show.agent("titles.get", {"title": str(show.title)}, "graphics-read")
+    got = show.bug()
     show.agent("titles.setFields", {"title": str(show.title), "titleRevision": got["titleRevision"], "fields": [{"field": "90", "text": "Overtime"}]}, "edit")
     wait("the period is a word", 10, lambda: board(arabic) == "3-2 Overtime")
     press(arabic, button("period-step", "1"))
@@ -138,7 +141,7 @@ def run(browser, held):
     arabic.clean("Arabic")
 
     # On air on an overlay the score still changes; on Program it cannot, and the page says why.
-    got = show.agent("titles.get", {"title": str(show.title)}, "graphics-read")
+    got = show.bug()
     show.agent("titles.take", {"title": str(show.title), "titleRevision": got["titleRevision"], "channel": 1}, "switch")
     wait("the page says it is on air", 10, lambda: "On air, overlay 1" in text(desk, "[data-row=board]"))
     press(desk, button("score-home", "3"))

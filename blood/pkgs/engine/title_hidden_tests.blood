@@ -88,8 +88,13 @@ test "feed hides elements: a copy starts with everything shown, and a misfit doe
     let twin = ok(show, .Catalogue { edit: .Duplicate { source: input6(), input: input5(), name: .None } }).show
     let .Some(row) = twin.input_by_id(input5()) else { assert false; return }
     assert row.saved_kind is .Some(.Title { title }) && title.hidden.is_empty() && title.hidden_by.is_none() && title.fed_revision.is_none()
-    let i = twin.title_index(input5()) ?? 99
-    assert i < twin.titles.len() && twin.titles[i].runtime.scene.hidden.is_empty() && thd_hidden(twin).0 == [1]
+    // The source keeps what the feed hid.
+    assert thd_hidden(twin) == ([1], .Some("scores"))
+    // The copy of a saved title plays nowhere until the host opens it from what is saved. Then it shows everything.
+    assert twin.title_index(input5()).is_none()
+    let .Some(copy) = next_unopened_title(twin) else { assert false; return }
+    assert copy.input == input5()
+    assert copy.runtime.scene.hidden.is_empty()
     let .Some(design) = saved_title_design(show, input6()) else { assert false; return }
     let saved = tde_saved(show)
     assert open_designed_title(input6(), 6, design, saved) is .Some(opened) && opened.runtime.scene.hidden == thd_ids([1])

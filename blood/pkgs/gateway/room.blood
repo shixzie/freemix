@@ -692,12 +692,13 @@ priv fn room_bar(op: str, form: str, role: freemix.protocol.Role, hands: Option<
 }
 
 priv fn room_answered(said: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>, level: str) -> RoomReply {
+    // What the show refuses by itself is a conflict. Only the field says which one.
+    if said is .Ok(.Rejected { fields, .. }) && fields.any({ row => row.code == "no_tbar" }) { return room_no_bar() }
     match (try freemix.api.api_command_ack(said)) {
         .Ok(ack) => RoomReply { ok: true, frame: ack.scheduled_frame, revision: ack.revision, db: level.clone() },
         .Err(.CommandRejected { code, .. }) if code == freemix.ingress.PREVIEW_CHANGED_CODE => room_moved(),
         .Err(.CommandRejected { code, .. }) if code == freemix.ingress.TBAR_REPLACED_CODE => room_other_bar(),
         .Err(.CommandRejected { code, .. }) if code == freemix.ingress.TBAR_MOVED_CODE => room_let_go(),
-        .Err(.CommandRejected { code, .. }) if code == "no_tbar" => room_no_bar(),
         .Err(error) => room_refused(error),
     }
 }

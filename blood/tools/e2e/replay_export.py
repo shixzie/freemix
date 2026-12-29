@@ -5,7 +5,8 @@ import bisect, datetime, glob, json, math, os, re, secrets, signal, socket, stat
 sys.path.insert(0, "tools/e2e")
 from url_lib import server
 
-BIN, WORK = os.environ["FM_BIN"], os.environ["FM_WORK"]
+# slow_disk.c knows a file by its real path, so a link in FM_WORK would let every call pass as if it were not ours.
+BIN, WORK = os.environ["FM_BIN"], os.path.realpath(os.environ["FM_WORK"])
 W, H, FPS, CELLS, CELL = 320, 180, 30, 20, 16
 RATE = (30, 1)
 CAMS = {101: 440, 102: 660, 103: 880}  # input: tone in Hz

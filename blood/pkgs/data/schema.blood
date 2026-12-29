@@ -730,13 +730,21 @@ fn map_cell_error(error: CellCoercionError, row: u64, column: str, text: str) ->
 }
 
 /// Converts parsed raw text rows into a typed `DataTable` using `schema`
-/// (or inferred column types when `schema` is `None`).
+/// (or inferred column types when `schema` is `None`). A column that only looks
+/// like dates stays text: a [[DataTimestamp]] no longer says whether the cell
+/// had a time or an offset, and a title would show its seconds.
 pub fn table_from_raw(raw: RawCsv, schema: Option<TableSchema>) -> DataTable fails { TableSchemaError } {
-    let chosen = match schema {
-        .Some(s) => s
-        .None => infer_table_schema(raw.headers.clone(), raw.rows.clone())
+    if schema is .Some(given) { return table_from_raw_with_schema(raw, given)? }
+    let found = infer_table_schema(raw.headers.clone(), raw.rows.clone())
+    let table = table_from_raw_with_schema(raw, found)?
+    for column in 0..found.columns.len() {
+        if found.columns[column].column_type != .Timestamp { continue }
+        for row in 0..table.rows.len() {
+            // A blank cell is still a missing value.
+            if !table.rows[row][column].is_null() { table.rows[row][column] = .String(raw.rows[row][column].clone()) }
+        }
     }
-    return table_from_raw_with_schema(raw, chosen)?
+    table
 }
 
 pub fn table_from_raw_with_schema(raw: RawCsv, schema: TableSchema) -> DataTable fails { TableSchemaError } {

@@ -305,7 +305,7 @@ priv fn door_lock(bundle: str) -> DoorState needs { std.sys.Fs } {
     let fd: std.os.Fd = match move opened {
         .Ok(fd) => fd,
         // Any other fault is the daemon's to report, when it starts.
-        .Err(e) => return if e.kind == .Denied { .Foreign } else { .Free },
+        .Err(e) => return if e.kind == .Denied || e.kind == .NotPermitted { .Foreign } else { .Free },
     }
     let got = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
     std.sys.Fs.close_quiet(move fd)

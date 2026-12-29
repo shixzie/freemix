@@ -389,14 +389,18 @@ priv fn XwServer.lights(s: XwServer, x: i64) -> Option<(u8, u8, u8)> {
     .None
 }
 
+/// The last pixel of the window at `x` has the colour of the first. True without a window.
+priv fn XwServer.whole(s: XwServer, x: i64) -> bool {
+    for w in s.windows { if w.x == x { return w.pixels[w.pixels.len() - 4..] == w.pixels[0..4] } }
+    true
+}
+
 /// Serves until the window at `x` shows that colour everywhere, or has gone for `.None`.
 priv fn XwServer.until(mut s: XwServer, x: i64, want: Option<(u8, u8, u8)>) -> bool needs { freemix.devices.PipewireSys, std.sys.Clock } {
     for _ in 0..4_000 {
         s.step()
-        if s.lights(x) == want {
-            for w in s.windows { if w.x == x { return w.pixels[w.pixels.len() - 4..] == w.pixels[0..4] } }
-            return want.is_none()
-        }
+        // A large picture comes in many requests: with only its first rows here, the rest is waited for.
+        if s.lights(x) == want && s.whole(x) { return true }
         std.sys.Clock.sleep(std.time.millis(2))
     }
     false
@@ -536,7 +540,6 @@ priv fn xt_stall(mut s: XwServer) -> str
     ""
 }
 
-/// The server does not admit us.
 /// Everything the worker sent has arrived, so its socket has room for more. Then a window comes over the output.
 priv fn xt_cover(mut s: XwServer) -> str
     needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
@@ -561,6 +564,7 @@ priv fn xt_cover(mut s: XwServer) -> str
     ""
 }
 
+/// The server does not admit us.
 priv fn xt_refuse(mut s: XwServer) -> str
     needs { Presenter, X11Desk, std.sys.Unix, freemix.devices.PipewireSys, std.sys.Clock }
     fails { std.sys.IoError, freemix.devices.PipewireSysError, PresenterError } {
@@ -585,7 +589,7 @@ priv fn xt_tell(story: XtStory, mut s: XwServer) -> str
 }
 
 priv fn xt_run(story: XtStory, monitors: Vec<XwMonitor>) -> str
-    needs { freemix.devices.PipewireSys, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks, std.test.Asserts }
+    needs { freemix.devices.PipewireSys, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.tasks.Tasks }
     fails { std.sys.IoError } {
     // Not in the test's own directory: a socket's name has room for 107 bytes.
     let path = "/tmp/fmx11-${std.sys.Clock.now()}"
@@ -598,7 +602,7 @@ priv fn xt_run(story: XtStory, monitors: Vec<XwMonitor>) -> str
             scope {
                 let worker = fork { x11_stage_worker(seat) }
                 let told: Option<str> = try xt_tell(story, mut s)
-                wrong = told ?? "a call failed"
+                wrong = told ?? "a call failed, with the presenter at ${std.text.show(Presenter.status())}"
                 X11Desk.finish()
                 std.tasks.Task.join_ok(move worker)
             }
@@ -615,7 +619,7 @@ priv fn xt_said() -> str needs { std.sys.Stdio.CaptureControl } { std.sys.Stdio.
 test "x11 output: pictures, cuts, black, an unplugged monitor and closed windows leave the other output alone" {
     if !std.os.linux() { return }
     provide { freemix.devices.PipewireSys, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        std.test.assert_eq("the step that failed", xt_run(.Follow, xt_pair())?, "")
+        assert xt_run(.Follow, xt_pair())? == ""
         let log = xt_said()
         assert log.contains("another program closed the window of display output 1; it opens again") && !log.contains("output 2")
         assert log.contains("lost: the X11 server ended the connection") && log.contains("the display outputs are back")
@@ -625,7 +629,7 @@ test "x11 output: pictures, cuts, black, an unplugged monitor and closed windows
 test "x11 output: a server that stops reading never holds the show, is reported, and is found again" {
     if !std.os.linux() { return }
     provide { freemix.devices.PipewireSys, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        std.test.assert_eq("the step that failed", xt_run(.Stall, [XwMonitor { name: "WALL", x: 0, y: 0, width: 1600, height: 600 }])?, "")
+        assert xt_run(.Stall, [XwMonitor { name: "WALL", x: 0, y: 0, width: 1600, height: 600 }])? == ""
         assert xt_said().contains("lost: the X11 server does not answer")
     }
 }
@@ -633,7 +637,7 @@ test "x11 output: a server that stops reading never holds the show, is reported,
 test "x11 output: a server that falls silent under a covered output is given up as fast as any other" {
     if !std.os.linux() { return }
     provide { freemix.devices.PipewireSys, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        std.test.assert_eq("the step that failed", xt_run(.Cover, [XwMonitor { name: "WALL", x: 0, y: 0, width: 80, height: 60 }])?, "")
+        assert xt_run(.Cover, [XwMonitor { name: "WALL", x: 0, y: 0, width: 80, height: 60 }])? == ""
         assert xt_said().contains("lost: the X11 server does not answer")
     }
 }
@@ -641,7 +645,7 @@ test "x11 output: a server that falls silent under a covered output is given up 
 test "x11 output: a server that refuses this user is named as the reason" {
     if !std.os.linux() { return }
     provide { freemix.devices.PipewireSys, std.sys.SystemFs, std.sys.Stdio.Capture, std.sys.Unix.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
-        std.test.assert_eq("the step that failed", xt_run(.Refuse, [])?, "")
+        assert xt_run(.Refuse, [])? == ""
         // The daemon says it at the start.
         assert xt_said().is_empty()
     }

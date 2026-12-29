@@ -90,6 +90,8 @@ priv struct LaneTable {
     slots: Vec<LaneSlot> = []
     /// The folders that count as hanging.
     hangs: Vec<bool> = []
+    /// The folders that needed longer for their last picture than it lasts.
+    slow: Vec<u64> = []
     news: Vec<(u64, LaneAnswer)> = []
     closed: bool = false
     /// The time that is left for all calls together, once the end has begun.
@@ -140,12 +142,15 @@ pub shareable service CameraLanes default CameraLanes.Off {
     fn close_later(lane: u64, file: i32) -> bool
     /// For the threads: the next call, or nothing after `close`.
     fn next() -> Option<LaneJob>
-    /// Gives the answer, or has it back if nobody waits any more. `settle` has to follow.
-    fn back(lane: u64, move answer: LaneAnswer) -> Option<LaneAnswer>
+    /// Gives the answer after so much time at the call, or has it back if nobody waits any more. `settle` has to follow.
+    fn back(lane: u64, move answer: LaneAnswer, took_ns: u64) -> Option<LaneAnswer>
     /// Files that still are to be closed, or nothing, and then the lane takes calls again.
     fn settle(lane: u64) -> Vec<i32>
     /// The numbers of the folders whose lane for the worker is at work.
     fn busy() -> Vec<u64>
+    /// The numbers of the folders whose thread needed longer for the last picture than it lasts. The queues of their cameras
+    /// fill whatever the worker does.
+    fn slow() -> Vec<u64>
     /// The numbers of the folders with a call that has not come back.
     fn hanging() -> Vec<u64>
     /// The threads end once they are back.
@@ -167,9 +172,10 @@ pub layer CameraLanes.Off: CameraLanes {
     fn hurry() {}
     fn close_later(lane: u64, file: i32) -> bool { false }
     fn next() -> Option<LaneJob> { .None }
-    fn back(lane: u64, move answer: LaneAnswer) -> Option<LaneAnswer> { .None }
+    fn back(lane: u64, move answer: LaneAnswer, took_ns: u64) -> Option<LaneAnswer> { .None }
     fn settle(lane: u64) -> Vec<i32> { [] }
     fn busy() -> Vec<u64> { [] }
+    fn slow() -> Vec<u64> { [] }
     fn hanging() -> Vec<u64> { [] }
     fn close() {}
 }
@@ -222,7 +228,12 @@ priv fn lane_spends(mut t: LaneTable, lane: u64, ns: u64, late: u64) {
     if t.last is .Some(left) { t.last = .Some(left.saturating_sub(ns)) }
 }
 
-priv fn lane_answers(mut t: LaneTable, lane: u64, move answer: LaneAnswer) -> Option<LaneAnswer> {
+priv fn lane_answers(mut t: LaneTable, lane: u64, move answer: LaneAnswer, took_ns: u64) -> Option<LaneAnswer> {
+    if answer is .Pictured { input, .. } {
+        let folder = lane / LANES_OF_A_FOLDER
+        t.slow.retain { i => i != folder }
+        if took_ns > input.duration_ns { t.slow.push(folder) }
+    }
     t.slots[lane].tidying = true
     if t.slots[lane].left { return .Some(move answer) }
     if t.slots[lane].later { t.news.push((lane, move answer)) } else { t.slots[lane].answer = .Some(move answer) }
@@ -327,10 +338,10 @@ pub layer CameraLanes.Live(folders: u64): CameraLanes {
         }
     }
 
-    fn back(lane: u64, move answer: LaneAnswer) -> Option<LaneAnswer> {
+    fn back(lane: u64, move answer: LaneAnswer, took_ns: u64) -> Option<LaneAnswer> {
         // Whoever waits for another lane must not be woken by this one: a wake ends its turn.
         let later = table.with { t => t.slots[lane].later }
-        let late = table.with { mut t => lane_answers(mut t, lane, move answer) }
+        let late = table.with { mut t => lane_answers(mut t, lane, move answer, took_ns) }
         if !later { let _ = if lane % 2 == 0 { worker_wake.try_send(1) } else { writer_wake.try_send(1) } }
         let _ = if lane % 2 == 0 { worker_free.try_send(1) } else { writer_free.try_send(1) }
         move late
@@ -343,6 +354,8 @@ pub layer CameraLanes.Live(folders: u64): CameraLanes {
     }
 
     fn busy() -> Vec<u64> { table.with { t => lanes_busy(t) } }
+
+    fn slow() -> Vec<u64> { table.with { t => t.slow.clone() } }
 
     fn hanging() -> Vec<u64> {
         table.with { t =>
@@ -479,14 +492,15 @@ priv layer LaneDisk: std.sys.Fs needs { std.sys.Fs } {
 }
 
 /// One thread of the camera folders, until `CameraLanes.close`. It may never return.
-pub fn run_camera_lane() needs { CameraLanes, std.sys.Fs, freemix.live_sink.Volume } {
+pub fn run_camera_lane() needs { CameraLanes, std.sys.Fs, std.sys.Clock, freemix.live_sink.Volume } {
     provide { LaneDisk } { while CameraLanes.next() is .Some(job) { lane_serves(move job) } }
 }
 
-priv fn lane_serves(move job: LaneJob) needs { CameraLanes, std.sys.Fs, freemix.live_sink.Volume } {
+priv fn lane_serves(move job: LaneJob) needs { CameraLanes, std.sys.Fs, std.sys.Clock, freemix.live_sink.Volume } {
     let lane = job.lane
+    let began = std.sys.Clock.now()
     let answer = lane_answer(move job.call)
-    if CameraLanes.back(lane, move answer) is .Some(late) { lane_takes_back(late) }
+    if CameraLanes.back(lane, move answer, std.sys.Clock.now().saturating_sub(began)) is .Some(late) { lane_takes_back(late) }
     while true {
         let files = CameraLanes.settle(lane)
         if files.is_empty() { break }
@@ -516,6 +530,14 @@ priv fn lane_turn(look: LaneLook, waited: u64, patient: bool, calm: bool) -> u64
 /// The writer has time. So has the worker while the store is opened and closed, when no picture waits.
 priv fn lane_patient(lane: u64) -> bool needs { ReplayFeed } { lane % 2 == 1 || !ReplayFeed.running() }
 
+/// The folders whose cameras do not get their pictures stored earlier if the worker waits less for this lane: those at work,
+/// and those whose disk is too slow for its camera. Its own folder has to do both, so there the pictures come first.
+priv fn lanes_aside(lane: u64) -> Vec<u64> needs { CameraLanes } {
+    let aside = CameraLanes.busy()
+    for i in CameraLanes.slow() { if i != lane / LANES_OF_A_FOLDER && !aside.contains(i) { aside.push(i) } }
+    move aside
+}
+
 /// Has a lane do one call and waits for it as long as there is time.
 priv fn ask_lane(lane: u64, dir: str, move call: LaneCall) -> LaneAnswer needs { CameraLanes, ReplayFeed, std.sys.Clock } {
     let patient = lane_patient(lane)
@@ -523,7 +545,7 @@ priv fn ask_lane(lane: u64, dir: str, move call: LaneCall) -> LaneAnswer needs {
     let waited: u64 = 0
     while true {
         let look = CameraLanes.look(lane)
-        let aside = CameraLanes.busy()
+        let aside = lanes_aside(lane)
         let calm = ReplayFeed.relaxed_beside(aside)
         if !lane_goes_on(look, waited, patient, calm) {
             if waited > 0 { lane_was_late(lane) }
@@ -548,7 +570,7 @@ priv fn lane_waits(lane: u64, dir: str, before: u64) -> LaneAnswer needs { Camer
     // for either.
     let rested: u64 = 0
     while true {
-        let aside = CameraLanes.busy()
+        let aside = lanes_aside(lane)
         let calm = ReplayFeed.relaxed_beside(aside)
         let began = std.sys.Clock.now()
         let answer = CameraLanes.wait(lane, lane_turn(CameraLanes.look(lane), waited, patient, calm))
@@ -556,7 +578,7 @@ priv fn lane_waits(lane: u64, dir: str, before: u64) -> LaneAnswer needs { Camer
         if move answer is .Some(a) { return move a }
         let look = CameraLanes.look(lane)
         if look.begun || !patient { waited += took } else { rested += took }
-        if rested < LANE_LONG_NS && lane_goes_on(look, waited, patient, lanes_calm()) { continue }
+        if rested < LANE_LONG_NS && lane_goes_on(look, waited, patient, ReplayFeed.relaxed_beside(lanes_aside(lane))) { continue }
         // If it came back at the last moment, the next turn has the answer.
         if CameraLanes.leave(lane) {
             lane_was_late(lane)
@@ -568,7 +590,7 @@ priv fn lane_waits(lane: u64, dir: str, before: u64) -> LaneAnswer needs { Camer
 
 /// Counts the time since `began` as waited for this lane, and what of it passed while the worker was behind. That is all of
 /// it if the wait began while a queue was half full, and nothing before the show runs or for the writer.
-/// The folders in `aside` were at work, so the pictures of their cameras did not wait for the worker.
+/// The pictures of the cameras in `aside` did not wait for the worker, see `lanes_aside`.
 priv fn lane_paid(lane: u64, began: u64, aside: Vec<u64>, patient: bool, calm: bool) -> u64 needs { CameraLanes, ReplayFeed, std.sys.Clock } {
     let now = std.sys.Clock.now()
     let took = now.saturating_sub(began)

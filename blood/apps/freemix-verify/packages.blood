@@ -143,9 +143,8 @@ priv fn visit(name: str, packages: Map<str, Vec<Edge>>, mut finished: Map<str, b
 priv fn surface(name: str, target: str) -> bool {
     (name == "freemix.studio_admin" && target == "freemix.transport") ||
         (name == "freemix.desktop" && target == "freemix.api") ||
-        // The gateway is the HTTP face that serves the web pages; a probe drives an app's own code.
-        (name == "freemix.gateway" && (target == "freemix.webui" || target == "freemix.ui")) ||
-        (name == "freemix-rejoin-probe" && target == "freemix-studio")
+        // The gateway is the HTTP face that serves the web pages.
+        (name == "freemix.gateway" && (target == "freemix.webui" || target == "freemix.ui"))
 }
 
 /// The vendored script engine. Only its wrapper may link it, so that no program runs without our limits.

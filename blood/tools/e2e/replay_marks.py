@@ -16,6 +16,10 @@ def skipped(d):
 
 
 def main():
+    rs.take(os.environ.get("MARKS_SHOW", ""))
+    name = rs.named(f"marks{LOAD}")
+    what = [(name, f"that no capture is refused, beside {LOAD} busy loops")]
+    rs.note(what)
     os.makedirs(f"{rx.WORK}/music", exist_ok=True)
     mtx = server(rx.WORK, rx.CONFIG)
     cams = [rx.Camera(c) for c in rx.CAMS]
@@ -25,7 +29,7 @@ def main():
         d = rs.Daemon(f"marks{LOAD}")
         time.sleep(4)
         stored = d.status()["recorded"]
-        rx.check("two cameras are stored", len(stored) == 2, stored)
+        rx.check(f"{name}: two cameras are stored", len(stored) == 2, stored)
         first, bad, late = skipped(d), collections.Counter(), []
         for n in range(RUNS):
             before = skipped(d)
@@ -52,7 +56,8 @@ def main():
         for c in cams:
             c.stop()
         mtx.kill()
-    rx.check("a capture right after its out mark is never refused", not late, f"{len(late)} of {RUNS}")
+    rs.note(what)
+    rx.check(f"{name}: a capture right after its out mark is never refused", not late, f"{len(late)} of {RUNS}")
     if rx.FAILED:
         raise SystemExit(1)
 

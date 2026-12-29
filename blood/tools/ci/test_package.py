@@ -45,6 +45,16 @@ class Inventory(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, reason):
                     package.programs("macos")
 
+    def test_probe_beside_a_program(self):
+        rows = package.rows("programs.tsv", 4)
+        probe = next(r for r in rows if r[0] == "freemix-rejoin-probe")
+        self.assertFalse((Path(package.ROOT) / "apps" / probe[0]).exists())
+        self.assertNotIn(probe[0], package.programs("linux") + package.programs("macos"))
+        for entry in ("wrong.main", "freemix_studio_main.other"):
+            with self.subTest(entry=entry), patch.object(package, "rows", return_value=[r for r in rows if r != probe] + [[probe[0], entry, "-", "-"]]):
+                with self.assertRaisesRegex(SystemExit, "and apps/ differ"):
+                    package.programs("linux")
+
     def test_layout(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

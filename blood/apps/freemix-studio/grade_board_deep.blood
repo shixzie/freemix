@@ -13,6 +13,7 @@ priv const GB_WHEEL_FIELDS: [str; 16] = [
     "Gain master / Ganancia general", "Gain red / Ganancia rojo", "Gain green / Ganancia verde", "Gain blue / Ganancia azul",
     "Offset master / Desplazamiento general", "Offset red / Desplazamiento rojo", "Offset green / Desplazamiento verde", "Offset blue / Desplazamiento azul",
 ]
+priv const GB_GAMMA_FIELDS: [str; 4] = ["Gamma master / Gamma general", "Gamma red / Gamma rojo", "Gamma green / Gamma verde", "Gamma blue / Gamma azul"]
 
 priv const GB_HUE_NAMES: [str; 3] = ["Hue by hue / Tono por tono", "Sat. by hue / Sat. por tono", "Sat. by luma / Sat. por luma"]
 
@@ -150,7 +151,7 @@ priv fn gb_deep_need(field: GbField) -> str {
 
 priv fn gb_deep_name(field: GbField) -> str {
     match field {
-        .Gamma(n) => gb_both("Gamma / Gamma", GB_CHANNEL_NAMES[n.to_u64()]),
+        .Gamma(n) => GB_GAMMA_FIELDS[n.to_u64()].clone(),
         .Wheel(n) => GB_WHEEL_FIELDS[n.to_u64()].clone(),
         .WheelSaturation => "Saturation of the wheels, percent / Saturación de las ruedas, por ciento",
         .Curve(n) => gb_both("Curve, / Curva,", GB_CHANNEL_NAMES[n.to_u64()]),

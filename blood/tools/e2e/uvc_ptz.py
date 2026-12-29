@@ -203,7 +203,7 @@ for kind in ("cached", "live"):
     ok("%s: a confirmed stop is a stop of the motors" % kind)
 
     # A key of a console, held for longer than a push lasts by itself.
-    for name, does in (("F1", "camera left 1000 1"), ("F2", "camera home 1"), ("F3", "camera recall 1 1"), ("F5", "camera store 50"), ("F6", "camera go 50")):
+    for name, does in (("F1", "camera left 1000 1"), ("F2", "camera home 1"), ("F3", "camera recall 1 1"), ("F5", "camera store id:50"), ("F6", "camera go id:50")):
         subprocess.run([BIN + "/freemix-cli", "keymap", WORK + "/keymap.json", "set", name, does], check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, **HOME))
     rest(30, "before the key"); before = truth(); n = len(orders())
     key("F1", "hold=1200")

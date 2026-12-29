@@ -37,7 +37,7 @@ test "local formats: standalone video and legacy containers deliver numbered pic
             ("hd.dnxhd", "dnxhd", "dnxhd", "-s 1280x720 -pix_fmt yuv422p -b:v 90M", "dnxhd")
             ("motion.mjpeg", "mjpeg", "mjpeg", "-pix_fmt yuvj420p", "mjpeg")
             ("part2.m4v", "mpeg4", "m4v", "-q:v 2", "mpeg4")
-            ("av1.obu", "libsvtav1", "obu", "-preset 12", "av1")
+            ("av1.obu", "libsvtav1", "obu", "-preset 8", "av1")
             ("planar.y4m", "wrapped_avframe", "yuv4mpegpipe", "-pix_fmt yuv420p", "rawvideo")
             ("mpeg2.m2v", "mpeg2video", "mpeg2video", "-q:v 2", "mpeg2video")
             ("avc.h264", "libx264", "h264", "-preset ultrafast", "h264")

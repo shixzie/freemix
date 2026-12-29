@@ -66,10 +66,14 @@ priv fn xs_same(screen: [u8], left: u64, frame: freemix.types.RawVideo) -> bool 
     true
 }
 
+/// How long a step may take on a busy machine. Shorter than the runner's 120 s, which would end the test without a word.
+priv const XS_STEP_NS: u64 = 40_000_000_000
+
 /// Polls and presents until the screen shows `left` and `right`.
 priv fn xs_until(seat: X11Seat, left: freemix.types.RawVideo, right: Option<freemix.types.RawVideo>, mut now: u64) -> bool
     needs { Presenter, freemix.devices.PipewireSys, std.sys.Clock } {
-    for _ in 0..600 {
+    let end = std.sys.Clock.now() + XS_STEP_NS
+    while std.sys.Clock.now() < end {
         now += 100
         let _ = Presenter.poll(now)
         let _ = try Presenter.present(0, .Program, left)
@@ -119,7 +123,8 @@ priv fn xs_story(seat: X11Seat, number: u64, options: str, mut server: u64) -> s
     server = xs_start(number, options)
     if !xs_until(seat, two, .Some(one.clone()), mut now) { return "a new server" }
     Presenter.shutdown()
-    for _ in 0..600 {
+    let end = std.sys.Clock.now() + XS_STEP_NS
+    while std.sys.Clock.now() < end {
         if xs_screen(seat, false) == bare { return "" }
         std.sys.Clock.sleep(std.time.millis(20))
     }
@@ -127,7 +132,7 @@ priv fn xs_story(seat: X11Seat, number: u64, options: str, mut server: u64) -> s
 }
 
 priv fn xs_run(options: str) -> str
-    needs { freemix.devices.PipewireSys, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.test.Asserts } {
+    needs { freemix.devices.PipewireSys, std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     provide { FakeDesk.Memory } {
         let number = 1_000 + std.sys.Clock.now() / 1_000 % 50_000
         let server = xs_start(number, options)
@@ -137,8 +142,7 @@ priv fn xs_run(options: str) -> str
             let said = ""
             scope {
                 let worker = fork { x11_stage_worker(seat) }
-                let told: Option<str> = try xs_story(seat, number, options, mut server)
-                said = told ?? "a call failed"
+                said = xs_story(seat, number, options, mut server) catch { e => "a call failed: ${std.text.show(e)}" }
                 X11Desk.finish()
                 std.tasks.Task.join_ok(move worker)
             }
@@ -153,7 +157,7 @@ test "x11 server: two outputs fill two monitors pixel by pixel, follow cuts, and
     if !std.os.linux() { return }
     provide { freemix.devices.PipewireSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
         if !xs_tools() { return }
-        std.test.assert_eq("the step that failed", xs_run(""), "")
+        assert xs_run("") == ""
     }
 }
 
@@ -161,6 +165,6 @@ test "x11 server: without shared memory the same pictures arrive in the requests
     if !std.os.linux() { return }
     provide { freemix.devices.PipewireSys, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
         if !xs_tools() { return }
-        std.test.assert_eq("the step that failed", xs_run("-extension MIT-SHM"), "")
+        assert xs_run("-extension MIT-SHM") == ""
     }
 }

@@ -262,6 +262,39 @@ test "vmix compat: a viewer is refused every function and changes nothing" {
     } } }
 }
 
+/// What an Operator may not do: titles, lists, layers, how an input looks and the project itself belong to other roles.
+/// `vp_reserved` adds the names that only differ in a number or a side.
+priv const VP_RESERVED: [str; 13] = [
+    "DataSourceAutoNextOff DataSourceAutoNextOn DataSourceAutoNextOnOff DataSourceNextRow DataSourcePause DataSourcePlay DataSourcePlayPause",
+    "DataSourcePreviousRow DataSourceSelectRow NextTitlePreset PreviousTitlePreset SelectTitlePreset SetColor SetCountdown SetImage",
+    "SetImageVisible SetImageVisibleOff SetImageVisibleOn SetText SetTextColour SetTextVisible SetTextVisibleOff SetTextVisibleOn SetTickerSpeed",
+    "AutoPauseOff AutoPauseOn AutoPlayFirst AutoPlayFirstOff AutoPlayFirstOn AutoPlayNext AutoPlayNextOff AutoPlayNextOn AutoPlayOff AutoPlayOn",
+    "AutoRestartOff AutoRestartOn ListAdd ListExport ListRemove ListShuffle Loop LoopOff LoopOn MarkIn MarkOut MarkReset MarkResetIn MarkResetOut",
+    "SetRate",
+    "AddInput CreateVirtualInput DeinterlaceOff DeinterlaceOn MirrorOff MirrorOn MoveInput OMTSelectSourceByIndex OMTSelectSourceByName",
+    "PTZCreateVirtualInput PTZUpdateVirtualInput RemoveInput SetAlpha SetCrop SetCropX1 SetCropX2 SetCropY1 SetCropY2 SetFrameDelay SetInputName",
+    "SetPanX SetPanY SetPictureEffect SetPictureEffectDuration SetPictureTransition SetZoom SharpenOff SharpenOn",
+    "Fullscreen FullscreenOff FullscreenOn LayerOff LayerOn LayerOnOff MoveLayer MoveMultiViewOverlay MultiViewOverlay MultiViewOverlayOff",
+    "MultiViewOverlayOn ReplayExportLastEvent ReplayStartRecording ReplayStartStopRecording ReplayStopRecording SetLayer SetLayerAnimated",
+    "SetMultiViewOverlay SetOutput2 SetOutput3 SetOutput4 SetOutputFullscreen SetOutputFullscreen2 SetVolumeChannel1 SetVolumeChannel2",
+    "SetVolumeChannelMixer SwapLayerAnimated Undo",
+]
+
+priv fn vp_reserved() -> Vec<str> {
+    let out: Vec<str> = []
+    for line in VP_RESERVED { for name in std.text.split(line, " ") { out.push(name.clone()) } }
+    for layer in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "Dynamic"] {
+        for side in ["PanX", "PanY", "Zoom", "X", "Y", "Width", "Height", "Rectangle", "Crop", "CropX1", "CropX2", "CropY1", "CropY2"] { out.push("SetLayer${layer}${side}") }
+    }
+    for n in 1..17u64 { out.push("SetVolumeChannelMixer${n}") }
+    for n in 1..9u64 { out.push("OverlayInput${n}Zoom") }
+    for n in 1..5u64 {
+        out.push("SetEffect${n}Strength")
+        for want in ["", "On", "Off"] { out.push("Effect${n}${want}") }
+    }
+    out
+}
+
 test "vmix compat: what an operator, as whom the TCP listener acts, may not do is known" {
     provide { VpRig } { provide { ProbeShow(vp_core()?), GearShow } { provide { ProbeEditors, ProbeProduction } {
         vp_prepare()?
@@ -270,13 +303,17 @@ test "vmix compat: what an operator, as whom the TCP listener acts, may not do i
         for row in freemix.api.VMIX_FUNCTIONS {
             let .Mapped(op) = row.support else { continue }
             if vp_as(vp_caller(3, .Operator), "Function=${row.name}&${vp_sample(op)}", "operator-${row.name}", mut presets) is .Some(why) {
-                if why.contains("authorized") { refused.push(row.name.clone()) }
+                // By its code too: a media list says which session it needs instead of "not authorized".
+                if why.contains("authorized") || why.starts_with("permission_denied: ") || why.starts_with("forbidden: ") { refused.push(row.name.clone()) }
             }
         }
-        // Titles, lists, layers and the project itself belong to other roles.
-        assert refused.len() == 273
-        for name in ["SetText", "SetCountdown", "SetLayer", "AddInput", "SetOutput2", "MarkIn", "SetLayer1Crop", "SetVolumeChannel1", "OverlayInput1Zoom",
-            "PTZCreateVirtualInput", "PTZUpdateVirtualInput"] { assert refused.contains(name) }
+        // By name, so that a function that changes sides is told, also when another one goes the other way.
+        let known = vp_reserved()
+        let more: Vec<str> = []
+        for name in refused { if !known.contains(name) { more.push(name.clone()) } }
+        let fewer: Vec<str> = []
+        for name in known { if !refused.contains(name) { fewer.push(name.clone()) } }
+        assert "now refused: ${std.text.join(more, " ")}; now allowed: ${std.text.join(fewer, " ")}" == "now refused: ; now allowed: "
         for name in ["Cut", "Fade", "PreviewInput", "OverlayInput1In", "Play", "SetVolume", "StartRecording", "ReplayMarkIn", "FadeToBlack",
             "AudioPluginOn", "ReplayPlayAllEventsToOutput", "ReplaySelectLastEvent",
             "PreviewOverlayInput1", "PTZMoveToVirtualInputPosition"] {

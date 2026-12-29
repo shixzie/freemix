@@ -11,7 +11,7 @@ for name in types color video; do cp -a "pkgs/$name" "$tree/pkgs/"; done
 [ ! -d pkgs/_deps ] || cp -a pkgs/_deps "$tree/pkgs/"
 cp -a tools/e2e/still_probe "$tree/apps/freemix-still-probe"
 PROBE="$FM_WORK/freemix-still-probe"
-(cd "$tree" && blood build --dev --db "$FM_BIN/../still-probe-db" freemix_still_probe.main -o "$PROBE") >"$FM_WORK/build.log" 2>&1 || {
+(cd "$tree" && blood build --dev --db "$FM_WORK/db" freemix_still_probe.main -o "$PROBE") >"$FM_WORK/build.log" 2>&1 || {
     tail -40 "$FM_WORK/build.log" | cut -c1-500
     fail "freemix-still-probe did not build"
 }

@@ -26,6 +26,9 @@ CASES = {"stall": (50, 60, (0, 0, 0, 0)), "drift": (25, 150, (0.016, -0.016))}
 # that waited when it stopped. More than that was lost to a machine with too much other work, and drift has no stop.
 MOST_LOST = {"stall": -(-STALL_MS * 50 // 1000) + 1, "drift": 0}
 BUSY = []
+# What the daemon says of a machine whose disk takes long to flush. It names no camera, and nothing is lost by it.
+SLOW_DISK = "freemixd: replay: the disk is slow: what was recorded 2 s ago is not safe from a power cut yet"
+NOTICES = []
 
 
 def prepare(root, fps, cameras):
@@ -76,6 +79,7 @@ class Sender(threading.Thread):
         super().__init__(daemon=True)
         self.peer, self.body, self.fps, self.count, self.fast, self.anchor = peer, body, fps, count, fast, anchor
         self.sent, self.latest = 0, 0.0
+        self.late, self.held = [0.0] * (count + 1), 0.0  # For each picture, and the longest that one send took.
 
     def run(self):
         samples = SOUND // self.fps
@@ -83,11 +87,14 @@ class Sender(threading.Thread):
         for n in range(1, self.count + 1):
             due = self.anchor + (n - 1) / self.fps / (1 + self.fast)
             time.sleep(max(0, due - time.monotonic()))
-            self.latest = max(self.latest, time.monotonic() - due)
+            begun = time.monotonic()
+            self.late[n] = begun - due
+            self.latest = max(self.latest, begun - due)
             tick = replay_vmx.FIRST + n * (10_000_000 // self.fps)
             data, note = numbered(self.body, n)
             self.peer.sendall(replay_vmx.HEADER.pack(1, 2, tick, note, len(data)) + data +
                               replay_vmx.HEADER.pack(1, 4, tick, 0, len(sound)) + sound)
+            self.held = max(self.held, time.monotonic() - begun)
             self.sent = n
 
 
@@ -159,6 +166,27 @@ def judge(name, camera, rows, fps, sent, fast, told, check):
     return max(gone, told // 2) if rows and not odd and gone <= counted else None
 
 
+def camera_faults(log):
+    """The replay lines of a daemon's log that are a fault, and how many notices of a slow disk there were."""
+    lines = [line.strip() for line in log.splitlines() if "freemixd: replay:" in line]
+    return [line for line in lines if line != SLOW_DISK], lines.count(SLOW_DISK)
+
+
+def whose(name, camera, rows, fps, late, held):
+    """Said and not judged: a picture that was lost because the sender stood still and then sent many at once was itself sent
+    late. One that the daemon did not get to was sent on time."""
+    gaps = [(m, n) for (a, m), (b, n) in zip(rows, rows[1:]) if min(round((b - a) * fps / 1_000_000_000), n - m) > 1]
+    lost = [n for m, k in gaps for n in range(m + 1, k)]
+    behind = [n for n in lost if late[n] > 3 / fps]
+    line = f"SEEN {name}: camera {camera}: {len(behind)} of {len(lost)} lost pictures were sent more than {3000 // fps} ms late, by the test's own sender; " \
+           f"of all pictures {sum(x > 3 / fps for x in late)} were; one send took {held * 1000:.0f} ms at most"
+    print(line, flush=True)
+    for m, k in gaps:
+        those = [late[n] * 1000 for n in range(m + 1, k)]
+        print(f"SEEN {name}: camera {camera}: {m / fps:.1f} s: {len(those)} lost after picture {m}, sent {min(those):.0f} to {max(those):.0f} ms late", flush=True)
+    return len(behind), len(lost)
+
+
 def too_busy(name, lost):
     """What is out of order or gone without a word of the intake is the product's fault, however busy the machine was."""
     return None not in lost and max(lost) > MOST_LOST[name]
@@ -199,9 +227,12 @@ def run(name):
                  "latest send ms: " + ", ".join(f"{s.latest * 1000:.0f}" for s in senders.values()))
     for connection in (*peers.values(), *servers.values()):
         connection.close()
-    faults = [line for line in Path(daemon.log).read_text(errors="replace").splitlines() if "freemixd: replay:" in line]
-    rx.check(f"{name}: the log has no fault of a replay camera", not faults, faults[:3])
+    faults, slow = camera_faults(Path(daemon.log).read_text(errors="replace"))
+    NOTICES.append(f"{name}: {slow} slow-disk notice{'' if slow == 1 else 's'}")
+    rx.check(f"{name}: the log has no fault of a replay camera", not faults, f"{NOTICES[-1]} {faults[:3]}")
     rows = recorded(root / "store", fps, body)
+    for camera in servers:
+        whose(name, camera, rows.get(camera, []), fps, senders[camera].late, senders[camera].held)
     seen = []
     lost = [judge(name, camera, rows.get(camera, []), fps, senders[camera].count, fast, told[camera], lambda *words: seen.append(words))
             for camera, fast in zip(servers, clocks)]
@@ -275,6 +306,23 @@ def self_test():
         jump = [(at, n + (5 if fast > 0 else -5) * (n > 1000)) for at, n in film(count, 25, **way)]
         expect(f"a {word} sender with a slip of five pictures at once", "drift", jump, 0, "FAIL", "in order", fast)
         expect(f"a {word} sender of which 200 were dropped", "drift", film(count, 25, some, **way), 400, "busy", fast=fast)
+    camera = "freemixd: replay: input 101 is not recorded for replay: its replay disk does not answer"
+    for what, log, want in (
+        ("a log with one slow-disk notice", f"freemixd: serving\n{SLOW_DISK}\n", ([], 1)),
+        ("a camera's fault beside the notice", f"{SLOW_DISK}\n{camera}\n{SLOW_DISK}\n", ([camera], 2)),
+        ("the notice with more words", f"{SLOW_DISK} for input 101\n", ([f"{SLOW_DISK} for input 101"], 0)),
+        ("another sentence of a slow disk", "freemixd: replay: the disk is slow\n", (["freemixd: replay: the disk is slow"], 0)),
+    ):
+        got = camera_faults(log)
+        print(f"{'PASS' if got == want else 'FAIL'} self-test: {what}: {len(got[0])} faults, {got[1]} notices", flush=True)
+        if got != want:
+            wrong.append(what)
+    # Pictures 41 to 50 are lost: by a sender that was late with them, or by a daemon that stood still.
+    for what, slow, want in (("a sender that stood still", 0.4, (10, 10)), ("a daemon that stood still", 0.0, (0, 10))):
+        late = [slow if 40 < n <= 50 else 0.0 for n in range(101)]
+        if whose("drift", 101, film(100, 25, range(41, 51)), 25, late, 0.0) != want:
+            wrong.append(what)
+            print(f"FAIL self-test: {what} is not told from the other", flush=True)
     if wrong:
         sys.exit(1)
     print("PASS self-test of replay_vmx_long", flush=True)
@@ -288,6 +336,7 @@ if __name__ == "__main__":
         sys.exit("no case to run")
     for case in sys.argv[1:]:
         run(case)
+    print("replay_vmx_long judged. " + "; ".join(NOTICES), flush=True)
     if rx.FAILED:
         sys.exit(1)
     if BUSY:

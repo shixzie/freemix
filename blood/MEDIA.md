@@ -199,16 +199,18 @@ centered if it has a full-range `yuvj` format. Rotated clips keep their color
 in place; rotated streams do not, see below. Two kinds of file that need no
 scaling keep their color off: 8-bit 4:2:2 files by half a pixel, because
 moving it would take 2.3 ms a picture, and 4:2:0 files of odd width by about
-one pixel.
+one pixel. An 8-bit 4:2:2 file whose color is centered, as in Motion JPEG, is
+right.
 
-SRT, UDP, RTMP and HLS inputs are read as left-sited. The exception is a
-stream that is marked as rotated. FFmpeg turns it before FreeMix's filters see
-it, and they cannot tell. After a half turn its color lies one pixel to the
-left. After a quarter turn it lies half a pixel to the left and, as before
-this correction, half a pixel up or down. A 4:2:0 stream that has to be scaled
-carries half as many lines of color as the canvas has, like any 4:2:0 picture
-of that size. RTSP and other web addresses are read as centered, because they
-can be Motion JPEG cameras.
+SRT, UDP, RTMP and HLS inputs are read as left-sited, which is wrong for two
+kinds of stream. A stream whose color is centered, whether it says so or not,
+lies half a pixel to the left. A stream that is marked as rotated is turned by
+FFmpeg before FreeMix's filters see it, and they cannot tell. After a half turn
+its color lies one pixel to the left. After a quarter turn it lies half a pixel
+to the left and, as before this correction, half a pixel up or down. A 4:2:0
+stream that has to be scaled carries half as many lines of color as the canvas
+has, like any 4:2:0 picture of that size. RTSP and other web addresses are read
+as centered, because they can be Motion JPEG cameras.
 
 What this costs, in ms of processor time for each picture on a canvas of
 1920x1080, without decoding. Measured on 28 December 2026 with FFmpeg 9.1 on
@@ -252,6 +254,28 @@ to.
 | Stream | 10-bit 4:2:2 | 1920x1080 | 9.91 | 13.02 | +3.11 / +3.13 |
 | Stream | 10-bit 4:2:2 | 3840x2160 | 44.28 | 37.16 | -7.12 / -7.16 |
 | Stream | 10-bit 4:2:0 | 1280x720 | 16.53 | 19.97 | +3.44 / +3.41 |
+
+A 10-bit show or a linear one also moves the color of 10-bit files that need
+no scaling and whose color does not lie on the left: files that are turned by
+180 degrees, mirrored left to right or centered, and in 4:2:0 also top left ones and those
+turned by 90 degrees. Files with their color on the left, such as ProRes 422
+as a camera writes it, pay nothing. The filter alone, on one filter thread of
+the same server, least of 7 runs, in ms for each picture:
+
+| File | FFmpeg 7.1.5, HD | 7.1.5, UHD | 9.1, HD | 9.1, UHD |
+|---|---|---|---|---|
+| 10-bit 4:2:0, one move | 3.2 to 3.4 | 11.8 to 12.2 | 2.3 to 2.5 | 7.9 to 8.6 |
+| 10-bit 4:2:0, top left and also turned by 180 degrees | 6.5 | 24.4 | 4.7 | 17.1 |
+| 10-bit 4:2:2, turned by 180 degrees, mirrored left to right or centered | 5.5 | 20.1 to 20.3 | 3.6 | 12.3 |
+
+So a 10-bit file whose color has to be moved costs processor time for it when
+it is not scaled. At 2160p50 on FFmpeg 7.1.5 that is about one core for 4:2:2
+that is turned by 180 degrees, mirrored left to right or centered (20 ms a
+picture on one filter thread; FreeMix gives the filters two), 0.6 of one for
+4:2:0, and 1.2 for 4:2:0 that is top left and also mirrored left to right or
+turned by 180 degrees or by 90 degrees clockwise. On 9.1 it is 0.4 to 0.9.
+Whether such a file holds its rate depends on the machine and was not measured.
+Live inputs never pay this.
 
 Recordings, ISO files, replays and saved clips made by a FreeMix without this
 correction have centered chroma and do not say so. They are now read as

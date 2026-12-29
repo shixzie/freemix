@@ -4,7 +4,8 @@ namespace freemix.live_replay
 // changing the reel, so no other action can come in between. Nothing here reads a file.
 
 /// Two ways to say which clip is which. With the clips' IDs nothing has to be guessed, and that page sends them.
-priv const NAME_THE_CLIPS: str = "edit the reel on Studio's Highlights page, or give each clip its ID, which reel status shows (id=N at the end of the clip on the command line)"
+/// A client gets the first 160 bytes of a refusal, so with the longest sentence before it this must stay within them.
+priv const NAME_THE_CLIPS: str = "use Studio's Highlights page, or give each clip its ID from reel status (id=N)"
 
 /// The reel to store for an edit made from `base`, or a refusal when `base` is not what `reels`
 /// holds now. The reel is compared as a status shows it.

@@ -206,7 +206,7 @@ priv fn resume_social(root: str, launch: SocialLaunch) -> Option<Vec<str>> needs
         SocialStoreError.SetAside { name } => {
             fresh = name.clone()
             SocialDesk.not_loaded(.SetAside, name, true)
-            std.sys.Stdio.eprintln("freemixd: social: the saved messages are damaged and were set aside as ${SOCIAL_STORE_FOLDER}/${name}; the show runs without them and without the list of blocked people. Repair the file where it lies, and the next start takes its blocks into the new list")
+            std.sys.Stdio.eprintln("freemixd: social: the saved messages are damaged and were set aside as ${SOCIAL_STORE_FOLDER}/${name}; the show runs without them and without the list of blocked people. Repair the file where it lies, and the next start takes its blocks into the new list; ${SOCIAL_CUT_WORDS}")
             Option<SocialKept>.None
         },
         SocialStoreError.Unjudged { why } => {

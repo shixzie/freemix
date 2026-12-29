@@ -271,6 +271,7 @@ test "live fields: a playlist that turns interlaced plays on in its order, and i
             "-hls_time", "1", "-hls_playlist_type", "vod", "-hls_segment_filename", std.path.join(root, "a-%d.ts"), std.path.join(root, "a.m3u8")])?
         let port = free_port()?
         let server = background("python3", ["-m", "http.server", "${port}", "--bind", "127.0.0.1"], root)?
+        await_port(port)
         let id = Sources.open(SourceSpec { input: .Url("http://127.0.0.1:${port}/a.m3u8"), video: .Some(FIELDS_25), retries: 50 })?
         let first: Option<u64> = .None
         let (flat, woven, whole_ones) = (0u64, 0u64, 0u64)

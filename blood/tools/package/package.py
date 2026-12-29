@@ -51,6 +51,16 @@ def suggested(kind):
     return ", ".join(out)
 
 
+def beside(entry):
+    """Whether this entry is one more `main` in the package of another program: its namespace heads a file there."""
+    head = "namespace " + entry.removesuffix(".main") + "\n"
+    for path in Path(ROOT, "apps").glob("*/*.blood"):
+        with open(path, encoding="utf-8") as file:
+            if file.readline() == head and "\npub fn main(" in file.read():
+                return True
+    return False
+
+
 def programs(system):
     """The names of a release, compared with the apps of this tree."""
     all_rows = rows("programs.tsv", 4)
@@ -70,6 +80,9 @@ def programs(system):
             continue
         entry = re.search(r'entry: "([^"]+)"', Path(manifest).read_text(encoding="utf-8"))
         apps.add((app, entry.group(1) if entry else "-"))
+    for name, entry, _, _ in all_rows:
+        if name.endswith("-probe") and not os.path.exists(os.path.join(ROOT, "apps", name)) and beside(entry):
+            apps.add((name, entry))
     if apps != {(r[0], r[1]) for r in all_rows}:
         stop("programs.tsv and apps/ differ: %s" % sorted(apps ^ {(r[0], r[1]) for r in all_rows}))
     return [r[0] for r in all_rows if r[2 if system == "linux" else 3] == "yes"]

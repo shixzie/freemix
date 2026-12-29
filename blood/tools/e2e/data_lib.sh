@@ -16,7 +16,7 @@ build_probe() {
     cp -a apps/freemixd "$tree/apps/freemixd"
     cp -a tools/e2e/data_probe "$tree/apps/freemix-data-probe"
     PROBE="$FM_WORK/freemix-data-probe"
-    (cd "$tree" && blood build --dev --db "$FM_BIN/../data-probe-db" freemix_data_probe.main -o "$PROBE") >"$FM_WORK/build.log" 2>&1 || {
+    (cd "$tree" && blood build --dev --db "$FM_WORK/db" freemix_data_probe.main -o "$PROBE") >"$FM_WORK/build.log" 2>&1 || {
         tail -40 "$FM_WORK/build.log"
         fail "freemix-data-probe did not build"
     }

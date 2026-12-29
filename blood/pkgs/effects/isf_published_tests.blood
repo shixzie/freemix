@@ -14,7 +14,7 @@ test "ISF published: a flag starts with 0, 1, 0.0 or 1.0 as with false or true" 
     for (i, on) in [(0u64, false), (1u64, true), (2u64, false), (3u64, true), (4u64, true)] {
         assert plan.inputs[i].kind == .Bool { initial: .Some(on) }
     }
-    assert plan.ignored == ["MIN (line 4)", "MAX (line 4)"]
+    assert plan.ignored == ["MIN (line 3)", "MAX (line 3)"]
     for bad in ["2", "-1", "0.5", "\"1\"", "[1]"] {
         let why = pub_refusal("{\"ISFVSN\":\"2\",\n\"INPUTS\":[{\"NAME\":\"a\",\"TYPE\":\"bool\",\"DEFAULT\":${bad}}]}")
         assert why is .Some(IsfIssue { line: 2, problem: .Invalid, .. })
@@ -26,7 +26,7 @@ test "ISF published: fields without effect are listed with their lines and refus
  "DESCRIPTION":"one","DESCRIPTION":"two",
  "INPUTS":[{"NAME":"src","TYPE":"image","DEFAULT":"none"},
   {"NAME":"tone","TYPE":"float","IDENTITY":0.0,"UNIT":"stop"},{"NAME":"kind","TYPE":"long","VALUES":[1,1],"LABELS":["a","b"],"IDENTITY":1}],
- "PASSES":[{"TARGET":"half","DESCRIPTION":"small",
+ "PASSES":[{"TARGET":"halved","DESCRIPTION":"small",
   "NOTE":1},{"DESCRIPTION":"output","FLOAT":true}],
  "IMPORTED":{"card":{"PATH":"card.png",
   "SIZE":4}}}"#)?
@@ -75,7 +75,7 @@ test "ISF published: a last pass with a target keeps it beside the output" {
     assert plan.target_bytes == size * 4 + size * 32 + size * 4
     // It reads its own picture of the frame before.
     assert plan.passes[1].previous == [1u64] && plan.passes[1].current == [0u64]
-    let half = pub_plan(r#"{"ISFVSN":"2","PASSES":[{"TARGET":"output","WIDTH":"$WIDTH/2","HEIGHT":"$HEIGHT/2"}]}"#)?
+    let half = pub_plan(r#"{"ISFVSN":"2","PASSES":[{"TARGET":"shrunk","WIDTH":"$WIDTH/2","HEIGHT":"$HEIGHT/2"}]}"#)?
     assert half.passes[0].width == 160 && half.passes[0].height == 90 && half.target_bytes == 160 * 90 * 4 + size * 4
     // Without a target there is nothing to have another size.
     assert pub_refusal(r#"{"ISFVSN":"2","PASSES":[{"TARGET":"a"},

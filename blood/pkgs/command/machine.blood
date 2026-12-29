@@ -444,7 +444,7 @@ pub fn CommandState.receipts<S, R: Clone>(
 }
 
 /// Validates and applies a command to an isolated draft without committing it.
-pub fn CommandState.prepare<S: Clone + std.Storable, R: Clone, C, E, M: Mutation<S, E, R>>(
+pub fn CommandState.prepare<S: Clone + std.Storable, R: Clone, C, E, M: Mutation<S, E, R> + std.Storable>(
     state: CommandState<S, R>,
     move envelope: CommandEnvelope<C>,
     now_millis: u64,
@@ -492,7 +492,7 @@ pub fn CommandState.prepare<S: Clone + std.Storable, R: Clone, C, E, M: Mutation
     }
 }
 
-priv fn CommandState.prepared_mutation<S: Clone + std.Storable, R: Clone, E, M: Mutation<S, E, R>>(
+priv fn CommandState.prepared_mutation<S: Clone + std.Storable, R: Clone, E, M: Mutation<S, E, R> + std.Storable>(
     state: CommandState<S, R>,
     id: CommandId,
     key: IdempotencyKey,
@@ -612,7 +612,7 @@ pub fn CommandState.commit<S: Clone + std.Storable, R: Clone, E>(
 
 /// Validates and atomically applies an enveloped command.
 /// Domain errors are represented in the returned rejected receipt.
-pub fn CommandState.apply<S: Clone + std.Storable, R: Clone, C, E, M: Mutation<S, E, R>>(
+pub fn CommandState.apply<S: Clone + std.Storable, R: Clone, C, E, M: Mutation<S, E, R> + std.Storable>(
     mut state: CommandState<S, R>,
     move envelope: CommandEnvelope<C>,
     now_millis: u64,
@@ -677,7 +677,7 @@ pub fn CommandState.runtime_update<S, R>(
 /// Prepares a transaction by applying each command to the same isolated draft.
 /// Commands and their events retain transaction order. Any rejection discards
 /// every draft mutation, event, and result from the batch.
-pub fn CommandState.prepare_transaction<S: Clone + std.Storable, R: Clone, C, E, M: Mutation<S, E, R>>(
+pub fn CommandState.prepare_transaction<S: Clone + std.Storable, R: Clone, C, E, M: Mutation<S, E, R> + std.Storable>(
     state: CommandState<S, Vec<R>>,
     move envelope: CommandEnvelope<Transaction<C>>,
     now_millis: u64,

@@ -53,3 +53,24 @@ test "social desk: a saved desk keeps what blocked authors called themselves, an
         assert (try SocialArchive.from_document(text.replace("freemix-social 1\n", "freemix-social 1\n${bad}\n"), base)).is_err()
     }
 }
+
+test "social desk: a saved desk whose last line lost its end is refused at every byte" {
+    let base = ModerationDesk.new(aggregator(10), DeskConfig.default(), oid("alice"))?
+    let blocked = du_desk([("n1", "a-old"), ("n2", "eve")], ["n1"], ["n2"])?
+    // Its last line tells the time up to which old messages are not taken again.
+    let trimmed = du_desk([("n1", "a-old"), ("n2", "eve")], ["n1"], ["n2"])?
+    assert trimmed.trim(0) == 2
+    let rows: Vec<(ModerationDesk, str)> = [(blocked, "blocked-author "), (trimmed, "floor "), (du_desk([("n1", "bob")], [], [])?, "message "), (base.clone(), "last ")]
+    for (desk, word) in rows {
+        let (alone, whole) = (desk.to_document(), SocialArchive { desk: desk.clone() }.to_document())
+        let lines = whole.lines()
+        let last = lines[lines.len() - 1].len() + 1
+        assert lines[lines.len() - 1].starts_with(word)
+        assert SocialArchive.from_document(whole, base)?.to_document() == whole
+        for cut in 1..last {
+            let short: str = freemix.types.text_between(whole, 0, whole.len() - cut)
+            if (try SocialArchive.from_document(short, base)).is_ok() { std.test.assert_eq("${word}without its last ${cut} bytes", "read", "refused") }
+            assert (try ModerationDesk.from_document(freemix.types.text_between(alone, 0, alone.len() - cut), aggregator(10))).is_err()
+        }
+    }
+}

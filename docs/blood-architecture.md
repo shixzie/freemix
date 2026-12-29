@@ -7,7 +7,7 @@ What each feature has proven, and what it lacks, is in the
 
 | | |
 |---|---|
-| Language | Blood `0.0.23`, a pre-alpha compiler. This is the only place in this document that names the version |
+| Language | Blood `0.0.26`, a pre-alpha compiler. This is the only place in this document that names the version |
 | Wire protocol | 2.201 |
 | Project and preset schema | 119 |
 | Platform evidence | Linux x64 programs and targeted macOS arm64 checks. See the [test record](../blood/TEST-RUNS.md) |
@@ -268,9 +268,9 @@ table does not allow. It also refuses cycles. The rule is in
 | Ui | ui, webui, studio, studio_admin, desktop | Foundation, Client, Ui, and color, titles, automation, preset |
 | App | the programs | Everything but other programs |
 
-Four exceptions are named in that file. The gateway may use `ui` and `webui`,
-`studio_admin` may use `transport`, `desktop` may use `api`, and `freemix-rejoin-probe` may
-use the code of Studio.
+Three exceptions are named in that file. The gateway may use `ui` and `webui`,
+`studio_admin` may use `transport`, and `desktop` may use `api`. `freemix-rejoin-probe`, which
+uses the code of Studio, is a second program of Studio's package.
 
 No program uses `capabilities`, `daemon_journal`, `frame`, `gpu`, `graph`, `host` or
 `scheduler`. Only probes use `sound_port` and `vulkan`. `integration` holds

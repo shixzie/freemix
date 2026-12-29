@@ -108,7 +108,12 @@ test "peer desk: an order to a T-bar in the queue is only for the T-bar and the 
                     std.test.assert_eq("round ${round}: nobody waits for the disk after 16 turns", "${landed}", "true")
                     for i in 0..orders.len() {
                         let said = try freemix.ingress.Authority.outcome(page, bun_command("page-${round}-${i}", "page-${round}-${i}", orders[i]), false)
-                        assert said is .Ok(.Rejected { code, .. }) && code == codes[i]
+                        // The show's own refusal is a conflict, and its field says which one.
+                        let why = match said {
+                            .Ok(.Rejected { code, fields, .. }) => if code == "conflict" && !fields.is_empty() { fields[0].code.clone() } else { code.clone() },
+                            _ => "no refusal",
+                        }
+                        std.test.assert_eq("round ${round}, order ${i} of the page", why, codes[i].clone())
                     }
                     let now = DaemonMaintenance.room_bars()
                     if round == "a" { assert now.len() == 1 && now[0].began > moved && now[0].at == 0 }

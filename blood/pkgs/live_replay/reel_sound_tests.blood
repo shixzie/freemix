@@ -150,7 +150,12 @@ test "reel sound: a bin of 100 events becomes one reel, and eight reels of 256 c
                 ids.push(i.to_u32())
             }
             assert tell(mut w, lib(.AddBin { name: "Season" })) == .Done(.Done)
-            assert tell(mut w, lib(.Place { bin: 1, from: .None, events: ids.clone(), reels: [] })) == .Done(.Done)
+            // One order takes 64 events, and one that has more places none of them.
+            assert refused(tell(mut w, lib(.Place { bin: 1, from: .None, events: ids.clone(), reels: [] })))
+            assert w.store.state.events.events[0].folders.is_empty()
+            for (from, to) in [(0u64, freemix.protocol.MAX_REPLAY_EVENTS), (freemix.protocol.MAX_REPLAY_EVENTS, 100)] {
+                assert tell(mut w, lib(.Place { bin: 1, from: .None, events: ids[from..to].to_vec(), reels: [] })) == .Done(.Done)
+            }
             let build = freemix.protocol.ReelBuild { reel: 5, name: "Season", filter: freemix.protocol.ReplayEventFilter { bin: .Some(1) }, playlist_order: .Some(true) }
             assert tell_reel(mut w, "/t", .Build { build }) == ci_reel(5)
             let made = rs_read()?

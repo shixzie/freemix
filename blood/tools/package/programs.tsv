@@ -23,3 +23,4 @@ freemix-fx-probe	freemix_fx_probe.main	-	-
 freemix-av-probe	freemix_av_probe.main	-	-
 freemix-av-worker	freemix_av_worker.main	-	yes
 freemix-vj-probe	freemix_vj_probe.main	-	-
+freemix-rejoin-probe	freemix_rejoin_probe.main	-	-

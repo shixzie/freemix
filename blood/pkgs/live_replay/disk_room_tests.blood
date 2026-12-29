@@ -64,7 +64,8 @@ test "replay disks: a full disk stops the cameras that are on it and no others, 
             assert stored_by(mut w, 0) == all
             room(2, 999_999)?
             measure_store(mut w)
-            for n in 1u64..12 { assert stored_by(mut w, n) == others }
+            // For two seconds the end of "the last second" waits for cameras that may still deliver.
+            for n in 1u64..32 { assert stored_by(mut w, n) == others }
             assert stop_of(w, cam(2)) == .Some(.Full) && stop_of(w, cam(3)) == .Some(.Full) && stop_of(w, cam(1)).is_none()
             // Neither the show's storage nor what is reported of it is low.
             report_view(mut w, 0, true)
@@ -76,15 +77,15 @@ test "replay disks: a full disk stops the cameras that are on it and no others, 
             // A little room would soon be used up again.
             room(2, 100_000_000)?
             measure_store(mut w)
-            assert stored_by(mut w, 12) == others
+            assert stored_by(mut w, 32) == others
             room(2, 300_000_000)?
             measure_store(mut w)
-            assert stored_by(mut w, 13) == all && stop_of(w, cam(2)).is_none() && w.floor.free == .Some(300_000_000)
+            assert stored_by(mut w, 33) == all && stop_of(w, cam(2)).is_none() && w.floor.free == .Some(300_000_000)
             assert ReplayDesk.take_faults() == ["input 2 is recorded for replay again", "input 3 is recorded for replay again"].to_vec()
             // Now that much is enough.
             room(2, 100_000_000)?
             measure_store(mut w)
-            assert stored_by(mut w, 14) == all
+            assert stored_by(mut w, 34) == all
             stop_worker(mut w)?
         }
     } } }

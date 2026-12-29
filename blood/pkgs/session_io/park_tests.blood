@@ -118,7 +118,11 @@ priv layer PtShow: freemix.ingress.Authority, PtDisk needs { freemix.ingress.Aut
         }
     }
     fn at_once(id: str, payload: freemix.protocol.CommandPayload) -> bool {
-        (try freemix.ingress.Authority.submit(caller(.Admin), pt_command(id, payload))) is .Ok(.Accepted { .. })
+        // Some of them, those of the overlay desk for one, must name the revision that they are meant for.
+        let .Ok(shown) = (try freemix.ingress.Authority.snapshot()) else { return false }
+        let cmd = pt_command(id, payload)
+        cmd.expected_revision = .Some(shown.revision)
+        (try freemix.ingress.Authority.submit(caller(.Admin), cmd)) is .Ok(.Accepted { .. })
     }
     fn handshake(caller: freemix.ingress.CallerContext, req: freemix.protocol.HandshakeRequest) -> freemix.ingress.HandshakeReply
         fails { freemix.ingress.AuthorityError } { freemix.ingress.Authority.handshake(caller, req)? }
@@ -368,13 +372,21 @@ test "vmix park: an HTTP request on a slow disk gets the same one answer, later"
                 let leaves = VwWire.dial(VW_LISTENER)
                 VwWire.say(waits, request)
                 for now in 3..=5 { let _ = SessionIo.poll_once(now) }
+                // It is read while the first one waits, and goes out behind it.
                 VwWire.say(leaves, request)
-                // Longer than a request may take to arrive.
-                assert SessionIo.poll_once(6_000) == 2 && vw_text(waits) == "" && PtDisk.waits() == 1
+                std.test.assert_eq("connections with both requests in", SessionIo.poll_once(6), 2u64)
+                std.test.assert_eq("commands at the disk", PtDisk.waits(), 1u64)
+                // Longer than a request may take to arrive: both are here, so neither is hung up on.
+                std.test.assert_eq("connections after the time to arrive", SessionIo.poll_once(6_000), 2u64)
+                std.test.assert_eq_str("said while the disk is busy", "${vw_text(waits)}${vw_text(leaves)}", "")
+                std.test.assert_eq("commands at the disk later", PtDisk.waits(), 1u64)
                 VwWire.leave(leaves)
-                assert SessionIo.poll_once(6_001) == 1 && PtDisk.land(1) == 0
+                std.test.assert_eq("connections when one has left", SessionIo.poll_once(6_001), 1u64)
+                std.test.assert_eq("commands left at the disk", PtDisk.land(1), 0u64)
                 for now in 6_002..=6_004 { let _ = SessionIo.poll_once(now) }
-                assert vw_text(waits) == usual && VwWire.closed(waits) && PtDisk.carried() == 2
+                std.test.assert_eq_str("the answer", vw_text(waits), usual)
+                assert VwWire.closed(waits)
+                std.test.assert_eq("commands carried", PtDisk.carried(), 2u64)
                 let late = VwWire.dial(VW_LISTENER)
                 VwWire.say(late, request)
                 for now in [7_000u64, 17_000, 17_001] { let _ = SessionIo.poll_once(now) }
@@ -396,12 +408,15 @@ test "vmix park: what was sent goes on to its end when its client hangs up or is
                     operation: .Appearance { position: .TopLeft, border: .None } } })
                 // Zoomed out, the listener has to remember where the overlay was, and zoomed back that it is there.
                 for late in [false, true] {
-                    let start: u64 = if late { 100_000 } else { 10 }
+                    // Both clients are greeted at 0. One that says nothing for `VMIX_SILENT_MS` is hung up on.
+                    let start: u64 = if late { 30_000 } else { 10 }
+                    assert start + PARK_MS + 1 < VMIX_SILENT_MS
                     let first = pt_meet()
                     PtDisk.slow(true)
                     VwWire.say(first, "FUNCTION OverlayInput1Zoom\r\n")
                     let _ = SessionIo.poll_once(start)
-                    assert PtDisk.waits() == 1 && vw_text(first) == ""
+                    std.test.assert_eq("commands at the disk, late ${late}", PtDisk.waits(), 1u64)
+                    std.test.assert_eq_str("said before the disk answers", vw_text(first), "")
                     if late {
                         let _ = SessionIo.poll_once(start + PARK_MS)
                         assert vw_text(first).starts_with("FUNCTION ER outcome unknown")
@@ -415,7 +430,8 @@ test "vmix park: what was sent goes on to its end when its client hangs up or is
                     let next = pt_meet()
                     VwWire.say(next, "FUNCTION OverlayInput1Zoom\r\n")
                     let _ = SessionIo.poll_once(start + PARK_MS + 1)
-                    assert vw_text(next) == PT_OK && vw_text(first) == ""
+                    std.test.assert_eq_str("zoomed back, late ${late}", vw_text(next), PT_OK)
+                    std.test.assert_eq_str("said to the first one once more", vw_text(first), "")
                     let shown = freemix.ingress.Authority.snapshot()?
                     assert shown.overlays.any { row => row.channel == channel && row.position is .TopLeft }
                 }

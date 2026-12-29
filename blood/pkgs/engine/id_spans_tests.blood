@@ -72,9 +72,15 @@ test "used numbers: a thousand inputs cost a command little" {
         show.scenes.push(freemix.model.Scene { id: ld_scene(id), name: "S${id}", layers })
     }
     note_picked(mut show, picked_ids(show))
-    let start = std.perf.now_ns()
     let was = picked_ids(show)
-    for _ in 0..100u64 { assert settle_picked_ids(mut show, was, false).is_ok() }
-    let each = (std.perf.now_ns() - start) / 100_000
-    if each > 200 { std.test.fail_msg("${each} us for one command") }
+    let times: Vec<u64> = []
+    for _ in 0..100u64 {
+        let start = std.perf.now_ns()
+        assert settle_picked_ids(mut show, was, false).is_ok()
+        times.push((std.perf.now_ns() - start) / 1_000)
+    }
+    times.sort()
+    // Not the mean: a call that loses the processor for a while would decide it alone.
+    let middle = times[times.len() / 2]
+    if middle > 200 { std.test.fail_msg("${middle} us for one command in the middle of 100, quickest ${times[0]}, slowest ${times[times.len() - 1]}") }
 }

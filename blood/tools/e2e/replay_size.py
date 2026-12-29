@@ -45,8 +45,12 @@ def memory(d):
     return of(d.p.pid), sorted(kids, reverse=True)
 
 
+def form(case):
+    return tuple(map(int, re.fullmatch(r"(\d+)x(\d+)p(\d+)x(\d+)", case).groups()))
+
+
 def one(case):
-    w, h, fps, count = map(int, re.fullmatch(r"(\d+)x(\d+)p(\d+)x(\d+)", case).groups())
+    w, h, fps, count = form(case)
     rx.RATE, rx.FPS, rs.SIZE = (fps, 1), fps, (w, h)
     rs.STORED = [101, 102][:count]
     rx.SENT = ["-vf", f"scale={w}:{h}:flags=neighbor"]
@@ -114,6 +118,8 @@ def one(case):
 def main():
     if shutil.disk_usage(rx.WORK).free < 14 << 30:
         raise SystemExit("replay_size needs 14 GiB of free disk")
+    rows = [(case, "every picture of a play at this size and rate", form(case)) for case in sys.argv[1:]]
+    rs.note(rows)
     os.makedirs(f"{rx.WORK}/music", exist_ok=True)
     mtx = server(rx.WORK, rx.CONFIG)
     try:
@@ -121,6 +127,7 @@ def main():
             one(case)
     finally:
         mtx.kill()
+    rs.note(rows)
     if rx.FAILED:
         print(f"{len(rx.FAILED)} failed")
         raise SystemExit(1)

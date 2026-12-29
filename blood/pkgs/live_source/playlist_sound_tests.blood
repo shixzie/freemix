@@ -1,0 +1,46 @@
+namespace freemix.live_source
+
+/// Waits until something listens on this computer's `port`. A server that was just started needs up to seconds for that
+/// on a busy machine, and a source that calls before it keeps the refusal as its last error.
+priv fn await_port(port: u16) needs { std.sys.Clock, std.sys.Net, std.test.Asserts } {
+    let until = std.sys.Clock.now() + 60_000 * NS_PER_MS
+    while std.sys.Clock.now() < until {
+        if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    assert false
+}
+
+// FFmpeg 7.1.5 cannot open the MP2 sound of a playlist through its `movie` filter, which is how a network address is read;
+// 9.1 can. This is the one test that keeps such sound: the others use AAC, which both can open.
+test "playlist sound: MP2 plays where this FFmpeg can open it, and the input has a reason where it cannot" {
+    provide { Host, std.sys.Net.Live, std.sys.SystemStdio } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmmptwo")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let whole = std.path.join(root, "whole.ts")
+        if !make_stream(whole, 6)? { return }
+        let list = std.path.join(root, "a.m3u8")
+        assert run("ffmpeg", ["-nostdin", "-v", "error", "-i", whole, "-c", "copy", "-f", "hls", "-hls_time", "1",
+            "-hls_playlist_type", "vod", "-hls_segment_filename", std.path.join(root, "a-%d.ts"), list.clone()])?
+        // The same filter without FreeMix says which of the two this FFmpeg is.
+        let able = run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "movie=${list}:s=dv+da[out0][out1]", "-t", "1", "-f", "null", "-"])?
+        std.sys.Stdio.eprintln("playlist sound: this FFmpeg ${if able { "opens" } else { "refuses" }} MP2 in a playlist")
+        let port = free_port()?
+        let server = background("python3", ["-m", "http.server", "${port}", "--bind", "127.0.0.1"], root)?
+        await_port(port)
+        let id = Sources.open(SourceSpec { input: .Url("http://127.0.0.1:${port}/a.m3u8"), video: .Some(SMALL), audio: true, retries: 0 })?
+        let got = collect(id, 10, 60_000)?
+        if able {
+            assert "${got.ticks} ${got.images}" == "10 10" && got.loud > 5
+        } else {
+            // `decode_failed` for the operator, and no picture without its sound.
+            assert got.ticks == 0 && got.state is .Failed { error } && error is .Decoder { .. }
+        }
+        Sources.close(id)?
+        freemix.process.Processes.abort(server)?
+    } } }
+}

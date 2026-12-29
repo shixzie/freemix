@@ -45,6 +45,14 @@ def saved(show):
     return out
 
 
+def at_rest(show):
+    """`saved`, once the daemon has written what it owes: an accepted change can make it write the journal and project.json anew a moment after its answer."""
+    for _ in range(20):
+        first = saved(show); time.sleep(1); then = saved(show)
+        if first == then: return then
+    raise SystemExit("FAIL the files of the show do not come to rest: %s" % differ(first, then))
+
+
 def differ(a, b): return sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
 
 
@@ -578,7 +586,7 @@ def commands():
     accepted("a new title", c.ask(create(41, "First"), now()))
     accepted("a title edit", c.ask(edit(41, rename("Second")), now()))
     text = "%s-trap" % MARK
-    base, before, was = now(), saved(show), counts(d)
+    base, before, was = now(), at_rest(show), counts(d)
     key = "again-" + secrets.token_hex(4)
     refused("a title edit", c.ask(edit(41, rename(text)), base, key))
     refused("the same edit under the same key", c.ask(edit(41, rename(text)), base, key))
@@ -610,7 +618,7 @@ def commands():
     check(answer[0] == "no" and SAID in answer[2] and now() == base, "a LUT: refused with the message: %s" % (answer,))
     accepted("a LUT", c.ask(lut("Good", "good.cube"), base))
 
-    before = saved(show)
+    before = at_rest(show)
     answer = json.dumps(send_module(c, module(text)))
     after = saved(show)
     check(SAID in answer and after == before, "a module: refused with the message, and no file is left: %s %s" % (differ(before, after), answer[:300]))
