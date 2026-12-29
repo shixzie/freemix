@@ -20,8 +20,11 @@ namespace freemixd_main
 // away: the most that may wait never falls below what waits, and the drift loop
 // takes the delay back at 5 ms a second at most, which nobody hears. Until then
 // the voice is late, also beside the guest's picture, and the producer reads by
-// how much. Only what was cut before it came here is gone: page, call and
-// telephone keep the newest 400 ms of a longer stall. That counts as a break.
+// how much. Only what was cut before it came here is gone: page, call and Opus
+// telephone keep the newest 400 ms between two hand-overs, which is a stall of
+// the network of about 340 ms over HTTPS and 370 over WebRTC. That counts as a
+// break. A telephone in G.711 never breaks here: `SipPlayout` makes up what is
+// missing, for 60 ms from the last sound and then as silence.
 //
 // What waits here has left `MediaLinks`, which drops its own when a permission
 // ends. It goes in the same tick in every case: `adopt_talk_path` and
