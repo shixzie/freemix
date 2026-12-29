@@ -720,17 +720,23 @@ priv fn parse_key_triple(line: str, prefix: str) -> MessageKey fails { DeskDocum
     MessageKey.new(ProviderId.new(provider), AccountId.new(account), MessageId.new(message))
 }
 
-/// Restores a desk from a strict canonical document over social.
-pub fn ModerationDesk.from_document(
-    document: str,
-    social: SocialAggregator,
-) -> ModerationDesk fails { DeskDocumentError } {
+/// The lines of a document that begins and ends like one of `to_document`.
+priv fn desk_lines(document: str) -> Vec<str> fails { DeskDocumentError } {
     let lines = document.lines()
     if lines.len() == 0 { fail DeskDocumentError.Header }
     if lines[0] != "freemix-social-desk 5" { fail DeskDocumentError.Header }
     // `to_document` ends every line. A last line that was cut short can still read, as another author than the one blocked.
     if !document.ends_with("\n") { fail DeskDocumentError.State }
     if lines.len() < 2 { fail DeskDocumentError.Config }
+    lines
+}
+
+/// Restores a desk from a strict canonical document over social.
+pub fn ModerationDesk.from_document(
+    document: str,
+    social: SocialAggregator,
+) -> ModerationDesk fails { DeskDocumentError } {
+    let lines = desk_lines(document)?
     let config_parts = lines[1].split(" ")
     if config_parts.len() != 5 || config_parts[0] != "config" { fail DeskDocumentError.Config }
     let audit_cap = match parse_dec(config_parts[1].clone()) { .Some(v) => v, .None => fail DeskDocumentError.Config }

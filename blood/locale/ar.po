@@ -5813,9 +5813,9 @@ msgctxt "web.8d3a505af072"
 msgid "The file is damaged and was set aside."
 msgstr "الملف تالف ووُضع جانبًا."
 
-msgctxt "web.840b7798cdc9"
-msgid "The last line of the file must end with a line break. Without one, the file counts as cut off."
-msgstr "يجب أن ينتهي آخر سطر في الملف بفاصل أسطر. ومن دونه يُعدّ الملف مبتورًا."
+msgctxt "web.b5d3b58685d4"
+msgid "If the last line of the file has no line break, its end may have been cut off. Adding only the line break can block the wrong author: after the next start, check the blocked authors on this page and block the right one again."
+msgstr "إذا لم ينتهِ آخر سطر في الملف بفاصل أسطر، فقد تكون نهايته مفقودة. وإضافة فاصل الأسطر وحده قد تحظر كاتبًا غير المقصود: بعد التشغيل التالي، راجع الكتّاب المحظورين في هذه الصفحة واحظر الكاتب الصحيح من جديد."
 
 msgctxt "web.f60f4735bf99"
 msgid "The file could not be read."
