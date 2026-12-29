@@ -503,7 +503,9 @@ On Linux this needs an X11 server: the daemon takes `DISPLAY` and `XAUTHORITY`
 from its environment, and says at the start which of them is missing or wrong.
 A display keeps its ID (`edid:...`, or `x11:` and the name of its socket) over
 a restart. The mode is the one that the desktop has set; another `mode=` is
-reported as `mode_fallback`. The windows take no key and no click. There is no
+reported as `mode_fallback`. A display whose cable is out is `display-absent`,
+also when the desktop leaves its output on, and opens again with the cable.
+The windows take no key and no click. There is no
 output on Wayland alone; under Xwayland the compositor decides what is seen.
 `tools/e2e/x11_output.sh` shows all of this on Xvfb.
 ## Title data: rules, numbers and dates
