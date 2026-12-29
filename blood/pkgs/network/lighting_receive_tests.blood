@@ -4,6 +4,8 @@ priv fn received_art(seq: u8, coarse: u8, fine: u8) -> LightingPacket {
     .Art(ArtDmx { physical: 1, sequence: seq, levels: DmxLevels { universe: 1, slots: [coarse, fine] } })
 }
 
+priv fn learn_ready(index: u64) -> Vec<LightingEvent> { [LightingEvent.Ready { index }].to_vec() }
+
 priv fn received_sacn(cid: u8, seq: u8, priority: u8, value: u8) -> LightingPacket {
     let p = lighting_sample()
     p.cid[0] = cid
@@ -71,7 +73,7 @@ test "vj lighting: sACN priority handoff and return cannot manufacture button ed
 test "vj lighting: a learn gesture consumes the coarse and fine turns without firing the bound action" {
     let r = LightingReceiver.new(.ArtNet, 1, [LightingChannel { learn: true, fine: .Some(2) }])?
     // Nothing is learned before the desk was still for a second. A desk that says nothing is still.
-    assert r.offer(received_art(1, 0, 0), 1) && r.poll(1).is_empty() && r.poll(1_001).is_empty()
+    assert r.offer(received_art(1, 0, 0), 1) && r.poll(1).is_empty() && r.poll(1_001) == learn_ready(0)
     assert r.offer(received_art(2, 255, 0), 1_002) && r.poll(1_002).is_empty()
     assert r.offer(received_art(3, 255, 1), 1_003) && r.poll(1_003).is_empty()
     // The candidate may move on. The lesson is taken after 250 ms.
@@ -81,17 +83,17 @@ test "vj lighting: a learn gesture consumes the coarse and fine turns without fi
     assert r.offer(received_art(5, 128, 31), 1_254)
     assert r.poll(1_254) == [LightingEvent.Change { index: 0, previous: 51_201, value: 32_799, top: 65_535 }].to_vec()
     let bad = LightingReceiver.new(.ArtNet, 1, [LightingChannel { learn: true }])?
-    assert bad.offer(received_art(1, 0, 0), 1) && bad.poll(1).is_empty() && bad.poll(1_001).is_empty()
+    assert bad.offer(received_art(1, 0, 0), 1) && bad.poll(1).is_empty() && bad.poll(1_001) == learn_ready(0)
     assert bad.offer(received_art(2, 1, 2), 1_002)
     assert bad.poll(1_002) == [LightingEvent.Ambiguous { index: 0 }].to_vec()
     // The channel that moves on alone teaches nothing. After a still second it does.
     assert bad.offer(received_art(3, 2, 2), 1_003) && bad.poll(1_003).is_empty()
     assert bad.offer(received_art(4, 3, 2), 1_004) && bad.poll(1_004).is_empty()
-    assert bad.poll(2_003).is_empty() && bad.poll(2_004).is_empty()
+    assert bad.poll(2_003).is_empty() && bad.poll(2_004) == learn_ready(0)
     assert bad.offer(received_art(5, 4, 2), 2_005) && bad.poll(2_005).is_empty()
     assert bad.poll(2_255) == [LightingEvent.Learned { index: 0, coarse: 1 }].to_vec()
     let pair = LightingReceiver.new(.ArtNet, 1, [LightingChannel { learn: true, fine: .Some(2) }])?
-    assert pair.offer(received_art(1, 0, 0), 1) && pair.poll(1).is_empty() && pair.poll(1_001).is_empty()
+    assert pair.offer(received_art(1, 0, 0), 1) && pair.poll(1).is_empty() && pair.poll(1_001) == learn_ready(0)
     // Moved slowly, a 16-bit fader begins with its fine channel.
     assert pair.offer(received_art(2, 0, 1), 1_002) && pair.poll(1_002).is_empty() && pair.poll(1_300).is_empty()
     assert pair.offer(received_art(3, 1, 0), 1_350) && pair.poll(1_350).is_empty()
@@ -110,7 +112,7 @@ test "vj lighting: controls learn one after another, and never a channel that an
     // The fixed control works meanwhile. It is not taken for the gesture, and it does not hold up the still second.
     assert r.offer(learned_art(2, [9, 0, 0, 0]), 900)
     assert r.poll(900) == [LightingEvent.Change { index: 1, previous: 0, value: 9, top: 255 }].to_vec()
-    assert r.poll(1_001).is_empty()
+    assert r.poll(1_001) == learn_ready(0)
     assert r.offer(learned_art(3, [20, 0, 7, 0]), 1_002)
     assert r.poll(1_002) == [LightingEvent.Change { index: 1, previous: 9, value: 20, top: 255 }].to_vec()
     assert r.poll(1_252) == [LightingEvent.Learned { index: 0, coarse: 3 }].to_vec()
@@ -119,8 +121,8 @@ test "vj lighting: controls learn one after another, and never a channel that an
     assert r.offer(learned_art(4, [20, 0, 8, 0]), 1_300)
     assert r.poll(1_300) == [LightingEvent.Change { index: 0, previous: 7, value: 8, top: 255 }].to_vec()
     assert r.offer(learned_art(5, [20, 0, 9, 5]), 1_400)
-    assert r.poll(1_400) == [LightingEvent.Change { index: 0, previous: 8, value: 9, top: 255 }].to_vec()
-    assert r.poll(1_700).is_empty() && r.poll(2_400).is_empty()
+    assert r.poll(1_400) == [LightingEvent.Change { index: 0, previous: 8, value: 9, top: 255 }, LightingEvent.TooEarly { index: 2, channel: 4 }].to_vec()
+    assert r.poll(1_700).is_empty() && r.poll(2_400) == learn_ready(2)
     assert r.offer(learned_art(6, [20, 0, 9, 6]), 2_401) && r.poll(2_401).is_empty()
     assert r.poll(2_651) == [LightingEvent.Learned { index: 2, coarse: 4 }].to_vec()
     assert r.offer(learned_art(7, [20, 0, 9, 7]), 2_652)
@@ -130,7 +132,7 @@ test "vj lighting: controls learn one after another, and never a channel that an
 test "vj lighting: an ambiguous gesture binds nothing, and the end of a ride of three faders teaches nothing either" {
     let learn = LightingChannel { learn: true }
     let r = LightingReceiver.new(.ArtNet, 1, [learn, learn])?
-    assert r.offer(learned_art(1, [0, 0, 0]), 100) && r.poll(100).is_empty() && r.poll(1_100).is_empty()
+    assert r.offer(learned_art(1, [0, 0, 0]), 100) && r.poll(100).is_empty() && r.poll(1_100) == learn_ready(0)
     assert r.offer(learned_art(2, [1, 1, 1]), 1_150) && r.poll(1_150) == [LightingEvent.Ambiguous { index: 0 }].to_vec()
     assert r.offer(learned_art(3, [2, 2, 2]), 1_200) && r.poll(1_200).is_empty()
     // The third one goes on alone for 300 ms.
@@ -138,23 +140,35 @@ test "vj lighting: an ambiguous gesture binds nothing, and the end of a ride of 
         assert r.offer(learned_art((i + 3).to_u8(), [2, 2, (i + 2).to_u8()]), 1_200 + 50 * i) && r.poll(1_200 + 50 * i).is_empty()
     }
     // It moved last at 1_500. A desk that repeats what it sent is still, and until the second is over nothing is learned.
-    for i in 0..20u64 {
+    for i in 0..19u64 {
         assert r.offer(learned_art((i + 10).to_u8(), [2, 2, 8]), 1_550 + 50 * i) && r.poll(1_550 + 50 * i).is_empty()
     }
+    assert r.offer(learned_art(29, [2, 2, 8]), 2_500) && r.poll(2_500) == learn_ready(0)
     // One fader alone, after the still second. The control behind waited for that.
     assert r.offer(learned_art(30, [2, 5, 8]), 2_550) && r.poll(2_550).is_empty()
     assert r.poll(2_800) == [LightingEvent.Learned { index: 0, coarse: 2 }].to_vec()
-    assert r.poll(2_850).is_empty() && r.poll(3_850).is_empty()
+    assert r.poll(2_850).is_empty() && r.poll(3_850) == learn_ready(1)
     assert r.offer(learned_art(31, [3, 5, 8]), 3_900) && r.poll(3_900).is_empty()
     assert r.poll(4_150) == [LightingEvent.Learned { index: 1, coarse: 1 }].to_vec()
 }
 
 test "vj lighting: a ride of several faders whose first one moves alone in one packet teaches nothing" {
     let r = LightingReceiver.new(.ArtNet, 1, [LightingChannel { learn: true }])?
-    assert r.offer(learned_art(1, [0, 0, 0]), 1) && r.poll(1).is_empty() && r.poll(1_001).is_empty()
+    assert r.offer(learned_art(1, [0, 0, 0]), 1) && r.poll(1).is_empty() && r.poll(1_001) == learn_ready(0)
     assert r.offer(learned_art(2, [1, 0, 0]), 1_050) && r.poll(1_050).is_empty() && r.poll(1_100).is_empty()
     assert r.offer(learned_art(3, [2, 1, 0]), 1_290) && r.poll(1_290) == [LightingEvent.Ambiguous { index: 0 }].to_vec()
     assert r.offer(learned_art(4, [2, 1, 1]), 1_340) && r.poll(1_340).is_empty() && r.poll(1_600).is_empty()
+}
+
+test "vj lighting: the operator hears once that a control is ready, and once that a movement came too early" {
+    let r = LightingReceiver.new(.ArtNet, 1, [LightingChannel { learn: true }])?
+    assert r.offer(learned_art(1, [0, 0]), 1) && r.poll(1).is_empty()
+    assert r.offer(learned_art(2, [0, 3]), 500) && r.poll(500) == [LightingEvent.TooEarly { index: 0, channel: 2 }].to_vec()
+    assert r.offer(learned_art(3, [0, 4]), 550) && r.poll(550).is_empty()
+    assert r.poll(1_549).is_empty() && r.poll(1_550) == learn_ready(0)
+    assert r.poll(1_600).is_empty() && r.poll(5_000).is_empty()
+    assert r.offer(learned_art(4, [0, 5]), 5_050) && r.poll(5_050).is_empty()
+    assert r.poll(5_300) == [LightingEvent.Learned { index: 0, coarse: 2 }].to_vec()
 }
 
 test "vj lighting: a running effect keeps the control unarmed, and that is told once with the channel that moved last" {
@@ -168,11 +182,11 @@ test "vj lighting: a running effect keeps the control unarmed, and that is told 
         for event in r.poll(100 * i) { told.push(event) }
         assert r.poll(100 * i + 50).is_empty()
     }
-    assert told == [LightingEvent.KeepsMoving { index: 0, channel: 2 }].to_vec()
+    assert told == [LightingEvent.TooEarly { index: 0, channel: 2 }, LightingEvent.KeepsMoving { index: 0, channel: 2 }].to_vec()
     // It stopped at 10_000. The fader of another control and a restless fine channel do not hold up the second.
     assert r.offer(learned_art(102, [0, 0, 1, 7]), 10_900)
     assert r.poll(10_900) == [LightingEvent.Change { index: 1, previous: 0, value: 7, top: 255 }].to_vec()
-    assert r.poll(11_000).is_empty()
+    assert r.poll(11_000) == learn_ready(0)
     assert r.offer(learned_art(103, [5, 0, 1, 7]), 11_050) && r.poll(11_050).is_empty()
     assert r.offer(learned_art(104, [5, 0, 2, 7]), 11_100) && r.poll(11_100).is_empty()
     assert r.poll(11_350) == [LightingEvent.Learned { index: 0, coarse: 1 }].to_vec()
@@ -180,9 +194,9 @@ test "vj lighting: a running effect keeps the control unarmed, and that is told 
 
 test "vj lighting: an effect that rests for longer than a second between its steps can still teach, as the document says" {
     let r = LightingReceiver.new(.ArtNet, 1, [LightingChannel { learn: true }])?
-    assert r.offer(learned_art(1, [0, 0]), 1) && r.poll(1).is_empty() && r.poll(1_001).is_empty()
+    assert r.offer(learned_art(1, [0, 0]), 1) && r.poll(1).is_empty() && r.poll(1_001) == learn_ready(0)
     assert r.offer(learned_art(2, [9, 9]), 1_500) && r.poll(1_500) == [LightingEvent.Ambiguous { index: 0 }].to_vec()
-    assert r.poll(1_550).is_empty() && r.poll(2_550).is_empty()
+    assert r.poll(1_550).is_empty() && r.poll(2_550) == learn_ready(0)
     assert r.offer(learned_art(3, [0, 9]), 3_000) && r.poll(3_000).is_empty()
     assert r.poll(3_250) == [LightingEvent.Learned { index: 0, coarse: 1 }].to_vec()
 }
@@ -201,9 +215,40 @@ test "vj lighting: a control that waits for a still desk waits the whole second 
     assert r.offer(rest_sacn(1, 1, 100, [5, 5]), 1) && r.poll(1).is_empty()
     // The same levels, from another source.
     assert r.offer(rest_sacn(2, 1, 110, [5, 5]), 900) && r.poll(900).is_empty()
-    assert r.poll(1_100).is_empty()
-    assert r.offer(rest_sacn(2, 2, 110, [6, 5]), 1_200) && r.poll(1_200).is_empty()
-    assert r.poll(1_450).is_empty() && r.poll(2_200).is_empty()
+    assert r.poll(1_101).is_empty()
+    assert r.offer(rest_sacn(2, 2, 110, [6, 5]), 1_200) && r.poll(1_200) == [LightingEvent.TooEarly { index: 0, channel: 1 }].to_vec()
+    assert r.poll(1_450).is_empty() && r.poll(2_200) == learn_ready(0)
     assert r.offer(rest_sacn(2, 3, 110, [7, 5]), 2_250) && r.poll(2_250).is_empty()
     assert r.poll(2_500) == [LightingEvent.Learned { index: 0, coarse: 1 }].to_vec()
+}
+
+test "vj lighting: a second desk that keeps moving is named too" {
+    let r = LightingReceiver.new(.Sacn, 1, [LightingChannel { learn: true }])?
+    let told: Vec<LightingEvent> = []
+    for i in 0..71u64 {
+        let second = i >= 35
+        let cid: u8 = if second { 2 } else { 1 }
+        let priority: u8 = if second { 110 } else { 100 }
+        assert r.offer(rest_sacn(cid, (i + 1).to_u8(), priority, [i.to_u8(), 0]), 100 * i + 1)
+        for event in r.poll(100 * i + 1) { told.push(event) }
+    }
+    let early = LightingEvent.TooEarly { index: 0, channel: 1 }
+    let moving = LightingEvent.KeepsMoving { index: 0, channel: 1 }
+    assert told == [early, moving, early, moving].to_vec()
+}
+
+test "vj lighting: a pair of which one half never moves is told once, and still learns when the other half comes" {
+    let pair = LightingChannel { learn: true, fine: .Some(2) }
+    let r = LightingReceiver.new(.ArtNet, 1, [pair])?
+    assert r.offer(learned_art(1, [0, 0, 0]), 1) && r.poll(1).is_empty() && r.poll(1_001) == learn_ready(0)
+    assert r.offer(learned_art(2, [0, 0, 4]), 1_050) && r.poll(1_050).is_empty() && r.poll(4_049).is_empty()
+    assert r.poll(4_050) == [LightingEvent.HalfPair { index: 0, coarse: .Some(3) }].to_vec()
+    assert r.poll(4_100).is_empty() && r.poll(8_000).is_empty()
+    assert r.offer(learned_art(3, [0, 1, 4]), 8_050) && r.poll(8_050).is_empty()
+    assert r.poll(8_300) == [LightingEvent.Learned { index: 0, coarse: 3 }].to_vec()
+    // Only the named one moves: the file may name the wrong channel.
+    let fine = LightingReceiver.new(.ArtNet, 1, [pair])?
+    assert fine.offer(learned_art(1, [0, 0, 0]), 1) && fine.poll(1).is_empty() && fine.poll(1_001) == learn_ready(0)
+    assert fine.offer(learned_art(2, [0, 5, 0]), 1_050) && fine.poll(1_050).is_empty()
+    assert fine.poll(4_050) == [LightingEvent.HalfPair { index: 0, coarse: .None }].to_vec()
 }

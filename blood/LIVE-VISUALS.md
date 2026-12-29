@@ -335,30 +335,46 @@ you move at the desk. The daemon then writes the channel into the lighting
 file, and nothing else in that file changes. So the next start knows it, and
 learning needs no second visit. The daemon's standard error says that the
 channel is saved, or why not and what to write by hand: the daemon needs the
-right to write the file and its folder, and it never writes over a change
-that somebody made meanwhile. Several controls of a universe learn one after
+right to write the file and its folder, and it never writes over a change that
+somebody made meanwhile. Several controls of a universe learn one after
 another, in the order of the file. A channel that another control has is never
 learned again. Stop running effects and fades at the desk first. Before each
 lesson no free channel of the universe may change for one second: leave the
-desk alone for that long, also between two controls. Then move one fader
-alone. The control takes its channel when nothing else has moved for a
-quarter of a second after it began. If something else moves the control
-learns nothing, the daemon's standard error says so, and the second begins
-again; the controls behind it wait too. A fader that has a control already may
-be used meanwhile. If the desk still moves after 3 seconds, the daemon's
-standard error names the channel that moved last: stop what moves it. Whoever
-or whatever moves a channel alone teaches it, and it is saved. So an effect
-that rests for longer than a second between its steps can teach a wrong
-channel, and so can a slow fade that changes a level less than once a second.
-A 16-bit fader on a control without `"fine"` teaches its fine channel when it
-is moved slowly. With `"fine"` both channels must move, in any order or
-together: move the fader far enough. The daemon cannot notice when `"fine"`
-names the coarse channel by mistake: then the two are learned the wrong way
-round. So read the line about each control, which names both channels, before
-you teach the next one. To learn a control anew, write `"learn": true` again
-and start the daemon again. To teach it is to trust the network at that
-moment: whoever can send as the desk can teach a wrong channel, though never
-another target.
+desk alone for that long, also between two controls. The daemon's standard
+error says when the control is ready, and also when a channel moved before
+that, which teaches nothing. Then move one fader alone. Do not take a group
+master: it moves several channels. The control takes its channel when nothing
+else has moved for a quarter of a second after it began. If something else
+moves the control learns nothing, the daemon's standard error says so, and the
+second begins again; the controls behind it wait too. A fader that has a
+control already may be used meanwhile. If the desk still moves after 3
+seconds, the daemon's standard error names the channel that moved last: stop
+what moves it.
+
+A 16-bit fader has two channels: name the second one with `"fine"`. Then both
+must move, in any order or together: move the fader far enough. If one of the
+two has not moved 3 seconds after the other, the daemon's standard error says
+once which one, and the control goes on waiting. On a control without `"fine"`
+such a fader teaches its fine channel when it is moved slowly. The daemon
+cannot notice when `"fine"` names the coarse channel by mistake: then the two
+are learned the wrong way round. So read the line about each control, which
+names both channels, before you teach the next one.
+
+Do not begin a show with `"learn"` in the file. The control is ready again
+after every still second, so a cue that moves one free channel alone teaches
+it in the middle of the show, and that is saved. Whoever or whatever moves a
+channel alone teaches it. So an effect that rests for longer than a second
+between its steps can teach a wrong channel, and until then it can give two
+lines at each step, up to about 6,900 an hour. A slow fade that changes a level
+less than once a second can teach too, and so can a very slow group master:
+if its second channel runs at half the level of the first and the whole way
+takes over a minute, the first is taken before the second has moved. That
+teaches one wrong channel at most, because the next control waits for a still
+desk. In two universes one control each can be ready at the same time, so a
+fader that is patched in both teaches both. To learn a control anew, write
+`"learn": true` again and start the daemon again. To teach it is to trust the
+network at that moment: whoever can send as the desk can teach a wrong channel,
+though never another target.
 
 The target `visual.SCENE.LAYER.KEY.CONTROL` lets a channel drive one control
 of an effect, from its lowest to its highest value. The name is the one that

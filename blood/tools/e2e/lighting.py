@@ -358,9 +358,10 @@ def run():
             a.sendto(art(20, 1, b"\0\0"), targets[a])
             expect(True)
             # A control learns only after a still second. Without a repeated level the gate would shut meanwhile.
-            for sequence in (2, 3):
-                time.sleep(0.75)
-                s.sendto(console(sequence), targets[s])
+            time.sleep(0.75)
+            s.sendto(console(2), targets[s])
+            assert settles(lambda: "control 1 is ready to learn" in log.read_text(), True, 2) is True, log.read_text()[-2000:]
+            s.sendto(console(3), targets[s])
             a.sendto(art(20, 2, b"\0\xff"), targets[a])
             assert settles(lambda: "learned channel 2" in log.read_text(), True) is True, log.read_text()[-2000:]
             empty()
