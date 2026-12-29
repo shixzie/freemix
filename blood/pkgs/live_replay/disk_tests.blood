@@ -138,3 +138,101 @@ test "a capture that a full store left nothing for says that the store is full" 
         }
     }
 }
+
+test "a slow disk is told, told again while it stays slow, and its end is told so that the next time is news" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/slow")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            let s: u64 = 1_000_000_000
+            let told = "the disk is slow: what was recorded 2 s ago is not safe from a power cut yet"
+            for round in 0u64..2 {
+                let from = round * 1_000 * s
+                w.disk.flying = [(1, from)]
+                judge_disk(mut w, from + 2 * s - 1)
+                assert ReplayDesk.take_faults().is_empty()
+                for t in 2u64..10 { judge_disk(mut w, from + t * s) }
+                assert ReplayDesk.take_faults() == [told].to_vec()
+                // Flushes a little above and below the limit are one stretch.
+                note_flown(mut w, freemix.replay_io.DiskDone { id: 1, steps: 1 }, from + 9 * s)
+                judge_disk(mut w, from + 19 * s - 1)
+                assert ReplayDesk.take_faults().is_empty() && w.disk.late
+                for _ in 0..3 { judge_disk(mut w, from + 19 * s) }
+                assert ReplayDesk.take_faults() == ["the disk has caught up. It was up to 9 s behind"].to_vec()
+            }
+            w.disk.flying = [(2, 5_000 * s)]
+            for t in 5_002u64..5_063 { judge_disk(mut w, t * s) }
+            let lines = ReplayDesk.take_faults()
+            assert lines.len() == 2 && lines[0] == told && lines[1].contains("still slow: it is 62 s behind")
+        }
+    }
+}
+
+test "the disk of the library is told to save again after ten seconds without a failure and a job that was done" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/again")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            note_flown(mut w, freemix.replay_io.DiskDone { id: 9_000, error: .Some(.State { detail: "no room" }) }, 5)
+            assert ReplayDesk.take_faults().len() == 2
+            w.unsaved = true
+            judge_disk(mut w, 5 + DISK_WELL_NS)
+            w.unsaved = false
+            // Nothing was written meanwhile, so nothing is known.
+            judge_disk(mut w, 7 + DISK_WELL_NS)
+            assert ReplayDesk.take_faults().is_empty()
+            note_flown(mut w, freemix.replay_io.DiskDone { id: 9_001, steps: 1 }, 6)
+            judge_disk(mut w, 4 + DISK_WELL_NS)
+            assert ReplayDesk.take_faults().is_empty()
+            for _ in 0..2 { judge_disk(mut w, 5 + DISK_WELL_NS) }
+            assert ReplayDesk.take_faults() == ["the disk of the replay library saves again"].to_vec()
+        }
+    }
+}
+
+test "the disk of the library is not told to save again while a flush hangs there" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/hung")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            let word = "the disk of the replay library saves again"
+            note_flown(mut w, freemix.replay_io.DiskDone { id: 9_000, error: .Some(.State { detail: "no room" }) }, 5)
+            note_flown(mut w, freemix.replay_io.DiskDone { id: 9_001, steps: 1 }, 6)
+            w.disk.flying = [(9_002, 7)]
+            for n in 1u64..4 { judge_disk(mut w, 5 + n * DISK_WELL_NS) }
+            assert !ReplayDesk.take_faults().contains(word)
+            // It ends well after all, and the ten seconds begin there.
+            let end = 6 + 3 * DISK_WELL_NS
+            note_flown(mut w, freemix.replay_io.DiskDone { id: 9_002, steps: 1 }, end)
+            judge_disk(mut w, end)
+            judge_disk(mut w, end + DISK_WELL_NS - 2)
+            assert !ReplayDesk.take_faults().contains(word)
+            judge_disk(mut w, end + DISK_WELL_NS)
+            assert ReplayDesk.take_faults().contains(word)
+        }
+    }
+}
+
+test "a disk whose flush never comes back has not caught up, however long nothing is late there" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/stuck")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            let s: u64 = 1_000_000_000
+            w.disk.flying = [(1, 0)]
+            for t in 0u64..10 { judge_disk(mut w, t * s) }
+            // It is given up after ten seconds. From then on every job there fails at once.
+            for t in 10u64..15 {
+                note_flown(mut w, freemix.replay_io.DiskDone { id: t - 9, error: .Some(.State { detail: "late" }) }, t * s)
+                judge_disk(mut w, t * s)
+            }
+            // Then nothing is tried.
+            for t in 15u64..60 { judge_disk(mut w, t * s) }
+            assert w.disk.late && w.disk.flying.is_empty()
+            assert ReplayDesk.take_faults().filter { x => x.contains("caught up") || x.contains("saves again") }.is_empty()
+            note_flown(mut w, freemix.replay_io.DiskDone { id: 99, steps: 1 }, 60 * s)
+            judge_disk(mut w, 60 * s)
+            assert ReplayDesk.take_faults() == ["the disk has caught up. It was up to 9 s behind", "the disk of the replay library saves again"].to_vec()
+        }
+    }
+}

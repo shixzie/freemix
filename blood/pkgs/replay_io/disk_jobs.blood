@@ -155,6 +155,8 @@ priv struct DiskDesk {
     landed: Option<DiskDone> = .None
     /// What went wrong with a finished job here, for `take_trouble`.
     trouble: Vec<ReplayIoError> = []
+    /// Cameras' folders that save again, which nobody was told yet.
+    mended: Vec<u64> = []
     /// The program's own words for those that have others, for `take_details`.
     details: Vec<str> = []
     /// Files that are being removed.
@@ -300,11 +302,33 @@ priv fn flush_media_steps(s: ReplayStore) -> MediaFlush needs { std.sys.Fs } {
 priv fn note_failing(mut s: ReplayStore, folder: u64, e: ReplayIoError) {
     if folder == 0 || s.roots[folder].failing { return }
     s.roots[folder].failing = true
+    if s.disk.mended.contains(folder) {
+        // Its end was not told, so to whoever listens it has never ended.
+        s.disk.mended.retain { f => f != folder }
+        return
+    }
     let camera = freemix.replay.CameraId { value: s.roots[folder].camera }
     s.disk.trouble.push(.State {
         detail: "input ${camera.input()}: its replay disk does not save (${e.words()}), so its media may not survive a power cut; the other inputs are not affected"
     })
     s.disk.details.push("${e}")
+}
+
+priv fn saves_again(mut s: ReplayStore, folder: u64) {
+    if !s.roots[folder].failing { return }
+    s.roots[folder].failing = false
+    s.disk.mended.push(folder)
+}
+
+/// Cameras whose own disk did not save, which `take_trouble` gave, and has saved everything since. Until `mended_told` a new
+/// failure there is not given again.
+pub fn ReplayStore.mended(s: ReplayStore) -> Vec<freemix.replay.CameraId> {
+    s.disk.mended.map { f => freemix.replay.CameraId { value: s.roots[f].camera } }
+}
+
+pub fn ReplayStore.mended_told(mut s: ReplayStore, camera: freemix.replay.CameraId) {
+    let folder = root_index(s.roots, camera.value)
+    s.disk.mended.retain { f => f != folder }
 }
 
 /// What failed on a camera's own disk. The store tells of it by itself, once for all its jobs.
@@ -315,6 +339,32 @@ priv fn failed_folder(s: ReplayStore, d: DiskDone) -> u64 {
     for x in s.disk.retrying { if x.job == d.id { return x.folder } }
     0
 }
+
+/// The folders on whose disks this job writes: 0 is the library's, and any other is a camera's own. None for the files of
+/// an export, which may lie on yet another disk. Asked before `job_done`, like `failed_on`.
+pub fn ReplayStore.job_folders(s: ReplayStore, id: u64) -> Vec<u64> {
+    if s.disk.saving is .Some(x) {
+        if x.job == id {
+            let out: Vec<u64> = [0]
+            for f in x.folders { if !out.contains(f) { out.push(f) } }
+            return move out
+        }
+    }
+    for x in s.disk.sealing { if x.job == id { return [x.folder] } }
+    for x in s.disk.retrying { if x.job == id { return [x.folder] } }
+    if s.disk.landing == .Some(id) || s.disk.sweeps.contains(id) { return [] }
+    // The caller's own files lie beside the library.
+    [0]
+}
+
+/// The folder on whose disk this job failed.
+pub fn ReplayStore.failed_on(s: ReplayStore, d: DiskDone) -> Option<u64> {
+    if d.error.is_none() || s.job_folders(d.id).is_empty() { return .None }
+    .Some(failed_folder(s, d))
+}
+
+/// The number of a camera's folder in `job_folders`.
+pub fn ReplayStore.folder_number(s: ReplayStore, camera: freemix.replay.CameraId) -> u64 { root_index(s.roots, camera.value) }
 
 /// `job_done` gives this error to `take_trouble`, or did so before.
 pub fn ReplayStore.tells(s: ReplayStore, d: DiskDone) -> bool { failed_folder(s, d) > 0 }
@@ -352,7 +402,7 @@ pub fn ReplayStore.is_retrying(s: ReplayStore) -> bool { !s.disk.retrying.is_emp
 priv fn retry_done(mut s: ReplayStore, folder: u64, failed: bool) {
     if failed && !s.disk.refused.contains(folder) { s.disk.refused.push(folder) }
     if (s.disk.retrying.any { x => x.folder == folder }) { return }
-    if s.disk.refused.contains(folder) { s.disk.refused.retain { f => f != folder } } else { s.roots[folder].failing = false }
+    if s.disk.refused.contains(folder) { s.disk.refused.retain { f => f != folder } } else { saves_again(mut s, folder) }
 }
 
 /// Prepare the whole document before taking any of the pending sidecar

@@ -5,6 +5,7 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import struct
@@ -28,6 +29,9 @@ MOST_LOST = {"stall": -(-STALL_MS * 50 // 1000) + 1, "drift": 0}
 BUSY = []
 # What the daemon says of a machine whose disk takes long to flush. It names no camera, and nothing is lost by it.
 SLOW_DISK = "freemixd: replay: the disk is slow: what was recorded 2 s ago is not safe from a power cut yet"
+# The two that may follow it.
+STILL_SLOW = re.compile(r"freemixd: replay: the disk is still slow: it is \d+ s behind, and what was recorded since is not safe from a power cut yet")
+CAUGHT_UP = re.compile(r"freemixd: replay: the disk has caught up\. It was up to \d+ s behind")
 NOTICES = []
 
 
@@ -169,7 +173,8 @@ def judge(name, camera, rows, fps, sent, fast, told, check):
 def camera_faults(log):
     """The replay lines of a daemon's log that are a fault, and how many notices of a slow disk there were."""
     lines = [line.strip() for line in log.splitlines() if "freemixd: replay:" in line]
-    return [line for line in lines if line != SLOW_DISK], lines.count(SLOW_DISK)
+    slow = [line for line in lines if line == SLOW_DISK or STILL_SLOW.fullmatch(line)]
+    return [line for line in lines if line not in slow and not CAUGHT_UP.fullmatch(line)], len(slow)
 
 
 def whose(name, camera, rows, fps, late, held):
@@ -311,6 +316,10 @@ def self_test():
         ("a log with one slow-disk notice", f"freemixd: serving\n{SLOW_DISK}\n", ([], 1)),
         ("a camera's fault beside the notice", f"{SLOW_DISK}\n{camera}\n{SLOW_DISK}\n", ([camera], 2)),
         ("the notice with more words", f"{SLOW_DISK} for input 101\n", ([f"{SLOW_DISK} for input 101"], 0)),
+        ("a disk that stayed slow and caught up", f"{SLOW_DISK}\nfreemixd: replay: the disk is still slow: it is 62 s behind, and what was recorded since is not safe from a power cut yet\n"
+         "freemixd: replay: the disk has caught up. It was up to 70 s behind\n", ([], 2)),
+        ("such an end with more words", "freemixd: replay: the disk has caught up. It was up to 70 s behind for input 101\n",
+         (["freemixd: replay: the disk has caught up. It was up to 70 s behind for input 101"], 0)),
         ("another sentence of a slow disk", "freemixd: replay: the disk is slow\n", (["freemixd: replay: the disk is slow"], 0)),
     ):
         got = camera_faults(log)

@@ -328,6 +328,8 @@ pub struct CameraHealth {
     pub restarts: u64 = 0
     pub queued: u64 = 0
     pub last: Option<CaptureNote> = .None
+    /// Its sender's clock left the show's, and no later picture is stored yet.
+    pub clock_jumped: bool = false
 }
 
 /// Everything not stored, whatever the reason.

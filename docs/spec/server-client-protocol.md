@@ -4273,7 +4273,10 @@ Protocol 2.106 adds instant replay (OR-012, schema 82): the
   some seconds after a disk that only did not answer, or had too little free
   space, is well; once a picture could not be written, or the disk was too slow,
   it takes a stored picture. A disk that stops and goes on more than twice in a
-  minute keeps a word until it was well for thirty seconds.
+  minute keeps a word until it was well for thirty seconds. `clock_jumped`
+  is about no disk: the clock of the input's sender jumped, and its pictures are
+  refused until the input is reconnected or its recording is started again. It is
+  absent again with the first picture that is stored after that.
 - A shortcut key's `scope` may also name the `replay` panel, as in
   `F9@replay`; it answers only while the Replay panel has the console's focus.
 - Durability (schema 82): `project.json` gains `replay` (`sources`,

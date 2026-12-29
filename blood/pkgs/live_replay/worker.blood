@@ -722,6 +722,7 @@ priv fn report_view(mut w: Worker, now_ns: u64, force: bool) needs { ReplayFeed,
     measure_again(mut w, now_ns)
     if !w.stops.is_empty() { ease_stops(mut w) }
     tell_trouble(mut w)
+    tell_mended(mut w)
     w.at_risk = w.store.has_unsafe_media()
     if w.closing.len() > 0 { check_closing(mut w) }
     if w.stale {

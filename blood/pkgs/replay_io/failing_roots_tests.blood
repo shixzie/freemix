@@ -110,6 +110,9 @@ test "replay roots: a camera disk that cannot flush fails one save, and later on
         s.save()?
         for job in s.take_jobs() { assert s.job_done(job.run()) }
         assert s.unsafe_angles(all).is_empty() && !s.has_unsafe_media() && !s.is_retrying()
+        assert s.mended() == [cam(2)].to_vec()
+        s.mended_told(cam(2))
+        assert s.mended().is_empty()
         assert mount_replay(c)?.report.state.events_missing_media.is_empty()
     }
 }

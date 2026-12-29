@@ -1655,3 +1655,13 @@ test "hostile: receipt mark: a mark without a run or a session is refused with t
         assert (try decode_client_line(line.replace(from, to))).is_err()
     }
 }
+
+test "replay status: a source whose sender's clock jumped has that word, and an unknown word is refused" {
+    let m = test_replay_status()
+    m.recorded[0].stopped = .Some(.ClockJumped)
+    let line = encode_server_line(.ReplayStatus(m.clone()))?
+    assert line.contains("\"stopped\":\"clock_jumped\"") && ReplayDiskStop.ClockJumped.token() == "clock_jumped"
+    assert decode_server_line(line)? == .ReplayStatus(m.clone())
+    let bad = line.replace("clock_jumped", "clock_jumps")
+    assert bad != line && (try decode_server_line(bad)).is_err()
+}

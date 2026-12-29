@@ -128,6 +128,10 @@ priv struct CameraQueue {
     size: u64 = 0
     /// See `ReplayFeed.keep_apart`.
     apart: bool = false
+    /// Pictures that it took and that are settled, and which of them was the first after its sender's clock had jumped.
+    taken: u64 = 0
+    settled: u64 = 0
+    back_at: Option<u64> = .None
 }
 
 priv struct Inbox {
@@ -336,7 +340,9 @@ priv fn admit(mut b: Inbox, c: LiveReplayConfig, move f: ReplayInput) -> ReplayO
     }
     if f.clock_jumped {
         b.cameras[i].rejected += 1
-        if b.cameras[i].last != .Some(.Rejected) {
+        b.queues[i].back_at = .None
+        if !b.cameras[i].clock_jumped {
+            b.cameras[i].clock_jumped = true
             note_fault(mut b, "input ${f.camera.input()}: its sender's clock jumped, so replay refuses its pictures; reconnect it or restart recording")
         }
         b.cameras[i].last = .Some(.Rejected)
@@ -351,6 +357,8 @@ priv fn admit(mut b: Inbox, c: LiveReplayConfig, move f: ReplayInput) -> ReplayO
     b.bytes += size
     b.queues[i].bytes += size
     b.queues[i].size = size
+    b.queues[i].taken += 1
+    if b.cameras[i].clock_jumped && b.queues[i].back_at.is_none() { b.queues[i].back_at = .Some(b.queues[i].taken) }
     b.order += 1
     b.queues[i].frames.push_back(Queued { order: b.order, frame: move f })
     .Queued
@@ -445,6 +453,8 @@ priv fn queue_next(mut b: Inbox, busy: Vec<freemix.replay.CameraId>, hold: bool)
 priv fn queue_drop(mut b: Inbox) {
     for i in 0..b.queues.len() {
         b.cameras[i].dropped_stopped += b.cameras[i].queued
+        b.queues[i].taken -= b.cameras[i].queued
+        b.queues[i].back_at = .None
         b.cameras[i].queued = 0
         b.queues[i].bytes = 0
         while b.queues[i].frames.pop_front() is .Some(_) {}
@@ -452,6 +462,24 @@ priv fn queue_drop(mut b: Inbox) {
     while b.requests.pop_front() is .Some(r) { settle(mut b, r.ticket, .Failed(.NotRunning)) }
     b.bytes = 0
     b.actions = 0
+}
+
+/// What became of a picture. The first one that is stored after a sender's clock has jumped ends that. Those that still
+/// waited from before the jump do not.
+priv fn note_captured(mut b: Inbox, i: u64, note: CaptureNote) {
+    b.cameras[i].last = .Some(note)
+    b.queues[i].settled += 1
+    match note {
+        .Stored => { b.cameras[i].stored += 1 },
+        .Full => { b.cameras[i].full += 1 },
+        .Rejected => { b.cameras[i].rejected += 1 },
+        .Failed => { b.cameras[i].failed += 1 },
+    }
+    let .Some(first) = b.queues[i].back_at else { return }
+    if note != .Stored || b.queues[i].settled < first { return }
+    b.queues[i].back_at = .None
+    b.cameras[i].clock_jumped = false
+    tell_host(mut b, "input ${b.cameras[i].camera.input()} is recorded for replay again")
 }
 
 priv fn settle(mut b: Inbox, ticket: u64, answer: ReplayAnswer) {
@@ -624,17 +652,7 @@ pub layer ReplayDesk.Live(move settings: LiveReplayConfig): ReplayDesk, ReplayFe
     fn finish(ticket: u64, answer: ReplayAnswer) { inbox.with { mut b => settle(mut b, ticket, answer) } }
 
     fn captured(camera: freemix.replay.CameraId, note: CaptureNote) {
-        inbox.with { mut b =>
-            if camera_index(b, camera) is .Some(i) {
-                b.cameras[i].last = .Some(note)
-                match note {
-                    .Stored => { b.cameras[i].stored += 1 },
-                    .Full => { b.cameras[i].full += 1 },
-                    .Rejected => { b.cameras[i].rejected += 1 },
-                    .Failed => { b.cameras[i].failed += 1 },
-                }
-            }
-        }
+        inbox.with { mut b => if camera_index(b, camera) is .Some(i) { note_captured(mut b, i, note) } }
     }
 
     fn restarted(camera: freemix.replay.CameraId) {
