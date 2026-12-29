@@ -1,5 +1,6 @@
 """See ceiling_live.sh."""
 import array, atexit, glob, json, math, os, signal, socket, subprocess, sys, time, wave
+from take_position import recorded_seconds
 
 BIN, WORK, OPERATOR, VIEWER = (os.environ[k] for k in ("FM_BIN", "FM_WORK", "OPERATOR", "VIEWER"))
 RATE, MS = 48000, 48
@@ -95,7 +96,7 @@ class Show:
         return next((o for o in self.rows() if (o["kind"] == "recorder") == recorder), {})
 
     def recorded(self):
-        return self.row(True).get("samples", 0) / RATE
+        return recorded_seconds(self.row(True))
 
     def settle(self, seconds=2.5):
         """Lets the recording grow by so much."""
@@ -241,8 +242,7 @@ for n in range(1, int(os.environ.get("FM_RUNS", "3")) + 1):
     show.settle(4.5)
     wav, _ = show.close()
     x = samples(wav)
-    # The status does not count the silence that a recorder which cannot keep up fills in, so the file runs ahead of it. What was
-    # counted before the change lies before it in the file all the same, and the change is looked for from the end.
+    # A place that the status told before the change lies before it in the file. The change is looked for from the end.
     before, after = quarter_peak(x, one - 2.5, 2), quarter_peak(x, len(x) / RATE - 2, 1.9)
     check("%s: Master's limiter at -3 dB lets the peaks between the samples pass until true peak is on" % show.name, abs(before - FULL) < 0.1 and -3.4 < after <= -3.0, "%.2f and %.2f dBTP" % (before, after))
 print("PASS ceiling_live")

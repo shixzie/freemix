@@ -1,5 +1,6 @@
 """See aux_bus_daemon.sh."""
 import array, atexit, copy, glob, json, math, os, signal, socket, subprocess, sys, time, urllib.request
+from take_position import recorded_seconds
 
 BIN, WORK, OPERATOR, VIEWER, ADMIN = (os.environ[k] for k in ("FM_BIN", "FM_WORK", "OPERATOR", "VIEWER", "ADMIN"))
 RATE, LETTERS, SECONDS = 48000, "ABCDEFG", 240
@@ -150,9 +151,9 @@ class Show:
             return None
 
     def recorded(self):
-        """Seconds of sound that the encoder has, or 0 without an answer."""
+        """How long the file is, in seconds, or 0 without an answer."""
         now = self.status()
-        return now[1]["samples"] / RATE if now else 0
+        return recorded_seconds(now[1]) if now else 0
 
     def lost(self):
         """What the daemon says it did not get done: (holes in the sound so far, what puts all later sound out of its place)."""
