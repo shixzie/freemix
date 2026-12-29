@@ -16,7 +16,7 @@ restore() {
     code=$?
     trap - EXIT INT TERM
     end_own "$FM_WORK" "${PROBE##*/}"
-    pkill -KILL -f "datadir=$SHARED" 2>/dev/null || true
+    pkill -KILL -f "datadir=$SHARED/" 2>/dev/null || true
     cat "$FM_WORK/hosts.kept" >/etc/hosts
     give_back
     cat "$FM_WORK/roots.kept" >"$ROOTS"
@@ -48,7 +48,7 @@ while [ "$n" -le "$runs" ]; do
         rm -rf "$SHARED/$kind"
         sql_run "$kind" "$SHARED/$kind" "$port" "$SHARED/leaf.key" "$SHARED/leaf.crt"
         KIND="$kind" DIR="$SHARED/$kind" DBPORT="$port" PROBE="$PROBE" SHARED="$SHARED" RUN="$FM_WORK/run-$n-$kind" \
-            timeout 200 /usr/bin/python3 -B tools/e2e/data_mysql.py || fail "MySQL source, $kind, run $n"
+            timeout --foreground 200 /usr/bin/python3 -B tools/e2e/data_mysql.py || fail "MySQL source, $kind, run $n"
         pkill -KILL -f "datadir=$SHARED/$kind" 2>/dev/null || true
     done
     pass "MySQL source run $n of $runs"

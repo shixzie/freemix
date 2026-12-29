@@ -79,7 +79,7 @@ while [ "$round" -le 3 ]; do
     pass "round $round: and only once in 1.2 s"
 
     # Another program asks for the same keys: the server refuses it, and it is told.
-    CODE=0; timeout 5 "$FM_BIN/freemix-desktop" keys x11 :73 Ctrl+F9 Ctrl+F7 >"$FM_WORK/second.txt" 2>&1 || CODE=$?
+    CODE=0; timeout --foreground 5 "$FM_BIN/freemix-desktop" keys x11 :73 Ctrl+F9 Ctrl+F7 >"$FM_WORK/second.txt" 2>&1 || CODE=$?
     grep -q '^taken 0$' "$FM_WORK/second.txt" && grep -q '^granted 1$' "$FM_WORK/second.txt" || { cat "$FM_WORK/second.txt" >&2; fail "a taken key is told"; }
     pass "round $round: a key that another program has is told as taken"
 
@@ -97,7 +97,7 @@ while [ "$round" -le 3 ]; do
     grep -q '[kK]' "$FM_WORK/typed.txt" && fail "a taken key reached the other program"
     kill "$LISTEN"; wait "$LISTEN" 2>/dev/null || true
     n=0; while pgrep -f 'freemix-desktop keys' >/dev/null; do n=$((n + 1)); [ $n -lt 50 ] || fail "the helper outlives the command"; sleep 0.1; done
-    CODE=0; timeout 2 "$FM_BIN/freemix-desktop" keys x11 :73 Ctrl+F7 >"$FM_WORK/after.txt" 2>&1 || CODE=$?
+    CODE=0; timeout --foreground 2 "$FM_BIN/freemix-desktop" keys x11 :73 Ctrl+F7 >"$FM_WORK/after.txt" 2>&1 || CODE=$?
     grep -q '^granted 0$' "$FM_WORK/after.txt" || { cat "$FM_WORK/after.txt" >&2; fail "the keys are given back"; }
     pass "round $round: the end gives every key back and leaves no process"
 

@@ -50,6 +50,7 @@ cleanup() {
         kill -KILL "$DAEMON" 2>/dev/null || true
         wait "$DAEMON" 2>/dev/null || true
     fi
+    end_own "$FM_WORK" freemixd ffmpeg
     give_back
     exit "$code"
 }

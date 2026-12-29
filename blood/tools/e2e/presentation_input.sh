@@ -20,7 +20,7 @@ some() { # SECONDS PYTHON WHAT: each run in a folder of its own
     while [ "$n" -le "$runs" ]; do
         RUN="$FM_WORK/run-$n"
         mkdir -p "$RUN"
-        RUN="$RUN" timeout "$1" /usr/bin/python3 -B "tools/e2e/$2" || fail "$3 run $n"
+        RUN="$RUN" timeout --foreground "$1" /usr/bin/python3 -B "tools/e2e/$2" || fail "$3 run $n"
         rm -rf "$RUN"
         pass "$3 run $n of $runs"
         n=$((n + 1))

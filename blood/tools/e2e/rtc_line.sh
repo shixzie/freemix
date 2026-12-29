@@ -15,7 +15,7 @@ n=1
 while [ "$n" -le "${FM_RTC_RUNS:-3}" ]; do
     export FM_WORK="$root/line-$n"
     mkdir -p "$FM_WORK"
-    timeout 280 python3 -B tools/e2e/rtc_line.py >"$FM_WORK/out" 2>&1 && code=0 || code=$?
+    timeout --foreground 280 python3 -B tools/e2e/rtc_line.py >"$FM_WORK/out" 2>&1 && code=0 || code=$?
     cut -c1-600 "$FM_WORK/out"
     [ "$code" -eq 0 ] || { echo "FAIL rtc_line run $n"; exit 1; }
     rm -rf "$FM_WORK"

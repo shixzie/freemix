@@ -16,7 +16,7 @@ need ffmpeg python3 cc
 [ -c /dev/uhid ] || borrow_module uhid || true
 [ -c /dev/uhid ] || lacks "/dev/uhid, which this kernel does not have or root must load: ${MODULE_SAID:-no reason}"
 export PYTHONPATH=tools/e2e
-timeout "${STREAMDECK_LIMIT:-600}" /usr/bin/python3 -B tools/e2e/streamdeck_daemon.py "${STREAMDECK_SEED:-1}" || {
+timeout --foreground "${STREAMDECK_LIMIT:-600}" /usr/bin/python3 -B tools/e2e/streamdeck_daemon.py "${STREAMDECK_SEED:-1}" || {
     end_own "$FM_WORK" freemixd freemix-surface-streamdeck
     fail "a Stream Deck on a running show"
 }

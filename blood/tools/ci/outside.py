@@ -36,6 +36,11 @@ STARTS = re.compile(r"(?m)^\s*(?:\( )?\. tools/e2e/(\w+\.sh)|\bsh tools/e2e/(\w+
 GIVES_UP = re.compile(r"""(?:^|;|&&|\|\||')\s*\(exit "?\$""", re.M)
 # What says whose process it is: a folder or a user of this run, or a parent. The name of a program is not enough.
 WHOSE = re.compile(r"\$\{?(?:FM_WORK|SHARED|SOAK|root|ROOM|path|own|USER_NAME|WHO|one)\b|\s-P\s")
+# run.1 is also the beginning of run.10.
+NO_END = re.compile(r"""-f\s[^;|]*\$\{?(?:FM_WORK|SHARED|SOAK|root|ROOM)\}?(?=["'\s]|$)""")
+# A timeout in a process group of its own does not hear the signal that ends the script. One that is alone in the shell, or behind `&`, does no harm.
+TIMEOUT = re.compile(r"""(?<![\w./-])(?<!exec )timeout\s(?!--foreground\b)(?:-\w+\s\S+\s+)*["$0-9](?:(?!;|\|\||&&)[^\n])*""")
+ASIDE = re.compile(r"(?<![>&<])&(?![>&])")
 HEAD = "# Outside its work folder it changes "
 OWN_MOUNTS = re.compile(r"\bunshare\b[^\n]*\s(?:-m\b|--mount\b)")
 GUESTS = ("uvc_guest.sh",)  # runs in a virtual machine of its own
@@ -51,10 +56,10 @@ ASKS = re.compile(r"\b(?:whole_film|film_parts|film_fault)\(|\$\(film ")
 ONE_OF_SOME = re.compile(r"""-name ["'][^"']*\*\.(?:mkv|mp4|mov)["'][^\n]*\|\s*head -1""")
 # These need not ask, and why.
 FILMS = {
-    **dict.fromkeys(("admit_sources.py", "daemon_judge.py", "daemon_stop.py", "restart_daemon.py", "recorder_load.py", "soak_driver.py", "web_room_bar.py"), "judges every file, or fails if there are two"),
+    **dict.fromkeys(("daemon_judge.py", "daemon_stop.py", "restart_daemon.py", "recorder_load.py", "soak_driver.py", "web_room_bar.py"), "judges every file, or fails if there are two"),
     **dict.fromkeys(("automix_daemon.py", "aux_bus_daemon.py", "ceiling_daemon.py", "ceiling_live.py", "loudness_daemon.py", "strip_dsp_daemon.py", "plugin_daemon.sh", "record_movie_large.py",
                      "studio_stop.py", "telestrator_show.py", "web_room_show.py"), "fails unless there is one file"),
-    "record_disk.py": "is about the files itself", "clock_daemon.py": "takes the longest of its files",
+    "record_disk.py": "is about the files itself",
     **dict.fromkeys(("capacity_daemon.py", "output_load.py", "picture_figures.py", "slow_disk.py", "wall_load.py"), "reads no film"),
     "install_effects.sh": "install_effects.py asks", "clip_grid.py": "recorded_frames of beat_launch.py asks",
     **dict.fromkeys(("rtc_daemon.py", "rtc_nat.py", "sip_video.py"), "Take of rtc_lib.py asks"), "replay_direct.py": "puts every file at its place in the session",
@@ -183,6 +188,8 @@ def unfinished(tree):
             for call in re.findall(r"(?:^|[\s;|&({'])(?<!-v )((?:pkill|killall)\s(?:(?!;|\|\||&&).)*)", line):
                 if name not in GUESTS and not WHOSE.search(call):
                     out.append("%s: `%s` also ends what another run has started: end_own of present.sh" % (name, call.strip()))
+                elif name not in GUESTS and NO_END.search(call):
+                    out.append("%s: `%s` also ends the run in a folder whose name goes on: end_own of present.sh, or a / behind it" % (name, call.strip()))
     # A library is judged with each script that uses it.
     changed, libraries = outside(tree), set()
     if os.path.exists(os.path.join(tree, "tools/e2e/MANIFEST.tsv")):
@@ -201,6 +208,13 @@ def unfinished(tree):
             continue
         if name not in GUESTS and not re.search(r"(?m)^\s*trap\b[^\n]*\bTERM\b", traps):
             out.append("%s: SIGTERM ends it without its clean-up: trap 'exit 143' TERM" % name)
+        for one in sorted(seen):
+            for line in commands(texts[one]) if name not in GUESTS else ():
+                for hit in TIMEOUT.finditer(line):
+                    if not ASIDE.search(hit[0]):
+                        found = "%s: a stopped script waits for `%s` before its clean-up: timeout --foreground" % (one, hit[0].strip()[:80])
+                        if found not in out:
+                            out.append(found)
     return out
 
 

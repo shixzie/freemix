@@ -33,7 +33,7 @@ n=1
 while [ "$n" -le "$runs" ]; do
     install -d -o "$WHO" -m 700 "$SAFE/run-$n"
     (cd "$SAFE/tree" && runuser -u "$WHO" -- env -i PATH="$PATH" HOME="$SAFE/run-$n" TMPDIR="$SAFE/run-$n" RUN="$SAFE/run-$n" PYTHONPATH="$SAFE/py" PYTHONDONTWRITEBYTECODE=1 \
-        timeout 400 /usr/bin/python3 tools/macro_safeguards.py) || fail "macro safeguards run $n"
+        timeout --foreground 400 /usr/bin/python3 tools/macro_safeguards.py) || fail "macro safeguards run $n"
     pass "macro safeguards run $n of $runs"
     n=$((n + 1))
 done

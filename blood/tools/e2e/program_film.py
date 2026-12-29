@@ -1,19 +1,21 @@
-"""Which files are the film of one recording. A recorder that falls far behind, or whose disk fails, goes on in another file: air.mkv, then
-air-002.mkv. A script that reads air.mkv alone then judges the wrong film. The session manifest beside the files says what belongs together.
+"""Which files are the film of one recording. A recorder that falls far behind, or whose encoder ends or whose disk fails, goes on in another
+file: air.mkv, then air-002.mkv. A script that reads air.mkv alone then judges the wrong film. The session manifest beside the files says what
+belongs together, not the folder: files of one recorder are one film until a file ended with `stopped`. A stop whose file has holes reads
+`recording_gap`, as a file does that went on. So this takes such a take and the next one for one film: a FAIL too many, never one too few.
 
-    whole_film(path)   the path, for a judge of times and lengths. Ends the script with the reason if the film went on in another file.
+    whole_film(path)   the path, for a judge of times and lengths. Ends the script with the reason if the film is in several files or lacks a part.
     film_parts(path)   every file of it in order, for a judge of what is seen, and in which order.
     film_fault(path)   the reason in words, or "", for a measurement that goes on.
 
 `path` is a file that freemixd recorded. A take that was stopped and one that was started later are two films. Shell scripts have `film` of
-lib.sh. Read the film after the recording has ended."""
+lib.sh. Read the film after the recording has ended. A file that the manifest names and that is not there is a failure."""
 import glob
 import json
 import os
 import sys
 
 
-def film_parts(path):
+def film_rows(path):
     path = os.path.abspath(os.fspath(path))
     folder, sessions = os.path.dirname(path), []
     for name in glob.glob(glob.escape(folder) + "/freemix-session-*.json"):
@@ -28,21 +30,34 @@ def film_parts(path):
     rows = max(sessions, key=lambda one: one[:2])[2]
     role = next(row["role"] for row in rows if row["path"] == path)
     films = []
-    for row in (row for row in rows if row["role"] == role):
+    # Takes are numbered as they are opened, and the parts of one as well.
+    for row in sorted((row for row in rows if row["role"] == role), key=lambda row: (row["take"], row["part"])):
         last = films[-1][-1] if films else None
-        if last and (last["reason"] == "next_file" or last["take"] == row["take"]):
+        # An encoder that ended by itself leaves its own reason there (ffmpeg_exited, fell_behind) and not next_file.
+        if last and (last["reason"] != "stopped" or last["take"] == row["take"]):
             films[-1].append(row)
         else:
             films.append([row])
-    return [row["path"] for row in next(film for film in films if any(row["path"] == path for row in film))]
+    film = next(film for film in films if any(row["path"] == path for row in film))
+    for row in film:
+        if not os.path.exists(row["path"]):
+            sys.exit("FAIL %s names %s, which is not there" % (max(sessions, key=lambda one: one[:2])[1], row["file"]))
+    return film
+
+
+def film_parts(path):
+    return [row["path"] for row in film_rows(path)]
 
 
 def film_fault(path):
-    parts = film_parts(path)
-    if len(parts) == 1:
-        return ""
-    return "the recorder of %s fell behind or lost its disk and went on in another file, so no judge of one file is right: %s" % (
-        os.path.basename(os.fspath(path)), ", ".join(os.path.basename(part) for part in parts))
+    film, name = film_rows(path), os.path.basename(os.fspath(path))
+    if len(film) > 1:
+        return "%s is one of %d files of its recording, so no judge of one file is right: %s; the first ended with %s" % (
+            name, len(film), ", ".join(os.path.basename(row["path"]) for row in film), film[0]["reason"])
+    # No reason yet, or `interrupted`: the daemon was killed, and the script knows that.
+    if film[0]["reason"] not in (None, "stopped", "interrupted"):
+        return "%s ended with %s and not with a stop, so it lacks a part of the show" % (name, film[0]["reason"])
+    return ""
 
 
 def whole_film(path):

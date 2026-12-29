@@ -15,6 +15,6 @@ wasm_packages python3 procps
 wasm_clang 19 "$CLANG_19"
 wasm_modules cutter spin
 code=0
-FM_MODULES="$modules" timeout 240 python3 -B tools/e2e/wasm_load.py || code=$?
+FM_MODULES="$modules" timeout --foreground 240 python3 -B tools/e2e/wasm_load.py || code=$?
 [ "$code" -ne 75 ] || exit 75
 [ "$code" -eq 0 ] || fail "wasm load"

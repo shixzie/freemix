@@ -11,7 +11,7 @@ need_binary freemix-cli
 install_desktop chromium libnss3-tools python3-numpy
 need ffmpeg ffprobe python3 certutil
 export PYTHONPATH=tools/e2e
-timeout "${GROUP_LIMIT:-600}" /usr/bin/python3 -B tools/e2e/group_daemon.py "${GROUP_MUTES:-40}" "${GROUP_SEED:-1}" || {
+timeout --foreground "${GROUP_LIMIT:-600}" /usr/bin/python3 -B tools/e2e/group_daemon.py "${GROUP_MUTES:-40}" "${GROUP_SEED:-1}" || {
     end_own "$FM_WORK" freemixd
     fail "a strip group on a running show"
 }

@@ -18,6 +18,6 @@ for case in ${COST_CASES:-10:100:200 100:100:200 250:100:200 10:1000:50 10:10000
     set -- $(echo "$case" | tr : ' ')
     d="$FM_WORK/c$1-$2.freemix"
     rm -rf "$d"; mkdir "$d"
-    timeout 300 "$bin" cost "$d" "$1" "$2" "$3" || fail "cost $case"
+    timeout --foreground 300 "$bin" cost "$d" "$1" "$2" "$3" || fail "cost $case"
 done
 pass "commit_cost"

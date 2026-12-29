@@ -6,5 +6,5 @@
 . tools/e2e/lib.sh
 need python3
 need_binary freemix-cli
-timeout 240 python3 -B tools/e2e/settings_exchange.py || fail "settings_exchange: see above"
+timeout --foreground 240 python3 -B tools/e2e/settings_exchange.py || fail "settings_exchange: see above"
 pass "settings_exchange"

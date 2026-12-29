@@ -17,7 +17,7 @@ n=1
 while [ "$n" -le "$runs" ]; do
     mkdir -p "$FM_WORK/run-$n"
     # The first run shows every check, the others only their verdict and what failed.
-    if FM_WORK="$FM_WORK/run-$n" timeout 280 python3 -B tools/e2e/telestrator_chromium.py >"$FM_WORK/run-$n.out" 2>&1; then
+    if FM_WORK="$FM_WORK/run-$n" timeout --foreground 280 python3 -B tools/e2e/telestrator_chromium.py >"$FM_WORK/run-$n.out" 2>&1; then
         if [ "$n" -eq 1 ]; then cat "$FM_WORK/run-$n.out"; else grep '^PASS' "$FM_WORK/run-$n.out"; fi
     else
         cat "$FM_WORK/run-$n.out"

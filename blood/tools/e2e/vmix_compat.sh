@@ -34,11 +34,11 @@ while [ "$n" -le "$runs" ]; do
         [ "$i" -lt 100 ] || fail "the probe says nothing"
         sleep 0.1
     done
-    timeout 150 python3 -I tools/e2e/vmix_client.py "$web" "$tcp" tools/e2e/vmix_functions_29.txt || fail "the Python client, run $n"
+    timeout --foreground 150 python3 -I tools/e2e/vmix_client.py "$web" "$tcp" tools/e2e/vmix_functions_29.txt || fail "the Python client, run $n"
     # The places of its last connections are free again.
     sleep 0.3
     if [ -z "$companion" ]; then :
-    elif timeout 60 node tools/e2e/vmix_companion.mjs "$REF/module/dist" "$tcp" >"$FM_WORK/companion-$n" 2>&1; then
+    elif timeout --foreground 60 node tools/e2e/vmix_companion.mjs "$REF/module/dist" "$tcp" >"$FM_WORK/companion-$n" 2>&1; then
         # Without the module's own log.
         grep -E '^(PASS|LATENCY)' "$FM_WORK/companion-$n"
     else

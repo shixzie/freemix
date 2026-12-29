@@ -15,9 +15,9 @@ runs="${FM_WASM_RUNS:-1}"
 n=1
 while [ "$n" -le "$runs" ]; do
     mkdir -p "$FM_WORK/run-$n"
-    FM_WORK="$FM_WORK/run-$n" FM_MODULES="$modules" timeout 240 python3 -B tools/e2e/wasm_daemon.py || {
+    FM_WORK="$FM_WORK/run-$n" FM_MODULES="$modules" timeout --foreground 240 python3 -B tools/e2e/wasm_daemon.py || {
         # The time limit ends Python before it can stop its daemon.
-        pkill -KILL -f "freemixd serve $FM_WORK" || true
+        end_own "$FM_WORK" freemixd
         fail "wasm daemon run $n of $runs"
     }
     pass "wasm daemon run $n of $runs"

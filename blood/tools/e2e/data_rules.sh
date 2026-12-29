@@ -9,5 +9,5 @@
 need ffmpeg python3
 need_binary freemixd
 need_binary freemix-cli
-timeout 400 python3 -B -u tools/e2e/data_rules.py || fail "data rules"
+timeout --foreground 400 python3 -B -u tools/e2e/data_rules.py || fail "data rules"
 pass "data_rules"

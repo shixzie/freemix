@@ -56,7 +56,7 @@ serve --native-media --allow-capture 2 --patch-output pulse:fm_out --patch-playe
 playing() { [ "$(api "$VIEWER" GET /api/media/status)" = 200 ] && /usr/bin/python3 -c "import json,sys; sys.exit((json.load(open('$FM_WORK/body')).get('patch_output') or {}).get('state') != 'playing')"; }
 until_ok 150 "playing output patch" playing
 sleep 4
-timeout 3 parec --raw --format=float32le --rate=48000 --channels=2 --channel-map=$STEREO --device=fm_out.monitor >"$FM_WORK/out.f32" 2>"$FM_WORK/out.err" || true
+timeout --foreground 3 parec --raw --format=float32le --rate=48000 --channels=2 --channel-map=$STEREO --device=fm_out.monitor >"$FM_WORK/out.f32" 2>"$FM_WORK/out.err" || true
 /usr/bin/python3 -B tools/e2e/sound_levels.py "$FM_WORK/out.f32" 2 "{0: {1000: .1, 600: .1}, 1: {1200: .1, 700: .1}}" 0.5 >"$FM_WORK/said" 2>&1 && ok=1 || { ok=0; keep_sound "$FM_WORK/out.f32"; }
 cat "$FM_WORK/said"
 grep -q '0:.*1000' "$FM_WORK/said" || fail "the output patch plays nothing on a stereo device of PulseAudio"

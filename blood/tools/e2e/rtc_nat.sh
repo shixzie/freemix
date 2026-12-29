@@ -20,7 +20,7 @@ while [ "$n" -le "${FM_RTC_RUNS:-3}" ]; do
     for story in ${FM_RTC_STORIES:-forwarded stun symmetric relay tcp https moved cut loss}; do
         export FM_WORK="$root/$story-$n"
         mkdir -p "$FM_WORK"
-        timeout 200 python3 -B tools/e2e/rtc_nat.py "$story" >"$FM_WORK/out" 2>&1 && code=0 || code=$?
+        timeout --foreground 200 python3 -B tools/e2e/rtc_nat.py "$story" >"$FM_WORK/out" 2>&1 && code=0 || code=$?
         if [ "$n" -eq 1 ] || [ "$code" -ne 0 ]; then cut -c1-500 "$FM_WORK/out"; else grep '^PASS\|NOTE\|info' "$FM_WORK/out"; fi
         [ "$code" -eq 0 ] || { echo "FAIL $story run $n"; exit 1; }
         rm -rf "$FM_WORK"

@@ -69,7 +69,7 @@ rm -rf "$FM_WORK/kernel.deb" "$FM_WORK/root"
 
 # machine PROCESSOR: what the machine said, in $FM_WORK/said
 machine() {
-    timeout "$2" qemu-system-x86_64 -accel tcg,thread=multi -smp 4 -m 4096 -cpu "$1" -kernel "$image" -initrd "$FM_WORK/initrd" \
+    timeout --foreground "$2" qemu-system-x86_64 -accel tcg,thread=multi -smp 4 -m 4096 -cpu "$1" -kernel "$image" -initrd "$FM_WORK/initrd" \
         -append "console=ttyS0 quiet panic=-1 rdinit=/init" -nographic -no-reboot -nic none </dev/null >"$FM_WORK/raw" 2>&1 || true
     tr -d '\r' <"$FM_WORK/raw" | sed -n 's/^.*FM /FM /p' >"$FM_WORK/said"
     grep -q '^FM done' "$FM_WORK/said" || { tail -20 "$FM_WORK/raw"; fail "the machine with $1 did not finish"; }

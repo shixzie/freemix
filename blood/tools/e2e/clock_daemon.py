@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, "tools/e2e")
 import schedule_restart as show
+from program_film import whole_film
 from schedule_restart import check, note, ports
 
 WORK, BIN = os.environ["FM_WORK"], os.environ["FM_BIN"]
@@ -172,8 +173,7 @@ def clocks(bundle):
     d.must("record", "stop", "1")
     told = time.time() - last[3]
     time.sleep(2)
-    files = [f for f in os.listdir(WORK) if f.startswith("run%d" % d.number) and f.endswith(".mkv")]
-    seconds = max(float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", WORK + "/" + f], capture_output=True, text=True).stdout or 0) for f in files)
+    seconds = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", whole_film(d.record)], capture_output=True, text=True).stdout or 0)
     check("the recorder's clock agrees with the length of the finished file", near(last[0] + told, seconds, 0.35), "%.2f s by the clock at the stop, %.2f s in the file" % (last[0] + told, seconds))
     check("and stands when it has stopped", d.clocks()["Tape"][1] != "Running", d.clocks()["Tape"][:3])
 

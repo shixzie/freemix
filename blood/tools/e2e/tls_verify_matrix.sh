@@ -63,19 +63,19 @@ YML
         -f rtsp -rtsp_transport tcp rtsp://127.0.0.1:18554/key 2>/dev/null & FEED=$!
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         sleep 1
-        timeout 5 ffmpeg -nostdin -v error -rtsp_transport tcp -i rtsp://127.0.0.1:18554/key -frames:v 1 -f null - 2>/dev/null && return 0
+        timeout --foreground 5 ffmpeg -nostdin -v error -rtsp_transport tcp -i rtsp://127.0.0.1:18554/key -frames:v 1 -f null - 2>/dev/null && return 0
     done
     fail "the local server did not start: $(grep -m1 ERR server.log)"
 }
 # The way a direct recording opens its source: address and options in a script on stdin.
 pull() { # ffmpeg url
     printf "ffconcat version 1.0\nfile '%s'\noption tls_verify 1\noption ca_file %s\n" "$2" "$S/ca.pem" |
-        timeout 15 "$1" -nostdin -v error -protocol_whitelist pipe,file,rtsps,rtsp,rtp,udp,tcp,tls,rtmps,rtmp,https,http,crypto -safe 0 \
+        timeout --foreground 15 "$1" -nostdin -v error -protocol_whitelist pipe,file,rtsps,rtsp,rtp,udp,tcp,tls,rtmps,rtmp,https,http,crypto -safe 0 \
         -f concat -i pipe:0 -frames:v 5 -f null - > pull.log 2>&1 && echo opened || echo refused
 }
 # The way a stream output publishes.
 push() {
-    timeout 15 "$1" -nostdin -v error -re -f lavfi -i testsrc=size=160x90:rate=25:duration=1 -c:v libx264 -pix_fmt yuv420p \
+    timeout --foreground 15 "$1" -nostdin -v error -re -f lavfi -i testsrc=size=160x90:rate=25:duration=1 -c:v libx264 -pix_fmt yuv420p \
         -tls_verify 1 -ca_file "$S/ca.pem" -f flv "$2" > pull.log 2>&1 && echo opened || echo refused
 }
 trusts() { # ffmpeg way host: the rule of tls_checks.blood

@@ -57,7 +57,7 @@ def bare():
             c.close()
         except (OSError, wire.Gone, TimeoutError): held.append("closed")
     check("a well-known token opens nothing at the control port", held == ["closed", "closed"], held)
-    where = named.search(log)
+    where, keys = named.search(log), {}
     if not where or not os.path.isfile(where.group(1)):
         check("it says where its own tokens are", False, log[-600:])
     else:
@@ -68,9 +68,10 @@ def bare():
         keys = {k: v for k, v in rows.items() if k in ("operator", "viewer", "admin")}
         check("the tokens in it work", ask(keys["operator"]) == 200 and ask(keys["viewer"]) == 200)
         check("they are long and different", len(set(keys.values())) == len(keys) and all(len(v) >= 32 for v in keys.values()))
-        check("their values are not in the log", not [v for v in keys.values() if v in daemon_log.wait(WORK + "/bare.log")])
     child.send_signal(signal.SIGTERM)
     child.wait(20)
+    # The daemon writes its log through a queue: only after its end is it known what does not stand there.
+    if keys: check("their values are not in the log", not [v for v in keys.values() if v in open(WORK + "/bare.log", errors="replace").read()])
 
 
 bare()

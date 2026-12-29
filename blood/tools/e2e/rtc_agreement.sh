@@ -117,7 +117,7 @@ mkdir "$work/home"
 chown nobody:nogroup "$work/home"
 chmod 711 "$work"
 cd "$work"
-timeout -k 3 42 unshare --net --pid --fork --kill-child --mount-proc sh -ec '
+timeout --foreground -k 3 42 unshare --net --pid --fork --kill-child --mount-proc sh -ec '
   ip link set lo up
   ip link add eth0 type dummy
   ip link set dev eth0 addrgenmode none

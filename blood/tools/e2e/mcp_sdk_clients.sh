@@ -33,7 +33,7 @@ done
 KEPT="$FM_WORK/inspector-home"; mkdir "$KEPT"
 inspect() { # ERA NAME WANTED ARGS...
     era=$1 name=$2 want=$3; shift 3
-    HOME="$KEPT" timeout 60 "$D/node" "$D/inspector/node_modules/@modelcontextprotocol/inspector/clients/launcher/build/index.js" \
+    HOME="$KEPT" timeout --foreground 60 "$D/node" "$D/inspector/node_modules/@modelcontextprotocol/inspector/clients/launcher/build/index.js" \
         --cli "$CLI" mcp --control "$CONTROL" -e "FREEMIX_CONTROL_TOKEN=$ADMIN" --protocol-era "$era" "$@" >"$FM_WORK/inspector.out" 2>"$FM_WORK/inspector.err" || true
     grep -qF -- "$want" "$FM_WORK/inspector.out" || { head -c 1500 "$FM_WORK/inspector.out"; head -c 1500 "$FM_WORK/inspector.err"; fail "Inspector $era $name"; }
 }

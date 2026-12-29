@@ -5,4 +5,4 @@ for name in freemixd freemix-cli; do [ -x "$FM_BIN/$name" ] || { echo "FAIL $nam
 web_install chromium chromium
 web_install certutil libnss3-tools
 web_install ffmpeg ffmpeg
-timeout 180 python3 -B tools/e2e/rtc_voice.py
+timeout --foreground 180 python3 -B tools/e2e/rtc_voice.py

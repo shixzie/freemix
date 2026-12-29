@@ -13,7 +13,7 @@ runs="${FORMATS_RUNS:-1}"
 n=1
 while [ "$n" -le "$runs" ]; do
     mkdir -p "$FM_WORK/run-$n"
-    FM_WORK="$FM_WORK/run-$n" timeout 400 python3 -B -u tools/e2e/data_formats.py || fail "data formats run $n"
+    FM_WORK="$FM_WORK/run-$n" timeout --foreground 400 python3 -B -u tools/e2e/data_formats.py || fail "data formats run $n"
     pass "data formats run $n of $runs"
     n=$((n + 1))
 done

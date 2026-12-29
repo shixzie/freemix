@@ -13,7 +13,7 @@ for round in 1 2 3; do
     export FM_ROUND="$FM_WORK/$round"
     mkdir -p "$FM_ROUND/snd" "$FM_ROUND/asound" "$FM_ROUND/realproc"
     # shellcheck disable=SC2016
-    FM_WORK="$FM_ROUND" timeout 200 unshare -m sh -c '
+    FM_WORK="$FM_ROUND" timeout --foreground 200 unshare -m sh -c '
         set -e
         mount --make-rprivate /
         mount --rbind /proc "$FM_ROUND/realproc"

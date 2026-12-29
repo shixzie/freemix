@@ -21,7 +21,7 @@ n=1
 while [ "$n" -le "${FM_SIP_RUNS:-3}" ]; do
     export FM_WORK="$root/door-$n"
     mkdir -p "$FM_WORK"
-    timeout 1100 python3 -B tools/e2e/sip_door.py ${FM_DOOR_STORIES:-} >"$FM_WORK/out" 2>&1 && code=0 || code=$?
+    timeout --foreground 1100 python3 -B tools/e2e/sip_door.py ${FM_DOOR_STORIES:-} >"$FM_WORK/out" 2>&1 && code=0 || code=$?
     if [ "$n" -eq 1 ] || [ "$code" -ne 0 ]; then cut -c1-700 "$FM_WORK/out"; else grep '^PASS\|^info' "$FM_WORK/out"; fi
     [ "$code" -eq 0 ] || { for f in "$FM_WORK"/*.log "$FM_WORK"/logs/*.log; do echo "--- $f"; tail -n 12 "$f" | cut -c1-260; done; echo "FAIL sip_door run $n"; exit 1; }
     rm -rf "$FM_WORK"

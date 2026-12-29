@@ -7,9 +7,9 @@ need python3
 need_binary freemixd
 need_binary freemix-cli
 [ -s tools/e2e/wasm/cutter.wasm ] || fail "tools/e2e/wasm/cutter.wasm is missing"
-FM_MODULES="$PWD/tools/e2e/wasm" timeout 240 python3 -B tools/e2e/script_pages_daemon.py || {
+FM_MODULES="$PWD/tools/e2e/wasm" timeout --foreground 240 python3 -B tools/e2e/script_pages_daemon.py || {
     # The time limit ends Python before it can stop its daemon.
-    pkill -KILL -f "freemixd serve $FM_WORK" || true
+    end_own "$FM_WORK" freemixd
     fail "script_pages_daemon: see above"
 }
 pass "script_pages_daemon"

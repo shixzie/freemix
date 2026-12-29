@@ -63,7 +63,7 @@ for d in proc sys dev; do \$B mount --rbind /\$d /r/\$d; done
 X
 chmod +x "$I/init"
 (cd "$I" && find . | cpio -o -H newc 2>/dev/null | gzip -1) >"$FM_WORK/initrd"
-timeout 800 qemu-system-x86_64 -M q35 -cpu max -accel tcg,thread=multi -smp 4 -m 6144 -nographic -no-reboot -nodefaults -serial stdio \
+timeout --foreground 800 qemu-system-x86_64 -M q35 -cpu max -accel tcg,thread=multi -smp 4 -m 6144 -nographic -no-reboot -nodefaults -serial stdio \
     -kernel "$K/boot/vmlinuz-$V" -initrd "$FM_WORK/initrd" -append "console=ttyS0 quiet panic=-1" \
     -virtfs local,path=/,mount_tag=root,security_model=none,readonly=on,multidevs=remap </dev/null 2>&1 | tr -d '\r' | tee "$FM_WORK/console"
 grep -q '^PASS mtc_kernel' "$FM_WORK/console" || fail "the emulated machine did not pass"

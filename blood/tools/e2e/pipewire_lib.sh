@@ -11,6 +11,7 @@ stop_all() {
     for p in $PIDS; do kill "$p" 2>/dev/null || true; done
     sleep 0.3
     for p in $PIDS; do kill -KILL "$p" 2>/dev/null || true; done
+    end_own "$FM_WORK" freemixd ffmpeg
     give_back
     exit "$code"
 }
@@ -47,7 +48,7 @@ start_pipewire() {
     # The session manager keeps the default output in this object. Before it exists, `pactl set-default-sink` is "Not supported".
     # Ten seconds by the clock: one pw-cli can take half a second.
     end=$(($(date +%s) + 10))
-    until timeout 5 pw-cli ls Metadata 2>/dev/null | grep -q 'metadata.name = "default"'; do
+    until timeout --foreground 5 pw-cli ls Metadata 2>/dev/null | grep -q 'metadata.name = "default"'; do
         [ "$(date +%s)" -lt "$end" ] || until_ok 1 "session manager that keeps a default output" false
         sleep 0.1
     done
@@ -77,7 +78,7 @@ start_session() {
 
 run_for() { # SECONDS NAME ARGS...: raw output in NAME.raw, words in NAME.err
     secs=$1; name=$2; shift 2
-    CODE=0; timeout "$secs" "$DESK" "$@" >"$FM_WORK/$name.raw" 2>"$FM_WORK/$name.err" || CODE=$?
+    CODE=0; timeout --foreground "$secs" "$DESK" "$@" >"$FM_WORK/$name.raw" 2>"$FM_WORK/$name.err" || CODE=$?
 }
 
 # Red, green, blue and grey quarters, with one white pixel at 40,30.

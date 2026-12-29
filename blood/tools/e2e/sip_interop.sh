@@ -19,7 +19,7 @@ n=1
 while [ "$n" -le "${FM_SIP_RUNS:-3}" ]; do
     export FM_WORK="$root/sip-$n"
     mkdir -p "$FM_WORK"
-    timeout 800 python3 -B tools/e2e/sip_interop.py ${FM_SIP_STORIES:-} >"$FM_WORK/out" 2>&1 && code=0 || code=$?
+    timeout --foreground 800 python3 -B tools/e2e/sip_interop.py ${FM_SIP_STORIES:-} >"$FM_WORK/out" 2>&1 && code=0 || code=$?
     if [ "$n" -eq 1 ] || [ "$code" -ne 0 ]; then cut -c1-900 "$FM_WORK/out"; else grep '^PASS\|^info' "$FM_WORK/out"; fi
     [ "$code" -eq 0 ] || { echo "FAIL sip_interop run $n"; exit 1; }
     rm -rf "$FM_WORK"

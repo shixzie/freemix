@@ -51,7 +51,7 @@ echo END
 I
 (cd "$SHARE" && exec python3 -m http.server "$PORT" --bind 127.0.0.1 >/dev/null 2>&1) &
 trap 'kill %1 2>/dev/null || true' EXIT
-timeout 780 qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 4096 -display none -monitor none -no-reboot \
+timeout --foreground 780 qemu-system-x86_64 -enable-kvm -cpu host -smp 4 -m 4096 -display none -monitor none -no-reboot \
     -serial "file:$FM_WORK/console" -serial "file:$FM_WORK/report" -drive "file=$FM_WORK/disk,if=virtio" -nic user,model=virtio-net-pci \
     -smbios "type=1,serial=ds=nocloud;s=$FROM/" </dev/null || true
 tr -d '\r' <"$FM_WORK/report" >"$FM_WORK/said"

@@ -10,6 +10,11 @@
 #   graphical session), cores32 (32 cores; with fewer the script may say "NO VERDICT: why" and end with 75, which is no pass),
 #   chromium, vulkan (a driver), root (many older rows leave it out; their scripts say it). May be left out. A script that misses
 #   something prints "NEEDS what" and ends with 77.
+#   network  it fetches from outside, and only with FM_NETWORK=1: never on a machine that others use for proofs. Four may (test_ci.py).
+#   changes:X  it changes the machine outside its work folder, and puts it back when it ends, also when it fails: tmp (a folder in /tmp,
+#   which another user must reach or whose path must be short), hosts (/etc/hosts), roots (the certificate authorities), etc (another
+#   file in /etc), user (an account), address (on the loopback interface), module (of the kernel), netns (named networks), disk (loop
+#   devices), cgroup. tools/ci/outside.py finds them, and no other script may change anything there.
 # script: a name in this directory, and its arguments if it has several modes.
 #script	executables	packages	seconds	features	area	kind	needs
 capture_node_smoke.sh	freemix-capture-node	-	30	IN-012	capture-node	check	-
@@ -338,10 +343,5 @@ schedule_cues_media.sh	freemixd,freemix-cli	-	150	RC-017	schedule	check	quiet
 web_room_bar.sh	freemixd,freemix-cli,freemix-web-probe	chromium	150	SW-004,RC-007	web	check	chromium
 script_log_slow.sh	freemixd,freemix-cli	gcc	900	RC-010	scripts	check	-
 settings_exchange.sh	freemix-cli	-	900	RC-013	persistence	check	-
-#   network  it fetches from outside, and only with FM_NETWORK=1: never on a machine that others use for proofs. Four may (test_ci.py).
-#   changes:X  it changes the machine outside its work folder, and puts it back when it ends, also when it fails: tmp (a folder in /tmp,
-#   which another user must reach or whose path must be short), hosts (/etc/hosts), roots (the certificate authorities), etc (another
-#   file in /etc), user (an account), address (on the loopback interface), module (of the kernel), netns (named networks), disk (loop
-#   devices), cgroup. tools/ci/outside.py finds them, and no other script may change anything there.
 silent_stream.sh	freemixd,freemix-cli	peer:mediamtx	900	IN-015,IN-017	network-inputs	check	-
 hdr_switch_daemon.sh	freemixd,freemix-cli	-	900	IN-004	playback	check	quiet

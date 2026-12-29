@@ -13,6 +13,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -834,6 +835,9 @@ class ProgramFilm(unittest.TestCase):
 
     def session(self, name, began, *rows):
         """`rows`: file, recorder, take, why it ended"""
+        for row in rows:
+            os.makedirs(os.path.dirname(os.path.join(self.dir, row[0])), exist_ok=True)
+            open(os.path.join(self.dir, row[0]), "w").close()
         files = [dict(file=file, role={"Program": {"recorder": recorder}}, take=take, part=1, reason=reason) for file, recorder, take, reason in rows]
         with open(os.path.join(self.dir, "freemix-session-%s.json" % name), "w", encoding="utf-8") as out:
             out.write(json.dumps(dict(start_unix_ms=began, files=files)))
@@ -855,6 +859,37 @@ class ProgramFilm(unittest.TestCase):
         self.assertEqual((self.parts("a.mp4"), self.parts("a-002.mp4")), (["a.mp4"], ["a-002.mp4"]))
         self.session("2", 2, ("b.mp4", 1, 7, "disk_full"), ("spare/b-part002.mp4", 1, 7, "stopped"))
         self.assertEqual(self.parts("b.mp4"), ["b.mp4", "b-part002.mp4"])
+
+    def test_an_encoder_that_ended_does_not_end_the_film(self):
+        """iso_session.blood: match_file_ends closes the file with the encoder's own reason before session_ended can say next_file, and
+        SessionLog.found makes recording_gap of a next_file whose file has holes."""
+        for why in ("ffmpeg_exited", "fell_behind", "recording_gap"):
+            self.session("1", 1, ("air.mkv", 1, 1, why), ("air-002.mkv", 1, 2, "stopped"))
+            self.assertEqual(self.parts("air.mkv"), ["air.mkv", "air-002.mkv"], why)
+            with self.assertRaisesRegex(SystemExit, "FAIL .* air.mkv, air-002.mkv"):
+                self.film.whole_film(os.path.join(self.dir, "air.mkv"))
+
+    def test_the_manifest_of_a_daemon_whose_encoders_were_stopped_and_killed(self):
+        """program_film.session.json is what the daemon wrote in recorder_late.sh: the first encoder was stopped, the second one killed."""
+        shutil.copy(os.path.join(TREE, "tools/ci/program_film.session.json"), os.path.join(self.dir, "freemix-session-1.json"))
+        three = ["run1.mp4", "run1-002.mp4", "run1-003.mp4"]
+        for name in [*three, "second1.mp4"]:
+            open(os.path.join(self.dir, name), "w").close()
+        for name in three:
+            self.assertEqual(self.parts(name), three)
+        self.assertEqual(self.film.film_fault(os.path.join(self.dir, "second1.mp4")), "")
+
+    def test_a_single_file_that_was_not_stopped_lacks_a_part(self):
+        for why, wrong in (("recording_gap", True), ("next_file", True), ("ffmpeg_exited", True), ("stopped", False), ("interrupted", False), (None, False)):
+            self.session("1", 1, ("air.mkv", 1, 1, why))
+            self.assertEqual(bool(self.film.film_fault(os.path.join(self.dir, "air.mkv"))), wrong, why)
+
+    def test_the_order_is_that_of_the_takes_and_a_file_that_is_gone_is_a_failure(self):
+        self.session("1", 1, ("air-002.mkv", 1, 2, "stopped"), ("air.mkv", 1, 1, "next_file"))
+        self.assertEqual(self.parts("air.mkv"), ["air.mkv", "air-002.mkv"])
+        os.remove(os.path.join(self.dir, "air-002.mkv"))
+        with self.assertRaisesRegex(SystemExit, "FAIL .* names air-002.mkv, which is not there"):
+            self.parts("air.mkv")
 
     def test_the_newest_session_with_that_name_counts_and_none_is_a_failure(self):
         self.session("1", 1, ("a.mp4", 1, 1, "next_file"), ("a-002.mp4", 1, 2, "stopped"))
@@ -933,6 +968,7 @@ class OutsideChanges(unittest.TestCase):
 
     def test_a_clean_up_also_runs_after_a_failure_and_when_stopped(self):
         self.assertEqual(outside.unfinished(TREE), [])
+        traps = "trap 'kill $pids' EXIT\ntrap 'exit 143' TERM\n"
         with tempfile.TemporaryDirectory() as root:
             os.makedirs(root + "/tools/e2e")
             for body, wrong in (("trap 'code=$?; (exit $code); finish' EXIT\ntrap 'exit 143' TERM\n", 1), ("trap 'code=$?; set +e; (exit $code); finish' EXIT\ntrap 'exit 143' TERM\n", 0),
@@ -940,16 +976,39 @@ class OutsideChanges(unittest.TestCase):
                                 ('fail "no picture (exit $CODE)"\n', 0),
                                 ("trap give_back EXIT\nborrow_module uhid\n", 1), ("trap give_back EXIT\ntrap 'exit 143' TERM\nborrow_module uhid\n", 0),
                                 ("trap - EXIT INT TERM\ntrap give_back EXIT\nborrow_module uhid\n", 1),
-                                ("trap 'kill $pids' EXIT\n", 1), ("trap 'kill $pids' EXIT\ntrap 'exit 143' TERM\n", 0)):
+                                ("trap 'kill $pids' EXIT\n", 1), ("trap 'kill $pids' EXIT\ntrap 'exit 143' TERM\n", 0),
+                                (traps + "FM=1 timeout 40 python3 x.py >o 2>&1 || {\n", 1), (traps + "timeout -k 5 40 python3 x.py\n", 1), (traps + "A=$(timeout 4 x)\n", 1),
+                                (traps + "FM=1 timeout --foreground 40 python3 x.py >o 2>&1 || {\n", 0), (traps + "timeout 40 python3 x.py >o 2>&1 &\n", 0),
+                                (traps + "exec timeout 40 python3 x.py\n", 0), ("timeout 40 python3 x.py\n", 0)):
                 with open(root + "/tools/e2e/x.sh", "w", encoding="utf-8") as file:
                     file.write(body)
                 self.assertEqual(len(outside.unfinished(root)), wrong, body)
+
+    @unittest.skipUnless(shutil.which("timeout"), "no timeout here")
+    def test_a_stopped_script_gives_back_while_its_program_runs(self):
+        """What run_all.py does to a script that runs too long. The 60 s are for a busy machine; nothing is judged by them but a script that never ends."""
+        with tempfile.TemporaryDirectory() as work:
+            with open(work + "/x.sh", "w", encoding="utf-8") as file:
+                file.write('. tools/e2e/lib.sh\ngive_back() { rm "$FM_WORK/taken"; }\n: >"$FM_WORK/taken"\ntimeout --foreground 200 sh -c \': >"$FM_WORK/up"; exec sleep 200\'\n')
+            script = subprocess.Popen(["sh", work + "/x.sh"], cwd=TREE, env=dict(os.environ, FM_WORK=work, FM_BIN=work), start_new_session=True)
+            try:
+                while not os.path.exists(work + "/up"):
+                    self.assertIsNone(script.poll())
+                    time.sleep(0.05)
+                os.killpg(script.pid, signal.SIGTERM)
+                self.assertEqual(script.wait(60), 143)
+            finally:
+                try:
+                    os.killpg(script.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            self.assertFalse(os.path.exists(work + "/taken"))
 
     def test_a_script_ends_only_programs_of_its_own_run(self):
         with tempfile.TemporaryDirectory() as root:
             os.makedirs(root + "/tools/e2e")
             for body, wrong in (('pkill -KILL -f "$FM_BIN/freemixd" 2>/dev/null || true\n', 1), ("killall freemixd\n", 1), ("x || { pkill -x freemixd; }\n", 1),
-                                ('pkill -KILL -f "$FM_BIN/freemixd serve $FM_WORK" || true\n', 0), ('pkill -u "$WHO" -x pipewire\n', 0), ("box pkill -TERM -x freemixd\n", 0), ("command -v pkill >/dev/null || exit 77\n", 0)):
+                                ('pkill -KILL -f "$FM_BIN/freemixd serve $FM_WORK" || true\n', 1), ('pkill -KILL -f "$FM_WORK/x" || true\n', 0), ('pkill -u "$WHO" -x pipewire\n', 0), ("box pkill -TERM -x freemixd\n", 0), ("command -v pkill >/dev/null || exit 77\n", 0)):
                 with open(root + "/tools/e2e/x.sh", "w", encoding="utf-8") as file:
                     file.write(body)
                 self.assertEqual(len(outside.unfinished(root)), wrong, body)

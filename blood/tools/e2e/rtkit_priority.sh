@@ -31,7 +31,7 @@ borrow_user fm-rtkit --system --no-create-home --user-group
 USERID=$(id -u fm-rtkit); GROUPID=$(id -g fm-rtkit)
 export DBUS_SYSTEM_BUS_ADDRESS="unix:path=$OPEN/bus"
 as_user() { setpriv --reuid $USERID --regid $GROUPID --clear-groups --inh-caps=-all --bounding-set=-all env HOME=/nonexistent "$@"; }
-asks() { as_user timeout 10 "$OPEN/freemix-desktop" priority; }
+asks() { as_user timeout --foreground 10 "$OPEN/freemix-desktop" priority; }
 bus_conf() { # RULES
     echo "<busconfig><type>system</type><listen>unix:path=$OPEN/bus</listen><auth>EXTERNAL</auth>$1<policy context=\"default\"><allow user=\"*\"/><allow send_destination=\"*\"/><allow receive_sender=\"*\"/><allow own=\"*\"/></policy></busconfig>" >"$OPEN/bus.conf"
 }
@@ -73,7 +73,7 @@ chmod 755 "$FM_WORK"/.. "$FM_WORK" "$XDG_RUNTIME_DIR" 2>/dev/null || true
 ln -s "$XDG_RUNTIME_DIR" "$OPEN/run" 2>/dev/null || true
 hears() { # NAME: captures for four seconds; the kernel's word on the thread is in POLICY
     # The user may not enter this folder, so the socket is opened up through a bridge.
-    as_user env PIPEWIRE_REMOTE="$OPEN/pw" timeout 5 "$OPEN/freemix-desktop" capture fm_kit.monitor 2 3>"$OPEN/sound" 2>"$OPEN/said" & JOB=$!
+    as_user env PIPEWIRE_REMOTE="$OPEN/pw" timeout --foreground 5 "$OPEN/freemix-desktop" capture fm_kit.monitor 2 3>"$OPEN/sound" 2>"$OPEN/said" & JOB=$!
     sleep 4; P=$(pgrep -n -f "^$OPEN/freemix-desktop capture" || true); POLICY=$([ -z "$P" ] || chrt -p "$P" | head -n 1); wait "$JOB" 2>/dev/null || true
     echo "   $1: $(grep priority "$OPEN/said" | tr '\n' ' '); kernel: $POLICY; $(wc -c <"$OPEN/sound") bytes"
     [ "$(wc -c <"$OPEN/sound")" -gt 384000 ] || { cat "$OPEN/said"; fail "no sound for the ordinary user"; }

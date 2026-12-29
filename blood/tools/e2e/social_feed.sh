@@ -23,7 +23,7 @@ restore() {
     code=$?
     trap - EXIT INT TERM
     pkill -KILL -f "$SHARED/ircd.conf" 2>/dev/null || true
-    pkill -KILL -f "$FM_BIN/freemixd serve $FM_WORK" 2>/dev/null || true
+    end_own "$FM_WORK" freemixd
     give_back
     cat "$FM_WORK/hosts.kept" >/etc/hosts
     cat "$FM_WORK/roots.kept" >"$ROOTS"
@@ -68,7 +68,7 @@ runs="${1:-3}"
 n=1
 while [ "$n" -le "$runs" ]; do
     mkdir -p "$FM_WORK/run-$n"
-    FM_WORK="$FM_WORK/run-$n" timeout 200 /usr/bin/python3 -B tools/e2e/social_feed.py || { tail -15 "$SHARED/ircd.log"; fail "social feed run $n"; }
+    FM_WORK="$FM_WORK/run-$n" timeout --foreground 200 /usr/bin/python3 -B tools/e2e/social_feed.py || { tail -15 "$SHARED/ircd.log"; fail "social feed run $n"; }
     pass "social feed run $n of $runs"
     n=$((n + 1))
 done

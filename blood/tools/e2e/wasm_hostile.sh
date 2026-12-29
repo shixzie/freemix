@@ -8,7 +8,7 @@ need python3
 need_binary freemixd
 need_binary freemix-cli
 code=0
-FM_MODULES="$PWD/tools/e2e/wasm" timeout 280 python3 -B tools/e2e/wasm_hostile.py || code=$?
+FM_MODULES="$PWD/tools/e2e/wasm" timeout --foreground 280 python3 -B tools/e2e/wasm_hostile.py || code=$?
 [ "$code" -ne 75 ] || exit 75
 [ "$code" -eq 0 ] || fail "wasm_hostile: see above"
 pass "wasm_hostile"

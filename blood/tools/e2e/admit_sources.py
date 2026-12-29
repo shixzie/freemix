@@ -1,5 +1,7 @@
 """The runs behind admit_sources.sh. Linux only."""
 import json, os, random, re, secrets, shutil, signal, socket, subprocess, sys, time, urllib.error, urllib.request
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # started with -I or -P
+from program_film import film_parts
 
 BIN, WORK, MODE = sys.argv[1:4]
 FPS, W, H, BITS = 30, 320, 180, 20
@@ -307,8 +309,7 @@ def show():
     need(not [n for n, d in seen.items() if PLANTED.encode() in d], "the passphrase of a login is in none of them", [n for n, d in seen.items() if PLANTED.encode() in d])
     need(b"srt://" not in seen["sources for OPERATOR"] and b"srt://" in seen["sources for ADMIN"], "only the Admin sees an address in the list", [seen["sources for OPERATOR"][:700], seen["sources for ADMIN"][:900]])
     # ---- the recording
-    files = sorted(f for f in os.listdir(WORK + "/rec") if f.endswith(".mp4"))
-    counts = [c for f in files for c in read_counts(WORK + "/rec/" + f)]
+    counts = [c for f in film_parts(WORK + "/rec/take%d.mp4" % st.starts) for c in read_counts(f)]
     judge(counts, marks)
     # ---- restart
     st.stop()

@@ -18,6 +18,6 @@ SLOW_ROOT="$slow/work" SLOW_SEE="$slow/work" SLOW_GATE="$slow/gate" SLOW_LOG="$s
     LD_PRELOAD="$slow/slow_disk.so" exec "$programs/freemixd" "\$@"
 EOF
 chmod +x "$slow/bin/freemixd"
-FM_WORK="$slow/work" FM_BIN="$slow/bin" FM_MODULES="$PWD/tools/e2e/wasm" timeout 120 python3 -B tools/e2e/script_log_slow.py ||
+FM_WORK="$slow/work" FM_BIN="$slow/bin" FM_MODULES="$PWD/tools/e2e/wasm" timeout --foreground 120 python3 -B tools/e2e/script_log_slow.py ||
     fail "script_log_slow: see above"
 pass "script_log_slow"

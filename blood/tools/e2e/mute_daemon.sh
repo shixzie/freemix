@@ -21,7 +21,7 @@ pactl load-module module-null-sink sink_name=fm_other channels=2 channel_map=$ST
 pactl set-default-sink fm_other
 PACAT=$(readlink -f "$(command -v pacat)"); export PACAT
 export PYTHONPATH=tools/e2e
-timeout "${MUTE_LIMIT:-900}" /usr/bin/python3 -B tools/e2e/mute_daemon.py "${MUTES:-200}" "${MUTE_SEED:-1}" || {
+timeout --foreground "${MUTE_LIMIT:-900}" /usr/bin/python3 -B tools/e2e/mute_daemon.py "${MUTES:-200}" "${MUTE_SEED:-1}" || {
     end_own "$FM_WORK" freemixd; pkill -KILL -f "$FM_WORK/.*\.profile" 2>/dev/null || true
     kept="$FM_BIN/mute_daemon.failed"; rm -rf "$kept"; mkdir -p "$kept"
     for f in "$FM_WORK"/*.mkv "$FM_WORK/away.ts" "$FM_WORK/aux.f32" "$FM_WORK/wire.opus"; do [ ! -f "$f" ] || cp -p "$f" "$kept/" || true; done

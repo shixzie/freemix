@@ -6,5 +6,5 @@
 need python3 ffmpeg
 need_binary freemixd
 need_binary freemix-cli
-timeout 420 python3 -B tools/e2e/schedule_cues_media.py || fail "schedule_cues_media: see above"
+timeout --foreground 420 python3 -B tools/e2e/schedule_cues_media.py || fail "schedule_cues_media: see above"
 pass "schedule_cues_media"

@@ -138,7 +138,7 @@ def run(codec, linear):
     for name in ("program", "fill", "key", "iso", "clip"):
         try:
             path = "%s/%s.mp4" % (d, name)
-            good &= judge(whole_film(path) if name == "program" else path, linear, name == "clip")
+            good &= judge(whole_film(path) if name in ("program", "iso") else path, linear, name == "clip")
         except (subprocess.SubprocessError, ValueError, KeyError, StopIteration) as error:
             print("  failed reading", name, error)
             good = False

@@ -4,5 +4,5 @@
 . tools/e2e/lib.sh
 need python3
 need_binary freemixd
-timeout 200 python3 -B tools/e2e/plain_places.py || fail "plain_places"
+timeout --foreground 200 python3 -B tools/e2e/plain_places.py || fail "plain_places"
 pass "plain_places"

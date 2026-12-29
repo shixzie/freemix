@@ -72,6 +72,9 @@ give_back() {
     for one in $BORROWED_MODULES; do modprobe -r "$one" 2>/dev/null || true; done
     BORROWED_USERS="" BORROWED_ADDRESSES="" BORROWED_MODULES="" BORROWED_DISKS=""
 }
+# A script with a trap for its clean-up writes `timeout --foreground`. Without it timeout makes a process group of its own: the signal that stops
+# the script does not reach the program, the shell waits for that before it runs the trap, and run_all.py kills it 15 seconds later. With it
+# timeout ends, at its limit, only the program itself, and what that has started is ended by end_own in the trap.
 # end_own FOLDER PROGRAM...: ends the programs of these names that this run started, and never those of another run beside it: FOLDER, the work
 # folder, is in their arguments or in their environment. The name of a program alone, even with $FM_BIN before it, is shared by all runs.
 end_own() {

@@ -264,9 +264,12 @@ def recorded(daemon):
     # The file can be read while it still grows, and is short then.
     until("the end of the encoder", lambda: not below(daemon.p.pid) - others, 30)
 
+    films = glob.glob(daemon.dir + "/rec/*.mp4")
+    check(films, "a recording in the folder", os.listdir(daemon.dir))
+
     def whole():
         done = subprocess.run(["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v", "-show_entries", "stream=nb_read_packets,duration", "-of", "json",
-                               whole_film(glob.glob(daemon.dir + "/rec/*.mp4")[0])], capture_output=True, text=True)
+                               whole_film(films[0])], capture_output=True, text=True)
         return done.returncode == 0 and not done.stderr.strip() and json.loads(done.stdout)["streams"][0]
     movie = until("a whole recording", whole, 30)
     check(abs(float(movie["duration"]) - seconds) < 1.5, "the length of the recording", movie, seconds)

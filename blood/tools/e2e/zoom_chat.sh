@@ -12,7 +12,7 @@ runs="${1:-3}"
 n=1
 while [ "$n" -le "$runs" ]; do
     mkdir -p "$FM_WORK/run-$n"
-    FM_WORK="$FM_WORK/run-$n" timeout 200 python3 -B tools/e2e/zoom_chat.py || fail "zoom chat run $n"
+    FM_WORK="$FM_WORK/run-$n" timeout --foreground 200 python3 -B tools/e2e/zoom_chat.py || fail "zoom chat run $n"
     pass "zoom chat run $n of $runs"
     n=$((n + 1))
 done

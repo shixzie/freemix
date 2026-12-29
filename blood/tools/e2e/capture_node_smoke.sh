@@ -16,7 +16,7 @@ pass "an unknown command exits 2"
 if [ "$(uname -s)" = Linux ]; then
     # WebKit exists only on macOS. The helper argument must end at once.
     code=0
-    timeout 10 "$NODE" --freemix-browser-protocol=1 >/dev/null 2>"$FM_WORK/helper.txt" </dev/null || code=$?
+    timeout --foreground 10 "$NODE" --freemix-browser-protocol=1 >/dev/null 2>"$FM_WORK/helper.txt" </dev/null || code=$?
     [ "$code" -eq 2 ] || fail "the browser helper is refused off macOS (got $code)"
     pass "the browser helper is refused off macOS"
 fi
