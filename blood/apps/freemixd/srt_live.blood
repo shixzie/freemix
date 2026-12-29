@@ -296,8 +296,10 @@ priv fn srt_open(mut r: SrtReader) -> bool {
         r.pace.begun = true
         return true
     }
-    if srt_waiting(r) > SRT_BUFFER_FRAMES {
-        while srt_waiting(r) > SRT_BUFFER_FRAMES { srt_drop_tick(mut r) }
+    // Never fewer than it then waits for, or it would wait for ever.
+    let most = std.num.max<u64>(SRT_BUFFER_FRAMES, r.reserve)
+    if srt_waiting(r) > most {
+        while srt_waiting(r) > most { srt_drop_tick(mut r) }
         r.pace.opening.ran_over()
     }
     if r.pace.opening.passes(pace_fifth(r.plan.canvas.rate)) {
