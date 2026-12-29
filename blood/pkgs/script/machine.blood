@@ -174,7 +174,7 @@ pub fn Program.accepts(program: Program, suspended: Suspended, limits: Limits) -
             .Str(text) => {
                 if text.len() > limits.string_bytes.to_u64() { return false }
             }
-            .Int(_) | .Bool(_) => {}
+            .Int(_) | .Bool(_) | .InputId(_) => {}
         }
         i += 1u64
     }
