@@ -82,12 +82,14 @@ test "lighting learn: the desk's gesture reaches the writer with the control's p
     assert plan.ports[1].desks[0].row == (1u64, 0u64)
     let peer = std.sys.SocketAddr.localhost(6_465)
     provide { std.sys.Stdio.Capture, LightingQueue.Live } {
-        // The coarse channel 4 moves first, then the fine one that the file names.
-        for i in 0..3u64 {
-            let slots: Vec<u8> = [0, 0, 0, if i > 0 { 5 } else { 0 }, 0, 0, 0, 0, if i > 1 { 6 } else { 0 }, 0]
+        // A still second. Then the coarse channel 4 moves, then the fine one that the file names, and nothing else.
+        let i: u64 = 0
+        for at in [10u64, 1_010, 1_020, 1_030, 1_280] {
+            let slots: Vec<u8> = [0, 0, 0, if i > 1 { 5 } else { 0 }, 0, 0, 0, 0, if i > 2 { 6 } else { 0 }, 0]
             let packet = freemix.network.ArtDmx { sequence: (i + 1).to_u8(), physical: 0, levels: freemix.network.DmxLevels { universe: 21, slots: move slots } }
-            assert lighting_datagram(mut plan.ports[1], peer, packet.encode()?, 10 * (i + 1))
-            let _ = lighting_controls(mut plan.ports, 10 * (i + 1))
+            assert lighting_datagram(mut plan.ports[1], peer, packet.encode()?, at)
+            let _ = lighting_controls(mut plan.ports, at)
+            i += 1
         }
         LightingQueue.close()
         assert LightingQueue.to_save() == [LightingLearned { port: 1, row: 0, control: 1, universe: 21, coarse: 4 }].to_vec()

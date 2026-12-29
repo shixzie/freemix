@@ -31,7 +31,7 @@ pub enum LightingEvent {
     Ambiguous { index: u64 }
     /// The named fine channel moved first, or another one than it moved second.
     WrongFine { index: u64 }
-    /// The control waits for a still desk, and the desk keeps moving. `channel` moved last.
+    /// The control waits for a still desk, and channels that no control has keep moving. `channel` moved last.
     KeepsMoving { index: u64, channel: u64 }
     Change { index: u64, previous: u16, value: u16, top: u16 }
 }
@@ -57,26 +57,35 @@ pub enum LightingHandover {
     Rank
 }
 
-/// So long no channel may change before a control is armed again.
+/// So long no free channel may change before a control is armed.
 priv const LIGHTING_STILL_MS: u64 = 1_000
 /// A desk that is not still after so long has more running than one ride.
 priv const LIGHTING_RESTLESS_MS: u64 = 3_000
+/// So long a candidate must stay the only one that moves.
+priv const LIGHTING_ALONE_MS: u64 = 250
 
-/// A control whose gesture taught nothing waits here until the desk is still. Else the end of a ride of several
-/// faders would teach the one that happens to move last.
+/// A control waits here until the desk is still, before every arming. Else the rest of a ride of several faders
+/// would teach the one that happens to move last.
 priv struct LightingRest {
-    waits: bool = false
     began_ms: u64 = 0
     moved_ms: u64 = 0
-    /// The whole universe, with the channels of the other controls. Empty after a change of the source.
+    /// Empty before the first look and after a change of the source.
     slots: Vec<u8> = []
     told: bool = false
+}
+
+/// What a gesture taught, before it is taken: in a ride of several faders one may be the first by a packet.
+priv struct LightingCandidate {
+    binding: DmxBinding
+    since_ms: u64
+    slots: Vec<u8>
 }
 
 priv struct LightingWatch {
     width: DmxWidth
     binding: Option<DmxBinding> = .None
     gesture: Option<DmxLearn> = .None
+    candidate: Option<LightingCandidate> = .None
     rest: LightingRest = LightingRest {}
     previous: Option<u16> = .None
 }
@@ -140,6 +149,7 @@ priv fn select_lighting(mut r: LightingReceiver, source: Option<LightingSource>,
     for watch in mut r.watches {
         watch.previous = .None
         watch.gesture = .None
+        watch.candidate = .None
         // The new desk must be still for the whole time.
         watch.rest.slots.clear()
     }
@@ -188,51 +198,65 @@ pub fn LightingReceiver.offer(mut r: LightingReceiver, packet: LightingPacket, n
     }
 }
 
-/// Looks whether the desk moves. The event is told once for each wait.
-priv fn lighting_rest(mut w: LightingWatch, whole: DmxLevels, index: u64, now_ms: u64) -> Option<LightingEvent> {
+/// The last channel that has another level now, but for these two. Zero if there is none.
+priv fn lighting_moved(old: [u8], now: [u8], coarse: u64, fine: u64) -> u64 {
     let moved: u64 = 0
-    let same_size = w.rest.slots.len() == whole.slots.len()
-    if same_size {
-        for i in 0..whole.slots.len() { if whole.slots[i] != w.rest.slots[i] { moved = i + 1 } }
-        if moved == 0 { return .None }
-    }
-    w.rest.slots = whole.slots.clone()
+    for i in 0..now.len { if now[i] != old[i] && i + 1 != coarse && i + 1 != fine { moved = i + 1 } }
+    moved
+}
+
+priv fn lighting_fine(width: DmxWidth) -> u64 { if width is .Sixteen(slot) { slot } else { 0 } }
+
+/// Looks whether the desk moves. The event is told once for each wait.
+priv fn lighting_rest(mut w: LightingWatch, now: DmxLevels, index: u64, now_ms: u64) -> Option<LightingEvent> {
+    if w.rest.slots.is_empty() { w.rest.began_ms = now_ms }
+    let same_size = w.rest.slots.len() == now.slots.len()
+    let moved: u64 = if same_size { lighting_moved(w.rest.slots, now.slots, 0, lighting_fine(w.width)) } else { 0 }
+    if same_size && moved == 0 { return .None }
+    w.rest.slots = now.slots.clone()
     w.rest.moved_ms = now_ms
     if moved == 0 || w.rest.told || now_ms - w.rest.began_ms < LIGHTING_RESTLESS_MS { return .None }
     w.rest.told = true
     .Some(.KeepsMoving { index, channel: moved })
 }
 
-/// `frame` is without the channels of the other controls, `whole` with them.
-priv fn lighting_learn(mut w: LightingWatch, frame: Option<DmxLevels>, whole: Option<DmxLevels>, index: u64, now_ms: u64)
+/// The candidate itself may move on.
+priv fn lighting_confirm(mut w: LightingWatch, move held: LightingCandidate, now: DmxLevels, index: u64, now_ms: u64)
     -> Option<LightingEvent> {
-    let .Some(all) = whole else { return .None }
-    if w.rest.waits {
-        let event = lighting_rest(mut w, all, index, now_ms)
-        if now_ms - w.rest.moved_ms < LIGHTING_STILL_MS { return event }
-        w.rest.waits = false
+    if held.slots.len() != now.slots.len() { return .None }
+    let coarse = held.binding.coarse
+    if lighting_moved(held.slots, now.slots, coarse, lighting_fine(w.width)) > 0 { return .Some(.Ambiguous { index }) }
+    if now_ms - held.since_ms < LIGHTING_ALONE_MS {
+        w.candidate = .Some(move held)
+        return .None
     }
+    w.binding = .Some(held.binding)
+    w.previous = held.binding.read(.Some(now.clone()))
+    .Some(.Learned { index, coarse })
+}
+
+/// `frame` is without the channels of the other controls.
+priv fn lighting_learn(mut w: LightingWatch, frame: Option<DmxLevels>, index: u64, now_ms: u64) -> Option<LightingEvent> {
+    let .Some(levels) = frame else { return .None }
+    if w.candidate.take() is .Some(held) { return lighting_confirm(mut w, move held, levels, index, now_ms) }
     if w.gesture.take() is .Some(arm) {
         match (try arm.observe(frame)) {
-            .Ok(.Some(binding)) => {
-                w.binding = .Some(binding)
-                w.previous = binding.read(frame)
-                return .Some(.Learned { index, coarse: binding.coarse })
-            }
-            .Ok(.None) => {
-                w.gesture = .Some(move arm)
-                return .None
-            }
+            .Ok(.Some(binding)) => { w.candidate = .Some(LightingCandidate { binding, since_ms: now_ms, slots: levels.slots.clone() }) }
+            .Ok(.None) => { w.gesture = .Some(move arm) }
             .Err(why) => {
+                if why == .Ambiguous { return .Some(.Ambiguous { index }) }
+                if why == .WrongFine { return .Some(.WrongFine { index }) }
                 // Else the desk only sends another number of channels now.
-                if why != .Ambiguous && why != .WrongFine { return .None }
-                w.rest = LightingRest { waits: true, began_ms: now_ms, moved_ms: now_ms, slots: all.slots.clone() }
-                return if why == .Ambiguous { .Some(.Ambiguous { index }) } else { .Some(.WrongFine { index }) }
             }
         }
+        return .None
     }
-    if frame is .Some(levels) { w.gesture = (try DmxLearn.arm(levels.universe, w.width, levels)).ok() }
-    .None
+    let event = lighting_rest(mut w, levels, index, now_ms)
+    if now_ms - w.rest.moved_ms >= LIGHTING_STILL_MS {
+        w.rest = LightingRest {}
+        w.gesture = (try DmxLearn.arm(levels.universe, w.width, levels)).ok()
+    }
+    event
 }
 
 /// The frame without the channels that the other controls have, so that none of them is learned a second time.
@@ -242,8 +266,7 @@ priv fn lighting_unused(watches: [LightingWatch], index: u64, frame: Option<DmxL
     for i in 0..watches.len() {
         if i == index { continue }
         let coarse: u64 = if watches[i].binding is .Some(binding) { binding.coarse } else { 0 }
-        let fine: u64 = if watches[i].width is .Sixteen(slot) { slot } else { 0 }
-        for n in [coarse, fine] { if n > 0 && n <= out.slots.len() { out.slots[n - 1] = 0 } }
+        for n in [coarse, lighting_fine(watches[i].width)] { if n > 0 && n <= out.slots.len() { out.slots[n - 1] = 0 } }
     }
     .Some(move out)
 }
@@ -261,7 +284,7 @@ pub fn LightingReceiver.poll(mut r: LightingReceiver, now_ms: u64) -> Vec<Lighti
             if learning { continue }
             learning = true
             let unused = lighting_unused(r.watches, index, frame)
-            if lighting_learn(mut r.watches[index], unused, frame, index, now_ms) is .Some(event) { out.push(event) }
+            if lighting_learn(mut r.watches[index], unused, index, now_ms) is .Some(event) { out.push(event) }
             continue
         }
         let raw = binding.read(frame)

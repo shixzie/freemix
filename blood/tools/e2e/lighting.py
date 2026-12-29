@@ -334,6 +334,11 @@ def run():
                         assert matches, "unexpected output without a live gate"
                     counts[peer] = counts[peer] + 1 if matches else 0
 
+        def empty():
+            while waiting := select.select([a, s], [], [], 0)[0]:
+                for peer in waiting:
+                    peer.recv(2048)
+
         def console(seq, gate=0, gain=0, cid=1, priority=100):
             return sacn(42, seq, PACK(">BH", gate, gain), bytes([cid]) * 16, priority, b"Test console")
 
@@ -352,22 +357,27 @@ def run():
             s.sendto(console(1), targets[s])
             a.sendto(art(20, 1, b"\0\0"), targets[a])
             expect(True)
+            # A control learns only after a still second. Without a repeated level the gate would shut meanwhile.
+            for sequence in (2, 3):
+                time.sleep(0.75)
+                s.sendto(console(sequence), targets[s])
             a.sendto(art(20, 2, b"\0\xff"), targets[a])
+            assert settles(lambda: "learned channel 2" in log.read_text(), True) is True, log.read_text()[-2000:]
+            empty()
             expect(True)
-            assert "learned channel 2" in log.read_text()
             assert not master(cli)["muted"]
             a.sendto(art(20, 3, b"\0\0"), targets[a])
             expect(True)
             a.sendto(art(20, 4, b"\0\xff"), targets[a])
             expect(True)
             assert master(cli)["muted"]
-            s.sendto(console(2, gain=32768), targets[s])
+            s.sendto(console(4, gain=32768), targets[s])
             expect(True)
             assert master(cli)["gain_millidb"] == -30000
             print("PASS learned ArtDmx mute and 16-bit sACN level reach the mixer through the running daemon")
             s.sendto(console(1, gate=255, cid=2, priority=120), targets[s])
             expect(False)
-            s.sendto(console(3), targets[s])
+            s.sendto(console(5), targets[s])
             until = time.monotonic() + 0.5
             counts = {a: 0, s: 0}
             while time.monotonic() < until:
@@ -375,14 +385,14 @@ def run():
                     assert not read(peer)
                     counts[peer] += 1
             assert all(3 <= n <= 12 for n in counts.values()), list(counts.values())
-            s.sendto(console(4), targets[s])
+            s.sendto(console(6), targets[s])
             expect(True, 3)
             expect(False, 3)
-            s.sendto(console(5), targets[s])
+            s.sendto(console(7), targets[s])
             expect(True)
             print("PASS both packet formats, bounded rate, sACN priority, failover, loss blackout and recovery")
             gain = lambda: master(cli)["gain_millidb"]
-            desk = Held(s, targets[s], 5)
+            desk = Held(s, targets[s], 7)
             desk.start()
             for turn in range(4):
                 # The desk moves last, and then the person. Whoever does not move takes nothing back.
@@ -401,9 +411,7 @@ def run():
                 desk.ended.set()
                 desk.join()
             # Nobody has read for some seconds. A full buffer would drop the last packets, and those are judged below.
-            while waiting := select.select([a, s], [], [], 0)[0]:
-                for peer in waiting:
-                    peer.recv(2048)
+            empty()
             stop(daemon)
         assert daemon.returncode == 0, daemon.returncode
         for peer in (a, s):

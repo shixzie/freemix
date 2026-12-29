@@ -337,20 +337,20 @@ learning needs no second visit. The daemon's standard error says that the
 channel is saved, or why not and what to write by hand: the daemon needs the
 right to write the file and its folder, and it never writes over a change
 that somebody made meanwhile. Several controls of a universe learn one after
-another, in the order of the file, each starting with the first packet
-after the one before it. A channel that another control has is never learned
-again. Stop running effects and fades at the desk first, and then move one
-fader alone. If several channels move at once the control learns nothing, and
-the daemon's standard error says so. It learns again when no channel of the
-universe has changed for one second, so the end of a movement of several
-faders teaches nothing. Those behind it wait too. If the desk still moves
-after 3 seconds, the daemon's standard error names the channel that moved
-last: stop what moves it. Otherwise the first channel that moves alone is
-taken and saved, whoever or whatever moved it. An effect or a fade that begins
-while a control is ready to learn can teach a wrong channel, and so can the
-beginning of a movement of several faders, because their levels do not all
-change in the same packet. So can a slow effect that rests for longer than a
-second between its steps. A 16-bit fader on a control without `"fine"`
+another, in the order of the file. A channel that another control has is never
+learned again. Stop running effects and fades at the desk first. Before each
+lesson no free channel of the universe may change for one second: leave the
+desk alone for that long, also between two controls. Then move one fader
+alone. The control takes its channel when nothing else has moved for a
+quarter of a second after it began. If something else moves the control
+learns nothing, the daemon's standard error says so, and the second begins
+again; the controls behind it wait too. A fader that has a control already may
+be used meanwhile. If the desk still moves after 3 seconds, the daemon's
+standard error names the channel that moved last: stop what moves it. Whoever
+or whatever moves a channel alone teaches it, and it is saved. So an effect
+that rests for longer than a second between its steps can teach a wrong
+channel, and so can a slow fade that changes a level less than once a second.
+A 16-bit fader on a control without `"fine"`
 teaches its fine channel when it is moved slowly. With `"fine"` the coarse
 channel must move alone before the fine one, which many 16-bit faders do not
 do: write both channels by hand for them. So read the line about each control
