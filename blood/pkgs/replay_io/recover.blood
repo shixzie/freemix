@@ -134,8 +134,8 @@ priv fn load_state(c: ReplayStoreConfig) -> (freemix.replay.ReplayState, freemix
     let (state, mark) = if exists {
         try { freemix.replay.load_replay_document(path)? } catch {
             std.sys.IoError { kind, .. } => fail ReplayIoError.Io { operation: "load state", path, kind }
-            std.json.Bad { at, expected, .. } => fail ReplayIoError.State { detail: "${path}: byte ${at}: expected ${expected}" }
-            _ => fail ReplayIoError.State { detail: "${path}: not a valid replay state" }
+            std.json.Bad { at, expected, .. } => fail ReplayIoError.State { detail: "the state of the replay library is damaged: ${path}: byte ${at}: expected ${expected}" }
+            _ => fail ReplayIoError.State { detail: "the state of the replay library is damaged: ${path}: not a valid replay state" }
         }
     } else {
         (freemix.replay.ReplayState.new(freemix.replay.RollingSegmentCatalog.new(0, 0)), Option<freemix.replay.LibraryMark>.None)
@@ -148,8 +148,8 @@ priv fn load_state(c: ReplayStoreConfig) -> (freemix.replay.ReplayState, freemix
             l
         } catch {
             std.sys.IoError { kind, .. } => fail ReplayIoError.Io { operation: "load library", path: file, kind }
-            freemix.replay.ReplayError.LibraryDamaged { at } => fail ReplayIoError.State { detail: "${file}: damaged at byte ${at}" }
-            _ => fail ReplayIoError.State { detail: "${file}: not a valid replay library" }
+            freemix.replay.ReplayError.LibraryDamaged { at } => fail ReplayIoError.State { detail: "the replay library is damaged: ${file}: damaged at byte ${at}" }
+            _ => fail ReplayIoError.State { detail: "the replay library is damaged: ${file}: not a valid replay library" }
         }
         move read
     } else {

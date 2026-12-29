@@ -162,3 +162,20 @@ test "replay disks: a fault has plain words, and the log has the path in a line 
         assert ReplayDesk.health().faults == 3 && ReplayDesk.health().last_fault == told[0]
     }
 }
+
+test "replay disks: a damaged library is told in plain words, and the log has its file" {
+    let e = freemix.replay_io.ReplayIoError.State { detail: "the replay library is damaged: /t/replay/library-1.jsonl: damaged at byte 40" }
+    assert live_words(LiveReplayError.Store { error: e }) == "the replay library is damaged"
+    for detail in ["Io { operation: \"read\" }", "/t/a: x"] {
+        let words = freemix.replay_io.ReplayIoError.State { detail }.words()
+        assert !words.contains("/") && !words.contains("{") && !words.is_empty()
+    }
+    assert freemix.replay_io.ReplayIoError.State { detail: "no room" }.words() == "no room"
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        std.sys.Fs.make_dir_all("/t/replay")?
+        std.sys.Fs.write_atomic("/t/replay/replay.json", b"not a state")?
+        let (words, raw) = if (try mount_worker(c)) is .Err(e) { (live_words(e), "${e}") } else { ("", "") }
+        assert words.contains("damaged") && !words.contains("/") && raw.contains("/t/replay")
+    }
+}

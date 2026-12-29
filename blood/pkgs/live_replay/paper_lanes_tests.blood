@@ -17,12 +17,16 @@ priv shareable service PaperTime {
     /// How long this lane has worked so far.
     fn worked(lane: u64) -> u64
     fn works(lane: u64, ns: u64)
+    /// Whether the second disk refuses every write, see `PaperBadDisk`.
+    fn refuse(on: bool)
+    fn refuses() -> bool
 }
 
 priv struct PaperState {
     now: u64 = 1_000_000_000
     takes: Vec<(u64, u64)> = []
     worked: Vec<u64> = [0, 0, 0, 0]
+    refuses: bool = false
 }
 
 priv layer PaperTime.Live: PaperTime needs { PaperArrivals } {
@@ -56,6 +60,10 @@ priv layer PaperTime.Live: PaperTime needs { PaperArrivals } {
     fn worked(lane: u64) -> u64 { state.with { s => s.worked[lane] } }
 
     fn works(lane: u64, ns: u64) { state.with { mut s => { s.worked[lane] += ns } } }
+
+    fn refuse(on: bool) { state.with { mut s => { s.refuses = on } } }
+
+    fn refuses() -> bool { state.with { s => s.refuses } }
 }
 
 priv fn paper_takes(s: PaperState, lane: u64) -> u64 {
@@ -599,6 +607,8 @@ test "paper lanes: a deck that plays from a slow disk costs the other camera no 
 /// Every call of the second folder takes `ns` for half a second, so that one picture there takes six times that.
 priv fn paper_pause(mut w: Worker, ns: u64, rest_ms: u64)
     needs { ReplayFeed, CameraLanes, PaperTime, PaperWriter, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    // No look is due just now, so that a picture is what hangs.
+    w.own[1].looked_ns = std.sys.Clock.now()
     PaperTime.slow(2, ns)
     paper_rounds(mut w, 500)
     PaperTime.slow(2, 3_000_000)
@@ -640,23 +650,111 @@ test "paper lanes: a disk that stops and goes on again and again is told as that
         provide { CameraDisks(lane_dirs(), false), CameraVolumes(lane_dirs()) } {
             let w = open_show(two_disks())?
             ReplayFeed.disk_writer(true)
-            PaperShow.send(w.host_ns, 0, 1_100, FRAME / 2)
+            PaperShow.send(w.host_ns, 0, 2_200, FRAME / 2)
             paper_rounds(mut w, 1_000)
             let told: Vec<str> = []
-            for n in 0u64..8 {
+            // Longer than the minute for which an end counts, so that the ends in between must count too.
+            for n in 0u64..20 {
                 paper_pause(mut w, 433_000_000, 4_000)
                 for x in ReplayDesk.take_faults() { told.push(x) }
                 // The first two ends are told at once.
                 assert stop_words(mut w) == (if n < 2 { no_words() } else { second_word(.DiskSlow) })
             }
             assert ReplayDesk.health().cameras[1].dropped_queue > 0 && ReplayDesk.health().cameras[0].dropped_queue == 0
-            assert told_with(told, "is not recorded for replay") == 3 && told_with(told, "is recorded for replay again") == 2
-            assert told_with(told, "again and again") == 1 && told_with(told, "waits for its replay disk") == 1 && told.len() == 7
+            assert told_with(told, "is not recorded for replay") == 2 && told_with(told, "is recorded for replay again") == 2
+            assert told_with(told, "again and again") == 1 && told_with(told, "waits for its replay disk") == 1 && told.len() == 6
             paper_rounds(mut w, 5_000)
             assert stop_words(mut w) == second_word(.DiskSlow)
             paper_rounds(mut w, 8_000)
             assert stop_words(mut w) == no_words()
             assert ReplayDesk.take_faults() == ["every picture of input 2 is recorded for replay again"].to_vec()
+            ReplayFeed.disk_writer(false)
+            stop_worker_beside(mut w)?
+        }
+    }
+}
+
+/// Writes into the second folder fail while `PaperTime.refuses`. The folder itself is there.
+priv layer PaperBadDisk: std.sys.Fs needs { std.sys.Fs, PaperTime } {
+    let there: std.sync.Mutex<Vec<i32>> = std.sync.Mutex.new([])
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        let file = fd.borrow().raw_fd()
+        there.with { mut x => {
+            x.retain { n => n != file }
+            if path.starts_with("/two/") { x.push(file) }
+        } }
+        move fd
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let file = fd.borrow().raw_fd()
+        if PaperTime.refuses() && (there.with { x => x.contains(file) }) { fail std.sys.io(.Other { code: 5 }, "/two") }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+/// One write of the second disk stands still and then fails. The pictures come `gap_ns` apart.
+priv fn paper_bad_pause(ns: u64, gap_ns: u64) -> Vec<str> fails { LiveReplayError, std.sys.IoError } {
+    provide { std.sys.MemFs, NoSinks, freemix.live_sink.Volume.Unavailable, ReplayDesk.Live(two_disks()), PaperSender, PaperTime.Live, PaperClock } {
+        provide { PaperBadDisk } { provide { PaperLanes(2), PaperWriter.Live } {
+            for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+            provide { CameraDisks(lane_dirs(), false), CameraVolumes(lane_dirs()) } {
+                let w = open_show(two_disks())?
+                ReplayFeed.disk_writer(true)
+                PaperShow.send(w.host_ns, 0, 200, gap_ns)
+                paper_rounds(mut w, 1_000)
+                let _ = ReplayDesk.take_faults()
+                PaperTime.refuse(true)
+                w.own[1].looked_ns = std.sys.Clock.now()
+                PaperTime.slow(2, ns)
+                paper_rounds(mut w, 500)
+                PaperTime.slow(2, 3_000_000)
+                PaperTime.refuse(false)
+                paper_rounds(mut w, 7_000)
+                // The writer may have failed to end a segment there.
+                let told = ReplayDesk.take_faults().filter { x => x.contains("input 2") && !x.contains("does not save") }
+                ReplayFeed.disk_writer(false)
+                stop_worker_beside(mut w)?
+                told
+            }
+        } }
+    }
+}
+
+test "paper lanes: a disk that stood still and then fails is not told to go on with nothing lost" {
+    let told = paper_bad_pause(200_000_000, FRAME / 2)?
+    assert told.len() == 3 && told[0].contains("waits for its replay disk") && told[1].contains("its replay disk fails")
+    assert told[2].contains("is recorded for replay again") && told_with(told, "nothing was lost") == 0
+}
+
+/// Five pictures a second, so that the queue is not half full after three seconds, and the write fails after five.
+test "paper lanes: the first loss is told at once, also right after nothing was lost yet" {
+    let told = paper_bad_pause(833_000_000, FRAME * 2)?
+    assert told.len() == 3 && told[0].contains("does not answer. Nothing is lost yet") && told[1].contains("its replay disk fails")
+    assert told[2].contains("is recorded for replay again")
+}
+
+test "paper lanes: a disk that stands still again and again and loses nothing is not told to lose pictures" {
+    provide { std.sys.MemFs, NoSinks, freemix.live_sink.Volume.Unavailable, ReplayDesk.Live(two_disks()), PaperSender, PaperTime.Live, PaperClock, PaperLanes(2),
+        PaperWriter.Live } {
+        for dir in lane_dirs() { std.sys.Fs.make_dir_all(dir)? }
+        provide { CameraDisks(lane_dirs(), false), CameraVolumes(lane_dirs()) } {
+            let w = open_show(two_disks())?
+            ReplayFeed.disk_writer(true)
+            PaperShow.send(w.host_ns, 0, 200, FRAME * 2)
+            paper_rounds(mut w, 1_000)
+            // 3.6 s each, with 18 pictures in a queue of 40.
+            for n in 0u64..4 {
+                paper_pause(mut w, 600_000_000, 5_000)
+                assert stop_words(mut w) == (if n < 2 { no_words() } else { second_word(.DiskHangs) })
+            }
+            let told = ReplayDesk.take_faults()
+            assert ReplayDesk.health().cameras[1].lost() == 0 && told_with(told, "loses pictures") == 0
+            assert told_with(told, "does not answer. Nothing is lost yet") == 3 && told_with(told, "is well again") == 2
+            assert told_with(told, "again and again. Nothing is lost yet") == 1 && told.len() == 6
+            paper_rounds(mut w, 12_000)
+            assert stop_words(mut w) == no_words() && ReplayDesk.take_faults() == ["the replay disk of input 2 is well again"].to_vec()
             ReplayFeed.disk_writer(false)
             stop_worker_beside(mut w)?
         }

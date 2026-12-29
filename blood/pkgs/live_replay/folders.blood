@@ -35,14 +35,17 @@ priv struct OwnFolder {
     free: Option<u64> = .None
     spent: u64 = 0
     before: u64 = 0
-    /// The last picture took longer than it lasts.
+    /// The last picture took longer than it lasts, and it was stored.
     slow: bool = false
+    wrote: bool = false
     hung: bool = false
     hung_lately: bool = false
-    /// Of the last time it hung: what the queue had dropped before, whether a loss was told, and whether that it waits.
+    /// Of the last time it hung: what the queue had dropped before, and whether a loss was told.
     before_hang: u64 = 0
     loss_told: bool = false
+    /// That it waits was told and has no end yet, and what the queue had dropped before that.
     wait_told: bool = false
+    wait_from: u64 = 0
     /// From then on such a wait may be told again.
     wait_again_ns: u64 = 0
     /// The folder was gone, or did not answer, when it was last asked. Then it is looked at before the next picture.
@@ -132,12 +135,15 @@ priv fn picture_back(
     mut w: Worker, i: u64, plan: freemix.replay_io.FramePlan, move f: ReplayInput, written: freemix.replay_io.FrameWritten, now_ns: u64,
 ) needs { ReplayFeed, CameraLanes, std.sys.Fs, freemix.live_sink.Volume } {
     folder_trouble(mut w, i, written.folder_trouble())
+    w.own[i].wrote = false
     let recorded = w.recording.contains(f.camera)
     match (try w.store.frame_written(plan, written)) {
         .Ok(.Some(_)) => {
             note_rates(mut w, f)
+            w.own[i].wrote = true
             end_stop(mut w, f.camera)
             ReplayFeed.captured(f.camera, .Stored)
+            end_wait(mut w, i)
         }
         // Its segment was ended while it was on its way.
         .Ok(.None) => if recorded { send_picture(mut w, i, move f, now_ns, true) } else { ReplayFeed.captured(f.camera, .Rejected) },
@@ -156,6 +162,8 @@ priv fn look_back(mut w: Worker, i: u64, trouble: Option<freemix.replay_io.Repla
     if trouble.is_none() {
         w.own[i].free = free
         w.own[i].spent = w.own[i].spent.saturating_sub(w.own[i].before)
+        note_answer(mut w, w.own[i].camera)
+        end_wait(mut w, i)
     }
     let held = w.own[i].held.take()
     let .Some(f) = held else { return }
@@ -203,7 +211,11 @@ priv fn send_picture(mut w: Worker, i: u64, move f: ReplayInput, now_ns: u64, ag
             w.store.frame_dropped(camera)
             ReplayFeed.captured(camera, .Failed)
         }
-        .Ok(.None) => ReplayFeed.captured(camera, .Full),
+        .Ok(.None) => {
+            w.own[i].wait_told = false
+            note_stored(mut w, camera, false)
+            ReplayFeed.captured(camera, .Full)
+        }
         .Err(e) => {
             let note = refuse_picture(mut w, camera, at_ns, e)
             ReplayFeed.captured(camera, note)
@@ -283,33 +295,50 @@ priv fn tell_hang(mut w: Worker, i: u64, now_ns: u64) needs { ReplayFeed } {
     if !w.recording.contains(camera) { return }
     let took = now_ns.saturating_sub(w.own[i].began_ns ?? now_ns)
     let lost = ReplayFeed.dropped(camera) > w.own[i].before_hang
+    let word = stop_note(w, camera)
     if !lost && took < FOLDER_HANGS_NS {
-        if now_ns < w.own[i].wait_again_ns { return }
+        if word is .Some(s) {
+            // That word stands, and the disk was not well.
+            let _ = note_stop(mut w, camera, s.why, s.lost)
+            return
+        }
+        if w.own[i].wait_told || now_ns < w.own[i].wait_again_ns { return }
         w.own[i].wait_again_ns = now_ns + WAIT_TOLD_NS
         w.own[i].wait_told = true
+        w.own[i].wait_from = w.own[i].before_hang
         return ReplayFeed.tell("input ${camera.input()} waits for its replay disk, which stands still. Nothing is lost yet")
     }
+    // From here on another word has the end.
+    w.own[i].wait_told = false
     if lost { w.own[i].loss_told = true }
-    // Known to lose pictures again and again. Only a hang that lasts is another matter.
-    if took < STOP_CALM_NS && stop_of(w, camera) == .Some(.Slow) && stops_often(w, camera) {
-        let _ = note_stop(mut w, camera, .Slow)
+    // Known to stop again and again. Only a hang that lasts is another matter.
+    let slow = if word is .Some(s) { s.why == .Slow } else { lost }
+    if slow && took < STOP_CALM_NS && stops_often(w, camera) {
+        if note_stop(mut w, camera, .Slow) { ReplayFeed.fault(again_text(camera)) }
         return
     }
     if lost { return tell_stop(mut w, camera, .Hangs, HANG_TEXT) }
     // Its camera sends little or nothing.
+    let lost_before = if word is .Some(s) { s.lost } else { false }
     if stop_waits(w, camera, .Hangs) || !note_stop(mut w, camera, .Hangs, false) { return }
-    ReplayFeed.fault("the replay disk of input ${camera.input()} does not answer. Nothing is lost yet. The other inputs are not affected")
+    ReplayFeed.fault("the replay disk of input ${camera.input()} does not answer. ${if lost_before { "" } else { "Nothing is lost yet. " }}The other inputs are not affected")
 }
 
-/// The call that hung is back. What was lost since the last round still has to be told, and a wait that was told ends.
+/// The call that hung is back. What was lost since the last round still has to be told. Whether the call was done is not
+/// known here, so nothing good is said.
 priv fn end_hang(mut w: Worker, i: u64, now_ns: u64) needs { ReplayFeed } {
-    if !w.own[i].hung { return }
+    if w.own[i].hung && ReplayFeed.dropped(w.own[i].camera) > w.own[i].before_hang { tell_hang(mut w, i, now_ns) }
+}
+
+/// The folder has stored a picture or answered well. That ends a wait that was told, once every picture that waited is
+/// stored too.
+priv fn end_wait(mut w: Worker, i: u64) needs { ReplayFeed } {
+    if !w.own[i].wait_told { return }
     let camera = w.own[i].camera
-    if ReplayFeed.dropped(camera) > w.own[i].before_hang { tell_hang(mut w, i, now_ns) }
-    if w.own[i].wait_told && !w.own[i].loss_told && stop_of(w, camera).is_none() {
-        ReplayFeed.tell("the replay disk of input ${camera.input()} goes on, and nothing was lost")
-    }
+    let good = w.recording.contains(camera) && ReplayFeed.dropped(camera) == w.own[i].wait_from && stop_of(w, camera).is_none()
+    if good && has_waiting(w, camera) { return }
     w.own[i].wait_told = false
+    if good { ReplayFeed.tell("the replay disk of input ${camera.input()} goes on, and nothing was lost") }
 }
 
 /// Once a second: a disk that is well, but takes less than its camera sends.
@@ -322,8 +351,11 @@ priv fn note_losses(mut w: Worker) needs { ReplayFeed } {
         let lost = dropped > w.own[i].dropped && !w.own[i].bad && late
         w.own[i].dropped = dropped
         w.own[i].hung_lately = w.own[i].hung
-        if !lost || !w.recording.contains(camera) || !note_stop(mut w, camera, .Slow) { continue }
-        ReplayFeed.fault("input ${camera.input()} loses pictures in replay: its replay disk is slower than its pictures come. The other inputs are not affected")
+        if !lost || !w.recording.contains(camera) { continue }
+        let news = note_stop(mut w, camera, .Slow, true, false)
+        // The queue was full when it dropped them. If nothing waits any more, all that it held is stored since.
+        if w.own[i].wrote && !has_waiting(w, camera) { note_stored(mut w, camera, true) }
+        if news { ReplayFeed.fault("input ${camera.input()} loses pictures in replay: its replay disk is slower than its pictures come. The other inputs are not affected") }
     }
 }
 
