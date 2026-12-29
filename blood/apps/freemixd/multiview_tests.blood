@@ -12,9 +12,10 @@ priv fn test_wall() -> freemix.protocol.WireMultiviewDefinition {
 priv fn request_wall(role: freemix.protocol.Role, id: str, op: freemix.protocol.MultiviewOperation)
     -> freemix.server.MultiviewAnswer needs { freemix.server.ShowHost } fails { MediaError } {
     let caller = freemix.ingress.CallerContext { principal_id: 8, session_id: 4, role }
-    freemix.server.ShowHost.request(caller, freemix.protocol.MultiviewRequest {
+    let .Ready(answer) = freemix.server.ShowHost.request(caller, freemix.protocol.MultiviewRequest {
         protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, request_id: id.clone(), operation: op.clone(),
-    }) ?? fail MediaError { message: "missing multiview host" }
+    }) else { fail MediaError { message: "no answer at once" } }
+    move answer
 }
 
 priv fn sample_request() -> freemix.protocol.MultiviewFrameRequest {
@@ -24,7 +25,7 @@ priv fn sample_request() -> freemix.protocol.MultiviewFrameRequest {
     }
 }
 
-test "multiview: a click that waits for a slow disk is told so, is not called a failure and counts once" {
+test "multiview: a click on a slow disk holds nobody up, is answered once when it is saved and counts once" {
     provide { std.sys.MemFs, std.sys.Random.Live, PeerClock, freemix.persistence.JournalLane.Live } {
         let root = "wall.freemix"
         let ready = ensure_daemon_bundle(root)?
@@ -36,16 +37,30 @@ test "multiview: a click that waits for a slow disk is told so, is not called a 
                 let disk = freemix.persistence.JournalWriter.new()
                 freemix.persistence.JournalLane.begin()
                 let click = freemix.protocol.MultiviewOperation.Preview { slot: 2, view: .Confidence, x: 2, y: 2, width: 160, height: 90 }
-                let before = std.sys.Clock.now()
-                let slow = request_wall(.Operator, "click", click)?
-                assert std.sys.Clock.now() == before
-                assert slow.revision == 1 && slow.response.selected is .None
-                assert slow.response.error is .Some(words) && words.contains("carried out as soon as it is saved")
-                assert disk.turn()
-                let told = request_wall(.Operator, "click", click)?
-                assert told.revision == 2 && told.response.error is .None && told.response.selected is .Some(input) && input.value == 3
-                assert request_wall(.Operator, "click", click)?.revision == 2
+                freemix.persistence.ProjectPersistence.frame(1_000_000)
+                let start = std.sys.Clock.now()
+                assert (try request_wall(.Operator, "click", click)).is_err()
+                assert std.sys.Clock.now() - start <= 1_000_000
+                for frame in 1..=3 {
+                    let _ = DaemonMaintenance.tick(frame, frame * 33)
+                    // Asked again meanwhile, it is still one click with one answer.
+                    assert (try request_wall(.Operator, "click", click)).is_err()
+                    assert freemix.server.ShowHost.finished_multiviews().is_empty()
+                }
+                assert DaemonMaintenance.revision() == 1 && disk.turn()
+                let _ = DaemonMaintenance.tick(4, 132)
+                let told = freemix.server.ShowHost.finished_multiviews()
+                assert told.len() == 1 && told[0].caller.session_id == 4 && told[0].answer.revision == 2 && told[0].answer.response.request_id == "click"
+                assert told[0].answer.response.error is .None && told[0].answer.response.selected is .Some(input) && input.value == 3
+                assert freemix.server.ShowHost.finished_multiviews().is_empty() && request_wall(.Operator, "click", click)?.revision == 2
+                // One that gets no answer is told once that nobody knows.
+                assert (try request_wall(.Admin, "clear", .Clear { slot: 2 })).is_err()
+                let _ = DaemonMaintenance.tick(400, 132 + WALL_WAIT_MS)
+                let lost = freemix.server.ShowHost.finished_multiviews()
+                assert lost.len() == 1 && lost[0].answer.response.error is .Some(words) && words.starts_with("outcome unknown")
+                assert freemix.server.ShowHost.finished_multiviews().is_empty()
                 freemix.persistence.JournalLane.close()
+                while disk.turn() {}
                 freemix.persistence.JournalLane.end()
             }
         }
@@ -60,17 +75,20 @@ test "multiview: the authority resolves clicks against committed cells and withd
         let core = freemix.control.recover_control_core(config, root)?
         provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
             let frame = sample_request()
-            assert freemix.server.ShowHost.picture(frame) is .None
+            let eye = freemix.ingress.CallerContext { principal_id: 8, session_id: 4, role: .Viewer }
+            assert freemix.server.ShowHost.picture(eye, frame) is .Unavailable
             let command = freemix.protocol.MultiviewOperation.Set { slot: 2, definition: test_wall() }
             assert request_wall(.Operator, "edit", command)?.response.error.is_some()
             assert request_wall(.Admin, "edit", command)?.revision == 1
             assert request_wall(.Admin, "edit", command)?.revision == 1
             let status = request_wall(.Viewer, "read", .Status)?
             assert status.response.slots[0].definition == test_wall()
-            let .Some(pixels) = freemix.server.ShowHost.picture(frame) else { assert false; return }
+            assert freemix.server.ShowHost.picture(eye, frame) is .Later
+            let _ = DaemonMaintenance.tick(1, 33)
+            let .Ready(pixels) = freemix.server.ShowHost.picture(eye, frame) else { assert false; return }
             let picture = image.decode(pixels.qoi, image.Caps.default())?
             assert picture.w == 160 && picture.h == 90 && pixels.qoi[12] == 3
-            assert freemix.server.ShowHost.picture(frame) is .Some(again) && again.qoi == pixels.qoi
+            assert freemix.server.ShowHost.picture(eye, frame) is .Ready(again) && again.qoi == pixels.qoi
             let bad = freemix.protocol.MultiviewOperation.Preview {
                 slot: 2, view: .Multiview, x: 2, y: 2, width: 160, height: 90,
             }
@@ -84,7 +102,7 @@ test "multiview: the authority resolves clicks against committed cells and withd
             assert freemix.ingress.Authority.snapshot()?.desired_preview.value == 3
             let clear = request_wall(.Graphics, "clear", .Clear { slot: 2 })?
             assert clear.response.slots.is_empty() && clear.revision == 3
-            assert freemix.server.ShowHost.picture(frame) is .None
+            assert freemix.server.ShowHost.picture(eye, frame) is .Unavailable
             assert DaemonMaintenance.checkpoint()? == 3
         }
         let restored = freemix.control.recover_control_core(config, root)?

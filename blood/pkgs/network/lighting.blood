@@ -83,7 +83,8 @@ pub fn art_dmx_follows(previous: u8, next: u8) -> bool {
     distance > 0 && distance <= 127
 }
 
-/// ANSI E1.31-2018 Table 4-1, unsynchronized live levels only.
+/// ANSI E1.31-2018 Table 4-1. A synchronization address is ignored and the levels are used at once, as a receiver without
+/// universe synchronization must. Preview data is refused, because it must never reach a live output.
 @derive(Eq, Show)
 pub struct SacnData {
     pub cid: Vec<u8>
@@ -91,7 +92,12 @@ pub struct SacnData {
     pub priority: u8
     pub sequence: u8
     pub levels: DmxLevels
+    /// Stream_Terminated: this source has left the universe, and its levels mean nothing.
+    pub ended: bool = false
 }
+
+priv const SACN_PREVIEW: u8 = 0x80
+priv const SACN_ENDED: u8 = 0x40
 
 priv fn sacn_validate(p: SacnData) fails { DmxError } {
     dmx_bounds(p.levels.universe, p.levels.slots.len(), false)?
@@ -124,7 +130,7 @@ pub fn SacnData.encode(p: SacnData) -> Vec<u8> fails { DmxError } {
     out.push_byte(p.priority)
     out.push_u16_be(0)
     out.push_byte(p.sequence)
-    out.push_byte(0)
+    out.push_byte(if p.ended { SACN_ENDED } else { 0 })
     out.push_u16_be(p.levels.universe.to_u16())
     out.push_u16_be(sacn_length(total, 115))
     out.push_bytes([2, 0xa1, 0, 0, 0, 1])
@@ -140,7 +146,7 @@ pub fn SacnData.parse(b: [u8]) -> SacnData fails { DmxError } {
         !dmx_matches(b[13..16], [0, 0, 0]) || std.bytes.load_u16_be(b, 16) != sacn_length(b.len, 16) ||
         std.bytes.load_u32_be(b, 18) != 4 { fail DmxError.Header }
     if std.bytes.load_u16_be(b, 38) != sacn_length(b.len, 38) || std.bytes.load_u32_be(b, 40) != 2 ||
-        std.bytes.load_u16_be(b, 109) != 0 || b[112] != 0 { fail DmxError.Header }
+        (b[112] & SACN_PREVIEW) != 0 { fail DmxError.Header }
     if std.bytes.load_u16_be(b, 115) != sacn_length(b.len, 115) ||
         !dmx_matches(b[117..123], [2, 0xa1, 0, 0, 0, 1]) || b[125] != 0 { fail DmxError.Header }
     if std.bytes.load_u16_be(b, 123).to_u64() != b.len - 125 { fail DmxError.Slots }
@@ -150,7 +156,7 @@ pub fn SacnData.parse(b: [u8]) -> SacnData fails { DmxError } {
     let source = std.text.from_utf8(b[44..end].to_vec()) catch { _ => fail DmxError.Source }
     let universe = std.bytes.load_u16_be(b, 113).to_u64()
     let packet = SacnData {
-        cid: b[22..38].to_vec(), source, priority: b[108], sequence: b[111],
+        cid: b[22..38].to_vec(), source, priority: b[108], sequence: b[111], ended: (b[112] & SACN_ENDED) != 0,
         levels: DmxLevels { universe, slots: b[126..b.len].to_vec() }
     }
     sacn_validate(packet)?

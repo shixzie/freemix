@@ -1,6 +1,7 @@
 namespace freemix.gpu_job
 
-// One outstanding order per helper. Two tight straight RGBA8 pictures, one premultiplied result.
+// One outstanding order per helper. Two tight straight RGBA8 pictures, the base as large as the canvas and the
+// inset in the size it is drawn, as live_video hands them over. One premultiplied result.
 // All transport fields are little endian. Neither peer chooses an allocation size in a message.
 pub const COMMAND_BYTES: u64 = freemix.picture_ring.ORDER_BYTES + 16
 pub const REPLY_BYTES: u64 = freemix.picture_ring.ANSWER_BYTES + 24
@@ -14,6 +15,7 @@ pub fn canvas(w: u64, h: u64) -> Option<Canvas> {
 }
 
 pub fn Canvas.source(c: Canvas) -> freemix.picture_ring.Form { freemix.picture_ring.tight(.Rgba8, c.width, c.height) }
+pub fn Canvas.inset(c: Canvas) -> freemix.picture_ring.Form { freemix.picture_ring.tight(.Rgba8, c.width / 2, c.height / 2) }
 pub fn Canvas.output(c: Canvas) -> freemix.picture_ring.Form { freemix.picture_ring.tight(.Rgba8, c.width, c.height, .Premultiplied) }
 pub fn Canvas.room(c: Canvas) -> freemix.picture_ring.Room {
     let n = freemix.picture_ring.aligned(c.source().bytes())
@@ -56,7 +58,7 @@ pub fn unpack(c: Canvas, b: [u8]) -> (freemix.picture_ring.Order, Option<Overlay
     let x = std.bytes.load_u32_le(b, n)
     let y = std.bytes.load_u32_le(b, n + 4)
     let opacity = std.bytes.load_u32_le(b, n + 8)
-    if o.answer.form != c.output() || o.pictures[0].form != c.source() || o.pictures[1].form != c.source() ||
+    if o.answer.form != c.output() || o.pictures[0].form != c.source() || o.pictures[1].form != c.inset() ||
         x >= c.width || y >= c.height || opacity > 10_000 || std.bytes.load_u32_le(b, n + 12) != BLACK_NEAREST { return (move o, .None) }
     (move o, .Some(Overlay { x, y, opacity, smooth: false }))
 }

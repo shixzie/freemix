@@ -1,0 +1,42 @@
+namespace freemixd_main
+
+test "lighting texture: a picture that only the lighting takes does not end the measurement of the others" {
+    provide { std.sys.Clock.Fixed, KfCalls(KfTrouble {}), freemix.live_sink.Volume.Unavailable, freemix.process.Processes.Unavailable,
+        freemix.presenter.Presenter.Off, DisplayProbe.Off, freemix.metal.MetalCompositor.Unavailable, PictureRenderer.Local, SharedTapsOff } {
+        let live = new_media()
+        live.native = true
+        let project = default_demo_project()?
+        let show = freemix.engine.ShowState.demo()
+        show.frame_rate = freemix.types.FPS_60
+        project.settings.frame_rate = show.frame_rate
+        project.settings.video = freemix.sim.sim_video_format(16, 8, show.frame_rate)
+        show.canvas = project.settings.video.dims
+        show.scenes = [tx_scene(mut live.texture)]
+        show.inputs.clear()
+        show.inputs.push(freemix.engine.ShowInput.initial(aid(1), "Rehearsal", .Scene { scene: show.scenes[0].id }))
+        show.switcher.mixes[0].program = .Input(aid(1))
+        show.switcher.mixes[0].preview = .Some(.Input(aid(1)))
+        show.switcher.overlays.clear()
+        for n in 2..=7 {
+            show.inputs.push(freemix.engine.ShowInput.initial(aid(n), "Movie", .Media { asset_uri: "asset://${n}.mov" }))
+            live.frames.push(freemix.render.SourceFrame { input: n, frame: rmp_frame(16, 8, n.to_u8(), 255) })
+        }
+        // Program goes to a device. Input 3 goes nowhere but to the lighting, 25 times a second.
+        live.lighting = LightingTap { route: .Some(.Bus(.Input(aid(3)))), interval_ms: 40 }
+        let plan = SharedPlan { ports: [.Bus(.Program)] }
+        let taken: u64 = 0
+        for n in 1..=130u64 {
+            show.current_frame += 1
+            shared_output_tick(mut live, mut plan, show, project, n * 1_000 / 60)
+            if live.lighting.latest.take() is .Some(image) {
+                assert image.picture.is_some()
+                taken += 1
+            }
+            assert live.texture.visible == 63
+            let _ = frame_peaks(mut live, .Some(tx_timing(n)))
+        }
+        assert taken > 40 && taken < 65
+        let rows = texture_rows(live.texture)
+        assert rows.len() == 2 && rows[0].metric == "texture.sustained" && rows[0].value == .Some(6)
+    }
+}

@@ -424,6 +424,15 @@ test "cue author desk: words, tags and keys are whole in both languages" {
     assert ca_step_text(ca_step_form(cat_take(7)), [(7, "Camera")], .En).contains("Camera")
 }
 
+test "cue author desk: a page step is named by what it does, and only a script is said not to run" {
+    let page = ca_step_form(.Page { input: .Input(freemix.protocol.WireInputId { value: 7 }), page: 3 })
+    assert page.kind == .Kept && ca_step_text(page, [(7, "Deck")], .En) == "Go to page 4  ·  7   Deck"
+    assert ca_step_text(page, [(7, "Deck")], .Es) == "Ir a la página 4  ·  7   Deck"
+    assert ca_kept_text(page).en == "Page of a slideshow"
+    let script = ca_step_form(.Script { script: 4 })
+    assert ca_step_text(script, [], .En) == "Script 4, cannot run from a cue" && ca_kept_text(script).en == "Cannot run from a cue"
+}
+
 test "visual cue: Studio preserves six places, a full scene ID and a zero index" {
     let step: freemix.protocol.CueEditStep = .Visual { control: freemix.types.VisualParameter {
         scene: 4_294_967_391, layer: 1, key: "red-blue", index: 0, millionths: 17,
@@ -443,4 +452,25 @@ test "visual cue: Studio preserves six places, a full scene ID and a zero index"
         form.first = target.clone()
         assert ca_step_read(form).is_err()
     }
+}
+
+test "cue author desk: Preview, overlay off and both ways of Fade to Black are read as written" {
+    let rows: Vec<(freemix.protocol.CueEditStep, CaKind, str, str)> = [
+        (.Preview { input: .Input(input_wire(7)) }, .Preview, "Select on Preview  ·  7   Camera", "Elegir en Previo  ·  7   Camera"),
+        (.OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: 8 } }, .OverlayOff, "Overlay off 8", "Quitar superposición 8"),
+        (.FadeToBlack { active: true, duration_frames: 12 }, .ToBlack, "Fade to black 12", "Fundir a negro 12"),
+        (.FadeToBlack { active: false, duration_frames: 3_600 }, .FromBlack, "Fade from black 3600", "Volver del negro 3600"),
+    ]
+    for row in rows {
+        let form = ca_step_form(row.0)
+        assert form.kind == row.1 && CA_KINDS.to_vec().contains(form.kind) && !ca_switched(form.kind) && ca_step_read(form) == .Ok(row.0.clone())
+        assert ca_step_text(form, [(7, "Camera")], .En) == row.2 && ca_step_text(form, [(7, "Camera")], .Es) == row.3
+        assert ca_targeted(form.kind) == (row.1 == .Preview) && ca_firsted(form) == (row.1 != .Preview)
+        // As a new step it can be saved at once.
+        assert ca_step_read(ca_turned(CaStep {}, row.1)).is_ok()
+        if row.1 == .Preview { continue }
+        form.first = "0"
+        assert ca_step_read(form).is_err()
+    }
+    assert ca_turned(CaStep {}, .Preview).target == .Program
 }

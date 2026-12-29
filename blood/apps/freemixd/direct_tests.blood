@@ -103,7 +103,7 @@ test "direct ingest: a lost source continues in a numbered file and a replaced i
         let show = freemix.engine.from_project(p)?
         let id = p.inputs[2].id
         provide { DirectPipe(torn, false) } {
-            let desk = plan_direct(p, iso_config(p), direct_launch(p), IsoReserved {})?
+            let desk = direct_gated(p, direct_launch(p))?
             // Nothing starts before the roster names an acquisition.
             assert !pump_direct(mut desk, 0) && desk.rows[0].take == 0
             bind_direct(mut desk, show, p)
@@ -124,7 +124,7 @@ test "direct ingest: a lost source continues in a numbered file and a replaced i
         provide { DirectPipe(movie, true) } {
             let launch = direct_launch(p)
             launch.grants[0].path = "/two/cam.mp4"
-            let desk = plan_direct(p, iso_config(p), launch, IsoReserved {})?
+            let desk = direct_gated(p, launch)?
             bind_direct(mut desk, show, p)
             assert pump_direct(mut desk, 0) && pump_direct(mut desk, 1)
             assert describe_direct(desk)[0].state == "recording" && describe_direct(desk)[0].pictures == 3

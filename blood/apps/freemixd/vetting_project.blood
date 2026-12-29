@@ -5,10 +5,16 @@ namespace freemixd_main
 // says so. The project itself stays as it was, not even locked, so it can be repaired meanwhile.
 
 priv const VET_STAND_INS: u64 = 3
-/// Why this project must not be opened. An unreadable one is left to the opening itself, whose message is better.
-priv fn vet_bundle(root: str) -> Option<freemix.vetting.VetFault> needs { Vetting, std.sys.Fs } {
-    let .Ok(.Some(pack)) = (try freemix.vetting.vet_pack(root)) else { return .None }
-    Vetting.check(.Project, pack.view_of())
+
+/// `fault`: why this project must not be opened. If there is none, only `modules` of its script modules may be loaded.
+priv struct VetBundle { fault: Option<freemix.vetting.VetFault> = .None, modules: Vec<str> = [], damaged: Vec<str> = [], left: u64 = 0 }
+
+/// One without a readable manifest is left to the opening itself, whose message is better. It makes a new project only in
+/// a folder that has none of the named files: see `vet_left_behind`.
+priv fn vet_bundle(root: str, kind: VetKind = .Project) -> VetBundle needs { Vetting, std.sys.Fs } {
+    let .Some(pack) = freemix.vetting.vet_pack_modules(root) catch { fault => return VetBundle { fault: .Some(fault) } } else { return VetBundle {} }
+    if Vetting.check(kind, pack.bytes.view_of()) is .Some(fault) { return VetBundle { fault: .Some(fault) } }
+    VetBundle { modules: pack.modules.clone(), damaged: pack.damaged.clone(), left: pack.left }
 }
 
 /// `show.freemix` stands in as `show.standby.freemix`, then `show.standby-2.freemix`.
@@ -94,26 +100,44 @@ priv fn choose_project(options: DaemonRuntimeOptions) -> DaemonRuntimeOptions
     needs { Vetting, std.sys.Fs, std.sys.Stdio } fails { BootError } {
     let root = options.bundle.clone()
     if !freemix.persistence.is_bundle_root(root) { return options.clone() }
-    // Held while it is read, or this could be a project in the middle of someone's save. A lock that is
-    // taken is reported where it is needed for good.
-    let .Ok(lock) = (try freemix.persistence.lock_project_writer(root)) else { return options.clone() }
-    let found = vet_bundle(root)
+    // Held while it is read, or this could be a project in the middle of someone's save. Without it nothing was
+    // checked, and whoever has it may let go before the daemon asks for it again.
+    let lock = freemix.persistence.lock_project_writer(root) catch {
+        error => fail BootError.Persistence { detail: "project writer lock failed: ${error.message()}" }
+    }
+    let found = vet_bundle(root, if options.recover_to_checkpoint { .Checkpoint } else { .Project })
     std.sys.Fs.close_quiet(move lock)
-    let .Some(fault) = found else { return options.clone() }
+    let .Some(fault) = found.fault else { return checked_options(options, found) }
     if fault.passes_later() { fail BootError.Persistence { detail: "the project was not opened: ${fault.message()}" } }
     for turn in 1..VET_STAND_INS + 1 {
         let path = stand_in_path(root, turn)
+        let ours = false
         if (try std.sys.Fs.exists(freemix.persistence.manifest_path(path))) is .Ok(false) {
             let project = stand_in_project(root)?
+            ours = freemix.vetting.vet_left_behind(path) is .None
             freemix.persistence.save_project_bundle(path, project) catch {
                 error => fail BootError.Persistence { detail: "no stand-in project can be saved: ${error.message()}" }
             }
-        } else if vet_bundle(path).is_some() { continue }
+        }
+        // One that was written just now, where nothing else lay to be read, is our own and names no module. Trying it proves
+        // nothing, and a checker without a verdict would stop a start that needs none.
+        let own = if ours { VetBundle {} } else { vet_bundle(path) }
+        if own.fault.is_some() { continue }
         std.sys.Stdio.eprintln("freemixd: the project was NOT OPENED: ${project_fault_words(fault)}. It is unchanged. An empty show runs instead, without recording, streaming or any grant that belongs to the project.")
         std.sys.Stdio.eprintln("FREEMIXD_PROJECT\tv=1\topened=stand_in\treason=${fault.code()}\tproject=${root}\tstand_in=${path}")
-        return stand_in_options(options, path)
+        return checked_options(stand_in_options(options, path), own)
     }
     fail BootError.Persistence { detail: "the project was not opened, and neither were its stand-ins" }
+}
+
+priv fn checked_options(options: DaemonRuntimeOptions, found: VetBundle) -> DaemonRuntimeOptions needs { std.sys.Stdio } {
+    if found.left > 0 {
+        std.sys.Stdio.eprintln("freemixd: some of the project's script modules could not be read for the checker and will not run; places that failed: ${found.left}")
+    }
+    let out = options.clone()
+    out.checked_modules = found.modules.clone()
+    out.damaged_modules = found.damaged.clone()
+    out
 }
 
 priv fn project_fault_words(fault: freemix.vetting.VetFault) -> str {

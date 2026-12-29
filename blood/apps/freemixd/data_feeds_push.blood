@@ -8,6 +8,103 @@ priv fn feed_reply(status: u16, state: str) -> http.Response {
         .with_header("X-Content-Type-Options", "nosniff")
 }
 
+/// No program that pushes data sends one of these; every browser does.
+priv fn sent_by_browser(req: http.Request) -> bool {
+    req.header("Origin").is_some() || req.header("Cookie").is_some() || req.header("Sec-Fetch-Site").is_some()
+}
+
+/// Whether a push was stamped near enough to now.
+priv fn feed_push_fresh(stamp: u64, wall_ms: u64) -> bool {
+    stamp <= wall_ms.saturating_add(FEED_PUSH_AHEAD_MS) && stamp >= wall_ms.saturating_sub(FEED_PUSH_AGE_MS)
+}
+
+/// The secret of one source, and where its door keeps it. `zoom`: Zoom signs, in Zoom's way. Never shown.
+pub struct PushKey { door: PushDoor, at: u64, source: str, secret: str, zoom: bool }
+
+/// Which doors for signed pushes are open in this run, and what opens them. All of it is known at the start.
+priv struct PushDoors { feeds: bool = false, social: bool = false, keys: Vec<PushKey> = [] }
+
+// Never inlined, so that `serve_listeners`, which mounts everything, does not grow by it.
+@inline(never)
+priv fn push_doors() -> PushDoors needs { DataFeeds, SocialDesk } {
+    let doors = PushDoors { feeds: DataFeeds.enabled(), social: SocialDesk.enabled() }
+    for key in DataFeeds.push_keys() { doors.keys.push(key.clone()) }
+    for key in SocialDesk.push_keys() { doors.keys.push(key.clone()) }
+    doors
+}
+
+/// None for a path that takes no signed push now. It looks at the start of the path only: the limits of a
+/// push belong to its route, so whoever reads or hashes more than a little must ask `match_status` too.
+priv fn push_door(path: str, doors: PushDoors) -> Option<PushDoor> {
+    if doors.feeds && path.starts_with(FEED_PUSH_PATH) { return .Some(.Feed) }
+    if doors.social && path.starts_with(SOCIAL_ZOOM) { return .Some(.Social) }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum PushDoor { Feed, Social }
+
+/// The refusal that the headers of a push alone call for, or None to read its body. The proof is a
+/// signature over the body, so only its length can be judged yet. That the source is unknown is not said
+/// here: the answer would come before the body, and so tell the names of sources from others.
+priv fn push_gate(req: http.Request, door: PushDoor, wall_ms: u64) -> Option<http.Response> {
+    if sent_by_browser(req) { return .Some(feed_reply(403, "forbidden")) }
+    let zoom = req.header("x-zm-signature") ?? ""
+    if door == .Social || !zoom.is_empty() {
+        if zoom.len() != 67 || !zoom.starts_with("v0=") { return .Some(feed_reply(401, "unauthorized")) }
+        if freemix.data.zoom_hook_fresh(req.header("x-zm-request-timestamp") ?? "", wall_ms) {
+            let long = (std.num.parse_u64(req.header("Content-Length") ?? "") ?? 0) > freemix.data.MAX_ZOOM_HOOK_BYTES
+            return if long { .Some(feed_reply(413, "too_large")) } else { .None }
+        }
+    } else {
+        if (req.header("X-FreeMix-Signature") ?? "").len() != 64 { return .Some(feed_reply(401, "unauthorized")) }
+        if feed_push_fresh(std.num.parse_u64(req.header("X-FreeMix-Timestamp") ?? "") ?? 0, wall_ms) { return .None }
+    }
+    .Some(feed_reply(409, "timestamp_out_of_window"))
+}
+
+/// Stands in for the secret of a source that does not exist. It is written here, so it opens nothing.
+priv const NO_PUSH_SECRET: str = "no-such-source-0123456789-0123456789"
+
+/// `feed` is the data source whose operator should see the refusal.
+priv struct UnprovenPush { answer: http.Response, feed: Option<u64> }
+
+/// The refusal of a push whose signature does not fit, and of whatever else comes to a push door by
+/// another method or to a path without a route. None for everything else. For the HTTP worker: hashing
+/// 262,144 bytes on the show thread would let a stranger take time from the picture. The route judges again
+/// what gets through, as `WebBoundary` does its Host. A source that does not exist is hashed as well, so
+/// neither the answer nor its time tells its name from others. The gate asks this too, without the body, when
+/// it has refused a push by its headers, so that it is counted: the length is then only in the header.
+priv fn unproven_push(req: http.Request, doors: PushDoors) -> Option<UnprovenPush> {
+    let path = std.bytes.to_str(req.path()) ?? ""
+    let .Some(door) = push_door(path, doors) else { return .None }
+    if req.match_status != 200 {
+        let answer = if req.match_status == 405 { http.Response.wrong_method(req.allow) } else { feed_reply(404, "not_found") }
+        return .Some(UnprovenPush { answer, feed: .None })
+    }
+    // The routes refuse these without a hash.
+    if sent_by_browser(req) { return .None }
+    let start = if door == .Feed { FEED_PUSH_PATH.len() } else { SOCIAL_ZOOM.len() }
+    let source: str = path[start..path.len()].clone()
+    let zoom = door == .Social || req.header("x-zm-signature") is .Some(_)
+    let body = req.body_bytes()
+    let secret = NO_PUSH_SECRET
+    let known = false
+    let feed: Option<u64> = .None
+    for key in doors.keys {
+        if key.door != door || key.zoom != zoom || key.source != source { continue }
+        secret = key.secret.clone()
+        known = true
+        feed = if door == .Feed { .Some(key.at) } else { .None }
+    }
+    let size = std.num.max(body.len(), std.num.parse_u64(req.header("Content-Length") ?? "") ?? 0)
+    if zoom && size > freemix.data.MAX_ZOOM_HOOK_BYTES { return .Some(UnprovenPush { answer: feed_reply(413, "too_large"), feed }) }
+    let proven = if zoom { freemix.data.zoom_hook_signed(secret, req.header("x-zm-request-timestamp") ?? "", req.header("x-zm-signature") ?? "", body) }
+        else { feed_push_signed(source, secret, std.num.parse_u64(req.header("X-FreeMix-Timestamp") ?? "") ?? 0, req.header("X-FreeMix-Signature") ?? "", body) }
+    if proven && known { return .None }
+    .Some(UnprovenPush { answer: feed_reply(401, "unauthorized"), feed })
+}
+
 /// `POST /v1/data/{source}` for signed updates. It takes no cookie, bearer
 /// token or paired device, and refuses anything a browser sent, so another
 /// site cannot drive it. Mount it inside `WebBoundary`, which checks Host.
@@ -20,10 +117,8 @@ pub layer DataPush: http.App needs { http.App, DataFeeds, std.sys.Clock } {
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
         if !path.starts_with(FEED_PUSH_PATH) || !DataFeeds.enabled() { return http.App.handle(mut req) }
-        if req.method() != .Post { return http.Response.wrong_method("POST") }
-        if req.header("Origin").is_some() || req.header("Cookie").is_some() || req.header("Sec-Fetch-Site").is_some() {
-            return feed_reply(403, "forbidden")
-        }
+        if req.method() != .Post { return http.Response.wrong_method(req.allow) }
+        if sent_by_browser(req) { return feed_reply(403, "forbidden") }
         let source: str = path[FEED_PUSH_PATH.len()..path.len()].clone()
         if req.header("x-zm-signature") is .Some(signed) {
             let (now_ms, wall_ms) = zoom_clock()

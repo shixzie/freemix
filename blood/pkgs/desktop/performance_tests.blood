@@ -100,4 +100,10 @@ test "performance: inspector follows realized Preview and clears stale details o
     desk.online = false
     performance_preview(mut tiles, desk, r)
     assert tiles[2].title == "  Offline" && tiles[3].title.is_empty()
+    desk.online = true
+    let silent = fixture(8)
+    silent.inputs[1].without_sound = .Some(true)
+    desk.status = .Some(move silent)
+    performance_preview(mut tiles, desk, r)
+    assert tiles[4].title == "  Camera 2" && tiles[5].title == "#42  ·  Live without its sound"
 }

@@ -4,6 +4,9 @@ priv struct ScreenKid {
     spec: freemix.process.ProcSpec
     out: Vec<u8> = []
     log: str = ""
+    /// What came through the pipe that `ProcSpec.note` asks for, and whether that was closed.
+    note: Vec<u8> = []
+    noted: bool = false
     exit: Option<u8> = .None
     gone: bool = false
 }
@@ -27,6 +30,8 @@ priv service ScreenScript {
     /// The newest live child of a program, or zero.
     fn running(program: str) -> u64
     fn args(id: u64) -> Vec<str>
+    /// The text on the child's second input, once that has ended. None before, and for a child without one.
+    fn note(id: u64) -> Option<str>
     fn live() -> u64
 }
 
@@ -53,6 +58,12 @@ priv layer ScreenKids: freemix.process.Processes, ScreenScript {
         }
     }
     fn args(id: u64) -> Vec<str> { stage.with { mut s => s.kids[id - 1].spec.args.clone() } }
+    fn note(id: u64) -> Option<str> {
+        stage.with { mut s =>
+            let k = s.kids[id - 1]
+            if k.spec.note && k.noted { .Some(std.text.from_utf8_lossy(k.note.view_of())) } else { .None }
+        }
+    }
     fn live() -> u64 {
         stage.with { mut s =>
             let n = 0u64
@@ -98,12 +109,17 @@ priv layer ScreenKids: freemix.process.Processes, ScreenScript {
         }
         freemix.process.StderrTail { bytes: std.bytes.of_str(log), dropped: 0 }
     }
-    fn close(id: u64, port: freemix.process.ProcPort) {}
+    fn close(id: u64, port: freemix.process.ProcPort) { if port == .Note { stage.with { mut s => s.kids[id - 1].noted = true } } }
     fn stop(id: u64, policy: freemix.process.StopPolicy) {}
     fn release(id: u64) { stage.with { mut s => s.kids[id - 1].gone = true } }
     fn abort(id: u64) { stage.with { mut s => s.kids[id - 1].gone = true } }
     fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
-    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer { .Closed }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer {
+        if port != .Note { return .Closed }
+        let data = bytes.to_vec()
+        stage.with { mut s => s.kids[id - 1].note.push_bytes(data) }
+        .Moved { bytes: bytes.len() }
+    }
 }
 
 priv fn screen_process(pid: u64, parent: u64, started: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -248,17 +264,25 @@ test "screen live: application sound mixes its own streams and stops with the wi
             later(2100)
             let tap = ScreenScript.running("parec")
             assert ScreenScript.args(tap).contains("--monitor-stream=8")
-            let pcm = tone(2000, 0.25f32)
+            // Pieces of 20 ms, the first one split inside a sample.
+            let pcm = tone(960, 0.25f32)
             ScreenScript.send(tap, pcm[0..5])
-            ScreenFeeds.poll()
+            later(20)
             assert ScreenFeeds.read(id, 960)?.audio.is_none()
             ScreenScript.send(tap, pcm[5..])
-            ScreenFeeds.poll()
+            later(20)
+            assert ScreenFeeds.read(id, 960)?.audio.is_none()
+            ScreenScript.send(tap, pcm)
+            later(20)
+            // A pull and the room for jitter are there, and not yet a piece more.
+            assert ScreenFeeds.read(id, 960)?.audio.is_none()
+            ScreenScript.send(tap, pcm)
+            later(20)
             let taken = ScreenFeeds.read(id, 960)?
             let .Some(sound) = taken.audio else { assert false; return }
             assert sound.len() == 1920 && sound[0] == 0.25 && sound[1919] == 0.25
             let .Some(clock) = taken.device_sync else { assert false; return }
-            assert clock.kind == .Screen && clock.primed && clock.buffered_frames == TAP_LEAD
+            assert clock.kind == .Screen && clock.primed && clock.buffered_frames == clock.target_frames
             assert ScreenFeeds.status(id)?.sound == .Live
             screen_process(40, 1, 9000)?
             later(600)
@@ -317,8 +341,13 @@ test "pipewire: a video node comes back by itself, and the default output is hea
             for _ in 0..3 { ScreenFeeds.poll() }
             let tap = ScreenScript.running("freemix-desktop")
             assert ScreenScript.args(tap) == ["sound", "default"].to_vec()
-            ScreenScript.send(tap, tone(4000, 0.25))
-            ScreenFeeds.poll()
+            for _ in 0..2 {
+                ScreenScript.send(tap, tone(1920, 0.25))
+                later(40)
+                assert ScreenFeeds.read(id, 1920)?.audio.is_none()
+            }
+            ScreenScript.send(tap, tone(1920, 0.25))
+            later(40)
             assert ScreenFeeds.read(id, 1920)?.audio == .Some(Vec.filled(3840, 0.25f32)) && ScreenFeeds.status(id)?.sound == .Live
             // The default output changed: the tap ends and the next one follows it.
             ScreenScript.finish(tap, "No such device", 5)

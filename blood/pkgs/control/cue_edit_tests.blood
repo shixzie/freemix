@@ -42,6 +42,8 @@ test "cue authoring: definitions read back exactly through the wire" {
         .Media { input: cw_fix(3), operation: .Seek { frame: 8 } }, .Page { input: cw_fix(3), page: 2 }, .Stream { target: 4, on: false },
         .Overlay { channel: 8, input: cw_fix(1) }, .AudioMute { input: cw_fix(1), muted: true }, .AudioGain { input: cw_fix(1), gain_millidb: -5 },
         .Wait { frames: 2 }, .Delay { millis: 3 }, .Script { script: 1 }, .Cue { list: 1, cue: 2 },
+        .Preview { input: .Selected }, .Preview { input: cw_fix(2) }, .OverlayOff { channel: 8 },
+        .FadeToBlack { active: true, duration_frames: 1 }, .FadeToBlack { active: false, duration_frames: 3_600 },
     ]
     for action in every { assert cue_edit_saved_step(cue_edit_wire_step(action)) == .Ok(action.clone()) }
     let show = cw_show([[cw_cue(1, [.Cut], true), cw_cue(2, [.Wait { frames: 3 }, .Cut])]])

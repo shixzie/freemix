@@ -145,7 +145,12 @@ pub struct CompiledClip {
     pub frame_count: u64,
     pub transition_in_frames: u64,
     pub program_audio: bool,
+    /// Another camera of the event whose sound plays instead of the angle's.
+    @std.Json(omit_empty: true) pub sound_angle: Option<CameraId> = .None,
 }
+
+/// The camera whose sound plays, if the clip has any.
+pub fn CompiledClip.sound_camera(clip: CompiledClip) -> CameraId { clip.sound_angle ?? clip.angle }
 
 pub fn CompiledClip.output_end(clip: CompiledClip) -> u64 {
     clip.output_start + clip.frame_count
@@ -373,6 +378,23 @@ pub struct ReelTimeline {
     pub clips: Vec<ReelClipSpec>,
     pub fade_in_frames: u64,
     pub fade_out_frames: u64,
+    /// Without one every clip plays the sound of its own angle.
+    @std.Json(omit_empty: true) pub sound: Option<ReelSound> = .None,
+}
+
+/// Where the sound of all clips comes from, if not from their angles.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ReelSound {
+    /// This project input, which has to be an angle of the event of every clip with sound.
+    Input { input: u64 }
+    Off
+}
+
+/// The camera of `input` in an event, whose pictures may be the replay's own or a recording session's.
+pub fn ReplayEvent.camera_of(event: ReplayEvent, input: u64) -> Option<CameraId> {
+    if recorded_camera(input) is .Some(camera) { if ReplayEvent.has_angle(event, camera) { return .Some(camera) } }
+    let camera = CameraId { value: input }
+    if ReplayEvent.has_angle(event, camera) { .Some(camera) } else { .None }
 }
 
 pub fn ReelTimeline.new(frame_rate: ReelFrameRate) -> ReelTimeline {
@@ -428,6 +450,7 @@ pub fn ReelTimeline.validate(reel: ReelTimeline) -> () fails { ReelError } {
     let _rate = ReelFrameRate.new(reel.frame_rate.numerator, reel.frame_rate.denominator)?
     check_fades(reel.fade_in_frames, reel.fade_out_frames)?
     if reel.clips.len() > MAX_REEL_CLIPS { fail ReelError.TooManyClips { maximum: MAX_REEL_CLIPS } }
+    if reel.sound is .Some(.Input { input }) { if input == 0 { fail ReelError.InvalidSound } }
     let seen = Set.new<u64>()
     for clip in reel.clips {
         if clip.id.value == 0 || clip.event_id.value == 0 || clip.angle.value == 0 {
@@ -613,6 +636,19 @@ priv fn reel_output_frames(
     }
 }
 
+/// Whether a clip of the reel is heard, and the camera whose sound it has instead of its own.
+priv fn spec_sound(reel: ReelTimeline, spec: ReelClipSpec, event: ReplayEvent) -> (bool, Option<CameraId>) fails { ReelError } {
+    let audible = spec.program_audio && reel.sound != .Some(.Off)
+    let sound_angle: Option<CameraId> = .None
+    if audible && reel.sound is .Some(.Input { input }) {
+        let .Some(camera) = ReplayEvent.camera_of(event, input) else {
+            fail ReelError.SoundNotInEvent { event: spec.event_id, input }
+        }
+        if camera != spec.angle { sound_angle = .Some(camera) }
+    }
+    (audible, sound_angle)
+}
+
 /// Compiles clips against current captured events into exact output frames.
 pub fn ReelTimeline.compile(
     reel: ReelTimeline,
@@ -648,6 +684,7 @@ pub fn ReelTimeline.compile(
             fail ReelError.ReelTooLong { maximum: MAX_REEL_FRAMES }
         }
         let transition = ReelClipTransition.frames(spec.transition_in)
+        let (audible, sound_angle) = spec_sound(reel, spec, event)?
         let output_start = if compiled.len() == 0 {
             match spec.transition_in {
                 ReelClipTransition.Cut => {},
@@ -684,7 +721,8 @@ pub fn ReelTimeline.compile(
             output_start,
             frame_count,
             transition_in_frames: transition,
-            program_audio: spec.program_audio,
+            program_audio: audible,
+            sound_angle,
         })
     }
     let total_frames = if compiled.len() == 0 { 0u64 } else {
@@ -713,7 +751,7 @@ pub fn validate_compiled_reel(reel: CompiledReel) -> () fails { ReelError } {
     let end: u64 = 0
     let previous_available: u64 = 0
     for clip in reel.clips {
-        if clip.id.value == 0 || clip.event_id.value == 0 || clip.angle.value == 0 {
+        if clip.id.value == 0 || clip.event_id.value == 0 || clip.angle.value == 0 || CompiledClip.sound_camera(clip).value == 0 {
             fail ReelError.InvalidClipPlan(clip.id)
         }
         let first = seen.len() == 0
@@ -753,6 +791,9 @@ pub enum ReelError {
     UnknownClip(HighlightId)
     UnknownEvent(EventId)
     AngleNotInEvent { event: EventId, camera: CameraId }
+    /// The event of a clip with sound has no angle of the input that the reel takes its sound from.
+    SoundNotInEvent { event: EventId, input: u64 }
+    InvalidSound
     InvalidFrameRate { numerator: u64, denominator: u64 }
     InvalidSpeed { numerator: u64, denominator: u64 }
     TrimLeavesNoMedia(HighlightId)

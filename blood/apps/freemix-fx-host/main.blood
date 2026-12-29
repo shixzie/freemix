@@ -257,6 +257,12 @@ pub fn main() -> u8 needs { std.sys.Host } {
             }
         }
     }
+    if std.os.linux() && args.len() == 1 && args[0] == "--libraries" {
+        provide { std.Unsafe } { provide { freemix.dynlib.Loader } {
+            std.sys.Stdio.write_out(library_lines([freemix.effects.FX_EGL, freemix.effects.FX_GLEW].to_vec())) catch { _ => return 4 }
+            return 0
+        } }
+    }
     if std.os.linux() && args.len() == 1 && args[0] == "--prove-isf-gl" {
         provide { std.Unsafe } { provide { FxSys, freemix.dynlib.Loader, freemix.confine.Kernel } {
             prove_isf_gl() catch { why => {
@@ -266,7 +272,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             return 0
         } }
     }
-    let external = args.len() >= 6 && args.len() <= 6 + freemix.effects.MAX_ISF_IMAGES * 2 && args.len() % 2 == 0
+    let external = args.len() >= 6 && args.len() <= 6 + (freemix.effects.MAX_ISF_IMAGES + 1) * 2 && args.len() % 2 == 0
     if !std.os.linux() || (args.len() != 3 && !external) { return usage() }
     if args[0] != "--draw" && !(args.len() == 3 && args[0] == "--inspect-isf") && !(external && args[0] == "--inspect-approved") { return usage() }
     let width = std.num.parse_u64(args[1]) ?? 0

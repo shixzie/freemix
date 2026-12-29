@@ -2,37 +2,23 @@
 # MIDI timecode through a real ALSA MIDI port. This machine's kernel may have none, so the kernel of Debian runs in an
 # emulated machine (QEMU, no KVM needed) with snd-virmidi: the daemon opens /dev/snd/midiC0D0 there, and mido is on the
 # other side of the kernel's sequencer. The port is also taken away and given back by the driver, as with a pulled cable.
-# Needs the built freemixd and freemix-cli; installs the rest. The emulated machine is slow: no picture is judged here.
+# Needs the built freemixd and freemix-cli; tools/ci/peers.sh fetches the kernel. The emulated machine is slow: no picture is judged here.
 . tools/e2e/lib.sh
 need_x86 "this machine's programs run in an x86-64 guest"
 need_binary freemixd
 need_binary freemix-cli
 [ -s tools/e2e/mtc_kernel.py ] || fail "tools/e2e/mtc_kernel.py is missing"
-export DEBIAN_FRONTEND=noninteractive
 have() { command -v "$1" >/dev/null 2>&1; }
-{ have qemu-system-x86_64 && have cpio && have modprobe && have depmod && have xz && [ -x /bin/busybox ] && [ -e /usr/lib/x86_64-linux-gnu/libasound.so.2 ]; } || {
-    [ "$(id -u)" = 0 ] && have apt-get || fail "this script needs qemu-system-x86_64, busybox (static), cpio, kmod, xz and libasound2"
-    apt-get update -qq >/dev/null 2>&1 || true
-    apt-get install -y -qq --no-install-recommends qemu-system-x86 busybox-static cpio kmod xz-utils libasound2 >"$FM_WORK/apt.log" 2>&1 ||
-        apt-get install -y -qq --no-install-recommends qemu-system-x86 busybox-static cpio kmod xz-utils libasound2t64 >"$FM_WORK/apt.log" 2>&1 || { tail -5 "$FM_WORK/apt.log"; fail "packages"; }
-}
+{ have qemu-system-x86_64 && have cpio && have modprobe && have depmod && have xz && [ -x /bin/busybox ] && [ -e /usr/lib/x86_64-linux-gnu/libasound.so.2 ]; } ||
+    lacks_packages qemu-system-x86 busybox-static cpio kmod xz-utils libasound2t64
 need python3 ffmpeg qemu-system-x86_64
 MTC_TOOLS=${MTC_TOOLS:-/root/mtc-tools/lib}
-[ -f "$MTC_TOOLS/mtc_reference.py" ] || sh tools/e2e/mtc_tools.sh || fail "the MIDI timecode reference cannot be installed"
+[ -f "$MTC_TOOLS/mtc_reference.py" ] || sh tools/e2e/mtc_tools.sh || exit $?
 # mido's own way to ALSA's sequencer.
-[ -d "$MTC_TOOLS/rtmidi" ] || python3 -m pip install -q --target "$MTC_TOOLS" python-rtmidi==1.5.8 >"$FM_WORK/pip.log" 2>&1 || { tail -5 "$FM_WORK/pip.log"; fail "python-rtmidi"; }
+[ -d "$MTC_TOOLS/rtmidi" ] || lacks_peer mtc-tools "python-rtmidi in $MTC_TOOLS"
 
 K="${FM_KERNEL_DIR:-/var/tmp/fm-guest-kernel}"
-if [ ! -s "$K/ok" ]; then
-    rm -rf "$K"; mkdir -p "$K"
-    P=$(apt-cache depends linux-image-amd64 | sed -n 's/.*Depends: \(linux-image-[0-9][^ ]*\)$/\1/p' | head -1)
-    [ -n "$P" ] || fail "no kernel package is known here"
-    (cd "$K" && apt-get download "$P" >/dev/null 2>&1 && dpkg-deb -x ./*.deb . && rm -f ./*.deb) || fail "the kernel package $P"
-    V=$(ls "$K"/usr/lib/modules 2>/dev/null || ls "$K"/lib/modules)
-    [ -d "$K/lib/modules" ] || ln -s usr/lib "$K/lib"
-    depmod -b "$K" "$V" || fail "depmod"
-    echo "$V" >"$K/ok"
-fi
+[ -s "$K/ok" ] || lacks_peer guest-kernel "a kernel in $K"
 V=$(cat "$K/ok")
 echo "VERSIONS kernel $V, $(qemu-system-x86_64 --version | head -1)"
 for m in snd-virmidi snd-seq 9p; do modprobe -d "$K" -S "$V" --show-depends "$m" >/dev/null 2>&1 || fail "this kernel has no $m"; done

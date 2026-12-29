@@ -35,6 +35,7 @@ test "tls verify: the installed FFmpeg never records rtsps unless it checks the 
         if !std.sys.Fs.exists("/usr/bin/ffmpeg")? { return }
         let checks = probe_tls("/usr/bin/ffmpeg")?
         let version = query("/usr/bin/ffmpeg", ["-version"])?.text
+        assert avformat_of("/usr/bin/ffmpeg") == avformat_major(version) && avformat_of("/nowhere/ffmpeg") == 0
         assert checks.addresses == (checks.names && !version.contains("--enable-openssl")) && checks.rtsps == (checks.names && avformat_major(version) >= 62)
         let file = DirectFile.new("/nowhere/a.mp4", RecordPlan {})?
         let begun = try DirectCopy.start("/usr/bin/ffmpeg", DirectSource { url: "rtsps://127.0.0.1:9/key-SECRET" }, move file)

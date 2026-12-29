@@ -893,7 +893,7 @@ pub struct PagedSlide {
     pub notes: str,
     /// The title of the page after this one.
     @std.Json(omit_empty: true) pub next: str = "",
-    /// Why a changed file on disk is not what plays.
+    /// Why a changed file on disk is not what plays, or `PAGE_TURN_DROPPED`.
     @std.Json(omit_empty: true) pub notice: str = "",
 }
 

@@ -221,12 +221,15 @@ pub fn ShowState.free_overlay_channel(show: ShowState) -> u8 {
     1u8
 }
 
-pub fn ShowState.frame_ms(show: ShowState) -> u64 {
-    let num = show.frame_rate.num
-    let den = show.frame_rate.den
-    if num == 0 { return 33 }
-    let ms = den * 1_000 / num
-    if ms == 0 { 1 } else { ms }
+/// The milliseconds that `frames` output frames play at a speed, rounded down
+/// once for all of them. One frame has no whole number of milliseconds at most
+/// rates, so a clock must not add up the length of a frame.
+pub fn ShowState.frames_as_ms(show: ShowState, frames: u64, speed_permille: u64 = 1_000) -> u64 {
+    let rate = show.frame_rate
+    if rate.num == 0 { return frames.saturating_mul(33) }
+    let scale = rate.den.saturating_mul(speed_permille)
+    let whole = (frames / rate.num).saturating_mul(scale)
+    whole.saturating_add((frames % rate.num).saturating_mul(scale) / rate.num)
 }
 
 /// Converts milliseconds to whole output frames, rounded up, at least one.
@@ -401,6 +404,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         for a in project.output_aux_buses { if a.output == out.id { row.aux_bus = .Some(a.bus.to_u8()) } }
         for a in project.output_mix_minus { if a.output == out.id { row.mix_minus = .Some(a.input) } }
         for a in project.fade_to_black_output_durations { if a.output == out.id { row.fade_duration = .Some(a.frames) } }
+        row.fade_excluded = project.fade_to_black_excluded_outputs.contains(out.id)
         outputs.push(move row)
     }
     let scripts: Vec<ShowScript> = []
@@ -456,6 +460,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         live_lan: project.live_lan.clone()
         multiviews: project.multiviews.clone()
         display_outputs: project.display_outputs.clone()
+        safe_area_guides: project.safe_area_guides.clone()
         project_locked: project.locked
         history: ShowHistory.empty()
         current_frame: project.playlist.observed_frame

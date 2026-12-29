@@ -96,7 +96,12 @@ priv fn sync_readings(live: MediaState) -> Vec<SyncReading> {
     }
     if live.relay is .Some(host) {
         for bind in host.binds {
-            if bind.clock is .Some(clock) { out.push(sync_reading(bind.status, .Capture, clock.left)) }
+            if bind.clock is .Some(clock) {
+                let r = sync_reading(bind.status, .Capture, clock.left)
+                // The picture runs ahead of its sound: the operator is told.
+                if bind.lead_ns > RELAY_LEAD_NS { r.limited = true }
+                out.push(r)
+            }
         }
     }
     for feed in live.omt.feeds {
@@ -338,7 +343,9 @@ priv fn sound_outputs(status: MediaStatus) -> Vec<(str, HeadphoneOutputStatus)> 
 priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
     let out = ShowFacts { costs: live.costs.clone() }
     if timecode_trouble(live.timecode) is .Some(t) { out.timecode = .Some((t.free_ms / 1_000, t.jumps)) }
+    out.surface = live.surface.map { move c => (c.presses, c.pulls) }
     for (name, s) in sound_outputs(status) { out.sounds.push((name.clone(), s.underruns, s.device_gaps)) }
+    if status.relay is .Some(r) { out.shortages = node_shortage_rows(r.returns) }
     for d in status.destinations {
         if d.generation == 0 || !d.desired || !(d.state is "live" | "congested" | "recording" | "running") { continue }
         out.encoders.push(encoder_counters(live, d))
@@ -346,10 +353,14 @@ priv fn show_facts(live: MediaState, status: MediaStatus) -> ShowFacts {
     for slot in live.destinations {
         if storage_directory(slot) is .Some(dir) && !out.volumes.contains(dir) && out.volumes.len() < 16 { out.volumes.push(dir) }
     }
-    if live.guests is .Some(g) { out.returns = .Some(g.pictures.tallies.clone()) }
+    if live.guests is .Some(g) {
+        out.returns = .Some(g.pictures.tallies.clone())
+        for row in talk_shortage_rows(g.talk) { out.shortages.push(row.clone()) }
+    }
     out.scenes = live.video.scene_reuse()
     out.texture = texture_rows(live.texture)
     out.visuals = visual_rows(live.visuals)
+    out.lighting = live.lighting.rows.clone()
     if live.motion.active() > 0 || !live.motion.signals().is_empty() || live.motion.failures() > 0 {
         out.motion = .Some(MotionFacts { routes: live.motion.active(), taps: live.motion.signals().len(),
             reads: live.motion.analyses(), nanos: live.motion.elapsed(), faults: live.motion.failures() })
@@ -383,11 +394,12 @@ priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<D
         health_due(watch, now_ms)
     }
     if !due { return }
-    let (status, sync, free, starts, helpers, facts, looks, clock, claimed, stopped) = media.with { live =>
+    let (status, sync, free, starts, helpers, facts, looks, clock, claimed, sound) = media.with { live =>
         let status = describe_media(live)
         let facts = show_facts(live, status)
-        (status, sync_readings(live), live.disk.available, helper_starts(live), helper_count(live), facts, input_looks(live), timecode_trouble(live.timecode) ?? TimecodeTrouble {}, omt_claims(live), live.sound.stopped.is_some())
+        (status, sync_readings(live), live.disk.available, helper_starts(live), helper_count(live), facts, input_looks(live), timecode_trouble(live.timecode) ?? TimecodeTrouble {}, omt_claims(live), sound_reading(live))
     }
+    let stuck = media.with { live => (live.surface ?? SurfaceCounts {}).stuck }
     let host = StatisticsDesk.signals()
     let (news, paces) = health.with { mut watch =>
         // Before the measurement below, which starts the count of ticks over.
@@ -395,11 +407,12 @@ priv fn watch_health(media: std.sync.Mutex<MediaState>, health: std.sync.Mutex<D
         let paces = watch.inputs.paces()
         let restarts = note_helpers(mut watch, starts, helpers, now_ms)
         let extra = show_readings(mut watch, status, fenced, restarts, now_ms)
+        extra.push(freemix.control.HealthReading { rule: .TBarStuck, milli: milli_of(stuck) })
         // Without a source nothing is wrong, and what fired resolves.
         extra.push(freemix.control.HealthReading { rule: .TimecodeLost, milli: std.num.min<u64>(clock.free_ms, 86_400_000).to_i64() })
         extra.push(freemix.control.HealthReading { rule: .TimecodeJump, milli: std.num.min<u64>(clock.jump_milli, 1_000_000_000_000).to_i64() })
         extra.push(freemix.control.HealthReading { rule: .OmtAddressClaimed, milli: milli_of(claimed) })
-        extra.push(freemix.control.HealthReading { rule: .SoundStopped, milli: if stopped { 1_000 } else { 0 } })
+        extra.push(freemix.control.HealthReading { rule: .SoundStopped, milli: sound })
         // Retiring the last reader resolves its alert. An unmeasured
         // interval on an existing reader still means unknown.
         let worst: Option<u64> = if paces.is_empty() { .Some(0u64) } else { freemix.daemon_statistics.worst_input_share(paces) }

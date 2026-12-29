@@ -10,6 +10,12 @@ grep -Fxq 'Effects: 12 RGBA frames matched; 5 warm, 7 showable; one in flight; r
 echo 'PASS isolated effects helper: built-in channel swap, warm-up and shutdown'
 grep -Fxq 'Effects: re-enabled with a fresh helper, warmed again and reaped' "$FM_WORK/effects.log"
 
+# What doctor asks: a line for each library that the helper opens by name.
+libraries=$(timeout 8 "$FM_BIN/freemix-fx-host" --libraries)
+printf '%s\n' "$libraries"
+for name in libEGL.so.1 libGLEW.so.2.2; do printf '%s\n' "$libraries" | grep -Eqx "$name (ok|missing)"; done
+[ "$(printf '%s\n' "$libraries" | wc -l)" -eq 2 ]
+
 # Keep the helper's file-size limit at zero: capture output through a pipe.
 plan=$(timeout 8 "$FM_BIN/freemix-fx-host" --inspect-isf 320 180 <<'ISF'
 /*{
@@ -52,7 +58,13 @@ selected=$(mktemp -d "$FM_WORK/effects.XXXXXXXX")
 selected=$(cd "$selected" && pwd -P)
 cc -std=c11 -Wall -Wextra -Werror -shared -fPIC -o "$selected/mirror.so" tools/e2e/ffgl_fixture.c -l:libGL.so.1
 cp tools/e2e/isf_fixture.fs "$selected/history.fs"
-for effect in mirror.so history.fs; do
+# What needs no GLEW comes first. Everything after the shader has an FFGL plug-in in it.
+timeout -k 2 25 "$FM_BIN/freemix-fx-probe" "$FM_BIN/freemix-fx-host" --reload
+for effect in history.fs mirror.so; do
+    if [ "$effect" = mirror.so ] && printf '%s\n' "$libraries" | grep -Fxq 'libGLEW.so.2.2 missing'; then
+        echo "NEEDS libglew2.2 (Fedora: libGLEW), for the FFGL plug-ins of the rest"
+        exit 77
+    fi
     log="$FM_WORK/$effect.log"
     timeout -k 2 24 "$FM_BIN/freemix-fx-probe" "$FM_BIN/freemix-fx-host" --approved "$selected" "$effect" >"$log" 2>&1 || {
         cat "$log"
@@ -70,7 +82,6 @@ cp tools/e2e/isf_transition.fs "$selected/transition.fs"
 timeout -k 2 20 "$FM_BIN/freemix-fx-probe" "$FM_BIN/freemix-fx-host" --live "$selected"
 cc -std=c11 -Wall -Wextra -Werror -shared -fPIC -DFM_ROLE=1 -DFM_FAILURES -o "$selected/fault.so" tools/e2e/ffgl_fixture.c -l:libGL.so.1
 timeout -k 2 25 "$FM_BIN/freemix-fx-probe" "$FM_BIN/freemix-fx-host" --faults "$selected"
-timeout -k 2 25 "$FM_BIN/freemix-fx-probe" "$FM_BIN/freemix-fx-host" --reload
 
 # Directory selection only. The inventory process must survive a bad
 # shader, a disallowed link and an unresponsive initializer, then continue.

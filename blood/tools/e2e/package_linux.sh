@@ -4,14 +4,7 @@
 . tools/e2e/lib.sh
 # Others read what this makes.
 umask 022
-if ! command -v man >/dev/null && [ "$(id -u)" = 0 ]; then
-    apt-get update -qq >/dev/null 2>&1 || true
-    apt-get install -y -qq man-db >/dev/null 2>&1 || fail "cannot install man-db"
-fi
-if ! command -v rpmbuild >/dev/null && [ "$(id -u)" = 0 ]; then
-    apt-get update -qq >/dev/null 2>&1 || true
-    apt-get install -y -qq rpm >/dev/null 2>&1 || fail "cannot install rpm"
-fi
+for tool in man rpmbuild cpio; do command -v $tool >/dev/null || lacks_packages man-db rpm cpio; done
 need python3 rpmbuild rpm dpkg-deb sha256sum man systemd-analyze bash
 P=tools/package
 python3 -B $P/package.py mac
@@ -108,7 +101,6 @@ systemd-analyze security --offline=true "$FM_WORK/units/freemix.service" 2>/dev/
 pass "systemd takes the unit"
 rpm -K --nosignature "$OUT/freemix.rpm" >/dev/null || fail "rpm finds the package damaged"
 mkdir "$FM_WORK/unrpm"
-if ! command -v cpio >/dev/null; then apt-get install -y -qq cpio >/dev/null 2>&1 || fail "cannot install cpio"; fi
 (cd "$FM_WORK/unrpm" && rpm2cpio "$OUT/freemix.rpm" | cpio -idm --quiet) || fail "the rpm cannot be opened"
 grep -v '^#' "$FM_WORK/unrpm/usr/share/freemix/manifest.tsv" | awk -F'\t' '{print $1 "  " $4}' >"$FM_WORK/rpmsums"
 [ -s "$FM_WORK/rpmsums" ] && (cd "$FM_WORK/unrpm/usr" && sha256sum --quiet -c "$FM_WORK/rpmsums") || fail "the list of files in the rpm is not that of its files"

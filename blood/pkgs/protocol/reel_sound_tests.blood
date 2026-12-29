@@ -1,0 +1,75 @@
+namespace freemix.protocol
+
+priv fn rst_clip() -> ReelClip {
+    ReelClip { event: 4, angle: WireInputId { value: 2 }, trim_in_frames: 1, trim_out_frames: 2, speed_percent: 50, reverse: false, dissolve_frames: 0 }
+}
+
+/// A reel whose every number is as long as it can be.
+priv fn rst_longest(count: u64) -> ReelSpec {
+    let clips: Vec<ReelClip> = []
+    for i in 0..count {
+        clips.push(ReelClip {
+            event: std.u32.MAX - i.to_u32(), angle: WireInputId { value: std.u64.MAX }, trim_in_frames: MAX_REEL_TRIM_FRAMES
+            trim_out_frames: MAX_REEL_TRIM_FRAMES, speed_percent: 100, reverse: false
+            dissolve_frames: if i == 0 { 0 } else { MAX_REEL_DISSOLVE_FRAMES }, id: .Some(MAX_REEL_CLIP_ID - i), sound: .Some(false)
+        })
+    }
+    ReelSpec {
+        id: std.u64.MAX, name: std.text.repeat("n", MAX_REEL_NAME_BYTES), clips, sound: .Some(.Input { input: WireInputId { value: std.u64.MAX } })
+        music: .Some(ReelMusic { path: "/${std.text.repeat("m", 200)}", level_percent: 100, duck_percent: 100 })
+    }
+}
+
+test "reel sound: the longest reel of 256 clips fits one protocol line of 65,536 bytes, and 257 clips are refused" {
+    assert MAX_REEL_CLIPS == 256 && MAX_LINE_BYTES == 65_536
+    let spec = rst_longest(MAX_REEL_CLIPS)
+    spec.validate()?
+    let status = ServerMessage.ReelStatus(ReelStatusMessage {
+        server: ServerIdentity { engine_id: "engine", project_id: "project", state_epoch: 1, log_id: "log" }, sequence: std.u64.MAX, request_id: .Some("r1")
+        reels: [ReelStatus { id: spec.id, spec: spec.clone(), total_frames: .Some(1), error: .Some(std.text.repeat("e", MAX_REEL_ERROR_BYTES)) }]
+        exports: [], library: .Some(ReelLibraryPart { reels: 1, newest: std.u64.MAX })
+    })
+    let line = encode_server_line(status)?
+    assert line.len() > 48_000 && line.len() < 52_000 && line.len() < MAX_LINE_BYTES
+    assert decode_server_line(line)? == status
+    // An edit sends every clip back.
+    let edit = ReelOperation.Edit { edit: ReelEdit { reel: spec.id, base: .Read { fingerprint: spec.fingerprint() }, name: spec.name.clone(), clips: spec.clips.clone() } }
+    assert edit.is_valid()
+    let sent = encode_client_line(.Command(CommandMessage {
+        protocol: CURRENT_PROTOCOL_VERSION, id: "c", idempotency_key: "k", expected_revision: .Some(1), deadline_ms: .None, payload: .Reel { operation: edit }
+    }))?
+    assert sent.len() < MAX_LINE_BYTES && decode_client_line(sent)? is .Command(_)
+    assert (try rst_longest(MAX_REEL_CLIPS + 1).validate()) is .Err(.TooManyItems { .. })
+}
+
+test "reel sound: a choice is part of the fingerprint, and a reel without one keeps its bytes" {
+    let old = "{\"id\":3,\"name\":\"Best\",\"clips\":[{\"event\":4,\"angle\":2,\"trim_in_frames\":1,\"trim_out_frames\":2,\"speed_percent\":50,\"reverse\":false,\"dissolve_frames\":0}],\"music\":null}"
+    let spec = ReelSpec { id: 3, name: "Best", clips: [rst_clip()], music: .None }
+    assert std.json.encode(spec) == old && std.json.decode<ReelSpec>(old)? == spec
+    let plain = spec.fingerprint()
+    // What is as it would be without a word is the same reel.
+    assert ReelSpec { sound: .Some(.Angle), clips: [ReelClip { sound: .Some(true), ..rst_clip() }], ..spec.clone() }.fingerprint() == plain
+    let seen = [plain].to_vec()
+    for other in [
+        ReelSpec { sound: .Some(.Off), ..spec.clone() }, ReelSpec { sound: .Some(.Input { input: WireInputId { value: 2 } }), ..spec.clone() }
+        ReelSpec { sound: .Some(.Input { input: WireInputId { value: 3 } }), ..spec.clone() }
+        ReelSpec { clips: [ReelClip { sound: .Some(false), ..rst_clip() }], ..spec.clone() }
+    ] {
+        assert !seen.contains(other.fingerprint()) && std.json.decode<ReelSpec>(std.json.encode(other))? == other
+        seen.push(other.fingerprint())
+    }
+}
+
+test "reel sound: both commands cross the wire and are checked before they are sent" {
+    for sound in [ReelSound.Angle, .Off, .Input { input: WireInputId { value: 7 } }] {
+        let op = ReelOperation.Sound { edit: ReelSoundEdit { reel: 3, fingerprint: std.u64.MAX, sound } }
+        assert op.is_valid() && op.token() == "reel_sound" && std.json.decode<ReelOperation>(std.json.encode(op))? == op
+        assert reel_sound_word(sound.word()) == .Some(sound)
+    }
+    assert !ReelOperation.Sound { edit: ReelSoundEdit { reel: 0, fingerprint: 1, sound: .Off } }.is_valid()
+    assert !ReelOperation.Sound { edit: ReelSoundEdit { reel: 3, fingerprint: 1, sound: .Input { input: WireInputId { value: 0 } } } }.is_valid()
+    let clip = ReelOperation.Clip { edit: ReelClipEdit { reel: 3, clip: .Id { id: 1 }, change: .Sound { on: false } } }
+    assert clip.is_valid() && std.json.decode<ReelOperation>(std.json.encode(clip))? == clip
+    for bad in ["", "0", "-1", "Angle", "2 ", "on"] { assert reel_sound_word(bad).is_none() }
+    assert reel_sound_switch("on") == .Some(true) && reel_sound_switch("off") == .Some(false) && reel_sound_switch("yes").is_none()
+}

@@ -323,7 +323,7 @@ test "Stinger titles take and leave on their own clock without restarting the or
     let project = freemix.model.Project {}
     let id = freemix.switcher.input(3)
     let runtime = animated_tag()?
-    let _ = runtime.advance(1200)
+    let _ = runtime.advance_frames(1200, TITLE_TEST_MS)
     runtime.pause()
     show.inputs[2].source = .Title
     show.titles.push(freemix.engine.ShowTitle { input: id, runtime, template_id: 1, on_air_channel: .None })
@@ -355,18 +355,18 @@ test "title intro, hold and outro sample phase-local time and reuse unchanged ra
     show.switcher.overlays[0].take(id)
     let p: u64 = (10 * 64 + 10) * 4
     assert render(mut cache, show, project, [], .Program, 64, 32)?.data[p] == 0
-    let _ = show.titles[0].runtime.advance(1000)
+    let _ = show.titles[0].runtime.advance_frames(1000, TITLE_TEST_MS)
     assert render(mut cache, show, project, [], .Program, 64, 32)?.data[p] == 255
     assert render(mut cache, show, project, [], .Program, 64, 32)?.data[p] == 255
     assert cache.title_hits() == 1
     show.titles[0].runtime.off_air()
-    let _ = show.titles[0].runtime.advance(500)
+    let _ = show.titles[0].runtime.advance_frames(500, TITLE_TEST_MS)
     let mid = render(mut cache, show, project, [], .Program, 64, 32)?
     assert mid.data[p] > 100 && mid.data[p] < 150
 }
 
 test "monitor burst stays within simulated monitor cadence" {
-    provide { std.sys.Clock.Live } {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
         let cache = Cache.new()
         let show = freemix.engine.ShowState.demo()
         show.switcher.overlays[0].take(freemix.switcher.input(3))
@@ -382,6 +382,7 @@ test "monitor burst stays within simulated monitor cadence" {
             assert png.len() > 32
             least = std.num.min<u64>(least, std.sys.Clock.now() - start)
         }
+        std.sys.Stdio.eprintln("monitor picture: the quickest of twelve took ${least / 1_000} us")
         assert least < freemix.render.SIMULATED_MONITOR_INTERVAL_MS * 1_000_000
     }
 }

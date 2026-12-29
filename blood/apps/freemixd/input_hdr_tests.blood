@@ -1,0 +1,33 @@
+namespace freemixd_main
+
+test "input hdr: the snapshot and the report say what became of HDR pictures, also for an alias, and no longer once they are gone" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let p = default_demo_project()?
+        p.input_lifecycle[3].lifecycle.closed = true
+        let config = control_config_for(bun_options("volatile.freemix")?, p)
+        let core = freemix.control.ControlCore.from_project(config, p)?
+        let live = new_media()
+        live.native = true
+        let film = FeedStatus { kind: "media", input: 1, state: "playing", hdr: wire_hdr_view(.Some(.Mapped)) }
+        let cell = FeedStatus { kind: "network", input: 2, state: "playing", hdr: wire_hdr_view(.Some(.TableFailed)) }
+        let lost = FeedStatus { kind: "network", input: 3, state: "failed", offline: .Some(.NetworkUnavailable), hdr: .Some(.Mapped) }
+        live.inactive_inputs = [film.clone(), cell, lost, FeedStatus { kind: "media", input: 4, state: "playing", hdr: .Some(.Mapped) }]
+        provide { DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
+            let snap = freemix.ingress.Authority.snapshot()?
+            let .Some(.InputAvailability(sample)) = DaemonMaintenance.availability_sample() else { assert false; return }
+            assert sample.hdr.len() == 2 && sample.hdr[0].hdr == .Mapped && sample.hdr[1].hdr == .TableFailed
+            assert snap.inputs[0].lifecycle.hdr == .Some("hdr_mapped") && snap.inputs[0].lifecycle.hdr_reason.is_none()
+            assert snap.inputs[1].lifecycle.hdr == .Some("hdr_unmapped") && snap.inputs[1].lifecycle.hdr_reason == .Some("table_failed")
+            assert snap.inputs[2].lifecycle.hdr.is_none() && snap.inputs[3].lifecycle.hdr.is_none()
+            for row in snap.inputs {
+                let state = row.lifecycle.clone()
+                sample.apply_row(row.input, mut state)
+                assert state == row.lifecycle
+            }
+        }
+        let feeds = [film].to_vec()
+        alias_statuses([AliasBinding { input: freemix.types.InputId { value: 9 }, source: .Some(freemix.types.InputId { value: 1 }) }], mut feeds)
+        assert feeds.len() == 2 && input_hdr(feeds, 9) == .Some(.Mapped) && input_hdr(feeds, 7).is_none()
+    }
+    assert wire_hdr_view(.None).is_none() && wire_hdr_view(.Some(.Unsupported)) == .Some(.CodingUnsupported) && wire_hdr_view(.Some(.FilterMissing)) == .Some(.FilterMissing)
+}

@@ -72,7 +72,8 @@ priv fn script_log_text(text: str) -> str {
 }
 
 /// Notes the runs that began, and those that somebody stopped, since the
-/// last call. `by` says who asked, where that is known.
+/// last call. `by` says who asked, where that is known. A failure is told
+/// by `part`, once it is saved or given up.
 pub fn ScriptLog.follow(mut log: ScriptLog, grants: freemix.engine.ScriptGrants, frame: u64, by: str = "") {
     if log.open.is_empty() && grants.rows.is_empty() { return }
     let gone: Vec<(u64, u64)> = []
@@ -82,7 +83,7 @@ pub fn ScriptLog.follow(mut log: ScriptLog, grants: freemix.engine.ScriptGrants,
         log.close(row.0)
     }
     for grant in grants.rows {
-        if (log.open.any { row => row.0 == grant.run }) { continue }
+        if grant.failure.is_some() || (log.open.any { row => row.0 == grant.run }) { continue }
         log.open.push((grant.run, grant.script))
         log.note(grant.run, grant.script, frame, "started", by)
     }
@@ -128,6 +129,13 @@ pub fn ScriptLog.part(mut log: ScriptLog, part: freemix.engine.ScriptPart) {
             log.close(part.run)
         },
     }
+}
+
+/// The run of `script` that the log knows last.
+pub fn ScriptLog.latest_run(log: ScriptLog, script: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for row in log.lines { if row.script == script { found = .Some(row.run) } }
+    found
 }
 
 /// The oldest lines above `after`, of `script` if one is named.

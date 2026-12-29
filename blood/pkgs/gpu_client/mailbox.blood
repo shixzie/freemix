@@ -59,7 +59,8 @@ pub enum Budget {
     Diagnostic
 }
 
-// Charge two snapshots, one private output and either the one-slot ring or two pipe copies.
+// Charge two snapshots, one private output and either the one-slot ring or two pipe copies. The inset is
+// charged as a whole canvas, which is more than it takes.
 priv fn payload(c: freemix.gpu_job.Canvas, framed: bool) -> u64 {
     let n = c.source().bytes()
     let room = c.room()

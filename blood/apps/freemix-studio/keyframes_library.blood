@@ -29,11 +29,20 @@ priv fn kf_writing(l: KfLibraryState) -> bool {
     false
 }
 
+/// Nothing was written and the file is sound: another window has it, or it
+/// takes no more. The list still holds, and the operator can try again.
+priv fn kf_store_again(error: KfStoreError) -> bool { error is .Locked | .Full }
+
 priv fn kf_library_answer(mut port: KeyframesPort, result: Result<KfLibrary, KfStoreError>) {
     let .Some(job) = port.state.library.pending.take() else { return }
     port.state.library.sent = false
-    port.state.library.version += 1
     port.state.library.select = .None
+    if result is .Err(e) && !(job is .Read) && kf_store_again(e) {
+        media_refuse(mut port.tally)
+        if port.state.library.shown { port.state.edit.note = kf_store_problem(e) }
+        return
+    }
+    port.state.library.version += 1
     match result {
         .Err(e) => {
             if !(job is .Read) { media_refuse(mut port.tally) }

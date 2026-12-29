@@ -1,0 +1,16 @@
+namespace freemix.studio_admin
+
+test "Studio guards an edit of the project's guides with the revision that it showed" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Graphics)?
+        let guides = freemix.protocol.ProjectGuides { center_4_3: true }
+        assert !s.act(.ProjectGuides { guides: guides.clone(), revision: 4 }, 3)
+        assert s.act(.ProjectGuides { guides: guides.clone(), revision: 5 }, 4)
+        let c = last_command()?
+        assert c.expected_revision == .Some(5) && c.payload == .SetProjectGuides { guides: guides.clone() }
+        answer(.Accepted { id: c.id.clone(), revision: 6, scheduled_frame: .None })?
+        inject(batch(6, .ProjectGuidesChanged { guides: guides.clone() }))?
+        s.step(target()?, 5)
+        assert s.view().tone == .Good && s.view().project_guides == guides
+    }
+}

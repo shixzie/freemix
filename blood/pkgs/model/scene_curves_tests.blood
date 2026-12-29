@@ -1,0 +1,18 @@
+namespace freemix.model
+
+priv const SCM_NUMBERS: [str; 12] = ["x", "y", "width", "height", "scale", "rotation", "tilt", "opacity", "crop_x", "crop_y", "crop_width", "crop_height"]
+
+test "scene curves: a key of every number may name a curve, and the project writes it by name" {
+    for property in SCM_NUMBERS {
+        for easing in [SavedTitleEasing.CubicInOut, SavedTitleEasing.BackOut, SavedTitleEasing.Hold] {
+            let keys: Vec<AnimationKeyframe> = [AnimationKeyframe { frame: 0, value: 5, easing: .Some(easing) }, AnimationKeyframe { frame: 30, value: 90 }]
+            let scene = mck_scene(property, keys)
+            assert (try scene.check_animation()).is_ok()
+            let text = std.json.encode(scene.animation)
+            assert text.contains("{\"frame\":0,\"value\":5,\"easing\":\"") && text.contains("{\"frame\":30,\"value\":90}")
+            assert std.json.decode<SceneAnimation>(text)? == scene.animation
+        }
+        // A number still has no color.
+        assert (try mck_scene(property, [mck_key(0, "#00FF00FF", .Some(.Hold))]).check_animation()).is_err()
+    }
+}

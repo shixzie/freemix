@@ -21,6 +21,12 @@ priv struct Peer {
     heard: u64 = 0
     /// Position in `tx` behind the last subscription events.
     events_end: u64 = 0
+    /// The function that this vMix client waits for.
+    parked: Option<ParkedFunction> = .None
+    /// What the functions of this vMix client have left on the mixes, for its lines that came while one of them waited.
+    own: Option<freemix.ingress.PreviewBook> = .None
+    /// `rx` holds what came while the client waited.
+    unread: bool = false
     closing: bool
     drop_now: bool
     reason: freemix.server.CloseReason
@@ -83,15 +89,52 @@ priv fn from_browser(line: str) -> bool {
         .any { verb => line.starts_with(verb) }
 }
 
+/// Whether lines of it are here that nobody has looked at.
+priv fn has_lines(peer: Peer) -> bool { peer.unread || peer.next_line < peer.pending.len() }
+
+priv fn split_lines(mut peer: Peer) -> bool {
+    let .Ok(lines) = (try peer.rx.extract_lines()) else {
+        peer.reason = .ProtocolErrors
+        return false
+    }
+    peer.pending = lines
+    peer.next_line = 0
+    true
+}
+
+/// One line of a vMix client. False: it is hung up on.
+priv fn vmix_line(mut peer: Peer, line: str, config: Config, mut desk: VmixDesk, mut sequence: u64, now: u64) -> bool needs { freemix.api.VmixHost } {
+    if from_browser(line) { return false }
+    peer.heard = std.num.max(now, 1u64)
+    let .Some(caller) = config.trusted_vmix else { return false }
+    vmix_input(mut peer, line, caller, config.trusted_vmix_also, mut desk, mut sequence, now)
+}
+
+/// One line of a control session. False: the session takes no more.
+priv fn session_line(id: u64, line: str, mut desk: VmixDesk, mut sequence: u64, now: u64) -> bool
+    needs { freemix.server.SessionServer, freemix.api.VmixHost } {
+    let report = freemix.server.SessionServer.submit_client_line(id, line, now)
+    if report.outcome is .VmixFunctions { request_id, functions } {
+        session_functions(id, request_id, functions, mut desk, mut sequence, now)
+    }
+    !(report.state is .Closed || report.state is .Draining)
+}
+
 priv fn receive(mut peer: Peer, config: Config, mut desk: VmixDesk, mut sequence: u64, now: u64) -> bool needs {
     std.sys.Net, freemix.api.TokenAuthenticator, freemix.server.SessionServer, freemix.api.VmixHost,
 } {
+    // One answer after the other. See park.blood.
+    if peer.parked.is_some() { return true }
     let http_peer = peer.kind == .Http || peer.kind == .Status
     if (http_peer || (peer.kind == .Control && peer.link is .None))
         && now.saturating_sub(peer.started) >= 5_000 { return false }
     if peer.kind == .Vmix && vmix_idle(peer, now) { return false }
     // Never read ahead while an earlier receive still has work. A client
     // can pipeline requests regardless of how TCP coalesces its writes.
+    if peer.pending.len() == 0 && peer.unread {
+        peer.unread = false
+        if !split_lines(mut peer) { return false }
+    }
     if peer.pending.len() == 0 {
         let room = peer.rx.remaining_room()
         if room == 0 { return false }
@@ -99,29 +142,17 @@ priv fn receive(mut peer: Peer, config: Config, mut desk: VmixDesk, mut sequence
         let .Some(n) = read_socket(peer.raw, mut peer.rx.buffer, limit) else { return false }
         if n == 0 { return true }
         if http_peer { return http_input(mut peer, config, mut desk, mut sequence, now) }
-        let .Ok(lines) = (try peer.rx.extract_lines()) else {
-            peer.reason = .ProtocolErrors
-            return false
-        }
-        peer.pending = lines
-        peer.next_line = 0
+        if !split_lines(mut peer) { return false }
     }
     for _ in 0..8 {
         let .Some(line) = peer.pending.get_cloned(peer.next_line) else { break }
         peer.pending[peer.next_line] = ""
         peer.next_line += 1
         if peer.kind == .Vmix {
-            if from_browser(line) { return false }
-            peer.heard = std.num.max(now, 1u64)
-            let .Some(caller) = config.trusted_vmix else { return false }
-            if !vmix_input(mut peer, line, caller, config.trusted_vmix_also, mut desk, mut sequence, now) { return false }
-            if peer.closing { break }
+            if !vmix_line(mut peer, line, config, mut desk, mut sequence, now) { return false }
+            if peer.closing || peer.parked.is_some() { break }
         } else if link_session(peer.link) is .Some(id) {
-            let report = freemix.server.SessionServer.submit_client_line(id, line, now)
-            if report.outcome is .VmixFunctions { request_id, functions } {
-                session_functions(id, request_id.clone(), functions.clone(), mut desk, mut sequence, now)
-            }
-            if report.state is .Closed || report.state is .Draining { break }
+            if !session_line(id, line, mut desk, mut sequence, now) { break }
         } else if !authenticate(mut peer, line, now) {
             return false
         } else if peer.closing { break }

@@ -105,13 +105,13 @@ priv fn agent_cue_status(s: freemix.protocol.CueDeskStatus) -> AgentCueStatus {
 }
 
 @derive(std.Json)
-priv struct AgentCuePicture { preview: Option<str>, program: Option<str>, overlays: Vec<AgentCueOverlay> }
+priv struct AgentCuePicture { preview: Option<str>, program: Option<str>, overlays: Vec<AgentCueOverlay>, black: bool }
 
 @derive(std.Json)
 priv struct AgentCueOverlay { channel: u8, input: str }
 
 @derive(std.Json)
-priv struct AgentCueGoStep { in_frames: str, list: str, cue: str, step: u32, does: str, input: Option<str> }
+priv struct AgentCueGoStep { in_frames: str, list: str, cue: str, step: u32, does: str, input: Option<str>, channel: Option<u8> }
 
 @derive(std.Json)
 priv struct AgentCueGoFault { in_frames: str, list: str, cue: str, step: u32, issue: str }
@@ -135,7 +135,7 @@ priv struct AgentCuePreview {
 priv fn agent_cue_picture(p: freemix.protocol.CueGoPicture) -> AgentCuePicture {
     AgentCuePicture {
         preview: agent_input_text(p.preview), program: agent_input_text(p.program),
-        overlays: p.overlays.map { o => AgentCueOverlay { channel: o.channel, input: "${o.input.value}" } },
+        overlays: p.overlays.map { o => AgentCueOverlay { channel: o.channel, input: "${o.input.value}" } }, black: p.black,
     }
 }
 
@@ -150,7 +150,8 @@ priv fn agent_cue_preview(msg: freemix.protocol.CueDeskMessage, list: u64) -> Ag
     let out = AgentCuePreview {
         frame: "${msg.frame}", list: "${p.list}", cue: agent_decimal(p.cue), refused: p.refused.clone(), needs: p.needs.clone(),
         steps: p.steps.map { s => AgentCueGoStep {
-            in_frames: "${s.in_frames}", list: "${s.list}", cue: "${s.cue}", step: s.step, does: s.does.token(), input: agent_input_text(s.input) } },
+            in_frames: "${s.in_frames}", list: "${s.list}", cue: "${s.cue}", step: s.step, does: s.does.token(), input: agent_input_text(s.input),
+            channel: s.channel } },
         more: p.more, fault, before: agent_cue_picture(p.before), now: agent_cue_picture(p.now), after: agent_cue_picture(p.after),
         standby: agent_decimal(p.standby),
     }
@@ -290,7 +291,7 @@ priv fn agent_clock_reply(args: std.json.Value, msg: freemix.protocol.ClockDeskR
 // ---------------------------------- feeds ----------------------------------
 
 @derive(std.Json)
-priv struct AgentFeedProblem { field: str, status: str }
+priv struct AgentFeedProblem { field: str, status: str, @std.Json(omit_empty: true) element: Option<str> = .None }
 
 @derive(std.Json)
 priv struct AgentFeedDetail {
@@ -361,7 +362,12 @@ priv struct AgentDataPreview {
     writes: bool
     fields: Vec<AgentDataField>
     more_fields: u32
+    elements: Vec<AgentDataElement>
 }
+
+/// `hides`: what the row would do, null when it leaves the element as it is.
+@derive(std.Json)
+priv struct AgentDataElement { element: str, name: str, status: str, hides: Option<bool>, hidden: bool }
 
 @derive(std.Json)
 priv struct AgentDataTaken { mapping: str, serial: str }
@@ -370,7 +376,7 @@ priv fn agent_feed_mapping(row: freemix.protocol.FeedDeskMapping) -> AgentFeedMa
     let detail: Option<AgentFeedDetail> = .None
     if row.detail is .Some(d) {
         let problems: Vec<AgentFeedProblem> = []
-        for p in d.problems { problems.push(AgentFeedProblem { field: "${p.field}", status: p.status.clone() }) }
+        for p in d.problems { problems.push(AgentFeedProblem { field: "${p.field}", status: p.status.clone(), element: agent_decimal(p.element) }) }
         let last_result: Option<str> = .None
         if d.last is .Some(last) { last_result = .Some(last.result.token()) }
         detail = .Some(AgentFeedDetail {
@@ -422,10 +428,11 @@ priv fn agent_feed_reply(path: str, args: std.json.Value, id: str, msg: freemix.
         .Taken { mapping, serial } => AgentReply { revision: msg.revision, data: agent_value(AgentDataTaken { mapping: mapping.clone(), serial: "${serial}" })? }
         .Preview { preview } => {
             let out = AgentDataPreview { mapping: preview.mapping.clone(), ready: preview.ready, row: agent_decimal(preview.row), rows: "${preview.rows}",
-                stale: preview.stale, writes: preview.writes, fields: [], more_fields: preview.more_fields }
+                stale: preview.stale, writes: preview.writes, fields: [], more_fields: preview.more_fields, elements: [] }
             for f in preview.fields {
                 out.fields.push(AgentDataField { field: "${f.field}", name: f.name.clone(), status: f.status.clone(), value: f.value.clone(), shown: f.shown.clone() })
             }
+            for e in preview.elements { out.elements.push(AgentDataElement { element: "${e.element}", name: e.name.clone(), status: e.status.clone(), hides: e.hides, hidden: e.hidden }) }
             AgentReply { revision: msg.revision, data: agent_value(out)? }
         }
     }

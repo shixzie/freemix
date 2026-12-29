@@ -2,9 +2,9 @@ namespace freemix.data
 
 // One read-only MySQL or MariaDB query without any I/O, in the shape of the
 // PostgreSQL one: bytes go in through `feed`, bytes come out of `take`. The
-// password travels as a salted digest; the server may ask for the password
-// itself only when the connection is encrypted. Text from the server's errors
-// is never passed on.
+// password travels as a salted digest, on an open connection only if the grant
+// says so; the server may ask for the password itself only when the connection
+// is encrypted. Text from the server's errors is never passed on.
 
 priv const MAX_MY_PACKET_BYTES: u64 = 4_194_304
 priv const MAX_MY_COLUMNS: u64 = 256
@@ -20,7 +20,8 @@ priv const MY_BINARY: u16 = 63
 @derive(Copy, Eq, Show)
 pub enum MyError {
     LoginRefused
-    /// The server wants the password itself, or TLS, on an open connection.
+    /// The server wants the password itself, or TLS, on an open connection, or
+    /// a digest that the grant does not let out there.
     LoginUnsafe
     /// A way to log in that this client does not speak.
     LoginUnknown
@@ -104,7 +105,7 @@ pub fn MySession.wants_seal(s: MySession) -> bool { s.step == .Sealing }
 /// Bytes that came before encryption could be from anyone, so they end it.
 pub fn MySession.sealed(mut s: MySession) fails { MyError } {
     if s.step != .Sealing || s.rx.len() != 0 { fail MyError.Protocol }
-    my_hello(mut s)
+    my_hello(mut s)?
 }
 
 /// The answer, once the whole of it has arrived.
@@ -245,7 +246,7 @@ priv fn my_greeting(mut s: MySession, body: [u8]) fails { MyError } {
     // Another way to log in: offer the newer one, and let the server switch.
     s.plugin = my_plugin(name) ?? MyPlugin.CachingSha2
     if !s.secure {
-        my_hello(mut s)
+        my_hello(mut s)?
         return
     }
     // Someone in between could take this bit out; that must not open the connection.
@@ -272,12 +273,12 @@ priv fn my_opening(mut out: std.bytes.Bytes, bits: u32) {
     for _ in 0..23 { out.push_byte(0) }
 }
 
-priv fn my_hello(mut s: MySession) {
+priv fn my_hello(mut s: MySession) fails { MyError } {
+    let proof = my_answer(s)?
     let out = std.bytes.Bytes.new()
     my_opening(mut out, if s.secure { MY_CLIENT | MY_TLS } else { MY_CLIENT })
     out.push_bytes(std.bytes.of_str(s.query.user).view_of())
     out.push_byte(0)
-    let proof = my_proof(s.plugin, s.query.password, s.salt.view_of())
     out.push_byte(proof.len().to_u8())
     out.push_bytes(proof.view_of())
     out.push_bytes(std.bytes.of_str(s.query.database).view_of())
@@ -285,6 +286,13 @@ priv fn my_hello(mut s: MySession) {
     out.push_bytes(if s.plugin == .Native { b"mysql_native_password\0" } else { b"caching_sha2_password\0" })
     my_send(mut s, out.view_of())
     s.step = .Login
+}
+
+/// The only way a proof gets out. Both kinds are fast digests: one that was
+/// overheard is enough to find a weak password by trying.
+priv fn my_answer(s: MySession) -> Vec<u8> fails { MyError } {
+    if !s.secure && !s.query.plain_login { fail MyError.LoginUnsafe }
+    my_proof(s.plugin, s.query.password, s.salt.view_of())
 }
 
 /// Native: SHA1(p) ^ SHA1(salt SHA1(SHA1(p))).
@@ -336,7 +344,7 @@ priv fn my_login(mut s: MySession, body: [u8]) fails { MyError } {
             if body.len < at + 20 || body.len > at + 21 { fail MyError.Protocol }
             s.plugin = plugin
             s.salt = body[at..at + 20].to_vec()
-            let proof = my_proof(plugin, s.query.password, s.salt.view_of())
+            let proof = my_answer(s)?
             my_send(mut s, proof.view_of())
         }
         1 => {

@@ -1,0 +1,14 @@
+namespace freemix.routing
+
+test "guest echo: the board calls a guest with a weak figure ready" {
+    let status = gb_status()
+    let report = status.people[0].report ?? freemix.protocol.GuestDeviceReport { camera: .Unknown, microphone: .Unknown, speaker: .Unknown, audio_on: false, video_on: false }
+    assert guest_board_ready(status.people[0])
+    report.echo_loss_db10 = .Some(0)
+    status.people[0].report = .Some(report)
+    assert guest_board_ready(status.people[0])
+    assert guest_board_text(status).contains(" waiting ready ")
+    report.round_trip_ms = .Some(301)
+    status.people[0].report = .Some(report)
+    assert !guest_board_ready(status.people[0])
+}

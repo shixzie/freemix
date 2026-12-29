@@ -40,7 +40,9 @@ test "live fields: a stream is listened to first, and one that is interlaced has
     let spec = SourceSpec { input: .Url("srt://127.0.0.1:9"), video: .Some(FIELDS_25), audio: true }
     let span = Span { at_us: 0 }
     let first = chain_of(decode_args(spec, 0, span, true, true)?)
-    assert first.starts_with("split=3[one][more][on];[one]select=") && first.contains("nullsink;[on]setpts=") && !first.contains("dif=")
+    assert first.starts_with("split[felt][on];[felt]setpts=") && first.contains("nullsink;[on]setpts=") && !first.contains("dif=")
+    // With FFmpeg 7.1 a side branch that drops a picture, or is behind the show, leaves the show without any.
+    assert !first.contains("select=") && !first.contains("trim=") && first.contains("(100000000+4*N+")
     let look = Picture { fields: .Flagged, deinterlacer: .Bwdif }
     let next = chain_of(decode_args(spec, 0, span, true, true, 2, look)?)
     assert next.starts_with("bwdif=mode=send_frame:parity=auto:deint=interlaced,setpts=")
@@ -98,7 +100,9 @@ test "live fields: a stream that turns interlaced later gets a second connection
             ScreenScript.finish(ask, "", 0)
             for _ in 0..3 { Sources.poll(0) }
             let second = ScreenScript.running("ffmpeg")
-            assert second != first && second != ask && chain_of(ScreenScript.args(second)).starts_with("bwdif=mode=send_frame:parity=auto:deint=interlaced,")
+            ScreenScript.say(second, SMALL_LINE)
+            Sources.poll(0)
+            assert second != first && second != ask && (ScreenScript.note(second) ?? "").starts_with("bwdif=mode=send_frame:parity=auto:deint=interlaced,")
             // Nobody else sees it, and the first one goes on.
             assert Sources.list() == [id].to_vec() && ScreenScript.live() == 2
             send_pictures(first, 3, 2)

@@ -43,8 +43,10 @@ priv fn parse_modes(text: str) -> Vec<VideoMode> fails { DeviceError } {
     let modes: Vec<VideoMode> = []
     let w = 0u64
     let h = 0u64
+    let pixels: CameraPixels = .Other
     for raw in text.split("\n") {
         let line = raw.trim()
+        if line.starts_with("[") { pixels = camera_pixels(line) }
         if line.starts_with("Size:") || line.starts_with("[") {
             w = 0
             h = 0
@@ -61,9 +63,9 @@ priv fn parse_modes(text: str) -> Vec<VideoMode> fails { DeviceError } {
         if parts.len() != 2 { continue }
         let rate = std.num.parse_f64(parts[1].split(" ")[0]) ?? 0.0
         if !(rate >= 1.0 && rate <= 240.0) { continue }
-        let mode = VideoMode { width: w, height: h, fps: (rate + 0.5).to_u64() }
+        let mode = VideoMode { width: w, height: h, fps: (rate + 0.5).to_u64(), pixels }
         if !modes.contains(mode) {
-            if modes.len() >= 256 { fail DeviceError.Overflow }
+            if modes.len() >= 1024 { fail DeviceError.Overflow }
             modes.push(mode)
         }
     }

@@ -1,0 +1,26 @@
+namespace freemix.server
+
+test "reel sound: who may edit reels may choose their sound, and nobody else" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { PendingReplay } {
+            let input = freemix.protocol.WireInputId { value: 2 }
+            for (role, allowed) in [
+                (freemix.protocol.Role.Admin, true), (.Graphics, true), (.Operator, false), (.Audio, false), (.Replay, false), (.Viewer, false)
+            ] {
+                for operation in [
+                    freemix.protocol.ReelOperation.Sound { edit: freemix.protocol.ReelSoundEdit { reel: 7, fingerprint: 1, sound: .Input { input } } }
+                    .Clip { edit: freemix.protocol.ReelClipEdit { reel: 7, clip: .Id { id: 1 }, change: .Sound { on: false } } }
+                ] {
+                    let core = ready_core(test_config())?
+                    let id = admit_and_activate(mut core, role, role, 0)?
+                    let _ = take_outbound(mut core, id)
+                    let report = dispatch_managed_line(mut core, id, desk_line(.Reel { operation: operation.clone() })?, 1)
+                    assert report.authority_invoked == allowed
+                    let replies = take_outbound(mut core, id)
+                    if allowed { assert replies.lines.is_empty() }
+                    else { assert decode_command_result_line(replies.lines[0]) is .Rejected { code: "forbidden", .. } }
+                }
+            }
+        }
+    }
+}

@@ -13,13 +13,14 @@ priv const LIMIT: u64 = 64
 /// so that one token never keeps the holders of another out.
 priv const PER_TOKEN: u64 = 32
 
-// Secrets live only in this layer's in-memory table. No Show or JSON derives.
-priv struct Session {
-    key: str
-    csrf: str
-    token: str
-    host: str
-    issued: u64
+// Secrets live only in the table of the layer that serves the pages. No Show or JSON derives.
+// The type is public so that a program can hold that table, see [[session_table]]; its fields are not.
+pub struct Session {
+    priv key: str
+    priv csrf: str
+    priv token: str
+    priv host: str
+    priv issued: u64
 }
 
 priv fn nonce() -> Option<str> needs { std.sys.Random } {
@@ -124,7 +125,7 @@ priv fn visible_ascii(token: str) -> bool {
 }
 
 /// Signs in with an access token or, when pairing is mounted, a pairing code.
-priv fn login(req: http.Request, form: str, host: str, es: bool, store: std.sync.Mutex<Vec<Session>>, deck: bool) -> http.Response
+priv fn login(req: http.Request, form: str, host: str, es: bool, store: std.sync.Shared<std.sync.Mutex<Vec<Session>>>, deck: bool) -> http.Response
     needs { std.sys.Random, std.sys.Clock, freemix.api.TokenAuthenticator, freemix.web_access.WebAccess, freemix.web_access.ClientAddress } {
     if !equal_secret(cookie(req, CHALLENGE), field(form, "csrf")) { return problem(403, es) }
     let token = field(form, "token")
@@ -163,12 +164,12 @@ priv fn login(req: http.Request, form: str, host: str, es: bool, store: std.sync
 }
 
 /// `None` when entropy or the session table is exhausted.
-priv fn start_session(token: str, host: str, previous: str, store: std.sync.Mutex<Vec<Session>>) -> Option<Session>
+priv fn start_session(token: str, host: str, previous: str, store: std.sync.Shared<std.sync.Mutex<Vec<Session>>>) -> Option<Session>
     needs { std.sys.Random, std.sys.Clock } {
     let .Some(key) = nonce() else { return .None }
     let .Some(csrf) = nonce() else { return .None }
     let session = Session { key, csrf, token: token.clone(), host: host.clone(), issued: seconds() }
-    let ok = store.with { mut sessions => install(mut sessions, session, previous) }
+    let ok = store.with_mutex { mut sessions => install(mut sessions, session, previous) }
     if ok { .Some(session) } else { .None }
 }
 
@@ -179,6 +180,30 @@ priv fn device_label(agent: str) -> str {
         if std.text.contains(agent, name) { return if name == "Macintosh" { "Mac" } else { name.clone() } }
     }
     "Web browser"
+}
+
+/// An empty table of sign-ins. A program that also judges requests by their headers gives the
+/// same one to `LocalizedBrowser` and to [[signed_in]], and ends it with [[end_sessions]].
+pub fn session_table() -> std.sync.Shared<std.sync.Mutex<Vec<Session>>> { std.sync.Shared.new_mutex<Vec<Session>>([]) }
+
+/// Forgets every sign-in.
+pub fn end_sessions(move table: std.sync.Shared<std.sync.Mutex<Vec<Session>>>) { std.sync.Shared.release_mutex(move table) }
+
+/// The session of a cookie, with those that ended thrown away.
+priv fn held_session(store: std.sync.Shared<std.sync.Mutex<Vec<Session>>>, key: str, host: str, now: u64) -> Option<Session> {
+    store.with_mutex { mut sessions =>
+        purge(mut sessions, now, "")
+        find_session(sessions, key, host)
+    }
+}
+
+/// Whether the headers alone show a sign-in that still counts: what the pages ask, and before the
+/// body of a form is read. They ask again afterwards, since a permission may end meanwhile.
+pub fn signed_in(req: http.Request, store: std.sync.Shared<std.sync.Mutex<Vec<Session>>>) -> bool needs { freemix.api.TokenAuthenticator, std.sys.Clock } {
+    let key = cookie(req, COOKIE)
+    if key.is_empty() { return false }
+    let .Some(session) = held_session(store, key, req.header("Host") ?? "", seconds()) else { return false }
+    freemix.api.TokenAuthenticator.authenticate(session.token).is_some()
 }
 
 priv fn seconds() -> u64 needs { std.sys.Clock } {

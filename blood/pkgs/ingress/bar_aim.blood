@@ -1,0 +1,17 @@
+namespace freemix.ingress
+
+// Orders to a held T-bar can wait for the project's disk behind the orders of others. So an order that names its T-bar
+// goes to the show with the numbers of that T-bar, and they are compared when the order is carried out.
+
+pub const TBAR_REPLACED_CODE: str = "tbar_replaced"
+pub const TBAR_REPLACED_WORDS: str = "Another T-bar is held on this mix now; nothing was changed, look and press again"
+pub const TBAR_MOVED_CODE: str = "tbar_moved"
+pub const TBAR_MOVED_WORDS: str = "Somebody else moved this T-bar; nothing was changed, look and take hold of it again"
+
+/// The revisions of the show that began a T-bar and that moved it last, as whoever gives the order saw them.
+@derive(Copy, Eq, Show, std.Json)
+pub struct BarAim {
+    pub began: u64
+    /// None: the order is good wherever that T-bar stands.
+    @std.Json(omit_empty: true) pub moved: Option<u64> = .None
+}

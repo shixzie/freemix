@@ -1742,6 +1742,44 @@ pub struct LiveLanStatus {
     pub url: str,
     pub viewers: u8,
     pub egress_kbps: u32,
+    /// While it is live. The lines above are of the last second.
+    @std.Json(omit_empty: true) pub load: Option<LiveLanLoad> = .None,
+}
+
+/// One viewer of LiveLAN. Nothing here tells who or where it is.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LiveLanViewer {
+    /// Counts up while the daemon runs and is never used twice.
+    pub number: u32
+    pub sent_kbps: u32
+    /// Segments, each a second of the show, that it jumped over.
+    pub skipped: u32
+    /// Since it last asked for something or took a byte.
+    pub quiet_ms: u32
+}
+
+/// What LiveLAN costs the network. `sent_kbps` is measured: media given to the viewers' connections, without
+/// headers. `planned_*` is calculated from the rates that the encoder was started with.
+@derive(Eq, Show, std.Json)
+pub struct LiveLanLoad {
+    /// The time that `sent_kbps` is averaged over. A viewer who came later is averaged over its own time.
+    pub window_ms: u32
+    pub sent_kbps: u32
+    pub planned_seat_kbps: u32
+    /// With every place of `max_viewers` taken.
+    pub planned_full_kbps: u32
+    /// Addresses that found every place taken since LiveLAN was switched on.
+    pub turned_away: u32
+    pub viewers: Vec<LiveLanViewer> = []
+}
+
+pub fn LiveLanLoad.validate(load: LiveLanLoad) fails { WireError } {
+    if load.viewers.len() > MAX_LIVE_LAN_VIEWERS.to_u64() {
+        fail WireError.OutOfBounds { field: "load.viewers", value: load.viewers.len(), maximum: MAX_LIVE_LAN_VIEWERS.to_u64() }
+    }
+    if (load.viewers.any { row => row.number == 0 }) {
+        fail WireError.InvalidField { field: "load.viewers", value: "a viewer without a number" }
+    }
 }
 
 @derive(Eq, Show, std.Json)
@@ -2224,48 +2262,6 @@ pub fn WireLayerGeometry.rotation_millidegrees(geometry: WireLayerGeometry) -> i
 pub struct WireLayerEffect {
     pub name: str,
     pub parameters: Vec<i32>,
-}
-
-@derive(Copy, Eq, Hash, Show, std.Json)
-pub enum SafeAreaGuide {
-    Action
-    Title
-    Ratio43
-    Ratio169
-    Ratio916
-    Outputs
-    CustomRect { x: u16, y: u16, width: u16, height: u16 }
-}
-
-pub fn SafeAreaGuide.token(guide: SafeAreaGuide) -> str {
-    match guide {
-        .Action => "action",
-        .Title => "title",
-        .Ratio43 => "4:3",
-        .Ratio169 => "16:9",
-        .Ratio916 => "9:16",
-        .Outputs => "outputs",
-        .CustomRect { .. } => "rect",
-    }
-}
-
-@derive(Eq, Show, std.Json)
-pub struct WireSafeAreaGuides {
-    pub guides: Vec<SafeAreaGuide>,
-}
-
-pub fn WireSafeAreaGuides.is_valid(selection: WireSafeAreaGuides) -> bool {
-    let rects: u64 = 0
-    let seen_ratios: u64 = 0
-    for guide in selection.guides {
-        if guide is .CustomRect { .. } {
-            rects += 1
-        }
-        if guide is .Ratio43 | .Ratio169 | .Ratio916 {
-            seen_ratios += 1
-        }
-    }
-    rects <= 8 && seen_ratios <= 3
 }
 
 pub const MAX_PTZ_PRESETS: u64 = 256

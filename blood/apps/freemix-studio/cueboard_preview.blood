@@ -17,6 +17,8 @@ priv fn cue_board_step_words(step: freemix.protocol.ShortcutStep) -> (str, str) 
         .TitleOff => ("title off", "quitar título"), .TitleText => ("title text", "texto"), .TitleNumber => ("title number", "número"),
         .Media => ("media", "medio"), .Page => ("page", "página"), .Stream => ("stream", "emisión"), .Overlay => ("overlay", "superposición"),
         .AudioMute => ("mute", "silencio"), .AudioGain => ("gain", "volumen"), .Visual => ("visual control", "control visual"), .Script => ("script", "script"), .Cue => ("cue", "cue"), .Wait => ("wait", "espera"),
+        .Preview => ("select on Preview", "elegir en Previo"), .OverlayOff => ("overlay off", "quitar superposición"),
+        .ToBlack => ("fade to black", "fundir a negro"), .FromBlack => ("fade from black", "volver del negro"),
     }
 }
 
@@ -43,9 +45,10 @@ priv fn cue_board_preview(s: CueBoardState, view: freemix.studio_admin.OutputVie
         let step = p.steps[i]
         let words = cue_board_step_words(step.does)
         let target = if step.input is .Some(input) { " ${cue_board_input_name(view, input.value)}" } else { "" }
+        let channel = if step.channel is .Some(number) { " ${number}" } else { "" }
         let after = if step.in_frames == 0 { "" } else { " +${cue_board_clock(step.in_frames, view.show_rate)}" }
         let action = if lang == .Es { words.1.clone() } else { words.0.clone() }
-        steps.push("${action}${target}${after}")
+        steps.push("${action}${channel}${target}${after}")
     }
     if p.more || p.steps.len() > 4 { steps.push("…") }
     if steps.is_empty() { steps.push(vs_say("no steps / sin pasos", lang)) }
@@ -53,6 +56,10 @@ priv fn cue_board_preview(s: CueBoardState, view: freemix.studio_admin.OutputVie
     for text in [cue_board_change(view, vs_say("Program / Programa", lang), p.before.program, p.after.program),
         cue_board_change(view, vs_say("Preview / Previo", lang), p.before.preview, p.after.preview)] {
         if !text.is_empty() { line.push("   ·   ${text}") }
+    }
+    if p.before.black != p.after.black {
+        let text = if p.after.black { "Program goes black / Programa pasa a negro" } else { "Program comes back from black / Programa vuelve del negro" }
+        line.push("   ·   ${vs_say(text, lang)}")
     }
     if p.fault is .Some(f) {
         let reason = freemix.routing.cue_board_words(f.issue)

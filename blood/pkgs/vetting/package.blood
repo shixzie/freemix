@@ -8,5 +8,5 @@ Package {
         Dep { name: "freemix.protocol" }
         Dep { name: "freemix.process", allow_ffi: true }
     ]
-    ffi: Ffi { symbols: ["setrlimit"] }
+    ffi: Ffi { symbols: ["setrlimit", "setpriority"] }
 }

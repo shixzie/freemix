@@ -48,14 +48,17 @@ priv fn motion_tap(text: str) -> Result<freemix.types.AnalysisTap, str> {
     .Ok(.Strip { input })
 }
 
+// The limits are those of the saved route, so the text cannot differ from them.
+priv fn motion_length_error(unit: str) -> str {
+    if unit == "ms" { return "Use a period of ${freemix.types.MIN_CYCLE_MS} to ${freemix.types.MAX_CYCLE_MS} milliseconds." }
+    "Use a period of ${designer_decimal(freemix.types.MIN_CYCLE_BEATS, 6)} to ${designer_decimal(freemix.types.MAX_CYCLE_BEATS, 6)} beats."
+}
+
 priv fn motion_length(unit: str, value: str) -> Result<freemix.types.ModCycle, str> {
-    if unit == "ms" {
-        let millis = designer_whole(value, 1, 600_000, "Use a period of 1 to 600000 milliseconds.")?
-        return .Ok(.Free { millis })
-    }
-    let length = designer_parse(value, 6) ?? 0
-    if unit != "beats" || length <= 0 || length > 256_000_000 { return .Err("Choose a period above zero and up to 256 beats.") }
-    .Ok(.Beats { length })
+    let typed = designer_parse(value, if unit == "ms" { 0 } else { 6 }) ?? 0
+    let cycle: freemix.types.ModCycle = if unit == "ms" { .Free { millis: typed } } else { .Beats { length: typed } }
+    if (unit != "ms" && unit != "beats") || !cycle.is_valid() { return .Err(motion_length_error(unit)) }
+    .Ok(cycle)
 }
 
 priv fn motion_shape(name: str, detail: str) -> Result<freemix.types.ModShape, str> {

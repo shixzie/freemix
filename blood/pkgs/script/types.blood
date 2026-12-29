@@ -23,7 +23,7 @@ pub const DEFAULT_WAIT_FRAMES: u32 = 15_000
 
 /// Longest clock name a script action may name, in bytes.
 pub const MAX_CLOCK_NAME_BYTES: u64 = 64
-/// Largest magnitude a clock action sets, adjusts, or presets, in nanoseconds.
+/// Largest magnitude a clock action sets or adjusts, in nanoseconds.
 pub const MAX_CLOCK_VALUE_NS: i64 = 360_000_000_000_000_000
 
 /// A position in the source: 1-based line and column (in characters).
@@ -245,7 +245,6 @@ pub enum ClockOperation {
     Reset,
     Set(i64),
     Adjust(i64),
-    SetPreset(i64),
 }
 
 pub fn ClockOperation.word(op: ClockOperation) -> str {
@@ -255,14 +254,13 @@ pub fn ClockOperation.word(op: ClockOperation) -> str {
         .Reset => "reset",
         .Set(_) => "set",
         .Adjust(_) => "adjust",
-        .SetPreset(_) => "preset",
     }
 }
 
 pub fn ClockOperation.value(op: ClockOperation) -> Option<i64> {
     match op {
         .Start | .Pause | .Reset => .None,
-        .Set(value) | .Adjust(value) | .SetPreset(value) => .Some(value),
+        .Set(value) | .Adjust(value) => .Some(value),
     }
 }
 

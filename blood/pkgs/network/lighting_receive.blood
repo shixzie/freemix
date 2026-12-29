@@ -31,6 +31,27 @@ pub enum LightingEvent {
     Change { index: u64, previous: u16, value: u16, top: u16 }
 }
 
+/// Who is live: the rank of the desk in its grant, and which of its sources, a CID or a physical port.
+@derive(Eq, Show)
+pub struct LightingSource {
+    pub desk: u64
+    pub id: Vec<u8>
+}
+
+/// Why the live source changed last.
+@derive(Copy, Eq, Show)
+pub enum LightingHandover {
+    /// Nobody was live before.
+    First
+    /// It ended its stream.
+    Ended
+    /// Nothing came from it for too long.
+    Silent
+    Outranked { priority: u8, over: u8 }
+    /// At the same priority the better rank counts.
+    Rank
+}
+
 priv struct LightingWatch {
     width: DmxWidth
     binding: Option<DmxBinding> = .None
@@ -43,10 +64,11 @@ pub struct LightingReceiver {
     pub universe: u64
     priv protocol: LightingProtocol
     priv sources: SacnSources
-    priv art: Option<ArtDmx> = .None
-    priv art_ms: u64 = 0
+    priv arts: ArtSources = ArtSources {}
     priv now_ms: u64 = 0
-    priv selected: Option<Vec<u8>> = .None
+    priv selected: Option<LightingSource> = .None
+    priv reason: LightingHandover = .First
+    priv left: bool = false
     priv watches: Vec<LightingWatch>
 }
 
@@ -74,8 +96,27 @@ pub fn LightingReceiver.new(protocol: LightingProtocol, universe: u64, channels:
     LightingReceiver { universe, protocol, sources: SacnSources.new(universe)?, watches }
 }
 
-priv fn select_lighting(mut r: LightingReceiver, source: Option<Vec<u8>>) {
+priv fn lighting_handover(r: LightingReceiver, next: Option<u8>) -> LightingHandover {
+    let .Some(old) = r.selected else { return .First }
+    if r.protocol == .ArtNet {
+        for sample in r.arts.samples { if sample.desk == old.desk && old.id[0] == sample.packet.physical { return .Rank } }
+        return .Silent
+    }
+    for sample in r.sources.samples {
+        if sample.desk != old.desk || sample.packet.cid != old.id { continue }
+        if sample.packet.ended { return .Ended }
+        let .Some(priority) = next else { return .Silent }
+        if priority > sample.packet.priority { return .Outranked { priority, over: sample.packet.priority } }
+        return .Rank
+    }
+    .Silent
+}
+
+/// `priority` is that of the new source.
+priv fn select_lighting(mut r: LightingReceiver, source: Option<LightingSource>, priority: Option<u8>) {
     if r.selected == source { return }
+    r.reason = lighting_handover(r, priority)
+    if r.selected.is_some() { r.left = true }
     r.selected = source.clone()
     for watch in mut r.watches {
         watch.previous = .None
@@ -86,37 +127,42 @@ priv fn select_lighting(mut r: LightingReceiver, source: Option<Vec<u8>>) {
 priv fn lighting_signal(mut r: LightingReceiver, now_ms: u64) -> Option<DmxLevels> {
     r.now_ms = now_ms
     if r.protocol == .ArtNet {
-        if now_ms.saturating_sub(r.art_ms) >= DMX_SOURCE_LOSS_MS { r.art = .None }
-        if r.art is .Some(art) {
-            let levels = art.levels.clone()
-            select_lighting(mut r, .Some([art.physical]))
+        let found = art_leader(mut r.arts, now_ms)
+        if found is .Some(i) {
+            let levels = r.arts.samples[i].packet.levels.clone()
+            let source = LightingSource { desk: r.arts.samples[i].desk, id: [r.arts.samples[i].packet.physical] }
+            select_lighting(mut r, .Some(move source), .None)
             return .Some(move levels)
         }
-    } else if r.sources.current(now_ms) is .Some(packet) {
-        select_lighting(mut r, .Some(move packet.cid))
-        return .Some(move packet.levels)
+    } else {
+        let found = sacn_leader(mut r.sources, now_ms)
+        if found is .Some(i) {
+            let levels = r.sources.samples[i].packet.levels.clone()
+            let priority = r.sources.samples[i].packet.priority
+            let source = LightingSource { desk: r.sources.samples[i].desk, id: r.sources.samples[i].packet.cid.clone() }
+            select_lighting(mut r, .Some(move source), .Some(priority))
+            return .Some(move levels)
+        }
     }
-    select_lighting(mut r, .None)
+    select_lighting(mut r, .None, .None)
     .None
 }
 
 /// Packet acceptance and the slower command clock are independent. A
 /// burst can update at most one value per channel before the next poll.
-pub fn LightingReceiver.offer(mut r: LightingReceiver, packet: LightingPacket, now_ms: u64) -> bool {
+/// `desk` is the rank of the granted address it came from, best first.
+pub fn LightingReceiver.offer(mut r: LightingReceiver, packet: LightingPacket, now_ms: u64, desk: u64 = 0) -> bool {
     if packet.universe() != r.universe || now_ms < r.now_ms { return false }
     // Expire first, including when the same CID returns after a quiet gap.
     let _ = lighting_signal(mut r, now_ms)
     match packet {
         .Art(p) if r.protocol == .ArtNet => {
             if !r.protocol.accepts(r.universe, p.levels.slots.len()) { return false }
-            if r.art is .Some(old) {
-                if !art_dmx_follows(old.sequence, p.sequence) { return false }
-            }
-            r.art = .Some(p.clone())
-            r.art_ms = now_ms
-            true
+            // Gone and back: its first packet is only where the next movement starts.
+            if art_restarts(mut r.arts, p, now_ms, desk) { let _ = lighting_signal(mut r, now_ms) }
+            art_offer(mut r.arts, p, now_ms, desk)
         }
-        .Sacn(p) if r.protocol == .Sacn => (try r.sources.offer(p, now_ms)).ok() ?? false
+        .Sacn(p) if r.protocol == .Sacn => (try r.sources.offer(p, now_ms, desk)).ok() ?? false
         _ => false
     }
 }
@@ -163,6 +209,55 @@ pub fn LightingReceiver.poll(mut r: LightingReceiver, now_ms: u64) -> Vec<Lighti
         }
     }
     move out
+}
+
+/// Whether the source was lost or another took over since the last call. Nobody
+/// stands behind what the old one changed any more.
+pub fn LightingReceiver.source_left(mut r: LightingReceiver) -> bool {
+    let left = r.left
+    r.left = false
+    left
+}
+
+/// The rank of the desk that is live, as of the last poll or packet.
+pub fn LightingReceiver.live(r: LightingReceiver) -> Option<u64> {
+    if r.selected is .Some(source) { return .Some(source.desk) }
+    .None
+}
+
+/// How long a desk may be silent before it is gone.
+pub fn LightingReceiver.loss_ms(r: LightingReceiver) -> u64 {
+    if r.protocol == .ArtNet { ART_SOURCE_LOSS_MS } else { DMX_SOURCE_LOSS_MS }
+}
+
+/// Why the live source is this one, or why there is none.
+pub fn LightingReceiver.handover(r: LightingReceiver) -> LightingHandover { r.reason }
+
+/// The best rank of another desk that sends as well, at the priority of the live one. Only the rank keeps it out.
+pub fn LightingReceiver.rival(r: LightingReceiver) -> Option<u64> {
+    let .Some(source) = r.selected else { return .None }
+    let best: Option<u64> = .None
+    if r.protocol == .ArtNet {
+        for sample in r.arts.samples {
+            if sample.desk != source.desk { best = lighting_better(best, sample.desk) }
+        }
+        return best
+    }
+    let priority: Option<u8> = .None
+    for sample in r.sources.samples {
+        if sample.desk == source.desk && sample.packet.cid == source.id { priority = .Some(sample.packet.priority) }
+    }
+    for sample in r.sources.samples {
+        if sample.desk != source.desk && !sample.packet.ended && priority == .Some(sample.packet.priority) {
+            best = lighting_better(best, sample.desk)
+        }
+    }
+    best
+}
+
+priv fn lighting_better(best: Option<u64>, desk: u64) -> Option<u64> {
+    if best is .Some(held) && held <= desk { return best }
+    .Some(desk)
 }
 
 /// A blackout interlock needs a sampled low level. A missing, unlearned

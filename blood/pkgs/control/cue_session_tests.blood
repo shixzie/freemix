@@ -29,15 +29,15 @@ test "cue session: hold and release over the wire keep rights, revisions, retrie
         assert control_submit_at(mut core, operator, stale, 502)? is .Rejected { reason: .Some(.RevisionConflict), .. }
         let ack = control_submit_at(mut core, operator, hold, 503)?
         assert pc_accepted_revision(ack) == 2 && control_submit_at(mut core, operator, hold, 504)? == ack && core.revision() == 2
-        assert live_cue_change(core, 1, 1) is .Some(s) && s.waiting is .Some(w) && w.due == .Held { frames_left: 24 }
+        assert live_cue_change(core, 1, 1) is .Some(s) && s.waiting is .Some(w) && w.due == .Held { frames_left: 25 }
         // Far past the first due frame nothing has run.
         for frame in 17..80 { let _ = tick_control(mut core, frame, 500 + frame * 33) }
-        assert cc_program(core.show()) != 4 && core.revision() == 2 && cc_held(core.show(), 1) == .Some(24)
+        assert cc_program(core.show()) != 4 && core.revision() == 2 && cc_held(core.show(), 1) == .Some(25)
         assert pc_accepted_revision(control_submit_at(mut core, operator, live_cue("release", 2, .Confirm { list: 1 })?, 4_000)?) == 3
-        assert freemix.engine.next_cue_frame(core.show()) == .Some(103)
-        let _ = tick_control(mut core, 102, 4_100)
+        assert freemix.engine.next_cue_frame(core.show()) == .Some(104)
+        let _ = tick_control(mut core, 103, 4_100)
         assert cc_program(core.show()) != 4
-        let _ = tick_control(mut core, 103, 4_133)
+        let _ = tick_control(mut core, 104, 4_133)
         assert cc_program(core.show()) == 4 && core.revision() == 4
     }
 }
@@ -54,10 +54,10 @@ test "cue session: a hold outlives a crash with exactly the time it had left" {
         for frame in 61..260 { let _ = tick_control(mut core, frame, 2_000 + (frame - 60) * 33) }
         let back = cc_recover()?
         let _ = tick_control(mut back, 900, 90_000)
-        assert back.revision() == 2 && cc_held(back.show(), 1) == .Some(250) && freemix.engine.next_cue_frame(back.show()).is_none()
+        assert back.revision() == 2 && cc_held(back.show(), 1) == .Some(251) && freemix.engine.next_cue_frame(back.show()).is_none()
         assert pc_accepted_revision(control_submit_at(mut back, operator, live_cue("release", 2, .Confirm { list: 1 })?, 90_001)?) == 3
-        assert freemix.engine.next_cue_frame(back.show()) == .Some(1_150)
-        let _ = tick_control(mut back, 1_150, 99_000)
+        assert freemix.engine.next_cue_frame(back.show()) == .Some(1_151)
+        let _ = tick_control(mut back, 1_151, 99_000)
         assert cc_program(back.show()) == 4
     }
 }
@@ -76,7 +76,7 @@ test "go preview: over the wire it tells the steps and pictures of the GO that f
         assert seen.now.program == seen.before.program && seen.now.overlays == [freemix.protocol.CueGoOverlay { channel: 1, input: freemix.protocol.WireInputId { value: 3 } }]
         assert seen.after.program == cw_wire(4) && seen.standby == .Some(2)
         assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Operator), live_cue("go", 0, cw_go(1, .None, cw_wire(4)))?, 401)?) == 1
-        let _ = tick_control(mut core, 16, 600)
+        let _ = tick_control(mut core, 17, 600)
         assert cc_program(core.show()) == 4 && cue_wire_picture(freemix.engine.cue_picture(core.show())) == seen.after
         let .Some(gone) = editor_cue(core, freemix.protocol.CueDeskRequest { request_id: "x", query: .Preview { list: 9, cue: .None, selected: .None } }) else { assert false; return }
         assert gone.reply == .UnknownList { list: 9 }

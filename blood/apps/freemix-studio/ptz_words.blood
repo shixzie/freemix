@@ -25,8 +25,10 @@ priv fn camera_status_title(s: DeckSession, c: freemix.protocol.PtzDeskCamera) -
             else if !s.ptz.fresh { "Waiting for camera status" }
             else if c.yours { "Camera moving" }
             else if c.held { "Another operator is moving the camera" }
-            else if !c.resting { "Stop unconfirmed" }
+            // Before the next line, which stays true of a camera that cannot
+            // confirm its rest, though it takes orders.
             else if s.ptz.beat.is_none() && s.role.allows_transition() { "Waiting for server heartbeat" }
+            else if !c.resting { "Stop unconfirmed" }
             else { "Camera at rest" },
     }
     let out = "${role}   ·   PTZ input ${c.input.value}   ·   ${state}"
@@ -40,6 +42,17 @@ priv fn camera_status_title(s: DeckSession, c: freemix.protocol.PtzDeskCamera) -
         out.push("   ·   ${note}")
     }
     out
+}
+
+/// The status while no camera is driven. After a restart of the daemon the
+/// camera is usually still listed, but nothing says that it is the same one.
+priv fn camera_missing_title(choice: CameraChoice, s: DeckSession, status: str) -> str {
+    let .Some(page) = s.ptz.page else { return status.clone() }
+    if !choice.gone || page.cameras.is_empty() { return status.clone() }
+    if choice.target is .Some(was) && was.run != page.run && camera_row(s, was.input.value).is_some() {
+        return "The server restarted. Choose the camera again."
+    }
+    "The chosen camera is gone. Choose a camera."
 }
 
 priv fn stick_title(stick: CameraStick, driving: bool) -> str {
@@ -96,6 +109,8 @@ priv fn camera_words() -> Vec<(str, str)> {
         ("Connecting to camera desk", "Conectando al control de cámaras"),
         ("No cameras granted at launch", "No se autorizaron cámaras al iniciar"),
         ("Waiting for camera", "Esperando a la cámara"),
+        ("The chosen camera is gone. Choose a camera.", "La cámara elegida ya no está. Elige una cámara."),
+        ("The server restarted. Choose the camera again.", "El servidor se reinició. Elige la cámara otra vez."),
         ("Input closed", "Entrada cerrada"),
         ("Input replaced", "Entrada sustituida"),
         ("Camera disconnected", "Cámara desconectada"),

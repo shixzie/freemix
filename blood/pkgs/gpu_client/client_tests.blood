@@ -60,10 +60,18 @@ priv fn source() -> freemix.types.RawVideo {
         data: Vec.zeroed_u8(60), pts_ns: 0, duration_ns: 1 }
 }
 
+/// The second picture of an order: the inset in the size it is drawn.
+priv fn inset() -> freemix.types.RawVideo {
+    let f = source()
+    f.format.dims = freemix.types.VideoDimensions { width: 2, height: 1 }
+    f.data.truncate(8)
+    f
+}
+
 test "eligibility compares complete plans, roles, color, scan and exact sizes" {
     let c = sample(1).canvas
     let p = c.plan(overlay())
-    let inputs = [source(), source()]
+    let inputs = [source(), inset()]
     assert eligible(c, p, inputs)
     assert !eligible(c, p, inputs[..1])
     assert !eligible(c, c.plan(freemix.gpu_job.Overlay { smooth: true, ..overlay() }), inputs)
@@ -76,14 +84,18 @@ test "eligibility compares complete plans, roles, color, scan and exact sizes" {
     other = p.clone()
     other.background.r = 1
     assert !eligible(c, other, inputs)
-    let f = source()
+    // The inset as large as the canvas, and the base as small as the inset.
+    assert !eligible(c, p, [source(), source()]) && !eligible(c, p, [inset(), inset()])
+    let base = source()
+    let f = inset()
+    base.format.color.transfer = .Pq
     f.format.color.transfer = .Pq
-    assert !eligible(c, p, [f.clone(), f.clone()])
-    f = source()
+    assert !eligible(c, p, [base, f.clone()])
+    f = inset()
     f.format.scan = .InterlacedTff
     assert !eligible(c, p, [source(), f.clone()])
-    f = source()
-    f.data.truncate(59)
+    f = inset()
+    f.data.truncate(7)
     assert !eligible(c, p, [source(), f])
 }
 
@@ -105,7 +117,7 @@ test "single nonblocking steps preserve fragments, backpressure and exactly one 
         let link = attach(1, c, t.until)
         assert link.hello() == .Ready
         let plan = c.plan(overlay())
-        let inputs = [source(), source()]
+        let inputs = [source(), inset()]
         assert link.offer(mut rings, t, plan, inputs) == .Pending
         assert link.offer(mut rings, t, plan, inputs) == .Busy
         assert link.turn(mut rings, t) == .Pending && PipeLog.sent().is_empty()
@@ -136,7 +148,7 @@ test "expired, superseded or lost jobs retire the link without recycling a lent 
             let link = attach(1, c, t.until)
             assert link.hello() == .Ready
             let plan = c.plan(overlay())
-            assert link.offer(mut rings, t, plan, [source(), source()]) == .Pending
+            assert link.offer(mut rings, t, plan, [source(), inset()]) == .Pending
             let current = t
             if mode == 0 { std.sys.Clock.Test.advance(std.time.millis(5)) }
             if mode == 1 { current.scene += 1 }
@@ -147,7 +159,7 @@ test "expired, superseded or lost jobs retire the link without recycling a lent 
             }
             assert result == (match mode { 0 => .Late, 1 => .Superseded, _ => .Lost })
             assert rings[0].outstanding() == 1 && link.remove() is .None
-            assert link.offer(mut rings, t, plan, [source(), source()]) == .Busy
+            assert link.offer(mut rings, t, plan, [source(), inset()]) == .Busy
         } }
     }
 }
@@ -185,7 +197,7 @@ test "a software handshake cannot take a live frame and missing or expired greet
         defer rings[0].shut()
         let link = attach(1, c, t.until)
         assert link.hello() == .EvidenceOnly
-        assert link.offer(mut rings, t, c.plan(overlay()), [source(), source()]) == .Declined
+        assert link.offer(mut rings, t, c.plan(overlay()), [source(), inset()]) == .Declined
         assert rings[0].outstanding() == 0 && PipeLog.sent().is_empty()
     } }
     provide { std.sys.Clock.Test, Fragments([78u8]) } {

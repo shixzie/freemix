@@ -64,6 +64,8 @@ priv struct AgentInputView {
     offline: bool
     offlineReason: Option<str>
     preparing: bool
+    /// Its picture is live, and the sound that it is set to have is not there.
+    withoutSound: bool
     frozen: bool
     freeze: str
     freezeReason: Option<str>
@@ -87,7 +89,7 @@ priv fn agent_input_view(s: freemix.protocol.SnapshotMessage, row: freemix.proto
         color: agent_display_name(row.lifecycle.color_label), movie: row.movie, live: row.input == s.realized_program,
         preview: row.input == s.realized_preview, locked: s.edit_locks.project || s.edit_locks.is_input_locked(row.input),
         paused: row.lifecycle.paused, closed: row.lifecycle.closed, offline: row.lifecycle.offline.is_some(), offlineReason,
-        preparing: row.lifecycle.preparing, frozen,
+        preparing: row.lifecycle.preparing, withoutSound: row.lifecycle.without_sound == .Some(true), frozen,
         freeze: if freeze is .Declined(_) { "declined" } else { freeze.token() }, freezeReason, look, reload: s.media_reload.contains(row.input), delayFrames,
     }
 }
@@ -131,18 +133,52 @@ priv fn agent_overlay_list(s: freemix.protocol.SnapshotMessage) -> AgentOverlayL
     AgentOverlayList { items }
 }
 
+/// A T-bar that somebody holds. `position` is what mixes.tbarMove takes.
+@derive(std.Json)
+priv struct AgentTBarView { effect: str, position: u32 }
+
 @derive(std.Json)
 priv struct AgentMixView {
     mix: u8
     program: Option<str>
     preview: Option<str>
     destination: Option<str> = .None
+    tbar: Option<AgentTBarView> = .None
     blackTarget: bool
     blackLevel: u16
 }
 
 @derive(std.Json)
-priv struct AgentStingerView { slot: u8, input: str, preload: bool, cutFrame: u32, readiness: str }
+priv struct AgentStingerView {
+    slot: u8
+    input: str
+    preload: bool
+    cutFrame: u32
+    /// "not_requested", "loading", "ready", "refused" or "missing".
+    readiness: str
+    /// How much of a clip that loads is there, if that is known.
+    percent: Option<u8> = .None
+    /// Why a clip was refused.
+    fault: Option<str> = .None
+}
+
+priv fn agent_stinger(row: freemix.protocol.StingerStatus) -> AgentStingerView {
+    let view = AgentStingerView { slot: row.slot.number, input: "${row.media_input.value}", preload: row.preload, cutFrame: row.cut_point_frames, readiness: "" }
+    match row.stage() {
+        .NotRequested => view.readiness = "not_requested",
+        .Ready => view.readiness = "ready",
+        .Missing => view.readiness = "missing",
+        .Loading { percent } => {
+            view.readiness = "loading"
+            view.percent = percent
+        }
+        .Refused { fault } => {
+            view.readiness = "refused"
+            view.fault = .Some(fault.token())
+        }
+    }
+    move view
+}
 
 @derive(std.Json)
 priv struct AgentMixList { items: Vec<AgentMixView>, stingers: Vec<AgentStingerView> }
@@ -155,21 +191,35 @@ priv fn agent_mix_source(source: Option<freemix.protocol.WireSecondaryMixSource>
     }
 }
 
+priv fn agent_main_tbar(status: freemix.protocol.ManualTransitionStatus) -> Option<AgentTBarView> {
+    match status {
+        .Inactive => .None,
+        .Active { state } => .Some(AgentTBarView { effect: state.kind.token(), position: state.position.basis_points.to_u32() }),
+    }
+}
+
+/// The numerator of a held T-bar is in the same ten thousandths.
+priv fn agent_mix_tbar(row: freemix.protocol.WireSecondaryMixState) -> Option<AgentTBarView> {
+    if !row.manual { return .None }
+    let .Some(kind) = row.kind else { return .None }
+    .Some(AgentTBarView { effect: kind.token(), position: row.numerator })
+}
+
 priv fn agent_mix_list(s: freemix.protocol.SnapshotMessage) -> AgentMixList {
     let items: Vec<AgentMixView> = [AgentMixView {
         mix: 1, program: .Some("${s.realized_program.value}"), preview: .Some("${s.realized_preview.value}"),
+        tbar: agent_main_tbar(s.desired_manual_transition),
         blackTarget: s.desired_fade_to_black.target_active, blackLevel: s.realized_fade_to_black.position.numerator,
     }]
     for row in s.secondary_mix_states {
         items.push(AgentMixView {
             mix: row.number.number, program: agent_mix_source(row.program), preview: agent_mix_source(row.preview),
-            destination: agent_mix_source(row.destination), blackTarget: row.fade_to_black.target_active, blackLevel: row.fade_to_black.position.numerator,
+            destination: agent_mix_source(row.destination), tbar: agent_mix_tbar(row), blackTarget: row.fade_to_black.target_active, blackLevel: row.fade_to_black.position.numerator,
         })
     }
     let stingers: Vec<AgentStingerView> = []
     for row in s.stingers {
-        let readiness = match row.readiness { .NotRequested => "not_requested", .Ready => "ready", .Missing => "missing" }
-        stingers.push(AgentStingerView { slot: row.slot.number, input: "${row.media_input.value}", preload: row.preload, cutFrame: row.cut_point_frames, readiness })
+        stingers.push(agent_stinger(row))
     }
     AgentMixList { items, stingers }
 }
@@ -329,7 +379,48 @@ priv struct AgentRenditionView {
 }
 
 @derive(std.Json)
-priv struct AgentOutputView { recorders: Vec<AgentRecorderView>, streams: Vec<AgentStreamView> }
+priv struct AgentOutputView { recorders: Vec<AgentRecorderView>, streams: Vec<AgentStreamView>, liveLan: AgentLanView }
+
+@derive(std.Json)
+priv struct AgentLanView {
+    requested: bool
+    maxViewers: u8
+    state: Option<str> = .None
+    viewers: Option<u8> = .None
+    load: Option<AgentLanLoad> = .None
+}
+
+/// Measured over `windowMs`, except `planned...`: calculated from the encoder's rates.
+@derive(std.Json)
+priv struct AgentLanLoad {
+    windowMs: u32
+    sentKbps: u32
+    plannedSeatKbps: u32
+    plannedFullKbps: u32
+    turnedAway: u32
+    viewers: Vec<AgentLanViewer>
+}
+
+@derive(std.Json)
+priv struct AgentLanViewer { number: u32, sentKbps: u32, skipped: u32, quietMs: u32 }
+
+priv fn agent_lan(s: freemix.protocol.LiveLanEntry, report: Option<freemix.protocol.LiveLanStatus>) -> AgentLanView {
+    let r = AgentLanView { requested: s.enabled, maxViewers: s.max_viewers }
+    if report is .Some(now) {
+        r.state = .Some(now.state.token())
+        r.viewers = .Some(now.viewers)
+        if now.load is .Some(load) {
+            r.load = .Some(AgentLanLoad {
+                windowMs: load.window_ms, sentKbps: load.sent_kbps, plannedSeatKbps: load.planned_seat_kbps,
+                plannedFullKbps: load.planned_full_kbps, turnedAway: load.turned_away,
+                viewers: load.viewers.map { row => AgentLanViewer {
+                    number: row.number, sentKbps: row.sent_kbps, skipped: row.skipped, quietMs: row.quiet_ms,
+                } },
+            })
+        }
+    }
+    r
+}
 
 priv fn agent_recorder(mut r: AgentRecorderView, sample: freemix.protocol.RecorderStatusSample) {
     r.state = .Some(sample.realized.token())
@@ -387,5 +478,5 @@ priv fn agent_output_data(s: freemix.protocol.SnapshotMessage, reports: RemoteRe
         }
         streams.push(r)
     }
-    agent_value(AgentOutputView { recorders, streams })?
+    agent_value(AgentOutputView { recorders, streams, liveLan: agent_lan(s.live_lan, reports.live_lan) })?
 }

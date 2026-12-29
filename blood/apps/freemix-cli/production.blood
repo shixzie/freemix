@@ -401,6 +401,7 @@ priv fn production_remote_help() -> str {
     out.push("  R ${freemix.routing.PRODUCTION_CLOCK_USAGE}\n  ${freemix.routing.PRODUCTION_CLOCK_OPTION_USAGE}\n  R ${freemix.routing.CLOCK_TIMECODE_USAGE}\n")
     out.push("  R ${freemix.routing.TEMPO_USAGE}\n  R ${freemix.routing.BEAT_USAGE}\n")
     out.push("  R ${freemix.routing.ARM_BEAT_USAGE}\n")
+    out.push("  A launch that fired saves one revision just after its beat. If that refuses your next arm, send it again.\n")
     out.push("  R ${freemix.routing.CLIP_GRID_USAGE}\n  R ${freemix.routing.CLIP_MIX_USAGE}\n  R ${freemix.routing.CLIP_PLAY_USAGE}\n")
     out.push("  Choose 20 to 300 BPM, up to three decimals. The default meter is 4 beats per bar and 4 bars per phrase.\n")
     out.push("  MIDI in follows the device granted with --tempo-midi. MIDI out sends transport and 24 pulses per beat.\n")

@@ -113,7 +113,8 @@ test "actor: the vMix, OSC and surface entry points are automation in the journa
                     freemix.api.vmix_execute(caller, snapshot, dv_state(caller, snapshot, presets), call, "peer-1-x", 1_000, mut presets)?
                 }
                 let at = freemix.ingress.Authority.snapshot()?.revision
-                assert osc_fire(OscTrigger { name: "cut-to", request: "a", revision: at, selected: .None, sequence: .None }) == .Accepted
+                let heard = OscState {}
+                assert osc_fire(mut heard, OscTrigger { name: "cut-to", request: "a", revision: at, selected: .None, sequence: .None }, 0) == .Some(.Accepted)
                 assert surface_submit(freemix.automation.SurfaceOrder { device: 1, operator: true, command: .Shortcut { shortcut: 1 } }, "surface:1:1", .None).is_ok()
             }
         }

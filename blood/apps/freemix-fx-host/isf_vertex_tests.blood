@@ -1,0 +1,41 @@
+namespace freemix_fx_host
+
+test "fx host: only the vertex shader with the approved file's own name is taken, and never for a native plug-in" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.Unsafe } { provide { FxSys } {
+        let tmp = std.test.TempDir.with_prefix("fmvert")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.sys.Fs.resolve(std.test.TempDir.path(tmp))?
+        let marks: Map<str, str> = Map.new()
+        for leaf in ["glow.fs", "glow.vs", "other.vs", "glow.so"] {
+            std.sys.Fs.write_atomic("${dir}/${leaf}", b"void main() {}")?
+            let .Some(mark) = freemix.effects.effect_mark(std.sys.Fs.lstat("${dir}/${leaf}")?) else { return assert false }
+            marks.insert(leaf.clone(), mark)
+        }
+        for (file, second, good) in [("glow.fs", "glow.vs", true), ("glow.fs", "other.vs", false), ("glow.so", "glow.vs", false)] {
+            let args = ["--draw", "64", "32", "${dir}/${file}", marks.get(file) ?? "", "1", "${dir}/${second}", marks.get(second) ?? ""]
+            let want = freemix.confine.Confinement { profile: .Effects }
+            let got = try pin_effect(args, mut want)
+            assert got.is_ok() == good
+            if got is .Ok((_, files)) { assert files.len() == 1 && vertex_source(files)? == .Some("void main() {}") }
+        }
+    } }
+}
+
+test "fx host: both shaders have the same controls, and each names its own lines" {
+    let source = "/*{\"ISFVSN\":\"2\",\"INPUTS\":[{\"NAME\":\"src\",\"TYPE\":\"image\"},{\"NAME\":\"turn\",\"TYPE\":\"bool\"}],\n\"PASSES\":[{\"TARGET\":\"last\"}]}*/\nvoid main() {}"
+    let plan = freemix.effects.parse_isf(source, 64, 32)?
+    let values: Vec<freemix.effects.FxValue> = []
+    let inputs = plan.uniforms(values)?
+    let vertex = vertex_body("void main() { isf_vertShaderInit(); }", plan, inputs)
+    let fragment = shader_body(source, plan, inputs, true)
+    for text in [vertex.clone(), fragment.clone()] {
+        assert text.starts_with("#version 410 core\n")
+        for name in ["uniform sampler2D src;", "uniform bool turn;", "uniform sampler2D last;", "#define _src_imgRect "] { assert text.contains(name) }
+    }
+    assert vertex.contains("#line 1 1\nvoid main() { isf_vertShaderInit(); }") && fragment.contains("#line 2\n\nvoid main() {}")
+    assert fragment.contains("in vec2 isf_FragNormCoord;")
+    // Without a vertex shader the place still follows from the pixel.
+    let plain = shader_body(source, plan, inputs, false)
+    assert plain.contains("#define isf_FragNormCoord (gl_FragCoord.xy / RENDERSIZE)") && !plain.contains("in vec2 isf_FragNormCoord;")
+}

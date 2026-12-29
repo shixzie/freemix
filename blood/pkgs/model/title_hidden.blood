@@ -1,0 +1,29 @@
+namespace freemix.model
+
+/// How many elements of one title a data feed may hide.
+pub const MAX_TITLE_HIDDEN: u64 = 64
+/// As long as the name of a mapping may be.
+pub const MAX_TITLE_HIDDEN_BY_BYTES: u64 = 64
+
+/// Checks what a project says about elements that a data feed hides. The elements of a template file are known only once
+/// it is loaded, so there the title itself is checked again.
+pub fn validate_title_hidden(title: TitleInput) fails { ModelError } {
+    if title.hidden.len() > MAX_TITLE_HIDDEN {
+        fail ModelError.TooMany { what: "kind.title.hidden", count: title.hidden.len(), maximum: MAX_TITLE_HIDDEN }
+    }
+    for i in 0..title.hidden.len() {
+        let id = title.hidden[i]
+        if id == 0 { fail ModelError.Invalid { field: "kind.title.hidden", detail: "zero element id" } }
+        if i > 0 && title.hidden[i - 1] == id { fail ModelError.DuplicateId { what: "kind.title.hidden", id } }
+        if i > 0 && title.hidden[i - 1] > id { fail ModelError.OutOfRange { field: "kind.title.hidden" } }
+    }
+    if title.design is .Some(design) {
+        for id in title.hidden {
+            if !(design.elements.any { e => e.id.value == id }) {
+                fail ModelError.Invalid { field: "kind.title.hidden", detail: "unknown element ${id}" }
+            }
+        }
+    }
+    let named = title.hidden_by is .Some(name) && !name.is_empty() && name.len() <= MAX_TITLE_HIDDEN_BY_BYTES
+    if named == title.hidden.is_empty() || named != title.hidden_by.is_some() { fail ModelError.OutOfRange { field: "kind.title.hidden_by" } }
+}

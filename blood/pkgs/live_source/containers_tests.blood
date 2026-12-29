@@ -46,6 +46,13 @@ priv fn say_missing(w: Writer) needs { std.sys.Env, std.os.Libc, std.test.Assert
     assert w.missing.is_empty() || std.sys.Env.var("FM_REQUIRE_FFMPEG") is .None
 }
 
+/// Whether this FFmpeg was built with a protocol. Names it if not, as `say_missing` does.
+priv fn can_reach(protocol: str) -> bool needs { freemix.process.Processes, std.sys.Env, std.os.Libc, std.test.Asserts } {
+    for line in output_of(["-hide_banner", "-protocols"]).split("\n") { if line.trim() == protocol { return true } }
+    say_missing(Writer { encoders: "", muxers: "", missing: ["protocol ${protocol}"] })
+    false
+}
+
 /// `more` holds the encoders and the muxer's options; `filter` changes the numbered pictures.
 priv fn make_counted(path: str, more: str, filter: str = "null", sound: bool = true) -> bool
     needs { freemix.process.Processes } fails { freemix.process.ProcError } {

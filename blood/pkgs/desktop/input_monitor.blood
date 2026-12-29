@@ -50,7 +50,7 @@ priv fn update_monitors(mut desk: Desk, next: Option<freemix.api.ApiStatusView>)
         same = true
         unchanged = status.revision == old.revision
     }
-    if !unchanged { invalidate_layer(mut desk.layer) }
+    if !unchanged { invalidate_layer(mut desk.layer, same) }
     let .Input(id) = desk.look.inspect else { return }
     if same && next is .Some(status) {
         if can_inspect(status, id) { return }

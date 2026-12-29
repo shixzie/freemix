@@ -1,0 +1,264 @@
+namespace freemix.studio_admin
+
+// Camera keys over the scripted transport. Input 2 is the camera, 3 and 4 are
+// virtual inputs of it, and only 3 keeps a position.
+
+priv fn kc_ask(text: str, hold: KeymapHold = .Once) -> OutputAction fails { AdminError } {
+    let .Some(action) = freemix.automation.keymap_action(text) else { fail AdminError { message: "bad action" } }
+    .Keymap(KeymapAsk { action, hold })
+}
+
+priv fn kc_start(role: freemix.protocol.Role) -> OutputSession needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let .Snapshot(data) = es_snapshot(5) else { fail AdminError { message: "no snapshot" } }
+    let camera = freemix.protocol.WireInputId { value: 2 }
+    let near = es_input(3)
+    near.shows = .Some(camera)
+    near.look = .Some(freemix.protocol.WireInputLook { camera: .Some(.At { pan: 10, tilt: -20, zoom: .Some(30) }) })
+    let wide = es_input(4)
+    wide.shows = .Some(camera)
+    data.inputs = [es_input(1), es_input(2), near, wide]
+    let s = OutputSession.new("run1")
+    s.scrub = false
+    s.step(target()?, 1)
+    inject(hello(role, 5))?
+    inject(.Snapshot(data))?
+    s.step(target()?, 2)
+    while freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    s
+}
+
+/// Answers the question for the cameras that must have been sent.
+priv fn kc_status(mut s: OutputSession, epoch: u64, now: u64, settled: bool = true, state: freemix.protocol.PtzCameraState = .Ready, held: bool = false, yours: bool = false)
+    needs { freemix.client.ClientTransport } fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let .Some(.PtzDeskRequest(request)) = es_client()? else { fail AdminError { message: "no question" } }
+    let row = freemix.protocol.PtzDeskCamera {
+        input: freemix.protocol.WireInputId { value: 2 }, generation: 4, epoch, serial: 0, state, resting: false, held, yours,
+        recalling: .None, presets: 9, last: .None,
+        // As a USB camera, which tells no place on its way.
+        position: if held { .None } else { .Some(freemix.protocol.PtzDeskPosition { pan: 100, tilt: -7, zoom: .None }) },
+        settled: if settled { .Some(true) } else { .None },
+    }
+    inject(.PtzDesk(freemix.protocol.PtzDeskStatus { request_id: request.request_id, server: identity(), revision: 5, run: 77, closing: false, cameras: [row] }))?
+    s.step(target()?, now)
+}
+
+/// The camera order that must come next.
+priv fn kc_order() -> freemix.protocol.PtzControlRequest needs { freemix.client.ClientTransport } fails { AdminError, freemix.protocol.WireError } {
+    let .Some(.PtzControlRequest(request)) = es_client()? else { fail AdminError { message: "no camera order" } }
+    request
+}
+
+priv fn kc_target(epoch: u64) -> freemix.protocol.PtzTarget {
+    freemix.protocol.PtzTarget { input: freemix.protocol.WireInputId { value: 2 }, run: 77, generation: 4, epoch }
+}
+
+priv fn kc_push(epoch: u64, serial: u64, pan: i32, hold_ms: u64) -> freemix.protocol.PtzCommand {
+    .Drive { target: kc_target(epoch), serial, pan, tilt: 0, zoom: 0, focus: 0, hold_ms }
+}
+
+priv fn kc_stop() -> freemix.protocol.PtzCommand { .Stop { input: freemix.protocol.WireInputId { value: 2 } } }
+
+priv fn kc_yes(id: str) needs { freemix.client.ClientTransport } fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    answer(.Accepted { id: id.clone(), revision: 5, scheduled_frame: .None })?
+}
+
+priv fn kc_no(id: str, why: str = "another operator holds it") needs { freemix.client.ClientTransport } fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    answer(.Rejected { id: id.clone(), code: "busy", message: why.clone(), fields: [], current_revision: 5, retryable: false, reason: .None })?
+}
+
+test "camera keys session: a held key moves the camera of a virtual input and its release stops it, whatever waits" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = kc_start(.Operator)?
+        // A cut without an answer must not hold back a camera.
+        assert s.act(ks_ask("cut")?, 9) && last_command()?.payload == .Cut
+        assert s.act(kc_ask("camera left 300 3", .Down(50))?, 10) && s.camera_keys_busy(10)
+        kc_status(mut s, 8, 20)?
+        let first = kc_order()?
+        assert first.command == kc_push(8, 1, -300, 500) && first.expected_revision.is_none() && ks_none()
+        kc_yes(first.request_id)?
+        assert s.act(kc_ask("camera left 300 3", .Still(50))?, 100) && ks_none()
+        s.step(target()?, 170)
+        let again = kc_order()?
+        assert again.command == kc_push(8, 2, -300, 500) && ks_none()
+        assert s.act(kc_ask("camera left 300 3", .Up(50))?, 171)
+        let stop = kc_order()?
+        assert stop.command == kc_stop() && ks_none() && s.camera_keys_busy(171)
+        kc_yes(again.request_id)?
+        kc_yes(stop.request_id)?
+        s.step(target()?, 180)
+        assert !s.camera_keys_busy(180) && ks_none()
+    }
+}
+
+test "camera keys session: a key that nobody confirms stops by itself, and a tap is a short push" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = kc_start(.Operator)?
+        assert s.act(kc_ask("camera up 200 2", .Down(1))?, 10)
+        kc_status(mut s, 8, 10)?
+        assert kc_order()?.command == .Drive { target: kc_target(8), serial: 1, pan: 0, tilt: 200, zoom: 0, focus: 0, hold_ms: 500 }
+        s.step(target()?, 409)
+        assert kc_order()?.command is .Drive { serial: 2, .. }
+        s.step(target()?, 411)
+        assert kc_order()?.command == kc_stop() && s.view().tone == .Warn && s.view().note.contains("nothing confirmed")
+
+        // Up again before the camera could be asked.
+        assert s.act(kc_ask("camera right 300 2", .Down(1))?, 1_000) && s.act(kc_ask("camera right 300 2", .Up(1))?, 1_001)
+        kc_status(mut s, 9, 1_002)?
+        assert kc_order()?.command == kc_push(9, 1, 300, 100) && ks_none()
+        // What has no release gives a push that ends by itself.
+        assert s.act(kc_ask("camera right 300 2")?, 2_000)
+        kc_status(mut s, 10, 2_000)?
+        assert kc_order()?.command == kc_push(10, 1, 300, 300)
+        s.step(target()?, 2_400)
+        assert ks_none() && !s.keys.cameras.hands.busy(2_400)
+    }
+}
+
+test "camera keys session: another operator's camera is left alone until the key is pressed again" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = kc_start(.Operator)?
+        assert s.act(kc_ask("camera left 300 2", .Down(1))?, 10)
+        kc_status(mut s, 8, 10)?
+        kc_no(kc_order()?.request_id)?
+        s.step(target()?, 20)
+        assert s.view().tone == .Warn && s.view().note.contains("camera left 300 2") && s.view().note.contains("another operator holds it")
+        assert s.act(kc_ask("camera left 300 2", .Still(1))?, 300)
+        s.step(target()?, 300)
+        // Not even a stop: it would end the move of the other one.
+        assert s.act(kc_ask("camera left 300 2", .Up(1))?, 310) && ks_none() && !s.camera_keys_busy(310)
+        assert s.act(kc_ask("camera left 300 2", .Down(1))?, 400)
+        kc_status(mut s, 9, 400)?
+        assert kc_order()?.command == kc_push(9, 1, -300, 500)
+    }
+}
+
+test "camera keys session: a quick tap does not stop a camera that another operator moves" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = kc_start(.Operator)?
+        assert s.act(kc_ask("camera left 300 2", .Down(1))?, 10)
+        kc_status(mut s, 8, 11, false, .Ready, true)?
+        // Neither the push nor, after the release, a stop.
+        assert ks_none() && s.view().tone == .Warn && s.view().note.contains(freemix.protocol.PtzFault.Busy.message())
+        assert s.act(kc_ask("camera left 300 2", .Up(1))?, 12) && ks_none() && !s.camera_keys_busy(12)
+    }
+}
+
+test "camera keys session: a USB camera's own way ends for the next key, and what it cannot do is said" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = kc_start(.Admin)?
+        assert s.act(kc_ask("camera left 300 2", .Down(1))?, 10)
+        kc_status(mut s, 8, 11, false, .Ready, true, true)?
+        assert kc_order()?.command == kc_stop()
+        kc_status(mut s, 9, 12)?
+        assert kc_order()?.command == kc_push(9, 1, -300, 500)
+        assert s.act(kc_ask("camera left 300 2", .Up(1))?, 13) && kc_order()?.command == kc_stop()
+        let cases: [(str, freemix.protocol.PtzFault, str); 2] = [("camera home 2", .Invalid, "no home position"), ("camera recall 1 2", .Slot, "no presets")]
+        for (text, fault, words) in cases {
+            assert s.act(kc_ask(text)?, 100)
+            kc_status(mut s, 10, 100)?
+            kc_no(kc_order()?.request_id, fault.message())?
+            s.step(target()?, 101)
+            assert s.view().tone == .Warn && s.view().note.contains(text) && s.view().note.contains(words)
+        }
+        // A position is kept only at rest.
+        assert s.act(kc_ask("camera store 4")?, 1_000)
+        let now: u64 = 1_000
+        while now < 2_600 {
+            kc_status(mut s, 11, now, false)?
+            now += 80
+            s.step(target()?, now)
+            if !s.camera_keys_busy(now) { break }
+        }
+        assert now <= 2_600 && ks_none() && s.view().note.contains("has not come to rest yet")
+    }
+}
+
+test "camera keys session: presets, the middle, the kept position and keeping one" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = kc_start(.Operator)?
+        let epoch: u64 = 8
+        let wanted: [(str, freemix.protocol.PtzCommand); 3] = [("camera recall 3 name:Input 4", .Recall { target: kc_target(8), slot: 3 }), ("camera home 2", .Home { target: kc_target(9) }),
+            ("camera go 3", .Place { target: kc_target(10), pan: 10, tilt: -20, zoom: .Some(30) })]
+        for (text, command) in wanted {
+            assert s.act(kc_ask(text)?, 10)
+            kc_status(mut s, epoch, 10)?
+            let order = kc_order()?
+            assert order.command == command
+            kc_yes(order.request_id)?
+            s.step(target()?, 11)
+            assert s.view().tone == .Good && s.view().note == "${text}: accepted" && !s.camera_keys_busy(11)
+            epoch += 1
+        }
+        // A stop asks for nothing first.
+        assert s.act(kc_ask("camera stop 3")?, 20) && kc_order()?.command == kc_stop()
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = kc_start(.Admin)?
+        assert s.act(kc_ask("camera store 4")?, 10)
+        // Still on its way: this is not the place to keep.
+        kc_status(mut s, 8, 10, false)?
+        assert ks_none()
+        s.step(target()?, 100)
+        kc_status(mut s, 8, 100)?
+        let edit = last_command()?
+        assert edit.expected_revision == .Some(5) && edit.payload == .Inputs { operation: .Look { input: freemix.protocol.WireInputId { value: 4 },
+            look: freemix.protocol.WireInputLook { camera: .Some(.At { pan: 100, tilt: -7, zoom: .None }) } } }
+    }
+}
+
+test "camera keys session: what cannot be done is said, and nothing is sent" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = kc_start(.Viewer)?
+        for text in ["camera left 300 2", "camera stop 2", "camera home 2", "camera recall 1 2", "camera go 3", "camera store 3"] {
+            let _ = s.act(kc_ask(text, .Down(1))?, 10)
+            s.step(target()?, 100)
+            while es_client()? is .Some(message) { assert !(message is .PtzControlRequest(_)) && !(message is .Command(_)) }
+            assert s.view().tone == .Warn && s.view().note.contains("not sent")
+        }
+        s = kc_start(.Operator)?
+        for (text, why) in [("camera go 4", "keeps no camera position"), ("camera store 2", "only a virtual input"), ("camera left 300 9", "camera left 300 9")] {
+            assert !s.act(kc_ask(text, .Down(1))?, 10) && ks_none() && s.view().tone == .Warn && s.view().note.contains(why)
+        }
+        // An input without a camera is found out by the desk's list.
+        assert s.act(kc_ask("camera left 300 1", .Down(1))?, 20)
+        kc_status(mut s, 8, 20)?
+        assert ks_none() && s.view().tone == .Warn && s.view().note.contains(freemix.protocol.PtzFault.NotGranted.message()) && !s.camera_keys_busy(20)
+        // One that does not get ready is given up.
+        assert s.act(kc_ask("camera home 2")?, 1_000)
+        let now: u64 = 1_000
+        while now < 2_600 {
+            kc_status(mut s, 8, now, true, .Connecting)?
+            now += 80
+            s.step(target()?, now)
+            if !s.camera_keys_busy(now) { break }
+        }
+        assert now <= 2_600 && ks_none() && s.view().note.contains("not ready in time")
+    }
+}
+
+test "camera keys session: leaving stops what was moved, and a lost connection starts nothing again" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = kc_start(.Operator)?
+        assert s.act(kc_ask("camera left 300 2", .Down(1))?, 10)
+        kc_status(mut s, 8, 10)?
+        let _ = kc_order()?
+        s.close()
+        assert kc_order()?.command == kc_stop() && ks_none()
+
+        s = kc_start(.Operator)?
+        assert s.act(kc_ask("camera left 300 2", .Down(1))?, 10)
+        kc_status(mut s, 8, 10)?
+        let _ = kc_order()?
+        freemix.client.ClientTransport.close()
+        s.step(target()?, 60)
+        assert !s.camera_keys_busy(60) && ks_none()
+        let _ = s.act(kc_ask("camera left 300 2", .Still(1))?, 70)
+        while es_client()? is .Some(message) { assert !(message is .PtzControlRequest(_)) }
+
+        // One that moved nothing has nothing to stop.
+        s = kc_start(.Operator)?
+        s.close()
+        assert ks_none()
+    }
+}

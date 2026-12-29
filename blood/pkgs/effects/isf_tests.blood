@@ -63,7 +63,7 @@ test "ISF: diagnostics locate the actual input and field on original lines" {
     assert isf_refusal(r#"{"ISFVSN":"2",
  "INPUTS":[{"NAME":"TIME","TYPE":"event"}]}"#, .Invalid, 2)
     assert isf_refusal(r#"{"ISFVSN":"2",
- "INPUTS":[{"NAME":"enabled","TYPE":"bool","DEFAULT":1}]}"#, .Invalid, 2)
+ "INPUTS":[{"NAME":"enabled","TYPE":"bool","DEFAULT":2}]}"#, .Invalid, 2)
     assert isf_refusal(r#"{"ISFVSN":"2",
  "INPUTS": [ ]
  "PASSES": [ {} ]}"#, .Invalid, 3)

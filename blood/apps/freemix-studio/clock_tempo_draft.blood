@@ -1,0 +1,91 @@
+namespace freemix_studio_main
+
+// The tempo box of the Clocks page keeps what the operator typed until it is
+// saved or discarded, as the settings of a clock do. `tempo_from` is the saved
+// tempo that the typing began on: a setting and not its text, because the box
+// offers 120 BPM while the tempo is off. `tempo_conflict` says that somebody
+// saved another one since then: Save waits until the operator keeps or discards.
+
+/// The tempo that a text means, or `None` when it means none.
+priv fn clock_tempo_read(text: str) -> Option<freemix.types.TempoSetup> {
+    let words = std.text.split_whitespace("clock tempo ${text}")
+    if (try freemix.routing.parse_production_clock(words)) is .Ok(.Tempo { setup }) { return setup }
+    .None
+}
+
+// An emptied box is given up, and the saved tempo in other words is saved.
+priv fn clock_tempo_differs(s: ClockPageState, saved: Option<freemix.types.TempoSetup>) -> bool {
+    if s.tempo_text == s.tempo_was || s.tempo_text.trim().is_empty() { return false }
+    saved.is_none() || clock_tempo_read(s.tempo_text) != saved
+}
+
+/// Whether the box holds typing that is not saved.
+priv fn clock_tempo_typed(s: ClockPageState) -> bool { s.tempo_conflict || clock_tempo_differs(s, clock_tempo_setup(s)) }
+
+priv fn clock_tempo_put(mut s: ClockPageState, saved: Option<freemix.types.TempoSetup>) {
+    s.tempo_text = clock_setup_text(saved)
+    s.tempo_was = s.tempo_text.clone()
+    s.tempo_from = saved
+    s.tempo_conflict = false
+}
+
+/// The typing stays, and is an edit of this saved tempo from now on.
+priv fn clock_tempo_rebase(mut s: ClockPageState, saved: Option<freemix.types.TempoSetup>) {
+    s.tempo_was = ""
+    s.tempo_from = saved
+    s.tempo_conflict = false
+}
+
+/// Puts back what is saved.
+priv fn clock_tempo_reset(mut s: ClockPageState) {
+    let saved = clock_tempo_setup(s)
+    clock_tempo_put(mut s, saved)
+}
+
+/// Whether Keep and Discard are about the tempo now.
+priv fn clock_tempo_asks(s: ClockPageState) -> bool { s.sheet == .Tempo && s.tempo_conflict }
+
+/// Keeps the typing over the tempo that somebody else saved.
+priv fn clock_tempo_keep(mut s: ClockPageState) {
+    let saved = clock_tempo_setup(s)
+    clock_tempo_rebase(mut s, saved)
+    clock_page_say(mut s, "Your tempo is kept. Save tempo sends it.", "Se conserva tu tempo. Guardar tempo lo envía.", false)
+}
+
+/// Why Save tempo waits.
+priv fn clock_tempo_choice() -> freemix.ui.GuideText {
+    freemix.ui.guide_text("The show tempo changed since you typed. Keep yours or discard it.", "El tempo del proyecto cambió desde que escribiste. Conserva el tuyo o descártalo.")
+}
+
+/// Below the box during a conflict: what the other one saved.
+priv fn clock_tempo_elsewhere(s: ClockPageState) -> freemix.ui.GuideText {
+    let saved = clock_tempo_setup(s)
+    if saved.is_none() { return freemix.ui.guide_text("CHANGED ELSEWHERE   ·   the show tempo is off now", "CAMBIÓ EN OTRO SITIO   ·   el tempo del proyecto está apagado") }
+    let now = clock_setup_text(saved)
+    freemix.ui.guide_text("CHANGED ELSEWHERE   ·   saved now: ${now}", "CAMBIÓ EN OTRO SITIO   ·   guardado ahora: ${now}")
+}
+
+/// Opening the sheet shows what is saved, or the typing that was left there.
+priv fn clock_tempo_open(mut s: ClockPageState) {
+    if !clock_tempo_typed(s) { clock_tempo_reset(mut s) }
+}
+
+/// The next reading has this tempo.
+priv fn clock_tempo_follow(mut s: ClockPageState, saved: Option<freemix.types.TempoSetup>) {
+    if !clock_tempo_differs(s, saved) { return clock_tempo_put(mut s, saved) }
+    // This page's own save may be read before its answer, or without one.
+    let own = clock_page_open_order(s) is .Some(order) && (order.command == .Tempo { setup: saved })
+    if own { clock_tempo_rebase(mut s, saved) } else if s.tempo_from != saved { s.tempo_conflict = true }
+}
+
+/// This page's own save was done at `revision`. What was typed since stays.
+priv fn clock_tempo_done(mut s: ClockPageState, setup: Option<freemix.types.TempoSetup>, revision: u64) {
+    let sent = setup.is_some() && clock_tempo_read(s.tempo_text) == setup
+    if s.picture is .Some(held) && held.revision >= revision {
+        // The reading knows more: somebody may have saved after this page.
+        if sent || !clock_tempo_typed(s) { clock_tempo_reset(mut s) }
+        return
+    }
+    if sent || !clock_tempo_typed(s) { return clock_tempo_put(mut s, setup) }
+    clock_tempo_rebase(mut s, setup)
+}
