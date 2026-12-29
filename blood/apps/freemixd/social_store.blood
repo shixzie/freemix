@@ -81,12 +81,27 @@ priv fn social_store_text(path: str) -> Option<str> needs { std.sys.Fs, Vetting 
     .Some(text.clone())
 }
 
+/// Whether a check that ended with `fault` tells of the file. The system may have killed the checker, or it may fail at every
+/// file here. So it gets an empty list of our own as well: if that passes, the file is the cause, or its size.
+priv fn social_store_guilty(fault: freemix.vetting.VetFault, base: freemix.social.ModerationDesk) -> bool needs { Vetting } {
+    if !(fault is .Crashed | .TooSlow) { return false }
+    let own = freemix.social.SocialArchive { desk: base.clone() }.to_document()
+    Vetting.check(.Social, std.bytes.of_str(own).view_of()).is_none()
+}
+
+/// A file that its checker fails on at every start would stop all saving for good. Aside it loses nothing: each start tries it
+/// again, and takes its blocks as soon as it passes.
+priv fn social_store_unjudged(folder: str, base: freemix.social.ModerationDesk, why: SocialUnread) -> SocialStoreError needs { std.sys.Fs, Vetting } {
+    if why is .Check(fault) && social_store_guilty(fault, base) { return social_store_aside(folder) }
+    SocialStoreError.Unjudged { why }
+}
+
 /// The last run's desk, or `None` if there is none. A bad one is set aside.
 /// One that nobody could judge stays where it is, and must not be written over.
 priv fn load_social_store(root: str, base: freemix.social.ModerationDesk) -> Option<SocialKept> needs { std.sys.Fs, std.sys.Clock, Vetting } fails { SocialStoreError } {
     let folder = social_store_folder(root)
     let path = freemix.persistence.join_path(folder, SOCIAL_STORE_DESK)
-    let found = social_store_text(path) catch { why => fail SocialStoreError.Unjudged { why } }
+    let found = social_store_text(path) catch { why => fail social_store_unjudged(folder, base, why) }
     let .Some(text) = found else { return .None }
     let archive = freemix.social.SocialArchive.from_document(text, base) catch { _ => fail social_store_aside(folder) }
     .Some(social_store_pictures(folder, archive))
@@ -268,6 +283,7 @@ priv fn resume_social(root: str, launch: SocialLaunch) -> Option<Vec<str>> needs
     }
     let had = kept.is_some()
     let whole = kept ?? SocialKept { archive: freemix.social.SocialArchive { desk: launch.desk.clone() } }
+    social_tell_changed(whole.archive.changed, SOCIAL_STORE_DESK)
     let taken = social_store_join(root, launch.desk, fresh, mut whole.archive)
     let restored = whole.archive.restored.len()
     if restored > 0 { std.sys.Stdio.eprintln("freemixd: social: blocked from their saved names, because the file had lost their blocks: ${restored}. They are marked on the page /social, where they can be unblocked") }

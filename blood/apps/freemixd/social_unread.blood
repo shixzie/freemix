@@ -68,10 +68,28 @@ pub struct SocialNotLoaded {
 @derive(std.Json)
 pub struct SocialBlocksTaken { count: u64, file: str }
 
+/// A list that was loaded and is not as it was saved. `lines` follow its first one, and `saved_lines` should.
+@derive(std.Json)
+pub struct SocialListChanged { file: str, lines: u64, saved_lines: u64 }
+
 /// What a start found of older desks. `leaf` is the file that is unread.
 priv struct SocialOlder {
     unread: Option<(SocialUnread, str)> = .None
     taken: Option<SocialBlocksTaken> = .None
+    changed: Option<SocialListChanged> = .None
+}
+
+/// For the log.
+priv fn social_changed_line(change: freemix.social.ArchiveChange, leaf: str) -> str {
+    let what = if change.lines == change.saved_lines { "characters in it are different" } else { "${change.lines} lines after the first, and there should be ${change.saved_lines}" }
+    "freemixd: social: the list in ${SOCIAL_STORE_FOLDER}/${leaf} is not as FreeMix saved it: ${what}. What reads was loaded. Somebody changed the file, or it was damaged: an author who should be blocked may not be, and the wrong one may be. Check the blocked people on the page /social"
+}
+
+/// Tells the desk and the log, if there is anything to tell.
+priv fn social_tell_changed(change: Option<freemix.social.ArchiveChange>, leaf: str) needs { SocialDesk, std.sys.Stdio } {
+    let .Some(found) = change else { return }
+    SocialDesk.list_changed(found, leaf)
+    std.sys.Stdio.eprintln(social_changed_line(found, leaf))
 }
 
 /// Whether the title waits for this desk's word: nobody else has it, and it may show what this desk does not know.
@@ -101,9 +119,16 @@ priv fn social_unread_words(code: str) -> str {
     }
 }
 
+/// A list that was loaded although it is not as it was saved.
+priv fn social_changed_notice(view: SocialView) -> str {
+    let .Some(found) = view.list_changed else { return "" }
+    let check = if view.produce { " ${social_tr("Check the blocked authors on this page.", "Revisa los autores bloqueados en esta página.")}" } else { "" }
+    "<p role='alert'><strong>${social_tr("A saved list of blocked authors is not as FreeMix saved it.", "Una lista guardada de autores bloqueados no está como FreeMix la guardó.")}</strong> <bdi>${social_esc(found.file)}</bdi></p><p>${social_tr("Somebody changed the file, or it was damaged. An author who should be blocked may not be, the wrong one may be, and old messages may appear again. Look at the author before you approve a message.", "Alguien cambió el archivo o está dañado. Puede que un autor que debería estar bloqueado no lo esté, que lo esté el equivocado y que vuelvan a aparecer mensajes antiguos. Fíjate en el autor antes de aprobar un mensaje.")}${check}</p>"
+}
+
 /// At the top of the page, for everyone who may approve.
 priv fn social_unread_notice(view: SocialView) -> str {
-    let out: str = ""
+    let out: str = social_changed_notice(view)
     if view.blocks_taken is .Some(taken) {
         out.push("<p role='status'>${social_count(taken.count, "{n} author from an older list is blocked again.", "{n} authors from an older list are blocked again.", "{n} autor de una lista anterior vuelve a estar bloqueado.", "{n} autores de una lista anterior vuelven a estar bloqueados.")} ${social_tr("What they had sent since is hidden, and taken off air. The messages in the older file were not taken over.", "Lo que habían enviado desde entonces está oculto y quitado del aire. Los mensajes del archivo anterior no se recuperaron.")} <bdi>${social_esc(taken.file)}</bdi></p>")
     }

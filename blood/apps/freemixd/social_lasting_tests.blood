@@ -1,0 +1,168 @@
+namespace freemixd_main
+
+// A saved list that is not as it was saved, one that its checker fails on at every start, and the picture on air whose file is
+// gone. The helpers are those of social_unread_tests.blood and social_store_tests.blood.
+
+priv const SLT_TOLD: str = "A saved list of blocked authors is not as FreeMix saved it."
+/// `a-old`, whom `su_older` blocks. It is in that list and in none that the desk makes by itself.
+priv const SLT_OLD: str = "612d6f6c64"
+
+priv fn slt_text(bytes: Vec<u8>) -> str {
+    let text: str = std.bytes.to_str(bytes.view_of()) ?? ""
+    text.clone()
+}
+
+priv fn slt_put(leaf: str, text: str) needs { std.sys.Fs } fails { freemix.persistence.PersistenceError } {
+    freemix.persistence.replace_private(su_path(leaf), std.bytes.of_str(text).view_of())?
+}
+
+/// A saved list that blocks `a-old` and has the message `said` approved.
+priv fn slt_saved(launch: SocialLaunch) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { SocialRefusal, std.sys.IoError } {
+    provide { Vetting.Off } { provide { SocialDesk.Live(launch) } { slt_text(su_older(launch)?) } }
+}
+
+test "social list: one that lost whole lines loads, and the page, the API and the log tell until it is saved again" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Vetting.Off } {
+        let good = slt_saved(launch)?
+        let left: Vec<str> = []
+        for line in good.split("\n") { if !line.starts_with("blocked-author ") && !line.starts_with("author ") { left.push(line.clone()) } }
+        let lost = std.text.join(left, "\n")
+        let count = good.split("\n").len() - 2
+        assert left.len() == count
+        slt_put("desk.private", lost)?
+        // A start alone writes nothing, so the second one tells it as well.
+        for turn in 0..2u64 {
+            provide { SocialDesk.Live(launch) } {
+                let stored = resume_social(SST_ROOT, launch).get()?
+                SocialDesk.open(1_900_000_060_000 + turn * 60_000, 0)
+                let seen = SocialDesk.view(social_caller(.Graphics), 0, 50)?
+                assert seen.not_loaded is .None && seen.blocked.is_empty() && seen.approved.len() == 1
+                let api = std.json.encode(SocialDesk.view(social_caller(.Operator), 0, 50)?)
+                assert api.contains("\"list_changed\":{\"file\":\"assets/social/desk.private\",\"lines\":${count - 2},\"saved_lines\":${count}}")
+                // Only whoever sees the blocked authors is told to check them.
+                let (page, other) = (su_page(.Graphics, false)?, su_page(.Operator, false)?)
+                assert page.contains(SLT_TOLD) && page.contains("<bdi>assets/social/desk.private</bdi>") && page.contains("Check the blocked authors on this page.")
+                assert other.contains(SLT_TOLD) && other.contains("Look at the author before you approve a message.") && !other.contains("Check the blocked authors")
+                let spanish = su_page(.Graphics, true)?
+                assert spanish.contains("no está como FreeMix la guardó.") && !spanish.contains(SLT_TOLD)
+                assert social_store_once(SST_ROOT, mut stored) && std.sys.Fs.read_text(su_path("desk.private"))? == lost
+                if turn == 1 {
+                    SocialDesk.act(social_caller(.Operator), pic_do("hide", "said"), 60)?
+                    assert social_store_once(SST_ROOT, mut stored)
+                }
+            }
+        }
+        assert su_count(std.sys.Stdio.CaptureControl.stderr_text()?, "the list in assets/social/desk.private is not as FreeMix saved it: ${count - 2} lines after the first, and there should be ${count}.") == 2
+        // Saved since, and then a list from before anything was counted: both say nothing.
+        let plain = "freemix-social 1\n${freemix.types.text_from(good, good.split("\n")[0].len() + 1)}"
+        for turn in 0..2u64 {
+            if turn == 1 { slt_put("desk.private", plain)? }
+            provide { SocialDesk.Live(launch) } {
+                assert resume_social(SST_ROOT, launch) is .Some(_)
+                SocialDesk.open(1_900_000_240_000, 0)
+                let seen = SocialDesk.view(social_caller(.Graphics), 0, 50)?
+                assert seen.list_changed is .None && seen.not_loaded is .None && seen.blocked.len() == turn && !su_page(.Graphics, false)?.contains(SLT_TOLD)
+            }
+        }
+        assert su_count(std.sys.Stdio.CaptureControl.stderr_text()?, "is not as FreeMix saved it") == 2
+    }
+}
+
+test "social list: an older file with other characters gives its blocks, and is told under its new name" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, Vetting.Off } {
+        let good = slt_saved(launch)?
+        let count = good.split("\n").len() - 2
+        std.sys.Fs.remove(su_path("desk.private"))?
+        // The block names `a-ole` now. The saved name still tells of `a-old`.
+        let bad: Vec<str> = []
+        for line in good.split("\n") { bad.push(if line.starts_with("blocked-author ") { line.replace(SLT_OLD, "612d6f6c65") } else { line.clone() }) }
+        slt_put("desk.damaged", std.text.join(bad, "\n"))?
+        provide { SocialDesk.Live(launch) } {
+            assert resume_social(SST_ROOT, launch) is .Some(_)
+            SocialDesk.open(1_900_000_060_000, 0)
+            let seen = SocialDesk.view(social_caller(.Graphics), 0, 50)?
+            assert seen.blocked.len() == 2 && seen.not_loaded is .None
+            assert seen.list_changed is .Some(found) && found.file == "assets/social/desk.taken-in" && found.lines == count && found.saved_lines == count
+        }
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("the list in assets/social/desk.taken-in is not as FreeMix saved it: characters in it are different.")
+    }
+}
+
+test "social list: a file on which its checker fails at every start stops no saving, and gives its blocks once it passes" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    for fault in [freemix.vetting.VetFault.Crashed, .TooSlow] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+            let good = slt_saved(launch)?
+            for turn in 0..2u64 {
+                provide { SuStuck(SLT_OLD, fault), SocialDesk.Live(launch) } {
+                    let stored = resume_social(SST_ROOT, launch).get()?
+                    SocialDesk.open(1_900_000_060_000 + turn * 60_000, 0)
+                    let seen = SocialDesk.view(social_caller(.Graphics), 0, 50)?
+                    assert seen.not_loaded is .Some(lost) && lost.saving && lost.file == "assets/social/desk.damaged" && lost.code == if turn == 0 { "set_aside" } else { fault.code() }
+                    // Whom the run before blocked is still blocked.
+                    assert seen.blocked.len() == turn
+                    SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("b${turn}", "", "")] }, 100)
+                    SocialDesk.act(social_caller(.Operator), pic_do("block", "b${turn}"), 110)?
+                    assert social_store_once(SST_ROOT, mut stored)
+                }
+                assert std.sys.Fs.read_text(su_path("desk.damaged"))? == good && std.sys.Fs.exists(su_path("desk.private"))?
+            }
+            provide { Vetting.Off, SocialDesk.Live(launch) } {
+                assert resume_social(SST_ROOT, launch) is .Some(_)
+                SocialDesk.open(1_900_000_240_000, 0)
+                let seen = SocialDesk.view(social_caller(.Graphics), 0, 50)?
+                assert seen.not_loaded is .None && seen.blocked.len() == 3 && (seen.blocked.any { row => row.author == "a-old" })
+            }
+        }
+    }
+    // A check that found no time says nothing about the file, though an empty list would pass.
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        let good = slt_saved(launch)?
+        provide { SuStuck(SLT_OLD, .Starved), SocialDesk.Live(launch) } { assert resume_social(SST_ROOT, launch) is .None }
+        assert std.sys.Fs.read_text(su_path("desk.private"))? == good && !std.sys.Fs.exists(su_path("desk.damaged"))?
+    }
+}
+
+test "social pictures: a picture on air whose file is gone comes back while the title still loads, and while it is held" {
+    let launch = social_plan(social_text(PIC_SKY, PIC_TITLE))?
+    for keeps in [false, true] {
+        let held = HeldFeeds {}
+        provide { Vetting.Off, std.sys.MemFs, std.sys.Clock.Test, freemix.persistence.ProjectPersistence.Disk, std.sys.Stdio.Null, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            sst_serve("one", 203)
+            sst_serve("photo", 90)
+            let core = fd_core(pic_show())
+            provide { SocialDesk.Live(launch) } {
+                let stored: Vec<str> = []
+                SocialDesk.open(1_900_000_000_000, 0)
+                SocialDesk.take(0, freemix.social.SocialRead { messages: [pic_message("m1", "one", "photo")] }, 0)
+                SocialDesk.act(social_caller(.Operator), pic_do("approve", "m1"), 10)?
+                SocialDesk.act(social_caller(.Graphics), pic_do("feature", "m1"), 20)?
+                sst_read_all(launch)
+                assert tick_social(mut core, mut held, 200) == 0 && core.revision() == 1 && social_store_once(SST_ROOT, mut stored) && stored.len() == 2
+                for key in stored { std.sys.Fs.remove(su_path("${key}.png"))? }
+            }
+            if keeps {
+                let text = std.sys.Fs.read_text(su_path("desk.private"))?
+                assert su_count(text, " current free ") == 1
+                slt_put("desk.private", text.replace(" current free ", " current held "))?
+            }
+            provide { SocialDesk.Live(launch) } {
+                let live = new_media()
+                assert resume_social(SST_ROOT, launch).get()?.is_empty()
+                SocialDesk.open(1_900_000_060_000, 0)
+                // The renderer hears the names and has nothing to draw.
+                assert mount_social_pictures(mut live) == 0 && pic_drawn(mut live, core.show())? == (0, 0)
+                // The desk asks by itself: nobody has the page open.
+                if keeps { assert tick_social(mut core, mut held, 200) == 0 } else { SocialDesk.tick(200) }
+                sst_read_all(launch)
+                assert http.ClientStubCtrl.requests().len() == 4
+                assert mount_social_pictures(mut live) == 0 && pic_drawn(mut live, core.show())? == (203, 90)
+                assert SocialDesk.view(social_caller(.Graphics), 0, 300)?.title == if keeps { "held" } else { "waiting" }
+                // Handed over once, also where they did not fit, and nothing was written on the title.
+                assert live.roster.titles.len() == 1 && SocialDesk.pins(live.roster.titles[0].pictures.view_of()) is .None && core.revision() == 1
+            }
+        }
+    }
+}

@@ -361,7 +361,15 @@ Unblock people on the page `/social`; that removes both lines. By hand it takes 
 daemon, and **both** lines must go. FreeMix never writes the first without the second, so a
 name without its block counts as a block whose line was lost: the next start blocks that
 author again, says so on the page and writes the line back. Keep the line break at the end
-of the file, without which it counts as cut off, and its mode 600. A file that does not read
+of the file, without which it counts as cut off, and its mode 600.
+
+The first line is `freemix-social 1 <lines> <sha256>`: how many lines follow, and the SHA-256
+of all that follows its line break. After an edit by hand they no longer fit. The list loads
+all the same, the next start says on the page and in the log that the file was changed, and the
+next save counts anew. `freemix-social 1` alone is good too: nothing is counted then, as in a
+list from before December 2026.
+
+A file that does not read, or on which its checker fails although an empty list passes,
 is set aside as `desk.damaged`; once it is repaired there, the next start adds its blocks to
 the list in use and renames it to `desk.taken-in`.
 

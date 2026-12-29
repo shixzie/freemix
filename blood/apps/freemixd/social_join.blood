@@ -8,8 +8,8 @@ namespace freemixd_main
 /// wait for the next start. One alone does not hold up those behind it.
 priv const SOCIAL_JOIN_SLOW: u64 = 2
 
-/// The blocks of the older desk `name`, with `into` around them, and how many are new.
-priv fn social_older_blocks(folder: str, name: str, base: freemix.social.ModerationDesk, into: freemix.social.SocialArchive) -> (freemix.social.SocialArchive, u64)
+/// The blocks of the older desk `name`, with `into` around them, how many are new, and what was wrong with the file.
+priv fn social_older_blocks(folder: str, name: str, base: freemix.social.ModerationDesk, into: freemix.social.SocialArchive) -> (freemix.social.SocialArchive, u64, Option<freemix.social.ArchiveChange>)
     needs { Vetting, std.sys.Fs } fails { SocialUnread } {
     let found = social_store_text(freemix.persistence.join_path(folder, name))?
     let older = freemix.social.SocialArchive.from_document(found ?? "", base) catch { _ => fail SocialUnread.SetAside }
@@ -29,7 +29,7 @@ priv fn social_older_blocks(folder: str, name: str, base: freemix.social.Moderat
         if text.len() > SOCIAL_STORE_DESK_BYTES { fail SocialUnread.NotSaved }
         freemix.persistence.replace_private(freemix.persistence.join_path(folder, SOCIAL_STORE_DESK), std.bytes.of_str(text).view_of()) catch { _ => fail SocialUnread.NotSaved }
     }
-    (out, count)
+    (out, count, older.changed)
 }
 
 /// Adds the blocks of every older desk that reads to `archive`, and tells the desk about them and about the first that does not.
@@ -44,11 +44,12 @@ priv fn social_store_join(root: str, base: freemix.social.ModerationDesk, fresh:
     for name in social_store_left(folder) {
         if name == fresh { continue }
         match (try social_older_blocks(folder, name, base, archive)) {
-            .Ok((joined, more)) => {
+            .Ok((joined, more, change)) => {
                 archive = joined.clone()
                 count += more
                 last = social_store_rename(folder, name, SOCIAL_STORE_TAKEN) ?? name.clone()
                 std.sys.Stdio.eprintln("freemixd: social: the blocks in the older file ${SOCIAL_STORE_FOLDER}/${name} were added to the list in use; new ones: ${more}. What those had sent since is hidden, and taken off air. Its messages were not taken. It is called ${last} now")
+                social_tell_changed(change, last)
             },
             .Err(why) => {
                 if !told { SocialDesk.not_loaded(why, name, false) }

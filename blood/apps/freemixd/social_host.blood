@@ -109,6 +109,8 @@ pub struct SocialView {
     not_loaded: Option<SocialNotLoaded> = .None
     /// Set in the run whose start added blocks from an older file.
     blocks_taken: Option<SocialBlocksTaken> = .None
+    /// Set in the run that loaded a list which is not as it was saved.
+    list_changed: Option<SocialListChanged> = .None
 }
 
 priv struct SocialFeed { schedule: freemix.social.SocialSchedule, accepted: u64 = 0, refused: u64 = 0 }
@@ -124,6 +126,8 @@ priv struct SocialTitleState {
     /// image field and "" for none.
     pictures: Vec<str> = []
     issuing: Vec<str> = []
+    /// Of `pictures`, those that the renderer has the name of and not the pixels, because this run had none. See `social_pins`.
+    bare: Vec<str> = []
     retry_ms: u64 = 0
     /// Somebody else changed the title first. An operator must take it back.
     held: bool = false
@@ -204,6 +208,8 @@ pub shareable service SocialDesk default SocialDesk.Off {
     fn not_loaded(why: SocialUnread, leaf: str, last: bool)
     /// So many blocks came from an older file, which is called `leaf` now. Call it before `open`.
     fn blocks_taken(count: u64, leaf: str)
+    /// The list in the file `leaf` was loaded and is not as it was saved. The first one told stays. Call it before `open`.
+    fn list_changed(change: freemix.social.ArchiveChange, leaf: str)
     /// A line for the log for each approval that was given while a saved list of blocked authors was unread. Each comes once.
     fn unchecked_lines() -> Vec<str>
 }
@@ -239,6 +245,7 @@ pub layer SocialDesk.Off: SocialDesk {
     fn unsaved() {}
     fn not_loaded(why: SocialUnread, leaf: str, last: bool) {}
     fn blocks_taken(count: u64, leaf: str) {}
+    fn list_changed(change: freemix.social.ArchiveChange, leaf: str) {}
     fn unchecked_lines() -> Vec<str> { [] }
 }
 
@@ -624,6 +631,8 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
                 let before = m.desk.on_air_generation()
                 let _ = try m.desk.tick(now)
                 if m.desk.on_air_generation() != before { m.changes += 1 }
+                // A title that is held or still loads shows this picture and asks for nothing by itself.
+                if !m.title.bare.is_empty() && m.desk.on_air_message() is .Some(message) { let _ = social_want(mut m, launch, message, true, now_ms) }
             }
         }
     }
@@ -740,12 +749,12 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
             (social_reports(m, launch, now_ms), social_title_token(launch, m.title), from, count,
                 queue, decided, barred, queue_pictures, decided_pictures)
         }
-        let (not_loaded, blocks_taken, restored) = state.with { m => (social_not_loaded(m), m.older.taken.clone(), m.restored.clone()) }
+        let (not_loaded, blocks_taken, list_changed, restored) = state.with { m => (social_not_loaded(m), m.older.taken.clone(), m.older.changed.clone(), m.restored.clone()) }
         let unread = not_loaded.is_some()
         SocialView {
             sources, title, offset: start, waiting, pending: social_rows(pending, waiting_pictures, unread)
             approved: social_rows(approved, approved_pictures, unread)
-            blocked: social_blocked(blocked, restored), moderate: true, produce, not_loaded, blocks_taken
+            blocked: social_blocked(blocked, restored), moderate: true, produce, not_loaded, blocks_taken, list_changed
         }
     }
 
@@ -760,7 +769,7 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
         }
     }
 
-    fn pins(have: [str]) -> Option<SocialPins> { state.with { m => social_pins(m, have) } }
+    fn pins(have: [str]) -> Option<SocialPins> { state.with { mut m => social_pins(mut m, have) } }
 
     fn picture(caller: freemix.ingress.CallerContext, key: str) -> freemix.social.Picture fails { SocialRefusal } {
         if social_role(caller.role) == .Viewer { fail SocialRefusal.Denied }
@@ -792,6 +801,14 @@ pub layer SocialDesk.Live(launch: SocialLaunch): SocialDesk {
 
     fn blocks_taken(count: u64, leaf: str) {
         state.with { mut m => if m.opened is .None { m.older.taken = .Some(SocialBlocksTaken { count, file: "${SOCIAL_STORE_FOLDER}/${leaf}" }) } }
+    }
+
+    fn list_changed(change: freemix.social.ArchiveChange, leaf: str) {
+        state.with { mut m =>
+            if m.opened is .None && m.older.changed is .None {
+                m.older.changed = .Some(SocialListChanged { file: "${SOCIAL_STORE_FOLDER}/${leaf}", lines: change.lines, saved_lines: change.saved_lines })
+            }
+        }
     }
 
     fn unchecked_lines() -> Vec<str> { state.with { mut m => std.mem.take(mut m.unchecked) } }
