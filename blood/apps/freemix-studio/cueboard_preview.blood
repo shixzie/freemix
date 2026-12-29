@@ -31,6 +31,16 @@ priv fn cue_board_change(view: freemix.studio_admin.OutputView, bus: str, before
     "${bus} ${cue_board_bus(view, before)} → ${cue_board_bus(view, after)}"
 }
 
+/// One step of the line: what it does, to which channel and input, and how long after GO.
+priv fn cue_board_step_line(step: freemix.protocol.CueGoStep, view: freemix.studio_admin.OutputView, lang: freemix.ui.GuideLanguage) -> str {
+    let words = cue_board_step_words(step.does)
+    let target = if step.input is .Some(input) { " ${cue_board_input_name(view, input.value)}" } else { "" }
+    let channel = if step.channel is .Some(number) { " ${number}" } else { "" }
+    let after = if step.in_frames == 0 { "" } else { " +${cue_board_clock(step.in_frames, view.show_rate)}" }
+    let action = if lang == .Es { words.1.clone() } else { words.0.clone() }
+    "${action}${channel}${target}${after}"
+}
+
 /// "" while nothing is known about the cue that is on standby now.
 priv fn cue_board_preview(s: CueBoardState, view: freemix.studio_admin.OutputView, lang: freemix.ui.GuideLanguage = .En) -> str {
     let (.Some(p), .Some(wish)) = (s.preview.clone(), cue_board_wish(s)) else { return "" }
@@ -42,13 +52,7 @@ priv fn cue_board_preview(s: CueBoardState, view: freemix.studio_admin.OutputVie
     }
     let steps: Vec<str> = []
     for i in 0..std.num.min(p.steps.len(), 4) {
-        let step = p.steps[i]
-        let words = cue_board_step_words(step.does)
-        let target = if step.input is .Some(input) { " ${cue_board_input_name(view, input.value)}" } else { "" }
-        let channel = if step.channel is .Some(number) { " ${number}" } else { "" }
-        let after = if step.in_frames == 0 { "" } else { " +${cue_board_clock(step.in_frames, view.show_rate)}" }
-        let action = if lang == .Es { words.1.clone() } else { words.0.clone() }
-        steps.push("${action}${channel}${target}${after}")
+        steps.push(cue_board_step_line(p.steps[i], view, lang))
     }
     if p.more || p.steps.len() > 4 { steps.push("…") }
     if steps.is_empty() { steps.push(vs_say("no steps / sin pasos", lang)) }

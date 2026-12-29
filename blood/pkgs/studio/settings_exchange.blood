@@ -44,6 +44,12 @@ priv fn exchange_hex(text: str) -> str {
     out.to_str()
 }
 
+priv fn exchange_overlay(text: str) -> Option<freemix.protocol.WireOverlayChannelId> {
+    let channel = exchange_number(text)?
+    if channel < 1 || channel > 8 { return .None }
+    .Some(freemix.protocol.WireOverlayChannelId { number: channel.to_u8() })
+}
+
 // Only the steps an edit can save. The daemon refuses the others too, but one
 // refused half way would leave an import half done.
 priv fn exchange_wire_step(token: str) -> Option<freemix.protocol.WireCueAction> {
@@ -56,11 +62,7 @@ priv fn exchange_wire_step(token: str) -> Option<freemix.protocol.WireCueAction>
             if !(effect is .Cut | .Mix(.Fade)) { return .None }
             .Some(.Take { input, effect, duration_frames: exchange_number(p[3])?.to_u32() })
         }
-        "overlay_on" if n == 3 => {
-            let channel = exchange_number(p[1])?
-            if channel < 1 || channel > 8 { return .None }
-            .Some(.OverlayOn { channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() }, input: exchange_input(p[2])? })
-        }
+        "overlay_on" if n == 3 => .Some(.OverlayOn { channel: exchange_overlay(p[1])?, input: exchange_input(p[2])? }),
         "title_text" if n == 4 && p[3] != freemix.protocol.HIDDEN_TITLE_VALUE => .Some(.TitleText {
             input: exchange_input(p[1])?, field: freemix.protocol.WireTitleFieldId { value: exchange_number(p[2])? }, text: exchange_unhex(p[3])?,
         }),
@@ -71,11 +73,7 @@ priv fn exchange_wire_step(token: str) -> Option<freemix.protocol.WireCueAction>
         "visual" => .Some(.Visual { control: freemix.types.visual_shortcut(p.view_of())? }),
         "run_script" if n == 2 => .Some(.RunScript { script: exchange_number(p[1])? }),
         "preview" if n == 2 => .Some(.Preview { input: exchange_input(p[1])? }),
-        "overlay_off" if n == 2 => {
-            let channel = exchange_number(p[1])?
-            if channel < 1 || channel > 8 { return .None }
-            .Some(.OverlayOff { channel: freemix.protocol.WireOverlayChannelId { number: channel.to_u8() } })
-        }
+        "overlay_off" if n == 2 => .Some(.OverlayOff { channel: exchange_overlay(p[1])? }),
         "fade_to_black" if n == 3 => {
             let frames = exchange_number(p[2])?
             if !(p[1] is "0" | "1") || frames < 1 || frames > 3_600 { return .None }
