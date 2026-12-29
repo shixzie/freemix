@@ -202,8 +202,10 @@ test "RTC pair: connected local peer with optional software and VideoToolbox ret
         let desk = ReturnDesk.new()
         defer ReturnDesk.release(move desk)
         let _ = desk.asks(1280, 720, rtc_now())
-        provide { freemix.guest.GuestLobby.Live, freemix.process.Processes.Posix } { provide { freemix.guest.MediaLinks.Live } {
-            provide { GuestReturns.Off, GuestRtc.Live } {
+        // The lobby's clock stands still. It lets a guest go after 15 s without a sign of life, and this one gives none.
+        // Only the lobby's: with a clock that stands still `MediaLinks` would take four pieces of sound and refuse the rest.
+        provide { std.sys.Clock.Test } { provide { freemix.guest.GuestLobby.Live } { provide { std.sys.Clock.Live } {
+            provide { freemix.guest.MediaLinks.Live } { provide { freemix.process.Processes.Posix } { provide { GuestReturns.Off, GuestRtc.Live } {
                 let lobby = freemix.guest.GuestLobby.open(freemix.guest.lobby_admin_grants())?
                 let (id, token) = gd_join(lobby, "Pair")?
                 freemix.guest.GuestLobby.run(freemix.guest.lobby_operator_grants(), lobby, .Return { guest: id, video: .Program, audio: .Master })?
@@ -264,7 +266,7 @@ test "RTC pair: connected local peer with optional software and VideoToolbox ret
                 std.sys.Fs.write_atomic("${out}/received.h264", peer.capture)?
                 let _ = room.close(rtc_now())
                 assert room.len() == 0 && GuestRtc.view(token, false, false)?.ended
-            }
-        } }
+            } } }
+        } } }
     }
 }
