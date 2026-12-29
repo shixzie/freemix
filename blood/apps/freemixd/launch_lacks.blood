@@ -3,7 +3,12 @@ namespace freemixd_main
 // What stops the daemon's start, and what does not.
 //
 // The start stops only for a project, journal or lock that cannot be used, for a fault of the command line (a grant, a
-// path, a name, a limit), and for what every part needs: an FFmpeg that runs, the clock, the listeners.
+// path, a name, a limit), and for what every part needs: an FFmpeg that runs, the clock, the web and control address.
+//
+// It still stops for these single things too, which should cost only themselves: a recording folder that is missing, as
+// on a drive that is not plugged in (a full disk does not stop it); a replay store that does not open; a computer without
+// a display service; a taken port of the local network's page, the RTMP publishers, OMT, the capture relay, guest calls,
+// phones or OSC; a helper program or a file of an option that is gone.
 //
 // A part of the show that this computer's FFmpeg cannot make is left out alone. `lacking` asks. The part keeps the
 // answer in its own `lacks`, shows `failed` from the start on, is never opened, and keeps its place among the
