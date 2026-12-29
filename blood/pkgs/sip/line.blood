@@ -107,6 +107,8 @@ pub struct SipLine {
     /// Opus only: frames nobody took yet, and ours that wait for the next round.
     priv frames_in: Vec<SipFrame> = []
     priv frames_out: Vec<(u64, Vec<u8>)> = []
+    /// When their last report came.
+    priv told_ms: u64 = 0
     priv stats: SipLineStats = SipLineStats {}
     priv open_ms: u64 = 0
 }
@@ -157,10 +159,11 @@ pub fn SipLine.stats(l: SipLine) -> SipLineStats {
     out
 }
 
-/// How long nothing came although they should be sending.
-pub fn SipLine.silent_ms(l: SipLine, now_ms: u64) -> u64 { if l.media.sends { now_ms.saturating_sub(l.path.heard_ms) } else { 0 } }
+/// How long there was no sign of life: no packet of the stream and no report. A telephone that sends nothing while its
+/// owner is silent, or mutes it, may still report every few seconds.
+pub fn SipLine.still_ms(l: SipLine, now_ms: u64) -> u64 { now_ms.saturating_sub(std.num.max(l.path.heard_ms, l.told_ms)) }
 
-/// How long nothing came, whether it should or not.
+/// How long no packet of the stream came, whether it should or not.
 pub fn SipLine.quiet_ms(l: SipLine, now_ms: u64) -> u64 { now_ms.saturating_sub(l.path.heard_ms) }
 
 pub fn SipLine.take_digits(mut l: SipLine) -> Vec<str> { std.mem.replace(mut l.digits, []) }
@@ -227,10 +230,14 @@ priv fn line_told(mut l: SipLine, now_ms: u64, plain: [u8]) {
     for p in packets {
         match p {
             .SenderReport { ssrc, ntp, reports, .. } => {
+                l.told_ms = now_ms
                 if l.source == .Some(ssrc) { l.reception.sender_report(now_ms, ntp) }
                 for r in reports { if r.ssrc == l.ssrc { l.stats.their_loss = r.fraction } }
             }
-            .ReceiverReport { reports, .. } => for r in reports { if r.ssrc == l.ssrc { l.stats.their_loss = r.fraction } },
+            .ReceiverReport { reports, .. } => {
+                l.told_ms = now_ms
+                for r in reports { if r.ssrc == l.ssrc { l.stats.their_loss = r.fraction } }
+            }
             _ => {}
         }
     }

@@ -14,6 +14,8 @@ pub struct MediaHeard {
     pub cuts: u64 = 0
     /// How long nothing at all has come from a microphone that is on. A guest who says nothing still sends silence.
     pub gone_ms: u64 = 0
+    /// It is a telephone's.
+    pub phone: Option<MediaPhone> = .None
 }
 
 /// The most that may wait where `hold` is held. Beyond it the oldest goes, back
@@ -31,6 +33,15 @@ priv fn media_heard(mut row: MediaRow, now: u64) -> MediaHeard {
 /// Notes when something last came from this microphone. What came without permission does not count.
 priv fn media_hear_from(mut row: MediaRow, term: Option<u64>, some: bool, gone_ms: Option<u64>, now: u64) {
     if !row.media.audio_in || (term ?? row.media.audio_term) != row.media.audio_term { return }
-    if gone_ms is .Some(gone) { row.heard_ms = std.num.max<u64>(row.heard_ms, now.saturating_sub(gone)) }
-    else if some { row.heard_ms = now }
+    if gone_ms is .Some(gone) { row.heard_ms = std.num.max<u64>(std.num.min<u64>(row.heard_ms, now), now.saturating_sub(gone)) }
+    else if some {
+        row.heard_ms = now
+        row.heard_term = row.media.audio_term
+    }
+}
+
+/// Whether sound should come. Not from a microphone that is off, and not after the page said that the guest stopped
+/// sharing it: the report that says so too may come much later. Then sound counts again, or a new report that it is on.
+priv fn media_expects(row: MediaRow) -> bool {
+    row.media.audio_in && (!row.media.audio_rest || row.heard_term == row.media.audio_term)
 }

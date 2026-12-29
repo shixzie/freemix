@@ -148,6 +148,9 @@ pub struct LobbyMedia {
     /// The shared screen: the input it may go to, and its own term.
     pub share_in: Option<freemix.types.InputId> = .None
     pub share_term: u64 = 1
+    /// The page stopped sharing the microphone, and no report since says that
+    /// it is on. `audio_in` still goes by the last report.
+    pub audio_rest: bool = false
 }
 
 /// What a guest's browser says about itself. Nothing is decided on the

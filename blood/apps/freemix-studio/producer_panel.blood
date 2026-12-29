@@ -503,6 +503,10 @@ priv fn producer_panel_line_text(line: freemix.protocol.TalkLine, names: Vec<(u6
                 let seconds = line.voice_missing_s ?? 0
                 "WARNING: no voice for ${seconds} s / AVISO: ${seconds} s sin voz"
             }
+            .Ending => {
+                let (seconds, end) = (line.phone_silent_s ?? 0, line.phone_ends_s ?? 0)
+                "WARNING: no sound from the telephone for ${seconds} s; the call ends at ${end} s / AVISO: ${seconds} s sin sonido del teléfono; a los ${end} s termina la llamada"
+            }
             .Late => {
                 let ms = line.voice_late_ms ?? 0
                 "WARNING: voice ${ms} ms late / AVISO: voz con ${ms} ms de retraso"
@@ -529,6 +533,8 @@ priv fn producer_panel_line_text(line: freemix.protocol.TalkLine, names: Vec<(u6
     }
     // After a stall of the network. The number is in both halves and at the end of none, or a loaded language would lose it.
     if line.voice_late_ms is .Some(ms) && line.voice_warning() is .None { parts.push("voice ${ms} ms late / voz con ${ms} ms de retraso") }
+    // Ordinary for many telephones, so at first it is said and not warned of.
+    if line.phone_silent_s is .Some(seconds) && line.phone_ends_s is .None { parts.push("no sound from the telephone for ${seconds} s / ${seconds} s sin sonido del teléfono") }
     std.text.join(parts, "   ·   ")
 }
 

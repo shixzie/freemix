@@ -5639,7 +5639,11 @@ implementation). Each part adds its sentence here when it lands.
   long as the voice is late, so Program has them that much later too, with 768 KiB of them waiting for each guest at 160 ms),
   absent below 20 ms and a warning from 300 ms on; and `voice_missing_s`: for how many seconds nothing at all has come from
   that microphone although it is on, absent below 2 and always a warning. A guest who says nothing sends silence and is not
-  missing, nor is one who switched the microphone off or whose telephone is on hold. A row of the relay's
+  missing, nor is one who switched the microphone off. A telephone may send nothing while its owner is silent, and cannot say
+  that it is muted: its line has `phone_silent_s` instead, the same seconds and no warning by itself, and nothing while on hold. Once there was
+  no other sign of life either for 10 s, no report (RTCP), it also has `phone_ends_s`, a warning: at so many seconds without
+  sound the daemon ends the call, 30 after the last sign of life. A telephone that is silent but still reports is kept. A
+  page is not missed during the first 6 s of its connection, nor after it said that the microphone is no longer shared. A row of the relay's
   `returns` in the media status may have `underruns`: how often the
   loudspeaker of that capture node found too little sound since the node began,
   as it says once a second. The statistics page has both for every session:

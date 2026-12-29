@@ -17,6 +17,8 @@ namespace freemix.guest
 pub const MEDIA_KEY_PREFIX: str = "fmm1_"
 /// A page that asks for nothing this long has gone.
 pub const MEDIA_IDLE_MS: u64 = 10_000
+/// A page may need this long to find a way for WebRTC, and nobody is missed before.
+pub const MEDIA_JOIN_MS: u64 = 6_000
 /// How often at most the lobby is told that a guest's sound or pictures come.
 priv const MEDIA_HEARD_EVERY_MS: u64 = 1_000
 /// Sound for one guest that waits to be fetched: 500 ms. Older is dropped.
@@ -110,8 +112,11 @@ priv struct MediaRow {
     host_back: u64
     digest: [u8; 32]
     seen_ms: u64
-    /// When something last came from the guest's microphone, or it was off.
+    /// When something last came from the guest's microphone, or it was off. At first later than now, see `MEDIA_JOIN_MS`.
     heard_ms: u64
+    /// The `audio_term` of that sound.
+    heard_term: u64 = 0
+    phone: Option<MediaPhone> = .None
     sound_seq: u64 = 0
     picture_seq: u64 = 0
     sound_limit: GuestRateLimiter
@@ -235,7 +240,7 @@ priv fn media_add(mut s: MediaCore, media: LobbyMedia, token: str, now: u64) fai
     let picture_limit = GuestRateLimiter.new(500, 6) catch { e => fail LobbyRefusal.Domain(e) }
     let share_limit = GuestRateLimiter.new(500, 4) catch { e => fail LobbyRefusal.Domain(e) }
     s.rows.push(MediaRow {
-        media, host_audio: media.audio_term, host_back: media.return_audio_term, digest: std.crypto.sha256(token), seen_ms: now, heard_ms: now,
+        media, host_audio: media.audio_term, host_back: media.return_audio_term, digest: std.crypto.sha256(token), seen_ms: now, heard_ms: now + MEDIA_JOIN_MS,
         credit_ms: now, sound_limit, picture_limit, share_limit, rtc_limit: guard, camera: CameraTurn { guard, due_us: now * 1000 },
     })
 }
@@ -273,11 +278,12 @@ priv fn media_hear(mut row: MediaRow, term: Option<u64>, samples: [f32], now: u6
 }
 
 /// `term` is the one the samples were captured in, or `None` for now.
-priv fn media_sound(mut row: MediaRow, seq: u64, term: Option<u64>, samples: [f32], now: u64, lost: bool = false, gone_ms: Option<u64> = .None) -> MediaSound fails { LobbyRefusal } {
+priv fn media_sound(mut row: MediaRow, seq: u64, term: Option<u64>, samples: [f32], now: u64, lost: bool = false, gone_ms: Option<u64> = .None, phone: Option<MediaPhone> = .None) -> MediaSound fails { LobbyRefusal } {
     if seq <= row.sound_seq { fail LobbyRefusal.Malformed }
     if !row.sound_limit.try_acquire(now) { fail LobbyRefusal.RateLimited }
     media_hear(mut row, term, samples, now, lost)?
     media_hear_from(mut row, term, !samples.is_empty(), gone_ms, now)
+    row.phone = phone
     row.sound_seq = seq
     row.seen_ms = now
     let first_frame = row.back_first
@@ -555,7 +561,7 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
         let answer = state.with { mut s =>
             let i = media_need(s, guest, generation)?
             camera_dispatch(mut s, now * 1000)
-            media_sound(mut s.rows[i], stamp.seq, .Some(stamp.term), samples, now, stamp.lost, stamp.gone_ms)?
+            media_sound(mut s.rows[i], stamp.seq, .Some(stamp.term), samples, now, stamp.lost, stamp.gone_ms, stamp.phone)?
         }
         media_heard_from(state, guest, generation, now)
         move answer
@@ -664,9 +670,11 @@ pub layer MediaLinks.Live: MediaLinks needs { GuestLobby, std.sys.Clock, std.sys
         let now = lobby_now()
         state.with { mut s =>
             if media_row(s, guest, generation) is .Some(i) {
-                // A microphone that is off is not missed, and is waited for anew once it is on.
-                if !s.rows[i].media.audio_in { s.rows[i].heard_ms = now }
-                media_heard(mut s.rows[i], now)
+                // A microphone that rests is not missed, and is waited for anew once it is on.
+                if !media_expects(s.rows[i]) { s.rows[i].heard_ms = std.num.max<u64>(s.rows[i].heard_ms, now) }
+                let heard = media_heard(mut s.rows[i], now)
+                heard.phone = s.rows[i].phone
+                heard
             } else { MediaHeard {} }
         }
     }

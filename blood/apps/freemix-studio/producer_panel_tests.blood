@@ -226,6 +226,18 @@ test "producer panel: a missing or very late voice is a warning at the start of 
     line.voice_missing_s = .Some(5)
     let gone = producer_panel_line_text(line, [], true, true)
     assert gone.starts_with("WARNING: no voice for 5 s / AVISO: 5 s sin voz   ·   ")
+    line.voice_missing_s = .None
+    line.phone_silent_s = .Some(5)
+    let call = producer_panel_line_text(line, [], true, true)
+    assert !call.contains("WARNING") && call.contains("no sound from the telephone for 5 s / 5 s sin sonido del teléfono")
+    assert freemix.catalog.catalog_pairs_speech("de", "studio", [("no sound from the telephone for {seconds} s", "seit {seconds} s kein Ton vom Telefon")]).say(call).contains("seit 5 s kein Ton vom Telefon")
+    line.phone_silent_s = .Some(12)
+    line.phone_ends_s = .Some(30)
+    let ending = producer_panel_line_text(line, [], true, true)
+    assert ending.starts_with("WARNING: no sound from the telephone for 12 s; the call ends at 30 s / AVISO: 12 s sin sonido del teléfono; a los 30 s termina la llamada   ·   ")
+    assert std.text.count(ending, "12 s sin sonido") == 1
+    let german = freemix.catalog.catalog_pairs_speech("de", "studio", [("WARNING: no sound from the telephone for {seconds} s; the call ends at {end} s", "ACHTUNG: seit {seconds} s kein Ton vom Telefon; bei {end} s endet der Anruf")])
+    assert german.say(ending).starts_with("ACHTUNG: seit 12 s kein Ton vom Telefon; bei 30 s endet der Anruf   ·   ")
     let speech = freemix.catalog.catalog_pairs_speech("de", "studio", [("WARNING: no voice for {seconds} s", "ACHTUNG: seit {seconds} s kein Ton"), ("WARNING: voice {ms} ms late", "ACHTUNG: Ton {ms} ms zu spät")])
     assert speech.say(gone).starts_with("ACHTUNG: seit 5 s kein Ton   ·   ") && speech.say(late).starts_with("ACHTUNG: Ton 650 ms zu spät   ·   ")
 }
