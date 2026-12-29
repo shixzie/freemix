@@ -24,6 +24,8 @@ mcp_conformance.sh	freemixd,freemix-cli	-	50	RC-008	agents	check	-
 studio_rejoin.sh	freemixd,freemix-cli,freemix-rejoin-probe	-	110	-	daemon	check	-
 studio_stop.sh	freemixd,freemix-cli,freemix-rejoin-probe	-	900	-	daemon	check	-
 project_append.sh	freemix-rejoin-probe,freemix-cli	-	120	RC-012	persistence	check	-
+# daemon_stop.sh in parts, for a machine too busy for the whole: STOP_MODES="plain recording" (or replay, children) and STOP_CASES="HUP,double"
+#   pick cells of the daemon; STOP_MODES=" " without STOP_CASES runs only the cells of the node and the two hosts. All parts together are the run.
 daemon_stop.sh	freemixd,freemix-capture-node,freemix-dsp-host,freemix-plugin-host	-	510	OR-001,AU-006	daemon	check	-
 daemon_crash.sh	freemixd,freemix-cli	strace	700	RC-012	persistence	check	-
 daemon_crash_errors.sh	freemixd,freemix-cli	strace	690	RC-012	persistence	check	-
