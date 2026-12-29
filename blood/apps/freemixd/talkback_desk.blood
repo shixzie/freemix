@@ -423,7 +423,10 @@ priv fn talk_desk_status(d: TalkDesk, t: Talkback, caller: freemix.ingress.Calle
                     talk_gain_millidb: line.levels.talk_gain_millidb, dim: line.levels.dim },
                 fault: .None, delay_ms: .None, delay: .Unknown, echo: .Unknown,
             }
-            if talk_path(t, line.guest.value, line.generation) is .Some(i) { out.voice_underruns = .Some(t.paths[i].short) }
+            if talk_path(t, line.guest.value, line.generation) is .Some(i) {
+                out.voice_underruns = .Some(t.paths[i].short)
+                out.voice_late_ms = guest_voice_late(t, t.paths[i])
+            }
             for row in health {
                 if row.guest != line.guest.value { continue }
                 out.fault = match row.fault { .Some("missing") => .Some(.Missing), .Some("capacity") => .Some(.Capacity), _ => .None }

@@ -33823,6 +33823,10 @@ msgctxt "studio.9b997c308cb1"
 msgid "voice broke {n} times"
 msgstr "عدد مرات انقطاع الصوت: {n}"
 
+msgctxt "studio.20529032a1a6"
+msgid "voice {ms} ms late"
+msgstr "الصوت متأخر {ms} ms"
+
 msgctxt "studio.af8b64b09d8b.09a50b"
 msgid "macOS asks whether Studio may use the microphone."
 msgstr "يسألك macOS إن كنت تسمح لـ Studio باستخدام الميكروفون."

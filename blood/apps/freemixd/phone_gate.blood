@@ -100,6 +100,8 @@ priv struct PhonePerson {
     deaf_ms: u64 = 0
     /// Only for Opus; the switch keeps the rest.
     voice: Vec<f32> = []
+    /// Some of it was left out since the last hand-over.
+    lost: bool = false
     /// Their telephone sends a picture, as the lobby was told, and the last one that was not handed on yet.
     video: bool = false
     media: Option<freemix.guest.LobbyMedia> = .None
@@ -259,7 +261,8 @@ priv fn phone_talk(mut p: PhonePerson, mut s: freemix.sip.SipSwitch, opus: bool,
     let voice = if opus { std.mem.replace(mut p.voice, []) } else { s.hear(p.call, frames) }
     if now < p.deaf_ms { voice = [] }
     p.turn += 1
-    let sound = freemix.guest.MediaLinks.receive_sound(key, freemix.guest.MediaStamp { seq: p.turn, term: p.term }, voice) catch { e => return e == .RateLimited }
+    let sound = freemix.guest.MediaLinks.receive_sound(key, freemix.guest.MediaStamp { seq: p.turn, term: p.term, lost: p.lost }, voice) catch { e => return e == .RateLimited }
+    p.lost = false
     p.term = sound.media.audio_term
     phone_muted(mut p, mut s, sound.media, now)
     phone_media(mut p, sound.media)
@@ -291,7 +294,11 @@ priv fn phone_round(mut g: PhoneState, input: PhoneRound, now: u64) -> PhoneTurn
             if p.call != c.call.id { continue }
             for (call, samples) in input.voices { if call == p.call { for v in samples { p.voice.push(v) } } }
             let most = freemix.guest.MAX_MEDIA_SAMPLES
-            if p.voice.len() > most { p.voice.drop_front(p.voice.len() - most) }
+            if p.voice.len() > most {
+                p.voice.drop_front(p.voice.len() - most)
+                // Nobody waits for the voice of a caller who is not in the show.
+                if p.key.is_some() { p.lost = true }
+            }
             phone_turned(mut p, c)
             let good = now < p.ask_ms || phone_ask(mut p, mut s, c.call.state == .Talking, video, now)
             if good { good = phone_talk(mut p, mut s, opus, now, mut turn) }

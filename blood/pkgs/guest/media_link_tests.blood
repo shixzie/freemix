@@ -24,7 +24,8 @@ priv fn ml_picture(key: str, seq: u64, jpeg: Vec<u8>) -> Option<LobbyRefusal> ne
 
 test "guest media: requests and answers have exact bytes" {
     assert media_request([1u8, 0, 0, 0, 2, 1, 0, 0]) == .Some(MediaStamp { seq: 258, term: 0 })
-    assert media_request([1u8, 1, 3, 1, 1, 0, 0, 0]) == .Some(MediaStamp { seq: 1, term: 259, cut: true }) && media_request([1u8, 2, 0, 0, 2, 1, 0, 0]).is_none()
+    assert media_request([1u8, 1, 3, 1, 1, 0, 0, 0]) == .Some(MediaStamp { seq: 1, term: 259, cut: true }) && media_request([1u8, 4, 0, 0, 2, 1, 0, 0]).is_none()
+    assert media_request([1u8, 2, 0, 0, 2, 1, 0, 0]) == .Some(MediaStamp { seq: 258, term: 0, lost: true }) && media_request([1u8, 3, 0, 0, 1, 0, 0, 0]) == .Some(MediaStamp { seq: 1, term: 0, cut: true, lost: true })
     assert media_request([1u8, 0, 0, 0, 2, 1, 0]).is_none() && media_request([2u8, 0, 0, 0, 2, 1, 0, 0]).is_none()
     let .Some(samples) = media_samples([0u8, 0x40, 0, 0x80]) else { assert false; return }
     assert samples == [0.5f32, -1.0].to_vec()

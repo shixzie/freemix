@@ -43,7 +43,10 @@ priv struct TalkPath {
     voice: freemix.audio.SourceSyncState
     /// What a media link asks `voice` to hold. 0 without one. See `guest_voice`.
     hold: u64 = 0
-    /// Ticks that found too little of this guest's voice while it was on.
+    /// What waited there lately. See `watch_guest_voice`.
+    waits: u64 = 0
+    /// Ticks that found too little of this guest's voice while it was on, and
+    /// how often speech was left out before or in `voice`.
     short: u64 = 0
     out: TalkOut = TalkOut {}
 }
@@ -295,6 +298,7 @@ priv fn begin_talkback(mut t: Talkback, project: freemix.model.Project, rate: fr
             t.paths[i].term = term
         }
         // Also while off, so that nothing old is heard later.
+        watch_guest_voice(mut t.paths[i])
         let (voice, short) = pull_talk_in(mut t.paths[i].voice, frames)
         if short && line.audio_in { t.paths[i].short += 1 }
         if line.audio_in {
