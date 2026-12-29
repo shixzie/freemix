@@ -37939,9 +37939,9 @@ msgctxt "cli.725ed2e1a36a"
 msgid "refused if the show has changed since revision N of guides list."
 msgstr "يُرفض الأمر إذا تغيّر العرض منذ المراجعة N التي أظهرها guides list."
 
-msgctxt "studio.05f11235f886"
-msgid "This script does something that your key may not do. Take that part out, or ask an administrator to save it."
-msgstr "يفعل هذا البرنامج النصي شيئًا لا يسمح به مفتاحك. أزِل ذلك الجزء، أو اطلب من مسؤول حفظه."
+msgctxt "studio.8868e7bc910c"
+msgid "This script may do more than your key. Take that out, or ask an administrator to save it: {said}"
+msgstr "يمكن لهذا البرنامج النصي أن يفعل أكثر مما يسمح به مفتاحك. أزِل ذلك أو اطلب من مسؤول حفظه: {said}"
 
 msgctxt "studio.0c6ed9870aff"
 msgid "This input is not a media file, or it is closed or paused. Open or resume it, or choose another."

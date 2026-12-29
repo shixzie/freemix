@@ -2,7 +2,7 @@ namespace freemix_studio_main
 
 // `srt_*` are the Scripts page and its session from their own tests.
 
-test "script page: a script that may do more than its author is refused with what to do next, not with a code" {
+test "script page: a script that may do more than its author is refused with what to do next, the line and the order" {
     provide { freemix.client.ClientTransport.Memory } {
         // Graphics may save scripts, but may not cut.
         let r = srt_open(.Graphics, [srt_row(1, "Opening")])?
@@ -10,12 +10,16 @@ test "script page: a script that may do more than its author is refused with wha
         assert srt_press(mut r, SR_SAVE, .Some(std.bytes.of_str("cut\n")))
         let sent = srt_serve(mut r)?
         assert sent.len() == 1 && sent[0].payload is .SetScript { .. }
-        // As the daemon answers: the word is in the field, the code only says "forbidden".
-        srt_reject(sent[0], "forbidden", "capability_not_permitted")?
+        // As `script_ceiling_refusal` of the daemon: the word and the line are in the field, the code only says "forbidden".
+        let told = "line 3:1: your role may not save a script that calls cut, which needs switch"
+        td_answer(.Rejected { id: sent[0].id.clone(), code: "forbidden", message: told.clone(), fields: [freemix.protocol.FieldIssue.new("source", "capability_not_permitted", told)],
+            current_revision: 5, retryable: false, reason: .Some(.PermissionDenied) })?
         assert srt_serve(mut r)?.is_empty() && !scripts_page_open(r.page.state)
         let said = r.page.state.note.clone()
-        std.test.assert_eq("English", said.en, "This script does something that your key may not do. Take that part out, or ask an administrator to save it.")
-        std.test.assert_eq("Spanish", said.es, "Este guion hace algo que tu clave no puede hacer. Quita esa parte o pide a un administrador que lo guarde.")
+        std.test.assert_eq("English", said.en, "This script may do more than your key. Take that out, or ask an administrator to save it: line 3:1: your role may not save a script that calls cut, which needs switch")
+        std.test.assert_eq("Spanish", said.es, "Este guion puede hacer más que tu clave. Quita eso o que lo guarde un administrador (en inglés: line 3:1: your role may not save a script that calls cut, which needs switch)")
+        // A message cannot turn the direction of the line.
+        assert !scripts_page_ceiling("line 3\u{202E}:1").en.contains("\u{202E}")
         // What was typed is still there to be saved again.
         assert r.page.state.path == "/shows/cut.txt"
         // A role that may not save at all still hears that.
