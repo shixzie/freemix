@@ -3,7 +3,7 @@ docs/spec/server-client-protocol.md ("Protocol 2.43"): crop, key, effects, then 
 
 Every source is a chart of flat cells, so a pixel away from the edges has one right colour, whatever filter a renderer scales with.
 `--self-test` shows without a daemon that the judge sees each part of each layer that is left out or done wrongly."""
-import copy, json, math, os, random, struct, subprocess, sys, time, zlib
+import copy, json, math, os, random, re, struct, subprocess, sys, time, zlib
 
 W, H, LOW = 640, 360, 320                               # below LOW run the markers
 CW, CH, COLS, ROWS = 64, 40, 10, 9                      # the cells of a chart
@@ -351,6 +351,22 @@ def clock(path):
     return out
 
 
+def quantizer(text):
+    """What trace_headers says of the slices of an H.264 file: how coarsely each was coded, sorted. 0 is without loss, 51 the coarsest."""
+    start, out = 26, []
+    for name, value in re.findall(r"\b(pic_init_qp_minus26|slice_qp_delta)\s+[01]+\s*=\s*(-?\d+)", text):
+        if name == "slice_qp_delta": out.append(start + int(value))
+        else: start = 26 + int(value)
+    return sorted(out)
+
+
+def coarseness(path):
+    """For the reader of a red run: from about 28 on, the encoder alone may be further off than MEAN. It decides nothing."""
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "info", "-i", path, "-map", "0:v:0", "-c", "copy", "-bsf:v", "trace_headers", "-f", "null", "-"], capture_output=True)
+    found = quantizer(r.stderr.decode(errors="replace"))
+    return "QP %d to %d, in the middle %d (%d slices)" % (found[0], found[-1], found[len(found) // 2], len(found)) if found else "QP unknown: FFmpeg named none"
+
+
 def picture(path, i):
     raw = ffmpeg("-i", path, "-map", "0:v:0", "-vf", "select='eq(n\\,%d)',crop=%d:%d:0:0,scale=in_color_matrix=bt709:in_range=limited:flags=accurate_rnd+full_chroma_int+full_chroma_inp,format=rgb24" % (i, W, LOW),
                  "-fps_mode", "passthrough", "-f", "rawvideo", "-")
@@ -374,6 +390,7 @@ def main():
     seen = clock(run.RUN + "/program.mkv")
     if not seen: sys.exit("FAIL no picture of the recording has both markers")
     print("the recording shows %d frames of the show, %d to %d" % (len(seen), min(seen), max(seen)), flush=True)
+    print("the encoder of the recording: " + coarseness(run.RUN + "/program.mkv"), flush=True)
     frames = [min(seen, key=lambda f: abs(f - t)) for t in TIMES]
     if any(abs(f - t) > 20 for f, t in zip(frames, TIMES)): sys.exit("FAIL no picture near the show frames %r: the nearest are %r" % (TIMES, frames))
     pictures = {}
@@ -390,9 +407,10 @@ def main():
             png("%s/got-%d.png" % (run.RUN, f), W, LOW, got)
             png("%s/want-%d.png" % (run.RUN, f), W, LOW, want.rgb())
             print("  see got-%d.png and want-%d.png in %s" % (f, f, run.RUN), flush=True)
-    # The layers move: the picture of one time must not pass for another's.
-    if not judge(pictures[frames[0]][1], pictures[frames[1]][0])[0]:
-        failed.append("blind"); print("FAIL the comparison is blind: frame %d passes for frame %d" % (frames[0], frames[1]))
+    # The layers move: the picture of one time must not pass for another's. These two are far apart, near both ends of the
+    # movement; the first and the second of TIMES are almost the same place, one going out and one coming back.
+    if not judge(pictures[frames[1]][1], pictures[frames[3]][0])[0]:
+        failed.append("blind"); print("FAIL the comparison is blind: frame %d passes for frame %d" % (frames[1], frames[3]))
     if failed: sys.exit("FAIL ten_layers: %r" % failed)
     print("PASS a recorded background and ten moving layers, each cropped, turned or scaled, keyed and with effects, are the reference at %d times" % len(frames))
 
