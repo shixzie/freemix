@@ -90,7 +90,7 @@ priv fn stage_text(id: u64) -> str needs { TitleProbe } {
     ""
 }
 
-/// `mode` is empty, `leak` to send browsers hidden fields, or `down`.
+/// `mode` is empty, `leak` to send browsers hidden fields, `down`, or `refuse WORD` to refuse every title command for that reason.
 priv layer TitleFixture(mode: str): freemix.ingress.Editors, freemix.ingress.Authority, TitleProbe needs { freemix.ingress.Authority } {
     let stage: std.sync.Mutex<TitleStage> = std.sync.Mutex.new(stage_start())
 
@@ -108,6 +108,13 @@ priv layer TitleFixture(mode: str): freemix.ingress.Editors, freemix.ingress.Aut
         let refused = freemix.protocol.CommandResult.Rejected {
             id: cmd.id.clone(), code: "conflict", message: "field 2 is hidden-value", fields: [],
             current_revision: now, retryable: false, reason: .Some(.Conflict),
+        }
+        if mode.starts_with("refuse ") {
+            return .Rejected {
+                id: cmd.id.clone(), code: "conflict", message: "field 2 is hidden-value",
+                fields: [freemix.protocol.FieldIssue.new("input", mode[7..].clone(), "field 2 is hidden-value")],
+                current_revision: now, retryable: false, reason: .Some(.Conflict),
+            }
         }
         let accepted = freemix.protocol.CommandResult.Accepted { id: cmd.id.clone(), revision: now, scheduled_frame: .None }
         let repeated = stage.with { mut s =>

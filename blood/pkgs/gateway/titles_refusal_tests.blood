@@ -1,0 +1,42 @@
+namespace freemix.gateway
+
+// The fixture of `titles_tests.blood`, with an authority that refuses every title command for one reason.
+
+priv const TRT_MOVED: str = "Nothing was changed: the title or the show is not as this page showed it. Check the current values and try again."
+priv const TRT_CLOSED: str = "Nothing was changed: this title is closed. It has to be opened, on the Inputs page or in Studio, before it can go on air."
+priv const TRT_LOCKED: str = "Nothing was changed: this title’s padlock is closed, so its fields cannot be edited. The padlock is opened in Studio."
+priv const TRT_AS_IT_IS: str = "To take it as it is, open it again from All titles."
+priv const TRT_OTHER: str = "Nothing was changed: the server refused this. Trying again may not help. Look at the title in Studio."
+
+test "browser title: a refusal names its own cause, and only one that can pass says to try again" {
+    for (word, op, said, spanish) in [
+        ("input_closed", "title-take", TRT_CLOSED.clone(), "No se cambió nada: este título está cerrado. Hay que abrirlo, en la página Entradas o en Studio, antes de sacarlo al aire."),
+        ("input_locked", "title-save", TRT_LOCKED.clone(), "No se cambió nada: el candado de este título está cerrado, así que no se pueden editar sus campos. El candado se abre en Studio."),
+        ("input_locked", "title-take", "${TRT_LOCKED} ${TRT_AS_IT_IS}", "No se cambió nada: el candado de este título está cerrado, así que no se pueden editar sus campos. El candado se abre en Studio. Para sacarlo al aire tal como está, ábrelo de nuevo desde Todos los títulos."),
+        ("title_on_air", "title-save", TRT_MOVED.clone(), "No se cambió nada: el título o la producción ya no está como mostraba esta página. Revisa los valores actuales e inténtalo de nuevo."),
+        ("title_revision_conflict", "title-take", TRT_MOVED.clone(), "No se cambió nada: el título o la producción ya no está como mostraba esta página. Revisa los valores actuales e inténtalo de nuevo."),
+        ("a_word_of_a_later_server", "title-save", TRT_OTHER.clone(), "No se cambió nada: el servidor lo rechazó. Puede que no sirva de nada intentarlo otra vez. Revisa el título en Studio."),
+    ] {
+        provide { std.sys.MemFs, std.sys.Clock.Test, CountedBytes, freemix.control.ControlMemoryRig, TitleFixture("refuse ${word}"),
+            freemix.api.TokenAuthenticator.Memory(staff()), freemix.api.ControlApiLive, freemix.api.ControlApi.Http.App,
+            freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ShowHost.Unavailable } {
+            provide { TallyDesk.Off, WebPreviews.Off, PairedBrowser } {
+                provide { http.Exchange.FromApp } {
+                    let server = http.TestServer.new()?
+                    let jar = extract(authenticate(server, "director"), COOKIE)
+                    let body = "${title_body(page_text(server, "/titles?input=3", jar), op, [(1, "Eva")])}&channel=2"
+                    for (tag, words) in [("en", said.clone()), ("es", spanish.clone())] {
+                        let refused = server.call(post("/titles/action?lang=${tag}&live=0&input=3", jar, body))
+                        std.test.assert_eq("${word} ${tag}", refused.status, 409)
+                        let shown = refused.body_text()?
+                        // The whole note, so that no other cause stands beside it.
+                        std.test.assert_eq("${op} ${word} ${tag}", shown.contains("<p class='note' role='alert'>${words}</p>"), true)
+                        // The draft stays, and the server's own text and word are not shown.
+                        assert shown.contains(">\nEva</textarea>") && !shown.contains("hidden-value") && !shown.contains(word)
+                    }
+                    assert TitleProbe.sent().is_empty() && stage_text(1) != "Eva"
+                }
+            }
+        }
+    }
+}

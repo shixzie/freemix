@@ -325,6 +325,25 @@ priv fn title_conflict(es: bool) -> str {
         "No se cambió nada: el título o la producción ya no está como mostraba esta página. Revisa los valores actuales e inténtalo de nuevo.")
 }
 
+/// What a refusal with the code of a conflict means, by the authority's word for the reason. Only a title or a show that moved
+/// on is told to try again: a closed title or padlock stays closed. Without a word it was the show's revision.
+priv fn title_refusal_words(es: bool, word: str, taking: bool) -> str {
+    match word {
+        "" | "revision_conflict" | "title_revision_conflict" | "title_on_program" | "title_on_air" | "title_not_on_air" | "title_on_several_channels"
+            | "unknown_title" | "unknown_field" => title_conflict(es),
+        "input_closed" => tr(es, "Nothing was changed: this title is closed. It has to be opened, on the Inputs page or in Studio, before it can go on air.",
+            "No se cambió nada: este título está cerrado. Hay que abrirlo, en la página Entradas o en Studio, antes de sacarlo al aire."),
+        "input_locked" => {
+            let held = tr(es, "Nothing was changed: this title’s padlock is closed, so its fields cannot be edited. The padlock is opened in Studio.",
+                "No se cambió nada: el candado de este título está cerrado, así que no se pueden editar sus campos. El candado se abre en Studio.")
+            // The padlock holds the fields and not the air, but this form carries changed fields.
+            if taking { "${held} ${tr(es, "To take it as it is, open it again from All titles.", "Para sacarlo al aire tal como está, ábrelo de nuevo desde Todos los títulos.")}" } else { held }
+        },
+        _ => tr(es, "Nothing was changed: the server refused this. Trying again may not help. Look at the title in Studio.",
+            "No se cambió nada: el servidor lo rechazó. Puede que no sirva de nada intentarlo otra vez. Revisa el título en Studio."),
+    }
+}
+
 /// `ctx.focus` is the title, from the form's address.
 priv fn title_action(ctx: Context, caller: freemix.ingress.CallerContext, auth: Option<str>, form: str) -> http.Response
     needs { freemix.api.ControlApi, freemix.ingress.Authority, freemix.ingress.Editors, std.sys.Random }
@@ -352,8 +371,8 @@ priv fn title_action(ctx: Context, caller: freemix.ingress.CallerContext, auth: 
 
     if op == "title-off-air" {
         // Must work while others keep switching, so it names no revision.
-        if title_submit(caller, sent, .OffAir { input }, .None) is .Err(error) {
-            return title_refused(ctx, caller, auth, sent, error)?
+        if title_submit(caller, sent, .OffAir { input }, .None) is .Err(refusal) {
+            return title_refused(ctx, caller, auth, sent, refusal, false)?
         }
         if !edited { return redirect("${title_link(es, ctx.focus)}&done=1") }
         return title_again(ctx, caller, auth, sent, 200, tr(es, "The title is off air. Your changes are not saved yet.", "El título está fuera del aire. Tus cambios aún no se han guardado."))?
@@ -401,8 +420,8 @@ priv fn title_action(ctx: Context, caller: freemix.ingress.CallerContext, auth: 
     // An edit is guarded by its title's revision alone, so that switching
     // elsewhere does not refuse it. A take changes what viewers see.
     let expected: Option<u64> = if taking { .Some(sent.revision) } else { .None }
-    if title_submit(caller, sent, operation, expected) is .Err(error) {
-        return title_refused(ctx, caller, auth, sent, error)?
+    if title_submit(caller, sent, operation, expected) is .Err(refusal) {
+        return title_refused(ctx, caller, auth, sent, refusal, taking)?
     }
     redirect("${title_link(es, ctx.focus)}&done=1")
 }
@@ -413,23 +432,28 @@ priv fn title_command_id(sent: TitleForm, operation: freemix.protocol.TitleComma
     "web-${std.enc.hex_32(std.crypto.sha256("${sent.once}\n${sent.revision}\n${std.json.encode(operation)}"))}"
 }
 
+/// Why a command did nothing: the API's answer, and the authority's word for the reason or "".
+priv struct TitleRefusal { error: freemix.api.ApiError, word: str }
+
 priv fn title_submit(caller: freemix.ingress.CallerContext, sent: TitleForm, operation: freemix.protocol.TitleCommand, expected: Option<u64>)
-    -> Result<(), freemix.api.ApiError> needs { freemix.ingress.Authority } {
+    -> Result<(), TitleRefusal> needs { freemix.ingress.Authority } {
     let id = title_command_id(sent, operation)
-    match (try freemix.api.submit_api_command(caller, .Title { operation: operation.clone() }, id, expected)) {
+    let said = try freemix.ingress.submit_now(caller, freemix.api.api_command(.Title { operation: operation.clone() }, id, expected))
+    let word = if said is .Ok(.Rejected { fields, .. }) && !fields.is_empty() { fields[0].code.clone() } else { "" }
+    match (try freemix.api.api_command_said(id, said)) {
         .Ok(_) => .Ok(()),
-        .Err(error) => .Err(error),
+        .Err(error) => .Err(TitleRefusal { error, word }),
     }
 }
 
-/// Never repeats the authority's text, which may name what browsers must not see.
-priv fn title_refused(ctx: Context, caller: freemix.ingress.CallerContext, auth: Option<str>, sent: TitleForm, error: freemix.api.ApiError)
+/// Never repeats the authority's text, which may name what browsers must not see. Its word for the reason only chooses a sentence.
+priv fn title_refused(ctx: Context, caller: freemix.ingress.CallerContext, auth: Option<str>, sent: TitleForm, refusal: TitleRefusal, taking: bool)
     -> http.Response needs { freemix.api.ControlApi, freemix.ingress.Editors, std.sys.Random } fails { freemix.api.ApiError } {
     let es = ctx.es
-    let status = http.status_of(error.clone())
+    let status = http.status_of(refusal.error.clone())
     if status == 401 || status == 403 { return problem(status, es, "/titles") }
     let note = match status {
-        404 | 409 => title_conflict(es),
+        404 | 409 => title_refusal_words(es, refusal.word, taking),
         400 | 422 => tr(es, "The title refused these changes. Check the values.", "El título rechazó estos cambios. Revisa los valores."),
         _ => tr(es, "The server could not confirm this action. Check the current values before trying again.", "El servidor no pudo confirmar esta acción. Revisa los valores actuales antes de volver a intentarlo."),
     }

@@ -37938,3 +37938,19 @@ msgstr "يستبدل Guides set كل خطوط الإرشاد، حتى ما ضب�
 msgctxt "cli.725ed2e1a36a"
 msgid "refused if the show has changed since revision N of guides list."
 msgstr "يُرفض الأمر إذا تغيّر العرض منذ المراجعة N التي أظهرها guides list."
+
+msgctxt "web.5fe81b74da09"
+msgid "Nothing was changed: this title is closed. It has to be opened, on the Inputs page or in Studio, before it can go on air."
+msgstr "لم يتغير شيء: هذا العنوان مغلق. يجب فتحه من صفحة المدخلات أو في Studio قبل إخراجه على الهواء."
+
+msgctxt "web.3b6252ba51d5"
+msgid "Nothing was changed: this title’s padlock is closed, so its fields cannot be edited. The padlock is opened in Studio."
+msgstr "لم يتغير شيء: قفل هذا العنوان مغلق، لذلك لا يمكن تعديل حقوله. يُفتح القفل في Studio."
+
+msgctxt "web.706537efcaad"
+msgid "To take it as it is, open it again from All titles."
+msgstr "لإخراجه على الهواء كما هو، افتحه مرة أخرى من كل العناوين."
+
+msgctxt "web.a1d1089802e4"
+msgid "Nothing was changed: the server refused this. Trying again may not help. Look at the title in Studio."
+msgstr "لم يتغير شيء: رفض الخادم هذا. قد لا تفيد المحاولة مرة أخرى. راجع العنوان في Studio."
