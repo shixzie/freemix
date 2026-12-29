@@ -2,10 +2,12 @@ namespace freemix.control
 
 // `tk_*` is the show with one title from `title_desk_tests.blood`.
 
-/// "code/issue" of the first engine command of this title order that is refused, or "" when all are accepted.
+/// "code/issue" of the refusal of this title order, by its plan or by the engine, or "" when it is carried out.
 priv fn trf_said(from: freemix.engine.ShowState, cmd: freemix.protocol.TitleCommand) -> str {
     let show = from.clone()
-    let .Ok(plan) = title_plan(show, cmd, true) else { return "not planned" }
+    let planned = title_plan(show, cmd, true)
+    if planned is .Err(why) { return "${why.code}/${why.issue}" }
+    let .Ok(plan) = planned else { assert false; return "" }
     for command in plan.commands {
         let out = freemix.engine.step(show, command)
         if out.rejection is .Some(why) { return "${why.code.as_str()}/${why.fields[0].code}" }
@@ -20,8 +22,8 @@ priv fn trf_after(show: freemix.engine.ShowState, command: freemix.engine.Engine
     out.show
 }
 
-test "title refusals: a closed title is not taken, its padlock holds its fields only, and the project's padlock holds neither" {
-    // The web page has a sentence for each of these words: gateway/titles.blood, title_refusal_words.
+test "title refusals: a closed title is not loaded, a title's padlock holds its fields only, and the project's padlock holds neither" {
+    // What the web page makes of these words: gateway/titles.blood, title_refusal_words and title_unavailable.
     let show = tk_show()
     let plain = freemix.protocol.TitleCommand.Take { input: tk_wire(2), channel: 2, base_revision: 0, fields: [] }
     let edited = freemix.protocol.TitleCommand.Take { input: tk_wire(2), channel: 2, base_revision: 0, fields: [tk_text(1, "Ana")] }
@@ -29,8 +31,8 @@ test "title refusals: a closed title is not taken, its padlock holds its fields 
     assert trf_said(show, plain) == "" && trf_said(show, edited) == "" && trf_said(show, save) == ""
 
     let closed = trf_after(show, .SetInputLifecycle { edit: .SetClosed { input: tk_input(2), closed: true } })
-    assert trf_said(closed, plain) == "conflict/input_closed" && trf_said(closed, edited) == "conflict/input_closed"
-    assert trf_said(closed, save) == ""
+    // Closing unloads a saved title, and every title of the daemon is one.
+    for order in [plain.clone(), edited.clone(), save.clone()] { assert trf_said(closed, order) == "unavailable/title_not_ready" }
 
     let held = trf_after(show, .SetEditLock { scope: .Input(tk_input(2)), locked: true })
     assert trf_said(held, save) == "conflict/input_locked" && trf_said(held, edited) == "conflict/input_locked"

@@ -326,19 +326,18 @@ priv fn title_conflict(es: bool) -> str {
 }
 
 /// What a refusal with the code of a conflict means, by the authority's word for the reason. Only a title or a show that moved
-/// on is told to try again: a closed title or padlock stays closed. Without a word it was the show's revision.
+/// on is told to try again: a closed padlock stays closed. Without a word it was the show's revision.
 priv fn title_refusal_words(es: bool, word: str, taking: bool) -> str {
     match word {
         "" | "revision_conflict" | "title_revision_conflict" | "title_on_program" | "title_on_air" | "title_not_on_air" | "title_on_several_channels"
             | "unknown_title" | "unknown_field" => title_conflict(es),
-        "input_closed" => tr(es, "Nothing was changed: this title is closed. It has to be opened, on the Inputs page or in Studio, before it can go on air.",
-            "No se cambió nada: este título está cerrado. Hay que abrirlo, en la página Entradas o en Studio, antes de sacarlo al aire."),
         "input_locked" => {
             let held = tr(es, "Nothing was changed: this title’s padlock is closed, so its fields cannot be edited. The padlock is opened in Studio.",
                 "No se cambió nada: el candado de este título está cerrado, así que no se pueden editar sus campos. El candado se abre en Studio.")
             // The padlock holds the fields and not the air, but this form carries changed fields.
             if taking { "${held} ${tr(es, "To take it as it is, open it again from All titles.", "Para sacarlo al aire tal como está, ábrelo de nuevo desde Todos los títulos.")}" } else { held }
         },
+        // `input_closed` is not among them: closing a title unloads it, so the order ends as `title_not_ready`.
         _ => tr(es, "Nothing was changed: the server refused this. Trying again may not help. Look at the title in Studio.",
             "No se cambió nada: el servidor lo rechazó. Puede que no sirva de nada intentarlo otra vez. Revisa el título en Studio."),
     }

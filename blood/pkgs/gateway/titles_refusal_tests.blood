@@ -3,14 +3,12 @@ namespace freemix.gateway
 // The fixture of `titles_tests.blood`, with an authority that refuses every title command for one reason.
 
 priv const TRT_MOVED: str = "Nothing was changed: the title or the show is not as this page showed it. Check the current values and try again."
-priv const TRT_CLOSED: str = "Nothing was changed: this title is closed. It has to be opened, on the Inputs page or in Studio, before it can go on air."
 priv const TRT_LOCKED: str = "Nothing was changed: this title’s padlock is closed, so its fields cannot be edited. The padlock is opened in Studio."
 priv const TRT_AS_IT_IS: str = "To take it as it is, open it again from All titles."
 priv const TRT_OTHER: str = "Nothing was changed: the server refused this. Trying again may not help. Look at the title in Studio."
 
 test "browser title: a refusal names its own cause, and only one that can pass says to try again" {
     for (word, op, said, spanish) in [
-        ("input_closed", "title-take", TRT_CLOSED.clone(), "No se cambió nada: este título está cerrado. Hay que abrirlo, en la página Entradas o en Studio, antes de sacarlo al aire."),
         ("input_locked", "title-save", TRT_LOCKED.clone(), "No se cambió nada: el candado de este título está cerrado, así que no se pueden editar sus campos. El candado se abre en Studio."),
         ("input_locked", "title-take", "${TRT_LOCKED} ${TRT_AS_IT_IS}", "No se cambió nada: el candado de este título está cerrado, así que no se pueden editar sus campos. El candado se abre en Studio. Para sacarlo al aire tal como está, ábrelo de nuevo desde Todos los títulos."),
         ("title_on_air", "title-save", TRT_MOVED.clone(), "No se cambió nada: el título o la producción ya no está como mostraba esta página. Revisa los valores actuales e inténtalo de nuevo."),
