@@ -1,0 +1,51 @@
+namespace freemixd_main
+
+// A key of the launch file, or of a mapping that is added later, in a column of numbers.
+
+priv const DKT_BODY: str = "name,score\nAna,7\nBo,8\nCy,12\n"
+
+/// The first text that a title gets which the launch file binds to the row with `score` = `key`.
+priv fn dkt_launched(key: str) -> str {
+    let text = std.text.replace(feed_text("live"), "\"row\":0", "\"key\":{\"column\":\"score\",\"value\":\"${key}\"}")
+    let planned = provide { std.sys.Env.Test, std.sys.MemFs } {
+        feed_env()
+        try plan_feeds(std.bytes.of_str(text).view_of(), "/show.freemix", feed_logins())
+    }
+    let .Ok(launch) = planned else { return "refused" }
+    let provider = freemix.data.DataProvider.new(launch.grants.clone(), 0)
+    if (try provider.link(launch.links[0].spec)).is_err() { return "no link" }
+    if (try provider.push("live", FEED_TOKEN, 1, std.bytes.of_str(DKT_BODY).view_of(), 0)).is_err() { return "no push" }
+    let batches = provider.take_batches(0, 1)
+    if batches.is_empty() { return "nothing" }
+    if batches[0].updates[0].value is .Text(shown) { shown.clone() } else { "no text" }
+}
+
+test "data feeds: a key of the launch file finds its row in a column of numbers" {
+    for (key, want) in [("8", "Bo"), ("12", "Cy"), ("08", "nothing"), ("9", "nothing")] {
+        let got = dkt_launched(key)
+        std.test.assert_eq("key ${key} gave ${got}", got, want)
+    }
+}
+
+test "data feeds: a mapping added while the daemon runs finds its row by a number" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        feed_env()
+        std.sys.Fs.make_dir_all("/srv/desk")?
+        let launch = fa_launch()?
+        let show = feed_show(4, 9)
+        let desk = FeedDesk {}
+        provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+            DataFeeds.open_pushes(0)
+            assert fa_add(show, fa_file()) is .Kept { .. }
+            let bind = fa_bind()
+            bind.row = .None
+            bind.key_column = .Some("score")
+            bind.key = .Some("8")
+            assert fa_map(show, bind) is .Kept { .. }
+            fa_turn(mut desk, launch, 1_000, DKT_BODY)
+            fa_turn(mut desk, launch, 1_200, DKT_BODY)
+            let got = if DataFeeds.ready() is .Some(batch) { fd_name(batch) } else { "nothing" }
+            std.test.assert_eq("key 8 gave ${got}", got, "Bo")
+        }
+    }
+}

@@ -1,0 +1,28 @@
+namespace freemix.data
+
+// Rows that are chosen by a key which was written down as text, where the source has numbers.
+
+/// The row that a mapping with the key `bib` = `key` follows in `body`.
+priv fn nkt_row(format: ProviderFormat, body: str, key: str) -> Option<u64>
+    fails { NotFound, ProviderGrantError, ProviderLinkError, ProviderPushError } {
+    let grant = push_grant()?
+    grant.format = format.clone()
+    let p = only(grant)?
+    p.link(name_link(.Key { column: "bib", value: .String(key.clone()) }))?
+    let _ = p.push("live", PUSH_TOKEN, 1, std.bytes.of_str(body).view_of(), 0)?
+    p.preview_link("lower", 0)?.row
+}
+
+test "data provider: a key finds the number that reads the same, in JSON and in CSV" {
+    let csv: ProviderFormat = .Table(.Csv(CsvOptions.default()))
+    let json: ProviderFormat = .Table(.Json(ParseLimits.default()))
+    let table = "bib,name,score\n7,Ana,1\n8,Bo,2\n12,Cy,3\n12,Di,4\n"
+    let list = "[{\"bib\":7,\"name\":\"Ana\",\"score\":1},{\"bib\":8,\"name\":\"Bo\",\"score\":2},{\"bib\":12,\"name\":\"Cy\",\"score\":3},{\"bib\":12,\"name\":\"Di\",\"score\":4}]"
+    // `08` is another number on a shirt than `8`, and a key that two rows have chooses none.
+    for (key, want) in [("8", Option<u64>.Some(1)), ("7", .Some(0)), ("08", .None), ("8.0", .None), ("9", .None), ("12", .None), ("", .None)] {
+        let in_csv = nkt_row(csv, table, key)?
+        std.test.assert_eq("csv ${key}: ${std.text.show(in_csv)}", in_csv, want)
+        let in_json = nkt_row(json, list, key)?
+        std.test.assert_eq("json ${key}: ${std.text.show(in_json)}", in_json, want)
+    }
+}

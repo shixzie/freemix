@@ -482,10 +482,14 @@ priv fn provider_column(table: DataTable, name: str) -> Option<u64> {
     .None
 }
 
+/// The one row whose `column` is `value`. A key that was written down, in the
+/// launch file or a mapping, is text: it finds a number that reads the same.
 priv fn provider_key_row(table: DataTable, column: u64, value: DataValue) -> Option<u64> {
     let found: Option<u64> = .None
     for i in 0..table.rows.len() {
-        if column < table.rows[i].len() && table.rows[i][column] == value {
+        if column >= table.rows[i].len() { continue }
+        let same = if value is .String(text) { provider_reads_as(table.rows[i][column], text) } else { table.rows[i][column] == value }
+        if same {
             if found is .Some(_) { return .None }
             found = .Some(i)
         }
